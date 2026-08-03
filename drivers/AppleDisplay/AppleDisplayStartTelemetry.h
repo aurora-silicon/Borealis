@@ -1,0 +1,72 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ASI_APPLE_DISPLAY_START_TELEMETRY_H
+#define ASI_APPLE_DISPLAY_START_TELEMETRY_H
+
+#include <stdint.h>
+
+#define APPLE_DISPLAY_START_TELEMETRY_SIGNATURE UINT32_C(0x54534441) /* ADST */
+#define APPLE_DISPLAY_START_TELEMETRY_VERSION 1u
+#define APPLE_DISPLAY_START_TELEMETRY_VALUE L"AppleDisplayStartTelemetryV1"
+
+enum apple_display_start_stage {
+    APPLE_DISPLAY_START_STAGE_NONE = 0,
+    APPLE_DISPLAY_START_STAGE_ENTERED = 1,
+    APPLE_DISPLAY_START_STAGE_DEVICE_INFO = 2,
+    APPLE_DISPLAY_START_STAGE_DCP_PREPARE = 3,
+    APPLE_DISPLAY_START_STAGE_POST_ACQUIRE = 4,
+    APPLE_DISPLAY_START_STAGE_RETAINED_DISCOVERY = 5,
+    APPLE_DISPLAY_START_STAGE_FRAMEBUFFER_MAP = 6,
+    APPLE_DISPLAY_START_STAGE_INITIAL_BLACK = 7,
+    APPLE_DISPLAY_START_STAGE_DART_ADOPT = 8,
+    APPLE_DISPLAY_START_STAGE_EDID = 9,
+    APPLE_DISPLAY_START_STAGE_TIMING = 10,
+    APPLE_DISPLAY_START_STAGE_COMPLETE = 11,
+};
+
+enum apple_display_start_source {
+    APPLE_DISPLAY_START_SOURCE_NONE = 0,
+    APPLE_DISPLAY_START_SOURCE_POST = 1,
+    APPLE_DISPLAY_START_SOURCE_RETAINED_DART = 2,
+};
+
+#define APPLE_DISPLAY_START_FLAG_POST_OWNED UINT32_C(0x00000001)
+#define APPLE_DISPLAY_START_FLAG_FALLBACK_ACTIVE UINT32_C(0x00000002)
+#define APPLE_DISPLAY_START_FLAG_START_WROTE_PIXELS UINT32_C(0x00000004)
+
+/* Fixed-width REG_BINARY record written under the PnP device key. Status
+ * values are signed NTSTATUS mirrors; every DXGK_DISPLAY_INFORMATION field
+ * and retained-discovery result needed for offline diagnosis is explicit. */
+struct apple_display_start_telemetry_v1 {
+    uint32_t signature;
+    uint32_t version;
+    uint32_t size;
+    uint32_t stage;
+    uint32_t source;
+    uint32_t flags;
+    int32_t terminal_status;
+    int32_t device_info_status;
+    int32_t dcp_prepare_status;
+    int32_t acquire_post_status;
+    int32_t retained_discovery_status;
+    int32_t framebuffer_map_status;
+    int32_t initial_black_status;
+    int32_t dart_adopt_status;
+    uint64_t physical_address;
+    uint64_t retained_device_address;
+    uint64_t retained_mapped_length;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t color_format;
+    uint32_t target_id;
+    uint32_t acpi_id;
+    uint32_t reserved0;
+    uint32_t reserved1;
+};
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct apple_display_start_telemetry_v1) == 112u,
+               "ADST ABI size changed without a version bump");
+#endif
+
+#endif

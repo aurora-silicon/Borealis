@@ -1,0 +1,143 @@
+/* SPDX-License-Identifier: MIT */
+#include "../AppleDisplayModeCore.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void check(int cond, const char *what)
+{
+    if (!cond) {
+        printf("apple-display-mode: FAIL: %s\n", what);
+        exit(1);
+    }
+}
+
+/* ---- Pinned J414s geometry constants (WIP.md display note,
+ * tools/m1n1-windows-debug.py:4264-4269) ---- */
+
+static void test_pinned_geometry(void)
+{
+    check(ASI_DISP_J414S_WIDTH == 3024, "width 3024");
+    check(ASI_DISP_J414S_HEIGHT == 1964, "height 1964");
+    check(ASI_DISP_J414S_STRIDE == 12096, "stride 12096");
+    check(ASI_DISP_J414S_STRIDE == ASI_DISP_J414S_WIDTH * 4, "packed stride");
+    check(ASI_DISP_J414S_FB_SIZE == 23756544ull, "fb size 3024*1964*4");
+    check(ASI_DISP_J414S_WIDTH_MM == 302, "302 mm");
+    check(ASI_DISP_J414S_HEIGHT_MM == 196, "196 mm");
+}
+
+/* ---- Mu reduced-blanking synthesis (SimpleFbDxe.c:192-196) ---- */
+
+static void test_j414s_native_timing(void)
+{
+    struct asi_disp_timing t;
+    uint32_t htotal;
+    uint32_t vtotal;
+    uint32_t mhz;
+    uint32_t num;
+    uint32_t den;
+
+    check(asi_disp_timing_j414s_native(&t) == ASI_DISP_OK, "native ok");
+    /* ((3024+80) * (1964+24) * 120) / 10000 = 74049 (truncated). */
+    check(t.pclk_10khz == 74049, "pclk 74049 x 10kHz");
+    check(t.hactive == 3024 && t.hblank == 80, "h geometry");
+    check(t.hfront == 24 && t.hsync == 32, "h porch/sync");
+    check(t.vactive == 1964 && t.vblank == 24, "v geometry");
+    check(t.vfront == 3 && t.vsync == 6, "v porch/sync");
+    check(t.hpol_positive && t.vpol_positive, "positive sync");
+
+    check(asi_disp_timing_htotal(&t, &htotal) == ASI_DISP_OK, "htotal ok");
+    check(htotal == 3104, "htotal 3104");
+    check(asi_disp_timing_vtotal(&t, &vtotal) == ASI_DISP_OK, "vtotal ok");
+    check(vtotal == 1988, "vtotal 1988");
+
+    check(asi_disp_timing_refresh_millihz(&t, &mhz) == ASI_DISP_OK, "refresh ok");
+    /* 740_490_000 * 1000 / (3104 * 1988) = 119_999.xx -> 119_999. */
+    check(mhz == 119999, "refresh 119.999 Hz");
+
+    check(asi_disp_timing_vsync_ratio(&t, &num, &den) == ASI_DISP_OK, "ratio ok");
+    check(num == 740490000u, "vsync numerator = pixel clock Hz");
+    check(den == 3104u * 1988u, "vsync denominator = totals product");
+}
+
+static void test_timing_validation(void)
+{
+    struct asi_disp_timing t;
+    uint32_t out;
+
+    check(asi_disp_timing_validate(NULL) == ASI_DISP_ERR_ARGUMENT, "NULL timing");
+    check(asi_disp_timing_j414s_native(&t) == ASI_DISP_OK, "native ok");
+
+    t.hfront = 60; /* 60 + 32 > 80 */
+    check(asi_disp_timing_validate(&t) == ASI_DISP_ERR_RANGE, "porch overflow");
+    check(asi_disp_timing_htotal(&t, &out) == ASI_DISP_ERR_RANGE,
+          "htotal rejects invalid");
+
+    check(asi_disp_timing_j414s_native(&t) == ASI_DISP_OK, "native ok");
+    t.pclk_10khz = 0;
+    check(asi_disp_timing_validate(&t) == ASI_DISP_ERR_RANGE, "zero clock");
+
+    /* mu_rb range gates: 12-bit actives, 16-bit clock. */
+    check(asi_disp_timing_mu_rb(4096, 100, 60, &t) == ASI_DISP_ERR_RANGE,
+          "width > 12 bits");
+    check(asi_disp_timing_mu_rb(4095, 4095, 1200, &t) == ASI_DISP_ERR_RANGE,
+          "clock > 32-bit Hz representation");
+    check(asi_disp_timing_mu_rb(0, 100, 60, &t) == ASI_DISP_ERR_RANGE,
+          "zero width");
+    check(asi_disp_timing_mu_rb(3024, 1964, 0, &t) == ASI_DISP_ERR_RANGE,
+          "zero refresh");
+    check(asi_disp_timing_mu_rb(3024, 1964, 60, NULL) == ASI_DISP_ERR_ARGUMENT,
+          "NULL out");
+}
+
+static void test_fps_16_16(void)
+{
+    uint32_t fps;
+
+    check(asi_disp_fps_16_16(60, &fps) == ASI_DISP_OK, "fps ok");
+    check(fps == (60u << 16), "60 Hz 16.16");
+    check(asi_disp_fps_16_16(120, &fps) == ASI_DISP_OK, "120 Hz fps ok");
+    check(fps == (120u << 16), "120 Hz 16.16");
+    check(asi_disp_fps_16_16(0, &fps) == ASI_DISP_ERR_RANGE, "zero rate");
+    check(asi_disp_fps_16_16(0x10000, &fps) == ASI_DISP_ERR_RANGE, "rate > 16 bit");
+    check(asi_disp_fps_16_16(60, NULL) == ASI_DISP_ERR_ARGUMENT, "NULL out");
+}
+
+/* ---- Framebuffer geometry gate (SimpleFbDxe.c:289-296 mirror) ---- */
+
+static void test_fb_validate(void)
+{
+    check(asi_disp_fb_validate(3024, 1964, 12096, 0) == ASI_DISP_OK, "pinned ok");
+    check(asi_disp_fb_validate(3024, 1964, 12096, 23756544) == ASI_DISP_OK,
+          "exact region ok");
+    check(asi_disp_fb_validate(3024, 1964, 12096, 23756543) == ASI_DISP_ERR_RANGE,
+          "region too small");
+    check(asi_disp_fb_validate(0, 1964, 12096, 0) == ASI_DISP_ERR_RANGE,
+          "zero width");
+    check(asi_disp_fb_validate(3024, 0, 12096, 0) == ASI_DISP_ERR_RANGE,
+          "zero height");
+    check(asi_disp_fb_validate(3024, 1964, 12092, 0) == ASI_DISP_ERR_RANGE,
+          "stride < width*4");
+    check(asi_disp_fb_validate(3024, 1964, 12098, 0) == ASI_DISP_ERR_RANGE,
+          "stride not multiple of 4");
+    /* A padded stride is legal in general (it is just not the J414s one). */
+    check(asi_disp_fb_validate(3024, 1964, 12160, 0) == ASI_DISP_OK,
+          "padded stride ok");
+
+    check(asi_disp_fb_is_j414s_native(3024, 1964, 12096), "native match");
+    check(!asi_disp_fb_is_j414s_native(3024, 1964, 12160), "padded not native");
+    check(!asi_disp_fb_is_j414s_native(3456, 2234, 13824),
+          "j416 geometry not native");
+}
+
+int main(void)
+{
+    test_pinned_geometry();
+    test_j414s_native_timing();
+    test_timing_validation();
+    test_fps_16_16();
+    test_fb_validate();
+    printf("apple-display-mode: OK\n");
+    return 0;
+}

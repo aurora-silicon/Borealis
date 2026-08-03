@@ -1,10 +1,12 @@
 # Apple DCP Display Coprocessor Driver
 
 ARM64 KMDF scaffold for the T6050 (Mac17,9, M5 Pro) DCP display coprocessor,
-`ACPI\NTAS0020`, Display class. This is a **scaffold, not a working display
-driver**: the three protocol codecs below are ported and host-tested, but
-the WDF glue that would actually drive hardware is deliberately stubbed —
-see "Status" below.
+`ACPI\NTAS0020`, Display class, plus the portable V13.5 DCP support used by
+the J414s (M2 Pro) `AppleDisplay` driver. The standalone KMDF glue remains a
+scaffold, but the shared codecs and runtime are wired into the Display
+driver's opt-in DCP takeover path. Aurora Silicon-owned symbols in these
+modules use the `ASI_`/`asi_` namespace; the `ACPI\NTAS0020` string is kept
+unchanged because it is a firmware hardware identifier.
 
 DCP exposes three separate protocol endpoints, each modeled here as its own
 portable, host-tested module, all riding on the shared RTKit mailbox codec
@@ -12,7 +14,13 @@ and AFK/EPIC ring-framing codec in [`drivers/AppleRtkit/`](../AppleRtkit/):
 
 - **`AppleDcpDcpepCore.c`/`.h`** — classic `dcpep`, the full IOMFB
   shared-memory RPC endpoint (RTKit application endpoint `0x37`) used for
-  modesetting, brightness, and GPU-composited swaps.
+  modesetting, brightness, and GPU-composited swaps. The J414s path also
+  packs the macOS 13.5/V13.5 A407 `swap_start` and A408 `swap_submit_dcp`
+  payloads, including Asahi's three timestamp fields for 120 Hz.
+- **`AppleDcpDcpepRuntimeCore.c`/`.h`** — bounded synchronous dcpep shared-
+  memory runtime, including SetShmem/InitComplete and command ACK handling.
+- **`AppleDcpIbootPolicyCore.c`/`.h`** — J414s 120 Hz timing selection with a
+  60 Hz fallback for non-native or dcpep-unavailable paths.
 - **`AppleDcpDptxCore.c`/`.h`** — `dptx-port`, the remote-port endpoint
   (AFK/EPIC application endpoint `0x2a`) that drives external
   DisplayPort/HDMI over Type-C.
@@ -42,9 +50,9 @@ full byte-level detail)
   unsolicited `OOBCMD` callback is read from the **`OOBCB`** channel buffer,
   not the buffer `OOBCMD`'s own `channel_base` would suggest; the `A###`/
   `D###` tag namespace; and four pinned methods (`A000 late_init_signal`,
-  `D000 did_boot_signal`, `A407 swap_start`, `A408 swap_submit_dcp`) at the
-  framing level only — their argument/return payloads are not modeled (see
-  UNKNOWN).
+  `D000 did_boot_signal`, `A407 swap_start`, `A408 swap_submit_dcp`); A407/A408
+  have fixed V13.5 payload packers for J414s, while other method payloads
+  remain outside the portable codec's scope.
 - **dptx-port**: DCP-calling-AP traffic via a 25-entry `dptx_apcall`
   dispatch table carried in a 68-byte `epic_std_service_ap_call` header,
   with all 25 dispatch indices modeled (typed replies for 11, generic echo
@@ -65,13 +73,14 @@ full byte-level detail)
 
 ## Deliberately out of scope
 
-- Per-method argument/return payload structs for dcpep's `A###`/`D###`
-  tags — firmware-version-fluid throughout `ipc.py`, not modeled at all.
+- Per-method argument/return payload structs for dcpep's other `A###`/`D###`
+  tags — firmware-version-fluid throughout `ipc.py`; only the J414s V13.5
+  A407/A408 path is modeled here.
 - `dptx_phy.c`'s link-rate-to-PHY-clock conversion tables and drive-setting
   register writes, and any per-call side effects (`dptx_phy_activate()`,
   `mdelay(100)`) — live hardware/PHY driver code, not wire framing.
-- Mode-selection policy, fb-size arithmetic, and the 16.16 fixed-point fps
-  conversion for iboot — passed through as opaque already-encoded values.
+- Other display mode-selection policies beyond the J414s 120 Hz/native-geometry
+  gate, fb-size arithmetic, and live panel behavior.
 - The AFK/EPIC ring transport itself (buffer allocation, DART DVA mapping,
   QE-level wrap) and the RTKit mailbox transport underneath it — both are
   `drivers/AppleRtkit/`'s domain, not this driver's.
@@ -80,8 +89,9 @@ full byte-level detail)
 
 All three upstream seam READMEs are explicit that **T6050 (Mac17,9, M5 Pro)
 ships a macOS-26-era DCP firmware newer than anything m1n1's tables cover**.
-Nothing here invents T6050-specific layouts. Left `UNKNOWN` pending a live
-trace/capture:
+Nothing here invents T6050-specific layouts. The J414s V13.5 path is the
+supported M2 Pro target; the following remains `UNKNOWN` pending a live
+T6050 trace/capture:
 
 - Every per-method dcpep argument/return struct, and whether endpoint
   `0x37`/the six-channel shared-region layout is even still correct on
@@ -111,22 +121,16 @@ everything riding the mailbox, is itself `// NEEDS-HARDWARE:` unknown),
 
 **`EvtDeviceD0Entry` returns `STATUS_NOT_IMPLEMENTED`.** This is a
 deliberately different choice from `AppleI2c`/`AppleUart` (which return
-success but stay inert): DCP cannot do anything at all — not even offer an
-inert but present device — because the RTKit mailbox HELLO/EPMAP handshake
-has no MMIO transport implementation anywhere in this tree (no
-apple-mailbox-core/apple-asc-core seam exists yet), the AFK ring buffer has
-nowhere to be allocated or DART-mapped (`apple-dart-core` is a separate,
-also not-yet-scaffolded driver), and none of the three endpoints has a
-bring-up sequence wired to real hardware. `AppleDcpComposeSampleMessages`
-(a small internal helper called from `EvtDeviceD0Entry`) exists only to
-prove at compile time that the three DCP codec headers and the RTKit/AFK
-headers actually interoperate — it does not send anything anywhere.
+success but stay inert): the standalone DCP device still has no WDF bring-up
+sequence wired to real hardware resources. The portable ASC/RTKit/AFK/DART
+cores and the J414s dcpep runtime are now complete and are consumed by
+`AppleDisplay`; `AppleDcpComposeSampleMessages` remains only a compile-time
+interoperability check for this separate KMDF scaffold.
 
-The `.vcxproj` is well-formed and lists every source file, including the
-two shared `drivers/AppleRtkit/` modules by relative path
-(`..\AppleRtkit\AppleRtkitCore.c`, `..\AppleRtkit\AppleAfkCore.c`), but the
-KMDF build is **unverified on this host** — there is no WDK on macOS, so it
-has never actually been compiled or loaded.
+The `.vcxproj` is well-formed and lists the DCP transports, dcpep runtime,
+J414s policy, DART handoff, and shared RTKit/AFK dependencies. The standalone
+KMDF build is still **unverified on this host**; the WDK cross-build verified
+the linked `AppleDisplay` ARM64 package, not a loaded standalone DCP device.
 
 ## Host tests
 

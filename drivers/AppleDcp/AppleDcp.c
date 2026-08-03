@@ -61,7 +61,7 @@ AppleDcpComposeSampleMessages(
 {
     uint64_t hello_ack;
     uint64_t afk_init;
-    uint8_t set_power[NTASI_DCP_IB_SET_POWER_MSG_SIZE];
+    uint8_t set_power[ASI_DCP_IB_SET_POWER_MSG_SIZE];
     uint64_t set_shmem;
 
     /* RTKit management-endpoint HELLO_ACK selecting the max version this
@@ -74,10 +74,10 @@ AppleDcpComposeSampleMessages(
 
     /* iboot SET_POWER(true) request bytes, exactly as they would be copied
      * into an AFK/EPIC command's OOL tx buffer. */
-    (void)ntasi_dcp_ib_set_power_pack(TRUE, set_power);
+    (void)asi_dcp_ib_set_power_pack(TRUE, set_power);
 
     /* dcpep SetShmem announcing a (placeholder, unmapped) shared-region DVA. */
-    set_shmem = ntasi_dcpep_msg_set_shmem(0);
+    set_shmem = asi_dcpep_msg_set_shmem(0);
 
     UNREFERENCED_PARAMETER(hello_ack);
     UNREFERENCED_PARAMETER(afk_init);

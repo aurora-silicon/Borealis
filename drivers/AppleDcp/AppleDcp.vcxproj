@@ -50,17 +50,43 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="AppleDcp.c" />
+    <ClCompile Include="AppleDcpAfkTransportCore.c" />
+    <ClCompile Include="AppleDcpRtkitTransportCore.c" />
+    <ClCompile Include="AppleDcpIbootRuntimeCore.c" />
+    <ClCompile Include="AppleDcpServiceCore.c" />
     <ClCompile Include="AppleDcpDcpepCore.c" />
+    <ClCompile Include="AppleDcpDcpepRuntimeCore.c" />
     <ClCompile Include="AppleDcpDptxCore.c" />
     <ClCompile Include="AppleDcpIbootCore.c" />
+    <ClCompile Include="AppleDcpIbootPolicyCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleRtkitCore.c" />
+    <ClCompile Include="..\AppleRtkit\AppleAscCore.c" />
+    <ClCompile Include="..\AppleRtkit\AppleRtkitRuntimeCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAfkCore.c" />
+    <ClCompile Include="..\AppleRtkit\AppleAfkRuntimeCore.c" />
+    <ClCompile Include="..\AppleDart\AppleDartCore.c" />
+    <ClCompile Include="..\AppleDart\AppleDartHandoffCore.c" />
+    <ClCompile Include="..\AppleDart\AppleDartInheritedLookupCore.c" />
+    <ClCompile Include="..\AppleDart\AppleDartT8110HandoffMmioCore.c" />
     <ClInclude Include="AppleDcp.h" />
+    <ClInclude Include="AppleDcpAfkTransportCore.h" />
+    <ClInclude Include="AppleDcpRtkitTransportCore.h" />
+    <ClInclude Include="AppleDcpIbootRuntimeCore.h" />
+    <ClInclude Include="AppleDcpServiceCore.h" />
     <ClInclude Include="AppleDcpDcpepCore.h" />
+    <ClInclude Include="AppleDcpDcpepRuntimeCore.h" />
     <ClInclude Include="AppleDcpDptxCore.h" />
     <ClInclude Include="AppleDcpIbootCore.h" />
+    <ClInclude Include="AppleDcpIbootPolicyCore.h" />
     <ClInclude Include="..\AppleRtkit\AppleRtkitCore.h" />
+    <ClInclude Include="..\AppleRtkit\AppleAscCore.h" />
+    <ClInclude Include="..\AppleRtkit\AppleRtkitRuntimeCore.h" />
     <ClInclude Include="..\AppleRtkit\AppleAfkCore.h" />
+    <ClInclude Include="..\AppleRtkit\AppleAfkRuntimeCore.h" />
+    <ClInclude Include="..\AppleDart\AppleDartCore.h" />
+    <ClInclude Include="..\AppleDart\AppleDartHandoffCore.h" />
+    <ClInclude Include="..\AppleDart\AppleDartInheritedLookupCore.h" />
+    <ClInclude Include="..\AppleDart\AppleDartT8110HandoffMmioCore.h" />
     <Inf Include="AppleDcp.inx">
       <Architecture>$(InfArch)</Architecture>
       <SpecifyArchitecture>true</SpecifyArchitecture>

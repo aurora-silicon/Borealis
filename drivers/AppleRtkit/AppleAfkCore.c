@@ -298,3 +298,35 @@ int ntasi_epic_cmd_parse(const uint8_t in[NTASI_EPIC_CMD_MSG_SIZE], uint16_t *se
 
     return NTASI_AFK_OK;
 }
+
+int ntasi_epic_cmd_reply_parse(
+    const uint8_t *in, size_t in_size, uint16_t expected_sub_type,
+    int32_t *retcode, uint64_t *rx_dva, uint32_t *rx_len)
+{
+    size_t sub_base = offsetof(struct ntasi_epic_cmd_msg, sub);
+    size_t cmd_base = offsetof(struct ntasi_epic_cmd_msg, cmd);
+    uint16_t sub_type;
+
+    if (in == NULL || retcode == NULL || rx_dva == NULL || rx_len == NULL)
+        return NTASI_AFK_ERR_ARGUMENT;
+    if (in_size < NTASI_EPIC_CMD_MSG_SIZE)
+        return NTASI_AFK_ERR_RANGE;
+    sub_type = get_u16le(in + sub_base +
+                         offsetof(struct ntasi_epic_sub_hdr, type));
+    if (in[offsetof(struct ntasi_epic_hdr, version)] != 2 ||
+        in[sub_base + offsetof(struct ntasi_epic_sub_hdr, version)] != 4 ||
+        in[sub_base + offsetof(struct ntasi_epic_sub_hdr, category)] !=
+            NTASI_EPIC_CAT_REPLY ||
+        get_u32le(in + sub_base +
+                  offsetof(struct ntasi_epic_sub_hdr, length)) !=
+            NTASI_EPIC_CMD_SIZE ||
+        sub_type != expected_sub_type)
+        return NTASI_AFK_ERR_TYPE;
+    *retcode = (int32_t)get_u32le(
+        in + cmd_base + offsetof(struct ntasi_epic_cmd, retcode));
+    *rx_dva = get_u64le(in + cmd_base +
+                        offsetof(struct ntasi_epic_cmd, rxbuf));
+    *rx_len = get_u32le(in + cmd_base +
+                        offsetof(struct ntasi_epic_cmd, rxlen));
+    return NTASI_AFK_OK;
+}

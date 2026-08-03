@@ -1,0 +1,205 @@
+/* SPDX-License-Identifier: MIT */
+#include "AppleDisplayDcpPlatform.h"
+
+static VOID AppleDisplayDcpUnmapAll(
+    _Inout_ PAPPLE_DISPLAY_DCP_PLATFORM Platform)
+{
+    SIZE_T Role;
+
+    for (Role = 0; Role < ASI_DISP_DCP_RESOURCE_COUNT; Role++) {
+        if (Platform->Mmio[Role].Base != NULL) {
+            MmUnmapIoSpace(Platform->Mmio[Role].Base,
+                           Platform->Mmio[Role].Length);
+            RtlZeroMemory(&Platform->Mmio[Role],
+                          sizeof(Platform->Mmio[Role]));
+        }
+    }
+}
+
+NTSTATUS AppleDisplayDcpPlatformPrepare(
+    _In_opt_ PCM_RESOURCE_LIST TranslatedResources,
+    _Out_ PAPPLE_DISPLAY_DCP_PLATFORM Platform)
+{
+    struct asi_disp_dcp_memory_resource
+        Memory[ASI_DISP_DCP_RESOURCE_COUNT];
+    uint32_t Interrupts[ASI_DISP_DCP_INTERRUPT_COUNT];
+    SIZE_T MemoryCount = 0;
+    SIZE_T InterruptCount = 0;
+    ULONG FullIndex;
+    int CoreStatus;
+    SIZE_T Role;
+
+    if (Platform == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(Platform, sizeof(*Platform));
+    if (TranslatedResources == NULL) {
+        return STATUS_NOT_FOUND;
+    }
+    for (FullIndex = 0; FullIndex < TranslatedResources->Count;
+         FullIndex++) {
+        PCM_FULL_RESOURCE_DESCRIPTOR Full =
+            &TranslatedResources->List[FullIndex];
+        ULONG PartialIndex;
+
+        for (PartialIndex = 0;
+             PartialIndex < Full->PartialResourceList.Count;
+             PartialIndex++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR Descriptor =
+                &Full->PartialResourceList.PartialDescriptors[PartialIndex];
+
+            if (Descriptor->Type == CmResourceTypeMemory) {
+                if (MemoryCount >= ASI_DISP_DCP_RESOURCE_COUNT ||
+                    Descriptor->u.Memory.Start.QuadPart < 0) {
+                    return STATUS_DEVICE_CONFIGURATION_ERROR;
+                }
+                Memory[MemoryCount].start =
+                    (uint64_t)Descriptor->u.Memory.Start.QuadPart;
+                Memory[MemoryCount].length = Descriptor->u.Memory.Length;
+                MemoryCount++;
+            } else if (Descriptor->Type == CmResourceTypeInterrupt) {
+                if (InterruptCount >= ASI_DISP_DCP_INTERRUPT_COUNT ||
+                    (Descriptor->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0 ||
+                    (Descriptor->Flags & CM_RESOURCE_INTERRUPT_LATCHED) != 0 ||
+                    Descriptor->ShareDisposition != CmResourceShareDeviceExclusive) {
+                    return STATUS_DEVICE_CONFIGURATION_ERROR;
+                }
+                Interrupts[InterruptCount++] = Descriptor->u.Interrupt.Vector;
+            }
+        }
+    }
+    if (MemoryCount == 0 && InterruptCount == 0) {
+        return STATUS_NOT_FOUND;
+    }
+    CoreStatus = asi_disp_dcp_resources_validate(
+        Memory, MemoryCount, Interrupts, InterruptCount, &Platform->Inventory);
+    if (CoreStatus != ASI_DISP_DCP_RESOURCE_OK) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    for (Role = 0; Role < ASI_DISP_DCP_RESOURCE_COUNT; Role++) {
+        Platform->Mmio[Role].PhysicalAddress.QuadPart =
+            (LONGLONG)Platform->Inventory.memory[Role].start;
+        Platform->Mmio[Role].Length =
+            (SIZE_T)Platform->Inventory.memory[Role].length;
+        Platform->Mmio[Role].Base = MmMapIoSpaceEx(
+            Platform->Mmio[Role].PhysicalAddress,
+            Platform->Mmio[Role].Length, PAGE_READWRITE | PAGE_NOCACHE);
+        if (Platform->Mmio[Role].Base == NULL) {
+            AppleDisplayDcpUnmapAll(Platform);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    if (!NT_SUCCESS(AppleDisplayDartPlatformAttach(
+            &Platform->DcpDart,
+            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DCP_DART].Base,
+            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DCP_DART].Length,
+            APPLE_DISPLAY_DCP_DART_SID)) ||
+        !NT_SUCCESS(AppleDisplayDartPlatformAttach(
+            &Platform->ScanoutDart,
+            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Base,
+            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Length,
+            APPLE_DISPLAY_SCANOUT_DART_SID))) {
+        (void)AppleDisplayDartPlatformRelease(&Platform->ScanoutDart);
+        (void)AppleDisplayDartPlatformRelease(&Platform->DcpDart);
+        AppleDisplayDcpUnmapAll(Platform);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (!NT_SUCCESS(AppleDisplayRtkitPlatformPrepare(
+            &Platform->Rtkit,
+            Platform->Mmio[ASI_DISP_DCP_RESOURCE_REG3].Base,
+            Platform->Mmio[ASI_DISP_DCP_RESOURCE_REG3].Length,
+            &Platform->DcpDart))) {
+        (void)AppleDisplayDartPlatformRelease(&Platform->ScanoutDart);
+        (void)AppleDisplayDartPlatformRelease(&Platform->DcpDart);
+        AppleDisplayDcpUnmapAll(Platform);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Platform->PollingOnly = Platform->Inventory.polling_only ? TRUE : FALSE;
+    Platform->InterruptsReady =
+        Platform->Inventory.interrupts_ready ? TRUE : FALSE;
+    Platform->Present = TRUE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayDcpPlatformRelease(
+    _Inout_ PAPPLE_DISPLAY_DCP_PLATFORM Platform)
+{
+    NTSTATUS Status;
+
+    if (Platform == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Status = AppleDisplayRtkitPlatformRelease(&Platform->Rtkit);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    Status = AppleDisplayDartPlatformRelease(&Platform->ScanoutDart);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    Status = AppleDisplayDartPlatformRelease(&Platform->DcpDart);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    AppleDisplayDcpUnmapAll(Platform);
+    RtlZeroMemory(Platform, sizeof(*Platform));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayDcpPlatformAdoptInheritedFramebuffer(
+    _Inout_ PAPPLE_DISPLAY_DCP_PLATFORM Platform,
+    _In_ PHYSICAL_ADDRESS PhysicalAddress, _In_ SIZE_T Length,
+    _In_ uint32_t Stride, _In_ uint32_t Width, _In_ uint32_t Height)
+{
+    uint64_t DcpDva;
+    uint64_t ScanoutDva;
+    NTSTATUS Status;
+
+    if (Platform == NULL || !Platform->Present ||
+        PhysicalAddress.QuadPart <= 0 || Length == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Platform->InheritedFramebufferReady = FALSE;
+    Platform->InheritedFramebufferDva = 0;
+    Platform->InheritedFramebufferLength = 0;
+    Status = AppleDisplayDartPlatformFindInheritedMapping(
+        &Platform->DcpDart, (uint64_t)PhysicalAddress.QuadPart,
+        (uint64_t)Length, &DcpDva);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    Status = AppleDisplayDartPlatformFindInheritedMapping(
+        &Platform->ScanoutDart, (uint64_t)PhysicalAddress.QuadPart,
+        (uint64_t)Length, &ScanoutDva);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    if (DcpDva != ScanoutDva) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Platform->InheritedFramebufferDva = DcpDva;
+    Platform->InheritedFramebufferLength = Length;
+    Status = AppleDisplayRtkitPlatformConfigureSurface(
+        &Platform->Rtkit, DcpDva, Stride, Width, Height);
+    if (!NT_SUCCESS(Status)) {
+        Platform->InheritedFramebufferDva = 0;
+        Platform->InheritedFramebufferLength = 0;
+        return Status;
+    }
+    Platform->InheritedFramebufferReady = TRUE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AppleDisplayDcpPlatformDiscoverInheritedFramebuffer(
+    _In_ PAPPLE_DISPLAY_DCP_PLATFORM Platform, _In_ uint64_t MinimumLength,
+    _Out_ PHYSICAL_ADDRESS *PhysicalAddress, _Out_ uint64_t *DeviceAddress,
+    _Out_ uint64_t *MappedLength)
+{
+    if (Platform == NULL || PhysicalAddress == NULL || DeviceAddress == NULL ||
+        MappedLength == NULL || !Platform->Present || MinimumLength == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return AppleDisplayDartPlatformFindUniqueCommonMapping(
+        &Platform->DcpDart, &Platform->ScanoutDart, MinimumLength,
+        PhysicalAddress, DeviceAddress, MappedLength);
+}

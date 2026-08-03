@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: MIT
+; AppleDisplay: WDDM 1.2 display-only driver for the J414s inherited
+; framebuffer (rung (a) of docs/j414s-display-driver.md).  Binds the
+; proposed ACPI display adapter device ACPI\NTAS0070 -- see
+; integration/hardware/m2-pro/display/ for the SSDT that must exist before
+; this INF can ever match.  StartType=3 (demand): the boot display stays
+; BasicDisplay until this driver starts, so a broken package can never cost
+; the working screen.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Display
+ClassGuid = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+DriverVer = 07/29/2026,0.3.9.0
+CatalogFile = AppleDisplay.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleDisplay.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleDisplay.DeviceDesc% = AppleDisplay_Install, ACPI\NTAS0070
+
+[AppleDisplay_Install.NT]
+FeatureScore = D6
+CopyFiles = DriverCopyFiles
+AddReg = AppleDisplay_Parameters
+
+[AppleDisplay_Parameters]
+; Hardware-validation gate. The inherited POST-only path remains the default
+; until RTKit/iboot takeover has passed the J414s F6 boot procedure.
+HKR, Parameters, EnableDcpTakeover, 0x00010001, 0
+
+[DriverCopyFiles]
+AppleDisplay.sys
+
+[AppleDisplay_Install.NT.Services]
+AddService = AppleDisplay, %SPSVCINST_ASSOCSERVICE%, AppleDisplay_Service
+
+[AppleDisplay_Service]
+DisplayName = %AppleDisplay.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleDisplay.sys
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "NTASP"
+ManufacturerName = "NTASP"
+DiskName = "NTASP Apple display-only driver"
+AppleDisplay.DeviceDesc = "Apple internal display (display-only)"
+AppleDisplay.ServiceDesc = "Apple display-only driver"

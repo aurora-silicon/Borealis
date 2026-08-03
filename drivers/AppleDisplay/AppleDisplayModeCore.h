@@ -1,0 +1,151 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ASI_APPLE_DISPLAY_MODE_CORE_H
+#define ASI_APPLE_DISPLAY_MODE_CORE_H
+
+/*
+ * J414s display mode/timing core, host-testable seam: the single source of
+ * truth for the panel geometry the WDDM display-only KMD advertises, for the
+ * synthesized EDID's compatibility timing descriptor, and for the native
+ * 120 Hz VidPN source/target mode table.
+ *
+ * Pinned inherited-framebuffer geometry (J414s, MacBook Pro 14" M2 Pro,
+ * T6020).  Ground truth, not invention:
+ *   - m1n1 selects the DCP-reported 3024x1964 timing and rewrites boot args
+ *     to BGRA32 with stride 12096; Mu SimpleFbDxe publishes that exact
+ *     one-mode GOP (WIP.md:75-84 "Display note", commits 474037b/c375f56).
+ *   - The live hardware capture tool defaults encode the same contract:
+ *     base=0x103DF798000 width=3024 height=1964 stride=12096 BGRA32
+ *     (tools/m1n1-windows-debug.py:4264-4269, win_capture_framebuffer).
+ *   - 3024 * 4 = 12096 == stride: the scanout is packed, no row padding.
+ *
+ * The physical base address is BOOT-SPECIFIC (it is iBoot's /vram carveout
+ * for that boot, propagated through m1n1's boot-args video rewrite,
+ * m1n1 src/display.c:586-606) and therefore deliberately NOT a constant
+ * here: the KMD must take it from the POST display path
+ * (DxgkCbAcquirePostDisplayOwnership) or from the ACPI display device's
+ * memory resource, never from a compiled-in number.
+ *
+ * The blanking/timing numbers this module synthesizes use the SAME invented
+ * reduced-blanking values Mu's SimpleFbDxe already ships in the synthesized
+ * APP1414 EDID (SimpleFbDxe.c:184-257, Mu clone mu-j414s-10core-alias37
+ * commit 62e52ef: HBlank=80 with 24/32 front-porch/width, VBlank=24 with
+ * 3/6). The compatibility EDID is intentionally built at 60 Hz so its
+ * 16-bit EDID pixel-clock field remains representable. The native VidPN/DCP
+ * timing uses the same geometry at 120 Hz and keeps its wider pixel-clock
+ * value in this core. DCP owns the real panel timing; these values describe
+ * the mode Windows should select and the timestamped swap policy.
+ *
+ * Pure C11, no WDK/UEFI/MMIO dependency, no dynamic allocation; mirrors the
+ * drivers/AppleDcp *Core module conventions.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* ---- Pinned J414s inherited-framebuffer geometry (see header comment) ---- */
+
+#define ASI_DISP_J414S_WIDTH   3024u
+#define ASI_DISP_J414S_HEIGHT  1964u
+#define ASI_DISP_J414S_STRIDE  12096u /* == width * 4, packed BGRA32 */
+#define ASI_DISP_J414S_BPP     32u
+#define ASI_DISP_J414S_FB_SIZE ((uint64_t)ASI_DISP_J414S_STRIDE * ASI_DISP_J414S_HEIGHT)
+
+/* Panel physical image size, as already shipped in the Mu EDID
+ * (SimpleFbDxe.c:369: SimpleFbBuildEdid(w, h, 302, 196)) and matching the
+ * Asahi J414 panel node (t6020-j414s.dts:28-33: 302 x 196 mm).
+ * 3024 px / 302 mm = 254 ppi. */
+#define ASI_DISP_J414S_WIDTH_MM  302u
+#define ASI_DISP_J414S_HEIGHT_MM 196u
+
+/* J414s' native ProMotion timing.  Asahi's workaround uses the 120 Hz
+ * timing entry plus non-zero timestamps in each dcpep A408 swap. */
+#define ASI_DISP_J414S_REFRESH_HZ 120u
+
+/* ---- Status codes (drivers/AppleDcp convention) ---- */
+
+enum asi_disp_status {
+    ASI_DISP_OK = 0,
+    ASI_DISP_ERR_ARGUMENT = -1, /* NULL pointer where a value was required */
+    ASI_DISP_ERR_RANGE = -2,    /* geometry/timing out of representable range */
+};
+
+/* ---- Timing model ---- */
+
+struct asi_disp_timing {
+    uint32_t pclk_10khz; /* pixel clock in 10 kHz units (EDID DTD unit) */
+    uint16_t hactive;
+    uint16_t hblank;
+    uint16_t hfront;     /* hsync offset from active end */
+    uint16_t hsync;      /* hsync pulse width */
+    uint16_t vactive;
+    uint16_t vblank;
+    uint16_t vfront;
+    uint16_t vsync;
+    bool hpol_positive;
+    bool vpol_positive;
+};
+
+/* Validate internal consistency: nonzero actives/clock, sync+porch fit in
+ * blank, and every geometry field fits its EDID DTD bit width.  The timing
+ * pixel clock is kept wider than the EDID field because 3024x1964@120 Hz is
+ * a valid WDDM/DCP mode but exceeds EDID 1.4's 16-bit 10-kHz clock field. */
+int asi_disp_timing_validate(const struct asi_disp_timing *t);
+
+/* Totals. Reject NULL/invalid. */
+int asi_disp_timing_htotal(const struct asi_disp_timing *t, uint32_t *out);
+int asi_disp_timing_vtotal(const struct asi_disp_timing *t, uint32_t *out);
+
+/* Vertical refresh in millihertz:
+ * pclk_10khz * 10_000 * 1000 / (htotal * vtotal), 64-bit intermediate,
+ * truncated.  For the J414s native timing this is 119_999 mHz. */
+int asi_disp_timing_refresh_millihz(const struct asi_disp_timing *t, uint32_t *out);
+
+/* WDDM VSYNCFREQ-style exact rational: numerator = pixel clock in Hz,
+ * denominator = htotal * vtotal. */
+int asi_disp_timing_vsync_ratio(const struct asi_disp_timing *t, uint32_t *num,
+                                  uint32_t *den);
+
+/* DCP 16.16 fixed-point fps encoding for a whole-Hz rate (m1n1
+ * src/display.c:133 treats fps as 16.16; rung (b) SET_MODE consumes this).
+ * Rejects rates that do not fit 16 bits. */
+int asi_disp_fps_16_16(uint32_t refresh_hz, uint32_t *out);
+
+/*
+ * Synthesize the Mu-SimpleFbDxe reduced-blanking timing for
+ * width x height @ refresh: HBlank=80 (front 24, sync 32, back 24),
+ * VBlank=24 (front 3, sync 6, back 15), both sync polarities positive,
+ * pixel clock = ((width+80) * (height+24) * refresh) / 10000 TRUNCATED --
+ * byte-for-byte the arithmetic of SimpleFbBuildEdid (SimpleFbDxe.c:192-196,
+ * 227-244), reproduced exactly rather than "improved" so the KMD EDID DTD
+ * equals the firmware EDID DTD.  Rejects results that do not fit the DTD
+ * field widths.
+ */
+int asi_disp_timing_mu_rb(uint32_t width, uint32_t height, uint32_t refresh_hz,
+                            struct asi_disp_timing *out);
+
+/* The canonical J414s native timing: mu_rb(3024, 1964, 120).
+ * Expected (host-tested): pclk_10khz=74049 (740.49 MHz), htotal=3104,
+ * vtotal=1988, refresh 119_999 mHz. */
+int asi_disp_timing_j414s_native(struct asi_disp_timing *out);
+
+/* ---- Inherited framebuffer geometry validation ---- */
+
+/*
+ * Accept an inherited-framebuffer report (from AcquirePostDisplayOwnership
+ * or the ACPI fallback) only if it is internally consistent: nonzero
+ * width/height, stride >= width*4, stride a multiple of 4, and
+ * stride*height <= region_size (pass region_size = 0 to skip the region
+ * check).  Mirrors SimpleFbDxe's own sanity gate (SimpleFbDxe.c:289-296).
+ * This is the fail-closed gate before the KMD touches a single framebuffer
+ * byte.
+ */
+int asi_disp_fb_validate(uint32_t width, uint32_t height, uint32_t stride,
+                           uint64_t region_size);
+
+/* True iff the report is exactly the pinned J414s geometry (used to decide
+ * whether to advertise the canonical native timing or fall back to a bare
+ * inherited mode with no native-timing claim). */
+bool asi_disp_fb_is_j414s_native(uint32_t width, uint32_t height, uint32_t stride);
+
+#endif

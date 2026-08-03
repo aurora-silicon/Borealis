@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|ARM64">
+      <Configuration>Debug</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{7A1B44E0-52D3-4E42-9F0E-1C6C2B414A70}</ProjectGuid>
+    <RootNamespace>AppleDisplay</RootNamespace>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
+    <TargetVersion>Windows10</TargetVersion>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <DriverTargetPlatform>Windows Driver</DriverTargetPlatform>
+    <DriverType>WDM</DriverType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <ConfigurationType>Driver</ConfigurationType>
+  </PropertyGroup>
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
+    <TargetVersion>Windows10</TargetVersion>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <DriverTargetPlatform>Windows Driver</DriverTargetPlatform>
+    <DriverType>WDM</DriverType>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <ConfigurationType>Driver</ConfigurationType>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <OutDir>$(IntDir)</OutDir>
+    <TargetName>AppleDisplay</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <BufferSecurityCheck>true</BufferSecurityCheck>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>displib.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <EntryPointSymbol>DriverEntry</EntryPointSymbol>
+    </Link>
+    <DriverSign>
+      <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
+    </DriverSign>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="AppleDisplay.c" />
+    <ClCompile Include="AppleDisplayDartPlatform.c" />
+    <ClCompile Include="AppleDisplayDcpPlatform.c" />
+    <ClCompile Include="AppleDisplayDcpResourceCore.c" />
+    <ClCompile Include="AppleDisplayRtkitPlatform.c" />
+    <ClCompile Include="AppleDisplayModeCore.c" />
+    <ClCompile Include="AppleDisplayEdidCore.c" />
+    <ClCompile Include="AppleDisplayPresentCore.c" />
+    <ClCompile Include="AppleDisplayScanoutMapCore.c" />
+    <ClCompile Include="AppleDisplayScanoutStateCore.c" />
+    <ClCompile Include="..\AppleDart\AppleDartCore.c" />
+    <ClCompile Include="..\AppleDart\AppleDartHandoffCore.c" />
+    <ClCompile Include="..\AppleDart\AppleDartInheritedLookupCore.c" />
+    <ClCompile Include="..\AppleDart\AppleDartT8110HandoffMmioCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpRtkitTransportCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpAfkTransportCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpIbootCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpIbootPolicyCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpIbootRuntimeCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpServiceCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpDcpepCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpDcpepRuntimeCore.c" />
+    <ClCompile Include="..\AppleRtkit\AppleAfkCore.c" />
+    <ClCompile Include="..\AppleRtkit\AppleAfkRuntimeCore.c" />
+    <ClCompile Include="..\AppleRtkit\AppleAscCore.c" />
+    <ClCompile Include="..\AppleRtkit\AppleRtkitCore.c" />
+    <ClCompile Include="..\AppleRtkit\AppleRtkitRuntimeCore.c" />
+    <ClInclude Include="AppleDisplay.h" />
+    <ClInclude Include="AppleDisplayDiagnostics.h" />
+    <ClInclude Include="AppleDisplayStartTelemetry.h" />
+    <ClInclude Include="AppleDisplayDartPlatform.h" />
+    <ClInclude Include="AppleDisplayDcpPlatform.h" />
+    <ClInclude Include="AppleDisplayDcpResourceCore.h" />
+    <ClInclude Include="AppleDisplayRtkitPlatform.h" />
+    <ClInclude Include="AppleDisplayModeCore.h" />
+    <ClInclude Include="AppleDisplayEdidCore.h" />
+    <ClInclude Include="AppleDisplayPresentCore.h" />
+    <ClInclude Include="AppleDisplayScanoutMapCore.h" />
+    <ClInclude Include="AppleDisplayScanoutStateCore.h" />
+    <ClInclude Include="AppleDisplayGpuInterface.h" />
+    <ClInclude Include="..\AppleDart\AppleDartCore.h" />
+    <ClInclude Include="..\AppleDart\AppleDartHandoffCore.h" />
+    <ClInclude Include="..\AppleDart\AppleDartInheritedLookupCore.h" />
+    <ClInclude Include="..\AppleDart\AppleDartT8110HandoffMmioCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpRtkitTransportCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpAfkTransportCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpIbootCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpIbootPolicyCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpIbootRuntimeCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpServiceCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpDcpepCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpDcpepRuntimeCore.h" />
+    <ClInclude Include="..\AppleRtkit\AppleAfkCore.h" />
+    <ClInclude Include="..\AppleRtkit\AppleAfkRuntimeCore.h" />
+    <ClInclude Include="..\AppleRtkit\AppleAscCore.h" />
+    <ClInclude Include="..\AppleRtkit\AppleRtkitCore.h" />
+    <ClInclude Include="..\AppleRtkit\AppleRtkitRuntimeCore.h" />
+    <Inf Include="AppleDisplay.inx">
+      <Architecture>$(InfArch)</Architecture>
+      <SpecifyArchitecture>true</SpecifyArchitecture>
+      <CopyOutput>$(IntDir)\AppleDisplay.inf</CopyOutput>
+    </Inf>
+    <FilesToPackage Include="$(TargetPath)" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

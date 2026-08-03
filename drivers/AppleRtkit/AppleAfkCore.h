@@ -406,4 +406,9 @@ int ntasi_epic_cmd_parse(const uint8_t in[NTASI_EPIC_CMD_MSG_SIZE], uint16_t *se
                           uint16_t *sub_type, uint64_t *tx_dva, uint32_t *tx_len, uint64_t *rx_dva,
                           uint32_t *rx_len);
 
+/* Validate a CAT_REPLY command descriptor and extract its result buffer. */
+int ntasi_epic_cmd_reply_parse(
+    const uint8_t *in, size_t in_size, uint16_t expected_sub_type,
+    int32_t *retcode, uint64_t *rx_dva, uint32_t *rx_len);
+
 #endif
