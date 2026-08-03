@@ -21,7 +21,7 @@ WINDOWS_READERS = (
     "win_wireless_dart", "win_msi", "win_irq_arbiter", "win_aic_aliases",
     "win_ef", "win_capture_framebuffer", "win_push",
 )
-BUILTIN_SOURCE = Path(__file__).with_name("windows_kernel_readers.py")
+BUILTIN_SOURCE = Path(__file__).with_name("windows_kernel_readers.py").resolve()
 
 
 def _loaded_names(node: ast.AST) -> set[str]:

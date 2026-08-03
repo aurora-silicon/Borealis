@@ -201,7 +201,8 @@
     "1": "warm -- coprocessor was executing and was woken, run bit untouched",
     "2": "cold -- halted on entry, ps_ans2 reset performed before release",
     "3": "cold WITHOUT reset -- halted on entry and no ps_ans2 word available",
-    "4": "warm boot failed, then stopped + reset + cold boot"
+    "4": "warm boot failed, then stopped + reset + cold boot",
+    "5": "adopt-live -- ASC run bit set AND BOOT_STATUS OK at entry: RTKit boot skipped entirely (no wake, no reset, no HELLO wait); the inherited firmware session is taken as given and the driver goes straight to the NVMe controller"
   },
   "rtkit_boot_steps": {
     "0": "idle",
@@ -335,5 +336,46 @@
   "find_adapter_result_values": {
     "_comment": "Values this driver mints itself, outside every SP_RETURN_* code.",
     "-1020": "an aperture did not map to a usable kernel VA; MapResources refused rather than dereferencing it. Compare *_base_va against *_aperture_physical and read aperture_map_flags."
+  },
+
+  "_generated_enum_note": "apple_nvme_start_stages and ntasi_ans_controller_substages are GENERATED from the C enums in drivers/AppleNvme/AppleNvme.c and drivers/AppleNvme/AppleNvmeControllerCore.h. tests/test_apple_nvme_telemetry_layout.py re-derives them from those sources and fails if they drift. Do not hand-edit: the C enums are the single source, which is the whole point -- this record exists because a second hand-maintained copy of the offsets was quietly wrong once already.",
+  "apple_nvme_start_stages": {
+    "1": "AppleNvmeStartControllerMemory",
+    "2": "AppleNvmeStartPmgrApcieSt",
+    "3": "AppleNvmeStartPmgrAns2",
+    "4": "AppleNvmeStartPmgrApcieStSys",
+    "5": "AppleNvmeStartPmgrApcieSt1Sys",
+    "6": "AppleNvmeStartSartInit",
+    "7": "AppleNvmeStartAscInit",
+    "8": "AppleNvmeStartAscColdStop",
+    "9": "AppleNvmeStartPmgrAssert",
+    "10": "AppleNvmeStartPmgrDeassert",
+    "11": "AppleNvmeStartRtkitInit",
+    "12": "AppleNvmeStartRtkitBoot",
+    "13": "AppleNvmeStartAnsStart",
+    "14": "AppleNvmeStartBlockInit",
+    "15": "AppleNvmeStartIdentifyNamespace",
+    "16": "AppleNvmeStartPmgrValidate",
+    "17": "AppleNvmeStartPmgrSequence",
+    "18": "AppleNvmeStartPmgrPreflight"
+  },
+  "ntasi_ans_controller_substages": {
+    "0": "NTASI_ANS_SUBSTAGE_NONE",
+    "1": "NTASI_ANS_SUBSTAGE_BOOT_STATUS_WAIT",
+    "2": "NTASI_ANS_SUBSTAGE_LINEAR_CONFIG",
+    "3": "NTASI_ANS_SUBSTAGE_DISABLE_REQUEST",
+    "4": "NTASI_ANS_SUBSTAGE_DISABLE_WAIT",
+    "5": "NTASI_ANS_SUBSTAGE_ADMIN_QUEUE_PROGRAM",
+    "6": "NTASI_ANS_SUBSTAGE_NVMMU_TCB_PROGRAM",
+    "7": "NTASI_ANS_SUBSTAGE_CAP_INITIAL_READ",
+    "8": "NTASI_ANS_SUBSTAGE_CC_CONFIG_WRITE",
+    "9": "NTASI_ANS_SUBSTAGE_CAP_REREAD",
+    "10": "NTASI_ANS_SUBSTAGE_CC_ENABLE_WRITE",
+    "11": "NTASI_ANS_SUBSTAGE_CC_READY_WAIT",
+    "12": "NTASI_ANS_SUBSTAGE_CREATE_IOCQ_WAIT",
+    "13": "NTASI_ANS_SUBSTAGE_CREATE_IOSQ_WAIT",
+    "14": "NTASI_ANS_SUBSTAGE_IDENTIFY_WAIT",
+    "15": "NTASI_ANS_SUBSTAGE_ADMIN_COMMAND_WAIT",
+    "16": "NTASI_ANS_SUBSTAGE_IO_COMMAND_WAIT"
   }
 }

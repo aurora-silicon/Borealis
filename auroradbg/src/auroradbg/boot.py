@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import pty
+import re
+import signal
 import subprocess
 import threading
 import time
@@ -116,9 +118,17 @@ class BootManager:
 
     def _pin_left_usb3_artifact(
         self, profile: str, mu_artifacts: Path | None, *,
-        usb3_right: bool | None, usb3_left: bool,
+        usb3_right: bool | None, usb3_left: bool, usb4_left: bool = False,
     ) -> Path | None:
-        """Select the sealed first-acceptance FD for the exact left-only run."""
+        """Select the sealed first-acceptance FD for the exact left-only run.
+
+        `usb4_left` is accepted because both call sites forward it, and it
+        MATTERS rather than being decorative: the sealed FD pinned here is the
+        left-port direct-USB3 acceptance artifact, so a USB4-left run must not
+        receive it. The two are already mutually exclusive at the launcher
+        (see the usb3_left/usb4_left check in `_command`), and the guard below
+        keeps this selection consistent with that.
+        """
         candidate = self.target.left_usb3_acceptance
         effective_right = (
             not profile.endswith("-no-xhc2")
@@ -130,10 +140,70 @@ class BootManager:
             candidate is not None
             and profile == candidate.profile
             and usb3_left
+            and not usb4_left
             and not effective_right
         ):
             return Path(mu_artifacts) if mu_artifacts is not None else candidate.mu_artifacts
         return mu_artifacts
+
+    def _winpe_errors(
+        self,
+        winpe_image: Path | None,
+        winpe_image_sha256: str | None,
+    ) -> list[str]:
+        """Fail closed on any requested RAM disk that would not actually boot.
+
+        A boot payload must never be silently dropped. Historically the WinPE
+        image was passed only through `AURORA_WINPE_IMAGE` in the *client's*
+        environment, which the daemon never sees, so `boot validate` reported
+        PASS while the launcher appended no RAM disk at all and Mu fell through
+        to the internal ESP. Both halves are now explicit argv, and anything
+        incomplete or mismatched is a hard error rather than a silent drop.
+        """
+        if winpe_image is None and winpe_image_sha256 is None:
+            return []
+        errors = []
+        if winpe_image is None or winpe_image_sha256 is None:
+            return [
+                "WinPE RAM disk requires both --winpe-image and "
+                "--winpe-image-sha256; refusing to boot with a partial pin"
+            ]
+        image = Path(winpe_image)
+        if not image.is_file():
+            errors.append(f"WinPE RAM disk image is missing: {image}")
+        if not re.fullmatch(r"[0-9a-f]{64}", winpe_image_sha256 or ""):
+            errors.append(
+                "WinPE RAM disk --winpe-image-sha256 must be 64 lowercase hex "
+                f"characters, got {winpe_image_sha256!r}"
+            )
+        if errors:
+            return errors
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        if digest != winpe_image_sha256:
+            errors.append(
+                f"WinPE RAM disk SHA-256 mismatch for {image}: expected "
+                f"{winpe_image_sha256}, measured {digest}"
+            )
+            return errors
+        # A correct-but-unbootable image is just as wasteful as a missing one.
+        # Mu's BootRamdiskHelperDxe only sets BootNext once it finds the exact
+        # VirtualDisk/HD(1,GPT) data child, and EDK2's PartitionDxe only
+        # publishes that child for a GPT-partitioned disk. A bare FAT volume
+        # registers as a RAM disk and then dead-ends in ConnectController with
+        # EFI_NOT_FOUND, so the firmware silently boots the internal ESP
+        # instead. Require the GPT signature at LBA1 up front.
+        with image.open("rb") as stream:
+            stream.seek(512)
+            gpt_signature = stream.read(8)
+        if gpt_signature != b"EFI PART":
+            errors.append(
+                f"WinPE RAM disk {image} is not GPT-partitioned: LBA1 holds "
+                f"{gpt_signature!r}, expected b'EFI PART'. A flat FAT image "
+                "cannot publish the VirtualDisk/HD(1,GPT) child Mu requires, "
+                "so the target would silently boot the internal ESP instead. "
+                "Wrap it with tools/wrap-fat-ramdisk-gpt.py."
+            )
+        return errors
 
     def _command(
         self,
@@ -141,6 +211,8 @@ class BootManager:
         *,
         m1n1_artifacts: Path | None = None,
         mu_artifacts: Path | None = None,
+        winpe_image: Path | None = None,
+        winpe_image_sha256: str | None = None,
         validate=False,
     ) -> list[str]:
         m1n1_artifacts, mu_artifacts = self._artifact_paths(
@@ -152,6 +224,15 @@ class BootManager:
             "--m1n1-artifacts", str(m1n1_artifacts),
             "--mu-artifacts", str(mu_artifacts),
         ]
+        # The launcher already implements `--winpe-image FILE
+        # --winpe-image-sha256 HEX`; it verifies the digest itself and appends
+        # the prepared FAT RAM disk to the Mu payload. ABG has to actually
+        # emit them, otherwise no RAM disk is ever published to Mu's BDS.
+        if winpe_image is not None and winpe_image_sha256 is not None:
+            command += [
+                "--winpe-image", str(winpe_image),
+                "--winpe-image-sha256", str(winpe_image_sha256),
+            ]
         if validate:
             command.append("--validate-only")
         return command
@@ -159,6 +240,7 @@ class BootManager:
     def _environment(
         self, profile: str | None = None, *, usb3_right: bool | None = None,
         usb3_left: bool = False,
+        usb4_left: bool = False,
     ) -> dict:
         env = os.environ.copy()
         source = Path(__file__).resolve().parents[1]
@@ -204,7 +286,22 @@ class BootManager:
             # never cause its PHY/PIPE handoff to be armed.
             usb3_right = False
         env["AURORADBG_USB3_RIGHT"] = "1" if usb3_right else "0"
+        # Left USB4 tunnel is a DIFFERENT transport from left direct USB3,
+        # not a stronger version of it.  They drive different PIPE mux values
+        # (0x11 vs 0x08) on the same port and are mutually exclusive; the
+        # dual-port end state is USB4 left + direct USB3 right.
+        #
+        # Plumbed explicitly all the way to the child environment rather than
+        # inferred from the profile name, because a knob that is accepted at
+        # the CLI but never reaches _command() validates clean and silently
+        # does nothing.
+        if usb3_left and usb4_left:
+            raise ValueError(
+                "left port cannot be both direct USB3 and a USB4 tunnel: "
+                "they are different PIPE mux values on the same PHY"
+            )
         env["AURORADBG_USB3_LEFT"] = "1" if usb3_left else "0"
+        env["AURORADBG_USB4_LEFT"] = "1" if usb4_left else "0"
         # The compact preload above is the sole owner of these handoffs.
         env["NTASI_ATCPHY_ARM_GUEST_USB3"] = env["AURORADBG_USB3_RIGHT"]
         env["NTASI_ATCPHY_PIPE_POLICY"] = "defer"
@@ -216,20 +313,24 @@ class BootManager:
         *,
         m1n1_artifacts: Path | None = None,
         mu_artifacts: Path | None = None,
+        winpe_image: Path | None = None,
+        winpe_image_sha256: str | None = None,
         usb3_right: bool | None = None,
         usb3_left: bool = False,
+        usb4_left: bool = False,
     ) -> dict:
         mu_artifacts = self._pin_left_usb3_artifact(
             profile, mu_artifacts,
-            usb3_right=usb3_right, usb3_left=usb3_left,
+            usb3_right=usb3_right, usb3_left=usb3_left, usb4_left=usb4_left,
         )
         m1n1_artifacts, mu_artifacts = self._artifact_paths(
             profile, m1n1_artifacts, mu_artifacts
         )
         env = self._environment(
-            profile, usb3_right=usb3_right, usb3_left=usb3_left
+            profile, usb3_right=usb3_right, usb3_left=usb3_left, usb4_left=usb4_left
         )
-        contract_errors = self._source_contract_errors(env)
+        contract_errors = self._winpe_errors(winpe_image, winpe_image_sha256)
+        contract_errors.extend(self._source_contract_errors(env))
         contract_errors.extend(self._mu_usb3_contract_errors(mu_artifacts, env))
         contract_errors.extend(
             self._left_usb3_acceptance_errors(profile, mu_artifacts, env)
@@ -247,6 +348,8 @@ class BootManager:
                 profile,
                 m1n1_artifacts=m1n1_artifacts,
                 mu_artifacts=mu_artifacts,
+                winpe_image=winpe_image,
+                winpe_image_sha256=winpe_image_sha256,
                 validate=True,
             ), cwd=self.config.drivers,
             env=env, check=False, capture_output=True, text=True,
@@ -380,8 +483,11 @@ class BootManager:
         *,
         usb3_right: bool | None = None,
         usb3_left: bool = False,
+        usb4_left: bool = False,
         m1n1_artifacts: Path | None = None,
         mu_artifacts: Path | None = None,
+        winpe_image: Path | None = None,
+        winpe_image_sha256: str | None = None,
     ) -> dict:
         with self._lock:
             if self._process and self._process.poll() is None:
@@ -396,7 +502,7 @@ class BootManager:
                 )
             mu_artifacts = self._pin_left_usb3_artifact(
                 profile, mu_artifacts,
-                usb3_right=usb3_right, usb3_left=usb3_left,
+                usb3_right=usb3_right, usb3_left=usb3_left, usb4_left=usb4_left,
             )
             m1n1_artifacts, mu_artifacts = self._artifact_paths(
                 profile, m1n1_artifacts, mu_artifacts
@@ -405,8 +511,11 @@ class BootManager:
                 profile,
                 m1n1_artifacts=m1n1_artifacts,
                 mu_artifacts=mu_artifacts,
+                winpe_image=winpe_image,
+                winpe_image_sha256=winpe_image_sha256,
                 usb3_right=usb3_right,
                 usb3_left=usb3_left,
+                usb4_left=usb4_left,
             )
             if not validation["valid"]:
                 raise RuntimeError(validation["output"])
@@ -425,11 +534,14 @@ class BootManager:
                         profile,
                         m1n1_artifacts=m1n1_artifacts,
                         mu_artifacts=mu_artifacts,
+                        winpe_image=winpe_image,
+                        winpe_image_sha256=winpe_image_sha256,
                     ), cwd=self.config.drivers,
                     env=self._environment(
                         profile,
                         usb3_right=usb3_right,
                         usb3_left=usb3_left,
+                        usb4_left=usb4_left,
                     ),
                     stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True,
                 )
@@ -440,6 +552,14 @@ class BootManager:
                 raise
             os.close(slave)
             self._process = process
+            # When a RAM disk is requested it is the ONLY intended boot target.
+            # Mu's BDS otherwise falls through to the internal ESP, which today
+            # boots a known-broken BCD: ~31 s recovery screen, guest
+            # self-SYSTEM_OFF, an HV that cannot pause, a VDM reboot and an
+            # orphaned launcher -- minutes of cost that also disguises a RAM
+            # disk defect as a BCD problem.
+            self._winpe_requested = winpe_image is not None
+            self._winpe_abort_sent = False
             self.run = BootRun(profile, process.pid, time.time(), log)
             if self.events:
                 self.events.publish("boot.started", self.status())
@@ -465,6 +585,7 @@ class BootManager:
                                 self.events.publish("m1n1.output", {"line": line, "log": str(log)})
                     buffer = (buffer + decoded)[-256_000:]
                     self._classify(buffer)
+                    self._abort_lost_ramdisk(decoded, log)
             finally:
                 os.close(master)
                 returncode = process.wait()
@@ -478,6 +599,91 @@ class BootManager:
                         self._changed.notify_all()
                     if self.events:
                         self.events.publish("boot.finished", self.status(), level="error" if returncode else "info")
+
+    # Mu emits these once BootRamdiskHelperDxe has given up on the appended
+    # image; BDS then silently falls through to the internal ESP.
+    WINPE_LOST_MARKERS = (
+        "cannot recursively connect RAM disk",
+        "exact GPT data-partition child was not produced",
+        "multiple matching GPT partition children",
+        "appended header signature not found",
+        "appended ramdisk rejected",
+    )
+    # BDS abandoning the RAM disk for the internal ESP.
+    #
+    # These must be UNAMBIGUOUS. `segoe_slboot.ttf`, `segmono_boot.ttf` and
+    # `[Bds] Connect ConIn failed` are NOT: the Windows Boot Manager loads
+    # those fonts and logs that ConIn message whichever volume it booted from,
+    # including a successful RAM-disk boot. Treating them as fall-through
+    # aborted a working WinPE boot. Only an explicit internal-ESP identity
+    # counts.
+    WINPE_FALLTHROUGH_MARKERS = (
+        "9D456750-72CB-4DFF-A9EE-7EF20951BEF3",  # measured internal ESP GUID
+        "[Bds]Booting Internal Storage",
+    )
+    # The RAM disk's own boot file failing to resolve: BDS prints
+    # `Expand VirtualDisk(...)/... -> <null string>`. Requires both fragments
+    # on one line so an unrelated null expansion cannot trip it.
+    WINPE_NULL_EXPANSION_FRAGMENTS = ("VirtualDisk", "<null")
+
+    def observe_console_line(self, line: str) -> None:
+        """Watch Mu's firmware console for a lost RAM disk.
+
+        BDS/BootRamdiskHelperDxe progress only ever appears on the vUART
+        console stream; the launcher PTY that `_drain` reads never carries it.
+        Hooking only `_drain` is why the first version of this guard could
+        never fire.
+        """
+        run = self.run
+        if run is None or run.state == "finished":
+            return
+        self._abort_lost_ramdisk(line, run.log)
+
+    def _abort_lost_ramdisk(self, decoded: str, log: Path):
+        """Stop the run the moment a requested RAM disk is known to be lost.
+
+        Letting BDS continue costs a full internal-ESP Windows attempt: a
+        ~31 s bright recovery screen, a guest self-SYSTEM_OFF, an HV that
+        cannot enter a controllable pause, a VDM reboot, and an orphaned
+        launcher. None of that teaches us anything once the RAM disk is gone,
+        and it masks a ramdisk defect as a BCD failure.
+        """
+        if not getattr(self, "_winpe_requested", False):
+            return
+        if getattr(self, "_winpe_abort_sent", False):
+            return
+        matched = next(
+            (m for m in self.WINPE_LOST_MARKERS if m in decoded),
+            None,
+        ) or next(
+            (m for m in self.WINPE_FALLTHROUGH_MARKERS if m in decoded),
+            None,
+        )
+        if matched is None and all(
+            fragment in decoded
+            for fragment in self.WINPE_NULL_EXPANSION_FRAGMENTS
+        ):
+            matched = "VirtualDisk boot file expanded to <null string>"
+        if matched is None:
+            return
+        self._winpe_abort_sent = True
+        detail = {
+            "marker": matched,
+            "log": str(log),
+            "reason": (
+                "a WinPE RAM disk was pinned for this boot but Mu could not "
+                "publish/select it; refusing to let BDS fall through to the "
+                "internal ESP"
+            ),
+        }
+        with self._changed:
+            if self.run and self.run.outcome is None:
+                self.run.outcome = "winpe-ramdisk-lost"
+                self.run.detail = detail
+                self._changed.notify_all()
+        if self.events:
+            self.events.publish("boot.winpe.lost", detail, level="error")
+        self.reap_launcher()
 
     def _classify(self, text: str):
         if not self.run:
@@ -589,6 +795,44 @@ class BootManager:
                     f"expected one of {', '.join(sorted(outcomes))}"
                 )
             return status
+
+    def reap_launcher(self, grace=5.0) -> dict:
+        """Terminate a launcher that can no longer make progress.
+
+        Only the VDM-reboot recovery path uses this. That path resets the
+        target's UART out from under the running launcher, so the launcher
+        and its ``run_guest`` child block forever on a proxy that will never
+        answer. Waiting merely strands ``external_owners``, which in turn
+        blocks re-adopting the proxy and blocks any pending source reload.
+
+        The launcher is spawned with ``start_new_session=True``, so the whole
+        tree is reaped through its process group.
+        """
+        process = self._process
+        if process is None or process.poll() is not None:
+            return {"reaped": False, "reason": "launcher already exited"}
+        pid = process.pid
+        try:
+            group = os.getpgid(pid)
+        except ProcessLookupError:
+            return {"reaped": False, "reason": "launcher already exited"}
+        escalated = False
+        for signal_number in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(group, signal_number)
+            except ProcessLookupError:
+                break
+            try:
+                process.wait(timeout=grace)
+                break
+            except subprocess.TimeoutExpired:
+                escalated = signal_number is signal.SIGTERM
+        result = {
+            "reaped": True, "pid": pid, "group": group, "escalated": escalated,
+        }
+        if self.events:
+            self.events.publish("boot.launcher.reaped", result, level="error")
+        return result
 
     def wait_finished(self, timeout=90) -> dict:
         """Wait for the active launcher process to release the target."""

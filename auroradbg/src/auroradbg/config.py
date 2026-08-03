@@ -7,9 +7,19 @@ from pathlib import Path
 from typing import Any
 
 
-def _workspace_from_source() -> Path:
-    # src/auroradbg/config.py -> auroradbg -> AuroraSilicon
-    return Path(__file__).resolve().parents[3]
+def _workspace_from_source(source: Path | None = None) -> Path:
+    """Find the checkout root across standalone and nested ABG layouts."""
+    source = (source or Path(__file__)).resolve()
+    for candidate in source.parents:
+        if (
+            (candidate / "m1n1").is_dir()
+            and (candidate / "mu").is_dir()
+            and (candidate / "AuroraSilicon" / "targets").is_dir()
+        ):
+            return candidate
+    # Source distributions may be inspected before sibling repositories are
+    # populated. Preserve the original standalone layout as a fallback.
+    return source.parents[3]
 
 
 def _discover_serial_pair() -> tuple[str, str]:
@@ -30,6 +40,15 @@ def _discover_serial_pair() -> tuple[str, str]:
         "/dev/cu.auroradbg-vuart-unresolved",
     )
 
+
+
+def _discover_usb4_bootkc():
+    """Locate a BootKC carrying the Type5 ACIO firmware, or None."""
+    try:
+        from .usb4_firmware import discover_bootkc
+        return discover_bootkc()
+    except Exception:
+        return None
 
 @dataclass(slots=True)
 class Config:
@@ -100,9 +119,13 @@ class Config:
             state_dir=state_dir,
             vdm_socket=Path(os.environ.get("AURORADBG_VDM_SOCKET", "/var/run/auroradbg-vdm.sock")),
             python=python,
+            # An unset value used to leave this None, which silently disabled
+            # the Type5 firmware-load path on hardware no matter how correct
+            # the m1n1 side was.  Fall back to a discovered BootKC instead.
             usb4_bootkc=(
                 Path(os.environ["AURORADBG_USB4_BOOTKC"]).expanduser()
-                if os.environ.get("AURORADBG_USB4_BOOTKC") else None
+                if os.environ.get("AURORADBG_USB4_BOOTKC")
+                else _discover_usb4_bootkc()
             ),
             target=os.environ.get("AURORADBG_TARGET", "j414s"),
         )

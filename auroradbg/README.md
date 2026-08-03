@@ -219,14 +219,12 @@ one intentional privileged step:
 make -C native/vdm
 sudo make -C native/vdm install
 abg vdm probe
-sudo make -C native/vdm uninstall-legacy
 ```
 
-Until the integrated helper is installed, ABG can speak the same fixed VDM1
-protocol directly to an already-installed legacy socket as a migration
-fallback; the CLI remains the only recovery interface.
-`uninstall-legacy` only removes an older machine-wide installation after the
-integrated helper's non-rebooting probe succeeds.
+Until the integrated helper is installed, ABG can use an already-installed
+legacy normal-reboot service through its internal compatibility client. The
+same `nop`/plain-`reboot` allowlist applies and the ABG CLI remains the only
+recovery interface.
 
 ## Verification policy
 

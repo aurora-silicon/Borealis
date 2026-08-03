@@ -29,6 +29,8 @@ MU_SOURCE_COMMIT=""
 MU_FIRMWARE=""
 WINPE_PROFILE_DIR="${AURORA_WINPE_PROFILE_DIR:-${NTASI_WINPE_PROFILE_DIR:-}}"
 WINPE_MANIFEST_EXPECTED_SHA256="${AURORA_WINPE_MANIFEST_SHA256:-${NTASI_WINPE_MANIFEST_SHA256:-}}"
+WINPE_IMAGE="${AURORA_WINPE_IMAGE:-}"
+WINPE_IMAGE_EXPECTED_SHA256="${AURORA_WINPE_IMAGE_SHA256:-}"
 MU_LOG_DIR="${MU_LOG_DIR:-$REPO_DIR/build/m2-pro-readiness/logs}"
 REBOOT=1
 PAUSE_BEFORE_GUEST=0
@@ -39,7 +41,7 @@ RAMDISK_HEADER=""
 RAMDISK_PADDING=""
 
 usage() {
-    printf 'Usage: %s [--no-reboot] [--pause-before-guest] [--validate-only] [--device PATH] [--uart-device PATH] [--no-uart-log] --m1n1-artifacts DIR --m1n1-manifest-sha256 HEX --mu-artifacts DIR --mu-manifest-sha256 HEX [--winpe-profile DIR --winpe-manifest-sha256 HEX]\n' "$0"
+    printf 'Usage: %s [--no-reboot] [--pause-before-guest] [--validate-only] [--device PATH] [--uart-device PATH] [--no-uart-log] --m1n1-artifacts DIR --m1n1-manifest-sha256 HEX --mu-artifacts DIR --mu-manifest-sha256 HEX [--winpe-profile DIR --winpe-manifest-sha256 HEX | --winpe-image FILE --winpe-image-sha256 HEX]\n' "$0"
     printf '\n'
     printf 'Reset the target, RAM-chainload the current m1n1, and launch Mu.\n'
     printf 'Use --no-reboot when the target has already been reset manually.\n'
@@ -93,6 +95,14 @@ while (($#)); do
             ;;
         --winpe-manifest-sha256)
             WINPE_MANIFEST_EXPECTED_SHA256="$2"
+            shift 2
+            ;;
+        --winpe-image)
+            WINPE_IMAGE="$2"
+            shift 2
+            ;;
+        --winpe-image-sha256)
+            WINPE_IMAGE_EXPECTED_SHA256="$2"
             shift 2
             ;;
         -h|--help)
@@ -538,6 +548,10 @@ rm -f -- "$MU_RESOLVE_PY"
 }
 
 if [[ -n "$WINPE_PROFILE_DIR" || -n "$WINPE_MANIFEST_EXPECTED_SHA256" ]]; then
+    [[ -z "$WINPE_IMAGE" && -z "$WINPE_IMAGE_EXPECTED_SHA256" ]] || {
+        printf 'Choose either a sealed WinPE profile or an exact-hash WinPE image, not both\n' >&2
+        exit 2
+    }
     [[ -n "$WINPE_PROFILE_DIR" ]] || {
         printf 'Missing required --winpe-profile\n' >&2
         exit 2
@@ -615,6 +629,22 @@ PY
         printf 'Failed to resolve paired WinPE GPT\n' >&2
         exit 1
     }
+elif [[ -n "$WINPE_IMAGE" || -n "$WINPE_IMAGE_EXPECTED_SHA256" ]]; then
+    [[ -f "$WINPE_IMAGE" ]] || {
+        printf 'Missing direct WinPE image: %s\n' "$WINPE_IMAGE" >&2
+        exit 2
+    }
+    [[ "$WINPE_IMAGE_EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+        printf 'Missing or invalid --winpe-image-sha256\n' >&2
+        exit 2
+    }
+    WINPE_IMAGE_ACTUAL_SHA256="$(shasum -a 256 "$WINPE_IMAGE" | awk '{print $1}')"
+    [[ "$WINPE_IMAGE_ACTUAL_SHA256" == "$WINPE_IMAGE_EXPECTED_SHA256" ]] || {
+        printf 'Direct WinPE image hash mismatch: expected %s, got %s\n' \
+            "$WINPE_IMAGE_EXPECTED_SHA256" "$WINPE_IMAGE_ACTUAL_SHA256" >&2
+        exit 1
+    }
+    RAMDISK_IMAGE="$WINPE_IMAGE"
 fi
 
 for required in "$PYTHON" "$M1N1_IMAGE" "$MU_FIRMWARE" "$M1N1_PROXY_CLIENT"; do

@@ -751,6 +751,101 @@ static void test_the_boot_mode_selects_the_reference_shape(void)
           "the blend still releases the core AND transmits INIT");
 }
 
+/*
+ * MEASURED ON HARDWARE, 2026-08-03, J414s / M2 Pro, telemetry record v14.
+ *
+ * The cold RTKit boot's very first message was endpoint 1 (EP_CRASHLOG) with
+ * payload 0x00104103d9870000 -- a crashlog buffer request naming an IOVA the
+ * coprocessor already held from the previous owner. The boot rejected it and
+ * returned ERR_PROTOCOL at WAIT_HELLO, so AppleNvme's whole StartHardware died
+ * on the first message rather than on the absence of HELLO. Neither Linux nor
+ * m1n1 requires HELLO to arrive first; both dispatch on the endpoint.
+ */
+static void test_traffic_before_hello_does_not_fail_the_boot(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+
+    memset(&fake, 0, sizeof(fake));
+    /* The exact shape seen on hardware, ahead of everything else. */
+    enqueue(&fake, NTASI_RTKIT_EP_CRASHLOG, UINT64_C(0x00104103d9870000));
+    prepare_successful_boot(&fake);
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 32) == 0,
+          "runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) == NTASI_RTKIT_RUNTIME_OK,
+          "a pre-HELLO crashlog message must not fail the boot");
+    check(runtime.booted, "runtime booted");
+    check(runtime.unexpected_mgmt_messages == 1,
+          "the absorbed message is counted, not silently dropped");
+    check(runtime.boot_step == NTASI_RTKIT_BOOT_STEP_DONE, "boot completed");
+}
+
+/*
+ * ...and the budget is real: absorbing must not become hanging. A coprocessor
+ * that talks forever without ever saying HELLO still fails, and it fails as
+ * ERR_PROTOCOL rather than as a timeout, so the record keeps saying "it talked
+ * but never introduced itself".
+ */
+static void test_endless_traffic_without_hello_still_fails(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    unsigned int index;
+
+    memset(&fake, 0, sizeof(fake));
+    for (index = 0; index < NTASI_RTKIT_PRE_HELLO_MESSAGE_BUDGET + 2u; ++index)
+        enqueue(&fake, NTASI_RTKIT_EP_CRASHLOG, UINT64_C(0x00104103d9870000));
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 32) == 0,
+          "runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) == NTASI_RTKIT_RUNTIME_ERR_PROTOCOL,
+          "endless non-HELLO traffic must still fail closed");
+    check(runtime.unexpected_mgmt_messages >
+              NTASI_RTKIT_PRE_HELLO_MESSAGE_BUDGET,
+          "the budget must be what stopped it");
+}
+
+/*
+ * A buffer request that NAMES an IOVA means the coprocessor already owns that
+ * region -- which is exactly what an inherited, still-running coprocessor says
+ * when a new owner re-initialises the mailbox under it. Measured on J414s
+ * 2026-08-03: EP_CRASHLOG payload 0x00104103d9870000 = 4 pages at IOVA
+ * 0x103d9870000, held over from Mu's session.
+ *
+ * This used to return ERR_BUFFER, and AppleNvme's NvmeService() turns any
+ * negative service status except CRASHED into adapter->Fatal -- so a logging
+ * endpoint's buffer negotiation could kill a healthy NVMe bring-up. Linux's
+ * apple_rtkit_common_rx_get_buffer() uses a supplied address instead of
+ * allocating; so do we now, and we never dereference it.
+ */
+static void test_inherited_buffer_request_is_acknowledged(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    int status;
+
+    memset(&fake, 0, sizeof(fake));
+    enqueue(&fake, NTASI_RTKIT_EP_CRASHLOG, UINT64_C(0x00104103d9870000));
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) == 0,
+          "runtime init");
+    status = ntasi_rtkit_runtime_service(&runtime, NULL);
+    check(status == NTASI_RTKIT_RUNTIME_OK,
+          "an inherited-buffer request must be acknowledged, not ERR_BUFFER");
+    check(runtime.inherited_buffers ==
+              (UINT32_C(1) << NTASI_RTKIT_EP_CRASHLOG),
+          "the inherited endpoint is recorded");
+    check(runtime.crashlog.device_address == UINT64_C(0x103d9870000),
+          "the coprocessor's own IOVA is what gets recorded");
+    check(runtime.crashlog.cpu_address == NULL,
+          "an inherited buffer must never be allocated or mapped by us");
+    check(!runtime.crashed, "a buffer request is negotiation, not a crash");
+}
+
 int main(void)
 {
     test_the_first_management_message_is_byte_exact();
@@ -761,6 +856,9 @@ int main(void)
     test_missing_ap_power_ack_is_reported_not_fatal();
     test_unknown_management_message_is_counted_not_fatal();
     test_fail_closed_paths();
+    test_traffic_before_hello_does_not_fail_the_boot();
+    test_endless_traffic_without_hello_still_fails();
+    test_inherited_buffer_request_is_acknowledged();
     puts("apple-rtkit-runtime: boot/system-buffer/service/sleep contract passed");
     return 0;
 }

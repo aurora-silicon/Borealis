@@ -1152,6 +1152,28 @@ enum apple_nvme_rtkit_boot_path {
     AppleNvmeRtkitPathColdNoReset = 3,
     /* Warm boot failed, so the coprocessor was stopped, reset, and re-booted. */
     AppleNvmeRtkitPathWarmThenReset = 4,
+    /*
+     * ADOPT A LIVE SESSION.  Neither reference has this shape because neither
+     * inherits a coprocessor from a UEFI owner that deliberately kept it
+     * running.  Measured on J414s 2026-08-03 (telemetry v14, records
+     * 8ce06b8e/d07634e1): Mu hands over with the ASC CPU running and
+     * BOOT_STATUS already 0xDE71CE55, and then
+     *   - WAKE times out (-22): the firmware never slept, so
+     *     SET_IOP_PWR_STATE(INIT) has nothing to wake and it answers nothing;
+     *   - COLD after a ps_ans2 reset ALSO times out at wait-HELLO, and
+     *     ans_reset_effect_mask == 0xf proves why: that reset moved all four
+     *     ASC registers and NOT ONE of the six NVMe registers, so the ANS CPU
+     *     was never actually reset and its firmware never re-ran its boot.
+     * A coprocessor that never restarts never sends HELLO, so every shape that
+     * waits for one is unreachable from Windows on this handoff.
+     *
+     * What IS true is that the firmware is alive and serving -- it answered a
+     * crashlog buffer request naming an IOVA it still held from Mu's session --
+     * and the NVMe front end is untouched. On Apple ANS, RTKit is only the
+     * boot/power channel; I/O is doorbells plus NVMMU. So this path takes the
+     * inherited session as given and goes straight to the controller.
+     */
+    AppleNvmeRtkitPathAdoptLive = 5,
 };
 
 /* Gates and outcomes that are booleans in the adapter. */

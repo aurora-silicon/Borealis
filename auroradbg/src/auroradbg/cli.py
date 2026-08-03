@@ -13,6 +13,7 @@ from .client import Client
 from .config import Config
 from .errors import AuroraDbgError, RpcError
 from .install import ServiceInstaller
+from .usb4_ladder import STOP_NAMES as _USB4_STOPS
 
 
 LOG_KINDS = (
@@ -91,9 +92,35 @@ def _add_feature_flags(parser, *, boot=False):
             help="enable the complete measured ATCPHY USB3 handoff on the left boot port",
         )
         parser.add_argument(
+            "--usb4-left", action="store_true",
+            help="bring the left boot port up as a USB4/Thunderbolt tunnel "
+                 "(PIPE 0x11); mutually exclusive with --usb3-left",
+        )
+        parser.add_argument(
             "--no-usb3-right", action="store_true",
             help="keep XHC2 visible but leave its USB3 PHY off (USB2 isolation)",
         )
+
+
+def _add_artifact_flags(parser):
+    parser.add_argument(
+        "--m1n1-artifacts", type=Path,
+        help="pin an exact sealed m1n1 artifacts directory (requires --mu-artifacts)",
+    )
+    parser.add_argument(
+        "--mu-artifacts", type=Path,
+        help="pin an exact sealed Mu artifacts directory (requires --m1n1-artifacts)",
+    )
+    parser.add_argument(
+        "--winpe-image", type=Path,
+        help="append an exact WinPE FAT RAM disk image to the Mu payload "
+             "(requires --winpe-image-sha256)",
+    )
+    parser.add_argument(
+        "--winpe-image-sha256",
+        help="expected SHA-256 of --winpe-image; the boot fails closed on any "
+             "mismatch instead of silently booting without the RAM disk",
+    )
 
 
 def _request_with_progress(
@@ -409,6 +436,32 @@ def build_parser() -> argparse.ArgumentParser:
     kd_sub.add_parser("stop"); kd_sub.add_parser("status")
     kd_decode = kd_sub.add_parser("decode"); kd_decode.add_argument("capture", nargs="?", type=Path)
 
+    usb4 = commands.add_parser(
+        "usb4",
+        help="bounded USB4/Type5 ACIO phase ladder for a Type-C port "
+             "(never commits the PIPE mux)",
+    )
+    u4 = usb4.add_subparsers(dest="usb4_command", required=True)
+    u4.add_parser("preflight", help="strictly read-only pre-power sample; mutates nothing")
+    u4_status = u4.add_parser("status", help="bounded phase/error telemetry snapshot")
+    u4_status.add_argument("--port", type=int, default=1)
+    u4_abort = u4.add_parser(
+        "abort",
+        help="rings stopped -> DART unmapped -> Fact(0) -> ACIO powered down -> PHY on DUMMY",
+    )
+    u4_abort.add_argument("--port", type=int, default=1)
+    u4_ladder = u4.add_parser(
+        "ladder",
+        help="walk the ladder to a named bounded stop; stops before PIPE commit",
+    )
+    u4_ladder.add_argument("--port", type=int, default=1)
+    u4_ladder.add_argument(
+        "--stop", default="preflight", choices=_USB4_STOPS,
+        help="deepest stop to reach (ordered); default is the read-only preflight",
+    )
+    u4_ladder.add_argument("--flipped", action="store_true", help="cable orientation is reversed")
+    u4_ladder.add_argument("--thunderbolt", action="store_true", help="TBT rather than USB4 mode")
+
     vdm = commands.add_parser("vdm")
     v = vdm.add_subparsers(dest="vdm_command", required=True)
     v.add_parser("status"); v.add_parser("probe")
@@ -427,16 +480,17 @@ def build_parser() -> argparse.ArgumentParser:
     b = boot.add_subparsers(dest="boot_command", required=True)
     b.add_parser("profiles"); b.add_parser("status")
     wait_boot = b.add_parser("wait"); wait_boot.add_argument("--timeout", type=float, default=600)
-    validate = b.add_parser("validate"); _add_feature_flags(validate, boot=True)
-    prepare = b.add_parser("prepare"); _add_feature_flags(prepare, boot=True)
+    validate = b.add_parser("validate"); _add_feature_flags(validate, boot=True); _add_artifact_flags(validate)
+    prepare = b.add_parser("prepare"); _add_feature_flags(prepare, boot=True); _add_artifact_flags(prepare)
     prepare.add_argument("--jobs", type=int)
     prepare.add_argument("--force-build", action="store_true", help="rebuild Mu and m1n1 even when source is unchanged")
-    start = b.add_parser("start"); _add_feature_flags(start, boot=True)
-    run_boot = b.add_parser("run"); _add_feature_flags(run_boot, boot=True)
+    start = b.add_parser("start"); _add_feature_flags(start, boot=True); _add_artifact_flags(start)
+    run_boot = b.add_parser("run"); _add_feature_flags(run_boot, boot=True); _add_artifact_flags(run_boot)
     run_boot.add_argument("--jobs", type=int)
     run_boot.add_argument("--force-build", action="store_true", help="rebuild Mu and m1n1 even when source is unchanged")
     windows_boot = b.add_parser("windows", help="build, boot, and wait for Windows or a fault")
     _add_feature_flags(windows_boot, boot=True)
+    _add_artifact_flags(windows_boot)
     windows_boot.add_argument("--jobs", type=int)
     windows_boot.add_argument("--force-build", action="store_true", help="rebuild Mu and m1n1 even when source is unchanged")
     windows_boot.add_argument("--timeout", type=float, default=900)
@@ -521,6 +575,21 @@ def execute(args, client: Client):
             else:
                 params = {}
             return client.request(f"windows.kd.{args.kd_command}", params)
+    if args.command == "usb4":
+        name = args.usb4_command
+        if name == "preflight":
+            return client.request("usb4.preflight", {}, timeout=120)
+        if name == "status":
+            return client.request("usb4.status", {"port": args.port})
+        if name == "abort":
+            return client.request("usb4.abort", {"port": args.port}, timeout=120)
+        if name == "ladder":
+            return client.request("usb4.ladder", {
+                "port": args.port,
+                "stop": args.stop,
+                "flipped": args.flipped,
+                "thunderbolt": args.thunderbolt,
+            }, timeout=300)
     if args.command == "vdm":
         if args.vdm_command == "status": return client.request("vdm.status")
         if args.vdm_command == "probe": return client.request("vdm.request", {"command": "nop"})
@@ -552,6 +621,15 @@ def execute(args, client: Client):
             # independent opt-outs: phase-1 left USB3 must only arm port 1.
             "usb3_right": not args.no_xhc2 and not args.no_usb3_right,
             "usb3_left": args.usb3_left,
+            "usb4_left": getattr(args, "usb4_left", False),
+            "m1n1_artifacts": (
+                str(args.m1n1_artifacts) if args.m1n1_artifacts else None
+            ),
+            "mu_artifacts": str(args.mu_artifacts) if args.mu_artifacts else None,
+            "winpe_image": (
+                str(args.winpe_image) if args.winpe_image else None
+            ),
+            "winpe_image_sha256": args.winpe_image_sha256,
         }
         if args.boot_command == "validate": return client.request("boot.validate", features, timeout=600)
         if args.boot_command == "prepare":

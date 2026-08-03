@@ -2519,6 +2519,64 @@ StartHardware(
         (Adapter->PmgrPowerBase[NTASI_ANS_PMGR_DOMAIN_ANS2] != NULL ? 1u : 0u) |
         (Adapter->PmgrLayoutValidated ? 2u : 0u);
     Adapter->AscWarmPath = (BOOLEAN)ntasi_asc_cpu_running(&Adapter->Asc);
+    /*
+     * ======================================================================
+     * THE THIRD SHAPE: ADOPT AN INHERITED, ALREADY-BOOTED SESSION.
+     * ======================================================================
+     *
+     * Both reference shapes end in a wait for HELLO. Measured on J414s
+     * 2026-08-03, neither can ever get one on this handoff:
+     *
+     *   WAKE  -> -22 ERR_TIMEOUT. The firmware never slept, so
+     *            SET_IOP_PWR_STATE(INIT) has nothing to wake.
+     *   COLD  -> -22 ERR_TIMEOUT after the full 2,000,000-poll budget, and
+     *            ans_reset_effect_mask == 0xf says why: the ps_ans2 reset moved
+     *            all four ASC registers and NOT ONE of the six NVMe registers.
+     *            The ANS CPU was never reset, so its firmware never re-ran its
+     *            boot, so it never introduces itself.
+     *
+     * The coprocessor is not dead -- it answered a crashlog buffer request
+     * naming an IOVA it still held from Mu's session. It simply has a live
+     * RTKit session with the previous owner and nothing to say to a new one.
+     *
+     * BOOT_STATUS == 0xDE71CE55 is deliberately NOT the trigger on its own.
+     * The same measurement that motivates this path also proved that register
+     * survives the reset untouched, so it is stale by construction and cannot
+     * by itself testify that anything booted. It is used only in conjunction
+     * with a run bit that is set RIGHT NOW, which is a live fact: together they
+     * say "a coprocessor is executing, and the NVMe front end it presents is
+     * the one a previous owner brought up".
+     */
+    if (Adapter->AscWarmPath &&
+        Adapter->EntryNvmeBootStatus == NTASI_ANS_BOOT_STATUS_OK) {
+        Adapter->RtkitBootPath = AppleNvmeRtkitPathAdoptLive;
+        ANS_LOG("bring-up path ADOPT-LIVE: ASC CPU_CONTROL run bit is SET and "
+                "BOOT_STATUS reads %08lx, so a previous owner's firmware is "
+                "executing and its NVMe front end is already up.  RTKit boot is "
+                "SKIPPED ENTIRELY -- no wake, no reset, no HELLO wait -- because "
+                "a coprocessor that never restarts never sends HELLO, and both "
+                "reference shapes end in waiting for one.  On Apple ANS, RTKit "
+                "is only the boot/power channel: I/O is doorbells plus NVMMU, "
+                "and the queues below are this driver's own DMA, never the "
+                "inherited ones\n",
+                Adapter->EntryNvmeBootStatus);
+        stage = "RTKit-init";
+        stageCode = AppleNvmeStartRtkitInit;
+        ntasi_rtkit_runtime_release_buffers(&Adapter->Rtkit);
+        status = ntasi_rtkit_runtime_init(&Adapter->Rtkit, &Adapter->Asc,
+                                          &rtkitOps, Adapter,
+                                          APPLE_NVME_POLL_LIMIT);
+        if (status != NTASI_RTKIT_RUNTIME_OK)
+            goto Fail;
+        /*
+         * The mailbox view is initialised so the service path has somewhere to
+         * put later traffic, but no boot is performed and the run bit is never
+         * touched. The record must not claim a boot that did not happen, so
+         * boot_mode stays at its entry value and RtkitBootAttempts stays 0.
+         */
+        Adapter->RtkitBootAttempts = 0;
+        goto AdoptedLiveSession;
+    }
     if (Adapter->AscWarmPath) {
         Adapter->RtkitBootPath = AppleNvmeRtkitPathWarm;
         ANS_LOG("bring-up path WARM: the coprocessor is already executing, so "
@@ -2808,6 +2866,7 @@ StartHardware(
     }
     if (status != NTASI_RTKIT_RUNTIME_OK)
         goto Fail;
+AdoptedLiveSession:
     stage = "ANS-start";
     stageCode = AppleNvmeStartAnsStart;
     ANS_LOG("stage %s\n", stage);

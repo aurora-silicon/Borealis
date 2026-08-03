@@ -9,6 +9,14 @@
 
 #define NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT 0x20u
 
+/*
+ * How many non-HELLO messages the boot will absorb while waiting for HELLO
+ * before it gives up with ERR_PROTOCOL. A coprocessor inherited mid-session
+ * can legitimately open with crashlog/syslog/ioreport traffic; one that talks
+ * indefinitely without ever saying HELLO is a failure, not patience.
+ */
+#define NTASI_RTKIT_PRE_HELLO_MESSAGE_BUDGET 8u
+
 enum ntasi_rtkit_power_state {
     NTASI_RTKIT_POWER_OFF = 0x00,
     NTASI_RTKIT_POWER_SLEEP = 0x01,
@@ -227,6 +235,10 @@ struct ntasi_rtkit_runtime {
      * boot on an unrecognised management type would let one unmodelled
      * firmware message abort a handshake that is otherwise complete.
      */
+    /* Bitmask by endpoint of buffers the coprocessor told us it ALREADY
+     * owns (a buffer request carrying a non-zero IOVA). Those are
+     * recorded and acknowledged, never allocated and never touched. */
+    uint32_t inherited_buffers;
     uint32_t unexpected_mgmt_messages;
     uint32_t last_unexpected_mgmt_type;
 

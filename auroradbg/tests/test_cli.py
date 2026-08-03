@@ -123,6 +123,21 @@ class CliDefaultsTests(unittest.TestCase):
         self.assertEqual(execute(args, client), {"lines": ["ok"]})
         client.request.assert_called_once_with("boot.tail", {"lines": 12})
 
+    def test_boot_exact_artifact_paths_are_rpc_strings(self):
+        client = Mock()
+        client.request.return_value = {"valid": True}
+        args = build_parser().parse_args([
+            "boot", "validate", "--profile", "internal-storage",
+            "--m1n1-artifacts", "/sealed/m1n1/artifacts",
+            "--mu-artifacts", "/sealed/mu/artifacts",
+        ])
+
+        execute(args, client)
+
+        _, params = client.request.call_args.args
+        self.assertEqual(params["m1n1_artifacts"], "/sealed/m1n1/artifacts")
+        self.assertEqual(params["mu_artifacts"], "/sealed/mu/artifacts")
+
     def test_no_gpu_flag_is_not_exposed(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
             build_parser().parse_args(["boot", "run", "--no-gpu"])

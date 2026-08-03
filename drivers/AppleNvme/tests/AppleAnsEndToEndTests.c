@@ -17,6 +17,7 @@
 #define DISK_BLOCKS 16u
 #define SHARED_BUFFER_COUNT 4u
 #define SHARED_BUFFER_SIZE 4096u
+#define INHERITED_SART_ENTRY_COUNT 8u
 #define ADMIN_COMMAND_BYTES (16u * NTASI_ANS_SQE_SIZE)
 #define IO_COMMAND_BYTES (NTASI_ANS_QUEUE_SLOTS * 128u)
 
@@ -507,19 +508,24 @@ static int block_execute(void *opaque, bool admin,
                                         direction, result);
 }
 
-static void seed_firmware_sart_entry(struct fixture *fixture)
+static void seed_firmware_sart_entries(struct fixture *fixture)
 {
-    struct ntasi_sart_entry_regs regs;
+    unsigned int entry;
 
-    check(ntasi_sart_entry_encode(fixture->sart_params, 0,
-                                  fixture->sart_params->flags_allow,
-                                  FIRMWARE_DMA, UINT64_C(0x4000),
-                                  &regs) == NTASI_SART_OK,
-          "firmware SART entry encodes");
-    fixture->sart_mmio[regs.config.offset / 4u] = regs.config.value;
-    fixture->sart_mmio[regs.paddr.offset / 4u] = regs.paddr.value;
-    if (regs.num_writes == 3)
-        fixture->sart_mmio[regs.size.offset / 4u] = regs.size.value;
+    for (entry = 0; entry < INHERITED_SART_ENTRY_COUNT; ++entry) {
+        struct ntasi_sart_entry_regs regs;
+
+        check(ntasi_sart_entry_encode(
+                  fixture->sart_params, entry,
+                  fixture->sart_params->flags_allow,
+                  FIRMWARE_DMA + (uint64_t)entry * UINT64_C(0x4000),
+                  UINT64_C(0x4000), &regs) == NTASI_SART_OK,
+              "firmware SART entry encodes");
+        fixture->sart_mmio[regs.config.offset / 4u] = regs.config.value;
+        fixture->sart_mmio[regs.paddr.offset / 4u] = regs.paddr.value;
+        if (regs.num_writes == 3)
+            fixture->sart_mmio[regs.size.offset / 4u] = regs.size.value;
+    }
 }
 
 static void reset_protocol(struct fixture *fixture)
@@ -556,8 +562,8 @@ static void start_stack(struct fixture *fixture)
     check(ntasi_sart_runtime_init(&fixture->sart, fixture->sart_params,
                                   &g_sart_ops, fixture) == 0,
           "SART runtime initializes");
-    check(fixture->sart.protected_entries == 1,
-          "firmware SART mapping is protected");
+    check(fixture->sart.protected_entries == UINT16_C(0x00ff),
+          "all eight inherited Mu/iBoot SART mappings are protected");
     check(ntasi_asc_init_variant(&fixture->asc, &g_asc_ops, fixture->asc_hw,
                                  fixture, 32) == 0,
           "ASC transport initializes for selected mailbox generation");
@@ -600,8 +606,11 @@ static void stop_stack(struct fixture *fixture)
     ntasi_sart_runtime_clear_owned(&fixture->sart);
     check(fixture->sart.used_entries == 0,
           "shutdown leaves no driver-owned SART entries");
-    check(fixture->sart_mmio[NTASI_SART_CONFIG_OFFSET(0) / 4u] != 0,
-          "shutdown preserves firmware-owned SART entry");
+    check(fixture->sart_mmio[NTASI_SART_CONFIG_OFFSET(0) / 4u] != 0 &&
+              fixture->sart_mmio[
+                  NTASI_SART_CONFIG_OFFSET(INHERITED_SART_ENTRY_COUNT - 1u) /
+                  4u] != 0,
+          "shutdown preserves all inherited SART entries");
     check(!ntasi_asc_cpu_running(&fixture->asc),
           "shutdown stops the ANS coprocessor");
 }
@@ -621,7 +630,7 @@ static void exercise_profile(const char *name,
     fixture->ans_hw = ans_hw;
     fixture->asc_hw = asc_hw;
     fixture->sart_params = sart_params;
-    seed_firmware_sart_entry(fixture);
+    seed_firmware_sart_entries(fixture);
     for (index = 0; index < sizeof(written); ++index)
         written[index] = (uint8_t)(index ^ (index >> 8));
 

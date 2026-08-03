@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import socket
 import struct
+import subprocess
 from pathlib import Path
 
 from .errors import NotConnectedError
@@ -10,20 +11,57 @@ from .errors import NotConnectedError
 MAGIC = 0x56444D31
 MAX_OUTPUT = 1024 * 1024
 ALLOWED = {"nop", "reboot"}
+LEGACY_SOCKET = Path("/var/run/vdmservice.sock")
+LEGACY_CLIENT = Path("/usr/local/bin/vdmctl")
+
+
 class VdmClient:
     """Client for auroradbg's fixed-command privileged macvdmtool helper."""
-    def __init__(self, socket_path: Path):
+    def __init__(
+        self,
+        socket_path: Path,
+        *,
+        legacy_socket: Path = LEGACY_SOCKET,
+        legacy_client: Path = LEGACY_CLIENT,
+    ):
         self.socket_path = socket_path
+        self.legacy_socket = legacy_socket
+        self.legacy_client = legacy_client
 
     def _active_socket(self) -> tuple[Path, str]:
         if self.socket_path.exists():
             return self.socket_path, "integrated"
+        if self.legacy_socket.exists() and self.legacy_client.is_file():
+            return self.legacy_socket, "legacy-migration"
         raise NotConnectedError("ABG VDM recovery helper is not installed")
 
     def request(self, command: str) -> dict:
         if command not in ALLOWED:
             raise ValueError(f"VDM command is not allowed: {command!r}")
         path, backend = self._active_socket()
+        if backend == "legacy-migration":
+            completed = subprocess.run(
+                [str(self.legacy_client), command],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if completed.returncode:
+                detail = completed.stdout.strip() or "no diagnostic output"
+                raise RuntimeError(
+                    f"VDM normal reboot service exited with status "
+                    f"{completed.returncode}: {detail}"
+                )
+            return {
+                "command": command,
+                "status": completed.returncode,
+                "output": completed.stdout,
+                "socket": str(path),
+                "backend": backend,
+            }
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.connect(str(path))
@@ -67,8 +105,15 @@ class VdmClient:
     def status(self) -> dict:
         # Status is deliberately filesystem-only. `nop` talks to macvdmtool
         # and must remain an explicit operator action.
-        active = self.socket_path
-        backend = "integrated" if active.exists() else None
+        if self.socket_path.exists():
+            active = self.socket_path
+            backend = "integrated"
+        elif self.legacy_socket.exists() and self.legacy_client.is_file():
+            active = self.legacy_socket
+            backend = "legacy-migration"
+        else:
+            active = self.socket_path
+            backend = None
         return {
             "installed": backend is not None,
             "socket": str(active),

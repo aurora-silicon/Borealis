@@ -133,9 +133,43 @@ static int handle_buffer_request(struct ntasi_rtkit_runtime *runtime,
         pages = (message->payload & BUFFER_REQUEST_SIZE_MASK) >>
                 BUFFER_REQUEST_SIZE_SHIFT;
         requested_address = message->payload & BUFFER_REQUEST_IOVA_MASK;
-        if (pages == 0 || pages > SIZE_MAX >> 12 || requested_address != 0)
+        if (pages == 0 || pages > SIZE_MAX >> 12)
             return NTASI_RTKIT_RUNTIME_ERR_BUFFER;
         size = (size_t)pages << 12;
+        if (requested_address != 0) {
+            /*
+             * THE COPROCESSOR ALREADY HAS THIS BUFFER.
+             *
+             * A buffer request that names an IOVA is not a malformed request,
+             * it is the firmware saying "I already own this region" -- which is
+             * exactly what an inherited, still-running coprocessor says when a
+             * new owner re-initialises the mailbox under it. Measured on J414s
+             * 2026-08-03: EP_CRASHLOG payload 0x00104103d9870000, i.e. 4 pages
+             * at IOVA 0x103d9870000 -- inside the guest DRAM span Mu was
+             * using -- held over from Mu's session.
+             *
+             * Rejecting it with ERR_BUFFER was fatal in practice and not what
+             * either reference does: Linux's apple_rtkit_common_rx_get_buffer()
+             * takes a supplied address and uses that region rather than
+             * allocating, and m1n1 behaves the same way. Worse, this driver's
+             * NvmeService() turns any negative service status except CRASHED
+             * into adapter->Fatal, so one logging-endpoint negotiation could
+             * kill an otherwise healthy NVMe bring-up.
+             *
+             * The region is recorded and acknowledged, never allocated and
+             * never dereferenced -- nothing here reads crash logs, and memory
+             * a previous owner reserved must not be written by this driver.
+             */
+            runtime->inherited_buffers |=
+                UINT32_C(1) << (message->endpoint & 31u);
+            buffer->device_address = requested_address;
+            buffer->size = size;
+            return send_message(runtime, (uint8_t)message->endpoint,
+                                with_type(BUFFER_REQUEST) |
+                                    (pages << BUFFER_REQUEST_SIZE_SHIFT) |
+                                    (requested_address &
+                                     BUFFER_REQUEST_IOVA_MASK));
+        }
     }
 
     if (buffer->cpu_address == NULL) {
@@ -371,6 +405,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
     runtime->last_tx_endpoint = 0;
     runtime->ap_power_acked = false;
     runtime->ap_ack_poll_attempts = 0;
+    runtime->inherited_buffers = 0;
     runtime->unexpected_mgmt_messages = 0;
     runtime->last_unexpected_mgmt_type = 0;
     runtime->cpu_control_before_start = 0;
@@ -552,13 +587,46 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
         if (status != 0)
             return status;
     }
+    /*
+     * WAIT FOR HELLO, DO NOT DEMAND IT BE FIRST.
+     *
+     * Measured on J414s 2026-08-03 with 0.23.0.0, telemetry record v14: the
+     * cold attempt's very first message was endpoint 1 (EP_CRASHLOG), payload
+     * 0x00104103d9870000 -- a crashlog buffer request naming an IOVA the
+     * coprocessor already had from the previous owner's session. This code
+     * rejected it outright, so `start_status` came back
+     * NTASI_RTKIT_RUNTIME_ERR_PROTOCOL (-23) at boot_step WAIT_HELLO and the
+     * whole start died on the FIRST message rather than on the absence of the
+     * one it wanted.
+     *
+     * Neither reference behaves that way. Linux's rtkit rx work dispatches on
+     * the endpoint (drivers/soc/apple/rtkit.c apple_rtkit_rx) and its
+     * management handler only dev_warn()s on types it does not model; m1n1's
+     * rtkit_recv() likewise ignores what it does not model. Requiring HELLO to
+     * be the literal first message is a constraint this driver invented.
+     *
+     * So: absorb non-HELLO traffic and keep waiting inside a bounded budget.
+     * The messages are counted and the last one recorded, so "HELLO never came"
+     * and "HELLO came after other traffic" stay distinguishable in the record
+     * instead of collapsing into one status. A budget is still enforced --
+     * a coprocessor that talks forever without ever saying HELLO must fail,
+     * not hang.
+     */
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_WAIT_HELLO;
-    status = receive_bounded(runtime, &message);
-    if (status != 0)
-        return status;
-    if (message.endpoint != NTASI_RTKIT_EP_MGMT ||
-        ntasi_rtkit_mgmt_type(message.payload) != NTASI_RTKIT_MGMT_HELLO)
-        return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+    for (;;) {
+        status = receive_bounded(runtime, &message);
+        if (status != 0)
+            return status;
+        if (message.endpoint == NTASI_RTKIT_EP_MGMT &&
+            ntasi_rtkit_mgmt_type(message.payload) == NTASI_RTKIT_MGMT_HELLO)
+            break;
+        runtime->unexpected_mgmt_messages++;
+        runtime->last_unexpected_mgmt_type =
+            (uint32_t)ntasi_rtkit_mgmt_type(message.payload);
+        if (runtime->unexpected_mgmt_messages >
+            NTASI_RTKIT_PRE_HELLO_MESSAGE_BUDGET)
+            return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+    }
     ntasi_rtkit_hello_parse(message.payload, &min_version, &max_version);
     runtime->hello_version = (uint32_t)min_version |
                              ((uint32_t)max_version << 16);

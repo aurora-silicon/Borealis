@@ -85,6 +85,38 @@ class ServiceRecoveryTests(unittest.TestCase):
             service._shutdown_recovery_result["chainload"]["sha256"], "retried"
         )
 
+    def test_chainload_accepts_child_probe_failure_when_managed_proxy_reconnects(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1_builder = Mock()
+        service.m1n1_builder.ensure.return_value = {"artifact": {
+            "files": {"m1n1.macho": {
+                "path": "/sealed/m1n1.macho", "sha256": "abc",
+            }},
+        }}
+        service.m1n1 = Mock()
+        service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.events = Mock()
+        service.config = SimpleNamespace(
+            proxy_device="/dev/proxy", python=Path("/python"),
+            m1n1=Path("/m1n1"),
+        )
+        completed = SimpleNamespace(
+            returncode=1, stdout="loaded image\n", stderr="final nop timed out\n"
+        )
+
+        with patch("auroradbg.service.subprocess.run", return_value=completed):
+            result = service._chainload_latest(wait=False)
+
+        self.assertEqual(result["m1n1"]["state"], "connected")
+        self.assertIn("new proxy reconnected", result["warning"])
+        service.m1n1.resume.assert_called_once_with()
+
+    def test_exact_boot_artifacts_must_be_pinned_as_a_pair(self):
+        with self.assertRaisesRegex(ValueError, "requires both"):
+            AuroraService._requested_boot_artifacts({
+                "m1n1_artifacts": "/sealed/m1n1", "mu_artifacts": None,
+            })
+
     def test_stale_idle_daemon_requests_a_safe_reload(self):
         service = AuroraService.__new__(AuroraService)
         service.source_revision = "loaded"

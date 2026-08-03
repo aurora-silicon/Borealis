@@ -19,6 +19,20 @@ VERIFY_SCRIPT = REPO / "tools" / "internal" / "driver" / "verify-apple-nvme-pack
 OFFLINE_INSTALLER = (
     REPO / "integration" / "qemu" / "nvme" / "install-apple-nvme-offline.cmd"
 )
+INTERNAL_PREPARE = (
+    REPO
+    / "integration"
+    / "qemu"
+    / "nvme"
+    / "prepare-apple-nvme-internal-boot.cmd"
+)
+QUALIFIED_BCD = (
+    REPO
+    / "integration"
+    / "qemu"
+    / "nvme"
+    / "set-qualified-ans-bcd.ps1"
+)
 INTERNAL_CATALOG_SCRIPT = (
     REPO
     / "tools"
@@ -59,6 +73,8 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         cls.stage_script = STAGE_SCRIPT.read_text(encoding="utf-8")
         cls.verify_script = VERIFY_SCRIPT.read_text(encoding="utf-8")
         cls.offline_installer = OFFLINE_INSTALLER.read_text(encoding="utf-8")
+        cls.internal_prepare = INTERNAL_PREPARE.read_text(encoding="utf-8")
+        cls.qualified_bcd = QUALIFIED_BCD.read_text(encoding="utf-8")
         cls.internal_catalog_script = INTERNAL_CATALOG_SCRIPT.read_text(
             encoding="utf-8"
         )
@@ -223,6 +239,48 @@ class AppleNvmeBootContractTests(unittest.TestCase):
             "HKLM\\NTASI_NVME_SYSTEM\\ControlSet001\\Services",
             self.offline_installer,
         )
+
+    def test_internal_prepare_is_auditable_and_explicitly_write_gated(self):
+        audit = self.internal_prepare.index(
+            'bcdedit.exe /store "%BCD_STORE%" /enum all /v'
+        )
+        gate = self.internal_prepare.index(
+            'if /I not "%APPLY%"=="APPLY-CONFIRMED"'
+        )
+        backup = self.internal_prepare.index('if exist "%BCD_BACKUP%"')
+        install = self.internal_prepare.index(
+            'install-apple-nvme-offline.cmd'
+        )
+        qualified_apply = self.internal_prepare.index('-Mode Apply')
+        first_set = self.internal_prepare.index(
+            'bcdedit.exe /store "%BCD_STORE%" /set'
+        )
+        self.assertLess(audit, gate)
+        self.assertLess(gate, backup)
+        self.assertLess(backup, install)
+        self.assertLess(install, qualified_apply)
+        self.assertLess(qualified_apply, first_set)
+        self.assertLess(install, first_set)
+        self.assertIn("AUDIT-ONLY PASS", self.internal_prepare)
+        self.assertIn("call :restore_bcd", self.internal_prepare)
+        self.assertIn("-Mode Audit", self.internal_prepare)
+        self.assertIn('set "DISK_GUID=%~4"', self.internal_prepare)
+        self.assertIn('set "ESP_GUID=%~5"', self.internal_prepare)
+        self.assertIn('set "WINDOWS_GUID=%~6"', self.internal_prepare)
+        self.assertIn("{default} testsigning on", self.internal_prepare)
+        self.assertNotIn("diskpart", self.internal_prepare.lower())
+
+        self.assertIn("Get-Partition -DriveLetter", self.qualified_bcd)
+        self.assertIn("Get-Disk -Number", self.qualified_bcd)
+        self.assertIn("GPT disk GUID mismatch", self.qualified_bcd)
+        self.assertEqual(
+            self.qualified_bcd.count("SetQualifiedPartitionDeviceElement"),
+            1,
+        )
+        self.assertIn("[UInt32]0x11000001", self.qualified_bcd)
+        self.assertIn("[UInt32]0x21000001", self.qualified_bcd)
+        self.assertNotIn("Set-Partition", self.qualified_bcd)
+        self.assertNotIn("Clear-Disk", self.qualified_bcd)
 
     def test_storport_requests_the_profile_specific_runtime_ssdt_resources(self):
         self.assertIn("initialization.NumberOfAccessRanges = 7;", self.source)

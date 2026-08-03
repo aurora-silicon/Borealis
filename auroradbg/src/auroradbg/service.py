@@ -71,6 +71,9 @@ class AuroraService:
         self.serial = SerialAgentManager(
             config, events=self.events, on_ready=self._windows_ready
         )
+        # Mu's firmware console is the only stream carrying BDS progress, so
+        # the lost-RAM-disk guard must observe it rather than the launcher PTY.
+        self.serial.console_observer = self.boot.observe_console_line
         self.windows = WindowsFacade(self.hv, self.serial)
         self.vdm = VdmClient(config.vdm_socket)
         self.mu = MuBuilder(config)
@@ -97,6 +100,7 @@ class AuroraService:
             "system.status", "system.methods", "system.shutdown", "system.events", "system.logs",
             "m1n1.status", "m1n1.connect", "m1n1.disconnect", "m1n1.methods", "m1n1.call", "m1n1.eval",
             "m1n1.doctor", "m1n1.artifact", "m1n1.build", "m1n1.chainload",
+            "usb4.preflight", "usb4.status", "usb4.abort", "usb4.ladder",
             "hv.status", "hv.methods", "hv.call", "hv.eval", "hv.pause", "hv.continue", "hv.exit", "hv.reboot",
             "windows.status", "windows.ping", "windows.agent", "windows.agent.update", "windows.bluetooth", "windows.ps", "windows.run", "windows.shutdown", "windows.push", "windows.pull",
             "windows.diagnostics", "windows.debug", "windows.kd.start", "windows.kd.stop", "windows.kd.status", "windows.kd.decode",
@@ -225,6 +229,8 @@ class AuroraService:
                 force=params.get("force_build", False),
             )
         if method == "m1n1.chainload": return self._chainload_latest(wait=False)
+        if method.startswith("usb4."):
+            return self._usb4(method, params)
         if method == "hv.status": return self.hv.status()
         if method == "hv.methods": return self._transient_hv_call(self.hv.methods)
         if method == "hv.call":
@@ -321,10 +327,17 @@ class AuroraService:
             )
         if method == "boot.profiles": return self.boot.list_profiles()
         if method == "boot.validate":
+            m1n1_artifacts, mu_artifacts = self._requested_boot_artifacts(params)
+            winpe_image, winpe_image_sha256 = self._requested_winpe_image(params)
             return self.boot.validate(
                 self._safe_profile(params),
+                m1n1_artifacts=m1n1_artifacts,
+                mu_artifacts=mu_artifacts,
+                winpe_image=winpe_image,
+                winpe_image_sha256=winpe_image_sha256,
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
+                usb4_left=params.get("usb4_left", False),
             )
         if method == "boot.prepare":
             return self._prepare_boot(
@@ -332,16 +345,25 @@ class AuroraService:
                 force=params.get("force_build", False),
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
+                usb4_left=params.get("usb4_left", False),
+                requested_artifacts=self._requested_boot_artifacts(params),
             )
         if method == "boot.start":
+            m1n1_artifacts, mu_artifacts = self._requested_boot_artifacts(params)
             self._recover_paused_guest_for_boot()
             self._ensure_resident_proxy_for_boot()
             self._shutdown_requested_at = None
             self.serial.mark_guest_unavailable("boot-started")
+            winpe_image, winpe_image_sha256 = self._requested_winpe_image(params)
             return self.boot.start(
                 self._safe_profile(params),
+                m1n1_artifacts=m1n1_artifacts,
+                mu_artifacts=mu_artifacts,
+                winpe_image=winpe_image,
+                winpe_image_sha256=winpe_image_sha256,
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
+                usb4_left=params.get("usb4_left", False),
             )
         if method == "boot.run":
             profile = self._safe_profile(params)
@@ -350,19 +372,25 @@ class AuroraService:
                 force=params.get("force_build", False),
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
+                usb4_left=params.get("usb4_left", False),
+                requested_artifacts=self._requested_boot_artifacts(params),
             )
             self._recover_paused_guest_for_boot()
             self._ensure_resident_proxy_for_boot()
             self._shutdown_requested_at = None
             self.serial.mark_guest_unavailable("boot-started")
+            winpe_image, winpe_image_sha256 = self._requested_winpe_image(params)
             return {
                 "prepare": prepared,
                 "boot": self.boot.start(
                     profile,
                     usb3_right=params.get("usb3_right"),
                     usb3_left=params.get("usb3_left", False),
+                usb4_left=params.get("usb4_left", False),
                     m1n1_artifacts=Path(prepared["m1n1"]["artifact"]["path"]),
                     mu_artifacts=Path(prepared["mu"]["artifact"]["path"]),
+                    winpe_image=winpe_image,
+                    winpe_image_sha256=winpe_image_sha256,
                 ),
             }
         if method == "boot.status": return self.boot.status()
@@ -432,7 +460,16 @@ class AuroraService:
                 "reason": f"{type(normal_error).__name__}: {normal_error}"
             })
             _, helper_warning = self._request_vdm_recovery()
-            self.boot.wait_finished(90)
+            try:
+                self.boot.wait_finished(90)
+            except TimeoutError:
+                # The VDM reboot just reset the UART out from under the
+                # launcher, so it can never complete. Reap it here instead of
+                # aborting with `external_owners` still held -- a stranded
+                # lock blocks proxy re-adoption and any pending source reload,
+                # which previously required manual operator cleanup.
+                self.boot.reap_launcher()
+                self.boot.wait_finished(30)
             try:
                 connected = self.m1n1.wait_connected(120)
             except Exception as reconnect_error:
@@ -695,6 +732,43 @@ class AuroraService:
             "outcome": outcome, "boot_pid": boot_pid, "path": str(path),
         }, level="error")
 
+
+    def _usb4(self, method: str, params: dict):
+        """Bounded USB4/Type5 phase ladder.
+
+        Deliberately narrow: it drives m1n1's existing bounded selectors and
+        never reaches the PIPE mux commit. `usb4.preflight` is strictly
+        read-only and is also taken automatically at the start of every
+        `usb4.ladder` run, so the adopt-vs-power-cycle datum is captured
+        before power is touched on every run rather than only when someone
+        remembers to ask for it.
+        """
+        from .usb4_ladder import Usb4Ladder, STOP_NAMES
+
+        ladder = Usb4Ladder(self.m1n1)
+        port = int(params.get("port", 1))
+        if port not in (0, 1, 2):
+            raise ValueError("USB4 port must be 0, 1 or 2")
+        if method == "usb4.preflight":
+            return ladder.preflight()
+        if method == "usb4.status":
+            return ladder.status(port)
+        if method == "usb4.abort":
+            return ladder.abort(port)
+        if method == "usb4.ladder":
+            stop = params.get("stop", "preflight")
+            if stop not in STOP_NAMES:
+                raise ValueError(
+                    f"unknown USB4 stop {stop!r}; valid stops are {', '.join(STOP_NAMES)}"
+                )
+            return ladder.run(
+                port=port,
+                stop=stop,
+                flipped=bool(params.get("flipped", False)),
+                thunderbolt=bool(params.get("thunderbolt", False)),
+            )
+        raise ValueError(f"unknown USB4 method {method}")
+
     def _chainload_latest(self, *, wait: bool) -> dict:
         artifact = self.m1n1_builder.ensure()["artifact"]
         image = Path(artifact["files"]["m1n1.macho"]["path"])
@@ -706,6 +780,7 @@ class AuroraService:
         self.m1n1.suspend()
         env = os.environ.copy()
         env["M1N1DEVICE"] = self.config.proxy_device
+        completed = None
         try:
             completed = subprocess.run(
                 [
@@ -720,16 +795,35 @@ class AuroraService:
                 text=True,
                 timeout=180,
             )
-            if completed.returncode:
-                raise RuntimeError(completed.stdout + completed.stderr)
         finally:
             self.m1n1.resume()
-        reconnected = self.m1n1.wait_connected(60)
+        try:
+            reconnected = self.m1n1.wait_connected(60)
+        except Exception as reconnect_error:
+            if completed is not None and completed.returncode:
+                detail = (completed.stdout + completed.stderr).strip()
+                raise RuntimeError(
+                    f"chainloader exited with status {completed.returncode}; "
+                    f"new proxy did not reconnect: {reconnect_error}\n{detail}"
+                ) from reconnect_error
+            raise
+        warning = None
+        if completed.returncode:
+            warning = (
+                f"chainloader exited with status {completed.returncode}, but the "
+                "new proxy reconnected and passed its managed probe"
+            )
+            self.events.publish("target.chainload.warning", {
+                "warning": warning,
+                "stdout": completed.stdout,
+                "stderr": completed.stderr,
+            }, level="warning")
         return {
             "image": str(image),
             "sha256": artifact["files"]["m1n1.macho"]["sha256"],
             "output": completed.stdout,
             "stderr": completed.stderr,
+            "warning": warning,
             "m1n1": reconnected,
         }
 
@@ -740,6 +834,7 @@ class AuroraService:
             ans=params.get("ans", True), wireless=params.get("wireless", True),
             xhc2=params.get("xhc2", True),
             usb3_left=params.get("usb3_left", False),
+                usb4_left=params.get("usb4_left", False),
         )
 
     def _build_progress(self, operation: str | None, component: str, message: str) -> None:
@@ -757,7 +852,27 @@ class AuroraService:
         force=False,
         usb3_right: bool | None = None,
         usb3_left: bool = False,
+        usb4_left: bool = False,
+        requested_artifacts: tuple[Path | None, Path | None] = (None, None),
     ) -> dict:
+        requested_m1n1, requested_mu = requested_artifacts
+        if requested_m1n1 is not None:
+            self._build_progress(progress_id, "boot", "Validating exact pinned artifacts")
+            validation = self.boot.validate(
+                profile,
+                m1n1_artifacts=requested_m1n1,
+                mu_artifacts=requested_mu,
+                usb3_right=usb3_right,
+                usb3_left=usb3_left,
+            usb4_left=usb4_left,
+            )
+            if not validation["valid"]:
+                raise RuntimeError(validation["output"])
+            return {
+                "mu": {"reused": True, "artifact": {"path": str(requested_mu)}},
+                "m1n1": {"reused": True, "artifact": {"path": str(requested_m1n1)}},
+                "validation": validation,
+            }
         self._build_progress(progress_id, "mu", f"Checking native Mu profile {profile}")
         mu = self.mu.ensure(
             profile,
@@ -779,8 +894,40 @@ class AuroraService:
             mu_artifacts=Path(mu["artifact"]["path"]),
             usb3_right=usb3_right,
             usb3_left=usb3_left,
+            usb4_left=usb4_left,
         )
         if not validation["valid"]:
             raise RuntimeError(validation["output"])
         self._build_progress(progress_id, "boot", "Boot artifacts ready")
         return {"mu": mu, "m1n1": m1n1, "validation": validation}
+
+    @staticmethod
+    def _requested_boot_artifacts(params: dict) -> tuple[Path | None, Path | None]:
+        m1n1 = params.get("m1n1_artifacts")
+        mu = params.get("mu_artifacts")
+        if (m1n1 is None) != (mu is None):
+            raise ValueError(
+                "exact boot selection requires both m1n1_artifacts and mu_artifacts"
+            )
+        if m1n1 is None:
+            return None, None
+        return Path(m1n1).resolve(), Path(mu).resolve()
+
+    @staticmethod
+    def _requested_winpe_image(params: dict) -> tuple[Path | None, str | None]:
+        """Carry an explicitly pinned WinPE RAM disk into the boot manager.
+
+        The image and its digest are an atomic pair, exactly like the
+        m1n1/Mu artifact directories. A partial pin is rejected here so the
+        RAM disk can never be quietly omitted from the launcher argv.
+        """
+        image = params.get("winpe_image")
+        digest = params.get("winpe_image_sha256")
+        if (image is None) != (digest is None):
+            raise ValueError(
+                "exact WinPE selection requires both winpe_image and "
+                "winpe_image_sha256"
+            )
+        if image is None:
+            return None, None
+        return Path(image).resolve(), str(digest)

@@ -211,6 +211,15 @@ class SerialAgentManager:
             self._console.write(line + "\n")
             if self.events:
                 self.events.publish("uart.output", {"line": line})
+            # Mu's firmware console is the ONLY place BDS/BootRamdiskHelperDxe
+            # progress appears; the launcher PTY never carries it. Anything
+            # watching for a lost RAM disk has to observe this stream.
+            observer = getattr(self, "console_observer", None)
+            if observer is not None:
+                try:
+                    observer(line)
+                except Exception:
+                    pass
 
     def _require_port(self):
         if self.mode != "agent":

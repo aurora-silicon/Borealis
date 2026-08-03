@@ -32,6 +32,8 @@ required=(
     "$certs/OEM_Test_Cert_2017.pfx"
     "$project_dir/integration/qemu/nvme/install-apple-nvme.cmd"
     "$project_dir/integration/qemu/nvme/install-apple-nvme-offline.cmd"
+    "$project_dir/integration/qemu/nvme/prepare-apple-nvme-internal-boot.cmd"
+    "$project_dir/integration/qemu/nvme/set-qualified-ans-bcd.ps1"
     "$project_dir/integration/qemu/nvme/make-apple-nvme-catalog.cmd"
     "$project_dir/integration/qemu/nvme/validate-apple-nvme-hardware.cmd"
     "$project_dir/integration/qemu/nvme/AppleNvme.cdf"
@@ -80,6 +82,8 @@ cp -f "$project_dir/integration/qemu/nvme/AppleNvme.cdf" \
     "$stage/package/"
 cp -f "$project_dir/integration/qemu/nvme/install-apple-nvme.cmd" \
     "$project_dir/integration/qemu/nvme/install-apple-nvme-offline.cmd" \
+    "$project_dir/integration/qemu/nvme/prepare-apple-nvme-internal-boot.cmd" \
+    "$project_dir/integration/qemu/nvme/set-qualified-ans-bcd.ps1" \
     "$project_dir/integration/qemu/nvme/make-apple-nvme-catalog.cmd" \
     "$project_dir/integration/qemu/nvme/validate-apple-nvme-hardware.cmd" \
     "$stage/"
@@ -175,3 +179,5 @@ print "AppleNvme Windows stage directory: $stage"
 print "AppleNvme Windows stage image: $image"
 print -r -- 'Guest command: %DRIVE%\install-apple-nvme.cmd %DRIVE%\'
 print -r -- 'WinPE command: %DRIVE%\install-apple-nvme-offline.cmd %DRIVE%\ %WINDOWS_DRIVE%'
+print -r -- 'Internal audit: %DRIVE%\prepare-apple-nvme-internal-boot.cmd %DRIVE%\ %ESP_DRIVE% %WINDOWS_DRIVE% %DISK_GUID% %ESP_GUID% %WINDOWS_GUID%'
+print -r -- 'Internal apply (only after exact GUID proof): add APPLY-CONFIRMED as the final argument'
