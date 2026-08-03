@@ -1,0 +1,471 @@
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from auroradbg.errors import BusyError, DaemonReloadRequired
+from auroradbg.service import AuroraService, _last_hex_field, _last_register_value
+
+
+class ServiceRecoveryTests(unittest.TestCase):
+    @staticmethod
+    def shutdown_service():
+        service = AuroraService.__new__(AuroraService)
+        service.events = Mock()
+        service.windows = Mock()
+        service.boot = Mock()
+        service._shutdown_requested_at = None
+        service._shutdown_recovery_event = threading.Event()
+        service._shutdown_recovery_lock = threading.Lock()
+        service._shutdown_recovery_result = None
+        return service
+
+    def test_shutdown_returns_only_after_clean_recovery_and_chainload(self):
+        service = self.shutdown_service()
+        service.windows.shutdown.side_effect = lambda: (
+            service._finish_shutdown_recovery(chainload={"sha256": "current"})
+            or {"requested": "full-shutdown"}
+        )
+        service.boot.wait_for_outcome.return_value = {
+            "outcome": "reset-hold", "detail": {"requested": "SYSTEM_OFF"},
+        }
+
+        result = service.dispatch("windows.shutdown", {})
+
+        self.assertTrue(result["recovery"]["completed"])
+        self.assertEqual(result["recovery"]["chainload"]["sha256"], "current")
+
+    def test_shutdown_fault_is_an_rpc_failure_not_success(self):
+        service = self.shutdown_service()
+        service.windows.shutdown.return_value = {"requested": "full-shutdown"}
+        service.boot.wait_for_outcome.return_value = {
+            "outcome": "bugcheck", "detail": {"code": "0x144"},
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "bugcheck, not clean SYSTEM_OFF"):
+            service.dispatch("windows.shutdown", {})
+
+    def test_clean_shutdown_callback_recovers_then_chainloads(self):
+        service = self.shutdown_service()
+        service._shutdown_requested_at = 20
+        service._recover_paused_guest_for_boot = Mock()
+        service._chainload_latest = Mock(return_value={"sha256": "latest"})
+        service._ensure_resident_proxy_for_boot = Mock()
+
+        service._boot_outcome("reset-hold", {
+            "started_at": 10, "detail": {"requested": "SYSTEM_OFF"},
+        })
+
+        service._recover_paused_guest_for_boot.assert_called_once_with()
+        service._chainload_latest.assert_called_once_with(wait=False)
+        self.assertTrue(service._shutdown_recovery_event.is_set())
+        self.assertEqual(
+            service._shutdown_recovery_result["chainload"]["sha256"], "latest"
+        )
+
+    def test_clean_shutdown_retries_chainload_after_managed_recovery(self):
+        service = self.shutdown_service()
+        service._shutdown_requested_at = 20
+        service._recover_paused_guest_for_boot = Mock()
+        service._chainload_latest = Mock(
+            side_effect=[RuntimeError("lost proxy"), {"sha256": "retried"}]
+        )
+        service._ensure_resident_proxy_for_boot = Mock()
+
+        service._boot_outcome("reset-hold", {
+            "started_at": 10, "detail": {"requested": "SYSTEM_OFF"},
+        })
+
+        service._ensure_resident_proxy_for_boot.assert_called_once_with()
+        self.assertEqual(service._chainload_latest.call_count, 2)
+        self.assertEqual(
+            service._shutdown_recovery_result["chainload"]["sha256"], "retried"
+        )
+
+    def test_stale_idle_daemon_requests_a_safe_reload(self):
+        service = AuroraService.__new__(AuroraService)
+        service.source_revision = "loaded"
+        service.shutdown_requested = False
+        service.boot = Mock()
+        service.boot.status.return_value = {"state": "idle"}
+        service.events = Mock()
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ), self.assertRaises(DaemonReloadRequired):
+            service._require_current_source("boot.run")
+
+        self.assertTrue(service.shutdown_requested)
+        service.events.publish.assert_called_once()
+
+    def test_stale_daemon_never_reloads_under_a_live_guest(self):
+        service = AuroraService.__new__(AuroraService)
+        service.source_revision = "loaded"
+        service.shutdown_requested = False
+        service.boot = Mock()
+        service.boot.status.return_value = {"state": "running", "pid": 42}
+        service.events = Mock()
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ), self.assertRaisesRegex(BusyError, "managed guest is live"):
+            service._require_current_source("boot.run")
+
+        self.assertFalse(service.shutdown_requested)
+        service.events.publish.assert_not_called()
+
+    def test_stale_daemon_recovers_clean_system_off_then_reloads(self):
+        service = AuroraService.__new__(AuroraService)
+        service.source_revision = "loaded"
+        service.shutdown_requested = False
+        service.boot = Mock()
+        service.boot.status.return_value = {
+            "state": "paused", "pid": 42, "outcome": "reset-hold",
+            "detail": {"requested": "SYSTEM_OFF"},
+        }
+        service.events = Mock()
+        service._recover_paused_guest_for_boot = Mock()
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ), self.assertRaises(DaemonReloadRequired):
+            service._require_current_source("boot.run")
+
+        service._recover_paused_guest_for_boot.assert_called_once_with()
+        self.assertTrue(service.shutdown_requested)
+        self.assertEqual(
+            [call.args[0] for call in service.events.publish.call_args_list],
+            ["service.reload.clean-boundary", "service.reload.requested"],
+        )
+
+    def test_stale_daemon_never_treats_system_reset_as_clean_reload_boundary(self):
+        service = AuroraService.__new__(AuroraService)
+        service.source_revision = "loaded"
+        service.shutdown_requested = False
+        service.boot = Mock()
+        service.boot.status.return_value = {
+            "state": "paused", "pid": 42, "outcome": "reset-hold",
+            "detail": {"requested": "SYSTEM_RESET"},
+        }
+        service.events = Mock()
+        service._recover_paused_guest_for_boot = Mock()
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ), self.assertRaises(BusyError):
+            service._require_current_source("boot.run")
+
+        service._recover_paused_guest_for_boot.assert_not_called()
+
+    def test_service_stop_refuses_to_orphan_a_live_hypervisor(self):
+        service = AuroraService.__new__(AuroraService)
+        service.boot = Mock()
+        service.boot.status.return_value = {
+            "state": "running", "pid": 4242, "outcome": "windows"
+        }
+        service.shutdown_requested = False
+
+        with self.assertRaisesRegex(BusyError, "managed run_guest is live"):
+            service.dispatch("system.shutdown", {})
+
+        self.assertFalse(service.shutdown_requested)
+
+    def test_ping_and_agent_info_are_single_short_probes(self):
+        service = AuroraService.__new__(AuroraService)
+        service.serial = Mock()
+        service.serial.call.return_value = "ready"
+
+        self.assertEqual(
+            service.dispatch("windows.ping", {}), {"output": "ready"}
+        )
+        service.serial.call.assert_called_once_with(
+            "PING", wait=5, idle=3, attempts=1
+        )
+
+        service.serial.reset_mock()
+        service.dispatch("windows.agent", {})
+        service.serial.call.assert_called_once_with(
+            "INFO", wait=5, idle=3, attempts=1
+        )
+
+    def test_final_windows_stop_code_is_read_from_x21_not_x20(self):
+        lines = [
+            "  x20-x23 = 0000000000000000 000000000000007b "
+            "0000000000000000 0000000000000001",
+        ]
+
+        self.assertEqual(_last_register_value(lines, 20), 0)
+        self.assertEqual(_last_register_value(lines, 21), 0x7B)
+
+    def test_register_parser_prefers_final_context(self):
+        lines = [
+            "  x20-x23 = 0000000000000000 0000000000000144 "
+            "0000000000000000 0000000000000000",
+            "  x20-x23 = 0000000000000000 000000000000007b "
+            "0000000000000000 0000000000000001",
+        ]
+
+        self.assertEqual(_last_register_value(lines, 21), 0x7B)
+
+    def test_fault_artifact_classifies_actual_x21_log_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "boot.log"
+            log.write_text(
+                "TTY> PSCI SMC DEBUG: handling PSCI request 0x84000009\n"
+                "  x20-x23 = 0000000000000000 000000000000007b "
+                "0000000000000000 0000000000000001\n",
+                encoding="utf-8",
+            )
+            service = AuroraService.__new__(AuroraService)
+            service.config = SimpleNamespace(state_dir=root)
+            service.events = Mock()
+            service.windows = Mock()
+            service.windows.diagnose.return_value = {"value": {}}
+            service._fault_lock = threading.Lock()
+            service._fault_runs = set()
+
+            service._collect_fault_evidence(
+                "unexpected-reset",
+                {
+                    "pid": 42,
+                    "log": str(log),
+                    "detail": {"requested": "SYSTEM_RESET"},
+                },
+            )
+
+            artifact = next((root / "logs").glob("fault-unexpected-reset-*.json"))
+            evidence = json.loads(artifact.read_text(encoding="utf-8"))
+            self.assertEqual(evidence["suspected_bugcheck"]["code"], 0x7B)
+            self.assertEqual(
+                evidence["suspected_bugcheck"]["name"],
+                "INACCESSIBLE_BOOT_DEVICE",
+            )
+            self.assertEqual(evidence["suspected_bugcheck"]["register"], "x21")
+            self.assertEqual(
+                [call.args[0] for call in service.windows.diagnose.call_args_list[:6]],
+                ["bugcheck", "snapshot", "framebuffer", "storage", "xhc2", "usb3"],
+            )
+            framebuffer = service.windows.diagnose.call_args_list[2]
+            self.assertEqual(
+                framebuffer.args,
+                ("framebuffer", ["unexpected-reset-reset-hold"], {}),
+            )
+
+    def test_unmapped_ipa_exception_fields_use_final_context(self):
+        lines = [
+            "TTY> HV: Unmapped IPA 0x1800000",
+            "[cpu1] Guest exception: EXCEPTION_LOWER/SYNC",
+            "  ELR    = 0xfffff80386240550 (0x103cc8be550)",
+            "  ESR    = 0x92000046 (EC=0x24(DABORT_LOWER))",
+            "  FAR    = 0xfffffa012ba00000",
+        ]
+
+        self.assertEqual(_last_hex_field(lines, r"Unmapped IPA\s+0x([0-9a-f]+)"), 0x1800000)
+        self.assertEqual(_last_hex_field(lines, r"\bESR\s*=\s*0x([0-9a-f]+)"), 0x92000046)
+        self.assertEqual(
+            _last_hex_field(lines, r"\[cpu([0-9a-f]+)\]\s+Guest exception"), 1
+        )
+
+    def test_guest_exception_artifact_names_memory_translation_violation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "boot.log"
+            log.write_text(
+                "TTY> HV: Unmapped IPA 0x1800000\n"
+                "[cpu1] Guest exception: EXCEPTION_LOWER/SYNC\n"
+                "  ELR    = 0xfffff80386240550\n"
+                "  ESR    = 0x92000046\n"
+                "  FAR    = 0xfffffa012ba00000\n",
+                encoding="utf-8",
+            )
+            service = AuroraService.__new__(AuroraService)
+            service.config = SimpleNamespace(state_dir=root)
+            service.events = Mock()
+            service.windows = Mock()
+            service.windows.diagnose.return_value = {"value": {}}
+            service._fault_lock = threading.Lock()
+            service._fault_runs = set()
+
+            service._collect_fault_evidence(
+                "guest-exception", {"pid": 43, "log": str(log)}
+            )
+
+            artifact = next((root / "logs").glob("fault-guest-exception-*.json"))
+            evidence = json.loads(artifact.read_text(encoding="utf-8"))
+            self.assertEqual(
+                evidence["exception"]["classification"],
+                "memory-translation-violation",
+            )
+            self.assertEqual(evidence["exception"]["ipa"], 0x1800000)
+            self.assertEqual(evidence["exception"]["cpu"], 1)
+
+    def service(self):
+        service = AuroraService.__new__(AuroraService)
+        service.boot = Mock()
+        service.boot.status.return_value = {
+            "state": "paused", "outcome": "unexpected-reset"
+        }
+        service.hv = Mock()
+        service.hv.reboot.return_value = {"state": "rebooting"}
+        service.m1n1 = Mock()
+        service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.vdm = Mock()
+        service.vdm.status.return_value = {"installed": False}
+        service.events = Mock()
+        return service
+
+    def test_paused_guest_uses_normal_hv_recovery_without_vdm(self):
+        service = self.service()
+
+        service._recover_paused_guest_for_boot()
+
+        service.hv.reboot.assert_called_once_with()
+        service.boot.wait_finished.assert_called_once_with(90)
+        service.m1n1.wait_connected.assert_called_once_with(90)
+        service.vdm.request.assert_not_called()
+
+    def test_integrated_vdm_is_internal_fallback_only(self):
+        service = self.service()
+        service.hv.reboot.side_effect = RuntimeError("proxy lost")
+        service.vdm.status.return_value = {"installed": True}
+
+        service._recover_paused_guest_for_boot()
+
+        service.vdm.request.assert_called_once_with("reboot")
+        service.m1n1.wait_connected.assert_called_once_with(120)
+
+    def test_missing_integrated_vdm_reports_abg_recovery_failure(self):
+        service = self.service()
+        service.hv.reboot.side_effect = RuntimeError("proxy lost")
+
+        with self.assertRaisesRegex(RuntimeError, "integrated VDM helper"):
+            service._recover_paused_guest_for_boot()
+
+    def test_unresponsive_idle_proxy_recovers_through_abg_vdm(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.return_value = {
+            "state": "disconnected",
+            "device_present": True,
+            "external_owners": [],
+            "last_error": "UartTimeout: Expected 1 bytes, got 0 bytes",
+        }
+        service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.return_value = {
+            "command": "reboot", "backend": "integrated"
+        }
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        service.vdm.request.assert_called_once_with("reboot")
+        service.m1n1.wait_connected.assert_called_once_with(120)
+        self.assertEqual(
+            [call.args[0] for call in service.events.publish.call_args_list],
+            ["boot.recovery.vdm", "boot.recovery.completed"],
+        )
+
+    def test_connected_resident_proxy_never_uses_vdm(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.return_value = {"state": "connected"}
+        service.vdm = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        service.vdm.assert_not_called()
+
+    def test_vdm_finalization_error_is_nonfatal_when_m1n1_reconnects(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.return_value = {
+            "state": "disconnected",
+            "external_owners": [],
+            "last_error": "UartTimeout",
+        }
+        service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.side_effect = RuntimeError(
+            "macvdmtool exited with status 1: exiting DBMa mode failed"
+        )
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        service.m1n1.wait_connected.assert_called_once_with(120)
+        calls = service.events.publish.call_args_list
+        self.assertEqual(
+            [call.args[0] for call in calls],
+            [
+                "boot.recovery.vdm",
+                "boot.recovery.vdm-warning",
+                "boot.recovery.completed",
+            ],
+        )
+        self.assertEqual(calls[-1].args[1]["m1n1"], {"state": "connected"})
+
+    def test_hv_call_resumes_guest_only_when_it_was_running(self):
+        service = AuroraService.__new__(AuroraService)
+        service.hv = Mock()
+        service.hv.status.return_value = {"state": "running"}
+        service.hv.call.return_value = {"value": {"ok": True}}
+
+        result = service.dispatch(
+            "hv.call", {"scope": "storage", "method": "status"}
+        )
+
+        self.assertEqual(result, {"value": {"ok": True}})
+        service.hv.continue_guest.assert_called_once_with()
+
+    def test_hv_call_preserves_an_existing_fault_pause(self):
+        service = AuroraService.__new__(AuroraService)
+        service.hv = Mock()
+        service.hv.status.return_value = {"state": "paused"}
+        service.hv.call.return_value = {"value": {"ok": True}}
+
+        service.dispatch("hv.call", {"scope": "storage", "method": "status"})
+
+        service.hv.continue_guest.assert_not_called()
+
+    def test_prepare_preserves_right_usb3_isolation_for_validation(self):
+        service = AuroraService.__new__(AuroraService)
+        service.mu = Mock()
+        service.mu.ensure.return_value = {
+            "reused": True,
+            "artifact": {"path": "/tmp/mu"},
+        }
+        service.m1n1_builder = Mock()
+        service.m1n1_builder.ensure.return_value = {
+            "reused": True,
+            "artifact": {"path": "/tmp/m1n1"},
+        }
+        service.boot = Mock()
+        service.boot.validate.return_value = {"valid": True}
+        service.events = Mock()
+
+        service._prepare_boot(
+            "ans-gpu-wireless", usb3_right=False, usb3_left=True
+        )
+
+        service.boot.validate.assert_called_once_with(
+            "ans-gpu-wireless",
+            m1n1_artifacts=Path("/tmp/m1n1"),
+            mu_artifacts=Path("/tmp/mu"),
+            usb3_right=False,
+            usb3_left=True,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

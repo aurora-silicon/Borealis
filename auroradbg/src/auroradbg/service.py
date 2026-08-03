@@ -1,0 +1,786 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from .boot import BootManager
+from .config import Config
+from .errors import BusyError, DaemonReloadRequired
+from .events import EventJournal
+from .hv_client import HVClient
+from .m1n1 import M1N1Manager
+from .m1n1_build import M1N1Builder
+from .mu import MuBuilder
+from .serial_agent import SerialAgentManager
+from .source_revision import package_source_revision
+from .vdm import VdmClient
+from .windows import WindowsFacade
+from .values import decode_typed
+
+
+_BUGCHECK_NAMES = {
+    0x7B: "INACCESSIBLE_BOOT_DEVICE",
+    0xED: "UNMOUNTABLE_BOOT_VOLUME",
+    0x144: "BUGCODE_USB3_DRIVER",
+}
+
+
+def _last_register_value(log_lines: list[str], register: int) -> int | None:
+    """Read one register from m1n1's final grouped context dump."""
+    for line in reversed(log_lines):
+        match = re.search(r"x(\d+)-x(\d+)\s*=\s*(.*)$", line, re.IGNORECASE)
+        if not match:
+            continue
+        first, last = int(match.group(1)), int(match.group(2))
+        if not first <= register <= last:
+            continue
+        values = re.findall(r"\b[0-9a-fA-F]{16}\b", match.group(3))
+        index = register - first
+        if index < len(values):
+            return int(values[index], 16)
+    return None
+
+
+def _last_hex_field(log_lines: list[str], pattern: str) -> int | None:
+    expression = re.compile(pattern, re.IGNORECASE)
+    for line in reversed(log_lines):
+        match = expression.search(line)
+        if match:
+            return int(match.group(1), 16)
+    return None
+
+
+class AuroraService:
+    def __init__(self, config: Config):
+        self.config = config
+        self.started_at = time.time()
+        self.source_revision = package_source_revision()
+        self.shutdown_requested = False
+        self.events = EventJournal(config.state_dir)
+        self.m1n1 = M1N1Manager(config, events=self.events)
+        self.m1n1_builder = M1N1Builder(config)
+        self.hv = HVClient(config.control_socket)
+        self.boot = BootManager(
+            config, self.m1n1, self.hv, events=self.events, on_outcome=self._boot_outcome
+        )
+        self.serial = SerialAgentManager(
+            config, events=self.events, on_ready=self._windows_ready
+        )
+        self.windows = WindowsFacade(self.hv, self.serial)
+        self.vdm = VdmClient(config.vdm_socket)
+        self.mu = MuBuilder(config)
+        self._shutdown_requested_at: float | None = None
+        self._shutdown_recovery_event = threading.Event()
+        self._shutdown_recovery_lock = threading.Lock()
+        self._shutdown_recovery_result: dict | None = None
+        self._fault_lock = threading.Lock()
+        self._fault_runs: set[int] = set()
+
+    def start(self):
+        self.config.state_dir.mkdir(parents=True, exist_ok=True)
+        self.events.publish("service.started", {"pid": os.getpid()})
+        self.m1n1.start()
+        self.serial.start()
+
+    def stop(self):
+        self.events.publish("service.stopping", {"pid": os.getpid()})
+        self.m1n1.stop()
+        self.serial.stop()
+
+    def methods(self) -> list[str]:
+        return sorted([
+            "system.status", "system.methods", "system.shutdown", "system.events", "system.logs",
+            "m1n1.status", "m1n1.connect", "m1n1.disconnect", "m1n1.methods", "m1n1.call", "m1n1.eval",
+            "m1n1.doctor", "m1n1.artifact", "m1n1.build", "m1n1.chainload",
+            "hv.status", "hv.methods", "hv.call", "hv.eval", "hv.pause", "hv.continue", "hv.exit", "hv.reboot",
+            "windows.status", "windows.ping", "windows.agent", "windows.agent.update", "windows.bluetooth", "windows.ps", "windows.run", "windows.shutdown", "windows.push", "windows.pull",
+            "windows.diagnostics", "windows.debug", "windows.kd.start", "windows.kd.stop", "windows.kd.status", "windows.kd.decode",
+            "vdm.status", "vdm.request",
+            "mu.profiles", "mu.doctor", "mu.build",
+            "boot.profiles", "boot.validate", "boot.prepare", "boot.start", "boot.run", "boot.status", "boot.tail", "boot.wait",
+        ])
+
+    def status(self) -> dict:
+        current_revision = package_source_revision()
+        try:
+            hv = self.hv.status()
+        except Exception as exc:
+            hv = {"state": "unmanaged", "detail": str(exc)}
+        serial = self.serial.status()
+        boot = self.boot.status()
+        if (
+            boot.get("state") != "finished"
+            and serial.get("agent_ready_at")
+            and serial["agent_ready_at"] >= boot.get("started_at", float("inf"))
+        ):
+            boot = dict(boot, state="running", outcome="windows")
+        return {
+            "service": {
+                "pid": os.getpid(),
+                "uptime": time.time() - self.started_at,
+                "socket": str(self.config.socket),
+                "loaded_source": self.source_revision,
+                "current_source": current_revision,
+                "reload_pending": current_revision != self.source_revision,
+            },
+            "events": self.events.status(),
+            "m1n1": self.m1n1.status(), "hypervisor": hv, "windows_serial": serial,
+            "boot": boot, "vdm": self.vdm.status(), "config": self.config.public(),
+        }
+
+    def _require_current_source(self, method: str) -> None:
+        current = package_source_revision()
+        if current == self.source_revision:
+            return
+        boot = self.boot.status()
+        if boot.get("state") not in ("idle", "finished"):
+            clean_system_off = (
+                method in ("boot.start", "boot.run")
+                and boot.get("state") == "paused"
+                and boot.get("outcome") == "reset-hold"
+                and boot.get("detail", {}).get("requested") == "SYSTEM_OFF"
+            )
+            if not clean_system_off:
+                raise BusyError(
+                    "auroradbg source changed while a managed guest is live; "
+                    f"refusing to reload for {method} (state={boot.get('state')}, "
+                    f"pid={boot.get('pid')}). Finish the clean shutdown/recovery "
+                    "boundary first"
+                )
+            # SYSTEM_OFF is already the requested lifecycle boundary. Finish
+            # the normal HV-to-resident-m1n1 recovery under the loaded daemon,
+            # then retire it before the requested boot is retried. No stale
+            # source is allowed to prepare or launch the next guest.
+            self.events.publish("service.reload.clean-boundary", {"boot": boot})
+            self._recover_paused_guest_for_boot()
+        self.events.publish(
+            "service.reload.requested",
+            {
+                "method": method,
+                "loaded_source": self.source_revision,
+                "current_source": current,
+            },
+        )
+        # The RPC handler returns an explicit retry signal. The daemon then
+        # drains both USB owners before unlinking its socket; Client reconnects
+        # only after that ownership boundary has completed.
+        self.shutdown_requested = True
+        raise DaemonReloadRequired(
+            "idle auroradbg daemon is reloading updated source; retry automatically"
+        )
+
+    def dispatch(self, method: str, params: dict):
+        params = decode_typed(params)
+        if method in {
+            "boot.validate", "boot.prepare", "boot.start", "boot.run",
+            "mu.build", "m1n1.build",
+        }:
+            self._require_current_source(method)
+        if method == "system.status": return self.status()
+        if method == "system.methods": return self.methods()
+        if method == "system.events":
+            return self.events.query(
+                after=int(params.get("after", 0)),
+                limit=int(params.get("limit", 1000)),
+                wait=float(params.get("wait", 0)),
+                kinds=params.get("kinds"),
+            )
+        if method == "system.logs":
+            return self.events.tail(
+                limit=int(params.get("lines", 100)), kinds=params.get("kinds")
+            )
+        if method == "system.shutdown":
+            boot = self.boot.status()
+            if boot.get("state") not in ("idle", "finished"):
+                raise BusyError(
+                    "refusing to stop auroradbg while its managed run_guest is live "
+                    f"(state={boot.get('state')}, pid={boot.get('pid')}); "
+                    "shut Windows down cleanly and wait for m1n1 recovery first"
+                )
+            self.shutdown_requested = True
+            return {"stopping": True}
+        if method == "m1n1.status": return self.m1n1.status()
+        if method == "m1n1.connect": return self.m1n1.connect()
+        if method == "m1n1.disconnect": self.m1n1.disconnect(); return self.m1n1.status()
+        if method == "m1n1.methods": return self.m1n1.methods()
+        if method == "m1n1.call": return self.m1n1.call(params["scope"], params["method"], params.get("args", []), params.get("kwargs", {}))
+        if method == "m1n1.eval": return self.m1n1.evaluate(params["code"])
+        if method == "m1n1.doctor": return self.m1n1_builder.doctor()
+        if method == "m1n1.artifact": return self.m1n1_builder.artifact()
+        if method == "m1n1.build":
+            if params.get("validate_only", False):
+                return self.m1n1_builder.build(
+                    jobs=params.get("jobs"),
+                    initialize=params.get("initialize", True),
+                    validate_only=True,
+                )
+            return self.m1n1_builder.ensure(
+                jobs=params.get("jobs"),
+                initialize=params.get("initialize", True),
+                force=params.get("force_build", False),
+            )
+        if method == "m1n1.chainload": return self._chainload_latest(wait=False)
+        if method == "hv.status": return self.hv.status()
+        if method == "hv.methods": return self._transient_hv_call(self.hv.methods)
+        if method == "hv.call":
+            return self._transient_hv_call(
+                self.hv.call,
+                params["scope"], params["method"], params.get("args", []),
+                params.get("kwargs", {}), timeout=params.get("timeout", 120),
+            )
+        if method == "hv.eval":
+            return self._transient_hv_call(
+                self.hv.evaluate, params["code"], timeout=params.get("timeout", 120)
+            )
+        if method == "hv.pause": return self.hv.pause_guest()
+        if method == "hv.continue": return self.hv.continue_guest()
+        if method == "hv.exit": return self.hv.exit_guest()
+        if method == "hv.reboot": return self.hv.reboot()
+        if method == "windows.status": return self.serial.status()
+        if method == "windows.ping":
+            return {"output": self.serial.call(
+                "PING", wait=5, idle=3, attempts=1
+            )}
+        if method == "windows.agent":
+            return {"output": self.serial.call(
+                "INFO", wait=5, idle=3, attempts=1
+            )}
+        if method == "windows.agent.update":
+            local = (
+                Path(params["local"])
+                if params.get("local")
+                else self.config.drivers / "tools" / "serial" / "aurora-agent.ps1"
+            )
+            return self.windows.update_agent(local)
+        if method == "windows.bluetooth":
+            return self.windows.bluetooth_diagnostics()
+        if method == "windows.ps": return self.windows.powershell(params["command"], slow=params.get("slow", False))
+        if method == "windows.run": return self.windows.command(params["command"])
+        if method == "windows.shutdown":
+            self.events.publish("windows.shutdown.requesting", {"mode": "full"})
+            self._shutdown_recovery_event.clear()
+            with self._shutdown_recovery_lock:
+                self._shutdown_recovery_result = None
+            self._shutdown_requested_at = time.time()
+            try:
+                result = self.windows.shutdown()
+            except Exception:
+                self._shutdown_requested_at = None
+                raise
+            self.events.publish("windows.shutdown.requested", result)
+            # Submission success is not shutdown success. Keep the serial
+            # state truthful and wait on the boot classifier's condition for
+            # an actual reset boundary (or a fault) instead of sleeping.
+            outcome = self.boot.wait_for_outcome(
+                ("reset-hold", "bugcheck", "guest-exception", "hv-panic"),
+                timeout=180,
+            )
+            if (
+                outcome.get("outcome") != "reset-hold"
+                or (outcome.get("detail") or {}).get("requested") != "SYSTEM_OFF"
+            ):
+                raise RuntimeError(
+                    "Windows shutdown ended in "
+                    f"{outcome.get('outcome') or outcome.get('state')}, not clean SYSTEM_OFF"
+                )
+            if not self._shutdown_recovery_event.wait(240):
+                raise TimeoutError(
+                    "clean SYSTEM_OFF was observed, but resident m1n1 recovery "
+                    "and chainload did not complete within 240s"
+                )
+            with self._shutdown_recovery_lock:
+                recovery = dict(self._shutdown_recovery_result or {})
+            if recovery.get("error"):
+                raise RuntimeError(recovery["error"])
+            return {**result, "outcome": outcome, "recovery": recovery}
+        if method == "windows.push": return self.windows.push(Path(params["local"]), params["remote"], transport=params.get("transport", "auto"))
+        if method == "windows.pull": return self.windows.pull(params["remote"], Path(params["local"]), transport=params.get("transport", "auto"))
+        if method == "windows.diagnostics":
+            return self._transient_hv_call(self.windows.diagnostics)
+        if method == "windows.debug": return self.windows.diagnose(params["name"], params.get("args"), params.get("kwargs"), timeout=params.get("timeout", 180))
+        if method == "windows.kd.start": return self.serial.kd_start(params.get("host", "127.0.0.1"), params.get("port", 50000))
+        if method == "windows.kd.stop": return self.serial.kd_stop()
+        if method == "windows.kd.status": return self.serial.kd_status()
+        if method == "windows.kd.decode": return self.windows.kd_decode(Path(params["path"]) if params.get("path") else None)
+        if method == "vdm.status": return self.vdm.status()
+        if method == "vdm.request": return self.vdm.request(params["command"])
+        if method == "mu.profiles": return self.mu.profiles()
+        if method == "mu.doctor": return self.mu.doctor()
+        if method == "mu.build":
+            profile = self._safe_profile(params)
+            progress_id = params.get("progress_id")
+            return self.mu.ensure(
+                profile,
+                force=params.get("force_build", False),
+                progress=lambda message: self._build_progress(progress_id, "mu", message),
+            )
+        if method == "boot.profiles": return self.boot.list_profiles()
+        if method == "boot.validate":
+            return self.boot.validate(
+                self._safe_profile(params),
+                usb3_right=params.get("usb3_right"),
+                usb3_left=params.get("usb3_left", False),
+            )
+        if method == "boot.prepare":
+            return self._prepare_boot(
+                self._safe_profile(params), params.get("jobs"), params.get("progress_id"),
+                force=params.get("force_build", False),
+                usb3_right=params.get("usb3_right"),
+                usb3_left=params.get("usb3_left", False),
+            )
+        if method == "boot.start":
+            self._recover_paused_guest_for_boot()
+            self._ensure_resident_proxy_for_boot()
+            self._shutdown_requested_at = None
+            self.serial.mark_guest_unavailable("boot-started")
+            return self.boot.start(
+                self._safe_profile(params),
+                usb3_right=params.get("usb3_right"),
+                usb3_left=params.get("usb3_left", False),
+            )
+        if method == "boot.run":
+            profile = self._safe_profile(params)
+            prepared = self._prepare_boot(
+                profile, params.get("jobs"), params.get("progress_id"),
+                force=params.get("force_build", False),
+                usb3_right=params.get("usb3_right"),
+                usb3_left=params.get("usb3_left", False),
+            )
+            self._recover_paused_guest_for_boot()
+            self._ensure_resident_proxy_for_boot()
+            self._shutdown_requested_at = None
+            self.serial.mark_guest_unavailable("boot-started")
+            return {
+                "prepare": prepared,
+                "boot": self.boot.start(
+                    profile,
+                    usb3_right=params.get("usb3_right"),
+                    usb3_left=params.get("usb3_left", False),
+                    m1n1_artifacts=Path(prepared["m1n1"]["artifact"]["path"]),
+                    mu_artifacts=Path(prepared["mu"]["artifact"]["path"]),
+                ),
+            }
+        if method == "boot.status": return self.boot.status()
+        if method == "boot.tail": return self.boot.tail(params.get("lines", 80))
+        if method == "boot.wait": return self.boot.wait(float(params.get("timeout", 600)))
+        raise KeyError(f"unknown RPC method {method!r}")
+
+    def _transient_hv_call(self, operation, *args, **kwargs):
+        """Resume only when this operation paused a previously running guest."""
+        was_running = self.hv.status().get("state") == "running"
+        primary = None
+        try:
+            return operation(*args, **kwargs)
+        except Exception as exc:
+            primary = exc
+            raise
+        finally:
+            if was_running:
+                try:
+                    self.hv.continue_guest()
+                except Exception:
+                    if primary is None:
+                        raise
+
+    def _windows_ready(self, banner: str) -> None:
+        self.boot.mark_windows(banner)
+
+    def _request_vdm_recovery(self) -> tuple[dict | None, str | None]:
+        """Request only a normal reboot through the fixed ABG helper.
+
+        The installed m1n1/m1n2 environment owns serial enumeration. ABG must
+        never ask VDM to select serial, debug-USB, or Recovery Mode.
+        """
+        try:
+            return self.vdm.request("reboot"), None
+        except Exception as exc:
+            warning = f"{type(exc).__name__}: {exc}"
+            self.events.publish("boot.recovery.vdm-warning", {
+                "warning": warning,
+                "vdm": self.vdm.status(),
+            }, level="warning")
+            return None, warning
+
+    def _recover_paused_guest_for_boot(self) -> None:
+        status = self.boot.status()
+        if status.get("state") != "paused":
+            return
+        self.events.publish("boot.recovery.started", {
+            "reason": status.get("outcome"), "boot": status,
+        })
+        try:
+            reboot = self.hv.reboot()
+            self.events.publish("boot.recovery.hv-reboot", reboot)
+            self.boot.wait_finished(90)
+            connected = self.m1n1.wait_connected(90)
+        except Exception as normal_error:
+            if not self.vdm.status().get("installed"):
+                self.events.publish("boot.recovery.failed", {
+                    "normal_error": f"{type(normal_error).__name__}: {normal_error}",
+                    "vdm": "integrated helper unavailable",
+                }, level="error")
+                raise RuntimeError(
+                    "paused guest recovery failed and ABG's integrated VDM "
+                    "helper is unavailable"
+                ) from normal_error
+            self.events.publish("boot.recovery.vdm", {
+                "reason": f"{type(normal_error).__name__}: {normal_error}"
+            })
+            _, helper_warning = self._request_vdm_recovery()
+            self.boot.wait_finished(90)
+            try:
+                connected = self.m1n1.wait_connected(120)
+            except Exception as reconnect_error:
+                if helper_warning:
+                    raise RuntimeError(
+                        "ABG VDM recovery did not restore resident m1n1: "
+                        f"{helper_warning}"
+                    ) from reconnect_error
+                raise
+        self.events.publish("boot.recovery.completed", {
+            "m1n1": connected,
+        })
+
+    def _ensure_resident_proxy_for_boot(self) -> None:
+        """Recover an idle but unusable resident proxy through ABG.
+
+        A USB serial node can remain present after the resident proxy has
+        stopped answering its bootstrap protocol. Starting run_guest in that
+        state only produces a second opaque chainload timeout. Boot is an
+        explicit recovery boundary, so use ABG's fixed-command VDM helper and
+        wait on the manager's connection event before launching anything.
+        """
+        status = self.m1n1.status()
+        if status.get("state") == "connected":
+            return
+        if status.get("state") in ("suspended", "external-owner"):
+            raise BusyError(
+                "resident m1n1 proxy is not available for boot: "
+                f"state={status.get('state')} owners={status.get('external_owners', [])}"
+            )
+
+        # Give a newly appeared endpoint one short event-driven opportunity;
+        # a recorded protocol error is already authoritative and needs no
+        # extra delay.
+        if not status.get("last_error"):
+            try:
+                self.m1n1.wait_connected(5)
+                return
+            except TimeoutError:
+                status = self.m1n1.status()
+
+        helper = self.vdm.status()
+        if not helper.get("installed"):
+            raise RuntimeError(
+                "resident m1n1 proxy is unresponsive and ABG VDM recovery "
+                "is not installed"
+            )
+        self.events.publish("boot.recovery.vdm", {
+            "reason": "resident-proxy-unresponsive",
+            "m1n1": status,
+            "vdm": helper,
+        })
+        recovery, helper_warning = self._request_vdm_recovery()
+        try:
+            connected = self.m1n1.wait_connected(120)
+        except Exception as reconnect_error:
+            if helper_warning:
+                raise RuntimeError(
+                    "ABG VDM recovery reported an error and resident m1n1 "
+                    f"did not reconnect: {helper_warning}"
+                ) from reconnect_error
+            raise
+        self.events.publish("boot.recovery.completed", {
+            "m1n1": connected,
+            "vdm": recovery,
+            "vdm_warning": helper_warning,
+        })
+
+    def _boot_outcome(self, outcome: str, status: dict) -> None:
+        if outcome in ("bugcheck", "guest-exception", "hv-panic"):
+            self._collect_fault_evidence(outcome, status)
+            return
+        if outcome != "reset-hold":
+            return
+        requested_at = self._shutdown_requested_at
+        started_at = status.get("started_at", 0)
+        requested = (status.get("detail") or {}).get("requested")
+        if not requested_at or requested_at < started_at or requested != "SYSTEM_OFF":
+            self.events.publish(
+                "target.reset.unexpected",
+                {"boot": status, "expected": "SYSTEM_OFF"}, level="error"
+            )
+            self._collect_fault_evidence("unexpected-reset", status)
+            return
+        self._shutdown_requested_at = None
+        self.events.publish("windows.shutdown.completed", {"boot": status})
+        self.events.publish("target.reboot.requested", {
+            "source": "guest-system-reset", "boot": status,
+        })
+        try:
+            self._recover_paused_guest_for_boot()
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            self.events.publish(
+                "target.reboot.failed",
+                {"error": error}, level="error",
+            )
+            self._finish_shutdown_recovery(error=error)
+            return
+        try:
+            chainload = self._chainload_latest(wait=False)
+        except Exception as first_error:
+            # A failed chainload normally poisons/disconnects the cached proxy.
+            # Give ABG's fixed recovery path one opportunity, then retry the
+            # exact verified artifact instead of leaving the lifecycle half done.
+            try:
+                self._ensure_resident_proxy_for_boot()
+                chainload = self._chainload_latest(wait=False)
+            except Exception as retry_error:
+                error = (
+                    f"{type(retry_error).__name__}: {retry_error}; first "
+                    f"chainload error: {type(first_error).__name__}: {first_error}"
+                )
+                self.events.publish(
+                    "target.chainload.failed", {"error": error}, level="error",
+                )
+                self._finish_shutdown_recovery(error=error)
+                return
+        self.events.publish("target.chainload.completed", chainload)
+        self._finish_shutdown_recovery(chainload=chainload)
+
+    def _finish_shutdown_recovery(
+        self, *, chainload: dict | None = None, error: str | None = None,
+    ) -> None:
+        result = {"completed": error is None}
+        if chainload is not None:
+            result["chainload"] = chainload
+        if error is not None:
+            result["error"] = error
+        with self._shutdown_recovery_lock:
+            self._shutdown_recovery_result = result
+        self._shutdown_recovery_event.set()
+
+    def _collect_fault_evidence(self, outcome: str, status: dict) -> None:
+        boot_pid = int(status.get("pid") or 0)
+        with self._fault_lock:
+            if boot_pid in self._fault_runs:
+                return
+            self._fault_runs.add(boot_pid)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = self.config.state_dir / "logs" / f"fault-{outcome}-{stamp}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        log_path = Path(status["log"]) if status.get("log") else None
+        log_tail = []
+        if log_path and log_path.is_file():
+            log_tail = log_path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()[-600:]
+        evidence = {
+            "outcome": outcome,
+            "captured_at": time.time(),
+            "boot": status,
+            "raw_log_tail": log_tail,
+            "diagnostics": {},
+        }
+        if outcome == "unexpected-reset" and status.get("detail", {}).get(
+            "requested"
+        ) == "SYSTEM_RESET":
+            # Windows' PSCI bugcheck hold preserves the stop code in x21 on
+            # the validated ARM64 path. This is still a register-window hint,
+            # not a substitute for reading nt!KiBugCheckData.
+            code = _last_register_value(log_tail, 21)
+            if code:
+                name = _BUGCHECK_NAMES.get(code, "UNKNOWN_BUGCHECK")
+                evidence["suspected_bugcheck"] = {
+                    "code": code,
+                    "code_hex": f"0x{code:x}",
+                    "name": name,
+                    "register": "x21",
+                    "confidence": "suspected",
+                    "basis": (
+                        "SYSTEM_RESET before agent-ready; x21 from final SMC "
+                        "context (not KiBugCheckData)"
+                    ),
+                }
+                self.events.publish(
+                    "fault.classified",
+                    {
+                        "outcome": outcome,
+                        "classification": "suspected-bugcheck",
+                        "code": f"0x{code:x}",
+                        "name": name,
+                        "path": str(path),
+                    },
+                    level="error",
+                )
+        elif outcome == "guest-exception":
+            ipa = _last_hex_field(log_tail, r"Unmapped IPA\s+0x([0-9a-f]+)")
+            esr = _last_hex_field(log_tail, r"\bESR\s*=\s*0x([0-9a-f]+)")
+            far = _last_hex_field(log_tail, r"\bFAR\s*=\s*0x([0-9a-f]+)")
+            elr = _last_hex_field(log_tail, r"\bELR\s*=\s*0x([0-9a-f]+)")
+            cpu = _last_hex_field(log_tail, r"\[cpu([0-9a-f]+)\]\s+Guest exception")
+            if ipa is not None:
+                evidence["exception"] = {
+                    "classification": "memory-translation-violation",
+                    "kind": "unmapped-ipa",
+                    "ipa": ipa,
+                    "ipa_hex": f"0x{ipa:x}",
+                    "esr": esr,
+                    "esr_hex": f"0x{esr:x}" if esr is not None else None,
+                    "far": far,
+                    "far_hex": f"0x{far:x}" if far is not None else None,
+                    "elr": elr,
+                    "elr_hex": f"0x{elr:x}" if elr is not None else None,
+                    "cpu": cpu,
+                }
+                self.events.publish(
+                    "fault.classified",
+                    {
+                        "outcome": outcome,
+                        "classification": "memory-translation-violation",
+                        "detail": f"unmapped IPA 0x{ipa:x}",
+                        "path": str(path),
+                    },
+                    level="error",
+                )
+        diagnostics = (
+            ("bugcheck", [], {}),
+            ("snapshot", [], {}),
+            # A pre-ExitBootServices boot-manager failure is often rendered
+            # only through GOP.  Capture it while m1n1 is still holding the
+            # guest at the PSCI reset boundary; UART cannot carry the Windows
+            # boot-status/error text and the framebuffer is immutable here.
+            ("framebuffer", [f"{outcome}-reset-hold"], {}),
+            # Preserve symbol-free boot-storage/controller state first. PnP
+            # and kernel walks may be unavailable or slow in an early 0x7B.
+            ("storage", [], {}),
+            ("xhc2", [], {}),
+            ("usb3", [], {}),
+            ("pnp", ["NTAS|APPL|PCI|USB|ACPI", 500], {}),
+            ("modules", [], {}),
+            ("processes", [], {}),
+            ("irq", [], {}),
+            ("ans", [], {}),
+            ("wireless-dart", [], {}),
+        )
+        self.events.publish("fault.diagnostics.started", {
+            "outcome": outcome, "boot_pid": boot_pid, "path": str(path),
+        }, level="error")
+        for name, args, kwargs in diagnostics:
+            try:
+                result = self.windows.diagnose(name, args, kwargs, timeout=120)
+            except Exception as exc:
+                result = {"error": f"{type(exc).__name__}: {exc}"}
+            evidence["diagnostics"][name] = result
+            temporary = path.with_suffix(".json.tmp")
+            temporary.write_text(
+                json.dumps(evidence, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(path)
+            self.events.publish("fault.diagnostics.item", {
+                "outcome": outcome,
+                "boot_pid": boot_pid,
+                "diagnostic": name,
+                "ok": "error" not in result,
+                "path": str(path),
+            }, level="error" if "error" in result else "info")
+        self.events.publish("fault.diagnostics.completed", {
+            "outcome": outcome, "boot_pid": boot_pid, "path": str(path),
+        }, level="error")
+
+    def _chainload_latest(self, *, wait: bool) -> dict:
+        artifact = self.m1n1_builder.ensure()["artifact"]
+        image = Path(artifact["files"]["m1n1.macho"]["path"])
+        if wait:
+            self.m1n1.wait_connected(60)
+        self.events.publish("target.chainload.started", {
+            "image": str(image), "sha256": artifact["files"]["m1n1.macho"]["sha256"],
+        })
+        self.m1n1.suspend()
+        env = os.environ.copy()
+        env["M1N1DEVICE"] = self.config.proxy_device
+        try:
+            completed = subprocess.run(
+                [
+                    str(self.config.python),
+                    str(self.config.m1n1 / "proxyclient" / "tools" / "chainload.py"),
+                    str(image),
+                ],
+                cwd=self.config.m1n1,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if completed.returncode:
+                raise RuntimeError(completed.stdout + completed.stderr)
+        finally:
+            self.m1n1.resume()
+        reconnected = self.m1n1.wait_connected(60)
+        return {
+            "image": str(image),
+            "sha256": artifact["files"]["m1n1.macho"]["sha256"],
+            "output": completed.stdout,
+            "stderr": completed.stderr,
+            "m1n1": reconnected,
+        }
+
+    def _safe_profile(self, params: dict) -> str:
+        if params.get("profile") is not None:
+            return self.mu.require_safe_profile(params["profile"])
+        return self.mu.resolve_profile(
+            ans=params.get("ans", True), wireless=params.get("wireless", True),
+            xhc2=params.get("xhc2", True),
+            usb3_left=params.get("usb3_left", False),
+        )
+
+    def _build_progress(self, operation: str | None, component: str, message: str) -> None:
+        if operation:
+            self.events.publish("build.progress", {
+                "operation": operation, "component": component, "message": message,
+            })
+
+    def _prepare_boot(
+        self,
+        profile: str,
+        jobs: int | None = None,
+        progress_id: str | None = None,
+        *,
+        force=False,
+        usb3_right: bool | None = None,
+        usb3_left: bool = False,
+    ) -> dict:
+        self._build_progress(progress_id, "mu", f"Checking native Mu profile {profile}")
+        mu = self.mu.ensure(
+            profile,
+            force=force,
+            progress=lambda message: self._build_progress(progress_id, "mu", message),
+        )
+        self._build_progress(
+            progress_id, "mu", "Reused unchanged Mu artifact" if mu["reused"] else "Built changed Mu source"
+        )
+        self._build_progress(progress_id, "m1n1", "Ensuring current m1n1 artifact")
+        m1n1 = self.m1n1_builder.ensure(jobs=jobs, force=force)
+        self._build_progress(
+            progress_id, "m1n1", "Reused current m1n1 artifact" if m1n1["reused"] else "Built current m1n1 artifact"
+        )
+        self._build_progress(progress_id, "boot", "Validating boot artifact contract")
+        validation = self.boot.validate(
+            profile,
+            m1n1_artifacts=Path(m1n1["artifact"]["path"]),
+            mu_artifacts=Path(mu["artifact"]["path"]),
+            usb3_right=usb3_right,
+            usb3_left=usb3_left,
+        )
+        if not validation["valid"]:
+            raise RuntimeError(validation["output"])
+        self._build_progress(progress_id, "boot", "Boot artifacts ready")
+        return {"mu": mu, "m1n1": m1n1, "validation": validation}

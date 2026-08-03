@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auroradbg"
+version = "0.1.0"
+description = "Managed Apple Silicon firmware and Windows guest debugging"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Aurora Silicon"}]
+dependencies = [
+  "construct>=2.10.68,<2.11",
+  "pyserial>=3.5,<4",
+]
+
+[project.scripts]
+abg = "auroradbg.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

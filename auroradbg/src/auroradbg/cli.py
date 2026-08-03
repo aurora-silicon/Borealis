@@ -1,0 +1,634 @@
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from .client import Client
+from .config import Config
+from .errors import AuroraDbgError, RpcError
+from .install import ServiceInstaller
+
+
+LOG_KINDS = (
+    "build.progress",
+    "boot.started",
+    "boot.progress",
+    "boot.recovery.started",
+    "boot.recovery.hv-reboot",
+    "boot.recovery.vdm",
+    "boot.recovery.vdm-warning",
+    "boot.recovery.completed",
+    "boot.recovery.failed",
+    "m1n1.output",
+    "uart.output",
+    "windows.ready",
+    "windows.shutdown.requesting",
+    "windows.shutdown.requested",
+    "boot.outcome",
+    "boot.finished",
+    "windows.shutdown.completed",
+    "target.reset.unexpected",
+    "target.reboot.requested",
+    "target.reboot.failed",
+    "target.chainload.started",
+    "target.chainload.completed",
+    "target.chainload.failed",
+    "fault.diagnostics.started",
+    "fault.classified",
+    "fault.diagnostics.item",
+    "fault.diagnostics.completed",
+)
+
+
+def _value(text: str):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            return int(text, 0)
+        except ValueError:
+            return text
+
+
+def _kwargs(values: list[str]) -> dict:
+    result = {}
+    for item in values:
+        key, separator, value = item.partition("=")
+        if not separator or not key:
+            raise ValueError(f"keyword argument must be NAME=VALUE: {item!r}")
+        result[key] = _value(value)
+    return result
+
+
+def _add_call_arguments(parser):
+    parser.add_argument(
+        "scope",
+        choices=("iface", "p", "u", "hv", "fault", "debug", "storage", "xfer"),
+    )
+    parser.add_argument("method")
+    parser.add_argument("args", nargs="*", type=_value)
+    parser.add_argument("--kw", action="append", default=[], metavar="NAME=JSON")
+    parser.add_argument("--timeout", type=float, default=120)
+
+
+def _add_feature_flags(parser, *, boot=False):
+    parser.add_argument(
+        "--profile",
+        help="select an explicit ABG-approved sealed Mu profile",
+    )
+    parser.add_argument("--no-ans", action="store_true", help="disable ANS while keeping the mandatory GPU")
+    parser.add_argument("--no-wireless", action="store_true", help="disable wireless while keeping the mandatory GPU")
+    parser.add_argument("--no-xhc2", action="store_true", help="hide the right-side XHC2 controller from Windows")
+    if boot:
+        parser.add_argument(
+            "--usb3-left", action="store_true",
+            help="enable the complete measured ATCPHY USB3 handoff on the left boot port",
+        )
+        parser.add_argument(
+            "--no-usb3-right", action="store_true",
+            help="keep XHC2 visible but leave its USB3 PHY off (USB2 isolation)",
+        )
+
+
+def _request_with_progress(
+    client: Client,
+    method: str,
+    params: dict,
+    *,
+    timeout: float,
+    return_cursor: bool = False,
+):
+    operation = uuid.uuid4().hex
+    params = {**params, "progress_id": operation}
+    after = client.request("system.events", {"after": 0, "limit": 1})["latest"]
+    result = {}
+
+    def request():
+        try:
+            result["value"] = client.request(method, params, timeout=timeout)
+        except BaseException as exc:
+            result["error"] = exc
+
+    worker = threading.Thread(target=request, daemon=True)
+    worker.start()
+    while True:
+        batch = client.request("system.events", {
+            "after": after,
+            "limit": 1000,
+            "wait": 1 if worker.is_alive() else 0,
+            "kinds": ["build.progress"],
+        }, timeout=6)
+        for event in batch["events"]:
+            after = max(after, event["id"])
+            data = event["data"]
+            if data.get("operation") == operation:
+                print(f'[{data.get("component", "build")}] {data.get("message", "")}', file=sys.stderr, flush=True)
+        if not worker.is_alive():
+            break
+    worker.join()
+    if "error" in result:
+        raise result["error"]
+    value = result["value"]
+    return (value, after) if return_cursor else value
+
+
+def _request_with_lifecycle_progress(
+    client: Client, method: str, params: dict, *, timeout: float,
+):
+    """Run one lifecycle RPC while rendering persisted events as they happen."""
+    after = client.request("system.events", {"after": 0, "limit": 1})["latest"]
+    result = {}
+
+    def request():
+        try:
+            result["value"] = client.request(method, params, timeout=timeout)
+        except BaseException as exc:
+            result["error"] = exc
+
+    worker = threading.Thread(target=request, daemon=True)
+    worker.start()
+    while True:
+        batch = client.request("system.events", {
+            "after": after,
+            "limit": 1000,
+            "wait": 1 if worker.is_alive() else 0,
+            "kinds": list(LOG_KINDS),
+        }, timeout=6)
+        _print_events(batch["events"], detailed=False)
+        after = (
+            batch["events"][-1]["id"]
+            if len(batch["events"]) == 1000 else batch["latest"]
+        )
+        if not worker.is_alive():
+            break
+    worker.join()
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
+
+
+def _plain_command_output(args, result) -> str | None:
+    if (
+        not args.compact
+        and args.command == "windows"
+        and args.windows_command in ("run", "ps")
+        and isinstance(result, dict)
+        and isinstance(result.get("output"), str)
+    ):
+        return result["output"].replace("\r\n", "\n").replace("\r", "\n")
+    return None
+
+
+def _log_line(event: dict, *, detailed=True) -> str | None:
+    kind, data = event["kind"], event.get("data") or {}
+    if kind == "m1n1.output":
+        return f'[m1n1] {data.get("line", "")}' if detailed else None
+    if kind == "uart.output":
+        return f'[uart] {data.get("line", "")}' if detailed else None
+    if kind == "build.progress":
+        return f'[{data.get("component", "build")}] {data.get("message", "")}'
+    if kind == "boot.started":
+        return "[boot] m1n1 -> Mu"
+    if kind == "boot.progress":
+        return f'[boot] {data.get("message", data.get("stage", "progress"))}'
+    if kind == "boot.recovery.started":
+        return f'[boot] recovering paused guest ({data.get("reason", "unknown")})'
+    if kind == "boot.recovery.hv-reboot":
+        return "[boot] guest reboot accepted; waiting for resident m1n1"
+    if kind == "boot.recovery.vdm":
+        return "[boot] normal recovery failed; ABG is invoking integrated VDM recovery"
+    if kind == "boot.recovery.vdm-warning":
+        return f'[boot] VDM helper warning: {data.get("warning", "unknown")}'
+    if kind == "boot.recovery.completed":
+        return "[boot] recovery complete; resident m1n1 connected"
+    if kind == "boot.recovery.failed":
+        return "[boot] recovery failed"
+    if kind == "windows.ready":
+        return f'[windows] agent ready: {data.get("banner", "")}'
+    if kind == "boot.outcome":
+        return f'[boot] outcome: {data.get("outcome", "unknown")}'
+    if kind == "boot.finished":
+        return f'[boot] guest exited: {data.get("outcome", "unknown")}'
+    if kind == "fault.diagnostics.started":
+        return f'[fault] collecting {data.get("outcome")} evidence -> {data.get("path")}'
+    if kind == "fault.classified":
+        name = data.get("name")
+        suffix = f" {name}" if name else ""
+        detail = data.get("code") or data.get("detail") or "unknown"
+        return f'[fault] {data.get("classification")}: {detail}{suffix}'
+    if kind == "fault.diagnostics.item":
+        state = "ok" if data.get("ok") else "failed"
+        return f'[fault] {data.get("diagnostic")}: {state}'
+    if kind == "fault.diagnostics.completed":
+        return f'[fault] evidence complete: {data.get("path")}'
+    if kind == "windows.shutdown.completed":
+        return "[windows] clean shutdown completed"
+    if kind == "windows.shutdown.requesting":
+        return "[windows] requesting full shutdown"
+    if kind == "windows.shutdown.requested":
+        return "[windows] shutdown accepted; waiting for SYSTEM_OFF"
+    if kind == "target.reset.unexpected":
+        return "[fault] unexpected guest reset; preserving guest for diagnostics"
+    if kind == "target.reboot.requested":
+        return "[boot] rebooting to resident m1n1"
+    if kind == "target.reboot.failed":
+        return f'[boot] resident m1n1 recovery failed: {data.get("error", "unknown")}'
+    if kind == "target.chainload.started":
+        return "[boot] chainloading latest Aurora m1n1"
+    if kind == "target.chainload.completed":
+        return "[boot] latest Aurora m1n1 chainloaded"
+    if kind == "target.chainload.failed":
+        return f'[boot] m1n1 chainload failed: {data.get("error", "unknown")}'
+    return None
+
+
+def _print_events(events: list[dict], *, detailed: bool) -> None:
+    for event in events:
+        if line := _log_line(event, detailed=detailed):
+            print(line, flush=True)
+
+
+def _logs(client: Client, *, lines: int, stream: bool) -> None:
+    result = client.request("system.logs", {"lines": lines, "kinds": list(LOG_KINDS)})
+    _print_events(result["events"], detailed=True)
+    after = result["latest"]
+    while stream:
+        result = client.request("system.events", {
+            "after": after, "limit": 1000, "wait": 30, "kinds": list(LOG_KINDS),
+        }, timeout=35)
+        _print_events(result["events"], detailed=True)
+        after = result["events"][-1]["id"] if len(result["events"]) == 1000 else result["latest"]
+
+
+def _watch_boot(client: Client, *, after: int, stream: bool, ready_timeout: float) -> dict:
+    ready = False
+    deadline = time.monotonic() + ready_timeout
+    while True:
+        wait = 30 if ready else max(0.0, min(30.0, deadline - time.monotonic()))
+        result = client.request("system.events", {
+            "after": after, "limit": 1000, "wait": wait, "kinds": list(LOG_KINDS),
+        }, timeout=wait + 5)
+        _print_events(result["events"], detailed=stream)
+        after = result["events"][-1]["id"] if len(result["events"]) == 1000 else result["latest"]
+        status = client.request("boot.status")
+        outcome = status.get("outcome")
+        if outcome == "windows":
+            if not stream:
+                return status
+            ready = True
+        elif outcome:
+            return status
+        if status.get("state") == "finished":
+            return status
+        if not ready and time.monotonic() >= deadline:
+            raise TimeoutError(f"Windows did not become ready within {ready_timeout:g}s")
+
+
+def _boot_summary(launched: dict, status: dict) -> dict:
+    prepared = launched.get("prepare") or {}
+    mu = prepared.get("mu") or {}
+    m1n1 = prepared.get("m1n1") or {}
+    mu_artifact = mu.get("artifact") or {}
+    m1n1_artifact = m1n1.get("artifact") or {}
+    return {
+        "outcome": status.get("outcome"),
+        "state": status.get("state"),
+        "profile": status.get("profile"),
+        "detail": status.get("detail"),
+        "log": status.get("log"),
+        "artifacts": {
+            "mu": {
+                "reused": mu.get("reused"),
+                "path": mu_artifact.get("path"),
+                "sha256": mu_artifact.get("sha256"),
+            },
+            "m1n1": {
+                "reused": m1n1.get("reused"),
+                "path": m1n1_artifact.get("path"),
+                "commit": m1n1_artifact.get("commit"),
+            },
+        },
+    }
+
+
+def _boot_exit_code(result: dict) -> int:
+    return 0 if result.get("outcome") == "windows" else 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="abg",
+        description="One managed interface to m1n1, Mu, VDM, and the Windows guest",
+    )
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--no-autostart", action="store_true")
+    parser.add_argument("--compact", action="store_true", help="emit compact JSON")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status")
+    logs = commands.add_parser("logs", help="tail or follow combined m1n1, Mu, and Windows logs")
+    logs.add_argument("--lines", type=int, default=100)
+    logs.add_argument("--stream", action="store_true")
+    events = commands.add_parser("events", help="query or follow persisted service events")
+    events.add_argument("--after", type=int, default=0)
+    events.add_argument("--limit", type=int, default=1000)
+    events.add_argument("--kind", action="append", default=[])
+    events.add_argument("--follow", action="store_true")
+    events.add_argument("--timeout", type=float, default=30.0, help="long-poll deadline per request")
+
+    service = commands.add_parser("service")
+    service_sub = service.add_subparsers(dest="service_command", required=True)
+    service_sub.add_parser("start")
+    service_sub.add_parser("stop")
+    service_sub.add_parser("methods")
+    service_sub.add_parser("install")
+    service_sub.add_parser("uninstall")
+    service_sub.add_parser("installed")
+
+    m1n1 = commands.add_parser("m1n1")
+    m1 = m1n1.add_subparsers(dest="m1n1_command", required=True)
+    for name in ("status", "connect", "disconnect", "methods", "doctor", "artifact", "chainload"):
+        m1.add_parser(name)
+    m1build = m1.add_parser("build")
+    m1build.add_argument("--jobs", type=int)
+    m1build.add_argument("--no-init", action="store_true")
+    m1build.add_argument("--validate-only", action="store_true")
+    m1build.add_argument(
+        "--force-build", action="store_true",
+        help="rebuild even when the sealed artifact matches current source",
+    )
+    m1call = m1.add_parser("call"); _add_call_arguments(m1call)
+    m1eval = m1.add_parser("eval"); m1eval.add_argument("code")
+    read = m1.add_parser("read"); read.add_argument("address", type=_value); read.add_argument("size", type=_value)
+    write = m1.add_parser("write"); write.add_argument("address", type=_value); write.add_argument("data", help="hex bytes")
+
+    hv = commands.add_parser("hv")
+    h = hv.add_subparsers(dest="hv_command", required=True)
+    for name in ("status", "methods", "continue", "exit"):
+        h.add_parser(name)
+    hvcall = h.add_parser("call"); _add_call_arguments(hvcall)
+    hveval = h.add_parser("eval"); hveval.add_argument("code"); hveval.add_argument("--timeout", type=float, default=120)
+    h.add_parser("break")
+    h.add_parser("reboot")
+    bt = h.add_parser("stack"); bt.add_argument("--frame", type=_value)
+    gdb = h.add_parser("gdb")
+    gdb_sub = gdb.add_subparsers(dest="gdb_command", required=True)
+    gdb_start = gdb_sub.add_parser("start"); gdb_start.add_argument("--socket", default="/tmp/auroradbg-gdb.sock")
+    gdb_sub.add_parser("stop")
+
+    windows = commands.add_parser("windows")
+    w = windows.add_subparsers(dest="windows_command", required=True)
+    for name in ("status", "ping", "agent", "bluetooth", "diagnostics", "shutdown"):
+        w.add_parser(name)
+    agent_update = w.add_parser("agent-update", help="validate, atomically promote, and restart the supervised guest agent")
+    agent_update.add_argument(
+        "local", nargs="?", type=Path,
+    )
+    ps = w.add_parser("ps"); ps.add_argument("powershell"); ps.add_argument("--slow", action="store_true")
+    run = w.add_parser("run"); run.add_argument("command_line")
+    push = w.add_parser("push"); push.add_argument("local", type=Path); push.add_argument("remote")
+    push.add_argument("--transport", choices=("auto", "proxy", "serial"), default="auto")
+    pull = w.add_parser("pull"); pull.add_argument("remote"); pull.add_argument("local", type=Path)
+    pull.add_argument("--transport", choices=("auto", "serial"), default="auto")
+    debug = w.add_parser("debug")
+    debug.add_argument("diagnostic")
+    debug.add_argument("args", nargs="*", type=_value)
+    debug.add_argument("--kw", action="append", default=[])
+    debug.add_argument("--timeout", type=float, default=180)
+    raw = w.add_parser("call")
+    raw.add_argument("method"); raw.add_argument("args", nargs="*", type=_value)
+    raw.add_argument("--kw", action="append", default=[]); raw.add_argument("--timeout", type=float, default=180)
+    kd = w.add_parser("kd")
+    kd_sub = kd.add_subparsers(dest="kd_command", required=True)
+    kd_start = kd_sub.add_parser("start"); kd_start.add_argument("--host", default="127.0.0.1"); kd_start.add_argument("--port", type=int, default=50000)
+    kd_sub.add_parser("stop"); kd_sub.add_parser("status")
+    kd_decode = kd_sub.add_parser("decode"); kd_decode.add_argument("capture", nargs="?", type=Path)
+
+    vdm = commands.add_parser("vdm")
+    v = vdm.add_subparsers(dest="vdm_command", required=True)
+    v.add_parser("status"); v.add_parser("probe")
+    v.add_parser("reboot")
+
+    mu = commands.add_parser("mu")
+    m = mu.add_subparsers(dest="mu_command", required=True)
+    m.add_parser("profiles"); m.add_parser("doctor")
+    build = m.add_parser("build"); _add_feature_flags(build)
+    build.add_argument(
+        "--force-build", action="store_true",
+        help="rebuild even when the sealed artifact matches current source",
+    )
+
+    boot = commands.add_parser("boot")
+    b = boot.add_subparsers(dest="boot_command", required=True)
+    b.add_parser("profiles"); b.add_parser("status")
+    wait_boot = b.add_parser("wait"); wait_boot.add_argument("--timeout", type=float, default=600)
+    validate = b.add_parser("validate"); _add_feature_flags(validate, boot=True)
+    prepare = b.add_parser("prepare"); _add_feature_flags(prepare, boot=True)
+    prepare.add_argument("--jobs", type=int)
+    prepare.add_argument("--force-build", action="store_true", help="rebuild Mu and m1n1 even when source is unchanged")
+    start = b.add_parser("start"); _add_feature_flags(start, boot=True)
+    run_boot = b.add_parser("run"); _add_feature_flags(run_boot, boot=True)
+    run_boot.add_argument("--jobs", type=int)
+    run_boot.add_argument("--force-build", action="store_true", help="rebuild Mu and m1n1 even when source is unchanged")
+    windows_boot = b.add_parser("windows", help="build, boot, and wait for Windows or a fault")
+    _add_feature_flags(windows_boot, boot=True)
+    windows_boot.add_argument("--jobs", type=int)
+    windows_boot.add_argument("--force-build", action="store_true", help="rebuild Mu and m1n1 even when source is unchanged")
+    windows_boot.add_argument("--timeout", type=float, default=900)
+    windows_boot.add_argument("--stream", action="store_true", help="stream combined logs until the guest exits, resets, or faults")
+    tail = b.add_parser("tail"); tail.add_argument("--lines", type=int, default=80)
+    return parser
+
+
+def execute(args, client: Client):
+    if args.command == "status": return client.request("system.status")
+    if args.command == "logs":
+        _logs(client, lines=args.lines, stream=args.stream)
+        return None
+    if args.command == "events":
+        return client.request("system.events", {
+            "after": args.after, "limit": args.limit,
+            "wait": args.timeout if args.follow else 0, "kinds": args.kind,
+        }, timeout=args.timeout + 5)
+    if args.command == "service":
+        if args.service_command == "start": return client.request("system.status")
+        if args.service_command == "stop": return client.request("system.shutdown")
+        return client.request("system.methods")
+    if args.command == "m1n1":
+        name = args.m1n1_command
+        if name in ("status", "connect", "disconnect", "methods", "doctor", "artifact", "chainload"):
+            return client.request(f"m1n1.{name}")
+        if name == "build":
+            return client.request("m1n1.build", {
+                "jobs": args.jobs,
+                "initialize": not args.no_init,
+                "validate_only": args.validate_only,
+                "force_build": args.force_build,
+            }, timeout=7200)
+        if name == "call":
+            if args.scope not in ("iface", "p", "u"):
+                raise ValueError("direct m1n1 scopes are iface, p, and u")
+            return client.request("m1n1.call", {"scope": args.scope, "method": args.method, "args": args.args, "kwargs": _kwargs(args.kw)})
+        if name == "eval": return client.request("m1n1.eval", {"code": args.code})
+        if name == "read": return client.request("m1n1.call", {"scope": "iface", "method": "readmem", "args": [args.address, args.size]})
+        if name == "write":
+            data = bytes.fromhex(args.data.replace(" ", ""))
+            import base64
+            return client.request("m1n1.call", {"scope": "iface", "method": "writemem", "args": [args.address, {"type": "bytes", "base64": base64.b64encode(data).decode()}]})
+    if args.command == "hv":
+        name = args.hv_command
+        if name in ("status", "methods", "continue", "exit"):
+            return client.request(f"hv.{name}")
+        if name == "break": return client.request("hv.pause")
+        if name == "reboot": return client.request("hv.reboot")
+        if name == "stack": return client.request("hv.call", {"scope": "hv", "method": "bt", "args": [] if args.frame is None else [args.frame]})
+        if name == "call": return client.request("hv.call", {"scope": args.scope, "method": args.method, "args": args.args, "kwargs": _kwargs(args.kw), "timeout": args.timeout})
+        if name == "eval": return client.request("hv.eval", {"code": args.code, "timeout": args.timeout})
+        if name == "gdb":
+            if args.gdb_command == "start": return client.request("hv.call", {"scope": "hv", "method": "gdbserver", "args": [args.socket]})
+            return client.request("hv.call", {"scope": "hv", "method": "shutdown_gdbserver"})
+    if args.command == "windows":
+        name = args.windows_command
+        if name in ("status", "ping", "agent", "bluetooth", "diagnostics"):
+            return client.request(f"windows.{name}")
+        if name == "shutdown":
+            return _request_with_lifecycle_progress(
+                client, "windows.shutdown", {}, timeout=420,
+            )
+        if name == "agent-update":
+            return client.request(
+                "windows.agent.update",
+                {"local": str(args.local.expanduser().resolve()) if args.local else None},
+                timeout=900,
+            )
+        if name == "ps": return client.request("windows.ps", {"command": args.powershell, "slow": args.slow})
+        if name == "run": return client.request("windows.run", {"command": args.command_line})
+        if name == "push": return client.request("windows.push", {"local": str(args.local), "remote": args.remote, "transport": args.transport}, timeout=3600)
+        if name == "pull": return client.request("windows.pull", {"remote": args.remote, "local": str(args.local), "transport": args.transport}, timeout=3600)
+        if name == "debug":
+            return client.request("windows.debug", {"name": args.diagnostic, "args": args.args, "kwargs": _kwargs(args.kw), "timeout": args.timeout})
+        if name == "call": return client.request("hv.call", {"scope": "debug", "method": args.method, "args": args.args, "kwargs": _kwargs(args.kw), "timeout": args.timeout})
+        if name == "kd":
+            if args.kd_command == "start":
+                params = {"host": args.host, "port": args.port}
+            elif args.kd_command == "decode":
+                params = {"path": str(args.capture) if args.capture else None}
+            else:
+                params = {}
+            return client.request(f"windows.kd.{args.kd_command}", params)
+    if args.command == "vdm":
+        if args.vdm_command == "status": return client.request("vdm.status")
+        if args.vdm_command == "probe": return client.request("vdm.request", {"command": "nop"})
+        return client.request("vdm.request", {"command": "reboot"})
+    if args.command == "mu":
+        if args.mu_command in ("profiles", "doctor"): return client.request(f"mu.{args.mu_command}")
+        return _request_with_progress(
+            client, "mu.build",
+            {
+                "profile": args.profile,
+                "ans": not args.no_ans,
+                "wireless": not args.no_wireless,
+                "xhc2": not args.no_xhc2,
+                "force_build": args.force_build,
+            },
+            timeout=7200,
+        )
+    if args.command == "boot":
+        if args.boot_command in ("profiles", "status"): return client.request(f"boot.{args.boot_command}")
+        if args.boot_command == "wait": return client.request("boot.wait", {"timeout": args.timeout}, timeout=args.timeout + 5)
+        if args.boot_command == "tail": return client.request("boot.tail", {"lines": args.lines})
+        features = {
+            "profile": args.profile,
+            "ans": not args.no_ans,
+            "wireless": not args.no_wireless,
+            "xhc2": not args.no_xhc2,
+            # A hidden XHC2 can never consume a right-port PIPE handoff.
+            # Derive this rather than requiring the operator to remember two
+            # independent opt-outs: phase-1 left USB3 must only arm port 1.
+            "usb3_right": not args.no_xhc2 and not args.no_usb3_right,
+            "usb3_left": args.usb3_left,
+        }
+        if args.boot_command == "validate": return client.request("boot.validate", features, timeout=600)
+        if args.boot_command == "prepare":
+            return _request_with_progress(
+                client, "boot.prepare",
+                {**features, "jobs": args.jobs, "force_build": args.force_build},
+                timeout=9000,
+            )
+        if args.boot_command == "start": return client.request("boot.start", features, timeout=600)
+        if args.boot_command == "run":
+            return _request_with_progress(
+                client, "boot.run",
+                {
+                    **features, "jobs": args.jobs,
+                    "force_build": args.force_build,
+                },
+                timeout=9000,
+            )
+        if args.boot_command == "windows":
+            launched, cursor = _request_with_progress(client, "boot.run", {
+                **features, "jobs": args.jobs,
+                "force_build": args.force_build,
+            }, timeout=9000, return_cursor=True)
+            outcome = _watch_boot(
+                client, after=cursor, stream=args.stream, ready_timeout=args.timeout
+            )
+            return _boot_summary(launched, outcome)
+        raise AssertionError(f"unhandled boot command: {args.boot_command}")
+    raise AssertionError("unhandled command")
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = Config.load(args.config)
+        if args.command == "service" and args.service_command in ("install", "uninstall", "installed"):
+            installer = ServiceInstaller(config)
+            if args.service_command == "install":
+                result = installer.install(args.config)
+            elif args.service_command == "uninstall":
+                result = installer.uninstall()
+            else:
+                result = installer.status()
+        else:
+            client = Client(config, autostart=not args.no_autostart)
+            if args.command == "logs":
+                _logs(client, lines=args.lines, stream=args.stream)
+                return 0
+            if args.command == "events" and args.follow:
+                after = args.after
+                while True:
+                    result = client.request("system.events", {
+                        "after": after, "limit": args.limit,
+                        "wait": args.timeout, "kinds": args.kind,
+                    }, timeout=args.timeout + 5)
+                    for event in result["events"]:
+                        print(json.dumps(event, separators=(",", ":"), ensure_ascii=False), flush=True)
+                        after = max(after, event["id"])
+                return 0
+            result = execute(args, client)
+        plain = _plain_command_output(args, result)
+        if plain is None:
+            print(json.dumps(result, indent=None if args.compact else 2, sort_keys=not args.compact, ensure_ascii=False))
+        else:
+            print(plain, end="" if plain.endswith("\n") else "\n")
+        if args.command == "boot" and args.boot_command in ("wait", "windows"):
+            return _boot_exit_code(result)
+        return 0
+    except KeyboardInterrupt:
+        # Streaming commands are routinely stopped by operators and agents.
+        # Treat Ctrl-C as a clean local cancellation instead of dumping a
+        # Python traceback that can be mistaken for a target-side fault.
+        return 130
+    except (AuroraDbgError, OSError, EOFError, ValueError, KeyError, RuntimeError) as exc:
+        detail = {"error": type(exc).__name__, "message": str(exc)}
+        if isinstance(exc, RpcError) and exc.data:
+            detail["data"] = exc.data
+        print(json.dumps(detail, indent=2, ensure_ascii=False), file=sys.stderr)
+        return 1

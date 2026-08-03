@@ -1,0 +1,105 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from auroradbg.config import Config
+from auroradbg.mu import MuBuilder, _find_tool
+from auroradbg.source_state import SourceState
+
+
+class MuTests(unittest.TestCase):
+    def test_ensure_reuses_valid_clean_artifact(self):
+        builder = MuBuilder(Config.defaults())
+        artifact = {
+            "ready": True,
+            "profile": "ans-gpu-wireless",
+            "commit": "a" * 40,
+            "source_clean": True,
+        }
+        with patch("auroradbg.mu.git_source_state", return_value=SourceState(
+            "fingerprint", True, 0
+        )), patch.object(builder, "artifact", return_value=artifact), patch.object(
+            builder, "build"
+        ) as build:
+            result = builder.ensure("ans-gpu-wireless")
+        self.assertTrue(result["reused"])
+        build.assert_not_called()
+
+    def test_tool_discovery_falls_back_to_homebrew_outside_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            expected = Path(directory) / "nasm"
+            expected.touch()
+            with patch("auroradbg.mu.shutil.which", return_value=None), patch(
+                "auroradbg.mu.COMMON_TOOL_DIRS", (Path(directory),)
+            ):
+                self.assertEqual(_find_tool("nasm"), expected)
+
+    def test_profiles_come_from_manifest(self):
+        profiles = MuBuilder(Config.defaults()).profiles()
+        self.assertIn("ans-gpu-wireless", profiles)
+        self.assertIn("internal-storage", profiles)
+        self.assertNotIn("ans-live", profiles)
+
+    def test_internal_storage_profile_is_explicitly_safe(self):
+        builder = MuBuilder(Config.defaults())
+        self.assertEqual(
+            builder.require_safe_profile("internal-storage"),
+            "internal-storage",
+        )
+
+    def test_safe_feature_combinations_never_disable_gpu(self):
+        builder = MuBuilder(Config.defaults())
+        expected = {
+            (True, True, True): "ans-gpu-wireless",
+            (True, False, True): "ans-gpu",
+            (False, True, True): "gpu-wireless",
+            (False, False, True): "gpu",
+            (True, True, False): "ans-gpu-wireless-no-xhc2",
+            (True, False, False): "ans-gpu-no-xhc2",
+            (False, True, False): "gpu-wireless-no-xhc2",
+            (False, False, False): "gpu-no-xhc2",
+        }
+        for features, profile in expected.items():
+            self.assertEqual(
+                builder.resolve_profile(ans=features[0], wireless=features[1], xhc2=features[2]), profile
+            )
+
+    def test_visible_xhc2_plus_left_usb3_selects_sealed_dual_profiles(self):
+        builder = MuBuilder(Config.defaults())
+        expected = {
+            (True, True): "ans-gpu-wireless-usb3-dual",
+            (True, False): "ans-gpu-usb3-dual",
+            (False, True): "gpu-wireless-usb3-dual",
+            (False, False): "gpu-usb3-dual",
+        }
+        for features, profile in expected.items():
+            self.assertEqual(
+                builder.resolve_profile(
+                    ans=features[0], wireless=features[1], xhc2=True,
+                    usb3_left=True,
+                ),
+                profile,
+            )
+
+    def test_gpu_off_profile_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "GPU is mandatory"):
+            MuBuilder(Config.defaults()).require_safe_profile("ans-wireless")
+
+    def test_build_always_uses_native_frontend(self):
+        builder = MuBuilder(Config.defaults())
+        process = Mock(stdout=["Building firmware\n"])
+        process.wait.return_value = 0
+        progress = Mock()
+        with patch.object(builder, "doctor", return_value={
+            "ready": True, "missing_tools": [], "uninitialized_submodules": []
+        }), patch("auroradbg.mu.subprocess.Popen", return_value=process) as popen:
+            result = builder.build(progress=progress)
+        self.assertEqual(result["profile"], "ans-gpu-wireless")
+        self.assertNotIn("backend", result)
+        self.assertTrue(str(popen.call_args.args[0][0]).endswith("build-j414s-windows-native.sh"))
+        progress.assert_called_once_with("Building firmware")
+
+
+if __name__ == "__main__":
+    unittest.main()

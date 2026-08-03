@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.aurorasilicon.auroradbg.vdm</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/local/libexec/auroradbg/auroradbg-vdm-helper</string></array>
+  <key>UserName</key><string>root</string>
+  <key>GroupName</key><string>wheel</string>
+  <key>Sockets</key>
+  <dict><key>Listener</key><dict>
+    <key>SockPathName</key><string>/var/run/auroradbg-vdm.sock</string>
+    <key>SockPathOwner</key><integer>0</integer>
+    <key>SockPathGroup</key><integer>80</integer>
+    <key>SockPathMode</key><integer>432</integer>
+  </dict></dict>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>ThrottleInterval</key><integer>2</integer>
+</dict>
+</plist>

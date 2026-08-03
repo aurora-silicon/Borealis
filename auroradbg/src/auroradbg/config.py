@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any
+
+
+def _workspace_from_source() -> Path:
+    # src/auroradbg/config.py -> auroradbg -> AuroraSilicon
+    return Path(__file__).resolve().parents[3]
+
+
+def _discover_serial_pair() -> tuple[str, str]:
+    """Resolve the CDC proxy/vUART pair without pinning one Mac's USB serial."""
+    candidates = sorted(Path("/dev").glob("cu.usbmodem*"))
+    by_name = {candidate.name: candidate for candidate in candidates}
+    pairs = []
+    for candidate in candidates:
+        if not candidate.name.endswith("1"):
+            continue
+        peer = by_name.get(candidate.name[:-1] + "3")
+        if peer is not None:
+            pairs.append((str(candidate), str(peer)))
+    if len(pairs) == 1:
+        return pairs[0]
+    return (
+        "/dev/cu.auroradbg-proxy-unresolved",
+        "/dev/cu.auroradbg-vuart-unresolved",
+    )
+
+
+@dataclass(slots=True)
+class Config:
+    workspace: Path
+    m1n1: Path
+    mu: Path
+    drivers: Path
+    proxy_device: str
+    vuart_device: str
+    socket: Path
+    control_socket: Path
+    state_dir: Path
+    vdm_socket: Path
+    python: Path
+    usb4_bootkc: Path | None = None
+    auto_connect: bool = True
+    proxy_poll_seconds: float = 1.0
+    serial_poll_seconds: float = 1.0
+    target: str = "j414s"
+
+    def refresh_unresolved_serial_pair(self) -> bool:
+        """Adopt a newly enumerated CDC pair after daemon startup.
+
+        This only replaces discovery sentinels. Explicit config and a pair
+        already discovered at startup remain stable.
+        """
+        unresolved = (
+            self.proxy_device.endswith("auroradbg-proxy-unresolved")
+            or self.vuart_device.endswith("auroradbg-vuart-unresolved")
+        )
+        if not unresolved:
+            return False
+        proxy, vuart = _discover_serial_pair()
+        if proxy.endswith("auroradbg-proxy-unresolved"):
+            return False
+        self.proxy_device, self.vuart_device = proxy, vuart
+        return True
+
+    @classmethod
+    def defaults(cls) -> "Config":
+        workspace = Path(os.environ.get("AURORADBG_WORKSPACE", _workspace_from_source()))
+        uid = os.getuid()
+        state_dir = Path.home() / "Library" / "Application Support" / "AuroraDbg"
+        m1n1 = workspace / "m1n1"
+        tool_python = workspace / "auroradbg" / ".venv" / "bin" / "python"
+        bundled_python = m1n1 / ".venv" / "bin" / "python"
+        python = tool_python if tool_python.exists() else (
+            bundled_python if bundled_python.exists() else Path(os.sys.executable)
+        )
+        python = Path(os.environ.get("PYTHON", python))
+        drivers = workspace / "AuroraSilicon"
+        discovered_proxy, discovered_vuart = _discover_serial_pair()
+        return cls(
+            workspace=workspace,
+            m1n1=m1n1,
+            mu=workspace / "mu",
+            drivers=drivers,
+            proxy_device=os.environ.get(
+                "AURORADBG_PROXY_DEVICE", discovered_proxy
+            ),
+            vuart_device=os.environ.get(
+                "AURORADBG_VUART_DEVICE", discovered_vuart
+            ),
+            socket=Path(os.environ.get("AURORADBG_SOCKET", f"/tmp/auroradbg-{uid}.sock")),
+            control_socket=Path(
+                os.environ.get("AURORADBG_CONTROL_SOCKET", f"/tmp/auroradbg-hv-{uid}.sock")
+            ),
+            state_dir=state_dir,
+            vdm_socket=Path(os.environ.get("AURORADBG_VDM_SOCKET", "/var/run/auroradbg-vdm.sock")),
+            python=python,
+            usb4_bootkc=(
+                Path(os.environ["AURORADBG_USB4_BOOTKC"]).expanduser()
+                if os.environ.get("AURORADBG_USB4_BOOTKC") else None
+            ),
+            target=os.environ.get("AURORADBG_TARGET", "j414s"),
+        )
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "Config":
+        cfg = cls.defaults()
+        path = path or Path(os.environ.get(
+            "AURORADBG_CONFIG", Path.home() / ".config" / "auroradbg" / "config.toml"
+        ))
+        if not path.exists():
+            return cfg
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        values: dict[str, Any] = dict(raw.get("auroradbg", raw))
+        path_names = {
+            "workspace", "m1n1", "mu", "drivers", "socket", "control_socket",
+            "state_dir", "vdm_socket", "python",
+            "usb4_bootkc",
+        }
+        valid = {field.name for field in fields(cfg)}
+        unknown = sorted(set(values) - valid)
+        if unknown:
+            raise ValueError(f"unknown config keys: {', '.join(unknown)}")
+        for name, value in values.items():
+            setattr(cfg, name, Path(value).expanduser() if name in path_names and value is not None else value)
+        return cfg
+
+    def public(self) -> dict[str, Any]:
+        result = asdict(self)
+        return {key: str(value) if isinstance(value, Path) else value for key, value in result.items()}

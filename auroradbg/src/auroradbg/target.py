@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .config import Config
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptanceCandidate:
+    profile: str
+    mu_artifacts: Path
+    firmware_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class TargetSpec:
+    name: str
+    description: str
+    boot_runner: Path
+    mu_profile_manifest: Path
+    mu_build_script: Path
+    mu_output: Path
+    m1n1_output: Path
+    default_profile: str
+    required_features: frozenset[str]
+    left_usb3_acceptance: AcceptanceCandidate | None
+
+    @classmethod
+    def load(cls, config: "Config") -> "TargetSpec":
+        manifest = config.drivers / "targets" / config.target / "target.json"
+        raw = json.loads(manifest.read_text(encoding="utf-8"))
+        if raw.get("schema") != "aurora.target.v1" or raw.get("name") != config.target:
+            raise RuntimeError(f"invalid Aurora target manifest: {manifest}")
+
+        def relative(root: Path, key: str) -> Path:
+            value = Path(raw[key])
+            if value.is_absolute() or ".." in value.parts:
+                raise RuntimeError(f"target manifest {key} must be a safe relative path")
+            return root / value
+
+        acceptance = raw.get("acceptance_candidates", {}).get("left_usb3_only")
+        left_usb3_acceptance = None
+        if acceptance is not None:
+            if set(acceptance) != {"profile", "mu_artifacts", "firmware_sha256"}:
+                raise RuntimeError("left_usb3_only acceptance candidate has invalid fields")
+            value = Path(acceptance["mu_artifacts"])
+            digest = acceptance["firmware_sha256"]
+            if value.is_absolute() or ".." in value.parts:
+                raise RuntimeError("left_usb3_only mu_artifacts must be a safe relative path")
+            if not isinstance(digest, str) or len(digest) != 64 or any(
+                character not in "0123456789abcdef" for character in digest
+            ):
+                raise RuntimeError("left_usb3_only firmware_sha256 is invalid")
+            left_usb3_acceptance = AcceptanceCandidate(
+                profile=acceptance["profile"],
+                mu_artifacts=config.drivers / value,
+                firmware_sha256=digest,
+            )
+
+        return cls(
+            name=raw["name"],
+            description=raw["description"],
+            boot_runner=relative(config.drivers, "boot_runner"),
+            mu_profile_manifest=relative(config.mu, "mu_profile_manifest"),
+            mu_build_script=relative(config.mu, "mu_build_script"),
+            mu_output=relative(config.drivers, "mu_output"),
+            m1n1_output=relative(config.drivers, "m1n1_output"),
+            default_profile=raw["default_profile"],
+            required_features=frozenset(raw.get("required_features", ())),
+            left_usb3_acceptance=left_usb3_acceptance,
+        )
