@@ -174,7 +174,15 @@ static void test_fail_closed(void)
 
 static void test_fast_ipi_encoding(void)
 {
+    static const uint64_t j414s_mpidrs[] = {
+        UINT64_C(0x00000), UINT64_C(0x00001), UINT64_C(0x00002),
+        UINT64_C(0x00003), UINT64_C(0x10100), UINT64_C(0x10101),
+        UINT64_C(0x10102), UINT64_C(0x10200), UINT64_C(0x10201),
+        UINT64_C(0x10202),
+    };
     struct ntasi_aic2_ipi_request request;
+    size_t source;
+    size_t target;
 
     assert(ntasi_aic2_build_fast_ipi(UINT64_C(0x10100),
                                      UINT64_C(0x10103), true,
@@ -188,6 +196,43 @@ static void test_fast_ipi_encoding(void)
     assert(request.reg == NTASI_AIC2_IPI_GLOBAL);
     assert(request.value == UINT64_C(0x00020002));
     assert(NTASI_AIC2_FAST_IPI_PENDING == UINT64_C(1));
+
+    /*
+     * J414s has sparse logical CPU indices but only Aff0/Aff1 participate in
+     * Apple's AIC2 Fast-IPI request encoding.  Exercise every source/target
+     * pair so a future change cannot accidentally use the Windows logical
+     * index as the RR value or derive a target from AIC2 IRQ_CFG metadata.
+     */
+    for (source = 0; source < sizeof(j414s_mpidrs) / sizeof(j414s_mpidrs[0]);
+         ++source) {
+        for (target = 0;
+             target < sizeof(j414s_mpidrs) / sizeof(j414s_mpidrs[0]);
+             ++target) {
+            uint64_t source_cluster = (j414s_mpidrs[source] >> 8) & 0xff;
+            uint64_t target_cluster = (j414s_mpidrs[target] >> 8) & 0xff;
+            uint64_t expected = (j414s_mpidrs[target] & 0xff) |
+                                (target_cluster << 16);
+
+            assert(ntasi_aic2_build_fast_ipi(
+                       j414s_mpidrs[source], j414s_mpidrs[target], true,
+                       &request) == 0);
+            if (source_cluster == target_cluster) {
+                assert(request.reg == NTASI_AIC2_IPI_LOCAL);
+                assert(request.value == (j414s_mpidrs[target] & 0xff));
+            } else {
+                assert(request.reg == NTASI_AIC2_IPI_GLOBAL);
+                assert(request.value == expected);
+            }
+
+            /* The explicit global form remains target-correct intra-cluster. */
+            assert(ntasi_aic2_build_fast_ipi(
+                       j414s_mpidrs[source], j414s_mpidrs[target], false,
+                       &request) == 0);
+            assert(request.reg == NTASI_AIC2_IPI_GLOBAL);
+            assert(request.value == expected);
+        }
+    }
+    assert(ntasi_aic2_build_fast_ipi(0, 0, true, NULL) != 0);
 }
 
 int main(void)
