@@ -302,6 +302,7 @@ def verify(
     catalog_path: pathlib.Path,
     member_path: pathlib.Path,
     expected_signer_cert: pathlib.Path | None = None,
+    allow_additional_members: bool = False,
     openssl: str = "openssl",
 ) -> dict[str, object]:
     catalog = catalog_path.read_bytes()
@@ -325,18 +326,18 @@ def verify(
         and node.children
         and _oid(node.children[0]) == SPC_INDIRECT_DATA
     ]
-    if len(attributes) != 1:
+    if not attributes:
+        raise CatalogError("catalog contains no SPC indirect-data members")
+    if not allow_additional_members and len(attributes) != 1:
         raise CatalogError(
             f"expected one SPC indirect-data member, found {len(attributes)}"
         )
-    digests = _indirect_digests(attributes[0])
-    if len(digests) != 1:
-        raise CatalogError(f"expected one SHA-256 member digest, found {len(digests)}")
     expected = hashlib.sha256(member).digest()
-    if digests[0] != expected:
+    digests = [digest for attribute in attributes for digest in _indirect_digests(attribute)]
+    if expected not in digests:
         raise CatalogError(
-            "catalog member digest mismatch: "
-            f"catalog={digests[0].hex()} member={expected.hex()}"
+            "catalog does not contain the requested member digest: "
+            f"member={expected.hex()} catalog_digests={[digest.hex() for digest in digests]}"
         )
     return {
         "gate": "pass",
@@ -349,6 +350,7 @@ def verify(
         "content_type": MICROSOFT_CTL,
         "signature": "RSA-SHA256 verified",
         "signer_subject": signer_subject,
+        "additional_members_allowed": allow_additional_members,
     }
 
 
@@ -357,6 +359,7 @@ def main() -> int:
     parser.add_argument("--catalog", type=pathlib.Path, required=True)
     parser.add_argument("--member", type=pathlib.Path, required=True)
     parser.add_argument("--expected-signer-cert", type=pathlib.Path)
+    parser.add_argument("--allow-additional-members", action="store_true")
     parser.add_argument("--openssl", default=shutil.which("openssl") or "openssl")
     parser.add_argument("--json", action="store_true")
     arguments = parser.parse_args()
@@ -365,6 +368,7 @@ def main() -> int:
             arguments.catalog,
             arguments.member,
             arguments.expected_signer_cert,
+            arguments.allow_additional_members,
             arguments.openssl,
         )
     except (OSError, CatalogError, subprocess.SubprocessError) as error:
