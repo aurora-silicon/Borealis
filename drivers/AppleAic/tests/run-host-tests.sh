@@ -84,7 +84,8 @@ echo "-- generation-neutral native HAL contract --"
 build_and_run "$compiler" aic_target \
     aic_target.c tests/test_aic_target.c --
 build_and_run "$compiler" aic_forward_queue \
-    aic_target.c tests/test_aic_forward_queue.c --
+    aic_target.c tests/test_aic_forward_queue.c -- \
+    -pthread
 build_and_run "$compiler" aic_native \
     aic1_layout.c aic1_platform.c aic2_layout.c aic2_platform.c \
     aic3_layout.c aic3_platform.c aic_native.c tests/test_aic_native.c --
@@ -148,7 +149,7 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined
     build_and_run clang aic_forward_queue-sanitize \
         aic_target.c tests/test_aic_forward_queue.c -- \
-        -fsanitize=address,undefined
+        -fsanitize=address,undefined -pthread
     build_and_run clang vgic_lr_model-sanitize \
         vgic_lr_model.c tests/test_vgic_lr_model.c -- \
         -fsanitize=address,undefined

@@ -344,6 +344,15 @@ int ntasi_aic_native_begin_event(
             result->flat_irq = NTASI_AIC_LINE_CPU_PMU; break;
         default: return NTASI_AIC_NATIVE_ERR_EVENT;
         }
+        /*
+         * A type-0 value is a processor-local FIQ source, not an acknowledged
+         * AIC hardware EVENT.  Windows owns its timer/PMU completion through
+         * the architected source and does not use the AIC controller EOI to
+         * unmask it.  In particular, it must not occupy the hardware active
+         * slot: a local EOI can legitimately arrive while a peripheral token
+         * is held, and retaining the local token would turn the next hardware
+         * accept into a false active-state failure.
+         */
         result->kind = NTASI_AIC_NATIVE_BEGIN_LINE;
         return NTASI_AIC_NATIVE_OK;
     }
@@ -382,10 +391,11 @@ int ntasi_aic_native_complete_event(
 
     if (layout == NULL || active == NULL || operation == NULL)
         return NTASI_AIC_NATIVE_ERR_ARGUMENT;
-    if (!active->valid || active->raw_event != raw_event ||
-        ((raw_event >> 16) & UINT32_C(0xff)) != NTASI_AIC_EVENT_TYPE_HW)
+    if (!active->valid || active->raw_event != raw_event)
         return NTASI_AIC_NATIVE_ERR_ACTIVE;
     *operation = (struct ntasi_aic_native_eoi_operation){0};
+    if (((raw_event >> 16) & UINT32_C(0xff)) != NTASI_AIC_EVENT_TYPE_HW)
+        return NTASI_AIC_NATIVE_ERR_ACTIVE;
     if (line_enabled) {
         status = ntasi_aic_native_bank_address(
             layout, NTASI_AIC_NATIVE_MASK_CLEAR, active->flat_irq,

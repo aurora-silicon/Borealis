@@ -165,6 +165,7 @@ static void NtasiRecord(ULONG Step)
 #define NTASI_QEMU_IPI_DOORBELL     UINT32_C(0x104)
 #define NTASI_GIC_GTDT_VIRTUAL_LINE UINT32_C(27)
 #define NTASI_MPIDR_AFFINITY_MASK   UINT64_C(0x000000ff00ffffff)
+#define NTASI_AIC_NO_TARGET_CPU     UINT32_C(0xff)
 #define NTASI_AP_START_TIMEOUT_SECONDS UINT64_C(5)
 #define NTASI_ARM64_DAIF ARM64_SYSREG(3, 3, 4, 2, 1)
 #define NTASI_DAIF_IRQ_FIQ_MASK UINT64_C(0x00000000000000c0)
@@ -250,7 +251,10 @@ static NTSTATUS NtasiRingFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu);
 static NTSTATUS NtasiWaitForProcessorLocalReady(
     PNTASI_AIC_CONTEXT Context, ULONG ProcessorNumber);
 static NTSTATUS NtasiWaitForBspHandoff(PNTASI_AIC_CONTEXT Context);
-static VOID NtasiCommitFastIpiTransport(VOID);
+static BOOLEAN NtasiBeginFastIpiTransport(ULONG Cpu, ULONG RawEvent);
+static BOOLEAN NtasiCommitFastIpiTransport(ULONG Cpu, ULONG RawEvent,
+                                            BOOLEAN KeepActive);
+static BOOLEAN NtasiFinishFastIpiTransport(ULONG Cpu, ULONG RawEvent);
 static BOOLEAN NtasiPopPendingIpiClass(PNTASI_AIC_CONTEXT Context, ULONG Cpu,
                                         PULONG IpiClass);
 static BOOLEAN NtasiPopPendingLocalRequest(PNTASI_AIC_CONTEXT Context,
@@ -1099,50 +1103,156 @@ static volatile LONG gNtasiLineTargetMask[NTASI_AIC_MAX_FLAT_IRQS];
 #define NTASI_AIC_FORWARD_SLOT_FREE  0
 #define NTASI_AIC_FORWARD_SLOT_CLAIM 1
 #define NTASI_AIC_FORWARD_SLOT_READY 2
+#define NTASI_AIC_FORWARD_CONTROL_STATE_MASK UINT64_C(0x3)
+#define NTASI_AIC_FORWARD_CONTROL_GENERATION_MASK UINT64_C(0x3fffffff)
+#define NTASI_AIC_FORWARD_LOCK_ATTEMPTS 64u
 
 typedef struct _NTASI_AIC_FORWARD_SLOT {
-    volatile LONG State;
+    /* State and generation share one atomic word to close slot ABA races. */
+    volatile LONGLONG Control;
     volatile ULONG RawEvent;
     volatile ULONG FlatIrq;
 } NTASI_AIC_FORWARD_SLOT;
 
 /*
  * Multi-producer (any accepting CPU) / single-consumer (the target CPU) set of
- * bounded slots.  Entries are independent hardware lines, so slot order is not
- * a correctness property and a simple claim/publish protocol suffices.
+ * bounded slots. Entries are independent hardware lines, so slot order is not
+ * a correctness property. The producer lock is held only across the duplicate
+ * scan and one claim/publish, never while waiting for the target or touching
+ * MMIO. The bounded acquisition is deliberately fail-open: a contended queue
+ * must leave the acknowledged event with its accepting CPU rather than turn an
+ * interrupt path into an unbounded spin.
  */
 static NTASI_AIC_FORWARD_SLOT
     gNtasiForward[NTASI_AIC_MAX_CPUS][NTASI_AIC_FORWARD_DEPTH];
+static volatile LONG gNtasiForwardProducerLock[NTASI_AIC_MAX_CPUS];
+static volatile LONG gNtasiForwardReady[NTASI_AIC_MAX_CPUS];
 static volatile LONG gNtasiForwardSent;
 static volatile LONG gNtasiForwardDispatched;
 static volatile LONG gNtasiForwardDropped;
 
+static ULONGLONG
+NtasiForwardControlValue(ULONG Generation, ULONG State)
+{
+    return (((ULONGLONG)Generation &
+             NTASI_AIC_FORWARD_CONTROL_GENERATION_MASK)
+            << 2) |
+           (ULONGLONG)State;
+}
+
+static ULONG NtasiForwardControlState(ULONGLONG Control)
+{
+    return (ULONG)(Control & NTASI_AIC_FORWARD_CONTROL_STATE_MASK);
+}
+
+static ULONG NtasiForwardControlGeneration(ULONGLONG Control)
+{
+    return (ULONG)((Control >> 2) &
+                   NTASI_AIC_FORWARD_CONTROL_GENERATION_MASK);
+}
+
+static ULONGLONG NtasiForwardControlLoad(
+    NTASI_AIC_FORWARD_SLOT *Entry)
+{
+    return (ULONGLONG)InterlockedCompareExchange64(&Entry->Control, 0, 0);
+}
+
+static BOOLEAN NtasiTryAcquireForwardProducerLock(ULONG TargetCpu)
+{
+    ULONG Attempt;
+
+    for (Attempt = 0; Attempt < NTASI_AIC_FORWARD_LOCK_ATTEMPTS; ++Attempt) {
+        if (InterlockedCompareExchange(&gNtasiForwardProducerLock[TargetCpu],
+                                       1, 0) == 0) {
+            return TRUE;
+        }
+        _ReadWriteBarrier();
+    }
+    return FALSE;
+}
+
+static VOID NtasiReleaseForwardProducerLock(ULONG TargetCpu)
+{
+    KeMemoryBarrier();
+    InterlockedExchange(&gNtasiForwardProducerLock[TargetCpu], 0);
+}
+
 static BOOLEAN
 NtasiPushForwardedLine(ULONG TargetCpu, ULONG RawEvent, ULONG FlatIrq,
-                       PULONG SlotIndex)
+                       PULONG SlotIndex, PULONG Generation,
+                       PBOOLEAN Duplicate)
 {
+    NTASI_AIC_FORWARD_SLOT *Entry;
+    ULONGLONG Control;
+    ULONGLONG Expected;
+    ULONG FreeSlot = NTASI_AIC_FORWARD_DEPTH;
+    ULONG NextGeneration;
     ULONG Slot;
 
-    if (TargetCpu >= NTASI_AIC_MAX_CPUS || SlotIndex == NULL) {
+    if (Duplicate != NULL) {
+        *Duplicate = FALSE;
+    }
+    if (TargetCpu >= NTASI_AIC_MAX_CPUS || RawEvent == 0 ||
+        SlotIndex == NULL || Generation == NULL ||
+        !NtasiTryAcquireForwardProducerLock(TargetCpu)) {
         return FALSE;
     }
     for (Slot = 0; Slot < NTASI_AIC_FORWARD_DEPTH; ++Slot) {
-        NTASI_AIC_FORWARD_SLOT *Entry = &gNtasiForward[TargetCpu][Slot];
-
-        if (InterlockedCompareExchange(&Entry->State,
-                                       NTASI_AIC_FORWARD_SLOT_CLAIM,
-                                       NTASI_AIC_FORWARD_SLOT_FREE) !=
-            NTASI_AIC_FORWARD_SLOT_FREE) {
-            continue;
+        Entry = &gNtasiForward[TargetCpu][Slot];
+        Control = NtasiForwardControlLoad(Entry);
+        if (NtasiForwardControlState(Control) ==
+                NTASI_AIC_FORWARD_SLOT_READY &&
+            Entry->RawEvent == RawEvent) {
+            /* The same acknowledged hardware token is already owned. */
+            if (Duplicate != NULL) {
+                *Duplicate = TRUE;
+            }
+            NtasiReleaseForwardProducerLock(TargetCpu);
+            return FALSE;
         }
-        Entry->RawEvent = RawEvent;
-        Entry->FlatIrq = FlatIrq;
-        KeMemoryBarrier();
-        InterlockedExchange(&Entry->State, NTASI_AIC_FORWARD_SLOT_READY);
-        *SlotIndex = Slot;
-        return TRUE;
+        if (FreeSlot == NTASI_AIC_FORWARD_DEPTH &&
+            NtasiForwardControlState(Control) ==
+                NTASI_AIC_FORWARD_SLOT_FREE) {
+            FreeSlot = Slot;
+        }
     }
-    return FALSE;
+    if (FreeSlot == NTASI_AIC_FORWARD_DEPTH) {
+        NtasiReleaseForwardProducerLock(TargetCpu);
+        return FALSE;
+    }
+
+    Entry = &gNtasiForward[TargetCpu][FreeSlot];
+    Control = NtasiForwardControlLoad(Entry);
+    NextGeneration = (NtasiForwardControlGeneration(Control) + 1u) &
+                     (ULONG)NTASI_AIC_FORWARD_CONTROL_GENERATION_MASK;
+    if (NextGeneration == 0) {
+        NextGeneration = 1;
+    }
+    Expected = NtasiForwardControlValue(
+        NtasiForwardControlGeneration(Control), NTASI_AIC_FORWARD_SLOT_FREE);
+    if ((ULONGLONG)InterlockedCompareExchange64(
+            &Entry->Control,
+            (LONGLONG)NtasiForwardControlValue(
+                NextGeneration, NTASI_AIC_FORWARD_SLOT_CLAIM),
+            (LONGLONG)Expected) != Expected) {
+        NtasiReleaseForwardProducerLock(TargetCpu);
+        return FALSE;
+    }
+
+    Entry->RawEvent = RawEvent;
+    Entry->FlatIrq = FlatIrq;
+    KeMemoryBarrier();
+    /* READY is published only after the payload is complete. */
+    InterlockedIncrement(&gNtasiForwardReady[TargetCpu]);
+    KeMemoryBarrier();
+    InterlockedExchange64(
+        &Entry->Control,
+        (LONGLONG)NtasiForwardControlValue(
+            NextGeneration, NTASI_AIC_FORWARD_SLOT_READY));
+    *SlotIndex = FreeSlot;
+    *Generation = NextGeneration;
+    NtasiReleaseForwardProducerLock(TargetCpu);
+    return TRUE;
 }
 
 /*
@@ -1150,24 +1260,45 @@ NtasiPushForwardedLine(ULONG TargetCpu, ULONG RawEvent, ULONG FlatIrq,
  * target has already claimed it, in which case that processor owns the token
  * and the producer must not dispatch the same event again.
  */
-static BOOLEAN NtasiReclaimForwardedLine(ULONG TargetCpu, ULONG SlotIndex)
+static BOOLEAN NtasiReclaimForwardedLine(ULONG TargetCpu, ULONG SlotIndex,
+                                         ULONG RawEvent, ULONG Generation)
 {
     NTASI_AIC_FORWARD_SLOT *Entry;
+    ULONGLONG Expected;
+    ULONGLONG Control;
 
     if (TargetCpu >= NTASI_AIC_MAX_CPUS ||
-        SlotIndex >= NTASI_AIC_FORWARD_DEPTH) {
+        SlotIndex >= NTASI_AIC_FORWARD_DEPTH || RawEvent == 0 ||
+        Generation == 0) {
         return FALSE;
     }
     Entry = &gNtasiForward[TargetCpu][SlotIndex];
-    return InterlockedCompareExchange(&Entry->State,
-                                      NTASI_AIC_FORWARD_SLOT_FREE,
-                                      NTASI_AIC_FORWARD_SLOT_READY) ==
-           NTASI_AIC_FORWARD_SLOT_READY;
+    Control = NtasiForwardControlLoad(Entry);
+    Expected = NtasiForwardControlValue(
+        Generation, NTASI_AIC_FORWARD_SLOT_READY);
+    if (Control != Expected || Entry->RawEvent != RawEvent) {
+        return FALSE;
+    }
+    /* The generation in Control prevents a stale reclaim from stealing a
+     * newly reused slot even if the slot passed READY -> FREE -> READY. */
+    if ((ULONGLONG)InterlockedCompareExchange64(
+            &Entry->Control,
+            (LONGLONG)NtasiForwardControlValue(
+                Generation, NTASI_AIC_FORWARD_SLOT_FREE),
+            (LONGLONG)Expected) != Expected) {
+        return FALSE;
+    }
+    InterlockedDecrement(&gNtasiForwardReady[TargetCpu]);
+    return TRUE;
 }
 
 static BOOLEAN
-NtasiPopForwardedLine(ULONG Cpu, PULONG RawEvent, PULONG FlatIrq)
+NtasiPopForwardedLine(ULONG Cpu, PULONG RawEvent, PULONG FlatIrq,
+                      PULONG Generation)
 {
+    ULONGLONG Control;
+    ULONGLONG Expected;
+    ULONG EntryGeneration;
     ULONG Slot;
 
     if (Cpu >= NTASI_AIC_MAX_CPUS || RawEvent == NULL || FlatIrq == NULL) {
@@ -1176,16 +1307,33 @@ NtasiPopForwardedLine(ULONG Cpu, PULONG RawEvent, PULONG FlatIrq)
     for (Slot = 0; Slot < NTASI_AIC_FORWARD_DEPTH; ++Slot) {
         NTASI_AIC_FORWARD_SLOT *Entry = &gNtasiForward[Cpu][Slot];
 
-        if (InterlockedCompareExchange(&Entry->State,
-                                       NTASI_AIC_FORWARD_SLOT_CLAIM,
-                                       NTASI_AIC_FORWARD_SLOT_READY) !=
+        Control = NtasiForwardControlLoad(Entry);
+        if (NtasiForwardControlState(Control) !=
             NTASI_AIC_FORWARD_SLOT_READY) {
             continue;
         }
+        EntryGeneration = NtasiForwardControlGeneration(Control);
+        Expected = NtasiForwardControlValue(
+            EntryGeneration, NTASI_AIC_FORWARD_SLOT_READY);
+        if ((ULONGLONG)InterlockedCompareExchange64(
+                &Entry->Control,
+                (LONGLONG)NtasiForwardControlValue(
+                    EntryGeneration, NTASI_AIC_FORWARD_SLOT_CLAIM),
+                (LONGLONG)Expected) != Expected) {
+            continue;
+        }
+        KeMemoryBarrier();
         *RawEvent = Entry->RawEvent;
         *FlatIrq = Entry->FlatIrq;
+        if (Generation != NULL) {
+            *Generation = EntryGeneration;
+        }
         KeMemoryBarrier();
-        InterlockedExchange(&Entry->State, NTASI_AIC_FORWARD_SLOT_FREE);
+        InterlockedExchange64(
+            &Entry->Control,
+            (LONGLONG)NtasiForwardControlValue(
+                EntryGeneration, NTASI_AIC_FORWARD_SLOT_FREE));
+        InterlockedDecrement(&gNtasiForwardReady[Cpu]);
         return TRUE;
     }
     return FALSE;
@@ -1193,16 +1341,202 @@ NtasiPopForwardedLine(ULONG Cpu, PULONG RawEvent, PULONG FlatIrq)
 
 static BOOLEAN NtasiForwardQueueHasWork(ULONG Cpu)
 {
-    ULONG Slot;
-
     if (Cpu >= NTASI_AIC_MAX_CPUS) {
         return FALSE;
     }
-    for (Slot = 0; Slot < NTASI_AIC_FORWARD_DEPTH; ++Slot) {
-        if (gNtasiForward[Cpu][Slot].State ==
-            NTASI_AIC_FORWARD_SLOT_READY) {
+    return InterlockedCompareExchange(&gNtasiForwardReady[Cpu], 0, 0) > 0;
+}
+
+static VOID NtasiResetForwardingState(VOID)
+{
+    RtlZeroMemory(gNtasiForward, sizeof(gNtasiForward));
+    RtlZeroMemory((PVOID)gNtasiForwardProducerLock,
+                  sizeof(gNtasiForwardProducerLock));
+    RtlZeroMemory((PVOID)gNtasiForwardReady, sizeof(gNtasiForwardReady));
+}
+
+/*
+ * Fast-IPI transport ownership is separate from the Windows IPI class mask.
+ * m1n1 puts a seven-bit generation (and the carrier-origin bit) in the AIC2
+ * EVENT die field. Keep that exact raw token until the matching EOI. This
+ * prevents a processor-local timer/PMU EOI, or a stale/replayed IPI token,
+ * from acknowledging a different transport generation.
+ */
+#define NTASI_AIC_IPI_TRANSPORT_NONE      0
+#define NTASI_AIC_IPI_TRANSPORT_INFLIGHT  1
+#define NTASI_AIC_IPI_TRANSPORT_COMMITTED 2
+#define NTASI_AIC_IPI_TRANSPORT_COMMITTING 3
+#define NTASI_AIC_IPI_TRANSPORT_STATE_MASK UINT64_C(0x3)
+
+/* One atomic word publishes the exact raw token and its ownership state. */
+static volatile LONGLONG gNtasiIpiTransportControl[NTASI_AIC_MAX_CPUS];
+static volatile LONG gNtasiIpiPublishLock[NTASI_AIC_MAX_CPUS];
+
+static ULONGLONG NtasiIpiTransportControlValue(ULONG RawEvent, ULONG State)
+{
+    return ((ULONGLONG)RawEvent << 32) | (ULONGLONG)State;
+}
+
+static ULONGLONG NtasiIpiTransportControlLoad(ULONG Cpu)
+{
+    return (ULONGLONG)InterlockedCompareExchange64(
+        &gNtasiIpiTransportControl[Cpu], 0, 0);
+}
+
+static ULONG NtasiIpiTransportControlState(ULONGLONG Control)
+{
+    return (ULONG)(Control & NTASI_AIC_IPI_TRANSPORT_STATE_MASK);
+}
+
+static ULONG NtasiIpiTransportControlRaw(ULONGLONG Control)
+{
+    return (ULONG)(Control >> 32);
+}
+
+static BOOLEAN NtasiTryAcquireIpiPublishLock(ULONG TargetCpu)
+{
+    ULONG Attempt;
+
+    for (Attempt = 0; Attempt < NTASI_AIC_FORWARD_LOCK_ATTEMPTS; ++Attempt) {
+        if (InterlockedCompareExchange(&gNtasiIpiPublishLock[TargetCpu],
+                                       1, 0) == 0) {
             return TRUE;
         }
+        _ReadWriteBarrier();
+    }
+    return FALSE;
+}
+
+static VOID NtasiReleaseIpiPublishLock(ULONG TargetCpu)
+{
+    KeMemoryBarrier();
+    InterlockedExchange(&gNtasiIpiPublishLock[TargetCpu], 0);
+}
+
+static VOID NtasiResetIpiTransportState(VOID)
+{
+    RtlZeroMemory((PVOID)gNtasiIpiTransportControl,
+                  sizeof(gNtasiIpiTransportControl));
+    RtlZeroMemory((PVOID)gNtasiIpiPublishLock,
+                  sizeof(gNtasiIpiPublishLock));
+}
+
+static BOOLEAN NtasiBeginFastIpiTransport(ULONG Cpu, ULONG RawEvent)
+{
+    ULONGLONG Control;
+    ULONGLONG Expected;
+    ULONG State;
+
+    if (Cpu >= NTASI_AIC_MAX_CPUS ||
+        ((RawEvent >> 16) & UINT32_C(0xff)) !=
+            NTASI_AIC_EVENT_TYPE_IPI) {
+        return FALSE;
+    }
+    Control = NtasiIpiTransportControlLoad(Cpu);
+    State = NtasiIpiTransportControlState(Control);
+    if (State == NTASI_AIC_IPI_TRANSPORT_NONE) {
+        Expected = 0;
+        if ((ULONGLONG)InterlockedCompareExchange64(
+                &gNtasiIpiTransportControl[Cpu],
+                (LONGLONG)NtasiIpiTransportControlValue(
+                    RawEvent, NTASI_AIC_IPI_TRANSPORT_INFLIGHT),
+                (LONGLONG)Expected) == Expected) {
+            return TRUE;
+        }
+        Control = NtasiIpiTransportControlLoad(Cpu);
+        State = NtasiIpiTransportControlState(Control);
+    }
+    if (State != NTASI_AIC_IPI_TRANSPORT_INFLIGHT &&
+        State != NTASI_AIC_IPI_TRANSPORT_COMMITTED &&
+        State != NTASI_AIC_IPI_TRANSPORT_COMMITTING) {
+        return FALSE;
+    }
+    return NtasiIpiTransportControlRaw(Control) == RawEvent;
+}
+
+static BOOLEAN NtasiCommitFastIpiTransport(ULONG Cpu, ULONG RawEvent,
+                                            BOOLEAN KeepActive)
+{
+    ULONGLONG Control;
+    ULONGLONG Expected;
+    ULONG State;
+
+    if (Cpu >= NTASI_AIC_MAX_CPUS ||
+        ((RawEvent >> 16) & UINT32_C(0xff)) !=
+            NTASI_AIC_EVENT_TYPE_IPI) {
+        return FALSE;
+    }
+    Control = NtasiIpiTransportControlLoad(Cpu);
+    State = NtasiIpiTransportControlState(Control);
+    if (NtasiIpiTransportControlRaw(Control) != RawEvent) {
+        return FALSE;
+    }
+    if (State == NTASI_AIC_IPI_TRANSPORT_COMMITTED) {
+        if (!KeepActive) {
+            Expected = Control;
+            return (ULONGLONG)InterlockedCompareExchange64(
+                       &gNtasiIpiTransportControl[Cpu], 0,
+                       (LONGLONG)Expected) == Expected;
+        }
+        return TRUE;
+    }
+    if (State == NTASI_AIC_IPI_TRANSPORT_COMMITTING) {
+        /* Another owner is already performing the one physical acknowledge. */
+        return TRUE;
+    }
+    if (State != NTASI_AIC_IPI_TRANSPORT_INFLIGHT) {
+        return FALSE;
+    }
+    Expected = Control;
+    if ((ULONGLONG)InterlockedCompareExchange64(
+            &gNtasiIpiTransportControl[Cpu],
+            (LONGLONG)NtasiIpiTransportControlValue(
+                RawEvent, NTASI_AIC_IPI_TRANSPORT_COMMITTING),
+            (LONGLONG)Expected) != Expected) {
+        return NtasiCommitFastIpiTransport(Cpu, RawEvent, KeepActive);
+    }
+    if (!NTASI_ENABLE_QEMU_IPI_DOORBELL) {
+        _WriteStatusReg(ARM64_SYSREG(3, 5, 15, 1, 1),
+                        NTASI_AIC_IPI_PENDING);
+        _InstructionSynchronizationBarrier();
+    }
+    Expected = NtasiIpiTransportControlValue(
+        RawEvent, NTASI_AIC_IPI_TRANSPORT_COMMITTING);
+    return (ULONGLONG)InterlockedCompareExchange64(
+               &gNtasiIpiTransportControl[Cpu],
+               KeepActive
+                   ? (LONGLONG)NtasiIpiTransportControlValue(
+                         RawEvent, NTASI_AIC_IPI_TRANSPORT_COMMITTED)
+                   : 0,
+               (LONGLONG)Expected) == Expected;
+}
+
+static BOOLEAN NtasiFinishFastIpiTransport(ULONG Cpu, ULONG RawEvent)
+{
+    ULONGLONG Control;
+    ULONG State;
+
+    if (Cpu >= NTASI_AIC_MAX_CPUS ||
+        ((RawEvent >> 16) & UINT32_C(0xff)) !=
+            NTASI_AIC_EVENT_TYPE_IPI) {
+        return FALSE;
+    }
+    Control = NtasiIpiTransportControlLoad(Cpu);
+    State = NtasiIpiTransportControlState(Control);
+    if (NtasiIpiTransportControlRaw(Control) != RawEvent) {
+        return FALSE;
+    }
+    if (State == NTASI_AIC_IPI_TRANSPORT_INFLIGHT) {
+        return NtasiCommitFastIpiTransport(Cpu, RawEvent, FALSE);
+    }
+    if (State == NTASI_AIC_IPI_TRANSPORT_COMMITTED) {
+        return (ULONGLONG)InterlockedCompareExchange64(
+                   &gNtasiIpiTransportControl[Cpu], 0,
+                   (LONGLONG)Control) == Control;
+    }
+    if (State == NTASI_AIC_IPI_TRANSPORT_COMMITTING) {
+        /* The committing owner will publish NONE/COMMITTED after its write. */
+        return TRUE;
     }
     return FALSE;
 }
@@ -1232,6 +1566,51 @@ static volatile LONG gNtasiMsiEnabledMask;
 static volatile LONG gNtasiMsiEventCount;
 static volatile ULONG gNtasiMsiEventLastLine;
 static volatile LONG gNtasiMsiEventCpuMask;
+
+/*
+ * Silent transaction diagnostics for the native AIC callback pair.  The
+ * accept/EOI path is an interrupt hot path, so these are scalar counters and
+ * last-value slots only: no UART, debugger break, or other blocking action.
+ * Keep them outside NTASI_AIC_CONTEXT so established live-debug offsets stay
+ * unchanged.
+ */
+static volatile LONG gNtasiAicAcceptCount;
+static volatile LONG gNtasiAicAcceptHardwareCount;
+static volatile LONG gNtasiAicAcceptTimerCount;
+static volatile LONG gNtasiAicAcceptIpiCount;
+static volatile LONG gNtasiAicAcceptSpuriousCount;
+static volatile LONG gNtasiAicAcceptFatalCount;
+static volatile LONG gNtasiAicBridgeCount;
+static volatile LONG gNtasiAicTimerEoiCount;
+static volatile LONG gNtasiAicHardwareEoiCount;
+static volatile LONG gNtasiAicIpiEoiCount;
+static volatile LONG gNtasiAicIpiReplayCount;
+static volatile LONG gNtasiAicEoiCount;
+static volatile LONG gNtasiAicEoiSuccessCount;
+static volatile LONG gNtasiAicEoiNoDepthCount;
+static volatile LONG gNtasiAicEoiMismatchCount;
+static volatile LONG gNtasiAicEoiCompleteErrorCount;
+static volatile ULONG gNtasiAicAcceptLastCpu;
+static volatile ULONG gNtasiAicAcceptLastDepth;
+static volatile ULONG gNtasiAicAcceptLastRaw;
+static volatile ULONG gNtasiAicAcceptLastLine;
+static volatile ULONG gNtasiAicAcceptLastResult;
+static volatile ULONG gNtasiAicEoiLastCpu;
+static volatile ULONG gNtasiAicEoiLastDepth;
+static volatile ULONG gNtasiAicEoiLastRaw;
+static volatile ULONG gNtasiAicEoiLastExpectedRaw;
+
+#ifndef NTASI_AIC_DIAGNOSTICS
+#define NTASI_AIC_DIAGNOSTICS 0
+#endif
+
+#if NTASI_AIC_DIAGNOSTICS
+#define NTASI_AIC_DIAG_INC(Value) InterlockedIncrement(&(Value))
+#define NTASI_AIC_DIAG_SET(Target, Value) ((Target) = (Value))
+#else
+#define NTASI_AIC_DIAG_INC(Value) ((VOID)0)
+#define NTASI_AIC_DIAG_SET(Target, Value) ((VOID)0)
+#endif
 
 /*
  * True only on the profile that actually owns a V2m bank.  Recording the range
@@ -1444,8 +1823,8 @@ NtasiRecordLineTarget(PNTASI_AIC_CONTEXT Context, ULONG FlatIrq,
  * mask on CPU N's priority is meaningful.  AIC2 and AIC3 have no such
  * register: from_aic2()/from_aic3() in drivers/AppleAic/aic_native.c never
  * set has_explicit_target, so it is false, an IRQ may be accepted on ANY
- * online processor, and Context->TargetCpu[] is forced to 0 for every line by
- * AppleAicSetLineState's `else if (Enabled && !has_explicit_target)` branch.
+ * online processor, and Context->TargetCpu[] carries
+ * NTASI_AIC_NO_TARGET_CPU rather than pretending that CPU 0 owns the line.
  *
  * The EOI path already knows this -- AppleAicEndOfInterrupt re-enables on
  * `has_explicit_target ? NtasiLineMaySignal(...) : NtasiLineIsEnabled(...)`,
@@ -1454,18 +1833,15 @@ NtasiRecordLineTarget(PNTASI_AIC_CONTEXT Context, ULONG FlatIrq,
  * captured for T6020 xHCI line 1274.
  *
  * The other two mask writers were never updated to match, and that asymmetry
- * is a live bug rather than a cosmetic one.  With TargetCpu pinned to 0,
- * AppleAicSetPriority only ever re-evaluates masks when it happens to run on
- * CPU 0, and AppleAicSetLineState admits a line only if its priority beats
- * CurrentPriority[0] no matter which CPU is enabling it.  So EOI unmasks a
- * line that the other two believe must stay masked, and whichever writes last
- * wins.  A line masked by a CPU-0 priority excursion is then only reopened by
- * a CPU-0 transition that crosses that same line's priority -- if that exact
- * transition never happens, the line stays masked for the life of the boot
- * while HW_STATE shows it asserted.  That is precisely the measured
- * "1274 asserted=True masked=True" stall, and it is why the failure tracks
- * interrupt VOLUME (which decides how often CPU 0 is busy when a SetLineState
- * lands) rather than anything about the CSRT alias table.
+ * is a live bug rather than a cosmetic one. The old implementation pinned
+ * TargetCpu to 0, so AppleAicSetPriority only re-evaluated masks when it ran
+ * on CPU 0, and AppleAicSetLineState compared against CurrentPriority[0] no
+ * matter which CPU was enabling the line. EOI could then unmask a line that
+ * the other two believed must stay masked, and whichever wrote last won. A
+ * line masked by that stale priority decision stayed masked for the life of
+ * the boot while HW_STATE showed it asserted. That is precisely the measured
+ * "1274 asserted=True masked=True" stall; AIC2 now has no such target-derived
+ * decision at all.
  *
  * Making all three writers agree removes the disagreement by construction.
  */
@@ -1501,6 +1877,28 @@ NtasiLineMaySignal(PNTASI_AIC_CONTEXT Context, ULONG FlatIrq, ULONG Cpu)
     }
     Priority = Context->LinePriority[FlatIrq];
     return Priority > (ULONG)Context->CurrentPriority[Cpu];
+}
+
+/*
+ * Compute the mask decision for a line-state publication before the line has
+ * necessarily been made visible through Enabled[].  AIC2/AIC3 have no target
+ * register and no per-line priority admission, so they must not index
+ * CurrentPriority[] through the bookkeeping sentinel.
+ */
+static BOOLEAN
+NtasiLineStateShouldSignal(PNTASI_AIC_CONTEXT Context, BOOLEAN Enabled,
+                           ULONG TargetCpu, ULONG Priority)
+{
+    if (!Enabled) {
+        return FALSE;
+    }
+    if (!NtasiLineAdmissionIsPriorityGated(Context)) {
+        return TRUE;
+    }
+    if (TargetCpu >= NTASI_AIC_MAX_CPUS) {
+        return FALSE;
+    }
+    return Priority > (ULONG)Context->CurrentPriority[TargetCpu];
 }
 
 static NTSTATUS
@@ -2248,7 +2646,7 @@ NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
 {
     ULONG FlatIrq;
     ULONG BitIndex;
-    ULONG TargetCpu = 0;
+    ULONG TargetCpu = NTASI_AIC_NO_TARGET_CPU;
     ULONG Priority;
     BOOLEAN Enabled;
 
@@ -2274,7 +2672,7 @@ NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
     }
 
     Enabled = (State->Flags & NTASI_LINE_STATE_ENABLED) != 0;
-    if (Enabled) {
+    if (Enabled && Context->Layout.has_explicit_target) {
         switch (State->ProcessorTarget.Target) {
         case InterruptTargetPhysical:
             TargetCpu = State->ProcessorTarget.u.PhysicalTarget;
@@ -2291,23 +2689,24 @@ NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
             }
             break;
         default:
-            /* Device lines seen during boot are CPU0-routed if unspecified. */
-            TargetCpu = 0;
+            /* AIC1 has a real target register, so an unspecified target is
+             * invalid rather than an excuse to invent CPU 0. */
+            TargetCpu = NTASI_AIC_NO_TARGET_CPU;
             break;
         }
         if (TargetCpu >= Context->Firmware.main_cpu_count || TargetCpu >= 32) {
-            TargetCpu = 0;
+            TargetCpu = NTASI_AIC_NO_TARGET_CPU;
         }
     }
     Priority = State->Priority > 15 ? 15 : State->Priority;
     Context->LinePriority[FlatIrq] = (UCHAR)Priority;
     Context->TargetCpu[FlatIrq] = (UCHAR)TargetCpu;
     /*
-     * TargetCpu above collapses the target to one CPU for AIC1's TARGET_CPU
-     * register and for the priority admission rule.  AIC2/AIC3 cannot pin a
-     * line, so also retain the full admissible set: it is the only thing that
-     * tells the accept path whether the CPU hardware chose can actually run
-     * this vector's ISR.
+     * TargetCpu is meaningful only for AIC1's TARGET_CPU register and its
+     * priority admission rule. AIC2/AIC3 retain the explicit no-target
+     * sentinel and use the full admissible set below; that set is the only
+     * thing that tells the accept path whether the CPU hardware chose can
+     * actually run this vector's ISR.
      */
     NtasiRecordLineTarget(Context, FlatIrq, State, Enabled);
     NtasiRememberLineState(Context, FlatIrq, Enabled);
@@ -2336,10 +2735,8 @@ NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
      * admission rule the native path uses.
      */
     if (Context->Initialized && Context->CarrierRemoved) {
-        BOOLEAN SignalEnabled =
-            Enabled &&
-            (!NtasiLineAdmissionIsPriorityGated(Context) ||
-             Priority > (ULONG)Context->CurrentPriority[TargetCpu]);
+        BOOLEAN SignalEnabled = NtasiLineStateShouldSignal(
+            Context, Enabled, TargetCpu, Priority);
 
         (VOID)NtasiWriteBank(Context,
                              SignalEnabled ? NTASI_AIC_NATIVE_MASK_CLEAR
@@ -2351,12 +2748,10 @@ NtasiCaptureCarrierLineState(PNTASI_AIC_CONTEXT Context,
          * now that the bookkeeping above is already visible. AIC2/AIC3 do
          * not use software priority gating, so their enabled state is stable
          * across this comparison and they remain unmasked. */
-        if (SignalEnabled !=
-            (Enabled &&
-             (!NtasiLineAdmissionIsPriorityGated(Context) ||
-              Priority >
-                  (ULONG)Context->CurrentPriority[TargetCpu]))) {
-            SignalEnabled = !SignalEnabled;
+        if (SignalEnabled != NtasiLineStateShouldSignal(
+                                Context, Enabled, TargetCpu, Priority)) {
+            SignalEnabled = NtasiLineStateShouldSignal(
+                Context, Enabled, TargetCpu, Priority);
             (VOID)NtasiWriteBank(Context,
                                  SignalEnabled ? NTASI_AIC_NATIVE_MASK_CLEAR
                                                : NTASI_AIC_NATIVE_MASK_SET,
@@ -3194,13 +3589,14 @@ NtasiReplayCarrierLineStates(PNTASI_AIC_CONTEXT Context)
             continue;
         }
         TargetCpu = Context->TargetCpu[FlatIrq];
-        if (TargetCpu >= Context->Firmware.main_cpu_count || TargetCpu >= 32) {
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
-        }
         if (Context->Layout.has_explicit_target) {
             uint64_t Address;
             volatile ULONG *TargetRegister;
 
+            if (TargetCpu >= Context->Firmware.main_cpu_count ||
+                TargetCpu >= 32) {
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
             if (ntasi_aic_native_target_address(&Context->Layout, FlatIrq,
                                                 &Address) !=
                 NTASI_AIC_NATIVE_OK) {
@@ -3211,9 +3607,9 @@ NtasiReplayCarrierLineStates(PNTASI_AIC_CONTEXT Context)
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
             WRITE_REGISTER_ULONG(TargetRegister, UINT32_C(1) << TargetCpu);
-        }
-        if (!NtasiLineMaySignal(Context, FlatIrq, TargetCpu)) {
-            continue;
+            if (!NtasiLineMaySignal(Context, FlatIrq, TargetCpu)) {
+                continue;
+            }
         }
         Status = NtasiWriteBank(Context, NTASI_AIC_NATIVE_MASK_CLEAR,
                                 FlatIrq);
@@ -3244,6 +3640,18 @@ static NTSTATUS AppleAicInitializeIoUnit(PVOID InternalData)
         NTASI_LOG(NTASI_STEP_IOUNIT_ALREADY);
         return NtasiReplayCarrierLineStates(Context);
     }
+
+    /*
+     * This is the one safe initialization boundary for state shared by all
+     * CPUs. InitializeLocalUnit can run on the BSP after live EVENT delivery
+     * has already started, so resetting queues or transport state there would
+     * erase an owner underneath its matching EOI.
+     */
+    NtasiResetForwardingState();
+    NtasiResetIpiTransportState();
+    RtlZeroMemory(Context->Active, sizeof(Context->Active));
+    RtlZeroMemory((PVOID)Context->ActiveDepth,
+                  sizeof(Context->ActiveDepth));
 
     Status = NtasiRemoveSocEntryCarrier(Context);
     if (!NT_SUCCESS(Status)) {
@@ -3280,6 +3688,10 @@ static NTSTATUS AppleAicInitializeIoUnit(PVOID InternalData)
         RtlZeroMemory((PVOID)Context->Enabled, sizeof(Context->Enabled));
         RtlZeroMemory(Context->LinePriority, sizeof(Context->LinePriority));
         RtlZeroMemory(Context->TargetCpu, sizeof(Context->TargetCpu));
+        if (!Context->Layout.has_explicit_target) {
+            RtlFillMemory(Context->TargetCpu, sizeof(Context->TargetCpu),
+                          (UCHAR)NTASI_AIC_NO_TARGET_CPU);
+        }
     }
     RtlZeroMemory((PVOID)Context->LocalEnabled,
                   sizeof(Context->LocalEnabled));
@@ -3338,6 +3750,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
 
     if (Context == NULL || Line == NULL || Flags == NULL ||
         !Context->Initialized) {
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                           InterruptBeginFatalError);
         if (Context != NULL) {
             Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_ARGUMENTS;
         }
@@ -3345,6 +3760,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     }
     Cpu = NtasiCurrentProcessor(Context);
     if (Cpu >= NTASI_AIC_MAX_CPUS) {
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                           InterruptBeginFatalError);
         Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_CPU;
         Context->LastAcceptFatalCpu = Cpu;
         return InterruptBeginFatalError;
@@ -3352,18 +3770,42 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     Context->LastAcceptFatalCpu = Cpu;
     Event = NtasiMmio32(Context, Context->Layout.event_address);
     if (Event == NULL) {
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                           InterruptBeginFatalError);
         Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_EVENT_MAP;
         return InterruptBeginFatalError;
     }
 
     /* Reading EVENT acknowledges and masks a hardware IRQ. Read exactly once. */
     Raw = READ_REGISTER_ULONG(Event);
+    NTASI_AIC_DIAG_INC(gNtasiAicAcceptCount);
+    NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastCpu, Cpu);
+    NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastRaw, Raw);
+    switch ((Raw >> 16) & UINT32_C(0xff)) {
+    case NTASI_AIC_EVENT_TYPE_HW:
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptHardwareCount);
+        break;
+    case NTASI_AIC_EVENT_TYPE_IPI:
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptIpiCount);
+        break;
+    case 0:
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptTimerCount);
+        break;
+    default:
+        break;
+    }
     Context->LastAcceptFatalRaw = Raw;
     if ((Raw >> 16) == NTASI_AIC_EVENT_TYPE_HW) {
         NTASI_TRACE_HW_ACCEPT(Raw);
     }
     Depth = Context->ActiveDepth[Cpu];
+    NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastDepth,
+                       Depth > 0 ? (ULONG)Depth : 0);
     if (Depth < 0 || Depth >= (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                           InterruptBeginFatalError);
         Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_DEPTH;
         Context->LastAcceptFatalActiveRaw =
             Depth > 0 && Depth <= (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH
@@ -3373,6 +3815,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     Active = &Context->Active[Cpu][Depth];
     if (ntasi_aic_native_begin_event(&Context->Layout, Raw, Active,
                                &Result) != NTASI_AIC_NATIVE_OK) {
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                           InterruptBeginFatalError);
         Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_DECODE;
         Context->LastAcceptFatalActiveRaw =
             Depth > 0 ? Context->Active[Cpu][Depth - 1].raw_event : 0;
@@ -3389,10 +3834,16 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
      */
     *Flags = Raw;
     if (Result.kind == NTASI_AIC_NATIVE_BEGIN_SPURIOUS) {
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                           InterruptBeginSpurious);
         return InterruptBeginSpurious;
     }
     if (Result.kind == NTASI_AIC_NATIVE_BEGIN_IPI) {
         if (Result.ipi_reason != NTASI_AIC_IPI_REASON_OTHER) {
+            NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                               InterruptBeginSpurious);
             return InterruptBeginSpurious;
         }
         /*
@@ -3405,8 +3856,35 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
             Context->Active[Cpu][Depth - 1].raw_event == Raw &&
             ((Raw >> 16) & UINT32_C(0xff)) ==
                 NTASI_AIC_EVENT_TYPE_IPI) {
-            *Line = (LONG)Context->Active[Cpu][Depth - 1].flat_irq;
-            return InterruptBeginLine;
+            NTASI_AIC_DIAG_INC(gNtasiAicIpiReplayCount);
+            /*
+             * m1n1 re-emits the same generation when its EOI deadline
+             * expires. This is not a second Windows IPI: returning a line
+             * here would make Windows EOI the same raw token twice and pop a
+             * newer nested entry. There is no Windows EOI for a spurious
+             * result, so retire this duplicate transport explicitly while
+             * retaining the original active Windows dispatch.
+             */
+            if (!NtasiCommitFastIpiTransport(Cpu, Raw, TRUE)) {
+                Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
+                NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+                NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                                   InterruptBeginFatalError);
+                return InterruptBeginFatalError;
+            }
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastLine, 0);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                               InterruptBeginSpurious);
+            return InterruptBeginSpurious;
+        }
+        if (!NtasiBeginFastIpiTransport(Cpu, Raw)) {
+            /* A different generation cannot own the one transport already
+             * represented by this CPU's active IPI token. */
+            Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
+            NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                               InterruptBeginFatalError);
+            return InterruptBeginFatalError;
         }
         PoppedClass = FALSE;
         /*
@@ -3416,7 +3894,8 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
          * the original hardware token.  EOI therefore matches the hardware
          * branch and performs the real AIC unmask.
          */
-        if (NtasiPopForwardedLine(Cpu, &ForwardedRaw, &ForwardedIrq)) {
+        if (NtasiPopForwardedLine(Cpu, &ForwardedRaw, &ForwardedIrq,
+                                  NULL)) {
             *Active = (struct ntasi_aic_native_active_event){
                 .raw_event = ForwardedRaw,
                 .flat_irq = ForwardedIrq,
@@ -3428,19 +3907,18 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
             }
             /*
              * No IPI-token EOI will follow, so retire the transport wake here
-             * exactly as the classless-generation path does, then re-ring if
-             * this CPU still has queued work of any kind.
+             * exactly as the classless-generation path does. Each forwarded
+             * entry has its own wake; work published during this transaction
+             * is re-woken by its source or by the target's later EOI path.
              */
-            NtasiCommitFastIpiTransport();
-            if (Context->PendingIpiMask[Cpu] != 0 ||
-                Context->PendingLocalRequestMask[Cpu] != 0 ||
-                NtasiForwardQueueHasWork(Cpu)) {
-                (VOID)NtasiRingFastIpi(Context, Cpu);
-            }
+            (VOID)NtasiCommitFastIpiTransport(Cpu, Raw, FALSE);
             *Flags = ForwardedRaw;
             InterlockedIncrement(&gNtasiForwardDispatched);
             *Line = (LONG)ntasi_aic_native_translate_physical_to_published(
                 &Context->Layout, ForwardedIrq);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastLine, (ULONG)*Line);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                               InterruptBeginLine);
             return InterruptBeginLine;
         }
         if (NtasiPopPendingLocalRequest(Context, Cpu, &RequestedLine)) {
@@ -3460,6 +3938,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                 Context->MaxActiveDepth = (ULONG)(Depth + 1);
             }
             *Line = (LONG)RequestedLine;
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastLine, (ULONG)*Line);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                               InterruptBeginLine);
             return InterruptBeginLine;
         } else if (Result.ipi_carrier) {
             /*
@@ -3493,12 +3974,17 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
              * forwarded line starves while XHC2 keeps generating the churn
              * that eventually delivers it.
              */
-            NtasiCommitFastIpiTransport();
-            if (Context->PendingIpiMask[Cpu] != 0 ||
-                Context->PendingLocalRequestMask[Cpu] != 0 ||
+            (VOID)NtasiCommitFastIpiTransport(Cpu, Raw, FALSE);
+            if (InterlockedCompareExchange(&Context->PendingIpiMask[Cpu],
+                                           0, 0) != 0 ||
+                InterlockedCompareExchange(
+                    &Context->PendingLocalRequestMask[Cpu], 0, 0) != 0 ||
                 NtasiForwardQueueHasWork(Cpu)) {
                 (VOID)NtasiRingFastIpi(Context, Cpu);
             }
+            NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                               InterruptBeginSpurious);
             return InterruptBeginSpurious;
         } else {
             PoppedClass = TRUE;
@@ -3512,6 +3998,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                               (LONG)(UINT32_C(1) << IpiClass));
             }
             Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
+            NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+            NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                               InterruptBeginFatalError);
             Context->LastAcceptFatalActiveRaw =
                 Depth > 0 ? Context->Active[Cpu][Depth - 1].raw_event : 0;
             return InterruptBeginFatalError;
@@ -3521,6 +4010,9 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
             Context->MaxActiveDepth = (ULONG)(Depth + 1);
         }
         *Line = (LONG)(NTASI_AIC_LINE_FAST_IPI + IpiClass);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastLine, (ULONG)*Line);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                           InterruptBeginLine);
         return InterruptBeginLine;
     }
     /*
@@ -3539,9 +4031,27 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     if (Result.flat_irq == NTASI_AIC_LINE_TIMER_VIRT &&
         Context->CarrierRemoved &&
         NtasiLineIsEnabled(Context, NTASI_GIC_GTDT_VIRTUAL_LINE)) {
+        NTASI_AIC_DIAG_INC(gNtasiAicBridgeCount);
         *Line = (LONG)NTASI_GIC_GTDT_VIRTUAL_LINE;
         NTASI_QEMU_TRACE(UINT32_C(0xd3000000) |
                          NTASI_GIC_GTDT_VIRTUAL_LINE);
+        /*
+         * This is a compatibility delivery, not a Windows-owned AIC line.
+         * m1n1 has already consumed the native EVENT and owns the timer's
+         * HCR/rearm lifetime; Windows dispatches the cached GIC PPI and does
+         * not return this raw AIC token through AppleAicEndOfInterrupt.
+         *
+         * ntasi_aic_native_begin_event() reserved the slot before the bridge
+         * was recognized.  Do not publish that reservation or increment the
+         * AIC active depth: doing so leaks one token per reflected timer and
+         * eventually turns normal initialization into 0x5c at depth 16.
+         * Direct native timer/PMU events below retain their real AIC active
+         * lifetime and are still completed by the EOI path.
+        */
+        *Active = (struct ntasi_aic_native_active_event){0};
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastLine, (ULONG)*Line);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                           InterruptBeginLine);
         return InterruptBeginLine;
     }
     /*
@@ -3559,6 +4069,16 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
      */
     if (NtasiLineIsProcessorLocal(Result.flat_irq) &&
         !NtasiLineIsEnabled(Context, Result.flat_irq)) {
+        /*
+         * ntasi_aic_native_begin_event has already reserved the current
+         * active slot.  A stale processor-local EVENT is consumed as
+         * spurious before incrementing ActiveDepth, so release that slot or
+         * the next event at this depth will fail the active-state check.
+        */
+        *Active = (struct ntasi_aic_native_active_event){0};
+        NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                           InterruptBeginSpurious);
         return InterruptBeginSpurious;
     }
     /*
@@ -3595,16 +4115,22 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
         Result.flat_irq < NTASI_AIC_MAX_FLAT_IRQS) {
         ULONG ForwardCpu = 0;
         ULONG ForwardSlot = 0;
+        ULONG ForwardGeneration = 0;
+        BOOLEAN ForwardDuplicate = FALSE;
 
         if (ntasi_aic_forward_select(
                 (uint32_t)gNtasiLineTargetMask[Result.flat_irq],
                 (uint32_t)Context->ProcessorPresent, Cpu, &ForwardCpu) ==
             NTASI_AIC_FORWARD_REMOTE) {
             if (NtasiPushForwardedLine(ForwardCpu, Raw, Result.flat_irq,
-                                       &ForwardSlot)) {
+                                       &ForwardSlot, &ForwardGeneration,
+                                       &ForwardDuplicate)) {
                 if (NT_SUCCESS(NtasiRingFastIpi(Context, ForwardCpu))) {
                     *Active = (struct ntasi_aic_native_active_event){0};
                     InterlockedIncrement(&gNtasiForwardSent);
+                    NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+                    NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                                       InterruptBeginSpurious);
                     return InterruptBeginSpurious;
                 }
                 /*
@@ -3613,11 +4139,24 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                  * already consumed it, it owns the token and we must not
                  * dispatch it a second time.
                  */
-                if (!NtasiReclaimForwardedLine(ForwardCpu, ForwardSlot)) {
+                if (!NtasiReclaimForwardedLine(ForwardCpu, ForwardSlot, Raw,
+                                               ForwardGeneration)) {
                     *Active = (struct ntasi_aic_native_active_event){0};
                     InterlockedIncrement(&gNtasiForwardSent);
+                    NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+                    NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                                       InterruptBeginSpurious);
                     return InterruptBeginSpurious;
                 }
+            }
+            if (ForwardDuplicate) {
+                /* The queue already owns this exact raw token. Do not
+                 * dispatch the duplicate locally and create a second EOI. */
+                *Active = (struct ntasi_aic_native_active_event){0};
+                NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+                NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
+                                   InterruptBeginSpurious);
+                return InterruptBeginSpurious;
             }
             /*
              * Fail open: dispatch locally rather than lose a real device
@@ -3637,12 +4176,15 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
      */
     *Line = (LONG)ntasi_aic_native_translate_physical_to_published(
         &Context->Layout, Result.flat_irq);
+    NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastLine, (ULONG)*Line);
+AcceptLine:
     if (Active->valid) {
         Context->ActiveDepth[Cpu] = Depth + 1;
         if ((ULONG)(Depth + 1) > Context->MaxActiveDepth) {
             Context->MaxActiveDepth = (ULONG)(Depth + 1);
         }
     }
+    NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult, InterruptBeginLine);
     return InterruptBeginLine;
 }
 
@@ -3659,17 +4201,36 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
     if (Context == NULL) {
         return;
     }
+    NTASI_AIC_DIAG_INC(gNtasiAicEoiCount);
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastRaw, RawEvent);
     NTASI_TRACE_EOI(RawEvent);
+    if (((RawEvent >> 16) & UINT32_C(0xff)) == 0) {
+        /*
+         * Type-0 timer/PMU values are processor-local FIQ identities, not AIC
+         * hardware EVENTs. Windows' architected timer/PMU path does not own a
+         * controller EOI for them. In particular, never let a local EOI pop
+         * the top hardware token of a nested peripheral interrupt or commit
+         * an unrelated Fast-IPI transport.
+         */
+        NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
+        return;
+    }
     Cpu = NtasiCurrentProcessor(Context);
     if (Cpu >= NTASI_AIC_MAX_CPUS) {
         return;
     }
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastCpu, Cpu);
     Depth = Context->ActiveDepth[Cpu];
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastDepth,
+                       Depth > 0 ? (ULONG)Depth : 0);
     if (Depth <= 0 || Depth > (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
+        NTASI_AIC_DIAG_INC(gNtasiAicEoiNoDepthCount);
         return;
     }
     Active = &Context->Active[Cpu][Depth - 1];
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastExpectedRaw, Active->raw_event);
     if (!Active->valid || Active->raw_event != RawEvent) {
+        NTASI_AIC_DIAG_INC(gNtasiAicEoiMismatchCount);
         return;
     }
     /*
@@ -3681,11 +4242,18 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
      */
     if (((RawEvent >> 16) & UINT32_C(0xff)) ==
             NTASI_AIC_EVENT_TYPE_IPI) {
+        if (!NtasiFinishFastIpiTransport(Cpu, RawEvent)) {
+            NTASI_AIC_DIAG_INC(gNtasiAicEoiCompleteErrorCount);
+            return;
+        }
         *Active = (struct ntasi_aic_native_active_event){0};
         Context->ActiveDepth[Cpu] = Depth - 1;
-        NtasiCommitFastIpiTransport();
-        if (Context->PendingIpiMask[Cpu] != 0 ||
-            Context->PendingLocalRequestMask[Cpu] != 0 ||
+        NTASI_AIC_DIAG_INC(gNtasiAicIpiEoiCount);
+        NTASI_AIC_DIAG_INC(gNtasiAicEoiSuccessCount);
+        if (InterlockedCompareExchange(&Context->PendingIpiMask[Cpu],
+                                       0, 0) != 0 ||
+            InterlockedCompareExchange(&Context->PendingLocalRequestMask[Cpu],
+                                       0, 0) != 0 ||
             NtasiForwardQueueHasWork(Cpu)) {
             (VOID)NtasiRingFastIpi(Context, Cpu);
         }
@@ -3719,9 +4287,12 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
     if (ntasi_aic_native_complete_event(
             &Context->Layout, Active, RawEvent, Reenable,
             &Operation) != NTASI_AIC_NATIVE_OK) {
+        NTASI_AIC_DIAG_INC(gNtasiAicEoiCompleteErrorCount);
         return;
     }
     Context->ActiveDepth[Cpu] = Depth - 1;
+    NTASI_AIC_DIAG_INC(gNtasiAicHardwareEoiCount);
+    NTASI_AIC_DIAG_INC(gNtasiAicEoiSuccessCount);
     if (Operation.write_mask_clear) {
         Register = NtasiMmio32(Context, Operation.address);
         if (Register != NULL) {
@@ -3805,7 +4376,7 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
         return STATUS_NOT_SUPPORTED;
     }
 
-    TargetCpu = 0;
+    TargetCpu = NTASI_AIC_NO_TARGET_CPU;
     if (Enabled && Context->Layout.has_explicit_target) {
         uint64_t Address;
         int TargetResult;
@@ -3832,8 +4403,6 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         WRITE_REGISTER_ULONG(TargetRegister, UINT32_C(1) << TargetCpu);
-    } else if (Enabled && !Context->Layout.has_explicit_target) {
-        TargetCpu = 0;
     }
     Priority = State->Priority > 15 ? 15 : State->Priority;
     {
@@ -3854,7 +4423,8 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
          * where admission is priority-gated), and it skips any line it cannot
          * yet see as enabled,
          * acting only on a priority *transition* across the line's priority.
-         * With the publish last, a concurrent IRQL drop on TargetCpu lands in
+         * With the publish last, a concurrent IRQL drop on the selected target
+         * CPU lands in
          * the window between our mask write and the publish: that pass skips
          * the line because it is not enabled yet, we leave MASK_SET behind
          * because TargetCpu looked busy when we sampled it, and no later
@@ -3864,7 +4434,7 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
          * whatever causes it, but publishing first is still what keeps the
          * common case correct instead of merely recoverable.
          * That is exactly how xHCI IRQ 1274 ended up asserted in
-         * HW_STATE, enabled at priority 11 with TargetCpu 0 sitting at
+         * HW_STATE, enabled at priority 11 while its selected target sat at
          * priority 0, and still masked -- so USBXHCI never got an interrupt,
          * enumeration timed out, and boot failed with 0x7b.
          *
@@ -3885,10 +4455,8 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
          * so this only has to close the publish window.
          */
         for (Attempt = 0; Attempt < 4; ++Attempt) {
-            SignalEnabled =
-                Enabled &&
-                (!NtasiLineAdmissionIsPriorityGated(Context) ||
-                 Priority > (ULONG)Context->CurrentPriority[TargetCpu]);
+            SignalEnabled = NtasiLineStateShouldSignal(
+                Context, Enabled, TargetCpu, Priority);
             Status = NtasiWriteBank(
                 Context,
                 SignalEnabled ? NTASI_AIC_NATIVE_MASK_CLEAR
@@ -3898,11 +4466,8 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
                 break;
             }
             KeMemoryBarrier();
-            if (SignalEnabled ==
-                (Enabled &&
-                 (!NtasiLineAdmissionIsPriorityGated(Context) ||
-                  Priority >
-                      (ULONG)Context->CurrentPriority[TargetCpu]))) {
+            if (SignalEnabled == NtasiLineStateShouldSignal(
+                                    Context, Enabled, TargetCpu, Priority)) {
                 break;
             }
         }
@@ -3976,14 +4541,14 @@ static VOID AppleAicSetPriority(PVOID InternalData, ULONG Priority)
          * removes the only writer that could mask an enabled line behind the
          * EOI path's back and then fail to reopen it, because the loop below
          * acts only on a TRANSITION across a line's priority and only for
-         * lines whose TargetCpu equals the CPU it happens to run on.  With
-         * TargetCpu pinned to 0 on these generations, a line masked during a
-         * CPU-0 excursion is reopened only by the exact reciprocal CPU-0
-         * transition; miss it once and the line is stranded for the boot.
+         * lines whose TargetCpu equals the CPU it happens to run on. AIC2/AIC3
+         * never enter that loop and therefore never derive a mask from the
+         * no-target sentinel.
          *
          * CurrentPriority[] is still maintained above, so re-enabling the
          * gate (AIC1, or a future generation that gains a real per-IRQ target
-         * register) needs no other change.
+         * register) needs no other change. AIC2/AIC3 never consult the
+         * no-target sentinel here.
          */
         return;
     }
@@ -4046,17 +4611,6 @@ NtasiRingFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu)
     return STATUS_SUCCESS;
 }
 
-static VOID
-NtasiCommitFastIpiTransport(VOID)
-{
-    if (NTASI_ENABLE_QEMU_IPI_DOORBELL) {
-        return;
-    }
-    _WriteStatusReg(ARM64_SYSREG(3, 5, 15, 1, 1),
-                    NTASI_AIC_IPI_PENDING);
-    _InstructionSynchronizationBarrier();
-}
-
 static NTSTATUS
 NtasiQueueFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu,
                   ULONG IpiClass)
@@ -4065,25 +4619,35 @@ NtasiQueueFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu,
     LONG Previous;
     NTSTATUS Status;
 
-    if (IpiClass >= NTASI_AIC_IPI_LINE_COUNT) {
+    if (TargetCpu >= NTASI_AIC_MAX_CPUS ||
+        IpiClass >= NTASI_AIC_IPI_LINE_COUNT) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (!NtasiTryAcquireIpiPublishLock(TargetCpu)) {
+        return STATUS_DEVICE_BUSY;
     }
     Bit = (LONG)(UINT32_C(1) << IpiClass);
     Previous = InterlockedOr(&Context->PendingIpiMask[TargetCpu], Bit);
     /*
-     * Fast IPIs are wake edges, not level-triggered interrupt lines.  Always
-     * ring after publishing the class even when another class (or an earlier
-     * request of this class) is already pending.  Suppressing the edge made a
-     * single m1n1/HCR delivery race permanent: Windows left CPUs in a shared
-     * KeIpiGenericCall packet, while this bitmap and m1n1's pending flags had
-     * both already returned to zero.  A redundant edge is harmless because
-     * the Windows IPI dispatcher coalesces its own per-CPU work summary.
+     * Fast IPIs are wake edges, not level-triggered interrupt lines. Publish
+     * the class atomically and ring only when this call introduced it. A
+     * duplicate class already has an outstanding wake/transaction and another
+     * edge only amplifies the synthetic EVENT path. The per-target publication
+     * lock makes a failed ring unable to clear a bit published concurrently by
+     * another sender; the accept path may still consume it, in which case the
+     * failure rollback below observes an already-clear mask and does nothing.
      */
+    if ((Previous & Bit) != 0) {
+        NtasiReleaseIpiPublishLock(TargetCpu);
+        return STATUS_SUCCESS;
+    }
     Status = NtasiRingFastIpi(Context, TargetCpu);
-    if (!NT_SUCCESS(Status) && (Previous & Bit) == 0) {
-        /* Roll back only the bit this call introduced. */
+    if (!NT_SUCCESS(Status) &&
+        (InterlockedCompareExchange(&Context->PendingIpiMask[TargetCpu],
+                                    0, 0) & Bit) != 0) {
         InterlockedAnd(&Context->PendingIpiMask[TargetCpu], ~Bit);
     }
+    NtasiReleaseIpiPublishLock(TargetCpu);
     return Status;
 }
 
@@ -4096,7 +4660,8 @@ NtasiPopPendingIpiClass(PNTASI_AIC_CONTEXT Context, ULONG Cpu,
     ULONG Index;
 
     for (;;) {
-        Pending = Context->PendingIpiMask[Cpu];
+        Pending = InterlockedCompareExchange(&Context->PendingIpiMask[Cpu],
+                                             0, 0);
         if (Pending == 0) {
             return FALSE;
         }
@@ -4126,20 +4691,31 @@ NtasiQueueLocalRequest(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu,
     LONG Previous;
     NTSTATUS Status;
 
-    if (!NtasiLineIsProcessorLocal(FlatIrq)) {
+    if (TargetCpu >= NTASI_AIC_MAX_CPUS ||
+        !NtasiLineIsProcessorLocal(FlatIrq)) {
         return STATUS_INVALID_PARAMETER;
     }
     Index = FlatIrq - NTASI_AIC_LINE_TIMER_PHYS;
     if (Index >= 31) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (!NtasiTryAcquireIpiPublishLock(TargetCpu)) {
+        return STATUS_DEVICE_BUSY;
+    }
     Bit = (LONG)(UINT32_C(1) << Index);
     Previous = InterlockedOr(&Context->PendingLocalRequestMask[TargetCpu],
                              Bit);
+    if ((Previous & Bit) != 0) {
+        NtasiReleaseIpiPublishLock(TargetCpu);
+        return STATUS_SUCCESS;
+    }
     Status = NtasiRingFastIpi(Context, TargetCpu);
-    if (!NT_SUCCESS(Status) && (Previous & Bit) == 0) {
+    if (!NT_SUCCESS(Status) &&
+        (InterlockedCompareExchange(
+             &Context->PendingLocalRequestMask[TargetCpu], 0, 0) & Bit) != 0) {
         InterlockedAnd(&Context->PendingLocalRequestMask[TargetCpu], ~Bit);
     }
+    NtasiReleaseIpiPublishLock(TargetCpu);
     return Status;
 }
 
@@ -4152,7 +4728,8 @@ NtasiPopPendingLocalRequest(PNTASI_AIC_CONTEXT Context, ULONG Cpu,
     ULONG Index;
 
     for (;;) {
-        Pending = Context->PendingLocalRequestMask[Cpu];
+        Pending = InterlockedCompareExchange(
+            &Context->PendingLocalRequestMask[Cpu], 0, 0);
         if (Pending == 0) {
             return FALSE;
         }
@@ -4375,6 +4952,10 @@ static NTSTATUS AppleAicDeinitializeIoUnit(PVOID InternalData)
                   sizeof(Context->CurrentPriority));
     RtlZeroMemory(Context->LinePriority, sizeof(Context->LinePriority));
     RtlZeroMemory(Context->TargetCpu, sizeof(Context->TargetCpu));
+    if (!Context->Layout.has_explicit_target) {
+        RtlFillMemory(Context->TargetCpu, sizeof(Context->TargetCpu),
+                      (UCHAR)NTASI_AIC_NO_TARGET_CPU);
+    }
     RtlZeroMemory((PVOID)Context->PendingIpiMask,
                   sizeof(Context->PendingIpiMask));
     RtlZeroMemory((PVOID)Context->PendingLocalRequestMask,

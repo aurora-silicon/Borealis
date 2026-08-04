@@ -131,6 +131,44 @@ class NativeAicFastIpiModel:
         return guest_taken
 
 
+class NativeAicIpiTransactionModel:
+    """Reference model for m1n1's generation-tagged native transport."""
+
+    DELIVERABLE = 1 << 0
+    INFLIGHT = 1 << 1
+    RETRY_ARMED = 1 << 2
+    GENERATION_MASK = 0x7
+
+    def __init__(self):
+        self.state = 0
+        self.generation = 0
+
+    def publish(self):
+        self.state |= self.DELIVERABLE
+
+    def begin(self):
+        if self.state & self.INFLIGHT and self.state & self.RETRY_ARMED:
+            self.state &= ~self.RETRY_ARMED
+            return self.generation
+        if not (self.state & self.DELIVERABLE) or self.state & self.INFLIGHT:
+            return None
+
+        self.generation = (self.generation + 1) & self.GENERATION_MASK
+        self.state &= ~(self.DELIVERABLE | self.RETRY_ARMED)
+        self.state |= self.INFLIGHT
+        return self.generation
+
+    def arm_retry(self):
+        if self.state & self.INFLIGHT:
+            self.state |= self.RETRY_ARMED
+
+    def commit(self):
+        if not (self.state & self.INFLIGHT):
+            return False
+        self.state &= ~(self.INFLIGHT | self.RETRY_ARMED)
+        return True
+
+
 def classify_event(raw_event, reserved_start, reserved_end, pending_kind=None):
     """Classify one AIC EVENT read without inventing a new hardware type."""
 
@@ -252,6 +290,34 @@ class NativeAicContractTests(unittest.TestCase):
         )
         self.assertLess(ack, second_tag_exchange)
         self.assertIn("sysop(\"isb\");", status_path[ack:second_tag_exchange])
+
+    def test_fast_ipi_retry_reuses_generation_but_new_publication_survives_eoi(self):
+        model = NativeAicIpiTransactionModel()
+        model.publish()
+        first = model.begin()
+        self.assertEqual(first, 1)
+
+        model.arm_retry()
+        self.assertEqual(model.begin(), first)
+
+        model.publish()
+        self.assertTrue(model.commit())
+        self.assertTrue(model.state & model.DELIVERABLE)
+        self.assertEqual(model.begin(), 2)
+
+    def test_m1n1_fast_ipi_event_carries_generation_and_origin_bits(self):
+        self.assertIn("HV_GUEST_IPI_GENERATION       GENMASK(9, 3)", self.hv)
+        self.assertIn("HV_GUEST_IPI_EVENT_TOKEN      GENMASK(10, 3)", self.hv)
+        begin_start = self.hv.index("static bool hv_guest_ipi_begin_delivery")
+        begin_end = self.hv.index("static bool hv_guest_ipi_commit_delivery", begin_start)
+        begin = self.hv[begin_start:begin_end]
+        self.assertIn("FIELD_GET(HV_GUEST_IPI_EVENT_TOKEN, state)", begin)
+        self.assertIn("Re-emit the same uncommitted generation", begin)
+        self.assertIn("HV_GUEST_IPI_INFLIGHT_CARRIER", begin)
+        self.assertIn(
+            "FIELD_PREP(AIC_EVENT_DIE, ipi_event_token)",
+            self.hv,
+        )
 
     def test_timer_reflection_coalesces_until_guest_rearm(self):
         timer = NativeAicTimerModel(event_code=2)

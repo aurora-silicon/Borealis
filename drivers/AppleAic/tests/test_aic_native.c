@@ -277,6 +277,43 @@ static void test_transactional_ipi_active_lifetime(void)
            NTASI_AIC_NATIVE_OK);
 }
 
+static void test_nested_timer_active_lifetime(void)
+{
+    struct ntasi_aic2_csrt_v1 aic2 = ntasi_aic2_t6000_j316s_fixture();
+    struct ntasi_aic_native_firmware firmware;
+    struct ntasi_aic_native_layout layout;
+    struct ntasi_aic_native_active_event outer = {0};
+    struct ntasi_aic_native_active_event inner = {0};
+    struct ntasi_aic_native_begin_result result;
+    struct ntasi_aic_native_eoi_operation eoi;
+    const uint32_t raw_hardware = UINT32_C(0x000102a5);
+
+    assert(ntasi_aic_native_from_payload(&aic2, 144, &firmware, &layout) ==
+           NTASI_AIC_NATIVE_OK);
+
+    /* A timer accepted inside a HID/peripheral transaction does not claim the
+     * hardware active slot. */
+    assert(ntasi_aic_native_begin_event(&layout, raw_hardware, &outer,
+                                        &result) == NTASI_AIC_NATIVE_OK);
+    assert(outer.valid);
+    assert(ntasi_aic_native_begin_event(&layout, NTASI_AIC_FIQ_GUEST_VIRT,
+                                        &inner, &result) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(!inner.valid && result.flat_irq == NTASI_AIC_LINE_TIMER_VIRT);
+    inner.raw_event = NTASI_AIC_FIQ_GUEST_VIRT;
+    inner.flat_irq = NTASI_AIC_LINE_TIMER_VIRT;
+    inner.valid = true;
+    assert(ntasi_aic_native_complete_event(
+               &layout, &inner, NTASI_AIC_FIQ_GUEST_VIRT, false, &eoi) ==
+           NTASI_AIC_NATIVE_ERR_ACTIVE);
+
+    /* The outer hardware token remains independently completable. */
+    assert(ntasi_aic_native_complete_event(&layout, &outer, raw_hardware,
+                                           true, &eoi) ==
+           NTASI_AIC_NATIVE_OK);
+    assert(!outer.valid && eoi.write_mask_clear);
+}
+
 int main(void)
 {
     struct ntasi_aic1_csrt_v1 aic1 = ntasi_aic1_t8103_m1_fixture();
@@ -337,9 +374,11 @@ int main(void)
     test_alias_never_touches_sentinels();
     test_alias_rejects_malformed_or_over_long();
     test_transactional_ipi_active_lifetime();
+    test_nested_timer_active_lifetime();
 
     puts("aic-native: AIC1/AIC2/AIC3 normalized HAL contract passed");
     puts("aic-native: published-GSIV/physical-AIC-line alias translation passed");
     puts("aic-native: transactional Fast-IPI active lifetime passed");
+    puts("aic-native: nested timer/peripheral active lifetime passed");
     return 0;
 }

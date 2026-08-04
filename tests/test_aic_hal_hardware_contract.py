@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 """Source and artifact guards for hardware-only AIC HAL fixes."""
 
-import re
 import struct
 import unittest
 from pathlib import Path
@@ -11,6 +10,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 SOURCE = REPO / "drivers/AicHal/HalExtAppleInterruptController.c"
 TARGET_SOURCE = REPO / "drivers/AppleAic/aic_target.c"
+NATIVE_SOURCE = REPO / "drivers/AppleAic/aic_native.c"
 BUILDER = REPO / "tools/internal/driver/build-aic2-halext-macos.sh"
 HARDWARE_DLL = (
     REPO / "build/qemu-aic2/package/HalExtAppleInterruptController.dll"
@@ -31,6 +31,7 @@ class AicHalHardwareContractTests(unittest.TestCase):
     def setUpClass(cls):
         cls.source = SOURCE.read_text(encoding="utf-8")
         cls.target_source = TARGET_SOURCE.read_text(encoding="utf-8")
+        cls.native_source = NATIVE_SOURCE.read_text(encoding="utf-8")
         cls.builder = BUILDER.read_text(encoding="utf-8")
         cls.local_unit = function_body(
             cls.source,
@@ -47,6 +48,16 @@ class AicHalHardwareContractTests(unittest.TestCase):
             cls.source,
             "NtasiCaptureCarrierLineState",
             "AppleAicCarrierSetLineState",
+        )
+        cls.replay_carrier = function_body(
+            cls.source,
+            "NtasiReplayCarrierLineStates",
+            "static NTSTATUS AppleAicInitializeIoUnit",
+        )
+        cls.set_line = function_body(
+            cls.source,
+            "AppleAicSetLineState",
+            "static VOID AppleAicSetPriority",
         )
         accept_start = cls.source.index("\nAppleAicAcceptAndGetSource(")
         eoi_start = cls.source.index(
@@ -68,6 +79,14 @@ class AicHalHardwareContractTests(unittest.TestCase):
 
     def test_hardware_build_is_the_default(self):
         self.assertIn(
+            "enable_aic_diagnostics=${NTASI_AIC_DIAGNOSTICS:-0}",
+            self.builder,
+        )
+        self.assertIn(
+            "-DNTASI_AIC_DIAGNOSTICS=$enable_aic_diagnostics",
+            self.builder,
+        )
+        self.assertIn(
             "enable_qemu_mmio_tracing=${NTASI_ENABLE_QEMU_MMIO_TRACING:-0}",
             self.builder,
         )
@@ -86,27 +105,39 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn("ARM64_SYSREG(3, 5, 15, 0, 0)", self.ring_ipi)
         self.assertIn("ARM64_SYSREG(3, 5, 15, 0, 1)", self.ring_ipi)
 
-    def test_every_published_ipi_class_rings_a_wake_edge(self):
+    def test_new_ipi_class_rings_and_duplicate_class_coalesces(self):
         publish = self.queue_ipi.index("InterlockedOr")
         ring = self.queue_ipi.index("NtasiRingFastIpi", publish)
         self.assertLess(publish, ring)
-        self.assertNotRegex(
-            self.queue_ipi,
-            re.compile(r"if\s*\(\s*Previous\s*!=\s*0\s*\)"),
-        )
-        self.assertIn("(Previous & Bit) == 0", self.queue_ipi)
+        self.assertIn("if ((Previous & Bit) != 0)", self.queue_ipi)
+        self.assertIn("return STATUS_SUCCESS", self.queue_ipi)
+        self.assertIn("NtasiTryAcquireIpiPublishLock", self.queue_ipi)
 
     def test_aliased_carrier_lines_do_not_use_aic1_priority_gating_on_aic2(self):
         self.assertGreaterEqual(
-            self.capture_carrier.count(
-                "!NtasiLineAdmissionIsPriorityGated(Context)"
-            ),
+            self.capture_carrier.count("NtasiLineStateShouldSignal"),
             2,
         )
+        self.assertIn("Context->Layout.has_explicit_target", self.capture_carrier)
+
+    def test_aic2_does_not_invent_a_cpu0_target(self):
+        self.assertIn("NTASI_AIC_NO_TARGET_CPU", self.source)
         self.assertIn(
-            "Priority > (ULONG)Context->CurrentPriority[TargetCpu]",
+            "if (Enabled && Context->Layout.has_explicit_target)",
             self.capture_carrier,
         )
+        self.assertNotIn("TargetCpu = 0;", self.capture_carrier)
+        self.assertIn("TargetCpu = NTASI_AIC_NO_TARGET_CPU;", self.set_line)
+        self.assertNotIn(
+            "else if (Enabled && !Context->Layout.has_explicit_target)",
+            self.set_line,
+        )
+
+        explicit = self.replay_carrier.index(
+            "if (Context->Layout.has_explicit_target)"
+        )
+        self.assertNotIn("NtasiLineMaySignal", self.replay_carrier[:explicit])
+        self.assertIn("NtasiLineMaySignal", self.replay_carrier[explicit:])
 
     def test_fast_ipi_is_active_until_controller_eoi(self):
         retry = self.accept.index("raw_event == Raw")
@@ -118,9 +149,12 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertLess(pop, begin)
         self.assertIn("NTASI_AIC_EVENT_TYPE_IPI", self.eoi)
         self.assertIn("*Active = (struct ntasi_aic_native_active_event){0}", self.eoi)
-        self.assertIn("NtasiCommitFastIpiTransport", self.eoi)
-        self.assertIn("Context->PendingIpiMask[Cpu] != 0", self.eoi)
-        self.assertIn("Context->PendingLocalRequestMask[Cpu] != 0", self.eoi)
+        self.assertIn("NtasiFinishFastIpiTransport", self.eoi)
+        self.assertIn("InterlockedCompareExchange(&Context->PendingIpiMask[Cpu]", self.eoi)
+        self.assertIn(
+            "InterlockedCompareExchange(&Context->PendingLocalRequestMask[Cpu]",
+            self.eoi,
+        )
 
     def test_nested_interrupts_use_a_per_cpu_lifo_token_stack(self):
         header = (
@@ -138,6 +172,20 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn("Active = &Context->Active[Cpu][Depth - 1]", self.eoi)
         self.assertIn("Context->ActiveDepth[Cpu] = Depth - 1", self.eoi)
 
+    def test_compatibility_timer_bridge_does_not_publish_aic_token(self):
+        bridge_start = self.accept.index(
+            "if (Result.flat_irq == NTASI_AIC_LINE_TIMER_VIRT"
+        )
+        bridge_end = self.accept.index(
+            "A timer/PMU event can already be pending", bridge_start
+        )
+        bridge = self.accept[bridge_start:bridge_end]
+        self.assertIn(
+            "*Active = (struct ntasi_aic_native_active_event){0};", bridge
+        )
+        self.assertNotIn("goto AcceptLine", bridge)
+        self.assertIn("return InterruptBeginLine", bridge)
+
     def test_classless_redundant_ipi_transport_is_retired(self):
         carrier = self.accept.index("Result.ipi_carrier")
         carrier_class = self.accept.index("IpiClass = 0", carrier)
@@ -150,6 +198,61 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertLess(commit, spurious)
         self.assertIn("ARM64_SYSREG(3, 5, 15, 1, 1)", self.source)
         self.assertIn("NTASI_AIC_IPI_PENDING", self.source)
+
+    def test_processor_local_events_never_claim_hardware_eoi_stack(self):
+        begin_start = self.native_source.index("ntasi_aic_native_begin_event(")
+        begin_end = self.native_source.index(
+            "int ntasi_aic_native_complete_event(", begin_start
+        )
+        begin = self.native_source[begin_start:begin_end]
+        local_end = begin.index("if (type == NTASI_AIC_EVENT_TYPE_IPI)")
+        local = begin[:local_end]
+        self.assertIn("result->kind = NTASI_AIC_NATIVE_BEGIN_LINE", local)
+        self.assertNotIn("active->valid = true", local)
+        self.assertNotIn("raw_event = raw_event", local)
+
+    def test_controller_eoi_rejects_local_tokens_before_stack_access(self):
+        local_prefix = self.eoi[: self.eoi.index("Cpu = NtasiCurrentProcessor")]
+        self.assertIn("((RawEvent >> 16) & UINT32_C(0xff)) == 0", local_prefix)
+        self.assertIn("return;", local_prefix)
+        self.assertNotIn("NtasiFinishFastIpiTransport", local_prefix)
+
+    def test_forward_queue_has_exact_generation_ownership(self):
+        self.assertIn("NTASI_AIC_FORWARD_CONTROL_GENERATION_MASK", self.source)
+        self.assertIn("NtasiTryAcquireForwardProducerLock", self.source)
+        self.assertIn("Entry->RawEvent == RawEvent", self.source)
+        self.assertIn(
+            "NtasiReclaimForwardedLine(ForwardCpu, ForwardSlot, Raw,",
+            self.accept,
+        )
+        self.assertIn("ForwardGeneration", self.accept)
+        self.assertIn("ForwardDuplicate", self.accept)
+        self.assertIn("dispatch the duplicate locally", self.accept)
+
+    def test_fast_ipi_commit_is_raw_token_and_type_aware(self):
+        commit_start = self.source.rindex(
+            "static BOOLEAN NtasiCommitFastIpiTransport"
+        )
+        commit_end = self.source.index(
+            "static BOOLEAN NtasiFinishFastIpiTransport", commit_start
+        )
+        commit = self.source[commit_start:commit_end]
+        self.assertIn("NTASI_AIC_EVENT_TYPE_IPI", commit)
+        self.assertIn("NtasiIpiTransportControlRaw(Control) != RawEvent", commit)
+        self.assertIn("InterlockedCompareExchange64", commit)
+        self.assertIn("NTASI_AIC_IPI_TRANSPORT_COMMITTED", commit)
+
+    def test_native_aic_transaction_diagnostics_are_silent_and_token_aware(self):
+        self.assertIn("gNtasiAicEoiMismatchCount", self.source)
+        self.assertIn("gNtasiAicEoiLastExpectedRaw", self.source)
+        self.assertIn("gNtasiAicIpiReplayCount", self.source)
+        self.assertIn("NTASI_AIC_DIAG_INC(gNtasiAicEoiCount)", self.eoi)
+        self.assertIn(
+            "NTASI_AIC_DIAG_INC(gNtasiAicEoiMismatchCount)", self.eoi
+        )
+        self.assertNotIn("printf(", self.accept)
+        self.assertNotIn("DbgPrint", self.accept)
+        self.assertNotIn("__debugbreak", self.accept)
 
     def test_built_default_artifact_contains_fast_ipi_msrs(self):
         if not HARDWARE_DLL.exists():
