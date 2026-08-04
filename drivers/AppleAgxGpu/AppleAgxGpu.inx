@@ -91,7 +91,11 @@ Provider=%ProviderString%
 ; closed instead of reaching the first ASC register read and aborting the CPU.
 ; 0.8.7.0: validate every mapped page and bound every ASC/mailbox/SGX access
 ; to its resource length, so a partial alias or stale offset also fails closed.
-DriverVer=08/03/2026,0.8.7.0
+; 0.8.8.0: remove large heap/transaction temporaries from the Windows kernel
+; stack.  The old GPU-start path probed a 0x20aa0-byte heap-set temporary in
+; ntasi_agx_heap_set_init(), producing PAGE_FAULT_IN_NONPAGED_AREA (0x50) at
+; nt!_alloca_probe before firmware initialization could proceed.
+DriverVer=08/03/2026,0.8.8.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 

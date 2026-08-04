@@ -36,32 +36,41 @@ int ntasi_agx_heap_set_init(
     struct ntasi_agx_heap_set *set,
     const struct ntasi_agx_heap_runtime_starts *starts)
 {
-    struct ntasi_agx_heap_set result;
+    struct ntasi_agx_heap_config configs[NTASI_AGX_HEAP_CLASS_COUNT];
     uint32_t i;
 
     if (set == NULL)
         return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
-    memset(&result, 0, sizeof(result));
+    /* Five heap objects make this temporary about 0x20aa0 bytes.  That is a
+     * fatal kernel-stack allocation on Windows and was the direct source of
+     * the PAGE_FAULT_IN_NONPAGED_AREA stack-probe bugcheck during GPU start.
+     * The driver already owns the destination from nonpaged pool, so build it
+     * in place instead. */
+    /* Validate every small descriptor before touching the caller-owned set,
+     * preserving the old all-or-nothing initialization contract without
+     * recreating the oversized heap-set temporary. */
+    memset(configs, 0, sizeof(configs));
     for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++) {
-        struct ntasi_agx_heap_config config;
         uint64_t start = starts == NULL ? 0 : starts->dva[i];
 
-        memset(&config, 0, sizeof(config));
-        config.base = start == 0 ? class_info[i].range_base : start;
-        config.end = class_info[i].range_end;
-        config.page_size = NTASI_AGX_HEAP_PAGE_SIZE;
-        config.min_alignment = 0x80;
-        config.block_size = class_info[i].block_size;
-        config.cpu_mapped = true;
-        config.keep_garbage = class_info[i].keep_garbage;
-        if (config.base < class_info[i].range_base ||
-            config.base >= config.end ||
-            (config.base & (NTASI_AGX_HEAP_PAGE_SIZE - 1u)) != 0 ||
-            ntasi_agx_heap_init(&result.heaps[i], &config) !=
-                NTASI_AGX_HEAP_OK)
+        configs[i].base = start == 0 ? class_info[i].range_base : start;
+        configs[i].end = class_info[i].range_end;
+        configs[i].page_size = NTASI_AGX_HEAP_PAGE_SIZE;
+        configs[i].min_alignment = 0x80;
+        configs[i].block_size = class_info[i].block_size;
+        configs[i].cpu_mapped = true;
+        configs[i].keep_garbage = class_info[i].keep_garbage;
+        if (configs[i].base < class_info[i].range_base ||
+            configs[i].base >= configs[i].end ||
+            (configs[i].base & (NTASI_AGX_HEAP_PAGE_SIZE - 1u)) != 0)
             return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
     }
-    *set = result;
+
+    memset(set, 0, sizeof(*set));
+    for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++)
+        if (ntasi_agx_heap_init(&set->heaps[i], &configs[i]) !=
+            NTASI_AGX_HEAP_OK)
+            return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
     return NTASI_AGX_HEAP_SET_OK;
 }
 
@@ -69,20 +78,24 @@ int ntasi_agx_heap_transaction_begin(
     const struct ntasi_agx_heap_set *set,
     struct ntasi_agx_heap_transaction *transaction)
 {
-    struct ntasi_agx_heap_transaction result;
+    struct ntasi_agx_heap_checkpoint checkpoints[NTASI_AGX_HEAP_CLASS_COUNT];
     uint32_t i;
 
     if (set == NULL || transaction == NULL)
         return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
-    memset(&result, 0, sizeof(result));
+    /* Snapshot only the small checkpoints; the full transaction is retained
+     * by the caller and must not be copied through a kernel-stack temporary.
+     */
+    memset(checkpoints, 0, sizeof(checkpoints));
     for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++) {
         if (ntasi_agx_heap_checkpoint(&set->heaps[i],
-                                      &result.checkpoints[i]) !=
+                                      &checkpoints[i]) !=
             NTASI_AGX_HEAP_OK)
             return NTASI_AGX_HEAP_SET_ERR_HEAP;
     }
-    result.state = NTASI_AGX_HEAP_TX_OPEN;
-    *transaction = result;
+    memset(transaction, 0, sizeof(*transaction));
+    memcpy(transaction->checkpoints, checkpoints, sizeof(checkpoints));
+    transaction->state = NTASI_AGX_HEAP_TX_OPEN;
     return NTASI_AGX_HEAP_SET_OK;
 }
 

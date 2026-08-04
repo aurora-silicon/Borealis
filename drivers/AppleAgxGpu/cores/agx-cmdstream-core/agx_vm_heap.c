@@ -72,31 +72,35 @@ int ntasi_agx_vm_heap_set_init(struct ntasi_agx_vm_heap_set *set,
                                uint64_t kernel_start,
                                uint64_t kernel_end)
 {
-    struct ntasi_agx_vm_heap_set result;
+    struct ntasi_agx_vm_heap_class_info info[
+        NTASI_AGX_VM_HEAP_CLASS_COUNT];
 
     if (set == NULL)
         return NTASI_AGX_VM_HEAP_ERR_ARGUMENT;
-    memset(&result, 0, sizeof(result));
-    if (ntasi_agx_vm_heap_split(kernel_start, kernel_end, result.info) !=
+    /* Keep only the two small descriptors on the stack.  The old temporary
+     * contained two large heaps and reserved roughly 53 KiB of kernel stack
+     * during VM creation. */
+    if (ntasi_agx_vm_heap_split(kernel_start, kernel_end, info) !=
         NTASI_AGX_VM_HEAP_OK)
         return NTASI_AGX_VM_HEAP_ERR_ARGUMENT;
+    memset(set, 0, sizeof(*set));
 
     for (uint32_t i = 0; i < NTASI_AGX_VM_HEAP_CLASS_COUNT; i++) {
         struct ntasi_agx_heap_config config;
 
         memset(&config, 0, sizeof(config));
-        config.base = result.info[i].range_base;
-        config.end = result.info[i].range_end;
+        config.base = info[i].range_base;
+        config.end = info[i].range_end;
         config.page_size = NTASI_AGX_VM_HEAP_UAT_PAGE_SIZE;
         config.min_alignment = NTASI_AGX_VM_HEAP_MIN_ALIGNMENT;
-        config.block_size = result.info[i].block_size;
+        config.block_size = info[i].block_size;
         config.cpu_mapped = true;
         config.keep_garbage = false;
-        if (ntasi_agx_heap_init(&result.heaps[i], &config) !=
+        if (ntasi_agx_heap_init(&set->heaps[i], &config) !=
             NTASI_AGX_HEAP_OK)
             return NTASI_AGX_VM_HEAP_ERR_ARGUMENT;
+        set->info[i] = info[i];
     }
-    *set = result;
     return NTASI_AGX_VM_HEAP_OK;
 }
 
@@ -115,19 +119,21 @@ int ntasi_agx_vm_heap_transaction_begin(
     const struct ntasi_agx_vm_heap_set *set,
     struct ntasi_agx_vm_heap_transaction *transaction)
 {
-    struct ntasi_agx_vm_heap_transaction result;
+    struct ntasi_agx_heap_checkpoint checkpoints[
+        NTASI_AGX_VM_HEAP_CLASS_COUNT];
 
     if (set == NULL || transaction == NULL)
         return NTASI_AGX_VM_HEAP_ERR_ARGUMENT;
-    memset(&result, 0, sizeof(result));
+    memset(checkpoints, 0, sizeof(checkpoints));
     for (uint32_t i = 0; i < NTASI_AGX_VM_HEAP_CLASS_COUNT; i++) {
         if (ntasi_agx_heap_checkpoint(&set->heaps[i],
-                                      &result.checkpoints[i]) !=
+                                      &checkpoints[i]) !=
             NTASI_AGX_HEAP_OK)
             return NTASI_AGX_VM_HEAP_ERR_HEAP;
     }
-    result.state = NTASI_AGX_VM_HEAP_TX_OPEN;
-    *transaction = result;
+    memset(transaction, 0, sizeof(*transaction));
+    memcpy(transaction->checkpoints, checkpoints, sizeof(checkpoints));
+    transaction->state = NTASI_AGX_VM_HEAP_TX_OPEN;
     return NTASI_AGX_VM_HEAP_OK;
 }
 

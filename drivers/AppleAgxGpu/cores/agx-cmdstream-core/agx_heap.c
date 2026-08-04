@@ -71,7 +71,6 @@ static void bump_lifecycle_epoch(struct ntasi_agx_heap *heap)
 int ntasi_agx_heap_init(struct ntasi_agx_heap *heap,
                         const struct ntasi_agx_heap_config *config)
 {
-    struct ntasi_agx_heap result;
     uint32_t i;
 
     if (heap == NULL || config == NULL || config->base >= config->end ||
@@ -82,17 +81,21 @@ int ntasi_agx_heap_init(struct ntasi_agx_heap *heap,
         (config->end & (config->page_size - 1u)) != 0)
         return NTASI_AGX_HEAP_ERR_ARGUMENT;
 
-    memset(&result, 0, sizeof(result));
-    result.config = *config;
-    if (result.config.block_size < result.config.min_alignment)
-        result.config.block_size = result.config.min_alignment;
-    result.top = config->base;
-    result.next_reservation_sequence = 1;
-    result.next_quarantine_sequence = 1;
-    result.lifecycle_epoch = 1;
+    /* This object contains 128 blocks and 512 nodes.  A temporary copy makes
+     * MSVC reserve roughly 27 KiB on the kernel stack for every initializer,
+     * and this function is nested inside ntasi_agx_heap_set_init().  Validate
+     * all inputs first, then initialize the caller-owned pool object in place.
+     */
+    memset(heap, 0, sizeof(*heap));
+    heap->config = *config;
+    if (heap->config.block_size < heap->config.min_alignment)
+        heap->config.block_size = heap->config.min_alignment;
+    heap->top = config->base;
+    heap->next_reservation_sequence = 1;
+    heap->next_quarantine_sequence = 1;
+    heap->lifecycle_epoch = 1;
     for (i = 0; i < NTASI_AGX_HEAP_MAX_NODES; i++)
-        result.nodes[i].generation = 1;
-    *heap = result;
+        heap->nodes[i].generation = 1;
     return NTASI_AGX_HEAP_OK;
 }
 

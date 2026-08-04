@@ -309,7 +309,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
     def test_driver_version_moved_with_the_binary(self):
         """A stale DriverVer with changed .sys bytes is a live trap here:
         AppleDart shipped 0.4.0.0 twice and dism kept the old image."""
-        self.assertIn("DriverVer=08/01/2026,0.8.0.0", self.inf)
+        self.assertIn("DriverVer=08/03/2026,0.8.8.0", self.inf)
         self.assertNotIn("DriverVer=07/31/2026,0.5.0.0", self.inf)
         self.assertEqual(self.inf.count("DriverVer="), 1)
 
@@ -335,7 +335,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         # ... and gated on the same calibration predicate AgxkmdFirmwareBoot
         # uses to decide whether to start the ASC at all.
         self.assertIn(
-            "ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(",
+            "ntasi_agx_initdata_g14x_v13_5_handoff_validate(",
             prepare)
         self.assertIn("mailboxUsable", prepare)
         self.assertIn("ntasi_agx_start_stage_gate_allows(", prepare)
