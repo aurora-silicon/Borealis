@@ -24,6 +24,22 @@ static bool ranges_overlap(uint64_t a_start, uint64_t a_end,
     return a_start < b_end && b_start < a_end;
 }
 
+static bool mapping_is_valid(
+    const struct ntasi_agx_rtkit_dva_mapping *mapping)
+{
+    if (mapping->active == 0)
+        return true;
+    if (mapping->address < NTASI_AGX_RTKIT_DVA_BASE ||
+        mapping->address >= NTASI_AGX_RTKIT_DVA_LIMIT ||
+        mapping->size == 0 ||
+        (mapping->address & (NTASI_AGX_RTKIT_UAT_PAGE_SIZE - 1u)) != 0 ||
+        (mapping->size & (NTASI_AGX_RTKIT_UAT_PAGE_SIZE - 1u)) != 0 ||
+        (uint64_t)mapping->size > NTASI_AGX_RTKIT_DVA_LIMIT -
+                                     mapping->address)
+        return false;
+    return true;
+}
+
 int ntasi_agx_rtkit_dva_reserve(
     struct ntasi_agx_rtkit_dva_allocator *allocator, size_t size,
     uint64_t *device_address)
@@ -37,6 +53,8 @@ int ntasi_agx_rtkit_dva_reserve(
                              NTASI_AGX_RTKIT_DVA_BASE)
         return NTASI_AGX_RTKIT_TRANSPORT_ERR_ARGUMENT;
     for (size_t i = 0; i < NTASI_AGX_RTKIT_BUFFER_COUNT; i++) {
+        if (!mapping_is_valid(&allocator->mappings[i]))
+            return NTASI_AGX_RTKIT_TRANSPORT_ERR_STATE;
         if (allocator->mappings[i].active == 0 &&
             free_slot == NTASI_AGX_RTKIT_BUFFER_COUNT)
             free_slot = i;

@@ -85,6 +85,43 @@ AgxkmdInitdataRelease(PAGXKMD_DEVICE_CONTEXT Dev)
     return result;
 }
 
+static BOOLEAN
+AgxkmdInitdataRecordReady(
+    const struct ntasi_agx_initdata_allocation *Planned,
+    PAGXKMD_INITDATA_ALLOCATION Record)
+{
+    BOOLEAN dual;
+    SIZE_T expectedPages;
+
+    if (Planned == NULL || Record == NULL || Planned->map_size == 0 ||
+        (Planned->map_size & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0 ||
+        Planned->dva == 0 ||
+        (uint64_t)Planned->map_size > UINT64_MAX - Planned->dva)
+        return FALSE;
+    dual = Planned->access == NTASI_AGX_INITDATA_ACCESS_BUFFER_MGR_DUAL;
+    if (dual && (Planned->secondary_dva == 0 ||
+                 (uint64_t)Planned->map_size >
+                     UINT64_MAX - Planned->secondary_dva))
+        return FALSE;
+    expectedPages = Planned->map_size / NTASI_AGX_UAT_PAGE_SIZE;
+    if (expectedPages == 0 || Record->Backing.Mdl == NULL ||
+        Record->Backing.CpuAddress == NULL ||
+        Record->Backing.PhysicalPages == NULL ||
+        Record->Backing.Size != Planned->map_size ||
+        Record->Backing.PageCount != expectedPages ||
+        Record->PrimaryDva != Planned->dva ||
+        Record->SecondaryDva != Planned->secondary_dva ||
+        !Record->PrimaryMapped || Record->SecondaryMapped != dual)
+        return FALSE;
+    return TRUE;
+}
+
+static BOOLEAN
+AgxkmdInitdataSourceReady(PVOID Base, SIZE_T Length, SIZE_T Payload)
+{
+    return Base != NULL && Payload != 0 && Length >= Payload;
+}
+
 static NTSTATUS
 AgxkmdInitdataQueueDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
 {
@@ -269,6 +306,32 @@ AgxkmdInitdataInstantiate(PAGXKMD_DEVICE_CONTEXT Dev)
                 goto fail;
             record->SecondaryMapped = TRUE;
         }
+    }
+
+    /* No pointer is consumed below until every allocation has its exact plan
+     * size, page vector, MDL, and UAT alias state. This is defense in depth
+     * around the fixed plan and prevents a partial/altered mapping from
+     * becoming a DMA-visible initdata graph. */
+    for (uint32_t index = 0; index < NTASI_AGX_INITDATA_ALLOC_COUNT;
+         index++) {
+        if (!AgxkmdInitdataRecordReady(
+                &Dev->InitdataPlan.allocations[index],
+                &Dev->InitdataAllocations[index])) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            goto fail;
+        }
+    }
+    if (!AgxkmdInitdataSourceReady(
+            Dev->HwDataABase, Dev->HwDataALength,
+            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE) ||
+        !AgxkmdInitdataSourceReady(
+            Dev->HwDataBBase, Dev->HwDataBLength,
+            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE) ||
+        !AgxkmdInitdataSourceReady(
+            Dev->HwGlobalsBase, Dev->HwGlobalsLength,
+            NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE)) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto fail;
     }
 
     rc = ntasi_agx_initdata_g14x_v13_5_handoff_validate(

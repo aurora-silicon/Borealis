@@ -167,6 +167,9 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("slot->ttb0, 0", uat)
         self.assertIn("AgxkmdUatTlbiAsid(0)", uat)
         self.assertIn("NTASI_AGX_UAT_TTBR1", uat)
+        self.assertIn("AgxkmdUatSharedExtentsValid", uat)
+        self.assertIn("sizeof(struct ntasi_agx_uat_handoff)", uat)
+        self.assertIn("sizeof(struct ntasi_agx_uat_slot_ttbs)", uat)
         self.assertIn(".os = 1,       /* host-owned", uat)
         self.assertIn("AgxkmdParamsMeasureIdentity", params)
         self.assertIn("AgxkmdSgxRegister", params)
@@ -268,6 +271,15 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("NTASI_AGX_INITDATA_ALLOC_COUNT", firmware)
         self.assertIn("KeFlushIoBuffers", firmware)
         self.assertIn("AgxkmdInitdataRelease", firmware)
+        instantiate = function_body(firmware, "AgxkmdInitdataInstantiate(")
+        self.assertIn("AgxkmdInitdataRecordReady", instantiate)
+        self.assertIn("AgxkmdInitdataSourceReady", instantiate)
+        self.assertLess(
+            instantiate.index("AgxkmdInitdataRecordReady"),
+            instantiate.index(
+                "ntasi_agx_initdata_g14x_v13_5_handoff_validate("
+            ),
+        )
         self.assertIn(
             "ntasi_agx_initdata_g14x_v13_5_channels_publish", firmware
         )

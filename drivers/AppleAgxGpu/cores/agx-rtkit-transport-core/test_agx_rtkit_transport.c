@@ -351,6 +351,16 @@ static void test_dva_allocator(void)
     uint64_t reused = 0;
 
     ntasi_agx_rtkit_dva_allocator_init(&allocator);
+    allocator.mappings[0].address = NTASI_AGX_RTKIT_DVA_BASE;
+    allocator.mappings[0].size =
+        (size_t)(NTASI_AGX_RTKIT_DVA_LIMIT - NTASI_AGX_RTKIT_DVA_BASE) +
+        NTASI_AGX_RTKIT_UAT_PAGE_SIZE;
+    allocator.mappings[0].active = 1;
+    check(ntasi_agx_rtkit_dva_reserve(
+              &allocator, NTASI_AGX_RTKIT_UAT_PAGE_SIZE,
+              &reused) == NTASI_AGX_RTKIT_TRANSPORT_ERR_STATE,
+          "corrupt live DVA mapping is rejected before end arithmetic");
+    ntasi_agx_rtkit_dva_allocator_init(&allocator);
     check(ntasi_agx_rtkit_dva_reserve(
               &allocator, NTASI_AGX_RTKIT_UAT_PAGE_SIZE,
               &addresses[0]) == NTASI_AGX_RTKIT_TRANSPORT_OK &&

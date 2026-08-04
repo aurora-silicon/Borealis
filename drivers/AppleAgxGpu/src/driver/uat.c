@@ -28,6 +28,27 @@
 
 #pragma intrinsic(__sys)
 
+/*
+ * Asahi's mmu.rs uses every one of the 65 flush records in the handoff and
+ * every one of the 64 {TTBR0,TTBR1} TTBAT slots. The resource mapper checks
+ * physical provenance, but a provenance-correct mapping can still be too
+ * short for the firmware-shared structs. Validate the extents before the
+ * first field access so a malformed _DSD/_CRS cannot turn this protocol into
+ * an out-of-bounds DRAM write.
+ */
+static BOOLEAN
+AgxkmdUatSharedExtentsValid(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    SIZE_T ttbatLength;
+
+    if (Dev == NULL || Dev->UatHandoff == NULL || Dev->UatTtbat == NULL ||
+        Dev->UatHandoffLength < sizeof(struct ntasi_agx_uat_handoff))
+        return FALSE;
+    ttbatLength = (SIZE_T)NTASI_AGX_UAT_NUM_CONTEXTS *
+                  sizeof(struct ntasi_agx_uat_slot_ttbs);
+    return Dev->UatTtbatLength >= ttbatLength;
+}
+
 VOID
 AgxkmdUatTlbiAsid(uint32_t VmId)
 {
@@ -301,11 +322,12 @@ static VOID AgxkmdUatHandoffUnlock(PAGXKMD_DEVICE_CONTEXT Dev);
 static NTSTATUS
 AgxkmdUatHandoffLockRaw(PAGXKMD_DEVICE_CONTEXT Dev)
 {
-    volatile struct ntasi_agx_uat_handoff *handoff = Dev->UatHandoff;
+    volatile struct ntasi_agx_uat_handoff *handoff;
     ULONGLONG deadline;
 
-    if (handoff == NULL)
+    if (!AgxkmdUatSharedExtentsValid(Dev))
         return STATUS_DEVICE_NOT_READY;
+    handoff = Dev->UatHandoff;
     deadline = KeQueryInterruptTime() + 10ull * 1000ull * 1000ull; /* 1 s */
     handoff->lock_ap = 1;
     KeMemoryBarrier();
@@ -335,13 +357,14 @@ AgxkmdUatHandoffLockRaw(PAGXKMD_DEVICE_CONTEXT Dev)
 static NTSTATUS
 AgxkmdUatHandoffInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
 {
-    volatile struct ntasi_agx_uat_handoff *handoff = Dev->UatHandoff;
+    volatile struct ntasi_agx_uat_handoff *handoff;
     ULONGLONG deadline;
     LARGE_INTEGER delay;
     NTSTATUS status;
 
-    if (handoff == NULL)
+    if (!AgxkmdUatSharedExtentsValid(Dev))
         return STATUS_DEVICE_NOT_READY;
+    handoff = Dev->UatHandoff;
     handoff->magic_ap = NTASI_AGX_UAT_PPL_MAGIC;
     handoff->cur_slot = 0;
     handoff->unk3 = 0;
@@ -375,9 +398,12 @@ AgxkmdUatHandoffInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
 static NTSTATUS
 AgxkmdUatHandoffLock(PAGXKMD_DEVICE_CONTEXT Dev)
 {
-    volatile struct ntasi_agx_uat_handoff *handoff = Dev->UatHandoff;
+    volatile struct ntasi_agx_uat_handoff *handoff;
 
-    if (handoff == NULL || handoff->magic_ap != NTASI_AGX_UAT_PPL_MAGIC ||
+    if (!AgxkmdUatSharedExtentsValid(Dev))
+        return STATUS_DEVICE_NOT_READY;
+    handoff = Dev->UatHandoff;
+    if (handoff->magic_ap != NTASI_AGX_UAT_PPL_MAGIC ||
         handoff->magic_fw != NTASI_AGX_UAT_PPL_MAGIC)
         return STATUS_DEVICE_NOT_READY;
     return AgxkmdUatHandoffLockRaw(Dev);
@@ -498,6 +524,8 @@ AgxkmdUatKernelInitialize(PAGXKMD_DEVICE_CONTEXT Dev, PVOID Ttbr1Va,
         (Ttbr1Pa & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0 ||
         (Ttbr1Pa >> 48) != 0)
         return STATUS_INVALID_PARAMETER;
+    if (!AgxkmdUatSharedExtentsValid(Dev))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     status = WdfWaitLockAcquire(Dev->UatLock, NULL);
     if (!NT_SUCCESS(status))

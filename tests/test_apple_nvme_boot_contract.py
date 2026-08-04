@@ -875,17 +875,21 @@ class AppleNvmeBootContractTests(unittest.TestCase):
                        encoding="utf-8")
         boot = runtime[runtime.index("int ntasi_rtkit_runtime_boot("):]
         boot = boot[:boot.index("\nint ntasi_rtkit_runtime_sleep(")]
-        # The wake path never writes the run bit.
+        # The wake path and the GPU's already-released path never write the
+        # run bit. The latter is explicit because Asahi starts ASC before it
+        # constructs the GPU RTKit manager.
         self.assertIn(
-            "if (runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_WAKE)", boot)
-        # The cold path transmits nothing before HELLO.
+            "runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_WAKE", boot)
         self.assertIn(
-            "if (runtime->boot_mode != NTASI_RTKIT_BOOT_MODE_COLD) {", boot)
+            "runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED",
+            boot)
+        # The cold and already-released paths transmit nothing before HELLO;
+        # only the historical m1n1 shape and Linux wake shape send INIT.
+        init_guard = boot.index(
+            "if (runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_M1N1 ||")
         send = boot.index("MGMT_IOP_POWER_STATE")
-        cold_guard = boot.index(
-            "if (runtime->boot_mode != NTASI_RTKIT_BOOT_MODE_COLD) {")
-        self.assertLess(cold_guard, send,
-                        "the INIT send must sit INSIDE the non-cold guard")
+        self.assertLess(init_guard, send,
+                        "the INIT send must sit inside the explicit mode guard")
         # And the driver selects the shape from the same question Linux does.
         self.assertIn(
             "Adapter->RtkitBootMode = Adapter->AscWarmPath ?", self.code)

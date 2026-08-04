@@ -109,6 +109,7 @@ static uint64_t fake_mailbox_read64(void *opaque, uint32_t offset)
 }
 
 static void prepare_successful_boot(struct fake_runtime *fake);
+static void prepare_successful_boot_without_crashlog(struct fake_runtime *fake);
 
 static void fake_cpu_write32(void *opaque, uint32_t offset, uint32_t value)
 {
@@ -229,7 +230,8 @@ static uint64_t power(uint8_t type, enum ntasi_rtkit_power_state state)
     return typed(type) | (uint64_t)state;
 }
 
-static void prepare_successful_boot(struct fake_runtime *fake)
+static void prepare_successful_boot_with_options(struct fake_runtime *fake,
+                                                 bool include_crashlog)
 {
     uint64_t hello = typed(NTASI_RTKIT_MGMT_HELLO) |
                      NTASI_RTKIT_MIN_VERSION |
@@ -242,8 +244,9 @@ static void prepare_successful_boot(struct fake_runtime *fake)
 
     enqueue(fake, NTASI_RTKIT_EP_MGMT, hello);
     enqueue(fake, NTASI_RTKIT_EP_MGMT, epmap(endpoints, true));
-    enqueue(fake, NTASI_RTKIT_EP_CRASHLOG,
-            typed(1) | (UINT64_C(1) << 44));
+    if (include_crashlog)
+        enqueue(fake, NTASI_RTKIT_EP_CRASHLOG,
+                typed(1) | (UINT64_C(1) << 44));
     enqueue(fake, NTASI_RTKIT_EP_MGMT,
             power(7, NTASI_RTKIT_POWER_ON));
     /*
@@ -255,6 +258,16 @@ static void prepare_successful_boot(struct fake_runtime *fake)
      */
     enqueue(fake, NTASI_RTKIT_EP_MGMT,
             power(0x0b, NTASI_RTKIT_POWER_ON));
+}
+
+static void prepare_successful_boot(struct fake_runtime *fake)
+{
+    prepare_successful_boot_with_options(fake, true);
+}
+
+static void prepare_successful_boot_without_crashlog(struct fake_runtime *fake)
+{
+    prepare_successful_boot_with_options(fake, false);
 }
 
 static void test_boot_service_and_sleep(void)
@@ -794,7 +807,7 @@ static void test_traffic_before_hello_does_not_fail_the_boot(void)
     memset(&fake, 0, sizeof(fake));
     /* The exact shape seen on hardware, ahead of everything else. */
     enqueue(&fake, NTASI_RTKIT_EP_CRASHLOG, UINT64_C(0x00104103d9870000));
-    prepare_successful_boot(&fake);
+    prepare_successful_boot_without_crashlog(&fake);
     check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "ASC init");
     check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 32) == 0,
           "runtime init");
@@ -802,7 +815,16 @@ static void test_traffic_before_hello_does_not_fail_the_boot(void)
           "a pre-HELLO crashlog message must not fail the boot");
     check(runtime.booted, "runtime booted");
     check(runtime.unexpected_mgmt_messages == 1,
-          "the absorbed message is counted, not silently dropped");
+          "the serviced message is counted, not silently dropped");
+    check(runtime.inherited_buffers ==
+              (UINT32_C(1) << NTASI_RTKIT_EP_CRASHLOG) &&
+              runtime.crashlog.device_address == UINT64_C(0x103d9870000) &&
+              runtime.crashlog.cpu_address == NULL && fake.allocations == 0,
+          "the pre-HELLO inherited buffer is acknowledged without allocation");
+    check(fake.outgoing_count == 9 &&
+              fake.outgoing[1].endpoint == NTASI_RTKIT_EP_CRASHLOG &&
+              fake.outgoing[1].payload == UINT64_C(0x00104103d9870000),
+          "the pre-HELLO inherited buffer request is answered in place");
     check(runtime.boot_step == NTASI_RTKIT_BOOT_STEP_DONE, "boot completed");
 }
 

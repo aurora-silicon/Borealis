@@ -229,6 +229,8 @@ int ntasi_rtkit_runtime_service(struct ntasi_rtkit_runtime *runtime,
     type = ntasi_rtkit_mgmt_type(message.payload);
     switch (message.endpoint) {
     case NTASI_RTKIT_EP_MGMT:
+        if (type == NTASI_RTKIT_MGMT_HELLO)
+            return NTASI_RTKIT_RUNTIME_OK;
         if (type == MGMT_IOP_POWER_STATE_ACK) {
             runtime->iop_power = (enum ntasi_rtkit_power_state)
                 (message.payload & MGMT_POWER_STATE_MASK);
@@ -384,6 +386,7 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
     uint16_t wanted_version;
     uint32_t epmap_count;
     bool done = false;
+    bool hello_seen = false;
     int status;
 
     if (runtime == NULL || runtime->asc == NULL)
@@ -611,28 +614,47 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
      * rtkit_recv() likewise ignores what it does not model. Requiring HELLO to
      * be the literal first message is a constraint this driver invented.
      *
-     * So: absorb non-HELLO traffic and keep waiting inside a bounded budget.
-     * The messages are counted and the last one recorded, so "HELLO never came"
-     * and "HELLO came after other traffic" stay distinguishable in the record
-     * instead of collapsing into one status. A budget is still enforced --
-     * a coprocessor that talks forever without ever saying HELLO must fail,
+     * So: dispatch non-HELLO traffic through the same bounded service path used
+     * after boot, and keep waiting inside a bounded budget. In particular, a
+     * pre-HELLO buffer request must be acknowledged: dropping it leaves the
+     * firmware and host with different ownership of a shared buffer, which is
+     * exactly the kind of split state that can corrupt the later initdata boot.
+     * The messages are counted and the last one recorded, so "HELLO never
+     * came" and "HELLO came after other traffic" stay distinguishable in the
+     * record instead of collapsing into one status. A budget is still enforced
+     * -- a coprocessor that talks forever without ever saying HELLO must fail,
      * not hang.
      */
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_WAIT_HELLO;
-    for (;;) {
-        status = receive_bounded(runtime, &message);
-        if (status != 0)
+    runtime->poll_attempts = 0;
+    for (uint32_t attempt = 0; attempt < runtime->poll_limit; ++attempt) {
+        uint32_t unexpected_before = runtime->unexpected_mgmt_messages;
+
+        runtime->poll_attempts = attempt + 1u;
+        status = ntasi_rtkit_runtime_service(runtime, &message);
+        if (status == NTASI_RTKIT_RUNTIME_NO_MESSAGE)
+            continue;
+        if (status < 0)
             return status;
+        message.payload = runtime->last_rx_payload;
+        message.endpoint = runtime->last_rx_endpoint;
         if (message.endpoint == NTASI_RTKIT_EP_MGMT &&
-            ntasi_rtkit_mgmt_type(message.payload) == NTASI_RTKIT_MGMT_HELLO)
+            ntasi_rtkit_mgmt_type(message.payload) == NTASI_RTKIT_MGMT_HELLO) {
+            hello_seen = true;
             break;
-        runtime->unexpected_mgmt_messages++;
-        runtime->last_unexpected_mgmt_type =
-            (uint32_t)ntasi_rtkit_mgmt_type(message.payload);
+        }
+        /* Unknown management traffic is already counted by service(). */
+        if (runtime->unexpected_mgmt_messages == unexpected_before) {
+            runtime->unexpected_mgmt_messages++;
+            runtime->last_unexpected_mgmt_type =
+                (uint32_t)ntasi_rtkit_mgmt_type(message.payload);
+        }
         if (runtime->unexpected_mgmt_messages >
             NTASI_RTKIT_PRE_HELLO_MESSAGE_BUDGET)
             return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
     }
+    if (!hello_seen)
+        return NTASI_RTKIT_RUNTIME_ERR_TIMEOUT;
     ntasi_rtkit_hello_parse(message.payload, &min_version, &max_version);
     runtime->hello_version = (uint32_t)min_version |
                              ((uint32_t)max_version << 16);
