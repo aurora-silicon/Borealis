@@ -36,9 +36,16 @@ class NativeAicHcrModel:
             self.hcr |= HCR_IMO
 
     def sync(self):
-        if self.phase != "ready":
-            return
         if self.deferred:
+            self.hcr &= ~(HCR_IMO | HCR_VI)
+        elif self.phase == "carrier":
+            if self.carrier_active:
+                self.hcr &= ~HCR_VI
+            elif self.pending:
+                self.hcr |= HCR_VI
+            else:
+                self.hcr &= ~HCR_VI
+        elif self.phase != "ready":
             self.hcr &= ~(HCR_IMO | HCR_VI)
         elif self.carrier_active:
             self.hcr &= ~(HCR_IMO | HCR_VI)
@@ -81,6 +88,34 @@ class NativeAicContractTests(unittest.TestCase):
         model.pending = True
         model.sync()
         self.assertEqual(model.hcr & (HCR_IMO | HCR_VI), 0)
+
+    def test_deferred_guard_is_absolute_even_if_phase_state_is_stale(self):
+        model = NativeAicHcrModel()
+        model.phase = "carrier"
+        model.hcr = HCR_IMO | HCR_VI
+        model.deferred = True
+        model.pending = True
+        model.sync()
+        self.assertEqual(model.hcr & (HCR_IMO | HCR_VI), 0)
+
+    def test_active_carrier_never_requests_virtual_irq(self):
+        model = NativeAicHcrModel()
+        model.phase = "carrier"
+        model.enter_cpu()
+        model.carrier_active = True
+        model.pending = True
+        model.sync()
+        self.assertEqual(model.hcr & HCR_VI, 0)
+        self.assertEqual(model.hcr & HCR_IMO, HCR_IMO)
+
+    def test_hcr_sync_is_idempotent_without_state_changes(self):
+        model = NativeAicHcrModel()
+        model.phase = "ready"
+        model.pending = True
+        model.sync()
+        first = model.hcr
+        model.sync()
+        self.assertEqual(model.hcr, first)
 
     def test_startup_carrier_is_the_only_enter_cpu_imo_exception(self):
         model = NativeAicHcrModel()
@@ -137,6 +172,76 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertIn("HV_NATIVE_AIC_TRACE_EVENT_RESERVED", self.hv)
         self.assertIn("HV_NATIVE_AIC_TRACE_IPI_BEGIN", self.hv)
         self.assertIn("HV_NATIVE_AIC_TRACE_IPI_COMMIT", self.hv)
+
+    def test_hcr_policy_has_one_native_owner_and_deferred_guard(self):
+        route_start = self.hv.index("static void hv_native_aic_route_hcr(")
+        route_end = self.hv.index("static void hv_native_aic_doorbell_sync(", route_start)
+        route = self.hv[route_start:route_end]
+        self.assertIn("native_irq_rearm_deferred", route)
+        self.assertIn("HCR_IMO | HCR_VI", route)
+        self.assertIn("hv_carrier_irq_pending", route)
+        self.assertIn("assert(!deferred || windows_ready);", route)
+        self.assertIn("assert(!deferred || !(routed & (HCR_IMO | HCR_VI)));", route)
+        self.assertIn("assert(!carrier_active || !(routed & HCR_VI));", route)
+        self.assertEqual(route.count("hv_write_hcr("), 1)
+        self.assertIn("if (routed != hcr)", route)
+        self.assertLess(route.index("if (deferred)"), route.index("else if (!windows_ready)"))
+
+        update_start = self.hv.index("static void hv_update_fiq(")
+        update_end = self.hv.index(
+            "\n}\n\n#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH\nbool hv_native_aic_event_read",
+            update_start,
+        )
+        update = self.hv[update_start:update_end]
+        # The pre-tail timer work may call the sync helper, but the final
+        # native routing decision must not contain a second HCR write site.
+        tail_start = self.hv.index("sysop(\"isb\");", update_start)
+        tail = self.hv[tail_start:update_end]
+        native_tail = tail[: tail.index("#elif !defined(ENABLE_VGIC_MODULE)")]
+        self.assertIn("hv_native_aic_doorbell_sync();", native_tail)
+        self.assertNotIn("hv_write_hcr", native_tail)
+
+    def test_deferred_is_cleared_only_by_a_real_event_accept(self):
+        event_start = self.hv.index("bool hv_native_aic_event_read(")
+        event_end = self.hv.index("static void hv_timer_reflect_guest_rearm(", event_start)
+        event = self.hv[event_start:event_end]
+        self.assertIn("if (raw_event != 0 && !reserved)", event)
+        self.assertIn("native_irq_rearm_deferred[smp_id()] = false;", event)
+        self.assertEqual(
+            self.hv.count("native_irq_rearm_deferred[smp_id()] = false;"),
+            1,
+        )
+
+    def test_timer_reflection_state_is_not_lost_by_status_polling(self):
+        update_start = self.hv.index("static void hv_update_fiq(")
+        update_end = self.hv.index(
+            "    } else if (hv_native_aic_windows_active())", update_start
+        )
+        native_timer = self.hv[update_start:update_end]
+        self.assertIn(
+            "} else if (!PERCPU(timer_p_reflection_pending)) {",
+            native_timer,
+        )
+        self.assertIn(
+            "} else if (!PERCPU(timer_v_reflection_pending)) {",
+            native_timer,
+        )
+        self.assertIn("Keep the reflected source masked until EVENT or rearm", native_timer)
+        self.assertIn("PERCPU_N(cpu, carrier_stack_ready) = false;", self.hv)
+
+    def test_x18_repair_is_not_double_invoked_from_fiq_maintenance(self):
+        self.assertNotIn("hv_carrier_drain_pending", self.hv)
+        update_start = self.hv.index("static void hv_update_fiq(")
+        update_end = self.hv.index(
+            "\n}\n\n#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH\nbool hv_native_aic_event_read",
+            update_start,
+        )
+        update = self.hv[update_start:update_end]
+        self.assertEqual(update.count("hv_carrier_repair_x18(ctx);"), 1)
+        repair_start = self.hv.index("static void hv_carrier_repair_x18(")
+        repair_end = self.hv.index("enum hv_carrier_queue", repair_start)
+        repair = self.hv[repair_start:repair_end]
+        self.assertIn("ctx->regs[18] != 0 && PERCPU(carrier_stack_ready)", repair)
 
     def test_trace_context_keeps_the_x18_and_exception_registers_together(self):
         context_start = self.aic.index("void hv_native_aic_trace_context(")
