@@ -9,25 +9,22 @@ asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE to the toolchain
 qemu=${QEMU:-$asahi_root/build/qemu-aic2/qemu-system-aarch64}
 firmware=${UEFI_CODE:-$asahi_root/build/vm/hvf-native-gic-smoke/firmware/edk2-aarch64-code.fd}
 setup_tree=${WINDOWS_SETUP_TREE:-$asahi_root/build/vm/hvf-aic3-driver/iso-tree}
-wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
 stage=${STAGE_DIR:-$project_dir/build/apple-agx-gpu-stage}
 stage_image=${STAGE_IMAGE:-$project_dir/build/apple-agx-gpu-stage.dmg}
 startnet=$project_dir/integration/hardware/m2-pro/agx-gpu/catalog-startnet.cmd
 winpeshl=$project_dir/integration/hardware/m2-pro/agx-gpu/catalog-winpeshl.ini
-signer=${OSSLSIGNCODE:-$(command -v osslsigncode || true)}
 qemu_lock=${QEMU_CATALOG_LOCK:-/tmp/ntasi-qemu-catalog.lock}
 timeout_seconds=${QEMU_TIMEOUT_SECONDS:-240}
 
 for required in "$qemu" "$firmware" "$stage_image" "$startnet" "$winpeshl" \
     "$stage/package/AppleAgxGpu.inf" "$stage/package/AppleAgxGpu.sys" \
-    "$stage/package/AppleAgxGpu.cdf" \
-    "$wdk/tools/certificates/OEM_Test_Cert_2017.pfx" \
-    "$wdk/tools/certificates/OEM_Intermediate_Cert_2017.cer" \
+    "$stage/package/AppleAgxGpu.cdf" "$stage/signing/signtool.exe" \
+    "$stage/signing/OEM_Test_Cert_2017.pfx" \
+    "$stage/signing/OEM_Intermediate_Cert_2017.cer" \
     "$setup_tree/sources/boot.wim" \
     "$setup_tree/efi/microsoft/boot/efisys_noprompt.bin"; do
     [[ -f $required ]] || { print -u2 "missing catalog input: $required"; exit 2; }
 done
-[[ -n $signer && -x $signer ]] || { print -u2 'missing osslsigncode'; exit 2; }
 command -v lockf >/dev/null || { print -u2 'missing lockf'; exit 2; }
 for command_name in wimlib-imagex xorriso hdiutil; do
     command -v "$command_name" >/dev/null || { print -u2 "missing command: $command_name"; exit 2; }
@@ -36,7 +33,14 @@ done
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/ntasi-agx-gpu-catalog.XXXXXX")
 device=
+mount_point=
 qemu_pid=
+scrub_signing() {
+    if [[ -n ${mount_point:-} && -d $mount_point ]]; then
+        rm -rf "$mount_point/signing"
+    fi
+    rm -rf "$stage/signing"
+}
 cleanup() {
     if [[ -n $qemu_pid ]] && kill -0 "$qemu_pid" >/dev/null 2>&1; then
         kill -TERM "$qemu_pid" >/dev/null 2>&1 || true
@@ -45,6 +49,7 @@ cleanup() {
     if [[ -n $device ]]; then
         hdiutil detach "$device" -force >/dev/null 2>&1 || true
     fi
+    scrub_signing
     [[ -d $work ]] && rm -rf "$work"
 }
 trap cleanup EXIT HUP INT TERM
@@ -110,12 +115,7 @@ catalog_result=$(tr -d '\r\n[:space:]' < "$mount_point/results/catalog-winpe.res
     print -u2 'WinPE did not create AppleAgxGpu.cat'; exit 3
 }
 
-"$signer" sign -pkcs12 "$wdk/tools/certificates/OEM_Test_Cert_2017.pfx" \
-    -pass '' -ac "$wdk/tools/certificates/OEM_Intermediate_Cert_2017.cer" \
-    -h sha256 -n 'Aurora Silicon Apple T6020 AGX GPU catalog' \
-    -in "$mount_point/package/AppleAgxGpu.cat" \
-    -out "$work/AppleAgxGpu.cat" >/dev/null
-mv "$work/AppleAgxGpu.cat" "$mount_point/package/AppleAgxGpu.cat"
+scrub_signing
 cp -f "$mount_point/package/AppleAgxGpu.cat" "$stage/package/AppleAgxGpu.cat"
 (cd "$stage" && find . -type f ! -name SHA256SUMS.txt -print0 | \
     LC_ALL=C sort -z | xargs -0 shasum -a 256) > "$stage/SHA256SUMS.txt"

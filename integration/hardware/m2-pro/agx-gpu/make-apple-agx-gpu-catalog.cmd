@@ -1,6 +1,6 @@
 @echo off
 rem SPDX-License-Identifier: MIT
-rem Build the AppleAgxGpu catalog from the already-embed-signed .sys.
+rem Build and sign the AppleAgxGpu catalog from the already-embed-signed .sys.
 setlocal EnableExtensions EnableDelayedExpansion
 
 set "MEDIA=%~1"
@@ -10,6 +10,9 @@ if not exist "%MEDIA%package\AppleAgxGpu.inf" exit /b 22
 if not exist "%MEDIA%package\AppleAgxGpu.sys" exit /b 23
 if not exist "%MEDIA%package\AppleAgxGpu.cdf" exit /b 24
 if not exist "%MEDIA%makecat\makecat.exe" exit /b 25
+if not exist "%MEDIA%signing\signtool.exe" exit /b 26
+if not exist "%MEDIA%signing\OEM_Test_Cert_2017.pfx" exit /b 27
+if not exist "%MEDIA%signing\OEM_Intermediate_Cert_2017.cer" exit /b 28
 
 if not exist "%MEDIA%results" mkdir "%MEDIA%results"
 set "LOG=%MEDIA%results\make-catalog.log"
@@ -18,5 +21,11 @@ pushd "%MEDIA%package"
 set "RESULT=!ERRORLEVEL!"
 popd
 if not "!RESULT!"=="0" exit /b !RESULT!
-if not exist "%MEDIA%package\AppleAgxGpu.cat" exit /b 26
+if not exist "%MEDIA%package\AppleAgxGpu.cat" exit /b 29
+
+rem Use the WDK SignTool in WinPE so Windows sees the same catalog format and
+rem certificate chain as the normal Windows driver-signing workflow.
+"%MEDIA%signing\signtool.exe" sign /v /fd SHA256 /f "%MEDIA%signing\OEM_Test_Cert_2017.pfx" /p "" /ac "%MEDIA%signing\OEM_Intermediate_Cert_2017.cer" "%MEDIA%package\AppleAgxGpu.cat" >>"%LOG%" 2>&1
+set "RESULT=!ERRORLEVEL!"
+if not "!RESULT!"=="0" exit /b !RESULT!
 exit /b 0

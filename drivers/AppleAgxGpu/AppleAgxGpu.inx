@@ -82,7 +82,11 @@ Provider=%ProviderString%
 ; 0.8.3.0: the signed SYS/catalog package is a new binary identity; keep the
 ; version monotonic so Windows does not retain the older 0.8.2.0 DriverStore
 ; package when the demand-start node is published.
-DriverVer=08/03/2026,0.8.4.0
+; 0.8.4.0: firmware buffers now use the same 16-KiB contiguous-chunk
+; allocation contract as Asahi's GPU shared-memory path.
+; 0.8.5.0: the catalog is generated and signed by the WDK tools inside the
+; throwaway WinPE build VM, matching Windows' native catalog-signing path.
+DriverVer=08/03/2026,0.8.5.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 

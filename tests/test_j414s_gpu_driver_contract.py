@@ -8,6 +8,18 @@ MTP_INF = REPO / "drivers" / "AppleMtpHid" / "AppleMtpHid.inx"
 GPU_DRIVER = REPO / "drivers" / "AppleAgxGpu" / "src" / "driver"
 GPU_BUILD = REPO / "drivers" / "AppleAgxGpu" / "build-macos.sh"
 GPU_PROJECT = REPO / "drivers" / "AppleAgxGpu" / "AppleAgxGpu.vcxproj"
+GPU_CATALOG_CMD = (
+    REPO / "integration" / "hardware" / "m2-pro" / "agx-gpu" /
+    "make-apple-agx-gpu-catalog.cmd"
+)
+GPU_PACKAGE_BUILD = (
+    REPO / "tools" / "internal" / "driver" /
+    "build-apple-agx-gpu-package.sh"
+)
+GPU_CATALOG_QEMU = (
+    REPO / "tools" / "internal" / "driver" /
+    "make-apple-agx-gpu-catalog-qemu.sh"
+)
 GPU_RESOURCE_CORE = (
     REPO / "drivers" / "AppleAgxGpu" / "cores" / "agx-resource-core"
 )
@@ -42,6 +54,20 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("StartType      = 3", gpu)
         self.assertNotIn("StartType      = 0", gpu)
         self.assertNotIn("StartType      = 1", gpu)
+
+    def test_gpu_catalog_uses_wdk_signtool_inside_throwaway_winpe(self):
+        catalog_cmd = GPU_CATALOG_CMD.read_text(encoding="utf-8")
+        package_build = GPU_PACKAGE_BUILD.read_text(encoding="utf-8")
+        catalog_qemu = GPU_CATALOG_QEMU.read_text(encoding="utf-8")
+
+        self.assertIn("signing\\signtool.exe", catalog_cmd)
+        self.assertIn("/fd SHA256", catalog_cmd)
+        self.assertIn("/ac", catalog_cmd)
+        self.assertIn("arm64/signtool.exe", package_build)
+        self.assertIn('"$stage/signing"', package_build)
+        self.assertIn('"$stage/signing/signtool.exe"', catalog_qemu)
+        self.assertIn("scrub_signing", catalog_qemu)
+        self.assertNotIn('"$signer" sign -pkcs12', catalog_qemu)
 
     def test_gpu_dsd_frequency_is_required_before_identity_measurement(self):
         device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")
