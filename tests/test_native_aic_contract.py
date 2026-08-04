@@ -19,7 +19,7 @@ HCR_VI = 1 << 7
 
 
 class NativeAicHcrModel:
-    """Reference policy for the synthetic bridge's last-resort compatibility path."""
+    """Reference policy for the retained synthetic bridge doorbell helper."""
 
     def __init__(self):
         self.hcr = 0
@@ -36,16 +36,12 @@ class NativeAicHcrModel:
             self.hcr |= HCR_IMO
 
     def sync(self):
+        # hv_native_aic_doorbell_sync() is intentionally a Windows-ready
+        # helper. The startup carrier has its own direct HCR.VI policy in
+        # hv_update_fiq().
+        if self.phase != "ready":
+            return
         if self.deferred:
-            self.hcr &= ~(HCR_IMO | HCR_VI)
-        elif self.phase == "carrier":
-            if self.carrier_active:
-                self.hcr &= ~HCR_VI
-            elif self.pending:
-                self.hcr |= HCR_VI
-            else:
-                self.hcr &= ~HCR_VI
-        elif self.phase != "ready":
             self.hcr &= ~(HCR_IMO | HCR_VI)
         elif self.carrier_active:
             self.hcr &= ~(HCR_IMO | HCR_VI)
@@ -109,6 +105,32 @@ class NativeAicTimerModel:
         self.fiq_enabled = True
 
 
+class NativeAicFastIpiModel:
+    """Reference ordering for the proven Fast-IPI latch and guest tag."""
+
+    def __init__(self):
+        self.latch_pending = False
+        self.guest_tag = False
+        self.deliverable = False
+
+    def fiq(self, publish_tag_after_first_exchange=False):
+        # The first exchange handles the normal guest-write-before-FIQ case.
+        guest_taken = self.guest_tag
+        self.guest_tag = False
+
+        # The physical edge must be cleared before the short FIQ return path.
+        self.latch_pending = False
+
+        # A sender racing the physical acknowledge is consumed by the second
+        # exchange; a later sender raises a fresh FIQ.
+        if publish_tag_after_first_exchange:
+            self.guest_tag = True
+        guest_taken = self.guest_tag or guest_taken
+        self.guest_tag = False
+        self.deliverable |= guest_taken
+        return guest_taken
+
+
 def classify_event(raw_event, reserved_start, reserved_end, pending_kind=None):
     """Classify one AIC EVENT read without inventing a new hardware type."""
 
@@ -137,7 +159,7 @@ class NativeAicContractTests(unittest.TestCase):
             ROOT / "drivers" / "AppleAic" / "J414S_AIC2_TARGET_CODES.md"
         ).read_text(encoding="utf-8")
 
-    def test_deferred_real_irq_dominates_every_synthetic_pending_source(self):
+    def test_doorbell_sync_deferred_real_irq_dominates_synthetic_pending(self):
         model = NativeAicHcrModel()
         model.phase = "ready"
         model.hcr = HCR_IMO | HCR_VI
@@ -146,11 +168,12 @@ class NativeAicContractTests(unittest.TestCase):
         model.sync()
         self.assertEqual(model.hcr & (HCR_IMO | HCR_VI), 0)
 
-    def test_deferred_guard_is_absolute_even_if_phase_state_is_stale(self):
+    def test_doorbell_sync_deferred_guard_beats_carrier_state(self):
         model = NativeAicHcrModel()
-        model.phase = "carrier"
+        model.phase = "ready"
         model.hcr = HCR_IMO | HCR_VI
         model.deferred = True
+        model.carrier_active = True
         model.pending = True
         model.sync()
         self.assertEqual(model.hcr & (HCR_IMO | HCR_VI), 0)
@@ -192,6 +215,43 @@ class NativeAicContractTests(unittest.TestCase):
         model.pending = False
         model.sync()
         self.assertEqual(model.hcr & (HCR_IMO | HCR_VI), 0)
+
+    def test_active_carrier_suppresses_a_ready_doorbell(self):
+        model = NativeAicHcrModel()
+        model.phase = "ready"
+        model.hcr = HCR_IMO | HCR_VI
+        model.carrier_active = True
+        model.pending = True
+        model.sync()
+        self.assertEqual(model.hcr & HCR_VI, 0)
+        self.assertEqual(model.hcr & HCR_IMO, 0)
+
+    def test_fast_ipi_short_fiq_path_clears_physical_latch(self):
+        model = NativeAicFastIpiModel()
+        model.latch_pending = True
+        self.assertFalse(model.fiq())
+        self.assertFalse(model.latch_pending)
+
+        model.latch_pending = True
+        self.assertTrue(model.fiq(publish_tag_after_first_exchange=True))
+        self.assertFalse(model.latch_pending)
+        self.assertTrue(model.deliverable)
+
+    def test_fast_ipi_ack_precedes_the_second_tag_exchange(self):
+        fiq_start = self.hv.index("void hv_exc_fiq(struct exc_info *ctx)")
+        status_start = self.hv.index(
+            "u64 ipi_status = mrs(SYS_IMP_APL_IPI_SR_EL1);", fiq_start
+        )
+        status_end = self.hv.index("    hv_maybe_switch_cpu(", status_start)
+        status_path = self.hv[status_start:status_end]
+        ack = status_path.index(
+            "msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);"
+        )
+        second_tag_exchange = status_path.index(
+            "hv_guest_ipi_take_tag();", ack
+        )
+        self.assertLess(ack, second_tag_exchange)
+        self.assertIn("sysop(\"isb\");", status_path[ack:second_tag_exchange])
 
     def test_timer_reflection_coalesces_until_guest_rearm(self):
         timer = NativeAicTimerModel(event_code=2)
@@ -285,7 +345,7 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertIn("*event = 2;", self.hv)
         self.assertIn("*event = 3;", self.hv)
 
-    def test_startup_carrier_is_retired_per_cpu_after_windows_handoff(self):
+    def test_startup_carrier_is_cleared_at_windows_handoff(self):
         pending_start = self.hv.index("static bool hv_carrier_irq_pending(void)")
         pending_end = self.hv.index("static void hv_update_fiq(", pending_start)
         pending = self.hv[pending_start:pending_end]
@@ -299,12 +359,23 @@ class NativeAicContractTests(unittest.TestCase):
         ready = self.hv[update_start:update_end]
         self.assertIn("if (!PERCPU(carrier_irq_active)", ready)
         self.assertIn("hv_native_aic_enter_cpu();", ready)
+        self.assertNotIn("hv_native_aic_mark_cpu_retired();", ready)
 
         enter_start = self.aic.index("void hv_native_aic_enter_cpu(void)")
         enter_end = self.aic.index("void hv_native_aic_timer_ready(void)", enter_start)
         enter = self.aic[enter_start:enter_end]
         self.assertIn("for (u32 lr = 0; lr < hv_vgic3_num_lrs(); ++lr)", enter)
         self.assertIn("msr(ICH_HCR_EL2, 0);", enter)
+        self.assertNotIn("hv_native_aic_mark_cpu_retired();", self.aic)
+
+    def test_handoff_does_not_guess_fast_ipi_carrier_transport(self):
+        # The J414s target sweep did not prove a private AIC2 per-CPU SW_SET
+        # map, and raw-FIQ delivery to Windows is not proven either. Carrier
+        # retirement therefore remains the existing local enter_cpu path; no
+        # synthetic Fast-IPI poke or per-CPU retirement protocol may be added.
+        self.assertNotIn("hv_native_aic_poke_carrier_cpus", self.aic)
+        self.assertNotIn("HV_NATIVE_AIC_TRACE_CARRIER_POKE", self.hv)
+        self.assertNotIn("hv_native_aic_mark_cpu_retired", self.hv_core)
 
     def test_j414s_target_probe_blocks_unproven_private_doorbells(self):
         self.assertIn(
@@ -366,19 +437,20 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertIn("HV_NATIVE_AIC_TRACE_IPI_BEGIN", self.hv)
         self.assertIn("HV_NATIVE_AIC_TRACE_IPI_COMMIT", self.hv)
 
-    def test_hcr_policy_has_one_native_owner_and_deferred_guard(self):
-        route_start = self.hv.index("static void hv_native_aic_route_hcr(")
-        route_end = self.hv.index("static void hv_native_aic_doorbell_sync(", route_start)
-        route = self.hv[route_start:route_end]
-        self.assertIn("native_irq_rearm_deferred", route)
-        self.assertIn("HCR_IMO | HCR_VI", route)
-        self.assertIn("hv_carrier_irq_pending", route)
-        self.assertIn("assert(!deferred || windows_ready);", route)
-        self.assertIn("assert(!deferred || !(routed & (HCR_IMO | HCR_VI)));", route)
-        self.assertIn("assert(!carrier_active || !(routed & HCR_VI));", route)
-        self.assertEqual(route.count("hv_write_hcr("), 1)
-        self.assertIn("if (routed != hcr)", route)
-        self.assertLess(route.index("if (deferred)"), route.index("else if (!windows_ready)"))
+    def test_hcr_policy_keeps_deferred_guard_local_and_tail_routes_directly(self):
+        sync_start = self.hv.index("static void hv_native_aic_doorbell_sync(void)\n{")
+        sync_end = self.hv.index("\n}\n", sync_start) + 2
+        sync = self.hv[sync_start:sync_end]
+        self.assertIn("native_irq_rearm_deferred[smp_id()]", sync)
+        self.assertIn("HCR_IMO | HCR_VI", sync)
+        self.assertIn("carrier_active", sync)
+        self.assertIn("pending", sync)
+        self.assertLess(sync.index("if (native_irq_rearm_deferred"),
+                        sync.index("if (carrier_active)"))
+        self.assertLess(sync.index("if (carrier_active)"),
+                        sync.index("if (pending)"))
+        self.assertNotIn("hv_native_aic_route_hcr", self.hv)
+        self.assertNotIn("carrier_retired", self.hv)
 
         update_start = self.hv.index("static void hv_update_fiq(")
         update_end = self.hv.index(
@@ -386,13 +458,17 @@ class NativeAicContractTests(unittest.TestCase):
             update_start,
         )
         update = self.hv[update_start:update_end]
-        # The pre-tail timer work may call the sync helper, but the final
-        # native routing decision must not contain a second HCR write site.
+        # The proven build keeps the timer/doorbell helper and the final
+        # context-specific maintenance route separate. The latter must retain
+        # direct writers for native-pending and startup-carrier state; a
+        # centralized replacement is not validated on J414s.
         tail_start = self.hv.index("sysop(\"isb\");", update_start)
         tail = self.hv[tail_start:update_end]
         native_tail = tail[: tail.index("#elif !defined(ENABLE_VGIC_MODULE)")]
-        self.assertIn("hv_native_aic_doorbell_sync();", native_tail)
-        self.assertNotIn("hv_write_hcr", native_tail)
+        self.assertIn("hv_write_hcr", native_tail)
+        self.assertIn("native_pending", native_tail)
+        self.assertIn("carrier_pending", native_tail)
+        self.assertNotIn("hv_native_aic_route_hcr", native_tail)
 
     def test_deferred_is_cleared_only_by_a_real_event_accept(self):
         event_start = self.hv.index("bool hv_native_aic_event_read(")
