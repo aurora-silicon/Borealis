@@ -188,6 +188,20 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("NTASI_AGX_RESOURCE_ERR_OVERLAP", resource)
         self.assertIn("NTASI_AGX_T6020_RECV_NOT_EMPTY_AIC_LINE 1146u",
                       resource_header)
+        self.assertIn("AgxkmdValidateMappedResource", device)
+        self.assertGreaterEqual(
+            device.count("AgxkmdValidateMappedResource("), 9,
+        )
+        self.assertIn("MmGetPhysicalAddress", device)
+        self.assertIn("first.QuadPart", device)
+        self.assertIn("last.QuadPart", device)
+        self.assertLess(
+            device.index('status = AgxkmdValidateMappedResource(\n'
+                          '        "ASC"'),
+            device.index("AgxkmdTelemetryStage(devCtx, "
+                          "APPLE_AGX_GPU_STAGE_APERTURES_MAPPED,\n"
+                          "                         STATUS_SUCCESS)"),
+        )
 
     def test_kernel_uat_mapping_contract_matches_current_asahi(self):
         header = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")

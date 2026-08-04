@@ -109,6 +109,59 @@ AgxkmdMapResource(const struct ntasi_agx_resource_range *Range,
 }
 
 /*
+ * Asahi's devm_platform_ioremap_resource() path keeps the platform resource
+ * and the returned I/O mapping tied together. Windows exposes the same split
+ * as ResourcesTranslated plus MmMapIoSpaceEx, but a non-NULL mapping alone is
+ * not proof that the mapping still resolves to the requested physical window
+ * on this stage-2 guest. In particular, a wrong host/guest MMIO alias can look
+ * valid until the first register access, at which point the Apple fabric may
+ * report an abort for an unrelated peripheral.
+ *
+ * Verify both ends before the device is powered or any register is touched.
+ * All T6020 resources are page-aligned and resource validation has already
+ * proved the range does not wrap, so the two physical samples are sufficient
+ * to catch a rebased, truncated, or aliased mapping without reading from the
+ * hardware aperture itself.
+ */
+static NTSTATUS
+AgxkmdValidateMappedResource(
+    PCSTR Name,
+    PVOID Base,
+    SIZE_T Length,
+    const struct ntasi_agx_resource_range *Range)
+{
+    PHYSICAL_ADDRESS first;
+    PHYSICAL_ADDRESS last;
+    uint64_t expectedEnd;
+
+    if (Base == NULL || Range == NULL || Length == 0 ||
+        Range->length == 0 || Range->start > UINT64_MAX - (Range->length - 1u) ||
+        (uint64_t)Length != Range->length) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    expectedEnd = Range->start + Range->length - 1u;
+    first = MmGetPhysicalAddress(Base);
+    last = MmGetPhysicalAddress((PUCHAR)Base + Length - 1u);
+    if (first.QuadPart < 0 || last.QuadPart < 0 ||
+        (uint64_t)first.QuadPart != Range->start ||
+        (uint64_t)last.QuadPart != expectedEnd) {
+        DbgPrintEx(
+            DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+            "AppleAgxGpu: %s mapping provenance mismatch: requested "
+            "0x%llx/+0x%llx, observed 0x%llx..0x%llx; refusing GPU start\n",
+            Name,
+            (unsigned long long)Range->start,
+            (unsigned long long)Range->length,
+            (unsigned long long)first.QuadPart,
+            (unsigned long long)last.QuadPart);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+/*
  * Refuse to map any DRAM-backed GPU carveout that Windows' memory manager
  * still owns.
  *
@@ -976,6 +1029,44 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
         AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_APERTURES_MAPPED,
                              STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    status = AgxkmdValidateMappedResource(
+        "ASC", devCtx->AscCpuBase, devCtx->AscCpuLength,
+        &ranges[NTASI_AGX_RESOURCE_ASC]);
+    if (NT_SUCCESS(status))
+        status = AgxkmdValidateMappedResource(
+            "SGX", devCtx->SgxBase, devCtx->SgxLength,
+            &ranges[NTASI_AGX_RESOURCE_SGX]);
+    if (NT_SUCCESS(status))
+        status = AgxkmdValidateMappedResource(
+            "uat-ttbs", devCtx->UatTtbatBase, devCtx->UatTtbatLength,
+            &ranges[NTASI_AGX_RESOURCE_TTBS]);
+    if (NT_SUCCESS(status))
+        status = AgxkmdValidateMappedResource(
+            "uat-pagetables", devCtx->KernelTtbr1Va,
+            devCtx->KernelTtbr1Length,
+            &ranges[NTASI_AGX_RESOURCE_PAGETABLES]);
+    if (NT_SUCCESS(status))
+        status = AgxkmdValidateMappedResource(
+            "uat-handoff", devCtx->UatHandoffBase, devCtx->UatHandoffLength,
+            &ranges[NTASI_AGX_RESOURCE_HANDOFF]);
+    if (NT_SUCCESS(status))
+        status = AgxkmdValidateMappedResource(
+            "hw-data-a", devCtx->HwDataABase, devCtx->HwDataALength,
+            &ranges[NTASI_AGX_RESOURCE_HWDATA_A]);
+    if (NT_SUCCESS(status))
+        status = AgxkmdValidateMappedResource(
+            "hw-data-b", devCtx->HwDataBBase, devCtx->HwDataBLength,
+            &ranges[NTASI_AGX_RESOURCE_HWDATA_B]);
+    if (NT_SUCCESS(status))
+        status = AgxkmdValidateMappedResource(
+            "globals", devCtx->HwGlobalsBase, devCtx->HwGlobalsLength,
+            &ranges[NTASI_AGX_RESOURCE_GLOBALS]);
+    if (!NT_SUCCESS(status)) {
+        AgxkmdUnmapHardwareResources(devCtx);
+        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_APERTURES_MAPPED,
+                             status);
+        return status;
     }
     AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_APERTURES_MAPPED,
                          STATUS_SUCCESS);

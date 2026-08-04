@@ -86,7 +86,10 @@ Provider=%ProviderString%
 ; allocation contract as Asahi's GPU shared-memory path.
 ; 0.8.5.0: the catalog is generated and signed by the WDK tools inside the
 ; throwaway WinPE build VM, matching Windows' native catalog-signing path.
-DriverVer=08/03/2026,0.8.5.0
+; 0.8.6.0: validate the physical provenance of every MmMapIoSpaceEx result
+; before power-up. A non-NULL mapping with a host/guest MMIO alias must fail
+; closed instead of reaching the first ASC register read and aborting the CPU.
+DriverVer=08/03/2026,0.8.6.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
