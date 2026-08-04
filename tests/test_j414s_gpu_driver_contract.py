@@ -132,6 +132,8 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("NTASI_AGX_EP_DOORBELL", firmware)
         self.assertNotIn("placeholder peer_min", firmware)
         self.assertIn("MmAllocatePagesForMdlEx", rtkit)
+        self.assertIn("skip.QuadPart = NTASI_AGX_UAT_PAGE_SIZE", rtkit)
+        self.assertIn("MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS", rtkit)
         self.assertIn("MmNonCached", rtkit)
         self.assertIn("AgxkmdUatKernelMapPages", rtkit)
         self.assertIn("AgxkmdUatKernelInitialize", uat)

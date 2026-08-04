@@ -137,21 +137,25 @@ AgxkmdKernelPagesAllocate(SIZE_T Size, BOOLEAN Cached,
 
     low.QuadPart = 0;
     high.QuadPart = 0x0000ffffffffffffull;
-    skip.QuadPart = 0;
+    /* Asahi's shmem allocator gives the GPU one physically contiguous
+     * 16-KiB page at a time, not one physically contiguous span for an
+     * entire channel. Ask Windows for the same contract explicitly: with
+     * REQUIRE_CONTIGUOUS_CHUNKS, SkipBytes is the chunk size and each
+     * returned 16-KiB UAT page is aligned and physically contiguous. */
+    skip.QuadPart = NTASI_AGX_UAT_PAGE_SIZE;
     cacheType = Cached ? MmCached : MmNonCached;
     windowsPagesPerUatPage = NTASI_AGX_UAT_PAGE_SIZE / PAGE_SIZE;
     for (uint32_t attempt = 0;
          attempt < AGXKMD_KERNEL_ALLOCATION_RETRIES; attempt++) {
         BOOLEAN allValid = TRUE;
 
-        /* Asahi's shmem-backed objects do not require the whole mapping to be
-         * physically contiguous. The AGX UAT contract only requires each
-         * 16-KiB UAT page to consist of four aligned, contiguous Windows
-         * pages; the validation below enforces exactly that contract. Asking
-         * Windows to prefer one contiguous span for a large channel mapping
-         * can fail even when enough suitable UAT pages exist. */
+        /* The allocation flag above is the OS-level guarantee. Keep the
+         * explicit PFN validation below as a defense-in-depth check before
+         * any page is published to the AGX UAT. */
         Allocation->Mdl = MmAllocatePagesForMdlEx(
-            low, high, skip, Size, cacheType, MM_ALLOCATE_FULLY_REQUIRED);
+            low, high, skip, Size, cacheType,
+            MM_ALLOCATE_FULLY_REQUIRED |
+                MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS);
         if (Allocation->Mdl == NULL)
             continue;
         if (MmGetMdlByteCount(Allocation->Mdl) < Size) {
