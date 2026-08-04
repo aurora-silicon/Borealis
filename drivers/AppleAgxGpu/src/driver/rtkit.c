@@ -13,18 +13,53 @@
 #define AGXKMD_KERNEL_ALLOCATION_RETRIES 16u
 #define AGXKMD_RTKIT_POLL_LIMIT 200000u          /* 200 ms at 1 us/service */
 
+/*
+ * Keep every ASC access inside the resource that was validated during
+ * PrepareHardware. A stale callback or a malformed register offset must
+ * become a transport failure/empty read, never an access through a pointer
+ * that happens to be adjacent to the mapped aperture. This is intentionally
+ * local to the Windows binding; Asahi's asc-core receives already-bounded
+ * platform resources from Linux's devm_ioremap_resource path.
+ */
+static PUCHAR
+AgxkmdMappedAddress(PUCHAR Base, SIZE_T Length, SIZE_T Offset, SIZE_T Width)
+{
+    if (Base == NULL || Width == 0 || Offset > Length ||
+        Width > Length - Offset)
+        return NULL;
+    return Base + Offset;
+}
+
 static uint32_t
 AgxkmdAscCpuRead32(void *Opaque, uint32_t Offset)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
-    return READ_REGISTER_ULONG((volatile ULONG *)(dev->AscCpuBase + Offset));
+    volatile ULONG *reg;
+
+    if (dev == NULL)
+        return 0;
+    reg = (volatile ULONG *)AgxkmdMappedAddress(
+        dev->AscCpuBase, dev->AscCpuLength, (SIZE_T)Offset,
+        sizeof(ULONG));
+    if (reg == NULL)
+        return 0;
+    return READ_REGISTER_ULONG(reg);
 }
 
 static void
 AgxkmdAscCpuWrite32(void *Opaque, uint32_t Offset, uint32_t Value)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
-    WRITE_REGISTER_ULONG((volatile ULONG *)(dev->AscCpuBase + Offset), Value);
+    volatile ULONG *reg;
+
+    if (dev == NULL)
+        return;
+    reg = (volatile ULONG *)AgxkmdMappedAddress(
+        dev->AscCpuBase, dev->AscCpuLength, (SIZE_T)Offset,
+        sizeof(ULONG));
+    if (reg == NULL)
+        return;
+    WRITE_REGISTER_ULONG(reg, Value);
 }
 
 /*
@@ -50,25 +85,40 @@ AgxkmdAscCpuWrite32(void *Opaque, uint32_t Offset, uint32_t Value)
 static BOOLEAN
 AgxkmdAscReplayActive(PAGXKMD_DEVICE_CONTEXT Dev)
 {
-    return Dev->MailboxReplayActive && Dev->AscHw != NULL;
+    return Dev != NULL && Dev->MailboxReplayActive && Dev->AscHw != NULL;
 }
 
 static uint32_t
 AgxkmdAscMailboxRead32(void *Opaque, uint32_t Offset)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
+    volatile ULONG *reg;
 
+    if (dev == NULL)
+        return 0;
+    reg = (volatile ULONG *)AgxkmdMappedAddress(
+        dev->AscMailboxBase, dev->AscMailboxLength, (SIZE_T)Offset,
+        sizeof(ULONG));
+    if (reg == NULL)
+        return 0;
     if (AgxkmdAscReplayActive(dev) && Offset == dev->AscHw->i2a_control)
         return dev->MailboxReplayConsumed ? NTASI_ASC_MBOX_CONTROL_EMPTY : 0u;
-    return READ_REGISTER_ULONG(
-        (volatile ULONG *)(dev->AscMailboxBase + Offset));
+    return READ_REGISTER_ULONG(reg);
 }
 
 static uint64_t
 AgxkmdAscMailboxRead64(void *Opaque, uint32_t Offset)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
+    volatile ULONG64 *reg;
 
+    if (dev == NULL)
+        return 0;
+    reg = (volatile ULONG64 *)AgxkmdMappedAddress(
+        dev->AscMailboxBase, dev->AscMailboxLength, (SIZE_T)Offset,
+        sizeof(ULONG64));
+    if (reg == NULL)
+        return 0;
     if (AgxkmdAscReplayActive(dev) && !dev->MailboxReplayConsumed) {
         if (Offset == dev->AscHw->i2a_recv0)
             return dev->MailboxReplayMessage.payload;
@@ -80,16 +130,23 @@ AgxkmdAscMailboxRead64(void *Opaque, uint32_t Offset)
             return (uint64_t)dev->MailboxReplayMessage.endpoint;
         }
     }
-    return READ_REGISTER_ULONG64(
-        (volatile ULONG64 *)(dev->AscMailboxBase + Offset));
+    return READ_REGISTER_ULONG64(reg);
 }
 
 static void
 AgxkmdAscMailboxWrite64(void *Opaque, uint32_t Offset, uint64_t Value)
 {
     PAGXKMD_DEVICE_CONTEXT dev = (PAGXKMD_DEVICE_CONTEXT)Opaque;
-    WRITE_REGISTER_ULONG64(
-        (volatile ULONG64 *)(dev->AscMailboxBase + Offset), Value);
+    volatile ULONG64 *reg;
+
+    if (dev == NULL)
+        return;
+    reg = (volatile ULONG64 *)AgxkmdMappedAddress(
+        dev->AscMailboxBase, dev->AscMailboxLength, (SIZE_T)Offset,
+        sizeof(ULONG64));
+    if (reg == NULL)
+        return;
+    WRITE_REGISTER_ULONG64(reg, Value);
 }
 
 static void
@@ -366,7 +423,10 @@ AgxkmdRtkitValidateResources(PAGXKMD_DEVICE_CONTEXT Dev)
         return STATUS_INVALID_PARAMETER;
     if (!Dev->HardwarePresent || Dev->AscCpuBase == NULL ||
         Dev->AscMailboxBase == NULL || Dev->AscHw == NULL ||
-        Dev->AscCpuLength < NTASI_ASC_CPU_CONTROL + sizeof(uint32_t))
+        Dev->AscCpuLength < NTASI_ASC_CPU_CONTROL + sizeof(uint32_t) ||
+        Dev->AscCpuLength <
+            (SIZE_T)NTASI_AGX_T6020_MAILBOX_OFFSET +
+                (SIZE_T)NTASI_AGX_T6020_MAILBOX_SIZE)
         return STATUS_DEVICE_NOT_READY;
     mailboxLast = Dev->AscHw->i2a_recv1;
     if (Dev->AscHw->a2i_send1 > mailboxLast)

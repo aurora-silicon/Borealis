@@ -169,10 +169,14 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("NTASI_AGX_UAT_TTBR1", uat)
         self.assertIn(".os = 1,       /* host-owned", uat)
         self.assertIn("AgxkmdParamsMeasureIdentity", params)
+        self.assertIn("AgxkmdSgxRegister", params)
+        self.assertNotIn("Dev->SgxBase + AGXKMD_SGX_", params)
         self.assertIn("AGXKMD_SGX_ID_VERSION 0xd04000u", params)
         self.assertIn("AGXKMD_SGX_CORE_MASKS_G14X 0xe01500u", params)
         self.assertIn("agxkmd_t6020_params_measured", params)
         self.assertIn("!Dev->MeasuredParamsValid", params)
+        self.assertIn("AgxkmdMappedAddress", rtkit)
+        self.assertIn("NTASI_AGX_T6020_MAILBOX_OFFSET", rtkit)
 
         resource = (GPU_RESOURCE_CORE / "agx_resource.c").read_text(
             encoding="utf-8"
@@ -193,8 +197,9 @@ class J414sGpuDriverContractTests(unittest.TestCase):
             device.count("AgxkmdValidateMappedResource("), 9,
         )
         self.assertIn("MmGetPhysicalAddress", device)
-        self.assertIn("first.QuadPart", device)
-        self.assertIn("last.QuadPart", device)
+        self.assertIn("PAGE_SIZE", device)
+        self.assertIn("offset += PAGE_SIZE", device)
+        self.assertIn("mapping provenance mismatch at +0x%llx", device)
         self.assertLess(
             device.index('status = AgxkmdValidateMappedResource(\n'
                           '        "ASC"'),
@@ -257,7 +262,7 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("HwDataBBase", header)
         self.assertIn("HwGlobalsBase", header)
         self.assertIn(
-            "ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate",
+            "ntasi_agx_initdata_g14x_v13_5_handoff_validate",
             firmware,
         )
         self.assertIn("NTASI_AGX_INITDATA_ALLOC_COUNT", firmware)
@@ -367,7 +372,7 @@ class D0EntryFailOpenContractTests(unittest.TestCase):
 
     def test_calibration_blobs_are_rejected_before_any_hardware_starts(self):
         validate = self.boot.index(
-            "ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(")
+            "ntasi_agx_initdata_g14x_v13_5_handoff_validate(")
         for later in (
             "AgxkmdRtkitPlatformStartAsc(",
             "AgxkmdUatKernelInitialize(",
@@ -389,7 +394,7 @@ class D0EntryFailOpenContractTests(unittest.TestCase):
         instantiate = function_body(
             self.firmware, "AgxkmdInitdataInstantiate(")
         self.assertIn(
-            "ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(",
+            "ntasi_agx_initdata_g14x_v13_5_handoff_validate(",
             instantiate)
 
     def test_d0entry_fail_open_still_gates_on_all_four_ownership_flags(self):

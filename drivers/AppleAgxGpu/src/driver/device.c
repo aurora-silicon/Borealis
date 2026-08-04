@@ -117,11 +117,12 @@ AgxkmdMapResource(const struct ntasi_agx_resource_range *Range,
  * valid until the first register access, at which point the Apple fabric may
  * report an abort for an unrelated peripheral.
  *
- * Verify both ends before the device is powered or any register is touched.
- * All T6020 resources are page-aligned and resource validation has already
- * proved the range does not wrap, so the two physical samples are sufficient
- * to catch a rebased, truncated, or aliased mapping without reading from the
- * hardware aperture itself.
+ * Verify every page before the device is powered or any register is touched.
+ * Checking only the first and last page would still permit a partially
+ * aliased or non-linear stage-2 mapping to hide an unrelated physical window
+ * in the middle of a resource. The check is deliberately provenance-only:
+ * MmGetPhysicalAddress asks what physical page the kernel mapping resolves to;
+ * it does not read from the device aperture.
  */
 static NTSTATUS
 AgxkmdValidateMappedResource(
@@ -130,32 +131,32 @@ AgxkmdValidateMappedResource(
     SIZE_T Length,
     const struct ntasi_agx_resource_range *Range)
 {
-    PHYSICAL_ADDRESS first;
-    PHYSICAL_ADDRESS last;
-    uint64_t expectedEnd;
+    PHYSICAL_ADDRESS observed;
+    uint64_t expected;
+    SIZE_T offset;
 
     if (Base == NULL || Range == NULL || Length == 0 ||
         Range->length == 0 || Range->start > UINT64_MAX - (Range->length - 1u) ||
-        (uint64_t)Length != Range->length) {
+        (uint64_t)Length != Range->length || Length < PAGE_SIZE ||
+        (Length & (PAGE_SIZE - 1u)) != 0) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
-    expectedEnd = Range->start + Range->length - 1u;
-    first = MmGetPhysicalAddress(Base);
-    last = MmGetPhysicalAddress((PUCHAR)Base + Length - 1u);
-    if (first.QuadPart < 0 || last.QuadPart < 0 ||
-        (uint64_t)first.QuadPart != Range->start ||
-        (uint64_t)last.QuadPart != expectedEnd) {
-        DbgPrintEx(
-            DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-            "AppleAgxGpu: %s mapping provenance mismatch: requested "
-            "0x%llx/+0x%llx, observed 0x%llx..0x%llx; refusing GPU start\n",
-            Name,
-            (unsigned long long)Range->start,
-            (unsigned long long)Range->length,
-            (unsigned long long)first.QuadPart,
-            (unsigned long long)last.QuadPart);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (offset = 0; offset <= Length - PAGE_SIZE; offset += PAGE_SIZE) {
+        expected = Range->start + (uint64_t)offset;
+        observed = MmGetPhysicalAddress((PUCHAR)Base + offset);
+        if (observed.QuadPart < 0 ||
+            (uint64_t)observed.QuadPart != expected) {
+            DbgPrintEx(
+                DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                "AppleAgxGpu: %s mapping provenance mismatch at +0x%llx: "
+                "requested 0x%llx, observed 0x%llx; refusing GPU start\n",
+                Name,
+                (unsigned long long)offset,
+                (unsigned long long)expected,
+                (unsigned long long)observed.QuadPart);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
     }
 
     return STATUS_SUCCESS;

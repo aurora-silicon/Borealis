@@ -89,7 +89,9 @@ Provider=%ProviderString%
 ; 0.8.6.0: validate the physical provenance of every MmMapIoSpaceEx result
 ; before power-up. A non-NULL mapping with a host/guest MMIO alias must fail
 ; closed instead of reaching the first ASC register read and aborting the CPU.
-DriverVer=08/03/2026,0.8.6.0
+; 0.8.7.0: validate every mapped page and bound every ASC/mailbox/SGX access
+; to its resource length, so a partial alias or stale offset also fails closed.
+DriverVer=08/03/2026,0.8.7.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 

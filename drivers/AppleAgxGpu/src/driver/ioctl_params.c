@@ -15,6 +15,16 @@
 #define AGXKMD_SGX_CORE_MASKS_G14X 0xe01500u
 #define AGXKMD_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
 
+static volatile ULONG *
+AgxkmdSgxRegister(PAGXKMD_DEVICE_CONTEXT Dev, SIZE_T Offset)
+{
+    if (Dev == NULL || Dev->SgxBase == NULL ||
+        Dev->SgxLength < sizeof(ULONG) ||
+        Offset > Dev->SgxLength - sizeof(ULONG))
+        return NULL;
+    return (volatile ULONG *)(Dev->SgxBase + Offset);
+}
+
 static NTSTATUS
 AgxkmdParamsRefresh(PAGXKMD_DEVICE_CONTEXT Dev)
 {
@@ -38,6 +48,7 @@ NTSTATUS
 AgxkmdParamsMeasureIdentity(PAGXKMD_DEVICE_CONTEXT Dev)
 {
     struct agxkmd_t6020_identity identity;
+    volatile ULONG *reg;
     int rc;
 
     if (Dev == NULL || !Dev->HardwarePresent || Dev->SgxBase == NULL ||
@@ -46,16 +57,27 @@ AgxkmdParamsMeasureIdentity(PAGXKMD_DEVICE_CONTEXT Dev)
         return STATUS_DEVICE_NOT_READY;
     Dev->GpuIdentityValid = FALSE;
     Dev->MeasuredParamsValid = FALSE;
-    Dev->GpuIdRegisters.id_version = READ_REGISTER_ULONG(
-        (volatile ULONG *)(Dev->SgxBase + AGXKMD_SGX_ID_VERSION));
-    Dev->GpuIdRegisters.id_counts_1 = READ_REGISTER_ULONG(
-        (volatile ULONG *)(Dev->SgxBase + AGXKMD_SGX_ID_COUNTS_1));
-    Dev->GpuIdRegisters.id_counts_2 = READ_REGISTER_ULONG(
-        (volatile ULONG *)(Dev->SgxBase + AGXKMD_SGX_ID_COUNTS_2));
+    reg = AgxkmdSgxRegister(Dev, AGXKMD_SGX_ID_VERSION);
+    if (reg == NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Dev->GpuIdRegisters.id_version = READ_REGISTER_ULONG(reg);
+    reg = AgxkmdSgxRegister(Dev, AGXKMD_SGX_ID_COUNTS_1);
+    if (reg == NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Dev->GpuIdRegisters.id_counts_1 = READ_REGISTER_ULONG(reg);
+    reg = AgxkmdSgxRegister(Dev, AGXKMD_SGX_ID_COUNTS_2);
+    if (reg == NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Dev->GpuIdRegisters.id_counts_2 = READ_REGISTER_ULONG(reg);
     for (uint32_t i = 0; i < 3u; i++) {
-        Dev->GpuIdRegisters.core_masks_g14x[i] = READ_REGISTER_ULONG(
-            (volatile ULONG *)(Dev->SgxBase +
-                AGXKMD_SGX_CORE_MASKS_G14X + i * sizeof(uint32_t)));
+        reg = AgxkmdSgxRegister(
+            Dev, AGXKMD_SGX_CORE_MASKS_G14X + i * sizeof(uint32_t));
+        if (reg == NULL) {
+            RtlZeroMemory(&Dev->GpuIdRegisters,
+                          sizeof(Dev->GpuIdRegisters));
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        Dev->GpuIdRegisters.core_masks_g14x[i] = READ_REGISTER_ULONG(reg);
     }
     rc = agxkmd_t6020_identity_decode(&Dev->GpuIdRegisters, &identity);
     if (rc != AGXKMD_T6020_ID_OK) {
