@@ -464,13 +464,16 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
     }
 
     runtime->boot_step = NTASI_RTKIT_BOOT_STEP_CPU_START;
-    if (runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_WAKE) {
+    if (runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_WAKE ||
+        runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED) {
         /*
          * apple_rtkit_wake() NEVER TOUCHES CPU_CONTROL (rtkit.c:920-942), and
          * neither does the caller that selects it (apple.c:1119-1121).  The
-         * register is still SAMPLED so the record says what the live core was
-         * doing; cpu_control_written stays 0, which is what distinguishes
-         * "we did not write it" from "we wrote 0".
+         * already-released GPU path has the same ownership rule: its caller
+         * started ASC before constructing RTKit.  The register is still
+         * SAMPLED so the record says what the live core was doing;
+         * cpu_control_written stays 0, which distinguishes "we did not write
+         * it" from "we wrote 0".
          */
         runtime->cpu_control_before_start =
             runtime->asc->ops.cpu_read32(runtime->asc->opaque,
@@ -564,21 +567,24 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
             }
         }
     }
-    if (runtime->boot_mode != NTASI_RTKIT_BOOT_MODE_COLD) {
+    if (runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_M1N1 ||
+        runtime->boot_mode == NTASI_RTKIT_BOOT_MODE_WAKE) {
         /*
-         * SEND NOTHING ON THE COLD PATH.  In RTKit the COPROCESSOR opens the
-         * conversation: Linux's cold path (apple.c:1103-1118) releases the
-         * core and then calls apple_rtkit_boot(), which transmits nothing at
-         * all until after the endpoint map and the IOP power ACK have arrived
-         * (rtkit.c:817-838).  Only apple_rtkit_wake() sends
-         * SET_IOP_PWR_STATE(INIT), and only to a core that is already running.
+         * SEND INIT ONLY ON THE M1N1 AND WAKE SHAPES.  In RTKit the COLD and
+         * already-released GPU paths let the COPROCESSOR open the conversation:
+         * Linux's cold path (apple.c:1103-1118) releases the core and then
+         * calls apple_rtkit_boot(), which transmits nothing until after the
+         * endpoint map and IOP power ACK (rtkit.c:817-838).  The GPU path has
+         * already released ASC before reaching this function, so it follows
+         * the same handshake and must not send INIT before HELLO.  Only
+         * apple_rtkit_wake() sends SET_IOP_PWR_STATE(INIT), and only to a core
+         * that is already running.
          *
          * m1n1 sends it on both paths (src/rtkit.c:501-509) and boots this
-         * silicon, so this is not the difference between working and not --
-         * but a message the AP puts in the A2I FIFO before HELLO is out of
-         * protocol on the COLD path in the only reference that distinguishes
-         * the two, and a bring-up that cannot even say which shape it took is
-         * one variable too many.
+         * silicon, so the historical blend remains available as mode 0.  The
+         * explicit modes keep a message the AP puts in the A2I FIFO before
+         * HELLO out of protocol on the Linux-shaped paths, and make the GPU's
+         * ownership boundary observable in the boot record.
          */
         runtime->boot_step = NTASI_RTKIT_BOOT_STEP_SEND_INIT;
         status = send_message(runtime, NTASI_RTKIT_EP_MGMT,

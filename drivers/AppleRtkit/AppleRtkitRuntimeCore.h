@@ -75,7 +75,7 @@ enum ntasi_rtkit_boot_step {
 /*
  * WHICH OF THE REFERENCES' BRING-UP SHAPES ntasi_rtkit_runtime_boot() PERFORMS.
  *
- * The three differ in exactly two decisions -- whether CPU_CONTROL.RUN is
+ * The four differ in exactly two decisions -- whether CPU_CONTROL.RUN is
  * written, and whether SET_IOP_PWR_STATE(INIT) is transmitted before the
  * coprocessor has said anything -- and they are NOT interchangeable:
  *
@@ -96,11 +96,19 @@ enum ntasi_rtkit_boot_step {
  *         TOUCHED -- the coprocessor is already executing -- and
  *         SET_IOP_PWR_STATE(INIT) is what wakes it.  Writing the run bit here
  *         is at best redundant and at worst perturbs a live core.
+ *
+ *   ALREADY_RELEASED  Apple GPU's path.  Asahi starts the ASC CPU before it
+ *         constructs the GPU RTKit manager (drivers/gpu/drm/asahi/driver.rs:
+ *         167-173), then follows apple_rtkit_boot(): no second CPU_CONTROL
+ *         write and no IOP INIT before the firmware's HELLO.  The Windows GPU
+ *         driver has the same ownership boundary, so this mode makes that
+ *         sequence explicit instead of reusing m1n1's blended shape.
  */
 enum ntasi_rtkit_boot_mode {
     NTASI_RTKIT_BOOT_MODE_M1N1 = 0,
     NTASI_RTKIT_BOOT_MODE_COLD = 1,
     NTASI_RTKIT_BOOT_MODE_WAKE = 2,
+    NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED = 3,
 };
 
 enum ntasi_rtkit_runtime_result {
@@ -262,8 +270,10 @@ struct ntasi_rtkit_runtime {
      * SET_IOP_PWR_STATE(INIT) is speaking before the coprocessor has said
      * HELLO, which Linux never does on that path; a caller on the WAKE path
      * that writes CPU_CONTROL is touching the run bit of a live core, which
-     * Linux never does either.  Both were previously unrepresentable: one
-     * function did both things on every path.
+     * Linux never does either.  The GPU's already-released path must avoid
+     * both operations: ASC was released by its caller, and the firmware must
+     * open the conversation with HELLO.  Those distinctions were previously
+     * unrepresentable: one function did both things on every path.
      */
     uint32_t boot_mode;
     /*

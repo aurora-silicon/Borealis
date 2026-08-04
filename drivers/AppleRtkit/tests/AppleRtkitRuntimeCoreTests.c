@@ -653,7 +653,7 @@ static void test_the_first_management_message_is_byte_exact(void)
 }
 
 /*
- * THE THREE BRING-UP SHAPES, AND THAT THEY ARE ACTUALLY DIFFERENT.
+ * THE FOUR BRING-UP SHAPES, AND THAT THEY ARE ACTUALLY DIFFERENT.
  *
  * Linux apple_nvme_reset_work() picks one of two shapes on the run bit
  * (drivers/nvme/host/apple.c:1100-1121):
@@ -736,8 +736,32 @@ static void test_the_boot_mode_selects_the_reference_shape(void)
           "the wake path does not drain: a live core's queued HELLO is the "
           "handshake, not leftovers");
 
-    /* Mode 0 stays the historical blend, so callers that never set it are
-     * unaffected -- AppleAgxGpu is one. */
+    /* ALREADY_RELEASED: AppleAgxGpu has already released ASC before it creates
+     * the RTKit transport, so the runtime must only observe the live core and
+     * wait for the firmware to open with HELLO. */
+    memset(&fake, 0, sizeof(fake));
+    fake.cpu_control = NTASI_ASC_CPU_CONTROL_START; /* already executing */
+    prepare_successful_boot(&fake);
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0,
+          "already-released ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) ==
+              0, "already-released runtime init");
+    runtime.boot_mode = NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED;
+    check(ntasi_rtkit_runtime_boot(&runtime) == 0,
+          "already-released boot succeeds");
+    check(fake.cpu_writes == 0,
+          "the already-released path never writes CPU_CONTROL");
+    check(runtime.cpu_control_written == 0 &&
+              runtime.cpu_control_before_start == NTASI_ASC_CPU_CONTROL_START &&
+              runtime.cpu_control_readback == NTASI_ASC_CPU_CONTROL_START,
+          "the already-released record proves the live CPU was only sampled");
+    check(fake.outgoing_count == 8 &&
+              ntasi_rtkit_mgmt_type(fake.outgoing[0].payload) ==
+                  NTASI_RTKIT_MGMT_HELLO_ACK,
+          "the already-released path sends no IOP INIT before HELLO");
+
+    /* Mode 0 stays the historical blend, so callers that never set it remain
+     * unaffected. */
     memset(&fake, 0, sizeof(fake));
     prepare_successful_boot(&fake);
     check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0, "blend ASC init");

@@ -510,6 +510,15 @@ AgxkmdRtkitPlatformInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
         AGXKMD_RTKIT_POLL_LIMIT);
     if (rc != NTASI_AGX_RTKIT_TRANSPORT_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* ASC was released by AgxkmdRtkitPlatformStartAsc() before this
+     * transport was created. Asahi's GPU path has the same ownership boundary:
+     * it starts ASC before constructing the GPU RTKit manager
+     * (drivers/gpu/drm/asahi/driver.rs:167-173), then apple_rtkit_boot() waits
+     * for HELLO/endpoint map without touching CPU_CONTROL or sending IOP INIT.
+     * Do not let the shared runtime's historical m1n1 blend release this live
+     * core a second time. */
+    Dev->RtkitTransport.rtkit.boot_mode =
+        NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED;
     Dev->RtkitInitialized = TRUE;
     return STATUS_SUCCESS;
 }
