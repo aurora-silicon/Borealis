@@ -444,6 +444,39 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertIn("HV_NATIVE_AIC_TRACE_STACK", repair)
         self.assertIn("HV_NATIVE_AIC_TRACE_X18", repair)
 
+    def test_native_irq_fallback_releases_the_source_without_ack_or_vgic_injection(self):
+        irq_start = self.hv.index("void hv_exc_irq(struct exc_info *ctx)")
+        native_start = self.hv.index("if (hv_native_aic_active())", irq_start)
+        fallback_start = self.hv.index("u32 reason = aic_ack();", native_start)
+        native = self.hv[native_start:fallback_start]
+        self.assertIn("hv_native_aic_enter_cpu();", native)
+        self.assertIn("native_irq_rearm_deferred[smp_id()] = true;", native)
+        self.assertIn("return;", native)
+        self.assertNotIn("aic_ack();", native)
+        self.assertNotIn("hv_vgic3_inject_irq(", native)
+
+    def test_wfi_and_x18_containment_is_preserved_for_native_aic(self):
+        wfi_start = self.hv_core.index("static void hv_configure_guest_wfi_mode(void)")
+        wfi_end = self.hv_core.index("int hv_init(void)", wfi_start)
+        wfi = self.hv_core[wfi_start:wfi_end]
+        self.assertIn("const u64 mode = 2;", wfi)
+        self.assertIn("CYC_OVRD_WFI_MODE(mode)", wfi)
+
+        cyc_start = self.hv.index("case SYSREG_ISS(SYS_IMP_APL_CYC_OVRD):")
+        cyc_end = self.hv.index(
+            "SYSREG_PASS(SYS_IMP_APL_IPI_CR_EL1)", cyc_start
+        )
+        cyc = self.hv[cyc_start:cyc_end]
+        self.assertIn("CYC_OVRD_DISABLE_WFI_RET | CYC_OVRD_FIQ_MODE_MASK", cyc)
+        self.assertIn("value |= CYC_OVRD_WFI_MODE(2);", cyc)
+
+        repair_start = self.hv.index("static void hv_carrier_repair_x18(")
+        repair_end = self.hv.index("enum hv_carrier_queue", repair_start)
+        repair = self.hv[repair_start:repair_end]
+        self.assertIn("mrs(TPIDR_EL1) & ~0xfffULL", repair)
+        self.assertIn("hv_translate(panic_stack - 8, false, true, NULL)", repair)
+        self.assertIn("if (ctx->regs[18] == 0)", repair)
+
     def test_trace_context_keeps_the_x18_and_exception_registers_together(self):
         context_start = self.aic.index("void hv_native_aic_trace_context(")
         context_end = self.aic.index("void hv_native_aic_trace_dump(", context_start)
