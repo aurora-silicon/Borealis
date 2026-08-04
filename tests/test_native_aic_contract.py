@@ -133,6 +133,9 @@ class NativeAicContractTests(unittest.TestCase):
         cls.aic = (M1N1 / "src" / "hv_aic.c").read_text(encoding="utf-8")
         cls.hv_core = (M1N1 / "src" / "hv.c").read_text(encoding="utf-8")
         cls.wdt = (M1N1 / "src" / "hv_wdt.c").read_text(encoding="utf-8")
+        cls.target_codes = (
+            ROOT / "drivers" / "AppleAic" / "J414S_AIC2_TARGET_CODES.md"
+        ).read_text(encoding="utf-8")
 
     def test_deferred_real_irq_dominates_every_synthetic_pending_source(self):
         model = NativeAicHcrModel()
@@ -256,6 +259,63 @@ class NativeAicContractTests(unittest.TestCase):
         mu = self.hv[mu_start:mu_end]
         self.assertIn("aic_set_sw(HV_TIMER_P_SWIRQ(smp_id()), true)", mu)
         self.assertIn("aic_set_sw(HV_TIMER_V_SWIRQ(smp_id()), true)", mu)
+
+    def test_raw_fiq_safety_gate_keeps_fmo_and_the_event_bridge(self):
+        native_start = self.hv_core.index(
+            "#elif defined(ENABLE_NATIVE_AIC_PASSTHROUGH)"
+        )
+        native_end = self.hv_core.index("#else", native_start)
+        native_hcr = self.hv_core[native_start:native_end]
+        self.assertIn("HCR_FMO", native_hcr)
+        self.assertNotIn("HCR_IMO", native_hcr)
+
+        enter_start = self.aic.index("void hv_native_aic_enter_cpu(void)")
+        enter_end = self.aic.index("void hv_native_aic_timer_ready(void)", enter_start)
+        enter = self.aic[enter_start:enter_end]
+        self.assertIn("| HCR_FMO", enter)
+        self.assertIn("msr(ICH_HCR_EL2, 0);", enter)
+
+        # Windows still cannot receive Apple's raw FIQ vector. The EVENT page
+        # hook and synthetic source tokens are therefore a required safety
+        # boundary until a raw-FIQ EL1 path is independently proven.
+        self.assertIn(
+            "hv_map_hook((aic->base + aic->regs.event)",
+            self.aic,
+        )
+        self.assertIn("*event = 2;", self.hv)
+        self.assertIn("*event = 3;", self.hv)
+
+    def test_startup_carrier_is_retired_per_cpu_after_windows_handoff(self):
+        pending_start = self.hv.index("static bool hv_carrier_irq_pending(void)")
+        pending_end = self.hv.index("static void hv_update_fiq(", pending_start)
+        pending = self.hv[pending_start:pending_end]
+        self.assertIn("hv_native_aic_windows_ready()", pending)
+        self.assertIn("return false;", pending)
+
+        update_start = self.hv.index("static void hv_update_fiq(")
+        update_end = self.hv.index(
+            "    } else if (hv_native_aic_windows_active())", update_start
+        )
+        ready = self.hv[update_start:update_end]
+        self.assertIn("if (!PERCPU(carrier_irq_active)", ready)
+        self.assertIn("hv_native_aic_enter_cpu();", ready)
+
+        enter_start = self.aic.index("void hv_native_aic_enter_cpu(void)")
+        enter_end = self.aic.index("void hv_native_aic_timer_ready(void)", enter_start)
+        enter = self.aic[enter_start:enter_end]
+        self.assertIn("for (u32 lr = 0; lr < hv_vgic3_num_lrs(); ++lr)", enter)
+        self.assertIn("msr(ICH_HCR_EL2, 0);", enter)
+
+    def test_j414s_target_probe_blocks_unproven_private_doorbells(self):
+        self.assertIn(
+            "does not provide a usable per-CPU target-code map",
+            self.target_codes,
+        )
+        self.assertIn("Do not set `has_explicit_target`", self.target_codes)
+        self.assertIn(
+            "do not migrate Windows Fast IPI/timer paths",
+            self.target_codes,
+        )
 
     def test_timer_rearm_clears_state_before_reenabling_each_source(self):
         start = self.hv.index("static void hv_timer_reflect_guest_rearm(")
