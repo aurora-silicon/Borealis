@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Hardware-free invariants for the native-AIC routing boundary.
 
-The model is intentionally small: it covers only the HCR doorbell policy and
-the raw EVENT classification.  The production implementation remains in
-m1n1; these tests make the safety invariants executable before a new image is
-put on the internal-storage boot profile.
+The models cover the HCR doorbell policy, the Windows-ready timer state
+machine, and raw EVENT classification.  The production implementation remains
+in m1n1; these tests make the safety invariants executable before a new image
+is put on the internal-storage boot profile.
 """
 
 import unittest
@@ -53,6 +53,60 @@ class NativeAicHcrModel:
             self.hcr |= HCR_IMO | HCR_VI
         else:
             self.hcr &= ~(HCR_IMO | HCR_VI)
+
+
+class NativeAicTimerModel:
+    """Reference state for one CPU-local physical timer source.
+
+    Windows-ready delivery has two distinct edges: the first asserted timer
+    condition creates one synthetic EVENT, and a guest timer write completes
+    that reflected generation.  Reading EVENT only consumes the wakeup; it
+    must not re-enable the physical source while the old deadline is still
+    asserted.
+    """
+
+    def __init__(self, event_code):
+        self.event_code = event_code
+        self.fiq_count = 0
+        self.reflection_pending = False
+        self.event_unread = False
+        self.fiq_enabled = True
+
+    def observe(self, asserted):
+        """Observe timer status and return whether a new EVENT was posted."""
+
+        if asserted:
+            self.fiq_enabled = False
+            if self.reflection_pending:
+                return False
+            self.fiq_count += 1
+            self.reflection_pending = True
+            self.event_unread = True
+            return True
+
+        if self.reflection_pending:
+            # A still-pending generation keeps the physical FIQ suppressed.
+            self.fiq_enabled = False
+            return False
+
+        self.fiq_enabled = True
+        self.event_unread = False
+        return False
+
+    def read_event(self):
+        """Consume the synthetic wakeup without completing the timer edge."""
+
+        if not self.event_unread:
+            return None
+        self.event_unread = False
+        return self.event_code
+
+    def guest_timer_write(self):
+        """Model the trapped timer write/SMC completion edge."""
+
+        self.reflection_pending = False
+        self.event_unread = False
+        self.fiq_enabled = True
 
 
 def classify_event(raw_event, reserved_start, reserved_end, pending_kind=None):
@@ -135,6 +189,85 @@ class NativeAicContractTests(unittest.TestCase):
         model.pending = False
         model.sync()
         self.assertEqual(model.hcr & (HCR_IMO | HCR_VI), 0)
+
+    def test_timer_reflection_coalesces_until_guest_rearm(self):
+        timer = NativeAicTimerModel(event_code=2)
+
+        self.assertTrue(timer.observe(asserted=True))
+        self.assertEqual(timer.fiq_count, 1)
+        self.assertTrue(timer.event_unread)
+        self.assertFalse(timer.fiq_enabled)
+
+        # Repeated status observations do not create a second level event.
+        self.assertFalse(timer.observe(asserted=True))
+        self.assertEqual(timer.fiq_count, 1)
+
+        # EVENT consumption clears only the HCR wake condition.  The physical
+        # timer remains masked until Windows programs its next deadline.
+        self.assertEqual(timer.read_event(), 2)
+        self.assertFalse(timer.event_unread)
+        self.assertTrue(timer.reflection_pending)
+        self.assertFalse(timer.observe(asserted=False))
+        self.assertFalse(timer.fiq_enabled)
+
+        timer.guest_timer_write()
+        self.assertFalse(timer.reflection_pending)
+        self.assertTrue(timer.fiq_enabled)
+        self.assertTrue(timer.observe(asserted=True))
+        self.assertEqual(timer.fiq_count, 2)
+
+    def test_physical_and_virtual_timer_generations_are_independent(self):
+        physical = NativeAicTimerModel(event_code=2)
+        virtual = NativeAicTimerModel(event_code=3)
+
+        self.assertTrue(physical.observe(asserted=True))
+        self.assertTrue(virtual.observe(asserted=True))
+        self.assertEqual(physical.read_event(), 2)
+        self.assertEqual(virtual.read_event(), 3)
+        self.assertTrue(physical.reflection_pending)
+        self.assertTrue(virtual.reflection_pending)
+
+        physical.guest_timer_write()
+        self.assertFalse(physical.reflection_pending)
+        self.assertTrue(virtual.reflection_pending)
+
+    def test_windows_ready_timer_bridge_uses_synthetic_events_not_aic2_targeting(self):
+        ready_start = self.hv.index(
+            "if (hv_native_aic_windows_active() && hv_native_aic_windows_ready())"
+        )
+        ready_end = self.hv.index(
+            "} else if (hv_native_aic_windows_active())", ready_start
+        )
+        ready = self.hv[ready_start:ready_end]
+        self.assertNotIn("aic_set_sw(", ready)
+        self.assertNotIn("aic_set_affinity(", ready)
+        self.assertIn("PERCPU(timer_p_event_unread) = true;", ready)
+        self.assertIn("PERCPU(timer_v_event_unread) = true;", ready)
+        self.assertIn("hv_native_aic_doorbell_sync();", ready)
+        self.assertIn("*event = 3;", self.hv)
+        self.assertIn("*event = 2;", self.hv)
+
+        init_start = self.hv.index("void hv_timer_reflect_init(void)")
+        init_end = self.hv.index("void hv_timer_native_enable(void)", init_start)
+        self.assertNotIn("aic_set_affinity(", self.hv[init_start:init_end])
+
+        mu_start = self.hv.index("} else if (hv_native_aic_mu_timer_active())")
+        mu_end = self.hv.index("\n    }\n#else", mu_start)
+        mu = self.hv[mu_start:mu_end]
+        self.assertIn("aic_set_sw(HV_TIMER_P_SWIRQ(smp_id()), true)", mu)
+        self.assertIn("aic_set_sw(HV_TIMER_V_SWIRQ(smp_id()), true)", mu)
+
+    def test_timer_rearm_clears_state_before_reenabling_each_source(self):
+        start = self.hv.index("static void hv_timer_reflect_guest_rearm(")
+        end = self.hv.index("\n}\n#endif", start)
+        rearm = self.hv[start:end]
+        for source in ("p", "v"):
+            self.assertIn(
+                f"PERCPU(timer_{source}_reflection_pending) = false;", rearm
+            )
+            self.assertIn(f"PERCPU(timer_{source}_event_unread) = false;", rearm)
+        self.assertIn("VM_TMR_FIQ_ENA_ENA_P", rearm)
+        self.assertIn("VM_TMR_FIQ_ENA_ENA_V", rearm)
 
     def test_real_event_is_passed_through_and_reserved_event_is_consumed(self):
         reserved_start = 1000
