@@ -857,6 +857,9 @@ TestAlignmentPredicate(void)
 #define GOOD_VID_DID 0x443414e4u
 #define MEM_ON APPLE_BCM_WIFI_PCI_COMMAND_MEMORY_SPACE
 #define LINK_UP APPLE_BCM_WIFI_PCIE_LINK_ACTIVE
+/* Link Capabilities with DLL Link Active Reporting Capable set -- the only
+ * configuration in which Link Status bit 13 is defined at all. */
+#define LINK_CAPS_DLLLA APPLE_BCM_WIFI_PCIE_LINK_ACTIVE_REPORTING
 
 /*
  * THE ABORT, RE-ENACTED FROM CONFIG SPACE.
@@ -876,7 +879,7 @@ TestLivenessDetectsAFunctionThatLeftTheBus(void)
      * is parsed out of the all-ones value. */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(0xffffffffu, 0xffffffffu,
                                              0xffffffffu, BAR2_BASE,
-                                             0xffffu, 1) ==
+                                             0xffffu, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_FUNCTION_GONE,
           "all-ones config is a function that is gone, not a device with "
           "every capability bit set");
@@ -886,7 +889,7 @@ TestLivenessDetectsAFunctionThatLeftTheBus(void)
 
     /* A vendor ID of 0 is equally not a device. */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(0x00000000u, MEM_ON, BAR2_BASE,
-                                             BAR2_BASE, LINK_UP, 1) ==
+                                             BAR2_BASE, LINK_UP, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_FUNCTION_GONE,
           "vendor 0 is not a device either");
 }
@@ -896,21 +899,21 @@ TestLivenessDetectsTheResetFamily(void)
 {
     /* Link down: the data link layer is not active. */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(GOOD_VID_DID, MEM_ON, BAR2_BASE,
-                                             BAR2_BASE, 0x0011u, 1) ==
+                                             BAR2_BASE, 0x0011u, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_LINK_DOWN,
           "DLL Link Active clear is a down link");
 
     /* A function-level reset clears Memory Space Enable... */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(GOOD_VID_DID, 0x0006u & ~MEM_ON,
                                              BAR2_BASE, BAR2_BASE,
-                                             LINK_UP, 1) ==
+                                             LINK_UP, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_MEMORY_DISABLED,
           "memory decode off means every BAR access is an abort");
 
     /* ...and reverts the BARs, which is the case that would otherwise slip
      * through with memory decode still on. */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(GOOD_VID_DID, MEM_ON, 0u,
-                                             BAR2_BASE, LINK_UP, 1) ==
+                                             BAR2_BASE, LINK_UP, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_BAR_LOST,
           "a BAR that no longer holds the assigned base is a reset function");
 
@@ -928,7 +931,7 @@ TestLivenessAcceptsAHealthyFunction(void)
 {
     CHECK(AppleBcmWifiClassifyDeviceLiveness(GOOD_VID_DID, MEM_ON | 0x4u,
                                              BAR2_BASE, BAR2_BASE,
-                                             LINK_UP | 0x1042u, 1) ==
+                                             LINK_UP | 0x1042u, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_OK,
           "present, decoding, BAR intact, link up");
     CHECK(AppleBcmWifiLivenessPermitsBarAccess(
@@ -938,19 +941,43 @@ TestLivenessAcceptsAHealthyFunction(void)
     /* The low four bits of a BAR are type/prefetch flags, not address. */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(GOOD_VID_DID, MEM_ON,
                                              BAR2_BASE | 0xcu, BAR2_BASE,
-                                             LINK_UP, 1) ==
+                                             LINK_UP, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_OK,
           "BAR type bits must not be mistaken for a moved base");
 
     /* A missing PCI Express capability must not be read as a down link. */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(GOOD_VID_DID, MEM_ON, BAR2_BASE,
-                                             BAR2_BASE, 0u, 0) ==
+                                             BAR2_BASE, 0u, 0, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_OK,
           "an unreadable link status takes no part in the verdict");
 
+    /*
+     * THE 2026-08-03 MEASUREMENT, EXACTLY AS READ FROM THE LIVE RECORD.
+     * 0.29.0.0's completion poll -- the first ever to run this ladder with
+     * the function healthy -- read Link Status 0x1012 (bit 13 CLEAR) on the
+     * same iteration whose config cycles answered vendor/device 0x443414e4,
+     * command/status 0x00100406, BAR2 0xc1000004. A config cycle that
+     * completes has traversed the link, so bit 13 here is unimplemented, not
+     * a down link -- and the old classifier's LINK_DOWN verdict blinded all
+     * 100 iterations of a poll whose firmware image was verified resident.
+     * Without DLLLA Reporting Capable, the bit must take no part.
+     */
+    CHECK(AppleBcmWifiClassifyDeviceLiveness(0x443414e4u, 0x00100406u,
+                                             0xc1000004u, 0xc1000000u,
+                                             0x1012u, 1, 0u) ==
+              (uint32_t)APPLE_BCM_WIFI_LIVENESS_OK,
+          "DLLLA clear WITHOUT reporting capability must not read as a down "
+          "link while config space answers");
+    CHECK(AppleBcmWifiClassifyDeviceLiveness(0x443414e4u, 0x00100406u,
+                                             0xc1000004u, 0xc1000000u,
+                                             0x1012u, 1, LINK_CAPS_DLLLA) ==
+              (uint32_t)APPLE_BCM_WIFI_LIVENESS_LINK_DOWN,
+          "the SAME words WITH reporting capability are a genuinely down "
+          "link");
+
     /* An expected base of zero means the caller does not know it yet. */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(GOOD_VID_DID, MEM_ON, 0u, 0u,
-                                             LINK_UP, 1) ==
+                                             LINK_UP, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_OK,
           "no expected BAR base means the BAR is not part of the verdict");
 }
@@ -965,7 +992,7 @@ TestLatchedErrorsAreReportedButNotBlocking(void)
 {
     uint32_t verdict = AppleBcmWifiClassifyDeviceLiveness(
         GOOD_VID_DID, MEM_ON | (0x2000u << 16), BAR2_BASE, BAR2_BASE, LINK_UP,
-        1);
+        1, LINK_CAPS_DLLLA);
 
     CHECK(verdict == (uint32_t)APPLE_BCM_WIFI_LIVENESS_ERROR_LATCHED,
           "Received Master Abort is surfaced");
@@ -995,7 +1022,7 @@ static void
 TestLivenessRecognisesTheMeasuredTargetAbort(void)
 {
     uint32_t verdict = AppleBcmWifiClassifyDeviceLiveness(
-        0x443414e4u, 0x08100406u, 0xc1000004u, 0xc1000000u, LINK_UP, 1);
+        0x443414e4u, 0x08100406u, 0xc1000004u, 0xc1000000u, LINK_UP, 1, LINK_CAPS_DLLLA);
 
     CHECK(verdict == (uint32_t)APPLE_BCM_WIFI_LIVENESS_TCM_UNBACKED,
           "the measured config words must classify as TCM_UNBACKED");
@@ -1008,7 +1035,7 @@ TestLivenessRecognisesTheMeasuredTargetAbort(void)
      * against an assigned base of 0xc1000000 is the SAME base. */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(0x443414e4u, 0x00100406u,
                                              0xc1000004u, 0xc1000000u,
-                                             LINK_UP, 1) ==
+                                             LINK_UP, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_OK,
           "the same words WITHOUT the target-abort bit are a healthy device");
 
@@ -1016,7 +1043,7 @@ TestLivenessRecognisesTheMeasuredTargetAbort(void)
      * "device alive, TCM unbacked" collapses back into "some error once". */
     CHECK(AppleBcmWifiClassifyDeviceLiveness(
               0x443414e4u, 0x0406u | ((0x0800u | 0x2000u) << 16), 0xc1000000u,
-              0xc1000000u, LINK_UP, 1) ==
+              0xc1000000u, LINK_UP, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_TCM_UNBACKED,
           "target abort wins over master abort");
 }
@@ -1025,15 +1052,15 @@ static void
 TestLivenessSeverityOrdering(void)
 {
     CHECK(AppleBcmWifiClassifyDeviceLiveness(
-              0xffffffffu, 0u, 0u, BAR2_BASE, 0u, 1) ==
+              0xffffffffu, 0u, 0u, BAR2_BASE, 0u, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_FUNCTION_GONE,
           "gone beats memory-disabled, BAR-lost and link-down");
     CHECK(AppleBcmWifiClassifyDeviceLiveness(GOOD_VID_DID, 0u, 0u, BAR2_BASE,
-                                             0u, 1) ==
+                                             0u, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_LINK_DOWN,
           "link-down beats memory-disabled and BAR-lost");
     CHECK(AppleBcmWifiClassifyDeviceLiveness(GOOD_VID_DID, 0u, 0u, BAR2_BASE,
-                                             LINK_UP, 1) ==
+                                             LINK_UP, 1, LINK_CAPS_DLLLA) ==
               (uint32_t)APPLE_BCM_WIFI_LIVENESS_MEMORY_DISABLED,
           "memory-disabled beats BAR-lost");
 }

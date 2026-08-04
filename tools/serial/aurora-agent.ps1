@@ -24,7 +24,7 @@ $PORT_NAME = 'COM1'
 $BAUD     = 115200
 $CHUNK    = 400          # base64 chars per line; keep well under ring capacity
 $PACE_MS  = 12           # inter-line delay when transmitting
-$AGENT_VERSION = 'aurora-2026.08.02.2'
+$AGENT_VERSION = 'aurora-2026.08.03.2'
 $REPLAY_LIMIT = 128      # bounded completed-request cache for safe host retries
 $RUN_TIMEOUT_MS = 75000  # below the host's ordinary request deadline
 $PS_TIMEOUT_MS  = 45000
@@ -226,6 +226,31 @@ Send-Reply 0 "AGENT READY version=$AGENT_VERSION host=$env:COMPUTERNAME user=$en
 # ReadExisting() takes whatever has arrived and never times out, so nothing is
 # ever consumed-and-lost. Lines are split here, and a partial tail simply waits
 # in $rxbuf for the rest to turn up.
+#
+# THIS LOOP IS NOT THE IDLE-CPU PROBLEM.  MEASURED 2026-08-03; DO NOT REDO IT.
+# The agent burns ~150% of a core while completely idle, and it is tempting to
+# blame the poll below.  It was tried:
+#
+#   ReadExisting() + Start-Sleep, ~32 reads/s : 169.17 CPU-s per 120.03 wall-s (141%)
+#   blocking $port.Read($buf,0,$n), ~2 reads/s: 185.36 CPU-s per 120.15 wall-s (154%)
+#
+# SIXTEEN TIMES fewer read syscalls did not lower the cost -- it rose slightly
+# and reproducibly.  So the cost is not proportional to how often this loop
+# reads, and no read strategy here can remove it.  Two further measurements say
+# where it actually goes:
+#   * of 45.78 CPU-s the idle agent spends per 30 s, 36.05 s is KERNEL time and
+#     only 9.73 s is user time -- it is not PowerShell executing;
+#   * an identical Start-Sleep loop with no serial port open costs 3.7%.
+# It is the cost of having this virtual UART open at all.  AppleSerial arms a
+# 20 ms periodic RX poll timer for the lifetime of D0 (AppleSerialEvtRxPollTimer)
+# because \_SB.COM0's GSIV 1198 is "NOT PROVEN DELIVERABLE", and on a vUART
+# every register that timer touches traps to m1n1's hypervisor.
+#
+# The real fix is making the RX interrupt deliverable so that fallback can stop,
+# which is a driver change and needs a boot.  Do NOT just raise
+# RxPollIntervalMs: draining less often than ~20 ms lets the RX FIFO overrun at
+# 115200 baud, and this wire drops bytes silently on overrun -- that trades a
+# hot core for corrupted frames, which is the worse bug.
 $rxbuf = ''
 
 while ($true) {

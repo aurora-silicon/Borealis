@@ -935,7 +935,7 @@ TestCommandReplyMustMatchThePendingOpcode(void)
 /*
  * The poll interval is the knob that decides how long an unsolicited event can
  * sit unread in the controller's completion ring, so 0 has to survive the
- * clamp -- it is "disable the timer", not "unset".
+ * clamp -- it is "disable", not "unset".
  */
 static void
 TestPollIntervalClampKeepsDisableDistinctFromUnset(void)
@@ -946,8 +946,15 @@ TestPollIntervalClampKeepsDisableDistinctFromUnset(void)
     assert(AppleBcmBtClampPollIntervalMs(50u, 0) ==
            APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS);
 
-    /* Present and zero: DISABLED, and it must stay disabled. This is the A/B
-     * control for the 0.16.0.0 guest-latency regression. */
+    /*
+     * Present and zero: passed through, so the CALLER can tell "disable" from
+     * "unset". Since 0.19.0.0 only the idle knob's caller still honours the 0
+     * ("never demote"); the active knob's caller refuses it and runs at the
+     * default, because on 2026-08-03 a stale HciPollIntervalMs=0 override --
+     * combined with the 0.18.0.0 write contract and a platform where MSI has
+     * never delivered -- left BthMini's HCI_Reset reply with no drain source
+     * and failed the radio post-start (Event 17).
+     */
     assert(AppleBcmBtClampPollIntervalMs(0u, 1) == 0u);
 
     /*

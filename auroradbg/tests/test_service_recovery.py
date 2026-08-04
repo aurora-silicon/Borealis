@@ -6,8 +6,23 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from auroradbg.errors import BusyError, DaemonReloadRequired
+from auroradbg.config import Config
+from auroradbg.errors import BusyError, DaemonReloadRequired, ReloadRefused
+from auroradbg.mu import MuBuilder
+from auroradbg.reload_guard import ImportFailure, ImportSweep, ReloadGuard
 from auroradbg.service import AuroraService, _last_hex_field, _last_register_value
+
+
+def guard_returning(sweep: ImportSweep) -> ReloadGuard:
+    return ReloadGuard(sweep=lambda *_: sweep)
+
+
+BROKEN_CANDIDATE = ImportSweep(failure=ImportFailure(
+    module="auroradbg.daemon",
+    file="/src/auroradbg/service.py",
+    line=936,
+    reason="TypeError: int expected at most 2 arguments, got 3",
+))
 
 
 class ServiceRecoveryTests(unittest.TestCase):
@@ -117,13 +132,19 @@ class ServiceRecoveryTests(unittest.TestCase):
                 "m1n1_artifacts": "/sealed/m1n1", "mu_artifacts": None,
             })
 
-    def test_stale_idle_daemon_requests_a_safe_reload(self):
+    @staticmethod
+    def reload_service(boot_status, guard=None):
         service = AuroraService.__new__(AuroraService)
         service.source_revision = "loaded"
         service.shutdown_requested = False
         service.boot = Mock()
-        service.boot.status.return_value = {"state": "idle"}
+        service.boot.status.return_value = boot_status
         service.events = Mock()
+        service.reload_guard = guard or guard_returning(ImportSweep(imported=("a",)))
+        return service
+
+    def test_stale_idle_daemon_requests_a_safe_reload(self):
+        service = self.reload_service({"state": "idle"})
 
         with patch(
             "auroradbg.service.package_source_revision", return_value="current"
@@ -134,12 +155,7 @@ class ServiceRecoveryTests(unittest.TestCase):
         service.events.publish.assert_called_once()
 
     def test_stale_daemon_never_reloads_under_a_live_guest(self):
-        service = AuroraService.__new__(AuroraService)
-        service.source_revision = "loaded"
-        service.shutdown_requested = False
-        service.boot = Mock()
-        service.boot.status.return_value = {"state": "running", "pid": 42}
-        service.events = Mock()
+        service = self.reload_service({"state": "running", "pid": 42})
 
         with patch(
             "auroradbg.service.package_source_revision", return_value="current"
@@ -150,15 +166,10 @@ class ServiceRecoveryTests(unittest.TestCase):
         service.events.publish.assert_not_called()
 
     def test_stale_daemon_recovers_clean_system_off_then_reloads(self):
-        service = AuroraService.__new__(AuroraService)
-        service.source_revision = "loaded"
-        service.shutdown_requested = False
-        service.boot = Mock()
-        service.boot.status.return_value = {
+        service = self.reload_service({
             "state": "paused", "pid": 42, "outcome": "reset-hold",
             "detail": {"requested": "SYSTEM_OFF"},
-        }
-        service.events = Mock()
+        })
         service._recover_paused_guest_for_boot = Mock()
 
         with patch(
@@ -174,15 +185,10 @@ class ServiceRecoveryTests(unittest.TestCase):
         )
 
     def test_stale_daemon_never_treats_system_reset_as_clean_reload_boundary(self):
-        service = AuroraService.__new__(AuroraService)
-        service.source_revision = "loaded"
-        service.shutdown_requested = False
-        service.boot = Mock()
-        service.boot.status.return_value = {
+        service = self.reload_service({
             "state": "paused", "pid": 42, "outcome": "reset-hold",
             "detail": {"requested": "SYSTEM_RESET"},
-        }
-        service.events = Mock()
+        })
         service._recover_paused_guest_for_boot = Mock()
 
         with patch(
@@ -191,6 +197,104 @@ class ServiceRecoveryTests(unittest.TestCase):
             service._require_current_source("boot.run")
 
         service._recover_paused_guest_for_boot.assert_not_called()
+
+    def test_a_candidate_that_cannot_import_never_retires_the_daemon(self):
+        """The outage case: a broken shared file must fail the call, not the
+        daemon.  Retiring here drops the only owner of the target's proxy and
+        vUART, and with a paused guest there is then nothing left to resume
+        it."""
+        service = self.reload_service(
+            {"state": "idle"}, guard_returning(BROKEN_CANDIDATE)
+        )
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ), self.assertRaisesRegex(ReloadRefused, r"service\.py:936"):
+            service._require_current_source("boot.run")
+
+        self.assertFalse(service.shutdown_requested)
+        self.assertEqual(
+            [call.args[0] for call in service.events.publish.call_args_list],
+            ["service.reload.refused"],
+        )
+
+    def test_a_refused_reload_never_disturbs_a_paused_guest(self):
+        """Refusal is decided before the guest is even consulted: no reload can
+        happen with broken source, so tearing a guest down for one is pure
+        loss."""
+        service = self.reload_service(
+            {
+                "state": "paused", "pid": 42, "outcome": "reset-hold",
+                "detail": {"requested": "SYSTEM_OFF"},
+            },
+            guard_returning(BROKEN_CANDIDATE),
+        )
+        service._recover_paused_guest_for_boot = Mock()
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ), self.assertRaises(ReloadRefused):
+            service._require_current_source("boot.run")
+
+        service._recover_paused_guest_for_boot.assert_not_called()
+        service.boot.status.assert_not_called()
+        self.assertFalse(service.shutdown_requested)
+
+    def test_an_unchanged_source_is_never_probed(self):
+        probes = []
+
+        def sweep(*args):
+            probes.append(args)
+            return ImportSweep(imported=("a",))
+
+        service = self.reload_service({"state": "idle"}, ReloadGuard(sweep=sweep))
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="loaded"
+        ):
+            service._require_current_source("boot.run")
+
+        self.assertEqual(probes, [])
+
+    def status_service(self, guard):
+        service = AuroraService.__new__(AuroraService)
+        service.started_at = 0.0
+        service.source_revision = "loaded"
+        service.config = Mock()
+        service.hv = Mock()
+        service.hv.status.return_value = {"state": "unmanaged"}
+        service.serial = Mock()
+        service.serial.status.return_value = {}
+        service.boot = Mock()
+        service.boot.status.return_value = {"state": "idle"}
+        service.events = Mock()
+        service.m1n1 = Mock()
+        service.vdm = Mock()
+        service.reload_guard = guard
+        return service
+
+    def test_status_distinguishes_stale_because_refused_from_unchanged(self):
+        guard = guard_returning(BROKEN_CANDIDATE)
+        guard.verify("current")
+        service = self.status_service(guard)
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="current"
+        ):
+            refused = service.status()["service"]
+
+        self.assertTrue(refused["reload_pending"])
+        self.assertEqual(refused["reload_refused"]["file"], "/src/auroradbg/service.py")
+        self.assertEqual(refused["reload_refused"]["line"], 936)
+        self.assertIn("TypeError", refused["reload_refused"]["reason"])
+
+        with patch(
+            "auroradbg.service.package_source_revision", return_value="loaded"
+        ):
+            unchanged = service.status()["service"]
+
+        self.assertFalse(unchanged["reload_pending"])
+        self.assertIsNone(unchanged["reload_refused"])
 
     def test_service_stop_refuses_to_orphan_a_live_hypervisor(self):
         service = AuroraService.__new__(AuroraService)
@@ -490,12 +594,54 @@ class ServiceRecoveryTests(unittest.TestCase):
             "ans-gpu-wireless", usb3_right=False, usb3_left=True
         )
 
+        # `usb4_left` is forwarded unconditionally: the dual-port profile is
+        # selected by the *value*, so a call site that omitted the parameter
+        # would silently drop the feature rather than fail.  Validation must
+        # see the same three port decisions the launcher environment will.
         service.boot.validate.assert_called_once_with(
             "ans-gpu-wireless",
             m1n1_artifacts=Path("/tmp/m1n1"),
             mu_artifacts=Path("/tmp/mu"),
             usb3_right=False,
             usb3_left=True,
+            usb4_left=False,
+        )
+
+    def test_the_default_boot_path_resolves_a_profile(self):
+        """Regression: `_safe_profile` forwards `usb4_left` to a real
+        `MuBuilder`, so a signature that does not accept it makes every
+        `boot.validate/prepare/start/run` and `mu.build` without an explicit
+        `--profile` raise TypeError -- at RPC time, not at import time."""
+        service = AuroraService.__new__(AuroraService)
+        service.mu = MuBuilder(Config.defaults())
+
+        self.assertEqual(service._safe_profile({}), "ans-gpu-wireless")
+        self.assertEqual(
+            service._safe_profile({"usb4_left": True}), "ans-gpu-wireless"
+        )
+        self.assertEqual(
+            service._safe_profile({"usb3_left": True}),
+            "ans-gpu-wireless-usb3-dual",
+        )
+
+    def test_prepare_forwards_the_left_usb4_profile_to_validation(self):
+        service = AuroraService.__new__(AuroraService)
+        service.mu = Mock()
+        service.mu.ensure.return_value = {
+            "reused": True, "artifact": {"path": "/tmp/mu"},
+        }
+        service.m1n1_builder = Mock()
+        service.m1n1_builder.ensure.return_value = {
+            "reused": True, "artifact": {"path": "/tmp/m1n1"},
+        }
+        service.boot = Mock()
+        service.boot.validate.return_value = {"valid": True}
+        service.events = Mock()
+
+        service._prepare_boot("ans-gpu-wireless", usb4_left=True)
+
+        self.assertIs(
+            service.boot.validate.call_args.kwargs["usb4_left"], True
         )
 
 

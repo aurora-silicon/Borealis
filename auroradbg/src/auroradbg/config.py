@@ -68,6 +68,13 @@ class Config:
     proxy_poll_seconds: float = 1.0
     serial_poll_seconds: float = 1.0
     target: str = "j414s"
+    # SSH is preferred for windows run/ps/push/pull when the guest is up. It
+    # is deliberately a separate setting from `target`: `target` names the
+    # hardware profile, this names an ssh_config Host. Setting it empty, or
+    # ssh_enabled = false, pins every operation back onto the serial agent.
+    ssh_host: str = "j414s"
+    ssh_enabled: bool = True
+    ssh_connect_timeout: int = 5
 
     def refresh_unresolved_serial_pair(self) -> bool:
         """Adopt a newly enumerated CDC pair after daemon startup.
@@ -128,6 +135,10 @@ class Config:
                 else _discover_usb4_bootkc()
             ),
             target=os.environ.get("AURORADBG_TARGET", "j414s"),
+            ssh_host=os.environ.get(
+                "AURORADBG_SSH_HOST", os.environ.get("AURORADBG_TARGET", "j414s")
+            ),
+            ssh_enabled=os.environ.get("AURORADBG_SSH", "1") not in ("0", "false", "no"),
         )
 
     @classmethod

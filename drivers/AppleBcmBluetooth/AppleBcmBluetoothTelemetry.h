@@ -643,7 +643,12 @@ enum APPLE_BCM_BT_TELEMETRY_FRAME_KIND {
  * spread out as the controller produced them".
  */
 typedef struct _APPLE_BCM_BT_TELEMETRY_EVENT_TRACE {
-    uint8_t EventCode;       /* HCI event code; for ACL, the first data byte */
+    /* HCI event code; for ACL, the first data byte. For a MALFORMED entry
+     * (Kind 3) this is the completion's raw Flags byte since 0.20.0.0 --
+     * bit 0 = payload-mapped, bit 1 = payload-in-footer -- because "which
+     * shape did the unplaceable completion claim" was exactly the question
+     * the 2026-08-03 record could not answer. */
+    uint8_t EventCode;
     uint8_t Source;          /* APPLE_BCM_BT_TELEMETRY_DRAIN_SOURCE */
     uint8_t Kind;            /* APPLE_BCM_BT_TELEMETRY_FRAME_KIND */
     uint8_t Flags;           /* APPLE_BCM_BT_TRACE_FLAG_* */
@@ -1130,9 +1135,14 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
      * everything a HID peripheral needs (L2CAP signalling, SDP, the HID
      * channels), rides on ACL, which was garbage.
      *
-     * AclFromMappedPoolCount rising is the direct proof the corrected path is
-     * running. If it stays 0 while InboundAclDelivered rises, the fix is not
-     * in effect on this build.
+     * AclFromMappedPoolCount rising is the direct proof the mapped-pool read
+     * path is running. Since 0.20.0.0 a ZERO here while InboundAclDelivered
+     * rises is ALSO a valid state: the controller
+     * delivers small inbound ACL frames in the COMPLETION FOOTER with the
+     * PAYLOAD_MAPPED flag clear (hci_bcm4377.c:670-683, measured on this
+     * machine 2026-08-03 -- eight footer-delivered frames destroyed as
+     * malformed by a flags-blind drain), and AclPayloadSource says which
+     * source the last delivered frame used.
      *
      * MalformedCompletionCount was structurally unrecordable before 0.16.0.0:
      * a completion that matched neither accepted shape fell out of an if/else

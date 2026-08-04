@@ -27,6 +27,18 @@
 #define APPLE_BCM_WIFI_POOL_TAG 'fWmB' /* "BmWf" */
 
 /*
+ * Poll-fallback intervals, value-for-value the measured Bluetooth pair
+ * (APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS / _IDLE_): 32 ms while MSI is
+ * unproven, 512 ms as the missed-interrupt safety net once it proves itself.
+ * Floor and cap bound what the registry can ask for; an EXPLICIT 0 is
+ * refused at the read site, not here -- see AppleBcmWifiCreatePollTimer.
+ */
+#define APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS 32u
+#define APPLE_BCM_WIFI_POLL_IDLE_DEFAULT_MS 512u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS 8u
+#define APPLE_BCM_WIFI_POLL_INTERVAL_CAP_MS 1000u
+
+/*
  * Staging FIFO between the completion DPC and the NetAdapterCx RX queue.
  *
  * The DPC cannot write into a NET_RING directly: NetAdapterCx owns the ring's
@@ -190,6 +202,33 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN InterruptPhaseEligible;
     BOOLEAN InterruptPhaseComplete;
 
+    /*
+     * The PASSIVE-LEVEL completion-ring poll fallback, mirrored from the
+     * MEASURED AppleBcmBluetooth design (AppleBcmBtCreatePollTimer /
+     * AppleBcmBtEvtPollTimer): on this platform MSI has never delivered --
+     * Bluetooth's live record reads InterruptCount=0, DrainFromTimer=4514 --
+     * so without a timer every unsolicited completion (scan results, events,
+     * RX) sits in the ring until an IOCTL wait happens to poll it.
+     *
+     * Differences from Bluetooth, both forced by the backplane TCM backend:
+     * the callback runs at PASSIVE_LEVEL (ring-index access is a config-space
+     * window move there), and KMDF refuses periodic passive timers, so the
+     * timer is one-shot and re-arms itself; PollStopping closes the
+     * stop-vs-re-arm race that a periodic timer never has.
+     *
+     * Bluetooth's two hard-won registry lessons are carried over verbatim in
+     * AppleBcmWifiCreatePollTimer: an EXPLICIT PollIntervalMs=0 is refused
+     * (measured 2026-08-03 killing the BT radio post-start), and the idle
+     * default is NOT routed through the active clamp (which silently demoted
+     * 512 to 32 in the BT record).
+     */
+    WDFTIMER PollTimer;
+    ULONG PollIntervalMs;
+    ULONG PollIdleIntervalMs;
+    BOOLEAN PollTimerBackedOff;
+    BOOLEAN PollStopping;
+    volatile LONG PollTicks;
+
     /* Permanent MAC address, from the manifest's captured ADT link address.
      * Never invented for the physical path. */
     UCHAR MacAddress[6];
@@ -265,5 +304,6 @@ EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceRxQueue;
 EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelQueue;
 EVT_WDF_INTERRUPT_ISR AppleBcmWifiEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleBcmWifiEvtInterruptDpc;
+EVT_WDF_TIMER AppleBcmWifiEvtPollTimer;
 
 #endif

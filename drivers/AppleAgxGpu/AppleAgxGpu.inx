@@ -79,7 +79,7 @@ Provider=%ProviderString%
 ; A capped run quiesces the ASC through the existing proven path and is never
 ; given a mailbox WDFINTERRUPT, so it fails OPEN and reaches Started -- one
 ; step per devnode restart instead of one step per boot.
-DriverVer=08/01/2026,0.8.0.0
+DriverVer=08/03/2026,0.8.2.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 

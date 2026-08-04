@@ -3,7 +3,12 @@
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-repo_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+# Three levels up: tools/internal/driver -> repo root. This said `..` (one
+# level), resolving driver_dir to tools/internal/drivers/... which does not
+# exist, so the script failed at its first `sed` and this package had never
+# been built. The zsh siblings here use `${script_dir:h:h:h}` and honour
+# AURORA_REPO_ROOT; this is the POSIX-sh equivalent.
+repo_dir=${AURORA_REPO_ROOT:-$(CDPATH= cd -- "$script_dir/../../.." && pwd)}
 driver_dir="$repo_dir/drivers/AppleXhciAffinity"
 out=${1:-"$repo_dir/build/apple-xhci-affinity-package"}
 

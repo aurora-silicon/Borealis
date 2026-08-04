@@ -1333,7 +1333,8 @@ uint32_t
 AppleBcmWifiClassifyDeviceLiveness(uint32_t VendorDevice,
                                    uint32_t CommandStatus, uint32_t Bar2Base,
                                    uint32_t ExpectedBar2Base,
-                                   uint32_t LinkStatus, int LinkStatusValid)
+                                   uint32_t LinkStatus, int LinkStatusValid,
+                                   uint32_t LinkCapabilities)
 {
     uint32_t command = CommandStatus & 0xffffu;
     uint32_t status = (CommandStatus >> 16) & 0xffffu;
@@ -1346,9 +1347,20 @@ AppleBcmWifiClassifyDeviceLiveness(uint32_t VendorDevice,
     if (CommandStatus == 0xffffffffu)
         return (uint32_t)APPLE_BCM_WIFI_LIVENESS_FUNCTION_GONE;
 
-    /* The link is only part of the verdict when it could actually be read;
-     * a missing PCI Express capability is not evidence either way. */
-    if (LinkStatusValid && (LinkStatus & APPLE_BCM_WIFI_PCIE_LINK_ACTIVE) == 0)
+    /*
+     * The link is only part of the verdict when it could actually be read --
+     * a missing PCI Express capability is not evidence either way -- AND when
+     * the port implements Data Link Layer Link Active Reporting (Link
+     * Capabilities bit 20). Without that capability bit the spec leaves Link
+     * Status bit 13 permanently 0, and MEASURED 2026-08-03 on this unit that
+     * is exactly the state: bit 13 clear (Link Status 0x1012) on the same
+     * poll iteration whose config reads returned 0x443414e4 -- and a config
+     * cycle that completes has, by construction, traversed the link. The
+     * function's own successful answer outranks an optional status bit.
+     */
+    if (LinkStatusValid &&
+        (LinkCapabilities & APPLE_BCM_WIFI_PCIE_LINK_ACTIVE_REPORTING) != 0 &&
+        (LinkStatus & APPLE_BCM_WIFI_PCIE_LINK_ACTIVE) == 0)
         return (uint32_t)APPLE_BCM_WIFI_LIVENESS_LINK_DOWN;
 
     /* A function-level reset clears Memory Space Enable. Every BAR access

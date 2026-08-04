@@ -1276,6 +1276,181 @@ Pcie2Write32Latched(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Offset,
     return TRUE;
 }
 
+/*
+ * ==========================================================================
+ * THE FIXED BAR0+0x2000 PCIe2 APERTURE -- THE BACKPLANE BACKEND'S DOORBELL
+ * PATH.
+ * ==========================================================================
+ *
+ * The backplane TCM backend cannot latch the config-0x80 window on the PCIe2
+ * core: the latch is a promise that nothing moves the window again, and on
+ * that backend EVERY ring-index access moves it. So its doorbell, mask and
+ * host-ready writes go through the aperture m1n1's tracer measured at
+ * BAR0+0x2000..0x2fff (trace_wlan.py:547-560, produced by watching macOS's
+ * own driver on BCM4388): a fixed decode of the PCIe2 register page, no
+ * window involved, IRQL-independent by construction.
+ *
+ * NOT taken on faith even so. AppleBcmWifiHwVerifyFixedPcie2Aperture() reads
+ * MAILBOXINT, MAILBOXMASK and INTMASK through BOTH routes -- the windowed
+ * path this driver has used for every register it has ever trusted, and the
+ * fixed aperture -- and the backend refuses the no-latch mode unless all
+ * three agree. AppleBcmWifiHwProbeMailbox() has read this aperture on every
+ * completion-poll iteration since 0.15.0.0 without incident, so the reads
+ * themselves are proven survivable on this die; what the cross-check adds is
+ * that they return THE SAME REGISTERS the windowed path names.
+ */
+static BOOLEAN
+Pcie2FixedAccessOk(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Offset,
+                   ULONG AccessLength)
+{
+    ULONG absolute;
+
+    if (Context->Bar0 == NULL || !Context->Hardware.FixedPcie2Verified)
+        return FALSE;
+    /* Same subtraction-form bound as Pcie2LatchedAccessOk, for the same
+     * wrap reason: the offset must sit inside the 4 KiB PCIe2 page. */
+    if (AccessLength == 0 ||
+        AccessLength > APPLE_BCM_WIFI_BAR0_WINDOW_GRANULE ||
+        Offset > APPLE_BCM_WIFI_BAR0_WINDOW_GRANULE - AccessLength)
+        return FALSE;
+    absolute = APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET + Offset;
+    if (Context->Bar0Length < AccessLength ||
+        absolute > Context->Bar0Length - AccessLength)
+        return FALSE;
+    return TRUE;
+}
+
+static BOOLEAN
+Pcie2Read32Fixed(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Offset,
+                 PULONG Value)
+{
+    if (!Pcie2FixedAccessOk(Context, Offset, sizeof(ULONG)))
+        return FALSE;
+    *Value = HwRead32(Context->Bar0,
+                      APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET + Offset);
+    return TRUE;
+}
+
+static BOOLEAN
+Pcie2Write32Fixed(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Offset,
+                  ULONG Value)
+{
+    if (!Pcie2FixedAccessOk(Context, Offset, sizeof(ULONG)))
+        return FALSE;
+    HwWrite32(Context->Bar0, APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET + Offset,
+              Value);
+    return TRUE;
+}
+
+/*
+ * Route a PCIe2 register access down whichever path is live this start:
+ * the latched window when it is latched (the BAR2 backend's steady state),
+ * else the verified fixed aperture (the backplane backend's). Exactly one of
+ * the two is ever armed, so this is a selection, not a fallback -- a refusal
+ * on the armed path is reported, never retried on the other.
+ */
+static BOOLEAN
+Pcie2Read32(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Offset,
+            PULONG Value)
+{
+    if (Context->Hardware.Pcie2WindowLatched)
+        return Pcie2Read32Latched(Context, Offset, Value);
+    return Pcie2Read32Fixed(Context, Offset, Value);
+}
+
+static BOOLEAN
+Pcie2Write32(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Offset,
+             ULONG Value)
+{
+    if (Context->Hardware.Pcie2WindowLatched)
+        return Pcie2Write32Latched(Context, Offset, Value);
+    return Pcie2Write32Fixed(Context, Offset, Value);
+}
+
+/*
+ * The cross-check that arms the fixed aperture. PASSIVE_LEVEL, window NOT
+ * latched: each register is read first through the windowed path (a config
+ * write + a BAR0 read, the route every trusted register in this driver has
+ * come through) and then through the fixed aperture, and all three pairs
+ * must agree. Registers chosen because all three are readable, live in the
+ * PCIe2 page, and are not all constants: INTMASK and MAILBOXMASK hold
+ * whatever the boot chain left, MAILBOXINT is live status.
+ */
+static NTSTATUS
+AppleBcmWifiHwVerifyFixedPcie2Aperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    const ULONG offsets[3] = { hw->Reg.MailboxInt, hw->Reg.MailboxMask,
+                               hw->Reg.IntMask };
+    ULONG windowed[3];
+    ULONG fixed[3];
+    ULONG index;
+
+    hw->FixedPcie2Verified = FALSE;
+    if (hw->Pcie2WindowLatched || KeGetCurrentIrql() > PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    for (index = 0; index < 3; index++) {
+        NTSTATUS status = AppleBcmWifiBackplaneRead32(
+            Context, hw->Pcie2.base_address + offsets[index],
+            &windowed[index]);
+
+        if (!NT_SUCCESS(status)) {
+            HW_LOG(DPFLTR_ERROR_LEVEL,
+                   "fixed-aperture cross-check: the WINDOWED read of PCIe2 "
+                   "+0x%03lx was refused (0x%08lx); the fixed aperture stays "
+                   "unarmed\n",
+                   offsets[index], status);
+            return status;
+        }
+        if (Context->Bar0Length <
+                APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET + offsets[index] +
+                    sizeof(ULONG)) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        fixed[index] = HwRead32(Context->Bar0,
+                                APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET +
+                                    offsets[index]);
+    }
+
+    /*
+     * MAILBOXINT (index 0) is LIVE STATUS and may legitimately change between
+     * the two reads -- a doorbell bit latching in that microsecond window
+     * would fail an equality test against a perfectly healthy aperture, and a
+     * spurious refusal here takes the whole datapath with it. So it is
+     * compared advisorily and logged, and the verdict rests on the two
+     * registers that are static at this point in bring-up (nothing has
+     * written MAILBOXMASK or INTMASK yet this start).
+     */
+    if (windowed[1] != fixed[1] || windowed[2] != fixed[2]) {
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "the FIXED BAR0+0x2000 aperture does not read the same PCIe2 "
+               "registers as the windowed path: mailboxint 0x%08lx/0x%08lx, "
+               "mailboxmask 0x%08lx/0x%08lx, intmask 0x%08lx/0x%08lx "
+               "(windowed/fixed). The aperture is NOT armed and the "
+               "backplane backend cannot start its datapath\n",
+               windowed[0], fixed[0], windowed[1], fixed[1], windowed[2],
+               fixed[2]);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (windowed[0] != fixed[0]) {
+        HW_LOG(DPFLTR_WARNING_LEVEL,
+               "mailboxint read 0x%08lx windowed and 0x%08lx fixed; a live "
+               "status bit moved between the two samples. The static "
+               "registers agree, so the aperture is still armed\n",
+               windowed[0], fixed[0]);
+    }
+
+    hw->FixedPcie2Verified = TRUE;
+    HW_LOG(DPFLTR_ERROR_LEVEL,
+           "the FIXED BAR0+0x2000 PCIe2 aperture is MEASURED equal to the "
+           "windowed path on all three probe registers (mailboxint 0x%08lx, "
+           "mailboxmask 0x%08lx, intmask 0x%08lx). Doorbell and mask writes "
+           "will use it; the config-0x80 window stays free for TCM\n",
+           fixed[0], fixed[1], fixed[2]);
+    return STATUS_SUCCESS;
+}
+
 /* ==========================================================================
  * Stage 1: chip identification
  * ========================================================================== */
@@ -2102,6 +2277,7 @@ AppleBcmWifiHwIdentify(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     Context->StartTelemetry.tcm_backend = (uint32_t)hw->TcmBackend;
     KeInitializeEvent(&hw->IoctlComplete, NotificationEvent, FALSE);
     KeInitializeSpinLock(&hw->SubmitLock);
+    KeInitializeMutex(&hw->SubmitMutex, 0);
     AppleBcmWifiSetBackplaneDetail(Context, APPLE_BCM_WIFI_BACKPLANE_OK);
     Context->StartTelemetry.erom_core_count = 0;
     Context->StartTelemetry.erom_pointer = 0;
@@ -3104,6 +3280,7 @@ AppleBcmWifiHwProbeLiveness(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     ULONG commandStatus = 0xffffffffu;
     ULONG bar2Base = 0;
     ULONG linkStatus = 0;
+    ULONG linkCapabilities = 0;
     ULONG capability = 0;
     int linkStatusValid = 0;
     uint32_t verdict;
@@ -3133,12 +3310,26 @@ AppleBcmWifiHwProbeLiveness(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
             linkStatus = (linkDword >> 16) & 0xffffu;
             linkStatusValid = 1;
         }
+        /*
+         * Link Capabilities, because Link Status bit 13 is only DEFINED when
+         * capabilities bit 20 (DLL Link Active Reporting Capable) is set.
+         * MEASURED 2026-08-03 on this unit: status bit 13 reads 0 while the
+         * function answers config space perfectly -- see the classifier's
+         * contract in AppleBcmWifiCore.h. A failed read leaves 0, which
+         * takes the link out of the verdict, the fail-open direction the
+         * config-space evidence itself justifies.
+         */
+        (VOID)AppleBcmWifiConfigRead32(
+            Context, capability + APPLE_BCM_WIFI_PCIE_CAP_LINK_CAPABILITIES,
+            &linkCapabilities);
+        if (linkCapabilities == 0xffffffffu)
+            linkCapabilities = 0;
     }
 
     verdict = AppleBcmWifiClassifyDeviceLiveness(
         vendorDevice, commandStatus, bar2Base,
         (uint32_t)(Context->Bar2Physical.LowPart), linkStatus,
-        linkStatusValid);
+        linkStatusValid, (uint32_t)linkCapabilities);
 
     Context->StartTelemetry.firmware_liveness = verdict;
     Context->StartTelemetry.firmware_config_vendor_device =
@@ -3970,6 +4161,39 @@ AppleBcmWifiHwProbeBackplaneTcm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
             (uint32_t)APPLE_BCM_WIFI_BACKPLANE_PROBE_MISMATCH;
         Context->StartTelemetry.tcm_backplane_probe_status =
             (uint32_t)STATUS_DEVICE_DATA_ERROR;
+        /*
+         * THE WRITE-LOCK SIGNATURE, MEASURED 2026-08-03. When every readback
+         * equals the word that was SAVED -- reads coherent, writes silently
+         * dropped -- the RAM is not absent, it is WRITE-PROTECTED. The live
+         * record that established this: low_saved 0xbfdaf23d (the firmware
+         * image's own first word, still resident from the PREVIOUS start's
+         * download) and high_saved 0x00421800 (inside the RAM window -- the
+         * shared-info address the firmware published AFTER that start's poll
+         * had already given up). Translation: the signed firmware verified,
+         * booted, and locked host writes to its RAM. No re-download can
+         * succeed in this state; the chip needs a PERST (a cold boot -- a
+         * warm devnode restart cannot deliver one) and the driver says so
+         * instead of leaving a generic mismatch to be re-derived.
+         */
+        if (Context->StartTelemetry.tcm_backplane_low_readback1 ==
+                Context->StartTelemetry.tcm_backplane_low_saved &&
+            Context->StartTelemetry.tcm_backplane_low_readback2 ==
+                Context->StartTelemetry.tcm_backplane_low_saved &&
+            Context->StartTelemetry.tcm_backplane_high_readback1 ==
+                Context->StartTelemetry.tcm_backplane_high_saved &&
+            Context->StartTelemetry.tcm_backplane_high_readback2 ==
+                Context->StartTelemetry.tcm_backplane_high_saved) {
+            HW_LOG(DPFLTR_ERROR_LEVEL,
+                   "every readback equals the SAVED word: reads are coherent "
+                   "and writes bounce. The firmware RAM is WRITE-LOCKED -- "
+                   "the signature of a signed firmware that verified and "
+                   "booted on a previous start (top-of-RAM reads 0x%08lx; a "
+                   "value inside [0x%08lx,0x%08lx) is its published "
+                   "shared-info address). A PERST/cold boot is required "
+                   "before another download can land\n",
+                   (ULONG)Context->StartTelemetry.tcm_backplane_high_saved,
+                   hw->RamBase, hw->RamBase + hw->RamSize);
+        }
         HW_LOG(DPFLTR_ERROR_LEVEL,
                "the backplane round trip COMPLETED and the data did not match: "
                "backplane 0x%08lx read back 0x%08lx then 0x%08lx, backplane "
@@ -5255,8 +5479,27 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     Context->StartTelemetry.firmware_settle_ms = APPLE_BCM_WIFI_FW_SETTLE_MS;
     AppleBcmWifiStallMs(APPLE_BCM_WIFI_FW_SETTLE_MS);
 
-    attempts = APPLE_BCM_WIFI_FW_UP_TIMEOUT_MS /
-               APPLE_BCM_WIFI_FW_POLL_INTERVAL_MS;
+    /*
+     * The wait bound is a Parameter because the publish latency of this
+     * part's SIGNED boot has never been measured -- see the note on
+     * APPLE_BCM_WIFI_REG_FW_UP_TIMEOUT in AppleBcmWifiHardware.h. Clamped so
+     * a typo cannot produce a zero-iteration poll or an unbounded one.
+     */
+    {
+        ULONG timeoutMs = AppleBcmWifiHwReadParameterUlong(
+            APPLE_BCM_WIFI_REG_FW_UP_TIMEOUT, APPLE_BCM_WIFI_FW_UP_TIMEOUT_MS);
+
+        if (timeoutMs < 1000u)
+            timeoutMs = 1000u;
+        if (timeoutMs > 60000u)
+            timeoutMs = 60000u;
+        if (timeoutMs != APPLE_BCM_WIFI_FW_UP_TIMEOUT_MS)
+            HW_LOG(DPFLTR_ERROR_LEVEL,
+                   "%ws overrides the firmware-up wait: %lu ms (default %u)\n",
+                   APPLE_BCM_WIFI_REG_FW_UP_TIMEOUT, timeoutMs,
+                   APPLE_BCM_WIFI_FW_UP_TIMEOUT_MS);
+        attempts = timeoutMs / APPLE_BCM_WIFI_FW_POLL_INTERVAL_MS;
+    }
     liveness = (uint32_t)APPLE_BCM_WIFI_LIVENESS_UNKNOWN;
     for (attempt = 0; attempt < attempts; attempt++) {
         Context->StartTelemetry.firmware_poll_iterations = attempt + 1u;
@@ -5328,11 +5571,43 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
          * something through a register block that is still answering.
          */
         mailbox = AppleBcmWifiHwProbeMailbox(Context);
-        if (mailbox == 0xffffffffu || mailbox == 0) {
+        if (mailbox != 0xffffffffu && mailbox != 0)
+            mailboxSignalled = TRUE;
+        /*
+         * THE MAILBOX GATE IS BACKEND-SCOPED (0.29.0.0). It was added in v7
+         * for one measured reason: on the BAR2 direct route a TCM read of an
+         * unbacked address is an uncatchable external abort, so the driver
+         * demanded positive evidence from a register block that still answers
+         * before touching TCM at all. On the BACKPLANE backend that premise
+         * does not hold -- the route was just proven by a six-access
+         * write/read round trip at BOTH ends of the RAM window and a read of
+         * EVERY page the download touched (736/736 answered, see
+         * tcm_backplane_sweep_*), and the word being polled here is one of
+         * exactly those pages.
+         *
+         * And the gate blocks the reference behaviour: brcmfmac never waits
+         * on MAILBOXINT for firmware-ready -- brcmf_pcie_download_fw_nvram()
+         * polls the top-of-RAM word directly, fifty milliseconds at a time
+         * (pcie.c:2107-2122), and no reference implementation documents the
+         * firmware raising a mailbox bit at boot. The cross-lane measurement
+         * agrees: on this platform the Bluetooth function's completion
+         * signal never arrives either (its record: InterruptCount=0,
+         * PolledFallbackUsed=1), and Bluetooth works by polling. Waiting
+         * here for a signal nothing has ever been measured to send is a
+         * deterministic 5000 ms timeout.
+         *
+         * So: on the backplane backend the mailbox value is RECORDED
+         * (firmware_mailbox_probe / firmware_mailbox_signalled keep their
+         * exact meanings) and the poll proceeds to the word itself. On the
+         * BAR2 backend the gate stands unchanged, because there the abort
+         * risk is real and unmitigated.
+         */
+        if (!mailboxSignalled &&
+            TcmSelectedBackend(Context) !=
+                (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
             AppleBcmWifiStallMs(APPLE_BCM_WIFI_FW_POLL_INTERVAL_MS);
             continue;
         }
-        mailboxSignalled = TRUE;
 
         /* Rung 4: only now, the word the firmware publishes into. */
         if (!TcmRead32(Context, sharedAddressWordOffset, &sharedAddress)) {
@@ -5378,7 +5653,16 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         goto cleanup;
     }
 
+    /*
+     * Backend-scoped like the gate itself: on the backplane backend a timeout
+     * with no mailbox indication is NOT "no completion signal" -- the poll
+     * read the word itself on every iteration, so the diagnosis is the
+     * generic FIRMWARE_NOT_UP path below, which also dumps the firmware
+     * console (a TCM read this backend has proven survivable).
+     */
     if (attempt >= attempts && !mailboxSignalled &&
+        TcmSelectedBackend(Context) !=
+            (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE &&
         AppleBcmWifiLivenessPermitsBarAccess(liveness)) {
         HW_LOG(DPFLTR_ERROR_LEVEL,
                "the part never raised a mailbox indication within %lu ms of "
@@ -5845,7 +6129,7 @@ AppleBcmWifiRingSyncFromDevice(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 static VOID
 AppleBcmWifiRingDoorbell(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
-    Pcie2Write32Latched(Context, Context->Hardware.Reg.H2DMailbox0, 1);
+    Pcie2Write32(Context, Context->Hardware.Reg.H2DMailbox0, 1);
 }
 
 /*
@@ -5854,34 +6138,19 @@ AppleBcmWifiRingDoorbell(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * is full -- callers must treat that as backpressure, never as a reason to
  * overwrite an unread slot.
  */
+/* The critical section RingSubmit guards, shared by both lock shapes below.
+ * Must be entered with the submit serialisation held. */
 static BOOLEAN
-AppleBcmWifiRingSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                       PAPPLE_BCM_WIFI_RING Ring, const void *Message,
-                       ULONG MessageLength)
+AppleBcmWifiRingSubmitLocked(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                             PAPPLE_BCM_WIFI_RING Ring, const void *Message,
+                             ULONG MessageLength)
 {
     uint16_t slot = 0;
     PUCHAR destination;
-    KIRQL oldIrql;
-
-    if (!Ring->Live || Ring->Virtual == NULL)
-        return FALSE;
-    if (MessageLength > Ring->State.item_len)
-        return FALSE;
-
-    /*
-     * Reserve, fill and publish under one lock -- see the note on
-     * APPLE_BCM_WIFI_HARDWARE::SubmitLock. Callable at PASSIVE_LEVEL (the
-     * IOCTL path) and DISPATCH_LEVEL (the DPC's buffer reposts and the TX
-     * queue), never from the ISR, so KeAcquireSpinLock is the right
-     * primitive.
-     */
-    KeAcquireSpinLock(&Context->Hardware.SubmitLock, &oldIrql);
 
     AppleBcmWifiRingSyncFromDevice(Context, Ring);
-    if (!AppleBcmWifiRingReserveForWrite(&Ring->State, &slot)) {
-        KeReleaseSpinLock(&Context->Hardware.SubmitLock, oldIrql);
+    if (!AppleBcmWifiRingReserveForWrite(&Ring->State, &slot))
         return FALSE;
-    }
 
     destination = Ring->Virtual + (SIZE_T)slot * Ring->State.item_len;
     RtlZeroMemory(destination, Ring->State.item_len);
@@ -5892,9 +6161,62 @@ AppleBcmWifiRingSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     (VOID)TcmWrite16(Context, Ring->WriteIndexTcm, Ring->State.write_index);
     AppleBcmDartArenaWriteBarrier();
     AppleBcmWifiRingDoorbell(Context);
-
-    KeReleaseSpinLock(&Context->Hardware.SubmitLock, oldIrql);
     return TRUE;
+}
+
+static BOOLEAN
+AppleBcmWifiRingSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                       PAPPLE_BCM_WIFI_RING Ring, const void *Message,
+                       ULONG MessageLength)
+{
+    BOOLEAN submitted;
+    KIRQL oldIrql;
+
+    if (!Ring->Live || Ring->Virtual == NULL)
+        return FALSE;
+    if (MessageLength > Ring->State.item_len)
+        return FALSE;
+
+    if (TcmSelectedBackend(Context) ==
+        (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
+        /*
+         * THE BACKPLANE BACKEND'S LOCK SHAPE. Publishing the write index is
+         * a config-space window move, PASSIVE_LEVEL only -- and
+         * KeAcquireSpinLock RAISES to DISPATCH_LEVEL, so the spinlock path
+         * would carry every submit into the exact IRQL its own index publish
+         * refuses at. A KMUTEX serialises the same critical section while
+         * leaving the thread at PASSIVE_LEVEL.
+         *
+         * A submit attempted above PASSIVE_LEVEL is refused as backpressure
+         * BEFORE any state changes. On this backend that is not a lost
+         * message class: the ISR is fail-closed (no latch, so no DPC
+         * reposts), and the polled service path that produces reposts runs
+         * at PASSIVE_LEVEL by construction. Only a DISPATCH-level TX
+         * advance can land here, and FALSE is the documented ring-full
+         * answer its caller already handles.
+         */
+        if (KeGetCurrentIrql() > PASSIVE_LEVEL)
+            return FALSE;
+        KeWaitForSingleObject(&Context->Hardware.SubmitMutex, Executive,
+                              KernelMode, FALSE, NULL);
+        submitted = AppleBcmWifiRingSubmitLocked(Context, Ring, Message,
+                                                 MessageLength);
+        KeReleaseMutex(&Context->Hardware.SubmitMutex, FALSE);
+        return submitted;
+    }
+
+    /*
+     * Reserve, fill and publish under one lock -- see the note on
+     * APPLE_BCM_WIFI_HARDWARE::SubmitLock. Callable at PASSIVE_LEVEL (the
+     * IOCTL path) and DISPATCH_LEVEL (the DPC's buffer reposts and the TX
+     * queue), never from the ISR, so KeAcquireSpinLock is the right
+     * primitive.
+     */
+    KeAcquireSpinLock(&Context->Hardware.SubmitLock, &oldIrql);
+    submitted = AppleBcmWifiRingSubmitLocked(Context, Ring, Message,
+                                             MessageLength);
+    KeReleaseSpinLock(&Context->Hardware.SubmitLock, oldIrql);
+    return submitted;
 }
 
 /* Post one RX buffer onto the RXPOST submission ring. */
@@ -6264,7 +6586,7 @@ AppleBcmWifiHandleMailboxData(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         if (hw->Shared.HostToDeviceMailboxAddress != 0) {
             (VOID)TcmWrite32(Context, hw->Shared.HostToDeviceMailboxAddress,
                              APPLE_BCM_WIFI_H2D_HOST_DS_ACK);
-            Pcie2Write32Latched(Context, hw->Reg.H2DMailbox1, 1);
+            Pcie2Write32(Context, hw->Reg.H2DMailbox1, 1);
         }
     }
 }
@@ -6289,6 +6611,41 @@ AppleBcmWifiHwDpc(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
 }
 
+/*
+ * One PASSIVE-LEVEL tick of the poll fallback. Same drain the DPC performs,
+ * minus the mask re-arm (nothing was masked -- no interrupt was claimed),
+ * plus the device-to-host mailbox data that the DPC only reads when an FN0
+ * bit told it to. Polled, there is no status word to consult, so the mailbox
+ * word itself is the check: AppleBcmWifiHandleMailboxData() returns quietly
+ * when it reads 0, which is one window move per tick on the backplane
+ * backend.
+ *
+ * Gated on !InterruptSeen exactly like the bounded IOCTL wait's polled
+ * service: AppleBcmWifiDrainRing() is not written for two concurrent
+ * drainers, and the moment an interrupt proves itself the DPC is the drainer
+ * of record. The timer keeps ticking as a demoted safety net (the Bluetooth
+ * design), and its ticks become no-ops here rather than races.
+ */
+ULONG
+AppleBcmWifiHwPollService(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG processed = 0;
+    ULONG index;
+
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL)
+        return 0;
+    if (!hw->RingsLive || !hw->HostReady || hw->InterruptSeen)
+        return 0;
+
+    for (index = APPLE_BCM_WIFI_H2D_COMMON_RING_COUNT;
+         index < APPLE_BCM_WIFI_COMMON_RING_COUNT; index++)
+        processed += AppleBcmWifiDrainRing(Context, &hw->CommonRings[index]);
+    if (hw->FirmwareRunning)
+        AppleBcmWifiHandleMailboxData(Context);
+    return processed;
+}
+
 /* ==========================================================================
  * Stage 6: start the datapath
  * ========================================================================== */
@@ -6309,10 +6666,29 @@ AppleBcmWifiHwStartDatapath(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * or unmasks an interrupt, mirroring brcmfmac's select_core(PCIE2)
      * immediately ahead of request_irq (pcie.c:2192-2193). Every mailbox and
      * doorbell access from here on is IRQL-independent.
+     *
+     * EXCEPT on the backplane TCM backend, where the latch would be
+     * self-defeating: the config-0x80 window is that backend's ONLY route to
+     * the ring indices, and TcmBackplaneChunk() refuses every access once
+     * Pcie2WindowLatched is set -- so latching here would carry the boot to
+     * exactly this point and then starve the datapath of its own indices.
+     * There the doorbell/mask path is the FIXED BAR0+0x2000 aperture instead,
+     * armed only after a live cross-check against the windowed path, the
+     * window stays free for TCM, and the whole datapath runs polled at
+     * PASSIVE_LEVEL. The ISR stays fail-closed by construction: its latched
+     * accessors refuse while the window is unlatched, so an MSI that arrives
+     * anyway is left unclaimed rather than serviced against a moving window.
      */
-    status = AppleBcmWifiHwLatchPcie2Window(Context);
-    if (!NT_SUCCESS(status))
-        return status;
+    if (TcmSelectedBackend(Context) ==
+        (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
+        status = AppleBcmWifiHwVerifyFixedPcie2Aperture(Context);
+        if (!NT_SUCCESS(status))
+            return status;
+    } else {
+        status = AppleBcmWifiHwLatchPcie2Window(Context);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     /* Post the IOCTL-response buffer and the event buffers. */
     if (!AppleBcmWifiPostControlBuffer(
@@ -6358,8 +6734,8 @@ AppleBcmWifiHwStartDatapath(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 
     /* Unmask the mailbox interrupt before host-ready, so the very first
      * doorbell cannot be missed. */
-    Pcie2Write32Latched(Context, hw->Reg.MailboxMask,
-                                hw->Reg.IntD2HDoorbell | hw->Reg.IntFn0);
+    Pcie2Write32(Context, hw->Reg.MailboxMask,
+                 hw->Reg.IntD2HDoorbell | hw->Reg.IntFn0);
 
     /*
      * Host-ready. brcmf_pcie_hostready() (pcie.c:921-927) rings h2d_mailbox_1
@@ -6368,7 +6744,7 @@ AppleBcmWifiHwStartDatapath(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * it.
      */
     if ((hw->Shared.Flags & APPLE_BCM_WIFI_SHARED_HOST_READY_DB1) != 0) {
-        Pcie2Write32Latched(Context, hw->Reg.H2DMailbox1, 1);
+        Pcie2Write32(Context, hw->Reg.H2DMailbox1, 1);
         HW_LOG(DPFLTR_INFO_LEVEL, "%s",
                "host-ready signalled on H2D mailbox 1\n");
     } else {
@@ -6764,12 +7140,12 @@ AppleBcmWifiHwStop(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
          * brcmf_pcie_release_irq() does on the way out (pcie.c:993-1017). */
         ULONG latched = 0;
 
-        (VOID)Pcie2Write32Latched(Context, hw->Reg.MailboxMask, 0);
+        (VOID)Pcie2Write32(Context, hw->Reg.MailboxMask, 0);
         /* Acknowledge only what was actually READ. Feeding a refused read's
          * fabricated 0 back into the acknowledge write would have written a
          * value the hardware never reported. */
-        if (Pcie2Read32Latched(Context, hw->Reg.MailboxInt, &latched))
-            (VOID)Pcie2Write32Latched(Context, hw->Reg.MailboxInt, latched);
+        if (Pcie2Read32(Context, hw->Reg.MailboxInt, &latched))
+            (VOID)Pcie2Write32(Context, hw->Reg.MailboxInt, latched);
     }
 
     HW_LOG(DPFLTR_INFO_LEVEL,

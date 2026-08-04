@@ -246,28 +246,41 @@ AgxkmdVerifyCarveoutsNotOsOwned(
 static NTSTATUS
 AgxkmdCollectResourceContract(
     PAGXKMD_DEVICE_CONTEXT Dev,
+    WDFCMRESLIST ResourcesRaw,
     WDFCMRESLIST ResourcesTranslated,
     struct ntasi_agx_resource_range Ranges[NTASI_AGX_RESOURCE_COUNT],
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR *Interrupt)
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR *InterruptRaw,
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR *InterruptTranslated)
 {
     ULONG memoryCount = 0;
     ULONG interruptCount = 0;
-    ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
+    ULONG rawCount = WdfCmResourceListGetCount(ResourcesRaw);
+    ULONG translatedCount = WdfCmResourceListGetCount(ResourcesTranslated);
 
-    *Interrupt = NULL;
+    *InterruptRaw = NULL;
+    *InterruptTranslated = NULL;
     RtlZeroMemory(Ranges, sizeof(*Ranges) * NTASI_AGX_RESOURCE_COUNT);
-    for (ULONG index = 0; index < count; index++) {
+    if (rawCount != translatedCount) {
+        AgxkmdTelemetryRecordInterrupt(Dev, NULL, memoryCount,
+                                       interruptCount);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    for (ULONG index = 0; index < translatedCount; index++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR rawDescriptor =
+            WdfCmResourceListGetDescriptor(ResourcesRaw, index);
         PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor =
             WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
-        if (descriptor == NULL) {
-            AgxkmdTelemetryRecordInterrupt(Dev, NULL, memoryCount,
+        if (rawDescriptor == NULL || descriptor == NULL ||
+            rawDescriptor->Type != descriptor->Type) {
+            AgxkmdTelemetryRecordInterrupt(Dev, *InterruptTranslated,
+                                           memoryCount,
                                            interruptCount);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         if (descriptor->Type == CmResourceTypeMemory) {
             if (memoryCount < NTASI_AGX_RESOURCE_COUNT) {
                 if (descriptor->u.Memory.Start.QuadPart < 0) {
-                    AgxkmdTelemetryRecordInterrupt(Dev, *Interrupt,
+                    AgxkmdTelemetryRecordInterrupt(Dev, *InterruptTranslated,
                                                    memoryCount,
                                                    interruptCount);
                     return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -278,14 +291,16 @@ AgxkmdCollectResourceContract(
             }
             memoryCount++;
         } else if (descriptor->Type == CmResourceTypeInterrupt) {
-            if (interruptCount == 0)
-                *Interrupt = descriptor;
+            if (interruptCount == 0) {
+                *InterruptRaw = rawDescriptor;
+                *InterruptTranslated = descriptor;
+            }
             interruptCount++;
         }
     }
     /* Record the interrupt facts BEFORE any early return: the whole point of
      * the record is to survive the failure that follows. */
-    AgxkmdTelemetryRecordInterrupt(Dev, *Interrupt, memoryCount,
+    AgxkmdTelemetryRecordInterrupt(Dev, *InterruptTranslated, memoryCount,
                                    interruptCount);
     if (Dev != NULL && memoryCount >= 2u) {
         Dev->StartTelemetry.asc_physical_address =
@@ -796,11 +811,10 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
 {
     PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(Device);
     struct ntasi_agx_resource_range ranges[NTASI_AGX_RESOURCE_COUNT];
-    PCM_PARTIAL_RESOURCE_DESCRIPTOR interrupt;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR interruptRaw;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR interruptTranslated;
     uint32_t maxFrequencyKHz;
     NTSTATUS status;
-
-    UNREFERENCED_PARAMETER(ResourcesRaw);
 
     AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED,
                          STATUS_PENDING);
@@ -857,7 +871,8 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
     AgxkmdStartGuardArm(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED);
 
     status = AgxkmdCollectResourceContract(
-        devCtx, ResourcesTranslated, ranges, &interrupt);
+        devCtx, ResourcesRaw, ResourcesTranslated, ranges, &interruptRaw,
+        &interruptTranslated);
     AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_RESOURCES_COLLECTED,
                          status);
     if (!NT_SUCCESS(status)) {
@@ -866,9 +881,9 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
                    "0x%08lx\n", (ULONG)status);
         return status;
     }
-    if (interrupt == NULL ||
-        interrupt->ShareDisposition != CmResourceShareDeviceExclusive ||
-        (interrupt->Flags & CM_RESOURCE_INTERRUPT_LATCHED) != 0) {
+    if (interruptRaw == NULL || interruptTranslated == NULL ||
+        interruptTranslated->ShareDisposition != CmResourceShareDeviceExclusive ||
+        (interruptTranslated->Flags & CM_RESOURCE_INTERRUPT_LATCHED) != 0) {
         AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_INTERRUPT_VETTED,
                              STATUS_DEVICE_CONFIGURATION_ERROR);
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -1009,16 +1024,34 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
      * firmware boot must not leave a live line behind either.
      */
     {
+        /*
+         * IDENTIFY, DO NOT CORRELATE.
+         *
+         * This used to be calibration_blobs_validate(), i.e. "are the three
+         * payloads non-zero?". That question only ever separated Mu's
+         * zero-filled placeholder from *something*, which was enough while
+         * nothing on this boot chain could write those pages. It stopped being
+         * enough the moment m1n1 gained P_GPU_INITDATA_FILL: the same
+         * generator emits five differently-shaped initdata graphs, four of
+         * them for other GPU variants or firmware ABIs, and all five are
+         * non-zero. Handing AGX firmware the wrong one crashes it
+         * unrecoverably.
+         *
+         * handoff_validate() asks the question that has an answer: does the
+         * stamp m1n1 wrote past each payload say this is the G14X/13.5 graph,
+         * built by generator ABI 1, on chip 0x6020, for firmware 13.5, with
+         * these exact payload lengths, over these exact bytes -- and do all
+         * three apertures come from ONE run? It takes the mapped APERTURE
+         * lengths, not the payload lengths, because the stamp lives past the
+         * payload.
+         */
         int calibrationRc =
-            ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(
-                devCtx->HwDataABase,
-                NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
-                devCtx->HwDataBBase,
-                NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
-                devCtx->HwGlobalsBase,
-                NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+            ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+                devCtx->HwDataABase, devCtx->HwDataALength,
+                devCtx->HwDataBBase, devCtx->HwDataBLength,
+                devCtx->HwGlobalsBase, devCtx->HwGlobalsLength, NULL);
         BOOLEAN mailboxUsable =
-            calibrationRc == NTASI_AGX_INITDATA_G14X_V13_5_OK &&
+            calibrationRc == NTASI_AGX_INITDATA_HANDOFF_OK &&
             ntasi_agx_start_stage_gate_allows(
                 &devCtx->StageGate,
                 (uint32_t)APPLE_AGX_GPU_STAGE_FIRMWARE_BOOT_ATTEMPTED) &&
@@ -1042,6 +1075,8 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
 
             WDF_INTERRUPT_CONFIG_INIT(
                 &interruptConfig, AgxkmdEvtInterruptIsr, NULL);
+            interruptConfig.InterruptRaw = interruptRaw;
+            interruptConfig.InterruptTranslated = interruptTranslated;
             interruptConfig.EvtInterruptWorkItem =
                 AgxkmdEvtInterruptWorkItem;
             interruptConfig.PassiveHandling = WdfFalse;
@@ -1066,10 +1101,12 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
                 ~APPLE_AGX_GPU_TELEMETRY_FLAG_MAILBOX_ARMED;
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                        "AppleAgxGpu: NOT creating the ASC mailbox interrupt "
-                       "(calibration rc=%d, gate max stage %lu). Firmware "
-                       "cannot boot on this chain, so AIC line 1146 is never "
-                       "connected and the level line can never assert into "
-                       "an unpowered ASC aperture.\n",
+                       "(handoff rc=%d [-2 placeholder, -3 stamp, -4 wrong "
+                       "variant/firmware, -5 incoherent, -6 content], gate "
+                       "max stage %lu). Firmware cannot boot on this chain, "
+                       "so AIC line 1146 is never connected and the level "
+                       "line can never assert into an unpowered ASC "
+                       "aperture.\n",
                        calibrationRc,
                        (ULONG)devCtx->StageGate.max_stage);
         }

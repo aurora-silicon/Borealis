@@ -416,12 +416,17 @@ def build_parser() -> argparse.ArgumentParser:
     agent_update.add_argument(
         "local", nargs="?", type=Path,
     )
+    # auto prefers SSH when the guest is reachable and falls back to the
+    # serial agent otherwise; serial is always available, including before
+    # the guest has networking.
     ps = w.add_parser("ps"); ps.add_argument("powershell"); ps.add_argument("--slow", action="store_true")
+    ps.add_argument("--transport", choices=("auto", "ssh", "serial"), default="auto")
     run = w.add_parser("run"); run.add_argument("command_line")
+    run.add_argument("--transport", choices=("auto", "ssh", "serial"), default="auto")
     push = w.add_parser("push"); push.add_argument("local", type=Path); push.add_argument("remote")
-    push.add_argument("--transport", choices=("auto", "proxy", "serial"), default="auto")
+    push.add_argument("--transport", choices=("auto", "ssh", "proxy", "serial"), default="auto")
     pull = w.add_parser("pull"); pull.add_argument("remote"); pull.add_argument("local", type=Path)
-    pull.add_argument("--transport", choices=("auto", "serial"), default="auto")
+    pull.add_argument("--transport", choices=("auto", "ssh", "serial"), default="auto")
     debug = w.add_parser("debug")
     debug.add_argument("diagnostic")
     debug.add_argument("args", nargs="*", type=_value)
@@ -459,8 +464,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--stop", default="preflight", choices=_USB4_STOPS,
         help="deepest stop to reach (ordered); default is the read-only preflight",
     )
-    u4_ladder.add_argument("--flipped", action="store_true", help="cable orientation is reversed")
-    u4_ladder.add_argument("--thunderbolt", action="store_true", help="TBT rather than USB4 mode")
+    # An ASSERTION, not the source of truth. Default None means "no assertion":
+    # the ladder measures the CD3217 and uses what it measures. `store_true`
+    # defaulting to False was a guessed orientation wearing a default's
+    # clothing, and guessed orientation is on this port's do-not-revive list.
+    u4_ladder.add_argument(
+        "--flipped", action=argparse.BooleanOptionalAction, default=None,
+        help="assert the cable orientation; omit to use the MEASURED CD3217 "
+             "orientation. A contradiction between this and the measurement "
+             "is refused, never silently resolved",
+    )
+    # Same shape as --flipped: TBT-vs-native-USB4 is a MEASURED property of the
+    # negotiated contract (DATA_STATUS bit 16 vs bit 23), and m1n1 turns this
+    # value straight into ATCPHY_MODE_TBT vs ATCPHY_MODE_USB4. A `store_true`
+    # default silently asserted "this link is not Thunderbolt".
+    u4_ladder.add_argument(
+        "--thunderbolt", action=argparse.BooleanOptionalAction, default=None,
+        help="assert the negotiated transport; omit to use the MEASURED "
+             "CD3217 contract. A contradiction with the measurement is "
+             "refused, never silently resolved",
+    )
 
     vdm = commands.add_parser("vdm")
     v = vdm.add_subparsers(dest="vdm_command", required=True)
@@ -560,8 +583,15 @@ def execute(args, client: Client):
                 {"local": str(args.local.expanduser().resolve()) if args.local else None},
                 timeout=900,
             )
-        if name == "ps": return client.request("windows.ps", {"command": args.powershell, "slow": args.slow})
-        if name == "run": return client.request("windows.run", {"command": args.command_line})
+        if name == "ps":
+            return client.request("windows.ps", {
+                "command": args.powershell, "slow": args.slow,
+                "transport": args.transport,
+            })
+        if name == "run":
+            return client.request("windows.run", {
+                "command": args.command_line, "transport": args.transport,
+            })
         if name == "push": return client.request("windows.push", {"local": str(args.local), "remote": args.remote, "transport": args.transport}, timeout=3600)
         if name == "pull": return client.request("windows.pull", {"remote": args.remote, "local": str(args.local), "transport": args.transport}, timeout=3600)
         if name == "debug":

@@ -10,14 +10,16 @@ from pathlib import Path
 
 from .boot import BootManager
 from .config import Config
-from .errors import BusyError, DaemonReloadRequired
+from .errors import BusyError, DaemonReloadRequired, ReloadRefused
 from .events import EventJournal
 from .hv_client import HVClient
 from .m1n1 import M1N1Manager
 from .m1n1_build import M1N1Builder
 from .mu import MuBuilder
+from .reload_guard import ReloadGuard
 from .serial_agent import SerialAgentManager
 from .source_revision import package_source_revision
+from .ssh_transport import SshTransport
 from .vdm import VdmClient
 from .windows import WindowsFacade
 from .values import decode_typed
@@ -61,6 +63,7 @@ class AuroraService:
         self.started_at = time.time()
         self.source_revision = package_source_revision()
         self.shutdown_requested = False
+        self.reload_guard = ReloadGuard()
         self.events = EventJournal(config.state_dir)
         self.m1n1 = M1N1Manager(config, events=self.events)
         self.m1n1_builder = M1N1Builder(config)
@@ -74,7 +77,12 @@ class AuroraService:
         # Mu's firmware console is the only stream carrying BDS progress, so
         # the lost-RAM-disk guard must observe it rather than the launcher PTY.
         self.serial.console_observer = self.boot.observe_console_line
-        self.windows = WindowsFacade(self.hv, self.serial)
+        self.ssh = SshTransport(
+            config.ssh_host,
+            connect_timeout=config.ssh_connect_timeout,
+            enabled=config.ssh_enabled,
+        )
+        self.windows = WindowsFacade(self.hv, self.serial, self.ssh)
         self.vdm = VdmClient(config.vdm_socket)
         self.mu = MuBuilder(config)
         self._shutdown_requested_at: float | None = None
@@ -131,6 +139,12 @@ class AuroraService:
                 "loaded_source": self.source_revision,
                 "current_source": current_revision,
                 "reload_pending": current_revision != self.source_revision,
+                # `reload_pending` alone cannot tell an operator whether the
+                # daemon is stale because nothing has asked it to reload yet,
+                # or stale because the candidate source does not import and the
+                # reload was refused.  This names the second case, and only
+                # while the refusal still describes the source now on disk.
+                "reload_refused": self.reload_guard.refusal(current_revision),
             },
             "events": self.events.status(),
             "m1n1": self.m1n1.status(), "hypervisor": hv, "windows_serial": serial,
@@ -141,6 +155,35 @@ class AuroraService:
         current = package_source_revision()
         if current == self.source_revision:
             return
+        # Promote only source that actually imports.  Reloading is not a build
+        # step: it retires the only process holding the target's proxy/vUART
+        # pair, so a candidate that dies on import does not fail a build, it
+        # removes hardware control and strands a paused guest.  This runs
+        # before the guest is even consulted -- no reload is possible with
+        # broken source, so tearing a guest down to make room for one is pure
+        # loss.
+        failure = self.reload_guard.verify(current)
+        if failure is not None:
+            self.events.publish(
+                "service.reload.refused",
+                {
+                    "method": method,
+                    "loaded_source": self.source_revision,
+                    "current_source": current,
+                    "module": failure.module,
+                    "file": failure.file,
+                    "line": failure.line,
+                    "reason": failure.reason,
+                },
+            )
+            raise ReloadRefused(
+                f"auroradbg source changed but the candidate does not import: "
+                f"importing {failure.module} failed at {failure.file}:"
+                f"{failure.line} -- {failure.reason}. The running daemon kept "
+                f"its loaded revision, so the target and any paused guest are "
+                f"still owned; {method} is refused until the source imports. "
+                f"`abg status` reports service.reload_refused."
+            )
         boot = self.boot.status()
         if boot.get("state") not in ("idle", "finished"):
             clean_system_off = (
@@ -264,9 +307,18 @@ class AuroraService:
             )
             return self.windows.update_agent(local)
         if method == "windows.bluetooth":
-            return self.windows.bluetooth_diagnostics()
-        if method == "windows.ps": return self.windows.powershell(params["command"], slow=params.get("slow", False))
-        if method == "windows.run": return self.windows.command(params["command"])
+            return self.windows.bluetooth_diagnostics(
+                transport=params.get("transport", "auto")
+            )
+        if method == "windows.ps":
+            return self.windows.powershell(
+                params["command"], slow=params.get("slow", False),
+                transport=params.get("transport", "auto"),
+            )
+        if method == "windows.run":
+            return self.windows.command(
+                params["command"], transport=params.get("transport", "auto")
+            )
         if method == "windows.shutdown":
             self.events.publish("windows.shutdown.requesting", {"mode": "full"})
             self._shutdown_recovery_event.clear()
@@ -386,7 +438,7 @@ class AuroraService:
                     profile,
                     usb3_right=params.get("usb3_right"),
                     usb3_left=params.get("usb3_left", False),
-                usb4_left=params.get("usb4_left", False),
+                    usb4_left=params.get("usb4_left", False),
                     m1n1_artifacts=Path(prepared["m1n1"]["artifact"]["path"]),
                     mu_artifacts=Path(prepared["mu"]["artifact"]["path"]),
                     winpe_image=winpe_image,
@@ -764,8 +816,19 @@ class AuroraService:
             return ladder.run(
                 port=port,
                 stop=stop,
-                flipped=bool(params.get("flipped", False)),
-                thunderbolt=bool(params.get("thunderbolt", False)),
+                # None is meaningful: "the operator asserted nothing, use the
+                # measured CD3217 orientation". bool()-ing it here would turn
+                # every unasserted run back into a silent "not flipped" guess.
+                flipped=(
+                    None if params.get("flipped") is None
+                    else bool(params["flipped"])
+                ),
+                # None means "no assertion, use the measured contract" -- see
+                # the flipped comment above. Same defect, same fix.
+                thunderbolt=(
+                    None if params.get("thunderbolt") is None
+                    else bool(params["thunderbolt"])
+                ),
             )
         raise ValueError(f"unknown USB4 method {method}")
 
@@ -834,7 +897,7 @@ class AuroraService:
             ans=params.get("ans", True), wireless=params.get("wireless", True),
             xhc2=params.get("xhc2", True),
             usb3_left=params.get("usb3_left", False),
-                usb4_left=params.get("usb4_left", False),
+            usb4_left=params.get("usb4_left", False),
         )
 
     def _build_progress(self, operation: str | None, component: str, message: str) -> None:
@@ -864,7 +927,7 @@ class AuroraService:
                 mu_artifacts=requested_mu,
                 usb3_right=usb3_right,
                 usb3_left=usb3_left,
-            usb4_left=usb4_left,
+                usb4_left=usb4_left,
             )
             if not validation["valid"]:
                 raise RuntimeError(validation["output"])

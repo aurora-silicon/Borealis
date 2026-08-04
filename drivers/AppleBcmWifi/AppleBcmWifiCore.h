@@ -1413,11 +1413,28 @@ enum apple_bcm_wifi_device_liveness {
 #define APPLE_BCM_WIFI_PCI_STATUS_ERROR_MASK 0xf900u
 /* PCI Express Link Status, bit 13: Data Link Layer Link Active. */
 #define APPLE_BCM_WIFI_PCIE_LINK_ACTIVE 0x2000u
+/* PCI Express Link Capabilities, bit 20: Data Link Layer Link Active
+ * Reporting Capable. Link Status bit 13 is only DEFINED when this is set
+ * (PCIe Base spec, Link Capabilities); on a port that does not implement the
+ * feature the status bit reads 0 forever, up or down. */
+#define APPLE_BCM_WIFI_PCIE_LINK_ACTIVE_REPORTING 0x00100000u
 
 /*
  * Returns an enum apple_bcm_wifi_device_liveness. LinkStatusValid is 0 when
  * the PCI Express capability could not be located, in which case the link is
  * simply not part of the verdict rather than assumed good or bad.
+ *
+ * LinkCapabilities is the dword at capability + 0x0C, and it GATES the
+ * LINK_DOWN verdict. MEASURED 2026-08-03 on the live J414s, 0.29.0.0, the
+ * first boot whose completion poll ever ran the liveness ladder with the
+ * function healthy: Link Status read 0x1012 -- bit 13 clear -- on the same
+ * iteration whose config reads answered vendor/device 0x443414e4, a clean
+ * command/status 0x00100406 and an intact BAR2. A link that is actually down
+ * cannot complete a config cycle to the endpoint at all (that is
+ * FUNCTION_GONE's all-ones signature), so bit-13-clear alongside working
+ * config space means the bit is not implemented, not that the link is down.
+ * The old contract read that state as LINK_DOWN and blinded all 100 poll
+ * iterations of a boot whose firmware image was verified resident in RAM.
  *
  * OK and ERROR_LATCHED both mean "a BAR access may be attempted"; every other
  * value means it may not.
@@ -1427,7 +1444,8 @@ uint32_t AppleBcmWifiClassifyDeviceLiveness(uint32_t VendorDevice,
                                             uint32_t Bar2Base,
                                             uint32_t ExpectedBar2Base,
                                             uint32_t LinkStatus,
-                                            int LinkStatusValid);
+                                            int LinkStatusValid,
+                                            uint32_t LinkCapabilities);
 
 /* PCI Status bit 11, Signaled Target Abort: THIS function aborted a
  * transaction someone else initiated. Distinct from bit 13, Received Master

@@ -1175,6 +1175,343 @@ static void test_t600x_uses_g13_selector(void)
      * extern's shape against. */
 }
 
+/* --------------------------------------------------------------------
+ * The preboot handoff gate. These are the tests that make the difference
+ * between "the blobs are non-zero" and "the blobs are the ones this driver
+ * was built for", so each one names the wrong-thing it rejects.
+ * -------------------------------------------------------------------- */
+
+struct handoff_fixture {
+    uint8_t *hwdata_a;
+    uint8_t *hwdata_b;
+    uint8_t *globals;
+};
+
+static void handoff_fixture_free(struct handoff_fixture *f)
+{
+    free(f->hwdata_a);
+    free(f->hwdata_b);
+    free(f->globals);
+    f->hwdata_a = f->hwdata_b = f->globals = NULL;
+}
+
+static void handoff_seal(struct ntasi_agx_handoff_stamp_v1 *stamp)
+{
+    stamp->stamp_crc32 = 0u;
+    stamp->stamp_crc32 =
+        ntasi_agx_initdata_handoff_crc32(stamp, sizeof(*stamp));
+}
+
+/* Build the exact shape a healthy m1n1 G14X/13.5 run publishes. */
+static int handoff_fixture_build(struct handoff_fixture *f)
+{
+    static const size_t map_size[3] = {
+        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE,
+        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE,
+        NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE,
+    };
+    static const size_t payload[3] = {
+        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
+        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+        NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE,
+    };
+    uint8_t *aperture[3];
+    struct ntasi_agx_handoff_stamp_v1 stamp;
+    uint32_t crc[3];
+    size_t role;
+    size_t index;
+
+    f->hwdata_a = calloc(1, map_size[0]);
+    f->hwdata_b = calloc(1, map_size[1]);
+    f->globals = calloc(1, map_size[2]);
+    if (!f->hwdata_a || !f->hwdata_b || !f->globals)
+        return -1;
+    aperture[0] = f->hwdata_a;
+    aperture[1] = f->hwdata_b;
+    aperture[2] = f->globals;
+
+    for (role = 0; role < 3; role++) {
+        for (index = 0; index < payload[role]; index++)
+            aperture[role][index] = (uint8_t)(0x11u * (role + 1u) + index);
+        crc[role] = ntasi_agx_initdata_handoff_crc32(aperture[role],
+                                                     payload[role]);
+    }
+
+    memset(&stamp, 0, sizeof(stamp));
+    stamp.signature = NTASI_AGX_HANDOFF_SIGNATURE;
+    stamp.version = NTASI_AGX_HANDOFF_VERSION;
+    stamp.structure_size = NTASI_AGX_HANDOFF_STAMP_SIZE;
+    stamp.generator_abi = NTASI_AGX_HANDOFF_GENERATOR_ABI;
+    stamp.chip_id = NTASI_AGX_HANDOFF_EXPECT_CHIP_ID;
+    stamp.gpu_gen = NTASI_AGX_HANDOFF_EXPECT_GPU_GEN;
+    stamp.gpu_variant = NTASI_AGX_HANDOFF_EXPECT_GPU_VARIANT;
+    stamp.gpu_core = NTASI_AGX_HANDOFF_EXPECT_GPU_CORE;
+    stamp.gpu_rev_id = 4u;
+    stamp.num_cores = 19u;
+    stamp.firmware_compat_maj = NTASI_AGX_HANDOFF_EXPECT_FW_MAJ;
+    stamp.firmware_compat_min = NTASI_AGX_HANDOFF_EXPECT_FW_MIN;
+    stamp.builder_arm = NTASI_AGX_HANDOFF_BUILDER_G14X_V13_5;
+    stamp.hwdata_a_size = NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE;
+    stamp.hwdata_b_size = NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE;
+    stamp.globals_size = NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE;
+    stamp.hwdata_a_map_size = NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE;
+    stamp.hwdata_b_map_size = NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE;
+    stamp.globals_map_size = NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE;
+    stamp.reservation_base = 0x103fbdc000ull;
+    stamp.reservation_size = 0x24000ull;
+    stamp.hwdata_a_base = 0x103fbdc000ull;
+    stamp.hwdata_b_base = 0x103fbe4000ull;
+    stamp.globals_base = 0x103fbe8000ull;
+    stamp.hwdata_a_crc32 = crc[0];
+    stamp.hwdata_b_crc32 = crc[1];
+    stamp.globals_crc32 = crc[2];
+
+    for (role = 0; role < 3; role++) {
+        size_t offset = ntasi_agx_initdata_handoff_stamp_offset(map_size[role],
+                                                                 payload[role]);
+        if (offset == 0u)
+            return -1;
+        stamp.role = (uint32_t)role;
+        handoff_seal(&stamp);
+        memcpy(aperture[role] + offset, &stamp, sizeof(stamp));
+    }
+    return 0;
+}
+
+static int handoff_validate(const struct handoff_fixture *f,
+                            struct ntasi_agx_handoff_stamp_v1 *out)
+{
+    return ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+        f->hwdata_a, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE,
+        f->hwdata_b, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE,
+        f->globals, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE, out);
+}
+
+static struct ntasi_agx_handoff_stamp_v1 *handoff_stamp_at(uint8_t *aperture,
+                                                            size_t map_size)
+{
+    return (struct ntasi_agx_handoff_stamp_v1 *)(aperture + map_size -
+                                                 NTASI_AGX_HANDOFF_STAMP_SIZE);
+}
+
+static void test_handoff_stamp_geometry(void)
+{
+    check(sizeof(struct ntasi_agx_handoff_stamp_v1) ==
+              NTASI_AGX_HANDOFF_STAMP_SIZE,
+          "handoff stamp is exactly 160 packed bytes");
+
+    /* The stamp must sit strictly past the payload in all three apertures.
+     * If it did not, the has-data scan would be reading stamp bytes and an
+     * all-zero payload would look populated -- reintroducing exactly the
+     * defect the stamp exists to remove. */
+    check(ntasi_agx_initdata_handoff_stamp_offset(
+              NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE,
+              NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE) >
+              NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
+          "hw_data_a stamp sits past its payload");
+    check(ntasi_agx_initdata_handoff_stamp_offset(
+              NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE,
+              NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE) >
+              NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+          "hw_data_b stamp sits past its payload");
+    check(ntasi_agx_initdata_handoff_stamp_offset(
+              NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE,
+              NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE) >
+              NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE,
+          "globals stamp sits past its payload");
+    check(ntasi_agx_initdata_handoff_stamp_offset(0x8000u, 0x8000u) == 0u,
+          "a payload that reaches the stamp is refused, not silently trimmed");
+    check(ntasi_agx_initdata_handoff_stamp_offset(0x8000u, 0u) == 0u,
+          "an empty payload is refused");
+
+    /* zlib CRC-32 of "123456789" is the standard 0xcbf43926 check value. The
+     * host stamps with Python's zlib.crc32, so this pins the two to the same
+     * arithmetic rather than to each other's bugs. */
+    check(ntasi_agx_initdata_handoff_crc32("123456789", 9) == 0xcbf43926u,
+          "handoff CRC32 is the standard zlib/PNG CRC-32");
+}
+
+static void test_handoff_accepts_only_its_own_variant(void)
+{
+    struct handoff_fixture f = {NULL, NULL, NULL};
+    struct ntasi_agx_handoff_stamp_v1 out;
+    struct ntasi_agx_handoff_stamp_v1 *stamp;
+
+    if (handoff_fixture_build(&f) != 0) {
+        check(0, "handoff fixture allocation");
+        handoff_fixture_free(&f);
+        return;
+    }
+
+    check(handoff_validate(&f, &out) == NTASI_AGX_INITDATA_HANDOFF_OK,
+          "a correctly stamped G14X/13.5 handoff is accepted");
+    check(out.builder_arm == NTASI_AGX_HANDOFF_BUILDER_G14X_V13_5 &&
+              out.num_cores == 19u && out.gpu_rev_id == 4u,
+          "the accepted stamp is reported back to the caller");
+
+    /* THE CENTRAL TEST. Non-zero blobs stamped for another GPU variant or
+     * another firmware version must be refused, because handing AGX firmware
+     * the wrong initdata graph crashes it unrecoverably. Each perturbation is
+     * applied to ALL THREE stamps, i.e. a fully self-consistent handoff that
+     * simply is not ours -- if only one stamp were changed the incoherence
+     * check would catch it and this test would prove nothing. */
+    {
+        static const struct {
+            size_t offset;
+            uint32_t value;
+            const char *what;
+        } perturbations[] = {
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, builder_arm),
+             NTASI_AGX_HANDOFF_BUILDER_G14_V13_5,
+             "G14G/13.5 initdata (same firmware, different variant) refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, builder_arm),
+             NTASI_AGX_HANDOFF_BUILDER_G13_V12_3,
+             "G13/12.3 initdata refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, firmware_compat_min),
+             3u, "firmware 13.3 initdata refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, firmware_compat_maj),
+             12u, "firmware 12.x initdata refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, gpu_variant),
+             (uint32_t)'C', "G14C variant initdata refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, gpu_gen), 13u,
+             "G13 generation initdata refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, gpu_core), 17u,
+             "G14C core initdata refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, chip_id), 0x6021u,
+             "T6021 initdata refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, generator_abi), 2u,
+             "a newer generator ABI refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, hwdata_a_size),
+             0x6c30u, "a different HwDataA payload length refused"},
+            {offsetof(struct ntasi_agx_handoff_stamp_v1, globals_size),
+             0x17000u, "a different Globals payload length refused"},
+        };
+        size_t index;
+        uint8_t *apertures[3];
+        size_t map_sizes[3];
+        size_t role;
+
+        apertures[0] = f.hwdata_a;
+        apertures[1] = f.hwdata_b;
+        apertures[2] = f.globals;
+        map_sizes[0] = NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE;
+        map_sizes[1] = NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE;
+        map_sizes[2] = NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE;
+
+        for (index = 0;
+             index < sizeof(perturbations) / sizeof(perturbations[0]);
+             index++) {
+            uint32_t saved[3];
+
+            for (role = 0; role < 3; role++) {
+                stamp = handoff_stamp_at(apertures[role], map_sizes[role]);
+                memcpy(&saved[role],
+                       (uint8_t *)stamp + perturbations[index].offset,
+                       sizeof(uint32_t));
+                memcpy((uint8_t *)stamp + perturbations[index].offset,
+                       &perturbations[index].value, sizeof(uint32_t));
+                handoff_seal(stamp);
+            }
+            check(handoff_validate(&f, NULL) ==
+                      NTASI_AGX_INITDATA_HANDOFF_ERR_VARIANT,
+                  perturbations[index].what);
+            for (role = 0; role < 3; role++) {
+                stamp = handoff_stamp_at(apertures[role], map_sizes[role]);
+                memcpy((uint8_t *)stamp + perturbations[index].offset,
+                       &saved[role], sizeof(uint32_t));
+                handoff_seal(stamp);
+            }
+        }
+        check(handoff_validate(&f, NULL) == NTASI_AGX_INITDATA_HANDOFF_OK,
+              "the fixture is restored between perturbations");
+    }
+
+    handoff_fixture_free(&f);
+}
+
+static void test_handoff_rejects_placeholders_and_tampering(void)
+{
+    struct handoff_fixture f = {NULL, NULL, NULL};
+    struct ntasi_agx_handoff_stamp_v1 *stamp;
+
+    if (handoff_fixture_build(&f) != 0) {
+        check(0, "handoff fixture allocation");
+        handoff_fixture_free(&f);
+        return;
+    }
+
+    check(ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+              f.hwdata_a, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE - 1u,
+              f.hwdata_b, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE,
+              f.globals, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE,
+              NULL) == NTASI_AGX_INITDATA_HANDOFF_ERR_ARGUMENT,
+          "an aperture that is not the published length is refused");
+    check(ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+              NULL, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE, f.hwdata_b,
+              NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE, f.globals,
+              NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE, NULL) ==
+              NTASI_AGX_INITDATA_HANDOFF_ERR_ARGUMENT,
+          "a null aperture is refused");
+
+    /* One byte of payload changed with the stamp left alone: still non-zero,
+     * still correctly identified, and still wrong. */
+    f.globals[0x100] ^= 0xffu;
+    check(handoff_validate(&f, NULL) == NTASI_AGX_INITDATA_HANDOFF_ERR_CONTENT,
+          "a single flipped payload byte is caught by the payload CRC32");
+    f.globals[0x100] ^= 0xffu;
+    check(handoff_validate(&f, NULL) == NTASI_AGX_INITDATA_HANDOFF_OK,
+          "restoring the byte restores acceptance");
+
+    /* Three apertures from different runs. */
+    stamp = handoff_stamp_at(f.globals,
+                             NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE);
+    stamp->num_cores ^= 1u;
+    handoff_seal(stamp);
+    check(handoff_validate(&f, NULL) ==
+              NTASI_AGX_INITDATA_HANDOFF_ERR_INCOHERENT,
+          "a globals stamp from a different run is refused");
+    stamp->num_cores ^= 1u;
+    handoff_seal(stamp);
+
+    /* A stamp whose CRC was not recomputed after tampering. */
+    stamp->gpu_rev_id ^= 1u;
+    check(handoff_validate(&f, NULL) == NTASI_AGX_INITDATA_HANDOFF_ERR_STAMP,
+          "an unsealed (CRC-stale) stamp is refused");
+    stamp->gpu_rev_id ^= 1u;
+
+    /* Mu's zero-filled placeholder: distinct verdict, not a stamp error, so
+     * the expected-and-harmless case stays distinguishable in the log from
+     * the dangerous one. */
+    memset(f.hwdata_b, 0, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE);
+    check(handoff_validate(&f, NULL) ==
+              NTASI_AGX_INITDATA_HANDOFF_ERR_PLACEHOLDER,
+          "an all-zero aperture reports PLACEHOLDER, not a stamp error");
+
+    /* And the one that would silently defeat everything: a stamp present in
+     * an otherwise-empty aperture must NOT make it look populated. */
+    {
+        struct ntasi_agx_handoff_stamp_v1 lone;
+
+        memset(&lone, 0, sizeof(lone));
+        lone.signature = NTASI_AGX_HANDOFF_SIGNATURE;
+        lone.version = NTASI_AGX_HANDOFF_VERSION;
+        lone.structure_size = NTASI_AGX_HANDOFF_STAMP_SIZE;
+        lone.generator_abi = NTASI_AGX_HANDOFF_GENERATOR_ABI;
+        lone.role = NTASI_AGX_HANDOFF_ROLE_HWDATA_B;
+        handoff_seal(&lone);
+        memcpy(f.hwdata_b +
+                   ntasi_agx_initdata_handoff_stamp_offset(
+                       NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE,
+                       NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE),
+               &lone, sizeof(lone));
+        check(handoff_validate(&f, NULL) ==
+                  NTASI_AGX_INITDATA_HANDOFF_ERR_PLACEHOLDER,
+              "a stamp cannot make an empty payload look populated");
+    }
+
+    handoff_fixture_free(&f);
+}
+
 int main(void)
 {
     test_runtime_offsets();
@@ -1188,6 +1525,9 @@ int main(void)
     test_g14x_v13_5_allocation_plan();
     test_g14x_v13_5_channel_layout();
     test_t600x_uses_g13_selector();
+    test_handoff_stamp_geometry();
+    test_handoff_accepts_only_its_own_variant();
+    test_handoff_rejects_placeholders_and_tampering();
 
     if (failures > 0) {
         printf("agx-initdata: %d check(s) FAILED\n", failures);

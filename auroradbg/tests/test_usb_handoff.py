@@ -73,7 +73,15 @@ class UsbHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no plug"):
             install(hv, environment={"AURORADBG_USB3_RIGHT": "1"})
 
-        self.assertEqual([call[0] for call in proxy.calls], [P_ATCPHY_READ_LINK_STATE])
+        # Assert the PROPERTY (nothing was armed or applied), not an exact
+        # call list. The exact-sequence form broke the moment a version-skew
+        # probe was added ahead of the read -- a brittle assertion that had to
+        # be edited for a change that did not violate what it was protecting.
+        # Every request must still be the read-only link-state opcode.
+        opcodes = [call[0] for call in proxy.calls]
+        self.assertEqual(set(opcodes), {P_ATCPHY_READ_LINK_STATE})
+        self.assertNotIn(P_ATCPHY_ARM_GUEST_MODE, opcodes)
+        self.assertNotIn(P_ATCPHY_APPLY_MODE, opcodes)
 
     def test_measured_flipped_port_arms_and_applies_deferred(self):
         raw = LINK_STATE_VALID | (0xF1 << 32) | 0x21
@@ -132,7 +140,10 @@ class UsbHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "negotiated USB4"):
             install(hv, environment={"AURORADBG_USB3_RIGHT": "1"})
 
-        self.assertEqual([call[0] for call in proxy.calls], [P_ATCPHY_READ_LINK_STATE])
+        opcodes = [call[0] for call in proxy.calls]
+        self.assertEqual(set(opcodes), {P_ATCPHY_READ_LINK_STATE})
+        self.assertNotIn(P_ATCPHY_ARM_GUEST_MODE, opcodes)
+        self.assertNotIn(P_ATCPHY_APPLY_MODE, opcodes)
 
 
 if __name__ == "__main__":

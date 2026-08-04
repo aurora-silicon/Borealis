@@ -603,6 +603,20 @@
  */
 #define APPLE_BCM_WIFI_REG_BACKPLANE_ROUTE L"TcmBackplaneRoute"
 #define APPLE_BCM_WIFI_REG_BACKPLANE_BASE L"TcmBackplaneBase"
+/*
+ * How long the completion poll waits for the firmware to overwrite the
+ * top-of-RAM word, in milliseconds. Default APPLE_BCM_WIFI_FW_UP_TIMEOUT_MS
+ * (5000, brcmfmac's BRCMF_PCIE_FW_UP_TIMEOUT), clamped to [1000, 60000].
+ *
+ * WHY A KNOB. MEASURED 2026-08-03 (0.29.0.0): the signed firmware DID come
+ * up -- a later start found the top-of-RAM word changed to 0x00421800, a
+ * plausible shared-info address inside the RAM window -- but the 5-second
+ * poll of that boot never read the word (the liveness gate misclassified an
+ * unimplemented DLLLA bit as a down link), so the publish LATENCY of this
+ * part's signed boot has never actually been measured. If it exceeds 5
+ * seconds, this knob is one registry write instead of a rebuild.
+ */
+#define APPLE_BCM_WIFI_REG_FW_UP_TIMEOUT L"FwUpTimeoutMs"
 
 /*
  * The word written and expected back by the round-trip probe, and its
@@ -699,6 +713,9 @@
 /* Within the PCI Express capability: Link Control (low half) / Link Status
  * (high half) share the dword at capability + 0x10. */
 #define APPLE_BCM_WIFI_PCIE_CAP_LINK_CONTROL_STATUS 0x10u
+/* Link Capabilities, capability + 0x0C. Bit 20 is DLL Link Active Reporting
+ * Capable, which gates whether Link Status bit 13 means anything at all. */
+#define APPLE_BCM_WIFI_PCIE_CAP_LINK_CAPABILITIES 0x0cu
 #define APPLE_BCM_WIFI_PCI_CAP_WALK_MAX 48u
 
 /*
@@ -878,6 +895,20 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     BOOLEAN Pcie2WindowLatched;
 
     /*
+     * TRUE once the FIXED BAR0+0x2000 PCIe2 aperture has been cross-checked
+     * against the windowed path on THIS boot (AppleBcmWifiHwVerifyFixedPcie2
+     * Aperture()). The backplane TCM backend cannot latch the config-0x80
+     * window -- latching would take the only route to TCM away -- so its
+     * doorbell/mailbox accesses go through the fixed aperture instead, and
+     * only after this verification. m1n1's tracer decodes BAR0+0x2000..0x2fff
+     * as the PCIe2 core on this part (trace_wlan.py:547-560), and
+     * AppleBcmWifiHwProbeMailbox() has read through it on every completion
+     * poll since 0.15.0.0 without incident; this flag records that the
+     * equality was MEASURED again on the boot that relies on it.
+     */
+    BOOLEAN FixedPcie2Verified;
+
+    /*
      * How many times config 0x80 did not read back the value just written,
      * even after the rewrite brcmf_pcie_select_core() performs. Advisory --
      * see the long note on AppleBcmWifiSelectBackplaneWindow(). Reported in
@@ -913,6 +944,19 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
      * network stack is ever done while it is held.
      */
     KSPIN_LOCK SubmitLock;
+
+    /*
+     * The submission lock for the BACKPLANE TCM backend, where publishing the
+     * write index is a config-space window move and therefore PASSIVE_LEVEL
+     * only. KeAcquireSpinLock raises to DISPATCH_LEVEL, which would make the
+     * index publish refuse INSIDE the critical section -- so on that backend
+     * the same critical section is guarded by this KMUTEX instead (mutex
+     * acquisition leaves the thread at PASSIVE_LEVEL), and a submit attempted
+     * above PASSIVE_LEVEL is refused as backpressure before any state is
+     * touched. Only one of the two locks is ever in use on a given start,
+     * selected once by the backend decision.
+     */
+    KMUTEX SubmitMutex;
 
     /* Rings. */
     APPLE_BCM_WIFI_RING CommonRings[APPLE_BCM_WIFI_COMMON_RING_COUNT];
@@ -1090,6 +1134,17 @@ VOID AppleBcmWifiHwDpc(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 /* Drains the D2H rings once without touching the interrupt mask; used by the
  * polled fallback and by the bounded IOCTL wait. */
 VOID AppleBcmWifiHwServiceRings(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/*
+ * One tick of the PASSIVE-LEVEL poll fallback (AppleBcmWifiEvtPollTimer):
+ * drains the D2H rings and consumes any pending device-to-host mailbox data.
+ * PASSIVE_LEVEL only -- on the backplane TCM backend every ring-index access
+ * is a config-space window move. Returns the number of completions serviced
+ * so the timer can self-demote on idleness exactly the way the measured
+ * Bluetooth timer does.
+ */
+ULONG AppleBcmWifiHwPollService(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* Post one TX frame onto the flow ring. Copies into an arena bounce buffer.

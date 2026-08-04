@@ -1224,6 +1224,202 @@ AppleBcmWifiEvtInterruptDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject)
 }
 
 /* ==========================================================================
+ * The PASSIVE-LEVEL completion-ring poll fallback.
+ *
+ * Mirrored from the MEASURED AppleBcmBluetooth design rather than invented:
+ * on this platform MSI has never delivered (Bluetooth's live record:
+ * InterruptCount=0, DrainFromDpc=0, PolledFallbackUsed=1, DrainFromTimer=
+ * 4514 -- the radio works BECAUSE a timer drains its rings), and Wi-Fi's own
+ * bounded waits only poll while an IOCTL is in flight, so without this timer
+ * every unsolicited completion -- scan results, firmware events, RX -- sits
+ * in the ring until the next command happens by.
+ *
+ * The callback runs at PASSIVE_LEVEL because on the backplane TCM backend a
+ * ring-index access is a config-space window move; KMDF refuses periodic
+ * passive timers, so the timer is one-shot and re-arms itself, and
+ * PollStopping closes the stop-vs-re-arm race a periodic timer never has.
+ * ========================================================================== */
+
+/*
+ * Bluetooth's clamp, semantics preserved exactly: an ABSENT value answers the
+ * ACTIVE default; a PRESENT value keeps 0 as 0 (so the caller can refuse it
+ * by name) and is otherwise floored and capped.
+ */
+static ULONG
+AppleBcmWifiClampPollIntervalMs(ULONG Requested, ULONG Present)
+{
+    if (!Present)
+        return APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS;
+    if (Requested == 0)
+        return 0;
+    if (Requested < APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS)
+        return APPLE_BCM_WIFI_POLL_INTERVAL_FLOOR_MS;
+    if (Requested > APPLE_BCM_WIFI_POLL_INTERVAL_CAP_MS)
+        return APPLE_BCM_WIFI_POLL_INTERVAL_CAP_MS;
+    return Requested;
+}
+
+static ULONG
+AppleBcmWifiReadDriverDword(WDFDEVICE Device, PCUNICODE_STRING Name,
+                            ULONG Default, BOOLEAN *Present)
+{
+    WDFKEY key;
+    ULONG value = Default;
+
+    if (Present != NULL)
+        *Present = FALSE;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER,
+                                             KEY_READ,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return Default;
+    if (NT_SUCCESS(WdfRegistryQueryULong(key, Name, &value))) {
+        if (Present != NULL)
+            *Present = TRUE;
+    } else {
+        value = Default;
+    }
+    WdfRegistryClose(key);
+    return value;
+}
+
+static VOID
+AppleBcmWifiCreatePollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                            WDFDEVICE Device)
+{
+    DECLARE_CONST_UNICODE_STRING(pollName, L"PollIntervalMs");
+    DECLARE_CONST_UNICODE_STRING(idleName, L"PollIdleIntervalMs");
+    WDF_TIMER_CONFIG timerConfig;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    BOOLEAN present = FALSE;
+    ULONG requested;
+    NTSTATUS status;
+
+    requested = AppleBcmWifiReadDriverDword(
+        Device, &pollName, APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS, &present);
+    Context->PollIntervalMs =
+        AppleBcmWifiClampPollIntervalMs(requested, present ? 1u : 0u);
+    /*
+     * AN EXPLICIT PollIntervalMs=0 IS REFUSED, from day one. Bluetooth
+     * learned this on hardware (2026-08-03): a stale 0 in the driver software
+     * key -- which survives every INF reinstall -- silently disabled its
+     * timer, and with MSI undelivered the radio then failed POST-START with
+     * every start gate green. On a platform without interrupt delivery a
+     * disabled poll is not a tuning choice, it is a deterministic datapath
+     * failure wearing one. An operator who wants the slowest supportable
+     * poll can ask for 1000.
+     */
+    if (Context->PollIntervalMs == 0) {
+        WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                "PollIntervalMs=0 is configured on this devnode and REFUSED: "
+                "with MSI undelivered on this platform a disabled poll timer "
+                "leaves unsolicited completions with no drain source at all "
+                "(measured killing the Bluetooth radio post-start, "
+                "2026-08-03). Running at the default %u ms instead\n",
+                APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS);
+        Context->PollIntervalMs = APPLE_BCM_WIFI_POLL_INTERVAL_DEFAULT_MS;
+    }
+    /*
+     * NOT routed through the clamp when ABSENT: the clamp answers the ACTIVE
+     * default (32) for any absent value -- that is its contract with the
+     * active knob -- and Bluetooth measured the composition silently
+     * demoting 512 to 32 (its live record read PollIdleIntervalMs=32 with no
+     * override anywhere in the hive). An explicit 0 stays honoured: "never
+     * demote" only ever costs wakeups.
+     */
+    present = FALSE;
+    requested = AppleBcmWifiReadDriverDword(
+        Device, &idleName, APPLE_BCM_WIFI_POLL_IDLE_DEFAULT_MS, &present);
+    Context->PollIdleIntervalMs =
+        present ? AppleBcmWifiClampPollIntervalMs(requested, 1u)
+                : APPLE_BCM_WIFI_POLL_IDLE_DEFAULT_MS;
+
+    WIFI_LOG(DPFLTR_INFO_LEVEL, "poll fallback: %lu ms active, %lu ms idle\n",
+            Context->PollIntervalMs, Context->PollIdleIntervalMs);
+
+    /* One-shot, self-re-arming: KMDF refuses periodic passive timers, and
+     * the callback must run at PASSIVE_LEVEL for the backplane TCM backend's
+     * window moves. */
+    WDF_TIMER_CONFIG_INIT(&timerConfig, AppleBcmWifiEvtPollTimer);
+    timerConfig.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = Device;
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfTimerCreate(&timerConfig, &attributes, &Context->PollTimer);
+    if (!NT_SUCCESS(status)) {
+        /* Non-fatal, exactly as in Bluetooth: the bounded IOCTL waits still
+         * poll, so bring-up completes; only unsolicited completions lose
+         * their drain, and that is logged rather than fatal. */
+        Context->PollTimer = NULL;
+        WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                "poll timer creation failed (0x%08lx); unsolicited "
+                "completions (scan results, events, RX) will only be drained "
+                "while an IOCTL wait is polling\n",
+                status);
+    }
+}
+
+static VOID
+AppleBcmWifiStartPollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    if (Context->PollTimer == NULL)
+        return;
+    Context->PollStopping = FALSE;
+    (VOID)WdfTimerStart(Context->PollTimer,
+                        WDF_REL_TIMEOUT_IN_MS(Context->PollIntervalMs));
+    WIFI_LOG(DPFLTR_INFO_LEVEL,
+            "completion-ring poll started at %lu ms\n",
+            Context->PollIntervalMs);
+}
+
+/* PASSIVE_LEVEL only (WdfTimerStop with wait). Idempotent. */
+static VOID
+AppleBcmWifiStopPollTimer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    if (Context->PollTimer == NULL)
+        return;
+    /* Order matters: the flag stops the callback's re-arm, then the stop
+     * waits out a callback already running. */
+    Context->PollStopping = TRUE;
+    (VOID)WdfTimerStop(Context->PollTimer, TRUE);
+}
+
+VOID
+AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetContext(WdfTimerGetParentObject(Timer));
+    ULONG interval;
+
+    if (context->PollStopping)
+        return;
+    (VOID)InterlockedIncrement(&context->PollTicks);
+    (VOID)AppleBcmWifiHwPollService(context);
+
+    /*
+     * BACK OFF THE MOMENT MSI PROVES ITSELF -- Bluetooth's demotion,
+     * verbatim. The timer is not stopped outright: an interrupt path that
+     * works for command replies and drops one unsolicited message would
+     * strand exactly the completion this timer exists to deliver, so it
+     * demotes to a bounded safety net instead. An explicit
+     * PollIdleIntervalMs=0 means "never demote" and is honoured.
+     */
+    if (!context->PollTimerBackedOff && context->PollIdleIntervalMs != 0 &&
+        InterlockedCompareExchange(&context->Hardware.InterruptsClaimed, 0,
+                                   0) > 0) {
+        context->PollTimerBackedOff = TRUE;
+        WIFI_LOG(DPFLTR_INFO_LEVEL,
+                "MSI delivery confirmed (%ld claimed); the completion-ring "
+                "poll backs off from %lu ms to %lu ms\n",
+                context->Hardware.InterruptsClaimed, context->PollIntervalMs,
+                context->PollIdleIntervalMs);
+    }
+    interval = context->PollTimerBackedOff ? context->PollIdleIntervalMs
+                                           : context->PollIntervalMs;
+    if (!context->PollStopping)
+        (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(interval));
+}
+
+/* ==========================================================================
  * DriverEntry / AddDevice
  * ========================================================================== */
 
@@ -1326,6 +1522,9 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
                 APPLE_BCM_WIFI_ADD_STEP_INTERRUPT_CREATE, status);
             return status;
         }
+        /* The poll fallback that drains completions when that interrupt
+         * never fires -- which on this platform is the measured norm. */
+        AppleBcmWifiCreatePollTimer(context, device);
     }
 
     WIFI_DEVICE_CONFIG_INIT(&wifiConfig, WDI_VERSION_LATEST,
@@ -1950,6 +2149,13 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
 
     /*
+     * Start draining completions NOW, before the first command is issued:
+     * the bounded IOCTL wait polls for its own answer, but any unsolicited
+     * message the firmware sends between commands has only this timer.
+     */
+    AppleBcmWifiStartPollTimer(Context);
+
+    /*
      * The first real proof that the firmware is alive and the msgbuf channel
      * works end to end: a command in, a matching completion out. This is now
      * also the first honest MSI measurement, because the interrupt is
@@ -2034,6 +2240,7 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
                                    "AppleBcmWifi");
 
     if (!NT_SUCCESS(status)) {
+        AppleBcmWifiStopPollTimer(context);
         AppleBcmWifiHwStop(context);
         context->StartTelemetry.terminal_status = (int32_t)status;
         AppleBcmWifiPublishTelemetry(context, TRUE);
@@ -2087,6 +2294,13 @@ AppleBcmWifiEvtReleaseHardware(WDFDEVICE Device,
                                  APPLE_BCM_WIFI_TEARDOWN_RELEASE_ENTERED);
 
     if (!context->SyntheticDevice) {
+        /*
+         * The poll timer first: its callback touches the rings and (on the
+         * backplane backend) the config-space window, and both are about to
+         * be torn down. Stop-with-wait is legal here (PASSIVE_LEVEL) and
+         * PollStopping closes the callback's re-arm race.
+         */
+        AppleBcmWifiStopPollTimer(context);
         /*
          * Quiesce the device and hand the DART mappings back BEFORE the BARs
          * go away. The provider holds this function's client slot and its

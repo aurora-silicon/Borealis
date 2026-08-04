@@ -549,9 +549,19 @@ AppleBcmBtPersistTelemetry(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                                              0, 0),
         (uint16_t)InterlockedCompareExchange(
             &Context->MalformedCompletionLength, 0, 0),
-        /* 1 = the corrected mapped-pool read is the one compiled in. A record
-         * that says 2 came off a build with the 2026-08-02 defect. */
-        (uint8_t)1);
+        /*
+         * DYNAMIC since 0.20.0.0: 0 = no inbound ACL delivered yet, 1 = the
+         * last delivered frame came from the mapped pool, 2 = from the
+         * completion footer. Until 0.19.0.0 this was hard-coded 1 as a
+         * "corrected build" marker, which baked in the assumption the mapped
+         * pool is the only inbound ACL location -- the exact assumption the
+         * 2026-08-03 DualSense session measured to be false (the BCM4388
+         * delivers small frames in the completion footer, flags bit clear).
+         * Records from 0.16.0.0-0.19.0.0 always read 1 here regardless of
+         * what actually happened.
+         */
+        (uint8_t)InterlockedCompareExchange(&Context->AclPayloadSourceLast, 0,
+                                            0));
     /*
      * ..and what the periodic poll cost. Ticks against SkippedIdle is the
      * whole answer to "is this timer expensive": a skipped tick took no lock,
@@ -3875,76 +3885,112 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                             completion->Length, HciPacketEvent);
                 } else if (completion->RingId == AppleBcmBtAclD2H) {
                     /*
-                     * INBOUND ACL LIVES IN THE MAPPED POOL, NOT IN THE
-                     * COMPLETION FOOTER. THIS IS THE 2026-08-02 ROOT CAUSE.
+                     * WHERE AN INBOUND ACL PAYLOAD LIVES IS DECIDED BY THE
+                     * COMPLETION'S OWN FLAGS, PER FRAME -- NOT BY THE RING.
                      *
-                     * The ACL device-to-host ring is created with FooterSize 0
-                     * and MappedPayloadSize 1028: AppleBcmBtCreateTransferRing
-                     * ById's D2hBuffersOnly arm lends the controller 128
-                     * buffers out of the ACL D2H pool, each addressed by the
-                     * entry index that the completion's message id carries
-                     * back. Nothing is ever written into the completion entry
-                     * itself.
+                     * Two measured defects, one branch:
                      *
-                     * This branch used to read `payload` -- the completion
-                     * FOOTER, which is the expression the HCI EVENT ring
-                     * correctly uses because both rings report into completion
-                     * ring 2. So every inbound ACL frame Windows received was
-                     * 260 bytes of stale ring memory and the frame the
-                     * controller had actually delivered was never read.
+                     * 2026-08-02: this branch read the completion FOOTER
+                     * unconditionally, and every frame the controller had
+                     * DMA'd into the mapped pool was replaced by 260 bytes of
+                     * stale ring memory.
                      *
-                     * Secure Simple Pairing is carried entirely in HCI events,
-                     * so bonding an iPhone still worked. Everything that rides
-                     * on ACL -- L2CAP signalling, SDP, the HID channels a
-                     * DualSense needs -- received garbage, which is why that
-                     * controller never connected and why a pairing UI fed
-                     * malformed L2CAP could fault outright.
+                     * 2026-08-03: the correction read the MAPPED POOL
+                     * unconditionally, and a DualSense session's entire
+                     * inbound ACL stream -- eight frames, the first one 20
+                     * bytes (the exact size of an L2CAP Information Response,
+                     * the first thing a remote answers) -- was destroyed as
+                     * "malformed": MalformedCompletionCount=8 with
+                     * MalformedCompletionRing=6, InboundAclDelivered=0,
+                     * AclFromMappedPoolCount=0, MaxAclFrameLength=0. HID
+                     * input rides on ACL, so the pad paired (SSP is pure HCI
+                     * events), registered nothing, and was dropped by link
+                     * supervision.
                      *
-                     * The old length guard was `completion->Length <=
-                     * config->FooterSize`, i.e. the EVENT ring's 260, so every
-                     * ACL frame above 260 bytes additionally fell out of the
-                     * if/else with no counter at all. Both halves are fixed
-                     * here, and both are now counted.
+                     * The authority is bcm4377_handle_event
+                     * (hci_bcm4377.c:670-683): the mapped-pool read happens
+                     * ONLY when the completion carries
+                     * BCM4377_XFER_RING_FLAG_PAYLOAD_MAPPED; otherwise the
+                     * payload is IN THE COMPLETION FOOTER, message id and all.
+                     * The controller's own H2D convention
+                     * (hci_bcm4377.c:928-935) is footer-when-it-fits,
+                     * mapped-when-it-does-not, and the D2H direction is
+                     * symmetric: a 20-byte L2CAP response fits the event
+                     * ring's 260-byte footer easily, so small ACL arrives
+                     * with the flag CLEAR. Both sources are now honoured,
+                     * validated identically, and recorded distinctly --
+                     * AclPayloadSource says which one the LAST delivered
+                     * frame used, and a malformed trace entry carries the
+                     * completion's raw Flags byte in its EventCode slot so
+                     * the next unplaceable completion names its own shape.
                      */
                     const APPLE_BCM_BT_TRANSFER_RING_CONFIG *aclConfig =
                         AppleBcmBtGetTransferRingConfig(AppleBcmBtAclD2H);
                     UCHAR slot = 0;
-                    PUCHAR pool = AppleBcmBtAclPoolVirtual(Context, FALSE);
+                    PUCHAR aclData = NULL;
                     ULONG aclLength = completion->Length;
+                    USHORT traceSlot = 0xffffu;
                     BOOLEAN truncated = FALSE;
+                    BOOLEAN fromPool = FALSE;
 
-                    if (aclConfig == NULL || pool == NULL ||
-                        aclConfig->MappedPayloadSize == 0 ||
-                        !AppleBcmBtDecodeMessageId(completion->MessageId,
-                                                   Context->AclGeneration,
-                                                   aclConfig->EntryCount,
-                                                   &slot)) {
+                    if ((completion->Flags &
+                         APPLE_BCM_BT_XFER_PAYLOAD_MAPPED) != 0) {
+                        PUCHAR pool = AppleBcmBtAclPoolVirtual(Context, FALSE);
+
+                        if (aclConfig != NULL && pool != NULL &&
+                            aclConfig->MappedPayloadSize != 0 &&
+                            AppleBcmBtDecodeMessageId(completion->MessageId,
+                                                      Context->AclGeneration,
+                                                      aclConfig->EntryCount,
+                                                      &slot)) {
+                            aclData = pool +
+                                      (ULONG)slot * aclConfig->MappedPayloadSize;
+                            traceSlot = slot;
+                            fromPool = TRUE;
+                            if (aclLength > aclConfig->MappedPayloadSize) {
+                                /* The controller cannot legitimately report
+                                 * more than it was lent. Clamp, count, and
+                                 * SAY SO -- silently trusting it would read
+                                 * past the pool. */
+                                aclLength = aclConfig->MappedPayloadSize;
+                                truncated = TRUE;
+                                (VOID)InterlockedIncrement(
+                                    &Context->TruncatedFrameCount);
+                            }
+                        }
+                    } else {
+                        /*
+                         * FOOTER-DELIVERED. The payload bytes follow the
+                         * completion entry itself, bounded by THIS completion
+                         * ring's footer size -- the same bound the event
+                         * branch enforces. The message id is not a pool slot
+                         * here and is deliberately not decoded, exactly as
+                         * bcm4377_handle_event extracts it only on the mapped
+                         * path.
+                         */
+                        if (aclLength <= config->FooterSize)
+                            aclData = payload;
+                    }
+
+                    if (aclData == NULL) {
                         /*
                          * A completion this driver cannot place. Fail closed:
                          * deliver NOTHING rather than deliver the wrong
-                         * buffer, which is precisely the mistake being
-                         * repaired here. The credit is still returned below.
+                         * buffer. The credit is still returned below. The
+                         * EventCode byte of this trace entry is the
+                         * completion's raw Flags -- the one datum the
+                         * 2026-08-03 diagnosis had to reconstruct from the
+                         * reference driver instead of reading off the record.
                          */
                         AppleBcmBtNoteMalformedCompletion(
                             Context, completion->RingId,
                             (USHORT)completion->Length);
                         AppleBcmBtTraceInboundEvent(
-                            Context, 0, Source, AppleBcmBtFrameKindMalformed,
+                            Context, completion->Flags, Source,
+                            AppleBcmBtFrameKindMalformed,
                             APPLE_BCM_BT_TRACE_FLAG_DROPPED, 0,
-                            (USHORT)completion->Length, 0, 0xffffu);
+                            (USHORT)completion->Length, 0, traceSlot);
                     } else {
-                        PUCHAR aclData =
-                            pool + (ULONG)slot * aclConfig->MappedPayloadSize;
-
-                        if (aclLength > aclConfig->MappedPayloadSize) {
-                            /* The controller cannot legitimately report more
-                             * than it was lent. Clamp, count, and SAY SO --
-                             * silently trusting it would read past the pool. */
-                            aclLength = aclConfig->MappedPayloadSize;
-                            truncated = TRUE;
-                            (VOID)InterlockedIncrement(
-                                &Context->TruncatedFrameCount);
-                        }
                         AppleBcmDartArenaReadBarrier();
                         if (!AppleBcmBtValidateHciAclFrame(aclData,
                                                            aclLength)) {
@@ -3952,24 +3998,30 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                 Context, completion->RingId,
                                 (USHORT)completion->Length);
                             AppleBcmBtTraceInboundEvent(
-                                Context, 0, Source,
+                                Context, completion->Flags, Source,
                                 AppleBcmBtFrameKindMalformed,
                                 APPLE_BCM_BT_TRACE_FLAG_DROPPED, 0,
-                                (USHORT)completion->Length, 0, slot);
+                                (USHORT)completion->Length, 0, traceSlot);
                         } else {
-                            (VOID)InterlockedIncrement(
-                                &Context->AclFromMappedPoolCount);
+                            if (fromPool)
+                                (VOID)InterlockedIncrement(
+                                    &Context->AclFromMappedPoolCount);
+                            (VOID)InterlockedExchange(
+                                &Context->AclPayloadSourceLast,
+                                fromPool ? 1 : 2);
                             AppleBcmBtRaiseHighWater(
                                 &Context->MaxAclFrameLength, aclLength);
                             AppleBcmBtTraceInboundEvent(
                                 Context, aclData[0], Source,
                                 AppleBcmBtFrameKindAcl,
-                                (UCHAR)(APPLE_BCM_BT_TRACE_FLAG_FROM_POOL |
+                                (UCHAR)((fromPool
+                                             ? APPLE_BCM_BT_TRACE_FLAG_FROM_POOL
+                                             : 0u) |
                                         (truncated
                                              ? APPLE_BCM_BT_TRACE_FLAG_TRUNCATED
                                              : 0u)),
                                 0, (USHORT)completion->Length,
-                                (USHORT)aclLength, slot);
+                                (USHORT)aclLength, traceSlot);
                             AppleBcmBtEnqueueInboundFrame(
                                 Context, &Context->AclRxQueue, aclData,
                                 aclLength, HciPacketAclData);
@@ -6533,10 +6585,18 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
  * be A/B'd offline from the hive without a rebuild -- the repo's standing
  * practice for anything whose value is a hypothesis:
  *
- *   HciPollIntervalMs          REG_DWORD  0 disables the timer entirely and
- *                                         restores the pre-0.16.0.0 drain
- *                                         topology exactly. Default 1,
- *                                         clamped to 1000.
+ *   HciPollIntervalMs          REG_DWORD  Default 32, floored at 8, capped
+ *                                         at 1000. An EXPLICIT 0 -- formerly
+ *                                         "disable the timer" -- is REFUSED
+ *                                         since 0.19.0.0 and runs at the
+ *                                         default instead; see the measured
+ *                                         2026-08-03 failure at the refusal
+ *                                         site in AppleBcmBtCreatePollTimer.
+ *   HciPollIdleIntervalMs      REG_DWORD  Default 512. 0 means "never demote
+ *                                         from HciPollIntervalMs once MSI
+ *                                         proves itself" and is still
+ *                                         honoured: a faster-than-asked poll
+ *                                         only costs wakeups, never replies.
  *   TelemetryPersistIntervalMs REG_DWORD  0 stops the runtime block being
  *                                         re-persisted. Default 1000.
  *   HciStrictReplyMatch        REG_DWORD  0 restores the pre-0.16.0.0
@@ -6605,11 +6665,64 @@ AppleBcmBtCreatePollTimer(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         Device, &pollName, APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS, &present);
     Context->PollIntervalMs =
         AppleBcmBtClampPollIntervalMs(requested, present ? 1 : 0);
+    /*
+     * AN EXPLICIT HciPollIntervalMs=0 IS NO LONGER HONOURED. MEASURED
+     * 2026-08-03 on the live J414s: a stale A/B override of 0 -- set during
+     * the 0.16.0.0 latency investigation, and invisible ever since because
+     * PLUGPLAY_REGKEY_DRIVER values survive every INF reinstall -- met the
+     * 0.18.0.0 write contract and failed the radio POST-START:
+     *
+     *   Stage=21 TransportReady, every start gate green; InterruptCount=0
+     *   (MSI has never delivered on this platform); PollIntervalMs=0,
+     *   PollTicks=0; BthMini's three READ_HCIs pended while the ring was
+     *   empty, then its first command (HciLastCommandOpcode 0x0c03,
+     *   HCI_Reset) was written -- 99 written, 98 completed,
+     *   InboundEventsDelivered=0. BthMini Event 3 twice, Event 17 once,
+     *   CM_PROB_FAILED_POST_START.
+     *
+     * The 0-arm was defined as "restore the pre-0.16.0.0 drain topology
+     * exactly", and until 0.17.0.0 that was true: WRITE_HCI still drained
+     * the reply inside its own synchronous wait. 0.18.0.0 removed that wait
+     * (a host command completes when its bytes are accepted), so with the
+     * timer disabled and MSI undelivered there is NO remaining drain source
+     * after the host's write -- the DPC never fires, the command poll serves
+     * only this driver's own bring-up commands, and the read pump drains
+     * only at submission, which all happened BEFORE the write. A disabled
+     * timer is therefore no longer an A/B arm; it is a deterministic radio
+     * failure. The A/B it existed for (the 0.16.0.0 1 ms tick) is closed by
+     * the 8 ms floor and the MSI-proven backoff to the idle interval. An
+     * operator who wants the slowest supportable poll can ask for 1000.
+     */
+    if (Context->PollIntervalMs == 0) {
+        BT_LOG(DPFLTR_ERROR_LEVEL,
+              "HciPollIntervalMs=0 is configured on this devnode and REFUSED: "
+              "since the 0.18.0.0 write contract, a disabled poll timer on a "
+              "platform without MSI delivery leaves a host command's reply "
+              "with no drain source at all, and the 2026-08-03 record shows "
+              "exactly that killing the radio post-start (HCI_Reset written, "
+              "never delivered, BthMini Event 17). Running at the default "
+              "%u ms instead\n",
+              APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS);
+        Context->PollIntervalMs = APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS;
+    }
     present = FALSE;
     requested = AppleBcmBtReadDriverDword(
         Device, &idleName, APPLE_BCM_BT_POLL_IDLE_DEFAULT_MS, &present);
+    /*
+     * NOT routed through the clamp when ABSENT. AppleBcmBtClampPollIntervalMs
+     * answers the ACTIVE default (32) for any absent value -- that is its
+     * contract with the active knob -- so passing the idle default through it
+     * silently demoted 512 to 32. MEASURED 2026-08-03: the live record read
+     * PollIdleIntervalMs=32 with no HciPollIdleIntervalMs anywhere in the
+     * hive. Harmless on a boot where MSI never proves itself (the backoff
+     * never runs), but on a working-MSI boot it would poll 16x faster than
+     * designed, forever, and the record would show a number the source
+     * nowhere contains. An explicit 0 stays honoured: "never demote" only
+     * ever costs wakeups.
+     */
     Context->PollIdleIntervalMs =
-        AppleBcmBtClampPollIntervalMs(requested, present ? 1 : 0);
+        present ? AppleBcmBtClampPollIntervalMs(requested, 1)
+                : APPLE_BCM_BT_POLL_IDLE_DEFAULT_MS;
     Context->TelemetryPersistIntervalMs =
         AppleBcmBtReadDriverDword(Device, &persistName, 1000u, NULL);
     Context->StrictReplyMatch =
@@ -6621,15 +6734,6 @@ AppleBcmBtCreatePollTimer(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
           Context->PollIntervalMs, Context->PollIdleIntervalMs,
           Context->TelemetryPersistIntervalMs,
           (ULONG)Context->StrictReplyMatch);
-
-    if (Context->PollIntervalMs == 0) {
-        BT_LOG(DPFLTR_WARNING_LEVEL, "%s",
-              "HciPollIntervalMs is 0: the periodic completion-ring drain is "
-              "DISABLED. An unsolicited event will not be delivered until the "
-              "next MSI, the next host command, or the next read -- which is "
-              "the pre-0.16.0.0 behaviour this knob exists to A/B against\n");
-        return;
-    }
 
     /* The work item first: the timer's callback enqueues it, so it must exist
      * before the timer can fire. */

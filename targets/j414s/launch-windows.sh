@@ -354,6 +354,8 @@ if profile not in (
     # Mu owns ANS long enough to expose read-only Block I/O and enumerate the
     # internal GPT while retaining the normal GPU + wireless boot baseline.
     "internal-storage",
+    # Exact internal-storage handoff with only NTAS0023 publication omitted.
+    "internal-storage-gpu-noacpi",
 ):
     raise SystemExit("unified Mu manifest has an unsupported profile")
 record = manifest.get("firmware", {})
@@ -391,7 +393,8 @@ if not all(
 ANS_PROFILES = ("ans", "ans-gpu", "ans-gpu-wireless",
                 "ans-gpu-wireless-no-xhc2", "ans-wireless", "ans-live",
                 "ans-gpu-wireless-media", "ans-gpu-usb3-dual",
-                "ans-gpu-wireless-usb3-dual", "internal-storage")
+                "ans-gpu-wireless-usb3-dual", "internal-storage",
+                "internal-storage-gpu-noacpi")
 GPU_PROFILES = (
     "gpu", "ans-gpu", "gpu-wireless", "ans-gpu-wireless",
     "ans-gpu-wireless-no-xhc2", "ans-live", "media-gpu",
@@ -401,16 +404,18 @@ GPU_PROFILES = (
     "gpu-noacpi",
     "gpu-usb3-dual", "gpu-wireless-usb3-dual", "ans-gpu-usb3-dual",
     "ans-gpu-wireless-usb3-dual", "internal-storage",
+    "internal-storage-gpu-noacpi",
 )
 WIRELESS_PROFILES = ("wireless", "gpu-wireless", "ans-gpu-wireless",
                      "ans-gpu-wireless-no-xhc2", "ans-live",
                      "ans-wireless", "ans-gpu-wireless-media",
                      "ans-noacpi-gpu-wireless", "gpu-wireless-usb3-dual",
-                     "ans-gpu-wireless-usb3-dual", "internal-storage")
+                     "ans-gpu-wireless-usb3-dual", "internal-storage",
+                     "internal-storage-gpu-noacpi")
 MEDIA_PROFILES = ("media", "media-gpu", "ans-gpu-wireless-media")
 if bool(features.get("ans_publication")) != (profile in ANS_PROFILES):
     print("warning: unified Mu ANS feature/profile mismatch", file=sys.stderr)
-if profile == "internal-storage" and not all(
+if profile in ("internal-storage", "internal-storage-gpu-noacpi") and not all(
     features.get(name) is True
     for name in ("ans_dxe_bringup", "ans_block_io", "ans_live_os_handoff")
 ):
@@ -428,7 +433,10 @@ if bool(features.get("gpu_carveout_reservation")) != (profile in GPU_PROFILES):
 # publication flag disagrees with its own profile name is refused rather than
 # launched, so a "baseline" FD that actually publishes a GPU -- or a "gpu" FD
 # that silently stopped -- can never be booted under the wrong label.
-GPU_ACPI_PROFILES = tuple(p for p in GPU_PROFILES if p != "gpu-noacpi")
+GPU_ACPI_PROFILES = tuple(
+    p for p in GPU_PROFILES
+    if p not in ("gpu-noacpi", "internal-storage-gpu-noacpi")
+)
 # A manifest sealed BEFORE the NTAS0023 work has no gpu_published_gsivs key at
 # all. Such firmware legitimately reports publication False even for a gpu
 # profile, and refusing it would make every previously sealed FD unbootable --

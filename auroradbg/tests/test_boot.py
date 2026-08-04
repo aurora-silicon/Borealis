@@ -1,9 +1,12 @@
 import tempfile
+import threading
 import unittest
 import json
 import hashlib
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from auroradbg.boot import BootManager, BootRun
 from auroradbg.config import Config
@@ -128,6 +131,11 @@ class BootTests(unittest.TestCase):
             manager._environment("ans-gpu")["AURORADBG_WIRELESS"],
             "0",
         )
+
+    def test_internal_storage_gpu_noacpi_keeps_wireless_handoff(self):
+        manager = self.manager()
+        environment = manager._environment("internal-storage-gpu-noacpi")
+        self.assertEqual(environment["AURORADBG_WIRELESS"], "1")
 
     def test_wireless_profile_fails_closed_on_missing_m1n1_abi(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -341,3 +349,120 @@ class BootTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WinpeFallthroughIdentityTests(unittest.TestCase):
+    """The fall-through guard must survive a repartition.
+
+    Its most decisive marker used to be the internal ESP's GUID. When the user
+    recreates the Windows partition every GUID on that disk changes, and a
+    stale literal does not fail loudly -- it stops matching, and "no match"
+    becomes indistinguishable from "no fall-through". The consequence is
+    concrete: a run silently boots the internal ESP and lights the bright
+    recovery screen we were told to eliminate.
+    """
+
+    @staticmethod
+    def manager():
+        return BootManager.__new__(BootManager)
+
+    def test_a_foreign_partition_expansion_is_detected_without_any_esp_guid(self):
+        manager = self.manager()
+        line = ("[Bds] Expand BootNext=Boot0001 -> "
+                "PciRoot(0x0)/Pci(0x0,0x0)/NVMe(0x1,00-00)/"
+                "HD(1,GPT,C12A7328-F81F-11D2-BA4B-00A0C93EC93B,0x28,0x64000)/"
+                "\\EFI\\Microsoft\\Boot\\bootmgfw.efi")
+
+        detail = manager._expanded_foreign_partition(line)
+
+        self.assertIsNotNone(detail)
+        self.assertIn("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", detail)
+
+    def test_detection_survives_the_partition_guid_changing(self):
+        """The whole point: a repartition must not disarm the guard."""
+        manager = self.manager()
+        template = ("[Bds] Expand BootNext -> HD(1,GPT,{},0x28,0x64000)/"
+                    "\\EFI\\Microsoft\\Boot\\bootmgfw.efi")
+
+        for guid in (
+            "9D456750-72CB-4DFF-A9EE-7EF20951BEF3",   # the old pinned ESP
+            "0FAB1234-5678-4ABC-9DEF-0123456789AB",   # after a repartition
+            "FFFFFFFF-FFFF-4FFF-8FFF-FFFFFFFFFFFF",
+        ):
+            self.assertIsNotNone(
+                manager._expanded_foreign_partition(template.format(guid)), guid
+            )
+
+    def test_our_own_ramdisk_expansion_is_never_treated_as_fallthrough(self):
+        """A false positive here aborts a WORKING WinPE boot -- which has
+        already happened once, when boot fonts were read as fall-through."""
+        manager = self.manager()
+        sentinel = BootManager.WINPE_RAMDISK_PARTITION_GUID
+
+        for line in (
+            f"[Bds] Expand BootNext -> HD(1,GPT,{sentinel},0x1,0x2)/bootmgr.efi",
+            f"[Bds] Expand BootNext -> HD(1,GPT,{sentinel.lower()},0x1,0x2)/x.efi",
+            "[Bds] Expand VirtualDisk(0x0)/HD(1,GPT,C12A7328-F81F-11D2-"
+            "BA4B-00A0C93EC93B,0x28,0x1000)/bootmgr.efi",
+        ):
+            self.assertIsNone(manager._expanded_foreign_partition(line), line)
+
+    def test_an_unrecognised_line_shape_fails_toward_non_detection(self):
+        """The Expand rendering is not verified against a captured log, so a
+        mismatch must produce silence, never a false abort."""
+        manager = self.manager()
+
+        for line in (
+            "[Bds] Expand BootNext=Boot0001 -> <null string>",
+            "[Bds]Booting Internal Storage",
+            "FSOpen: Open 'segmono_boot.ttf' Success",
+            "",
+        ):
+            self.assertIsNone(manager._expanded_foreign_partition(line), line)
+
+    def test_a_foreign_expansion_actually_aborts_the_run(self):
+        """Covers the WIRING, not just the predicate.
+
+        Added because a mutation that made `_abort_lost_ramdisk` ignore the new
+        detector entirely was NOT caught by the predicate tests above -- they
+        call the function directly. A detector nothing calls is exactly the
+        silent degradation this whole change exists to prevent.
+        """
+        manager = self.manager()
+        manager._winpe_requested = True
+        manager._winpe_abort_sent = False
+        manager._changed = threading.Condition()
+        manager.run = SimpleNamespace(outcome=None, detail=None, state="running")
+        manager.events = Mock()
+        manager.reap_launcher = Mock()
+
+        manager._abort_lost_ramdisk(
+            "[Bds] Expand BootNext -> HD(1,GPT,"
+            "C12A7328-F81F-11D2-BA4B-00A0C93EC93B,0x28,0x64000)/bootmgfw.efi",
+            Path("/tmp/boot.log"),
+        )
+
+        self.assertEqual(manager.run.outcome, "winpe-ramdisk-lost")
+        self.assertIn("C12A7328", manager.run.detail["marker"])
+        manager.reap_launcher.assert_called_once_with()
+        self.assertEqual(
+            manager.events.publish.call_args.args[0], "boot.winpe.lost"
+        )
+
+    def test_our_own_ramdisk_expansion_does_not_abort_the_run(self):
+        manager = self.manager()
+        manager._winpe_requested = True
+        manager._winpe_abort_sent = False
+        manager._changed = threading.Condition()
+        manager.run = SimpleNamespace(outcome=None, detail=None, state="running")
+        manager.events = Mock()
+        manager.reap_launcher = Mock()
+
+        manager._abort_lost_ramdisk(
+            "[Bds] Expand BootNext -> HD(1,GPT,"
+            f"{BootManager.WINPE_RAMDISK_PARTITION_GUID},0x1,0x2)/bootmgr.efi",
+            Path("/tmp/boot.log"),
+        )
+
+        self.assertIsNone(manager.run.outcome)
+        manager.reap_launcher.assert_not_called()

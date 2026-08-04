@@ -861,11 +861,179 @@ int ntasi_agx_initdata_g14x_v13_5_calibration_sizes_validate(
 
 /* Also reject null and all-zero payloads. The bootloader DT reserves zero
  * placeholders before m1n1 fills them, so size validation alone cannot prove
- * that calibration generation actually ran. */
+ * that calibration generation actually ran.
+ *
+ * THIS IS NOT SUFFICIENT ON ITS OWN, AND MUST NOT BE USED AS THE GATE.
+ * "Not all zero" distinguishes "firmware placeholder" from "something". It
+ * does not distinguish the G14X/13.5 initdata this driver was built for from
+ * the G13/12.3, G14G/12.4, G13/13.5 or G14G/13.5 graphs the same generator
+ * emits on other inputs -- all of which are also not all zero, all of which
+ * have different internal layouts, and any of which crashes AGX firmware
+ * unrecoverably. Use ntasi_agx_initdata_g14x_v13_5_handoff_validate(). */
 int ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(
     const void *hwdata_a, size_t hwdata_a_size,
     const void *hwdata_b, size_t hwdata_b_size,
     const void *globals, size_t globals_size);
+
+/* --------------------------------------------------------------------
+ * The preboot handoff stamp: what makes the calibration gate IDENTIFY the
+ * blobs instead of merely correlating with their presence.
+ *
+ * m1n1 writes one of these at the end of each published aperture, at
+ * `aperture_base + map_size - NTASI_AGX_HANDOFF_STAMP_SIZE`:
+ *
+ *   aperture      map size   payload    stamp offset
+ *   hw_data_a     0x08000    0x06c34    0x07f60
+ *   hw_data_b     0x04000    0x01884    0x03f60
+ *   globals       0x18000    0x1715c    0x17f60
+ *
+ * The stamp sits strictly beyond the payload, so it can never be what makes
+ * an otherwise-empty aperture look populated. The three stamps are identical
+ * apart from `role` and `stamp_crc32`, which is what proves the three
+ * apertures are ONE generation run rather than a mixture.
+ *
+ * Mirrors, field for field, `struct gpu_handoff_stamp_v1` in m1n1's
+ * src/gpu_handoff_abi.h and the STAMP_FORMAT in
+ * m1n1/proxyclient/m1n1/gpu_handoff.py. All three change together, and
+ * NTASI_AGX_HANDOFF_GENERATOR_ABI is bumped when they do -- an exact-match
+ * requirement on both sides turns a stale m1n1 paired with a new driver (or
+ * the reverse) into a loud refusal rather than a mismatched graph.
+ * -------------------------------------------------------------------- */
+
+#define NTASI_AGX_HANDOFF_SIGNATURE 0x31474741u /* "AGG1" */
+#define NTASI_AGX_HANDOFF_VERSION 1u
+#define NTASI_AGX_HANDOFF_STAMP_SIZE 160u
+#define NTASI_AGX_HANDOFF_GENERATOR_ABI 1u
+
+#define NTASI_AGX_HANDOFF_ROLE_HWDATA_A 0u
+#define NTASI_AGX_HANDOFF_ROLE_HWDATA_B 1u
+#define NTASI_AGX_HANDOFF_ROLE_GLOBALS 2u
+#define NTASI_AGX_HANDOFF_ROLE_COUNT 3u
+
+/* Which arm of m1n1's rust_fill_gpu_initdata() match produced the bytes.
+ * This driver accepts exactly one of them. */
+#define NTASI_AGX_HANDOFF_BUILDER_NONE 0u
+#define NTASI_AGX_HANDOFF_BUILDER_G13_V12_3 1u
+#define NTASI_AGX_HANDOFF_BUILDER_G14_V12_4 2u
+#define NTASI_AGX_HANDOFF_BUILDER_G13_V13_5 3u
+#define NTASI_AGX_HANDOFF_BUILDER_G14_V13_5 4u
+#define NTASI_AGX_HANDOFF_BUILDER_G14X_V13_5 5u
+
+/* The exact silicon and firmware ABI this driver's initdata graph describes.
+ * gpu_variant is the ASCII code point m1n1's GpuVariant enum uses; gpu_core is
+ * GpuCore::G14S. */
+#define NTASI_AGX_HANDOFF_EXPECT_CHIP_ID 0x6020u
+#define NTASI_AGX_HANDOFF_EXPECT_GPU_GEN 14u
+#define NTASI_AGX_HANDOFF_EXPECT_GPU_VARIANT 0x53u /* 'S' */
+#define NTASI_AGX_HANDOFF_EXPECT_GPU_CORE 16u      /* G14S */
+#define NTASI_AGX_HANDOFF_EXPECT_FW_MAJ 13u
+#define NTASI_AGX_HANDOFF_EXPECT_FW_MIN 5u
+
+#if defined(_MSC_VER)
+#  pragma pack(push, 1)
+#endif
+struct ntasi_agx_handoff_stamp_v1 {
+    uint32_t signature;
+    uint16_t version;
+    uint16_t structure_size;
+    uint32_t generator_abi;
+    uint32_t role;
+
+    uint32_t chip_id;
+    uint32_t gpu_gen;
+    uint32_t gpu_variant;
+    uint32_t gpu_core;
+    uint32_t gpu_rev_id;
+    uint32_t num_cores;
+
+    uint32_t firmware_compat_maj;
+    uint32_t firmware_compat_min;
+
+    uint32_t builder_arm;
+
+    uint32_t os_firmware_0;
+    uint32_t os_firmware_1;
+    uint32_t os_firmware_2;
+
+    uint32_t hwdata_a_size;
+    uint32_t hwdata_b_size;
+    uint32_t globals_size;
+
+    uint32_t hwdata_a_map_size;
+    uint32_t hwdata_b_map_size;
+    uint32_t globals_map_size;
+
+    uint32_t reserved0;
+    uint32_t reserved1;
+
+    uint64_t reservation_base;
+    uint64_t reservation_size;
+    uint64_t hwdata_a_base;
+    uint64_t hwdata_b_base;
+    uint64_t globals_base;
+
+    uint32_t hwdata_a_crc32;
+    uint32_t hwdata_b_crc32;
+    uint32_t globals_crc32;
+
+    uint32_t reserved2;
+    uint32_t reserved3;
+
+    uint32_t stamp_crc32;
+}
+#if !defined(_MSC_VER)
+__attribute__((packed))
+#endif
+;
+#if defined(_MSC_VER)
+#  pragma pack(pop)
+#endif
+
+/* Distinct results, because "placeholder" and "wrong firmware" need different
+ * responses from a human even though both must stop the boot. */
+enum ntasi_agx_initdata_handoff_result {
+    NTASI_AGX_INITDATA_HANDOFF_OK = 0,
+    /* Arguments, or an aperture length that is not the published one. */
+    NTASI_AGX_INITDATA_HANDOFF_ERR_ARGUMENT = -1,
+    /* All-zero payload: Mu's placeholder, exactly as _DSD advertises. */
+    NTASI_AGX_INITDATA_HANDOFF_ERR_PLACEHOLDER = -2,
+    /* No stamp, wrong signature/version, or a corrupt stamp. */
+    NTASI_AGX_INITDATA_HANDOFF_ERR_STAMP = -3,
+    /* A valid stamp describing initdata this driver was NOT built for. */
+    NTASI_AGX_INITDATA_HANDOFF_ERR_VARIANT = -4,
+    /* The three apertures are not one generation run. */
+    NTASI_AGX_INITDATA_HANDOFF_ERR_INCOHERENT = -5,
+    /* Payload bytes do not match the CRC32 the stamp claims for them. */
+    NTASI_AGX_INITDATA_HANDOFF_ERR_CONTENT = -6,
+};
+
+/* zlib/PNG CRC-32 (reflected, poly 0xedb88320). Same function m1n1 stamps
+ * with, so a mismatch means the bytes changed, not that the two disagree
+ * about arithmetic. */
+uint32_t ntasi_agx_initdata_handoff_crc32(const void *data, size_t length);
+
+/* Offset of the stamp inside an aperture, or 0 if the payload would reach it
+ * (which the caller must treat as fatal, never as "no stamp"). */
+size_t ntasi_agx_initdata_handoff_stamp_offset(size_t map_size,
+                                                size_t payload_size);
+
+/*
+ * THE GATE. Judges the three PUBLISHED APERTURES (map lengths 0x8000 / 0x4000
+ * / 0x18000, i.e. _CRS resources 5/6/7 exactly as mapped), not the payload
+ * lengths, because the stamp lives past the payload.
+ *
+ * In order: aperture geometry, payload non-zero (so a placeholder still
+ * reports ERR_PLACEHOLDER and not a confusing stamp error), stamp
+ * self-consistency, stamp identity against this driver's compiled-in
+ * expectations, cross-aperture coherence, and finally payload CRC32.
+ *
+ * `stamp_out` is optional and receives the hw_data_a stamp on success.
+ */
+int ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+    const void *hwdata_a, size_t hwdata_a_map_size,
+    const void *hwdata_b, size_t hwdata_b_map_size,
+    const void *globals, size_t globals_map_size,
+    struct ntasi_agx_handoff_stamp_v1 *stamp_out);
 
 /* Current Linux Asahi kernel allocation ranges. Initdata objects are placed
  * in the same visibility classes even though Windows supplies their backing

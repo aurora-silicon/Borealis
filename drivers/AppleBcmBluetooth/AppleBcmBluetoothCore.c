@@ -883,10 +883,16 @@ AppleBcmBtClampPollIntervalMs(uint32_t Requested, int Present)
 {
     if (!Present)
         return APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS;
-    /* 0 is a MEANINGFUL value here -- "disable the timer" -- and must survive
-     * the clamp rather than being read as "unset" and replaced by the default.
-     * That is the whole point of the separate Present flag, and it is the A/B
-     * control for the 0.16.0.0 latency regression. */
+    /* 0 is a MEANINGFUL value here -- "disable" -- and must survive the clamp
+     * rather than being read as "unset" and replaced by the default; that is
+     * the whole point of the separate Present flag. Since 0.19.0.0 only the
+     * IDLE knob's caller still accepts the 0 this returns ("never demote once
+     * MSI proves itself"). The ACTIVE knob's caller REFUSES it and runs at
+     * the default: with the 0.18.0.0 write contract, a disabled timer on a
+     * platform without MSI delivery leaves a host command's reply with no
+     * drain source at all, and on 2026-08-03 a stale 0 override did exactly
+     * that to a live radio (see AppleBcmBtCreatePollTimer). The distinction
+     * lives at the callers because only they know which knob this is. */
     if (Requested == 0u)
         return 0u;
     /*

@@ -11,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 from .hv_client import HVClient
 from .errors import RpcError
 from .serial_agent import AgentRequestTimeout, SerialAgentManager
+from .ssh_transport import SshTransport, SshUnavailable
 
 
 # The currently deployed dpush receiver keeps its historical guest path. This
@@ -200,9 +201,46 @@ DIAGNOSTICS = {
 
 
 class WindowsFacade:
-    def __init__(self, hv: HVClient, serial: SerialAgentManager):
+    # SSH is preferred for run/ps/push/pull whenever the guest is reachable:
+    # it costs the guest essentially no CPU, and it has no framing, chunking
+    # or CRC layer to desync. It is never mandatory. SSH does not exist until
+    # the guest has finished bringing up networking, and on this target that
+    # networking is itself under development, so the serial agent remains the
+    # fallback for every operation and the sole authority for boot readiness.
+    def __init__(
+        self,
+        hv: HVClient,
+        serial: SerialAgentManager,
+        ssh: SshTransport | None = None,
+    ):
         self.hv = hv
         self.serial = serial
+        self.ssh = ssh
+
+    def _ssh_ready(self) -> bool:
+        try:
+            return bool(self.ssh and self.ssh.available())
+        except Exception:
+            return False
+
+    def _resolve_transport(self, transport: str, allowed: tuple[str, ...]) -> str:
+        """Pick a transport, preferring SSH but never requiring it."""
+        if transport not in ("auto",) + allowed:
+            raise ValueError(
+                f"transport must be auto, {', '.join(allowed)}"
+            )
+        if transport != "auto":
+            if transport == "ssh" and not self._ssh_ready():
+                raise RuntimeError(
+                    "SSH transport was requested but the guest is not "
+                    "reachable over SSH; retry with --transport serial"
+                )
+            return transport
+        if "ssh" in allowed and self._ssh_ready():
+            return "ssh"
+        if "proxy" in allowed and self._proxy_available():
+            return "proxy"
+        return "serial"
 
     def diagnostics(self) -> dict:
         response = self.hv.methods()
@@ -256,31 +294,63 @@ class WindowsFacade:
         result["description"] = diagnostic.description
         return result
 
-    def powershell(self, command: str, *, slow=False) -> dict:
+    def powershell(self, command: str, *, slow=False, transport="auto") -> dict:
         # The deployed Windows PowerShell agent captures its success and error
         # streams, but Write-Host writes to the information stream. Redirect
         # every stream at the submitted script-block boundary so ABG returns
         # everything an interactive PowerShell invocation would display.
         wrapped = f"& {{\n{command}\n}} *>&1"
+        chosen = self._resolve_transport(transport, ("ssh", "serial"))
+        if chosen == "ssh":
+            try:
+                return {
+                    "output": self.ssh.powershell(
+                        wrapped, timeout=300 if slow else 60
+                    ),
+                    "transport": "ssh",
+                }
+            except SshUnavailable:
+                if transport == "ssh":
+                    raise
+                # The link dropped between the probe and the call. Serial is
+                # slower, but it is still there.
+                self.ssh.invalidate()
         return {"output": self.serial.call(
             "PSL" if slow else "PS", wrapped,
             wait=300 if slow else 60,
             idle=300 if slow else 15,
-        )}
+        ), "transport": "serial"}
 
-    def command(self, command: str) -> dict:
-        return {"output": self.serial.call("RUN", command, wait=90, idle=15)}
+    def command(self, command: str, *, transport="auto") -> dict:
+        chosen = self._resolve_transport(transport, ("ssh", "serial"))
+        if chosen == "ssh":
+            try:
+                return {
+                    "output": self.ssh.run(command, timeout=90),
+                    "transport": "ssh",
+                }
+            except SshUnavailable:
+                if transport == "ssh":
+                    raise
+                self.ssh.invalidate()
+        return {
+            "output": self.serial.call("RUN", command, wait=90, idle=15),
+            "transport": "serial",
+        }
 
-    def bluetooth_diagnostics(self) -> dict:
+    def bluetooth_diagnostics(self, *, transport="auto") -> dict:
         """Capture the guest-side Bluetooth/PnP/event state without mutation."""
-        wrapped = f"& {{\n{BLUETOOTH_DIAGNOSTIC_PS}\n}} *>&1"
-        output = self.serial.call("PSL", wrapped, wait=300, idle=300)
+        reply = self.powershell(
+            BLUETOOTH_DIAGNOSTIC_PS, slow=True, transport=transport,
+        )
+        output = reply["output"]
         result = {
             "diagnostic": "bluetooth",
             "description": (
                 "read-only BCM4388, BTHX, inbox Bluetooth, and Settings "
                 "failure snapshot"
             ),
+            "transport": reply["transport"],
         }
         try:
             result["value"] = json.loads(output.strip())
@@ -294,20 +364,17 @@ class WindowsFacade:
         local = local.expanduser().resolve(strict=True)
         if not local.is_file():
             raise ValueError(f"not a regular file: {local}")
-        source = local.read_text(encoding="utf-8")
-        if not source.strip():
+        if not local.read_text(encoding="utf-8").strip():
             raise ValueError("replacement agent source is empty")
-        want = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        # Hash the bytes that will actually land on disk, not the decoded
+        # text: read_text() collapses CRLF to LF, so a CRLF agent used to
+        # produce a `want` the guest's Get-FileHash could never match.
+        want = hashlib.sha256(local.read_bytes()).hexdigest()
         generation = self.serial.agent_generation
         current = self.serial.call("INFO", wait=5, idle=3, attempts=1)
-        path_match = re.search(r"(?:^|\s)PATH=(\S+)", current)
-        target = (
-            path_match.group(1)
-            if path_match
-            else r"C:\AuroraSilicon\serial\aurora-agent.ps1"
-        )
+        target = self._discover_agent_path(current)
         candidate = target + ".next"
-        self.serial.push(local, candidate)
+        staged_over = self._stage_agent(local, candidate)
         if re.search(r"(?:^|\s)UPDATE=1(?:\s|$)", current):
             try:
                 response = self.serial.call(
@@ -337,7 +404,59 @@ class WindowsFacade:
             "banner": banner,
             "version": version.group(1) if version else None,
             "info": info,
+            "target": target,
+            "staged_over": staged_over,
         }
+
+    def _discover_agent_path(self, info: str) -> str:
+        """Find the agent script the guest is actually running.
+
+        The UPDATE verb refuses any candidate that is not exactly
+        "$PSCommandPath.next", so guessing this wrong does not corrupt
+        anything -- it just makes every update fail with a confusing error.
+        Agents predating PATH= in their INFO reply do not say where they
+        live, and the deployed path is not always the repository default.
+        """
+        match = re.search(r"(?:^|\s)PATH=(\S+)", info)
+        if match:
+            return match.group(1)
+        if self._ssh_ready():
+            try:
+                reply = self.ssh.powershell(
+                    "(Get-CimInstance Win32_Process -Filter "
+                    "\"Name='powershell.exe'\" | Where-Object "
+                    "{ $_.CommandLine -match 'agent\\.ps1' -and "
+                    "$_.CommandLine -notmatch '\\.next' } | "
+                    "Select-Object -First 1).CommandLine",
+                    timeout=60,
+                )
+                found = re.search(
+                    r"-File\s+\"?([A-Za-z]:\\[^\"\r\n]*agent\.ps1)", reply
+                )
+                if found:
+                    return found.group(1).strip()
+            except (SshUnavailable, OSError):
+                pass
+        return r"C:\AuroraSilicon\serial\aurora-agent.ps1"
+
+    def _stage_agent(self, local: Path, candidate: str) -> str:
+        """Put the replacement agent on the guest, preferring SSH.
+
+        The serial PUT path chunks a 24 kB script across the vUART and has
+        deadlocked mid-transfer; scp moves the same file in one shot and
+        verifies it. Validation and promotion are unchanged either way: the
+        guest still parses and hashes the candidate before it is promoted.
+        """
+        if self._ssh_ready():
+            try:
+                self.ssh.push(local, candidate)
+                return "ssh"
+            except SshUnavailable:
+                # Only a dropped link falls back. A hash mismatch is a real
+                # failure and must surface rather than be retried elsewhere.
+                self.ssh.invalidate()
+        self.serial.push(local, candidate)
+        return "serial"
 
     def _bootstrap_agent_update(self, target: str, candidate: str, want: str) -> str:
         """One-time migration for agents predating the UPDATE wire verb."""
@@ -443,24 +562,39 @@ class WindowsFacade:
 
     def push(self, local: Path, remote: str, *, transport="auto") -> dict:
         local = self._validate_paths(local, remote, source="host")
-        if transport == "auto":
-            transport = "proxy" if self._proxy_available() else "serial"
-        if transport == "serial":
+        transport = self._resolve_transport(transport, ("ssh", "proxy", "serial"))
+        if transport == "ssh":
+            try:
+                result = self.ssh.push(local, remote)
+            except SshUnavailable:
+                self.ssh.invalidate()
+                transport = "proxy" if self._proxy_available() else "serial"
+                result = (
+                    self._push_proxy(local, remote) if transport == "proxy"
+                    else self.serial.push(local, remote)
+                )
+        elif transport == "serial":
             result = self.serial.push(local, remote)
         elif transport == "proxy":
             result = self._push_proxy(local, remote)
         else:
-            raise ValueError("push transport must be auto, proxy, or serial")
+            raise ValueError("push transport must be auto, ssh, proxy, or serial")
         return dict(result, transport=transport)
 
     def pull(self, remote: str, local: Path, *, transport="auto") -> dict:
         local = self._validate_paths(local, remote, source="guest")
-        if transport == "auto":
-            transport = "serial"
-        if transport == "serial":
+        transport = self._resolve_transport(transport, ("ssh", "serial"))
+        if transport == "ssh":
+            try:
+                result = self.ssh.pull(remote, local)
+            except SshUnavailable:
+                self.ssh.invalidate()
+                transport = "serial"
+                result = self.serial.pull(remote, local)
+        elif transport == "serial":
             result = self.serial.pull(remote, local)
         else:
-            raise ValueError("pull transport must be auto or serial")
+            raise ValueError("pull transport must be auto, ssh, or serial")
         return dict(result, transport=transport)
 
     def _push_proxy(self, local: Path, remote: str) -> dict:

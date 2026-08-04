@@ -472,8 +472,24 @@ struct apple_agx_gpu_start_telemetry_v1 {
 
     /* Max GPU frequency taken from _DSD, in kHz. Zero if _DSD failed. */
     uint32_t max_frequency_khz;
-    /* ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate()'s rc, cast
-     * to uint32_t. Non-zero means the placeholder gate fired. */
+    /* ntasi_agx_initdata_g14x_v13_5_handoff_validate()'s rc, cast to
+     * uint32_t. Zero means the preboot initdata was IDENTIFIED as this
+     * driver's own G14X/13.5 graph -- not merely found to be non-zero.
+     *
+     * The distinction is the whole point of the value, so read it by name and
+     * not as "did it fire":
+     *   -2 PLACEHOLDER  Mu's zero-filled pages; the expected stop when m1n1
+     *                   did not publish the handoff.
+     *   -3 STAMP        no stamp, or a corrupt one.
+     *   -4 VARIANT      m1n1 filled these pages with initdata for a DIFFERENT
+     *                   GPU variant or firmware ABI. Not benign: this is the
+     *                   value that stands between the boot and an
+     *                   unrecoverable GPU firmware crash.
+     *   -5 INCOHERENT   the three apertures came from different runs.
+     *   -6 CONTENT      payload bytes disagree with their own stamped CRC32.
+     *
+     * The field width and offset are unchanged; only the meaning of the
+     * nonzero values is now finer. */
     uint32_t calibration_rc;
 
     /* Firmware ownership flags sampled at the fail-open decision, in the

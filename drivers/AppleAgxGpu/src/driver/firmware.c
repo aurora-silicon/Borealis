@@ -271,11 +271,10 @@ AgxkmdInitdataInstantiate(PAGXKMD_DEVICE_CONTEXT Dev)
         }
     }
 
-    rc = ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(
-        Dev->HwDataABase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
-        Dev->HwDataBBase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
-        Dev->HwGlobalsBase, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
-    if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+    rc = ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+        Dev->HwDataABase, Dev->HwDataALength, Dev->HwDataBBase,
+        Dev->HwDataBLength, Dev->HwGlobalsBase, Dev->HwGlobalsLength, NULL);
+    if (rc != NTASI_AGX_INITDATA_HANDOFF_OK) {
         /*
          * This is the EXPECTED stop on the current boot chain, and it must be
          * distinguishable from the dozen other paths in this function that
@@ -288,20 +287,25 @@ AgxkmdInitdataInstantiate(PAGXKMD_DEVICE_CONTEXT Dev)
          * EfiReservedMemoryType placeholders whenever the live ADT carries no
          * hw-data-a-base/hw-data-b-base/gpu-globals-base -- measured on 45
          * boots, and announced in _DSD as ntasp,preboot-handoff-present = 0.
-         * The validator rejects an all-zero payload deliberately, so ERR_SIZE
-         * here means "placeholders, as advertised", not "wrong length".
+         * rc == ERR_PLACEHOLDER (-2) means exactly that, and nothing else.
          *
-         * The fix is to BUILD these three from the ADT perf/power tables the
-         * way Asahi does, not to weaken this gate. See
-         * cores/agx-hwdata-iomap-core and cores/agx-hwdata-perf-core.
+         * rc == ERR_VARIANT (-4) is the other outcome and it is NOT benign:
+         * m1n1 filled these pages with an initdata graph built for a different
+         * GPU variant or firmware ABI. Reaching this point with -4 means the
+         * two earlier gates were bypassed, because they check the same thing
+         * before anything is powered.
+         *
+         * The fix is to publish the RIGHT blobs -- m1n1's
+         * P_GPU_INITDATA_FILL, whose stamp this validates -- not to weaken
+         * this gate.
          */
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-                   "AppleAgxGpu: calibration blobs rejected (rc=%d): "
-                   "hwdata_a=%p hwdata_b=%p globals=%p. If _DSD says "
-                   "ntasp,preboot-handoff-present=0 these are firmware "
-                   "placeholders and this stop is expected -- HwDataA/HwDataB/"
-                   "Globals must be built at runtime from the /arm-io/sgx "
-                   "perf tables.\n",
+                   "AppleAgxGpu: preboot initdata handoff rejected (rc=%d: -2 "
+                   "placeholder, -3 stamp, -4 wrong variant/firmware, -5 "
+                   "incoherent, -6 content): hwdata_a=%p hwdata_b=%p "
+                   "globals=%p. rc=-2 with _DSD "
+                   "ntasp,preboot-handoff-present=0 is the expected stop when "
+                   "m1n1 did not publish the handoff.\n",
                    rc, Dev->HwDataABase, Dev->HwDataBBase, Dev->HwGlobalsBase);
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
@@ -429,11 +433,13 @@ AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev)
 {
     NTSTATUS status;
     BOOLEAN completingBoot;
+    struct ntasi_agx_handoff_stamp_v1 handoffStamp;
     int rc;
 
     if (Dev == NULL)
         return STATUS_INVALID_PARAMETER;
     Dev->FirmwareBooted = FALSE;
+    RtlZeroMemory(&handoffStamp, sizeof(handoffStamp));
 
     /*
      * THE PLACEHOLDER GATE RUNS BEFORE ANY HARDWARE IS STARTED. DO NOT MOVE IT
@@ -472,23 +478,59 @@ AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev)
      * back. The gate itself is NOT weakened -- an all-zero payload is still
      * rejected; it is only detected earlier.
      */
-    rc = ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(
-        Dev->HwDataABase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
-        Dev->HwDataBBase, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
-        Dev->HwGlobalsBase, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
-    if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+    rc = ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+        Dev->HwDataABase, Dev->HwDataALength, Dev->HwDataBBase,
+        Dev->HwDataBLength, Dev->HwGlobalsBase, Dev->HwGlobalsLength,
+        &handoffStamp);
+    if (rc != NTASI_AGX_INITDATA_HANDOFF_OK) {
+        /*
+         * rc distinguishes the two outcomes that must never be conflated:
+         *
+         *   -2 PLACEHOLDER  Mu's zero-filled pages, exactly as _DSD's
+         *                   ntasp,preboot-handoff-present=0 advertises. The
+         *                   expected stop when m1n1 did not run the handoff.
+         *   -4 VARIANT      m1n1 DID fill these pages, and stamped them as an
+         *                   initdata graph this binary was not built for
+         *                   (wrong GPU variant, firmware ABI, generator ABI or
+         *                   payload lengths). Starting the ASC on that graph
+         *                   is the unrecoverable-firmware-crash case. It is
+         *                   caught HERE, before anything is powered, and the
+         *                   right response is to fix the pairing, never to
+         *                   weaken this check.
+         *   -3/-5/-6       a stamp that is absent/corrupt, three apertures
+         *                   from different runs, or payload bytes that do not
+         *                   match their own CRC32.
+         */
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-                   "AppleAgxGpu: calibration blobs rejected before ASC start "
-                   "(rc=%d): hwdata_a=%p hwdata_b=%p globals=%p. If _DSD says "
-                   "ntasp,preboot-handoff-present=0 these are firmware "
-                   "placeholders and this stop is expected -- HwDataA/HwDataB/"
-                   "Globals must be built at runtime from the /arm-io/sgx "
-                   "perf tables. No hardware was started; the device starts "
-                   "without firmware and Windows keeps rendering on WARP.\n",
-                   rc, Dev->HwDataABase, Dev->HwDataBBase,
-                   Dev->HwGlobalsBase);
+                   "AppleAgxGpu: preboot initdata handoff rejected before ASC "
+                   "start (rc=%d: -2 placeholder, -3 stamp, -4 wrong "
+                   "variant/firmware, -5 incoherent, -6 content): "
+                   "hwdata_a=%p/0x%Ix hwdata_b=%p/0x%Ix globals=%p/0x%Ix. "
+                   "rc=-2 with _DSD ntasp,preboot-handoff-present=0 is the "
+                   "expected stop when m1n1 did not publish the handoff. "
+                   "rc=-4 means m1n1 published initdata for the WRONG GPU "
+                   "variant or firmware version; do not weaken this gate. No "
+                   "hardware was started; the device starts without firmware "
+                   "and Windows keeps rendering on WARP.\n",
+                   rc, Dev->HwDataABase, Dev->HwDataALength, Dev->HwDataBBase,
+                   Dev->HwDataBLength, Dev->HwGlobalsBase,
+                   Dev->HwGlobalsLength);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "AppleAgxGpu: preboot initdata handoff IDENTIFIED: generator "
+               "abi %u arm %u, chip 0x%x gen %u variant %c core %u rev %u, "
+               "%u cores, firmware ABI %u.%u, payload 0x%x/0x%x/0x%x crc "
+               "0x%08x/0x%08x/0x%08x\n",
+               handoffStamp.generator_abi, handoffStamp.builder_arm,
+               handoffStamp.chip_id, handoffStamp.gpu_gen,
+               (char)handoffStamp.gpu_variant, handoffStamp.gpu_core,
+               handoffStamp.gpu_rev_id, handoffStamp.num_cores,
+               handoffStamp.firmware_compat_maj,
+               handoffStamp.firmware_compat_min, handoffStamp.hwdata_a_size,
+               handoffStamp.hwdata_b_size, handoffStamp.globals_size,
+               handoffStamp.hwdata_a_crc32, handoffStamp.hwdata_b_crc32,
+               handoffStamp.globals_crc32);
     AgxkmdFirmwareStepReached(Dev,
                               APPLE_AGX_GPU_FW_STEP_CALIBRATION_ACCEPTED);
 

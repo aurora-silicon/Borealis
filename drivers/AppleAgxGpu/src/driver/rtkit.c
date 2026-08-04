@@ -144,9 +144,14 @@ AgxkmdKernelPagesAllocate(SIZE_T Size, BOOLEAN Cached,
          attempt < AGXKMD_KERNEL_ALLOCATION_RETRIES; attempt++) {
         BOOLEAN allValid = TRUE;
 
+        /* Asahi's shmem-backed objects do not require the whole mapping to be
+         * physically contiguous. The AGX UAT contract only requires each
+         * 16-KiB UAT page to consist of four aligned, contiguous Windows
+         * pages; the validation below enforces exactly that contract. Asking
+         * Windows to prefer one contiguous span for a large channel mapping
+         * can fail even when enough suitable UAT pages exist. */
         Allocation->Mdl = MmAllocatePagesForMdlEx(
-            low, high, skip, Size, cacheType,
-            MM_ALLOCATE_FULLY_REQUIRED | MM_ALLOCATE_PREFER_CONTIGUOUS);
+            low, high, skip, Size, cacheType, MM_ALLOCATE_FULLY_REQUIRED);
         if (Allocation->Mdl == NULL)
             continue;
         if (MmGetMdlByteCount(Allocation->Mdl) < Size) {

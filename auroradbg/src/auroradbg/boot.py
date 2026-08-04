@@ -20,6 +20,42 @@ from .processes import external_proxy_owners
 from .target import TargetSpec
 
 
+# --- Environment contract ---------------------------------------------------
+#
+# Every variable `_environment()` writes must be READ by something that
+# actually runs: m1n1, Mu, the launcher, or an ABG preload module that executes
+# inside run_guest.  A variable that reaches the child environment and is
+# consumed by nobody is a knob that validates clean and silently does nothing.
+#
+# `--usb4-left` shipped exactly that way and was recorded as a landed feature.
+# The test written to prevent this class asserted that the variable was SET --
+# which correlates with the feature working but does not identify it.  Reaching
+# the environment is a boundary crossing; being consumed is the property that
+# matters.  `tests/test_boot_environment_contract.py` now asserts the second.
+#
+# The two tables below are the ONLY permitted escapes, and both are exact in
+# both directions: a variable that HAS a consumer must not appear in either, so
+# an entry cannot quietly rot into a blanket exemption.  Adding a new knob
+# without a consumer fails the suite; silencing that failure requires writing
+# the variable into a table literally named INERT, with a reason.
+ENVIRONMENT_EXTERNAL_CONSUMERS = {
+    "PYTHONPATH": (
+        "read by the Python interpreter itself in every child process; the "
+        "consumer is CPython, not any file in these trees"
+    ),
+}
+
+ENVIRONMENT_INERT = {
+    "NTASI_ATCPHY_PIPE_POLICY": (
+        "KNOWN INERT. The deferred-PIPE policy is hardcoded as "
+        "ATCPHY_PIPE_POLICY_DEFER in usb_handoff.py, which is the real owner. "
+        "This variable controls nothing; setting it to any other value changes "
+        "no behaviour. Kept only so its inertness is recorded rather than "
+        "rediscovered."
+    ),
+}
+
+
 OUTCOMES = (
     # The debug module prints help that names win_bugcheck() and
     # KiBugCheckData during every healthy boot. Only its explicit stop banner
@@ -268,10 +304,45 @@ class BootManager:
             "ans-noacpi-gpu-wireless",
             "ans-gpu-wireless-media",
             "internal-storage",
+            "internal-storage-gpu-noacpi",
         }
         env["AURORADBG_WIRELESS"] = (
             "1" if profile in wireless_profiles else "0"
         )
+        # AGX preboot initdata handoff: OFF unless the caller asks for it.
+        #
+        # This is deliberately not derived from the profile the way
+        # AURORADBG_WIRELESS is. Every *safe* Mu profile carries the GPU
+        # carveout path, but the two *-gpu-noacpi recovery profiles intentionally
+        # withhold NTAS0023. A profile-derived gate would therefore be both
+        # too broad and wrong for the quarantine path. It is the first boot on
+        # which m1n1 writes into the pages AppleAgxGpu feeds to GPU firmware,
+        # so it stays an explicit per-run opt-in.
+        #
+        # Opting in does NOT decide that the blobs are usable. m1n1 stamps each
+        # aperture with the generator arm, silicon and firmware ABI that
+        # produced it; gpu_handoff.install() publishes the /arm-io/sgx
+        # properties only when that stamp is a bit-exact match for what
+        # AppleAgxGpu was built for. On a mismatch nothing is published, which
+        # leaves Mu's zero-filled placeholder path and the driver's existing
+        # non-destructive stop exactly as they are today.
+        gpu_initdata = env.get("AURORADBG_GPU_INITDATA", "0")
+        if gpu_initdata not in ("0", "1"):
+            raise ValueError(
+                "AURORADBG_GPU_INITDATA must be 0 or 1, got "
+                f"{gpu_initdata!r}"
+            )
+        # The *-gpu-noacpi profiles build the GPU support but withhold
+        # NTAS0023, so the six properties would be read by nobody.
+        if gpu_initdata == "1" and profile in {
+            "gpu-noacpi",
+            "internal-storage-gpu-noacpi",
+        }:
+            raise ValueError(
+                "AURORADBG_GPU_INITDATA=1 needs a Mu profile that publishes "
+                f"NTAS0023; {profile!r} withholds it"
+            )
+        env["AURORADBG_GPU_INITDATA"] = gpu_initdata
         # ABG owns a compact, side-effect-filtered snapshot of the managed
         # kernel readers. No boot path depends on the old driver checkout.
         # This image's running PE is age 1 while the same-GUID public PDB is
@@ -330,8 +401,16 @@ class BootManager:
             profile, usb3_right=usb3_right, usb3_left=usb3_left, usb4_left=usb4_left
         )
         contract_errors = self._winpe_errors(winpe_image, winpe_image_sha256)
-        contract_errors.extend(self._source_contract_errors(env))
+        # _source_contract_errors() is deliberately NOT consulted here.  It
+        # greps the m1n1 WORKING TREE for tokens, but the image that boots is
+        # pinned by SHA-256 -- so an edit to the tree blocked boots of sealed
+        # artifacts that could not contain the edit.  Gating a launch on an
+        # object with no causal relationship to what launches is not strict,
+        # it is wrong.  The runtime already reports a missing opcode as
+        # "Bad Command", which names the real artifact.  The manifest checks
+        # below stay: they compare sealed artifact against sealed artifact.
         contract_errors.extend(self._mu_usb3_contract_errors(mu_artifacts, env))
+        contract_errors.extend(self._mu_usb4_contract_errors(mu_artifacts, env))
         contract_errors.extend(
             self._left_usb3_acceptance_errors(profile, mu_artifacts, env)
         )
@@ -395,14 +474,123 @@ class BootManager:
             ]
         return []
 
+    # Bit positions in Mu's PcdAppleUsb3PipeSwitchPortMask.
+    PORT_LEFT = 1
+    PORT_RIGHT = 2
+
+    @staticmethod
+    def deferred_usb3_port_mask(env: dict) -> int:
+        """Ports where Mu must complete a DIRECT USB3 PIPE switch.
+
+        Written as one explicit decision per port, per transport.
+
+        The previous form summed `USB3_LEFT | USB3_RIGHT` and, as a pure side
+        effect of which variables it happened to read, made "left is USB4" and
+        "mask bit 1 is set" mutually impossible. That accident was safe and it
+        was load-bearing -- one of the two guards keeping Mu's transport
+        ambiguity latent -- which is the worst combination available, because
+        nobody depending on it knew they were depending on it.
+
+        A USB4 tunnel contributes NOTHING to this mask. That is a decision, not
+        an omission: the mask names the ports where Mu performs its deferred
+        *direct* DWC3 switch, and Mu has no USB4 role at all -- m1n1 owns the
+        ACIO/NHI tunnel. Bit 1 being clear for a USB4-left run is now something
+        this function says, rather than something it computes by not looking.
+        """
+        left_usb3 = env.get("AURORADBG_USB3_LEFT", "0") == "1"
+        left_usb4 = env.get("AURORADBG_USB4_LEFT", "0") == "1"
+        right_usb3 = env.get("AURORADBG_USB3_RIGHT", "0") == "1"
+
+        if left_usb3 and left_usb4:
+            raise ValueError(
+                "left port cannot be both direct USB3 and a USB4 tunnel: "
+                "they are different PIPE mux values on the same PHY"
+            )
+
+        mask = 0
+        if left_usb3:
+            mask |= 1 << BootManager.PORT_LEFT
+        if right_usb3:
+            mask |= 1 << BootManager.PORT_RIGHT
+        return mask
+
+    @staticmethod
+    def routed_usb4_port_mask(env: dict) -> int:
+        """Ports where Mu must complete (or re-apply) a ROUTED USB4 PIPE switch.
+
+        The mirror of `deferred_usb3_port_mask`, and deliberately a separate
+        mask over a separate PCD: direct USB3 is mux 0x08 and a routed tunnel is
+        0x11, on the same register.
+
+        Only an explicit in-boot commit opts a port in. `AURORADBG_USB4_LEFT`
+        alone verifies the cable contract and performs no bring-up, so it must
+        NOT arm Mu -- otherwise every verify-only boot would carry a Mu built to
+        move a mux nothing had prepared.
+        """
+        if env.get("AURORADBG_USB4_LEFT_COMMIT", "0") != "1":
+            return 0
+        if env.get("AURORADBG_USB4_LEFT", "0") != "1":
+            raise ValueError(
+                "AURORADBG_USB4_LEFT_COMMIT=1 requires AURORADBG_USB4_LEFT=1: "
+                "refusing to commit a routed PIPE on a port whose USB4 contract "
+                "was never verified"
+            )
+        return 1 << BootManager.PORT_LEFT
+
+    @staticmethod
+    def _mu_usb4_contract_errors(mu_artifacts: Path, env: dict) -> list[str]:
+        """Bind an in-boot routed commit to a Mu sealed to preserve it.
+
+        This is not bookkeeping. Before the routed finisher existed, the only Mu
+        code that read the PIPE mux was the direct-USB3 finisher, whose contract
+        is "anything that is not DUMMY is ambiguous -- park it on DUMMY". A port
+        m1n1 had correctly committed to 0x11 would therefore have been silently
+        reset to USB2 by the very next boot stage. Committing 0x11 with a Mu
+        whose routed mask does not claim the port is worse than not committing:
+        it looks like it worked and cannot work.
+        """
+        expected = BootManager.routed_usb4_port_mask(env)
+        if expected == 0:
+            return []
+        manifest_path = Path(mu_artifacts) / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            actual = manifest["build"]["pcds"][
+                "PcdAppleUsb4RoutedPipeSwitchPortMask"
+            ]
+            policy = manifest["profile"]["baseline_capabilities"][
+                "usb4_routed_pipe_switch_port_mask"
+            ]
+            actual = int(actual, 0) if isinstance(actual, str) else int(actual)
+            policy = int(policy, 0) if isinstance(policy, str) else int(policy)
+        except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return [
+                "an in-boot routed USB4 PIPE commit requires a sealed Mu "
+                "artifact recording profile.baseline_capabilities."
+                "usb4_routed_pipe_switch_port_mask and build.pcds."
+                f"PcdAppleUsb4RoutedPipeSwitchPortMask in {manifest_path}: {exc}"
+            ]
+        errors = []
+        if actual != policy:
+            errors.append(
+                "sealed Mu artifact disagrees with itself: "
+                f"PcdAppleUsb4RoutedPipeSwitchPortMask={actual:#x} but the "
+                f"profile policy records {policy:#x}"
+            )
+        if actual & expected != expected:
+            errors.append(
+                f"AURORADBG_USB4_LEFT_COMMIT=1 needs Mu's routed USB4 mask to "
+                f"claim port bit {expected:#x}, but the sealed artifact has "
+                f"{actual:#x}. m1n1 would commit the mux to 0x11 and Mu would "
+                "park it back on DUMMY before Windows ever saw the port. "
+                "Rebuild Mu with the `internal-storage-usb4` profile."
+            )
+        return errors
+
     @staticmethod
     def _mu_usb3_contract_errors(mu_artifacts: Path, env: dict) -> list[str]:
         """Bind an armed m1n1 PHY set to the exact sealed Mu PIPE mask."""
-        expected = 0
-        if env.get("AURORADBG_USB3_LEFT", "0") == "1":
-            expected |= 0x2
-        if env.get("AURORADBG_USB3_RIGHT", "0") == "1":
-            expected |= 0x4
+        expected = BootManager.deferred_usb3_port_mask(env)
         if expected == 0:
             return []
         manifest_path = Path(mu_artifacts) / "manifest.json"
@@ -467,6 +655,24 @@ class BootManager:
                 ("derive_agreed_reservation",
                  self.config.m1n1 / "proxyclient" / "m1n1" / "wireless_handoff.py",
                  "the m1n1/Mu reservation agreement helper"),
+            ])
+        if env.get("AURORADBG_GPU_INITDATA", "0") == "1":
+            requirements.extend([
+                ("P_GPU_INITDATA_FILL", self.config.m1n1 / "src" / "proxy.h",
+                 "the AGX preboot initdata opcode"),
+                ("GPU_HANDOFF_V1_GENERATOR_ABI",
+                 self.config.m1n1 / "src" / "gpu_handoff_abi.h",
+                 "the AGX initdata handoff stamp ABI"),
+                # The identifying half. Without this the driver's only gate is
+                # "not all zero", which every wrong-variant initdata graph also
+                # satisfies -- so an m1n1 that can fill these pages but cannot
+                # say WHICH graph it filled them with must not be used.
+                ("rust_fill_gpu_initdata_stamped",
+                 self.config.m1n1 / "rust" / "src" / "gpu" / "initdata.rs",
+                 "the generator arm/variant identity out-param"),
+                ("verify_reservation",
+                 self.config.m1n1 / "proxyclient" / "m1n1" / "gpu_handoff.py",
+                 "the host-side initdata identity check"),
             ])
         errors = []
         for token, source, description in requirements:
@@ -617,14 +823,69 @@ class BootManager:
     # including a successful RAM-disk boot. Treating them as fall-through
     # aborted a working WinPE boot. Only an explicit internal-ESP identity
     # counts.
+    # `[Bds]Booting Internal Storage` is identity-independent and stays.
+    #
+    # The internal ESP's own GUID is CORROBORATING ONLY, and deliberately
+    # demoted. It goes stale whenever the disk is repartitioned, and a stale
+    # literal here does not fail loudly -- it simply stops matching, and "no
+    # match" becomes indistinguishable from "no fall-through occurred". A
+    # marker that quietly stops enforcing is worse than no marker, because the
+    # consequence is the bright recovery screen the user asked us to eliminate.
+    # The load-bearing detector is `_expanded_foreign_partition` below, which
+    # keys on the RAM disk sentinel we write ourselves.
     WINPE_FALLTHROUGH_MARKERS = (
-        "9D456750-72CB-4DFF-A9EE-7EF20951BEF3",  # measured internal ESP GUID
+        "9D456750-72CB-4DFF-A9EE-7EF20951BEF3",  # stale-able; corroborating
         "[Bds]Booting Internal Storage",
+    )
+
+    # The GUID we stamp into the appended RAM disk's partition entry
+    # (UniquePartitionGUID, partition-entry offset 16). See
+    # AuroraSilicon/tools/wrap-fat-ramdisk-gpt.py. We own this value, so it
+    # survives any repartition of the internal disk.
+    WINPE_RAMDISK_PARTITION_GUID = "4E544153-492D-4742-9414-000000000002"
+
+    # A GPT signature inside an EDK2 `HD(...)` device-path node on a BDS
+    # `Expand` line.
+    #
+    # NOTE the exact rendering of that node is NOT verified against a captured
+    # log -- we have no capture of a fall-through Expand line. That is why this
+    # is written to fail toward NON-DETECTION: if the format differs the regex
+    # simply does not match, the two markers above still apply, and we are no
+    # worse off than before. It must never fail the other way, because a false
+    # positive aborts a WORKING WinPE boot -- which has already happened once
+    # here, when boot fonts were treated as fall-through evidence.
+    _BDS_EXPAND_HD = re.compile(
+        r"Expand.*HD\([^)]*?"
+        r"([0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12})"
     )
     # The RAM disk's own boot file failing to resolve: BDS prints
     # `Expand VirtualDisk(...)/... -> <null string>`. Requires both fragments
     # on one line so an unrelated null expansion cannot trip it.
     WINPE_NULL_EXPANSION_FRAGMENTS = ("VirtualDisk", "<null")
+
+    def _expanded_foreign_partition(self, decoded: str) -> str | None:
+        """BDS expanded a GPT partition that is not our RAM disk.
+
+        Identity-independent by construction: it never asks what the internal
+        ESP's GUID is, only whether the partition BDS chose is the one we
+        stamped. Repartitioning the internal disk changes every GUID on it and
+        cannot disarm this, which is exactly what a hardcoded ESP GUID could
+        not promise.
+        """
+        # Our own RAM disk's expansion legitimately names a partition. The
+        # device path carries VirtualDisk/RamDisk; never treat it as foreign.
+        if any(token in decoded for token in ("VirtualDisk", "RamDisk", "Ramdisk")):
+            return None
+        match = self._BDS_EXPAND_HD.search(decoded)
+        if match is None:
+            return None
+        guid = match.group(1).upper()
+        if guid == self.WINPE_RAMDISK_PARTITION_GUID.upper():
+            return None
+        return (
+            f"BDS expanded GPT partition {guid}, which is not the pinned RAM "
+            f"disk ({self.WINPE_RAMDISK_PARTITION_GUID})"
+        )
 
     def observe_console_line(self, line: str) -> None:
         """Watch Mu's firmware console for a lost RAM disk.
@@ -664,6 +925,8 @@ class BootManager:
             for fragment in self.WINPE_NULL_EXPANSION_FRAGMENTS
         ):
             matched = "VirtualDisk boot file expanded to <null string>"
+        if matched is None:
+            matched = self._expanded_foreign_partition(decoded)
         if matched is None:
             return
         self._winpe_abort_sent = True

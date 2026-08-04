@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from auroradbg.windows import WindowsFacade
+from auroradbg.ssh_transport import SshUnavailable
 
 
 class FakeHV:
@@ -125,7 +126,7 @@ class WindowsTransferTests(unittest.TestCase):
         serial.call.return_value = "Hi\r\n"
         result = WindowsFacade(FakeHV(0), serial).powershell('Write-Host "Hi"')
 
-        self.assertEqual(result, {"output": "Hi\r\n"})
+        self.assertEqual(result, {"output": "Hi\r\n", "transport": "serial"})
         serial.call.assert_called_once_with(
             "PS", '& {\nWrite-Host "Hi"\n} *>&1', wait=60, idle=15
         )
@@ -285,6 +286,128 @@ class WindowsTransferTests(unittest.TestCase):
             facade = WindowsFacade(FakeHV(0), FakeSerial(0, "0" * 64))
             with self.assertRaises(FileExistsError):
                 facade.pull(r"C:\bugcheck.bin", target, transport="serial")
+
+
+def _ssh(available=True):
+    ssh = Mock()
+    ssh.available.return_value = available
+    return ssh
+
+
+class TransportSelection(unittest.TestCase):
+    """SSH is preferred when it is up, but it is never required.
+
+    The guest has no network until late in boot, and on this target the
+    network drivers are themselves under development, so every one of these
+    paths has to survive SSH simply not being there.
+    """
+
+    def test_auto_prefers_ssh_when_the_guest_is_reachable(self):
+        serial, ssh = Mock(), _ssh(True)
+        ssh.run.return_value = "EXIT=0\nhello\r\n"
+
+        result = WindowsFacade(FakeHV(0), serial, ssh).command("echo hello")
+
+        self.assertEqual(result["transport"], "ssh")
+        self.assertEqual(result["output"], "EXIT=0\nhello\r\n")
+        serial.call.assert_not_called()
+
+    def test_auto_falls_back_to_serial_when_ssh_is_unreachable(self):
+        serial, ssh = Mock(), _ssh(False)
+        serial.call.return_value = "EXIT=0\n"
+
+        result = WindowsFacade(FakeHV(0), serial, ssh).command("echo hello")
+
+        self.assertEqual(result["transport"], "serial")
+        ssh.run.assert_not_called()
+        serial.call.assert_called_once_with("RUN", "echo hello", wait=90, idle=15)
+
+    def test_serial_is_used_when_no_ssh_transport_is_configured(self):
+        serial = Mock()
+        serial.call.return_value = "EXIT=0\n"
+
+        result = WindowsFacade(FakeHV(0), serial).command("echo hello")
+
+        self.assertEqual(result["transport"], "serial")
+
+    def test_a_link_that_drops_mid_call_falls_back_rather_than_failing(self):
+        serial, ssh = Mock(), _ssh(True)
+        ssh.powershell.side_effect = SshUnavailable("link went away")
+        serial.call.return_value = "recovered\r\n"
+
+        result = WindowsFacade(FakeHV(0), serial, ssh).powershell("Get-Date")
+
+        self.assertEqual(result["transport"], "serial")
+        self.assertEqual(result["output"], "recovered\r\n")
+        ssh.invalidate.assert_called_once()
+
+    def test_explicitly_requested_ssh_never_silently_uses_serial(self):
+        serial, ssh = Mock(), _ssh(False)
+
+        with self.assertRaisesRegex(RuntimeError, "not reachable over SSH"):
+            WindowsFacade(FakeHV(0), serial, ssh).command(
+                "echo hello", transport="ssh"
+            )
+
+        serial.call.assert_not_called()
+
+    def test_explicit_ssh_propagates_a_mid_call_drop_instead_of_falling_back(self):
+        serial, ssh = Mock(), _ssh(True)
+        ssh.run.side_effect = SshUnavailable("link went away")
+
+        with self.assertRaises(SshUnavailable):
+            WindowsFacade(FakeHV(0), serial, ssh).command(
+                "echo hello", transport="ssh"
+            )
+
+        serial.call.assert_not_called()
+
+    def test_push_prefers_ssh_over_the_hypervisor_proxy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "driver.sys"
+            source.write_bytes(b"payload")
+            ssh = _ssh(True)
+            ssh.push.return_value = {"bytes": 7, "sha256": "a" * 64}
+
+            result = WindowsFacade(FakeHV(7), Mock(), ssh).push(
+                source, r"C:\stage\driver.sys"
+            )
+
+            self.assertEqual(result["transport"], "ssh")
+            ssh.push.assert_called_once()
+
+    def test_push_over_ssh_falls_back_when_the_link_drops(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "driver.sys"
+            source.write_bytes(b"payload")
+            ssh = _ssh(True)
+            ssh.push.side_effect = SshUnavailable("link went away")
+            serial = Mock()
+            serial.push.return_value = {"bytes": 7, "sha256": "a" * 64}
+
+            result = WindowsFacade(FakeHV(0, win_push=False), serial, ssh).push(
+                source, r"C:\stage\driver.sys"
+            )
+
+            self.assertEqual(result["transport"], "serial")
+            serial.push.assert_called_once()
+
+    def test_pull_over_ssh_still_refuses_to_overwrite_local_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "evidence.bin"
+            target.write_bytes(b"keep")
+            ssh = _ssh(True)
+
+            with self.assertRaises(FileExistsError):
+                WindowsFacade(FakeHV(0), Mock(), ssh).pull(
+                    r"C:\bugcheck.bin", target
+                )
+
+            ssh.pull.assert_not_called()
+
+    def test_an_unknown_transport_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "transport must be"):
+            WindowsFacade(FakeHV(0), Mock()).command("echo", transport="carrier-pigeon")
 
 
 if __name__ == "__main__":

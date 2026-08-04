@@ -139,6 +139,14 @@ AgxkmdTelemetrySum(const VOID *Base, SIZE_T Length)
  *                          despite the promise
  *   claim 0 + non-zero  -> the driver is reading something that is not the
  *                          published placeholder aperture
+ *   claim 1 + non-zero  -> m1n1 published the preboot handoff and Mu resolved
+ *                          it from the live ADT. This is NOT by itself
+ *                          evidence that the blobs are USABLE: a non-zero
+ *                          checksum is satisfied just as well by initdata
+ *                          generated for another GPU variant or firmware
+ *                          version. Only calibration_rc == 0, i.e.
+ *                          ntasi_agx_initdata_g14x_v13_5_handoff_validate()
+ *                          accepting the stamp, says that.
  *   absent (0xffffffff) -> an older Mu that predates the property
  *
  * Called once, from PrepareHardware, after all eight mappings exist.

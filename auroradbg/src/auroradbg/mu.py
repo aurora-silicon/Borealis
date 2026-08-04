@@ -16,7 +16,23 @@ from .target import TargetSpec
 
 
 DEFAULT_PROFILE = "ans-gpu-wireless"
-EXPLICIT_SAFE_PROFILES = {"internal-storage"}
+# `internal-storage` is the profile that boots Windows off the internal NVMe
+# today. `internal-storage-usb4` is that same sealed shape plus the routed-USB4
+# PIPE opt-in for the left port (mask 0x2); its direct-USB3 mask is unchanged at
+# 0x4, so the right-port link carrying Ethernet and SSH is untouched. Both are
+# explicit rather than derived: they are selected by name, never inferred from
+# ans/wireless/xhc2 flags.
+# The *-gpu-noacpi profiles are supervised recovery profiles: they keep Mu's
+# GPU carveout/resource reservation path enabled, but compile-time suppress the
+# NTAS0023 ACPI publication so Windows cannot start AppleAgxGpu. The
+# internal-storage variant preserves the ANS/NVMe warm handoff and wireless
+# policy of the normal internal-storage profile.
+EXPLICIT_SAFE_PROFILES = {
+    "internal-storage",
+    "internal-storage-usb4",
+    "gpu-noacpi",
+    "internal-storage-gpu-noacpi",
+}
 COMMON_TOOL_DIRS = (
     Path("/opt/homebrew/bin"),
     Path("/opt/homebrew/sbin"),
@@ -84,8 +100,29 @@ class MuBuilder:
         return profiles
 
     def resolve_profile(
-        self, *, ans=True, wireless=True, xhc2=True, usb3_left=False
+        self, *, ans=True, wireless=True, xhc2=True, usb3_left=False,
+        usb4_left=False,
     ) -> str:
+        """Map the requested port decisions onto a sealed Mu profile.
+
+        `usb4_left` is a real input, not padding to match a caller. A USB4
+        tunnel on the left port is a different transport from direct USB3 on
+        the left port: different PIPE mux value (0x11 vs 0x08), owned by the
+        ACIO/NHI router in m1n1 rather than by Mu's deferred DWC3 switch. The
+        `*-usb3-dual` profiles exist precisely so Mu performs that direct left
+        switch, so a USB4-left run must never select one. There is no separate
+        USB4 Mu profile because Mu has no USB4 role to enable.
+
+        The mutual exclusion is the same rule `BootManager._environment`
+        enforces on the launcher environment; it is repeated here because
+        profile resolution happens first and would otherwise seal an artifact
+        for a combination the launcher will reject.
+        """
+        if usb3_left and usb4_left:
+            raise ValueError(
+                "left port cannot be both direct USB3 and a USB4 tunnel: "
+                "they are different PIPE mux values on the same PHY"
+            )
         if xhc2 and usb3_left:
             profile = SAFE_DUAL_USB3_PROFILES[(bool(ans), bool(wireless))]
         else:
@@ -102,7 +139,8 @@ class MuBuilder:
             | set(SAFE_DUAL_USB3_PROFILES.values())
             | EXPLICIT_SAFE_PROFILES
         )
-        internal_storage_ready = profile != "internal-storage" or all(
+        internal_storage_profiles = {"internal-storage", "internal-storage-gpu-noacpi"}
+        internal_storage_ready = profile not in internal_storage_profiles or all(
             table[profile].get(key)
             for key in ("gpu", "ans", "ans_acpi", "ans_dxe", "ans_block_io", "ans_preserve")
         )

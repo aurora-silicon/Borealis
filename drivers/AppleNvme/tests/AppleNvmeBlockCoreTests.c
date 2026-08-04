@@ -227,6 +227,112 @@ static void test_emulated_identify_and_reads(void)
           "transport failure propagates unchanged");
 }
 
+/*
+ * Every LBA format, not one.
+ *
+ * The whole storage stack is built on `block_size = 1 << LBAF[FLBAS].LBADS`.
+ * Until now exactly ONE non-rejected value was ever exercised (index 3, shift
+ * 12), which is the value this machine happens to use -- so a wrong LBAF
+ * stride, a mis-masked FLBAS or an off-by-one in the index bound would all
+ * have passed. Coverage of one point on a curve does not test the curve.
+ *
+ * The disk this driver exists to read reports 4096-byte sectors, and the
+ * measured GPT confirms it independently (partition 1 at LBA 6 is only
+ * possible when a 16 KiB entry array fits in LBAs 2..5). Getting this
+ * derivation wrong by a factor of 8 is precisely the failure that was
+ * hypothesised for the unmountable Windows partitions, so it is worth
+ * pinning across the whole domain rather than at the single point that works.
+ */
+static void test_block_size_derived_from_every_lba_format(void)
+{
+    uint8_t identify[NTASI_ANS_IDENTIFY_DATA_SIZE];
+    struct ntasi_ans_namespace media;
+    unsigned int format;
+    unsigned int shift;
+
+    /* Each of the 16 LBAF slots must be selected by FLBAS and read at the
+     * right stride. A stride error shows up as the wrong shift being found
+     * for every index except 0, which a single-index test cannot see. */
+    for (format = 0; format < 16u; ++format) {
+        shift = 9u + (format % 7u); /* 512 .. 32768 */
+        make_identify(identify, UINT64_C(0x1000), (uint8_t)format,
+                      (uint8_t)shift, 0);
+        check(ntasi_ans_parse_identify_namespace(identify, sizeof(identify), 1,
+                                                 &media) == NTASI_ANS_BLOCK_OK,
+              "every LBAF index parses");
+        check(media.lba_format == format, "FLBAS selects the reported format");
+        check(media.block_size == (UINT32_C(1) << shift),
+              "block size is 1 << LBADS for every LBAF index");
+    }
+
+    /* The sizes that actually occur in the wild, at a fixed index, so a
+     * failure names the size rather than the slot. */
+    for (shift = 9u; shift <= 15u; ++shift) {
+        make_identify(identify, UINT64_C(0x2000), 5, (uint8_t)shift, 0);
+        check(ntasi_ans_parse_identify_namespace(identify, sizeof(identify), 1,
+                                                 &media) == NTASI_ANS_BLOCK_OK,
+              "each real-world LBADS parses");
+        check(media.block_size == (UINT32_C(1) << shift),
+              "512, 1024, 2048, 4096, 8192, 16384 and 32768 all derive");
+    }
+
+    /* This machine, exactly. */
+    make_identify(identify, UINT64_C(122096646), 0, 12, 0);
+    check(ntasi_ans_parse_identify_namespace(identify, sizeof(identify), 1,
+                                             &media) == NTASI_ANS_BLOCK_OK,
+          "the target's own geometry parses");
+    check(media.block_size == 4096u,
+          "the target reports 4096-byte logical blocks");
+    check(media.block_count == UINT64_C(122096646),
+          "namespace size in blocks is taken from NSZE");
+
+    /* FLBAS bits 4..7 are metadata-placement flags, not part of the index.
+     * Masking them off is what makes 0x13 select format 3; failing to mask
+     * would index slot 19 and read four bytes past the LBAF array. */
+    memset(identify, 0, sizeof(identify));
+    write_le64(identify, UINT64_C(0x800));
+    identify[0x1a] = 0x13u;
+    identify[0x80u + 3u * 4u + 2u] = 12u; /* slot 3 -> 4096 */
+    identify[0x80u + 3u * 4u + 0u] = 0u;
+    check(ntasi_ans_parse_identify_namespace(identify, sizeof(identify), 1,
+                                             &media) == NTASI_ANS_BLOCK_OK,
+          "FLBAS with metadata flags set still parses");
+    check(media.lba_format == 3u && media.block_size == 4096u,
+          "FLBAS is masked to its low four bits");
+
+    /* Boundaries of the accepted shift range, from both sides. */
+    make_identify(identify, 4, 0, 8, 0);
+    check(ntasi_ans_parse_identify_namespace(identify, sizeof(identify), 1,
+                                             &media) ==
+              NTASI_ANS_BLOCK_ERR_FORMAT,
+          "LBADS below 9 rejected");
+    make_identify(identify, 4, 0, 9, 0);
+    check(ntasi_ans_parse_identify_namespace(identify, sizeof(identify), 1,
+                                             &media) == NTASI_ANS_BLOCK_OK,
+          "LBADS 9 is the smallest accepted");
+    make_identify(identify, 4, 0, 31, 0);
+    check(ntasi_ans_parse_identify_namespace(identify, sizeof(identify), 1,
+                                             &media) == NTASI_ANS_BLOCK_OK,
+          "LBADS 31 is the largest accepted");
+    check(media.block_size == UINT32_C(0x80000000),
+          "LBADS 31 derives without overflowing the u32 block size");
+    make_identify(identify, 4, 0, 32, 0);
+    check(ntasi_ans_parse_identify_namespace(identify, sizeof(identify), 1,
+                                             &media) ==
+              NTASI_ANS_BLOCK_ERR_FORMAT,
+          "LBADS 32 rejected before it shifts a u32 by its own width");
+
+    /* Metadata must be refused at every index, not just at index 0 -- an
+     * EFI Block I/O consumer cannot describe per-LBA metadata. */
+    for (format = 0; format < 16u; format += 5u) {
+        make_identify(identify, 4, (uint8_t)format, 12, 8);
+        check(ntasi_ans_parse_identify_namespace(identify, sizeof(identify), 1,
+                                                 &media) ==
+                  NTASI_ANS_BLOCK_ERR_FORMAT,
+              "metadata-bearing format rejected at any index");
+    }
+}
+
 static void test_initialization_validation(void)
 {
     struct ntasi_ans_block_device device;
@@ -245,6 +351,7 @@ static void test_initialization_validation(void)
 int main(void)
 {
     test_identify_builder_and_parser();
+    test_block_size_derived_from_every_lba_format();
     test_emulated_identify_and_reads();
     test_initialization_validation();
     puts("apple-nvme-block: Identify + EFI bounce read/write/flush passed");

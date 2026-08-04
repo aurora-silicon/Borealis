@@ -690,7 +690,79 @@ Provider = %ProviderName%
 ;
 ; The telemetry layout is unchanged, but the transport binary is not; move the
 ; package version so Windows cannot retain 0.17.0.0 during validation.
-DriverVer = 08/02/2026,0.18.0.0
+;
+; 0.19.0.0 (2026-08-03): REFUSE HciPollIntervalMs=0; FIX THE IDLE DEFAULT.
+;
+; MEASURED on the live J414s: 0.18.0.0 reached Stage 21 with every start gate
+; green and the radio was still failed POST-START -- BthMini Event 3 twice,
+; Event 17 once, CM_PROB_FAILED_POST_START on the HCI child. The record named
+; the mechanism outright: InterruptCount=0 (MSI has never delivered on this
+; platform), PollIntervalMs=0 with PollTicks=0 (a STALE HciPollIntervalMs=0
+; A/B override from the 0.16.0.0 latency investigation, alive in the driver
+; software key since -- PLUGPLAY_REGKEY_DRIVER values survive every INF
+; reinstall), 99 commands written / 98 completed with HciLastCommandOpcode
+; 0x0c04-biased = 0x0c03 HCI_Reset (BthMini's first and only command), and
+; InboundEventsDelivered=0.
+;
+; The 0-arm was defined as "restore the pre-0.16.0.0 drain topology exactly",
+; and 0.18.0.0 falsified that definition: the pre-0.16.0.0 topology drained a
+; host command's reply inside WRITE_HCI's own synchronous wait, and 0.18.0.0
+; removed that wait. With the timer disabled and MSI undelivered there is now
+; NO drain source at all once the host's command is on the ring: BthMini's
+; reads all pend BEFORE its first write, the command poll serves only this
+; driver's own bring-up commands, and the DPC never runs. So an explicit 0 is
+; refused at device add with an ERROR log and the default (32 ms) runs
+; instead. HciPollIdleIntervalMs=0 ("never demote") stays honoured -- it only
+; ever costs wakeups.
+;
+; Also fixed: an ABSENT HciPollIdleIntervalMs resolved to 32 ms, not its
+; designed 512 ms, because the idle default was routed through
+; AppleBcmBtClampPollIntervalMs, whose absent-value answer is the ACTIVE
+; default. The live record showed PollIdleIntervalMs=32, a number the source
+; nowhere contains.
+;
+; The telemetry layout is unchanged (v13, 516 bytes). The transport binary is
+; not; move the package version so Windows cannot retain 0.18.0.0.
+;
+; 0.20.0.0 (2026-08-03): HONOUR THE COMPLETION'S PAYLOAD-LOCATION FLAGS ON
+; INBOUND ACL. MEASURED on the live J414s, first radio session after the
+; 0.19.0.0 cold boot: HCI was flawless (195 commands written, 195 completed,
+; 168 events delivered) and NOT ONE inbound ACL frame was ever delivered --
+; InboundAclDelivered=0, AclFromMappedPoolCount=0, MaxAclFrameLength=0,
+; HciAclDropCount=0, with MalformedCompletionCount=8 on transfer ring 6 (the
+; ACL D2H ring) and a 20-byte first frame, the exact size of an L2CAP
+; Information Response. A DualSense therefore paired (Secure Simple Pairing is
+; pure HCI events), registered no input (HID rides on ACL), and was dropped by
+; link supervision; auto-reconnect could not survive L2CAP re-establishment
+; over a dead inbound path.
+;
+; The 0.16.0.0 correction moved the inbound ACL read from "always the
+; completion footer" to "always the mapped pool". The hardware does BOTH, per
+; frame, and says which in the completion entry's flags byte:
+; bcm4377_handle_event (hci_bcm4377.c:670-683) reads the mapped pool ONLY when
+; BCM4377_XFER_RING_FLAG_PAYLOAD_MAPPED is set and otherwise takes the payload
+; from the completion footer, and the H2D enqueue convention
+; (hci_bcm4377.c:928-935) is footer-when-it-fits. Small inbound ACL frames --
+; all of L2CAP signalling, and every HID input report a game controller
+; produces -- arrive with the flag CLEAR, so the flags-blind mapped-pool read
+; validated stale pool bytes and destroyed every one of them as malformed.
+; The drain now honours the flag in both directions, validates both sources
+; identically, records the last delivered source in AclPayloadSource (dynamic
+; from this version; 0.16.0.0-0.19.0.0 hard-coded 1 there), and stamps the raw
+; completion flags byte into a malformed trace entry's EventCode so the next
+; unplaceable completion names its own shape in the record.
+;
+; Also noted for the record: BthMini Event 18 ("Windows cannot store Bluetooth
+; authentication codes (link keys) on the local adapter") is the Apple BCM4388
+; firmware declining the stored-link-key command group, which macOS never
+; uses. Windows stores link keys host-side (a pre-existing iPhone bond
+; survived this machine's cold boot, proving that path), so the event is
+; expected on every start of this hardware and is not a defect in this driver.
+;
+; The telemetry layout is unchanged (v13, 516 bytes; AclPayloadSource gains
+; live values without moving). The transport binary is not; move the package
+; version so Windows cannot retain 0.19.0.0.
+DriverVer = 08/03/2026,0.20.0.0
 CatalogFile = AppleBcmBluetooth.cat
 PnpLockdown = 1
 

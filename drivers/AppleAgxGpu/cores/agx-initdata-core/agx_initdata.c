@@ -216,6 +216,214 @@ int ntasi_agx_initdata_g14x_v13_5_calibration_blobs_validate(
     return NTASI_AGX_INITDATA_G14X_V13_5_OK;
 }
 
+/* --------------------------------------------------------------------
+ * The preboot handoff stamp: identify the blobs, do not merely detect them.
+ * -------------------------------------------------------------------- */
+
+typedef char ntasi_agx_handoff_stamp_size_check
+    [(sizeof(struct ntasi_agx_handoff_stamp_v1) ==
+      NTASI_AGX_HANDOFF_STAMP_SIZE)
+         ? 1
+         : -1];
+
+uint32_t ntasi_agx_initdata_handoff_crc32(const void *data, size_t length)
+{
+    const uint8_t *bytes = (const uint8_t *)data;
+    uint32_t crc = 0xffffffffu;
+    size_t index;
+
+    if (data == NULL)
+        return 0u;
+    for (index = 0; index < length; index++) {
+        unsigned bit;
+
+        crc ^= bytes[index];
+        for (bit = 0; bit < 8u; bit++)
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+size_t ntasi_agx_initdata_handoff_stamp_offset(size_t map_size,
+                                                size_t payload_size)
+{
+    size_t offset;
+
+    if (map_size < NTASI_AGX_HANDOFF_STAMP_SIZE)
+        return 0u;
+    offset = map_size - NTASI_AGX_HANDOFF_STAMP_SIZE;
+    /*
+     * The stamp must sit strictly beyond the payload. If it did not, the
+     * has-data scan below would be reading stamp bytes and an all-zero
+     * payload would look populated -- which is exactly the
+     * correlate-vs-identify defect this whole mechanism exists to remove.
+     */
+    if (payload_size == 0u || payload_size > offset)
+        return 0u;
+    return offset;
+}
+
+static int ntasi_agx_handoff_stamp_read(
+    const void *aperture, size_t map_size, size_t payload_size, uint32_t role,
+    struct ntasi_agx_handoff_stamp_v1 *out)
+{
+    size_t offset = ntasi_agx_initdata_handoff_stamp_offset(map_size,
+                                                             payload_size);
+    struct ntasi_agx_handoff_stamp_v1 stamp;
+    uint32_t recorded;
+
+    if (offset == 0u)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_ARGUMENT;
+
+    memcpy(&stamp, (const uint8_t *)aperture + offset, sizeof(stamp));
+
+    if (stamp.signature != NTASI_AGX_HANDOFF_SIGNATURE ||
+        stamp.version != NTASI_AGX_HANDOFF_VERSION ||
+        stamp.structure_size != NTASI_AGX_HANDOFF_STAMP_SIZE)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_STAMP;
+    if (stamp.role != role)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_INCOHERENT;
+    if (stamp.reserved0 != 0u || stamp.reserved1 != 0u ||
+        stamp.reserved2 != 0u || stamp.reserved3 != 0u)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_STAMP;
+
+    recorded = stamp.stamp_crc32;
+    stamp.stamp_crc32 = 0u;
+    if (recorded == 0u ||
+        ntasi_agx_initdata_handoff_crc32(&stamp, sizeof(stamp)) != recorded)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_STAMP;
+    stamp.stamp_crc32 = recorded;
+
+    *out = stamp;
+    return NTASI_AGX_INITDATA_HANDOFF_OK;
+}
+
+/*
+ * Does this stamp describe the initdata graph THIS BINARY was compiled
+ * against? Every field below has a different internal layout on the other
+ * side of its check, so none of them is decoration.
+ */
+static int ntasi_agx_handoff_stamp_identity(
+    const struct ntasi_agx_handoff_stamp_v1 *stamp)
+{
+    if (stamp->generator_abi != NTASI_AGX_HANDOFF_GENERATOR_ABI)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_VARIANT;
+    if (stamp->builder_arm != NTASI_AGX_HANDOFF_BUILDER_G14X_V13_5)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_VARIANT;
+    if (stamp->chip_id != NTASI_AGX_HANDOFF_EXPECT_CHIP_ID ||
+        stamp->gpu_gen != NTASI_AGX_HANDOFF_EXPECT_GPU_GEN ||
+        stamp->gpu_variant != NTASI_AGX_HANDOFF_EXPECT_GPU_VARIANT ||
+        stamp->gpu_core != NTASI_AGX_HANDOFF_EXPECT_GPU_CORE)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_VARIANT;
+    if (stamp->firmware_compat_maj != NTASI_AGX_HANDOFF_EXPECT_FW_MAJ ||
+        stamp->firmware_compat_min != NTASI_AGX_HANDOFF_EXPECT_FW_MIN)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_VARIANT;
+    if (stamp->hwdata_a_size != NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE ||
+        stamp->hwdata_b_size != NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE ||
+        stamp->globals_size != NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_VARIANT;
+    if (stamp->hwdata_a_map_size !=
+            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE ||
+        stamp->hwdata_b_map_size !=
+            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE ||
+        stamp->globals_map_size !=
+            NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_VARIANT;
+    /*
+     * gpu_rev_id and num_cores are RECORDED but not gated: they vary between
+     * individual J414s units and do not change the initdata layout. Gating on
+     * them would refuse a legitimate machine; ignoring them would lose the
+     * evidence. They are carried so telemetry can show them.
+     */
+    return NTASI_AGX_INITDATA_HANDOFF_OK;
+}
+
+int ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+    const void *hwdata_a, size_t hwdata_a_map_size,
+    const void *hwdata_b, size_t hwdata_b_map_size,
+    const void *globals, size_t globals_map_size,
+    struct ntasi_agx_handoff_stamp_v1 *stamp_out)
+{
+    static const size_t payload_size[NTASI_AGX_HANDOFF_ROLE_COUNT] = {
+        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE,
+        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+        NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE,
+    };
+    const void *aperture[NTASI_AGX_HANDOFF_ROLE_COUNT];
+    size_t map_size[NTASI_AGX_HANDOFF_ROLE_COUNT];
+    struct ntasi_agx_handoff_stamp_v1 stamp[NTASI_AGX_HANDOFF_ROLE_COUNT];
+    uint32_t claimed_crc[NTASI_AGX_HANDOFF_ROLE_COUNT];
+    uint32_t role;
+    int rc;
+
+    if (hwdata_a == NULL || hwdata_b == NULL || globals == NULL)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_ARGUMENT;
+    if (hwdata_a_map_size != NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE ||
+        hwdata_b_map_size != NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE ||
+        globals_map_size != NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE)
+        return NTASI_AGX_INITDATA_HANDOFF_ERR_ARGUMENT;
+
+    aperture[0] = hwdata_a;
+    aperture[1] = hwdata_b;
+    aperture[2] = globals;
+    map_size[0] = hwdata_a_map_size;
+    map_size[1] = hwdata_b_map_size;
+    map_size[2] = globals_map_size;
+
+    /*
+     * Placeholder first, so the common, expected, harmless case keeps its own
+     * distinct verdict instead of being reported as a stamp problem.
+     */
+    for (role = 0; role < NTASI_AGX_HANDOFF_ROLE_COUNT; role++) {
+        if (!ntasi_agx_initdata_blob_has_data((const uint8_t *)aperture[role],
+                                              payload_size[role]))
+            return NTASI_AGX_INITDATA_HANDOFF_ERR_PLACEHOLDER;
+    }
+
+    for (role = 0; role < NTASI_AGX_HANDOFF_ROLE_COUNT; role++) {
+        rc = ntasi_agx_handoff_stamp_read(aperture[role], map_size[role],
+                                          payload_size[role], role,
+                                          &stamp[role]);
+        if (rc != NTASI_AGX_INITDATA_HANDOFF_OK)
+            return rc;
+    }
+
+    rc = ntasi_agx_handoff_stamp_identity(&stamp[0]);
+    if (rc != NTASI_AGX_INITDATA_HANDOFF_OK)
+        return rc;
+
+    /*
+     * One generation run, not three. Compare every byte except `role` and the
+     * stamp's own CRC32 -- comparing the fields individually would silently
+     * stop covering any field added later.
+     */
+    for (role = 1; role < NTASI_AGX_HANDOFF_ROLE_COUNT; role++) {
+        struct ntasi_agx_handoff_stamp_v1 a = stamp[0];
+        struct ntasi_agx_handoff_stamp_v1 b = stamp[role];
+
+        a.role = 0u;
+        b.role = 0u;
+        a.stamp_crc32 = 0u;
+        b.stamp_crc32 = 0u;
+        if (memcmp(&a, &b, sizeof(a)) != 0)
+            return NTASI_AGX_INITDATA_HANDOFF_ERR_INCOHERENT;
+    }
+
+    claimed_crc[0] = stamp[0].hwdata_a_crc32;
+    claimed_crc[1] = stamp[0].hwdata_b_crc32;
+    claimed_crc[2] = stamp[0].globals_crc32;
+    for (role = 0; role < NTASI_AGX_HANDOFF_ROLE_COUNT; role++) {
+        if (ntasi_agx_initdata_handoff_crc32(aperture[role],
+                                             payload_size[role]) !=
+            claimed_crc[role])
+            return NTASI_AGX_INITDATA_HANDOFF_ERR_CONTENT;
+    }
+
+    if (stamp_out != NULL)
+        *stamp_out = stamp[0];
+    return NTASI_AGX_INITDATA_HANDOFF_OK;
+}
+
 struct ntasi_agx_initdata_allocation_spec {
     enum ntasi_agx_initdata_allocation_role role;
     enum ntasi_agx_initdata_allocation_access access;

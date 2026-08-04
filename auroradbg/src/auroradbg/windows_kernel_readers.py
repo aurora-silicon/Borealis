@@ -1,3 +1,4 @@
+AURORADBG_NOT_IMPORTABLE = 'AST-filtered snapshot exec-ed into run_guest\'s globals by windows_debug_preload.load(); it imports m1n1.proxy, which only exists once the proxyclient is on sys.path'
 import bisect
 import datetime as _datetime
 import hashlib

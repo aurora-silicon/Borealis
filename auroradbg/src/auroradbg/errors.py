@@ -19,3 +19,14 @@ class NotConnectedError(AuroraDbgError):
 
 class DaemonReloadRequired(AuroraDbgError):
     """The idle daemon exited because its loaded source is stale."""
+
+
+class ReloadRefused(AuroraDbgError):
+    """Updated source failed to import, so the loaded daemon kept running.
+
+    Distinct from :class:`DaemonReloadRequired`: that one means "retry, the
+    successor has the new code", and the client retries it automatically.  This
+    one means "there is no usable successor" and must never be retried -- the
+    daemon still owns the target and any paused guest, and the caller has to
+    fix the source instead.
+    """

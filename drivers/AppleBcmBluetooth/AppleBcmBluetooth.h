@@ -469,6 +469,18 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     volatile LONG MalformedCompletionLength;
     volatile LONG TruncatedFrameCount;
     volatile LONG MaxAclFrameLength;
+    /*
+     * WHERE THE LAST DELIVERED INBOUND ACL PAYLOAD ACTUALLY WAS -- the
+     * record's AclPayloadSource (0 none yet, 1 mapped pool, 2 completion
+     * footer). Until 0.20.0.0 the persist path hard-coded 1 as a build
+     * marker, which silently asserted the mapped pool was the ONLY inbound
+     * ACL location. MEASURED 2026-08-03: the BCM4388 delivers small inbound
+     * ACL frames IN THE COMPLETION FOOTER with the PAYLOAD_MAPPED flag
+     * clear, exactly as hci_bcm4377.c:670-683 handles and :928-935
+     * documents, and the flags-blind drain destroyed all eight frames of a
+     * DualSense session as "malformed".
+     */
+    volatile LONG AclPayloadSourceLast;
 
     /*
      * The rolling event trace, written under InterruptLock in the drain and

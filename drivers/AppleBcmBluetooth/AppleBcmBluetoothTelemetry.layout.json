@@ -815,7 +815,7 @@
       "offset": 344,
       "size": 4,
       "type": "u32",
-      "doc": "Inbound ACL frames read from the ring's MAPPED PAYLOAD POOL. THE 2026-08-02 REGRESSION GUARD: the ACL device-to-host ring is created with FooterSize 0 and a 1028-byte mapped payload, and the controller DMAs each frame into a lent pool buffer -- but the drain read the COMPLETION FOOTER, which is what the HCI event ring correctly uses because both report into completion ring 2. Every ACL frame Windows received was therefore stale ring memory. If this stays 0 while InboundAclDelivered rises, the corrected read is not in this build."
+      "doc": "Inbound ACL frames read from the ring's MAPPED PAYLOAD POOL. THE 2026-08-02 REGRESSION GUARD: the ACL device-to-host ring is created with FooterSize 0 and a 1028-byte mapped payload, and the controller DMAs each frame into a lent pool buffer -- but the drain read the COMPLETION FOOTER, which is what the HCI event ring correctly uses because both report into completion ring 2. Every ACL frame Windows received was therefore stale ring memory. Since 0.20.0.0 a zero here while InboundAclDelivered rises is ALSO valid: small inbound frames arrive in the completion footer (PAYLOAD_MAPPED completion flag clear, hci_bcm4377.c:670-683) and only AclPayloadSource names the source of the last delivered frame."
     },
     {
       "name": "MalformedCompletionCount",
@@ -906,7 +906,7 @@
       "offset": 374,
       "size": 1,
       "type": "u8",
-      "doc": "Where this build reads inbound ACL from: 1 = the mapped payload pool (correct), 2 = the completion footer (the 2026-08-02 defect), 0 = no ACL seen. A hard version stamp on the fix."
+      "doc": "Where the LAST DELIVERED inbound ACL frame was read from: 1 = the mapped payload pool, 2 = the completion footer, 0 = no inbound ACL delivered yet. DYNAMIC since 0.20.0.0. In records from 0.16.0.0-0.19.0.0 this was a hard-coded build marker that always read 1 and means nothing about actual traffic. Measured 2026-08-03: the BCM4388 delivers small inbound ACL in the completion footer with the PAYLOAD_MAPPED completion flag clear (hci_bcm4377.c:670-683), so a footer read is a normal delivery, not a defect signature."
     },
     {
       "name": "Reserved8",
@@ -1170,9 +1170,9 @@
       "2": "AppleBcmBtFailPhaseD0EntryPostInterrupts"
     },
     "AclPayloadSource": {
-      "0": "none-seen",
-      "1": "mapped-pool (correct)",
-      "2": "completion-footer (the 2026-08-02 defect)"
+      "0": "no-inbound-acl-delivered-yet",
+      "1": "mapped-pool",
+      "2": "completion-footer"
     },
     "EventTrace.Source": {
       "0": "AppleBcmBtDrainSourceNone",

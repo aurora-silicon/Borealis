@@ -48,6 +48,23 @@ class MuTests(unittest.TestCase):
             "internal-storage",
         )
 
+    def test_gpu_noacpi_profile_keeps_gpu_reservation_but_hides_devnode(self):
+        builder = MuBuilder(Config.defaults())
+        self.assertEqual(builder.require_safe_profile("gpu-noacpi"), "gpu-noacpi")
+        policy = builder._profile_table()["gpu-noacpi"]
+        self.assertTrue(policy["gpu"])
+        self.assertFalse(policy["gpu_acpi"])
+
+    def test_internal_storage_gpu_noacpi_is_the_quarantined_internal_profile(self):
+        builder = MuBuilder(Config.defaults())
+        profile = "internal-storage-gpu-noacpi"
+        self.assertEqual(builder.require_safe_profile(profile), profile)
+        policy = builder._profile_table()[profile]
+        self.assertTrue(policy["gpu"])
+        self.assertFalse(policy["gpu_acpi"])
+        for key in ("ans", "ans_acpi", "ans_dxe", "ans_block_io", "ans_preserve", "wireless"):
+            self.assertTrue(policy[key], key)
+
     def test_safe_feature_combinations_never_disable_gpu(self):
         builder = MuBuilder(Config.defaults())
         expected = {
@@ -80,6 +97,27 @@ class MuTests(unittest.TestCase):
                     usb3_left=True,
                 ),
                 profile,
+            )
+
+    def test_left_usb4_never_selects_a_left_direct_usb3_profile(self):
+        """A USB4 tunnel and direct USB3 are different transports on the same
+        PHY (mux 0x11 vs 0x08).  The `*-usb3-dual` profiles exist so Mu
+        performs its deferred *direct* left switch; a USB4-left run must get
+        the plain profile instead."""
+        builder = MuBuilder(Config.defaults())
+
+        self.assertEqual(
+            builder.resolve_profile(usb4_left=True), "ans-gpu-wireless"
+        )
+        self.assertEqual(
+            builder.resolve_profile(usb4_left=True, xhc2=False),
+            "ans-gpu-wireless-no-xhc2",
+        )
+
+    def test_left_usb4_and_left_usb3_are_rejected_together(self):
+        with self.assertRaisesRegex(ValueError, "different PIPE mux values"):
+            MuBuilder(Config.defaults()).resolve_profile(
+                usb3_left=True, usb4_left=True
             )
 
     def test_gpu_off_profile_is_rejected(self):

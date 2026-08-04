@@ -10,6 +10,9 @@ P_ATCPHY_GET_REG_BASE = 0x1503
 P_ATCPHY_ARM_GUEST_MODE = 0x1504
 P_ATCPHY_READ_ORIENTATION = 0x1505
 P_ATCPHY_READ_LINK_STATE = 0x1506
+# Keep in sync with m1n1 src/proxy.h. This is the ONLY selector that moves the
+# routed PIPE mux off DUMMY; m1n1 verifies it by MUX_CTRL readback.
+P_ACIO_TYPE5_PIPE_COMMIT = 0x1510
 
 ATCPHY_MODE_USB3 = 2
 ATCPHY_BLOCK_CORE = 1
@@ -72,6 +75,36 @@ def _right_enabled(environment) -> bool:
         "AURORADBG_USB3_RIGHT",
         environment.get("NTASI_ATCPHY_ARM_GUEST_USB3", "0"),
     )
+
+
+def _require_link_state_selector(proxy) -> None:
+    """Fail with a NAMED error when the resident m1n1 predates the selector.
+
+    A stale m1n1 answers `Bad Command`, which names neither the opcode nor the
+    capability, so a real version skew reads as a transport fault. This skew
+    stayed invisible for a long time because every run passed
+    `--no-usb3-right`, so no port was ever prepared and this code never
+    executed -- the first run without that flag hit it immediately.
+
+    Deliberately NOT a compatibility fallback. A degraded path that tolerates a
+    missing measurement is how "unmeasurable orientation" becomes "assume not
+    flipped", which is the exact defect this module was changed to remove. If
+    m1n1 cannot answer, the correct outcome is a boot that stops with a clear
+    reason, not one that arms a PHY on a guess.
+    """
+    try:
+        proxy.request(P_ATCPHY_READ_LINK_STATE, 0, 0)
+    except Exception as exc:
+        if "Bad Command" not in str(exc):
+            raise
+        raise RuntimeError(
+            "the resident m1n1 does not implement P_ATCPHY_READ_LINK_STATE "
+            f"({P_ATCPHY_READ_LINK_STATE:#x}), so CD3217 orientation and "
+            "transport cannot be measured. This m1n1 predates the measured "
+            "USB3 handoff; direct USB3 will not be armed on an unmeasured "
+            "port. Rebuild/pin an m1n1 that carries the selector (m1n1 "
+            "src/proxy.h) instead of downgrading ABG to guess."
+        ) from exc
 
 
 def _read_direct_usb3_link(proxy, port: int) -> tuple[int, int, bool]:
@@ -186,6 +219,153 @@ def _prepare_port(proxy, port: int) -> UsbHandoffState:
     )
 
 
+def verify_usb4_claim(proxy, port: int) -> dict:
+    """Prove a port claimed for the USB4 tunnel actually negotiated USB4/TBT.
+
+    The mirror image of `_read_direct_usb3_link`, and it exists for the same
+    reason: `--usb4-left` is a claim about the world, so something has to check
+    it. Without this the flag is a knob that reaches the child environment and
+    is read by nobody -- which is exactly what it was.
+
+    Read-only: one bounded STATUS + DATA_STATUS sample, no HPM command, no
+    write, no PHY programming. It cannot bring a tunnel up and does not try;
+    it refuses a boot whose premise is already false.
+    """
+    raw = proxy.request(P_ATCPHY_READ_LINK_STATE, port, 0)
+    if raw == LINK_STATE_READ_FAILED or not raw & LINK_STATE_VALID:
+        raise RuntimeError(
+            f"USB4 port {port}: CD3217 link state is unreadable; refusing to "
+            "claim a USB4 tunnel on an unverified port. If m1n1's log also "
+            "shows `tps6598x_powerup failed`, the controller was never told "
+            "the host is in S0 and may have dropped its contract"
+        )
+    status = (raw >> 32) & 0xFF
+    data_status = raw & 0xFFFFFFFF
+    if not (status & STATUS_PLUG_PRESENT):
+        raise RuntimeError(
+            f"USB4 port {port}: CD3217 reports no plug "
+            f"(STATUS={status:#04x}); there is nothing to tunnel to"
+        )
+    usb4 = bool(data_status & DATA_USB4)
+    thunderbolt = bool(data_status & DATA_TBT)
+    if usb4 and thunderbolt:
+        raise RuntimeError(
+            f"USB4 port {port}: DATA_STATUS={data_status:#010x} asserts BOTH "
+            "USB4_CONNECTION and TBT_CONNECTION; a link is one or the other, "
+            "refusing to pick"
+        )
+    if not (usb4 or thunderbolt):
+        raise RuntimeError(
+            f"USB4 port {port}: cable negotiated neither USB4 nor Thunderbolt "
+            f"(DATA_STATUS={data_status:#010x}); a USB4 tunnel was requested "
+            "for a port that is not carrying one. `not USB3` is not `therefore "
+            "USB4`"
+        )
+    return {
+        "port": port,
+        "transport": "thunderbolt" if thunderbolt else "usb4",
+        "status": status,
+        "data_status": data_status,
+        # Measured, never defaulted -- the PHY lane routing depends on it.
+        "flipped": bool(status & STATUS_UPSIDE_DOWN),
+        "armed": False,
+        "note": (
+            "contract verified only. m1n1 owns the ACIO/NHI tunnel and it is "
+            "driven by `abg usb4 ladder`, not from this preload, so no routed "
+            "prepare happens in-boot yet"
+        ),
+    }
+
+
+class _LadderProxyShim:
+    """Adapt an in-boot m1n1 proxy (`hv.p`) to the tiny slice of the daemon's
+    `M1n1Controller` interface `Usb4Ladder` consumes.
+
+    The point is to run the EXACT proven ladder code paths in-boot -- the same
+    `firmware_start` -> `router_configure` -> `usb3_tunnel_up` sequence, the same
+    measured-orientation and measured-transport gates -- rather than
+    reimplementing them here and letting the two drift. The ladder only ever
+    reaches m1n1 through `call("p","request", args, {})`; `evaluate` is used by
+    its read-only preflight decoration, which has no in-boot equivalent and is
+    intentionally stubbed (the ladder stores the result and does not branch on
+    it).
+    """
+
+    def __init__(self, proxy):
+        self._p = proxy
+
+    def call(self, scope: str, method: str, args, kwargs) -> dict:
+        if scope != "p" or method != "request":
+            raise RuntimeError(
+                f"_LadderProxyShim only proxies p.request, not {scope}.{method}"
+            )
+        return {"value": int(self._p.request(*args))}
+
+    def evaluate(self, code: str) -> dict:
+        # The ladder's preflight PMGR probe runs in the proxyclient REPL globals
+        # (it references `u`/`adt`), which are not bound here. Returning a stub
+        # keeps run() intact -- it only appends the result to `steps`.
+        return {"skipped": "ACIO pre-power probe is not run in-boot"}
+
+
+def commit_usb4_tunnel(hv, port: int) -> dict:
+    """Bring the USB3 tunnel up in-boot and commit the routed PIPE mux.
+
+    Reuses `Usb4Ladder.run(stop="tunnel")` verbatim -- firmware_start, router
+    configure and the bidirectional USB3 tunnel, with the ladder's own
+    no-commit guarantee intact -- then issues the one selector the ladder is
+    forbidden to touch, `P_ACIO_TYPE5_PIPE_COMMIT`. m1n1 verifies that commit by
+    reading MUX_CTRL back and only advances to PIPE_COMMITTED when it reads
+    0x11, so a returned success here is a measured mux state, not an assumption.
+
+    HONEST LIMITS, stated so a caller cannot mistake a committed mux for a
+    working device (see this driver's README and the analysis that landed it):
+      * The tunnel the ladder proves is HOST-SIDE-ONLY: it pairs host USB3-Down
+        adapter 4 with host adapter 1 (a LANE adapter), never scanning the
+        device router for its real USB3-Up adapter (P_ACIO_TYPE5_SCAN_DEVICE is
+        never called). TUNNEL_READY is a phase our code sets after two config
+        WRITES ACK; it does not identify an end-to-end path to the SSD.
+      * Committing 0x11 here (pre-hv.start) is the SAFE window w.r.t. a guest
+        xHCI, but Mu's later DWC3 core init soft-resets the PIPE, so the mux may
+        not survive to Windows without a Mu deferred-finish step that does not
+        exist for the routed case.
+    It is therefore gated OFF by default and must be opted into explicitly.
+    """
+    from .usb4_ladder import (
+        Usb4Ladder, PHASE_PIPE_COMMITTED, phase_name,
+    )
+
+    ladder = Usb4Ladder(_LadderProxyShim(hv.p))
+    bringup = ladder.run(port=port, stop="tunnel", flipped=None, thunderbolt=None)
+    if not bringup.get("ok"):
+        raise RuntimeError(
+            f"USB4 port {port}: in-boot USB3-tunnel bring-up did not reach "
+            f"TUNNEL_READY ({bringup.get('failed_error')}: "
+            f"{bringup.get('failed_detail')}); refusing to commit the PIPE mux "
+            "onto a route that is not up"
+        )
+
+    committed = hv.p.request(P_ACIO_TYPE5_PIPE_COMMIT, port)
+    signed = committed - (1 << 64) if committed >= (1 << 63) else committed
+    status = ladder.status(port)
+    phase = status.get("phase") if status.get("available") else None
+    if signed != 0 or phase != PHASE_PIPE_COMMITTED:
+        raise RuntimeError(
+            f"USB4 port {port}: PIPE commit returned {signed} and left phase "
+            f"{phase_name(phase)}; expected 0 and PIPE_COMMITTED. m1n1 verifies "
+            "the commit by MUX_CTRL readback, so this is a real refusal rather "
+            f"than a race (error {status.get('error_name')}, detail "
+            f"{status.get('error_detail')})"
+        )
+    print(
+        f"USB4 handoff: port {port} routed PIPE COMMITTED (phase "
+        f"{phase_name(phase)}). This is a measured MUX_CTRL=0x11 only -- the "
+        "tunnel is host-side-only and the mux may not survive Mu's DWC3 reset; "
+        "the SSD is NOT expected to enumerate from this alone."
+    )
+    return {"port": port, "committed": True, "bringup": bringup, "status": status}
+
+
 def install(hv, *, environment=None) -> dict[int, UsbHandoffState]:
     """Install fixed xHCI aliases and prepare a measured, deferred USB3 link.
 
@@ -213,7 +393,58 @@ def install(hv, *, environment=None) -> dict[int, UsbHandoffState]:
         enabled_ports.append(1)
     if _right_enabled(environment) and right_port not in enabled_ports:
         enabled_ports.append(right_port)
-    if not enabled_ports:
-        return {}
 
-    return {port: _prepare_port(hv.p, port) for port in enabled_ports}
+    # A port claimed for the USB4 tunnel is NOT a direct-USB3 port. The two
+    # are different PIPE mux values on the same PHY, so the claim is checked
+    # here -- at the code that actually touches the PHY -- and not only where
+    # the environment is built.
+    usb4_ports = [1] if _flag(environment, "AURORADBG_USB4_LEFT") else []
+    contested = sorted(set(usb4_ports) & set(enabled_ports))
+    if contested:
+        raise RuntimeError(
+            f"port(s) {contested} are claimed for BOTH a USB4 tunnel and "
+            "direct USB3; they are different PIPE mux values on one PHY and "
+            "cannot both be armed"
+        )
+    # One probe, before any port is touched, so a version skew reports itself
+    # by name rather than as a `Bad Command` from whichever port happened to
+    # be prepared first.
+    if enabled_ports or usb4_ports:
+        _require_link_state_selector(hv.p)
+
+    usb4 = {port: verify_usb4_claim(hv.p, port) for port in usb4_ports}
+    # The in-boot tunnel bring-up + PIPE commit is OFF by default. It is a
+    # mutating hardware sequence whose end-to-end path to the SSD is NOT proven
+    # (host-side-only tunnel; the routed mux is not carried across Mu's DWC3
+    # reset), so an operator must ask for it explicitly rather than have every
+    # `--usb4-left` boot silently drive the mux off DUMMY.
+    commit = _flag(environment, "AURORADBG_USB4_LEFT_COMMIT")
+    for state in usb4.values():
+        if commit:
+            print(
+                f"USB4 handoff: port {state['port']} contract verified "
+                f"({state['transport']}, "
+                f"{'flipped' if state['flipped'] else 'normal'}); "
+                "AURORADBG_USB4_LEFT_COMMIT=1 -> driving the full in-boot "
+                "sequence (fw_start -> router -> USB3 tunnel -> PIPE commit)"
+            )
+            state["tunnel"] = commit_usb4_tunnel(hv, state["port"])
+            state["armed"] = True
+        else:
+            print(
+                f"USB4 handoff: port {state['port']} contract verified "
+                f"({state['transport']}, "
+                f"{'flipped' if state['flipped'] else 'normal'}, "
+                f"STATUS={state['status']:#04x} "
+                f"DATA_STATUS={state['data_status']:#010x}); "
+                "tunnel bring-up not performed in-boot "
+                "(set AURORADBG_USB4_LEFT_COMMIT=1 to enable)"
+            )
+
+    if not enabled_ports:
+        return {"usb4": usb4} if usb4 else {}
+
+    prepared = {port: _prepare_port(hv.p, port) for port in enabled_ports}
+    if usb4:
+        prepared["usb4"] = usb4
+    return prepared

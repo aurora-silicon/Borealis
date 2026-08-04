@@ -1,0 +1,7 @@
+# Built binaries and generated sources -- reproducible from build-readgate.sh.
+build/
+build_tag.zig
+
+# Synthetic test disks. Sparse: ~2 MB on disk but 465 GiB apparent each.
+# Never commit these; regenerate with tests/make_images.py.
+tests/images/
