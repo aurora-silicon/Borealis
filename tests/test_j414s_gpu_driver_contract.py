@@ -215,6 +215,7 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         header = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
         rtkit = (GPU_DRIVER / "rtkit.c").read_text(encoding="utf-8")
         uat = (GPU_DRIVER / "uat.c").read_text(encoding="utf-8")
+        device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")
 
         for protection in (
             "AgxkmdUatKernelFwPrivateRw",
@@ -243,6 +244,57 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("AGXKMD_MAX_KERNEL_MAPPINGS", header)
         self.assertIn("AGXKMD_KERNEL_ALLOCATION_RETRIES", rtkit)
         self.assertIn("AgxkmdKernelPagesAllocate(Size, FALSE, record)", rtkit)
+        self.assertIn("devCtx->MapKernelTtbr1ToUser = TRUE", device)
+
+    def test_rtkit_application_traffic_is_advertised_and_power_gated(self):
+        header = (REPO / "drivers" / "AppleRtkit" /
+                  "AppleRtkitRuntimeCore.h").read_text(encoding="utf-8")
+        runtime = (REPO / "drivers" / "AppleRtkit" /
+                   "AppleRtkitRuntimeCore.c").read_text(encoding="utf-8")
+        tests = (REPO / "drivers" / "AppleRtkit" / "tests" /
+                 "AppleRtkitRuntimeCoreTests.c").read_text(encoding="utf-8")
+
+        self.assertIn("NTASI_RTKIT_ENDPOINT_BITMAP_WORDS", header)
+        self.assertIn("advertised_endpoints", header)
+        self.assertIn("endpoint_advertised(runtime, endpoint)", runtime)
+        self.assertIn("runtime_is_running(runtime)", runtime)
+        self.assertIn("((uint32_t)state & 0xffu) == NTASI_RTKIT_POWER_ON", runtime)
+        self.assertIn("if (!ntasi_rtkit_ep_valid(endpoint_value))", runtime)
+        self.assertIn("application_endpoints_require_advertisement_and_power",
+                      tests)
+
+    def test_channel_error_recovery_matches_asahi_owner_and_wire_contract(self):
+        completion = (GPU_DRIVER / "completion.c").read_text(encoding="utf-8")
+        recovery = (GPU_DRIVER / "recovery.c").read_text(encoding="utf-8")
+        submit = (GPU_DRIVER / "submit.c").read_text(encoding="utf-8")
+        header = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
+
+        self.assertIn("QueueInfoDva", header)
+        self.assertIn("AgxkmdQueueMemorySubmissionResources", submit)
+        self.assertIn("channel_event_slot", completion)
+        self.assertIn("channelQueueInfoDva", completion)
+        self.assertIn("AgxkmdCompletionTryRecoverChannel", completion)
+        self.assertIn("ntasi_agx_pack_device_control_recover_channel", recovery)
+        self.assertIn("NTASI_AGX_DOORBELL_DEVCTRL", recovery)
+        self.assertIn("RecoverChannel command was not consumed", recovery)
+        self.assertIn("ntasi_agx_queue_fail_all", completion)
+        self.assertNotIn("ChannelError is NOT", completion)
+        self.assertNotIn("event-slot ->", completion)
+
+    def test_gem_mmap_offset_returns_a_fresh_windows_compatibility_token(self):
+        gem = (GPU_DRIVER / "ioctl_gem.c").read_text(encoding="utf-8")
+        header = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
+        device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")
+
+        body = function_body(gem, "AgxkmdIoctlGemMmapOffset(")
+        self.assertIn("NextMmapOffsetToken", header)
+        self.assertIn("NextMmapOffsetToken = 0x1000u", device)
+        self.assertIn("WdfWaitLockAcquire(Dev->BoLock", body)
+        self.assertIn("Dev->NextMmapOffsetToken += 0x1000u", body)
+        self.assertIn("args->offset = Dev->NextMmapOffsetToken", body)
+        self.assertIn("WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS",
+                      body)
+        self.assertNotIn("TODO_GPU_IOCTL", body)
 
     def test_initdata_uses_bootloader_calibration_resources(self):
         device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")

@@ -9,14 +9,11 @@
  *
  * The interrupt itself is the ASC mailbox IRQ (routed through AIC, per the
  * contract doc's own note: "Interrupt is the ASC mailbox IRQ, not a GPU
- * IRQ"), not a GPU-specific interrupt line -- which is exactly why
- * registering a real WDFINTERRUPT for it needs a real ACPI/ADT interrupt
- * resource this skeleton never receives (AgxkmdEvtDevicePrepareHardware's
- * own TODO_GPU). agx-cmdstream-core's event-bitmap decode and stamp
- * compare are pure and demonstrated for real below; everything that reads
- * the live Event channel ring or clears the interrupt is TODO_GPU -- see
- * NEEDS-HARDWARE.md "Real ring/doorbell MMIO" and "Firmware boot
- * handshake" (the completion path only exists once boot succeeds).
+ * IRQ"), not a GPU-specific interrupt line. The ISR drains the hardware FIFO
+ * and the passive work item performs the RTKit/Event-channel transaction.
+ * The latter also owns the Asahi-equivalent Fault/Timeout halt-resume and
+ * ChannelError RecoverChannel paths, with fail-closed poisoning for every
+ * malformed or incomplete transaction.
  *
  * REQUIRES THE WDK. See ../../README.md "Build reality".
  */
@@ -701,6 +698,7 @@ AgxkmdEvtCompletionWorkItem(_In_ WDFWORKITEM WorkItem)
 /* Enough to survive a bad shader or two per session without letting a fault
  * storm spin. Deliberately small: recovery is not a supported steady state. */
 #define AGXKMD_RECOVERY_ATTEMPT_BUDGET 8u
+#define AGXKMD_CHANNEL_RECOVERY_ATTEMPT_BUDGET 8u
 
 static BOOLEAN
 AgxkmdCompletionTryRecoverFirmware(PAGXKMD_DEVICE_CONTEXT Dev)
@@ -729,6 +727,41 @@ AgxkmdCompletionTryRecoverFirmware(PAGXKMD_DEVICE_CONTEXT Dev)
     Dev->RecoverySuccesses++;
     return TRUE;
 #endif
+}
+
+static BOOLEAN
+AgxkmdCompletionTryRecoverChannel(PAGXKMD_DEVICE_CONTEXT Dev,
+                                  uint32_t PipeType,
+                                  uint64_t QueueInfoDva,
+                                  uint32_t EventValue)
+{
+    NTSTATUS status;
+
+    if (Dev == NULL || QueueInfoDva == 0 ||
+        Dev->ChannelRecoveryAttempts >=
+            AGXKMD_CHANNEL_RECOVERY_ATTEMPT_BUDGET) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: ChannelError recovery budget unavailable; "
+                   "wedging fail-closed\n");
+        return FALSE;
+    }
+    Dev->ChannelRecoveryAttempts++;
+    status = AgxkmdRecoveryRecoverChannel(
+        Dev, PipeType, QueueInfoDva, EventValue);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: ChannelError recovery failed for pipe %lu "
+                   "QueueInfo 0x%llx: 0x%08lx\n",
+                   (ULONG)PipeType, (unsigned long long)QueueInfoDva,
+                   (ULONG)status);
+        return FALSE;
+    }
+    Dev->ChannelRecoverySuccesses++;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+               "AppleAgxGpu: ChannelError recovery consumed for pipe %lu "
+               "QueueInfo 0x%llx\n",
+               (ULONG)PipeType, (unsigned long long)QueueInfoDva);
+    return TRUE;
 }
 
 /* ==========================================================================
@@ -1017,6 +1050,11 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
             const struct ntasi_agx_initdata_channel_layout_entry *channel;
             NTSTATUS status;
             BOOLEAN terminalEvent;
+            BOOLEAN channelRecoveryCandidate = FALSE;
+            uint32_t channelPipeType = 0;
+            uint32_t channelEventValue = 0;
+            uint64_t channelQueueInfoDva = 0;
+            BOOLEAN holdQueueBoundaryForChannel = FALSE;
 
             RtlZeroMemory(&live, sizeof(live));
             if (ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout) !=
@@ -1076,11 +1114,36 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                 event->result.kind == NTASI_AGX_EVENT_FAULT ||
                 event->result.kind == NTASI_AGX_EVENT_TIMEOUT ||
                 event->result.kind == NTASI_AGX_EVENT_CHANNEL_ERROR;
+            holdQueueBoundaryForChannel =
+                event->result.kind == NTASI_AGX_EVENT_CHANNEL_ERROR;
             status = AgxkmdCompletionAcquireSubmissionBoundary(
                 devCtx, terminalEvent);
             if (!NT_SUCCESS(status))
                 goto poison;
             WdfSpinLockAcquire(devCtx->SubmissionLock);
+            if (holdQueueBoundaryForChannel &&
+                event->result.channel_event_slot <
+                    NTASI_AGX_QUEUE_EVENT_SLOTS &&
+                event->result.channel_pipe_type <
+                    NTASI_AGX_QUEUE_PIPE_COUNT) {
+                const struct ntasi_agx_queue_slot_state *slot =
+                    &devCtx->SubmissionStore.slots[
+                        event->result.channel_event_slot];
+
+                /* Capture the QueueInfo DVA before event completion applies
+                 * the owner fault and releases the event slot. Queue backing
+                 * remains stable because QueueLock is held through the
+                 * RecoverChannel transaction. */
+                if (slot->in_use && slot->queue_id > 0 &&
+                    slot->queue_id <= AGXKMD_MAX_QUEUES &&
+                    slot->pipe == event->result.channel_pipe_type) {
+                    channelPipeType = event->result.channel_pipe_type;
+                    channelEventValue = event->result.channel_event_value;
+                    channelQueueInfoDva = devCtx->QueueInfoDva[
+                        slot->queue_id - 1u][channelPipeType];
+                    channelRecoveryCandidate = channelQueueInfoDva != 0;
+                }
+            }
             rc = ntasi_agx_event_completion_prepare(
                 event, &devCtx->SubmissionStore,
                 &devCtx->SubmissionOwners, completion);
@@ -1101,17 +1164,6 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                 rc = ntasi_agx_event_completion_apply(
                     event, &devCtx->SubmissionStore,
                     &devCtx->SubmissionOwners, completion);
-            if (rc == NTASI_AGX_EVENT_COMPLETION_OK &&
-                event->result.kind == NTASI_AGX_EVENT_CHANNEL_ERROR) {
-                /* Asahi sends RecoverChannel after failing the exact owner.
-                 * That firmware-control transaction is not source-complete in
-                 * this driver yet.  Do not pretend recovery occurred: fail
-                 * every other hardware-live queue with RESET before quiescing
-                 * the adapter, so no output fence can wait forever. */
-                ntasi_agx_queue_fail_all(
-                    &devCtx->SubmissionStore,
-                    NTASI_AGX_QUEUE_FAULT_RESET);
-            }
             if (rc == NTASI_AGX_EVENT_COMPLETION_OK) {
                 /* Ledger mutation is now irreversible. Publish rptr only
                  * after it succeeds; any failure beyond here poisons the
@@ -1133,9 +1185,11 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                 AgxkmdCompletionReleaseAsyncBoundary(devCtx);
                 goto poison;
             }
-            if (terminalEvent) {
-                /* Stop new async hardware publication before dropping the
-                 * boundary that made every existing token discoverable. */
+            if (terminalEvent && !holdQueueBoundaryForChannel) {
+                /* Fault/Timeout recovery stops new async hardware publication
+                 * before dropping the boundary that made every existing token
+                 * discoverable. ChannelError stays live while its exact
+                 * QueueInfo owner is recovered below. */
                 (VOID)InterlockedExchange(
                     &devCtx->CompletionPathPoisoned, 1);
                 devCtx->FirmwareBooted = FALSE;
@@ -1143,34 +1197,70 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
             /* Queue aliases are stable after ledger commit. Keep the async
              * publication barrier until every retained outcome has consumed
              * its exact hardware token, so no failed-submit helper can steal
-             * an older global outcome without finishing that context tail. */
-            AgxkmdCompletionReleaseQueueBoundary(devCtx);
+             * an older global outcome without finishing that context tail.
+             * ChannelError also keeps QueueLock held because RecoverChannel
+             * names queue backing that must not be destroyed concurrently. */
+            if (!holdQueueBoundaryForChannel)
+                AgxkmdCompletionReleaseQueueBoundary(devCtx);
             status =
                 AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx);
+            if (!NT_SUCCESS(status)) {
+                if (holdQueueBoundaryForChannel)
+                    AgxkmdCompletionReleaseQueueBoundary(devCtx);
+                AgxkmdCompletionReleaseAsyncBoundary(devCtx);
+                goto poison;
+            }
+
+            if (holdQueueBoundaryForChannel) {
+                /* Asahi's ChannelError path recovers only the owning channel;
+                 * other queues remain usable when firmware consumes the
+                 * command. If the exact owner or command path is unavailable,
+                 * fail the remaining live work before quiescing so no output
+                 * fence can wait forever. */
+                if (channelRecoveryCandidate &&
+                    AgxkmdCompletionTryRecoverChannel(
+                        devCtx, channelPipeType, channelQueueInfoDva,
+                        channelEventValue)) {
+                    AgxkmdCompletionReleaseQueueBoundary(devCtx);
+                    AgxkmdCompletionReleaseAsyncBoundary(devCtx);
+                    AgxkmdAsyncSubmissionKick(devCtx);
+                    continue;
+                }
+
+                WdfSpinLockAcquire(devCtx->SubmissionLock);
+                ntasi_agx_queue_fail_all(
+                    &devCtx->SubmissionStore,
+                    NTASI_AGX_QUEUE_FAULT_RESET);
+                WdfSpinLockRelease(devCtx->SubmissionLock);
+                status = AgxkmdCompletionDispatchAllHardwareOutcomesLocked(
+                    devCtx);
+                terminalEventObserved = TRUE;
+                (VOID)InterlockedExchange(
+                    &devCtx->CompletionPathPoisoned, 1);
+                devCtx->FirmwareBooted = FALSE;
+                AgxkmdCompletionReleaseQueueBoundary(devCtx);
+                AgxkmdCompletionReleaseAsyncBoundary(devCtx);
+                AgxkmdAsyncSubmissionKick(devCtx);
+                if (!NT_SUCCESS(status))
+                    goto poison;
+                goto quiesce;
+            }
+
             AgxkmdCompletionReleaseAsyncBoundary(devCtx);
             if (terminalEvent)
                 AgxkmdAsyncSubmissionKick(devCtx);
-            if (!NT_SUCCESS(status))
-                goto poison;
             if (terminalEvent) {
                 /*
-                 * All outputs are terminal and every hardware-live queue has
-                 * been failed, so user waits cannot hang from here on. Now try
-                 * to bring the firmware back rather than wedging the adapter
-                 * until reboot.
+                 * Fault/Timeout output is terminal and every hardware-live
+                 * queue has been failed, so user waits cannot hang from here
+                 * on. Now try to bring the firmware back rather than wedging
+                 * the adapter until reboot.
                  *
                  * Fault and Timeout are recoverable with Asahi's fw_status
                  * halt/resume handshake (gpu.rs:1058-1091, and both
-                 * handle_fault/handle_timeout call it). ChannelError is NOT:
-                 * Asahi answers it with DeviceControlMsg::RecoverChannel naming
-                 * the *specific* event slot's owning queue
-                 * (gpu.rs:1495-1519), and this driver has no event-slot ->
-                 * owning-queue reverse map. A RecoverChannel pointed at the
-                 * wrong QueueInfo is worse than none, so ChannelError keeps the
-                 * original fail-closed quiesce.
+                 * handle_fault/handle_timeout call it).
                  */
-                if (event->result.kind == NTASI_AGX_EVENT_CHANNEL_ERROR ||
-                    !AgxkmdCompletionTryRecoverFirmware(devCtx)) {
+                if (!AgxkmdCompletionTryRecoverFirmware(devCtx)) {
                     terminalEventObserved = TRUE;
                     goto quiesce;
                 }
@@ -1205,7 +1295,7 @@ quiesce:
     devCtx->FirmwareBooted = FALSE;
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                "AppleAgxGpu: terminal Event outcome drained; firmware "
-               "recovery is unimplemented, adapter quiesced\n");
+               "recovery failed, adapter quiesced\n");
     goto drain_mailbox_tail;
 
 poison:

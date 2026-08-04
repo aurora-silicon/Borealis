@@ -330,6 +330,9 @@ static void test_application_send_state(void)
               NTASI_RTKIT_RUNTIME_ERR_STATE,
           "application send rejects an unbooted RTKit transport");
     transport.rtkit.booted = true;
+    transport.rtkit.iop_power = NTASI_RTKIT_POWER_ON;
+    transport.rtkit.ap_power = NTASI_RTKIT_POWER_ON;
+    transport.rtkit.advertised_endpoints[0x20u / 32u] |= 1u << (0x20u % 32u);
     check(ntasi_agx_rtkit_transport_send(
               &transport, 0x20, UINT64_C(0x00810fa000000000)) ==
               NTASI_RTKIT_RUNTIME_OK &&

@@ -14,9 +14,12 @@
  * have been materialized, the submission must either be published or become
  * a failed outcome; silently dropping it would leave WAIT_FOR_SUBMIT waiters
  * blocked forever.  Completion is driven by the firmware event-slot stamp
- * and retires every reached submission in ticket order.  Queue failure turns
- * all armed/published work into explicit failed outcomes and invalidates the
- * slot ownership before a slot can be reused.
+ * and retires every reached submission in ticket order. Fault/Timeout queue
+ * failure turns all armed/published work into explicit failed outcomes and
+ * invalidates the slot ownership before a slot can be reused. ChannelError is
+ * narrower, matching Asahi's WorkQueue::mark_error(): it completes progress
+ * observed before the error, fails work only through the reported event value,
+ * and leaves later work and the logical queue reusable after RecoverChannel.
  *
  * The shape mirrors Linux Asahi's WorkQueue Job/JobSubmission split and
  * EventManager ownership rules (drivers/gpu/drm/asahi/{workqueue,event}.rs):
@@ -179,6 +182,15 @@ int ntasi_agx_queue_can_destroy(
 int ntasi_agx_queue_destroy(struct ntasi_agx_queue_store *store, uint32_t queue_id);
 int ntasi_agx_queue_recover(struct ntasi_agx_queue_store *store, uint32_t queue_id,
                             uint32_t *out_generation);
+
+/* Apply Asahi's WorkQueue::mark_error() semantics to one event slot. The
+ * observed stamp is completed successfully first; work on that pipe through
+ * event_value is then failed, while later submissions and the queue itself
+ * remain live for DeviceControlMsg::RecoverChannel. */
+int ntasi_agx_queue_channel_error(
+    struct ntasi_agx_queue_store *store, uint8_t event_slot,
+    uint32_t observed_stamp, uint32_t event_value,
+    enum ntasi_agx_queue_fault fault);
 
 /* Exactly one prepared/armed transaction is permitted per logical queue.
  * command_count and event_count are indexed vertex/fragment/compute. Ring

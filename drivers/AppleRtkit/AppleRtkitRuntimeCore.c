@@ -312,6 +312,30 @@ static int start_endpoint(struct ntasi_rtkit_runtime *runtime,
     return send_message(runtime, NTASI_RTKIT_EP_MGMT, payload);
 }
 
+static bool endpoint_advertised(const struct ntasi_rtkit_runtime *runtime,
+                                uint8_t endpoint)
+{
+    const unsigned int word = endpoint / 32u;
+    const unsigned int bit = endpoint % 32u;
+
+    return runtime != NULL && word < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS &&
+           (runtime->advertised_endpoints[word] & (UINT32_C(1) << bit)) != 0;
+}
+
+static bool power_is_on(enum ntasi_rtkit_power_state state)
+{
+    /* Asahi's power-state fields carry flags above the state byte. */
+    return ((uint32_t)state & 0xffu) == NTASI_RTKIT_POWER_ON;
+}
+
+static bool runtime_is_running(const struct ntasi_rtkit_runtime *runtime)
+{
+    /* apple_rtkit_is_running(): both IOP and AP must be ON and the peer must
+     * not have crashed before an application message is emitted. */
+    return runtime != NULL && runtime->booted && !runtime->crashed &&
+           power_is_on(runtime->iop_power) && power_is_on(runtime->ap_power);
+}
+
 int ntasi_rtkit_runtime_start_endpoint(
     struct ntasi_rtkit_runtime *runtime, uint8_t endpoint)
 {
@@ -320,6 +344,9 @@ int ntasi_rtkit_runtime_start_endpoint(
     if (!ntasi_rtkit_ep_valid(endpoint) ||
         endpoint < NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT)
         return NTASI_RTKIT_RUNTIME_ERR_ARGUMENT;
+    if (!endpoint_advertised(runtime, endpoint) ||
+        !runtime_is_running(runtime))
+        return NTASI_RTKIT_RUNTIME_ERR_STATE;
     return start_endpoint(runtime, endpoint);
 }
 
@@ -333,6 +360,9 @@ int ntasi_rtkit_runtime_send_application(
     if (!ntasi_rtkit_ep_valid(endpoint) ||
         endpoint < NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT)
         return NTASI_RTKIT_RUNTIME_ERR_ARGUMENT;
+    if (!endpoint_advertised(runtime, endpoint) ||
+        !runtime_is_running(runtime))
+        return NTASI_RTKIT_RUNTIME_ERR_STATE;
     return send_message(runtime, endpoint, payload);
 }
 
@@ -396,6 +426,9 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
     runtime->iop_power = NTASI_RTKIT_POWER_OFF;
     runtime->ap_power = NTASI_RTKIT_POWER_OFF;
     runtime->system_endpoints = 0;
+    for (unsigned int word = 0;
+         word < NTASI_RTKIT_ENDPOINT_BITMAP_WORDS; word++)
+        runtime->advertised_endpoints[word] = 0;
     runtime->optional_endpoints_failed = 0;
     runtime->poll_attempts = 0;
     runtime->epmap_rounds = 0;
@@ -684,11 +717,17 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
             return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
         ntasi_rtkit_epmap_parse(message.payload, &base, &bitmap, &done);
         for (bit = 0; bit < 32; ++bit) {
+            uint32_t endpoint_value;
             uint8_t endpoint;
 
             if ((bitmap & (UINT32_C(1) << bit)) == 0)
                 continue;
-            endpoint = ntasi_rtkit_epmap_endpoint(base, bit);
+            endpoint_value = 32u * (uint32_t)base + bit;
+            if (!ntasi_rtkit_ep_valid(endpoint_value))
+                return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+            endpoint = (uint8_t)endpoint_value;
+            runtime->advertised_endpoints[endpoint / 32u] |=
+                UINT32_C(1) << (endpoint % 32u);
             if (endpoint < NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT)
                 runtime->system_endpoints |= UINT32_C(1) << endpoint;
         }
@@ -796,13 +835,18 @@ int ntasi_rtkit_runtime_boot(struct ntasi_rtkit_runtime *runtime)
             runtime->ap_ack_poll_attempts = attempt + 1u;
             service_status = ntasi_rtkit_runtime_service(runtime, NULL);
             /*
-             * A transport failure or a firmware crash during this window is
-             * still fatal: those are not "the ACK is late", they are the
-             * coprocessor going away, and continuing would publish a booted
-             * runtime over dead hardware.
+             * A transport/protocol failure or a firmware crash during this
+             * window is still fatal: those are not "the ACK is late", they
+             * are the coprocessor going away or an unowned message being
+             * consumed, and continuing would publish a booted runtime over
+             * dead/desynchronised hardware. In particular, never discard an
+             * application endpoint message here; the passive GPU completion
+             * path owns those doorbells after boot and there is no replay
+             * queue in this bounded boot handshake.
              */
-            if (service_status == NTASI_RTKIT_RUNTIME_ERR_TRANSPORT ||
-                service_status == NTASI_RTKIT_RUNTIME_ERR_CRASHED)
+            if (service_status == NTASI_RTKIT_RUNTIME_APP_MESSAGE)
+                return NTASI_RTKIT_RUNTIME_ERR_PROTOCOL;
+            if (service_status < 0)
                 return service_status;
         }
         if (runtime->ap_power == NTASI_RTKIT_POWER_ON)

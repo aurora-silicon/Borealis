@@ -79,6 +79,11 @@ static void event_terminal(
         event->result.channel_pipe_type = word2;
         event->result.channel_event_slot = word3;
         event->result.channel_event_value = word4;
+        event->result.fired_count = 1u;
+        event->result.fired_slot[0] = (uint8_t)word3;
+        event->result.channel_observed_stamp = word4 - 0x100u;
+        event->result.observed_stamp[0] =
+            event->result.channel_observed_stamp;
     }
 }
 
@@ -514,11 +519,16 @@ static void test_channel_error_targets_slot_pipe_and_value(void)
     uint32_t survivor_generation;
     uint8_t slot;
     uint32_t value;
+    struct submitted later;
+    uint32_t probe_reservation[3] = {0, 0, 1};
+    struct ntasi_agx_queue_reservation probe;
 
     init_stores(&queues, &owners);
     affected_generation = create_queue(&queues, 31u);
     survivor_generation = create_queue(&queues, 32u);
     affected = prepare_submission(
+        &queues, &owners, 31u, affected_generation, compute, true);
+    later = prepare_submission(
         &queues, &owners, 31u, affected_generation, compute, true);
     survivor = prepare_submission(
         &queues, &owners, 32u, survivor_generation, render, true);
@@ -533,18 +543,33 @@ static void test_channel_error_targets_slot_pipe_and_value(void)
                   NTASI_AGX_EVENT_COMPLETION_OK &&
               transaction.action_count == 1u &&
               transaction.actions[0].token == affected.reservation.token &&
-              transaction.fault_queue[30] ==
-                  NTASI_AGX_QUEUE_FAULT_FIRMWARE &&
+              transaction.channel_queue_id == 31u &&
+              transaction.channel_event_slot == slot &&
+              transaction.channel_pipe_type == NTASI_AGX_PIPE_COMPUTE &&
+              transaction.channel_event_value == value &&
+              transaction.channel_observed_stamp == value - 0x100u &&
+              transaction.fault_queue[30] == NTASI_AGX_QUEUE_FAULT_NONE &&
               transaction.fault_queue[31] == NTASI_AGX_QUEUE_FAULT_NONE,
-          "ChannelError binds exact slot/pipe/value queue");
+          "ChannelError binds exact slot/pipe/value range");
     check(ntasi_agx_event_completion_apply(
               &event, &queues, &owners, &transaction) ==
                   NTASI_AGX_EVENT_COMPLETION_OK &&
               owners.records[affected.owner_slot].state ==
                   NTASI_AGX_SUBMISSION_OWNER_TERMINAL &&
+              !queues.queues[30].faulted &&
+              owners.records[later.owner_slot].state ==
+                  NTASI_AGX_SUBMISSION_OWNER_ARMED &&
               owners.records[survivor.owner_slot].state ==
                   NTASI_AGX_SUBMISSION_OWNER_ARMED,
-          "ChannelError fails affected queue without collateral terminal");
+          "ChannelError fails the range without poisoning the queue");
+    check(queues.slots[slot].last_stamp == value,
+          "ChannelError advances the reuse baseline through the failed value");
+    check(ntasi_agx_queue_prepare(
+              &queues, 31u, probe_reservation, probe_reservation,
+              NULL, 0, &probe) == NTASI_AGX_QUEUE_OK &&
+              ntasi_agx_queue_abort(&queues, probe.token) ==
+                  NTASI_AGX_QUEUE_OK,
+          "ChannelError leaves later submissions reusable on the owner queue");
 
     event_terminal(
         &event, NTASI_AGX_EVENT_CHANNEL_ERROR, 1u,

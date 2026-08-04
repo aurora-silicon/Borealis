@@ -1151,11 +1151,12 @@ AgxkmdUatContextCreate(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t VmId, uint64_t Kerne
     context->KernelGpuFwEnd =
         heapInfo[NTASI_AGX_VM_HEAP_GPU_FW_PRIVATE].range_end;
 
-    /* T6020/G14 has a 39-bit user VA space. Every accepted user and kernel
-     * carve-out VA is below 2^39, so it walks TTBR0. TTBR1 contains shared
-     * firmware mappings and must be inherited from firmware, exactly as
-     * m1n1 UAT.__init__ does; allocating/publishing our own TTBR1 would hide
-     * those mappings and crash firmware. */
+    /* T6020/G14X has a 39-bit user VA space. Every accepted user and kernel
+     * carve-out VA is below 2^39, so the per-VM root is TTBR0. TTBR1 is not a
+     * second user page table: Asahi maps context-0's kernel TTBR1 into each
+     * G14X user slot because Scene/control words still need the inherited
+     * firmware/kernel mappings. AgxkmdUatPublishContextLocked publishes that
+     * inherited pointer; leaving this Root[1] NULL is intentional. */
     status = AgxkmdUatTableAllocate(context, 1, &context->Root[NTASI_AGX_UAT_TTBR0]);
     if (!NT_SUCCESS(status)) {
         RtlZeroMemory(context, sizeof(*context));
@@ -1236,7 +1237,7 @@ AgxkmdUatBindBatch(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t VmId,
         .alloc_page = AgxkmdUatAllocPage,
         .free_page = AgxkmdUatFreePage,
     };
-    uint64_t ttbr[2];
+    uint64_t ttbr[2] = {0, 0};
     uint64_t totalPages = 0;
     uint64_t journalUsed = 0;
     struct ntasi_agx_uat_path_snapshot *journal = NULL;

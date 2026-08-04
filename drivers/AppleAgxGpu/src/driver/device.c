@@ -88,6 +88,8 @@ AgxkmdUnmapHardwareResources(PAGXKMD_DEVICE_CONTEXT Dev)
     /* The recovery budget is per D0 cycle: a fresh power-up starts over. */
     Dev->RecoveryAttempts = 0;
     Dev->RecoverySuccesses = 0;
+    Dev->ChannelRecoveryAttempts = 0;
+    Dev->ChannelRecoverySuccesses = 0;
     RtlZeroMemory(&Dev->GpuIdRegisters, sizeof(Dev->GpuIdRegisters));
     RtlZeroMemory(&Dev->MeasuredParams, sizeof(Dev->MeasuredParams));
     Dev->MaxFrequencyKHz = 0;
@@ -582,6 +584,13 @@ AgxkmdCreateDevice(PWDFDEVICE_INIT DeviceInit)
     devCtx = AgxkmdGetDeviceContext(device);
     RtlZeroMemory(devCtx, sizeof(*devCtx));
     devCtx->WdfDevice = device;
+    devCtx->NextMmapOffsetToken = 0x1000u;
+    /* This driver is intentionally source-pinned to T6020/G14X.  Asahi's
+     * G14X UAT path inherits context-0's kernel TTBR1 into every user slot;
+     * Scene/control words are firmware-visible through that half of the
+     * address space.  Leave the policy enabled from object creation onward so
+     * a later VM publication cannot silently fall back to TTBR1 == 0. */
+    devCtx->MapKernelTtbr1ToUser = TRUE;
     /* Seed the start record and publish it immediately: an AddDevice that
      * dies below this line is then distinguishable from an image that never
      * loaded at all. */

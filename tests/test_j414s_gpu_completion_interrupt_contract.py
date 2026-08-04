@@ -182,17 +182,24 @@ class J414sGpuCompletionInterruptContractTests(unittest.TestCase):
         self.assertIn("NTASI_AGX_EVENT_FAULT", self.completion)
         self.assertIn("NTASI_AGX_EVENT_TIMEOUT", self.completion)
         self.assertIn("NTASI_AGX_EVENT_CHANNEL_ERROR", self.completion)
-        fallback = self.completion.index("ntasi_agx_queue_fail_all(")
+        channel = self.completion.index(
+            "if (holdQueueBoundaryForChannel)")
+        recover = self.completion.index(
+            "AgxkmdCompletionTryRecoverChannel", channel)
+        fallback = self.completion.index(
+            "ntasi_agx_queue_fail_all(", recover)
         dispatch = self.completion.index(
-            "AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx)",
+            "status = AgxkmdCompletionDispatchAllHardwareOutcomesLocked(\n"
+            "                    devCtx);",
             fallback)
-        quiesce = self.completion.index("terminalEventObserved = TRUE", dispatch)
+        quiesce = self.completion.index("terminalEventObserved = TRUE", fallback)
         self.assertLess(fallback, dispatch)
         self.assertLess(dispatch, quiesce)
         self.assertIn(
             "NTASI_AGX_QUEUE_FAULT_RESET",
             self.completion[fallback:dispatch],
         )
+        self.assertIn("channelRecoveryCandidate", self.completion[channel:recover])
 
     def test_terminal_boundary_serializes_async_and_prepared_ownership(self):
         boundary = self.completion.index(

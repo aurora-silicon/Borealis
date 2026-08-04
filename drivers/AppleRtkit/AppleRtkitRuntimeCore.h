@@ -8,6 +8,8 @@
 #include <stddef.h>
 
 #define NTASI_RTKIT_SYSTEM_ENDPOINT_LIMIT 0x20u
+#define NTASI_RTKIT_ENDPOINT_BITMAP_WORDS \
+    (NTASI_RTKIT_EP_LIMIT / (8u * sizeof(uint32_t)))
 
 /*
  * How many non-HELLO messages the boot will absorb while waiting for HELLO
@@ -190,6 +192,11 @@ struct ntasi_rtkit_runtime {
     enum ntasi_rtkit_power_state iop_power;
     enum ntasi_rtkit_power_state ap_power;
     uint32_t system_endpoints;
+    /* The complete endpoint map, including application endpoints.  Asahi
+     * rejects an app start/send unless the firmware advertised that endpoint;
+     * keeping the full bitmap prevents an unadvertised GPU endpoint from
+     * becoming an arbitrary mailbox destination. */
+    uint32_t advertised_endpoints[NTASI_RTKIT_ENDPOINT_BITMAP_WORDS];
     /*
      * Bitmap of advertised-but-optional endpoints whose start handshake
      * failed.  Non-fatal by design (see the `optional` list in

@@ -225,6 +225,14 @@ static uint64_t epmap(uint32_t bitmap, bool done)
     return message;
 }
 
+static uint64_t epmap_at(uint8_t base, uint32_t bitmap, bool done)
+{
+    uint64_t message = epmap(bitmap, done);
+
+    message |= (uint64_t)base << NTASI_RTKIT_EPMAP_BASE_SHIFT;
+    return message;
+}
+
 static uint64_t power(uint8_t type, enum ntasi_rtkit_power_state state)
 {
     return typed(type) | (uint64_t)state;
@@ -532,7 +540,86 @@ static void test_missing_ap_power_ack_is_reported_not_fatal(void)
           "the AP wait must not overwrite poll_attempts: that field belongs "
           "to whichever bounded wait FAILED, and a boot that timed out at "
           "wait-HELLO must not have its budget evidence rewritten by a later "
-          "wait that merely gave up");
+              "wait that merely gave up");
+}
+
+static void test_application_message_is_not_discarded_during_ap_power_wait(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    uint64_t hello = typed(NTASI_RTKIT_MGMT_HELLO) |
+                     NTASI_RTKIT_MIN_VERSION |
+                     (uint64_t)NTASI_RTKIT_MAX_VERSION << 16;
+
+    memset(&fake, 0, sizeof(fake));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT, hello);
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            epmap(UINT32_C(1) << NTASI_RTKIT_EP_MGMT, true));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(7, NTASI_RTKIT_POWER_ON));
+    enqueue(&fake, 0x20, UINT64_C(0xdeadbeef));
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0,
+          "AP-wait application-message ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 8) == 0,
+          "AP-wait application-message runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) ==
+              NTASI_RTKIT_RUNTIME_ERR_PROTOCOL,
+          "application traffic during AP wait fails closed instead of being dropped");
+    check(!runtime.booted && fake.incoming_head == 4,
+          "the unowned application message is consumed only by the failing decision");
+}
+
+static void test_application_endpoints_require_advertisement_and_power(void)
+{
+    struct fake_runtime fake;
+    struct ntasi_asc_transport asc;
+    struct ntasi_rtkit_runtime runtime;
+    uint64_t hello = typed(NTASI_RTKIT_MGMT_HELLO) |
+                     NTASI_RTKIT_MIN_VERSION |
+                     (uint64_t)NTASI_RTKIT_MAX_VERSION << 16;
+
+    memset(&fake, 0, sizeof(fake));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT, hello);
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            epmap_at(0, UINT32_C(1) << NTASI_RTKIT_EP_MGMT, false));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            epmap_at(1, UINT32_C(1) << 0, true)); /* endpoint 0x20 */
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(7, NTASI_RTKIT_POWER_ON));
+    enqueue(&fake, NTASI_RTKIT_EP_MGMT,
+            power(0x0b, NTASI_RTKIT_POWER_ON));
+    check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 8) == 0,
+          "application endpoint ASC init");
+    check(ntasi_rtkit_runtime_init(&runtime, &asc, &g_runtime_ops, &fake, 16) == 0,
+          "application endpoint runtime init");
+    check(ntasi_rtkit_runtime_boot(&runtime) == NTASI_RTKIT_RUNTIME_OK,
+          "application endpoint boot succeeds");
+    check((runtime.advertised_endpoints[1] & 1u) != 0,
+          "the complete endpoint map retains endpoint 0x20");
+    check(ntasi_rtkit_runtime_start_endpoint(&runtime, 0x20) ==
+              NTASI_RTKIT_RUNTIME_OK,
+          "advertised application endpoint can start while powered");
+    check(ntasi_rtkit_runtime_send_application(&runtime, 0x20, UINT64_C(0x55)) ==
+              NTASI_RTKIT_RUNTIME_OK,
+          "advertised application endpoint can send while powered");
+    check(ntasi_rtkit_runtime_start_endpoint(&runtime, 0x21) ==
+              NTASI_RTKIT_RUNTIME_ERR_STATE,
+          "unadvertised application endpoint cannot start");
+    check(ntasi_rtkit_runtime_send_application(&runtime, 0x21, UINT64_C(0x66)) ==
+              NTASI_RTKIT_RUNTIME_ERR_STATE,
+          "unadvertised application endpoint cannot send");
+    runtime.ap_power = NTASI_RTKIT_POWER_OFF;
+    check(ntasi_rtkit_runtime_send_application(&runtime, 0x20, UINT64_C(0x77)) ==
+              NTASI_RTKIT_RUNTIME_ERR_STATE,
+          "application traffic is gated until AP power is ON");
+    runtime.iop_power = (enum ntasi_rtkit_power_state)
+        (NTASI_RTKIT_POWER_ON | 0x100u);
+    runtime.ap_power = (enum ntasi_rtkit_power_state)
+        (NTASI_RTKIT_POWER_ON | 0x100u);
+    check(ntasi_rtkit_runtime_send_application(&runtime, 0x20, UINT64_C(0x88)) ==
+              NTASI_RTKIT_RUNTIME_OK,
+          "power flags above the Asahi state byte do not block application traffic");
 }
 
 /*
@@ -900,6 +987,8 @@ int main(void)
     test_the_release_shape_is_selectable_and_recorded();
     test_boot_step_trace_separates_the_timeout_sites();
     test_missing_ap_power_ack_is_reported_not_fatal();
+    test_application_message_is_not_discarded_during_ap_power_wait();
+    test_application_endpoints_require_advertisement_and_power();
     test_unknown_management_message_is_counted_not_fatal();
     test_fail_closed_paths();
     test_traffic_before_hello_does_not_fail_the_boot();

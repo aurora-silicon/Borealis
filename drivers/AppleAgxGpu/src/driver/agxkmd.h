@@ -410,9 +410,15 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
      */
     uint32_t RecoveryAttempts;
     uint32_t RecoverySuccesses;
+    uint32_t ChannelRecoveryAttempts;
+    uint32_t ChannelRecoverySuccesses;
     /* Passive queue create/destroy and persistent backing ownership. */
     WDFWAITLOCK QueueLock;
     PAGXKMD_QUEUE_MEMORY_RUNTIME QueueMemory[AGXKMD_MAX_QUEUES];
+    /* Stable firmware QueueInfo pointers, captured when persistent queue
+     * backing is published.  ChannelError recovery must name the exact
+     * event-slot owner's QueueInfo, even after that queue's ledger is failed. */
+    uint64_t QueueInfoDva[AGXKMD_MAX_QUEUES][NTASI_AGX_QUEUE_PIPE_COUNT];
     uint32_t QueueGeneration[AGXKMD_MAX_QUEUES];
     BOOLEAN QueueMemoryPublished[AGXKMD_MAX_QUEUES];
     BOOLEAN QueueLedgerCreated[AGXKMD_MAX_QUEUES];
@@ -445,6 +451,10 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
      * spin lock. Index is GEM handle - 1. */
     WDFWAITLOCK BoLock;
     AGXKMD_BO_BACKING BoBackings[AGXKMD_MAX_BOS];
+    /* GEM_MMAP_OFFSET is a Linux mmap(2) token in the upstream ABI. Windows
+     * uses the explicit GEM_MMAP IOCTL instead, but still returns a fresh,
+     * page-aligned token for UMDs that exercise the common ABI sequence. */
+    uint64_t NextMmapOffsetToken;
 
     /* Context-0 timestamp objects are device-global so retained submission
      * references can finish after the creating file starts close teardown.
@@ -1067,7 +1077,7 @@ NTSTATUS AgxkmdEventMemoryPrepareFirmwareRead(
     PAGXKMD_EVENT_MEMORY_RUNTIME Runtime,
     struct ntasi_agx_event_drain_buffer *Out);
 
-/* ---- recovery.c: firmware halt/resume handshake after Fault/Timeout ---- */
+/* ---- recovery.c: firmware Fault/Timeout and ChannelError recovery ---- */
 
 /*
  * Telemetry from one recovery attempt. `halt_count` is reported, never used as
@@ -1090,6 +1100,18 @@ typedef struct _AGXKMD_RECOVERY_REPORT {
 NTSTATUS AgxkmdRecoveryHaltResume(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_RECOVERY_REPORT Report);
+
+/*
+ * Send Asahi's DeviceControlMsg::RecoverChannel for the exact event owner.
+ * PASSIVE_LEVEL only; the caller must hold the submission boundary so the
+ * private DeviceControl ring has one producer. STATUS_SUCCESS means firmware
+ * consumed the command, not that the failed queue is reusable.
+ */
+NTSTATUS AgxkmdRecoveryRecoverChannel(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    uint32_t PipeType,
+    uint64_t WorkQueueDva,
+    uint32_t EventValue);
 
 /* ---- submission_memory.c: unpublished per-submit allocation composite ---- */
 NTSTATUS AgxkmdSubmissionMemoryPrepare(

@@ -348,11 +348,32 @@ AgxkmdIoctlGemMmapOffset(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCt
         }
     }
 
+    status = WdfWaitLockAcquire(Dev->BoLock, NULL);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return status;
+    }
+    if (!Dev->BoBackings[args->handle - 1u].InUse ||
+        Dev->BoBackings[args->handle - 1u].Mdl == NULL) {
+        WdfWaitLockRelease(Dev->BoLock);
+        WdfRequestComplete(Request, STATUS_NOT_FOUND);
+        return STATUS_NOT_FOUND;
+    }
+    if (Dev->NextMmapOffsetToken > UINT64_MAX - 0x1000u) {
+        WdfWaitLockRelease(Dev->BoLock);
+        WdfRequestComplete(Request, STATUS_INSUFFICIENT_RESOURCES);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     /* Windows consumers use GEM_MMAP (id 21) to map the verified backing MDL
-     * directly. Upstream's fake-offset/mmap(2) token has no NT consumer, so
-     * do not invent one until a compatible section-object transport exists. */
-    TODO_GPU_IOCTL("GEM_MMAP_OFFSET: expose an NT section/offset transport for the existing MDL",
-                    Request);
+     * directly. This is deliberately the same fresh, never-cached token as
+     * the overlay shim: it preserves the upstream ioctl sequence without
+     * pretending that a Windows numeric value is a POSIX mmap(2) offset. */
+    Dev->NextMmapOffsetToken += 0x1000u;
+    args->offset = Dev->NextMmapOffsetToken;
+    WdfWaitLockRelease(Dev->BoLock);
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(*args));
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS

@@ -660,6 +660,82 @@ int ntasi_agx_queue_fail(struct ntasi_agx_queue_store *store, uint32_t queue_id,
     return NTASI_AGX_QUEUE_OK;
 }
 
+int ntasi_agx_queue_channel_error(
+    struct ntasi_agx_queue_store *store, uint8_t event_slot,
+    uint32_t observed_stamp, uint32_t event_value,
+    enum ntasi_agx_queue_fault fault)
+{
+    struct ntasi_agx_queue_slot_state *slot;
+    struct ntasi_agx_queue_state *queue;
+    struct ntasi_agx_queue_pipe_state *pipe_state;
+    uint32_t i;
+
+    if (store == NULL || event_slot >= NTASI_AGX_QUEUE_EVENT_SLOTS ||
+        fault == NTASI_AGX_QUEUE_FAULT_NONE ||
+        fault > NTASI_AGX_QUEUE_FAULT_INVALID_STAMP)
+        return NTASI_AGX_QUEUE_ERR_ARGUMENT;
+    slot = &store->slots[event_slot];
+    if (!slot->in_use || slot->queue_id == 0 ||
+        slot->queue_id > NTASI_AGX_QUEUE_MAX_LOGICAL ||
+        slot->pipe >= NTASI_AGX_QUEUE_PIPE_COUNT)
+        return NTASI_AGX_QUEUE_ERR_STALE;
+    queue = &store->queues[slot->queue_id - 1u];
+    if (!queue->in_use || queue->faulted ||
+        queue->generation != slot->queue_generation)
+        return NTASI_AGX_QUEUE_ERR_FAULTED;
+    pipe_state = &queue->pipes[slot->pipe];
+    if (pipe_state->event_slot != event_slot)
+        return NTASI_AGX_QUEUE_ERR_STALE;
+    if (!ntasi_agx_stamp_reached(pipe_state->submitted_stamp,
+                                 observed_stamp) ||
+        !ntasi_agx_stamp_reached(pipe_state->submitted_stamp,
+                                 event_value))
+        return NTASI_AGX_QUEUE_ERR_STALE;
+
+    /* Asahi calls WorkQueue::signal() before marking the failing range. The
+     * event-channel stamp is the same shared notification value, so reuse the
+     * normal completion primitive to retire any work already observed. */
+    if (ntasi_agx_queue_complete_slot(store, event_slot, observed_stamp) !=
+        NTASI_AGX_QUEUE_OK)
+        return NTASI_AGX_QUEUE_ERR_STALE;
+    pipe_state = &queue->pipes[slot->pipe];
+
+    /* A duplicate or an error value already covered by the observed stamp is
+     * harmless. Keep the queue live and avoid replaying failed outcomes. */
+    if (ntasi_agx_stamp_reached(pipe_state->completed_stamp, event_value))
+        return NTASI_AGX_QUEUE_OK;
+
+    for (i = 0; i < NTASI_AGX_QUEUE_MAX_SUBMISSIONS; i++) {
+        struct ntasi_agx_queue_record *record = &store->records[i];
+        uint8_t pipe_bit = (uint8_t)(1u << slot->pipe);
+
+        if ((record->state != NTASI_AGX_QUEUE_RECORD_ARMED &&
+             record->state != NTASI_AGX_QUEUE_RECORD_PUBLISHED) ||
+            record->queue_id != slot->queue_id ||
+            record->queue_generation != slot->queue_generation ||
+            (record->pipe_mask & pipe_bit) == 0 ||
+            (record->pipe_done_mask & pipe_bit) != 0 ||
+            !ntasi_agx_stamp_reached(event_value,
+                                     record->target_stamp[slot->pipe]))
+            continue;
+        if (record->state == NTASI_AGX_QUEUE_RECORD_ARMED &&
+            queue->prepared_record != NTASI_AGX_QUEUE_NO_RECORD)
+            queue->prepared_record = NTASI_AGX_QUEUE_NO_RECORD;
+        fail_record(queue, record, fault);
+    }
+
+    /* The reported error value is now the logical completion boundary for
+     * this pipe. Later Flag messages can still advance it to later work after
+     * firmware consumes RecoverChannel. */
+    pipe_state->completed_stamp = event_value;
+    /* If the queue becomes idle after its failed outcome is consumed, the
+     * event slot may be reused. Preserve the full error boundary, not merely
+     * the last successfully observed stamp, so a late Event message from this
+     * generation cannot retire the next owner's first submission. */
+    slot->last_stamp = event_value;
+    return NTASI_AGX_QUEUE_OK;
+}
+
 void ntasi_agx_queue_fail_all(struct ntasi_agx_queue_store *store,
                               enum ntasi_agx_queue_fault fault)
 {

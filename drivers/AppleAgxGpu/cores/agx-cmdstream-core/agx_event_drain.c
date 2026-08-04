@@ -318,10 +318,18 @@ int ntasi_agx_event_drain_interpret(
         result.grow_buffer_id = decoded.grow_buffer_id;
         result.grow_counter = decoded.grow_counter;
     } else if (decoded.kind == NTASI_AGX_EVENT_CHANNEL_ERROR) {
+        if (decoded.channel_event_slot >= NTASI_AGX_EVENT_SLOT_COUNT)
+            return NTASI_AGX_EVENT_DRAIN_ERR_DECODE;
         result.channel_error_type = decoded.channel_error_type;
         result.channel_pipe_type = decoded.channel_pipe_type;
         result.channel_event_slot = decoded.channel_event_slot;
         result.channel_event_value = decoded.channel_event_value;
+        result.channel_observed_stamp = load_u32le(
+            live->firmware_stamps.data +
+            (size_t)decoded.channel_event_slot * NTASI_AGX_EVENT_STAMP_SIZE);
+        result.fired_count = 1u;
+        result.fired_slot[0] = (uint8_t)decoded.channel_event_slot;
+        result.observed_stamp[0] = result.channel_observed_stamp;
     }
     transaction->result = result;
     transaction->state = NTASI_AGX_EVENT_DRAIN_INTERPRETED;

@@ -204,11 +204,13 @@ class DriverWiringContractTests(unittest.TestCase):
         self.assertIn("AgxkmdCompletionTryRecoverFirmware", self.completion)
         self.assertIn("AgxkmdRecoveryHaltResume", self.completion)
 
-    def test_channel_error_stays_fail_closed(self):
-        self.assertIn(
-            "if (event->result.kind == NTASI_AGX_EVENT_CHANNEL_ERROR ||",
-            self.completion,
-        )
+    def test_channel_error_recovers_exact_owner_or_fails_closed(self):
+        self.assertIn("channelQueueInfoDva", self.completion)
+        self.assertIn("AgxkmdCompletionTryRecoverChannel", self.completion)
+        self.assertIn("if (channelRecoveryCandidate &&", self.completion)
+        self.assertIn("AgxkmdRecoveryRecoverChannel", self.completion)
+        self.assertIn("NTASI_AGX_QUEUE_FAULT_RESET", self.completion)
+        self.assertIn("QueueInfoDva", self.completion)
 
     def test_recovery_is_bounded_per_d0_cycle(self):
         self.assertIn(
@@ -227,6 +229,13 @@ class DriverWiringContractTests(unittest.TestCase):
 
     def test_recovery_requires_passive_level(self):
         self.assertIn("KeGetCurrentIrql() != PASSIVE_LEVEL", self.recovery)
+
+    def test_channel_recovery_rejects_bad_cache_and_ring_geometry(self):
+        self.assertIn("sharedRecord->Backing.CacheType != MmNonCached",
+                      self.recovery)
+        self.assertIn("channel->message_count >", self.recovery)
+        self.assertIn("channel->state_size < NTASI_AGX_CHANSTATE_WPTR",
+                      self.recovery)
 
     def test_success_is_not_overclaimed(self):
         flat = _flatten(self.recovery)

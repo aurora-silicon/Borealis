@@ -67,6 +67,7 @@ struct ntasi_agx_event_drain_result {
     uint32_t channel_pipe_type;
     uint32_t channel_event_slot;
     uint32_t channel_event_value;
+    uint32_t channel_observed_stamp;
 };
 
 struct ntasi_agx_event_drain_transaction {

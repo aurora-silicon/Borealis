@@ -359,6 +359,40 @@ static void test_decode_and_completion_identity_guards(void)
               NTASI_AGX_EVENT_DRAIN_OK,
           "interpreted non-Flag event remains abortable before rptr");
 
+    store_u32le(message, NTASI_AGX_EVENT_CHANNEL_ERROR);
+    store_u32le(message + 0x04u, 1u);
+    store_u32le(message + 0x08u, NTASI_AGX_PIPE_COMPUTE);
+    store_u32le(message + 0x0cu, 7u);
+    store_u32le(message + 0x10u, UINT32_C(0x07000200));
+    store_u32le(fixture.stamps + 7u * NTASI_AGX_EVENT_STAMP_SIZE,
+                UINT32_C(0x07000100));
+    check(ntasi_agx_event_drain_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_interpret(
+                  &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              transaction.result.kind == NTASI_AGX_EVENT_CHANNEL_ERROR &&
+              transaction.result.fired_count == 1u &&
+              transaction.result.fired_slot[0] == 7u &&
+              transaction.result.observed_stamp[0] ==
+                  UINT32_C(0x07000100) &&
+              transaction.result.channel_observed_stamp ==
+                  UINT32_C(0x07000100),
+          "ChannelError snapshots the owning event stamp before rptr advance");
+    check(ntasi_agx_event_drain_abort(&transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK,
+          "interpreted ChannelError remains abortable before rptr");
+
+    store_u32le(message + 0x0cu, NTASI_AGX_EVENT_SLOT_COUNT);
+    check(ntasi_agx_event_drain_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_interpret(
+                  &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_ERR_DECODE,
+          "out-of-range ChannelError slot fails before stamp indexing");
+
     memset(message, 0, NTASI_AGX_EVENT_MSG_SIZE);
     store_u32le(message, UINT32_C(0xdeadbeef));
     check(ntasi_agx_event_drain_prepare(

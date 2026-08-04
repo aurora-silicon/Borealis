@@ -346,6 +346,7 @@ AgxkmdQueueHwCreate(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId, uint32_t VmId,
     uint32_t asyncGeneration = 0;
     uint32_t slot;
     BOOLEAN asyncCreated = FALSE;
+    struct ntasi_agx_submission_queue_resources queueResources;
     int rc;
 
     if (Dev == NULL || QueueId == 0 || QueueId > AGXKMD_MAX_QUEUES ||
@@ -382,6 +383,11 @@ AgxkmdQueueHwCreate(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId, uint32_t VmId,
     if (!NT_SUCCESS(status))
         goto fail;
     published = TRUE;
+    RtlZeroMemory(&queueResources, sizeof(queueResources));
+    status = AgxkmdQueueMemorySubmissionResources(
+        Dev, runtime, &queueResources);
+    if (!NT_SUCCESS(status))
+        goto fail;
 
     WdfSpinLockAcquire(Dev->SubmissionLock);
     rc = ntasi_agx_queue_create(
@@ -423,6 +429,8 @@ AgxkmdQueueHwCreate(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId, uint32_t VmId,
     Dev->QueueLedgerCreated[slot] = TRUE;
     Dev->QueueRetiring[slot] = FALSE;
     Dev->QueueGeneration[slot] = generation;
+    for (uint32_t pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++)
+        Dev->QueueInfoDva[slot][pipe] = queueResources.queue_info_dva[pipe];
     status = STATUS_SUCCESS;
     goto unlock;
 
@@ -515,6 +523,7 @@ AgxkmdQueueHwDestroy(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId)
         }
         Dev->QueueLedgerCreated[slot] = FALSE;
     }
+    RtlZeroMemory(Dev->QueueInfoDva[slot], sizeof(Dev->QueueInfoDva[slot]));
     Dev->QueueGeneration[slot] = 0;
     Dev->QueueRetiring[slot] = FALSE;
     status = STATUS_SUCCESS;

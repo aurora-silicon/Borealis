@@ -9,12 +9,13 @@
  * EventManager::signal resolves each slot to its WorkQueue owner, and
  * WorkQueue::signal samples the monotonically increasing event stamp.  This
  * coordinator binds that source-pinned ordering and terminal-event ownership
- * to the portable queue and completion-owner ledgers.  Fault terminates every
+ * to the portable queue and completion-owner ledgers. Fault terminates every
  * hardware-live queue, Timeout terminates every hardware-live queue while
- * distinguishing its culprit slot, and ChannelError terminates the queue
- * owning its exact slot/pipe/value.  It performs no ring consumption, MMIO,
- * RTKit, fence signaling, or firmware recovery.  The caller must hold the
- * lock that serializes both ledgers.
+ * distinguishing its culprit slot, and ChannelError marks only the exact work
+ * range through its slot/value so the owning queue remains reusable after
+ * RecoverChannel. It performs no ring consumption, MMIO, RTKit, fence
+ * signaling, or firmware recovery. The caller must hold the lock that
+ * serializes both ledgers.
  */
 
 #include "agx_event_drain.h"
@@ -74,6 +75,12 @@ struct ntasi_agx_event_completion_transaction {
     uint32_t slot_queue_id[NTASI_AGX_EVENT_DRAIN_MAX_FIRED];
     /* Zero or the exact ntasi_agx_queue_fault for this logical queue. */
     uint8_t fault_queue[NTASI_AGX_QUEUE_MAX_LOGICAL];
+    uint32_t channel_queue_id;
+    uint32_t channel_queue_generation;
+    uint32_t channel_event_slot;
+    uint32_t channel_pipe_type;
+    uint32_t channel_event_value;
+    uint32_t channel_observed_stamp;
     struct ntasi_agx_event_completion_action
         actions[NTASI_AGX_EVENT_COMPLETION_MAX_ACTIONS];
     uint64_t ledger_digest;
