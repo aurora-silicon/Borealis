@@ -436,6 +436,14 @@ class NativeAicContractTests(unittest.TestCase):
         repair = self.hv[repair_start:repair_end]
         self.assertIn("ctx->regs[18] != 0 && PERCPU(carrier_stack_ready)", repair)
 
+    def test_carrier_stack_and_x18_diagnostics_do_not_use_uart_in_hot_paths(self):
+        repair_start = self.hv.index("static void hv_carrier_repair_x18(")
+        repair_end = self.hv.index("enum hv_carrier_queue", repair_start)
+        repair = self.hv[repair_start:repair_end]
+        self.assertNotIn("printf(", repair)
+        self.assertIn("HV_NATIVE_AIC_TRACE_STACK", repair)
+        self.assertIn("HV_NATIVE_AIC_TRACE_X18", repair)
+
     def test_trace_context_keeps_the_x18_and_exception_registers_together(self):
         context_start = self.aic.index("void hv_native_aic_trace_context(")
         context_end = self.aic.index("void hv_native_aic_trace_dump(", context_start)
