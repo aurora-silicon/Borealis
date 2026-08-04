@@ -95,6 +95,7 @@ enum apple_nvme_start_stage {
 #define SCSI_VPD_SUPPORTED_PAGES   0x00u
 #define SCSI_VPD_SERIAL_NUMBER     0x80u
 #define SCSI_VPD_DEVICE_ID         0x83u
+#define SCSI_VPD_BLOCK_CHARACTERISTICS 0xB1u
 #define NVME_CDW12_FUA             (1u << 30)
 
 #ifndef NTASI_APPLE_NVME_REQUIRE_READ_ONLY
@@ -3992,7 +3993,7 @@ ProcessInquiry(_Inout_ PSCSI_REQUEST_BLOCK Srb)
         response[3] = 2;
         response[4] = 31;
         RtlCopyMemory(response + 8, "APPLE   ", 8);
-        RtlCopyMemory(response + 16, "APPLE ANS NVME  ", 16);
+        RtlCopyMemory(response + 16, "ANS NVME SSD    ", 16);
         RtlCopyMemory(response + 32, "1.0 ", 4);
         CompleteData(Srb, response, 36);
         return;
@@ -4001,11 +4002,12 @@ ProcessInquiry(_Inout_ PSCSI_REQUEST_BLOCK Srb)
     response[1] = page;
     switch (page) {
     case SCSI_VPD_SUPPORTED_PAGES:
-        response[3] = 3;
+        response[3] = 4;
         response[4] = SCSI_VPD_SUPPORTED_PAGES;
         response[5] = SCSI_VPD_SERIAL_NUMBER;
         response[6] = SCSI_VPD_DEVICE_ID;
-        CompleteData(Srb, response, 7);
+        response[7] = SCSI_VPD_BLOCK_CHARACTERISTICS;
+        CompleteData(Srb, response, 8);
         break;
     case SCSI_VPD_SERIAL_NUMBER:
         response[3] = 16;
@@ -4019,6 +4021,13 @@ ProcessInquiry(_Inout_ PSCSI_REQUEST_BLOCK Srb)
         response[7] = 16;
         RtlCopyMemory(response + 8, "APPLE   ANS0001", 16);
         CompleteData(Srb, response, 24);
+        break;
+    case SCSI_VPD_BLOCK_CHARACTERISTICS:
+        /* SPC VPD 0xB1: 0x0001 means non-rotating medium (SSD). */
+        response[3] = 0x3C;
+        response[4] = 0x00;
+        response[5] = 0x01;
+        CompleteData(Srb, response, 64);
         break;
     default:
         SetSense(Srb, SCSI_SENSE_ILLEGAL_REQUEST, SCSI_ASC_INVALID_FIELD);
