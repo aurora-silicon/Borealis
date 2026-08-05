@@ -606,6 +606,51 @@ TestEveryEventPublishPathObeysOneRule(void)
 }
 
 /*
+ * THE LATENCY LADDER, AND WHY 32 ms SITS ON A BUCKET BOUNDARY.
+ *
+ * With MSI undelivered on this platform the completion rings are drained by
+ * the 32 ms periodic timer and by BthMini's read pump, so a host command's
+ * reply is expected to land inside ONE poll period. Putting the poll interval
+ * exactly on the bucket 5/6 boundary makes that a direct reading rather than
+ * an arithmetic exercise: weight in 0-5 is "inside a poll period", weight in
+ * 6-7 is not.
+ */
+static void
+TestLatencyBucketsStraddleThePollInterval(void)
+{
+    /* Bucket 0 is strictly sub-millisecond. */
+    assert(AppleBcmBtLatencyBucket(0u) == 0u);
+    assert(AppleBcmBtLatencyBucket(999u) == 0u);
+    /* Each doubling advances exactly one bucket, at the boundary. */
+    assert(AppleBcmBtLatencyBucket(1000u) == 1u);
+    assert(AppleBcmBtLatencyBucket(1999u) == 1u);
+    assert(AppleBcmBtLatencyBucket(2000u) == 2u);
+    assert(AppleBcmBtLatencyBucket(4000u) == 3u);
+    assert(AppleBcmBtLatencyBucket(8000u) == 4u);
+    assert(AppleBcmBtLatencyBucket(16000u) == 5u);
+
+    /*
+     * THE BOUNDARY THAT MATTERS. The default poll interval is 32 ms: a reply
+     * that arrives inside one poll period is bucket 5 or below, and the first
+     * bucket that means "longer than a whole poll period" is 6.
+     */
+    assert(AppleBcmBtLatencyBucket(31999u) == 5u);
+    assert(AppleBcmBtLatencyBucket(32000u) == 6u);
+    assert(APPLE_BCM_BT_POLL_INTERVAL_DEFAULT_MS == 32u);
+
+    /* And it saturates rather than running off the end of the array. */
+    assert(AppleBcmBtLatencyBucket(64000u) == 7u);
+    assert(AppleBcmBtLatencyBucket(1000000u) == 7u);
+    assert(AppleBcmBtLatencyBucket(0xffffffffu) ==
+           APPLE_BCM_BT_LATENCY_BUCKETS - 1u);
+    /*
+     * 329567 us -- the figure MaxCommandLatencyUs carried on 2026-08-05, which
+     * belonged to firmware download and not to the Bluetooth stack at all.
+     */
+    assert(AppleBcmBtLatencyBucket(329567u) == 7u);
+}
+
+/*
  * The telemetry record names requests with its own mirror of the classifier's
  * enum, because the offline layout generator parses only the telemetry header
  * and follows no includes. A mirror that can drift is worse than no mirror:
@@ -1100,6 +1145,7 @@ main(void)
     TestWriteHciReportsAcceptedDataBytes();
     TestHciFramesMustMatchTheirEmbeddedLengths();
     TestEveryEventPublishPathObeysOneRule();
+    TestLatencyBucketsStraddleThePollInterval();
     TestTelemetryRequestMirrorMatches();
     TestBthMiniCapabilityGate();
     TestBarRefusalMirrorMatches();

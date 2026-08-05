@@ -844,7 +844,7 @@ Provider = %ProviderName%
 ;    expected transfer ring, flag clear, fits the footer, well-formed event --
 ;    fail closed on any of them.
 ;
-; 3. TELEMETRY v14 (540 bytes) NAMES WHAT THE STACK WAS ACTUALLY FED. The v13
+; 3. TELEMETRY v14 (596 bytes) NAMES WHAT THE STACK WAS ACTUALLY FED. The v13
 ;    record could say the transport was healthy and could not rule ANYTHING
 ;    out, because no field said where an event came from or what it was.
 ;    Appended: EventsFromSco and ScoRingRefusedCount (is ring 4 live at all,
@@ -859,17 +859,70 @@ Provider = %ProviderName%
 ;    prove it; if either rises, the inbound path carried the modal's traffic
 ;    and the fault is in what was carried, not whether it was.
 ;
-; STILL UNPROVEN, AND THE OBSERVATION THAT WOULD SETTLE IT. The completion
-; latency this platform is stuck with remains a live hypothesis and is NOT
-; addressed here: MSI has never delivered on this part (InterruptCount=0 in
-; every record ever taken), so the 32 ms poll is the only autonomous drain, and
-; the same record read MaxCommandLatencyUs=329567 -- 329 ms for a single
-; command on an IDLE radio. The modal issues the largest command burst in the
-; system. Whether that is enough to trip the Settings app's hang detector is
-; exactly what MaxCommandLatencyUs and MaxEventDeliveryLatencyUs will say when
-; a record is taken across an actual attempt, and no A/B is needed to read
-; them. HciPollIntervalMs remains overridable for that A/B; it must never be 0
-; (0.19.0.0), and it is refused at device add if it is.
+; 4. THE POLL-INTERVAL LATENCY HYPOTHESIS IS FALSIFIED, AND THE NUMBER THAT
+;    SEEMED TO SUPPORT IT WAS OUT OF POPULATION. This is recorded in full
+;    because the first draft of this entry asserted the opposite.
+;
+;    The hypothesis was: the driver runs a ~32 ms ACTIVE poll and a 512 ms IDLE
+;    poll, the modal starts its command burst from idle, and each command pays
+;    up to 512 ms because the idle->active transition is lazy. Three
+;    independent facts kill it:
+;
+;    * THERE IS NO ACTIVITY-DRIVEN IDLE STATE. HciPollIdleIntervalMs is not an
+;      "the radio is quiet" interval. The ONLY thing that ever arms it is the
+;      MSI-proven demotion in AppleBcmBtEvtPollTimer, whose sole trigger is
+;      InterruptCount > 0 -- "MSI works, so this timer is now just a
+;      missed-interrupt safety net" (0.17.0.0 item 3). No code anywhere in this
+;      driver transitions the poll on Bluetooth traffic, so there is no lazy
+;      transition to repair and nothing for a command write to re-arm.
+;    * IT HAS NEVER BEEN ARMED ON THIS MACHINE. MSI has never delivered here,
+;      so InterruptCount is 0 and that branch has never executed. The live
+;      record agrees on its own terms: PollTimerBackedOff=0, PollIntervalMs=32,
+;      PollIdleIntervalMs=512, and PollTicks == DrainFromTimer == 238. The
+;      timer ran at 32 ms for the entire session.
+;    * THE TIMER IS WDF_TIMER_CONFIG_INIT_PERIODIC, i.e. a periodic KTIMER on a
+;      fixed period. It is not re-armed relative to callback completion, so a
+;      long drain cannot push the next expiry out.
+;
+;    AND THE 329 ms: MaxCommandLatencyUs=329567 DOES NOT DESCRIBE THE BLUETOOTH
+;    STACK. It is raised only under Context->CommandPending, and CommandPending
+;    and CommandSentQpc are both written only inside AppleBcmBtSendHciCommand's
+;    `if (SuppressPublish)` block. Host commands from IOCTL_BTHX_WRITE_HCI pass
+;    SuppressPublish = FALSE (the 0.18.0.0 fire-and-forget write contract), so
+;    NOT ONE of them has ever been timed. The four callers that do set it are
+;    AppleBcmBtSendChunkedBlob, HCI_Reset, Read Local Version and Read BD_ADDR
+;    -- firmware download and bring-up, before the radio is live, on a path
+;    drained by the command's own poll slice (DrainFromCommandPoll=50) rather
+;    than by the timer. 329 ms is the slowest firmware chunk round trip. The
+;    number was accurate and answered a question nobody had asked, which is the
+;    same shape of error as the 0.16.0.0 "Written=1, Completed=99" report.
+;
+;    SO THE REAL GAP IS THAT HOST COMMAND LATENCY HAS NEVER BEEN MEASURED AT
+;    ALL. MaxEventDeliveryLatencyUs (68 us on the same record) covers only
+;    enqueue->delivery, i.e. the part AFTER the drain already has the frame; it
+;    says nothing about how long the frame sat in the controller's ring. v14
+;    therefore also appends the HOST-COMMAND LATENCY block: a 16-slot
+;    opcode-keyed table pairs each IOCTL_BTHX_WRITE_HCI command with its
+;    Command Complete, and the record carries the sample count, the maximum,
+;    the SUM (for a mean), an eight-bucket log2-millisecond HISTOGRAM, and the
+;    two counters that keep the sample honest -- HostCommandsUnmatched and
+;    HostCommandSlotExhausted. A maximum alone cannot tell one outlier from a
+;    sustained bound, and this entry exists because that distinction was
+;    already got wrong once.
+;
+;    HOW TO READ IT, IN ONE LINE: the bucket ladder puts the 32 ms poll
+;    interval exactly on the 5/6 boundary, so weight confined to buckets 0-5
+;    EXONERATES latency outright, and weight in 6-7 is the only shape that
+;    supports it. No A/B and no second boot are required to decide.
+;
+; STILL UNPROVEN. The root cause of the modal failure. What 0.21.0.0 provides
+; is two closed defects and a record that answers, in one capture, whether the
+; modal's traffic reached the stack (ExtendedInquiryResults / LeMetaEvents),
+; whether latency could plausibly have been the cause (the histogram), and
+; whether either newly-closed path was ever live (EventsFromSco /
+; EventPayloadMappedCount). HciPollIntervalMs remains overridable if an A/B is
+; still wanted afterwards; it must never be 0 (0.19.0.0) and is refused at
+; device add if it is.
 ;
 ; Both the .sys and the record layout changed; the version must move or dism
 ; keeps the old image.

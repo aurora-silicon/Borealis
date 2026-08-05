@@ -655,6 +655,21 @@ AppleBcmBtValidateHciEventFrame(const uint8_t *Data, size_t Length)
                : 0;
 }
 
+uint8_t
+AppleBcmBtLatencyBucket(uint32_t Microseconds)
+{
+    uint32_t milliseconds = Microseconds / 1000u;
+    uint8_t bucket = 0;
+
+    /* <1 ms is bucket 0; every doubling after that is the next bucket, and
+     * everything at or above 64 ms saturates in the last one. */
+    while (milliseconds != 0 && bucket < APPLE_BCM_BT_LATENCY_BUCKETS - 1u) {
+        milliseconds >>= 1;
+        bucket++;
+    }
+    return bucket;
+}
+
 /*
  * THE ONE RULE FOR PUBLISHING AN INBOUND COMPLETION TO BthPort AS AN HCI EVENT.
  *

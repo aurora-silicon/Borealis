@@ -488,7 +488,7 @@ TestVersionSixOnlyAppends(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 540);
+    assert(sizeof(record) == 596);
     assert(APPLE_BCM_BT_TELEMETRY_VERSION == 14u);
     assert(APPLE_BCM_BT_TELEMETRY_V5_SIZE == 164u);
     assert(APPLE_BCM_BT_TELEMETRY_V6_SIZE == 208u);
@@ -524,7 +524,7 @@ TestVersionSixOnlyAppends(void)
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, DeclaredFlags) == 199);
 
     AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
-    assert(record.Size == 540);
+    assert(record.Size == 596);
     assert(record.TransportDdiUnknownCount == 0);
     assert(record.ChildD0EntryCount == 0);
     assert(record.ChildLifecycleMask == 0);
@@ -547,7 +547,7 @@ TestVersionSevenRecordsTheInboxVerdict(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 540);
+    assert(sizeof(record) == 596);
 
     /* The v6 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
@@ -620,7 +620,7 @@ TestVersionEightDescribesTheRefusedAccess(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 540);
+    assert(sizeof(record) == 596);
 
     /* The v7 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
@@ -705,7 +705,7 @@ TestVersionNineNamesTheUnansweredCommand(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 540);
+    assert(sizeof(record) == 596);
 
     /* The v8 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, BarRefusedReason) == 237);
@@ -785,7 +785,7 @@ TestVersionTenRecordsWhichStartRan(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 540);
+    assert(sizeof(record) == 596);
 
     /* The v9 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HciInboundQueueDepth) == 268);
@@ -878,7 +878,7 @@ TestVersionElevenNamesTheFailingCallback(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 540);
+    assert(sizeof(record) == 596);
 
     /* The v10 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, StartPathRtiStatus) == 284);
@@ -1455,7 +1455,7 @@ TestRuntimeBlockKeepsCommandCountsComparable(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 540);
+    assert(sizeof(record) == 596);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, InterruptCount) ==
            APPLE_BCM_BT_TELEMETRY_V11_SIZE);
 
@@ -1665,7 +1665,7 @@ TestPollCostBlockProvesAnIdleTickIsFree(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 540);
+    assert(sizeof(record) == 596);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PollTicks) ==
            APPLE_BCM_BT_TELEMETRY_V12_SIZE);
 
@@ -1708,7 +1708,7 @@ TestInboundSourceBlockSeparatesTheModalHistories(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 540);
+    assert(sizeof(record) == 596);
     assert(APPLE_BCM_BT_TELEMETRY_VERSION == 14u);
     /* Append-only: the whole v13 record must still decode at its old offsets. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, EventsFromSco) ==
@@ -1782,6 +1782,88 @@ TestInboundSourceBlockSeparatesTheModalHistories(void)
     AppleBcmBtTelemetrySetInboundSources(NULL, 1u, 1u, 1u, 1u, 1u, 1u, 1u);
 }
 
+/*
+ * v14, second half: the host-command latency block.
+ *
+ * MaxCommandLatencyUs times ONLY this driver's own bring-up commands. On
+ * 2026-08-05 it read 329567 and was read as "the Bluetooth stack waited 329 ms
+ * for a command" -- it was the slowest firmware chunk upload, before the radio
+ * was live. Nothing had ever timed a command the stack issued.
+ */
+static void
+TestHostCommandLatencyIsADistributionNotAMaximum(void)
+{
+    APPLE_BCM_BT_TELEMETRY_RECORD record;
+    uint32_t buckets[APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS] = { 0 };
+    size_t index;
+
+    assert(sizeof(record) == 596);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostCommandLatencySamples) ==
+           540);
+
+    AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
+    assert(record.HostCommandLatencySamples == 0);
+    assert(record.HostCommandLatencySumUs == 0);
+    assert(record.HostCommandSlotExhausted == 0);
+    for (index = 0; index < APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS; index++)
+        assert(record.HostCommandLatencyBuckets[index] == 0);
+
+    /*
+     * HISTORY A -- HEALTHY. 200 commands, every reply inside one 32 ms poll
+     * period (buckets 0-5 only), mean ~9 ms. A maximum of 31 ms here is
+     * unremarkable and the histogram SAYS it is unremarkable.
+     */
+    buckets[0] = 40u; buckets[3] = 60u; buckets[4] = 60u; buckets[5] = 40u;
+    AppleBcmBtTelemetrySetHostCommandLatency(&record, 200u, 31000u, 1800000u,
+                                             buckets, 98u, 0u);
+    assert(record.HostCommandLatencySamples == 200u);
+    assert(record.HostCommandLatencySumUs / record.HostCommandLatencySamples ==
+           9000u);
+    /* THE EXONERATING READING: nothing at or beyond one poll period. */
+    assert(record.HostCommandLatencyBuckets[6] == 0u);
+    assert(record.HostCommandLatencyBuckets[7] == 0u);
+    /* ..and the sample is not biased: unmatched is about the bring-up count. */
+    assert(record.HostCommandsUnmatched == 98u);
+    assert(record.HostCommandSlotExhausted == 0u);
+
+    /*
+     * HISTORY B -- ONE OUTLIER. Same 200 commands, same shape, but a single
+     * reply took 400 ms. Max alone would look identical to history C; the
+     * mean, still 9 ms, says it is one event.
+     */
+    buckets[7] = 1u;
+    AppleBcmBtTelemetrySetHostCommandLatency(&record, 201u, 400000u, 2200000u,
+                                             buckets, 98u, 0u);
+    assert(record.HostCommandLatencyMaxUs == 400000u);
+    assert(record.HostCommandLatencySumUs / record.HostCommandLatencySamples <
+           11000u);
+    assert(record.HostCommandLatencyBuckets[7] == 1u);
+
+    /*
+     * HISTORY C -- SUSTAINED. The same maximum, but the weight has moved past
+     * the poll interval and the mean has followed it. THIS is the only shape
+     * that supports a latency explanation for a UI that gives up, and it is
+     * now distinguishable from history B, which it was not before.
+     */
+    for (index = 0; index < APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS; index++)
+        buckets[index] = 0u;
+    buckets[6] = 120u; buckets[7] = 80u;
+    AppleBcmBtTelemetrySetHostCommandLatency(&record, 200u, 400000u,
+                                             40000000u, buckets, 98u, 3u);
+    assert(record.HostCommandLatencyMaxUs == 400000u); /* same as history B */
+    assert(record.HostCommandLatencySumUs / record.HostCommandLatencySamples ==
+           200000u);                                    /* but the mean is not */
+    assert(record.HostCommandLatencyBuckets[6] +
+               record.HostCommandLatencyBuckets[7] == 200u);
+    /* ..and the burst outran the tracking table, which the record says. */
+    assert(record.HostCommandSlotExhausted == 3u);
+
+    /* A NULL histogram must not zero a populated one. */
+    AppleBcmBtTelemetrySetHostCommandLatency(&record, 1u, 1u, 1u, NULL, 0u, 0u);
+    assert(record.HostCommandLatencyBuckets[6] == 120u);
+    AppleBcmBtTelemetrySetHostCommandLatency(NULL, 1u, 1u, 1u, buckets, 0u, 0u);
+}
+
 /* Nothing in the v12 block may fault on a NULL record. */
 static void
 TestVersionTwelveNullSafety(void)
@@ -1835,5 +1917,6 @@ main(void)
     TestVersionTwelveNullSafety();
     TestPollCostBlockProvesAnIdleTickIsFree();
     TestInboundSourceBlockSeparatesTheModalHistories();
+    TestHostCommandLatencyIsADistributionNotAMaximum();
     return 0;
 }

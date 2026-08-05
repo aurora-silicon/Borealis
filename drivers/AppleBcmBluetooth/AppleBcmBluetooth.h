@@ -121,6 +121,20 @@ typedef struct _APPLE_BCM_BT_INBOUND_FRAME {
     uint8_t Data[APPLE_BCM_BT_ACL_MAPPED_PAYLOAD_SIZE];
 } APPLE_BCM_BT_INBOUND_FRAME;
 
+/*
+ * One outstanding host command. InUse is kept explicit rather than inferred
+ * from a zero opcode, because opcode 0x0000 is a real thing on this interface
+ * -- it is how the controller re-grants command credit, and 0.16.0.0 already
+ * had to stop a 0x0000 Command Complete satisfying a real command's wait.
+ */
+#define APPLE_BCM_BT_HOST_COMMAND_SLOTS 16u
+
+typedef struct _APPLE_BCM_BT_HOST_COMMAND_SLOT {
+    uint64_t SentQpc;
+    uint16_t Opcode;
+    uint16_t InUse;
+} APPLE_BCM_BT_HOST_COMMAND_SLOT;
+
 typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     WDFDEVICE Device;
     PUCHAR Bar0;
@@ -507,6 +521,34 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     volatile LONG LeMetaEvents;
     volatile LONG EventLastCompletionFlags;
     volatile LONG EventLastCompletionRingBiased;
+
+    /*
+     * HOST-COMMAND LATENCY, WHICH NOTHING IN THIS DRIVER HAS EVER MEASURED.
+     *
+     * MaxCommandLatencyUs times only the driver's own bring-up commands: it is
+     * raised under CommandPending, and both CommandPending and CommandSentQpc
+     * are written only inside AppleBcmBtSendHciCommand's `if (SuppressPublish)`
+     * block, which host commands never enter. So the one number anybody would
+     * reach for to answer "is the Bluetooth stack waiting on us?" describes
+     * firmware download instead, and on 2026-08-05 it was read as if it did
+     * not.
+     *
+     * Host commands are fire-and-forget by the 0.18.0.0 write contract, so
+     * pairing a reply with its command needs a table rather than a single
+     * pending slot: the stack may have several outstanding at once, and the
+     * Add-a-device modal issues the deepest burst in the system. Sixteen slots
+     * are searched linearly under InterruptLock -- the lock the drain already
+     * holds -- and a burst deeper than that is COUNTED rather than silently
+     * mismeasured.
+     */
+    APPLE_BCM_BT_HOST_COMMAND_SLOT
+        HostCommands[APPLE_BCM_BT_HOST_COMMAND_SLOTS];
+    volatile LONG HostCommandLatencySamples;
+    volatile LONG HostCommandLatencyMaxUs;
+    volatile LONG64 HostCommandLatencySumUs;
+    volatile LONG HostCommandLatencyBuckets[APPLE_BCM_BT_LATENCY_BUCKETS];
+    volatile LONG HostCommandsUnmatched;
+    volatile LONG HostCommandSlotExhausted;
 
     /*
      * The rolling event trace, written under InterruptLock in the drain and

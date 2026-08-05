@@ -420,6 +420,29 @@ AppleBcmBtTelemetrySetInboundSources(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
     Record->EventLastCompletionRing = LastRingBiased;
 }
 
+void
+AppleBcmBtTelemetrySetHostCommandLatency(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                         uint32_t Samples, uint32_t MaxUs,
+                                         uint64_t SumUs,
+                                         const uint32_t *Buckets,
+                                         uint32_t Unmatched,
+                                         uint32_t SlotExhausted)
+{
+    size_t index;
+
+    if (Record == NULL)
+        return;
+    Record->HostCommandLatencySamples = Samples;
+    Record->HostCommandLatencyMaxUs = MaxUs;
+    Record->HostCommandLatencySumUs = SumUs;
+    Record->HostCommandsUnmatched = Unmatched;
+    Record->HostCommandSlotExhausted = SlotExhausted;
+    if (Buckets == NULL)
+        return;
+    for (index = 0; index < APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS; index++)
+        Record->HostCommandLatencyBuckets[index] = Buckets[index];
+}
+
 const char *
 AppleBcmBtTelemetryFrameKindName(uint8_t Kind)
 {
@@ -901,7 +924,7 @@ AppleBcmBtTelemetryValidate(const APPLE_BCM_BT_TELEMETRY_RECORD *Record)
     return 1;
 }
 
-_Static_assert(sizeof(APPLE_BCM_BT_TELEMETRY_RECORD) == 540,
+_Static_assert(sizeof(APPLE_BCM_BT_TELEMETRY_RECORD) == 596,
                "AppleBcmBluetooth telemetry record ABI changed");
 /* The v1 prefix is frozen: an offline reader that only knows v1 must still
  * find every field it knew at the offset it knew. */
@@ -1268,6 +1291,19 @@ _Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
 _Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
                         EventLastCompletionRing) == 537,
                "EventLastCompletionRing moved");
-_Static_assert(sizeof(APPLE_BCM_BT_TELEMETRY_RECORD) == 540,
-               "the v14 record size moved; regenerate "
-               "AppleBcmBluetoothTelemetry.layout.json");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        HostCommandLatencySamples) == 540,
+               "HostCommandLatencySamples moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        HostCommandLatencyMaxUs) == 544,
+               "HostCommandLatencyMaxUs moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        HostCommandLatencySumUs) == 548,
+               "HostCommandLatencySumUs moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        HostCommandLatencyBuckets) == 556,
+               "HostCommandLatencyBuckets moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostCommandsUnmatched)
+                   == 588, "HostCommandsUnmatched moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostCommandSlotExhausted)
+                   == 592, "HostCommandSlotExhausted moved");

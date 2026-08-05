@@ -40,6 +40,14 @@
 #define APPLE_BCM_BT_TELEMETRY_V11_SIZE 292u
 #define APPLE_BCM_BT_TELEMETRY_V12_SIZE 504u
 #define APPLE_BCM_BT_TELEMETRY_V13_SIZE 516u
+/*
+ * The host-command latency histogram's depth. This header is deliberately
+ * standalone (it does not include AppleBcmBluetoothCore.h), so the bucket
+ * count is mirrored here and PINNED to Core's APPLE_BCM_BT_LATENCY_BUCKETS by
+ * a _Static_assert in AppleBcmBluetooth.c, the one translation unit that sees
+ * both -- the same discipline the BTHX and telemetry enum mirrors use.
+ */
+#define APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS 8u
 
 /*
  * WHICH SHAPE OF START RAN. Mirrors enum APPLE_BCM_BT_START_PATH in
@@ -1251,6 +1259,44 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
     uint8_t EventLastCompletionFlags;  /* raw Flags of the last event published */
     uint8_t EventLastCompletionRing;   /* biased +1; 0 = no event published yet */
     uint8_t Reserved10[2];             /* explicit; the record is pack(1) */
+    /*
+     * HOW LONG A COMMAND *THE BLUETOOTH STACK ISSUED* ACTUALLY TOOK.
+     *
+     * THE GAP THIS CLOSES, AND IT COST A DIAGNOSIS CYCLE. MaxCommandLatencyUs
+     * (offset 336) measures ONLY this driver's own synchronous bring-up
+     * commands: it is raised solely under `Context->CommandPending`, and
+     * CommandPending and CommandSentQpc are both written solely inside
+     * AppleBcmBtSendHciCommand's `if (SuppressPublish)` block. Host commands
+     * from IOCTL_BTHX_WRITE_HCI pass SuppressPublish = FALSE, so NOT ONE of
+     * them has ever been timed. On 2026-08-05 that field read 329567 -- 329 ms
+     * -- and was read as evidence that the Bluetooth stack was waiting a third
+     * of a second for a command. It was not: it was the slowest firmware chunk
+     * upload during download, before the radio was live, on a path drained by
+     * the command's own poll slice rather than by the timer. The number was
+     * accurate and described a different population, which is the same shape
+     * of error the 0.16.0.0 "Written=1, Completed=99" report had.
+     *
+     * WHAT THE BLOCK ANSWERS. HostCommandLatencySamples/SumUs give the MEAN
+     * and HostCommandLatencyBuckets gives the SHAPE, because a lone outlier
+     * and a sustained delay demand opposite responses and a maximum cannot
+     * tell them apart. The buckets are log2 milliseconds with the 32 ms poll
+     * interval landing exactly on the 5/6 boundary, so the reading is direct:
+     * weight confined to buckets 0-5 means replies arrive inside one poll
+     * period and latency CANNOT be what a UI is giving up on; weight in 6-7
+     * means they do not.
+     *
+     * HostCommandsUnmatched and HostCommandSlotExhausted keep the sample
+     * population honest. A reply this driver could not pair with an
+     * outstanding host command is counted rather than silently skipped, so
+     * "the latency is fine" can never be an artefact of having measured only
+     * the easy ones.
+     */
+    uint32_t HostCommandLatencySamples;
+    uint32_t HostCommandLatencyMaxUs;
+    uint64_t HostCommandLatencySumUs;   /* / Samples = the mean */
+    uint32_t HostCommandLatencyBuckets[APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS];
+    uint32_t HostCommandsUnmatched;     /* replies with no outstanding command */
+    uint32_t HostCommandSlotExhausted;  /* burst deeper than the tracking table */
 } APPLE_BCM_BT_TELEMETRY_RECORD;
 #pragma pack(pop)
 
@@ -1480,6 +1526,15 @@ void AppleBcmBtTelemetrySetInboundSources(
     APPLE_BCM_BT_TELEMETRY_RECORD *Record, uint32_t EventsFromSco,
     uint32_t ScoRefused, uint32_t PayloadMapped, uint32_t ExtendedInquiry,
     uint32_t LeMeta, uint8_t LastFlags, uint8_t LastRingBiased);
+/*
+ * The v14 host-command latency block. Buckets is an 8-entry array and is
+ * copied verbatim; passing NULL leaves the histogram untouched so a caller
+ * that has nothing to report cannot zero a populated one.
+ */
+void AppleBcmBtTelemetrySetHostCommandLatency(
+    APPLE_BCM_BT_TELEMETRY_RECORD *Record, uint32_t Samples, uint32_t MaxUs,
+    uint64_t SumUs, const uint32_t *Buckets, uint32_t Unmatched,
+    uint32_t SlotExhausted);
 /* Names for offline decoding; never returns NULL. */
 const char *AppleBcmBtTelemetryDrainSourceName(uint8_t Source);
 /*

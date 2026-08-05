@@ -808,6 +808,28 @@ size_t AppleBcmBtChunkCount(size_t DataLength, size_t ChunkSize);
  */
 #define APPLE_BCM_BT_HCI_EVENT_EXTENDED_INQUIRY_RESULT 0x2fu
 #define APPLE_BCM_BT_HCI_EVENT_LE_META                 0x3eu
+
+/*
+ * THE HOST-COMMAND LATENCY HISTOGRAM: eight log2 buckets in milliseconds.
+ *
+ *   0: <1   1: 1-2   2: 2-4   3: 4-8
+ *   4: 8-16 5: 16-32 6: 32-64 7: >=64
+ *
+ * The ladder is chosen so that the 32 ms poll interval falls exactly on the
+ * bucket 5/6 boundary. With MSI undelivered the completion ring is drained by
+ * the periodic timer and by BthMini's own read pump, so a command's reply is
+ * expected to land uniformly inside one poll interval: a healthy distribution
+ * is concentrated in buckets 0-5 and EMPTY in 6-7. Weight in 6-7 means replies
+ * are taking longer than a whole poll period, which is the only shape that
+ * supports a latency explanation for a UI that gives up.
+ *
+ * A histogram rather than a maximum because a single outlier and a sustained
+ * mean demand opposite responses, and MaxCommandLatencyUs could not tell them
+ * apart -- which is exactly how a 329 ms figure that belonged to firmware
+ * download was read on 2026-08-05 as if it described the Bluetooth stack.
+ */
+#define APPLE_BCM_BT_LATENCY_BUCKETS 8u
+uint8_t AppleBcmBtLatencyBucket(uint32_t Microseconds);
 #define APPLE_BCM_BT_HCI_MAX_COMMAND_TRANSFER \
     (APPLE_BCM_BT_HCI_COMMAND_HEADER_SIZE + APPLE_BCM_BT_HCI_MAX_PARAMETERS)
 #define APPLE_BCM_BT_HCI_MAX_EVENT_TRANSFER \

@@ -5,9 +5,9 @@
   "header": "drivers/AppleBcmBluetooth/AppleBcmBluetoothTelemetry.h",
   "struct": "APPLE_BCM_BT_TELEMETRY_RECORD",
   "byte_order": "little",
-  "size": 540,
+  "size": 596,
   "version": 14,
-  "purpose": "The BCM4388 Bluetooth transport's record, written by the driver and read offline from the SSD because the machine this matters on has no usable debugger. Bytes 0-291 describe the START and never change after it. Bytes 292-503 are the v12 RUNTIME block and are re-persisted on a throttled cadence while Bluetooth is in use -- added because on 2026-08-02 the blob was read before and after a pairing attempt and was byte-identical, so a session that stalled for seconds and then succeeded left no evidence at all. Read Stage, then FailPhase, then StartPath; then, for anything about a live session, RuntimePersistCount (must be > 1), InterruptCount, AclFromMappedPoolCount and the EventTrace ring. v14 appends bytes 516-539, the INBOUND-SOURCE block: added on 2026-08-05 because a record could read HciCommandsWritten == HciCommandsCompleted == 143 with zero timeouts, zero drops, zero malformed completions and zero truncations -- a transport with nothing wrong with it -- while the Settings \"Add a device\" modal was the one surface that did not work. Read ExtendedInquiryResults and LeMetaEvents first: those two event codes exist only while that modal is scanning, so both reading 0 after it was opened moves the fault upstream of this driver, and either one rising says the inbound path carried exactly the traffic the modal depends on.",
+  "purpose": "The BCM4388 Bluetooth transport's record, written by the driver and read offline from the SSD because the machine this matters on has no usable debugger. Bytes 0-291 describe the START and never change after it. Bytes 292-503 are the v12 RUNTIME block and are re-persisted on a throttled cadence while Bluetooth is in use -- added because on 2026-08-02 the blob was read before and after a pairing attempt and was byte-identical, so a session that stalled for seconds and then succeeded left no evidence at all. Read Stage, then FailPhase, then StartPath; then, for anything about a live session, RuntimePersistCount (must be > 1), InterruptCount, AclFromMappedPoolCount and the EventTrace ring. v14 appends bytes 516-539, the INBOUND-SOURCE block: added on 2026-08-05 because a record could read HciCommandsWritten == HciCommandsCompleted == 143 with zero timeouts, zero drops, zero malformed completions and zero truncations -- a transport with nothing wrong with it -- while the Settings \"Add a device\" modal was the one surface that did not work. Read ExtendedInquiryResults and LeMetaEvents first: those two event codes exist only while that modal is scanning, so both reading 0 after it was opened moves the fault upstream of this driver, and either one rising says the inbound path carried exactly the traffic the modal depends on. v14 also appends bytes 540-595, the HOST-COMMAND LATENCY block, because MaxCommandLatencyUs (336) times only this driver's own bring-up commands and nothing had ever timed the Bluetooth stack's.",
   "registry": {
     "root": "HKLM\\SYSTEM\\CurrentControlSet",
     "key": "Control\\Class\\{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\\<index>",
@@ -801,7 +801,7 @@
       "offset": 336,
       "size": 4,
       "type": "u32",
-      "doc": "Longest doorbell-to-reply for a synchronous HCI command. Approaching 1000000 (APPLE_BCM_BT_TIMEOUT_MS) means commands are nearly timing out."
+      "doc": "BRING-UP COMMANDS ONLY -- NOT the Bluetooth stack's. Raised solely under Context->CommandPending, and both CommandPending and CommandSentQpc are written solely inside AppleBcmBtSendHciCommand's `if (SuppressPublish)` block, which host commands from IOCTL_BTHX_WRITE_HCI never enter (they pass SuppressPublish=FALSE). So this times firmware chunk uploads, HCI_Reset, Read Local Version and Read BD_ADDR -- work done before the radio is live, drained by the command's own poll slice rather than by the periodic timer. MEASURED 2026-08-05: it read 329567 (329 ms) and was initially read as the Bluetooth stack waiting a third of a second for a command. It was not. For that question read HostCommandLatency* at offset 540, which exists because this field could not answer it."
     },
     {
       "name": "RuntimePersistCount",
@@ -1068,6 +1068,48 @@
       "size": 2,
       "type": "bytes",
       "doc": "explicit; the record is pack(1)"
+    },
+    {
+      "name": "HostCommandLatencySamples",
+      "offset": 540,
+      "size": 4,
+      "type": "u32",
+      "doc": "Host commands (IOCTL_BTHX_WRITE_HCI) whose Command Complete/Status this driver paired with the write. THE population MaxCommandLatencyUs omits. Compare against HciHostCommandsWritten: a large shortfall means most replies went unpaired and the latency figures describe a biased sample -- see HostCommandsUnmatched."
+    },
+    {
+      "name": "HostCommandLatencyMaxUs",
+      "offset": 544,
+      "size": 4,
+      "type": "u32",
+      "doc": "Slowest host command reply, microseconds. Read WITH the histogram, never alone: a lone outlier and a sustained delay demand opposite responses."
+    },
+    {
+      "name": "HostCommandLatencySumUs",
+      "offset": 548,
+      "size": 8,
+      "type": "u64",
+      "doc": "Sum of all paired host command latencies, microseconds. Divide by HostCommandLatencySamples for the MEAN. Mean far below Max = one outlier; mean near Max = a sustained bound, which is the only shape that supports a latency explanation for a UI that gives up."
+    },
+    {
+      "name": "HostCommandLatencyBuckets",
+      "offset": 556,
+      "size": 4,
+      "type": "u32",
+      "doc": "ARRAY of 8 u32 (stride 4, entry i at 556 + i*4): log2 millisecond buckets 0:<1 1:1-2 2:2-4 3:4-8 4:8-16 5:16-32 6:32-64 7:>=64. The ladder is chosen so the 32 ms poll interval falls exactly on the 5/6 boundary. With MSI undelivered the rings are drained by the periodic timer and by BthMini's read pump, so replies should land uniformly inside one poll period: weight confined to 0-5 EXONERATES latency as the cause of a UI hang; weight in 6-7 means replies take longer than a whole poll period and does not."
+    },
+    {
+      "name": "HostCommandsUnmatched",
+      "offset": 588,
+      "size": 4,
+      "type": "u32",
+      "doc": "Command Complete/Status events with no outstanding host command to pair with. Expected to be roughly the count of this driver's OWN bring-up replies (~98 on a normal start), since those are real replies the host never issued. A value far above that means host replies are arriving for commands whose slot was already reused or never taken, and the latency sample is biased."
+    },
+    {
+      "name": "HostCommandSlotExhausted",
+      "offset": 592,
+      "size": 4,
+      "type": "u32",
+      "doc": "Host commands written while all 16 tracking slots were occupied, so they could not be timed. Nonzero means the stack had more than 16 commands outstanding -- which the Add-a-device modal, the deepest command burst in the system, is the most likely thing to cause -- or that earlier commands never got replies and are still holding slots. Either way the latency sample is incomplete and says so."
     }
   ],
   "enums": {

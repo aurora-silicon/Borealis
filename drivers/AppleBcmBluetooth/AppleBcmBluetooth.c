@@ -175,6 +175,16 @@ _Static_assert((int)APPLE_BCM_BT_HCI_PACKET_ACL_DATA == (int)HciPacketAclData,
 _Static_assert((int)APPLE_BCM_BT_HCI_PACKET_EVENT == (int)HciPacketEvent,
                "BTHX_HCI_PACKET_TYPE event mirror drifted");
 
+/*
+ * The latency histogram's depth, pinned. AppleBcmBluetoothTelemetry.h is
+ * standalone and mirrors the count Core.h owns; a drift would silently write
+ * the wrong number of buckets into the record, which is the one failure a
+ * histogram cannot survive.
+ */
+_Static_assert(APPLE_BCM_BT_LATENCY_BUCKETS ==
+                   APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS,
+               "latency bucket count mirror drifted");
+
 /* The BTHX request enum and its telemetry mirror, pinned. */
 _Static_assert((int)AppleBcmBtBthxRequestUnknown ==
                    (int)AppleBcmBtTelemetryBthxUnknown,
@@ -592,6 +602,31 @@ AppleBcmBtPersistTelemetry(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
                                             0, 0),
         (uint8_t)InterlockedCompareExchange(
             &Context->EventLastCompletionRingBiased, 0, 0));
+    {
+        /*
+         * ..and how long the STACK's commands took, which is a different
+         * population from MaxCommandLatencyUs and had never been sampled.
+         */
+        uint32_t buckets[APPLE_BCM_BT_LATENCY_BUCKETS];
+        ULONG index;
+
+        for (index = 0; index < APPLE_BCM_BT_LATENCY_BUCKETS; index++)
+            buckets[index] = (uint32_t)InterlockedCompareExchange(
+                &Context->HostCommandLatencyBuckets[index], 0, 0);
+        AppleBcmBtTelemetrySetHostCommandLatency(
+            &Context->Telemetry,
+            (uint32_t)InterlockedCompareExchange(
+                &Context->HostCommandLatencySamples, 0, 0),
+            (uint32_t)InterlockedCompareExchange(
+                &Context->HostCommandLatencyMaxUs, 0, 0),
+            (uint64_t)InterlockedCompareExchange64(
+                &Context->HostCommandLatencySumUs, 0, 0),
+            buckets,
+            (uint32_t)InterlockedCompareExchange(
+                &Context->HostCommandsUnmatched, 0, 0),
+            (uint32_t)InterlockedCompareExchange(
+                &Context->HostCommandSlotExhausted, 0, 0));
+    }
     {
         /*
          * The event trace, copied under InterruptLock because the drain writes
@@ -3707,6 +3742,74 @@ AppleBcmBtNoteEventPublished(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         (VOID)InterlockedIncrement(&Context->LeMetaEvents);
 }
 
+/*
+ * NOTE A HOST COMMAND GOING OUT. Called for every IOCTL_BTHX_WRITE_HCI command,
+ * i.e. exactly the population MaxCommandLatencyUs does not cover.
+ */
+static VOID
+AppleBcmBtNoteHostCommandSent(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
+                              USHORT Opcode)
+{
+    ULONG index;
+    BOOLEAN placed = FALSE;
+
+    WdfSpinLockAcquire(Context->InterruptLock);
+    for (index = 0; index < APPLE_BCM_BT_HOST_COMMAND_SLOTS; index++) {
+        if (Context->HostCommands[index].InUse == 0) {
+            Context->HostCommands[index].InUse = 1;
+            Context->HostCommands[index].Opcode = Opcode;
+            Context->HostCommands[index].SentQpc = AppleBcmBtNowQpc(Context);
+            placed = TRUE;
+            break;
+        }
+    }
+    WdfSpinLockRelease(Context->InterruptLock);
+
+    if (!placed)
+        (VOID)InterlockedIncrement(&Context->HostCommandSlotExhausted);
+}
+
+/*
+ * ..and pair its reply with it. MUST be called with InterruptLock HELD: the
+ * drain owns that lock across its whole ring walk and this is called from
+ * inside it.
+ *
+ * An unmatched reply is counted rather than dropped. A latency figure computed
+ * only over the commands that happened to be easy to match would be worse than
+ * no figure at all, because it would read as reassuring.
+ */
+static VOID
+AppleBcmBtNoteHostCommandCompletedLocked(
+    PAPPLE_BCM_BT_DEVICE_CONTEXT Context, USHORT Opcode, ULONGLONG NowQpc)
+{
+    ULONG index;
+
+    for (index = 0; index < APPLE_BCM_BT_HOST_COMMAND_SLOTS; index++) {
+        uint32_t micros;
+        uint8_t bucket;
+
+        if (Context->HostCommands[index].InUse == 0 ||
+            Context->HostCommands[index].Opcode != Opcode)
+            continue;
+
+        micros = AppleBcmBtQpcDeltaMicroseconds(
+            Context->HostCommands[index].SentQpc, NowQpc,
+            Context->PerformanceFrequency);
+        Context->HostCommands[index].InUse = 0;
+
+        (VOID)InterlockedIncrement(&Context->HostCommandLatencySamples);
+        (VOID)InterlockedExchangeAdd64(&Context->HostCommandLatencySumUs,
+                                       (LONG64)micros);
+        AppleBcmBtRaiseHighWater(&Context->HostCommandLatencyMaxUs, micros);
+        bucket = AppleBcmBtLatencyBucket(micros);
+        if (bucket < APPLE_BCM_BT_LATENCY_BUCKETS)
+            (VOID)InterlockedIncrement(
+                &Context->HostCommandLatencyBuckets[bucket]);
+        return;
+    }
+    (VOID)InterlockedIncrement(&Context->HostCommandsUnmatched);
+}
+
 static VOID
 AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                UCHAR Source)
@@ -3898,6 +4001,18 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                         (VOID)InterlockedExchange(
                             &Context->HciLastCompletedOpcode,
                             (LONG)completedOpcode + 1);
+                        /*
+                         * TIME THE COMMANDS THE BLUETOOTH STACK ISSUED, which
+                         * MaxCommandLatencyUs has never covered -- it is
+                         * raised only under CommandPending, and only this
+                         * driver's own bring-up commands ever set that. A
+                         * reply belonging to one of ours simply finds no host
+                         * slot and is counted as unmatched, which is correct:
+                         * the host did not issue it.
+                         */
+                        AppleBcmBtNoteHostCommandCompletedLocked(
+                            Context, completedOpcode,
+                            (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart);
                     }
 
                     /*
@@ -7488,6 +7603,11 @@ AppleBcmBtServiceBthx(WDFQUEUE Queue, WDFREQUEST Request,
                       (ULONG)opcode, (ULONG)(opcode >> 10),
                       (ULONG)(opcode & 0x03ffu), hci->DataLen);
             }
+            /* Noted BEFORE the write, so a reply that races the doorbell
+             * still finds its slot. An accepted command that never gets a
+             * reply leaves the slot occupied, which is what
+             * HostCommandSlotExhausted is for. */
+            AppleBcmBtNoteHostCommandSent(context, opcode);
             status = AppleBcmBtSendHciCommand(context, hci->Data, hci->DataLen,
                                               NULL, NULL, FALSE);
             if (!NT_SUCCESS(status)) {
