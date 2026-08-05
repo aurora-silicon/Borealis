@@ -93,6 +93,8 @@ build_and_run "$compiler" aic_native_transport \
     aic_native_transport.c tests/test_aic_native_transport.c --
 build_and_run "$compiler" aic_native_doorbell \
     aic_native_doorbell.c tests/test_aic_native_doorbell.c --
+build_and_run "$compiler" aic_timer_priority_bridge \
+    tests/test_aic_timer_priority_bridge.c --
 
 echo "-- vGIC-under-EL2 track --"
 build_and_run "$compiler" vgic_lr_model \
@@ -143,6 +145,9 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined
     build_and_run clang aic_native_doorbell-sanitize \
         aic_native_doorbell.c tests/test_aic_native_doorbell.c -- \
+        -fsanitize=address,undefined
+    build_and_run clang aic_timer_priority_bridge-sanitize \
+        tests/test_aic_timer_priority_bridge.c -- \
         -fsanitize=address,undefined
     build_and_run clang aic_target-sanitize \
         aic_target.c tests/test_aic_target.c -- \

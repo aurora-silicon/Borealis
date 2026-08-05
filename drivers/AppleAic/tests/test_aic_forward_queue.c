@@ -11,7 +11,9 @@
  *
  * The control word combines state and a per-slot generation. That generation
  * is what prevents a failed wake from reclaiming a slot after the target has
- * consumed it and the producer has reused it for another event.
+ * consumed it and the producer has reused it for another event. Producers
+ * claim slots independently; the hardware-active bitmap, not a queue-wide
+ * lock or duplicate scan, guarantees one live owner per AIC source.
  */
 #include "../aic_target.h"
 
@@ -29,7 +31,8 @@
 #define SLOT_READY 2u
 #define CONTROL_GENERATION_MASK UINT64_C(0x3fffffff)
 #define CONTROL_STATE_MASK UINT64_C(0x3)
-#define LOCK_ATTEMPTS 64u
+#define MAX_FLAT_IRQS 1961u
+#define ACTIVE_WORDS ((MAX_FLAT_IRQS + 31u) / 32u)
 
 struct slot {
     _Atomic uint64_t control;
@@ -39,8 +42,8 @@ struct slot {
 
 struct queue {
     struct slot slots[FORWARD_DEPTH];
-    atomic_flag producer_lock;
     atomic_uint ready;
+    atomic_uint hardware_active[ACTIVE_WORDS];
 };
 
 static struct queue g_forward;
@@ -66,32 +69,35 @@ static uint64_t control_load(const struct slot *entry)
     return atomic_load_explicit(&entry->control, memory_order_acquire);
 }
 
-static int producer_lock(void)
+static int claim_hardware_line(uint32_t flat_irq)
 {
-    uint32_t attempt;
+    uint32_t bit;
 
-    for (attempt = 0; attempt < LOCK_ATTEMPTS; ++attempt) {
-        if (!atomic_flag_test_and_set_explicit(&g_forward.producer_lock,
-                                               memory_order_acquire)) {
-            return 1;
-        }
-        sched_yield();
-    }
-    return 0;
+    assert(flat_irq < MAX_FLAT_IRQS);
+    bit = UINT32_C(1) << (flat_irq & 31u);
+    return (atomic_fetch_or_explicit(
+                &g_forward.hardware_active[flat_irq >> 5], bit,
+                memory_order_acq_rel) & bit) == 0;
 }
 
-static void producer_unlock(void)
+static int release_hardware_line(uint32_t flat_irq)
 {
-    atomic_flag_clear_explicit(&g_forward.producer_lock,
-                               memory_order_release);
+    uint32_t bit;
+
+    assert(flat_irq < MAX_FLAT_IRQS);
+    bit = UINT32_C(1) << (flat_irq & 31u);
+    return (atomic_fetch_and_explicit(
+                &g_forward.hardware_active[flat_irq >> 5], ~bit,
+                memory_order_acq_rel) & bit) != 0;
 }
 
 static void forward_reset(void)
 {
     uint32_t slot;
 
-    atomic_flag_clear(&g_forward.producer_lock);
     atomic_init(&g_forward.ready, 0u);
+    for (slot = 0; slot < ACTIVE_WORDS; ++slot)
+        atomic_init(&g_forward.hardware_active[slot], 0u);
     for (slot = 0; slot < FORWARD_DEPTH; ++slot) {
         atomic_init(&g_forward.slots[slot].control, 0);
         g_forward.slots[slot].raw_event = 0;
@@ -102,49 +108,31 @@ static void forward_reset(void)
 static int push_forwarded(uint32_t raw_event, uint32_t flat_irq,
                           uint32_t *slot_index, uint32_t *generation)
 {
-    uint32_t free_slot = FORWARD_DEPTH;
     uint32_t slot;
 
-    if (raw_event == 0 || slot_index == NULL || generation == NULL ||
-        !producer_lock()) {
+    if (raw_event == 0 || slot_index == NULL || generation == NULL) {
         return 0;
     }
     for (slot = 0; slot < FORWARD_DEPTH; ++slot) {
         struct slot *entry = &g_forward.slots[slot];
         uint64_t control = control_load(entry);
+        uint32_t old_generation;
+        uint32_t next_generation;
+        uint64_t expected;
 
-        if (control_state(control) == SLOT_READY &&
-            entry->raw_event == raw_event) {
-            producer_unlock();
-            return 0;
-        }
-        if (free_slot == FORWARD_DEPTH &&
-            control_state(control) == SLOT_FREE) {
-            free_slot = slot;
-        }
-    }
-    if (free_slot == FORWARD_DEPTH) {
-        producer_unlock();
-        return 0;
-    }
-
-    {
-        struct slot *entry = &g_forward.slots[free_slot];
-        uint64_t control = control_load(entry);
-        uint32_t old_generation = control_generation(control);
-        uint32_t next_generation =
+        if (control_state(control) != SLOT_FREE)
+            continue;
+        old_generation = control_generation(control);
+        next_generation =
             (old_generation + 1u) & (uint32_t)CONTROL_GENERATION_MASK;
-        uint64_t expected = control_value(old_generation, SLOT_FREE);
-        uint64_t desired;
-
         if (next_generation == 0)
             next_generation = 1;
-        desired = control_value(next_generation, SLOT_CLAIM);
+        expected = control_value(old_generation, SLOT_FREE);
         if (!atomic_compare_exchange_strong_explicit(
-                &entry->control, &expected, desired,
+                &entry->control, &expected,
+                control_value(next_generation, SLOT_CLAIM),
                 memory_order_acquire, memory_order_relaxed)) {
-            producer_unlock();
-            return 0;
+            continue;
         }
         entry->raw_event = raw_event;
         entry->flat_irq = flat_irq;
@@ -155,11 +143,11 @@ static int push_forwarded(uint32_t raw_event, uint32_t flat_irq,
         atomic_store_explicit(&entry->control,
                               control_value(next_generation, SLOT_READY),
                               memory_order_release);
-        *slot_index = free_slot;
+        *slot_index = slot;
         *generation = next_generation;
+        return 1;
     }
-    producer_unlock();
-    return 1;
+    return 0;
 }
 
 static int pop_forwarded(uint32_t *raw_event, uint32_t *flat_irq,
@@ -267,13 +255,6 @@ static void test_reclaim_after_failed_wake(void)
     /* A wrong token or generation cannot reclaim a live entry. */
     assert(push_forwarded(UINT32_C(0x0001050c), UINT32_C(1292), &slot,
                           &generation));
-    {
-        uint32_t duplicate_slot = UINT32_MAX;
-        uint32_t duplicate_generation = 0;
-
-        assert(!push_forwarded(UINT32_C(0x0001050c), UINT32_C(1292),
-                               &duplicate_slot, &duplicate_generation));
-    }
     assert(!reclaim_forwarded(slot, UINT32_C(0x0001050d), generation));
     assert(!reclaim_forwarded(slot, UINT32_C(0x0001050c), generation + 1));
 
@@ -292,6 +273,21 @@ static void test_reclaim_after_failed_wake(void)
         assert(!reclaim_forwarded(slot, raw, old_generation));
         assert(pop_forwarded(&raw, &irq, NULL));
     }
+}
+
+static void test_hardware_claim_is_the_duplicate_authority(void)
+{
+    const uint32_t irq = UINT32_C(1274);
+
+    forward_reset();
+    assert(claim_hardware_line(irq));
+    /* A second EVENT for one auto-masked source cannot create another queue
+     * owner while the first acknowledged token is live. */
+    assert(!claim_hardware_line(irq));
+    assert(release_hardware_line(irq));
+    assert(!release_hardware_line(irq));
+    assert(claim_hardware_line(irq));
+    assert(release_hardware_line(irq));
 }
 
 static void test_depth_is_bounded_and_reusable(void)
@@ -446,6 +442,7 @@ int main(void)
 {
     test_round_trip();
     test_reclaim_after_failed_wake();
+    test_hardware_claim_is_the_duplicate_authority();
     test_depth_is_bounded_and_reusable();
     test_forward_target_is_inside_connection_affinity();
     test_concurrent_producer_consumer_ownership();

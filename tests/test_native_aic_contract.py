@@ -531,8 +531,12 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertIn("__atomic_fetch_add", self.aic)
         self.assertIn("hv_native_aic_trace_dump();", self.wdt)
 
-    def test_hcr_writes_and_unhandled_brk_are_recorded(self):
-        self.assertIn("HV_NATIVE_AIC_TRACE_HCR", self.hv_core)
+    def test_hcr_writes_stay_untraced_and_unhandled_brk_is_recorded(self):
+        hcr_start = self.hv_core.index("void hv_write_hcr(u64 val)")
+        hcr_end = self.hv_core.index("\nu64 hv_get_spsr(void)", hcr_start)
+        self.assertNotIn(
+            "hv_native_aic_trace_record", self.hv_core[hcr_start:hcr_end]
+        )
         brk = self.hv.index("HV_NATIVE_AIC_TRACE_BRK")
         proxy = self.hv.index("hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_SYNC", brk)
         self.assertLess(brk, proxy)

@@ -607,6 +607,61 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertNotIn("goto AcceptLine", bridge)
         self.assertIn("return InterruptBeginLine", bridge)
 
+    def test_priority_blocked_timer_reposts_only_after_irql_drop(self):
+        bridge_start = self.accept.index(
+            "if (Result.flat_irq == NTASI_AIC_LINE_TIMER_VIRT"
+        )
+        bridge_end = self.accept.index(
+            "A timer/PMU event can already be pending", bridge_start
+        )
+        bridge = self.accept[bridge_start:bridge_end]
+        blocked = bridge.index("!NtasiTimerBridgeIsDeliverable")
+        clear = bridge.index(
+            "*Active = (struct ntasi_aic_native_active_event){0};", blocked
+        )
+        publish = bridge.index(
+            "InterlockedExchange(&gNtasiTimerBridgeDeferred[Cpu], 1)",
+            clear,
+        )
+        retry = bridge.index("NtasiTryRepostTimerBridge", publish)
+        spurious = bridge.index("return InterruptBeginSpurious", retry)
+        self.assertLess(blocked, clear)
+        self.assertLess(clear, publish)
+        self.assertLess(publish, retry)
+        self.assertLess(retry, spurious)
+
+        self.assertIn(
+            "Context->LinePriority[FlatIrq] = (UCHAR)Priority;",
+            self.set_line,
+        )
+        self.assertIn("Cpu = NtasiCurrentProcessor(Context);", self.set_line)
+        self.assertIn("if (Cpu < NTASI_AIC_MAX_CPUS)", self.set_line)
+        self.assertIn("NewPriority < OldPriority", self.set_priority)
+        self.assertIn(
+            "gNtasiTimerBridgeDeferred[Cpu]", self.set_priority
+        )
+        self.assertIn(
+            "NtasiTryRepostTimerBridge(Context, Cpu);", self.set_priority
+        )
+
+        helper_start = self.source.index("\nNtasiTryRepostTimerBridge(")
+        helper_end = self.source.index(
+            "\n/*\n * Fast-IPI transport ownership", helper_start
+        )
+        helper = self.source[helper_start:helper_end]
+        self.assertIn("NtasiTimerBridgeIsDeliverable", helper)
+        self.assertIn("NtasiTimerReflectCall", helper)
+        self.assertIn("NTASI_TIMER_REFLECT_CALL_REPOST_V", helper)
+        self.assertIn("NTASI_TIMER_REFLECT_REPOST_STALE", helper)
+
+        smc_start = self.source.index("\nstatic ULONGLONG NtasiTimerReflectCall")
+        smc_end = self.source.index(
+            "\nstatic VOID\nNtasiTryRepostTimerBridge", smc_start
+        )
+        smc = self.source[smc_start:smc_end]
+        self.assertIn('__asm__ __volatile__("smc #0"', smc)
+        self.assertNotIn('register ULONGLONG X18', smc)
+
     def test_classless_redundant_ipi_transport_is_retired(self):
         carrier = self.accept.index("Result.ipi_carrier")
         carrier_class = self.accept.index("IpiClass = 0", carrier)
@@ -687,15 +742,28 @@ class AicHalHardwareContractTests(unittest.TestCase):
 
     def test_forward_queue_has_exact_generation_ownership(self):
         self.assertIn("NTASI_AIC_FORWARD_CONTROL_GENERATION_MASK", self.source)
-        self.assertIn("NtasiTryAcquireForwardProducerLock", self.source)
-        self.assertIn("Entry->RawEvent == RawEvent", self.source)
+        push_start = self.source.index("\nNtasiPushForwardedLine(")
+        push_end = self.source.index(
+            "\nstatic BOOLEAN NtasiReclaimForwardedLine", push_start
+        )
+        push = self.source[push_start:push_end]
+        self.assertIn("InterlockedCompareExchange64", push)
+        self.assertIn("NTASI_AIC_FORWARD_SLOT_CLAIM", push)
+        self.assertIn("continue;", push)
+        self.assertNotIn("NtasiTryAcquireForwardProducerLock", self.source)
+        self.assertNotIn("gNtasiForwardProducerLock", self.source)
+        self.assertNotIn("Entry->RawEvent == RawEvent", push)
+        claim = self.accept.index("NtasiClaimHardwareLine(Result.flat_irq)")
+        initial_forward = self.accept.rindex(
+            "NtasiTryForwardOwnedHardwareLine"
+        )
+        self.assertLess(claim, initial_forward)
         self.assertIn("NtasiReclaimForwardedLine(", self.forward_owned)
         self.assertIn(
             "ForwardCpu, ForwardSlot, RawEvent,", self.forward_owned
         )
         self.assertIn("ForwardGeneration", self.forward_owned)
-        self.assertIn("ForwardDuplicate", self.forward_owned)
-        self.assertIn("else if (ForwardDuplicate)", self.forward_owned)
+        self.assertNotIn("ForwardDuplicate", self.forward_owned)
 
     def test_forward_target_revalidates_irql_before_dispatch(self):
         pop = self.accept.index("NtasiPopForwardedLine")
