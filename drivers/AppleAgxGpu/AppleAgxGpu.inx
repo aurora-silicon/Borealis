@@ -100,7 +100,9 @@ Provider=%ProviderString%
 ; older 0.8.5.0 image when the guarded package was installed without /install.
 ; 0.8.11.0: append the v5 pre-cleanup firmware-boundary snapshot and make
 ; AgxMaxFirmwareStep=12 stop before the step-13 DeviceControl wait.
-DriverVer=08/05/2026,0.8.11.0
+; 0.8.12.0: capture that v5 boundary on every post-ASC firmware failure,
+; including the cap-13 RTKit handshake regression seen before GFX INIT.
+DriverVer=08/05/2026,0.8.12.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
