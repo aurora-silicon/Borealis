@@ -171,7 +171,6 @@ struct fake_gpu_io {
     uint32_t write_values[64];
     uint32_t write_count;
     uint32_t stalls;
-    uint32_t reset_stalls;
     int fail_read_domain;
     uint32_t fail_read_number;
     uint32_t fail_write_number;
@@ -236,13 +235,9 @@ static void fake_gpu_stall(void *opaque, uint32_t usec)
 {
     struct fake_gpu_io *fake = opaque;
 
-    if (usec == APPLE_PMGR_RESET_HOLD_US)
-        fake->reset_stalls += usec;
-    else {
-        check(usec == APPLE_PMGR_LINUX_POLL_INTERVAL_US,
-              "Linux poll uses exact 1us interval");
-        fake->stalls += usec;
-    }
+    check(usec == APPLE_PMGR_LINUX_POLL_INTERVAL_US,
+          "Linux poll uses exact 1us interval");
+    fake->stalls += usec;
 }
 
 static struct apple_pmgr_gpu_io fake_gpu_ops(struct fake_gpu_io *fake)
@@ -293,27 +288,25 @@ static void test_gpu_power_sequence(void)
               APPLE_PMGR_TRANSITION_OK,
           "GPU parent-order power-up succeeds");
     check(power.active && !power.committed && !power.recovery_required &&
-              power.reset_completed && !power.auto_enabled,
+              !power.auto_enabled,
           "GPU acquisition recorded before commit");
-    check(fake.write_count == 7 &&
+    check(fake.write_count == 3 &&
               fake.write_domains[0] == APPLE_PMGR_GPU_AFR &&
               fake.write_domains[1] == APPLE_PMGR_GPU_AFR &&
-              fake.write_domains[2] == APPLE_PMGR_GPU_GFX &&
-              fake.write_domains[3] == APPLE_PMGR_GPU_GFX &&
-              fake.write_domains[4] == APPLE_PMGR_GPU_GFX &&
-              fake.write_domains[5] == APPLE_PMGR_GPU_GFX &&
-              fake.write_domains[6] == APPLE_PMGR_GPU_GFX,
-          "AFR PS_MIN, forced-active domains, then GFX reset");
-    check(fake.reset_stalls == APPLE_PMGR_RESET_HOLD_US,
-          "GFX reset uses m1n1's exact hold time");
+              fake.write_domains[2] == APPLE_PMGR_GPU_GFX,
+          "AFR PS_MIN then forced-active parent and child domains");
     check_gpu_forced_active(&fake,
                             "bootstrap keeps AFR/GFX forced active");
     check(apple_pmgr_ps_actual(fake.regs[APPLE_PMGR_GPU_GPX]) ==
               APPLE_PMGR_PS_CLKGATE,
           "GPX remains at inherited minimum");
-    for (uint32_t i = 0; i < fake.write_count; i++)
+    for (uint32_t i = 0; i < fake.write_count; i++) {
         check(fake.write_domains[i] != APPLE_PMGR_GPU_GPX,
               "GPX is never written");
+        check((fake.write_values[i] &
+               (APPLE_PMGR_RESET | APPLE_PMGR_DEV_DISABLE)) == 0,
+              "GPU bootstrap preserves the firmware handoff without reset");
+    }
 
     check(apple_pmgr_gpu_power_commit(&power) ==
               APPLE_PMGR_TRANSITION_INVALID,
@@ -321,9 +314,9 @@ static void test_gpu_power_sequence(void)
     check(apple_pmgr_gpu_enable_auto(&io, &power) ==
               APPLE_PMGR_TRANSITION_OK && power.auto_enabled,
           "ASC release enables child-then-parent auto-PM");
-    check(fake.write_count == 9 &&
-              fake.write_domains[7] == APPLE_PMGR_GPU_GFX &&
-              fake.write_domains[8] == APPLE_PMGR_GPU_AFR,
+    check(fake.write_count == 5 &&
+              fake.write_domains[3] == APPLE_PMGR_GPU_GFX &&
+              fake.write_domains[4] == APPLE_PMGR_GPU_AFR,
           "auto-PM is enabled child before parent");
     check_gpu_active(&fake, "AFR and GFX active with AUTO enabled");
     check(apple_pmgr_gpu_power_commit(&power) ==
@@ -346,62 +339,6 @@ static void test_gpu_power_sequence(void)
               apple_pmgr_ps_min(fake.regs[APPLE_PMGR_GPU_AFR]) ==
               APPLE_PMGR_PS_CLKGATE,
           "committed down requests zero and retains programmed minimum four");
-}
-
-static void test_gpu_reset_failure_rollback(void)
-{
-    struct fake_gpu_io fake;
-    struct apple_pmgr_gpu_power power = {0};
-    struct apple_pmgr_gpu_io io;
-    uint32_t inherited_afr;
-    uint32_t inherited_gfx;
-
-    fake_gpu_init(&fake);
-    inherited_afr = fake.regs[APPLE_PMGR_GPU_AFR];
-    inherited_gfx = fake.regs[APPLE_PMGR_GPU_GFX];
-    /* AFR activate, GFX activate, RESET quiesce, then reset assertion. */
-    fake.fail_write_number = 4;
-    io = fake_gpu_ops(&fake);
-    check(apple_pmgr_gpu_power_up(&io, &power) ==
-              APPLE_PMGR_TRANSITION_IO,
-          "GFX reset assertion failure is reported");
-    check(!power.active && !power.reset_completed &&
-              !power.recovery_required,
-          "reversible reset failure releases ownership");
-    check(fake.regs[APPLE_PMGR_GPU_AFR] == inherited_afr &&
-              fake.regs[APPLE_PMGR_GPU_GFX] == inherited_gfx,
-          "partial GFX reset restores both inherited domains");
-}
-
-static void test_gpu_reset_journals_already_active_gfx(void)
-{
-    struct fake_gpu_io fake;
-    struct apple_pmgr_gpu_power power = {0};
-    struct apple_pmgr_gpu_io io;
-    uint32_t inherited_afr;
-    uint32_t inherited_gfx;
-
-    fake_gpu_init(&fake);
-    fake.regs[APPLE_PMGR_GPU_AFR] |=
-        (APPLE_PMGR_PS_ACTIVE << APPLE_PMGR_PS_ACTUAL_SHIFT) |
-        APPLE_PMGR_PS_ACTIVE;
-    fake.regs[APPLE_PMGR_GPU_GFX] =
-        (APPLE_PMGR_PS_ACTIVE << APPLE_PMGR_PS_ACTUAL_SHIFT) |
-        APPLE_PMGR_PS_ACTIVE;
-    inherited_afr = fake.regs[APPLE_PMGR_GPU_AFR];
-    inherited_gfx = fake.regs[APPLE_PMGR_GPU_GFX];
-    /* Both ACTIVE transitions are no-ops. Fail only after reset quiesced GFX. */
-    fake.fail_write_number = 2;
-    io = fake_gpu_ops(&fake);
-    check(apple_pmgr_gpu_power_up(&io, &power) ==
-              APPLE_PMGR_TRANSITION_IO,
-          "already-active GFX reset assertion failure is reported");
-    check(!power.active && !power.reset_completed &&
-              !power.recovery_required,
-          "already-active reset failure releases ownership");
-    check(fake.regs[APPLE_PMGR_GPU_AFR] == inherited_afr &&
-              fake.regs[APPLE_PMGR_GPU_GFX] == inherited_gfx,
-          "reset journals and restores an inherited active GFX snapshot");
 }
 
 static void test_gpu_power_acquisition_abort(void)
@@ -904,8 +841,6 @@ int main(void)
     test_transition_polling();
     test_transition_timeout();
     test_gpu_power_sequence();
-    test_gpu_reset_failure_rollback();
-    test_gpu_reset_journals_already_active_gfx();
     test_gpu_power_acquisition_abort();
     test_gpu_power_preflight();
     test_gpu_power_up_rollback();

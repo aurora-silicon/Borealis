@@ -53,8 +53,6 @@
 /* linux-asahi pmgr-pwrstate.c atomic poll interval/timeout, in usec. */
 #define APPLE_PMGR_LINUX_POLL_INTERVAL_US 1u
 #define APPLE_PMGR_LINUX_POLL_TIMEOUT_US 100u
-/* m1n1 src/pmgr.c pmgr_reset_device()'s hardware-proven reset hold. */
-#define APPLE_PMGR_RESET_HOLD_US 10u
 
 /* Extract the target/actual 4-bit power-state fields from a PS-reg snapshot. */
 uint8_t apple_pmgr_ps_target(uint32_t reg);
@@ -174,7 +172,6 @@ struct apple_pmgr_gpu_power {
     bool active;
     bool committed;
     bool recovery_required;
-    bool reset_completed;
     bool auto_enabled;
     bool afr_written;
     bool gfx_written;
@@ -224,8 +221,8 @@ enum apple_pmgr_gpu_up_step {
     /* A restore failed on an abort path; ownership is RECOVERY_REQUIRED. */
     APPLE_PMGR_GPU_UP_STEP_ROLLBACK = 14,
     APPLE_PMGR_GPU_UP_STEP_COMPLETE = 15,
-    /* Added after COMPLETE was already published: the dedicated GFX-domain
-     * reset which clears retained ASC/mailbox state before CPU release. */
+    /* Retired after hardware proved a GFX reset invalidates the GPU firmware
+     * handoff. Published value 16 remains reserved and must not be reused. */
     APPLE_PMGR_GPU_UP_STEP_GFX_RESET = 16,
 };
 
@@ -256,10 +253,10 @@ struct apple_pmgr_gpu_trace {
 /*
  * Execute the DT-pinned dependency sequence through caller-owned accessors.
  * Power-up validates GPX without writing it, transactionally programs AFR's
- * downstream-DT PS_MIN=4 policy, forces AFR and GFX ACTIVE with auto-PM
- * disabled, then synchronously resets GFX to clear retained ASC state.
- * The caller enables child-before-parent auto-PM only after RTKit proves the
- * ASC is executing, then commits ownership.
+ * downstream-DT PS_MIN=4 policy, then forces AFR and GFX ACTIVE with auto-PM
+ * disabled. The caller starts the firmware without resetting its iBoot/Mu
+ * handoff state, enables child-before-parent auto-PM only after RTKit proves
+ * the ASC is executing, then commits ownership.
  * Power-down sends Linux's exact target-zero request to GFX then AFR; AFR's
  * inherited PS_MIN=4 remains programmed and supplies the hardware clamp.
  * GPX is never written. A partial failure restores the full inherited

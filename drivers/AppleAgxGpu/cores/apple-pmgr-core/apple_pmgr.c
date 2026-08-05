@@ -325,58 +325,6 @@ static void apple_pmgr_gpu_power_capture(
     power->inherited_gfx = changes[1].original_snapshot;
 }
 
-static int apple_pmgr_gpu_reset_gfx(
-    const struct apple_pmgr_gpu_io *io,
-    struct apple_pmgr_domain_change *change,
-    struct apple_pmgr_gpu_trace *trace)
-{
-    uint32_t snapshot;
-    uint32_t value;
-
-    if (io->read(io->opaque, APPLE_PMGR_GPU_GFX, &snapshot) != 0) {
-        apple_pmgr_trace_step(trace, APPLE_PMGR_GPU_UP_STEP_GFX_RESET, 0);
-        return APPLE_PMGR_TRANSITION_IO;
-    }
-    apple_pmgr_trace_step(trace, APPLE_PMGR_GPU_UP_STEP_GFX_RESET, snapshot);
-    if (!apple_pmgr_mode_reached(snapshot, APPLE_PMGR_PS_ACTIVE) ||
-        apple_pmgr_ps_target(snapshot) != APPLE_PMGR_PS_ACTIVE)
-        return APPLE_PMGR_TRANSITION_BLOCKED;
-
-    /* Exact m1n1/Linux PMGR reset shape: quiesce, assert synchronous reset,
-     * hold it, then release reset before re-enabling the device. */
-    value = (snapshot & ~(APPLE_PMGR_WAS_CLKGATED |
-                          APPLE_PMGR_WAS_PWRGATED)) |
-            APPLE_PMGR_DEV_DISABLE;
-    if (io->write(io->opaque, APPLE_PMGR_GPU_GFX, value) != 0)
-        return APPLE_PMGR_TRANSITION_IO;
-    /* Reset is itself a GFX mutation even when the preceding ACTIVE
-     * transition was already satisfied. Keep the inherited snapshot owned
-     * by the caller so every later failure or uncommitted abort restores it. */
-    change->written = true;
-    value = (value & ~(APPLE_PMGR_WAS_CLKGATED |
-                       APPLE_PMGR_WAS_PWRGATED)) |
-            APPLE_PMGR_RESET;
-    if (io->write(io->opaque, APPLE_PMGR_GPU_GFX, value) != 0)
-        return APPLE_PMGR_TRANSITION_IO;
-    io->stall_us(io->opaque, APPLE_PMGR_RESET_HOLD_US);
-    value &= ~(APPLE_PMGR_WAS_CLKGATED | APPLE_PMGR_WAS_PWRGATED |
-               APPLE_PMGR_RESET);
-    if (io->write(io->opaque, APPLE_PMGR_GPU_GFX, value) != 0)
-        return APPLE_PMGR_TRANSITION_IO;
-    value &= ~(APPLE_PMGR_WAS_CLKGATED | APPLE_PMGR_WAS_PWRGATED |
-               APPLE_PMGR_DEV_DISABLE);
-    if (io->write(io->opaque, APPLE_PMGR_GPU_GFX, value) != 0)
-        return APPLE_PMGR_TRANSITION_IO;
-    if (io->read(io->opaque, APPLE_PMGR_GPU_GFX, &snapshot) != 0)
-        return APPLE_PMGR_TRANSITION_IO;
-    apple_pmgr_trace_step(trace, APPLE_PMGR_GPU_UP_STEP_GFX_RESET, snapshot);
-    if ((snapshot & (APPLE_PMGR_RESET | APPLE_PMGR_DEV_DISABLE)) != 0u ||
-        !apple_pmgr_mode_reached(snapshot, APPLE_PMGR_PS_ACTIVE) ||
-        apple_pmgr_ps_target(snapshot) != APPLE_PMGR_PS_ACTIVE)
-        return APPLE_PMGR_TRANSITION_BLOCKED;
-    return APPLE_PMGR_TRANSITION_OK;
-}
-
 int apple_pmgr_gpu_power_up(const struct apple_pmgr_gpu_io *io,
                             struct apple_pmgr_gpu_power *power)
 {
@@ -556,21 +504,7 @@ int apple_pmgr_gpu_power_up_traced(const struct apple_pmgr_gpu_io *io,
         return apple_pmgr_trace_rc(trace, rc);
     }
 
-    rc = apple_pmgr_gpu_reset_gfx(io, &changes[1], trace);
-    if (rc != APPLE_PMGR_TRANSITION_OK) {
-        if (apple_pmgr_gpu_rollback(io, changes, 2) !=
-            APPLE_PMGR_TRANSITION_OK) {
-            apple_pmgr_gpu_power_capture(power, changes);
-            power->recovery_required = true;
-            apple_pmgr_trace_step(trace, APPLE_PMGR_GPU_UP_STEP_ROLLBACK, 0);
-            return apple_pmgr_trace_rc(
-                trace, APPLE_PMGR_TRANSITION_RECOVERY_REQUIRED);
-        }
-        return apple_pmgr_trace_rc(trace, rc);
-    }
-
     apple_pmgr_gpu_power_capture(power, changes);
-    power->reset_completed = true;
     apple_pmgr_trace_step(trace, APPLE_PMGR_GPU_UP_STEP_COMPLETE, 0);
     return apple_pmgr_trace_rc(trace, APPLE_PMGR_TRANSITION_OK);
 }
@@ -617,7 +551,7 @@ int apple_pmgr_gpu_enable_auto(const struct apple_pmgr_gpu_io *io,
 
     if (!apple_pmgr_gpu_io_valid(io) || power == NULL || !power->active ||
         power->committed || power->recovery_required ||
-        !power->reset_completed || power->auto_enabled)
+        power->auto_enabled)
         return APPLE_PMGR_TRANSITION_INVALID;
 
     /* Child before parent: once GFX can keep itself awake, AFR may also
@@ -642,8 +576,7 @@ int apple_pmgr_gpu_enable_auto(const struct apple_pmgr_gpu_io *io,
 int apple_pmgr_gpu_power_commit(struct apple_pmgr_gpu_power *power)
 {
     if (power == NULL || !power->active || power->committed ||
-        power->recovery_required || !power->reset_completed ||
-        !power->auto_enabled)
+        power->recovery_required || !power->auto_enabled)
         return APPLE_PMGR_TRANSITION_INVALID;
     power->committed = true;
     return APPLE_PMGR_TRANSITION_OK;
