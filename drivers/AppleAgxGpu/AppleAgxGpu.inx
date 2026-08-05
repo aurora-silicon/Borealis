@@ -118,7 +118,10 @@ Provider=%ProviderString%
 ; send IOP INIT into the inherited A2I FIFO; wait for firmware HELLO first.
 ; 0.8.20.0: keep the crash guard armed across KMDF's failed-D0 unwind and
 ; preserve the first hardware failure separately from later PnP refusals.
-DriverVer=08/05/2026,0.8.20.0
+; 0.8.21.0: match current Asahi's post-KickFW ownership boundary: return from
+; firmware boot without polling DeviceControl, observe its exact ring token
+; asynchronously, and sequence first publication through the bounded retry.
+DriverVer=08/05/2026,0.8.21.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
