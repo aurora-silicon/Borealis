@@ -1370,7 +1370,6 @@ static VOID NtasiResetForwardingState(VOID)
 
 /* One atomic word publishes the exact raw token and its ownership state. */
 static volatile LONGLONG gNtasiIpiTransportControl[NTASI_AIC_MAX_CPUS];
-static volatile LONG gNtasiIpiPublishLock[NTASI_AIC_MAX_CPUS];
 
 static ULONGLONG NtasiIpiTransportControlValue(ULONG RawEvent, ULONG State)
 {
@@ -1393,32 +1392,10 @@ static ULONG NtasiIpiTransportControlRaw(ULONGLONG Control)
     return (ULONG)(Control >> 32);
 }
 
-static BOOLEAN NtasiTryAcquireIpiPublishLock(ULONG TargetCpu)
-{
-    ULONG Attempt;
-
-    for (Attempt = 0; Attempt < NTASI_AIC_FORWARD_LOCK_ATTEMPTS; ++Attempt) {
-        if (InterlockedCompareExchange(&gNtasiIpiPublishLock[TargetCpu],
-                                       1, 0) == 0) {
-            return TRUE;
-        }
-        _ReadWriteBarrier();
-    }
-    return FALSE;
-}
-
-static VOID NtasiReleaseIpiPublishLock(ULONG TargetCpu)
-{
-    KeMemoryBarrier();
-    InterlockedExchange(&gNtasiIpiPublishLock[TargetCpu], 0);
-}
-
 static VOID NtasiResetIpiTransportState(VOID)
 {
     RtlZeroMemory((PVOID)gNtasiIpiTransportControl,
                   sizeof(gNtasiIpiTransportControl));
-    RtlZeroMemory((PVOID)gNtasiIpiPublishLock,
-                  sizeof(gNtasiIpiPublishLock));
 }
 
 static BOOLEAN NtasiBeginFastIpiTransport(ULONG Cpu, ULONG RawEvent)
@@ -4576,20 +4553,17 @@ static VOID AppleAicSetPriority(PVOID InternalData, ULONG Priority)
 }
 
 static NTSTATUS
-NtasiRingFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu)
+NtasiPrepareFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu,
+                    struct ntasi_aic2_ipi_request *Request)
 {
-    struct ntasi_aic2_ipi_request Request;
     ULONG Self;
 
+    RtlZeroMemory(Request, sizeof(*Request));
     if (TargetCpu >= Context->ProcessorCount ||
         !NtasiProcessorIsPresent(Context, TargetCpu)) {
         return STATUS_INVALID_PARAMETER;
     }
     if (NTASI_ENABLE_QEMU_IPI_DOORBELL) {
-        WRITE_REGISTER_ULONG(
-            (volatile ULONG *)(Context->Registers +
-                               NTASI_QEMU_IPI_DOORBELL),
-            TargetCpu);
         return STATUS_SUCCESS;
     }
     Self = NtasiCurrentProcessor(Context);
@@ -4599,15 +4573,44 @@ NtasiRingFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu)
 
     if (ntasi_aic2_build_fast_ipi(Context->Mpidrs[Self],
                                   Context->Mpidrs[TargetCpu], TRUE,
-                                  &Request) != 0) {
+                                  Request) != 0) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (Request.reg == NTASI_AIC2_IPI_LOCAL) {
-        _WriteStatusReg(ARM64_SYSREG(3, 5, 15, 0, 0), Request.value);
+    return STATUS_SUCCESS;
+}
+
+static VOID
+NtasiIssuePreparedFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu,
+                          const struct ntasi_aic2_ipi_request *Request)
+{
+    if (NTASI_ENABLE_QEMU_IPI_DOORBELL) {
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Context->Registers +
+                               NTASI_QEMU_IPI_DOORBELL),
+            TargetCpu);
+        return;
+    }
+    if (Request->reg == NTASI_AIC2_IPI_LOCAL) {
+        _WriteStatusReg(ARM64_SYSREG(3, 5, 15, 0, 0), Request->value);
     } else {
-        _WriteStatusReg(ARM64_SYSREG(3, 5, 15, 0, 1), Request.value);
+        _WriteStatusReg(ARM64_SYSREG(3, 5, 15, 0, 1), Request->value);
     }
     _InstructionSynchronizationBarrier();
+}
+
+static NTSTATUS
+NtasiRingFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu)
+{
+    struct ntasi_aic2_ipi_request Request;
+    NTSTATUS Status;
+
+    /* Retry and forwarding callers already own published work. They still
+     * validate and fully construct the request before issuing the wake. */
+    Status = NtasiPrepareFastIpi(Context, TargetCpu, &Request);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    NtasiIssuePreparedFastIpi(Context, TargetCpu, &Request);
     return STATUS_SUCCESS;
 }
 
@@ -4615,40 +4618,33 @@ static NTSTATUS
 NtasiQueueFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu,
                   ULONG IpiClass)
 {
+    struct ntasi_aic2_ipi_request Request;
     LONG Bit;
-    LONG Previous;
     NTSTATUS Status;
 
     if (TargetCpu >= NTASI_AIC_MAX_CPUS ||
         IpiClass >= NTASI_AIC_IPI_LINE_COUNT) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!NtasiTryAcquireIpiPublishLock(TargetCpu)) {
-        return STATUS_DEVICE_BUSY;
+    Status = NtasiPrepareFastIpi(Context, TargetCpu, &Request);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
     }
     Bit = (LONG)(UINT32_C(1) << IpiClass);
-    Previous = InterlockedOr(&Context->PendingIpiMask[TargetCpu], Bit);
+    InterlockedOr(&Context->PendingIpiMask[TargetCpu], Bit);
     /*
-     * Fast IPIs are wake edges, not level-triggered interrupt lines. Publish
-     * the class atomically and ring only when this call introduced it. A
-     * duplicate class already has an outstanding wake/transaction and another
-     * edge only amplifies the synthetic EVENT path. The per-target publication
-     * lock makes a failed ring unable to clear a bit published concurrently by
-     * another sender; the accept path may still consume it, in which case the
-     * failure rollback below observes an already-clear mask and does nothing.
+     * Fast IPIs are wake edges, not level-triggered interrupt lines. Always
+     * ring after publishing, even when this class was already pending. The
+     * existing bit may belong to a wake that is already accepted or in flight;
+     * suppressing the new edge can strand KeIpiGenericCall indefinitely. The
+     * class bitmap may coalesce work, but it must never coalesce the wake.
+     *
+     * Prepare all fallible state before publication. Once the bit is visible,
+     * issuing the precomputed system-register request cannot fail and there is
+     * no rollback that can erase a concurrent sender's publication.
      */
-    if ((Previous & Bit) != 0) {
-        NtasiReleaseIpiPublishLock(TargetCpu);
-        return STATUS_SUCCESS;
-    }
-    Status = NtasiRingFastIpi(Context, TargetCpu);
-    if (!NT_SUCCESS(Status) &&
-        (InterlockedCompareExchange(&Context->PendingIpiMask[TargetCpu],
-                                    0, 0) & Bit) != 0) {
-        InterlockedAnd(&Context->PendingIpiMask[TargetCpu], ~Bit);
-    }
-    NtasiReleaseIpiPublishLock(TargetCpu);
-    return Status;
+    NtasiIssuePreparedFastIpi(Context, TargetCpu, &Request);
+    return STATUS_SUCCESS;
 }
 
 static BOOLEAN
@@ -4686,9 +4682,9 @@ static NTSTATUS
 NtasiQueueLocalRequest(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu,
                        ULONG FlatIrq)
 {
+    struct ntasi_aic2_ipi_request Request;
     ULONG Index;
     LONG Bit;
-    LONG Previous;
     NTSTATUS Status;
 
     if (TargetCpu >= NTASI_AIC_MAX_CPUS ||
@@ -4699,24 +4695,16 @@ NtasiQueueLocalRequest(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu,
     if (Index >= 31) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!NtasiTryAcquireIpiPublishLock(TargetCpu)) {
-        return STATUS_DEVICE_BUSY;
+    Status = NtasiPrepareFastIpi(Context, TargetCpu, &Request);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
     }
     Bit = (LONG)(UINT32_C(1) << Index);
-    Previous = InterlockedOr(&Context->PendingLocalRequestMask[TargetCpu],
-                             Bit);
-    if ((Previous & Bit) != 0) {
-        NtasiReleaseIpiPublishLock(TargetCpu);
-        return STATUS_SUCCESS;
-    }
-    Status = NtasiRingFastIpi(Context, TargetCpu);
-    if (!NT_SUCCESS(Status) &&
-        (InterlockedCompareExchange(
-             &Context->PendingLocalRequestMask[TargetCpu], 0, 0) & Bit) != 0) {
-        InterlockedAnd(&Context->PendingLocalRequestMask[TargetCpu], ~Bit);
-    }
-    NtasiReleaseIpiPublishLock(TargetCpu);
-    return Status;
+    InterlockedOr(&Context->PendingLocalRequestMask[TargetCpu], Bit);
+    /* Processor-local requests use the same level-state/edge-wake contract as
+     * Fast IPIs: publish atomically and ring for every request. */
+    NtasiIssuePreparedFastIpi(Context, TargetCpu, &Request);
+    return STATUS_SUCCESS;
 }
 
 static BOOLEAN
@@ -5078,10 +5066,10 @@ static NTSTATUS NtasiInstallAicController(PNTASI_AIC_CONTEXT Context)
      * flat path is the hardware-validated one; this is a single-variable
      * experiment and nothing else changes.
      *
-     * NOT YET VALIDATED ON HARDWARE.  It is off by default: AICv2 has no
-     * per-IRQ affinity at all, so the HAL's Fast-IPI forwarding -- not any
-     * Windows-side targeting model -- remains the mechanism that actually
-     * guarantees a line reaches a processor with an ISR for its vector.
+     * The working J414s baseline was built with flat targeting enabled and
+     * booted the 4+3+3 topology with functional input and networking. Keep
+     * that mode for hardware builds; AIC2 still uses Fast-IPI forwarding when
+     * the accepting CPU lies outside a line's software affinity set.
      */
 #if NTASI_AIC_FLAT_INTERRUPT_TARGETING
     Initialization.MaxClusterSize = 0;

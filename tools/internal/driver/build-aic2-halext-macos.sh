@@ -14,6 +14,7 @@ clang_compiler=${CLANG_COMPILER:-/usr/bin/clang}
 linker=${LINKER:-/opt/homebrew/bin/lld-link}
 shim=$project_dir/build/qemu-aic2/wdk-clang-include
 enable_breakpoint_tracing=${NTASI_ENABLE_BREAKPOINT_TRACING:-0}
+enable_aic_diagnostics=${NTASI_AIC_DIAGNOSTICS:-0}
 # Default to the real-hardware flavour.  Defaulting this to 1 silently built a
 # HAL whose HalRequestIpi stores to AIC2 MMIO +0x104 (the QEMU model's doorbell)
 # instead of writing the Apple Fast-IPI system registers.  On T6020 that offset
@@ -25,12 +26,10 @@ enable_qemu_mmio_tracing=${NTASI_ENABLE_QEMU_MMIO_TRACING:-0}
 # output on can never again disable real cross-processor interrupts.  Defaults
 # to the tracing flag purely so existing QEMU invocations keep working.
 enable_qemu_ipi_doorbell=${NTASI_ENABLE_QEMU_IPI_DOORBELL:-$enable_qemu_mmio_tracing}
-# Report MaxClusterSize=0 instead of 1, which should stop Windows entering its
-# clustered interrupt-targeting model (see the byte-anchored comment at
-# NtasiInstallAicController).  Hardware-pending, so it defaults off and gets
-# its own switch: it changes the interrupt *targeting model* Windows uses and
-# must never ride along with a tracing or machine-flavour flag.
-enable_flat_interrupt_targeting=${NTASI_AIC_FLAT_INTERRUPT_TARGETING:-0}
+# J414s' validated baseline reports MaxClusterSize=0. Windows' clustered model
+# cannot represent the full 4+3+3 processor set in one target, whereas the HAL
+# resolves flat/physical targets through the measured compact-MPIDR table.
+enable_flat_interrupt_targeting=${NTASI_AIC_FLAT_INTERRUPT_TARGETING:-1}
 
 case $enable_flat_interrupt_targeting in
     0|1) ;;
@@ -40,6 +39,10 @@ esac
 case $enable_breakpoint_tracing in
     0|1) ;;
     *) print -u2 'NTASI_ENABLE_BREAKPOINT_TRACING must be 0 or 1'; exit 2 ;;
+esac
+case $enable_aic_diagnostics in
+    0|1) ;;
+    *) print -u2 'NTASI_AIC_DIAGNOSTICS must be 0 or 1'; exit 2 ;;
 esac
 case $enable_qemu_mmio_tracing in
     0|1) ;;
@@ -69,6 +72,7 @@ flags=(
     -fms-compatibility -fms-extensions
     -D_ARM64_ -D_WIN64
     -DNTASI_ENABLE_BREAKPOINT_TRACING=$enable_breakpoint_tracing
+    -DNTASI_AIC_DIAGNOSTICS=$enable_aic_diagnostics
     -DNTASI_ENABLE_QEMU_MMIO_TRACING=$enable_qemu_mmio_tracing
     -DNTASI_ENABLE_QEMU_IPI_DOORBELL=$enable_qemu_ipi_doorbell
     -DNTASI_AIC_FLAT_INTERRUPT_TARGETING=$enable_flat_interrupt_targeting
