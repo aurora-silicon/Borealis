@@ -589,10 +589,24 @@ static NTSTATUS
 AgxkmdFirmwareBootFail(PAGXKMD_DEVICE_CONTEXT Dev, NTSTATUS Status,
                         PCSTR Stage)
 {
+    struct ntasi_agx_initdata_g14x_v13_5_channel_layout layout;
     NTSTATUS shutdownStatus;
     NTSTATUS uatStatus;
     NTSTATUS initdataStatus;
     NTSTATUS heapStatus;
+    int layoutRc;
+
+    /* Snapshot every live post-ASC failure, not just the DeviceControl wait.
+     * Cap-13 hardware proved that merely creating the WDF mailbox object can
+     * move an otherwise-identical cold boot from KickFW back to the RTKit
+     * handshake. Capture the runtime/ASC/UAT boundary before shutdown erases
+     * the only evidence that distinguishes WAIT_HELLO, EPMAP, power, crash,
+     * mailbox, and mapping failures. The helper is read-only and tolerates a
+     * graph that was only partially instantiated. */
+    layoutRc = ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout);
+    if (layoutRc == NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        AgxkmdCaptureFirmwareDiagnostics(
+            Dev, &layout, NTASI_RTKIT_RUNTIME_NO_MESSAGE, 0u);
 
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                "AppleAgxGpu: firmware boot failed at %s: 0x%08lx\n",

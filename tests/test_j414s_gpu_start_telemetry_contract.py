@@ -146,6 +146,15 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         capture = body.rindex("AgxkmdCaptureFirmwareDiagnostics(", 0, timeout)
         self.assertLess(capture, timeout)
 
+    def test_all_firmware_failures_snapshot_before_peer_shutdown(self):
+        body = function_body(self.firmware, "AgxkmdFirmwareBootFail")
+        capture = body.index("AgxkmdCaptureFirmwareDiagnostics(")
+        shutdown = body.index("AgxkmdRtkitPlatformShutdown(Dev, FALSE)")
+        self.assertLess(capture, shutdown)
+        self.assertIn(
+            "ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout)",
+            body)
+
     def test_stage_enum_is_documented_as_append_only(self):
         self.assertIn("APPENDED, NEVER INSERTED", self.header)
         self.assertIn("APPLE_AGX_GPU_STAGE_D0_ENTRY_SUCCEEDED = 15",
