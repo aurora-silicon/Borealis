@@ -116,7 +116,9 @@ Provider=%ProviderString%
 ; destructive GFX reset while retaining forced-active release and one INIT.
 ; 0.8.19.0: match Asahi's GPU ownership boundary after releasing ASC: do not
 ; send IOP INIT into the inherited A2I FIFO; wait for firmware HELLO first.
-DriverVer=08/05/2026,0.8.19.0
+; 0.8.20.0: keep the crash guard armed across KMDF's failed-D0 unwind and
+; preserve the first hardware failure separately from later PnP refusals.
+DriverVer=08/05/2026,0.8.20.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
