@@ -1,0 +1,19 @@
+; SPDX-License-Identifier: MIT
+;
+; Exports of the Aurora D3D11 user-mode display driver.
+;
+; The system d3d11.dll resolves exactly these names by GetProcAddress after
+; LoadLibrary'ing the DLL named by the adapter's UserModeDriverName /
+; UserModeDriverNameWow registry value.  Nothing else is public.
+;
+; No @N decoration: the target is ARM64 only, where there is no stdcall name
+; mangling.  (Mesa's src/gallium/targets/d3d10umd/d3d10.def.in carries `@4`
+; suffixes because it also targets 32-bit x86.)
+;
+; OpenAdapter10_2 is the entry point the D3D11 runtime uses.  OpenAdapter10 is
+; exported for the D3D10 runtime and for the WHCK software-rasterizer harness,
+; which loads a UMD directly.
+LIBRARY AuroraD3D11
+EXPORTS
+    OpenAdapter10
+    OpenAdapter10_2

@@ -1,0 +1,184 @@
+#!/bin/zsh
+# SPDX-License-Identifier: MIT
+#
+# Cross-build the Aurora D3D11 user-mode display driver for Windows on ARM64
+# from macOS.
+#
+# Toolchain choice: llvm-mingw, matching every other *user-mode* Windows
+# artifact in this project (Honeykrisp ICD, DXVK, vkd3d-proton).  The kernel
+# drivers use clang-cl/aarch64-pc-windows-msvc instead, but a UMD is an
+# ordinary user-mode DLL and llvm-mingw gives it the same CRT and the same
+# proven cross-file shape as gpu/dxvk-port and gpu/vkd3d-port.
+#
+# MEASURED 2026-08-05: llvm-mingw 20260616 (clang 22.1.8) compiles
+# d3d10umddi.h with D3D11DDI_MINOR_HEADER_VERSION 3 against the pinned WDK
+# 26100.6584 + SDK 26100.6584 headers, once those headers are staged onto the
+# include path.  mingw-w64 does NOT ship any of d3d10umddi.h, d3dkmthk.h,
+# d3dkmdt.h, d3dukmdt.h, d3dkmddi.h, dxgiddi.h or dxmini.h, so the staging step
+# below is mandatory and is not an optimisation.
+#
+# Mesa's src/gallium/targets/d3d10umd/README.md documents the same header list
+# for the same SDK/DDK version (10.0.26100.0) -- this staging is the upstream
+# recipe, not an Aurora invention.
+#
+# Two SDK headers are deliberately NOT staged even though d3d10umddi.h pulls
+# them in: winapifamily.h and d3d9types.h.  mingw ships its own, and shadowing
+# them breaks windows.h (the SDK's winapifamily.h includes winpackagefamily.h,
+# which mingw does not have).
+
+set -euo pipefail
+
+port=${0:A:h}
+project_dir=${port:h}
+asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:-$HOME/Developer/Asahi/windows-on-apple-silicon}}
+build_root=${BUILD_ROOT:-$project_dir/build}
+toolchains=${TOOLCHAINS:-$HOME/Toolchains}
+
+wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
+sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
+wdk_include=$wdk/Include/10.0.26100.0
+sdk_include=$sdk/Include/10.0.26100.0
+
+triple=aarch64-w64-mingw32
+cc=${CC:-$toolchains/llvm-mingw/bin/$triple-clang}
+strip=${LLVM_STRIP:-$toolchains/llvm-mingw/bin/llvm-strip}
+readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
+
+out=$build_root/aurora-umd
+gen=$port/ddi/aurora_devicefuncs_gen.inc
+
+for required in "$cc" "$strip" "$readobj" \
+    "$wdk_include/um/d3d10umddi.h" \
+    "$sdk_include/shared/d3dkmthk.h" \
+    "$sdk_include/um/dxgiddi.h"; do
+    [[ -e $required ]] || { print -u2 "missing dependency: $required"; exit 2; }
+done
+
+# ---------------------------------------------------------------------------
+# 1. The generated device-function table must match the pinned header exactly.
+#    Checked before compiling so a WDK bump is a clear error here rather than a
+#    confusing type error 150 lines into a generated file.
+# ---------------------------------------------------------------------------
+python3 "$port/tools/gen-devicefuncs.py" \
+    --header "$wdk_include/um/d3d10umddi.h" \
+    --output "$gen" --check || {
+        print -u2 "aurora_devicefuncs_gen.inc is stale for WDK 26100.6584"
+        print -u2 "regenerate: umd/tools/gen-devicefuncs.py --header \\"
+        print -u2 "    $wdk_include/um/d3d10umddi.h --output $gen"
+        exit 3
+    }
+
+# ---------------------------------------------------------------------------
+# 2. Stage the DDI headers mingw does not ship.
+# ---------------------------------------------------------------------------
+rm -rf -- "$out"
+mkdir -p "$out/winddk" "$out/obj"
+
+for header in d3d10umddi.h d3dumddi.h \
+    d3d10TokenizedProgramFormat.hpp \
+    d3d11TokenizedProgramFormat.hpp \
+    d3d12TokenizedProgramFormat.hpp; do
+    cp "$wdk_include/um/$header" "$out/winddk/"
+done
+cp "$wdk_include/shared/d3dkmddi.h" "$out/winddk/"
+for header in d3dkmthk.h d3dkmdt.h d3dukmdt.h; do
+    cp "$sdk_include/shared/$header" "$out/winddk/"
+done
+for header in dxgiddi.h dxmini.h; do
+    cp "$sdk_include/um/$header" "$out/winddk/"
+done
+
+# ---------------------------------------------------------------------------
+# 3. Compile.
+# ---------------------------------------------------------------------------
+cflags=(
+    -std=c11
+    -O2
+    -fno-strict-aliasing
+    -Wall -Wextra -Werror
+    # The WDK headers are MSVC-oriented; these diagnostics fire on the headers
+    # themselves, not on Aurora code, and cannot be fixed here.  Mesa's
+    # src/gallium/frontends/d3d10umd/meson.build:5-7 suppresses the same
+    # -Wunknown-pragmas for the same reason.
+    -Wno-unknown-pragmas
+    -Wno-ignored-attributes
+    -Wno-microsoft-enum-forward-reference
+    # NOTE: WIN32_LEAN_AND_MEAN must NOT be defined.  MEASURED: with it, 20
+    # `unknown type name 'NTSTATUS'` errors come out of d3dkmddi.h:1297 and
+    # onwards, because mingw only reaches its NTSTATUS typedef through the
+    # full windows.h chain.  Mesa papers over this in
+    # include/winddk/winddk_compat.h:150-151 with `#define NTSTATUS LONG`;
+    # pulling in the real declaration is preferable to redefining an OS type.
+    -D_WIN32_WINNT=0x0A00
+    -DNTDDI_VERSION=0x0A000010
+    -I"$out/winddk"
+    -I"$port/core"
+    -I"$port/ddi"
+)
+
+sources=(
+    "$port/core/aurora_umd_ddi.c"
+    "$port/core/aurora_umd_format.c"
+    "$port/core/aurora_umd_objsize.c"
+    "$port/ddi/aurora_trap.c"
+    "$port/ddi/aurora_adapter.c"
+    "$port/ddi/aurora_device.c"
+    "$port/ddi/aurora_devicefuncs.c"
+    "$port/ddi/aurora_dxgi.c"
+)
+
+objects=()
+for source in "$sources[@]"; do
+    object=$out/obj/${source:t:r}.o
+    "$cc" "$cflags[@]" -c "$source" -o "$object"
+    objects+=("$object")
+done
+
+# The .def file is the export contract; --kill-at keeps the ARM64 names
+# undecorated, matching what d3d11.dll resolves by GetProcAddress.
+"$cc" -shared -o "$out/AuroraD3D11.dll" "$objects[@]" \
+    "$port/ddi/AuroraD3D11.def" \
+    -Wl,--kill-at \
+    -lkernel32
+
+cp "$out/AuroraD3D11.dll" "$out/AuroraD3D11.unstripped.dll"
+"$strip" --strip-all "$out/AuroraD3D11.dll"
+
+# ---------------------------------------------------------------------------
+# 4. Audit the produced PE.  A UMD that is the wrong architecture, or that is
+#    missing an entry point, fails at LoadLibrary time inside every D3D
+#    application on the machine -- so these are checked here, not on the guest.
+# ---------------------------------------------------------------------------
+headers=$("$readobj" --file-headers "$out/AuroraD3D11.dll")
+[[ $headers == *"IMAGE_FILE_MACHINE_ARM64"* ]] || {
+    print -u2 "AuroraD3D11.dll is not ARM64"
+    exit 3
+}
+[[ $headers == *"IMAGE_FILE_DLL"* ]] || {
+    print -u2 "AuroraD3D11.dll is not a DLL"
+    exit 3
+}
+
+exports=$("$readobj" --coff-exports "$out/AuroraD3D11.dll")
+for symbol in OpenAdapter10 OpenAdapter10_2; do
+    print -r -- "$exports" | grep -q "Name: $symbol\$" || {
+        print -u2 "AuroraD3D11.dll does not export $symbol"
+        exit 3
+    }
+done
+
+(cd "$out" && shasum -a 256 AuroraD3D11.dll AuroraD3D11.unstripped.dll \
+    > SHA256SUMS.txt)
+
+{
+    print "Aurora D3D11 user-mode display driver"
+    print "Architecture: ARM64 (aarch64-w64-mingw32)"
+    print "WDK:          26100.6584 (Include/10.0.26100.0)"
+    print "SDK:          26100.6584 (Include/10.0.26100.0)"
+    print "DDI headers:  D3D10DDI_MINOR_HEADER_VERSION 2, D3D11DDI_MINOR_HEADER_VERSION 3"
+    print "Proof level:  compiles, links, exports audited; NEVER loaded by a D3D runtime"
+    print "Blocked on:   WDDM render miniport (see umd/README.md)"
+} > "$out/BUILD-MANIFEST.txt"
+
+print "Aurora UMD built at $out"
+cat "$out/BUILD-MANIFEST.txt"
