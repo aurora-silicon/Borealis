@@ -4298,10 +4298,15 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
         return InterruptBeginSpurious;
     }
     /*
-     * AIC2/AIC3 have no OS-programmable per-IRQ target register, so hardware
-     * may hand a peripheral IRQ to any online core.  Windows installs the
-     * vector's ISR only on the processors in the interrupt's connection
+     * AIC2/AIC3 have no proven OS-programmable per-IRQ target register, so
+     * hardware may hand a peripheral IRQ to any online core.  Windows installs
+     * the vector's ISR only on the processors in the interrupt's connection
      * affinity and reports that set to us as SetLineState's ProcessorTarget.
+     * Exact 26200 PE disassembly (with the public PDB used only to name entry
+     * points) shows KeConnectInterrupt installing the caller-selected per-CPU
+     * KINTERRUPT objects before HalpInterruptSetLineState calls this
+     * controller.  Neither this callback nor MaxClusterSize can broaden that
+     * already-created ISR set.
      * Dispatching here when this CPU is outside that set makes KiPlayInterrupt
      * find a NULL per-CPU ISR slot and bugcheck TRAP_CAUSE_UNKNOWN 0x12
      * (observed on J414s as 0x12 (1, 0xb00, 0, 0) for xHCI line 1274).
