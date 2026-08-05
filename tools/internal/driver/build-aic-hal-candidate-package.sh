@@ -6,10 +6,10 @@ set -euo pipefail
 script_dir=${0:A:h}
 project_dir=${AURORA_REPO_ROOT:-${script_dir:h:h:h}}
 asahi_root=${AURORA_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}
-candidate=${CANDIDATE_HAL:-$project_dir/build/aic-hal-exact-eoi-prod-v1/signed/HalExtAppleInterruptController.dll}
-candidate_sha256=${CANDIDATE_HAL_SHA256:-ebff68a02847f89b2e90b6d7d345e58f48065457c4413f15f13bc8c114e8e0a6}
-driver_version=${AIC_HAL_DRIVER_VERSION:-08/05/2026,1.0.0.4}
-output=${1:-$project_dir/build/aic-hal-exact-eoi-prod-package-v1}
+candidate=${CANDIDATE_HAL:-$project_dir/build/aic-hal-timer-priority-v1/signed/HalExtAppleInterruptController.dll}
+candidate_sha256=${CANDIDATE_HAL_SHA256:-dde98eab33f81acdecaabe0be9a5a1ebdbf99b28e0ca5784fe43908f96b23655}
+driver_version=${AIC_HAL_DRIVER_VERSION:-08/05/2026,1.0.0.6}
+output=${1:-$project_dir/build/aic-hal-timer-priority-package-v1}
 output=${output:A}
 stage_image=${output}.dmg
 qemu=${QEMU:-$asahi_root/build/qemu-aic2/qemu-system-aarch64}
@@ -81,7 +81,7 @@ grep -Fxq "DriverVer=$driver_version" \
 cp -c "$sdk/bin/10.0.26100.0/arm64/makecat.exe" "$output/makecat/"
 cp -c "$catalog_action" "$output/make-aic-hal-catalog.cmd"
 {
-    print 'build=native-aic-exact-eoi-production-v1-driverstore-package'
+    print 'build=native-aic-timer-priority-v1-driverstore-package'
     print "candidate_sha256=$candidate_sha256"
     print "driver_version=$driver_version"
 } > "$output/NTASI-AIC-HAL-PACKAGE.TAG"
