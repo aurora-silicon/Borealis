@@ -232,6 +232,77 @@ static void test_compact_allocation_retire(void)
     free(tx);
 }
 
+static void test_unobserved_publication_reuse(void)
+{
+    struct ntasi_agx_heap_set set;
+    struct ntasi_agx_heap_transaction *tx;
+    struct ntasi_agx_heap_transaction_allocation allocation;
+    struct ntasi_agx_heap_transaction_allocation private_allocation;
+    struct ntasi_agx_heap_transaction_allocation shared_allocation;
+    enum ntasi_agx_heap_node_state state;
+    uint32_t iteration;
+    uint32_t item;
+
+    tx = calloc(1, sizeof(*tx));
+    check(tx != NULL &&
+              ntasi_agx_heap_set_init(&set, NULL) == NTASI_AGX_HEAP_SET_OK,
+          "initialize unobserved-publication reuse fixture");
+    check(ntasi_agx_heap_transaction_begin(&set, tx) ==
+                  NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_reserve(
+                  &set, tx, NTASI_AGX_HEAP_PRIVATE, 1, 0x100, 0x80,
+                  &private_allocation) == NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_reserve(
+                  &set, tx, NTASI_AGX_HEAP_SHARED, 2, 0x100, 0x80,
+                  &shared_allocation) == NTASI_AGX_HEAP_SET_OK &&
+              ntasi_agx_heap_transaction_publish(&set, tx) ==
+                  NTASI_AGX_HEAP_SET_OK,
+          "publish atomic unobserved-discard fixture");
+    tx->tokens[NTASI_AGX_HEAP_SHARED][0].generation++;
+    check(ntasi_agx_heap_transaction_discard_unobserved(&set, tx) ==
+                  NTASI_AGX_HEAP_SET_ERR_HEAP &&
+              ntasi_agx_heap_lookup(
+                  &set.heaps[NTASI_AGX_HEAP_PRIVATE],
+                  private_allocation.allocation.token, NULL, &state) ==
+                  NTASI_AGX_HEAP_OK &&
+              state == NTASI_AGX_HEAP_NODE_PUBLISHED,
+          "stale later heap prevents partial unobserved discard");
+    tx->tokens[NTASI_AGX_HEAP_SHARED][0] =
+        shared_allocation.allocation.token;
+    check(ntasi_agx_heap_transaction_discard_unobserved(&set, tx) ==
+              NTASI_AGX_HEAP_SET_OK,
+          "valid exact token set discards atomically");
+    for (iteration = 0; iteration < 128; iteration++) {
+        check(ntasi_agx_heap_transaction_begin(&set, tx) ==
+                  NTASI_AGX_HEAP_SET_OK,
+              "begin repeated unobserved publication");
+        for (item = 0; item < 8; item++)
+            check(ntasi_agx_heap_transaction_reserve(
+                      &set, tx, NTASI_AGX_HEAP_PRIVATE,
+                      (uint16_t)(item + 1u), 0x100, 0x80,
+                      &allocation) == NTASI_AGX_HEAP_SET_OK,
+                  "reserve repeated firmware-private queue backing");
+        check(ntasi_agx_heap_transaction_reserve(
+                  &set, tx, NTASI_AGX_HEAP_GPU_RO, 9, 0x100, 0x80,
+                  &allocation) == NTASI_AGX_HEAP_SET_OK &&
+                  ntasi_agx_heap_transaction_reserve(
+                      &set, tx, NTASI_AGX_HEAP_SHARED, 10, 0x100, 0x80,
+                      &allocation) == NTASI_AGX_HEAP_SET_OK &&
+                  ntasi_agx_heap_transaction_publish(&set, tx) ==
+                      NTASI_AGX_HEAP_SET_OK &&
+                  ntasi_agx_heap_transaction_discard_unobserved(&set, tx) ==
+                      NTASI_AGX_HEAP_SET_OK,
+              "discard repeated queue backing before firmware visibility");
+        check(set.heaps[NTASI_AGX_HEAP_PRIVATE].active_count == 0 &&
+                  set.heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count == 0 &&
+                  set.heaps[NTASI_AGX_HEAP_GPU_RO].active_count == 0 &&
+                  set.heaps[NTASI_AGX_HEAP_GPU_RO].quarantine_count == 0 &&
+                  set.heaps[NTASI_AGX_HEAP_SHARED].active_count == 0,
+              "unobserved discard leaves no active or quarantined nodes");
+    }
+    free(tx);
+}
+
 int main(void)
 {
     test_exact_classes();
@@ -240,6 +311,7 @@ int main(void)
     test_runtime_prefixes();
     test_abort_keeps_backing();
     test_compact_allocation_retire();
+    test_unobserved_publication_reuse();
     printf("agx-heap-set: exact classes and cross-heap transaction passed\n");
     return 0;
 }

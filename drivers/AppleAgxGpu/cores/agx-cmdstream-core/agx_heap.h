@@ -150,6 +150,15 @@ int ntasi_agx_heap_abort_many(
     const struct ntasi_agx_heap_token *tokens,
     uint32_t count);
 
+/* Frees an exact published token set without entering firmware-cache
+ * quarantine. This is legal only when the platform can prove no pointer to
+ * any token crossed a firmware visibility boundary. The complete set is
+ * preflighted before mutation. */
+int ntasi_agx_heap_discard_published_unobserved_many(
+    struct ntasi_agx_heap *heap,
+    const struct ntasi_agx_heap_token *tokens,
+    uint32_t count);
+
 /* Retires a published allocation. keep_garbage heaps quarantine its address
  * until a proven firmware cache flush calls collect_garbage. */
 int ntasi_agx_heap_retire(struct ntasi_agx_heap *heap,

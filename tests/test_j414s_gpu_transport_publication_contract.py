@@ -29,6 +29,7 @@ class J414sGpuTransportPublicationContractTests(unittest.TestCase):
     def setUpClass(cls):
         cls.publication = (DRIVER / "publication.c").read_text()
         cls.submit = (DRIVER / "submit.c").read_text()
+        cls.queue_memory = (DRIVER / "queue_memory.c").read_text()
         cls.send = function_body(
             cls.publication, "AgxkmdPublicationAscSend(")
         cls.commit = function_body(
@@ -66,6 +67,26 @@ class J414sGpuTransportPublicationContractTests(unittest.TestCase):
         self.assertIn("*OutIrreversible = TRUE", self.commit)
         self.assertIn("Runtime->TransportPrepared", self.commit)
         self.assertIn("Runtime->BackingConsumed", self.commit)
+
+    def test_first_accepted_doorbell_marks_queue_backing_observed(self):
+        irreversible = self.commit.index(
+            "ntasi_agx_transport_is_irreversible(")
+        observed = self.commit.index(
+            "AgxkmdQueueMemoryMarkFirmwareObserved(")
+        consume = self.commit.index(
+            "ntasi_agx_publication_coordinator_consume_irreversible(")
+        self.assertLess(irreversible, observed)
+        self.assertLess(observed, consume)
+
+    def test_only_unobserved_queue_backing_bypasses_quarantine(self):
+        retire = function_body(
+            self.queue_memory, "\nAgxkmdQueueMemoryRetire(")
+        abort = function_body(
+            self.queue_memory, "\nAgxkmdQueueMemoryAbort(")
+        self.assertIn("Runtime->FirmwareObserved ?", retire)
+        self.assertIn("AgxkmdHeapTransactionRetire", retire)
+        self.assertIn("AgxkmdHeapTransactionDiscardUnobserved", retire)
+        self.assertIn("AgxkmdHeapTransactionDiscardUnobserved", abort)
 
     def test_irreversible_visibility_publishes_before_failure_check(self):
         commit = self.enqueue.index(

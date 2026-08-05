@@ -509,9 +509,16 @@ AgxkmdHeapTransition(PAGXKMD_DEVICE_CONTEXT Dev,
         KeMemoryBarrier();
         rc = ntasi_agx_heap_transaction_publish(
             &runtime->Set, &Prepared->Transaction);
-    } else
+    } else if (Operation == 2)
         rc = ntasi_agx_heap_transaction_retire(
             &runtime->Set, &Prepared->Transaction);
+    else if (Operation == 3)
+        rc = ntasi_agx_heap_transaction_discard_unobserved(
+            &runtime->Set, &Prepared->Transaction);
+    else {
+        status = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
     status = AgxkmdHeapStatus(rc);
     if (NT_SUCCESS(status) && Operation != 1) {
         Prepared->Valid = FALSE;
@@ -541,6 +548,14 @@ AgxkmdHeapTransactionRetire(PAGXKMD_DEVICE_CONTEXT Dev,
                              PAGXKMD_HEAP_PREPARED_TRANSACTION Prepared)
 {
     return AgxkmdHeapTransition(Dev, Prepared, 2);
+}
+
+NTSTATUS
+AgxkmdHeapTransactionDiscardUnobserved(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_HEAP_PREPARED_TRANSACTION Prepared)
+{
+    return AgxkmdHeapTransition(Dev, Prepared, 3);
 }
 
 NTSTATUS

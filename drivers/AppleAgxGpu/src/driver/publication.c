@@ -514,6 +514,12 @@ AgxkmdSubmissionPublicationCommitTransportLocked(
             &Runtime->TransportIdentity, &Runtime->Transport))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
+    /* The first accepted (or potentially accepted) endpoint-0x21 message is
+     * the exact boundary after which private/GPU-RO queue backing must retain
+     * firmware-cache quarantine on teardown. QueueLock excludes destroy while
+     * this transition is recorded. */
+    AgxkmdQueueMemoryMarkFirmwareObserved(Runtime->QueueMemory);
+
     /* At least one endpoint-0x21 send was accepted or may have been accepted.
      * Backing can never be restored now. Consume coordinator metadata exactly
      * once, even if a later pipe is currently FULL. The retained transport

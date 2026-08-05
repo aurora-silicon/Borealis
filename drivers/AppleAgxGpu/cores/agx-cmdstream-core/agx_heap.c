@@ -426,6 +426,29 @@ int ntasi_agx_heap_abort_many(
     return NTASI_AGX_HEAP_OK;
 }
 
+int ntasi_agx_heap_discard_published_unobserved_many(
+    struct ntasi_agx_heap *heap,
+    const struct ntasi_agx_heap_token *tokens,
+    uint32_t count)
+{
+    uint32_t i;
+    int rc = validate_token_set(heap, tokens, count,
+                                NTASI_AGX_HEAP_NODE_PUBLISHED);
+
+    if (rc != NTASI_AGX_HEAP_OK)
+        return rc;
+    for (i = 0; i < count; i++) {
+        struct ntasi_agx_heap_node *node = &heap->nodes[tokens[i].slot];
+
+        heap->allocated_bytes -= node->real_size;
+        heap->active_count--;
+        node_free(node);
+    }
+    if (count != 0)
+        bump_lifecycle_epoch(heap);
+    return NTASI_AGX_HEAP_OK;
+}
+
 static bool checkpoint_top_is_valid(
     const struct ntasi_agx_heap *heap,
     const struct ntasi_agx_heap_checkpoint *checkpoint)

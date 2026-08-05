@@ -138,6 +138,12 @@ int ntasi_agx_heap_transaction_abort(
 int ntasi_agx_heap_transaction_retire(
     struct ntasi_agx_heap_set *set,
     struct ntasi_agx_heap_transaction *transaction);
+/* Drops a published transaction only when the platform proves none of its
+ * addresses crossed a firmware visibility boundary. Unlike retire, this
+ * bypasses private/GPU-RO quarantine and permits immediate exact DVA reuse. */
+int ntasi_agx_heap_transaction_discard_unobserved(
+    struct ntasi_agx_heap_set *set,
+    struct ntasi_agx_heap_transaction *transaction);
 /* Retires one published object from a compact copied allocation record.
  * This is the completion-ledger counterpart to whole-transaction retire. */
 int ntasi_agx_heap_allocation_retire(

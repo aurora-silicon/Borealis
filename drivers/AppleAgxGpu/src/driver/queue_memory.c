@@ -23,6 +23,7 @@ struct _AGXKMD_QUEUE_MEMORY_RUNTIME {
     uint64_t UscExecBase;
     uint64_t Counter;
     BOOLEAN Published;
+    BOOLEAN FirmwareObserved;
     BOOLEAN Poisoned;
     volatile LONG CompletionReferences;
 };
@@ -418,6 +419,15 @@ AgxkmdQueueMemoryBindGeneration(
         return STATUS_INVALID_DEVICE_STATE;
     Runtime->QueueGeneration = QueueGeneration;
     return STATUS_SUCCESS;
+}
+
+VOID
+AgxkmdQueueMemoryMarkFirmwareObserved(
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime)
+{
+    NT_ASSERT(Runtime != NULL && Runtime->Published);
+    if (Runtime != NULL && Runtime->Published)
+        Runtime->FirmwareObserved = TRUE;
 }
 
 NTSTATUS
@@ -929,7 +939,8 @@ AgxkmdQueueMemoryAbort(
             status = AgxkmdHeapTransactionAbort(Dev, &Runtime->Global);
         else if (Runtime->Global.Transaction.state ==
                  NTASI_AGX_HEAP_TX_PUBLISHED)
-            status = AgxkmdHeapTransactionRetire(Dev, &Runtime->Global);
+            status = AgxkmdHeapTransactionDiscardUnobserved(
+                Dev, &Runtime->Global);
         else
             status = STATUS_INVALID_DEVICE_STATE;
         if (!NT_SUCCESS(status) && NT_SUCCESS(result))
@@ -973,7 +984,9 @@ AgxkmdQueueMemoryRetire(
         Runtime->GrowthAllocationCount--;
     }
     if (Runtime->Global.Valid) {
-        status = AgxkmdHeapTransactionRetire(Dev, &Runtime->Global);
+        status = Runtime->FirmwareObserved ?
+            AgxkmdHeapTransactionRetire(Dev, &Runtime->Global) :
+            AgxkmdHeapTransactionDiscardUnobserved(Dev, &Runtime->Global);
         if (!NT_SUCCESS(status))
             result = status;
     }

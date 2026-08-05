@@ -299,6 +299,27 @@ int ntasi_agx_heap_transaction_retire(
     return NTASI_AGX_HEAP_SET_OK;
 }
 
+int ntasi_agx_heap_transaction_discard_unobserved(
+    struct ntasi_agx_heap_set *set,
+    struct ntasi_agx_heap_transaction *transaction)
+{
+    uint32_t i;
+
+    if (set == NULL || transaction == NULL ||
+        transaction->state != NTASI_AGX_HEAP_TX_PUBLISHED)
+        return NTASI_AGX_HEAP_SET_ERR_STATE;
+    if (validate_state(set, transaction, NTASI_AGX_HEAP_NODE_PUBLISHED) !=
+        NTASI_AGX_HEAP_SET_OK)
+        return NTASI_AGX_HEAP_SET_ERR_HEAP;
+    for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++) {
+        (void)ntasi_agx_heap_discard_published_unobserved_many(
+            &set->heaps[i], transaction->tokens[i],
+            transaction->token_count[i]);
+    }
+    transaction->state = NTASI_AGX_HEAP_TX_RETIRED;
+    return NTASI_AGX_HEAP_SET_OK;
+}
+
 int ntasi_agx_heap_allocation_retire(
     struct ntasi_agx_heap_set *set,
     const struct ntasi_agx_heap_transaction_allocation *allocation)

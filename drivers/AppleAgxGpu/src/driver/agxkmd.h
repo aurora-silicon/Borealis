@@ -915,6 +915,9 @@ NTSTATUS AgxkmdHeapTransactionPublish(
 NTSTATUS AgxkmdHeapTransactionRetire(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_HEAP_PREPARED_TRANSACTION Prepared);
+NTSTATUS AgxkmdHeapTransactionDiscardUnobserved(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_HEAP_PREPARED_TRANSACTION Prepared);
 NTSTATUS AgxkmdHeapAllocationRetire(
     PAGXKMD_DEVICE_CONTEXT Dev,
     const struct ntasi_agx_heap_transaction_allocation *Allocation);
@@ -995,6 +998,8 @@ NTSTATUS AgxkmdQueueMemoryAbort(
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
 NTSTATUS AgxkmdQueueMemoryRetire(
     PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
+VOID AgxkmdQueueMemoryMarkFirmwareObserved(
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
 NTSTATUS AgxkmdQueueMemoryRelease(
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
