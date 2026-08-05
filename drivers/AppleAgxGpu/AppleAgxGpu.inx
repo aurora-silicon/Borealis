@@ -108,7 +108,9 @@ Provider=%ProviderString%
 ; INIT before HELLO, without the historical duplicate RUN write.
 ; 0.8.15.0: reassert RUN at the real RTKit boot boundary after the early
 ; auto-gated write, then send m1n1's IOP INIT wake message.
-DriverVer=08/05/2026,0.8.15.0
+; 0.8.16.0: force AFR/GFX active, synchronously reset the dedicated GFX
+; domain, release ASC once, complete RTKit, then enable hardware auto-PM.
+DriverVer=08/05/2026,0.8.16.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
