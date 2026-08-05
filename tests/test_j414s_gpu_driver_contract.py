@@ -346,6 +346,66 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertNotIn("AgxkmdWaitForDeviceControlInitialize", firmware)
         self.assertNotIn('"GFX-INIT-not-sent"', firmware)
 
+    def test_submission_operation_matches_asahi_lifetime_and_order(self):
+        submit_source = (GPU_DRIVER / "submit.c").read_text(encoding="utf-8")
+        submit = function_body(submit_source, "AgxkmdSubmitEnqueue(")
+        acquire = submit.index(
+            "AgxkmdSubmissionCompletionOperationAcquire(Dev, completion)")
+        stage = submit.index(
+            "AgxkmdSubmissionPublicationStagePreDoorbellLocked(", acquire)
+        publish = submit.index(
+            "AgxkmdSubmissionPublicationCommitTransportLocked(", stage)
+        self.assertLess(acquire, stage)
+        self.assertLess(stage, publish)
+        retry_budget = submit.rindex(
+            "AGXKMD_ASC_RETRY_BUDGET_100NS", 0, acquire)
+        self.assertLess(retry_budget, acquire)
+        self.assertIn("status = STATUS_CANCELLED", submit[acquire:stage])
+
+        memory_source = (
+            GPU_DRIVER / "submission_memory.c").read_text(encoding="utf-8")
+        acquire_body = function_body(
+            memory_source,
+            "AgxkmdSubmissionCompletionOperationAcquire(")
+        release_body = function_body(
+            memory_source,
+            "AgxkmdSubmissionCompletionOperationRelease(")
+        abort_body = function_body(
+            memory_source, "AgxkmdSubmissionCompletionAbort(")
+        self.assertIn(
+            "ntasi_agx_initdata_g14x_v13_5_pending_submissions",
+            memory_source)
+        self.assertIn("ntasi_agx_operation_commit", acquire_body)
+        self.assertIn("ntasi_agx_operation_release", release_body)
+        self.assertIn("InterlockedCompareExchange", memory_source)
+        self.assertIn("current + Delta", memory_source)
+        self.assertIn("KeMemoryBarrier", memory_source)
+        self.assertLess(
+            abort_body.index(
+                "AgxkmdSubmissionCompletionOperationRelease(Dev, Completion)"),
+            abort_body.index("Completion->ShadowRing"))
+
+        firmware = (GPU_DRIVER / "firmware.c").read_text(encoding="utf-8")
+        kick_body = function_body(
+            firmware, "AgxkmdFirmwareKickSubmissionOperation(")
+        self.assertIn("NTASI_AGX_DOORBELL_KICKFW", kick_body)
+        self.assertIn("NTASI_AGX_EP_DOORBELL", kick_body)
+        self.assertIn("oneAttempt.poll_limit = 1u", kick_body)
+        self.assertIn("NTASI_AGX_TRANSPORT_SEND_PROVABLY_NOT_SENT", kick_body)
+        self.assertIn("return STATUS_IO_TIMEOUT", kick_body)
+
+        operation_core = (
+            REPO / "drivers" / "AppleAgxGpu" / "cores" /
+            "agx-cmdstream-core" / "agx_transport_commit.c"
+        ).read_text(encoding="utf-8")
+        operation_commit = function_body(
+            operation_core, "ntasi_agx_operation_commit(")
+        self.assertLess(
+            operation_commit.index("update_pending(platform->context, 1)"),
+            operation_commit.index("NTASI_AGX_DOORBELL_KICKFW"))
+        self.assertIn("NTASI_AGX_OPERATION_OWNED", operation_commit)
+        self.assertIn("NTASI_AGX_OPERATION_KICKED", operation_commit)
+
     def test_async_submit_detaches_wdf_at_durable_acceptance(self):
         header = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
         device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")

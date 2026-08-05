@@ -163,6 +163,22 @@ params_disassembly=$("$objdump" -d "$params_object")
     exit 3
 }
 
+# pending_submissions is a live shared atomic, not ordinary cached storage.
+# Verify that the actual ARM64 acquire/release implementation contains the
+# exclusive load/store pair and explicit full ordering boundary it relies on.
+submission_memory_source="$driver/src/driver/submission_memory.c"
+submission_memory_relative=${submission_memory_source#$project_dir/}
+submission_memory_object=$out/${submission_memory_relative//\//_}
+submission_memory_object=${submission_memory_object%.c}.obj
+submission_operation_disassembly=$("$objdump" -d --no-show-raw-insn \
+    "$submission_memory_object")
+[[ $submission_operation_disassembly == *$'ldaxr\t'* &&
+   $submission_operation_disassembly == *$'stlxr\t'* &&
+   $submission_operation_disassembly == *$'dmb\tsy'* ]] || {
+    print -u2 "submission operation ownership is missing ARM64 atomic ordering"
+    exit 3
+}
+
 # The firmware halt/resume handshake is only correct if the emitted code touches
 # the exact fw_status offsets, in the exact order, that Asahi's recover() uses.
 # Those offsets are RE'd (FwStatusFlags at +0x10 inside FwStatus: halt_count

@@ -1517,7 +1517,7 @@ AgxkmdEvtDeviceD0EntryPostInterruptsEnabled(
     /* KickFW is intentionally not followed by a D0Entry busy-wait.  Once KMDF
      * has connected the mailbox line, make one nonblocking observation; a
      * pending token is normal and will be rechecked by the passive mailbox
-     * path and before the first hardware publication. */
+     * and diagnostic settle paths. It is not a submission prerequisite. */
     if (devCtx->FirmwareBooted) {
         initStatus =
             AgxkmdFirmwareObserveDeviceControlInitialize(devCtx);

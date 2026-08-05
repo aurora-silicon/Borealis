@@ -23,6 +23,127 @@ static uint32_t seal_mix(uint32_t seal, uint8_t byte)
     return (seal ^ byte) * UINT32_C(16777619);
 }
 
+static uint32_t operation_token_seal(uint64_t token)
+{
+    uint32_t seal = UINT32_C(2166136261);
+    uint32_t cursor;
+
+    for (cursor = 0; cursor < 8u; cursor++)
+        seal = seal_mix(seal, (uint8_t)(token >> (cursor * 8u)));
+    return seal;
+}
+
+static int validate_operation(
+    uint64_t token,
+    const struct ntasi_agx_operation_transaction *transaction)
+{
+    if (token == 0 || transaction == NULL)
+        return NTASI_AGX_TRANSPORT_ERR_ARGUMENT;
+    if (transaction->token != token ||
+        transaction->token_seal != operation_token_seal(token) ||
+        transaction->state < NTASI_AGX_OPERATION_PREPARED ||
+        transaction->state > NTASI_AGX_OPERATION_RELEASED)
+        return NTASI_AGX_TRANSPORT_ERR_STALE;
+    return NTASI_AGX_TRANSPORT_OK;
+}
+
+int ntasi_agx_operation_prepare(
+    uint64_t token, struct ntasi_agx_operation_transaction *transaction)
+{
+    struct ntasi_agx_operation_transaction next;
+
+    if (token == 0 || transaction == NULL)
+        return NTASI_AGX_TRANSPORT_ERR_ARGUMENT;
+    memset(&next, 0, sizeof(next));
+    next.token = token;
+    next.token_seal = operation_token_seal(token);
+    next.state = NTASI_AGX_OPERATION_PREPARED;
+    *transaction = next;
+    return NTASI_AGX_TRANSPORT_OK;
+}
+
+int ntasi_agx_operation_commit(
+    uint64_t token, const struct ntasi_agx_operation_platform *platform,
+    struct ntasi_agx_operation_transaction *transaction)
+{
+    enum ntasi_agx_transport_send_result result;
+    int rc;
+
+    if (platform == NULL || platform->update_pending == NULL ||
+        platform->send == NULL)
+        return NTASI_AGX_TRANSPORT_ERR_ARGUMENT;
+    rc = validate_operation(token, transaction);
+    if (rc != NTASI_AGX_TRANSPORT_OK)
+        return rc;
+    if (transaction->state == NTASI_AGX_OPERATION_FAILED)
+        return NTASI_AGX_TRANSPORT_ERR_IRREVERSIBLE;
+    if (transaction->state != NTASI_AGX_OPERATION_PREPARED &&
+        transaction->state != NTASI_AGX_OPERATION_OWNED)
+        return NTASI_AGX_TRANSPORT_ERR_STATE;
+    if (transaction->state == NTASI_AGX_OPERATION_PREPARED) {
+        if (platform->update_pending(platform->context, 1) != 0)
+            return NTASI_AGX_TRANSPORT_ERR_PLATFORM;
+        transaction->state = NTASI_AGX_OPERATION_OWNED;
+    }
+    result = platform->send(
+        platform->context, NTASI_AGX_EP_DOORBELL,
+        ntasi_agx_msg_doorbell(NTASI_AGX_DOORBELL_KICKFW));
+    if (result == NTASI_AGX_TRANSPORT_SEND_ACCEPTED) {
+        transaction->state = NTASI_AGX_OPERATION_KICKED;
+        return NTASI_AGX_TRANSPORT_OK;
+    }
+    if (result == NTASI_AGX_TRANSPORT_SEND_PROVABLY_NOT_SENT)
+        return NTASI_AGX_TRANSPORT_ERR_PLATFORM;
+    transaction->state = NTASI_AGX_OPERATION_FAILED;
+    return NTASI_AGX_TRANSPORT_ERR_IRREVERSIBLE;
+}
+
+int ntasi_agx_operation_release(
+    uint64_t token, const struct ntasi_agx_operation_platform *platform,
+    struct ntasi_agx_operation_transaction *transaction)
+{
+    int rc;
+
+    if (platform == NULL || platform->update_pending == NULL)
+        return NTASI_AGX_TRANSPORT_ERR_ARGUMENT;
+    rc = validate_operation(token, transaction);
+    if (rc != NTASI_AGX_TRANSPORT_OK)
+        return rc;
+    if (transaction->state == NTASI_AGX_OPERATION_PREPARED) {
+        transaction->state = NTASI_AGX_OPERATION_ABORTED;
+        return NTASI_AGX_TRANSPORT_OK;
+    }
+    if (transaction->state != NTASI_AGX_OPERATION_OWNED &&
+        transaction->state != NTASI_AGX_OPERATION_KICKED &&
+        transaction->state != NTASI_AGX_OPERATION_FAILED)
+        return NTASI_AGX_TRANSPORT_ERR_STATE;
+    if (platform->update_pending(platform->context, -1) != 0)
+        return NTASI_AGX_TRANSPORT_ERR_PLATFORM;
+    transaction->state = NTASI_AGX_OPERATION_RELEASED;
+    return NTASI_AGX_TRANSPORT_OK;
+}
+
+bool ntasi_agx_operation_has_ownership(
+    uint64_t token,
+    const struct ntasi_agx_operation_transaction *transaction)
+{
+    if (validate_operation(token, transaction) != NTASI_AGX_TRANSPORT_OK)
+        return false;
+    return transaction->state == NTASI_AGX_OPERATION_OWNED ||
+           transaction->state == NTASI_AGX_OPERATION_KICKED ||
+           transaction->state == NTASI_AGX_OPERATION_FAILED;
+}
+
+bool ntasi_agx_operation_is_released(
+    uint64_t token,
+    const struct ntasi_agx_operation_transaction *transaction)
+{
+    if (validate_operation(token, transaction) != NTASI_AGX_TRANSPORT_OK)
+        return false;
+    return transaction->state == NTASI_AGX_OPERATION_ABORTED ||
+           transaction->state == NTASI_AGX_OPERATION_RELEASED;
+}
+
 static uint32_t identity_seal(
     const struct ntasi_agx_transport_identity *identity)
 {

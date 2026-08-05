@@ -51,8 +51,128 @@ struct _AGXKMD_SUBMISSION_COMPLETION_RUNTIME {
     PAGXKMD_QUEUE_MEMORY_RUNTIME QueueMemory;
     uint32_t VmId;
     uint32_t SceneSlot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS];
+    struct ntasi_agx_operation_transaction FirmwareOperation;
     BOOLEAN RetirementFinished;
 };
+
+struct agxkmd_operation_platform_context {
+    PAGXKMD_DEVICE_CONTEXT Dev;
+    NTSTATUS LastStatus;
+};
+
+static NTSTATUS
+AgxkmdSubmissionPendingCounter(
+    PAGXKMD_DEVICE_CONTEXT Dev, volatile LONG **OutCounter)
+{
+    PAGXKMD_INITDATA_ALLOCATION globals;
+    uint32_t *field = NULL;
+    int rc;
+
+    if (Dev == NULL || OutCounter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *OutCounter = NULL;
+    if (!Dev->InitdataGraphReady || !Dev->InitdataPublishedToFirmware ||
+        Dev->InitdataAllocationCount <= NTASI_AGX_INITDATA_ALLOC_GLOBALS)
+        return STATUS_INVALID_DEVICE_STATE;
+    globals =
+        &Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS];
+    if (!globals->PrimaryMapped || globals->Backing.CpuAddress == NULL ||
+        globals->Backing.Mdl == NULL ||
+        globals->Backing.CacheType != MmCached ||
+        globals->Backing.Size !=
+            NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE)
+        return STATUS_INVALID_DEVICE_STATE;
+    rc = ntasi_agx_initdata_g14x_v13_5_pending_submissions(
+        globals->Backing.CpuAddress,
+        NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE, &field);
+    if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK || field == NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    *OutCounter = (volatile LONG *)field;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AgxkmdSubmissionPendingUpdate(PAGXKMD_DEVICE_CONTEXT Dev, int32_t Delta)
+{
+    volatile LONG *counter;
+    LONG current;
+    LONG observed;
+    NTSTATUS status;
+
+    if (Delta != 1 && Delta != -1)
+        return STATUS_INVALID_PARAMETER;
+    status = AgxkmdSubmissionPendingCounter(Dev, &counter);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (Delta < 0)
+        KeMemoryBarrier();
+    current = *counter;
+    for (;;) {
+        if (current < 0 ||
+            (Delta > 0 ? current == INT32_MAX : current == 0))
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        observed = InterlockedCompareExchange(
+            counter, current + Delta, current);
+        if (observed == current)
+            break;
+        current = observed;
+    }
+    if (Delta > 0)
+        KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+static int
+AgxkmdSubmissionOperationUpdatePending(void *Context, int32_t Delta)
+{
+    struct agxkmd_operation_platform_context *context = Context;
+
+    if (context == NULL || context->Dev == NULL)
+        return -1;
+    context->LastStatus =
+        AgxkmdSubmissionPendingUpdate(context->Dev, Delta);
+    return NT_SUCCESS(context->LastStatus) ? 0 : -1;
+}
+
+static enum ntasi_agx_transport_send_result
+AgxkmdSubmissionOperationSend(
+    void *Context, uint8_t Endpoint, uint64_t Message)
+{
+    struct agxkmd_operation_platform_context *context = Context;
+
+    if (context == NULL || context->Dev == NULL ||
+        Endpoint != NTASI_AGX_EP_DOORBELL ||
+        Message != ntasi_agx_msg_doorbell(NTASI_AGX_DOORBELL_KICKFW))
+        return NTASI_AGX_TRANSPORT_SEND_UNKNOWN;
+    context->LastStatus =
+        AgxkmdFirmwareKickSubmissionOperation(context->Dev);
+    if (NT_SUCCESS(context->LastStatus))
+        return NTASI_AGX_TRANSPORT_SEND_ACCEPTED;
+    if (context->LastStatus == STATUS_IO_TIMEOUT)
+        return NTASI_AGX_TRANSPORT_SEND_PROVABLY_NOT_SENT;
+    return NTASI_AGX_TRANSPORT_SEND_UNKNOWN;
+}
+
+static NTSTATUS
+AgxkmdSubmissionOperationStatus(int Rc, NTSTATUS PlatformStatus)
+{
+    switch (Rc) {
+    case NTASI_AGX_TRANSPORT_OK:
+        return STATUS_SUCCESS;
+    case NTASI_AGX_TRANSPORT_ERR_ARGUMENT:
+        return STATUS_INVALID_PARAMETER;
+    case NTASI_AGX_TRANSPORT_ERR_STATE:
+    case NTASI_AGX_TRANSPORT_ERR_STALE:
+        return STATUS_INVALID_DEVICE_STATE;
+    case NTASI_AGX_TRANSPORT_ERR_PLATFORM:
+        return NT_SUCCESS(PlatformStatus) ? STATUS_IO_DEVICE_ERROR :
+                                           PlatformStatus;
+    case NTASI_AGX_TRANSPORT_ERR_IRREVERSIBLE:
+    default:
+        return NT_SUCCESS(PlatformStatus) ? STATUS_IO_DEVICE_ERROR :
+                                           PlatformStatus;
+    }
+}
 
 static NTSTATUS
 AgxkmdSubmissionVmDispose(PAGXKMD_DEVICE_CONTEXT Dev,
@@ -615,7 +735,10 @@ AgxkmdSubmissionMemoryDetachCompletion(
             Runtime->SceneMask, Runtime->RebindMask,
             Runtime->TpcPublished ? true : false,
             &completion->Retirement) !=
-        NTASI_AGX_SUBMISSION_RETIREMENT_OK) {
+            NTASI_AGX_SUBMISSION_RETIREMENT_OK ||
+        ntasi_agx_operation_prepare(
+            Runtime->SubmissionToken, &completion->FirmwareOperation) !=
+            NTASI_AGX_TRANSPORT_OK) {
         RtlSecureZeroMemory(completion, sizeof(*completion));
         ExFreePoolWithTag(completion,
                           AGXKMD_SUBMISSION_COMPLETION_POOL_TAG);
@@ -719,6 +842,59 @@ AgxkmdSubmissionCompletionToken(
 }
 
 NTSTATUS
+AgxkmdSubmissionCompletionOperationAcquire(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_SUBMISSION_COMPLETION_RUNTIME Completion)
+{
+    struct agxkmd_operation_platform_context context;
+    struct ntasi_agx_operation_platform platform;
+    uint64_t token;
+    int rc;
+
+    if (Dev == NULL || Completion == NULL)
+        return STATUS_INVALID_PARAMETER;
+    token = Completion->FirmwareOperation.token;
+    RtlZeroMemory(&context, sizeof(context));
+    RtlZeroMemory(&platform, sizeof(platform));
+    context.Dev = Dev;
+    context.LastStatus = STATUS_SUCCESS;
+    platform.context = &context;
+    platform.update_pending = AgxkmdSubmissionOperationUpdatePending;
+    platform.send = AgxkmdSubmissionOperationSend;
+    rc = ntasi_agx_operation_commit(
+        token, &platform, &Completion->FirmwareOperation);
+    return AgxkmdSubmissionOperationStatus(rc, context.LastStatus);
+}
+
+NTSTATUS
+AgxkmdSubmissionCompletionOperationRelease(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_SUBMISSION_COMPLETION_RUNTIME Completion)
+{
+    struct agxkmd_operation_platform_context context;
+    struct ntasi_agx_operation_platform platform;
+    uint64_t token;
+    int rc;
+
+    if (Dev == NULL || Completion == NULL)
+        return STATUS_INVALID_PARAMETER;
+    token = Completion->FirmwareOperation.token;
+    if (ntasi_agx_operation_is_released(
+            token, &Completion->FirmwareOperation))
+        return STATUS_SUCCESS;
+    RtlZeroMemory(&context, sizeof(context));
+    RtlZeroMemory(&platform, sizeof(platform));
+    context.Dev = Dev;
+    context.LastStatus = STATUS_SUCCESS;
+    platform.context = &context;
+    platform.update_pending = AgxkmdSubmissionOperationUpdatePending;
+    platform.send = AgxkmdSubmissionOperationSend;
+    rc = ntasi_agx_operation_release(
+        token, &platform, &Completion->FirmwareOperation);
+    return AgxkmdSubmissionOperationStatus(rc, context.LastStatus);
+}
+
+NTSTATUS
 AgxkmdSubmissionCompletionAbort(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_SUBMISSION_COMPLETION_RUNTIME Completion)
@@ -731,6 +907,9 @@ AgxkmdSubmissionCompletionAbort(
     if (Dev == NULL || Completion == NULL ||
         Completion->QueueMemory == NULL)
         return STATUS_INVALID_PARAMETER;
+    status = AgxkmdSubmissionCompletionOperationRelease(Dev, Completion);
+    if (!NT_SUCCESS(status))
+        return status;
     if (Completion->ShadowRing != NULL) {
         RtlSecureZeroMemory(Completion->ShadowRing,
                             sizeof(*Completion->ShadowRing));
@@ -899,6 +1078,9 @@ AgxkmdSubmissionCompletionRelease(
         Completion->Vm != NULL || Completion->Materialized != NULL ||
         Completion->ShadowRing != NULL || Completion->QueueMemory != NULL ||
         Completion->VmId != 0 || Completion->Retirement.initialized ||
+        !ntasi_agx_operation_is_released(
+            Completion->FirmwareOperation.token,
+            &Completion->FirmwareOperation) ||
         Completion->RetirementFinished)
         return STATUS_DEVICE_BUSY;
     RtlSecureZeroMemory(Completion, sizeof(*Completion));

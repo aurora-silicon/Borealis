@@ -20,6 +20,14 @@ struct asc_send_result {
     int result;
 };
 
+struct operation_log {
+    int32_t pending;
+    uint32_t update_count;
+    uint32_t send_count;
+    uint32_t fail_update_call;
+    enum ntasi_agx_transport_send_result send_result;
+};
+
 static void check(int condition, const char *message)
 {
     if (!condition) {
@@ -50,6 +58,31 @@ static enum ntasi_agx_transport_send_result send_apple_asc_result(
     check(endpoint == NTASI_AGX_EP_DOORBELL && message != 0,
           "ASC classifier callback receives exact doorbell");
     return ntasi_agx_transport_classify_apple_asc_send_result(result->result);
+}
+
+static int operation_update_pending(void *context, int32_t delta)
+{
+    struct operation_log *log = context;
+
+    log->update_count++;
+    if (log->fail_update_call == log->update_count)
+        return -1;
+    if ((delta != 1 && delta != -1) || log->pending + delta < 0)
+        return -1;
+    log->pending += delta;
+    return 0;
+}
+
+static enum ntasi_agx_transport_send_result operation_send(
+    void *context, uint8_t endpoint, uint64_t message)
+{
+    struct operation_log *log = context;
+
+    check(endpoint == NTASI_AGX_EP_DOORBELL &&
+              message == ntasi_agx_msg_doorbell(NTASI_AGX_DOORBELL_KICKFW),
+          "operation sends exact KickFW doorbell");
+    log->send_count++;
+    return log->send_result;
 }
 
 static struct ntasi_agx_transport_identity identity(uint8_t pipe_mask,
@@ -483,6 +516,95 @@ static void test_abort_and_strict_validation(void)
           "commit rejects missing send callback");
 }
 
+static void test_operation_lifetime_and_failures(void)
+{
+    const uint64_t token = UINT64_C(0x123456789abcdef0);
+    struct ntasi_agx_operation_transaction transaction;
+    struct ntasi_agx_operation_transaction original;
+    struct operation_log log = {0};
+    struct ntasi_agx_operation_platform platform = {
+        &log, operation_update_pending, operation_send};
+
+    memset(&original, 0xa5, sizeof(original));
+    transaction = original;
+    check(ntasi_agx_operation_prepare(0, &transaction) ==
+              NTASI_AGX_TRANSPORT_ERR_ARGUMENT &&
+              memcmp(&transaction, &original, sizeof(original)) == 0,
+          "zero-token operation prepare is atomic");
+    check(ntasi_agx_operation_prepare(token, &transaction) ==
+              NTASI_AGX_TRANSPORT_OK &&
+              !ntasi_agx_operation_has_ownership(token, &transaction),
+          "prepare operation without taking counter ownership");
+    log.send_result = NTASI_AGX_TRANSPORT_SEND_PROVABLY_NOT_SENT;
+    check(ntasi_agx_operation_commit(token, &platform, &transaction) ==
+              NTASI_AGX_TRANSPORT_ERR_PLATFORM &&
+              transaction.state == NTASI_AGX_OPERATION_OWNED &&
+              log.pending == 1 && log.update_count == 1 &&
+              log.send_count == 1 &&
+              ntasi_agx_operation_has_ownership(token, &transaction),
+          "pre-write KickFW timeout retains one counter owner");
+    log.send_result = NTASI_AGX_TRANSPORT_SEND_ACCEPTED;
+    check(ntasi_agx_operation_commit(token, &platform, &transaction) ==
+              NTASI_AGX_TRANSPORT_OK &&
+              transaction.state == NTASI_AGX_OPERATION_KICKED &&
+              log.pending == 1 && log.update_count == 1 &&
+              log.send_count == 2,
+          "KickFW retry never increments pending twice");
+    check(ntasi_agx_operation_commit(token, &platform, &transaction) ==
+              NTASI_AGX_TRANSPORT_ERR_STATE &&
+              log.send_count == 2 && log.update_count == 1,
+          "accepted KickFW cannot be sent twice");
+    check(ntasi_agx_operation_release(token, &platform, &transaction) ==
+              NTASI_AGX_TRANSPORT_OK &&
+              log.pending == 0 && log.update_count == 2 &&
+              ntasi_agx_operation_is_released(token, &transaction) &&
+              ntasi_agx_operation_release(token, &platform, &transaction) ==
+                  NTASI_AGX_TRANSPORT_ERR_STATE &&
+              log.update_count == 2,
+          "terminal release decrements exactly once");
+
+    memset(&log, 0, sizeof(log));
+    log.fail_update_call = 1;
+    log.send_result = NTASI_AGX_TRANSPORT_SEND_ACCEPTED;
+    check(ntasi_agx_operation_prepare(token, &transaction) ==
+              NTASI_AGX_TRANSPORT_OK &&
+              ntasi_agx_operation_commit(token, &platform, &transaction) ==
+                  NTASI_AGX_TRANSPORT_ERR_PLATFORM &&
+              transaction.state == NTASI_AGX_OPERATION_PREPARED &&
+              log.pending == 0 && log.send_count == 0,
+          "failed increment leaves the operation fully prepared");
+    log.fail_update_call = 0;
+    log.send_result = NTASI_AGX_TRANSPORT_SEND_UNKNOWN;
+    check(ntasi_agx_operation_commit(token, &platform, &transaction) ==
+              NTASI_AGX_TRANSPORT_ERR_IRREVERSIBLE &&
+              transaction.state == NTASI_AGX_OPERATION_FAILED &&
+              log.pending == 1 && log.send_count == 1 &&
+              ntasi_agx_operation_has_ownership(token, &transaction),
+          "unknown KickFW result retains counter ownership fail-closed");
+    log.fail_update_call = log.update_count + 1u;
+    check(ntasi_agx_operation_release(token, &platform, &transaction) ==
+              NTASI_AGX_TRANSPORT_ERR_PLATFORM &&
+              transaction.state == NTASI_AGX_OPERATION_FAILED &&
+              log.pending == 1,
+          "failed decrement retains exact release cursor");
+    log.fail_update_call = 0;
+    check(ntasi_agx_operation_release(token, &platform, &transaction) ==
+              NTASI_AGX_TRANSPORT_OK && log.pending == 0,
+          "decrement retry releases unknown KickFW owner once");
+
+    memset(&log, 0, sizeof(log));
+    check(ntasi_agx_operation_prepare(token, &transaction) ==
+              NTASI_AGX_TRANSPORT_OK &&
+              ntasi_agx_operation_release(token, &platform, &transaction) ==
+                  NTASI_AGX_TRANSPORT_OK &&
+              transaction.state == NTASI_AGX_OPERATION_ABORTED &&
+              log.update_count == 0 && log.pending == 0,
+          "pre-acquire completion abort needs no decrement");
+    check(!ntasi_agx_operation_has_ownership(token + 1u, &transaction) &&
+              !ntasi_agx_operation_is_released(token + 1u, &transaction),
+          "stale operation token proves neither ownership nor release");
+}
+
 int main(void)
 {
     test_prepare_validation_and_atomicity();
@@ -491,6 +613,7 @@ int main(void)
     test_every_failure_index();
     test_every_unknown_index();
     test_abort_and_strict_validation();
+    test_operation_lifetime_and_failures();
     puts("agx transport commit tests: OK");
     return 0;
 }

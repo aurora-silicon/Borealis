@@ -838,6 +838,10 @@ NTSTATUS AgxkmdIoctlSyncobjTransfer(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CON
 NTSTATUS AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev);
 NTSTATUS AgxkmdFirmwareObserveDeviceControlInitialize(
     PAGXKMD_DEVICE_CONTEXT Dev);
+/* One nonblocking direct AppleAscCore attempt for Asahi's per-operation
+ * KickFW. STATUS_IO_TIMEOUT proves no A2I mailbox write occurred. */
+NTSTATUS AgxkmdFirmwareKickSubmissionOperation(
+    PAGXKMD_DEVICE_CONTEXT Dev);
 VOID AgxkmdFirmwareShutdown(PAGXKMD_DEVICE_CONTEXT Dev);
 NTSTATUS AgxkmdRtkitPlatformInitialize(PAGXKMD_DEVICE_CONTEXT Dev);
 NTSTATUS AgxkmdRtkitPlatformStartAsc(PAGXKMD_DEVICE_CONTEXT Dev);
@@ -1168,6 +1172,16 @@ NTSTATUS AgxkmdSubmissionCompletionView(
 NTSTATUS AgxkmdSubmissionCompletionToken(
     PAGXKMD_SUBMISSION_COMPLETION_RUNTIME Completion,
     uint64_t *OutToken);
+/* Asahi-equivalent Globals.pending_submissions + KickFW retained operation.
+ * Each acquire call is one nonblocking start attempt: mailbox FULL retains
+ * the single increment for retry. Release is idempotent after abort/terminal
+ * retirement and decrements exactly once when ownership was acquired. */
+NTSTATUS AgxkmdSubmissionCompletionOperationAcquire(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_SUBMISSION_COMPLETION_RUNTIME Completion);
+NTSTATUS AgxkmdSubmissionCompletionOperationRelease(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_SUBMISSION_COMPLETION_RUNTIME Completion);
 NTSTATUS AgxkmdSubmissionCompletionAbort(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_SUBMISSION_COMPLETION_RUNTIME Completion);

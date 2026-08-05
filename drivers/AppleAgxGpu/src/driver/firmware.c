@@ -392,6 +392,38 @@ AgxkmdFirmwareObserveDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
     return STATUS_SUCCESS;
 }
 
+NTSTATUS
+AgxkmdFirmwareKickSubmissionOperation(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    struct ntasi_asc_transport oneAttempt;
+    struct ntasi_asc_message message;
+    enum ntasi_agx_transport_send_result result;
+    int rc;
+
+    if (Dev == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Dev->FirmwareBooted ||
+        !Dev->InitdataPublishedToFirmware || !Dev->RtkitInitialized ||
+        !Dev->AscCpuStarted || !ntasi_asc_cpu_running(&Dev->AscTransport))
+        return STATUS_DEVICE_NOT_READY;
+
+    message.endpoint = NTASI_AGX_EP_DOORBELL;
+    message.payload =
+        ntasi_agx_msg_doorbell(NTASI_AGX_DOORBELL_KICKFW);
+    /* The async submission worker owns AsyncWorkerLock, which is the shared
+     * RTKit application-send boundary. Probe mailbox space once so no WDF lock
+     * is held across a hidden poll loop; the caller owns the bounded retry. */
+    oneAttempt = Dev->AscTransport;
+    oneAttempt.poll_limit = 1u;
+    rc = ntasi_asc_send(&oneAttempt, &message);
+    result = ntasi_agx_transport_classify_apple_asc_send_result(rc);
+    if (result == NTASI_AGX_TRANSPORT_SEND_ACCEPTED)
+        return STATUS_SUCCESS;
+    if (result == NTASI_AGX_TRANSPORT_SEND_PROVABLY_NOT_SENT)
+        return STATUS_IO_TIMEOUT;
+    return STATUS_IO_DEVICE_ERROR;
+}
+
 static NTSTATUS
 AgxkmdInitdataInstantiate(PAGXKMD_DEVICE_CONTEXT Dev)
 {
@@ -539,6 +571,20 @@ AgxkmdInitdataInstantiate(PAGXKMD_DEVICE_CONTEXT Dev)
         Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS]
             .Backing.CpuAddress,
         Dev->HwGlobalsBase, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+    {
+        uint32_t *pendingSubmissions = NULL;
+
+        rc = ntasi_agx_initdata_g14x_v13_5_pending_submissions(
+            Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS]
+                .Backing.CpuAddress,
+            NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE,
+            &pendingSubmissions);
+        if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK ||
+            pendingSubmissions == NULL || *pendingSubmissions != 0) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            goto fail;
+        }
+    }
 
     root = (struct ntasi_agx_initdata_root_verstamped *)
         Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_ROOT]
@@ -966,7 +1012,7 @@ AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev)
      * KickFW.  DeviceControl Initialize consumption is asynchronous and may
      * occur only after the host interrupt path is live.  Observe once without
      * polling; the mailbox work item, settle timer, and first hardware
-     * publication recheck the exact token. */
+     * recovery paths recheck the exact token as diagnostic progress. */
     status = AgxkmdFirmwareObserveDeviceControlInitialize(Dev);
     if (status != STATUS_SUCCESS && status != STATUS_PENDING)
         return AgxkmdFirmwareBootFail(Dev, status,

@@ -779,6 +779,32 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto rollback;
     }
+    transportDeadline = KeQueryInterruptTime() +
+                        AGXKMD_ASC_RETRY_BUDGET_100NS;
+    retryDelay.QuadPart = -AGXKMD_ASC_RETRY_DELAY_100NS;
+    for (;;) {
+        status =
+            AgxkmdSubmissionCompletionOperationAcquire(Dev, completion);
+        if (status != STATUS_IO_TIMEOUT)
+            break;
+        if (StopRequested != NULL &&
+            InterlockedCompareExchange(StopRequested, 0, 0) != 0) {
+            status = STATUS_CANCELLED;
+            goto rollback;
+        }
+        if (KeQueryInterruptTime() >= transportDeadline) {
+            status = STATUS_IO_TIMEOUT;
+            goto rollback;
+        }
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+    }
+    if (!NT_SUCCESS(status))
+        goto rollback;
+    if (StopRequested != NULL &&
+        InterlockedCompareExchange(StopRequested, 0, 0) != 0) {
+        status = STATUS_CANCELLED;
+        goto rollback;
+    }
     status = AgxkmdSubmissionPublicationStagePreDoorbellLocked(
         Dev, &reservation, completion, ownerSlot, queue.priority,
         &Dev->PreparedSubmissionPublication[slot]);
