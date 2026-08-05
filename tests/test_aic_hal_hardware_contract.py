@@ -49,6 +49,189 @@ class FastIpiPublicationModel:
         if self.pending:
             self.rings += 1
 
+    def spend_transport_on_forwarded_line(self, rearm: bool):
+        """Consume one wake without consuming the published IPI class."""
+        if rearm and self.pending:
+            self.rings += 1
+
+
+class FastIpiArbitrationModel:
+    """Model the IPI/device-lock inversion observed in the 0x1DB capture."""
+
+    def __init__(self):
+        self.ipi_pending = True
+        self.forward_pending = True
+        self.device_lock_held_by_rendezvous_cpu = True
+        self.joined_rendezvous = False
+        self.blocked_on_device_lock = False
+
+    def accept_transport(self, ipi_first: bool):
+        if ipi_first and self.ipi_pending:
+            self.ipi_pending = False
+            self.joined_rendezvous = True
+            return "ipi"
+        if self.forward_pending:
+            self.forward_pending = False
+            self.blocked_on_device_lock = (
+                self.device_lock_held_by_rendezvous_cpu
+            )
+            return "forward"
+        if self.ipi_pending:
+            self.ipi_pending = False
+            self.joined_rendezvous = True
+            return "ipi"
+        return None
+
+
+class FastIpiRetryTransactionModel:
+    """Model m1n1 generation ownership through the Windows controller EOI."""
+
+    def __init__(self):
+        self.generation = 0
+        self.deliverable = False
+        self.retry_armed = False
+        self.hv_inflight = None
+        self.hal_transport = None
+        self.hal_active = None
+        self.physical_commits = 0
+
+    def publish(self):
+        self.deliverable = True
+
+    def arm_retry(self):
+        if self.hv_inflight is not None:
+            self.retry_armed = True
+
+    def begin_event(self):
+        if self.hv_inflight is not None and self.retry_armed:
+            self.retry_armed = False
+            return self.hv_inflight
+        if self.hv_inflight is not None or not self.deliverable:
+            return None
+        self.deliverable = False
+        self.generation = (self.generation + 1) & 0x7F
+        self.hv_inflight = self.generation
+        return self.hv_inflight
+
+    def _commit_transport(self, keep_active):
+        assert self.hv_inflight == self.hal_transport
+        self.hv_inflight = None
+        self.retry_armed = False
+        self.physical_commits += 1
+        if not keep_active:
+            self.hal_transport = None
+
+    def accept(self, raw, regress_early_replay_commit=False):
+        if self.hal_active == raw:
+            if self.hal_transport != raw:
+                return "fatal"
+            if regress_early_replay_commit:
+                self._commit_transport(keep_active=True)
+            return "spurious"
+        if self.hal_transport is not None:
+            return "fatal"
+        self.hal_transport = raw
+        self.hal_active = raw
+        return "line"
+
+    def eoi(self):
+        assert self.hal_active == self.hal_transport
+        self._commit_transport(keep_active=False)
+        self.hal_active = None
+
+
+class ActiveTokenSetModel:
+    """Model exact-token EOI when Windows completes events out of order."""
+
+    def __init__(self):
+        self.active = []
+        self.out_of_order = 0
+        self.mismatches = 0
+
+    def accept(self, kind, raw):
+        self.active.append((kind, raw))
+
+    def eoi(self, raw):
+        match = next(
+            (
+                index
+                for index in range(len(self.active) - 1, -1, -1)
+                if self.active[index][1] == raw
+            ),
+            None,
+        )
+        if match is None:
+            self.mismatches += 1
+            return None
+        if match != len(self.active) - 1:
+            self.out_of_order += 1
+        return self.active.pop(match)
+
+
+class Aic2AdmissionModel:
+    """Model global AIC2 masking versus per-CPU Windows IRQL."""
+
+    def __init__(self, priorities, allowed, line_priority):
+        self.priorities = list(priorities)
+        self.allowed = allowed
+        self.line_priority = line_priority
+        self.enabled = True
+        self.active = False
+        self.priority_masked = False
+        self.masked = False
+        self.writes = 0
+
+    def service_mask(self):
+        return sum(
+            1 << cpu
+            for cpu, priority in enumerate(self.priorities)
+            if self.allowed & (1 << cpu)
+            and self.line_priority > priority
+        )
+
+    def program(self, force, hardware_masked=False):
+        blocked = self.enabled and self.service_mask() == 0
+        changed = blocked != self.priority_masked
+        self.priority_masked = blocked
+        should_signal = self.enabled and not self.active and not blocked
+        if self.active and not force:
+            return
+        if hardware_masked and not should_signal:
+            return
+        if force or changed:
+            self.masked = not should_signal
+            self.writes += 1
+
+    def set_priority(self, cpu, priority):
+        old = self.priorities[cpu]
+        self.priorities[cpu] = priority
+        crossed = ((self.line_priority > old) !=
+                   (self.line_priority > priority))
+        if crossed and self.allowed & (1 << cpu):
+            self.program(force=False)
+
+    def accept(self, cpu):
+        self.masked = True  # EVENT acknowledgement auto-masks the source.
+        self.active = True
+        service = self.service_mask()
+        if service & (1 << cpu):
+            return ("local", cpu)
+        remote = service & ~(1 << cpu)
+        if remote:
+            target = (remote & -remote).bit_length() - 1
+            return ("forward", target)
+        self.active = False
+        self.program(force=True, hardware_masked=True)
+        return ("defer", None)
+
+    def eoi(self):
+        self.active = False
+        self.program(force=True, hardware_masked=True)
+
+
+def has_active_ipi_token(stack, raw):
+    return any(kind == "ipi" and token == raw for kind, token in stack)
+
 
 def function_body(source: str, name: str, next_name: str) -> str:
     try:
@@ -77,11 +260,21 @@ class AicHalHardwareContractTests(unittest.TestCase):
         cls.issue_ipi = function_body(
             cls.source, "NtasiIssuePreparedFastIpi", "NtasiQueueFastIpi"
         ).split("\nstatic NTSTATUS", 1)[0]
+        rearm_start = cls.source.index("\nNtasiRearmPendingWork(")
+        rearm_end = cls.source.index(
+            "\nstatic VOID NtasiResetForwardingState", rearm_start
+        )
+        cls.rearm_pending = cls.source[rearm_start:rearm_end]
         cls.queue_ipi = function_body(
             cls.source, "NtasiQueueFastIpi", "NtasiPopPendingIpiClass"
         )
         cls.queue_local = function_body(
             cls.source, "NtasiQueueLocalRequest", "NtasiPopPendingLocalRequest"
+        )
+        cls.forward_owned = function_body(
+            cls.source,
+            "NtasiTryForwardOwnedHardwareLine",
+            "static ULONG NtasiCurrentProcessor",
         )
         cls.capture_carrier = function_body(
             cls.source,
@@ -98,6 +291,14 @@ class AicHalHardwareContractTests(unittest.TestCase):
             "AppleAicSetLineState",
             "static VOID AppleAicSetPriority",
         )
+        priority_start = cls.source.index(
+            "\nstatic VOID AppleAicSetPriority(",
+            cls.source.index("\nAppleAicSetLineState("),
+        )
+        priority_end = cls.source.index(
+            "\nstatic NTSTATUS\nNtasiPrepareFastIpi", priority_start
+        )
+        cls.set_priority = cls.source[priority_start:priority_end]
         accept_start = cls.source.index("\nAppleAicAcceptAndGetSource(")
         eoi_start = cls.source.index(
             "\nstatic VOID AppleAicEndOfInterrupt(", accept_start
@@ -195,12 +396,13 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertEqual(model.pending, 1 << 1)
         self.assertEqual(model.rings, rings_before_eoi + 1)
 
-    def test_aliased_carrier_lines_do_not_use_aic1_priority_gating_on_aic2(self):
-        self.assertGreaterEqual(
-            self.capture_carrier.count("NtasiLineStateShouldSignal"),
-            2,
+    def test_aliased_carrier_lines_use_full_mask_admission_on_aic2(self):
+        self.assertIn("NtasiRecordLineTarget", self.capture_carrier)
+        self.assertIn(
+            "NtasiProgramLineAdmission(Context, FlatIrq, TRUE, FALSE)",
+            self.capture_carrier,
         )
-        self.assertIn("Context->Layout.has_explicit_target", self.capture_carrier)
+        self.assertIn("NtasiLineServiceMask", self.source)
 
     def test_aic2_does_not_invent_a_cpu0_target(self):
         self.assertIn("NTASI_AIC_NO_TARGET_CPU", self.source)
@@ -218,27 +420,135 @@ class AicHalHardwareContractTests(unittest.TestCase):
         explicit = self.replay_carrier.index(
             "if (Context->Layout.has_explicit_target)"
         )
-        self.assertNotIn("NtasiLineMaySignal", self.replay_carrier[:explicit])
-        self.assertIn("NtasiLineMaySignal", self.replay_carrier[explicit:])
+        admission = self.replay_carrier.index(
+            "NtasiProgramLineAdmission", explicit
+        )
+        self.assertGreater(admission, explicit)
+
+    def test_aic2_global_admission_forwards_to_a_serviceable_cpu(self):
+        model = Aic2AdmissionModel(
+            priorities=[13, 0], allowed=0b11, line_priority=11
+        )
+        self.assertEqual(model.accept(0), ("forward", 1))
+        self.assertTrue(model.active)
+        self.assertTrue(model.masked)
+
+    def test_priority_drop_releases_a_deferred_source(self):
+        model = Aic2AdmissionModel(
+            priorities=[13, 13], allowed=0b11, line_priority=11
+        )
+        self.assertEqual(model.accept(0), ("defer", None))
+        self.assertTrue(model.priority_masked)
+        self.assertTrue(model.masked)
+        self.assertEqual(model.writes, 0)
+        model.set_priority(1, 0)
+        self.assertFalse(model.priority_masked)
+        self.assertFalse(model.masked)
+        self.assertEqual(model.writes, 1)
+
+    def test_irql_transition_cannot_unmask_an_active_source(self):
+        model = Aic2AdmissionModel(
+            priorities=[13, 0], allowed=0b11, line_priority=11
+        )
+        self.assertEqual(model.accept(0), ("forward", 1))
+        writes_at_accept = model.writes
+        model.set_priority(1, 13)
+        model.set_priority(1, 0)
+        self.assertTrue(model.masked)
+        self.assertEqual(model.writes, writes_at_accept)
+        model.eoi()
+        self.assertFalse(model.masked)
+
+    def test_set_priority_scans_only_connected_lines_without_mmio_reads(self):
+        self.assertIn("gNtasiConnectedLineCount", self.set_priority)
+        self.assertIn("gNtasiConnectedLines[Index]", self.set_priority)
+        self.assertNotIn("Context->Layout.nr_irq", self.set_priority)
+        self.assertNotIn("NtasiReconcileMaskWindow", self.source)
+        self.assertNotIn("READ_REGISTER_ULONG", self.set_priority)
 
     def test_fast_ipi_is_active_until_controller_eoi(self):
-        retry = self.accept.index("raw_event == Raw")
-        local_pop = self.accept.index("NtasiPopPendingLocalRequest", retry)
-        pop = self.accept.index("NtasiPopPendingIpiClass", local_pop)
-        begin = self.accept.index("ntasi_aic_native_begin_ipi_event", pop)
-        self.assertLess(retry, local_pop)
-        self.assertLess(local_pop, pop)
+        retry = self.accept.index("NtasiHasActiveFastIpiToken")
+        pop = self.accept.index("NtasiPopPendingIpiClass", retry)
+        local_pop = self.accept.index("NtasiPopPendingLocalRequest", pop)
+        begin = self.accept.index("ntasi_aic_native_begin_ipi_event", local_pop)
+        self.assertLess(retry, pop)
+        self.assertLess(pop, local_pop)
         self.assertLess(pop, begin)
         self.assertIn("NTASI_AIC_EVENT_TYPE_IPI", self.eoi)
-        self.assertIn("*Active = (struct ntasi_aic_native_active_event){0}", self.eoi)
+        self.assertIn("NtasiRemoveActiveEvent", self.eoi)
         self.assertIn("NtasiFinishFastIpiTransport", self.eoi)
-        self.assertIn("InterlockedCompareExchange(&Context->PendingIpiMask[Cpu]", self.eoi)
+        self.assertIn("NtasiRearmPendingWork(Context, Cpu)", self.eoi)
         self.assertIn(
-            "InterlockedCompareExchange(&Context->PendingLocalRequestMask[Cpu]",
-            self.eoi,
+            "InterlockedCompareExchange(&Context->PendingIpiMask[Cpu]",
+            self.rearm_pending,
+        )
+        self.assertIn(
+            "&Context->PendingLocalRequestMask[Cpu]",
+            self.rearm_pending,
         )
 
-    def test_nested_interrupts_use_a_per_cpu_lifo_token_stack(self):
+    def test_retry_finds_an_ipi_below_a_nested_hardware_token(self):
+        raw_ipi = 0x01020004
+        stack = [("ipi", raw_ipi), ("hardware", 0x00010728)]
+        self.assertTrue(has_active_ipi_token(stack, raw_ipi))
+        self.assertFalse(has_active_ipi_token(stack, raw_ipi + 1))
+
+        helper_start = self.source.index("\nNtasiHasActiveFastIpiToken(")
+        helper_end = self.source.index(
+            "\nstatic BOOLEAN NtasiBeginFastIpiTransport", helper_start
+        )
+        helper = self.source[helper_start:helper_end]
+        self.assertIn("for (Index = 0; Index < Depth; ++Index)", helper)
+        self.assertIn("Active->raw_event == RawEvent", helper)
+        self.assertIn(
+            "NtasiHasActiveFastIpiToken(Context, Cpu, Depth, Raw)",
+            self.accept,
+        )
+        self.assertNotIn(
+            "Context->Active[Cpu][Depth - 1].raw_event == Raw",
+            self.accept,
+        )
+
+    def test_retry_cannot_commit_beneath_the_original_windows_eoi(self):
+        regressed = FastIpiRetryTransactionModel()
+        regressed.publish()
+        first = regressed.begin_event()
+        self.assertEqual(regressed.accept(first), "line")
+        regressed.publish()
+        regressed.arm_retry()
+        self.assertEqual(
+            regressed.accept(
+                regressed.begin_event(), regress_early_replay_commit=True
+            ),
+            "spurious",
+        )
+        second = regressed.begin_event()
+        self.assertEqual(regressed.accept(second), "fatal")
+
+        fixed = FastIpiRetryTransactionModel()
+        fixed.publish()
+        first = fixed.begin_event()
+        self.assertEqual(fixed.accept(first), "line")
+        fixed.publish()
+        fixed.arm_retry()
+        self.assertEqual(fixed.accept(fixed.begin_event()), "spurious")
+        self.assertIsNone(fixed.begin_event())
+        self.assertEqual(fixed.physical_commits, 0)
+        fixed.eoi()
+        self.assertEqual(fixed.physical_commits, 1)
+        second = fixed.begin_event()
+        self.assertNotEqual(second, first)
+        self.assertEqual(fixed.accept(second), "line")
+
+        replay_start = self.accept.index(
+            "if (NtasiHasActiveFastIpiToken(Context, Cpu, Depth, Raw))"
+        )
+        replay_end = self.accept.index("PoppedClass = FALSE", replay_start)
+        replay = self.accept[replay_start:replay_end]
+        self.assertIn("NtasiOwnsFastIpiTransport(Cpu, Raw)", replay)
+        self.assertNotIn("NtasiCommitFastIpiTransport", replay)
+
+    def test_nested_interrupts_use_a_bounded_exact_token_set(self):
         header = (
             REPO
             / "drivers/AicHal/HalExtAppleInterruptController.h"
@@ -251,8 +561,37 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn("ActiveDepth[NTASI_AIC_MAX_CPUS]", header)
         self.assertIn("Active = &Context->Active[Cpu][Depth]", self.accept)
         self.assertIn("Context->ActiveDepth[Cpu] = Depth + 1", self.accept)
-        self.assertIn("Active = &Context->Active[Cpu][Depth - 1]", self.eoi)
-        self.assertIn("Context->ActiveDepth[Cpu] = Depth - 1", self.eoi)
+        self.assertIn("NtasiFindActiveEvent", self.eoi)
+        self.assertIn("NtasiRemoveActiveEvent", self.eoi)
+        self.assertIn("MatchIndex != Depth - 1", self.eoi)
+        self.assertNotIn(
+            "Active = &Context->Active[Cpu][Depth - 1]", self.eoi
+        )
+
+    def test_outer_ipi_eoi_preserves_a_nested_hardware_owner(self):
+        model = ActiveTokenSetModel()
+        ipi = 0x61040001
+        hardware = 0x00010728
+        model.accept("ipi", ipi)
+        model.accept("hardware", hardware)
+
+        self.assertEqual(model.eoi(ipi), ("ipi", ipi))
+        self.assertEqual(model.active, [("hardware", hardware)])
+        self.assertEqual(model.out_of_order, 1)
+        self.assertEqual(model.mismatches, 0)
+
+        self.assertEqual(model.eoi(hardware), ("hardware", hardware))
+        self.assertEqual(model.active, [])
+
+    def test_unknown_eoi_token_preserves_every_active_owner(self):
+        model = ActiveTokenSetModel()
+        model.accept("ipi", 0x61040001)
+        model.accept("hardware", 0x00010728)
+        before = list(model.active)
+
+        self.assertIsNone(model.eoi(0xDEADBEEF))
+        self.assertEqual(model.active, before)
+        self.assertEqual(model.mismatches, 1)
 
     def test_compatibility_timer_bridge_does_not_publish_aic_token(self):
         bridge_start = self.accept.index(
@@ -271,7 +610,10 @@ class AicHalHardwareContractTests(unittest.TestCase):
     def test_classless_redundant_ipi_transport_is_retired(self):
         carrier = self.accept.index("Result.ipi_carrier")
         carrier_class = self.accept.index("IpiClass = 0", carrier)
-        no_class = self.accept.index("!NtasiPopPendingIpiClass")
+        no_class = self.accept.index(
+            "Fast-IPI writes are deliberately redundant wake edges",
+            carrier_class,
+        )
         commit = self.accept.index("NtasiCommitFastIpiTransport", no_class)
         spurious = self.accept.index("return InterruptBeginSpurious", commit)
         self.assertLess(carrier, carrier_class)
@@ -280,6 +622,50 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertLess(commit, spurious)
         self.assertIn("ARM64_SYSREG(3, 5, 15, 1, 1)", self.source)
         self.assertIn("NTASI_AIC_IPI_PENDING", self.source)
+
+    def test_forwarded_line_cannot_spend_the_last_ipi_wake(self):
+        model = FastIpiPublicationModel()
+        self.assertTrue(model.publish(0))
+        rings_before_accept = model.rings
+        model.spend_transport_on_forwarded_line(rearm=True)
+        self.assertEqual(model.pending, 1)
+        self.assertEqual(model.rings, rings_before_accept + 1)
+        self.assertEqual(model.accept(), 0)
+
+        forward_pop = self.accept.index("NtasiPopForwardedLine")
+        forward_return = self.accept.index(
+            "return InterruptBeginLine", forward_pop
+        )
+        forward_path = self.accept[forward_pop:forward_return]
+        commit = forward_path.index("NtasiCommitFastIpiTransport")
+        rearm = forward_path.index("NtasiRearmPendingWork")
+        self.assertLess(commit, rearm)
+        self.assertIn("NtasiRearmPendingWork(Context, Cpu)", self.eoi)
+
+    def test_ipi_rendezvous_preempts_forwarded_device_work(self):
+        regressed = FastIpiArbitrationModel()
+        self.assertEqual(regressed.accept_transport(ipi_first=False),
+                         "forward")
+        self.assertTrue(regressed.blocked_on_device_lock)
+        self.assertTrue(regressed.ipi_pending)
+        self.assertFalse(regressed.joined_rendezvous)
+
+        fixed = FastIpiArbitrationModel()
+        self.assertEqual(fixed.accept_transport(ipi_first=True), "ipi")
+        self.assertTrue(fixed.joined_rendezvous)
+        self.assertFalse(fixed.blocked_on_device_lock)
+        self.assertTrue(fixed.forward_pending)
+
+        ipi_begin = self.accept.index(
+            "if (Result.kind == NTASI_AIC_NATIVE_BEGIN_IPI)"
+        )
+        ipi_end = self.accept.index(
+            "if (Result.flat_irq == NTASI_AIC_LINE_TIMER_VIRT", ipi_begin
+        )
+        ipi_path = self.accept[ipi_begin:ipi_end]
+        pop_ipi = ipi_path.index("NtasiPopPendingIpiClass")
+        pop_forward = ipi_path.index("NtasiPopForwardedLine")
+        self.assertLess(pop_ipi, pop_forward)
 
     def test_processor_local_events_never_claim_hardware_eoi_stack(self):
         begin_start = self.native_source.index("ntasi_aic_native_begin_event(")
@@ -303,13 +689,24 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn("NTASI_AIC_FORWARD_CONTROL_GENERATION_MASK", self.source)
         self.assertIn("NtasiTryAcquireForwardProducerLock", self.source)
         self.assertIn("Entry->RawEvent == RawEvent", self.source)
+        self.assertIn("NtasiReclaimForwardedLine(", self.forward_owned)
         self.assertIn(
-            "NtasiReclaimForwardedLine(ForwardCpu, ForwardSlot, Raw,",
-            self.accept,
+            "ForwardCpu, ForwardSlot, RawEvent,", self.forward_owned
         )
-        self.assertIn("ForwardGeneration", self.accept)
-        self.assertIn("ForwardDuplicate", self.accept)
-        self.assertIn("dispatch the duplicate locally", self.accept)
+        self.assertIn("ForwardGeneration", self.forward_owned)
+        self.assertIn("ForwardDuplicate", self.forward_owned)
+        self.assertIn("else if (ForwardDuplicate)", self.forward_owned)
+
+    def test_forward_target_revalidates_irql_before_dispatch(self):
+        pop = self.accept.index("NtasiPopForwardedLine")
+        adopt = self.accept.index(
+            ".raw_event = ForwardedRaw", pop
+        )
+        path = self.accept[pop:adopt]
+        self.assertIn("NtasiLineServiceMask(Context, ForwardedIrq)", path)
+        self.assertIn("NtasiTryForwardOwnedHardwareLine", path)
+        self.assertIn("NtasiReleaseHardwareLine(ForwardedIrq)", path)
+        self.assertIn("NtasiProgramLineAdmission", path)
 
     def test_fast_ipi_commit_is_raw_token_and_type_aware(self):
         commit_start = self.source.rindex(
@@ -322,10 +719,13 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn("NTASI_AIC_EVENT_TYPE_IPI", commit)
         self.assertIn("NtasiIpiTransportControlRaw(Control) != RawEvent", commit)
         self.assertIn("InterlockedCompareExchange64", commit)
-        self.assertIn("NTASI_AIC_IPI_TRANSPORT_COMMITTED", commit)
+        self.assertNotIn("KeepActive", commit)
+        self.assertNotIn("NTASI_AIC_IPI_TRANSPORT_COMMITTED", self.source)
 
     def test_native_aic_transaction_diagnostics_are_silent_and_token_aware(self):
         self.assertIn("gNtasiAicEoiMismatchCount", self.source)
+        self.assertIn("gNtasiAicEoiOutOfOrderCount", self.source)
+        self.assertIn("gNtasiAicEoiLastMatchIndex", self.source)
         self.assertIn("gNtasiAicEoiLastExpectedRaw", self.source)
         self.assertIn("gNtasiAicIpiReplayCount", self.source)
         self.assertIn("NTASI_AIC_DIAG_INC(gNtasiAicEoiCount)", self.eoi)

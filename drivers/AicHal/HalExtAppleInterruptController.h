@@ -205,10 +205,12 @@ typedef struct _NTASI_AIC_CONTEXT {
     struct ntasi_aic_native_firmware Firmware;
     struct ntasi_aic_native_layout Layout;
     /*
-     * Interrupts may nest between AcceptAndGetSource and EOI.  AIC EVENT is
+     * Interrupts may nest between AcceptAndGetSource and EOI. AIC EVENT is
      * destructive and auto-masks each accepted hardware source, so every
-     * acknowledge token must survive until its matching, LIFO EOI.  One slot
-     * per CPU loses the outer token (or rejects the inner EVENT as fatal).
+     * acknowledge token must survive until its matching EOI. Windows does
+     * not guarantee LIFO controller-EOI order: it can EOI an outer IPI while
+     * a later hardware token remains active. Keep a bounded per-CPU token set;
+     * removal compacts the live prefix without changing the other owners.
      */
     struct ntasi_aic_native_active_event
         Active[NTASI_AIC_MAX_CPUS][NTASI_AIC_MAX_ACTIVE_DEPTH];
