@@ -179,6 +179,14 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         self.assertNotIn("ntasi_asc_receive", body[before:after])
         self.assertNotIn("KeStallExecutionProcessor", body[before:after])
 
+    def test_gpu_uses_single_run_then_m1n1_init_wire_sequence(self):
+        rtkit = (DRIVER / "rtkit.c").read_text()
+        start = function_body(rtkit, "AgxkmdRtkitPlatformStartAsc")
+        initialize = function_body(rtkit, "AgxkmdRtkitPlatformInitialize")
+        self.assertEqual(start.count("ntasi_asc_cpu_start("), 1)
+        self.assertIn("NTASI_RTKIT_BOOT_MODE_WAKE", initialize)
+        self.assertNotIn("NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED", initialize)
+
     def test_stage_enum_is_documented_as_append_only(self):
         self.assertIn("APPENDED, NEVER INSERTED", self.header)
         self.assertIn("APPLE_AGX_GPU_STAGE_D0_ENTRY_SUCCEEDED = 15",

@@ -560,15 +560,15 @@ AgxkmdRtkitPlatformInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
         AGXKMD_RTKIT_POLL_LIMIT);
     if (rc != NTASI_AGX_RTKIT_TRANSPORT_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    /* ASC was released by AgxkmdRtkitPlatformStartAsc() before this
-     * transport was created. Asahi's GPU path has the same ownership boundary:
-     * it starts ASC before constructing the GPU RTKit manager
-     * (drivers/gpu/drm/asahi/driver.rs:167-173), then apple_rtkit_boot() waits
-     * for HELLO/endpoint map without touching CPU_CONTROL or sending IOP INIT.
-     * Do not let the shared runtime's historical m1n1 blend release this live
-     * core a second time. */
+    /* AgxkmdRtkitPlatformStartAsc() already performed the one RUN write, so
+     * the runtime must not perform a second one. This boot chain is not the
+     * Linux GPU cold boundary, though: J414s arrives with four inherited A2I
+     * entries and does not emit HELLO after RUN alone. m1n1's hardware-proven
+     * rtkit_boot_internal() performs RUN followed by IOP INIT. Selecting WAKE
+     * here produces that exact wire sequence -- no duplicate RUN, one INIT --
+     * and then enters the common HELLO/endpoint-map handshake. */
     Dev->RtkitTransport.rtkit.boot_mode =
-        NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED;
+        NTASI_RTKIT_BOOT_MODE_WAKE;
     Dev->RtkitInitialized = TRUE;
     return STATUS_SUCCESS;
 }
