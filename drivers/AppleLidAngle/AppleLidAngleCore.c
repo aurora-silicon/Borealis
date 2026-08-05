@@ -308,3 +308,90 @@ int ntasi_las_sensor_ingest(struct ntasi_las_sensor *sensor,
     sensor->samples_published++;
     return NTASI_LAS_OK;
 }
+
+/* -- the announced-service name table ------------------------------------ */
+
+void ntasi_las_name_table_init(struct ntasi_las_name_table *table)
+{
+    size_t slot;
+    size_t i;
+
+    if (table == NULL)
+        return;
+
+    for (slot = 0; slot < NTASI_LAS_ANNOUNCE_NAME_SLOTS; slot++) {
+        for (i = 0; i < NTASI_LAS_ANNOUNCE_NAME_MAX; i++)
+            table->names[slot][i] = '\0';
+    }
+    table->count = 0;
+    table->dropped = 0;
+}
+
+/*
+ * Compare a candidate against a stored slot.  The slot is NUL-padded to the
+ * full wire width, so a match requires every byte past `length` to be NUL --
+ * otherwise "las" would match a stored "lasagne".
+ */
+static bool ntasi_las_name_slot_equals(const char *slot, const char *name, size_t length)
+{
+    size_t i;
+
+    for (i = 0; i < length; i++) {
+        if (slot[i] != name[i])
+            return false;
+    }
+    for (; i < NTASI_LAS_ANNOUNCE_NAME_MAX; i++) {
+        if (slot[i] != '\0')
+            return false;
+    }
+    return true;
+}
+
+bool ntasi_las_name_table_contains(const struct ntasi_las_name_table *table,
+                                   const char *name, size_t length)
+{
+    uint32_t slot;
+
+    if (table == NULL || name == NULL)
+        return false;
+    if (length == 0 || length > NTASI_LAS_ANNOUNCE_NAME_MAX)
+        return false;
+
+    for (slot = 0; slot < table->count; slot++) {
+        if (ntasi_las_name_slot_equals(table->names[slot], name, length))
+            return true;
+    }
+    return false;
+}
+
+int ntasi_las_name_table_record(struct ntasi_las_name_table *table, const char *name,
+                                size_t length)
+{
+    size_t i;
+
+    if (table == NULL || name == NULL)
+        return NTASI_LAS_ERR_ARGUMENT;
+    if (length == 0 || length > NTASI_LAS_ANNOUNCE_NAME_MAX)
+        return NTASI_LAS_ERR_MALFORMED;
+
+    /* A re-announcement is normal and must not consume a slot. */
+    if (ntasi_las_name_table_contains(table, name, length))
+        return NTASI_LAS_OK;
+
+    if (table->count >= NTASI_LAS_ANNOUNCE_NAME_SLOTS) {
+        /*
+         * Counted rather than ignored: a full table means this machine
+         * announces more services than anyone expected, which is itself the
+         * answer to the question the table exists to ask.
+         */
+        table->dropped++;
+        return NTASI_LAS_ERR_CAPACITY;
+    }
+
+    for (i = 0; i < length; i++)
+        table->names[table->count][i] = name[i];
+    for (; i < NTASI_LAS_ANNOUNCE_NAME_MAX; i++)
+        table->names[table->count][i] = '\0';
+    table->count++;
+    return NTASI_LAS_OK;
+}

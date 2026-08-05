@@ -46,6 +46,9 @@ static const struct field fields[] = {
     FIELD(observed_raw_min),  FIELD(observed_raw_max),
     FIELD(last_raw),          FIELD(sensor_state),
     FIELD(reserved2),         FIELD(reserved3),
+    /* appended in v2 */
+    FIELD(announced_name_count),  FIELD(announced_names_dropped),
+    FIELD(announced_names),
 };
 
 /*
@@ -83,6 +86,9 @@ static void test_byte_level_round_trip(void)
     out.sram_physical = UINT64_C(0x00000002a6c00000);
     out.las_endpoint = 0x24;
     out.las_channel = 0x2000000;
+    out.announced_name_count = 2;
+    memcpy(out.announced_names[0], "aop-audio", 9);
+    memcpy(out.announced_names[1], "las", 3);
     out.observed_raw_min = 3;
     out.observed_raw_max = 131;
     out.scale_numerator = 100;
@@ -96,6 +102,15 @@ static void test_byte_level_round_trip(void)
     assert(in.sram_physical == UINT64_C(0x00000002a6c00000));
     assert(in.las_endpoint == 0x24);
     assert(in.observed_raw_max == 131);
+    assert(in.announced_name_count == 2);
+    assert(memcmp(in.announced_names[0], "aop-audio", 9) == 0);
+    /*
+     * NUL-padded, not NUL-terminated: byte 9 onward must be zero, and a
+     * decoder that treats the slot as a C string only works by accident.
+     */
+    assert(in.announced_names[0][9] == '\0');
+    assert(memcmp(in.announced_names[1], "las", 3) == 0);
+    assert(in.announced_names[2][0] == '\0');
 }
 
 static void test_constants_decode_to_their_documented_ascii(void)
@@ -164,6 +179,28 @@ static void test_flags_are_distinct_single_bits(void)
     assert((APPLE_LID_ANGLE_TELEMETRY_STICKY_FLAGS & ~seen) == 0);
 }
 
+/*
+ * v2 appended to v1; it did not rearrange it.  Every offset the v1 layout
+ * declared must still hold, or a decoder generated from the committed v1
+ * layout.json would read the right bytes under the wrong names.
+ */
+static void test_v2_is_a_pure_append(void)
+{
+    assert(APPLE_LID_ANGLE_TELEMETRY_VERSION == 2u);
+    /* Spot-check the v1 boundary fields, first, last and either side of it. */
+    assert(offsetof(record_t, samples_received) == 0u);
+    assert(offsetof(record_t, signature) == 64u);
+    assert(offsetof(record_t, success_marker) == 84u);
+    assert(offsetof(record_t, las_endpoint) == 176u);
+    assert(offsetof(record_t, reserved3) == 183u);
+    /* v1 ended at 184; v2 begins exactly there. */
+    assert(offsetof(record_t, announced_name_count) == 184u);
+    assert(sizeof(record_t) == 512u);
+    /* The reserves were left alone rather than repurposed. */
+    assert(offsetof(record_t, reserved0) == 168u);
+    assert(offsetof(record_t, reserved1) == 172u);
+}
+
 int main(void)
 {
     test_no_implicit_padding();
@@ -171,6 +208,7 @@ int main(void)
     test_constants_decode_to_their_documented_ascii();
     test_stage_enum_is_monotonic();
     test_flags_are_distinct_single_bits();
+    test_v2_is_a_pure_append();
     printf("AppleLidAngleTelemetryTests: PASS\n");
     return 0;
 }

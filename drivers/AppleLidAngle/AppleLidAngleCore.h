@@ -341,4 +341,56 @@ int ntasi_las_sensor_ingest(struct ntasi_las_sensor *sensor,
 /* Record a malformed payload without disturbing the change filter. */
 void ntasi_las_sensor_note_malformed(struct ntasi_las_sensor *sensor);
 
+/* -- the announced-service name table ------------------------------------ */
+
+/*
+ * WHY THIS EXISTS.  The single most useful thing one hardware session can
+ * report about the AOP is *which EPIC services this machine's firmware
+ * actually announces*.  Counting them (`services_announced`) says the
+ * coprocessor is talking; naming them says what it is offering, and that is
+ * the input that decides whether an AOP bus driver is worth building at all
+ * (drivers/AppleAopBus/README.md).
+ *
+ * It is free to collect: the driver already parses every announcement in order
+ * to find "las", and every name it currently sees is discarded.
+ *
+ * Names are stored as the wire field stores them -- at most 20 bytes, NOT
+ * NUL-terminated, NUL-padded (aop.rs:105-113 declares `name: [u8; 20]`).  A
+ * fixed-width table copies straight into the REG_BINARY record without a
+ * second encoding to get wrong.
+ *
+ * Capacity is 16, matching NTASI_AOP_BUS_MAX_SERVICES so the two agree about
+ * how many services are conceivable.  `dropped` counts what would not fit, so
+ * a table that is too small says so rather than silently truncating the
+ * answer.
+ */
+#define NTASI_LAS_ANNOUNCE_NAME_MAX   20u
+#define NTASI_LAS_ANNOUNCE_NAME_SLOTS 16u
+
+struct ntasi_las_name_table {
+    char     names[NTASI_LAS_ANNOUNCE_NAME_SLOTS][NTASI_LAS_ANNOUNCE_NAME_MAX];
+    uint32_t count;
+    uint32_t dropped;
+};
+
+void ntasi_las_name_table_init(struct ntasi_las_name_table *table);
+
+/* True when `name` is already in the table.  Comparison is over the wire
+ * length, so "las" and "las\0..." are the same name and "la" is not. */
+bool ntasi_las_name_table_contains(const struct ntasi_las_name_table *table,
+                                   const char *name, size_t length);
+
+/*
+ * Record a name if it is not already present.  Returns NTASI_LAS_OK whether it
+ * was added or was already there -- a re-announcement is not an error and must
+ * not fill the table.  Returns:
+ *   ERR_ARGUMENT  a NULL name or table;
+ *   ERR_MALFORMED an empty name, or one longer than the 20-byte wire field
+ *                 (which cannot have come off the wire);
+ *   ERR_CAPACITY  a new name with no free slot -- `dropped` is incremented so
+ *                 the shortfall is visible in telemetry.
+ */
+int ntasi_las_name_table_record(struct ntasi_las_name_table *table, const char *name,
+                                size_t length);
+
 #endif /* NTASI_APPLE_LID_ANGLE_CORE_H */

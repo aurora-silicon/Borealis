@@ -52,7 +52,27 @@ Provider = %ProviderName%
 ;     coexist.  They cannot: they describe the same coprocessor and the same
 ;     mailbox, and exactly one may be published per firmware build.  See
 ;     README.md.
-DriverVer = 08/05/2026,0.1.0.0
+;
+; 0.2.0.0 (2026-08-05): telemetry record v1 -> v2, a pure append.  The driver
+; now records the NAME of every EPIC service the coprocessor announces, not
+; just how many there were.  STILL NOT MEASURED ON HARDWARE -- this changes
+; what the first session will be able to report, not what is known.
+;
+; Why it is worth 328 bytes of registry: `services_announced` says the AOP is
+; talking; `announced_names` says what it is offering.  That is the single
+; input deciding whether an AOP bus driver is worth building
+; (drivers/AppleAopBus/README.md), and it is free to collect -- the driver
+; already parses every announcement to find "las" and previously discarded
+; every name it saw.  Expected to contain some subset of "aop-audio", "las",
+; "als"; anything else is a genuinely new finding about this machine.
+;
+; Every v1 offset and every v1 field meaning is unchanged and the registry
+; value name is unchanged; the record grew from 184 to 512 bytes.  No v1
+; record was ever written by hardware, so there is nothing to migrate -- the
+; version is bumped anyway because the committed layout.json describing v1
+; could already have produced a decoder, and that decoder must be able to tell
+; the two records apart rather than silently misreading a longer one.
+DriverVer = 08/05/2026,0.2.0.0
 CatalogFile = AppleLidAngle.cat
 PnpLockdown = 1
 

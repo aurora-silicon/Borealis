@@ -37,7 +37,14 @@
  *      `las_endpoint`/`las_channel` are what change that: a non-zero endpoint
  *      is a value only the coprocessor can produce.
  *
- *   3. THE UNIT OF THE ANGLE BYTE IS AN ASSUMPTION.  Asahi publishes the
+ *   3. WHICH EPIC SERVICES THIS FIRMWARE ANNOUNCES.  `services_announced`
+ *      says the coprocessor is talking; `announced_names` says what it is
+ *      offering.  That is the single input deciding whether an AOP bus driver
+ *      is worth building (drivers/AppleAopBus/README.md), and it is free to
+ *      collect: the driver already parses every announcement to find "las"
+ *      and currently discards every name it sees.
+ *
+ *   4. THE UNIT OF THE ANGLE BYTE IS AN ASSUMPTION.  Asahi publishes the
  *      sensor as IIO_ANGL with RAW and no scale, so nothing upstream states
  *      that the byte is degrees (AppleLidAngleCore.h says so at length).
  *      `observed_raw_min` and `observed_raw_max` settle it in one session:
@@ -61,12 +68,21 @@
 #define APPLE_LID_ANGLE_TELEMETRY_SIGNATURE UINT32_C(0x54414c41) /* "ALAT" */
 
 /*
- * Version 1.  Any future version APPENDS fields; it never moves or removes
- * one, and the registry value name stays put so an existing decoder keeps
- * finding the record.  `size` (not the value name) is what says how much is
- * there.
+ * Version 2.  A version APPENDS fields; it never moves or removes one, and the
+ * registry value name stays put so an existing decoder keeps finding the
+ * record.  `size` (not the value name) is what says how much is there.
+ *
+ * v1 -> v2 (2026-08-05) appended the announced-service NAME table.  Every v1
+ * offset and every v1 field meaning is unchanged; the record grew from 184 to
+ * 512 bytes.  The two `reserved` words were deliberately NOT repurposed --
+ * appending is the cleaner move and leaves them for a future need.
+ *
+ * No v1 record was ever written by hardware, so there is nothing to migrate.
+ * The version is bumped anyway because AppleLidAngleTelemetry.layout.json
+ * describing v1 is already committed, and a decoder generated from it must be
+ * able to tell the two apart rather than silently misreading a longer record.
  */
-#define APPLE_LID_ANGLE_TELEMETRY_VERSION 1u
+#define APPLE_LID_ANGLE_TELEMETRY_VERSION 2u
 #define APPLE_LID_ANGLE_TELEMETRY_VALUE   L"AppleLidAngleStartTelemetryV1"
 
 /* Written the first time a lid angle sample is decoded. */
@@ -178,6 +194,18 @@ struct apple_lid_angle_start_telemetry_v1 {
     uint8_t sensor_state;      /* enum ntasi_las_sensor_state               */
     uint8_t reserved2;
     uint8_t reserved3;
+
+    /* ---- appended in v2 ------------------------------------------------ */
+
+    uint32_t announced_name_count;   /* populated slots below              */
+    uint32_t announced_names_dropped;/* distinct names that did not fit    */
+    /*
+     * Stored exactly as the wire stores them: at most 20 bytes, NOT
+     * NUL-terminated, NUL-padded (aop.rs:105-113 declares `name: [u8; 20]`).
+     * A decoder must read each slot as a counted 20-byte field, not as a C
+     * string.  16 slots matches NTASI_AOP_BUS_MAX_SERVICES.
+     */
+    char announced_names[16][20];
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -186,7 +214,7 @@ struct apple_lid_angle_start_telemetry_v1 {
                             _field) == (_offset),                             \
                    "ALAT offset moved: " #_field)
 
-_Static_assert(sizeof(struct apple_lid_angle_start_telemetry_v1) == 184u,
+_Static_assert(sizeof(struct apple_lid_angle_start_telemetry_v1) == 512u,
                "ALAT ABI size changed without a version bump");
 
 APPLE_LID_ANGLE_TELEMETRY_ASSERT_OFFSET(samples_received, 0u);
@@ -233,6 +261,9 @@ APPLE_LID_ANGLE_TELEMETRY_ASSERT_OFFSET(last_raw, 180u);
 APPLE_LID_ANGLE_TELEMETRY_ASSERT_OFFSET(sensor_state, 181u);
 APPLE_LID_ANGLE_TELEMETRY_ASSERT_OFFSET(reserved2, 182u);
 APPLE_LID_ANGLE_TELEMETRY_ASSERT_OFFSET(reserved3, 183u);
+APPLE_LID_ANGLE_TELEMETRY_ASSERT_OFFSET(announced_name_count, 184u);
+APPLE_LID_ANGLE_TELEMETRY_ASSERT_OFFSET(announced_names_dropped, 188u);
+APPLE_LID_ANGLE_TELEMETRY_ASSERT_OFFSET(announced_names, 192u);
 #endif
 
 #endif /* APPLE_LID_ANGLE_TELEMETRY_H */

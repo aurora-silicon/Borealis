@@ -194,6 +194,12 @@ typedef struct _NTASI_LAS_ADAPTER {
     /* The sensor itself */
     struct ntasi_las_sensor Sensor;
 
+    /*
+     * Every EPIC service name this coprocessor announced.  Collected purely as
+     * evidence -- nothing in the driver's behaviour depends on it.
+     */
+    struct ntasi_las_name_table AnnouncedNames;
+
     /* VHF child */
     VHFHANDLE Vhf;
     LONG      VhfCreateStarted;

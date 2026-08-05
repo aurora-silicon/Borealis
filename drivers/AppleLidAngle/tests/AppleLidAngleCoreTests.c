@@ -509,6 +509,92 @@ static void test_ingest_guards(void)
     check(sensor.samples_received == 0, "a refused conversion counts nothing");
 }
 
+/* -- the announced-service name table ------------------------------------ */
+
+static void test_name_table(void)
+{
+    struct ntasi_las_name_table table;
+    char name[NTASI_LAS_ANNOUNCE_NAME_MAX + 2];
+
+    ntasi_las_name_table_init(&table);
+    check(table.count == 0 && table.dropped == 0, "a fresh name table is empty");
+
+    /* The three names aop.rs:732-736 knows. */
+    check(ntasi_las_name_table_record(&table, "aop-audio", 9) == NTASI_LAS_OK,
+          "the audio service name records");
+    check(ntasi_las_name_table_record(&table, "las", 3) == NTASI_LAS_OK,
+          "the lid angle service name records");
+    check(ntasi_las_name_table_record(&table, "als", 3) == NTASI_LAS_OK,
+          "the ambient light service name records");
+    check(table.count == 3, "three distinct names");
+
+    check(memcmp(table.names[0], "aop-audio", 9) == 0, "slot 0 holds the raw bytes");
+    check(table.names[0][9] == 0,
+          "slots are NUL-PADDED to the full wire width, not NUL-terminated");
+    check(table.names[0][NTASI_LAS_ANNOUNCE_NAME_MAX - 1] == 0, "padded to the end");
+
+    /* A re-announcement is normal and must not consume a slot. */
+    check(ntasi_las_name_table_record(&table, "las", 3) == NTASI_LAS_OK,
+          "a repeat announcement succeeds");
+    check(table.count == 3, "but it does not consume a second slot");
+    check(table.dropped == 0, "and it is not a drop");
+
+    check(ntasi_las_name_table_contains(&table, "las", 3), "\"las\" is present");
+    check(!ntasi_las_name_table_contains(&table, "nope", 4), "an unknown name is absent");
+    /*
+     * A prefix must not match. If the padding were not compared, "la" would
+     * match the stored "las" and a distinct service would look already-seen.
+     */
+    check(!ntasi_las_name_table_contains(&table, "la", 2),
+          "a prefix of a stored name does not match");
+    check(!ntasi_las_name_table_contains(&table, "aop-audio2", 10),
+          "a stored name that is a prefix of the candidate does not match");
+
+    /* Guards. */
+    check(ntasi_las_name_table_record(&table, NULL, 3) == NTASI_LAS_ERR_ARGUMENT,
+          "a NULL name is refused");
+    check(ntasi_las_name_table_record(NULL, "las", 3) == NTASI_LAS_ERR_ARGUMENT,
+          "a NULL table is refused");
+    check(ntasi_las_name_table_record(&table, "", 0) == NTASI_LAS_ERR_MALFORMED,
+          "an empty name is refused");
+    memset(name, 'x', sizeof(name));
+    check(ntasi_las_name_table_record(&table, name, NTASI_LAS_ANNOUNCE_NAME_MAX) ==
+              NTASI_LAS_OK,
+          "a name filling the 20-byte wire field is legal");
+    check(ntasi_las_name_table_record(&table, name, NTASI_LAS_ANNOUNCE_NAME_MAX + 1u) ==
+              NTASI_LAS_ERR_MALFORMED,
+          "a name longer than the wire field cannot have come off the wire");
+    check(table.count == 4, "only the legal names were stored");
+}
+
+static void test_name_table_capacity(void)
+{
+    struct ntasi_las_name_table table;
+    char name[8];
+    uint32_t i;
+
+    ntasi_las_name_table_init(&table);
+    for (i = 0; i < NTASI_LAS_ANNOUNCE_NAME_SLOTS; i++) {
+        snprintf(name, sizeof(name), "svc%u", i);
+        check(ntasi_las_name_table_record(&table, name, strlen(name)) == NTASI_LAS_OK,
+              "a name fits");
+    }
+    check(table.count == NTASI_LAS_ANNOUNCE_NAME_SLOTS, "the table is full");
+    check(table.dropped == 0, "nothing was dropped yet");
+
+    check(ntasi_las_name_table_record(&table, "overflow", 8) == NTASI_LAS_ERR_CAPACITY,
+          "a new name with no free slot is refused");
+    check(table.dropped == 1,
+          "the shortfall is COUNTED: a table too small says so rather than "
+          "silently truncating the answer it exists to give");
+    check(table.count == NTASI_LAS_ANNOUNCE_NAME_SLOTS, "the count did not move");
+
+    /* A KNOWN name still succeeds when full -- it needs no slot. */
+    check(ntasi_las_name_table_record(&table, "svc0", 4) == NTASI_LAS_OK,
+          "an already-recorded name succeeds even when the table is full");
+    check(table.dropped == 1, "and does not count as a drop");
+}
+
 int main(void)
 {
     test_service_name();
@@ -527,6 +613,8 @@ int main(void)
     test_ingest_reporting_and_power_gates();
     test_ingest_observations();
     test_ingest_guards();
+    test_name_table();
+    test_name_table_capacity();
     printf("apple-lid-angle: AOP \"las\" decode and publishing policy passed\n");
     return 0;
 }

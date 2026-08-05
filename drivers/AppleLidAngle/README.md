@@ -227,7 +227,7 @@ publishes its entire AFK block there.
 |---|---|
 | `AppleLidAngle.{c,h}` | KMDF plumbing: `DriverEntry`, PnP, the resource contract, the registry parameters, and the REG_BINARY start telemetry |
 | `AppleLidAngleHw.c` | The part that cannot be host-tested: MMIO, the boot decision, the RTKit handshake, AFK bring-up, the EPIC RX drain, and VHF |
-| `AppleLidAngleTelemetry.h` | The telemetry ABI: 184 bytes, `_Static_assert` on the size and on all 44 offsets |
+| `AppleLidAngleTelemetry.h` | The telemetry ABI: **v2, 512 bytes**, `_Static_assert` on the size and on all 47 offsets |
 | `AppleLidAngleTelemetry.layout.json` | Machine-readable mirror, cross-checked against the header by `tests/run-host-tests.sh` |
 | `AppleLidAngle.inx` | `Class = System`, `ACPI\NTAS0082`, KMDF 1.33, `vhf` as a lower filter |
 | `build-macos.sh` | clang-cl + lld-link against the pinned WDK, linking `vhfkm.lib` |
@@ -278,6 +278,21 @@ both. That is precisely why `aop.rs` scans `0x20..0x2e` and keys off the
 announcement string, and why `tests/run-host-tests.sh` has a source guard that
 fails the build if `AppleLidAngleHw.c` ever compares an endpoint against a
 literal.
+
+This is a **live, unresolved contradiction in m1n1's own tree**, not a
+historical one. Both files are present at m1n1 `c26d663a`:
+
+| File | Line | Says endpoint `0x24` is |
+|---|---|---|
+| `proxyclient/m1n1/fw/aop/client.py` | 13 | `AOPALSEndpoint` — the ambient light sensor |
+| `proxyclient/hv/trace_aop.py` | 231 | `LASEp` — the lid angle sensor |
+
+Every other endpoint agrees between the two tables (`0x20` SPUApp, `0x21`
+Accel, `0x22` Gyro, `0x25` Wakehint, `0x26` UNK26, `0x27` Audio, `0x28`
+VoiceTrigger), and **`0x23` is absent from both**. This repository does not own
+m1n1 and has not changed it. Whoever runs the first AOP boot should resolve the
+question **from the announcement**, which is authoritative, and record the
+answer in `las_endpoint` — not by trusting either file.
 
 The channel comes from the **announce body**, not the queue-entry header
 (`aop.rs:401`; m1n1 `epic.py:355` carries an explicit comment that "aop uses
@@ -355,6 +370,13 @@ Then, in order:
    non-zero count with `las_endpoint == 0` means the AOP works but this machine
    has no lid angle service, which would contradict Asahi's device tree and
    would be a genuinely important negative result.
+4a. **`announced_names` (offset 192) — WHAT services does this firmware
+   announce?** 16 slots of 20 raw wire bytes each, NUL-padded and *not*
+   NUL-terminated, deduplicated, in first-seen order. Expected to contain some
+   subset of `aop-audio`, `las`, `als`; anything else is a genuinely new
+   finding about this machine. This is the single input deciding whether the
+   AOP bus driver is worth building — see `../AppleAopBus/README.md`. Check
+   `announced_names_dropped` (188) is zero, or the table was too small.
 5. `las_endpoint` / `las_channel` — the first authoritative answer to which
    endpoint carries LAS on this machine, settling m1n1's internal contradiction.
 6. `first_report_kind` — the report-ID byte nobody upstream reads.
@@ -369,7 +391,7 @@ Then, in order:
 reg query "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4D36E97D-E325-11CE-BFC1-08002BE10318}" /s /v AppleLidAngleStartTelemetryV1
 ```
 
-184 bytes, little-endian, decoded by `AppleLidAngleTelemetry.layout.json`.
+512 bytes, little-endian, decoded by `AppleLidAngleTelemetry.layout.json`.
 Signature `ALAT` at offset 64; success marker `LIDA` at offset 84. **A zero
 success marker is evidence, not a missing field**: it says no lid angle sample
 ever reached this driver.

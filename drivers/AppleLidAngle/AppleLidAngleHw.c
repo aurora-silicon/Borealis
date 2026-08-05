@@ -949,6 +949,23 @@ static VOID AppleLidAngleHandleAnnounce(PNTASI_LAS_ADAPTER Adapter, UCHAR Endpoi
     AppleLidAngleStageReached(Adapter, APPLE_LID_ANGLE_STAGE_SERVICE_SEEN);
 
     /*
+     * Record the NAME, not just the count.  This is the one measurement that
+     * says what this machine's AOP firmware actually offers, and it is free:
+     * every announcement is already parsed here and every name is otherwise
+     * discarded.  Recorded before the "las" match below, so services this
+     * driver does not care about are still reported.
+     */
+    {
+        size_t announcedLength = 0;
+
+        while (announcedLength < NTASI_LAS_ANNOUNCE_NAME_MAX &&
+               announce.name[announcedLength] != '\0')
+            announcedLength++;
+        (VOID)ntasi_las_name_table_record(&Adapter->AnnouncedNames, announce.name,
+                                          announcedLength);
+    }
+
+    /*
      * Match by NAME, never by endpoint number.  m1n1's own two endpoint tables
      * disagree about what 0x24 is -- proxyclient/m1n1/fw/aop/client.py:13 calls
      * it ALS, proxyclient/hv/trace_aop.py:231 calls it LAS -- which is exactly

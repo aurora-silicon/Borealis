@@ -76,6 +76,11 @@ static VOID AppleLidAngleRefreshTelemetry(PNTASI_LAS_ADAPTER Adapter)
     record->scale_offset_centidegrees = sensor->scale.offset_centidegrees;
     record->last_centidegrees = sensor->last_centidegrees;
 
+    record->announced_name_count = Adapter->AnnouncedNames.count;
+    record->announced_names_dropped = Adapter->AnnouncedNames.dropped;
+    RtlCopyMemory(record->announced_names, Adapter->AnnouncedNames.names,
+                  sizeof(record->announced_names));
+
     record->observed_raw_min = sensor->observed_raw_min;
     record->observed_raw_max = sensor->observed_raw_max;
     record->last_raw = sensor->last_raw;
@@ -108,6 +113,8 @@ AppleLidAngleTelemetryChanged(const struct apple_lid_angle_start_telemetry_v1 *L
         Left->endpoints_present != Right->endpoints_present ||
         Left->endpoints_started != Right->endpoints_started ||
         Left->services_announced != Right->services_announced ||
+        Left->announced_name_count != Right->announced_name_count ||
+        Left->announced_names_dropped != Right->announced_names_dropped ||
         Left->las_endpoint != Right->las_endpoint ||
         Left->las_channel != Right->las_channel ||
         Left->observed_raw_min != Right->observed_raw_min ||
@@ -457,6 +464,7 @@ NTSTATUS AppleLidAngleEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     adapter->Device = device;
     adapter->BootPolicy = NTASI_AOP_BOOT_POLICY_AUTO;
     ntasi_las_sensor_init(&adapter->Sensor);
+    ntasi_las_name_table_init(&adapter->AnnouncedNames);
     AppleLidAngleStageReached(adapter, APPLE_LID_ANGLE_STAGE_DEVICE_ADD);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
