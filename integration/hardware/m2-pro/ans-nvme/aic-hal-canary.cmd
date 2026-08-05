@@ -2,7 +2,7 @@
 rem SPDX-License-Identifier: MIT
 rem RAM-only native-AIC HAL canary. Never modifies the internal Windows image.
 setlocal EnableExtensions
-set "AURORA_BUILD=native-aic-live-winpe-canary-v1"
+set "AURORA_BUILD=native-aic-live-winpe-canary-v2"
 set "STAGE=X:\"
 set "OUT=X:\results"
 if not exist "%OUT%" mkdir "%OUT%" >nul 2>&1
@@ -29,11 +29,11 @@ if errorlevel 1 goto done
 call :require_file "%STAGE%certs\OEM_Test_Cert_2017.cer" publisher-cert
 if errorlevel 1 goto done
 
-rem Reaching this process already proves winload initialized the candidate HAL
-rem extension selected by the Apple OSEDB entry. The host byte-compared the live
-rem DLL and hive after WIM update and again after FAT image construction.
+rem This proves only that the byte-compared payload reached WinPE. The host must
+rem independently prove the loaded module, BCM-class controller, and anchored
+rem HAL map before accepting the canary; reaching this shell is not HAL proof.
 type "%STAGE%NTASI-AIC-CANARY.TAG"
-echo AURORA_AIC_CANARY_HAL_LIVE candidate=@CANDIDATE_SHA256@
+echo AURORA_AIC_CANARY_HAL_PAYLOAD_PRESENT candidate=@CANDIDATE_SHA256@
 
 rem These stores and all result files live in the disposable RAM WinPE only.
 certutil.exe -addstore -f Root "%STAGE%certs\OEM_Root_CA_2017.cer" >"%OUT%\cert-root.txt" 2>&1
@@ -55,8 +55,8 @@ echo AURORA_AIC_CANARY_READ_GATE_BEGIN
 if errorlevel 1 goto abort_gate
 type "%OUT%\gate.txt"
 echo AURORA_AIC_CANARY_READ_GATE_END rc=0
-echo AURORA_AIC_CANARY_PASS candidate=@CANDIDATE_SHA256@
-title AURORA_AIC_CANARY_PASS
+echo AURORA_AIC_CANARY_GUEST_PASS candidate=@CANDIDATE_SHA256@
+title AURORA_AIC_CANARY_GUEST_PASS
 exit /b 0
 
 :abort_cert_root

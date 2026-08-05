@@ -39,12 +39,13 @@ tools/build-j414s-aic-hal-canary-winpe.sh
 
 The builder starts from the exact hardware-proven v17 WinPE, exports only its
 booted image, adds the signed DLL at
-`Windows\System32\HalExtAppleInterruptController.dll`, binds
+`Windows\System32\HalExtAppleInterruptController.dll`, binds the exact bare
+module filename `HalExtAppleInterruptController.dll` under
 `VEN_APPL&DEV_0008` in WinPE's own SYSTEM hive, and reads the WIM and completed
-GPT/FAT image back. The canary action writes only to `X:`. Reaching its shell
-proves winload initialized the candidate HAL; loading AppleNvme and passing the
-read gate then exercises real device interrupt delivery without modifying the
-internal Windows installation.
+GPT/FAT image back. An NT path such as `\SystemRoot\System32\...` is not an
+equivalent OSEDB value and must be rejected. The canary action writes only to
+`X:`. Reaching its shell proves only that WinPE started and the payload is
+present; loading the HAL must be proven independently from live kernel state.
 
 The FAT image uses 32 MiB rather than 128 MiB of build slack, and the WIM
 contains only the boot image. m1n1 sends checksum-free USB memory writes in
@@ -67,15 +68,28 @@ abg boot start --profile internal-storage-gpu-noacpi \
 The held framebuffer must reach all of:
 
 ```text
-AURORA_AIC_CANARY_HAL_LIVE
+AURORA_AIC_CANARY_HAL_PAYLOAD_PRESENT
 AURORA_AIC_CANARY_NVME_LOAD_END rc=0
 AURORA_AIC_CANARY_READ_GATE_END rc=0
-AURORA_AIC_CANARY_PASS
+AURORA_AIC_CANARY_GUEST_PASS
 ```
 
-If progress stops, capture `abg hv state --all --symbols` before continuing or
-rebooting. Do not deploy the candidate to internal Windows unless the live-HAL
-canary passes.
+Then require all three host-side proofs:
+
+```sh
+abg windows call win_msi_halext --timeout 120
+abg windows call win_msi_lines --timeout 120
+abg windows debug aic-aliases --timeout 120
+```
+
+The loaded module must be `HalExtAppleInterruptController`, its map anchor must
+match, the selected controller must be BCM-class `KnownType=6` with the native
+AIC callback/capability shape, and the parsed alias snapshot must be present.
+An inbox GICv3 controller (`KnownType=4`, such as capabilities `0x82b`) is a
+failed canary even if AppleNvme and the read gate pass. If progress stops,
+capture `abg hv state --all --symbols` before continuing or rebooting. Do not
+deploy the candidate to internal Windows unless both the guest and host gates
+pass.
 
 ## Build and verify the offline installer
 

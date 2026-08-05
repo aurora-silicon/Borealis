@@ -31,10 +31,15 @@ class AicHalCanaryWinpeContractTests(unittest.TestCase):
             self.builder,
         )
         self.assertIn(
+            "string:HalExtAppleInterruptController.dll",
+            self.builder,
+        )
+        self.assertNotIn(
             "string:\\\\SystemRoot\\\\System32\\\\HalExtAppleInterruptController.dll",
             self.builder,
         )
-        self.assertIn("AURORA_AIC_CANARY_HAL_LIVE", self.action)
+        self.assertIn("AURORA_AIC_CANARY_HAL_PAYLOAD_PRESENT", self.action)
+        self.assertNotIn("AURORA_AIC_CANARY_HAL_LIVE", self.action)
 
     def test_canary_never_writes_internal_windows(self):
         lowered = self.action.lower()
@@ -58,7 +63,7 @@ class AicHalCanaryWinpeContractTests(unittest.TestCase):
     def test_nvme_interrupt_path_is_exercised_before_pass(self):
         load = self.action.index("drvload.exe")
         gate = self.action.index('aurora-readgate.exe" --locate-windows', load)
-        passed = self.action.index("AURORA_AIC_CANARY_PASS candidate=")
+        passed = self.action.index("AURORA_AIC_CANARY_GUEST_PASS candidate=")
         self.assertLess(load, gate)
         self.assertLess(gate, passed)
         self.assertIn("if errorlevel 1 goto abort_nvme", self.action)
@@ -110,6 +115,11 @@ class AicHalCanaryWinpeContractTests(unittest.TestCase):
         self.assertGreaterEqual(
             runbook.count("--profile internal-storage-gpu-noacpi"), 2
         )
+
+    def test_guest_script_cannot_self_certify_hal_loading(self):
+        self.assertIn("host must", self.action.lower())
+        self.assertNotIn("AURORA_AIC_CANARY_PASS", self.action)
+        self.assertIn("AURORA_AIC_CANARY_GUEST_PASS", self.action)
 
 
 if __name__ == "__main__":

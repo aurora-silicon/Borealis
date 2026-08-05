@@ -12,7 +12,7 @@ candidate_hal=${CANDIDATE_HAL:-$project_dir/build/aic-hal-live-winpe-canary/HalE
 hal_cert=${HAL_EXTENSION_CERT:-/Users/dj/Developer/Asahi/windows-on-apple-silicon/build/deps/wdk-arm64-26100.6584/package/c/tools/certificates/OEM_HAL_Extension_Test_Cert_2017.cer}
 action_template=$project_dir/integration/hardware/m2-pro/ans-nvme/aic-hal-canary.cmd
 shell=$project_dir/integration/hardware/m2-pro/ans-nvme/aic-hal-canary-winpeshl.ini
-output=${1:-$project_dir/build/j414s-aic-hal-live-winpe-canary-v1}
+output=${1:-$project_dir/build/j414s-aic-hal-live-winpe-canary-v2}
 output=${output:A}
 boot_wim=$output/boot.wim
 ramdisk=$output/${output:t}.img
@@ -90,13 +90,16 @@ hive_commands=$output/runtime/bind-aic-halext.hivex
     print -r -- 'cd VEN_APPL&DEV_0008'
     print -r -- 'setval 1'
     print -r -- 'HALExtension'
-    print -r -- 'string:\\SystemRoot\\System32\\HalExtAppleInterruptController.dll'
+    # The early HAL-extension loader consumes an OSEDB module filename, not an
+    # NT path.  This must match the installed INF and the hardware-proven
+    # internal-Windows binding byte-for-byte.
+    print -r -- 'string:HalExtAppleInterruptController.dll'
     print -r -- 'commit'
     print -r -- 'quit'
 } >"$hive_commands"
 hivexsh -w -f "$hive_commands" "$system_hive"
 hive_binding=$(printf 'cd \\ControlSet001\\Control\\OSExtensionDatabase\\VEN_APPL&DEV_0008\nlsval HALExtension\nquit\n' | hivexsh "$system_hive")
-expected_hive_binding='\\SystemRoot\\System32\\HalExtAppleInterruptController.dll'
+expected_hive_binding='HalExtAppleInterruptController.dll'
 [[ $hive_binding == $expected_hive_binding ]] || {
     print -u2 "live-canary OSEDB readback mismatch: $hive_binding"; exit 3
 }
@@ -106,7 +109,7 @@ perl -pe "s/\@CANDIDATE_SHA256\@/$candidate_sha/g; s/\r?\n/\r\n/g" \
 perl -pe 's/\r?\n/\r\n/g' "$shell" >"$output/runtime/winpeshl.ini"
 manifest=$output/runtime/NTASI-AIC-CANARY.TAG
 {
-    print 'build=native-aic-live-winpe-canary-v1'
+    print 'build=native-aic-live-winpe-canary-v2'
     print "candidate_sha256=$candidate_sha"
     print "base_wim_sha256=$base_wim_sha"
     print 'base_wim_source_image=2'
