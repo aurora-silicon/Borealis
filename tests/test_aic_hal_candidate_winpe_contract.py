@@ -10,15 +10,27 @@ REPO = Path(__file__).resolve().parents[1]
 ACTION = REPO / "integration/hardware/m2-pro/ans-nvme/aic-hal-candidate-install.cmd"
 SHELL = REPO / "integration/hardware/m2-pro/ans-nvme/aic-hal-candidate-winpeshl.ini"
 BUILDER = REPO / "tools/build-j414s-aic-hal-candidate-winpe.sh"
+PACKAGE_BUILDER = REPO / "tools/internal/driver/build-aic-hal-candidate-package.sh"
+PACKAGE_CDF = REPO / "drivers/AicHal/HalExtAppleInterruptController.cdf"
+PACKAGE_ACTION = REPO / "integration/hardware/m2-pro/ans-nvme/make-aic-hal-catalog.cmd"
 
 CANDIDATE_SHA = (
-    "22ad39d4a65dbd0b233aeb94a3f9f246e71aa2ca04972ec5acd2ab30f837dad4"
+    "5f62b59a19202bde204e197322d143331251bdc86f953c1eb399008e06710d5d"
+)
+EXPECTED_CURRENT_SHA = (
+    "d39787623e7d72ad288e59dd9e44bc655ff083c2e45a9e6161bcf16422617553"
 )
 BASELINE_SHA = (
     "1f4ff36aa2594b01f95ba127ab4b6d5d0d261e7bbe83233f5f38a242bedd4d35"
 )
 READGATE_SHA = (
     "0d8d978010c6d66260c1b464975e902781082c15146468a30bf3736ba620f73f"
+)
+PACKAGE_INF_SHA = (
+    "e17720da903525f60d8bb0d3efbf0cbc39278b0d77f6fabbc8318a3108a5c008"
+)
+PACKAGE_CAT_SHA = (
+    "8ba9ac6611e32362f341a8ca9a4e5f7b2dcc7f57b76188da1f59f4d0e4027085"
 )
 
 
@@ -28,15 +40,27 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
         cls.action = ACTION.read_text(encoding="utf-8")
         cls.shell = SHELL.read_text(encoding="utf-8")
         cls.builder = BUILDER.read_text(encoding="utf-8")
+        cls.package_builder = PACKAGE_BUILDER.read_text(encoding="utf-8")
+        cls.package_cdf = PACKAGE_CDF.read_text(encoding="utf-8")
+        cls.package_action = PACKAGE_ACTION.read_text(encoding="utf-8")
 
-    def test_payloads_and_target_state_are_hash_pinned_before_copy(self):
+    def test_image_pinned_payloads_and_target_state_are_guarded_before_copy(self):
         self.assertIn(CANDIDATE_SHA, self.action)
+        self.assertIn(EXPECTED_CURRENT_SHA, self.action)
         self.assertIn(BASELINE_SHA, self.action)
         payload = self.action.index("AURORA_AIC_CANDIDATE_PAYLOADS")
-        target = self.action.index("AURORA_AIC_CANDIDATE_BASELINE_CONFIRMED")
+        target = self.action.index("AURORA_AIC_CANDIDATE_TARGET_CONFIRMED")
         copy = self.action.index('copy /y "!CANDIDATE!" "!TARGET!"')
         self.assertLess(payload, target)
         self.assertLess(target, copy)
+        self.assertIn(
+            'call :hash_file "!TARGET!" "!EXPECTED_CURRENT_SHA!"',
+            self.action[:copy],
+        )
+        self.assertIn(
+            'call :hash_file "!TARGET!" "!CANDIDATE_SHA!"',
+            self.action[:copy],
+        )
         self.assertIn(
             'call :hash_file "!TARGET!" "!BASELINE_SHA!"',
             self.action[:copy],
@@ -45,11 +69,37 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
             'call :hash_file "!TARGET!" "!CANDIDATE_SHA!"',
             self.action[copy:],
         )
+        self.assertNotIn(
+            'call :hash_file "%STAGE%candidate', self.action[:copy]
+        )
+        self.assertIn("PAYLOADS image-pinned", self.action[:copy])
 
-    def test_all_selectable_control_sets_are_bound_before_copy(self):
+    def test_each_required_wim_file_has_an_exact_failure_marker(self):
+        for role in (
+            "candidate-hal",
+            "package-hal",
+            "package-inf",
+            "package-cat",
+            "package-tag",
+            "rollback-hal",
+            "read-gate",
+            "candidate-tag",
+            "nvme-tag",
+            "nvme-inf",
+            "nvme-sys",
+            "nvme-cat",
+            "root-cert",
+            "intermediate-cert",
+            "publisher-cert",
+            "hal-publisher-cert",
+        ):
+            self.assertIn(f' {role}\n', self.action)
+        self.assertIn("AURORA_AIC_CANDIDATE_ABORT missing=%~2", self.action)
+
+    def test_all_selectable_control_sets_are_bound_before_success(self):
         binding = self.action.index("for %%S in (Current Default LastKnownGood)")
-        copy = self.action.index('copy /y "!CANDIDATE!" "!TARGET!"')
-        self.assertLess(binding, copy)
+        success = self.action.index("AURORA_AIC_CANDIDATE_INSTALLED")
+        self.assertLess(binding, success)
         self.assertIn(
             "Control\\OSExtensionDatabase\\VEN_APPL&DEV_0008",
             self.action,
@@ -72,7 +122,7 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
         self.assertNotIn("wpeutil", lowered)
         self.assertNotIn("shutdown.exe", lowered)
         self.assertNotIn("bcdedit", lowered)
-        self.assertGreaterEqual(lowered.count("cmd.exe /k"), 2)
+        self.assertNotIn("cmd.exe /k", lowered)
         self.assertIn("AURORA_AIC_CANDIDATE_NO_BCD_CHANGES", self.action)
 
     def test_winpe_loads_only_nvme_for_offline_access(self):
@@ -80,17 +130,41 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
         self.assertNotIn("AppleSerial", self.action)
         self.assertIn("aurora-readgate.exe\" --locate-windows", self.action)
 
+    def test_external_commands_are_checked_before_any_later_command(self):
+        checkpoints = (
+            ('certutil.exe -addstore -f Root', 'if errorlevel 1 goto abort_cert_root'),
+            ('certutil.exe -addstore -f CA', 'if errorlevel 1 goto abort_cert_intermediate'),
+            (
+                'certutil.exe -addstore -f TrustedPublisher',
+                'if errorlevel 1 goto abort_cert_publisher',
+            ),
+            ('drvload.exe ', 'if errorlevel 1 goto abort_nvme'),
+            ('aurora-readgate.exe\" --locate-windows', 'if errorlevel 1 goto abort_gate'),
+        )
+        for command, guard in checkpoints:
+            start = self.action.index(command)
+            end = self.action.index("\n", start) + 1
+            self.assertEqual(guard, self.action[end:].splitlines()[0])
+
     def test_builder_pins_every_hardware_proven_input(self):
         for digest in (
             CANDIDATE_SHA,
+            EXPECTED_CURRENT_SHA,
             BASELINE_SHA,
             READGATE_SHA,
+            PACKAGE_INF_SHA,
+            PACKAGE_CAT_SHA,
             "b805147fc751475744cfb1563cf744c5c503e7153393cae48fc2dfc98ebb5792",
             "9a8ec5c3fa52a855b643342b431e0aefc900d3508070a58c32c1ff8febf8664e",
             "dd15841b4a1018f5412334ceb30964341b9ddbf4f94934a6a9be963ab9612be7",
         ):
             self.assertIn(digest, self.builder)
         self.assertIn("current_digest == $calculated_digest", self.builder)
+        self.assertIn(
+            "catalog_current_digest == $catalog_calculated_digest",
+            self.builder,
+        )
+        self.assertIn('EXPECTED_CURRENT_SHA=$expected_current_sha256', self.builder)
         self.assertIn(
             "Windows OEM HAL Extension Test Cert 2017 (TEST ONLY)",
             self.builder,
@@ -101,12 +175,18 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
             "aic-hal-candidate-install.cmd",
             "NTASI-AIC-CANDIDATE.TAG",
             "candidate/HalExtAppleInterruptController.dll",
+            "candidate-package/HalExtAppleInterruptController.dll",
+            "candidate-package/HalExtAppleInterruptController.inf",
+            "candidate-package/HalExtAppleInterruptController.cat",
+            "candidate-package/NTASI-AIC-HAL-PACKAGE.TAG",
             "recovery/HalExtAppleInterruptController.dll",
             "recovery/HOLD",
             "readgate/aurora-readgate.exe",
         ):
             self.assertIn(path, self.builder)
         self.assertGreaterEqual(self.builder.count("cmp -s"), 10)
+        self.assertIn("installer WIM readback is not canonical CRLF", self.builder)
+        self.assertIn('b":require_file\\r\\n"', self.builder)
 
     def test_builder_reads_the_completed_gpt_fat_image_back(self):
         self.assertIn('hdiutil attach -readonly -nobrowse -plist "$ramdisk"', self.builder)
@@ -116,7 +196,89 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
 
     def test_shell_launches_the_guarded_action(self):
         self.assertIn("aic-hal-candidate-install.cmd", self.shell)
+        self.assertIn("cmd.exe, /k ", self.shell)
+        self.assertNotIn("cmd.exe, /c ", self.shell)
         self.assertNotIn("aic-hal-recovery.cmd", self.shell)
+
+    def test_every_action_result_returns_to_the_outer_persistent_shell(self):
+        self.assertIn("title AURORA_AIC_CANDIDATE_HOLD", self.action)
+        self.assertIn("title AURORA_AIC_CANDIDATE_ABORT", self.action)
+
+    def test_nvme_and_read_gate_failures_print_their_exact_evidence(self):
+        self.assertIn("goto abort_nvme", self.action)
+        self.assertIn('type "%OUT%\\drvload-nvme.txt"', self.action)
+        self.assertIn("goto abort_gate", self.action)
+        self.assertIn('type "%OUT%\\gate.txt"', self.action)
+
+    def test_candidate_state_still_services_the_authoritative_package(self):
+        preimage = self.action.index('set "TARGET_STATE=preimage"')
+        candidate = self.action.index('set "TARGET_STATE=candidate"')
+        baseline = self.action.index('set "TARGET_STATE=baseline"')
+        dism = self.action.index("/Add-Driver")
+        staged = self.action.index("AURORA_AIC_CANDIDATE_DRIVERSTORE_READY")
+        copy = self.action.index('copy /y "!CANDIDATE!" "!TARGET!"')
+        bind = self.action.index("AURORA_AIC_CANDIDATE_OSEDB_READY")
+        for state in (preimage, candidate, baseline):
+            self.assertLess(state, dism)
+        self.assertLess(dism, staged)
+        self.assertLess(staged, copy)
+        self.assertLess(copy, bind)
+        self.assertNotIn('if /I "!TARGET_STATE!"=="candidate"', self.action)
+
+    def test_offline_dism_owns_driverstore_before_direct_copy(self):
+        dism = self.action.index("/Add-Driver")
+        staged = self.action.index("AURORA_AIC_CANDIDATE_DRIVERSTORE_READY")
+        copy = self.action.index('copy /y "!CANDIDATE!" "!TARGET!"')
+        self.assertLess(dism, staged)
+        self.assertLess(staged, copy)
+        self.assertNotIn("/ForceUnsigned", self.action)
+        self.assertIn(
+            'set "CANDIDATE_PACKAGE=%STAGE%candidate-package\\HalExtAppleInterruptController.inf"',
+            self.action[:dism],
+        )
+        self.assertIn("STAGED_CANDIDATE_COUNT", self.action[dism:copy])
+
+    def test_driverstore_restore_source_is_audited_and_persisted(self):
+        self.assertIn("fsutil.exe hardlink list", self.action)
+        self.assertIn("PendingFileRenameOperations", self.action)
+        self.assertIn("Windows\\System32\\DriverStore\\FileRepository", self.action)
+        self.assertIn('dir /s /b "!WINVOL!', self.action)
+        self.assertNotIn('for /r "!WINVOL!', self.action)
+        self.assertIn("AuroraAicDeployment", self.action)
+        self.assertIn("dism-drivers-before.txt", self.action)
+        self.assertIn("dism-drivers-after.txt", self.action)
+
+    def test_unknown_target_prints_all_three_hash_attempts(self):
+        abort = self.action[self.action.index(":abort_target_state") :]
+        self.assertIn("hal-target-before.txt", abort)
+        self.assertIn("hal-target-before-candidate.txt", abort)
+        self.assertIn("hal-target-before-baseline.txt", abort)
+
+    def test_hash_parser_ignores_certutil_null_resource_lines(self):
+        helper = self.action[self.action.index(":hash_file") :]
+        self.assertIn('find.exe /i "%~2" "%~3"', helper)
+        self.assertNotIn("\nfindstr.exe ", helper)
+        self.assertNotIn('set "HASH_ACTUAL=', helper)
+        self.assertNotIn('for /f "tokens=1"', helper)
+
+    def test_driverstore_catalog_covers_the_exact_inf_and_dll(self):
+        self.assertIn("OSAttr:2:10.0_ARM64", self.package_cdf)
+        self.assertIn(
+            "<HASH>HalExtAppleInterruptController.inf=HalExtAppleInterruptController.inf",
+            self.package_cdf,
+        )
+        self.assertIn(
+            "<HASH>HalExtAppleInterruptController.dll=HalExtAppleInterruptController.dll",
+            self.package_cdf,
+        )
+        self.assertIn("makecat.exe", self.package_action)
+
+    def test_package_builder_uses_the_hal_extension_signer(self):
+        self.assertIn(CANDIDATE_SHA, self.package_builder)
+        self.assertIn("08/05/2026,1.0.0.3", self.package_builder)
+        self.assertIn("OEM_HAL_Extension_Test_Cert_2017.pfx", self.package_builder)
+        self.assertIn("-catalog", self.package_builder)
+        self.assertIn("File is signed in catalog", self.package_builder)
 
 
 if __name__ == "__main__":

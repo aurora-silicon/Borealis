@@ -8,11 +8,11 @@ project_dir=${script_dir:h}
 base_wim=${BASE_WINPE_WIM:-$project_dir/build/j414s-aic-hal-recovery-winpe-v17/boot.wim}
 base_ramdisk=${BASE_WINPE_RAMDISK:-$project_dir/build/j414s-aic-hal-recovery-winpe-v17/j414s-aic-hal-recovery-winpe-v17.img}
 setup_tree=${WINDOWS_SETUP_TREE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon/build/vm/hvf-aic3-driver/iso-tree}
-candidate_hal=${CANDIDATE_HAL:-$project_dir/build/aic-hal-live-winpe-canary/HalExtAppleInterruptController-test-signed.dll}
+candidate_hal=${CANDIDATE_HAL:-$project_dir/build/aic-hal-exact-eoi-v2/signed/HalExtAppleInterruptController.dll}
 hal_cert=${HAL_EXTENSION_CERT:-/Users/dj/Developer/Asahi/windows-on-apple-silicon/build/deps/wdk-arm64-26100.6584/package/c/tools/certificates/OEM_HAL_Extension_Test_Cert_2017.cer}
 action_template=$project_dir/integration/hardware/m2-pro/ans-nvme/aic-hal-canary.cmd
 shell=$project_dir/integration/hardware/m2-pro/ans-nvme/aic-hal-canary-winpeshl.ini
-output=${1:-$project_dir/build/j414s-aic-hal-live-winpe-canary-v2}
+output=${1:-$project_dir/build/j414s-aic-hal-exact-eoi-canary-v2}
 output=${output:A}
 boot_wim=$output/boot.wim
 ramdisk=$output/${output:t}.img
@@ -57,8 +57,11 @@ calculated_digest=$(print -r -- "$signature_output" | awk \
     print -u2 'candidate HAL Authenticode digest mismatch'; exit 3
 }
 
-NTASI_AIC_HAL_ARTIFACT="$candidate_hal" python3 -m unittest -v \
-    tests.test_aic_hal_hardware_contract tests.test_native_aic_contract
+(
+    cd "$project_dir"
+    NTASI_AIC_HAL_ARTIFACT="$candidate_hal" python3 -m unittest -v \
+        tests.test_aic_hal_hardware_contract tests.test_native_aic_contract
+)
 sh "$project_dir/drivers/AppleAic/tests/run-host-tests.sh"
 
 mkdir -p "$output/runtime" "$output/readback"

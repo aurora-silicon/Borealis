@@ -9,15 +9,20 @@ base_wim=${BASE_WINPE_WIM:-$project_dir/build/j414s-aic-hal-recovery-winpe-v17/b
 base_ramdisk=${BASE_WINPE_RAMDISK:-$project_dir/build/j414s-aic-hal-recovery-winpe-v17/j414s-aic-hal-recovery-winpe-v17.img}
 setup_tree=${WINDOWS_SETUP_TREE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon/build/vm/hvf-aic3-driver/iso-tree}
 windows_install_wim=${WINDOWS_INSTALL_WIM:-$setup_tree/sources/install.wim}
-candidate_hal=${CANDIDATE_HAL:-$project_dir/build/aic-hal-flat-fastipi-v1/HalExtAppleInterruptController-test-signed.dll}
-candidate_sha256=${CANDIDATE_HAL_SHA256:-22ad39d4a65dbd0b233aeb94a3f9f246e71aa2ca04972ec5acd2ab30f837dad4}
+candidate_hal=${CANDIDATE_HAL:-$project_dir/build/aic-hal-exact-eoi-v2/signed/HalExtAppleInterruptController.dll}
+candidate_sha256=${CANDIDATE_HAL_SHA256:-5f62b59a19202bde204e197322d143331251bdc86f953c1eb399008e06710d5d}
+candidate_package=${CANDIDATE_HAL_PACKAGE:-$project_dir/build/aic-hal-exact-eoi-package-v2/package}
+candidate_package_inf_sha256=${CANDIDATE_HAL_PACKAGE_INF_SHA256:-e17720da903525f60d8bb0d3efbf0cbc39278b0d77f6fabbc8318a3108a5c008}
+candidate_package_cat_sha256=${CANDIDATE_HAL_PACKAGE_CAT_SHA256:-8ba9ac6611e32362f341a8ca9a4e5f7b2dcc7f57b76188da1f59f4d0e4027085}
+candidate_package_tag=${CANDIDATE_HAL_PACKAGE_TAG:-${candidate_package:h}/NTASI-AIC-HAL-PACKAGE.TAG}
+expected_current_sha256=${EXPECTED_CURRENT_HAL_SHA256:-d39787623e7d72ad288e59dd9e44bc655ff083c2e45a9e6161bcf16422617553}
 recovery_hal=${RECOVERY_HAL:-$project_dir/build/j414s-aic-hal-recovery-winpe-v1/wim-readback/recovery/HalExtAppleInterruptController.dll}
 recovery_sha256=${RECOVERY_HAL_SHA256:-1f4ff36aa2594b01f95ba127ab4b6d5d0d261e7bbe83233f5f38a242bedd4d35}
 recovery_certs=${RECOVERY_CERT_DIR:-$project_dir/build/apple-nvme-internal-boot-stage-v6-0.23.0.0/certs}
 hal_cert=${HAL_EXTENSION_CERT:-/Users/dj/Developer/Asahi/windows-on-apple-silicon/build/deps/wdk-arm64-26100.6584/package/c/tools/certificates/OEM_HAL_Extension_Test_Cert_2017.cer}
 readgate=${RECOVERY_READGATE:-$project_dir/build/j414s-aic-hal-recovery-winpe-v14/wim-readback/readgate/aurora-readgate.exe}
 readgate_sha256=${RECOVERY_READGATE_SHA256:-0d8d978010c6d66260c1b464975e902781082c15146468a30bf3736ba620f73f}
-output=${1:-$project_dir/build/j414s-aic-hal-candidate-winpe-v2}
+output=${1:-$project_dir/build/j414s-aic-hal-exact-eoi-install-winpe-v2}
 output=${output:A}
 boot_wim=$output/boot.wim
 ramdisk=$output/${output:t}.img
@@ -30,6 +35,10 @@ required=(
     "$base_wim" "$base_ramdisk" "$setup_tree/efi/boot/bootaa64.efi"
     "$setup_tree/efi/microsoft/boot/bcd" "$setup_tree/boot/boot.sdi"
     "$windows_install_wim" "$candidate_hal" "$recovery_hal" "$readgate"
+    "$candidate_package/HalExtAppleInterruptController.dll"
+    "$candidate_package/HalExtAppleInterruptController.inf"
+    "$candidate_package/HalExtAppleInterruptController.cat"
+    "$candidate_package_tag"
     "$recovery_certs/OEM_Root_CA_2017.cer"
     "$recovery_certs/OEM_Intermediate_Cert_2017.cer"
     "$recovery_certs/OEM_Test_Cert_2017.cer" "$hal_cert"
@@ -55,11 +64,31 @@ done
 [[ $(shasum -a 256 "$candidate_hal" | awk '{print $1}') == $candidate_sha256 ]] || {
     print -u2 'candidate HAL does not match the pinned signed artifact'; exit 3
 }
+cmp -s "$candidate_hal" "$candidate_package/HalExtAppleInterruptController.dll" || {
+    print -u2 'DriverStore package does not contain the exact candidate HAL'; exit 3
+}
+[[ $(shasum -a 256 "$candidate_package/HalExtAppleInterruptController.inf" | awk '{print $1}') == \
+    $candidate_package_inf_sha256 ]] || {
+    print -u2 'candidate HAL package INF is not pinned'; exit 3
+}
+[[ $(shasum -a 256 "$candidate_package/HalExtAppleInterruptController.cat" | awk '{print $1}') == \
+    $candidate_package_cat_sha256 ]] || {
+    print -u2 'candidate HAL package catalog is not pinned'; exit 3
+}
 [[ $(shasum -a 256 "$recovery_hal" | awk '{print $1}') == $recovery_sha256 ]] || {
     print -u2 'recovery HAL is not the known-good baseline'; exit 3
 }
 [[ $(shasum -a 256 "$readgate" | awk '{print $1}') == $readgate_sha256 ]] || {
     print -u2 'read gate does not match the pinned hardware-proven binary'; exit 3
+}
+grep -Fq "set \"CANDIDATE_SHA=$candidate_sha256\"" "$action" || {
+    print -u2 'candidate action does not pin the selected HAL'; exit 3
+}
+grep -Fq "set \"EXPECTED_CURRENT_SHA=$expected_current_sha256\"" "$action" || {
+    print -u2 'candidate action does not pin the expected target preimage'; exit 3
+}
+grep -Fq "set \"BASELINE_SHA=$recovery_sha256\"" "$action" || {
+    print -u2 'candidate action does not pin the selected rollback HAL'; exit 3
 }
 
 # OpenSSL rejects the WDK's legacy test root because it omits modern CA basic
@@ -79,13 +108,36 @@ calculated_digest=$(print -r -- "$signature_output" | awk \
 [[ -n $current_digest && $current_digest == $calculated_digest ]] || {
     print -u2 'candidate HAL Authenticode digest mismatch'; exit 3
 }
+set +e
+catalog_output=$($signer verify \
+    -catalog "$candidate_package/HalExtAppleInterruptController.cat" \
+    -in "$candidate_package/HalExtAppleInterruptController.dll" 2>&1)
+set -e
+print -r -- "$catalog_output" | grep -Fq \
+    'Subject: CN=Windows OEM HAL Extension Test Cert 2017 (TEST ONLY)' || {
+    print -u2 'candidate HAL package catalog has the wrong signer'; exit 3
+}
+print -r -- "$catalog_output" | grep -Fq \
+    "File is signed in catalog: $candidate_package/HalExtAppleInterruptController.cat" || {
+    print -u2 'candidate HAL is not covered by its package catalog'; exit 3
+}
+catalog_current_digest=$(print -r -- "$catalog_output" | awk \
+    '/Current message digest/ { print $NF; exit }')
+catalog_calculated_digest=$(print -r -- "$catalog_output" | awk \
+    '/Calculated message digest/ { print $NF; exit }')
+[[ -n $catalog_current_digest && $catalog_current_digest == $catalog_calculated_digest ]] || {
+    print -u2 'candidate HAL package catalog member digest mismatch'; exit 3
+}
 
-NTASI_AIC_HAL_ARTIFACT="$candidate_hal" python3 -m unittest -v \
-    tests.test_aic_hal_hardware_contract tests.test_native_aic_contract
+(
+    cd "$project_dir"
+    NTASI_AIC_HAL_ARTIFACT="$candidate_hal" python3 -m unittest -v \
+        tests.test_aic_hal_hardware_contract tests.test_native_aic_contract
+)
 sh "$project_dir/drivers/AppleAic/tests/run-host-tests.sh"
 
-mkdir -p "$output/runtime" "$output/candidate" "$output/recovery" \
-    "$output/readgate" "$output/certs"
+mkdir -p "$output/runtime" "$output/candidate" "$output/candidate-package" \
+    "$output/recovery" "$output/readgate" "$output/certs"
 
 # Extract and pin the BCD from the same RAM disk that loaded AppleNvme and
 # found the internal J414s ANS disk during hardware recovery.
@@ -126,12 +178,18 @@ bcd_device=
 }
 
 cp -c "$base_wim" "$boot_wim"
-cp -c "$action" "$output/runtime/aic-hal-candidate-install.cmd"
+perl -pe 's/\r?\n/\r\n/g' "$action" \
+    > "$output/runtime/aic-hal-candidate-install.cmd"
 perl -pe 's/\r?\n/\r\n/g' "$shell" > "$output/runtime/winpeshl.ini"
 wimlib-imagex extract "$windows_install_wim" 1 Windows/System32/certutil.exe \
     --preserve-dir-structure --dest-dir="$output/tool-extract" >/dev/null
 cp -c "$output/tool-extract/Windows/System32/certutil.exe" "$output/runtime/certutil.exe"
 cp -c "$candidate_hal" "$output/candidate/HalExtAppleInterruptController.dll"
+cp -c "$candidate_package/HalExtAppleInterruptController.dll" \
+    "$candidate_package/HalExtAppleInterruptController.inf" \
+    "$candidate_package/HalExtAppleInterruptController.cat" \
+    "$output/candidate-package/"
+cp -c "$candidate_package_tag" "$output/candidate-package/NTASI-AIC-HAL-PACKAGE.TAG"
 cp -c "$recovery_hal" "$output/recovery/HalExtAppleInterruptController.dll"
 cp -c "$hold" "$output/recovery/HOLD"
 cp -c "$readgate" "$output/readgate/aurora-readgate.exe"
@@ -141,9 +199,11 @@ cp -c "$recovery_certs"/OEM_Root_CA_2017.cer \
 cp -c "$hal_cert" "$output/certs/OEM_HAL_Extension_Test_Cert_2017.cer"
 manifest=$output/runtime/NTASI-AIC-CANDIDATE.TAG
 {
-    print 'build=aic-hal-candidate-v2'
-    print 'source_commit=aea7061'
+    print 'build=native-aic-live-canary-v2'
     print "candidate_sha256=$candidate_sha256"
+    print "candidate_package_inf_sha256=$candidate_package_inf_sha256"
+    print "candidate_package_cat_sha256=$candidate_package_cat_sha256"
+    print "expected_current_sha256=$expected_current_sha256"
     print "baseline_sha256=$recovery_sha256"
     print "readgate_sha256=$readgate_sha256"
 } > "$manifest"
@@ -155,6 +215,7 @@ wim_commands=$output/wim-update.txt
     print -r -- "add '$output/runtime/certutil.exe' '\\Windows\\System32\\certutil.exe'"
     print -r -- "add '$manifest' '\\NTASI-AIC-CANDIDATE.TAG'"
     print -r -- "add '$output/candidate' '\\candidate'"
+    print -r -- "add '$output/candidate-package' '\\candidate-package'"
     print -r -- "add '$output/recovery' '\\recovery'"
     print -r -- "add '$output/readgate' '\\readgate'"
     print -r -- "add '$output/certs' '\\certs'"
@@ -169,17 +230,40 @@ wimlib-imagex extract "$boot_wim" 2 \
     Windows/System32/winpeshl.ini Windows/System32/certutil.exe \
     NTASI-AIC-CANDIDATE.TAG \
     candidate/HalExtAppleInterruptController.dll \
+    candidate-package/HalExtAppleInterruptController.dll \
+    candidate-package/HalExtAppleInterruptController.inf \
+    candidate-package/HalExtAppleInterruptController.cat \
+    candidate-package/NTASI-AIC-HAL-PACKAGE.TAG \
     recovery/HalExtAppleInterruptController.dll recovery/HOLD \
     readgate/aurora-readgate.exe \
     certs/OEM_Root_CA_2017.cer certs/OEM_Intermediate_Cert_2017.cer \
     certs/OEM_Test_Cert_2017.cer \
     certs/OEM_HAL_Extension_Test_Cert_2017.cer \
     --preserve-dir-structure --dest-dir="$verify" >/dev/null
-cmp -s "$verify/Windows/System32/aic-hal-candidate-install.cmd" "$action"
+cmp -s "$verify/Windows/System32/aic-hal-candidate-install.cmd" \
+    "$output/runtime/aic-hal-candidate-install.cmd"
+python3 - "$verify/Windows/System32/aic-hal-candidate-install.cmd" <<'PY'
+from pathlib import Path
+import sys
+
+data = Path(sys.argv[1]).read_bytes()
+if not data or data.count(b"\r\n") != data.count(b"\n"):
+    raise SystemExit("candidate installer WIM readback is not canonical CRLF")
+for label in (b":require_file\r\n", b":hash_file\r\n", b":done\r\n"):
+    if label not in data:
+        raise SystemExit(f"candidate installer WIM readback lacks {label!r}")
+PY
 cmp -s "$verify/Windows/System32/winpeshl.ini" "$output/runtime/winpeshl.ini"
 cmp -s "$verify/Windows/System32/certutil.exe" "$output/runtime/certutil.exe"
 cmp -s "$verify/NTASI-AIC-CANDIDATE.TAG" "$manifest"
 cmp -s "$verify/candidate/HalExtAppleInterruptController.dll" "$candidate_hal"
+cmp -s "$verify/candidate-package/HalExtAppleInterruptController.dll" \
+    "$candidate_package/HalExtAppleInterruptController.dll"
+cmp -s "$verify/candidate-package/HalExtAppleInterruptController.inf" \
+    "$candidate_package/HalExtAppleInterruptController.inf"
+cmp -s "$verify/candidate-package/HalExtAppleInterruptController.cat" \
+    "$candidate_package/HalExtAppleInterruptController.cat"
+cmp -s "$verify/candidate-package/NTASI-AIC-HAL-PACKAGE.TAG" "$candidate_package_tag"
 cmp -s "$verify/recovery/HalExtAppleInterruptController.dll" "$recovery_hal"
 cmp -s "$verify/recovery/HOLD" "$hold"
 cmp -s "$verify/readgate/aurora-readgate.exe" "$readgate"
@@ -188,6 +272,8 @@ cmp -s "$verify/certs/OEM_Intermediate_Cert_2017.cer" "$recovery_certs/OEM_Inter
 cmp -s "$verify/certs/OEM_Test_Cert_2017.cer" "$recovery_certs/OEM_Test_Cert_2017.cer"
 cmp -s "$verify/certs/OEM_HAL_Extension_Test_Cert_2017.cer" "$hal_cert"
 [[ $(shasum -a 256 "$verify/candidate/HalExtAppleInterruptController.dll" | awk '{print $1}') == $candidate_sha256 ]]
+[[ $(shasum -a 256 "$verify/candidate-package/HalExtAppleInterruptController.inf" | awk '{print $1}') == $candidate_package_inf_sha256 ]]
+[[ $(shasum -a 256 "$verify/candidate-package/HalExtAppleInterruptController.cat" | awk '{print $1}') == $candidate_package_cat_sha256 ]]
 [[ $(shasum -a 256 "$verify/recovery/HalExtAppleInterruptController.dll" | awk '{print $1}') == $recovery_sha256 ]]
 [[ $(shasum -a 256 "$verify/readgate/aurora-readgate.exe" | awk '{print $1}') == $readgate_sha256 ]]
 
