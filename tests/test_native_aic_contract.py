@@ -195,6 +195,7 @@ class NativeAicContractTests(unittest.TestCase):
         cls.hv = (M1N1 / "src" / "hv_exc.c").read_text(encoding="utf-8")
         cls.aic = (M1N1 / "src" / "hv_aic.c").read_text(encoding="utf-8")
         cls.hv_core = (M1N1 / "src" / "hv.c").read_text(encoding="utf-8")
+        cls.hv_header = (M1N1 / "src" / "hv.h").read_text(encoding="utf-8")
         cls.wdt = (M1N1 / "src" / "hv_wdt.c").read_text(encoding="utf-8")
         cls.target_codes = (
             ROOT / "drivers" / "AppleAic" / "J414S_AIC2_TARGET_CODES.md"
@@ -544,6 +545,15 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertIn("HV_NATIVE_AIC_TRACE_EVENT_RESERVED", self.hv)
         self.assertIn("HV_NATIVE_AIC_TRACE_IPI_BEGIN", self.hv)
         self.assertIn("HV_NATIVE_AIC_TRACE_IPI_COMMIT", self.hv)
+        self.assertIn("#ifdef ENABLE_NATIVE_AIC_HOT_TRACE", self.hv_header)
+        self.assertIn(
+            "HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_EVENT_REAL",
+            self.hv,
+        )
+        self.assertIn(
+            "HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IRQ_REARM",
+            self.hv,
+        )
 
     def test_hcr_policy_has_one_windows_ready_decision_owner(self):
         sync_start = self.hv.index("static void hv_native_aic_doorbell_sync(void)\n{")
