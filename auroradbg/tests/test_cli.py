@@ -104,6 +104,32 @@ class CliDefaultsTests(unittest.TestCase):
         self.assertFalse(params["xhc2"])
         self.assertFalse(params["usb3_right"])
 
+    def test_boot_gpu_initdata_opt_in_reaches_rpc(self):
+        args = build_parser().parse_args([
+            "boot", "start", "--profile", "internal-storage",
+            "--gpu-initdata",
+        ])
+        client = Mock()
+        client.request.return_value = {"state": "running"}
+
+        execute(args, client)
+
+        method, params = client.request.call_args.args
+        self.assertEqual(method, "boot.start")
+        self.assertTrue(params["gpu_initdata"])
+
+    def test_boot_gpu_initdata_defaults_off(self):
+        args = build_parser().parse_args([
+            "boot", "validate", "--profile", "internal-storage",
+        ])
+        client = Mock()
+        client.request.return_value = {"valid": True}
+
+        execute(args, client)
+
+        _, params = client.request.call_args.args
+        self.assertFalse(params["gpu_initdata"])
+
     def test_hidden_xhc2_never_arms_right_usb3(self):
         args = build_parser().parse_args(["boot", "validate", "--no-xhc2"])
         client = Mock()

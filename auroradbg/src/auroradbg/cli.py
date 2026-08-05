@@ -100,6 +100,10 @@ def _add_feature_flags(parser, *, boot=False):
             "--no-usb3-right", action="store_true",
             help="keep XHC2 visible but leave its USB3 PHY off (USB2 isolation)",
         )
+        parser.add_argument(
+            "--gpu-initdata", action="store_true",
+            help="publish the exact measured AGX preboot initdata handoff",
+        )
 
 
 def _add_artifact_flags(parser):
@@ -742,6 +746,7 @@ def execute(args, client: Client):
             "usb3_right": not args.no_xhc2 and not args.no_usb3_right,
             "usb3_left": args.usb3_left,
             "usb4_left": getattr(args, "usb4_left", False),
+            "gpu_initdata": args.gpu_initdata,
             "m1n1_artifacts": (
                 str(args.m1n1_artifacts) if args.m1n1_artifacts else None
             ),

@@ -277,6 +277,7 @@ class BootManager:
         self, profile: str | None = None, *, usb3_right: bool | None = None,
         usb3_left: bool = False,
         usb4_left: bool = False,
+        gpu_initdata: bool = False,
     ) -> dict:
         env = os.environ.copy()
         source = Path(__file__).resolve().parents[1]
@@ -309,7 +310,7 @@ class BootManager:
         env["AURORADBG_WIRELESS"] = (
             "1" if profile in wireless_profiles else "0"
         )
-        # AGX preboot initdata handoff: OFF unless the caller asks for it.
+        # AGX preboot initdata handoff: OFF unless this boot RPC asks for it.
         #
         # This is deliberately not derived from the profile the way
         # AURORADBG_WIRELESS is. Every *safe* Mu profile carries the GPU
@@ -326,15 +327,13 @@ class BootManager:
         # AppleAgxGpu was built for. On a mismatch nothing is published, which
         # leaves Mu's zero-filled placeholder path and the driver's existing
         # non-destructive stop exactly as they are today.
-        gpu_initdata = env.get("AURORADBG_GPU_INITDATA", "0")
-        if gpu_initdata not in ("0", "1"):
-            raise ValueError(
-                "AURORADBG_GPU_INITDATA must be 0 or 1, got "
-                f"{gpu_initdata!r}"
-            )
+        # The CLI and the daemon are separate processes. Reading os.environ
+        # here observes the daemon's launch environment, not the environment
+        # of the `abg boot ...` invocation. Keep the boot decision explicit
+        # across CLI -> RPC -> service -> launcher instead.
         # The *-gpu-noacpi profiles build the GPU support but withhold
         # NTAS0023, so the six properties would be read by nobody.
-        if gpu_initdata == "1" and profile in {
+        if gpu_initdata and profile in {
             "gpu-noacpi",
             "internal-storage-gpu-noacpi",
         }:
@@ -342,7 +341,7 @@ class BootManager:
                 "AURORADBG_GPU_INITDATA=1 needs a Mu profile that publishes "
                 f"NTAS0023; {profile!r} withholds it"
             )
-        env["AURORADBG_GPU_INITDATA"] = gpu_initdata
+        env["AURORADBG_GPU_INITDATA"] = "1" if gpu_initdata else "0"
         # ABG owns a compact, side-effect-filtered snapshot of the managed
         # kernel readers. No boot path depends on the old driver checkout.
         # This image's running PE is age 1 while the same-GUID public PDB is
@@ -389,6 +388,7 @@ class BootManager:
         usb3_right: bool | None = None,
         usb3_left: bool = False,
         usb4_left: bool = False,
+        gpu_initdata: bool = False,
     ) -> dict:
         mu_artifacts = self._pin_left_usb3_artifact(
             profile, mu_artifacts,
@@ -398,7 +398,8 @@ class BootManager:
             profile, m1n1_artifacts, mu_artifacts
         )
         env = self._environment(
-            profile, usb3_right=usb3_right, usb3_left=usb3_left, usb4_left=usb4_left
+            profile, usb3_right=usb3_right, usb3_left=usb3_left,
+            usb4_left=usb4_left, gpu_initdata=gpu_initdata,
         )
         contract_errors = self._winpe_errors(winpe_image, winpe_image_sha256)
         # _source_contract_errors() is deliberately NOT consulted here.  It
@@ -690,6 +691,7 @@ class BootManager:
         usb3_right: bool | None = None,
         usb3_left: bool = False,
         usb4_left: bool = False,
+        gpu_initdata: bool = False,
         m1n1_artifacts: Path | None = None,
         mu_artifacts: Path | None = None,
         winpe_image: Path | None = None,
@@ -722,6 +724,7 @@ class BootManager:
                 usb3_right=usb3_right,
                 usb3_left=usb3_left,
                 usb4_left=usb4_left,
+                gpu_initdata=gpu_initdata,
             )
             if not validation["valid"]:
                 raise RuntimeError(validation["output"])
@@ -748,6 +751,7 @@ class BootManager:
                         usb3_right=usb3_right,
                         usb3_left=usb3_left,
                         usb4_left=usb4_left,
+                        gpu_initdata=gpu_initdata,
                     ),
                     stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True,
                 )

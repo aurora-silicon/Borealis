@@ -605,6 +605,7 @@ class ServiceRecoveryTests(unittest.TestCase):
             usb3_right=False,
             usb3_left=True,
             usb4_left=False,
+            gpu_initdata=False,
         )
 
     def test_the_default_boot_path_resolves_a_profile(self):
@@ -642,6 +643,26 @@ class ServiceRecoveryTests(unittest.TestCase):
 
         self.assertIs(
             service.boot.validate.call_args.kwargs["usb4_left"], True
+        )
+
+    def test_prepare_forwards_gpu_initdata_to_validation(self):
+        service = AuroraService.__new__(AuroraService)
+        service.mu = Mock()
+        service.mu.ensure.return_value = {
+            "reused": True, "artifact": {"path": "/tmp/mu"},
+        }
+        service.m1n1_builder = Mock()
+        service.m1n1_builder.ensure.return_value = {
+            "reused": True, "artifact": {"path": "/tmp/m1n1"},
+        }
+        service.boot = Mock()
+        service.boot.validate.return_value = {"valid": True}
+        service.events = Mock()
+
+        service._prepare_boot("internal-storage", gpu_initdata=True)
+
+        self.assertIs(
+            service.boot.validate.call_args.kwargs["gpu_initdata"], True
         )
 
 

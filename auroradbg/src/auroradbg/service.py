@@ -411,6 +411,7 @@ class AuroraService:
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
                 usb4_left=params.get("usb4_left", False),
+                gpu_initdata=params.get("gpu_initdata", False),
             )
         if method == "boot.prepare":
             return self._prepare_boot(
@@ -419,6 +420,7 @@ class AuroraService:
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
                 usb4_left=params.get("usb4_left", False),
+                gpu_initdata=params.get("gpu_initdata", False),
                 requested_artifacts=self._requested_boot_artifacts(params),
             )
         if method == "boot.start":
@@ -437,6 +439,7 @@ class AuroraService:
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
                 usb4_left=params.get("usb4_left", False),
+                gpu_initdata=params.get("gpu_initdata", False),
             )
         if method == "boot.run":
             profile = self._safe_profile(params)
@@ -446,6 +449,7 @@ class AuroraService:
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
                 usb4_left=params.get("usb4_left", False),
+                gpu_initdata=params.get("gpu_initdata", False),
                 requested_artifacts=self._requested_boot_artifacts(params),
             )
             self._recover_paused_guest_for_boot()
@@ -460,6 +464,7 @@ class AuroraService:
                     usb3_right=params.get("usb3_right"),
                     usb3_left=params.get("usb3_left", False),
                     usb4_left=params.get("usb4_left", False),
+                    gpu_initdata=params.get("gpu_initdata", False),
                     m1n1_artifacts=Path(prepared["m1n1"]["artifact"]["path"]),
                     mu_artifacts=Path(prepared["mu"]["artifact"]["path"]),
                     winpe_image=winpe_image,
@@ -937,6 +942,7 @@ class AuroraService:
         usb3_right: bool | None = None,
         usb3_left: bool = False,
         usb4_left: bool = False,
+        gpu_initdata: bool = False,
         requested_artifacts: tuple[Path | None, Path | None] = (None, None),
     ) -> dict:
         requested_m1n1, requested_mu = requested_artifacts
@@ -949,6 +955,7 @@ class AuroraService:
                 usb3_right=usb3_right,
                 usb3_left=usb3_left,
                 usb4_left=usb4_left,
+                gpu_initdata=gpu_initdata,
             )
             if not validation["valid"]:
                 raise RuntimeError(validation["output"])
@@ -979,6 +986,7 @@ class AuroraService:
             usb3_right=usb3_right,
             usb3_left=usb3_left,
             usb4_left=usb4_left,
+            gpu_initdata=gpu_initdata,
         )
         if not validation["valid"]:
             raise RuntimeError(validation["output"])
