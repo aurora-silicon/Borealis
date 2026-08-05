@@ -40,6 +40,7 @@ extern "kernel32" fn GetStdHandle(n: u32) callconv(.winapi) HANDLE;
 extern "kernel32" fn DeviceIoControl(h: HANDLE, code: u32, inb: ?*const anyopaque, inl: u32, outb: ?*anyopaque, outl: u32, ret: *u32, ov: ?*anyopaque) callconv(.winapi) i32;
 extern "kernel32" fn VirtualAlloc(addr: ?*anyopaque, size: usize, typ: u32, prot: u32) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn FlushFileBuffers(h: HANDLE) callconv(.winapi) i32;
+extern "kernel32" fn GetFileAttributesW(name: [*:0]const u16) callconv(.winapi) u32;
 extern "kernel32" fn ExitProcess(c: u32) callconv(.winapi) noreturn;
 extern "kernel32" fn GetCommandLineW() callconv(.winapi) [*:0]const u16;
 
@@ -52,9 +53,11 @@ const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_FLAG_NO_BUFFERING: u32 = 0x20000000;
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x80000000;
 const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
+const INVALID_FILE_ATTRIBUTES: u32 = 0xffffffff;
 
 const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x000700A0;
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D1400;
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x00560000;
 
 // ---------------------------------------------------------------------------
 // output
@@ -134,6 +137,20 @@ fn openRead(path: []const u8) HANDLE {
     return h;
 }
 
+fn openVolumeRead(path: []const u8) HANDLE {
+    const h = CreateFileW(
+        widen(path),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        null,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        null,
+    );
+    if (h == INVALID) return null;
+    return h;
+}
+
 // ---------------------------------------------------------------------------
 
 var scratch_hdr: [gate.SECTOR]u8 = undefined;
@@ -197,9 +214,76 @@ fn readGeometry(dh: HANDLE, ctx: *gate.Ctx) void {
     if (ctx.disk_size > gate.SECTOR * 2) ctx.scrub_lba = (ctx.disk_size / gate.SECTOR) - 1;
 }
 
+/// Resolve the mounted Windows volume by the disk number and byte offset that
+/// already passed the full GPT/read-verification gate. This is deliberately
+/// stricter than walking C:..Z: for a Windows directory: another attached
+/// Windows installation must not become a recovery target.
+fn locateWindowsVolume(disk_no: u32) bool {
+    const expected = gate.EXPECT[gate.WINDOWS_EXPECT_INDEX];
+    const expected_offset = expected.start_lba * gate.SECTOR;
+    var matches: u32 = 0;
+    var selected: u8 = 0;
+    var letter: u8 = 'C';
+
+    while (letter <= 'Z') : (letter += 1) {
+        var volume_buf: [16]u8 = undefined;
+        const volume = fmtPath(&volume_buf, "\\\\.\\{c}:", .{letter});
+        const vh = openVolumeRead(volume) orelse continue;
+        defer _ = CloseHandle(vh);
+
+        // VOLUME_DISK_EXTENTS is 8-byte aligned on ARM64:
+        //   u32 count; u32 pad; { u32 disk; u32 pad; i64 start; i64 len; }
+        var extents: [64]u8 = [_]u8{0} ** 64;
+        var returned: u32 = 0;
+        if (DeviceIoControl(vh, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                null, 0, &extents, extents.len, &returned, null) == 0 or
+            returned < 32)
+        {
+            continue;
+        }
+        const extent_count = std.mem.readInt(u32, extents[0..4], .little);
+        const extent_disk = std.mem.readInt(u32, extents[8..12], .little);
+        const extent_start = std.mem.readInt(u64, extents[16..24], .little);
+        if (extent_count != 1 or extent_disk != disk_no or
+            extent_start != expected_offset)
+        {
+            continue;
+        }
+
+        var system_buf: [96]u8 = undefined;
+        const system_path = fmtPath(
+            &system_buf, "{c}:\\Windows\\System32\\config\\SYSTEM", .{letter});
+        const has_system =
+            GetFileAttributesW(widen(system_path)) != INVALID_FILE_ATTRIBUTES;
+        var loader_buf: [96]u8 = undefined;
+        const loader_path = fmtPath(
+            &loader_buf, "{c}:\\Windows\\System32\\winload.efi", .{letter});
+        const has_loader =
+            GetFileAttributesW(widen(loader_path)) != INVALID_FILE_ATTRIBUTES;
+        out.line(
+            "volume candidate {c}: disk={d} start=0x{x} system={d} winload={d}",
+            .{ letter, extent_disk, extent_start,
+               @intFromBool(has_system), @intFromBool(has_loader) });
+        if (has_system and has_loader) {
+            matches += 1;
+            selected = letter;
+        }
+    }
+
+    if (matches != 1) {
+        out.line(
+            "ABORT: expected exactly ONE mounted Windows volume on disk {d} at 0x{x}, found {d}",
+            .{ disk_no, expected_offset, matches });
+        return false;
+    }
+    out.line("AURORA_WINDOWS_VOLUME={c}:", .{selected});
+    return true;
+}
+
 pub fn main() void {
     h_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
     const survey_mode = hasFlag("--survey");
+    const locate_mode = hasFlag("--locate-windows");
 
     // --- log channel: probe and emit are the SAME handle and the SAME call ---
     const serial_paths = [_][]const u8{
@@ -225,7 +309,8 @@ pub fn main() void {
     }
 
     out = .{ .sink = &emit, .ctx = 0 };
-    out.line("AURORA_READGATE_BEGIN build={s} mode={s}", .{ BUILD_TAG, if (survey_mode) "SURVEY" else "GATE" });
+    const mode = if (survey_mode) "SURVEY" else if (locate_mode) "GATE+LOCATE" else "GATE";
+    out.line("AURORA_READGATE_BEGIN build={s} mode={s}", .{ BUILD_TAG, mode });
     out.line("log channel: {s} (probe and emits are the same handle + same WriteFile call)", .{serial_used});
 
     const mem = VirtualAlloc(null, 1 << 16, 0x1000 | 0x2000, 0x04) orelse {
@@ -388,9 +473,19 @@ pub fn main() void {
         }
     }
 
-    const r = if (survey_mode) gate.survey(&ctx, &out) else gate.run(&ctx, &out);
+    const r = gate.run(&ctx, &out);
 
-    const code: u32 = switch (r.verdict) {
+    var locate_ok = true;
+    if (locate_mode) {
+        if (r.verdict != .pass) {
+            out.line("ABORT: Windows-volume location requires a PASS verdict", .{});
+            locate_ok = false;
+        } else {
+            locate_ok = locateWindowsVolume(disk_no);
+        }
+    }
+
+    const code: u32 = if (!locate_ok) 1 else switch (r.verdict) {
         .pass => 0,
         .reads_ok_unmountable => 2,
         .fail => 1,

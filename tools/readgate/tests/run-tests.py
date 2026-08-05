@@ -23,17 +23,17 @@ CASES = [
         name="good -- the exact measured layout",
         image="good.img", args=[], code=PASS,
         must=["VERDICT: PASS", "[ OK ] GPT-DISK-GUID", "[ OK ] GPT-COUNT",
-              "[ OK ] GPT-BACKUP", "[ OK ] P5-G1-MAGIC", "[ OK ] P4-G1-MAGIC",
-              "[ OK ] P3-G4-PATHS", "[ OK ] P5-G3-REREAD"],
+              "[ OK ] GPT-BACKUP", "[ OK ] P6-G1-MAGIC", "[ OK ] P4-G1-MAGIC",
+              "[ OK ] P3-G4-PATHS", "[ OK ] P6-G3-REREAD"],
         must_not=["[FAIL]", "[UNMT]"],
     ),
     dict(
         name="bpb512 -- reads correct, filesystems declare 512 on a 4Kn disk",
         image="bpb512.img", args=[], code=UNMOUNTABLE,
         must=["VERDICT: READS-OK-BUT-UNMOUNTABLE",
-              "[UNMT] P3-BPB-SECTOR", "[UNMT] P5-BPB-SECTOR",
-              "[UNMT] P6-BPB-SECTOR",
-              "[ OK ] P3-G1-MAGIC", "[ OK ] P5-G1-MAGIC"],
+              "[UNMT] P4-BPB-SECTOR", "[UNMT] P6-BPB-SECTOR",
+              "[UNMT] P7-BPB-SECTOR",
+              "[ OK ] P4-G1-MAGIC", "[ OK ] P6-G1-MAGIC"],
         must_not=["[FAIL]", "VERDICT: PASS"],
     ),
     dict(
@@ -44,9 +44,9 @@ CASES = [
         # is caught. Partition 4 is Microsoft Reserved and correctly stays OK.
         must=["VERDICT: FAIL", "NOTHING MAY BE WRITTEN",
               "[FAIL] P1-G1-MAGIC", "[FAIL] P2-G1-MAGIC",
-              "[FAIL] P3-G1-MAGIC", "[FAIL] P5-G1-MAGIC",
+              "[FAIL] P3-G1-MAGIC", "[FAIL] P4-G1-MAGIC",
               "[FAIL] P6-G1-MAGIC", "[FAIL] P7-G1-MAGIC",
-              "[FAIL] P8-G1-MAGIC", "[FAIL] P9-G1-MAGIC"],
+              "[FAIL] P8-G1-MAGIC"],
         must_not=["VERDICT: PASS"],
     ),
     dict(
@@ -58,11 +58,11 @@ CASES = [
     dict(
         name="wrongstart -- Windows partition starts one block late",
         image="wrongstart.img", args=[], code=FAIL,
-        must=["[FAIL] P5-START", "[FAIL] P5-SIZE"],
+        must=["[FAIL] P6-START", "[FAIL] P6-SIZE"],
         must_not=["VERDICT: PASS"],
     ),
     dict(
-        name="extrapart -- a tenth partition appears",
+        name="extrapart -- a ninth partition appears",
         image="extrapart.img", args=[], code=FAIL,
         must=["[FAIL] GPT-COUNT"],
         must_not=["VERDICT: PASS"],
@@ -70,19 +70,19 @@ CASES = [
     dict(
         name="msrfs -- Microsoft Reserved suddenly carries a filesystem",
         image="msrfs.img", args=[], code=FAIL,
-        must=["[FAIL] P4-G1-MAGIC"],
+        must=["[FAIL] P5-G1-MAGIC"],
         must_not=["VERDICT: PASS"],
     ),
     dict(
         name="unknowntype -- a partition type GUID nobody recognises",
         image="unknowntype.img", args=[], code=FAIL,
-        must=["[FAIL] P6-TYPE-UNKNOWN"],
+        must=["[FAIL] P7-TYPE-UNKNOWN"],
         must_not=["VERDICT: PASS"],
     ),
     dict(
         name="pathshift -- the two read paths disagree by one sector",
         image="pathshift.img", args=[], code=FAIL,
-        must=["[FAIL] P5-G4-PATHS"],
+        must=["[FAIL] P6-G4-PATHS"],
         must_not=["VERDICT: PASS"],
     ),
     dict(
@@ -124,8 +124,8 @@ CASES = [
         name="survey on the pinned disk regenerates the pinned identity",
         image="good.img", args=["--survey"], code=PASS,
         must=["EXPECT_DISK_GUID = \"F6C7D874-116F-4156-AD0B-CF6D313330FB\"",
-              "EXPECT_PART_COUNT: u32 = 9",
-              ".start_lba = 59139840, .blocks = 48827904"],
+              "EXPECT_PART_COUNT: u32 = 8",
+              ".start_lba = 71806976, .blocks = 48827648"],
         must_not=["[FAIL]"],
     ),
     dict(
@@ -138,7 +138,7 @@ CASES = [
     dict(
         name="reread -- the same LBA read twice returns different bytes",
         image="good.img", args=["--fail-second-read"], code=FAIL,
-        must=["[FAIL] P1-G3-REREAD", "[FAIL] P5-G3-REREAD"],
+        must=["[FAIL] P1-G3-REREAD", "[FAIL] P6-G3-REREAD"],
         must_not=["VERDICT: PASS"],
     ),
 ]

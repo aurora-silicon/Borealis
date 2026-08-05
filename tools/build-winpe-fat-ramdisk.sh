@@ -7,6 +7,7 @@ script_dir=${0:A:h}
 project_dir=${script_dir:h}
 asahi_root=${AURORA_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}
 setup_tree=${WINDOWS_SETUP_TREE:-$asahi_root/build/vm/hvf-aic3-driver/iso-tree}
+boot_bcd=${WINPE_BOOT_BCD:-$setup_tree/efi/microsoft/boot/bcd}
 boot_wim=${1:?usage: build-winpe-fat-ramdisk.sh BOOT.WIM OUTPUT.IMG}
 output=${2:?usage: build-winpe-fat-ramdisk.sh BOOT.WIM OUTPUT.IMG}
 header_tool=$script_dir/prepare-appended-fat-ramdisk.py
@@ -14,7 +15,7 @@ header_tool=$script_dir/prepare-appended-fat-ramdisk.py
 for required in \
     "$boot_wim" \
     "$setup_tree/efi/boot/bootaa64.efi" \
-    "$setup_tree/efi/microsoft/boot/bcd" \
+    "$boot_bcd" \
     "$setup_tree/boot/boot.sdi" \
     "$header_tool"; do
     [[ -f $required ]] || { print -u2 "missing WinPE FAT input: $required"; exit 2; }
@@ -45,6 +46,11 @@ cp -c "$boot_wim" "$work/root/sources/boot.wim"
 # ditto preserves the setup tree's read-only modes, so the bootmgfw.efi publish
 # below fails with "Permission denied" on a directory it has to write into.
 chmod -R u+w "$work/root"
+COPYFILE_DISABLE=1 cp "$boot_bcd" "$work/root/efi/microsoft/boot/bcd"
+cmp -s "$boot_bcd" "$work/root/efi/microsoft/boot/bcd" || {
+    print -u2 "WinPE BCD copy verification failed"
+    exit 2
+}
 
 # Mu's BootRamdiskHelperDxe builds its load option against the hardcoded path
 # \EFI\Microsoft\Boot\bootmgfw.efi. WinPE media ships the boot manager only

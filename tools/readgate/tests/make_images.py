@@ -2,7 +2,7 @@
 """Build synthetic disk images for the read-verification gate test suite.
 
 The "good" image reproduces the exact measured layout of the target's internal
-Apple NAND SSD: 4096-byte logical sectors, nine partitions at the byte offsets
+Apple NAND SSD: 4096-byte logical sectors, eight partitions at the byte offsets
 read back through AppleNvme.sys on 2026-08-03 and corroborated to four
 significant figures by the user's macOS `diskutil` output.
 
@@ -20,9 +20,9 @@ import struct
 import sys
 
 SECTOR = 4096
-DISK_BYTES = 500107862016
-DISK_LBAS = DISK_BYTES // SECTOR              # 122096158
-BACKUP_HDR_LBA = DISK_LBAS - 1                # 122096157
+DISK_BYTES = 500277792768
+DISK_LBAS = DISK_BYTES // SECTOR              # 122138133
+BACKUP_HDR_LBA = DISK_LBAS - 1                # 122138132
 BACKUP_ENT_LBA = BACKUP_HDR_LBA - 4           # 4 sectors hold 128*128 bytes
 FIRST_USABLE = 6
 LAST_USABLE = BACKUP_ENT_LBA - 1
@@ -35,18 +35,18 @@ ESP = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 MSR = "E3C9E316-0B5C-4DB8-817D-F92DF00215AE"
 MSBD = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 WINRE = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"
+RECOVERY_OS = "52637672-7900-11AA-AA11-00306543ECAC"
 
 # (type, start_lba, blocks, name, filesystem)
 LAYOUT = [
-    (PREBOOT, 6,         128000,   "iSCPreboot",   "apfs"),
-    (APFS,    128006,    58940963, "Macintosh HD", "apfs"),
-    (ESP,     59068969,  66560,    "SYSTEM",       "fat32"),
-    (MSR,     59135529,  4311,     "",             "none"),
-    (MSBD,    59139840,  48827904, "Windows",      "ntfs"),
-    (WINRE,   107967744, 192518,   "",             "ntfs"),
-    (ESP,     108160262, 128000,   "EFI - ASAHI",  "fat32"),
-    (APFS,    108288262, 610304,   "Windows m1n1", "apfs"),
-    (APFS,    120586240, 1310464,  "Recovery",     "apfs"),
+    (PREBOOT,     6,         128000,   "iBootSystemContainer", "apfs"),
+    (APFS,        128006,    70997760, "Container",            "apfs"),
+    (APFS,        71125766,  610304,   "",                     "apfs"),
+    (ESP,         71736070,  66560,    "",                     "fat32"),
+    (MSR,         71802630,  4096,     "",                     "none"),
+    (MSBD,        71806976,  48827648, "",                     "ntfs"),
+    (WINRE,       120634624, 192512,   "",                     "ntfs"),
+    (RECOVERY_OS, 120827419, 1310709,  "RecoveryOSContainer",  "apfs"),
 ]
 
 
@@ -203,7 +203,7 @@ def main(outdir: str) -> int:
     # 2. reads correct, but three filesystems declare 512-byte sectors --
     #    the live hypothesis for why SYSTEM/Windows/Recovery read RAW while
     #    EFI - ASAHI mounts.
-    write_image(j("bpb512.img"), bpb={3: 512, 5: 512, 6: 512})
+    write_image(j("bpb512.img"), bpb={4: 512, 6: 512, 7: 512})
 
     # 3. every filesystem header sits 8x closer to LBA 0 than it should --
     #    the "reads land at the wrong offset" hypothesis.
@@ -214,10 +214,10 @@ def main(outdir: str) -> int:
 
     # 5. a plausible but WRONG layout: Windows partition moved one block
     moved = list(LAYOUT)
-    moved[4] = (MSBD, 59139841, 48827903, "Windows", "ntfs")
+    moved[5] = (MSBD, 71806977, 48827647, "", "ntfs")
     write_image(j("wrongstart.img"), layout=moved)
 
-    # 6. a tenth partition appears
+    # 6. a ninth partition appears
     extra = list(LAYOUT) + [(APFS, 121900000, 100000, "extra", "apfs")]
     write_image(j("extrapart.img"), layout=extra)
 
@@ -227,12 +227,12 @@ def main(outdir: str) -> int:
 
     # 8. a partition type GUID nobody recognises
     unk = list(LAYOUT)
-    unk[5] = ("11112222-3333-4444-5555-666677778888", 107967744, 192518, "",
+    unk[6] = ("11112222-3333-4444-5555-666677778888", 120634624, 192512, "",
               "ntfs")
     write_image(j("unknowntype.img"), layout=unk)
 
     # 9. the second read path disagrees with the first by one sector
-    write_image(j("pathshift.img"), parts_shift={5: SECTOR})
+    write_image(j("pathshift.img"), parts_shift={6: SECTOR})
 
     # 10. the second read path is missing for one partition
     write_image(j("pathmissing.img"), parts_drop={7})

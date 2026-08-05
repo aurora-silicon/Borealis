@@ -78,11 +78,10 @@ pub const SECTOR: u32 = 4096;
 // m1n1 2.4998 GB vs 2.5 GB). That corroboration is why this table is treated
 // as ground truth rather than as one driver's opinion.
 //
-// Partitions 1..8 tile exactly with no gaps, so each size below is
-// next_start - this_start and is exact. Partition 9 was never dumped in detail
-// (the diskpart script stopped at 8), so only its rounded start and size are
-// known and it is checked with an explicit tolerance -- flagged as such in the
-// report rather than silently treated as exact.
+// All eight current entries were measured through AppleNvme and independently
+// corroborated from macOS. Their starts and sizes are therefore pinned exactly;
+// the small alignment gaps around the Microsoft and RecoveryOS partitions are
+// intentional parts of the measured layout.
 // ===========================================================================
 
 pub const EXPECT_DISK_GUID = "F6C7D874-116F-4156-AD0B-CF6D313330FB";
@@ -143,9 +142,13 @@ pub const EXPECT = [_]Expect{
     .{ .type_guid = "52637672-7900-11AA-AA11-00306543ECAC", .start_lba = 120827419, .blocks = 1310709, .exact = true, .note = "RecoveryOSContainer" },
 };
 
-/// Tolerance for the one inexact row. diskpart printed partition 9 as
-/// "5119 MB" at offset "460 GB", both rounded to whole units in its own
-/// GiB-labelled-GB convention, so the true value can be up to half a unit away.
+/// Zero-based EXPECT entry for the offline Windows NTFS partition. Recovery
+/// tooling uses its measured start LBA to bind a mounted volume back to the
+/// exact GPT partition that passed this gate; a drive letter alone is never an
+/// identity.
+pub const WINDOWS_EXPECT_INDEX: usize = 5;
+
+/// Retained for survey/fixture compatibility; every current pinned row is exact.
 pub const INEXACT_START_TOL_BLOCKS: u64 = (1024 * 1024 * 1024) / SECTOR; // 1 GiB
 pub const INEXACT_SIZE_TOL_BLOCKS: u64 = (1024 * 1024) / SECTOR; // 1 MiB
 
