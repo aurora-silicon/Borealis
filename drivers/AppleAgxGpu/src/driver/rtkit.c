@@ -560,13 +560,14 @@ AgxkmdRtkitPlatformInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
         AGXKMD_RTKIT_POLL_LIMIT);
     if (rc != NTASI_AGX_RTKIT_TRANSPORT_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    /* The GPU ASC was released exactly once while GFX was forced ACTIVE.
-     * J414s hardware did not behave like Asahi's cold GPU-probe shape: with
-     * both FIFOs empty and RUN set, the IOP emitted no HELLO. Exercise the
-     * standard RTKit wake shape by sending IOP INIT without touching
-     * CPU_CONTROL a second time. */
+    /* The GPU ASC was released exactly once while GFX was forced ACTIVE,
+     * before this RTKit transport was constructed. This is Asahi's GPU
+     * ownership boundary: wait for firmware HELLO without touching
+     * CPU_CONTROL again and without sending IOP INIT first. WAKE is only for
+     * a previously booted RTKit peer and is wrong here; on J414s 0.8.18 it
+     * tried to enqueue INIT into the inherited full A2I FIFO. */
     Dev->RtkitTransport.rtkit.boot_mode =
-        NTASI_RTKIT_BOOT_MODE_WAKE;
+        NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED;
     Dev->RtkitInitialized = TRUE;
     return STATUS_SUCCESS;
 }
