@@ -98,7 +98,9 @@ Provider=%ProviderString%
 ; 0.8.10.0: republish the current per-page MMIO-provenance and carveout
 ; guards as a strictly newer DriverStore identity. Windows retained the
 ; older 0.8.5.0 image when the guarded package was installed without /install.
-DriverVer=08/04/2026,0.8.10.0
+; 0.8.11.0: append the v5 pre-cleanup firmware-boundary snapshot and make
+; AgxMaxFirmwareStep=12 stop before the step-13 DeviceControl wait.
+DriverVer=08/05/2026,0.8.11.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
