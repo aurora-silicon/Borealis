@@ -560,15 +560,15 @@ AgxkmdRtkitPlatformInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
         AGXKMD_RTKIT_POLL_LIMIT);
     if (rc != NTASI_AGX_RTKIT_TRANSPORT_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    /* AgxkmdRtkitPlatformStartAsc() already performed the one RUN write, so
-     * the runtime must not perform a second one. This boot chain is not the
-     * Linux GPU cold boundary, though: J414s arrives with four inherited A2I
-     * entries and does not emit HELLO after RUN alone. m1n1's hardware-proven
-     * rtkit_boot_internal() performs RUN followed by IOP INIT. Selecting WAKE
-     * here produces that exact wire sequence -- no duplicate RUN, one INIT --
-     * and then enters the common HELLO/endpoint-map handshake. */
+    /* J414s hardware requires m1n1's complete RUN -> INIT sequence at the
+     * actual RTKit boot boundary. The earlier ownership write occurs while
+     * AFR has already auto-clock-gated: it latches CPU_CONTROL.RUN but the
+     * core consumes neither the inherited A2I entries nor a subsequent INIT.
+     * By this point kernel UAT and initdata are live and the fabric has been
+     * exercised. Reassert RUN here, then send exactly one INIT, matching
+     * m1n1's hardware-proven rtkit_boot_internal() ordering. */
     Dev->RtkitTransport.rtkit.boot_mode =
-        NTASI_RTKIT_BOOT_MODE_WAKE;
+        NTASI_RTKIT_BOOT_MODE_M1N1;
     Dev->RtkitInitialized = TRUE;
     return STATUS_SUCCESS;
 }
