@@ -124,7 +124,10 @@ Provider=%ProviderString%
 ; 0.8.22.0: match Asahi's submission operation lifetime: atomically increment
 ; Globals.pending_submissions, send one retained KickFW before pipe
 ; publication, and decrement exactly once at rollback or terminal completion.
-DriverVer=08/05/2026,0.8.22.0
+; 0.8.23.0: reclaim queue backing that never crossed the endpoint-0x21
+; firmware visibility boundary while preserving quarantine after any accepted
+; or potentially accepted work doorbell.
+DriverVer=08/05/2026,0.8.23.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
