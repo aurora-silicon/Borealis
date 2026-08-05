@@ -104,7 +104,9 @@ Provider=%ProviderString%
 ; including the cap-13 RTKit handshake regression seen before GFX INIT.
 ; 0.8.13.0: append the v6 exact CPU-control, mailbox, and PMGR snapshot on
 ; both sides of ASC CPU_CONTROL.RUN without changing the release sequence.
-DriverVer=08/05/2026,0.8.13.0
+; 0.8.14.0: keep one ASC RUN write and restore m1n1's hardware-proven IOP
+; INIT before HELLO, without the historical duplicate RUN write.
+DriverVer=08/05/2026,0.8.14.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
