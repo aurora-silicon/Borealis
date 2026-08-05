@@ -57,7 +57,7 @@ After an explicitly approved reboot, launch the exact image and sealed m1n1/Mu
 pair:
 
 ```sh
-abg boot start --profile internal-storage \
+abg boot start --profile internal-storage-gpu-noacpi \
   --m1n1-artifacts /absolute/path/to/sealed-m1n1/artifacts \
   --mu-artifacts /absolute/path/to/sealed-mu/artifacts \
   --winpe-image /absolute/path/to/j414s-aic-hal-live-winpe-canary-v1.img \
@@ -106,7 +106,7 @@ abg vdm reboot
 Launch with exact artifact and image pins:
 
 ```sh
-abg boot start --profile internal-storage \
+abg boot start --profile internal-storage-gpu-noacpi \
   --m1n1-artifacts /absolute/path/to/sealed-m1n1/artifacts \
   --mu-artifacts /absolute/path/to/sealed-mu/artifacts \
   --winpe-image /absolute/path/to/candidate-winpe.img \
@@ -128,9 +128,11 @@ Proceed only after the framebuffer reports
 ## Boot and validate Windows
 
 Reboot only after confirmation, then launch the same pinned m1n1 and Mu
-artifacts without `--winpe-image`. Do not use the PowerShell agent. Require raw
-`ssh j414s`, verify the live System32 HAL hash, and exercise login keyboard,
-trackpad, Ethernet, multi-CPU load, idle, and repeated cold boots. Capture
+artifacts without `--winpe-image`, retaining the
+`internal-storage-gpu-noacpi` profile until native AIC passes sustained
+hardware validation. Do not use the PowerShell agent. Require raw `ssh j414s`,
+verify the live System32 HAL hash, and exercise login keyboard, trackpad,
+Ethernet, multi-CPU load, idle, and repeated cold boots. Capture
 `abg hv state --all --symbols` before disturbing any hang.
 
 If the candidate prevents boot, use the known-good recovery WinPE plus

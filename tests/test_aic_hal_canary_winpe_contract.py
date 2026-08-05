@@ -102,6 +102,15 @@ class AicHalCanaryWinpeContractTests(unittest.TestCase):
         self.assertIn("cmd.exe, /k ", self.shell)
         self.assertNotIn("cmd.exe, /c ", self.shell)
 
+    def test_runbook_keeps_gpu_node_unpublished_during_aic_canary(self):
+        runbook = (REPO / "docs/native-aic-hal-deployment.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("--profile internal-storage \\", runbook)
+        self.assertGreaterEqual(
+            runbook.count("--profile internal-storage-gpu-noacpi"), 2
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
