@@ -95,6 +95,38 @@
  * of the registry knob, NOT because the hardware refused. `firmware_step` is
  * then exactly how far the sequence was permitted to get.
  *
+ * READING A DEVICECONTROL BOOT TIMEOUT BY HAND (v5)
+ * -------------------------------------------------
+ *   280  devctrl_rptr          firmware's final DeviceControl read pointer
+ *   284  devctrl_wptr          driver's published DeviceControl write pointer
+ *   288  initdata_root_dva     exact root address sent in GFX INIT
+ *   296  devctrl_state_dva     shared/noncached ChannelState address
+ *   304  devctrl_ring_dva      private/cached DeviceControl ring address
+ *   312  uat_ttb0              live context-0 lower TTBAT word
+ *   320  uat_ttb1              live context-0 upper TTBAT word
+ *   328  sgx_fault_info        SGX + 0x17030 before ASC/UAT cleanup
+ *   336  rtkit_last_rx_payload last message received by the RTKit runtime
+ *   344  rtkit_last_tx_payload last message sent by the RTKit runtime
+ *   352  devctrl_message0      first LE word of slot zero (0x1a on 13.5)
+ *   356  devctrl_poll_count    number of completed wait-loop polls
+ *   360  devctrl_service_rc    final RTKit service result
+ *   364  devctrl_app_messages  application messages serviced while waiting
+ *   368  rtkit_last_rx_endpoint
+ *   372  rtkit_last_tx_endpoint
+ *   376  asc_cpu_control       ASC CPU_CONTROL while the peer is owned
+ *   380  asc_cpu_status        ASC CPU_STATUS; RUNNING is bit zero
+ *   384  asc_a2i_control       AP-to-IOP mailbox FIFO state
+ *   388  asc_i2a_control       IOP-to-AP mailbox FIFO state
+ *   392  fw_status_halted      selected live FwStatus words
+ *   396  fw_status_resume
+ *   400  fw_status_unk40
+ *   404  fw_status_unk_ctr
+ *   408  fw_status_halt_count
+ *   416  rtkit_messages_received
+ *   420  rtkit_messages_sent
+ *   424  rtkit_boot_step
+ *   428  rtkit_crashed
+ *
  * If flags bit 12 (START_REFUSED) is set the driver deliberately did nothing:
  * a previous start armed the guard and never survived. Clear it with
  *   reg add "<driver key>" /v AgxForceStart /t REG_DWORD /d 1 /f
@@ -105,7 +137,7 @@
 #define APPLE_AGX_GPU_TELEMETRY_SIGNATURE UINT32_C(0x54475841) /* "AXGT" */
 
 /*
- * Version 2. Any future change MUST append fields at the tail and bump this;
+ * Version 5. Any future change MUST append fields at the tail and bump this;
  * no field may ever be moved, resized, or removed, and the value name stays
  * the same so an existing decoder keeps finding the record. `size` (not the
  * name, not the version) says how many bytes are actually present.
@@ -113,6 +145,9 @@
  * v1 -> v2 (2026-08-01), append-only: bytes 0..143 are BYTE-IDENTICAL to v1,
  * so every v1 decoder and every saved v1 hex dump keeps working unchanged.
  * v2 adds the power-up forensic block at 144..223.
+ * v3 adds the persistent start guard at 224..263.
+ * v4 adds the firmware sub-step gate at 264..279.
+ * v5 adds the pre-cleanup firmware diagnostic snapshot at 280..431.
  *
  * WHY. The 0.5.0.0 v1 record said, on live J414s hardware:
  *   stage 10 (POWER_UP), terminal/d0_entry/power_up_status 0xC00000A3
@@ -163,7 +198,7 @@
  * the way `AgxMaxInitStage` gates the stages, so each step costs a `reg add`
  * plus a devnode restart instead of a boot.
  */
-#define APPLE_AGX_GPU_TELEMETRY_VERSION 4u
+#define APPLE_AGX_GPU_TELEMETRY_VERSION 5u
 #define APPLE_AGX_GPU_TELEMETRY_VALUE L"AppleAgxGpuStartTelemetryV1"
 
 /*
@@ -626,11 +661,52 @@ struct apple_agx_gpu_start_telemetry_v1 {
      * hardware verdict.
      */
     uint32_t firmware_gate_stopped_step;
+
+    /* ----------------------------------------------------------------
+     * VERSION 5 APPENDS BELOW THIS LINE. Offset 280 onward. Nothing above
+     * may move. This is a pre-cleanup snapshot: firmware.c records it while
+     * ASC, UAT and every initdata allocation are still owned and addressable.
+     * ---------------------------------------------------------------- */
+
+    uint32_t devctrl_rptr;
+    uint32_t devctrl_wptr;
+    uint64_t initdata_root_dva;
+    uint64_t devctrl_state_dva;
+    uint64_t devctrl_ring_dva;
+    uint64_t uat_ttb0;
+    uint64_t uat_ttb1;
+    uint64_t sgx_fault_info;
+    uint64_t rtkit_last_rx_payload;
+    uint64_t rtkit_last_tx_payload;
+    uint32_t devctrl_message0;
+    uint32_t devctrl_poll_count;
+    int32_t devctrl_service_rc;
+    uint32_t devctrl_app_messages;
+    uint32_t rtkit_last_rx_endpoint;
+    uint32_t rtkit_last_tx_endpoint;
+    uint32_t asc_cpu_control;
+    uint32_t asc_cpu_status;
+    uint32_t asc_a2i_control;
+    uint32_t asc_i2a_control;
+    uint32_t fw_status_halted;
+    uint32_t fw_status_resume;
+    uint32_t fw_status_unk40;
+    uint32_t fw_status_unk_ctr;
+    uint64_t fw_status_halt_count;
+    uint32_t rtkit_messages_received;
+    uint32_t rtkit_messages_sent;
+    uint32_t rtkit_boot_step;
+    uint32_t rtkit_crashed;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 280u,
+_Static_assert(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 432u,
                "AXGT ABI size changed without a version bump");
+/* v4's total size, retained as the offset at which v5's diagnostic snapshot
+ * begins. Every older decoder reads its original prefix unchanged. */
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        devctrl_rptr) == 280u,
+               "v5 fields must begin exactly where v4 ended");
 /* v3's total size, retained as the offset at which v4's appended block
  * begins. A v3 decoder reads exactly the first 264 bytes and stays correct. */
 _Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
@@ -795,6 +871,70 @@ _Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
 _Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
                         firmware_gate_stopped_step) == 276u,
                "AXGT offset drift");
+/* Version 5 block. */
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        devctrl_wptr) == 284u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        initdata_root_dva) == 288u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        devctrl_state_dva) == 296u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        devctrl_ring_dva) == 304u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        uat_ttb0) == 312u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        uat_ttb1) == 320u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        sgx_fault_info) == 328u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        rtkit_last_rx_payload) == 336u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        rtkit_last_tx_payload) == 344u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        devctrl_message0) == 352u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        devctrl_poll_count) == 356u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        devctrl_service_rc) == 360u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        devctrl_app_messages) == 364u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        rtkit_last_rx_endpoint) == 368u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        rtkit_last_tx_endpoint) == 372u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_cpu_control) == 376u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_cpu_status) == 380u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_a2i_control) == 384u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_i2a_control) == 388u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        fw_status_halted) == 392u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        fw_status_resume) == 396u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        fw_status_unk40) == 400u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        fw_status_unk_ctr) == 404u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        fw_status_halt_count) == 408u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        rtkit_messages_received) == 416u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        rtkit_messages_sent) == 420u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        rtkit_boot_step) == 424u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        rtkit_crashed) == 428u, "AXGT offset drift");
 /* The stage enum's meaning is frozen with the record. These pin the values a
  * decoder must special-case. */
 _Static_assert((int)APPLE_AGX_GPU_STAGE_D0_ENTRY_SUCCEEDED == 15,

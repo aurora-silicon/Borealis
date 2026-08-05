@@ -10,6 +10,7 @@
 #include "agxkmd.h"
 
 #define AGXKMD_DEVCTRL_INIT_POLL_LIMIT 1000000u /* 1 second at 1 us/poll */
+#define AGXKMD_SGX_FAULT_INFO_OFFSET 0x17030u
 
 static NTSTATUS
 AgxkmdRtkitStatusToNtStatus(int Status)
@@ -185,6 +186,132 @@ AgxkmdInitdataQueueDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
     return STATUS_SUCCESS;
 }
 
+/*
+ * Capture the live firmware boundary before AgxkmdFirmwareBootFail() stops
+ * ASC and tears down UAT/initdata. None of these reads mutates hardware: the
+ * mailbox accesses are control-register reads (not FIFO receives), and all
+ * other values are ordinary shared memory or read-only status registers.
+ */
+static VOID
+AgxkmdCaptureFirmwareDiagnostics(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    const struct ntasi_agx_initdata_g14x_v13_5_channel_layout *Layout,
+    int LastServiceRc, uint32_t ApplicationMessages)
+{
+    const struct ntasi_agx_initdata_channel_layout_entry *channel;
+    PAGXKMD_INITDATA_ALLOCATION privateRecord;
+    PAGXKMD_INITDATA_ALLOCATION sharedRecord;
+    PAGXKMD_INITDATA_ALLOCATION fwStatusRecord;
+    struct ntasi_agx_initdata_fw_status *fwStatus;
+    struct ntasi_rtkit_runtime *rtkit;
+    volatile LONG *readPointer;
+    volatile LONG *writePointer;
+    uint8_t *message;
+
+    if (Dev == NULL || Layout == NULL)
+        return;
+    channel = &Layout->channels[NTASI_AGX_INITDATA_CHAN_DEVCTRL];
+    privateRecord =
+        &Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE];
+    sharedRecord =
+        &Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED];
+    fwStatusRecord =
+        &Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_FW_STATUS];
+
+    if (privateRecord->Backing.CpuAddress != NULL &&
+        channel->ring_offset <= privateRecord->Backing.Size &&
+        sizeof(uint32_t) <=
+            privateRecord->Backing.Size - channel->ring_offset) {
+        message = (uint8_t *)privateRecord->Backing.CpuAddress +
+                  channel->ring_offset;
+        RtlCopyMemory(&Dev->StartTelemetry.devctrl_message0, message,
+                      sizeof(Dev->StartTelemetry.devctrl_message0));
+    }
+    if (sharedRecord->Backing.CpuAddress != NULL &&
+        channel->state_offset <= sharedRecord->Backing.Size &&
+        NTASI_AGX_CHANSTATE_WPTR + sizeof(*writePointer) <=
+            sharedRecord->Backing.Size - channel->state_offset) {
+        readPointer = (volatile LONG *)((uint8_t *)
+            sharedRecord->Backing.CpuAddress + channel->state_offset +
+            NTASI_AGX_CHANSTATE_RPTR);
+        writePointer = (volatile LONG *)((uint8_t *)
+            sharedRecord->Backing.CpuAddress + channel->state_offset +
+            NTASI_AGX_CHANSTATE_WPTR);
+        KeMemoryBarrier();
+        Dev->StartTelemetry.devctrl_rptr = (uint32_t)*readPointer;
+        Dev->StartTelemetry.devctrl_wptr = (uint32_t)*writePointer;
+    }
+
+    Dev->StartTelemetry.initdata_root_dva =
+        Dev->InitdataPlan.allocations[NTASI_AGX_INITDATA_ALLOC_ROOT].dva;
+    Dev->StartTelemetry.devctrl_state_dva =
+        Dev->InitdataPlan
+            .allocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].dva +
+        channel->state_offset;
+    Dev->StartTelemetry.devctrl_ring_dva =
+        Dev->InitdataPlan
+            .allocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].dva +
+        channel->ring_offset;
+    if (Dev->UatTtbat != NULL) {
+        Dev->StartTelemetry.uat_ttb0 = Dev->UatTtbat[0].ttb0;
+        Dev->StartTelemetry.uat_ttb1 = Dev->UatTtbat[0].ttb1;
+    }
+    if (Dev->SgxBase != NULL &&
+        AGXKMD_SGX_FAULT_INFO_OFFSET <= Dev->SgxLength &&
+        sizeof(ULONG64) <=
+            Dev->SgxLength - AGXKMD_SGX_FAULT_INFO_OFFSET)
+        Dev->StartTelemetry.sgx_fault_info = READ_REGISTER_ULONG64(
+            (volatile ULONG64 *)(Dev->SgxBase +
+                                 AGXKMD_SGX_FAULT_INFO_OFFSET));
+
+    if (Dev->AscCpuBase != NULL &&
+        NTASI_ASC_CPU_STATUS <= Dev->AscCpuLength &&
+        sizeof(ULONG) <= Dev->AscCpuLength - NTASI_ASC_CPU_STATUS) {
+        Dev->StartTelemetry.asc_cpu_control = READ_REGISTER_ULONG(
+            (volatile ULONG *)(Dev->AscCpuBase + NTASI_ASC_CPU_CONTROL));
+        Dev->StartTelemetry.asc_cpu_status = READ_REGISTER_ULONG(
+            (volatile ULONG *)(Dev->AscCpuBase + NTASI_ASC_CPU_STATUS));
+    }
+    if (Dev->AscMailboxBase != NULL && Dev->AscHw != NULL &&
+        Dev->AscHw->i2a_control <= Dev->AscMailboxLength &&
+        sizeof(ULONG) <=
+            Dev->AscMailboxLength - Dev->AscHw->i2a_control &&
+        Dev->AscHw->a2i_control <= Dev->AscMailboxLength &&
+        sizeof(ULONG) <=
+            Dev->AscMailboxLength - Dev->AscHw->a2i_control) {
+        Dev->StartTelemetry.asc_a2i_control = READ_REGISTER_ULONG(
+            (volatile ULONG *)(Dev->AscMailboxBase +
+                               Dev->AscHw->a2i_control));
+        Dev->StartTelemetry.asc_i2a_control = READ_REGISTER_ULONG(
+            (volatile ULONG *)(Dev->AscMailboxBase +
+                               Dev->AscHw->i2a_control));
+    }
+
+    fwStatus = (struct ntasi_agx_initdata_fw_status *)
+        fwStatusRecord->Backing.CpuAddress;
+    if (fwStatus != NULL &&
+        fwStatusRecord->Backing.Size >= sizeof(*fwStatus)) {
+        KeMemoryBarrier();
+        Dev->StartTelemetry.fw_status_halt_count = fwStatus->halt_count;
+        Dev->StartTelemetry.fw_status_halted = fwStatus->halted;
+        Dev->StartTelemetry.fw_status_resume = fwStatus->resume;
+        Dev->StartTelemetry.fw_status_unk40 = fwStatus->unk_40;
+        Dev->StartTelemetry.fw_status_unk_ctr = fwStatus->unk_ctr;
+    }
+
+    rtkit = &Dev->RtkitTransport.rtkit;
+    Dev->StartTelemetry.rtkit_last_rx_payload = rtkit->last_rx_payload;
+    Dev->StartTelemetry.rtkit_last_tx_payload = rtkit->last_tx_payload;
+    Dev->StartTelemetry.rtkit_last_rx_endpoint = rtkit->last_rx_endpoint;
+    Dev->StartTelemetry.rtkit_last_tx_endpoint = rtkit->last_tx_endpoint;
+    Dev->StartTelemetry.rtkit_messages_received = rtkit->messages_received;
+    Dev->StartTelemetry.rtkit_messages_sent = rtkit->messages_sent;
+    Dev->StartTelemetry.rtkit_boot_step = rtkit->boot_step;
+    Dev->StartTelemetry.rtkit_crashed = rtkit->crashed ? 1u : 0u;
+    Dev->StartTelemetry.devctrl_service_rc = LastServiceRc;
+    Dev->StartTelemetry.devctrl_app_messages = ApplicationMessages;
+}
+
 static NTSTATUS
 AgxkmdWaitForDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
 {
@@ -192,6 +319,8 @@ AgxkmdWaitForDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
     PAGXKMD_INITDATA_ALLOCATION sharedRecord;
     const struct ntasi_agx_initdata_channel_layout_entry *channel;
     volatile LONG *readPointer;
+    uint32_t applicationMessages = 0;
+    int lastServiceRc = NTASI_RTKIT_RUNTIME_NO_MESSAGE;
     int rc;
 
     if (Dev == NULL)
@@ -217,24 +346,40 @@ AgxkmdWaitForDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
         LONG observed = *readPointer;
 
         KeMemoryBarrier();
+        Dev->StartTelemetry.devctrl_poll_count = attempt + 1u;
 
-        if (observed == 1)
+        if (observed == 1) {
+            AgxkmdCaptureFirmwareDiagnostics(
+                Dev, &layout, lastServiceRc, applicationMessages);
             return STATUS_SUCCESS;
-        if (observed < 0 || observed >= (LONG)channel->message_count)
+        }
+        if (observed < 0 || observed >= (LONG)channel->message_count) {
+            AgxkmdCaptureFirmwareDiagnostics(
+                Dev, &layout, lastServiceRc, applicationMessages);
             return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
         rc = ntasi_agx_rtkit_transport_service(
             &Dev->RtkitTransport, &applicationMessage);
+        lastServiceRc = rc;
         if (rc == NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
+            applicationMessages++;
             if (applicationMessage.endpoint != NTASI_AGX_EP_FIRMWARE ||
                 !ntasi_agx_msg_is_rx_doorbell(
-                    applicationMessage.payload))
+                    applicationMessage.payload)) {
+                AgxkmdCaptureFirmwareDiagnostics(
+                    Dev, &layout, lastServiceRc, applicationMessages);
                 return STATUS_DEVICE_PROTOCOL_ERROR;
+            }
         } else if (rc != NTASI_RTKIT_RUNTIME_OK &&
                    rc != NTASI_RTKIT_RUNTIME_NO_MESSAGE) {
+            AgxkmdCaptureFirmwareDiagnostics(
+                Dev, &layout, lastServiceRc, applicationMessages);
             return AgxkmdRtkitStatusToNtStatus(rc);
         }
         KeStallExecutionProcessor(1);
     }
+    AgxkmdCaptureFirmwareDiagnostics(
+        Dev, &layout, lastServiceRc, applicationMessages);
     return STATUS_IO_TIMEOUT;
 }
 
@@ -779,9 +924,11 @@ AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev)
     AgxkmdFirmwareStepReached(Dev,
                               APPLE_AGX_GPU_FW_STEP_KICKFW_DOORBELL_SENT);
 
-    /* No gate query here: reaching this line means the gate already allowed
-     * DEVCTRL_INITIALIZED (it is monotone, and KICKFW is its predecessor), so
-     * the mailbox-interrupt invariant checked above holds. */
+    if (!AgxkmdFirmwareStepAllowed(
+            Dev, APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED))
+        return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
+                                      "step-gate:DevCtrl-initialize");
+
     status = AgxkmdWaitForDeviceControlInitialize(Dev);
     if (!NT_SUCCESS(status))
         return AgxkmdFirmwareBootFail(Dev, status, "DevCtrl-initialize");

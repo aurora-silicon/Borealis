@@ -50,6 +50,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         cls.header = (DRIVER / "AppleAgxGpuTelemetry.h").read_text()
         cls.writer = (DRIVER / "telemetry.c").read_text()
         cls.device = (DRIVER / "device.c").read_text()
+        cls.firmware = (DRIVER / "firmware.c").read_text()
         cls.startguard = (DRIVER / "startguard.c").read_text()
         cls.agxkmd = (DRIVER / "agxkmd.h").read_text()
         cls.inf = (GPU / "AppleAgxGpu.inx").read_text()
@@ -62,7 +63,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
     def test_record_has_a_magic_a_version_and_a_stable_value_name(self):
         self.assertIn("APPLE_AGX_GPU_TELEMETRY_SIGNATURE", self.header)
         self.assertIn("0x54475841", self.header)  # "AXGT"
-        self.assertIn("#define APPLE_AGX_GPU_TELEMETRY_VERSION 4u",
+        self.assertIn("#define APPLE_AGX_GPU_TELEMETRY_VERSION 5u",
                       self.header)
         self.assertIn(
             'L"AppleAgxGpuStartTelemetryV1"', self.header)
@@ -72,14 +73,16 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         A REG_BINARY blob read by hand is nothing BUT offsets."""
         self.assertIn(
             "_Static_assert(sizeof(struct apple_agx_gpu_start_telemetry_v1)"
-            " == 280u,", self.header)
-        # v2, v3 and v4 APPEND. Byte 144 -- v1's whole size -- is where
+            " == 432u,", self.header)
+        # v2 through v5 APPEND. Byte 144 -- v1's whole size -- is where
         # v2 starts, byte 224 -- v2's whole size -- is where v3 starts,
-        # and byte 264 -- v3's whole size -- is where v4 starts, which is
-        # what makes every saved hex dump still readable.
+        # byte 264 -- v3's whole size -- is where v4 starts, and byte 280 --
+        # v4's whole size -- is where v5 starts. This is what makes every
+        # saved hex dump still readable.
         self.assertIn("power_up_step) == 144u,", self.header)
         self.assertIn("start_guard_flags) == 224u,", self.header)
         self.assertIn("firmware_step) == 264u,", self.header)
+        self.assertIn("devctrl_rptr) == 280u,", self.header)
         anchored = set(
             re.findall(
                 r"offsetof\(struct apple_agx_gpu_start_telemetry_v1,\s*"
@@ -103,8 +106,45 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
             "stage_gate_present", "stage_gate_max_stage",
             "gate_stopped_stage", "mailbox_interrupt_created",
             "start_guard_status",
+            # v4: guarded firmware-sequence bisect.
+            "firmware_step", "firmware_step_gate_present",
+            "firmware_step_gate_max", "firmware_gate_stopped_step",
+            # v5: the live boundary captured before fail-closed cleanup.
+            "devctrl_rptr", "devctrl_wptr", "initdata_root_dva",
+            "devctrl_state_dva", "devctrl_ring_dva", "uat_ttb0",
+            "uat_ttb1", "sgx_fault_info", "rtkit_last_rx_payload",
+            "rtkit_last_tx_payload", "devctrl_message0",
+            "devctrl_poll_count", "devctrl_service_rc",
+            "devctrl_app_messages", "rtkit_last_rx_endpoint",
+            "rtkit_last_tx_endpoint", "asc_cpu_control",
+            "asc_cpu_status", "asc_a2i_control", "asc_i2a_control",
+            "fw_status_halted", "fw_status_resume", "fw_status_unk40",
+            "fw_status_unk_ctr", "fw_status_halt_count",
+            "rtkit_messages_received", "rtkit_messages_sent",
+            "rtkit_boot_step", "rtkit_crashed",
         ):
             self.assertIn(field, anchored, f"{field} offset is not anchored")
+
+    def test_cap_12_stops_before_the_device_control_wait(self):
+        """An inclusive cap of KICKFW must not enter the cap-13 poll loop."""
+        boot = function_body(self.firmware, "AgxkmdFirmwareBoot")
+        reached = boot.index(
+            "APPLE_AGX_GPU_FW_STEP_KICKFW_DOORBELL_SENT);")
+        gate = boot.index(
+            "APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED)", reached)
+        wait = boot.index("AgxkmdWaitForDeviceControlInitialize(Dev)", gate)
+        self.assertLess(reached, gate)
+        self.assertLess(gate, wait)
+        self.assertIn('"step-gate:DevCtrl-initialize"', boot[gate:wait])
+
+    def test_device_control_wait_captures_before_every_live_exit(self):
+        body = function_body(
+            self.firmware, "AgxkmdWaitForDeviceControlInitialize")
+        self.assertGreaterEqual(
+            body.count("AgxkmdCaptureFirmwareDiagnostics("), 5)
+        timeout = body.rindex("return STATUS_IO_TIMEOUT;")
+        capture = body.rindex("AgxkmdCaptureFirmwareDiagnostics(", 0, timeout)
+        self.assertLess(capture, timeout)
 
     def test_stage_enum_is_documented_as_append_only(self):
         self.assertIn("APPENDED, NEVER INSERTED", self.header)
