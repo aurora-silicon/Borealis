@@ -762,7 +762,118 @@ Provider = %ProviderName%
 ; The telemetry layout is unchanged (v13, 516 bytes; AclPayloadSource gains
 ; live values without moving). The transport binary is not; move the package
 ; version so Windows cannot retain 0.19.0.0.
-DriverVer = 08/03/2026,0.20.0.0
+;
+; 0.21.0.0 (2026-08-05): THE ADD-A-DEVICE MODAL. WHAT IT IS NOT, PROVED; TWO
+; UNVALIDATED PUBLISH PATHS CLOSED; AND THE FIELDS THAT MAKE THE NEXT ATTEMPT A
+; DECISION PROCEDURE.
+;
+; THE REPORT. Bluetooth works -- the radio comes up, a phone and a game
+; controller both pair -- and Settings "Add a device" dies when opened. Only
+; that modal.
+;
+; WHAT IT IS NOT. Four candidates are excluded on evidence, not on argument,
+; and three of them were the obvious ones:
+;
+;   * IT IS NOT A DRIVER BUGCHECK OR A HANG. MEASURED on the live J414s:
+;     StartTelemetry v13 read HciCommandsWritten == HciCommandsCompleted == 143,
+;     HciCommandTimeouts=0, HciEventDropCount=0, HciAclDropCount=0,
+;     HciNoReaderCount=0, MalformedCompletionCount=0, TruncatedFrameCount=0,
+;     HciReplyMismatchCount=0, BarRefusedCount=0, Stage=21, FailPhase=0. The
+;     transport had nothing wrong with it.
+;   * IT IS NOT AN HCI COMMAND TIMEOUT. The System log carries NO BthMini
+;     Event 3 and NO Event 17 in the four days to 2026-08-05 -- only Event 18,
+;     the stored-link-key refusal 0.20.0.0 already recorded as expected on this
+;     firmware, once per boot. Every "the adapter did not respond" mechanism
+;     this driver has ever produced would have logged Event 3.
+;   * IT IS NOT THE ShellExperienceHost CRASH IT LOOKS LIKE. That crash is real
+;     and repeats -- WER AppCrash, faulting module Windows.UI.Xaml.dll,
+;     0xC000027B (STATUS_STOWED_EXCEPTION) wrapping 0x802B000A (FACILITY_XAML),
+;     the SAME fault offset 0x86ddbc on 08-03, 08-04 and 08-05 -- and it is not
+;     ours: its own WER report lists 98 loaded modules and NOT ONE of them is a
+;     Bluetooth, Windows.Devices.Enumeration or device-association binary. A
+;     process that never loaded the Bluetooth API surface did not die of
+;     Bluetooth. Chasing it cost a day and the report said so all along.
+;   * IT IS NOT A WARM-RESTART FAILURE. StartPath=1 (cold) on the record read.
+;
+; What the archive DOES contain for the Settings app itself is two WER
+; MoAppHang reports for windows.immersivecontrolpanel (SystemSettings.exe),
+; hang signatures 0eec and 602f, hang type 0x200000 -- i.e. the modal STOPS
+; RESPONDING and is closed, which is what "crashes" looks like from the
+; outside and is the same observation 0.16.0.0 recorded as "opens, lists
+; devices, and then VANISHES". No crash dump was retained for any of them, and
+; the machine has been cold-booted repeatedly by another workstream since, so
+; the record that covers an actual Add-a-device attempt no longer exists.
+;
+; THE HONEST POSITION: the mechanism is NOT proved. What follows is two defects
+; that are provable from the source without a repro, both of the exact class
+; this driver has twice measured to break the pairing UI, plus the record that
+; separates the surviving hypotheses on the next attempt.
+;
+; 1. THE SCO COMPLETION RING PUBLISHED UNVALIDATED BYTES TO BthPort. Ring 2's
+;    event branch requires the completion to name the HCI D2H transfer ring AND
+;    to carry a well-formed HCI event -- its embedded parameter-length byte must
+;    equal its length. Ring 4 (SCO) required NEITHER. It published its
+;    completion footer to BthPort as an HCI event whenever the reported length
+;    fit, whatever ring the completion named and whatever the bytes were; an
+;    over-long completion fell out with no counter and no log, the same "it
+;    ceased to exist" shape 0.20.0.0's final else removed from ring 2. This
+;    driver declares ScoSupportHCIBypass with one channel (0.11.0.0, to pass
+;    bthmini's capability gate), so the SCO rings are created, credited and live
+;    for the whole session. "Nothing should ever arrive on ring 4" was an
+;    argument and never an observation.
+;
+; 2. THE EVENT BRANCH NEVER READ THE FLAGS BYTE THE ACL BRANCH WAS TAUGHT TO
+;    HONOUR. 0.20.0.0 fixed inbound ACL to take its payload from the mapped pool
+;    or the completion footer according to
+;    BCM4377_XFER_RING_FLAG_PAYLOAD_MAPPED, per frame
+;    (bcm4377_handle_event, hci_bcm4377.c:670-683). The event branch one
+;    `else if` above it still read the footer unconditionally.
+;    AppleBcmBtHciD2H is configured with MappedPayloadSize 0 -- this driver
+;    lends the controller no event buffers -- so a PAYLOAD_MAPPED event names a
+;    source that does not exist, and the footer is NOT a substitute for it. The
+;    old code would have validated stale ring memory and, one time in 256,
+;    passed it: an HCI event made of arbitrary ring bytes handed to the
+;    Bluetooth stack. That is precisely the mechanism 0.16.0.0 recorded for the
+;    pairing UI -- "it faults rather than times out because it is being fed
+;    L2CAP headers made of arbitrary ring memory". Whether the flag is ever set
+;    on this ring is now COUNTED rather than assumed.
+;
+;    Both call sites now share ONE function,
+;    AppleBcmBtEventCompletionIsPublishable, because a rule written down twice
+;    is a rule that will diverge, and this one did. It is host-tested directly:
+;    expected transfer ring, flag clear, fits the footer, well-formed event --
+;    fail closed on any of them.
+;
+; 3. TELEMETRY v14 (540 bytes) NAMES WHAT THE STACK WAS ACTUALLY FED. The v13
+;    record could say the transport was healthy and could not rule ANYTHING
+;    out, because no field said where an event came from or what it was.
+;    Appended: EventsFromSco and ScoRingRefusedCount (is ring 4 live at all,
+;    and kept apart so "it spoke and we refused it" is not "it never spoke");
+;    EventPayloadMappedCount (is item 2 live or merely reachable);
+;    EventLastCompletionFlags and EventLastCompletionRing (biased +1, because
+;    completion ring 0 is real); and the two counters that make the next
+;    Add-a-device attempt decisive -- ExtendedInquiryResults (HCI event 0x2f)
+;    and LeMetaEvents (HCI event 0x3e). That modal is the only Windows surface
+;    that runs classic inquiry and LE scanning at once, so if it is opened and
+;    both stay 0, the failure is upstream of this driver and this driver can
+;    prove it; if either rises, the inbound path carried the modal's traffic
+;    and the fault is in what was carried, not whether it was.
+;
+; STILL UNPROVEN, AND THE OBSERVATION THAT WOULD SETTLE IT. The completion
+; latency this platform is stuck with remains a live hypothesis and is NOT
+; addressed here: MSI has never delivered on this part (InterruptCount=0 in
+; every record ever taken), so the 32 ms poll is the only autonomous drain, and
+; the same record read MaxCommandLatencyUs=329567 -- 329 ms for a single
+; command on an IDLE radio. The modal issues the largest command burst in the
+; system. Whether that is enough to trip the Settings app's hang detector is
+; exactly what MaxCommandLatencyUs and MaxEventDeliveryLatencyUs will say when
+; a record is taken across an actual attempt, and no A/B is needed to read
+; them. HciPollIntervalMs remains overridable for that A/B; it must never be 0
+; (0.19.0.0), and it is refused at device add if it is.
+;
+; Both the .sys and the record layout changed; the version must move or dism
+; keeps the old image.
+DriverVer = 08/05/2026,0.21.0.0
 CatalogFile = AppleBcmBluetooth.cat
 PnpLockdown = 1
 
