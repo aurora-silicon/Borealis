@@ -1,0 +1,138 @@
+# Native AIC HAL deployment runbook
+
+Use two separate WinPE lanes. The live-HAL canary initializes the candidate as
+WinPE's own HAL extension and never writes internal storage. Run it before any
+internal deployment. The offline installer/recovery lane keeps its known-good
+WinPE environment, loads only `AppleNvme.sys`, and replaces the offline
+System32 DLL when needed.
+
+## Invariants
+
+- Pin the signed candidate, its SHA-256, the accepted installed preimage
+  SHA-256 values, the known-good rollback HAL, read gate, WinPE WIM, BCD,
+  m1n1 artifacts, and Mu artifacts.
+- Keep `winpeshl.ini` on `cmd.exe /k`; every success and failure must remain
+  visible. The installer must not reboot, shut down, or modify BCD.
+- Load only AppleNvme, run `aurora-readgate.exe --locate-windows`, and require
+  one measured GPT plus one Windows volume before any offline write.
+- Repair `Control\OSExtensionDatabase\VEN_APPL&DEV_0008` in every selectable
+  control set before replacing the DLL.
+- Verify the copied target by exact SHA-256. Restore and verify the known-good
+  baseline if a fresh copy or readback fails.
+- WinPE's extracted `certutil.exe` can print `(null)` localization lines before
+  the digest. Search the output with WinPE's available `find.exe` for the full
+  expected 64-hex digest; never use the first output token as the hash and do
+  not assume `findstr.exe` exists.
+- Do not reboot or shut down without the user's confirmation.
+
+## Build the RAM-only live-HAL canary
+
+Build and sign the hardware candidate, then construct the canary:
+
+```sh
+AURORA_ASAHI_WORKSPACE=/Users/dj/Developer/Asahi/windows-on-apple-silicon \
+  tools/internal/driver/build-aic2-halext-macos.sh
+tools/sign-aic2-halext-macos.sh
+python3 -m unittest -v tests.test_aic_hal_canary_winpe_contract
+tools/build-j414s-aic-hal-canary-winpe.sh
+```
+
+The builder starts from the exact hardware-proven v17 WinPE, exports only its
+booted image, adds the signed DLL at
+`Windows\System32\HalExtAppleInterruptController.dll`, binds
+`VEN_APPL&DEV_0008` in WinPE's own SYSTEM hive, and reads the WIM and completed
+GPT/FAT image back. The canary action writes only to `X:`. Reaching its shell
+proves winload initialized the candidate HAL; loading AppleNvme and passing the
+read gate then exercises real device interrupt delivery without modifying the
+internal Windows installation.
+
+The FAT image uses 32 MiB rather than 128 MiB of build slack, and the WIM
+contains only the boot image. m1n1 sends checksum-free USB memory writes in
+1 MiB chunks and emits progress only every 16 MiB; a canary upload must not
+regress to one persisted event per 8 KiB.
+
+## Boot the RAM-only canary
+
+After an explicitly approved reboot, launch the exact image and sealed m1n1/Mu
+pair:
+
+```sh
+abg boot start --profile internal-storage \
+  --m1n1-artifacts /absolute/path/to/sealed-m1n1/artifacts \
+  --mu-artifacts /absolute/path/to/sealed-mu/artifacts \
+  --winpe-image /absolute/path/to/j414s-aic-hal-live-winpe-canary-v1.img \
+  --winpe-image-sha256 IMAGE_SHA256
+```
+
+The held framebuffer must reach all of:
+
+```text
+AURORA_AIC_CANARY_HAL_LIVE
+AURORA_AIC_CANARY_NVME_LOAD_END rc=0
+AURORA_AIC_CANARY_READ_GATE_END rc=0
+AURORA_AIC_CANARY_PASS
+```
+
+If progress stops, capture `abg hv state --all --symbols` before continuing or
+rebooting. Do not deploy the candidate to internal Windows unless the live-HAL
+canary passes.
+
+## Build and verify the offline installer
+
+Update the pinned hashes and candidate path in:
+
+- `integration/hardware/m2-pro/ans-nvme/aic-hal-candidate-install.cmd`
+- `tools/build-j414s-aic-hal-candidate-winpe.sh`
+
+Then run:
+
+```sh
+python3 -m unittest -v tests.test_aic_hal_candidate_winpe_contract
+./tools/build-j414s-aic-hal-candidate-winpe.sh
+```
+
+The builder runs the complete native-AIC host tests, verifies Authenticode,
+extracts every critical WIM member for byte comparison, mounts the completed
+GPT/FAT image read-only, and prints the final image SHA-256.
+
+## Boot the offline installer
+
+First issue the approved hardware reboot when a live guest owns the proxy:
+
+```sh
+abg vdm reboot
+```
+
+Launch with exact artifact and image pins:
+
+```sh
+abg boot start --profile internal-storage \
+  --m1n1-artifacts /absolute/path/to/sealed-m1n1/artifacts \
+  --mu-artifacts /absolute/path/to/sealed-mu/artifacts \
+  --winpe-image /absolute/path/to/candidate-winpe.img \
+  --winpe-image-sha256 IMAGE_SHA256
+```
+
+Verify the held result without a guest agent:
+
+```sh
+abg windows debug modules --timeout 120
+abg windows debug pnp 'AppleNvme|NTAS2003|NVME' 500 --timeout 120
+abg windows debug framebuffer aic-hal-install --timeout 120
+```
+
+Proceed only after the framebuffer reports
+`AURORA_AIC_CANDIDATE_INSTALLED` (or exact idempotent
+`AURORA_AIC_CANDIDATE_ALREADY_INSTALLED`) and the candidate SHA-256.
+
+## Boot and validate Windows
+
+Reboot only after confirmation, then launch the same pinned m1n1 and Mu
+artifacts without `--winpe-image`. Do not use the PowerShell agent. Require raw
+`ssh j414s`, verify the live System32 HAL hash, and exercise login keyboard,
+trackpad, Ethernet, multi-CPU load, idle, and repeated cold boots. Capture
+`abg hv state --all --symbols` before disturbing any hang.
+
+If the candidate prevents boot, use the known-good recovery WinPE plus
+AppleNvme to replace the offline System32 HAL; do not alter the WinPE HAL or
+the internal BCD.

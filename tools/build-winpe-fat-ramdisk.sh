@@ -8,6 +8,7 @@ project_dir=${script_dir:h}
 asahi_root=${AURORA_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}
 setup_tree=${WINDOWS_SETUP_TREE:-$asahi_root/build/vm/hvf-aic3-driver/iso-tree}
 boot_bcd=${WINPE_BOOT_BCD:-$setup_tree/efi/microsoft/boot/bcd}
+slack_mib=${WINPE_FAT_SLACK_MIB:-128}
 boot_wim=${1:?usage: build-winpe-fat-ramdisk.sh BOOT.WIM OUTPUT.IMG}
 output=${2:?usage: build-winpe-fat-ramdisk.sh BOOT.WIM OUTPUT.IMG}
 header_tool=$script_dir/prepare-appended-fat-ramdisk.py
@@ -26,6 +27,10 @@ for command_name in hdiutil ditto shasum python3 dd; do
         print -u2 "$command_name is required"; exit 2
     }
 done
+[[ $slack_mib == <-> && $slack_mib -ge 16 && $slack_mib -le 256 ]] || {
+    print -u2 'WINPE_FAT_SLACK_MIB must be an integer from 16 through 256'
+    exit 2
+}
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/aurora-winpe-fat.XXXXXX")
 attached_device=
@@ -74,7 +79,7 @@ root = Path(sys.argv[1])
 print(sum(path.stat().st_size for path in root.rglob("*") if path.is_file()))
 PY
 )
-image_bytes=$((content_bytes + 128 * 1024 * 1024))
+image_bytes=$((content_bytes + slack_mib * 1024 * 1024))
 image_bytes=$((((image_bytes + 0xFFFFFF) / 0x1000000) * 0x1000000))
 ((image_bytes <= 0x40000000)) || {
     print -u2 "WinPE FAT image exceeds Mu's 1 GiB contract: $image_bytes bytes"
