@@ -481,15 +481,6 @@ AgxkmdSubmissionPublicationCommitTransportLocked(
         !Dev->RtkitInitialized || !Dev->AscCpuStarted ||
         !ntasi_asc_cpu_running(&Dev->AscTransport))
         return STATUS_DEVICE_NOT_READY;
-    status = AgxkmdFirmwareObserveDeviceControlInitialize(Dev);
-    if (status == STATUS_PENDING)
-        /* Reuse submit.c's bounded passive mailbox retry. This sequences the
-         * first hardware publication after firmware initialization without
-         * blocking D0Entry or failing a healthy first submission. */
-        return STATUS_IO_TIMEOUT;
-    if (!NT_SUCCESS(status))
-        return status;
-
     if (!Runtime->TransportPrepared) {
         RtlZeroMemory(&Runtime->TransportIdentity,
                       sizeof(Runtime->TransportIdentity));

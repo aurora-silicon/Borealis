@@ -120,7 +120,7 @@ Provider=%ProviderString%
 ; preserve the first hardware failure separately from later PnP refusals.
 ; 0.8.21.0: match current Asahi's post-KickFW ownership boundary: return from
 ; firmware boot without polling DeviceControl, observe its exact ring token
-; asynchronously, and sequence first publication through the bounded retry.
+; asynchronously, and do not make its consumption a publication prerequisite.
 DriverVer=08/05/2026,0.8.21.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1

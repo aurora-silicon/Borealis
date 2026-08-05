@@ -166,27 +166,20 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         self.assertNotIn("AgxkmdWaitForDeviceControlInitialize", self.firmware)
 
         for source_name in (
-                "completion.c", "device.c", "publication.c",
-                "recovery.c", "startguard.c"):
+                "completion.c", "device.c", "recovery.c", "startguard.c"):
             source = (DRIVER / source_name).read_text()
             self.assertIn(
                 "AgxkmdFirmwareObserveDeviceControlInitialize", source,
                 f"{source_name} does not observe asynchronous init")
 
-    def test_first_publication_reuses_the_bounded_passive_retry(self):
+    def test_first_publication_does_not_wait_for_initialize_consumption(self):
         publication = (DRIVER / "publication.c").read_text()
-        submit = (DRIVER / "submit.c").read_text()
         commit = function_body(
             publication,
             "AgxkmdSubmissionPublicationCommitTransportLocked")
-        observer = commit.index(
-            "AgxkmdFirmwareObserveDeviceControlInitialize(Dev)")
-        timeout = commit.index("return STATUS_IO_TIMEOUT;", observer)
-        prepare = commit.index("ntasi_agx_transport_prepare(", observer)
-        self.assertLess(observer, timeout)
-        self.assertLess(timeout, prepare)
-        self.assertIn("AGXKMD_ASC_RETRY_BUDGET_100NS", submit)
-        self.assertIn("AGXKMD_ASC_RETRY_DELAY_100NS", submit)
+        self.assertNotIn(
+            "AgxkmdFirmwareObserveDeviceControlInitialize", commit)
+        self.assertIn("ntasi_agx_transport_prepare(", commit)
 
     def test_all_firmware_failures_snapshot_before_peer_shutdown(self):
         body = function_body(self.firmware, "AgxkmdFirmwareBootFail")
@@ -430,7 +423,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
     def test_driver_version_moved_with_the_binary(self):
         """A stale DriverVer with changed .sys bytes is a live trap here:
         AppleDart shipped 0.4.0.0 twice and dism kept the old image."""
-        self.assertIn("DriverVer=08/05/2026,0.8.20.0", self.inf)
+        self.assertIn("DriverVer=08/05/2026,0.8.21.0", self.inf)
         self.assertNotIn("DriverVer=07/31/2026,0.5.0.0", self.inf)
         self.assertEqual(self.inf.count("DriverVer="), 1)
 
