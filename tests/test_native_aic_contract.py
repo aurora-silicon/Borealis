@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 M1N1 = ROOT.parent / "m1n1"
 HCR_IMO = 1 << 4
 HCR_VI = 1 << 7
+HCR_FMO = 1 << 3
 
 
 class NativeAicHcrModel:
@@ -29,6 +30,7 @@ class NativeAicHcrModel:
         self.carrier_active = False
 
     def enter_cpu(self):
+        self.hcr |= HCR_FMO
         self.hcr &= ~(HCR_IMO | HCR_VI)
         if self.phase == "carrier":
             # Startup carrier is the one intentional exception to the
@@ -41,6 +43,7 @@ class NativeAicHcrModel:
         # hv_update_fiq().
         if self.phase != "ready":
             return
+        self.hcr |= HCR_FMO
         if self.deferred:
             self.hcr &= ~(HCR_IMO | HCR_VI)
         elif self.carrier_active:
@@ -205,6 +208,32 @@ class NativeAicContractTests(unittest.TestCase):
         model.pending = True
         model.sync()
         self.assertEqual(model.hcr & (HCR_IMO | HCR_VI), 0)
+
+        # Repeated FIQ/timer maintenance cannot bypass the guard. Once the
+        # real EVENT read auto-masks the physical source, the same owner
+        # immediately restores transport for the still-pending work.
+        for _ in range(32):
+            model.sync()
+            self.assertEqual(model.hcr & (HCR_IMO | HCR_VI), 0)
+        model.deferred = False
+        model.sync()
+        self.assertEqual(
+            model.hcr & (HCR_IMO | HCR_VI), HCR_IMO | HCR_VI
+        )
+
+    def test_timer_rearm_preserves_an_unrelated_ipi_doorbell(self):
+        model = NativeAicHcrModel()
+        model.phase = "ready"
+        timer_pending = True
+        ipi_pending = True
+        model.pending = timer_pending or ipi_pending
+        model.sync()
+        timer_pending = False
+        model.pending = timer_pending or ipi_pending
+        model.sync()
+        self.assertEqual(
+            model.hcr & (HCR_IMO | HCR_VI), HCR_IMO | HCR_VI
+        )
 
     def test_doorbell_sync_deferred_guard_beats_carrier_state(self):
         model = NativeAicHcrModel()
@@ -372,7 +401,14 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertNotIn("aic_set_affinity(", ready)
         self.assertIn("PERCPU(timer_p_event_unread) = true;", ready)
         self.assertIn("PERCPU(timer_v_event_unread) = true;", ready)
-        self.assertIn("hv_native_aic_doorbell_sync();", ready)
+        tail_start = self.hv.index("sysop(\"isb\");", ready_start)
+        tail_end = self.hv.index(
+            "#elif !defined(ENABLE_VGIC_MODULE)", tail_start
+        )
+        self.assertIn(
+            "hv_native_aic_doorbell_sync();",
+            self.hv[tail_start:tail_end],
+        )
         self.assertIn("*event = 3;", self.hv)
         self.assertIn("*event = 2;", self.hv)
 
@@ -398,8 +434,10 @@ class NativeAicContractTests(unittest.TestCase):
         enter_start = self.aic.index("void hv_native_aic_enter_cpu(void)")
         enter_end = self.aic.index("void hv_native_aic_timer_ready(void)", enter_start)
         enter = self.aic[enter_start:enter_end]
-        self.assertIn("| HCR_FMO", enter)
         self.assertIn("msr(ICH_HCR_EL2, 0);", enter)
+        owner_start = self.aic.index("void hv_native_aic_apply_hcr_route(")
+        owner = self.aic[owner_start:enter_start]
+        self.assertIn("u64 routed = hcr | HCR_FMO;", owner)
 
         # Windows still cannot receive Apple's raw FIQ vector. The EVENT page
         # hook and synthetic source tokens are therefore a required safety
@@ -503,12 +541,13 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertIn("HV_NATIVE_AIC_TRACE_IPI_BEGIN", self.hv)
         self.assertIn("HV_NATIVE_AIC_TRACE_IPI_COMMIT", self.hv)
 
-    def test_hcr_policy_keeps_deferred_guard_local_and_tail_routes_directly(self):
+    def test_hcr_policy_has_one_windows_ready_decision_owner(self):
         sync_start = self.hv.index("static void hv_native_aic_doorbell_sync(void)\n{")
         sync_end = self.hv.index("\n}\n", sync_start) + 2
         sync = self.hv[sync_start:sync_end]
         self.assertIn("native_irq_rearm_deferred[smp_id()]", sync)
-        self.assertIn("HCR_IMO | HCR_VI", sync)
+        self.assertIn("HV_NATIVE_AIC_HCR_SYNTHETIC_DOORBELL", sync)
+        self.assertNotIn("mrs(HCR_EL2)", sync)
         self.assertIn("carrier_active", sync)
         self.assertIn("pending", sync)
         self.assertLess(sync.index("if (native_irq_rearm_deferred"),
@@ -518,22 +557,35 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertNotIn("hv_native_aic_route_hcr", self.hv)
         self.assertNotIn("carrier_retired", self.hv)
 
+        owner_start = self.aic.index("void hv_native_aic_apply_hcr_route(")
+        owner_end = self.aic.index("void hv_native_aic_enter_cpu(void)", owner_start)
+        owner = self.aic[owner_start:owner_end]
+        self.assertIn("hv_write_hcr(routed);", owner)
+        self.assertIn("u64 hcr = mrs(HCR_EL2);", owner)
+        self.assertIn("u64 routed = hcr | HCR_FMO;", owner)
+        self.assertNotIn("hv_native_aic_windows", owner)
+        self.assertNotIn("PERCPU", owner)
+        self.assertNotIn("hv_carrier_irq_pending", owner)
+
         update_start = self.hv.index("static void hv_update_fiq(")
         update_end = self.hv.index(
             "\n}\n\n#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH\nbool hv_native_aic_event_read",
             update_start,
         )
         update = self.hv[update_start:update_end]
-        # The proven build keeps the timer/doorbell helper and the final
-        # context-specific maintenance route separate. The latter must retain
-        # direct writers for native-pending and startup-carrier state; a
-        # centralized replacement is not validated on J414s.
+        # Windows-ready maintenance delegates all IRQ-route decisions to the
+        # helper that also owns the deferred physical-EVENT guard. Startup
+        # carrier routing remains phase-specific and separate.
         tail_start = self.hv.index("sysop(\"isb\");", update_start)
         tail = self.hv[tail_start:update_end]
         native_tail = tail[: tail.index("#elif !defined(ENABLE_VGIC_MODULE)")]
-        self.assertIn("hv_write_hcr", native_tail)
-        self.assertIn("native_pending", native_tail)
         self.assertIn("carrier_pending", native_tail)
+        self.assertIn("hv_native_aic_doorbell_sync();", native_tail)
+        self.assertNotIn("native_pending", native_tail)
+        self.assertNotIn("HV_NATIVE_AIC_HCR_SYNTHETIC_DOORBELL", native_tail)
+        self.assertIn("HV_NATIVE_AIC_HCR_STARTUP_PENDING", native_tail)
+        self.assertIn("HV_NATIVE_AIC_HCR_CLEAR_VI", native_tail)
+        self.assertNotIn("hv_write_hcr", native_tail)
         self.assertNotIn("hv_native_aic_route_hcr", native_tail)
 
     def test_deferred_is_cleared_only_by_a_real_event_accept(self):
@@ -572,14 +624,14 @@ class NativeAicContractTests(unittest.TestCase):
             update_start,
         )
         update = self.hv[update_start:update_end]
-        self.assertEqual(update.count("hv_carrier_repair_x18(ctx);"), 1)
-        repair_start = self.hv.index("static void hv_carrier_repair_x18(")
+        self.assertEqual(update.count("hv_windows_repair_kpcr_x18(ctx);"), 1)
+        repair_start = self.hv.index("static void hv_windows_repair_kpcr_x18(")
         repair_end = self.hv.index("enum hv_carrier_queue", repair_start)
         repair = self.hv[repair_start:repair_end]
         self.assertIn("ctx->regs[18] != 0 && PERCPU(carrier_stack_ready)", repair)
 
     def test_carrier_stack_and_x18_diagnostics_do_not_use_uart_in_hot_paths(self):
-        repair_start = self.hv.index("static void hv_carrier_repair_x18(")
+        repair_start = self.hv.index("static void hv_windows_repair_kpcr_x18(")
         repair_end = self.hv.index("enum hv_carrier_queue", repair_start)
         repair = self.hv[repair_start:repair_end]
         self.assertNotIn("printf(", repair)
@@ -603,16 +655,26 @@ class NativeAicContractTests(unittest.TestCase):
         wfi = self.hv_core[wfi_start:wfi_end]
         self.assertIn("const u64 mode = 2;", wfi)
         self.assertIn("CYC_OVRD_WFI_MODE(mode)", wfi)
+        self.assertIn(
+            "CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET", wfi
+        )
 
         cyc_start = self.hv.index("case SYSREG_ISS(SYS_IMP_APL_CYC_OVRD):")
         cyc_end = self.hv.index(
             "SYSREG_PASS(SYS_IMP_APL_IPI_CR_EL1)", cyc_start
         )
         cyc = self.hv[cyc_start:cyc_end]
-        self.assertIn("CYC_OVRD_DISABLE_WFI_RET | CYC_OVRD_FIQ_MODE_MASK", cyc)
+        native_cyc = cyc[
+            cyc.index("#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH"):
+            cyc.index("#else")
+        ]
+        self.assertIn("CYC_OVRD_DISABLE_WFI_RET", native_cyc)
+        self.assertIn("CYC_OVRD_FIQ_MODE_MASK", native_cyc)
+        self.assertIn("CYC_OVRD_WFI_MODE_MASK", native_cyc)
+        self.assertNotIn("return false;", native_cyc)
         self.assertIn("value |= CYC_OVRD_WFI_MODE(2);", cyc)
 
-        repair_start = self.hv.index("static void hv_carrier_repair_x18(")
+        repair_start = self.hv.index("static void hv_windows_repair_kpcr_x18(")
         repair_end = self.hv.index("enum hv_carrier_queue", repair_start)
         repair = self.hv[repair_start:repair_end]
         self.assertIn("mrs(TPIDR_EL1) & ~0xfffULL", repair)
