@@ -95,7 +95,10 @@ Provider=%ProviderString%
 ; stack.  The old GPU-start path probed a 0x20aa0-byte heap-set temporary in
 ; ntasi_agx_heap_set_init(), producing PAGE_FAULT_IN_NONPAGED_AREA (0x50) at
 ; nt!_alloca_probe before firmware initialization could proceed.
-DriverVer=08/04/2026,0.8.9.0
+; 0.8.10.0: republish the current per-page MMIO-provenance and carveout
+; guards as a strictly newer DriverStore identity. Windows retained the
+; older 0.8.5.0 image when the guarded package was installed without /install.
+DriverVer=08/04/2026,0.8.10.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
