@@ -2,18 +2,18 @@
 rem SPDX-License-Identifier: MIT
 rem Guarded offline installation of a signed native-AIC HAL candidate.
 setlocal EnableExtensions EnableDelayedExpansion
-set "AURORA_BUILD=native-aic-exact-eoi-v2 candidate=5f62b59a expected=d3978762 baseline=1f4ff36a"
+set "AURORA_BUILD=native-aic-exact-eoi-production-v1 candidate=ebff68a0 expected=5f62b59a baseline=1f4ff36a"
 set "STAGE=X:\"
 set "OUT=X:\results"
 set "WINVOL="
 set "WINCOUNT=0"
 set "HIVE_LOADED=0"
 set "TARGET_STATE="
-set "CANDIDATE_SHA=5f62b59a19202bde204e197322d143331251bdc86f953c1eb399008e06710d5d"
-set "EXPECTED_CURRENT_SHA=d39787623e7d72ad288e59dd9e44bc655ff083c2e45a9e6161bcf16422617553"
+set "CANDIDATE_SHA=ebff68a02847f89b2e90b6d7d345e58f48065457c4413f15f13bc8c114e8e0a6"
+set "EXPECTED_CURRENT_SHA=5f62b59a19202bde204e197322d143331251bdc86f953c1eb399008e06710d5d"
 set "BASELINE_SHA=1f4ff36aa2594b01f95ba127ab4b6d5d0d261e7bbe83233f5f38a242bedd4d35"
-set "PACKAGE_INF_SHA=e17720da903525f60d8bb0d3efbf0cbc39278b0d77f6fabbc8318a3108a5c008"
-set "PACKAGE_CAT_SHA=8ba9ac6611e32362f341a8ca9a4e5f7b2dcc7f57b76188da1f59f4d0e4027085"
+set "PACKAGE_INF_SHA=b15edb96ff5cbb356dc845849df43aef9f50f519a96cb311c1688ea379b85f58"
+set "PACKAGE_CAT_SHA=f19a174ec9b831994ffa3bf24a4ab9ebfdd016102ee25fe083b6a24f1b6dc88f"
 if not exist "%OUT%" mkdir "%OUT%" >nul 2>&1
 
 echo AURORA_AIC_CANDIDATE_BEGIN build=%AURORA_BUILD%

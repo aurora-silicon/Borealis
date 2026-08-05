@@ -23,7 +23,7 @@ System32 DLL when needed.
   the digest. Search the output with WinPE's available `find.exe` for the full
   expected 64-hex digest; never use the first output token as the hash and do
   not assume `findstr.exe` exists.
-- Do not reboot or shut down without the user's confirmation.
+- Keep reboot as a separate host action; never make it an installer side effect.
 
 ## Build the RAM-only live-HAL canary
 
@@ -54,8 +54,8 @@ regress to one persisted event per 8 KiB.
 
 ## Boot the RAM-only canary
 
-After an explicitly approved reboot, launch the exact image and sealed m1n1/Mu
-pair:
+Reboot the current guest with a separate host action, then launch the exact
+image and sealed m1n1/Mu pair:
 
 ```sh
 abg boot start --profile internal-storage-gpu-noacpi \
@@ -83,13 +83,17 @@ abg windows debug aic-aliases --timeout 120
 ```
 
 The loaded module must be `HalExtAppleInterruptController`, its map anchor must
-match, the selected controller must be BCM-class `KnownType=6` with the native
-AIC callback/capability shape, and the parsed alias snapshot must be present.
-An inbox GICv3 controller (`KnownType=4`, such as capabilities `0x82b`) is a
-failed canary even if AppleNvme and the read gate pass. If progress stops,
-capture `abg hv state --all --symbols` before continuing or rebooting. Do not
-deploy the candidate to internal Windows unless both the guest and host gates
-pass.
+match, every selected-controller callback must resolve exactly into that live
+HAL image, its private data must be in the HAL image, its capability mask must
+be the native AIC `0x72`, and the parsed alias snapshot must be present. On the
+pinned Windows 26200 path, `KnownType=4` is intentional: the HAL preserves the
+mature GICv3-shaped Unit-0 record after Windows has materialized fixed routing,
+then replaces its complete function table and private data with AIC. Therefore
+the enum alone is not a discriminator. An inbox GICv3 owner retains kernel
+callbacks and typically capabilities `0x82b`; that is a failed canary even if
+AppleNvme and the read gate pass. If progress stops, capture
+`abg hv state --all --symbols` before continuing or rebooting. Do not deploy
+the candidate to internal Windows unless both the guest and host gates pass.
 
 ## Build and verify the offline installer
 
@@ -111,7 +115,7 @@ GPT/FAT image read-only, and prints the final image SHA-256.
 
 ## Boot the offline installer
 
-First issue the approved hardware reboot when a live guest owns the proxy:
+First issue the hardware reboot when a live guest owns the proxy:
 
 ```sh
 abg vdm reboot
@@ -141,8 +145,8 @@ Proceed only after the framebuffer reports
 
 ## Boot and validate Windows
 
-Reboot only after confirmation, then launch the same pinned m1n1 and Mu
-artifacts without `--winpe-image`, retaining the
+Reboot only after the installer pass marker, then launch the same pinned m1n1
+and Mu artifacts without `--winpe-image`, retaining the
 `internal-storage-gpu-noacpi` profile until native AIC passes sustained
 hardware validation. Do not use the PowerShell agent. Require raw `ssh j414s`,
 verify the live System32 HAL hash, and exercise login keyboard, trackpad,

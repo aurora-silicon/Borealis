@@ -1881,6 +1881,25 @@ _MSI_HALEXT_ANCHOR = 'gNtasiMsiProfileExpectedNrIrq'
 _MSI_HALEXT_ANCHOR_VALUE = 1961
 _MSI_HALEXT_TRACE = 'gNtasiTrace'
 _MSI_HALEXT_TRACE_LENGTH = 32
+_NTASI_SELECTED_INTERRUPT_CONTROLLER_RVA = 0x00c10368
+_NTASI_REGISTERED_INTERNAL_DATA_OFFSET = 0x10
+_NTASI_REGISTERED_KNOWN_TYPE_OFFSET = 0xf0
+_NTASI_REGISTERED_CAPABILITIES_OFFSET = 0xf4
+_NTASI_REGISTERED_UNIT_ID_OFFSET = 0x100
+_NTASI_AIC_NATIVE_CAPABILITIES = 0x72
+_NTASI_AIC_NATIVE_CALLBACKS = (
+    ('InitializeLocalUnit', 0x20, 'AppleAicInitializeLocalUnit'),
+    ('InitializeIoUnit', 0x28, 'AppleAicInitializeIoUnit'),
+    ('SetPriority', 0x30, 'AppleAicSetPriority'),
+    ('AcceptAndGetSource', 0x58, 'AppleAicAcceptAndGetSource'),
+    ('EndOfInterrupt', 0x60, 'AppleAicEndOfInterrupt'),
+    ('SetLineState', 0x70, 'AppleAicSetLineState'),
+    ('RequestInterrupt', 0x78, 'AppleAicRequestInterrupt'),
+    ('StartProcessor', 0x80, 'AppleAicStartProcessor'),
+    ('DeinitializeLocalUnit', 0xa8, 'AppleAicDeinitializeLocalUnit'),
+    ('DeinitializeIoUnit', 0xb0, 'AppleAicDeinitializeIoUnit'),
+    ('DeactivateInterrupt', 0xc0, 'AppleAicEndOfInterrupt'),
+)
 _NTASI_STEP_NAMES = {1: 'ENTER', 2: 'GROUP_REJECT', 3: 'NO_DESCRIPTOR', 4: 'EXTRA_DESCRIPTOR', 5: 'REGISTER_ENTER', 6: 'ALREADY', 7: 'DESC_LENGTH', 8: 'FIRMWARE', 9: 'PINNED_KERNEL', 10: 'PERMANENT_ADDR', 11: 'MAP_IO', 12: 'CAPABILITIES', 13: 'RETURN', 14: 'REGCTL_RETURNED', 15: 'CARRIER_MISSING', 16: 'CARRIER_TOPOLOGY', 17: 'CARRIER_REMOVED', 18: 'SOC_GATE_MISSING', 20: 'LOCALUNIT_ENTER', 21: 'LOCALUNIT_BADARG', 22: 'LOCALUNIT_OK', 23: 'IOUNIT_ENTER', 24: 'IOUNIT_NOTREADY', 25: 'IOUNIT_ALREADY', 26: 'IOUNIT_BANKFAIL', 27: 'LINES_FAIL', 28: 'IOUNIT_CFGFAIL', 29: 'IOUNIT_OK', 30: 'SETLINE_ENTER', 31: 'SETLINE_FAIL', 32: 'LINES_EARLY', 33: 'LINES_EARLY_FAIL', 34: 'LINES_EARLY_OK', 35: 'LOCAL_UNIT_READY', 36: 'LOCAL_LINE_ON', 37: 'CARRIER_TIMER_ON', 38: 'ALIAS', 39: 'MSI_PROFILE_MISS', 40: 'LINE_STATE_REJECT'}
 
 def _msi_halext_map_symbols(map_path):
@@ -2309,6 +2328,84 @@ def _msi_halext_resolve(map_path=None):
     print(f"  link-time ImageBase={image_base:#x} [{source}] runtime base={module['base']:#x}")
     return (module, symbols, image_base)
 
+def _msi_halext_native_controller(module, symbols, image_base):
+    """Prove that the selected Unit-0 record executes this HAL's callbacks.
+
+    Windows 26200 has already materialized fixed routing against its GICv3
+    Unit-0 record before the last AP permits the AIC handoff.  The HAL therefore
+    preserves that record (including KnownType=4), but replaces its complete
+    function table, private-data pointer, capabilities, and IPI line owner.
+    KnownType alone cannot distinguish that mature native-AIC owner from the
+    inbox GIC.  Exact callback pointers can.
+    """
+    kernel_base, _ = _kernel_base()
+    selected = _u64(kernel_base + _NTASI_SELECTED_INTERRUPT_CONTROLLER_RVA)
+    report = {'selected': selected, 'native_callback_owner': False,
+              'callbacks': {}}
+    if not _is_kernel_pointer(selected):
+        print(f'  selected controller pointer is invalid: {selected!r}')
+        return report
+
+    known_type = _u32(selected + _NTASI_REGISTERED_KNOWN_TYPE_OFFSET)
+    capabilities = _u32(selected + _NTASI_REGISTERED_CAPABILITIES_OFFSET)
+    unit = _u32(selected + _NTASI_REGISTERED_UNIT_ID_OFFSET)
+    internal_data = _u64(selected + _NTASI_REGISTERED_INTERNAL_DATA_OFFSET)
+    internal_in_image = (
+        internal_data is not None and
+        module['base'] <= internal_data < module['base'] + module['size']
+    )
+    report.update({
+        'known_type': known_type, 'capabilities': capabilities, 'unit': unit,
+        'internal_data': internal_data, 'internal_data_in_image': internal_in_image,
+    })
+    print(
+        f'  selected controller={selected:#x} unit={unit} '
+        f'KnownType={known_type} Capabilities={capabilities:#x} '
+        f'InternalData={internal_data:#x}'
+    )
+
+    callbacks_exact = True
+    for label, offset, symbol in _NTASI_AIC_NATIVE_CALLBACKS:
+        symbol_va = symbols.get(symbol)
+        actual = _u64(selected + offset)
+        expected = (
+            module['base'] + symbol_va - image_base
+            if symbol_va is not None else None
+        )
+        exact = expected is not None and actual == expected
+        report['callbacks'][label] = {
+            'actual': actual, 'expected': expected, 'symbol': symbol,
+            'exact': exact,
+        }
+        callbacks_exact = callbacks_exact and exact
+        actual_text = '?' if actual is None else f'{actual:#x}'
+        expected_text = '?' if expected is None else f'{expected:#x}'
+        print(
+            f'    {label:<25} actual={actual_text} '
+            f'expected={expected_text} {"EXACT" if exact else "MISMATCH"}'
+        )
+
+    native = (
+        unit == 0 and known_type in (4, 6) and
+        capabilities == _NTASI_AIC_NATIVE_CAPABILITIES and
+        internal_in_image and callbacks_exact
+    )
+    report['native_callback_owner'] = native
+    report['preserved_gic_shell'] = native and known_type == 4
+    if native and known_type == 4:
+        print(
+            '  NATIVE AIC OWNER: exact HAL callbacks on the intentionally '
+            'preserved Windows GICv3-shaped Unit-0 shell'
+        )
+    elif native:
+        print('  NATIVE AIC OWNER: exact HAL callbacks on a BCM-class Unit-0 record')
+    else:
+        print(
+            '  NOT NATIVE AIC: selected controller callbacks/capabilities do '
+            'not match this loaded HAL image'
+        )
+    return report
+
 def win_msi_halext(map_path=None):
     """Read the HAL extension's MSI counters out of the live module.
 
@@ -2323,6 +2420,9 @@ def win_msi_halext(map_path=None):
     if module is None:
         return None
     report = {'module': module, 'values': {}}
+    report['controller'] = _msi_halext_native_controller(
+        module, symbols, image_base
+    )
     for name in _MSI_HALEXT_COUNTERS:
         va = symbols.get(name)
         if va is None:

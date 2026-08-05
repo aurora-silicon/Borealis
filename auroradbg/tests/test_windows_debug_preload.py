@@ -1,6 +1,8 @@
 import tempfile
 import sys
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 from auroradbg.windows import DIAGNOSTICS
@@ -61,6 +63,51 @@ class WindowsDebugPreloadTests(unittest.TestCase):
             namespace["_OUT"],
             Path(__file__).resolve().parents[1] / "build" / "debug-snapshots",
         )
+
+    def test_native_aic_owner_is_proven_by_exact_callbacks_not_known_type(self):
+        namespace = {}
+        proxyclient = Path(__file__).resolve().parents[2] / "m1n1" / "proxyclient"
+        sys.path.insert(0, str(proxyclient))
+        try:
+            load(namespace, repository=Path(__file__).resolve().parents[1])
+        finally:
+            sys.path.remove(str(proxyclient))
+
+        kernel_base = 0xFFFFF80010000000
+        selected = 0xFFFFF7E800015000
+        image_base = 0x180000000
+        module = {"base": 0xFFFFF8000F260000, "size": 0x70000}
+        symbols = {}
+        u64 = {
+            kernel_base + namespace["_NTASI_SELECTED_INTERRUPT_CONTROLLER_RVA"]: selected,
+            selected + namespace["_NTASI_REGISTERED_INTERNAL_DATA_OFFSET"]:
+                module["base"] + 0x64000,
+        }
+        for index, (_label, offset, symbol) in enumerate(
+            namespace["_NTASI_AIC_NATIVE_CALLBACKS"]
+        ):
+            symbol_va = symbols.setdefault(
+                symbol, image_base + 0x3000 + index * 0x100
+            )
+            u64[selected + offset] = module["base"] + symbol_va - image_base
+        u32 = {
+            selected + namespace["_NTASI_REGISTERED_KNOWN_TYPE_OFFSET"]: 4,
+            selected + namespace["_NTASI_REGISTERED_CAPABILITIES_OFFSET"]: 0x72,
+            selected + namespace["_NTASI_REGISTERED_UNIT_ID_OFFSET"]: 0,
+        }
+        namespace["_kernel_base"] = lambda: (kernel_base, None)
+        namespace["_is_kernel_pointer"] = lambda address: address == selected
+        namespace["_u64"] = lambda address: u64.get(address)
+        namespace["_u32"] = lambda address: u32.get(address)
+
+        with redirect_stdout(StringIO()):
+            report = namespace["_msi_halext_native_controller"](
+                module, symbols, image_base
+            )
+
+        self.assertTrue(report["native_callback_owner"])
+        self.assertTrue(report["preserved_gic_shell"])
+        self.assertTrue(all(item["exact"] for item in report["callbacks"].values()))
 
 
 if __name__ == "__main__":

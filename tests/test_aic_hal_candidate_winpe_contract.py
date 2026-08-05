@@ -15,10 +15,10 @@ PACKAGE_CDF = REPO / "drivers/AicHal/HalExtAppleInterruptController.cdf"
 PACKAGE_ACTION = REPO / "integration/hardware/m2-pro/ans-nvme/make-aic-hal-catalog.cmd"
 
 CANDIDATE_SHA = (
-    "5f62b59a19202bde204e197322d143331251bdc86f953c1eb399008e06710d5d"
+    "ebff68a02847f89b2e90b6d7d345e58f48065457c4413f15f13bc8c114e8e0a6"
 )
 EXPECTED_CURRENT_SHA = (
-    "d39787623e7d72ad288e59dd9e44bc655ff083c2e45a9e6161bcf16422617553"
+    "5f62b59a19202bde204e197322d143331251bdc86f953c1eb399008e06710d5d"
 )
 BASELINE_SHA = (
     "1f4ff36aa2594b01f95ba127ab4b6d5d0d261e7bbe83233f5f38a242bedd4d35"
@@ -27,10 +27,10 @@ READGATE_SHA = (
     "0d8d978010c6d66260c1b464975e902781082c15146468a30bf3736ba620f73f"
 )
 PACKAGE_INF_SHA = (
-    "e17720da903525f60d8bb0d3efbf0cbc39278b0d77f6fabbc8318a3108a5c008"
+    "b15edb96ff5cbb356dc845849df43aef9f50f519a96cb311c1688ea379b85f58"
 )
 PACKAGE_CAT_SHA = (
-    "8ba9ac6611e32362f341a8ca9a4e5f7b2dcc7f57b76188da1f59f4d0e4027085"
+    "f19a174ec9b831994ffa3bf24a4ab9ebfdd016102ee25fe083b6a24f1b6dc88f"
 )
 
 
@@ -275,7 +275,7 @@ class AicHalCandidateWinpeContractTests(unittest.TestCase):
 
     def test_package_builder_uses_the_hal_extension_signer(self):
         self.assertIn(CANDIDATE_SHA, self.package_builder)
-        self.assertIn("08/05/2026,1.0.0.3", self.package_builder)
+        self.assertIn("08/05/2026,1.0.0.4", self.package_builder)
         self.assertIn("OEM_HAL_Extension_Test_Cert_2017.pfx", self.package_builder)
         self.assertIn("-catalog", self.package_builder)
         self.assertIn("File is signed in catalog", self.package_builder)
