@@ -2724,6 +2724,12 @@ AppleBcmWifiHwIdentify(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         Context->StartTelemetry.sizing_quirk_survived_previous = 1u;
         AppleBcmWifiHwWriteParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK_RAN,
                                           0u);
+        /* The step breadcrumb is cleared with the interlock and for the same
+         * reason: reaching here proves the chip answered the windowed BAR0
+         * page that a quirk-damaged start cannot. Leaving it set would make
+         * the NEXT start report a killing access that has been exonerated. */
+        AppleBcmWifiHwWriteParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK_STEP,
+                                          0u);
         HW_LOG(DPFLTR_WARNING_LEVEL,
                "the previous start ran the TCM aperture sizing quirk and this "
                "one has identified the chip through the same windowed BAR0 "
@@ -3598,8 +3604,22 @@ AppleBcmWifiHwSizeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
                              APPLE_BCM_WIFI_PCIE2_CONFIGADDR;
     const ULONG configData = APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET +
                              APPLE_BCM_WIFI_PCIE2_CONFIGDATA;
+    ULONG level;
     ULONG before;
     ULONG after;
+
+/*
+ * Publish intent BEFORE the access, to a place a bugcheck cannot erase.
+ * A registry write is not cheap, and that is the point: the whole reason this
+ * quirk is dangerous is that its failure mode destroys the evidence, so the
+ * evidence has to be on disk before the access is issued.
+ */
+#define SIZING_STEP(Step)                                                      \
+    do {                                                                       \
+        Context->StartTelemetry.sizing_quirk_step = (uint32_t)(Step);          \
+        AppleBcmWifiHwWriteParameterUlong(                                     \
+            APPLE_BCM_WIFI_REG_SIZING_QUIRK_STEP, (ULONG)(Step));              \
+    } while (0)
 
     if (Context->Bar0 == NULL ||
         Context->Bar0Length < configData + sizeof(ULONG))
@@ -3607,136 +3627,98 @@ AppleBcmWifiHwSizeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 
     /*
      * ==================================================================
-     * THE CONVICTION IS WITHDRAWN. THE QUIRK IS UNCONFOUNDED, NOT PROVEN
-     * HARMLESS -- SO IT IS STILL DEFAULT-OFF, FOR A DIFFERENT REASON.
+     * DEFAULT OFF, AND THIS TIME FOR A REASON THAT IS ON THE RECORD.
      * ==================================================================
      *
-     * THIS COMMENT USED TO SAY "THE QUIRK IS CONVICTED, NOT EXONERATED" and
-     * cite three boots: 0.19.0.0 identified cleanly with the quirk not run;
-     * 0.20.0.0 and 0.21.0.0 ran it and aborted at the sys_mem wrapper + 0x408
-     * on the NEXT start. That inference is wrong, and this driver's own
-     * telemetry header already said so several hundred lines away without
-     * anyone reconciling the two:
+     * 0.32.0.0 briefly defaulted this ON, reasoning that the quirk's marginal
+     * risk over the sixteen accesses AppleBcmWifiHwReadBar2ConfigReadOnly()
+     * already makes to the same page was near zero. That reasoning had a
+     * premise -- that the quirk had never actually faulted -- and the premise
+     * is false.
      *
-     *     "The posted-write aperture probe is the only thing present in
-     *      0.20.0.0, 0.21.0.0 and 0.22.0.0 -- all of which abort in the NEXT
-     *      start's HwIdentify at the sys_mem wrapper -- and absent from
-     *      0.19.0.0, which identifies cleanly. THE SIZING QUIRK WAS RULED OUT
-     *      BY 0.22.0.0, WHICH HAD IT OFF AND FAILED IDENTICALLY."
-     *      (AppleBcmWifiTelemetry.h, on firmware_aperture_probe_enabled.)
+     * REPORTED by the operator, 2026-08-05: the quirk was turned off because
+     * it had caused a fault at DRIVER LOAD TIME. Searching the host archive
+     * for it found a matching fault, and it is worth stating exactly, because
+     * what it does NOT say matters as much as what it does:
      *
-     * 0.22.0.0 is the controlled experiment: quirk OFF, probe ON, identical
-     * failure. The common factor across 0.20/0.21/0.22 is the POSTED-WRITE
-     * PROBE, and it is absent from 0.19. The quirk was convicted on
-     * correlation with a confound that was later isolated, and the two
-     * comments have contradicted each other in the same source tree since.
-     * The probe was removed outright in 0.25.0.0, so from that build onward
-     * the confound is gone -- AND THE QUIRK HAS NEVER RUN IN A BUILD WITHOUT
-     * IT. There is no measurement of this step's effect on this machine at
-     * all.
+     *   13 synchronous external aborts (ESR 0x92000010, DFSC 0x10), every one
+     *   in AppleBcmWifi.sys at RVA 0x11084, every one with
+     *   FAR 0x5c20f0000 = BAR0 + 0x0000, every one in the same image
+     *   (size 0x7e000), between 2026-08-03 20:50 and 2026-08-04 22:03, after
+     *   which they stop -- consistent with the service being disabled.
      *
-     * WHY IT MATTERS MORE THAN IT DID. brcmf_pcie_attach() (pcie.c:715-724) is
-     * called from brcmf_pcie_setup() at pcie.c:2154 -- after brcmf_chip_attach()
-     * has recognised the chip and reset it, and BEFORE brcmf_chip_get_raminfo()
-     * and before the first TCM byte -- unconditionally, on every part, at every
-     * probe. It is the ONLY step in any reference implementation that sizes
-     * this aperture, and its comment is "BAR1 window may not be sized
-     * properly". Meanwhile the cliff this driver keeps describing as "exactly
-     * RamBase" is at 0x200000, which is also exactly 2 MB: a power-of-two
-     * aperture size inside a BAR that sizes as 16 MB. Those are the same number
-     * for unrelated reasons and the coincidence has been read the less useful
-     * way for nine boots.
+     * BAR0 + 0 is the DYNAMIC window at page offset 0, which is the first
+     * MMIO read HwIdentify issues (ChipCommon's chipid at 0x18000000 windows
+     * to exactly that address). So the abort is a load-time read of the
+     * windowed page, NOT an access to this quirk's own registers at
+     * BAR0+0x2120/0x2124.
      *
-     * ==================================================================
-     * 0.32.0.0: THE DEFAULT IS NOW 1, AND THE ARGUMENT ABOVE IS WHY.
-     * ==================================================================
+     * WHICH KNOB WAS ARMED WHEN THOSE FAULTS HAPPENED IS NOT RECORDED
+     * ANYWHERE ON THE HOST. The registry holds only current state
+     * (TcmBackplaneRoute=1, no quirk value at all), and the one surviving
+     * telemetry record is start_generation 514, whose sizing_quirk_ran and
+     * sizing_quirk_prior_run are both 0. So the attribution of those aborts
+     * to THIS quirk is REPORTED, not measured, and the shape is the
+     * "damage lands one start LATE" mechanism the 0.20/0.21 history already
+     * describes rather than a fault at the quirk's own address.
      *
-     * The previous paragraph read "SO WHY STILL DEFAULT-OFF? Because 'the
-     * evidence against it was confounded' is not the same as 'it is safe', and
-     * this file does not get to promote the absence of evidence into a
-     * default." That reasoning treats the two options as symmetric. They are
-     * not, and the record from start_generation 514 is what breaks the
-     * symmetry.
-     *
-     * MEASURED 2026-08-05, driver 0.31.0.0, live J414s, start_generation 514,
-     * read from AppleBcmWifiStartTelemetryV1 (v18, 1048 bytes) under the
-     * driver software key:
-     *
-     *   stage 10 FIRMWARE_DOWNLOADED   terminal 0xC00000A3 DEVICE_NOT_READY
-     *   firmware_status 0xC00000A3 and EVERY other status field zero --
-     *     gate, resources, bar, backplane, otp, manifest, dart, interrupt
-     *   tcm_gate 12 BACKPLANE_PROBE_FAILED
-     *   tcm_backplane_probe_stage 11 PROBE_MISMATCH
-     *   tcm_backplane_probe_status 0xC000009C DEVICE_DATA_ERROR
-     *   tcm_backplane_low_saved == low_readback1 == low_readback2 == 0xbfdaf23d
-     *   tcm_backplane_high_saved == high_readback1 == high_readback2 == 0x420800
-     *   firmware_sizing_quirk_enabled 0, sizing_quirk_ran 0
-     *
-     * Read the probe fields together: six accesses completed, both READS
-     * answered with plausible data and neither aborted, and BOTH WRITES WERE
-     * DROPPED -- two different patterns, and each word read back its original
-     * contents twice. That is the exact signature of an aperture whose decode
-     * is shorter than the address being written: reads of a live region still
-     * answer, stores past the decode go nowhere and report nothing.
-     *
-     * There is now no remaining route to firmware in this driver that has not
-     * been measured to fail. BAR2 direct is refused by policy since 0.25.0.0.
-     * The BAR0 backplane substitute is refused by its own probe, above. The
-     * sizing quirk is the ONLY step in the reference implementation that
-     * addresses the aperture, it is unconditional there, and it has never run
-     * here in a build without the confounding posted-write probe. Leaving it
-     * off is not the conservative choice any more; it is the choice that
-     * guarantees the next boot fails the same way as the last nine.
-     *
-     * The blast radius is unchanged and still bounded to ONE start by the
-     * cross-restart interlock immediately below, which is what makes flipping
-     * the default cheap rather than reckless. An operator who wants the old
-     * behaviour sets TcmApertureSizingQuirk to 0 explicitly; that is now the
-     * value that has to be justified.
+     * The diagnosis this quirk serves is unchanged and still the best
+     * supported: writes to chip RAM are silently dropped while reads answer,
+     * which is a short aperture, and this is the reference implementation's
+     * only sizing step. What changes is how carefully it is tried.
      */
-    Context->StartTelemetry.sizing_quirk_default = 1u;
-    Context->StartTelemetry.firmware_sizing_quirk_enabled =
-        AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK, 1u);
-    if (Context->StartTelemetry.firmware_sizing_quirk_enabled == 0) {
+    Context->StartTelemetry.sizing_quirk_default =
+        (uint32_t)APPLE_BCM_WIFI_SIZING_LEVEL_OFF;
+    level = AppleBcmWifiHwReadParameterUlong(
+        APPLE_BCM_WIFI_REG_SIZING_QUIRK,
+        (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_OFF);
+    if (level > (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_WRITE_BACK)
+        level = (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_WRITE_BACK;
+    Context->StartTelemetry.sizing_quirk_level = (uint32_t)level;
+    Context->StartTelemetry.firmware_sizing_quirk_enabled = (uint32_t)level;
+
+    /*
+     * WHAT THE PREVIOUS ATTEMPT DIED ON, recovered from disk. This is the
+     * field the staging exists to produce: a bugcheck loses everything held
+     * only in memory, so the step is read back here from the registry rather
+     * than inferred from a faulting address.
+     */
+    Context->StartTelemetry.sizing_quirk_prior_step =
+        AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK_STEP,
+                                         0u);
+    if (Context->StartTelemetry.sizing_quirk_prior_step != 0)
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "a PREVIOUS start armed the TCM aperture sizing quirk and "
+               "reached step %lu without completing it. Decode with "
+               "enum apple_bcm_wifi_sizing_quirk_step: 3 means it died on the "
+               "WRITE-BACK, which is the only access this quirk makes that "
+               "the driver does not already make elsewhere\n",
+               (ULONG)Context->StartTelemetry.sizing_quirk_prior_step);
+
+    if (level == (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_OFF) {
         HW_LOG(DPFLTR_INFO_LEVEL,
-               "TCM aperture sizing quirk SKIPPED because %ws is EXPLICITLY 0. "
-               "As of 0.32.0.0 the default is 1 -- brcmf_pcie_attach() runs "
-               "this on every part at every probe -- so this is an operator "
-               "override of upstream's only aperture-sizing step, on a driver "
-               "whose last measured start (generation 514) failed with both "
-               "backplane probe writes dropped. Delete the value to restore "
-               "the default\n",
+               "TCM aperture sizing quirk NOT RUN (%ws absent or 0, which is "
+               "the default). It is REPORTED to have caused a load-time fault "
+               "and is only to be armed as a controlled test: 1 = probe only "
+               "(a subset of accesses this driver already makes), 2 = the "
+               "full write-back\n",
                APPLE_BCM_WIFI_REG_SIZING_QUIRK);
         return;
     }
 
     /*
-     * ==================================================================
-     * THE CROSS-RESTART INTERLOCK. ONE DAMAGED START, NEVER TWO.
-     * ==================================================================
-     *
-     * The quirk's damage, if it has any, lands one start LATE: within a single
-     * PrepareHardware the order is identify -> ... -> download -> quirk, so
-     * identify has already succeeded by the time it runs, and the abort
-     * appears when PnP retries. A knob alone cannot protect against that,
-     * because the start that would clear the knob is the start that cannot
-     * run.
-     *
-     * So the breadcrumb is written BEFORE the quirk and cleared only once a
-     * LATER start has identified the chip (see AppleBcmWifiHwIdentify). Still
-     * finding it set here therefore means "the last start that ran this never
-     * got far enough to prove the chip survived it" -- and this start refuses
-     * to run it again. The operator's knob is still 1; the driver has simply
-     * declined to repeat an experiment whose previous run has no receipt.
+     * The cross-restart interlock. It bounds REPETITION, not blast radius,
+     * and is necessary rather than sufficient -- which is why the step
+     * breadcrumb above exists alongside it.
      */
     if (Context->StartTelemetry.firmware_sizing_quirk_prior_run != 0) {
         Context->StartTelemetry.sizing_quirk_self_disabled = 1u;
         HW_LOG(DPFLTR_ERROR_LEVEL,
                "TCM aperture sizing quirk SELF-DISABLED: %ws is set, but %ws "
-               "is STILL 1 from a previous start -- so that start ran the "
-               "quirk and never reached a subsequent chip identification. "
-               "Refusing to run it a second time on an unproven chip. Clear "
-               "%ws under the service Parameters key to re-arm\n",
+               "is STILL 1 from a previous start, so that start ran the quirk "
+               "and never reached a subsequent chip identification. Refusing "
+               "to repeat an experiment whose previous run has no receipt. "
+               "Clear %ws to re-arm deliberately\n",
                APPLE_BCM_WIFI_REG_SIZING_QUIRK,
                APPLE_BCM_WIFI_REG_SIZING_QUIRK_RAN,
                APPLE_BCM_WIFI_REG_SIZING_QUIRK_RAN);
@@ -3744,24 +3726,10 @@ AppleBcmWifiHwSizeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
 
     /*
-     * ==================================================================
-     * THE PRECONDITION GATE (0.32.0.0). CHECKED, NOT ASSUMED.
-     * ==================================================================
-     *
-     * Every input is either arithmetic already in hand or a PCI config read,
-     * which is terminated by the root complex and cannot abort. Nothing here
-     * touches BAR0. The reasoning behind each condition -- and the honest
-     * account of what a gate can and cannot buy against a wedge -- is on
-     * enum apple_bcm_wifi_sizing_quirk_precondition in AppleBcmWifiCore.h.
-     *
-     * The aperture-answered input is the load-bearing one:
-     * AppleBcmWifiHwReadBar2ConfigReadOnly() has already, unconditionally,
-     * issued eight writes to CONFIGADDR and eight reads from CONFIGDATA
-     * through this exact aperture a few microseconds ago. If those came back
-     * all-ones the aperture is not answering and the quirk must not write to
-     * it; if they came back as data, the aperture is proven in THIS boot and
-     * the quirk's marginal risk is one more write to a register that just
-     * answered eight reads.
+     * The precondition gate. Every input is arithmetic already in hand or a
+     * PCI config read, which is root-complex-terminated and cannot abort;
+     * nothing here touches BAR0. See
+     * enum apple_bcm_wifi_sizing_quirk_precondition.
      */
     {
         ULONG commandStatus = 0xffffffffu;
@@ -3794,44 +3762,70 @@ AppleBcmWifiHwSizeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
             HW_LOG(DPFLTR_ERROR_LEVEL,
                    "TCM aperture sizing quirk REFUSED by its precondition "
                    "gate (reason %d, config 0x04 = 0x%08lx). NOTHING WAS "
-                   "WRITTEN. The gate is checked before the breadcrumb is "
-                   "persisted, so this costs nothing and the next start may "
-                   "try again\n",
+                   "WRITTEN and no breadcrumb was persisted, so this costs "
+                   "nothing and the next start may try again\n",
                    precondition, commandStatus);
             return;
         }
     }
 
-    /* Persist BEFORE touching anything: if this start never finishes, the
-     * next one still learns that the quirk ran. */
+    /* Persist the interlock BEFORE touching anything. */
     AppleBcmWifiHwWriteParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK_RAN, 1u);
     Context->StartTelemetry.firmware_sizing_quirk_ran = 1u;
+    AppleBcmWifiHwPublishTelemetryNow(Context);
 
+    HW_LOG(DPFLTR_ERROR_LEVEL,
+           "ARMING the TCM aperture sizing quirk at level %lu (1 = probe "
+           "only, 2 = full write-back). Every access below publishes its "
+           "intent to %ws before it is issued, so a machine that dies here "
+           "still names the access that killed it\n",
+           level, APPLE_BCM_WIFI_REG_SIZING_QUIRK_STEP);
+
+    /* --- access 1: select the register. A CONFIGADDR write, which the
+     * unconditional read-only pass already performs eight times. --- */
+    SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_SELECT_REGISTER);
     HwWrite32(Context->Bar0, configAddr,
               APPLE_BCM_WIFI_PCIE2_CFGREG_BAR2_CONFIG);
     KeMemoryBarrier();
+
+    /* --- access 2: read it. Likewise already performed eight times. --- */
+    SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_READ_BEFORE);
     before = HwRead32(Context->Bar0, configData);
     Context->StartTelemetry.firmware_bar2_config_before = (uint32_t)before;
 
-    HwWrite32(Context->Bar0, configData, before);
-    KeMemoryBarrier();
+    if (level >= (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_WRITE_BACK) {
+        /* --- access 3: THE WRITE-BACK. The only access in this quirk the
+         * driver does not already make somewhere else, and therefore the
+         * only one a level-1 pass cannot exonerate. --- */
+        SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_WRITE_BACK);
+        HwWrite32(Context->Bar0, configData, before);
+        KeMemoryBarrier();
 
-    HwWrite32(Context->Bar0, configAddr,
-              APPLE_BCM_WIFI_PCIE2_CFGREG_BAR2_CONFIG);
-    KeMemoryBarrier();
-    after = HwRead32(Context->Bar0, configData);
-    Context->StartTelemetry.firmware_bar2_config_after = (uint32_t)after;
+        SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_RESELECT_REGISTER);
+        HwWrite32(Context->Bar0, configAddr,
+                  APPLE_BCM_WIFI_PCIE2_CFGREG_BAR2_CONFIG);
+        KeMemoryBarrier();
+
+        SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_READ_AFTER);
+        after = HwRead32(Context->Bar0, configData);
+        Context->StartTelemetry.firmware_bar2_config_after = (uint32_t)after;
+    } else {
+        after = before;
+        Context->StartTelemetry.firmware_bar2_config_after = (uint32_t)before;
+        HW_LOG(DPFLTR_INFO_LEVEL,
+               "level 1: the register was selected and read (0x%08lx) and the "
+               "WRITE-BACK WAS NOT ISSUED. If this start completes, every "
+               "access this quirk makes at level 1 is proven survivable on "
+               "this unit and only the write-back remains untested\n",
+               before);
+    }
+
+    SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_COMPLETE);
 
     /*
-     * A SECOND OPINION FROM A PATH THE WRITE DID NOT TOUCH, and the endpoint's
-     * own error latch.
-     *
-     * The re-read above comes back through the SAME indirection the write went
-     * out on, so it cannot distinguish "the register changed" from "the
-     * indirection is echoing". Extended config 0x4e0 is an independent route
-     * to the same register; config 0x04's Status half says whether the
-     * endpoint latched a target abort while all this was happening. Both are
-     * root-complex-terminated config reads and cost nothing.
+     * A second opinion from a path the write did not touch, plus the
+     * endpoint's own error latch. Both are root-complex-terminated config
+     * reads and cost nothing.
      */
     {
         ULONG value = 0;
@@ -3855,16 +3849,16 @@ AppleBcmWifiHwSizeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
             : 0u;
 
     HW_LOG(DPFLTR_ERROR_LEVEL,
-           "TCM aperture sizing (PCIe2 indirect config 0x4e0, "
-           "brcmf_pcie_attach's \"BAR1 window may not be sized properly\"): "
-           "0x%08lx -> re-armed -> 0x%08lx; extended config 0x4e0 0x%08lx -> "
-           "0x%08lx; the re-arm %s the register. Command/Status is now "
-           "0x%08lx\n",
-           before, after, (ULONG)Context->StartTelemetry.tcm_bar2_config_ext,
+           "TCM aperture sizing completed at level %lu: 0x%08lx -> 0x%08lx; "
+           "extended config 0x4e0 0x%08lx -> 0x%08lx; the register %s. "
+           "Command/Status is now 0x%08lx\n",
+           level, before, after,
+           (ULONG)Context->StartTelemetry.tcm_bar2_config_ext,
            (ULONG)Context->StartTelemetry.bar2_config_ext_after,
-           Context->StartTelemetry.bar2_config_changed ? "CHANGED" : "did NOT "
-                                                                     "change",
+           Context->StartTelemetry.bar2_config_changed ? "CHANGED"
+                                                       : "did NOT change",
            (ULONG)Context->StartTelemetry.cfg_command_status_after_quirk);
+#undef SIZING_STEP
 }
 
 /* Defined below; the aperture probe needs it before its definition. */

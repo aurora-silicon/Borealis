@@ -62,28 +62,87 @@ Provider = %ProviderName%
 ; shorter than the address being written: reads of a live region still answer,
 ; stores past the decode go nowhere and report nothing.
 ;
-; 1. THE TCM APERTURE SIZING QUIRK IS NOW ON BY DEFAULT.
-;    brcmf_pcie_attach() (pcie.c:813-823) read-modify-WRITES-BACK the PCIe2
-;    core's REG_BAR2_CONFIG through CONFIGADDR/CONFIGDATA (0x120/0x124, index
-;    0x4e0) at EVERY probe on EVERY part, and its comment is the entire
-;    diagnosis: "BAR1 window may not be sized properly". brcmf_pcie_setup()
-;    calls it at pcie.c:2513 -- before brcmf_chip_get_raminfo() at :2523 and
-;    before the first TCM byte at :2547. This driver has the step, in the
-;    right place, and has never run it: default 0 since it was added.
-;    It is the ONLY step in the reference implementation that sizes this
-;    aperture, every other route to firmware RAM in this driver is now
-;    measured to fail, and the cross-restart interlock still bounds the cost
-;    of a bad outcome to ONE start. Leaving it off is no longer the
-;    conservative choice; it is the choice that guarantees the next boot fails
-;    the way the last nine did. TcmApertureSizingQuirk=0 still disables it and
-;    is now the value that has to be justified.
+; 1. THE TCM APERTURE SIZING QUIRK IS STAGED AND STAYS DEFAULT-OFF.
 ;
-;    Also corrected, in the header prose only: AppleBcmWifiHardware.h asserted
-;    that 0x4e0 is EXTENDED PCI CONFIG SPACE and that this is "how brcmfmac
-;    treats it". It is not -- brcmfmac reaches it solely through the PCIe2
-;    core's indirect path. The live record agrees: the indirect read returns
-;    0x19 and the extended-config read returns 0, with bar_config_paths_agree
-;    0. The indirect value is the real one.
+;    A RETRACTION FIRST. An earlier revision of this entry turned the quirk ON
+;    by default and argued that its marginal risk over the sixteen accesses
+;    AppleBcmWifiHwReadBar2ConfigReadOnly() already makes to the same page was
+;    near zero. That argument had a premise -- that the quirk had never
+;    actually faulted -- and the premise is FALSE.
+;
+;    REPORTED by the operator, 2026-08-05: the quirk was turned off because it
+;    had caused A FAULT AT DRIVER LOAD TIME. The 0 was a deliberate
+;    consequence of a real event, not an untested default, and this file read
+;    it the other way for several versions.
+;
+;    WHAT THE HOST ARCHIVE ACTUALLY HOLDS, stated exactly, because what it
+;    does not say matters as much as what it does. Searching every captured
+;    guest exception found a matching fault:
+;
+;      13 synchronous external aborts, ESR 0x92000010 (EC 0x24 DABORT_LOWER,
+;      DFSC 0x10), every one in AppleBcmWifi.sys at RVA 0x11084, every one
+;      with FAR 0x5c20f0000, every one in the same image (size 0x7e000),
+;      between 2026-08-03 20:50 and 2026-08-04 22:03, after which they stop --
+;      consistent with the service being set to Start=4.
+;
+;    0x5c20f0000 is BAR0 + 0x0000: the DYNAMIC window at page offset 0, which
+;    is the first MMIO read HwIdentify issues (ChipCommon's chipid at
+;    0x18000000 windows to exactly that address). So this is a load-time read
+;    of the windowed page and NOT an access to the quirk's own registers at
+;    BAR0+0x2120/0x2124. That is the "damage lands one start LATE" shape the
+;    0.20/0.21 history already describes.
+;
+;    WHICH KNOB WAS ARMED WHEN THOSE ABORTS HAPPENED IS RECORDED NOWHERE ON
+;    THE HOST. The guest registry holds only current state (TcmBackplaneRoute
+;    = 1, no TcmApertureSizingQuirk value at all), and the one surviving
+;    telemetry record is start_generation 514, whose sizing_quirk_ran and
+;    sizing_quirk_prior_run are both 0. The serial console holds no
+;    AppleBcmWifi lines at all, because the shipped image is a non-DBG build.
+;    So the attribution of those aborts to THIS quirk is REPORTED, NOT
+;    MEASURED, and this entry does not claim otherwise.
+;
+;    THE DIAGNOSIS IS UNCHANGED. Writes to chip RAM are silently dropped while
+;    reads answer; that is a short aperture, and this remains the reference
+;    implementation's only sizing step. What changes is how carefully it is
+;    tried.
+;
+;    THE QUIRK IS NOW STAGED, so one boot can LOCATE the fault instead of
+;    merely reproducing it. TcmApertureSizingQuirk becomes a level:
+;
+;      0  OFF, the default. Nothing is issued.
+;      1  PROBE ONLY: write CONFIGADDR, read CONFIGDATA. This is strictly a
+;         SUBSET of the eight writes and eight reads
+;         AppleBcmWifiHwReadBar2ConfigReadOnly() already performs
+;         unconditionally on every start. If level 1 faults, the fault cannot
+;         be this quirk's doing and the whole fixed aperture is implicated --
+;         which is a much bigger and more useful finding.
+;      2  FULL: additionally write the value back. The write-back is the ONLY
+;         access in this quirk that the driver does not already make
+;         somewhere else, and therefore the only candidate for a fault that
+;         level 1 does not reproduce.
+;
+;    AND THE FAULT IS NOW ATTRIBUTABLE ACROSS A BUGCHECK. The interlock
+;    (TcmApertureSizingQuirkRan) bounds REPETITION, not blast radius, so it is
+;    necessary and not sufficient. Every access now publishes its intent to
+;    TcmApertureSizingQuirkStep -- a REGISTRY write, issued BEFORE the MMIO --
+;    and the next start reads it back into telemetry v21's
+;    sizing_quirk_prior_step. A registry write per access is not cheap, and
+;    that is the point: this quirk's failure mode destroys the evidence, so
+;    the evidence must reach disk before the access is issued. A prior_step of
+;    3 means the machine died on the write-back and this route should be
+;    abandoned; 1 or 2 means it died on an access the driver already makes
+;    every boot, which indicts the aperture rather than the quirk.
+;
+;    Telemetry v21 (1080 bytes) appends sizing_quirk_level, sizing_quirk_step
+;    and sizing_quirk_prior_step.
+;
+;    WHAT WOULD JUSTIFY DEFAULT-ON: a level-2 start that completes with
+;    sizing_quirk_step 6, prior_step 0 on the following start, and tcm_gate
+;    moving off 12. WHAT WOULD MEAN ABANDONING THIS ROUTE: prior_step 3 --
+;    the write-back itself kills the part -- at which point the aperture is
+;    not openable this way and the remaining options are the BAR0 backplane
+;    route with a posted-write flush, or reading the RAM window's true size
+;    from the EROM and accepting a shorter download.
 ;
 ; 2. THE COMPLETION-RING POLL NO LONGER SURRENDERS TO MSI.
 ;    AppleBcmWifiHwPollService() was gated on !InterruptSeen, so ONE claimed

@@ -52,10 +52,18 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1064u,
-          "the v20 record is 1064 bytes");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 20u,
-          "the record version is 20");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1080u,
+          "the v21 record is 1080 bytes");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 21u,
+          "the record version is 21");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   sizing_quirk_level) == 1064u,
+          "version 21 appends at 1064, where version 20 ended");
+    /* The crash breadcrumb's recovered value. This is the field that names
+     * the killing access after a bugcheck, so its offset is pinned. */
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   sizing_quirk_prior_step) == 1072u,
+          "sizing_quirk_prior_step sits at 1072");
     CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                    firmware_io_type) == 1056u,
           "version 20 appends at 1056, where version 19 ended");
@@ -766,7 +774,7 @@ TestRecordRoundTripsThroughBytes(void)
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 1064u, "size decodes at +24 as 1064");
+    CHECK(LoadLe32(&bytes[24]) == 1080u, "size decodes at +24 as 1080");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");

@@ -137,7 +137,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 20u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 21u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -552,6 +552,40 @@ enum apple_bcm_wifi_tcm_gate {
  * means the window was pointing at nothing that answers with data, which is a
  * different diagnosis from a value that simply does not round-trip.
  */
+/*
+ * HOW FAR THE SIZING QUIRK GOT. Written to the registry BEFORE each access,
+ * so the value survives a bugcheck and the NEXT start can say which access
+ * killed the previous one. The three accesses are not equally risky and that
+ * is the whole reason for the split: steps 1 and 2 are a CONFIGADDR write and
+ * a CONFIGDATA read, which AppleBcmWifiHwReadBar2ConfigReadOnly() already
+ * performs eight times unconditionally on every start. Step 3, the
+ * write-back, is the only genuinely new operation in the whole quirk.
+ */
+enum apple_bcm_wifi_sizing_quirk_step {
+    APPLE_BCM_WIFI_SIZING_STEP_NOT_STARTED = 0,
+    APPLE_BCM_WIFI_SIZING_STEP_SELECT_REGISTER = 1,
+    APPLE_BCM_WIFI_SIZING_STEP_READ_BEFORE = 2,
+    /* THE NEW OPERATION. A record whose prior_step is 3 means the machine
+     * died on the write-back and this route should be abandoned. */
+    APPLE_BCM_WIFI_SIZING_STEP_WRITE_BACK = 3,
+    APPLE_BCM_WIFI_SIZING_STEP_RESELECT_REGISTER = 4,
+    APPLE_BCM_WIFI_SIZING_STEP_READ_AFTER = 5,
+    APPLE_BCM_WIFI_SIZING_STEP_COMPLETE = 6,
+};
+
+/* What TcmApertureSizingQuirk permits. */
+enum apple_bcm_wifi_sizing_quirk_level {
+    /* THE DEFAULT. Nothing is issued. */
+    APPLE_BCM_WIFI_SIZING_LEVEL_OFF = 0,
+    /* Select the register and read it. Strictly a subset of what the
+     * unconditional read-only pass already does, and therefore the arm that
+     * should be provably safe. */
+    APPLE_BCM_WIFI_SIZING_LEVEL_PROBE = 1,
+    /* Additionally write the value back -- brcmf_pcie_attach()'s actual
+     * quirk, and the only genuinely new access. */
+    APPLE_BCM_WIFI_SIZING_LEVEL_WRITE_BACK = 2,
+};
+
 enum apple_bcm_wifi_backplane_probe_stage {
     /* The probe never ran: either the route is disabled (the default) or the
      * plan did not produce two legal addresses. */
@@ -1708,11 +1742,49 @@ struct apple_bcm_wifi_start_telemetry_v1 {
      */
     uint32_t firmware_io_type;
     uint32_t reserved16;
+
+    /*
+     * ---- Appended in version 21 (2026-08-05). ----
+     *
+     * THE SIZING QUIRK'S STAGED OPT-IN AND ITS CRASH BREADCRUMB.
+     *
+     * REPORTED (by the operator, 2026-08-05; this project holds no trace that
+     * attributes it): the quirk was turned off because it had caused a fault
+     * at driver load time. The host archive DOES contain a matching fault --
+     * 13 synchronous external aborts, all AppleBcmWifi.sys RVA 0x11084, all
+     * FAR 0x5c20f0000 (BAR0 + 0, the dynamic window's page offset 0), all one
+     * image (0x7e000), 2026-08-03 20:50 to 2026-08-04 22:03 -- but nothing on
+     * the host records which knob was armed at the time, so the attribution
+     * to this quirk is REPORTED, not measured.
+     *
+     * That fault is NOT at the quirk's own addresses (BAR0+0x2120/0x2124, the
+     * fixed aperture); it is at the windowed page, which is the first MMIO
+     * HwIdentify issues. That is the "damage lands one start LATE" shape the
+     * 0.20/0.21 history already describes.
+     *
+     * sizing_quirk_level  which stage was permitted this start (0 off,
+     *                     1 probe-only, 2 full write-back).
+     * sizing_quirk_step   how far THIS start got. Written to the registry
+     *                     BEFORE each access, so a start that dies mid-quirk
+     *                     still says which access killed it.
+     * sizing_quirk_prior_step  the same value recovered from the registry at
+     *                     the NEXT start. This is the field that names the
+     *                     killing access after a bugcheck, because a
+     *                     bugcheck loses everything that was only in memory.
+     */
+    uint32_t sizing_quirk_level;
+    uint32_t sizing_quirk_step;
+    uint32_t sizing_quirk_prior_step;
+    uint32_t reserved17;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1064u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1080u,
                "ABWT ABI size changed without a version bump");
+/* Version 21 must APPEND at 1064, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        sizing_quirk_level) == 1064u,
+               "version 21 must APPEND at 1064, never insert");
 /* Version 20 must APPEND at 1056, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         firmware_io_type) == 1056u,

@@ -487,8 +487,39 @@
  * Service Parameters values. DWORDs under
  * HKLM\SYSTEM\CurrentControlSet\Services\AppleBcmWifi\Parameters.
  *
- *   TcmApertureSizingQuirk  0 (default) = do not run brcmf_pcie_attach()'s
- *                           REG_BAR2_CONFIG write-back; 1 = run it.
+ *   TcmApertureSizingQuirk  THE DEFAULT IS 0 AND MUST STAY 0 until the
+ *                           controlled test below has been run.
+ *
+ *                           REPORTED by the operator, 2026-08-05: this quirk
+ *                           was turned off because it had caused A FAULT AT
+ *                           DRIVER LOAD TIME. This project holds a matching
+ *                           fault in its host archive -- 13 synchronous
+ *                           external aborts, AppleBcmWifi.sys RVA 0x11084,
+ *                           FAR 0x5c20f0000 (BAR0 + 0, the dynamic window's
+ *                           page offset 0), ESR 0x92000010, all one image
+ *                           (0x7e000), 2026-08-03 20:50 to 2026-08-04 22:03
+ *                           -- but NOTHING on the host records which knob was
+ *                           armed at the time, so the attribution is
+ *                           REPORTED, NOT MEASURED. The 0 is a deliberate
+ *                           consequence of a real event, not an untested
+ *                           default, and an earlier version of this comment
+ *                           read it the other way and was wrong.
+ *
+ *                           It is now STAGED, so one boot can locate the
+ *                           fault instead of merely reproducing it:
+ *                             0  off (default). Nothing is issued.
+ *                             1  PROBE ONLY: select the register and read it.
+ *                                Strictly a SUBSET of the eight writes and
+ *                                eight reads AppleBcmWifiHwReadBar2Config-
+ *                                ReadOnly() already performs unconditionally
+ *                                on every start, so if 1 faults, the fault
+ *                                cannot be the quirk's doing and the whole
+ *                                fixed aperture is implicated.
+ *                             2  FULL: additionally write the value back.
+ *                                The write-back is the ONLY access in this
+ *                                quirk that the driver does not already
+ *                                perform, and therefore the only candidate
+ *                                for a fault that 1 does not reproduce.
  *   TcmApertureSizingQuirkRan  written by the driver, not the operator: 1
  *                           means the quirk executed during some previous
  *                           start. Read back at the next start so an abort in
@@ -553,6 +584,13 @@
  */
 #define APPLE_BCM_WIFI_REG_APERTURE_PROBE L"TcmAperturePostedProbe"
 #define APPLE_BCM_WIFI_REG_SIZING_QUIRK_RAN L"TcmApertureSizingQuirkRan"
+/*
+ * How far the quirk got, written BEFORE each access so it survives a
+ * bugcheck. Read back at the next start into sizing_quirk_prior_step, which
+ * is what names the killing access after a crash. See
+ * enum apple_bcm_wifi_sizing_quirk_step.
+ */
+#define APPLE_BCM_WIFI_REG_SIZING_QUIRK_STEP L"TcmApertureSizingQuirkStep"
 
 /*
  * ==========================================================================
