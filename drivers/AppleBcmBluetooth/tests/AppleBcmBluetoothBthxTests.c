@@ -526,6 +526,86 @@ TestHciFramesMustMatchTheirEmbeddedLengths(void)
 }
 
 /*
+ * THE PUBLISH RULE IS ONE RULE, AND BOTH EVENT-BEARING COMPLETION RINGS OBEY
+ * IT. Before 0.21.0.0 completion ring 4 (SCO) published its footer to BthPort
+ * with no transfer-ring check, no payload-location check and no HCI event
+ * validation at all, while ring 2 checked two of the three -- so this pins the
+ * rule itself rather than either call site.
+ */
+static void
+TestEveryEventPublishPathObeysOneRule(void)
+{
+    /* A well-formed LE Meta event: code 0x3e, three parameter bytes. */
+    const uint8_t event[] = { 0x3eu, 0x03u, 0x01u, 0x02u, 0x03u };
+    const size_t footer = APPLE_BCM_BT_HCI_FOOTER_SIZE;
+    uint8_t oversized[APPLE_BCM_BT_HCI_FOOTER_SIZE + 8u] = { 0 };
+
+    /* The accepting case, for each ring, with the flag clear. */
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, 0u, sizeof(event), footer,
+               event) == 1);
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtScoD2H, AppleBcmBtScoD2H, 0u, sizeof(event), footer,
+               event) == 1);
+
+    /*
+     * A completion naming a DIFFERENT transfer ring is refused. Completion
+     * ring 2 carries both the HCI event ring and the ACL D2H ring, so this is
+     * the predicate that keeps an ACL completion out of the event path.
+     */
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtHciD2H, AppleBcmBtAclD2H, 0u, sizeof(event), footer,
+               event) == 0);
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtScoD2H, AppleBcmBtHciD2H, 0u, sizeof(event), footer,
+               event) == 0);
+
+    /*
+     * PAYLOAD_MAPPED is refused on BOTH rings even though the bytes in the
+     * footer would validate perfectly. Neither ring is lent a payload pool, so
+     * the footer is not a fallback for a mapped payload -- it is a different
+     * buffer, and delivering it is the 2026-08-02 inbound-ACL defect run
+     * backwards. This is the assertion that would have failed before
+     * 0.21.0.0.
+     */
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H,
+               APPLE_BCM_BT_XFER_PAYLOAD_MAPPED, sizeof(event), footer,
+               event) == 0);
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtScoD2H, AppleBcmBtScoD2H,
+               APPLE_BCM_BT_XFER_PAYLOAD_MAPPED, sizeof(event), footer,
+               event) == 0);
+
+    /* A payload that cannot fit the footer it is claimed to be in. */
+    oversized[1] = APPLE_BCM_BT_HCI_MAX_PARAMETERS;
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtScoD2H, AppleBcmBtScoD2H, 0u, sizeof(oversized),
+               footer, oversized) == 0);
+
+    /*
+     * Bytes that are not a well-formed HCI event are refused. On ring 4 this
+     * check did not exist at all: the embedded parameter-length byte
+     * disagreeing with the reported length is precisely what stale footer
+     * memory looks like, and it used to be delivered.
+     */
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtScoD2H, AppleBcmBtScoD2H, 0u, sizeof(event) - 1u,
+               footer, event) == 0);
+    assert(AppleBcmBtEventCompletionIsPublishable(
+               AppleBcmBtScoD2H, AppleBcmBtScoD2H, 0u, sizeof(event), footer,
+               NULL) == 0);
+
+    /*
+     * The two event codes the Add-a-device modal alone produces keep their
+     * spec values, because a record that counts the wrong code answers the
+     * wrong question.
+     */
+    assert(APPLE_BCM_BT_HCI_EVENT_EXTENDED_INQUIRY_RESULT == 0x2fu);
+    assert(APPLE_BCM_BT_HCI_EVENT_LE_META == 0x3eu);
+}
+
+/*
  * The telemetry record names requests with its own mirror of the classifier's
  * enum, because the offline layout generator parses only the telemetry header
  * and follows no includes. A mirror that can drift is worse than no mirror:
@@ -1019,6 +1099,7 @@ main(void)
     TestRestatedBthxSizesAreDerivable();
     TestWriteHciReportsAcceptedDataBytes();
     TestHciFramesMustMatchTheirEmbeddedLengths();
+    TestEveryEventPublishPathObeysOneRule();
     TestTelemetryRequestMirrorMatches();
     TestBthMiniCapabilityGate();
     TestBarRefusalMirrorMatches();

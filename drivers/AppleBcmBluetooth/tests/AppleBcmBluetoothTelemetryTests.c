@@ -488,8 +488,8 @@ TestVersionSixOnlyAppends(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 516);
-    assert(APPLE_BCM_BT_TELEMETRY_VERSION == 13u);
+    assert(sizeof(record) == 540);
+    assert(APPLE_BCM_BT_TELEMETRY_VERSION == 14u);
     assert(APPLE_BCM_BT_TELEMETRY_V5_SIZE == 164u);
     assert(APPLE_BCM_BT_TELEMETRY_V6_SIZE == 208u);
     assert(APPLE_BCM_BT_TELEMETRY_V7_SIZE == 216u);
@@ -498,6 +498,7 @@ TestVersionSixOnlyAppends(void)
     assert(APPLE_BCM_BT_TELEMETRY_V10_SIZE == 288u);
     assert(APPLE_BCM_BT_TELEMETRY_V11_SIZE == 292u);
     assert(APPLE_BCM_BT_TELEMETRY_V12_SIZE == 504u);
+    assert(APPLE_BCM_BT_TELEMETRY_V13_SIZE == 516u);
 
     /* The v5 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ChildPdoPresent) == 160);
@@ -523,7 +524,7 @@ TestVersionSixOnlyAppends(void)
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, DeclaredFlags) == 199);
 
     AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
-    assert(record.Size == 516);
+    assert(record.Size == 540);
     assert(record.TransportDdiUnknownCount == 0);
     assert(record.ChildD0EntryCount == 0);
     assert(record.ChildLifecycleMask == 0);
@@ -546,7 +547,7 @@ TestVersionSevenRecordsTheInboxVerdict(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 516);
+    assert(sizeof(record) == 540);
 
     /* The v6 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
@@ -619,7 +620,7 @@ TestVersionEightDescribesTheRefusedAccess(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 516);
+    assert(sizeof(record) == 540);
 
     /* The v7 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
@@ -704,7 +705,7 @@ TestVersionNineNamesTheUnansweredCommand(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 516);
+    assert(sizeof(record) == 540);
 
     /* The v8 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, BarRefusedReason) == 237);
@@ -784,7 +785,7 @@ TestVersionTenRecordsWhichStartRan(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 516);
+    assert(sizeof(record) == 540);
 
     /* The v9 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HciInboundQueueDepth) == 268);
@@ -877,7 +878,7 @@ TestVersionElevenNamesTheFailingCallback(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 516);
+    assert(sizeof(record) == 540);
 
     /* The v10 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, StartPathRtiStatus) == 284);
@@ -1454,7 +1455,7 @@ TestRuntimeBlockKeepsCommandCountsComparable(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 516);
+    assert(sizeof(record) == 540);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, InterruptCount) ==
            APPLE_BCM_BT_TELEMETRY_V11_SIZE);
 
@@ -1664,7 +1665,7 @@ TestPollCostBlockProvesAnIdleTickIsFree(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 516);
+    assert(sizeof(record) == 540);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PollTicks) ==
            APPLE_BCM_BT_TELEMETRY_V12_SIZE);
 
@@ -1689,6 +1690,96 @@ TestPollCostBlockProvesAnIdleTickIsFree(void)
     assert(record.PollTimerBackedOff == 0u);
 
     AppleBcmBtTelemetrySetPollCost(NULL, 1u, 1u, 1u, 1);
+}
+
+/*
+ * v14: the inbound-source block.
+ *
+ * WHY THE RECORD GREW AGAIN. On 2026-08-05 a live record read
+ * HciCommandsWritten == HciCommandsCompleted == 143, zero timeouts, zero
+ * drops, zero malformed completions, zero truncations, zero reply mismatches
+ * -- a transport with nothing wrong with it -- while the Settings
+ * "Add a device" modal was the one surface that did not work. Every field the
+ * record had said the same thing: healthy. None of them could rule anything
+ * out, because none of them said WHERE an event came from or WHAT it was.
+ */
+static void
+TestInboundSourceBlockSeparatesTheModalHistories(void)
+{
+    APPLE_BCM_BT_TELEMETRY_RECORD record;
+
+    assert(sizeof(record) == 540);
+    assert(APPLE_BCM_BT_TELEMETRY_VERSION == 14u);
+    /* Append-only: the whole v13 record must still decode at its old offsets. */
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, EventsFromSco) ==
+           APPLE_BCM_BT_TELEMETRY_V13_SIZE);
+    assert(APPLE_BCM_BT_TELEMETRY_V13_SIZE == 516u);
+
+    AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
+    assert(record.EventsFromSco == 0);
+    assert(record.ScoRingRefusedCount == 0);
+    assert(record.EventPayloadMappedCount == 0);
+    assert(record.ExtendedInquiryResults == 0);
+    assert(record.LeMetaEvents == 0);
+    /*
+     * The ring id is BIASED: completion ring 0 is a real ring, so an unbiased
+     * field could not tell "ring 0 delivered it" from "nothing was delivered".
+     */
+    assert(record.EventLastCompletionRing == 0);
+    assert(record.EventLastCompletionFlags == 0);
+
+    /*
+     * HISTORY A -- the modal scanned and this driver carried it. Extended
+     * inquiry results and LE meta events both arrived, from completion ring 2,
+     * with the payload in the footer. Nothing came up the SCO ring. This
+     * exonerates the inbound path and moves the question upstream.
+     */
+    AppleBcmBtTelemetrySetInboundSources(&record, 0u, 0u, 0u, 37u, 412u, 0u,
+                                         2u + 1u);
+    assert(record.ExtendedInquiryResults == 37u);
+    assert(record.LeMetaEvents == 412u);
+    assert(record.EventsFromSco == 0u);
+    assert(record.EventPayloadMappedCount == 0u);
+    assert(record.EventLastCompletionRing == 3u); /* ring 2, biased */
+    assert(record.EventLastCompletionFlags == 0u);
+
+    /*
+     * HISTORY B -- the modal scanned and NOTHING came back. Same session
+     * shape, but neither scan event code was ever delivered. A v13 record
+     * could not tell this apart from history A: both read "events delivered,
+     * no drops".
+     */
+    AppleBcmBtTelemetrySetInboundSources(&record, 0u, 0u, 0u, 0u, 0u, 0u,
+                                         2u + 1u);
+    assert(record.ExtendedInquiryResults == 0u);
+    assert(record.LeMetaEvents == 0u);
+
+    /*
+     * HISTORY C -- the SCO ring was live after all, and the pre-0.21.0.0 drain
+     * would have published its footer to BthPort unvalidated. Refusals and
+     * deliveries are counted apart so "ring 4 spoke and we refused it" cannot
+     * be confused with "ring 4 never spoke".
+     */
+    AppleBcmBtTelemetrySetInboundSources(&record, 5u, 11u, 0u, 0u, 0u, 0u,
+                                         4u + 1u);
+    assert(record.EventsFromSco == 5u);
+    assert(record.ScoRingRefusedCount == 11u);
+    assert(record.EventLastCompletionRing == 5u); /* ring 4, biased */
+
+    /*
+     * HISTORY D -- an event arrived claiming a mapped payload, which this
+     * driver lends no buffers for. Counted, and the raw flags byte is carried
+     * so the shape is read off the record rather than reconstructed from the
+     * reference driver.
+     */
+    AppleBcmBtTelemetrySetInboundSources(&record, 0u, 0u, 3u, 0u, 0u,
+                                         0x01u /* PAYLOAD_MAPPED */,
+                                         2u + 1u);
+    assert(record.EventPayloadMappedCount == 3u);
+    assert(record.EventLastCompletionFlags == 0x01u);
+
+    /* All four histories are distinguishable from one another. */
+    AppleBcmBtTelemetrySetInboundSources(NULL, 1u, 1u, 1u, 1u, 1u, 1u, 1u);
 }
 
 /* Nothing in the v12 block may fault on a NULL record. */
@@ -1743,5 +1834,6 @@ main(void)
     TestTraceEntryNamesATruncationOutright();
     TestVersionTwelveNullSafety();
     TestPollCostBlockProvesAnIdleTickIsFree();
+    TestInboundSourceBlockSeparatesTheModalHistories();
     return 0;
 }

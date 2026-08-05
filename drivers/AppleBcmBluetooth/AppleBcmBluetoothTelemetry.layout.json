@@ -5,9 +5,9 @@
   "header": "drivers/AppleBcmBluetooth/AppleBcmBluetoothTelemetry.h",
   "struct": "APPLE_BCM_BT_TELEMETRY_RECORD",
   "byte_order": "little",
-  "size": 516,
-  "version": 13,
-  "purpose": "The BCM4388 Bluetooth transport's record, written by the driver and read offline from the SSD because the machine this matters on has no usable debugger. Bytes 0-291 describe the START and never change after it. Bytes 292-503 are the v12 RUNTIME block and are re-persisted on a throttled cadence while Bluetooth is in use -- added because on 2026-08-02 the blob was read before and after a pairing attempt and was byte-identical, so a session that stalled for seconds and then succeeded left no evidence at all. Read Stage, then FailPhase, then StartPath; then, for anything about a live session, RuntimePersistCount (must be > 1), InterruptCount, AclFromMappedPoolCount and the EventTrace ring.",
+  "size": 540,
+  "version": 14,
+  "purpose": "The BCM4388 Bluetooth transport's record, written by the driver and read offline from the SSD because the machine this matters on has no usable debugger. Bytes 0-291 describe the START and never change after it. Bytes 292-503 are the v12 RUNTIME block and are re-persisted on a throttled cadence while Bluetooth is in use -- added because on 2026-08-02 the blob was read before and after a pairing attempt and was byte-identical, so a session that stalled for seconds and then succeeded left no evidence at all. Read Stage, then FailPhase, then StartPath; then, for anything about a live session, RuntimePersistCount (must be > 1), InterruptCount, AclFromMappedPoolCount and the EventTrace ring. v14 appends bytes 516-539, the INBOUND-SOURCE block: added on 2026-08-05 because a record could read HciCommandsWritten == HciCommandsCompleted == 143 with zero timeouts, zero drops, zero malformed completions and zero truncations -- a transport with nothing wrong with it -- while the Settings \"Add a device\" modal was the one surface that did not work. Read ExtendedInquiryResults and LeMetaEvents first: those two event codes exist only while that modal is scanning, so both reading 0 after it was opened moves the fault upstream of this driver, and either one rising says the inbound path carried exactly the traffic the modal depends on.",
   "registry": {
     "root": "HKLM\\SYSTEM\\CurrentControlSet",
     "key": "Control\\Class\\{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\\<index>",
@@ -1010,6 +1010,62 @@
       "name": "Reserved9",
       "offset": 515,
       "size": 1,
+      "type": "bytes",
+      "doc": "explicit; the record is pack(1)"
+    },
+    {
+      "name": "EventsFromSco",
+      "offset": 516,
+      "size": 4,
+      "type": "u32",
+      "doc": "Completions on ring 4 (SCO) published to BthPort as HCI events. Before 0.21.0.0 ring 4 published its completion footer with NO transfer-ring check, NO payload-location check and NO HCI event validation at all -- the last unvalidated injection path into the Windows Bluetooth stack. It is now held to ring 2's rule. Nonzero means the SCO ring really does carry traffic on this part, which no measurement had ever established; 0 with ScoRingRefusedCount also 0 retires ring 4 as a suspect on evidence."
+    },
+    {
+      "name": "ScoRingRefusedCount",
+      "offset": 520,
+      "size": 4,
+      "type": "u32",
+      "doc": "Completions on ring 4 the 0.21.0.0 publish rule REFUSED. Kept apart from EventsFromSco so that \"ring 4 spoke and we declined it\" and \"ring 4 never spoke\" cannot be confused -- the distinction the pre-0.21.0.0 driver could not make, because it declined nothing."
+    },
+    {
+      "name": "EventPayloadMappedCount",
+      "offset": 524,
+      "size": 4,
+      "type": "u32",
+      "doc": "Ring-2 HCI event completions that arrived with BCM4377_XFER_RING_FLAG_PAYLOAD_MAPPED set. AppleBcmBtHciD2H is configured with MappedPayloadSize 0, i.e. this driver lends the controller no event buffers, so this SHOULD be 0 forever -- but until 0.21.0.0 the event branch never read the flags byte the ACL branch was taught to honour in 0.20.0.0, and would have delivered the stale footer instead. Nonzero means the event ring does map payloads on this part and the drain must grow a pool, exactly as the ACL ring has."
+    },
+    {
+      "name": "ExtendedInquiryResults",
+      "offset": 528,
+      "size": 4,
+      "type": "u32",
+      "doc": "HCI event 0x2f (Extended Inquiry Result) DELIVERED to BthPort. Produced only by classic inquiry once Write_Inquiry_Mode has selected extended results, which on Windows is the Add-a-device modal. 257 bytes is the largest classic HCI event that exists, so this is also the counter that says the widest frame on the event path was carried intact."
+    },
+    {
+      "name": "LeMetaEvents",
+      "offset": 532,
+      "size": 4,
+      "type": "u32",
+      "doc": "HCI event 0x3e (LE Meta) DELIVERED to BthPort -- every LE advertising report a scan produces. The Add-a-device modal is the only Windows surface that starts LE scanning and classic inquiry simultaneously, so this is THE discriminator for that modal: 0 after the modal was opened means the LE half of its traffic never reached the stack through this driver."
+    },
+    {
+      "name": "EventLastCompletionFlags",
+      "offset": 536,
+      "size": 1,
+      "type": "u8",
+      "doc": "The raw Flags byte of the completion that produced the last event published. Bit 0 is PAYLOAD_MAPPED. Carried so the shape of an inbound event is read off the record rather than reconstructed from hci_bcm4377.c, which is what the 2026-08-03 inbound-ACL diagnosis had to do."
+    },
+    {
+      "name": "EventLastCompletionRing",
+      "offset": 537,
+      "size": 1,
+      "type": "u8",
+      "doc": "Which completion ring published the last event, BIASED +1: 0 = no event has been published yet, 3 = completion ring 2 (HCI), 5 = completion ring 4 (SCO). Biased because completion ring 0 is a real ring and an unbiased field could not tell it from an untouched one -- the same reason BarRefusedBar is biased."
+    },
+    {
+      "name": "Reserved10",
+      "offset": 538,
+      "size": 2,
       "type": "bytes",
       "doc": "explicit; the record is pack(1)"
     }

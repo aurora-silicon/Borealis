@@ -572,6 +572,26 @@ AppleBcmBtPersistTelemetry(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         (uint32_t)InterlockedCompareExchange(&Context->PollTicks, 0, 0),
         (uint32_t)InterlockedCompareExchange(&Context->DrainSkippedIdle, 0, 0),
         (uint16_t)Context->PollIdleIntervalMs, Context->PollTimerBackedOff);
+    /*
+     * ..and WHERE the events came from and WHAT they were. Everything above
+     * describes a transport that can be perfectly healthy while the one UI
+     * surface that scans is the only thing failing; this block is what
+     * separates those histories on the next boot instead of the next guess.
+     */
+    AppleBcmBtTelemetrySetInboundSources(
+        &Context->Telemetry,
+        (uint32_t)InterlockedCompareExchange(&Context->EventsFromScoRing, 0, 0),
+        (uint32_t)InterlockedCompareExchange(&Context->ScoRingRefusedCount, 0,
+                                             0),
+        (uint32_t)InterlockedCompareExchange(&Context->EventPayloadMappedCount,
+                                             0, 0),
+        (uint32_t)InterlockedCompareExchange(&Context->ExtendedInquiryResults,
+                                             0, 0),
+        (uint32_t)InterlockedCompareExchange(&Context->LeMetaEvents, 0, 0),
+        (uint8_t)InterlockedCompareExchange(&Context->EventLastCompletionFlags,
+                                            0, 0),
+        (uint8_t)InterlockedCompareExchange(
+            &Context->EventLastCompletionRingBiased, 0, 0));
     {
         /*
          * The event trace, copied under InterruptLock because the drain writes
@@ -3654,6 +3674,39 @@ AppleBcmBtNoteMalformedCompletion(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
           (ULONG)RingId, (ULONG)Length);
 }
 
+/*
+ * WHAT WAS PUBLISHED, AND OUT OF WHICH COMPLETION RING.
+ *
+ * Called for every HCI event this driver hands to BthPort, from whichever ring
+ * produced it. Two event codes are counted by name because they are the two
+ * the Add-a-device modal alone can produce: 0x2f Extended Inquiry Result
+ * (classic inquiry, once Write_Inquiry_Mode has selected extended results) and
+ * 0x3e LE Meta (every LE advertising report a scan generates). A session in
+ * which the modal was opened and both of these stayed zero says the inbound
+ * path never carried the traffic the modal depends on; either one rising says
+ * it did, and moves the question upstream of this driver.
+ *
+ * The ring id is stored BIASED BY ONE so that 0 means "no event published
+ * yet". Completion ring 0 is a real ring, so an unbiased field could not tell
+ * "the control ring delivered it" from "nothing has been delivered" -- the same
+ * confusion BarRefusedBar was biased to avoid.
+ */
+static VOID
+AppleBcmBtNoteEventPublished(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
+                             const UCHAR *Data, ULONG Length, UCHAR RingId,
+                             UCHAR Flags)
+{
+    (VOID)InterlockedExchange(&Context->EventLastCompletionFlags, (LONG)Flags);
+    (VOID)InterlockedExchange(&Context->EventLastCompletionRingBiased,
+                              (LONG)RingId + 1);
+    if (Length < APPLE_BCM_BT_HCI_EVENT_HEADER_SIZE || Data == NULL)
+        return;
+    if (Data[0] == APPLE_BCM_BT_HCI_EVENT_EXTENDED_INQUIRY_RESULT)
+        (VOID)InterlockedIncrement(&Context->ExtendedInquiryResults);
+    else if (Data[0] == APPLE_BCM_BT_HCI_EVENT_LE_META)
+        (VOID)InterlockedIncrement(&Context->LeMetaEvents);
+}
+
 static VOID
 AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                                UCHAR Source)
@@ -3777,10 +3830,50 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                  * Event-code positions are the standard HCI event header
                  * (code, parameter length), which BTHX also assumes.
                  */
-                if (completion->Length <= config->FooterSize &&
-                    completion->RingId == AppleBcmBtHciD2H &&
-                    AppleBcmBtValidateHciEventFrame(
-                        payload, completion->Length)) {
+                if (completion->RingId == AppleBcmBtHciD2H &&
+                    (completion->Flags &
+                     APPLE_BCM_BT_XFER_PAYLOAD_MAPPED) != 0) {
+                    /*
+                     * AN EVENT THAT CLAIMS A MAPPED PAYLOAD HAS NOWHERE TO BE
+                     * READ FROM, AND MUST NOT BE READ FROM THE FOOTER.
+                     *
+                     * Until 0.21.0.0 this branch consulted the completion's
+                     * Flags byte NOWHERE and took the payload from the footer
+                     * unconditionally -- the exact expression 0.20.0.0 removed
+                     * from the ACL branch one `else if` below, left in place
+                     * here because the event ring had never been suspected.
+                     *
+                     * AppleBcmBtHciD2H is configured with MappedPayloadSize 0
+                     * (AppleBcmBluetoothCore.c's transfer-ring table): this
+                     * driver lends the controller NO event buffers, so a
+                     * PAYLOAD_MAPPED event has no legitimate source at all.
+                     * Reading the footer anyway would hand BthPort whatever
+                     * stale ring memory happened to be there, and an HCI event
+                     * whose embedded length byte matches by chance -- one time
+                     * in 256 -- would be DELIVERED rather than rejected. That
+                     * is the same defect class as 2026-08-02's inbound ACL
+                     * (the pairing UI "being fed L2CAP headers made of
+                     * arbitrary ring memory"), and it is the one shape of it
+                     * this driver had never closed.
+                     *
+                     * Fail closed and COUNT IT, so the next record says
+                     * whether this branch is live on this hardware or merely
+                     * reachable. The credit is still returned below.
+                     */
+                    (VOID)InterlockedIncrement(
+                        &Context->EventPayloadMappedCount);
+                    AppleBcmBtNoteMalformedCompletion(
+                        Context, completion->RingId,
+                        (USHORT)completion->Length);
+                    AppleBcmBtTraceInboundEvent(
+                        Context, completion->Flags, Source,
+                        AppleBcmBtFrameKindMalformed,
+                        APPLE_BCM_BT_TRACE_FLAG_DROPPED, 0,
+                        (USHORT)completion->Length, 0, 0xffffu);
+                } else if (AppleBcmBtEventCompletionIsPublishable(
+                               AppleBcmBtHciD2H, completion->RingId,
+                               completion->Flags, completion->Length,
+                               config->FooterSize, payload)) {
                     uint16_t completedOpcode = 0;
                     BOOLEAN isReply = FALSE;
                     BOOLEAN absorbed = FALSE;
@@ -3879,10 +3972,14 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                         (USHORT)completion->Length,
                         absorbed ? 0u : (USHORT)completion->Length, 0xffffu);
 
-                    if (!absorbed)
+                    if (!absorbed) {
+                        AppleBcmBtNoteEventPublished(
+                            Context, payload, completion->Length,
+                            (UCHAR)config->RingId, completion->Flags);
                         AppleBcmBtEnqueueInboundFrame(
                             Context, &Context->EventQueue, payload,
                             completion->Length, HciPacketEvent);
+                    }
                 } else if (completion->RingId == AppleBcmBtAclD2H) {
                     /*
                      * WHERE AN INBOUND ACL PAYLOAD LIVES IS DECIDED BY THE
@@ -4051,12 +4148,61 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                 break;
 
             case 4:
-                /* SCO D2H event ring: same publish path, no command routing. */
-                if (completion->Length <= config->FooterSize) {
+                /*
+                 * SCO D2H event ring. THE LAST UNVALIDATED PUBLISH PATH IN
+                 * THIS DRIVER, AND IT IS NOW HELD TO RING 2'S CONTRACT.
+                 *
+                 * Until 0.21.0.0 this branch handed BthPort the completion
+                 * FOOTER whenever the reported length fit -- with no check that
+                 * the completion named the SCO D2H transfer ring, no check of
+                 * the payload-location flag the ACL branch was taught to
+                 * honour in 0.20.0.0, and NO HCI EVENT VALIDATION AT ALL. Ring
+                 * 2 refuses a frame whose embedded parameter-length byte does
+                 * not equal its length; ring 4 refused nothing, so any bytes
+                 * the firmware left in that footer became an HCI event as far
+                 * as the Windows Bluetooth stack was concerned. An
+                 * over-long completion fell out with no counter and no log,
+                 * which is the same "it ceased to exist" shape 0.20.0.0's
+                 * final else removed from ring 2.
+                 *
+                 * This driver declares ScoSupportHCIBypass with one channel
+                 * (0.11.0.0, to pass bthmini's capability gate), so the SCO
+                 * rings are created, credited and live for the whole session
+                 * even though BTHX_HCI_PACKET_TYPE has no SCO value and
+                 * bthmini's four SCO entry points are STATUS_NOT_IMPLEMENTED
+                 * stubs. "Nothing should ever arrive here" was an argument,
+                 * never an observation -- so the refusal is now counted and
+                 * so is the delivery, and the next record settles it.
+                 *
+                 * No mapped-payload source exists for SCO either: the
+                 * AppleBcmBtScoD2H transfer ring is configured with
+                 * MappedPayloadSize 0, exactly like AppleBcmBtHciD2H, so a
+                 * completion claiming PAYLOAD_MAPPED is refused rather than
+                 * read out of a pool this driver never lent.
+                 */
+                if (AppleBcmBtEventCompletionIsPublishable(
+                        AppleBcmBtScoD2H, completion->RingId,
+                        completion->Flags, completion->Length,
+                        config->FooterSize, payload)) {
+                    (VOID)InterlockedIncrement(&Context->EventsFromScoRing);
+                    AppleBcmBtNoteEventPublished(
+                        Context, payload, completion->Length,
+                        (UCHAR)config->RingId, completion->Flags);
                     AppleBcmBtEnqueueInboundFrame(
                         Context, &Context->EventQueue, payload,
                         completion->Length, HciPacketEvent);
+                } else {
+                    (VOID)InterlockedIncrement(&Context->ScoRingRefusedCount);
+                    AppleBcmBtNoteMalformedCompletion(
+                        Context, completion->RingId,
+                        (USHORT)completion->Length);
+                    AppleBcmBtTraceInboundEvent(
+                        Context, completion->Flags, Source,
+                        AppleBcmBtFrameKindMalformed,
+                        APPLE_BCM_BT_TRACE_FLAG_DROPPED, 0,
+                        (USHORT)completion->Length, 0, 0xffffu);
                 }
+                (VOID)InterlockedExchange(&Context->RuntimeDirty, 1);
                 AppleBcmBtCreditD2hRing(Context, state, completion->RingId);
                 break;
 

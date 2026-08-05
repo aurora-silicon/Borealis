@@ -483,6 +483,32 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     volatile LONG AclPayloadSourceLast;
 
     /*
+     * THE v14 INBOUND-SOURCE BLOCK. Every one of these exists because on
+     * 2026-08-05 a record could report a completely healthy transport --
+     * 143 commands written and 143 completed, zero timeouts, zero drops, zero
+     * malformed completions, zero truncations -- while the Add-a-device modal
+     * was the one surface that did not work. A clean record that cannot rule
+     * anything out is the gap, not the health.
+     *
+     * EventsFromScoRing / ScoRingRefusedCount: ring 4 was the last place in
+     * this driver that published bytes to BthPort without validating them.
+     * EventPayloadMappedCount: the event branch never looked at the flags byte
+     * the ACL branch was taught to honour in 0.20.0.0.
+     * ExtendedInquiryResults / LeMetaEvents: the two event codes that exist
+     * ONLY while the Add-a-device modal is scanning, so a session in which it
+     * was opened and both stayed 0 moves the fault out of this driver.
+     * EventLastCompletionFlags / EventLastCompletionRingBiased: the shape of
+     * the last event published, read off the record rather than reconstructed.
+     */
+    volatile LONG EventsFromScoRing;
+    volatile LONG ScoRingRefusedCount;
+    volatile LONG EventPayloadMappedCount;
+    volatile LONG ExtendedInquiryResults;
+    volatile LONG LeMetaEvents;
+    volatile LONG EventLastCompletionFlags;
+    volatile LONG EventLastCompletionRingBiased;
+
+    /*
      * The rolling event trace, written under InterruptLock in the drain and
      * copied into the record at persist time. It lives here rather than in the
      * record for the same reason every other cross-IRQL counter does: the

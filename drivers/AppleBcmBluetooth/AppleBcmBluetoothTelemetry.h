@@ -18,7 +18,7 @@
 #include <stdint.h>
 
 #define APPLE_BCM_BT_TELEMETRY_MAGIC   0x54424241u /* "ABBT" little-endian */
-#define APPLE_BCM_BT_TELEMETRY_VERSION 13u
+#define APPLE_BCM_BT_TELEMETRY_VERSION 14u
 
 /*
  * v1 was 56 bytes, v2 64, v3 68, v4 124. All four prefixes are FROZEN: every
@@ -39,6 +39,7 @@
 #define APPLE_BCM_BT_TELEMETRY_V10_SIZE 288u
 #define APPLE_BCM_BT_TELEMETRY_V11_SIZE 292u
 #define APPLE_BCM_BT_TELEMETRY_V12_SIZE 504u
+#define APPLE_BCM_BT_TELEMETRY_V13_SIZE 516u
 
 /*
  * WHICH SHAPE OF START RAN. Mirrors enum APPLE_BCM_BT_START_PATH in
@@ -1202,6 +1203,54 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
     uint16_t PollIdleIntervalMs;
     uint8_t PollTimerBackedOff;
     uint8_t Reserved9;              /* explicit; the record is pack(1) */
+    /* ---- end of the frozen 516-byte v13 prefix; v14 appends only ---- */
+    /*
+     * WHERE AN INBOUND HCI EVENT CAME FROM, AND WHAT THE STACK WAS ACTUALLY
+     * FED. Added because on 2026-08-05 the record could say that events were
+     * delivered, that none were dropped, that no command timed out and that
+     * nothing was malformed -- and STILL could not distinguish the histories
+     * behind "the Add-a-device modal dies while ordinary pairing works".
+     *
+     * The four questions it could not answer, and the field that answers each:
+     *
+     *   "Did anything ever come up the SCO completion ring?" Ring 4's drain
+     *       published its completion footer into BthPort's EVENT stream with
+     *       no ring-id check, no payload-location check and no HCI event
+     *       validation at all -- the only unvalidated injection path left in
+     *       this driver, and one the record could not even see. EventsFromSco
+     *       counts what ring 4 delivered; ScoRingRefusedCount counts what the
+     *       0.21.0.0 validation now refuses. Both zero for a whole session
+     *       retires ring 4 as a suspect on evidence rather than on argument.
+     *
+     *   "Did a ring-2 event ever arrive PAYLOAD_MAPPED?" The event branch read
+     *       the completion footer unconditionally while the ACL branch beside
+     *       it had been taught (0.20.0.0) that the hardware chooses per frame.
+     *       AppleBcmBtHciD2H is lent no payload pool, so the flag SHOULD never
+     *       be set on an event -- but "should" had never been observed.
+     *       EventPayloadMappedCount is that observation.
+     *
+     *   "Did classic inquiry and LE scan produce anything?" The Add-a-device
+     *       modal is the only surface that starts LE scanning and classic
+     *       inquiry at the same time. ExtendedInquiryResults counts HCI event
+     *       0x2f and LeMetaEvents counts 0x3e, both as DELIVERED to BthPort.
+     *       A session where the modal was opened and both read 0 puts the
+     *       fault upstream of this driver; either one rising says the inbound
+     *       path carried exactly the traffic the modal depends on.
+     *
+     *   "What did the last event's completion actually look like?" The raw
+     *       Flags byte and the completion ring id of the last event published,
+     *       so the shape is read off the record instead of reconstructed from
+     *       the reference driver -- the same gap the ACL malformed-trace entry
+     *       closed for ACL on 2026-08-03.
+     */
+    uint32_t EventsFromSco;            /* ring 4 completions published as events */
+    uint32_t ScoRingRefusedCount;      /* ring 4 completions refused */
+    uint32_t EventPayloadMappedCount;  /* ring 2 events flagged PAYLOAD_MAPPED */
+    uint32_t ExtendedInquiryResults;   /* HCI event 0x2f delivered */
+    uint32_t LeMetaEvents;             /* HCI event 0x3e delivered */
+    uint8_t EventLastCompletionFlags;  /* raw Flags of the last event published */
+    uint8_t EventLastCompletionRing;   /* biased +1; 0 = no event published yet */
+    uint8_t Reserved10[2];             /* explicit; the record is pack(1) */
 } APPLE_BCM_BT_TELEMETRY_RECORD;
 #pragma pack(pop)
 
@@ -1420,6 +1469,17 @@ void AppleBcmBtTelemetrySetEventTrace(
 void AppleBcmBtTelemetrySetPollCost(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
                                     uint32_t Ticks, uint32_t SkippedIdle,
                                     uint16_t IdleIntervalMs, int BackedOff);
+/*
+ * The v14 inbound-source block. LastRing is biased +1 by the CALLER's
+ * convention -- 0 must mean "no event has been published yet", because
+ * completion ring 0 is a real ring and would otherwise be indistinguishable
+ * from an untouched field, which is the same mistake BarRefusedBar exists to
+ * avoid.
+ */
+void AppleBcmBtTelemetrySetInboundSources(
+    APPLE_BCM_BT_TELEMETRY_RECORD *Record, uint32_t EventsFromSco,
+    uint32_t ScoRefused, uint32_t PayloadMapped, uint32_t ExtendedInquiry,
+    uint32_t LeMeta, uint8_t LastFlags, uint8_t LastRingBiased);
 /* Names for offline decoding; never returns NULL. */
 const char *AppleBcmBtTelemetryDrainSourceName(uint8_t Source);
 /*

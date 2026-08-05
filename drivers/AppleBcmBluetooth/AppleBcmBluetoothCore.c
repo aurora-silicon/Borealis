@@ -655,6 +655,51 @@ AppleBcmBtValidateHciEventFrame(const uint8_t *Data, size_t Length)
                : 0;
 }
 
+/*
+ * THE ONE RULE FOR PUBLISHING AN INBOUND COMPLETION TO BthPort AS AN HCI EVENT.
+ *
+ * It exists as a single function because until 0.21.0.0 there were TWO rules.
+ * Completion ring 2 required the completion to name the HCI D2H transfer ring
+ * and to carry a frame whose embedded parameter-length byte agreed with its
+ * length; completion ring 4 (SCO) required only that the reported length fit
+ * the footer, and published whatever bytes were there. Neither looked at the
+ * payload-location flag that the ACL branch had been taught to honour in
+ * 0.20.0.0. A rule that is written down twice is a rule that will diverge, and
+ * this one did -- so it is written once, and both call sites use it.
+ *
+ * The four predicates, in the order a completion fails them:
+ *
+ *   1. The completion must name the transfer ring this completion ring is
+ *      supposed to report for. Ring 2 carries BOTH the HCI event ring and the
+ *      ACL D2H ring, so "which ring reported" is a real question there and the
+ *      caller must not assume it.
+ *   2. PAYLOAD_MAPPED must be CLEAR. Neither AppleBcmBtHciD2H nor
+ *      AppleBcmBtScoD2H is configured with a MappedPayloadSize, i.e. this
+ *      driver lends the controller no buffers for either -- so a completion
+ *      claiming a mapped payload names a source that does not exist, and the
+ *      footer is NOT a substitute for it. Reading the footer anyway is exactly
+ *      the defect 0.20.0.0 measured on inbound ACL, in the opposite direction.
+ *   3. The payload must fit the footer it is claimed to be in.
+ *   4. It must be a well-formed HCI event.
+ *
+ * Fail-closed: a completion that fails any of these delivers NOTHING. The
+ * caller counts and traces the refusal; the credit is returned regardless.
+ */
+int
+AppleBcmBtEventCompletionIsPublishable(uint8_t ExpectedTransferRing,
+                                       uint8_t TransferRingId, uint8_t Flags,
+                                       size_t Length, size_t FooterSize,
+                                       const uint8_t *Data)
+{
+    if (TransferRingId != ExpectedTransferRing)
+        return 0;
+    if ((Flags & APPLE_BCM_BT_XFER_PAYLOAD_MAPPED) != 0)
+        return 0;
+    if (Length > FooterSize)
+        return 0;
+    return AppleBcmBtValidateHciEventFrame(Data, Length);
+}
+
 int
 AppleBcmBtValidateHciAclFrame(const uint8_t *Data, size_t Length)
 {

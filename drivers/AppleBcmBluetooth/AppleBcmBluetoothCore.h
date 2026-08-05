@@ -798,6 +798,16 @@ size_t AppleBcmBtChunkCount(size_t DataLength, size_t ChunkSize);
 #define APPLE_BCM_BT_HCI_COMMAND_HEADER_SIZE  3u
 #define APPLE_BCM_BT_HCI_EVENT_HEADER_SIZE    2u
 #define APPLE_BCM_BT_HCI_MAX_PARAMETERS       255u
+/*
+ * The two inbound HCI event codes the Add-a-device modal alone produces: it is
+ * the only Windows surface that runs classic inquiry (0x2f once
+ * Write_Inquiry_Mode has selected extended results) and LE scanning (0x3e, the
+ * LE Meta event that carries every advertising report) at the same time.
+ * Counted by name so a record can say whether that traffic ever reached the
+ * Bluetooth stack.
+ */
+#define APPLE_BCM_BT_HCI_EVENT_EXTENDED_INQUIRY_RESULT 0x2fu
+#define APPLE_BCM_BT_HCI_EVENT_LE_META                 0x3eu
 #define APPLE_BCM_BT_HCI_MAX_COMMAND_TRANSFER \
     (APPLE_BCM_BT_HCI_COMMAND_HEADER_SIZE + APPLE_BCM_BT_HCI_MAX_PARAMETERS)
 #define APPLE_BCM_BT_HCI_MAX_EVENT_TRANSFER \
@@ -992,6 +1002,18 @@ uint8_t AppleBcmBtValidateBthxReadPacketType(uint32_t PacketType);
 int AppleBcmBtValidateHciCommandFrame(const uint8_t *Data, size_t Length);
 int AppleBcmBtValidateHciEventFrame(const uint8_t *Data, size_t Length);
 int AppleBcmBtValidateHciAclFrame(const uint8_t *Data, size_t Length);
+/*
+ * The single publish rule shared by completion ring 2 (HCI events) and
+ * completion ring 4 (SCO). Returns nonzero only when the completion names the
+ * expected transfer ring, carries its payload in the footer rather than a
+ * mapped pool this driver never lent, fits that footer, and is a well-formed
+ * HCI event. Fail-closed by construction.
+ */
+int AppleBcmBtEventCompletionIsPublishable(uint8_t ExpectedTransferRing,
+                                           uint8_t TransferRingId,
+                                           uint8_t Flags, size_t Length,
+                                           size_t FooterSize,
+                                           const uint8_t *Data);
 
 /* IOCTL_BTHX_WRITE_HCI returns the number of HCI data bytes accepted, not
  * the BTHX_HCI_PACKET_TYPE value.  Information is the size of that ULONG. */

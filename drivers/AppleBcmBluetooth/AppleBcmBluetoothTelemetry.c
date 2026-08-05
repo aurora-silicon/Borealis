@@ -401,6 +401,25 @@ AppleBcmBtTelemetrySetPollCost(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
     Record->PollTimerBackedOff = BackedOff ? 1u : 0u;
 }
 
+void
+AppleBcmBtTelemetrySetInboundSources(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                     uint32_t EventsFromSco,
+                                     uint32_t ScoRefused,
+                                     uint32_t PayloadMapped,
+                                     uint32_t ExtendedInquiry, uint32_t LeMeta,
+                                     uint8_t LastFlags, uint8_t LastRingBiased)
+{
+    if (Record == NULL)
+        return;
+    Record->EventsFromSco = EventsFromSco;
+    Record->ScoRingRefusedCount = ScoRefused;
+    Record->EventPayloadMappedCount = PayloadMapped;
+    Record->ExtendedInquiryResults = ExtendedInquiry;
+    Record->LeMetaEvents = LeMeta;
+    Record->EventLastCompletionFlags = LastFlags;
+    Record->EventLastCompletionRing = LastRingBiased;
+}
+
 const char *
 AppleBcmBtTelemetryFrameKindName(uint8_t Kind)
 {
@@ -882,7 +901,7 @@ AppleBcmBtTelemetryValidate(const APPLE_BCM_BT_TELEMETRY_RECORD *Record)
     return 1;
 }
 
-_Static_assert(sizeof(APPLE_BCM_BT_TELEMETRY_RECORD) == 516,
+_Static_assert(sizeof(APPLE_BCM_BT_TELEMETRY_RECORD) == 540,
                "AppleBcmBluetooth telemetry record ABI changed");
 /* The v1 prefix is frozen: an offline reader that only knows v1 must still
  * find every field it knew at the offset it knew. */
@@ -1225,3 +1244,30 @@ _Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PollIdleIntervalMs) ==
                    512, "PollIdleIntervalMs moved");
 _Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PollTimerBackedOff) ==
                    514, "PollTimerBackedOff moved");
+/* And the v13 prefix: v14's inbound-source block appends, it does not
+ * rearrange. Every offline decode of a v13 record must keep working. */
+_Static_assert(APPLE_BCM_BT_TELEMETRY_V13_SIZE == 516,
+               "the frozen v13 telemetry prefix moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, EventsFromSco) ==
+                   APPLE_BCM_BT_TELEMETRY_V13_SIZE,
+               "v14 fields must be appended after the v13 prefix, never "
+               "inserted");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ScoRingRefusedCount) ==
+                   520, "ScoRingRefusedCount moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        EventPayloadMappedCount) == 524,
+               "EventPayloadMappedCount moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        ExtendedInquiryResults) == 528,
+               "ExtendedInquiryResults moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeMetaEvents) == 532,
+               "LeMetaEvents moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        EventLastCompletionFlags) == 536,
+               "EventLastCompletionFlags moved");
+_Static_assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
+                        EventLastCompletionRing) == 537,
+               "EventLastCompletionRing moved");
+_Static_assert(sizeof(APPLE_BCM_BT_TELEMETRY_RECORD) == 540,
+               "the v14 record size moved; regenerate "
+               "AppleBcmBluetoothTelemetry.layout.json");
