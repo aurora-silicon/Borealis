@@ -15,6 +15,63 @@ the PE and imports and disassembles the UAT object to require the actual
 `TLBI ASIDE1OS` + `DSB SY` instructions. It has never been installed or run
 on the J414s; `BUILD-STATUS.md` records the current hash and proof boundary.
 
+## Who may open `\\.\AGXKMD` (the render-node ACL)
+
+The device's security descriptor is supplied by the **INF**, in
+`[AppleAgxGpu_Device.NT.HW]`'s `Security` value — not by
+`WdfDeviceInitAssignSDDLString`. `AppleAgxGpu.inx` carries the full rationale
+for that split and for each principal; the short version is that wdmsec.h
+reserves the code-assigned descriptor for raw PDOs, an INF-applied descriptor
+can be read back from the running machine's devnode key with `reg query`, and
+a rejected SDDL inside `WdfDeviceCreate` would convert an access-control
+problem into a device that will not start.
+
+```
+D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)
+```
+
+SYSTEM and `BUILTIN\Administrators` get full access; `NT AUTHORITY\INTERACTIVE`
+gets `GENERIC_READ | GENERIC_WRITE`, which is exactly the desired access the
+honeykrisp ICD passes to `CreateFile` on this path, and every ioctl is
+`FILE_ANY_ACCESS`. Deliberately **not** `Everyone`/`Authenticated Users`: the
+Linux render node this driver mirrors is in practice handed to the user on the
+active seat by logind rather than to the world, `INTERACTIVE` (S-1-5-4) is the
+Windows spelling of that same idea, and this ioctl surface — which takes user
+pointers, allocates device memory and programs GPU page tables — has never been
+fuzzed or security-reviewed.
+
+Before 0.8.24.0 no descriptor was assigned anywhere in the package.
+**MEASURED on the live J414s, 2026-08-05:** from an SSH session whose token
+carries `BUILTIN\Administrators` as *Enabled* and `High Mandatory Level`, both
+`\\.\AGXKMD` and the device-interface path
+`\\?\ACPI#NTAS0023#0#{5c1b1e9e-…}` returned `ERROR_ACCESS_DENIED`, while the
+same probe binary run as SYSTEM opened immediately;
+`HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\NTAS0023\0` had no `Security` value
+and the Display class key has none either, so the devnode was running on a
+system default. `AgxkmdEvtFileCreate` has no `STATUS_ACCESS_DENIED` path, so
+that refusal never reached the driver.
+
+## What GET_PARAMS publishes
+
+`GET_PARAMS` publishes the **measured** T6020 identity whenever one exists —
+generation, variant, revision, cluster/core topology, core masks and maximum
+frequency — and falls back to the architecture-only provisional record only
+when nothing has been measured. Firmware state is not part of that decision:
+those values come from the powered SGX identity block and the ACPI `_DSD`, not
+from the firmware coprocessor, which is also how Linux Asahi answers the same
+ioctl (`drivers/gpu/drm/asahi/file.rs:304-330`). The selection and its
+consistency checks are the host-tested
+`agxkmd_t6020_params_publish()` in `src/portable/`; the invariant that a live
+firmware instance never sees a provisional identity is preserved in
+`ioctl_params.c`.
+
+This matters because Mesa refuses a device with no topology.
+`agx_chip_from_params()` picks the command-stream architecture from
+`gpu_generation` plus `num_clusters_total` alone and returns
+`AGX_CHIP_UNKNOWN` for zero clusters, and `agx_open_device()` then rejects the
+device outright — so a KMD that has measured everything and reports zero
+clusters enumerates as no Vulkan physical device at all.
+
 ## What is and isn't ported here
 
 This directory began as a relocation of the earlier

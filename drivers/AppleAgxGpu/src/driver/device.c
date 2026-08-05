@@ -568,6 +568,32 @@ AgxkmdCreateDevice(PWDFDEVICE_INIT DeviceInit)
     WdfDeviceInitSetExclusive(DeviceInit, FALSE); /* multiple UMD clients,
                                                     * like a DRM render node */
 
+    /*
+     * THE OTHER HALF OF "RENDER NODE" IS THE ACL, AND IT IS NOT HERE.
+     *
+     * WdfDeviceInitSetExclusive(FALSE) says many clients may hold this device
+     * open at once; it says nothing about WHICH principals may open it at all.
+     * Through 0.8.23.0 nothing in this package answered that second question,
+     * so the device object inherited a default that excludes Administrators:
+     * MEASURED 2026-08-05, C:\NTASI\agx-hardware-probe.exe failed CreateFileW
+     * on \\.\AGXKMD with ERROR_ACCESS_DENIED from an elevated SSH session
+     * (BUILTIN\Administrators Enabled, High Mandatory Level) and succeeded
+     * unchanged as SYSTEM. AgxkmdEvtFileCreate below has no
+     * STATUS_ACCESS_DENIED return, so that refusal never reached this driver.
+     *
+     * The descriptor is supplied by the INF, in
+     * [AppleAgxGpu_Device.NT.HW]'s Security value -- see AppleAgxGpu.inx,
+     * which carries the full rationale for the INF-over-SDDL choice and for
+     * the principals granted. There is deliberately NO
+     * WdfDeviceInitAssignSDDLString() call: wdmsec.h states that a
+     * code-assigned descriptor is for a raw PDO and that IoCreateDeviceSecure
+     * "should *never* be used for an FDO", and an INF-applied descriptor is
+     * readable back from the devnode's registry key on the live machine,
+     * which a compiled-in one is not. Same cross-referencing rule as the
+     * StartType note above: the two halves of the claim live in two files, so
+     * each names the other.
+     */
+
     /* Every request receives a zeroed async context. EvtIoStop can therefore
      * inspect a request safely even while SUBMIT is still in its synchronous
      * copy/validation phase and before it publishes persistent ownership. */

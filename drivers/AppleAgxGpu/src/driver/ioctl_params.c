@@ -111,6 +111,7 @@ AgxkmdIoctlGetParams(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, W
     NTSTATUS status;
     SIZE_T copyLen;
     size_t len;
+    int source;
 
     UNREFERENCED_PARAMETER(FileCtx);
 
@@ -125,25 +126,57 @@ AgxkmdIoctlGetParams(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, W
         return STATUS_INVALID_PARAMETER;
     }
 
-    /* A running firmware instance must only expose measured fuse, topology,
-     * frequency, and feature values. Until that discovery path lands, fail
-     * closed instead of returning the pre-firmware diagnostic identity as if
-     * it described the live GPU. */
-    if (Dev->FirmwareBooted) {
-        if (!Dev->MeasuredParamsValid) {
-            WdfRequestComplete(Request, STATUS_NOT_SUPPORTED);
-            return STATUS_NOT_SUPPORTED;
-        }
-        out = Dev->MeasuredParams;
-    } else {
-        agxkmd_t6020_params_provisional(&out);
+    /*
+     * PUBLISH THE MEASURED IDENTITY WHENEVER ONE EXISTS -- FIRMWARE STATE IS
+     * NOT PART OF THIS DECISION.
+     *
+     * Until 0.8.24.0 this gated on Dev->FirmwareBooted, so a device that had
+     * measured its own identity perfectly still answered with the provisional
+     * record whenever firmware boot had failed. On the live J414s that is the
+     * ONLY case that occurs: AgxkmdEvtDeviceD0Entry measures identity at stage
+     * 11 and fails the start if it cannot, then boots firmware at stage 12 and
+     * fails OPEN if it cannot. So the driver held a complete, correct T6020
+     * topology and published num_clusters_total = 0 anyway.
+     *
+     * Nothing downstream survives that. Mesa's agx_chip_from_params()
+     * (src/asahi/lib/agx_chip.c:9-25, pinned commit 47c7d2f) selects the
+     * command-stream architecture from gpu_generation plus num_clusters_total
+     * and returns AGX_CHIP_UNKNOWN for zero clusters; agx_open_device()
+     * (src/asahi/lib/agx_device.c:544-557) then prints "Unsupported Apple GPU
+     * architecture" and refuses the device, which is why Honeykrisp enumerated
+     * zero VkPhysicalDevices with no error.
+     *
+     * Generation, variant, revision, clusters, cores, core masks and maximum
+     * frequency are fuse and board facts: they come from the powered SGX
+     * identity block (AgxkmdParamsMeasureIdentity) and the ACPI _DSD, not from
+     * the firmware coprocessor. Linux Asahi publishes exactly these fields
+     * straight out of its decoded GpuIdConfig, with no firmware predicate
+     * (drivers/gpu/drm/asahi/file.rs:304-330). Ioctls that DO need a live
+     * firmware peer keep their own gates -- QUEUE_CREATE reaches
+     * AgxkmdHeapTransactionPrepare's !Dev->KernelUatReady refusal (heap.c:272)
+     * and SUBMIT re-checks MeasuredParamsValid itself (submit.c:631).
+     *
+     * The original fail-closed intent is preserved, not dropped: a live
+     * firmware instance must never see the provisional identity. That is now
+     * expressed as "if firmware is booted, the publication MUST be measured",
+     * which is the invariant that was actually wanted.
+     */
+    source = agxkmd_t6020_params_publish(
+        Dev->MeasuredParamsValid ? true : false, &Dev->MeasuredParams, &out);
+    if (Dev->FirmwareBooted && source != AGXKMD_T6020_PARAMS_MEASURED) {
+        WdfRequestComplete(Request, STATUS_NOT_SUPPORTED);
+        return STATUS_NOT_SUPPORTED;
     }
     copyLen = args->size < sizeof(out) ? (SIZE_T)args->size : sizeof(out);
     status = AgxkmdCopyOutToUser((PVOID)(uintptr_t)args->pointer, &out, copyLen);
-    if (NT_SUCCESS(status) && !Dev->FirmwareBooted) {
+    if (NT_SUCCESS(status) && source != AGXKMD_T6020_PARAMS_MEASURED) {
         DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
                    "AppleAgxGpu: GET_PARAMS returned provisional T6020 identity; "
-                   "fused/runtime fields are zero\n");
+                   "fused/runtime fields are zero (identity=%u frequency=%u "
+                   "measured=%u). A Vulkan ICD will refuse this device.\n",
+                   (ULONG)Dev->GpuIdentityValid,
+                   (ULONG)Dev->MaxFrequencyValid,
+                   (ULONG)Dev->MeasuredParamsValid);
     }
     WdfRequestComplete(Request, status);
     return status;

@@ -124,3 +124,69 @@ int agxkmd_t6020_params_measured(
         out->core_masks[cluster] = identity.core_masks[cluster];
     return AGXKMD_T6020_ID_OK;
 }
+
+/*
+ * Is `p` a complete measured T6020 record, or something that merely claims to
+ * be one? Every test below is a fact this driver already proved once when it
+ * decoded the identity registers; re-testing them at the publication boundary
+ * is what keeps a partially-cleared or stale device context from reaching a
+ * user-mode consumer as a plausible-looking device model.
+ */
+static bool params_measurement_complete(
+    const struct ntasi_kmd_uapi_params_global *p)
+{
+    struct ntasi_kmd_uapi_params_global reference;
+    uint64_t mask_limit;
+
+    if (p == NULL)
+        return false;
+
+    /* The invariant T6020/G14X identity must still be the one this driver is
+     * source-pinned to. */
+    agxkmd_t6020_params_provisional(&reference);
+    if (p->gpu_generation != reference.gpu_generation ||
+        p->gpu_variant != reference.gpu_variant ||
+        p->chip_id != reference.chip_id ||
+        p->num_dies != reference.num_dies ||
+        p->vm_start != reference.vm_start ||
+        p->vm_end != reference.vm_end ||
+        p->vm_kernel_min_size != reference.vm_kernel_min_size ||
+        p->max_commands_per_submission !=
+            reference.max_commands_per_submission ||
+        p->max_attachments != reference.max_attachments ||
+        p->command_timestamp_frequency_hz !=
+            reference.command_timestamp_frequency_hz)
+        return false;
+
+    /* The measured half must be entirely present. */
+    if (p->num_clusters_total == 0u || p->num_clusters_total > 2u ||
+        p->num_cores_per_cluster == 0u || p->num_cores_per_cluster > 10u ||
+        p->max_frequency_khz == 0u)
+        return false;
+
+    mask_limit = (UINT64_C(1) << p->num_cores_per_cluster) - UINT64_C(1);
+    for (uint32_t i = 0; i < NTASI_KMD_UAPI_MAX_CLUSTERS; i++) {
+        if (i < p->num_clusters_total) {
+            if (p->core_masks[i] == 0 || p->core_masks[i] > mask_limit)
+                return false;
+        } else if (p->core_masks[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int agxkmd_t6020_params_publish(
+    bool measured_valid,
+    const struct ntasi_kmd_uapi_params_global *measured,
+    struct ntasi_kmd_uapi_params_global *out)
+{
+    if (out == NULL)
+        return AGXKMD_T6020_PARAMS_PROVISIONAL;
+    if (!measured_valid || !params_measurement_complete(measured)) {
+        agxkmd_t6020_params_provisional(out);
+        return AGXKMD_T6020_PARAMS_PROVISIONAL;
+    }
+    *out = *measured;
+    return AGXKMD_T6020_PARAMS_MEASURED;
+}

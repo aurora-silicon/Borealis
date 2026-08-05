@@ -16,6 +16,12 @@ enum agxkmd_t6020_identity_result {
     AGXKMD_T6020_ID_ERR_FREQUENCY = -5,
 };
 
+/* Which of the two identities GET_PARAMS actually published. */
+enum agxkmd_t6020_params_source {
+    AGXKMD_T6020_PARAMS_PROVISIONAL = 0,
+    AGXKMD_T6020_PARAMS_MEASURED = 1,
+};
+
 struct agxkmd_t6020_id_registers {
     uint32_t id_version;
     uint32_t id_counts_1;
@@ -35,10 +41,12 @@ struct agxkmd_t6020_identity {
 /*
  * Fill only the architecture-level T6020/G14X values that are invariant in
  * the pinned Asahi G14X/V13_5 contract. Per-device fused, binned, and runtime
- * fields deliberately remain zero until firmware discovery succeeds.
+ * fields deliberately remain zero.
  *
- * This is a pre-firmware diagnostic response, not a measured hardware
- * response. The KMD must stop using it once FirmwareBooted becomes true.
+ * This is the LAST-RESORT response, used only when nothing has been measured
+ * off live SGX identity registers. It is not a description of the part: a
+ * consumer that builds a device model from it gets zero clusters, zero cores
+ * and zero frequency. See agxkmd_t6020_params_publish().
  */
 void agxkmd_t6020_params_provisional(struct ntasi_kmd_uapi_params_global *out);
 
@@ -55,6 +63,35 @@ int agxkmd_t6020_identity_decode(
 int agxkmd_t6020_params_measured(
     const struct agxkmd_t6020_id_registers *registers,
     uint32_t max_frequency_khz, bool soft_faults,
+    struct ntasi_kmd_uapi_params_global *out);
+
+/*
+ * Decide what GET_PARAMS is allowed to publish, and publish it.
+ *
+ * `measured_valid` is the KMD's own record of whether
+ * agxkmd_t6020_params_measured() ever succeeded against this powered device.
+ * A caller that says "valid" is not believed on its word: the record is
+ * re-checked here for internal consistency before it is published, because a
+ * half-populated topology is strictly worse than none. Mesa's
+ * agx_chip_from_params() (src/asahi/lib/agx_chip.c:9-25 at the pinned commit)
+ * picks the command-stream architecture from num_clusters_total alone, and
+ * agx_get_num_cores() (src/asahi/lib/agx_device.c:940-951) sizes scratch from
+ * core_masks[], so both must be right together or neither may be offered.
+ *
+ * Returns AGXKMD_T6020_PARAMS_MEASURED with `*out` = `*measured`, or
+ * AGXKMD_T6020_PARAMS_PROVISIONAL with `*out` = the provisional identity.
+ *
+ * DELIBERATELY INDEPENDENT OF FIRMWARE STATE. Generation, variant, revision,
+ * cluster/core topology, core masks and maximum frequency are fuse and board
+ * facts read from the powered SGX identity block and the ACPI _DSD; none of
+ * them is produced by, or invalidated by, the GPU firmware coprocessor. Linux
+ * Asahi reports exactly these fields straight out of its decoded GpuIdConfig
+ * (drivers/gpu/drm/asahi/file.rs:304-330). Ioctls that genuinely need a live
+ * firmware peer gate on it themselves.
+ */
+int agxkmd_t6020_params_publish(
+    bool measured_valid,
+    const struct ntasi_kmd_uapi_params_global *measured,
     struct ntasi_kmd_uapi_params_global *out);
 
 #endif /* AGXKMD_T6020_PARAMS_H */

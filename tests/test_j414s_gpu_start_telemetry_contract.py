@@ -423,7 +423,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
     def test_driver_version_moved_with_the_binary(self):
         """A stale DriverVer with changed .sys bytes is a live trap here:
         AppleDart shipped 0.4.0.0 twice and dism kept the old image."""
-        self.assertIn("DriverVer=08/05/2026,0.8.22.0", self.inf)
+        self.assertIn("DriverVer=08/05/2026,0.8.24.0", self.inf)
         self.assertNotIn("DriverVer=07/31/2026,0.5.0.0", self.inf)
         self.assertEqual(self.inf.count("DriverVer="), 1)
 

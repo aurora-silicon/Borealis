@@ -177,7 +177,20 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("AGXKMD_SGX_ID_VERSION 0xd04000u", params)
         self.assertIn("AGXKMD_SGX_CORE_MASKS_G14X 0xe01500u", params)
         self.assertIn("agxkmd_t6020_params_measured", params)
-        self.assertIn("!Dev->MeasuredParamsValid", params)
+        # 0.8.24.0: GET_PARAMS publishes the measured identity whenever one
+        # exists. It must NOT gate that on firmware boot -- the 0.8.23.0 build
+        # did, so a device that had measured a complete T6020 topology at
+        # D0Entry stage 11 still answered num_clusters_total = 0 after the
+        # documented fail-open, and Mesa's agx_chip_from_params() refuses zero
+        # clusters. The surviving firmware predicate is the opposite
+        # direction: a live firmware peer may never see a provisional record.
+        self.assertIn("agxkmd_t6020_params_publish", params)
+        self.assertNotIn("if (Dev->FirmwareBooted) {", params)
+        self.assertIn(
+            "if (Dev->FirmwareBooted && source != "
+            "AGXKMD_T6020_PARAMS_MEASURED) {",
+            params,
+        )
         self.assertIn("AgxkmdMappedAddress", rtkit)
         self.assertIn("NTASI_AGX_T6020_MAILBOX_OFFSET", rtkit)
 

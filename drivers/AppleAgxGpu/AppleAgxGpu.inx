@@ -127,7 +127,31 @@ Provider=%ProviderString%
 ; 0.8.23.0: reclaim queue backing that never crossed the endpoint-0x21
 ; firmware visibility boundary while preserving quarantine after any accepted
 ; or potentially accepted work doorbell.
-DriverVer=08/05/2026,0.8.23.0
+; 0.8.24.0: give the render node a deliberate security descriptor, and publish
+; the measured T6020 topology from GET_PARAMS instead of gating it on firmware
+; boot. Both are MEASURED-on-2026-08-05 defects, not theory.
+;   (a) Nothing in this package had ever assigned the device a security
+;       descriptor, so it inherited a default that excludes Administrators.
+;       C:\NTASI\agx-hardware-probe.exe over an SSH session holding
+;       BUILTIN\Administrators ENABLED and High Mandatory Level failed at
+;       CreateFileW on \\.\AGXKMD with ERROR_ACCESS_DENIED (5), while the same
+;       binary run as SYSTEM opened it immediately. AgxkmdEvtFileCreate has no
+;       STATUS_ACCESS_DENIED path at all, so the refusal is the I/O manager's,
+;       before the driver is called. The Security value below is the fix.
+;   (b) The live start telemetry record read off this machine on 2026-08-05
+;       (AppleAgxGpuStartTelemetryV1, v6/480 bytes) says stage 17
+;       START_SETTLED, identity_status 0 (SGX identity measured and refreshed),
+;       max_frequency_khz 1398000, firmware_status 0xC0000182 with
+;       calibration_rc -2 (Mu's zero-filled placeholders), firmware_step 0 and
+;       FLAG_FIRMWARE_BOOTED clear. GET_PARAMS gated its answer on
+;       FirmwareBooted, so it discarded that complete measured topology and
+;       returned the provisional record with num_clusters_total = 0. Mesa's
+;       agx_chip_from_params() (src/asahi/lib/agx_chip.c:9-25 at pinned commit
+;       47c7d2f27d3718c43a4c8acee63d6883ecb0fe01) maps zero clusters to
+;       AGX_CHIP_UNKNOWN, so agx_open_device() printed "Unsupported Apple GPU
+;       architecture G14 (variant 0x53, 0 clusters)" and Honeykrisp enumerated
+;       zero VkPhysicalDevices. Topology is a fuse fact, not a firmware fact.
+DriverVer=08/05/2026,0.8.24.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
@@ -155,6 +179,62 @@ CopyFiles=Drivers_Dir
 
 [Drivers_Dir]
 AppleAgxGpu.sys
+
+;-------------- Device object security (the \\.\AGXKMD render node ACL)
+;
+; THIS IS THE ONLY PLACE THE DEVICE ACL IS DEFINED. src/driver/device.c does
+; NOT call WdfDeviceInitAssignSDDLString; see the cross-reference comment next
+; to WdfDeviceInitSetExclusive() there. Reasons, in order of weight:
+;
+;   1. wdmsec.h's own guidance is that the driver keeps strong security and
+;      "the INF would specify lighter security settings" (the WDK ships
+;      SDDL_DEVOBJ_INF_SUPPLIED as an alias of the empty D:P ACL precisely for
+;      this split), and that IoCreateDeviceSecure -- which is what a
+;      code-assigned SDDL ultimately drives -- "should *never* be used for an
+;      FDO". This device object is a KMDF FDO.
+;   2. An INF-applied descriptor lands in the devnode's own registry key and
+;      can therefore be READ BACK from the desktop with a plain `reg query`,
+;      the same way the start-telemetry record is. A descriptor compiled into
+;      AppleAgxGpu.sys is invisible from the running machine, and this project
+;      distinguishes measured from assumed.
+;   3. This package's catalog is generated and signed in a throwaway WinPE
+;      build VM (see 0.8.5.0 above). An ACL mistake fixed here costs one
+;      reinstall; the same mistake compiled into the .sys costs a rebuild, a
+;      re-sign and another monotonic version.
+;   4. It cannot fail. A rejected SDDL inside WdfDeviceCreate would turn an
+;      access-control problem into a device that will not start.
+;
+; THE ACCESS MODEL, and why it is not simply permissive:
+;
+;   (A;;GA;;;SY)   NT AUTHORITY\SYSTEM, full. Services and the SYSTEM-context
+;                  probe already depend on this; it is the state that works
+;                  today.
+;   (A;;GA;;;BA)   BUILTIN\Administrators, full. Required by the brief and by
+;                  every bring-up tool in C:\NTASI, which run in an elevated
+;                  session whose token carries S-1-5-32-544 as Enabled.
+;   (A;;GRGW;;;IU) NT AUTHORITY\INTERACTIVE, GENERIC_READ | GENERIC_WRITE --
+;                  exactly the desired access hk_create_win_physical_device()
+;                  passes to CreateFileA on this path. Every ioctl is
+;                  CTL_CODE(..., FILE_ANY_ACCESS), so an open handle is all a
+;                  Vulkan client needs; no additional right is granted.
+;
+; NOT Everyone (WD) and NOT Authenticated Users (AU), which is where a
+; "render node is mode 0666" reading would land. The Linux analogue is not
+; actually world-writable in practice -- systemd-logind hands the ACL to the
+; user on the ACTIVE SEAT -- and INTERACTIVE (S-1-5-4) is the exact Windows
+; spelling of that same idea. WD/AU would additionally hand this surface to
+; network logons and unattended service accounts, and this ioctl surface takes
+; user pointers, allocates device memory, programs GPU page tables and can hang
+; the GPU; it has never been fuzzed or security-reviewed. Grant the seat, not
+; the network. D:P keeps the DACL protected so nothing is inherited.
+;
+; No DeviceType value is set: that would change the device object's type out
+; from under KMDF, which is not what this change is for.
+[AppleAgxGpu_Device.NT.HW]
+AddReg = AppleAgxGpu_Device_Security_AddReg
+
+[AppleAgxGpu_Device_Security_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
 
 ;-------------- Service installation
 [AppleAgxGpu_Device.NT.Services]

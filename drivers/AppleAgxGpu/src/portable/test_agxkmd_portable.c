@@ -392,6 +392,135 @@ static void test_t6020_measured_params(void)
           "identity decoder rejects null arguments");
 }
 
+/*
+ * GET_PARAMS publication.
+ *
+ * The 0.8.23.0 defect this pins down: the KMD measured a complete T6020
+ * identity at D0Entry stage 11, firmware boot then failed open at stage 12
+ * (calibration_rc = -2, Mu placeholders), and GET_PARAMS -- which gated on
+ * FirmwareBooted -- published the provisional record with zero clusters. Mesa
+ * agx_chip_from_params() returns AGX_CHIP_UNKNOWN for zero clusters, so
+ * Honeykrisp enumerated no physical device. Measurement, not firmware, decides.
+ */
+static void test_t6020_params_publish(void)
+{
+    struct agxkmd_t6020_id_registers registers = t6020_test_registers();
+    struct ntasi_kmd_uapi_params_global measured;
+    struct ntasi_kmd_uapi_params_global out;
+
+    check(agxkmd_t6020_params_measured(
+              &registers, 1398000u, false, &measured) == AGXKMD_T6020_ID_OK,
+          "publication fixture measures");
+
+    memset(&out, 0xa5, sizeof(out));
+    check(agxkmd_t6020_params_publish(true, &measured, &out) ==
+              AGXKMD_T6020_PARAMS_MEASURED,
+          "a complete measurement is published regardless of firmware state");
+    check(out.num_clusters_total == 2u && out.num_cores_per_cluster == 10u &&
+              out.max_frequency_khz == 1398000u &&
+              out.core_masks[0] == 0x3ffu && out.core_masks[1] == 0x1ffu &&
+              out.gpu_revision == 0x21u,
+          "the published record is the measured record verbatim");
+    /* The exact predicate Mesa applies: generation 14 with >1 cluster is
+     * AGX_CHIP_G14X, generation 14 with 0 clusters is AGX_CHIP_UNKNOWN. */
+    check(out.gpu_generation == 14u && out.num_clusters_total > 1u,
+          "the published record selects G14X in agx_chip_from_params()");
+
+    memset(&out, 0xa5, sizeof(out));
+    check(agxkmd_t6020_params_publish(false, &measured, &out) ==
+              AGXKMD_T6020_PARAMS_PROVISIONAL,
+          "nothing measured means nothing published");
+    check(out.num_clusters_total == 0u && out.max_frequency_khz == 0u,
+          "the unmeasured fallback stays the provisional identity");
+
+    check(agxkmd_t6020_params_publish(true, NULL, &out) ==
+              AGXKMD_T6020_PARAMS_PROVISIONAL,
+          "a null measurement is not believed");
+    check(agxkmd_t6020_params_publish(true, &measured, NULL) ==
+              AGXKMD_T6020_PARAMS_PROVISIONAL,
+          "publication rejects a null destination");
+
+    /* Every way a record can be half-measured must fall back, because a
+     * partial topology produces a wrong device model rather than no device. */
+    {
+        struct ntasi_kmd_uapi_params_global broken;
+
+        broken = measured;
+        broken.num_clusters_total = 0;
+        check(agxkmd_t6020_params_publish(true, &broken, &out) ==
+                  AGXKMD_T6020_PARAMS_PROVISIONAL,
+              "zero clusters is not a measurement");
+
+        broken = measured;
+        broken.num_clusters_total = 3;
+        check(agxkmd_t6020_params_publish(true, &broken, &out) ==
+                  AGXKMD_T6020_PARAMS_PROVISIONAL,
+              "more than two T6020 clusters is not a measurement");
+
+        broken = measured;
+        broken.num_cores_per_cluster = 0;
+        check(agxkmd_t6020_params_publish(true, &broken, &out) ==
+                  AGXKMD_T6020_PARAMS_PROVISIONAL,
+              "zero cores per cluster is not a measurement");
+
+        broken = measured;
+        broken.max_frequency_khz = 0;
+        check(agxkmd_t6020_params_publish(true, &broken, &out) ==
+                  AGXKMD_T6020_PARAMS_PROVISIONAL,
+              "an unread _DSD maximum frequency is not a measurement");
+
+        broken = measured;
+        broken.core_masks[1] = 0;
+        check(agxkmd_t6020_params_publish(true, &broken, &out) ==
+                  AGXKMD_T6020_PARAMS_PROVISIONAL,
+              "an empty in-range cluster mask is not a measurement");
+
+        broken = measured;
+        broken.core_masks[2] = 1;
+        check(agxkmd_t6020_params_publish(true, &broken, &out) ==
+                  AGXKMD_T6020_PARAMS_PROVISIONAL,
+              "a mask past num_clusters_total is not a measurement");
+
+        broken = measured;
+        broken.core_masks[0] = 0x7ffu; /* 11 bits, only 10 cores exist */
+        check(agxkmd_t6020_params_publish(true, &broken, &out) ==
+                  AGXKMD_T6020_PARAMS_PROVISIONAL,
+              "a mask wider than num_cores_per_cluster is not a measurement");
+
+        broken = measured;
+        broken.chip_id = 0x6021;
+        check(agxkmd_t6020_params_publish(true, &broken, &out) ==
+                  AGXKMD_T6020_PARAMS_PROVISIONAL,
+              "a record that is not this driver's pinned T6020 is refused");
+
+        broken = measured;
+        broken.vm_end = 0;
+        check(agxkmd_t6020_params_publish(true, &broken, &out) ==
+                  AGXKMD_T6020_PARAMS_PROVISIONAL,
+              "a record with no user VA window is refused");
+    }
+
+    /* A single-cluster G14 part is a legitimate measurement even though this
+     * board is not one; it must publish, and it selects G14G in Mesa. */
+    {
+        struct agxkmd_t6020_id_registers single = t6020_test_registers();
+        struct ntasi_kmd_uapi_params_global one_cluster;
+
+        single.id_counts_1 = 10u | (1u << 8) | (1u << 16);
+        single.core_masks_g14x[0] = 0x3ffu;
+        check(agxkmd_t6020_params_measured(
+                  &single, 1398000u, false, &one_cluster) ==
+                  AGXKMD_T6020_ID_OK,
+              "a one-cluster G14 measurement decodes");
+        check(agxkmd_t6020_params_publish(true, &one_cluster, &out) ==
+                  AGXKMD_T6020_PARAMS_MEASURED,
+              "a one-cluster measurement is published as measured");
+        check(out.num_clusters_total == 1u && out.core_masks[0] == 0x3ffu &&
+                  out.core_masks[1] == 0,
+              "a one-cluster measurement reports exactly one mask");
+    }
+}
+
 static void test_validate_vm_create(void)
 {
     struct ntasi_kmd_uapi_vm_create a = {
@@ -672,6 +801,7 @@ int main(void)
     test_validate_get_params();
     test_t6020_provisional_params();
     test_t6020_measured_params();
+    test_t6020_params_publish();
     test_validate_vm_create();
     test_validate_vm_bind();
     test_validate_gem_create();
