@@ -102,7 +102,9 @@ Provider=%ProviderString%
 ; AgxMaxFirmwareStep=12 stop before the step-13 DeviceControl wait.
 ; 0.8.12.0: capture that v5 boundary on every post-ASC firmware failure,
 ; including the cap-13 RTKit handshake regression seen before GFX INIT.
-DriverVer=08/05/2026,0.8.12.0
+; 0.8.13.0: append the v6 exact CPU-control, mailbox, and PMGR snapshot on
+; both sides of ASC CPU_CONTROL.RUN without changing the release sequence.
+DriverVer=08/05/2026,0.8.13.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
