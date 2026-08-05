@@ -106,7 +106,9 @@ Provider=%ProviderString%
 ; both sides of ASC CPU_CONTROL.RUN without changing the release sequence.
 ; 0.8.14.0: keep one ASC RUN write and restore m1n1's hardware-proven IOP
 ; INIT before HELLO, without the historical duplicate RUN write.
-DriverVer=08/05/2026,0.8.14.0
+; 0.8.15.0: reassert RUN at the real RTKit boot boundary after the early
+; auto-gated write, then send m1n1's IOP INIT wake message.
+DriverVer=08/05/2026,0.8.15.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
