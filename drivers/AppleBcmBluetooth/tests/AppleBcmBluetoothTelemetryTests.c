@@ -488,7 +488,7 @@ TestVersionSixOnlyAppends(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
     assert(APPLE_BCM_BT_TELEMETRY_VERSION == 14u);
     assert(APPLE_BCM_BT_TELEMETRY_V5_SIZE == 164u);
     assert(APPLE_BCM_BT_TELEMETRY_V6_SIZE == 208u);
@@ -524,7 +524,7 @@ TestVersionSixOnlyAppends(void)
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, DeclaredFlags) == 199);
 
     AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
-    assert(record.Size == 596);
+    assert(record.Size == 604);
     assert(record.TransportDdiUnknownCount == 0);
     assert(record.ChildD0EntryCount == 0);
     assert(record.ChildLifecycleMask == 0);
@@ -547,7 +547,7 @@ TestVersionSevenRecordsTheInboxVerdict(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
 
     /* The v6 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
@@ -620,7 +620,7 @@ TestVersionEightDescribesTheRefusedAccess(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
 
     /* The v7 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
@@ -705,7 +705,7 @@ TestVersionNineNamesTheUnansweredCommand(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
 
     /* The v8 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, BarRefusedReason) == 237);
@@ -785,7 +785,7 @@ TestVersionTenRecordsWhichStartRan(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
 
     /* The v9 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HciInboundQueueDepth) == 268);
@@ -878,7 +878,7 @@ TestVersionElevenNamesTheFailingCallback(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
 
     /* The v10 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, StartPathRtiStatus) == 284);
@@ -1455,7 +1455,7 @@ TestRuntimeBlockKeepsCommandCountsComparable(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, InterruptCount) ==
            APPLE_BCM_BT_TELEMETRY_V11_SIZE);
 
@@ -1665,7 +1665,7 @@ TestPollCostBlockProvesAnIdleTickIsFree(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PollTicks) ==
            APPLE_BCM_BT_TELEMETRY_V12_SIZE);
 
@@ -1708,16 +1708,16 @@ TestInboundSourceBlockSeparatesTheModalHistories(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
     assert(APPLE_BCM_BT_TELEMETRY_VERSION == 14u);
     /* Append-only: the whole v13 record must still decode at its old offsets. */
-    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, EventsFromSco) ==
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ScoInboundFrames) ==
            APPLE_BCM_BT_TELEMETRY_V13_SIZE);
     assert(APPLE_BCM_BT_TELEMETRY_V13_SIZE == 516u);
 
     AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
-    assert(record.EventsFromSco == 0);
-    assert(record.ScoRingRefusedCount == 0);
+    assert(record.ScoInboundFrames == 0);
+    assert(record.ScoInboundDropped == 0);
     assert(record.EventPayloadMappedCount == 0);
     assert(record.ExtendedInquiryResults == 0);
     assert(record.LeMetaEvents == 0);
@@ -1738,7 +1738,7 @@ TestInboundSourceBlockSeparatesTheModalHistories(void)
                                          2u + 1u);
     assert(record.ExtendedInquiryResults == 37u);
     assert(record.LeMetaEvents == 412u);
-    assert(record.EventsFromSco == 0u);
+    assert(record.ScoInboundFrames == 0u);
     assert(record.EventPayloadMappedCount == 0u);
     assert(record.EventLastCompletionRing == 3u); /* ring 2, biased */
     assert(record.EventLastCompletionFlags == 0u);
@@ -1762,8 +1762,8 @@ TestInboundSourceBlockSeparatesTheModalHistories(void)
      */
     AppleBcmBtTelemetrySetInboundSources(&record, 5u, 11u, 0u, 0u, 0u, 0u,
                                          4u + 1u);
-    assert(record.EventsFromSco == 5u);
-    assert(record.ScoRingRefusedCount == 11u);
+    assert(record.ScoInboundFrames == 5u);
+    assert(record.ScoInboundDropped == 11u);
     assert(record.EventLastCompletionRing == 5u); /* ring 4, biased */
 
     /*
@@ -1797,7 +1797,7 @@ TestHostCommandLatencyIsADistributionNotAMaximum(void)
     uint32_t buckets[APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS] = { 0 };
     size_t index;
 
-    assert(sizeof(record) == 596);
+    assert(sizeof(record) == 604);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostCommandLatencySamples) ==
            540);
 

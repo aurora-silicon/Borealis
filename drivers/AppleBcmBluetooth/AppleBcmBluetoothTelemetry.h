@@ -1225,8 +1225,8 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
      *       published its completion footer into BthPort's EVENT stream with
      *       no ring-id check, no payload-location check and no HCI event
      *       validation at all -- the only unvalidated injection path left in
-     *       this driver, and one the record could not even see. EventsFromSco
-     *       counts what ring 4 delivered; ScoRingRefusedCount counts what the
+     *       this driver, and one the record could not even see. ScoInboundFrames
+     *       counts what ring 4 delivered; ScoInboundDropped counts what the
      *       0.21.0.0 validation now refuses. Both zero for a whole session
      *       retires ring 4 as a suspect on evidence rather than on argument.
      *
@@ -1251,8 +1251,8 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
      *       the reference driver -- the same gap the ACL malformed-trace entry
      *       closed for ACL on 2026-08-03.
      */
-    uint32_t EventsFromSco;            /* ring 4 completions published as events */
-    uint32_t ScoRingRefusedCount;      /* ring 4 completions refused */
+    uint32_t ScoInboundFrames;            /* ring 4 completions published as events */
+    uint32_t ScoInboundDropped;      /* ring 4 completions refused */
     uint32_t EventPayloadMappedCount;  /* ring 2 events flagged PAYLOAD_MAPPED */
     uint32_t ExtendedInquiryResults;   /* HCI event 0x2f delivered */
     uint32_t LeMetaEvents;             /* HCI event 0x3e delivered */
@@ -1297,6 +1297,25 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
     uint32_t HostCommandLatencyBuckets[APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS];
     uint32_t HostCommandsUnmatched;     /* replies with no outstanding command */
     uint32_t HostCommandSlotExhausted;  /* burst deeper than the tracking table */
+    /*
+     * THE RESERVED-PHY-BIT ERRATUM, MEASURED RATHER THAN ASSUMED.
+     *
+     * hci_bcm4377.c:2521 declares .broken_le_ext_adv_report_phy for BCM4388 and
+     * :502-505 describes it: the chip stuffs private flags into the reserved
+     * bits of Primary_PHY/Secondary_PHY in LE Extended Advertising Reports.
+     * Linux discards them in its HCI core (hci_event.c:6524-6528) through a
+     * quirk; Windows has no quirk mechanism, so 0.21.0.0 does it in the
+     * transport.
+     *
+     * LeExtAdvReports counts every report walked, LeExtAdvPhyFixups those that
+     * actually carried reserved bits. The pair settles three things at once:
+     * whether LE extended scanning reached this driver at all (Reports > 0 --
+     * only the Add-a-device modal starts it), whether the erratum is real on
+     * this part (Fixups > 0), and whether it fires on every report or only
+     * some (Fixups vs Reports).
+     */
+    uint32_t LeExtAdvReports;
+    uint32_t LeExtAdvPhyFixups;
 } APPLE_BCM_BT_TELEMETRY_RECORD;
 #pragma pack(pop)
 
@@ -1523,7 +1542,7 @@ void AppleBcmBtTelemetrySetPollCost(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
  * avoid.
  */
 void AppleBcmBtTelemetrySetInboundSources(
-    APPLE_BCM_BT_TELEMETRY_RECORD *Record, uint32_t EventsFromSco,
+    APPLE_BCM_BT_TELEMETRY_RECORD *Record, uint32_t ScoInboundFrames,
     uint32_t ScoRefused, uint32_t PayloadMapped, uint32_t ExtendedInquiry,
     uint32_t LeMeta, uint8_t LastFlags, uint8_t LastRingBiased);
 /*
@@ -1535,6 +1554,9 @@ void AppleBcmBtTelemetrySetHostCommandLatency(
     APPLE_BCM_BT_TELEMETRY_RECORD *Record, uint32_t Samples, uint32_t MaxUs,
     uint64_t SumUs, const uint32_t *Buckets, uint32_t Unmatched,
     uint32_t SlotExhausted);
+/* The v14 LE extended-advertising erratum counters. */
+void AppleBcmBtTelemetrySetLeExtAdv(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                    uint32_t Reports, uint32_t PhyFixups);
 /* Names for offline decoding; never returns NULL. */
 const char *AppleBcmBtTelemetryDrainSourceName(uint8_t Source);
 /*

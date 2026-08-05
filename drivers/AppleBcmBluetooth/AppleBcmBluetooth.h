@@ -504,7 +504,7 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
      * was the one surface that did not work. A clean record that cannot rule
      * anything out is the gap, not the health.
      *
-     * EventsFromScoRing / ScoRingRefusedCount: ring 4 was the last place in
+     * ScoInboundFrames / ScoInboundDropped: ring 4 was the last place in
      * this driver that published bytes to BthPort without validating them.
      * EventPayloadMappedCount: the event branch never looked at the flags byte
      * the ACL branch was taught to honour in 0.20.0.0.
@@ -514,8 +514,8 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
      * EventLastCompletionFlags / EventLastCompletionRingBiased: the shape of
      * the last event published, read off the record rather than reconstructed.
      */
-    volatile LONG EventsFromScoRing;
-    volatile LONG ScoRingRefusedCount;
+    volatile LONG ScoInboundFrames;
+    volatile LONG ScoInboundDropped;
     volatile LONG EventPayloadMappedCount;
     volatile LONG ExtendedInquiryResults;
     volatile LONG LeMetaEvents;
@@ -549,6 +549,18 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     volatile LONG HostCommandLatencyBuckets[APPLE_BCM_BT_LATENCY_BUCKETS];
     volatile LONG HostCommandsUnmatched;
     volatile LONG HostCommandSlotExhausted;
+
+    /*
+     * THE BCM4388's RESERVED-PHY-BIT ERRATUM, COUNTED SO IT STOPS BEING A
+     * HYPOTHESIS. LeExtAdvReports is every LE Extended Advertising Report this
+     * driver walked; LeExtAdvPhyFixups is how many of them actually carried
+     * reserved bits in Primary/Secondary_PHY. Reports > 0 with Fixups == 0
+     * would mean the erratum upstream declares for this exact part
+     * (hci_bcm4377.c:2521) does not fire here; Fixups tracking Reports means it
+     * fires on every report, which is what the upstream quirk implies.
+     */
+    volatile LONG LeExtAdvReports;
+    volatile LONG LeExtAdvPhyFixups;
 
     /*
      * The rolling event trace, written under InterruptLock in the drain and

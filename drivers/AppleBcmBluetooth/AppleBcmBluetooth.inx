@@ -844,7 +844,7 @@ Provider = %ProviderName%
 ;    expected transfer ring, flag clear, fits the footer, well-formed event --
 ;    fail closed on any of them.
 ;
-; 3. TELEMETRY v14 (596 bytes) NAMES WHAT THE STACK WAS ACTUALLY FED. The v13
+; 3. TELEMETRY v14 (604 bytes) NAMES WHAT THE STACK WAS ACTUALLY FED. The v13
 ;    record could say the transport was healthy and could not rule ANYTHING
 ;    out, because no field said where an event came from or what it was.
 ;    Appended: EventsFromSco and ScoRingRefusedCount (is ring 4 live at all,
@@ -914,6 +914,164 @@ Provider = %ProviderName%
 ;    interval exactly on the 5/6 boundary, so weight confined to buckets 0-5
 ;    EXONERATES latency outright, and weight in 6-7 is the only shape that
 ;    supports it. No A/B and no second boot are required to decide.
+;
+; 5. THE REFERENCE AUDIT, AND THE TWO DEFECTS IT FOUND -- ONE OF THEM ADDED BY
+;    THIS VERSION'S OWN FIRST DRAFT.
+;
+;    Audited against drivers/bluetooth/hci_bcm4377.c (2562 lines). The
+;    transport port is faithful: ring ids, doorbell indices (0/1/2/3/4/6,
+;    hci_bcm4377.c:138-145), completion ring ids (:130-136), entry counts
+;    (128, 2x128 for the shared HCI/ACL rings, 32 for the control ack ring,
+;    :1697-1721), the doorbell word layout (VALUE 31:16, IDX 15:8, RING bit 5,
+;    :70-72 vs AppleBcmBtEncodeDoorbell), the 0xf head seed plus doorbell for
+;    virtual and buffers-only rings on creation (:1088-1094), the D2H buffer
+;    seeding (:1070-1086) and the unconditional credit return (:693-699) all
+;    match. So do the msgid generation/index checks (:630-648).
+;
+;    (a) THE SCO COMPLETION RING WAS PUBLISHING AUDIO AS HCI EVENTS.
+;    bcm4377_handle_completion dispatches each D2H ring with an explicit
+;    packet type (hci_bcm4377.c:783-798): HCI_D2H -> HCI_EVENT_PKT,
+;    SCO_D2H -> HCI_SCODATA_PKT, ACL_D2H -> HCI_ACLDATA_PKT. Item 1 above
+;    described ring 4 as an unvalidated event path and added validation to it.
+;    That was the wrong repair for the right smell: ring 4 does not carry
+;    events AT ALL, so no validation makes it correct. BTHX has no SCO packet
+;    type (BTHX_HCI_PACKET_TYPE is Command/ACL/Event only), so an inbound SCO
+;    frame has no destination on Windows. Ring 4 is now DROPPED and counted --
+;    ScoInboundFrames / ScoInboundDropped -- and if it ever carries anything,
+;    the SCO rings should stop being created rather than be routed somewhere.
+;
+;    (b) THE PAYLOAD-MAPPED REFUSAL THIS VERSION ADDED WAS ITSELF A DEFECT,
+;    AND IT WOULD HAVE DROPPED FRAMES THE REFERENCE DELIVERS.
+;    Item 2 above refused a ring-2 event whose PAYLOAD_MAPPED bit was set.
+;    bcm4377_handle_event consults that bit ONLY for d2h_buffers_only rings
+;    (hci_bcm4377.c:670-671), and d2h_buffers_only is set on acl_d2h alone
+;    (:1777) -- hci_d2h (:1735-1739) and sco_d2h (:1748-1753) never set it. On
+;    the event ring the reference therefore ignores the flag and reads the
+;    footer, which is where the payload is. Refusing instead would have
+;    dropped a valid event, and a dropped Command Complete is a BthMini
+;    command timeout and a dead radio: a regression strictly worse than the
+;    latent defect it was written to prevent. The flag is now COUNTED
+;    (EventPayloadMappedCount) and the footer delivered regardless. The
+;    hardening in item 1 that survives audit -- the exact HCI event
+;    embedded-length check -- is a DELIBERATE divergence: the reference
+;    validates nothing (:685-692), and 0.18.0.0 added the check on measured
+;    evidence that BthPort is less forgiving than Linux's HCI core.
+;
+;    (c) THE SYNC FLAG WAS NEVER PUT ON THE WIRE. bcm4377_create_transfer_ring
+;    composes two flags (:1043-1046): VIRTUAL and SYNC. This driver's ring
+;    table has carried a Sync column since physical bring-up, correctly set on
+;    sco_h2d and sco_d2h and nothing else -- and AppleBcmBtBuildCreateTransfer
+;    took only the Virtual bit, so the topology this driver described to
+;    itself and the topology it sent to firmware disagreed on two rings, in
+;    two different files, with nothing comparing them. Both flags are now
+;    composed and a host test pins the composition and the table together.
+;    NOT MEASURED: whether firmware behaves differently for a SYNC ring. Ring
+;    creation succeeds either way today; this is aligned because matching the
+;    upstream driver for this part is the safer position, not because a
+;    failure was observed.
+;
+;    DELIBERATE DIVERGENCES CONFIRMED AND LEFT ALONE: the completion-ring
+;    footer is 260 here against the reference's ALIGN(262,4) = 264 (:1707 with
+;    :1531) -- ours is what firmware is told, it exceeds the 257-byte maximum
+;    HCI event, and inbound ACL that does not fit is delivered through the
+;    mapped pool by the same rule either way; H2D message ids are the ring
+;    head rather than a recycled bitmap (:910), which is equivalent here
+;    because this driver does not wait on H2D acks and the device-advanced
+;    tail supplies the same back-pressure.
+;
+;    (d) THE BCM4388 ABUSES RESERVED PHY BITS AND LINUX HAS A CORE QUIRK FOR
+;    IT. THIS IS THE ONE AUDIT FINDING THAT LANDS ON THE FAILING SURFACE.
+;    hci_bcm4377.c:2521 sets .broken_le_ext_adv_report_phy for BCM4388 (:2507
+;    for BCM4387) and :502-505 states it plainly: the chip "stuffs flags inside
+;    reserved bits of Primary/Secondary_PHY inside LE Extended Advertising
+;    Report events which have to be ignored". :2397-2398 raises
+;    HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY, documented at
+;    include/net/bluetooth/hci.h:352-360 as required "for some Apple/Broadcom
+;    controllers which abuse these reserved bits", and
+;    net/bluetooth/hci_event.c:6524-6528 performs the discard --
+;    primary_phy &= 0x1f, secondary_phy &= 0x1f.
+;
+;    Linux can fix this in its HCI core because it HAS a quirk mechanism.
+;    Windows does not: BthPort cannot be told a controller is out of spec, so
+;    the transport is the only layer that ever sees the raw event. This driver
+;    now performs the same discard, on its own copy of the frame after it has
+;    been lifted out of the DART arena, and counts both LeExtAdvReports (walked)
+;    and LeExtAdvPhyFixups (actually carrying reserved bits).
+;
+;    WHY IT MATTERS HERE, AND WHAT IS STILL HYPOTHESIS. An LE Extended
+;    Advertising Report is produced by LE extended scanning and by nothing
+;    else, and on Windows the surface that starts LE extended scanning is the
+;    Settings "Add a device" modal -- the one surface that fails on this
+;    machine while pairing a controller and a phone works. So this is the
+;    cheapest untested candidate for the standing bug, and it is the first one
+;    that explains why ONLY that modal is affected. MEASURED: the erratum is
+;    declared upstream for this exact part. NOT MEASURED: what BthPort does
+;    when it sees a reserved bit set -- it may ignore them, as a conforming
+;    consumer must. Clearing them cannot break a conforming consumer, which is
+;    why this is safe to land ahead of the answer, and the two counters make
+;    the next capture decide it.
+;
+;    (e) THE COMPLETION-RING READ BARRIER WAS ON THE WRONG SIDE OF THE HEAD
+;    LOAD. bcm4377_poll_completion_ring re-reads the head and issues dma_rmb()
+;    INSIDE the loop, before touching the entry (hci_bcm4377.c:826-830), with
+;    the comment that the CPU must not speculate through the comparison. This
+;    driver's only barrier sat ABOVE the head load, which orders nothing that
+;    matters: the entry-header load has no data dependency on the head, so on
+;    ARM64 it may be satisfied first and return the slot's PRE-WRITE contents
+;    for a completion the controller has only just published. The consequence
+;    is a dropped frame rather than corruption -- the stale header fails
+;    validation, is counted malformed, and the credit is still returned --
+;    which is exactly the shape that looks like a controller fault and is not
+;    one. The barrier is now inside the loop.
+;
+;    (f) TEARDOWN LEFT A LIVE BUS MASTER ON RETRACTED DART MAPPINGS. bcm4377's
+;    hci_close destroys every transfer and completion ring by control message
+;    (hci_bcm4377.c:1014-1032, :1104-1122, :1377-1396). This driver had NO
+;    teardown path: AppleBcmBtCleanupPhysicalFailure went straight from "stop
+;    using the device" to releasing the DART arena, so a disable, a driver
+;    upgrade or any failed restart left a controller holding twelve rings and
+;    an RTI in state 2, mastering into IOVAs the provider was about to retract.
+;    That is verbatim the hazard 0.14.0.0 and 0.15.0.0 refuse to create on the
+;    START path while this created it on the STOP path. The host window is now
+;    revoked and RTI dropped BEFORE the arena is released, through the ordinary
+;    gated BAR writes so a teardown with no established aperture refuses them
+;    rather than issuing into nothing. Ring DESTROY messages are deliberately
+;    NOT sent: they need a reply from a controller being abandoned, and a
+;    teardown that can block is worse than one that leaves rings allocated in a
+;    device about to be reset. Revoking the window makes them harmless either
+;    way.
+;
+;    DELIBERATE DIVERGENCES CONFIRMED AND LEFT ALONE, beyond those above: PTB
+;    failure is non-fatal here and fatal upstream (documented at length in
+;    AppleBcmBluetooth.c's send path); calibration and PTB are pushed BEFORE
+;    HCI_Reset rather than after, which is the safer of the two orders because
+;    a later Reset cannot discard them; firmware and blobs come from a
+;    SHA-256-pinned manifest rather than request_firmware and the device tree;
+;    the ack rings are drained without releasing a msgid bitmap because H2D
+;    flow control here comes from the device-written transfer tail, the same
+;    source upstream uses; only BCM4388 is modelled, so the 4377/4378/4387
+;    quirks (disable_aspm, clear_pciecfg_subsystem_ctrl_bit19) are absent by
+;    design.
+;
+;    OPEN QUESTIONS, RECORDED AND NOT IMPLEMENTED. (1) The reference sets
+;    intmod_delay = 1000 on the two busiest completion rings (:1700, :1712) and
+;    this driver sends 0 on all five; upstream itself calls it an unknown
+;    delay, MSI has never delivered here, and 0 is the LESS moderated setting,
+;    so it cannot be starving this driver of completions. (2) Whether firmware
+;    treats a SCO transfer ring created without BIT(8) differently is not
+;    determinable from source; (c) above is aligned because matching upstream
+;    is the safer position, not because a failure was seen. (3) The chunk
+;    timeout is 1000 ms against upstream's HCI_INIT_TIMEOUT of 10000 ms, with a
+;    measured worst chunk of 329 ms -- a 3x margin against upstream's 30x. Not
+;    changed, because the only evidence is a single session's maximum. (4) The
+;    BD_ADDR placeholder is detected and logged but still handed to BthPort;
+;    upstream marks the hdev unconfigured and lets the platform program the
+;    address via vendor opcode 0xfc01, and no platform address source exists in
+;    this tree. Two J414s on one network would collide. (5) The event footer is
+;    260 here against upstream's ALIGN(262,4) = 264; ours is self-consistent
+;    between host stride and the wire FooterWords, and no standard HCI event
+;    exceeds 257, but a vendor event above 260 would be refused here and
+;    accepted upstream.
 ;
 ; STILL UNPROVEN. The root cause of the modal failure. What 0.21.0.0 provides
 ; is two closed defects and a record that answers, in one capture, whether the

@@ -460,6 +460,74 @@ TestAllOnesIsTreatedAsAbsentNotAsData(void)
     assert(AppleBcmBtCommandEnablesMemoryDecode(0xffffffffu));
 }
 
+/*
+ * THE CREATE-RING MESSAGE MUST CARRY EVERY FLAG THE RING TABLE DECLARES.
+ *
+ * bcm4377_create_transfer_ring composes exactly two flags
+ * (hci_bcm4377.c:1043-1046): VIRTUAL for hci_d2h and sco_d2h, SYNC for
+ * sco_h2d and sco_d2h. This driver's ring table has carried a Sync column
+ * since physical bring-up, but until 0.21.0.0 the message builder took only
+ * the Virtual bit -- so the topology this driver described to itself and the
+ * topology it put on the wire disagreed on the two SCO rings, and nothing in
+ * the tree compared them. This test is that comparison.
+ */
+static void
+TestCreateTransferCarriesVirtualAndSync(void)
+{
+    APPLE_BCM_BT_CREATE_TRANSFER message;
+    size_t index;
+    static const uint8_t syncRings[] = { AppleBcmBtScoH2D, AppleBcmBtScoD2H };
+    static const uint8_t virtualRings[] = { AppleBcmBtHciD2H,
+                                            AppleBcmBtScoD2H };
+
+    assert(APPLE_BCM_BT_TRANSFER_VIRTUAL == (1u << 7));
+    assert(APPLE_BCM_BT_TRANSFER_SYNC == (1u << 8));
+
+    /* Neither flag. */
+    AppleBcmBtBuildCreateTransfer(&message, 1, 0x1000, 128, 1, 1, 260, 0, 0);
+    assert(message.Flags == 0);
+
+    /* Each flag alone, and both together -- they must not collide. */
+    AppleBcmBtBuildCreateTransfer(&message, 2, 0, 128, 2, 2, 0, 1, 0);
+    assert(message.Flags == APPLE_BCM_BT_TRANSFER_VIRTUAL);
+    AppleBcmBtBuildCreateTransfer(&message, 3, 0x2000, 128, 3, 6, 260, 0, 1);
+    assert(message.Flags == APPLE_BCM_BT_TRANSFER_SYNC);
+    AppleBcmBtBuildCreateTransfer(&message, 4, 0, 128, 4, 6, 0, 1, 1);
+    assert(message.Flags ==
+           (APPLE_BCM_BT_TRANSFER_VIRTUAL | APPLE_BCM_BT_TRANSFER_SYNC));
+
+    /*
+     * And the table itself must still name the same rings the reference does.
+     * A future edit that clears Sync on a SCO ring should fail here rather
+     * than silently changing what firmware is told.
+     */
+    for (index = 0; index < sizeof(syncRings) / sizeof(syncRings[0]); index++) {
+        const APPLE_BCM_BT_TRANSFER_RING_CONFIG *config =
+            AppleBcmBtGetTransferRingConfig(syncRings[index]);
+        assert(config != NULL);
+        assert(config->Sync == 1);
+    }
+    for (index = 0; index < sizeof(virtualRings) / sizeof(virtualRings[0]);
+         index++) {
+        const APPLE_BCM_BT_TRANSFER_RING_CONFIG *config =
+            AppleBcmBtGetTransferRingConfig(virtualRings[index]);
+        assert(config != NULL);
+        assert(config->Virtual == 1);
+    }
+    /* ..and no OTHER ring carries either flag. */
+    assert(AppleBcmBtGetTransferRingConfig(AppleBcmBtHciH2D)->Sync == 0);
+    assert(AppleBcmBtGetTransferRingConfig(AppleBcmBtHciH2D)->Virtual == 0);
+    assert(AppleBcmBtGetTransferRingConfig(AppleBcmBtAclD2H)->Sync == 0);
+    assert(AppleBcmBtGetTransferRingConfig(AppleBcmBtAclD2H)->Virtual == 0);
+    /* acl_d2h is the ONE d2h_buffers_only ring (hci_bcm4377.c:1777). */
+    assert(AppleBcmBtGetTransferRingConfig(AppleBcmBtAclD2H)->D2hBuffersOnly
+           == 1);
+    assert(AppleBcmBtGetTransferRingConfig(AppleBcmBtHciD2H)->D2hBuffersOnly
+           == 0);
+    assert(AppleBcmBtGetTransferRingConfig(AppleBcmBtScoD2H)->D2hBuffersOnly
+           == 0);
+}
+
 int
 main(void)
 {
@@ -482,6 +550,7 @@ main(void)
     TestRestoreOrderRefusesAShortBuffer();
     TestRestoreNeverReplaysInitiateFlr();
     TestAllOnesIsTreatedAsAbsentNotAsData();
+    TestCreateTransferCarriesVirtualAndSync();
     printf("AppleBcmBluetoothPhysicalTests: all tests passed\n");
     return 0;
 }

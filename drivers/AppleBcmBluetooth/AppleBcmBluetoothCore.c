@@ -165,7 +165,8 @@ AppleBcmBtBuildCreateTransfer(APPLE_BCM_BT_CREATE_TRANSFER *Message,
                               uint16_t RingId, uint64_t RingAddress,
                               uint16_t EntryCount,
                               uint16_t CompletionRingId, uint16_t Doorbell,
-                              uint16_t FooterBytes, int VirtualRing)
+                              uint16_t FooterBytes, int VirtualRing,
+                              int SyncRing)
 {
     memset(Message, 0, sizeof(*Message));
     Message->MessageType = APPLE_BCM_BT_CONTROL_CREATE_TRANSFER;
@@ -176,7 +177,16 @@ AppleBcmBtBuildCreateTransfer(APPLE_BCM_BT_CREATE_TRANSFER *Message,
     Message->EntryCount = EntryCount;
     Message->CompletionRingId = CompletionRingId;
     Message->Doorbell = Doorbell;
-    Message->Flags = VirtualRing ? APPLE_BCM_BT_TRANSFER_VIRTUAL : 0;
+    /*
+     * BOTH flags, exactly as bcm4377_create_transfer_ring composes them
+     * (hci_bcm4377.c:1043-1046). SYNC was dropped here until 0.21.0.0: the
+     * ring table said the two SCO rings were sync rings and the create-ring
+     * message never said so, which is a divergence this driver could not see
+     * because both halves lived in different files.
+     */
+    Message->Flags =
+        (uint16_t)((VirtualRing ? APPLE_BCM_BT_TRANSFER_VIRTUAL : 0u) |
+                   (SyncRing ? APPLE_BCM_BT_TRANSFER_SYNC : 0u));
 }
 
 int
@@ -655,6 +665,99 @@ AppleBcmBtValidateHciEventFrame(const uint8_t *Data, size_t Length)
                : 0;
 }
 
+/*
+ * THE BCM4388 STUFFS PRIVATE FLAGS INTO RESERVED PHY BITS OF EVERY LE EXTENDED
+ * ADVERTISING REPORT, AND LINUX HAS A CORE QUIRK FOR IT.
+ *
+ * hci_bcm4377.c:2521 sets `.broken_le_ext_adv_report_phy = true` for BCM4388
+ * (and :2507 for BCM4387). :502-505 states what it means: "this chip stuffs
+ * flags inside reserved bits of Primary/Secondary_PHY inside LE Extended
+ * Advertising Report events which have to be ignored". :2397-2398 turns it
+ * into HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY, whose own documentation
+ * (include/net/bluetooth/hci.h:352-360) says the reserved bits "are discarded
+ * ... required for some Apple/Broadcom controllers which abuse these reserved
+ * bits for unrelated flags", and net/bluetooth/hci_event.c:6524-6528 performs
+ * the discard:
+ *
+ *     info->primary_phy   &= 0x1f;
+ *     info->secondary_phy &= 0x1f;
+ *
+ * WHY THIS DRIVER HAS TO DO IT AND LINUX'S TRANSPORT DOES NOT. On Linux the
+ * fix lives in the HCI core because the core has a quirk mechanism. Windows
+ * has none: BthPort cannot be told a controller is out of spec, so the
+ * transport is the ONLY layer that sees the raw event and can normalise it.
+ *
+ * WHY IT IS SAFE. Bits 5-7 of Primary_PHY and Secondary_PHY are RESERVED by
+ * the Bluetooth core specification. A conforming consumer must ignore them, so
+ * clearing them cannot change the meaning of a report for anything that is
+ * reading it correctly -- it can only stop a consumer that is NOT ignoring
+ * them from seeing values the spec does not define.
+ *
+ * WHY IT IS INTERESTING HERE. An LE Extended Advertising Report is produced by
+ * LE extended scanning and by nothing else, and on Windows the surface that
+ * starts LE extended scanning is the Settings "Add a device" modal -- the one
+ * surface that fails on this machine while ordinary pairing works. This is
+ * therefore a HYPOTHESIS about that failure, not a demonstration of it: the
+ * erratum is proven from the reference for this exact part, but nothing here
+ * establishes what BthPort does when it sees a reserved bit set. The caller
+ * counts reports seen and reports actually carrying reserved bits, so the next
+ * capture answers both questions from the record.
+ *
+ * Returns the number of reports whose PHY bytes were modified. Operates in
+ * place on a caller-owned COPY of the frame; it must never be pointed at the
+ * DART arena.
+ */
+uint32_t
+AppleBcmBtFixupLeExtAdvReportPhy(uint8_t *Data, size_t Length,
+                                 uint32_t *ReportsSeen)
+{
+    size_t offset;
+    uint8_t remaining;
+    uint32_t fixed = 0;
+
+    if (ReportsSeen != NULL)
+        *ReportsSeen = 0;
+    /* LE Meta (0x3e) / subevent LE Extended Advertising Report (0x0d), with a
+     * self-consistent parameter length and a report count. */
+    if (Data == NULL || Length < 4u)
+        return 0;
+    if (Data[0] != APPLE_BCM_BT_HCI_EVENT_LE_META ||
+        Data[2] != APPLE_BCM_BT_HCI_LE_EXT_ADV_REPORT)
+        return 0;
+    if ((size_t)Data[1] != Length - APPLE_BCM_BT_HCI_EVENT_HEADER_SIZE)
+        return 0;
+
+    remaining = Data[3];
+    offset = 4u;
+    while (remaining != 0) {
+        uint8_t dataLength;
+
+        /* The fixed part of one report is 24 bytes; struct
+         * hci_ev_le_ext_adv_info, include/net/bluetooth/hci.h:3001-3015. A
+         * report that does not fit ends the walk rather than reading past the
+         * frame -- a truncated burst is still worth the reports that DID fit. */
+        if (offset + APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED > Length)
+            break;
+        dataLength = Data[offset + 23u];
+        if (offset + APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED + (size_t)dataLength >
+            Length)
+            break;
+
+        if (ReportsSeen != NULL)
+            (*ReportsSeen)++;
+        if (((Data[offset + 9u] | Data[offset + 10u]) &
+             (uint8_t)~APPLE_BCM_BT_LE_PHY_MASK) != 0) {
+            Data[offset + 9u] &= APPLE_BCM_BT_LE_PHY_MASK;
+            Data[offset + 10u] &= APPLE_BCM_BT_LE_PHY_MASK;
+            fixed++;
+        }
+
+        offset += APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED + (size_t)dataLength;
+        remaining--;
+    }
+    return fixed;
+}
+
 uint8_t
 AppleBcmBtLatencyBucket(uint32_t Microseconds)
 {
@@ -671,44 +774,55 @@ AppleBcmBtLatencyBucket(uint32_t Microseconds)
 }
 
 /*
- * THE ONE RULE FOR PUBLISHING AN INBOUND COMPLETION TO BthPort AS AN HCI EVENT.
+ * THE RULE FOR PUBLISHING AN INBOUND COMPLETION TO BthPort AS AN HCI EVENT.
  *
- * It exists as a single function because until 0.21.0.0 there were TWO rules.
- * Completion ring 2 required the completion to name the HCI D2H transfer ring
- * and to carry a frame whose embedded parameter-length byte agreed with its
- * length; completion ring 4 (SCO) required only that the reported length fit
- * the footer, and published whatever bytes were there. Neither looked at the
- * payload-location flag that the ACL branch had been taught to honour in
- * 0.20.0.0. A rule that is written down twice is a rule that will diverge, and
- * this one did -- so it is written once, and both call sites use it.
+ * THE PAYLOAD-LOCATION FLAG IS DELIBERATELY NOT CONSULTED HERE, AND THAT IS A
+ * CORRECTION TO THIS FUNCTION'S FIRST VERSION.
  *
- * The four predicates, in the order a completion fails them:
+ * bcm4377_handle_event (hci_bcm4377.c:670-683) re-points the payload at the
+ * mapped pool ONLY when `ring->d2h_buffers_only && (flags & PAYLOAD_MAPPED)`.
+ * d2h_buffers_only is set on exactly one ring, acl_d2h (hci_bcm4377.c:1777);
+ * hci_d2h (:1735-1739) and sco_d2h (:1748-1753) do not set it. So on the event
+ * ring the reference IGNORES the flag entirely and always takes the payload
+ * from the completion footer.
  *
- *   1. The completion must name the transfer ring this completion ring is
- *      supposed to report for. Ring 2 carries BOTH the HCI event ring and the
- *      ACL D2H ring, so "which ring reported" is a real question there and the
- *      caller must not assume it.
- *   2. PAYLOAD_MAPPED must be CLEAR. Neither AppleBcmBtHciD2H nor
- *      AppleBcmBtScoD2H is configured with a MappedPayloadSize, i.e. this
- *      driver lends the controller no buffers for either -- so a completion
- *      claiming a mapped payload names a source that does not exist, and the
- *      footer is NOT a substitute for it. Reading the footer anyway is exactly
- *      the defect 0.20.0.0 measured on inbound ACL, in the opposite direction.
- *   3. The payload must fit the footer it is claimed to be in.
- *   4. It must be a well-formed HCI event.
+ * 0.21.0.0's first draft REFUSED a ring-2 event whose PAYLOAD_MAPPED bit was
+ * set. That was wrong in the dangerous direction: if the controller ever sets
+ * that bit on the event ring -- spuriously, or carrying a meaning we do not
+ * know -- the reference still delivers the frame correctly from the footer,
+ * while we would have DROPPED it, and a dropped Command Complete is a BthMini
+ * command timeout and a dead radio. Refusing is not the conservative choice
+ * when the payload is demonstrably in the footer either way.
  *
- * Fail-closed: a completion that fails any of these delivers NOTHING. The
- * caller counts and traces the refusal; the credit is returned regardless.
+ * The flag is now an OBSERVATION rather than a verdict: the drain counts it
+ * into EventPayloadMappedCount and delivers the footer regardless, exactly as
+ * the reference does. If that counter is ever nonzero then the event ring does
+ * map payloads on this part and the drain needs a pool -- but that will have
+ * been MEASURED rather than guessed at, and no frame is lost proving it.
+ *
+ * The three predicates that remain, in the order a completion fails them:
+ *
+ *   1. The completion must name the transfer ring the caller expects.
+ *      Completion ring 2 carries BOTH hci_d2h and acl_d2h
+ *      (hci_bcm4377.c:1710-1712), so "which ring reported" is a real question
+ *      there and the caller must not assume it. The reference makes the same
+ *      check as a ring-membership mask at hci_bcm4377.c:757.
+ *   2. The payload must fit the footer it is claimed to be in.
+ *   3. It must be a well-formed HCI event -- its embedded parameter-length
+ *      byte must equal its length.
+ *
+ * PREDICATE 3 IS A DELIBERATE DIVERGENCE, NOT AN OVERSIGHT ON EITHER SIDE. The
+ * reference validates nothing: hci_bcm4377.c:685-692 allocates an skb and
+ * hands the bytes straight to hci_recv_frame. Windows' BthPort is markedly
+ * less forgiving than Linux's HCI core, and 0.18.0.0 added exact
+ * embedded-length checks on the strength of a measured failure. It stays.
  */
 int
 AppleBcmBtEventCompletionIsPublishable(uint8_t ExpectedTransferRing,
-                                       uint8_t TransferRingId, uint8_t Flags,
-                                       size_t Length, size_t FooterSize,
-                                       const uint8_t *Data)
+                                       uint8_t TransferRingId, size_t Length,
+                                       size_t FooterSize, const uint8_t *Data)
 {
     if (TransferRingId != ExpectedTransferRing)
-        return 0;
-    if ((Flags & APPLE_BCM_BT_XFER_PAYLOAD_MAPPED) != 0)
         return 0;
     if (Length > FooterSize)
         return 0;

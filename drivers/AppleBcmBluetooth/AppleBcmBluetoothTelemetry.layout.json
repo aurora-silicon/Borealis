@@ -5,7 +5,7 @@
   "header": "drivers/AppleBcmBluetooth/AppleBcmBluetoothTelemetry.h",
   "struct": "APPLE_BCM_BT_TELEMETRY_RECORD",
   "byte_order": "little",
-  "size": 596,
+  "size": 604,
   "version": 14,
   "purpose": "The BCM4388 Bluetooth transport's record, written by the driver and read offline from the SSD because the machine this matters on has no usable debugger. Bytes 0-291 describe the START and never change after it. Bytes 292-503 are the v12 RUNTIME block and are re-persisted on a throttled cadence while Bluetooth is in use -- added because on 2026-08-02 the blob was read before and after a pairing attempt and was byte-identical, so a session that stalled for seconds and then succeeded left no evidence at all. Read Stage, then FailPhase, then StartPath; then, for anything about a live session, RuntimePersistCount (must be > 1), InterruptCount, AclFromMappedPoolCount and the EventTrace ring. v14 appends bytes 516-539, the INBOUND-SOURCE block: added on 2026-08-05 because a record could read HciCommandsWritten == HciCommandsCompleted == 143 with zero timeouts, zero drops, zero malformed completions and zero truncations -- a transport with nothing wrong with it -- while the Settings \"Add a device\" modal was the one surface that did not work. Read ExtendedInquiryResults and LeMetaEvents first: those two event codes exist only while that modal is scanning, so both reading 0 after it was opened moves the fault upstream of this driver, and either one rising says the inbound path carried exactly the traffic the modal depends on. v14 also appends bytes 540-595, the HOST-COMMAND LATENCY block, because MaxCommandLatencyUs (336) times only this driver's own bring-up commands and nothing had ever timed the Bluetooth stack's.",
   "registry": {
@@ -1014,25 +1014,25 @@
       "doc": "explicit; the record is pack(1)"
     },
     {
-      "name": "EventsFromSco",
+      "name": "ScoInboundFrames",
       "offset": 516,
       "size": 4,
       "type": "u32",
-      "doc": "Completions on ring 4 (SCO) published to BthPort as HCI events. Before 0.21.0.0 ring 4 published its completion footer with NO transfer-ring check, NO payload-location check and NO HCI event validation at all -- the last unvalidated injection path into the Windows Bluetooth stack. It is now held to ring 2's rule. Nonzero means the SCO ring really does carry traffic on this part, which no measurement had ever established; 0 with ScoRingRefusedCount also 0 retires ring 4 as a suspect on evidence."
+      "doc": "Inbound completions seen on completion ring 4 (SCO). bcm4377_handle_completion dispatches SCO_D2H as HCI_SCODATA_PKT (hci_bcm4377.c:790-793) -- these frames are SCO AUDIO, not HCI events. Until 0.21.0.0 this driver enqueued ring 4's completion footer into the event queue as HciPacketEvent, with no ring-id check and no validation: SCO audio handed to BthPort labelled as HCI events. BTHX cannot carry SCO at all (BTHX_HCI_PACKET_TYPE is Command/ACL/Event only), so these frames are now DROPPED. Nonzero here means the SCO rings -- created because this driver declares ScoSupportHCIBypass to pass bthmini's capability gate (0.11.0.0) -- are drawing real traffic Windows cannot consume, and should stop being created. Whether that ever happens on this part has never been measured."
     },
     {
-      "name": "ScoRingRefusedCount",
+      "name": "ScoInboundDropped",
       "offset": 520,
       "size": 4,
       "type": "u32",
-      "doc": "Completions on ring 4 the 0.21.0.0 publish rule REFUSED. Kept apart from EventsFromSco so that \"ring 4 spoke and we declined it\" and \"ring 4 never spoke\" cannot be confused -- the distinction the pre-0.21.0.0 driver could not make, because it declined nothing."
+      "doc": "Ring-4 frames dropped because BTHX has no SCO packet type. Structurally equal to ScoInboundFrames since 0.21.0.0; kept as a separate field so that a future build which learns to route SCO somewhere can show the two diverging rather than silently changing the meaning of one counter."
     },
     {
       "name": "EventPayloadMappedCount",
       "offset": 524,
       "size": 4,
       "type": "u32",
-      "doc": "Ring-2 HCI event completions that arrived with BCM4377_XFER_RING_FLAG_PAYLOAD_MAPPED set. AppleBcmBtHciD2H is configured with MappedPayloadSize 0, i.e. this driver lends the controller no event buffers, so this SHOULD be 0 forever -- but until 0.21.0.0 the event branch never read the flags byte the ACL branch was taught to honour in 0.20.0.0, and would have delivered the stale footer instead. Nonzero means the event ring does map payloads on this part and the drain must grow a pool, exactly as the ACL ring has."
+      "doc": "Ring-2 HCI event completions whose Flags carried PAYLOAD_MAPPED. OBSERVED, NOT OBEYED: bcm4377_handle_event re-points the payload at the mapped pool only when `ring->d2h_buffers_only && (flags & PAYLOAD_MAPPED)` (hci_bcm4377.c:670-671), and d2h_buffers_only is set on acl_d2h alone (:1777) -- hci_d2h (:1735-1739) never sets it, so the reference ignores the flag on the event ring and reads the footer. This driver lends the event ring no pool either, so the footer is the only source that exists and the frame is delivered from it regardless. 0.21.0.0 briefly REFUSED such completions, which would have dropped frames the reference delivers -- a dropped Command Complete is a BthMini command timeout. Nonzero here means the event ring does map payloads on this part and the drain needs a pool; it will then have been measured rather than guessed at."
     },
     {
       "name": "ExtendedInquiryResults",
@@ -1110,6 +1110,20 @@
       "size": 4,
       "type": "u32",
       "doc": "Host commands written while all 16 tracking slots were occupied, so they could not be timed. Nonzero means the stack had more than 16 commands outstanding -- which the Add-a-device modal, the deepest command burst in the system, is the most likely thing to cause -- or that earlier commands never got replies and are still holding slots. Either way the latency sample is incomplete and says so."
+    },
+    {
+      "name": "LeExtAdvReports",
+      "offset": 596,
+      "size": 4,
+      "type": "u32",
+      "doc": "LE Extended Advertising Reports this driver walked. Produced by LE extended scanning and nothing else, and on Windows the surface that starts LE extended scanning is the Settings \"Add a device\" modal -- so this is a second, independent witness to LeMetaEvents that the modal's LE traffic reached the transport at all."
+    },
+    {
+      "name": "LeExtAdvPhyFixups",
+      "offset": 600,
+      "size": 4,
+      "type": "u32",
+      "doc": "Of those reports, how many actually carried reserved bits (5-7) in Primary_PHY/Secondary_PHY, which 0.21.0.0 discards in place. hci_bcm4377.c:2521 declares .broken_le_ext_adv_report_phy for BCM4388 and :502-505 describes the erratum; Linux discards the bits in its HCI core via HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY (net/bluetooth/hci_event.c:6524-6528), which Windows has no mechanism for. Reports > 0 with Fixups == 0 means the erratum does not fire on this part; Fixups tracking Reports means it fires on every report, which is what the upstream quirk implies -- and in that case every LE advertising report BthPort saw before 0.21.0.0 carried out-of-spec PHY values."
     }
   ],
   "enums": {

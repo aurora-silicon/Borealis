@@ -526,74 +526,69 @@ TestHciFramesMustMatchTheirEmbeddedLengths(void)
 }
 
 /*
- * THE PUBLISH RULE IS ONE RULE, AND BOTH EVENT-BEARING COMPLETION RINGS OBEY
- * IT. Before 0.21.0.0 completion ring 4 (SCO) published its footer to BthPort
- * with no transfer-ring check, no payload-location check and no HCI event
- * validation at all, while ring 2 checked two of the three -- so this pins the
- * rule itself rather than either call site.
+ * THE EVENT PUBLISH RULE, PINNED AGAINST THE REFERENCE.
+ *
+ * Two things this must get right, both learned from
+ * bcm4377_handle_event/bcm4377_handle_completion:
+ *
+ *   * The payload-location flag is NOT a rejection criterion on the event
+ *     ring. hci_bcm4377.c:670-671 consults it only for d2h_buffers_only
+ *     rings, and hci_d2h is not one (:1735-1739 vs acl_d2h at :1777). An
+ *     earlier 0.21.0.0 draft refused on it, which would have dropped frames
+ *     the reference delivers -- a dropped Command Complete is a command
+ *     timeout and a dead radio.
+ *   * The completion must name the transfer ring the caller expects, because
+ *     completion ring 2 carries BOTH hci_d2h and acl_d2h (:1710-1712). The
+ *     reference makes the same check as a ring mask at :757.
  */
 static void
-TestEveryEventPublishPathObeysOneRule(void)
+TestEventPublishRuleMatchesTheReference(void)
 {
     /* A well-formed LE Meta event: code 0x3e, three parameter bytes. */
     const uint8_t event[] = { 0x3eu, 0x03u, 0x01u, 0x02u, 0x03u };
     const size_t footer = APPLE_BCM_BT_HCI_FOOTER_SIZE;
     uint8_t oversized[APPLE_BCM_BT_HCI_FOOTER_SIZE + 8u] = { 0 };
 
-    /* The accepting case, for each ring, with the flag clear. */
+    /* The accepting case. */
     assert(AppleBcmBtEventCompletionIsPublishable(
-               AppleBcmBtHciD2H, AppleBcmBtHciD2H, 0u, sizeof(event), footer,
-               event) == 1);
-    assert(AppleBcmBtEventCompletionIsPublishable(
-               AppleBcmBtScoD2H, AppleBcmBtScoD2H, 0u, sizeof(event), footer,
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(event), footer,
                event) == 1);
 
     /*
-     * A completion naming a DIFFERENT transfer ring is refused. Completion
-     * ring 2 carries both the HCI event ring and the ACL D2H ring, so this is
-     * the predicate that keeps an ACL completion out of the event path.
+     * THE REGRESSION GUARD. PAYLOAD_MAPPED must NOT change the verdict: the
+     * payload is in the footer either way on this ring, so the frame is still
+     * published. The drain counts the flag separately.
      */
     assert(AppleBcmBtEventCompletionIsPublishable(
-               AppleBcmBtHciD2H, AppleBcmBtAclD2H, 0u, sizeof(event), footer,
-               event) == 0);
-    assert(AppleBcmBtEventCompletionIsPublishable(
-               AppleBcmBtScoD2H, AppleBcmBtHciD2H, 0u, sizeof(event), footer,
-               event) == 0);
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(event), footer,
+               event) == 1);
 
     /*
-     * PAYLOAD_MAPPED is refused on BOTH rings even though the bytes in the
-     * footer would validate perfectly. Neither ring is lent a payload pool, so
-     * the footer is not a fallback for a mapped payload -- it is a different
-     * buffer, and delivering it is the 2026-08-02 inbound-ACL defect run
-     * backwards. This is the assertion that would have failed before
-     * 0.21.0.0.
+     * A completion naming a DIFFERENT transfer ring is refused -- this is what
+     * keeps an ACL completion out of the event path on the shared ring 2.
      */
     assert(AppleBcmBtEventCompletionIsPublishable(
-               AppleBcmBtHciD2H, AppleBcmBtHciD2H,
-               APPLE_BCM_BT_XFER_PAYLOAD_MAPPED, sizeof(event), footer,
-               event) == 0);
-    assert(AppleBcmBtEventCompletionIsPublishable(
-               AppleBcmBtScoD2H, AppleBcmBtScoD2H,
-               APPLE_BCM_BT_XFER_PAYLOAD_MAPPED, sizeof(event), footer,
+               AppleBcmBtHciD2H, AppleBcmBtAclD2H, sizeof(event), footer,
                event) == 0);
 
     /* A payload that cannot fit the footer it is claimed to be in. */
     oversized[1] = APPLE_BCM_BT_HCI_MAX_PARAMETERS;
     assert(AppleBcmBtEventCompletionIsPublishable(
-               AppleBcmBtScoD2H, AppleBcmBtScoD2H, 0u, sizeof(oversized),
-               footer, oversized) == 0);
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(oversized), footer,
+               oversized) == 0);
 
     /*
-     * Bytes that are not a well-formed HCI event are refused. On ring 4 this
-     * check did not exist at all: the embedded parameter-length byte
-     * disagreeing with the reported length is precisely what stale footer
-     * memory looks like, and it used to be delivered.
+     * Bytes that are not a well-formed HCI event are refused. This is a
+     * DELIBERATE divergence: the reference validates nothing
+     * (hci_bcm4377.c:685-692 hands the bytes straight to hci_recv_frame), but
+     * Windows' BthPort is far less forgiving and 0.18.0.0 added exact
+     * embedded-length checks on the strength of a measured failure.
      */
     assert(AppleBcmBtEventCompletionIsPublishable(
-               AppleBcmBtScoD2H, AppleBcmBtScoD2H, 0u, sizeof(event) - 1u,
-               footer, event) == 0);
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(event) - 1u, footer,
+               event) == 0);
     assert(AppleBcmBtEventCompletionIsPublishable(
-               AppleBcmBtScoD2H, AppleBcmBtScoD2H, 0u, sizeof(event), footer,
+               AppleBcmBtHciD2H, AppleBcmBtHciD2H, sizeof(event), footer,
                NULL) == 0);
 
     /*
@@ -603,6 +598,110 @@ TestEveryEventPublishPathObeysOneRule(void)
      */
     assert(APPLE_BCM_BT_HCI_EVENT_EXTENDED_INQUIRY_RESULT == 0x2fu);
     assert(APPLE_BCM_BT_HCI_EVENT_LE_META == 0x3eu);
+
+    /*
+     * SCO IS NOT AN EVENT SOURCE AT ALL. bcm4377_handle_completion dispatches
+     * SCO_D2H as HCI_SCODATA_PKT (hci_bcm4377.c:790-793), and BTHX has no SCO
+     * packet type, so ring 4 frames are dropped by the drain rather than run
+     * through this predicate. Pinned so a future edit cannot quietly reroute
+     * SCO audio into BthPort's event stream, which is what the pre-0.21.0.0
+     * drain did.
+     */
+    assert(AppleBcmBtValidateBthxReadPacketType(
+               APPLE_BCM_BT_HCI_PACKET_EVENT) == AppleBcmBtBthxCheckOk);
+    assert(AppleBcmBtValidateBthxReadPacketType(
+               APPLE_BCM_BT_HCI_PACKET_ACL_DATA) == AppleBcmBtBthxCheckOk);
+    /* There is no third accepted inbound type -- nothing for SCO to be. */
+    assert(AppleBcmBtValidateBthxReadPacketType(
+               APPLE_BCM_BT_HCI_PACKET_COMMAND) ==
+           AppleBcmBtBthxCheckPacketTypeInvalid);
+}
+
+/*
+ * THE BCM4388's RESERVED-PHY-BIT ERRATUM.
+ *
+ * hci_bcm4377.c:2521 declares .broken_le_ext_adv_report_phy for this exact
+ * part and :502-505 says why: the chip stuffs private flags into the reserved
+ * bits of Primary_PHY/Secondary_PHY in LE Extended Advertising Reports. Linux
+ * discards them in its HCI core (net/bluetooth/hci_event.c:6524-6528) via
+ * HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY. Windows has no quirk mechanism, so
+ * the transport is the only layer that can.
+ */
+static void
+TestLeExtAdvPhyFixupDiscardsReservedBitsOnly(void)
+{
+    /*
+     * One LE Extended Advertising Report. 0x3e LE Meta, param length,
+     * subevent 0x0d, num_reports 1, then the 24-byte fixed report with
+     * Primary_PHY at +9 and Secondary_PHY at +10, then 2 data bytes.
+     */
+    uint8_t frame[2u + 2u + APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED + 2u];
+    uint32_t seen = 0;
+    size_t index;
+
+    for (index = 0; index < sizeof(frame); index++)
+        frame[index] = 0;
+    frame[0] = APPLE_BCM_BT_HCI_EVENT_LE_META;
+    frame[1] = (uint8_t)(sizeof(frame) - 2u);
+    frame[2] = APPLE_BCM_BT_HCI_LE_EXT_ADV_REPORT;
+    frame[3] = 1u;                       /* num_reports */
+    frame[4u + 9u] = 0xe1u;              /* Primary_PHY:   LE 1M + junk */
+    frame[4u + 10u] = 0xa2u;             /* Secondary_PHY: LE 2M + junk */
+    frame[4u + 23u] = 2u;                /* Data_Length */
+
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 1u);
+    assert(seen == 1u);
+    /* The PHY VALUE survives; only the reserved bits 5-7 are discarded. */
+    assert(frame[4u + 9u] == 0x01u);
+    assert(frame[4u + 10u] == 0x02u);
+    /* Nothing else in the frame moved. */
+    assert(frame[0] == APPLE_BCM_BT_HCI_EVENT_LE_META);
+    assert(frame[3] == 1u);
+    assert(frame[4u + 23u] == 2u);
+
+    /* Idempotent: a second pass finds nothing left to fix. */
+    seen = 0;
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 0u);
+    assert(seen == 1u);
+
+    /*
+     * A report with clean PHY bytes is counted as SEEN but not FIXED -- the
+     * pair that distinguishes "the erratum is not real on this part" from
+     * "LE scanning never reached this driver".
+     */
+    frame[4u + 9u] = 0x01u;
+    frame[4u + 10u] = 0x02u;
+    seen = 0;
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 0u);
+    assert(seen == 1u);
+
+    /* Anything that is not an LE Extended Advertising Report is untouched. */
+    seen = 99u;
+    frame[2] = 0x02u; /* some other LE Meta subevent */
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 0u);
+    assert(seen == 0u);
+    frame[2] = APPLE_BCM_BT_HCI_LE_EXT_ADV_REPORT;
+    frame[0] = 0x0eu; /* Command Complete, not LE Meta */
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 0u);
+    frame[0] = APPLE_BCM_BT_HCI_EVENT_LE_META;
+
+    /*
+     * A truncated burst must not read past the frame. num_reports claims two
+     * but only one fits: the walk stops rather than running off the end, and
+     * the report that DID fit is still repaired.
+     */
+    frame[3] = 2u;
+    frame[4u + 9u] = 0xffu;
+    frame[4u + 10u] = 0xffu;
+    seen = 0;
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), &seen) == 1u);
+    assert(seen == 1u);
+    assert(frame[4u + 9u] == APPLE_BCM_BT_LE_PHY_MASK);
+
+    /* Degenerate inputs. */
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(NULL, sizeof(frame), &seen) == 0u);
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, 3u, &seen) == 0u);
+    assert(AppleBcmBtFixupLeExtAdvReportPhy(frame, sizeof(frame), NULL) == 0u);
 }
 
 /*
@@ -1144,8 +1243,9 @@ main(void)
     TestRestatedBthxSizesAreDerivable();
     TestWriteHciReportsAcceptedDataBytes();
     TestHciFramesMustMatchTheirEmbeddedLengths();
-    TestEveryEventPublishPathObeysOneRule();
+    TestEventPublishRuleMatchesTheReference();
     TestLatencyBucketsStraddleThePollInterval();
+    TestLeExtAdvPhyFixupDiscardsReservedBitsOnly();
     TestTelemetryRequestMirrorMatches();
     TestBthMiniCapabilityGate();
     TestBarRefusalMirrorMatches();

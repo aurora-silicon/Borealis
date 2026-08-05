@@ -43,6 +43,15 @@
 #define APPLE_BCM_BT_CONTROL_CREATE_TRANSFER  1u
 #define APPLE_BCM_BT_CONTROL_CREATE_COMPLETION 2u
 #define APPLE_BCM_BT_TRANSFER_VIRTUAL         (1u << 7)
+/*
+ * BCM4377_XFER_RING_FLAG_SYNC, hci_bcm4377.c:273. Set on exactly the two SCO
+ * transfer rings (sco_h2d at hci_bcm4377.c:1747, sco_d2h at :1752) and on no
+ * others. The ring table has carried a Sync column since physical bring-up;
+ * until 0.21.0.0 AppleBcmBtBuildCreateTransfer never consumed it, so the flag
+ * was correct in this driver's own description of the topology and absent from
+ * the create-ring message actually put on the wire.
+ */
+#define APPLE_BCM_BT_TRANSFER_SYNC            (1u << 8)
 
 /*
  * Shared common-buffer layout. These are pure protocol/ABI facts (Broadcom
@@ -253,7 +262,7 @@ void AppleBcmBtBuildCreateTransfer(APPLE_BCM_BT_CREATE_TRANSFER *Message,
                                    uint16_t EntryCount,
                                    uint16_t CompletionRingId,
                                    uint16_t Doorbell, uint16_t FooterBytes,
-                                   int VirtualRing);
+                                   int VirtualRing, int SyncRing);
 
 /*
  * Physical PCI resource classification. Unlike the synthetic (QEMU) path,
@@ -808,6 +817,31 @@ size_t AppleBcmBtChunkCount(size_t DataLength, size_t ChunkSize);
  */
 #define APPLE_BCM_BT_HCI_EVENT_EXTENDED_INQUIRY_RESULT 0x2fu
 #define APPLE_BCM_BT_HCI_EVENT_LE_META                 0x3eu
+/*
+ * LE Meta subevent 0x0d, LE Extended Advertising Report
+ * (include/net/bluetooth/hci.h:3000). Its per-report fixed part is 24 bytes --
+ * struct hci_ev_le_ext_adv_info at hci.h:3001-3015 -- followed by Data_Length
+ * payload bytes, with Primary_PHY at byte 9 and Secondary_PHY at byte 10.
+ *
+ * Bits 5-7 of both PHY bytes are RESERVED by the core specification. The
+ * BCM4388 sets them anyway (hci_bcm4377.c:502-505, :2521), which upstream
+ * discards through HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY at
+ * net/bluetooth/hci_event.c:6524-6528.
+ */
+#define APPLE_BCM_BT_HCI_LE_EXT_ADV_REPORT             0x0du
+#define APPLE_BCM_BT_LE_EXT_ADV_REPORT_FIXED           24u
+#define APPLE_BCM_BT_LE_PHY_MASK                       0x1fu
+
+/*
+ * Discards the reserved Primary/Secondary_PHY bits the BCM4388 abuses, in
+ * place, on a caller-owned COPY of an inbound HCI event. Returns the number of
+ * reports actually modified and, through ReportsSeen, the number walked -- so
+ * "the erratum is real on this part" and "it never fires" stay distinguishable
+ * in the record. A frame that is not an LE Extended Advertising Report, or is
+ * malformed, is left untouched and reports 0.
+ */
+uint32_t AppleBcmBtFixupLeExtAdvReportPhy(uint8_t *Data, size_t Length,
+                                          uint32_t *ReportsSeen);
 
 /*
  * THE HOST-COMMAND LATENCY HISTOGRAM: eight log2 buckets in milliseconds.
@@ -1025,16 +1059,16 @@ int AppleBcmBtValidateHciCommandFrame(const uint8_t *Data, size_t Length);
 int AppleBcmBtValidateHciEventFrame(const uint8_t *Data, size_t Length);
 int AppleBcmBtValidateHciAclFrame(const uint8_t *Data, size_t Length);
 /*
- * The single publish rule shared by completion ring 2 (HCI events) and
- * completion ring 4 (SCO). Returns nonzero only when the completion names the
- * expected transfer ring, carries its payload in the footer rather than a
- * mapped pool this driver never lent, fits that footer, and is a well-formed
- * HCI event. Fail-closed by construction.
+ * The publish rule for completion ring 2's HCI event branch. Nonzero only when
+ * the completion names the expected transfer ring, fits that ring's footer,
+ * and is a well-formed HCI event. The payload-location flag is deliberately
+ * NOT an input: hci_bcm4377.c:670 consults it only for d2h_buffers_only rings,
+ * of which the event ring is not one, so the payload is in the footer either
+ * way and refusing on the flag would drop frames the reference delivers.
  */
 int AppleBcmBtEventCompletionIsPublishable(uint8_t ExpectedTransferRing,
                                            uint8_t TransferRingId,
-                                           uint8_t Flags, size_t Length,
-                                           size_t FooterSize,
+                                           size_t Length, size_t FooterSize,
                                            const uint8_t *Data);
 
 /* IOCTL_BTHX_WRITE_HCI returns the number of HCI data bytes accepted, not

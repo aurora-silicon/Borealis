@@ -590,8 +590,8 @@ AppleBcmBtPersistTelemetry(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
      */
     AppleBcmBtTelemetrySetInboundSources(
         &Context->Telemetry,
-        (uint32_t)InterlockedCompareExchange(&Context->EventsFromScoRing, 0, 0),
-        (uint32_t)InterlockedCompareExchange(&Context->ScoRingRefusedCount, 0,
+        (uint32_t)InterlockedCompareExchange(&Context->ScoInboundFrames, 0, 0),
+        (uint32_t)InterlockedCompareExchange(&Context->ScoInboundDropped, 0,
                                              0),
         (uint32_t)InterlockedCompareExchange(&Context->EventPayloadMappedCount,
                                              0, 0),
@@ -627,6 +627,11 @@ AppleBcmBtPersistTelemetry(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
             (uint32_t)InterlockedCompareExchange(
                 &Context->HostCommandSlotExhausted, 0, 0));
     }
+    AppleBcmBtTelemetrySetLeExtAdv(
+        &Context->Telemetry,
+        (uint32_t)InterlockedCompareExchange(&Context->LeExtAdvReports, 0, 0),
+        (uint32_t)InterlockedCompareExchange(&Context->LeExtAdvPhyFixups, 0,
+                                             0));
     {
         /*
          * The event trace, copied under InterruptLock because the drain writes
@@ -1323,7 +1328,7 @@ AppleBcmBtCreateTransferRingById(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         &message, config->RingId,
         config->Virtual ? 0 : AppleBcmBtDmaLogical(Context, config->RingOffset),
         config->EntryCount, config->CompletionRingId, config->Doorbell,
-        config->FooterSize, config->Virtual);
+        config->FooterSize, config->Virtual, config->Sync);
 
     state = (APPLE_BCM_BT_RING_STATE *)AppleBcmBtDmaVirtual(
         Context, APPLE_BCM_BT_RING_STATE_OFFSET);
@@ -1913,6 +1918,33 @@ AppleBcmBtEnqueueInboundFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         slot->Length = (uint16_t)Length;
         slot->EnqueuedQpc = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
         RtlCopyMemory(slot->Data, Data, Length);
+        if (Type != HciPacketAclData) {
+            /*
+             * NORMALISE THE BCM4388'S RESERVED-PHY-BIT ERRATUM, ON OUR OWN
+             * COPY, BEFORE THE WINDOWS STACK EVER SEES THE FRAME.
+             *
+             * This part sets reserved bits 5-7 of Primary_PHY and
+             * Secondary_PHY in every LE Extended Advertising Report
+             * (hci_bcm4377.c:502-505, :2521). Linux discards them in its HCI
+             * core through a quirk (hci_event.c:6524-6528); Windows has no
+             * quirk mechanism, so the transport is the only layer that can.
+             *
+             * Deliberately AFTER the copy: the source is the DART arena, which
+             * is device-visible memory this driver must not write. Deliberately
+             * gated off the ACL path, where these bytes are payload.
+             */
+            uint32_t reportsSeen = 0;
+            uint32_t fixed = AppleBcmBtFixupLeExtAdvReportPhy(
+                slot->Data, Length, &reportsSeen);
+
+            if (reportsSeen != 0) {
+                (VOID)InterlockedExchangeAdd(&Context->LeExtAdvReports,
+                                             (LONG)reportsSeen);
+                if (fixed != 0)
+                    (VOID)InterlockedExchangeAdd(&Context->LeExtAdvPhyFixups,
+                                                 (LONG)fixed);
+            }
+        }
         /*
          * HOW CLOSE THE RING EVER CAME. A zero drop count only says the ring
          * never overflowed; without this it cannot say whether it came within
@@ -3903,6 +3935,26 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         tail = state->CompletionTail[config->RingId];
         head = state->CompletionHead[config->RingId];
         while (tail != head) {
+            /*
+             * THE BARRIER BELONGS BETWEEN THE HEAD LOAD AND THE ENTRY READ,
+             * NOT BEFORE THE HEAD LOAD.
+             *
+             * bcm4377_poll_completion_ring re-reads the head with READ_ONCE
+             * and issues dma_rmb() INSIDE the loop, before touching the entry
+             * (hci_bcm4377.c:826-830), with the comment that the CPU must not
+             * speculate through the comparison. Until 0.21.0.0 this driver's
+             * only barrier here sat ABOVE the head load, which orders nothing
+             * that matters: the entry-header load below has no data dependency
+             * on the head, so on ARM64 it may be satisfied FIRST and return
+             * the slot's pre-write contents for a completion the controller
+             * has only just published.
+             *
+             * The consequence was a DROPPED FRAME rather than corruption --
+             * the stale header fails validation, is counted malformed, and the
+             * credit is still returned -- which is precisely the shape that
+             * looks like a controller fault and is not one.
+             */
+            AppleBcmDartArenaReadBarrier();
             ULONG stride = sizeof(APPLE_BCM_BT_COMPLETION_ENTRY) +
                            config->FooterSize;
             APPLE_BCM_BT_COMPLETION_ENTRY *completion =
@@ -3933,53 +3985,35 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                  * Event-code positions are the standard HCI event header
                  * (code, parameter length), which BTHX also assumes.
                  */
-                if (completion->RingId == AppleBcmBtHciD2H &&
-                    (completion->Flags &
-                     APPLE_BCM_BT_XFER_PAYLOAD_MAPPED) != 0) {
-                    /*
-                     * AN EVENT THAT CLAIMS A MAPPED PAYLOAD HAS NOWHERE TO BE
-                     * READ FROM, AND MUST NOT BE READ FROM THE FOOTER.
-                     *
-                     * Until 0.21.0.0 this branch consulted the completion's
-                     * Flags byte NOWHERE and took the payload from the footer
-                     * unconditionally -- the exact expression 0.20.0.0 removed
-                     * from the ACL branch one `else if` below, left in place
-                     * here because the event ring had never been suspected.
-                     *
-                     * AppleBcmBtHciD2H is configured with MappedPayloadSize 0
-                     * (AppleBcmBluetoothCore.c's transfer-ring table): this
-                     * driver lends the controller NO event buffers, so a
-                     * PAYLOAD_MAPPED event has no legitimate source at all.
-                     * Reading the footer anyway would hand BthPort whatever
-                     * stale ring memory happened to be there, and an HCI event
-                     * whose embedded length byte matches by chance -- one time
-                     * in 256 -- would be DELIVERED rather than rejected. That
-                     * is the same defect class as 2026-08-02's inbound ACL
-                     * (the pairing UI "being fed L2CAP headers made of
-                     * arbitrary ring memory"), and it is the one shape of it
-                     * this driver had never closed.
-                     *
-                     * Fail closed and COUNT IT, so the next record says
-                     * whether this branch is live on this hardware or merely
-                     * reachable. The credit is still returned below.
-                     */
-                    (VOID)InterlockedIncrement(
-                        &Context->EventPayloadMappedCount);
-                    AppleBcmBtNoteMalformedCompletion(
-                        Context, completion->RingId,
-                        (USHORT)completion->Length);
-                    AppleBcmBtTraceInboundEvent(
-                        Context, completion->Flags, Source,
-                        AppleBcmBtFrameKindMalformed,
-                        APPLE_BCM_BT_TRACE_FLAG_DROPPED, 0,
-                        (USHORT)completion->Length, 0, 0xffffu);
-                } else if (AppleBcmBtEventCompletionIsPublishable(
-                               AppleBcmBtHciD2H, completion->RingId,
-                               completion->Flags, completion->Length,
-                               config->FooterSize, payload)) {
+                if (AppleBcmBtEventCompletionIsPublishable(
+                        AppleBcmBtHciD2H, completion->RingId,
+                        completion->Length, config->FooterSize, payload)) {
                     uint16_t completedOpcode = 0;
                     BOOLEAN isReply = FALSE;
                     BOOLEAN absorbed = FALSE;
+
+                    /*
+                     * THE PAYLOAD-LOCATION FLAG IS OBSERVED, NOT OBEYED, ON
+                     * THIS RING -- exactly as bcm4377_handle_event does.
+                     *
+                     * hci_bcm4377.c:670-671 re-points the payload at the
+                     * mapped pool only when `ring->d2h_buffers_only && (flags
+                     * & PAYLOAD_MAPPED)`, and d2h_buffers_only is set on
+                     * acl_d2h alone (:1777). hci_d2h (:1735-1739) never sets
+                     * it, so the reference ignores the flag here and reads the
+                     * footer. This driver lends the event ring no pool either,
+                     * so the footer is the only source that exists.
+                     *
+                     * Counting it costs nothing and answers a question that
+                     * has never been measured on this part. Refusing on it --
+                     * which 0.21.0.0 briefly did -- would have dropped a frame
+                     * the reference delivers, and a dropped Command Complete
+                     * is a BthMini command timeout.
+                     */
+                    if ((completion->Flags &
+                         APPLE_BCM_BT_XFER_PAYLOAD_MAPPED) != 0)
+                        (VOID)InterlockedIncrement(
+                            &Context->EventPayloadMappedCount);
 
                     /*
                      * RECORD THE ANSWERED OPCODE HERE, ON EVERY REPLY,
@@ -4264,59 +4298,50 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
 
             case 4:
                 /*
-                 * SCO D2H event ring. THE LAST UNVALIDATED PUBLISH PATH IN
-                 * THIS DRIVER, AND IT IS NOW HELD TO RING 2'S CONTRACT.
+                 * SCO D2H event ring. THESE FRAMES ARE SCO AUDIO, NOT HCI
+                 * EVENTS, AND WINDOWS HAS NOWHERE TO PUT THEM.
                  *
-                 * Until 0.21.0.0 this branch handed BthPort the completion
-                 * FOOTER whenever the reported length fit -- with no check that
-                 * the completion named the SCO D2H transfer ring, no check of
-                 * the payload-location flag the ACL branch was taught to
-                 * honour in 0.20.0.0, and NO HCI EVENT VALIDATION AT ALL. Ring
-                 * 2 refuses a frame whose embedded parameter-length byte does
-                 * not equal its length; ring 4 refused nothing, so any bytes
-                 * the firmware left in that footer became an HCI event as far
-                 * as the Windows Bluetooth stack was concerned. An
-                 * over-long completion fell out with no counter and no log,
-                 * which is the same "it ceased to exist" shape 0.20.0.0's
-                 * final else removed from ring 2.
+                 * bcm4377_handle_completion dispatches each D2H ring with an
+                 * explicit packet type (hci_bcm4377.c:783-798):
                  *
+                 *     HCI_D2H -> HCI_EVENT_PKT
+                 *     SCO_D2H -> HCI_SCODATA_PKT     <-- this ring
+                 *     ACL_D2H -> HCI_ACLDATA_PKT
+                 *
+                 * Until 0.21.0.0 this branch enqueued ring 4's completion
+                 * footer into the EVENT queue as HciPacketEvent, i.e. it
+                 * handed SCO audio to BthPort labelled as HCI events, with no
+                 * ring-id check and no validation of any kind. That is a
+                 * mis-routing, not merely a missing check: no amount of
+                 * validation makes an SCO frame an event.
+                 *
+                 * BTHX cannot carry SCO at all. BTHX_HCI_PACKET_TYPE has
+                 * exactly three values -- Command, ACL, Event -- so there is
+                 * no legitimate destination for an inbound SCO frame on this
+                 * interface, and bthmini's four SCO entry points are
+                 * STATUS_NOT_IMPLEMENTED stubs besides. The correct action is
+                 * to drop it and SAY SO.
+                 *
+                 * It is counted rather than ignored because whether this ring
+                 * ever carries anything on this part has never been measured.
                  * This driver declares ScoSupportHCIBypass with one channel
                  * (0.11.0.0, to pass bthmini's capability gate), so the SCO
-                 * rings are created, credited and live for the whole session
-                 * even though BTHX_HCI_PACKET_TYPE has no SCO value and
-                 * bthmini's four SCO entry points are STATUS_NOT_IMPLEMENTED
-                 * stubs. "Nothing should ever arrive here" was an argument,
-                 * never an observation -- so the refusal is now counted and
-                 * so is the delivery, and the next record settles it.
+                 * rings are created and credited for the whole session; if
+                 * ScoInboundFrames is ever nonzero, the declaration is drawing
+                 * real traffic that Windows cannot consume and the SCO rings
+                 * should stop being created at all.
                  *
-                 * No mapped-payload source exists for SCO either: the
-                 * AppleBcmBtScoD2H transfer ring is configured with
-                 * MappedPayloadSize 0, exactly like AppleBcmBtHciD2H, so a
-                 * completion claiming PAYLOAD_MAPPED is refused rather than
-                 * read out of a pool this driver never lent.
+                 * The credit is still returned, exactly as the reference
+                 * returns it on every path including its error paths
+                 * (hci_bcm4377.c:693-699).
                  */
-                if (AppleBcmBtEventCompletionIsPublishable(
-                        AppleBcmBtScoD2H, completion->RingId,
-                        completion->Flags, completion->Length,
-                        config->FooterSize, payload)) {
-                    (VOID)InterlockedIncrement(&Context->EventsFromScoRing);
-                    AppleBcmBtNoteEventPublished(
-                        Context, payload, completion->Length,
-                        (UCHAR)config->RingId, completion->Flags);
-                    AppleBcmBtEnqueueInboundFrame(
-                        Context, &Context->EventQueue, payload,
-                        completion->Length, HciPacketEvent);
-                } else {
-                    (VOID)InterlockedIncrement(&Context->ScoRingRefusedCount);
-                    AppleBcmBtNoteMalformedCompletion(
-                        Context, completion->RingId,
-                        (USHORT)completion->Length);
-                    AppleBcmBtTraceInboundEvent(
-                        Context, completion->Flags, Source,
-                        AppleBcmBtFrameKindMalformed,
-                        APPLE_BCM_BT_TRACE_FLAG_DROPPED, 0,
-                        (USHORT)completion->Length, 0, 0xffffu);
-                }
+                (VOID)InterlockedIncrement(&Context->ScoInboundFrames);
+                (VOID)InterlockedIncrement(&Context->ScoInboundDropped);
+                AppleBcmBtTraceInboundEvent(
+                    Context, completion->Flags, Source,
+                    AppleBcmBtFrameKindMalformed,
+                    APPLE_BCM_BT_TRACE_FLAG_DROPPED, 0,
+                    (USHORT)completion->Length, 0, 0xffffu);
                 (VOID)InterlockedExchange(&Context->RuntimeDirty, 1);
                 AppleBcmBtCreditD2hRing(Context, state, completion->RingId);
                 break;
@@ -5338,7 +5363,56 @@ AppleBcmBtCleanupPhysicalFailure(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
     Context->TransportReady = FALSE;
     Context->ExtendedRingsReady = FALSE;
     /*
-     * Re-arm the BAR gate FIRST, before anything is torn down.
+     * REVOKE THE CONTROLLER'S ACCESS TO HOST MEMORY BEFORE THE DART MAPPINGS
+     * GO AWAY. THIS IS THE ONE THING THAT MUST HAPPEN BEFORE THE GATE CLOSES.
+     *
+     * This driver had NO teardown path at all: bcm4377's hci_close destroys
+     * every transfer and completion ring by control message
+     * (hci_bcm4377.c:1014-1032, :1104-1122, :1377-1396), and this function
+     * went straight from "stop using the device" to tearing down the DART
+     * arena. A disable, a driver upgrade or any failed restart therefore left
+     * a LIVE BUS MASTER holding twelve rings and an RTI in state 2, pointing
+     * at IOVAs the provider was about to retract -- which is verbatim the
+     * hazard this driver's own 0.14.0.0 and 0.15.0.0 entries refuse to create
+     * on the START path ("adopting it would leave a bus master writing into
+     * retracted mappings") while creating it on the STOP path.
+     *
+     * The four writes are the same revocation the warm-start probe uses, in
+     * the same order: take host memory away FIRST, then drop RTI. They are
+     * issued through AppleBcmBtBar0Write32, so they are gated by the aperture
+     * planner and by VendorWindowsProgrammed exactly like every other BAR
+     * access -- on a teardown where the windows were never programmed, or the
+     * aperture is already gone, they are refused with a named reason rather
+     * than issued into a window whose decode is not established. That is what
+     * makes it safe to do this BEFORE the gate is closed, and it is why the
+     * gate close below has not moved.
+     *
+     * Ring DESTROY messages are deliberately NOT sent: they would have to go
+     * through the control ring, which needs a reply from a controller this
+     * driver is in the middle of abandoning, and a teardown that can block is
+     * worse than one that leaves rings allocated in a device about to be
+     * reset or powered down. Revoking the window makes the rings harmless
+     * whether or not they still exist.
+     */
+    if (Context->VendorWindowsProgrammed) {
+        BOOLEAN revoked =
+            AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_SIZE,
+                                  0) &&
+            AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_LO,
+                                  0) &&
+            AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_HOST_WINDOW_HI,
+                                  0) &&
+            AppleBcmBtBar0Write32(Context, APPLE_BCM_BT_BAR0_RTI_CONTROL, 0);
+
+        BT_LOG(revoked ? DPFLTR_INFO_LEVEL : DPFLTR_WARNING_LEVEL,
+              "stage=teardown host window revoked=%u; the controller can no "
+              "longer master into the DART arena about to be released\n",
+              (ULONG)revoked);
+        if (revoked)
+            AppleBcmBtStallMs(10);
+    }
+    /*
+     * Re-arm the BAR gate, before anything is torn down.
      *
      * Teardown unmaps the apertures and can be re-entered from a failure path
      * at any stage, and the DPC can still be running against a device whose
