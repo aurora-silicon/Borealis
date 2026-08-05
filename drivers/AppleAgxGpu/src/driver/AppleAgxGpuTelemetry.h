@@ -108,9 +108,9 @@
  *   336  rtkit_last_rx_payload last message received by the RTKit runtime
  *   344  rtkit_last_tx_payload last message sent by the RTKit runtime
  *   352  devctrl_message0      first LE word of slot zero (0x1a on 13.5)
- *   356  devctrl_poll_count    number of completed wait-loop polls
- *   360  devctrl_service_rc    final RTKit service result
- *   364  devctrl_app_messages  application messages serviced while waiting
+ *   356  devctrl_poll_count    number of nonblocking rptr observations
+ *   360  devctrl_service_rc    legacy service result in failure snapshots
+ *   364  devctrl_app_messages  legacy serviced-message count
  *   368  rtkit_last_rx_endpoint
  *   372  rtkit_last_tx_endpoint
  *   376  asc_cpu_control       ASC CPU_CONTROL while the peer is owned
@@ -355,8 +355,8 @@ enum apple_agx_gpu_firmware_step {
     APPLE_AGX_GPU_FW_STEP_INIT_SENT = 10,
     APPLE_AGX_GPU_FW_STEP_DEVCTRL_DOORBELL_SENT = 11,
     APPLE_AGX_GPU_FW_STEP_KICKFW_DOORBELL_SENT = 12,
-    /* AgxkmdWaitForDeviceControlInitialize() returned success: firmware
-     * answered. This is FirmwareBooted = TRUE. */
+    /* The asynchronous DeviceControl Initialize token was observed consumed
+     * after KickFW. FirmwareBooted may already be TRUE while this is pending. */
     APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED = 13,
 };
 

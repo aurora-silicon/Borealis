@@ -421,6 +421,17 @@ AgxkmdEvtStartSettleTimer(_In_ WDFTIMER Timer)
     devCtx = AgxkmdGetDeviceContext(device);
     if (devCtx == NULL)
         return;
+    if (devCtx->FirmwareBooted) {
+        NTSTATUS initStatus =
+            AgxkmdFirmwareObserveDeviceControlInitialize(devCtx);
+
+        if (initStatus != STATUS_SUCCESS && initStatus != STATUS_PENDING) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: DeviceControl Initialize observation "
+                       "failed after start settle: 0x%08lx\n",
+                       (ULONG)initStatus);
+        }
+    }
     AgxkmdStartGuardDisarm(devCtx);
     devCtx->StartTelemetry.flags |=
         APPLE_AGX_GPU_TELEMETRY_FLAG_START_SETTLED;

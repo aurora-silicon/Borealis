@@ -260,6 +260,15 @@ AgxkmdRecoveryRecoverChannel(PAGXKMD_DEVICE_CONTEXT Dev,
         !Dev->InitdataPublishedToFirmware || !Dev->RtkitInitialized ||
         !Dev->AscCpuStarted || !Dev->GpuPower.active)
         return STATUS_DEVICE_NOT_READY;
+    {
+        NTSTATUS initStatus =
+            AgxkmdFirmwareObserveDeviceControlInitialize(Dev);
+
+        if (initStatus == STATUS_PENDING)
+            return STATUS_DEVICE_NOT_READY;
+        if (!NT_SUCCESS(initStatus))
+            return initStatus;
+    }
 
     if (ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout) !=
         NTASI_AGX_INITDATA_G14X_V13_5_OK)

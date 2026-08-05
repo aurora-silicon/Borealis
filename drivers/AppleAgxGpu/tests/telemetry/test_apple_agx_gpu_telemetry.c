@@ -544,9 +544,10 @@ static void test_v3_start_guard_block_is_decodable(void)
  * The v4 firmware-boot block.
  *
  * This is what makes the FIRST run that ever starts the ASC CPU bisectable.
- * `stage` cannot help: everything from ASC-start to the DeviceControl reply is
- * stage 12, because the stage numbers are frozen and there is no room between
- * 12 and 13. These four fields sub-divide it, and the point of the test is
+ * `stage` cannot help: everything from ASC-start through the asynchronous
+ * DeviceControl observation is stage 12, because the stage numbers are frozen
+ * and there is no room between 12 and 13. These four fields sub-divide it, and
+ * the point of the test is
  * that a GATED stop and a FAILED stop are told apart positionally, by hand,
  * from a hex dump.
  */
@@ -622,8 +623,8 @@ static void test_v4_firmware_step_block_is_decodable(void)
            APPLE_AGX_GPU_TELEMETRY_FLAG_FIRMWARE_STEP_GATED) != 0);
     /*
      * The decisive pair: a capped run must NOT have created the mailbox
-     * interrupt, because the ISR self-gates on FirmwareBooted and would leave
-     * AIC line 1146 asserted with nothing draining it.
+     * interrupt, because it deliberately quiesces before the complete boot
+     * path transfers mailbox ownership to the driver.
      */
     CHECK(load32(bytes, 252) == 0u);
     CHECK((load32(bytes, 40) &
@@ -686,7 +687,7 @@ static void test_v5_firmware_diagnostics_are_decodable(void)
     record.rtkit_last_rx_payload = UINT64_C(0x0042000000000000);
     record.rtkit_last_tx_payload = UINT64_C(0x0083000000000010);
     record.devctrl_message0 = 0x1au;
-    record.devctrl_poll_count = 1000000u;
+    record.devctrl_poll_count = 4u;
     record.devctrl_service_rc = -22;
     record.devctrl_app_messages = 3u;
     record.rtkit_last_rx_endpoint = 0x20u;
@@ -719,7 +720,7 @@ static void test_v5_firmware_diagnostics_are_decodable(void)
     CHECK(load64(bytes, 336) == UINT64_C(0x0042000000000000));
     CHECK(load64(bytes, 344) == UINT64_C(0x0083000000000010));
     CHECK(load32(bytes, 352) == 0x1au);
-    CHECK(load32(bytes, 356) == 1000000u);
+    CHECK(load32(bytes, 356) == 4u);
     CHECK(load32(bytes, 360) == (uint32_t)-22);
     CHECK(load32(bytes, 364) == 3u);
     CHECK(load32(bytes, 368) == 0x20u);

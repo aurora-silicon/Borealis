@@ -339,7 +339,11 @@ class J414sGpuDriverContractTests(unittest.TestCase):
         self.assertIn("NTASI_AGX_DOORBELL_DEVCTRL", firmware)
         self.assertIn("NTASI_AGX_DOORBELL_KICKFW", firmware)
         self.assertIn("Dev->InitdataPublishedToFirmware = TRUE", firmware)
-        self.assertIn("AgxkmdWaitForDeviceControlInitialize", firmware)
+        self.assertIn(
+            "AgxkmdFirmwareObserveDeviceControlInitialize", firmware)
+        self.assertIn("status != STATUS_SUCCESS && status != STATUS_PENDING",
+                      firmware)
+        self.assertNotIn("AgxkmdWaitForDeviceControlInitialize", firmware)
         self.assertNotIn('"GFX-INIT-not-sent"', firmware)
 
     def test_async_submit_detaches_wdf_at_durable_acceptance(self):

@@ -137,26 +137,56 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         ):
             self.assertIn(field, anchored, f"{field} offset is not anchored")
 
-    def test_cap_12_stops_before_the_device_control_wait(self):
-        """An inclusive cap of KICKFW must not enter the cap-13 poll loop."""
+    def test_cap_12_stops_before_device_control_observation(self):
+        """An inclusive cap of KICKFW must not enter the cap-13 observer."""
         boot = function_body(self.firmware, "AgxkmdFirmwareBoot")
         reached = boot.index(
             "APPLE_AGX_GPU_FW_STEP_KICKFW_DOORBELL_SENT);")
         gate = boot.index(
             "APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED)", reached)
-        wait = boot.index("AgxkmdWaitForDeviceControlInitialize(Dev)", gate)
+        observe = boot.index(
+            "AgxkmdFirmwareObserveDeviceControlInitialize(Dev)", gate)
         self.assertLess(reached, gate)
-        self.assertLess(gate, wait)
-        self.assertIn('"step-gate:DevCtrl-initialize"', boot[gate:wait])
+        self.assertLess(gate, observe)
+        self.assertIn(
+            '"step-gate:DevCtrl-initialize"', boot[gate:observe])
 
-    def test_device_control_wait_captures_before_every_live_exit(self):
+    def test_device_control_observation_is_nonblocking_and_reachable(self):
         body = function_body(
-            self.firmware, "AgxkmdWaitForDeviceControlInitialize")
-        self.assertGreaterEqual(
-            body.count("AgxkmdCaptureFirmwareDiagnostics("), 5)
-        timeout = body.rindex("return STATUS_IO_TIMEOUT;")
-        capture = body.rindex("AgxkmdCaptureFirmwareDiagnostics(", 0, timeout)
-        self.assertLess(capture, timeout)
+            self.firmware,
+            "AgxkmdFirmwareObserveDeviceControlInitialize")
+        self.assertIn("DeviceControlInitPending", body)
+        self.assertIn("NTASI_AGX_CHANSTATE_RPTR", body)
+        self.assertIn("NTASI_AGX_CHANSTATE_WPTR", body)
+        self.assertIn("return STATUS_PENDING;", body)
+        self.assertIn("APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED", body)
+        self.assertNotIn("KeStallExecutionProcessor", body)
+        self.assertNotIn("KeDelayExecutionThread", body)
+        self.assertNotIn("ntasi_agx_rtkit_transport_service", body)
+        self.assertNotIn("AgxkmdWaitForDeviceControlInitialize", self.firmware)
+
+        for source_name in (
+                "completion.c", "device.c", "publication.c",
+                "recovery.c", "startguard.c"):
+            source = (DRIVER / source_name).read_text()
+            self.assertIn(
+                "AgxkmdFirmwareObserveDeviceControlInitialize", source,
+                f"{source_name} does not observe asynchronous init")
+
+    def test_first_publication_reuses_the_bounded_passive_retry(self):
+        publication = (DRIVER / "publication.c").read_text()
+        submit = (DRIVER / "submit.c").read_text()
+        commit = function_body(
+            publication,
+            "AgxkmdSubmissionPublicationCommitTransportLocked")
+        observer = commit.index(
+            "AgxkmdFirmwareObserveDeviceControlInitialize(Dev)")
+        timeout = commit.index("return STATUS_IO_TIMEOUT;", observer)
+        prepare = commit.index("ntasi_agx_transport_prepare(", observer)
+        self.assertLess(observer, timeout)
+        self.assertLess(timeout, prepare)
+        self.assertIn("AGXKMD_ASC_RETRY_BUDGET_100NS", submit)
+        self.assertIn("AGXKMD_ASC_RETRY_DELAY_100NS", submit)
 
     def test_all_firmware_failures_snapshot_before_peer_shutdown(self):
         body = function_body(self.firmware, "AgxkmdFirmwareBootFail")

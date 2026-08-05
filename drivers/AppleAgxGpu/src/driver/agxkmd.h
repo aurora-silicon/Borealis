@@ -535,6 +535,12 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
     uint32_t InitdataAllocationCount;
     BOOLEAN InitdataGraphReady;
     BOOLEAN InitdataPublishedToFirmware;
+    /* Current Asahi treats DeviceControl Initialize consumption as
+     * asynchronous with respect to GPU-manager initialization.  Keep the
+     * exact ring token explicit so the interrupt/timer/submission paths can
+     * observe it without making D0Entry busy-wait for firmware. */
+    volatile LONG DeviceControlInitPending;
+    uint32_t DeviceControlInitExpected;
 
     /* Live identity is read from the powered SGX aperture. Maximum frequency
      * remains a separate ADT/ACPI fact; GET_PARAMS becomes measured only
@@ -830,6 +836,8 @@ NTSTATUS AgxkmdIoctlSyncobjTransfer(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CON
 
 /* ---- firmware.c: RTKit boot, initdata, GFX/GFX1 dual-role handshake ---- */
 NTSTATUS AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev);
+NTSTATUS AgxkmdFirmwareObserveDeviceControlInitialize(
+    PAGXKMD_DEVICE_CONTEXT Dev);
 VOID AgxkmdFirmwareShutdown(PAGXKMD_DEVICE_CONTEXT Dev);
 NTSTATUS AgxkmdRtkitPlatformInitialize(PAGXKMD_DEVICE_CONTEXT Dev);
 NTSTATUS AgxkmdRtkitPlatformStartAsc(PAGXKMD_DEVICE_CONTEXT Dev);

@@ -1158,14 +1158,13 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
                 &devCtx->StageGate,
                 (uint32_t)APPLE_AGX_GPU_STAGE_FIRMWARE_BOOT_ATTEMPTED) &&
             /*
-             * ... and the firmware-step gate must permit the boot to actually
-             * COMPLETE. The ISR self-gates on FirmwareBooted, which only the
-             * final step sets, so a run capped short of DEVCTRL_INITIALIZED
-             * would connect AIC line 1146 to an ISR that returns FALSE without
-             * draining -- the 0.6.0.0 shape exactly. AgxkmdFirmwareBoot()
-             * evaluates this same query and refuses to complete a boot when
-             * the object is missing, which makes the two sides one checked
-             * invariant rather than two comments.
+             * ... and the firmware-step gate must permit the complete boot
+             * path. FirmwareBooted becomes TRUE after KickFW while the final
+             * DeviceControl token is still asynchronous, so that token needs
+             * the mailbox object. A run deliberately capped before the final
+             * step must not connect AIC line 1146 to a peer it will quiesce.
+             * AgxkmdFirmwareBoot() evaluates this same query, keeping both
+             * sides one checked invariant.
              */
             ntasi_agx_start_stage_gate_allows(
                 &devCtx->FirmwareStepGate,
@@ -1507,12 +1506,28 @@ AgxkmdEvtDeviceD0EntryPostInterruptsEnabled(
     _In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(Device);
+    NTSTATUS initStatus;
 
     UNREFERENCED_PARAMETER(PreviousState);
 
     devCtx->StartReachedPostInterrupts = TRUE;
     AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_INTERRUPTS_CONNECTED,
                          STATUS_SUCCESS);
+
+    /* KickFW is intentionally not followed by a D0Entry busy-wait.  Once KMDF
+     * has connected the mailbox line, make one nonblocking observation; a
+     * pending token is normal and will be rechecked by the passive mailbox
+     * path and before the first hardware publication. */
+    if (devCtx->FirmwareBooted) {
+        initStatus =
+            AgxkmdFirmwareObserveDeviceControlInitialize(devCtx);
+        if (initStatus != STATUS_SUCCESS && initStatus != STATUS_PENDING) {
+            AgxkmdTelemetryD0EntryFailed(
+                devCtx, APPLE_AGX_GPU_STAGE_INTERRUPTS_CONNECTED,
+                initStatus);
+            return initStatus;
+        }
+    }
 
     /*
      * Start the settle clock HERE, not earlier: this is the first moment at

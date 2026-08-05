@@ -1019,6 +1019,13 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
         AgxkmdMailboxRingReset(devCtx);
         return;
     }
+    {
+        NTSTATUS initStatus =
+            AgxkmdFirmwareObserveDeviceControlInitialize(devCtx);
+
+        if (initStatus != STATUS_SUCCESS && initStatus != STATUS_PENDING)
+            goto poison;
+    }
 
     event = (struct ntasi_agx_event_drain_transaction *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(*event), AGXKMD_EVENT_DRAIN_POOL_TAG);
@@ -1035,7 +1042,7 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
         int rc = AgxkmdMailboxServiceOne(devCtx, &applicationMessage);
 
         if (rc == NTASI_RTKIT_RUNTIME_NO_MESSAGE)
-            goto done;
+            goto observe_init;
         if (rc == NTASI_RTKIT_RUNTIME_OK)
             continue;
         if (rc != NTASI_RTKIT_RUNTIME_APP_MESSAGE ||
@@ -1288,6 +1295,19 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
      */
     if (InterlockedCompareExchange(&devCtx->MailboxRingOverflow, 0, 0) != 0)
         goto poison;
+    goto observe_init;
+
+observe_init:
+    /* The firmware may publish the DeviceControl rptr before or while its
+     * notification is drained. Re-read after servicing this mailbox batch so
+     * either ordering completes the asynchronous boot token. */
+    {
+        NTSTATUS initStatus =
+            AgxkmdFirmwareObserveDeviceControlInitialize(devCtx);
+
+        if (initStatus != STATUS_SUCCESS && initStatus != STATUS_PENDING)
+            goto poison;
+    }
     goto done;
 
 quiesce:

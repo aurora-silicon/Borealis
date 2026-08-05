@@ -4,12 +4,12 @@
  * UAT transport. The standard RTKit handshake, exact G14X/13.5 initdata and
  * channel graph, DeviceControl Initialize, application-endpoint start, INIT,
  * and doorbell sequence are live code. Every measured-resource mismatch and
- * bounded wait failure remains fail-closed.
+ * protocol failure remains fail-closed; asynchronous firmware progress is
+ * observed without blocking KMDF power-up.
  */
 
 #include "agxkmd.h"
 
-#define AGXKMD_DEVCTRL_INIT_POLL_LIMIT 1000000u /* 1 second at 1 us/poll */
 #define AGXKMD_SGX_FAULT_INFO_OFFSET 0x17030u
 
 static NTSTATUS
@@ -82,6 +82,8 @@ AgxkmdInitdataRelease(PAGXKMD_DEVICE_CONTEXT Dev)
         RtlZeroMemory(&Dev->InitdataAddresses,
                       sizeof(Dev->InitdataAddresses));
         Dev->InitdataPublishedToFirmware = FALSE;
+        (VOID)InterlockedExchange(&Dev->DeviceControlInitPending, 0);
+        Dev->DeviceControlInitExpected = 0;
     }
     return result;
 }
@@ -183,6 +185,8 @@ AgxkmdInitdataQueueDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
      * explicitly instead. */
     *writePointer = 1;
     KeMemoryBarrier();
+    Dev->DeviceControlInitExpected = 1u;
+    (VOID)InterlockedExchange(&Dev->DeviceControlInitPending, 1);
     return STATUS_SUCCESS;
 }
 
@@ -312,75 +316,80 @@ AgxkmdCaptureFirmwareDiagnostics(
     Dev->StartTelemetry.devctrl_app_messages = ApplicationMessages;
 }
 
-static NTSTATUS
-AgxkmdWaitForDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
+NTSTATUS
+AgxkmdFirmwareObserveDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
 {
     struct ntasi_agx_initdata_g14x_v13_5_channel_layout layout;
     PAGXKMD_INITDATA_ALLOCATION sharedRecord;
     const struct ntasi_agx_initdata_channel_layout_entry *channel;
     volatile LONG *readPointer;
-    uint32_t applicationMessages = 0;
-    int lastServiceRc = NTASI_RTKIT_RUNTIME_NO_MESSAGE;
+    volatile LONG *writePointer;
+    LONG observed;
+    LONG published;
     int rc;
 
     if (Dev == NULL)
         return STATUS_INVALID_PARAMETER;
+    if (InterlockedCompareExchange(
+            &Dev->DeviceControlInitPending, 0, 0) == 0)
+        return Dev->DeviceControlInitExpected == 1u ?
+            STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
     rc = ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout);
     if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     sharedRecord =
         &Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED];
     channel = &layout.channels[NTASI_AGX_INITDATA_CHAN_DEVCTRL];
-    if (sharedRecord->Backing.CpuAddress == NULL ||
+    if (!Dev->InitdataGraphReady ||
+        !Dev->InitdataPublishedToFirmware ||
+        !sharedRecord->PrimaryMapped ||
+        sharedRecord->Backing.CpuAddress == NULL ||
+        sharedRecord->Backing.CacheType != MmNonCached ||
+        channel->message_count < 2u ||
         channel->state_offset > sharedRecord->Backing.Size ||
         NTASI_AGX_CHANSTATE_RPTR + sizeof(*readPointer) >
+            sharedRecord->Backing.Size - channel->state_offset ||
+        NTASI_AGX_CHANSTATE_WPTR + sizeof(*writePointer) >
             sharedRecord->Backing.Size - channel->state_offset)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     readPointer = (volatile LONG *)((uint8_t *)
         sharedRecord->Backing.CpuAddress + channel->state_offset +
         NTASI_AGX_CHANSTATE_RPTR);
+    writePointer = (volatile LONG *)((uint8_t *)
+        sharedRecord->Backing.CpuAddress + channel->state_offset +
+        NTASI_AGX_CHANSTATE_WPTR);
 
-    for (uint32_t attempt = 0;
-         attempt < AGXKMD_DEVCTRL_INIT_POLL_LIMIT; attempt++) {
-        struct ntasi_asc_message applicationMessage;
-        LONG observed = *readPointer;
+    observed = *readPointer;
+    published = *writePointer;
+    KeMemoryBarrier();
+    Dev->StartTelemetry.devctrl_rptr = (uint32_t)observed;
+    Dev->StartTelemetry.devctrl_wptr = (uint32_t)published;
+    (VOID)InterlockedIncrement(
+        (volatile LONG *)&Dev->StartTelemetry.devctrl_poll_count);
 
-        KeMemoryBarrier();
-        Dev->StartTelemetry.devctrl_poll_count = attempt + 1u;
-
-        if (observed == 1) {
-            AgxkmdCaptureFirmwareDiagnostics(
-                Dev, &layout, lastServiceRc, applicationMessages);
-            return STATUS_SUCCESS;
-        }
-        if (observed < 0 || observed >= (LONG)channel->message_count) {
-            AgxkmdCaptureFirmwareDiagnostics(
-                Dev, &layout, lastServiceRc, applicationMessages);
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-        }
-        rc = ntasi_agx_rtkit_transport_service(
-            &Dev->RtkitTransport, &applicationMessage);
-        lastServiceRc = rc;
-        if (rc == NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
-            applicationMessages++;
-            if (applicationMessage.endpoint != NTASI_AGX_EP_FIRMWARE ||
-                !ntasi_agx_msg_is_rx_doorbell(
-                    applicationMessage.payload)) {
-                AgxkmdCaptureFirmwareDiagnostics(
-                    Dev, &layout, lastServiceRc, applicationMessages);
-                return STATUS_DEVICE_PROTOCOL_ERROR;
-            }
-        } else if (rc != NTASI_RTKIT_RUNTIME_OK &&
-                   rc != NTASI_RTKIT_RUNTIME_NO_MESSAGE) {
-            AgxkmdCaptureFirmwareDiagnostics(
-                Dev, &layout, lastServiceRc, applicationMessages);
-            return AgxkmdRtkitStatusToNtStatus(rc);
-        }
-        KeStallExecutionProcessor(1);
+    if (observed < 0 || published < 0 ||
+        observed >= (LONG)channel->message_count ||
+        published >= (LONG)channel->message_count ||
+        published != (LONG)Dev->DeviceControlInitExpected ||
+        observed > published) {
+        AgxkmdCaptureFirmwareDiagnostics(
+            Dev, &layout, NTASI_RTKIT_RUNTIME_NO_MESSAGE, 0u);
+        return STATUS_DEVICE_PROTOCOL_ERROR;
     }
-    AgxkmdCaptureFirmwareDiagnostics(
-        Dev, &layout, lastServiceRc, applicationMessages);
-    return STATUS_IO_TIMEOUT;
+    if (observed != (LONG)Dev->DeviceControlInitExpected)
+        return STATUS_PENDING;
+
+    if (InterlockedCompareExchange(
+            &Dev->DeviceControlInitPending, 2, 1) == 1) {
+        AgxkmdFirmwareStepReached(
+            Dev, APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                   "AppleAgxGpu: asynchronous DeviceControl Initialize "
+                   "consumed at token %lu\n",
+                   (ULONG)Dev->DeviceControlInitExpected);
+        (VOID)InterlockedExchange(&Dev->DeviceControlInitPending, 0);
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -596,7 +605,7 @@ AgxkmdFirmwareBootFail(PAGXKMD_DEVICE_CONTEXT Dev, NTSTATUS Status,
     NTSTATUS heapStatus;
     int layoutRc;
 
-    /* Snapshot every live post-ASC failure, not just the DeviceControl wait.
+    /* Snapshot every live post-ASC failure, not just DeviceControl progress.
      * Cap-13 hardware proved that merely creating the WDF mailbox object can
      * move an otherwise-identical cold boot from KickFW back to the RTKit
      * handshake. Capture the runtime/ASC/UAT boundary before shutdown erases
@@ -661,6 +670,8 @@ AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev)
     if (Dev == NULL)
         return STATUS_INVALID_PARAMETER;
     Dev->FirmwareBooted = FALSE;
+    (VOID)InterlockedExchange(&Dev->DeviceControlInitPending, 0);
+    Dev->DeviceControlInitExpected = 0;
     RtlZeroMemory(&handoffStamp, sizeof(handoffStamp));
 
     /*
@@ -767,15 +778,14 @@ AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev)
      * ever drains, and the ASC-v4 mailbox has no ack register other than the
      * drain -- the level line would assert and stay asserted forever.
      *
-     * THE BOUNDARY IS THE COMPLETED BOOT, NOT THE ASC START. Every step below
-     * is synchronous MMIO/DRAM polling on this thread; none of them needs the
-     * ISR, and the ISR could not help even if it were connected, because
-     * AgxkmdEvtInterruptIsr self-gates on Dev->FirmwareBooted (completion.c)
-     * which is not set until the very last line of this function. So a run
-     * that AgxMaxFirmwareStep stops short of DEVCTRL_INITIALIZED never wants
-     * an interrupt object at all, and PrepareHardware is asked not to create
-     * one -- which is also what lets such a run fail OPEN and reach Started
-     * instead of code 10.
+     * THE BOUNDARY IS THE COMPLETE BOOT PATH, NOT THE ASC START. The path
+     * through KickFW is synchronous, but DeviceControl Initialize consumption
+     * is not: current Asahi returns immediately and lets firmware advance the
+     * ring while the interrupt path is live. FirmwareBooted is therefore set
+     * after KickFW, and the passive mailbox path observes the final token.
+     * A run whose AgxMaxFirmwareStep stops short of DEVCTRL_INITIALIZED still
+     * never wants an interrupt object; PrepareHardware omits it and that run
+     * can fail open without connecting AIC line 1146 to an unowned peer.
      *
      * PrepareHardware evaluates the identical two-part predicate (the
      * calibration validator above plus this gate query), so on any coherent
@@ -952,11 +962,15 @@ AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev)
         return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,
                                       "step-gate:DevCtrl-initialize");
 
-    status = AgxkmdWaitForDeviceControlInitialize(Dev);
-    if (!NT_SUCCESS(status))
-        return AgxkmdFirmwareBootFail(Dev, status, "DevCtrl-initialize");
-    AgxkmdFirmwareStepReached(Dev,
-                              APPLE_AGX_GPU_FW_STEP_DEVCTRL_INITIALIZED);
+    /* Current Linux Asahi returns from GPU-manager init immediately after
+     * KickFW.  DeviceControl Initialize consumption is asynchronous and may
+     * occur only after the host interrupt path is live.  Observe once without
+     * polling; the mailbox work item, settle timer, and first hardware
+     * publication recheck the exact token. */
+    status = AgxkmdFirmwareObserveDeviceControlInitialize(Dev);
+    if (status != STATUS_SUCCESS && status != STATUS_PENDING)
+        return AgxkmdFirmwareBootFail(Dev, status,
+                                      "DevCtrl-initialize-observe");
     Dev->FirmwareBooted = TRUE;
     return STATUS_SUCCESS;
 }
