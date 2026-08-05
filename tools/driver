@@ -30,6 +30,7 @@ DRIVERS = {
     "i2c": "AppleI2c",
     "isp": "AppleIsp",
     "kbd-backlight": "AppleKbdBacklight",
+    "lid-angle": "AppleLidAngle",
     "mca-audio": "AppleMcaAudio",
     "mtp-hid": "AppleMtpHid",
     "nvme": "AppleNvme",
