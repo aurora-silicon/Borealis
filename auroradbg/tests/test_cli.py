@@ -123,6 +123,26 @@ class CliDefaultsTests(unittest.TestCase):
         self.assertEqual(execute(args, client), {"lines": ["ok"]})
         client.request.assert_called_once_with("boot.tail", {"lines": 12})
 
+    def test_hv_state_requests_all_cpu_symbolized_capture(self):
+        client = Mock()
+        client.request.return_value = {"value": {"cpus": []}}
+        args = build_parser().parse_args([
+            "hv", "state", "--all", "--symbols", "--max-frames", "32",
+            "--timeout", "240",
+        ])
+
+        self.assertEqual(execute(args, client), {"value": {"cpus": []}})
+        client.request.assert_called_once_with(
+            "hv.call",
+            {
+                "scope": "debug",
+                "method": "win_cpu_states",
+                "args": [True, 32],
+                "timeout": 240.0,
+            },
+            timeout=240.0,
+        )
+
     def test_boot_exact_artifact_paths_are_rpc_strings(self):
         client = Mock()
         client.request.return_value = {"valid": True}

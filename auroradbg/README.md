@@ -186,6 +186,11 @@ Two debugger transports are available:
   and the agent cannot share a byte stream and abg refuses to pretend
   otherwise. Active ACK/break-in behavior remains experimental until its
   documented protocol assumptions are verified on this target.
+- `abg windbg start` runs Microsoft's headless `kd.exe`/DbgEng client inside a
+  separate Windows QEMU VM. COM1 is the raw KD stream; COM2 is a separate JSON
+  control socket. Use `--target qemu` for a second Windows VM or `--target mac`
+  for the physical Mac vUART. The simple setup and command examples are in
+  [docs/WINDBG.md](docs/WINDBG.md).
 
 ## Native Mu builds
 

@@ -145,6 +145,7 @@ abg m1n1 call {iface|p|u} METHOD [ARG ...] [--kw NAME=JSON ...] [--timeout SEC]
 ```text
 abg hv status|methods|break|continue|exit|reboot
 abg hv stack [--frame FRAME]
+abg hv state --all [--symbols|--no-symbols] [--max-frames N] [--timeout SEC]
 abg hv eval 'PYTHON' [--timeout SEC]
 abg hv call {iface|p|u|hv|fault|debug|storage|xfer} METHOD [ARG ...] [--kw NAME=JSON ...] [--timeout SEC]
 abg hv gdb start [--socket PATH]
@@ -156,6 +157,15 @@ a running guest, `methods`, `call`, `eval`, `stack`, and GDB-control calls use
 a temporary pause and resume exactly once. Only `hv break` intentionally leaves
 the guest paused; a pre-existing fault pause is always preserved.
 `storage` exposes the compact Windows boot-storage policy and loaded-module identity.
+
+`hv state --all` captures every active guest CPU while preserving the existing
+pause state. It temporarily pauses a running guest, switches through each
+active CPU, records the full register context, exception state, DAIF masks,
+and a bounded frame-pointer backtrace, then restores the originally selected
+CPU. With `--symbols` (the default), guest PCs and backtrace addresses are
+resolved through the running Windows kernel/module PDBs; `--no-symbols` keeps
+the capture raw. The command is read-only and never resumes, reboots, or
+recovers a pre-existing paused guest.
 
 ## Windows
 
@@ -211,6 +221,27 @@ abg windows kd decode [CAPTURE]
 ```
 
 Default `127.0.0.1:50000`. KD exclusively owns vUART until stopped. Raw traffic is captured.
+
+## Headless WinDbg
+
+For a full DbgEng session inside a Windows debugger VM, read
+`docs/WINDBG.md`. The short form is:
+
+```sh
+abg windbg start --target qemu \
+  --debugger-disk windows-debugger.qcow2 \
+  --target-disk windows-target.qcow2 \
+  --debugger-firmware edk2-aarch64-code.fd
+abg windbg exec 'lm'
+abg windbg events --wait 2
+abg windbg stop
+```
+
+The debugger VM's Windows-side `aurora-windbg-agent.ps1` launches Microsoft's
+headless `kd.exe`/DbgEng client. QEMU COM1 carries KD bytes; a separate local
+TCP port carries JSON control messages by default (serial `COM2` is an
+explicit alternative). The same debugger VM can attach to the physical Mac
+target with `--target mac`.
 
 ## VDM
 

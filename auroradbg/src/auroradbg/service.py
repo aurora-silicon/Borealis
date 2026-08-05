@@ -22,6 +22,7 @@ from .source_revision import package_source_revision
 from .ssh_transport import SshTransport
 from .vdm import VdmClient
 from .windows import WindowsFacade
+from .windbg import WindbgManager
 from .values import decode_typed
 
 
@@ -83,6 +84,7 @@ class AuroraService:
             enabled=config.ssh_enabled,
         )
         self.windows = WindowsFacade(self.hv, self.serial, self.ssh)
+        self.windbg = WindbgManager(config, self.serial, events=self.events)
         self.vdm = VdmClient(config.vdm_socket)
         self.mu = MuBuilder(config)
         self._shutdown_requested_at: float | None = None
@@ -100,6 +102,8 @@ class AuroraService:
 
     def stop(self):
         self.events.publish("service.stopping", {"pid": os.getpid()})
+        if getattr(self, "windbg", None) is not None:
+            self.windbg.stop()
         self.m1n1.stop()
         self.serial.stop()
 
@@ -112,6 +116,7 @@ class AuroraService:
             "hv.status", "hv.methods", "hv.call", "hv.eval", "hv.pause", "hv.continue", "hv.exit", "hv.reboot",
             "windows.status", "windows.ping", "windows.agent", "windows.agent.update", "windows.bluetooth", "windows.ps", "windows.run", "windows.shutdown", "windows.push", "windows.pull",
             "windows.diagnostics", "windows.debug", "windows.kd.start", "windows.kd.stop", "windows.kd.status", "windows.kd.decode",
+            "windbg.start", "windbg.stop", "windbg.status", "windbg.exec", "windbg.break", "windbg.continue", "windbg.events",
             "vdm.status", "vdm.request",
             "mu.profiles", "mu.doctor", "mu.build",
             "boot.profiles", "boot.validate", "boot.prepare", "boot.start", "boot.run", "boot.status", "boot.tail", "boot.wait",
@@ -131,6 +136,11 @@ class AuroraService:
             and serial["agent_ready_at"] >= boot.get("started_at", float("inf"))
         ):
             boot = dict(boot, state="running", outcome="windows")
+        windbg = (
+            self.windbg.status()
+            if getattr(self, "windbg", None) is not None
+            else {"state": "unmanaged"}
+        )
         return {
             "service": {
                 "pid": os.getpid(),
@@ -148,7 +158,8 @@ class AuroraService:
             },
             "events": self.events.status(),
             "m1n1": self.m1n1.status(), "hypervisor": hv, "windows_serial": serial,
-            "boot": boot, "vdm": self.vdm.status(), "config": self.config.public(),
+            "boot": boot, "windbg": windbg,
+            "vdm": self.vdm.status(), "config": self.config.public(),
         }
 
     def _require_current_source(self, method: str) -> None:
@@ -225,7 +236,7 @@ class AuroraService:
         params = decode_typed(params)
         if method in {
             "boot.validate", "boot.prepare", "boot.start", "boot.run",
-            "mu.build", "m1n1.build",
+            "mu.build", "m1n1.build", "windbg.start",
         }:
             self._require_current_source(method)
         if method == "system.status": return self.status()
@@ -365,6 +376,16 @@ class AuroraService:
         if method == "windows.kd.stop": return self.serial.kd_stop()
         if method == "windows.kd.status": return self.serial.kd_status()
         if method == "windows.kd.decode": return self.windows.kd_decode(Path(params["path"]) if params.get("path") else None)
+        if method == "windbg.start": return self.windbg.start(params)
+        if method == "windbg.stop": return self.windbg.stop()
+        if method == "windbg.status": return self.windbg.status()
+        if method == "windbg.exec": return self.windbg.execute(params["command"], timeout=float(params.get("timeout", 120)))
+        if method == "windbg.break": return self.windbg.break_in()
+        if method == "windbg.continue": return self.windbg.continue_run()
+        if method == "windbg.events":
+            return self.windbg.events_snapshot(
+                limit=int(params.get("limit", 100)), wait=float(params.get("wait", 0))
+            )
         if method == "vdm.status": return self.vdm.status()
         if method == "vdm.request": return self.vdm.request(params["command"])
         if method == "mu.profiles": return self.mu.profiles()

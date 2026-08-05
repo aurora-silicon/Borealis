@@ -142,7 +142,17 @@ class SerialAgentManager:
                 self._stop.wait(self.config.serial_poll_seconds)
                 continue
             try:
-                raw = self.port.readline()
+                # KD is a packet protocol, not a text stream.  A newline is
+                # neither required nor meaningful, and readline() can hold a
+                # complete packet until its timeout (or accidentally join
+                # multiple packets).  Drain whatever bytes are available and
+                # forward them unchanged while the exclusive bridge owns the
+                # vUART.  The agent mode keeps its line framing below.
+                if self.mode == "kd":
+                    available = getattr(self.port, "in_waiting", 0)
+                    raw = self.port.read(max(1, int(available)))
+                else:
+                    raw = self.port.readline()
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 self._close_port()

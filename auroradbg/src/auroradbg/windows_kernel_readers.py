@@ -549,6 +549,157 @@ def win_modules():
         print(f"{module['base']:#018x}-{module['base'] + module['size']:#018x} {module['name']}")
     return len(modules)
 
+def win_cpu_states(symbols=True, max_frames=16):
+    """Capture every active guest CPU with symbolized PC and backtrace.
+
+    This is read-only apart from the existing m1n1 debug CPU-context switch.
+    The caller must keep the guest paused while this function runs; the ABG
+    transient HV-call wrapper provides that pause and restores the original
+    running/paused state afterward.
+    """
+    if not isinstance(max_frames, int) or not 1 <= max_frames <= 128:
+        raise ValueError('max_frames must be between 1 and 128')
+
+    kernel_base = None
+    modules = []
+    symbol_error = None
+    if symbols:
+        try:
+            kernel_base, _ = _kernel_base()
+            modules = _loaded_modules(kernel_base)
+        except Exception as error:
+            symbol_error = f'{type(error).__name__}: {error}'
+
+    try:
+        cpu_ids = sorted({int(item.cpu_id) for item in hv.adt['/cpus']})
+    except Exception:
+        cpu_ids = [int(hv.ctx.cpu_id)]
+    if not cpu_ids:
+        cpu_ids = [int(hv.ctx.cpu_id)]
+
+    original_cpu = int(hv.ctx.cpu_id)
+    mode_names = {
+        0x0: 'EL0t', 0x4: 'EL1t', 0x5: 'EL1h',
+        0x8: 'EL2t', 0x9: 'EL2h', 0xD: 'EL3h',
+    }
+
+    def integer(value):
+        return int(getattr(value, 'value', value))
+
+    def symbol_for(address):
+        if not symbols:
+            return None
+        if kernel_base is not None:
+            try:
+                label = _symbolize(address, kernel_base, modules)
+                if label:
+                    return label
+            except Exception:
+                pass
+        try:
+            return hv.addr(address)
+        except Exception:
+            return None
+
+    def backtrace(ctx):
+        frames = []
+        frame = int(ctx.regs[29])
+        link = int(ctx.elr)
+        seen = set()
+        while len(frames) < max_frames and frame and frame not in seen:
+            seen.add(frame)
+            address = int(hv.unpac(link))
+            if frames:
+                address -= 4
+            frames.append({
+                'address': address,
+                'symbol': symbol_for(address),
+            })
+            try:
+                link_pa = hv.p.hv_translate(frame + 8)
+                frame_pa = hv.p.hv_translate(frame)
+                if not link_pa or not frame_pa:
+                    break
+                link = int(hv.unpac(hv.p.read64(link_pa)))
+                frame = int(hv.p.read64(frame_pa))
+            except Exception as error:
+                frames[-1]['unwind_error'] = f'{type(error).__name__}: {error}'
+                break
+        return frames
+
+    report = {
+        'original_cpu': original_cpu,
+        'kernel_base': kernel_base,
+        'symbols': bool(symbols and symbol_error is None),
+        'symbol_error': symbol_error,
+        'cpus': [],
+    }
+    try:
+        for cpu in cpu_ids:
+            try:
+                hv.cpu(cpu)
+                ctx = hv.ctx
+                spsr = integer(ctx.spsr)
+                pc = int(ctx.elr)
+                label = symbol_for(pc)
+                mode = spsr & 0xf
+                record = {
+                    'cpu': cpu,
+                    'pc': pc,
+                    'pc_symbol': label,
+                    'pc_phys': int(ctx.elr_phys or 0),
+                    'sp': [int(value) for value in ctx.sp],
+                    'sp_phys': int(ctx.sp_phys or 0),
+                    'fp': int(ctx.regs[29]),
+                    'spsr': spsr,
+                    'mode': mode_names.get(mode, f'0x{mode:x}'),
+                    'daif': {
+                        'D': bool(spsr & (1 << 9)),
+                        'A': bool(spsr & (1 << 8)),
+                        'I': bool(spsr & (1 << 7)),
+                        'F': bool(spsr & (1 << 6)),
+                    },
+                    'esr': integer(ctx.esr),
+                    'far': int(ctx.far),
+                    'far_phys': int(ctx.far_phys or 0),
+                    'capture_reason': getattr(getattr(hv, 'exc_reason', None), 'name', str(getattr(hv, 'exc_reason', ''))),
+                    'capture_code': getattr(getattr(hv, 'exc_code', None), 'name', str(getattr(hv, 'exc_code', ''))),
+                    'is_fault': bool(getattr(hv, 'is_fault', False)),
+                    'registers': {f'x{index}': int(value) for index, value in enumerate(ctx.regs)},
+                    'backtrace': backtrace(ctx),
+                }
+                if record['is_fault']:
+                    record['state'] = 'FAULT'
+                elif label and any(needle in label.lower() for needle in ('idle', 'wfi')):
+                    record['state'] = 'WFI/IDLE'
+                elif label and any(needle in label.lower() for needle in ('wait', 'flushprocesswritebuffers', 'spin')):
+                    record['state'] = 'WAIT/SPIN'
+                else:
+                    record['state'] = 'GUEST'
+            except Exception as error:
+                record = {
+                    'cpu': cpu,
+                    'state': 'UNAVAILABLE',
+                    'error': f'{type(error).__name__}: {error}',
+                }
+            report['cpus'].append(record)
+    finally:
+        try:
+            hv.cpu(original_cpu)
+        except Exception as error:
+            report['restore_error'] = f'{type(error).__name__}: {error}'
+
+    _say('CPU  STATE       PC                         SYMBOL')
+    _say('---  ----------  -------------------------  ------------------------------')
+    for record in report['cpus']:
+        _say(
+            f"{record['cpu']:>3}  {record['state']:<10}  "
+            f"{record.get('pc', 0):#018x}  {record.get('pc_symbol') or record.get('error', '')}"
+        )
+    if symbol_error:
+        _say(f'Symbols unavailable: {symbol_error}')
+    return report
+
 def win_threads(pattern=None, limit=30):
     """Print saved System-thread waits from the most recent win_snap()."""
     if not _previous_snapshot:
@@ -1725,7 +1876,7 @@ def win_msi_ports(ports=None, vectors=32):
             print(f'      msimap[0..{vectors - 1}] = 0x80000000|i (identity, ok)')
     return report
 _MSI_HALEXT_MODULE = 'HalExtAppleInterruptController'
-_MSI_HALEXT_COUNTERS = ('gNtasiMsiBankActive', 'gNtasiMsiProfileGeneration', 'gNtasiMsiProfileChipId', 'gNtasiMsiProfileNrIrq', 'gNtasiMsiProfileMismatchCount', 'gNtasiMsiSetLineStateCount', 'gNtasiMsiSetLineStateLastLine', 'gNtasiMsiSetLineStateLastEnabled', 'gNtasiMsiSetLineStateLastTargetMask', 'gNtasiMsiEnabledMask', 'gNtasiMsiEventCount', 'gNtasiMsiEventLastLine', 'gNtasiMsiEventCpuMask', 'gNtasiForwardSent', 'gNtasiForwardDispatched', 'gNtasiForwardDropped', 'gNtasiProgress', 'gNtasiTraceIndex', 'gNtasiReconcileRepairs', 'gNtasiReconcileLastRepairLine', 'gNtasiReconcileSweeps', 'gNtasiAliasSnapshotCount', 'gNtasiAliasSnapshotTruncated', 'gNtasiLineStateAdmitCount', 'gNtasiLineStateAdmitDisabled', 'gNtasiLineStateAdmitUnknownPolarity', 'gNtasiLineStateRejectCount', 'gNtasiLineStateRejectLastLine', 'gNtasiLineStateRejectLastTrigger', 'gNtasiLineStateRejectLastPolarity', 'gNtasiLineStateRejectLastFlags')
+_MSI_HALEXT_COUNTERS = ('gNtasiMsiBankActive', 'gNtasiMsiProfileGeneration', 'gNtasiMsiProfileChipId', 'gNtasiMsiProfileNrIrq', 'gNtasiMsiProfileMismatchCount', 'gNtasiMsiSetLineStateCount', 'gNtasiMsiSetLineStateLastLine', 'gNtasiMsiSetLineStateLastEnabled', 'gNtasiMsiSetLineStateLastTargetMask', 'gNtasiMsiEnabledMask', 'gNtasiMsiEventCount', 'gNtasiMsiEventLastLine', 'gNtasiMsiEventCpuMask', 'gNtasiAicAcceptCount', 'gNtasiAicAcceptHardwareCount', 'gNtasiAicAcceptTimerCount', 'gNtasiAicAcceptIpiCount', 'gNtasiAicAcceptSpuriousCount', 'gNtasiAicAcceptFatalCount', 'gNtasiAicBridgeCount', 'gNtasiAicTimerEoiCount', 'gNtasiAicHardwareEoiCount', 'gNtasiAicIpiEoiCount', 'gNtasiAicIpiReplayCount', 'gNtasiAicEoiCount', 'gNtasiAicEoiSuccessCount', 'gNtasiAicEoiNoDepthCount', 'gNtasiAicEoiMismatchCount', 'gNtasiAicEoiOutOfOrderCount', 'gNtasiAicEoiCompleteErrorCount', 'gNtasiAicAcceptLastCpu', 'gNtasiAicAcceptLastDepth', 'gNtasiAicAcceptLastRaw', 'gNtasiAicAcceptLastLine', 'gNtasiAicAcceptLastResult', 'gNtasiAicEoiLastCpu', 'gNtasiAicEoiLastDepth', 'gNtasiAicEoiLastRaw', 'gNtasiAicEoiLastExpectedRaw', 'gNtasiAicEoiLastMatchIndex', 'gNtasiForwardSent', 'gNtasiForwardDispatched', 'gNtasiForwardDropped', 'gNtasiProgress', 'gNtasiTraceIndex', 'gNtasiReconcileRepairs', 'gNtasiReconcileLastRepairLine', 'gNtasiReconcileSweeps', 'gNtasiAliasSnapshotCount', 'gNtasiAliasSnapshotTruncated', 'gNtasiLineStateAdmitCount', 'gNtasiLineStateAdmitDisabled', 'gNtasiLineStateAdmitUnknownPolarity', 'gNtasiLineStateRejectCount', 'gNtasiLineStateRejectLastLine', 'gNtasiLineStateRejectLastTrigger', 'gNtasiLineStateRejectLastPolarity', 'gNtasiLineStateRejectLastFlags')
 _MSI_HALEXT_ANCHOR = 'gNtasiMsiProfileExpectedNrIrq'
 _MSI_HALEXT_ANCHOR_VALUE = 1961
 _MSI_HALEXT_TRACE = 'gNtasiTrace'

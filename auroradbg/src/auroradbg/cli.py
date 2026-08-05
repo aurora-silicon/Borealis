@@ -403,6 +403,11 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_parser("break")
     h.add_parser("reboot")
     bt = h.add_parser("stack"); bt.add_argument("--frame", type=_value)
+    state = h.add_parser("state", help="capture all guest CPU states and symbolized backtraces")
+    state.add_argument("--all", action="store_true", help="inspect every active guest CPU (the default)")
+    state.add_argument("--symbols", action=argparse.BooleanOptionalAction, default=True)
+    state.add_argument("--max-frames", type=int, default=16)
+    state.add_argument("--timeout", type=float, default=180)
     gdb = h.add_parser("gdb")
     gdb_sub = gdb.add_subparsers(dest="gdb_command", required=True)
     gdb_start = gdb_sub.add_parser("start"); gdb_start.add_argument("--socket", default="/tmp/auroradbg-gdb.sock")
@@ -440,6 +445,51 @@ def build_parser() -> argparse.ArgumentParser:
     kd_start = kd_sub.add_parser("start"); kd_start.add_argument("--host", default="127.0.0.1"); kd_start.add_argument("--port", type=int, default=50000)
     kd_sub.add_parser("stop"); kd_sub.add_parser("status")
     kd_decode = kd_sub.add_parser("decode"); kd_decode.add_argument("capture", nargs="?", type=Path)
+
+    windbg = commands.add_parser(
+        "windbg",
+        help="run headless WinDbg/DbgEng in a Windows QEMU debugger VM",
+    )
+    wb = windbg.add_subparsers(dest="windbg_command", required=True)
+    wb_start = wb.add_parser("start")
+    wb_start.add_argument("--target", choices=("mac", "qemu"), default="mac")
+    wb_start.add_argument("--debugger-disk", type=Path, required=True)
+    wb_start.add_argument("--debugger-firmware", type=Path, required=True)
+    wb_start.add_argument("--target-disk", type=Path)
+    wb_start.add_argument("--target-firmware", type=Path)
+    wb_start.add_argument("--qemu")
+    wb_start.add_argument("--target-qemu")
+    wb_start.add_argument("--accel", choices=("hvf", "tcg"), default="hvf")
+    wb_start.add_argument(
+        "--kernel-irqchip", choices=("auto", "on", "off"), default="auto",
+        help="HVF GIC setting; auto uses off for the patched Asahi QEMU build",
+    )
+    wb_start.add_argument("--memory", default="4G", help="memory for both VMs unless overridden")
+    wb_start.add_argument("--target-memory")
+    wb_start.add_argument("--smp", type=int, default=2, help="CPUs for both VMs unless overridden")
+    wb_start.add_argument("--target-smp", type=int)
+    wb_start.add_argument("--kd-port", type=int, default=50000)
+    wb_start.add_argument("--control-port", type=int, default=50001)
+    wb_start.add_argument("--guest-control-port", type=int, default=5959)
+    wb_start.add_argument(
+        "--control-transport", choices=("serial", "tcp"), default="tcp",
+        help="debugger-agent control path; TCP is the normal Windows virt path",
+    )
+    wb_start.add_argument("--control-socket", type=Path)
+    wb_start.add_argument("--target-socket", type=Path)
+    wb_start.add_argument("--symbols")
+    wb_start.add_argument("--agent-timeout", type=float, default=180)
+    wb_start.add_argument("--qemu-arg", action="append", default=[])
+    wb.add_parser("status")
+    wb.add_parser("stop")
+    wb_exec = wb.add_parser("exec", help="send one command to the live debugger")
+    wb_exec.add_argument("command")
+    wb_exec.add_argument("--timeout", type=float, default=120)
+    wb.add_parser("break", help="break into the target")
+    wb.add_parser("continue", help="continue the target")
+    wb_events = wb.add_parser("events", help="show debugger output events")
+    wb_events.add_argument("--limit", type=int, default=100)
+    wb_events.add_argument("--wait", type=float, default=0)
 
     usb4 = commands.add_parser(
         "usb4",
@@ -564,6 +614,13 @@ def execute(args, client: Client):
         if name == "break": return client.request("hv.pause")
         if name == "reboot": return client.request("hv.reboot")
         if name == "stack": return client.request("hv.call", {"scope": "hv", "method": "bt", "args": [] if args.frame is None else [args.frame]})
+        if name == "state":
+            return client.request("hv.call", {
+                "scope": "debug",
+                "method": "win_cpu_states",
+                "args": [args.symbols, args.max_frames],
+                "timeout": args.timeout,
+            }, timeout=args.timeout)
         if name == "call": return client.request("hv.call", {"scope": args.scope, "method": args.method, "args": args.args, "kwargs": _kwargs(args.kw), "timeout": args.timeout})
         if name == "eval": return client.request("hv.eval", {"code": args.code, "timeout": args.timeout})
         if name == "gdb":
@@ -605,6 +662,39 @@ def execute(args, client: Client):
             else:
                 params = {}
             return client.request(f"windows.kd.{args.kd_command}", params)
+    if args.command == "windbg":
+        name = args.windbg_command
+        if name == "start":
+            return client.request("windbg.start", {
+                "target": args.target,
+                "debugger_disk": str(args.debugger_disk),
+                "debugger_firmware": str(args.debugger_firmware),
+                "target_disk": str(args.target_disk) if args.target_disk else None,
+                "target_firmware": str(args.target_firmware) if args.target_firmware else None,
+                "qemu": args.qemu,
+                "target_qemu": args.target_qemu,
+                "accel": args.accel,
+                "kernel_irqchip": args.kernel_irqchip,
+                "memory": args.memory,
+                "target_memory": args.target_memory,
+                "smp": args.smp,
+                "target_smp": args.target_smp,
+                "kd_port": args.kd_port,
+                "control_port": args.control_port,
+                "guest_control_port": args.guest_control_port,
+                "control_transport": args.control_transport,
+                "control_socket": str(args.control_socket) if args.control_socket else None,
+                "target_socket": str(args.target_socket) if args.target_socket else None,
+                "symbols": args.symbols,
+                "agent_timeout": args.agent_timeout,
+                "qemu_args": args.qemu_arg,
+            }, timeout=args.agent_timeout + 30)
+        if name in ("status", "stop", "break", "continue"):
+            return client.request(f"windbg.{name}")
+        if name == "exec":
+            return client.request("windbg.exec", {"command": args.command, "timeout": args.timeout}, timeout=args.timeout + 10)
+        if name == "events":
+            return client.request("windbg.events", {"limit": args.limit, "wait": args.wait}, timeout=args.wait + 10)
     if args.command == "usb4":
         name = args.usb4_command
         if name == "preflight":
