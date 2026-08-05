@@ -3061,35 +3061,92 @@ BuildJoinOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t *Ssid,
 {
     static const char kName[] = "join";
     size_t name_len = sizeof(kName);
-    uint8_t body[65];
+    /*
+     * ==================================================================
+     * CORRECTED 0.32.0.0: THIS STRUCT WAS FIVE BYTES SHORT AND EVERY
+     * FIELD AFTER scan_type WAS AT THE WRONG OFFSET.
+     * ==================================================================
+     *
+     * The wire struct is brcmf_ext_join_params_le (fwil_types.h:721):
+     *
+     *     struct brcmf_ssid_le          ssid_le;   36 bytes  @ 0
+     *     struct brcmf_join_scan_params_le scan_le; 20 bytes  @ 36
+     *     struct brcmf_assoc_params_le  assoc_le;  12 + flex  @ 56
+     *
+     * and the two sub-structs (fwil_types.h:688 and :590) are:
+     *
+     *     scan_le:  u8 scan_type; u8 PAD[3]; __le32 nprobes;
+     *               __le32 active_time; __le32 passive_time;
+     *               __le32 home_time;                        -> 20
+     *     assoc_le: u8 bssid[6]; __le16 bssid_cnt;
+     *               __le32 chanspec_num; __le16 chanspec_list[]; -> 12 + n*2
+     *
+     * The previous version of this function omitted BOTH the 3-byte PAD
+     * after scan_type AND the 2-byte bssid_cnt, producing a 65-byte body
+     * where firmware expects 70. Firmware parses this positionally, so the
+     * consequences were not subtle: nprobes and all three dwell times were
+     * read 3 bytes early, and the BSSID firmware read started 3 bytes before
+     * ours and ran into chanspec_num. A targeted join could not have worked,
+     * and a wildcard join would have been issued with garbage dwell times.
+     *
+     * Neither omission was ever exercised, because this driver has never
+     * reached a join on hardware -- which is exactly why it survived: an
+     * unreachable code path gets no feedback. It is now pinned by
+     * TestExtendedJoinLayout() in AppleBcmWifiProtocolTests.c, offset by
+     * offset, against the struct definitions above.
+     *
+     * STILL OPEN, AND DELIBERATELY NOT GUESSED AT: brcmfmac picks between
+     * this v0 layout and brcmf_ext_join_params_v1_le (fwil_types.h:728, which
+     * prepends __le16 version + 2 pad and uses the versioned assoc params) by
+     * probing the "join_ver" iovar and wlc_ver at feature.c:363-392. This
+     * driver has never read either register, so it cannot know which this
+     * firmware wants, and v0 is what it has always assumed. If a join is
+     * accepted but never associates, that probe is the first thing to add.
+     */
+    uint8_t body[70];
     size_t offset = 0;
 
     if (SsidLength > APPLE_BCM_WIFI_SSID_MAX_LEN)
         return 0;
     memset(body, 0, sizeof(body));
+
+    /* ssid_le: __le32 SSID_len; u8 SSID[32]; */
     AppleBcmWriteLe32(body + offset, (uint32_t)SsidLength);
     offset += 4;
     memcpy(body + offset, Ssid, SsidLength);
     offset += APPLE_BCM_WIFI_SSID_MAX_LEN;
-    body[offset] = 0; /* scan_type: 0 = default */
+
+    /* scan_le */
+    body[offset] = 0; /* scan_type: 0 = use default */
     offset += 1;
+    offset += 3; /* PAD[3] -- omitted before 0.32.0.0 */
     AppleBcmWriteLe32(body + offset, 0xffffffffu); /* nprobes: -1 default */
     offset += 4;
-    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* active_time: -1 default */
+    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* active_time: -1 */
     offset += 4;
-    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* passive_time: -1 default */
+    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* passive_time: -1 */
     offset += 4;
-    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* home_time: -1 default */
+    AppleBcmWriteLe32(body + offset, 0xffffffffu); /* home_time: -1 */
     offset += 4;
+
+    /* assoc_le */
     if (HaveBssid)
         memcpy(body + offset, Bssid, 6);
     else
-        memset(body + offset, 0xff, 6); /* wildcard: let firmware select */
+        /* brcmf_joinscan_set_bssid() (join_param.c:34-41) uses the BROADCAST
+         * address for "any BSS", not zeros. A zero BSSID is a real address as
+         * far as the matcher is concerned. */
+        memset(body + offset, 0xff, 6);
     offset += 6;
+    AppleBcmWriteLe16(body + offset, 0); /* bssid_cnt: 0 = single bssid */
+    offset += 2;
     AppleBcmWriteLe32(body + offset, 0); /* chanspec_num: 0 = all channels */
     offset += 4;
-    AppleBcmWriteLe16(body + offset, 0); /* chanspec_list[0] padding */
+    AppleBcmWriteLe16(body + offset, 0); /* chanspec_list[0], unused */
     offset += 2;
+
+    if (offset != sizeof(body))
+        return 0;
 
     Op->command = APPLE_BCM_WIFI_C_SET_VAR;
     memcpy(Op->payload, kName, name_len);
@@ -3133,6 +3190,18 @@ AppleBcmWifiBuildConnectSequence(const uint8_t *Ssid, size_t SsidLength,
         wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
         wpa_auth = APPLE_BCM_WIFI_WPA3_AUTH_SAE_PSK;
         break;
+    case APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST:
+        /*
+         * The host supplicant owns the passphrase. Being GIVEN one here is a
+         * caller bug, not something to quietly ignore: it would mean the WDI
+         * layer had extracted key material from a connect request that
+         * structurally cannot carry any.
+         */
+        if (Psk != NULL || PskLength != 0)
+            return 0;
+        wsec = APPLE_BCM_WIFI_WSEC_AES_ENABLED;
+        wpa_auth = APPLE_BCM_WIFI_WPA2_AUTH_PSK;
+        break;
     default:
         return 0;
     }
@@ -3154,6 +3223,37 @@ AppleBcmWifiBuildConnectSequence(const uint8_t *Ssid, size_t SsidLength,
         n++;
         if (!BuildSetPmkOp(&Ops[n], Psk, PskLength))
             return 0;
+        n++;
+    } else if (Security == APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST) {
+        /*
+         * sup_wpa = 0, and this IS brcmfmac's own behaviour rather than a
+         * divergence.
+         *
+         * CORRECTED 2026-08-05, from the reference source rather than from
+         * memory: cfg80211.c:2270-2293 writes this iovar in BOTH directions.
+         * The `if (profile->use_fwsup != BRCMF_PROFILE_FWSUP_NONE)` arm writes
+         * 1; the else arm at cfg80211.c:2293 writes 0. brcmf_set_key_mgmt()
+         * resets use_fwsup to BRCMF_PROFILE_FWSUP_NONE unconditionally at
+         * cfg80211.c:1827, and for plain WPA2-PSK with no PSK handed down by
+         * the host it stays NONE -- so upstream running a host supplicant
+         * takes the else arm and writes exactly this.
+         *
+         * An earlier revision of this comment claimed brcmfmac "never writes
+         * 0" and justified the write as defensive. That was wrong and is
+         * corrected in place rather than deleted, because the reason it
+         * mattered still holds independently: the firmware session outlives a
+         * single association here (a device restart re-runs this path against
+         * a chip still running the image a previous instance downloaded), so
+         * a leftover sup_wpa=1 would leave firmware waiting for a PMK the
+         * host supplicant never sends. That presents as an association which
+         * completes and then passes no traffic.
+         *
+         * No PMK and no BRCMF_C_SET_WSEC_PMK: with a host supplicant that
+         * command is never issued at all, so the passphrase never reaches the
+         * chip. Windows derives the PTK/GTK and pushes them down through
+         * WDI_SET_ADD_CIPHER_KEYS -> AppleBcmWifiBuildAddCipherKeyOp().
+         */
+        IovarBuildLe32(&Ops[n], "sup_wpa", 0);
         n++;
     } else if (Security == APPLE_BCM_WIFI_SECURITY_WPA3_SAE) {
         if (!BuildSaePasswordOp(&Ops[n], Psk, PskLength))
@@ -3222,4 +3322,216 @@ AppleBcmWifiPollShouldDrain(int RingsLive, int FirmwareMayPost, int TokenTaken)
     if (!RingsLive || !FirmwareMayPost)
         return 0;
     return TokenTaken ? 1 : 0;
+}
+
+int
+AppleBcmWifiSizingQuirkPrecondition(int Bar0Mapped, uint32_t Bar0Length,
+                                    uint32_t RequiredLength,
+                                    uint32_t CommandStatus,
+                                    int ApertureAnswered)
+{
+    if (!Bar0Mapped)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_UNMAPPED;
+    if (Bar0Length < RequiredLength)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_TOO_SHORT;
+    if (CommandStatus == 0xffffffffu)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_CONFIG_ALL_ONES;
+    /* PCI COMMAND bit 1 == Memory Space Enable. */
+    if ((CommandStatus & 0x2u) == 0u)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_MEMORY_DECODE_OFF;
+    if (!ApertureAnswered)
+        return APPLE_BCM_WIFI_SIZING_QUIRK_APERTURE_SILENT;
+    return APPLE_BCM_WIFI_SIZING_QUIRK_OK;
+}
+
+/* ==========================================================================
+ * Cipher key programming (see AppleBcmWifiCore.h for the wire layout and the
+ * pairwise/group conventions this encodes)
+ * ========================================================================== */
+
+int
+AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
+                                size_t KeyLength, uint32_t Algo,
+                                enum apple_bcm_wifi_key_kind Kind,
+                                const uint8_t PeerMac[6], const uint8_t *Rsc,
+                                size_t RscLength,
+                                struct apple_bcm_wifi_iovar_op *Op)
+{
+    static const char name[] = "wsec_key";
+    const size_t name_len = sizeof(name); /* includes the NUL */
+    uint8_t *key;
+    uint32_t flags = 0;
+
+    if (Op == NULL || KeyData == NULL || KeyLength == 0 ||
+        KeyLength > APPLE_BCM_WIFI_MAX_KEY_LEN ||
+        KeyIndex >= APPLE_BCM_WIFI_MAX_DEFAULT_KEYS)
+        return 0;
+    if (Rsc != NULL && RscLength != 6u)
+        return 0;
+    switch (Algo) {
+    case APPLE_BCM_WIFI_CRYPTO_ALGO_WEP1:
+    case APPLE_BCM_WIFI_CRYPTO_ALGO_TKIP:
+    case APPLE_BCM_WIFI_CRYPTO_ALGO_WEP128:
+    case APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM:
+        break;
+    default:
+        /* CRYPTO_ALGO_OFF is a deletion, not an installation, and every other
+         * value is one this driver has not proven it can drive. Refuse rather
+         * than pass an unknown algorithm through to firmware. */
+        return 0;
+    }
+
+    if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE) {
+        int all_zero = 1;
+        size_t i;
+
+        if (PeerMac == NULL)
+            return 0;
+        for (i = 0; i < 6u; i++) {
+            if (PeerMac[i] != 0) {
+                all_zero = 0;
+                break;
+            }
+        }
+        /* An all-zero or multicast peer address on a pairwise key produces a
+         * key firmware accepts and never matches a frame against. Both are
+         * refusals, not silent corrections. */
+        if (all_zero || (PeerMac[0] & 0x01u) != 0)
+            return 0;
+    } else if (Kind != APPLE_BCM_WIFI_KEY_GROUP) {
+        return 0;
+    }
+
+    if (name_len + APPLE_BCM_WIFI_WSEC_KEY_LE_SIZE >
+        APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD)
+        return 0;
+
+    memset(Op->payload, 0, sizeof(Op->payload));
+    memcpy(Op->payload, name, name_len);
+    key = Op->payload + name_len;
+
+    AppleBcmWriteLe32(key + 0, KeyIndex);
+    AppleBcmWriteLe32(key + 4, (uint32_t)KeyLength);
+    memcpy(key + 8, KeyData, KeyLength);
+    AppleBcmWriteLe32(key + 112, Algo);
+    /* cfg80211.c:2599-2600: only a NON-ext (group/default) key is primary. */
+    if (Kind == APPLE_BCM_WIFI_KEY_GROUP)
+        flags = APPLE_BCM_WIFI_PRIMARY_KEY;
+    AppleBcmWriteLe32(key + 116, flags);
+
+    if (Rsc != NULL) {
+        /* cfg80211.c:2603-2613, byte order preserved exactly. */
+        uint32_t hi = ((uint32_t)Rsc[5] << 24) | ((uint32_t)Rsc[4] << 16) |
+                      ((uint32_t)Rsc[3] << 8) | (uint32_t)Rsc[2];
+        uint16_t lo = (uint16_t)(((uint16_t)Rsc[1] << 8) | (uint16_t)Rsc[0]);
+
+        AppleBcmWriteLe32(key + 132, 1u); /* iv_initialized */
+        AppleBcmWriteLe32(key + 140, hi);
+        AppleBcmWriteLe16(key + 144, lo);
+    }
+
+    if (Kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
+        memcpy(key + 156, PeerMac, 6u);
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    Op->payload_length =
+        (uint16_t)(name_len + APPLE_BCM_WIFI_WSEC_KEY_LE_SIZE);
+    return 1;
+}
+
+/* ==========================================================================
+ * Chanspec decoding (see AppleBcmWifiCore.h for the encoding and for why the
+ * caller must publish only what this returns)
+ * ========================================================================== */
+
+int
+AppleBcmWifiDecodeChanspec(uint16_t Chanspec,
+                           struct apple_bcm_wifi_chanspec *Out)
+{
+    uint16_t band;
+    uint16_t bw;
+
+    if (Out == NULL)
+        return 0;
+    memset(Out, 0, sizeof(*Out));
+    Out->raw = Chanspec;
+    Out->channel = (uint8_t)(Chanspec & APPLE_BCM_WIFI_CHANSPEC_CHAN_MASK);
+    if (Out->channel == 0)
+        return 0;
+
+    band = (uint16_t)(Chanspec & APPLE_BCM_WIFI_CHANSPEC_BAND_MASK);
+    switch (band) {
+    case 0x0000u:
+        Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_2GHZ;
+        break;
+    case 0xc000u:
+        Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_5GHZ;
+        break;
+    case 0x4000u:
+        Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_6GHZ;
+        break;
+    default:
+        /* 0x8000 is not an assigned band. */
+        Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_UNKNOWN;
+        return 0;
+    }
+
+    bw = (uint16_t)(Chanspec & APPLE_BCM_WIFI_CHANSPEC_BW_MASK);
+    /* The comparisons are against the reference's own constants, under the
+     * reference's own mask. See the (b) note in AppleBcmWifiCore.h: 0x0400
+     * (BW_10) and 0x0c00 (BW_40) have bits outside WL_CHANSPEC_BW_MASK and so
+     * are unreachable here, exactly as CHSPEC_IS10()/CHSPEC_IS40() are
+     * unreachable in brcmu_wifi.h. They are listed so the omission is visibly
+     * deliberate. */
+    switch (bw) {
+    case 0x0800u:
+        Out->width_mhz = 20u;
+        break;
+    case 0x2000u:
+        Out->width_mhz = 80u;
+        break;
+    case 0x2800u:
+        Out->width_mhz = 160u;
+        break;
+    default:
+        /* 0x0000 is BW_320 AND "no bits set"; 0x3000 is 80+80, which is not a
+         * single contiguous width. Neither can be published as a width. */
+        Out->width_mhz = 0u;
+        break;
+    }
+    return 1;
+}
+
+size_t
+AppleBcmWifiParseChanspecList(const uint8_t *Buffer, size_t Length,
+                              struct apple_bcm_wifi_chanspec *Out,
+                              size_t MaxOut)
+{
+    uint32_t count;
+    size_t written = 0;
+    size_t i;
+
+    if (Buffer == NULL || Out == NULL || MaxOut == 0 || Length < 4u)
+        return 0;
+    count = (uint32_t)Buffer[0] | ((uint32_t)Buffer[1] << 8) |
+            ((uint32_t)Buffer[2] << 16) | ((uint32_t)Buffer[3] << 24);
+    if (count == 0)
+        return 0;
+    /* The reply must actually contain the entries it claims. A count larger
+     * than the buffer is a malformed reply, not a truncated one to salvage. */
+    if ((uint64_t)count * 2u > (uint64_t)(Length - 4u))
+        return 0;
+
+    for (i = 0; i < (size_t)count && written < MaxOut; i++) {
+        uint16_t raw = (uint16_t)((uint16_t)Buffer[4 + i * 2] |
+                                  ((uint16_t)Buffer[5 + i * 2] << 8));
+
+        /* Undecodable entries are skipped, not published, and do not abort
+         * the rest of the list: firmware may report a chanspec shape this
+         * driver has no name for, and dropping one entry is correct where
+         * inventing one is not. */
+        if (AppleBcmWifiDecodeChanspec(raw, &Out[written]))
+            written++;
+    }
+    return written;
 }

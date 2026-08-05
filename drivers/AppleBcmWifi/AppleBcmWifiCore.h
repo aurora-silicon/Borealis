@@ -1654,15 +1654,55 @@ int AppleBcmWifiManifestVerifyRole(
 
 enum apple_bcm_wifi_security {
     APPLE_BCM_WIFI_SECURITY_OPEN = 0,
+    /*
+     * FIRMWARE-OFFLOADED supplicant: sup_wpa=1 plus the PSK pushed to the
+     * chip, which is brcmfmac's model when BRCMF_FEAT_FWSUP is present. This
+     * is NOT the model WiFiCx uses -- see _WPA2_PSK_HOST below -- and it is
+     * kept only because the builder and its tests document the contrast, and
+     * because a future AP/P2P role might want it.
+     */
     APPLE_BCM_WIFI_SECURITY_WPA2_PSK,
     APPLE_BCM_WIFI_SECURITY_WPA3_SAE,
+    /*
+     * ==================================================================
+     * WPA2-PSK WITH THE **HOST** SUPPLICANT. THIS IS THE WINDOWS MODEL.
+     * ==================================================================
+     *
+     * The choice between this and the firmware offload above was the open
+     * question in README.md, and the WDK settles it. Three independent facts,
+     * all from the pinned WDK's own headers:
+     *
+     *   1. WDI_TASK_CONNECT's parameter container carries authentication and
+     *      cipher SELECTORS and no key material of any kind
+     *      (TlvGenerated_.hpp:3995). There is nowhere in a connect request to
+     *      put a PSK or a PMK.
+     *   2. Keys arrive afterwards, separately, in WDI_SET_ADD_CIPHER_KEYS
+     *      (message id 29), whose container is nothing but key bytes
+     *      (TlvGenerated_.hpp:4359-4401). A driver that had given the PSK to
+     *      firmware would have nothing to do with them.
+     *   3. WIFI_ADAPTER_WAKE_CAPABILITIES declares FourWayHandshakeRequest --
+     *      a wake reason. The device WAKES THE HOST to run the handshake,
+     *      which is only meaningful if the host owns it.
+     *
+     * So Windows runs the 4-way handshake and pushes the derived PTK/GTK
+     * down; the firmware must be told the cipher and AKM but must NOT be
+     * given the passphrase, and must NOT be put into supplicant mode.
+     *
+     * The sequence is brcmfmac's connect minus exactly the offload steps: no
+     * "sup_wpa" = 1, no BRCMF_C_SET_WSEC_PMK. Keys are programmed later by
+     * AppleBcmWifiBuildAddCipherKeyOp().
+     */
+    APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST,
 };
 
 /* One IOVAR/FIL command ready to submit over the msgbuf IOCTL channel:
  * Command is a BRCMF_C_* id (SET_VAR for a named iovar, or a direct
  * command id such as SET_INFRA); Payload/PayloadLength is the exact byte
  * buffer to place at the IOCTL request's data pointer. */
-#define APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD 160u
+/* 192, not 160: the "wsec_key" iovar is 9 name bytes plus a 164-byte
+ * brcmf_wsec_key_le, and it shares this op type so that key installs can go
+ * through the same submission path as every other firmware command. */
+#define APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD 192u
 
 struct apple_bcm_wifi_iovar_op {
     uint32_t command;
@@ -1682,6 +1722,200 @@ size_t AppleBcmWifiBuildConnectSequence(
     struct apple_bcm_wifi_iovar_op *Ops, size_t MaxOps);
 /* disassoc, no iovar framing needed (direct command, empty payload). */
 void AppleBcmWifiBuildDisconnectOp(struct apple_bcm_wifi_iovar_op *Op);
+
+/*
+ * ---------------------------------------------------------------------
+ * CIPHER KEY PROGRAMMING -- the host-supplicant half of the association.
+ * ---------------------------------------------------------------------
+ *
+ * Ported from brcmf_cfg80211_add_key() (cfg80211.c:2549-2704) and
+ * send_key_to_dongle() (cfg80211.c), which converts struct brcmf_wsec_key to
+ * struct brcmf_wsec_key_le and sends it as the "wsec_key" iovar.
+ *
+ * The wire struct is fwil_types.h's brcmf_wsec_key_le, and its layout is
+ * load-bearing because it is full of explicit padding that the firmware reads
+ * positionally:
+ *
+ *     offset  size  field
+ *          0     4  index          key index (0..5)
+ *          4     4  len            key length in bytes
+ *          8    32  data           key material (WLAN_MAX_KEY_LEN == 32)
+ *         40    72  pad_1[18]
+ *        112     4  algo           CRYPTO_ALGO_*
+ *        116     4  flags          BRCMF_PRIMARY_KEY (1 << 1) or 0
+ *        120    12  pad_2[3]
+ *        132     4  iv_initialized
+ *        136     4  pad_3
+ *        140     4  rxiv.hi
+ *        144     2  rxiv.lo
+ *        146     2  (tail padding of the anonymous rxiv struct)
+ *        148     8  pad_4[2]
+ *        156     6  ea             peer MAC, pairwise keys only
+ *        162     2  (tail padding)
+ *        164        total
+ *
+ * THE PAIRWISE/GROUP DISTINCTION IS NOT A FLAG, IT IS TWO CONVENTIONS AT
+ * ONCE, and getting either half wrong installs a working-looking key that
+ * decrypts nothing:
+ *
+ *   pairwise  ea = the peer's MAC, flags = 0
+ *   group     ea = all zero,       flags = BRCMF_PRIMARY_KEY
+ *
+ * brcmfmac expresses this as `ext_key` (cfg80211.c:2585-2601): a key with a
+ * mac_addr that is not a WEP cipher is an "ext key", it gets the MAC copied
+ * into ea, and it does NOT get BRCMF_PRIMARY_KEY. Everything else does.
+ *
+ * The RSC (receive sequence counter) is six bytes on the wire and is
+ * unpacked into rxiv exactly as cfg80211.c:2603-2613 does -- note the byte
+ * order, which is neither plain LE nor plain BE over the six bytes:
+ *     hi = seq[5]<<24 | seq[4]<<16 | seq[3]<<8 | seq[2]
+ *     lo = seq[1]<<8  | seq[0]
+ * and iv_initialized is set only when a 6-byte RSC was supplied.
+ */
+#define APPLE_BCM_WIFI_WSEC_KEY_LE_SIZE 164u
+#define APPLE_BCM_WIFI_MAX_KEY_LEN 32u
+#define APPLE_BCM_WIFI_MAX_DEFAULT_KEYS 6u
+#define APPLE_BCM_WIFI_PRIMARY_KEY 0x2u /* BRCMF_PRIMARY_KEY, fwil_types.h:79 */
+
+/* brcmu_wifi.h:210-223. Only the two this driver can honestly claim are
+ * named; the rest exist so an unexpected value is not silently coerced. */
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_OFF 0u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_WEP1 1u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_TKIP 2u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_WEP128 3u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM 4u
+
+enum apple_bcm_wifi_key_kind {
+    APPLE_BCM_WIFI_KEY_PAIRWISE = 0,
+    APPLE_BCM_WIFI_KEY_GROUP = 1,
+};
+
+/*
+ * Builds the "wsec_key" iovar op for one key.
+ *
+ * KeyIndex   0..5 (BRCMF_MAX_DEFAULT_KEYS, cfg80211.h:90)
+ * KeyData    KeyLength bytes, 1..32
+ * Algo       APPLE_BCM_WIFI_CRYPTO_ALGO_*
+ * Kind       pairwise or group; decides ea and BRCMF_PRIMARY_KEY per above
+ * PeerMac    required for pairwise, ignored for group
+ * Rsc        NULL, or exactly 6 bytes
+ *
+ * Returns 1 and fills *Op, or 0 on any invalid combination -- including a
+ * pairwise key with no peer MAC, an all-zero peer MAC for a pairwise key, and
+ * a multicast peer MAC, each of which would install a key the firmware
+ * accepts and never uses.
+ */
+int AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
+                                    size_t KeyLength, uint32_t Algo,
+                                    enum apple_bcm_wifi_key_kind Kind,
+                                    const uint8_t PeerMac[6],
+                                    const uint8_t *Rsc, size_t RscLength,
+                                    struct apple_bcm_wifi_iovar_op *Op);
+
+
+/*
+ * ---------------------------------------------------------------------
+ * CHANSPEC DECODING -- the plumbing for band/PHY/channel publication.
+ * ---------------------------------------------------------------------
+ *
+ * WHY THIS EXISTS AND WHY IT PUBLISHES NOTHING BY ITSELF.
+ *
+ * WiFiCx wants a band list (WIFI_BAND_INFO: ValidPhyTypeList,
+ * ValidChannelTypes, ChannelWidthList) and a PHY list (WIFI_PHY_INFO with the
+ * data-rate table). This driver has always declined to supply them, on the
+ * grounds that a fabricated channel list is worse than an absent one --
+ * it invites the stack to ask for channels the firmware will reject and turns
+ * a missing capability into a scan that silently returns nothing. That
+ * judgement stands and is not being revisited.
+ *
+ * What was missing is the other half: a way to publish what the DEVICE says.
+ * The firmware's "chanspecs" iovar returns the regulatory-filtered channel
+ * list for the current locale as an array of 16-bit chanspecs, so the table
+ * can be MEASURED instead of invented. This function is the decoder for one
+ * such value; the caller queries the iovar, decodes each entry, and publishes
+ * only what came back. If the query fails, nothing is published and the
+ * adapter keeps the capabilities it has today -- fail-closed, by construction,
+ * because an empty output array is what a failed query produces.
+ *
+ * Encoding, from brcmu_wifi.h:43-67:
+ *
+ *   bits  7:0   channel number          (WL_CHANSPEC_CHAN_MASK  0x00ff)
+ *   bits  9:8   control sideband        (WL_CHANSPEC_CTL_SB_MASK 0x0300)
+ *   bits 13:11  bandwidth               (WL_CHANSPEC_BW_MASK    0x3800)
+ *   bits 15:14  band                    (WL_CHANSPEC_BAND_MASK  0xc000)
+ *
+ * The band encoding is NOT ordinal and is the trap in this format:
+ *   2G = 0x0000, 6G = 0x4000, 5G = 0xc000.
+ * 5G is the LARGEST value, and 0x8000 is not assigned. Sorting or comparing
+ * band values numerically produces nonsense.
+ *
+ * The bandwidth encoding is likewise not ordinal, and it has TWO problems --
+ * the second of which is in the reference header itself and was found by the
+ * host test for this function.
+ *
+ * (a) BW_320 = 0x0000 shares its encoding with "no bandwidth bits set", so a
+ *     zero bandwidth field cannot be distinguished from 320 MHz by inspecting
+ *     one chanspec. Reported as UNKNOWN rather than guessed either way.
+ *
+ * (b) WL_CHANSPEC_BW_MASK IS 0x3800 -- bits 13:11 -- BUT TWO OF THE VALUES IT
+ *     IS COMPARED AGAINST HAVE BITS OUTSIDE IT:
+ *         WL_CHANSPEC_BW_10 = 0x0400   (bit 10, entirely outside the mask)
+ *         WL_CHANSPEC_BW_40 = 0x0C00   (bit 10 + bit 11)
+ *     so `(chspec & WL_CHANSPEC_BW_MASK) == WL_CHANSPEC_BW_40` can never be
+ *     true, and CHSPEC_IS40() (brcmu_wifi.h:118-119) is therefore dead: a
+ *     40 MHz chanspec masks to 0x0800 and satisfies CHSPEC_IS20() instead.
+ *     Likewise CHSPEC_IS10() can never fire and a 10 MHz chanspec masks to
+ *     0x0000.
+ *
+ *     This decoder REPRODUCES that behaviour rather than correcting it,
+ *     because the whole value of porting is that the two agree: a chanspec
+ *     brcmfmac calls 20 MHz is called 20 MHz here. Correcting the mask
+ *     unilaterally would mean this driver publishing a 40 MHz capability on
+ *     the basis of a predicate no shipping driver evaluates the same way, on
+ *     hardware where none of it has been exercised. If a future measurement
+ *     shows the firmware really does emit 0x0C00 and really does mean 40 MHz,
+ *     that is the point to widen the mask -- with the measurement recorded.
+ */
+#define APPLE_BCM_WIFI_CHANSPEC_CHAN_MASK 0x00ffu
+#define APPLE_BCM_WIFI_CHANSPEC_CTL_SB_MASK 0x0300u
+#define APPLE_BCM_WIFI_CHANSPEC_BW_MASK 0x3800u
+#define APPLE_BCM_WIFI_CHANSPEC_BAND_MASK 0xc000u
+
+enum apple_bcm_wifi_chanspec_band {
+    APPLE_BCM_WIFI_BAND_UNKNOWN = 0,
+    APPLE_BCM_WIFI_BAND_2GHZ,
+    APPLE_BCM_WIFI_BAND_5GHZ,
+    APPLE_BCM_WIFI_BAND_6GHZ,
+};
+
+struct apple_bcm_wifi_chanspec {
+    uint16_t raw;
+    uint8_t channel;
+    /* enum apple_bcm_wifi_chanspec_band */
+    uint8_t band;
+    /* 0 when the width could not be determined -- see the BW_320 note. */
+    uint16_t width_mhz;
+};
+
+/* Decodes one chanspec. Returns 1 when the channel number and band are both
+ * meaningful (a zero channel number is refused: it is not a channel, and it
+ * is what a truncated or all-zero iovar reply looks like). width_mhz may be
+ * 0 on success; that is a known-unknown, not a failure. */
+int AppleBcmWifiDecodeChanspec(uint16_t Chanspec,
+                               struct apple_bcm_wifi_chanspec *Out);
+
+/*
+ * Decodes a whole "chanspecs" iovar reply: a little-endian __le32 count
+ * followed by that many __le16 chanspecs, which is the shape brcmfmac's
+ * BRCMF_C_GET_VAR reply carries for a list iovar. Writes at most MaxOut
+ * entries and returns the number written; returns 0 on any malformed reply
+ * (short buffer, count larger than the buffer can hold, or a count of zero),
+ * which is the fail-closed path -- a caller that publishes only what this
+ * returns cannot publish a fabricated table.
+ */
+size_t AppleBcmWifiParseChanspecList(const uint8_t *Buffer, size_t Length,
+                                     struct apple_bcm_wifi_chanspec *Out,
+                                     size_t MaxOut);
 
 /*
  * ---------------------------------------------------------------------
@@ -1797,5 +2031,79 @@ int AppleBcmWifiParseEvent(const uint8_t *Buffer, size_t Length,
  */
 int AppleBcmWifiPollShouldDrain(int RingsLive, int FirmwareMayPost,
                                 int TokenTaken);
+
+/* ==========================================================================
+ * THE TCM APERTURE SIZING QUIRK'S PRECONDITION GATE (0.32.0.0)
+ * ==========================================================================
+ *
+ * WHY A GATE AT ALL. 0.32.0.0 turned brcmf_pcie_attach()'s REG_BAR2_CONFIG
+ * write-back on by default, which puts MMIO on the ordinary boot path of the
+ * function whose BAR2 store wedged this machine on 2026-08-01 with no fault
+ * code and no record. A wedge is strictly worse than an abort -- it destroys
+ * the boot AND the evidence -- so the step has to be gated on conditions that
+ * are checked rather than assumed.
+ *
+ * WHAT THE GATE IS ACTUALLY WORTH, STATED HONESTLY. It cannot make an
+ * external abort survivable: an aborted MMIO read in a driver thread is a
+ * bugcheck on ARM64, and no gate changes that. What it CAN do is refuse to
+ * issue the access at all unless the aperture has already answered in THIS
+ * boot -- which converts "m1n1's tracer says BAR0+0x2000 is the PCIe2 core on
+ * macOS" into "this driver read that aperture eight times a moment ago and
+ * the machine is still running".
+ *
+ * AND THE MARGINAL RISK IS SMALLER THAN IT LOOKS, which is the part that
+ * justifies default-ON. AppleBcmWifiHwReadBar2ConfigReadOnly() ALREADY runs
+ * unconditionally on every start, immediately before this, and it already
+ * performs EIGHT writes to BAR0+0x2000+CONFIGADDR and EIGHT reads from
+ * BAR0+0x2000+CONFIGDATA -- the same aperture, the same page, the same two
+ * registers. MEASURED on start_generation 514 it returned
+ * {0x19, 0x8001f, 0, 0, 2, 0, 0xe, 0} -- plausible, not all-ones -- and the
+ * boot survived to publish the record. The quirk's entire marginal delta over
+ * what already happens is ONE additional write, to CONFIGDATA, of the value
+ * just read from it. If this aperture could wedge the machine, the driver
+ * would already wedge sixteen accesses earlier, on every boot, including
+ * every boot that has succeeded.
+ *
+ * The inputs, and what each one rules out:
+ *
+ *   Bar0Mapped        BAR0 is mapped at all. Rules out a MmMapIoSpace that
+ *                     failed and left a NULL base.
+ *   Bar0Length        the granted BAR0 length. Checked against
+ *                     RequiredLength so the access is inside the resource the
+ *                     arbiter actually gave us -- pure arithmetic, no bus
+ *                     transaction.
+ *   RequiredLength    highest byte the quirk will touch, plus one.
+ *   CommandStatus     PCI config 0x04 read immediately before the first
+ *                     access. Memory Space Enable (bit 1) MUST be set: BAR
+ *                     decode is off without it and the endpoint claims
+ *                     nothing, which is exactly the shape of a non-retiring
+ *                     posted write. An all-ones value means the function has
+ *                     left the bus entirely.
+ *   ApertureAnswered  non-zero when the read-only REG_BAR2_CONFIG block that
+ *                     ran a moment ago came back as something other than all
+ *                     0xffffffff. This is the in-boot proof described above.
+ *
+ * Returns one of enum apple_bcm_wifi_sizing_quirk_precondition. Zero means
+ * every precondition held; anything else names the first one that did not and
+ * the caller MUST NOT issue the quirk.
+ */
+enum apple_bcm_wifi_sizing_quirk_precondition {
+    APPLE_BCM_WIFI_SIZING_QUIRK_OK = 0,
+    APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_UNMAPPED = 1,
+    APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_TOO_SHORT = 2,
+    /* Config space returned all-ones: the function is off the bus. */
+    APPLE_BCM_WIFI_SIZING_QUIRK_CONFIG_ALL_ONES = 3,
+    /* Command bit 1 clear: memory decode is disabled, so BAR0 claims nothing
+     * and a store into it has no completion path AND no error path. */
+    APPLE_BCM_WIFI_SIZING_QUIRK_MEMORY_DECODE_OFF = 4,
+    /* The unconditional read-only pass over the same two registers came back
+     * all-ones, so the aperture is not answering in this boot. */
+    APPLE_BCM_WIFI_SIZING_QUIRK_APERTURE_SILENT = 5,
+};
+
+int AppleBcmWifiSizingQuirkPrecondition(int Bar0Mapped, uint32_t Bar0Length,
+                                        uint32_t RequiredLength,
+                                        uint32_t CommandStatus,
+                                        int ApertureAnswered);
 
 #endif

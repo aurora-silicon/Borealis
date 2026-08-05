@@ -698,11 +698,46 @@ AppleBcmWifiWdiCompleteConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         Success ? WDI_ASSOC_STATUS_SUCCESS : WDI_ASSOC_STATUS_FAILURE;
     assoc.AssociationResultParameters.StatusCode = Success ? 0u : 1u;
     assoc.AssociationResultParameters.ReAssociation = FALSE;
-    assoc.AssociationResultParameters.AuthAlgorithm = WDI_AUTH_ALGO_80211_OPEN;
-    assoc.AssociationResultParameters.UnicastCipherAlgorithm = WDI_CIPHER_ALGO_NONE;
-    assoc.AssociationResultParameters.MulticastDataCipherAlgorithm = WDI_CIPHER_ALGO_NONE;
-    assoc.AssociationResultParameters.MulticastMgmtCipherAlgorithm = WDI_CIPHER_ALGO_NONE;
-    assoc.AssociationResultParameters.PortAuthorized = Success ? TRUE : FALSE;
+    /*
+     * REPORT WHAT WAS ACTUALLY NEGOTIATED, AND GATE THE PORT (0.32.0.0).
+     *
+     * Both of these were hard-coded for the open-network-only era and both
+     * are wrong for WPA2:
+     *
+     *   - the cipher triplet said NONE, so the stack would have believed an
+     *     encrypted BSS was open;
+     *   - PortAuthorized was TRUE on every success. For a secured network the
+     *     port is NOT authorized at association time: the 4-way handshake has
+     *     not run, no keys exist, and only EAPOL may cross. Declaring it
+     *     authorized invites the stack to send data frames that firmware
+     *     cannot encrypt.
+     *
+     * For WPA2 the port is opened later, when WDI_SET_ADD_CIPHER_KEYS has
+     * installed the keys -- see WdiHandleAddCipherKeys().
+     */
+    if (wdi->ConnectSecurity ==
+        (uint8_t)APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST) {
+        assoc.AssociationResultParameters.AuthAlgorithm =
+            WDI_AUTH_ALGO_RSNA_PSK;
+        assoc.AssociationResultParameters.UnicastCipherAlgorithm =
+            WDI_CIPHER_ALGO_CCMP;
+        assoc.AssociationResultParameters.MulticastDataCipherAlgorithm =
+            WDI_CIPHER_ALGO_CCMP;
+        assoc.AssociationResultParameters.MulticastMgmtCipherAlgorithm =
+            WDI_CIPHER_ALGO_NONE;
+        assoc.AssociationResultParameters.PortAuthorized = FALSE;
+    } else {
+        assoc.AssociationResultParameters.AuthAlgorithm =
+            WDI_AUTH_ALGO_80211_OPEN;
+        assoc.AssociationResultParameters.UnicastCipherAlgorithm =
+            WDI_CIPHER_ALGO_NONE;
+        assoc.AssociationResultParameters.MulticastDataCipherAlgorithm =
+            WDI_CIPHER_ALGO_NONE;
+        assoc.AssociationResultParameters.MulticastMgmtCipherAlgorithm =
+            WDI_CIPHER_ALGO_NONE;
+        assoc.AssociationResultParameters.PortAuthorized =
+            Success ? TRUE : FALSE;
+    }
 
     assocArray.ElementCount = 1;
     assocArray.pElements = &assoc;
@@ -979,6 +1014,7 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     int haveBssid = 0;
     size_t opCount;
     UINT32 i;
+    enum apple_bcm_wifi_security security = APPLE_BCM_WIFI_SECURITY_OPEN;
 
     RtlZeroMemory(&parsed, sizeof(parsed));
     RtlZeroMemory(bssid, sizeof(bssid));
@@ -1024,39 +1060,59 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     }
 
     /*
-     * Security. WDI reports what the host negotiated, not a key. Anything
-     * other than "no encryption" needs the host-supplicant key path described
-     * in the file header, which this driver does not implement yet, so it is
-     * refused with its own reason code rather than started and left hanging.
+     * ==================================================================
+     * SECURITY. THE HOST-SUPPLICANT MODEL, IMPLEMENTED (0.32.0.0).
+     * ==================================================================
+     *
+     * This used to refuse every cipher except NONE, which contradicted the
+     * station capabilities this same file publishes: WdiPublishCapabilities()
+     * advertises {DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP}, so the
+     * stack offered the user every WPA2 network in range and the join was
+     * then refused by name. That is worse than not supporting WPA2 at all --
+     * it is a guaranteed failure the user is invited to trigger.
+     *
+     * WDI carries NO key material here (the container is selectors only), so
+     * there is nothing to give firmware but the cipher and the AKM. Keys
+     * arrive later in WDI_SET_ADD_CIPHER_KEYS and are programmed by
+     * WdiHandleAddCipherKeys() below.
+     *
+     * Only CCMP is accepted. TKIP, WEP and the GCMP/BIP family are refused by
+     * name: this driver has a wire encoding for them (the algo constants are
+     * real) but no way to have tested any of it, and TKIP additionally needs
+     * the MIC-key swap at cfg80211.c:2624-2634 which is not implemented here.
      */
     for (i = 0;
          i < parsed.ConnectParameters.UnicastCipherAlgorithms.ElementCount;
          i++) {
         WDI_CIPHER_ALGORITHM algorithm =
             parsed.ConnectParameters.UnicastCipherAlgorithms.pElements[i];
-        if (algorithm != WDI_CIPHER_ALGO_NONE) {
-            CleanupParsedWdiTaskConnect(&parsed);
-            WDI_LOG(DPFLTR_WARNING_LEVEL,
-                    "connect asks for unicast cipher 0x%08lx; only open "
-                    "networks are supported until the WDI_SET_ADD_CIPHER_KEYS "
-                    "path is implemented\n", (ULONG)algorithm);
-            WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
-                      PortId, TransactionId,
-                      APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
-                      STATUS_NOT_SUPPORTED);
-            return;
+
+        if (algorithm == WDI_CIPHER_ALGO_NONE)
+            continue;
+        if (algorithm == WDI_CIPHER_ALGO_CCMP) {
+            security = APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST;
+            continue;
         }
+        CleanupParsedWdiTaskConnect(&parsed);
+        WDI_LOG(DPFLTR_WARNING_LEVEL,
+                "connect asks for unicast cipher 0x%08lx; this driver "
+                "implements CCMP (WPA2-PSK with the Windows host supplicant) "
+                "and open networks only\n", (ULONG)algorithm);
+        WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
+                  PortId, TransactionId,
+                  APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED,
+                  STATUS_NOT_SUPPORTED);
+        return;
     }
 
     wdi->ConnectSsidLength = (uint8_t)ssid->ElementCount;
     RtlCopyMemory(wdi->ConnectSsid, ssid->pElements, wdi->ConnectSsidLength);
     RtlCopyMemory(wdi->ConnectBssid, bssid, sizeof(wdi->ConnectBssid));
-    wdi->ConnectSecurity = (uint8_t)APPLE_BCM_WIFI_SECURITY_OPEN;
+    wdi->ConnectSecurity = (uint8_t)security;
 
     opCount = AppleBcmWifiBuildConnectSequence(
-        wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid,
-        APPLE_BCM_WIFI_SECURITY_OPEN, NULL, 0, ops,
-        APPLE_BCM_WIFI_CONNECT_MAX_OPS);
+        wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid, security,
+        NULL, 0, ops, APPLE_BCM_WIFI_CONNECT_MAX_OPS);
     CleanupParsedWdiTaskConnect(&parsed);
 
     if (opCount == 0) {
@@ -1087,6 +1143,162 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     WDI_LOG(DPFLTR_INFO_LEVEL,
             "connect started: %u-byte SSID, bssid-specified=%d, %zu firmware "
             "ops\n", wdi->ConnectSsidLength, haveBssid, opCount);
+    WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
+                          TransactionId, NDIS_STATUS_SUCCESS);
+}
+
+
+/*
+ * ==========================================================================
+ * WDI_SET_ADD_CIPHER_KEYS -- the host supplicant's key push. (0.32.0.0)
+ * ==========================================================================
+ *
+ * Windows runs the 4-way handshake itself and delivers the derived keys here.
+ * Each container carries a key type (pairwise or group), an algorithm, the
+ * key bytes in a per-algorithm blob, and optionally a peer MAC and a 6-byte
+ * receive sequence count. They become "wsec_key" iovars; the byte layout and
+ * the pairwise/group conventions are in AppleBcmWifiCore.h.
+ *
+ * ORDERING, WHICH IS THE PART THAT IS EASY TO GET WRONG. brcmfmac calls
+ * brcmf_netdev_wait_pend8021x() before EVERY key write (cfg80211.c:569,
+ * counter maintained at core.c:358-359 and :556-559): it blocks until every
+ * in-flight EAPOL frame has been TX-completed. The reason is concrete -- if
+ * the PTK is installed before EAPOL M4 has actually left the chip, M4 goes
+ * out encrypted with a key the AP has not installed yet and the handshake
+ * fails. This driver does not yet track pending EAPOL TX, so it CANNOT
+ * reproduce that barrier; the risk is recorded here and in the .inx rather
+ * than papered over, and it is the first thing to add if the handshake is
+ * seen to fail at M4.
+ *
+ * The port is authorized only after every key in the request has been
+ * accepted, which is the WiFiCx contract: association happens first with the
+ * port closed, and this message is what opens it.
+ */
+static VOID
+WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                       WIFIREQUEST Request, PVOID Buffer, UINT InputLength,
+                       UINT OutputLength, UINT16 PortId, UINT32 TransactionId)
+{
+    WDI_SET_ADD_CIPHER_KEYS_PARAMETERS parsed;
+    struct apple_bcm_wifi_iovar_op ops[APPLE_BCM_WIFI_KEY_MAX_OPS];
+    TLV_CONTEXT tlv;
+    NDIS_STATUS ndisStatus;
+    NTSTATUS status;
+    size_t opCount = 0;
+    UINT32 i;
+
+    RtlZeroMemory(&parsed, sizeof(parsed));
+    RtlZeroMemory(ops, sizeof(ops));
+    WdiMakeTlvContext(Context, &tlv);
+
+    if (InputLength < sizeof(WDI_MESSAGE_HEADER)) {
+        WdiRefuse(Context, Request, WDI_SET_ADD_CIPHER_KEYS, Buffer,
+                  OutputLength, PortId, TransactionId,
+                  APPLE_BCM_WIFI_WDI_INPUT_TOO_SHORT, STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
+
+    ndisStatus = ParseWdiSetAddCipherKeys(
+        (ULONG)(InputLength - sizeof(WDI_MESSAGE_HEADER)),
+        (UINT8 const *)Buffer + sizeof(WDI_MESSAGE_HEADER), &tlv, &parsed);
+    if (ndisStatus != NDIS_STATUS_SUCCESS) {
+        WdiRefuse(Context, Request, WDI_SET_ADD_CIPHER_KEYS, Buffer,
+                  OutputLength, PortId, TransactionId,
+                  APPLE_BCM_WIFI_WDI_TLV_PARSE_FAILED, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    for (i = 0; i < parsed.SetCipherKey.ElementCount; i++) {
+        const WDI_SET_ADD_CIPHER_KEYS_CONTAINER *entry =
+            &parsed.SetCipherKey.pElements[i];
+        enum apple_bcm_wifi_key_kind kind;
+        const uint8_t *keyData = NULL;
+        size_t keyLength = 0;
+        const uint8_t *rsc = NULL;
+        size_t rscLength = 0;
+        uint8_t peer[6];
+
+        if (opCount >= APPLE_BCM_WIFI_KEY_MAX_OPS)
+            break;
+
+        /*
+         * Only CCMP. The container can carry TKIP/WEP/GCMP/BIP blobs and this
+         * driver refuses them for the same reason the connect path does: it
+         * has no way to have tested any of them, and TKIP additionally needs
+         * a MIC-key swap that is not implemented.
+         */
+        if (!entry->Optional.CCMPKey_IsPresent) {
+            WDI_LOG(DPFLTR_WARNING_LEVEL,
+                    "cipher key %lu carries no CCMP blob; only CCMP keys are "
+                    "programmed by this driver\n", (ULONG)i);
+            continue;
+        }
+        keyData = (const uint8_t *)entry->CCMPKey.pElements;
+        keyLength = (size_t)entry->CCMPKey.ElementCount;
+
+        /* WDI_CIPHER_KEY_TYPE_INFO_CONTAINER is a typedef of
+         * WDI_CIPHER_KEY_TYPE_STRUCT (TlvGenerated_.hpp:4150), whose member
+         * is KeyType (:1749). */
+        kind = (entry->CipherKeyTypeInfo.KeyType ==
+                WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY)
+                   ? APPLE_BCM_WIFI_KEY_PAIRWISE
+                   : APPLE_BCM_WIFI_KEY_GROUP;
+
+        RtlZeroMemory(peer, sizeof(peer));
+        if (entry->Optional.PeerMacAddress_IsPresent)
+            RtlCopyMemory(peer, entry->PeerMacAddress.Address, sizeof(peer));
+        else if (kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
+            /* A pairwise key with no peer address: fall back to the BSS we
+             * associated to, which is what it can only mean. */
+            RtlCopyMemory(peer, Context->Wdi.ConnectBssid, sizeof(peer));
+
+        if (entry->Optional.ReceiveSequenceCount_IsPresent) {
+            rsc = (const uint8_t *)entry->ReceiveSequenceCount
+                      .ReceiveSequenceCount;
+            rscLength = 6u;
+        }
+
+        if (!AppleBcmWifiBuildAddCipherKeyOp(
+                entry->Optional.CipherKeyID_IsPresent
+                    ? (uint32_t)entry->CipherKeyID.CipherKeyID
+                    : 0u,
+                keyData, keyLength, APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM, kind,
+                peer, rsc, rscLength, &ops[opCount])) {
+            CleanupParsedWdiSetAddCipherKeys(&parsed);
+            WDI_LOG(DPFLTR_ERROR_LEVEL,
+                    "cipher key %lu (kind=%d, %Iu bytes) could not be encoded; "
+                    "refusing rather than installing a key firmware would "
+                    "accept and never use\n",
+                    (ULONG)i, (int)kind, keyLength);
+            WdiRefuse(Context, Request, WDI_SET_ADD_CIPHER_KEYS, Buffer,
+                      OutputLength, PortId, TransactionId,
+                      APPLE_BCM_WIFI_WDI_UNSUPPORTED_PARAMETERS,
+                      STATUS_INVALID_PARAMETER);
+            return;
+        }
+        opCount++;
+    }
+    CleanupParsedWdiSetAddCipherKeys(&parsed);
+
+    if (opCount == 0) {
+        WdiRefuse(Context, Request, WDI_SET_ADD_CIPHER_KEYS, Buffer,
+                  OutputLength, PortId, TransactionId,
+                  APPLE_BCM_WIFI_WDI_UNSUPPORTED_PARAMETERS,
+                  STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    status = WdiQueueWork(Context, WDI_SET_ADD_CIPHER_KEYS, NULL, ops,
+                          opCount);
+    if (!NT_SUCCESS(status)) {
+        WdiRefuse(Context, Request, WDI_SET_ADD_CIPHER_KEYS, Buffer,
+                  OutputLength, PortId, TransactionId,
+                  APPLE_BCM_WIFI_WDI_FIRMWARE_COMMAND_FAILED, status);
+        return;
+    }
+
+    WDI_LOG(DPFLTR_INFO_LEVEL, "%Iu cipher key(s) queued for firmware\n",
+            opCount);
     WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
                           TransactionId, NDIS_STATUS_SUCCESS);
 }
@@ -1424,6 +1636,11 @@ AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request)
     case WDI_TASK_CONNECT:
         WdiHandleConnect(context, Request, buffer, inputLength, outputLength,
                          portId, transactionId);
+        return;
+
+    case WDI_SET_ADD_CIPHER_KEYS:
+        WdiHandleAddCipherKeys(context, Request, buffer, inputLength,
+                               outputLength, portId, transactionId);
         return;
 
     case WDI_TASK_DISCONNECT:

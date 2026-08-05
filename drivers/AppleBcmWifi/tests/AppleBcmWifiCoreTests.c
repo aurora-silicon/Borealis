@@ -406,6 +406,75 @@ TestPollDrainArbitration(void)
           "interrupt history");
 }
 
+/*
+ * ==========================================================================
+ * THE SIZING QUIRK'S PRECONDITION GATE (0.32.0.0).
+ * ==========================================================================
+ *
+ * This gate is the only thing standing between a default-ON MMIO write and
+ * the function that wedged this machine on 2026-08-01, so every refusal path
+ * is asserted individually and in the order the implementation checks them --
+ * an ordering bug that let a later check mask an earlier one would otherwise
+ * be invisible.
+ */
+static void
+TestSizingQuirkPrecondition(void)
+{
+    const uint32_t required = 0x2128u; /* 0x2000 + 0x124 + 4 */
+    const uint32_t goodCmd = 0x00100406u; /* MEASURED at plan time, gen 514 */
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, 0x10000u, required, goodCmd,
+                                              1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_OK,
+          "the measured J414s state (BAR0 0x10000, config 0x04 = 0x00100406, "
+          "aperture answering) passes the gate");
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(0, 0x10000u, required, goodCmd,
+                                              1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_UNMAPPED,
+          "an unmapped BAR0 refuses before anything else is considered");
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, required - 1u, required,
+                                              goodCmd, 1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_TOO_SHORT,
+          "a BAR0 one byte too short to hold the access refuses");
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, required, required, goodCmd,
+                                              1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_OK,
+          "a BAR0 exactly long enough is accepted (the bound is >=, not >)");
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, 0x10000u, required,
+                                              0xffffffffu, 1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_CONFIG_ALL_ONES,
+          "an all-ones config 0x04 means the function left the bus and "
+          "refuses -- and is NOT misreported as memory-decode-off, even "
+          "though bit 1 is also set in 0xffffffff");
+
+    /* Memory Space Enable is bit 1. Bus Master (bit 2) and Interrupt Disable
+     * (bit 10) set without it must still refuse: BAR decode is off, so the
+     * endpoint claims nothing and a store has neither a completion path nor
+     * an error path. That is the exact shape of the 2026-08-01 wedge. */
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, 0x10000u, required,
+                                              0x00100404u, 1) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_MEMORY_DECODE_OFF,
+          "Command without Memory Space Enable refuses even with Bus Master "
+          "set");
+
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(1, 0x10000u, required, goodCmd,
+                                              0) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_APERTURE_SILENT,
+          "an aperture that answered all-ones to the unconditional read-only "
+          "pass refuses the write-back");
+
+    /* The ordering property, stated directly: with EVERY precondition broken
+     * at once the FIRST one still wins, so a record names the condition to
+     * fix rather than whichever check happens to run last. */
+    CHECK(AppleBcmWifiSizingQuirkPrecondition(0, 0u, required, 0xffffffffu,
+                                              0) ==
+              APPLE_BCM_WIFI_SIZING_QUIRK_BAR0_UNMAPPED,
+          "with everything broken the first refusal wins");
+}
+
 int
 main(void)
 {
@@ -420,6 +489,7 @@ main(void)
     TestRingLayout();
     TestFlowRingIdStart();
     TestPollDrainArbitration();
+    TestSizingQuirkPrecondition();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

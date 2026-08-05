@@ -137,7 +137,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 18u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 19u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -1672,14 +1672,39 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t tcm_backplane_sweep_first_word;
     uint32_t tcm_backplane_sweep_last_word;
 
-    /* Tail padding: with it the record is 1048 bytes, a multiple of its
-     * 8-byte alignment and unique among every shipped size. */
+    /* Was version 18's explicit tail padding. Version 19 appends past it, so
+     * it is now interior; it keeps its offset and its name because an
+     * 1048-byte record on disk still has it there. */
     uint32_t reserved15;
+
+    /*
+     * ---- Appended in version 19 (2026-08-05). Version 18's whole size, 1048,
+     * is where this block starts, and the _Static_assert below pins it. ----
+     *
+     * THE SIZING QUIRK'S PRECONDITION GATE. 0.32.0.0 turned the quirk on by
+     * default, which means it now issues MMIO on the ordinary boot path, on
+     * the function whose BAR2 access wedged this machine on 2026-08-01. The
+     * gate is what makes that defensible, and these two fields are how a boot
+     * says which way the gate went -- including on the boot where it refused,
+     * which would otherwise be indistinguishable from "the quirk ran and
+     * changed nothing".
+     */
+    /* enum apple_bcm_wifi_sizing_quirk_precondition. 0 = every precondition
+     * held and the quirk was issued. */
+    uint32_t sizing_quirk_precondition;
+    /* PCI config 0x04 (Command/Status) read IMMEDIATELY before the first
+     * quirk access, not at plan time. Memory Space Enable is bit 1 of the low
+     * half; an all-ones value means the function has left the bus. */
+    uint32_t sizing_quirk_command_status;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1048u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1056u,
                "ABWT ABI size changed without a version bump");
+/* Version 19 must APPEND at 1048, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        sizing_quirk_precondition) == 1048u,
+               "version 19 must APPEND at 1048, never insert");
 /* Version 18 must APPEND at 912, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         erom_region_count) == 912u,

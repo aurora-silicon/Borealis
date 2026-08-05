@@ -52,10 +52,19 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1048u,
-          "the v18 record is 1048 bytes");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 18u,
-          "the record version is 18");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1056u,
+          "the v19 record is 1056 bytes");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 19u,
+          "the record version is 19");
+    /* The append-only property, checked as an offset rather than trusted:
+     * version 19's first field must start exactly where version 18 ended, so
+     * a v18 record on disk still decodes field-for-field. */
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   sizing_quirk_precondition) == 1048u,
+          "version 19 appends at 1048, where version 18 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   sizing_quirk_command_status) == 1052u,
+          "the quirk gate's config word follows it with no padding");
     CHECK(APPLE_BCM_WIFI_TELEMETRY_SIGNATURE == 0x54574241u,
           "the signature is still 'ABWT' and was NOT rotated by the bump");
     /* 440 is a multiple of the struct's 8-byte alignment, so the compiler adds
@@ -754,7 +763,7 @@ TestRecordRoundTripsThroughBytes(void)
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 1048u, "size decodes at +24 as 1048");
+    CHECK(LoadLe32(&bytes[24]) == 1056u, "size decodes at +24 as 1056");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");

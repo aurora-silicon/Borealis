@@ -73,6 +73,10 @@ struct _APPLE_BCM_WIFI_DEVICE_CONTEXT;
  * is 7 ops, so 8 is both the floor and the ceiling.
  */
 #define APPLE_BCM_WIFI_CONNECT_MAX_OPS 8u
+/* WDI_SET_ADD_CIPHER_KEYS can carry several keys in one message. Four covers
+ * the PTK plus a GTK plus an IGTK with room to spare; anything beyond that is
+ * dropped rather than overrunning, and logged. */
+#define APPLE_BCM_WIFI_KEY_MAX_OPS 4u
 
 /*
  * Why a task slot exists at all: WiFiCx may have exactly one scan and one

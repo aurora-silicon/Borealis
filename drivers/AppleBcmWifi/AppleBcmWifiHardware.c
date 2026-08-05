@@ -3743,6 +3743,65 @@ AppleBcmWifiHwSizeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         return;
     }
 
+    /*
+     * ==================================================================
+     * THE PRECONDITION GATE (0.32.0.0). CHECKED, NOT ASSUMED.
+     * ==================================================================
+     *
+     * Every input is either arithmetic already in hand or a PCI config read,
+     * which is terminated by the root complex and cannot abort. Nothing here
+     * touches BAR0. The reasoning behind each condition -- and the honest
+     * account of what a gate can and cannot buy against a wedge -- is on
+     * enum apple_bcm_wifi_sizing_quirk_precondition in AppleBcmWifiCore.h.
+     *
+     * The aperture-answered input is the load-bearing one:
+     * AppleBcmWifiHwReadBar2ConfigReadOnly() has already, unconditionally,
+     * issued eight writes to CONFIGADDR and eight reads from CONFIGDATA
+     * through this exact aperture a few microseconds ago. If those came back
+     * all-ones the aperture is not answering and the quirk must not write to
+     * it; if they came back as data, the aperture is proven in THIS boot and
+     * the quirk's marginal risk is one more write to a register that just
+     * answered eight reads.
+     */
+    {
+        ULONG commandStatus = 0xffffffffu;
+        int apertureAnswered = 0;
+        ULONG index;
+        int precondition;
+
+        for (index = 0; index < APPLE_BCM_WIFI_BAR_CONFIG_BLOCK_WORDS;
+             index++) {
+            if (Context->StartTelemetry.bar_config_indirect[index] !=
+                0xffffffffu) {
+                apertureAnswered = 1;
+                break;
+            }
+        }
+        if (!NT_SUCCESS(AppleBcmWifiConfigRead32(
+                Context, APPLE_BCM_WIFI_PCI_CFG_COMMAND_STATUS,
+                &commandStatus)))
+            commandStatus = 0xffffffffu;
+        Context->StartTelemetry.sizing_quirk_command_status =
+            (uint32_t)commandStatus;
+
+        precondition = AppleBcmWifiSizingQuirkPrecondition(
+            Context->Bar0 != NULL ? 1 : 0, (uint32_t)Context->Bar0Length,
+            (uint32_t)(configData + sizeof(ULONG)), (uint32_t)commandStatus,
+            apertureAnswered);
+        Context->StartTelemetry.sizing_quirk_precondition =
+            (uint32_t)precondition;
+        if (precondition != APPLE_BCM_WIFI_SIZING_QUIRK_OK) {
+            HW_LOG(DPFLTR_ERROR_LEVEL,
+                   "TCM aperture sizing quirk REFUSED by its precondition "
+                   "gate (reason %d, config 0x04 = 0x%08lx). NOTHING WAS "
+                   "WRITTEN. The gate is checked before the breadcrumb is "
+                   "persisted, so this costs nothing and the next start may "
+                   "try again\n",
+                   precondition, commandStatus);
+            return;
+        }
+    }
+
     /* Persist BEFORE touching anything: if this start never finishes, the
      * next one still learns that the quirk ran. */
     AppleBcmWifiHwWriteParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK_RAN, 1u);

@@ -120,6 +120,125 @@ Provider = %ProviderName%
 ;    (that one was decoded a field early, and the fix was a checked-in
 ;    layout sidecar). Every future append is handled with no edit.
 ;
+; 4. WPA2-PSK NOW WORKS BY DESIGN INSTEAD OF BEING REFUSED BY NAME, AND THE
+;    CAPABILITY CONTRADICTION IS GONE. WdiPublishCapabilities() has always
+;    advertised {DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP} while
+;    WdiHandleConnect() refused every cipher except NONE -- so Windows offered
+;    the user every WPA2 network in range and every join was refused. That is
+;    worse than declaring no WPA2 support at all: it is a guaranteed failure
+;    the user is invited to trigger.
+;
+;    THE DESIGN QUESTION README.md LEFT OPEN IS SETTLED, FROM THE WDK, NOT BY
+;    PREFERENCE. Three independent facts in the pinned WDK:
+;      - WDI_TASK_CONNECT's container carries authentication and cipher
+;        SELECTORS ONLY (TlvGenerated_.hpp:3995). There is nowhere in a
+;        connect request to put a PSK or PMK.
+;      - Keys arrive separately in WDI_SET_ADD_CIPHER_KEYS (29), whose
+;        container is key bytes (TlvGenerated_.hpp:4359-4399).
+;      - WIFI_ADAPTER_WAKE_CAPABILITIES declares FourWayHandshakeRequest: the
+;        device WAKES THE HOST to run the handshake.
+;    Windows owns the supplicant. brcmfmac's sup_wpa=1 + BRCMF_C_SET_WSEC_PMK
+;    offload is the wrong model here and the passphrase must never reach the
+;    chip.
+;
+;    Implemented: a new APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST connect
+;    sequence (SET_INFRA, auth=0, wsec=AES_ENABLED, wpa_auth=WPA2_AUTH_PSK
+;    0x0080, sup_wpa=0, join) that REFUSES to be handed a PSK at all; a
+;    WDI_SET_ADD_CIPHER_KEYS handler; and AppleBcmWifiBuildAddCipherKeyOp(),
+;    which encodes brcmf_wsec_key_le (fwil_types.h:767) into the "wsec_key"
+;    iovar. sup_wpa=0 is brcmfmac's own else-arm at cfg80211.c:2293, not a
+;    divergence -- an earlier draft of this entry claimed otherwise and was
+;    corrected against the source.
+;
+;    The pairwise/group encoding is two conventions at once and both halves
+;    are pinned by host tests: pairwise gets ea = peer MAC and flags = 0;
+;    group gets ea = zero and flags = BRCMF_PRIMARY_KEY (2). Getting either
+;    backwards installs a key firmware accepts and never matches a frame
+;    against. Pairwise keys with an absent, all-zero or multicast peer MAC are
+;    REFUSED rather than silently coerced.
+;
+;    The association result now reports the negotiated cipher instead of
+;    NONE, and PortAuthorized is FALSE for a secured BSS at association time
+;    -- the 4-way handshake has not run and no keys exist, so declaring the
+;    port open invited the stack to send frames firmware cannot encrypt.
+;
+;    NOT IMPLEMENTED, AND NAMED: WPA3-SAE (the WDK surface does not settle the
+;    SAE commit/confirm ownership as cleanly), TKIP (needs the MIC-key swap at
+;    cfg80211.c:2624-2634), WEP, and GCMP/BIP. All are refused by name.
+;
+;    ONE KNOWN GAP, RECORDED RATHER THAN HIDDEN: brcmfmac calls
+;    brcmf_netdev_wait_pend8021x() before EVERY key write (cfg80211.c:569),
+;    blocking until in-flight EAPOL frames have been TX-completed, because
+;    installing the PTK before M4 has left the chip sends M4 encrypted with a
+;    key the AP has not installed. This driver does not track pending EAPOL TX
+;    and cannot reproduce that barrier yet. If the handshake is seen to fail
+;    at M4, that is the cause.
+;
+; 5. THE EXTENDED-JOIN PAYLOAD WAS MALFORMED, AND HAD BEEN SINCE IT WAS
+;    WRITTEN. brcmf_ext_join_params_le is 70 bytes: ssid_le(36) +
+;    brcmf_join_scan_params_le(20) + brcmf_assoc_params_le(12) + one chanspec.
+;    This driver built 65. It omitted the 3-byte PAD after scan_type
+;    (fwil_types.h:688-690) AND the 2-byte bssid_cnt (fwil_types.h:596). Since
+;    firmware parses positionally, nprobes and all three dwell times were read
+;    three bytes early and the BSSID firmware read started at offset 53 where
+;    the driver had written it to 56 -- so a targeted join could not have
+;    worked and a wildcard join carried garbage dwell times.
+;
+;    It was never caught because the driver has never reached a join on
+;    hardware, and because the existing host test asserted the BSSID at the
+;    SAME wrong offset the builder used: the test and the code agreed with
+;    each other and both were wrong. TestExtendedJoinLayout() now pins every
+;    field individually against the struct definitions. Also corrected: an
+;    absent BSSID is now the BROADCAST address, per
+;    brcmf_joinscan_set_bssid() (join_param.c:34-41), not zeros -- a zero
+;    BSSID is a real address to the matcher.
+;
+;    STILL OPEN AND DELIBERATELY NOT GUESSED: brcmfmac selects between this v0
+;    layout and brcmf_ext_join_params_v1_le by probing the "join_ver" iovar
+;    and wlc_ver (feature.c:363-392). This driver has never read either, so it
+;    cannot know which this firmware wants. If a join is accepted but never
+;    associates, that probe is the first thing to add.
+;
+; 6. BAND/CHANNEL CAPABILITY PLUMBING, WITHOUT INVENTING A TABLE. The
+;    long-standing refusal to publish a fabricated channel list stands. What
+;    was missing was the ability to publish a MEASURED one, so this version
+;    adds the decoder: AppleBcmWifiDecodeChanspec() and
+;    AppleBcmWifiParseChanspecList() turn the firmware's "chanspecs" iovar
+;    reply into (channel, band, width). Every malformed-reply case returns
+;    zero entries, so a caller that publishes only what these return cannot
+;    publish anything the device did not report. The WifiDeviceSetBandInfo
+;    call itself still needs a live bring-up to feed it and is NOT yet wired.
+;
+;    Two encoding traps are pinned by test because neither field is ordinal:
+;    the band values are 2G=0x0000, 6G=0x4000, 5G=0xc000 (5 GHz is the
+;    LARGEST), and BW_320 shares encoding 0x0000 with "no bandwidth bits",
+;    which is reported as unknown rather than guessed.
+;
+;    AND A DEFECT IN THE REFERENCE HEADER, FOUND BY THE TEST FOR THIS CODE:
+;    WL_CHANSPEC_BW_MASK is 0x3800 (bits 13:11) but WL_CHANSPEC_BW_40 is
+;    0x0c00, whose bit 10 lies OUTSIDE that mask -- so
+;    `(chspec & WL_CHANSPEC_BW_MASK) == WL_CHANSPEC_BW_40` can never be true
+;    and brcmu_wifi.h's own CHSPEC_IS40() is unreachable; a 40 MHz chanspec
+;    satisfies CHSPEC_IS20() instead. CHSPEC_IS10() is unreachable for the
+;    same reason. This decoder REPRODUCES brcmfmac's behaviour rather than
+;    correcting it unilaterally, so the two agree; widening the mask needs a
+;    measurement from this firmware first, and the test asserts the current
+;    behaviour so it cannot be "fixed" by accident.
+;
+; 7. THE SIZING QUIRK NOW HAS AN ENFORCED PRECONDITION GATE, and item 1's
+;    default-ON is conditional on it. Telemetry v19 (1056 bytes) appends
+;    sizing_quirk_precondition and sizing_quirk_command_status. See the
+;    wedge-safety argument on enum apple_bcm_wifi_sizing_quirk_precondition:
+;    the decisive fact is that AppleBcmWifiHwReadBar2ConfigReadOnly() already
+;    performs EIGHT writes to BAR0+0x2000+CONFIGADDR and EIGHT reads from
+;    +CONFIGDATA unconditionally on every start, and did so on
+;    start_generation 514 returning {0x19, 0x8001f, 0, 0, 2, 0, 0xe, 0} with
+;    the boot surviving. The quirk's entire marginal delta is ONE more write,
+;    to a register just read eight times through the same aperture. The gate
+;    additionally refuses unless Memory Space Enable is set in config 0x04
+;    read immediately beforehand, the access fits the granted BAR0 length, and
+;    that read-only pass came back as something other than all-ones.
+;
 ; NOT CHANGED, AND WHY. The BAR2 refusal stands: a posted store into it wedged
 ; the machine on 2026-08-01 with no fault code and no record, and nothing here
 ; makes that safe. The sizing quirk is a PCIe2-core write through the FIXED
