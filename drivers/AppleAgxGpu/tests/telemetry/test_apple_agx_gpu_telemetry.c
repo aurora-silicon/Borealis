@@ -46,9 +46,9 @@ static uint64_t load64(const unsigned char *bytes, size_t offset)
 
 static void test_abi_is_frozen(void)
 {
-    CHECK(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 432u);
+    CHECK(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 480u);
     CHECK(APPLE_AGX_GPU_TELEMETRY_SIGNATURE == 0x54475841u);
-    CHECK(APPLE_AGX_GPU_TELEMETRY_VERSION == 5u);
+    CHECK(APPLE_AGX_GPU_TELEMETRY_VERSION == 6u);
     /* v4 APPENDS at 264, where v3 ended. */
     CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
                    firmware_step) == 264u);
@@ -142,7 +142,9 @@ static void test_abi_is_frozen(void)
           /* v4: four more 32-bit fields, still no padding. */
           4u * 4u +
           /* v5: nine 64-bit and twenty 32-bit diagnostic fields. */
-          8u * 9u + 4u * 20u);
+          8u * 9u + 4u * 20u +
+          /* v6: twelve 32-bit release-boundary fields. */
+          4u * 12u);
 }
 
 /*
@@ -488,8 +490,8 @@ static void test_v3_start_guard_block_is_decodable(void)
 
     memcpy(bytes, &record, sizeof(record));
 
-    CHECK(load32(bytes, 32) == 432u);
-    CHECK(load32(bytes, 28) == 5u);
+    CHECK(load32(bytes, 32) == 480u);
+    CHECK(load32(bytes, 28) == 6u);
     CHECK((load32(bytes, 40) &
            APPLE_AGX_GPU_TELEMETRY_FLAG_START_REFUSED) != 0);
     CHECK(load32(bytes, 44) == 0xC0000120u);
@@ -704,8 +706,8 @@ static void test_v5_firmware_diagnostics_are_decodable(void)
     record.rtkit_crashed = 1u;
     memcpy(bytes, &record, sizeof(record));
 
-    CHECK(load32(bytes, 32) == 432u);
-    CHECK(load32(bytes, 28) == 5u);
+    CHECK(load32(bytes, 32) == 480u);
+    CHECK(load32(bytes, 28) == 6u);
     CHECK(load32(bytes, 280) == 0u);
     CHECK(load32(bytes, 284) == 1u);
     CHECK(load64(bytes, 288) == UINT64_C(0xffffffa000000000));
@@ -737,6 +739,44 @@ static void test_v5_firmware_diagnostics_are_decodable(void)
     CHECK(load32(bytes, 428) == 1u);
 }
 
+static void test_v6_asc_release_boundary_is_decodable(void)
+{
+    struct apple_agx_gpu_start_telemetry_v1 record;
+    unsigned char bytes[sizeof(record)];
+
+    memset(&record, 0, sizeof(record));
+    record.signature = APPLE_AGX_GPU_TELEMETRY_SIGNATURE;
+    record.version = APPLE_AGX_GPU_TELEMETRY_VERSION;
+    record.size = (uint32_t)sizeof(record);
+    record.asc_start_cpu_control_before = 0u;
+    record.asc_start_cpu_status_before = 0x2au;
+    record.asc_start_a2i_control_before = 0x00409d01u;
+    record.asc_start_i2a_control_before = 0x00027701u;
+    record.asc_start_cpu_control_after = 0x10u;
+    record.asc_start_cpu_status_after = 0x28u;
+    record.asc_start_a2i_control_after = 0x00409d01u;
+    record.asc_start_i2a_control_after = 0x00027701u;
+    record.asc_start_pmgr_gpx = 0x0f0000ffu;
+    record.asc_start_pmgr_afr = 0x0f0402ffu;
+    record.asc_start_pmgr_gfx = 0x0f0000ffu;
+    memcpy(bytes, &record, sizeof(record));
+
+    CHECK(load32(bytes, 32) == 480u);
+    CHECK(load32(bytes, 28) == 6u);
+    CHECK(load32(bytes, 432) == 0u);
+    CHECK(load32(bytes, 436) == 0x2au);
+    CHECK(load32(bytes, 440) == 0x00409d01u);
+    CHECK(load32(bytes, 444) == 0x00027701u);
+    CHECK(load32(bytes, 448) == 0x10u);
+    CHECK(load32(bytes, 452) == 0x28u);
+    CHECK(load32(bytes, 456) == 0x00409d01u);
+    CHECK(load32(bytes, 460) == 0x00027701u);
+    CHECK(load32(bytes, 464) == 0x0f0000ffu);
+    CHECK(load32(bytes, 468) == 0x0f0402ffu);
+    CHECK(load32(bytes, 472) == 0x0f0000ffu);
+    CHECK(load32(bytes, 476) == 0u);
+}
+
 int main(void)
 {
     test_abi_is_frozen();
@@ -748,6 +788,7 @@ int main(void)
     test_v3_start_guard_block_is_decodable();
     test_v4_firmware_step_block_is_decodable();
     test_v5_firmware_diagnostics_are_decodable();
+    test_v6_asc_release_boundary_is_decodable();
 
     if (failures != 0) {
         printf("apple-agx-gpu telemetry: %d check(s) FAILED\n", failures);

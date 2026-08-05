@@ -198,7 +198,7 @@
  * the way `AgxMaxInitStage` gates the stages, so each step costs a `reg add`
  * plus a devnode restart instead of a boot.
  */
-#define APPLE_AGX_GPU_TELEMETRY_VERSION 5u
+#define APPLE_AGX_GPU_TELEMETRY_VERSION 6u
 #define APPLE_AGX_GPU_TELEMETRY_VALUE L"AppleAgxGpuStartTelemetryV1"
 
 /*
@@ -697,11 +697,38 @@ struct apple_agx_gpu_start_telemetry_v1 {
     uint32_t rtkit_messages_sent;
     uint32_t rtkit_boot_step;
     uint32_t rtkit_crashed;
+
+    /* ----------------------------------------------------------------
+     * VERSION 6 APPENDS BELOW THIS LINE. Offset 432 onward. Nothing above
+     * may move. These are the exact powered ASC/PMGR values on the two sides
+     * of the CPU_CONTROL.RUN write in AgxkmdRtkitPlatformStartAsc(). They
+     * distinguish an inherited live/stopped core, a RUN write that did not
+     * stick, and a power-domain transition at the release boundary from a
+     * later RTKit protocol failure. The record is observational only.
+     * ---------------------------------------------------------------- */
+
+    uint32_t asc_start_cpu_control_before;
+    uint32_t asc_start_cpu_status_before;
+    uint32_t asc_start_a2i_control_before;
+    uint32_t asc_start_i2a_control_before;
+    uint32_t asc_start_cpu_control_after;
+    uint32_t asc_start_cpu_status_after;
+    uint32_t asc_start_a2i_control_after;
+    uint32_t asc_start_i2a_control_after;
+    uint32_t asc_start_pmgr_gpx;
+    uint32_t asc_start_pmgr_afr;
+    uint32_t asc_start_pmgr_gfx;
+    uint32_t reserved3;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 432u,
+_Static_assert(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 480u,
                "AXGT ABI size changed without a version bump");
+/* v5's total size, retained as the offset at which v6's release-boundary
+ * snapshot begins. */
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_cpu_control_before) == 432u,
+               "v6 fields must begin exactly where v5 ended");
 /* v4's total size, retained as the offset at which v5's diagnostic snapshot
  * begins. Every older decoder reads its original prefix unchanged. */
 _Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
@@ -935,6 +962,39 @@ _Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
                         rtkit_boot_step) == 424u, "AXGT offset drift");
 _Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
                         rtkit_crashed) == 428u, "AXGT offset drift");
+/* Version 6 block. */
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_cpu_status_before) == 436u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_a2i_control_before) == 440u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_i2a_control_before) == 444u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_cpu_control_after) == 448u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_cpu_status_after) == 452u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_a2i_control_after) == 456u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_i2a_control_after) == 460u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_pmgr_gpx) == 464u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_pmgr_afr) == 468u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        asc_start_pmgr_gfx) == 472u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        reserved3) == 476u, "AXGT offset drift");
 /* The stage enum's meaning is frozen with the record. These pin the values a
  * decoder must special-case. */
 _Static_assert((int)APPLE_AGX_GPU_STAGE_D0_ENTRY_SUCCEEDED == 15,

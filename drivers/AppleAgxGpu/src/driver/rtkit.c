@@ -163,6 +163,20 @@ AgxkmdRtkitServicePause(void *Opaque)
     KeStallExecutionProcessor(1);
 }
 
+static uint32_t
+AgxkmdPmgrRead32ForTelemetry(PAGXKMD_DEVICE_CONTEXT Dev, SIZE_T Offset)
+{
+    volatile ULONG *reg;
+
+    if (Dev == NULL)
+        return 0;
+    reg = (volatile ULONG *)AgxkmdMappedAddress(
+        Dev->PmgrBase, Dev->PmgrLength, Offset, sizeof(ULONG));
+    if (reg == NULL)
+        return 0;
+    return READ_REGISTER_ULONG(reg);
+}
+
 NTSTATUS
 AgxkmdKernelPagesAllocate(SIZE_T Size, BOOLEAN Cached,
                            PAGXKMD_KERNEL_ALLOCATION Allocation)
@@ -460,7 +474,43 @@ AgxkmdRtkitPlatformStartAsc(PAGXKMD_DEVICE_CONTEXT Dev)
                                 Dev, AGXKMD_RTKIT_POLL_LIMIT);
     if (rc != NTASI_ASC_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    /*
+     * THE RELEASE BOUNDARY, RECORDED WITHOUT CHANGING IT.
+     *
+     * The cap-13 J414s failure accepts CPU_CONTROL.RUN but never emits an
+     * RTKit HELLO. The old record sampled only after the 200 ms handshake
+     * budget and therefore could not say what state Windows inherited, or
+     * whether GFX moved at the write itself. Keep these loads immediately
+     * adjacent to the Asahi-shaped RMW below: no delay, retry, reset, FIFO
+     * drain, or decision depends on their values.
+     */
+    Dev->StartTelemetry.asc_start_cpu_control_before =
+        AgxkmdAscCpuRead32(Dev, NTASI_ASC_CPU_CONTROL);
+    Dev->StartTelemetry.asc_start_cpu_status_before =
+        AgxkmdAscCpuRead32(Dev, NTASI_ASC_CPU_STATUS);
+    Dev->StartTelemetry.asc_start_a2i_control_before =
+        AgxkmdAscMailboxRead32(Dev, Dev->AscHw->a2i_control);
+    Dev->StartTelemetry.asc_start_i2a_control_before =
+        AgxkmdAscMailboxRead32(Dev, Dev->AscHw->i2a_control);
+    Dev->StartTelemetry.asc_start_pmgr_gpx =
+        AgxkmdPmgrRead32ForTelemetry(
+            Dev, (SIZE_T)NTASI_AGX_T6020_PMGR_GPX_PS_OFFSET);
+    Dev->StartTelemetry.asc_start_pmgr_afr =
+        AgxkmdPmgrRead32ForTelemetry(
+            Dev, (SIZE_T)NTASI_AGX_T6020_PMGR_AFR_PS_OFFSET);
+    Dev->StartTelemetry.asc_start_pmgr_gfx =
+        AgxkmdPmgrRead32ForTelemetry(
+            Dev, (SIZE_T)NTASI_AGX_T6020_PMGR_GFX_PS_OFFSET);
     ntasi_asc_cpu_start(&Dev->AscTransport);
+    Dev->StartTelemetry.asc_start_cpu_control_after =
+        AgxkmdAscCpuRead32(Dev, NTASI_ASC_CPU_CONTROL);
+    Dev->StartTelemetry.asc_start_cpu_status_after =
+        AgxkmdAscCpuRead32(Dev, NTASI_ASC_CPU_STATUS);
+    Dev->StartTelemetry.asc_start_a2i_control_after =
+        AgxkmdAscMailboxRead32(Dev, Dev->AscHw->a2i_control);
+    Dev->StartTelemetry.asc_start_i2a_control_after =
+        AgxkmdAscMailboxRead32(Dev, Dev->AscHw->i2a_control);
     /* Start is a posted CPU-control MMIO write. Record ownership before any
      * later UAT/RTKit operation can fail, then read back the start bit. */
     Dev->AscCpuStarted = TRUE;

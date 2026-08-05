@@ -63,7 +63,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
     def test_record_has_a_magic_a_version_and_a_stable_value_name(self):
         self.assertIn("APPLE_AGX_GPU_TELEMETRY_SIGNATURE", self.header)
         self.assertIn("0x54475841", self.header)  # "AXGT"
-        self.assertIn("#define APPLE_AGX_GPU_TELEMETRY_VERSION 5u",
+        self.assertIn("#define APPLE_AGX_GPU_TELEMETRY_VERSION 6u",
                       self.header)
         self.assertIn(
             'L"AppleAgxGpuStartTelemetryV1"', self.header)
@@ -73,8 +73,8 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         A REG_BINARY blob read by hand is nothing BUT offsets."""
         self.assertIn(
             "_Static_assert(sizeof(struct apple_agx_gpu_start_telemetry_v1)"
-            " == 432u,", self.header)
-        # v2 through v5 APPEND. Byte 144 -- v1's whole size -- is where
+            " == 480u,", self.header)
+        # v2 through v6 APPEND. Byte 144 -- v1's whole size -- is where
         # v2 starts, byte 224 -- v2's whole size -- is where v3 starts,
         # byte 264 -- v3's whole size -- is where v4 starts, and byte 280 --
         # v4's whole size -- is where v5 starts. This is what makes every
@@ -83,6 +83,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         self.assertIn("start_guard_flags) == 224u,", self.header)
         self.assertIn("firmware_step) == 264u,", self.header)
         self.assertIn("devctrl_rptr) == 280u,", self.header)
+        self.assertIn("asc_start_cpu_control_before) == 432u,", self.header)
         anchored = set(
             re.findall(
                 r"offsetof\(struct apple_agx_gpu_start_telemetry_v1,\s*"
@@ -122,6 +123,17 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
             "fw_status_unk_ctr", "fw_status_halt_count",
             "rtkit_messages_received", "rtkit_messages_sent",
             "rtkit_boot_step", "rtkit_crashed",
+            # v6: exact register state around CPU_CONTROL.RUN.
+            "asc_start_cpu_control_before",
+            "asc_start_cpu_status_before",
+            "asc_start_a2i_control_before",
+            "asc_start_i2a_control_before",
+            "asc_start_cpu_control_after",
+            "asc_start_cpu_status_after",
+            "asc_start_a2i_control_after",
+            "asc_start_i2a_control_after",
+            "asc_start_pmgr_gpx", "asc_start_pmgr_afr",
+            "asc_start_pmgr_gfx", "reserved3",
         ):
             self.assertIn(field, anchored, f"{field} offset is not anchored")
 
@@ -154,6 +166,18 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         self.assertIn(
             "ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout)",
             body)
+
+    def test_asc_release_snapshot_brackets_the_run_write(self):
+        rtkit = (DRIVER / "rtkit.c").read_text()
+        body = function_body(rtkit, "AgxkmdRtkitPlatformStartAsc")
+        before = body.index("asc_start_cpu_control_before")
+        start = body.index("ntasi_asc_cpu_start(&Dev->AscTransport)")
+        after = body.index("asc_start_cpu_control_after")
+        self.assertLess(before, start)
+        self.assertLess(start, after)
+        self.assertNotIn("ntasi_asc_cpu_start_exclusive", body)
+        self.assertNotIn("ntasi_asc_receive", body[before:after])
+        self.assertNotIn("KeStallExecutionProcessor", body[before:after])
 
     def test_stage_enum_is_documented_as_append_only(self):
         self.assertIn("APPENDED, NEVER INSERTED", self.header)
