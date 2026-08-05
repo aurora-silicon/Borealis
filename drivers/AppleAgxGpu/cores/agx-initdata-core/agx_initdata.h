@@ -810,6 +810,7 @@ struct ntasi_agx_initdata_root_verstamped {
 #define NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE 0x6c34u
 #define NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE 0x1884u
 #define NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE 0x1715cu
+#define NTASI_AGX_INITDATA_G14X_V13_5_PENDING_SUBMISSIONS_OFFSET 0xd1c0u
 #define NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE 0x8000u
 #define NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE 0x4000u
 #define NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE 0x18000u
@@ -822,6 +823,13 @@ enum ntasi_agx_initdata_g14x_v13_5_result {
     NTASI_AGX_INITDATA_G14X_V13_5_ERR_ADDRESS = -2,
     NTASI_AGX_INITDATA_G14X_V13_5_ERR_SIZE = -3,
 };
+
+/* Resolve the one mutable host/firmware Globals field used by the submission
+ * operation lifetime. The offset is compile-time asserted against m1n1's
+ * generated GlobalsG14XV13_5 type; keeping pointer construction here avoids
+ * duplicating an unchecked firmware-ABI offset in the Windows adapter. */
+int ntasi_agx_initdata_g14x_v13_5_pending_submissions(
+    void *globals, size_t globals_size, uint32_t **pending_submissions);
 
 struct ntasi_agx_initdata_g14x_v13_5_addresses {
     uint64_t region_a;

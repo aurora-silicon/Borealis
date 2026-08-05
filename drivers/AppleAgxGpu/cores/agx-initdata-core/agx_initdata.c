@@ -440,6 +440,25 @@ static size_t ntasi_agx_initdata_map_size(size_t data_size)
     return (data_size + 0x3fffu) & ~(size_t)0x3fffu;
 }
 
+int ntasi_agx_initdata_g14x_v13_5_pending_submissions(
+    void *globals, size_t globals_size, uint32_t **pending_submissions)
+{
+    uintptr_t address;
+
+    if (globals == NULL || pending_submissions == NULL)
+        return NTASI_AGX_INITDATA_G14X_V13_5_ERR_ARGUMENT;
+    if (globals_size != NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE ||
+        NTASI_AGX_INITDATA_G14X_V13_5_PENDING_SUBMISSIONS_OFFSET >
+            globals_size - sizeof(uint32_t))
+        return NTASI_AGX_INITDATA_G14X_V13_5_ERR_SIZE;
+    address = (uintptr_t)globals +
+              NTASI_AGX_INITDATA_G14X_V13_5_PENDING_SUBMISSIONS_OFFSET;
+    if ((address & (sizeof(uint32_t) - 1u)) != 0)
+        return NTASI_AGX_INITDATA_G14X_V13_5_ERR_ADDRESS;
+    *pending_submissions = (uint32_t *)address;
+    return NTASI_AGX_INITDATA_G14X_V13_5_OK;
+}
+
 int ntasi_agx_initdata_g14x_v13_5_plan_make(
     struct ntasi_agx_initdata_g14x_v13_5_plan *plan)
 {

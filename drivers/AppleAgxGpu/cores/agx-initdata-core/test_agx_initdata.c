@@ -763,6 +763,14 @@ static void test_catalog(void)
               NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE == 0x1884 &&
               NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE == 0x1715c,
           "pinned m1n1 G14X/V13.5 calibration blob sizes");
+    check(NTASI_AGX_INITDATA_G14X_V13_5_PENDING_SUBMISSIONS_OFFSET ==
+              0xd1c0 &&
+              (NTASI_AGX_INITDATA_G14X_V13_5_PENDING_SUBMISSIONS_OFFSET &
+               3u) == 0 &&
+              NTASI_AGX_INITDATA_G14X_V13_5_PENDING_SUBMISSIONS_OFFSET +
+                      sizeof(uint32_t) <=
+                  NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE,
+          "pending_submissions matches m1n1 GlobalsG14XV13_5");
     check(NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_MAP_SIZE == 0x8000 &&
               NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_MAP_SIZE == 0x4000 &&
               NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE == 0x18000,
@@ -812,6 +820,7 @@ static void test_g14x_v13_5_builder(void)
     uint8_t *globals =
         calloc(1, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
     int32_t value = 0;
+    uint32_t *pending_submissions = NULL;
 
     check(runtime != NULL, "allocate G14X/V13.5 runtime pointers");
     check(frag != NULL, "allocate G14X/V13.5 fragment stats");
@@ -828,6 +837,25 @@ static void test_g14x_v13_5_builder(void)
     }
 
     memset(&root, 0xa5, sizeof(root));
+    check(ntasi_agx_initdata_g14x_v13_5_pending_submissions(
+              globals, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE,
+              &pending_submissions) == NTASI_AGX_INITDATA_G14X_V13_5_OK &&
+              pending_submissions ==
+                  (uint32_t *)(globals +
+                      NTASI_AGX_INITDATA_G14X_V13_5_PENDING_SUBMISSIONS_OFFSET),
+          "resolve exact G14X/V13.5 pending_submissions field");
+    if (pending_submissions != NULL) {
+        *pending_submissions = UINT32_C(0x12345678);
+        check(*pending_submissions == UINT32_C(0x12345678),
+              "pending_submissions view aliases the exact Globals bytes");
+        *pending_submissions = 0;
+    }
+    pending_submissions = (uint32_t *)(uintptr_t)UINT32_C(1);
+    check(ntasi_agx_initdata_g14x_v13_5_pending_submissions(
+              globals, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE - 1u,
+              &pending_submissions) == NTASI_AGX_INITDATA_G14X_V13_5_ERR_SIZE &&
+              pending_submissions == (uint32_t *)(uintptr_t)UINT32_C(1),
+          "pending_submissions rejects a truncated Globals blob atomically");
     memset(runtime, 0xa5, sizeof(*runtime));
     check(ntasi_agx_initdata_g14x_v13_5_build(&root, runtime, &addresses) ==
               NTASI_AGX_INITDATA_G14X_V13_5_OK,
