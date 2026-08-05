@@ -39,9 +39,18 @@
 typedef void *VkInstance_T;      typedef VkInstance_T *VkInstance;
 typedef void *VkPhysicalDevice_T; typedef VkPhysicalDevice_T *VkPhysicalDevice;
 typedef int VkResult;
+typedef unsigned VkBool32;
 #define VK_SUCCESS 0
 #define VK_STRUCTURE_TYPE_APPLICATION_INFO 0
 #define VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1
+#define VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT 1000128004
+#define VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT 0x00000001
+#define VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT 0x00000010
+#define VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT 0x00000100
+#define VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT 0x00001000
+#define VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT 0x00000001
+#define VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT 0x00000002
+#define VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT 0x00000004
 #define VK_MAX_PHYSICAL_DEVICE_NAME_SIZE 256
 #define VK_UUID_SIZE 16
 #define VK_MAX_MEMORY_TYPES 32
@@ -54,6 +63,30 @@ typedef struct { unsigned sType; const void *pNext; unsigned flags;
     const VkApplicationInfo *pApplicationInfo; unsigned enabledLayerCount;
     const char *const *ppEnabledLayerNames; unsigned enabledExtensionCount;
     const char *const *ppEnabledExtensionNames; } VkInstanceCreateInfo;
+
+typedef struct {
+    unsigned sType;
+    const void *pNext;
+    unsigned flags;
+    const char *pMessageIdName;
+    int messageIdNumber;
+    const char *pMessage;
+} VkDebugUtilsMessengerCallbackDataEXT_local;
+
+typedef VkBool32 (__stdcall *PFN_vkDebugUtilsMessengerCallbackEXT_local)(
+    unsigned messageSeverity, unsigned messageTypes,
+    const VkDebugUtilsMessengerCallbackDataEXT_local *pCallbackData,
+    void *pUserData);
+
+typedef struct {
+    unsigned sType;
+    const void *pNext;
+    unsigned flags;
+    unsigned messageSeverity;
+    unsigned messageType;
+    PFN_vkDebugUtilsMessengerCallbackEXT_local pfnUserCallback;
+    void *pUserData;
+} VkDebugUtilsMessengerCreateInfoEXT_local;
 
 typedef struct {
     unsigned apiVersion, driverVersion, vendorID, deviceID, deviceType;
@@ -94,6 +127,21 @@ static const char *devtype(unsigned t)
     }
 }
 
+static VkBool32 __stdcall debug_message(
+    unsigned severity, unsigned types,
+    const VkDebugUtilsMessengerCallbackDataEXT_local *data, void *user)
+{
+    (void)user;
+    printf("ICD[%s%s%s][severity=0x%x]: %s\n",
+           (types & VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT) ? "general" : "",
+           (types & VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT) ? " validation" : "",
+           (types & VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT) ? " performance" : "",
+           severity,
+           (data && data->pMessage) ? data->pMessage : "(no message)");
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *dllpath = (argc > 1) ? argv[1] : "vulkan_asahi_shim.dll";
@@ -132,6 +180,21 @@ int main(int argc, char **argv)
     VkInstanceCreateInfo ici = {0};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
+
+    VkDebugUtilsMessengerCreateInfoEXT_local debug = {0};
+    debug.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    debug.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
+                            VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+                            VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                            VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    debug.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                        VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    debug.pfnUserCallback = debug_message;
+    const char *extensions[] = { "VK_EXT_debug_utils" };
+    ici.pNext = &debug;
+    ici.enabledExtensionCount = 1;
+    ici.ppEnabledExtensionNames = extensions;
 
     VkInstance inst = NULL;
     r = createInstance(&ici, NULL, &inst);

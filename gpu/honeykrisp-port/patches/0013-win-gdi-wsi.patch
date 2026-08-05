@@ -1,0 +1,33 @@
+From: Aurora Silicon <aurora-silicon@local>
+Subject: [PATCH] asahi: select the Win32 GDI presentation backend
+
+Honeykrisp does not provide Mesa WSI's D3D12 resource and command-queue
+interop callbacks.  Marking it as a hardware WSI device therefore selects a
+DXGI/DirectComposition path it cannot use, and makes physical-device
+enumeration depend on DirectComposition being available in the caller's
+session.  In particular, DCompositionCreateDevice fails in the headless SSH
+session and wsi_win32_init_wsi returns VK_ERROR_INITIALIZATION_FAILED.
+
+The Win32 port already documents and configures the GDI/CPU-copy presentation
+path.  Select that path explicitly on Windows.  This affects presentation
+only; rendering and command submission continue to use the native AGX KMD.
+
+diff --git a/src/asahi/vulkan/hk_wsi.c b/src/asahi/vulkan/hk_wsi.c
+--- a/src/asahi/vulkan/hk_wsi.c
++++ b/src/asahi/vulkan/hk_wsi.c
+@@ -52,7 +52,13 @@ hk_init_wsi(struct hk_physical_device *pdev)
+ {
+    VkResult result;
+ 
++#ifdef _WIN32
++   /* Honeykrisp has no D3D12 resource/queue interop.  Use Mesa's Win32
++    * GDI copy-present backend, which is also valid in headless sessions. */
++   struct wsi_device_options wsi_options = {.sw_device = true};
++#else
+    struct wsi_device_options wsi_options = {.sw_device = false};
++#endif
+    result = wsi_device_init(
+       &pdev->wsi_device, hk_physical_device_to_handle(pdev), hk_wsi_proc_addr,
+       &pdev->vk.instance->alloc, pdev->master_fd,
+-- 
+2.50.1

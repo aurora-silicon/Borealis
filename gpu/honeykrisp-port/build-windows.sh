@@ -74,6 +74,7 @@ done
 (cd "$scratch" && git apply "$port/patches/0010-libagx-chip-include.patch")
 (cd "$scratch" && git apply "$port/patches/0011-kmd-uapi-cross-property.patch")
 (cd "$scratch" && git apply "$port/patches/0012-win-error-and-handle-safety.patch")
+(cd "$scratch" && git apply "$port/patches/0013-win-gdi-wsi.patch")
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {
     print -u2 "libagx src/asahi include fix was not applied"
@@ -180,7 +181,7 @@ fi
 {
     print "Mesa commit: $mesa_pin"
     print "Architecture: $target ($triple)"
-    print "Patches: 0004 through 0008, 0010 through 0012"
+    print "Patches: 0004 through 0008, 0010 through 0013"
     print "KMD UAPI source: drivers/AppleAgxGpu/cores/kmd-uapi-core"
     print "Build kind: Honeykrisp production ICD (real KMD backend; no shim)"
 } > "$out/BUILD-MANIFEST.txt"
