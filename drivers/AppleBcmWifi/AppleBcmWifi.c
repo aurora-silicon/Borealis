@@ -2184,6 +2184,45 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
 
     /*
+     * SET THE EVENT MASK BEFORE THE RADIO COMES UP (0.32.0.0).
+     *
+     * This driver never set "event_msgs" at all, so whatever the firmware
+     * image defaults to was what the connect and scan state machines were
+     * built on. brcmf_fweh_activate_events() (fweh.c) sets it explicitly at
+     * every attach. It is written BEFORE BRCMF_C_UP because that is the
+     * command after which firmware starts generating events -- setting the
+     * mask afterwards would leave a window in which the default applies.
+     *
+     * It also disarms BRCMF_E_PSK_SUP by construction; see
+     * AppleBcmWifiBuildEventMaskOp() for why that matters to a host
+     * supplicant. A failure here is logged and NOT fatal: the firmware
+     * default is what this driver has always run with, so falling back to it
+     * is a return to the status quo rather than a new failure mode.
+     */
+    {
+        struct apple_bcm_wifi_iovar_op eventOp;
+
+        RtlZeroMemory(&eventOp, sizeof(eventOp));
+        if (AppleBcmWifiBuildEventMaskOp(&eventOp)) {
+            NTSTATUS eventStatus = AppleBcmWifiHwIoctl(
+                Context, eventOp.command, eventOp.payload,
+                eventOp.payload_length, NULL, 0, NULL);
+
+            if (!NT_SUCCESS(eventStatus))
+                WIFI_LOG(DPFLTR_WARNING_LEVEL,
+                        "event_msgs failed (0x%08lx); firmware keeps its "
+                        "default event mask, which is what every previous "
+                        "version of this driver ran with\n",
+                        eventStatus);
+            else
+                WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
+                        "firmware event mask set: SET_SSID, DEAUTH_IND, "
+                        "DISASSOC_IND, LINK, IF, ESCAN_RESULT; PSK_SUP "
+                        "deliberately excluded\n");
+        }
+    }
+
+    /*
      * Bring the radio up (BRCMF_C_UP). After this the firmware will accept
      * scan and join commands and will start generating events.
      */

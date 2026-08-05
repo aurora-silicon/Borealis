@@ -1813,6 +1813,56 @@ int AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
                                     struct apple_bcm_wifi_iovar_op *Op);
 
 
+
+/*
+ * ---------------------------------------------------------------------
+ * FIRMWARE EVENT MASK -- "event_msgs".
+ * ---------------------------------------------------------------------
+ *
+ * WHY THIS EXISTS AT ALL. Until 0.32.0.0 this driver NEVER set event_msgs,
+ * so whatever the firmware image defaults to was what it got. brcmfmac sets
+ * it explicitly at every attach: brcmf_fweh_activate_events() (fweh.c) walks
+ * its handler table, sets one bit per event it has a handler for, adds
+ * BRCMF_E_IF unconditionally, and writes the bitmask with the "event_msgs"
+ * iovar. Relying on a firmware default for the events the driver's entire
+ * connect and scan state machine is built on is an unproven assumption of
+ * exactly the kind this project does not keep.
+ *
+ * AND IT DISARMS A LANDMINE BY CONSTRUCTION. BRCMF_E_PSK_SUP (46) is the
+ * firmware supplicant's progress event. brcmf_is_nonetwork() (cfg80211.c)
+ * reads:
+ *
+ *     if (event == BRCMF_E_PSK_SUP &&
+ *         status != BRCMF_E_STATUS_FWSUP_COMPLETED)
+ *             return true;          // i.e. "connection failed"
+ *
+ * with NO use_fwsup guard -- so in brcmfmac any PSK_SUP event that is not a
+ * completion aborts the association, whether or not the firmware supplicant
+ * is the one running. This driver uses the HOST supplicant and sets
+ * sup_wpa = 0, so firmware should not emit PSK_SUP at all; "should not" is
+ * not a mechanism. The event is deliberately NOT enabled here, so the
+ * question of what this driver would do with one cannot arise.
+ *
+ * The mask is a little-endian bit array indexed by event code, one bit per
+ * code, exactly as Linux's setbit(a, i) writes it:
+ *     mask[i / 8] |= 1 << (i % 8)
+ * and its length is DIV_ROUND_UP(num_event_codes, 8) (fweh.c:358). The
+ * highest code brcmfmac defines is BCMC_CREDIT_SUPPORT = 127 (fweh.h:97), so
+ * 16 bytes covers every code in the reference enumeration.
+ *
+ * ONLY the events this driver actually consumes are enabled. An event with no
+ * handler is not free: it costs a posted event buffer, a completion-ring
+ * entry and a DPC round trip, and on this platform the DPC never runs because
+ * MSI has never delivered -- so it costs a poll tick instead.
+ */
+#define APPLE_BCM_WIFI_EVENT_MASK_BYTES 16u
+#define APPLE_BCM_WIFI_EVENT_IF 54u
+
+/* Builds the "event_msgs" iovar op enabling exactly SET_SSID(0),
+ * DEAUTH_IND(6), DISASSOC_IND(12), LINK(16), IF(54) and ESCAN_RESULT(69),
+ * and nothing else -- in particular NOT PSK_SUP(46). Returns 1 on success. */
+int AppleBcmWifiBuildEventMaskOp(struct apple_bcm_wifi_iovar_op *Op);
+
 /*
  * ---------------------------------------------------------------------
  * CHANSPEC DECODING -- the plumbing for band/PHY/channel publication.
@@ -1821,65 +1871,102 @@ int AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
  * WHY THIS EXISTS AND WHY IT PUBLISHES NOTHING BY ITSELF.
  *
  * WiFiCx wants a band list (WIFI_BAND_INFO: ValidPhyTypeList,
- * ValidChannelTypes, ChannelWidthList) and a PHY list (WIFI_PHY_INFO with the
- * data-rate table). This driver has always declined to supply them, on the
- * grounds that a fabricated channel list is worse than an absent one --
- * it invites the stack to ask for channels the firmware will reject and turns
- * a missing capability into a scan that silently returns nothing. That
- * judgement stands and is not being revisited.
+ * ValidChannelTypes, ChannelWidthList) and a PHY list. This driver has always
+ * declined to supply them on the grounds that a fabricated channel list is
+ * worse than an absent one -- it invites the stack to ask for channels the
+ * firmware will reject and turns a missing capability into a scan that
+ * silently returns nothing. That judgement stands.
  *
  * What was missing is the other half: a way to publish what the DEVICE says.
- * The firmware's "chanspecs" iovar returns the regulatory-filtered channel
- * list for the current locale as an array of 16-bit chanspecs, so the table
- * can be MEASURED instead of invented. This function is the decoder for one
- * such value; the caller queries the iovar, decodes each entry, and publishes
- * only what came back. If the query fails, nothing is published and the
- * adapter keeps the capabilities it has today -- fail-closed, by construction,
- * because an empty output array is what a failed query produces.
+ * The "chanspecs" iovar returns the regulatory-filtered channel list for the
+ * current locale as an array of 16-bit chanspecs, so the table can be
+ * MEASURED. This is the decoder; the caller queries the iovar, decodes each
+ * entry, and publishes only what came back. A failed query yields zero
+ * entries and nothing is published -- fail-closed by construction.
  *
- * Encoding, from brcmu_wifi.h:43-67:
+ * ==========================================================================
+ * THERE ARE TWO CHANSPEC ENCODINGS AND THEY ARE NOT COMPATIBLE. (Corrected
+ * 2026-08-05, second pass.)
+ * ==========================================================================
  *
- *   bits  7:0   channel number          (WL_CHANSPEC_CHAN_MASK  0x00ff)
- *   bits  9:8   control sideband        (WL_CHANSPEC_CTL_SB_MASK 0x0300)
- *   bits 13:11  bandwidth               (WL_CHANSPEC_BW_MASK    0x3800)
- *   bits 15:14  band                    (WL_CHANSPEC_BAND_MASK  0xc000)
+ * A first version of this decoder was written against the WL_CHANSPEC_*
+ * block in brcmu_wifi.h:43-67 and WAS WRONG. That block is a MIXTURE of the
+ * two encodings -- it pairs the D11AC masks (BW 0x3800, band 0xc000) with the
+ * D11N bandwidth VALUES (10/20/40 = 0x0400/0x0800/0x0c00) -- which is why
+ * `(chspec & WL_CHANSPEC_BW_MASK) == WL_CHANSPEC_BW_40` can never be true and
+ * CHSPEC_IS40()/CHSPEC_IS10() (brcmu_wifi.h:118-119, :112-113) are
+ * unreachable. That block is legacy and brcmfmac's cfg80211 path does not use
+ * it to encode or decode anything, which is why nobody noticed.
  *
- * The band encoding is NOT ordinal and is the trap in this format:
- *   2G = 0x0000, 6G = 0x4000, 5G = 0xc000.
- * 5G is the LARGEST value, and 0x8000 is not assigned. Sorting or comparing
- * band values numerically produces nonsense.
+ * The authority is brcmu_d11.h plus brcmutil/d11.c, and brcmfmac selects
+ * between the two at runtime: brcmu_d11_attach() (d11.c) installs
+ * brcmu_d11n_{enc,dec}chspec when io_type == BRCMU_D11N_IOTYPE (1) and
+ * brcmu_d11ac_{enc,dec}chspec otherwise, where io_type comes from
+ * BRCMF_C_GET_VERSION (cfg80211.c:8587-8592).
  *
- * The bandwidth encoding is likewise not ordinal, and it has TWO problems --
- * the second of which is in the reference header itself and was found by the
- * host test for this function.
+ *   D11N   (brcmu_d11.h:39-50)
+ *     sideband  mask 0x0300
+ *     bandwidth mask 0x0c00  10=0x0400  20=0x0800  40=0x0c00
+ *     band      mask 0x3000  5G=0x1000  2G=0x2000
  *
- * (a) BW_320 = 0x0000 shares its encoding with "no bandwidth bits set", so a
- *     zero bandwidth field cannot be distinguished from 320 MHz by inspecting
- *     one chanspec. Reported as UNKNOWN rather than guessed either way.
+ *   D11AC  (brcmu_d11.h:57-105)
+ *     sideband  mask 0x0700
+ *     bandwidth mask 0x3800  10=0x0800  20=0x1000  40=0x1800
+ *                            80=0x2000 160=0x2800 320=0x0000 80+80=0x3000
+ *     band      mask 0xc000  2G=0x0000  4G=0x8000  5G=0xc000  6G=0x4000
  *
- * (b) WL_CHANSPEC_BW_MASK IS 0x3800 -- bits 13:11 -- BUT TWO OF THE VALUES IT
- *     IS COMPARED AGAINST HAVE BITS OUTSIDE IT:
- *         WL_CHANSPEC_BW_10 = 0x0400   (bit 10, entirely outside the mask)
- *         WL_CHANSPEC_BW_40 = 0x0C00   (bit 10 + bit 11)
- *     so `(chspec & WL_CHANSPEC_BW_MASK) == WL_CHANSPEC_BW_40` can never be
- *     true, and CHSPEC_IS40() (brcmu_wifi.h:118-119) is therefore dead: a
- *     40 MHz chanspec masks to 0x0800 and satisfies CHSPEC_IS20() instead.
- *     Likewise CHSPEC_IS10() can never fire and a 10 MHz chanspec masks to
- *     0x0000.
+ * THE COST OF THE ORIGINAL MISTAKE, STATED SO IT IS NOT REPEATED: under D11AC
+ * -- which is what an 802.11ax part like the BCM4388 speaks -- a real 20 MHz
+ * chanspec is 0x1000 and a real 40 MHz chanspec is 0x1800. NEITHER appeared
+ * in the old table, so every ordinary channel would have decoded with an
+ * unknown width, and 0x0800 (which the old table called "20 MHz") is actually
+ * D11AC's 10 MHz. The capability table would have been silently wrong while
+ * looking like working code.
  *
- *     This decoder REPRODUCES that behaviour rather than correcting it,
- *     because the whole value of porting is that the two agree: a chanspec
- *     brcmfmac calls 20 MHz is called 20 MHz here. Correcting the mask
- *     unilaterally would mean this driver publishing a 40 MHz capability on
- *     the basis of a predicate no shipping driver evaluates the same way, on
- *     hardware where none of it has been exercised. If a future measurement
- *     shows the firmware really does emit 0x0C00 and really does mean 40 MHz,
- *     that is the point to widen the mask -- with the measurement recorded.
+ * The io type is therefore an INPUT here, exactly as it is a field of
+ * brcmu_d11inf, and an unknown io type is refused rather than defaulted --
+ * fail-closed, because publishing a channel width derived from a guessed
+ * encoding is the failure this whole function exists to avoid.
+ *
+ * WHICH ONE THIS PART USES IS NOT YET MEASURED. The BCM4388 is 802.11ax and
+ * will almost certainly report D11AC, but this driver has never read
+ * BRCMF_C_GET_VERSION's value on hardware, so the decoder does not assume it.
+ * AppleBcmWifiHwQueryFirmwareVersion() already issues that command; wiring
+ * its result into these calls is the remaining step.
+ *
+ * The one genuine ambiguity that survives in D11AC: BW_320 is 0x0000, which
+ * is also "no bandwidth bits set". A zero bandwidth field cannot be told from
+ * 320 MHz by inspecting one chanspec, so it is reported as UNKNOWN rather
+ * than guessed either way. 80+80 likewise has no single contiguous width.
  */
+#define APPLE_BCM_WIFI_D11N_IOTYPE 1u
+#define APPLE_BCM_WIFI_D11AC_IOTYPE 2u
+
 #define APPLE_BCM_WIFI_CHANSPEC_CHAN_MASK 0x00ffu
-#define APPLE_BCM_WIFI_CHANSPEC_CTL_SB_MASK 0x0300u
-#define APPLE_BCM_WIFI_CHANSPEC_BW_MASK 0x3800u
-#define APPLE_BCM_WIFI_CHANSPEC_BAND_MASK 0xc000u
+
+/* brcmu_d11.h:44-50 */
+#define APPLE_BCM_WIFI_CHSPEC_D11N_BW_MASK 0x0c00u
+#define APPLE_BCM_WIFI_CHSPEC_D11N_BW_10 0x0400u
+#define APPLE_BCM_WIFI_CHSPEC_D11N_BW_20 0x0800u
+#define APPLE_BCM_WIFI_CHSPEC_D11N_BW_40 0x0c00u
+#define APPLE_BCM_WIFI_CHSPEC_D11N_BND_MASK 0x3000u
+#define APPLE_BCM_WIFI_CHSPEC_D11N_BND_5G 0x1000u
+#define APPLE_BCM_WIFI_CHSPEC_D11N_BND_2G 0x2000u
+
+/* brcmu_d11.h:92-105 */
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BW_MASK 0x3800u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BW_10 0x0800u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BW_20 0x1000u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BW_40 0x1800u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BW_80 0x2000u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BW_160 0x2800u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BW_8080 0x3000u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BW_320 0x0000u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BND_MASK 0xc000u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BND_2G 0x0000u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BND_4G 0x8000u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BND_5G 0xc000u
+#define APPLE_BCM_WIFI_CHSPEC_D11AC_BND_6G 0x4000u
 
 enum apple_bcm_wifi_chanspec_band {
     APPLE_BCM_WIFI_BAND_UNKNOWN = 0,
@@ -1897,23 +1984,26 @@ struct apple_bcm_wifi_chanspec {
     uint16_t width_mhz;
 };
 
-/* Decodes one chanspec. Returns 1 when the channel number and band are both
- * meaningful (a zero channel number is refused: it is not a channel, and it
- * is what a truncated or all-zero iovar reply looks like). width_mhz may be
- * 0 on success; that is a known-unknown, not a failure. */
-int AppleBcmWifiDecodeChanspec(uint16_t Chanspec,
+/* Decodes one chanspec under the encoding named by IoType (1 = D11N,
+ * anything else = D11AC, matching brcmu_d11_attach()'s own test). Returns 1
+ * when the channel number and band are both meaningful; a zero channel number
+ * and an unassigned band value are both refused, since either is what a
+ * truncated or all-zero iovar reply looks like. width_mhz may be 0 on
+ * success; that is a known-unknown, not a failure. */
+int AppleBcmWifiDecodeChanspec(uint16_t Chanspec, uint32_t IoType,
                                struct apple_bcm_wifi_chanspec *Out);
 
 /*
  * Decodes a whole "chanspecs" iovar reply: a little-endian __le32 count
- * followed by that many __le16 chanspecs, which is the shape brcmfmac's
- * BRCMF_C_GET_VAR reply carries for a list iovar. Writes at most MaxOut
- * entries and returns the number written; returns 0 on any malformed reply
- * (short buffer, count larger than the buffer can hold, or a count of zero),
- * which is the fail-closed path -- a caller that publishes only what this
- * returns cannot publish a fabricated table.
+ * followed by that many __le16 chanspecs. Writes at most MaxOut entries and
+ * returns the number written; returns 0 on any malformed reply (short buffer,
+ * count larger than the buffer can hold, a count of zero, or an IoType of 0
+ * meaning the firmware version was never read), which is the fail-closed path
+ * -- a caller that publishes only what this returns cannot publish a
+ * fabricated table, nor one decoded under a guessed encoding.
  */
 size_t AppleBcmWifiParseChanspecList(const uint8_t *Buffer, size_t Length,
+                                     uint32_t IoType,
                                      struct apple_bcm_wifi_chanspec *Out,
                                      size_t MaxOut);
 

@@ -548,128 +548,216 @@ TestExtendedJoinLayout(void)
 
 /*
  * ==========================================================================
- * CHANSPEC DECODING (0.32.0.0) -- the plumbing for measured band/channel
- * capability publication.
+ * CHANSPEC DECODING -- BOTH ENCODINGS. (0.32.0.0, corrected second pass.)
  * ==========================================================================
  *
- * The two traps in this format are that NEITHER the band field nor the
- * bandwidth field is ordinal, so both get explicit per-value assertions
- * rather than a range check.
+ * The first version of this decoder was written against brcmu_wifi.h's
+ * WL_CHANSPEC_* block, which MIXES the two encodings. These tests exist
+ * mainly to make that class of mistake impossible to repeat: the same bit
+ * pattern means different things under D11N and D11AC, and every assertion
+ * below names which encoding it is asserting under.
  */
 static void
-TestChanspecDecode(void)
+TestChanspecDecodeD11ac(void)
 {
     struct apple_bcm_wifi_chanspec cs;
+    const uint32_t ac = APPLE_BCM_WIFI_D11AC_IOTYPE;
 
-    /* 2.4 GHz channel 6, 20 MHz: band 0x0000, bw 0x0800. */
-    CHECK(AppleBcmWifiDecodeChanspec(0x0806u, &cs) == 1, "2G/20 decodes");
-    CHECK(cs.channel == 6u, "channel 6");
-    CHECK(cs.band == APPLE_BCM_WIFI_BAND_2GHZ, "band 2.4 GHz is encoding 0");
-    CHECK(cs.width_mhz == 20u, "20 MHz");
+    /* 2.4 GHz ch 6, 20 MHz: band 0x0000 | bw 0x1000 | chan 6. */
+    CHECK(AppleBcmWifiDecodeChanspec(0x1006u, ac, &cs) == 1, "2G/20 decodes");
+    CHECK(cs.channel == 6u && cs.band == APPLE_BCM_WIFI_BAND_2GHZ &&
+              cs.width_mhz == 20u,
+          "D11AC 20 MHz is 0x1000 -- THE VALUE THE OLD TABLE DID NOT HAVE, "
+          "which would have made every ordinary channel decode with an "
+          "unknown width");
 
-    /* 5 GHz channel 36, 80 MHz: band 0xc000 -- the LARGEST band value, which
-     * is why numeric comparison of the band field is wrong. */
-    CHECK(AppleBcmWifiDecodeChanspec(0xe024u, &cs) == 1, "5G/80 decodes");
-    CHECK(cs.channel == 36u, "channel 36");
-    CHECK(cs.band == APPLE_BCM_WIFI_BAND_5GHZ,
-          "band 5 GHz is encoding 0xc000, numerically ABOVE 6 GHz");
-    CHECK(cs.width_mhz == 80u, "80 MHz");
+    /* 5 GHz ch 36, 40 MHz: band 0xc000 | bw 0x1800. */
+    CHECK(AppleBcmWifiDecodeChanspec(0xd824u, ac, &cs) == 1, "5G/40 decodes");
+    CHECK(cs.band == APPLE_BCM_WIFI_BAND_5GHZ && cs.width_mhz == 40u,
+          "D11AC 40 MHz is 0x1800, not 0x0c00");
 
-    /* 6 GHz channel 37, 160 MHz: band 0x4000, between 2G and 5G numerically. */
-    CHECK(AppleBcmWifiDecodeChanspec(0x6825u, &cs) == 1, "6G/160 decodes");
-    CHECK(cs.band == APPLE_BCM_WIFI_BAND_6GHZ,
-          "band 6 GHz is encoding 0x4000, numerically BELOW 5 GHz");
-    CHECK(cs.width_mhz == 160u, "160 MHz");
+    CHECK(AppleBcmWifiDecodeChanspec(0xe024u, ac, &cs) == 1 &&
+              cs.width_mhz == 80u,
+          "D11AC 80 MHz is 0x2000");
+    CHECK(AppleBcmWifiDecodeChanspec(0xe824u, ac, &cs) == 1 &&
+              cs.width_mhz == 160u,
+          "D11AC 160 MHz is 0x2800");
+
+    /* Band values are not ordinal: 5G (0xc000) is numerically ABOVE 6G
+     * (0x4000), and 2G is zero. */
+    CHECK(AppleBcmWifiDecodeChanspec(0x5025u, ac, &cs) == 1 &&
+              cs.band == APPLE_BCM_WIFI_BAND_6GHZ,
+          "D11AC 6 GHz is 0x4000, numerically BELOW 5 GHz");
 
     /*
-     * THE REFERENCE HEADER'S OWN BUG, PINNED SO IT IS NOT "FIXED" BY ACCIDENT.
-     * WL_CHANSPEC_BW_MASK is 0x3800 but WL_CHANSPEC_BW_40 is 0x0c00, whose
-     * bit 10 lies OUTSIDE that mask -- so 0x0c01 masks to 0x0800 and
-     * brcmfmac's own CHSPEC_IS40() can never be true while CHSPEC_IS20() is.
-     * This decoder deliberately agrees with brcmfmac rather than with the
-     * constant's name. Changing this to 40 means widening the mask, which
-     * needs a measurement first.
+     * THE TRAP THE FIRST VERSION FELL INTO, PINNED FROM THE OTHER SIDE:
+     * 0x0800 is D11AC's 10 MHz, and the old table called it 20 MHz.
      */
-    CHECK(AppleBcmWifiDecodeChanspec(0x0c01u, &cs) == 1 && cs.width_mhz == 20u,
-          "0x0c00 masks to BW_20 under WL_CHANSPEC_BW_MASK, exactly as "
-          "brcmfmac's CHSPEC_IS20() sees it -- CHSPEC_IS40() is unreachable "
-          "in the reference header");
-    CHECK(AppleBcmWifiDecodeChanspec(0x0401u, &cs) == 1 && cs.width_mhz == 0u,
-          "0x0400 (BW_10) masks to 0x0000 and is likewise unreachable");
+    CHECK(AppleBcmWifiDecodeChanspec(0x0806u, ac, &cs) == 1 &&
+              cs.width_mhz == 10u,
+          "0x0800 under D11AC is 10 MHz -- the old table called this 20 MHz");
 
-    /* BW_320 and "no bandwidth bits" share encoding 0x0000, so the width is a
-     * known-unknown. Reporting 320 here would publish a width this driver has
-     * not established; reporting 20 would be worse. */
-    CHECK(AppleBcmWifiDecodeChanspec(0x0001u, &cs) == 1, "a zero-bw chanspec "
-          "still decodes its channel and band");
-    CHECK(cs.width_mhz == 0u,
-          "bandwidth 0x0000 is ambiguous (BW_320 vs unset) and is reported as "
-          "unknown rather than guessed");
-
-    /* 80+80 is not a single contiguous width. */
-    CHECK(AppleBcmWifiDecodeChanspec(0x3024u, &cs) == 1 && cs.width_mhz == 0u,
-          "80+80 has no single width and is reported as unknown");
+    /* BW_320 shares encoding 0x0000 with 'no bandwidth bits'; 80+80 has no
+     * single contiguous width. Both are unknown, not guessed. */
+    CHECK(AppleBcmWifiDecodeChanspec(0x0006u, ac, &cs) == 1 &&
+              cs.width_mhz == 0u,
+          "D11AC bw 0x0000 is ambiguous (BW_320 vs unset) -> unknown");
+    CHECK(AppleBcmWifiDecodeChanspec(0x3006u, ac, &cs) == 1 &&
+              cs.width_mhz == 0u,
+          "D11AC 80+80 has no single width -> unknown");
 
     /* Refusals. */
-    CHECK(AppleBcmWifiDecodeChanspec(0x0800u, &cs) == 0,
+    CHECK(AppleBcmWifiDecodeChanspec(0x1000u, ac, &cs) == 0,
           "channel 0 is refused -- it is what a truncated reply looks like");
-    CHECK(AppleBcmWifiDecodeChanspec(0x8806u, &cs) == 0,
-          "band encoding 0x8000 is unassigned and is refused");
+    CHECK(AppleBcmWifiDecodeChanspec(0x9006u, ac, &cs) == 0,
+          "D11AC band 0x8000 (4G) has no mapping here and is refused");
+    CHECK(AppleBcmWifiDecodeChanspec(0x1006u, 0u, &cs) == 0,
+          "an unread io type (0) is refused rather than defaulted -- the two "
+          "encodings disagree about this exact bit pattern");
 }
 
-/*
- * The list parser is the fail-closed boundary: everything it refuses is a
- * capability the driver will NOT publish, which is the whole design.
- */
+static void
+TestChanspecDecodeD11n(void)
+{
+    struct apple_bcm_wifi_chanspec cs;
+    const uint32_t n = APPLE_BCM_WIFI_D11N_IOTYPE;
+
+    /* D11N: band mask 0x3000 with 2G = 0x2000 (NOT zero, unlike D11AC). */
+    CHECK(AppleBcmWifiDecodeChanspec(0x2806u, n, &cs) == 1, "2G/20 decodes");
+    CHECK(cs.band == APPLE_BCM_WIFI_BAND_2GHZ && cs.width_mhz == 20u,
+          "D11N 2 GHz is 0x2000 and 20 MHz is 0x0800");
+    CHECK(AppleBcmWifiDecodeChanspec(0x1c24u, n, &cs) == 1 &&
+              cs.band == APPLE_BCM_WIFI_BAND_5GHZ && cs.width_mhz == 40u,
+          "D11N 5 GHz is 0x1000 and 40 MHz is 0x0c00 -- BOTH different from "
+          "D11AC");
+    CHECK(AppleBcmWifiDecodeChanspec(0x2406u, n, &cs) == 1 &&
+              cs.width_mhz == 10u,
+          "D11N 10 MHz is 0x0400");
+    CHECK(AppleBcmWifiDecodeChanspec(0x0006u, n, &cs) == 0,
+          "D11N band 0x0000 is unassigned and is refused");
+
+    /*
+     * THE SAME BIT PATTERN, BOTH WAYS. This is the single assertion that
+     * would have caught the original defect, and it is why IoType is an
+     * input rather than a constant.
+     */
+    {
+        struct apple_bcm_wifi_chanspec asN;
+        struct apple_bcm_wifi_chanspec asAc;
+
+        CHECK(AppleBcmWifiDecodeChanspec(0x2806u, n, &asN) == 1,
+              "0x2806 decodes under D11N");
+        CHECK(AppleBcmWifiDecodeChanspec(0x2806u, APPLE_BCM_WIFI_D11AC_IOTYPE,
+                                         &asAc) == 1,
+              "0x2806 also decodes under D11AC");
+        CHECK(asN.width_mhz == 20u && asAc.width_mhz == 160u,
+              "0x2806 is 20 MHz under D11N and 160 MHz under D11AC -- the "
+              "encodings are not compatible and a decoder that guesses is "
+              "confidently wrong");
+    }
+}
+
 static void
 TestChanspecListParse(void)
 {
     struct apple_bcm_wifi_chanspec out[8];
+    const uint32_t ac = APPLE_BCM_WIFI_D11AC_IOTYPE;
     uint8_t buf[32];
     size_t n;
 
     memset(buf, 0, sizeof(buf));
-    /* count = 3, then 2G ch1/20, 5G ch36/80, and a bad one (channel 0). */
+    /* count = 3: 2G ch1/20 (0x1001), 5G ch36/80 (0xe024), and channel 0. */
     buf[0] = 3;
-    buf[4] = 0x01; buf[5] = 0x08;
+    buf[4] = 0x01; buf[5] = 0x10;
     buf[6] = 0x24; buf[7] = 0xe0;
-    buf[8] = 0x00; buf[9] = 0x08;
-    n = AppleBcmWifiParseChanspecList(buf, 10u, out, 8u);
+    buf[8] = 0x00; buf[9] = 0x10;
+    n = AppleBcmWifiParseChanspecList(buf, 10u, ac, out, 8u);
     CHECK(n == 2u,
-          "a malformed entry is dropped without aborting the list, so two of "
-          "three are published");
-    CHECK(out[0].channel == 1u && out[0].band == APPLE_BCM_WIFI_BAND_2GHZ,
-          "first entry decoded");
-    CHECK(out[1].channel == 36u && out[1].band == APPLE_BCM_WIFI_BAND_5GHZ,
-          "second entry decoded");
+          "a malformed entry is dropped without aborting the list");
+    CHECK(out[0].channel == 1u && out[0].width_mhz == 20u, "first decoded");
+    CHECK(out[1].channel == 36u && out[1].width_mhz == 80u, "second decoded");
 
-    /* THE FAIL-CLOSED CASES. Each returns 0, and a caller that publishes only
-     * what this returns therefore publishes nothing at all. */
-    CHECK(AppleBcmWifiParseChanspecList(buf, 3u, out, 8u) == 0,
+    /* THE FAIL-CLOSED CASES. Each returns 0, so a caller that publishes only
+     * what this returns publishes nothing at all. */
+    CHECK(AppleBcmWifiParseChanspecList(buf, 3u, ac, out, 8u) == 0,
           "a buffer too short to hold the count publishes nothing");
+    CHECK(AppleBcmWifiParseChanspecList(buf, 10u, 0u, out, 8u) == 0,
+          "an unread io type publishes nothing -- decoding under a guessed "
+          "encoding is the failure this plumbing exists to avoid");
     memset(buf, 0, sizeof(buf));
-    buf[0] = 0;
-    CHECK(AppleBcmWifiParseChanspecList(buf, 8u, out, 8u) == 0,
+    CHECK(AppleBcmWifiParseChanspecList(buf, 8u, ac, out, 8u) == 0,
           "a zero count publishes nothing");
-    buf[0] = 100; /* claims 100 entries in a 10-byte buffer */
-    CHECK(AppleBcmWifiParseChanspecList(buf, 10u, out, 8u) == 0,
-          "a count larger than the buffer is malformed and publishes nothing "
-          "-- it is not salvaged as a truncated list");
-    CHECK(AppleBcmWifiParseChanspecList(NULL, 10u, out, 8u) == 0,
+    buf[0] = 100;
+    CHECK(AppleBcmWifiParseChanspecList(buf, 10u, ac, out, 8u) == 0,
+          "a count larger than the buffer is malformed and publishes nothing");
+    CHECK(AppleBcmWifiParseChanspecList(NULL, 10u, ac, out, 8u) == 0,
           "a NULL reply publishes nothing");
-    CHECK(AppleBcmWifiParseChanspecList(buf, 10u, out, 0u) == 0,
+    CHECK(AppleBcmWifiParseChanspecList(buf, 10u, ac, out, 0u) == 0,
           "a zero-capacity output publishes nothing");
 
-    /* Bounded by MaxOut, never overrunning. */
     memset(buf, 0, sizeof(buf));
     buf[0] = 4;
-    buf[4] = 0x01; buf[5] = 0x08;
-    buf[6] = 0x02; buf[7] = 0x08;
-    buf[8] = 0x03; buf[9] = 0x08;
-    buf[10] = 0x04; buf[11] = 0x08;
-    CHECK(AppleBcmWifiParseChanspecList(buf, 12u, out, 2u) == 2u,
+    buf[4] = 0x01; buf[5] = 0x10;
+    buf[6] = 0x02; buf[7] = 0x10;
+    buf[8] = 0x03; buf[9] = 0x10;
+    buf[10] = 0x04; buf[11] = 0x10;
+    CHECK(AppleBcmWifiParseChanspecList(buf, 12u, ac, out, 2u) == 2u,
           "the parser stops at MaxOut");
 }
+
+/*
+ * ==========================================================================
+ * THE FIRMWARE EVENT MASK, AND THE ONE BIT THAT MUST STAY CLEAR.
+ * ==========================================================================
+ */
+static void
+TestEventMaskOp(void)
+{
+    struct apple_bcm_wifi_iovar_op op;
+    const uint8_t *mask;
+    size_t i;
+    unsigned set = 0;
+
+    memset(&op, 0, sizeof(op));
+    CHECK(AppleBcmWifiBuildEventMaskOp(&op) == 1, "the event mask builds");
+    CHECK(op.command == APPLE_BCM_WIFI_C_SET_VAR, "it is a SET_VAR iovar");
+    CHECK(memcmp(op.payload, "event_msgs", 11) == 0,
+          "the iovar is event_msgs");
+    CHECK(op.payload_length == 11u + APPLE_BCM_WIFI_EVENT_MASK_BYTES,
+          "the payload is the name plus a 16-byte bit array");
+    mask = op.payload + 11;
+
+#define BITSET(code) ((mask[(code) / 8u] >> ((code) % 8u)) & 1u)
+    CHECK(BITSET(APPLE_BCM_WIFI_EVENT_SET_SSID) == 1u, "SET_SSID(0) enabled");
+    CHECK(BITSET(APPLE_BCM_WIFI_EVENT_DEAUTH_IND) == 1u,
+          "DEAUTH_IND(6) enabled");
+    CHECK(BITSET(APPLE_BCM_WIFI_EVENT_DISASSOC_IND) == 1u,
+          "DISASSOC_IND(12) enabled");
+    CHECK(BITSET(APPLE_BCM_WIFI_EVENT_LINK) == 1u, "LINK(16) enabled");
+    CHECK(BITSET(APPLE_BCM_WIFI_EVENT_IF) == 1u,
+          "IF(54) enabled, as brcmf_fweh_activate_events() always does");
+    CHECK(BITSET(APPLE_BCM_WIFI_EVENT_ESCAN_RESULT) == 1u,
+          "ESCAN_RESULT(69) enabled");
+
+    /*
+     * THE LANDMINE. brcmf_is_nonetwork() treats any PSK_SUP event whose
+     * status is not FWSUP_COMPLETED as a connection failure, with no
+     * use_fwsup guard. This driver runs the HOST supplicant, so the event is
+     * never enabled and the question cannot arise.
+     */
+    CHECK(BITSET(APPLE_BCM_WIFI_EVENT_PSK_SUP) == 0u,
+          "PSK_SUP(46) is NOT enabled -- it is the firmware supplicant's "
+          "event and this driver uses the host supplicant");
+
+    /* Nothing else is enabled: an event with no handler costs a posted
+     * buffer, a ring entry and a poll tick, and buys nothing. */
+    for (i = 0; i < APPLE_BCM_WIFI_EVENT_MASK_BYTES * 8u; i++)
+        if (BITSET(i))
+            set++;
+    CHECK(set == 6u, "exactly six events are enabled and no others");
+#undef BITSET
+}
+
 
 int
 main(void)
@@ -686,8 +774,10 @@ main(void)
     TestHostSupplicantConnectSequence();
     TestAddCipherKeyOp();
     TestExtendedJoinLayout();
-    TestChanspecDecode();
+    TestChanspecDecodeD11ac();
+    TestChanspecDecodeD11n();
     TestChanspecListParse();
+    TestEventMaskOp();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

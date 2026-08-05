@@ -137,7 +137,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 19u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 20u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -1696,11 +1696,27 @@ struct apple_bcm_wifi_start_telemetry_v1 {
      * quirk access, not at plan time. Memory Space Enable is bit 1 of the low
      * half; an all-ones value means the function has left the bus. */
     uint32_t sizing_quirk_command_status;
+
+    /*
+     * ---- Appended in version 20 (2026-08-05). ----
+     *
+     * BRCMF_C_GET_VERSION's reply, as the INTEGER it actually is: the D11
+     * chanspec io type (cfg80211.c:8587-8593). 1 = D11N, anything else =
+     * D11AC, 0 = never read. It decides how every chanspec this device
+     * reports must be decoded, and until 0.32.0.0 this driver logged the
+     * bytes as a string and discarded the value.
+     */
+    uint32_t firmware_io_type;
+    uint32_t reserved16;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1056u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1064u,
                "ABWT ABI size changed without a version bump");
+/* Version 20 must APPEND at 1056, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        firmware_io_type) == 1056u,
+               "version 20 must APPEND at 1056, never insert");
 /* Version 19 must APPEND at 1048, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         sizing_quirk_precondition) == 1048u,

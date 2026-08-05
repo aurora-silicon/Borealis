@@ -3440,17 +3440,14 @@ AppleBcmWifiBuildAddCipherKeyOp(uint32_t KeyIndex, const uint8_t *KeyData,
 }
 
 /* ==========================================================================
- * Chanspec decoding (see AppleBcmWifiCore.h for the encoding and for why the
- * caller must publish only what this returns)
+ * Chanspec decoding (see AppleBcmWifiCore.h: there are TWO encodings and the
+ * WL_CHANSPEC_* block in brcmu_wifi.h mixes them)
  * ========================================================================== */
 
 int
-AppleBcmWifiDecodeChanspec(uint16_t Chanspec,
+AppleBcmWifiDecodeChanspec(uint16_t Chanspec, uint32_t IoType,
                            struct apple_bcm_wifi_chanspec *Out)
 {
-    uint16_t band;
-    uint16_t bw;
-
     if (Out == NULL)
         return 0;
     memset(Out, 0, sizeof(*Out));
@@ -3458,44 +3455,77 @@ AppleBcmWifiDecodeChanspec(uint16_t Chanspec,
     Out->channel = (uint8_t)(Chanspec & APPLE_BCM_WIFI_CHANSPEC_CHAN_MASK);
     if (Out->channel == 0)
         return 0;
+    /* 0 means "BRCMF_C_GET_VERSION has never been read", which is not a
+     * default to fall back from: the two encodings disagree about the same
+     * bit patterns, so guessing would publish confidently wrong widths. */
+    if (IoType == 0)
+        return 0;
 
-    band = (uint16_t)(Chanspec & APPLE_BCM_WIFI_CHANSPEC_BAND_MASK);
-    switch (band) {
-    case 0x0000u:
+    if (IoType == APPLE_BCM_WIFI_D11N_IOTYPE) {
+        switch (Chanspec & APPLE_BCM_WIFI_CHSPEC_D11N_BND_MASK) {
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BND_2G:
+            Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_2GHZ;
+            break;
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BND_5G:
+            Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_5GHZ;
+            break;
+        default:
+            /* D11N has no 6 GHz and no other assigned band value. */
+            return 0;
+        }
+        switch (Chanspec & APPLE_BCM_WIFI_CHSPEC_D11N_BW_MASK) {
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BW_10:
+            Out->width_mhz = 10u;
+            break;
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BW_20:
+            Out->width_mhz = 20u;
+            break;
+        case APPLE_BCM_WIFI_CHSPEC_D11N_BW_40:
+            Out->width_mhz = 40u;
+            break;
+        default:
+            Out->width_mhz = 0u;
+            break;
+        }
+        return 1;
+    }
+
+    /* D11AC, which is brcmu_d11_attach()'s else-branch and what an 802.11ax
+     * part such as the BCM4388 is expected to report. */
+    switch (Chanspec & APPLE_BCM_WIFI_CHSPEC_D11AC_BND_MASK) {
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BND_2G:
         Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_2GHZ;
         break;
-    case 0xc000u:
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BND_5G:
         Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_5GHZ;
         break;
-    case 0x4000u:
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BND_6G:
         Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_6GHZ;
         break;
     default:
-        /* 0x8000 is not an assigned band. */
-        Out->band = (uint8_t)APPLE_BCM_WIFI_BAND_UNKNOWN;
+        /* 0x8000 is BND_4G, which this driver has no band for. */
         return 0;
     }
-
-    bw = (uint16_t)(Chanspec & APPLE_BCM_WIFI_CHANSPEC_BW_MASK);
-    /* The comparisons are against the reference's own constants, under the
-     * reference's own mask. See the (b) note in AppleBcmWifiCore.h: 0x0400
-     * (BW_10) and 0x0c00 (BW_40) have bits outside WL_CHANSPEC_BW_MASK and so
-     * are unreachable here, exactly as CHSPEC_IS10()/CHSPEC_IS40() are
-     * unreachable in brcmu_wifi.h. They are listed so the omission is visibly
-     * deliberate. */
-    switch (bw) {
-    case 0x0800u:
+    switch (Chanspec & APPLE_BCM_WIFI_CHSPEC_D11AC_BW_MASK) {
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_10:
+        Out->width_mhz = 10u;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_20:
         Out->width_mhz = 20u;
         break;
-    case 0x2000u:
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_40:
+        Out->width_mhz = 40u;
+        break;
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_80:
         Out->width_mhz = 80u;
         break;
-    case 0x2800u:
+    case APPLE_BCM_WIFI_CHSPEC_D11AC_BW_160:
         Out->width_mhz = 160u;
         break;
     default:
-        /* 0x0000 is BW_320 AND "no bits set"; 0x3000 is 80+80, which is not a
-         * single contiguous width. Neither can be published as a width. */
+        /* BW_320 (0x0000) is indistinguishable from "no bits set", and
+         * 80+80 (0x3000) is not a single contiguous width. Neither can be
+         * published. */
         Out->width_mhz = 0u;
         break;
     }
@@ -3504,6 +3534,7 @@ AppleBcmWifiDecodeChanspec(uint16_t Chanspec,
 
 size_t
 AppleBcmWifiParseChanspecList(const uint8_t *Buffer, size_t Length,
+                              uint32_t IoType,
                               struct apple_bcm_wifi_chanspec *Out,
                               size_t MaxOut)
 {
@@ -3511,7 +3542,8 @@ AppleBcmWifiParseChanspecList(const uint8_t *Buffer, size_t Length,
     size_t written = 0;
     size_t i;
 
-    if (Buffer == NULL || Out == NULL || MaxOut == 0 || Length < 4u)
+    if (Buffer == NULL || Out == NULL || MaxOut == 0 || Length < 4u ||
+        IoType == 0)
         return 0;
     count = (uint32_t)Buffer[0] | ((uint32_t)Buffer[1] << 8) |
             ((uint32_t)Buffer[2] << 16) | ((uint32_t)Buffer[3] << 24);
@@ -3530,8 +3562,54 @@ AppleBcmWifiParseChanspecList(const uint8_t *Buffer, size_t Length,
          * the rest of the list: firmware may report a chanspec shape this
          * driver has no name for, and dropping one entry is correct where
          * inventing one is not. */
-        if (AppleBcmWifiDecodeChanspec(raw, &Out[written]))
+        if (AppleBcmWifiDecodeChanspec(raw, IoType, &Out[written]))
             written++;
     }
     return written;
+}
+
+/* ==========================================================================
+ * Firmware event mask (see AppleBcmWifiCore.h for why PSK_SUP is excluded)
+ * ========================================================================== */
+
+int
+AppleBcmWifiBuildEventMaskOp(struct apple_bcm_wifi_iovar_op *Op)
+{
+    static const char name[] = "event_msgs";
+    static const uint8_t enabled[] = {
+        (uint8_t)APPLE_BCM_WIFI_EVENT_SET_SSID,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_DEAUTH_IND,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_DISASSOC_IND,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_LINK,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_IF,
+        (uint8_t)APPLE_BCM_WIFI_EVENT_ESCAN_RESULT,
+    };
+    const size_t name_len = sizeof(name); /* includes the NUL */
+    uint8_t *mask;
+    size_t i;
+
+    if (Op == NULL)
+        return 0;
+    if (name_len + APPLE_BCM_WIFI_EVENT_MASK_BYTES >
+        APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD)
+        return 0;
+
+    memset(Op->payload, 0, sizeof(Op->payload));
+    memcpy(Op->payload, name, name_len);
+    mask = Op->payload + name_len;
+
+    for (i = 0; i < sizeof(enabled) / sizeof(enabled[0]); i++) {
+        uint8_t code = enabled[i];
+
+        /* Every code must fit the mask, or the bit would land outside it and
+         * enable something else entirely. */
+        if ((size_t)(code / 8u) >= APPLE_BCM_WIFI_EVENT_MASK_BYTES)
+            return 0;
+        mask[code / 8u] = (uint8_t)(mask[code / 8u] | (1u << (code % 8u)));
+    }
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    Op->payload_length =
+        (uint16_t)(name_len + APPLE_BCM_WIFI_EVENT_MASK_BYTES);
+    return 1;
 }

@@ -7039,13 +7039,69 @@ AppleBcmWifiHwQueryFirmwareVersion(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     if (!NT_SUCCESS(status))
         return status;
 
-    if (Version != NULL && VersionSize != 0) {
-        ULONG copy = responseLength < VersionSize - 1 ? responseLength
-                                                      : VersionSize - 1;
-
-        RtlCopyMemory(Version, response, copy);
-        Version[copy] = '\0';
+    /*
+     * ==================================================================
+     * CORRECTED 0.32.0.0: BRCMF_C_GET_VERSION RETURNS AN INTEGER, NOT A
+     * VERSION STRING, AND THE INTEGER IS LOAD-BEARING.
+     * ==================================================================
+     *
+     * This function copied the reply out as a NUL-terminated string and
+     * logged it as "firmware version: %s". brcmfmac does neither. It reads
+     * this command as an s32:
+     *
+     *     err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_VERSION, &io_type);
+     *     cfg->d11inf.io_type = (u8)io_type;
+     *     brcmu_d11_attach(&cfg->d11inf);        (cfg80211.c:8587-8593)
+     *
+     * -- it is the D11 CHANSPEC IO TYPE, and it selects which of the two
+     * mutually incompatible chanspec encodings the firmware speaks
+     * (brcmu_d11_attach(), brcmutil/d11.c). The human-readable version string
+     * is a different thing entirely: the "ver" IOVAR (common.c:362-364),
+     * which this driver does not yet read.
+     *
+     * So the old log line printed the first bytes of a little-endian integer
+     * as text, and the one value that decides how every channel this device
+     * reports must be interpreted was thrown away. Nothing downstream noticed
+     * because nothing downstream existed until the chanspec decoder.
+     */
+    if (responseLength >= sizeof(ULONG)) {
+        Context->Hardware.IoType = (ULONG)response[0] |
+                                   ((ULONG)response[1] << 8) |
+                                   ((ULONG)response[2] << 16) |
+                                   ((ULONG)response[3] << 24);
+    } else {
+        Context->Hardware.IoType = 0;
     }
+    Context->StartTelemetry.firmware_io_type =
+        (uint32_t)Context->Hardware.IoType;
+
+    if (Version != NULL && VersionSize != 0) {
+        /* Kept so the caller's buffer is always defined, but it is now
+         * explicitly the DECIMAL io type rather than a pretend string. */
+        ULONG value = Context->Hardware.IoType;
+        ULONG index = 0;
+        char digits[16];
+        ULONG count = 0;
+
+        if (value == 0) {
+            digits[count++] = '0';
+        } else {
+            while (value != 0 && count < sizeof(digits)) {
+                digits[count++] = (char)('0' + (value % 10u));
+                value /= 10u;
+            }
+        }
+        while (count != 0 && index + 1u < VersionSize)
+            Version[index++] = digits[--count];
+        Version[index] = '\0';
+    }
+
+    HW_LOG(DPFLTR_INFO_LEVEL,
+           "firmware answered GET_VERSION with %u byte(s): D11 io type %lu "
+           "(%s chanspec encoding)\n",
+           responseLength, Context->Hardware.IoType,
+           Context->Hardware.IoType == APPLE_BCM_WIFI_D11N_IOTYPE ? "D11N"
+                                                                  : "D11AC");
     HW_LOG(DPFLTR_INFO_LEVEL,
            "firmware answered GET_VERSION with %u byte(s)\n", responseLength);
     return STATUS_SUCCESS;

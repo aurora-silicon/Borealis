@@ -1022,6 +1022,15 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     BOOLEAN InterruptSeen;
     BOOLEAN PolledFallbackActive;
 
+    /*
+     * The D11 chanspec io type, from BRCMF_C_GET_VERSION. 0 = never read.
+     * brcmu_d11_attach() (brcmutil/d11.c) selects the D11N encoding when this
+     * is 1 and the D11AC encoding otherwise; the two disagree about the same
+     * bit patterns, so AppleBcmWifiDecodeChanspec() refuses to decode
+     * anything while this is 0 rather than defaulting.
+     */
+    ULONG IoType;
+
     BOOLEAN ChipIdentified;
     BOOLEAN FirmwareRunning;
     BOOLEAN RingsLive;

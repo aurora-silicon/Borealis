@@ -184,10 +184,24 @@ Provider = %ProviderName%
 ;    the driver had written it to 56 -- so a targeted join could not have
 ;    worked and a wildcard join carried garbage dwell times.
 ;
-;    It was never caught because the driver has never reached a join on
-;    hardware, and because the existing host test asserted the BSSID at the
-;    SAME wrong offset the builder used: the test and the code agreed with
-;    each other and both were wrong. TestExtendedJoinLayout() now pins every
+;    IT WAS NEVER CAUGHT BECAUSE THE TEST AGREED WITH THE BUG. The existing
+;    host test asserted the BSSID at `body + 4 + 32 + 1 + 16` == 53 -- the
+;    exact offset the defective builder wrote it to. The test did not check
+;    the layout against the STRUCT; it checked the code against itself, and
+;    passed for as long as both were wrong in the same way. The driver having
+;    never reached a join on hardware removed the only other feedback path.
+;
+;    THE LESSON, STATED PLAINLY BECAUSE THIS PROJECT KEEPS MEETING IT IN
+;    DIFFERENT COSTUMES: a test written by reading the implementation tests
+;    that the implementation has not changed. It cannot test that the
+;    implementation is right. For anything with an EXTERNAL contract -- a wire
+;    layout, a register offset, a positional struct another agent parses --
+;    the assertion has to be derived from the contract itself and stated as
+;    absolute offsets, not computed from the same expression the writer used.
+;    That is why TestExtendedJoinLayout() spells out `b[36]`, `b[40]`, `b[56]`,
+;    `b[62]` as literals with the struct definition quoted beside them, and
+;    why the telemetry decoder generates its field table from the header's own
+;    offsetof() instead of transcribing it. TestExtendedJoinLayout() now pins every
 ;    field individually against the struct definitions. Also corrected: an
 ;    absent BSSID is now the BROADCAST address, per
 ;    brcmf_joinscan_set_bssid() (join_param.c:34-41), not zeros -- a zero
@@ -202,28 +216,85 @@ Provider = %ProviderName%
 ; 6. BAND/CHANNEL CAPABILITY PLUMBING, WITHOUT INVENTING A TABLE. The
 ;    long-standing refusal to publish a fabricated channel list stands. What
 ;    was missing was the ability to publish a MEASURED one, so this version
-;    adds the decoder: AppleBcmWifiDecodeChanspec() and
-;    AppleBcmWifiParseChanspecList() turn the firmware's "chanspecs" iovar
-;    reply into (channel, band, width). Every malformed-reply case returns
-;    zero entries, so a caller that publishes only what these return cannot
-;    publish anything the device did not report. The WifiDeviceSetBandInfo
-;    call itself still needs a live bring-up to feed it and is NOT yet wired.
+;    adds AppleBcmWifiDecodeChanspec() and AppleBcmWifiParseChanspecList(),
+;    which turn the firmware's "chanspecs" iovar reply into (channel, band,
+;    width). Every malformed-reply case returns zero entries, so a caller that
+;    publishes only what these return cannot publish anything the device did
+;    not report. The WifiDeviceSetBandInfo call is NOT yet wired.
 ;
-;    Two encoding traps are pinned by test because neither field is ordinal:
-;    the band values are 2G=0x0000, 6G=0x4000, 5G=0xc000 (5 GHz is the
-;    LARGEST), and BW_320 shares encoding 0x0000 with "no bandwidth bits",
-;    which is reported as unknown rather than guessed.
+;    THERE ARE TWO CHANSPEC ENCODINGS AND THE FIRST VERSION OF THIS DECODER
+;    USED THE WRONG CONSTANTS. This is recorded rather than quietly fixed,
+;    because the wrong version would have looked like working code.
 ;
-;    AND A DEFECT IN THE REFERENCE HEADER, FOUND BY THE TEST FOR THIS CODE:
-;    WL_CHANSPEC_BW_MASK is 0x3800 (bits 13:11) but WL_CHANSPEC_BW_40 is
-;    0x0c00, whose bit 10 lies OUTSIDE that mask -- so
+;    The decoder was written against the WL_CHANSPEC_* block in
+;    brcmu_wifi.h:43-67, and that block is a MIXTURE: it pairs the D11AC masks
+;    (BW 0x3800, band 0xc000) with the D11N bandwidth VALUES (10/20/40 =
+;    0x0400/0x0800/0x0c00). That is why
 ;    `(chspec & WL_CHANSPEC_BW_MASK) == WL_CHANSPEC_BW_40` can never be true
-;    and brcmu_wifi.h's own CHSPEC_IS40() is unreachable; a 40 MHz chanspec
-;    satisfies CHSPEC_IS20() instead. CHSPEC_IS10() is unreachable for the
-;    same reason. This decoder REPRODUCES brcmfmac's behaviour rather than
-;    correcting it unilaterally, so the two agree; widening the mask needs a
-;    measurement from this firmware first, and the test asserts the current
-;    behaviour so it cannot be "fixed" by accident.
+;    and CHSPEC_IS40()/CHSPEC_IS10() are unreachable. An earlier draft of this
+;    entry reported that unreachability as an upstream DEFECT and said this
+;    driver would reproduce it. THAT WAS WRONG. The block is legacy and
+;    brcmfmac's cfg80211 path never uses it to encode or decode anything,
+;    which is why its inconsistency has gone unnoticed upstream.
+;
+;    The authority is brcmu_d11.h plus brcmutil/d11.c, and brcmfmac chooses at
+;    RUNTIME: brcmu_d11_attach() installs the D11N codec when io_type == 1 and
+;    the D11AC codec otherwise, where io_type comes from BRCMF_C_GET_VERSION
+;    (cfg80211.c:8587-8593).
+;
+;      D11N   bw mask 0x0c00  20=0x0800 40=0x0c00; band mask 0x3000, 2G=0x2000
+;      D11AC  bw mask 0x3800  20=0x1000 40=0x1800 80=0x2000 160=0x2800;
+;             band mask 0xc000, 2G=0x0000 5G=0xc000 6G=0x4000
+;
+;    THE COST HAD IT SHIPPED: the BCM4388 is 802.11ax and speaks D11AC, where
+;    an ordinary 20 MHz channel is 0x1000 and 40 MHz is 0x1800. NEITHER value
+;    was in the old table, so every ordinary channel would have been published
+;    with an unknown width -- and 0x0800, which the old table called 20 MHz,
+;    is actually D11AC's 10 MHz. The capability table would have been silently
+;    wrong.
+;
+;    The io type is now an INPUT to both functions, exactly as it is a field
+;    of brcmu_d11inf, and an io type of 0 ("BRCMF_C_GET_VERSION never read")
+;    is REFUSED rather than defaulted -- the two encodings disagree about the
+;    same bit patterns, so guessing publishes confidently wrong widths. A host
+;    test decodes 0x2806 both ways and asserts it is 20 MHz under D11N and
+;    160 MHz under D11AC, which is the single assertion that would have caught
+;    the original defect.
+;
+;    WHICH ENCODING THIS PART USES IS STILL NOT MEASURED. D11AC is expected
+;    and is not assumed.
+;
+; 6a. BRCMF_C_GET_VERSION RETURNS AN INTEGER, NOT A VERSION STRING, AND THIS
+;    DRIVER WAS PRINTING IT AS TEXT. Found while wiring item 6.
+;    AppleBcmWifiHwQueryFirmwareVersion() copied the reply into a char buffer
+;    and logged "firmware version: %s". brcmfmac reads the same command as an
+;    s32 and uses it as the D11 chanspec io type
+;    (cfg80211.c:8587-8593); the human-readable string is a different thing
+;    entirely, the "ver" IOVAR (common.c:362-364), which this driver does not
+;    read. So the log line printed the first bytes of a little-endian integer
+;    as characters, and the one value that decides how every channel this
+;    device reports must be interpreted was discarded. It is now decoded,
+;    stored, logged with its encoding named, and published as telemetry v20's
+;    firmware_io_type.
+;
+; 6b. THE FIRMWARE EVENT MASK IS NOW SET EXPLICITLY, AND BRCMF_E_PSK_SUP IS
+;    DISARMED BY CONSTRUCTION. This driver never wrote "event_msgs" at all, so
+;    whatever the firmware image defaults to is what the entire connect and
+;    scan state machine has been running on. brcmf_fweh_activate_events()
+;    (fweh.c) sets it at every attach.
+;
+;    The specific hazard: brcmf_is_nonetwork() (cfg80211.c) treats ANY
+;    BRCMF_E_PSK_SUP (46) whose status is not FWSUP_COMPLETED as a connection
+;    failure, with NO use_fwsup guard. That is the firmware supplicant's
+;    event; this driver runs the HOST supplicant and sets sup_wpa=0, so
+;    firmware should not emit it -- and "should not" is not a mechanism. The
+;    event is simply not enabled, so the question cannot arise. Exactly six
+;    events are enabled -- SET_SSID(0), DEAUTH_IND(6), DISASSOC_IND(12),
+;    LINK(16), IF(54), ESCAN_RESULT(69) -- and a host test asserts both that
+;    those six bits are set and that no seventh bit is. The write happens
+;    BEFORE BRCMF_C_UP, because that is the command after which firmware
+;    starts generating events. A failure is logged and non-fatal: falling back
+;    to the firmware default is the status quo, not a new failure mode.
 ;
 ; 7. THE SIZING QUIRK NOW HAS AN ENFORCED PRECONDITION GATE, and item 1's
 ;    default-ON is conditional on it. Telemetry v19 (1056 bytes) appends
