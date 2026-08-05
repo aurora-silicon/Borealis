@@ -110,7 +110,9 @@ Provider=%ProviderString%
 ; auto-gated write, then send m1n1's IOP INIT wake message.
 ; 0.8.16.0: force AFR/GFX active, synchronously reset the dedicated GFX
 ; domain, release ASC once, complete RTKit, then enable hardware auto-PM.
-DriverVer=08/05/2026,0.8.16.0
+; 0.8.17.0: after the single ASC release, send one RTKit IOP INIT wake message
+; without issuing the duplicate RUN write used by the old m1n1 blend.
+DriverVer=08/05/2026,0.8.17.0
 CatalogFile=AppleAgxGpu.cat
 PnpLockdown = 1
 
