@@ -179,7 +179,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         self.assertNotIn("ntasi_asc_receive", body[before:after])
         self.assertNotIn("KeStallExecutionProcessor", body[before:after])
 
-    def test_gpu_releases_while_forced_active_then_waits_for_hello(self):
+    def test_gpu_releases_while_forced_active_then_sends_one_wake(self):
         rtkit = (DRIVER / "rtkit.c").read_text()
         firmware = (DRIVER / "firmware.c").read_text()
         start = function_body(rtkit, "AgxkmdRtkitPlatformStartAsc")
@@ -190,9 +190,9 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         handshake = boot.index("ntasi_agx_rtkit_transport_boot(")
         auto = boot.index("AgxkmdPowerEnableAuto(Dev)")
         self.assertLess(handshake, auto)
-        self.assertIn("NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED", initialize)
+        self.assertIn("NTASI_RTKIT_BOOT_MODE_WAKE", initialize)
         self.assertNotIn("NTASI_RTKIT_BOOT_MODE_M1N1", initialize)
-        self.assertNotIn("NTASI_RTKIT_BOOT_MODE_WAKE", initialize)
+        self.assertNotIn("NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED", initialize)
         self.assertNotIn("NTASI_RTKIT_BOOT_MODE_COLD", initialize)
 
     def test_stage_enum_is_documented_as_append_only(self):
