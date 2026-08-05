@@ -295,7 +295,9 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         PLUGPLAY_REGKEY_DEVICE was silently lost."""
         opens = re.findall(r"WdfDeviceOpenRegistryKey\([^;]*?,\s*(\w+)",
                            self.writer, re.S)
-        self.assertEqual(opens, ["PLUGPLAY_REGKEY_DRIVER"])
+        self.assertGreaterEqual(len(opens), 1)
+        self.assertTrue(all(key == "PLUGPLAY_REGKEY_DRIVER"
+                            for key in opens))
         self.assertIn("REG_BINARY", self.writer)
 
     def test_no_publish_failure_is_swallowed(self):
@@ -514,6 +516,27 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         guard = (DRIVER / "startguard.c").read_text()
         settle = function_body(guard, "AgxkmdEvtStartSettleTimer")
         self.assertIn("AgxkmdStartGuardDisarm(devCtx)", settle)
+
+        # A failed D0Entry is unwound through both callbacks. Neither may
+        # classify that unwind as a successful start merely because it was
+        # orderly.
+        for callback in ("AgxkmdEvtDeviceD0Exit",
+                         "AgxkmdEvtDeviceReleaseHardware"):
+            body = function_body(self.device, callback)
+            self.assertIn("if (devCtx->StartReachedPostInterrupts)", body)
+            self.assertLess(
+                body.index("if (devCtx->StartReachedPostInterrupts)"),
+                body.index("AgxkmdStartGuardDisarm(devCtx)"))
+
+    def test_first_d0_failure_survives_later_pnp_refusals(self):
+        telemetry = (DRIVER / "telemetry.c").read_text()
+        failed = function_body(telemetry, "AgxkmdTelemetryD0EntryFailed")
+        guard = (DRIVER / "startguard.c").read_text()
+
+        self.assertIn("APPLE_AGX_GPU_FIRST_FAILURE_TELEMETRY_VALUE",
+                      self.header)
+        self.assertIn("AgxkmdPublishFirstFailureTelemetry(Dev)", failed)
+        self.assertIn("AgxkmdClearFirstFailureTelemetry(Dev)", guard)
 
     def test_new_sources_are_in_every_build(self):
         for text in (self.cross_build, self.project):

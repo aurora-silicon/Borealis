@@ -200,6 +200,12 @@
  */
 #define APPLE_AGX_GPU_TELEMETRY_VERSION 6u
 #define APPLE_AGX_GPU_TELEMETRY_VALUE L"AppleAgxGpuStartTelemetryV1"
+/* Frozen copy of the first failing D0Entry in a forced attempt.  A later PnP
+ * refusal may replace the live record, but must not erase the hardware
+ * failure that armed the guard.  AgxForceStart clears this value before the
+ * next deliberate attempt. */
+#define APPLE_AGX_GPU_FIRST_FAILURE_TELEMETRY_VALUE \
+    L"AppleAgxGpuFirstFailureTelemetryV1"
 
 /*
  * Registry knobs, read from the driver's own software key (or its

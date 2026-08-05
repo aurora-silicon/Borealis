@@ -289,6 +289,11 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
      */
     struct ntasi_agx_start_stage_gate FirmwareStepGate;
     BOOLEAN StartGuardArmed;
+    /* Set only after KMDF has connected every interrupt and invoked
+     * EvtDeviceD0EntryPostInterruptsEnabled.  A D0Entry failure unwind also
+     * calls D0Exit/ReleaseHardware; those callbacks must not mistake that
+     * unwind for proof that the dangerous start survived. */
+    BOOLEAN StartReachedPostInterrupts;
     /*
      * Non-periodic settle timer. If the machine is still alive when it fires
      * the start is believed and StartGuard is disarmed. A bugcheck before
@@ -1280,6 +1285,8 @@ VOID AgxkmdTelemetryD0EntryFailed(PAGXKMD_DEVICE_CONTEXT Dev,
                                   enum apple_agx_gpu_stage Stage,
                                   NTSTATUS Status);
 VOID AgxkmdPublishStartTelemetry(PAGXKMD_DEVICE_CONTEXT Dev);
+VOID AgxkmdPublishFirstFailureTelemetry(PAGXKMD_DEVICE_CONTEXT Dev);
+VOID AgxkmdClearFirstFailureTelemetry(PAGXKMD_DEVICE_CONTEXT Dev);
 
 /* ---- startguard.c: crash-once-then-refuse + AgxMaxInitStage ---- */
 /*

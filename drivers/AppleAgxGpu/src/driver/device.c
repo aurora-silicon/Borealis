@@ -881,6 +881,7 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
 
     AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED,
                          STATUS_PENDING);
+    devCtx->StartReachedPostInterrupts = FALSE;
 
     if (devCtx->HardwarePresent || devCtx->AscCpuBase != NULL) {
         AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED,
@@ -1268,13 +1269,13 @@ AgxkmdEvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
     devCtx->StartTelemetry.flags &=
         ~APPLE_AGX_GPU_TELEMETRY_FLAG_MAILBOX_ARMED;
 
-    /*
-     * An orderly ReleaseHardware is proof the machine survived this start:
-     * PnP got to run a full stop. Disarm the crash guard so a deliberate
-     * disable/enable cycle does not read as a crash.
-     */
+    /* KMDF also calls ReleaseHardware while unwinding a failed D0Entry.  Only
+     * the post-interrupt callback proves the start reached the point this
+     * guard protects; an orderly unwind by itself proves nothing. */
     (VOID)WdfTimerStop(devCtx->StartSettleTimer, TRUE);
-    AgxkmdStartGuardDisarm(devCtx);
+    if (devCtx->StartReachedPostInterrupts)
+        AgxkmdStartGuardDisarm(devCtx);
+    devCtx->StartReachedPostInterrupts = FALSE;
     return STATUS_SUCCESS;
 }
 
@@ -1509,6 +1510,7 @@ AgxkmdEvtDeviceD0EntryPostInterruptsEnabled(
 
     UNREFERENCED_PARAMETER(PreviousState);
 
+    devCtx->StartReachedPostInterrupts = TRUE;
     AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_INTERRUPTS_CONNECTED,
                          STATUS_SUCCESS);
 
@@ -1532,10 +1534,13 @@ AgxkmdEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetS
 
     UNREFERENCED_PARAMETER(TargetState);
 
-    /* Leaving D0 in an orderly way means the machine survived this start.
-     * Cancel the settle clock and disarm now rather than waiting for it. */
+    /* KMDF also calls D0Exit while unwinding a failed D0Entry.  Cancel the
+     * clock, but disarm only if the post-interrupt callback proved that the
+     * start had actually completed. */
     (VOID)WdfTimerStop(devCtx->StartSettleTimer, TRUE);
-    AgxkmdStartGuardDisarm(devCtx);
+    if (devCtx->StartReachedPostInterrupts)
+        AgxkmdStartGuardDisarm(devCtx);
+    devCtx->StartReachedPostInterrupts = FALSE;
 
     AgxkmdCompletionRetirementKick(devCtx);
     WdfWorkItemFlush(devCtx->CompletionWorkItem);

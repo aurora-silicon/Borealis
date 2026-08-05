@@ -310,6 +310,63 @@ AgxkmdTelemetryD0EntryFailed(PAGXKMD_DEVICE_CONTEXT Dev,
     Dev->StartTelemetry.flags &=
         ~APPLE_AGX_GPU_TELEMETRY_FLAG_D0ENTRY_SUCCEEDED;
     AgxkmdPublishStartTelemetry(Dev);
+    AgxkmdPublishFirstFailureTelemetry(Dev);
+}
+
+VOID
+AgxkmdPublishFirstFailureTelemetry(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    DECLARE_CONST_UNICODE_STRING(
+        valueName, APPLE_AGX_GPU_FIRST_FAILURE_TELEMETRY_VALUE);
+    WDFKEY key;
+    NTSTATUS status;
+
+    if (Dev == NULL || Dev->WdfDevice == NULL ||
+        KeGetCurrentIrql() > PASSIVE_LEVEL)
+        return;
+
+    status = WdfDeviceOpenRegistryKey(Dev->WdfDevice,
+                                      PLUGPLAY_REGKEY_DRIVER,
+                                      KEY_SET_VALUE,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: first-failure telemetry NOT published: "
+                   "cannot open driver key (0x%08lx)\n", (ULONG)status);
+        return;
+    }
+    status = WdfRegistryAssignValue(key, &valueName, REG_BINARY,
+                                    (ULONG)sizeof(Dev->StartTelemetry),
+                                    &Dev->StartTelemetry);
+    if (!NT_SUCCESS(status))
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: first-failure telemetry write failed "
+                   "(0x%08lx)\n", (ULONG)status);
+    else {
+        HANDLE rawHandle = WdfRegistryWdmGetHandle(key);
+
+        if (rawHandle != NULL)
+            (VOID)ZwFlushKey(rawHandle);
+    }
+    WdfRegistryClose(key);
+}
+
+VOID
+AgxkmdClearFirstFailureTelemetry(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    DECLARE_CONST_UNICODE_STRING(
+        valueName, APPLE_AGX_GPU_FIRST_FAILURE_TELEMETRY_VALUE);
+    WDFKEY key;
+
+    if (Dev == NULL || Dev->WdfDevice == NULL ||
+        KeGetCurrentIrql() > PASSIVE_LEVEL)
+        return;
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Dev->WdfDevice, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE,
+            WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (VOID)WdfRegistryRemoveValue(key, &valueName);
+    WdfRegistryClose(key);
 }
 
 VOID

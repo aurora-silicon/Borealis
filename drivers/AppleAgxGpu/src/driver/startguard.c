@@ -278,6 +278,7 @@ AgxkmdStartGuardEvaluate(PAGXKMD_DEVICE_CONTEXT Dev)
     if (forceStart) {
         /* Apply the override to the persisted record, then take the value
          * away so it cannot silently disable the guard on every later boot. */
+        AgxkmdClearFirstFailureTelemetry(Dev);
         ntasi_agx_start_guard_force_clear(&Dev->StartGuard);
         AgxkmdStartGuardPersist(Dev);
         AgxkmdStartGuardConsumeForceStart(Dev);
