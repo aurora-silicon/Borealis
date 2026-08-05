@@ -1746,4 +1746,56 @@ struct apple_bcm_wifi_event {
 int AppleBcmWifiParseEvent(const uint8_t *Buffer, size_t Length,
                            struct apple_bcm_wifi_event *Out);
 
+/* ==========================================================================
+ * WHO DRAINS THE COMPLETION RINGS. (0.32.0.0)
+ * ==========================================================================
+ *
+ * This driver has two drain sources -- the MSI DPC and the PASSIVE_LEVEL poll
+ * timer -- and AppleBcmWifiDrainRing() is written for exactly one drainer at a
+ * time. Until 0.32.0.0 the arbitration was the flag InterruptSeen: the poll
+ * tick became a no-op forever the moment ONE interrupt was claimed.
+ *
+ * THAT IS THE BLUETOOTH BUG, IN THIS DRIVER, WAITING. AppleBcmBluetooth
+ * 0.17.0.0 item 3 states the rule this violates outright: the poll "is NOT
+ * stopped outright -- an interrupt path that works for command replies but
+ * drops one unsolicited message would strand exactly the event this whole
+ * change exists to deliver, and a stopped timer could not recover it." The
+ * timer object here already implements the demotion half of that design
+ * (AppleBcmWifi.c, AppleBcmWifiEvtPollTimer), and then the service function it
+ * calls threw the guarantee away.
+ *
+ * It has never fired on this machine, and that is not a defence: MEASURED on
+ * the live J414s, every telemetry record for BOTH functions of this part reads
+ * InterruptCount = 0 -- MSI has never delivered a single message here -- so
+ * InterruptSeen has never been TRUE and the dead branch has never been taken.
+ * The first boot on which MSI half-works is the boot that loses a completion,
+ * and it would present as a hang with clean counters.
+ *
+ * The replacement is mutual exclusion instead of permanent surrender: a single
+ * busy token that either drainer claims for the length of its sweep. The DPC
+ * wins ties by construction -- it runs at DISPATCH_LEVEL and the poll runs at
+ * PASSIVE_LEVEL, so a poll tick that loses the token simply returns and the
+ * next tick picks up whatever the DPC did not finish. A DPC that loses it (the
+ * poll is mid-sweep on another processor) also returns; its work is not lost,
+ * because the poll sweep in flight re-reads every ring's device-owned write
+ * index before it finishes.
+ *
+ * This function is the decision, isolated from WDF and from the interlocked
+ * primitive so it can be exhaustively host-tested. Returns non-zero when the
+ * caller should proceed to drain.
+ *
+ *   RingsLive        the common rings exist and their TCM indices are valid
+ *   FirmwareMayPost  firmware is in a state where it can have written a
+ *                    completion. The poll timer proves this with HostReady --
+ *                    it has no status word to consult, so the host-ready
+ *                    doorbell is the only evidence available to it.
+ *   TokenTaken       the busy token was successfully claimed by this caller
+ *
+ * Note what is deliberately NOT an input: InterruptSeen. Whether MSI has ever
+ * delivered has no bearing on whether a ring that has completions in it should
+ * be drained.
+ */
+int AppleBcmWifiPollShouldDrain(int RingsLive, int FirmwareMayPost,
+                                int TokenTaken);
+
 #endif

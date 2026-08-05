@@ -352,6 +352,60 @@ TestFlowRingIdStart(void)
           "the flow ring's id equals its H2D write-index slot");
 }
 
+/*
+ * ==========================================================================
+ * THE SINGLE-DRAINER ARBITRATION (0.32.0.0).
+ * ==========================================================================
+ *
+ * The property under test is the one the InterruptSeen gate got wrong: the
+ * decision to drain must not depend on whether MSI has ever delivered. It is
+ * an exhaustive truth table over three booleans, so it is checked
+ * exhaustively rather than sampled -- eight cases, all of them.
+ */
+static void
+TestPollDrainArbitration(void)
+{
+    int ringsLive;
+    int mayPost;
+    int token;
+
+    for (ringsLive = 0; ringsLive <= 1; ringsLive++) {
+        for (mayPost = 0; mayPost <= 1; mayPost++) {
+            for (token = 0; token <= 1; token++) {
+                int expected = (ringsLive && mayPost && token) ? 1 : 0;
+
+                CHECK(AppleBcmWifiPollShouldDrain(ringsLive, mayPost, token) ==
+                          expected,
+                      "drain arbitration is exactly ringsLive AND mayPost AND "
+                      "token");
+            }
+        }
+    }
+
+    /*
+     * The three regressions this function exists to prevent, stated as
+     * assertions rather than left to the truth table above to imply.
+     */
+    /* 1. A drainer that did NOT get the token must never proceed, however
+     *    healthy everything else looks. That is the whole mutual-exclusion
+     *    guarantee AppleBcmWifiDrainRing() depends on. */
+    CHECK(AppleBcmWifiPollShouldDrain(1, 1, 0) == 0,
+          "losing the busy token refuses the sweep even when rings are live");
+    /* 2. Holding the token is NOT sufficient: draining rings that do not
+     *    exist would read TCM indices that were never programmed. */
+    CHECK(AppleBcmWifiPollShouldDrain(0, 1, 1) == 0,
+          "the token alone does not authorise a sweep of rings that are not "
+          "live");
+    /* 3. The one that matters on this machine. There is no input here that
+     *    could carry "an interrupt has been seen", so no amount of MSI
+     *    activity can silence the poll -- which is exactly what happened
+     *    before 0.32.0.0 and is the Bluetooth 0.17.0.0 failure mode. A live,
+     *    ready, uncontended ring is ALWAYS drainable. */
+    CHECK(AppleBcmWifiPollShouldDrain(1, 1, 1) == 1,
+          "a live, ready, uncontended ring is always drainable regardless of "
+          "interrupt history");
+}
+
 int
 main(void)
 {
@@ -365,6 +419,7 @@ main(void)
     TestRingInfoParse();
     TestRingLayout();
     TestFlowRingIdStart();
+    TestPollDrainArbitration();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

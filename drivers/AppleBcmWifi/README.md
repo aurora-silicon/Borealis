@@ -5,12 +5,42 @@ This ARM64 KMDF/WiFiCx driver binds the Apple PCIe Wi-Fi functions
 Broadcom `msgbuf` shared-memory and IOCTL request/completion layouts used by
 Asahi Linux's `brcmfmac` PCIe transport.
 
-**Nothing physical in this document is hardware-proven.** Everything below is
-built and host-tested offline, on this Mac, against the real ARM64
-WDK/KMDF/NetAdapterCx/WifiCx cross-compiler. No BCM4388 PCI function is
-currently enumerated on the connected M2 Pro, so none of the physical code
-paths described here have ever executed against real silicon. Treat every
-claim as "compiles and is logically grounded," not "works."
+> ## READ THIS FIRST — much of the prose below is STALE (2026-08-05)
+>
+> This document was written before the driver had ever run, and its
+> introduction and "honest status summary" have not been reconciled with the
+> hardware since. The authority for what this driver actually does is, in
+> order: `AppleBcmWifi.inx`'s per-version changelog, then
+> `AppleBcmWifiTelemetry.h`, then the code. Specifically:
+>
+> * **"Nothing physical is hardware-proven" is false.** It has run many times.
+> * **"The DART client is the hard stop" is false.** MEASURED 2026-08-05,
+>   driver 0.31.0.0, `start_generation` 514: `dart_status` is 0, the DART
+>   client is acquired, and the record reaches `stage 10`
+>   (`FIRMWARE_DOWNLOADED`). The real stop is `tcm_gate 12`
+>   (`BACKPLANE_PROBE_FAILED`) — no working route exists yet to write firmware
+>   into the chip's RAM.
+> * **"The firmware manifest is not staged" is false.** `manifest_status` 0,
+>   `MANIFEST_PRESENT` set, and all three Wi-Fi blob lengths match the files in
+>   `C:\NTASI\wireless` exactly.
+> * **The telemetry record is v18 / 1048 bytes**, not the "v3 / 256 bytes" this
+>   document describes. Decode it with
+>   `tools/decode-apple-bcm-wifi-start-telemetry.py`, which generates its field
+>   table from the header rather than transcribing offsets.
+> * **`brcmf_chip_tcm_rambase()` DOES have a 4388 entry** (`chip.c:715`,
+>   returning `0x200000`) and **`brcmf_pcie_read_otp()` DOES read Wi-Fi OTP on
+>   4388** (`pcie.c:2429`: GCI core, base `0x115c`, `0x150` words). Both
+>   "mainline has no entry" claims below are stale against the current
+>   reference tree.
+> * As shipped on the guest today the service is `Start=4` (DISABLED), so
+>   `EvtDeviceAdd` never runs and the devnode reports
+>   `CM_PROB_DISABLED_SERVICE`. Nothing about the *current* live device state
+>   is evidence about this driver.
+
+Everything below is built and host-tested offline, on this Mac, against the
+real ARM64 WDK/KMDF/NetAdapterCx/WifiCx cross-compiler. Where a claim is not
+marked MEASURED with a date, treat it as "compiles and is logically grounded,"
+not "works."
 
 ## Two transports, one gate
 

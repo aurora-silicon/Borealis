@@ -5,7 +5,129 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
-DriverVer = 08/03/2026,0.31.0.0
+; 0.32.0.0 (2026-08-05): THE FIRST TIME THIS DRIVER'S OWN RECORD HAS BEEN
+; READ. IT NAMES THE STOP, AND IT RETIRES THREE STANDING BELIEFS.
+;
+; MEASURED 2026-08-05 on the live J414s, driver 0.31.0.0, start_generation
+; 514, read with a READ-ONLY `reg query` of
+;   HKLM\SYSTEM\CurrentControlSet\Control\Class
+;     \{4d36e972-e325-11ce-bfc1-08002be10318}\0009
+;       AppleBcmWifiStartTelemetryV1   REG_BINARY, 1048 bytes (v18)
+; and decoded against offsets generated from AppleBcmWifiTelemetry.h itself
+; (tools/decode-apple-bcm-wifi-start-telemetry.py, new in this version --
+; there was no decoder for this record at all, which is why it had never been
+; read):
+;
+;   stage                        10  FIRMWARE_DOWNLOADED
+;   terminal_status              0xC00000A3  STATUS_DEVICE_NOT_READY
+;   firmware_status              0xC00000A3  -- the ONLY non-zero status
+;   gate/resources/bar/backplane/otp/manifest/dart/interrupt  ALL ZERO
+;   tcm_gate                     12  BACKPLANE_PROBE_FAILED
+;   tcm_backplane_probe_stage    11  PROBE_MISMATCH
+;   tcm_backplane_probe_status   0xC000009C  STATUS_DEVICE_DATA_ERROR
+;   tcm_backplane_low_saved  == low_readback1  == low_readback2  0xbfdaf23d
+;   tcm_backplane_high_saved == high_readback1 == high_readback2 0x420800
+;   tcm_first_write_performed 0, tcm_decode_proven 0, tcm_probe_refuted 1
+;   firmware_sizing_quirk_enabled 0, sizing_quirk_ran 0, quirk_default 0
+;   prepare_hardware_count 1, failures 1, teardown_stage 10 RELEASE_COMPLETE
+;   chip_id 0x10044388 rev 4, erom_core_count 19, erom_pointer 0x18105000
+;   OTP identity WLMT / u / 4.7; sys_mem rev 12 at 0x18024000 wrapper
+;     0x18124000, out of reset; ram_size_derived 0x2e0000 from 23 SRAM banks
+;     after 8 ROM banks; EROM publishes a sysmem slave region at 0x200000
+;     +0x2e0000 (core 0x849) that wholly contains it
+;   firmware image 2270871 / nvram 22780 / signature 204 bytes -- byte-for-byte
+;     the staged tokara.trx, P-tokara-X3_M-WLMT_V-u__m-4.7.txt and tokara.sig
+;
+; WHAT THE RECORD RETIRES.
+;
+;   * "The DART client is the hard stop." README.md says physical bring-up
+;     stops at step 6 because AppleDart.sys publishes no client interface.
+;     dart_status is 0 and stage is 10. The DART client is ACQUIRED and has
+;     been for some time; the README is stale and so is its status table.
+;   * "The firmware manifest is not staged." manifest_status is 0, the
+;     MANIFEST_PRESENT flag is set, and all three Wi-Fi blob lengths match the
+;     files in C:\NTASI\wireless exactly. Staging is done and verified.
+;   * "Wi-Fi fails initialisation." As shipped it does not initialise at all:
+;     the AppleBcmWifi service is Start=4 (DISABLED) in the hive, so
+;     EvtDeviceAdd never runs and the devnode reports CM_PROB_DISABLED_SERVICE
+;     (32). Nothing about the CURRENT live device state is evidence about this
+;     driver. The record above is from the last start before that happened.
+;
+; THE ACTUAL STOP, STATED PRECISELY. The six-access BAR0-window round trip at
+; backplane 0x200000 and 0x4dfffc COMPLETED: both reads answered with
+; plausible data and neither aborted. Both writes were dropped -- two
+; different patterns, and each word read back its original contents twice.
+; The driver correctly refused to push 2 270 871 bytes into a memory that does
+; not accept stores. That is the signature of an aperture whose decode is
+; shorter than the address being written: reads of a live region still answer,
+; stores past the decode go nowhere and report nothing.
+;
+; 1. THE TCM APERTURE SIZING QUIRK IS NOW ON BY DEFAULT.
+;    brcmf_pcie_attach() (pcie.c:813-823) read-modify-WRITES-BACK the PCIe2
+;    core's REG_BAR2_CONFIG through CONFIGADDR/CONFIGDATA (0x120/0x124, index
+;    0x4e0) at EVERY probe on EVERY part, and its comment is the entire
+;    diagnosis: "BAR1 window may not be sized properly". brcmf_pcie_setup()
+;    calls it at pcie.c:2513 -- before brcmf_chip_get_raminfo() at :2523 and
+;    before the first TCM byte at :2547. This driver has the step, in the
+;    right place, and has never run it: default 0 since it was added.
+;    It is the ONLY step in the reference implementation that sizes this
+;    aperture, every other route to firmware RAM in this driver is now
+;    measured to fail, and the cross-restart interlock still bounds the cost
+;    of a bad outcome to ONE start. Leaving it off is no longer the
+;    conservative choice; it is the choice that guarantees the next boot fails
+;    the way the last nine did. TcmApertureSizingQuirk=0 still disables it and
+;    is now the value that has to be justified.
+;
+;    Also corrected, in the header prose only: AppleBcmWifiHardware.h asserted
+;    that 0x4e0 is EXTENDED PCI CONFIG SPACE and that this is "how brcmfmac
+;    treats it". It is not -- brcmfmac reaches it solely through the PCIe2
+;    core's indirect path. The live record agrees: the indirect read returns
+;    0x19 and the extended-config read returns 0, with bar_config_paths_agree
+;    0. The indirect value is the real one.
+;
+; 2. THE COMPLETION-RING POLL NO LONGER SURRENDERS TO MSI.
+;    AppleBcmWifiHwPollService() was gated on !InterruptSeen, so ONE claimed
+;    interrupt turned the poll into a permanent no-op. That is precisely the
+;    failure AppleBcmBluetooth 0.17.0.0 designed against and stated as a rule:
+;    the timer "is NOT stopped outright -- an interrupt path that works for
+;    command replies but drops one unsolicited message would strand exactly
+;    the event this whole change exists to deliver". The timer object here
+;    already implemented the demotion half of that design and then the service
+;    function threw the guarantee away.
+;
+;    It has never fired on this machine, and that is not a defence: every
+;    telemetry record for BOTH functions of this part reads InterruptCount 0
+;    -- MSI has never delivered a single message here -- so the dead branch
+;    has never been taken. The first boot on which MSI half-works is the boot
+;    that loses a completion, presenting as a hang with clean counters.
+;
+;    The single-drainer requirement AppleBcmWifiDrainRing() genuinely has is
+;    now met by mutual exclusion instead of by surrender: one interlocked
+;    token (Hardware.DrainBusy) that either the DPC or the poll claims for the
+;    length of its sweep, with the loser returning rather than blocking, so
+;    neither path can spin at DISPATCH_LEVEL. New counters PollDrains,
+;    DpcDrains and DrainCollisions make which source is actually working a
+;    readable fact instead of an inference from InterruptCount. The decision
+;    itself is a pure function, AppleBcmWifiPollShouldDrain(), host-tested
+;    exhaustively over its whole three-input truth table -- and it takes no
+;    interrupt-history input at all, by construction.
+;
+; 3. THE RECORD CAN NOW BE READ WITHOUT A KERNEL DEBUGGER.
+;    tools/decode-apple-bcm-wifi-start-telemetry.py generates its field table
+;    from AppleBcmWifiTelemetry.h's own offsetof() at run time and decodes a
+;    `reg query` REG_BINARY dump. It cannot drift from the struct, which is
+;    the failure mode that made the Bluetooth record unreadable for a day
+;    (that one was decoded a field early, and the fix was a checked-in
+;    layout sidecar). Every future append is handled with no edit.
+;
+; NOT CHANGED, AND WHY. The BAR2 refusal stands: a posted store into it wedged
+; the machine on 2026-08-01 with no fault code and no record, and nothing here
+; makes that safe. The sizing quirk is a PCIe2-core write through the FIXED
+; BAR0 aperture, which has answered in every state ever observed on this part,
+; so it is not the transaction class that did the damage.
+;
+; The .sys changed; the version must move or dism keeps the old image.
+DriverVer = 08/05/2026,0.32.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

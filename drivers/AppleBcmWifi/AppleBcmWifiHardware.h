@@ -1001,6 +1001,24 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     volatile LONG InterruptsSpurious;
     volatile LONG DpcRuns;
     volatile LONG LastMailboxStatus;
+    /*
+     * THE SINGLE-DRAINER TOKEN (0.32.0.0). 0 = free, 1 = a sweep is in
+     * flight. Claimed with InterlockedCompareExchange by both the MSI DPC and
+     * the poll timer; the loser returns rather than blocking, so neither path
+     * can spin at DISPATCH_LEVEL and neither can enter AppleBcmWifiDrainRing()
+     * concurrently with the other. It replaces the InterruptSeen gate, which
+     * silenced the poll permanently after the first claimed interrupt -- see
+     * AppleBcmWifiPollShouldDrain() in AppleBcmWifiCore.h.
+     */
+    volatile LONG DrainBusy;
+    /* How many sweeps each source actually performed, and how many were
+     * declined because the other source held the token. A poll count that
+     * keeps rising with InterruptsClaimed at zero is this platform's measured
+     * normal; a DpcDrains count that rises while PollDrains stays flat means
+     * MSI finally works. */
+    volatile LONG PollDrains;
+    volatile LONG DpcDrains;
+    volatile LONG DrainCollisions;
     BOOLEAN InterruptSeen;
     BOOLEAN PolledFallbackActive;
 

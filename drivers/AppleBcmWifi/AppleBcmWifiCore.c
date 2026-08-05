@@ -3210,3 +3210,16 @@ AppleBcmWifiParseEvent(const uint8_t *Buffer, size_t Length,
     Out->data = (Out->data_length != 0) ? (Buffer + 72) : NULL;
     return 1;
 }
+
+/* ==========================================================================
+ * Completion-ring drain arbitration (see AppleBcmWifiCore.h for why this
+ * replaced the InterruptSeen gate)
+ * ========================================================================== */
+
+int
+AppleBcmWifiPollShouldDrain(int RingsLive, int FirmwareMayPost, int TokenTaken)
+{
+    if (!RingsLive || !FirmwareMayPost)
+        return 0;
+    return TokenTaken ? 1 : 0;
+}

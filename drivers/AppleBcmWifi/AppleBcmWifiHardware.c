@@ -3647,24 +3647,65 @@ AppleBcmWifiHwSizeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * for unrelated reasons and the coincidence has been read the less useful
      * way for nine boots.
      *
-     * SO WHY STILL DEFAULT-OFF? Because "the evidence against it was
-     * confounded" is not the same as "it is safe", and this file does not get
-     * to promote the absence of evidence into a default. One boot with the
-     * knob at 1 settles it, the interlock below bounds the damage to that one
-     * boot, and the record names which of the two happened either way.
+     * ==================================================================
+     * 0.32.0.0: THE DEFAULT IS NOW 1, AND THE ARGUMENT ABOVE IS WHY.
+     * ==================================================================
+     *
+     * The previous paragraph read "SO WHY STILL DEFAULT-OFF? Because 'the
+     * evidence against it was confounded' is not the same as 'it is safe', and
+     * this file does not get to promote the absence of evidence into a
+     * default." That reasoning treats the two options as symmetric. They are
+     * not, and the record from start_generation 514 is what breaks the
+     * symmetry.
+     *
+     * MEASURED 2026-08-05, driver 0.31.0.0, live J414s, start_generation 514,
+     * read from AppleBcmWifiStartTelemetryV1 (v18, 1048 bytes) under the
+     * driver software key:
+     *
+     *   stage 10 FIRMWARE_DOWNLOADED   terminal 0xC00000A3 DEVICE_NOT_READY
+     *   firmware_status 0xC00000A3 and EVERY other status field zero --
+     *     gate, resources, bar, backplane, otp, manifest, dart, interrupt
+     *   tcm_gate 12 BACKPLANE_PROBE_FAILED
+     *   tcm_backplane_probe_stage 11 PROBE_MISMATCH
+     *   tcm_backplane_probe_status 0xC000009C DEVICE_DATA_ERROR
+     *   tcm_backplane_low_saved == low_readback1 == low_readback2 == 0xbfdaf23d
+     *   tcm_backplane_high_saved == high_readback1 == high_readback2 == 0x420800
+     *   firmware_sizing_quirk_enabled 0, sizing_quirk_ran 0
+     *
+     * Read the probe fields together: six accesses completed, both READS
+     * answered with plausible data and neither aborted, and BOTH WRITES WERE
+     * DROPPED -- two different patterns, and each word read back its original
+     * contents twice. That is the exact signature of an aperture whose decode
+     * is shorter than the address being written: reads of a live region still
+     * answer, stores past the decode go nowhere and report nothing.
+     *
+     * There is now no remaining route to firmware in this driver that has not
+     * been measured to fail. BAR2 direct is refused by policy since 0.25.0.0.
+     * The BAR0 backplane substitute is refused by its own probe, above. The
+     * sizing quirk is the ONLY step in the reference implementation that
+     * addresses the aperture, it is unconditional there, and it has never run
+     * here in a build without the confounding posted-write probe. Leaving it
+     * off is not the conservative choice any more; it is the choice that
+     * guarantees the next boot fails the same way as the last nine.
+     *
+     * The blast radius is unchanged and still bounded to ONE start by the
+     * cross-restart interlock immediately below, which is what makes flipping
+     * the default cheap rather than reckless. An operator who wants the old
+     * behaviour sets TcmApertureSizingQuirk to 0 explicitly; that is now the
+     * value that has to be justified.
      */
-    Context->StartTelemetry.sizing_quirk_default = 0u;
+    Context->StartTelemetry.sizing_quirk_default = 1u;
     Context->StartTelemetry.firmware_sizing_quirk_enabled =
-        AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK, 0u);
+        AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK, 1u);
     if (Context->StartTelemetry.firmware_sizing_quirk_enabled == 0) {
         HW_LOG(DPFLTR_INFO_LEVEL,
-               "TCM aperture sizing quirk SKIPPED (%ws = 0). The 0.20/0.21 "
-               "aborts that once convicted it were confounded by the "
-               "posted-write probe, and 0.22.0.0 -- quirk OFF, probe ON -- "
-               "failed identically, so the quirk is unconfounded and UNTESTED "
-               "since the probe was removed in 0.25.0.0. It is upstream's only "
-               "step that sizes this aperture. Set the value to 1 under the "
-               "service Parameters key to A/B it in one boot\n",
+               "TCM aperture sizing quirk SKIPPED because %ws is EXPLICITLY 0. "
+               "As of 0.32.0.0 the default is 1 -- brcmf_pcie_attach() runs "
+               "this on every part at every probe -- so this is an operator "
+               "override of upstream's only aperture-sizing step, on a driver "
+               "whose last measured start (generation 514) failed with both "
+               "backplane probe writes dropped. Delete the value to restore "
+               "the default\n",
                APPLE_BCM_WIFI_REG_SIZING_QUIRK);
         return;
     }
@@ -6468,17 +6509,37 @@ AppleBcmWifiDrainRing(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     return processed;
 }
 
+/*
+ * The DPC's and the bounded waits' sweep. It takes the same single-drainer
+ * token the poll timer takes (0.32.0.0) -- see hw->DrainBusy. It passes
+ * FirmwareMayPost = 1 rather than HostReady because its own proof is stronger
+ * and different: this path runs either from a claimed interrupt (a doorbell
+ * bit was set, which firmware cannot do before it is posting) or from inside a
+ * command's own bounded wait, where the command has already been submitted to
+ * a live ring. Requiring HostReady here instead would have silently disabled
+ * the bring-up IOCTL path, which runs before the host-ready doorbell.
+ */
 VOID
 AppleBcmWifiHwServiceRings(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     ULONG index;
+    LONG token;
 
-    if (!hw->RingsLive)
+    token = InterlockedCompareExchange(&hw->DrainBusy, 1, 0);
+    if (!AppleBcmWifiPollShouldDrain(hw->RingsLive ? 1 : 0, 1,
+                                     token == 0 ? 1 : 0)) {
+        if (token == 0)
+            InterlockedExchange(&hw->DrainBusy, 0);
+        else
+            (VOID)InterlockedIncrement(&hw->DrainCollisions);
         return;
+    }
     for (index = APPLE_BCM_WIFI_H2D_COMMON_RING_COUNT;
          index < APPLE_BCM_WIFI_COMMON_RING_COUNT; index++)
         (VOID)AppleBcmWifiDrainRing(Context, &hw->CommonRings[index]);
+    (VOID)InterlockedIncrement(&hw->DpcDrains);
+    InterlockedExchange(&hw->DrainBusy, 0);
 }
 
 /* ==========================================================================
@@ -6620,11 +6681,13 @@ AppleBcmWifiHwDpc(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * when it reads 0, which is one window move per tick on the backplane
  * backend.
  *
- * Gated on !InterruptSeen exactly like the bounded IOCTL wait's polled
- * service: AppleBcmWifiDrainRing() is not written for two concurrent
- * drainers, and the moment an interrupt proves itself the DPC is the drainer
- * of record. The timer keeps ticking as a demoted safety net (the Bluetooth
- * design), and its ticks become no-ops here rather than races.
+ * CHANGED 0.32.0.0: this used to be gated on !InterruptSeen, which turned the
+ * poll into a permanent no-op after the FIRST claimed interrupt. That is the
+ * failure AppleBcmBluetooth 0.17.0.0 explicitly designed against ("an
+ * interrupt path that works for command replies but drops one unsolicited
+ * message would strand exactly the event this whole change exists to
+ * deliver"). The single-drainer requirement is now met by a token instead of
+ * by surrender; see hw->DrainBusy and AppleBcmWifiPollShouldDrain().
  */
 ULONG
 AppleBcmWifiHwPollService(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
@@ -6632,17 +6695,29 @@ AppleBcmWifiHwPollService(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     ULONG processed = 0;
     ULONG index;
+    LONG token;
 
     if (KeGetCurrentIrql() > PASSIVE_LEVEL)
         return 0;
-    if (!hw->RingsLive || !hw->HostReady || hw->InterruptSeen)
+
+    token = InterlockedCompareExchange(&hw->DrainBusy, 1, 0);
+    if (!AppleBcmWifiPollShouldDrain(hw->RingsLive ? 1 : 0,
+                                     hw->HostReady ? 1 : 0,
+                                     token == 0 ? 1 : 0)) {
+        if (token == 0)
+            InterlockedExchange(&hw->DrainBusy, 0);
+        else
+            (VOID)InterlockedIncrement(&hw->DrainCollisions);
         return 0;
+    }
 
     for (index = APPLE_BCM_WIFI_H2D_COMMON_RING_COUNT;
          index < APPLE_BCM_WIFI_COMMON_RING_COUNT; index++)
         processed += AppleBcmWifiDrainRing(Context, &hw->CommonRings[index]);
     if (hw->FirmwareRunning)
         AppleBcmWifiHandleMailboxData(Context);
+    (VOID)InterlockedIncrement(&hw->PollDrains);
+    InterlockedExchange(&hw->DrainBusy, 0);
     return processed;
 }
 
