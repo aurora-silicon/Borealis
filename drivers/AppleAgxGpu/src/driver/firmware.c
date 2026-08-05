@@ -867,6 +867,15 @@ AgxkmdFirmwareBoot(PAGXKMD_DEVICE_CONTEXT Dev)
         return AgxkmdFirmwareBootFail(Dev, status, "RTKit-boot");
     AgxkmdFirmwareStepReached(Dev, APPLE_AGX_GPU_FW_STEP_RTKIT_BOOTED);
 
+    /* Keep AFR/GFX forced ACTIVE until HELLO, EPMAP and the RTKit power
+     * handshake prove that ASC is executing. Enabling auto-PM immediately
+     * after the RUN write recreates the measured J414s race where GFX drops
+     * to PWRGATE before the core fetches. Once RTKit is live, restore Linux's
+     * child-before-parent hardware-managed policy. */
+    status = AgxkmdPowerEnableAuto(Dev);
+    if (!NT_SUCCESS(status))
+        return AgxkmdFirmwareBootFail(Dev, status, "PMGR-auto-enable");
+
     if (!AgxkmdFirmwareStepAllowed(
             Dev, APPLE_AGX_GPU_FW_STEP_GFX_ENDPOINT_STARTED))
         return AgxkmdFirmwareBootFail(Dev, STATUS_NOT_SUPPORTED,

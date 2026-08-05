@@ -1324,6 +1324,7 @@ EVT_WDF_TIMER AgxkmdEvtStartSettleTimer;
 
 /* ---- power.c: PMGR wrapper ---- */
 NTSTATUS AgxkmdPowerUp(PAGXKMD_DEVICE_CONTEXT Dev);
+NTSTATUS AgxkmdPowerEnableAuto(PAGXKMD_DEVICE_CONTEXT Dev);
 NTSTATUS AgxkmdPowerCommit(PAGXKMD_DEVICE_CONTEXT Dev);
 NTSTATUS AgxkmdPowerDown(PAGXKMD_DEVICE_CONTEXT Dev);
 

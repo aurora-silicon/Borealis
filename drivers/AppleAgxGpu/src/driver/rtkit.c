@@ -560,15 +560,11 @@ AgxkmdRtkitPlatformInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
         AGXKMD_RTKIT_POLL_LIMIT);
     if (rc != NTASI_AGX_RTKIT_TRANSPORT_OK)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
-    /* J414s hardware requires m1n1's complete RUN -> INIT sequence at the
-     * actual RTKit boot boundary. The earlier ownership write occurs while
-     * AFR has already auto-clock-gated: it latches CPU_CONTROL.RUN but the
-     * core consumes neither the inherited A2I entries nor a subsequent INIT.
-     * By this point kernel UAT and initdata are live and the fabric has been
-     * exercised. Reassert RUN here, then send exactly one INIT, matching
-     * m1n1's hardware-proven rtkit_boot_internal() ordering. */
+    /* The GPU ASC was released while GFX was forced ACTIVE, before hardware
+     * auto-PM was enabled. Match Asahi's GPU ownership boundary: RTKit waits
+     * for the already-running coprocessor's HELLO and sends no wake INIT. */
     Dev->RtkitTransport.rtkit.boot_mode =
-        NTASI_RTKIT_BOOT_MODE_M1N1;
+        NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED;
     Dev->RtkitInitialized = TRUE;
     return STATUS_SUCCESS;
 }

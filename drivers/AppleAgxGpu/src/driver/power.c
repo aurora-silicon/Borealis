@@ -140,6 +140,21 @@ AgxkmdPowerUp(PAGXKMD_DEVICE_CONTEXT Dev)
 }
 
 NTSTATUS
+AgxkmdPowerEnableAuto(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    struct apple_pmgr_gpu_io io;
+
+    if (Dev == NULL)
+        return STATUS_INVALID_PARAMETER;
+    io.opaque = Dev;
+    io.read = AgxkmdPmgrRead;
+    io.write = AgxkmdPmgrWrite;
+    io.stall_us = AgxkmdPmgrStall;
+    return AgxkmdPmgrStatus(
+        apple_pmgr_gpu_enable_auto(&io, &Dev->GpuPower));
+}
+
+NTSTATUS
 AgxkmdPowerCommit(PAGXKMD_DEVICE_CONTEXT Dev)
 {
     if (Dev == NULL)
