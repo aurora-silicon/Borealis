@@ -5,6 +5,60 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.41.0.0 (2026-08-06): ASSERT THE SYS_MEM RESET UNCONDITIONALLY. The BAR2
+; aperture was opened in m1n1, on this part, and this version is a
+; transcription of the sequence that opened it rather than another inference.
+;
+; MEASURED 2026-08-06, m1n1 proxy, no driver in the picture, PCIe brought up
+; with pcie_wireless_init() (the generic pcie_init() path deliberately leaves
+; the port power rails down, so it can never train this link):
+;
+;   window -> 0x18124000 (sys_mem wrapper), before: IOCTL 0x0  RESET_CTL 0x1
+;   IOCTL<-0x3, RESET<-0x1   assert    -> [0x3, 0x1]
+;   IOCTL<-0x3, RESET<-0x0   deassert  -> [0x3, 0x0]
+;   IOCTL<-0x1               clk only  -> [0x1, 0x0]
+;   BAR2+0x200000 0xdd404082   +0x200004 0x7eb4a46a   +0x280000 0x08864190
+;   BAR2+0x300000 0x8008811b   +0x3ffffc 0xe0362ac2
+;   BAR2+0x000000 abort        +0x100000 abort
+;
+;  * THE EDGE IS THE WHOLE MECHANISM. m1n1 finds sys_mem HELD IN RESET and the
+;    reset->up transition arms the decoder. Windows inherits the core ALREADY
+;    OUT of reset -- the live 0.38 record reads d0_sys_mem_reset_ctl_before=0
+;    -- so 0.39's "deassert only a reset that was already present" guard
+;    skipped the RESET_CTL write, performed NO TRANSITION AT ALL, and then
+;    reported success. That is why a re-arm that "succeeded" on every boot
+;    never opened the aperture. The assert is now unconditional, and both its
+;    landing and the deassert are read back through BAR0 before the edge is
+;    claimed, so 0.38's "core left permanently in reset" is DETECTED and
+;    refused rather than discovered by the first BAR2 access killing the
+;    machine.
+;  * NEITHER HT NOR THE POWER DOMAINS ARE PRECONDITIONS. The aperture opened
+;    with CLK_CTL 0x50040 (HAVEHT CLEAR, running on ALP) and PWR_CTL 0x230300
+;    (only ST_DMN0/1 up; domains 2,3,4 unpowered). Both levers are real --
+;    writing PWRON_DMN0-4 brought all five domains up, and FORCEHT latches but
+;    is never granted -- and neither is on this path. The audit's P1 is
+;    answered: the domains WERE off and ARE controllable, and that is not the
+;    blocker.
+;  * TCM OFFSET 0 IS OUTSIDE THE DECODE, and the reset-vector exemption is
+;    removed from BOTH planners. The sweep above shows the aperture live from
+;    RamBase (0x200000) upward and dead below it even when fully open, so
+;    brcmf_pcie_buscore_activate()'s unconditional write_tcm32(0, rstvec)
+;    would post into nothing -- the failure mode that hung this machine on
+;    2026-07-31. The signed path does not write it and is the only supported
+;    path here.
+;  * THE "2 MB DECODE" WAS THE WINDOW'S START OFFSET, NOT A SIZE. Nothing
+;    needs sizing; 0.34/0.35's REG_BAR2_CONFIG work and every "which offset
+;    does it stop at" probe were measuring a window that never answered at
+;    offset zero.
+;  * The direct-BAR2 route's precondition is now the COMPLETED, VERIFIED edge
+;    (d0_sys_mem_edge_performed), not arithmetic and not upstream precedent.
+;    TcmDirectArmed survives as an explicit opt-OUT for stability boots; its
+;    default is 1 because the edge is measured rather than assumed.
+;  * STILL UNPROVEN, BY CONSTRUCTION: that the aperture SURVIVES the D3->D0
+;    transition, and that asserting reset on a core Windows has already
+;    initialised behaves as it does on one found held in reset. Both are why
+;    every step is verified and why the record is flushed before the first
+;    BAR2 transaction.
 ; 0.40.0.0 (2026-08-06): DISARM THE DIRECT BAR2 ROUTE BY DEFAULT, and read the
 ; PCIe2 clock/power-domain bank -- CLK_CTL (0x1e0), PWR_CTL (0x1e8) and config
 ; CLK_CTL_ST (0xa8) -- at four points, flushing a record before the first BAR2
@@ -474,7 +528,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.40.0.0
+DriverVer = 08/06/2026,0.41.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

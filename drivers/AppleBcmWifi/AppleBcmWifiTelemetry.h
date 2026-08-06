@@ -41,6 +41,10 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v27 = 1248 bytes (the unconditional sys_mem reset->up edge receipts,
+ *                    appended 2026-08-06 after m1n1 measured the aperture
+ *                    opening on that edge and proved 0.39's conditional
+ *                    deassert performed no transition at all under Windows)
  *  v26 = 1232 bytes (the PCIe2 clock/power-domain sample block and the
  *                    pre-download flush, appended 2026-08-06 after a record
  *                    that stopped at stage 9 with tcm_gate NOT_REACHED turned
@@ -154,7 +158,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 26u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 27u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -1923,6 +1927,26 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t reserved20;
     uint32_t reserved21;
     uint32_t reserved22;
+
+    /* ---- Appended in version 27 (2026-08-06). ----
+     * Receipts for the UNCONDITIONAL sys_mem reset->up edge.
+     *
+     * MEASURED in m1n1 before any driver ran: this core is found HELD IN
+     * RESET and the reset->up transition is what arms the BAR2 decoder.
+     * Windows inherits it already OUT of reset, so 0.39's "deassert only a
+     * reset that was already present" guard skipped the RESET_CTL write
+     * entirely, performed no transition, and reported success. These two
+     * words are how a future reader tells "the edge happened" apart from
+     * "the driver wrote IOCTL twice and called it an edge".
+     *
+     * d0_sys_mem_reset_asserted is the RAW RESET_CTL read back between the
+     * assert and the deassert, not a boolean: a dropped assert must not be
+     * able to look like a completed edge.
+     */
+    uint32_t d0_sys_mem_reset_asserted;
+    uint32_t d0_sys_mem_edge_performed;
+    uint32_t reserved23;
+    uint32_t reserved24;
 };
 
 /*
@@ -1938,8 +1962,12 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1232u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1248u,
                "ABWT ABI size changed without a version bump");
+/* Version 27 must APPEND at 1232, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        d0_sys_mem_reset_asserted) == 1232u,
+               "version 27 must APPEND at 1232, never insert");
 /* Version 26 must APPEND at 1152, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         clk_ctl_prepare) == 1152u,

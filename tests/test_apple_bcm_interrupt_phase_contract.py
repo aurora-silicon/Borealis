@@ -163,16 +163,61 @@ class WifiPhaseSplitTests(unittest.TestCase):
         self.assertNotIn("AppleBcmWifiCoreReset", rearm)
         self.assertNotIn("AppleBcmWifiCoreDisable", rearm)
         self.assertGreaterEqual(rearm.count("AppleBcmWifiReadCoreState"), 2)
-        self.assertIn("if ((resetCtlPre & APPLE_BCM_WIFI_AI_RESET) != 0u)",
-                      rearm)
-        reset_write = rearm.index(
-            "hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL")
-        reset_guard = rearm.index(
-            "if ((resetCtlPre & APPLE_BCM_WIFI_AI_RESET) != 0u)")
-        self.assertLess(reset_guard, reset_write)
         self.assertIn("APPLE_BCM_WIFI_AI_IOCTL_FGC |", rearm)
         self.assertNotIn("TcmRead", rearm)
         self.assertNotIn("TcmWrite", rearm)
+
+    def test_the_sys_mem_reset_assert_is_unconditional(self):
+        """MEASURED 2026-08-06 in m1n1: this core is found HELD IN RESET and
+        the reset->up edge is what makes BAR2 decode. Windows inherits it
+        already out of reset, so 0.39's "deassert only a reset that was
+        already present" guard performed NO transition and still reported
+        success. The assert must therefore not be conditional on the state
+        Windows finds, and it must be proven to have landed."""
+        hardware = (ROOT / "drivers" / "AppleBcmWifi" /
+                    "AppleBcmWifiHardware.c").read_text()
+        rearm = function_body(
+            hardware, "AppleBcmWifiHwRearmSysMemDecoderForD0")
+        self.assertNotIn("if ((resetCtlPre & APPLE_BCM_WIFI_AI_RESET) != 0u)",
+                         rearm,
+                         "the pre-state must not gate the assert")
+        assert_write = rearm.index("APPLE_BCM_WIFI_AI_RESET_CTL,\n"
+                                   "        APPLE_BCM_WIFI_AI_RESET)")
+        asserted = rearm.index("d0_sys_mem_reset_asserted")
+        performed = rearm.index("d0_sys_mem_edge_performed")
+        self.assertLess(assert_write, asserted,
+                        "the assert must be read back before it is believed")
+        self.assertLess(asserted, performed,
+                        "the edge receipt must follow the assert receipt")
+
+    def test_the_tcm_route_requires_the_measured_edge(self):
+        """The direct BAR2 route's precondition is a completed, verified
+        reset->up edge -- not arithmetic, not upstream precedent, and not a
+        registry knob on its own."""
+        hardware = (ROOT / "drivers" / "AppleBcmWifi" /
+                    "AppleBcmWifiHardware.c").read_text()
+        probe = function_body(hardware, "AppleBcmWifiHwProbeTcmAperture")
+        edge = probe.index("d0_sys_mem_edge_performed == 0u")
+        proven = probe.index("hw->TcmDecodeProven = TRUE")
+        self.assertLess(edge, proven)
+
+    def test_tcm_offset_zero_is_never_passed_by_either_planner(self):
+        """MEASURED 2026-08-06 with the aperture proven open: BAR2+0x000000
+        and BAR2+0x100000 abort while 0x200000 upward returns SRAM. Offset 0
+        is outside the decode, so upstream's unconditional
+        write_tcm32(0, rstvec) must be refused, not exempted."""
+        core = (ROOT / "drivers" / "AppleBcmWifi" /
+                "AppleBcmWifiCore.c").read_text()
+        for name in ("AppleBcmWifiPlanTcmAccess",
+                     "AppleBcmWifiPlanTcmBackplaneAccess"):
+            try:
+                body = function_body(core, name)
+            except ValueError:
+                continue
+            self.assertNotIn("Offset + Length <= "
+                             "APPLE_BCM_WIFI_TCM_RESET_VECTOR_BYTES", body)
+            self.assertNotIn("Offset + Length > "
+                             "APPLE_BCM_WIFI_TCM_RESET_VECTOR_BYTES", body)
 
     def test_prepare_hardware_does_not_claim_completion(self):
         source = WIFI_C.read_text()
@@ -249,34 +294,34 @@ class WifiPhaseSplitTests(unittest.TestCase):
                         "the flush must precede the first BAR2 transaction, "
                         "or a fault erases the evidence it exists to leave")
 
-    def test_the_direct_bar2_route_is_disarmed_by_default(self):
+    def test_the_direct_bar2_route_refuses_readably(self):
         """MEASURED 2026-08-06: asserting TcmDecodeProven from arithmetic made
         every boot end in an external abort inside HwRead32(), with the guest
         hung at the hypervisor before SSH came up -- an experiment that
-        destroys its own instrumentation. The assertion must be gated on an
-        explicit registry arming value, and the record must be flushed before
-        the gate so a refused boot still returns its measurement."""
+        destroys its own instrumentation.
+
+        The assertion is now conditioned on the measured sys_mem edge, and
+        every refusal path must flush a record BEFORE it gives up, so a boot
+        that refuses still returns its measurement instead of costing a boot
+        for nothing."""
         hardware = (ROOT / "drivers" / "AppleBcmWifi" /
                     "AppleBcmWifiHardware.c").read_text()
         probe = function_body(hardware, "AppleBcmWifiHwProbeTcmAperture")
         self.assertEqual(probe.count("hw->TcmDecodeProven = TRUE"), 1)
-        # Match the CALL, not the prose: the block comment above the gate
-        # names the knob too, and indexing that would pass vacuously.
-        arm = probe.index("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 0u")
         sample = probe.index("APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD")
         flush = probe.index("AppleBcmWifiHwPublishTelemetryNow")
         proven = probe.index("hw->TcmDecodeProven = TRUE")
-        self.assertLess(sample, arm)
-        self.assertLess(arm, proven,
-                        "the arming check must gate the assertion, not "
-                        "follow it")
+        self.assertLess(sample, flush,
+                        "the power-domain sample must be in the record the "
+                        "refusal flushes")
         self.assertLess(flush, proven,
                         "a refused boot must have flushed its record")
         self.assertIn("APPLE_BCM_WIFI_TCM_GATE_DIRECT_NOT_ARMED", probe)
         self.assertIn("return STATUS_DEVICE_NOT_READY", probe)
-        # The default must be 0. A default of 1 would silently restore the
-        # machine-killing behaviour this gate exists to stop.
-        self.assertIn("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 0u", probe)
+        # The knob survives only as an explicit opt-OUT. Its default is now 1
+        # because the edge is measured; a default of 0 would mean the driver
+        # could never work without hand-editing the registry.
+        self.assertIn("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 1u", probe)
 
     def test_native_tcm_sizing_matches_brcmfmac_attach_order(self):
         """Cold BAR2 is not usable until REG_BAR2_CONFIG is written back.

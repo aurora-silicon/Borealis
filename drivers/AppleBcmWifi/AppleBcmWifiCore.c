@@ -1005,12 +1005,33 @@ AppleBcmWifiPlanTcmAccess(const struct apple_bcm_wifi_tcm_bounds *Bounds,
         return 0;
     }
 
-    /* The reset vector at TCM offset 0 is the one access the reference driver
-     * makes outside the RAM window (pcie.c:1900-1906). */
-    if (Offset + Length <= APPLE_BCM_WIFI_TCM_RESET_VECTOR_BYTES) {
-        *Verdict = APPLE_BCM_WIFI_TCM_OK;
-        return 1;
-    }
+    /*
+     * THE RESET-VECTOR EXEMPTION IS GONE (0.41.0.0). MEASURED, DO NOT
+     * REINSTATE WITHOUT NEW MEASUREMENT.
+     *
+     * It used to let any access of <= APPLE_BCM_WIFI_TCM_RESET_VECTOR_BYTES
+     * at TCM offset 0 through, because brcmf_pcie_download_fw_nvram() writes
+     * the reset vector there (pcie.c:1900-1906).
+     *
+     * On 2026-08-06, with the aperture PROVEN OPEN in m1n1 by the sys_mem
+     * reset->up edge, the whole window was swept:
+     *
+     *   BAR2+0x000000  abort        BAR2+0x200000  0xdd404082
+     *   BAR2+0x100000  abort        BAR2+0x280000  0x08864190
+     *                               BAR2+0x3ffffc  0xe0362ac2
+     *
+     * The aperture is live from RamBase (0x200000) upward and DEAD BELOW IT
+     * even when everything works. TCM offset 0 is not "the start of RAM", it
+     * is outside the decode. So the exemption pointed the one access
+     * upstream makes outside the RAM window at an address this part does not
+     * claim -- a posted write into nothing, which this driver has already
+     * seen hang a machine once (see the 0.25.0.0 note above), and a fatal
+     * external abort if anything ever read it back.
+     *
+     * The reset vector must be written inside the RAM window or not at all;
+     * the signed-boot path does not write it, and that is now the only
+     * supported path on this part.
+     */
 
     /*
      * Subtraction form, never `Offset + Length > end`. The addition wraps:
@@ -1063,11 +1084,10 @@ AppleBcmWifiShouldClaimInterrupt(int MessageSignaled, int StatusReadable,
  *
  * It reuses the BAR2 planner's RAM-window rule verbatim and drops only the
  * bar2_length test, because BAR2 plays no part. The reset-vector exemption at
- * TCM offset 0 is kept for the same reason it exists there: it is the one
- * access brcmf_pcie_buscore_activate() makes outside the RAM window
- * (pcie.c:1900-1906), and dropping it here would make the two routes disagree
- * about which accesses are legal, which is exactly the kind of divergence
- * that turns a route switch into a new bug.
+ * TCM offset 0 was removed from BOTH planners in 0.41.0.0 -- keeping the two
+ * routes in agreement about which accesses are legal, and agreeing on what
+ * was measured rather than on what upstream assumes. See the sweep recorded
+ * in AppleBcmWifiPlanTcmAccess().
  *
  * The final check is the one the BAR2 planner never needed: the backplane
  * address must not wrap 32 bits. The BAR0 window register is a 32-bit
@@ -1110,15 +1130,17 @@ AppleBcmWifiPlanTcmBackplaneAccess(uint32_t BackplaneBase, uint32_t RamBase,
         return 0;
     }
 
-    if (Offset + Length > APPLE_BCM_WIFI_TCM_RESET_VECTOR_BYTES) {
-        if (Length > RamSize) {
-            *Verdict = APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW;
-            return 0;
-        }
-        if (Offset < RamBase || Offset > ram_end - Length) {
-            *Verdict = APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW;
-            return 0;
-        }
+    /* The reset-vector exemption is gone here too (0.41.0.0); see the
+     * measurement recorded in AppleBcmWifiPlanTcmAccess(). Offset 0 is
+     * outside the decode even when the aperture is fully open, so the RAM
+     * window is now the only region either planner will pass. */
+    if (Length > RamSize) {
+        *Verdict = APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW;
+        return 0;
+    }
+    if (Offset < RamBase || Offset > ram_end - Length) {
+        *Verdict = APPLE_BCM_WIFI_TCM_OUT_OF_RAM_WINDOW;
+        return 0;
     }
 
     /* No aliasing: base + offset + length - 1 must stay inside 32 bits. */

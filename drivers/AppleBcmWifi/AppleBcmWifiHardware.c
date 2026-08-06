@@ -3102,64 +3102,98 @@ AppleBcmWifiHwRearmSysMemDecoderForD0(
     if (!NT_SUCCESS(status))
         goto done;
 
-    if ((resetCtlPre & APPLE_BCM_WIFI_AI_RESET) == 0u &&
-        (ioctlPre & (APPLE_BCM_WIFI_AI_IOCTL_FGC |
-                     APPLE_BCM_WIFI_AI_IOCTL_CLK)) !=
-            APPLE_BCM_WIFI_AI_IOCTL_CLK) {
-        HW_LOG(DPFLTR_ERROR_LEVEL,
-               "refusing to re-arm sys_mem from an unowned wrapper state "
-               "(IOCTL=0x%08lx RESET_CTL=0x%08lx)\n",
-               ioctlPre, resetCtlPre);
-        status = STATUS_INVALID_DEVICE_STATE;
-        goto done;
-    }
-
-    /* Force clocks exactly as the measured cold bring-up does. */
+    /*
+     * ==================================================================
+     * THE EDGE. UNCONDITIONAL, AND THAT IS THE WHOLE POINT. (0.41.0.0)
+     * ==================================================================
+     *
+     * MEASURED 2026-08-06 in m1n1, on this part, before any driver ran:
+     *
+     *   window -> 0x18124000, before:  IOCTL 0x0  RESET_CTL 0x1
+     *   IOCTL<-0x3, RESET<-0x1  assert    -> [0x3, 0x1]
+     *   IOCTL<-0x3, RESET<-0x0  deassert  -> [0x3, 0x0]
+     *   IOCTL<-0x1              clk only  -> [0x1, 0x0]
+     *   BAR2+0x200000 -> 0xdd404082, +0x280000 -> 0x08864190,
+     *   BAR2+0x3ffffc -> 0xe0362ac2      (varied, non-repeating SRAM)
+     *
+     * The aperture opened. It opened with HAVEHT still CLEAR and with three
+     * of five power domains still unpowered, so neither the HT clock nor the
+     * power domains are preconditions -- both of those levers are real and
+     * neither is on this path.
+     *
+     * WHY THE ASSERT MUST BE UNCONDITIONAL. In m1n1 the core is found HELD
+     * IN RESET (RESET_CTL 0x1) and the reset->up transition is what arms the
+     * decoder. Windows inherits the core ALREADY OUT of reset -- the live
+     * 0.38 record reads d0_sys_mem_reset_ctl_before = 0 -- so 0.39's
+     * "deassert only a reset that was already present" guard skipped the
+     * RESET_CTL write entirely and performed NO TRANSITION AT ALL. It then
+     * reported success, because writing IOCTL twice is exactly what it was
+     * told to do. That is why a re-arm that "succeeded" on every boot never
+     * opened the aperture.
+     *
+     * So the assert happens even though RESET_CTL reads 0. Every step is
+     * verified through BAR0 -- which is safe in every state this part has
+     * ever been observed in -- so the 0.38 "core left permanently in reset"
+     * failure is DETECTED here and refused, instead of being discovered by
+     * the first BAR2 access taking the machine down.
+     */
     status = AppleBcmWifiBackplaneWrite32(
         Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_IOCTL,
         APPLE_BCM_WIFI_AI_IOCTL_FGC | APPLE_BCM_WIFI_AI_IOCTL_CLK);
     if (!NT_SUCCESS(status))
         goto done;
+    status = AppleBcmWifiBackplaneWrite32(
+        Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL,
+        APPLE_BCM_WIFI_AI_RESET);
+    if (!NT_SUCCESS(status))
+        goto done;
     status = AppleBcmWifiBackplaneRead32(
-        Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_IOCTL,
+        Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL,
         &value);
     if (!NT_SUCCESS(status))
         goto done;
-    if ((value & (APPLE_BCM_WIFI_AI_IOCTL_FGC |
-                  APPLE_BCM_WIFI_AI_IOCTL_CLK)) !=
-        (APPLE_BCM_WIFI_AI_IOCTL_FGC | APPLE_BCM_WIFI_AI_IOCTL_CLK)) {
+    Context->StartTelemetry.d0_sys_mem_reset_asserted = (uint32_t)value;
+    if ((value & APPLE_BCM_WIFI_AI_RESET) == 0u) {
+        /* A dropped assert would fake a successful edge. Refuse instead. */
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "sys_mem RESET_CTL did not latch the assert (read 0x%08lx); "
+               "refusing to claim an edge that did not happen\n",
+               value);
         status = STATUS_DEVICE_NOT_READY;
         goto done;
     }
+    KeStallExecutionProcessor(60);
 
-    /*
-     * Deassert only a reset that was already present. There is deliberately
-     * no RESET_CTL write on the resetCtlPre==0 path: asserting a fresh reset
-     * is the exact 0.38 failure and is forbidden here.
-     */
-    if ((resetCtlPre & APPLE_BCM_WIFI_AI_RESET) != 0u) {
-        for (attempt = 0; attempt <= 50; attempt++) {
-            status = AppleBcmWifiBackplaneRead32(
-                Context,
-                hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL,
-                &value);
-            if (!NT_SUCCESS(status))
-                goto done;
-            if ((value & APPLE_BCM_WIFI_AI_RESET) == 0u)
-                break;
-            status = AppleBcmWifiBackplaneWrite32(
-                Context,
-                hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL,
-                0u);
-            if (!NT_SUCCESS(status))
-                goto done;
-            KeStallExecutionProcessor(60);
-        }
-        if ((value & APPLE_BCM_WIFI_AI_RESET) != 0u) {
-            status = STATUS_IO_TIMEOUT;
+    status = AppleBcmWifiBackplaneWrite32(
+        Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_IOCTL,
+        APPLE_BCM_WIFI_AI_IOCTL_FGC | APPLE_BCM_WIFI_AI_IOCTL_CLK);
+    if (!NT_SUCCESS(status))
+        goto done;
+    for (attempt = 0; attempt <= 50; attempt++) {
+        status = AppleBcmWifiBackplaneWrite32(
+            Context,
+            hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL, 0u);
+        if (!NT_SUCCESS(status))
             goto done;
-        }
+        status = AppleBcmWifiBackplaneRead32(
+            Context,
+            hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL,
+            &value);
+        if (!NT_SUCCESS(status))
+            goto done;
+        if ((value & APPLE_BCM_WIFI_AI_RESET) == 0u)
+            break;
+        KeStallExecutionProcessor(60);
     }
+    if ((value & APPLE_BCM_WIFI_AI_RESET) != 0u) {
+        /* THE 0.38 FAILURE, caught before it can matter. */
+        HW_LOG(DPFLTR_ERROR_LEVEL, "%s",
+               "sys_mem is stuck in reset after the deassert. The core is "
+               "held; BAR2 will not decode and nothing may touch it\n");
+        status = STATUS_IO_TIMEOUT;
+        goto done;
+    }
+    Context->StartTelemetry.d0_sys_mem_edge_performed = 1u;
 
     status = AppleBcmWifiBackplaneWrite32(
         Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_IOCTL,
@@ -4706,8 +4740,34 @@ AppleBcmWifiHwProbeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      */
     AppleBcmWifiHwSamplePowerDomain(Context,
                                     APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD);
+    /*
+     * 0.41.0.0: the precondition is a MEASURED EDGE, not a knob and not
+     * upstream precedent. AppleBcmWifiHwRearmSysMemDecoderForD0() only sets
+     * d0_sys_mem_edge_performed after it has read RESET_CTL back asserted
+     * and then read it back deasserted, both through BAR0. Without that,
+     * BAR2 has never been observed to decode on this part and nothing may
+     * touch it.
+     *
+     * TcmDirectArmed survives as an explicit OPT-OUT (set it to 0) for boots
+     * whose purpose is machine stability rather than radio bring-up. Its
+     * default is now 1, because the edge is measured rather than assumed.
+     */
+    if (Context->StartTelemetry.d0_sys_mem_edge_performed == 0u) {
+        Context->StartTelemetry.download_reached =
+            APPLE_BCM_WIFI_DOWNLOAD_REFUSED_UNARMED;
+        Context->StartTelemetry.tcm_gate =
+            (uint32_t)APPLE_BCM_WIFI_TCM_GATE_DIRECT_NOT_ARMED;
+        AppleBcmWifiSetBackplaneDetail(
+            Context, APPLE_BCM_WIFI_BACKPLANE_TCM_DECODE_UNPROVEN);
+        AppleBcmWifiHwPublishTelemetryNow(Context);
+        HW_LOG(DPFLTR_ERROR_LEVEL, "%s",
+               "refusing the direct BAR2 route: the sys_mem reset->up edge "
+               "did not complete this boot, and that edge is the only thing "
+               "ever observed to make this aperture decode\n");
+        return STATUS_DEVICE_NOT_READY;
+    }
     if (AppleBcmWifiHwReadParameterUlong(
-            APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 0u) == 0u) {
+            APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 1u) == 0u) {
         Context->StartTelemetry.download_reached =
             APPLE_BCM_WIFI_DOWNLOAD_REFUSED_UNARMED;
         Context->StartTelemetry.tcm_gate =
@@ -5629,8 +5689,20 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                "signed footer owns entry (pcie.c:2015, :2252-2259)\n",
                resetVector);
     } else if (!TcmWrite32(Context, 0u, resetVector)) {
+        /*
+         * EXPECTED TO REFUSE ON THIS PART (0.41.0.0). MEASURED 2026-08-06
+         * with the aperture proven open in m1n1: BAR2+0x000000 and
+         * BAR2+0x100000 abort while BAR2+0x200000 upward returns SRAM. TCM
+         * offset 0 is outside the decode, so upstream's unconditional
+         * write_tcm32(0, rstvec) would be a posted write into nothing.
+         * Refusing is correct; the signed footer owns entry on this part and
+         * takes the branch above.
+         */
         HW_LOG(DPFLTR_ERROR_LEVEL, "%s",
-               "cannot write the reset vector to TCM offset 0\n");
+               "refusing to write the reset vector at TCM offset 0: measured "
+               "on this part, the aperture does not decode below RamBase "
+               "even when it is fully open. An unsigned image cannot be "
+               "entered this way here\n");
         Context->StartTelemetry.firmware_signed_step =
             (uint32_t)APPLE_BCM_WIFI_SIGNED_STEP_RESET_VECTOR;
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
