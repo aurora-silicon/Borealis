@@ -206,8 +206,15 @@ configure_mesa() {
 attempt=1
 until configure_mesa; do
     meson_log=$build_dir/meson-logs/meson-log.txt
+    # Two shapes of the same environmental flakiness on this host: a probe
+    # program that exits BY SIGNAL rather than with a status.  It was first
+    # seen as llvm-mingw's synchronization-library probe; it has since also
+    # been seen as `/usr/bin/bison --version` dying with SIGSEGV (status -11)
+    # at meson.build:2258, on a bison that runs 5/5 times when tried by hand
+    # immediately afterwards.  Retrying on the specific tool name would just
+    # accumulate tool names, so match the signal-exit signature too.
     if [[ ! -f $meson_log ]] ||
-       ! rg -q "C shared or static library 'synchronization' not found|Library synchronization found: NO" "$meson_log"; then
+       ! rg -q "C shared or static library 'synchronization' not found|Library synchronization found: NO|failed with status -[0-9]+" "$meson_log"; then
         print -u2 "Mesa configuration failed with a deterministic error; not retrying"
         exit 3
     fi
