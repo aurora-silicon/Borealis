@@ -41,6 +41,12 @@ build_and_run "$compiler" scanout-map \
 build_and_run "$compiler" scanout-state \
     "$root/AppleDisplayScanoutStateCore.c" \
     "$root/tests/AppleDisplayScanoutStateCoreTests.c"
+build_and_run "$compiler" swap \
+    "$root/AppleDisplaySwapCore.c" \
+    "$root/tests/AppleDisplaySwapCoreTests.c"
+build_and_run "$compiler" isr \
+    "$root/AppleDisplayIsrCore.c" \
+    "$root/tests/AppleDisplayIsrCoreTests.c"
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang gpu-interface-sanitize \
@@ -71,5 +77,13 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang scanout-state-sanitize \
         "$root/AppleDisplayScanoutStateCore.c" \
         "$root/tests/AppleDisplayScanoutStateCoreTests.c" \
+        -fsanitize=address,undefined
+    build_and_run clang swap-sanitize \
+        "$root/AppleDisplaySwapCore.c" \
+        "$root/tests/AppleDisplaySwapCoreTests.c" \
+        -fsanitize=address,undefined
+    build_and_run clang isr-sanitize \
+        "$root/AppleDisplayIsrCore.c" \
+        "$root/tests/AppleDisplayIsrCoreTests.c" \
         -fsanitize=address,undefined
 fi

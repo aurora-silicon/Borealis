@@ -235,6 +235,45 @@ static const struct asi_dcp_rtkit_transport_ops AppleDisplayRtkitOps = {
     AppleDisplayRtkitCrashed,
 };
 
+BOOLEAN AppleDisplayRtkitPlatformIsrPeek(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    ULONG Control;
+
+    if (Platform == NULL || Platform->MailboxRegisters == NULL) {
+        return FALSE;
+    }
+    Control = READ_REGISTER_ULONG(
+        (PULONG)(Platform->MailboxRegisters + NTASI_ASC_MBOX_I2A_CONTROL));
+    return (Control & NTASI_ASC_MBOX_CONTROL_EMPTY) == 0 ? TRUE : FALSE;
+}
+
+VOID AppleDisplayRtkitPlatformIsrReceive(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _Out_ uint64_t *Payload, _Out_ uint32_t *Endpoint)
+{
+    if (Payload != NULL) {
+        *Payload = 0;
+    }
+    if (Endpoint != NULL) {
+        *Endpoint = 0;
+    }
+    if (Platform == NULL || Platform->MailboxRegisters == NULL ||
+        Payload == NULL || Endpoint == NULL) {
+        return;
+    }
+    /*
+     * Order matters and is hardware behaviour, not style: reading RECV1 is
+     * what pops the entry and lets the FIFO -- and therefore the level
+     * triggered line -- advance. RECV0 must be read first or the payload
+     * belongs to the next message.
+     */
+    *Payload = READ_REGISTER_ULONG64(
+        (PULONG64)(Platform->MailboxRegisters + NTASI_ASC_MBOX_I2A_RECV0));
+    *Endpoint = (uint32_t)READ_REGISTER_ULONG64(
+        (PULONG64)(Platform->MailboxRegisters + NTASI_ASC_MBOX_I2A_RECV1));
+}
+
 BOOLEAN AppleDisplayRtkitPlatformHasCrashed(
     _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
 {
@@ -399,9 +438,74 @@ static int AppleDisplayDcpepOtherApplication(
                : 0;
 }
 
+/*
+ * A monotonic nanosecond clock for swap accounting. Interrupt time is used
+ * rather than system time because it does not step with clock adjustments,
+ * and the swap tracker's phase model would read a step as a discontinuity.
+ */
+static uint64_t AppleDisplayNowNs(void)
+{
+    ULONG64 Qpc = 0;
+
+    return (uint64_t)KeQueryInterruptTimePrecise(&Qpc) * 100u;
+}
+
+/*
+ * The present-completion path. DCP raises these callbacks on endpoint 0x37
+ * while the AP's own call is still outstanding, so this runs on the thread
+ * inside asi_dcp_dcpep_runtime_call -- reentrancy the GPU interface contract
+ * names explicitly.
+ *
+ * Returning non-zero declines a callback; the runtime acknowledges it anyway
+ * with a zeroed reply so DCP is never left waiting on this driver.
+ */
+static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
+                                     const uint8_t *Input,
+                                     uint32_t InputLength, uint8_t *Output,
+                                     uint32_t OutputLength)
+{
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
+    struct asi_dcpep_swap_complete Complete;
+    uint32_t SwapId;
+
+    /* Neither callback returns a value; both are `Callback(void, ...)`
+     * (m1n1 ipc.py:860, :863), so the reply region stays as the runtime
+     * zeroed it. */
+    UNREFERENCED_PARAMETER(Output);
+    UNREFERENCED_PARAMETER(OutputLength);
+
+    if (Platform == NULL || Tag == NULL || Input == NULL) {
+        return -1;
+    }
+    if (RtlCompareMemory(Tag, ASI_DCPEP_CB_SWAP_COMPLETE_TAG, 4) == 4) {
+        if (asi_dcpep_swap_complete_parse(Input, InputLength, &Complete) !=
+            ASI_DCPEP_OK) {
+            return -1;
+        }
+        /* Record what the wire actually carried before acting on it: this is
+         * the evidence that settles the layout conflict. */
+        Platform->SwapCompleteInputSize = Complete.input_size;
+        Platform->SwapCompleteLayout = Complete.layout;
+        (void)asi_disp_swap_completed(&Platform->Swap, Complete.swap_id,
+                                        AppleDisplayNowNs(), NULL);
+        return 0;
+    }
+    if (RtlCompareMemory(Tag, ASI_DCPEP_CB_SWAP_ABORT_TAG, 4) == 4) {
+        if (asi_dcpep_swap_abort_parse(Input, InputLength, &SwapId) !=
+            ASI_DCPEP_OK) {
+            return -1;
+        }
+        (void)asi_disp_swap_abandoned(&Platform->Swap, SwapId,
+                                        ASI_DISP_SWAP_ABANDON_ABORTED);
+        return 0;
+    }
+    return -1;
+}
+
 static const struct asi_dcp_dcpep_runtime_ops AppleDisplayDcpepOps = {
     AppleDisplayDcpepPump,
     AppleDisplayDcpepOtherApplication,
+    AppleDisplayDcpepCallback,
 };
 
 static NTSTATUS AppleDisplayDcpepSwapStart(
@@ -464,6 +568,11 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(Platform, sizeof(*Platform));
+    if (asi_disp_swap_tracker_init(&Platform->Swap,
+                                     ASI_DISP_SWAP_FRAME_NS_120HZ) !=
+        ASI_DISP_SWAP_OK) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     Platform->CpuRegisters = RegisterBase + ASI_DISP_DCP_ASC_CPU_OFFSET;
     Platform->CpuRegisterLength = ASI_DISP_DCP_ASC_CPU_LENGTH;
     Platform->MailboxRegisters =
@@ -643,21 +752,38 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurface(
             ASI_DCPEP_OK) {
             return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
         }
+        /* Record the submission BEFORE the call: D589 for this swap can be
+         * delivered from inside it, and a completion the tracker has no
+         * submission for loses its flip-time correction. */
+        (void)asi_disp_swap_submitted(&Platform->Swap, Platform->SwapId,
+                                        DeviceAddress, AppleDisplayNowNs());
         CoreStatus = asi_dcp_dcpep_runtime_call(
             &Platform->Dcpep, "A408", Request, sizeof(Request),
             sizeof(Response), Response, sizeof(Response));
         if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT) {
+            (void)asi_disp_swap_abandoned(&Platform->Swap, Platform->SwapId,
+                                            ASI_DISP_SWAP_ABANDON_DEADLINE);
             return STATUS_IO_TIMEOUT;
         }
         if (CoreStatus != ASI_DCP_DCPEP_RUNTIME_OK ||
             asi_dcpep_swap_submit_v13_5_response_parse(
                 Response, sizeof(Response), &OutBool, &OpaqueOut, &Ret) !=
                 ASI_DCPEP_OK) {
+            (void)asi_disp_swap_abandoned(&Platform->Swap, Platform->SwapId,
+                                            ASI_DISP_SWAP_ABANDON_REJECTED);
             return STATUS_DEVICE_PROTOCOL_ERROR;
         }
         UNREFERENCED_PARAMETER(OutBool);
         UNREFERENCED_PARAMETER(OpaqueOut);
-        return Ret == 0 ? STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
+        if (Ret != 0) {
+            /* Asahi: a non-zero A408 return means "we'll never get a swap
+             * complete event" (iomfb_template.c:1133-1143). Reaching a
+             * terminal state here is what stops a present waiting forever. */
+            (void)asi_disp_swap_abandoned(&Platform->Swap, Platform->SwapId,
+                                            ASI_DISP_SWAP_ABANDON_REJECTED);
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        return STATUS_SUCCESS;
     }
     return AppleDisplayIbootSetSurface(
         Platform, DeviceAddress, Stride, Width, Height);

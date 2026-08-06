@@ -2170,19 +2170,95 @@ static NTSTATUS AppleDisplayDispatchIoRequest(
     return STATUS_NOT_IMPLEMENTED;
 }
 
+/*
+ * Inbound DCP mailbox ISR. Runs at DIRQL.
+ *
+ * The DCP `recv-not-empty` line (AIC 935) is LEVEL triggered and is silenced
+ * only by emptying the I2A FIFO -- there is no write-one-to-clear status bit.
+ * That makes the previous implementation, which returned FALSE
+ * unconditionally, actively dangerous rather than merely inert: had the
+ * interrupts ever been published, one inbound DCP message would have asserted
+ * the line forever and the HAL would have re-entered this routine at DIRQL
+ * until the machine was power-cycled.
+ *
+ * So the rule is absolute and is enforced by asi_disp_isr_classify: this
+ * routine NEVER claims the interrupt without having taken at least one
+ * message off the FIFO. Draining is bounded (ASI_DISP_ISR_DRAIN_BUDGET) so it
+ * cannot sit at DIRQL indefinitely; if more remains the line stays asserted
+ * and the HAL simply calls again, which is correct for a level-triggered
+ * source.
+ *
+ * Unreachable in the shipping configuration: DISP.asl publishes no interrupts
+ * unless built with NTASI_ENABLE_DISPLAY_INTERRUPTS, so InterruptsReady is
+ * FALSE and this returns FALSE immediately. See
+ * docs/j414s-display-driver.md SS7.
+ */
 static BOOLEAN AppleDisplayInterruptRoutine(_In_ const PVOID MiniportDeviceContext,
                                             _In_ ULONG MessageNumber)
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    PAPPLE_DISPLAY_DEVICE Device =
+        AppleDisplayFromContext((PVOID)MiniportDeviceContext);
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Rtkit;
+    uint32_t Drained = 0;
+    BOOLEAN MorePending;
+    enum asi_disp_isr_action Action;
+
     UNREFERENCED_PARAMETER(MessageNumber);
-    /* Even a future complete IRQ inventory remains unused until the GSIV
-     * carrier and ISR/DPC transport are hardware-proven. */
-    return FALSE;
+    if (Device == NULL || !Device->DcpPlatform.InterruptsReady) {
+        return FALSE;
+    }
+    Rtkit = &Device->DcpPlatform.Rtkit;
+    if (Rtkit->MailboxRegisters == NULL) {
+        return FALSE;
+    }
+    Device->IsrEntries++;
+
+    while (Drained < ASI_DISP_ISR_DRAIN_BUDGET) {
+        uint64_t Payload;
+        uint32_t Endpoint;
+
+        if (!AppleDisplayRtkitPlatformIsrPeek(Rtkit)) {
+            break;
+        }
+        AppleDisplayRtkitPlatformIsrReceive(Rtkit, &Payload, &Endpoint);
+        /* The slot must be visible before the index that publishes it. */
+        (VOID)asi_disp_isr_ring_push(&Device->IsrRing, Payload, Endpoint);
+        KeMemoryBarrier();
+        Drained++;
+    }
+    MorePending = AppleDisplayRtkitPlatformIsrPeek(Rtkit);
+    Action = asi_disp_isr_classify(Drained, MorePending != FALSE);
+    if (Action == ASI_DISP_ISR_NOT_OURS) {
+        Device->IsrEntriesNotOurs++;
+        return FALSE;
+    }
+    Device->DxgkInterface.DxgkCbQueueDpc(Device->DxgkInterface.DeviceHandle);
+    return TRUE;
 }
 
+/*
+ * Drains what the ISR captured. Runs at DISPATCH_LEVEL, so it may not touch
+ * the polling dcpep runtime -- that path takes a fast mutex and issues bounded
+ * waits at PASSIVE_LEVEL. Decoding a captured message into a swap completion
+ * therefore belongs here only once the runtime has a DISPATCH-safe entry
+ * point; until then the DPC accounts for the traffic and leaves it, which is
+ * honest and cannot deadlock. See docs/j414s-display-driver.md SS7 for what
+ * still has to be proven before this path carries D589.
+ */
 static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    PAPPLE_DISPLAY_DEVICE Device =
+        AppleDisplayFromContext((PVOID)MiniportDeviceContext);
+    struct asi_disp_isr_message Message;
+
+    if (Device == NULL) {
+        return;
+    }
+    while (asi_disp_isr_ring_pop(&Device->IsrRing, &Message)) {
+        Device->IsrMessagesObserved++;
+        Device->IsrLastEndpoint = Message.endpoint;
+    }
+    Device->DxgkInterface.DxgkCbNotifyDpc(Device->DxgkInterface.DeviceHandle);
 }
 
 static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext,
@@ -2856,6 +2932,25 @@ static VOID AppleDisplayCaptureDebugSnapshot(
     Snapshot->retained_fallback_active =
         Device->InheritedFallbackActive ? 1u : 0u;
     Snapshot->start_source = Device->StartTelemetry.source;
+    Snapshot->swap_complete_input_size =
+        Device->DcpPlatform.Rtkit.SwapCompleteInputSize;
+    Snapshot->swap_complete_layout =
+        Device->DcpPlatform.Rtkit.SwapCompleteLayout;
+    Snapshot->swaps_submitted = Device->DcpPlatform.Rtkit.Swap.submitted_count;
+    Snapshot->swaps_completed = Device->DcpPlatform.Rtkit.Swap.completed_count;
+    Snapshot->swaps_abandoned = Device->DcpPlatform.Rtkit.Swap.abandoned_count;
+    Snapshot->swap_phase_resyncs = Device->DcpPlatform.Rtkit.Swap.resync_count;
+    Snapshot->dcpep_callbacks_seen =
+        Device->DcpPlatform.Rtkit.Dcpep.callbacks_seen;
+    Snapshot->dcpep_callbacks_declined =
+        Device->DcpPlatform.Rtkit.Dcpep.callbacks_declined;
+    Snapshot->isr_entries = Device->IsrEntries;
+    Snapshot->isr_entries_not_ours = Device->IsrEntriesNotOurs;
+    Snapshot->isr_messages = Device->IsrMessagesObserved;
+    Snapshot->isr_dropped = Device->IsrRing.dropped;
+    RtlCopyMemory(&Snapshot->dcpep_last_declined_tag,
+                  Device->DcpPlatform.Rtkit.Dcpep.last_declined_tag,
+                  sizeof(Snapshot->dcpep_last_declined_tag));
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
 }
 
@@ -2932,6 +3027,24 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
 {
     KMDDOD_INITIALIZATION_DATA InitialData;
 
+    /*
+     * FIRST STATEMENT, deliberately: this must run before any allocation the
+     * driver can possibly make.
+     *
+     * POOL_NX_OPTIN is defined by the build, but the define alone does
+     * nothing -- it only rewrites the legacy ExAllocatePoolWithTag family,
+     * and even then only if this call has already set the runtime flag. This
+     * driver allocates exclusively through ExAllocatePool2 with explicit
+     * POOL_FLAG_NON_PAGED, so nothing in OUR source needs it.
+     *
+     * It is here for the allocations we do not write: WDK header inlines can
+     * allocate on our behalf, and tests/check-kernel-safety.py cannot see
+     * inside them because they are not in our source. The scan secures the
+     * code we write; this call secures the code we compile against. Task #10
+     * found this half after this driver's build-time guard found the other.
+     */
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+
     if (DriverObject == NULL || RegistryPath == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2972,8 +3085,35 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
     InitialData.DxgkDdiUpdateActiveVidPnPresentPath =
         AppleDisplayUpdateActiveVidPnPresentPath;
     InitialData.DxgkDdiRecommendMonitorModes = AppleDisplayRecommendMonitorModes;
-    /* No VSync control in rung (a).  Per the KMDDOD contract, both
-     * DxgkDdiControlInterrupt and DxgkDdiGetScanLine must remain NULL. */
+    /*
+     * No VSync control, and the reason is the hardware, not the KMDDOD
+     * contract. The earlier claim here -- that a display-only driver is
+     * forbidden these DDIs -- was wrong, and checking the pinned WDK settles
+     * it: KMDDOD_INITIALIZATION_DATA carries DxgkDdiControlInterrupt directly
+     * under the comment "New DDI for HW VSync", alongside DxgkDdiGetScanLine
+     * (Include/10.0.26100.0/km/dispmprt.h:3078-3105), and
+     * DXGK_INTERRUPT_DISPLAYONLY_VSYNC = 5 exists for exactly this
+     * (shared/d3dkmddi.h:695). A KMDOD may report hardware VSync.
+     *
+     * It stays NULL because there is nothing to report. This hardware raises
+     * no periodic display interrupt for anyone: the T6020 DCP device-tree
+     * node has no interrupts property at all, only a mailbox, and Asahi's
+     * driver registers no enable_vblank and never calls drm_vblank_init. The
+     * only completion signal is the one-shot dcpep D589 callback -- see
+     * docs/j414s-display-driver.md SS4 and the commentary on
+     * ASI_DCPEP_CB_SWAP_COMPLETE_ID in
+     * drivers/AppleDcp/AppleDcpDcpepCore.h. Advertising ControlInterrupt
+     * without a source would promise dxgkrnl a periodic edge that never
+     * arrives.
+     *
+     * If a periodic report is ever manufactured from those one-shot
+     * completions, DXGK_INTERRUPT_DISPLAYONLY_VSYNC is the right notification
+     * (it carries only a VidPnTargetId, d3dkmddi.h:1036-1039) rather than the
+     * CRTC variant, whose PhysicalAddress presupposes an OS-supplied scanout
+     * address this inherited framebuffer does not have. The phase model such
+     * a report would need, and its failure modes, are implemented and
+     * host-tested in AppleDisplaySwapCore.c.
+     */
     InitialData.DxgkDdiQueryVidPnHWCapability = AppleDisplayQueryVidPnHWCapability;
     InitialData.DxgkDdiPresentDisplayOnly = AppleDisplayPresentDisplayOnly;
     InitialData.DxgkDdiStopDeviceAndReleasePostDisplayOwnership =

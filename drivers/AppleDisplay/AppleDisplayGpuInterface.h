@@ -11,6 +11,13 @@
  * linear surfaces into both scanout DART streams and synchronously publishing
  * one through DCP. Version 2 deliberately exposes neither a display-complete
  * fence nor VSync: SET_SURFACE command acceptance is not scanout completion.
+ * Version 3 adds present completion, swap-id correlation, a
+ * completion-generation retirement rule that removes v2's panel-power-cycle
+ * requirement, and an explicit dead-swap outcome. Its ABI is DEFINED here and
+ * agreed with the render side; the display-side implementation is not wired
+ * into DxgkDdiQueryInterface yet, so querying the v3 GUID currently fails.
+ * Version 3 still exposes no VSync, because this hardware has none for
+ * anybody -- see the v3 commentary below.
  * Nothing in
  * this header invents DCP protocol constants: v2 semantics are pinned to
  * the already host-tested codecs in drivers/AppleDcp (iboot ep 0x23 swap
@@ -52,8 +59,17 @@
     {0x72f0f898, 0xe20d, 0x495d,                                      \
      {0x8a, 0x4f, 0x6a, 0x5c, 0x9f, 0x5b, 0x16, 0x51}}
 
+/* {C1D7A25B-9F34-4E6A-B0D2-3A8E5C7419F6} -- v3 present-completion ABI. */
+/* DEFINE_GUID(GUID_APPLE_DISPLAY_GPU_INTERFACE_V3,
+ *     0xc1d7a25b, 0x9f34, 0x4e6a,
+ *     0xb0, 0xd2, 0x3a, 0x8e, 0x5c, 0x74, 0x19, 0xf6); */
+#define APPLE_DISPLAY_GPU_INTERFACE_V3_GUID_INITIALIZER                 \
+    {0xc1d7a25b, 0x9f34, 0x4e6a,                                      \
+     {0xb0, 0xd2, 0x3a, 0x8e, 0x5c, 0x74, 0x19, 0xf6}}
+
 #define APPLE_DISPLAY_GPU_INTERFACE_VERSION_1 1u /* implemented: inherited fb */
 #define APPLE_DISPLAY_GPU_INTERFACE_VERSION_2 2u /* implemented: new GUID */
+#define APPLE_DISPLAY_GPU_INTERFACE_VERSION_3 3u /* present completion */
 
 /* Pixel formats the scanout path accepts.  Values are LOCAL to this
  * interface (they are not DCP wire values; the display side translates to
@@ -173,6 +189,238 @@ struct apple_display_gpu_interface_v2 {
                              APPLE_DISPLAY_SCANOUT_HANDLE handle);
 };
 
+/* ---- Version 3: present completion ---- */
+
+/*
+ * WHAT V3 ADDS, AND WHY EACH PIECE EXISTS
+ *
+ * v2 can put a render-owned surface on the panel. It cannot say what happened
+ * next, which costs three things:
+ *
+ *   1. Retirement. v2 can only prove a surface is off-screen by
+ *      power-cycling the panel (adapter D3 + RTKit quiesce). That makes
+ *      double buffering impossible -- you cannot flip A/B/A/B if releasing A
+ *      costs a panel power cycle. FIXING THIS IS THE POINT OF V3.
+ *   2. Correlation. A completion that does not name the swap it completes
+ *      cannot retire a specific buffer.
+ *   3. Death. A swap that will never complete is indistinguishable from one
+ *      that has not completed yet. On Windows that stalls the present queue
+ *      and then TDRs.
+ *
+ * V3 DELIBERATELY DOES NOT ADD any periodic signal, vblank, or scanline
+ * position. Not because they are hard, but because THEY DO NOT EXIST on this
+ * hardware. The T6020 DCP node carries no interrupt line at all (Asahi linux
+ * arch/arm64/boot/dts/apple/t602x-die0.dtsi, `dcp@389c00000`: `mboxes` only),
+ * Asahi's DRM driver registers no enable_vblank and never calls
+ * drm_vblank_init (drivers/gpu/drm/apple/apple_drv.c:213-223), and the one
+ * signal that exists -- dcpep callback D589 swap_complete_ap_gated
+ * (drivers/gpu/drm/apple/iomfb_v13_3.c:96) -- is one-shot per submitted swap.
+ * No swap in flight means no callback, ever; Asahi fake a vblank on a 5 ms
+ * workqueue precisely because of that (dcp.c:213-220). A periodic report can
+ * only be manufactured, and that is the display side's problem, not something
+ * to launder through this interface. See docs/j414s-display-driver.md SS4.
+ *
+ * COMPLETION IS AN ORDERING SIGNAL, NOT A TIMING SIGNAL. The timestamp below
+ * is advisory and carries roughly 0.5-2.5 ms of slack against an 8.33 ms
+ * frame -- Asahi measured the floor at "around 2.3 ms" and compensate with a
+ * heuristic (drivers/gpu/drm/apple/dcp.c:91-129). Do not schedule on it.
+ */
+
+/* Where present completion comes from, if anywhere. Reported rather than
+ * assumed: the display driver reaches the panel by two routes and only one of
+ * them can complete. */
+enum apple_display_completion_source {
+    /* No completion at all. The iboot (endpoint 0x23) fallback path, or DCP
+     * takeover disabled. Behaves exactly like v2. */
+    APPLE_DISPLAY_COMPLETION_NONE = 0,
+    /* dcpep endpoint 0x37 callback D589 swap_complete_ap_gated. */
+    APPLE_DISPLAY_COMPLETION_DCPEP_D589 = 1,
+};
+
+/* How the display side proves a surface is no longer being scanned out. */
+enum apple_display_retirement_model {
+    /* v2 behaviour: UnmapScanout stays busy until an adapter power-off plus
+     * RTKit quiesce barrier. Correct, and unusable for double buffering. */
+    APPLE_DISPLAY_RETIREMENT_QUIESCE_BARRIER = 0,
+    /*
+     * A surface is retired once at least one swap has COMPLETED after the
+     * surface stopped being the scanout source.
+     *
+     * This is Asahi's rule. They keep a displaced framebuffer alive "until
+     * after we get a swap complete for the swap unbinding it", because losing
+     * that race means "the display gets IOVA faults and the DCP crashes"
+     * (drivers/gpu/drm/apple/iomfb_template.c:1335-1354), and release it once
+     * the tagged swap id stops matching the last completed one
+     * (iomfb_template.c:741-751, :1148-1158).
+     *
+     * The display side implements it against a monotonic completion
+     * generation counter rather than swap ids. Asahi compare ids for
+     * inequality, which silently fails if an id recurs; ids come from DCP via
+     * A407 and nothing in m1n1 or Asahi promises they are monotonic or
+     * unique. A generation counter means the same thing and cannot alias.
+     *
+     * An ABANDONED swap retires NOTHING: nothing reached the panel, so
+     * nothing was displaced.
+     */
+    APPLE_DISPLAY_RETIREMENT_COMPLETION_GENERATION = 1,
+};
+
+enum apple_display_completion_status {
+    APPLE_DISPLAY_PRESENT_COMPLETED = 0,
+    /* This swap will never complete. Retire it and move on; do not wait. */
+    APPLE_DISPLAY_PRESENT_ABANDONED = 1,
+};
+
+/* Why a swap died. Distinct values because recovery differs: ABORTED and
+ * REJECTED are firmware verdicts on that swap, DISPLAY_LOST clears at the
+ * next modeset, DEADLINE means the display driver gave up while the firmware
+ * may still be alive. */
+enum apple_display_abandon_reason {
+    /* dcpep callback D592 abort_swap_ap_gated named this swap outright
+     * (m1n1 proxyclient/m1n1/fw/dcp/ipc.py:863; Asahi
+     * drivers/gpu/drm/apple/iomfb_template.c:1057-1061). Unlike D589 this
+     * callback's layout has no m1n1/Asahi conflict. */
+    APPLE_DISPLAY_ABANDON_ABORTED = 0,
+    /* A408 swap_submit_dcp returned non-zero: "we'll never get a swap
+     * complete event" (Asahi iomfb_template.c:1133-1143). */
+    APPLE_DISPLAY_ABANDON_REJECTED = 1,
+    /* The display went away. "after unplug swap will not complete until the
+     * next set_digital_out_mode" (Asahi iomfb_template.c:1034-1039). */
+    APPLE_DISPLAY_ABANDON_DISPLAY_LOST = 2,
+    /* Bounded wait elapsed with no verdict from firmware. */
+    APPLE_DISPLAY_ABANDON_DEADLINE = 3,
+};
+
+struct apple_display_scanout_caps_v3 {
+    uint32_t version;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;
+    uint32_t dart_page_size;
+    uint32_t supports_surface_switch;
+    uint32_t completion_source;  /* enum apple_display_completion_source */
+    uint32_t retirement_model;   /* enum apple_display_retirement_model */
+    /* Still zero, and still honest: there is no VSync on this hardware for
+     * anybody. Kept in the layout so nobody has to ask again. */
+    uint32_t supports_vsync;
+    /*
+     * Highest IRQL at which the completion callback may run, as a KIRQL
+     * value. The display side reports what it will actually do; the CONTRACT
+     * is stricter -- see register_present_completion. This reads
+     * PASSIVE_LEVEL while the completion path is polled and becomes
+     * DISPATCH_LEVEL once the DCP mailbox interrupt is connected, WITHOUT an
+     * interface version change, which is why callers must be written for
+     * DISPATCH_LEVEL from the start.
+     */
+    uint32_t completion_max_irql;
+    uint32_t max_outstanding_presents; /* at least 1 */
+    /* Nominal frame period of the current mode in nanoseconds (8 333 333 at
+     * the J414s native 120 Hz). Informational: the mode's period, NOT a
+     * promise that completions arrive at that rate. */
+    uint64_t frame_period_ns;
+    uint64_t dva_window_base;
+    uint64_t dva_window_size;
+};
+
+/* A present completion. Delivered once per swap that reached a terminal
+ * outcome -- never twice, never for a swap the caller did not submit. */
+struct apple_display_present_completion {
+    uint32_t swap_id;  /* the value present_scanout returned */
+    uint32_t status;   /* enum apple_display_completion_status */
+    uint32_t reason;   /* enum apple_display_abandon_reason, if ABANDONED */
+    uint32_t reserved;
+    /*
+     * ADVISORY estimate of when the pixels reached the panel, on the
+     * KeQueryPerformanceCounter timebase. Carries Asahi's slack compensation
+     * (dcp.c:106-129) and still ~0.5-2.5 ms of residual uncertainty. For
+     * diagnostics and a display-side phase model. Not a fence timestamp; must
+     * not drive scheduling. Zero if unavailable.
+     */
+    uint64_t flip_timestamp_qpc;
+    /*
+     * Monotonic count of completions observed by the display side. A surface
+     * displaced at generation G is retired once this exceeds G. Provided so
+     * the render side can reason about retirement without polling, and so
+     * ordering is explicit rather than implied by callback arrival order.
+     */
+    uint64_t completion_generation;
+};
+
+/*
+ * v3 contract additions on top of v2's rules 1, 2, 5, 6 and 7, which all
+ * still apply unchanged:
+ *
+ * A. RETIREMENT. When caps.retirement_model is COMPLETION_GENERATION,
+ *    UnmapScanout succeeds as soon as the surface is retired -- no panel
+ *    power cycle, no adapter D3. That is what makes A/B double buffering
+ *    possible. The render driver must still retain every backing page until
+ *    UnmapScanout returns success. When the model is QUIESCE_BARRIER the v2
+ *    rule applies verbatim; check the cap, do not assume.
+ *
+ * B. CORRELATION. present_scanout hands back the swap_id the completion will
+ *    carry, before the completion can arrive. A present that fails
+ *    synchronously produces no completion and no swap_id.
+ *
+ * C. CALLBACK IRQL AND REENTRANCY -- read before writing the handler:
+ *      - Write the callback for DISPATCH_LEVEL. Non-paged code, non-paged
+ *        data, no blocking, no waits.
+ *      - It MUST NOT call any method of this interface, including
+ *        UnmapScanout. It may signal a DPC or a dispatcher object.
+ *      - It MAY be invoked reentrantly on the caller's own thread from inside
+ *        present_scanout: while the path is polled, a completion for swap N-1
+ *        is drained on the thread submitting swap N. Do not take a lock in
+ *        the callback that the presenting thread already holds.
+ *      - Completions are delivered in generation order.
+ *      - Registration replaces any previous callback. Unregister by passing
+ *        NULL; unregistration is synchronous and, on return, no callback is
+ *        running or will run.
+ *
+ * D. DEATH. Every present reaches exactly one terminal outcome. A swap that
+ *    firmware neither completes nor aborts is abandoned with reason DEADLINE
+ *    rather than left outstanding, so the render side always learns and the
+ *    present queue never stalls into a TDR.
+ *
+ * E. NO COMPLETION SOURCE. When caps.completion_source is NONE, registration
+ *    succeeds but nothing is ever delivered, present_scanout still returns a
+ *    swap_id for symmetry, and retirement follows QUIESCE_BARRIER. Read the
+ *    caps and choose single buffering.
+ */
+
+typedef void (*APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK)(
+    void *CallbackContext,
+    const struct apple_display_present_completion *Completion);
+
+struct apple_display_gpu_interface_v3 {
+    void *context;
+    int32_t (*query_scanout_caps)(
+        void *context, struct apple_display_scanout_caps_v3 *out_caps);
+    int32_t (*map_scanout)(void *context,
+                           const uint64_t *physical_page_addresses,
+                           uint32_t page_count, uint32_t width,
+                           uint32_t height, uint32_t stride, uint32_t format,
+                           APPLE_DISPLAY_SCANOUT_HANDLE *out_handle,
+                           uint64_t *out_dva);
+    /* As v2's present_scanout, plus the swap id the completion will carry. A
+     * NULL handle restores the inherited framebuffer and is itself a present:
+     * it produces a swap_id and a completion. */
+    int32_t (*present_scanout)(void *context,
+                               APPLE_DISPLAY_SCANOUT_HANDLE handle,
+                               uint32_t *out_swap_id);
+    int32_t (*unmap_scanout)(void *context,
+                             APPLE_DISPLAY_SCANOUT_HANDLE handle);
+    int32_t (*register_present_completion)(
+        void *context, APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK callback,
+        void *callback_context);
+    /* Poll form of the same fact, for a caller that would rather not hold a
+     * callback. Sets *out_retired non-zero when the surface is provably off
+     * the panel. An unknown handle is reported not retired: "unknown" must
+     * never read as "safe to unmap". */
+    int32_t (*query_surface_retired)(void *context,
+                                     APPLE_DISPLAY_SCANOUT_HANDLE handle,
+                                     uint32_t *out_retired);
+};
+
 #ifdef _KERNEL_MODE
 /* Actual v1 kernel interface returned by DxgkDdiQueryInterface.  INTERFACE
  * must be first for IRP_MN_QUERY_INTERFACE compatibility.  V2 methods are
@@ -207,6 +455,27 @@ typedef struct _APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V2 {
     PAPPLE_DISPLAY_UNMAP_SCANOUT UnmapScanout;
 } APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V2,
   *PAPPLE_DISPLAY_GPU_KERNEL_INTERFACE_V2;
+
+typedef NTSTATUS (*PAPPLE_DISPLAY_QUERY_SCANOUT_CAPS_V3)(
+    PVOID Context, struct apple_display_scanout_caps_v3 *OutCaps);
+typedef NTSTATUS (*PAPPLE_DISPLAY_PRESENT_SCANOUT_V3)(
+    PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle, uint32_t *OutSwapId);
+typedef NTSTATUS (*PAPPLE_DISPLAY_REGISTER_PRESENT_COMPLETION)(
+    PVOID Context, APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK Callback,
+    PVOID CallbackContext);
+typedef NTSTATUS (*PAPPLE_DISPLAY_QUERY_SURFACE_RETIRED)(
+    PVOID Context, APPLE_DISPLAY_SCANOUT_HANDLE Handle, uint32_t *OutRetired);
+
+typedef struct _APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3 {
+    INTERFACE InterfaceHeader;
+    PAPPLE_DISPLAY_QUERY_SCANOUT_CAPS_V3 QueryScanoutCaps;
+    PAPPLE_DISPLAY_MAP_SCANOUT MapScanout;
+    PAPPLE_DISPLAY_PRESENT_SCANOUT_V3 PresentScanout;
+    PAPPLE_DISPLAY_UNMAP_SCANOUT UnmapScanout;
+    PAPPLE_DISPLAY_REGISTER_PRESENT_COMPLETION RegisterPresentCompletion;
+    PAPPLE_DISPLAY_QUERY_SURFACE_RETIRED QuerySurfaceRetired;
+} APPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3,
+  *PAPPLE_DISPLAY_GPU_KERNEL_INTERFACE_V3;
 #endif
 
 #endif

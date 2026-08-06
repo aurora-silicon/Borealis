@@ -5,6 +5,7 @@
 #include <ntddk.h>
 
 #include "AppleDisplayDartPlatform.h"
+#include "AppleDisplaySwapCore.h"
 #include "../AppleDcp/AppleDcpDcpepRuntimeCore.h"
 #include "../AppleDcp/AppleDcpAfkTransportCore.h"
 #include "../AppleDcp/AppleDcpIbootRuntimeCore.h"
@@ -43,6 +44,23 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     struct asi_dcp_iboot_runtime Iboot;
     struct asi_dcp_dcpep_runtime Dcpep;
     struct ntasi_rtkit_shared_buffer DcpepShared;
+    /*
+     * Swap lifetime and retirement state, fed by the dcpep callbacks D589
+     * (complete) and D592 (abort). While the mailbox is polled these are
+     * updated from inside a dcpep call on the submitting thread; once the
+     * mailbox interrupt is connected they move to the DPC. See
+     * docs/j414s-display-driver.md SS4 and SS7.
+     */
+    struct asi_disp_swap_tracker Swap;
+    /*
+     * The observed D589 input length and which candidate layout it matched.
+     * This is the single most valuable datum a hardware run can produce: it
+     * resolves the m1n1/Asahi payload conflict outright
+     * (docs/j414s-display-driver.md SS9.2). Zero means no D589 has ever been
+     * seen, which is itself the answer to "is the completion path live?".
+     */
+    uint32_t SwapCompleteInputSize;
+    uint32_t SwapCompleteLayout;
     uint32_t SwapId;
     uint32_t TimingCount;
     uint32_t ColorCount;
@@ -93,6 +111,25 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurface(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
     _In_ uint32_t Width, _In_ uint32_t Height);
+
+/*
+ * DIRQL-safe mailbox primitives for the ISR. These deliberately bypass the
+ * ASC transport: that layer polls, takes callbacks, and assumes it can spin,
+ * none of which is legal at DIRQL. They touch only two MMIO registers and no
+ * driver state beyond the mapping pointer.
+ *
+ * Peek reports whether the I2A FIFO has a message. Receive takes exactly one
+ * and is only valid immediately after Peek returned TRUE; reading an empty
+ * FIFO returns undefined data on this mailbox.
+ *
+ * These are the ONLY functions in this driver callable above DISPATCH_LEVEL.
+ */
+BOOLEAN AppleDisplayRtkitPlatformIsrPeek(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
+
+VOID AppleDisplayRtkitPlatformIsrReceive(
+    _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _Out_ uint64_t *Payload, _Out_ uint32_t *Endpoint);
 
 /* Lock-free crash flag query for the serialized adapter policy layer. */
 BOOLEAN AppleDisplayRtkitPlatformHasCrashed(

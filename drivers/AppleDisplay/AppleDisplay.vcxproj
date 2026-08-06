@@ -63,6 +63,8 @@
     <ClCompile Include="AppleDisplayPresentCore.c" />
     <ClCompile Include="AppleDisplayScanoutMapCore.c" />
     <ClCompile Include="AppleDisplayScanoutStateCore.c" />
+    <ClCompile Include="AppleDisplaySwapCore.c" />
+    <ClCompile Include="AppleDisplayIsrCore.c" />
     <ClCompile Include="..\AppleDart\AppleDartCore.c" />
     <ClCompile Include="..\AppleDart\AppleDartHandoffCore.c" />
     <ClCompile Include="..\AppleDart\AppleDartInheritedLookupCore.c" />
@@ -92,6 +94,8 @@
     <ClInclude Include="AppleDisplayPresentCore.h" />
     <ClInclude Include="AppleDisplayScanoutMapCore.h" />
     <ClInclude Include="AppleDisplayScanoutStateCore.h" />
+    <ClInclude Include="AppleDisplaySwapCore.h" />
+    <ClInclude Include="AppleDisplayIsrCore.h" />
     <ClInclude Include="AppleDisplayGpuInterface.h" />
     <ClInclude Include="..\AppleDart\AppleDartCore.h" />
     <ClInclude Include="..\AppleDart\AppleDartHandoffCore.h" />

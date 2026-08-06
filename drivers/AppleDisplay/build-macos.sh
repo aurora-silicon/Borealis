@@ -46,6 +46,14 @@ flags=(
     /clang:-Wno-unused-but-set-variable /clang:-Wno-switch
     /clang:-Wno-extra-tokens /clang:-Wno-static-in-inline
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
+    # HVCI / NX pool. Note what this define does and does not do: it only
+    # affects the LEGACY ExAllocatePoolWithTag family, and even there it is
+    # inert unless DriverEntry calls ExInitializeDriverRuntime(DrvRtPoolNxOptIn).
+    # This driver allocates exclusively through ExAllocatePool2 with explicit
+    # POOL_FLAG_NON_PAGED, which is non-executable by definition, so the define
+    # changes nothing today. It is kept as defence in depth, and the guard
+    # below -- not this flag -- is what actually holds the property.
+    /DPOOL_NX_OPTIN=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
 )
 sources=(
@@ -75,8 +83,17 @@ sources=(
     "$driver/AppleDisplayPresentCore.c"
     "$driver/AppleDisplayScanoutMapCore.c"
     "$driver/AppleDisplayScanoutStateCore.c"
+    "$driver/AppleDisplaySwapCore.c"
+    "$driver/AppleDisplayIsrCore.c"
     "$driver/AppleDisplay.c"
 )
+# ARM64 kernel-safety guard. One implementation, shared with the test suite
+# (tests/check-kernel-safety.py), so the build and CI cannot disagree about
+# what is banned. It strips comments and string literals first, so the prose in
+# these files may name the forbidden APIs freely, and it self-tests as part of
+# tests/test_kernel_safety.py -- a guard nobody has seen fail is not a guard.
+python3 "$project_dir/tests/check-kernel-safety.py" || exit 3
+
 objects=()
 for source in $sources; do
     object=$out/${source:t:r}.obj

@@ -29,6 +29,7 @@
 #include "AppleDisplayPresentCore.h"
 #include "AppleDisplayScanoutMapCore.h"
 #include "AppleDisplayScanoutStateCore.h"
+#include "AppleDisplayIsrCore.h"
 #include "AppleDisplayGpuInterface.h"
 #include "AppleDisplayDiagnostics.h"
 #include "AppleDisplayStartTelemetry.h"
@@ -98,6 +99,21 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     FAST_MUTEX DcpRuntimeLock;
     LIST_ENTRY ScanoutList;
     struct asi_disp_scanout_state ScanoutState;
+
+    /* Inbound DCP mailbox traffic captured at DIRQL and drained by the DPC.
+     * Single-producer (ISR) / single-consumer (DPC); no lock, by construction.
+     * Only ever populated on a firmware build that publishes the interrupts,
+     * which is not the default -- see docs/j414s-display-driver.md SS7. */
+    struct asi_disp_isr_ring IsrRing;
+    /* Every ISR entry, including those that turn out not to be ours. Non-zero
+     * is the single fact that answers "are these AIC lines deliverable to a
+     * display-only miniport at all", which no amount of offline work can. */
+    volatile ULONG IsrEntries;
+    /* Entries where the I2A FIFO was empty: one of the four non-inbound lines
+     * (932/933/934) fired, or the polling path had already drained it. */
+    volatile ULONG IsrEntriesNotOurs;
+    volatile ULONG IsrMessagesObserved;
+    volatile ULONG IsrLastEndpoint;
 
     /* True only after an opt-in, fully successful RTKit/iboot takeover. */
     BOOLEAN DcpTakeoverActive;

@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define APPLE_DISPLAY_DEBUG_SIGNATURE 0x5053444Au /* "JDSP" */
-#define APPLE_DISPLAY_DEBUG_VERSION   2u
+#define APPLE_DISPLAY_DEBUG_VERSION   4u
 #define APPLE_DISPLAY_ESCAPE_SIGNATURE 0x5345444Au /* "JDES" */
 #define APPLE_DISPLAY_ESCAPE_VERSION   1u
 #define APPLE_DISPLAY_ESCAPE_QUERY_SNAPSHOT 1u
@@ -39,6 +39,48 @@ struct apple_display_debug_snapshot {
     uint64_t scanout_dart_root_physical;
     uint32_t retained_fallback_active;
     uint32_t start_source;
+    /*
+     * v3: present-completion evidence.
+     *
+     * swap_complete_input_size is the highest-value field here. It is the
+     * observed in_len of a D589 swap_complete_ap_gated callback, and it
+     * resolves the unresolved m1n1/Asahi payload conflict outright
+     * (docs/j414s-display-driver.md SS9.2): 0x6F0 means m1n1's V13_5 layout,
+     * 0x6D7 means Asahi's >= 13.2 layout, anything else means neither source
+     * describes this firmware. Zero means no D589 has ever arrived, which is
+     * itself the answer to "is the completion path live?".
+     */
+    uint32_t swap_complete_input_size;
+    uint32_t swap_complete_layout;
+    uint32_t swaps_submitted;
+    uint32_t swaps_completed;
+    uint32_t swaps_abandoned;
+    /*
+     * dcpep_callbacks_seen == 0 after a successful takeover means DCP never
+     * called back at all and the completion path is untested regardless of
+     * what else succeeded. dcpep_callbacks_declined climbing names callbacks
+     * this driver does not model; dcpep_last_declined_tag holds the first
+     * one's four ASCII bytes, little-endian packed (e.g. "D411").
+     */
+    uint32_t dcpep_callbacks_seen;
+    uint32_t dcpep_callbacks_declined;
+    uint32_t dcpep_last_declined_tag;
+    /* Phase-model health. resyncs climbing in steady state means the phase
+     * estimate is being rebuilt rather than tracked. */
+    uint32_t swap_phase_resyncs;
+    /*
+     * Interrupt-delivery evidence. Only ever non-zero on a firmware build with
+     * NTASI_ENABLE_DISPLAY_INTERRUPTS=1; see docs/j414s-display-driver.md SS8.3.
+     *
+     * isr_entries != 0 is the one fact no offline work can establish: that
+     * these AIC lines reach a display-only miniport at all. isr_messages
+     * additionally says inbound DCP data arrived by interrupt rather than by
+     * polling. isr_dropped != 0 means the DPC fell behind the ISR.
+     */
+    uint32_t isr_entries;
+    uint32_t isr_entries_not_ours;
+    uint32_t isr_messages;
+    uint32_t isr_dropped;
 };
 
 /* D3DKMT_ESCAPE_DRIVERPRIVATE request/response. The caller initializes the
@@ -52,9 +94,9 @@ struct apple_display_escape_v1 {
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_display_debug_snapshot) == 120u,
+_Static_assert(sizeof(struct apple_display_debug_snapshot) == 176u,
                "JDSP ABI size changed without a version bump");
-_Static_assert(sizeof(struct apple_display_escape_v1) == 136u,
+_Static_assert(sizeof(struct apple_display_escape_v1) == 192u,
                "JDES ABI size changed without a version bump");
 #endif
 
