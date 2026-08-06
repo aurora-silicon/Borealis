@@ -392,11 +392,116 @@ Traps someone else has already paid for. Each is recorded with what it cost
 | 2 | **Paging-pool segment choice turns every TDR into 0x7E.** | **This one was a live bug in our code.** `PagingBufferSegmentId` was `AGXW_SEGMENT_APERTURE`. Re-derived from our own design rather than copying their value: we report `DXGK_PAGETABLEUPDATE_CPU_VIRTUAL`, so the paging buffer is CPU-written scratch the GPU never executes — putting it in the aperture would make every paging operation, *including those issued during reset*, depend on a live aperture mapping. Now `0` (system memory). Reasoning recorded at the assignment. |
 | 3 | **`DXGK_HANDLE_TYPE` has no `DEVICE`; passing one bugchecks 0xFC.** | **Already safe, now documented.** Confirmed against the header: the enum has exactly `ALLOCATION = 1` and `RESOURCE = 2` (`d3dkmddi.h:1357-1361`). Our only use — the §3.5 fallback in `CONTRACT.md` — passes `DXGK_HANDLE_ALLOCATION`. A warning is now attached there, because the API's shape invites assuming a device variant exists. |
 
-**Honest limitation:** the UTM tree is not on this host, so I have acted on the
-three traps that were relayed and have **not** independently mined their ~50-commit
-history. That history is the cheapest knowledge available to this project and it
-is worth a dedicated pass — please route the remainder to me, or give me the
-tree. I would rather say I have not read it than imply I have.
+### 6.5.2b Two settings in their shipped INF that we should NOT copy blindly
+
+Read directly from `viogpu/viogpu3d/viogpu3d.inx:106-107`:
+
+```ini
+HKLM,"...\GraphicsDrivers\Scheduler",EnablePreemption,%REG_DWORD%,0
+HKLM,"...\GraphicsDrivers",TdrDebugMode,%REG_DWORD%,1
+```
+
+- **`TdrDebugMode = 1`** is `TDR_DEBUG_MODE_IGNORE_TIMEOUT` — it *disables TDR
+  recovery machine-wide*. That is a bring-up setting that has been left in a
+  shipping INF. It is genuinely useful to us during Stage 3, because a hang
+  becomes a debuggable stopped GPU rather than a reset — but it is a **global
+  HKLM** setting affecting every adapter including the one driving the display,
+  and it must not survive into anything installed unattended. If we adopt it, it
+  goes behind the same explicit opt-in as the other guarded bring-up switches,
+  not into the default INF.
+- **`EnablePreemption = 0`** is consistent with our reporting
+  `GraphicsPreemptionGranularity = NONE`, and hints that dxgkrnl may want the
+  scheduler told as well as the caps. Worth trying if preemption-related
+  scheduling misbehaviour appears; not needed pre-emptively.
+
+The general lesson, which is the reusable one: **a shipped INF is a record of
+what someone needed to make it work, including things they needed only
+temporarily.** Copy the shape, not the switches.
+
+### 6.5.2c Mined from the full history — what changed in this driver
+
+The tree is now local and the ~213 commits touching `viogpu/` have been read.
+Full extraction lives in the task record; below is only what **changed code
+here**, plus the rules that are now design constraints. Each cites their commit.
+
+**Live bugs this found in code I had already committed:**
+
+| Their commit | What it cost them | What it was here |
+| --- | --- | --- |
+| `093c3426` | `DxgkDdiPreemptCommand` is documented to **bugcheck 0x119 (Arg1 = 0x2) on any error return**. | `AgxwPreemptCommand` returned `STATUS_NOT_IMPLEMENTED` like every other unimplemented DDI. That one would have taken the machine down the first time the scheduler preempted. **The honest-refusal pattern is exactly wrong for this DDI**, which is precisely why it was easy to get wrong. Now returns SUCCESS unconditionally and guards its argument. |
+| `9165e960`, `b56826bc` | dxgkrnl need not hand back the `DXGKRNL_INTERFACE` version you compiled against; a `sizeof()` copy reads past the end of a system buffer. | `AgxwStartDevice` did `adapter->DxgkInterface = *DxgkInterface;` — a full struct copy. Now copies `min(Size, sizeof)` bytes, zero-fills, records `DxgkInterfaceSize`, and rejects a struct too short to be usable. |
+| `9e401e94` | An escape without `ProbeForWrite`. **SEH is not enough: a kernel address passed by a caller is mapped, so no exception fires and the driver writes kernel memory on the caller's behalf.** | `AgxwEscape` validated in place with no probe. Now probes, copies the header to a local before validating (closing the TOCTOU), and writes `status` back through an SEH-guarded helper. |
+
+**Rules now binding on code not yet written:**
+
+- **`STATUS_NOT_SUPPORTED` from `DxgkDdiBuildPagingBuffer` is unrecoverable**
+  (`62d7d3b0`) — the eviction/residency state machine has no path out and
+  forward progress stops. Ours currently returns `STATUS_NOT_IMPLEMENTED`,
+  which is correct only while `StartDevice` fails and no paging can occur. The
+  moment the adapter starts, the unimplemented operations must return SUCCESS
+  (accepting content loss) rather than an error. Recorded so it lands with the
+  implementation and not after it.
+- **Failing `MapApertureSegment` escalates to a bugcheck** (`59c11644`), and
+  **`EvictionSegmentSet == 0` means "evict via BuildPagingBuffer TRANSFER"** —
+  without a TRANSFER implementation there is no eviction path at all and
+  allocations pin until process exit (`83922a6d`).
+- **Preemption must be acknowledged even when granularity is NONE**
+  (`61143574`): raise `DXGK_INTERRUPT_DMA_PREEMPTED` with the preemption fence
+  id, or the scheduler waits forever and calls it a hang.
+- **Fire completion interrupts from the DPC, not a worker thread**
+  (`4844ff8c`, `b21977a0`) — notifications queued from a worker are dropped by
+  dxgkrnl's interrupt buffer under load, and `DxgkCbNotifyDpc` must be called
+  at the end of *every* `DpcRoutine`, not only when a hardware reason was
+  drained. Both produced "TDR an idle engine, submitted == completed".
+- **Every submission path must reach the fence-completion arm, including the
+  no-op case** (`789ebcfd`). A batch that issues no hardware work still has to
+  complete its fence.
+- **Never recycle an id an asynchronous consumer may still hold**
+  (`0ad47dd4`).
+- **A DBG-only construct is not a check.** Their single most repeated root
+  cause across ~8 bugchecks was `ASSERT` / `PAGED_CODE()` / `NT_ASSERT`
+  standing in for a real runtime check. `NT_ASSERT` in
+  `km/AppleAgxWddmEscape.c` is paired with a real validator, not substituting
+  for one.
+
+**HVCI, which their tree does not address:** exactly one HVCI commit in 213
+(`ff6fb158`, a single `NonPagedPool` → `NonPagedPoolNx`), they do **not** define
+`POOL_NX_OPTIN` (9 other drivers in the same repo do), and their one
+`MmMapIoSpace` call site uses the legacy form that **maps executable on ARM64**.
+Concrete consequences adopted here: define `POOL_NX_OPTIN` in the build, and use
+`MmMapIoSpaceEx(pa, len, PAGE_READWRITE | PAGE_NOCACHE)` for all eight apertures
+from the start rather than retrofitting.
+
+### 6.5.2d Inherited response-ordering assumption — flagged, not yet resolved
+
+Task #12 found their dcpep runtime *could not have worked*: it treated any
+inbound message that was not its own ACK as a protocol error, but DCP
+interleaves callbacks with outstanding calls. They asked whether the AGX
+submission path makes the same assumption. **It makes a narrower version of it,
+and it is worth checking on hardware.**
+
+MEASURED, `drivers/AppleAgxGpu/src/driver/completion.c:1047-1051`: the mailbox
+drain treats an application message as fatal unless it is *both* from
+`NTASI_AGX_EP_FIRMWARE` *and* an RX doorbell:
+
+```c
+if (rc != NTASI_RTKIT_RUNTIME_APP_MESSAGE ||
+    applicationMessage.endpoint != NTASI_AGX_EP_FIRMWARE ||
+    !ntasi_agx_msg_is_rx_doorbell(applicationMessage.payload))
+    goto poison;
+```
+
+This is less dangerous than the DCP case — standard RTKit management traffic is
+handled earlier and `continue`d, and on the Asahi model the RX doorbell is the
+only expected inbound on that endpoint after boot. But it is still
+*allowlist-by-assumption*: any unsolicited firmware message we have not
+anticipated poisons the drain rather than being ignored.
+
+**Design rule for this driver's completion path:** dispatch inbound messages by
+endpoint and type, and treat an *unrecognised* message as ignorable-and-logged
+rather than fatal. Reserve fatal for messages that are recognised and
+impossible. That distinction is what task #12's fix amounts to, and it is
+cheaper to build in than to retrofit.
 
 ### 6.5.3 Signing and packaging
 

@@ -87,7 +87,40 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
     }
 
     adapter->DxgkStartInfo = *DxgkStartInfo;
-    adapter->DxgkInterface = *DxgkInterface;
+
+    /*
+     * COPY ONLY `Size` BYTES OF DXGKRNL_INTERFACE -- never sizeof().
+     *
+     * dxgkrnl does not necessarily hand back the same version of
+     * DXGKRNL_INTERFACE the driver compiled against. A `*DxgkInterface`
+     * struct-copy reads sizeof(DXGKRNL_INTERFACE) bytes out of a buffer that
+     * may be SMALLER, i.e. past the end of a system allocation. The
+     * virtio-gpu miniport shipped exactly that and crashed on it
+     * (reference-utm-neptune-kmd 9165e960, then b56826bc for the
+     * larger-than-expected case).
+     *
+     * Degrading to the smaller of the two is safe in both directions because
+     * DXGKRNL_INTERFACE only ever appends: a shorter one means the tail
+     * callbacks are absent, which we must then not call, and a longer one
+     * means there are callbacks we do not know about, which we will not call
+     * anyway. Everything we do use must be null-checked before use rather
+     * than assumed present.
+     */
+    RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
+    {
+        ULONG copy = DxgkInterface->Size;
+
+        if (copy > sizeof(adapter->DxgkInterface)) {
+            copy = sizeof(adapter->DxgkInterface);
+        }
+        if (copy < RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DeviceHandle)) {
+            /* Too small to contain even the adapter handle: we cannot call
+             * anything back, so there is no safe way to continue. */
+            return STATUS_REVISION_MISMATCH;
+        }
+        RtlCopyMemory(&adapter->DxgkInterface, DxgkInterface, copy);
+        adapter->DxgkInterfaceSize = copy;
+    }
 
     /*
      * RENDER-ONLY. Zero sources, zero children.
@@ -352,10 +385,43 @@ AGXW_UNIMPLEMENTED_DDI(AgxwCloseAllocation, const DXGKARG_CLOSEALLOCATION)
 /* Stage 3 -- execution. */
 AGXW_UNIMPLEMENTED_DDI(AgxwSubmitCommand, const DXGKARG_SUBMITCOMMAND)
 AGXW_UNIMPLEMENTED_DDI(AgxwSubmitCommandVirtual, const DXGKARG_SUBMITCOMMANDVIRTUAL)
-AGXW_UNIMPLEMENTED_DDI(AgxwPreemptCommand, const DXGKARG_PREEMPTCOMMAND)
 AGXW_UNIMPLEMENTED_DDI(AgxwRender, DXGKARG_RENDER)
 AGXW_UNIMPLEMENTED_DDI(AgxwPresent, DXGKARG_PRESENT)
 AGXW_UNIMPLEMENTED_DDI(AgxwPatch, const DXGKARG_PATCH)
+
+/*
+ * DxgkDdiPreemptCommand MUST NOT RETURN AN ERROR, EVER.
+ *
+ * It is documented to bugcheck the system on ANY error return --
+ * BugCheck 0x119 (VIDEO_SCHEDULER_INTERNAL_ERROR) with Arg1 = 0x2. So the
+ * honest-refusal pattern used by every other unimplemented DDI in this file is
+ * exactly wrong here: `return STATUS_NOT_IMPLEMENTED` would take the machine
+ * down the first time the scheduler tried to preempt. The virtio-gpu miniport
+ * hit this (reference-utm-neptune-kmd 093c3426).
+ *
+ * It also must not fault, so the argument is guarded rather than dereferenced.
+ *
+ * Returning SUCCESS without preempting is safe ONLY because we also report
+ * DXGK_INTERRUPT_DMA_PREEMPTED -- see the note in DriverEntry. A driver that
+ * silently accepts a preemption request and never acknowledges it leaves the
+ * scheduler waiting forever, which it eventually calls a hardware hang.
+ */
+_Use_decl_annotations_
+static NTSTATUS AgxwPreemptCommand(const HANDLE hAdapter,
+                                   const DXGKARG_PREEMPTCOMMAND *pPreemptCommand)
+{
+    AGXW_UNUSED(hAdapter);
+    AGXW_UNUSED(pPreemptCommand);
+
+    /*
+     * SEAM (Stage 3): record pPreemptCommand->PreemptionFenceId and raise
+     * DXGK_INTERRUPT_DMA_PREEMPTED from the DPC once the engine is idle,
+     * carrying that fence id and the last completed fence id. WDDM requires the
+     * acknowledgement even when GraphicsPreemptionGranularity is NONE and the
+     * engine cannot actually preempt anything (093c3426, 61143574).
+     */
+    return STATUS_SUCCESS;
+}
 
 _Use_decl_annotations_
 static NTSTATUS AgxwCreateDevice(const HANDLE hAdapter,

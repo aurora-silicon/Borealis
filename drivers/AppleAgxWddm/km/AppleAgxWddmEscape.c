@@ -16,9 +16,27 @@
 
 #include "AppleAgxWddm.h"
 
+/*
+ * Write the errno-style result back into the caller's buffer. Every write
+ * through a probed user pointer still needs SEH: the probe proved the address
+ * was a user address at that instant, not that the mapping survives -- another
+ * thread can unmap it concurrently. A fault here must not take the machine
+ * down, and the caller learns nothing, which is correct for a buffer it broke
+ * itself.
+ */
+static void AgxwEscapeSetStatus(struct agxw_escape_header *header, int32_t status)
+{
+    __try {
+        header->status = status;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        /* Deliberately swallowed; see above. */
+    }
+}
+
 NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
 {
     struct agxw_escape_header *header;
+    struct agxw_escape_header local;
     uint32_t required = 0;
     void *payload;
 
@@ -36,12 +54,42 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
     header = (struct agxw_escape_header *)Escape->pPrivateDriverData;
 
     /*
+     * PROBE FIRST. THIS IS A USER/KERNEL SECURITY BOUNDARY.
+     *
+     * D3DKMTEscape is reachable from any process with a handle to this adapter,
+     * and pPrivateDriverData is that process's pointer. Two things follow, and
+     * the second is the one that gets missed:
+     *
+     *   1. The buffer may be unmapped or read-only -> SEH.
+     *   2. SEH IS NOT ENOUGH. A caller can pass a KERNEL address, which is
+     *      mapped, so no exception is raised and the writes below would modify
+     *      kernel memory on the caller's behalf. ProbeForWrite is what rejects
+     *      that, and it is mandatory rather than defensive. The virtio-gpu
+     *      miniport shipped an escape without it
+     *      (reference-utm-neptune-kmd 9e401e94).
+     *
+     * We probe for WRITE because the handler writes `status` back even on the
+     * failure paths; ProbeForWrite implies readability.
+     *
+     * The header is then copied to a local before validation, so a second
+     * thread cannot mutate the fields between the check and their use --
+     * validating in place would be a TOCTOU on every field.
+     */
+    __try {
+        ProbeForWrite(Escape->pPrivateDriverData, Escape->PrivateDriverDataSize,
+                      __alignof(struct agxw_escape_header));
+        RtlCopyMemory(&local, header, sizeof(local));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
+
+    /*
      * One validator, shared with userspace (core/agxw_contract.c), so the two
      * sides cannot disagree about what a well-formed escape is. It checks
      * magic, version, op, the exact payload size for that op, and that header
-     * plus payload actually fit in the buffer.
+     * plus payload actually fit in the buffer. Run against the private copy.
      */
-    if (agxw_escape_validate(header, Escape->PrivateDriverDataSize, &required) != 0) {
+    if (agxw_escape_validate(&local, Escape->PrivateDriverDataSize, &required) != 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -63,7 +111,7 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
          */
         NT_ASSERT(required == AGXW_PARAMS_GLOBAL_SIZE);
         AGXW_UNUSED(payload);
-        header->status = -1; /* -EPERM until the params core is wired */
+        AgxwEscapeSetStatus(header, -1); /* -EPERM until the params core is wired */
         return STATUS_NOT_IMPLEMENTED;
 
     case AGXW_ESC_GET_TIME:
@@ -71,13 +119,13 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
          * existing build gate disassembles ioctl_params.obj and fails if those
          * register reads are absent. */
         NT_ASSERT(required == AGXW_GET_TIME_SIZE);
-        header->status = -1;
+        AgxwEscapeSetStatus(header, -1);
         return STATUS_NOT_IMPLEMENTED;
 
     default:
         /* Unreachable: agxw_escape_validate already rejected unknown ops. Kept
          * so a future op added to the enum without a case here fails loudly. */
-        header->status = -1;
+        AgxwEscapeSetStatus(header, -1);
         return STATUS_INVALID_PARAMETER;
     }
 }

@@ -146,6 +146,23 @@ int agxw_va_protection_validate(uint64_t driver_protection, uint64_t base,
     return 0;
 }
 
+int agxw_shared_mapping_compatible(uint32_t alloc_flags,
+                                   int mapping_cache_coherent)
+{
+    const int alloc_wants_cached = (alloc_flags & AGXW_ALLOC_WRITEBACK) != 0;
+
+    if ((alloc_flags & ~(uint32_t)AGXW_ALLOC_FLAGS_ALL) != 0) {
+        return -1;
+    }
+    /* Cacheability is fixed at allocation time and every mapping must derive
+     * from it. Normalise both sides to 0/1 before comparing so a caller passing
+     * a raw bitfield value cannot accidentally compare unequal. */
+    if (alloc_wants_cached != (mapping_cache_coherent != 0)) {
+        return -1;
+    }
+    return 0;
+}
+
 int agxw_resource_private_validate(const struct agxw_resource_private *res,
                                    uint32_t blob_size)
 {

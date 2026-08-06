@@ -63,6 +63,12 @@ cflags=(
     /I "$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core"
     /I "$driver_dir/km"
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
+    # HVCI: opt every pool allocation in this driver into NX by default, so a
+    # future call site that omits NonPagedPoolNx cannot silently create
+    # executable pool. The prior art does NOT do this and relies on ~35 correct
+    # call sites instead (reference-utm-neptune-kmd, no POOL_NX_OPTIN anywhere
+    # under viogpu/).
+    /DPOOL_NX_OPTIN=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
     # Same suppression set drivers/AppleDisplay/build-macos.sh:41-47 uses.
     # Every one of these fires inside WDK headers, not in our code.

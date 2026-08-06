@@ -46,6 +46,11 @@ typedef struct _AGXW_ADAPTER {
     /* --- dxgkrnl linkage --- */
     DEVICE_OBJECT *PhysicalDeviceObject;
     DXGKRNL_INTERFACE DxgkInterface;
+    /* Bytes actually copied from dxgkrnl's DXGKRNL_INTERFACE. It may be
+     * SMALLER than sizeof(DXGKRNL_INTERFACE) -- dxgkrnl need not hand back the
+     * version we compiled against. Any callback past this offset is absent and
+     * must not be called. See AgxwStartDevice. */
+    ULONG DxgkInterfaceSize;
     DXGK_START_INFO DxgkStartInfo;
 
     /* --- lifecycle --- */

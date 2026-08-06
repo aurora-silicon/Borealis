@@ -290,6 +290,38 @@ static void test_handle_density(void)
           "a handle above the context ceiling is still plausible");
 }
 
+static void test_shared_mapping(void)
+{
+    const uint32_t cached = AGXW_ALLOC_WRITEBACK;
+    const uint32_t uncached = 0;
+
+    /* The rule: every mapping of one allocation must agree on cacheability
+     * (CONTRACT.md SS12.10.4). ARM forbids mismatched attributes for the same
+     * physical address, and the symptom is stale data, not a fault. */
+    check(agxw_shared_mapping_compatible(cached, 1) == 0,
+          "a cached allocation mapped cached is compatible");
+    check(agxw_shared_mapping_compatible(uncached, 0) == 0,
+          "an uncached allocation mapped uncached is compatible");
+    check(agxw_shared_mapping_compatible(cached, 0) == -1,
+          "a cached allocation mapped uncached is REFUSED");
+    check(agxw_shared_mapping_compatible(uncached, 1) == -1,
+          "an uncached allocation mapped cached is REFUSED");
+
+    /* Any non-zero value must behave as \"cached\", so a caller passing a raw
+     * bitfield rather than a normalised 0/1 cannot silently compare unequal. */
+    check(agxw_shared_mapping_compatible(cached, 2) == 0,
+          "a non-normalised true value is treated as cached");
+
+    /* Sharing and VM-privacy remain mutually exclusive: a VM_PRIVATE BO cannot
+     * be bound in a second VM at all, which is what sharing requires. */
+    check(agxw_shared_mapping_compatible(
+              AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE, 1) == 0,
+          "a shareable cached allocation is mappable");
+    check(agxw_shared_mapping_compatible(
+              AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP, 1) == -1,
+          "a retired flag bit is refused here too");
+}
+
 static void test_resource_private(void)
 {
     struct agxw_resource_private r;
@@ -568,6 +600,7 @@ int main(void)
     test_va_user_window();
     test_alloc_private();
     test_va_protection();
+    test_shared_mapping();
     test_handle_density();
     test_resource_private();
     test_umd_registration();

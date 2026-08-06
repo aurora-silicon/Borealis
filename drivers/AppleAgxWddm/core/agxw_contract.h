@@ -585,6 +585,21 @@ int agxw_va_range_is_user(uint64_t base, uint64_t size);
 int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
                                 uint32_t blob_size);
 
+/*
+ * Every GPU VA mapping of one allocation must agree on cacheability
+ * (CONTRACT.md SS12.10.4). ARM architecturally forbids mismatched memory
+ * attributes for the same physical address, and a shared allocation is mapped
+ * independently by each device that opens it. The symptom of getting this wrong
+ * is silently stale data, not a fault -- which is why it is checked at every
+ * mapping rather than only at the second one.
+ *
+ * `alloc_flags` is the allocation's agxw_alloc_flags; `mapping_cache_coherent`
+ * is the DXGK_PTE.CacheCoherent the mapping requests. Returns 0 if compatible,
+ * -1 otherwise.
+ */
+int agxw_shared_mapping_compatible(uint32_t alloc_flags,
+                                   int mapping_cache_coherent);
+
 /* Validate a resource private-data blob. `blob_size` may legally be 0, which
  * means "no resource-level data" (the Honeykrisp case); that is accepted and
  * `res` is then ignored. Returns 0 on success, -1 on any violation. */

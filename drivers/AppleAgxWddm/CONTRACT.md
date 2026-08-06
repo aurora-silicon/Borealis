@@ -1434,6 +1434,187 @@ addressing with userspace-owned addresses and got the same answer.
 
 ---
 
+## 12.10 External memory and sharing — task #9's falsifier, answered
+
+> **Short answer: yes, and the model fits better than expected — but the
+> question contains a premise that needs correcting, and correcting it removes
+> the hardest-looking requirement.**
+
+### 12.10.1 The premise: `OPAQUE_WIN32_KMT` does not have owning lifetime semantics
+
+The question asks whether an AGX allocation can carry a D3DKMT global handle
+"with `OPAQUE_WIN32_KMT` lifetime semantics", and whether the allocation
+survives the creating device's teardown while another process holds the handle.
+
+**`OPAQUE_WIN32_KMT` is defined to be non-owning.** Vulkan's own specification
+for `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT` says handles of that
+type *do not own a reference to the underlying resource* and become invalid when
+the things that do own a reference are destroyed. A KMT global handle is a
+process-independent **identifier**, not a reference — there is nothing to close
+and nothing to refcount.
+
+So "does the allocation survive the creating device's teardown" is answered
+**no, and it must not** — that is the contract, not a limitation of ours. The
+importer is responsible for not outliving the exporter. Anything relying on the
+opposite is relying on behaviour `OPAQUE_WIN32_KMT` does not have on any
+driver.
+
+**If owning semantics are wanted, that is `OPAQUE_WIN32`** — the NT-handle path,
+`CreateShared` + `NtSecuritySharing = 1` + `D3DKMTShareObjects`, which §6.6
+already commits to for external semaphores and which works identically for
+memory. It is refcounted, securable, and survives the exporter.
+
+**Recommendation to task #9: implement both, and prefer `OPAQUE_WIN32`.** The
+KMT path is a handful of lines once the NT path exists, and the NT path is what
+you actually want for a resource shared across a process boundary. Neither
+changes anything below.
+
+### 12.10.2 Does `DxgkDdiCreateAllocation` support shared allocations? — yes, and mostly not by me
+
+MEASURED, `d3dkmthk.h:1612`:
+
+```c
+D3DKMT_HANDLE  hGlobalShare;   // out: Shared handle if CreateShared and not NtSecuritySharing
+```
+
+So `CreateShared = 1, NtSecuritySharing = 0` yields the KMT global handle —
+that *is* `OPAQUE_WIN32_KMT` — and `NtSecuritySharing = 1` selects the NT-handle
+path. The relevant `D3DKMT_CREATEALLOCATIONFLAGS` are all standard:
+`CreateResource`, `CreateShared`, `NtSecuritySharing`, `RestrictSharedAccess`,
+`CrossAdapter` (`d3dkmthk.h`).
+
+**The reassuring part: the miniport is barely involved.** MEASURED, the
+miniport's own `DXGK_CREATEALLOCATIONFLAGS` has exactly one meaningful bit:
+
+```c
+typedef struct _DXGK_CREATEALLOCATIONFLAGS {
+    UINT  Resource : 1;
+    UINT  Reserved : 31;
+} DXGK_CREATEALLOCATIONFLAGS;
+```
+
+There is no "shared" bit, because **sharing is dxgkrnl's business, not ours.**
+dxgkrnl owns the global-handle namespace, the cross-process refcounting, and the
+security. The miniport learns a second device exists only when
+`DxgkDdiOpenAllocation` is called (MEASURED `d3dkmddi.h`):
+
+```c
+typedef struct _DXGK_OPENALLOCATIONINFO {
+    D3DKMT_HANDLE hAllocation;                  // in: dxg assigned per Device handle
+    VOID*         pPrivateDriverData;
+    UINT          PrivateDriverDataSize;
+    HANDLE        hDeviceSpecificAllocation;    // out: driver set it
+} DXGK_OPENALLOCATIONINFO;
+```
+
+with `DXGK_OPENALLOCATIONFLAGS.Create` distinguishing create from open, and
+`.ReadOnly` for read-only opens.
+
+**One constraint that does land on task #9:** the KMT global handle is a
+**resource** handle (`D3DKMT_OPENRESOURCE.hGlobalShare`, `d3dkmthk.h:1768`), so
+`CreateShared` requires `CreateResource`. Shared allocations must therefore be
+created inside a resource. §3.6's `AGXW_MAX_ALLOCATIONS_PER_RESOURCE = 1` is
+compatible with that — one allocation per shared resource — but a resource is no
+longer optional for anything shared.
+
+### 12.10.3 Mapping into a second VM — **this is where AGX and WDDM agree unusually well**
+
+The worry was that AGX VAs are per-VM and Honeykrisp allocates its own VA, so a
+shared allocation might not be mappable into a second VM. In fact this is the
+part of the design that needs no work at all, because **WDDM 2.0 already
+separates the two objects the same way AGX does**:
+
+| | AGX | WDDM 2.0 GpuMmu |
+| --- | --- | --- |
+| The memory | a BO — a set of physical pages | an allocation |
+| The address | a bind into one VM's UAT context | a `MapGpuVirtualAddress` into one device's VA space |
+
+Under WDDM 1.x these were fused and this question would have been hard. Under
+GpuMmu an allocation has **no GPU VA at all** until a device maps it — which is
+exactly the AGX model. So:
+
+- Process A creates the allocation, maps it at **its own** VA, shares the handle.
+- Process B opens it (`DxgkDdiOpenAllocation` → per-device handle), then calls
+  `MapGpuVirtualAddress` and gets a **completely independent VA** in its own VM.
+- The miniport writes PTEs into B's UAT context pointing at the same physical
+  pages. This is exactly what `agx_uat.c` already does; nothing new is needed.
+
+**Honeykrisp keeps allocating its own VA independently in each process, and the
+two VAs need not and generally will not match.** That is required, not merely
+tolerated — the two processes' VA spaces are unrelated. Any code that assumes a
+shared buffer has the same GPU address in both processes is wrong, and it is
+wrong on Linux too.
+
+**This is another argument for the WDDM 2.0 choice** (`README.md §3.0`): under
+WDDM 1.3 the aperture model would have made cross-VM sharing genuinely awkward.
+
+### 12.10.4 What sharing implies for the UAT — three requirements, one of them subtle
+
+1. **Duplicate PTEs, not shared page tables.** Each VM gets its own PTEs pointing
+   at the same physical pages. UAT contexts never share page-table memory.
+   `nG = 1` is already set on every mapping (§4.7), so TLB entries stay
+   per-ASID and there is no cross-context aliasing.
+2. **The physical backing outlives every mapping.** dxgkrnl refcounts the
+   allocation and calls `DxgkDdiDestroyAllocation` only when the last reference
+   drops; the miniport must not free the MDL before then, and must tolerate
+   `CloseAllocation` from one device while others still hold it.
+3. **Cacheability must be identical across every mapping — this is the subtle
+   one.** ARM architecturally forbids mismatched memory attributes for the same
+   physical address; mapping a page Normal-cached in one VM and Device-nGnRnE in
+   another is a coherency violation whose symptom is silently stale data, not a
+   fault. Since `AGXW_ALLOC_WRITEBACK` is fixed at allocation time and every
+   mapping derives `attridx` from it (§12.10.5), this holds by construction —
+   but it is now **checked** rather than assumed, because "by construction" is
+   how this class of bug survives review.
+
+`AGXW_ALLOC_VM_PRIVATE` (== `DRM_ASAHI_GEM_VM_PRIVATE`) restricts a BO to its
+creating VM and is therefore **incompatible with sharing**. The contract already
+made `AGXW_ALLOC_VM_PRIVATE` and `AGXW_ALLOC_SHAREABLE` mutually exclusive and
+host-tests the rejection (§3.2), so this was right by accident of the original
+design rather than by foresight — but it is right.
+
+### 12.10.5 New rule and validator
+
+```c
+/* Every mapping of one allocation must agree on cacheability. */
+int agxw_shared_mapping_compatible(uint32_t alloc_flags,
+                                   int mapping_cache_coherent);
+```
+
+Enforced at `MapGpuVirtualAddress` for every device, not only the second one, so
+the first mismatching mapping fails rather than the one that happens to be
+second. Host-tested.
+
+### 12.10.6 Verdict on the falsifier
+
+**Task #9's plan is not falsified.** The mechanism exists, it is standard, and
+the part they expected to be hardest — per-VM address spaces — is the part WDDM
+2.0 already models the same way AGX does.
+
+What I would still like validated on the AGX side, because it is task #11's
+expertise and not mine: whether Honeykrisp's `agx_bo` bookkeeping tolerates the
+same BO being bound in two VMs with different VAs, and whether anything in its
+handle model assumes one-VA-per-BO. I do not believe it does — Linux shares BOs
+across VMs routinely — but I would rather that be confirmed than assumed.
+**Please re-engage task #11's agent for that specific check.**
+
+### 12.10.7 Lazy context creation — noted, and it costs me nothing
+
+Task #9's finding that creating the kernel context during the runtime's device
+probe makes the runtime reject the adapter is a UMD-side behaviour, but it
+implies a KMD-side rule worth stating:
+
+> **The miniport makes no assumption about when `DxgkDdiCreateContext` is called
+> relative to allocation, mapping, or anything else.** A device may create
+> allocations and GPU VA reservations before it has any context, and may create
+> a context arbitrarily late.
+
+Nothing in this contract depends on that ordering — allocations are device-
+scoped and contexts are queues (§5) — so lazy creation is already legal. Stating
+it explicitly so nothing later grows a dependency on the eager order.
+
+---
+
 ## 13. What I have deliberately not decided yet
 
 - **Cross-adapter resource format** for handing a rendered surface to
