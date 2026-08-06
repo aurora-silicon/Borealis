@@ -47,59 +47,55 @@ call :run cmd /c type "%VK_DRIVER_FILES%"
 call :section "1. baseline, no driver debug"
 call :runexe
 
-call :section "2. compiler debug (AGX_MESA_DEBUG, the correct variable)"
-set "AGX_MESA_DEBUG=shaders,verbose,internal,noopt,nosched"
-call :runexe
-set "AGX_MESA_DEBUG="
-
 call :section "3. winsys debug + synchronous submission"
 set "ASAHI_MESA_DEBUG=sync,scratch,resource"
 call :runexe
 set "ASAHI_MESA_DEBUG="
 
-call :section "4. shader disk cache disabled"
-set "MESA_SHADER_CACHE_DISABLE=true"
-set "MESA_GLSL_CACHE_DISABLE=1"
-call :runexe
-set "MESA_SHADER_CACHE_DISABLE="
-set "MESA_GLSL_CACHE_DISABLE="
-
-call :section "5. single-threaded compile (rules out a worker thread)"
-set "MESA_NO_ASYNC_COMPILE=1"
-set "mesa_glthread=false"
-call :runexe
-set "MESA_NO_ASYNC_COMPILE="
-set "mesa_glthread="
-
-call :section "5b. ladder: fill (no shader at all)"
-echo $ vkcompute-arm64.exe -v --mode fill >> "%OUT%"
+call :section "L1. IDENTITY: BO handles + GPU VAs vs CPU VAs (fill, memtype 0)"
+set "NTAGX_BO_LOG=1"
+set "NTAGX_SUBMIT_LOG=1"
+echo $ NTAGX_BO_LOG=1 NTAGX_SUBMIT_LOG=1 vkcompute-arm64.exe -v --mode fill >> "%OUT%"
 "%EXE%" -v --mode fill >> "%OUT%" 2>&1
 echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+set "NTAGX_BO_LOG="
+set "NTAGX_SUBMIT_LOG="
 
-call :section "5c. ladder: const (dispatch writes 0xC0FFEE00+i, never reads src)"
-echo $ vkcompute-arm64.exe -v --mode const >> "%OUT%"
-"%EXE%" -v --mode const >> "%OUT%" 2>&1
+call :section "L2. EMPTY command buffer -- does 'nothing' still take ~13 ms?"
+echo $ vkcompute-arm64.exe -v --mode empty >> "%OUT%"
+"%EXE%" -v --mode empty >> "%OUT%" 2>&1
 echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
 
-call :section "5c-nosoft. const with soft faults DISABLED"
-REM agx_has_soft_fault() is (params.features & FEATURE_SOFT_FAULTS) &&
-REM !(debug & AGX_DBG_NOSOFT).  With soft faults on, an unmapped GPU access is
-REM silently dropped rather than faulting -- which is EXACTLY "the fence
-REM signals and nothing was written".  This also changes the compiler's device
-REM key (agx_gather_device_key), so it recompiles the shader.  If the symptom
-REM changes here, the GPU page tables are not what the driver thinks they are.
-set "ASAHI_MESA_DEBUG=nosoft"
-echo $ ASAHI_MESA_DEBUG=nosoft vkcompute-arm64.exe -v --mode const >> "%OUT%"
-"%EXE%" -v --mode const >> "%OUT%" 2>&1
+call :section "L3. WORK SCALING -- 1 fill vs 1000 fills; does latency move?"
+echo $ vkcompute-arm64.exe -v --mode fill --fills 1 >> "%OUT%"
+"%EXE%" -v --mode fill --fills 1 >> "%OUT%" 2>&1
 echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
-set "ASAHI_MESA_DEBUG="
+echo $ vkcompute-arm64.exe -v --mode fill --fills 1000 >> "%OUT%"
+"%EXE%" -v --mode fill --fills 1000 >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
 
-call :section "5d. command-stream trace (agxdecode)"
-set "ASAHI_MESA_DEBUG=trace"
-echo $ ASAHI_MESA_DEBUG=trace vkcompute-arm64.exe -v --mode const >> "%OUT%"
+call :section "L4. REPEAT -- 8 submissions of one buffer, per-fence latency"
+echo $ vkcompute-arm64.exe -v --mode fill --repeat 8 >> "%OUT%"
+"%EXE%" -v --mode fill --repeat 8 >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+
+call :section "L5. UNCACHED memory type 1 (0x7, no HOST_CACHED)"
+echo $ vkcompute-arm64.exe -v --mode fill --memtype 1 >> "%OUT%"
+"%EXE%" -v --mode fill --memtype 1 >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+echo $ vkcompute-arm64.exe -v --memtype 1 >> "%OUT%"
+"%EXE%" -v --memtype 1 >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+
+call :section "L6. const + full on memtype 0, with submit log"
+set "NTAGX_SUBMIT_LOG=1"
+echo $ NTAGX_SUBMIT_LOG=1 vkcompute-arm64.exe -v --mode const >> "%OUT%"
 "%EXE%" -v --mode const >> "%OUT%" 2>&1
 echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
-set "ASAHI_MESA_DEBUG="
+echo $ NTAGX_SUBMIT_LOG=1 vkcompute-arm64.exe -v >> "%OUT%"
+"%EXE%" -v >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+set "NTAGX_SUBMIT_LOG="
 
 call :section "6. graphics pipeline instead of compute (vkcube --offscreen)"
 if exist "%HERE%vkcube-arm64.exe" (

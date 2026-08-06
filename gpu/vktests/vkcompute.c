@@ -90,6 +90,7 @@ DECL(vkBeginCommandBuffer); DECL(vkEndCommandBuffer);
 DECL(vkCmdBindPipeline); DECL(vkCmdBindDescriptorSets); DECL(vkCmdPushConstants);
 DECL(vkCmdDispatch); DECL(vkCmdCopyBuffer); DECL(vkCmdPipelineBarrier);
 DECL(vkCmdFillBuffer); DECL(vkInvalidateMappedMemoryRanges);
+DECL(vkResetFences);
 DECL(vkCreateFence); DECL(vkWaitForFences); DECL(vkQueueSubmit);
 DECL(vkDeviceWaitIdle);
 #undef DECL
@@ -114,6 +115,13 @@ struct buf {
     uint32_t memtype;
 };
 
+/* -1 = pick by properties (default). >=0 = force this memory type index, so
+ * the same workload can be rerun on the uncached type: this device exposes
+ * [0] 0xf DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED and
+ * [1] 0x7 the same without HOST_CACHED. If poison survives on BOTH, memory
+ * attributes are cleared and the problem is submission, not coherency. */
+static long g_force_memtype = -1;
+
 static int make_buffer(VkDevice dev, VkDeviceSize size, uint32_t usage,
                        uint32_t want_props, uint32_t fallback_props,
                        struct buf *out, const char *what)
@@ -135,9 +143,19 @@ static int make_buffer(VkDevice dev, VkDeviceSize size, uint32_t usage,
     memset(&mr, 0, sizeof mr);
     pfn_vkGetBufferMemoryRequirements(dev, out->buffer, &mr);
 
-    uint32_t idx = find_memtype(mr.memoryTypeBits, want_props);
+    uint32_t idx;
+    if (g_force_memtype >= 0) {
+        idx = (uint32_t)g_force_memtype;
+        if (!(mr.memoryTypeBits & (1u << idx))) {
+            printf("FAIL: %s cannot use forced memtype %ld (bits=0x%08x)\n",
+                   what, g_force_memtype, mr.memoryTypeBits);
+            return 0;
+        }
+    } else {
+    idx = find_memtype(mr.memoryTypeBits, want_props);
     if (idx == 0xFFFFFFFFu && fallback_props)
         idx = find_memtype(mr.memoryTypeBits, fallback_props);
+    }
     if (idx == 0xFFFFFFFFu) {
         printf("FAIL: no memory type for %s (bits=0x%08x want=0x%x)\n",
                what, mr.memoryTypeBits, want_props);
@@ -160,6 +178,15 @@ static int make_buffer(VkDevice dev, VkDeviceSize size, uint32_t usage,
     if (r != VK_SUCCESS) {
         printf("FAIL: vkBindBufferMemory(%s) -> %s\n", what, vkres(r));
         return 0;
+    }
+    {
+        /* The CPU virtual address, to be correlated against the GPU VA that
+         * NTAGX_BO_LOG=1 prints for the BO of the same size. */
+        void *cpu = NULL;
+        if (pfn_vkMapMemory(dev, out->memory, 0, VK_WHOLE_SIZE, 0, &cpu) == VK_SUCCESS) {
+            printf("  %-10s cpu_va=%p\n", what, cpu);
+            pfn_vkUnmapMemory(dev, out->memory);
+        }
     }
     printf("  %-10s %6llu B  memtype %u (flags 0x%x)  align %llu\n", what,
            (unsigned long long)mr.size, idx,
@@ -235,7 +262,9 @@ int main(int argc, char **argv)
      *   const : dispatch a shader that writes 0xC0FFEE00+i and never reads
      *           src. Proves whether the dispatch runs and whether stores land.
      *   full  : the real workload, out[i] = in[i]*2+1 (default). */
-    enum { MODE_FULL, MODE_CONST, MODE_FILL } mode = MODE_FULL;
+    enum { MODE_FULL, MODE_CONST, MODE_FILL, MODE_EMPTY } mode = MODE_FULL;
+    unsigned repeat = 1, fills = 1;
+    long force_memtype = -1;
     const char *mode_name = "full";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) verbose = 1;
@@ -244,9 +273,20 @@ int main(int argc, char **argv)
             if (!strcmp(m, "fill"))       { mode = MODE_FILL;  mode_name = "fill"; }
             else if (!strcmp(m, "const")) { mode = MODE_CONST; mode_name = "const"; }
             else if (!strcmp(m, "full"))  { mode = MODE_FULL;  mode_name = "full"; }
-            else { printf("unknown --mode %s (fill|const|full)\n", m); return 2; }
+            else if (!strcmp(m, "empty")) { mode = MODE_EMPTY; mode_name = "empty"; }
+            else { printf("unknown --mode %s (fill|const|full|empty)\n", m); return 2; }
         }
+        else if (!strcmp(argv[i], "--repeat") && i + 1 < argc)
+            repeat = (unsigned)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--fills") && i + 1 < argc)
+            fills = (unsigned)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--memtype") && i + 1 < argc)
+            force_memtype = strtol(argv[++i], NULL, 10);
     }
+    if (repeat < 1) repeat = 1;
+    if (fills < 1) fills = 1;
+
+    g_force_memtype = force_memtype;
 
     QueryPerformanceFrequency(&g_freq);
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -259,6 +299,7 @@ int main(int argc, char **argv)
     printf("mode: %s -- %s\n", mode_name,
            mode == MODE_FILL  ? "FillBuffer(devOut,0xCAFEBABE) then copy; NO shader"
          : mode == MODE_CONST ? "dispatch writes 0xC0FFEE00+i, never reads src"
+         : mode == MODE_EMPTY ? "EMPTY command buffer -- no commands at all"
                               : "out[i] = in[i] * 2 + 1");
     printf("workload: %u elements, local_size_x=%u\n\n", NUM_ELEMS, LOCAL_SIZE);
 
@@ -378,6 +419,7 @@ int main(int argc, char **argv)
     GET(vkCmdBindPipeline); GET(vkCmdBindDescriptorSets); GET(vkCmdPushConstants);
     GET(vkCmdDispatch); GET(vkCmdCopyBuffer); GET(vkCmdPipelineBarrier);
     GET(vkCmdFillBuffer); GET(vkInvalidateMappedMemoryRanges);
+    GET(vkResetFences);
     GET(vkCreateFence); GET(vkWaitForFences); GET(vkQueueSubmit);
 
     VkQueue queue = NULL;
@@ -572,19 +614,34 @@ int main(int argc, char **argv)
     VkCommandBufferBeginInfo cbbi;
     memset(&cbbi, 0, sizeof cbbi);
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    /* ONE_TIME_SUBMIT forbids resubmitting the buffer, which --repeat does. */
+    cbbi.flags = (repeat > 1) ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     r = pfn_vkBeginCommandBuffer(cb, &cbbi);
     if (r != VK_SUCCESS) { printf("FAIL: vkBeginCommandBuffer -> %s\n", vkres(r)); return 10; }
 
     VkBufferCopy copy;
     copy.srcOffset = 0; copy.dstOffset = 0; copy.size = bytes;
 
-    if (mode == MODE_FILL) {
+    if (mode == MODE_EMPTY) {
+        /* Nothing recorded at all. If this still "completes" in the same ~13 ms
+         * as a real dispatch, the fence is not reporting GPU progress. */
+    } else if (mode == MODE_FILL) {
         /* No shader, no descriptors, no dispatch: a pure transfer workload.
          * If devOut still reads as poison after this, nothing in the command
          * stream executed and the problem is below the compute layer
          * entirely. */
-        pfn_vkCmdFillBuffer(cb, devOut.buffer, 0, bytes, 0xCAFEBABEu);
+        /* --fills N repeats the blit N times so the amount of GPU work can be
+         * scaled by three orders of magnitude without changing anything else.
+         * A completion time that does not move with N is not a completion
+         * time. */
+        for (unsigned f = 0; f < fills; f++) {
+            pfn_vkCmdFillBuffer(cb, devOut.buffer, 0, bytes,
+                                0xCAFEBABEu + f);
+            barrier_buf(cb, devOut.buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
         barrier_buf(cb, devOut.buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -604,7 +661,8 @@ int main(int argc, char **argv)
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     }
-    pfn_vkCmdCopyBuffer(cb, devOut.buffer, hostOut.buffer, 1, &copy);
+    if (mode != MODE_EMPTY)
+        pfn_vkCmdCopyBuffer(cb, devOut.buffer, hostOut.buffer, 1, &copy);
     barrier_buf(cb, hostOut.buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -635,6 +693,20 @@ int main(int argc, char **argv)
     r = pfn_vkQueueSubmit(queue, 1, &si, fence);
     if (r != VK_SUCCESS) { printf("FAIL: vkQueueSubmit -> %s\n", vkres(r)); return 10; }
     printf("submit: accepted (%.2f ms)\n", now_ms() - t_sub);
+
+    /* --repeat N resubmits the SAME command buffer N times, timing each fence
+     * separately. A completion time that is identical every round, and
+     * identical between an empty command buffer and a real dispatch, is a
+     * poll interval rather than a report of GPU progress. */
+    for (unsigned rep = 1; rep < repeat; rep++) {
+        double rt0 = now_ms();
+        pfn_vkResetFences(dev, 1, &fence);
+        VkResult rr = pfn_vkQueueSubmit(queue, 1, &si, fence);
+        if (rr != VK_SUCCESS) { printf("FAIL: resubmit %u -> %s\n", rep, vkres(rr)); return 11; }
+        rr = pfn_vkWaitForFences(dev, 1, &fence, 1, FENCE_TIMEOUT_NS);
+        printf("  repeat %2u: %s after %.2f ms\n", rep,
+               rr == VK_SUCCESS ? "signalled" : vkres(rr), now_ms() - rt0);
+    }
 
     double t_wait = now_ms();
     r = pfn_vkWaitForFences(dev, 1, &fence, 1, FENCE_TIMEOUT_NS);
