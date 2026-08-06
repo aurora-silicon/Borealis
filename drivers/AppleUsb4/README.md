@@ -153,8 +153,8 @@ Honest inventory. Nothing here has executed on hardware.
 |---|---|
 | `AppleUsb4NhiCore.{c,h}` | **Implemented, host-tested.** Ring geometry, descriptor seed/parse, doorbells, PDF filters, interrupt index/bit mapping. Pure; no MMIO, no allocation. |
 | `AppleUsb4AcioCore.{c,h}` | **Implemented, host-tested.** The full bring-up and teardown ordering as an ops-driven state machine, plus Apple's logical power-domain remap and the VSE cable-info encoder. Pure. |
-| Router / config-channel codec | **Not yet here.** A host-tested implementation exists at `mu/…/AppleUsb4BringupDxe/AppleUsb4RouterCore.c` (derived from the same Asahi tbt tree) with no consumer — it belongs here and should be moved, not rewritten. |
-| Tunnel / hop encoder | **Not yet here.** Same: `AppleUsb4TunnelCore.c` in Mu. |
+| `AppleUsb4RouterCore.{c,h}` | **Moved here from Mu, host-tested.** Config-channel codec: packet encode/decode, CRC32C, reply discrimination, router configure state machine, switch capability walk including Apple's VSE. |
+| `AppleUsb4TunnelCore.{c,h}` | **Moved here from Mu, host-tested.** Type5 hop encoder and the USB3 tunnel activation state machine. |
 | DROM parse, TMU, CLx, XDomain, DP/PCIe tunnels | **Not started.** Generic USB4 spec behaviour; port from `drivers/thunderbolt/{eeprom,tmu,clx,xdomain,tunnel}.c`. |
 | KMDF driver shell, INF, DART/AIC/RTKit binding | **Not started.** |
 
@@ -175,6 +175,10 @@ The tests deliberately pin the things that are **silent** when wrong:
 - the 0x4000 ring stride, checked against the measured `0x30004` PDF window
   size (`12 * 0x4000 + 4`). Ring 0 is identical under both strides, so a wrong
   stride would appear to work — which is the worst possible failure shape.
+  Independently corroborated by the Mu core that came across in the same move:
+  its `nhi_ring_desc(base, 3, tx)` is `base + 0x1c000` = `0x10000 + 3 * 0x4000`,
+  and its `nhi_ring_irq_bit(2, 12, rx)` is bit 14 = `2 + 12`. Same stride, same
+  TX-then-RX order, derived separately.
 - TX-then-RX interrupt ordering, with an exhaustive check that all 24 indices
   are distinct and none is unclaimed.
 - the logical power-domain remap in both its branches, including the 3-gate

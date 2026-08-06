@@ -22,6 +22,8 @@ build_and_run() {
 compiler=${CC:-cc}
 build_and_run "$compiler" nhi AppleUsb4NhiCoreTests.c "$root/AppleUsb4NhiCore.c"
 build_and_run "$compiler" acio AppleUsb4AcioCoreTests.c "$root/AppleUsb4AcioCore.c"
+build_and_run "$compiler" router-tunnel AppleUsb4RouterTunnelCoreTests.c \
+    "$root/AppleUsb4RouterCore.c" "$root/AppleUsb4TunnelCore.c"
 
 # The sanitizers are the point of a pure core, not a bonus: this driver
 # programs DMA descriptors from parsed hardware fields, and the failure mode
@@ -30,5 +32,8 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run clang nhi-sanitize AppleUsb4NhiCoreTests.c "$root/AppleUsb4NhiCore.c" \
         -fsanitize=address,undefined
     build_and_run clang acio-sanitize AppleUsb4AcioCoreTests.c "$root/AppleUsb4AcioCore.c" \
+        -fsanitize=address,undefined
+    build_and_run clang router-tunnel-sanitize AppleUsb4RouterTunnelCoreTests.c \
+        "$root/AppleUsb4RouterCore.c" "$root/AppleUsb4TunnelCore.c" \
         -fsanitize=address,undefined
 fi
