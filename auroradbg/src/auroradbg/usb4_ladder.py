@@ -234,6 +234,9 @@ class Usb4Ladder:
         # closed on a wrong argument, so both are tried in order rather than
         # one being guessed and asserted.
         self.lane_adapters = tuple(lane_adapters)
+        # Every m1n1 console block emitted during this run, in order. Attached
+        # to the run result so a failure is diagnosable from the JSON alone.
+        self.console: list[str] = []
 
     # ---------------------------------------------------------------- proxy
     def _request(self, *args) -> int:
@@ -245,6 +248,16 @@ class Usb4Ladder:
         silently arithmetic-ing on a dict.
         """
         reply = self.m1n1.call("p", "request", list(args), {})
+        if isinstance(reply, dict):
+            # MEASURED 2026-08-06: every USB4 diagnosis so far has lived in the
+            # m1n1 console block and been thrown away here, three rounds running
+            # -- the ACIO forensics, the decoded router error, and the link-poll
+            # first/last observation were all invisible in the ladder's own JSON.
+            # A selector's integer reply is the *least* informative part of a
+            # step that prints its reasoning to the TTY.
+            console = reply.get("output")
+            if console:
+                self.console.append(console)
         value = reply["value"] if isinstance(reply, dict) else reply
         if isinstance(value, bool) or not isinstance(value, int):
             raise RuntimeError(
@@ -476,6 +489,26 @@ class Usb4Ladder:
     # ------------------------------------------------------------------ run
     def run(self, port: int, stop: str, flipped: bool | None,
             thunderbolt: bool) -> dict:
+        """Run the ladder and attach the m1n1 console to whatever it returns.
+
+        `_run` has a dozen early returns, one per rung that can fail closed.
+        Attaching the console at each of them is how it would get forgotten on
+        the next one added, so it is attached here instead -- including on the
+        exception path, where the console is the only evidence that exists.
+        """
+        self.console = []
+        try:
+            result = self._run(port, stop, flipped, thunderbolt)
+        except Exception as exc:
+            raise RuntimeError(
+                "".join(self.console) + f"\nusb4 ladder raised: {exc!r}"
+            ) from exc
+        if isinstance(result, dict):
+            result["console"] = "".join(self.console)
+        return result
+
+    def _run(self, port: int, stop: str, flipped: bool | None,
+             thunderbolt: bool) -> dict:
         depth = stop_depth(stop)
         steps = []
 
