@@ -564,6 +564,28 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return STATUS_INVALID_PARAMETER;
     }
 
+    /*
+     * NX POOL -- this call is what makes /DPOOL_NX_OPTIN mean anything.
+     *
+     * Defining POOL_NX_OPTIN alone does NOTHING. It only remaps the legacy
+     * ExAllocatePoolWithTag family's NonPagedPool to NonPagedPoolNx, and only
+     * once ExInitializeDriverRuntime(DrvRtPoolNxOptIn) has run. A build that
+     * defines the macro without this call carries a define that reads like
+     * protection while providing none -- which is worse than omitting it,
+     * because the next reader believes the property holds. Task #12 caught
+     * exactly that here.
+     *
+     * This call is defence in depth for allocations made by WDK header inlines
+     * we do not control. Our OWN code is held to ExAllocatePool2 by
+     * tests/check-kernel-safety.py, which is the structural guarantee; a
+     * source-scan cannot see inside a header inline, so both are needed and
+     * neither is redundant.
+     *
+     * Must be the first thing DriverEntry does: allocations before it are not
+     * covered.
+     */
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+
     RtlZeroMemory(&init, sizeof(init));
 
     /*

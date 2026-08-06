@@ -39,9 +39,20 @@ build_and_run agxw-paging \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
     "$root/tests/AgxwPagingTests.c"
 
+build_and_run agxw-scanout \
+    "$root/core/agxw_scanout.c" \
+    "$root/tests/AgxwScanoutTests.c"
+
 # INF gate. Catches structurally invalid registry data that is syntactically
 # fine -- see the script's header for the REG_MULTI_SZ bug it exists to prevent.
 python3 "$root/tests/check-inf-umd-registration.py"
+
+# Kernel-API safety gate. Self-tests first: a guard nobody has seen fail is not
+# a guard. Then scans our own sources for the legacy pool family, plain
+# MmMapIoSpace (which maps EXECUTABLE on ARM64), and MmMapIoSpaceEx without
+# PAGE_READWRITE|PAGE_NOCACHE.
+python3 "$root/tests/check-kernel-safety.py" --selftest
+python3 "$root/tests/check-kernel-safety.py"
 
 if command -v clang >/dev/null 2>&1; then
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
@@ -60,4 +71,11 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwPagingTests.c" \
         -o "$out/agxw-paging-sanitize"
     "$out/agxw-paging-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        "$root/core/agxw_scanout.c" "$root/tests/AgxwScanoutTests.c" \
+        -o "$out/agxw-scanout-sanitize"
+    "$out/agxw-scanout-sanitize"
 fi
