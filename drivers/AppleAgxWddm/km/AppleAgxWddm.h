@@ -38,10 +38,6 @@
  * out and is an easy way to fail to compile. */
 #define AGXW_REPORTED_WDDM_VERSION DXGKDDI_WDDMv2
 
-/* Segment identifiers. WDDM segment ids are 1-based; 0 means "no segment". */
-#define AGXW_SEGMENT_APERTURE 1u
-#define AGXW_SEGMENT_COUNT 1u
-
 /*
  * Adapter context. One per physical adapter, allocated by DxgkDdiAddDevice and
  * handed back to dxgkrnl as the opaque MiniportDeviceContext.

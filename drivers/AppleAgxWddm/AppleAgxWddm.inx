@@ -88,14 +88,31 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 ;
 ; Because the steps are independent, listing the same DLL at both the DX10 and
 ; DX11 indices costs nothing and gives two independent chances for one registry
-; value to be right. Index 0 (DX9) is an empty string: we have no D3D9 UMD, and
-; naming a nonexistent one risks the runtime selecting it.
+; value to be right.
 ;
-; No DX12 entry: there is no D3D12 UMD yet.
+; INDEX 0 NAMES OUR OWN DLL, AND MUST NOT BE AN EMPTY STRING.
+; This line previously read `"", "AuroraD3D11.dll", "AuroraD3D11.dll"`, intending
+; the leading "" to mean "no D3D9 UMD, skip index 0". That was a silent,
+; total-loss bug: REG_MULTI_SZ is TERMINATED by an empty string, so the leading
+; "" did not skip index 0 -- it ended the value. The key registered NOTHING, no
+; error was raised anywhere, and it looks correct in regedit. The only symptom
+; would have been a UMD that is never loaded.
+;
+; Naming our own DLL at index 0 is deliberate: the file exists and is
+; catalogued, so a D3D9 attempt fails locally at GetProcAddress for an entry
+; point we do not export, rather than on a name that resolves to nothing.
+;
+; No DX12 entry: there is no D3D12 UMD yet. Keep this to exactly three strings
+; and no empty ones -- tests/check-inf-umd-registration.py enforces both, and
+; the index set is pinned as AGXW_UMD_REGISTERED_INDEX_MASK in
+; core/agxw_contract.h, which task #9 pins against on their side.
+;
+; The DLL name must match Mesa's -Dgallium-d3d10-dll-name=AuroraD3D11 exactly,
+; and must match the CopyFiles entry above.
 ;
 [AppleAgxWddm_SoftwareDeviceSettings]
-HKR,, UserModeDriverName,    %REG_MULTI_SZ%, "", "AuroraD3D11.dll", "AuroraD3D11.dll"
-HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, "", "AuroraD3D11.dll", "AuroraD3D11.dll"
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, "AuroraD3D11.dll", "AuroraD3D11.dll", "AuroraD3D11.dll"
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, "AuroraD3D11.dll", "AuroraD3D11.dll", "AuroraD3D11.dll"
 ; Render-only adapter: no display, so no VidPN-related settings are published.
 HKR,, RenderOnlyAdapter,     %REG_DWORD%,    1
 

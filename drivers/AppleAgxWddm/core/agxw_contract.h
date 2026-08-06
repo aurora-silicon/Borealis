@@ -433,6 +433,14 @@ int agxw_handle_is_plausible(uint32_t handle);
 #define AGXW_UMD_REGISTERED_INDEX_MASK                                        \
     ((1u << AGXW_UMD_INDEX_DX10) | (1u << AGXW_UMD_INDEX_DX11))
 
+/* Memory segments (CONTRACT.md SS5.3). WDDM segment ids are 1-based; 0 means
+ * "no segment". There is exactly one segment on this part -- an aperture over
+ * system memory behind the UAT -- because there is no VRAM. It is CPU-visible,
+ * which is what lets a UMD's pfnResourceMap return a direct pointer instead of
+ * staging a copy (SS12.3). */
+#define AGXW_SEGMENT_APERTURE 1u
+#define AGXW_SEGMENT_COUNT 1u
+
 /* Node topology (CONTRACT.md SS5.3): one node, both 3D and compute, because
  * AGX sequences VDM and CDM as sub-queues inside a single command queue via
  * drm_asahi_cmd_header's vdm_barrier/cdm_barrier. */

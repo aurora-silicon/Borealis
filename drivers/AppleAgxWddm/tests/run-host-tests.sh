@@ -30,6 +30,19 @@ build_and_run agxw-contract \
     "$root/core/agxw_contract.c" \
     "$root/tests/AgxwContractTests.c"
 
+# Page-table translation. -I into AppleAgxGpu's UAT core on purpose: this layer
+# translates for that core rather than reimplementing it, and building against
+# the real header is what proves the seam.
+build_and_run agxw-paging \
+    -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+    "$root/core/agxw_paging.c" \
+    "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+    "$root/tests/AgxwPagingTests.c"
+
+# INF gate. Catches structurally invalid registry data that is syntactically
+# fine -- see the script's header for the REG_MULTI_SZ bug it exists to prevent.
+python3 "$root/tests/check-inf-umd-registration.py"
+
 if command -v clang >/dev/null 2>&1; then
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -38,4 +51,13 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwContractTests.c" \
         -o "$out/agxw-contract-sanitize"
     "$out/agxw-contract-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" -I "$root/../AppleAgxGpu/cores/agx-uat-core" \
+        "$root/core/agxw_paging.c" \
+        "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
+        "$root/tests/AgxwPagingTests.c" \
+        -o "$out/agxw-paging-sanitize"
+    "$out/agxw-paging-sanitize"
 fi

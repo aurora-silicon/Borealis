@@ -60,6 +60,7 @@ cflags=(
     /I "$sdk_include/shared"
     /I "$sdk_include/ucrt"
     /I "$driver_dir/core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core"
     /I "$driver_dir/km"
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
@@ -80,6 +81,8 @@ sources=(
     "$driver_dir/km/AppleAgxWddmCaps.c"
     "$driver_dir/km/AppleAgxWddmEscape.c"
     "$driver_dir/core/agxw_contract.c"
+    "$driver_dir/core/agxw_paging.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core/agx_uat.c"
 )
 
 objs=()
