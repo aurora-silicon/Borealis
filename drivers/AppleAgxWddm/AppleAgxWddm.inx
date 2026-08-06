@@ -35,8 +35,9 @@ AppleAgxWddm_UMD    = 13
 1 = %DiskName%,,,""
 
 [SourceDisksFiles]
-AppleAgxWddm.sys = 1,,
-AuroraD3D11.dll  = 1,,
+AppleAgxWddm.sys    = 1,,
+AuroraD3D11.dll     = 1,,
+AuroraD3D11_x86.dll = 1,,
 
 [Manufacturer]
 %StdMfg% = Standard,NT$ARCH$.10.0...26100
@@ -55,7 +56,8 @@ AppleAgxWddm.sys
 ; points at a file in the driver store, so the INF must CopyFiles it and the
 ; CDF must cover it, or the package fails INF validation.
 [AppleAgxWddm_UMD]
-AuroraD3D11.dll
+AuroraD3D11.dll,,,0
+AuroraD3D11_x86.dll,,,0
 
 [AppleAgxWddm_Device.NT.Services]
 AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
@@ -102,17 +104,49 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 ; catalogued, so a D3D9 attempt fails locally at GetProcAddress for an entry
 ; point we do not export, rather than on a name that resolves to nothing.
 ;
-; No DX12 entry: there is no D3D12 UMD yet. Keep this to exactly three strings
-; and no empty ones -- tests/check-inf-umd-registration.py enforces both, and
-; the index set is pinned as AGXW_UMD_REGISTERED_INDEX_MASK in
-; core/agxw_contract.h, which task #9 pins against on their side.
+; NATIVE vs WOW ARE DIFFERENT BINARIES AND MUST NEVER NAME THE SAME FILE.
+; `UserModeDriverName` is loaded by native ARM64 (and, through the ARM64X
+; forwarder, x64-emulated) applications. `UserModeDriverNameWow` is loaded by
+; 32-bit x86 emulated applications. An ARM64X image is PE32+ and has NO 32-bit
+; view, so a native ARM64 DLL can never satisfy an emulated x86 app: naming the
+; same file in both would leave every emulated app without a UMD. This INF had
+; that bug; task #9 found it.
 ;
-; The DLL name must match Mesa's -Dgallium-d3d10-dll-name=AuroraD3D11 exactly,
-; and must match the CopyFiles entry above.
+; The four-binary shape below mirrors the shipped UTM/virtio-gpu ARM64 package
+; (reference-utm-neptune-kmd, viogpu/viogpu3d/viogpu3d.inx:102 and
+; viogpu3d.vcxproj:509-598), which is the only ARM64 WDDM UMD packaging known
+; to work on this OS:
+;
+;   AuroraD3D11.dll      code-less ARM64X forwarder -- the ONLY name in the
+;                        registry for native; the loader resolves it to the
+;                        arm64 or arm64ec view per caller
+;   AuroraD3D11_arm64.dll   native ARM64 implementation
+;   AuroraD3D11_ec.dll      ARM64EC implementation, for x64-emulated apps
+;   AuroraD3D11_x86.dll     separate x86 PE32 build, for WOW
+;
+; Until the ARM64X/EC/x86 builds exist, only AuroraD3D11.dll is produced and the
+; _arm64/_ec/_x86 members are absent -- so an emulated app still gets no UMD,
+; but it gets that from a MISSING file rather than from a wrong-architecture
+; one, which fails cleanly and diagnosably instead of silently.
+;
+; %13%\ (the DriverStore dirid) is used rather than a bare filename, matching
+; the prior art. Note dirid 13 has NO WoW64 redirection, so the 32-bit UMD
+; shares a directory with the 64-bit one -- hence the distinct _x86 name. dirid
+; 13 also forbids renaming in CopyFiles, so that rename must happen at BUILD
+; time, not here.
+;
+; No DX12 entry: there is no D3D12 UMD. Both values must carry the SAME number
+; of entries and no empty ones -- tests/check-inf-umd-registration.py enforces
+; that, the distinctness rule above, and agreement with the index set pinned as
+; AGXW_UMD_REGISTERED_INDEX_MASK in core/agxw_contract.h.
+;
+; OPEN, to be agreed with task #9 through the orchestrator: entry count. The
+; prior art registers FOUR (through DX12) at one filename; we register three.
+; The two INFs must not diverge on this.
 ;
 [AppleAgxWddm_SoftwareDeviceSettings]
-HKR,, UserModeDriverName,    %REG_MULTI_SZ%, "AuroraD3D11.dll", "AuroraD3D11.dll", "AuroraD3D11.dll"
-HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, "AuroraD3D11.dll", "AuroraD3D11.dll", "AuroraD3D11.dll"
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, %13%\AuroraD3D11_x86.dll,%13%\AuroraD3D11_x86.dll,%13%\AuroraD3D11_x86.dll
 ; Render-only adapter: no display, so no VidPN-related settings are published.
 HKR,, RenderOnlyAdapter,     %REG_DWORD%,    1
 

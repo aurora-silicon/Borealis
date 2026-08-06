@@ -1380,14 +1380,30 @@ after load via `pfnGetSupportedVersions`. The steps are independent.
 indices**:
 
 ```ini
-HKR,, UserModeDriverName,     %REG_MULTI_SZ%, "AuroraD3D11.dll"
-HKR,, UserModeDriverNameWow,  %REG_MULTI_SZ%, "AuroraD3D11.dll"
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, %13%\AuroraD3D11_x86.dll,%13%\AuroraD3D11_x86.dll,%13%\AuroraD3D11_x86.dll
 ```
 
-with the DX10 entry first and the DX11 entry second in the `REG_MULTI_SZ`
-ordering, so index 1 and index 2 both resolve. It costs nothing and gives two
-independent chances for one registry value to be right — which, given that
-nobody here has ever seen this bind, is worth having.
+**`UserModeDriverName` and `UserModeDriverNameWow` name DIFFERENT binaries and
+must never be the same file.** Native is loaded by ARM64 applications; `Wow` is
+loaded by 32-bit x86 emulated ones, and an ARM64X image is PE32+ with no 32-bit
+view, so a native DLL can never satisfy an emulated app. This document and the
+INF both had them identical until task #9 caught it; both are now gated by
+`tests/check-inf-umd-registration.py`. The full four-binary shape (ARM64X
+forwarder, arm64, arm64ec, x86 PE32) is documented in `AppleAgxWddm.inx`.
+
+**The DLL name is a contract-level agreement, not a build-flag consequence.**
+It was previously justified by Mesa's `-Dgallium-d3d10-dll-name`; task #9 has
+since moved off a Gallium frontend, so that derivation is void. The name is now
+simply agreed, and any change to it must go through the orchestrator so this
+INF, task #9's fragment, and the catalogue stay in step.
+
+**Nothing else in this contract assumed a Gallium consumer.** Everything below
+the D3DKMT line — allocation, GPU VA, sync, submission, escapes — is frontend-
+agnostic by construction, because D3DKMT sits below any UMD architecture. The
+remaining Mesa references in this document are all to the *AGX* side
+(`asahi_drm.h`, `AGX_BO_*`, `params_global`), which is task #11's winsys and is
+unaffected.
 
 This is pinned in the contract header as `AGXW_UMD_REGISTERED_INDEX_MASK` and
 host-tested, so the INF and the expectation cannot drift apart silently.
