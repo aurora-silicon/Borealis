@@ -131,14 +131,32 @@ class BootManager:
         mu_artifacts: Path | None,
     ) -> tuple[Path, Path]:
         if m1n1_artifacts is None:
-            candidates = sorted(
-                self.target.m1n1_output.glob("*/artifacts"),
-                key=lambda path: path.stat().st_mtime,
-                reverse=True,
-            )
-            if not candidates:
+            # Resolve through the builder, never by globbing.
+            #
+            # MEASURED 2026-08-06: this used `glob("*/artifacts")`, one level
+            # deep, but every build since 08-03 writes
+            # `<commit>/<contenthash>/artifacts` -- two levels. The one-level
+            # glob matched only 3 legacy pre-fingerprint directories, all from
+            # 2026-08-02, and picked the newest by mtime; the two-level glob
+            # matches 51. So `boot start` silently ran an Aug-2 binary.
+            #
+            # That single bug produced two unrelated-looking catastrophes:
+            # `--gpu-initdata` failing with "Reply error: Bad Command" (that
+            # build predates P_GPU_INITDATA_FILL), and a CLOCK_WATCHDOG_TIMEOUT
+            # 0x101 (it predates hv_timer_reflect_guest_repost, so the HAL's
+            # x1=0x101 REPOST_V fell through and the timer generation was
+            # stranded, killing that CPU's clock permanently).
+            #
+            # `abg m1n1 artifact` was always correct -- the builder and the
+            # booter simply disagreed about which artifact existed. Use the one
+            # resolver so they cannot diverge again, and fail closed.
+            from .m1n1_build import M1N1Builder
+
+            resolved = M1N1Builder(self.config).artifact()
+            path = resolved.get("path") if isinstance(resolved, dict) else None
+            if not path:
                 raise FileNotFoundError("no built m1n1 artifact; run `abg boot prepare`")
-            m1n1_artifacts = candidates[0]
+            m1n1_artifacts = Path(path)
         if mu_artifacts is None:
             candidates = sorted(
                 (self.target.mu_output / profile).glob("*/artifacts"),
