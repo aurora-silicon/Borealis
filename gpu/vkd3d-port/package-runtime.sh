@@ -32,7 +32,12 @@ esac
     print -u2 "missing catalog verification inputs"; exit 2
 }
 
-honeykrisp=$build_root/honeykrisp-windows/$target
+# Which Honeykrisp ICD build feeds this bundle.  The default is the AGXKMD
+# backend, which is the configuration that has enumerated a physical device on
+# hardware.  honeykrisp-d3dkmt-windows is the D3DKMT build (patch 0014); it
+# requires a functioning AppleAgxWddm miniport and enumerates nothing without
+# one, so it is never the default here.
+honeykrisp=$build_root/${HONEYKRISP_COMPONENT:-honeykrisp-windows}/$target
 loader=$build_root/vulkan-loader-windows/$target
 vkd3d=$build_root/vkd3d-proton-windows/$target
 dxgi=$build_root/dxvk-dxgi-windows/$target

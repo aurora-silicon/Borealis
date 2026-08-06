@@ -95,6 +95,47 @@ def validate_dxbc(path: pathlib.Path, expected_hash: str) -> None:
             raise ValueError(f"truncated DXBC chunk: {path.name}")
 
 
+def validate_icd_manifest(path: pathlib.Path) -> None:
+    """Check the ICD manifest the Vulkan loader will actually read.
+
+    The interesting failure this exists for was MEASURED on J414s on
+    2026-08-05: a manifest saying "../bin/vulkan_asahi.dll" made every
+    vkCreateInstance fail with LoadLibrary error 87 (ERROR_INVALID_PARAMETER).
+    The cause is in the loader, not in Windows: Vulkan-Loader's
+    combine_manifest_directory_and_library_path() only prepends the manifest's
+    own directory when library_path contains the *platform* DIRECTORY_SYMBOL,
+    which is '\\' on Windows.  A path written with '/' therefore looks like a
+    bare filename to that function, is passed through untouched, and reaches
+    LoadLibrary as a relative POSIX path.
+
+    So: reject POSIX separators outright, and reject a bare filename (which
+    would load whatever vulkan_asahi.dll happens to be on the system library
+    search path, not this bundle's).
+    """
+    icd = json.loads(path.read_text(encoding="utf-8")).get("ICD", {})
+    library_path = icd.get("library_path")
+    if not isinstance(library_path, str) or not library_path:
+        raise ValueError(f"missing ICD library_path: {library_path!r}")
+    if "/" in library_path:
+        raise ValueError(
+            f"ICD library_path uses POSIX separators: {library_path!r}; the "
+            "Vulkan loader will not join it with the manifest directory and "
+            "LoadLibrary rejects it with ERROR_INVALID_PARAMETER (87)")
+    if "\\" not in library_path:
+        raise ValueError(
+            f"ICD library_path is a bare filename: {library_path!r}; the "
+            "loader would search the system library path, not this bundle")
+    if library_path not in (
+        "..\\bin\\vulkan_asahi.dll",
+    ) and not library_path[1:3] == ":\\":
+        raise ValueError(
+            f"unexpected ICD library_path: {library_path!r}; expected this "
+            "bundle's relative layout or an absolute Windows path")
+    arch_field = icd.get("library_arch")
+    if arch_field not in (None, "64"):
+        raise ValueError(f"ICD library_arch is not 64-bit: {arch_field!r}")
+
+
 def validate(root: pathlib.Path, arch: str) -> None:
     if not root.is_dir():
         raise ValueError(f"bundle directory does not exist: {root}")
@@ -116,10 +157,7 @@ def validate(root: pathlib.Path, arch: str) -> None:
     for relative in required_pe:
         validate_pe(root / relative, MACHINES[arch])
 
-    icd = json.loads((root / "icd/asahi_icd.json").read_text(encoding="utf-8"))
-    library_path = icd.get("ICD", {}).get("library_path")
-    if library_path != "../bin/vulkan_asahi.dll":
-        raise ValueError(f"unsafe ICD library_path: {library_path!r}")
+    validate_icd_manifest(root / "icd/asahi_icd.json")
 
     for name, expected in DXIL_HASHES.items():
         validate_dxbc(root / "shaders" / name, expected)

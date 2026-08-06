@@ -55,8 +55,18 @@ come from Microsoft's D3D12 implementation or another installed Vulkan ICD.
 
 ## Layout
 
-The ICD manifest uses `../bin/vulkan_asahi.dll`, so keep `bin/` and `icd/`
-together. vkd3d-proton and DXVK also expect their DLLs to remain side by side.
+The ICD manifest uses `..\bin\vulkan_asahi.dll` — **Windows separators, not
+POSIX ones**. This is load-bearing, and was measured the hard way on J414s on
+2026-08-05: with `../bin/vulkan_asahi.dll` every `vkCreateInstance` failed with
+`LoadLibrary` error 87. Vulkan-Loader's
+`combine_manifest_directory_and_library_path()` only prepends the manifest's
+own directory when `library_path` contains the platform `DIRECTORY_SYMBOL`
+(`'\'` on Windows), so a `/` path is treated as a bare filename, passed through
+unmodified, and handed to `LoadLibrary` as a relative POSIX path. Keep `bin/`
+and `icd/` together, or replace the value with an absolute Windows path.
+`validate-runtime-bundle.py` rejects both regressions.
+
+vkd3d-proton and DXVK also expect their DLLs to remain side by side.
 `shaders/` contains the exact hash-pinned DXIL containers; `golden/` documents
 the reference oracle classes. The `symbols/` directory is for debugging and
 should not be placed on an application DLL search path.
