@@ -14,6 +14,20 @@ It **installs nothing**. Copy `bin/` next to an executable and Windows'
 app-local DLL search finds these before System32's. No registry write, no
 signed driver, no elevation.
 
+## This bundle is app-local ONLY
+
+The DLLs here are named `d3d11.dll` and `dxgi.dll` on purpose: the colliding
+names *are* the mechanism, because Windows resolves a DLL next to the
+executable before System32's. That also means **these must never be loaded
+inside a D3D process** — e.g. from a user-mode display driver. There,
+`d3d11.dll` already resolves to the runtime that loaded you, so
+`D3D11CreateDevice` re-enters the runtime, it re-selects the UMD, and the
+factory is called again: unbounded recursion on the first device create.
+
+`build-d3d11-windows.sh arm64 umd` builds the other shape —
+`dxvk_d3d11.dll` + `dxvk_dxgi.dll`, with d3d11 bound to DXVK's own DXGI rather
+than the system one — for that case. See `patches/0001-umd-safe-module-names.patch`.
+
 ## The pairing rule
 
 `d3d11.dll` and `dxgi.dll` ship together, always. DXVK's `d3d11.dll`

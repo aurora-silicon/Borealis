@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Thu, 6 Aug 2026 01:10:00 -0400
+Subject: [PATCH] build: UMD-safe module names and DXVK's own DXGI
+
+"DXVK cross-builds for aarch64 with zero patches" is true for an APP-LOCAL
+deployment and false for anything loaded inside a D3D process. Two defects,
+both fatal, neither visible app-local:
+
+1. meson.build:128 sets dxvk_name_prefix = '' on the Windows branch (the
+   other branch sets 'dxvk_'), so a stock Windows build emits d3d11.dll and
+   dxgi.dll -- the names of the runtime that loads a UMD. Inside a UMD the
+   runtime is already in the process, so resolving "d3d11.dll" returns the
+   loaded module: D3D11CreateDevice re-enters the runtime, it re-selects the
+   UMD, and the factory is called again. Unbounded recursion on the first
+   device create.
+
+2. src/d3d11/meson.build:73 uses lib_dxgi -- cpp.find_library('dxgi'),
+   meson.build:108 -- so DXVK's d3d11 binds the SYSTEM DXGI, which enumerates
+   dxgkrnl adapters instead of Vulkan devices. The non-Windows branch four
+   lines below already uses dxgi_dep for exactly this reason; Windows should
+   too.
+
+A third change is required and is the one that actually decides the import
+table: src/d3d11/d3d11.def and src/dxgi/dxgi.def open with `LIBRARY D3D11.DLL`
+and `LIBRARY DXGI.DLL`. That directive names the module in the generated
+import library, so renaming the output file alone would still leave
+dxvk_d3d11.dll importing DXGI.DLL -- the system one -- and defect 2 would
+survive its own fix. VERIFIED after this patch: dxvk_d3d11.dll's import table
+names dxvk_dxgi.dll and contains no dxgi.dll entry.
+
+This is a separate build configuration, not a replacement. App-local
+deployment REQUIRES the colliding names -- that is the mechanism by which the
+DLL next to the executable wins -- so gpu/dxvk-port/build-d3d11-windows.sh
+keeps the unpatched tree as its default and applies this only for `umd`.
+---
+ meson.build             | 11 ++++++++++-
+ src/d3d11/d3d11.def     |  2 +-
+ src/d3d11/meson.build   |  7 ++++++-
+ src/dxgi/dxgi.def       |  2 +-
+ 4 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 032e75e..786c831 100644
+--- a/meson.build
++++ b/meson.build
+@@ -125,7 +125,16 @@ if platform == 'windows'
+     )
+   endif
+ 
+-  dxvk_name_prefix = ''
++  # Aurora: DO NOT emit d3d11.dll/dxgi.dll from this configuration.
++  #
++  # Those are the names of the D3D runtime itself.  Inside a user-mode display
++  # driver the runtime is ALREADY in the process, so resolving "d3d11.dll"
++  # returns the loaded runtime, D3D11CreateDevice re-enters it, it re-selects
++  # the UMD, and the factory is called again -- unbounded recursion on the
++  # first device create.  App-local deployment wants the colliding names and
++  # gets them from the unpatched tree; anything loaded *inside* a D3D process
++  # must not collide.
++  dxvk_name_prefix = 'dxvk_'
+   compiler_args += ['-DDXVK_WSI_WIN32']
+ else
+   dxvk_abi_version = '0'
+diff --git a/src/d3d11/d3d11.def b/src/d3d11/d3d11.def
+index d406ba0..2db017a 100644
+--- a/src/d3d11/d3d11.def
++++ b/src/d3d11/d3d11.def
+@@ -1,4 +1,4 @@
+-LIBRARY D3D11.DLL
++LIBRARY DXVK_D3D11.DLL
+ EXPORTS  
+     D3D11CoreCreateDevice @18
+     D3D11CreateDevice @22
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index 3bf964e..0881517 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -70,7 +70,12 @@ d3d11_ld_args      = []
+ d3d11_link_depends = []
+ 
+ if platform == 'windows'
+-  d3d11_dxgi_deps = [ lib_gdi32, lib_dxgi ]
++  # Aurora: link DXVK's own DXGI, not the system import library.
++  # cpp.find_library('dxgi') (meson.build:108) binds the system DXGI, which
++  # enumerates dxgkrnl adapters -- so DXVK's d3d11 would be handed adapters
++  # that are not its Vulkan devices.  The non-Windows branch below already
++  # uses dxgi_dep for exactly this reason.
++  d3d11_dxgi_deps = [ lib_gdi32, dxgi_dep ]
+ else
+   d3d11_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'd3d11.sym') ]
+   d3d11_link_depends += files('d3d11.sym')
+diff --git a/src/dxgi/dxgi.def b/src/dxgi/dxgi.def
+index c550957..3b09c4e 100644
+--- a/src/dxgi/dxgi.def
++++ b/src/dxgi/dxgi.def
+@@ -1,4 +1,4 @@
+-LIBRARY DXGI.DLL
++LIBRARY DXVK_DXGI.DLL
+ EXPORTS  
+     CreateDXGIFactory @9
+     CreateDXGIFactory1 @10

@@ -18,6 +18,18 @@ dxvk_pin=1a5919b7edd111887648d1e8bf0c32733e2e00d3
 toolchains=${TOOLCHAINS:?set TOOLCHAINS}
 build_root=${BUILD_ROOT:-$project_dir/build}
 target=${1:-arm64}
+# Which deployment shape.  These are NOT interchangeable, and the difference
+# is the module names:
+#
+#   applocal (DEFAULT)  stock DXVK, zero patches -> d3d11.dll + dxgi.dll.
+#                       The colliding names ARE the mechanism: Windows finds
+#                       the DLL next to the executable before System32's.
+#
+#   umd                 patched -> dxvk_d3d11.dll + dxvk_dxgi.dll, with d3d11
+#                       bound to DXVK's own DXGI.  For anything loaded INSIDE
+#                       a D3D process, where "d3d11.dll" already resolves to
+#                       the runtime and using that name recurses forever.
+variant=${2:-${DXVK_VARIANT:-applocal}}
 
 case $target in
     arm64)
@@ -31,7 +43,22 @@ case $target in
         pe_machine=AMD64
         ;;
     *)
-        print -u2 "usage: $0 [arm64|x64]"
+        print -u2 "usage: $0 [arm64|x64] [applocal|umd]"
+        exit 2
+        ;;
+esac
+
+case $variant in
+    applocal)
+        out_component=dxvk-d3d11-windows
+        dll_prefix=
+        ;;
+    umd)
+        out_component=dxvk-d3d11-umd-windows
+        dll_prefix=dxvk_
+        ;;
+    *)
+        print -u2 "usage: $0 [arm64|x64] [applocal|umd]"
         exit 2
         ;;
 esac
@@ -85,7 +112,7 @@ if [[ ! -f $scratch/meson.build ]]; then
     done < <(print -r -- "$submodule_status")
 
     patch_list=()
-    if [[ -d $port/patches ]]; then
+    if [[ $variant == umd && -d $port/patches ]]; then
         patch_list=($port/patches/*.patch(N))
     fi
     for p in "$patch_list[@]"; do
@@ -106,16 +133,16 @@ if [[ ! -f $build_dir/build.ninja ]]; then
     "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
         -Denable_d3d8=false -Denable_d3d9=false
 fi
-"$ninja" -C "$build_dir" src/dxgi/dxgi.dll src/d3d11/d3d11.dll
+"$ninja" -C "$build_dir" "src/dxgi/${dll_prefix}dxgi.dll" "src/d3d11/${dll_prefix}d3d11.dll"
 
-out=$build_root/dxvk-d3d11-windows/$target
+out=$build_root/$out_component/$target
 mkdir -p "$out/bin" "$out/symbols"
 for name in dxgi d3d11; do
-    dll=$build_dir/src/$name/$name.dll
+    dll=$build_dir/src/$name/$dll_prefix$name.dll
     [[ -f $dll ]] || { print -u2 "missing DXVK artifact: $dll"; exit 3; }
-    cp "$dll" "$out/symbols/$name.unstripped.dll"
-    cp "$dll" "$out/bin/$name.dll"
-    "$strip" "$out/bin/$name.dll"
+    cp "$dll" "$out/symbols/$dll_prefix$name.unstripped.dll"
+    cp "$dll" "$out/bin/$dll_prefix$name.dll"
+    "$strip" "$out/bin/$dll_prefix$name.dll"
 done
 
 check_machine_and_exports() {
@@ -134,14 +161,14 @@ check_machine_and_exports() {
     done
 }
 
-check_machine_and_exports "$out/bin/dxgi.dll" \
+check_machine_and_exports "$out/bin/${dll_prefix}dxgi.dll" \
     CreateDXGIFactory CreateDXGIFactory1 CreateDXGIFactory2 \
     DXGIDeclareAdapterRemovalSupport DXGIGetDebugInterface1
-check_machine_and_exports "$out/bin/d3d11.dll" \
+check_machine_and_exports "$out/bin/${dll_prefix}d3d11.dll" \
     D3D11CreateDevice D3D11CreateDeviceAndSwapChain \
     D3D11CoreCreateDevice D3D11On12CreateDevice
 
-for dll in "$out/bin/dxgi.dll" "$out/bin/d3d11.dll"; do
+for dll in "$out/bin/${dll_prefix}dxgi.dll" "$out/bin/${dll_prefix}d3d11.dll"; do
     imports=$($objdump -p "$dll")
     if print -r -- "$imports" | rg -qi \
         'DLL Name: (libwinpthread|libgcc|libstdc\+\+)'; then
@@ -153,6 +180,41 @@ for dll in "$out/bin/dxgi.dll" "$out/bin/d3d11.dll"; do
     cat "$out/${dll:t:r}-imports.txt"
 done
 
+# The whole point of the umd variant is that these DLLs cannot be confused
+# with the runtime, so assert it on the produced binaries rather than trusting
+# the patch to have worked.  A rename that leaves the .def LIBRARY directive
+# alone still emits an import table naming DXGI.DLL, which is the exact bug
+# this variant exists to remove.
+if [[ $variant == umd ]]; then
+    d3d11_imports=$($objdump -p "$out/bin/dxvk_d3d11.dll" |
+        sed -n 's/^[[:space:]]*DLL Name: //p')
+    if print -r -- "$d3d11_imports" | rg -qix 'dxgi\.dll'; then
+        print -u2 "dxvk_d3d11.dll still imports the SYSTEM dxgi.dll:"
+        print -u2 -- "$d3d11_imports"
+        exit 3
+    fi
+    if ! print -r -- "$d3d11_imports" | rg -qix 'dxvk_dxgi\.dll'; then
+        print -u2 "dxvk_d3d11.dll does not import dxvk_dxgi.dll:"
+        print -u2 -- "$d3d11_imports"
+        exit 3
+    fi
+    for forbidden in "$out/bin/d3d11.dll" "$out/bin/dxgi.dll"; do
+        [[ -e $forbidden ]] && {
+            print -u2 "umd variant emitted a runtime-colliding name: $forbidden"
+            exit 3
+        }
+    done
+else
+    # And the app-local variant must keep the colliding names, because that is
+    # how app-local resolution selects it at all.
+    for required in "$out/bin/d3d11.dll" "$out/bin/dxgi.dll"; do
+        [[ -f $required ]] || {
+            print -u2 "app-local variant is missing $required"
+            exit 3
+        }
+    done
+fi
+
 {
     print "DXVK commit: $dxvk_pin"
     print -r -- "DXVK version: $(rg -o "version : '[^']+'" "$scratch/meson.build" | head -1)"
@@ -163,7 +225,12 @@ done
     else
         print "Patches: none"
     fi
-    print "Build target: app-local D3D11 runtime replacement (d3d11.dll + dxgi.dll)"
+    print "Variant: $variant"
+    if [[ $variant == umd ]]; then
+        print "Build target: UMD-safe D3D11 (dxvk_d3d11.dll + dxvk_dxgi.dll, DXVK-internal DXGI)"
+    else
+        print "Build target: app-local D3D11 runtime replacement (d3d11.dll + dxgi.dll)"
+    fi
     print "Meson options: -Denable_d3d8=false -Denable_d3d9=false"
     print
     print "Submodules:"
