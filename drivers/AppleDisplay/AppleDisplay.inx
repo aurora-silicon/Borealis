@@ -11,7 +11,13 @@ Signature = "$WINDOWS NT$"
 Class = Display
 ClassGuid = {4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 07/29/2026,0.3.9.0
+; DriverVer must increase for every package that is meant to REPLACE an
+; installed one. PnP ranks candidates and keeps the driver it already has when
+; the challenger is not strictly better, so shipping an unchanged version makes
+; `pnputil /install` a silent no-op that looks exactly like a broken package.
+; 0.4.0.0 is the present-completion revision: swap retirement, the dcpep
+; callback fix, the non-storming ISR, the v3 scanout ABI, diagnostics v4.
+DriverVer = 08/06/2026,0.4.0.0
 CatalogFile = AppleDisplay.cat
 PnpLockdown = 1
 
