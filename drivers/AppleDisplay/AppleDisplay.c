@@ -179,16 +179,46 @@ static BOOLEAN AppleDisplayDcpTakeoverEnabled(
     ULONG Enabled = 0;
     NTSTATUS Status;
 
+    /*
+     * The gate lives in the Parameters SUBKEY of the driver software key,
+     * because that is where the INF's `HKR, Parameters, EnableDcpTakeover`
+     * puts it and what the README documents.
+     *
+     * This previously queried the value at the ROOT of the software key,
+     * which no INF or document ever writes. The default therefore came out
+     * right for the wrong reason -- the value was simply never found, so the
+     * takeover stayed off -- while the documented way to TURN IT ON could
+     * never have worked. That is the expensive kind of wrong: setting the
+     * documented key, booting, and seeing no DCP activity looks exactly like
+     * "the DCP path is broken" rather than "the knob was never read".
+     * tests/test_apple_display_takeover_gate.py now pins the two locations
+     * together.
+     */
     RtlInitUnicodeString(&ValueName, L"EnableDcpTakeover");
     Status = IoOpenDeviceRegistryKey(
-        Device->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_QUERY_VALUE,
-        &Key);
+        Device->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_READ, &Key);
     if (!NT_SUCCESS(Status)) {
         return FALSE;
     }
-    Status = ZwQueryValueKey(Key, &ValueName, KeyValuePartialInformation,
-                             Buffer, sizeof(Buffer), &ResultLength);
-    ZwClose(Key);
+    {
+        UNICODE_STRING SubKeyName;
+        OBJECT_ATTRIBUTES Attributes;
+        HANDLE ParametersKey = NULL;
+
+        RtlInitUnicodeString(&SubKeyName, L"Parameters");
+        InitializeObjectAttributes(&Attributes, &SubKeyName,
+                                   OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                                   Key, NULL);
+        Status = ZwOpenKey(&ParametersKey, KEY_QUERY_VALUE, &Attributes);
+        ZwClose(Key);
+        if (!NT_SUCCESS(Status)) {
+            return FALSE;
+        }
+        Status = ZwQueryValueKey(ParametersKey, &ValueName,
+                                 KeyValuePartialInformation, Buffer,
+                                 sizeof(Buffer), &ResultLength);
+        ZwClose(ParametersKey);
+    }
     if (!NT_SUCCESS(Status) || Value->Type != REG_DWORD ||
         Value->DataLength != sizeof(Enabled) ||
         ResultLength > sizeof(Buffer)) {
