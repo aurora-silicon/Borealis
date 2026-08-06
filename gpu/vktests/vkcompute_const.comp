@@ -1,0 +1,31 @@
+/*
+ * vkcompute_const.comp -- the control shader for `--mode const`.
+ *
+ * dst.v[i] = 0xC0FFEE00 + i, ignoring src entirely.
+ *
+ * The point is to split "the shader did not run / could not write" from "the
+ * shader could not read its input". If this writes and vkcompute.comp does
+ * not, the store path and the dispatch are fine and the load of src is the
+ * problem. The value is index-dependent so a partial or single-workgroup
+ * dispatch is visible rather than looking like a uniform success, and it has
+ * no arithmetic dependence on any buffer read.
+ *
+ * Regenerate with:
+ *   glslangValidator -V --vn vkcompute_const_spv -o vkcompute_const_comp.h vkcompute_const.comp
+ */
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly  buffer InBuf  { uint v[]; } src;
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf { uint v[]; } dst;
+
+layout(push_constant) uniform PC { uint n; } pc;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n)
+        return;
+    dst.v[i] = 0xC0FFEE00u + i;
+}

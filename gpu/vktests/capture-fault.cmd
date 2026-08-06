@@ -19,9 +19,19 @@ REM     PREVIOUS exit code.  This script uses delayed expansion throughout.
 setlocal enabledelayedexpansion
 
 set "HERE=%~dp0"
-set "OUT=%~1"
-if "%OUT%"=="" set "OUT=%TEMP%\vkfault-capture.txt"
-if exist "%OUT%" del "%OUT%"
+REM Output location. Prefer NTASI_CAPTURE_OUT (an environment variable is
+REM immune to cmd's argument parsing); then argv; then a default beside this
+REM script rather than under %TEMP%.
+REM
+REM Why not argv alone: over SSH the whole command line arrives as ONE string
+REM and cmd treats '=' as a token separator, so
+REM   capture-fault.cmd C:\Users\x\AppData\Local\Temp\out.txt
+REM parses fine but a caller-quoted "OUT=...\out.txt" form does not, and the
+REM %TEMP% default expands to a path that has tripped this already.
+set "OUT=%NTASI_CAPTURE_OUT%"
+if not defined OUT set "OUT=%~1"
+if not defined OUT set "OUT=%HERE%vkfault-capture.txt"
+if exist "%OUT%" del "%OUT%" >nul 2>&1
 
 set "EXE=%HERE%vkcompute-arm64.exe"
 if not exist "%EXE%" (
@@ -60,6 +70,23 @@ set "mesa_glthread=false"
 call :runexe
 set "MESA_NO_ASYNC_COMPILE="
 set "mesa_glthread="
+
+call :section "5b. ladder: fill (no shader at all)"
+echo $ vkcompute-arm64.exe -v --mode fill >> "%OUT%"
+"%EXE%" -v --mode fill >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+
+call :section "5c. ladder: const (dispatch writes 0xC0FFEE00+i, never reads src)"
+echo $ vkcompute-arm64.exe -v --mode const >> "%OUT%"
+"%EXE%" -v --mode const >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+
+call :section "5d. command-stream trace (agxdecode)"
+set "ASAHI_MESA_DEBUG=trace"
+echo $ ASAHI_MESA_DEBUG=trace vkcompute-arm64.exe -v --mode const >> "%OUT%"
+"%EXE%" -v --mode const >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+set "ASAHI_MESA_DEBUG="
 
 call :section "6. graphics pipeline instead of compute (vkcube --offscreen)"
 if exist "%HERE%vkcube-arm64.exe" (

@@ -48,6 +48,7 @@
 #include "vkmini.h"
 #include "vkfault.h"
 #include "vkcompute_comp.h"   /* static const uint32_t vkcompute_spv[] */
+#include "vkcompute_const_comp.h" /* vkcompute_const_spv[] -- --mode const */
 
 #define NUM_ELEMS   4096u     /* 64 workgroups of 64 invocations */
 #define LOCAL_SIZE  64u
@@ -88,6 +89,7 @@ DECL(vkCreateCommandPool); DECL(vkAllocateCommandBuffers);
 DECL(vkBeginCommandBuffer); DECL(vkEndCommandBuffer);
 DECL(vkCmdBindPipeline); DECL(vkCmdBindDescriptorSets); DECL(vkCmdPushConstants);
 DECL(vkCmdDispatch); DECL(vkCmdCopyBuffer); DECL(vkCmdPipelineBarrier);
+DECL(vkCmdFillBuffer); DECL(vkInvalidateMappedMemoryRanges);
 DECL(vkCreateFence); DECL(vkWaitForFences); DECL(vkQueueSubmit);
 DECL(vkDeviceWaitIdle);
 #undef DECL
@@ -183,12 +185,68 @@ static void barrier_buf(VkCommandBuffer cb, VkBuffer b,
     pfn_vkCmdPipelineBarrier(cb, srcStage, dstStage, 0, 0, NULL, 1, &bmb, 0, NULL);
 }
 
+/* Map a buffer's memory and report what is actually in it. Used on devIn and
+ * devOut, which are only readable at all because this device exposes a single
+ * host-visible memory type. */
+static void dump_buffer_state(VkDevice dev, struct buf *b, const char *what,
+                              VkDeviceSize bytes, int verbose)
+{
+    uint32_t *p = NULL;
+    VkResult r = pfn_vkMapMemory(dev, b->memory, 0, VK_WHOLE_SIZE, 0, (void **)&p);
+    if (r != VK_SUCCESS) {
+        printf("  %-7s : NOT MAPPABLE (%s)\n", what, vkres(r));
+        return;
+    }
+
+    VkMappedMemoryRange range;
+    memset(&range, 0, sizeof range);
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = b->memory;
+    range.offset = 0;
+    range.size = VK_WHOLE_SIZE;
+    pfn_vkInvalidateMappedMemoryRanges(dev, 1, &range);
+
+    const uint32_t n = (uint32_t)(bytes / sizeof(uint32_t));
+    uint32_t poison = 0, zero = 0, other = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (p[i] == 0xDEADBEEFu) poison++;
+        else if (p[i] == 0) zero++;
+        else other++;
+    }
+    printf("  %-7s : [0]=0x%08x [1]=0x%08x [n-1]=0x%08x   poison=%u zero=%u other=%u\n",
+           what, p[0], n > 1 ? p[1] : 0, p[n - 1], poison, zero, other);
+    if (verbose) {
+        printf("           first 8:");
+        for (uint32_t i = 0; i < 8 && i < n; i++) printf(" 0x%08x", p[i]);
+        printf("\n");
+    }
+    pfn_vkUnmapMemory(dev, b->memory);
+}
+
 /* ---- main -------------------------------------------------------------- */
 int main(int argc, char **argv)
 {
     int verbose = 0;
-    for (int i = 1; i < argc; i++)
+    /* Execution ladder. Each rung removes one thing from the previous one, so
+     * the first rung that works names the layer that is broken.
+     *   fill  : no shader at all -- vkCmdFillBuffer into devOut, then copy out.
+     *           Proves whether the command stream executes and whether the
+     *           transfer/copy path moves data.
+     *   const : dispatch a shader that writes 0xC0FFEE00+i and never reads
+     *           src. Proves whether the dispatch runs and whether stores land.
+     *   full  : the real workload, out[i] = in[i]*2+1 (default). */
+    enum { MODE_FULL, MODE_CONST, MODE_FILL } mode = MODE_FULL;
+    const char *mode_name = "full";
+    for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) verbose = 1;
+        else if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "fill"))       { mode = MODE_FILL;  mode_name = "fill"; }
+            else if (!strcmp(m, "const")) { mode = MODE_CONST; mode_name = "const"; }
+            else if (!strcmp(m, "full"))  { mode = MODE_FULL;  mode_name = "full"; }
+            else { printf("unknown --mode %s (fill|const|full)\n", m); return 2; }
+        }
+    }
 
     QueryPerformanceFrequency(&g_freq);
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -198,8 +256,11 @@ int main(int argc, char **argv)
     vkfault_install();
 
     printf("vkcompute -- SPIR-V compute execution + numerical verification\n");
-    printf("workload: out[i] = in[i] * 2 + 1, %u elements, local_size_x=%u\n\n",
-           NUM_ELEMS, LOCAL_SIZE);
+    printf("mode: %s -- %s\n", mode_name,
+           mode == MODE_FILL  ? "FillBuffer(devOut,0xCAFEBABE) then copy; NO shader"
+         : mode == MODE_CONST ? "dispatch writes 0xC0FFEE00+i, never reads src"
+                              : "out[i] = in[i] * 2 + 1");
+    printf("workload: %u elements, local_size_x=%u\n\n", NUM_ELEMS, LOCAL_SIZE);
 
     double t0 = now_ms();
 
@@ -316,6 +377,7 @@ int main(int argc, char **argv)
     GET(vkBeginCommandBuffer); GET(vkEndCommandBuffer);
     GET(vkCmdBindPipeline); GET(vkCmdBindDescriptorSets); GET(vkCmdPushConstants);
     GET(vkCmdDispatch); GET(vkCmdCopyBuffer); GET(vkCmdPipelineBarrier);
+    GET(vkCmdFillBuffer); GET(vkInvalidateMappedMemoryRanges);
     GET(vkCreateFence); GET(vkWaitForFences); GET(vkQueueSubmit);
 
     VkQueue queue = NULL;
@@ -362,18 +424,39 @@ int main(int argc, char **argv)
     for (uint32_t i = 0; i < NUM_ELEMS; i++) pout[i] = 0xDEADBEEFu;
     pfn_vkUnmapMemory(dev, hostOut.memory);
 
+    /* Poison devIn and devOut as well. Without this, "devIn is not poison"
+     * proves nothing -- fresh memory is usually zero, and zero is also what a
+     * failed copy leaves behind. Poisoning makes each buffer's state after the
+     * run a direct statement about which stage touched it. */
+    for (int which = 0; which < 2; which++) {
+        struct buf *b = which ? &devOut : &devIn;
+        uint32_t *pd = NULL;
+        if (pfn_vkMapMemory(dev, b->memory, 0, VK_WHOLE_SIZE, 0,
+                            (void **)&pd) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < NUM_ELEMS; i++) pd[i] = 0xDEADBEEFu;
+            pfn_vkUnmapMemory(dev, b->memory);
+        } else {
+            printf("note: %s is not host-visible; its state cannot be read back\n",
+                   which ? "devOut" : "devIn");
+        }
+    }
+
     /* --- shader module + descriptors + pipeline --- */
     VkShaderModuleCreateInfo smci;
     memset(&smci, 0, sizeof smci);
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize = sizeof vkcompute_spv;
-    smci.pCode = vkcompute_spv;
+    const uint32_t *shader_code =
+        (mode == MODE_CONST) ? vkcompute_const_spv : vkcompute_spv;
+    size_t shader_size =
+        (mode == MODE_CONST) ? sizeof vkcompute_const_spv : sizeof vkcompute_spv;
+    smci.codeSize = shader_size;
+    smci.pCode = shader_code;
     VkShaderModule sm = 0;
     t_a = now_ms();
     r = pfn_vkCreateShaderModule(dev, &smci, NULL, &sm);
     if (r != VK_SUCCESS) { printf("FAIL: vkCreateShaderModule -> %s\n", vkres(r)); return 9; }
     printf("shader module: created from %u bytes of SPIR-V (%.1f ms)\n",
-           (unsigned)sizeof vkcompute_spv, now_ms() - t_a);
+           (unsigned)shader_size, now_ms() - t_a);
 
     VkDescriptorSetLayoutBinding bind[2];
     memset(bind, 0, sizeof bind);
@@ -495,6 +578,17 @@ int main(int argc, char **argv)
 
     VkBufferCopy copy;
     copy.srcOffset = 0; copy.dstOffset = 0; copy.size = bytes;
+
+    if (mode == MODE_FILL) {
+        /* No shader, no descriptors, no dispatch: a pure transfer workload.
+         * If devOut still reads as poison after this, nothing in the command
+         * stream executed and the problem is below the compute layer
+         * entirely. */
+        pfn_vkCmdFillBuffer(cb, devOut.buffer, 0, bytes, 0xCAFEBABEu);
+        barrier_buf(cb, devOut.buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    } else {
     pfn_vkCmdCopyBuffer(cb, hostIn.buffer, devIn.buffer, 1, &copy);
     barrier_buf(cb, devIn.buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -509,6 +603,7 @@ int main(int argc, char **argv)
     barrier_buf(cb, devOut.buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    }
     pfn_vkCmdCopyBuffer(cb, devOut.buffer, hostOut.buffer, 1, &copy);
     barrier_buf(cb, hostOut.buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -516,8 +611,11 @@ int main(int argc, char **argv)
 
     r = pfn_vkEndCommandBuffer(cb);
     if (r != VK_SUCCESS) { printf("FAIL: vkEndCommandBuffer -> %s\n", vkres(r)); return 10; }
-    printf("command buffer: recorded (copy -> dispatch %u x %u -> copy)\n",
-           NUM_ELEMS / LOCAL_SIZE, LOCAL_SIZE);
+    if (mode == MODE_FILL)
+        printf("command buffer: recorded (mode=fill: FillBuffer(devOut, 0xCAFEBABE) -> copy)\n");
+    else
+        printf("command buffer: recorded (mode=%s: copy -> dispatch %u x %u -> copy)\n",
+               mode_name, NUM_ELEMS / LOCAL_SIZE, LOCAL_SIZE);
 
     /* --- submit + fence --- */
     VkFenceCreateInfo fci;
@@ -549,15 +647,45 @@ int main(int argc, char **argv)
     if (r != VK_SUCCESS) { printf("FAIL: vkWaitForFences -> %s\n", vkres(r)); return 11; }
     printf("fence: signalled after %.2f ms -- GPU work complete\n\n", t_done - t_wait);
 
-    /* --- verify --- */
+    /* --- what the GPU actually touched, before judging the result ---------
+     *
+     * This device reports ONE memory heap and ONE memory type (flags 0xf), so
+     * "devIn"/"devOut" are host-visible too and can be read directly. That
+     * turns a single "everything is poison" into a three-way split:
+     *
+     *   devIn  poison  -> the host->device copy never happened; nothing in the
+     *                     command stream ran, and the shader is irrelevant.
+     *   devIn  ok, devOut poison -> the dispatch did not write.
+     *   devOut ok, hostOut poison -> the device->host copy is the problem, or
+     *                     the CPU is reading a stale mapping.
+     *
+     * Also invalidate explicitly first. The type claims HOST_COHERENT so this
+     * should be unnecessary, and if it changes the answer then the coherency
+     * bit is a lie -- which is itself the finding. */
+    dump_buffer_state(dev, &devIn, "devIn", bytes, verbose);
+    dump_buffer_state(dev, &devOut, "devOut", bytes, verbose);
+
     r = pfn_vkMapMemory(dev, hostOut.memory, 0, VK_WHOLE_SIZE, 0, (void **)&pout);
     if (r != VK_SUCCESS) { printf("FAIL: vkMapMemory(hostOut, readback) -> %s\n", vkres(r)); return 12; }
+    {
+        VkMappedMemoryRange range;
+        memset(&range, 0, sizeof range);
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = hostOut.memory;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        VkResult ir = pfn_vkInvalidateMappedMemoryRanges(dev, 1, &range);
+        if (ir != VK_SUCCESS)
+            printf("note: vkInvalidateMappedMemoryRanges(hostOut) -> %s\n", vkres(ir));
+    }
 
     uint32_t bad = 0;
     uint32_t first_bad = 0, first_got = 0, first_want = 0;
     uint64_t sum = 0;
     for (uint32_t i = 0; i < NUM_ELEMS; i++) {
-        uint32_t want = i * 2u + 1u;
+        uint32_t want = (mode == MODE_FILL)  ? 0xCAFEBABEu
+                      : (mode == MODE_CONST) ? (0xC0FFEE00u + i)
+                                             : (i * 2u + 1u);
         sum += pout[i];
         if (pout[i] != want) {
             if (bad == 0) { first_bad = i; first_got = pout[i]; first_want = want; }
@@ -569,9 +697,13 @@ int main(int argc, char **argv)
     for (uint32_t i = 0; i < 8; i++) printf("%u ", pout[i]);
     printf("\nlast  4 : ");
     for (uint32_t i = NUM_ELEMS - 4; i < NUM_ELEMS; i++) printf("%u ", pout[i]);
-    /* sum(2i+1) for i in [0,N) == N*N */
-    printf("\nchecksum: %llu (expected %llu)\n\n", (unsigned long long)sum,
-           (unsigned long long)((uint64_t)NUM_ELEMS * NUM_ELEMS));
+    if (mode == MODE_FULL) {
+        /* sum(2i+1) for i in [0,N) == N*N */
+        printf("\nchecksum: %llu (expected %llu)\n\n", (unsigned long long)sum,
+               (unsigned long long)((uint64_t)NUM_ELEMS * NUM_ELEMS));
+    } else {
+        printf("\n\n");
+    }
 
     if (bad) {
         printf("  first mismatch at index %u: got %u (0x%08x), expected %u\n",
@@ -583,7 +715,7 @@ int main(int argc, char **argv)
     }
 
     pfn_vkUnmapMemory(dev, hostOut.memory);
-    printf("PASS: all %u elements correct (out[i] == in[i] * 2 + 1)\n", NUM_ELEMS);
+    printf("PASS: all %u elements correct (mode=%s)\n", NUM_ELEMS, mode_name);
     printf("total: %.1f ms\n", now_ms() - t0);
 
     pfn_vkDeviceWaitIdle(dev);

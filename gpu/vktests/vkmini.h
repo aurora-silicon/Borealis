@@ -107,6 +107,7 @@ typedef uint32_t VkBool32;
 #define VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO                43
 #define VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO                     14
 #define VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER                 44
+#define VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE                    6
 #define VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER                  45
 #define VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR             1000001000
 #define VK_STRUCTURE_TYPE_PRESENT_INFO_KHR                      1000001001
@@ -354,6 +355,14 @@ VKMINI_ASSERT_SIZE(VkBufferMemoryBarrier, 56);
 typedef struct { VkDeviceSize srcOffset, dstOffset, size; } VkBufferCopy;
 VKMINI_ASSERT_SIZE(VkBufferCopy, 24);
 
+/* Used to invalidate a host mapping before readback. The memory type this
+ * driver exposes claims HOST_COHERENT, so this should be a no-op -- which is
+ * exactly why it is worth issuing: if it changes what the CPU sees, the
+ * coherency bit is wrong. */
+typedef struct { uint32_t sType; const void *pNext; VkDeviceMemory memory;
+    VkDeviceSize offset; VkDeviceSize size; } VkMappedMemoryRange;
+VKMINI_ASSERT_SIZE(VkMappedMemoryRange, 40);
+
 typedef struct { uint32_t sType; const void *pNext; VkFlags flags;
     uint32_t imageType, format; VkExtent3D extent;
     uint32_t mipLevels, arrayLayers, samples, tiling, usage, sharingMode,
@@ -593,6 +602,8 @@ typedef void (__stdcall *PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, uint32_t,
 typedef void (__stdcall *PFN_vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void *);
 typedef void (__stdcall *PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 typedef void (__stdcall *PFN_vkCmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
+typedef void (__stdcall *PFN_vkCmdFillBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
+typedef VkResult (__stdcall *PFN_vkInvalidateMappedMemoryRanges)(VkDevice, uint32_t, const VkMappedMemoryRange *);
 typedef void (__stdcall *PFN_vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const void *, uint32_t, const VkBufferMemoryBarrier *, uint32_t, const void *);
 typedef void (__stdcall *PFN_vkCmdBeginRenderPass)(VkCommandBuffer, const VkRenderPassBeginInfo *, uint32_t);
 typedef void (__stdcall *PFN_vkCmdEndRenderPass)(VkCommandBuffer);
