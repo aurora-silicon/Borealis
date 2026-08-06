@@ -138,6 +138,54 @@ TestProvenWindowAllowsTheTopOfRamWord(void)
           "a proven window must allow the whole firmware image copy");
 }
 
+static void
+TestNativeTcmBackendSelection(void)
+{
+    struct apple_bcm_wifi_tcm_bounds bounds = ProvenBounds();
+
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_BAR2,
+          "a full derived RAM window inside BAR2 selects direct BAR2");
+    CHECK(AppleBcmWifiSelectTcmBackend(NULL) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "a missing geometry selects no route");
+    bounds.window_proven = 0;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "an underived RAM window selects no route");
+    bounds = ProvenBounds();
+    bounds.bar2_length = bounds.ram_base + bounds.ram_size - 1u;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "a translated BAR2 grant one byte short selects no route");
+    bounds = ProvenBounds();
+    bounds.ram_size = 0u;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "zero RAM selects no route");
+}
+
+static void
+TestMsiClaimSemantics(void)
+{
+    const uint32_t understood = 0x0000ffffu;
+
+    CHECK(AppleBcmWifiShouldClaimInterrupt(1, 1, 0u, understood),
+          "a dedicated MSI is claimed after firmware clears mailbox status");
+    CHECK(AppleBcmWifiShouldClaimInterrupt(1, 0, 0u, understood),
+          "a dedicated MSI does not depend on a BAR read");
+    CHECK(AppleBcmWifiShouldClaimInterrupt(1, 1, 0x80000000u, understood),
+          "a dedicated MSI cannot belong to a sharing partner");
+    CHECK(!AppleBcmWifiShouldClaimInterrupt(0, 1, 0u, understood),
+          "a shared line with zero status is not claimed");
+    CHECK(!AppleBcmWifiShouldClaimInterrupt(0, 0, 1u, understood),
+          "a shared line with an unreadable status is not claimed");
+    CHECK(!AppleBcmWifiShouldClaimInterrupt(0, 1, 0x80000000u, understood),
+          "a shared line with no understood bit is not claimed");
+    CHECK(AppleBcmWifiShouldClaimInterrupt(0, 1, 1u, understood),
+          "a shared line with an understood bit is claimed");
+}
+
 /*
  * The reset vector goes to TCM offset ZERO, outside [rambase, rambase+size)
  * -- brcmf_pcie_buscore_activate(), pcie.c:1900-1906. It is the one such
@@ -731,6 +779,8 @@ main(void)
 {
     TestUnprovenWindowRefusesTheAccessThatFroze();
     TestProvenWindowAllowsTheTopOfRamWord();
+    TestNativeTcmBackendSelection();
+    TestMsiClaimSemantics();
     TestResetVectorAtOffsetZeroIsAllowed();
     TestRamWindowLargerThanTheGrantedBarIsRefused();
     TestApertureEdgeArithmetic();

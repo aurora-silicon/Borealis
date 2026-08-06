@@ -100,7 +100,11 @@ class WifiPhaseSplitTests(unittest.TestCase):
     def setUp(self):
         source = WIFI_C.read_text()
         self.prepare = function_body(source, "AppleBcmWifiEvtPrepareHardwarePhysical")
+        self.d0 = function_body(source, "AppleBcmWifiEvtD0Entry")
         self.phase2 = function_body(source, "AppleBcmWifiStartInterruptDependentPhase")
+        self.boot = function_body(
+            source, "AppleBcmWifiBootFirmwareAfterInterruptConnect"
+        )
 
     def test_prepare_hardware_never_starts_the_datapath(self):
         """Posting buffers, unmasking the mailbox and ringing host-ready are
@@ -119,12 +123,56 @@ class WifiPhaseSplitTests(unittest.TestCase):
             )
             self.assertIn(call, self.phase2)
 
-    def test_ring_construction_stays_in_prepare_hardware(self):
-        """The split is at the first device-visible action, not earlier.
-        Allocating and describing rings touches no doorbell, so keeping it in
-        PrepareHardware keeps resource failures attributable to resources."""
-        self.assertIn("AppleBcmWifiHwInitRings", self.prepare)
-        self.assertNotIn("AppleBcmWifiHwInitRings", self.phase2)
+    def test_firmware_release_and_rings_wait_for_interrupt_connect(self):
+        """Firmware can signal boot by MSI, so CA7 release and every structure
+        discovered from the running image belong after IoConnectInterruptEx."""
+        for call in (
+            "AppleBcmWifiHwDownloadFirmware",
+            "AppleBcmWifiHwReadSharedInfo",
+            "AppleBcmWifiHwInitRings",
+        ):
+            self.assertNotIn(call, self.prepare)
+            self.assertIn(call, self.boot)
+        self.assertIn("AppleBcmWifiBootFirmwareAfterInterruptConnect", self.phase2)
+
+    def test_attach_reset_runs_in_d0_before_interrupt_connect(self):
+        """The passive/watchdog/passive attach reset must follow the real
+        device-power transition and precede pci.sys's interrupt connect."""
+        self.assertNotIn("AppleBcmWifiHwSetPassive", self.prepare)
+        self.assertIn("AppleBcmWifiHwSetPassive", self.d0)
+        self.assertNotIn("AppleBcmWifiHwSetPassive", self.boot)
+        self.assertIn("callbacks.EvtDeviceD0Entry =", WIFI_C.read_text())
+        self.assertIn("AppleBcmWifiPublishTelemetry", self.d0)
+
+        hardware = (ROOT / "drivers" / "AppleBcmWifi" /
+                    "AppleBcmWifiHardware.c").read_text()
+        attach = function_body(hardware, "AppleBcmWifiHwSetPassive")
+        first_passive = attach.index("AppleBcmWifiHwSetPassiveCores")
+        watchdog = attach.index("AppleBcmWifiHwWatchdogReset")
+        second_passive = attach.index(
+            "AppleBcmWifiHwSetPassiveCores", first_passive + 1)
+        sysmem_rearm = attach.index("AppleBcmWifiHwRearmSysMemDecoderForD0")
+        raminfo = attach.index("AppleBcmWifiHwRefreshRamInfoAfterReset")
+        self.assertLess(first_passive, watchdog)
+        self.assertLess(watchdog, second_passive)
+        self.assertLess(second_passive, sysmem_rearm)
+        self.assertLess(sysmem_rearm, raminfo)
+
+        rearm = function_body(
+            hardware, "AppleBcmWifiHwRearmSysMemDecoderForD0")
+        self.assertNotIn("AppleBcmWifiCoreReset", rearm)
+        self.assertNotIn("AppleBcmWifiCoreDisable", rearm)
+        self.assertGreaterEqual(rearm.count("AppleBcmWifiReadCoreState"), 2)
+        self.assertIn("if ((resetCtlPre & APPLE_BCM_WIFI_AI_RESET) != 0u)",
+                      rearm)
+        reset_write = rearm.index(
+            "hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL")
+        reset_guard = rearm.index(
+            "if ((resetCtlPre & APPLE_BCM_WIFI_AI_RESET) != 0u)")
+        self.assertLess(reset_guard, reset_write)
+        self.assertIn("APPLE_BCM_WIFI_AI_IOCTL_FGC |", rearm)
+        self.assertNotIn("TcmRead", rearm)
+        self.assertNotIn("TcmWrite", rearm)
 
     def test_prepare_hardware_does_not_claim_completion(self):
         source = WIFI_C.read_text()
@@ -147,6 +195,124 @@ class WifiPhaseSplitTests(unittest.TestCase):
             "carveout as a corrupt handoff",
         )
         self.assertIn("AppleBcmWifiHwStop", release)
+
+    def test_power_domain_is_sampled_on_both_sides_of_the_attach_reset(self):
+        """The clock/power-domain bank is only useful as a DIFFERENCE.
+
+        A single reading of CLK_CTL/PWR_CTL proves nothing: the hypothesis is
+        that the domain behind BAR2 is gated in the Windows state and not in
+        the m1n1 live state. So the sample must bracket the attach reset --
+        one before, one after -- and be taken again at the instant the
+        aperture is either about to work or about to abort.
+        """
+        self.assertIn("APPLE_BCM_WIFI_POWER_SLOT_PREPARE", self.prepare)
+        self.assertIn("APPLE_BCM_WIFI_POWER_SLOT_D0_PRE", self.d0)
+        self.assertIn("APPLE_BCM_WIFI_POWER_SLOT_D0_POST", self.d0)
+        pre = self.d0.index("APPLE_BCM_WIFI_POWER_SLOT_D0_PRE")
+        reset = self.d0.index("AppleBcmWifiHwSetPassive")
+        post = self.d0.index("APPLE_BCM_WIFI_POWER_SLOT_D0_POST")
+        self.assertLess(pre, reset)
+        self.assertLess(reset, post)
+
+        hardware = (ROOT / "drivers" / "AppleBcmWifi" /
+                    "AppleBcmWifiHardware.c").read_text()
+        sampler = function_body(hardware, "AppleBcmWifiHwSamplePowerDomain")
+        self.assertIn("APPLE_BCM_WIFI_PCIE2_CLK_CTL", sampler)
+        self.assertIn("APPLE_BCM_WIFI_PCIE2_PWR_CTL", sampler)
+        self.assertIn("APPLE_BCM_WIFI_PCI_CFG_CLK_CTL_ST", sampler)
+        # Read-only until a dead-vs-live difference is measured. A write here
+        # would be one more untested reset choreography.
+        for banned in ("Pcie2Write32", "AppleBcmWifiBackplaneWrite32",
+                       "AppleBcmWifiConfigWrite32"):
+            self.assertNotIn(banned, sampler)
+        # Nothing in the sampler may touch BAR2; that is the aperture under
+        # suspicion and the whole point is to observe it without provoking it.
+        for banned in ("TcmRead", "TcmWrite", "Context->Bar2"):
+            self.assertNotIn(banned, sampler)
+
+    def test_a_flushed_record_precedes_the_first_tcm_transaction(self):
+        """MEASURED 2026-08-06: a record that stopped at stage 9 with
+        tcm_gate NOT_REACHED could not distinguish "the download never ran"
+        from "the download ran and the machine died in it", because nothing
+        published between AppleBcmWifiHwRecordTcmPlan() and the first BAR2
+        access. Pin the flush that closes that window."""
+        hardware = (ROOT / "drivers" / "AppleBcmWifi" /
+                    "AppleBcmWifiHardware.c").read_text()
+        download = function_body(hardware, "AppleBcmWifiHwDownloadFirmware")
+        marker = download.index("APPLE_BCM_WIFI_DOWNLOAD_ARMED")
+        publish = download.index("AppleBcmWifiHwPublishTelemetryNow", marker)
+        sample = download.index("APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD")
+        copy = download.index("TcmCopyIn(Context, hw->RamBase")
+        self.assertLess(sample, marker)
+        self.assertLess(marker, publish)
+        self.assertLess(publish, copy,
+                        "the flush must precede the first BAR2 transaction, "
+                        "or a fault erases the evidence it exists to leave")
+
+    def test_the_direct_bar2_route_is_disarmed_by_default(self):
+        """MEASURED 2026-08-06: asserting TcmDecodeProven from arithmetic made
+        every boot end in an external abort inside HwRead32(), with the guest
+        hung at the hypervisor before SSH came up -- an experiment that
+        destroys its own instrumentation. The assertion must be gated on an
+        explicit registry arming value, and the record must be flushed before
+        the gate so a refused boot still returns its measurement."""
+        hardware = (ROOT / "drivers" / "AppleBcmWifi" /
+                    "AppleBcmWifiHardware.c").read_text()
+        probe = function_body(hardware, "AppleBcmWifiHwProbeTcmAperture")
+        self.assertEqual(probe.count("hw->TcmDecodeProven = TRUE"), 1)
+        # Match the CALL, not the prose: the block comment above the gate
+        # names the knob too, and indexing that would pass vacuously.
+        arm = probe.index("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 0u")
+        sample = probe.index("APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD")
+        flush = probe.index("AppleBcmWifiHwPublishTelemetryNow")
+        proven = probe.index("hw->TcmDecodeProven = TRUE")
+        self.assertLess(sample, arm)
+        self.assertLess(arm, proven,
+                        "the arming check must gate the assertion, not "
+                        "follow it")
+        self.assertLess(flush, proven,
+                        "a refused boot must have flushed its record")
+        self.assertIn("APPLE_BCM_WIFI_TCM_GATE_DIRECT_NOT_ARMED", probe)
+        self.assertIn("return STATUS_DEVICE_NOT_READY", probe)
+        # The default must be 0. A default of 1 would silently restore the
+        # machine-killing behaviour this gate exists to stop.
+        self.assertIn("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 0u", probe)
+
+    def test_native_tcm_sizing_matches_brcmfmac_attach_order(self):
+        """Cold BAR2 is not usable until REG_BAR2_CONFIG is written back.
+
+        Pin brcmf_pcie_attach()'s core selection and exact three-operation
+        transaction, plus its placement after fixed-aperture verification but
+        before download-state setup can touch TCM. The fixed +0x2000 alias
+        returns the register value but does not trigger this side effect.
+        """
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        sizing = function_body(source, "AppleBcmWifiHwSizeNativeTcmAperture")
+        enter = function_body(source, "AppleBcmWifiHwEnterDownloadState")
+
+        select = sizing.index("AppleBcmWifiSelectBackplaneWindow")
+        address = sizing.index(
+            "pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGADDR")
+        read = sizing.index(
+            "pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA", address)
+        writeback = sizing.index(
+            "pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA", read + 1)
+        self.assertLess(select, read)
+        self.assertLess(select, address)
+        self.assertLess(address, read)
+        self.assertLess(read, writeback)
+        self.assertIn("APPLE_BCM_WIFI_PCIE2_CFGREG_BAR2_CONFIG", sizing)
+        self.assertNotIn("Pcie2Write32Fixed", sizing)
+        self.assertNotIn("Pcie2Read32Fixed", sizing)
+        self.assertLess(
+            enter.index("AppleBcmWifiHwVerifyFixedPcie2Aperture"),
+            enter.index("AppleBcmWifiHwSizeNativeTcmAperture"),
+        )
+        self.assertLess(
+            enter.index("AppleBcmWifiHwSizeNativeTcmAperture"),
+            enter.index("hw->Reg.MailboxMask"),
+        )
 
 
 class BluetoothPhaseSplitTests(unittest.TestCase):

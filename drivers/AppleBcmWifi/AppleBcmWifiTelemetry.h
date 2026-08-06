@@ -41,6 +41,23 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v26 = 1232 bytes (the PCIe2 clock/power-domain sample block and the
+ *                    pre-download flush, appended 2026-08-06 after a record
+ *                    that stopped at stage 9 with tcm_gate NOT_REACHED turned
+ *                    out to be unable to say whether the download had run)
+ *  v25 = 1152 bytes (the forced D0 sys_mem decoder-rearm receipt, appended
+ *                    2026-08-05 after hardware proved direct BAR2 starts
+ *                    unbacked and the non-asserting FGC/CLK pulse plus
+ *                    deassertion of an inherited reset restores it)
+ *  v24 = 1128 bytes (the post-power-transition native-attach receipt,
+ *                    appended 2026-08-05 after TCM worked in PrepareHardware
+ *                    and disappeared at the first post-connect read)
+ *  v23 = 1112 bytes (the native TCM sizing receipt, appended 2026-08-05 after
+ *                    a cold start accepted the full posted firmware copy but
+ *                    external-aborted on the first BAR2+RamBase read. The
+ *                    required brcmf_pcie_attach() REG_BAR2_CONFIG write-back
+ *                    is now unconditional and its exact value/path are
+ *                    recorded.)
  *  v18 = 1048 bytes (the EROM address-descriptor capture and the pre-write
  *                    read sweep, appended 2026-08-02. v17 planned a route to
  *                    the firmware RAM from three inferences and no
@@ -137,7 +154,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 21u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 26u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -533,6 +550,15 @@ enum apple_bcm_wifi_tcm_gate {
      * that is the sweep doing its job.
      */
     APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_SWEEP_FAILED = 14,
+    /*
+     * 0.40.0.0. The direct-BAR2 route was selected by arithmetic and then
+     * REFUSED, because nothing has proven the endpoint decodes the address
+     * and the registry has not armed the destructive attempt. This is the
+     * shipped default and it is a healthy outcome: the devnode gets a
+     * problem code, the machine keeps running, and the record is readable
+     * over SSH afterwards -- which "external abort at BAR2 + RamBase" is not.
+     */
+    APPLE_BCM_WIFI_TCM_GATE_DIRECT_NOT_ARMED = 15,
 };
 
 /*
@@ -1776,11 +1802,164 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t sizing_quirk_step;
     uint32_t sizing_quirk_prior_step;
     uint32_t reserved17;
+
+    /* ---- Appended in version 22 (2026-08-05). ----
+     * The firmware boot interrupt is sampled around the CA7 release. Newer
+     * Broadcom firmware may clear MAILBOXINT before an MSI ISR reads it, so
+     * the delivery edge itself is the proof; a zero mailbox word is not a
+     * spurious interrupt in message-signaled mode. */
+    uint32_t firmware_boot_interrupts_before;
+    uint32_t firmware_boot_interrupts_after;
+    uint32_t firmware_boot_interrupt_observed;
+    uint32_t reserved18;
+
+    /* ---- Appended in version 23 (2026-08-05). ----
+     * Exact receipt for brcmf_pcie_attach()'s mandatory native TCM sizing
+     * transaction. The write is a write-back of the value just read; no BAR
+     * geometry constant is invented. windowed_core says config 0x80 selected
+     * PCIe2 before the indirect access, which is a required part of the
+     * hardware transaction: the fixed +0x2000 alias returns the same register
+     * value but was measured not to trigger the sizing side effect. */
+    uint32_t tcm_native_size_value;
+    uint32_t tcm_native_size_applied;
+    uint32_t tcm_native_size_windowed_core;
+    uint32_t reserved19;
+
+    /* ---- Appended in version 24 (2026-08-05). ----
+     * Persist the KMDF D0 boundary that separates resource preparation from
+     * interrupt connection. A machine that dies on the first post-connect TCM
+     * read can now prove whether the upstream attach reset ran after the real
+     * power transition, what it returned, and which state it entered from. */
+    uint32_t d0_entry_count;
+    int32_t d0_attach_status;
+    uint32_t d0_previous_state;
+    uint32_t d0_attach_complete;
+
+    /* ---- Appended in version 25 (2026-08-05). ----
+     * A wrapper's architectural up bits are not sufficient proof that the
+     * direct BAR2 TCM decoder survived the D0 transition. Record the explicit
+     * non-asserting FGC/CLK re-arm that establishes the decoder before the
+     * first BAR2 write, including the exact wrapper state on both sides and
+     * its terminal status. */
+    uint32_t d0_sys_mem_reinit_entered;
+    int32_t d0_sys_mem_reinit_status;
+    uint32_t d0_sys_mem_ioctl_before;
+    uint32_t d0_sys_mem_reset_ctl_before;
+    uint32_t d0_sys_mem_ioctl_after;
+    uint32_t d0_sys_mem_reset_ctl_after;
+
+    /* ---- Appended in version 26 (2026-08-06). ----
+     *
+     * THE POWER/CLOCK DOMAIN, WHICH NOTHING IN THIS PROJECT HAS EVER READ.
+     *
+     * "Wrapper reads up, decode dead" is the signature of a gated power
+     * domain: the AI wrapper registers answer from the always-on backplane
+     * while the SRAM array and the PCIe2 core's BAR2 claim logic sit behind a
+     * gate. m1n1's tracer -- written by watching macOS drive THIS silicon --
+     * names the fields at PCIe2 + 0x1e0/0x1e8
+     * (m1n1/proxyclient/hv/trace_wlan.py:244-276): CLK_CTL carries
+     * FORCEALP/FORCEHT/HAVEHT/BP_ON_HT, PWR_CTL carries PWRON_DMN0-4 and
+     * ST_DMN0-4, and config 0xA8 is the CLK_CTL_ST shadow. brcmfmac touches
+     * none of them, so this driver inherited a model with no power management
+     * in it at all.
+     *
+     * Four samples, because the question is a DIFFERENCE, not a value:
+     *   _prepare      end of PrepareHardware, before any power transition
+     *   _d0_pre       EvtDeviceD0Entry, before the native attach reset
+     *   _d0_post      EvtDeviceD0Entry, after the reset + sys_mem re-arm
+     *   _predownload  immediately before the first BAR2 TCM transaction
+     * If ST_DMN0-4 or HAVEHT differ between a live m1n1 read and the
+     * _predownload sample,
+     * the mechanism is found and the fix is a domain request rather than
+     * more reset choreography. If all four are identical to the m1n1 live
+     * state, the domain theory is dead and this block says so once and for
+     * all.
+     *
+     * The *_valid words are route receipts, not booleans: see
+     * APPLE_BCM_WIFI_POWER_DOMAIN_* below. A refusal must never be
+     * indistinguishable from a register that genuinely reads zero.
+     */
+    uint32_t clk_ctl_prepare;
+    uint32_t pwr_ctl_prepare;
+    uint32_t cfg_clk_ctl_st_prepare;
+    uint32_t power_domain_prepare_valid;
+
+    uint32_t clk_ctl_d0_pre;
+    uint32_t pwr_ctl_d0_pre;
+    uint32_t cfg_clk_ctl_st_d0_pre;
+    uint32_t power_domain_d0_pre_valid;
+
+    uint32_t clk_ctl_d0_post;
+    uint32_t pwr_ctl_d0_post;
+    uint32_t cfg_clk_ctl_st_d0_post;
+    uint32_t power_domain_d0_post_valid;
+
+    uint32_t clk_ctl_predownload;
+    uint32_t pwr_ctl_predownload;
+    uint32_t cfg_clk_ctl_st_predownload;
+    uint32_t power_domain_predownload_valid;
+
+    /*
+     * THE PUBLISH THAT CLOSES THE BLIND WINDOW.
+     *
+     * MEASURED 2026-08-06: the 0.38 record recovered from the guest stopped
+     * at stage 9 with tcm_gate NOT_REACHED -- and that was NOT proof the
+     * download never ran. Between AppleBcmWifiHwRecordTcmPlan() (which stamps
+     * tcm_gate in memory) and the first TCM read there is no publish at all,
+     * so a machine that dies inside the copy leaves behind the record
+     * EvtDeviceD0Entry flushed, and "died mid-download" is indistinguishable
+     * from "never reached the download". This word is stamped and FLUSH
+     * published immediately before the first BAR2 transaction, so that
+     * ambiguity cannot recur.
+     */
+    uint32_t download_reached;
+#define APPLE_BCM_WIFI_DOWNLOAD_NOT_REACHED 0u
+/* The TCM route was evaluated and the direct-BAR2 attempt was REFUSED. The
+ * machine survives this; the record below it is complete and readable. */
+#define APPLE_BCM_WIFI_DOWNLOAD_REFUSED_UNARMED 1u
+/* Armed. The next instruction after the flush is the first BAR2 transaction.
+ * A record that stops here means the aperture killed the guest. */
+#define APPLE_BCM_WIFI_DOWNLOAD_ARMED 2u
+    uint32_t reserved20;
+    uint32_t reserved21;
+    uint32_t reserved22;
 };
 
+/*
+ * Route receipts for the power-domain samples. Zero is "the sample never
+ * ran", which is why it is not spelled as a flag.
+ */
+#define APPLE_BCM_WIFI_POWER_DOMAIN_NOT_SAMPLED 0u
+#define APPLE_BCM_WIFI_POWER_DOMAIN_CLK_CTL_OK 0x0001u
+#define APPLE_BCM_WIFI_POWER_DOMAIN_PWR_CTL_OK 0x0002u
+#define APPLE_BCM_WIFI_POWER_DOMAIN_CFG_OK 0x0004u
+#define APPLE_BCM_WIFI_POWER_DOMAIN_ROUTE_FIXED 0x0100u
+#define APPLE_BCM_WIFI_POWER_DOMAIN_ROUTE_WINDOWED 0x0200u
+#define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1080u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1232u,
                "ABWT ABI size changed without a version bump");
+/* Version 26 must APPEND at 1152, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        clk_ctl_prepare) == 1152u,
+               "version 26 must APPEND at 1152, never insert");
+/* Version 25 must APPEND at 1128, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        d0_sys_mem_reinit_entered) == 1128u,
+               "version 25 must APPEND at 1128, never insert");
+/* Version 24 must APPEND at 1112, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        d0_entry_count) == 1112u,
+               "version 24 must APPEND at 1112, never insert");
+/* Version 23 must APPEND at 1096, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        tcm_native_size_value) == 1096u,
+               "version 23 must APPEND at 1096, never insert");
+/* Version 22 must APPEND at 1080, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        firmware_boot_interrupts_before) == 1080u,
+               "version 22 must APPEND at 1080, never insert");
 /* Version 21 must APPEND at 1064, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         sizing_quirk_level) == 1064u,

@@ -1207,7 +1207,11 @@ AppleBcmWifiEvtInterruptIsr(WDFINTERRUPT Interrupt, ULONG MessageId)
 
     UNREFERENCED_PARAMETER(MessageId);
 
-    if (!AppleBcmWifiHwIsr(context))
+    if (!AppleBcmWifiHwIsr(
+            context,
+            (BOOLEAN)(context->InterruptFacts.ConnectedMessageSignaled ||
+                      (!context->InterruptFacts.ConnectedInfoValid &&
+                       context->InterruptFacts.ResourceMessageSignaled))))
         return FALSE;
     WdfInterruptQueueDpcForIsr(Interrupt);
     return TRUE;
@@ -1467,6 +1471,7 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = AppleBcmWifiEvtPrepareHardware;
     callbacks.EvtDeviceReleaseHardware = AppleBcmWifiEvtReleaseHardware;
+    callbacks.EvtDeviceD0Entry = AppleBcmWifiEvtD0Entry;
     /*
      * The interrupt-dependent half of bring-up lives here and nowhere else.
      * KMDF connects a device's interrupts AFTER EvtDevicePrepareHardware and
@@ -1759,10 +1764,9 @@ AppleBcmWifiEvtPrepareHardwareSynthetic(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
  * shared SID-1 domain.
  *
  * NOTE ON THE SHARED DEVICE: MEASURED, this is fn0 of a two-function device
- * whose fn1 is the Bluetooth controller. Nothing in this path resets the
- * device, the link, or ChipCommon on a cold start -- see the extended comment
- * in AppleBcmWifiHwSetPassive() for how the one chip-wide operation is gated
- * and made attributable.
+ * whose fn1 is the Bluetooth controller. The native attach reset is deferred
+ * to EvtDeviceD0Entry, after the real power transition; the deployment lane
+ * keeps fn1 disabled until cross-function reset ownership is validated.
  */
 static NTSTATUS
 AppleBcmWifiEvtPrepareHardwarePhysical(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
@@ -1908,107 +1912,15 @@ AppleBcmWifiEvtPrepareHardwarePhysical(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 
     /*
-     * Firmware and NVRAM must both be present and hash-verified before the
-     * chip is disturbed. AppleBcmWifiLoadManifest() already verified every
-     * Wi-Fi-role blob's SHA-256 against the manifest and cross-checked the
-     * manifest's captured OTP identity against this unit's live OTP read;
-     * this re-reads the two blobs it actually needs to push.
+     * The dead-state baseline for the power-domain question (0.40.0.0).
+     *
+     * Taken here because this is the last point before KMDF's device-power
+     * transition, so it is the closest Windows-side equivalent of the state
+     * an `abg m1n1 eval` reads on a paused guest. Read-only; see
+     * AppleBcmWifiHwSamplePowerDomain().
      */
-    {
-        const struct apple_bcm_wifi_manifest_file *firmwareFile;
-        const struct apple_bcm_wifi_manifest_file *nvramFile;
-        const struct apple_bcm_wifi_manifest_file *signatureFile;
-        PUCHAR firmware = NULL;
-        PUCHAR nvram = NULL;
-        PUCHAR signature = NULL;
-        ULONG firmwareLength = 0;
-        ULONG nvramLength = 0;
-        ULONG signatureLength = 0;
-
-        if (!Context->ManifestLoaded) {
-            WIFI_LOG(DPFLTR_ERROR_LEVEL, "%s",
-                    "no verified firmware package is staged (set the device "
-                    "key's \"ManifestPath\" to a manifest.json produced by "
-                    "tools/stage-j414s-wireless-firmware.py resolve). The "
-                    "radio cannot start without firmware, NVRAM and "
-                    "calibration data; refusing to touch the chip\n");
-            status = STATUS_DEVICE_CONFIGURATION_ERROR;
-            goto fail_release_dart;
-        }
-
-        firmwareFile = AppleBcmWifiManifestGetFile(
-            &Context->Manifest, APPLE_BCM_WIFI_ROLE_WIFI_FIRMWARE);
-        nvramFile = AppleBcmWifiManifestGetFile(
-            &Context->Manifest, APPLE_BCM_WIFI_ROLE_WIFI_NVRAM);
-        if (firmwareFile == NULL || nvramFile == NULL) {
-            status = STATUS_DEVICE_CONFIGURATION_ERROR;
-            goto fail_release_dart;
-        }
-        /*
-         * The signature. It has been resolved, hashed and staged by the
-         * manifest tooling since the package format was written -- and until
-         * 2026-08-01 it was never loaded, never pushed and never missed,
-         * because the download path had no signed-boot step at all. It is
-         * optional in the manifest schema (it is optional in brcmfmac too:
-         * pcie.c:2619-2620), so it is loaded when present and the DECISION
-         * about whether its absence is fatal is made once, in
-         * AppleBcmWifiHwDownloadFirmware(), against the chip.
-         */
-        signatureFile = AppleBcmWifiManifestGetFile(
-            &Context->Manifest, APPLE_BCM_WIFI_ROLE_WIFI_SIGNATURE);
-
-        status = AppleBcmWifiLoadVerifiedBlob(firmwareFile, &firmware,
-                                              &firmwareLength);
-        if (NT_SUCCESS(status))
-            status = AppleBcmWifiLoadVerifiedBlob(nvramFile, &nvram,
-                                                  &nvramLength);
-        if (NT_SUCCESS(status) && signatureFile != NULL)
-            status = AppleBcmWifiLoadVerifiedBlob(signatureFile, &signature,
-                                                  &signatureLength);
-        if (!NT_SUCCESS(status)) {
-            if (nvram != NULL)
-                ExFreePoolWithTag(nvram, APPLE_BCM_WIFI_POOL_TAG);
-            if (firmware != NULL)
-                ExFreePoolWithTag(firmware, APPLE_BCM_WIFI_POOL_TAG);
-            WIFI_LOG(DPFLTR_ERROR_LEVEL,
-                    "cannot re-read/verify the firmware, NVRAM or signature "
-                    "blob (0x%08lx)\n",
-                    status);
-            goto fail_release_dart;
-        }
-        if (signatureFile == NULL)
-            WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
-                    "the manifest carries no wifi_signature role. On a part "
-                    "that boots signed firmware this is fatal and the "
-                    "download will refuse; it is reported here so the "
-                    "manifest, not the chip, is the first place to look\n");
-
-        status = AppleBcmWifiHwSetPassive(Context);
-        if (NT_SUCCESS(status))
-            status = AppleBcmWifiHwDownloadFirmware(
-                Context, firmware, firmwareLength, nvram, nvramLength,
-                signature, signatureLength);
-        if (signature != NULL)
-            ExFreePoolWithTag(signature, APPLE_BCM_WIFI_POOL_TAG);
-        ExFreePoolWithTag(nvram, APPLE_BCM_WIFI_POOL_TAG);
-        ExFreePoolWithTag(firmware, APPLE_BCM_WIFI_POOL_TAG);
-        AppleBcmWifiSetStage(Context,
-                             APPLE_BCM_WIFI_STAGE_FIRMWARE_DOWNLOADED, status);
-        if (!NT_SUCCESS(status))
-            goto fail_release_dart;
-    }
-
-    status = AppleBcmWifiHwReadSharedInfo(Context);
-    AppleBcmWifiSetStage(Context, APPLE_BCM_WIFI_STAGE_SHARED_MEMORY_READY,
-                         status);
-    if (!NT_SUCCESS(status))
-        goto fail_release_dart;
-
-    status = AppleBcmWifiHwInitRings(Context);
-    AppleBcmWifiSetStage(Context, APPLE_BCM_WIFI_STAGE_COMMON_RINGS_READY,
-                         status);
-    if (!NT_SUCCESS(status))
-        goto fail_release_dart;
+    AppleBcmWifiHwSamplePowerDomain(Context,
+                                    APPLE_BCM_WIFI_POWER_SLOT_PREPARE);
 
     /*
      * The interrupt object was created in EvtDeviceAdd for the physical path,
@@ -2038,10 +1950,10 @@ AppleBcmWifiEvtPrepareHardwarePhysical(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      */
     Context->InterruptPhaseEligible = TRUE;
     WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
-            "prepare-hardware complete: rings are built and firmware is "
-            "resident. The doorbell, the mailbox unmask, GET_VERSION and "
-            "BRCMF_C_UP are deferred to D0EntryPostInterruptsEnabled so they "
-            "run with the interrupt actually connected\n");
+            "prepare-hardware complete: BARs, identity, firmware manifest and "
+            "DART are ready. The native attach reset waits for D0Entry; "
+            "firmware release, ring construction and all device signalling "
+            "wait until MSI is connected\n");
     return STATUS_SUCCESS;
 
     /*
@@ -2066,12 +1978,6 @@ AppleBcmWifiEvtPrepareHardwarePhysical(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * still held, so a future regression in that property is visible instead
      * of fatal.
      */
-fail_release_dart:
-    AppleBcmWifiSetTeardownStage(Context,
-                                 APPLE_BCM_WIFI_TEARDOWN_PREPARE_UNWIND);
-    AppleBcmWifiReleaseDartClient(Context);
-    AppleBcmWifiSetTeardownStage(
-        Context, APPLE_BCM_WIFI_TEARDOWN_PREPARE_DART_RELEASED);
 fail_release_bus:
     AppleBcmWifiReleaseBusInterface(Context);
     AppleBcmWifiSetTeardownStage(
@@ -2112,6 +2018,129 @@ fail_unmap:
  *     poll.
  * ========================================================================== */
 
+NTSTATUS
+AppleBcmWifiEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context = AppleBcmWifiGetContext(Device);
+    NTSTATUS status;
+
+    if (context->SyntheticDevice)
+        return STATUS_SUCCESS;
+    if (!context->InterruptPhaseEligible)
+        return STATUS_SUCCESS;
+    if (context->InterruptPhaseComplete) {
+        WIFI_LOG(DPFLTR_WARNING_LEVEL, "%s",
+                 "D0 re-entry without ReleaseHardware: preserving the live "
+                 "firmware instead of repeating the non-idempotent attach "
+                 "reset\n");
+        return STATUS_SUCCESS;
+    }
+
+    context->StartTelemetry.d0_entry_count++;
+    context->StartTelemetry.d0_previous_state = (uint32_t)PreviousState;
+    context->StartTelemetry.d0_attach_complete = 0u;
+
+    /*
+     * Hardware state established in PrepareHardware is not licensed to cross
+     * the framework's device-power transition. KMDF calls this callback after
+     * the parent bus has actually put the function in D0 and before it connects
+     * the WDFINTERRUPT. This is therefore the one correct home for brcmfmac's
+     * passive -> watchdog -> passive -> RAM-discovery attach sequence: late
+     * enough that a D0 transition cannot invalidate it, and early enough that
+     * MSI programming and firmware release still observe the resulting state.
+     */
+    AppleBcmWifiHwSamplePowerDomain(context, APPLE_BCM_WIFI_POWER_SLOT_D0_PRE);
+    status = AppleBcmWifiHwSetPassive(context);
+    AppleBcmWifiHwSamplePowerDomain(context, APPLE_BCM_WIFI_POWER_SLOT_D0_POST);
+    context->StartTelemetry.d0_attach_status = (int32_t)status;
+    context->StartTelemetry.d0_attach_complete = NT_SUCCESS(status) ? 1u : 0u;
+    context->StartTelemetry.terminal_status = (int32_t)status;
+    AppleBcmWifiPublishTelemetry(context, TRUE);
+    if (!NT_SUCCESS(status)) {
+        WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                 "native attach reset in D0Entry failed (0x%08lx)\n", status);
+        return status;
+    }
+
+    WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
+             "D0 hardware ready: native attach reset and post-reset RAM "
+             "discovery completed before interrupt connect\n");
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+AppleBcmWifiBootFirmwareAfterInterruptConnect(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    const struct apple_bcm_wifi_manifest_file *firmwareFile;
+    const struct apple_bcm_wifi_manifest_file *nvramFile;
+    const struct apple_bcm_wifi_manifest_file *signatureFile;
+    PUCHAR firmware = NULL;
+    PUCHAR nvram = NULL;
+    PUCHAR signature = NULL;
+    ULONG firmwareLength = 0;
+    ULONG nvramLength = 0;
+    ULONG signatureLength = 0;
+    NTSTATUS status;
+
+    if (!Context->ManifestLoaded) {
+        WIFI_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                 "no verified Wi-Fi firmware manifest is staged\n");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    firmwareFile = AppleBcmWifiManifestGetFile(
+        &Context->Manifest, APPLE_BCM_WIFI_ROLE_WIFI_FIRMWARE);
+    nvramFile = AppleBcmWifiManifestGetFile(
+        &Context->Manifest, APPLE_BCM_WIFI_ROLE_WIFI_NVRAM);
+    signatureFile = AppleBcmWifiManifestGetFile(
+        &Context->Manifest, APPLE_BCM_WIFI_ROLE_WIFI_SIGNATURE);
+    if (firmwareFile == NULL || nvramFile == NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    status = AppleBcmWifiLoadVerifiedBlob(firmwareFile, &firmware,
+                                          &firmwareLength);
+    if (NT_SUCCESS(status))
+        status = AppleBcmWifiLoadVerifiedBlob(nvramFile, &nvram, &nvramLength);
+    if (NT_SUCCESS(status) && signatureFile != NULL)
+        status = AppleBcmWifiLoadVerifiedBlob(signatureFile, &signature,
+                                              &signatureLength);
+    if (!NT_SUCCESS(status)) {
+        WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                 "cannot re-read/verify a firmware blob after MSI connect "
+                 "(0x%08lx)\n",
+                 status);
+        goto cleanup;
+    }
+
+    status = AppleBcmWifiHwDownloadFirmware(
+        Context, firmware, firmwareLength, nvram, nvramLength, signature,
+        signatureLength);
+    AppleBcmWifiSetStage(Context, APPLE_BCM_WIFI_STAGE_FIRMWARE_DOWNLOADED,
+                         status);
+    if (!NT_SUCCESS(status))
+        goto cleanup;
+
+    status = AppleBcmWifiHwReadSharedInfo(Context);
+    AppleBcmWifiSetStage(Context, APPLE_BCM_WIFI_STAGE_SHARED_MEMORY_READY,
+                         status);
+    if (!NT_SUCCESS(status))
+        goto cleanup;
+
+    status = AppleBcmWifiHwInitRings(Context);
+    AppleBcmWifiSetStage(Context, APPLE_BCM_WIFI_STAGE_COMMON_RINGS_READY,
+                         status);
+
+cleanup:
+    if (signature != NULL)
+        ExFreePoolWithTag(signature, APPLE_BCM_WIFI_POOL_TAG);
+    if (nvram != NULL)
+        ExFreePoolWithTag(nvram, APPLE_BCM_WIFI_POOL_TAG);
+    if (firmware != NULL)
+        ExFreePoolWithTag(firmware, APPLE_BCM_WIFI_POOL_TAG);
+    return status;
+}
+
 static NTSTATUS
 AppleBcmWifiConfigReadThunk(PVOID Context, ULONG Offset, PULONG Value)
 {
@@ -2138,6 +2167,14 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
                                              : 0,
                                          "AppleBcmWifi",
                                          &Context->InterruptFacts);
+
+    status = AppleBcmWifiBootFirmwareAfterInterruptConnect(Context);
+    if (!NT_SUCCESS(status)) {
+        WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                 "firmware boot after interrupt connect failed (0x%08lx)\n",
+                 status);
+        return status;
+    }
 
     status = AppleBcmWifiHwStartDatapath(Context);
     if (!NT_SUCCESS(status)) {

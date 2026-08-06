@@ -657,6 +657,33 @@
 #define APPLE_BCM_WIFI_REG_FW_UP_TIMEOUT L"FwUpTimeoutMs"
 
 /*
+ * ==========================================================================
+ * THE ARMING KNOB FOR THE DIRECT BAR2 ROUTE. DEFAULT 0. (0.40.0.0)
+ * ==========================================================================
+ *
+ * MEASURED 2026-08-06: AppleBcmWifiHwProbeTcmAperture() sets
+ * hw->TcmDecodeProven = TRUE from ARITHMETIC alone -- "resource 2 is the flat
+ * TCM aperture on BCM4388, this is the native brcmfmac contract". That single
+ * assignment re-opened the total gate 0.25.0.0 closed, and it is why the
+ * driver takes an external abort inside HwRead32() on every boot and hangs the
+ * guest at the hypervisor BEFORE SSH comes up. A driver that cannot be
+ * inspected after it fails cannot be debugged, and it blocks every other
+ * workstream on the machine.
+ *
+ * "brcmfmac says so" is inheritance, not measurement, and inheritance is
+ * precisely what the aperture question has already falsified twice on this
+ * part. So the assertion now needs an explicit, per-boot, human-set arming
+ * value; without it the driver refuses the route, publishes a complete
+ * record, and fails the start with a problem code.
+ *
+ * Set to 1 in
+ *   HKLM\SYSTEM\CurrentControlSet\Services\AppleBcmWifi\Parameters
+ * ONLY for a boot whose purpose is to reproduce the abort. Expect the guest
+ * to die when you do.
+ */
+#define APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED L"TcmDirectArmed"
+
+/*
  * The word written and expected back by the round-trip probe, and its
  * complement for the second pass.
  *
@@ -678,7 +705,42 @@
 #define APPLE_BCM_WIFI_PCIE2_CONFIGADDR 0x0120u
 #define APPLE_BCM_WIFI_PCIE2_CONFIGDATA 0x0124u
 #define APPLE_BCM_WIFI_PCIE2_CFGREG_BAR2_CONFIG 0x04e0u
+#define APPLE_BCM_WIFI_PCIE2_CFGREG_TLCNTRL_5 0x0814u
 
+/*
+ * ==========================================================================
+ * THE CLOCK/POWER DOMAIN REGISTERS -- READ-ONLY, AND NEW IN 0.40.0.0.
+ * ==========================================================================
+ *
+ * These live in the PCIe2 core's register page, not in config space, and
+ * they are the one register bank in this part that reports whether the
+ * domain BEHIND the BAR2 aperture is actually powered and clocked.
+ *
+ * Provenance is m1n1's hypervisor tracer regmap, which was written by
+ * observing macOS's own driver on BCM4388 silicon -- so unlike almost
+ * everything else in this driver, the NAMES here are measured from Apple
+ * rather than inherited from brcmfmac (which has no clock/power management
+ * for PCIe at all; verified: zero CLK_CTL/PWR_CTL/ForceHT hits in the Asahi
+ * reference pcie.c and chip.c):
+ *
+ *   REG_CLK_CTL  @ 0x1e0  FORCEALP, FORCEHT, FORCEILP, ALPAVAIL, HTAVAIL,
+ *                         HAVEALP, HAVEHT, BP_ON_ALP, BP_ON_HT
+ *   REG_PWR_CTL  @ 0x1e8  PWRON_DMN0-4, ST_DMN0-4, BT_STATUS
+ *     (m1n1/proxyclient/hv/trace_wlan.py:244-276, 408-409)
+ *   CLK_CTL_ST   @ config 0xa8, the shadow of the same clock request/status
+ *     (trace_wlan.py:37)
+ *
+ * READ ONLY. 0.40.0.0 samples them and writes nothing: the hypothesis
+ * ("BAR2 decodes dead because its domain is gated") is confirmed or killed
+ * by a difference between the Windows dead state and the m1n1 live state,
+ * and a driver that starts requesting domains before that difference is
+ * measured would be one more untested reset choreography.
+ */
+#define APPLE_BCM_WIFI_PCIE2_CLK_CTL 0x01e0u
+#define APPLE_BCM_WIFI_PCIE2_PWR_CTL 0x01e8u
+#define APPLE_BCM_WIFI_PCI_CFG_CLK_CTL_ST 0xa8u
+
+#define APPLE_BCM_WIFI_PCI_CFG_INTMASK 0x94u
 #define APPLE_BCM_WIFI_PCI_CFG_BAR0_WINDOW2 0x70u
 #define APPLE_BCM_WIFI_PCI_CFG_BAR0_CORE2_WINDOW1 0x74u
 #define APPLE_BCM_WIFI_PCI_CFG_BAR0_CORE2_WINDOW2 0x78u
@@ -1112,6 +1174,33 @@ VOID AppleBcmWifiHwPublishTelemetryNow(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /*
+ * Sample the PCIe2 clock/power-domain registers into one v26 telemetry slot.
+ *
+ * READ-ONLY and abort-proof by construction:
+ *   - 0x1e0/0x1e8 are PCIe2 register-page reads, taken through the fixed
+ *     BAR0+0x2000 alias once it is armed and through the config-0x80 window
+ *     otherwise. Both routes have been used for every register this driver
+ *     has ever trusted; neither touches BAR2.
+ *   - config 0xa8 is terminated by the root complex, so it cannot abort even
+ *     if the endpoint has stopped claiming its apertures.
+ * A route that is unavailable records a receipt and leaves the value zero;
+ * it never fabricates a plausible register value.
+ *
+ * Slot is one of the APPLE_BCM_WIFI_POWER_SLOT_* values. PASSIVE_LEVEL is
+ * not required for the fixed-alias route, but every caller today is PASSIVE.
+ */
+enum apple_bcm_wifi_power_slot {
+    APPLE_BCM_WIFI_POWER_SLOT_PREPARE = 0,
+    APPLE_BCM_WIFI_POWER_SLOT_D0_PRE = 1,
+    APPLE_BCM_WIFI_POWER_SLOT_D0_POST = 2,
+    APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD = 3,
+};
+
+VOID AppleBcmWifiHwSamplePowerDomain(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
+    enum apple_bcm_wifi_power_slot Slot);
+
+/*
  * Stage 2: quiesce the chip so firmware can be written into RAM. Disables
  * ASPM, issues the ChipCommon watchdog subsystem reset, restores ASPM, then
  * puts the ARM core and the D11 cores into the "passive" state
@@ -1190,7 +1279,8 @@ NTSTATUS AppleBcmWifiHwRunIovarOps(
 /* Interrupt service: reads, masks and acknowledges the mailbox interrupt.
  * Returns TRUE only when this function's own interrupt was positively
  * identified. */
-BOOLEAN AppleBcmWifiHwIsr(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+BOOLEAN AppleBcmWifiHwIsr(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
+                          BOOLEAN MessageSignaled);
 
 /* Deferred processing: drains every D2H completion ring, then re-enables the
  * mailbox interrupt. */

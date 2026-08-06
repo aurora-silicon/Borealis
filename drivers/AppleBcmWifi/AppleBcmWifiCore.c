@@ -1034,6 +1034,29 @@ AppleBcmWifiPlanTcmAccess(const struct apple_bcm_wifi_tcm_bounds *Bounds,
     return 1;
 }
 
+enum apple_bcm_wifi_tcm_backend
+AppleBcmWifiSelectTcmBackend(const struct apple_bcm_wifi_tcm_bounds *Bounds)
+{
+    if (Bounds == NULL || Bounds->ram_size == 0u)
+        return APPLE_BCM_WIFI_TCM_BACKEND_NONE;
+    if (!AppleBcmWifiPlanTcmAccess(Bounds, Bounds->ram_base, Bounds->ram_size,
+                                   NULL))
+        return APPLE_BCM_WIFI_TCM_BACKEND_NONE;
+    return APPLE_BCM_WIFI_TCM_BACKEND_BAR2;
+}
+
+int
+AppleBcmWifiShouldClaimInterrupt(int MessageSignaled, int StatusReadable,
+                                 uint32_t Status,
+                                 uint32_t UnderstoodStatusMask)
+{
+    if (MessageSignaled)
+        return 1;
+    if (!StatusReadable || Status == 0u)
+        return 0;
+    return (Status & UnderstoodStatusMask) != 0u;
+}
+
 /*
  * The BAR0-window route's translation. See the long block on
  * apple_bcm_wifi_tcm_backend in AppleBcmWifiCore.h for why this route exists.

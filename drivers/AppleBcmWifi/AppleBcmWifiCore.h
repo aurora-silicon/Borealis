@@ -880,6 +880,20 @@ enum apple_bcm_wifi_tcm_backend {
     APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE = 2,
 };
 
+/* Select the native PCIe TCM route from geometry alone. A full, derived RAM
+ * window inside the translated BAR2 grant is the same contract brcmfmac uses
+ * before mapping resource 2 as TCM. The BAR0 backplane route is diagnostic
+ * history, not a fallback. */
+enum apple_bcm_wifi_tcm_backend AppleBcmWifiSelectTcmBackend(
+    const struct apple_bcm_wifi_tcm_bounds *Bounds);
+
+/* A dedicated MSI belongs to this function even when firmware cleared the
+ * mailbox status before the CPU entered the ISR. A shared line still requires
+ * a readable, understood status bit. Kept pure for exhaustive host tests. */
+int AppleBcmWifiShouldClaimInterrupt(int MessageSignaled, int StatusReadable,
+                                     uint32_t Status,
+                                     uint32_t UnderstoodStatusMask);
+
 /*
  * Translate a TCM offset into a backplane address for the BAR0-window route.
  *

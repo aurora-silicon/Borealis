@@ -5,6 +5,104 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.40.0.0 (2026-08-06): DISARM THE DIRECT BAR2 ROUTE BY DEFAULT, and read the
+; PCIe2 clock/power-domain bank -- CLK_CTL (0x1e0), PWR_CTL (0x1e8) and config
+; CLK_CTL_ST (0xa8) -- at four points, flushing a record before the first BAR2
+; transaction. The power-domain reads are read-only; nothing requests a domain.
+;
+; THE ONE BEHAVIOURAL CHANGE, AND WHY:
+;
+;  * MEASURED 2026-08-06: the guest was taking an external abort at
+;    AppleBcmWifi.sys+0x11e30 on EVERY boot and hanging at the hypervisor
+;    BEFORE SSH came up, which made the driver undebuggable and blocked every
+;    other workstream on the machine. Disassembled (ImageBase 0x140000000,
+;    VMA 0x140011e30): that RVA is the volatile load inside HwRead32(),
+;    AppleBcmWifiHardware.c:104 -- the same instruction as the archived
+;    0x11c78 -> 0x11c98 -> 0x11e2c family, drifting one recompile at a time,
+;    and NOT the retired 0x11084 cold-BAR0 family. In 0.40 it is at 0x11e5c.
+;  * THE CAUSE IS ONE ASSIGNMENT. 0.38/0.39's
+;    AppleBcmWifiHwProbeTcmAperture() set hw->TcmDecodeProven = TRUE from
+;    arithmetic plus "this is the native brcmfmac contract" -- re-opening the
+;    TOTAL BAR2 gate that 0.25.0.0 closed, whose own comment states that
+;    nothing in this driver may set it. Upstream precedent is inheritance,
+;    not measurement, and inheritance is exactly what the aperture question
+;    has already falsified twice on this part.
+;  * The assignment now requires
+;    Services\AppleBcmWifi\Parameters\TcmDirectArmed = 1 (REG_DWORD, default
+;    absent = 0). Unarmed, the driver samples the power domain, stamps
+;    download_reached = REFUSED_UNARMED and tcm_gate = DIRECT_NOT_ARMED,
+;    FLUSHES, and fails the start with STATUS_DEVICE_NOT_READY: a code-10
+;    devnode, a live machine, and a readable record. Armed, it behaves exactly
+;    as 0.39 did and stamps download_reached = ARMED before the copy.
+;
+; MEASURED 2026-08-06, and it retires the reading this version was
+; commissioned to explain:
+;
+;  * 0.39.0.0 HAS NEVER RUN, AND NEITHER HAS ANYTHING SINCE 0.38.
+;    Services\AppleBcmWifi\Parameters\StartGeneration reads 0x16 (22), and 22
+;    is also the start_generation stamped in the newest surviving telemetry
+;    record. No start has happened since that record was written.
+;  * THE DEVNODE IS UNBOUND, NOT FAILED. Its Enum key carries no Service and
+;    no Driver value, ConfigFlags 0, DevNodeStatus 0x01802000 =
+;    DN_DISABLEABLE|DN_NT_ENUMERATOR|DN_NT_DRIVER -- DN_DRIVER_LOADED and
+;    DN_STARTED both CLEAR, DN_HAS_PROBLEM clear. sc query reports STOPPED
+;    with WIN32_EXIT_CODE 1077 (ERROR_SERVICE_NEVER_STARTED). "Stopped with
+;    no problem code" is therefore not a driver gate, a silent return or a
+;    hang: no image was ever loaded to gate, return or hang.
+;    setupapi.dev.log's last Wi-Fi transaction, 2026-08-05 23:02:27, ends
+;    "pending start: Device has problem: 0x38 (CM_PROB_NEED_CLASS_CONFIG),
+;    Device Status: 0x01802000" -- the same status word the devnode still
+;    reports.
+;  * THE SERVICE IMAGEPATH IS DANGLING. It names
+;    ...\applebcmwifi.inf_arm64_4c1637ccaeb082b2\AppleBcmWifi.sys; the only
+;    DriverStore folder that exists is ..._6b05591c440c1b49. Two applebcmwifi
+;    packages are staged (oem7.inf 0.39.0.0, oem24.inf 0.12.0.0), and
+;    pnputil reports oem7's signer as Unknown where oem24's resolves. No
+;    conclusion is drawn here about which of those broke the bind; the
+;    deployment is simply not in a state any measurement can be trusted from,
+;    and 0.40 must be installed into a cleaned store.
+;  * THE DECODED RECORD WAS THE WRONG KEY. Four class instances carry an
+;    AppleBcmWifiStartTelemetryV1 value: 0009 (1112 B), 0013 (1112 B),
+;    0014 (1128 B) and 0015 (1152 B). 0009 is a v23-era fossil. The live
+;    record is 0015, and its start_generation (22) equals the live
+;    Services\AppleBcmWifi\Parameters\StartGeneration, so it IS the last real
+;    start -- driver 0.38, on the correct m1n1 (fbeddb3929, no stale-artifact
+;    warning), the boot that external-aborted at 23:04:08 with ESR
+;    0x92000010, FAR 0x5c1200000 = BAR2 + 0x200000.
+;  * bar2_length HAS ALWAYS BEEN 16 MB. It is
+;    bar2Descriptor->u.Memory.Length from the translated PnP resource list
+;    (AppleBcmWifi.c:1827), i.e. what the BAR sizing mask reports -- never
+;    what the device decodes. The historical "2 MB" was a probe of device
+;    response. The two numbers were never comparable and the full aperture
+;    length is not progress.
+;  * tcm_gate NOT_REACHED DID NOT MEAN THE DOWNLOAD DID NOT RUN.
+;    AppleBcmWifiHwRecordTcmPlan() stamps tcm_gate in memory and nothing
+;    between it and the first TCM access publishes, so a machine that dies
+;    inside the copy leaves the record EvtDeviceD0Entry flushed. 0.38's
+;    record therefore says "the attach reset and the sys_mem re-arm both
+;    SUCCEEDED (d0_attach_complete 1, IOCTL 1 -> 1, RESET 0 -> 0) and then
+;    the machine died in the download" -- a strictly stronger result than it
+;    appeared to be. The new download_reached word plus its flush make that
+;    distinction explicit from now on.
+; 0.39.0.0 (2026-08-05): replace 0.38's destructive sys_mem core reset with
+; the measured decoder transition: FGC|CLK, deassert an inherited reset only,
+; then CLK. Cold hardware proves this makes BAR2 RamBase through RAM top live;
+; asserting a fresh RESET_CTL can leave the core permanently held in reset.
+; 0.36.0.0 (2026-08-05): run the native Broadcom attach reset before pci.sys
+; connects MSI: passive -> ChipCommon watchdog -> passive -> post-reset RAM
+; discovery. This removes the conditional watchdog skip and restores the
+; brcmf_chip_attach() ordering while firmware release remains post-connect.
+; 0.35.0.0 (2026-08-05): select PCIe2 through config 0x80 before applying the
+;                        native TCM sizing write-back. Live 0.34 telemetry
+;                        proved the fixed +0x2000 alias returned/wrote 0x19
+;                        but did not trigger the BAR sizing side effect.
+; 0.34.0.0 (2026-08-05): apply brcmf_pcie_attach()'s mandatory internal
+; REG_BAR2_CONFIG read/write-back before the first native BAR2 TCM access.
+; This fixes the measured cold-only external abort at BAR2 + RamBase while
+; preserving the direct, full-speed BAR2 firmware and ring path.
+; 0.33.0.0 (2026-08-05): use direct BAR2 as BCM4388 TCM, connect MSI before
+; releasing CA7, service boot MSI through the fixed PCIe2 aperture, and accept
+; message-signaled delivery when firmware has already cleared MAILBOXINT.
 ; 0.32.0.0 (2026-08-05): THE FIRST TIME THIS DRIVER'S OWN RECORD HAS BEEN
 ; READ. IT NAMES THE STOP, AND IT RETIRES THREE STANDING BELIEFS.
 ;
@@ -376,7 +474,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/05/2026,0.32.0.0
+DriverVer = 08/06/2026,0.40.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

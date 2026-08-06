@@ -52,10 +52,43 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1080u,
-          "the v21 record is 1080 bytes");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 21u,
-          "the record version is 21");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1232u,
+          "the v26 record is 1232 bytes");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 26u,
+          "the record version is 26");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   clk_ctl_prepare) == 1152u,
+          "version 26 appends at 1152, where version 25 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   clk_ctl_predownload) == 1200u,
+          "the pre-download power-domain sample sits at 1200");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   download_reached) == 1216u,
+          "download_reached sits at 1216");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d0_sys_mem_reinit_entered) == 1128u,
+          "version 25 appends at 1128, where version 24 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d0_sys_mem_reset_ctl_after) == 1148u,
+          "d0_sys_mem_reset_ctl_after sits at 1148");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d0_entry_count) == 1112u,
+          "version 24 appends at 1112, where version 23 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d0_attach_complete) == 1124u,
+          "d0_attach_complete sits at 1124");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   tcm_native_size_value) == 1096u,
+          "version 23 appends at 1096, where version 22 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   tcm_native_size_windowed_core) == 1104u,
+          "tcm_native_size_windowed_core sits at 1104");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   firmware_boot_interrupts_before) == 1080u,
+          "version 22 appends at 1080, where version 21 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   firmware_boot_interrupt_observed) == 1088u,
+          "firmware_boot_interrupt_observed sits at 1088");
     CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                    sizing_quirk_level) == 1064u,
           "version 21 appends at 1064, where version 20 ended");
@@ -774,7 +807,7 @@ TestRecordRoundTripsThroughBytes(void)
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 1080u, "size decodes at +24 as 1080");
+    CHECK(LoadLe32(&bytes[24]) == 1232u, "size decodes at +24 as 1232");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");

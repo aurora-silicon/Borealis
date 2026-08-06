@@ -1150,6 +1150,7 @@ AppleBcmWifiReadBackplaneOtpWords16(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
  * actually actionable.
  */
 
+#if 0 /* Native steady state uses the fixed PCIe2 aperture. */
 static NTSTATUS
 AppleBcmWifiHwLatchPcie2Window(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
@@ -1196,6 +1197,7 @@ AppleBcmWifiHwLatchPcie2Window(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
            (ULONG)hw->Pcie2.base_address, hw->WindowReadbackMismatches);
     return STATUS_SUCCESS;
 }
+#endif
 
 /*
  * Read/write a PCIe2 register through the latched window. Safe at any IRQL
@@ -1353,18 +1355,22 @@ static BOOLEAN
 Pcie2Read32(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Offset,
             PULONG Value)
 {
+    if (Context->Hardware.FixedPcie2Verified)
+        return Pcie2Read32Fixed(Context, Offset, Value);
     if (Context->Hardware.Pcie2WindowLatched)
         return Pcie2Read32Latched(Context, Offset, Value);
-    return Pcie2Read32Fixed(Context, Offset, Value);
+    return FALSE;
 }
 
 static BOOLEAN
 Pcie2Write32(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, ULONG Offset,
              ULONG Value)
 {
+    if (Context->Hardware.FixedPcie2Verified)
+        return Pcie2Write32Fixed(Context, Offset, Value);
     if (Context->Hardware.Pcie2WindowLatched)
         return Pcie2Write32Latched(Context, Offset, Value);
-    return Pcie2Write32Fixed(Context, Offset, Value);
+    return FALSE;
 }
 
 /*
@@ -2861,123 +2867,13 @@ AppleBcmWifiCoreReset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-AppleBcmWifiHwSetPassive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+static NTSTATUS
+AppleBcmWifiHwSetPassiveCores(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     struct apple_bcm_wifi_core_info d11;
-    ULONG linkStatusControl = 0;
     ULONG ioctlValue = 0;
     NTSTATUS status;
-
-    /*
-     * ------------------------------------------------------------------
-     * THE CHIP-WIDE RESET IS A SHARED-DEVICE HAZARD. Read this before
-     * changing the condition below.
-     * ------------------------------------------------------------------
-     *
-     * MEASURED on the target: Bluetooth is bus1:dev0:**fn1** of the SAME
-     * physical PCIe device as Wi-Fi (bus1:dev0:fn0). One link, one die, two
-     * functions -- not two independent endpoints.
-     *
-     * brcmf_pcie_reset_device() (pcie.c:655-700) issues a ChipCommon watchdog
-     * subsystem reset (WRITECC32(watchdog, 4)). ChipCommon is a chip-wide
-     * block, so on a combo part that reset is not scoped to the WLAN
-     * subsystem in any way this driver can verify offline. If AppleBcmBluetooth
-     * has already booted its own firmware on fn1, a watchdog reset here would
-     * very plausibly take it down -- and it would look, from the Bluetooth
-     * side, like a spontaneous firmware death with no attributable cause.
-     *
-     * Linux never has to think about this because brcmfmac and hci_bcm4377 are
-     * independent PCI drivers that in practice probe fn0 before fn1; Windows
-     * gives no such ordering.
-     *
-     * So the reset is made CONDITIONAL on actually needing it. On a cold start
-     * the ARM is already held in reset by power-on, there is no firmware to
-     * dislodge, and the watchdog buys nothing -- so it is skipped entirely and
-     * the Bluetooth function is never disturbed. The reset is issued only when
-     * the ARM is found running, i.e. when this is a re-initialisation of a
-     * chip that already has WLAN firmware up, which is the one case where it is
-     * genuinely required. That inverts the blast radius: the dangerous
-     * operation now happens only on the rare recovery path, and never on the
-     * ordinary boot path.
-     *
-     * Whenever it IS issued, it is logged as a chip-wide event naming fn1, so
-     * a correlated Bluetooth failure is immediately attributable instead of
-     * mysterious.
-     */
-    {
-        ULONG armResetControl = 0;
-        BOOLEAN armRunning = FALSE;
-
-        status = AppleBcmWifiBackplaneRead32(
-            Context, hw->ArmCore.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL,
-            &armResetControl);
-        if (!NT_SUCCESS(status)) {
-            HW_LOG(DPFLTR_ERROR_LEVEL,
-                   "cannot read the ARM wrapper RESET_CTL at 0x%08lx "
-                   "(0x%08lx); refusing to guess whether a chip-wide reset is "
-                   "needed on a device whose fn1 is Bluetooth\n",
-                   (ULONG)hw->ArmCore.wrapper_address, status);
-            return status;
-        }
-        armRunning = (armResetControl & APPLE_BCM_WIFI_AI_RESET) == 0;
-
-        if (!armRunning) {
-            HW_LOG(DPFLTR_INFO_LEVEL,
-                   "ARM core is already in reset (RESET_CTL=0x%08lx): cold "
-                   "start, so the chip-wide ChipCommon watchdog reset is "
-                   "SKIPPED. The Bluetooth function (fn1 of this same device) "
-                   "is left untouched\n",
-                   armResetControl);
-        } else {
-            HW_LOG(DPFLTR_WARNING_LEVEL,
-                   "ARM core is running (RESET_CTL=0x%08lx): WLAN firmware is "
-                   "already up, so a ChipCommon watchdog subsystem reset is "
-                   "required to reclaim it. THIS IS A CHIP-WIDE RESET and this "
-                   "die also carries the Bluetooth function as fn1 -- if "
-                   "AppleBcmBluetooth reports a firmware halt in the next few "
-                   "hundred milliseconds, THIS is the cause\n",
-                   armResetControl);
-
-            /* Disable ASPM across the reset so a link-power transition cannot
-             * land in the middle of it (pcie.c:672-679). */
-            status = AppleBcmWifiConfigRead32(
-                Context, APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL,
-                &linkStatusControl);
-            if (NT_SUCCESS(status)) {
-                (VOID)AppleBcmWifiConfigWrite32(
-                    Context, APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL,
-                    linkStatusControl & ~APPLE_BCM_WIFI_LINK_CTRL_ASPM_MASK);
-            } else {
-                HW_LOG(DPFLTR_WARNING_LEVEL,
-                       "cannot read config 0x%02x to disable ASPM (0x%08lx); "
-                       "continuing, but a link-power transition during reset "
-                       "may wedge the function\n",
-                       APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL, status);
-            }
-
-            status = AppleBcmWifiBackplaneWrite32(
-                Context,
-                hw->ChipCommon.base_address + APPLE_BCM_WIFI_CC_WATCHDOG, 4);
-            if (!NT_SUCCESS(status)) {
-                HW_LOG(DPFLTR_ERROR_LEVEL,
-                       "ChipCommon watchdog write failed (0x%08lx)\n", status);
-                return status;
-            }
-            AppleBcmWifiStallMs(100);
-
-            if (NT_SUCCESS(AppleBcmWifiConfigRead32(
-                    Context, APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL,
-                    &ioctlValue))) {
-                (VOID)AppleBcmWifiConfigWrite32(
-                    Context, APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL,
-                    linkStatusControl);
-            }
-            HW_LOG(DPFLTR_INFO_LEVEL, "%s",
-                   "chip-wide ChipCommon watchdog subsystem reset completed\n");
-        }
-    }
 
     /*
      * brcmf_chip_disable_arm() for CR4/CA7 (chip.c:1083-1092): read the
@@ -3075,6 +2971,428 @@ AppleBcmWifiHwSetPassive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         }
     }
     return STATUS_SUCCESS;
+}
+
+/*
+ * The bus-core reset from brcmf_pcie_reset_device() (pcie.c:656-700), kept
+ * separate from core passivation so the public attach sequence below can
+ * preserve Linux's load-bearing order:
+ *
+ *     set_passive -> watchdog reset -> set_passive -> get_raminfo
+ *
+ * Earlier versions skipped this reset when RESET_CTL said the ARM was already
+ * in reset. That is not equivalent: RESET_CTL describes one core, whereas the
+ * watchdog reset re-establishes the PCIe/backplane device state inherited from
+ * firmware and pci.sys. The J414s silicon replay also proved that watchdog=4
+ * preserves both PCI BAR programming and a live BAR2 TCM decode.
+ */
+static NTSTATUS
+AppleBcmWifiHwWatchdogReset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG linkStatusControl = 0;
+    ULONG vendorDevice = 0xffffffffu;
+    NTSTATUS status;
+    NTSTATUS restoreStatus;
+
+    status = AppleBcmWifiConfigRead32(
+        Context, APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL, &linkStatusControl);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AppleBcmWifiConfigWrite32(
+        Context, APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL,
+        linkStatusControl & ~APPLE_BCM_WIFI_LINK_CTRL_ASPM_MASK);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = AppleBcmWifiBackplaneWrite32(
+        Context, hw->ChipCommon.base_address + APPLE_BCM_WIFI_CC_WATCHDOG, 4u);
+    if (NT_SUCCESS(status))
+        AppleBcmWifiStallMs(100);
+
+    restoreStatus = AppleBcmWifiConfigWrite32(
+        Context, APPLE_BCM_WIFI_CFGREG_LINK_STATUS_CTRL, linkStatusControl);
+    if (!NT_SUCCESS(status)) {
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "ChipCommon watchdog reset write failed (0x%08lx)\n", status);
+        return status;
+    }
+    if (!NT_SUCCESS(restoreStatus))
+        return restoreStatus;
+
+    /* Do not carry any pre-reset fast-path proof across a chip reset. */
+    hw->Pcie2WindowLatched = FALSE;
+    hw->FixedPcie2Verified = FALSE;
+    hw->TcmDecodeProven = FALSE;
+
+    status = AppleBcmWifiConfigRead32(
+        Context, APPLE_BCM_WIFI_PCI_CFG_VENDOR_DEVICE, &vendorDevice);
+    if (!NT_SUCCESS(status) ||
+        vendorDevice != ((APPLE_BCM4388_WIFI_DEVICE_ID << 16) |
+                         APPLE_BCM_WIFI_VENDOR_ID)) {
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "Wi-Fi function did not survive the attach watchdog reset "
+               "(status 0x%08lx, vendor/device 0x%08lx)\n",
+               status, vendorDevice);
+        return NT_SUCCESS(status) ? STATUS_DEVICE_NOT_CONNECTED : status;
+    }
+
+    HW_LOG(DPFLTR_INFO_LEVEL, "%s",
+           "completed upstream PCIe attach watchdog reset with ASPM restored\n");
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Re-arm the sys_mem decoder after the real D0 transition.
+ *
+ * MEASURED on cold J414s hardware, 2026-08-05:
+ *
+ *   initial wrapper                  IOCTL=0 RESET_CTL=1
+ *   direct BAR2 RAM window           external abort
+ *   IOCTL <- FGC|CLK                 3
+ *   RESET_CTL <- 0                   existing reset deasserted in one write
+ *   IOCTL <- CLK                     1
+ *   direct BAR2 [RamBase, RAM top]   readable and writable
+ *
+ * Repeating brcmf_pcie_attach()'s REG_BAR2_CONFIG read/write-back afterwards
+ * leaves both ends of the RAM window readable, so that transaction is not the
+ * operation losing the decode.
+ *
+ * Candidate 0.38 used AppleBcmWifiCoreReset() here. That is stronger than the
+ * measured transition: when RESET_CTL was already clear it ASSERTED a new
+ * sys_mem reset, and the live wrapper was then observed to remain stuck at 1
+ * after 51 deassert attempts. That destroys the decoder and explains the
+ * first BAR2+RamBase read abort in 0.38. This function therefore has a hard
+ * safety rule: it may clear a reset inherited from the watchdog, but it must
+ * never assert RESET_CTL itself. For an already-up core it only pulses FGC.
+ *
+ * This runs only on the first native D0 attach, before firmware is copied or
+ * CA7 is released. Do not probe BAR2 here: a failed proof read is itself a
+ * synchronous external abort on this platform. The first ordinary firmware
+ * readback remains the end-to-end proof.
+ */
+static NTSTATUS
+AppleBcmWifiHwRearmSysMemDecoderForD0(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG ioctlPre = 0;
+    ULONG resetCtlPre = 0;
+    ULONG ioctlPost = 0;
+    ULONG resetCtlPost = 0;
+    ULONG value = 0;
+    ULONG attempt;
+    NTSTATUS status;
+
+    Context->StartTelemetry.d0_sys_mem_reinit_entered = 1u;
+    hw->TcmWindowProven = FALSE;
+    hw->TcmDecodeProven = FALSE;
+
+    if (!hw->SysMemPresent) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto done;
+    }
+
+    status = AppleBcmWifiReadCoreState(
+        Context, hw->SysMem.wrapper_address, &ioctlPre, &resetCtlPre);
+    Context->StartTelemetry.d0_sys_mem_ioctl_before = (uint32_t)ioctlPre;
+    Context->StartTelemetry.d0_sys_mem_reset_ctl_before =
+        (uint32_t)resetCtlPre;
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    if ((resetCtlPre & APPLE_BCM_WIFI_AI_RESET) == 0u &&
+        (ioctlPre & (APPLE_BCM_WIFI_AI_IOCTL_FGC |
+                     APPLE_BCM_WIFI_AI_IOCTL_CLK)) !=
+            APPLE_BCM_WIFI_AI_IOCTL_CLK) {
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "refusing to re-arm sys_mem from an unowned wrapper state "
+               "(IOCTL=0x%08lx RESET_CTL=0x%08lx)\n",
+               ioctlPre, resetCtlPre);
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto done;
+    }
+
+    /* Force clocks exactly as the measured cold bring-up does. */
+    status = AppleBcmWifiBackplaneWrite32(
+        Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_IOCTL,
+        APPLE_BCM_WIFI_AI_IOCTL_FGC | APPLE_BCM_WIFI_AI_IOCTL_CLK);
+    if (!NT_SUCCESS(status))
+        goto done;
+    status = AppleBcmWifiBackplaneRead32(
+        Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_IOCTL,
+        &value);
+    if (!NT_SUCCESS(status))
+        goto done;
+    if ((value & (APPLE_BCM_WIFI_AI_IOCTL_FGC |
+                  APPLE_BCM_WIFI_AI_IOCTL_CLK)) !=
+        (APPLE_BCM_WIFI_AI_IOCTL_FGC | APPLE_BCM_WIFI_AI_IOCTL_CLK)) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto done;
+    }
+
+    /*
+     * Deassert only a reset that was already present. There is deliberately
+     * no RESET_CTL write on the resetCtlPre==0 path: asserting a fresh reset
+     * is the exact 0.38 failure and is forbidden here.
+     */
+    if ((resetCtlPre & APPLE_BCM_WIFI_AI_RESET) != 0u) {
+        for (attempt = 0; attempt <= 50; attempt++) {
+            status = AppleBcmWifiBackplaneRead32(
+                Context,
+                hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL,
+                &value);
+            if (!NT_SUCCESS(status))
+                goto done;
+            if ((value & APPLE_BCM_WIFI_AI_RESET) == 0u)
+                break;
+            status = AppleBcmWifiBackplaneWrite32(
+                Context,
+                hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL,
+                0u);
+            if (!NT_SUCCESS(status))
+                goto done;
+            KeStallExecutionProcessor(60);
+        }
+        if ((value & APPLE_BCM_WIFI_AI_RESET) != 0u) {
+            status = STATUS_IO_TIMEOUT;
+            goto done;
+        }
+    }
+
+    status = AppleBcmWifiBackplaneWrite32(
+        Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_IOCTL,
+        APPLE_BCM_WIFI_AI_IOCTL_CLK);
+    if (!NT_SUCCESS(status))
+        goto done;
+    status = AppleBcmWifiBackplaneRead32(
+        Context, hw->SysMem.wrapper_address + APPLE_BCM_WIFI_AI_IOCTL,
+        &value);
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    status = AppleBcmWifiReadCoreState(
+        Context, hw->SysMem.wrapper_address, &ioctlPost, &resetCtlPost);
+    Context->StartTelemetry.d0_sys_mem_ioctl_after = (uint32_t)ioctlPost;
+    Context->StartTelemetry.d0_sys_mem_reset_ctl_after =
+        (uint32_t)resetCtlPost;
+    if (!NT_SUCCESS(status))
+        goto done;
+
+    if ((ioctlPost & (APPLE_BCM_WIFI_AI_IOCTL_FGC |
+                      APPLE_BCM_WIFI_AI_IOCTL_CLK)) !=
+            APPLE_BCM_WIFI_AI_IOCTL_CLK ||
+        (resetCtlPost & APPLE_BCM_WIFI_AI_RESET) != 0u) {
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "sys_mem decoder re-arm completed with an invalid wrapper "
+               "state (IOCTL=0x%08lx RESET_CTL=0x%08lx)\n",
+               ioctlPost, resetCtlPost);
+        status = STATUS_DEVICE_NOT_READY;
+        goto done;
+    }
+
+    HW_LOG(DPFLTR_INFO_LEVEL,
+           "re-armed the direct-TCM sys_mem decoder in D0 without asserting "
+           "a new reset "
+           "(IOCTL 0x%08lx/RESET 0x%08lx -> IOCTL 0x%08lx/RESET "
+           "0x%08lx)\n",
+           ioctlPre, resetCtlPre, ioctlPost, resetCtlPost);
+    status = STATUS_SUCCESS;
+
+done:
+    Context->StartTelemetry.d0_sys_mem_reinit_status = (int32_t)status;
+    if (!NT_SUCCESS(status)) {
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "could not re-arm the sys_mem decoder in D0 "
+               "(0x%08lx)\n",
+               status);
+    }
+    return status;
+}
+
+/* Re-read RAM geometry after the bus-core reset, matching chip.c's ordering. */
+static NTSTATUS
+AppleBcmWifiHwRefreshRamInfoAfterReset(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    enum apple_bcm_wifi_backplane_detail detail =
+        APPLE_BCM_WIFI_BACKPLANE_OK;
+    uint32_t refreshedSize = 0;
+    uint32_t priorSize = hw->RamSize;
+    NTSTATUS status;
+
+    hw->TcmWindowProven = FALSE;
+    hw->TcmDecodeProven = FALSE;
+    status = AppleBcmWifiDeriveSysMemRamSize(
+        Context, &hw->SysMem, &refreshedSize, &detail);
+    if (detail != APPLE_BCM_WIFI_BACKPLANE_OK)
+        AppleBcmWifiSetBackplaneDetail(Context, detail);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (refreshedSize == 0u ||
+        refreshedSize > APPLE_BCM_WIFI_CHIP_MAX_MEMSIZE)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (Context->Bar2Length < hw->RamBase ||
+        Context->Bar2Length - hw->RamBase < refreshedSize)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    hw->RamSizeDerived = refreshedSize;
+    hw->RamSize = refreshedSize;
+    hw->TcmWindowProven = TRUE;
+    Context->StartTelemetry.ram_size_derived = refreshedSize;
+
+    if (priorSize != 0u && priorSize != refreshedSize) {
+        HW_LOG(DPFLTR_WARNING_LEVEL,
+               "sys_mem RAM size changed across the attach reset: "
+               "0x%08lx -> 0x%08lx; using the post-reset measurement\n",
+               (ULONG)priorSize, (ULONG)refreshedSize);
+    }
+    HW_LOG(DPFLTR_INFO_LEVEL,
+           "post-reset sys_mem geometry proves TCM [0x%08lx,+0x%08lx) "
+           "inside BAR2\n",
+           (ULONG)hw->RamBase, (ULONG)hw->RamSize);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AppleBcmWifiHwSetPassive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    NTSTATUS status;
+
+    status = AppleBcmWifiHwSetPassiveCores(Context);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleBcmWifiHwWatchdogReset(Context);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleBcmWifiHwSetPassiveCores(Context);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleBcmWifiHwRearmSysMemDecoderForD0(Context);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleBcmWifiHwRefreshRamInfoAfterReset(Context);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    HW_LOG(DPFLTR_INFO_LEVEL, "%s",
+           "completed native attach reset: passive, watchdog, passive, "
+           "non-asserting sys_mem decoder re-arm, post-reset RAM discovery\n");
+    return STATUS_SUCCESS;
+}
+
+/* ==========================================================================
+ * THE CLOCK/POWER DOMAIN SAMPLE (0.40.0.0)
+ * ==========================================================================
+ *
+ * The one bank nothing in this project had ever read. See the block comment
+ * on APPLE_BCM_WIFI_PCIE2_CLK_CTL in AppleBcmWifiHardware.h for provenance
+ * and for why every access here is structurally incapable of aborting.
+ *
+ * The PCIe2 register reads deliberately prefer the FIXED BAR0+0x2000 alias:
+ * it is a plain MMIO read of a fixed decode with no config-space traffic at
+ * all, so sampling immediately before the firmware copy cannot perturb the
+ * window state the copy depends on. Before the alias is armed
+ * (AppleBcmWifiHwVerifyFixedPcie2Aperture() runs inside
+ * AppleBcmWifiHwEnterDownloadState()) the config-0x80 windowed route is used
+ * instead -- the same route AppleBcmWifiHwIdentify() already drives dozens of
+ * times on every start.
+ */
+VOID
+AppleBcmWifiHwSamplePowerDomain(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                enum apple_bcm_wifi_power_slot Slot)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    uint32_t *clkCtl;
+    uint32_t *pwrCtl;
+    uint32_t *cfgShadow;
+    uint32_t *receipt;
+    ULONG value = 0;
+    uint32_t flags = 0;
+
+    switch (Slot) {
+    case APPLE_BCM_WIFI_POWER_SLOT_PREPARE:
+        clkCtl = &Context->StartTelemetry.clk_ctl_prepare;
+        pwrCtl = &Context->StartTelemetry.pwr_ctl_prepare;
+        cfgShadow = &Context->StartTelemetry.cfg_clk_ctl_st_prepare;
+        receipt = &Context->StartTelemetry.power_domain_prepare_valid;
+        break;
+    case APPLE_BCM_WIFI_POWER_SLOT_D0_PRE:
+        clkCtl = &Context->StartTelemetry.clk_ctl_d0_pre;
+        pwrCtl = &Context->StartTelemetry.pwr_ctl_d0_pre;
+        cfgShadow = &Context->StartTelemetry.cfg_clk_ctl_st_d0_pre;
+        receipt = &Context->StartTelemetry.power_domain_d0_pre_valid;
+        break;
+    case APPLE_BCM_WIFI_POWER_SLOT_D0_POST:
+        clkCtl = &Context->StartTelemetry.clk_ctl_d0_post;
+        pwrCtl = &Context->StartTelemetry.pwr_ctl_d0_post;
+        cfgShadow = &Context->StartTelemetry.cfg_clk_ctl_st_d0_post;
+        receipt = &Context->StartTelemetry.power_domain_d0_post_valid;
+        break;
+    case APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD:
+        clkCtl = &Context->StartTelemetry.clk_ctl_predownload;
+        pwrCtl = &Context->StartTelemetry.pwr_ctl_predownload;
+        cfgShadow = &Context->StartTelemetry.cfg_clk_ctl_st_predownload;
+        receipt = &Context->StartTelemetry.power_domain_predownload_valid;
+        break;
+    default:
+        return;
+    }
+
+    *clkCtl = 0;
+    *pwrCtl = 0;
+    *cfgShadow = 0;
+
+    /*
+     * config 0xa8 first, and unconditionally: it is the only one of the three
+     * that survives the endpoint having stopped claiming its BARs, so a
+     * record in which it is the ONLY populated word is itself a diagnosis.
+     */
+    if (NT_SUCCESS(AppleBcmWifiConfigRead32(
+            Context, APPLE_BCM_WIFI_PCI_CFG_CLK_CTL_ST, &value))) {
+        *cfgShadow = (uint32_t)value;
+        flags |= APPLE_BCM_WIFI_POWER_DOMAIN_CFG_OK;
+    }
+
+    if (hw->Pcie2.base_address == 0) {
+        *receipt = flags | APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2;
+        return;
+    }
+
+    if (hw->FixedPcie2Verified) {
+        flags |= APPLE_BCM_WIFI_POWER_DOMAIN_ROUTE_FIXED;
+        if (Pcie2Read32Fixed(Context, APPLE_BCM_WIFI_PCIE2_CLK_CTL, &value)) {
+            *clkCtl = (uint32_t)value;
+            flags |= APPLE_BCM_WIFI_POWER_DOMAIN_CLK_CTL_OK;
+        }
+        if (Pcie2Read32Fixed(Context, APPLE_BCM_WIFI_PCIE2_PWR_CTL, &value)) {
+            *pwrCtl = (uint32_t)value;
+            flags |= APPLE_BCM_WIFI_POWER_DOMAIN_PWR_CTL_OK;
+        }
+    } else {
+        flags |= APPLE_BCM_WIFI_POWER_DOMAIN_ROUTE_WINDOWED;
+        if (NT_SUCCESS(AppleBcmWifiBackplaneRead32(
+                Context, hw->Pcie2.base_address + APPLE_BCM_WIFI_PCIE2_CLK_CTL,
+                &value))) {
+            *clkCtl = (uint32_t)value;
+            flags |= APPLE_BCM_WIFI_POWER_DOMAIN_CLK_CTL_OK;
+        }
+        if (NT_SUCCESS(AppleBcmWifiBackplaneRead32(
+                Context, hw->Pcie2.base_address + APPLE_BCM_WIFI_PCIE2_PWR_CTL,
+                &value))) {
+            *pwrCtl = (uint32_t)value;
+            flags |= APPLE_BCM_WIFI_POWER_DOMAIN_PWR_CTL_OK;
+        }
+    }
+
+    *receipt = flags;
+    HW_LOG(DPFLTR_INFO_LEVEL,
+           "power domain slot %u: CLK_CTL=0x%08lx PWR_CTL=0x%08lx "
+           "cfg CLK_CTL_ST=0x%08lx (receipt 0x%04lx)\n",
+           (ULONG)Slot, (ULONG)*clkCtl, (ULONG)*pwrCtl, (ULONG)*cfgShadow,
+           (ULONG)flags);
 }
 
 /* ==========================================================================
@@ -3363,6 +3681,7 @@ AppleBcmWifiHwProbeLiveness(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * platform that returns all-ones, and on this one an abort would not return
  * at all -- which is what the settle and the config gate exist to prevent.
  */
+#if 0 /* Superseded by the AIC-delivered firmware-boot MSI gate. */
 static ULONG
 AppleBcmWifiHwProbeBackplane(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
@@ -3373,6 +3692,7 @@ AppleBcmWifiHwProbeBackplane(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     Context->StartTelemetry.firmware_backplane_probe = (uint32_t)value;
     return value;
 }
+#endif
 
 /*
  * The firmware's "I am alive" signal, read through the FIXED BAR0 PCIe2
@@ -3588,277 +3908,83 @@ AppleBcmWifiHwReadBarConfigBlockExt(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * Re-trigger the TCM aperture's sizing logic: brcmf_pcie_attach()
  * (pcie.c:812-824), "BAR1 window may not be sized properly".
  *
- * Uses the FIXED BAR0 +0x2000 PCIe2 aperture rather than the config-0x80
- * window, for two reasons: it needs no window at all (so it cannot disturb
- * whatever the caller had selected), and it is the one BAR0 path measured to
- * keep answering on this part.
+ * Uses the config-0x80 WINDOWED PCIe2 core path, exactly as
+ * brcmf_pcie_attach() does. The fixed BAR0 +0x2000 alias is proven to expose
+ * the ordinary PCIe2 registers and remains the fast steady-state
+ * mailbox/doorbell path, but a live 0.34 start measured that its indirect
+ * CONFIGADDR/CONFIGDATA write-back does not trigger the BAR sizing side
+ * effect: the transaction completed with value 0x19 and BAR2 still aborted at
+ * the first byte beyond the 2 MiB decode. Register-value equivalence is not
+ * side-effect equivalence.
  *
  * The write-back is deliberately the value just read. This is not a
  * configuration change and no constant is invented -- it is the core being
  * asked to re-evaluate a register it already holds.
  */
-static VOID
-AppleBcmWifiHwSizeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+static NTSTATUS
+AppleBcmWifiHwSizeNativeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
-    const ULONG configAddr = APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET +
-                             APPLE_BCM_WIFI_PCIE2_CONFIGADDR;
-    const ULONG configData = APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET +
-                             APPLE_BCM_WIFI_PCIE2_CONFIGDATA;
-    ULONG level;
-    ULONG before;
-    ULONG after;
-
-/*
- * Publish intent BEFORE the access, to a place a bugcheck cannot erase.
- * A registry write is not cheap, and that is the point: the whole reason this
- * quirk is dangerous is that its failure mode destroys the evidence, so the
- * evidence has to be on disk before the access is issued.
- */
-#define SIZING_STEP(Step)                                                      \
-    do {                                                                       \
-        Context->StartTelemetry.sizing_quirk_step = (uint32_t)(Step);          \
-        AppleBcmWifiHwWriteParameterUlong(                                     \
-            APPLE_BCM_WIFI_REG_SIZING_QUIRK_STEP, (ULONG)(Step));              \
-    } while (0)
-
-    if (Context->Bar0 == NULL ||
-        Context->Bar0Length < configData + sizeof(ULONG))
-        return;
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG pageOffset = 0;
+    ULONG value;
+    NTSTATUS status;
 
     /*
-     * ==================================================================
-     * DEFAULT OFF, AND THIS TIME FOR A REASON THAT IS ON THE RECORD.
-     * ==================================================================
+     * This is brcmf_pcie_attach()'s unconditional BCM4388 BAR1/TCM sizing
+     * transaction, in the same order and with the same value semantics:
      *
-     * 0.32.0.0 briefly defaulted this ON, reasoning that the quirk's marginal
-     * risk over the sixteen accesses AppleBcmWifiHwReadBar2ConfigReadOnly()
-     * already makes to the same page was near zero. That reasoning had a
-     * premise -- that the quirk had never actually faulted -- and the premise
-     * is false.
+     *   CONFIGADDR <- REG_BAR2_CONFIG (0x4e0)
+     *   value       <- CONFIGDATA
+     *   CONFIGDATA <- value
      *
-     * REPORTED by the operator, 2026-08-05: the quirk was turned off because
-     * it had caused a fault at DRIVER LOAD TIME. Searching the host archive
-     * for it found a matching fault, and it is worth stating exactly, because
-     * what it does NOT say matters as much as what it does:
+     * A cold 0.33 start proved why the write-back is load-bearing: the BAR2
+     * resource was assigned and accepted the complete posted image copy, but
+     * the first read at BAR2 + RamBase synchronously external-aborted. A warm
+     * retry inherited a sized aperture and completed the same readback. The
+     * upstream attach step must therefore be part of the native contract, not
+     * an optional registry-controlled diagnostic.
      *
-     *   13 synchronous external aborts (ESR 0x92000010, DFSC 0x10), every one
-     *   in AppleBcmWifi.sys at RVA 0x11084, every one with
-     *   FAR 0x5c20f0000 = BAR0 + 0x0000, every one in the same image
-     *   (size 0x7e000), between 2026-08-03 20:50 and 2026-08-04 22:03, after
-     *   which they stop -- consistent with the service being disabled.
-     *
-     * BAR0 + 0 is the DYNAMIC window at page offset 0, which is the first
-     * MMIO read HwIdentify issues (ChipCommon's chipid at 0x18000000 windows
-     * to exactly that address). So the abort is a load-time read of the
-     * windowed page, NOT an access to this quirk's own registers at
-     * BAR0+0x2120/0x2124.
-     *
-     * WHICH KNOB WAS ARMED WHEN THOSE FAULTS HAPPENED IS NOT RECORDED
-     * ANYWHERE ON THE HOST. The registry holds only current state
-     * (TcmBackplaneRoute=1, no quirk value at all), and the one surviving
-     * telemetry record is start_generation 514, whose sizing_quirk_ran and
-     * sizing_quirk_prior_run are both 0. So the attribution of those aborts
-     * to THIS quirk is REPORTED, not measured, and the shape is the
-     * "damage lands one start LATE" mechanism the 0.20/0.21 history already
-     * describes rather than a fault at the quirk's own address.
-     *
-     * The diagnosis this quirk serves is unchanged and still the best
-     * supported: writes to chip RAM are silently dropped while reads answer,
-     * which is a short aperture, and this is the reference implementation's
-     * only sizing step. What changes is how carefully it is tried.
+     * The core selection is load-bearing. Candidate 0.34 issued these three
+     * operations through the fixed +0x2000 alias; telemetry proved the read
+     * returned 0x19 and the write-back executed, but the first subsequent
+     * read at BAR2+0x200000 synchronously external-aborted. Therefore select
+     * the PCIe2 core through config 0x80 and issue the three plain BAR0
+     * accesses through that selected page, matching upstream's bus path as
+     * well as its value and order.
      */
-    Context->StartTelemetry.sizing_quirk_default =
-        (uint32_t)APPLE_BCM_WIFI_SIZING_LEVEL_OFF;
-    level = AppleBcmWifiHwReadParameterUlong(
-        APPLE_BCM_WIFI_REG_SIZING_QUIRK,
-        (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_OFF);
-    if (level > (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_WRITE_BACK)
-        level = (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_WRITE_BACK;
-    Context->StartTelemetry.sizing_quirk_level = (uint32_t)level;
-    Context->StartTelemetry.firmware_sizing_quirk_enabled = (uint32_t)level;
+    if (!Context->Hardware.FixedPcie2Verified)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (hw->Pcie2WindowLatched || KeGetCurrentIrql() > PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+    status = AppleBcmWifiSelectBackplaneWindow(
+        Context, hw->Pcie2.base_address, &pageOffset);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (pageOffset != 0u ||
+        Context->Bar0Length < APPLE_BCM_WIFI_PCIE2_CONFIGDATA + sizeof(ULONG))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    /*
-     * WHAT THE PREVIOUS ATTEMPT DIED ON, recovered from disk. This is the
-     * field the staging exists to produce: a bugcheck loses everything held
-     * only in memory, so the step is read back here from the registry rather
-     * than inferred from a faulting address.
-     */
-    Context->StartTelemetry.sizing_quirk_prior_step =
-        AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK_STEP,
-                                         0u);
-    if (Context->StartTelemetry.sizing_quirk_prior_step != 0)
-        HW_LOG(DPFLTR_ERROR_LEVEL,
-               "a PREVIOUS start armed the TCM aperture sizing quirk and "
-               "reached step %lu without completing it. Decode with "
-               "enum apple_bcm_wifi_sizing_quirk_step: 3 means it died on the "
-               "WRITE-BACK, which is the only access this quirk makes that "
-               "the driver does not already make elsewhere\n",
-               (ULONG)Context->StartTelemetry.sizing_quirk_prior_step);
-
-    if (level == (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_OFF) {
-        HW_LOG(DPFLTR_INFO_LEVEL,
-               "TCM aperture sizing quirk NOT RUN (%ws absent or 0, which is "
-               "the default). It is REPORTED to have caused a load-time fault "
-               "and is only to be armed as a controlled test: 1 = probe only "
-               "(a subset of accesses this driver already makes), 2 = the "
-               "full write-back\n",
-               APPLE_BCM_WIFI_REG_SIZING_QUIRK);
-        return;
-    }
-
-    /*
-     * The cross-restart interlock. It bounds REPETITION, not blast radius,
-     * and is necessary rather than sufficient -- which is why the step
-     * breadcrumb above exists alongside it.
-     */
-    if (Context->StartTelemetry.firmware_sizing_quirk_prior_run != 0) {
-        Context->StartTelemetry.sizing_quirk_self_disabled = 1u;
-        HW_LOG(DPFLTR_ERROR_LEVEL,
-               "TCM aperture sizing quirk SELF-DISABLED: %ws is set, but %ws "
-               "is STILL 1 from a previous start, so that start ran the quirk "
-               "and never reached a subsequent chip identification. Refusing "
-               "to repeat an experiment whose previous run has no receipt. "
-               "Clear %ws to re-arm deliberately\n",
-               APPLE_BCM_WIFI_REG_SIZING_QUIRK,
-               APPLE_BCM_WIFI_REG_SIZING_QUIRK_RAN,
-               APPLE_BCM_WIFI_REG_SIZING_QUIRK_RAN);
-        return;
-    }
-
-    /*
-     * The precondition gate. Every input is arithmetic already in hand or a
-     * PCI config read, which is root-complex-terminated and cannot abort;
-     * nothing here touches BAR0. See
-     * enum apple_bcm_wifi_sizing_quirk_precondition.
-     */
-    {
-        ULONG commandStatus = 0xffffffffu;
-        int apertureAnswered = 0;
-        ULONG index;
-        int precondition;
-
-        for (index = 0; index < APPLE_BCM_WIFI_BAR_CONFIG_BLOCK_WORDS;
-             index++) {
-            if (Context->StartTelemetry.bar_config_indirect[index] !=
-                0xffffffffu) {
-                apertureAnswered = 1;
-                break;
-            }
-        }
-        if (!NT_SUCCESS(AppleBcmWifiConfigRead32(
-                Context, APPLE_BCM_WIFI_PCI_CFG_COMMAND_STATUS,
-                &commandStatus)))
-            commandStatus = 0xffffffffu;
-        Context->StartTelemetry.sizing_quirk_command_status =
-            (uint32_t)commandStatus;
-
-        precondition = AppleBcmWifiSizingQuirkPrecondition(
-            Context->Bar0 != NULL ? 1 : 0, (uint32_t)Context->Bar0Length,
-            (uint32_t)(configData + sizeof(ULONG)), (uint32_t)commandStatus,
-            apertureAnswered);
-        Context->StartTelemetry.sizing_quirk_precondition =
-            (uint32_t)precondition;
-        if (precondition != APPLE_BCM_WIFI_SIZING_QUIRK_OK) {
-            HW_LOG(DPFLTR_ERROR_LEVEL,
-                   "TCM aperture sizing quirk REFUSED by its precondition "
-                   "gate (reason %d, config 0x04 = 0x%08lx). NOTHING WAS "
-                   "WRITTEN and no breadcrumb was persisted, so this costs "
-                   "nothing and the next start may try again\n",
-                   precondition, commandStatus);
-            return;
-        }
-    }
-
-    /* Persist the interlock BEFORE touching anything. */
-    AppleBcmWifiHwWriteParameterUlong(APPLE_BCM_WIFI_REG_SIZING_QUIRK_RAN, 1u);
-    Context->StartTelemetry.firmware_sizing_quirk_ran = 1u;
-    AppleBcmWifiHwPublishTelemetryNow(Context);
-
-    HW_LOG(DPFLTR_ERROR_LEVEL,
-           "ARMING the TCM aperture sizing quirk at level %lu (1 = probe "
-           "only, 2 = full write-back). Every access below publishes its "
-           "intent to %ws before it is issued, so a machine that dies here "
-           "still names the access that killed it\n",
-           level, APPLE_BCM_WIFI_REG_SIZING_QUIRK_STEP);
-
-    /* --- access 1: select the register. A CONFIGADDR write, which the
-     * unconditional read-only pass already performs eight times. --- */
-    SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_SELECT_REGISTER);
-    HwWrite32(Context->Bar0, configAddr,
+    HwWrite32(Context->Bar0, pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGADDR,
               APPLE_BCM_WIFI_PCIE2_CFGREG_BAR2_CONFIG);
+    value = HwRead32(Context->Bar0,
+                     pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA);
+
+    Context->StartTelemetry.tcm_native_size_value = (uint32_t)value;
+    Context->StartTelemetry.tcm_native_size_windowed_core = 1u;
+    Context->StartTelemetry.firmware_bar2_config_before = (uint32_t)value;
+
+    HwWrite32(Context->Bar0, pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA,
+              value);
     KeMemoryBarrier();
 
-    /* --- access 2: read it. Likewise already performed eight times. --- */
-    SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_READ_BEFORE);
-    before = HwRead32(Context->Bar0, configData);
-    Context->StartTelemetry.firmware_bar2_config_before = (uint32_t)before;
-
-    if (level >= (ULONG)APPLE_BCM_WIFI_SIZING_LEVEL_WRITE_BACK) {
-        /* --- access 3: THE WRITE-BACK. The only access in this quirk the
-         * driver does not already make somewhere else, and therefore the
-         * only one a level-1 pass cannot exonerate. --- */
-        SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_WRITE_BACK);
-        HwWrite32(Context->Bar0, configData, before);
-        KeMemoryBarrier();
-
-        SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_RESELECT_REGISTER);
-        HwWrite32(Context->Bar0, configAddr,
-                  APPLE_BCM_WIFI_PCIE2_CFGREG_BAR2_CONFIG);
-        KeMemoryBarrier();
-
-        SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_READ_AFTER);
-        after = HwRead32(Context->Bar0, configData);
-        Context->StartTelemetry.firmware_bar2_config_after = (uint32_t)after;
-    } else {
-        after = before;
-        Context->StartTelemetry.firmware_bar2_config_after = (uint32_t)before;
-        HW_LOG(DPFLTR_INFO_LEVEL,
-               "level 1: the register was selected and read (0x%08lx) and the "
-               "WRITE-BACK WAS NOT ISSUED. If this start completes, every "
-               "access this quirk makes at level 1 is proven survivable on "
-               "this unit and only the write-back remains untested\n",
-               before);
-    }
-
-    SIZING_STEP(APPLE_BCM_WIFI_SIZING_STEP_COMPLETE);
-
-    /*
-     * A second opinion from a path the write did not touch, plus the
-     * endpoint's own error latch. Both are root-complex-terminated config
-     * reads and cost nothing.
-     */
-    {
-        ULONG value = 0;
-
-        if (NT_SUCCESS(AppleBcmWifiConfigRead32(
-                Context, APPLE_BCM_WIFI_PCI_CFG_EXT_BAR2_CONFIG, &value)))
-            Context->StartTelemetry.bar2_config_ext_after = (uint32_t)value;
-        value = 0;
-        if (NT_SUCCESS(AppleBcmWifiConfigRead32(
-                Context, APPLE_BCM_WIFI_PCI_CFG_COMMAND_STATUS, &value)))
-            Context->StartTelemetry.cfg_command_status_after_quirk =
-                (uint32_t)value;
-    }
-    Context->StartTelemetry.bar2_config_changed =
-        (Context->StartTelemetry.firmware_bar2_config_after !=
-             Context->StartTelemetry.firmware_bar2_config_before ||
-         (Context->StartTelemetry.tcm_bar2_config_ext_ok != 0u &&
-          Context->StartTelemetry.bar2_config_ext_after !=
-              Context->StartTelemetry.tcm_bar2_config_ext))
-            ? 1u
-            : 0u;
-
-    HW_LOG(DPFLTR_ERROR_LEVEL,
-           "TCM aperture sizing completed at level %lu: 0x%08lx -> 0x%08lx; "
-           "extended config 0x4e0 0x%08lx -> 0x%08lx; the register %s. "
-           "Command/Status is now 0x%08lx\n",
-           level, before, after,
-           (ULONG)Context->StartTelemetry.tcm_bar2_config_ext,
-           (ULONG)Context->StartTelemetry.bar2_config_ext_after,
-           Context->StartTelemetry.bar2_config_changed ? "CHANGED"
-                                                       : "did NOT change",
-           (ULONG)Context->StartTelemetry.cfg_command_status_after_quirk);
-#undef SIZING_STEP
+    Context->StartTelemetry.tcm_native_size_applied = 1u;
+    Context->StartTelemetry.firmware_bar2_config_after = (uint32_t)value;
+    Context->StartTelemetry.firmware_sizing_quirk_ran = 1u;
+    HW_LOG(DPFLTR_INFO_LEVEL,
+           "applied native BCM4388 TCM sizing write-back through the "
+           "window-selected PCIe2 core: REG_BAR2_CONFIG = 0x%08lx\n",
+           value);
+    return STATUS_SUCCESS;
 }
 
 /* Defined below; the aperture probe needs it before its definition. */
@@ -4163,6 +4289,7 @@ AppleBcmWifiHwRecordTcmPlan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * rather than by a 2 270 871-byte copy, and that the failure mode is an abort
  * with a faulting address instead of the silent swallow BAR2 gives.
  */
+#if 0 /* Historical cold-BAR0 RAM experiment; never part of native TCM. */
 static NTSTATUS
 AppleBcmWifiHwProbeBackplaneTcm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
@@ -4325,6 +4452,7 @@ AppleBcmWifiHwProbeBackplaneTcm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 #undef PROBE_IO
 #undef PROBE_STEP
 }
+#endif
 
 /*
  * ==========================================================================
@@ -4373,6 +4501,7 @@ AppleBcmWifiHwProbeBackplaneTcm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  */
 #define APPLE_BCM_WIFI_BACKPLANE_SWEEP_FLUSH_PAGES 16u
 
+#if 0 /* Historical cold-BAR0 RAM experiment; never part of native TCM. */
 static NTSTATUS
 AppleBcmWifiHwSweepBackplaneTcm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
@@ -4452,6 +4581,7 @@ AppleBcmWifiHwSweepBackplaneTcm(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
            (ULONG)Context->StartTelemetry.tcm_backplane_sweep_last_address);
     return STATUS_SUCCESS;
 }
+#endif
 
 /*
  * ==========================================================================
@@ -4523,148 +4653,100 @@ static NTSTATUS
 AppleBcmWifiHwProbeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
-    NTSTATUS status;
+    struct apple_bcm_wifi_tcm_bounds bounds;
+    enum apple_bcm_wifi_tcm_backend backend;
 
-    /*
-     * Read and RECORD the knob, then ignore it. An operator (or an old hive)
-     * may still carry TcmAperturePostedProbe = 1; the record must show that
-     * the driver saw it and declined, so a boot is never spent wondering
-     * whether the value took effect.
-     */
+    /* Retain old knobs as telemetry only. Neither route can override the
+     * native BAR2 selection, and no cold BAR0 RAM access is issued. */
     Context->StartTelemetry.firmware_aperture_probe_enabled =
         AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_APERTURE_PROBE,
                                          0u);
+    Context->StartTelemetry.tcm_backplane_enabled =
+        AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_BACKPLANE_ROUTE,
+                                         0u);
     Context->StartTelemetry.tcm_probe_refuted = 1u;
-    if (Context->StartTelemetry.firmware_aperture_probe_enabled != 0) {
-        HW_LOG(DPFLTR_ERROR_LEVEL,
-               "%ws is set to %lu and is being IGNORED. The posted-write "
-               "aperture probe was removed in 0.25.0.0 after it HUNG this "
-               "machine on 2026-08-01 -- StartPending forever, no bugcheck, "
-               "power cycle required. Delete the value; it will never do "
-               "anything again\n",
-               APPLE_BCM_WIFI_REG_APERTURE_PROBE,
-               (ULONG)Context->StartTelemetry.firmware_aperture_probe_enabled);
-    }
 
-    /*
-     * GATE 0, PURE ARITHMETIC, NO BUS ACCESS AT ALL. If a single word at
-     * RamBase does not even fit inside the length the PnP arbiter granted,
-     * nothing downstream can be safe and nothing needs to be asked of the
-     * hardware to know it.
-     *
-     * MEASURED 0.24.0.0: this PASSES on this unit (0x200000 + 4 is far inside
-     * 0x1000000), which is exactly why it is not the answer.
-     */
-    if (Context->StartTelemetry.tcm_first_write_within_grant == 0) {
-        HW_LOG(DPFLTR_ERROR_LEVEL,
-               "refusing the download: the first store would go to "
-               "BAR2+0x%08lx and the arbiter granted only 0x%lx bytes. This "
-               "is decided by subtraction, with no transaction of any kind\n",
-               hw->RamBase, Context->Bar2Length);
+    bounds.bar2_length = (uint32_t)Context->Bar2Length;
+    bounds.ram_base = hw->RamBase;
+    bounds.ram_size = hw->RamSize;
+    bounds.window_proven = hw->TcmWindowProven ? 1 : 0;
+    backend = AppleBcmWifiSelectTcmBackend(&bounds);
+    if (backend != APPLE_BCM_WIFI_TCM_BACKEND_BAR2) {
         Context->StartTelemetry.tcm_gate =
             (uint32_t)APPLE_BCM_WIFI_TCM_GATE_OUTSIDE_GRANT;
         Context->StartTelemetry.firmware_signed_step =
             (uint32_t)APPLE_BCM_WIFI_SIGNED_STEP_TCM_DECODE_UNPROVEN;
-        return STATUS_DEVICE_NOT_READY;
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "native TCM route refused: derived RAM [0x%08lx,0x%08lx) "
+               "does not fit the translated 0x%lx-byte BAR2 grant\n",
+               hw->RamBase, hw->RamBase + hw->RamSize, Context->Bar2Length);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     /*
-     * THE REFUSAL. There is no branch out of it and no knob that changes it.
-     *
-     * Nothing in this driver can set TcmDecodeProven, so this is not "the
-     * proof has not been obtained yet" -- it is "this build contains no
-     * mechanism that could obtain it, on purpose". The proof has to come from
-     * outside Windows now: either m1n1 programs and VERIFIES the aperture
-     * before the guest starts (where a wedge costs a chainload, not a boot),
-     * or config 0x84 is established by a config-space-only experiment that
-     * cannot wedge. Until one of those lands, every BAR2 access is refused
-     * and the machine survives every attempt.
-     */
-    HW_LOG(DPFLTR_ERROR_LEVEL,
-           "refusing the download: no non-wedging test exists that can prove "
-           "the endpoint decodes [0x%08lx,0x%08lx), and BAR2 has not been "
-           "touched this start at any offset in any direction. config 0x84 "
-           "reads 0x%08lx; the working Bluetooth function programs 0x%08lx "
-           "and then reads BAR2+0x400454 successfully, so the aperture CAN "
-           "reach past RamBase -- fn0's window register is simply unset, and "
-           "nothing in the boot chain writes it. This driver will not invent "
-           "the value\n",
-           hw->RamBase, hw->RamBase + hw->RamSize,
-           (ULONG)Context->StartTelemetry.tcm_cfg_bar2_window,
-           (ULONG)APPLE_BCM_WIFI_FN1_BAR2_WINDOW_REFERENCE);
-    Context->StartTelemetry.tcm_gate =
-        (uint32_t)APPLE_BCM_WIFI_TCM_GATE_PROBE_REFUTED;
-    Context->StartTelemetry.firmware_signed_step =
-        (Context->StartTelemetry.firmware_bar2_window_at_download == 0)
-            ? (uint32_t)APPLE_BCM_WIFI_SIGNED_STEP_BAR2_WINDOW_UNSET
-            : (uint32_t)APPLE_BCM_WIFI_SIGNED_STEP_TCM_DECODE_UNPROVEN;
-
-    /*
      * ==================================================================
-     * BAR2 IS REFUSED AND THAT IS FINAL. NOW TRY THE OTHER ROUTE.
+     * THE ARMING GATE (0.40.0.0). READ THE COMMENT ON
+     * APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED BEFORE CHANGING THIS.
      * ==================================================================
      *
-     * Nothing above changes. The BAR2 gate is total, its refusal is stamped,
-     * and the record a v14/v15/v16 decoder reads is byte-for-byte what
-     * 0.26.0.0 produced. What follows is a SEPARATE question -- can the
-     * firmware RAM be reached at all, by any route -- and it is asked with
-     * transactions BAR2 never had available to it.
+     * What used to be here was an unconditional assignment of TRUE to
+     * hw->TcmDecodeProven, justified in its own comment as "resource 2 is
+     * the flat TCM aperture, native brcmfmac contract"
+     * -- an assertion from arithmetic and upstream precedent, with no
+     * measurement behind it, that re-opened the total BAR2 gate. MEASURED
+     * 2026-08-06: with it in place the guest takes an external abort inside
+     * HwRead32() and hangs at the hypervisor before SSH is reachable, on
+     * every boot. That is not a failed experiment, it is an experiment that
+     * destroys its own instrumentation.
+     *
+     * Sample the power domain and FLUSH first, so the record survives
+     * whichever way the gate goes -- and, when the gate refuses, so a boot
+     * that costs nothing still returns the measurement this version exists
+     * to take.
      */
-    if (!hw->TcmWindowProven ||
-        Context->StartTelemetry.tcm_backplane_high_address == 0u ||
-        Context->StartTelemetry.tcm_backplane_plan_verdict !=
-            (uint32_t)APPLE_BCM_WIFI_TCM_OK) {
+    AppleBcmWifiHwSamplePowerDomain(Context,
+                                    APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD);
+    if (AppleBcmWifiHwReadParameterUlong(
+            APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 0u) == 0u) {
+        Context->StartTelemetry.download_reached =
+            APPLE_BCM_WIFI_DOWNLOAD_REFUSED_UNARMED;
         Context->StartTelemetry.tcm_gate =
-            (uint32_t)APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_UNPLANNABLE;
+            (uint32_t)APPLE_BCM_WIFI_TCM_GATE_DIRECT_NOT_ARMED;
+        Context->StartTelemetry.firmware_signed_step =
+            (uint32_t)APPLE_BCM_WIFI_SIGNED_STEP_TCM_DECODE_UNPROVEN;
+        AppleBcmWifiSetBackplaneDetail(
+            Context, APPLE_BCM_WIFI_BACKPLANE_TCM_DECODE_UNPROVEN);
+        AppleBcmWifiHwPublishTelemetryNow(Context);
         HW_LOG(DPFLTR_ERROR_LEVEL,
-               "the BAR0 backplane route could not even be PLANNED: base "
-               "0x%08lx, window [0x%08lx,0x%08lx), planner verdict %lu. No "
-               "access of any kind was issued\n",
-               hw->TcmBackplaneBase, hw->RamBase, hw->RamBase + hw->RamSize,
-               (ULONG)Context->StartTelemetry.tcm_backplane_plan_verdict);
+               "REFUSING the direct BAR2 TCM route for RAM [0x%08lx,0x%08lx) "
+               "inside a 0x%lx-byte grant: the arithmetic fits, and NOTHING "
+               "has shown the endpoint decodes the address. Every previous "
+               "attempt ended in an external abort at BAR2 + 0x%08lx that "
+               "took the guest down before it could be inspected. Telemetry "
+               "has been flushed and includes the PCIe2 clock/power-domain "
+               "sample. To reproduce the abort deliberately, set "
+               "Services\\AppleBcmWifi\\Parameters\\TcmDirectArmed = 1 and "
+               "expect the machine to die\n",
+               hw->RamBase, hw->RamBase + hw->RamSize, Context->Bar2Length,
+               hw->RamBase);
         return STATUS_DEVICE_NOT_READY;
     }
 
-    Context->StartTelemetry.tcm_backplane_enabled =
-        AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_BACKPLANE_ROUTE,
-                                         0u);
-    if (Context->StartTelemetry.tcm_backplane_enabled == 0) {
-        Context->StartTelemetry.tcm_gate =
-            (uint32_t)APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_DISABLED;
-        HW_LOG(DPFLTR_ERROR_LEVEL,
-               "the BAR0 backplane route is PLANNED and NOT TAKEN (%ws = 0, "
-               "the shipped default). TCM offset 0x%08lx would be backplane "
-               "0x%08lx and the top-of-RAM word would be backplane 0x%08lx. "
-               "Set %ws to 1 under the service Parameters key to let the "
-               "six-access round trip test it; set %ws first if a different "
-               "backplane base should be tried. Nothing has been issued\n",
-               APPLE_BCM_WIFI_REG_BACKPLANE_ROUTE, hw->RamBase,
-               (ULONG)Context->StartTelemetry.tcm_backplane_low_address,
-               (ULONG)Context->StartTelemetry.tcm_backplane_high_address,
-               APPLE_BCM_WIFI_REG_BACKPLANE_ROUTE,
-               APPLE_BCM_WIFI_REG_BACKPLANE_BASE);
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    status = AppleBcmWifiHwProbeBackplaneTcm(Context);
-    if (!NT_SUCCESS(status)) {
-        Context->StartTelemetry.tcm_gate =
-            (uint32_t)APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_PROBE_FAILED;
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    status = AppleBcmWifiHwSweepBackplaneTcm(Context);
-    if (!NT_SUCCESS(status)) {
-        Context->StartTelemetry.tcm_gate =
-            (uint32_t)APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_SWEEP_FAILED;
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    hw->TcmBackend = (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE;
+    HW_LOG(DPFLTR_WARNING_LEVEL, "%s",
+           "TcmDirectArmed is set: taking the direct BAR2 route. If this "
+           "part still does not decode RamBase, the next BAR2 read is an "
+           "external abort and the guest stops here\n");
+    hw->TcmDecodeProven = TRUE;
+    hw->TcmBackend = (ULONG)backend;
     Context->StartTelemetry.tcm_backend = (uint32_t)hw->TcmBackend;
     Context->StartTelemetry.tcm_gate =
-        (uint32_t)APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_PROVEN;
+        (uint32_t)APPLE_BCM_WIFI_TCM_GATE_DECODE_PROVEN;
+    Context->StartTelemetry.tcm_decode_proven = 1u;
     Context->StartTelemetry.firmware_signed_step = 0u;
+    HW_LOG(DPFLTR_INFO_LEVEL,
+           "native TCM route selected: direct BAR2, RAM [0x%08lx,0x%08lx), "
+           "grant 0x%lx; legacy BAR0 route/probe knobs are ignored\n",
+           hw->RamBase, hw->RamBase + hw->RamSize, Context->Bar2Length);
     return STATUS_SUCCESS;
 }
 
@@ -4735,6 +4817,7 @@ AppleBcmWifiHwSnapshotVendorWindows(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  * If 0x84 comes back unchanged and BAR2 is still dead, this hypothesis is
  * falsified and the record says so -- which is worth as much as a fix.
  */
+#if 0 /* Config 0x84 is not the Wi-Fi BAR2 firmware-RAM contract. */
 static BOOLEAN
 AppleBcmWifiHwRestoreVendorWindowsIfLost(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
@@ -4774,6 +4857,7 @@ AppleBcmWifiHwRestoreVendorWindowsIfLost(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         restored ? 1u : 0u;
     return restored;
 }
+#endif
 
 /*
  * Turn the failure into the experiment: when TCM is unreachable, read what IS
@@ -4932,6 +5016,42 @@ AppleBcmWifiReadVerificationStatus(
  * Stage 3: firmware download
  * ========================================================================== */
 
+/* brcmf_pcie_enter_download_state(), including the Apple PCIe2 TLCNTRL_5
+ * write. The fixed PCIe2 aperture is verified first so boot-time MSI service
+ * never depends on whichever core config 0x80 currently selects. */
+static NTSTATUS
+AppleBcmWifiHwEnterDownloadState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    NTSTATUS status;
+
+    status = AppleBcmWifiHwVerifyFixedPcie2Aperture(Context);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleBcmWifiHwSizeNativeTcmAperture(Context);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!Pcie2Write32(Context, hw->Reg.MailboxMask, 0u) ||
+        !Pcie2Write32(Context, hw->Reg.MailboxInt, 0xffffffffu))
+        return STATUS_DEVICE_NOT_READY;
+
+    status = AppleBcmWifiConfigWrite32(Context, APPLE_BCM_WIFI_PCI_CFG_INTMASK,
+                                       0u);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!Pcie2Write32(Context, APPLE_BCM_WIFI_PCIE2_CONFIGADDR,
+                      APPLE_BCM_WIFI_PCIE2_CFGREG_TLCNTRL_5) ||
+        !Pcie2Write32(Context, APPLE_BCM_WIFI_PCIE2_CONFIGDATA, 0xffffffffu))
+        return STATUS_DEVICE_NOT_READY;
+
+    KeMemoryBarrier();
+    HW_LOG(DPFLTR_INFO_LEVEL, "%s",
+           "entered native firmware-download state: TCM aperture sized, "
+           "mailbox masked/cleared, PCI interrupt mask cleared, TLCNTRL_5 "
+           "acknowledged through the verified fixed PCIe2 aperture\n");
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                const UCHAR *Firmware, ULONG FirmwareLength,
@@ -4957,9 +5077,7 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     struct apple_bcm_wifi_footer_layout layout;
     uint32_t liveness = (uint32_t)APPLE_BCM_WIFI_LIVENESS_UNKNOWN;
     BOOLEAN livenessLost = FALSE;
-    BOOLEAN mailboxSignalled = FALSE;
-    BOOLEAN windowRestoreTried = FALSE;
-    ULONG mailbox = 0xffffffffu;
+    LONG bootInterruptsBefore = 0;
 
     RtlZeroMemory(&layout, sizeof(layout));
     RtlZeroMemory(seed, sizeof(seed));
@@ -5174,11 +5292,16 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     AppleBcmWifiHwReadBar2ConfigReadOnly(Context);
     AppleBcmWifiHwReadBarConfigBlockExt(Context);
 
-    AppleBcmWifiHwSizeTcmAperture(Context);
-
     status = AppleBcmWifiHwProbeTcmAperture(Context);
     if (!NT_SUCCESS(status))
         return status;
+
+    status = AppleBcmWifiHwEnterDownloadState(Context);
+    if (!NT_SUCCESS(status)) {
+        Context->StartTelemetry.firmware_signed_step =
+            (uint32_t)APPLE_BCM_WIFI_SIGNED_STEP_TCM_DECODE_UNPROVEN;
+        return status;
+    }
 
     /*
      * The reset vector is the first little-endian word of the image:
@@ -5192,6 +5315,34 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     resetVector = (ULONG)Firmware[0] | ((ULONG)Firmware[1] << 8) |
                   ((ULONG)Firmware[2] << 16) | ((ULONG)Firmware[3] << 24);
     Context->StartTelemetry.firmware_reset_vector = resetVector;
+
+    /*
+     * ==================================================================
+     * THE LAST SAFE MOMENT. SAMPLE, STAMP, FLUSH. (0.40.0.0)
+     * ==================================================================
+     *
+     * Everything above this line is config space, PCIe2 registers and
+     * arithmetic. The very next statement is the first BAR2 transaction of
+     * the start, and on this platform that transaction has taken the machine
+     * down ten times: an external abort at BAR2 + RamBase with nothing
+     * written to the registry afterwards.
+     *
+     * MEASURED 2026-08-06: the surviving 0.38 record read stage 9 with
+     * tcm_gate NOT_REACHED -- which looks exactly like "the download never
+     * ran" and was in fact "the download ran and the machine died inside
+     * it", because AppleBcmWifiHwRecordTcmPlan() stamps tcm_gate in MEMORY
+     * and nothing between there and here publishes. That ambiguity cost a
+     * full analysis cycle. It ends here.
+     *
+     * So: take the power-domain sample through the now-armed fixed alias
+     * (the state the aperture is in at the instant it either works or does
+     * not), stamp download_reached, and FLUSH. A hive write is cheap; a
+     * hypervisor fault with no record is not.
+     */
+    AppleBcmWifiHwSamplePowerDomain(Context,
+                                    APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD);
+    Context->StartTelemetry.download_reached = APPLE_BCM_WIFI_DOWNLOAD_ARMED;
+    AppleBcmWifiHwPublishTelemetryNow(Context);
 
     HW_LOG(DPFLTR_INFO_LEVEL,
            "downloading 0x%lx bytes of firmware to TCM+0x%08lx (reset vector "
@@ -5495,6 +5646,14 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * through BAR2. */
     AppleBcmWifiHwSnapshotVendorWindows(Context);
 
+    bootInterruptsBefore = InterlockedCompareExchange(&hw->InterruptsClaimed,
+                                                      0, 0);
+    Context->StartTelemetry.firmware_boot_interrupts_before =
+        (uint32_t)bootInterruptsBefore;
+    Context->StartTelemetry.firmware_boot_interrupts_after =
+        (uint32_t)bootInterruptsBefore;
+    Context->StartTelemetry.firmware_boot_interrupt_observed = 0u;
+
     status = AppleBcmWifiCoreReset(Context, hw->ArmCore.wrapper_address,
                                    APPLE_BCM_WIFI_ARMCR4_IOCTL_CPUHALT, 0, 0);
     if (!NT_SUCCESS(status)) {
@@ -5596,38 +5755,32 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
     liveness = (uint32_t)APPLE_BCM_WIFI_LIVENESS_UNKNOWN;
     for (attempt = 0; attempt < attempts; attempt++) {
+        LONG bootInterruptsAfter;
+
         Context->StartTelemetry.firmware_poll_iterations = attempt + 1u;
 
-        liveness = AppleBcmWifiHwProbeLiveness(Context);
-        if (liveness == (uint32_t)APPLE_BCM_WIFI_LIVENESS_TCM_UNBACKED &&
-            !windowRestoreTried) {
-            /* One attempt, once: if the aperture died because its window was
-             * lost, put the window back and give the ladder another go. If
-             * the window was unchanged this does nothing and the record says
-             * the hypothesis was wrong. */
-            windowRestoreTried = TRUE;
-            if (AppleBcmWifiHwRestoreVendorWindowsIfLost(Context)) {
-                AppleBcmWifiHwClearLatchedPciErrors(Context);
-                AppleBcmWifiStallMs(APPLE_BCM_WIFI_FW_POLL_INTERVAL_MS);
-                continue;
-            }
+        /* Newer firmware signals boot with MSI and may clear MAILBOXINT before
+         * the ISR samples it. Wait for the delivery edge KMDF/AIC observed;
+         * this is the missing ordering guarantee in the old pre-connect boot. */
+        bootInterruptsAfter =
+            InterlockedCompareExchange(&hw->InterruptsClaimed, 0, 0);
+        Context->StartTelemetry.firmware_boot_interrupts_after =
+            (uint32_t)bootInterruptsAfter;
+        if (bootInterruptsAfter <= bootInterruptsBefore) {
+            AppleBcmWifiStallMs(APPLE_BCM_WIFI_FW_POLL_INTERVAL_MS);
+            continue;
         }
+        Context->StartTelemetry.firmware_boot_interrupt_observed = 1u;
+
+        liveness = AppleBcmWifiHwProbeLiveness(Context);
         if (!AppleBcmWifiLivenessPermitsBarAccess(liveness)) {
-            /*
-             * The function is not answering config space in a way that makes
-             * a BAR access safe. Keep waiting -- a chip that reset itself may
-             * re-train and come back within the timeout -- but touch NOTHING
-             * until it does.
-             */
             if (!livenessLost) {
                 livenessLost = TRUE;
                 HW_LOG(DPFLTR_ERROR_LEVEL,
-                       "the Wi-Fi function stopped answering after the CA7 "
-                       "release (liveness %lu, vendor/device 0x%08lx, "
+                       "boot MSI arrived, but config-space liveness %lu does "
+                       "not permit a BAR2 read (vendor/device 0x%08lx, "
                        "cmd/status 0x%08lx, BAR2 base 0x%08lx, link status "
-                       "0x%04lx). NOT touching BAR0 or BAR2 -- on this "
-                       "platform that is an external abort, not an all-ones "
-                       "read. Waiting for it to come back\n",
+                       "0x%04lx); waiting without touching BAR2\n",
                        (ULONG)liveness,
                        (ULONG)Context->StartTelemetry
                            .firmware_config_vendor_device,
@@ -5641,69 +5794,8 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             continue;
         }
 
-        /* Rung 2: a core register in the always-on backplane, before any
-         * SRAM. Proven to keep answering on 2026-08-01 while the top of SRAM
-         * did not. */
-        if (AppleBcmWifiHwProbeBackplane(Context) == 0xffffffffu) {
-            AppleBcmWifiStallMs(APPLE_BCM_WIFI_FW_POLL_INTERVAL_MS);
-            continue;
-        }
-
-        /*
-         * Rung 3: POSITIVE EVIDENCE, still without touching TCM.
-         *
-         * This is the rung that did not exist in 0.14.0.0, and its absence is
-         * why 0.14.0.0 reproduced the abort: the ladder proved the device was
-         * alive, concluded a BAR read was therefore safe, and read the one
-         * address that is not backed. "The function is up" and "this address
-         * inside its BAR is backed" are different propositions, and only the
-         * first is decidable from config space.
-         *
-         * brcmfmac needs no equivalent because there the aborting read simply
-         * returns 0xffffffff (pcie.c:2107-2122). DEVIATION, DELIBERATE: this
-         * driver will not read TCM after the release until the part has said
-         * something through a register block that is still answering.
-         */
-        mailbox = AppleBcmWifiHwProbeMailbox(Context);
-        if (mailbox != 0xffffffffu && mailbox != 0)
-            mailboxSignalled = TRUE;
-        /*
-         * THE MAILBOX GATE IS BACKEND-SCOPED (0.29.0.0). It was added in v7
-         * for one measured reason: on the BAR2 direct route a TCM read of an
-         * unbacked address is an uncatchable external abort, so the driver
-         * demanded positive evidence from a register block that still answers
-         * before touching TCM at all. On the BACKPLANE backend that premise
-         * does not hold -- the route was just proven by a six-access
-         * write/read round trip at BOTH ends of the RAM window and a read of
-         * EVERY page the download touched (736/736 answered, see
-         * tcm_backplane_sweep_*), and the word being polled here is one of
-         * exactly those pages.
-         *
-         * And the gate blocks the reference behaviour: brcmfmac never waits
-         * on MAILBOXINT for firmware-ready -- brcmf_pcie_download_fw_nvram()
-         * polls the top-of-RAM word directly, fifty milliseconds at a time
-         * (pcie.c:2107-2122), and no reference implementation documents the
-         * firmware raising a mailbox bit at boot. The cross-lane measurement
-         * agrees: on this platform the Bluetooth function's completion
-         * signal never arrives either (its record: InterruptCount=0,
-         * PolledFallbackUsed=1), and Bluetooth works by polling. Waiting
-         * here for a signal nothing has ever been measured to send is a
-         * deterministic 5000 ms timeout.
-         *
-         * So: on the backplane backend the mailbox value is RECORDED
-         * (firmware_mailbox_probe / firmware_mailbox_signalled keep their
-         * exact meanings) and the poll proceeds to the word itself. On the
-         * BAR2 backend the gate stands unchanged, because there the abort
-         * risk is real and unmitigated.
-         */
-        if (!mailboxSignalled &&
-            TcmSelectedBackend(Context) !=
-                (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
-            AppleBcmWifiStallMs(APPLE_BCM_WIFI_FW_POLL_INTERVAL_MS);
-            continue;
-        }
-
-        /* Rung 4: only now, the word the firmware publishes into. */
+        /* The AIC-delivered boot MSI and live config-space function make the
+         * native upstream top-of-RAM poll safe to enter. */
         if (!TcmRead32(Context, sharedAddressWordOffset, &sharedAddress)) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto cleanup;
@@ -5724,8 +5816,7 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * that came up and published nothing, and the two used to be the same
      * 0xC0000185. Separate them here, before the generic timeout path.
      */
-    Context->StartTelemetry.firmware_mailbox_signalled =
-        mailboxSignalled ? 1u : 0u;
+    Context->StartTelemetry.firmware_mailbox_signalled = 0u;
 
     if (attempt >= attempts &&
         liveness == (uint32_t)APPLE_BCM_WIFI_LIVENESS_TCM_UNBACKED) {
@@ -5754,19 +5845,15 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * generic FIRMWARE_NOT_UP path below, which also dumps the firmware
      * console (a TCM read this backend has proven survivable).
      */
-    if (attempt >= attempts && !mailboxSignalled &&
-        TcmSelectedBackend(Context) !=
-            (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE &&
-        AppleBcmWifiLivenessPermitsBarAccess(liveness)) {
+    if (attempt >= attempts &&
+        Context->StartTelemetry.firmware_boot_interrupt_observed == 0u) {
         HW_LOG(DPFLTR_ERROR_LEVEL,
-               "the part never raised a mailbox indication within %lu ms of "
-               "the signed CA7 release (last MAILBOXINT 0x%08lx, ChipCommon "
-               "0x%08lx). TCM was deliberately NOT read: on this platform a "
-               "read of an unbacked SRAM address is an external abort, not an "
-               "all-ones read, so the driver will not go looking for the "
-               "answer without evidence that there is one\n",
-               APPLE_BCM_WIFI_FW_UP_TIMEOUT_MS, (ULONG)mailbox,
-               (ULONG)Context->StartTelemetry.firmware_backplane_probe);
+               "no boot MSI arrived within %lu ms of the signed CA7 release "
+               "(claimed before/after %lu/%lu). TCM was not read after release; "
+               "the firmware boot/interrupt handoff failed safely\n",
+               APPLE_BCM_WIFI_FW_UP_TIMEOUT_MS,
+               (ULONG)Context->StartTelemetry.firmware_boot_interrupts_before,
+               (ULONG)Context->StartTelemetry.firmware_boot_interrupts_after);
         AppleBcmWifiHwCaptureBackplaneDiagnostics(Context);
         Context->StartTelemetry.firmware_signed_step =
             (uint32_t)APPLE_BCM_WIFI_SIGNED_STEP_NO_COMPLETION_SIGNAL;
@@ -6633,39 +6720,35 @@ AppleBcmWifiHwServiceRings(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
  */
 
 BOOLEAN
-AppleBcmWifiHwIsr(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+AppleBcmWifiHwIsr(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                  BOOLEAN MessageSignaled)
 {
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
-    ULONG status;
+    ULONG status = 0u;
+    BOOLEAN readable;
+    ULONG understood;
 
     if (!hw->ChipIdentified)
         return FALSE;
 
-    /*
-     * A refused read is NOT a zero status. Zero means "no interrupt pending"
-     * and would be counted as spurious; a refusal means the driver never
-     * looked, and conflating the two is how a correct guard turns into a
-     * wrong conclusion. Not claiming the interrupt is the right action for
-     * both, but only one of them gets counted as the device's fault.
-     */
-    if (!Pcie2Read32Latched(Context, hw->Reg.MailboxInt, &status))
-        return FALSE;
-    if (status == 0) {
-        InterlockedIncrement(&hw->InterruptsSpurious);
-        return FALSE;
-    }
-    /*
-     * Only claim bits this driver actually understands. A status word with no
-     * doorbell and no FN0 bit set is not ours to claim, even though it read
-     * nonzero -- claiming it would mask a genuine sharing partner's interrupt.
-     */
-    if ((status & (hw->Reg.IntD2HDoorbell | hw->Reg.IntFn0)) == 0) {
-        InterlockedIncrement(&hw->InterruptsSpurious);
+    understood = hw->Reg.IntD2HDoorbell | hw->Reg.IntFn0;
+    readable = Pcie2Read32(Context, hw->Reg.MailboxInt, &status);
+    if (!AppleBcmWifiShouldClaimInterrupt(MessageSignaled ? 1 : 0,
+                                          readable ? 1 : 0, status,
+                                          understood)) {
+        if (readable)
+            InterlockedIncrement(&hw->InterruptsSpurious);
         return FALSE;
     }
 
-    Pcie2Write32Latched(Context, hw->Reg.MailboxMask, 0);
-    Pcie2Write32Latched(Context, hw->Reg.MailboxInt, status);
+    /* Dedicated MSI is positive ownership. Firmware on this path can clear
+     * MAILBOXINT before the ISR runs, so zero status is normal and must still
+     * wake the boot waiter/DPC. A nonzero status is masked and W1C-acked for
+     * both MSI and line delivery. */
+    if (readable && status != 0u) {
+        (VOID)Pcie2Write32(Context, hw->Reg.MailboxMask, 0u);
+        (VOID)Pcie2Write32(Context, hw->Reg.MailboxInt, status);
+    }
 
     InterlockedExchange(&hw->LastMailboxStatus, (LONG)status);
     InterlockedIncrement(&hw->InterruptsClaimed);
@@ -6720,8 +6803,8 @@ AppleBcmWifiHwDpc(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 
     /* Re-arm. brcmf_pcie_intr_enable() writes mailboxmask = d2h_db | fn0. */
     if (hw->FirmwareRunning) {
-        Pcie2Write32Latched(Context, hw->Reg.MailboxMask,
-                                    hw->Reg.IntD2HDoorbell | hw->Reg.IntFn0);
+        (VOID)Pcie2Write32(Context, hw->Reg.MailboxMask,
+                          hw->Reg.IntD2HDoorbell | hw->Reg.IntFn0);
     }
 }
 
@@ -6807,13 +6890,10 @@ AppleBcmWifiHwStartDatapath(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * accessors refuse while the window is unlatched, so an MSI that arrives
      * anyway is left unclaimed rather than serviced against a moving window.
      */
-    if (TcmSelectedBackend(Context) ==
-        (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
+    /* Firmware boot already verified and armed the fixed PCIe2 aperture. It
+     * remains valid at device IRQL and does not compete with config 0x80. */
+    if (!hw->FixedPcie2Verified) {
         status = AppleBcmWifiHwVerifyFixedPcie2Aperture(Context);
-        if (!NT_SUCCESS(status))
-            return status;
-    } else {
-        status = AppleBcmWifiHwLatchPcie2Window(Context);
         if (!NT_SUCCESS(status))
             return status;
     }
