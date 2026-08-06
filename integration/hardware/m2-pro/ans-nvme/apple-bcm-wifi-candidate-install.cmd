@@ -137,7 +137,30 @@ if errorlevel 1 exit /b 1
 set /a BLUETOOTH_DISABLED_COUNT+=1
 call :unbind_wifi_devnodes !CONTROLSET!
 if errorlevel 1 exit /b 1
-for %%V in (TcmBackplaneRoute TcmAperturePostedProbe TcmApertureSizingQuirk TcmApertureSizingQuirkRan TcmApertureSizingQuirkStep) do (
+rem TcmBackplaneRoute IS DELIBERATELY SET TO 1, NOT ZEROED (2026-08-06).
+rem
+rem It used to be in the zeroing list below, which is where the stale
+rem TcmBackplaneRoute = 0x0 in the guest's registry came from -- and that value
+rem silently held the driver on the direct BAR2 route for this entire
+rem investigation. MEASURED 2026-08-06, driver 0.49 generation 60: with the
+rem backplane route selected the driver writes the whole firmware image, NVRAM
+rem and signed trailer through the BAR0 4 KiB window (3014660 bytes, 3555
+rem window moves), verifies the image in SRAM, and releases the CA7 -- with the
+rem guest alive throughout and no BAR2 transaction anywhere in the copy. Direct
+rem BAR2 succeeded once in eleven-plus attempts and killed the machine on the
+rem rest.
+rem
+rem So the safe default for BOTH deployment and recovery is the backplane
+rem route. Zeroing it here turned every install and every recovery into a
+rem silent downgrade to the path that crashes.
+rem
+rem TcmProbeArmed is pinned to 0 for the same reason: its slot 0x1 reads BAR2
+rem before anything has established the aperture and ends the boot.
+reg.exe add "!PARAM_KEY!" /v TcmBackplaneRoute /t REG_DWORD /d 1 /f >"%OUT%\reg-TcmBackplaneRoute.txt" 2>&1
+if errorlevel 1 exit /b 1
+reg.exe add "!PARAM_KEY!" /v TcmProbeArmed /t REG_DWORD /d 0 /f >"%OUT%\reg-TcmProbeArmed.txt" 2>&1
+if errorlevel 1 exit /b 1
+for %%V in (TcmAperturePostedProbe TcmApertureSizingQuirk TcmApertureSizingQuirkRan TcmApertureSizingQuirkStep) do (
     reg.exe add "!PARAM_KEY!" /v %%V /t REG_DWORD /d 0 /f >"%OUT%\reg-%%V-!CONTROLSET!.txt" 2>&1
     if errorlevel 1 exit /b 1
 )
