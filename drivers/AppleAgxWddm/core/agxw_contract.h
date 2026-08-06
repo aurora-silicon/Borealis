@@ -1,0 +1,545 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef AGXW_CONTRACT_H
+#define AGXW_CONTRACT_H
+
+/*
+ * AppleAgxWddm kernel<->userspace contract ABI.
+ *
+ * This header is the machine-readable form of drivers/AppleAgxWddm/CONTRACT.md.
+ * Read that document first; this file only pins the bytes.
+ *
+ * SCOPE: every structure that crosses the D3DKMT boundary between the
+ * Honeykrisp/D3D user-mode side and the AppleAgxWddm miniport, i.e. the
+ * contents of
+ *
+ *   - D3DKMTQueryAdapterInfo(KMTQAITYPE_UMDRIVERPRIVATE)  -> AGXW_ADAPTER_IDENTITY
+ *   - D3DDDI_ALLOCATIONINFO2::pPrivateDriverData          -> AGXW_ALLOC_PRIVATE
+ *   - D3DKMT_CREATECONTEXTVIRTUAL::pPrivateDriverData     -> AGXW_CONTEXT_PRIVATE
+ *   - D3DKMT_SUBMITCOMMAND::Commands (buffer head)        -> AGXW_DMA_HEADER
+ *   - D3DKMT_SUBMITCOMMAND::pPrivateDriverData            -> AGXW_SUBMIT_PRIVATE
+ *   - D3DKMT_ESCAPE::pPrivateDriverData                   -> AGXW_ESCAPE_HEADER
+ *   - D3DDDI_*GPUVIRTUALADDRESS::DriverProtection         -> enum agxw_va_protection
+ *
+ * NOT IN SCOPE: anything already defined by the Microsoft D3DKMT headers, and
+ * the AGX firmware ABI. The flat command stream carried after AGXW_DMA_HEADER
+ * is `struct ntasi_kmd_uapi_cmd_header` + payload, unchanged, from
+ * drivers/AppleAgxGpu/cores/kmd-uapi-core/kmd_uapi.h -- this header
+ * deliberately does not restate it, so there is exactly one definition.
+ *
+ * DEPENDENCIES: <stddef.h> and <stdint.h> only. No WDK, no windows.h, no
+ * D3DKMT headers. It compiles in kernel mode, in the UMD, in Mesa, and on a
+ * host test runner, which is the point.
+ *
+ * PROVENANCE of the values mirrored from the AGX/DRM side (all MEASURED in
+ * kmd_uapi.h, itself a byte-exact mirror of Mesa's asahi_drm.h @ 47c7d2f27d3):
+ *   agxw_alloc_flags bits 0-1  <- enum ntasi_kmd_uapi_gem_flags,     kmd_uapi.h:258-261
+ *   agxw_va_protection bit 0   <- NTASI_KMD_UAPI_BIND_SINGLE_PAGE,   kmd_uapi.h:294
+ *   AGXW_CONTEXT_PRIVATE       <- struct ntasi_kmd_uapi_queue_create, kmd_uapi.h:381-387
+ *   AGXW_SYNC                  <- struct ntasi_kmd_uapi_sync,        kmd_uapi.h:412-416
+ *   AGXW_PARAMS_GLOBAL_SIZE    <- sizeof(params_global) == 592,      kmd_uapi.h:215
+ *   AGXW_GET_TIME_SIZE         <- sizeof(get_time) == 16,            kmd_uapi.h:585
+ *   VA layout constants        <- agxkmd_validate.h:48-50, uat.c:667-703
+ *
+ * EXTENSIBILITY LAW (same as asahi_drm.h:24-27): structures grow only at the
+ * tail; every struct carries struct_size; a short struct reads as zero in the
+ * missing tail and a long struct has its unknown tail ignored. Enum values are
+ * append-only. Any change to an existing field's MEANING bumps
+ * AGXW_CONTRACT_VERSION.
+ *
+ * All structures are plain C structs with hand-inserted explicit padding, so a
+ * conforming compiler reproduces the layout without a packing pragma. Every
+ * size and offset below is _Static_assert-ed, and asserted again at runtime in
+ * tests/AgxwContractTests.c.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+/* -------------------------------------------------------------------------
+ * Contract version
+ * ------------------------------------------------------------------------- */
+
+#define AGXW_CONTRACT_VERSION 1u
+
+/* -------------------------------------------------------------------------
+ * Adapter identity -- D3DKMTQueryAdapterInfo(KMTQAITYPE_UMDRIVERPRIVATE).
+ *
+ * This is the ONLY supported way to recognise an AppleAgxWddm adapter.
+ * VendorId/DeviceId are not reliable on this platform: the adapter is
+ * ACPI-enumerated (ACPI\NTAS0023), there is no PCI config space, and whether
+ * dxgkrnl calls DxgkDdiGetVendorAndDevice for a non-PCI adapter is unproven.
+ * See CONTRACT.md SS2.3.
+ * ------------------------------------------------------------------------- */
+
+#define AGXW_ADAPTER_IDENTITY_MAGIC   0x57584741u /* 'AGXW', little-endian */
+#define AGXW_ADAPTER_IDENTITY_VERSION 1u
+
+struct agxw_adapter_identity {
+    uint32_t magic;            /* AGXW_ADAPTER_IDENTITY_MAGIC */
+    uint32_t version;          /* AGXW_ADAPTER_IDENTITY_VERSION */
+    uint32_t struct_size;      /* sizeof(struct agxw_adapter_identity) */
+    uint32_t chip_id;          /* BCD; 0x6020 for T6020 (M2 Pro) */
+    uint32_t gpu_generation;   /* 14 for G14 */
+    uint32_t gpu_variant;      /* character; 'S' (0x53) for G14S */
+    uint32_t gpu_revision;     /* BCD; 0x10 == "B1" */
+    uint32_t contract_version; /* AGXW_CONTRACT_VERSION */
+    uint64_t features;         /* enum ntasi_kmd_uapi_feature bits, mirrored */
+    uint32_t params_blob_size; /* == AGXW_PARAMS_GLOBAL_SIZE */
+    uint32_t reserved;         /* MBZ */
+};
+
+_Static_assert(offsetof(struct agxw_adapter_identity, magic) == 0, "identity.magic");
+_Static_assert(offsetof(struct agxw_adapter_identity, version) == 4, "identity.version");
+_Static_assert(offsetof(struct agxw_adapter_identity, struct_size) == 8, "identity.struct_size");
+_Static_assert(offsetof(struct agxw_adapter_identity, chip_id) == 12, "identity.chip_id");
+_Static_assert(offsetof(struct agxw_adapter_identity, gpu_generation) == 16, "identity.gpu_generation");
+_Static_assert(offsetof(struct agxw_adapter_identity, gpu_variant) == 20, "identity.gpu_variant");
+_Static_assert(offsetof(struct agxw_adapter_identity, gpu_revision) == 24, "identity.gpu_revision");
+_Static_assert(offsetof(struct agxw_adapter_identity, contract_version) == 28, "identity.contract_version");
+_Static_assert(offsetof(struct agxw_adapter_identity, features) == 32, "identity.features");
+_Static_assert(offsetof(struct agxw_adapter_identity, params_blob_size) == 40, "identity.params_blob_size");
+_Static_assert(offsetof(struct agxw_adapter_identity, reserved) == 44, "identity.reserved");
+_Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_identity");
+
+/* J414s / M2 Pro pinned identity values. These are what the miniport reports
+ * on this target; they are NOT a filter userspace should hard-code, which is
+ * what contract_version is for. */
+#define AGXW_J414S_CHIP_ID        0x6020u
+#define AGXW_J414S_GPU_GENERATION 14u
+#define AGXW_J414S_GPU_VARIANT    0x53u /* 'S' */
+#define AGXW_J414S_GPU_REVISION   0x10u /* "B1" */
+
+/* Synthetic PCI-style identity reported through DxgkDdiGetVendorAndDevice, if
+ * dxgkrnl asks. Advisory only -- see the header comment above. */
+#define AGXW_PCI_VENDOR_ID 0x106Bu /* Apple Inc., real PCI-SIG assignment */
+#define AGXW_PCI_DEVICE_ID 0x6020u
+
+/* -------------------------------------------------------------------------
+ * Allocation -- D3DDDI_ALLOCATIONINFO2::pPrivateDriverData.
+ *
+ * NOTE (CONTRACT.md SS3.3): LOW_VA and EXEC are deliberately absent. They are
+ * VA-placement and mapping-protection properties, not allocation properties,
+ * on AGX as much as on WDDM. LOW_VA -> ReserveGpuVirtualAddress
+ * Minimum/MaximumAddress; EXEC -> D3DDDIGPUVIRTUALADDRESS_PROTECTION_TYPE
+ * .Execute. enum drm_asahi_gem_flags upstream has exactly the two bits
+ * mirrored below (kmd_uapi.h:258-261).
+ * ------------------------------------------------------------------------- */
+
+#define AGXW_ALLOC_PRIVATE_VERSION 1u
+
+enum agxw_alloc_flags {
+    /* Mirrors NTASI_KMD_UAPI_GEM_WRITEBACK. Set -> MmCached; clear ->
+     * MmWriteCombined (the mapping AppleAgxGpu already implements,
+     * ioctl_gem.c:166-317). */
+    AGXW_ALLOC_WRITEBACK = (1u << 0),
+    /* Mirrors NTASI_KMD_UAPI_GEM_VM_PRIVATE: bindable only in the VM of the
+     * D3DKMT device that created it. Mutually exclusive with SHAREABLE. */
+    AGXW_ALLOC_VM_PRIVATE = (1u << 1),
+    /* Eligible for D3DKMTShareObjects / NT-handle sharing across processes. */
+    AGXW_ALLOC_SHAREABLE = (1u << 2),
+    /* Timestamp object: the KMD performs the context-0 bind that
+     * DRM_IOCTL_ASAHI_GEM_BIND_OBJECT / USAGE_TIMESTAMPS performs today, and
+     * returns the resulting object handle in the output private data. */
+    AGXW_ALLOC_TIMESTAMP = (1u << 3),
+    /* Refuse D3DKMTLock2 on this allocation; GPU-only. */
+    AGXW_ALLOC_NO_CPU_MAP = (1u << 4)
+};
+
+#define AGXW_ALLOC_FLAGS_ALL                                                  \
+    (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE |    \
+     AGXW_ALLOC_TIMESTAMP | AGXW_ALLOC_NO_CPU_MAP)
+
+struct agxw_alloc_private {
+    uint32_t version;     /* AGXW_ALLOC_PRIVATE_VERSION */
+    uint32_t struct_size; /* sizeof(struct agxw_alloc_private) */
+    uint64_t size;        /* requested bytes; KMD rounds up to AGXW_PAGE_SIZE */
+    uint32_t flags;       /* enum agxw_alloc_flags */
+    uint32_t align_log2;  /* 0 means AGXW_PAGE_BITS; must be >= AGXW_PAGE_BITS */
+    uint64_t reserved;    /* MBZ */
+};
+
+/*
+ * PINNED SIZE -- this is a memory-safety property, not a convenience.
+ *
+ * The D3D runtime does NOT validate the value a UMD returns from
+ * pfnCalcPrivateResourceSize / pfnCalcPrivateOpenResourceSize against what the
+ * kernel then reads. If the two sides disagree, the kernel reads or writes off
+ * the end of a runtime-owned buffer. So both sides assert the size rather than
+ * computing it, and a WDK or contract bump that changes it is a build failure
+ * on both sides instead of a pool corruption at runtime.
+ */
+#define AGXW_ALLOC_PRIVATE_SIZE 32u
+_Static_assert(sizeof(struct agxw_alloc_private) == AGXW_ALLOC_PRIVATE_SIZE,
+               "AGXW_ALLOC_PRIVATE_SIZE must match the struct it describes");
+
+_Static_assert(offsetof(struct agxw_alloc_private, version) == 0, "alloc.version");
+_Static_assert(offsetof(struct agxw_alloc_private, struct_size) == 4, "alloc.struct_size");
+_Static_assert(offsetof(struct agxw_alloc_private, size) == 8, "alloc.size");
+_Static_assert(offsetof(struct agxw_alloc_private, flags) == 16, "alloc.flags");
+_Static_assert(offsetof(struct agxw_alloc_private, align_log2) == 20, "alloc.align_log2");
+_Static_assert(offsetof(struct agxw_alloc_private, reserved) == 24, "alloc.reserved");
+_Static_assert(sizeof(struct agxw_alloc_private) == 32, "sizeof alloc_private");
+
+/* -------------------------------------------------------------------------
+ * Resource -- DXGKARG_CREATECALLOCATION::pPrivateDriverData, i.e. the
+ * RESOURCE-level blob, as distinct from the per-allocation blob above.
+ *
+ * This is what a D3D UMD returns the size of from pfnCalcPrivateResourceSize.
+ * Honeykrisp does not use it (Vulkan has no resource/allocation split at this
+ * layer) and passes size 0, which is legal.
+ * ------------------------------------------------------------------------- */
+
+#define AGXW_RESOURCE_PRIVATE_VERSION 1u
+
+struct agxw_resource_private {
+    uint32_t version;          /* AGXW_RESOURCE_PRIVATE_VERSION */
+    uint32_t struct_size;      /* sizeof(struct agxw_resource_private) */
+    uint32_t allocation_count; /* allocations in this resource; 1 in v0.1 */
+    uint32_t flags;            /* MBZ */
+};
+
+_Static_assert(offsetof(struct agxw_resource_private, version) == 0, "res.version");
+_Static_assert(offsetof(struct agxw_resource_private, struct_size) == 4, "res.struct_size");
+_Static_assert(offsetof(struct agxw_resource_private, allocation_count) == 8, "res.allocation_count");
+_Static_assert(offsetof(struct agxw_resource_private, flags) == 12, "res.flags");
+_Static_assert(sizeof(struct agxw_resource_private) == 16, "sizeof resource_private");
+
+/* Same memory-safety argument as AGXW_ALLOC_PRIVATE_SIZE above. */
+#define AGXW_RESOURCE_PRIVATE_SIZE 16u
+_Static_assert(sizeof(struct agxw_resource_private) == AGXW_RESOURCE_PRIVATE_SIZE,
+               "AGXW_RESOURCE_PRIVATE_SIZE must match the struct it describes");
+
+/* v0.1 supports exactly one allocation per resource (CONTRACT.md SS3.6). */
+#define AGXW_MAX_ALLOCATIONS_PER_RESOURCE 1u
+
+/* -------------------------------------------------------------------------
+ * GPU virtual address regime (CONTRACT.md SS4).
+ *
+ * Model (a): WDDM 2.0 GpuMmu. Userspace keeps agx_va_alloc() and drives VA
+ * through D3DKMTReserveGpuVirtualAddress / MapGpuVirtualAddress /
+ * UpdateGpuVirtualAddress / FreeGpuVirtualAddress.
+ * ------------------------------------------------------------------------- */
+
+/* UAT geometry. MEASURED: pgtable.rs:39,47-63; agx_uat.h:68. */
+#define AGXW_PAGE_BITS 14u
+#define AGXW_PAGE_SIZE (UINT64_C(1) << AGXW_PAGE_BITS) /* 16384 */
+#define AGXW_PAGE_MASK (AGXW_PAGE_SIZE - 1u)
+#define AGXW_VA_BITS 39u                    /* UAT_IAS */
+#define AGXW_PAGE_TABLE_LEVELS 3u           /* UAT_LEVELS */
+#define AGXW_PT_INDEX_BITS 11u              /* UAT_LVBIT = UAT_PGBIT - PTE_BIT */
+#define AGXW_PT_ROOT_INDEX_BITS 3u          /* 39 - 14 - 11 - 11 */
+
+_Static_assert(AGXW_PAGE_BITS + AGXW_PT_INDEX_BITS + AGXW_PT_INDEX_BITS +
+                       AGXW_PT_ROOT_INDEX_BITS ==
+                   AGXW_VA_BITS,
+               "UAT level bit budget must reconstruct the 39-bit input address size");
+
+/* The host page size WDDM counts D3DDDI_MAPGPUVIRTUALADDRESS::OffsetInPages
+ * and SizeInPages in. See CONTRACT.md SS4.6 for why this matters. */
+#define AGXW_WDDM_PAGE_SIZE UINT64_C(4096)
+#define AGXW_PAGES_PER_UAT_PAGE (AGXW_PAGE_SIZE / AGXW_WDDM_PAGE_SIZE) /* 4 */
+
+_Static_assert(AGXW_PAGES_PER_UAT_PAGE == 4, "four 4 KiB WDDM pages per UAT page");
+
+/* User GPU VA window. MEASURED agxkmd_validate.h:48-50, published verbatim as
+ * drm_asahi_params_global vm_start / vm_end / vm_kernel_min_size. */
+#define AGXW_VM_USER_START UINT64_C(0x0000000000004000)
+#define AGXW_VM_USER_END UINT64_C(0x0000007fffff8000)
+#define AGXW_VM_KERNEL_MIN_SIZE UINT64_C(0x0000000020000000) /* 512 MiB */
+
+/* A single 16 KiB kernel/firmware page carved out of the MIDDLE of the user
+ * window. MEASURED: AgxkmdUatKernelRangeValid classifies it as
+ * AgxkmdUatKernelGpuSharedRw (uat.c:667-703, citing agx_initdata.h:1055).
+ *
+ * This is the single easiest thing to get wrong in the VA plan: code that
+ * assumes [vm_start, vm_end) is one unbroken region is WRONG. The miniport
+ * reports it through DXGK_DRIVERCAPS::InternalGpuVirtualAddressRangeStart/End
+ * so VidMm never hands it out, but the assumption must still be fixed. */
+#define AGXW_VM_KERNEL_CARVEOUT_BASE UINT64_C(0x0000002000000000)
+#define AGXW_VM_KERNEL_CARVEOUT_SIZE AGXW_PAGE_SIZE
+
+_Static_assert(AGXW_VM_KERNEL_CARVEOUT_BASE > AGXW_VM_USER_START &&
+                   AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE <
+                       AGXW_VM_USER_END,
+               "the kernel carve-out really is inside the user VA window");
+
+/* Driver-defined protection bits, carried in the UINT64 DriverProtection
+ * field of D3DDDI_RESERVEGPUVIRTUALADDRESS, D3DDDI_MAPGPUVIRTUALADDRESS and
+ * D3DDDI_UPDATEGPUVIRTUALADDRESS_OPERATION::MapProtect.
+ *
+ * Read/write/execute themselves live in the architected
+ * D3DDDIGPUVIRTUALADDRESS_PROTECTION_TYPE bitfield, not here. Only the AGX
+ * concepts WDDM has no field for appear below. */
+enum agxw_va_protection {
+    /* == NTASI_KMD_UAPI_BIND_SINGLE_PAGE (kmd_uapi.h:294): repeat one physical
+     * page across the whole mapped range. */
+    AGXW_VAPROT_SINGLE_PAGE = (UINT64_C(1) << 0),
+    /* BIND_WRITE without BIND_READ. WDDM's Protection has no write-only
+     * encoding; AGX's AP bits do. */
+    AGXW_VAPROT_WRITE_ONLY = (UINT64_C(1) << 1),
+    /* Range is USC-executable: a hint letting the KMD validate that a queue's
+     * usc_exec_base and its 32-bit offset window stay inside a real
+     * reservation. */
+    AGXW_VAPROT_USC = (UINT64_C(1) << 2)
+};
+
+#define AGXW_VAPROT_ALL                                                       \
+    (AGXW_VAPROT_SINGLE_PAGE | AGXW_VAPROT_WRITE_ONLY | AGXW_VAPROT_USC)
+
+/* -------------------------------------------------------------------------
+ * Context -- D3DKMT_CREATECONTEXTVIRTUAL::pPrivateDriverData.
+ * One D3DKMT context == one AGX command queue.
+ * ------------------------------------------------------------------------- */
+
+#define AGXW_CONTEXT_PRIVATE_VERSION 1u
+
+/* Mirrors enum ntasi_kmd_uapi_priority (kmd_uapi.h:373-378). */
+enum agxw_queue_priority {
+    AGXW_PRIORITY_LOW = 0,
+    AGXW_PRIORITY_MEDIUM = 1,
+    AGXW_PRIORITY_HIGH = 2,
+    AGXW_PRIORITY_REALTIME = 3
+};
+
+struct agxw_context_private {
+    uint32_t version;       /* AGXW_CONTEXT_PRIVATE_VERSION */
+    uint32_t struct_size;   /* sizeof(struct agxw_context_private) */
+    uint32_t priority;      /* enum agxw_queue_priority */
+    uint32_t flags;         /* MBZ */
+    uint64_t usc_exec_base; /* == drm_asahi_queue_create.usc_exec_base.
+                             * MUST be AGXW_PAGE_SIZE aligned and MUST lie
+                             * inside a VA reservation this device owns. */
+};
+
+_Static_assert(offsetof(struct agxw_context_private, version) == 0, "ctx.version");
+_Static_assert(offsetof(struct agxw_context_private, struct_size) == 4, "ctx.struct_size");
+_Static_assert(offsetof(struct agxw_context_private, priority) == 8, "ctx.priority");
+_Static_assert(offsetof(struct agxw_context_private, flags) == 12, "ctx.flags");
+_Static_assert(offsetof(struct agxw_context_private, usc_exec_base) == 16, "ctx.usc_exec_base");
+_Static_assert(sizeof(struct agxw_context_private) == 24, "sizeof context_private");
+
+/* Byte-compatible with struct ntasi_kmd_uapi_queue_create's tail
+ * (priority at +8, usc_exec_base at +16) so the KMD's translation is a field
+ * copy, not a re-layout. */
+_Static_assert(offsetof(struct agxw_context_private, priority) == 8,
+               "context_private.priority must sit where queue_create.priority does");
+_Static_assert(offsetof(struct agxw_context_private, usc_exec_base) == 16,
+               "context_private.usc_exec_base must sit where queue_create's does");
+
+/* Object-count ceilings inherited from AppleAgxGpu's fixed object tables
+ * (MEASURED agxkmd_objtable.h). Exceeding one is a hard failure, not
+ * back-pressure. */
+#define AGXW_MAX_DEVICES 63u  /* UAT contexts 1..63; context 0 is firmware */
+#define AGXW_MAX_CONTEXTS 256u
+#define AGXW_MAX_ALLOCATIONS 4096u
+#define AGXW_MAX_BINDINGS 8192u
+
+/* -------------------------------------------------------------------------
+ * User-mode driver registration (CONTRACT.md SS13).
+ *
+ * UMD loading is two independent steps. Step 1 selects the FILE by RUNTIME
+ * version -- an index into the miniport's registration table, matching
+ * KMTUMDVERSION { KMTUMDVERSION_DX9=0, DX10=1, DX11=2, DX12=3 } (MEASURED
+ * d3dkmthk.h:1830-1839). Step 2 negotiates the DDI in user mode after load,
+ * via pfnGetSupportedVersions.
+ *
+ * Because the two steps are independent, registering one DLL at BOTH the DX10
+ * and DX11 indices costs nothing and gives two independent chances for one
+ * registry value to be right. The miniport does exactly that.
+ * ------------------------------------------------------------------------- */
+
+#define AGXW_UMD_INDEX_DX9 0u
+#define AGXW_UMD_INDEX_DX10 1u
+#define AGXW_UMD_INDEX_DX11 2u
+#define AGXW_UMD_INDEX_DX12 3u
+
+/* Bitmask of KMTUMDVERSION indices the miniport registers the D3D UMD at. */
+#define AGXW_UMD_REGISTERED_INDEX_MASK                                        \
+    ((1u << AGXW_UMD_INDEX_DX10) | (1u << AGXW_UMD_INDEX_DX11))
+
+/* Node topology (CONTRACT.md SS5.3): one node, both 3D and compute, because
+ * AGX sequences VDM and CDM as sub-queues inside a single command queue via
+ * drm_asahi_cmd_header's vdm_barrier/cdm_barrier. */
+#define AGXW_NODE_COUNT 1u
+#define AGXW_NODE_3D 0u
+
+/* -------------------------------------------------------------------------
+ * Submission -- D3DKMT_SUBMITCOMMAND.
+ * ------------------------------------------------------------------------- */
+
+#define AGXW_DMA_MAGIC 0x314D4441u /* 'ADM1', little-endian */
+
+/* Head of the buffer D3DKMT_SUBMITCOMMAND::Commands points at. Followed
+ * immediately by cmdbuf_size bytes of the verbatim AGX flat command stream
+ * (struct ntasi_kmd_uapi_cmd_header + payload, repeated) that
+ * DRM_IOCTL_ASAHI_SUBMIT takes today. The miniport does not rewrite it. */
+struct agxw_dma_header {
+    uint32_t magic;       /* AGXW_DMA_MAGIC */
+    uint32_t header_size; /* sizeof(struct agxw_dma_header) */
+    uint32_t cmdbuf_size; /* <= AGXW_MAX_CMDBUF_BYTES */
+    uint32_t reserved;    /* MBZ */
+};
+
+_Static_assert(offsetof(struct agxw_dma_header, magic) == 0, "dma.magic");
+_Static_assert(offsetof(struct agxw_dma_header, header_size) == 4, "dma.header_size");
+_Static_assert(offsetof(struct agxw_dma_header, cmdbuf_size) == 8, "dma.cmdbuf_size");
+_Static_assert(offsetof(struct agxw_dma_header, reserved) == 12, "dma.reserved");
+_Static_assert(sizeof(struct agxw_dma_header) == 16, "sizeof dma_header");
+
+/* MEASURED agxkmd_validate.h:46-47. */
+#define AGXW_MAX_CMDBUF_BYTES (16u * 1024u * 1024u)
+#define AGXW_MAX_SYNCS_PER_SUBMIT 64u
+
+/* Mirrors struct ntasi_kmd_uapi_sync (kmd_uapi.h:412-416) field for field,
+ * except `handle` is a D3DKMT_HANDLE naming a monitored fence rather than a
+ * DRM syncobj handle. Same size, same offsets, deliberately. */
+enum agxw_sync_type {
+    AGXW_SYNC_BINARY = 0,  /* == NTASI_KMD_UAPI_SYNC_SYNCOBJ */
+    AGXW_SYNC_TIMELINE = 1 /* == NTASI_KMD_UAPI_SYNC_TIMELINE_SYNCOBJ */
+};
+
+struct agxw_sync {
+    uint32_t sync_type;      /* enum agxw_sync_type */
+    uint32_t handle;         /* D3DKMT_HANDLE of a monitored fence */
+    uint64_t timeline_value; /* meaningful only for AGXW_SYNC_TIMELINE */
+};
+
+_Static_assert(offsetof(struct agxw_sync, sync_type) == 0, "sync.sync_type");
+_Static_assert(offsetof(struct agxw_sync, handle) == 4, "sync.handle");
+_Static_assert(offsetof(struct agxw_sync, timeline_value) == 8, "sync.timeline_value");
+_Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
+
+#define AGXW_SUBMIT_PRIVATE_VERSION 1u
+
+/* D3DKMT_SUBMITCOMMAND::pPrivateDriverData. The sync array follows inline:
+ * in_sync_count input syncs first, then out_sync_count output syncs.
+ *
+ * WARNING: in_sync_count MUST be 0 in contract version 1. AppleAgxGpu's
+ * submit path rejects a non-zero input sync count with STATUS_NOT_SUPPORTED
+ * (MEASURED submit.c:629-630) and this front end inherits that gap. Express
+ * input dependencies with D3DKMTWaitForSynchronizationObjectFromGpu on the
+ * context immediately before SubmitCommand -- which is the idiomatic WDDM
+ * shape regardless, and remains the recommendation after the gap closes. */
+struct agxw_submit_private {
+    uint32_t version;           /* AGXW_SUBMIT_PRIVATE_VERSION */
+    uint32_t struct_size;       /* sizeof(struct agxw_submit_private) */
+    uint32_t in_sync_count;     /* MUST be 0 in contract version 1 */
+    uint32_t out_sync_count;
+    uint32_t result_allocation; /* D3DKMT_HANDLE of the per-submit result BO,
+                                 * or 0 for none */
+    uint32_t reserved;          /* MBZ */
+    /* struct agxw_sync syncs[in_sync_count + out_sync_count]; */
+};
+
+_Static_assert(offsetof(struct agxw_submit_private, version) == 0, "submit.version");
+_Static_assert(offsetof(struct agxw_submit_private, struct_size) == 4, "submit.struct_size");
+_Static_assert(offsetof(struct agxw_submit_private, in_sync_count) == 8, "submit.in_sync_count");
+_Static_assert(offsetof(struct agxw_submit_private, out_sync_count) == 12, "submit.out_sync_count");
+_Static_assert(offsetof(struct agxw_submit_private, result_allocation) == 16, "submit.result_allocation");
+_Static_assert(offsetof(struct agxw_submit_private, reserved) == 20, "submit.reserved");
+_Static_assert(sizeof(struct agxw_submit_private) == 24, "sizeof submit_private");
+
+/* -------------------------------------------------------------------------
+ * Escapes -- D3DKMT_ESCAPE::pPrivateDriverData.
+ *
+ * Exactly two operations, both pure device-property reads with no WDDM
+ * equivalent. Nothing that allocates, binds, submits or synchronises goes
+ * through an escape; see CONTRACT.md SS1 for why that rule exists.
+ * ------------------------------------------------------------------------- */
+
+#define AGXW_ESCAPE_MAGIC 0x45584741u /* 'AGXE', little-endian */
+#define AGXW_ESCAPE_VERSION 1u
+
+enum agxw_escape_op {
+    AGXW_ESC_GET_PARAMS = 0, /* payload: struct ntasi_kmd_uapi_params_global */
+    AGXW_ESC_GET_TIME = 1,   /* payload: struct ntasi_kmd_uapi_get_time */
+    AGXW_ESC_OP_COUNT = 2
+};
+
+struct agxw_escape_header {
+    uint32_t magic;        /* AGXW_ESCAPE_MAGIC */
+    uint32_t version;      /* AGXW_ESCAPE_VERSION */
+    uint32_t op;           /* enum agxw_escape_op */
+    uint32_t payload_size; /* bytes following this header */
+    int32_t status;        /* out: 0 on success, else a negative errno */
+    uint32_t reserved;     /* MBZ */
+    /* uint8_t payload[payload_size]; */
+};
+
+_Static_assert(offsetof(struct agxw_escape_header, magic) == 0, "esc.magic");
+_Static_assert(offsetof(struct agxw_escape_header, version) == 4, "esc.version");
+_Static_assert(offsetof(struct agxw_escape_header, op) == 8, "esc.op");
+_Static_assert(offsetof(struct agxw_escape_header, payload_size) == 12, "esc.payload_size");
+_Static_assert(offsetof(struct agxw_escape_header, status) == 16, "esc.status");
+_Static_assert(offsetof(struct agxw_escape_header, reserved) == 20, "esc.reserved");
+_Static_assert(sizeof(struct agxw_escape_header) == 24, "sizeof escape_header");
+
+/* Required payload sizes. Pinned here so a mismatch is a compile-time or
+ * host-test failure rather than a kernel-side rejection at runtime.
+ * MEASURED kmd_uapi.h:215 and :585. */
+#define AGXW_PARAMS_GLOBAL_SIZE 592u
+#define AGXW_GET_TIME_SIZE 16u
+
+/* -------------------------------------------------------------------------
+ * Pure validation helpers. Host-testable, no allocation, no OS dependency.
+ * The miniport calls these on the kernel side; userspace may call the same
+ * code to pre-validate and get identical answers.
+ * ------------------------------------------------------------------------- */
+
+/* Contract rule G1 (CONTRACT.md SS4.6): every GPU VA reservation, bind base,
+ * bind offset and bind size is a multiple of AGXW_PAGE_SIZE. This is what
+ * makes the 16 KiB-vs-4 KiB page-size question invisible to userspace. */
+int agxw_va_range_is_bindable(uint64_t base, uint64_t size);
+
+/* True when [base, base+size) lies entirely inside the usable user VA window
+ * and does not touch the kernel carve-out page. */
+int agxw_va_range_is_user(uint64_t base, uint64_t size);
+
+/* Validate an allocation private-data blob. Returns 0 on success, -1 on any
+ * violation. Accepts a short struct per the extensibility law: `blob_size` is
+ * the caller's PrivateDriverDataSize. */
+int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
+                                uint32_t blob_size);
+
+/* Validate a resource private-data blob. `blob_size` may legally be 0, which
+ * means "no resource-level data" (the Honeykrisp case); that is accepted and
+ * `res` is then ignored. Returns 0 on success, -1 on any violation. */
+int agxw_resource_private_validate(const struct agxw_resource_private *res,
+                                   uint32_t blob_size);
+
+/* Validate a context private-data blob against the VA reservation the caller
+ * claims to own. `usc_window_base`/`usc_window_size` may be 0 to skip the
+ * containment check (used when the KMD has not yet recorded reservations). */
+int agxw_context_private_validate(const struct agxw_context_private *ctx,
+                                  uint32_t blob_size, uint64_t usc_window_base,
+                                  uint64_t usc_window_size);
+
+/* Validate a submit private-data blob plus the trailing sync array.
+ * `blob_size` covers the header and the syncs together. */
+int agxw_submit_private_validate(const struct agxw_submit_private *submit,
+                                 uint32_t blob_size);
+
+/* Validate an escape header and report the payload size the op requires.
+ * Writes *out_required_payload on success. Returns 0 or -1. */
+int agxw_escape_validate(const struct agxw_escape_header *escape,
+                         uint32_t blob_size, uint32_t *out_required_payload);
+
+/* Convert a WDDM 4 KiB-page-counted range within an allocation into the UAT
+ * 16 KiB page range it addresses. Returns 0 on success and writes both
+ * out-params; returns -1 if the range is not 16 KiB-aligned (rule G1) or
+ * overflows. This is the arithmetic the BuildPagingBuffer coalescing path
+ * depends on, so it is pinned and tested rather than open-coded. */
+int agxw_wddm_pages_to_uat_pages(uint64_t offset_in_wddm_pages,
+                                 uint64_t size_in_wddm_pages,
+                                 uint64_t *out_uat_page_index,
+                                 uint64_t *out_uat_page_count);
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif /* AGXW_CONTRACT_H */

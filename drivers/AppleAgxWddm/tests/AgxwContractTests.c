@@ -1,0 +1,504 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Host tests for the AppleAgxWddm kernel<->userspace contract ABI.
+ *
+ * These re-assert at runtime what agxw_contract.h asserts at compile time
+ * (so a layout regression fails even if someone weakens a _Static_assert),
+ * and they exercise every validator's accept and reject paths.
+ *
+ * No WDK, no Windows headers, no hardware.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "agxw_contract.h"
+
+static int g_checks;
+
+static void check(int cond, const char *what)
+{
+    g_checks++;
+    if (!cond) {
+        printf("agxw-contract: FAIL: %s\n", what);
+        exit(1);
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+
+static void test_layout(void)
+{
+    check(sizeof(struct agxw_adapter_identity) == 48, "identity is 48 bytes");
+    check(offsetof(struct agxw_adapter_identity, features) == 32,
+          "identity.features at +32");
+    check(sizeof(struct agxw_alloc_private) == 32, "alloc_private is 32 bytes");
+    check(sizeof(struct agxw_context_private) == 24, "context_private is 24 bytes");
+    check(sizeof(struct agxw_dma_header) == 16, "dma_header is 16 bytes");
+    check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
+    check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
+    check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
+
+    /* agxw_sync must stay byte-identical to ntasi_kmd_uapi_sync so the
+     * miniport's translation is a field copy. */
+    check(offsetof(struct agxw_sync, sync_type) == 0, "sync.sync_type at 0");
+    check(offsetof(struct agxw_sync, handle) == 4, "sync.handle at +4");
+    check(offsetof(struct agxw_sync, timeline_value) == 8, "sync.timeline at +8");
+
+    /* context_private's tail must overlay queue_create's. */
+    check(offsetof(struct agxw_context_private, priority) == 8,
+          "ctx.priority where queue_create.priority is");
+    check(offsetof(struct agxw_context_private, usc_exec_base) == 16,
+          "ctx.usc_exec_base where queue_create's is");
+}
+
+static void test_pinned_constants(void)
+{
+    /* If any of these drift, the miniport and the AGX ABI have diverged. */
+    check(AGXW_PAGE_SIZE == 16384, "UAT page is 16 KiB");
+    check(AGXW_PAGE_MASK == 16383, "UAT page mask");
+    check(AGXW_VA_BITS == 39, "UAT input address size is 39 bits");
+    check(AGXW_PAGE_TABLE_LEVELS == 3, "UAT is 3-level");
+    check(AGXW_PAGES_PER_UAT_PAGE == 4, "four WDDM pages per UAT page");
+    check(AGXW_VM_USER_START == UINT64_C(0x4000), "vm_start");
+    check(AGXW_VM_USER_END == UINT64_C(0x7fffff8000), "vm_end");
+    check(AGXW_VM_KERNEL_MIN_SIZE == UINT64_C(0x20000000), "vm_kernel_min_size");
+    check(AGXW_VM_KERNEL_CARVEOUT_BASE == UINT64_C(0x2000000000), "carve-out base");
+    check(AGXW_PARAMS_GLOBAL_SIZE == 592, "params_global is 592 bytes");
+    check(AGXW_GET_TIME_SIZE == 16, "get_time is 16 bytes");
+    check(AGXW_MAX_SYNCS_PER_SUBMIT == 64, "64 syncs per submit");
+    check(AGXW_MAX_CMDBUF_BYTES == 16u * 1024u * 1024u, "16 MiB cmdbuf cap");
+    check(AGXW_MAX_DEVICES == 63, "63 user UAT contexts");
+    check(AGXW_MAX_CONTEXTS == 256, "256 queues");
+    check(AGXW_NODE_COUNT == 1, "one engine node");
+
+    /* The user VA window must be expressible in the 39-bit space, and the
+     * end must be a UAT page boundary. */
+    check(AGXW_VM_USER_END <= (UINT64_C(1) << AGXW_VA_BITS), "vm_end fits 39 bits");
+    check((AGXW_VM_USER_END & AGXW_PAGE_MASK) == 0, "vm_end is page aligned");
+    check((AGXW_VM_USER_START & AGXW_PAGE_MASK) == 0, "vm_start is page aligned");
+}
+
+static void test_va_bindable(void)
+{
+    check(agxw_va_range_is_bindable(0x4000, 0x4000) == 1, "aligned range binds");
+    check(agxw_va_range_is_bindable(0x4000, 0) == 0, "zero size rejected");
+    check(agxw_va_range_is_bindable(0x1000, 0x4000) == 0, "4 KiB base rejected");
+    check(agxw_va_range_is_bindable(0x4000, 0x1000) == 0, "4 KiB size rejected");
+    check(agxw_va_range_is_bindable(0x4000, 0x3fff) == 0, "unaligned size rejected");
+    /* Wrap: base is page aligned, size is page aligned, sum overflows. */
+    check(agxw_va_range_is_bindable(UINT64_MAX - 0x3fff, 0x8000) == 0,
+          "overflowing range rejected");
+}
+
+static void test_va_user_window(void)
+{
+    check(agxw_va_range_is_user(AGXW_VM_USER_START, AGXW_PAGE_SIZE) == 1,
+          "first user page accepted");
+    check(agxw_va_range_is_user(0, AGXW_PAGE_SIZE) == 0,
+          "the null guard page is not user VA");
+    check(agxw_va_range_is_user(AGXW_VM_USER_END - AGXW_PAGE_SIZE,
+                                AGXW_PAGE_SIZE) == 1,
+          "last user page accepted");
+    check(agxw_va_range_is_user(AGXW_VM_USER_END, AGXW_PAGE_SIZE) == 0,
+          "one page past vm_end rejected");
+
+    /* The carve-out itself, and every way of straddling it. */
+    check(agxw_va_range_is_user(AGXW_VM_KERNEL_CARVEOUT_BASE, AGXW_PAGE_SIZE) == 0,
+          "the kernel carve-out page is refused");
+    check(agxw_va_range_is_user(AGXW_VM_KERNEL_CARVEOUT_BASE - AGXW_PAGE_SIZE,
+                                2 * AGXW_PAGE_SIZE) == 0,
+          "a range ending inside the carve-out is refused");
+    check(agxw_va_range_is_user(AGXW_VM_KERNEL_CARVEOUT_BASE,
+                                2 * AGXW_PAGE_SIZE) == 0,
+          "a range starting at the carve-out is refused");
+    check(agxw_va_range_is_user(AGXW_VM_KERNEL_CARVEOUT_BASE - AGXW_PAGE_SIZE,
+                                3 * AGXW_PAGE_SIZE) == 0,
+          "a range spanning the carve-out is refused");
+    /* Immediately adjacent on both sides must still be fine. */
+    check(agxw_va_range_is_user(AGXW_VM_KERNEL_CARVEOUT_BASE - AGXW_PAGE_SIZE,
+                                AGXW_PAGE_SIZE) == 1,
+          "the page just below the carve-out is usable");
+    check(agxw_va_range_is_user(AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_PAGE_SIZE,
+                                AGXW_PAGE_SIZE) == 1,
+          "the page just above the carve-out is usable");
+}
+
+static struct agxw_alloc_private make_alloc(void)
+{
+    struct agxw_alloc_private a;
+    memset(&a, 0, sizeof(a));
+    a.version = AGXW_ALLOC_PRIVATE_VERSION;
+    a.struct_size = (uint32_t)sizeof(a);
+    a.size = AGXW_PAGE_SIZE;
+    a.flags = AGXW_ALLOC_WRITEBACK;
+    a.align_log2 = 0;
+    return a;
+}
+
+static void test_alloc_private(void)
+{
+    struct agxw_alloc_private a;
+
+    a = make_alloc();
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == 0, "baseline alloc accepted");
+    check(agxw_alloc_private_validate(NULL, sizeof(a)) == -1, "NULL alloc rejected");
+    check(agxw_alloc_private_validate(&a, sizeof(a) - 1) == -1,
+          "short blob rejected");
+
+    a = make_alloc();
+    a.version = AGXW_ALLOC_PRIVATE_VERSION + 1;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1, "bad version rejected");
+
+    a = make_alloc();
+    a.struct_size = 4;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
+          "undersized struct_size rejected");
+
+    a = make_alloc();
+    a.struct_size = (uint32_t)sizeof(a) + 1;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
+          "struct_size past the blob rejected");
+
+    a = make_alloc();
+    a.size = 0;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1, "zero size rejected");
+
+    a = make_alloc();
+    a.size = UINT64_MAX;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
+          "size that overflows page rounding rejected");
+
+    a = make_alloc();
+    a.flags = 0x80000000u;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
+          "unknown flag bit rejected");
+
+    a = make_alloc();
+    a.flags = AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
+          "VM_PRIVATE and SHAREABLE together rejected");
+
+    a = make_alloc();
+    a.flags = AGXW_ALLOC_TIMESTAMP | AGXW_ALLOC_NO_CPU_MAP;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
+          "an unreadable timestamp object is rejected");
+
+    a = make_alloc();
+    a.align_log2 = AGXW_PAGE_BITS - 1;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
+          "sub-UAT-page alignment rejected");
+
+    a = make_alloc();
+    a.align_log2 = AGXW_PAGE_BITS;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == 0,
+          "exactly UAT-page alignment accepted");
+
+    a = make_alloc();
+    a.align_log2 = 64;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
+          "shift-overflowing alignment rejected");
+
+    a = make_alloc();
+    a.reserved = 1;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
+          "non-zero reserved rejected");
+
+    /* Every individually-legal flag combination that is not excluded. */
+    a = make_alloc();
+    a.flags = AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == 0,
+          "cached VM-private accepted");
+    a.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_NO_CPU_MAP;
+    check(agxw_alloc_private_validate(&a, sizeof(a)) == 0,
+          "shareable GPU-only accepted");
+}
+
+static void test_resource_private(void)
+{
+    struct agxw_resource_private r;
+
+    /* The pinned sizes are a memory-safety property (see the header): assert
+     * them here too so weakening a _Static_assert still fails the gate. */
+    check(AGXW_ALLOC_PRIVATE_SIZE == sizeof(struct agxw_alloc_private),
+          "AGXW_ALLOC_PRIVATE_SIZE agrees with its struct");
+    check(AGXW_RESOURCE_PRIVATE_SIZE == sizeof(struct agxw_resource_private),
+          "AGXW_RESOURCE_PRIVATE_SIZE agrees with its struct");
+    check(AGXW_ALLOC_PRIVATE_SIZE == 32, "alloc private data is 32 bytes");
+    check(AGXW_RESOURCE_PRIVATE_SIZE == 16, "resource private data is 16 bytes");
+
+    /* Size 0 is the Honeykrisp case and must be accepted, NULL included. */
+    check(agxw_resource_private_validate(NULL, 0) == 0,
+          "no resource-level private data is legal");
+
+    memset(&r, 0, sizeof(r));
+    r.version = AGXW_RESOURCE_PRIVATE_VERSION;
+    r.struct_size = (uint32_t)sizeof(r);
+    r.allocation_count = 1;
+    check(agxw_resource_private_validate(&r, sizeof(r)) == 0,
+          "baseline resource accepted");
+
+    check(agxw_resource_private_validate(NULL, sizeof(r)) == -1,
+          "NULL with a non-zero size rejected");
+    check(agxw_resource_private_validate(&r, sizeof(r) - 1) == -1,
+          "short resource blob rejected");
+
+    r.allocation_count = 0;
+    check(agxw_resource_private_validate(&r, sizeof(r)) == -1,
+          "zero allocation_count rejected");
+    r.allocation_count = AGXW_MAX_ALLOCATIONS_PER_RESOURCE + 1;
+    check(agxw_resource_private_validate(&r, sizeof(r)) == -1,
+          "more allocations than v0.1 supports rejected");
+    r.allocation_count = 1;
+
+    r.flags = 1;
+    check(agxw_resource_private_validate(&r, sizeof(r)) == -1,
+          "non-zero resource flags rejected");
+    r.flags = 0;
+
+    r.version = AGXW_RESOURCE_PRIVATE_VERSION + 1;
+    check(agxw_resource_private_validate(&r, sizeof(r)) == -1,
+          "bad resource version rejected");
+}
+
+static void test_umd_registration(void)
+{
+    /* Registering one DLL at both the DX10 and DX11 runtime indices gives two
+     * independent chances for one registry value. Costs nothing. */
+    check((AGXW_UMD_REGISTERED_INDEX_MASK & (1u << AGXW_UMD_INDEX_DX10)) != 0,
+          "the UMD is registered at the DX10 runtime index");
+    check((AGXW_UMD_REGISTERED_INDEX_MASK & (1u << AGXW_UMD_INDEX_DX11)) != 0,
+          "the UMD is registered at the DX11 runtime index");
+    check((AGXW_UMD_REGISTERED_INDEX_MASK & (1u << AGXW_UMD_INDEX_DX12)) == 0,
+          "no DX12 UMD is registered yet");
+    check(AGXW_UMD_INDEX_DX9 == 0 && AGXW_UMD_INDEX_DX10 == 1 &&
+              AGXW_UMD_INDEX_DX11 == 2 && AGXW_UMD_INDEX_DX12 == 3,
+          "the runtime indices match KMTUMDVERSION");
+}
+
+static struct agxw_context_private make_ctx(void)
+{
+    struct agxw_context_private c;
+    memset(&c, 0, sizeof(c));
+    c.version = AGXW_CONTEXT_PRIVATE_VERSION;
+    c.struct_size = (uint32_t)sizeof(c);
+    c.priority = AGXW_PRIORITY_MEDIUM;
+    c.usc_exec_base = 0x100000;
+    return c;
+}
+
+static void test_context_private(void)
+{
+    struct agxw_context_private c;
+
+    c = make_ctx();
+    check(agxw_context_private_validate(&c, sizeof(c), 0, 0) == 0,
+          "baseline context accepted");
+    check(agxw_context_private_validate(NULL, sizeof(c), 0, 0) == -1,
+          "NULL context rejected");
+
+    c = make_ctx();
+    c.priority = AGXW_PRIORITY_REALTIME;
+    check(agxw_context_private_validate(&c, sizeof(c), 0, 0) == 0,
+          "REALTIME priority accepted");
+    c.priority = AGXW_PRIORITY_REALTIME + 1;
+    check(agxw_context_private_validate(&c, sizeof(c), 0, 0) == -1,
+          "out-of-range priority rejected");
+
+    c = make_ctx();
+    c.flags = 1;
+    check(agxw_context_private_validate(&c, sizeof(c), 0, 0) == -1,
+          "non-zero flags rejected");
+
+    c = make_ctx();
+    c.usc_exec_base = 0x100000 + 0x1000;
+    check(agxw_context_private_validate(&c, sizeof(c), 0, 0) == -1,
+          "unaligned usc_exec_base rejected");
+
+    c = make_ctx();
+    c.usc_exec_base = 0;
+    check(agxw_context_private_validate(&c, sizeof(c), 0, 0) == -1,
+          "usc_exec_base in the null guard rejected");
+
+    c = make_ctx();
+    c.usc_exec_base = AGXW_VM_KERNEL_CARVEOUT_BASE;
+    check(agxw_context_private_validate(&c, sizeof(c), 0, 0) == -1,
+          "usc_exec_base on the kernel carve-out rejected");
+
+    /* Window containment. */
+    c = make_ctx();
+    check(agxw_context_private_validate(&c, sizeof(c), 0x100000, 0x100000) == 0,
+          "usc_exec_base inside its reservation accepted");
+    check(agxw_context_private_validate(&c, sizeof(c), 0x200000, 0x100000) == -1,
+          "usc_exec_base below its reservation rejected");
+    check(agxw_context_private_validate(&c, sizeof(c), 0x4000, 0x4000) == -1,
+          "usc_exec_base above its reservation rejected");
+    /* Exactly at the top edge is outside a half-open window. */
+    check(agxw_context_private_validate(&c, sizeof(c), 0x80000, 0x80000) == -1,
+          "usc_exec_base at the exclusive end rejected");
+}
+
+static void test_submit_private(void)
+{
+    struct agxw_submit_private s;
+    unsigned char blob[sizeof(struct agxw_submit_private) +
+                       AGXW_MAX_SYNCS_PER_SUBMIT * sizeof(struct agxw_sync)];
+    struct agxw_submit_private *p = (struct agxw_submit_private *)blob;
+
+    memset(&s, 0, sizeof(s));
+    s.version = AGXW_SUBMIT_PRIVATE_VERSION;
+    s.struct_size = (uint32_t)sizeof(s);
+
+    check(agxw_submit_private_validate(&s, sizeof(s)) == 0,
+          "submit with no syncs accepted");
+    check(agxw_submit_private_validate(NULL, sizeof(s)) == -1,
+          "NULL submit rejected");
+
+    s.reserved = 1;
+    check(agxw_submit_private_validate(&s, sizeof(s)) == -1,
+          "non-zero reserved rejected");
+    s.reserved = 0;
+
+    /* Contract version 1 must refuse input syncs rather than drop them. */
+    s.in_sync_count = 1;
+    check(agxw_submit_private_validate(&s, sizeof(s)) == -1,
+          "in_sync_count != 0 refused in contract v1");
+    s.in_sync_count = 0;
+
+    memset(blob, 0, sizeof(blob));
+    *p = s;
+    p->out_sync_count = AGXW_MAX_SYNCS_PER_SUBMIT;
+    check(agxw_submit_private_validate(p, (uint32_t)sizeof(blob)) == 0,
+          "the maximum sync count fits exactly");
+
+    p->out_sync_count = AGXW_MAX_SYNCS_PER_SUBMIT + 1;
+    check(agxw_submit_private_validate(p, (uint32_t)sizeof(blob)) == -1,
+          "one sync over the cap rejected");
+
+    p->out_sync_count = AGXW_MAX_SYNCS_PER_SUBMIT;
+    check(agxw_submit_private_validate(p, (uint32_t)sizeof(blob) - 1) == -1,
+          "a blob one byte short of its own sync array rejected");
+
+    /* out_sync_count large enough that count * sizeof(sync) would overflow a
+     * 32-bit product; the validator promotes to 64-bit before multiplying. */
+    p->out_sync_count = 0xFFFFFFFFu;
+    check(agxw_submit_private_validate(p, (uint32_t)sizeof(blob)) == -1,
+          "a sync count that would overflow 32-bit arithmetic is rejected");
+}
+
+static void test_escape(void)
+{
+    unsigned char blob[sizeof(struct agxw_escape_header) + AGXW_PARAMS_GLOBAL_SIZE];
+    struct agxw_escape_header *e = (struct agxw_escape_header *)blob;
+    uint32_t required = 0;
+
+    memset(blob, 0, sizeof(blob));
+    e->magic = AGXW_ESCAPE_MAGIC;
+    e->version = AGXW_ESCAPE_VERSION;
+    e->op = AGXW_ESC_GET_PARAMS;
+    e->payload_size = AGXW_PARAMS_GLOBAL_SIZE;
+
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == 0,
+          "GET_PARAMS escape accepted");
+    check(required == AGXW_PARAMS_GLOBAL_SIZE, "GET_PARAMS payload is 592");
+
+    check(agxw_escape_validate(NULL, (uint32_t)sizeof(blob), &required) == -1,
+          "NULL escape rejected");
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), NULL) == -1,
+          "NULL out-param rejected");
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob) - 1, &required) == -1,
+          "a blob too small for the payload rejected");
+
+    e->magic = 0;
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == -1,
+          "wrong magic rejected");
+    e->magic = AGXW_ESCAPE_MAGIC;
+
+    e->version = AGXW_ESCAPE_VERSION + 1;
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == -1,
+          "wrong version rejected");
+    e->version = AGXW_ESCAPE_VERSION;
+
+    e->reserved = 1;
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == -1,
+          "non-zero reserved rejected");
+    e->reserved = 0;
+
+    e->op = AGXW_ESC_OP_COUNT;
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == -1,
+          "unknown op rejected");
+
+    e->op = AGXW_ESC_GET_PARAMS;
+    e->payload_size = AGXW_PARAMS_GLOBAL_SIZE - 1;
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == -1,
+          "a GET_PARAMS payload of the wrong size rejected");
+
+    e->op = AGXW_ESC_GET_TIME;
+    e->payload_size = AGXW_GET_TIME_SIZE;
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == 0,
+          "GET_TIME escape accepted");
+    check(required == AGXW_GET_TIME_SIZE, "GET_TIME payload is 16");
+
+    /* A GET_TIME payload sized like GET_PARAMS must not be waved through. */
+    e->payload_size = AGXW_PARAMS_GLOBAL_SIZE;
+    check(agxw_escape_validate(e, (uint32_t)sizeof(blob), &required) == -1,
+          "GET_TIME with a GET_PARAMS-sized payload rejected");
+}
+
+static void test_page_conversion(void)
+{
+    uint64_t index = 0;
+    uint64_t count = 0;
+
+    check(agxw_wddm_pages_to_uat_pages(0, 4, &index, &count) == 0,
+          "one UAT page converts");
+    check(index == 0 && count == 1, "0..4 WDDM pages is UAT page 0, count 1");
+
+    check(agxw_wddm_pages_to_uat_pages(8, 12, &index, &count) == 0,
+          "an offset range converts");
+    check(index == 2 && count == 3, "8..20 WDDM pages is UAT page 2, count 3");
+
+    check(agxw_wddm_pages_to_uat_pages(0, 0, &index, &count) == -1,
+          "zero size rejected");
+    check(agxw_wddm_pages_to_uat_pages(1, 4, &index, &count) == -1,
+          "an offset off a UAT boundary is rejected");
+    check(agxw_wddm_pages_to_uat_pages(0, 3, &index, &count) == -1,
+          "a size off a UAT boundary is rejected");
+    check(agxw_wddm_pages_to_uat_pages(0, 4, NULL, &count) == -1,
+          "NULL index out-param rejected");
+    check(agxw_wddm_pages_to_uat_pages(0, 4, &index, NULL) == -1,
+          "NULL count out-param rejected");
+    check(agxw_wddm_pages_to_uat_pages(UINT64_MAX - 3, 4, &index, &count) == -1,
+          "an overflowing page range is rejected");
+
+    /* The largest legal extent: the whole 39-bit space in WDDM pages. */
+    check(agxw_wddm_pages_to_uat_pages(
+              0, (UINT64_C(1) << AGXW_VA_BITS) / AGXW_WDDM_PAGE_SIZE, &index,
+              &count) == 0,
+          "the full 39-bit space converts");
+    check(count == (UINT64_C(1) << AGXW_VA_BITS) / AGXW_PAGE_SIZE,
+          "the full space is 2^25 UAT pages");
+    check(agxw_wddm_pages_to_uat_pages(
+              4, (UINT64_C(1) << AGXW_VA_BITS) / AGXW_WDDM_PAGE_SIZE, &index,
+              &count) == -1,
+          "one UAT page past the 39-bit space is rejected");
+}
+
+int main(void)
+{
+    test_layout();
+    test_pinned_constants();
+    test_va_bindable();
+    test_va_user_window();
+    test_alloc_private();
+    test_resource_private();
+    test_umd_registration();
+    test_context_private();
+    test_submit_private();
+    test_escape();
+    test_page_conversion();
+
+    printf("agxw-contract: OK (%d checks)\n", g_checks);
+    return 0;
+}

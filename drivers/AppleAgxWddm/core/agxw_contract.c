@@ -1,0 +1,294 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Pure validators for the AppleAgxWddm kernel<->userspace contract.
+ *
+ * Every function here is total: no allocation, no OS calls, no undefined
+ * behaviour on any input including NULL. The miniport calls these from
+ * DxgkDdiCreateAllocation / CreateContext / SubmitCommand / Escape, and
+ * userspace may call the identical code to pre-validate. One implementation,
+ * so the two sides cannot disagree.
+ *
+ * Overflow discipline: every add that could wrap is checked before it is
+ * performed, never after.
+ */
+
+#include "agxw_contract.h"
+
+int agxw_va_range_is_bindable(uint64_t base, uint64_t size)
+{
+    if (size == 0) {
+        return 0;
+    }
+    /* Contract rule G1: 16 KiB granularity on both ends. */
+    if ((base & AGXW_PAGE_MASK) != 0 || (size & AGXW_PAGE_MASK) != 0) {
+        return 0;
+    }
+    /* base + size must not wrap. */
+    if (base > UINT64_MAX - size) {
+        return 0;
+    }
+    return 1;
+}
+
+int agxw_va_range_is_user(uint64_t base, uint64_t size)
+{
+    uint64_t end;
+
+    if (!agxw_va_range_is_bindable(base, size)) {
+        return 0;
+    }
+    end = base + size;
+    if (base < AGXW_VM_USER_START || end > AGXW_VM_USER_END) {
+        return 0;
+    }
+    /* Must not overlap the single kernel/firmware page that sits inside the
+     * user window (uat.c:667-703, agx_initdata.h:1055). Half-open intervals
+     * overlap iff each start is below the other's end. */
+    if (base < AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE &&
+        AGXW_VM_KERNEL_CARVEOUT_BASE < end) {
+        return 0;
+    }
+    return 1;
+}
+
+int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
+                                uint32_t blob_size)
+{
+    if (alloc == NULL) {
+        return -1;
+    }
+    /* The extensibility law lets the tail be missing, but never the fields we
+     * must read to interpret the rest. */
+    if (blob_size < sizeof(struct agxw_alloc_private)) {
+        return -1;
+    }
+    if (alloc->version != AGXW_ALLOC_PRIVATE_VERSION) {
+        return -1;
+    }
+    if (alloc->struct_size < sizeof(struct agxw_alloc_private) ||
+        alloc->struct_size > blob_size) {
+        return -1;
+    }
+    if (alloc->size == 0) {
+        return -1;
+    }
+    /* Rounding up to a UAT page must not wrap. */
+    if (alloc->size > UINT64_MAX - AGXW_PAGE_MASK) {
+        return -1;
+    }
+    if ((alloc->flags & ~(uint32_t)AGXW_ALLOC_FLAGS_ALL) != 0) {
+        return -1;
+    }
+    /* A VM-private BO is by construction not shareable across processes. */
+    if ((alloc->flags & AGXW_ALLOC_VM_PRIVATE) != 0 &&
+        (alloc->flags & AGXW_ALLOC_SHAREABLE) != 0) {
+        return -1;
+    }
+    /* A timestamp object is read back by the CPU; refusing the CPU map would
+     * make it useless. */
+    if ((alloc->flags & AGXW_ALLOC_TIMESTAMP) != 0 &&
+        (alloc->flags & AGXW_ALLOC_NO_CPU_MAP) != 0) {
+        return -1;
+    }
+    if (alloc->align_log2 != 0 && alloc->align_log2 < AGXW_PAGE_BITS) {
+        return -1;
+    }
+    /* Guard the shift in any consumer: 63 is the largest meaningful value. */
+    if (alloc->align_log2 > 63u) {
+        return -1;
+    }
+    if (alloc->reserved != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int agxw_resource_private_validate(const struct agxw_resource_private *res,
+                                   uint32_t blob_size)
+{
+    /* No resource-level data at all is legal: Vulkan has no resource /
+     * allocation split at this layer, so Honeykrisp passes size 0. */
+    if (blob_size == 0) {
+        return 0;
+    }
+    if (res == NULL) {
+        return -1;
+    }
+    if (blob_size < sizeof(struct agxw_resource_private)) {
+        return -1;
+    }
+    if (res->version != AGXW_RESOURCE_PRIVATE_VERSION) {
+        return -1;
+    }
+    if (res->struct_size < sizeof(struct agxw_resource_private) ||
+        res->struct_size > blob_size) {
+        return -1;
+    }
+    if (res->allocation_count == 0 ||
+        res->allocation_count > AGXW_MAX_ALLOCATIONS_PER_RESOURCE) {
+        return -1;
+    }
+    if (res->flags != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int agxw_context_private_validate(const struct agxw_context_private *ctx,
+                                  uint32_t blob_size, uint64_t usc_window_base,
+                                  uint64_t usc_window_size)
+{
+    if (ctx == NULL) {
+        return -1;
+    }
+    if (blob_size < sizeof(struct agxw_context_private)) {
+        return -1;
+    }
+    if (ctx->version != AGXW_CONTEXT_PRIVATE_VERSION) {
+        return -1;
+    }
+    if (ctx->struct_size < sizeof(struct agxw_context_private) ||
+        ctx->struct_size > blob_size) {
+        return -1;
+    }
+    if (ctx->priority > (uint32_t)AGXW_PRIORITY_REALTIME) {
+        return -1;
+    }
+    if (ctx->flags != 0) {
+        return -1;
+    }
+    if ((ctx->usc_exec_base & AGXW_PAGE_MASK) != 0) {
+        return -1;
+    }
+    /* usc_exec_base is the origin of a 32-bit USC offset window, so the whole
+     * window has to be a legal user address. Check the base page here; the
+     * window containment check is the caller's reservation, below. */
+    if (!agxw_va_range_is_user(ctx->usc_exec_base, AGXW_PAGE_SIZE)) {
+        return -1;
+    }
+    if (usc_window_size != 0) {
+        if (!agxw_va_range_is_bindable(usc_window_base, usc_window_size)) {
+            return -1;
+        }
+        if (ctx->usc_exec_base < usc_window_base ||
+            ctx->usc_exec_base >= usc_window_base + usc_window_size) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int agxw_submit_private_validate(const struct agxw_submit_private *submit,
+                                 uint32_t blob_size)
+{
+    uint64_t total_syncs;
+    uint64_t sync_bytes;
+    uint64_t needed;
+
+    if (submit == NULL) {
+        return -1;
+    }
+    if (blob_size < sizeof(struct agxw_submit_private)) {
+        return -1;
+    }
+    if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION) {
+        return -1;
+    }
+    if (submit->struct_size < sizeof(struct agxw_submit_private) ||
+        submit->struct_size > blob_size) {
+        return -1;
+    }
+    if (submit->reserved != 0) {
+        return -1;
+    }
+    /* Contract version 1 inherits AppleAgxGpu's gap: input dependency barriers
+     * are not wired (submit.c:629-630). Refuse rather than silently ignore --
+     * silently ignoring an input dependency corrupts rendering. */
+    if (submit->in_sync_count != 0) {
+        return -1;
+    }
+    total_syncs = (uint64_t)submit->in_sync_count + (uint64_t)submit->out_sync_count;
+    if (total_syncs > AGXW_MAX_SYNCS_PER_SUBMIT) {
+        return -1;
+    }
+    sync_bytes = total_syncs * sizeof(struct agxw_sync);
+    needed = (uint64_t)submit->struct_size + sync_bytes;
+    if (needed > (uint64_t)blob_size) {
+        return -1;
+    }
+    return 0;
+}
+
+int agxw_escape_validate(const struct agxw_escape_header *escape,
+                         uint32_t blob_size, uint32_t *out_required_payload)
+{
+    uint32_t required;
+
+    if (escape == NULL || out_required_payload == NULL) {
+        return -1;
+    }
+    if (blob_size < sizeof(struct agxw_escape_header)) {
+        return -1;
+    }
+    if (escape->magic != AGXW_ESCAPE_MAGIC) {
+        return -1;
+    }
+    if (escape->version != AGXW_ESCAPE_VERSION) {
+        return -1;
+    }
+    if (escape->reserved != 0) {
+        return -1;
+    }
+
+    switch (escape->op) {
+    case AGXW_ESC_GET_PARAMS:
+        required = AGXW_PARAMS_GLOBAL_SIZE;
+        break;
+    case AGXW_ESC_GET_TIME:
+        required = AGXW_GET_TIME_SIZE;
+        break;
+    default:
+        return -1;
+    }
+
+    if (escape->payload_size != required) {
+        return -1;
+    }
+    if ((uint64_t)sizeof(struct agxw_escape_header) + (uint64_t)required >
+        (uint64_t)blob_size) {
+        return -1;
+    }
+
+    *out_required_payload = required;
+    return 0;
+}
+
+int agxw_wddm_pages_to_uat_pages(uint64_t offset_in_wddm_pages,
+                                 uint64_t size_in_wddm_pages,
+                                 uint64_t *out_uat_page_index,
+                                 uint64_t *out_uat_page_count)
+{
+    if (out_uat_page_index == NULL || out_uat_page_count == NULL) {
+        return -1;
+    }
+    if (size_in_wddm_pages == 0) {
+        return -1;
+    }
+    /* Rule G1 restated in page units: both ends land on a UAT page boundary. */
+    if ((offset_in_wddm_pages % AGXW_PAGES_PER_UAT_PAGE) != 0 ||
+        (size_in_wddm_pages % AGXW_PAGES_PER_UAT_PAGE) != 0) {
+        return -1;
+    }
+    if (offset_in_wddm_pages > UINT64_MAX - size_in_wddm_pages) {
+        return -1;
+    }
+    /* The byte extent must stay inside the 39-bit input address space. */
+    if (offset_in_wddm_pages + size_in_wddm_pages >
+        (UINT64_C(1) << AGXW_VA_BITS) / AGXW_WDDM_PAGE_SIZE) {
+        return -1;
+    }
+
+    *out_uat_page_index = offset_in_wddm_pages / AGXW_PAGES_PER_UAT_PAGE;
+    *out_uat_page_count = size_in_wddm_pages / AGXW_PAGES_PER_UAT_PAGE;
+    return 0;
+}

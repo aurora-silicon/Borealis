@@ -1,0 +1,110 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleAgxWddm -- WDDM render miniport for the Apple AGX GPU (G14S / T6020).
+;
+; STATUS: this INF has never been installed. It is written so the registration
+; shape can be reviewed against drivers/AppleAgxGpu's proven INF before anyone
+; risks a live install.
+;
+; BINDS: ACPI\NTAS0024 -- a DIFFERENT hardware ID from drivers/AppleAgxGpu's
+; ACPI\NTAS0023, on purpose. See README.md SS5: keeping the two front ends on
+; separate ACPI nodes is what lets \\.\AGXKMD keep working while the Honeykrisp
+; winsys migrates onto D3DKMT, instead of forcing a hard cutover. Only one node
+; is published by the SSDT at a time, so only one driver can ever claim the GPU.
+;
+; StartType is 3 (demand) and FeatureScore is weak, for the same reason
+; AppleDisplay's is: a broken package must never cost the working desktop.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 08/05/2026,0.1.0.0
+CatalogFile = AppleAgxWddm.cat
+PnpLockdown = 1
+
+; No [ClassInstall32]: the Display class is inbox, and adding one trips
+; InfVerif 1284/1285. drivers/AppleAgxGpu.inx documents the same finding.
+
+[DestinationDirs]
+DefaultDestDir      = 13
+AppleAgxWddm_UMD    = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleAgxWddm.sys = 1,,
+AuroraD3D11.dll  = 1,,
+
+[Manufacturer]
+%StdMfg% = Standard,NT$ARCH$.10.0...26100
+
+[Standard.NT$ARCH$.10.0...26100]
+%AppleAgxWddm.DeviceDesc% = AppleAgxWddm_Device, ACPI\NTAS0024
+
+[AppleAgxWddm_Device.NT]
+FeatureScore = D6
+CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+
+[AppleAgxWddm_Driver]
+AppleAgxWddm.sys
+
+; The UMD must be a catalogued member of this package: UserModeDriverName
+; points at a file in the driver store, so the INF must CopyFiles it and the
+; CDF must cover it, or the package fails INF validation.
+[AppleAgxWddm_UMD]
+AuroraD3D11.dll
+
+[AppleAgxWddm_Device.NT.Services]
+AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
+
+[AppleAgxWddm_Service_Inst]
+DisplayName   = %AppleAgxWddm.SVCDESC%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START -- never boot-critical
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\AppleAgxWddm.sys
+
+[AppleAgxWddm_Device.NT.HW]
+AddReg = AppleAgxWddm_Security_AddReg
+
+; Same ACL as drivers/AppleAgxGpu, which was fixed on measured hardware
+; evidence (ERROR_ACCESS_DENIED from an elevated session): SYSTEM and
+; Administrators full, INTERACTIVE read/write. S-1-5-4 is the Windows spelling
+; of "the active seat", which is who logind hands a Linux render node to.
+[AppleAgxWddm_Security_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[AppleAgxWddm_Device.NT.SoftwareSettings]
+AddReg = AppleAgxWddm_SoftwareDeviceSettings
+
+;
+; UMD registration. CONTRACT.md SS12.8: loading is TWO independent steps.
+; Step 1 picks the FILE by RUNTIME version -- an index into this REG_MULTI_SZ,
+; matching KMTUMDVERSION { DX9=0, DX10=1, DX11=2, DX12=3 } (d3dkmthk.h:1830-1839).
+; Step 2 negotiates the DDI in user mode after load, via pfnGetSupportedVersions.
+;
+; Because the steps are independent, listing the same DLL at both the DX10 and
+; DX11 indices costs nothing and gives two independent chances for one registry
+; value to be right. Index 0 (DX9) is an empty string: we have no D3D9 UMD, and
+; naming a nonexistent one risks the runtime selecting it.
+;
+; No DX12 entry: there is no D3D12 UMD yet.
+;
+[AppleAgxWddm_SoftwareDeviceSettings]
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, "", "AuroraD3D11.dll", "AuroraD3D11.dll"
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, "", "AuroraD3D11.dll", "AuroraD3D11.dll"
+; Render-only adapter: no display, so no VidPN-related settings are published.
+HKR,, RenderOnlyAdapter,     %REG_DWORD%,    1
+
+[Strings]
+ProviderString           = "Aurora Silicon"
+StdMfg                   = "Aurora Silicon"
+DiskName                 = "Aurora Silicon AGX WDDM Installation Disk"
+AppleAgxWddm.DeviceDesc  = "Apple M2 Pro GPU (AGX, WDDM render miniport)"
+AppleAgxWddm.SVCDESC     = "Apple AGX WDDM Render Miniport"
+
+REG_MULTI_SZ = 0x00010000
+REG_DWORD    = 0x00010001

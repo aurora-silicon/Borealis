@@ -15,6 +15,7 @@ INTERNAL = REPO / "tools" / "internal" / "driver"
 
 DRIVERS = {
     "agx-gpu": "AppleAgxGpu",
+    "agx-wddm": "AppleAgxWddm",
     "aop-audio": "AppleAopAudio",
     "bcm-bluetooth": "AppleBcmBluetooth",
     "bcm-common": "AppleBcmCommon",
