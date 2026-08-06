@@ -333,3 +333,58 @@ suspect. Offline: code now, data on next fault.
 * **AIC HAL MSI table:** `aic2_platform.h` already models T6020 MSI correctly
   (bank 1672-1704, `0xfffff000`, data 0) and documents INTx as masked-by-m1n1 —
   MSI really is the only interrupt path; there is no INTx fallback to try.
+
+---
+
+# Addendum — the wireless corpus that exists is a FIRMWARE corpus, not a tracer corpus
+
+Added 2026-08-05 after a full content sweep of `build/`. This corrects a
+likely misreading, and it is the last place that had not been grepped.
+
+## The trap
+
+`build/j414s-wireless-superset-recon-v1/` (2026-08-03) looks like what you
+want. It self-describes as:
+
+    "machine": { "target": "J414s", "compatible": "apple,j414s",
+                 "board_type": "apple,tokara" },
+    "pci": { "wifi": "14e4:4434", "bluetooth": "14e4:5f72",
+             "chip": "BCM4388" },
+    "source_store": "/usr/share/firmware"
+
+macOS provenance, a `14e4:4434` match, a J414s target. It is easy to land here
+searching for "the J414s wireless corpus" and conclude the tracer data exists.
+
+**It is a hash-pinned harvest of Apple's Broadcom firmware bundle** — two chip
+revisions (`C-4388__s-B0`, `C-4388__s-C0`), each with `.trx` (~2.5 MB),
+`.clmb`, `.txcb`, `.pcfb`, `.ptb`, `.man`, `.sig`, 15 NVRAM variants
+(`P-tokara{,-ID,-X0,-X2,-X3}_M-WLMT_V-u__m-4.{3,5,7}.txt`) and
+`tokara-PlatformConfig.plist`. The NVRAM is ordinary Broadcom SROM/board
+config: `sromrev=11`, `boardrev=0x1100`, `boardtype=0x09c5`,
+`boardflags=0x10401001`, `vendid=0x14e4`.
+
+Grepped for `0x80|0x84|0x228|0x4e0|BAR|window|config.?write|TCM`:
+**zero matches** in `superset.json`. The plist has no `pcie|bar|window` hits.
+
+It tells you **which firmware and NVRAM to feed the part**. It says nothing
+about **how macOS drives config space to get it there**.
+
+## What this means
+
+**No m1n1 hypervisor tracer corpus capturing macOS or iBoot driving the
+BCM4388 exists anywhere on this machine.** Config offsets 0x80, 0x84, 0x228
+and 0x4E0 have never been observed being written by Apple's stack, and the TCM
+window has never been watched during a firmware download.
+
+The three categories of wireless evidence that DO exist are Apple firmware
+assets (the superset above), Windows-side driver telemetry and guest-exception
+archives, and static PCI identity snapshots. None of them observe Apple's own
+programming sequence. **Every claim about how this part must be brought up is
+therefore inherited from brcmfmac, not measured from Apple.**
+
+## Why this strengthens the tracer proposal rather than weakening it
+
+You already hold the exact firmware images and NVRAM this part needs. A single
+`trace_wlan.py` run under the m1n1 hypervisor would capture macOS loading
+*these specific artifacts* — converting the aperture, window and power-domain
+questions from inference into observation in one session.
