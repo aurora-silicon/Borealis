@@ -118,6 +118,42 @@ AuroraGetCaps(D3D10DDI_HADAPTER hAdapter, CONST D3D10_2DDIARG_GETCAPS *pData)
     return S_OK;
 }
 
+/* ---------------------------------------------------------------------------
+ * Adapter identity -- deliberately behind one accessor.
+ *
+ * Everything this driver assumes about the adapter it is running on goes
+ * through here, and nothing else in the tree reads adapter shape directly.
+ * The reason is a live architectural question rather than style: the render
+ * miniport currently reports zero video-present sources (render-only, with
+ * AppleDisplay keeping the panel), but the VSync / present-completion work may
+ * reverse that -- either by making the display driver render-capable or by
+ * folding the panel into the render adapter.  If it reverses, what a UMD may
+ * assume about VidPN ownership, present, and gamma changes with it.
+ *
+ * Confining that to one function means the reversal edits one place instead of
+ * spreading through the resource and present paths.  Same discipline already
+ * adopted for GPU virtual addresses (README §2.6), and for the same reason:
+ * the answer is not settled, so the code should not spread the assumption.
+ *
+ * Today the answer is a compile-time constant because there is no adapter to
+ * ask -- the miniport's StartDevice returns STATUS_NOT_IMPLEMENTED.  When
+ * there is one, this becomes a KMTQAITYPE_UMDRIVERPRIVATE query and nothing
+ * above it changes.
+ * ------------------------------------------------------------------------- */
+BOOL
+AuroraUmdAdapterOwnsDisplay(const AuroraAdapter *pAdapter)
+{
+    (void)pAdapter;
+
+    /* MEASURED intent, not measured behaviour: AppleAgxWddm registers
+     * RenderSupported=1, DisplaySupported=0 (CONTRACT.md §1/§2.2), so the
+     * render adapter owns no VidPN and must refuse display-side DDIs.
+     * aurora_dxgi.c's SetDisplayMode / present refusals are the consequence
+     * of this returning FALSE, and would need revisiting if it ever does
+     * not. */
+    return FALSE;
+}
+
 static HRESULT
 AuroraOpenAdapterCommon(D3D10DDIARG_OPENADAPTER *pOpenData, BOOL is10_2)
 {

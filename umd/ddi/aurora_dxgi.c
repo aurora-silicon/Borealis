@@ -62,9 +62,9 @@ static HRESULT __stdcall
 AuroraDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *pArgs)
 {
     (void)pArgs;
-    /* Mode setting belongs to the display adapter (drivers/AppleDisplay), which
-     * owns the single fixed 3024x1964 VidPN.  A render-only adapter must not
-     * claim it. */
+    /* Mode setting belongs to whichever adapter owns the VidPN.  Today that is
+     * drivers/AppleDisplay and not this one -- see AuroraUmdAdapterOwnsDisplay
+     * in aurora_adapter.c, which is the single place that assumption lives. */
     return DXGI_DDI_ERR_UNSUPPORTED;
 }
 

@@ -102,6 +102,10 @@ UINT    APIENTRY AuroraUmdTrapUint(D3D10DDI_HDEVICE hDevice);
  * validated. */
 VOID AuroraUmdReportError(D3D10DDI_HDEVICE hDevice, HRESULT hr);
 
+/* aurora_adapter.c.  The single place adapter shape is decided; see the
+ * comment on the definition for why it is confined to one accessor. */
+BOOL AuroraUmdAdapterOwnsDisplay(const AuroraAdapter *pAdapter);
+
 /* aurora_devicefuncs.c -- one per table width.  Which one CreateDevice calls
  * is decided by the negotiated interface version, via the host-tested core. */
 VOID AuroraUmdFillDeviceFuncs10(AuroraDevice *pDevice,

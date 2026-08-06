@@ -56,6 +56,10 @@ suites() {
     "$runner" objsize \
         "$core/aurora_umd_objsize.c" \
         "$here/AuroraUmdObjSizeTests.c"
+
+    "$runner" registration \
+        "$core/aurora_umd_registration.c" \
+        "$here/AuroraUmdRegistrationTests.c"
 }
 
 suites build_and_run
@@ -79,6 +83,29 @@ if [ -f "$header" ]; then
     echo "aurora-umd-devicefuncs-generated: OK"
 else
     echo "aurora-umd-devicefuncs-generated: SKIP (no WDK at $header)"
+fi
+
+# The INF fragment this tree owns must satisfy the same rule the C core
+# enforces.  The fragment uses an INF string token, so substitute it before
+# checking -- the validator reads a literal value list.
+literal=$out/aurora-umd-registration-literal.inf
+sed 's/%AURORA_UMD_DLL%/"AuroraD3D11.dll"/g' \
+    "$umd/inf/aurora-umd-registration.inc" > "$literal"
+python3 "$umd/tools/validate-umd-registration.py" "$literal" >/dev/null
+echo "aurora-umd-registration-inf: OK"
+
+# Advisory: the miniport's INF is the one that actually ships this value.  It
+# is not this tree's file, so a failure here is reported, not fatal.
+miniport_inf=$umd/../drivers/AppleAgxWddm/AppleAgxWddm.inx
+if [ -f "$miniport_inf" ]; then
+    if python3 "$umd/tools/validate-umd-registration.py" "$miniport_inf" \
+           >/dev/null 2>&1; then
+        echo "aurora-umd-registration-miniport-inf: OK"
+    else
+        echo "aurora-umd-registration-miniport-inf: ADVISORY FAIL --"
+        echo "  the shipping INF does not register the UMD correctly; run"
+        echo "  umd/tools/validate-umd-registration.py $miniport_inf"
+    fi
 fi
 
 echo "aurora-umd host tests: OK"

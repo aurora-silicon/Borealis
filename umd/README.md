@@ -928,3 +928,137 @@ in `umd/core` or compile-time asserted against the pinned WDK in `umd/ddi`.
 The first thing the miniport unblocks is Milestone 2, and Milestone 1
 deliberately sits before it by using the software `D3DKMT` shim that Mesa's
 `d3d10umd` target already ships.
+
+
+---
+
+## 7. The D3D10 artifact — build spec for the Mesa port
+
+The shipped D3D10 driver is **Mesa's `d3d10umd` frontend over the `asahi`
+Gallium driver**, cross-built for aarch64-windows. That build lives in `gpu/`
+and is owned by the Mesa-port effort; this section is the spec, verified
+against the real Mesa tree so it is not guesswork. What `umd/` contributes to
+the D3D10 artifact is the registration and packaging layer (§8) — not the DLL.
+
+### 7.1 Build inputs
+
+| Input | Value |
+| --- | --- |
+| Mesa pin | `47c7d2f27d3718c43a4c8acee63d6883ecb0fe01` (same pin as `gpu/honeykrisp-port/build-windows.sh:8`) |
+| Toolchain | llvm-mingw 20260616, `aarch64-w64-mingw32-clang` |
+| Cross file | the shape of `gpu/honeykrisp-port/cross-aarch64-windows.txt` |
+| meson options | `-Dgallium-d3d10umd=true` (`meson.options:132-137`), `-Dgallium-drivers=asahi`, `-Dgallium-d3d10-dll-name=AuroraD3D11` |
+
+**The DLL name is a hard coordination point.** `gallium-d3d10-dll-name`
+defaults to `libgallium_d3d10` (`meson.options:163-169`). It must be set to
+match the name registered in the INF and copied by `CopyFiles`, or step 1 of
+UMD loading resolves a file that is not in the driver store. `AuroraD3D11` is
+the name already in `AppleAgxWddm.inx`; one DLL serves D3D10 now and D3D11
+later, so the name is version-neutral on purpose.
+
+### 7.2 Header staging — already solved here, reuse it
+
+`d3d10umd` needs the WDK/SDK DDI headers that mingw does not ship. The recipe
+is in `umd/build-macos.sh` and is MEASURED working; three findings will
+otherwise cost the port a day each:
+
+- Stage exactly: `d3d10umddi.h`, `d3dumddi.h`, `d3dkmddi.h`, `d3dkmthk.h`,
+  `d3dkmdt.h`, `d3dukmdt.h`, `dxgiddi.h`, `dxmini.h`, and the three
+  `d3d1xTokenizedProgramFormat.hpp`. Mesa's own
+  `src/gallium/targets/d3d10umd/README.md` lists the same set, and
+  `include/winddk/README.txt` is where Mesa expects them.
+- **Do not** stage `winapifamily.h` or `d3d9types.h` — mingw has its own, and
+  the SDK's `winapifamily.h` pulls `winpackagefamily.h`, which mingw lacks.
+- **Do not** define `WIN32_LEAN_AND_MEAN` — 20 `unknown type name 'NTSTATUS'`
+  errors out of `d3dkmddi.h:1297` onwards.
+
+### 7.3 The one piece of new code: the screen seam
+
+`d3d10umd` reaches its driver through a single extern:
+
+```c
+EXTERN_C struct pipe_screen *d3d10_create_screen(void);   /* Adapter.cpp:42 */
+```
+
+The existing implementation (`targets/d3d10umd/d3d10_gdi.c`, 99 lines) is
+hardwired to software: it builds a GDI `sw_winsys` and calls
+`llvmpipe_create_screen()` / `softpipe_create_screen()`. **This is the entire
+integration point** — an asahi variant calls `agx_screen_create()` instead:
+
+```c
+struct pipe_screen *agx_screen_create(int fd, struct renderonly *ro,
+                                      const struct pipe_screen_config *config);
+                                      /* drivers/asahi/agx_public.h */
+```
+
+Two things to resolve, both real:
+
+1. **`agx_screen_create` takes an `int fd`.** There is no fd on Windows. How
+   the device is opened is whatever the D3DKMT winsys port established; the
+   seam must use that, not invent a second open path. This is the concrete
+   place the "one allocator" property is either preserved or lost.
+2. **`with_gallium_asahi` pulls in `winsys/asahi/drm`** (`src/gallium/meson.build:73-78`)
+   — the Linux DRM winsys. The Windows build must select the D3DKMT winsys
+   instead, which is a meson change, not a source change.
+
+### 7.4 `dxbc-spirv` — **defer it; D3D10 cannot exercise it**
+
+The instruction was to wire `dxbc-spirv` in now. Recommending against it, on
+evidence:
+
+- **The D3D10 DDI has no compute.** `D3D10DDI_DEVICEFUNCS` has no
+  `pfnDispatch`, no `pfnCreateComputeShader`, no UAV entries — those are D3D11
+  additions (`d3d10umddi.h:2540-2554`). CS 4.0 on 10.x hardware is exposed
+  through the *D3D11* runtime and requires the D3D11 DDI.
+- The TGSI limitation I raised — `agx_state.c:1980`,
+  `assert(cso->ir_type == PIPE_SHADER_IR_NIR && "TGSI kernels unsupported")` —
+  applies **only to compute kernels**. Graphics stages go through
+  `tgsi_to_nir()` at `agx_state.c:1876-1878` and work.
+
+So for the D3D10 rung the existing DXBC→TGSI path is sufficient, and
+`dxbc-spirv` would be code the rung cannot execute. It becomes necessary at the
+D3D11 rung, exactly when compute appears. **The door stays open cheaply**: the
+shader seam in `d3d10umd` is `Shader.cpp`/`ShaderTGSI.c` behind
+`CreateVertexShader`/`CreatePixelShader`, so adding a second lowering path
+later does not disturb the D3D10 one.
+
+### 7.5 What cannot be tested yet, and why that is fine
+
+The miniport's `StartDevice` returns `STATUS_NOT_IMPLEMENTED`, so no adapter
+exists and the DLL cannot be loaded end-to-end. That does not block this build:
+the artifact is buildable, auditable and packageable now, and Milestone 1 of
+§3 deliberately sits before the KMD by using `llvmpipe` and the software
+`D3DKMT` shim that `d3d10umd`'s target already ships. Building the software
+configuration first also isolates a Mesa-port failure from a miniport failure,
+which is worth the extra configuration.
+
+---
+
+## 8. Registration and packaging — owned here
+
+A UMD is not a device and has no INF of its own; it is registered by the
+*adapter's* INF. `umd/inf/aurora-umd-registration.inc` holds that fragment, and
+`umd/tools/validate-umd-registration.py` checks any INF against it.
+
+**The trap this exists for.** `UserModeDriverName` is `REG_MULTI_SZ` and the
+*position* of each string is the `KMTUMDVERSION` index. `REG_MULTI_SZ` is
+terminated by an *empty* string — so an empty entry does not skip an index, it
+**terminates the whole value**. This form:
+
+```ini
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, "", "X.dll", "X.dll"
+```
+
+registers **nothing at all**, and the only symptom is an adapter that never
+binds a UMD: no error, and the value looks correct in regedit. Every slot up to
+the highest registered index must hold a non-empty name.
+
+`umd/core/aurora_umd_registration.c` builds and validates the payload, and is
+host-tested precisely because the failure is unobservable short of a machine
+that will not bind. The tests also pin `AURORA_UMD_REGISTERED_INDEX_MASK ==
+0x6` against the miniport's `AGXW_UMD_REGISTERED_INDEX_MASK`, so the two
+drivers cannot drift apart silently.
+
+`run-host-tests.sh` additionally runs the validator over the shipping miniport
+INF as an **advisory** check — it is not this tree's file, so a failure there is
+reported rather than fatal.
