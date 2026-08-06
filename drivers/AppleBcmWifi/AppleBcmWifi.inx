@@ -5,6 +5,61 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.42.0.0 (2026-08-06): COLLAPSE THE GAP TO ZERO, AND STOP ISSUING THE
+; REG_BAR2_CONFIG WRITE-BACK. 0.41 proved the sys_mem edge works under Windows
+; and that the aperture is nevertheless closed again before it is used.
+;
+; MEASURED 2026-08-06, driver 0.41.0.0, class key 0016, start_generation 26
+; (== Parameters\StartGeneration, so this is the live record from the fault):
+;
+;   d0_sys_mem_reset_asserted 1   d0_sys_mem_edge_performed 1
+;   d0_attach_complete 1          sys_mem_banks_read 23 of 23
+;   sys_mem_bank_total 0x2e0000   tcm_window_base 0x200000
+;   tcm_window_length 0x2e0000    tcm_decode_proven 1
+;   tcm_gate 6 DECODE_PROVEN      tcm_first_write_address 0x5c0200000
+;   stage 9 INTERRUPT_CREATED
+;
+; The edge completed and was verified. The driver then enumerated the sys_mem
+; core over the backplane, read all 23 bank descriptors, and DERIVED the TCM
+; window from them rather than assuming it. Every one of those is a working
+; backplane transaction. The first BAR2 access still took an external abort at
+; AppleBcmWifi.sys+0x11e14 (HwRead32), FAR 0x5c0200000.
+;
+;  * THE HYPERVISOR IS NOT REFUSING THE ACCESS. ESR 0x92000010 has DFSC
+;    0b010000 -- synchronous external abort, NOT a translation fault (which
+;    would be 0b0001LL). m1n1's hv_handle_dabort() checks stage-1 translation
+;    BEFORE it consults its own mapping (hv_vm.c:1142 vs :1153), and the log
+;    carries the stage-1 message and no "Unmapped IPA" line at all -- verified
+;    by grep, count zero. FAR_EL2 holds a PHYSICAL address because m1n1
+;    emulates this MMIO at EL2, which is why feeding it to an AT S1E1R walk
+;    fails. The device was consulted and did not answer.
+;  * THE CLOCK/POWER STATE DOES NOT CHANGE. clk_ctl 0xb0040, pwr_ctl 0x230300
+;    and cfg CLK_CTL_ST 0x8800 are IDENTICAL at all four sample points,
+;    including immediately before the fatal access, and all three read OK
+;    through both routes (receipts 0x207 windowed, 0x107 fixed -- the differing
+;    bit is the ROUTE, not a failed read). Whatever closes the aperture leaves
+;    no trace in the PCIe2 clock/power bank.
+;  * HT IS GRANTED UNDER WINDOWS. clk_ctl bit 17 HAVEHT is SET here (0xb0040)
+;    where m1n1 read it CLEAR (0x50040) even with FORCEHT written. The Windows
+;    environment is the more alive one; "why is HT never granted" was an
+;    m1n1-only artifact and is retired.
+;  * SO: the aperture is opened by the edge and closed before use, and the
+;    suspects are gap-resident. Rather than bisect them one boot at a time,
+;    the edge is REPEATED at the last instruction where it is still safe --
+;    nothing is resident in TCM yet -- with no config-space or PCIe2 traffic
+;    between it and the copy. Its receipts are recorded separately from
+;    D0Entry's (tcm_reedge_*), because one shared set would let the second
+;    edge silently overwrite the first, which is exactly the ambiguity that
+;    made 0.39's no-op re-arm readable as a real transition.
+;  * AND the REG_BAR2_CONFIG (0x4E0) write-back is no longer issued. It was
+;    already falsified three ways as unnecessary; what was never tested is
+;    whether it is HARMFUL, because nothing had run it in the post-edge state.
+;    It is the only write to a BAR2-decode register anywhere in the gap. The
+;    read is kept as telemetry; the write does not get to stay on the strength
+;    of an upstream comment.
+;  * IF IT STILL ABORTS, the killer is not gap-resident, and the remaining
+;    suspects are the D3->D0 transition and m1n1's EL2 emulation of BAR2 --
+;    a far smaller search than the one this replaces.
 ; 0.41.0.0 (2026-08-06): ASSERT THE SYS_MEM RESET UNCONDITIONALLY. The BAR2
 ; aperture was opened in m1n1, on this part, and this version is a
 ; transcription of the sequence that opened it rather than another inference.
@@ -528,7 +583,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.41.0.0
+DriverVer = 08/06/2026,0.42.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

@@ -41,6 +41,11 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v28 = 1264 bytes (the pre-copy re-edge receipts, appended 2026-08-06
+ *                    after 0.41 proved the D0Entry edge completes, the
+ *                    backplane reads all 23 banks, decode is proven -- and
+ *                    the first BAR2 access still aborts, so the aperture is
+ *                    opened and closed again before it is used)
  *  v27 = 1248 bytes (the unconditional sys_mem reset->up edge receipts,
  *                    appended 2026-08-06 after m1n1 measured the aperture
  *                    opening on that edge and proved 0.39's conditional
@@ -158,7 +163,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 27u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 28u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -1947,6 +1952,21 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t d0_sys_mem_edge_performed;
     uint32_t reserved23;
     uint32_t reserved24;
+
+    /* ---- Appended in version 28 (2026-08-06). ----
+     * The SECOND sys_mem edge, run at the last instruction before the
+     * firmware copy so that nothing at all sits between the transition and
+     * the first BAR2 access.
+     *
+     * Kept separate from the d0_sys_mem_* block on purpose: both edges are
+     * interesting, and a single set of fields would have let the second
+     * silently overwrite the first -- which is exactly the ambiguity that
+     * made 0.39's "successful" no-op re-arm readable as a real edge.
+     */
+    uint32_t tcm_reedge_entered;
+    int32_t tcm_reedge_status;
+    uint32_t tcm_reedge_reset_asserted;
+    uint32_t tcm_reedge_performed;
 };
 
 /*
@@ -1962,8 +1982,12 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1248u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1264u,
                "ABWT ABI size changed without a version bump");
+/* Version 28 must APPEND at 1248, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        tcm_reedge_entered) == 1248u,
+               "version 28 must APPEND at 1248, never insert");
 /* Version 27 must APPEND at 1232, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         d0_sys_mem_reset_asserted) == 1232u,

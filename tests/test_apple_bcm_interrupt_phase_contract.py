@@ -37,6 +37,18 @@ WIFI_BUILD = ROOT / "tools" / "internal" / "driver" / "build-apple-bcm-wifi-maco
 BT_BUILD = ROOT / "tools" / "internal" / "driver" / "build-apple-bcm-bluetooth-macos.sh"
 
 
+def strip_c_comments(source: str) -> str:
+    """Drop /* */ and // comments.
+
+    Structural tests match on tokens, and this file has now been broken three
+    times by a COMMENT that mentions the very construct the test forbids --
+    including comments written specifically to explain why the construct was
+    removed. Prose about code must not be able to fail a test about code.
+    """
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+    return re.sub(r"//[^\n]*", "", source)
+
+
 def function_body(source: str, name: str) -> str:
     """Return the brace-balanced body of the definition of `name`.
 
@@ -323,41 +335,72 @@ class WifiPhaseSplitTests(unittest.TestCase):
         # could never work without hand-editing the registry.
         self.assertIn("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 1u", probe)
 
-    def test_native_tcm_sizing_matches_brcmfmac_attach_order(self):
-        """Cold BAR2 is not usable until REG_BAR2_CONFIG is written back.
+    def test_the_bar2_config_writeback_is_never_issued(self):
+        """The REG_BAR2_CONFIG (0x4E0) write-back is READ-ONLY now.
 
-        Pin brcmf_pcie_attach()'s core selection and exact three-operation
-        transaction, plus its placement after fixed-aperture verification but
-        before download-state setup can touch TCM. The fixed +0x2000 alias
-        returns the register value but does not trigger this side effect.
+        It was falsified as unnecessary three independent ways, and MEASURED
+        2026-08-06 (0.41, generation 26) it is the only write to a
+        BAR2-decode register anywhere between the sys_mem edge and the first
+        TCM access -- the gap in which the aperture is opened and closed
+        again. The read stays because its value is real telemetry; the write
+        does not get to stay on the strength of an upstream comment.
         """
         source = (ROOT / "drivers" / "AppleBcmWifi" /
                   "AppleBcmWifiHardware.c").read_text()
-        sizing = function_body(source, "AppleBcmWifiHwSizeNativeTcmAperture")
-        enter = function_body(source, "AppleBcmWifiHwEnterDownloadState")
+        sizing = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwSizeNativeTcmAperture"))
 
-        select = sizing.index("AppleBcmWifiSelectBackplaneWindow")
-        address = sizing.index(
-            "pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGADDR")
-        read = sizing.index(
-            "pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA", address)
-        writeback = sizing.index(
-            "pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA", read + 1)
-        self.assertLess(select, read)
-        self.assertLess(select, address)
-        self.assertLess(address, read)
-        self.assertLess(read, writeback)
+        # Exactly one CONFIGDATA touch: the read. A second would be the
+        # write-back coming back.
+        self.assertEqual(
+            sizing.count("pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA"), 1,
+            "CONFIGDATA must be touched exactly once, and it must be a read")
+        read_at = sizing.index("pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA")
+        # The call spans two lines, so look back far enough to catch the
+        # opening token rather than just the current line.
+        self.assertIn("HwRead32", sizing[max(0, read_at - 120):read_at],
+                      "the surviving CONFIGDATA access must be the read")
+        # Exactly one store survives in the whole function: CONFIGADDR.
+        self.assertEqual(sizing.count("HwWrite32"), 1)
+        self.assertIn("APPLE_BCM_WIFI_PCIE2_CONFIGADDR",
+                      sizing[sizing.index("HwWrite32"):])
         self.assertIn("APPLE_BCM_WIFI_PCIE2_CFGREG_BAR2_CONFIG", sizing)
-        self.assertNotIn("Pcie2Write32Fixed", sizing)
-        self.assertNotIn("Pcie2Read32Fixed", sizing)
-        self.assertLess(
-            enter.index("AppleBcmWifiHwVerifyFixedPcie2Aperture"),
-            enter.index("AppleBcmWifiHwSizeNativeTcmAperture"),
-        )
-        self.assertLess(
-            enter.index("AppleBcmWifiHwSizeNativeTcmAperture"),
-            enter.index("hw->Reg.MailboxMask"),
-        )
+        self.assertIn("tcm_native_size_applied = 0u", sizing,
+                      "the record must not claim a write-back that no "
+                      "longer happens")
+
+    def test_the_edge_is_repeated_with_zero_gap_before_the_copy(self):
+        """MEASURED 2026-08-06 (0.41, generation 26): the D0Entry edge
+        completed and verified, all 23 sys_mem banks read back, the window
+        was derived and decode proven -- and the first BAR2 access still
+        aborted. So the aperture is opened and closed again before use. The
+        edge is therefore repeated at the last instruction where it is still
+        safe, with nothing between it and the copy."""
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        download = function_body(source, "AppleBcmWifiHwDownloadFirmware")
+
+        reedge = download.index("AppleBcmWifiHwRearmSysMemDecoderForD0")
+        refresh = download.index("AppleBcmWifiHwRefreshRamInfoAfterReset",
+                                 reedge)
+        flush = download.index("AppleBcmWifiHwPublishTelemetryNow", refresh)
+        copy = download.index("TcmCopyIn(Context, hw->RamBase", flush)
+        self.assertLess(reedge, refresh)
+        self.assertLess(refresh, flush)
+        self.assertLess(flush, copy)
+
+        # Between the re-edge and the copy there must be no config-space or
+        # PCIe2 register traffic at all -- that is what "zero gap" means.
+        gap = download[refresh:copy]
+        for banned in ("AppleBcmWifiConfigWrite32", "Pcie2Write32",
+                       "AppleBcmWifiHwSizeNativeTcmAperture",
+                       "AppleBcmWifiHwEnterDownloadState"):
+            self.assertNotIn(banned, gap)
+
+        # Both edges must survive in the record; the second must not
+        # overwrite the first.
+        self.assertIn("tcm_reedge_performed", download)
+        self.assertIn("savedPerformed", download)
 
 
 class BluetoothPhaseSplitTests(unittest.TestCase):

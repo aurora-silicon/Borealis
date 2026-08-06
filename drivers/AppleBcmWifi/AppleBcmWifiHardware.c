@@ -3968,8 +3968,7 @@ AppleBcmWifiHwSizeNativeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * transaction, in the same order and with the same value semantics:
      *
      *   CONFIGADDR <- REG_BAR2_CONFIG (0x4e0)
-     *   value       <- CONFIGDATA
-     *   CONFIGDATA <- value
+     *   value       <- CONFIGDATA        (read only; see 0.42.0.0 below)
      *
      * A cold 0.33 start proved why the write-back is load-bearing: the BAR2
      * resource was assigned and accepted the complete posted image copy, but
@@ -4007,16 +4006,42 @@ AppleBcmWifiHwSizeNativeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     Context->StartTelemetry.tcm_native_size_windowed_core = 1u;
     Context->StartTelemetry.firmware_bar2_config_before = (uint32_t)value;
 
-    HwWrite32(Context->Bar0, pageOffset + APPLE_BCM_WIFI_PCIE2_CONFIGDATA,
-              value);
-    KeMemoryBarrier();
-
-    Context->StartTelemetry.tcm_native_size_applied = 1u;
+    /*
+     * ==================================================================
+     * THE WRITE-BACK IS GONE (0.42.0.0). READ-ONLY FROM HERE.
+     * ==================================================================
+     *
+     * There used to be a HwWrite32() of `value` straight back into
+     * CONFIGDATA here -- brcmf_pcie_attach()'s REG_BAR2_CONFIG write-back,
+     * carried since 0.34.0.0 and described in the changelog as "mandatory".
+     *
+     * It was already falsified three independent ways as UNNECESSARY (0.34
+     * and 0.35 live telemetry; clean silicon, where the aperture opens on the
+     * sys_mem edge without it; and the audit). What was never tested is
+     * whether it is HARMFUL, because nothing had ever run it in the
+     * post-edge state -- in m1n1 the aperture was opened by the edge and read
+     * immediately, with nothing in between.
+     *
+     * MEASURED 2026-08-06, driver 0.41, generation 26: the edge completed
+     * (d0_sys_mem_edge_performed 1), all 23 sys_mem bank descriptors read
+     * back over the backplane, the TCM window was derived from them
+     * (0x200000 + 0x2e0000) and decode was proven -- and then the first BAR2
+     * access still took an external abort. So the aperture is opened by the
+     * edge and closed again before it is used, and this is the ONLY write to
+     * a BAR2-decode register anywhere in that gap.
+     *
+     * A write that is known-unnecessary and is the sole suspect for the
+     * failure does not get to stay on the strength of an upstream comment.
+     * The read is kept, because the value it captures is genuine telemetry.
+     */
+    Context->StartTelemetry.tcm_native_size_applied = 0u;
     Context->StartTelemetry.firmware_bar2_config_after = (uint32_t)value;
-    Context->StartTelemetry.firmware_sizing_quirk_ran = 1u;
+    Context->StartTelemetry.firmware_sizing_quirk_ran = 0u;
     HW_LOG(DPFLTR_INFO_LEVEL,
-           "applied native BCM4388 TCM sizing write-back through the "
-           "window-selected PCIe2 core: REG_BAR2_CONFIG = 0x%08lx\n",
+           "read REG_BAR2_CONFIG = 0x%08lx through the window-selected PCIe2 "
+           "core; the write-back is NOT issued (0.42.0.0: unnecessary by "
+           "three measurements, and the only BAR2-decode write between the "
+           "sys_mem edge and the first TCM access)\n",
            value);
     return STATUS_SUCCESS;
 }
@@ -5399,6 +5424,74 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * not), stamp download_reached, and FLUSH. A hive write is cheap; a
      * hypervisor fault with no record is not.
      */
+    /*
+     * ==================================================================
+     * ZERO GAP. THE EDGE RUNS AGAIN, HERE, AND NOTHING FOLLOWS IT BUT THE
+     * COPY. (0.42.0.0)
+     * ==================================================================
+     *
+     * MEASURED 2026-08-06, driver 0.41, generation 26: the D0Entry edge
+     * completed and was verified, all 23 sys_mem banks read back over the
+     * backplane, the TCM window was derived from them and decode was proven
+     * -- and the first BAR2 access still aborted. The aperture is opened by
+     * the edge and closed again before it is used.
+     *
+     * Between the two sit: the framework's interrupt connect (pci.sys
+     * programming the endpoint's MSI capability), and this driver's own
+     * download preamble. Every one of those was exonerated in isolation on
+     * clean silicon; none was ever tested in sequence-context. Rather than
+     * bisect that list one boot at a time, the edge is simply repeated at the
+     * last instruction where it is still safe -- nothing is resident in TCM
+     * yet, so a sys_mem reset costs nothing here.
+     *
+     * If the aperture is open after this and the copy succeeds, the killer
+     * was in the gap and this closes it. If it still aborts, the killer is
+     * NOT gap-resident and the next suspect is the D3->D0 transition or the
+     * HV's emulation of BAR2 -- which is a much smaller search than the one
+     * this replaces.
+     *
+     * The re-edge's receipts are kept separate from D0Entry's so the record
+     * shows BOTH transitions rather than the second overwriting the first.
+     */
+    {
+        uint32_t savedAsserted =
+            Context->StartTelemetry.d0_sys_mem_reset_asserted;
+        uint32_t savedPerformed =
+            Context->StartTelemetry.d0_sys_mem_edge_performed;
+        NTSTATUS edgeStatus;
+
+        Context->StartTelemetry.tcm_reedge_entered = 1u;
+        edgeStatus = AppleBcmWifiHwRearmSysMemDecoderForD0(Context);
+        if (NT_SUCCESS(edgeStatus))
+            edgeStatus = AppleBcmWifiHwRefreshRamInfoAfterReset(Context);
+
+        Context->StartTelemetry.tcm_reedge_reset_asserted =
+            Context->StartTelemetry.d0_sys_mem_reset_asserted;
+        Context->StartTelemetry.tcm_reedge_performed =
+            Context->StartTelemetry.d0_sys_mem_edge_performed;
+        Context->StartTelemetry.d0_sys_mem_reset_asserted = savedAsserted;
+        Context->StartTelemetry.d0_sys_mem_edge_performed = savedPerformed;
+        Context->StartTelemetry.tcm_reedge_status = (int32_t)edgeStatus;
+
+        if (!NT_SUCCESS(edgeStatus)) {
+            HW_LOG(DPFLTR_ERROR_LEVEL,
+                   "the pre-copy sys_mem edge failed (0x%08lx); refusing to "
+                   "touch BAR2\n",
+                   edgeStatus);
+            AppleBcmWifiHwSamplePowerDomain(
+                Context, APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD);
+            Context->StartTelemetry.download_reached =
+                APPLE_BCM_WIFI_DOWNLOAD_REFUSED_UNARMED;
+            AppleBcmWifiHwPublishTelemetryNow(Context);
+            return edgeStatus;
+        }
+        /* AppleBcmWifiHwRearmSysMemDecoderForD0() clears both gate flags on
+         * entry; RefreshRamInfoAfterReset() restores TcmWindowProven, and the
+         * decode flag is re-armed here on the same measured precondition the
+         * route was granted on in the first place. */
+        hw->TcmDecodeProven = TRUE;
+    }
+
     AppleBcmWifiHwSamplePowerDomain(Context,
                                     APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD);
     Context->StartTelemetry.download_reached = APPLE_BCM_WIFI_DOWNLOAD_ARMED;
