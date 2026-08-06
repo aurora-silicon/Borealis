@@ -1793,6 +1793,16 @@ AppleBcmWifiEvtPrepareHardwarePhysical(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     RtlZeroMemory(&Context->InterruptFacts, sizeof(Context->InterruptFacts));
     Context->InterruptPhaseEligible = FALSE;
     Context->InterruptPhaseComplete = FALSE;
+
+    /*
+     * COLD OR WARM (0.46.0.0). Stamped first, because it is the one fact that
+     * decides how to read everything below it: 0.44 wrote the whole image on
+     * a live install and faulted at BAR2 + 0x200000 on the next cold boot,
+     * same binary, same machine, within the hour. Until now that distinction
+     * lived only in whoever ran the test remembering which it was.
+     */
+    Context->StartTelemetry.start_uptime_100ns =
+        (uint64_t)KeQueryInterruptTime();
     AppleBcmInterruptDiagReadPolicy(Context->Device, "AppleBcmWifi",
                                     &Context->InterruptFacts);
     AppleBcmInterruptDiagDescribeResources(ResourcesRaw, ResourcesTranslated,

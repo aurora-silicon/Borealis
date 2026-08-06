@@ -41,6 +41,10 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v31 = 1344 bytes (the cold-vs-warm receipt, appended 2026-08-06 after a
+ *                    version that completed the download on a live install
+ *                    and faulted on the next cold boot -- an asymmetry the
+ *                    record could only be told about, never show)
  *  v30 = 1328 bytes (the real CA7 wrapper state either side of the release,
  *                    appended 2026-08-06 after m1n1 proved that wrapper is
  *                    live from cold -- which retires the "not attempted"
@@ -172,7 +176,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 30u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 31u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -2039,6 +2043,29 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t arm_wrapper_address;
     uint32_t reserved28;
     uint32_t reserved29;
+
+    /* ---- Appended in version 31 (2026-08-06). ----
+     *
+     * COLD OR WARM. The single most load-bearing distinction on this part,
+     * and until now the record could not express it.
+     *
+     * MEASURED 2026-08-06: 0.44 survived a live `pnputil /add-driver
+     * /install` and wrote the whole 2.27 MB image, then faulted at
+     * BAR2 + 0x200000 on the next COLD boot. Same binary, same machine,
+     * within the hour. "Direct BAR2 works" is therefore true warm and false
+     * cold -- and every record before this one had to have that fact
+     * supplied by whoever ran it, from memory, after the fact.
+     *
+     * KeQueryInterruptTime() is 100 ns units since boot and needs no
+     * hardware. A start a few seconds after boot is the cold path; one
+     * minutes or hours in is an install or a devnode restart on a system
+     * that has been running. That is not a perfect classifier and it is not
+     * meant to be -- it is a receipt, so the next reader can tell the two
+     * apart without being told.
+     */
+    uint64_t start_uptime_100ns;
+    uint32_t reserved30;
+    uint32_t reserved31;
 };
 
 #define APPLE_BCM_WIFI_ARM_STATE_BEFORE_READ 0x0001u
@@ -2068,8 +2095,12 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1328u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1344u,
                "ABWT ABI size changed without a version bump");
+/* Version 31 must APPEND at 1328, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        start_uptime_100ns) == 1328u,
+               "version 31 must APPEND at 1328, never insert");
 /* Version 30 must APPEND at 1296, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         arm_ioctl_before) == 1296u,

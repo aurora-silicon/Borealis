@@ -5,6 +5,43 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.46.0.0 (2026-08-06): DISARM THE BISECTION PROBE, AND RECORD WHETHER THE
+; START WAS COLD OR WARM. 0.45 did not regress: it died in its own
+; instrumentation, on a path 0.44 shares.
+;
+; MEASURED 2026-08-06, two 0.45 runs, generations 49 (cold boot) and 51 (warm
+; devnode restart): both stop at stage 9 INTERRUPT_CREATED with tcm_gate 0
+; NOT_REACHED, ESR 0x92000010 at BAR2 + 0x200000, and all eight v30 CA7 fields
+; zero. Stage 9 is the terminus of PrepareHardware and the TCM gate lives in
+; the download, so the fault is BETWEEN them -- and exactly one thing in that
+; interval touches BAR2: AppleBcmWifiHwProbeTcmRamBase()'s AFTER_D0_EDGE slot,
+; which runs inside EvtDeviceD0Entry.
+;
+; That probe was added in 0.43 to locate the closure and it rode on
+; TcmDirectArmed, which defaults to 1 -- so it fired on every armed start,
+; reading BAR2 at RamBase before anything had established the aperture. It has
+; its own value now (TcmProbeArmed) and defaults OFF. Instrumentation that can
+; kill the machine is default-on for exactly as long as it is the primary
+; question; after that it is a hazard sitting in the start path.
+;
+; The record already on disk settles this without a boot:
+; tcm_probe_attempted at offset 1264 (0x4f0) and tcm_probe_succeeded at 1268
+; (0x4f4). attempted=1 with succeeded=0 means the guest died inside the
+; AFTER_D0_EDGE probe -- which is the bisection working exactly as designed,
+; and locates the closure to before-or-at the D0 edge on a cold start.
+;
+; THE COLD/WARM RECEIPT. 0.44 survived a live `pnputil /add-driver /install`,
+; wrote the whole 2.27 MB image and read it back verified -- then faulted at
+; BAR2 + 0x200000 on the next COLD boot. Same binary, same machine, inside an
+; hour. "Direct BAR2 works" is true warm and false cold, and every record
+; before this one had that fact supplied from memory by whoever ran the test.
+; start_uptime_100ns (KeQueryInterruptTime at PrepareHardware, v31, offset
+; 1328) makes the record say it: a start seconds after boot is the cold path,
+; one minutes or hours in is an install or a devnode restart. Not a perfect
+; classifier and not meant to be -- a receipt, so the next reader is not told,
+; but shown.
+;
+; Telemetry v31 (1344 bytes).
 ; 0.45.0.0 (2026-08-06): READ THE CA7 WRAPPER. The "not attempted" sentinel
 ; that has stood in for the ARM core's state since 0.20.0.0 is retired, and
 ; the real state is captured either side of the release.
@@ -732,7 +769,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.45.0.0
+DriverVer = 08/06/2026,0.46.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

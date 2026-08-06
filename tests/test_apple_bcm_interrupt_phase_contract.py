@@ -390,8 +390,16 @@ class WifiPhaseSplitTests(unittest.TestCase):
         # It must bound its own access: the planner gate is not armed this
         # early, so the bounds check cannot be delegated.
         self.assertIn("Context->Bar2Length", probe)
-        # And it must be skippable, so a stability boot stays stable.
-        self.assertIn("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED", probe)
+        # It must be OPT-IN, on its own knob, defaulting off. MEASURED
+        # 2026-08-06: riding on TcmDirectArmed (default 1) fired the
+        # AFTER_D0_EDGE slot inside EvtDeviceD0Entry on every armed start, and
+        # on a cold boot that read ends the boot at stage 9 before the TCM
+        # gate is even reached. A probe that can kill the machine is default-on
+        # only while it is the primary question.
+        # Whitespace-collapsed: the call wraps across lines.
+        flat = " ".join(probe.split())
+        self.assertIn("APPLE_BCM_WIFI_REG_TCM_PROBE_ARMED, 0u", flat)
+        self.assertNotIn("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED", flat)
 
     def test_the_probe_brackets_both_candidate_intervals(self):
         """Three points, or the bisection does not bisect: immediately after

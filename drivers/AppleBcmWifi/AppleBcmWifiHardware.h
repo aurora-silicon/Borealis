@@ -684,6 +684,26 @@
 #define APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED L"TcmDirectArmed"
 
 /*
+ * ==========================================================================
+ * THE BISECTION PROBE'S OWN KNOB. DEFAULT 0. (0.46.0.0)
+ * ==========================================================================
+ *
+ * The three-point probe added in 0.43 rode on TcmDirectArmed, which defaults
+ * to 1 -- so it fired on every armed start, including the AFTER_D0_EDGE slot
+ * that runs inside EvtDeviceD0Entry, long before the TCM gate. That is a
+ * BAR2 read at RamBase issued before anything has established the aperture,
+ * and on a cold start it is an external abort that ends the boot at stage 9
+ * with tcm_gate still NOT_REACHED.
+ *
+ * It was built to locate the closure and it did. Instrumentation that can
+ * kill the machine gets to be default-on for exactly as long as it is the
+ * primary question; after that it is a hazard sitting in the start path. So
+ * it now has its own value and defaults OFF, and re-arming it is one
+ * reg add away when a specific interval needs bisecting again.
+ */
+#define APPLE_BCM_WIFI_REG_TCM_PROBE_ARMED L"TcmProbeArmed"
+
+/*
  * The word written and expected back by the round-trip probe, and its
  * complement for the second pass.
  *

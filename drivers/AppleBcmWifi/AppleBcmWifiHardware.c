@@ -3281,7 +3281,10 @@ done:
  * does its own bounds check against the granted length so it can never leave
  * the mapping.
  *
- * Skipped when TcmDirectArmed is 0, so a stability boot stays stable.
+ * OPT-IN as of 0.46.0.0 (TcmProbeArmed, default 0): the AFTER_D0_EDGE slot
+ * runs inside EvtDeviceD0Entry, before the TCM gate, so on a cold start it
+ * ends the boot at stage 9 before anything else can be measured. It located
+ * the closure, which is what it was for; it does not get to stay armed.
  */
 static VOID
 AppleBcmWifiHwProbeTcmRamBase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
@@ -3290,8 +3293,8 @@ AppleBcmWifiHwProbeTcmRamBase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     ULONG value;
 
-    if (AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED,
-                                         1u) == 0u)
+    if (AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_TCM_PROBE_ARMED,
+                                         0u) == 0u)
         return;
     if (Context->Bar2 == NULL || Context->Bar2Length < sizeof(ULONG) ||
         hw->RamBase > Context->Bar2Length - sizeof(ULONG))
