@@ -72,6 +72,7 @@ static void test_pinned_constants(void)
     check(AGXW_MAX_DEVICES == 63, "63 user UAT contexts");
     check(AGXW_MAX_CONTEXTS == 256, "256 queues");
     check(AGXW_NODE_COUNT == 1, "one engine node");
+    check(AGXW_CONTRACT_VERSION == 2, "contract version 2 -- see the header for why");
 
     /* The user VA window must be expressible in the 39-bit space, and the
      * end must be a UAT page boundary. */
@@ -180,10 +181,12 @@ static void test_alloc_private(void)
     check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
           "VM_PRIVATE and SHAREABLE together rejected");
 
+    /* Contract version 2 retired alloc-flag bit 3. A stale version 1 consumer
+     * that still sets it must fail here, not acquire a new meaning silently. */
     a = make_alloc();
-    a.flags = AGXW_ALLOC_TIMESTAMP | AGXW_ALLOC_NO_CPU_MAP;
+    a.flags = AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP;
     check(agxw_alloc_private_validate(&a, sizeof(a)) == -1,
-          "an unreadable timestamp object is rejected");
+          "the retired v1 timestamp alloc flag is rejected");
 
     a = make_alloc();
     a.align_log2 = AGXW_PAGE_BITS - 1;
@@ -213,6 +216,78 @@ static void test_alloc_private(void)
     a.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_NO_CPU_MAP;
     check(agxw_alloc_private_validate(&a, sizeof(a)) == 0,
           "shareable GPU-only accepted");
+}
+
+static void test_va_protection(void)
+{
+    const uint64_t base = 0x100000;
+    const uint64_t size = AGXW_PAGE_SIZE;
+
+    check(agxw_va_protection_validate(0, base, size, 1) == 0,
+          "a plain read-write mapping is accepted");
+    check(agxw_va_protection_validate(AGXW_VAPROT_TIMESTAMP, base, size, 1) == 0,
+          "a timestamp mapping is accepted");
+    check(agxw_va_protection_validate(AGXW_VAPROT_SINGLE_PAGE, base, size, 1) == 0,
+          "a single-page mapping is accepted");
+    check(agxw_va_protection_validate(AGXW_VAPROT_USC, base, size, 1) == 0,
+          "a USC mapping is accepted");
+
+    check(agxw_va_protection_validate(UINT64_C(1) << 40, base, size, 1) == -1,
+          "an unknown DriverProtection bit is rejected");
+
+    /* Rule G1 still applies to the range carrying the protection. */
+    check(agxw_va_protection_validate(0, base + 0x1000, size, 1) == -1,
+          "a 4 KiB-offset mapping is rejected");
+    check(agxw_va_protection_validate(0, base, 0, 1) == -1,
+          "a zero-size mapping is rejected");
+
+    /* Asahi's unbind path requires flags == 0 (file.rs:869-876); accepting
+     * them would let a caller think an unmap was selective when it is not. */
+    check(agxw_va_protection_validate(0, base, size, 0) == 0,
+          "an unmap with no driver protection is accepted");
+    check(agxw_va_protection_validate(AGXW_VAPROT_TIMESTAMP, base, size, 0) == -1,
+          "an unmap carrying driver protection is rejected");
+
+    /* SINGLE_PAGE aliases every page onto one physical page, which would make
+     * every timestamp slot the same slot. */
+    check(agxw_va_protection_validate(
+              AGXW_VAPROT_TIMESTAMP | AGXW_VAPROT_SINGLE_PAGE, base, size, 1) == -1,
+          "timestamp + single-page is rejected");
+    check(agxw_va_protection_validate(
+              AGXW_VAPROT_TIMESTAMP | AGXW_VAPROT_WRITE_ONLY, base, size, 1) == -1,
+          "a timestamp range the CPU cannot read back is rejected");
+    check(agxw_va_protection_validate(
+              AGXW_VAPROT_TIMESTAMP | AGXW_VAPROT_USC, base, size, 1) == -1,
+          "timestamp + USC is rejected");
+
+    /* The retired v1 alloc-flag bit and the new VA bit are numerically the same
+     * value in different namespaces. Asserted on purpose, so nobody
+     * "helpfully" renumbers one to match the other. */
+    check((uint64_t)AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP ==
+              (uint64_t)AGXW_VAPROT_TIMESTAMP,
+          "the timestamp concept kept its bit number when it changed namespace");
+    check((AGXW_ALLOC_FLAGS_ALL & AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP) == 0,
+          "the retired bit is not an accepted alloc flag");
+}
+
+static void test_handle_density(void)
+{
+    /* D3DKMT handles are large and sparse. The validator must NOT range-check
+     * them: task #11 hit an OOM walk from exactly that assumption
+     * (agx_device.c:835, agx_bo.c:245 iterating 0..max_handle). */
+    check(agxw_handle_is_plausible(0) == 0, "handle 0 is the null sentinel");
+    check(agxw_handle_is_plausible(1) == 1, "a small handle is plausible");
+    check(agxw_handle_is_plausible(0x40000000u) == 1,
+          "a ~2^30 handle is plausible -- this is the observed magnitude");
+    check(agxw_handle_is_plausible(UINT32_MAX) == 1,
+          "the largest handle is plausible");
+
+    /* The object-count ceilings bound how many objects exist at once. They are
+     * NOT a bound on handle values, and must never be used as one. */
+    check(agxw_handle_is_plausible(AGXW_MAX_ALLOCATIONS + 1) == 1,
+          "a handle above the allocation ceiling is still plausible");
+    check(agxw_handle_is_plausible(AGXW_MAX_CONTEXTS + 1) == 1,
+          "a handle above the context ceiling is still plausible");
 }
 
 static void test_resource_private(void)
@@ -492,6 +567,8 @@ int main(void)
     test_va_bindable();
     test_va_user_window();
     test_alloc_private();
+    test_va_protection();
+    test_handle_density();
     test_resource_private();
     test_umd_registration();
     test_context_private();

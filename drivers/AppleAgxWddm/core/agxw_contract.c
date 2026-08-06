@@ -76,18 +76,15 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
     if (alloc->size > UINT64_MAX - AGXW_PAGE_MASK) {
         return -1;
     }
+    /* This also rejects the retired bit 3 (contract version 1's
+     * AGXW_ALLOC_TIMESTAMP), which is exactly what we want: a stale consumer
+     * fails loudly here rather than getting some new meaning silently. */
     if ((alloc->flags & ~(uint32_t)AGXW_ALLOC_FLAGS_ALL) != 0) {
         return -1;
     }
     /* A VM-private BO is by construction not shareable across processes. */
     if ((alloc->flags & AGXW_ALLOC_VM_PRIVATE) != 0 &&
         (alloc->flags & AGXW_ALLOC_SHAREABLE) != 0) {
-        return -1;
-    }
-    /* A timestamp object is read back by the CPU; refusing the CPU map would
-     * make it useless. */
-    if ((alloc->flags & AGXW_ALLOC_TIMESTAMP) != 0 &&
-        (alloc->flags & AGXW_ALLOC_NO_CPU_MAP) != 0) {
         return -1;
     }
     if (alloc->align_log2 != 0 && alloc->align_log2 < AGXW_PAGE_BITS) {
@@ -98,6 +95,52 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
         return -1;
     }
     if (alloc->reserved != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int agxw_handle_is_plausible(uint32_t handle)
+{
+    /* Deliberately only a null check. D3DKMT handle VALUES are large and
+     * sparse (see the header): there is no legitimate range to test, and a
+     * range test here would be exactly the mistake this function exists to
+     * warn about. */
+    return handle != 0 ? 1 : 0;
+}
+
+int agxw_va_protection_validate(uint64_t driver_protection, uint64_t base,
+                                uint64_t size, int is_map)
+{
+    if ((driver_protection & ~(uint64_t)AGXW_VAPROT_ALL) != 0) {
+        return -1;
+    }
+    if (!agxw_va_range_is_bindable(base, size)) {
+        return -1;
+    }
+    /* Every one of these bits describes how a range is MAPPED. On an unmap
+     * there is no mapping to describe, and Asahi's own unbind path requires
+     * flags == 0 (file.rs:869-876). Accepting them here would let a caller
+     * believe an unmap was selective when it is not. */
+    if (!is_map && driver_protection != 0) {
+        return -1;
+    }
+    /* SINGLE_PAGE repeats one physical page across the range, so pairing it
+     * with a timestamp binding would alias every timestamp slot onto the same
+     * page and silently produce garbage. */
+    if ((driver_protection & AGXW_VAPROT_SINGLE_PAGE) != 0 &&
+        (driver_protection & AGXW_VAPROT_TIMESTAMP) != 0) {
+        return -1;
+    }
+    /* The firmware writes timestamps; a write-only-to-the-GPU mapping the CPU
+     * can never read back is not a query pool. */
+    if ((driver_protection & AGXW_VAPROT_TIMESTAMP) != 0 &&
+        (driver_protection & AGXW_VAPROT_WRITE_ONLY) != 0) {
+        return -1;
+    }
+    /* USC ranges hold shader code; timestamps are data. */
+    if ((driver_protection & AGXW_VAPROT_TIMESTAMP) != 0 &&
+        (driver_protection & AGXW_VAPROT_USC) != 0) {
         return -1;
     }
     return 0;

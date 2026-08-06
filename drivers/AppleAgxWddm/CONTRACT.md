@@ -1,5 +1,25 @@
 <!-- SPDX-License-Identifier: MIT -->
-# AppleAgxWddm — kernel↔userspace contract, v0.1 (DRAFT, binding for task #11)
+# AppleAgxWddm — kernel↔userspace contract, **v2** (binding for task #11)
+
+> ## Changes in v2 (2026-08-05) — read these first if you built against v1
+>
+> Task #11's D3DKMT port validated v1 in the strongest way available: all 23
+> ioctls map, only the two escapes are used, and `grep GEM_CREATE` over the
+> backend returns nothing. It also found one defect and answered two open
+> questions.
+>
+> | Change | Action for you |
+> | --- | --- |
+> | **§3.5 `GEM_BIND_OBJECT` redesigned.** `AGXW_ALLOC_TIMESTAMP` is deleted and its bit retired; timestamp binding is now `AGXW_VAPROT_TIMESTAMP` in `DriverProtection` on `MapGpuVirtualAddress`. **Still no third escape.** | Delete the interim identity mapping; bind via the VA path. |
+> | **§3.4 `fixed_va` removed.** Confirmed dead on Windows. | Nothing — the shape is gone. |
+> | **§6.4 shared-syncobj reset.** Not a bug today; the rule to adopt *now* is that an exported syncobj may never be reset. | Use absolute timeline values on anything created `Shared = 1`. |
+> | **§4.9 handle density, new.** D3DKMT handles are sparse and ~2³⁰; never an index or a loop bound. | Nothing — your `bo->uapi_handle` split is the documented pattern. |
+> | `AGXW_CONTRACT_VERSION` **1 → 2** | Recompile against `core/agxw_contract.h`. A stale v1 flag now fails validation loudly. |
+>
+> Still outstanding and owed to you: the Stage 2 result on whether
+> `ReserveGpuVirtualAddress` honours `BaseAddress` as mandatory (§11 item 2). I
+> have no hardware this run, so it is **untested**. Your isolating it to
+> `d3dkmt_reserve()` means it stays cheap either way.
 
 **Status:** this is a *design contract*, not a description of working code. Nothing
 in this document has been run. It is written so that the Honeykrisp winsys port
@@ -28,7 +48,7 @@ I am guessing, you know it.
 | # | Question | Answer |
 | --- | --- | --- |
 | 1 | Adapter identity | Normal dxgkrnl-managed WDDM adapter. `D3DKMTEnumAdapters2` / `OpenAdapterFromLuid` work. `RenderSupported=1, DisplaySupported=0`. Identity blob via `KMTQAITYPE_UMDRIVERPRIVATE`. |
-| 2 | Allocation model | `pPrivateDriverData` = `AGXW_ALLOC_PRIVATE` (§3). AGX `WRITEBACK`/`VM_PRIVATE` live here. **`LOW_VA` and `EXEC` do *not*** — they are VA properties, not allocation properties (§3.3). No Standard Allocations, no primaries in v0.1. |
+| 2 | Allocation model | `pPrivateDriverData` = `AGXW_ALLOC_PRIVATE` (§3). AGX `WRITEBACK`/`VM_PRIVATE` live here. **`LOW_VA`, `EXEC` and (as of v2) `TIMESTAMP` do *not*** — all three are mapping properties, not allocation properties (§3.3, §3.5). No Standard Allocations, no primaries in v0.1. |
 | 3 | **GPU VA regime** | **(a) — WDDM 2.0 GpuMmu.** You keep `agx_va_alloc()`. `ReserveGpuVirtualAddress` honours `BaseAddress` and `Minimum/MaximumAddress`; `MapGpuVirtualAddress` is per-range (offset+size); `UpdateGpuVirtualAddress` is the batched VM_BIND analogue. Full detail §4. |
 | 4 | Context/queue | One `D3DKMTCreateDevice` per AGX VM. `CreateContextVirtual` per AGX queue. 1 node (index 0), 3D+compute. `usc_exec_base` in context `pPrivateDriverData`. §5. |
 | 5 | **Sync** | Monitored fences. `WaitForSynchronizationObjectFromCpu` takes the fence+value array you need. **`FenceValueCPUVirtualAddress` is available** — you get lock-free reads. `D3DKMTShareObjects` works. §6. |
@@ -79,7 +99,7 @@ Mapping, ioctl by ioctl:
 | `GEM_MMAP` (21) | `D3DKMTLock2` / `D3DKMTUnlock2` | §3.4. |
 | `GEM_MUNMAP` (22) | `D3DKMTUnlock2` | |
 | `GEM_CLOSE` (20) | `D3DKMTDestroyAllocation2` | |
-| `GEM_BIND_OBJECT` (7) | `D3DKMTCreateAllocation2` + private flag | Timestamp objects. §3.5. |
+| `GEM_BIND_OBJECT` (7) | `D3DKMTMapGpuVirtualAddress` + `AGXW_VAPROT_TIMESTAMP` | Timestamp objects. **Revised in v2**, §3.5. |
 | `QUEUE_CREATE` (8) | `D3DKMTCreateContextVirtual` | §5.2. |
 | `QUEUE_DESTROY` (9) | `D3DKMTDestroyContext` | |
 | `SUBMIT` (10) | `D3DKMTSubmitCommand` | §7. |
@@ -219,7 +239,10 @@ enum agxw_alloc_flags {
                                           * D3DKMT device that created it. */
     AGXW_ALLOC_SHAREABLE   = (1u << 2),  /* NT-handle shareable across processes.
                                           * Mutually exclusive with VM_PRIVATE. */
-    AGXW_ALLOC_TIMESTAMP   = (1u << 3),  /* GEM_BIND_OBJECT / USAGE_TIMESTAMPS. §3.5 */
+    /* BIT 3 IS PERMANENTLY RETIRED. It was AGXW_ALLOC_TIMESTAMP in v1; the
+     * concept moved to AGXW_VAPROT_TIMESTAMP (§3.5). Never reuse the bit: a
+     * stale v1 caller that sets it must fail validation, not silently acquire
+     * a new meaning. */
     AGXW_ALLOC_NO_CPU_MAP  = (1u << 4),  /* refuse D3DKMTLock2; GPU-only. */
 };
 
@@ -275,23 +298,120 @@ you get back is the MDL mapped into your process, same as `GEM_MMAP` does today
 (MEASURED `ioctl_gem.c:522-609`: `MmMapLockedPagesSpecifyCache(..., UserMode,
 CacheType, ..., MdlMappingNoExecute)`).
 
-**Dropped: `fixed_va`.** `GEM_MMAP` today honours a MAP_FIXED-style CPU address
-(`ntasi_kmd_uapi_gem_mmap.fixed_va`, `kmd_uapi.h:889-894`), because
-`agx_bo_map_placed()` wants it. `D3DKMTLock2` has no equivalent and I am not
-adding an escape for it.
-**Action for you:** if `agx_bo_map_placed()` is on a live path in the Windows
-port, tell me and I will design a mechanism. If it is only used for the
-Linux `bo_mmap` slow path, we drop it. I believe the latter but I have not
-proven it — flagging rather than assuming.
+**Dropped: `fixed_va`. Resolved — this is now settled, not an open question.**
+`GEM_MMAP` honours a MAP_FIXED-style CPU address
+(`ntasi_kmd_uapi_gem_mmap.fixed_va`, `kmd_uapi.h:889-894`) because
+`agx_bo_map_placed()` wants it. `D3DKMTLock2` has no equivalent.
 
-### 3.5 `GEM_BIND_OBJECT` / timestamp objects
+Task #11 confirmed `agx_bo_map_placed()` is **dead on Windows** — reachable only
+through `VK_EXT_map_memory_placed`, which patch 0007 already disables. So the
+shape is gone from the contract entirely rather than carried as something
+nothing uses. If that extension is ever re-enabled, this needs a real design and
+a contract-version bump; it is not a thing to quietly reintroduce.
 
-`AGXW_ALLOC_TIMESTAMP` on an ordinary allocation. The KMD performs the
-context-0 bind that `AgxkmdIoctlGemBindObject` does today
-(MEASURED `timestamp_object.c`, 371 lines) at allocation time, and returns the
-`object_handle` in the *output* `pPrivateDriverData` (`D3DDDI_ALLOCATIONINFO2`
-is documented in/out for private data). The `drm_asahi_timestamp.handle` you put
-in a submit's `cmd_render.ts_vtx`/`ts_frag` is that value.
+### 3.5 `GEM_BIND_OBJECT` / timestamp objects — **REVISED in contract v2**
+
+**Version 1 of this section was wrong and could not be implemented.** Task #11
+was right on both counts: `agxw_alloc_private` had no `object_handle` field, and
+`hk_query_pool.c:287` binds timestamps to an **already-created** BO, so a
+create-time association cannot express it.
+
+**The revision, in one line:**
+
+> **Timestamp binding is a GPU VA *mapping* property, carried in
+> `DriverProtection` as `AGXW_VAPROT_TIMESTAMP`. `AGXW_ALLOC_TIMESTAMP` is
+> deleted and its bit permanently retired.**
+
+#### Why this and not a third escape
+
+I looked for the escape and could not justify it, which is the answer you wanted
+and also the correct one. What decided it was reading what
+`GEM_BIND_OBJECT` *does* rather than what its ioctl looks like. MEASURED,
+`file.rs:813-853`:
+
+```rust
+let bo = gem::ObjectRef::new(gem::Object::lookup_handle(file, data.handle)?);
+let mapping = Arc::new(device.gpu.map_timestamp_buffer(bo, offset..end_offset)?, ...);
+```
+
+**It is `map_timestamp_buffer(bo, offset..end)` — a subrange mapping of an
+existing BO into the firmware's address space.** That is a mapping operation
+wearing an object-creation costume. WDDM already has a first-class call for
+"map a subrange of an existing allocation, post-creation, with driver-defined
+semantics": `D3DKMTMapGpuVirtualAddress`, whose `OffsetInPages`/`SizeInPages`
+give the subrange and whose `DriverProtection` is a full `UINT64` of
+driver-defined bits (§4.5, §4.7).
+
+So the escape would have been an escape for a thing WDDM expresses natively —
+precisely the failure mode §1 exists to prevent. **Escape count stays at two.**
+
+The deeper embarrassment, stated plainly because it is the useful part: §3.3
+argues at length that `LOW_VA` and `EXEC` are mapping properties rather than
+allocation properties, and then version 1 made *exactly that mistake* two
+subsections later with timestamps. The distinction was right; I failed to apply
+it to myself.
+
+#### The mechanism
+
+```c
+enum agxw_va_protection {
+    AGXW_VAPROT_SINGLE_PAGE = (1ull << 0),
+    AGXW_VAPROT_WRITE_ONLY  = (1ull << 1),
+    AGXW_VAPROT_USC         = (1ull << 2),
+    AGXW_VAPROT_TIMESTAMP   = (1ull << 3),  /* NEW in v2 */
+};
+```
+
+- **BIND** = `D3DKMTMapGpuVirtualAddress` on the query-pool allocation with
+  `DriverProtection |= AGXW_VAPROT_TIMESTAMP`. The miniport does the ordinary
+  device-VM mapping *and* the firmware-VM timestamp bind that
+  `AgxkmdIoctlGemBindObject` does today (MEASURED `timestamp_object.c`).
+- **UNBIND** = `D3DKMTFreeGpuVirtualAddress`, or
+  `UPDATEGPUVIRTUALADDRESS_UNMAP`, over the same range. Matches Asahi, whose
+  unbind requires `range == 0, offset == 0, flags == 0, handle == 0` and uses
+  only the object handle (`file.rs:856-894`) — i.e. unbind is already
+  identified by the binding, not re-specified.
+- **The `object_handle` disappears.** `drm_asahi_timestamp.handle` in the
+  cmdbuf carries the **`D3DKMT_HANDLE` of the allocation**; the miniport
+  resolves allocation → its timestamp binding. This is the same principle §7.3
+  already applies to `agxw_sync.handle`, which carries a `D3DKMT_HANDLE` rather
+  than a DRM syncobj handle: the AGX-specific fields are our namespace to
+  define. `drm_asahi_timestamp.offset` is unchanged and still does its job.
+
+Nothing is added to any struct. No new call. Post-creation by construction,
+because a mapping is always post-creation.
+
+#### The one rule this imposes
+
+> **At most one timestamp mapping per allocation at a time.**
+
+`drm_asahi_timestamp` is `{handle, offset}`, so with the allocation as the
+handle, two concurrent timestamp mappings of different subranges of one
+allocation would be indistinguishable. A second one is **refused**
+(`STATUS_INVALID_PARAMETER`), not silently aliased onto the first. One BO per
+query pool — which is what `hk_query_pool` does — satisfies this trivially.
+
+If a real case ever needs two, the fallback is a second zero-backed allocation
+referencing the target via `DxgkCbGetHandleData` (MEASURED `dispmprt.h:2073`;
+`DXGKARGCB_GETHANDLEDATA{hObject, Type = DXGK_HANDLE_ALLOCATION}` returns the
+miniport's own private data for that handle, `d3dkmddi.h:1357-1390`). That
+mechanism exists and works; it is just more machinery than the one-per-alloc
+rule needs today, so it is documented rather than built.
+
+#### Rejected combinations, and why
+
+Enforced by `agxw_va_protection_validate()` and host-tested:
+
+| Combination | Refused because |
+| --- | --- |
+| `TIMESTAMP \| SINGLE_PAGE` | `SINGLE_PAGE` repeats one physical page across the range, so every timestamp slot would alias onto the same bytes and silently produce garbage. |
+| `TIMESTAMP \| WRITE_ONLY` | The firmware writes timestamps for the CPU to read. A range the CPU can never read back is not a query pool. |
+| `TIMESTAMP \| USC` | USC ranges hold shader code; timestamps are data. |
+| any `DriverProtection` on an **unmap** | Asahi's unbind requires `flags == 0` (`file.rs:869-876`). Accepting bits here would let a caller believe an unmap was selective when it is not. |
+
+**Your interim identity mapping should be deleted.** It was the right call as a
+placeholder — it kept the escape count at two while flagging the defect — but
+it is not what the contract says now.
 
 ### 3.6 What is **not** in v0.1
 
@@ -542,7 +662,8 @@ the contiguity that the fallback depends on.
 | `BIND_READ \| BIND_WRITE` | `Protection.Write = 1` |
 | `BIND_WRITE` only | `Protection.Write = 1`, `DriverProtection` bit `AGXW_VAPROT_WRITE_ONLY` |
 | (Mesa `AGX_BO_EXEC`) | `Protection.Execute = 1` |
-| `BIND_SINGLE_PAGE` | `DriverProtection` bit `AGXW_VAPROT_SINGLE_PAGE` |
+| `BIND_SINGLE_PAGE` | `DriverProtection` bit `AGXW_VAPROT_SINGLE_PAGE` — **one op.** Task #11 reports this replaced a wrong implementation that expanded the range and then doubled it with a `COPY`; if you find yourself synthesising a bind out of several operations, the `DriverProtection` bit you want probably exists or should. |
+| `GEM_BIND_OBJECT` + `USAGE_TIMESTAMPS` | `DriverProtection` bit `AGXW_VAPROT_TIMESTAMP` (§3.5) |
 | `BIND_UNBIND` | `FreeGpuVirtualAddress`, or `UPDATEGPUVIRTUALADDRESS_UNMAP` |
 
 `DriverProtection` is a full `UINT64` of driver-defined bits carried on both
@@ -555,8 +676,14 @@ enum agxw_va_protection {          /* -> D3DDDI_*::DriverProtection */
     AGXW_VAPROT_WRITE_ONLY  = (1ull << 1),  /* BIND_WRITE without BIND_READ */
     AGXW_VAPROT_USC         = (1ull << 2),  /* range is USC-executable; hint for
                                              * the KMD's usc_exec_base validation */
+    AGXW_VAPROT_TIMESTAMP   = (1ull << 3),  /* v2: also bind this subrange into the
+                                             * firmware VM for timestamp writes.
+                                             * Replaces GEM_BIND_OBJECT. §3.5 */
 };
 ```
+
+`agxw_va_protection_validate()` enforces the legal combinations (§3.5) and is
+host-tested; call it yourself to pre-validate and get the identical answer.
 
 The miniport turns these into UAT `{os, ap, uxn, pxn, attridx, nG}` exactly as
 `AgxkmdUatProtFromBindFlags` does today (MEASURED `uat.c:300-318`).
@@ -570,6 +697,34 @@ synchronous today) — it is a WDDM addition and it is not optional.
 **v0.1 simplification:** the miniport's aperture segment never evicts, so paging
 fences will normally be already-signalled. Do not rely on that; Stage 5 (§10)
 introduces real paging.
+
+---
+
+## 4.9 Handle density — **read before writing any loop over handles**
+
+`D3DKMT_HANDLE` is minted by VidMm, not by either driver. Its values are
+**large and sparse** — observed around 2³⁰, with no relationship to allocation
+order and no upper bound below `UINT32_MAX`.
+
+> **A `D3DKMT_HANDLE` is an opaque token to be looked up. It is never an array
+> index and never a loop bound.**
+
+This is not a caveat, it is a live bug class. Task #11 found two loops that
+iterate `0..max_handle` calling `util_sparse_array_get()`, which **allocates per
+index** (`agx_device.c:835`, `agx_bo.c:245`). Harmless against DRM's dense
+handles; against a single D3DKMT handle each becomes an unbounded OOM walk.
+Their fix is the pattern to copy: **keep AGX's dense space in `bo->handle` and
+the D3DKMT handle in `bo->uapi_handle`.** Two namespaces, never conflated.
+
+Every place a D3DKMT handle appears in this contract it is a lookup token:
+`agxw_sync.handle` (a monitored fence), `agxw_submit_private.result_allocation`,
+and `drm_asahi_timestamp.handle` (the allocation, §3.5).
+
+**The `AGXW_MAX_*` ceilings bound how many objects may exist at once. They are
+emphatically not a bound on handle values**, and using one as a range check will
+reject valid handles. `agxw_handle_is_plausible()` is deliberately a null check
+and nothing more; the host tests assert that a handle above every ceiling is
+still accepted, so a future "tightening" fails the gate.
 
 ---
 
@@ -746,9 +901,35 @@ DRM syncobjs can be **reset** to unsignalled. Monitored fences are
   recreate, or advance a userspace `base` and express all subsequent points as
   `base + n`. The latter is what Mesa's own Windows/D3D12 sync providers do.
 
-**Action for you:** tell me if any Honeykrisp path resets a syncobj that is
-already shared with another process, because that is the one case the userspace
-trick does not cover, and it would need a real design.
+**Status: not a bug today, and a scheduled one.** Task #11 confirmed the fd
+export/import slots are hard `-EINVAL` stubs, so nothing is shareable and no
+shared syncobj can be reset. The userspace epoch is correct for every path that
+exists.
+
+> **But the epoch is exactly what breaks when
+> `VK_KHR_external_semaphore_win32` lands, and that is cheap to design around
+> now and expensive later.** Recording the shape while it is still free:
+>
+> An epoch is a *process-local* offset applied to a monotonic fence. The moment
+> a fence is shared, the importing process has its own epoch and no way to learn
+> the exporter's — so `reset` in process A silently changes what a value means
+> in process B. The failure is not a crash; it is a wait that returns early.
+> That is the worst class of bug to find late.
+>
+> **The fix, when we get there, is to stop resetting shared objects at all**:
+> a shared timeline is monotonic for everyone, and Vulkan's own external
+> semaphore rules already forbid the reset semantics that would need an epoch.
+> So the design rule to adopt *now*, before any code depends on the alternative:
+>
+> **A syncobj that has ever been exported may not be reset. `agxw_sync` objects
+> created with `Shared = 1` must use absolute timeline values, never
+> epoch-relative ones.**
+>
+> Adopting that rule today costs nothing, because nothing is shared yet. Adopting
+> it after the winsys has epoch arithmetic threaded through its shared paths
+> means unpicking it.
+
+I would rather write that paragraph now than debug it in six months.
 
 ### 6.5 `syncobj_transfer`
 

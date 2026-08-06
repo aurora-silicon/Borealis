@@ -63,7 +63,22 @@ extern "C" {
  * Contract version
  * ------------------------------------------------------------------------- */
 
-#define AGXW_CONTRACT_VERSION 1u
+/*
+ * Version 2 (2026-08-05). Changed from 1 after task #11's D3DKMT port proved
+ * version 1's GEM_BIND_OBJECT mapping unimplementable:
+ *
+ *   - AGXW_ALLOC_TIMESTAMP (alloc flag bit 3) is REMOVED and its bit is
+ *     permanently retired. Timestamp binding is a MAPPING property, not an
+ *     allocation property -- exactly the distinction CONTRACT.md SS3.3 draws for
+ *     LOW_VA and EXEC, which version 1 then failed to apply to itself.
+ *   - AGXW_VAPROT_TIMESTAMP (VA protection bit 3) replaces it. See
+ *     CONTRACT.md SS3.5.
+ *
+ * This is a meaning change to an existing field, so it bumps the version rather
+ * than appending. A version 1 consumer setting the old bit 3 now fails
+ * validation loudly instead of silently getting different behaviour.
+ */
+#define AGXW_CONTRACT_VERSION 2u
 
 /* -------------------------------------------------------------------------
  * Adapter identity -- D3DKMTQueryAdapterInfo(KMTQAITYPE_UMDRIVERPRIVATE).
@@ -141,17 +156,22 @@ enum agxw_alloc_flags {
     AGXW_ALLOC_VM_PRIVATE = (1u << 1),
     /* Eligible for D3DKMTShareObjects / NT-handle sharing across processes. */
     AGXW_ALLOC_SHAREABLE = (1u << 2),
-    /* Timestamp object: the KMD performs the context-0 bind that
-     * DRM_IOCTL_ASAHI_GEM_BIND_OBJECT / USAGE_TIMESTAMPS performs today, and
-     * returns the resulting object handle in the output private data. */
-    AGXW_ALLOC_TIMESTAMP = (1u << 3),
+    /* BIT 3 IS PERMANENTLY RETIRED. It was AGXW_ALLOC_TIMESTAMP in contract
+     * version 1 and is now AGXW_VAPROT_TIMESTAMP, a mapping property. Never
+     * reuse this bit: a stale version 1 caller that sets it must fail
+     * validation, not silently acquire some new meaning. */
     /* Refuse D3DKMTLock2 on this allocation; GPU-only. */
     AGXW_ALLOC_NO_CPU_MAP = (1u << 4)
 };
 
+#define AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP (1u << 3)
+
 #define AGXW_ALLOC_FLAGS_ALL                                                  \
     (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE |    \
-     AGXW_ALLOC_TIMESTAMP | AGXW_ALLOC_NO_CPU_MAP)
+     AGXW_ALLOC_NO_CPU_MAP)
+
+_Static_assert((AGXW_ALLOC_FLAGS_ALL & AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP) == 0,
+               "the retired timestamp bit must never be accepted again");
 
 struct agxw_alloc_private {
     uint32_t version;     /* AGXW_ALLOC_PRIVATE_VERSION */
@@ -284,11 +304,34 @@ enum agxw_va_protection {
     /* Range is USC-executable: a hint letting the KMD validate that a queue's
      * usc_exec_base and its 32-bit offset window stay inside a real
      * reservation. */
-    AGXW_VAPROT_USC = (UINT64_C(1) << 2)
+    AGXW_VAPROT_USC = (UINT64_C(1) << 2),
+    /*
+     * == DRM_ASAHI_BIND_OBJECT_USAGE_TIMESTAMPS. Replaces GEM_BIND_OBJECT
+     * entirely (CONTRACT.md SS3.5).
+     *
+     * Setting this on a D3DKMTMapGpuVirtualAddress additionally binds the same
+     * (allocation, offset, size) subrange into the FIRMWARE's address space so
+     * the GPU can write timestamps into it, which is exactly what Asahi's
+     * map_timestamp_buffer(bo, offset..end) does (file.rs:842). Clearing it --
+     * i.e. FreeGpuVirtualAddress or UPDATEGPUVIRTUALADDRESS_UNMAP over the same
+     * range -- is the UNBIND.
+     *
+     * At most ONE timestamp mapping may exist per allocation at a time, so that
+     * drm_asahi_timestamp{handle, offset} resolves unambiguously. A second one
+     * is refused rather than silently aliasing the first.
+     */
+    AGXW_VAPROT_TIMESTAMP = (UINT64_C(1) << 3)
 };
 
 #define AGXW_VAPROT_ALL                                                       \
-    (AGXW_VAPROT_SINGLE_PAGE | AGXW_VAPROT_WRITE_ONLY | AGXW_VAPROT_USC)
+    (AGXW_VAPROT_SINGLE_PAGE | AGXW_VAPROT_WRITE_ONLY | AGXW_VAPROT_USC |     \
+     AGXW_VAPROT_TIMESTAMP)
+
+/* Validate a DriverProtection value against the mapping it accompanies.
+ * `is_map` distinguishes a map/map-protect operation from an unmap. Returns 0
+ * on success, -1 on any violation. */
+int agxw_va_protection_validate(uint64_t driver_protection, uint64_t base,
+                                uint64_t size, int is_map);
 
 /* -------------------------------------------------------------------------
  * Context -- D3DKMT_CREATECONTEXTVIRTUAL::pPrivateDriverData.
@@ -329,6 +372,35 @@ _Static_assert(offsetof(struct agxw_context_private, priority) == 8,
                "context_private.priority must sit where queue_create.priority does");
 _Static_assert(offsetof(struct agxw_context_private, usc_exec_base) == 16,
                "context_private.usc_exec_base must sit where queue_create's does");
+
+/* -------------------------------------------------------------------------
+ * HANDLE DENSITY -- read this before writing any loop over handles.
+ *
+ * D3DKMT_HANDLE is minted by VidMm, NOT by this driver. Its values are LARGE
+ * and SPARSE: observed around 2^30, with no relationship to allocation order
+ * and no upper bound below UINT32_MAX. A D3DKMT_HANDLE is an opaque token to
+ * be looked up, never an array index and never a loop bound.
+ *
+ * This is not a theoretical caveat. Task #11 found two live loops that iterate
+ * 0..max_handle calling util_sparse_array_get(), which ALLOCATES per index
+ * (agx_device.c:835, agx_bo.c:245). Those are harmless against DRM's dense
+ * handles and become an unbounded OOM walk against one D3DKMT handle. Their
+ * fix -- keep AGX's dense space in bo->handle and the D3DKMT handle in
+ * bo->uapi_handle -- is the pattern any consumer should copy.
+ *
+ * Where D3DKMT handles appear in this contract, they are ALWAYS lookup tokens:
+ *   struct agxw_sync::handle             (a monitored fence)
+ *   struct agxw_submit_private::result_allocation
+ *   drm_asahi_timestamp::handle          (the allocation, see SS3.5)
+ *
+ * The AGXW_MAX_* ceilings below bound how many objects may exist AT ONCE. They
+ * are emphatically NOT a bound on handle VALUES.
+ * ------------------------------------------------------------------------- */
+
+/* True iff `handle` is a syntactically plausible D3DKMT_HANDLE. This is a
+ * null/sentinel check only -- there is deliberately no range check, because
+ * there is no legitimate range to check against. */
+int agxw_handle_is_plausible(uint32_t handle);
 
 /* Object-count ceilings inherited from AppleAgxGpu's fixed object tables
  * (MEASURED agxkmd_objtable.h). Exceeding one is a hard failure, not

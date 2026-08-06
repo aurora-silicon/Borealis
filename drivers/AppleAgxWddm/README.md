@@ -8,7 +8,7 @@ A `DxgkInitialize`-based WDDM render miniport for **Apple M2 Pro (G14S B1)**,
 >
 > **This directory has never been loaded by dxgkrnl and cannot be, yet.**
 >
-> - `core/` — **host-tested.** 127 assertions, clean under ASan/UBSan.
+> - `core/` — **host-tested.** 148 assertions, clean under ASan/UBSan.
 > - `km/` — **compiles and links** to an ARM64 PE against the pinned
 >   WDK 26100.6584, with `displib.lib`/`DxgkInitialize` proven linked. Nothing
 >   in it has executed.
@@ -19,7 +19,14 @@ A `DxgkInitialize`-based WDDM render miniport for **Apple M2 Pro (G14S B1)**,
 > Nothing here renders anything.
 
 The kernel↔userspace ABI is **[`CONTRACT.md`](CONTRACT.md)** — read that first
-if you are writing userspace against this.
+if you are writing userspace against this. It is at **v2**; the change log is at
+the top of that file.
+
+**The contract has been validated against a real consumer.** Task #11's
+Honeykrisp D3DKMT port maps all 23 AGX ioctls onto it, uses only the two
+escapes, and `grep GEM_CREATE` over its backend returns nothing — the
+programme's acceptance criterion (§5) holds. That exercise also found one
+design defect (`GEM_BIND_OBJECT`, fixed in v2) and closed two open questions.
 
 ---
 
@@ -230,7 +237,7 @@ Every milestone names what verifies it, and what can be done offline.
 
 `CONTRACT.md` + `core/agxw_contract.[ch]` + the miniport skeleton.
 
-- **Offline?** Entirely. 127 host assertions under ASan/UBSan; the `.sys` links
+- **Offline?** Entirely. 148 host assertions under ASan/UBSan; the `.sys` links
   against the pinned WDK.
 - **Observable value:** task #11 and task #9 are unblocked from guessing. That
   was the point of doing it first.
@@ -307,7 +314,7 @@ a well-formed request is.
 ## 8. Build and test
 
 ```console
-sh drivers/AppleAgxWddm/tests/run-host-tests.sh    # 127 checks, + ASan/UBSan
+sh drivers/AppleAgxWddm/tests/run-host-tests.sh    # 148 checks, + ASan/UBSan
 AURORA_ASAHI_WORKSPACE=... drivers/AppleAgxWddm/build-macos.sh
 ```
 
