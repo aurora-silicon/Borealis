@@ -52,6 +52,17 @@ set "ASAHI_MESA_DEBUG=sync,scratch,resource"
 call :runexe
 set "ASAHI_MESA_DEBUG="
 
+call :section "L0. MAP ALIASING -- handle -> user_va pairing (the live bug)"
+REM Four distinct KMD handles previously mapped to ONE CPU address. NTAGX_MMAP
+REM lines pair each handle with the user_va GEM_MMAP returned; the probe now
+REM refuses to continue if any two buffers share a mapping, so a pass here is
+REM meaningful and a fail names the handles.
+set "NTAGX_BO_LOG=1"
+echo $ NTAGX_BO_LOG=1 vkcompute-arm64.exe -v --mode fill >> "%OUT%"
+"%EXE%" -v --mode fill >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+set "NTAGX_BO_LOG="
+
 call :section "L1. IDENTITY: BO handles + GPU VAs vs CPU VAs (fill, memtype 0)"
 set "NTAGX_BO_LOG=1"
 set "NTAGX_SUBMIT_LOG=1"

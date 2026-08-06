@@ -113,6 +113,8 @@ struct buf {
     VkBuffer buffer;
     VkDeviceMemory memory;
     uint32_t memtype;
+    void *cpu_va;          /* what vkMapMemory handed back, for aliasing checks */
+    const char *name;
 };
 
 /* -1 = pick by properties (default). >=0 = force this memory type index, so
@@ -185,8 +187,10 @@ static int make_buffer(VkDevice dev, VkDeviceSize size, uint32_t usage,
         void *cpu = NULL;
         if (pfn_vkMapMemory(dev, out->memory, 0, VK_WHOLE_SIZE, 0, &cpu) == VK_SUCCESS) {
             printf("  %-10s cpu_va=%p\n", what, cpu);
+            out->cpu_va = cpu;
             pfn_vkUnmapMemory(dev, out->memory);
         }
+        out->name = what;
     }
     printf("  %-10s %6llu B  memtype %u (flags 0x%x)  align %llu\n", what,
            (unsigned long long)mr.size, idx,
@@ -450,6 +454,42 @@ int main(int argc, char **argv)
                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, HOSTVIS, &devOut, "devOut"))
         return 8;
+
+    /*
+     * Before trusting any result: are these four allocations actually four
+     * pieces of memory?
+     *
+     * MEASURED on J414s 2026-08-06: they were not. Four distinct KMD handles
+     * with four distinct, correctly-spaced GPU VAs all mapped to ONE CPU
+     * address, so every CPU write landed in the same page while the GPU wrote
+     * the pages it was really bound to. That presents as "the GPU never ran"
+     * and survived three rounds of debugging because nothing checked it.
+     * Checking is four comparisons.
+     */
+    {
+        struct buf *all[4] = { &hostIn, &hostOut, &devIn, &devOut };
+        int aliased = 0;
+        for (int a = 0; a < 4; a++) {
+            for (int b = a + 1; b < 4; b++) {
+                if (all[a]->cpu_va && all[a]->cpu_va == all[b]->cpu_va) {
+                    printf("FAIL: %s and %s share CPU mapping %p -- distinct "
+                           "buffers, one page\n",
+                           all[a]->name, all[b]->name, all[a]->cpu_va);
+                    aliased = 1;
+                }
+            }
+        }
+        if (aliased) {
+            printf("\n  vkMapMemory is handing out one mapping for several "
+                   "allocations. Nothing downstream of this can be trusted: "
+                   "CPU writes and GPU results cannot reach each other, and a "
+                   "correct GPU looks exactly like a dead one.\n");
+            printf("  This is a kernel-side GEM_MMAP defect -- the winsys "
+                   "passes a distinct BO handle per call. Rerun the ICD with "
+                   "NTAGX_BO_LOG=1 for the handle -> user_va pairing.\n");
+            return 7;
+        }
+    }
 
     /* Fill the input, and poison the readback buffer. The poison matters: if
      * the GPU never runs, the mismatch report shows 0xDEADBEEF rather than a
