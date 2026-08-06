@@ -41,6 +41,11 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v29 = 1296 bytes (the three-point BAR2 liveness bisection, appended
+ *                    2026-08-06 after bare metal exonerated the device on
+ *                    every axis and left "the aperture is closed somewhere
+ *                    between the edge and the copy" as the only live claim,
+ *                    with no way to say WHERE)
  *  v28 = 1264 bytes (the pre-copy re-edge receipts, appended 2026-08-06
  *                    after 0.41 proved the D0Entry edge completes, the
  *                    backplane reads all 23 banks, decode is proven -- and
@@ -163,7 +168,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 28u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 29u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -1967,7 +1972,38 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     int32_t tcm_reedge_status;
     uint32_t tcm_reedge_reset_asserted;
     uint32_t tcm_reedge_performed;
+
+    /* ---- Appended in version 29 (2026-08-06). ----
+     *
+     * THE BISECTION. Read BAR2 + RamBase at three points and record which
+     * reads were ATTEMPTED and which RETURNED.
+     *
+     * Every one of these reads is the instruction that has taken this machine
+     * down eleven times. That is the point. `tcm_probe_attempted` is stamped
+     * and FLUSHED *before* each read is issued, and `tcm_probe_succeeded`
+     * only after it returns -- so a boot that dies inside a probe leaves a
+     * record saying exactly which probe it died in. Attempted-but-not-
+     * succeeded is the measurement.
+     *
+     * The reads are on a path that was going to die at the copy anyway, so
+     * they cost nothing and convert "it still faults" into "it faults between
+     * point N and point N+1". Skipped entirely when TcmDirectArmed is 0, so a
+     * stability boot stays stable.
+     */
+    uint32_t tcm_probe_attempted;
+    uint32_t tcm_probe_succeeded;
+    uint32_t tcm_probe_value_d0;
+    uint32_t tcm_probe_value_download;
+    uint32_t tcm_probe_value_reedge;
+    uint32_t reserved25;
+    uint32_t reserved26;
+    uint32_t reserved27;
 };
+
+/* Which point in bring-up a BAR2 + RamBase liveness read was taken at. */
+#define APPLE_BCM_WIFI_TCM_PROBE_AFTER_D0_EDGE 0x1u
+#define APPLE_BCM_WIFI_TCM_PROBE_DOWNLOAD_ENTRY 0x2u
+#define APPLE_BCM_WIFI_TCM_PROBE_AFTER_REEDGE 0x4u
 
 /*
  * Route receipts for the power-domain samples. Zero is "the sample never
@@ -1982,8 +2018,12 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1264u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1296u,
                "ABWT ABI size changed without a version bump");
+/* Version 29 must APPEND at 1264, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        tcm_probe_attempted) == 1264u,
+               "version 29 must APPEND at 1264, never insert");
 /* Version 28 must APPEND at 1248, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         tcm_reedge_entered) == 1248u,

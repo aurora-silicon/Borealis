@@ -3245,6 +3245,90 @@ done:
     return status;
 }
 
+/*
+ * ==========================================================================
+ * THE BISECTION PROBE (0.43.0.0). THIS READ IS THE ONE THAT KILLS MACHINES.
+ * ==========================================================================
+ *
+ * MEASURED on bare metal 2026-08-06: the device is exonerated on every axis
+ * reachable from the m1n1 proxy. The edge opens BAR2 from BOTH possible
+ * starting states; once open the aperture survives every config-space write,
+ * every BAR0-window value, MSI programming and enable, the REG_BAR2_CONFIG
+ * (0x4E0) write-back, TLCNTRL_5, mailbox mask/ack, and 8/16/32-bit reads and
+ * writes; and its bounds match this driver's derived window to the word
+ * (live to +0x2dfffc, aborts at +0x2e0000). Under Windows the same driver
+ * performs the same verified edge and the first BAR2 access still aborts.
+ *
+ * So the only surviving claim is "the aperture is closed somewhere between
+ * the edge and the copy" -- and nothing in the record could say WHERE.
+ *
+ * This makes it say where. The read below is the exact instruction that has
+ * taken this machine down eleven times, and that is deliberate: it is issued
+ * on a path that was going to die at the copy regardless, so the only thing
+ * it changes is whether the death is located.
+ *
+ * The ordering is the whole design:
+ *   1. stamp tcm_probe_attempted with this slot
+ *   2. FLUSH -- the record must be on disk before the dangerous instruction
+ *   3. issue the read
+ *   4. stamp the value and tcm_probe_succeeded
+ * A record with a slot bit in `attempted` and not in `succeeded` says the
+ * guest died inside that exact probe. That is the measurement.
+ *
+ * Deliberately does NOT go through TcmRead32(): the planner gate is not armed
+ * this early, and routing around it here is honest because this function's
+ * entire purpose is to touch the aperture before anything has proven it. It
+ * does its own bounds check against the granted length so it can never leave
+ * the mapping.
+ *
+ * Skipped when TcmDirectArmed is 0, so a stability boot stays stable.
+ */
+static VOID
+AppleBcmWifiHwProbeTcmRamBase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                              uint32_t Slot)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG value;
+
+    if (AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED,
+                                         1u) == 0u)
+        return;
+    if (Context->Bar2 == NULL || Context->Bar2Length < sizeof(ULONG) ||
+        hw->RamBase > Context->Bar2Length - sizeof(ULONG))
+        return;
+    if ((hw->RamBase & 3u) != 0u)
+        return;
+
+    Context->StartTelemetry.tcm_probe_attempted |= Slot;
+    AppleBcmWifiHwPublishTelemetryNow(Context);
+
+    HW_LOG(DPFLTR_WARNING_LEVEL,
+           "probing BAR2 + 0x%08lx (slot 0x%lx). If the guest stops here, the "
+           "record already on disk says so\n",
+           hw->RamBase, (ULONG)Slot);
+
+    value = HwRead32(Context->Bar2, hw->RamBase);
+
+    switch (Slot) {
+    case APPLE_BCM_WIFI_TCM_PROBE_AFTER_D0_EDGE:
+        Context->StartTelemetry.tcm_probe_value_d0 = (uint32_t)value;
+        break;
+    case APPLE_BCM_WIFI_TCM_PROBE_DOWNLOAD_ENTRY:
+        Context->StartTelemetry.tcm_probe_value_download = (uint32_t)value;
+        break;
+    case APPLE_BCM_WIFI_TCM_PROBE_AFTER_REEDGE:
+        Context->StartTelemetry.tcm_probe_value_reedge = (uint32_t)value;
+        break;
+    default:
+        break;
+    }
+    Context->StartTelemetry.tcm_probe_succeeded |= Slot;
+    HW_LOG(DPFLTR_INFO_LEVEL,
+           "BAR2 + 0x%08lx answered 0x%08lx at slot 0x%lx: the aperture is "
+           "LIVE at this point in bring-up\n",
+           hw->RamBase, value, (ULONG)Slot);
+}
+
 /* Re-read RAM geometry after the bus-core reset, matching chip.c's ordering. */
 static NTSTATUS
 AppleBcmWifiHwRefreshRamInfoAfterReset(
@@ -3307,6 +3391,11 @@ AppleBcmWifiHwSetPassive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     status = AppleBcmWifiHwRearmSysMemDecoderForD0(Context);
     if (!NT_SUCCESS(status))
         return status;
+    /* Immediately after the edge, before ANYTHING else -- including the
+     * backplane reads RefreshRamInfoAfterReset does. See the block comment on
+     * AppleBcmWifiHwProbeTcmRamBase(). */
+    AppleBcmWifiHwProbeTcmRamBase(Context,
+                                  APPLE_BCM_WIFI_TCM_PROBE_AFTER_D0_EDGE);
     status = AppleBcmWifiHwRefreshRamInfoAfterReset(Context);
     if (!NT_SUCCESS(status))
         return status;
@@ -5370,6 +5459,23 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      */
     AppleBcmWifiHwRecordTcmPlan(Context);
 
+    /*
+     * The middle point of the bisection: after the framework's interrupt
+     * connect (pci.sys has programmed the endpoint's MSI capability by now)
+     * and before this function's own download preamble touches anything.
+     * Combined with the AFTER_D0_EDGE and AFTER_REEDGE probes this brackets
+     * both candidate intervals:
+     *
+     *   D0 ok, DOWNLOAD dead  -> the interrupt connect / power transition
+     *   both ok, copy dead    -> the download preamble
+     *   D0 dead               -> something inside D0Entry after the edge
+     *   REEDGE ok, copy dead  -> the closure is in the handful of
+     *                            instructions between them, and nothing in
+     *                            that span touches the device
+     */
+    AppleBcmWifiHwProbeTcmRamBase(Context,
+                                  APPLE_BCM_WIFI_TCM_PROBE_DOWNLOAD_ENTRY);
+
     /* Free, non-destructive, no BAR2 transaction: what the core itself says
      * about the aperture. Runs whatever the knobs are set to. The extended
      * -config copy runs immediately after the indirect one so the two can be
@@ -5462,8 +5568,11 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
         Context->StartTelemetry.tcm_reedge_entered = 1u;
         edgeStatus = AppleBcmWifiHwRearmSysMemDecoderForD0(Context);
-        if (NT_SUCCESS(edgeStatus))
+        if (NT_SUCCESS(edgeStatus)) {
+            AppleBcmWifiHwProbeTcmRamBase(
+                Context, APPLE_BCM_WIFI_TCM_PROBE_AFTER_REEDGE);
             edgeStatus = AppleBcmWifiHwRefreshRamInfoAfterReset(Context);
+        }
 
         Context->StartTelemetry.tcm_reedge_reset_asserted =
             Context->StartTelemetry.d0_sys_mem_reset_asserted;

@@ -5,6 +5,56 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.43.0.0 (2026-08-06): LOCATE THE CLOSURE. Read BAR2 + RamBase at three
+; points and flush the record BEFORE each read, so a boot that dies inside a
+; probe says which probe it died in.
+;
+; MEASURED on bare metal 2026-08-06, against a freshly-opened aperture. The
+; device is now exonerated on every axis reachable from the m1n1 proxy:
+;
+;   * the edge opens BAR2 from BOTH possible starting states -- from
+;     IOCTL=0/RESET=1 (m1n1's) and from IOCTL=1/RESET=0 (the one Windows
+;     inherits and the one 0.39 refused to act on)
+;   * once open, the aperture survives every config-space write, every
+;     BAR0-window value, MSI programming AND enable, the REG_BAR2_CONFIG
+;     (0x4E0) write-back, TLCNTRL_5, and mailbox mask/ack
+;   * reads and writes both work, at 8, 16 and 32 bits, with no neighbour
+;     disturbance -- so TcmCopyIn's byte epilogue is not corrupting the image
+;     tail (the firmware is 2270871 bytes, mod 4 == 3)
+;   * the bounds match this driver's DERIVED window to the word: live to
+;     +0x2dfffc, aborts at +0x2e0000
+;   * REG_BAR2_CONFIG reads 0x19, exactly the firmware_bar2_config_before /
+;     _after this driver records -- the same register, the same value, in both
+;     environments
+;
+; The 0.42 removal of the 0x4E0 write-back is therefore SAFE BUT NOT THE FIX;
+; it is kept because a write falsified four ways as unnecessary has no claim
+; to stay, not because it changes the outcome.
+;
+; Two candidates were also killed outright, and neither needs revisiting:
+;  * m1n1's EL2 emulation of this MMIO is NOT broken. Every backplane read on
+;    the faulting boot -- the EROM walk, OTP, all 23 sys_mem bank descriptors
+;    -- goes through the same HwRead32() on BAR0 in the same physical range,
+;    and all of them worked.
+;  * The guest mapping is not at fault: BAR2 is mapped PAGE_READWRITE |
+;    PAGE_NOCACHE, Device-nGnRnE, the same as BAR0.
+;
+; So the only surviving claim is "the aperture is closed somewhere between the
+; edge and the copy", and nothing in the record could say where. The three
+; probes bracket both candidate intervals:
+;
+;   AFTER_D0_EDGE dead            -> something inside D0Entry after the edge
+;   AFTER_D0_EDGE ok, ENTRY dead  -> the interrupt connect / power transition
+;   ENTRY ok, copy dead           -> the download preamble
+;   AFTER_REEDGE ok, copy dead    -> a handful of instructions, none of which
+;                                    touch the device
+;
+; HONEST TRADE-OFF: each probe stamps and FLUSHES before it reads, so 0.43
+; gives up some of 0.42's literal zero-gap purity to buy the location. If
+; AFTER_REEDGE succeeds and the copy still fails, the next cut removes the
+; intervening host-side work rather than adding more.
+;
+; Skipped entirely when TcmDirectArmed is 0, so a stability boot stays stable.
 ; 0.42.0.0 (2026-08-06): COLLAPSE THE GAP TO ZERO, AND STOP ISSUING THE
 ; REG_BAR2_CONFIG WRITE-BACK. 0.41 proved the sys_mem edge works under Windows
 ; and that the aperture is nevertheless closed again before it is used.
@@ -583,7 +633,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.42.0.0
+DriverVer = 08/06/2026,0.43.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

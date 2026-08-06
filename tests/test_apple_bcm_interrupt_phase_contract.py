@@ -369,6 +369,54 @@ class WifiPhaseSplitTests(unittest.TestCase):
                       "the record must not claim a write-back that no "
                       "longer happens")
 
+    def test_the_bisection_probe_flushes_before_it_reads(self):
+        """The probe read IS the instruction that kills the machine. Its only
+        value is that the record naming it is already on disk when it issues,
+        so a boot that dies inside a probe says which probe. Stamp, flush,
+        THEN read -- any other order loses the measurement."""
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        probe = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwProbeTcmRamBase"))
+        attempted = probe.index("tcm_probe_attempted |= Slot")
+        flush = probe.index("AppleBcmWifiHwPublishTelemetryNow", attempted)
+        read = probe.index("HwRead32(Context->Bar2", flush)
+        succeeded = probe.index("tcm_probe_succeeded |= Slot", read)
+        self.assertLess(attempted, flush)
+        self.assertLess(flush, read,
+                        "the record must be flushed BEFORE the dangerous read")
+        self.assertLess(read, succeeded,
+                        "success may only be claimed after the read returns")
+        # It must bound its own access: the planner gate is not armed this
+        # early, so the bounds check cannot be delegated.
+        self.assertIn("Context->Bar2Length", probe)
+        # And it must be skippable, so a stability boot stays stable.
+        self.assertIn("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED", probe)
+
+    def test_the_probe_brackets_both_candidate_intervals(self):
+        """Three points, or the bisection does not bisect: immediately after
+        each edge, and once after the interrupt connect."""
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        passive = function_body(source, "AppleBcmWifiHwSetPassive")
+        download = function_body(source, "AppleBcmWifiHwDownloadFirmware")
+
+        # After the D0 edge, before RefreshRamInfoAfterReset touches the
+        # backplane.
+        edge = passive.index("AppleBcmWifiHwRearmSysMemDecoderForD0")
+        probe = passive.index("APPLE_BCM_WIFI_TCM_PROBE_AFTER_D0_EDGE", edge)
+        refresh = passive.index("AppleBcmWifiHwRefreshRamInfoAfterReset", edge)
+        self.assertLess(edge, probe)
+        self.assertLess(probe, refresh)
+
+        self.assertIn("APPLE_BCM_WIFI_TCM_PROBE_DOWNLOAD_ENTRY", download)
+        self.assertIn("APPLE_BCM_WIFI_TCM_PROBE_AFTER_REEDGE", download)
+        entry = download.index("APPLE_BCM_WIFI_TCM_PROBE_DOWNLOAD_ENTRY")
+        reedge = download.index("APPLE_BCM_WIFI_TCM_PROBE_AFTER_REEDGE")
+        copy = download.index("TcmCopyIn(Context, hw->RamBase")
+        self.assertLess(entry, reedge)
+        self.assertLess(reedge, copy)
+
     def test_the_edge_is_repeated_with_zero_gap_before_the_copy(self):
         """MEASURED 2026-08-06 (0.41, generation 26): the D0Entry edge
         completed and verified, all 23 sys_mem banks read back, the window
