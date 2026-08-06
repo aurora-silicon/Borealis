@@ -1323,3 +1323,136 @@ bridge is materially entangled with virtio semantics rather than just virtio
 *transport* — the `OPAQUE_WIN32_KMT` gap is a hint that the boundary may be less
 clean than the line count suggests. That is the first thing to check on the
 source, and it is cheap to check.
+
+
+---
+
+## 10. Falsifier tested against the Triton source
+
+§9.9 named the condition that would reverse the reversal: *"if the Triton
+source shows its DDI↔API bridge is entangled with virtio semantics rather than
+just virtio transport."* Both trees were made available. Read at
+`/Users/dj/Developer/reference-utm-triton-umd/src/virtio/neptune/triton/`
+(10,607 lines).
+
+**Verdict: partially triggered — and precisely where predicted. The reversal
+stands, but the scope and the estimate do not.**
+
+### 10.1 The quarantine is real for the bulk, and absent for one subsystem
+
+The claim was ~100 lines touching virtio behind a stdint-only bridge.
+MEASURED: 111 virtio/Neptune concept mentions across `triton/`, so the count is
+accurate. But six files do include `npt_*` headers, and *which* header each
+pulls in is the whole story:
+
+| File | npt include | Verdict |
+| --- | --- | --- |
+| `tritonDDI.c` (1035) | `npt_common.h` | config — portable |
+| `tritonDxgi.c` (1323) | `npt_env.h` | env/config — portable *wiring* (but see §10.2) |
+| `tritonShader.c` (818), `tritonDxbc.c` (1585) | `npt_workaround.h` | host-quirk gates — see §10.3 |
+| `tritonResource.c` (1152) | `npt_shared_texture.h` **and `virtio/virtio-gpu/wddm_hw.h`** | **the VIOGPU ABI, directly in the resource layer** |
+| `tritonSharedBridge.c` (134) | — | the bridge itself; expected |
+
+`tritonSharedBridge.h` genuinely is a clean stdint boundary. But the *concepts*
+crossing it are not transport: `blob_id`, VM-global `res_id`, dmabuf export and
+"Venus-style import". And `tritonPresent.h` does not use the bridge at all — it
+includes `virtio/virtio-gpu/wddm_hw.h` directly and types a VIOGPU escape into
+its own API (`tritonPresentEscape(pD, VIOGPU_ESCAPE *esc)`), stating plainly:
+
+> *"Presentable resources themselves are ordinary exportable textures bound to
+> virtio-gpu blob resources; the KMD scans them out directly, so there is no
+> host swapchain or per-present host command."*
+
+That is a **memory model**, not a wire format. It is not swappable by replacing
+a transport.
+
+### 10.2 What transfers, split by line count
+
+| Portable — inherit | Lines |
+| --- | --- |
+| `tritonDDI.c`, `tritonState.c`, `tritonView.c`, `tritonQuery.c`, `tritonShader.c`, `tritonDxbc.c` | **5,926** |
+
+This is the DDI→API bridge, and it is exactly the body of work whose existence
+refuted §1.1(a). **That refutation stands** — the measurement in §9.1 and this
+source agree.
+
+| Not portable — reimplement | Lines |
+| --- | --- |
+| `tritonResource.c` sharing half, `tritonSharedBridge.c`, `tritonPresent.[ch]`, and the allocation-backing decisions inside `tritonDxgi.c` | ~2,700 |
+
+What *does* transfer from the presentation path is its **wiring pattern**, and
+that is worth having: `pfnPresentCb(hRTDevice, &cb)` against a `hKMAllocation`
+and `hKMContext`, `pfnSetDisplayModeCb`, the full DDI table (`pfnPresent`,
+`pfnPresent1`, `pfnBlt`, `pfnBlt1`, `pfnRotateResourceIdentities`,
+`pfnResolveSharedResource`), and one hard-won detail worth more than its size —
+the kernel context is created **lazily**, because *"creating it during the
+runtime's device probe leads the runtime to reject the adapter"*
+(`tritonPresent.h`). We would have found that the slow way.
+
+So: **structure yes, substance no.**
+
+### 10.3 A second instance of the same conflation
+
+`npt_workaround.h` is read by the *shader* path and, by its own documentation,
+carries *"the host backend's workaround flags… Each bit names a shader/cap
+patch the guest applies ONLY when the bit is set… **These compensate for a
+specific host backend's defects, not general correctness.**"*
+
+So Triton's DDI layer already contains backend-specific shader patches, gated
+on flags the host reports. They are cleanly gated and default clear, so they
+are harmless to inherit — but they demonstrate that this layer is not
+backend-agnostic in principle, only in the fortunate case where the backend has
+no defects worth patching. AGX will need its own bits, and the hooks at least
+already exist.
+
+### 10.4 The lesson about the "~100 lines" figure
+
+It is accurate as a count and misleading as a portability estimate, because the
+lines are **concentrated in exactly the subsystem that cannot be reused**. A
+line count measures dispersion, not depth. Ten lines that encode a memory model
+cost more to replace than a thousand that pass a struct through.
+
+**And I made the mirror-image error one step earlier.** I conceded §1.1(b) —
+"presentation is new code either way" — the moment I was told `tritonDxgi.c`
+exists. It does exist, and its wiring is genuinely reusable; but what it
+presents is virtio blobs. I accepted a claim's *shape* without checking its
+*substance*, which is the same class of mistake I had just criticised in myself
+for (a), inverted. **Objection (b) was more right than I allowed.**
+
+### 10.5 The external-memory gap is confirmed as the critical path
+
+§9.2 predicted the gap from both sides: DXVK already queries
+`OPAQUE_WIN32_KMT_BIT`/`OPAQUE_WIN32_BIT` (`d3d11_features.cpp:294-295`) while
+Honeykrisp advertises only Linux handle types
+(`hk_physical_device.c:68-73,164`).
+
+The Triton source confirms this is *the* integration point, not a side issue.
+Their entire sharing and scanout path is dmabuf export/import bound to virtgpu
+blobs — the exact mechanism we would replace with `OPAQUE_WIN32_KMT`. So the
+Honeykrisp Win32 external-memory work is not adjacent to the port; **the port's
+largest reimplementation sits directly on top of it.**
+
+### 10.6 Revised recommendation and estimate
+
+**Still Triton + DXVK, still D3D11 direct.** Nothing about the Mesa route
+improved, and 5,926 portable lines of DDI→API bridge is a real head start on
+the part that dominated my original objection.
+
+But the estimate changes:
+
+| | |
+| --- | --- |
+| DDI bridge — vendor and adapt | ~2–3 months |
+| Sharing + present — **reimplement** on Win32 external memory | the schedule risk, unscheduled |
+| Honeykrisp `KHR_external_memory_win32` / `_semaphore_win32` / `_fence_win32` | **now on the critical path**, not beside it |
+
+**2–5 months was too optimistic. 4–8 months is the honest range**, and the
+external-memory work must be sequenced first because the largest piece of new
+code depends on it.
+
+**What would change this again:** if the Honeykrisp Win32 external-memory work
+turns out to be more than the three handle-type backends §9.2 scoped — for
+instance if AGX allocations cannot be given a D3DKMT global handle with the
+lifetime semantics `OPAQUE_WIN32_KMT` requires. That is the next thing worth
+checking, and it is checkable in the winsys port rather than by reading more
+prior art.
