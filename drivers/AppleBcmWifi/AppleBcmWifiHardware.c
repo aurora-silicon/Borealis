@@ -3463,6 +3463,67 @@ AppleBcmWifiHwMarkDownloadStep(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     HW_LOG(DPFLTR_INFO_LEVEL, "download step %lu completed\n", (ULONG)Step);
 }
 
+/*
+ * Sample four SRAM words either side of the CA7 release, and record which
+ * changed. See the block comment on post_release_offsets in
+ * AppleBcmWifiTelemetry.h: with the image verified in SRAM and the core
+ * released and unhalted, "running but writing somewhere we are not watching"
+ * and "never started" need completely different fixes, and nothing in the
+ * record could tell them apart.
+ *
+ * Goes through TcmRead32(), so it follows the selected backend -- on the
+ * backplane route it issues no BAR2 transaction and cannot abort. A refused
+ * read leaves the slot alone rather than recording a zero that would read
+ * like a measurement.
+ */
+static VOID
+AppleBcmWifiHwSamplePostRelease(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                BOOLEAN After)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG offsets[APPLE_BCM_WIFI_POST_RELEASE_SAMPLES];
+    ULONG index;
+
+    offsets[0] = hw->RamBase;
+    offsets[1] = (hw->RamSize >= 4u) ? (hw->RamBase + hw->RamSize - 4u) : 0u;
+    offsets[2] = (ULONG)Context->StartTelemetry.firmware_vstatus_address;
+    offsets[3] = (ULONG)Context->StartTelemetry.firmware_trailer_address;
+
+    for (index = 0; index < APPLE_BCM_WIFI_POST_RELEASE_SAMPLES; index++) {
+        ULONG value = 0;
+
+        if (offsets[index] == 0u)
+            continue;
+        if (!TcmRead32(Context, offsets[index], &value))
+            continue;
+        Context->StartTelemetry.post_release_offsets[index] =
+            (uint32_t)offsets[index];
+        if (After) {
+            Context->StartTelemetry.post_release_after[index] =
+                (uint32_t)value;
+            if ((uint32_t)value !=
+                Context->StartTelemetry.post_release_before[index])
+                Context->StartTelemetry.post_release_changed |= (1u << index);
+        } else {
+            Context->StartTelemetry.post_release_before[index] =
+                (uint32_t)value;
+        }
+    }
+
+    Context->StartTelemetry.post_release_sampled |=
+        After ? APPLE_BCM_WIFI_POST_RELEASE_AFTER_TAKEN
+              : APPLE_BCM_WIFI_POST_RELEASE_BEFORE_TAKEN;
+    AppleBcmWifiHwPublishTelemetryNow(Context);
+    if (After)
+        HW_LOG(DPFLTR_ERROR_LEVEL,
+               "post-release SRAM diff: changed mask 0x%lx. Zero means the "
+               "CA7 never executed with a verified image beneath it -- chase "
+               "the signed trailer's acceptance, not the entry point. "
+               "Non-zero means it IS running and the shared-info word is the "
+               "wrong place to watch\n",
+               (ULONG)Context->StartTelemetry.post_release_changed);
+}
+
 /* Re-read RAM geometry after the bus-core reset, matching chip.c's ordering. */
 static NTSTATUS
 AppleBcmWifiHwRefreshRamInfoAfterReset(
@@ -6151,6 +6212,7 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         (uint32_t)bootInterruptsBefore;
     Context->StartTelemetry.firmware_boot_interrupt_observed = 0u;
 
+    AppleBcmWifiHwSamplePostRelease(Context, FALSE);
     AppleBcmWifiHwCaptureArmCoreState(Context, FALSE);
     status = AppleBcmWifiCoreReset(Context, hw->ArmCore.wrapper_address,
                                    APPLE_BCM_WIFI_ARMCR4_IOCTL_CPUHALT, 0, 0);
@@ -6405,9 +6467,10 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * other, and it runs on the failure path -- exactly when the device is
      * most likely to be gone.
      */
-    if (AppleBcmWifiLivenessPermitsBarAccess(liveness))
+    if (AppleBcmWifiLivenessPermitsBarAccess(liveness)) {
         AppleBcmWifiReadVerificationStatus(Context, &layout);
-    else
+        AppleBcmWifiHwSamplePostRelease(Context, TRUE);
+    } else
         HW_LOG(DPFLTR_WARNING_LEVEL, "%s",
                "skipping the verification-area read-back: the function is "
                "not answering config space, so a BAR2 read would abort\n");

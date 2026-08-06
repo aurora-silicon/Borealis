@@ -5,6 +5,52 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.50.0.0 (2026-08-06): IS THE CORE EXECUTING? Sample four SRAM words either
+; side of the CA7 release and record which changed.
+;
+; MEASURED 2026-08-06, 0.49 gen 66, TcmBackplaneRoute=1, FwUpTimeoutMs 60000,
+; warm -- and THE GUEST STAYED UP THROUGH ALL OF IT:
+;
+;   tcm_backend 2 BACKPLANE       tcm_gate 13 BACKPLANE_PROVEN
+;   firmware_image_readback_ok 1  download_step 6 WAIT_ENTERED
+;   arm_ioctl 0x21 -> 0x01        CPUHALT cleared, core already out of reset
+;   arm_reset_ctl 0x0 -> 0x0      arm_state_valid 0xF, both window-checked
+;   stage 10 FIRMWARE_DOWNLOADED  terminal_status 0xC00000A3
+;
+; stage 10 is the first time this driver has ever RETURNED from
+; DownloadFirmware rather than dying inside it. Every host-side
+; responsibility now checks out: the image is written over the BAR0 window,
+; read back and verified in SRAM, the signed trailer is placed, the CA7 is
+; released and unhalted, and the driver waited a full minute. The top-of-RAM
+; word at RamBase+RamSize-4 never moved.
+;
+; The timeout was NOT the answer -- 60 s changed nothing -- so this is a
+; stable, reproducible, NON-FATAL failure, and the state can be re-entered on
+; demand in about a minute.
+;
+; WHAT THE RECORD STILL CANNOT SAY: whether the core is running and writing
+; somewhere we are not watching, or never started at all. Those need
+; completely different fixes -- a wrong entry point or load base versus a
+; signed-boot rejection -- and guessing between them costs a cut each.
+;
+; So four words are sampled before the release and again after the wait times
+; out: RamBase (entry / first word of the image), RamBase+RamSize-4 (the word
+; the poll watches), firmware_vstatus_address (the signed bootloader's verdict
+; area, which the host zeroed), and firmware_trailer_address (the rTLV trailer
+; itself). post_release_changed names which moved.
+;
+;   ANY bit set  -> the core executed; the shared-info word is the wrong place
+;                   to watch, and the entry/load geometry is the thing to
+;                   check.
+;   NONE set     -> it never started with a verified image beneath it; chase
+;                   the signed trailer's ACCEPTANCE, not the entry point.
+;
+; Both reads go through TcmRead32() and therefore follow the selected backend,
+; so on the backplane route this costs no BAR2 transaction and cannot abort.
+; A refused read leaves its slot alone rather than recording a zero that would
+; read like a measurement -- the lesson tcm_first_write_performed taught.
+;
+; Telemetry v33 (1416 bytes).
 ; 0.49.0.0 (2026-08-06): PUBLISH THE DOWNLOAD'S PROGRESS. The backplane route
 ; carried the entire image and the record still could not say what happened
 ; next.
@@ -887,7 +933,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.49.0.0
+DriverVer = 08/06/2026,0.50.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

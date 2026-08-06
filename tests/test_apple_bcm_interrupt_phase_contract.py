@@ -520,6 +520,34 @@ class WifiPhaseSplitTests(unittest.TestCase):
             download.index("AppleBcmWifiHwPublishTelemetryNow", fail),
             download.index("return STATUS_DEVICE_NOT_READY", fail))
 
+    def test_sram_is_sampled_either_side_of_the_ca7_release(self):
+        """MEASURED 2026-08-06, 0.49 gen 66: image verified in SRAM, CA7
+        released with CPUHALT cleared, a full minute of waiting, and the
+        shared-info word never moved -- with the guest alive throughout. The
+        record could not say whether the core was running and writing
+        elsewhere or had never started, and those need different fixes."""
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        download = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwDownloadFirmware"))
+        before = download.index("AppleBcmWifiHwSamplePostRelease(Context, FALSE)")
+        release = download.index("AppleBcmWifiCoreReset(Context, hw->ArmCore",
+                                 before)
+        after = download.index("AppleBcmWifiHwSamplePostRelease(Context, TRUE)",
+                               release)
+        self.assertLess(before, release,
+                        "the baseline must precede the release")
+        self.assertLess(release, after)
+
+        sample = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwSamplePostRelease"))
+        # Route-following, so the backplane path issues no BAR2 transaction.
+        self.assertIn("TcmRead32", sample)
+        self.assertNotIn("HwRead32(Context->Bar2", sample)
+        # A refused read must not be recorded as a zero.
+        self.assertIn("continue", sample)
+        self.assertIn("post_release_changed |=", sample)
+
     def test_the_edge_is_repeated_with_zero_gap_before_the_copy(self):
         """MEASURED 2026-08-06 (0.41, generation 26): the D0Entry edge
         completed and verified, all 23 sys_mem banks read back, the window

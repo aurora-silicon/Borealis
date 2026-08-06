@@ -41,6 +41,10 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v33 = 1416 bytes (the post-release SRAM diff, appended 2026-08-06 after
+ *                    the first fully clean failure: image verified in SRAM,
+ *                    CA7 released with CPUHALT cleared, a full minute of
+ *                    waiting, and the top-of-RAM word never moved)
  *  v32 = 1360 bytes (the download step marker, appended 2026-08-06 after the
  *                    backplane route carried the whole image and the record
  *                    still could not say what happened next -- the last
@@ -180,7 +184,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 32u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 33u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -2097,7 +2101,49 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t reserved32;
     uint32_t reserved33;
     uint32_t reserved34;
+
+    /* ---- Appended in version 33 (2026-08-06). ----
+     *
+     * IS THE CORE EXECUTING AT ALL?
+     *
+     * MEASURED 2026-08-06, 0.49 gen 66, FwUpTimeoutMs 60000: the image is
+     * written over the backplane route and READ BACK VERIFIED in SRAM, the
+     * signed trailer is placed, the CA7 is released -- arm_ioctl 0x21 -> 0x01,
+     * CPUHALT cleared on a core already out of reset, all four reads
+     * window-verified (arm_state_valid 0xF) -- the driver waits a full minute,
+     * and the top-of-RAM word at RamBase+RamSize-4 never moves. The guest
+     * stays up throughout. Every host-side responsibility now checks out.
+     *
+     * That leaves one question the record cannot currently answer: is the
+     * core running and writing somewhere we are not looking, or is it not
+     * running at all? Those need completely different fixes -- a wrong entry
+     * point or load base versus a signed-boot rejection -- and guessing
+     * between them costs a cut each.
+     *
+     * So sample four words BEFORE the release and again AFTER the wait times
+     * out, and record which changed:
+     *
+     *   [0] RamBase                    the first word of the image / entry
+     *   [1] RamBase + RamSize - 4      the shared-info word the poll watches
+     *   [2] firmware_vstatus_address   the signed bootloader's verdict area
+     *   [3] firmware_trailer_address   the rTLV trailer itself
+     *
+     * ANY bit set in post_release_changed means the core executed. None set,
+     * with the image verified beneath it, means it never started -- and then
+     * the signed trailer's acceptance is the thing to chase, not the entry
+     * point. Both reads go through the selected backend, so on the backplane
+     * route this costs no BAR2 transaction and cannot abort.
+     */
+    uint32_t post_release_offsets[4];
+    uint32_t post_release_before[4];
+    uint32_t post_release_after[4];
+    uint32_t post_release_changed;
+    uint32_t post_release_sampled;
 };
+
+#define APPLE_BCM_WIFI_POST_RELEASE_SAMPLES 4u
+#define APPLE_BCM_WIFI_POST_RELEASE_BEFORE_TAKEN 0x1u
+#define APPLE_BCM_WIFI_POST_RELEASE_AFTER_TAKEN 0x2u
 
 /* Ordered: each is stamped and flushed only once its step has COMPLETED, so
  * the record names the last thing that finished, and the failure is in
@@ -2137,8 +2183,12 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1360u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1416u,
                "ABWT ABI size changed without a version bump");
+/* Version 33 must APPEND at 1360, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        post_release_offsets) == 1360u,
+               "version 33 must APPEND at 1360, never insert");
 /* Version 32 must APPEND at 1344, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         download_step) == 1344u,
