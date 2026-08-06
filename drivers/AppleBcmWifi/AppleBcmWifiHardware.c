@@ -6342,14 +6342,41 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             InterlockedCompareExchange(&hw->InterruptsClaimed, 0, 0);
         Context->StartTelemetry.firmware_boot_interrupts_after =
             (uint32_t)bootInterruptsAfter;
-        if (bootInterruptsAfter <= bootInterruptsBefore) {
-            AppleBcmWifiStallMs(APPLE_BCM_WIFI_FW_POLL_INTERVAL_MS);
-            continue;
-        }
-        Context->StartTelemetry.firmware_boot_interrupt_observed = 1u;
+        /*
+         * ==============================================================
+         * THE POLL IS NO LONGER GATED ON AN MSI. (0.52.0.0)
+         * ==============================================================
+         *
+         * This used to `continue` whenever no new boot interrupt had been
+         * counted -- so the top-of-RAM read below was reached ONLY if an MSI
+         * had arrived. On this platform no MSI has ever arrived:
+         * InterruptCount is 0 in every telemetry record ever taken, for both
+         * functions of this die, and the Bluetooth transport works only
+         * because a poll timer drains its ring.
+         *
+         * So the loop span its full timeout without ever reading the word it
+         * exists to watch, and reported "the firmware did not publish a
+         * shared-info address". MEASURED 2026-08-06, 0.51 gen 68:
+         * firmware_liveness_at_failure = 0 == LIVENESS_UNKNOWN, its
+         * initialiser -- because the probe below was never reached either.
+         * The firmware may have been running and publishing for a full minute
+         * with nothing looking at it.
+         *
+         * brcmfmac polls this word on a timer and does not wait on an
+         * interrupt (pcie.c:2109-2118). The MSI is now an observation, not a
+         * precondition.
+         */
+        if (bootInterruptsAfter > bootInterruptsBefore)
+            Context->StartTelemetry.firmware_boot_interrupt_observed = 1u;
 
         liveness = AppleBcmWifiHwProbeLiveness(Context);
-        if (!AppleBcmWifiLivenessPermitsBarAccess(liveness)) {
+        /* The liveness gate protects BAR2. The backplane route issues no BAR2
+         * transaction and fails its own config write if the function is gone,
+         * so it must not be held behind it -- the same over-broad gate 0.51
+         * narrowed downstream, which this loop reached first. */
+        if (!AppleBcmWifiLivenessPermitsBarAccess(liveness) &&
+            TcmSelectedBackend(Context) !=
+                (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
             if (!livenessLost) {
                 livenessLost = TRUE;
                 HW_LOG(DPFLTR_ERROR_LEVEL,

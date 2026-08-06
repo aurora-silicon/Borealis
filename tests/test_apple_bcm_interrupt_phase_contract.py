@@ -568,6 +568,32 @@ class WifiPhaseSplitTests(unittest.TestCase):
                       "the record must distinguish an unread verdict area "
                       "from a zero one")
 
+    def test_the_firmware_poll_does_not_wait_on_an_msi(self):
+        """MEASURED: no MSI has ever been delivered on this platform --
+        InterruptCount is 0 in every record ever taken, for both functions of
+        the die, and Bluetooth works only because a poll timer drains its
+        ring. Gating the top-of-RAM read on a boot interrupt meant the loop
+        spun its whole timeout without ever reading the word it exists to
+        watch, then reported that the firmware published nothing.
+
+        brcmfmac polls this word on a timer (pcie.c:2109-2118). The MSI is an
+        observation, not a precondition."""
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        download = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwDownloadFirmware"))
+        # The old shape: bail out of the iteration when no interrupt arrived.
+        self.assertNotIn("if (bootInterruptsAfter <= bootInterruptsBefore) {",
+                         download,
+                         "the poll must not skip its read when no MSI came")
+        observe = download.index("bootInterruptsAfter > bootInterruptsBefore")
+        probe = download.index("AppleBcmWifiHwProbeLiveness", observe)
+        read = download.index("TcmRead32(Context, sharedAddressWordOffset",
+                              probe)
+        self.assertLess(observe, probe)
+        self.assertLess(probe, read,
+                        "liveness must be probed before the read it guards")
+
     def test_the_edge_is_repeated_with_zero_gap_before_the_copy(self):
         """MEASURED 2026-08-06 (0.41, generation 26): the D0Entry edge
         completed and verified, all 23 sys_mem banks read back, the window

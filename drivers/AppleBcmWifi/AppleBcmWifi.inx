@@ -5,6 +5,54 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.52.0.0 (2026-08-06): THE FIRMWARE-UP POLL NEVER READ THE WORD IT WATCHES.
+; It was gated on a boot MSI, and no MSI has ever been delivered on this
+; platform.
+;
+; MEASURED 2026-08-06, 0.51 gen 68, confirmed environment (DriverVersion
+; 0.51.0.0, oem65.inf, TcmBackplaneRoute 1), machine alive:
+;
+;   stage 10   download_step 6 WAIT_ENTERED   readback_ok 1
+;   signed_step 21 NO_COMPLETION_SIGNAL
+;   post_release_sampled 0        firmware_liveness_at_failure 0
+;
+; firmware_liveness_at_failure = 0 is APPLE_BCM_WIFI_LIVENESS_UNKNOWN -- the
+; variable's INITIALISER. So AppleBcmWifiHwProbeLiveness() was never called,
+; which means the poll loop `continue`d on every one of its iterations before
+; reaching the probe. The only thing above the probe that continues is:
+;
+;     if (bootInterruptsAfter <= bootInterruptsBefore) { stall; continue; }
+;
+; The top-of-RAM read that terminates the wait sits BELOW that. So the loop
+; spun its entire timeout -- five seconds, and sixty when we raised it --
+; without ever reading the word it exists to watch, and then reported that the
+; firmware had not published a shared-info address.
+;
+; NO MSI HAS EVER BEEN DELIVERED HERE. InterruptCount is 0 in every telemetry
+; record ever taken, for BOTH functions of this die; the Bluetooth transport
+; works only because a poll timer drains its ring; and the audit recorded the
+; one observed MSI arrival dying in the port's data-match stage. Gating the
+; firmware handshake on that interrupt made the handshake unreachable by
+; construction.
+;
+; So the firmware may have been running and publishing for a full minute with
+; nothing looking at it. Every "the firmware does not signal" conclusion from
+; gen 60 onwards rests on a read that did not happen -- the FOURTH value in
+; this driver to read as a measurement while being unmeasured, and the one we
+; most needed.
+;
+; brcmfmac polls this word on a timer and does not wait on an interrupt
+; (pcie.c:2109-2118). The MSI is now an OBSERVATION -- still recorded in
+; firmware_boot_interrupt_observed -- and not a precondition. The liveness
+; probe now runs every iteration, so firmware_liveness_at_failure becomes a
+; real measurement; and the liveness gate no longer blocks the backplane
+; route, which issues no BAR2 transaction and fails its own config write if
+; the function has gone. That is the same over-broad gate 0.51 narrowed
+; downstream, which this loop reached first.
+;
+; The three goto-cleanup paths after the loop are why post_release_sampled
+; stayed 0 even in 0.51: one of them fired and jumped past the verdict read.
+; With the poll actually polling, those paths should no longer be taken.
 ; 0.51.0.0 (2026-08-06): THE VERDICT AREA WAS NEVER READ. Narrow the liveness
 ; gate to the route that can actually abort.
 ;
@@ -976,7 +1024,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.51.0.0
+DriverVer = 08/06/2026,0.52.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 
