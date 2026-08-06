@@ -6467,13 +6467,44 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * other, and it runs on the failure path -- exactly when the device is
      * most likely to be gone.
      */
-    if (AppleBcmWifiLivenessPermitsBarAccess(liveness)) {
+    /*
+     * ==================================================================
+     * THE GATE WAS TOO BROAD. (0.51.0.0)
+     * ==================================================================
+     *
+     * This gate exists because the verification read "is a BAR2 read like any
+     * other" -- true when it was written, when BAR2 was the only route. It is
+     * not true now: on the backplane route TcmRead32() goes through
+     * config 0x80 plus BAR0 and issues NO BAR2 transaction at all, so a dead
+     * BAR2 aperture cannot make it abort. And if the function really is off
+     * the bus, the config write inside AppleBcmWifiWindowedPrepare() fails,
+     * TcmRead32() returns FALSE, and the sampler skips the slot. The
+     * backplane route is self-protecting; it does not need this gate.
+     *
+     * MEASURED 2026-08-06, 0.50 gen 67: post_release_sampled came back 0,
+     * which means this branch was NOT taken -- and therefore
+     * AppleBcmWifiReadVerificationStatus() never ran either. firmware_vstatus
+     * reading forty zero bytes was UNREAD, not measured. That is the sentinel
+     * mistake again: a value that looks like the bootloader's silence when it
+     * is actually our own skipped read.
+     *
+     * So the verdict area and the SRAM diff are now taken whenever the route
+     * cannot abort, and post_release_sampled records which reads were
+     * genuinely attempted.
+     */
+    if (AppleBcmWifiLivenessPermitsBarAccess(liveness) ||
+        TcmSelectedBackend(Context) ==
+            (ULONG)APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
         AppleBcmWifiReadVerificationStatus(Context, &layout);
+        Context->StartTelemetry.post_release_sampled |=
+            APPLE_BCM_WIFI_POST_RELEASE_VSTATUS_READ;
         AppleBcmWifiHwSamplePostRelease(Context, TRUE);
     } else
         HW_LOG(DPFLTR_WARNING_LEVEL, "%s",
                "skipping the verification-area read-back: the function is "
-               "not answering config space, so a BAR2 read would abort\n");
+               "not answering config space AND the direct BAR2 route is "
+               "selected, so the read would abort. firmware_vstatus is "
+               "UNREAD, not zero -- see post_release_sampled\n");
 
     if (attempt >= attempts) {
         HW_LOG(DPFLTR_ERROR_LEVEL,

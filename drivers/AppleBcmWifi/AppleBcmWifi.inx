@@ -5,6 +5,49 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.51.0.0 (2026-08-06): THE VERDICT AREA WAS NEVER READ. Narrow the liveness
+; gate to the route that can actually abort.
+;
+; MEASURED 2026-08-06, 0.50 gen 67, backplane route, machine alive:
+;
+;   stage 10   download_step 6 WAIT_ENTERED   readback_ok 1
+;   signed_step 21 NO_COMPLETION_SIGNAL
+;   post_release_sampled 0        <-- the after-sample did not run
+;   offsets 0x200000 0x4dfffc 0x4da4f0 0x4da488
+;   before  0xbfdaf23d 0xe9bf1640 0x00000000 0xffff0000
+;
+; post_release_sampled 0 means the branch containing BOTH the SRAM diff and
+; AppleBcmWifiReadVerificationStatus() was skipped. So firmware_vstatus
+; reading forty zero bytes is UNREAD, not the signed bootloader's silence --
+; and it has been read as the bootloader's silence in every analysis since the
+; download started completing. That is the sentinel mistake a third time: a
+; value that looks like a measurement because our own read never happened.
+;
+; THE GATE WAS TOO BROAD. It exists because the verification read "is a BAR2
+; read like any other" -- true when written, when BAR2 was the only route. On
+; the backplane route TcmRead32() goes through config 0x80 plus BAR0 and
+; issues NO BAR2 transaction, so a dead aperture cannot make it abort; and if
+; the function really is off the bus, the config write inside
+; AppleBcmWifiWindowedPrepare() fails, TcmRead32() returns FALSE and the
+; sampler skips the slot. The backplane route is self-protecting. The verdict
+; area and the SRAM diff are now taken whenever the route cannot abort, and
+; post_release_sampled bit 0x4 records that the verdict area was genuinely
+; read. No ABI bump -- a new bit in an existing word.
+;
+; Read firmware_liveness_at_failure (offset 444, 0x1bc) from the gen-67 record
+; to see which verdict closed the gate; it is stamped before the gate, so it
+; is present.
+;
+; ONE HYPOTHESIS REFUTED FROM SOURCE, no hardware needed: the top-of-RAM word
+; at 0x4dfffc reading 0xe9bf1640 before the release is CORRECT and expected.
+; The poll's termination condition is "the word CHANGED from what the host
+; left there", not "became non-zero" -- sharedram_addr is seeded from
+; sharedram_addr_written and the loop runs while they are equal
+; (pcie.c:2109-2118, mirrored at AppleBcmWifiHardware.c:6252-6260). The driver
+; zeroes that word at :6130, then the NVRAM and trailer are placed over the
+; top of RAM, and the resulting NVRAM length token is sampled into
+; firmware_shared_word_written (offset 364) as the baseline. A non-zero
+; starting value is the design, not a bug.
 ; 0.50.0.0 (2026-08-06): IS THE CORE EXECUTING? Sample four SRAM words either
 ; side of the CA7 release and record which changed.
 ;
@@ -933,7 +976,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.50.0.0
+DriverVer = 08/06/2026,0.51.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

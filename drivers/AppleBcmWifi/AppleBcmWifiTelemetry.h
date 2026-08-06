@@ -2144,6 +2144,12 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POST_RELEASE_SAMPLES 4u
 #define APPLE_BCM_WIFI_POST_RELEASE_BEFORE_TAKEN 0x1u
 #define APPLE_BCM_WIFI_POST_RELEASE_AFTER_TAKEN 0x2u
+/* The signed bootloader's verdict area was actually READ. Without this,
+ * firmware_vstatus reading all zeros is ambiguous between "the bootloader
+ * wrote nothing" and "the liveness gate skipped the read" -- and MEASURED
+ * 2026-08-06, gen 67, it was the second. No ABI bump: this is a new bit in an
+ * existing word, which is exactly what the reserved bits are for. */
+#define APPLE_BCM_WIFI_POST_RELEASE_VSTATUS_READ 0x4u
 
 /* Ordered: each is stamped and flushed only once its step has COMPLETED, so
  * the record names the last thing that finished, and the failure is in

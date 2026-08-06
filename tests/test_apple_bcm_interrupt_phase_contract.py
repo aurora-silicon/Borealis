@@ -548,6 +548,26 @@ class WifiPhaseSplitTests(unittest.TestCase):
         self.assertIn("continue", sample)
         self.assertIn("post_release_changed |=", sample)
 
+    def test_the_verdict_read_is_not_gated_on_a_route_it_does_not_use(self):
+        """MEASURED 2026-08-06, 0.50 gen 67: post_release_sampled came back 0,
+        so AppleBcmWifiReadVerificationStatus() never ran either -- and
+        firmware_vstatus reading forty zero bytes was UNREAD, not the
+        bootloader's silence. The gate protects BAR2; the backplane route
+        issues no BAR2 transaction and is self-protecting, so it must not be
+        held behind it. And the record must say which reads were attempted."""
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        download = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwDownloadFirmware"))
+        gate = download.index("AppleBcmWifiReadVerificationStatus")
+        window = download[max(0, gate - 400):gate]
+        self.assertIn("APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE", window,
+                      "the backplane route must not be held behind the BAR2 "
+                      "liveness gate")
+        self.assertIn("APPLE_BCM_WIFI_POST_RELEASE_VSTATUS_READ", download,
+                      "the record must distinguish an unread verdict area "
+                      "from a zero one")
+
     def test_the_edge_is_repeated_with_zero_gap_before_the_copy(self):
         """MEASURED 2026-08-06 (0.41, generation 26): the D0Entry edge
         completed and verified, all 23 sys_mem banks read back, the window
