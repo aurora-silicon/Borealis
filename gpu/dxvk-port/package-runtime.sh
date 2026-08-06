@@ -40,10 +40,19 @@ dxvk=$build_root/dxvk-d3d11-windows/$target
 # The AGXKMD ICD by default: it is the configuration that has enumerated a
 # physical device on hardware.  Set HONEYKRISP_COMPONENT=honeykrisp-d3dkmt-windows
 # to bundle the D3DKMT build instead, which needs a working AppleAgxWddm.
-honeykrisp=$build_root/${HONEYKRISP_COMPONENT:-honeykrisp-windows}/$target
+honeykrisp_component=${HONEYKRISP_COMPONENT:-honeykrisp-windows}
+honeykrisp=$build_root/$honeykrisp_component/$target
 loader=$build_root/vulkan-loader-windows/$target
 probes=$project_dir/gpu/vkprobe
-out=$build_root/j414s-d3d11-dxvk/$target
+# A non-default ICD gets its own bundle directory.  Two bundles that differ
+# only in which vulkan_asahi.dll they contain, sharing one path, is exactly the
+# kind of thing that gets deployed by accident.
+case $honeykrisp_component in
+    honeykrisp-windows) bundle_name=j414s-d3d11-dxvk ;;
+    honeykrisp-d3dkmt-windows) bundle_name=j414s-d3d11-dxvk-d3dkmt ;;
+    *) print -u2 "unknown HONEYKRISP_COMPONENT: $honeykrisp_component"; exit 2 ;;
+esac
+out=$build_root/$bundle_name/$target
 bundle_epoch=${SOURCE_DATE_EPOCH:-$(git -C "$project_dir" show -s --format=%ct HEAD)}
 bundle_utc=$(date -u -r "$bundle_epoch" +%Y-%m-%dT%H:%M:%SZ)
 
@@ -106,7 +115,9 @@ for file in \
 done
 
 case $out in
-    "$build_root"/j414s-d3d11-dxvk/arm64|"$build_root"/j414s-d3d11-dxvk/x64)
+    "$build_root"/j414s-d3d11-dxvk/arm64|"$build_root"/j414s-d3d11-dxvk/x64|\
+    "$build_root"/j414s-d3d11-dxvk-d3dkmt/arm64|\
+    "$build_root"/j414s-d3d11-dxvk-d3dkmt/x64)
         rm -rf -- "$out"
         ;;
     *)
@@ -144,6 +155,10 @@ cp "$dxvk_source/LICENSE" "$out/licenses/DXVK-LICENSE.txt"
 {
     print "J414s app-local D3D11 (DXVK) bundle"
     print "Architecture: $target"
+    print "Vulkan ICD: $honeykrisp_component"
+    if [[ $honeykrisp_component == honeykrisp-d3dkmt-windows ]]; then
+        print "REQUIRES a working AppleAgxWddm miniport; enumerates nothing without one"
+    fi
     print "Proof level: build/link/import/export audited; not run on J414s"
     print "Execution ladder: ICD -> Vulkan -> D3D11 device -> compute -> raster"
     print "Installs nothing: copy bin/ next to an executable, or run the ladder here"
