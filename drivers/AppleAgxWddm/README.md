@@ -8,7 +8,8 @@ A `DxgkInitialize`-based WDDM render miniport for **Apple M2 Pro (G14S B1)**,
 >
 > **This directory has never been loaded by dxgkrnl and cannot be, yet.**
 >
-> - `core/` — **host-tested.** 148 assertions, clean under ASan/UBSan.
+> - `core/` — **host-tested.** 219 checks across three gates (contract 148,
+>   page-table translation 59, INF registration 12), clean under ASan/UBSan.
 > - `km/` — **compiles and links** to an ARM64 PE against the pinned
 >   WDK 26100.6584, with `displib.lib`/`DxgkInitialize` proven linked. Nothing
 >   in it has executed.
@@ -85,6 +86,69 @@ MEASURED:
   later one carries a minor. That inconsistency cost a compile error here and
   is now pinned in a comment at `km/AppleAgxWddm.h`.
 
+### 3.0 Re-argued against a shipped WDDM 1.3 precedent
+
+**This decision was re-opened deliberately.** UTM shipped a production WDDM
+render miniport for Windows 11 ARM64 on 2026-08-01 (`osy/kvm-guest-drivers-windows@neptune`,
+BSD-3-Clause, 9,055 lines) targeting **WDDM 1.3** with the legacy aperture and
+`DxgkDdiPatch` model. Same OS, same architecture, working. When my choice was
+made there was no precedent; now there is one, and it points the other way.
+
+**Conclusion after re-argument: WDDM 2.0 / GpuMmu stays.** But the reasoning is
+now specific to *why their choice is right for them and wrong for us*, rather
+than a general preference.
+
+**The decisive difference is that virtio-gpu has no GPU MMU and AGX does.**
+
+WDDM 1.3's aperture + patch model describes a device with no guest-visible page
+table: allocations live in an aperture, the kernel patches addresses into DMA
+buffers at submit time, and something else does the translation. For virtio-gpu
+that is not a compromise — it is an accurate description of the hardware, since
+the "GPU" is the host and the guest has nothing to program.
+
+AGX is the opposite. It has a real 3-level UAT with 63 user ASIDs that the
+firmware requires be programmed correctly to boot at all. There is no mode in
+which we do not drive it.
+
+**Four consequences, strongest first:**
+
+1. **The AGX command stream is full of absolute GPU VAs that the kernel cannot
+   find.** `drm_asahi_cmd_render` alone carries `vdm_ctrl_stream_base`,
+   `isp_scissor_base`, `isp_dbias_base`, `isp_oclqry_base`, `zls_ctrl`,
+   `sampler_heap`, and the `base`/`comp_base` of both ZLS buffers — all 64-bit
+   GPU addresses authored by userspace. Worse, the VDM and CDM **control
+   streams those point at** contain further embedded addresses that the kernel
+   never parses and has no schema for.
+   **A patch model cannot patch what it cannot locate.** Adopting WDDM 1.3
+   would mean teaching the kernel the layout and semantics of the entire AGX
+   command stream so it could emit patch locations — reimplementing, fragilely
+   and in kernel mode, knowledge that currently lives correctly in userspace.
+   This alone settles it.
+2. **The consumer is already built.** Task #11's winsys is ported and validated
+   against `D3DKMTReserveGpuVirtualAddress` / `MapGpuVirtualAddress` /
+   `UpdateGpuVirtualAddress`. **Those APIs do not exist below WDDM 2.0.**
+   Switching would delete `agx_va_alloc()` and rewrite every site where
+   Honeykrisp computes an address — not a contract revision, a different winsys.
+3. **WDDM 1.3 forecloses D3D12 permanently.** D3D12 requires WDDM 2.0.
+4. **It is also how the hardware works on Linux**, so the model is the one the
+   Asahi stack, Mesa, and our own `uat.c` are all already written against.
+
+**What their precedent legitimately buys us**, and it is not nothing: WDDM 1.3
+on ARM64 Win11 is *proven*; WDDM 2.0 GpuMmu on this OS is proven by Microsoft
+and every real GPU vendor but by nobody in this project. That is a real risk
+asymmetry and I am not going to pretend otherwise. It is priced in
+`CONTRACT.md §11` items 1–2, and both are Stage 2 tests.
+
+**What would make me switch** — stated so it is falsifiable rather than
+defended: if Stage 2 shows VidMm will not accept a 16 KiB page **and** the 4 KiB
+coalescing fallback also fails, GpuMmu is unavailable to us and WDDM 1.3 becomes
+the only shipping-shaped option. In that event consequence 1 above becomes the
+project's central problem, and it would be worth reconsidering the whole
+userspace-addressing model rather than patching around it. Nothing else moves
+this decision.
+
+### 3.1 Version selection
+
 The argument for 2.0 rather than higher or lower:
 
 - **Not below 2.0.** WDDM 2.0 is where GPU virtual addressing became the model
@@ -103,7 +167,7 @@ the header the struct was compiled against — while `DXGK_DRIVERCAPS.WDDMVersio
 carries the capability level. That split is exactly what `AppleDisplay` does
 (`AppleDisplay.c:2942` vs `:999`) and it is the documented arrangement.
 
-### 3.1 Mandatory versus optional
+### 3.2 Mandatory versus optional
 
 MEASURED: `DRIVER_INITIALIZATION_DATA` is `dispmprt.h:2690-3043`, 353 lines.
 Render-critical members, with the lines the build now verifies against:
@@ -128,7 +192,7 @@ WDDM 3.x native-fence/doorbell/migration family.
 **`DxgkDdiPatch` is deliberately NULL.** It is meaningless when
 `VirtualAddressingSupported = 1`. That is not a stub; it is the correct answer.
 
-### 3.2 Which stubs would make DWM refuse the adapter — the honest list
+### 3.3 Which stubs would make DWM refuse the adapter — the honest list
 
 Being explicit, because "stub it" is not uniformly safe:
 
@@ -237,7 +301,7 @@ Every milestone names what verifies it, and what can be done offline.
 
 `CONTRACT.md` + `core/agxw_contract.[ch]` + the miniport skeleton.
 
-- **Offline?** Entirely. 148 host assertions under ASan/UBSan; the `.sys` links
+- **Offline?** Entirely. 219 host checks under ASan/UBSan; the `.sys` links
   against the pinned WDK.
 - **Observable value:** task #11 and task #9 are unblocked from guessing. That
   was the point of doing it first.
@@ -288,6 +352,85 @@ Paging/eviction, `ResetEngine`/TDR over `agx-recovery-core`, hardware queues.
 
 ---
 
+## 6.5 Prior art: the UTM/virtio-gpu WDDM miniport
+
+`osy/kvm-guest-drivers-windows@neptune` (read at `74cb98d`), BSD-3-Clause,
+9,055 lines, shipped 2026-08-01: a production WDDM render miniport for Windows
+11 ARM64. Everything below its KMD — virtio queues, blobs, capsets — is not
+transferable. The WDDM plumbing and the *mistakes* are.
+
+### 6.5.1 Vendoring `viogpu_vidpn.cpp` — **not into this driver**
+
+The suggestion was to lift its 2,722-line VidPN implementation rather than write
+one. **This driver has no use for it, by construction:** `AppleAgxWddm` reports
+**zero video-present sources and zero children** and implements no VidPN DDI at
+all (§4). There is nothing here for it to replace.
+
+The right home for that evaluation is **task #12 / `AppleDisplay`**, which owns
+the VidPN — and even there the case is weaker than it looks, because
+`AppleDisplay` already has working implementations
+(`AppleDisplayIsSupportedVidPn` at `AppleDisplay.c:1233`,
+`AppleDisplayCommitVidPn` at `:1664`, plus `EnumVidPnCofuncModality` and
+`RecommendFunctionalVidPn`), driving a single fixed 3024×1964 mode that has run
+on hardware.
+
+**Recommendation to task #12: use it as a cross-check, not a replacement.**
+Reading a known-good implementation against ours is worth real time —
+VidPN is exactly the tedious, subtly-wrong-able surface where a second opinion
+pays — but replacing working, hardware-proven code with 2,722 lines written for
+a virtual display, whose mode enumeration is dynamic where ours is fixed, would
+trade a known state for an unknown one. **The value here is review, not code.**
+
+### 6.5.2 Trap register
+
+Traps someone else has already paid for. Each is recorded with what it cost
+*us*, so a later reader can tell a real fix from a defensive one.
+
+| # | Trap | Our state |
+| --- | --- | --- |
+| 1 | **Bugcheck D1** from pageable `Patch`/`SubmitCommand` — those DDIs run at DISPATCH_LEVEL and a page fault above APC_LEVEL is fatal. | **Was safe by accident, now safe on purpose.** We had no `alloc_text`/`PAGED_CODE` anywhere, so everything was already non-paged — but only by default. Now an explicit contract note at the head of `km/AppleAgxWddm.c` says why, because marking code pageable *looks* like good practice and fails months later on someone else's machine. |
+| 2 | **Paging-pool segment choice turns every TDR into 0x7E.** | **This one was a live bug in our code.** `PagingBufferSegmentId` was `AGXW_SEGMENT_APERTURE`. Re-derived from our own design rather than copying their value: we report `DXGK_PAGETABLEUPDATE_CPU_VIRTUAL`, so the paging buffer is CPU-written scratch the GPU never executes — putting it in the aperture would make every paging operation, *including those issued during reset*, depend on a live aperture mapping. Now `0` (system memory). Reasoning recorded at the assignment. |
+| 3 | **`DXGK_HANDLE_TYPE` has no `DEVICE`; passing one bugchecks 0xFC.** | **Already safe, now documented.** Confirmed against the header: the enum has exactly `ALLOCATION = 1` and `RESOURCE = 2` (`d3dkmddi.h:1357-1361`). Our only use — the §3.5 fallback in `CONTRACT.md` — passes `DXGK_HANDLE_ALLOCATION`. A warning is now attached there, because the API's shape invites assuming a device variant exists. |
+
+**Honest limitation:** the UTM tree is not on this host, so I have acted on the
+three traps that were relayed and have **not** independently mined their ~50-commit
+history. That history is the cheapest knowledge available to this project and it
+is worth a dedicated pass — please route the remainder to me, or give me the
+tree. I would rather say I have not read it than imply I have.
+
+### 6.5.3 Signing and packaging
+
+Task #14 verified by parsing the shipped ARM64 binary that `viogpu3d.sys` and
+its `.cat` are signed by **Microsoft Windows Hardware Compatibility Publisher**
+— i.e. **Partner Center attestation signing, no HLK run required**.
+
+That answers the question `umd/README.md §2.5` left open, and answers it better
+than expected: an ARM64 WDDM display-class miniport can be attestation-signed by
+a small outfit and load on stock Windows with Secure Boot on. There is no
+special policy for display drivers the way there is for `drivers/AicHal`.
+
+**Development path, which matters more to us day to day:** they use a checked-in
+test certificate installed into **both `Root` and `TrustedPublisher`**, after
+which the KMD loads **without a reboot**. That is directly valuable here — this
+machine cannot be cold-booted at will, and a driver-install loop that needs no
+reboot is the difference between a tight iteration and a slow one.
+
+Our existing pipeline already produces the right shape: `AppleAgxGpu` is
+embed-signed on the macOS host with `osslsigncode` and catalogued in a WinPE
+QEMU VM. `AppleAgxWddm` needs the same treatment plus one addition already
+reflected in `AppleAgxWddm.inx`: **the UMD DLL must be a catalogued member**,
+since `UserModeDriverName` points into the driver store. That is a CDF change,
+not a mechanism change.
+
+> **Open, and deliberately not assumed: HVCI.** Nothing in their work addresses
+> it. A WDDM miniport under HVCI has real constraints (no `MmMapIoSpace` of
+> arbitrary ranges, W^X enforcement, restrictions around executable pool). Given
+> that this driver maps eight MMIO apertures and shares page-table memory with
+> firmware, HVCI compatibility should be treated as an **open question with a
+> plausible negative answer**, not as inherited.
+
+---
+
 ## 7. Layout
 
 ```
@@ -314,7 +457,7 @@ a well-formed request is.
 ## 8. Build and test
 
 ```console
-sh drivers/AppleAgxWddm/tests/run-host-tests.sh    # 148 checks, + ASan/UBSan
+sh drivers/AppleAgxWddm/tests/run-host-tests.sh    # 219 checks, + ASan/UBSan
 AURORA_ASAHI_WORKSPACE=... drivers/AppleAgxWddm/build-macos.sh
 ```
 

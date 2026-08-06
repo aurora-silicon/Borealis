@@ -243,7 +243,26 @@ static NTSTATUS AgxwQuerySegment3(PAGXW_ADAPTER Adapter,
     seg->pBankRangeTable = NULL;
 
     out->NbSegment = AGXW_SEGMENT_COUNT;
-    out->PagingBufferSegmentId = AGXW_SEGMENT_APERTURE;
+
+    /*
+     * PAGING BUFFER SEGMENT -- 0 means system memory, and 0 is correct here.
+     *
+     * This read AGXW_SEGMENT_APERTURE until the UTM/virtio-gpu prior art
+     * flagged the paging-pool segment choice as a trap that turns every TDR
+     * into an 0x7E. Re-deriving it from our own design rather than copying
+     * their value: we report PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL,
+     * so the paging buffer is a CPU-written scratch buffer that the GPU never
+     * executes and never needs mapped. Placing it in the aperture segment would
+     * make every paging operation depend on an aperture mapping being live --
+     * including the paging operations issued during reset, when it may not be.
+     * That is a deadlock that only manifests under TDR, i.e. only once something
+     * has already gone wrong.
+     *
+     * System memory has no such dependency, costs nothing (every allocation is
+     * system memory behind the UAT anyway), and removes the reset-path coupling
+     * entirely.
+     */
+    out->PagingBufferSegmentId = 0;
     out->PagingBufferSize = (UINT)AGXW_PAGE_SIZE;
     out->PagingBufferPrivateDataSize = 0;
     return STATUS_SUCCESS;

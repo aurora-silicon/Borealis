@@ -398,6 +398,21 @@ miniport's own private data for that handle, `d3dkmddi.h:1357-1390`). That
 mechanism exists and works; it is just more machinery than the one-per-alloc
 rule needs today, so it is documented rather than built.
 
+> **If you use that fallback, note the hard constraint on it.**
+> `DXGK_HANDLE_TYPE` has exactly two members — MEASURED, `d3dkmddi.h:1357-1361`:
+> ```c
+> typedef enum _DXGK_HANDLE_TYPE {
+>     DXGK_HANDLE_ALLOCATION  = 1,
+>     DXGK_HANDLE_RESOURCE    = 2,
+> } DXGK_HANDLE_TYPE;
+> ```
+> **There is no `DXGK_HANDLE_DEVICE`, and passing one bugchecks 0xFC**
+> (`ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY`) rather than returning an error —
+> reported from the UTM/virtio-gpu miniport's history. The fallback above uses
+> `DXGK_HANDLE_ALLOCATION`, which is one of the two legal values. Do not
+> generalise it to devices; there is no device-handle resolution callback and
+> the shape of the API invites assuming there is.
+
 #### Rejected combinations, and why
 
 Enforced by `agxw_va_protection_validate()` and host-tested:

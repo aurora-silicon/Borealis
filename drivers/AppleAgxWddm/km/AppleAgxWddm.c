@@ -12,6 +12,26 @@
 
 #include "AppleAgxWddm.h"
 
+/*
+ * IRQL / PAGEABILITY CONTRACT -- do not weaken this without reading the note.
+ *
+ * This file deliberately declares NO `#pragma alloc_text(PAGE, ...)` and calls
+ * NO `PAGED_CODE()`. Everything lands in .text, which is non-paged.
+ *
+ * That is not an oversight and it is not merely conservative. Several DXGK DDIs
+ * are called at DISPATCH_LEVEL or above -- DxgkDdiPatch, DxgkDdiSubmitCommand,
+ * DxgkDdiBuildPagingBuffer, DxgkDdiPreemptCommand, the ISR and the DPC -- and
+ * a page fault above APC_LEVEL is bugcheck D1 (DRIVER_IRQL_NOT_LESS_OR_EQUAL).
+ * The UTM/virtio-gpu WDDM miniport shipped that exact bug and had to fix it, so
+ * it is a paid-for lesson rather than a hypothetical.
+ *
+ * The trap is that marking code pageable LOOKS like good practice and costs
+ * nothing until the machine bugchecks under memory pressure -- which is to say,
+ * on someone else's machine, months later. If pageability is ever wanted here,
+ * it must be argued per-function against the documented IRQL of that specific
+ * DDI, never applied file-wide.
+ */
+
 /* ---------------------------------------------------------------------------
  * Adapter lifecycle
  * ------------------------------------------------------------------------- */
