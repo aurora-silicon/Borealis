@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Thu, 6 Aug 2026 01:40:00 -0400
+Subject: [PATCH] asahi: check the executable-BO allocations in the shader
+ upload path
+
+vkcompute dies with 0xC0000005 on J414s at compute pipeline creation, silently
+and with no WER record. These are the unchecked pointers it dies on.
+
+hk_upload_shader() and agx_fast_link() each allocate an
+AGX_BO_EXEC | AGX_BO_LOW_VA buffer and immediately memcpy into the mapping,
+with no check on either the allocation or the map:
+
+  hk_shader.c:948   shader->bo = agx_bo_create(..., AGX_BO_EXEC|AGX_BO_LOW_VA, "Preamble");
+  hk_shader.c:950   memcpy(agx_bo_map(shader->bo), shader->b.binary, size);
+  agx_linker.c:123  linked->bo = agx_bo_create(..., AGX_BO_EXEC|AGX_BO_LOW_VA, "Linked executable");
+  agx_linker.c:125  uint8_t *linked_map = agx_bo_map(linked->bo);
+  agx_linker.c:132  memcpy(linked_map + offset, prolog->binary, sz);
+
+agx_bo_create() returns NULL on failure after one fprintf (agx_bo.c:388), and
+agx_bo_map(NULL) dereferences bo->_map inside agx_bo_map_placed()
+(agx_device.h:209) -- an access violation at a small address. If instead the
+allocation succeeds and the *map* fails, bo->_map stays NULL and the memcpy
+writes through it. Both produce exactly the observed signature.
+
+Why this only bites compute, on a driver whose compiler is otherwise proven:
+vkCreateDevice already compiles a shader end to end -- hk_device.c:417-428
+builds an empty FS and calls hk_compile_shader() -- so SPIR-V-free NIR,
+agx_preprocess_nir and agx_compile_shader_nir all demonstrably work on this
+machine. But that shader has no preamble and no rodata, so it skips
+hk_shader.c:943, and hk_init_link_ht() gives FRAGMENT a linked.ht
+(hk_shader.c:981-984), so it skips the hk_fast_link() at :955 too. A compute
+shader with descriptors gets a reserved preamble (hk_shader.c:1173) and has no
+link hash table, so it takes BOTH branches. These two allocations are the
+first AGX_BO_EXEC|AGX_BO_LOW_VA requests the driver ever makes -- every other
+BO uses flags 0 or AGX_BO_WRITEBACK -- and therefore the first draw on the USC
+VA heap, whose bounds come from the kernel's vm_start/vm_end/vm_kernel_min_size.
+
+So this does not merely stop the crash, it splits the remaining question in
+two, which is the point: a failed *create* means the USC VA heap is wrong,
+i.e. bad GET_PARAMS from the Windows KMD; a failed *map* means the allocation
+was fine and the kernel's GEM_MMAP cannot serve an executable/low-VA BO. The
+diagnostics name which one, with size, VA and handle.
+
+Also fixed while here, and independently real: agx_compile.c:3511 opens
+"/dev/null" for the debug-build disassembler self-test. On Windows that
+resolves to C:\dev\null and fopen returns NULL unless C:\dev exists (the null
+device is "NUL"), and agx2_disassemble fprintf()s to the handle
+unconditionally. NDEBUG is not defined in this build -- meson.build:11-12 sets
+buildtype=debugoptimized with b_ndebug=if-release and build-windows.sh passes
+neither -- so the self-test runs for every shader. It is not the reported
+crash (the device-create shader survives it), but it is a NULL FILE* waiting
+on the machine's C:\ layout.
+
+Not upstreamed yet. The NULL checks and the "NUL" fix belong upstream as they
+are; the diagnostic wording is Aurora-specific.
+---
+ src/asahi/compiler/agx_compile.c |  27 ++++++++++++++++++-
+ src/asahi/lib/agx_linker.c       |  24 ++++++++++++++++-
+ src/asahi/vulkan/hk_shader.c     |  21 +++++++++++++--
+ 3 files changed, 66 insertions(+), 6 deletions(-)
+
+diff --git a/src/asahi/compiler/agx_compile.c b/src/asahi/compiler/agx_compile.c
+index e131bcf..c16b8e5 100644
+--- a/src/asahi/compiler/agx_compile.c
++++ b/src/asahi/compiler/agx_compile.c
+@@ -3507,8 +3507,30 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
+    bool selftest = false;
+ #endif
+ 
++#ifdef _WIN32
++   /* "/dev/null" resolves to C:\dev\null on Windows, and fopen returns NULL
++    * unless C:\dev happens to exist -- the null device is spelled "NUL".
++    * agx2_disassemble fprintf()s to this handle unconditionally, so a NULL
++    * FILE* here is an access violation inside every shader compile. Guard the
++    * self-test on the handle rather than assuming it opened. */
++   if (selftest) {
++      FILE *probe = fopen("NUL", "w");
++      if (probe == NULL) {
++         fprintf(stderr, "agx_compile: no null device; skipping the "
++                         "disassembler self-test\n");
++         selftest = false;
++      } else {
++         fclose(probe);
++      }
++   }
++#endif
++
+    if (dump_shaders || selftest) {
++#ifdef _WIN32
++      FILE *fp = selftest ? fopen("NUL", "w") : stdout;
++#else
+       FILE *fp = selftest ? fopen("/dev/null", "w") : stdout;
++#endif
+       bool errors =
+          agx2_disassemble(binary->data + offset, binary->size - offset, fp);
+ 
+diff --git a/src/asahi/lib/agx_linker.c b/src/asahi/lib/agx_linker.c
+index 445b939..70e81aa 100644
+--- a/src/asahi/lib/agx_linker.c
++++ b/src/asahi/lib/agx_linker.c
+@@ -122,7 +122,29 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
+ 
+    linked->bo = agx_bo_create(dev, size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
+                               "Linked executable");
++   if (!linked->bo) {
++      fprintf(stderr,
++              "agx_fast_link: AGX_BO_EXEC|AGX_BO_LOW_VA allocation of %zu B "
++              "FAILED (shader_base=0x%" PRIx64 "). The USC VA heap is built "
++              "from the kernel's vm_start/vm_end/vm_kernel_min_size, so this "
++              "is where bad GET_PARAMS values first show up.\n",
++              size, dev->shader_base);
++      return;
++   }
++
+    uint8_t *linked_map = agx_bo_map(linked->bo);
++   if (!linked_map) {
++      fprintf(stderr,
++              "agx_fast_link: mapping the %zu B executable BO FAILED "
++              "(va=0x%" PRIx64 ", handle=%u). The allocation succeeded, so "
++              "this is the kernel's GEM_MMAP path for an executable/low-VA "
++              "BO, not the VA heap.\n",
++              size, linked->bo->va ? linked->bo->va->addr : 0,
++              (unsigned)linked->bo->handle);
++      agx_bo_unreference(dev, linked->bo);
++      linked->bo = NULL;
++      return;
++   }
+ 
+    size_t offset = 0;
+ 
+diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
+index 7824f4b..c99ef19 100644
+--- a/src/asahi/vulkan/hk_shader.c
++++ b/src/asahi/vulkan/hk_shader.c
+@@ -947,7 +947,25 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
+ 
+       shader->bo = agx_bo_create(&dev->dev, size, 0,
+                                  AGX_BO_EXEC | AGX_BO_LOW_VA, "Preamble");
+-      memcpy(agx_bo_map(shader->bo), shader->b.binary, size);
++      if (!shader->bo) {
++         fprintf(stderr,
++                 "hk_upload_shader: preamble BO allocation of %zu B FAILED "
++                 "(AGX_BO_EXEC|AGX_BO_LOW_VA, stage %u)\n",
++                 size, (unsigned)shader->info.stage);
++         return;
++      }
++
++      void *map = agx_bo_map(shader->bo);
++      if (!map) {
++         fprintf(stderr,
++                 "hk_upload_shader: mapping the %zu B preamble BO FAILED "
++                 "(va=0x%" PRIx64 ", handle=%u, stage %u)\n",
++                 size, shader->bo->va ? shader->bo->va->addr : 0,
++                 (unsigned)shader->bo->handle, (unsigned)shader->info.stage);
++         return;
++      }
++
++      memcpy(map, shader->b.binary, size);
+       shader->preamble_addr =
+          shader->bo->va->addr + shader->b.info.preamble_offset;
+    }

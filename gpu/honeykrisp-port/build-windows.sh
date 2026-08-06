@@ -61,12 +61,12 @@ wddm_core=$project_dir/drivers/AppleAgxWddm/core
 case $winsys in
     agxkmd)
         out_component=honeykrisp-windows
-        patch_summary="0004 through 0008, 0010 through 0013"
+        patch_summary="0004 through 0008, 0010 through 0013, 0015"
         build_kind="Honeykrisp production ICD (private \\\\.\\AGXKMD ioctl node; no shim)"
         ;;
     d3dkmt)
         out_component=honeykrisp-d3dkmt-windows
-        patch_summary="0004 through 0008, 0010 through 0014"
+        patch_summary="0004 through 0008, 0010 through 0015"
         build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
             print -u2 "missing AppleAgxWddm contract core: $wddm_core"
@@ -125,6 +125,11 @@ done
 (cd "$scratch" && git apply "$port/patches/0011-kmd-uapi-cross-property.patch")
 (cd "$scratch" && git apply "$port/patches/0012-win-error-and-handle-safety.patch")
 (cd "$scratch" && git apply "$port/patches/0013-win-gdi-wsi.patch")
+# 0015 is applied to BOTH configurations: it checks allocation failures that
+# were previously dereferenced unchecked, which is not backend-specific and is
+# never the wrong thing to do.  It is independent of 0014 (disjoint files), so
+# applying it first keeps the conditional below simple.
+(cd "$scratch" && git apply "$port/patches/0015-shader-upload-alloc-diagnostics.patch")
 if [[ $winsys == d3dkmt ]]; then
     (cd "$scratch" && git apply "$port/patches/0014-winsys-d3dkmt.patch")
 fi
