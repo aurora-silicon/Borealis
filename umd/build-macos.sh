@@ -199,12 +199,47 @@ fi
 (cd "$out" && shasum -a 256 AuroraD3D11.dll AuroraD3D11.unstripped.dll \
     aurora-ddiprobe.exe aurora-ddiprobe.unstripped.exe > SHA256SUMS.txt)
 
+# ---------------------------------------------------------------------------
+# 5. Backend provenance -- a GATE, not a comment.
+#
+#    The manifest's Backend line is *emitted by the verifier*, which derives it
+#    from the binary.  This script cannot state a backend; it can only ask, and
+#    a mismatch fails the build.
+#
+#    This exists because a sibling build shipped a manifest reading "Gallium
+#    asahi (AGX GPU through D3DKMT)" for a DLL that was softpipe: the target
+#    linked only driver_swrast, so the asahi driver was never compiled and the
+#    build still exited 0.  The defect was not the wrong string -- it was that
+#    the claim and the artifact had independent sources of truth.  Here they do
+#    not.
+#
+#    AURORA_UMD_BACKEND is what this build believes it produced.  It is `none`
+#    while every render entry point is a trap; it becomes a real backend only
+#    when one is actually linked, and the verifier is what decides whether that
+#    is true.
+# ---------------------------------------------------------------------------
+backend=${AURORA_UMD_BACKEND:-none}
+backend_line=$(python3 "$port/tools/verify-backend-provenance.py" \
+    "$out/AuroraD3D11.dll" --claim "$backend" \
+    --unstripped "$out/AuroraD3D11.unstripped.dll" \
+    --emit-manifest-line 2>&1 >/dev/null) || {
+        # Re-run for the diagnosis; `|| true` because set -e would otherwise
+        # kill the shell here with the verifier's status before the
+        # deliberate exit below.
+        python3 "$port/tools/verify-backend-provenance.py" \
+            "$out/AuroraD3D11.dll" --claim "$backend" \
+            --unstripped "$out/AuroraD3D11.unstripped.dll" >&2 || true
+        print -u2 "refusing to write a manifest that misdescribes the artifact"
+        exit 3
+    }
+
 {
     print "Aurora D3D11 user-mode display driver"
     print "Architecture: ARM64 (aarch64-w64-mingw32)"
     print "WDK:          26100.6584 (Include/10.0.26100.0)"
     print "SDK:          26100.6584 (Include/10.0.26100.0)"
     print "DDI headers:  D3D10DDI_MINOR_HEADER_VERSION 2, D3D11DDI_MINOR_HEADER_VERSION 3"
+    print -r -- "$backend_line"
     print "Proof level:  compiles, links, exports audited; NEVER loaded by a D3D runtime"
     print "Blocked on:   WDDM render miniport (see umd/README.md)"
 } > "$out/BUILD-MANIFEST.txt"

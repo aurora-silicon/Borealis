@@ -89,17 +89,32 @@ fi
 # enforces.  The fragment uses an INF string token, so substitute it before
 # checking -- the validator reads a literal value list.
 literal=$out/aurora-umd-registration-literal.inf
-sed 's/%AURORA_UMD_DLL%/"AuroraD3D11.dll"/g' \
+sed -e 's/%AURORA_UMD_DLL_WOW%/"AuroraD3D11_x86.dll"/g' \
+    -e 's/%AURORA_UMD_DLL%/"AuroraD3D11.dll"/g' \
     "$umd/inf/aurora-umd-registration.inc" > "$literal"
-python3 "$umd/tools/validate-umd-registration.py" "$literal" >/dev/null
+python3 "$umd/tools/validate-umd-registration.py" "$literal" \
+    --driver-wow AuroraD3D11_x86.dll >/dev/null
 echo "aurora-umd-registration-inf: OK"
+
+# The same fragment with one file in both values must be REJECTED: a native
+# ARM64 image cannot load into an emulated 32-bit process.
+same=$out/aurora-umd-registration-same.inf
+sed -e 's/%AURORA_UMD_DLL_WOW%/"AuroraD3D11.dll"/g' \
+    -e 's/%AURORA_UMD_DLL%/"AuroraD3D11.dll"/g' \
+    "$umd/inf/aurora-umd-registration.inc" > "$same"
+if python3 "$umd/tools/validate-umd-registration.py" "$same" \
+       --driver-wow AuroraD3D11_x86.dll >/dev/null 2>&1; then
+    echo "aurora-umd-registration-wow-distinct: FAIL (same file accepted)"
+    exit 1
+fi
+echo "aurora-umd-registration-wow-distinct: OK"
 
 # Advisory: the miniport's INF is the one that actually ships this value.  It
 # is not this tree's file, so a failure here is reported, not fatal.
 miniport_inf=$umd/../drivers/AppleAgxWddm/AppleAgxWddm.inx
 if [ -f "$miniport_inf" ]; then
     if python3 "$umd/tools/validate-umd-registration.py" "$miniport_inf" \
-           >/dev/null 2>&1; then
+           --driver-wow AuroraD3D11_x86.dll >/dev/null 2>&1; then
         echo "aurora-umd-registration-miniport-inf: OK"
     else
         echo "aurora-umd-registration-miniport-inf: ADVISORY FAIL --"

@@ -119,7 +119,14 @@ def main() -> int:
     )
     ap.add_argument("inf", type=Path)
     ap.add_argument("--driver", default="AuroraD3D11.dll",
-                    help="UMD file name expected at each registered index")
+                    help="UMD file name expected in UserModeDriverName "
+                         "(the ARM64X image)")
+    ap.add_argument("--driver-wow", default=None,
+                    help="UMD file name expected in UserModeDriverNameWow "
+                         "(the x86 PE32 image). Defaults to --driver, which is "
+                         "correct only on x86/x64 hosts; on ARM64 the two must "
+                         "differ because a native ARM64 image cannot load into "
+                         "an emulated 32-bit process.")
     ap.add_argument("--indices", default="dx10,dx11",
                     help="comma-separated KMTUMDVERSION names (default dx10,dx11)")
     args = ap.parse_args()
@@ -142,6 +149,7 @@ def main() -> int:
 
     found = 0
     problems: list[str] = []
+    seen_values: dict[str, list[str]] = {}
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith(";"):
@@ -156,16 +164,30 @@ def main() -> int:
             problems.append(f"{label}: value list is not a plain quoted list; "
                             "not checked")
             continue
+        expected = (args.driver_wow or args.driver) \
+            if label.lower().endswith("wow") else args.driver
         shown = ", ".join(repr(e) for e in entries)
         print(f"  {label}: {len(entries)} listed entr"
               f"{'y' if len(entries) == 1 else 'ies'}: [{shown}]")
-        problems.extend(check_value(label, entries, args.driver, indices))
+        problems.extend(check_value(label, entries, expected, indices))
+        seen_values[label.lower()] = [e for e in entries if e != ""][:1]
 
     print()
     if found == 0:
         print(f"FAIL {args.inf.name}: no UserModeDriverName AddReg line found. "
               "Without one the adapter registers no UMD at any index.")
         return 1
+
+    # An ARM64 package cannot serve x86 clients from the native image.
+    native = seen_values.get("usermodedrivername")
+    wow = seen_values.get("usermodedrivernamewow")
+    if args.driver_wow is not None and native and wow and native == wow:
+        problems.append(
+            "UserModeDriverName and UserModeDriverNameWow name the same file "
+            f"({native[0]!r}). A native ARM64 image cannot be loaded into an "
+            "emulated 32-bit process, so the Wow value needs a separate x86 "
+            "PE32 UMD."
+        )
 
     if problems:
         print(f"FAIL {args.inf.name}:")

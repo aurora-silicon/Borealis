@@ -25,6 +25,16 @@ pinned toolchain, the recommendation is:
 
 That is a split decision, and the split is the interesting part.
 
+> ### ⚠ SUPERSEDED — see §9
+>
+> Prior art appeared after this was written (UTM's **Triton**, an MIT D3D11 UMD
+> at feature level 11_1). **Objection §1.1(a) below is empirically wrong**, and
+> I have my own measurement of why. §1.1(c) survives only in a much reduced
+> form. The recommendation is now **Triton + DXVK**, and **D3D10-first is
+> obsolete**. §1.1–§1.5 are retained because the *reasoning method* is still
+> how the decision should be judged — and because being able to see exactly
+> which premise failed is worth more than a clean rewrite.
+
 ### 1.1 Why not DXVK — and the strongest version of the DXVK idea
 
 DXVK is a **runtime** replacement: it exports `D3D11CreateDevice` and
@@ -1062,3 +1072,254 @@ drivers cannot drift apart silently.
 `run-host-tests.sh` additionally runs the validator over the shipping miniport
 INF as an **advisory** check — it is not this tree's file, so a failure there is
 reported rather than fatal.
+
+
+---
+
+## 9. Re-evaluation: Triton changes the answer
+
+Prior art: **UTM v5.0.4 (2026-08-01)** ships D3D11 for Windows 11 ARM64 guests —
+a BSD-3-Clause WDDM render miniport (9,055 lines, ARM64 in production) and
+**Triton**, an **MIT D3D11 UMD implementing the Microsoft DDI at feature level
+11_1** (9,589 lines, of which ~100 touch its virtio transport).
+
+Triton is architecturally *exactly* what §1.1 dismissed: it converts D3D11 DDI
+calls back into D3D11 **API** calls, so what sits behind it is an ordinary
+`ID3D11Device`. On Linux hosts their chain is `DDI → Triton → D3D11 API → DXVK
+→ Vulkan`.
+
+**I could not read the Triton source — it is not on this host.** So rather than
+accept or reject the claim on assertion, I tested the *premise my objection
+rested on*, using headers I do have.
+
+### 9.1 Objection (a) is wrong, and here is my own evidence
+
+§1.1(a) argued the reuse was illusory because the DDI and the API encode
+different semantics, so a bridge would approach the size of DXVK's 32,325-line
+`src/d3d11`. That was reasoning about the shape of the problem without
+measuring it.
+
+MEASURED, comparing `D3D11DDI_DEVICEFUNCS` (152 entries, WDK 26100.6584)
+against `ID3D11Device`/`ID3D11DeviceContext` methods: 44% match by *exact name*
+alone. The residue is not semantic distance — it is naming and specialisation:
+
+| DDI entries | Relationship to the API |
+| --- | --- |
+| `DynamicIABufferMapNoOverwrite`, `DynamicConstantBufferMapDiscard`, `StagingResourceMap`, `DynamicResourceMapDiscard`, … | all one API `Map` with a different `D3D11_MAP` flag — the DDI pre-splits the hot path |
+| `SetRenderTargets`, `SetBlendState`, `SetDepthStencilState`, `SetRasterizerState` | `OMSetRenderTargets`, `OMSetBlendState`, `OMSetDepthStencilState`, `RSSetState` — prefix only |
+| `IaSetTopology`, `QueryEnd`, `DefaultConstantBufferUpdateSubresourceUP` | `IASetPrimitiveTopology`, `End`, `UpdateSubresource` |
+| `ShaderResourceViewReadAfterWriteHazard`, `ResourceReadAfterWriteHazard` | **no API analogue** — hazard hints; a bridge makes them no-ops, since the backend tracks its own hazards |
+| `CalcPrivateXSize` / `CreateX` pairs | the API's single `CreateX`, with the DDI splitting sizing from construction |
+
+So the D3D11 DDI is a *lowered, performance-specialised form of the D3D11 API*,
+not a different model. A near-mechanical bridge over ~150 mostly-one-line
+entries plus object lifetime bookkeeping landing near 10,000 lines is entirely
+credible. **9,589 lines is the right order of magnitude, and my objection was
+not.**
+
+Objection (b) — "presentation is new code either way" — was true and is simply
+answered by someone having written it: `tritonDxgi.c` is a full DXGI DDI, MIT.
+
+### 9.2 Objection (c) survives, but only as one named gap
+
+§1.1(c) — two allocators for one GPU — was the strongest objection and drove
+the whole sequencing. Its original form is **dissolved**: the D3DKMT winsys port
+means Honeykrisp allocates through `D3DKMTCreateAllocation` → dxgkrnl →
+`AppleAgxWddm`, the same allocator the D3D runtime uses.
+
+What remains is the same problem one level up, and it is much smaller. The D3D
+runtime needs a **D3DKMT allocation handle** for anything it presents or shares.
+In this chain the memory is allocated by Honeykrisp behind Vulkan, so something
+must bridge "VkImage" to "D3DKMT handle". MEASURED, both sides:
+
+- **DXVK is already ready.** `src/d3d11/d3d11_features.cpp:294-295` queries
+  `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT` and `…OPAQUE_WIN32_BIT`
+  for its shared-resource tiers, and `d3d11_device.cpp:1486` uses the matching
+  semaphore type. DXVK *expects* the Vulkan driver to speak Win32 external
+  memory.
+- **Honeykrisp does not.** `src/asahi/vulkan/hk_physical_device.c:68-73,164`
+  advertises `KHR_external_memory`, `KHR_external_memory_fd`,
+  `EXT_external_memory_dma_buf`, `KHR_external_fence_fd`,
+  `KHR_external_semaphore_fd` — every handle type is **Linux**. There is no
+  `KHR_external_memory_win32`, `_semaphore_win32` or `_fence_win32`.
+
+That is the whole gap: **three Win32 handle-type backends in one driver.** The
+handle-type-agnostic `KHR_external_memory` plumbing is already present, and
+`OPAQUE_WIN32_KMT` *is* the D3DKMT global-handle type — which, post-winsys-port,
+Honeykrisp's allocations already are. This is plumbing, not architecture:
+weeks, and it belongs to whoever owns the Honeykrisp port.
+
+**It is not optional.** Without it there is no present path and no shared
+resources, so it should be scheduled as a first-class item rather than
+discovered during integration.
+
+### 9.3 D3D10-first is obsolete — and my own M0 finding is why
+
+The case for D3D10-first was that D3D11 meant writing 150 DDI entries from
+scratch, so a lower rung would produce something working sooner. If a D3D11 UMD
+at FL11_1 is largely vendorable, that argument collapses in the good direction.
+
+**It collapses harder than that, on evidence already in this document.**
+§1.6.6 finding 4: `d3d10.dll` and `d3d10_1.dll` both *statically import*
+`d3d11.dll`, and `d3d10core.dll` carries no DDI acceptance tokens at all. There
+is exactly one negotiator. Therefore:
+
+| Base | Serves D3D10 clients | Serves D3D11 clients |
+| --- | --- | --- |
+| **D3D11 UMD** | yes — via `d3d10.dll` → `d3d11.dll`, at full feature level | yes, FL11_1 |
+| D3D10 UMD | yes, FL10_0 | yes, but only FL10_0 |
+
+**A D3D11 UMD strictly dominates.** D3D10 support is not a rung to build; it is
+something a D3D11 UMD gets for free through a runtime that is already there.
+
+**This reverses advice the user acted on, so it should be said plainly:
+D3D10-first was the right call given what was known, and it is the wrong call
+now.** The thing that changed is not opinion — it is that a permissively
+licensed D3D11 UMD turned out to exist.
+
+### 9.4 The effort estimate, checked rather than adopted
+
+2–5 months (from 6–18) is **plausible for the vendoring and build**, with two
+qualifications that should travel with the number:
+
+- It **excludes §9.2's Win32 external-memory work**, which is unscheduled and
+  is a hard prerequisite for present.
+- It is **gated on the miniport**, whose `StartDevice` still returns
+  `STATUS_NOT_IMPLEMENTED`. Nothing loads end-to-end until that lands.
+
+The favourable factors are real: every layer exists, all permissively licensed;
+DXVK 3.0.2 cross-builds for aarch64 with zero patches; and Triton is ~99%
+transport-independent behind a deliberate bridge, which is the difference
+between vendoring and porting. The unfavourable one is that **nobody has run
+any of it against a real GPU driver rather than a virtio one**, and the
+`OPAQUE_WIN32_KMT` gap is the first evidence that "transport-independent" and
+"backend-independent" are not the same claim.
+
+### 9.5 What stands unchanged
+
+- **The M0 result** (§1.6.6): ARM64 `d3d11.dll` retains the D3D10 DDI, the
+  nine-entry acceptance table, `OpenAdapter10` still resolved by name. Now more
+  useful, not less — it is what proves a D3D11 UMD serves D3D10 clients too.
+- **Two-index registration** (§8) and the `UserModeDriverName` truncation bug.
+- **The 150-entry generated table and typed traps.** Under Triton these become
+  a cross-check rather than the implementation: the table is generated from the
+  pinned WDK, so it can verify a vendored UMD fills every slot the *pinned*
+  header declares. Vendored code is compiled against whatever headers its
+  author used.
+- **The accessor discipline** for adapter shape and GPU VAs.
+
+### 9.6 The four-binary ARM64 package — a bug this exposed in my own work
+
+A native ARM64 UMD **cannot be loaded into an emulated process**, so one binary
+cannot serve every client. Windows on ARM64 resolves `UserModeDriverName` to the
+native/ARM64X image (serving ARM64 and, through the forwarder, the ARM64EC
+processes that x64 applications run as) and `UserModeDriverNameWow` to a
+32-bit **x86 PE32** image. A shipping package is four binaries: ARM64X
+forwarder, arm64, arm64ec, x86.
+
+**My INF fragment named the same DLL in both values** — which would leave every
+x86 application unable to load a UMD. Fixed: the fragment now carries separate
+`%AURORA_UMD_DLL%` and `%AURORA_UMD_DLL_WOW%` tokens, and
+`validate-umd-registration.py --driver-wow` rejects an INF that names one file
+in both. A host test asserts the rejection fires.
+
+The same issue is currently live in `drivers/AppleAgxWddm/AppleAgxWddm.inx:115`
+(the earlier empty-entry truncation there has since been fixed). The advisory
+check in `run-host-tests.sh` reports it.
+
+### 9.7 The Gallium port cost — measured, and it settles it
+
+Task #13 tried to build the Mesa route. `src/gallium/drivers/asahi` **has never
+been built for Windows**, and the measurement is not close:
+
+| | |
+| --- | --- |
+| driver size | 13,238 lines |
+| lines in files that `#include <xf86drm.h>` | **4,977** |
+| libdrm call sites | 25 |
+| existing `_WIN32` conditioning | **none** |
+| first build result | `agx_state.h:9:10: fatal error: 'xf86drm.h' file not found` |
+
+Worse than the raw count: `agx_batch.c` builds `struct drm_asahi_submit` and
+issues `DRM_IOCTL_ASAHI_SUBMIT` **directly**, bypassing the `agx_device_ops_t`
+seam the Windows winsys implements — the same defect Honeykrisp needed patch
+0006 to fix for Vulkan. So the seam that was supposed to make this portable is
+not used by the code that most needs it.
+
+Assessed as a patch series of the order of Honeykrisp's 0004–0014: the whole
+Windows port, again, for the Gallium driver.
+
+**Put beside §9.1–9.2, this is decisive.** The two facts arrived independently
+and point the same way:
+
+| | Mesa `d3d10umd` + `asahi` | Triton + DXVK |
+| --- | --- | --- |
+| new porting at the backend layer | ~13k-line Gallium driver, no `_WIN32` anywhere | **none** — DXVK 3.0.2 cross-builds for aarch64 with zero patches, 254/254 targets |
+| UMD layer | frontend exists, D3D10-only | 9,589 MIT lines, FL11_1, ~99% transport-independent |
+| known remaining gap | the Gallium port, *plus* §9.2 | §9.2 only |
+
+Both routes need the Win32 external-memory work in §9.2. Only one of them also
+needs a Gallium port. Also measured: **llvmpipe is impossible on this target**
+— there is no LLVM for `aarch64-w64-mingw32` — so the software fallback that
+Milestone 1 leaned on is softpipe, which narrows the Mesa route's value as a
+bring-up path too.
+
+### 9.8 The failure mode this must never have — now a build gate
+
+Task #13's first asahi build **exited 0 and produced a DLL whose manifest read
+"over Gallium asahi (AGX GPU through D3DKMT)". It was softpipe.**
+`targets/d3d10umd/meson.build:24` links only `driver_swrast`, so ninja never
+compiled the asahi driver and therefore never discovered that it *could not* be
+compiled.
+
+The defect was not the wrong string. It was that **the claim and the artifact
+had independent sources of truth**: a human wrote the manifest, the build
+produced the binary, and nothing compared them. Had it shipped, every
+measurement taken afterwards would have inherited the lie — and a software
+rasteriser is exactly the kind of backend that looks plausible until you
+measure performance.
+
+`umd/tools/verify-backend-provenance.py` inverts the direction. It reads the
+built PE — COFF symbols from the unstripped image, string literals from the
+shipped one — decides what is actually linked in, and **emits the manifest's
+`Backend:` line itself**. `build-macos.sh` cannot state a backend; it can only
+ask, and a mismatch fails the build with a non-zero status and writes no
+manifest at all.
+
+Fail-closed rules, in order of what they catch:
+
+1. A non-`none` claim with **no** positive evidence fails. *Absence of evidence
+   is never confirmation* — that is precisely the trap above.
+2. A claim contradicted by evidence of a different backend fails.
+3. A `none` claim with evidence of any backend fails.
+4. A stripped image with no string evidence for a non-`none` claim fails under
+   rule 1: **unverifiable is a failure, not a pass.**
+
+Verified both directions on the real artifact: this driver claims `none` and
+passes; the same binary claiming `asahi` fails with exit 3 and no manifest is
+written. The gate is live now, while the claim is trivially `none`, rather than
+added later when it would matter — so it is exercised on every build instead of
+being trusted the first time it is needed.
+
+Software backends carry an explicit `SOFTWARE rasteriser — not the GPU` label
+in the manifest line, because the incident showed that a bare name like
+`softpipe` is not loud enough to survive being skim-read.
+
+### 9.9 Recommendation
+
+**Adopt Triton + DXVK. Drop D3D10-first; target D3D11 directly.** Revised
+sequence:
+
+1. **Win32 external memory in Honeykrisp** (§9.2) — the one hard prerequisite,
+   and the only place the prior art does not transfer.
+2. Vendor Triton; replace its ~100 transport lines with D3DKMT/`AppleAgxWddm`.
+3. Build the four-binary ARM64 package (§9.6) with the registration layer §8.
+4. Integrate against the miniport once `StartDevice` is real.
+5. D3D12 later — still a different DDI (§3, Milestone 7), and `vkd3d-proton` in
+   `gpu/vkd3d-port/` is still the right reference for its explicit-state model.
+
+**What would change this back:** if reading the Triton source shows its DDI↔API
+bridge is materially entangled with virtio semantics rather than just virtio
+*transport* — the `OPAQUE_WIN32_KMT` gap is a hint that the boundary may be less
+clean than the line count suggests. That is the first thing to check on the
+source, and it is cheap to check.

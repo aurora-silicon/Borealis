@@ -58,10 +58,33 @@
 ; catalog, or the driver store will not contain the file this value names.
 ; ---------------------------------------------------------------------------
 
+; ---------------------------------------------------------------------------
+; WHY THE TWO VALUES NAME DIFFERENT FILES
+; ---------------------------------------------------------------------------
+; A native ARM64 UMD cannot be loaded into an emulated process, so one binary
+; cannot serve every client on this platform.  Windows on ARM64 resolves:
+;
+;   UserModeDriverName     -> the native/ARM64X image, loaded into ARM64 and
+;                             (via the ARM64X forwarder) ARM64EC processes.
+;                             ARM64EC is what x64 applications run as under
+;                             emulation, so this one file must satisfy both.
+;   UserModeDriverNameWow  -> a 32-bit **x86 PE32** image, for x86 processes.
+;
+; A shipping ARM64 UMD package is therefore four binaries: a code-less ARM64X
+; forwarder under the registered name, plus arm64, arm64ec and x86 payloads.
+; (Confirmed by prior art: this is the shape UTM ships for its ARM64 guest
+; D3D11 driver.)  Naming the same file in both values -- as an earlier draft of
+; this fragment did -- leaves every x86 application unable to load a UMD.
+; ---------------------------------------------------------------------------
+
 [Aurora_UMD_AddReg]
-HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %AURORA_UMD_DLL%, %AURORA_UMD_DLL%, %AURORA_UMD_DLL%
-HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, %AURORA_UMD_DLL%, %AURORA_UMD_DLL%, %AURORA_UMD_DLL%
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %AURORA_UMD_DLL%,     %AURORA_UMD_DLL%,     %AURORA_UMD_DLL%
+HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, %AURORA_UMD_DLL_WOW%, %AURORA_UMD_DLL_WOW%, %AURORA_UMD_DLL_WOW%
 
 ; Strings the including INF must define:
-;   AURORA_UMD_DLL = "AuroraD3D11.dll"     ; one DLL serves D3D10 now, D3D11 later
-;   REG_MULTI_SZ   = 0x00010000
+;   AURORA_UMD_DLL     = "AuroraD3D11.dll"    ; ARM64X forwarder (arm64 + arm64ec)
+;   AURORA_UMD_DLL_WOW = "AuroraD3D11_x86.dll"; x86 PE32, for emulated 32-bit apps
+;   REG_MULTI_SZ       = 0x00010000
+;
+; Both must be CopyFiles members and catalogued, along with the arm64 and
+; arm64ec payloads the forwarder resolves to.
