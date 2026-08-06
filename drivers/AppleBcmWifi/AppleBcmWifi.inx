@@ -5,6 +5,77 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.48.0.0 (2026-08-06): PER-SLOT PROBE ARMING -- and the synthesis that makes
+; it necessary: THE D0ENTRY EDGE DOES NOT OPEN THE APERTURE.
+;
+; MEASURED, and it was already in hand. Driver 0.45, generations 49 (cold) and
+; 51 (warm), BOTH recorded tcm_probe_attempted 1 with tcm_probe_succeeded 0 --
+; both died inside probe slot 0x1, AFTER_D0_EDGE, which reads BAR2 + RamBase
+; immediately after the D0Entry edge with d0_sys_mem_edge_performed already 1.
+;
+; So the edge that EvtDeviceD0Entry performs leaves the aperture dead, warm
+; and cold alike, however complete its receipts look. What opens it is the
+; PRE-COPY re-edge added in 0.42 -- which is exactly why 0.41 (D0 edge only)
+; faulted and 0.44 (D0 edge plus re-edge) wrote the whole image.
+;
+; That reframes the open question. It is not "why does the edge sometimes not
+; work"; it is "why does the SECOND edge sometimes not work", and the two runs
+; that bracket it are indistinguishable by every stamp the driver keeps:
+;
+;                                 0.44 gen 47 (wrote 2.27 MB)   0.46 gen 53 (fault)
+;   d0_sys_mem_reinit_entered                1                        1
+;   d0_sys_mem_ioctl_before / _after       1 / 1                    1 / 1
+;   d0_sys_mem_reset_asserted                1                        1
+;   d0_sys_mem_edge_performed                1                        1
+;   start_uptime_100ns                     warm                452 s, warm
+;
+; Independently MEASURED on bare metal, against a known-good open aperture,
+; none of these closes it: elapsed time (stable across ~20 s of polling), a
+; full D3hot -> D0 round trip (PMCSR 0x4108 -> 0x410b -> 0x4108, aperture
+; unchanged at 0x5d024082), the command register, MSI address/data/enable,
+; every BAR0 window value including zero, the 0x4E0 write-back, TLCNTRL_5,
+; mailbox mask/ack, and reads and writes at 8, 16 and 32 bits.
+;
+; TcmProbeArmed is therefore a BITMASK now, not a boolean:
+;   0x1 AFTER_D0_EDGE   0x2 DOWNLOAD_ENTRY   0x4 AFTER_REEDGE
+; Arming 0x4 alone brackets the interval that actually varies, without paying
+; a boot for slot 0x1's answer, which we already have. Default stays 0.
+; 0.47.0.0 (2026-08-06): GIVE tcm_first_write_performed A SETTER. It has never
+; had one, and its permanent zero was read as evidence.
+;
+; MEASURED 2026-08-06, 0.46 gen 53, a genuinely warm install
+; (start_uptime_100ns 4522710811 = 452 seconds into a settled desktop, the
+; first time that question has been answerable from the record instead of
+; from memory):
+;
+;   tcm_gate 6 DECODE_PROVEN   download_reached 2 ARMED   stage 9
+;   tcm_first_write_performed 0   firmware_image_readback_ok 0
+;   ELR module+0x11e70   ESR 0x92000010   FAR 0x5c0200000
+;
+; +0x11e70 disassembles to the `ldr w8, [x8]` inside HwRead32() -- preceded by
+; its misalignment-refusal path at +0x11e10 and its `dsb sy` at +0x11e2c. Same
+; helper as 0.39's 0x11e30, 0.40's 0x11e5c and 0.41's 0x11e14, drifting one
+; recompile at a time.
+;
+; THE ZERO MEANS NOTHING. tcm_first_write_performed was declared, documented
+; and cleared in AppleBcmWifiHwRecordTcmPlan() as far back as v9, with a
+; comment promising it "stays 0 unless a store is genuinely issued" -- and the
+; store side of that promise WAS NEVER WRITTEN. Nothing in this driver has
+; ever set it to 1. It has read 0 on every record ever taken, including the
+; runs that pushed the full 2.27 MB image over BAR2. Reading it as "the copy
+; never started" put the fault before the first write; it supports no such
+; conclusion, and the posted writes are silent by construction, so "the copy
+; ran" and "the copy did not run" have been indistinguishable in the record
+; this whole time.
+;
+; It is now stamped after TcmCopyIn() returns and FLUSHED before the
+; read-back, which is the instruction that has ended this machine every time.
+; So from here: 1 with readback_ok 0 means the image was written and the
+; aperture died on the read; 0 means the copy itself did not complete. Those
+; are different failures.
+;
+; A receipt with no setter is worse than no receipt: it reads like a
+; measurement.
 ; 0.46.0.0 (2026-08-06): DISARM THE BISECTION PROBE, AND RECORD WHETHER THE
 ; START WAS COLD OR WARM. 0.45 did not regress: it died in its own
 ; instrumentation, on a path 0.44 shares.
@@ -769,7 +840,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.46.0.0
+DriverVer = 08/06/2026,0.48.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

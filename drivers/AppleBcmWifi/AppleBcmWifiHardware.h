@@ -700,6 +700,19 @@
  * primary question; after that it is a hazard sitting in the start path. So
  * it now has its own value and defaults OFF, and re-arming it is one
  * reg add away when a specific interval needs bisecting again.
+ *
+ * IT IS A BITMASK OF SLOTS, NOT A BOOLEAN (0.48.0.0), because the three
+ * probes are not equally safe and we now know which one is not:
+ *
+ *   0x1  AFTER_D0_EDGE     inside EvtDeviceD0Entry
+ *   0x2  DOWNLOAD_ENTRY    after the interrupt connect
+ *   0x4  AFTER_REEDGE      after the pre-copy edge, just before the copy
+ *
+ * MEASURED 2026-08-06, driver 0.45, generations 49 (cold) and 51 (warm):
+ * BOTH runs recorded tcm_probe_attempted 1 with tcm_probe_succeeded 0 -- they
+ * died inside slot 0x1. So the D0Entry edge does NOT leave the aperture live,
+ * warm or cold, and arming 0x1 costs a boot for an answer already in hand.
+ * Arm 0x4 to bracket the interval that actually varies.
  */
 #define APPLE_BCM_WIFI_REG_TCM_PROBE_ARMED L"TcmProbeArmed"
 

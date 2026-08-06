@@ -3293,8 +3293,11 @@ AppleBcmWifiHwProbeTcmRamBase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     ULONG value;
 
-    if (AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_TCM_PROBE_ARMED,
-                                         0u) == 0u)
+    /* Per-slot, not all-or-nothing: slot 0x1 is measured to fault on both
+     * warm and cold starts, so arming the useful slots must not require
+     * arming the one that ends the boot. */
+    if ((AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_TCM_PROBE_ARMED,
+                                          0u) & Slot) == 0u)
         return;
     if (Context->Bar2 == NULL || Context->Bar2Length < sizeof(ULONG) ||
         hw->RamBase > Context->Bar2Length - sizeof(ULONG))
@@ -4269,9 +4272,11 @@ AppleBcmWifiHwClearLatchedPciErrors(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
  *
  * The last one is the one that could not be obtained before without risking
  * the store, and it is obtained here by arithmetic:
- * bar2_physical_address + RamBase. tcm_first_write_performed stays 0 unless
- * a store is genuinely issued, so the record never claims an access that did
- * not happen.
+ * bar2_physical_address + RamBase. tcm_first_write_performed is cleared here
+ * and set to 1 only after the image copy has actually returned -- see the
+ * receipt in AppleBcmWifiHwDownloadFirmware(). Until 0.47.0.0 the setting
+ * side did not exist at all and this field read 0 on every record ever
+ * taken, which was then read as proof that no store had been issued.
  */
 static VOID
 AppleBcmWifiHwRecordTcmPlan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
@@ -5773,6 +5778,36 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         HW_LOG(DPFLTR_ERROR_LEVEL, "%s", "firmware TCM copy out of range\n");
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+
+    /*
+     * ==================================================================
+     * THE RECEIPT THAT WAS NEVER WRITTEN. (0.47.0.0)
+     * ==================================================================
+     *
+     * tcm_first_write_performed has been declared, documented and stamped to
+     * ZERO since v9 -- and NOTHING IN THIS DRIVER HAS EVER SET IT TO ONE.
+     * AppleBcmWifiHwRecordTcmPlan() clears it and its comment promises it
+     * "stays 0 unless a store is genuinely issued"; the store side of that
+     * promise does not exist. The field has read 0 on every record ever
+     * taken, whether or not 2.27 MB went out over BAR2.
+     *
+     * MEASURED 2026-08-06: that dead field was read as proof that the copy
+     * had not started, which put the fault before the first write. It is not
+     * evidence of anything. The posted writes are silent by construction, so
+     * "the copy ran" and "the copy did not run" look identical from the old
+     * record -- which is precisely the ambiguity this field was invented to
+     * remove.
+     *
+     * Stamped HERE, after the copy returns and BEFORE the read-back, and
+     * flushed. Posted writes cannot fault, so reaching this line means the
+     * whole image went out; the very next thing is the read that has ended
+     * this machine every time. So a record with 1 here and readback_ok 0
+     * says "the image was written and the aperture died on the read", and a
+     * record with 0 says "the copy itself did not complete". Those are
+     * different failures and they have been indistinguishable until now.
+     */
+    Context->StartTelemetry.tcm_first_write_performed = 1u;
+    AppleBcmWifiHwPublishTelemetryNow(Context);
 
     /*
      * READ IT BACK. "A read-back check of one word after the image copy would

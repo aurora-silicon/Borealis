@@ -398,7 +398,10 @@ class WifiPhaseSplitTests(unittest.TestCase):
         # only while it is the primary question.
         # Whitespace-collapsed: the call wraps across lines.
         flat = " ".join(probe.split())
-        self.assertIn("APPLE_BCM_WIFI_REG_TCM_PROBE_ARMED, 0u", flat)
+        self.assertIn("APPLE_BCM_WIFI_REG_TCM_PROBE_ARMED, 0u) & Slot", flat,
+                      "the knob is a per-slot bitmask: slot 0x1 is measured to "
+                      "fault warm AND cold, so arming the useful slots must "
+                      "not require arming the one that ends the boot")
         self.assertNotIn("APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED", flat)
 
     def test_the_probe_brackets_both_candidate_intervals(self):
@@ -457,6 +460,30 @@ class WifiPhaseSplitTests(unittest.TestCase):
         for banned in ("AppleBcmWifiBackplaneWrite32", "AppleBcmWifiCoreReset",
                        "HwWrite32"):
             self.assertNotIn(banned, capture)
+
+    def test_the_first_write_receipt_is_actually_written(self):
+        """MEASURED 2026-08-06: tcm_first_write_performed had been declared,
+        documented and cleared since v9, and NOTHING ever set it to 1. It read
+        0 on every record ever taken, and was then read as proof the copy had
+        not started. A receipt with no setter is worse than no receipt."""
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        stripped = strip_c_comments(source)
+        self.assertIn("tcm_first_write_performed = 1u", stripped,
+                      "the receipt must have a setter, not just a clearer")
+
+        download = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwDownloadFirmware"))
+        copy = download.index("TcmCopyIn(Context, hw->RamBase")
+        stamp = download.index("tcm_first_write_performed = 1u", copy)
+        flush = download.index("AppleBcmWifiHwPublishTelemetryNow", stamp)
+        readback = download.index("TcmRead32", flush)
+        self.assertLess(copy, stamp,
+                        "the receipt may only be claimed once the copy returned")
+        self.assertLess(stamp, flush)
+        self.assertLess(flush, readback,
+                        "and it must be on disk before the read-back, which is "
+                        "the instruction that ends the machine")
 
     def test_the_edge_is_repeated_with_zero_gap_before_the_copy(self):
         """MEASURED 2026-08-06 (0.41, generation 26): the D0Entry edge
