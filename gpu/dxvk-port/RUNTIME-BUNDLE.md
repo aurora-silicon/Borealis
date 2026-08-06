@@ -1,0 +1,79 @@
+# J414s app-local D3D11 bundle (DXVK)
+
+This bundle contains the Windows binaries needed to run D3D11 applications on
+the Apple GPU through DXVK and the Asahi-derived Vulkan stack:
+
+- DXVK's `d3d11.dll` **and** `dxgi.dll` — an app-local replacement for the
+  Microsoft D3D11 *runtime*;
+- Khronos `vulkan-1.dll`;
+- Mesa Honeykrisp `vulkan_asahi.dll` and its ICD manifest;
+- `d3d11probe`, `icdprobe` and `vkprobe`; and
+- `run-headless-d3d11.cmd`, a fail-closed ICD → Vulkan → D3D11 ladder.
+
+It **installs nothing**. Copy `bin/` next to an executable and Windows'
+app-local DLL search finds these before System32's. No registry write, no
+signed driver, no elevation.
+
+## The pairing rule
+
+`d3d11.dll` and `dxgi.dll` ship together, always. DXVK's `d3d11.dll`
+statically imports `dxgi.dll` and then queries DXVK-private interfaces
+(`IDXGIVkInteropFactory`, `IDXGIVkMonitorInfo`) on the DXGI objects it is
+handed, so pairing it with Microsoft's DXGI fails at device creation.
+`validate-runtime-bundle.py` reads `d3d11.dll`'s real import table and refuses
+to seal a bundle where the two are separated.
+
+## What this bundle is not
+
+It does **not** make DWM, or the desktop, GPU-accelerated, and it cannot be
+made to. DXVK replaces the D3D11 *runtime*; the system's driver plug-in point
+is the D3D11 *UMD DDI*, a different interface one layer down, and DXVK exports
+no `OpenAdapter10_2` for `UserModeDriverName` to name. The full argument and the
+machine measurements behind it are in `docs/dwm-and-wddm-assessment.md`, copied
+into this bundle. `dwm-evidence.cmd` re-collects those measurements read-only.
+
+## Current proof level
+
+Every binary is built from a pinned clean source archive and has passed PE
+architecture, required-export and import audits on the macOS host. DXVK 3.0.2
+at `1a5919b7edd111887648d1e8bf0c32733e2e00d3` cross-builds for aarch64 with
+**zero patches**.
+
+**Nothing in this bundle has executed on J414s.** As of 2026-08-05 the AGX
+render node was in `CM_PROB_FAILED_START`, so Vulkan enumerated no physical
+device and the D3D11 ladder could not get past its first rung. The probe itself
+*is* validated: `d3d11probe --control-warp` passes end to end against
+Microsoft's System32 D3D11 on WARP, reproducing every expected value, so a
+failure here is a statement about the GPU stack and not about the probe.
+
+## Run order
+
+1. From a non-elevated console, run `run-headless-d3d11.cmd`. It sets
+   `VK_DRIVER_FILES` to this bundle's manifest, stops at the first failed rung,
+   writes one log per rung under `%NTASI_DXVK_EVIDENCE_DIR%` (default
+   `%TEMP%\j414s-dxvk-evidence`), and ends with `J414S_D3D11_SMOKE_PASS`.
+2. `bin\d3d11probe-arm64.exe --control-warp` in a directory with **no** DXVK
+   DLLs is the control: it proves the probe and its oracle, not the driver.
+3. `dwm-evidence.cmd` is read-only and re-confirms the assessment's facts after
+   any display or driver change.
+
+## Layout
+
+The ICD manifest uses `..\bin\vulkan_asahi.dll` — **Windows separators, not
+POSIX ones**. Measured on J414s 2026-08-05: with `../bin/vulkan_asahi.dll`
+every `vkCreateInstance` failed with `LoadLibrary` error 87. Vulkan-Loader's
+`combine_manifest_directory_and_library_path()` only prepends the manifest's
+directory when `library_path` contains the platform `DIRECTORY_SYMBOL` (`'\'`
+on Windows), so a `/` path is passed through as if it were a bare filename.
+Keep `bin/` and `icd/` together, or replace the value with an absolute Windows
+path; the validator rejects both regressions.
+
+`symbols/` is for debugging and must not be placed on an application DLL search
+path. `SHA256SUMS.txt` covers every file in the bundle; `manifests/` records the
+exact source pins.
+
+## Licensing
+
+The bundle keeps the components dynamically separated and includes their
+license texts. Before distributing outside the development team, satisfy DXVK's
+zlib/libpng terms and the repository's `LICENSES.md` binary-distribution gate.
