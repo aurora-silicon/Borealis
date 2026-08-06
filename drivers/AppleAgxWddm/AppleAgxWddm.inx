@@ -6,11 +6,24 @@
 ; shape can be reviewed against drivers/AppleAgxGpu's proven INF before anyone
 ; risks a live install.
 ;
-; BINDS: ACPI\NTAS0024 -- a DIFFERENT hardware ID from drivers/AppleAgxGpu's
+; BINDS TWO IDS:
+;
+;   ACPI\NTAS0024  -- the real adapter. A DIFFERENT hardware ID from
+;                     drivers/AppleAgxGpu's
 ; ACPI\NTAS0023, on purpose. See README.md SS5: keeping the two front ends on
 ; separate ACPI nodes is what lets \\.\AGXKMD keep working while the Honeykrisp
 ; winsys migrates onto D3DKMT, instead of forcing a hard cutover. Only one node
 ; is published by the SSDT at a time, so only one driver can ever claim the GPU.
+;
+;   Root\AppleAgxWddm -- the capability probe (CAPS-PROBE.md). Root-enumerated
+;                     devices are never created by enumeration; one exists only
+;                     if someone deliberately installs it, so this ID cannot
+;                     bind by accident and cannot contend for the GPU. It is
+;                     also why the probe needs no SSDT change and no GPU: the
+;                     question it answers is entirely a dxgkrnl question.
+;
+; Both map to the same install section. What the driver actually does is
+; governed by AgxwStartMode, which ships 0 (fail closed) regardless of node.
 ;
 ; StartType is 3 (demand) and FeatureScore is weak, for the same reason
 ; AppleDisplay's is: a broken package must never cost the working desktop.
@@ -43,7 +56,8 @@ AuroraD3D11_x86.dll = 1,,
 %StdMfg% = Standard,NT$ARCH$.10.0...26100
 
 [Standard.NT$ARCH$.10.0...26100]
-%AppleAgxWddm.DeviceDesc% = AppleAgxWddm_Device, ACPI\NTAS0024
+%AppleAgxWddm.DeviceDesc%      = AppleAgxWddm_Device, ACPI\NTAS0024
+%AppleAgxWddm.ProbeDeviceDesc% = AppleAgxWddm_Device, Root\AppleAgxWddm
 
 [AppleAgxWddm_Device.NT]
 FeatureScore = D6
@@ -165,6 +179,7 @@ ProviderString           = "Aurora Silicon"
 StdMfg                   = "Aurora Silicon"
 DiskName                 = "Aurora Silicon AGX WDDM Installation Disk"
 AppleAgxWddm.DeviceDesc  = "Apple M2 Pro GPU (AGX, WDDM render miniport)"
+AppleAgxWddm.ProbeDeviceDesc = "Apple AGX WDDM capability probe (no hardware)"
 AppleAgxWddm.SVCDESC     = "Apple AGX WDDM Render Miniport"
 
 REG_MULTI_SZ = 0x00010000

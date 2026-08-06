@@ -19,7 +19,7 @@ set -euo pipefail
 driver_dir=${0:A:h}
 project_dir=${driver_dir:h:h}
 asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:-/Users/dj/Developer/Asahi/windows-on-apple-silicon}}
-out=${BUILD_ROOT:-$project_dir/build}/apple-agx-wddm
+out=${OUT_DIR:-${BUILD_ROOT:-$project_dir/build}/apple-agx-wddm}
 
 wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
 sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
@@ -136,4 +136,21 @@ for needle in ("\\Device\\DxgKrnl", "\\Registry\\Machine\\System\\CurrentControl
         sys.exit(f"error: displib.lib did not link (missing {needle})")
 PY
 
+# INF: resolve the architecture stamp and prove nothing is left unresolved.
+# An INF that still contains $TOKEN$ installs as a literal and fails in ways
+# that look like a driver bug rather than a packaging one.
+sed -e 's/\$ARCH\$/arm64/g' "$driver_dir/AppleAgxWddm.inx" > "$out/AppleAgxWddm.inf"
+if grep -qE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf"; then
+    print -u2 "AppleAgxWddm.inf contains unresolved stamp variables"
+    grep -nE '\$[A-Za-z][A-Za-z0-9_]*\$' "$out/AppleAgxWddm.inf" >&2
+    exit 1
+fi
+
+# The INF gate runs against the .inx; re-run it against the generated .inf so a
+# substitution cannot break the UMD registration or re-enable the start mode.
+python3 "$driver_dir/tests/check-inf-umd-registration.py" --inf "$out/AppleAgxWddm.inf"
+
+(cd "$out" && shasum -a 256 AppleAgxWddm.sys AppleAgxWddm.inf > SHA256SUMS.txt)
+
 print "built $out/AppleAgxWddm.sys"
+print "built $out/AppleAgxWddm.inf"

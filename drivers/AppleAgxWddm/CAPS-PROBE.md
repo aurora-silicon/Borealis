@@ -24,73 +24,93 @@ the fallback is the WDDM 1.3 aperture/patch model the UTM prior art shipped.
 
 ---
 
-## 1. What still has to be built before this can run
+## 1. Status: the package is built and verified
 
-Being explicit rather than implying it is ready:
+```
+tools/internal/driver/build-apple-agx-wddm-package.sh   -> signed package
+tools/internal/driver/make-apple-agx-wddm-catalog-qemu.sh
+tools/internal/driver/verify-apple-agx-wddm-package.sh  -> PASS
+```
 
-1. **A packaging script**, `tools/internal/driver/build-apple-agx-wddm-package.sh`,
-   following `build-apple-agx-gpu-package.sh` exactly: `build-macos.sh`, then
-   `osslsigncode` embed-sign on the host, then MakeCat + SignTool in the WinPE
-   QEMU VM using the WDK `OEM_Test_Cert_2017` lab certificate. The CDF is
-   written (`AppleAgxWddm.cdf`) and the INF is written.
-2. **A PnP node to bind to** — see §2, which is a genuine open question and the
-   one place I would like your judgement before I commit to a shape.
+Output at `build/apple-agx-wddm-stage/package/`, embed-signed on the host with
+`osslsigncode` and catalogued by MakeCat + SignTool inside the WinPE QEMU VM,
+using the WDK `OEM_Test_Cert_2017` lab certificate — the same path every other
+driver in this repo takes.
 
-Everything else — driver, INF, CDF, gates — is in the tree and building.
+The verifier asserts the INF binds both node IDs, ships `AgxwStartMode = 0`, is
+demand-start, is an ARM64 PE, and actually linked `displib`. That last check is
+not an import-table check: a miniport does not *import* dxgkrnl, so an import
+check would pass a driver whose `DxgkInitialize` had been dead-stripped. It
+looks for the runtime strings `displib` emits instead.
+
+`devcon.exe` (ARM64, from the WDK) is staged **inside the package** so the
+target needs nothing else.
 
 ---
 
-## 2. Which PnP node — the one thing I want decided before building the package
+## 2. Which PnP node — Option A, root-enumerated
 
-The INF currently binds `ACPI\NTAS0024`, deliberately distinct from
-`AppleAgxGpu`'s `ACPI\NTAS0023` so the two front ends can never race for the
-same hardware (`README.md §5`). **For the caps probe that dependency buys
-nothing**, because the probe never touches the GPU — but it does mean the SSDT
-must publish a second node.
+The INF binds **two** hardware IDs to the same install section:
 
-**Option A — root-enumerated (`Root\AppleAgxWddm`).** No SSDT change, no ACPI
-node, no GPU involvement whatsoever. Installed with `pnputil` /
-`devcon install`. This is the cheapest and safest possible probe.
-**Risk: I do not know that dxgkrnl accepts a root-enumerated full display
-miniport.** Indirect display drivers (IddCx) are root-enumerated routinely, but
-that is a different driver model. I could not establish this from the WDK
-headers, and the UTM prior art is PCI-bound so it does not answer it either.
+- `ACPI\NTAS0024` — the real adapter, deliberately distinct from
+  `AppleAgxGpu`'s `ACPI\NTAS0023` so the two front ends can never race for the
+  same hardware (`README.md §5`).
+- `Root\AppleAgxWddm` — **this probe.** Root-enumerated devices are never
+  created by enumeration; one exists only if someone deliberately installs it.
+  So this ID cannot bind by accident, cannot contend for the GPU, and needs no
+  SSDT change — which is what makes the probe independent of the GPU entirely.
 
-**Option B — the `ACPI\NTAS0024` node**, published by the SSDT alongside the
-existing GPU node. Certainly works as a PnP binding, but requires a boot-chain
-change and puts a second node next to the GPU.
+What the driver *does* is governed by `AgxwStartMode` regardless of which node
+it bound to, so the probe node carries no extra privilege.
 
-**My recommendation: try A first.** If dxgkrnl refuses to start a
-root-enumerated display adapter, that failure is *itself* diagnostic and costs
-one boot, after which B is a known-good fallback. If you would rather not spend
-a boot on an uncertainty, say so and I will build for B directly.
+**The open question this run also answers:** whether dxgkrnl accepts a
+root-enumerated *full display miniport* at all. IddCx drivers are root-enumerated
+routinely, but that is a different driver model, and neither the WDK headers nor
+the PCI-bound UTM prior art settle it. If it refuses, that refusal is a
+first-class result and `ACPI\NTAS0024` is the known-good fallback.
 
 ---
 
 ## 3. Install and enable
 
+Run from the package directory, elevated. Test signing is already on.
+
 ```console
-:: 1. Install the package (test signing already enabled on this target).
+:: 1. Stage the driver into the driver store.
 pnputil /add-driver AppleAgxWddm.inf /install
 
-:: 2. Confirm the device exists and note its instance path.
-pnputil /enum-devices /class Display
+:: 2. Create the root-enumerated node. THIS is what makes the device exist;
+::    step 1 alone only stages the package.
+devcon.exe install AppleAgxWddm.inf Root\AppleAgxWddm
 
-:: 3. Turn ON caps-probe mode. It ships DISABLED and must stay that way in the
-::    package -- tests/check-inf-umd-registration.py fails the build if the INF
-::    default ever changes. This is a per-boot, by-hand action.
-::    <INSTANCE> is the device's driver key under
-::    HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\NNNN
-reg add "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\<NNNN>" ^
-    /v AgxwStartMode /t REG_DWORD /d 1 /f
-
-:: 4. Restart the device so StartDevice re-runs, or reboot.
-pnputil /restart-device "<INSTANCE>"
+:: 3. Find the device and its driver-key index.
+pnputil /enum-devices /class Display /connected
 ```
 
-If the device does not appear at all in step 2, stop and send me the
-`setupapi.dev.log` tail — that is an INF/binding failure, not a caps failure,
-and the two must not be confused.
+Then find the class-key index whose `MatchingDeviceId` is `root\appleagxwddm`:
+
+```console
+for /f %K in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"') do @reg query %K /v MatchingDeviceId 2>nul | find /i "appleagxwddm" >nul && echo %K
+```
+
+```console
+:: 4. Turn ON caps-probe mode. It ships DISABLED and must stay that way in the
+::    package -- the build and the package verifier both fail if that default
+::    changes. This is a per-boot, by-hand action.
+reg add "<CLASSKEY from step 3>" /v AgxwStartMode /t REG_DWORD /d 1 /f
+
+:: 5. Restart the device so StartDevice re-runs.
+devcon.exe restart Root\AppleAgxWddm
+```
+
+Two failure points worth separating, because they look alike and mean opposite
+things:
+
+- **Step 2 fails, or no device appears.** An INF/binding failure — send the
+  `C:\Windows\INF\setupapi.dev.log` tail. Not a caps result.
+- **The device appears but is flagged with a problem code.** That *is* a result:
+  it most likely means dxgkrnl declined the adapter. Send the problem code and
+  the event log below; the probe record may still exist and is worth reading.
 
 ---
 
@@ -99,7 +119,7 @@ and the two must not be confused.
 **The one value that matters:**
 
 ```console
-reg query "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\<NNNN>" /v AgxwCapsProbeResult
+reg query "<CLASSKEY from step 3>" /v AgxwCapsProbeResult
 ```
 
 It is a `REG_BINARY` of `struct agxw_probe_result` (`core/agxw_startmode.h`),
@@ -160,7 +180,13 @@ to start, which is the driver's default behaviour anyway.
 
 ## 6. Afterwards
 
-Set `AgxwStartMode` back to `0` (or remove the value) and restart the device.
-The probe adapter has no reason to persist, and leaving a render adapter
-published that cannot render is the exact condition the fail-closed default
-exists to prevent.
+Remove the probe node entirely — it has no reason to persist, and leaving a
+render adapter published that cannot render is the exact condition the
+fail-closed default exists to prevent:
+
+```console
+devcon.exe remove Root\AppleAgxWddm
+```
+
+The staged driver package can stay; with no node and `AgxwStartMode = 0` it is
+inert.

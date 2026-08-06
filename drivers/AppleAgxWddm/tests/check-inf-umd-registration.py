@@ -68,7 +68,13 @@ def parse_entries(text: str, key: str) -> list:
 
 
 def main() -> None:
-    inf = Path(__file__).resolve().parent.parent / "AppleAgxWddm.inx"
+    # Default target is the source .inx. `--inf PATH` re-runs the same gate
+    # against a generated .inf, so a stamp substitution cannot quietly break
+    # the UMD registration or re-enable the start mode.
+    if "--inf" in sys.argv:
+        inf = Path(sys.argv[sys.argv.index("--inf") + 1])
+    else:
+        inf = Path(__file__).resolve().parent.parent / "AppleAgxWddm.inx"
     if not inf.is_file():
         fail(f"{inf} not found")
     text = inf.read_text(encoding="utf-8")
