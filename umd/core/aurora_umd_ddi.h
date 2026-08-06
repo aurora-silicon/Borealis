@@ -160,6 +160,16 @@ aurora_umd_ddi_feature_level(uint32_t iface);
  * would silently drop the newest interface). */
 size_t aurora_umd_ddi_supported_list(uint64_t *out, size_t cap);
 
+/* True if `iface` appears in the DDI acceptance table MEASURED inside
+ * Microsoft's ARM64 d3d11.dll for Windows 11 25H2 (build 26200).  Advertising
+ * a token the runtime does not list is harmless but can never be selected;
+ * this is how the host tests check that an advertised rung is actually
+ * reachable on the target build. */
+bool aurora_umd_ddi_in_runtime_26200(uint32_t iface);
+
+/* Number of interfaces this build advertises. */
+size_t aurora_umd_ddi_advertised_count(void);
+
 /* Decompose a SUPPORTED token. */
 uint32_t aurora_umd_ddi_supported_iface(uint64_t supported);
 uint32_t aurora_umd_ddi_supported_build(uint64_t supported);

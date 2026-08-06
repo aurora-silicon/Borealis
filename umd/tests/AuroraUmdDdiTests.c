@@ -192,6 +192,111 @@ test_supported_list(void)
     printf("aurora-umd-ddi-supported-list: OK\n");
 }
 
+
+/* ---------------------------------------------------------------------------
+ * The measured runtime acceptance table.
+ *
+ * MEASURED 2026-08-05 from Microsoft's ARM64 d3d11.dll, Windows 11 25H2 build
+ * 26200 (sha256 dc97801d879aa22809081375923842c9f9394df5cb81ed2630b9de77c0a24815,
+ * from Win11_25H2_English_Arm64_v2.iso, sources/install.wim image 1).
+ *
+ * At .rdata rva 0x003af700 there is a nine-entry, strictly descending array of
+ * UINT64 *_DDI_SUPPORTED tokens, delimited by a zero qword before it and
+ * unrelated data after.  Live code at .text rva 0x00167d64 takes its address
+ * (ADRP+ADD) and copies all 72 bytes to a caller buffer after storing the
+ * count 9 -- i.e. it is emitted, not orphaned.
+ *
+ * Four of the nine are D3D10-family.  That is the evidence that the ARM64
+ * D3D11 runtime still knows the D3D10 DDI, which is what the D3D10-first
+ * roadmap rests on.  Pinning it here means a future re-measurement that
+ * disagrees shows up as a test failure with a documented baseline, rather
+ * than as a silent change of assumption.
+ * ------------------------------------------------------------------------ */
+static const uint64_t kRuntime26200Accepts[] = {
+    0x000b002200020000ull, /* D3D11 minor 34, build 2 */
+    0x000b002000090000ull, /* D3D11 minor 32, build 9 */
+    0x000b001000010000ull, /* D3D11 minor 16, build 1 */
+    0x000b000f00000000ull, /* D3D11_1   (minor 15, build 0) */
+    0x000b000a00020000ull, /* D3D11_0   (minor 10, build 2) */
+    0x000a000200010000ull, /* D3D10_1   (minor  2, build 1) */
+    0x000a000700000000ull, /* D3D10_1_x (minor  7, build 0) */
+    0x000a000100040000ull, /* D3D10_0   (minor  1, build 4) */
+    0x000a000600000000ull  /* D3D10_0_x (minor  6, build 0) */
+};
+
+static bool
+runtime_26200_accepts(uint64_t token)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof kRuntime26200Accepts / sizeof kRuntime26200Accepts[0];
+         ++i) {
+        if (kRuntime26200Accepts[i] == token)
+            return true;
+    }
+    return false;
+}
+
+static void
+test_runtime_26200_acceptance(void)
+{
+    uint64_t versions[AURORA_UMD_DDI_SUPPORTED_MAX];
+    size_t count;
+    size_t i;
+    size_t reachable = 0;
+
+    /* The driver's own view of the measured table must match the table. */
+    for (i = 0; i < sizeof kRuntime26200Accepts / sizeof kRuntime26200Accepts[0];
+         ++i) {
+        uint32_t iface = aurora_umd_ddi_supported_iface(kRuntime26200Accepts[i]);
+
+        /* Only the versions this driver models are cross-checkable; the
+         * runtime also lists three newer D3D11 minors we do not implement. */
+        if (aurora_umd_ddi_devicefuncs_kind(iface) ==
+            AURORA_UMD_DEVICEFUNCS_NONE)
+            continue;
+        check(aurora_umd_ddi_in_runtime_26200(iface),
+              "a token measured in the runtime is flagged as such");
+    }
+
+    /* Our exact D3D10.0 token -- build version and all -- must be one the
+     * runtime lists, or nothing we advertise can ever be selected. */
+    check(runtime_26200_accepts(
+              AURORA_UMD_DDI_SUPPORTED(AURORA_UMD_IFACE_D3D10_0, 4)),
+          "the D3D10_0 token this driver emits is in the runtime's table");
+    check(aurora_umd_ddi_in_runtime_26200(AURORA_UMD_IFACE_D3D10_0),
+          "D3D10_0 is flagged reachable on 26200");
+
+    /* Tokens the runtime does not list must be flagged unreachable, so nobody
+     * plans a rung around them.  D3D11_0_7 is the trap here: it looks like a
+     * newer D3D11_0 but the 26200 runtime does not list it. */
+    check(!aurora_umd_ddi_in_runtime_26200(AURORA_UMD_IFACE_D3D11_0_7),
+          "D3D11_0_7 is not reachable on 26200");
+    check(!runtime_26200_accepts(
+              AURORA_UMD_DDI_SUPPORTED(AURORA_UMD_IFACE_D3D11_0_7, 2)),
+          "and its token really is absent from the measured table");
+    check(!aurora_umd_ddi_in_runtime_26200(AURORA_UMD_IFACE_D3D10_0_7),
+          "D3D10_0_7 is not reachable on 26200");
+    check(aurora_umd_ddi_in_runtime_26200(AURORA_UMD_IFACE_D3D11_0),
+          "D3D11_0 is reachable, so the D3D11 rung has somewhere to land");
+
+    /* The decisive property: at least one interface this build advertises is
+     * one the measured runtime will accept.  If this ever fails, the driver
+     * cannot be selected on that build no matter what else is correct. */
+    count = aurora_umd_ddi_supported_list(versions,
+                                          AURORA_UMD_DDI_SUPPORTED_MAX);
+    check(count > 0, "the driver advertises something");
+    for (i = 0; i < count; ++i) {
+        if (runtime_26200_accepts(versions[i]))
+            ++reachable;
+    }
+    check(reachable > 0,
+          "at least one advertised interface is accepted by the 26200 runtime");
+
+    printf("aurora-umd-ddi-runtime-26200: OK (%zu of %zu advertised "
+           "interfaces reachable)\n", reachable, count);
+}
+
 int
 main(void)
 {
@@ -200,5 +305,6 @@ main(void)
     test_advertisement();
     test_feature_level_independence();
     test_supported_list();
+    test_runtime_26200_acceptance();
     return 0;
 }

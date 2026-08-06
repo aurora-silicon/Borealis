@@ -176,6 +176,12 @@ Stated as falsifiable claims, strongest first:
 
 ## 1.6 The gating question: will d3d11.dll talk D3D10 DDI on ARM64?
 
+> **ANSWERED — yes.** MEASURED 2026-08-05 against Microsoft's real ARM64
+> `d3d11.dll` (Windows 11 25H2, build 26200). The runtime carries a nine-entry
+> DDI acceptance table, **four of whose entries are D3D10-family**, emitted by
+> live code, and it still resolves the legacy `OpenAdapter10` entry point by
+> name. Details and the exact evidence in §1.6.6. **D3D10-first stands.**
+
 The endorsed roadmap is **D3D10 first, then D3D11, then D3D12**. That is a good
 plan *if and only if* the system D3D11 runtime will negotiate down to a UMD
 that advertises only the D3D10 DDI. If it will not, a D3D10-only driver is
@@ -308,6 +314,131 @@ gate, and it needs no guest access.**
 Until then, **E2a is runnable now**: `aurora-ddiprobe.exe` Stage A imports only
 `kernel32` and the UCRT (audited by `build-macos.sh`), so it runs in the WinPE
 ARM64 QEMU VM this project already boots for signing.
+
+*(E1 has since been run — see §1.6.6. The blocking artifact was supplied.)*
+
+### 1.6.6 RESULT — the measured answer
+
+**Artifact.** Microsoft `d3d11.dll`, PE32+ Aarch64, 5,024,128 bytes, sha256
+`dc97801d879aa22809081375923842c9f9394df5cb81ed2630b9de77c0a24815`, from
+`Win11_25H2_English_Arm64_v2.iso`, `sources/install.wim` image 1, extracted with
+`wimlib-imagex`.
+
+> **Version skew, stated deliberately.** This driver compiles against **WDK/SDK
+> 26100.6584** headers but the runtime measured here is **build 26200** (25H2).
+> They do not match, and that is intentional: 26200 is what the J414s guest
+> actually runs (10.0.26200.8037), so this is the *target's* runtime rather than
+> the SDK's. Newer runtime against older SDK headers is the normal, supported
+> direction — the DDI is versioned precisely so that holds — but a reader should
+> not assume the two numbers are the same.
+
+Reproduce with `umd/tools/scan-ddi-acceptance.py`.
+
+**Finding 1 — the acceptance table exists and contains D3D10.** At `.rdata`
+rva `0x003af700` there is a nine-entry, strictly descending array of `UINT64`
+`*_DDI_SUPPORTED` tokens, cleanly delimited (a zero qword at `0x003af6f8`
+before it, unrelated data from `0x003af748`):
+
+| rva | token | meaning |
+| --- | --- | --- |
+| `0x003af700` | `0x000b002200020000` | D3D11 minor 34, build 2 |
+| `0x003af708` | `0x000b002000090000` | D3D11 minor 32, build 9 |
+| `0x003af710` | `0x000b001000010000` | D3D11 minor 16, build 1 |
+| `0x003af718` | `0x000b000f00000000` | **D3D11_1** |
+| `0x003af720` | `0x000b000a00020000` | **D3D11_0** |
+| `0x003af728` | `0x000a000200010000` | **D3D10_1** |
+| `0x003af730` | `0x000a000700000000` | **D3D10_1_x** |
+| `0x003af738` | `0x000a000100040000` | **D3D10_0** |
+| `0x003af740` | `0x000a000600000000` | **D3D10_0_x** |
+
+The D3D10 tokens are not in a separate legacy blob — they are the tail of the
+*same* ordered preference list as the D3D11 ones.
+
+**Finding 2 — the table is live, not orphaned data.** Exactly one ARM64
+`ADRP`/`ADD` pair in `.text` takes its address, at rva `0x00167d64`, and the
+surrounding code is unmistakable:
+
+```asm
+mov  w8, #0x9              ; count = 9
+str  w8, [x1]              ; *puEntries = 9
+cbz  x2, done              ; if (buffer == NULL) return
+adrp x8, 0x1803af000
+add  x8, x8, #0x700        ; x8 = &table
+ldp  q6, q7, [x8]          ; copy 72 bytes = 9 * sizeof(UINT64)
+stp  q6, q7, [x2]
+ldp  q6, q7, [x8, #0x20]
+stp  q6, q7, [x2, #0x20]
+ldr  x8, [x8, #0x40]
+str  x8, [x2, #0x40]
+mov  w0, #0                ; S_OK
+ret
+```
+
+That is the `pfnGetSupportedVersions` two-call protocol — count first, then the
+buffer — implemented on the runtime's side over this exact table.
+
+**Finding 3 — the legacy entry point is still resolved by name.** Both
+`OpenAdapter10_2` (rva `0x003b08b0`) and, as a *separate* NUL-terminated
+string, `OpenAdapter10` (rva `0x003b08c0`) are present in `.rdata`, alongside
+`OpenAdapter_D3D11On12`. A runtime that only ever called `OpenAdapter10_2` would
+have no reason to carry the bare name.
+
+**Finding 4 — there is only one negotiator, and it is `d3d11.dll`.** MEASURED
+imports: `d3d10.dll` and `d3d10_1.dll` both **statically import `d3d11.dll`**,
+and `d3d10core.dll` contains **no** acceptance tokens at all. So the D3D10 API
+surface is implemented on top of the D3D11 runtime; both the DX10 and DX11
+registration indices lead to the same negotiation code and the same table.
+This is what makes the two-index registration trick coherent rather than
+merely harmless.
+
+**What this does and does not prove.**
+
+- **Proved:** the ARM64 D3D11 runtime on the target's own build understands the
+  D3D10 DDI, and the exact token this driver emits for D3D10.0 —
+  `0x000A000100040000`, build version and all — is in its accepted set.
+  `umd/tests/AuroraUmdDdiTests.c` pins the whole table so a future
+  re-measurement that disagrees fails a test instead of silently changing an
+  assumption.
+- **Not proved:** that the *adapter-binding* path (INF → `UserModeDriverName` →
+  dxgkrnl → `KMTQAITYPE_UMDRIVERNAME` → LoadLibrary) routes a D3D10-only driver
+  into that code. That is E3, it needs a throwaway machine, and it is the real
+  residual risk. Stage B of `aurora-ddiprobe.exe` narrows it further but cannot
+  close it, because `D3D_DRIVER_TYPE_SOFTWARE` bypasses dxgkrnl by design.
+
+**Three of the versions this driver advertises are not equally useful.**
+MEASURED against the table above: `D3D10_0` and `D3D10_0_x` are accepted;
+**`D3D10_0_7` is not in the runtime's table**, so it can never be selected on
+this build. The same applies to `D3D11_0_7` on the future D3D11 rung — only
+`D3D11_0` (minor 10) is listed. `core/aurora_umd_ddi.c` now records this per
+entry and the host tests assert that at least one advertised interface is
+reachable; the unreachable ones are kept advertised because other Windows
+builds carry different tables.
+
+### 1.6.7 Stage B feasibility in the WinPE QEMU VM — MEASURED, and it is viable
+
+Checked rather than assumed, because it decides whether the live confirmation
+is cheap or a project:
+
+- `d3d11.dll`'s **static** import closure is 34 api-sets plus `dxgi.dll`,
+  `KERNELBASE.dll`, `msvcp_win.dll`, `ntdll.dll` and `win32u.dll`. **Every one
+  of those except `dxgi.dll` is already present in the WinPE ARM64 image**
+  (verified with `wimlib-imagex` against `boot.wim` image 2), and `dxgi.dll` is
+  extracted alongside `d3d11.dll`.
+- The heavyweight dependencies that are *absent* from WinPE — `dxcore.dll`,
+  `d3d11on12.dll`, `D3DSCache.dll`, `dcomp.dll` — are all **delay-loaded**, so
+  they are only needed if those code paths actually run.
+- `qemu-system-aarch64` and the `edk2-aarch64-code.fd` firmware this project
+  already uses are present; the ADK (`winpe.wim`, `WinPE_OCs`) is **not**, but
+  it is not needed — that is only used for adding PowerShell packages, and the
+  probe needs none.
+
+**Recipe** (not yet executed): inject `d3d11.dll`, `dxgi.dll`,
+`AuroraD3D11.dll` and `aurora-ddiprobe.exe` into `boot.wim` image 2, point
+`winpeshl.ini` at the probe, rebuild the boot ISO with `xorriso`, boot under
+QEMU with a raw result drive, and read the marker
+`AURORA_DDIPROBE_PASS` / `_FAIL` back off it. The residual risk is that
+`D3D11CreateDevice` touches the delay-loaded `dxcore.dll` during adapter
+enumeration; if so, that one file is the only addition needed.
 
 ## 2. The KMD dependency, scoped
 
@@ -453,10 +584,44 @@ concerned. What it *does* additionally require, at install time on the target
 There is no HAL-extension-style special policy here — that applies to
 `drivers/AicHal`, not to display drivers.
 
-### 2.6 What this tree needs from the miniport contract
+### 2.6 What this tree needs from the miniport contract — **ANSWERED**
 
-Listed in the order the UMD hits them, with why each matters *here* rather than
-in the abstract:
+The miniport effort has published `drivers/AppleAgxWddm/CONTRACT.md`, with
+`drivers/AppleAgxWddm/core/agxw_contract.h` as the WDK-free machine-readable
+form. Every item below is answered there (§12), and the three that gate the
+most design came back the way this tree needed:
+
+| # | Need | Answer |
+| --- | --- | --- |
+| 1 | private-data size | **Pinned and `_Static_assert`ed on both sides.** `AGXW_RESOURCE_PRIVATE_SIZE` = 16, `AGXW_ALLOC_PRIVATE_SIZE` = 32. A drift is a build failure, not pool corruption. |
+| 2 | when a GPU VA is valid | **Record time. No patch time, no allocation list.** Addresses can be baked into command buffers as recorded. |
+| 3 | CPU-visible segment | **Yes** — `pfnResourceMap` returns a direct pointer; no staging copy. |
+| 4 | escape ABI | Two versioned escapes only (`GET_PARAMS`, `GET_TIME`). |
+| 5 | context/engine | One `D3DKMTCreateDevice` per VM, `CreateContextVirtual` per queue, 1 node, 3D+compute. |
+| 6 | fences | Monitored fences with `FenceValueCPUVirtualAddress` — lock-free CPU-side reads. |
+| 7 | one allocator | **Structural, not conventional:** both this UMD and the Vulkan winsys land on the same `DxgkDdiCreateAllocation`, with the falsifiable acceptance test that *nothing calls `GEM_CREATE`*. This closes the two-allocator objection in §1.1(c). |
+
+**Consequences for this tree**, to act on when the resource layer is written:
+
+- `pfnCalcPrivateResourceSize` returns `AGXW_RESOURCE_PRIVATE_SIZE` from the
+  shared header — **link `agxw_contract.h`, do not transcribe the constant**.
+  `umd/core/aurora_umd_objsize.h` keeps its overflow-checked arithmetic for the
+  driver's *own* object headers, which remain Aurora's problem.
+- Record-time VAs plus no patch locations means the command-buffer design can
+  be the simple one. Per the miniport's own top overturn risk —
+  `ReserveGpuVirtualAddress` possibly not honouring `BaseAddress` — address
+  handling here will stay behind a single accessor so that a change in how VAs
+  arrive does not spread through the resource layer.
+- A CPU-visible segment removes the staging path from `pfnResourceMap`
+  entirely, which is a large simplification of the map/unmap entries.
+- Registration at both the DX10 and DX11 indices is adopted by the INF and
+  pinned as `AGXW_UMD_REGISTERED_INDEX_MASK`. §1.6.6 finding 4 is the
+  measurement that makes it coherent: `d3d10.dll` and `d3d10_1.dll` both
+  statically import `d3d11.dll`, so **both indices lead to the same negotiator
+  and the same acceptance table**.
+
+The original list, retained for provenance — listed in the order the UMD hits
+them, with why each matters *here* rather than in the abstract:
 
 1. **Per-allocation private-data size and layout.** `pfnCalcPrivateResourceSize`
    must return a byte count before the resource exists, and the runtime does not
