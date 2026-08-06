@@ -20,6 +20,22 @@ build_and_run() {
     "$out/$name"
 }
 
+build_and_run_dcpep_runtime() {
+    compiler=$1
+    name=$2
+    shift 2
+
+    "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        "$@" \
+        "$root/AppleDcpDcpepCore.c" "$root/AppleDcpDcpepRuntimeCore.c" \
+        "$root/../AppleRtkit/AppleAscCore.c" \
+        "$root/../AppleRtkit/AppleRtkitCore.c" \
+        "$root/../AppleRtkit/AppleRtkitRuntimeCore.c" \
+        "$root/tests/AppleDcpDcpepRuntimeCoreTests.c" \
+        -o "$out/$name"
+    "$out/$name"
+}
+
 build_and_run_policy() {
     compiler=$1
     name=$2
@@ -36,6 +52,7 @@ build_and_run "$compiler" dcpep AppleDcpDcpepCore.c AppleDcpDcpepCoreTests.c
 build_and_run "$compiler" dptx AppleDcpDptxCore.c AppleDcpDptxCoreTests.c
 build_and_run "$compiler" iboot AppleDcpIbootCore.c AppleDcpIbootCoreTests.c
 build_and_run_policy "$compiler" iboot-policy
+build_and_run_dcpep_runtime "$compiler" dcpep-runtime
 
 if command -v clang >/dev/null 2>&1; then
     build_and_run clang dcpep-sanitize AppleDcpDcpepCore.c \
@@ -44,6 +61,8 @@ if command -v clang >/dev/null 2>&1; then
         AppleDcpDptxCoreTests.c -fsanitize=address,undefined
     build_and_run clang iboot-sanitize AppleDcpIbootCore.c \
         AppleDcpIbootCoreTests.c -fsanitize=address,undefined
+    build_and_run_dcpep_runtime clang dcpep-runtime-sanitize \
+        -fsanitize=address,undefined
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         "$root/AppleDcpIbootCore.c" "$root/AppleDcpIbootPolicyCore.c" \
         "$root/tests/AppleDcpIbootPolicyCoreTests.c" \

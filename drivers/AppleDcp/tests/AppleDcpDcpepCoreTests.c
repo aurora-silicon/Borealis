@@ -424,6 +424,203 @@ static void test_cb_parse(void)
           "cb_parse null chan_buf");
 }
 
+/* ---- D589 swap_complete_ap_gated: the present-completion signal ---- */
+
+static void test_swap_complete_parse(void)
+{
+    struct asi_dcpep_swap_complete sc;
+    uint8_t prefix[ASI_DCPEP_SWAP_COMPLETE_COMMON_PREFIX_SIZE] = {
+        0x78, 0x56, 0x34, 0x12, 0x01};
+
+    /* Only the five bytes both upstream layouts agree on are required. */
+    check(asi_dcpep_swap_complete_parse(prefix, sizeof(prefix), &sc) ==
+              ASI_DCPEP_OK,
+          "swap_complete parses the agreed prefix alone");
+    check(sc.swap_id == 0x12345678u, "swap_complete swap_id is LE u32 at offset 0");
+    check(sc.unk_bool == 1, "swap_complete unk_bool at offset 4");
+    check(sc.input_size == ASI_DCPEP_SWAP_COMPLETE_COMMON_PREFIX_SIZE,
+          "swap_complete records the observed input size");
+    check(sc.layout == ASI_DCPEP_SWAP_COMPLETE_LAYOUT_UNKNOWN,
+          "a prefix-only region matches neither candidate layout");
+
+    check(asi_dcpep_swap_complete_parse(prefix, 4, &sc) == ASI_DCPEP_ERR_RANGE,
+          "swap_complete rejects a region shorter than the agreed prefix");
+    check(asi_dcpep_swap_complete_parse(NULL, sizeof(prefix), &sc) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "swap_complete null input");
+    check(asi_dcpep_swap_complete_parse(prefix, sizeof(prefix), NULL) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "swap_complete null output");
+
+    /* Layout classification is by observed length, and it never changes the
+     * two fields the sources agree on. */
+    static uint8_t full[ASI_DCPEP_SWAP_COMPLETE_M1N1_V13_5_INPUT_SIZE];
+    memset(full, 0xEE, sizeof(full));
+    memcpy(full, prefix, sizeof(prefix));
+
+    check(asi_dcpep_swap_complete_parse(
+              full, ASI_DCPEP_SWAP_COMPLETE_M1N1_V13_5_INPUT_SIZE, &sc) ==
+              ASI_DCPEP_OK,
+          "swap_complete parses the m1n1 V13_5 length");
+    check(sc.layout == ASI_DCPEP_SWAP_COMPLETE_LAYOUT_M1N1_V13_5,
+          "0x6F0 classifies as m1n1 V13_5 (ipc.py:426-430, 860)");
+    check(sc.swap_id == 0x12345678u && sc.unk_bool == 1,
+          "m1n1 layout leaves the agreed prefix decode unchanged");
+
+    check(asi_dcpep_swap_complete_parse(
+              full, ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE, &sc) ==
+              ASI_DCPEP_OK,
+          "swap_complete parses the Asahi >= 13.2 length");
+    check(sc.layout == ASI_DCPEP_SWAP_COMPLETE_LAYOUT_ASAHI_V13_3,
+          "0x6D7 classifies as Asahi >= 13.2 (iomfb_template.h:117-127)");
+    check(sc.swap_id == 0x12345678u && sc.unk_bool == 1,
+          "Asahi layout leaves the agreed prefix decode unchanged");
+
+    check(asi_dcpep_swap_complete_parse(full, 64, &sc) == ASI_DCPEP_OK &&
+              sc.layout == ASI_DCPEP_SWAP_COMPLETE_LAYOUT_UNKNOWN &&
+              sc.input_size == 64,
+          "an unrecognised length still yields swap_id and is flagged UNKNOWN");
+
+    /* The two candidate totals must stay far enough apart that a live capture
+     * actually discriminates them. */
+    check(ASI_DCPEP_SWAP_COMPLETE_M1N1_V13_5_INPUT_SIZE -
+                  ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE ==
+              0x19u,
+          "the m1n1 and Asahi D589 layouts differ by 25 bytes");
+}
+
+/* ---- D592 abort_swap_ap_gated: the dead-swap edge ---- */
+
+static void test_swap_abort_parse(void)
+{
+    uint8_t input[ASI_DCPEP_SWAP_ABORT_INPUT_SIZE] = {0xEF, 0xBE, 0xAD, 0xDE};
+    uint32_t swap_id = 0;
+
+    check(asi_dcpep_swap_abort_parse(input, sizeof(input), &swap_id) ==
+              ASI_DCPEP_OK,
+          "swap_abort parses");
+    check(swap_id == 0xDEADBEEFu, "swap_abort swap_id is a bare LE u32 (ipc.py:863)");
+    check(asi_dcpep_swap_abort_parse(input, 3, &swap_id) == ASI_DCPEP_ERR_RANGE,
+          "swap_abort rejects a short region");
+    check(asi_dcpep_swap_abort_parse(NULL, sizeof(input), &swap_id) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "swap_abort null input");
+    check(asi_dcpep_swap_abort_parse(input, sizeof(input), NULL) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "swap_abort null output");
+}
+
+/* ---- Inbound callback plan ---- */
+
+static void build_cb(uint8_t *shmem, uint32_t channel_base, uint32_t off,
+                     const char tag[4], uint32_t in_len, uint32_t out_len)
+{
+    uint8_t hdr[ASI_DCPEP_CALL_HDR_SIZE];
+
+    check(asi_dcpep_call_hdr_pack(tag, in_len, out_len, hdr) == ASI_DCPEP_OK,
+          "cb plan build: hdr_pack");
+    memcpy(shmem + channel_base + off, hdr, sizeof(hdr));
+}
+
+static void test_cb_plan(void)
+{
+    uint8_t *shmem = calloc(1, ASI_DCPEP_SHMEM_SIZE);
+    struct asi_dcpep_cb_plan plan;
+    uint32_t off = 0x40;
+    uint32_t in_len = ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE;
+    uint32_t len = asi_dcpep_call_data_size(in_len, 0);
+
+    check(shmem != NULL, "cb plan: shmem allocated");
+
+    /* The ordinary case: a D589 swap-complete arriving on the CB channel
+     * while the AP has a call outstanding. */
+    build_cb(shmem, ASI_DCPEP_CH_CB_BASE, off, "D589", in_len, 0);
+    shmem[ASI_DCPEP_CH_CB_BASE + off + ASI_DCPEP_CALL_HDR_SIZE] = 0x11;
+    check(asi_dcpep_cb_plan_build(
+              shmem, ASI_DCPEP_SHMEM_SIZE,
+              asi_dcpep_msg(ASI_DCPEP_CTX_CB, false, (uint16_t)off, len),
+              &plan) == ASI_DCPEP_OK,
+          "cb plan: CB-context callback");
+    check(plan.route == ASI_DCPEP_RX_CB, "cb plan: route CB");
+    check(plan.channel_base == ASI_DCPEP_CH_CB_BASE, "cb plan: CB channel base");
+    check(memcmp(plan.tag, "D589", 4) == 0, "cb plan: tag D589");
+    check(plan.in_len == in_len && plan.out_len == 0, "cb plan: header lengths");
+    check(plan.in_offset ==
+              ASI_DCPEP_CH_CB_BASE + off + ASI_DCPEP_CALL_HDR_SIZE,
+          "cb plan: input offset is shared-region relative");
+    check(shmem[plan.in_offset] == 0x11, "cb plan: input offset addresses the payload");
+    check(plan.out_offset == plan.in_offset + in_len, "cb plan: reply offset");
+    check(plan.ack_ctx == ASI_DCPEP_CTX_CB, "cb plan: ack echoes the arrival context");
+    check(plan.ack_message == asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0),
+          "cb plan: ack is dcpep_msg(ctx,0,0)|ACK (Asahi iomfb.c:218-224)");
+
+    /* The OOBCMD/OOBCB wrinkle: an unsolicited callback announced with
+     * CTX==OOBCMD is read from the OOBCB buffer, and the ack still echoes
+     * OOBCMD. */
+    build_cb(shmem, ASI_DCPEP_CH_OOBCB_BASE, off, "D000", 4, 4);
+    check(asi_dcpep_cb_plan_build(
+              shmem, ASI_DCPEP_SHMEM_SIZE,
+              asi_dcpep_msg(ASI_DCPEP_CTX_OOBCMD, false, (uint16_t)off,
+                            asi_dcpep_call_data_size(4, 4)),
+              &plan) == ASI_DCPEP_OK,
+          "cb plan: OOBCMD-context callback");
+    check(plan.route == ASI_DCPEP_RX_OOBCB, "cb plan: route OOBCB");
+    check(plan.channel_base == ASI_DCPEP_CH_OOBCB_BASE,
+          "cb plan: OOBCMD reads the OOBCB buffer, not OOBCMD's own");
+    check(plan.ack_ctx == ASI_DCPEP_CTX_OOBCMD,
+          "cb plan: OOBCMD ack echoes OOBCMD even though the read came from OOBCB");
+    check(plan.out_offset ==
+              ASI_DCPEP_CH_OOBCB_BASE + off + ASI_DCPEP_CALL_HDR_SIZE + 4,
+          "cb plan: OOBCB reply offset");
+
+    /* An ACK is the caller's own completion and has no plan. */
+    check(asi_dcpep_cb_plan_build(
+              shmem, ASI_DCPEP_SHMEM_SIZE,
+              asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0), &plan) ==
+              ASI_DCPEP_ERR_TYPE,
+          "cb plan rejects an ACK");
+    /* A non-Msg word (SetShmem/InitComplete) has no plan either. */
+    check(asi_dcpep_cb_plan_build(shmem, ASI_DCPEP_SHMEM_SIZE,
+                                  asi_dcpep_msg_init_complete(), &plan) ==
+              ASI_DCPEP_ERR_TYPE,
+          "cb plan rejects a non-Msg word");
+    /* A context with no channel at all. */
+    check(asi_dcpep_cb_plan_build(shmem, ASI_DCPEP_SHMEM_SIZE,
+                                  asi_dcpep_msg(1, false, 0, 12), &plan) ==
+              ASI_DCPEP_ERR_TYPE,
+          "cb plan rejects a context outside the Rx table");
+
+    /* A header whose reserved reply region would leave the channel. Place the
+     * call so that off + 12 + in_len is inside the channel but the out_len
+     * reservation is not. */
+    {
+        uint32_t tail_off = ASI_DCPEP_CHANNEL_SIZE - 0x40;
+        build_cb(shmem, ASI_DCPEP_CH_CB_BASE, tail_off, "D999", 4, 0x100);
+        check(asi_dcpep_cb_plan_build(
+                  shmem, ASI_DCPEP_SHMEM_SIZE,
+                  asi_dcpep_msg(ASI_DCPEP_CTX_CB, false, (uint16_t)tail_off,
+                                ASI_DCPEP_CALL_HDR_SIZE + 4),
+                  &plan) == ASI_DCPEP_ERR_RANGE,
+              "cb plan rejects a reply region that leaves the channel");
+    }
+
+    /* A shared region too small to contain the selected channel. */
+    check(asi_dcpep_cb_plan_build(
+              shmem, ASI_DCPEP_CH_CB_BASE + 0x10,
+              asi_dcpep_msg(ASI_DCPEP_CTX_CB, false, (uint16_t)off, len),
+              &plan) == ASI_DCPEP_ERR_RANGE,
+          "cb plan rejects a truncated shared region");
+
+    check(asi_dcpep_cb_plan_build(NULL, ASI_DCPEP_SHMEM_SIZE, 0, &plan) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "cb plan null shmem");
+    check(asi_dcpep_cb_plan_build(shmem, ASI_DCPEP_SHMEM_SIZE, 0, NULL) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "cb plan null output");
+
+    free(shmem);
+}
+
 /* ---- J414s V13_5 A408 timestamp workaround ---- */
 
 static void test_j414s_swap_payload(void)
@@ -501,7 +698,7 @@ static void test_j414s_swap_payload(void)
 
 static void test_pinned_methods(void)
 {
-    check(ASI_DCPEP_PINNED_METHODS_COUNT == 4, "pinned methods count");
+    check(ASI_DCPEP_PINNED_METHODS_COUNT == 7, "pinned methods count");
 
     const struct asi_dcpep_method *m = NULL;
     check(asi_dcpep_lookup_pinned("A000", &m) == ASI_DCPEP_OK, "lookup A000");
@@ -515,6 +712,18 @@ static void test_pinned_methods(void)
 
     check(asi_dcpep_lookup_pinned("A408", &m) == ASI_DCPEP_OK, "lookup A408");
     check(strcmp(m->name, "swap_submit_dcp") == 0 && m->is_call, "A408 swap_submit_dcp (ipc.py:751)");
+
+    check(asi_dcpep_lookup_pinned("D589", &m) == ASI_DCPEP_OK, "lookup D589");
+    check(strcmp(m->name, "swap_complete_ap_gated") == 0 && !m->is_call,
+          "D589 swap_complete_ap_gated (ipc.py:860)");
+
+    check(asi_dcpep_lookup_pinned("D591", &m) == ASI_DCPEP_OK, "lookup D591");
+    check(strcmp(m->name, "swap_complete_intent_gated") == 0 && !m->is_call,
+          "D591 swap_complete_intent_gated (ipc.py:862)");
+
+    check(asi_dcpep_lookup_pinned("D592", &m) == ASI_DCPEP_OK, "lookup D592");
+    check(strcmp(m->name, "abort_swap_ap_gated") == 0 && !m->is_call,
+          "D592 abort_swap_ap_gated (ipc.py:863)");
 
     check(asi_dcpep_lookup_pinned("A999", &m) == ASI_DCPEP_ERR_NOT_FOUND, "lookup unknown tag");
     check(asi_dcpep_lookup_pinned(NULL, &m) == ASI_DCPEP_ERR_ARGUMENT, "lookup null tag");
@@ -545,6 +754,9 @@ int main(void)
     test_stride_math();
     test_call_pack();
     test_cb_parse();
+    test_swap_complete_parse();
+    test_swap_abort_parse();
+    test_cb_plan();
     test_j414s_swap_payload();
     test_pinned_methods();
 

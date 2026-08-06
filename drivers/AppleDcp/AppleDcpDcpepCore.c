@@ -615,6 +615,101 @@ int asi_dcpep_swap_submit_v13_5_response_parse(
     return ASI_DCPEP_OK;
 }
 
+/* ---- D589 swap_complete_ap_gated ---- */
+
+int asi_dcpep_swap_complete_parse(const uint8_t *input, size_t input_size,
+                                  struct asi_dcpep_swap_complete *out)
+{
+    if (input == NULL || out == NULL)
+        return ASI_DCPEP_ERR_ARGUMENT;
+    if (input_size < ASI_DCPEP_SWAP_COMPLETE_COMMON_PREFIX_SIZE)
+        return ASI_DCPEP_ERR_RANGE;
+    if (input_size > UINT32_MAX)
+        return ASI_DCPEP_ERR_RANGE;
+
+    memset(out, 0, sizeof(*out));
+    out->swap_id = get_u32le(input + ASI_DCPEP_SWAP_COMPLETE_SWAP_ID_OFFSET);
+    out->unk_bool = input[ASI_DCPEP_SWAP_COMPLETE_UNK_BOOL_OFFSET];
+    out->input_size = (uint32_t)input_size;
+    if (input_size == ASI_DCPEP_SWAP_COMPLETE_M1N1_V13_5_INPUT_SIZE)
+        out->layout = ASI_DCPEP_SWAP_COMPLETE_LAYOUT_M1N1_V13_5;
+    else if (input_size == ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE)
+        out->layout = ASI_DCPEP_SWAP_COMPLETE_LAYOUT_ASAHI_V13_3;
+    else
+        out->layout = ASI_DCPEP_SWAP_COMPLETE_LAYOUT_UNKNOWN;
+    return ASI_DCPEP_OK;
+}
+
+int asi_dcpep_swap_abort_parse(const uint8_t *input, size_t input_size,
+                               uint32_t *swap_id)
+{
+    if (input == NULL || swap_id == NULL)
+        return ASI_DCPEP_ERR_ARGUMENT;
+    if (input_size < ASI_DCPEP_SWAP_ABORT_INPUT_SIZE)
+        return ASI_DCPEP_ERR_RANGE;
+    *swap_id = get_u32le(input);
+    return ASI_DCPEP_OK;
+}
+
+/* ---- Inbound callback plan ---- */
+
+int asi_dcpep_cb_plan_build(const uint8_t *shmem, size_t shmem_size,
+                            uint64_t message, struct asi_dcpep_cb_plan *out)
+{
+    uint8_t ctx;
+    bool ack;
+    uint16_t off;
+    uint32_t len;
+    uint32_t base;
+    uint32_t size;
+    size_t in_data_off;
+    uint32_t out_off;
+    int status;
+
+    if (shmem == NULL || out == NULL)
+        return ASI_DCPEP_ERR_ARGUMENT;
+
+    status = asi_dcpep_msg_parse(message, &ctx, &ack, &off, &len);
+    if (status != ASI_DCPEP_OK)
+        return status;
+    /* An ACK is the caller's own completion: dcpep.py:56-60 only flips a
+     * pending-call flag and reads no channel buffer, so there is no plan to
+     * build. */
+    if (ack)
+        return ASI_DCPEP_ERR_TYPE;
+
+    status = asi_dcpep_rx_classify(ctx, false, &out->route);
+    if (status != ASI_DCPEP_OK)
+        return status;
+    status = asi_dcpep_route_channel_base(out->route, &base, &size);
+    if (status != ASI_DCPEP_OK)
+        return status;
+    if ((uint64_t)base + (uint64_t)size > (uint64_t)shmem_size)
+        return ASI_DCPEP_ERR_RANGE;
+
+    status = asi_dcpep_cb_parse(shmem + base, size, off, len, out->tag,
+                                &out->in_len, &out->out_len, &in_data_off,
+                                &out_off);
+    if (status != ASI_DCPEP_OK)
+        return status;
+    /* asi_dcpep_cb_parse already proved off + len fits the channel, but the
+     * reply region sits at off + 12 + in_len and is only reserved, never
+     * carried in `len` when a callee under-declares. Re-check it against the
+     * channel explicitly rather than trusting the header. */
+    if ((uint64_t)out_off + (uint64_t)out->out_len > (uint64_t)size)
+        return ASI_DCPEP_ERR_RANGE;
+
+    out->ack_ctx = ctx;
+    /* Asahi dcp_ack (iomfb.c:218-224): dcpep_msg(context, 0, 0) | ACK -- the
+     * acknowledgement echoes the context the callback arrived on and carries
+     * no offset or length. */
+    out->ack_message = asi_dcpep_msg(ctx, true, 0, 0);
+    out->channel_base = base;
+    out->in_offset = base + (uint32_t)in_data_off;
+    out->out_offset = base + out_off;
+    return ASI_DCPEP_OK;
+}
+
 /* ---- Pinned methods (framing-level only; ipc.py, drivers/AppleDcp/README.md SS2.6) ---- */
 
 const struct asi_dcpep_method asi_dcpep_pinned_methods[ASI_DCPEP_PINNED_METHODS_COUNT] = {
@@ -622,6 +717,11 @@ const struct asi_dcpep_method asi_dcpep_pinned_methods[ASI_DCPEP_PINNED_METHODS_
     {"D000", "did_boot_signal", false}, /* ipc.py:603 */
     {"A407", "swap_start", true},       /* ipc.py:750 */
     {"A408", "swap_submit_dcp", true},  /* ipc.py:751; 7->14 params at V13_5, ipc.py:724,733 */
+    /* The present-completion pair. Only D589's leading swap_id/unk_bool are
+     * modeled; see the header's source-conflict note. */
+    {"D589", "swap_complete_ap_gated", false},    /* ipc.py:860 */
+    {"D591", "swap_complete_intent_gated", false}, /* ipc.py:862 */
+    {"D592", "abort_swap_ap_gated", false},        /* ipc.py:863 */
 };
 
 int asi_dcpep_lookup_pinned(const char tag[4], const struct asi_dcpep_method **out)

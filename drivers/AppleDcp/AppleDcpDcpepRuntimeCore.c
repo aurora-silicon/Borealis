@@ -17,9 +17,63 @@ static int service_once(struct asi_dcp_dcpep_runtime *runtime,
         return ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
     if (message->endpoint == ASI_DCPEP_ENDPOINT)
         return ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE;
-    if (runtime->ops.other_application == NULL ||
-        runtime->ops.other_application(runtime->opaque, message) != 0)
+    if (runtime->ops.other_application != NULL &&
+        runtime->ops.other_application(runtime->opaque, message) == 0)
+        return ASI_DCP_DCPEP_RUNTIME_OK;
+    /*
+     * Governing rule: unrecognised is ignorable-and-logged. An endpoint this
+     * runtime does not model is not this endpoint's error -- failing the
+     * outstanding dcpep call because some other coprocessor service spoke
+     * would make correctness depend on which services happen to be chatty.
+     * Dropping the message can stall that endpoint; it cannot corrupt ours.
+     */
+    if (runtime->foreign_messages == 0)
+        runtime->first_foreign_endpoint = (uint8_t)message->endpoint;
+    runtime->foreign_messages++;
+    return ASI_DCP_DCPEP_RUNTIME_OK;
+}
+
+/*
+ * Service one DCP-initiated dcpep callback: locate it, zero its reply region,
+ * offer it to the consumer, then acknowledge on the context it arrived on.
+ * Mirrors Asahi's dcpep_handle_cb + dcp_ack
+ * (drivers/gpu/drm/apple/iomfb.c:262-291, 218-224); the only divergence is
+ * that an unhandled callback is still acknowledged -- see the note on
+ * asi_dcp_dcpep_runtime_call.
+ */
+static int dispatch_callback(struct asi_dcp_dcpep_runtime *runtime,
+                             uint64_t payload)
+{
+    struct asi_dcpep_cb_plan plan;
+    uint8_t *output;
+    int status;
+
+    status = asi_dcpep_cb_plan_build(runtime->shmem, runtime->shmem_size,
+                                     payload, &plan);
+    if (status == ASI_DCPEP_ERR_RANGE)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_RANGE;
+    if (status != ASI_DCPEP_OK)
         return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+
+    output = NULL;
+    if (plan.out_len != 0) {
+        output = runtime->shmem + plan.out_offset;
+        memset(output, 0, plan.out_len);
+    }
+    runtime->callbacks_seen++;
+    if (runtime->ops.callback == NULL ||
+        runtime->ops.callback(runtime->opaque, plan.tag,
+                              runtime->shmem + plan.in_offset, plan.in_len,
+                              output, plan.out_len) != 0) {
+        if (runtime->callbacks_declined == 0)
+            memcpy(runtime->last_declined_tag, plan.tag, sizeof(plan.tag));
+        runtime->callbacks_declined++;
+    }
+    if (ntasi_rtkit_runtime_send_application(
+            runtime->rtkit, ASI_DCPEP_ENDPOINT, plan.ack_message) !=
+        NTASI_RTKIT_RUNTIME_OK) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
+    }
     return ASI_DCP_DCPEP_RUNTIME_OK;
 }
 
@@ -79,7 +133,12 @@ int asi_dcp_dcpep_runtime_initialize(
                 runtime->command_offset = 0;
                 return ASI_DCP_DCPEP_RUNTIME_OK;
             }
-            return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+            /* DCP may raise callbacks before InitComplete; service them
+             * rather than aborting the handshake. */
+            status = dispatch_callback(runtime, message.payload);
+            if (status != ASI_DCP_DCPEP_RUNTIME_OK)
+                return status;
+            continue;
         }
         if (status < 0)
             return status;
@@ -140,8 +199,23 @@ int asi_dcp_dcpep_runtime_call(
         if (status == ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE) {
             if (asi_dcpep_msg_parse(message.payload, &ctx, &ack,
                                       &message_offset, &message_length) !=
-                    ASI_DCPEP_OK || !ack ||
-                asi_dcpep_rx_classify(ctx, true, &route) != ASI_DCPEP_OK ||
+                ASI_DCPEP_OK) {
+                runtime->call_pending = 0;
+                return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+            }
+            if (!ack) {
+                /* A DCP-initiated callback interleaved with our own
+                 * outstanding call. Service it and keep waiting for the ACK
+                 * (Asahi iomfb.c:330-344 does the same from its RTKit
+                 * thread). */
+                status = dispatch_callback(runtime, message.payload);
+                if (status != ASI_DCP_DCPEP_RUNTIME_OK) {
+                    runtime->call_pending = 0;
+                    return status;
+                }
+                continue;
+            }
+            if (asi_dcpep_rx_classify(ctx, true, &route) != ASI_DCPEP_OK ||
                 route != ASI_DCPEP_RX_ACK_CMD || message_offset != 0 ||
                 message_length != 0) {
                 runtime->call_pending = 0;

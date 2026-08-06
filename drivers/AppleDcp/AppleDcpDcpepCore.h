@@ -10,10 +10,14 @@
  * src/apple-afk-core) and the "iboot" swap interface built on top of AFK
  * (endpoint 0x23, src/apple-dcp-iboot-core), dcpep has **no C implementation
  * in m1n1** -- it exists only in the MIT-licensed Python proxyclient tooling
- * (repos/m1n1/proxyclient/m1n1/fw/dcp/dcpep.py, ipc.py, manager.py, client.py).
- * This module is a byte-exact port of dcpep.py's wire encoding, pinned
- * against drivers/AppleDcp/README.md SS2.6 and SS5.4 (worked test vectors).
- * All source citations below are `dcpep.py:NN` unless another file is named.
+ * (m1n1's proxyclient/m1n1/fw/dcp/dcpep.py, ipc.py, manager.py, client.py).
+ * This module is a byte-exact port of dcpep.py's wire encoding; the worked
+ * test vectors that pin it are in
+ * drivers/AppleDcp/tests/AppleDcpDcpepCoreTests.c, which is the executable
+ * form of that contract.
+ * All source citations below are `dcpep.py:NN` unless another file is named,
+ * and are paths inside the m1n1 checkout -- a sibling of this repository,
+ * not vendored into it.
  *
  * ---- Two message layers ----
  *
@@ -429,13 +433,190 @@ int asi_dcpep_swap_submit_v13_5_response_parse(
     const uint8_t *response, size_t response_size, uint8_t *out_bool,
     uint32_t *opaque_out, uint32_t *ret);
 
+/* ---- D589 swap_complete_ap_gated: the present-completion / VBlank signal ----
+ *
+ * This is the ONLY signal on this hardware that says a submitted swap has
+ * reached the panel.  There is no display-controller vblank interrupt: the
+ * T6020 `dcp@389c00000` device-tree node carries no `interrupts` property at
+ * all, only `mboxes = <&dcp_mbox>` (Asahi linux
+ * arch/arm64/boot/dts/apple/t602x-die0.dtsi), and Asahi's DRM driver
+ * registers no `enable_vblank`/`disable_vblank` and never calls
+ * drm_vblank_init (drivers/gpu/drm/apple/apple_drv.c:213-223).  Its comment
+ * at drivers/gpu/drm/apple/iomfb.c:231 states it directly: the driver
+ * "waits for vblank (a DCP callback)".  Callback slot 589 is bound to the
+ * swap-complete handler at drivers/gpu/drm/apple/iomfb_v13_3.c:96
+ * (`[589] = trampoline_swap_complete`), whose handler
+ * (iomfb_template.c:119-131) timestamps with ktime_get() and raises the DRM
+ * page-flip/vblank event.  m1n1 names the same tag at
+ * proxyclient/m1n1/fw/dcp/ipc.py:860.
+ *
+ * The signal is one-shot per submitted swap, never periodic: if no swap is in
+ * flight the callback never arrives, which is why Asahi has to fake a vblank
+ * on a 5 ms workqueue (dcp.c:213-220, scheduled from iomfb_template.c:1038
+ * and :1384) and again on swap failure (iomfb_template.c:1137-1143).
+ *
+ * ---- UNRESOLVED SOURCE CONFLICT: the payload layout ----
+ *
+ * m1n1 and Asahi disagree about this callback's argument layout, and neither
+ * is a capture of J414s V13.5 firmware, so this codec does NOT pick a winner.
+ *
+ *   m1n1 (proxyclient/m1n1/fw/dcp/ipc.py:426-430, 860), applying the V13_5
+ *   gate:  swap_id uint(4) | unkBool bool(1) | swap_data InPtr(Bytes(0x12))
+ *   inline value (18) | swap_info SwapInfoBlob (0x6c4 + 0x10 at V >= V13_5 =
+ *   0x6d4) | unkUint uint(4) | one trailing InPtr null marker (1)
+ *   = 0x6F0 bytes.
+ *
+ *   Asahi (drivers/gpu/drm/apple/iomfb_template.h:117-127) on its
+ *   DCP_FW_VER >= 13.2 branch:  u32 swap_id | u8 unkbool | u64 swap_data |
+ *   u8 swap_info[0x6c5] | u32 unkint | u8 swap_info_null
+ *   = 0x6D7 bytes.
+ *
+ * They agree on exactly two things, and those two are the only fields the
+ * present-completion path needs: `swap_id` is a little-endian u32 at offset
+ * 0, and `unk_bool` is a byte at offset 4.  Everything past offset 5 differs
+ * (8-byte vs 18-byte swap_data, 0x6c5 vs 0x6d4 swap_info), so this parser
+ * decodes offsets 0 and 4 unconditionally, reports which candidate layout the
+ * observed `in_len` matches (if either), and leaves the remainder opaque.
+ * A live J414s dcpep trace is what resolves this; until then, guessing would
+ * be the dishonest option.
+ */
+
+#define ASI_DCPEP_CB_SWAP_COMPLETE_TAG "D589"
+#define ASI_DCPEP_CB_SWAP_COMPLETE_ID 589u
+#define ASI_DCPEP_CB_SWAP_COMPLETE_INTENT_TAG "D591"
+#define ASI_DCPEP_CB_SWAP_COMPLETE_INTENT_ID 591u
+
+/* Fields both sources agree on. */
+#define ASI_DCPEP_SWAP_COMPLETE_SWAP_ID_OFFSET 0u
+#define ASI_DCPEP_SWAP_COMPLETE_UNK_BOOL_OFFSET 4u
+#define ASI_DCPEP_SWAP_COMPLETE_COMMON_PREFIX_SIZE 5u
+
+/* m1n1 V13_5 component sizes (ipc.py:426-430, 860). */
+#define ASI_DCPEP_SWAP_COMPLETE_DATA_M1N1_SIZE 0x12u  /* SwapCompleteData */
+#define ASI_DCPEP_SWAP_INFO_BLOB_BASE_SIZE 0x6c4u     /* SwapInfoBlob.unk */
+#define ASI_DCPEP_SWAP_INFO_BLOB_V13_5_EXTRA 0x10u    /* Ver("V >= V13_5") */
+#define ASI_DCPEP_SWAP_INFO_BLOB_V13_5_SIZE \
+    (ASI_DCPEP_SWAP_INFO_BLOB_BASE_SIZE + ASI_DCPEP_SWAP_INFO_BLOB_V13_5_EXTRA)
+#define ASI_DCPEP_SWAP_COMPLETE_M1N1_V13_5_INPUT_SIZE 0x6F0u
+
+/* Asahi >= 13.2 component sizes (iomfb_template.h:117-127). */
+#define ASI_DCPEP_SWAP_COMPLETE_DATA_ASAHI_SIZE 8u
+#define ASI_DCPEP_SWAP_INFO_ASAHI_V13_2_SIZE 0x6c5u
+#define ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE 0x6D7u
+
+/* The two candidate totals are derived, not transcribed: if either upstream
+ * component size is ever corrected here, the arithmetic below fails the build
+ * rather than silently accepting a stale total. */
+_Static_assert(ASI_DCPEP_SWAP_COMPLETE_COMMON_PREFIX_SIZE +
+                       ASI_DCPEP_SWAP_COMPLETE_DATA_M1N1_SIZE +
+                       ASI_DCPEP_SWAP_INFO_BLOB_V13_5_SIZE + 4u + 1u ==
+                   ASI_DCPEP_SWAP_COMPLETE_M1N1_V13_5_INPUT_SIZE,
+               "m1n1 V13_5 D589 input size (ipc.py:426-430, 860)");
+_Static_assert(ASI_DCPEP_SWAP_COMPLETE_COMMON_PREFIX_SIZE +
+                       ASI_DCPEP_SWAP_COMPLETE_DATA_ASAHI_SIZE +
+                       ASI_DCPEP_SWAP_INFO_ASAHI_V13_2_SIZE + 4u + 1u ==
+                   ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE,
+               "Asahi >= 13.2 D589 input size (iomfb_template.h:117-127)");
+_Static_assert(ASI_DCPEP_SWAP_COMPLETE_M1N1_V13_5_INPUT_SIZE !=
+                   ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE,
+               "the two candidate layouts must stay distinguishable by length");
+
+enum asi_dcpep_swap_complete_layout {
+    /* in_len matched neither candidate: swap_id/unk_bool are still valid. */
+    ASI_DCPEP_SWAP_COMPLETE_LAYOUT_UNKNOWN = 0,
+    ASI_DCPEP_SWAP_COMPLETE_LAYOUT_M1N1_V13_5 = 1,
+    ASI_DCPEP_SWAP_COMPLETE_LAYOUT_ASAHI_V13_3 = 2,
+};
+
+struct asi_dcpep_swap_complete {
+    uint32_t swap_id;  /* offset 0, both layouts */
+    uint8_t unk_bool;  /* offset 4, both layouts */
+    /* Which candidate the observed length matched, and that length. Record
+     * both: the observed length from a live capture is what settles the
+     * conflict documented above. */
+    uint8_t layout;      /* enum asi_dcpep_swap_complete_layout */
+    uint32_t input_size; /* the in_len the callback header actually carried */
+};
+
+/*
+ * Decode a D589 callback's input region. Requires only
+ * ASI_DCPEP_SWAP_COMPLETE_COMMON_PREFIX_SIZE bytes, because that prefix is
+ * all both upstream layouts agree on and all the present-completion path
+ * needs. Rejects (ASI_DCPEP_ERR_RANGE) a shorter region.
+ */
+int asi_dcpep_swap_complete_parse(const uint8_t *input, size_t input_size,
+                                  struct asi_dcpep_swap_complete *out);
+
+/* ---- D592 abort_swap_ap_gated: "this swap will never complete" ----
+ *
+ * The counterpart edge to D589, and the one a Windows present pipeline needs
+ * most: a present that silently never completes stalls the compositor queue
+ * and eventually TDRs, so "dead" must be an observable outcome rather than a
+ * timeout. Unlike D589 there is NO source conflict here -- m1n1
+ * (proxyclient/m1n1/fw/dcp/ipc.py:863) and Asahi
+ * (drivers/gpu/drm/apple/iomfb_template.c:1057-1061, whose handler takes a
+ * bare `u32 *swap_id`) agree the whole argument is one little-endian u32.
+ * Asahi currently only traces it; nothing upstream acts on it.
+ *
+ * D592 is not the only way a swap dies. Asahi's hotplug handler
+ * (iomfb_template.c:1034-1039) notes that after an unplug "swap will not
+ * complete until the next set_digital_out_mode" and fakes a vblank, and a
+ * non-zero A408 return means no completion will ever follow
+ * (iomfb_template.c:1137-1143). A consumer must treat all three as the same
+ * outcome.
+ */
+#define ASI_DCPEP_CB_SWAP_ABORT_TAG "D592"
+#define ASI_DCPEP_CB_SWAP_ABORT_ID 592u
+#define ASI_DCPEP_SWAP_ABORT_INPUT_SIZE 4u
+
+int asi_dcpep_swap_abort_parse(const uint8_t *input, size_t input_size,
+                               uint32_t *swap_id);
+
+/* ---- Inbound callback plan ----
+ *
+ * Everything a bounded synchronous dcpep runtime must work out before it can
+ * service a DCP-initiated callback, derived in one pure step from the shared
+ * region and the inbound 64-bit Msg word so it can be host-tested without a
+ * mailbox. Mirrors Asahi's dcpep_handle_cb (drivers/gpu/drm/apple/iomfb.c:
+ * 262-291) plus its dcp_ack (iomfb.c:218-224): locate the channel, parse the
+ * 12-byte header, zero the reply region, run the handler, then acknowledge on
+ * the context the callback arrived on.
+ *
+ * All offsets are relative to the base of the shared region, so a caller can
+ * use them directly against the pointer it handed asi_dcpep_cb_plan_build.
+ */
+struct asi_dcpep_cb_plan {
+    enum asi_dcpep_rx_route route;
+    uint8_t ack_ctx;          /* the CTX value to echo back in the ack */
+    uint64_t ack_message;     /* the ready-to-send 64-bit ack Msg word */
+    uint32_t channel_base;    /* shared-region offset of the channel used */
+    char tag[4];              /* NOT NUL-terminated */
+    uint32_t in_len;
+    uint32_t out_len;
+    uint32_t in_offset;       /* shared-region offset of the input bytes */
+    uint32_t out_offset;      /* shared-region offset of the reply region */
+};
+
+/*
+ * Build the plan for an inbound dcpep Msg word that is a new callback (ACK
+ * clear). Rejects (ASI_DCPEP_ERR_TYPE) a non-Msg word or an ACK -- an ACK is
+ * the caller's own completion and touches no channel buffer. Rejects
+ * (ASI_DCPEP_ERR_RANGE) any header whose input or reply region would leave
+ * the selected channel or the supplied shared region.
+ *
+ * `shmem_size` must cover the whole 1 MiB dcpep region; the function does not
+ * read `shmem` beyond the parsed header.
+ */
+int asi_dcpep_cb_plan_build(const uint8_t *shmem, size_t shmem_size,
+                            uint64_t message, struct asi_dcpep_cb_plan *out);
+
 /* ---- Pinned methods ----
  *
  * The only per-method facts drivers/AppleDcp/README.md pins with a source
- * citation (SS2.6): these four tags exist, their direction (A=call/
- * D=callback), and their name. The J414s V13.5 A407/A408 payloads are modeled
- * above; the remaining method payloads are explicitly out of scope -- see
- * the header comment and README.md "UNKNOWN".
+ * citation (SS2.6): these tags exist, their direction (A=call/
+ * D=callback), and their name. The J414s V13.5 A407/A408 payloads and the
+ * D589 common prefix are modeled above; the remaining method payloads are
+ * explicitly out of scope -- see the header comment and README.md "UNKNOWN".
  */
 struct asi_dcpep_method {
     const char tag[5]; /* NUL-terminated for convenience */
@@ -443,7 +624,7 @@ struct asi_dcpep_method {
     bool is_call; /* true: A### (AP->DCP); false: D### (DCP->AP) */
 };
 
-#define ASI_DCPEP_PINNED_METHODS_COUNT 4u
+#define ASI_DCPEP_PINNED_METHODS_COUNT 7u
 extern const struct asi_dcpep_method asi_dcpep_pinned_methods[ASI_DCPEP_PINNED_METHODS_COUNT];
 
 /* Linear lookup by tag. Returns ASI_DCPEP_ERR_NOT_FOUND if `tag` isn't one
