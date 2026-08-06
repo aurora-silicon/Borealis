@@ -6,9 +6,9 @@
  * Apple DCP "dptx-port" remote-port endpoint, host-testable codec.
  *
  * dptx-port is AFK/EPIC application endpoint 0x2a
- * (`#define DCP_DPTX_PORT_ENDPOINT 0x2a`, repos/m1n1/src/dcp/dptx_port_ep.c:16;
+ * (`#define DCP_DPTX_PORT_ENDPOINT 0x2a`, m1n1/src/dcp/dptx_port_ep.c:16;
  * cross-checked in the Python proxyclient tooling's endpoint table,
- * `0x2a: DCPDPTXPortEndpoint`, repos/m1n1/proxyclient/m1n1/fw/dcp/iboot.py:208).
+ * `0x2a: DCPDPTXPortEndpoint`, m1n1/proxyclient/m1n1/fw/dcp/iboot.py:208).
  * It is the endpoint that drives external DisplayPort/HDMI over Type-C
  * (`drivers/AppleDcp/README.md` SS1: "0x2a `AppleDCPDPTXRemotePort` -- DP
  * link-training remote calls where **DCP calls back into the AP** to drive
@@ -19,7 +19,7 @@
  * a standalone codec, matching this tree's established pattern for each DCP
  * endpoint seam.
  *
- * Source: `repos/m1n1/src/dcp/dptx_port_ep.c` / `dptx_port_ep.h`. These files
+ * Source: `m1n1/src/dcp/dptx_port_ep.c` / `dptx_port_ep.h`. These files
  * carry the header `// SPDX-License-Identifier: GPL-2.0-only OR MIT`
  * (`dptx_port_ep.c:1`, `dptx_port_ep.h:1`) -- dual-licensed, used here under
  * the MIT arm only, per `drivers/AppleDcp/README.md` SS6 point 7 ("use
@@ -31,7 +31,7 @@
  * unless another file is named. The generic "std-service AP-call" envelope
  * (the 68-byte call header and the NOTIFY_ACK reply-building scheme) is
  * shared machinery every AFK/EPIC std-service endpoint uses, not something
- * `dptx_port_ep.c` itself defines -- it lives in `repos/m1n1/src/afk.c`
+ * `dptx_port_ep.c` itself defines -- it lives in `m1n1/src/afk.c`
  * (MIT, no dual-license caveat) and is modeled here because
  * `src/apple-afk-core`'s own README explicitly defers it ("std-service
  * AP-calls ... are out of scope for this seam; the contract spec proposes
@@ -51,7 +51,7 @@
  * request/release display, set HPD -- SS4 below) using a different, older
  * "epic_service_call" (group, command) scheme. Both directions ride the same
  * AFK/EPIC std-service channel (`SUBTYPE_STD_SERVICE = 0xc0`,
- * `repos/m1n1/src/afk.h:11`) but are wire-incompatible with each other --
+ * `m1n1/src/afk.h:11`) but are wire-incompatible with each other --
  * modeled as two separate families of functions below, matching the source's
  * own separation (`dptxport_call()` / `dptxport_apcall_*` structs vs.
  * `afk_service_call()` / `struct epic_service_call`).
@@ -80,7 +80,7 @@
  *   *is* gated in the source it was ported from).
  * - **A conflicting, older encoding found in the Python tooling.** This
  *   module's design brief asked specifically to check
- *   `repos/m1n1/proxyclient/m1n1/fw/dcp/` for dptx endpoint detail beyond the
+ *   `m1n1/proxyclient/m1n1/fw/dcp/` for dptx endpoint detail beyond the
  *   GPL C code. It has some: `dcpav.py` defines `DCPDPTXRemotePortService`
  *   (`NAME = "dcpdptx-port-epic"`, `dcpav.py:53-54` -- the exact same service
  *   name string `dptxport_init` matches against, `dptx_port_ep.c:481`) with

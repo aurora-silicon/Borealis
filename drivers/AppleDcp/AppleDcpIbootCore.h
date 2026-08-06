@@ -7,7 +7,7 @@
  * framebuffer (power on, wait for a display, pick a mode, hand DCP a
  * surface).
  *
- * Ported from the MIT-licensed m1n1 driver (repos/m1n1/src/dcp_iboot.c,
+ * Ported from the MIT-licensed m1n1 driver (m1n1/src/dcp_iboot.c,
  * dcp_iboot.h) and pinned against drivers/AppleDcp/README.md SS3 (dcp_iboot
  * swap interface) and SS5.4 (worked test vectors). This is EPIC endpoint
  * 0x23's "disp0-service": every op is one afk_epic_command with EPIC

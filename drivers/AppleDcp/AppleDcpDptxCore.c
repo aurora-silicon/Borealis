@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Constants and struct layouts in this file are ported from
- * repos/m1n1/src/dcp/dptx_port_ep.c / .h ("// SPDX-License-Identifier:
+ * m1n1/src/dcp/dptx_port_ep.c / .h ("// SPDX-License-Identifier:
  * GPL-2.0-only OR MIT"), used under the MIT arm, and from
- * repos/m1n1/src/afk.c (MIT, no dual-license caveat). See apple_dcp_dptx.h
+ * m1n1/src/afk.c (MIT, no dual-license caveat). See apple_dcp_dptx.h
  * for the full citation list and scope notes.
  */
 #include "AppleDcpDptxCore.h"
