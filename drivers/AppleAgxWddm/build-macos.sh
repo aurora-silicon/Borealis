@@ -92,9 +92,11 @@ sources=(
     "$driver_dir/km/AppleAgxWddm.c"
     "$driver_dir/km/AppleAgxWddmCaps.c"
     "$driver_dir/km/AppleAgxWddmEscape.c"
+    "$driver_dir/km/AppleAgxWddmProbe.c"
     "$driver_dir/core/agxw_contract.c"
     "$driver_dir/core/agxw_paging.c"
     "$driver_dir/core/agxw_scanout.c"
+    "$driver_dir/core/agxw_startmode.c"
     "$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core/agx_uat.c"
 )
 

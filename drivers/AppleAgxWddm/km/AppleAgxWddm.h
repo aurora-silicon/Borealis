@@ -21,6 +21,7 @@
 #include <dispmprt.h>
 
 #include "agxw_contract.h"
+#include "agxw_startmode.h"
 
 #define AGXW_POOL_TAG 'WXGA' /* "AGXW" */
 
@@ -54,6 +55,9 @@ typedef struct _AGXW_ADAPTER {
     DXGK_START_INFO DxgkStartInfo;
 
     /* --- lifecycle --- */
+    enum agxw_start_mode StartMode;
+    struct agxw_start_policy StartPolicy;
+    struct agxw_probe_result Probe;
     BOOLEAN Started;
     BOOLEAN HardwarePrepared;
     BOOLEAN FirmwareBooted;
@@ -102,6 +106,10 @@ typedef struct _AGXW_ADAPTER {
     /* --- interrupt --- */
     ULONG InterruptMessageNumber;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+enum agxw_start_mode AgxwReadStartMode(_In_ DEVICE_OBJECT *PhysicalDeviceObject);
+VOID AgxwWriteProbeResult(_In_ DEVICE_OBJECT *PhysicalDeviceObject,
+                          _In_ const struct agxw_probe_result *Result);
 
 /* Escape handling lives in its own file so the two supported operations stay
  * visibly separate from the DDI table. */

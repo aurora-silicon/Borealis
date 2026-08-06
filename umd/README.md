@@ -1456,3 +1456,70 @@ instance if AGX allocations cannot be given a D3DKMT global handle with the
 lifetime semantics `OPAQUE_WIN32_KMT` requires. That is the next thing worth
 checking, and it is checkable in the winsys port rather than by reading more
 prior art.
+
+
+---
+
+## 11. The DXVK attachment, and a correction to "zero patches"
+
+The vendored bridge reaches its backend through exactly one extern,
+`npt_d3d11_create_device_internal`, whose signature is `D3D11CreateDevice`'s.
+`umd/compat/aurora_d3d11_factory.c` implements it. That is the whole
+attachment — everything beneath the bridge is an ordinary `ID3D11Device`.
+
+### 11.1 DXVK must be built differently for a UMD than for an application
+
+We have been repeating that DXVK 3.0.2 cross-builds for aarch64 with zero
+patches. **That is true for an app-local deployment and false for use inside a
+UMD**, and the difference is not cosmetic.
+
+MEASURED in DXVK 3.0.2:
+
+| | |
+| --- | --- |
+| `meson.build:128` | `dxvk_name_prefix = ''` on the **Windows** branch |
+| `meson.build:168` | `dxvk_name_prefix = 'dxvk_'` on the non-Windows branch |
+| `meson.build:108` | `lib_dxgi = cpp.find_library('dxgi')` |
+| `src/d3d11/meson.build:73` | Windows: `d3d11_dxgi_deps = [ lib_gdi32, lib_dxgi ]` |
+| `src/d3d11/meson.build:77` | non-Windows: `d3d11_dxgi_deps = [ dxgi_dep ]` |
+
+Two consequences, both fatal in a UMD and neither visible in an app:
+
+1. **A stock Windows build produces `d3d11.dll` and `dxgi.dll`** — the names of
+   the very runtime that loads us. Our driver is loaded *by* the system
+   `d3d11.dll`; resolving that name again returns the module already in the
+   process, and `D3D11CreateDevice` would re-enter the runtime, which would
+   select this UMD, which would call the factory again. Unbounded recursion in
+   the application's process on its first device create.
+2. **DXVK's `d3d11` imports plain `"dxgi.dll"` by name on Windows**, so inside
+   our process it binds to the **system** DXGI — which enumerates dxgkrnl
+   adapters, not Vulkan physical devices. It would be asking the wrong DXGI for
+   an adapter.
+
+**What `gpu/dxvk-port` needs to change** (two lines, and the non-Windows branch
+already shows the shape):
+
+- give `dxvk_name_prefix` a non-empty value on the Windows branch, so the
+  outputs are e.g. `AuroraDxvkD3D11.dll` / `AuroraDxvkDXGI.dll`; and
+- take the `d3d11_dxgi_deps = [ dxgi_dep ]` branch on Windows too, so DXVK's
+  `d3d11` imports **its own** prefixed dxgi rather than the system one.
+
+`AURORA_DXVK_D3D11_DLL` in the factory is a macro precisely so the loader and
+the packaging agree by construction rather than by convention.
+
+This is the same lesson as §10.4 wearing different clothes: **build-verified is
+not deployment-verified.** A thing can compile perfectly and still be wrong for
+the position it is being placed in.
+
+### 11.2 A UMD must load its backend by absolute path
+
+A UMD is loaded out of the driver store, and the application's directory and
+current directory are arbitrary — and attacker-influenced. A bare
+`LoadLibrary("AuroraDxvkD3D11.dll")` searches those first, so a file with that
+name dropped beside *any* D3D application would be loaded into every process
+that touches the GPU.
+
+The factory resolves its own module's directory with `GetModuleHandleEx` +
+`GetModuleFileName` and loads the absolute path with
+`LOAD_WITH_ALTERED_SEARCH_PATH`, so the backend and its own dependencies
+resolve beside the driver rather than beside the application.

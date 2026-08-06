@@ -145,6 +145,23 @@ def main() -> None:
             fail(f"{dll} is not listed in [SourceDisksFiles]")
         checks += 1
 
+    # The start mode must ship disabled. An adapter that starts but cannot
+    # render is still an adapter the OS can try to use, so caps-probe mode is a
+    # per-boot manual action and never a packaged default.
+    m = re.search(
+        r"^\s*HKR\s*,\s*,\s*AgxwStartMode\s*,\s*%REG_DWORD%\s*,\s*(\S+)\s*$",
+        text,
+        re.MULTILINE,
+    )
+    if not m:
+        fail("AgxwStartMode is not declared; it must be present and 0")
+    if m.group(1).strip() not in ("0", "0x0", "0x00000000"):
+        fail(
+            f"AgxwStartMode ships as {m.group(1)!r}; it MUST ship as 0. "
+            "Caps-probe mode is set by hand per boot, never packaged on."
+        )
+    checks += 1
+
     print(f"inf-umd-registration: OK ({checks} checks)")
 
 

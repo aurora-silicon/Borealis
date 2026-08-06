@@ -150,6 +150,16 @@ HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, %13%\AuroraD3D11_x86.dll,%13%\Auror
 ; Render-only adapter: no display, so no VidPN-related settings are published.
 HKR,, RenderOnlyAdapter,     %REG_DWORD%,    1
 
+; Start mode. 0 = disabled (StartDevice fails closed, no adapter is published),
+; 1 = caps probe (inert adapter: answers capability queries, maps no MMIO,
+; connects no interrupt, refuses D3DKMTCreateDevice). See
+; core/agxw_startmode.h.
+;
+; MUST SHIP AS 0. An adapter that starts but cannot render is still an adapter
+; the OS can try to use. Caps probe is set per-boot by hand, and
+; tests/check-inf-umd-registration.py fails the build if this default changes.
+HKR,, AgxwStartMode,         %REG_DWORD%,    0
+
 [Strings]
 ProviderString           = "Aurora Silicon"
 StdMfg                   = "Aurora Silicon"

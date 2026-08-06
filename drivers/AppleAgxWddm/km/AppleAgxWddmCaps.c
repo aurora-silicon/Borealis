@@ -110,6 +110,8 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
 
 static NTSTATUS AgxwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Query)
 {
+    /* Reaching here at all is half the answer the caps probe exists to get:
+     * dxgkrnl only asks for GPUMMUCAPS when it is considering the GpuMmu path. */
     DXGK_GPUMMUCAPS *mmu;
 
     if (Query->OutputDataSize < sizeof(DXGK_GPUMMUCAPS)) {
@@ -157,7 +159,8 @@ static NTSTATUS AgxwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Query)
  * contract is written so that the answer does not change userspace either way.
  * ------------------------------------------------------------------------- */
 
-static NTSTATUS AgxwQueryPageTableLevelDesc(const DXGKARG_QUERYADAPTERINFO *Query)
+static NTSTATUS AgxwQueryPageTableLevelDesc(PAGXW_ADAPTER Adapter,
+                                            const DXGKARG_QUERYADAPTERINFO *Query)
 {
     const DXGK_QUERYPAGETABLELEVELDESCIN *in;
     DXGK_PAGE_TABLE_LEVEL_DESC *desc;
@@ -169,6 +172,10 @@ static NTSTATUS AgxwQueryPageTableLevelDesc(const DXGKARG_QUERYADAPTERINFO *Quer
     in = (const DXGK_QUERYPAGETABLELEVELDESCIN *)Query->pInputData;
     desc = (DXGK_PAGE_TABLE_LEVEL_DESC *)Query->pOutputData;
     RtlZeroMemory(desc, sizeof(*desc));
+
+    /* Record WHICH levels dxgkrnl asks about before validating: a request for
+     * a level we do not report is itself the interesting datum. */
+    agxw_probe_note_pagetable_level(&Adapter->Probe, in->LevelIndex);
 
     if (in->LevelIndex >= AGXW_PAGE_TABLE_LEVELS) {
         return STATUS_INVALID_PARAMETER;
@@ -293,24 +300,52 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
 NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
                               const DXGKARG_QUERYADAPTERINFO *Query)
 {
+    NTSTATUS status;
+
     if (Query->pOutputData == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
 
     switch (Query->Type) {
     case DXGKQAITYPE_UMDRIVERPRIVATE:
-        return AgxwQueryUmdPrivate(Adapter, Query);
+        agxw_probe_note_query(&Adapter->Probe, AGXW_PROBE_QAI_UMDRIVERPRIVATE);
+        status = AgxwQueryUmdPrivate(Adapter, Query);
+        break;
     case DXGKQAITYPE_DRIVERCAPS:
-        return AgxwQueryDriverCaps(Adapter, Query);
+        agxw_probe_note_query(&Adapter->Probe, AGXW_PROBE_QAI_DRIVERCAPS);
+        status = AgxwQueryDriverCaps(Adapter, Query);
+        break;
     case DXGKQAITYPE_QUERYSEGMENT3:
-        return AgxwQuerySegment3(Adapter, Query);
+        agxw_probe_note_query(&Adapter->Probe, AGXW_PROBE_QAI_QUERYSEGMENT3);
+        status = AgxwQuerySegment3(Adapter, Query);
+        break;
     case DXGKQAITYPE_GPUMMUCAPS:
-        return AgxwQueryGpuMmuCaps(Query);
+        agxw_probe_note_query(&Adapter->Probe, AGXW_PROBE_QAI_GPUMMUCAPS);
+        status = AgxwQueryGpuMmuCaps(Query);
+        break;
     case DXGKQAITYPE_PAGETABLELEVELDESC:
-        return AgxwQueryPageTableLevelDesc(Query);
+        agxw_probe_note_query(&Adapter->Probe, AGXW_PROBE_QAI_PAGETABLELEVELDESC);
+        status = AgxwQueryPageTableLevelDesc(Adapter, Query);
+        break;
     default:
         /* Refuse rather than zero-fill: a zero-filled cap block reads as a
          * definite "no" for capabilities we have not considered. */
-        return STATUS_NOT_SUPPORTED;
+        agxw_probe_note_query(&Adapter->Probe, AGXW_PROBE_QAI_OTHER);
+        Adapter->Probe.unsupported_queries++;
+        status = STATUS_NOT_SUPPORTED;
+        break;
     }
+
+    if (status == STATUS_BUFFER_TOO_SMALL) {
+        /* dxgkrnl offered a smaller struct than our pinned WDK declares: the
+         * running OS and our headers disagree, which is worth knowing exactly
+         * once rather than inferring from a start failure. */
+        Adapter->Probe.undersized_output_buffers++;
+    }
+
+    /* Persist after every query so a record survives even if a later query
+     * faults or the adapter never finishes starting -- which is precisely the
+     * case where the record is most valuable. */
+    AgxwWriteProbeResult(Adapter->PhysicalDeviceObject, &Adapter->Probe);
+    return status;
 }

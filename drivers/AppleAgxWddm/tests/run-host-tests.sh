@@ -43,6 +43,10 @@ build_and_run agxw-scanout \
     "$root/core/agxw_scanout.c" \
     "$root/tests/AgxwScanoutTests.c"
 
+build_and_run agxw-startmode \
+    "$root/core/agxw_startmode.c" \
+    "$root/tests/AgxwStartModeTests.c"
+
 # INF gate. Catches structurally invalid registry data that is syntactically
 # fine -- see the script's header for the REG_MULTI_SZ bug it exists to prevent.
 python3 "$root/tests/check-inf-umd-registration.py"
@@ -78,4 +82,11 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_scanout.c" "$root/tests/AgxwScanoutTests.c" \
         -o "$out/agxw-scanout-sanitize"
     "$out/agxw-scanout-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        "$root/core/agxw_startmode.c" "$root/tests/AgxwStartModeTests.c" \
+        -o "$out/agxw-startmode-sanitize"
+    "$out/agxw-startmode-sanitize"
 fi

@@ -136,25 +136,52 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
     *NumberOfChildren = 0;
 
     /*
-     * SEAM: hardware bring-up goes here, in the order AppleAgxGpu already
-     * proved on this part (device.c:898-1247 PrepareHardware, then
-     * device.c:1308-1529 D0Entry):
-     *
-     *   1. agx-start-guard-core    evaluate + arm the crash-once guard
-     *   2. agx-resource-core       validate the 8-range positional _CRS
-     *   3. agx-carveout-core       refuse to map DRAM the OS still owns
-     *   4. MmMapIoSpaceEx x8       ASC/SGX/TTBS/PAGETABLES/HANDOFF/HWDATA/GLOBALS
-     *   5. apple-pmgr-core         GPX/AFR/GFX power-up
-     *   6. agx-uat-core            context-0 kernel page tables
-     *   7. agx-rtkit-transport +   ASC release, RTKit boot, initdata handoff
-     *      agx-initdata-core
-     *
-     * Until that lift happens, StartDevice fails closed. It does NOT report
-     * success with no GPU behind it: dxgkrnl would then publish a render
-     * adapter that faults on first use, and DWM would try to composite on it.
+     * Start mode is read from the device's driver key and defaults to
+     * DISABLED. Everything below is gated on the resolved policy rather than
+     * on ad-hoc conditions, so a capability this driver has not positively
+     * granted itself cannot be reached.
      */
-    AGXW_UNUSED(adapter);
-    return STATUS_NOT_IMPLEMENTED;
+    adapter->StartMode = AgxwReadStartMode(adapter->PhysicalDeviceObject);
+    if (agxw_start_policy_for_mode(adapter->StartMode, &adapter->StartPolicy) != 0) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    agxw_probe_init(&adapter->Probe, adapter->StartMode);
+
+    if (!adapter->StartPolicy.publish_adapter) {
+        /*
+         * Fail closed. Reporting success with no GPU behind it would publish a
+         * render adapter that faults on first use.
+         *
+         * SEAM: the hardware lift goes here, gated on
+         * StartPolicy.touch_hardware, in the order AppleAgxGpu already proved
+         * on this part (device.c:898-1247 PrepareHardware, then
+         * device.c:1308-1529 D0Entry):
+         *
+         *   1. agx-start-guard-core    evaluate + arm the crash-once guard
+         *   2. agx-resource-core       validate the 8-range positional _CRS
+         *   3. agx-carveout-core       refuse to map DRAM the OS still owns
+         *   4. MmMapIoSpaceEx x8       ASC/SGX/TTBS/PAGETABLES/HANDOFF/HWDATA/
+         *                              GLOBALS -- MmMapIoSpaceEx with
+         *                              PAGE_READWRITE|PAGE_NOCACHE, enforced by
+         *                              tests/check-kernel-safety.py
+         *   5. apple-pmgr-core         GPX/AFR/GFX power-up
+         *   6. agx-uat-core            context-0 kernel page tables
+         *   7. agx-rtkit-transport +   ASC release, RTKit boot, initdata handoff
+         *      agx-initdata-core
+         */
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
+    /*
+     * CAPS-PROBE MODE. Deliberately inert: no MMIO is mapped, no interrupt is
+     * connected, no DPC is queued, no firmware is touched. The adapter exists
+     * only so dxgkrnl will ask it capability questions, which is the one thing
+     * we want measured (core/agxw_startmode.h explains why).
+     */
+    adapter->Started = TRUE;
+    adapter->Probe.start_completed = 1;
+    AgxwWriteProbeResult(adapter->PhysicalDeviceObject, &adapter->Probe);
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
