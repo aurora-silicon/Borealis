@@ -3329,6 +3329,113 @@ AppleBcmWifiHwProbeTcmRamBase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
            hw->RamBase, value, (ULONG)Slot);
 }
 
+/*
+ * ==========================================================================
+ * THE CA7 WRAPPER, ACTUALLY READ. (0.45.0.0)
+ * ==========================================================================
+ *
+ * This replaces the "not attempted" sentinel that has stood in for the ARM
+ * core's state since 0.20.0.0. That version read this wrapper through the
+ * dynamic BAR0 window in the PRE-EDGE dead state and bugchecked the machine
+ * (ESR 0x92000010, FAR 0x5c20f0408 == BAR0 + 0x408). The read was removed and
+ * both fields were hardcoded to 0xffffffff -- which every subsequent reader,
+ * including this one, could reasonably mistake for a measured dead aperture.
+ *
+ * MEASURED 2026-08-06 in m1n1: the CA7 wrapper at 0x18120000 answers FROM
+ * COLD -- IOCTL 0x00000000, RESET_CTL 0x00000001, present and held in reset.
+ * The 0.20.0.0 bugcheck was the dead-BAR0 state, not a property of this
+ * register.
+ *
+ * It is also INDEPENDENT of sys_mem. The sys_mem edge that opens BAR2 leaves
+ * CA7 at RESET_CTL 1. "The edge fixes it" has been true for everything else
+ * this week and is NOT true here; the two cores need separate handling, and
+ * that is worth stating because the opposite assumption is now a habit.
+ *
+ * WINDOW DISCIPLINE. These reads only mean anything if the dynamic window
+ * actually moved onto the ARM wrapper. If the config-0x80 write were dropped,
+ * the window would still be wherever it was and the "ARM core" values would
+ * be some other core's registers -- plausible, wrong, and unfalsifiable after
+ * the fact. So each capture cross-checks the windowed page against the FIXED
+ * PCIe2 alias at BAR0+0x2000, which never moves: if they read the same word,
+ * the window did not move and the receipt says so instead of the values
+ * lying.
+ */
+static VOID
+AppleBcmWifiHwCaptureArmCoreState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                  BOOLEAN AfterRelease)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG ioctl = 0;
+    ULONG resetCtl = 0;
+    ULONG windowed = 0;
+    ULONG fixed = 0;
+
+    Context->StartTelemetry.arm_wrapper_address =
+        (uint32_t)hw->ArmCore.wrapper_address;
+
+    /*
+     * Gated on the edge for the same reason every other BAR0-window access
+     * is: "cold" on this part means "before the sys_mem edge", and that is
+     * the state 0.20.0.0 died in. m1n1 says this wrapper is readable cold,
+     * but m1n1 is not carrying a live Windows guest.
+     */
+    if (Context->StartTelemetry.d0_sys_mem_edge_performed == 0u &&
+        Context->StartTelemetry.tcm_reedge_performed == 0u) {
+        Context->StartTelemetry.arm_state_valid |=
+            APPLE_BCM_WIFI_ARM_STATE_SKIPPED_NO_EDGE;
+        return;
+    }
+    if (hw->ArmCore.wrapper_address == 0)
+        return;
+
+    if (!NT_SUCCESS(AppleBcmWifiBackplaneRead32(
+            Context, hw->ArmCore.wrapper_address + APPLE_BCM_WIFI_AI_IOCTL,
+            &ioctl)))
+        return;
+    if (!NT_SUCCESS(AppleBcmWifiBackplaneRead32(
+            Context, hw->ArmCore.wrapper_address + APPLE_BCM_WIFI_AI_RESET_CTL,
+            &resetCtl)))
+        return;
+
+    /* Did the window move? The fixed PCIe2 alias is the control. */
+    windowed = HwRead32(Context->Bar0, 0u);
+    if (Context->Bar0Length >= APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET +
+                                   sizeof(ULONG)) {
+        fixed = HwRead32(Context->Bar0,
+                         APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET);
+    }
+
+    if (AfterRelease) {
+        Context->StartTelemetry.arm_ioctl_after = (uint32_t)ioctl;
+        Context->StartTelemetry.arm_reset_ctl_after = (uint32_t)resetCtl;
+        Context->StartTelemetry.arm_state_valid |=
+            APPLE_BCM_WIFI_ARM_STATE_AFTER_READ;
+        if (windowed != fixed)
+            Context->StartTelemetry.arm_state_valid |=
+                APPLE_BCM_WIFI_ARM_STATE_AFTER_WINDOWED;
+        /* Retire the sentinel: these two now carry a real measurement. */
+        Context->StartTelemetry.firmware_arm_ioctl_post = (uint32_t)ioctl;
+        Context->StartTelemetry.firmware_arm_reset_ctl_post =
+            (uint32_t)resetCtl;
+    } else {
+        Context->StartTelemetry.arm_ioctl_before = (uint32_t)ioctl;
+        Context->StartTelemetry.arm_reset_ctl_before = (uint32_t)resetCtl;
+        Context->StartTelemetry.arm_state_valid |=
+            APPLE_BCM_WIFI_ARM_STATE_BEFORE_READ;
+        if (windowed != fixed)
+            Context->StartTelemetry.arm_state_valid |=
+                APPLE_BCM_WIFI_ARM_STATE_BEFORE_WINDOWED;
+    }
+
+    HW_LOG(DPFLTR_INFO_LEVEL,
+           "CA7 wrapper 0x%08lx %s release: IOCTL 0x%08lx RESET_CTL 0x%08lx "
+           "(CPUHALT %s, core %s)\n",
+           (ULONG)hw->ArmCore.wrapper_address,
+           AfterRelease ? "after" : "before", ioctl, resetCtl,
+           (ioctl & APPLE_BCM_WIFI_ARMCR4_IOCTL_CPUHALT) ? "SET" : "clear",
+           (resetCtl & APPLE_BCM_WIFI_AI_RESET) ? "IN RESET" : "running");
+}
+
 /* Re-read RAM geometry after the bus-core reset, matching chip.c's ordering. */
 static NTSTATUS
 AppleBcmWifiHwRefreshRamInfoAfterReset(
@@ -5115,17 +5222,17 @@ AppleBcmWifiHwCaptureBackplaneDiagnostics(
      * that crashed the machine while trying to explain a crash, and it
      * preempted the telemetry the whole build existed to publish.
      *
-     * THE ARM CORE STATE IS THEREFORE NOT CAPTURED AT ALL. It is only
-     * reachable through the window, there is no fixed aperture for it, and
-     * there is no way to probe a READ without risking the abort (the posted-
-     * write trick works for writes only, and writing to a core's wrapper
-     * would have side effects). Losing that measurement is much better than
-     * losing the boot: a machine that bugchecks publishes nothing, whereas a
-     * refusal still publishes a full record.
+     * THAT WAS THE PRE-EDGE STATE, AND IT NO LONGER APPLIES (0.45.0.0).
+     * MEASURED 2026-08-06 in m1n1, the CA7 wrapper at 0x18120000 answers
+     * from cold: IOCTL 0x00000000, RESET_CTL 0x00000001. The 0.20.0.0
+     * bugcheck was the dead-BAR0 window, not this register.
      *
-     * firmware_arm_ioctl_post / firmware_arm_reset_ctl_post therefore stay at
-     * their "not attempted" sentinel. See the note on them in
-     * AppleBcmWifiTelemetry.h.
+     * AppleBcmWifiHwCaptureArmCoreState() now fills firmware_arm_ioctl_post
+     * and firmware_arm_reset_ctl_post with a real reading taken either side
+     * of the release, gated on the edge and cross-checked against the fixed
+     * PCIe2 alias so a window that failed to move cannot fake it. The
+     * 0xffffffff sentinel is retired -- it had stood in for a measurement
+     * for twenty-five versions and reads exactly like a dead aperture.
      */
     if (AppleBcmWifiHwFixedChipCommonRead32(Context, APPLE_BCM_WIFI_CC_CHIPID,
                                             &chipId))
@@ -5136,8 +5243,13 @@ AppleBcmWifiHwCaptureBackplaneDiagnostics(
             (uint32_t)watchdog;
     mailbox = AppleBcmWifiHwProbeMailbox(Context);
 
-    Context->StartTelemetry.firmware_arm_ioctl_post = 0xffffffffu;
-    Context->StartTelemetry.firmware_arm_reset_ctl_post = 0xffffffffu;
+    /*
+     * 0.45.0.0: no longer stamped with the 0xffffffff "not attempted"
+     * sentinel here. AppleBcmWifiHwCaptureArmCoreState() fills both fields
+     * with a real reading taken either side of the release, and a capture
+     * that was refused says so in arm_state_valid rather than by looking
+     * like a dead aperture.
+     */
 
     HW_LOG(DPFLTR_ERROR_LEVEL,
            "post-failure backplane state, FIXED apertures only: ChipCommon "
@@ -5972,8 +6084,17 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         (uint32_t)bootInterruptsBefore;
     Context->StartTelemetry.firmware_boot_interrupt_observed = 0u;
 
+    AppleBcmWifiHwCaptureArmCoreState(Context, FALSE);
     status = AppleBcmWifiCoreReset(Context, hw->ArmCore.wrapper_address,
                                    APPLE_BCM_WIFI_ARMCR4_IOCTL_CPUHALT, 0, 0);
+    /*
+     * Captured whether or not CoreReset() claimed success. It verifies that
+     * RESET_CTL cleared but discards the read-back of its final IOCTL write,
+     * so "the release returned STATUS_SUCCESS" and "the core is running" are
+     * not the same statement -- and the difference between them is exactly
+     * what SIGNED_STEP_NO_COMPLETION_SIGNAL leaves ambiguous.
+     */
+    AppleBcmWifiHwCaptureArmCoreState(Context, TRUE);
     if (!NT_SUCCESS(status)) {
         HW_LOG(DPFLTR_ERROR_LEVEL, "could not release the ARM core (0x%08lx)\n",
                status);

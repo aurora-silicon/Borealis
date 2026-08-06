@@ -417,6 +417,39 @@ class WifiPhaseSplitTests(unittest.TestCase):
         self.assertLess(entry, reedge)
         self.assertLess(reedge, copy)
 
+    def test_the_arm_core_state_is_captured_either_side_of_the_release(self):
+        """MEASURED 2026-08-06 in m1n1: the CA7 wrapper answers from cold
+        (IOCTL 0, RESET_CTL 1) and is INDEPENDENT of sys_mem -- the edge that
+        opens BAR2 leaves it in reset. So the 0.20.0.0 sentinel is retired and
+        the real state is read either side of the release, because "CoreReset
+        returned success" and "the core is running" are different claims."""
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        stripped = strip_c_comments(source)
+        self.assertNotIn("firmware_arm_ioctl_post = 0xffffffffu", stripped,
+                         "the not-attempted sentinel must not be re-stamped")
+
+        download = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwDownloadFirmware"))
+        before = download.index("AppleBcmWifiHwCaptureArmCoreState(Context, FALSE)")
+        reset = download.index("AppleBcmWifiCoreReset(Context, hw->ArmCore", before)
+        after = download.index("AppleBcmWifiHwCaptureArmCoreState(Context, TRUE)", reset)
+        self.assertLess(before, reset)
+        self.assertLess(reset, after)
+
+        capture = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwCaptureArmCoreState"))
+        # The window must be proven to have moved, or the values are some
+        # other core's registers wearing the ARM core's name.
+        self.assertIn("APPLE_BCM_WIFI_PHYS_BAR0_PCIE2_OFFSET", capture)
+        self.assertIn("windowed != fixed", capture)
+        # Same edge discipline as every other BAR0-window access.
+        self.assertIn("APPLE_BCM_WIFI_ARM_STATE_SKIPPED_NO_EDGE", capture)
+        # Read-only: releasing the core is the caller's job, not the probe's.
+        for banned in ("AppleBcmWifiBackplaneWrite32", "AppleBcmWifiCoreReset",
+                       "HwWrite32"):
+            self.assertNotIn(banned, capture)
+
     def test_the_edge_is_repeated_with_zero_gap_before_the_copy(self):
         """MEASURED 2026-08-06 (0.41, generation 26): the D0Entry edge
         completed and verified, all 23 sys_mem banks read back, the window

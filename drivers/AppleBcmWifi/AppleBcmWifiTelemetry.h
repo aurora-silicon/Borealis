@@ -41,6 +41,10 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v30 = 1328 bytes (the real CA7 wrapper state either side of the release,
+ *                    appended 2026-08-06 after m1n1 proved that wrapper is
+ *                    live from cold -- which retires the "not attempted"
+ *                    sentinel that had stood in for it since 0.20.0.0)
  *  v29 = 1296 bytes (the three-point BAR2 liveness bisection, appended
  *                    2026-08-06 after bare metal exonerated the device on
  *                    every axis and left "the aperture is closed somewhere
@@ -168,7 +172,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 29u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 30u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -1998,7 +2002,53 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t reserved25;
     uint32_t reserved26;
     uint32_t reserved27;
+
+    /* ---- Appended in version 30 (2026-08-06). ----
+     *
+     * THE CA7 WRAPPER, ACTUALLY READ THIS TIME.
+     *
+     * firmware_arm_ioctl_post / firmware_arm_reset_ctl_post have been
+     * HARDCODED to 0xffffffff since 0.20.0.0 -- a "not attempted" sentinel,
+     * because reading the ARM wrapper through the dynamic BAR0 window
+     * bugchecked that version (ESR 0x92000010, FAR 0x5c20f0408). Anyone
+     * reading the record saw all-ones and reasonably concluded the core was
+     * unreachable. It was never read.
+     *
+     * MEASURED 2026-08-06 in m1n1: the CA7 wrapper at 0x18120000 answers
+     * from COLD -- IOCTL 0x00000000, RESET_CTL 0x00000001, i.e. present and
+     * held in reset. It is also INDEPENDENT of sys_mem: the sys_mem edge
+     * that opens BAR2 leaves CA7 at RESET_CTL 1, so "the edge fixes it",
+     * true for everything else this week, is false here. And writing
+     * IOCTL=0x1 then RESET_CTL=0 releases it cleanly, first try.
+     *
+     * So the reads are safe and the sentinel is retired. Expect:
+     *   before the release   IOCTL 0x00000000  RESET_CTL 0x00000001
+     *   after  the release   IOCTL 0x00000001  RESET_CTL 0x00000000
+     * Anything else names the problem on the spot: a release that did not
+     * land, versus a core that runs and still publishes nothing.
+     *
+     * arm_state_valid is a receipt, not a boolean -- see
+     * APPLE_BCM_WIFI_ARM_STATE_* below. A read that was refused must never
+     * be indistinguishable from a register that genuinely reads zero.
+     */
+    uint32_t arm_ioctl_before;
+    uint32_t arm_reset_ctl_before;
+    uint32_t arm_ioctl_after;
+    uint32_t arm_reset_ctl_after;
+    uint32_t arm_state_valid;
+    uint32_t arm_wrapper_address;
+    uint32_t reserved28;
+    uint32_t reserved29;
 };
+
+#define APPLE_BCM_WIFI_ARM_STATE_BEFORE_READ 0x0001u
+#define APPLE_BCM_WIFI_ARM_STATE_AFTER_READ 0x0002u
+/* The dynamic window genuinely moved: the windowed page no longer reads the
+ * same word as the FIXED PCIe2 alias at BAR0+0x2000. Without this the other
+ * words could be the PCIe2 core wearing the ARM core's name. */
+#define APPLE_BCM_WIFI_ARM_STATE_BEFORE_WINDOWED 0x0004u
+#define APPLE_BCM_WIFI_ARM_STATE_AFTER_WINDOWED 0x0008u
+#define APPLE_BCM_WIFI_ARM_STATE_SKIPPED_NO_EDGE 0x8000u
 
 /* Which point in bring-up a BAR2 + RamBase liveness read was taken at. */
 #define APPLE_BCM_WIFI_TCM_PROBE_AFTER_D0_EDGE 0x1u
@@ -2018,8 +2068,12 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1296u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1328u,
                "ABWT ABI size changed without a version bump");
+/* Version 30 must APPEND at 1296, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        arm_ioctl_before) == 1296u,
+               "version 30 must APPEND at 1296, never insert");
 /* Version 29 must APPEND at 1264, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         tcm_probe_attempted) == 1264u,

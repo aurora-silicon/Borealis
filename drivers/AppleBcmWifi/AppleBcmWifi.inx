@@ -5,6 +5,56 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.45.0.0 (2026-08-06): READ THE CA7 WRAPPER. The "not attempted" sentinel
+; that has stood in for the ARM core's state since 0.20.0.0 is retired, and
+; the real state is captured either side of the release.
+;
+; WHY IT WAS A SENTINEL. 0.20.0.0 read this wrapper through the dynamic BAR0
+; window in the PRE-EDGE dead state and bugchecked (ESR 0x92000010, FAR
+; 0x5c20f0408 == BAR0 + 0x408). The read was removed and both fields were
+; hardcoded to 0xffffffff. Twenty-five versions later that all-ones pair reads
+; exactly like a measured dead aperture, and it was taken for one -- the
+; conclusion "the image is loaded but the core that should execute it is
+; unreachable" rested entirely on two constants.
+;
+; MEASURED 2026-08-06 in m1n1, window discipline verified first (BAR0+0x0
+; 0x00000000 vs the fixed PCIe2 alias BAR0+0x2000 0x00018216, so the window
+; genuinely moved):
+;
+;   CA7 cold                  IOCTL 0x00000000  RESET_CTL 0x00000001
+;   sys_mem pre               IOCTL 0x00000000  RESET_CTL 0x00000001
+;   sys_mem post (after edge) IOCTL 0x00000001  RESET_CTL 0x00000000
+;   CA7 after sys_mem edge    IOCTL 0x00000000  RESET_CTL 0x00000001  <- unchanged
+;   CA7 after explicit release IOCTL 0x00000001 RESET_CTL 0x00000000
+;
+;  * THE WRAPPER IS LIVE FROM COLD. It answers with no edge at all, so the
+;    0.20.0.0 bugcheck was the dead-BAR0 window and not this register.
+;  * THE CA7 IS INDEPENDENT OF SYS_MEM. The edge that opens BAR2 leaves the
+;    CA7 in reset. "The edge fixes it" has been true for every other result
+;    this week and is FALSE here; the two cores need separate handling. That
+;    is stated loudly because the opposite assumption has become a habit.
+;  * THE RELEASE SEQUENCE IS THE ONE THIS DRIVER ALREADY ISSUES.
+;    AppleBcmWifiCoreReset(ArmCore, prereset=CPUHALT, reset=0, postreset=0)
+;    ends with IOCTL <- CLK (0x1) and RESET_CTL <- 0 -- byte-identical to the
+;    hand sequence that released the core first try in m1n1.
+;
+; So SIGNED_STEP_NO_COMPLETION_SIGNAL (21) is not "unreachable core" and not
+; "core refuses to start". It is one of: the release does not land in the
+; Windows path, or it lands and the firmware still does not run. The record
+; could not tell those apart, because CoreReset() verifies that RESET_CTL
+; cleared but DISCARDS the read-back of its own final IOCTL write -- so
+; "returned STATUS_SUCCESS" and "the core is running" were never the same
+; claim.
+;
+; 0.45 captures IOCTL/RESET_CTL before and after the release regardless of
+; what CoreReset() returned. Expect before 0x00000000/0x00000001 and after
+; 0x00000001/0x00000000. Each capture cross-checks the windowed page against
+; the FIXED PCIe2 alias at BAR0+0x2000, which never moves: if they read the
+; same word the window did not move, and arm_state_valid says so instead of
+; the values quietly lying. Gated on the edge, like every other BAR0-window
+; access; read-only, because releasing the core is the caller's job.
+;
+; Telemetry v30 (1328 bytes).
 ; 0.44.0.0 (2026-08-06): MAKE THE BACKPLANE ROUTE SELECTABLE, AND DEFAULT TO
 ; IT. The firmware download no longer issues a single BAR2 transaction.
 ;
@@ -682,7 +732,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.44.0.0
+DriverVer = 08/06/2026,0.45.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 
