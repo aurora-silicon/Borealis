@@ -46,8 +46,22 @@ Hardware success additionally requires no present `ROOT\BasicDisplay` device.
 | `AppleDisplayScanoutStateCore.c/.h` — active/retirement epochs; presented pages require an adapter power-off + RTKit quiesce barrier before unmap | **host-tested** |
 | `AppleDisplayDcpPlatform.c/.h`, `AppleDisplayDartPlatform.c/.h`, `AppleDisplayRtkitPlatform.c/.h` — translated-resource mapping, retained T8110 roots, unique shared low-IOVA inherited-scanout discovery, and registry-gated polling RTKit/AFK/iboot mode/power bring-up | portable discovery host-tested; Windows glue **compiles** — no fallback hardware proof |
 | `AppleDisplay.c/.h`, `AppleDisplayDiagnostics.h`, `AppleDisplayStartTelemetry.h` — DXGK glue (POST-first takeover or ownership-safe retained fallback, durable stage/status/display-info telemetry, strict VidPN and DMM object ownership, physical hidden-source restoration plus mandatory full repaint on re-show, D3 visibility/power, teardown-serialized PresentDisplayOnly, SystemDisplay*, `CollectDbgInfo` plus read-only queryable v2 debug snapshot, v1/v2 GPU interfaces) | 0.3.8 exact-TCR rejection hardware-run; 0.3.9 accepts the measured translation-safe retained modes, compiles, and is host-tested, but is not yet hardware-proven |
+| `AppleDisplaySwapCore.c/.h` — swap lifetime, surface retirement, dead-swap detection, and the flip-phase model | **host-tested** |
 | `AppleDisplay.inx`, `AppleDisplay.vcxproj`, `build-macos.sh` | **builds/packages**; ARM64 PE, embedded signature, ARM64 `InfVerif /w /v`, WinPE-generated catalog, and immutable-package verification pass |
-| `AppleDisplayGpuInterface.h` — contract for the separate 3D/GPU driver | **v1 + v2 implemented** under distinct GUIDs; v2 maps paired DART surfaces and synchronously submits SET_SURFACE, while accurately advertising no present completion and no VSync |
+| `AppleDisplayGpuInterface.h` — contract for the separate 3D/GPU driver | **v1 + v2 implemented** under distinct GUIDs; v2 maps paired DART surfaces and synchronously submits SET_SURFACE, while accurately advertising no present completion and no VSync. A v3 adding present completion, swap-id correlation, a completion-generation retirement rule and a dead-swap edge is **drafted, not committed** — it is a contract with `drivers/AppleAgxWddm/` and needs that side's agreement first |
+
+## VSync, in one paragraph
+
+There is none, and that is a hardware fact rather than a WDDM one. The T6020
+DCP device-tree node declares no interrupt line at all — only a mailbox — and
+Asahi's driver registers no `enable_vblank` and never calls `drm_vblank_init`;
+its own comment says it "waits for vblank (a DCP callback)". The only signal
+is the one-shot `dcpep` callback `D589 swap_complete_ap_gated`, which arrives
+per submitted swap and never on its own. A KMDOD *is* allowed to report
+hardware VSync (`KMDDOD_INITIALIZATION_DATA` carries `DxgkDdiControlInterrupt`
+under the WDK's own "New DDI for HW VSync" comment), so nothing is being
+withheld from this driver — there is simply no edge to forward. Full detail,
+with the latency and jitter numbers, is in the architecture doc §4.
 
 The 0.3.8 package was hardware-run and failed with problem 43 while
 BasicDisplay kept a healthy 3024x1964 desktop. Read-only live evidence found
@@ -78,9 +92,7 @@ rung-(a) fallback.
 ## EDID identity and 120 Hz contract
 
 Windows currently sees monitor `DISPLAY\APP1414` from the EDID Mu's
-SimpleFbDxe synthesizes (`integration/hardware/m2-pro/display/
-0001-mu-simplefbdxe-synthesized-edid.patch` is the provenance copy of that
-firmware commit). `AppleDisplayEdidCore` reproduces that EDID
+SimpleFbDxe synthesizes. `AppleDisplayEdidCore` reproduces that EDID
 **byte-for-byte** (quirks included — see the header comment), so replacing
 BasicDisplay does not change the monitor identity or DPI. The compatibility
 EDID remains 60 Hz because EDID 1.4's 16-bit 10 kHz pixel-clock field cannot
@@ -91,18 +103,24 @@ bytes; divergence is a test failure, not a knob.
 
 ## Build
 
-- Host tests (no WDK): `tests/run-host-tests.sh` — strict C11
-  (`-Wall -Wextra -Wpedantic -Wconversion -Werror`), repeated under Clang
-  ASan/UBSan.
-- Cross-build from macOS: `build-macos.sh` (clang-cl + lld-link against the
-  pinned WDK, mirroring `drivers/AppleMtpHid/build-macos.sh`; links
-  `displib.lib` for the KMDOD init shim, entry `DriverEntry`).
-- Normal-runtime diagnostics: `tools/build-apple-display-diagnostics-macos.sh`
-  builds signed ARM64 `AppleDisplayDump.exe`; the full package stages it under
-  `build/apple-display-stage/tools/`. It can only query the versioned snapshot.
-- `Models.NT$ARCH$` binds `ACPI\NTAS0070` — the canonical SSDT is
-  `integration/hardware/m2-pro/project-mu/DISP.asl`; install it into a Mu tree
-  with `tools/prepare-j414s-display-mu.py`.
+- Host tests (no WDK): `tests/run-host-tests.sh`, or `tools/driver test
+  display` — strict C11 (`-Wall -Wextra -Wpedantic -Wconversion -Werror`),
+  repeated under Clang ASan/UBSan.
+- Cross-build from macOS: `build-macos.sh`, or `tools/driver build display`
+  (clang-cl + lld-link against the pinned WDK, mirroring
+  `drivers/AppleMtpHid/build-macos.sh`; links `displib.lib` for the KMDOD
+  init shim, entry `DriverEntry`).
+- Signed package: `tools/driver package display` builds, Authenticode-signs
+  the `.sys`, generates the catalog in the WinPE QEMU VM, signs the catalog,
+  runs ARM64 `InfVerif /w /v`, and verifies the immutable package.
+  `tools/driver verify display` re-checks an existing stage.
+- `Models.NT$ARCH$` binds `ACPI\NTAS0070`. The SSDT that publishes it lives in
+  the Mu tree (`Platform/MacBookProEarly2023Pkg/AcpiTables/DISP.asl`); the
+  provenance copy is `integration/hardware/m2-pro/display/DISP.asl`, pinned
+  against `AppleDisplayDcpResourceCore.h` by
+  `tests/test_j414s_display_ssdt_contract.py`. Its five AIC lines are gated
+  off by default — see
+  [`docs/j414s-display-driver.md`](../../docs/j414s-display-driver.md) §7.
 
 ## Relationship to `drivers/AppleDcp`
 

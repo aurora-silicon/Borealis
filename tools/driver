@@ -17,6 +17,10 @@ DRIVERS = {
     "agx-gpu": "AppleAgxGpu",
     "agx-wddm": "AppleAgxWddm",
     "aop-audio": "AppleAopAudio",
+    # The AOP coprocessor bus.  It is the FDO for ACPI\NTAS0081; "aop-audio"
+    # and "lid-angle" are function drivers for the PDOs it enumerates, so all
+    # three are needed for either of them to start.
+    "aop-bus": "AppleAopBus",
     "bcm-bluetooth": "AppleBcmBluetooth",
     "bcm-common": "AppleBcmCommon",
     "bcm-wifi": "AppleBcmWifi",
@@ -25,6 +29,7 @@ DRIVERS = {
     "dapf": "AppleDapf",
     "dart": "AppleDart",
     "dcp": "AppleDcp",
+    "display": "AppleDisplay",
     "efuse": "AppleEfuse",
     "gpio": "AppleGpio",
     "gpu": "AppleGpu",
@@ -68,6 +73,7 @@ PACKAGE = {
     "aop-audio": "build-apple-aop-audio-package.sh",
     "bcm-wireless": "build-apple-bcm-wireless-pair-package.sh",
     "dart": "build-apple-dart-package.sh",
+    "display": "build-apple-display-package.sh",
     "isp": "build-apple-isp-package.sh",
     "kbd-backlight": "build-apple-kbd-backlight-package.sh",
     "mca-audio": "build-apple-mca-audio-package.sh",
@@ -83,6 +89,7 @@ PACKAGE = {
 VERIFY = {
     "bcm-wireless": "verify-apple-bcm-wireless-pair-package.sh",
     "dart": "verify-apple-dart-package.sh",
+    "display": "verify-apple-display-package.sh",
     "kbd-backlight": "verify-apple-kbd-backlight-package.sh",
     "mtp-hid": "verify-apple-mtp-hid-package.py",
     "nvme": "verify-apple-nvme-package.sh",

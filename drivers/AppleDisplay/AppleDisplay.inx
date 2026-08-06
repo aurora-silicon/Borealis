@@ -1,9 +1,8 @@
 ; SPDX-License-Identifier: MIT
 ; AppleDisplay: WDDM 1.2 display-only driver for the J414s inherited
 ; framebuffer (rung (a) of docs/j414s-display-driver.md).  Binds the
-; proposed ACPI display adapter device ACPI\NTAS0070 -- see
-; integration/hardware/m2-pro/display/ for the SSDT that must exist before
-; this INF can ever match.  StartType=3 (demand): the boot display stays
+; ACPI display adapter device ACPI\NTAS0070, published by DISP.asl in the Mu
+; tree; integration/hardware/m2-pro/display/DISP.asl is the provenance copy.  StartType=3 (demand): the boot display stays
 ; BasicDisplay until this driver starts, so a broken package can never cost
 ; the working screen.
 
