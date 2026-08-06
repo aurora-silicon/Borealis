@@ -41,6 +41,10 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v32 = 1360 bytes (the download step marker, appended 2026-08-06 after the
+ *                    backplane route carried the whole image and the record
+ *                    still could not say what happened next -- the last
+ *                    publish in the download sits 316 lines before its end)
  *  v31 = 1344 bytes (the cold-vs-warm receipt, appended 2026-08-06 after a
  *                    version that completed the download on a live install
  *                    and faulted on the next cold boot -- an asymmetry the
@@ -176,7 +180,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 31u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 32u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -2066,7 +2070,45 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint64_t start_uptime_100ns;
     uint32_t reserved30;
     uint32_t reserved31;
+
+    /* ---- Appended in version 32 (2026-08-06). ----
+     *
+     * HOW FAR THE DOWNLOAD GOT. Stamped and FLUSHED at each step, so the
+     * record can name the last one completed.
+     *
+     * MEASURED 2026-08-06, 0.48 gen 57: the backplane route carried the whole
+     * image -- 555 window moves, 2270871 bytes, both exactly as predicted --
+     * and the record still could not say what happened next, because the last
+     * publish inside AppleBcmWifiHwDownloadFirmware() sits 316 lines before
+     * its end. The read-back, the shared-word zero, the NVRAM placement, the
+     * signed trailer and the CA7 release all ran, or did not, invisibly.
+     *
+     * firmware_image_readback_ok = 0 in that record is therefore NOT evidence
+     * the read-back failed: it is the value at a flush that happened before
+     * the read-back was attempted. Exactly the trap tcm_first_write_performed
+     * set, one stage further down.
+     *
+     * The deduction that IS available: AppleBcmWifiSetStage(FIRMWARE_
+     * DOWNLOADED) runs the instant DownloadFirmware returns, and it
+     * publishes. stage stayed 9. So the function never returned -- the guest
+     * died inside it, after the pre-read-back flush.
+     */
+    uint32_t download_step;
+    uint32_t reserved32;
+    uint32_t reserved33;
+    uint32_t reserved34;
 };
+
+/* Ordered: each is stamped and flushed only once its step has COMPLETED, so
+ * the record names the last thing that finished, and the failure is in
+ * whatever comes next. */
+#define APPLE_BCM_WIFI_DOWNLOAD_STEP_NONE 0u
+#define APPLE_BCM_WIFI_DOWNLOAD_STEP_IMAGE_COPIED 1u
+#define APPLE_BCM_WIFI_DOWNLOAD_STEP_READBACK_VERIFIED 2u
+#define APPLE_BCM_WIFI_DOWNLOAD_STEP_SHARED_WORD_ZEROED 3u
+#define APPLE_BCM_WIFI_DOWNLOAD_STEP_TRAILER_BUILT 4u
+#define APPLE_BCM_WIFI_DOWNLOAD_STEP_CA7_RELEASE_ISSUED 5u
+#define APPLE_BCM_WIFI_DOWNLOAD_STEP_WAIT_ENTERED 6u
 
 #define APPLE_BCM_WIFI_ARM_STATE_BEFORE_READ 0x0001u
 #define APPLE_BCM_WIFI_ARM_STATE_AFTER_READ 0x0002u
@@ -2095,8 +2137,12 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1344u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1360u,
                "ABWT ABI size changed without a version bump");
+/* Version 32 must APPEND at 1344, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        download_step) == 1344u,
+               "version 32 must APPEND at 1344, never insert");
 /* Version 31 must APPEND at 1328, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         start_uptime_100ns) == 1328u,

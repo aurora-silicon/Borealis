@@ -5,6 +5,53 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.49.0.0 (2026-08-06): PUBLISH THE DOWNLOAD'S PROGRESS. The backplane route
+; carried the entire image and the record still could not say what happened
+; next.
+;
+; MEASURED 2026-08-06, 0.48 gen 57, TcmBackplaneRoute=1, warm at 234.5 s:
+;
+;   tcm_backend 2 BACKPLANE      tcm_gate 13 BACKPLANE_PROVEN
+;   tcm_backplane_low/high  0x200000 / 0x4dfffc
+;   tcm_backplane_window_moves   555        == ceil(2270871 / 0x1000)
+;   tcm_backplane_bytes_written  2270871    == the image, to the byte
+;   tcm_first_write_performed    1
+;   window_readback_mismatches   0          backplane_detail 0
+;
+; THE WHOLE IMAGE IS IN SRAM, written through the BAR0 4 KiB window, with no
+; BAR2 transaction anywhere in the copy. The move count and byte count were
+; derived independently by the driver and match the arithmetic exactly. The
+; route kept alive since 0.44 as "a proven fallback no longer on the critical
+; path" is the only path that works, and a stale TcmBackplaneRoute = 0x0 in
+; the guest's registry had been hiding it.
+;
+; It also retires the "0.44 is an outlier we cannot reproduce" framing: we do
+; not need to reproduce it. The backplane route does deterministically what
+; 0.44 did once.
+;
+; WHAT THE RECORD COULD NOT SAY. firmware_image_readback_ok read 0 -- and that
+; is NOT evidence the read-back failed. The last publish inside
+; AppleBcmWifiHwDownloadFirmware() sits 316 lines before its end, so the
+; read-back, the shared-word zero, the NVRAM placement, the signed trailer and
+; the CA7 release all ran, or did not, invisibly. Exactly the trap
+; tcm_first_write_performed set one stage up, and it deserves the same fix
+; rather than another inference.
+;
+; The read-back is route-consistent, so that hypothesis is dead too:
+; TcmRead32() dispatches on TcmSelectedBackend() and goes through
+; TcmBackplaneCopyOut() whenever the backplane route is selected. It reads the
+; bytes back by the same path that wrote them.
+;
+; ONE DEDUCTION IS AVAILABLE, AND IT IS FIRM. AppleBcmWifiSetStage(FIRMWARE_
+; DOWNLOADED) runs the instant DownloadFirmware returns, and SetStage
+; publishes. stage stayed 9. So the function never returned: the guest died
+; inside it, after the pre-read-back flush.
+;
+; download_step (v32, offset 1344) is stamped and FLUSHED after each completed
+; step -- image copied, read-back verified, trailer built, CA7 release issued,
+; wait entered -- so the record names the last thing that finished and the
+; failure is in whatever comes next. The read-back's failure path now flushes
+; its two words too, since on that path they are the entire diagnosis.
 ; 0.48.0.0 (2026-08-06): PER-SLOT PROBE ARMING -- and the synthesis that makes
 ; it necessary: THE D0ENTRY EDGE DOES NOT OPEN THE APERTURE.
 ;
@@ -840,7 +887,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.48.0.0
+DriverVer = 08/06/2026,0.49.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

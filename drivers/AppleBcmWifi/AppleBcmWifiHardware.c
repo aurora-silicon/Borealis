@@ -3442,6 +3442,27 @@ AppleBcmWifiHwCaptureArmCoreState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
            (resetCtl & APPLE_BCM_WIFI_AI_RESET) ? "IN RESET" : "running");
 }
 
+/*
+ * Stamp and FLUSH how far the download got. Called only after a step has
+ * COMPLETED, so the record names the last thing that finished and the failure
+ * is in whatever comes next.
+ *
+ * MEASURED 2026-08-06, 0.48 gen 57: the backplane route carried the entire
+ * image and the record still could not say what happened afterwards, because
+ * the last publish in AppleBcmWifiHwDownloadFirmware() sits 316 lines before
+ * its end. Everything from the read-back to the CA7 release ran, or did not,
+ * invisibly. This is the same blind window tcm_first_write_performed had, one
+ * stage further down, and it gets the same fix rather than another inference.
+ */
+static VOID
+AppleBcmWifiHwMarkDownloadStep(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                               uint32_t Step)
+{
+    Context->StartTelemetry.download_step = Step;
+    AppleBcmWifiHwPublishTelemetryNow(Context);
+    HW_LOG(DPFLTR_INFO_LEVEL, "download step %lu completed\n", (ULONG)Step);
+}
+
 /* Re-read RAM geometry after the bus-core reset, matching chip.c's ordering. */
 static NTSTATUS
 AppleBcmWifiHwRefreshRamInfoAfterReset(
@@ -5807,7 +5828,8 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * different failures and they have been indistinguishable until now.
      */
     Context->StartTelemetry.tcm_first_write_performed = 1u;
-    AppleBcmWifiHwPublishTelemetryNow(Context);
+    AppleBcmWifiHwMarkDownloadStep(
+        Context, APPLE_BCM_WIFI_DOWNLOAD_STEP_IMAGE_COPIED);
 
     /*
      * READ IT BACK. "A read-back check of one word after the image copy would
@@ -5847,9 +5869,14 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                    expectedLast);
             Context->StartTelemetry.firmware_signed_step =
                 (uint32_t)APPLE_BCM_WIFI_SIGNED_STEP_IMAGE_NOT_RESIDENT;
+            /* The two words are the whole diagnosis on this path; flush them
+             * rather than relying on a caller to publish later. */
+            AppleBcmWifiHwPublishTelemetryNow(Context);
             return STATUS_DEVICE_NOT_READY;
         }
         Context->StartTelemetry.firmware_image_readback_ok = 1u;
+        AppleBcmWifiHwMarkDownloadStep(
+            Context, APPLE_BCM_WIFI_DOWNLOAD_STEP_READBACK_VERIFIED);
     }
 
     /*
@@ -6055,6 +6082,8 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         goto cleanup;
     }
     Context->StartTelemetry.firmware_shared_word_written = sharedAddressWritten;
+    AppleBcmWifiHwMarkDownloadStep(
+        Context, APPLE_BCM_WIFI_DOWNLOAD_STEP_TRAILER_BUILT);
     sharedAddress = sharedAddressWritten;
 
     /*
@@ -6133,6 +6162,8 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * what SIGNED_STEP_NO_COMPLETION_SIGNAL leaves ambiguous.
      */
     AppleBcmWifiHwCaptureArmCoreState(Context, TRUE);
+    AppleBcmWifiHwMarkDownloadStep(
+        Context, APPLE_BCM_WIFI_DOWNLOAD_STEP_CA7_RELEASE_ISSUED);
     if (!NT_SUCCESS(status)) {
         HW_LOG(DPFLTR_ERROR_LEVEL, "could not release the ARM core (0x%08lx)\n",
                status);
@@ -6143,6 +6174,12 @@ AppleBcmWifiHwDownloadFirmware(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     HW_LOG(DPFLTR_INFO_LEVEL, "%s",
            "ARM released; waiting for the firmware to publish its shared-info "
            "address\n");
+    /* The last marker before a five-second poll. A record stopping here says
+     * the core was released and the firmware never answered -- which is a
+     * firmware/entry problem, not an aperture one, and the first time this
+     * driver will have been able to say so. */
+    AppleBcmWifiHwMarkDownloadStep(
+        Context, APPLE_BCM_WIFI_DOWNLOAD_STEP_WAIT_ENTERED);
 
     /*
      * Wait for the firmware to overwrite the top-of-RAM word with its

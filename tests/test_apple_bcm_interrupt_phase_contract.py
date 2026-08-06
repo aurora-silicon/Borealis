@@ -485,6 +485,41 @@ class WifiPhaseSplitTests(unittest.TestCase):
                         "and it must be on disk before the read-back, which is "
                         "the instruction that ends the machine")
 
+    def test_the_download_publishes_its_progress(self):
+        """MEASURED 2026-08-06, 0.48 gen 57: the backplane route carried the
+        whole image and the record still could not say what happened next,
+        because the last publish sat 316 lines before the function's end. Every
+        step after the copy must stamp and flush, or a failure downstream is
+        indistinguishable from one that never got there -- the same trap
+        tcm_first_write_performed set one stage up."""
+        source = (ROOT / "drivers" / "AppleBcmWifi" /
+                  "AppleBcmWifiHardware.c").read_text()
+        marker = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwMarkDownloadStep"))
+        stamp = marker.index("download_step = Step")
+        flush = marker.index("AppleBcmWifiHwPublishTelemetryNow", stamp)
+        self.assertLess(stamp, flush, "stamp then flush, never the reverse")
+
+        download = strip_c_comments(
+            function_body(source, "AppleBcmWifiHwDownloadFirmware"))
+        order = [
+            "APPLE_BCM_WIFI_DOWNLOAD_STEP_IMAGE_COPIED",
+            "APPLE_BCM_WIFI_DOWNLOAD_STEP_READBACK_VERIFIED",
+            "APPLE_BCM_WIFI_DOWNLOAD_STEP_TRAILER_BUILT",
+            "APPLE_BCM_WIFI_DOWNLOAD_STEP_CA7_RELEASE_ISSUED",
+            "APPLE_BCM_WIFI_DOWNLOAD_STEP_WAIT_ENTERED",
+        ]
+        at = [download.index(name) for name in order]
+        self.assertEqual(at, sorted(at),
+                         "the markers must appear in bring-up order")
+        # The read-back failure path carries the whole diagnosis; it must not
+        # depend on a caller publishing later.
+        self.assertIn("APPLE_BCM_WIFI_SIGNED_STEP_IMAGE_NOT_RESIDENT", download)
+        fail = download.index("APPLE_BCM_WIFI_SIGNED_STEP_IMAGE_NOT_RESIDENT")
+        self.assertLess(
+            download.index("AppleBcmWifiHwPublishTelemetryNow", fail),
+            download.index("return STATUS_DEVICE_NOT_READY", fail))
+
     def test_the_edge_is_repeated_with_zero_gap_before_the_copy(self):
         """MEASURED 2026-08-06 (0.41, generation 26): the D0Entry edge
         completed and verified, all 23 sys_mem banks read back, the window
