@@ -57,20 +57,24 @@ vkcube_frag.h: vkcube.frag
 	sed -i '' 's/^const uint32_t/static const uint32_t/' $@
 
 # --- binaries ------------------------------------------------------------
-vkcompute-x64.exe: vkcompute.c vkmini.h vkcompute_comp.h
+vkcompute-x64.exe: vkcompute.c vkmini.h vkfault.h vkcompute_comp.h
 	$(CC_X64) $(CFLAGS) -o $@ $< -lkernel32
+	cp $@ $(@:.exe=.unstripped.exe)
 	$(STRIP) $@
 
-vkcompute-arm64.exe: vkcompute.c vkmini.h vkcompute_comp.h
+vkcompute-arm64.exe: vkcompute.c vkmini.h vkfault.h vkcompute_comp.h
 	$(CC_ARM64) $(CFLAGS) -o $@ $< -lkernel32
+	cp $@ $(@:.exe=.unstripped.exe)
 	$(STRIP) $@
 
-vkcube-x64.exe: vkcube.c vkmini.h vkcube_vert.h vkcube_frag.h
+vkcube-x64.exe: vkcube.c vkmini.h vkfault.h vkcube_vert.h vkcube_frag.h
 	$(CC_X64) $(CFLAGS) -o $@ $< -lkernel32 -luser32 -lgdi32
+	cp $@ $(@:.exe=.unstripped.exe)
 	$(STRIP) $@
 
-vkcube-arm64.exe: vkcube.c vkmini.h vkcube_vert.h vkcube_frag.h
+vkcube-arm64.exe: vkcube.c vkmini.h vkfault.h vkcube_vert.h vkcube_frag.h
 	$(CC_ARM64) $(CFLAGS) -o $@ $< -lkernel32 -luser32 -lgdi32
+	cp $@ $(@:.exe=.unstripped.exe)
 	$(STRIP) $@
 
 # --- audit ---------------------------------------------------------------
@@ -96,6 +100,6 @@ sha:
 	@shasum -a 256 $(BINS)
 
 clean:
-	rm -f $(BINS)
+	rm -f $(BINS) $(BINS:.exe=.unstripped.exe)
 
 .PHONY: all shaders check sha clean

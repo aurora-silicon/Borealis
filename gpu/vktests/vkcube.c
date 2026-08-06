@@ -68,6 +68,7 @@
 #include <math.h>
 
 #include "vkmini.h"
+#include "vkfault.h"
 #include "vkcube_vert.h"   /* static const uint32_t vkcube_vert_spv[] */
 #include "vkcube_frag.h"   /* static const uint32_t vkcube_frag_spv[] */
 
@@ -886,6 +887,8 @@ int main(int argc, char **argv)
     const char *log_path = NULL;
     g_watchdog_ms = 30000;
     g_force_format = 0;   /* 0 = choose automatically */
+
+    vkfault_install();
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--frames") && i + 1 < argc) want_frames = strtol(argv[++i], NULL, 10);

@@ -46,6 +46,7 @@
 #include <string.h>
 
 #include "vkmini.h"
+#include "vkfault.h"
 #include "vkcompute_comp.h"   /* static const uint32_t vkcompute_spv[] */
 
 #define NUM_ELEMS   4096u     /* 64 workgroups of 64 invocations */
@@ -191,6 +192,10 @@ int main(int argc, char **argv)
 
     QueryPerformanceFrequency(&g_freq);
     setvbuf(stdout, NULL, _IONBF, 0);
+    /* Mesa logs to stderr; keep both unbuffered so a fault cannot eat the
+     * last thing printed before it. */
+    setvbuf(stderr, NULL, _IONBF, 0);
+    vkfault_install();
 
     printf("vkcompute -- SPIR-V compute execution + numerical verification\n");
     printf("workload: out[i] = in[i] * 2 + 1, %u elements, local_size_x=%u\n\n",
@@ -384,6 +389,7 @@ int main(int argc, char **argv)
     dslci.bindingCount = 2;
     dslci.pBindings = bind;
     VkDescriptorSetLayout dsl = 0;
+    VKSTEP("vkCreateDescriptorSetLayout");
     r = pfn_vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl);
     if (r != VK_SUCCESS) { printf("FAIL: vkCreateDescriptorSetLayout -> %s\n", vkres(r)); return 9; }
 
@@ -400,6 +406,7 @@ int main(int argc, char **argv)
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
     VkPipelineLayout pl = 0;
+    VKSTEP("vkCreatePipelineLayout");
     r = pfn_vkCreatePipelineLayout(dev, &plci, NULL, &pl);
     if (r != VK_SUCCESS) { printf("FAIL: vkCreatePipelineLayout -> %s\n", vkres(r)); return 9; }
 
@@ -414,6 +421,7 @@ int main(int argc, char **argv)
     cpci.basePipelineIndex = -1;
     VkPipeline pipe = 0;
     t_a = now_ms();
+    VKSTEP("vkCreateComputePipelines  (SPIR-V -> NIR -> AGX compile happens here)");
     r = pfn_vkCreateComputePipelines(dev, 0, 1, &cpci, NULL, &pipe);
     if (r != VK_SUCCESS) { printf("FAIL: vkCreateComputePipelines -> %s\n", vkres(r)); return 9; }
     printf("compute pipeline: created (%.1f ms -- SPIR-V is compiled to native ISA here)\n",
@@ -429,6 +437,7 @@ int main(int argc, char **argv)
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &dps;
     VkDescriptorPool dpool = 0;
+    VKSTEP("vkCreateDescriptorPool");
     r = pfn_vkCreateDescriptorPool(dev, &dpci, NULL, &dpool);
     if (r != VK_SUCCESS) { printf("FAIL: vkCreateDescriptorPool -> %s\n", vkres(r)); return 9; }
 
