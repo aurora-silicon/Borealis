@@ -81,6 +81,19 @@ echo $ vkcompute-arm64.exe -v --mode const >> "%OUT%"
 "%EXE%" -v --mode const >> "%OUT%" 2>&1
 echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
 
+call :section "5c-nosoft. const with soft faults DISABLED"
+REM agx_has_soft_fault() is (params.features & FEATURE_SOFT_FAULTS) &&
+REM !(debug & AGX_DBG_NOSOFT).  With soft faults on, an unmapped GPU access is
+REM silently dropped rather than faulting -- which is EXACTLY "the fence
+REM signals and nothing was written".  This also changes the compiler's device
+REM key (agx_gather_device_key), so it recompiles the shader.  If the symptom
+REM changes here, the GPU page tables are not what the driver thinks they are.
+set "ASAHI_MESA_DEBUG=nosoft"
+echo $ ASAHI_MESA_DEBUG=nosoft vkcompute-arm64.exe -v --mode const >> "%OUT%"
+"%EXE%" -v --mode const >> "%OUT%" 2>&1
+echo REAL_EXIT=!ERRORLEVEL! >> "%OUT%"
+set "ASAHI_MESA_DEBUG="
+
 call :section "5d. command-stream trace (agxdecode)"
 set "ASAHI_MESA_DEBUG=trace"
 echo $ ASAHI_MESA_DEBUG=trace vkcompute-arm64.exe -v --mode const >> "%OUT%"
