@@ -230,6 +230,31 @@ until configure_mesa; do
         *) print -u2 "refusing to remove unexpected build path: $build_dir"; exit 3 ;;
     esac
 done
+# FAIL CLOSED on the asahi configuration.
+#
+# targets/d3d10umd/meson.build:24 links only `driver_swrast` into the DLL --
+# driver_asahi is referenced nowhere under targets/ or frontends/d3d10umd.  So
+# asking ninja for the DLL alone would build, and succeed, and produce a
+# software driver wearing an "asahi" label, which is worse than failing.  Build
+# the Gallium asahi driver itself first, so the configuration is judged on
+# whether the AGX driver compiles for Windows at all.  Today it does not: see
+# README.md for the measured gap.  This is the evidence, not a formality.
+if [[ $driver == asahi ]]; then
+    "$ninja" -C "$build_dir" src/gallium/drivers/asahi/libasahi.a || {
+        print -u2
+        print -u2 "The Gallium asahi driver does not build for Windows."
+        print -u2 "That is expected and is NOT the miniport's fault -- see"
+        print -u2 "gpu/d3d10umd-port/README.md, section \"The asahi"
+        print -u2 "configuration is blocked\".  The softpipe configuration is"
+        print -u2 "the one to build today."
+        exit 3
+    }
+    # Even if it ever links, the DLL must actually contain the AGX driver.
+    print -u2 "libasahi.a built; the d3d10umd target still needs a"
+    print -u2 "driver_asahi link and a d3d10_create_screen() seam that opens"
+    print -u2 "through agx_d3dkmt_open_device().  Neither exists yet."
+    exit 3
+fi
 "$ninja" -C "$build_dir" "src/gallium/targets/d3d10umd/$dll_name.dll"
 
 dll=$build_dir/src/gallium/targets/d3d10umd/$dll_name.dll

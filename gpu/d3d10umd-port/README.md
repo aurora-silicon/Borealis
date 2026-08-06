@@ -52,6 +52,16 @@ Neither is upstreamed yet; there is no reason either would be rejected.
 
 ## The `asahi` configuration is blocked, and not on the miniport
 
+**First, a trap this build script deliberately fails closed on.**
+`targets/d3d10umd/meson.build:24` links only `driver_swrast` into the DLL —
+`driver_asahi` is referenced nowhere under `targets/` or `frontends/d3d10umd`.
+Measured here: configuring with `-Dgallium-drivers=asahi,softpipe` and asking
+ninja for `AuroraD3D11.dll` **succeeds**, builds the identical 581 targets as
+the software configuration, and produces a software driver wearing an "asahi"
+label. Nothing warns. So the asahi path builds `libasahi.a` *first* and refuses
+to emit an artifact at all until both that and a real `driver_asahi` link exist.
+
+
 `d3d10umd` reaches its driver through one extern, `d3d10_create_screen()`
 (`targets/d3d10umd/d3d10_gdi.c`, 99 lines, hardwired to swrast). Pointing that
 at `agx_screen_create()` is the *small* part. The blocker is that
