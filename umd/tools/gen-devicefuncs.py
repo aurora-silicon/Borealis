@@ -51,6 +51,24 @@ TYPEDEF = re.compile(
     r"(?P<name>PFN[A-Z0-9_]+)\s*\)"
 )
 
+# Entries whose name marks them a destructor.  These get a SILENT trap, not
+# an error-reporting one, and the reason is a real failure class rather than
+# tidiness -- see the AuroraUmdTrapDestroyVoid comment in aurora_trap.c.
+DESTROY_PREFIXES = ("pfnDestroy",)
+
+
+def is_destroy(field: str) -> bool:
+    return field.startswith(DESTROY_PREFIXES)
+
+
+# Create/destroy pairing.  A destructor may only be a silent no-op while its
+# constructor is also a trap; the moment a constructor is implemented, leaving
+# its destructor silent turns "nothing to free" into a leak.  The generator
+# derives the pairs from the header so the rule cannot drift.
+def destroy_partner(field: str) -> str:
+    return "pfnDestroy" + field[len("pfnCreate"):]
+
+
 # Return type -> (trap symbol, C return type).  The trap set is closed on
 # purpose: an unrecognised return type is a hard error rather than a guess,
 # because guessing would produce a table entry that returns garbage in x0.
@@ -178,7 +196,49 @@ def generate(header_path: Path, wdk_label: str, minor: int) -> str:
                     f"{pfn}: unhandled return type {ret!r}; add it to TRAPS with "
                     "a matching trap in aurora_trap.c rather than guessing"
                 )
-            out.append("    pFuncs->%-*s = (%s)%s;" % (width, name, pfn, trap[0]))
+            sym = trap[0]
+            if is_destroy(name):
+                if ret not in ("VOID", "void"):
+                    raise SystemExit(
+                        f"{name}: destructor with non-void return {ret!r}; "
+                        "AuroraUmdTrapDestroyVoid cannot stand in for it"
+                    )
+                sym = "AuroraUmdTrapDestroyVoid"
+            out.append("    pFuncs->%-*s = (%s)%s;" % (width, name, pfn, sym))
+        out.append("}")
+
+        # Create/destroy pairing check.  A silent destructor is correct only
+        # while its constructor is also a trap; implementing the constructor
+        # without the destructor turns "nothing to free" into a leak.  Emitted
+        # from the header so the pair list cannot drift from the struct.
+        names = {n for _, n in fields}
+        pairs = sorted(
+            (c, destroy_partner(c)) for c in names
+            if c.startswith("pfnCreate") and destroy_partner(c) in names
+        )
+        out.append("")
+        out.append("/* Pairs derived from %s: %d create/destroy pairs.  Entries"
+                   % (struct, len(pairs)))
+        out.append(" * with no exact partner are excluded deliberately:")
+        out.append(" *   pfnDestroyShader   -- serves several pfnCreate*Shader")
+        out.append(" *                         entries, so the rule needs the")
+        out.append(" *                         shader path's own bookkeeping;")
+        out.append(" *   pfnDestroyDevice   -- its constructor is on the ADAPTER")
+        out.append(" *                         table, not this one. */")
+        out.append("static bool")
+        out.append("%s(const %s *pFuncs)" % (symbol.replace("FillDeviceFuncTraps",
+                                                            "CheckDestroyPairing"),
+                                             struct))
+        out.append("{")
+        out.append("    bool ok = true;")
+        out.append("")
+        for c, d in pairs:
+            out.append("    if ((const void *)pFuncs->%s != (const void *)AuroraUmdTrapVoid &&" % c)
+            out.append("        (const void *)pFuncs->%s != (const void *)AuroraUmdTrapHresult &&" % c)
+            out.append("        (const void *)pFuncs->%s == (const void *)AuroraUmdTrapDestroyVoid)" % d)
+            out.append("        ok = false; /* %s implemented, %s still a stub */" % (c, d))
+        out.append("")
+        out.append("    return ok;")
         out.append("}")
 
     out.append("")

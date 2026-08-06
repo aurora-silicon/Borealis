@@ -105,15 +105,61 @@ AuroraGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
  * present".  Aurora will fill individual caps as the corresponding DDI entries
  * become real; reporting a capability before its entry points exist would make
  * the runtime call a trap.
+ *
+ * THE SIZE DISCIPLINE, recorded before there is anything to get wrong.
+ *
+ * pData->DataSize is the RUNTIME'S statement of how large pData->pData is, and
+ * it varies with the caps type *and with the runtime version*.  The only safe
+ * rule is to write min(what this driver knows for that type, DataSize) and
+ * never sizeof() of a struct from the headers this driver happened to compile
+ * against -- the runtime may be newer or older than the WDK.
+ *
+ * This is the same defect class as two already found here: the DXGI DDI table
+ * being 7 pointers at DXGI 1.0 and 8 from 1.1 (aurora_dxgi.c), and the sibling
+ * miniport's DXGKRNL_INTERFACE possibly not being the version it compiled
+ * against.  All three are "a width that looks like a compile-time constant but
+ * is a runtime input".
+ *
+ * Zeroing exactly DataSize is correct today because zero is the right answer
+ * for every type and carries no layout assumption.  The moment a real payload
+ * is written here it must be bounded by DataSize, which is why the helper
+ * below exists now rather than later.
  * ------------------------------------------------------------------------- */
+
+/* Write `len` bytes of `src` into the runtime's caps buffer, clamped to what
+ * the runtime says it allocated.  Returns FALSE if the runtime's buffer is too
+ * small for the payload, which is a version mismatch the caller must report
+ * rather than silently truncate. */
+static BOOL
+AuroraWriteCaps(CONST D3D10_2DDIARG_GETCAPS *pData, const void *src, SIZE_T len)
+{
+    if (pData->DataSize < len)
+        return FALSE;
+
+    CopyMemory(pData->pData, src, len);
+    if (pData->DataSize > len) {
+        /* The runtime asked for a newer, wider payload than this driver
+         * knows.  Zero the tail so the unknown fields read as "not
+         * supported" rather than as uninitialised runtime memory. */
+        ZeroMemory((BYTE *)pData->pData + len, pData->DataSize - len);
+    }
+    return TRUE;
+}
+
 static HRESULT APIENTRY
 AuroraGetCaps(D3D10DDI_HADAPTER hAdapter, CONST D3D10_2DDIARG_GETCAPS *pData)
 {
     (void)hAdapter;
+    (void)AuroraWriteCaps;   /* used once a real payload is reported */
 
     if (pData == NULL || pData->pData == NULL)
         return E_INVALIDARG;
+    if (pData->DataSize == 0)
+        return E_INVALIDARG;
 
+    /* No optional capability is claimed yet, and all-zero is how the DDI
+     * spells that for every type.  Bounded by the runtime's own DataSize --
+     * never by a sizeof from these headers. */
     ZeroMemory(pData->pData, pData->DataSize);
     return S_OK;
 }

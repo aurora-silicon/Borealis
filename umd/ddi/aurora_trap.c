@@ -57,6 +57,47 @@ AuroraUmdTrapVoid(D3D10DDI_HDEVICE hDevice)
     AuroraUmdReportError(hDevice, E_NOTIMPL);
 }
 
+/* ---------------------------------------------------------------------------
+ * Destructors get a SILENT trap, and this is a correctness fix rather than a
+ * tidiness one.
+ *
+ * The honest-refusal pattern -- report E_NOTIMPL through pfnSetErrorCb so the
+ * caller learns the entry does nothing -- is right for every entry that has a
+ * caller who can still act on the answer.  A destructor has no such caller:
+ *
+ *   - It cannot fail.  The runtime is tearing the object down and will free
+ *     its own storage whatever the driver says, so a refusal refuses nothing.
+ *   - Reporting sets the device's error state *during teardown*, which is the
+ *     worst moment for it: an error observed while a device is being destroyed
+ *     can escalate into device-removed handling that re-enters a half-destroyed
+ *     device.  A diagnostic becomes a fault.
+ *   - And it is not even true.  The paired pfnCreateX was itself a trap, so it
+ *     created nothing.  Destroying nothing *succeeded*.  "Nothing to do" here
+ *     is not a refusal -- it is the correct and complete implementation.
+ *
+ * This is the same shape as a defect found in the sibling miniport, where
+ * DxgkDdiPreemptCommand bugchecks 0x119 on any error return, so the
+ * STATUS_NOT_IMPLEMENTED that was right for every other DDI would have downed
+ * the machine.  The transferable lesson is that a uniform failure convention
+ * is itself a hazard: the entries where refusing is worse than doing nothing
+ * have to be found deliberately, because the convention hides them.
+ *
+ * THE OBLIGATION THIS CREATES.  A silent destructor is only correct while its
+ * constructor is also a trap.  Implementing pfnCreateX without pfnDestroyX
+ * turns "nothing to free" into a leak, so the two must move together.
+ * AuroraUmdCheckDestroyPairing() enforces that at device-create time rather
+ * than leaving it to reviewer memory.
+ * ------------------------------------------------------------------------- */
+VOID APIENTRY
+AuroraUmdTrapDestroyVoid(D3D10DDI_HDEVICE hDevice)
+{
+    (void)hDevice;
+    /* Deliberately silent.  Do not add logging here either: this runs on every
+     * teardown of every object the driver never created, and on a device with
+     * thousands of objects that is thousands of debugger writes during the one
+     * phase where the process is least able to absorb them. */
+}
+
 HRESULT APIENTRY
 AuroraUmdTrapHresult(D3D10DDI_HDEVICE hDevice)
 {

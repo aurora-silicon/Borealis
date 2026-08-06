@@ -92,6 +92,9 @@ AuroraCastDevice(D3D10DDI_HDEVICE hDevice)
 
 /* aurora_trap.c */
 VOID    APIENTRY AuroraUmdTrapVoid(D3D10DDI_HDEVICE hDevice);
+/* Silent no-op for unimplemented destructors -- see the definition for why a
+ * refusal is wrong there specifically. */
+VOID    APIENTRY AuroraUmdTrapDestroyVoid(D3D10DDI_HDEVICE hDevice);
 HRESULT APIENTRY AuroraUmdTrapHresult(D3D10DDI_HDEVICE hDevice);
 SIZE_T  APIENTRY AuroraUmdTrapSizeT(D3D10DDI_HDEVICE hDevice);
 BOOL    APIENTRY AuroraUmdTrapBool(D3D10DDI_HDEVICE hDevice);

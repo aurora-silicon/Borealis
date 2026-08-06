@@ -96,47 +96,103 @@ AuroraUmdFillDeviceFuncTraps10(D3D10DDI_DEVICEFUNCS *pFuncs)
     pFuncs->pfnCalcPrivateOpenedResourceSize             = (PFND3D10DDI_CALCPRIVATEOPENEDRESOURCESIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateResource                            = (PFND3D10DDI_CREATERESOURCE)AuroraUmdTrapVoid;
     pFuncs->pfnOpenResource                              = (PFND3D10DDI_OPENRESOURCE)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyResource                           = (PFND3D10DDI_DESTROYRESOURCE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyResource                           = (PFND3D10DDI_DESTROYRESOURCE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateShaderResourceViewSize         = (PFND3D10DDI_CALCPRIVATESHADERRESOURCEVIEWSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateShaderResourceView                  = (PFND3D10DDI_CREATESHADERRESOURCEVIEW)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyShaderResourceView                 = (PFND3D10DDI_DESTROYSHADERRESOURCEVIEW)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyShaderResourceView                 = (PFND3D10DDI_DESTROYSHADERRESOURCEVIEW)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateRenderTargetViewSize           = (PFND3D10DDI_CALCPRIVATERENDERTARGETVIEWSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateRenderTargetView                    = (PFND3D10DDI_CREATERENDERTARGETVIEW)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyRenderTargetView                   = (PFND3D10DDI_DESTROYRENDERTARGETVIEW)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyRenderTargetView                   = (PFND3D10DDI_DESTROYRENDERTARGETVIEW)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateDepthStencilViewSize           = (PFND3D10DDI_CALCPRIVATEDEPTHSTENCILVIEWSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateDepthStencilView                    = (PFND3D10DDI_CREATEDEPTHSTENCILVIEW)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyDepthStencilView                   = (PFND3D10DDI_DESTROYDEPTHSTENCILVIEW)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyDepthStencilView                   = (PFND3D10DDI_DESTROYDEPTHSTENCILVIEW)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateElementLayoutSize              = (PFND3D10DDI_CALCPRIVATEELEMENTLAYOUTSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateElementLayout                       = (PFND3D10DDI_CREATEELEMENTLAYOUT)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyElementLayout                      = (PFND3D10DDI_DESTROYELEMENTLAYOUT)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyElementLayout                      = (PFND3D10DDI_DESTROYELEMENTLAYOUT)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateBlendStateSize                 = (PFND3D10DDI_CALCPRIVATEBLENDSTATESIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateBlendState                          = (PFND3D10DDI_CREATEBLENDSTATE)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyBlendState                         = (PFND3D10DDI_DESTROYBLENDSTATE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyBlendState                         = (PFND3D10DDI_DESTROYBLENDSTATE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateDepthStencilStateSize          = (PFND3D10DDI_CALCPRIVATEDEPTHSTENCILSTATESIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateDepthStencilState                   = (PFND3D10DDI_CREATEDEPTHSTENCILSTATE)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyDepthStencilState                  = (PFND3D10DDI_DESTROYDEPTHSTENCILSTATE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyDepthStencilState                  = (PFND3D10DDI_DESTROYDEPTHSTENCILSTATE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateRasterizerStateSize            = (PFND3D10DDI_CALCPRIVATERASTERIZERSTATESIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateRasterizerState                     = (PFND3D10DDI_CREATERASTERIZERSTATE)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyRasterizerState                    = (PFND3D10DDI_DESTROYRASTERIZERSTATE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyRasterizerState                    = (PFND3D10DDI_DESTROYRASTERIZERSTATE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateShaderSize                     = (PFND3D10DDI_CALCPRIVATESHADERSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateVertexShader                        = (PFND3D10DDI_CREATEVERTEXSHADER)AuroraUmdTrapVoid;
     pFuncs->pfnCreateGeometryShader                      = (PFND3D10DDI_CREATEGEOMETRYSHADER)AuroraUmdTrapVoid;
     pFuncs->pfnCreatePixelShader                         = (PFND3D10DDI_CREATEPIXELSHADER)AuroraUmdTrapVoid;
     pFuncs->pfnCalcPrivateGeometryShaderWithStreamOutput = (PFND3D10DDI_CALCPRIVATEGEOMETRYSHADERWITHSTREAMOUTPUT)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateGeometryShaderWithStreamOutput      = (PFND3D10DDI_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyShader                             = (PFND3D10DDI_DESTROYSHADER)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyShader                             = (PFND3D10DDI_DESTROYSHADER)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateSamplerSize                    = (PFND3D10DDI_CALCPRIVATESAMPLERSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateSampler                             = (PFND3D10DDI_CREATESAMPLER)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroySampler                            = (PFND3D10DDI_DESTROYSAMPLER)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroySampler                            = (PFND3D10DDI_DESTROYSAMPLER)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateQuerySize                      = (PFND3D10DDI_CALCPRIVATEQUERYSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateQuery                               = (PFND3D10DDI_CREATEQUERY)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyQuery                              = (PFND3D10DDI_DESTROYQUERY)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyQuery                              = (PFND3D10DDI_DESTROYQUERY)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCheckFormatSupport                        = (PFND3D10DDI_CHECKFORMATSUPPORT)AuroraUmdTrapVoid;
     pFuncs->pfnCheckMultisampleQualityLevels             = (PFND3D10DDI_CHECKMULTISAMPLEQUALITYLEVELS)AuroraUmdTrapVoid;
     pFuncs->pfnCheckCounterInfo                          = (PFND3D10DDI_CHECKCOUNTERINFO)AuroraUmdTrapVoid;
     pFuncs->pfnCheckCounter                              = (PFND3D10DDI_CHECKCOUNTER)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyDevice                             = (PFND3D10DDI_DESTROYDEVICE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyDevice                             = (PFND3D10DDI_DESTROYDEVICE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnSetTextFilterSize                         = (PFND3D10DDI_SETTEXTFILTERSIZE)AuroraUmdTrapVoid;
+}
+
+/* Pairs derived from D3D10DDI_DEVICEFUNCS: 10 create/destroy pairs.  Entries
+ * with no exact partner are excluded deliberately:
+ *   pfnDestroyShader   -- serves several pfnCreate*Shader
+ *                         entries, so the rule needs the
+ *                         shader path's own bookkeeping;
+ *   pfnDestroyDevice   -- its constructor is on the ADAPTER
+ *                         table, not this one. */
+static bool
+AuroraUmdCheckDestroyPairing10(const D3D10DDI_DEVICEFUNCS *pFuncs)
+{
+    bool ok = true;
+
+    if ((const void *)pFuncs->pfnCreateBlendState != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateBlendState != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyBlendState == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateBlendState implemented, pfnDestroyBlendState still a stub */
+    if ((const void *)pFuncs->pfnCreateDepthStencilState != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateDepthStencilState != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyDepthStencilState == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateDepthStencilState implemented, pfnDestroyDepthStencilState still a stub */
+    if ((const void *)pFuncs->pfnCreateDepthStencilView != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateDepthStencilView != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyDepthStencilView == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateDepthStencilView implemented, pfnDestroyDepthStencilView still a stub */
+    if ((const void *)pFuncs->pfnCreateElementLayout != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateElementLayout != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyElementLayout == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateElementLayout implemented, pfnDestroyElementLayout still a stub */
+    if ((const void *)pFuncs->pfnCreateQuery != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateQuery != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyQuery == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateQuery implemented, pfnDestroyQuery still a stub */
+    if ((const void *)pFuncs->pfnCreateRasterizerState != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateRasterizerState != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyRasterizerState == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateRasterizerState implemented, pfnDestroyRasterizerState still a stub */
+    if ((const void *)pFuncs->pfnCreateRenderTargetView != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateRenderTargetView != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyRenderTargetView == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateRenderTargetView implemented, pfnDestroyRenderTargetView still a stub */
+    if ((const void *)pFuncs->pfnCreateResource != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateResource != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyResource == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateResource implemented, pfnDestroyResource still a stub */
+    if ((const void *)pFuncs->pfnCreateSampler != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateSampler != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroySampler == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateSampler implemented, pfnDestroySampler still a stub */
+    if ((const void *)pFuncs->pfnCreateShaderResourceView != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateShaderResourceView != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyShaderResourceView == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateShaderResourceView implemented, pfnDestroyShaderResourceView still a stub */
+
+    return ok;
 }
 
 static void
@@ -202,46 +258,46 @@ AuroraUmdFillDeviceFuncTraps11(D3D11DDI_DEVICEFUNCS *pFuncs)
     pFuncs->pfnCalcPrivateOpenedResourceSize             = (PFND3D10DDI_CALCPRIVATEOPENEDRESOURCESIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateResource                            = (PFND3D11DDI_CREATERESOURCE)AuroraUmdTrapVoid;
     pFuncs->pfnOpenResource                              = (PFND3D10DDI_OPENRESOURCE)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyResource                           = (PFND3D10DDI_DESTROYRESOURCE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyResource                           = (PFND3D10DDI_DESTROYRESOURCE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateShaderResourceViewSize         = (PFND3D11DDI_CALCPRIVATESHADERRESOURCEVIEWSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateShaderResourceView                  = (PFND3D11DDI_CREATESHADERRESOURCEVIEW)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyShaderResourceView                 = (PFND3D10DDI_DESTROYSHADERRESOURCEVIEW)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyShaderResourceView                 = (PFND3D10DDI_DESTROYSHADERRESOURCEVIEW)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateRenderTargetViewSize           = (PFND3D10DDI_CALCPRIVATERENDERTARGETVIEWSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateRenderTargetView                    = (PFND3D10DDI_CREATERENDERTARGETVIEW)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyRenderTargetView                   = (PFND3D10DDI_DESTROYRENDERTARGETVIEW)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyRenderTargetView                   = (PFND3D10DDI_DESTROYRENDERTARGETVIEW)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateDepthStencilViewSize           = (PFND3D11DDI_CALCPRIVATEDEPTHSTENCILVIEWSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateDepthStencilView                    = (PFND3D11DDI_CREATEDEPTHSTENCILVIEW)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyDepthStencilView                   = (PFND3D10DDI_DESTROYDEPTHSTENCILVIEW)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyDepthStencilView                   = (PFND3D10DDI_DESTROYDEPTHSTENCILVIEW)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateElementLayoutSize              = (PFND3D10DDI_CALCPRIVATEELEMENTLAYOUTSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateElementLayout                       = (PFND3D10DDI_CREATEELEMENTLAYOUT)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyElementLayout                      = (PFND3D10DDI_DESTROYELEMENTLAYOUT)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyElementLayout                      = (PFND3D10DDI_DESTROYELEMENTLAYOUT)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateBlendStateSize                 = (PFND3D10_1DDI_CALCPRIVATEBLENDSTATESIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateBlendState                          = (PFND3D10_1DDI_CREATEBLENDSTATE)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyBlendState                         = (PFND3D10DDI_DESTROYBLENDSTATE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyBlendState                         = (PFND3D10DDI_DESTROYBLENDSTATE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateDepthStencilStateSize          = (PFND3D10DDI_CALCPRIVATEDEPTHSTENCILSTATESIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateDepthStencilState                   = (PFND3D10DDI_CREATEDEPTHSTENCILSTATE)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyDepthStencilState                  = (PFND3D10DDI_DESTROYDEPTHSTENCILSTATE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyDepthStencilState                  = (PFND3D10DDI_DESTROYDEPTHSTENCILSTATE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateRasterizerStateSize            = (PFND3D10DDI_CALCPRIVATERASTERIZERSTATESIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateRasterizerState                     = (PFND3D10DDI_CREATERASTERIZERSTATE)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyRasterizerState                    = (PFND3D10DDI_DESTROYRASTERIZERSTATE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyRasterizerState                    = (PFND3D10DDI_DESTROYRASTERIZERSTATE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateShaderSize                     = (PFND3D10DDI_CALCPRIVATESHADERSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateVertexShader                        = (PFND3D10DDI_CREATEVERTEXSHADER)AuroraUmdTrapVoid;
     pFuncs->pfnCreateGeometryShader                      = (PFND3D10DDI_CREATEGEOMETRYSHADER)AuroraUmdTrapVoid;
     pFuncs->pfnCreatePixelShader                         = (PFND3D10DDI_CREATEPIXELSHADER)AuroraUmdTrapVoid;
     pFuncs->pfnCalcPrivateGeometryShaderWithStreamOutput = (PFND3D11DDI_CALCPRIVATEGEOMETRYSHADERWITHSTREAMOUTPUT)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateGeometryShaderWithStreamOutput      = (PFND3D11DDI_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyShader                             = (PFND3D10DDI_DESTROYSHADER)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyShader                             = (PFND3D10DDI_DESTROYSHADER)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateSamplerSize                    = (PFND3D10DDI_CALCPRIVATESAMPLERSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateSampler                             = (PFND3D10DDI_CREATESAMPLER)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroySampler                            = (PFND3D10DDI_DESTROYSAMPLER)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroySampler                            = (PFND3D10DDI_DESTROYSAMPLER)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateQuerySize                      = (PFND3D10DDI_CALCPRIVATEQUERYSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateQuery                               = (PFND3D10DDI_CREATEQUERY)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyQuery                              = (PFND3D10DDI_DESTROYQUERY)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyQuery                              = (PFND3D10DDI_DESTROYQUERY)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCheckFormatSupport                        = (PFND3D10DDI_CHECKFORMATSUPPORT)AuroraUmdTrapVoid;
     pFuncs->pfnCheckMultisampleQualityLevels             = (PFND3D10DDI_CHECKMULTISAMPLEQUALITYLEVELS)AuroraUmdTrapVoid;
     pFuncs->pfnCheckCounterInfo                          = (PFND3D10DDI_CHECKCOUNTERINFO)AuroraUmdTrapVoid;
     pFuncs->pfnCheckCounter                              = (PFND3D10DDI_CHECKCOUNTER)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyDevice                             = (PFND3D10DDI_DESTROYDEVICE)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyDevice                             = (PFND3D10DDI_DESTROYDEVICE)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnSetTextFilterSize                         = (PFND3D10DDI_SETTEXTFILTERSIZE)AuroraUmdTrapVoid;
     pFuncs->pfnResourceConvert                           = (PFND3D10DDI_RESOURCECOPY)AuroraUmdTrapVoid;
     pFuncs->pfnResourceConvertRegion                     = (PFND3D10DDI_RESOURCECOPYREGION)AuroraUmdTrapVoid;
@@ -265,7 +321,7 @@ AuroraUmdFillDeviceFuncTraps11(D3D11DDI_DEVICEFUNCS *pFuncs)
     pFuncs->pfnAbandonCommandList                        = (PFND3D11DDI_ABANDONCOMMANDLIST)AuroraUmdTrapVoid;
     pFuncs->pfnCalcPrivateCommandListSize                = (PFND3D11DDI_CALCPRIVATECOMMANDLISTSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateCommandList                         = (PFND3D11DDI_CREATECOMMANDLIST)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyCommandList                        = (PFND3D11DDI_DESTROYCOMMANDLIST)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyCommandList                        = (PFND3D11DDI_DESTROYCOMMANDLIST)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnCalcPrivateTessellationShaderSize         = (PFND3D11DDI_CALCPRIVATETESSELLATIONSHADERSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnPsSetShaderWithIfaces                     = (PFND3D11DDI_SETSHADER_WITH_IFACES)AuroraUmdTrapVoid;
     pFuncs->pfnVsSetShaderWithIfaces                     = (PFND3D11DDI_SETSHADER_WITH_IFACES)AuroraUmdTrapVoid;
@@ -280,7 +336,7 @@ AuroraUmdFillDeviceFuncTraps11(D3D11DDI_DEVICEFUNCS *pFuncs)
     pFuncs->pfnCsSetConstantBuffers                      = (PFND3D10DDI_SETCONSTANTBUFFERS)AuroraUmdTrapVoid;
     pFuncs->pfnCalcPrivateUnorderedAccessViewSize        = (PFND3D11DDI_CALCPRIVATEUNORDEREDACCESSVIEWSIZE)AuroraUmdTrapSizeT;
     pFuncs->pfnCreateUnorderedAccessView                 = (PFND3D11DDI_CREATEUNORDEREDACCESSVIEW)AuroraUmdTrapVoid;
-    pFuncs->pfnDestroyUnorderedAccessView                = (PFND3D11DDI_DESTROYUNORDEREDACCESSVIEW)AuroraUmdTrapVoid;
+    pFuncs->pfnDestroyUnorderedAccessView                = (PFND3D11DDI_DESTROYUNORDEREDACCESSVIEW)AuroraUmdTrapDestroyVoid;
     pFuncs->pfnClearUnorderedAccessViewUint              = (PFND3D11DDI_CLEARUNORDEREDACCESSVIEWUINT)AuroraUmdTrapVoid;
     pFuncs->pfnClearUnorderedAccessViewFloat             = (PFND3D11DDI_CLEARUNORDEREDACCESSVIEWFLOAT)AuroraUmdTrapVoid;
     pFuncs->pfnCsSetUnorderedAccessViews                 = (PFND3D11DDI_SETUNORDEREDACCESSVIEWS)AuroraUmdTrapVoid;
@@ -292,6 +348,70 @@ AuroraUmdFillDeviceFuncTraps11(D3D11DDI_DEVICEFUNCS *pFuncs)
     pFuncs->pfnRecycleCreateCommandList                  = (PFND3D11DDI_RECYCLECREATECOMMANDLIST)AuroraUmdTrapHresult;
     pFuncs->pfnRecycleCreateDeferredContext              = (PFND3D11DDI_RECYCLECREATEDEFERREDCONTEXT)AuroraUmdTrapHresult;
     pFuncs->pfnRecycleDestroyCommandList                 = (PFND3D11DDI_DESTROYCOMMANDLIST)AuroraUmdTrapVoid;
+}
+
+/* Pairs derived from D3D11DDI_DEVICEFUNCS: 12 create/destroy pairs.  Entries
+ * with no exact partner are excluded deliberately:
+ *   pfnDestroyShader   -- serves several pfnCreate*Shader
+ *                         entries, so the rule needs the
+ *                         shader path's own bookkeeping;
+ *   pfnDestroyDevice   -- its constructor is on the ADAPTER
+ *                         table, not this one. */
+static bool
+AuroraUmdCheckDestroyPairing11(const D3D11DDI_DEVICEFUNCS *pFuncs)
+{
+    bool ok = true;
+
+    if ((const void *)pFuncs->pfnCreateBlendState != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateBlendState != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyBlendState == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateBlendState implemented, pfnDestroyBlendState still a stub */
+    if ((const void *)pFuncs->pfnCreateCommandList != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateCommandList != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyCommandList == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateCommandList implemented, pfnDestroyCommandList still a stub */
+    if ((const void *)pFuncs->pfnCreateDepthStencilState != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateDepthStencilState != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyDepthStencilState == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateDepthStencilState implemented, pfnDestroyDepthStencilState still a stub */
+    if ((const void *)pFuncs->pfnCreateDepthStencilView != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateDepthStencilView != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyDepthStencilView == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateDepthStencilView implemented, pfnDestroyDepthStencilView still a stub */
+    if ((const void *)pFuncs->pfnCreateElementLayout != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateElementLayout != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyElementLayout == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateElementLayout implemented, pfnDestroyElementLayout still a stub */
+    if ((const void *)pFuncs->pfnCreateQuery != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateQuery != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyQuery == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateQuery implemented, pfnDestroyQuery still a stub */
+    if ((const void *)pFuncs->pfnCreateRasterizerState != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateRasterizerState != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyRasterizerState == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateRasterizerState implemented, pfnDestroyRasterizerState still a stub */
+    if ((const void *)pFuncs->pfnCreateRenderTargetView != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateRenderTargetView != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyRenderTargetView == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateRenderTargetView implemented, pfnDestroyRenderTargetView still a stub */
+    if ((const void *)pFuncs->pfnCreateResource != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateResource != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyResource == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateResource implemented, pfnDestroyResource still a stub */
+    if ((const void *)pFuncs->pfnCreateSampler != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateSampler != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroySampler == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateSampler implemented, pfnDestroySampler still a stub */
+    if ((const void *)pFuncs->pfnCreateShaderResourceView != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateShaderResourceView != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyShaderResourceView == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateShaderResourceView implemented, pfnDestroyShaderResourceView still a stub */
+    if ((const void *)pFuncs->pfnCreateUnorderedAccessView != (const void *)AuroraUmdTrapVoid &&
+        (const void *)pFuncs->pfnCreateUnorderedAccessView != (const void *)AuroraUmdTrapHresult &&
+        (const void *)pFuncs->pfnDestroyUnorderedAccessView == (const void *)AuroraUmdTrapDestroyVoid)
+        ok = false; /* pfnCreateUnorderedAccessView implemented, pfnDestroyUnorderedAccessView still a stub */
+
+    return ok;
 }
 
 #if defined(__clang__)

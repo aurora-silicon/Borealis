@@ -78,12 +78,33 @@ BACKENDS = {
         "strings": ["dxvk"],
         "label": "DXVK (D3D11 API over Vulkan)",
     },
+    # The vendored Triton DDI->API bridge (umd/vendor/triton/).  Listed as a
+    # backend because "which UMD implementation is in this binary" is exactly
+    # as claim-worthy as "which rasteriser", and a package that says Triton
+    # while containing only the Aurora skeleton would mislead the same way.
+    "triton": {
+        "symbols": [r"^triton[A-Z]", r"^TRITON_"],
+        "strings": ["triton"],
+        "label": "Triton DDI bridge (vendored, MIT) over DXVK",
+    },
 }
+
+# Backends that must not appear together in one artifact.  Triton and the
+# Aurora skeleton both define the DDI surface, so a binary containing both has
+# two implementations of the same entry points and only the linker knows which
+# one the runtime will reach.
+CONFLICTS = [("triton", "aurora-skeleton")]
 
 # Backends that are software rasterisers.  Called out separately because
 # mistaking one of these for the GPU is the specific failure that motivated
 # this tool, and it deserves a louder manifest line than a bare name.
 SOFTWARE_BACKENDS = {"softpipe", "llvmpipe"}
+
+# Backends that supply a *rendering* implementation.  A UMD claiming one of
+# these is claiming it can actually draw; claiming `triton` alone is claiming a
+# DDI bridge with nothing under it, which is a real and useful state to be able
+# to describe honestly during bring-up.
+RENDER_BACKENDS = {"softpipe", "llvmpipe", "asahi", "dxvk"}
 
 
 def coff_symbols(path: Path, nm: str) -> list[str] | None:

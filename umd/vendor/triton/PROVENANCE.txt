@@ -1,0 +1,35 @@
+Vendored source provenance
+==========================
+
+Upstream : osy/virtio-win-mesa, branch neptune
+           https://github.com/osy/virtio-win-mesa
+Commit   : 7432d34c2bc10c602d72b1ad4058cde98549f98c
+Path     : src/virtio/neptune/triton/
+Licence  : MIT, Copyright 2026 Turing Software LLC
+           (per-file SPDX headers are preserved verbatim; do not strip them)
+
+These files are taken UNMODIFIED.  Aurora's substitutions for the
+transport seam live in umd/compat/ and are separate files, so a
+re-vendor is a straight copy and this manifest re-verifies it.
+
+Deliberately NOT vendored -- see umd/README.md SS10.2.  These encode a
+virtio-gpu memory model (VM-global res_id, virtgpu blob_id, dmabuf
+export/import, virgl formats) rather than a wire format, and are
+reimplemented against OPAQUE_WIN32_KMT:
+    tritonResource.c (sharing half)   tritonSharedBridge.[ch]
+    tritonPresent.[ch]                tritonDxgi.c (allocation backing)
+
+file                           lines  sha256
+----------------------------------------------------------------------------------------------------
+triton.h                         381  82ab2753b7b32ac77acde2555d46ed6032345685c30542c9d9d09ac35b9cdc76
+tritonBlitShaders.h              370  f8e16221bfc842fd866c459b6c3c16ba229956c90391d56b5d38cdc25c7f92e9
+tritonDDI.c                     1035  68454572c27b3d10ad8b15fec53162b5d80295506fa2483ef719c9791768df79
+tritonDxbc.c                    1585  91b3e9ca2e997d72e8d9e2ad4ad94146cb5083af9914e7bd4b86c4c0ccc1041d
+tritonDxgi.h                      32  e1e4e481b168939355cd3ada2fa25225fa9a8fcf9b3a4dc113dd68135b1d0a19
+tritonQuery.c                    715  bf901472b8115ec8ee856525eb1e70d838d5c6d507f3d8ec28ee456b70dbd3b4
+tritonShader.c                   818  d3b15ffb0998f262e8bbdddf2dca9536f194ac522d2cf6b2fcb4231388dda7ae
+tritonState.c                    742  1bc6a812bcdb471113aaa77fcb4fe4810f9c9335817f78de6082fd7643fd4a07
+tritonView.c                    1031  dabcce0abb61dfa422e259675d2b9efe5b14d956e29d6554eb622bddca8820a4
+triton_log.h                      43  f188c5bc4aae53087c9ba2d54054d22c4d0a32df203f1248efeca77271487e9c
+----------------------------------------------------------------------------------------------------
+TOTAL                           6752

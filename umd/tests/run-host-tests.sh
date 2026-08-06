@@ -123,4 +123,13 @@ if [ -f "$miniport_inf" ]; then
     fi
 fi
 
+# The vendored Triton units must keep compiling against Aurora's seam.  Needs
+# the staged WDK headers, so it is skipped when build-macos.sh has not run.
+if [ -d "$umd/../build/aurora-umd/winddk" ]; then
+    sh "$umd/tools/build-vendor-check.sh" >/dev/null
+    echo "aurora-umd-vendored-triton: OK"
+else
+    echo "aurora-umd-vendored-triton: SKIP (run umd/build-macos.sh first)"
+fi
+
 echo "aurora-umd host tests: OK"

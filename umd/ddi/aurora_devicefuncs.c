@@ -40,6 +40,18 @@ C_ASSERT((UINT)AURORA_FMTCAP_MULTISAMPLE_LOAD == (UINT)D3D10_DDI_FORMAT_SUPPORT_
 
 VOID APIENTRY AuroraUmdDestroyDevice(D3D10DDI_HDEVICE hDevice);
 
+/* Rebuild the runtime handle from our own device pointer, for the few places
+ * that need to report through a callback taking the handle rather than the
+ * struct. */
+static __inline D3D10DDI_HDEVICE
+AuroraDeviceHandle(AuroraDevice *pDevice)
+{
+    D3D10DDI_HDEVICE h;
+
+    h.pDrvPrivate = pDevice;
+    return h;
+}
+
 #include "aurora_devicefuncs_gen.inc"
 
 /* Each generated table must be exactly as wide as the header's struct.  If a
@@ -209,6 +221,11 @@ AuroraUmdFillDeviceFuncs10(AuroraDevice *pDevice, D3D10DDI_DEVICEFUNCS *pFuncs)
 
     AURORA_UMD_FILL_BACKEND_FREE_ENTRIES(pFuncs);
     pFuncs->pfnRelocateDeviceFuncs = AuroraRelocateDeviceFuncs10;
+
+    /* Checked here, not trusted to review: a silent destructor is correct only
+     * while its constructor is also a stub.  See AuroraUmdTrapDestroyVoid. */
+    if (!AuroraUmdCheckDestroyPairing10(pFuncs))
+        AuroraUmdReportError(AuroraDeviceHandle(pDevice), E_UNEXPECTED);
 }
 
 VOID
@@ -221,4 +238,7 @@ AuroraUmdFillDeviceFuncs11(AuroraDevice *pDevice, D3D11DDI_DEVICEFUNCS *pFuncs)
 
     AURORA_UMD_FILL_BACKEND_FREE_ENTRIES(pFuncs);
     pFuncs->pfnRelocateDeviceFuncs = AuroraRelocateDeviceFuncs11;
+
+    if (!AuroraUmdCheckDestroyPairing11(pFuncs))
+        AuroraUmdReportError(AuroraDeviceHandle(pDevice), E_UNEXPECTED);
 }
