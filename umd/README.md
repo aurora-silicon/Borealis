@@ -151,29 +151,171 @@ kept.
 
 Stated as falsifiable claims, strongest first:
 
-- **If Milestone 0 shows dxgkrnl on 26200 ARM64 refuses to bind a UMD that
-  does not fill `D3D11DDI_DEVICEFUNCS`**, the incremental feature-level plan
-  collapses: we would be writing all 150 entries on day one either way, and
-  `d3d10umd`'s D3D10-only frontend would stop being a head start. DXVK's
-  backend becomes relatively more attractive at that point.
-- **If the memory-allocator problem in §1.1(c) turns out to be avoidable** —
-  e.g. if the miniport can expose AGXKMD allocations to dxgkrnl cheaply enough
-  that Honeykrisp needs no change — then a Vulkan-backed UMD regains most of
-  its appeal, and the choice becomes close.
+- **If Milestone 0 shows the D3D11 runtime will not negotiate down to the D3D10
+  DDI on Windows 11 ARM64**, the D3D10-first plan loses almost all of its
+  value — see §1.6, which is now the gating question for the whole programme.
+- **If the memory-allocator problem in §1.1(c) turns out to be avoidable**, a
+  Vulkan-backed UMD regains most of its appeal. *(Being actively addressed:
+  a sibling effort is porting the Honeykrisp winsys onto D3DKMT, which is the
+  structural fix rather than a workaround.)*
 - **If the `asahi` Gallium driver proves materially less complete than
-  Honeykrisp on G14X**, the Gallium backend loses its advantage. Both share
-  `src/asahi/lib` and the compiler, so this is a question about `agx_state.c`
-  coverage specifically.
+  Honeykrisp on G14X.** Both share `src/asahi/lib` and the compiler, so this is
+  a question about `agx_state.c` coverage specifically.
 - **If the concurrent DXVK bring-up reports that DXVK-as-a-runtime already
   works well on this guest**, that does *not* change this decision — it changes
   the priority. DXVK-as-runtime is a different and much cheaper product than a
   UMD, and shipping it is the right way to make DX11 applications run while the
-  UMD is built. It is not a substitute for a UMD (no DWM acceleration, no
-  system-wide D3D11, no D3D9/D3D12-on-the-same-adapter).
+  UMD is built. It is not a substitute (no DWM acceleration, no system-wide
+  D3D11, no D3D9/D3D12 on the same adapter).
+  *(Now measured by that effort: DXVK 3.0.2 cross-builds for aarch64-windows
+  with zero patches, 254/254 targets; its DXGI never consults dxgkrnl to
+  enumerate, returning Vulkan physical devices directly, which is exactly why
+  app-local DXVK works today and exactly why it can never be a system driver.)*
 
 ---
 
+## 1.6 The gating question: will d3d11.dll talk D3D10 DDI on ARM64?
+
+The endorsed roadmap is **D3D10 first, then D3D11, then D3D12**. That is a good
+plan *if and only if* the system D3D11 runtime will negotiate down to a UMD
+that advertises only the D3D10 DDI. If it will not, a D3D10-only driver is
+reachable solely through `d3d10.dll`, which essentially nothing uses in 2026 —
+and the programme would have to start at D3D11 instead. So this is not one risk
+among several; it decides the shape of everything after it.
+
+### 1.6.1 How a UMD is actually selected — MEASURED from the headers
+
+The mechanism is **two separate steps**, and conflating them is what makes this
+question look scarier than it is.
+
+**Step 1 — file selection, by *runtime* version.** MEASURED, SDK 26100.6584
+`shared/d3dkmthk.h`:
+
+```
+:1830-1839  typedef enum _KMTUMDVERSION {
+                KMTUMDVERSION_DX9 = 0, KMTUMDVERSION_DX10,
+                KMTUMDVERSION_DX11,    KMTUMDVERSION_DX12,
+                KMTUMDVERSION_DX12_WSA32, KMTUMDVERSION_DX12_WSA64,
+                NUM_KMTUMDVERSIONS } KMTUMDVERSION;
+:1841-1845  typedef struct _D3DKMT_UMDFILENAMEINFO {
+                KMTUMDVERSION Version;               // In:  UMD version
+                WCHAR         UmdFileName[MAX_PATH]; // Out: UMD file name
+            } D3DKMT_UMDFILENAMEINFO;
+:2364       KMTQAITYPE_UMDRIVERNAME = 1
+```
+
+So the runtime asks dxgkrnl, through `D3DKMTQueryAdapterInfo`, *"what file is
+the UMD for DX11?"* — an index into the adapter's registration, **not** a
+question about DDI capability.
+
+**Step 2 — DDI selection, in user mode, after the DLL is loaded.** The runtime
+calls `OpenAdapter10_2`, then `pfnGetSupportedVersions`, and picks from the
+list the driver returns. Only here does the D3D10-vs-D3D11 DDI question arise.
+
+The consequence is the useful part: **registering one DLL at both the DX10 and
+DX11 indices is a registry question, not a capability question.** Nothing in
+the file-selection step can reject a D3D10-only driver, because that step does
+not know what DDI the file implements.
+
+> `UserModeDriverName` / `UserModeDriverNameWow` appear **nowhere** in the
+> pinned WDK or SDK headers (grep: zero hits across both `Include` trees). They
+> are an INF/registry convention consumed by dxgkrnl and documented in the DDI
+> reference rather than declared in a header. *(Reasoning from the driver
+> model — flagged because it is the one link in this chain not header-cited.)*
+> A sibling measurement is worth recording: on the J414s guest,
+> `reg query ... /f UserModeDriverName` returns **0 matches**, so the slot this
+> driver would fill is genuinely empty today.
+
+### 1.6.2 What the headers say about the D3D10 DDI's status
+
+- **Per-version table widths are explicit.** `d3d10umddi.h:7123-7152`:
+  `D3D10DDIARG_CREATEDEVICE`'s function-table member is a union whose arms are
+  each annotated *"(Use when Interface == X_DDI_INTERFACE_VERSION)"*. The
+  D3D10.0 arm `pDeviceFuncs` is the union's **unconditional base case** — every
+  other arm sits behind a `#if D3D1xDDI_MINOR_HEADER_VERSION >= N`.
+- **Nothing is deprecated or architecture-gated.** `D3D10_0_DDI_*` at
+  `:7685-7690` carries no arch guard, and `D3D10DDI_DEVICEFUNCS` is still a
+  live 101-slot struct in the 26100 WDK.
+
+That is real but weak evidence: headers describe the contract, not which code
+paths Microsoft compiled into the ARM64 `d3d11.dll`.
+
+### 1.6.3 The strongest existing evidence
+
+**Upstream Mesa tests exactly this configuration, as a maintained test.**
+`src/gallium/targets/d3d10umd/tests/tri.cpp:99` loads the D3D10.0-DDI-only UMD
+(`SUPPORT_D3D10_1 0`, `SUPPORT_D3D11 0`) and `:120-131` calls
+
+```c
+D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_SOFTWARE, hSoftware,
+                              Flags, FeatureLevels /* = {10_0}, :95-97 */, ...)
+```
+
+wired in as a meson `test()` (`targets/d3d10umd/meson.build:29-39`). So the
+D3D11 runtime creating a device on a D3D10.0-DDI-only UMD is a *tested,
+maintained* configuration — **on x86 Windows**.
+
+### 1.6.4 What is still genuinely open
+
+1. **Does ARM64 `d3d11.dll` retain the D3D10 negotiation path?** Windows-on-ARM
+   only ever shipped with D3D11/12-DDI drivers, so the legacy path could have
+   been compiled out. The headers are arch-neutral and say nothing here.
+2. **Does the registry/dxgkrnl path behave like the SOFTWARE path?** Mesa's
+   evidence comes through `D3D_DRIVER_TYPE_SOFTWARE`, which bypasses dxgkrnl
+   entirely — that is precisely why Mesa's target ships its own `D3DKMT*`
+   implementations. The hardware path adds the `KMTQAITYPE_UMDRIVERNAME` lookup
+   and the question of whether d3d11.dll, having resolved a driver through the
+   **DX11** index, will accept a `GetSupportedVersions` list containing no
+   `11.*` entry.
+
+(2) is the sharper risk. *(Reasoning, not header-cited:)* historically the
+runtime fell back — that is the entire reason `GetSupportedVersions` returns a
+*list* — but that fallback was exercised by drivers registered in the DX10 slot.
+
+**Structural mitigation, and it is free:** register the UMD at **both** the DX10
+and DX11 indices. `D3D10CreateDevice` then reaches it through the
+well-trodden DX10 path, and `D3D11CreateDevice` through DX11 where it may
+negotiate down. One registry value converts a single point of failure into two
+independent chances.
+
+### 1.6.5 Evidence ladder — what settles it, and what is obtainable offline
+
+| | Check | Settles | Offline? |
+| --- | --- | --- | --- |
+| **E1** | Static scan of Microsoft's **ARM64 `d3d11.dll`** for the D3D10 `_SUPPORTED` tokens in its version-acceptance table, and for the `GetProcAddress` name strings `OpenAdapter10` / `OpenAdapter10_2` / `OpenAdapter_D3D11On12` | open question (1) | **Yes — but blocked on one artifact we do not have** |
+| **E2a** | `aurora-ddiprobe.exe` **Stage A** — drives our UMD's DDI by hand, no D3D runtime involved | that our side of the contract is correct | **Yes, runnable today** |
+| **E2b** | `aurora-ddiprobe.exe` **Stage B** — `D3D11CreateDevice(SOFTWARE)` at FL10_0 | open question (1), most of (2) | **Yes, once an image with `d3d11.dll` exists** |
+| **E3** | Adapter binding through `UserModeDriverName` on a **throwaway** machine | the remainder of (2) | No |
+
+The D3D10.0 acceptance token to search for in E1 is
+`D3D10_0_DDI_SUPPORTED` = `0x000A000100040000`, i.e. the little-endian byte
+sequence `00 00 04 00 01 00 0A 00`.
+
+**MEASURED blocker, 2026-08-05:** there is **no Microsoft D3D user-mode runtime
+anywhere on this host**. The only Windows image present is
+`build/deps/windows-iso/sources/boot.wim` (WinPE ARM64, build 26100), and both
+of its images contain `dxgkrnl.sys` but **no** `d3d11.dll`, `dxgi.dll`,
+`d3d10*.dll`, `d3d12*.dll` or `dxcore.dll`. Every local `d3d11.dll` is DXVK's
+own build, not Microsoft's.
+
+So the shortest path to E1 **and** E2b is the same single artifact: an
+`install.wim` / `install.esd` for **26100 ARM64**. `wimlib-imagex` is already
+installed on this host, so extraction and — for E2b — augmenting the WinPE
+image with `d3d11.dll` + `dxgi.dll` via `wimlib-imagex update` are both
+straightforward offline operations. **This is the one thing that unblocks the
+gate, and it needs no guest access.**
+
+Until then, **E2a is runnable now**: `aurora-ddiprobe.exe` Stage A imports only
+`kernel32` and the UCRT (audited by `build-macos.sh`), so it runs in the WinPE
+ARM64 QEMU VM this project already boots for signing.
+
 ## 2. The KMD dependency, scoped
+
+> **Ownership note.** The miniport is now being built as a separate effort in
+> `drivers/AppleAgxWddm/`, and a sibling effort is porting the Honeykrisp
+> winsys onto D3DKMT — which is the structural fix for the two-allocator
+> problem in §1.1(c). This section is retained because it is the analysis that
+> motivated both; §2.6 states what this tree needs from that contract.
 
 **A UMD is inert without a WDDM render miniport.** `pfnAllocateCb`,
 `pfnDeallocateCb`, `pfnRenderCb`, `pfnPresentCb` and every `D3DKMT*` call the
@@ -311,75 +453,147 @@ concerned. What it *does* additionally require, at install time on the target
 There is no HAL-extension-style special policy here — that applies to
 `drivers/AicHal`, not to display drivers.
 
+### 2.6 What this tree needs from the miniport contract
+
+Listed in the order the UMD hits them, with why each matters *here* rather than
+in the abstract:
+
+1. **Per-allocation private-data size and layout.** `pfnCalcPrivateResourceSize`
+   must return a byte count before the resource exists, and the runtime does not
+   re-check it (see `umd/core/aurora_umd_objsize.h` for why that is a memory-
+   safety property, not a nicety). We need the miniport's private blob size to
+   be either fixed or a documented function of the resource descriptor.
+2. **When a GPU virtual address becomes valid** — at `DxgkDdiCreateAllocation`
+   or at `DxgkDdiBuildPagingBuffer`/map time. This decides whether the UMD can
+   bake addresses into command buffers at record time or must defer to patch
+   time, which is a different command-buffer design, not a flag.
+3. **`DXGK_QUERYSEGMENTOUT` shape** — how many segments, aperture vs memory,
+   and specifically **whether any segment is CPU-visible**. That single bit
+   decides whether `pfnResourceMap` can hand back a direct pointer or has to
+   stage through a copy, which is most of the resource layer's design.
+4. **The escape ABI** (`D3DKMTEscape` / `DxgkDdiEscape`), including its
+   versioning discipline. This is the pressure valve for everything WDDM does
+   not model, and the UMD will need it early for AGX identity and `GET_PARAMS`
+   before proper caps plumbing exists. Getting a versioned envelope agreed at
+   the start is much cheaper than retrofitting one.
+5. **Context/engine model** — node and engine counts, and whether the UMD
+   builds hardware commands directly or hands `DxgkDdiRender` an intermediate
+   buffer to translate.
+6. **Fence semantics** — monitored fence versus legacy sync object, and whether
+   a CPU-side wait costs a kernel round trip. This determines the shape of
+   `pfnFlush` and of query readback.
+7. **Whether the miniport calls AGXKMD through an internal kernel entry point
+   or duplicates it.** This matters beyond the miniport: if the D3DKMT winsys
+   effort and the miniport end up on *different* allocators, §1.1(c) reappears
+   one layer down. They should bottom out in the same allocator.
+
+One request that cuts across both sibling efforts: whatever `agx_device`
+becomes on D3DKMT should not be Honeykrisp-specific. The `asahi` Gallium driver
+this roadmap depends on shares `src/asahi/lib` with Honeykrisp, so a winsys
+interface shaped only around Vulkan's needs would have to be reworked at
+Milestone 3.
+
 ---
 
-## 3. Staged plan
+## 3. Staged plan — D3D10 first, then D3D11, then D3D12
 
-Each milestone is independently verifiable, and the verification is named.
+Sequenced to the endorsed roadmap. Each milestone names its own verification.
 
-### Milestone 0 — *Does the runtime bind us at all?* **(first observable value)**
+### Milestone 0 — the gate: will d3d11.dll negotiate down? **(do this first)**
 
-Register a **display-only stub adapter** that carries a `UserModeDriverName`
-pointing at this DLL, on a **throwaway installation** — never on J414s — and
-observe whether `d3d11.dll` calls `OpenAdapter10_2` and
-`pfnGetSupportedVersions`.
+Everything after this is shaped by the answer (§1.6). Three sub-steps, ordered
+by what is obtainable today:
 
-- **Verifiable by:** the DLL's own logging plus `d3d11.dll`'s behaviour.
-  Success is `OpenAdapter10_2` being entered; the interesting result is which
-  interface versions the runtime then offers `CreateDevice`.
-- **Why first:** it answers §1.5's decisive question — whether a D3D10-DDI-only
-  UMD can bind at all on 26200 ARM64 — for a few days of work, before any large
-  commitment. It is the cheapest possible test of the whole architecture.
-- **It produces something visible on day one**: a real answer about the
-  runtime's contract that is currently guesswork.
+| | Step | Status |
+| --- | --- | --- |
+| **0a** | Run `aurora-ddiprobe.exe` Stage A in the WinPE ARM64 QEMU VM. Proves the driver's own DDI contract: `OpenAdapter10_2` → `GetSupportedVersions` → `CalcPrivateDeviceSize` → `CreateDevice`, every table slot written, traps reporting `E_NOTIMPL` through `pfnSetErrorCb`. | **Built and audited; not yet run.** Needs no new artifact. |
+| **0b** | Obtain an `install.wim`/`install.esd` for 26100 ARM64; extract Microsoft's `d3d11.dll`; scan for the D3D10 `_SUPPORTED` tokens and the `OpenAdapter10*` name strings (E1). | Blocked on that one file. Offline once it exists. |
+| **0c** | Add `d3d11.dll` + `dxgi.dll` to the WinPE image with `wimlib-imagex update`, then run Stage B — `D3D11CreateDevice(SOFTWARE)` at FL10_0 (E2b). | Same file unblocks it. |
 
-### Milestone 1 — Software-backed device, no KMD
+**Observable value:** 0a is a genuine pass/fail on our own driver today; 0b/0c
+answer the programme's gating question without ever touching the target.
 
-Compose this DDI layer with Mesa `d3d10umd` + `llvmpipe` and the target's
-software `D3DKMT` shim. A D3D11 device is created and clears a render target,
-entirely in software.
+**If 0b/0c say no**, the plan changes shape immediately: skip D3D10 as a
+shipping target, keep it only as an internal bring-up path, and make the D3D11
+DDI (Milestone 4 below) the first shipping rung.
 
-- **Verifiable by:** Mesa's own `src/gallium/targets/d3d10umd/tests/tri.cpp`,
-  plus `gpu/dxvk-port/samples/d3d11-triangle.cpp`.
-- **Value:** proves the DDI plumbing end-to-end with zero hardware risk, and
-  establishes the seam that the KMD later replaces.
+### Milestone 1 — software D3D10 device, no KMD
 
-### Milestone 2 — Render miniport, shim over AGXKMD
+Compose Mesa's `d3d10umd` + `llvmpipe` with this tree's ARM64 build recipe and
+the target's own software `D3DKMT` shim. A D3D10 device that clears and draws,
+entirely in software, on Windows ARM64.
 
-The thin miniport of §2.4. `D3DKMTCreateDevice`/`CreateAllocation`/
-`SubmitCommand` reach real AGX memory.
+- **Verified by:** Mesa's `targets/d3d10umd/tests/tri.cpp`; then
+  `gpu/dxvk-port/samples/d3d11-triangle.cpp` for the D3D11-runtime path.
+- **Value:** proves the whole DDI plumbing with zero hardware risk, and
+  establishes the seam the KMD later replaces. Note `llvmpipe` needs an AArch64
+  LLVM cross-build — nobody upstream has built this target for aarch64.
 
-- **Verifiable by:** a D3DKMT-only probe (no D3D11) that allocates, maps,
-  submits an empty command buffer and waits a fence — the direct analogue of
-  the existing `drivers/AppleAgxGpu/tools/agx-hardware-probe.c`, one layer up.
-- **Blocked on:** `AppleAgxGpu` proving `GET_PARAMS` and firmware boot on real
-  hardware, which is itself still pending (`drivers/AppleAgxGpu/README.md:210-212`).
+### Milestone 2 — WDDM render miniport (shim over AGXKMD)
 
-### Milestone 3 — Feature level 10_0 on hardware
+*Owned by the sibling miniport effort; this tree consumes its contract.*
+`D3DKMTCreateDevice` / `CreateAllocation` / `SubmitCommand` reach real AGX
+memory.
 
-Swap `llvmpipe` for the `asahi` Gallium driver. DXBC → TGSI → `tgsi_to_nir` →
-AGX. First triangle from the real GPU.
+- **Verified by:** a D3DKMT-only probe — allocate, map, submit an empty command
+  buffer, wait a fence — the direct analogue of
+  `drivers/AppleAgxGpu/tools/agx-hardware-probe.c` one layer up.
+- **Also gated on** `AppleAgxGpu` proving `GET_PARAMS` and firmware boot on real
+  hardware (`drivers/AppleAgxGpu/README.md:210-212`).
 
-- **Verifiable by:** the same triangle sample, plus a golden-image comparison
-  in the style of `gpu/dxil-corpus/golden/`.
+### Milestone 3 — FL10_0 on hardware **(the D3D10 deliverable)**
 
-### Milestone 4 — Feature level 10_1, then the D3D11 DDI
+Swap `llvmpipe` for the `asahi` Gallium driver; swap the software `D3DKMT` for
+the real one. DXBC → TGSI → `tgsi_to_nir` → AGX. First triangle from the GPU.
 
-Enable `SUPPORT_D3D10_1`; then write `D3D11DDI_DEVICEFUNCS` for real, on the
-skeleton in this directory. Compute, UAVs, tessellation.
+- **Verified by:** the triangle sample plus golden-image comparison in the style
+  of `gpu/dxil-corpus/golden/`.
+- **What FL10_0 actually buys** — and this is entirely contingent on Milestone
+  0: D3D10-era titles natively; D3D11 applications that accept a 10_0 device
+  *if* the runtime negotiates down; and, most importantly, a plausible route to
+  getting DWM off WARP, since DWM composes through the D3D11 runtime. If
+  Milestone 0 said no, FL10_0 buys only `d3d10.dll` clients — close to nothing.
 
-- **Verifiable by:** the signed DXIL/DXBC corpus this project already pins
-  (`gpu/dxil-corpus/`) and its exact-value oracles.
+### Milestone 4 — the D3D11 DDI
+
+Two independent bodies of work, and they can proceed in parallel:
+
+1. **The 150-entry `D3D11DDI_DEVICEFUNCS` table.** *Skeleton already written in
+   this directory* — generated from the pinned WDK header, every slot filled,
+   traps in place, compiled and size-asserted. What remains is replacing traps
+   with implementations. This work had to happen under either candidate base
+   (§1.2), which is why it was done first rather than last.
+2. **A D3D11-capable Gallium frontend.** Mesa's `d3d10umd` stops at D3D10.0;
+   compute, UAVs, tessellation and deferred contexts have no counterpart there.
+   Enabling `SUPPORT_D3D10_1` first is the cheap half-step.
+
+- **Verified by:** the signed DXIL/DXBC corpus already pinned in
+  `gpu/dxil-corpus/` and its exact-value oracles.
 
 ### Milestone 5 — SM5 shaders via `dxbc-spirv`
 
-DXBC → SPIR-V → `spirv_to_nir`. Feature level 11_0.
+`DXBC → dxbc-spirv → SPIR-V → spirv_to_nir → NIR → asahi`. Reaches compute and
+tessellation without writing a DXBC decoder, and sidesteps TGSI's inability to
+express compute on `asahi` (`agx_state.c:1980`). Feature level 11_0.
 
 ### Milestone 6 — DWM off WARP
 
-Present path, cross-adapter resources with AppleDisplay, real paging.
+Present path, cross-adapter resources with `AppleDisplay`, real paging.
 
----
+### Milestone 7 — D3D12
+
+**A different DDI, not an extension of this one.** MEASURED: `d3d12umddi.h` is
+19,031 lines against `d3d10umddi.h`'s 8,344, with **45** versioned
+`D3D12DDI_DEVICE_FUNCS*` tables and its own `PFND3D12DDI_OPENADAPTER`
+(`:2694`). The runtime contract is explicit — command lists, pipeline state
+objects, descriptor heaps, residency budgets — none of which Gallium models,
+because Gallium is an implicit-state API.
+
+**This is the one rung where the backend choice should be re-opened rather than
+inherited.** vkd3d-proton, already ported in `gpu/vkd3d-port/`, is built around
+exactly D3D12's explicit model; the honest expectation is that D3D12 wants a
+different backend from D3D10/11, and that §1.1(c)'s allocator problem must be
+solved by then anyway.
 
 ## 4. What is in this directory
 
@@ -398,6 +612,7 @@ umd/
 │   ├── aurora_dxgi.c            DXGI DDI base functions
 │   ├── aurora_trap.c            typed traps for unimplemented entries
 │   └── AuroraD3D11.def          exports
+├── probe/aurora_ddiprobe.c      Milestone 0 harness (see §1.6.5)
 ├── tools/gen-devicefuncs.py     table generator (+ --check for staleness)
 ├── tests/run-host-tests.sh
 └── build-macos.sh               llvm-mingw ARM64 cross-build
@@ -448,41 +663,82 @@ use clang-cl/`aarch64-pc-windows-msvc`; a UMD is an ordinary user-mode DLL.
   These are asserted at compile time in `ddi/aurora_adapter.c`, so a WDK bump
   that changes any of them is a build failure rather than a corruption.
 
+- **The DXGI DDI table is version-widened too**, and this caught a real bug in
+  the first draft of this driver:
+
+  | Struct | bytes | pointers |
+  | --- | --- | --- |
+  | `DXGI_DDI_BASE_FUNCTIONS` (DXGI 1.0) | 56 | **7** |
+  | `DXGI1_1_DDI_BASE_FUNCTIONS` | 64 | 8 |
+  | `DXGI1_2_DDI_BASE_FUNCTIONS` | 120 | 15 |
+
+  A D3D10.0 device is handed the **seven**-entry table, so writing
+  `pfnResolveSharedResource` — the eighth — runs one pointer past the runtime's
+  allocation. `ddi/aurora_dxgi.c` now fills seven and extends only when the
+  negotiated version guarantees more. Mesa's `d3d10umd` fills exactly those
+  seven and never touches the eighth, which corroborates the reading.
+
+- **WinPE ARM64 has no D3D user-mode runtime at all.** MEASURED with
+  `wimlib-imagex` against `build/deps/windows-iso/sources/boot.wim` (build
+  26100): both images contain `Windows/System32/drivers/dxgkrnl.sys` but
+  **no** `d3d11.dll`, `dxgi.dll`, `d3d10*.dll`, `d3d12*.dll` or `dxcore.dll`.
+  This is why `aurora-ddiprobe.exe` is split into two stages and why
+  `build-macos.sh` fails the build if Stage A ever acquires a static import of
+  the D3D runtime.
+
 ### 4.3 Build and test
 
 ```console
-umd/build-macos.sh          # -> build/aurora-umd/AuroraD3D11.dll (ARM64)
+umd/build-macos.sh          # -> build/aurora-umd/{AuroraD3D11.dll,aurora-ddiprobe.exe}
 sh umd/tests/run-host-tests.sh
 ```
 
-Current status, both MEASURED on this host:
+Current status, all MEASURED on this host:
 
 - `build-macos.sh` produces `IMAGE_FILE_MACHINE_ARM64` + `IMAGE_FILE_DLL`,
   exporting exactly `OpenAdapter10` and `OpenAdapter10_2`, importing only
   `KERNEL32.dll` and the UCRT `api-ms-win-crt-*` set.
+- It also produces `aurora-ddiprobe.exe` (ARM64), and **fails the build** if
+  that probe ever acquires a static import of `d3d11`/`dxgi`/`d3d10` — Stage A
+  must stay runnable where no D3D runtime exists.
 - `run-host-tests.sh` passes 15 suites, then re-runs all of them under
-  ASan/UBSan, then verifies the generated device-function table is not stale.
+  ASan/UBSan, then verifies the generated device-function tables are not stale.
+
+Neither binary has been executed. `aurora-ddiprobe.exe` is the thing that will
+execute them (§1.6.5, Milestone 0a).
 
 ---
 
 ## 5. What is implemented, and what is a stub
+
+**Advertised DDI: D3D10.0 only**, matching the roadmap and matching what the
+planned Mesa backend can actually serve. `AURORA_UMD_DDI_ADVERTISE_D3D10_1` and
+`…_D3D11` exist and default to off; the host tests assert that default, so
+turning a rung on is deliberate rather than accidental.
 
 **Implemented and real:**
 
 - `OpenAdapter10`, `OpenAdapter10_2`, `pfnGetSupportedVersions`, `pfnGetCaps`,
   `pfnCloseAdapter`.
 - `pfnCalcPrivateDeviceSize`, `pfnCreateDevice`, `pfnDestroyDevice`,
-  `pfnRelocateDeviceFuncs`.
+  `pfnRelocateDeviceFuncs` (one per table width — the D3D10 and D3D11 variants
+  take different pointer types and are not interchangeable).
 - `pfnCheckFormatSupport`, `pfnCheckMultisampleQualityLevels`,
   `pfnCheckCounterInfo`, `pfnCheckCounter`, `pfnSetTextFilterSize`.
-- All eight DXGI DDI base functions — as *honest refusals*, not as no-ops.
+- The DXGI DDI base functions — as *honest refusals*, not as no-ops, and
+  width-correct for the negotiated version.
 
-**Stubbed, and deliberately so:** the other 143 entries of
-`D3D11DDI_DEVICEFUNCS` — every draw, dispatch, resource, view, shader, sampler,
-query and map entry point. Each holds a typed trap that reports `E_NOTIMPL`
-through the runtime's `pfnSetErrorCb`. A driver that returned silently here
-would produce corrupt rendering; a driver with `NULL` entries would fault
-inside the application. Refusing loudly is the only correct third option.
+**Both device tables are generated and compiled in every build** — 101 slots for
+D3D10, 150 for D3D11 — so the D3D11 rung is a switch plus the work behind it,
+not a new body of code.
+
+**Stubbed, and deliberately so:** the remaining 94 D3D10 entries (and 143 D3D11
+entries) — every draw, resource, view, shader, sampler, query and map entry
+point. Each holds a typed trap that reports `E_NOTIMPL` through the runtime's
+`pfnSetErrorCb`. A driver that returned silently would produce corrupt
+rendering; a driver with `NULL` entries would fault inside the application.
+Refusing loudly is the only correct third option, and
+`aurora-ddiprobe.exe` Stage A asserts that it happens.
 
 `CreateDevice` deliberately does **not** open a kernel channel or stand up a
 backend: `pKTCallbacks` route to dxgkrnl, and dxgkrnl has no miniport for the

@@ -83,23 +83,43 @@ test_devicefuncs_kind(void)
     printf("aurora-umd-ddi-devicefuncs-kind: OK\n");
 }
 
-/* Advertisement is what CreateDevice gates on.  This build fills only the
- * D3D11 table, so only D3D11 interfaces may be accepted -- including
- * D3D10 ones, which are recognised but must be refused. */
+/* Advertisement is what CreateDevice gates on, and it tracks the roadmap:
+ * D3D10 first, then D3D11, then D3D12.  Each rung is a separate switch so that
+ * turning one on is deliberate; these assertions pin the *default* posture, so
+ * flipping a rung by accident fails here rather than on a target. */
 static void
 test_advertisement(void)
 {
-    check(aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D11_0),
-          "D3D11_0 is advertised");
-    check(aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D11_0_7),
-          "D3D11_0_7 is advertised");
+    /* Rung 1, shipped: D3D10.0, which is exactly what Mesa's d3d10umd serves. */
+    check(AURORA_UMD_DDI_ADVERTISE_D3D10 != 0,
+          "D3D10.0 is the shipped rung");
+    check(aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D10_0),
+          "D3D10_0 is advertised");
+    check(aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D10_0_X),
+          "D3D10_0_x is advertised");
+    check(aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D10_0_7),
+          "D3D10_0_7 is advertised");
 
-    check(!aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D10_0),
-          "D3D10_0 is refused: this build does not fill the D3D10 table");
+    /* Rung 2, not yet: d3d10umd compiles D3D10.1 out (State.h:39). */
+    check(AURORA_UMD_DDI_ADVERTISE_D3D10_1 == 0,
+          "D3D10.1 is not yet a shipped rung");
     check(!aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D10_1),
-          "D3D10_1 is refused");
+          "D3D10_1 is refused while the backend compiles it out");
+    check(!aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D10_1_7),
+          "D3D10_1_7 is refused");
+
+    /* Rung 3, not yet: the 150-slot table is generated and compiled, but its
+     * entries are traps.  Advertising it would hand the runtime a table that
+     * fails every draw. */
+    check(AURORA_UMD_DDI_ADVERTISE_D3D11 == 0,
+          "D3D11 is not yet a shipped rung");
+    check(!aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D11_0),
+          "D3D11_0 is refused while its entries are traps");
+    check(!aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D11_0_7),
+          "D3D11_0_7 is refused");
+
     check(!aurora_umd_ddi_iface_accepted(AURORA_UMD_IFACE_D3D11_1),
-          "D3D11_1 is refused: 155-slot table is not filled");
+          "D3D11_1 is refused: its 155-slot table is never filled");
     check(!aurora_umd_ddi_iface_accepted(0), "zero interface is refused");
     check(!aurora_umd_ddi_iface_accepted(0xdeadbeefu),
           "garbage interface is refused");
@@ -116,15 +136,13 @@ test_feature_level_independence(void)
 {
     enum aurora_umd_feature_level fl;
 
-    fl = aurora_umd_ddi_feature_level(AURORA_UMD_IFACE_D3D11_0);
+    fl = aurora_umd_ddi_feature_level(AURORA_UMD_IFACE_D3D10_0);
     check(fl != AURORA_UMD_FL_NONE,
           "an advertised interface reports some feature level");
     check((unsigned)fl <= (unsigned)AURORA_UMD_MAX_FEATURE_LEVEL,
           "reported feature level never exceeds the compiled ceiling");
-    check(fl == (enum aurora_umd_feature_level)AURORA_UMD_MAX_FEATURE_LEVEL,
-          "D3D11 DDI reports the compiled ceiling, not 11_0");
 
-    check(aurora_umd_ddi_feature_level(AURORA_UMD_IFACE_D3D10_0) ==
+    check(aurora_umd_ddi_feature_level(AURORA_UMD_IFACE_D3D11_0) ==
               AURORA_UMD_FL_NONE,
           "an unadvertised interface reports no feature level");
     check(aurora_umd_ddi_feature_level(0xffffffffu) == AURORA_UMD_FL_NONE,
@@ -154,9 +172,9 @@ test_supported_list(void)
         uint32_t iface = aurora_umd_ddi_supported_iface(versions[i]);
         check(aurora_umd_ddi_iface_accepted(iface),
               "every reported version is one CreateDevice will accept");
-        check(aurora_umd_ddi_devicefuncs_kind(iface) ==
-                  AURORA_UMD_DEVICEFUNCS_D3D11,
-              "every reported version uses the table this build fills");
+        check(aurora_umd_ddi_devicefuncs_kind(iface) !=
+                  AURORA_UMD_DEVICEFUNCS_NONE,
+              "every reported version maps to a table width this build knows");
     }
 
     /* Newest first: the runtime picks the first it understands. */

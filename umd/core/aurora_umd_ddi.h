@@ -99,12 +99,32 @@ enum aurora_umd_feature_level {
  * Only the first can corrupt memory if it is wrong.
  */
 
-/* This build fills D3D11DDI_DEVICEFUNCS and nothing else, so it advertises
- * only the D3D11 DDI.  The D3D10 and D3D10.1 rows still exist in the table so
- * that an interface the runtime might offer is *recognised* and refused
- * cleanly, rather than falling through to a default. */
+/* Which DDI generations this build offers.  The roadmap is D3D10 first, then
+ * D3D11, then D3D12, so the defaults track what the planned backend -- Mesa's
+ * src/gallium/frontends/d3d10umd -- can actually serve today:
+ *
+ *   D3D10.0  ON   d3d10umd implements exactly this
+ *   D3D10.1  off  d3d10umd has the code but compiles it out
+ *                 (State.h:39 SUPPORT_D3D10_1 0); switching it on is a Mesa
+ *                 change, so Aurora must not advertise ahead of it
+ *   D3D11    off  d3d10umd never fills D3D11DDI_DEVICEFUNCS at all
+ *                 (Device.cpp:112-126 has no D3D11 case); the 150-slot table
+ *                 is generated and compiled here, but advertising it before
+ *                 the entries are real would hand the runtime a table of traps
+ *
+ * Both tables are generated and both fill paths are compiled in every build,
+ * so raising a rung is a one-line change plus the work behind it -- not a new
+ * body of code. Interfaces that are recognised but not advertised are refused
+ * cleanly rather than falling through to a default.
+ */
+#ifndef AURORA_UMD_DDI_ADVERTISE_D3D10
+#define AURORA_UMD_DDI_ADVERTISE_D3D10 1
+#endif
+#ifndef AURORA_UMD_DDI_ADVERTISE_D3D10_1
+#define AURORA_UMD_DDI_ADVERTISE_D3D10_1 0
+#endif
 #ifndef AURORA_UMD_DDI_ADVERTISE_D3D11
-#define AURORA_UMD_DDI_ADVERTISE_D3D11 1
+#define AURORA_UMD_DDI_ADVERTISE_D3D11 0
 #endif
 
 /* Milestone gate.  The staged plan in umd/README.md raises feature levels one

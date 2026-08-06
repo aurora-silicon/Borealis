@@ -102,12 +102,17 @@ UINT    APIENTRY AuroraUmdTrapUint(D3D10DDI_HDEVICE hDevice);
  * validated. */
 VOID AuroraUmdReportError(D3D10DDI_HDEVICE hDevice, HRESULT hr);
 
-/* aurora_devicefuncs.c */
-VOID AuroraUmdFillDeviceFuncs(AuroraDevice *pDevice,
-                              D3D11DDI_DEVICEFUNCS *pFuncs);
+/* aurora_devicefuncs.c -- one per table width.  Which one CreateDevice calls
+ * is decided by the negotiated interface version, via the host-tested core. */
+VOID AuroraUmdFillDeviceFuncs10(AuroraDevice *pDevice,
+                                D3D10DDI_DEVICEFUNCS *pFuncs);
+VOID AuroraUmdFillDeviceFuncs11(AuroraDevice *pDevice,
+                                D3D11DDI_DEVICEFUNCS *pFuncs);
 
-/* aurora_dxgi.c */
-VOID AuroraUmdFillDxgiFuncs(DXGI1_1_DDI_BASE_FUNCTIONS *pFuncs);
+/* aurora_dxgi.c.  Takes the negotiated table kind because the DXGI DDI table
+ * is version-widened too: 7 pointers at DXGI 1.0, 8 from DXGI 1.1. */
+VOID AuroraUmdFillDxgiFuncs(enum aurora_umd_devicefuncs_kind kind,
+                            DXGI_DDI_BASE_ARGS *pArgs);
 
 /* aurora_device.c */
 SIZE_T APIENTRY AuroraCalcPrivateDeviceSize(

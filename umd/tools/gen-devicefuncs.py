@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Generate the D3D11DDI_DEVICEFUNCS binding table from the pinned WDK header.
+"""Generate the device-function binding tables from the pinned WDK header.
 
-The D3D11 device-function table is 150 function pointers wide (MEASURED on
-ARM64 against WDK 26100.6584 with D3D11DDI_MINOR_HEADER_VERSION 3; see
-umd/README.md).  Hand-writing that table is exactly the kind of work that
+Both the D3D10 table (101 slots) and the D3D11 table (150 slots) are emitted,
+because the driver fills exactly one per device according to the DDI interface
+version the runtime negotiated, and the roadmap ships D3D10 first and D3D11
+after (MEASURED widths on ARM64 against WDK 26100.6584 with
+D3D11DDI_MINOR_HEADER_VERSION 3; see umd/README.md).
+
+Hand-writing those tables is exactly the kind of work that
 silently rots when the pinned WDK moves, so it is generated from the header
 itself and the generated file is committed.  ``--check`` re-derives it and
 fails if the committed copy is stale; ``build-macos.sh`` runs that check
@@ -29,8 +33,16 @@ import re
 import sys
 from pathlib import Path
 
-STRUCT_START = re.compile(r"^typedef\s+struct\s+D3D11DDI_DEVICEFUNCS\b")
-STRUCT_END = re.compile(r"^\}\s*D3D11DDI_DEVICEFUNCS\s*;")
+# The driver fills exactly one of these per device, chosen by the negotiated
+# DDI interface version.  Both are generated so that raising the advertised
+# interface is a one-line change rather than a new body of code.
+#   (struct name, emitted filler symbol, entry-count macro)
+TABLES = (
+    ("D3D10DDI_DEVICEFUNCS", "AuroraUmdFillDeviceFuncTraps10",
+     "AURORA_UMD_DEVICEFUNCS10_ENTRY_COUNT"),
+    ("D3D11DDI_DEVICEFUNCS", "AuroraUmdFillDeviceFuncTraps11",
+     "AURORA_UMD_DEVICEFUNCS11_ENTRY_COUNT"),
+)
 FIELD = re.compile(r"^\s*(PFN[A-Z0-9_]+)\s+(pfn[A-Za-z0-9_]+)\s*;")
 # `typedef VOID ( APIENTRY* PFND3D10DDI_DRAW )(` and the `)` -on-next-line
 # spelling both appear in the header; only the return type is captured.
@@ -61,7 +73,7 @@ BANNER = """\
  *         --output umd/ddi/aurora_devicefuncs_gen.inc
  *
  * Source header: Windows Driver Kit {wdk} um/d3d10umddi.h
- * Struct:        D3D11DDI_DEVICEFUNCS ({count} entries)
+ * Tables:        {counts}
  * Header minor:  D3D11DDI_MINOR_HEADER_VERSION {minor}
  *
  * Every entry is a cast of a typed trap to the header's own pfn typedef, so
@@ -79,7 +91,11 @@ BANNER = """\
 """
 
 
-def parse_header(text: str) -> tuple[list[tuple[str, str]], dict[str, str]]:
+def parse_header(
+    text: str, struct: str
+) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    struct_start = re.compile(r"^typedef\s+struct\s+" + struct + r"\b")
+    struct_end = re.compile(r"^\}\s*" + struct + r"\s*;")
     lines = text.splitlines()
 
     fields: list[tuple[str, str]] = []
@@ -89,10 +105,10 @@ def parse_header(text: str) -> tuple[list[tuple[str, str]], dict[str, str]]:
     skipping = 0
     for line in lines:
         if not in_struct:
-            if STRUCT_START.match(line):
+            if struct_start.match(line):
                 in_struct = True
             continue
-        if STRUCT_END.match(line):
+        if struct_end.match(line):
             in_struct = False
             continue
         stripped = line.strip()
@@ -121,39 +137,50 @@ def parse_header(text: str) -> tuple[list[tuple[str, str]], dict[str, str]]:
 
 
 def generate(header_path: Path, wdk_label: str, minor: int) -> str:
-    fields, returns = parse_header(header_path.read_text(encoding="utf-8", errors="replace"))
-    if not fields:
-        raise SystemExit(f"{header_path}: D3D11DDI_DEVICEFUNCS not found or empty")
+    text = header_path.read_text(encoding="utf-8", errors="replace")
 
-    out: list[str] = [BANNER.format(wdk=wdk_label, count=len(fields), minor=minor)]
+    parsed = []
+    for struct, symbol, count_macro in TABLES:
+        fields, returns = parse_header(text, struct)
+        if not fields:
+            raise SystemExit(f"{header_path}: {struct} not found or empty")
+        parsed.append((struct, symbol, count_macro, fields, returns))
+
+    counts = ", ".join("%s %d" % (s, len(f)) for s, _, _, f, _ in parsed)
+
+    out: list[str] = [BANNER.format(wdk=wdk_label, counts=counts, minor=minor)]
     out.append("")
     out.append("/* clang-format off */")
-    out.append("#define AURORA_UMD_DEVICEFUNCS_ENTRY_COUNT %du" % len(fields))
+    for _, _, count_macro, fields, _ in parsed:
+        out.append("#define %s %du" % (count_macro, len(fields)))
     out.append("")
     out.append("#if defined(__clang__)")
     out.append("#pragma clang diagnostic push")
     out.append('#pragma clang diagnostic ignored "-Wcast-function-type-mismatch"')
     out.append("#endif")
-    out.append("")
-    out.append("static void")
-    out.append("AuroraUmdFillDeviceFuncTraps(D3D11DDI_DEVICEFUNCS *pFuncs)")
-    out.append("{")
 
-    width = max(len(name) for _, name in fields)
-    for pfn, name in fields:
-        ret = returns.get(pfn)
-        if ret is None:
-            raise SystemExit(f"{pfn}: no `typedef <ret> ( APIENTRY* {pfn} )` found")
-        trap = TRAPS.get(ret)
-        if trap is None:
-            raise SystemExit(
-                f"{pfn}: unhandled return type {ret!r}; add it to TRAPS with a "
-                "matching trap in aurora_trap.c rather than guessing"
-            )
-        out.append(
-            "    pFuncs->%-*s = (%s)%s;" % (width, name, pfn, trap[0])
-        )
-    out.append("}")
+    for struct, symbol, _, fields, returns in parsed:
+        out.append("")
+        out.append("static void")
+        out.append("%s(%s *pFuncs)" % (symbol, struct))
+        out.append("{")
+
+        width = max(len(name) for _, name in fields)
+        for pfn, name in fields:
+            ret = returns.get(pfn)
+            if ret is None:
+                raise SystemExit(
+                    f"{pfn}: no `typedef <ret> ( APIENTRY* {pfn} )` found"
+                )
+            trap = TRAPS.get(ret)
+            if trap is None:
+                raise SystemExit(
+                    f"{pfn}: unhandled return type {ret!r}; add it to TRAPS with "
+                    "a matching trap in aurora_trap.c rather than guessing"
+                )
+            out.append("    pFuncs->%-*s = (%s)%s;" % (width, name, pfn, trap[0]))
+        out.append("}")
+
     out.append("")
     out.append("#if defined(__clang__)")
     out.append("#pragma clang diagnostic pop")

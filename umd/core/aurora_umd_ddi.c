@@ -56,25 +56,26 @@ aurora_umd_lookup(uint32_t iface)
     return NULL;
 }
 
-/* Advertised iff this build fills the table that interface implies.  Feature
- * level does not enter into it -- see the header for why the two are separate.
- */
+/* Advertised iff this build both fills the table that interface implies and
+ * has a backend able to serve it.  Feature level does not enter into it -- see
+ * the header for why the two are separate. */
 static bool
 aurora_umd_entry_advertised(const struct aurora_umd_iface_entry *entry)
 {
     if (entry == NULL)
         return false;
 
-    if (entry->kind == AURORA_UMD_DEVICEFUNCS_D3D11)
+    switch (entry->kind) {
+    case AURORA_UMD_DEVICEFUNCS_D3D11:
         return AURORA_UMD_DDI_ADVERTISE_D3D11 != 0;
-
-    /* The D3D10 and D3D10.1 tables are recognised but never filled by this
-     * build.  Mesa's d3d10umd fills exactly those two and not D3D11
-     * (src/gallium/frontends/d3d10umd/State.h:39-40 sets SUPPORT_D3D10_1 and
-     * SUPPORT_D3D11 to 0, and Device.cpp:112-126 has no D3D11 case at all);
-     * Aurora is the mirror image of that, which is why the two can eventually
-     * be composed rather than duplicated. */
-    return false;
+    case AURORA_UMD_DEVICEFUNCS_D3D10_1:
+        return AURORA_UMD_DDI_ADVERTISE_D3D10_1 != 0;
+    case AURORA_UMD_DEVICEFUNCS_D3D10:
+        return AURORA_UMD_DDI_ADVERTISE_D3D10 != 0;
+    case AURORA_UMD_DEVICEFUNCS_NONE:
+    default:
+        return false;
+    }
 }
 
 bool

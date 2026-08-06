@@ -15,6 +15,21 @@
 
 #include "aurora_ddi.h"
 
+/* The DXGI DDI table is version-widened just like the device table, and the
+ * runtime sizes its allocation for the version it negotiated.  MEASURED on
+ * ARM64 against SDK 26100.6584:
+ *
+ *   DXGI_DDI_BASE_FUNCTIONS       56 B /  7 pointers   (DXGI 1.0)
+ *   DXGI1_1_DDI_BASE_FUNCTIONS    64 B /  8 pointers   (+pfnResolveSharedResource)
+ *   DXGI1_2_DDI_BASE_FUNCTIONS   120 B / 15 pointers
+ *
+ * So a D3D10.0 device gets a SEVEN-entry allocation, and writing the eighth
+ * would run one pointer past it.  Mesa's d3d10umd fills exactly the seven base
+ * entries and never touches pfnResolveSharedResource
+ * (src/gallium/frontends/d3d10umd/Device.cpp, the DXGIBaseDDI block) --
+ * corroborating that the base table is what a D3D10.0 device is handed.
+ */
+C_ASSERT(sizeof(DXGI_DDI_BASE_FUNCTIONS) / sizeof(void *) == 7);
 C_ASSERT(sizeof(DXGI1_1_DDI_BASE_FUNCTIONS) / sizeof(void *) == 8);
 
 /* Present is where the whole KMD dependency becomes concrete.  A real present
@@ -95,17 +110,33 @@ AuroraDxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *pArgs)
 }
 
 VOID
-AuroraUmdFillDxgiFuncs(DXGI1_1_DDI_BASE_FUNCTIONS *pFuncs)
+AuroraUmdFillDxgiFuncs(enum aurora_umd_devicefuncs_kind kind,
+                       DXGI_DDI_BASE_ARGS *pArgs)
 {
-    if (pFuncs == NULL)
+    DXGI_DDI_BASE_FUNCTIONS *pBase;
+
+    if (pArgs == NULL || pArgs->pDXGIDDIBaseFunctions == NULL)
         return;
 
-    pFuncs->pfnPresent                 = AuroraDxgiPresent;
-    pFuncs->pfnGetGammaCaps            = AuroraDxgiGetGammaCaps;
-    pFuncs->pfnSetDisplayMode          = AuroraDxgiSetDisplayMode;
-    pFuncs->pfnSetResourcePriority     = AuroraDxgiSetResourcePriority;
-    pFuncs->pfnQueryResourceResidency  = AuroraDxgiQueryResourceResidency;
-    pFuncs->pfnRotateResourceIdentities = AuroraDxgiRotateResourceIdentities;
-    pFuncs->pfnBlt                     = AuroraDxgiBlt;
-    pFuncs->pfnResolveSharedResource   = AuroraDxgiResolveSharedResource;
+    /* The union arms alias one pointer; the *width behind it* is what differs.
+     * Fill the seven the base table has, then extend only where the negotiated
+     * version guarantees the runtime allocated more. */
+    pBase = pArgs->pDXGIDDIBaseFunctions;
+
+    pBase->pfnPresent                  = AuroraDxgiPresent;
+    pBase->pfnGetGammaCaps             = AuroraDxgiGetGammaCaps;
+    pBase->pfnSetDisplayMode           = AuroraDxgiSetDisplayMode;
+    pBase->pfnSetResourcePriority      = AuroraDxgiSetResourcePriority;
+    pBase->pfnQueryResourceResidency   = AuroraDxgiQueryResourceResidency;
+    pBase->pfnRotateResourceIdentities = AuroraDxgiRotateResourceIdentities;
+    pBase->pfnBlt                      = AuroraDxgiBlt;
+
+    /* pfnResolveSharedResource exists only from DXGI 1.1, which the runtime
+     * pairs with the D3D10.1 and D3D11 DDIs.  On a D3D10.0 device that slot is
+     * one pointer past the end of the runtime's allocation. */
+    if (kind == AURORA_UMD_DEVICEFUNCS_D3D10_1 ||
+        kind == AURORA_UMD_DEVICEFUNCS_D3D11) {
+        pArgs->pDXGIDDIBaseFunctions2->pfnResolveSharedResource =
+            AuroraDxgiResolveSharedResource;
+    }
 }

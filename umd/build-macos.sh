@@ -145,6 +145,21 @@ cp "$out/AuroraD3D11.dll" "$out/AuroraD3D11.unstripped.dll"
 "$strip" --strip-all "$out/AuroraD3D11.dll"
 
 # ---------------------------------------------------------------------------
+# 3b. The Milestone 0 harness (umd/probe).  Built alongside the driver because
+#     it is the only thing that can currently exercise it, and because it must
+#     be compiled against the same pinned DDI headers to agree on the ABI.
+#     Stage A imports kernel32 only, so it runs in the WinPE ARM64 image this
+#     project already boots in QEMU; Stage B resolves d3d11.dll lazily and
+#     SKIPs where the D3D runtime is absent.
+# ---------------------------------------------------------------------------
+"$cc" "$cflags[@]" -c "$port/probe/aurora_ddiprobe.c" \
+    -o "$out/obj/aurora_ddiprobe.o"
+"$cc" -o "$out/aurora-ddiprobe.exe" "$out/obj/aurora_ddiprobe.o" \
+    "$out/obj/aurora_umd_ddi.o" -lkernel32
+cp "$out/aurora-ddiprobe.exe" "$out/aurora-ddiprobe.unstripped.exe"
+"$strip" --strip-all "$out/aurora-ddiprobe.exe"
+
+# ---------------------------------------------------------------------------
 # 4. Audit the produced PE.  A UMD that is the wrong architecture, or that is
 #    missing an entry point, fails at LoadLibrary time inside every D3D
 #    application on the machine -- so these are checked here, not on the guest.
@@ -167,8 +182,22 @@ for symbol in OpenAdapter10 OpenAdapter10_2; do
     }
 done
 
+probe_headers=$("$readobj" --file-headers "$out/aurora-ddiprobe.exe")
+[[ $probe_headers == *"IMAGE_FILE_MACHINE_ARM64"* ]] || {
+    print -u2 "aurora-ddiprobe.exe is not ARM64"
+    exit 3
+}
+# Stage A must stay runnable where there is no D3D runtime at all, so a static
+# import of d3d11.dll or dxgi.dll is a bug, not a detail.
+probe_imports=$("$readobj" --coff-imports "$out/aurora-ddiprobe.exe")
+if print -r -- "$probe_imports" | grep -qiE "Name: (d3d11|dxgi|d3d10)"; then
+    print -u2 "aurora-ddiprobe.exe statically imports the D3D runtime;"
+    print -u2 "stage A must resolve it lazily so WinPE can run the probe"
+    exit 3
+fi
+
 (cd "$out" && shasum -a 256 AuroraD3D11.dll AuroraD3D11.unstripped.dll \
-    > SHA256SUMS.txt)
+    aurora-ddiprobe.exe aurora-ddiprobe.unstripped.exe > SHA256SUMS.txt)
 
 {
     print "Aurora D3D11 user-mode display driver"

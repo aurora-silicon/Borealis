@@ -58,8 +58,6 @@ AuroraCreateDevice(D3D10DDI_HADAPTER hAdapter,
         return E_FAIL;
 
     kind = aurora_umd_ddi_devicefuncs_kind(pCreateData->Interface);
-    if (kind != AURORA_UMD_DEVICEFUNCS_D3D11)
-        return E_FAIL;
 
     if (pCreateData->pDeviceFuncs == NULL ||
         pCreateData->pKTCallbacks == NULL ||
@@ -80,18 +78,30 @@ AuroraCreateDevice(D3D10DDI_HADAPTER hAdapter,
     pDevice->UMCallbacks  = *pCreateData->pUMCallbacks;
     pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;
 
-    /* The runtime allocated pDeviceFuncs for the negotiated interface.  The
-     * D3D11 DDI presents it as D3D10DDI_DEVICEFUNCS* in the union; the cast to
-     * the wider D3D11 table is only legal because the version check above has
-     * already established that the runtime allocated the D3D11 width. */
-    AuroraUmdFillDeviceFuncs(pDevice,
-                             (D3D11DDI_DEVICEFUNCS *)pCreateData->pDeviceFuncs);
-
-    if (pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions != NULL) {
-        AuroraUmdFillDxgiFuncs(
-            (DXGI1_1_DDI_BASE_FUNCTIONS *)
-                pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions);
+    /* D3D10DDIARG_CREATEDEVICE's function-table member is a union
+     * (d3d10umddi.h:7123-7152), each arm annotated "(Use when Interface ==
+     * X_DDI_INTERFACE_VERSION)".  The runtime sized that allocation for the
+     * interface it negotiated, so the arm is chosen from the *negotiated
+     * version* and nothing else -- 101 slots for D3D10, 150 for D3D11.  Any
+     * other basis for the choice writes past the runtime's allocation. */
+    switch (kind) {
+    case AURORA_UMD_DEVICEFUNCS_D3D10:
+        AuroraUmdFillDeviceFuncs10(pDevice, pCreateData->pDeviceFuncs);
+        break;
+    case AURORA_UMD_DEVICEFUNCS_D3D11:
+        AuroraUmdFillDeviceFuncs11(pDevice, pCreateData->p11DeviceFuncs);
+        break;
+    case AURORA_UMD_DEVICEFUNCS_D3D10_1:
+        /* Reachable only if AURORA_UMD_DDI_ADVERTISE_D3D10_1 is switched on
+         * before AuroraUmdFillDeviceFuncs10_1 exists.  Refuse rather than fill
+         * a 103-slot table with the 101-slot filler. */
+    case AURORA_UMD_DEVICEFUNCS_NONE:
+    default:
+        pDevice->Signature = 0;
+        return E_FAIL;
     }
+
+    AuroraUmdFillDxgiFuncs(kind, &pCreateData->DXGIBaseDDI);
 
     /* pfnDestroyDevice belongs to the device table and is installed by
      * AuroraUmdFillDeviceFuncs; this reference keeps the definition adjacent

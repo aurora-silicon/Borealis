@@ -42,9 +42,11 @@ VOID APIENTRY AuroraUmdDestroyDevice(D3D10DDI_HDEVICE hDevice);
 
 #include "aurora_devicefuncs_gen.inc"
 
-/* The generated table must be exactly as wide as the header's struct.  If a
+/* Each generated table must be exactly as wide as the header's struct.  If a
  * future WDK adds a slot, this fires instead of leaving the new slot NULL. */
-C_ASSERT(AURORA_UMD_DEVICEFUNCS_ENTRY_COUNT ==
+C_ASSERT(AURORA_UMD_DEVICEFUNCS10_ENTRY_COUNT ==
+         sizeof(D3D10DDI_DEVICEFUNCS) / sizeof(void *));
+C_ASSERT(AURORA_UMD_DEVICEFUNCS11_ENTRY_COUNT ==
          sizeof(D3D11DDI_DEVICEFUNCS) / sizeof(void *));
 
 /* ---------------------------------------------------------------------------
@@ -55,10 +57,16 @@ C_ASSERT(AURORA_UMD_DEVICEFUNCS_ENTRY_COUNT ==
  * a device between the immediate and a deferred context representation).  The
  * driver must re-publish into the new storage; failing to implement this is a
  * use-after-free of the old table, so it is implemented from the start even
- * though nothing else in the device is. */
+ * though nothing else in the device is.
+ *
+ * There is one of these per table width, and they are NOT interchangeable:
+ * PFND3D10DDI_RELOCATEDEVICEFUNCS takes D3D10DDI_DEVICEFUNCS*
+ * (d3d10umddi.h:1489-1490) while PFND3D11DDI_RELOCATEDEVICEFUNCS takes
+ * D3D11DDI_DEVICEFUNCS* (:2289-2290).  Installing the wrong one would refill
+ * 150 slots into a 101-slot allocation. */
 static VOID APIENTRY
-AuroraRelocateDeviceFuncs(D3D10DDI_HDEVICE hDevice,
-                          D3D11DDI_DEVICEFUNCS *pFuncs)
+AuroraRelocateDeviceFuncs10(D3D10DDI_HDEVICE hDevice,
+                            D3D10DDI_DEVICEFUNCS *pFuncs)
 {
     AuroraDevice *pDevice = AuroraCastDevice(hDevice);
 
@@ -66,7 +74,20 @@ AuroraRelocateDeviceFuncs(D3D10DDI_HDEVICE hDevice,
         pFuncs == NULL)
         return;
 
-    AuroraUmdFillDeviceFuncs(pDevice, pFuncs);
+    AuroraUmdFillDeviceFuncs10(pDevice, pFuncs);
+}
+
+static VOID APIENTRY
+AuroraRelocateDeviceFuncs11(D3D10DDI_HDEVICE hDevice,
+                            D3D11DDI_DEVICEFUNCS *pFuncs)
+{
+    AuroraDevice *pDevice = AuroraCastDevice(hDevice);
+
+    if (pDevice == NULL || pDevice->Signature != AURORA_DEVICE_SIGNATURE ||
+        pFuncs == NULL)
+        return;
+
+    AuroraUmdFillDeviceFuncs11(pDevice, pFuncs);
 }
 
 static VOID APIENTRY
@@ -157,26 +178,47 @@ AuroraSetTextFilterSize(D3D10DDI_HDEVICE hDevice, UINT Width, UINT Height)
     (void)Height;
 }
 
+/* The seven entries below are the ones whose *correct* implementation does not
+ * depend on a backend, so they are the same in both tables.  The macro keeps
+ * the two fill functions from drifting apart, which matters because a slot
+ * implemented in one table and trapped in the other would behave differently
+ * depending only on which DDI version the runtime happened to negotiate.
+ *
+ * Everything else -- every draw, dispatch, resource, view, shader, query and
+ * map entry point -- stays a trap until the WDDM render miniport lands and the
+ * backend can allocate and submit.  See umd/README.md. */
+#define AURORA_UMD_FILL_BACKEND_FREE_ENTRIES(pFuncs)                    \
+    do {                                                                \
+        (pFuncs)->pfnDestroyDevice = AuroraUmdDestroyDevice;            \
+        (pFuncs)->pfnCheckFormatSupport = AuroraCheckFormatSupport;     \
+        (pFuncs)->pfnCheckMultisampleQualityLevels =                    \
+            AuroraCheckMultisampleQualityLevels;                        \
+        (pFuncs)->pfnCheckCounterInfo = AuroraCheckCounterInfo;         \
+        (pFuncs)->pfnCheckCounter = AuroraCheckCounter;                 \
+        (pFuncs)->pfnSetTextFilterSize = AuroraSetTextFilterSize;       \
+    } while (0)
+
 VOID
-AuroraUmdFillDeviceFuncs(AuroraDevice *pDevice, D3D11DDI_DEVICEFUNCS *pFuncs)
+AuroraUmdFillDeviceFuncs10(AuroraDevice *pDevice, D3D10DDI_DEVICEFUNCS *pFuncs)
 {
     if (pDevice == NULL || pFuncs == NULL)
         return;
 
     /* Trap-fill first so no slot can be left NULL by an omission below. */
-    AuroraUmdFillDeviceFuncTraps(pFuncs);
+    AuroraUmdFillDeviceFuncTraps10(pFuncs);
 
-    pFuncs->pfnDestroyDevice                = AuroraUmdDestroyDevice;
-    pFuncs->pfnRelocateDeviceFuncs          = AuroraRelocateDeviceFuncs;
-    pFuncs->pfnCheckFormatSupport           = AuroraCheckFormatSupport;
-    pFuncs->pfnCheckMultisampleQualityLevels =
-        AuroraCheckMultisampleQualityLevels;
-    pFuncs->pfnCheckCounterInfo             = AuroraCheckCounterInfo;
-    pFuncs->pfnCheckCounter                 = AuroraCheckCounter;
-    pFuncs->pfnSetTextFilterSize            = AuroraSetTextFilterSize;
+    AURORA_UMD_FILL_BACKEND_FREE_ENTRIES(pFuncs);
+    pFuncs->pfnRelocateDeviceFuncs = AuroraRelocateDeviceFuncs10;
+}
 
-    /* Everything else -- every draw, dispatch, resource, view, shader, query
-     * and map entry point -- is still a trap.  They stay traps until the WDDM
-     * render miniport lands and the backend can allocate and submit; see
-     * umd/README.md. */
+VOID
+AuroraUmdFillDeviceFuncs11(AuroraDevice *pDevice, D3D11DDI_DEVICEFUNCS *pFuncs)
+{
+    if (pDevice == NULL || pFuncs == NULL)
+        return;
+
+    AuroraUmdFillDeviceFuncTraps11(pFuncs);
+
+    AURORA_UMD_FILL_BACKEND_FREE_ENTRIES(pFuncs);
+    pFuncs->pfnRelocateDeviceFuncs = AuroraRelocateDeviceFuncs11;
 }
