@@ -7,6 +7,27 @@ import time
 from pathlib import Path
 
 
+# A node appearing is not the same as a node being usable.
+#
+# MEASURED 2026-08-06: three consecutive `abg boot windows` runs failed
+# identically. `wait_for_cycle()` printed "device re-enumerated", and
+# chainload.py's very next serial.open() raised
+# `[Errno 2] could not open port /dev/cu.usbmodemT7M9M4HG121`. The node was
+# gone again by the time it was opened.
+#
+# The cause is that the proxy is a *composite* CDC device: its interfaces are
+# published separately, so /dev can gain the node, drop it, and republish it
+# with a fresh inode while enumeration is still completing. Returning on first
+# sight hands the caller a path that vanishes under the next syscall.
+#
+# launch-windows.sh already states the principle for the departing node --
+# "A path existing is not enough: immediately reopening the old node races USB
+# teardown" -- but applied it only to the node going away. The node coming
+# back needs the same rule, which is what this settle window enforces.
+DEFAULT_SETTLE = 0.75
+_POLL_INTERVAL = 0.05
+
+
 def device_identity(path: Path) -> str | None:
     try:
         stat = path.stat()
@@ -31,11 +52,40 @@ class DeviceCycle:
         return self.departed
 
 
-def wait_for_cycle(path: Path, previous: str | None, timeout: float) -> str:
+def settled_identity(
+    path: Path, candidate: str, settle: float, deadline: float
+) -> str | None:
+    """Return `candidate` iff it is still the identity `settle` seconds later.
+
+    Returns None if the node disappears or is republished under a new inode
+    within the window, which means the caller must keep waiting rather than
+    open a path that is still churning.
+    """
+    if settle <= 0:
+        return candidate
+    end = time.monotonic() + settle
+    while time.monotonic() < end:
+        if time.monotonic() >= deadline:
+            # The overall wait is out of budget. Report what we last saw
+            # rather than silently claiming a stability we did not observe.
+            return candidate if device_identity(path) == candidate else None
+        time.sleep(_POLL_INTERVAL)
+        if device_identity(path) != candidate:
+            return None
+    return candidate
+
+
+def wait_for_cycle(
+    path: Path, previous: str | None, timeout: float, settle: float = DEFAULT_SETTLE
+) -> str:
     cycle = DeviceCycle(previous)
+    deadline = time.monotonic() + timeout
+
     current = device_identity(path)
     if cycle.observe(current):
-        return current  # type: ignore[return-value]
+        stable = settled_identity(path, current, settle, deadline)  # type: ignore[arg-type]
+        if stable is not None:
+            return stable
 
     if not hasattr(select, "kqueue"):
         raise RuntimeError("device-cycle wait requires kqueue")
@@ -53,7 +103,6 @@ def wait_for_cycle(path: Path, previous: str | None, timeout: float) -> str:
             | select.KQ_NOTE_DELETE
         ),
     )
-    deadline = time.monotonic() + timeout
     try:
         queue.control([event], 0, 0)
         while True:
@@ -66,16 +115,25 @@ def wait_for_cycle(path: Path, previous: str | None, timeout: float) -> str:
             queue.control(None, 1, remaining)
             current = device_identity(path)
             if cycle.observe(current):
-                return current  # type: ignore[return-value]
+                stable = settled_identity(path, current, settle, deadline)  # type: ignore[arg-type]
+                if stable is not None:
+                    return stable
     finally:
         queue.close()
         os.close(directory_fd)
 
 
-def wait_for_presence(path: Path, timeout: float) -> str:
+def wait_for_presence(
+    path: Path, timeout: float, settle: float = DEFAULT_SETTLE
+) -> str:
+    deadline = time.monotonic() + timeout
+
     current = device_identity(path)
     if current is not None:
-        return current
+        stable = settled_identity(path, current, settle, deadline)
+        if stable is not None:
+            return stable
+
     if not hasattr(select, "kqueue"):
         raise RuntimeError("device-presence wait requires kqueue")
     directory_fd = os.open(path.parent, os.O_RDONLY)
@@ -86,7 +144,6 @@ def wait_for_presence(path: Path, timeout: float) -> str:
         flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
         fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_ATTRIB,
     )
-    deadline = time.monotonic() + timeout
     try:
         queue.control([event], 0, 0)
         while True:
@@ -96,7 +153,9 @@ def wait_for_presence(path: Path, timeout: float) -> str:
             queue.control(None, 1, remaining)
             current = device_identity(path)
             if current is not None:
-                return current
+                stable = settled_identity(path, current, settle, deadline)
+                if stable is not None:
+                    return stable
     finally:
         queue.close()
         os.close(directory_fd)
@@ -108,12 +167,23 @@ def main(argv=None) -> int:
     parser.add_argument("--previous")
     parser.add_argument("--present", action="store_true")
     parser.add_argument("--timeout", type=float, default=90)
+    parser.add_argument(
+        "--settle",
+        type=float,
+        default=DEFAULT_SETTLE,
+        help=(
+            "seconds the node must remain present under one inode before it is "
+            "reported (0 restores the pre-2026-08-06 first-sight behaviour)"
+        ),
+    )
     args = parser.parse_args(argv)
     if args.present:
-        identity = wait_for_presence(args.path, args.timeout)
+        identity = wait_for_presence(args.path, args.timeout, args.settle)
         action = "present"
     else:
-        identity = wait_for_cycle(args.path, args.previous, args.timeout)
+        identity = wait_for_cycle(
+            args.path, args.previous, args.timeout, args.settle
+        )
         action = "re-enumerated"
     print(f"device {action}: {args.path} ({identity})", flush=True)
     return 0
