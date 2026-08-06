@@ -143,26 +143,44 @@ TestNativeTcmBackendSelection(void)
 {
     struct apple_bcm_wifi_tcm_bounds bounds = ProvenBounds();
 
-    CHECK(AppleBcmWifiSelectTcmBackend(&bounds) ==
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 0) ==
               APPLE_BCM_WIFI_TCM_BACKEND_BAR2,
           "a full derived RAM window inside BAR2 selects direct BAR2");
-    CHECK(AppleBcmWifiSelectTcmBackend(NULL) ==
+    CHECK(AppleBcmWifiSelectTcmBackend(NULL, 0) ==
               APPLE_BCM_WIFI_TCM_BACKEND_NONE,
           "a missing geometry selects no route");
     bounds.window_proven = 0;
-    CHECK(AppleBcmWifiSelectTcmBackend(&bounds) ==
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 0) ==
               APPLE_BCM_WIFI_TCM_BACKEND_NONE,
           "an underived RAM window selects no route");
     bounds = ProvenBounds();
     bounds.bar2_length = bounds.ram_base + bounds.ram_size - 1u;
-    CHECK(AppleBcmWifiSelectTcmBackend(&bounds) ==
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 0) ==
               APPLE_BCM_WIFI_TCM_BACKEND_NONE,
           "a translated BAR2 grant one byte short selects no route");
     bounds = ProvenBounds();
     bounds.ram_size = 0u;
-    CHECK(AppleBcmWifiSelectTcmBackend(&bounds) ==
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 0) ==
               APPLE_BCM_WIFI_TCM_BACKEND_NONE,
           "zero RAM selects no route");
+
+    /* The backplane route needs a derived RAM window and NOTHING about BAR2:
+     * it never issues a BAR2 transaction. MEASURED 2026-08-06 in m1n1, both
+     * directions, after the sys_mem edge. */
+    bounds = ProvenBounds();
+    bounds.bar2_length = 0x1000u;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 1) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE,
+          "the backplane route ignores a BAR2 grant too small for the window");
+    bounds.window_proven = 0;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 1) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "but it still requires a RAM window derived from the memory core");
+    bounds = ProvenBounds();
+    bounds.ram_size = 0u;
+    CHECK(AppleBcmWifiSelectTcmBackend(&bounds, 1) ==
+              APPLE_BCM_WIFI_TCM_BACKEND_NONE,
+          "and zero RAM selects no route on either path");
 }
 
 static void

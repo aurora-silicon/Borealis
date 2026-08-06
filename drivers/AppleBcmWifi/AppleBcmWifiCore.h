@@ -880,12 +880,22 @@ enum apple_bcm_wifi_tcm_backend {
     APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE = 2,
 };
 
-/* Select the native PCIe TCM route from geometry alone. A full, derived RAM
- * window inside the translated BAR2 grant is the same contract brcmfmac uses
- * before mapping resource 2 as TCM. The BAR0 backplane route is diagnostic
- * history, not a fallback. */
+/*
+ * Select the TCM route from geometry alone.
+ *
+ * BackplanePermitted picks the BAR0 4 KiB windowed route, which never touches
+ * BAR2 and therefore needs no BAR2 grant -- only a RAM window that was
+ * genuinely derived from the memory core. MEASURED 2026-08-06 in m1n1 after
+ * the sys_mem edge: writes through either route are immediately visible
+ * through the other, in both directions. It is a real route, not diagnostic
+ * history.
+ *
+ * Otherwise the direct BAR2 contract applies: a full, derived RAM window
+ * inside the translated BAR2 grant, the same one brcmfmac uses before mapping
+ * resource 2 as TCM.
+ */
 enum apple_bcm_wifi_tcm_backend AppleBcmWifiSelectTcmBackend(
-    const struct apple_bcm_wifi_tcm_bounds *Bounds);
+    const struct apple_bcm_wifi_tcm_bounds *Bounds, int BackplanePermitted);
 
 /* A dedicated MSI belongs to this function even when firmware cleared the
  * mailbox status before the CPU entered the ISR. A shared line still requires

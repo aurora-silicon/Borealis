@@ -5,6 +5,55 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+; 0.44.0.0 (2026-08-06): MAKE THE BACKPLANE ROUTE SELECTABLE, AND DEFAULT TO
+; IT. The firmware download no longer issues a single BAR2 transaction.
+;
+; MEASURED 2026-08-06 in m1n1, after the sys_mem reset->up edge, BOTH
+; DIRECTIONS -- the reverse leg matters, because a one-way match could be two
+; aliases of a read-only source:
+;
+;   BAR2+0x200000 = 0xdc404082      window @ 0x200000 -> BAR0+0x0 = 0xdc404082
+;   write 0xa5a55a5a via the BAR0 window -> BAR2+0x200000 reads 0xa5a55a5a
+;   write 0x5a5aa5a5 via BAR2            -> BAR0+0x0     reads 0x5a5aa5a5
+;
+; One memory, two coherent paths. So the +0x11084 abort family that got this
+; route disabled was a COLD-CHIP artifact -- and on this part "cold" means
+; precisely "before the edge", the same distinction that separates dead from
+; live in every other result this week.
+;
+; BAR2 is the only thing that has ever taken this machine down, eleven times.
+; With a working alternative in hand the default flips: TcmBackplaneRoute
+; defaults to 1 and selects the BAR0 4 KiB windowed route; set it to 0 to take
+; direct BAR2 (which then still honours TcmDirectArmed and runs the 0.43
+; three-point bisect). AppleBcmWifiSelectTcmBackend() gained the parameter
+; that lets it return BACKPLANE at all -- it previously could only ever answer
+; BAR2 or NONE, which is why the knob had degenerated into telemetry.
+;
+; The backplane route needs NO BAR2 grant: it never issues a BAR2
+; transaction, so BAR2's length and decode are not preconditions. It needs
+; only a RAM window genuinely derived from the memory core. The edge remains
+; the precondition for BOTH routes.
+;
+; WINDOW ARITHMETIC, which is where a silent image corruption would live.
+; TcmBackplaneChunk() computes the bytes remaining in the current 4 KiB window
+; from the BACKPLANE address, not the TCM offset, which is the only form that
+; is correct when the two differ. Boundary behaviour is MEASURED: with
+; cfg+0x80 -> 0x200000 and cfg+0x70 -> 0x201000, the last word of each window
+; (BAR0+0x0ffc, BAR0+0x1ffc) matches BAR2+0x200ffc and BAR2+0x201ffc exactly.
+; No wrap, no overlap, clean seams.
+;
+; DELIBERATELY NOT TAKEN YET: that same measurement shows cfg+0x70 maps
+; BAR0+0x1000..0x1fff simultaneously, giving 8 KiB per window-pair and
+; allowing double-buffered copy -- ~278 reprogrammings for the image instead
+; of ~555. cfg+0x70 is read-only in this driver today (telemetry only), so it
+; is free to use. It is not used, because this route has never once completed
+; a download: shipping the simple form first means a failure is attributable
+; to the route, not to the pairing. Optimise after it works, not before.
+;
+; To verify the copy landed, check the counters this route already keeps:
+; tcm_backplane_bytes_written must equal the bytes requested, and
+; tcm_backplane_window_moves must equal ceil(bytes / 0x1000) for a
+; 4-KiB-aligned start. A missed window advance changes both.
 ; 0.43.0.0 (2026-08-06): LOCATE THE CLOSURE. Read BAR2 + RamBase at three
 ; points and flush the record BEFORE each read, so a boot that dies inside a
 ; probe says which probe it died in.
@@ -633,7 +682,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.43.0.0
+DriverVer = 08/06/2026,0.44.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

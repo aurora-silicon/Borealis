@@ -1056,10 +1056,33 @@ AppleBcmWifiPlanTcmAccess(const struct apple_bcm_wifi_tcm_bounds *Bounds,
 }
 
 enum apple_bcm_wifi_tcm_backend
-AppleBcmWifiSelectTcmBackend(const struct apple_bcm_wifi_tcm_bounds *Bounds)
+AppleBcmWifiSelectTcmBackend(const struct apple_bcm_wifi_tcm_bounds *Bounds,
+                             int BackplanePermitted)
 {
     if (Bounds == NULL || Bounds->ram_size == 0u)
         return APPLE_BCM_WIFI_TCM_BACKEND_NONE;
+
+    /*
+     * THE BACKPLANE ROUTE DOES NOT NEED THE BAR2 GRANT (0.44.0.0).
+     *
+     * It reaches SRAM through BAR0's 4 KiB dynamic window, so BAR2's length
+     * -- and BAR2's decode, which is what has killed this machine eleven
+     * times -- is not a precondition for it. The only geometry it needs is a
+     * RAM window that was actually derived from the memory core.
+     *
+     * MEASURED 2026-08-06 in m1n1, after the sys_mem edge, BOTH DIRECTIONS:
+     * a word written through the BAR0 window is visible through BAR2, and a
+     * word written through BAR2 is visible through the window. One memory,
+     * two coherent paths. The +0x11084 abort family that got this route
+     * disabled was a COLD-CHIP artifact -- the same "before the edge"
+     * distinction that explains every other dead-vs-live result on this part.
+     */
+    if (BackplanePermitted) {
+        if (!Bounds->window_proven)
+            return APPLE_BCM_WIFI_TCM_BACKEND_NONE;
+        return APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE;
+    }
+
     if (!AppleBcmWifiPlanTcmAccess(Bounds, Bounds->ram_base, Bounds->ram_size,
                                    NULL))
         return APPLE_BCM_WIFI_TCM_BACKEND_NONE;

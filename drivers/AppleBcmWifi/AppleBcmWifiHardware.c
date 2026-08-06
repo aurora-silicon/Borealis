@@ -4803,22 +4803,82 @@ AppleBcmWifiHwProbeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     struct apple_bcm_wifi_tcm_bounds bounds;
     enum apple_bcm_wifi_tcm_backend backend;
+    BOOLEAN backplaneRoute;
 
-    /* Retain old knobs as telemetry only. Neither route can override the
-     * native BAR2 selection, and no cold BAR0 RAM access is issued. */
     Context->StartTelemetry.firmware_aperture_probe_enabled =
         AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_APERTURE_PROBE,
                                          0u);
-    Context->StartTelemetry.tcm_backplane_enabled =
-        AppleBcmWifiHwReadParameterUlong(APPLE_BCM_WIFI_REG_BACKPLANE_ROUTE,
-                                         0u);
+    /*
+     * ==================================================================
+     * TcmBackplaneRoute IS A REAL SELECTOR AGAIN, AND IT DEFAULTS ON.
+     * ==================================================================
+     *
+     * MEASURED 2026-08-06 in m1n1, after the sys_mem edge, both directions:
+     * a word written through the BAR0 4 KiB window is visible through BAR2,
+     * and a word written through BAR2 is visible through the window. Same
+     * memory, two coherent paths.
+     *
+     * The backplane route never issues a BAR2 transaction. BAR2 is the only
+     * thing that has ever taken this machine down -- eleven times -- so with
+     * a working alternative in hand the default flips: the download goes
+     * through the window, and direct BAR2 becomes the opt-in.
+     *
+     * Set TcmBackplaneRoute = 0 to take the direct BAR2 route instead (which
+     * then still honours TcmDirectArmed and runs the three-point bisect).
+     */
+    backplaneRoute = AppleBcmWifiHwReadParameterUlong(
+                         APPLE_BCM_WIFI_REG_BACKPLANE_ROUTE, 1u) != 0u;
+    Context->StartTelemetry.tcm_backplane_enabled = backplaneRoute ? 1u : 0u;
     Context->StartTelemetry.tcm_probe_refuted = 1u;
 
     bounds.bar2_length = (uint32_t)Context->Bar2Length;
     bounds.ram_base = hw->RamBase;
     bounds.ram_size = hw->RamSize;
     bounds.window_proven = hw->TcmWindowProven ? 1 : 0;
-    backend = AppleBcmWifiSelectTcmBackend(&bounds);
+    backend = AppleBcmWifiSelectTcmBackend(&bounds, backplaneRoute);
+
+    /* Taken once, here, before any gate can return: a boot that REFUSES is
+     * the case this sample exists for, so every exit from this function must
+     * carry it. */
+    AppleBcmWifiHwSamplePowerDomain(Context,
+                                    APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD);
+
+    /*
+     * The edge is the precondition for BOTH routes. The +0x11084 abort
+     * family that got the backplane route disabled was a cold-chip artifact,
+     * and "cold" on this part means "before the sys_mem reset->up edge".
+     */
+    if (Context->StartTelemetry.d0_sys_mem_edge_performed == 0u &&
+        Context->StartTelemetry.tcm_reedge_performed == 0u) {
+        Context->StartTelemetry.download_reached =
+            APPLE_BCM_WIFI_DOWNLOAD_REFUSED_UNARMED;
+        Context->StartTelemetry.tcm_gate =
+            (uint32_t)APPLE_BCM_WIFI_TCM_GATE_DIRECT_NOT_ARMED;
+        Context->StartTelemetry.firmware_signed_step =
+            (uint32_t)APPLE_BCM_WIFI_SIGNED_STEP_TCM_DECODE_UNPROVEN;
+        AppleBcmWifiHwPublishTelemetryNow(Context);
+        HW_LOG(DPFLTR_ERROR_LEVEL, "%s",
+               "refusing every TCM route: the sys_mem reset->up edge did not "
+               "complete this boot, and on this part 'cold' means exactly "
+               "that\n");
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (backend == APPLE_BCM_WIFI_TCM_BACKEND_BACKPLANE) {
+        hw->TcmBackend = (ULONG)backend;
+        Context->StartTelemetry.tcm_backend = (uint32_t)hw->TcmBackend;
+        Context->StartTelemetry.tcm_gate =
+            (uint32_t)APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_PROVEN;
+        Context->StartTelemetry.firmware_signed_step = 0u;
+        HW_LOG(DPFLTR_INFO_LEVEL,
+               "TCM route: BAR0 4-KiB backplane window over RAM "
+               "[0x%08lx,0x%08lx), backplane base 0x%08lx. No BAR2 "
+               "transaction will be issued\n",
+               hw->RamBase, hw->RamBase + hw->RamSize,
+               (ULONG)hw->TcmBackplaneBase);
+        return STATUS_SUCCESS;
+    }
+
     if (backend != APPLE_BCM_WIFI_TCM_BACKEND_BAR2) {
         Context->StartTelemetry.tcm_gate =
             (uint32_t)APPLE_BCM_WIFI_TCM_GATE_OUTSIDE_GRANT;
@@ -4852,8 +4912,6 @@ AppleBcmWifiHwProbeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * that costs nothing still returns the measurement this version exists
      * to take.
      */
-    AppleBcmWifiHwSamplePowerDomain(Context,
-                                    APPLE_BCM_WIFI_POWER_SLOT_PREDOWNLOAD);
     /*
      * 0.41.0.0: the precondition is a MEASURED EDGE, not a knob and not
      * upstream precedent. AppleBcmWifiHwRearmSysMemDecoderForD0() only sets
@@ -4866,20 +4924,6 @@ AppleBcmWifiHwProbeTcmAperture(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * whose purpose is machine stability rather than radio bring-up. Its
      * default is now 1, because the edge is measured rather than assumed.
      */
-    if (Context->StartTelemetry.d0_sys_mem_edge_performed == 0u) {
-        Context->StartTelemetry.download_reached =
-            APPLE_BCM_WIFI_DOWNLOAD_REFUSED_UNARMED;
-        Context->StartTelemetry.tcm_gate =
-            (uint32_t)APPLE_BCM_WIFI_TCM_GATE_DIRECT_NOT_ARMED;
-        AppleBcmWifiSetBackplaneDetail(
-            Context, APPLE_BCM_WIFI_BACKPLANE_TCM_DECODE_UNPROVEN);
-        AppleBcmWifiHwPublishTelemetryNow(Context);
-        HW_LOG(DPFLTR_ERROR_LEVEL, "%s",
-               "refusing the direct BAR2 route: the sys_mem reset->up edge "
-               "did not complete this boot, and that edge is the only thing "
-               "ever observed to make this aperture decode\n");
-        return STATUS_DEVICE_NOT_READY;
-    }
     if (AppleBcmWifiHwReadParameterUlong(
             APPLE_BCM_WIFI_REG_TCM_DIRECT_ARMED, 1u) == 0u) {
         Context->StartTelemetry.download_reached =
