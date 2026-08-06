@@ -23,7 +23,8 @@ CFLAGS := -std=c99 -O2 -Wall -Wextra -mconsole
 
 all: vkprobe-x64.exe vkprobe-arm64.exe d3dprobe-x64.exe d3dprobe-arm64.exe \
      d3dcompute-x64.exe d3dcompute-arm64.exe \
-     d3dgolden-x64.exe d3dgolden-arm64.exe icdprobe-x64.exe icdprobe-arm64.exe
+     d3dgolden-x64.exe d3dgolden-arm64.exe icdprobe-x64.exe icdprobe-arm64.exe \
+     d3d11probe-x64.exe d3d11probe-arm64.exe
 
 vkprobe-x64.exe: vkprobe.c
 	$(CC_X64) $(CFLAGS) -o $@ $< -lkernel32
@@ -75,11 +76,27 @@ d3dgolden-arm64.exe: d3dgolden.c
 	$(CC_ARM64) $(CFLAGS) -o $@ $< -ldxguid -lole32
 	$(STRIP) $@
 
+# d3d11probe: the D3D11 rung of the same ladder, over an app-local DXVK. It
+# LoadLibrary's the *sibling* dxgi.dll and d3d11.dll by absolute path so a pass
+# cannot silently come from Microsoft's D3D11, and it compiles its shaders at
+# runtime through d3dcompiler_47.dll (also LoadLibrary'd, so its absence is a
+# clean diagnostic rather than a launch failure). --control-warp runs the same
+# oracle against Microsoft D3D11 + WARP, which is what makes a pass here
+# self-validating: the probe is proven able to fail and able to pass.
+d3d11probe-x64.exe: d3d11probe.c
+	$(CC_X64) $(CFLAGS) -o $@ $< -ldxguid -luuid
+	$(STRIP) $@
+
+d3d11probe-arm64.exe: d3d11probe.c
+	$(CC_ARM64) $(CFLAGS) -o $@ $< -ldxguid -luuid
+	$(STRIP) $@
+
 check: all
 	@test -x "$(OBJDUMP)" || { echo "FAIL: llvm-objdump not executable: $(OBJDUMP)"; exit 1; }
 	@for f in vkprobe-x64.exe vkprobe-arm64.exe d3dprobe-x64.exe d3dprobe-arm64.exe \
 	          d3dcompute-x64.exe d3dcompute-arm64.exe \
-     d3dgolden-x64.exe d3dgolden-arm64.exe icdprobe-x64.exe icdprobe-arm64.exe; do \
+     d3dgolden-x64.exe d3dgolden-arm64.exe icdprobe-x64.exe icdprobe-arm64.exe \
+     d3d11probe-x64.exe d3d11probe-arm64.exe; do \
 	  echo "== $$f"; file $$f; \
 	  $(OBJDUMP) -p $$f | grep -i 'DLL Name' | sed 's/^/   /'; \
 	  if $(OBJDUMP) -p $$f | grep -qiE 'libwinpthread|libgcc|libstdc\+\+|libc\+\+|libunwind|libssp'; then \
@@ -93,6 +110,7 @@ clean:
 	rm -f vkprobe-x64.exe vkprobe-arm64.exe d3dprobe-x64.exe d3dprobe-arm64.exe \
 	      d3dcompute-x64.exe d3dcompute-arm64.exe \
 	      d3dgolden-x64.exe d3dgolden-arm64.exe \
-	      icdprobe-x64.exe icdprobe-arm64.exe
+	      icdprobe-x64.exe icdprobe-arm64.exe \
+	      d3d11probe-x64.exe d3d11probe-arm64.exe
 
 .PHONY: all check clean

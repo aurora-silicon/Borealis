@@ -1,0 +1,594 @@
+/*
+ * vkcompute -- run a real SPIR-V compute shader on the GPU, headlessly, and
+ * verify the result numerically.
+ *
+ * vkprobe proves the Vulkan loader finds the ICD and can enumerate it. That is
+ * a long way short of proving the GPU executes anything: enumeration is served
+ * almost entirely from properties the driver already knows, and a driver whose
+ * command submission is broken enumerates exactly as prettily as one that
+ * works. This program closes that gap. It is the Vulkan counterpart of
+ * gpu/vkprobe/d3dcompute.c.
+ *
+ * It creates no window and no surface, links only against kernel32 + the UCRT,
+ * and resolves every Vulkan entry point via LoadLibraryA("vulkan-1.dll") +
+ * vkGetInstanceProcAddr. The full path exercised is:
+ *
+ *   instance -> physical device -> logical device with a COMPUTE queue
+ *   -> host-visible staging buffer, device-local storage buffers
+ *   -> SPIR-V shader module -> descriptor set layout/pool/set
+ *   -> pipeline layout with a push constant -> compute pipeline
+ *   -> command buffer: copy(host->device), barrier, dispatch, barrier,
+ *      copy(device->host), barrier
+ *   -> vkQueueSubmit with a fence -> vkWaitForFences -> map and CHECK
+ *
+ * The check is exhaustive: every element of out[i] == in[i] * 2 + 1 is
+ * compared, and the first mismatch is printed with index, expected and actual.
+ *
+ * Exit codes are distinct so a caller can tell failures apart:
+ *    0 pass
+ *    2 vulkan-1.dll would not load
+ *    3 a required entry point was missing
+ *    4 vkCreateInstance failed
+ *    5 physical-device enumeration failed, or zero devices
+ *    6 no compute-capable queue family
+ *    7 vkCreateDevice failed
+ *    8 buffer creation / memory allocation / no suitable memory type
+ *    9 shader module, descriptor or pipeline creation failed
+ *   10 command buffer recording or vkQueueSubmit failed
+ *   11 the fence never signalled (GPU hang or lost submission)
+ *   12 mapping the readback buffer failed
+ *   13 THE COMPUTED VALUES WERE WRONG  <-- the interesting failure
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "vkmini.h"
+#include "vkcompute_comp.h"   /* static const uint32_t vkcompute_spv[] */
+
+#define NUM_ELEMS   4096u     /* 64 workgroups of 64 invocations */
+#define LOCAL_SIZE  64u
+#define FENCE_TIMEOUT_NS  10000000000ULL   /* 10 s */
+
+/* ---- timing ------------------------------------------------------------ */
+static LARGE_INTEGER g_freq;
+static double now_ms(void)
+{
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)g_freq.QuadPart;
+}
+
+/* ---- entry points ------------------------------------------------------ */
+static PFN_vkGetInstanceProcAddr gipa;
+static VkInstance g_inst;
+
+#define GET(name) \
+    pfn_##name = (PFN_##name)(void *)gipa(g_inst, #name); \
+    if (!pfn_##name) { printf("FAIL: entry point missing: %s\n", #name); return 3; }
+
+#define DECL(name) static PFN_##name pfn_##name
+DECL(vkCreateInstance); DECL(vkDestroyInstance);
+DECL(vkEnumeratePhysicalDevices); DECL(vkGetPhysicalDeviceProperties);
+DECL(vkGetPhysicalDeviceMemoryProperties);
+DECL(vkGetPhysicalDeviceQueueFamilyProperties);
+DECL(vkCreateDevice); DECL(vkDestroyDevice); DECL(vkGetDeviceQueue);
+DECL(vkCreateBuffer); DECL(vkDestroyBuffer); DECL(vkGetBufferMemoryRequirements);
+DECL(vkAllocateMemory); DECL(vkFreeMemory); DECL(vkBindBufferMemory);
+DECL(vkMapMemory); DECL(vkUnmapMemory);
+DECL(vkCreateShaderModule); DECL(vkDestroyShaderModule);
+DECL(vkCreateDescriptorSetLayout); DECL(vkCreatePipelineLayout);
+DECL(vkCreateComputePipelines); DECL(vkDestroyPipeline);
+DECL(vkCreateDescriptorPool); DECL(vkAllocateDescriptorSets);
+DECL(vkUpdateDescriptorSets);
+DECL(vkCreateCommandPool); DECL(vkAllocateCommandBuffers);
+DECL(vkBeginCommandBuffer); DECL(vkEndCommandBuffer);
+DECL(vkCmdBindPipeline); DECL(vkCmdBindDescriptorSets); DECL(vkCmdPushConstants);
+DECL(vkCmdDispatch); DECL(vkCmdCopyBuffer); DECL(vkCmdPipelineBarrier);
+DECL(vkCreateFence); DECL(vkWaitForFences); DECL(vkQueueSubmit);
+DECL(vkDeviceWaitIdle);
+#undef DECL
+
+/* ---- helpers ----------------------------------------------------------- */
+static VkPhysicalDeviceMemoryProperties g_memprops;
+
+/* Pick a memory type satisfying memoryTypeBits that has all of `want` set.
+ * Returns UINT32_MAX when none exists. */
+static uint32_t find_memtype(uint32_t bits, uint32_t want)
+{
+    for (uint32_t i = 0; i < g_memprops.memoryTypeCount; i++)
+        if ((bits & (1u << i)) &&
+            (g_memprops.memoryTypes[i].propertyFlags & want) == want)
+            return i;
+    return 0xFFFFFFFFu;
+}
+
+struct buf {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    uint32_t memtype;
+};
+
+static int make_buffer(VkDevice dev, VkDeviceSize size, uint32_t usage,
+                       uint32_t want_props, uint32_t fallback_props,
+                       struct buf *out, const char *what)
+{
+    VkBufferCreateInfo bci;
+    memset(&bci, 0, sizeof bci);
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = size;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkResult r = pfn_vkCreateBuffer(dev, &bci, NULL, &out->buffer);
+    if (r != VK_SUCCESS) {
+        printf("FAIL: vkCreateBuffer(%s) -> %s\n", what, vkres(r));
+        return 0;
+    }
+
+    VkMemoryRequirements mr;
+    memset(&mr, 0, sizeof mr);
+    pfn_vkGetBufferMemoryRequirements(dev, out->buffer, &mr);
+
+    uint32_t idx = find_memtype(mr.memoryTypeBits, want_props);
+    if (idx == 0xFFFFFFFFu && fallback_props)
+        idx = find_memtype(mr.memoryTypeBits, fallback_props);
+    if (idx == 0xFFFFFFFFu) {
+        printf("FAIL: no memory type for %s (bits=0x%08x want=0x%x)\n",
+               what, mr.memoryTypeBits, want_props);
+        return 0;
+    }
+    out->memtype = idx;
+
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof mai);
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = idx;
+    r = pfn_vkAllocateMemory(dev, &mai, NULL, &out->memory);
+    if (r != VK_SUCCESS) {
+        printf("FAIL: vkAllocateMemory(%s, %llu B) -> %s\n", what,
+               (unsigned long long)mr.size, vkres(r));
+        return 0;
+    }
+    r = pfn_vkBindBufferMemory(dev, out->buffer, out->memory, 0);
+    if (r != VK_SUCCESS) {
+        printf("FAIL: vkBindBufferMemory(%s) -> %s\n", what, vkres(r));
+        return 0;
+    }
+    printf("  %-10s %6llu B  memtype %u (flags 0x%x)  align %llu\n", what,
+           (unsigned long long)mr.size, idx,
+           g_memprops.memoryTypes[idx].propertyFlags,
+           (unsigned long long)mr.alignment);
+    return 1;
+}
+
+static void barrier_buf(VkCommandBuffer cb, VkBuffer b,
+                        uint32_t srcStage, uint32_t dstStage,
+                        uint32_t srcAccess, uint32_t dstAccess)
+{
+    VkBufferMemoryBarrier bmb;
+    memset(&bmb, 0, sizeof bmb);
+    bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    bmb.srcAccessMask = srcAccess;
+    bmb.dstAccessMask = dstAccess;
+    bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bmb.buffer = b;
+    bmb.offset = 0;
+    bmb.size = VK_WHOLE_SIZE;
+    pfn_vkCmdPipelineBarrier(cb, srcStage, dstStage, 0, 0, NULL, 1, &bmb, 0, NULL);
+}
+
+/* ---- main -------------------------------------------------------------- */
+int main(int argc, char **argv)
+{
+    int verbose = 0;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose")) verbose = 1;
+
+    QueryPerformanceFrequency(&g_freq);
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    printf("vkcompute -- SPIR-V compute execution + numerical verification\n");
+    printf("workload: out[i] = in[i] * 2 + 1, %u elements, local_size_x=%u\n\n",
+           NUM_ELEMS, LOCAL_SIZE);
+
+    double t0 = now_ms();
+
+    HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    if (!vk) { printf("FAIL: LoadLibraryA(vulkan-1.dll) err=%lu\n", GetLastError()); return 2; }
+    char path[MAX_PATH] = {0};
+    GetModuleFileNameA(vk, path, MAX_PATH);
+    printf("loader: %s\n", path);
+
+    gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr");
+    if (!gipa) { printf("FAIL: no vkGetInstanceProcAddr\n"); return 3; }
+
+    GET(vkCreateInstance);
+
+    VkApplicationInfo app;
+    memset(&app, 0, sizeof app);
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "vkcompute";
+    app.apiVersion = VK_API_VERSION_1_0;
+
+    VkInstanceCreateInfo ici;
+    memset(&ici, 0, sizeof ici);
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+
+    VkResult r = pfn_vkCreateInstance(&ici, NULL, &g_inst);
+    if (r != VK_SUCCESS) { printf("FAIL: vkCreateInstance -> %s\n", vkres(r)); return 4; }
+    double t_inst = now_ms();
+    printf("instance: created (%.1f ms)\n", t_inst - t0);
+
+    GET(vkDestroyInstance);
+    GET(vkEnumeratePhysicalDevices);
+    GET(vkGetPhysicalDeviceProperties);
+    GET(vkGetPhysicalDeviceMemoryProperties);
+    GET(vkGetPhysicalDeviceQueueFamilyProperties);
+    GET(vkCreateDevice);
+
+    uint32_t n = 0;
+    r = pfn_vkEnumeratePhysicalDevices(g_inst, &n, NULL);
+    if (r != VK_SUCCESS) { printf("FAIL: vkEnumeratePhysicalDevices -> %s\n", vkres(r)); return 5; }
+    if (n == 0) { printf("FAIL: zero physical devices\n"); return 5; }
+    if (n > 8) n = 8;
+    VkPhysicalDevice pds[8];
+    r = pfn_vkEnumeratePhysicalDevices(g_inst, &n, pds);
+    if (r != VK_SUCCESS) { printf("FAIL: vkEnumeratePhysicalDevices(fill) -> %s\n", vkres(r)); return 5; }
+
+    VkPhysicalDevice pd = pds[0];
+    VkPhysicalDeviceProperties_local props;
+    memset(&props, 0, sizeof props);
+    pfn_vkGetPhysicalDeviceProperties(pd, &props);
+    printf("device: %s (apiVersion %u.%u.%u, driverVer 0x%08x)\n", props.deviceName,
+           (props.apiVersion >> 22) & 0x7f, (props.apiVersion >> 12) & 0x3ff,
+           props.apiVersion & 0xfff, props.driverVersion);
+
+    uint32_t qn = 0;
+    pfn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, NULL);
+    if (qn > 16) qn = 16;
+    VkQueueFamilyProperties qf[16];
+    memset(qf, 0, sizeof qf);
+    pfn_vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, qf);
+
+    uint32_t qfi = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < qn; i++)
+        if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qfi = i; break; }
+    if (qfi == 0xFFFFFFFFu) { printf("FAIL: no compute-capable queue family\n"); return 6; }
+    printf("queue family: %u (flags 0x%x, count %u)\n", qfi, qf[qfi].queueFlags,
+           qf[qfi].queueCount);
+
+    memset(&g_memprops, 0, sizeof g_memprops);
+    pfn_vkGetPhysicalDeviceMemoryProperties(pd, &g_memprops);
+    if (verbose) {
+        printf("memory types: %u\n", g_memprops.memoryTypeCount);
+        for (uint32_t i = 0; i < g_memprops.memoryTypeCount; i++)
+            printf("  [%u] heap %u flags 0x%x%s%s%s%s\n", i,
+                   g_memprops.memoryTypes[i].heapIndex,
+                   g_memprops.memoryTypes[i].propertyFlags,
+                   (g_memprops.memoryTypes[i].propertyFlags & 1) ? " DEVICE_LOCAL" : "",
+                   (g_memprops.memoryTypes[i].propertyFlags & 2) ? " HOST_VISIBLE" : "",
+                   (g_memprops.memoryTypes[i].propertyFlags & 4) ? " HOST_COHERENT" : "",
+                   (g_memprops.memoryTypes[i].propertyFlags & 8) ? " HOST_CACHED" : "");
+    }
+
+    /* --- logical device with one compute queue --- */
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo dqci;
+    memset(&dqci, 0, sizeof dqci);
+    dqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    dqci.queueFamilyIndex = qfi;
+    dqci.queueCount = 1;
+    dqci.pQueuePriorities = &prio;
+
+    VkDeviceCreateInfo dci;
+    memset(&dci, 0, sizeof dci);
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &dqci;
+
+    VkDevice dev = NULL;
+    double t_a = now_ms();
+    r = pfn_vkCreateDevice(pd, &dci, NULL, &dev);
+    if (r != VK_SUCCESS) { printf("FAIL: vkCreateDevice -> %s\n", vkres(r)); return 7; }
+    printf("logical device: created (%.1f ms)\n", now_ms() - t_a);
+
+    GET(vkDestroyDevice); GET(vkGetDeviceQueue); GET(vkDeviceWaitIdle);
+    GET(vkCreateBuffer); GET(vkDestroyBuffer); GET(vkGetBufferMemoryRequirements);
+    GET(vkAllocateMemory); GET(vkFreeMemory); GET(vkBindBufferMemory);
+    GET(vkMapMemory); GET(vkUnmapMemory);
+    GET(vkCreateShaderModule); GET(vkDestroyShaderModule);
+    GET(vkCreateDescriptorSetLayout); GET(vkCreatePipelineLayout);
+    GET(vkCreateComputePipelines); GET(vkDestroyPipeline);
+    GET(vkCreateDescriptorPool); GET(vkAllocateDescriptorSets);
+    GET(vkUpdateDescriptorSets);
+    GET(vkCreateCommandPool); GET(vkAllocateCommandBuffers);
+    GET(vkBeginCommandBuffer); GET(vkEndCommandBuffer);
+    GET(vkCmdBindPipeline); GET(vkCmdBindDescriptorSets); GET(vkCmdPushConstants);
+    GET(vkCmdDispatch); GET(vkCmdCopyBuffer); GET(vkCmdPipelineBarrier);
+    GET(vkCreateFence); GET(vkWaitForFences); GET(vkQueueSubmit);
+
+    VkQueue queue = NULL;
+    pfn_vkGetDeviceQueue(dev, qfi, 0, &queue);
+    if (!queue) { printf("FAIL: vkGetDeviceQueue returned NULL\n"); return 7; }
+
+    /* --- buffers ---
+     * host staging in/out are HOST_VISIBLE|HOST_COHERENT; the two storage
+     * buffers ask for DEVICE_LOCAL first. On a UMA part they may resolve to
+     * the same memory type, which is fine -- the vkCmdCopyBuffer calls are
+     * still real GPU transfers and still exercise the submit path. */
+    const VkDeviceSize bytes = (VkDeviceSize)NUM_ELEMS * sizeof(uint32_t);
+    struct buf hostIn, hostOut, devIn, devOut;
+    memset(&hostIn, 0, sizeof hostIn); memset(&hostOut, 0, sizeof hostOut);
+    memset(&devIn, 0, sizeof devIn);   memset(&devOut, 0, sizeof devOut);
+
+    printf("buffers:\n");
+    const uint32_t HOSTVIS = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!make_buffer(dev, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                     HOSTVIS, 0, &hostIn, "hostIn") ||
+        !make_buffer(dev, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     HOSTVIS, 0, &hostOut, "hostOut") ||
+        !make_buffer(dev, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, HOSTVIS, &devIn, "devIn") ||
+        !make_buffer(dev, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, HOSTVIS, &devOut, "devOut"))
+        return 8;
+
+    /* Fill the input, and poison the readback buffer. The poison matters: if
+     * the GPU never runs, the mismatch report shows 0xDEADBEEF rather than a
+     * plausible-looking zero, which distinguishes "did not execute" from
+     * "executed wrongly". */
+    uint32_t *pin = NULL, *pout = NULL;
+    r = pfn_vkMapMemory(dev, hostIn.memory, 0, VK_WHOLE_SIZE, 0, (void **)&pin);
+    if (r != VK_SUCCESS) { printf("FAIL: vkMapMemory(hostIn) -> %s\n", vkres(r)); return 8; }
+    for (uint32_t i = 0; i < NUM_ELEMS; i++) pin[i] = i;
+    pfn_vkUnmapMemory(dev, hostIn.memory);
+
+    r = pfn_vkMapMemory(dev, hostOut.memory, 0, VK_WHOLE_SIZE, 0, (void **)&pout);
+    if (r != VK_SUCCESS) { printf("FAIL: vkMapMemory(hostOut) -> %s\n", vkres(r)); return 8; }
+    for (uint32_t i = 0; i < NUM_ELEMS; i++) pout[i] = 0xDEADBEEFu;
+    pfn_vkUnmapMemory(dev, hostOut.memory);
+
+    /* --- shader module + descriptors + pipeline --- */
+    VkShaderModuleCreateInfo smci;
+    memset(&smci, 0, sizeof smci);
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = sizeof vkcompute_spv;
+    smci.pCode = vkcompute_spv;
+    VkShaderModule sm = 0;
+    t_a = now_ms();
+    r = pfn_vkCreateShaderModule(dev, &smci, NULL, &sm);
+    if (r != VK_SUCCESS) { printf("FAIL: vkCreateShaderModule -> %s\n", vkres(r)); return 9; }
+    printf("shader module: created from %u bytes of SPIR-V (%.1f ms)\n",
+           (unsigned)sizeof vkcompute_spv, now_ms() - t_a);
+
+    VkDescriptorSetLayoutBinding bind[2];
+    memset(bind, 0, sizeof bind);
+    for (int i = 0; i < 2; i++) {
+        bind[i].binding = (uint32_t)i;
+        bind[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bind[i].descriptorCount = 1;
+        bind[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dslci;
+    memset(&dslci, 0, sizeof dslci);
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.bindingCount = 2;
+    dslci.pBindings = bind;
+    VkDescriptorSetLayout dsl = 0;
+    r = pfn_vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl);
+    if (r != VK_SUCCESS) { printf("FAIL: vkCreateDescriptorSetLayout -> %s\n", vkres(r)); return 9; }
+
+    VkPushConstantRange pcr;
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.offset = 0;
+    pcr.size = sizeof(uint32_t);
+
+    VkPipelineLayoutCreateInfo plci;
+    memset(&plci, 0, sizeof plci);
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &dsl;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    VkPipelineLayout pl = 0;
+    r = pfn_vkCreatePipelineLayout(dev, &plci, NULL, &pl);
+    if (r != VK_SUCCESS) { printf("FAIL: vkCreatePipelineLayout -> %s\n", vkres(r)); return 9; }
+
+    VkComputePipelineCreateInfo cpci;
+    memset(&cpci, 0, sizeof cpci);
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = sm;
+    cpci.stage.pName = "main";
+    cpci.layout = pl;
+    cpci.basePipelineIndex = -1;
+    VkPipeline pipe = 0;
+    t_a = now_ms();
+    r = pfn_vkCreateComputePipelines(dev, 0, 1, &cpci, NULL, &pipe);
+    if (r != VK_SUCCESS) { printf("FAIL: vkCreateComputePipelines -> %s\n", vkres(r)); return 9; }
+    printf("compute pipeline: created (%.1f ms -- SPIR-V is compiled to native ISA here)\n",
+           now_ms() - t_a);
+
+    VkDescriptorPoolSize dps;
+    dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    dps.descriptorCount = 2;
+    VkDescriptorPoolCreateInfo dpci;
+    memset(&dpci, 0, sizeof dpci);
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 1;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &dps;
+    VkDescriptorPool dpool = 0;
+    r = pfn_vkCreateDescriptorPool(dev, &dpci, NULL, &dpool);
+    if (r != VK_SUCCESS) { printf("FAIL: vkCreateDescriptorPool -> %s\n", vkres(r)); return 9; }
+
+    VkDescriptorSetAllocateInfo dsai;
+    memset(&dsai, 0, sizeof dsai);
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = dpool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &dsl;
+    VkDescriptorSet dset = 0;
+    r = pfn_vkAllocateDescriptorSets(dev, &dsai, &dset);
+    if (r != VK_SUCCESS) { printf("FAIL: vkAllocateDescriptorSets -> %s\n", vkres(r)); return 9; }
+
+    VkDescriptorBufferInfo dbi[2];
+    dbi[0].buffer = devIn.buffer;  dbi[0].offset = 0; dbi[0].range = VK_WHOLE_SIZE;
+    dbi[1].buffer = devOut.buffer; dbi[1].offset = 0; dbi[1].range = VK_WHOLE_SIZE;
+    VkWriteDescriptorSet wds[2];
+    memset(wds, 0, sizeof wds);
+    for (int i = 0; i < 2; i++) {
+        wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds[i].dstSet = dset;
+        wds[i].dstBinding = (uint32_t)i;
+        wds[i].descriptorCount = 1;
+        wds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wds[i].pBufferInfo = &dbi[i];
+    }
+    pfn_vkUpdateDescriptorSets(dev, 2, wds, 0, NULL);
+    printf("descriptors: set written (2 storage buffers)\n");
+
+    /* --- command buffer --- */
+    VkCommandPoolCreateInfo cpci2;
+    memset(&cpci2, 0, sizeof cpci2);
+    cpci2.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci2.queueFamilyIndex = qfi;
+    VkCommandPool cpool = 0;
+    r = pfn_vkCreateCommandPool(dev, &cpci2, NULL, &cpool);
+    if (r != VK_SUCCESS) { printf("FAIL: vkCreateCommandPool -> %s\n", vkres(r)); return 10; }
+
+    VkCommandBufferAllocateInfo cbai;
+    memset(&cbai, 0, sizeof cbai);
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = cpool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    VkCommandBuffer cb = NULL;
+    r = pfn_vkAllocateCommandBuffers(dev, &cbai, &cb);
+    if (r != VK_SUCCESS) { printf("FAIL: vkAllocateCommandBuffers -> %s\n", vkres(r)); return 10; }
+
+    VkCommandBufferBeginInfo cbbi;
+    memset(&cbbi, 0, sizeof cbbi);
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    r = pfn_vkBeginCommandBuffer(cb, &cbbi);
+    if (r != VK_SUCCESS) { printf("FAIL: vkBeginCommandBuffer -> %s\n", vkres(r)); return 10; }
+
+    VkBufferCopy copy;
+    copy.srcOffset = 0; copy.dstOffset = 0; copy.size = bytes;
+    pfn_vkCmdCopyBuffer(cb, hostIn.buffer, devIn.buffer, 1, &copy);
+    barrier_buf(cb, devIn.buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+    pfn_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    pfn_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &dset, 0, NULL);
+    uint32_t nelem = NUM_ELEMS;
+    pfn_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof nelem, &nelem);
+    pfn_vkCmdDispatch(cb, NUM_ELEMS / LOCAL_SIZE, 1, 1);
+
+    barrier_buf(cb, devOut.buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    pfn_vkCmdCopyBuffer(cb, devOut.buffer, hostOut.buffer, 1, &copy);
+    barrier_buf(cb, hostOut.buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+
+    r = pfn_vkEndCommandBuffer(cb);
+    if (r != VK_SUCCESS) { printf("FAIL: vkEndCommandBuffer -> %s\n", vkres(r)); return 10; }
+    printf("command buffer: recorded (copy -> dispatch %u x %u -> copy)\n",
+           NUM_ELEMS / LOCAL_SIZE, LOCAL_SIZE);
+
+    /* --- submit + fence --- */
+    VkFenceCreateInfo fci;
+    memset(&fci, 0, sizeof fci);
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = 0;
+    r = pfn_vkCreateFence(dev, &fci, NULL, &fence);
+    if (r != VK_SUCCESS) { printf("FAIL: vkCreateFence -> %s\n", vkres(r)); return 10; }
+
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof si);
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+
+    double t_sub = now_ms();
+    r = pfn_vkQueueSubmit(queue, 1, &si, fence);
+    if (r != VK_SUCCESS) { printf("FAIL: vkQueueSubmit -> %s\n", vkres(r)); return 10; }
+    printf("submit: accepted (%.2f ms)\n", now_ms() - t_sub);
+
+    double t_wait = now_ms();
+    r = pfn_vkWaitForFences(dev, 1, &fence, 1, FENCE_TIMEOUT_NS);
+    double t_done = now_ms();
+    if (r == VK_TIMEOUT) {
+        printf("FAIL: fence never signalled after %.0f ms -- GPU hang or lost submission\n",
+               t_done - t_wait);
+        return 11;
+    }
+    if (r != VK_SUCCESS) { printf("FAIL: vkWaitForFences -> %s\n", vkres(r)); return 11; }
+    printf("fence: signalled after %.2f ms -- GPU work complete\n\n", t_done - t_wait);
+
+    /* --- verify --- */
+    r = pfn_vkMapMemory(dev, hostOut.memory, 0, VK_WHOLE_SIZE, 0, (void **)&pout);
+    if (r != VK_SUCCESS) { printf("FAIL: vkMapMemory(hostOut, readback) -> %s\n", vkres(r)); return 12; }
+
+    uint32_t bad = 0;
+    uint32_t first_bad = 0, first_got = 0, first_want = 0;
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < NUM_ELEMS; i++) {
+        uint32_t want = i * 2u + 1u;
+        sum += pout[i];
+        if (pout[i] != want) {
+            if (bad == 0) { first_bad = i; first_got = pout[i]; first_want = want; }
+            bad++;
+        }
+    }
+
+    printf("first 8 : ");
+    for (uint32_t i = 0; i < 8; i++) printf("%u ", pout[i]);
+    printf("\nlast  4 : ");
+    for (uint32_t i = NUM_ELEMS - 4; i < NUM_ELEMS; i++) printf("%u ", pout[i]);
+    /* sum(2i+1) for i in [0,N) == N*N */
+    printf("\nchecksum: %llu (expected %llu)\n\n", (unsigned long long)sum,
+           (unsigned long long)((uint64_t)NUM_ELEMS * NUM_ELEMS));
+
+    if (bad) {
+        printf("  first mismatch at index %u: got %u (0x%08x), expected %u\n",
+               first_bad, first_got, first_got, first_want);
+        if (first_got == 0xDEADBEEFu)
+            printf("  value is the poison pattern -- the GPU never wrote this buffer\n");
+        printf("FAIL: %u/%u elements wrong\n", bad, NUM_ELEMS);
+        return 13;
+    }
+
+    pfn_vkUnmapMemory(dev, hostOut.memory);
+    printf("PASS: all %u elements correct (out[i] == in[i] * 2 + 1)\n", NUM_ELEMS);
+    printf("total: %.1f ms\n", now_ms() - t0);
+
+    pfn_vkDeviceWaitIdle(dev);
+    pfn_vkDestroyPipeline(dev, pipe, NULL);
+    pfn_vkDestroyShaderModule(dev, sm, NULL);
+    pfn_vkDestroyBuffer(dev, hostIn.buffer, NULL);
+    pfn_vkDestroyBuffer(dev, hostOut.buffer, NULL);
+    pfn_vkDestroyBuffer(dev, devIn.buffer, NULL);
+    pfn_vkDestroyBuffer(dev, devOut.buffer, NULL);
+    pfn_vkFreeMemory(dev, hostIn.memory, NULL);
+    pfn_vkFreeMemory(dev, hostOut.memory, NULL);
+    pfn_vkFreeMemory(dev, devIn.memory, NULL);
+    pfn_vkFreeMemory(dev, devOut.memory, NULL);
+    pfn_vkDestroyDevice(dev, NULL);
+    pfn_vkDestroyInstance(g_inst, NULL);
+    return 0;
+}
