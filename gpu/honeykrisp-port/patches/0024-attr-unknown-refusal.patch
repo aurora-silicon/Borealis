@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sat, 8 Aug 2026 09:00:00 -0400
+Subject: [PATCH] asahi/win: report the attribute-unknown refusal from the
+ physical readers
+
+0023's shader probe took the machine down. The KMD's probe path was a copy of
+the CDM read with one line dropped: the cache-attribute match. It mapped a
+write-combining BO page as cached, which on ARM64 is an attribute alias, and
+Windows bugchecked and PSCI-reset the box (ESR EC 0x17, an SMC) rather than
+returning a wrong read.
+
+The KMD side is fixed by construction -- both dumps now go through one
+fail-closed reader that refuses when the owning BO, and therefore the
+attribute the page already carries, cannot be established. There is exactly
+one MmMapIoSpaceEx call in the driver now, and no code path defaults the
+attribute.
+
+This is the userspace half: surface AGXKMD_DIAG_CDM_ATTR_UNKNOWN as an
+explicit REFUSAL in both the CDM and shader reporters, distinct from a failed
+read and from an empty one, and stating that nothing is implied about the
+contents.
+
+The rule the status vocabulary already encoded -- a read that did not happen
+must announce itself rather than produce bytes -- extends here to: a read that
+could crash the machine must not be attempted. The worst case for a
+diagnostic is not a misleading dump, it is losing the box.
+
+Diagnostics only.
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index 3a5bea8..b42a4e7 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -700,6 +700,13 @@ ntagx_submit_verify(struct agx_device *dev)
+       case AGXKMD_DIAG_CDM_RANGE_EMPTY:
+          why = "no readable bytes in the page window";
+          break;
++      case AGXKMD_DIAG_CDM_ATTR_UNKNOWN:
++         why = "REFUSED: no binding owns that address, so the page's existing "
++               "cache attribute is unknown. Mapping it under the wrong "
++               "cacheability bugchecks ARM64, so the read was not attempted "
++               "-- this is a refusal, not a failure, and says nothing about "
++               "the contents";
++         break;
+       default:
+          why = "not attempted";
+          break;
+@@ -728,6 +735,12 @@ ntagx_submit_verify(struct agx_device *dev)
+          why = "the stream range is under 4 bytes -- the dispatch describes "
+                "an empty control stream";
+          break;
++      case AGXKMD_DIAG_CDM_ATTR_UNKNOWN:
++         why = "REFUSED: the page's existing cache attribute could not be "
++               "established, and mapping it under the wrong cacheability "
++               "bugchecks ARM64 rather than reading wrong. Nothing is implied "
++               "about the contents";
++         break;
+       case AGXKMD_DIAG_CDM_NOT_ATTEMPTED:
+          why = "not attempted (no compute command carried a stream base)";
+          break;

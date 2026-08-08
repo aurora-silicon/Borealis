@@ -1,0 +1,374 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Thu, 6 Aug 2026 22:00:00 -0400
+Subject: [PATCH] asahi/win: read the KMD's completion-path counters, after the
+ fence and not before
+
+Every hop of the memory path is now closed on hardware -- leaf PTEs
+byte-identical to Asahi's pgtable.rs reference, firmware TTBAT root equal to
+the driver's, the firmware work item materialized and byte-identical across
+eight submissions, a real dispatch in the CDM stream, and both shader BOs
+readable through Mesa's own mapping as dense AGX code. The fence still signals
+and nothing is written.
+
+What is left is the fence's TIMING, and it is the strangest fact in the whole
+investigation: latency is CONSTANT within one process and differs sharply
+across processes -- ~0.02 ms, ~3.2 ms, ~10-15 ms, with eight submissions in a
+single process spanning 3.19-3.30 ms. A GPU doing variable work does not look
+like that. Something whose phase is set once per process or per device state
+does: a timer, a deferred drain, or completions being noticed by something
+other than a per-dispatch interrupt.
+
+Nothing observable could separate "the mailbox interrupt delivers and the
+completion path runs" from "the interrupt never fires and the fence reports
+whatever else noticed". The KMD's own evidence cannot settle it either:
+AgxkmdEvtDeviceD0EntryPostInterruptsEnabled records that IoConnectInterruptEx
+ACCEPTED the line, never that the line asserts. This machine has a documented
+precedent for exactly that gap on a different device -- an analogy that
+predicts the measured signature, not evidence about this driver.
+
+So the driver now counts, unconditionally and before any validation: ISR
+entries, claims, messages and work-item queues; passive drain entries; Event
+ring polls and events; outcome dispatches; and output-syncobj signals split by
+whether a firmware completion event or a host-side failure path produced them
+-- plus the sync-wait pend, timer-arm, timer-fire and completion counts, with
+each completion attributed to the 1 ms poll timer or not. This patch reads
+them.
+
+TWO THINGS ABOUT HOW IT READS THEM, both of which this series has already paid
+for once:
+
+1. THE SAMPLE IS TAKEN AFTER THE FENCE, NEVER BEFORE. The counters are
+   cumulative and submission is asynchronous, so a sample taken when the
+   submit ioctl returns describes the PREVIOUS submission -- a record
+   published before the thing it measures, which reads as "nothing ran"
+   whatever the hardware did. win_submit takes the BEFORE half of a bracket;
+   the AFTER half is the first instruction to run once the wait ioctl returns.
+   The delta between them is what ran while the fence was outstanding. The KMD
+   increments its completion counter before completing the wait request, so
+   this sample cannot outrun its own wait.
+
+2. AN UNWRITTEN BLOCK IS NEVER REPORTED AS ZEROES. Every counter's headline
+   reading is a zero, so the KMD publishes a counters_version word last and
+   this reader compares it for equality before printing anything. Absent, and
+   it says NOT MEASURED and stops. Zero interrupts and no measurement are
+   different findings, and eight values in this project have already been read
+   as measurements while being unmeasured.
+
+NTAGX_FENCE_LOG=1 is its own switch rather than another NTAGX_BO_LOG consumer,
+because the thing being measured is latency and NTAGX_BO_LOG's submit verifier
+polls with Sleep(2) for up to 250 ms inside vkQueueSubmit. Read straight from
+getenv(), because when the symptom is "nothing happened", a flag that was
+never parsed and a thing that never happened look identical.
+
+Diagnostics only; the KMD query is read-only and this adds no state.
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index a67bced..8365495 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -61,6 +61,7 @@
+ #include "kmd_uapi.h"
+ #include "kmd_diag.h"
+ #include "util/macros.h"
++#include "util/simple_mtx.h"
+
+ /*
+  * Cross-check the "byte-identical mirror" claim this file relies on
+@@ -782,6 +783,187 @@ ntagx_submit_verify(struct agx_device *dev)
+    }
+ }
+
++/*
++ * ---------------------------------------------------------------------------
++ * The completion-path counter readout.
++ *
++ * WHAT IT IS FOR. The fence signals and nothing is written, and the fence's
++ * latency is CONSTANT within one process while differing sharply across
++ * processes (~0.02 ms, ~3.2 ms, ~10-15 ms; eight submissions in one process
++ * spanned 3.19-3.30 ms). A GPU doing variable work does not look like that; a
++ * mechanism whose phase is fixed once per process or per device state does --
++ * a timer, a deferred drain, or completions noticed by something other than a
++ * per-dispatch interrupt.
++ *
++ * Nothing observable from userspace could separate "the mailbox interrupt
++ * delivers and the completion path runs" from "the interrupt never fires and
++ * the fence reports whatever else noticed". The KMD's own
++ * AgxkmdEvtDeviceD0EntryPostInterruptsEnabled cannot settle it either: it
++ * records that IoConnectInterruptEx ACCEPTED the line, not that the line ever
++ * asserts. These counters are incremented inside the driver at the top of each
++ * path, before any validation, and are read here.
++ * ---------------------------------------------------------------------------
++ */
++bool
++ntagx_fence_log_enabled(void)
++{
++   static int enabled = -1;
++
++   if (enabled < 0) {
++      const char *v = getenv("NTAGX_FENCE_LOG");
++      enabled = (v && v[0] && v[0] != '0') ? 1 : 0;
++   }
++   return enabled == 1;
++}
++
++/* Previous sample, so every line can carry a delta as well as a total.
++ * `have_previous` is separate from an all-zero sample on purpose: the first
++ * report must not present its absolute values as if they were a delta. */
++static simple_mtx_t ntagx_counter_mtx = SIMPLE_MTX_INITIALIZER;
++static struct agxkmd_diag_submit_query ntagx_counter_previous;
++static bool ntagx_counter_have_previous;
++
++void
++ntagx_completion_counters_report(void *hdev, const char *when)
++{
++   struct agxkmd_diag_submit_query q;
++   struct agxkmd_diag_submit_query p;
++   DWORD returned = 0;
++   bool have_previous;
++
++   if (!ntagx_fence_log_enabled())
++      return;
++
++   memset(&q, 0, sizeof(q));
++   if (!DeviceIoControl((HANDLE)hdev, (DWORD)AGXKMD_DIAG_SUBMIT_QUERY_CTL, &q,
++                        sizeof(q), &q, sizeof(q), &returned, NULL) ||
++       returned != sizeof(q)) {
++      static bool complained;
++      if (!complained) {
++         complained = true;
++         fprintf(stderr,
++                 "NTAGX_FENCE: counters UNAVAILABLE (win32 error %lu). The KMD "
++                 "does not implement this query's current shape -- deploy the "
++                 "matching AppleAgxGpu.sys. NOTHING BELOW IS A MEASUREMENT.\n",
++                 (unsigned long)GetLastError());
++      }
++      return;
++   }
++
++   /*
++    * THE "I WAS NOT TAKEN" GATE. Every counter's headline reading is a zero,
++    * so a block the driver never wrote must never be reported as a block full
++    * of zeroes. counters_version is written last by the KMD and is compared
++    * for equality, not >=: an unrecognised version means the fields do not
++    * mean what this reader thinks they mean.
++    */
++   if (q.counters_version != AGXKMD_DIAG_COUNTERS_VERSION) {
++      static bool complained;
++      if (!complained) {
++         complained = true;
++         fprintf(stderr,
++                 "NTAGX_FENCE: counters NOT MEASURED (counters_version=%u, "
++                 "this reader speaks %u). The driver never wrote the block; "
++                 "its zeroes are absence, not evidence.\n",
++                 (unsigned)q.counters_version,
++                 (unsigned)AGXKMD_DIAG_COUNTERS_VERSION);
++      }
++      return;
++   }
++
++   simple_mtx_lock(&ntagx_counter_mtx);
++   p = ntagx_counter_previous;
++   have_previous = ntagx_counter_have_previous;
++   ntagx_counter_previous = q;
++   ntagx_counter_have_previous = true;
++
++#define D(field) (have_previous ? (q.field - p.field) : 0u)
++
++   fprintf(stderr,
++           "NTAGX_FENCE[%s]: isr=%u(+%u) claims=%u(+%u) msgs=%u(+%u) "
++           "wi_queued=%u(+%u) | drain=%u(+%u) polls=%u(+%u) events=%u(+%u)\n",
++           when, (unsigned)q.isr_entries, D(isr_entries),
++           (unsigned)q.isr_claims, D(isr_claims), (unsigned)q.isr_messages,
++           D(isr_messages), (unsigned)q.isr_workitem_queues,
++           D(isr_workitem_queues), (unsigned)q.interrupt_workitem_entries,
++           D(interrupt_workitem_entries), (unsigned)q.event_drain_polls,
++           D(event_drain_polls), (unsigned)q.event_drain_events,
++           D(event_drain_events));
++   fprintf(stderr,
++           "NTAGX_FENCE[%s]: outcomes=%u(+%u) signals_hw=%u(+%u) "
++           "signals_host=%u(+%u) | pends=%u(+%u) timer_arm=%u(+%u) "
++           "timer_fire=%u(+%u) waits_done=%u(+%u) of_which_timer=%u(+%u) "
++           "flags=0x%02x\n",
++           when, (unsigned)q.outcome_dispatch_entries,
++           D(outcome_dispatch_entries), (unsigned)q.outcome_signals_hardware,
++           D(outcome_signals_hardware), (unsigned)q.outcome_signals_host,
++           D(outcome_signals_host), (unsigned)q.sync_wait_pends,
++           D(sync_wait_pends), (unsigned)q.sync_wait_timer_starts,
++           D(sync_wait_timer_starts), (unsigned)q.sync_wait_timer_entries,
++           D(sync_wait_timer_entries), (unsigned)q.sync_wait_completions,
++           D(sync_wait_completions),
++           (unsigned)q.sync_wait_completions_from_timer,
++           D(sync_wait_completions_from_timer), (unsigned)q.counter_flags);
++
++#undef D
++
++   /*
++    * The verdicts. Each names the alternative it rules out, because a bare
++    * number here has already been misread once per debugging round on this
++    * project. Reported once per process: this runs on the fence path.
++    */
++   static bool verdict_reported;
++   if (!verdict_reported) {
++      bool have_object = (q.counter_flags & AGXKMD_DIAG_C_MAILBOX_INTERRUPT);
++      bool connected = (q.counter_flags & AGXKMD_DIAG_C_INTERRUPTS_CONNECTED);
++
++      if (q.isr_entries == 0 && !have_object) {
++         verdict_reported = true;
++         fprintf(stderr,
++                 "NTAGX_FENCE: no WDFINTERRUPT was ever created (calibration "
++                 "or stage gate refused it), so isr=0 is EXPECTED and says "
++                 "nothing about interrupt delivery. Firmware cannot complete "
++                 "work through the mailbox on this boot.\n");
++      } else if (q.isr_entries == 0 && connected) {
++         verdict_reported = true;
++         fprintf(stderr,
++                 "NTAGX FATAL: the mailbox interrupt was CONNECTED and has "
++                 "NEVER FIRED (isr_entries=0). Whatever signalled the fence, "
++                 "it was not a firmware completion event -- so the fence's "
++                 "latency is that other mechanism's phase, which is exactly "
++                 "why it is constant per process. This is a new bug and it is "
++                 "upstream of everything the memory path already exonerated.\n");
++      } else if (q.isr_entries > 0 && q.event_drain_events == 0) {
++         verdict_reported = true;
++         fprintf(stderr,
++                 "NTAGX FATAL: the interrupt fires (isr_entries=%u) but the "
++                 "Event ring has never once held an event (polls=%u, "
++                 "events=0). Firmware is talking on the mailbox and never "
++                 "reporting a completion.\n",
++                 (unsigned)q.isr_entries, (unsigned)q.event_drain_polls);
++      } else if (q.outcome_signals_hardware == 0 &&
++                 q.outcome_signals_host > 0) {
++         verdict_reported = true;
++         fprintf(stderr,
++                 "NTAGX FATAL: every fence so far was signalled by a HOST-side "
++                 "failure or recovery path (%u), never by a firmware "
++                 "completion event (0). The syncobj is signalled identically "
++                 "either way, so Vulkan cannot see the difference -- the fence "
++                 "is truthful about being resolved and silent about what "
++                 "resolved it.\n",
++                 (unsigned)q.outcome_signals_host);
++      }
++      if (q.counter_flags & AGXKMD_DIAG_C_COMPLETION_POISONED)
++         fprintf(stderr, "NTAGX_FENCE: the KMD completion path is POISONED "
++                         "(fail-closed); no further event will be "
++                         "interpreted.\n");
++      if (q.counter_flags & AGXKMD_DIAG_C_MAILBOX_OVERFLOW)
++         fprintf(stderr, "NTAGX_FENCE: the KMD saw a mailbox ring overflow -- "
++                         "the RTKit protocol is desynchronized.\n");
++   }
++   simple_mtx_unlock(&ntagx_counter_mtx);
++}
++
+ static int
+ win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+            struct agx_submit_virt *virt)
+@@ -817,6 +999,17 @@ win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+    if (submit_ret == 0)
+       ntagx_submit_verify(dev);
+
++   /*
++    * The BEFORE half of the bracket. Nothing of this submission has completed
++    * yet -- the submit ioctl returns as soon as the work is enqueued to the
++    * KMD's passive worker -- so this sample describes the state the fence wait
++    * is about to start from. The matching AFTER half is taken in
++    * agx_sync_win.c the instant the wait ioctl returns, and the delta between
++    * them is what actually ran while the fence was outstanding.
++    */
++   if (submit_ret == 0)
++      ntagx_completion_counters_report(dev->hdev, "after submit");
++
+    return submit_ret;
+ }
+
+@@ -905,5 +1098,8 @@ agx_win_open_device(struct agx_device *dev, void *hdev)
+    dev->hdev = hdev;
+    dev->is_virtio = false;
+    dev->ops = agx_device_win_ops;
++   /* The origin for every delta printed afterwards, and the one sample that
++    * proves the query works at all before any submission has happened. */
++   ntagx_completion_counters_report(hdev, "device open");
+    return true; /* caller then runs agx_open_device() */
+ }
+diff --git a/src/asahi/lib/agx_device_win.h b/src/asahi/lib/agx_device_win.h
+index 2603782..207e4d5 100644
+--- a/src/asahi/lib/agx_device_win.h
++++ b/src/asahi/lib/agx_device_win.h
+@@ -74,6 +74,35 @@ bool agx_win_open_device(struct agx_device *dev, void *hdev);
+  */
+ int ntagx_ioctl(void *hdev, uint32_t drm_cmd, void *req);
+
++/*
++ * NTAGX_FENCE_LOG=1 -- the completion-path counter readout.
++ *
++ * WHY IT IS ITS OWN SWITCH, AND NOT NTAGX_BO_LOG. The measurement is fence
++ * LATENCY, and NTAGX_BO_LOG's submit verifier polls the KMD with Sleep(2) for
++ * up to 250 ms inside vkQueueSubmit. Sharing a switch would mean the only way
++ * to read the counters is with a perturbing sleep on the path whose timing is
++ * the evidence. Read straight from getenv() rather than through dev->debug,
++ * for the reason this series has already paid for once: when the symptom is
++ * "nothing happened", a flag that was never parsed and a thing that never
++ * happened look identical.
++ */
++bool ntagx_fence_log_enabled(void);
++
++/*
++ * Sample the KMD's cumulative completion-path counters and print them with
++ * the delta since the previous sample, labelled with `when`.
++ *
++ * CALL IT AFTER THE THING YOU WANT TO MEASURE, NEVER BEFORE. The counters are
++ * cumulative, so a sample taken when the submit ioctl returns describes the
++ * PREVIOUS submission's completion, not this one's -- submission is
++ * asynchronous and the fence has not been signalled yet. The pair of samples
++ * that answers the question is "after submit" and "after fence wait"; the
++ * delta between them is what ran while the fence was outstanding.
++ *
++ * Read-only in the kernel and free of side effects here beyond stderr.
++ */
++void ntagx_completion_counters_report(void *hdev, const char *when);
++
+ /*
+  * honeykrisp-h1-execution.md SS3.1: the Windows util_sync_provider
+  * (agx_sync_win.c), the counterpart of util_sync_provider_drm
+diff --git a/src/asahi/lib/agx_sync_win.c b/src/asahi/lib/agx_sync_win.c
+index 8efd691..c2d4537 100644
+--- a/src/asahi/lib/agx_sync_win.c
++++ b/src/asahi/lib/agx_sync_win.c
+@@ -144,6 +144,24 @@ ntagx_syncobj_wait(struct util_sync_provider *p, uint32_t *handles,
+
+    int ret =
+       ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_WAIT, &req);
++
++   /*
++    * THE AFTER HALF OF THE BRACKET, AND IT MUST BE HERE.
++    *
++    * This is the first instruction in userspace that runs once the fence has
++    * actually resolved. Sampling anywhere earlier -- in win_submit, or before
++    * this ioctl -- would publish a record of the completion path BEFORE the
++    * completion it is supposed to describe, which reads as "nothing ran"
++    * regardless of what the hardware did. The KMD increments its
++    * sync_wait_completions counter before it completes this request precisely
++    * so this sample cannot outrun its own wait.
++    *
++    * Sampled on the failure path too: a wait that timed out or errored is
++    * exactly when "what did the completion path do while we waited?" matters
++    * most.
++    */
++   ntagx_completion_counters_report(ntagx_hdev(p), "after syncobj_wait");
++
+    if (ret)
+       return ret;
+
+@@ -211,6 +229,13 @@ ntagx_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
+
+    int ret = ntagx_ioctl(ntagx_hdev(p),
+                           NTASI_KMD_UAPI_IOCTL_SYNCOBJ_TIMELINE_WAIT, &req);
++
++   /* Same contract as ntagx_syncobj_wait above: sampled after the wait has
++    * resolved, never before. Honeykrisp's fences are timeline syncobjs, so
++    * this is the site that fires for vkWaitForFences. */
++   ntagx_completion_counters_report(ntagx_hdev(p),
++                                    "after syncobj_timeline_wait");
++
+    if (ret)
+       return ret;

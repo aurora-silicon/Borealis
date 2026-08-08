@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 7 Aug 2026 22:00:00 -0400
+Subject: [PATCH] asahi/win: dump the shader binary the USC actually fetches
+
+The CDM dump refuted the all-zeroes hypothesis: measured on J414s, the stream
+carries a real dispatch (status=OK, so a genuine read of the physical page the
+leaf PTE names, not an unfilled buffer). Two independent cross-checks say the
+addressing is coherent -- the word at +0x004 is 0xfff88000, the low 32 bits of
+0x11fff88000, which is exactly the base of the USC carveout range the KMD
+separately reports as occupied by bindings; and the grid words match what
+libagx_fill_uint4 should request for a 16 KiB buffer.
+
+So the dispatch describes real work at a coherent shader address, and nothing
+lands. Next link out: the shader binary itself.
+
+The KMD gains a caller-supplied probe_va with the same read path and the same
+status vocabulary as the CDM dump, so "the shader is zeroes" and "the read
+failed" stay distinguishable. The address is computed in USERSPACE, from the
+word the stream carries, and is explicitly labelled OBSERVED rather than
+decoded -- and cross-checked against the carveout occupancy the KMD reports
+independently. If the derived address falls outside every binding, the output
+says so and tells the reader not to interpret the dump as shader code.
+
+That labelling is not ceremony. This series has twice been sent down a blind
+alley by a confident reading of a structure nobody had verified: a GEM_MMAP
+"aliasing" bug that was VA recycling, and an "unmapped" usc_exec_base that is
+a register never dereferenced. An address derived from an undecoded word is
+evidence, not a fact, and the output says which it is.
+
+Diagnostics only; the KMD read is read-only and one page at most.
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index a57ce4b..3a5bea8 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -444,6 +444,7 @@ win_get_params(struct agx_device *dev, void *buf, size_t size)
+  * against live state and arrives as a flag; userspace only prints it.
+  */
+ static uint32_t ntagx_last_work_generation;
++static uint64_t ntagx_shader_probe_va;
+
+ static void
+ ntagx_submit_verify(struct agx_device *dev)
+@@ -472,6 +473,20 @@ ntagx_submit_verify(struct agx_device *dev)
+    for (;;) {
+       memset(&q, 0, sizeof(q));
+       q.prior_generation = ntagx_last_work_generation;
++      /*
++       * Ask for a dump of the shader binary too, at
++       * usc_exec_base + <the word the CDM stream carries at +0x004>.
++       *
++       * THIS IS AN OBSERVATION, NOT A DECODE. Measured on J414s: that word
++       * read 0xfff88000, the low 32 bits of 0x11fff88000, which is exactly
++       * the base of the USC carveout range the KMD independently reports as
++       * occupied by bindings. Two unrelated sources agreeing on one address
++       * is good evidence it is the shader's, but it is not the CDM opcode
++       * tables and is not claimed to be. If the two disagree, the label
++       * below says so rather than dumping a confidently-wrong address.
++       */
++      if (ntagx_shader_probe_va)
++         q.probe_va = ntagx_shader_probe_va;
+
+       if (!DeviceIoControl((HANDLE)dev->hdev,
+                            (DWORD)AGXKMD_DIAG_SUBMIT_QUERY_CTL, &q, sizeof(q),
+@@ -626,6 +641,71 @@ ntagx_submit_verify(struct agx_device *dev)
+                  "GPU reads it. The dispatch describes no work: it would "
+                  "complete instantly, store nothing and fault nowhere. "
+                  "Whatever userspace built did not reach these pages.\n");
++
++      /* Derive the shader probe address for the NEXT submission's query --
++       * observation, not decode; see the note at the query site. */
++      if (q.cdm_dump_bytes >= 8 && q.usc_exec_base) {
++         uint64_t derived = q.usc_exec_base + (uint64_t)q.cdm_dump[1];
++         bool in_window = q.usc_window_bindings &&
++                          derived >= q.usc_window_lowest_va &&
++                          derived < q.usc_window_highest_end;
++         ntagx_shader_probe_va = derived;
++         fprintf(stderr,
++                 "NTAGX_CDM: shader probe address = usc_exec_base + word[+0x004]"
++                 " = 0x%" PRIx64 " (%s the occupied carveout 0x%" PRIx64
++                 "..0x%" PRIx64 ") -- OBSERVED, not decoded\n",
++                 derived,
++                 in_window ? "inside" : "OUTSIDE",
++                 q.usc_window_lowest_va, q.usc_window_highest_end);
++         if (!in_window)
++            fprintf(stderr,
++                    "NTAGX_CDM: that address is outside every binding, so the "
++                    "word at +0x004 is probably not a shader pointer -- do not "
++                    "read the dump below as shader code.\n");
++      }
++   }
++
++   if (q.probe_dump_bytes && q.probe_dump_status == AGXKMD_DIAG_CDM_OK) {
++      uint32_t nonzero = 0;
++      for (uint32_t k = 0; k < q.probe_dump_bytes / 4; k++)
++         if (q.probe_dump[k])
++            nonzero++;
++      fprintf(stderr,
++              "NTAGX_SHADER: %u bytes at gpu_va 0x%" PRIx64 " (pa 0x%" PRIx64
++              "), %u/%u words non-zero:\n",
++              (unsigned)q.probe_dump_bytes, q.probe_va, q.probe_pa,
++              (unsigned)nonzero, (unsigned)(q.probe_dump_bytes / 4));
++      for (uint32_t off = 0; off < q.probe_dump_bytes / 4; off += 8) {
++         fprintf(stderr, "NTAGX_SHADER: +0x%03x ", off * 4);
++         for (uint32_t k = 0; k < 8 && (off + k) < q.probe_dump_bytes / 4; k++)
++            fprintf(stderr, " %08x", q.probe_dump[off + k]);
++         fprintf(stderr, "\n");
++      }
++      if (nonzero == 0)
++         fprintf(stderr,
++                 "NTAGX FATAL: the shader binary is ALL ZEROES where the GPU "
++                 "fetches it. The USC would execute nothing: real dispatch, "
++                 "real time, no stores, no fault.\n");
++   } else if (q.probe_va) {
++      const char *why;
++      switch (q.probe_dump_status) {
++      case AGXKMD_DIAG_CDM_UNTRANSLATED:
++         why = "no valid leaf PTE at that address -- the GPU cannot fetch "
++               "shader code from there (a finding)";
++         break;
++      case AGXKMD_DIAG_CDM_MAP_FAILED:
++         why = "the physical page could not be mapped -- the DIAGNOSTIC "
++               "failed; nothing is implied about the contents";
++         break;
++      case AGXKMD_DIAG_CDM_RANGE_EMPTY:
++         why = "no readable bytes in the page window";
++         break;
++      default:
++         why = "not attempted";
++         break;
++      }
++      fprintf(stderr, "NTAGX_SHADER: NOT READ (status=%u) at 0x%" PRIx64
++              ": %s\n", (unsigned)q.probe_dump_status, q.probe_va, why);
+    } else if (compute) {
+       /*
+        * NAME THE NON-READ. An all-zero dump is the headline hypothesis for

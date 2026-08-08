@@ -10,7 +10,9 @@
 #include <stdint.h>
 
 #define NTASI_AGX_SUBMISSION_MAX_VM_ALLOCATIONS 768u
-#define NTASI_AGX_G14X_SCENE_SIZE 0x50u
+/* fw::buffer::Scene, G >= G14X and V >= V13_3: two control words (0x10) +
+ * the 0x38-byte packed body. See the offset table in scene_build(). */
+#define NTASI_AGX_G14X_SCENE_SIZE 0x48u
 #define NTASI_AGX_G14X_RENDER_TIMESTAMPS_SIZE 0x20u
 #define NTASI_AGX_G14X_COMPUTE_TIMESTAMPS_SIZE 0x10u
 #define NTASI_AGX_G14X_BARRIER_SIZE 0x40u
@@ -93,6 +95,21 @@ struct ntasi_agx_submission_memory_options {
     uint32_t measured_clusters;
     bool debug_disable_clustering;
     uint64_t init_buffer_mask; /* one bit per hardware command */
+    /*
+     * The InitBuffer decision, taken BEFORE the submission reservation and
+     * handed down here rather than recomputed.
+     *
+     * The InitBuffer occupies a vertex-pipe ring entry, so the reservation has
+     * to be sized for it -- but the reservation is taken before this prepare
+     * can run. Deciding twice is how the two disagreed: the reservation counted
+     * without it and validate_topology recomputed with it, so every render was
+     * refused with ERR_RESERVATION before reaching the firmware. The caller now
+     * predicts once, sizes the reservation, and passes the answer in;
+     * prediction_valid licenses it, and the prepare VERIFIES the live
+     * conditions still agree instead of quietly overriding them.
+     */
+    uint32_t init_buffer_prediction_valid;
+    uint32_t init_buffer_predicted;
     uint64_t existing_tpc_size;
 };
 

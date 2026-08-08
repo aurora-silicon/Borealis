@@ -215,6 +215,28 @@ static void test_compute_without_tpc(void)
     free(fixture);
 }
 
+static void test_cpu_mapping_alignment_is_not_gpu_va_alignment(void)
+{
+    struct binding_fixture *fixture = new_fixture(true, false);
+
+    /* Windows maps an MDL at host PAGE_SIZE alignment.  The allocator then
+     * adds the GPU-heap offset to that CPU view.  The DVA remains 32-KiB
+     * aligned as required by firmware, but the unrelated CPU view is not
+     * guaranteed to carry that alignment.  Materialization accesses these
+     * mappings as byte buffers, so rejecting the valid DVA on account of its
+     * CPU alias prevents render on otherwise-correct backing. */
+    for (uint32_t i = 0; i < fixture->plan.global_count; i++)
+        fixture->global[i].cpu_address += UINT64_C(0x1000);
+    for (uint32_t i = 0; i < fixture->vm_count; i++)
+        fixture->vm[i].binding.cpu_address += UINT64_C(0x1000);
+    fixture->tpc.cpu_address += UINT64_C(0x1000);
+
+    check(build_fixture(fixture, &fixture->tpc) ==
+              NTASI_AGX_SUBMISSION_BINDINGS_OK,
+          "accept page-aligned CPU aliases for GPU-aligned allocations");
+    free(fixture);
+}
+
 static void test_failures_are_atomic(void)
 {
     struct binding_fixture *fixture = new_fixture(true, false);
@@ -296,6 +318,7 @@ int main(void)
     test_render_and_compute_bindings(false);
     test_render_and_compute_bindings(true);
     test_compute_without_tpc();
+    test_cpu_mapping_alignment_is_not_gpu_va_alignment();
     test_failures_are_atomic();
     printf("agx-submission-bindings: all tests passed\n");
     return 0;

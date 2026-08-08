@@ -186,7 +186,20 @@ AgxkmdAsyncOutputs(
                 NTASI_KMD_SYNCOBJ_TIMELINE;
         Outputs[i].handle = source->handle;
         Outputs[i].point = source->timeline_value;
+        InterlockedIncrement(
+            Outputs[i].kind == NTASI_KMD_SYNCOBJ_BINARY ?
+                &Context->Dev->DiagOutputArmBinary :
+                &Context->Dev->DiagOutputArmTimeline);
     }
+    /*
+     * The output arm is gated on output_count != 0 in the async submit
+     * worker, so a submission that reaches it with zero outputs arms nothing:
+     * the fence is never un-signalled and its submission_refs never rises.
+     * Counted here, where the count is actually derived from the ioctl, so
+     * "the fence never reached the driver as an output" is measurable rather
+     * than inferred from its absence downstream.
+     */
+    InterlockedIncrement(&Context->Dev->DiagOutputArmCalls);
     return Context->Args.out_sync_count;
 }
 
@@ -229,6 +242,10 @@ AgxkmdAsyncComplete(PAGXKMD_ASYNC_SUBMISSION_CONTEXT Context)
     }
     RtlSecureZeroMemory(Context, sizeof(*Context));
     ExFreePoolWithTag(Context, AGXKMD_ASYNC_CONTEXT_POOL_TAG);
+    /* A dead file's device-owned teardown record may now be able to retire
+     * its queue and mappings.  Queue the passive retry after the registry
+     * pointer is gone; the cleanup worker never observes a freed context. */
+    AgxkmdDeferredFileCleanupKick(dev);
 }
 
 static VOID
@@ -249,6 +266,12 @@ AgxkmdAsyncDetachRequest(
     Context->CleanupPending = TRUE;
     WdfRequestComplete(request, CompletionStatus);
     WdfObjectDereference(request);
+}
+
+static VOID
+AgxkmdAsyncReapDeferredSyncDestroys(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    AgxkmdReapDeferredSyncDestroys(Dev);
 }
 
 static BOOLEAN
@@ -282,6 +305,10 @@ AgxkmdAsyncTerminal(
     WdfSpinLockAcquire(Context->Dev->SyncLock);
     WdfSpinLockAcquire(Context->Dev->AsyncLock);
     if (!Context->OutputsTerminated && outputCount != 0) {
+        /* Every route by which a fence payload is ever signalled is counted,
+         * so "nothing signalled it" is a measured fact and not an absence of
+         * instrumentation. */
+        InterlockedIncrement(&Context->Dev->DiagOutputSignalCalls);
         rc = ntasi_kmd_syncobj_output_signal_many(
             &Context->Dev->SyncStore, outputs, outputCount);
         if (rc != NTASI_KMD_SYNCOBJ_OK)
@@ -331,6 +358,7 @@ AgxkmdAsyncTerminal(
         Context->CleanupPending = TRUE;
         return FALSE;
     }
+    AgxkmdAsyncReapDeferredSyncDestroys(Context->Dev);
     status = AgxkmdAsyncTimestampReleaseAll(Context);
     if (!NT_SUCCESS(status)) {
         Context->CleanupPending = TRUE;
@@ -388,6 +416,100 @@ AgxkmdAsyncSubmissionPending(PAGXKMD_DEVICE_CONTEXT Dev)
         }
     WdfSpinLockRelease(Dev->AsyncLock);
     return pending;
+}
+
+BOOLEAN
+AgxkmdAsyncSubmissionOwnerPending(
+    PAGXKMD_DEVICE_CONTEXT Dev, uint64_t OwnerId)
+{
+    BOOLEAN pending = FALSE;
+    uint32_t i;
+
+    if (Dev == NULL || OwnerId == 0)
+        return FALSE;
+    WdfSpinLockAcquire(Dev->AsyncLock);
+    for (i = 0; i < NTASI_AGX_ASYNC_MAX_SUBMISSIONS; i++) {
+        PAGXKMD_ASYNC_SUBMISSION_CONTEXT context = Dev->AsyncContexts[i];
+
+        if (context != NULL && context->TimestampOwnerId == OwnerId) {
+            pending = TRUE;
+            break;
+        }
+    }
+    WdfSpinLockRelease(Dev->AsyncLock);
+    return pending;
+}
+
+NTSTATUS
+AgxkmdAsyncSubmissionCloseOwner(
+    PAGXKMD_DEVICE_CONTEXT Dev, uint64_t OwnerId)
+{
+    NTSTATUS status;
+
+    if (Dev == NULL || OwnerId == 0)
+        return STATUS_INVALID_PARAMETER;
+    status = WdfWaitLockAcquire(Dev->AsyncWorkerLock, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    for (;;) {
+        PAGXKMD_ASYNC_SUBMISSION_CONTEXT context = NULL;
+        struct ntasi_agx_async_terminal terminal;
+        BOOLEAN schedulerWake = FALSE;
+        BOOLEAN terminalOnly = FALSE;
+        uint32_t i;
+        int rc = NTASI_AGX_ASYNC_OK;
+
+        RtlZeroMemory(&terminal, sizeof(terminal));
+        WdfSpinLockAcquire(Dev->AsyncLock);
+        for (i = 0; i < NTASI_AGX_ASYNC_MAX_SUBMISSIONS; i++) {
+            PAGXKMD_ASYNC_SUBMISSION_CONTEXT candidate =
+                Dev->AsyncContexts[i];
+
+            if (candidate == NULL ||
+                candidate->TimestampOwnerId != OwnerId ||
+                candidate->HardwarePublished)
+                continue;
+            context = candidate;
+            terminalOnly = candidate->CleanupPending ||
+                           candidate->SchedulerTerminated;
+            if (!terminalOnly) {
+                rc = ntasi_agx_async_cancel(
+                    &Dev->AsyncScheduler, &Dev->AsyncFences,
+                    candidate->Async.submission_token, &terminal);
+                if (rc == NTASI_AGX_ASYNC_OK) {
+                    candidate->SchedulerTerminated = TRUE;
+                    schedulerWake =
+                        terminal.enqueue_passive_worker ? TRUE : FALSE;
+                    candidate->TerminalStatus = STATUS_CANCELLED;
+                    candidate->CleanupPending = TRUE;
+                }
+            }
+            break;
+        }
+        WdfSpinLockRelease(Dev->AsyncLock);
+
+        if (context == NULL)
+            break;
+        if (!terminalOnly && rc != NTASI_AGX_ASYNC_OK) {
+            status = rc == NTASI_AGX_ASYNC_ERR_BUSY ?
+                         STATUS_DEVICE_BUSY : AgxkmdAsyncStatus(rc);
+            goto unlock;
+        }
+        if (!AgxkmdAsyncTerminal(context, FALSE)) {
+            status = STATUS_DEVICE_BUSY;
+            goto unlock;
+        }
+        if (schedulerWake)
+            AgxkmdAsyncSubmissionKick(Dev);
+    }
+
+    status = AgxkmdAsyncSubmissionOwnerPending(Dev, OwnerId) ?
+                 STATUS_DEVICE_BUSY : STATUS_SUCCESS;
+
+unlock:
+    WdfWaitLockRelease(Dev->AsyncWorkerLock);
+    return status;
 }
 
 NTSTATUS
@@ -885,9 +1007,9 @@ AgxkmdIoctlQueueDestroy(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx
 
     /* Persistent backing/queue ledger first, portable object bookkeeping
      * second. AgxkmdQueueHwDestroy refuses PREPARED/ARMED/published work and
-     * retains partial platform retirement for exact retry. Firmware context
-     * destruction becomes necessary only after the later first-message
-     * publication boundary is enabled. */
+     * retains partial platform retirement for exact retry. Once a first work
+     * message was firmware-observed, it also requires a synchronously
+     * acknowledged DestroyContext before releasing any queue backing. */
     status = AgxkmdQueueHwDestroy(Dev, args->queue_id);
     if (!NT_SUCCESS(status)) {
         WdfRequestComplete(Request, status);
@@ -918,6 +1040,11 @@ AgxkmdIoctlQueueDestroy(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx
 NTSTATUS
 AgxkmdIoctlSubmit(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, WDFREQUEST Request)
 {
+    /* Counted before any validation: this must record that the ioctl was
+     * entered at all, including on paths that reject it. */
+    if (Dev != NULL)
+        InterlockedIncrement(&Dev->DiagSubmitIoctlEntries);
+
     struct ntasi_kmd_uapi_submit *args;
     struct ntasi_kmd_uapi_sync syncsLocal[2 * AGXKMD_MAX_SYNCS_PER_SUBMIT];
     PAGXKMD_ASYNC_SUBMISSION_CONTEXT context = NULL;

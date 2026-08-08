@@ -48,6 +48,7 @@ AgxkmdBoUnmapLocked(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t Handle)
 
     ObDereferenceObject(backing->OwnerProcess);
     backing->OwnerProcess = NULL;
+    backing->OwnerProcessId = NULL;
     backing->UserVa = NULL;
     (VOID)AgxkmdObjBoSetMapped(Dev, Handle, FALSE);
     return STATUS_SUCCESS;
@@ -113,6 +114,40 @@ AgxkmdBoReleaseBacking(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t Handle)
     if (!NT_SUCCESS(status))
         return status;
     status = AgxkmdBoReleaseBackingLocked(Dev, Handle);
+    WdfWaitLockRelease(Dev->BoLock);
+    return status;
+}
+
+NTSTATUS
+AgxkmdBoReleaseAndClose(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t Handle)
+{
+    struct agxkmd_bo bo;
+    NTSTATUS status;
+    int rc;
+
+    if (Dev == NULL || Handle == 0 || Handle > AGXKMD_MAX_BOS)
+        return STATUS_INVALID_PARAMETER;
+    rc = AgxkmdObjBoLookup(Dev, Handle, &bo);
+    if (rc == AGXKMD_ERR_NOT_FOUND)
+        return STATUS_SUCCESS;
+    if (rc != AGXKMD_OK)
+        return AgxkmdNtStatusFromObjStatus(rc);
+    if (bo.binding_count != 0)
+        return STATUS_DEVICE_BUSY;
+
+    status = WdfWaitLockAcquire(Dev->BoLock, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AgxkmdBoReleaseBackingLocked(Dev, Handle);
+    /* A prior retry can have released the MDL before its object-table close
+     * failed.  Missing backing is therefore the idempotent halfway state. */
+    if (status == STATUS_NOT_FOUND)
+        status = STATUS_SUCCESS;
+    if (NT_SUCCESS(status)) {
+        rc = AgxkmdObjBoClose(Dev, Handle);
+        if (rc != AGXKMD_OK && rc != AGXKMD_ERR_NOT_FOUND)
+            status = AgxkmdNtStatusFromObjStatus(rc);
+    }
     WdfWaitLockRelease(Dev->BoLock);
     return status;
 }
@@ -599,6 +634,7 @@ AgxkmdIoctlGemMmap(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, WDF
         backing->UserVa = userVa;
         backing->OwnerProcess = PsGetCurrentProcess();
         ObReferenceObject(backing->OwnerProcess);
+        backing->OwnerProcessId = PsGetCurrentProcessId();
         (VOID)AgxkmdObjBoSetMapped(Dev, args->handle, TRUE);
         args->user_va = (uint64_t)(ULONG_PTR)userVa;
     }

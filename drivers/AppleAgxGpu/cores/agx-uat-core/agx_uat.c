@@ -382,6 +382,23 @@ int ntasi_agx_uat_map_page(const struct ntasi_agx_uat_params *p,
         goto rollback;
     }
     if (leaf != 0) {
+        /* Idempotent re-map.  Honeykrisp's Win32 WSI present path can re-assert
+         * an identical mapping for a page that is already mapped -- observed
+         * as the read-only "RO shadow" bind of a swapchain image BO firing
+         * twice (Mesa hk_AllocateMemory: agx_bo_bind at agx_rw_addr_to_ro).
+         * Re-mapping the same PA with the same protection is a no-op: the
+         * existing PTE is already correct and there is nothing to write or
+         * roll back.  The comparison uses the encoder's own output so
+         * "identical" is defined by the same code that wrote the PTE, not a
+         * decoder that could drift; a genuine clash (same VA, different
+         * PA/protection) still returns ERR_MAPPED.  The matching permissiveness
+         * in agxkmd_binding_map covers the objtable layer.  The Linux Asahi KMD
+         * never re-maps (its WSI exports a DMA-BUF instead of re-binding), so
+         * this is specific to the Windows port. */
+        uint64_t want;
+        rc = ntasi_agx_uat_pte_encode(p, pa, prot, &want);
+        if (rc == NTASI_AGX_UAT_OK && want == leaf)
+            return NTASI_AGX_UAT_OK;
         rc = NTASI_AGX_UAT_ERR_MAPPED;
         goto rollback;
     }

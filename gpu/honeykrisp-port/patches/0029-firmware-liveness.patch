@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 7 Aug 2026 06:00:00 -0400
+Subject: [PATCH] asahi/win: ask whether firmware ever did anything, without
+ going through the interrupt
+
+0027's counters were read -- by me, in the report that shipped with them -- as
+"firmware accepts the work and never reports a completion". They cannot show
+that, and the mistake is structural rather than arithmetic.
+
+event_drain_polls and event_drain_events are both incremented inside
+AgxkmdEvtInterruptWorkItem, which is reached only from
+WdfInterruptQueueWorkItemForIsr and only after an RX doorbell has been decoded
+off the mailbox. The driver has exactly one reader of the Event channel and no
+fallback poller anywhere: the settle timer and the recovery path re-observe
+DeviceControl only. So polls=0 and events=0 are ONE fact -- no RX doorbell was
+delivered -- and every counter that appears to describe firmware behaviour
+collapses to zero together the moment the interrupt is the thing that failed.
+The Event ring's write pointer could be non-zero right now and nothing in the
+driver would ever look at it.
+
+That is the same defect class this series keeps finding in other people's
+code, in mine: a value that reads as a measurement of one thing while being a
+measurement of another.
+
+Two readings that do not depend on the interrupt:
+
+  - DeviceControl rptr/wptr/poll_count, which the boot path already records.
+    DeviceControl is the channel the driver writes and firmware reads. rptr
+    still 0 with wptr 1 after real polls means firmware has never consumed a
+    message from ANY channel, which explains a missing RX doorbell with no
+    Event-channel defect at all. Worth knowing that FirmwareBooted is set TRUE
+    even while the DeviceControl Initialize token is still PENDING, so
+    "booted" was never evidence that firmware had consumed anything.
+
+  - The Event channel's own rptr/wptr, read straight from the shared initdata
+    mapping the driver already holds. Firmware is that ring's producer. A
+    non-zero wptr means firmware DID complete the work and the notification is
+    what went missing -- the GPU would be fine and the bug entirely in the
+    doorbell/interrupt path. A zero wptr after submissions means it never
+    completed anything. Nothing measured across this entire investigation
+    could separate those two, and they lead in opposite directions.
+
+The read is a plain load from an already-mapped FW_SHARED_RW (therefore
+uncached) allocation at a bounded offset, guarded on the graph being built and
+published. No MmMapIoSpaceEx, no second mapping of any page, no
+cache-attribute alias -- the hazard that cost two machines is structurally
+absent here, not merely avoided.
+
+counters_version goes to 4; the reader still compares for equality.
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index ed14cd4..8d6afde 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -997,6 +997,70 @@ ntagx_completion_counters_report(void *hdev, const char *when)
+                  "kmd-syncobj-core, not in the driver wiring around it.\n");
+       }
+    }
++   /*
++    * FIRMWARE LIVENESS -- measured without the interrupt.
++    *
++    * Every counter above that describes firmware behaviour sits downstream of
++    * the mailbox ISR, so they all read zero together when the interrupt is
++    * what failed. These two do not. DeviceControl is the channel the driver
++    * writes and firmware reads; the Event channel is the one firmware writes
++    * and the driver reads. Between them they say whether firmware has ever
++    * done anything at all.
++    */
++   {
++      static const char *const evchan[] = {
++         "NOT_ATTEMPTED", "OK", "NO_INITDATA", "NOT_MAPPED",
++         "LAYOUT_FAILED", "OUT_OF_RANGE",
++      };
++      uint32_t st = q.event_chan_status;
++
++      fprintf(stderr,
++              "NTAGX_FENCE[%s]: devctrl rptr=%u wptr=%u polls=%u%s | "
++              "event_chan %s rptr=%u wptr=%u cache=%u state_dva=0x%" PRIx64
++              " ring_dva=0x%" PRIx64 "\n",
++              when, (unsigned)q.devctrl_rptr, (unsigned)q.devctrl_wptr,
++              (unsigned)q.devctrl_poll_count,
++              q.devctrl_valid ? "" : " (NEVER SAMPLED)",
++              st < ARRAY_SIZE(evchan) ? evchan[st] : "?",
++              (unsigned)q.event_chan_rptr, (unsigned)q.event_chan_wptr,
++              (unsigned)q.event_chan_cache_type, q.event_chan_state_dva,
++              q.event_chan_ring_dva);
++
++      static bool liveness_reported;
++      if (!liveness_reported && q.submit_ioctl_entries > 0 &&
++          st == AGXKMD_DIAG_EVCHAN_OK) {
++         liveness_reported = true;
++         if (q.event_chan_wptr != 0) {
++            fprintf(stderr,
++                    "NTAGX FATAL: firmware DID post %u Event message(s) -- the "
++                    "work completed and the NOTIFICATION is what went missing. "
++                    "The GPU is fine; the RX doorbell or the mailbox interrupt "
++                    "is the defect, and every drain counter reading zero is a "
++                    "consequence of that, not evidence about the GPU.\n",
++                    (unsigned)q.event_chan_wptr);
++         } else if (q.devctrl_valid && q.devctrl_rptr == 0 &&
++                    q.devctrl_wptr != 0) {
++            fprintf(stderr,
++                    "NTAGX FATAL: firmware has never consumed a message from "
++                    "ANY channel (devctrl rptr=0, wptr=%u after %u polls) and "
++                    "has posted no Event. It is not executing the channel "
++                    "protocol at all -- look at boot/initdata, not at the "
++                    "submission path.\n",
++                    (unsigned)q.devctrl_wptr,
++                    (unsigned)q.devctrl_poll_count);
++         } else {
++            fprintf(stderr,
++                    "NTAGX FATAL: firmware consumed channel messages "
++                    "(devctrl rptr=%u) but has posted NO Event after %u "
++                    "submission(s). It is reading the work and not completing "
++                    "it -- the defect is in what the work item asks for, not "
++                    "in the notification path.\n",
++                    (unsigned)q.devctrl_rptr,
++                    (unsigned)q.submit_ioctl_entries);
++         }
++      }
++   }
++
+    /*
+     * NAME THE PROBE, so nobody chases it a second time.
+     *

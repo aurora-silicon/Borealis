@@ -37,10 +37,13 @@
  *   vkcube-arm64.exe                     interactive; Esc or close to quit
  *   vkcube-arm64.exe --frames 120        render 120 frames, exit with a status
  *   vkcube-arm64.exe --probe-surface     print surface caps/formats/modes, exit
+ *   vkcube-arm64.exe --offscreen --meta-clear
+ *                                         isolate image clear/copy from raster
  *   --width N --height N                 initial window size (default 800x600)
  *   --cull back|front|none               override face culling
  *   --present-mode fifo|immediate|mailbox
  *   --timeout-ms N                       watchdog for --frames (default 30000)
+ *   --linger-ms N                        keep offscreen BOs live for diagnostics
  *   --log PATH                           override the log file location
  *
  * Exit codes:
@@ -57,6 +60,7 @@
  *   11 command buffer recording or vkQueueSubmit failed
  *   12 vkAcquireNextImageKHR or vkQueuePresentKHR failed
  *   13 --frames requested but the loop ended early (window closed / lost)
+ *   14 offscreen pixel validation failed
  *   20 watchdog fired -- the frame loop hung
  */
 #define WIN32_LEAN_AND_MEAN
@@ -125,13 +129,39 @@ static double now_ms(void)
 }
 
 static DWORD g_watchdog_ms;
+enum watchdog_stage {
+    WD_STAGE_STARTUP = 0,
+    WD_STAGE_MESSAGE_PUMP,
+    WD_STAGE_WAIT_FENCE,
+    WD_STAGE_ACQUIRE_IMAGE,
+    WD_STAGE_RESET_FENCE,
+    WD_STAGE_RECORD_COMMANDS,
+    WD_STAGE_QUEUE_SUBMIT,
+    WD_STAGE_QUEUE_PRESENT,
+    WD_STAGE_FRAME_COMPLETE,
+};
+static volatile LONG g_watchdog_stage = WD_STAGE_STARTUP;
+static volatile LONG g_watchdog_frame;
+static const char *const g_watchdog_stage_names[] = {
+    "startup", "message-pump", "vkWaitForFences",
+    "vkAcquireNextImageKHR", "vkResetFences", "record-commands",
+    "vkQueueSubmit", "vkQueuePresentKHR", "frame-complete",
+};
 static DWORD WINAPI watchdog(LPVOID p)
 {
+    LONG stage;
+    LONG frame;
+
     (void)p;
     Sleep(g_watchdog_ms);
+    stage = InterlockedCompareExchange(&g_watchdog_stage, 0, 0);
+    frame = InterlockedCompareExchange(&g_watchdog_frame, 0, 0);
+    if (stage < 0 || (size_t)stage >= ARRAYSIZE(g_watchdog_stage_names))
+        stage = WD_STAGE_STARTUP;
     lg("\nFAIL: watchdog fired after %lu ms -- the frame loop is hung.\n"
-       "      The last line above this one is the stage that did not return.\n",
-       (unsigned long)g_watchdog_ms);
+       "      frame=%ld stage=%s\n",
+       (unsigned long)g_watchdog_ms, (long)frame,
+       g_watchdog_stage_names[stage]);
     ExitProcess(20);
     return 0;
 }
@@ -239,7 +269,8 @@ DECL(vkCreateImage); DECL(vkDestroyImage); DECL(vkGetImageMemoryRequirements);
 DECL(vkBindImageMemory); DECL(vkAllocateMemory); DECL(vkFreeMemory);
 DECL(vkCreateBuffer); DECL(vkDestroyBuffer); DECL(vkGetBufferMemoryRequirements);
 DECL(vkBindBufferMemory); DECL(vkMapMemory); DECL(vkUnmapMemory);
-DECL(vkCmdCopyImageToBuffer); DECL(vkCmdPipelineBarrier);
+DECL(vkCmdCopyImageToBuffer); DECL(vkCmdClearColorImage);
+DECL(vkCmdPipelineBarrier);
 #undef DECL
 
 /* ---- window ------------------------------------------------------------ */
@@ -317,6 +348,7 @@ struct swap {
 
 static VkDevice g_dev;
 static VkRenderPass g_rp;
+static DWORD g_linger_ms;
 
 /* --format N pins the swapchain format instead of preferring BGRA8. Bringup
  * aid: when vkCreateSwapchainKHR answers VK_ERROR_FORMAT_NOT_SUPPORTED for a
@@ -566,11 +598,13 @@ static char classify(float r, float g, float b, float br, float bg, float bb)
 
 static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
                             VkPipeline pipe, VkPipelineLayout pl,
-                            uint32_t format, uint32_t w, uint32_t h)
+                            uint32_t format, uint32_t w, uint32_t h,
+                            int meta_clear, int no_readback)
 {
     VkResult r;
-    lg("\n--offscreen: rendering one %ux%u frame into a private image "
-       "(no surface, no swapchain)\n", w, h);
+    lg("\n--offscreen: %s one %ux%u frame in a private image "
+       "(no surface, no swapchain)\n",
+       meta_clear ? "meta-clearing and copying" : "rendering", w, h);
 
     pfn_vkGetPhysicalDeviceMemoryProperties(pd, &g_memprops);
 
@@ -613,7 +647,9 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     ici2.arrayLayers = 1;
     ici2.samples = VK_SAMPLE_COUNT_1_BIT;
     ici2.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici2.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici2.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 (meta_clear ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
     ici2.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici2.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage img = 0;
@@ -711,58 +747,97 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     r = pfn_vkBeginCommandBuffer(cb, &cbbi);
     if (r != VK_SUCCESS) { lg("FAIL: offscreen vkBeginCommandBuffer -> %s\n", vkres(r)); return 11; }
 
-    VkClearValue clear;
-    memset(&clear, 0, sizeof clear);
-    clear.color.float32[0] = 0.06f;
-    clear.color.float32[1] = 0.07f;
-    clear.color.float32[2] = 0.10f;
-    clear.color.float32[3] = 1.0f;
+    if (meta_clear) {
+        VkImageMemoryBarrier barrier;
+        VkClearColorValue clear;
 
-    VkRenderPassBeginInfo rpbi;
-    memset(&rpbi, 0, sizeof rpbi);
-    rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rpbi.renderPass = rp;
-    rpbi.framebuffer = fb;
-    rpbi.renderArea.extent.width = w;
-    rpbi.renderArea.extent.height = h;
-    rpbi.clearValueCount = 1;
-    rpbi.pClearValues = &clear;
-    pfn_vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        memset(&barrier, 0, sizeof barrier);
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = img;
+        barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        barrier.subresourceRange.levelCount = 1;
+        barrier.subresourceRange.layerCount = 1;
+        pfn_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 0, NULL, 0, NULL, 1, &barrier);
 
-    VkViewport vpt = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
-    VkRect2D sc;
-    memset(&sc, 0, sizeof sc);
-    sc.extent.width = w; sc.extent.height = h;
-    pfn_vkCmdSetViewport(cb, 0, 1, &vpt);
-    pfn_vkCmdSetScissor(cb, 0, 1, &sc);
+        memset(&clear, 0, sizeof clear);
+        clear.float32[0] = 0.25f;
+        clear.float32[1] = 0.50f;
+        clear.float32[2] = 0.75f;
+        clear.float32[3] = 1.00f;
+        pfn_vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &clear, 1, &barrier.subresourceRange);
 
-    /* A fixed, deliberately off-axis orientation so three faces are visible;
-     * a face-on cube would prove far less. */
-    float proj[16], viewm[16], ry[16], rx[16], m1[16], m2[16], mvp[16];
-    float eye[3] = { 0.0f, 0.0f, 5.0f };
-    float ctr[3] = { 0.0f, 0.0f, 0.0f };
-    float up[3]  = { 0.0f, 1.0f, 0.0f };
-    mat_perspective(proj, 45.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.1f, 100.0f);
-    mat_lookat(viewm, eye, ctr, up);
-    mat_rot_y(ry, 0.6f);
-    mat_rot_x(rx, 0.45f);
-    mat_mul(m1, ry, rx);
-    mat_mul(m2, viewm, m1);
-    mat_mul(mvp, proj, m2);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        pfn_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 0, NULL, 0, NULL, 1, &barrier);
+    } else {
+        VkClearValue clear;
+        VkRenderPassBeginInfo rpbi;
+        VkViewport vpt = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+        VkRect2D sc;
 
-    pfn_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    pfn_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof mvp, mvp);
-    pfn_vkCmdDraw(cb, 36, 1, 0, 0);
-    pfn_vkCmdEndRenderPass(cb);
+        memset(&clear, 0, sizeof clear);
+        clear.color.float32[0] = 0.06f;
+        clear.color.float32[1] = 0.07f;
+        clear.color.float32[2] = 0.10f;
+        clear.color.float32[3] = 1.0f;
+        memset(&rpbi, 0, sizeof rpbi);
+        rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rpbi.renderPass = rp;
+        rpbi.framebuffer = fb;
+        rpbi.renderArea.extent.width = w;
+        rpbi.renderArea.extent.height = h;
+        rpbi.clearValueCount = 1;
+        rpbi.pClearValues = &clear;
+        pfn_vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
-    VkBufferImageCopy bic;
-    memset(&bic, 0, sizeof bic);
-    bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    bic.imageSubresource.layerCount = 1;
-    bic.imageExtent.width = w;
-    bic.imageExtent.height = h;
-    bic.imageExtent.depth = 1;
-    pfn_vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bic);
+        memset(&sc, 0, sizeof sc);
+        sc.extent.width = w; sc.extent.height = h;
+        pfn_vkCmdSetViewport(cb, 0, 1, &vpt);
+        pfn_vkCmdSetScissor(cb, 0, 1, &sc);
+
+        /* A fixed, deliberately off-axis orientation so three faces are visible;
+         * a face-on cube would prove far less. */
+        float proj[16], viewm[16], ry[16], rx[16], m1[16], m2[16], mvp[16];
+        float eye[3] = { 0.0f, 0.0f, 5.0f };
+        float ctr[3] = { 0.0f, 0.0f, 0.0f };
+        float up[3]  = { 0.0f, 1.0f, 0.0f };
+        mat_perspective(proj, 45.0f * 3.14159265f / 180.0f, (float)w / (float)h, 0.1f, 100.0f);
+        mat_lookat(viewm, eye, ctr, up);
+        mat_rot_y(ry, 0.6f);
+        mat_rot_x(rx, 0.45f);
+        mat_mul(m1, ry, rx);
+        mat_mul(m2, viewm, m1);
+        mat_mul(mvp, proj, m2);
+
+        pfn_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        pfn_vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof mvp, mvp);
+        pfn_vkCmdDraw(cb, 36, 1, 0, 0);
+        pfn_vkCmdEndRenderPass(cb);
+    }
+
+    if (!no_readback) {
+        VkBufferImageCopy bic;
+        memset(&bic, 0, sizeof bic);
+        bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bic.imageSubresource.layerCount = 1;
+        bic.imageExtent.width = w;
+        bic.imageExtent.height = h;
+        bic.imageExtent.depth = 1;
+        pfn_vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   rb, 1, &bic);
+    }
 
     r = pfn_vkEndCommandBuffer(cb);
     if (r != VK_SUCCESS) { lg("FAIL: offscreen vkEndCommandBuffer -> %s\n", vkres(r)); return 11; }
@@ -787,7 +862,15 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
         lg("FAIL: offscreen fence -> %s (GPU hang or lost submission)\n", vkres(r));
         return 11;
     }
-    lg("offscreen draw: submitted and completed in %.2f ms\n", now_ms() - t_sub);
+    lg("offscreen %s%s: submitted and completed in %.2f ms\n",
+       meta_clear ? "meta clear" : "draw",
+       no_readback ? " (no readback)" : "/copy", now_ms() - t_sub);
+
+    int fail = 0;
+    if (no_readback) {
+        lg("PASS: image work completed without an image-to-buffer copy.\n");
+        goto offscreen_cleanup;
+    }
 
     /* --- inspect the pixels --- */
     uint8_t *px = NULL;
@@ -801,6 +884,27 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     #define PG(x, y) (PX(x, y, 1) / 255.0f)
     #define PB(x, y) (PX(x, y, bgr ? 0 : 2) / 255.0f)
 
+    if (meta_clear) {
+        size_t mismatches = 0;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                float r0 = PR(x, y), g0 = PG(x, y), b0 = PB(x, y);
+                if (fabsf(r0 - 0.25f) > 0.02f ||
+                    fabsf(g0 - 0.50f) > 0.02f ||
+                    fabsf(b0 - 0.75f) > 0.02f)
+                    mismatches++;
+            }
+        lg("meta clear readback: pixel(0,0)=%.3f,%.3f,%.3f  mismatches=%llu/%llu\n",
+           PR(0, 0), PG(0, 0), PB(0, 0),
+           (unsigned long long)mismatches,
+           (unsigned long long)((size_t)w * h));
+        if (mismatches != 0) {
+            lg("FAIL: image meta clear/copy did not preserve the requested colour.\n");
+            fail = 1;
+        } else {
+            lg("PASS: image meta clear and image-to-buffer copy returned exact GPU output.\n");
+        }
+    } else {
     /* The top-left corner is background under this projection, so use it as
      * the reference rather than assuming an encoding for the clear colour. */
     float br = PR(0, 0), bg = PG(0, 0), bb = PB(0, 0);
@@ -843,7 +947,6 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
 
     pfn_vkUnmapMemory(g_dev, rmem);
 
-    int fail = 0;
     if (frac < 0.05 || frac > 0.90) {
         lg("FAIL: the cube covers %.1f%% of the frame; expected roughly 10-40%%.\n"
            "      Near 0%% means nothing rasterised; near 100%% means culling or the\n"
@@ -858,11 +961,19 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     }
     if (!fail)
         lg("PASS: a solid, correctly-shaded cube was rasterised and read back.\n");
+    }
 
     #undef PX
     #undef PR
     #undef PG
     #undef PB
+
+offscreen_cleanup:
+    if (g_linger_ms != 0) {
+        lg("diagnostic linger: keeping image/control-stream BOs alive for %lu ms\n",
+           (unsigned long)g_linger_ms);
+        Sleep(g_linger_ms);
+    }
 
     pfn_vkDestroyFramebuffer(g_dev, fb, NULL);
     pfn_vkDestroyImageView(g_dev, view, NULL);
@@ -873,7 +984,12 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     pfn_vkDestroyCommandPool(g_dev, cpool, NULL);
     pfn_vkDestroyFence(g_dev, fence, NULL);
     pfn_vkDestroyRenderPass(g_dev, rp, NULL);
-    return fail ? 14 : 0;
+    if (fail) {
+        lg("OFFSCREEN_RESULT=FAIL exit=14\n");
+        return 14;
+    }
+    lg("OFFSCREEN_RESULT=PASS exit=0\n");
+    return 0;
 }
 
 /* ---- main -------------------------------------------------------------- */
@@ -882,6 +998,8 @@ int main(int argc, char **argv)
     long want_frames = -1;              /* -1 = interactive, run until closed */
     int probe_only = 0;
     int offscreen = 0;
+    int meta_clear = 0;
+    int no_readback = 0;
     uint32_t cull = VK_CULL_MODE_BACK_BIT;
     uint32_t want_pm = VK_PRESENT_MODE_FIFO_KHR;
     const char *log_path = NULL;
@@ -895,9 +1013,12 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--width") && i + 1 < argc) g_win_w = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--height") && i + 1 < argc) g_win_h = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--timeout-ms") && i + 1 < argc) g_watchdog_ms = (DWORD)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--linger-ms") && i + 1 < argc) g_linger_ms = (DWORD)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) log_path = argv[++i];
         else if (!strcmp(argv[i], "--probe-surface")) probe_only = 1;
         else if (!strcmp(argv[i], "--offscreen")) offscreen = 1;
+        else if (!strcmp(argv[i], "--meta-clear")) { offscreen = 1; meta_clear = 1; }
+        else if (!strcmp(argv[i], "--no-readback")) { offscreen = 1; no_readback = 1; }
         else if (!strcmp(argv[i], "--format") && i + 1 < argc) g_force_format = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--cull") && i + 1 < argc) {
             const char *c = argv[++i];
@@ -911,12 +1032,19 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             printf("usage: vkcube [--frames N] [--width W] [--height H] [--cull back|front|none]\n"
                    "              [--present-mode fifo|immediate|mailbox]\n"
-                   "              [--probe-surface] [--offscreen] [--format VKFORMAT]\n"
-                   "              [--timeout-ms N] [--log PATH]\n"
+                   "              [--probe-surface] [--offscreen] [--meta-clear] [--no-readback]\n"
+                   "              [--format VKFORMAT]\n"
+                   "              [--timeout-ms N] [--linger-ms N] [--log PATH]\n"
                    "\n"
                    "  --offscreen       render one frame into a private image, read the\n"
                    "                    pixels back and verify them. Works over SSH, where\n"
                    "                    a swapchain cannot be created at all.\n"
+                   "  --meta-clear      offscreen compute/meta clear+copy isolation test;\n"
+                   "                    no vertex or fragment work is submitted.\n"
+                   "  --no-readback     submit and fence image work without copying it to\n"
+                   "                    a buffer; isolates clear/draw from IMG2BUF.\n"
+                   "  --linger-ms N     keep offscreen resources live after readback so a\n"
+                   "                    second process can query their GPU mappings.\n"
                    "  --probe-surface   print surface caps/formats/present modes and exit\n");
             return 0;
         }
@@ -1154,7 +1282,8 @@ int main(int argc, char **argv)
     GET(vkBindImageMemory); GET(vkAllocateMemory); GET(vkFreeMemory);
     GET(vkCreateBuffer); GET(vkDestroyBuffer); GET(vkGetBufferMemoryRequirements);
     GET(vkBindBufferMemory); GET(vkMapMemory); GET(vkUnmapMemory);
-    GET(vkCmdCopyImageToBuffer); GET(vkCmdPipelineBarrier);
+    GET(vkCmdCopyImageToBuffer); GET(vkCmdClearColorImage);
+    GET(vkCmdPipelineBarrier);
 
     VkQueue queue = NULL;
     pfn_vkGetDeviceQueue(g_dev, qfi, 0, &queue);
@@ -1346,7 +1475,7 @@ int main(int argc, char **argv)
 
     if (offscreen) {
         int oc = render_offscreen(pd, queue, qfi, pipe, pl, rp_format,
-                                  g_win_w, g_win_h);
+                                  g_win_w, g_win_h, meta_clear, no_readback);
         lg("\n--offscreen: exit code %d\n", oc);
         if (g_log) fclose(g_log);
         return oc;
@@ -1406,6 +1535,8 @@ int main(int argc, char **argv)
     int exit_code = 0;
 
     while (!g_quit) {
+        InterlockedExchange(&g_watchdog_frame, frames);
+        InterlockedExchange(&g_watchdog_stage, WD_STAGE_MESSAGE_PUMP);
         MSG msg;
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) { g_quit = 1; break; }
@@ -1423,9 +1554,16 @@ int main(int argc, char **argv)
             if (rc2 < 0) { Sleep(50); continue; }   /* minimised */
         }
 
-        pfn_vkWaitForFences(g_dev, 1, &inflight, 1, 1000000000ULL);
+        InterlockedExchange(&g_watchdog_stage, WD_STAGE_WAIT_FENCE);
+        r = pfn_vkWaitForFences(g_dev, 1, &inflight, 1, 1000000000ULL);
+        if (r != VK_SUCCESS) {
+            lg("FAIL: vkWaitForFences -> %s (frame %ld)\n", vkres(r), frames);
+            exit_code = 11;
+            break;
+        }
 
         uint32_t idx = 0;
+        InterlockedExchange(&g_watchdog_stage, WD_STAGE_ACQUIRE_IMAGE);
         r = pfn_vkAcquireNextImageKHR(g_dev, sw.handle, 1000000000ULL, acquired, 0, &idx);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) { g_resized = 1; continue; }
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
@@ -1440,9 +1578,16 @@ int main(int argc, char **argv)
             break;
         }
 
-        pfn_vkResetFences(g_dev, 1, &inflight);
+        InterlockedExchange(&g_watchdog_stage, WD_STAGE_RESET_FENCE);
+        r = pfn_vkResetFences(g_dev, 1, &inflight);
+        if (r != VK_SUCCESS) {
+            lg("FAIL: vkResetFences -> %s (frame %ld)\n", vkres(r), frames);
+            exit_code = 11;
+            break;
+        }
 
         /* --- record --- */
+        InterlockedExchange(&g_watchdog_stage, WD_STAGE_RECORD_COMMANDS);
         float t = (float)((now_ms() - t_start) / 1000.0);
         float proj[16], view[16], ry[16], rx[16], m1[16], m2[16], mvp[16];
         float eye[3] = { 0.0f, 0.0f, 5.0f };
@@ -1513,6 +1658,7 @@ int main(int argc, char **argv)
         si.pCommandBuffers = &cb2;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &sw.done[idx];
+        InterlockedExchange(&g_watchdog_stage, WD_STAGE_QUEUE_SUBMIT);
         r = pfn_vkQueueSubmit(queue, 1, &si, inflight);
         if (r != VK_SUCCESS) {
             lg("FAIL: vkQueueSubmit -> %s (frame %ld)\n", vkres(r), frames);
@@ -1529,6 +1675,7 @@ int main(int argc, char **argv)
         pi.swapchainCount = 1;
         pi.pSwapchains = &sw.handle;
         pi.pImageIndices = &idx;
+        InterlockedExchange(&g_watchdog_stage, WD_STAGE_QUEUE_PRESENT);
         r = pfn_vkQueuePresentKHR(queue, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
             g_resized = 1;
@@ -1539,6 +1686,8 @@ int main(int argc, char **argv)
         }
 
         frames++;
+        InterlockedExchange(&g_watchdog_frame, frames);
+        InterlockedExchange(&g_watchdog_stage, WD_STAGE_FRAME_COMPLETE);
         if (frames == 1)
             lg("frame 1: acquired image %u, submitted and presented OK\n", idx);
         double tn = now_ms();

@@ -10,7 +10,11 @@
 
 #include "agxkmd.h"
 
-#define AGXKMD_SGX_FAULT_INFO_OFFSET 0x17030u
+/* G14X moved the fault registers: FAULT_INFO 0xd8c0, FAULT_ADDR 0xd8c8
+ * (Asahi regs.rs:46-47). 0x17030 is the pre-G14X offset -- reading it on
+ * T6020 returns nothing, which is why every fault so far has looked empty. */
+#define AGXKMD_SGX_FAULT_INFO_OFFSET 0xd8c0u
+#define AGXKMD_SGX_FAULT_ADDR_OFFSET 0xd8c8u
 
 static NTSTATUS
 AgxkmdRtkitStatusToNtStatus(int Status)
@@ -85,6 +89,42 @@ AgxkmdInitdataRelease(PAGXKMD_DEVICE_CONTEXT Dev)
         (VOID)InterlockedExchange(&Dev->DeviceControlInitPending, 0);
         Dev->DeviceControlInitExpected = 0;
     }
+    return result;
+}
+
+/*
+ * Unmap every live io_mappings / SGX SRAM UAT alias, newest first. Runs
+ * wherever AgxkmdInitdataRelease() runs and with the same retain-on-failure
+ * discipline: AgxkmdUatKernelShutdown() refuses while KernelMappingCount is
+ * nonzero, so leaving one of these mapped must keep its record so a retry
+ * can find it.
+ */
+static NTSTATUS
+AgxkmdMmioMappingsRelease(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    NTSTATUS result = STATUS_SUCCESS;
+    uint32_t live = 0;
+
+    if (Dev == NULL)
+        return STATUS_INVALID_PARAMETER;
+    for (uint32_t index = RTL_NUMBER_OF(Dev->MmioMappings); index > 0;
+         index--) {
+        PAGXKMD_MMIO_MAPPING record = &Dev->MmioMappings[index - 1u];
+        NTSTATUS status;
+
+        if (!record->InUse)
+            continue;
+        status = AgxkmdUatKernelUnmapPages(Dev, record->Dva,
+                                           record->PageCount);
+        if (NT_SUCCESS(status)) {
+            RtlZeroMemory(record, sizeof(*record));
+        } else {
+            live++;
+            if (NT_SUCCESS(result))
+                result = status;
+        }
+    }
+    Dev->MmioMappingCount = live;
     return result;
 }
 
@@ -196,6 +236,143 @@ AgxkmdInitdataQueueDeviceControlInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
  * mailbox accesses are control-register reads (not FIFO receives), and all
  * other values are ordinary shared memory or read-only status registers.
  */
+/*
+ * Sample the four firmware-to-host channel watermarks (AXGT v7) plus the
+ * DeviceControl pointers and the live RTKit transport counters, into the
+ * telemetry record.
+ *
+ * SAFE ANY TIME AFTER THE INITDATA GRAPH IS LIVE, INCLUDING WHILE FIRMWARE
+ * OWNS IT: every read is a plain load from the already-mapped shared
+ * UNCACHED channel mapping at a bounded offset, or a driver-owned struct
+ * field. No register is touched, nothing is written that firmware reads.
+ *
+ * WHY THIS IS CALLABLE FROM THE DIAG QUERY. Until 0.11.0.0 these fields
+ * were sampled ONLY in the pre-cleanup failure snapshot, so a SUCCESSFUL
+ * boot published them as zero with chan_watermarks_sampled = 0 -- correctly
+ * decoded as NOT SAMPLED, and therefore useless for the one question that
+ * matters after a vkcompute run: did firmware post an Event? Sampling here
+ * and republishing from the diag-query ioctl turns chan_event_wptr into a
+ * post-run measurement: run the workload, run the query tool, read the
+ * record. The io_mappings-era prediction also becomes testable post-fix:
+ * a booted firmware that logs at all moves the FWLOG wptr off 0.
+ */
+VOID
+AgxkmdTelemetrySampleRxWatermarks(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    static const struct {
+        uint32_t channelIndex;
+        uint32_t sampledBit;
+        size_t rptrField;
+        size_t wptrField;
+    } rxChannels[] = {
+        { NTASI_AGX_INITDATA_CHAN_EVENT,
+          APPLE_AGX_GPU_CHAN_SAMPLED_EVENT,
+          offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_event_rptr),
+          offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_event_wptr) },
+        { NTASI_AGX_INITDATA_CHAN_FWLOG,
+          APPLE_AGX_GPU_CHAN_SAMPLED_FWLOG,
+          offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_fwlog_rptr),
+          offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_fwlog_wptr) },
+        { NTASI_AGX_INITDATA_CHAN_KTRACE,
+          APPLE_AGX_GPU_CHAN_SAMPLED_KTRACE,
+          offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_ktrace_rptr),
+          offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_ktrace_wptr) },
+        { NTASI_AGX_INITDATA_CHAN_STATS,
+          APPLE_AGX_GPU_CHAN_SAMPLED_STATS,
+          offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_stats_rptr),
+          offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_stats_wptr) },
+    };
+    struct ntasi_agx_initdata_g14x_v13_5_channel_layout layout;
+    PAGXKMD_INITDATA_ALLOCATION sharedRecord;
+    struct ntasi_rtkit_runtime *rtkit;
+
+    if (Dev == NULL || !Dev->InitdataGraphReady)
+        return;
+    /* Same fail-closed IRQL rule as AgxkmdPublishStartTelemetry: every read
+     * below is nonpaged and would survive DISPATCH, but a caller that is
+     * above PASSIVE is already outside this function's contract and the
+     * next person to extend it must not inherit a latent 0xD1. Refuse and
+     * say so; a skipped sample leaves the sampled bits clear, which the
+     * decoder already reports as NOT SAMPLED rather than as zeros. */
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: RX watermark sample refused at IRQL %u, "
+                   "not PASSIVE_LEVEL. THIS IS A DRIVER DEFECT.\n",
+                   (ULONG)KeGetCurrentIrql());
+        return;
+    }
+    if (ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout) !=
+        NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        return;
+    sharedRecord =
+        &Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED];
+
+    for (uint32_t i = 0; i < RTL_NUMBER_OF(rxChannels); i++) {
+        const struct ntasi_agx_initdata_channel_layout_entry *rx =
+            &layout.channels[rxChannels[i].channelIndex];
+        uint32_t *rptrOut = (uint32_t *)((uint8_t *)&Dev->StartTelemetry +
+                                         rxChannels[i].rptrField);
+        uint32_t *wptrOut = (uint32_t *)((uint8_t *)&Dev->StartTelemetry +
+                                         rxChannels[i].wptrField);
+
+        if (sharedRecord->Backing.CpuAddress == NULL ||
+            rx->state_offset > sharedRecord->Backing.Size ||
+            NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t) >
+                sharedRecord->Backing.Size - rx->state_offset)
+            continue;
+        KeMemoryBarrier();
+        *rptrOut = *(volatile uint32_t *)((uint8_t *)
+            sharedRecord->Backing.CpuAddress + rx->state_offset +
+            NTASI_AGX_CHANSTATE_RPTR);
+        *wptrOut = *(volatile uint32_t *)((uint8_t *)
+            sharedRecord->Backing.CpuAddress + rx->state_offset +
+            NTASI_AGX_CHANSTATE_WPTR);
+        Dev->StartTelemetry.chan_watermarks_sampled |=
+            rxChannels[i].sampledBit;
+    }
+
+    /* DeviceControl pointers, re-read live rather than left at whatever
+     * the boot path last observed. Same shared-mapping contract. */
+    {
+        const struct ntasi_agx_initdata_channel_layout_entry *devctrl =
+            &layout.channels[NTASI_AGX_INITDATA_CHAN_DEVCTRL];
+
+        if (sharedRecord->Backing.CpuAddress != NULL &&
+            devctrl->state_offset <= sharedRecord->Backing.Size &&
+            NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t) <=
+                sharedRecord->Backing.Size - devctrl->state_offset) {
+            KeMemoryBarrier();
+            Dev->StartTelemetry.devctrl_rptr = *(volatile uint32_t *)(
+                (uint8_t *)sharedRecord->Backing.CpuAddress +
+                devctrl->state_offset + NTASI_AGX_CHANSTATE_RPTR);
+            Dev->StartTelemetry.devctrl_wptr = *(volatile uint32_t *)(
+                (uint8_t *)sharedRecord->Backing.CpuAddress +
+                devctrl->state_offset + NTASI_AGX_CHANSTATE_WPTR);
+        }
+    }
+
+    /* Live RTKit transport counters -- driver-owned plain fields. Without
+     * this a post-run capture shows the v5 zeros from boot-time and reads
+     * as "no traffic" when the truth is "never sampled". */
+    rtkit = &Dev->RtkitTransport.rtkit;
+    Dev->StartTelemetry.rtkit_last_rx_payload = rtkit->last_rx_payload;
+    Dev->StartTelemetry.rtkit_last_tx_payload = rtkit->last_tx_payload;
+    Dev->StartTelemetry.rtkit_last_rx_endpoint = rtkit->last_rx_endpoint;
+    Dev->StartTelemetry.rtkit_last_tx_endpoint = rtkit->last_tx_endpoint;
+    Dev->StartTelemetry.rtkit_messages_received = rtkit->messages_received;
+    Dev->StartTelemetry.rtkit_messages_sent = rtkit->messages_sent;
+    Dev->StartTelemetry.rtkit_boot_step = rtkit->boot_step;
+    Dev->StartTelemetry.rtkit_crashed = rtkit->crashed ? 1u : 0u;
+}
+
 static VOID
 AgxkmdCaptureFirmwareDiagnostics(
     PAGXKMD_DEVICE_CONTEXT Dev,
@@ -245,6 +422,9 @@ AgxkmdCaptureFirmwareDiagnostics(
         Dev->StartTelemetry.devctrl_rptr = (uint32_t)*readPointer;
         Dev->StartTelemetry.devctrl_wptr = (uint32_t)*writePointer;
     }
+
+    /* The four firmware-to-host channels' watermarks (AXGT v7). */
+    AgxkmdTelemetrySampleRxWatermarks(Dev);
 
     Dev->StartTelemetry.initdata_root_dva =
         Dev->InitdataPlan.allocations[NTASI_AGX_INITDATA_ALLOC_ROOT].dva;
@@ -424,6 +604,217 @@ AgxkmdFirmwareKickSubmissionOperation(PAGXKMD_DEVICE_CONTEXT Dev)
     return STATUS_IO_DEVICE_ERROR;
 }
 
+/*
+ * Fill HwDataB.io_mappings and HwDataB.sgx_sram_ptr in the COPIED blob.
+ *
+ * WHY THIS EXISTS. Neither m1n1's builder (rust initdata.rs writes neither
+ * field) nor the verbatim RtlCopyMemory above this call populates them, and
+ * firmware needs these register apertures -- SGX, MCache, PMGR-side blocks
+ * -- the moment it acts on GFX INIT. The measured signature of leaving
+ * them zero is exactly the KickFW stall: RTKit handshake completes
+ * (ASC-local, touches no GPU register), firmware reports healthy, and no
+ * channel is ever consumed (devctrl rptr pinned at 0).
+ *
+ * Mirrors Asahi gpu.rs:942-1000 (iomap) and gpu.rs:584-603 (SRAM): per
+ * present entry, allocate GPU VA from IOVA_KERN_MMIO_RANGE with a bump
+ * allocator, map every physical bank Device-memattr through the kernel
+ * UAT at consecutive VAs, and write {phys, va + page_offset, total,
+ * element, rw} into the copied blob. The SRAM is mapped with the
+ * firmware-shared UNCACHED protection at an MMIO-range VA and its VA
+ * stored in sgx_sram_ptr.
+ *
+ * THE PRECHECK IS LOAD-BEARING. The +0x640/+0x960 offsets are derived
+ * field arithmetic (agx_hwdata_iomap.h documents the derivation); writing
+ * 25 slots at a wrong offset would corrupt whatever actually lives there.
+ * ntasi_agx_iomap_blob_precheck() measures the blob first -- chip_id
+ * 0x6020 immediately after the write window, window all-zero -- and this
+ * function refuses to write anything if the measurement disagrees. That
+ * refusal is a DISTINCT, loud stop: it means the derived HwDataB layout is
+ * wrong and the AXGT v7 probe windows must be read before anyone tries
+ * again.
+ */
+static NTSTATUS
+AgxkmdInitdataIoMappingsPopulate(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    struct ntasi_agx_iomap_entry entries[NTASI_AGX_IOMAP_MAX_ENTRIES];
+    uint64_t *pages = NULL;
+    SIZE_T maxPages = 0;
+    PVOID blob;
+    uint64_t nextDva = NTASI_AGX_IOMAP_IOVA_MMIO_START;
+    uint32_t count = 0;
+    uint32_t observedChip = 0;
+    uint32_t nonzeroBytes = 0;
+    uint32_t recordIndex = 0;
+    enum ntasi_agx_iomap_status rc;
+    NTSTATUS status;
+
+    if (Dev == NULL || Dev->MmioMappingCount != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    blob = Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_HWDATA_B]
+               .Backing.CpuAddress;
+    if (blob == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    rc = ntasi_agx_iomap_blob_precheck(
+        blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+        AGXKMD_CHIP_ID_T6020, &observedChip, &nonzeroBytes);
+    if (rc != NTASI_AGX_IOMAP_OK) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: HwDataB io_mappings precheck REFUSED (%s): "
+                   "chip@0x968=0x%x (want 0x%x), nonzero[0x640,0x968)=%u. "
+                   "The derived blob layout does not describe this blob; "
+                   "NOTHING was written. Read the AXGT v7 probe windows "
+                   "before changing anything.\n",
+                   ntasi_agx_iomap_status_name(rc), observedChip,
+                   AGXKMD_CHIP_ID_T6020, nonzeroBytes);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    rc = ntasi_agx_iomap_build(AGXKMD_CHIP_ID_T6020, 13u, 5u, entries,
+                               RTL_NUMBER_OF(entries), &count);
+    if (rc != NTASI_AGX_IOMAP_OK || count != NTASI_AGX_IOMAP_MAX_ENTRIES) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: io_mappings table build failed (%s, "
+                   "count=%u)\n", ntasi_agx_iomap_status_name(rc), count);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t span = 0;
+
+        if (!entries[i].present)
+            continue;
+        if (ntasi_agx_iomap_va_span(&entries[i], &span) !=
+            NTASI_AGX_IOMAP_OK)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (span / NTASI_AGX_UAT_PAGE_SIZE > maxPages)
+            maxPages = span / NTASI_AGX_UAT_PAGE_SIZE;
+    }
+    if (maxPages == 0)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    pages = (uint64_t *)ExAllocatePool2(POOL_FLAG_PAGED,
+                                        maxPages * sizeof(*pages),
+                                        AGXKMD_MMIO_PAGES_POOL_TAG);
+    if (pages == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint64_t span = 0;
+        SIZE_T pageCount = 0;
+        uint64_t entryOffset = 0;
+
+        if (!entries[i].present)
+            continue;
+        if (ntasi_agx_iomap_va_span(&entries[i], &span) !=
+                NTASI_AGX_IOMAP_OK ||
+            span == 0 || nextDva + span > NTASI_AGX_IOMAP_IOVA_MMIO_END) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            goto fail;
+        }
+        for (uint32_t bank = 0; bank < entries[i].bank_count; bank++) {
+            uint64_t mapPhys = 0, mapSize = 0, vaOffset = 0;
+
+            if (ntasi_agx_iomap_bank_request(&entries[i], bank, &mapPhys,
+                                             &mapSize, &vaOffset) !=
+                NTASI_AGX_IOMAP_OK) {
+                status = STATUS_DEVICE_CONFIGURATION_ERROR;
+                goto fail;
+            }
+            if (bank == 0)
+                entryOffset = entries[i].bank_count == 1u ? vaOffset : 0;
+            for (uint64_t page = 0; page < mapSize / NTASI_AGX_UAT_PAGE_SIZE;
+                 page++) {
+                if (pageCount >= maxPages) {
+                    status = STATUS_DEVICE_CONFIGURATION_ERROR;
+                    goto fail;
+                }
+                pages[pageCount++] =
+                    mapPhys + page * NTASI_AGX_UAT_PAGE_SIZE;
+            }
+        }
+        status = AgxkmdUatKernelMapPages(
+            Dev, nextDva, pages, pageCount,
+            entries[i].readwrite != 0 ? AgxkmdUatKernelFwMmioRw
+                                      : AgxkmdUatKernelFwMmioRo);
+        if (!NT_SUCCESS(status)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: io_mappings slot %u (%s) UAT map "
+                       "failed: 0x%08lx\n", i,
+                       entries[i].name != NULL ? entries[i].name : "?",
+                       (ULONG)status);
+            goto fail;
+        }
+        Dev->MmioMappings[recordIndex].InUse = TRUE;
+        Dev->MmioMappings[recordIndex].Dva = nextDva;
+        Dev->MmioMappings[recordIndex].PageCount = pageCount;
+        recordIndex++;
+        Dev->MmioMappingCount = recordIndex;
+        entries[i].virt_addr = nextDva + entryOffset;
+        nextDva += span;
+    }
+
+    rc = ntasi_agx_iomap_blob_write(
+        blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE, entries, count);
+    if (rc != NTASI_AGX_IOMAP_OK) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto fail;
+    }
+
+    /* SGX SRAM (Asahi gpu.rs:584-603, V >= 13.0B4): shared-uncached PTE
+     * bits at an MMIO-range VA, VA stored in sgx_sram_ptr. */
+    {
+        SIZE_T sramPages =
+            (SIZE_T)(NTASI_AGX_IOMAP_T602X_SRAM_SIZE /
+                     NTASI_AGX_UAT_PAGE_SIZE);
+
+        if (sramPages == 0 || sramPages > maxPages ||
+            nextDva + NTASI_AGX_IOMAP_T602X_SRAM_SIZE >
+                NTASI_AGX_IOMAP_IOVA_MMIO_END) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            goto fail;
+        }
+        for (SIZE_T page = 0; page < sramPages; page++)
+            pages[page] = NTASI_AGX_IOMAP_T602X_SRAM_BASE +
+                          (uint64_t)page * NTASI_AGX_UAT_PAGE_SIZE;
+        status = AgxkmdUatKernelMapPages(Dev, nextDva, pages, sramPages,
+                                         AgxkmdUatKernelFwSharedRwMmioVa);
+        if (!NT_SUCCESS(status)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleAgxGpu: SGX SRAM UAT map failed: 0x%08lx\n",
+                       (ULONG)status);
+            goto fail;
+        }
+        Dev->MmioMappings[recordIndex].InUse = TRUE;
+        Dev->MmioMappings[recordIndex].Dva = nextDva;
+        Dev->MmioMappings[recordIndex].PageCount = sramPages;
+        recordIndex++;
+        Dev->MmioMappingCount = recordIndex;
+        rc = ntasi_agx_iomap_blob_write_sram_ptr(
+            blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE, nextDva);
+        if (rc != NTASI_AGX_IOMAP_OK) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            goto fail;
+        }
+    }
+
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "AppleAgxGpu: io_mappings populated: %u UAT aliases, VA "
+               "0x%llx..0x%llx, sgx_sram_ptr set\n",
+               recordIndex,
+               (unsigned long long)NTASI_AGX_IOMAP_IOVA_MMIO_START,
+               (unsigned long long)(nextDva +
+                                    NTASI_AGX_IOMAP_T602X_SRAM_SIZE));
+    ExFreePoolWithTag(pages, AGXKMD_MMIO_PAGES_POOL_TAG);
+    return STATUS_SUCCESS;
+
+fail:
+    /* Keep every record reachable; FirmwareBootFail runs
+     * AgxkmdMmioMappingsRelease after the peer is proven stopped. */
+    ExFreePoolWithTag(pages, AGXKMD_MMIO_PAGES_POOL_TAG);
+    return status;
+}
+
 static NTSTATUS
 AgxkmdInitdataInstantiate(PAGXKMD_DEVICE_CONTEXT Dev)
 {
@@ -571,6 +962,29 @@ AgxkmdInitdataInstantiate(PAGXKMD_DEVICE_CONTEXT Dev)
         Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS]
             .Backing.CpuAddress,
         Dev->HwGlobalsBase, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+#if AGXKMD_DEBUG_HARD_FAULTS
+    /* fault_control = 0 = HARD FAULTS (Asahi module param doc: "0x0: hard
+     * faults, 0xb: macOS default"; m1n1's own AGX demo ships 0). The TA stall
+     * is silent under 0xb; under 0 a masked fault becomes a named fault with
+     * a fault address -- the single most informative bit available. Offset
+     * 0x15820 computed from m1n1's python constructs for G14X/V13.5. */
+    *(uint32_t *)((uint8_t *)Dev
+                      ->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS]
+                      .Backing.CpuAddress +
+                  0x15820u) = 0;
+#endif
+#if AGXKMD_DEBUG_KTRACE_ENABLE
+    /* DIAGNOSTIC: make the firmware talk. ktrace_enable is the FIRST u32 of
+     * RegionC/globals (m1n1 initdata.py:1798, no version gate; Asahi keeps
+     * `//ktrace_enable: 0xffffffff` commented at initdata.rs:716). The TA
+     * stall is silent -- no fault, no event, no timeout -- and every address
+     * and value the TA consumes has been verified, so the remaining witness
+     * is the firmware's own trace. 0xffffffff enables all trace sources;
+     * fwlog_ring2/KTRACE channel watermarks then move and the existing
+     * fwlog dump + decoder can read them. */
+    *(uint32_t *)Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_GLOBALS]
+         .Backing.CpuAddress = 0xffffffffu;
+#endif
     {
         uint32_t *pendingSubmissions = NULL;
 
@@ -585,6 +999,14 @@ AgxkmdInitdataInstantiate(PAGXKMD_DEVICE_CONTEXT Dev)
             goto fail;
         }
     }
+
+    /* The copied HwDataB is now bit-identical to the (validated) preboot
+     * blob, whose io_mappings and sgx_sram_ptr are zero. Fill them, or
+     * refuse the boot: publishing the graph without them reproduces the
+     * measured KickFW stall exactly. */
+    status = AgxkmdInitdataIoMappingsPopulate(Dev);
+    if (!NT_SUCCESS(status))
+        goto fail;
 
     root = (struct ntasi_agx_initdata_root_verstamped *)
         Dev->InitdataAllocations[NTASI_AGX_INITDATA_ALLOC_ROOT]
@@ -691,6 +1113,13 @@ AgxkmdFirmwareBootFail(PAGXKMD_DEVICE_CONTEXT Dev, NTSTATUS Status,
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                    "AppleAgxGpu: initdata recovery retained live mappings: "
                    "0x%08lx\n", (ULONG)initdataStatus);
+        return Status;
+    }
+    initdataStatus = AgxkmdMmioMappingsRelease(Dev);
+    if (!NT_SUCCESS(initdataStatus)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: io_mappings recovery retained live "
+                   "mappings: 0x%08lx\n", (ULONG)initdataStatus);
         return Status;
     }
 
@@ -1052,6 +1481,13 @@ AgxkmdFirmwareShutdown(PAGXKMD_DEVICE_CONTEXT Dev)
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                    "AppleAgxGpu: firmware shutdown retained initdata "
                    "mappings: 0x%08lx\n", (ULONG)status);
+        return;
+    }
+    status = AgxkmdMmioMappingsRelease(Dev);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: firmware shutdown retained io_mappings "
+                   "aliases: 0x%08lx\n", (ULONG)status);
         return;
     }
     if (Dev->KernelUatReady) {

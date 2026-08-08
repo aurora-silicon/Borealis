@@ -18,6 +18,10 @@ IOCTL_QUEUE = (
     REPO / "drivers" / "AppleAgxGpu" / "src" / "driver" /
     "ioctl_queue.c"
 )
+SUBMISSION_MEMORY = (
+    REPO / "drivers" / "AppleAgxGpu" / "src" / "driver" /
+    "submission_memory.c"
+)
 
 
 def function_body(source: str, name: str) -> str:
@@ -47,6 +51,9 @@ class J414sGpuSubmitPreArmContractTests(unittest.TestCase):
         cls.source = SUBMIT.read_text(encoding="utf-8")
         cls.header = HEADER.read_text(encoding="utf-8")
         cls.ioctl_queue_source = IOCTL_QUEUE.read_text(encoding="utf-8")
+        cls.submission_memory_source = SUBMISSION_MEMORY.read_text(
+            encoding="utf-8"
+        )
         cls.enqueue = function_body(cls.source, "AgxkmdSubmitEnqueue(")
         cls.ioctl_submit = function_body(
             cls.ioctl_queue_source, "AgxkmdIoctlSubmit("
@@ -54,6 +61,18 @@ class J414sGpuSubmitPreArmContractTests(unittest.TestCase):
         cls.abort = function_body(
             cls.source, "AgxkmdSubmissionAbortPreparedLocked("
         )
+        cls.memory_prepare = function_body(
+            cls.submission_memory_source, "AgxkmdSubmissionMemoryPrepare("
+        )
+
+    def test_non_render_commands_start_with_no_scene_sentinel(self):
+        initialize = self.memory_prepare.index(
+            "runtime->SceneSlot[i] = UINT32_MAX;"
+        )
+        assign_render = self.memory_prepare.index(
+            "AgxkmdQueueMemorySceneBegin("
+        )
+        self.assertLess(initialize, assign_render)
 
     def test_enqueue_reaches_exact_pre_doorbell_boundary(self):
         required = (

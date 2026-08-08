@@ -1,0 +1,34 @@
+From 4b3b6af901674d8c3d0b6ec405125e29a3e5f4da Mon Sep 17 00:00:00 2001
+From: NTASI GPU <gpu@ntasi.local>
+Date: Sat, 8 Aug 2026 03:00:00 -0400
+Subject: [PATCH] vulkan/runtime: map Windows KMD fence failure to device loss
+
+AppleAgxGpu releases failed output syncobjs so waiters cannot deadlock, but
+the Windows provider reports that terminal payload with errno=EIO.  Treating
+every non-timeout provider error as VK_ERROR_UNKNOWN loses Vulkan's required
+device-loss state and previously allowed a failed GPU command to look like a
+successful fence.
+
+Map EIO to vk_device_set_lost().  Timeout and unrelated provider errors retain
+their existing behavior.
+---
+ src/vulkan/runtime/vk_drm_syncobj.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
+index 57de98e0000..8e2e35f0000 100644
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -355,6 +355,10 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
+
+    if (err && errno == ETIME) {
+       return VK_TIMEOUT;
++   } else if (err && errno == EIO) {
++      return vk_device_set_lost(
++         device,
++         "GPU output fence completed with a failed KMD outcome");
+    } else if (err) {
+       return vk_errorf(device, VK_ERROR_UNKNOWN,
+                        "DRM_IOCTL_SYNCOBJ_WAIT failed: %m");
+--
+2.50.1

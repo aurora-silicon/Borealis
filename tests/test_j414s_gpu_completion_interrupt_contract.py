@@ -13,9 +13,14 @@ class J414sGpuCompletionInterruptContractTests(unittest.TestCase):
         cls.header = (GPU / "src/driver/agxkmd.h").read_text()
         cls.device = (GPU / "src/driver/device.c").read_text()
         cls.completion = (GPU / "src/driver/completion.c").read_text()
+        cls.ioctl = (GPU / "src/driver/ioctl.c").read_text()
         cls.ioctl_queue = (GPU / "src/driver/ioctl_queue.c").read_text()
         cls.event_memory = (GPU / "src/driver/event_memory.c").read_text()
         cls.heap = (GPU / "src/driver/heap.c").read_text()
+        cls.telemetry = (GPU / "src/driver/telemetry.c").read_text()
+        cls.telemetry_header = (
+            GPU / "src/driver/AppleAgxGpuTelemetry.h"
+        ).read_text()
         cls.project = (GPU / "AppleAgxGpu.vcxproj").read_text()
         cls.cross_build = (GPU / "build-macos.sh").read_text()
 
@@ -111,15 +116,18 @@ class J414sGpuCompletionInterruptContractTests(unittest.TestCase):
         # silently drop.
         self.assertIn("MailboxRingOverflow", self.completion)
         overflow = self.completion.index("MailboxRingOverflow, 0, 0) != 0")
-        self.assertIn("goto poison", self.completion[overflow:overflow + 200])
+        self.assertIn("AGXKMD_GOTO_POISON(",
+                      self.completion[overflow:overflow + 200])
 
     def test_live_event_ring_and_stamp_backing_are_consumed(self):
         self.assertIn("NTASI_AGX_INITDATA_CHAN_EVENT", self.completion)
         self.assertIn("NTASI_AGX_INITDATA_CHANNEL_RING_SHARED", self.completion)
-        self.assertIn("AgxkmdEventMemoryPrepareFirmwareRead", self.completion)
+        self.assertIn("AgxkmdEventMemoryPrepareCompletionRead",
+                      self.completion)
         self.assertIn("ntasi_agx_event_drain_prepare", self.completion)
         self.assertIn("ntasi_agx_event_drain_interpret", self.completion)
-        self.assertIn("ntasi_agx_event_completion_prepare", self.completion)
+        self.assertIn("ntasi_agx_event_completion_prepare_diagnostic",
+                      self.completion)
         self.assertIn("ntasi_agx_event_completion_apply", self.completion)
         self.assertIn("ntasi_agx_event_drain_advance", self.completion)
         self.assertIn("AgxkmdCompletionDispatchNextOutcome", self.completion)
@@ -131,6 +139,259 @@ class J414sGpuCompletionInterruptContractTests(unittest.TestCase):
         self.assertIn("&devCtx->CompletionPathPoisoned, 1", self.completion)
         self.assertIn("devCtx->FirmwareBooted = FALSE", self.completion)
         self.assertIn("Once poisoned, never re-enter RTKit", self.completion)
+
+    def test_mailbox_work_is_serialized_across_reused_callbacks_and_d0_exit(self):
+        self.assertIn("WDFWAITLOCK MailboxWorkLock", self.header)
+        self.assertIn(
+            "WdfWaitLockCreate(&lockAttrs, &devCtx->MailboxWorkLock)",
+            self.device,
+        )
+        work_start = self.completion.index("AgxkmdEvtInterruptWorkItem(")
+        work = self.completion[work_start:]
+        acquire = work.index(
+            "WdfWaitLockAcquire(devCtx->MailboxWorkLock, NULL)"
+        )
+        prepare = work.index("ntasi_agx_event_drain_prepare(")
+        advance = work.index("ntasi_agx_event_drain_advance(")
+        release = work.index("WdfWaitLockRelease(devCtx->MailboxWorkLock)")
+        self.assertLess(acquire, prepare)
+        self.assertLess(prepare, advance)
+        self.assertLess(advance, release)
+        lock_held = work.index(
+            "if (InterlockedCompareExchange(\n"
+            "            &devCtx->CompletionPathPoisoned",
+            acquire,
+        )
+        self.assertNotIn("return;", work[lock_held:release])
+
+        d0_start = self.device.index("AgxkmdEvtDeviceD0Exit(")
+        d0_end = self.device.index("AgxkmdEvtFileCreate(", d0_start)
+        d0 = self.device[d0_start:d0_end]
+        d0_acquire = d0.index(
+            "WdfWaitLockAcquire(devCtx->MailboxWorkLock, NULL)"
+        )
+        shutdown = d0.index("AgxkmdQueuePersistentShutdown(devCtx)")
+        power_down = d0.index("AgxkmdPowerDown(devCtx)")
+        d0_release = d0.index("WdfWaitLockRelease(devCtx->MailboxWorkLock)")
+        self.assertLess(d0_acquire, shutdown)
+        self.assertLess(shutdown, power_down)
+        self.assertLess(power_down, d0_release)
+        self.assertNotIn("return STATUS_DEVICE_BUSY", d0[d0_acquire:d0_release])
+
+    def test_mailbox_owner_coalesces_callbacks_and_drains_to_stable_empty(self):
+        self.assertIn("volatile LONG MailboxWorkOwner", self.header)
+        self.assertIn("volatile LONG MailboxWorkPending", self.header)
+        self.assertIn("AGXKMD_MAILBOX_RING_BURSTS 8u", self.header)
+        self.assertIn(
+            "(AGXKMD_MAILBOX_SERVICE_LIMIT * "
+            "AGXKMD_MAILBOX_RING_BURSTS + 1u)",
+            self.header,
+        )
+
+        work_start = self.completion.index("AgxkmdEvtInterruptWorkItem(")
+        work = self.completion[work_start:]
+        owner = work.index("&devCtx->MailboxWorkOwner, 1, 0")
+        pending = work.index("&devCtx->MailboxWorkPending, 1", owner)
+        secondary_return = work.index("return;", pending)
+        wait_lock = work.index(
+            "WdfWaitLockAcquire(devCtx->MailboxWorkLock, NULL)",
+            secondary_return,
+        )
+        drain = work.index("\ndrain_owned:", wait_lock)
+        clear_pending = work.index("&devCtx->MailboxWorkPending, 0", drain)
+        release_owner = work.index("&devCtx->MailboxWorkOwner, 0", drain)
+        stable_pending = work.index(
+            "&devCtx->MailboxWorkPending, 0, 0", release_owner
+        )
+        stable_ring = work.index("AgxkmdMailboxRingPending(devCtx)",
+                                 stable_pending)
+        reclaim = work.index("&devCtx->MailboxWorkOwner, 1, 0", stable_ring)
+        release_lock = work.index(
+            "WdfWaitLockRelease(devCtx->MailboxWorkLock)", reclaim
+        )
+        self.assertLess(owner, pending)
+        self.assertLess(pending, secondary_return)
+        self.assertLess(secondary_return, wait_lock)
+        self.assertLess(wait_lock, drain)
+        self.assertLess(drain, clear_pending)
+        self.assertLess(clear_pending, release_owner)
+        self.assertLess(release_owner, stable_pending)
+        self.assertLess(stable_pending, stable_ring)
+        self.assertLess(stable_ring, reclaim)
+        self.assertLess(reclaim, release_lock)
+
+    def test_mailbox_saturation_and_handoff_model_loses_no_edge(self):
+        service_limit = 1024
+        bursts = 8
+        capacity = service_limit * bursts + 1
+        ring = []
+        owner = 0
+        pending = 0
+
+        def isr_burst(first):
+            nonlocal pending
+            for value in range(first, first + service_limit):
+                self.assertLess(len(ring), capacity - 1)
+                ring.append(value)
+            pending = 1
+
+        # Fill every usable slot with eight coalesced ISR bursts. The old
+        # capacity==limit contract failed on the last message of burst one.
+        for burst in range(bursts):
+            isr_burst(burst * service_limit)
+        self.assertEqual(len(ring), capacity - 1)
+
+        # One callback owns all Event processing. Reused callbacks merely set
+        # Pending; the owner consumes bounded batches and immediately loops
+        # until the ring is stable-empty.
+        self.assertEqual(owner, 0)
+        owner = 1
+        consumed = []
+        while pending or ring:
+            pending = 0
+            batch = min(service_limit, len(ring))
+            consumed.extend(ring[:batch])
+            del ring[:batch]
+            if ring:
+                pending = 1
+        owner = 0
+        self.assertEqual(consumed, list(range(service_limit * bursts)))
+        self.assertFalse(ring)
+
+        # Deterministic return-race cases: an arrival before Owner clears is
+        # represented by Pending and reclaimed by the current callback; an
+        # arrival after Owner clears wins ownership itself.
+        owner = 1
+        pending = 1
+        owner = 0
+        if pending and owner == 0:
+            owner = 1
+        self.assertEqual(owner, 1)
+        owner = 0
+        pending = 0
+        ring.append(service_limit * bursts)
+        if owner == 0:
+            owner = 1
+        self.assertEqual(owner, 1)
+        self.assertEqual(ring.pop(0), service_limit * bursts)
+
+    def test_isr_budget_exhaustion_is_backpressure_not_overflow(self):
+        """A level IRQ may still be asserted after one bounded DIRQL pass.
+        That is a request for another pass, not evidence that the software
+        ring lost a message. Only an actual ring-push refusal may poison."""
+        isr_start = self.completion.index("\nAgxkmdEvtInterruptIsr(")
+        isr_end = self.completion.index("\nAgxkmdEvtInterruptWorkItem(")
+        isr = re.sub(r"/\*.*?\*/", "", self.completion[isr_start:isr_end],
+                     flags=re.S)
+        push_failure = isr.index(
+            "if (!AgxkmdMailboxRingPush(devCtx, &message))"
+        )
+        overflow_set = isr.index(
+            "InterlockedExchange(&devCtx->MailboxRingOverflow, 1)",
+            push_failure,
+        )
+        loop_end = isr.index("if (!queued", overflow_set)
+
+        self.assertIn("AGXKMD_MAILBOX_SERVICE_LIMIT", isr)
+        self.assertLess(push_failure, overflow_set)
+        self.assertLess(overflow_set, loop_end)
+        self.assertEqual(
+            isr.count(
+                "InterlockedExchange(&devCtx->MailboxRingOverflow, 1)"
+            ),
+            1,
+        )
+        self.assertNotIn(
+            "if (ntasi_asc_can_receive(&devCtx->AscTransport))",
+            isr[overflow_set:loop_end],
+        )
+        self.assertIn("&devCtx->MailboxWorkPending, 1", isr[loop_end:])
+
+        # Model the exact live failure: one full capture budget completes
+        # while the FIFO still contains valid traffic. No retained message is
+        # lost, work is queued, and the asserted level line gets another pass.
+        fifo = list(range(1025))
+        retained = []
+        budget = 1024
+        for _ in range(budget):
+            retained.append(fifo.pop(0))
+        self.assertTrue(fifo)       # level line remains asserted
+        self.assertEqual(len(retained), budget)
+        overflow = False           # push never refused
+        work_pending = bool(retained)
+        self.assertFalse(overflow)
+        self.assertTrue(work_pending)
+        retained.append(fifo.pop(0))  # next ISR pass
+        self.assertFalse(fifo)
+
+    def test_completion_apply_failure_records_exact_substage_before_poison(self):
+        work_start = self.completion.index("AgxkmdEvtInterruptWorkItem(")
+        work = self.completion[work_start:]
+        prepare = work.index("ntasi_agx_event_completion_prepare_diagnostic(")
+        prepare_stage = work.index(
+            "APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_PREPARE",
+            prepare,
+        )
+        apply = work.index("ntasi_agx_event_completion_apply(", prepare_stage)
+        apply_stage = work.index(
+            "APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_APPLY", apply
+        )
+        advance = work.index("ntasi_agx_event_drain_advance(", apply_stage)
+        advance_stage = work.index(
+            "APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_DRAIN_ADVANCE",
+            advance,
+        )
+        unlock = work.index("WdfSpinLockRelease(devCtx->SubmissionLock)", advance)
+        poison = work.index("\npoison:", unlock)
+        publish = work.index(
+            "AgxkmdPublishCompletionApplyFailureTelemetry(", poison
+        )
+        self.assertLess(prepare, prepare_stage)
+        self.assertLess(prepare_stage, apply)
+        self.assertLess(apply, apply_stage)
+        self.assertLess(apply_stage, advance)
+        self.assertLess(advance, advance_stage)
+        self.assertLess(advance_stage, unlock)
+        self.assertLess(unlock, poison)
+        self.assertLess(poison, publish)
+        self.assertIn("Record->drain_before_rptr = Event->before_rptr",
+                      self.completion)
+        self.assertIn("Record->drain_live_rptr = liveRptr", self.completion)
+        self.assertIn("Record->drain_live_wptr = liveWptr", self.completion)
+        self.assertIn("Record->owner_failure_reason = Failure->reason",
+                      self.completion)
+
+        self.assertIn(
+            'L"AppleAgxGpuLastCompletionApplyFailureV1"',
+            self.telemetry_header,
+        )
+        writer_start = self.telemetry.index(
+            "AgxkmdPublishCompletionApplyFailureTelemetry("
+        )
+        writer_end = self.telemetry.index(
+            "AgxkmdPublishStartTelemetry(", writer_start
+        )
+        writer = self.telemetry[writer_start:writer_end]
+        claim = writer.index("CompletionApplyFailureClaimed")
+        generation = writer.index("record->generation, 1")
+        valid = writer.index("record->valid, 1")
+        registry = writer.index("WdfRegistryAssignValue")
+        self.assertIn("KeGetCurrentIrql() != PASSIVE_LEVEL", writer)
+        self.assertLess(claim, generation)
+        self.assertLess(generation, valid)
+        self.assertLess(valid, registry)
+
+    def test_submit_diagnostic_cannot_bypass_device_loss_gate(self):
+        start = self.ioctl.index(
+            "IoControlCode == AGXKMD_DIAG_SUBMIT_QUERY_CTL")
+        end = self.ioctl.index(
+            "agxkmd_ioctl_id_from_ctl", start)
+        body = self.ioctl[start:end]
+        poison = body.index("CompletionPathPoisoned")
+        query = body.index("AgxkmdSubmitDiagQuery")
+
+        self.assertLess(poison, query)
+        self.assertIn("STATUS_DEVICE_REMOVED", body[poison:query])
 
     def test_retained_output_arm_does_not_apply_sync_transaction_twice(self):
         start = self.completion.index("AgxkmdCompletionOwnerArmRetained(")
@@ -158,7 +419,8 @@ class J414sGpuCompletionInterruptContractTests(unittest.TestCase):
         isr = self.completion.index("AgxkmdEvtInterruptIsr(", public)
         self.assertIn("*OutHardwareToken = outcome.token", self.completion)
         self.assertIn(
-            "Dev, OutSucceeded, OutFault, NULL", self.completion[public:isr])
+            "Dev, OutSucceeded, OutFault, NULL, FALSE",
+            self.completion[public:isr])
         drain_body = self.completion[drain_all:isr]
         dispatch = drain_body.index(
             "AgxkmdCompletionDispatchNextOutcomeInternal(")
@@ -169,7 +431,7 @@ class J414sGpuCompletionInterruptContractTests(unittest.TestCase):
             "Dev, hardwareToken, succeeded, fault", drain_body[tail:])
         self.assertIn("AgxkmdHardwareOutcomeStatus(fault)", drain_body[tail:])
         self.assertIn(
-            "AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx)",
+            "AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx,",
             self.completion[isr:],
         )
         outcome_status = self.completion[
@@ -189,8 +451,9 @@ class J414sGpuCompletionInterruptContractTests(unittest.TestCase):
         fallback = self.completion.index(
             "ntasi_agx_queue_fail_all(", recover)
         dispatch = self.completion.index(
-            "status = AgxkmdCompletionDispatchAllHardwareOutcomesLocked(\n"
-            "                    devCtx);",
+            "dispatcherStatus =\n"
+            "                    AgxkmdCompletionDispatchAllHardwareOutcomesLocked(\n"
+            "                        devCtx, FALSE",
             fallback)
         quiesce = self.completion.index("terminalEventObserved = TRUE", fallback)
         self.assertLess(fallback, dispatch)
@@ -229,7 +492,7 @@ class J414sGpuCompletionInterruptContractTests(unittest.TestCase):
             "AgxkmdCompletionReleaseQueueBoundary(devCtx)", ledger
         )
         dispatch_all = isr.index(
-            "AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx)",
+            "AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx,",
             release_queue,
         )
         release_async = isr.index(

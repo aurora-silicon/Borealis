@@ -44,6 +44,56 @@ enum ntasi_agx_event_completion_action_kind {
     NTASI_AGX_EVENT_COMPLETION_ACTION_FAILURE = 3,
 };
 
+/* Stable diagnosis for NTASI_AGX_EVENT_COMPLETION_ERR_OWNER.  The public
+ * status remains -5 so existing callers keep their fail-closed contract, while
+ * this enum names the exact invariant that find_owner() rejected. Values are
+ * append-only because the Windows telemetry record publishes them verbatim. */
+enum ntasi_agx_event_completion_owner_failure_reason {
+    NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_NONE = 0,
+    NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_DUP_TOKEN = 1,
+    NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_NOT_FOUND = 2,
+    NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_IDENTITY_MISMATCH = 3,
+    NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_BAD_STATE = 4,
+    NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_TERMINAL_OUTCOME_MISMATCH = 5,
+};
+
+#define NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_MAX_MATCHES 2u
+
+struct ntasi_agx_event_completion_owner_match {
+    uint64_t token;
+    uint32_t slot;
+    uint32_t queue_id;
+    uint32_t queue_generation;
+    uint32_t state;
+    uint32_t succeeded;
+    uint32_t fault;
+};
+
+/* Mutation-free snapshot captured by prepare_diagnostic() under the caller's
+ * queue/owner lock.  At most two matching records are needed: two proves the
+ * duplicate-token invariant breach, while all other failures have zero or one.
+ * No pointers are exposed by the portable core. */
+struct ntasi_agx_event_completion_owner_failure {
+    uint64_t action_token;
+    uint32_t reason;
+    uint32_t action_queue_id;
+    uint32_t action_queue_generation;
+    uint32_t action_kind;
+    uint32_t action_fault;
+    uint32_t token_match_count;
+    struct ntasi_agx_event_completion_owner_match
+        matches[NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_MAX_MATCHES];
+    uint32_t queue_record_slot;
+    uint32_t queue_record_state;
+    uint32_t queue_record_queue_id;
+    uint32_t queue_record_queue_generation;
+    uint32_t queue_record_pipe_mask;
+    uint32_t queue_record_pipe_done_mask;
+    uint32_t queue_record_fault;
+    uint32_t queue_record_out_sync_count;
+    uint32_t queue_record_target_stamp[NTASI_AGX_QUEUE_PIPE_COUNT];
+};
+
 enum ntasi_agx_event_completion_slot_class {
     NTASI_AGX_EVENT_COMPLETION_SLOT_NONE = 0,
     NTASI_AGX_EVENT_COMPLETION_SLOT_STALE = 1,
@@ -96,6 +146,16 @@ int ntasi_agx_event_completion_prepare(
     const struct ntasi_agx_queue_store *queues,
     const struct ntasi_agx_submission_owner_store *owners,
     struct ntasi_agx_event_completion_transaction *transaction);
+
+/* Same atomic prepare contract, with an additional scalar-only diagnosis when
+ * the return value is ERR_OWNER. `transaction` remains untouched on every
+ * failure; `owner_failure` is zero/NONE for all non-owner failures. */
+int ntasi_agx_event_completion_prepare_diagnostic(
+    const struct ntasi_agx_event_drain_transaction *event,
+    const struct ntasi_agx_queue_store *queues,
+    const struct ntasi_agx_submission_owner_store *owners,
+    struct ntasi_agx_event_completion_transaction *transaction,
+    struct ntasi_agx_event_completion_owner_failure *owner_failure);
 
 /* Applies the prepared plan once. Any unexpected cross-ledger failure after
  * mutation poisons the transaction; there is deliberately no rollback after

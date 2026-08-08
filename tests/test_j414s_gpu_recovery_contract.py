@@ -207,7 +207,10 @@ class DriverWiringContractTests(unittest.TestCase):
     def test_channel_error_recovers_exact_owner_or_fails_closed(self):
         self.assertIn("channelQueueInfoDva", self.completion)
         self.assertIn("AgxkmdCompletionTryRecoverChannel", self.completion)
-        self.assertIn("if (channelRecoveryCandidate &&", self.completion)
+        self.assertIn(
+            "recoveryStatus = channelRecoveryCandidate ?", self.completion
+        )
+        self.assertIn(": STATUS_NOT_FOUND;", self.completion)
         self.assertIn("AgxkmdRecoveryRecoverChannel", self.completion)
         self.assertIn("NTASI_AGX_QUEUE_FAULT_RESET", self.completion)
         self.assertIn("QueueInfoDva", self.completion)

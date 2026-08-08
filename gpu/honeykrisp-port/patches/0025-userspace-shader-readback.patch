@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sat, 8 Aug 2026 14:00:00 -0400
+Subject: [PATCH] asahi/win: read the uploaded shader back from userspace
+
+Two kernel-side attempts to read the shader binary bugchecked the machine
+(0.8.31.0 and 0.8.32.0, both ESR EC 0x17 SMC, same instruction, same relative
+target). The cause is now understood without further hardware: GEM_CREATE maps
+a BO MmCached only for AGX_BO_WRITEBACK and MmWriteCombined otherwise, and the
+shader upload heap is write-combined. 0.8.32.0's "fix" mapped it PAGE_NOCACHE,
+but on ARM64 NOCACHE is Device memory while write-combine is Normal-NC -- a
+different memory type, so it stayed a mismatched alias. That also explains why
+the CDM reader survives every run: its stream BO is writeback, so the cached
+mapping matched.
+
+So take the question out of the kernel entirely. hk_upload_shader already holds
+a valid CPU mapping of the shader BO; read the bytes back through it after the
+memcpy. No physical mapping, no attribute question, no crash risk.
+
+It is a READBACK, not an echo of the source buffer: it reports what is visible
+at the BO's own mapping after the copy, so "the bytes never landed" is
+distinguishable from "the bytes are wrong". An all-zero readback gets its own
+FATAL, since a shader that reads back as zeroes would execute nothing -- real
+dispatch, real time, no stores, no fault, which is the measured signature.
+
+Reading back through a write-combining mapping is slow; this runs once per
+shader and only under NTAGX_BO_LOG=1.
+
+Diagnostics only.
+---
+diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
+index c99ef19..ee8ab47 100644
+--- a/src/asahi/vulkan/hk_shader.c
++++ b/src/asahi/vulkan/hk_shader.c
+@@ -966,6 +966,53 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
+       }
+
+       memcpy(map, shader->b.binary, size);
++
++      /*
++       * READ THE UPLOADED SHADER BACK THROUGH ITS OWN MAPPING.
++       *
++       * This answers "is the binary really there and does it look like AGX
++       * code" from userspace, using the mapping Mesa already holds. No kernel
++       * physical read is involved -- two attempts at that bugchecked the
++       * machine, because the shader heap is write-combined and mapping a WC
++       * page under any other attribute is an alias ARM64 will not tolerate.
++       * Here the attribute question does not arise at all.
++       *
++       * It is a READBACK, not an echo of the source buffer: it prints what is
++       * visible at shader->bo's mapping after the copy, so "the bytes never
++       * landed" is distinguishable from "the bytes are wrong". Reading back
++       * through a write-combining mapping is slow but correct, and this runs
++       * once per shader under a debug flag.
++       */
++      if (ntagx_bo_log_enabled()) {
++         const volatile uint32_t *rb = (const volatile uint32_t *)map;
++         size_t words = size / 4;
++         size_t show = words < 32 ? words : 32;
++         size_t nonzero = 0;
++
++         for (size_t w = 0; w < words; w++)
++            if (rb[w] != 0)
++               nonzero++;
++
++         fprintf(stderr,
++                 "NTAGX_UPLOAD: preamble stage=%u handle=%u gpu_va=0x%" PRIx64
++                 " size=%zu preamble_off=%u  %zu/%zu words non-zero\n",
++                 (unsigned)shader->info.stage, (unsigned)shader->bo->handle,
++                 shader->bo->va ? (uint64_t)shader->bo->va->addr : 0ull, size,
++                 (unsigned)shader->b.info.preamble_offset, nonzero, words);
++         for (size_t w = 0; w < show; w += 8) {
++            fprintf(stderr, "NTAGX_UPLOAD: +0x%03zx ", w * 4);
++            for (size_t k = 0; k < 8 && (w + k) < show; k++)
++               fprintf(stderr, " %08x", rb[w + k]);
++            fprintf(stderr, "\n");
++         }
++         if (nonzero == 0)
++            fprintf(stderr,
++                    "NTAGX FATAL: the uploaded shader reads back as ALL ZEROES "
++                    "through its own mapping. The CPU's write did not reach "
++                    "this buffer, so the USC would execute nothing: real "
++                    "dispatch, real time, no stores, no fault.\n");
++      }
++
+       shader->preamble_addr =
+          shader->bo->va->addr + shader->b.info.preamble_offset;
+    }

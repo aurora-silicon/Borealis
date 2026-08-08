@@ -558,10 +558,26 @@ static void test_mutable_page_tables(void)
     check(((leaf >> 2) & 7u) == 2u && (leaf & (1ull << 11)) != 0,
           "mutable leaf is uncached/shared and non-global");
 
+    /* Idempotent re-map: same VA, same PA, same protection is a no-op.  The
+     * Windows WSI present path re-asserts the read-only "RO shadow" bind of a
+     * swapchain image BO, firing the identical bind twice; the second must
+     * succeed and must not allocate or free any tables. */
     check(ntasi_agx_uat_map_page(&ntasi_agx_uat_params_g13g14, &ops, &mem, ttbr,
-                                  va0, pa0, &rw) == NTASI_AGX_UAT_ERR_MAPPED,
-          "mutable duplicate map is rejected");
-    check(mut_live_pages(&mem) == 3, "duplicate map does not leak tables");
+                                  va0, pa0, &rw) == NTASI_AGX_UAT_OK,
+          "idempotent duplicate map succeeds");
+    check(mut_live_pages(&mem) == 3, "idempotent map does not leak tables");
+    check(mut_read64(&mem, l3 + (uint64_t)i3 * 8u, &leaf) == 0 &&
+              (leaf & NTASI_AGX_UAT_OFFSET_MASK) == pa0,
+          "idempotent map leaves the original PTE untouched");
+    /* A genuine clash -- same VA, different PA -- is still rejected. */
+    check(ntasi_agx_uat_map_page(&ntasi_agx_uat_params_g13g14, &ops, &mem, ttbr,
+                                  va0, pa0 + NTASI_AGX_UAT_PAGE_SIZE, &rw) ==
+              NTASI_AGX_UAT_ERR_MAPPED,
+          "conflicting map at same VA different PA is rejected");
+    check(mut_live_pages(&mem) == 3, "conflicting map does not leak tables");
+    check(mut_read64(&mem, l3 + (uint64_t)i3 * 8u, &leaf) == 0 &&
+              (leaf & NTASI_AGX_UAT_OFFSET_MASK) == pa0,
+          "conflicting map does not disturb the existing PTE");
     check(ntasi_agx_uat_map_page(&ntasi_agx_uat_params_g13g14, &ops, &mem, ttbr,
                                   va1, pa0 + NTASI_AGX_UAT_PAGE_SIZE, &rw) ==
               NTASI_AGX_UAT_OK,

@@ -195,6 +195,7 @@
     <ClCompile Include="cores\agx-cmdstream-core\agx_event_completion.c" />
     <ClCompile Include="cores\agx-cmdstream-core\agx_queue.c" />
     <ClCompile Include="cores\agx-cmdstream-core\agx_queue_backing.c" />
+    <ClCompile Include="cores\agx-cmdstream-core\agx_notifier_threshold.c" />
     <ClCompile Include="cores\agx-cmdstream-core\agx_queue_memory.c" />
     <ClCompile Include="cores\agx-cmdstream-core\agx_queue_tpc.c" />
     <ClCompile Include="cores\agx-cmdstream-core\agx_submit_plan.c" />
@@ -213,6 +214,7 @@
     <ClCompile Include="cores\agx-cmdstream-core\agx_vm_heap.c" />
     <ClCompile Include="cores\agx-resource-core\agx_resource.c" />
     <ClCompile Include="cores\agx-initdata-core\agx_initdata.c" />
+    <ClCompile Include="cores\agx-hwdata-iomap-core\agx_hwdata_iomap.c" />
     <ClCompile Include="cores\agx-uat-core\agx_uat.c" />
     <ClCompile Include="cores\apple-pmgr-core\apple_pmgr.c" />
     <ClCompile Include="cores\agx-start-guard-core\agx_start_guard.c" />
@@ -266,6 +268,7 @@
     <ClInclude Include="cores\agx-timestamp-object-core\agx_timestamp_object.h" />
     <ClInclude Include="cores\agx-timestamp-object-core\agx_timestamp_platform.h" />
     <ClInclude Include="cores\agx-initdata-core\agx_initdata.h" />
+    <ClInclude Include="cores\agx-hwdata-iomap-core\agx_hwdata_iomap.h" />
     <ClInclude Include="cores\agx-uat-core\agx_uat.h" />
     <ClInclude Include="cores\apple-pmgr-core\apple_pmgr.h" />
     <ClInclude Include="cores\agx-rtkit-transport-core\agx_rtkit_transport.h" />

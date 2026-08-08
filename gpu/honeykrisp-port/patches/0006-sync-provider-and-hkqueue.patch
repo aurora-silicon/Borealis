@@ -368,7 +368,7 @@ index e7e6aec..1ef7df2 100644
 @@ -25,7 +25,7 @@
  #include "hk_image.h"
  #include "hk_physical_device.h"
- 
+
 -#include <xf86drm.h>
 +#include "drm-uapi/drm.h"
  #include "util/list.h"
@@ -386,29 +386,29 @@ index e7e6aec..1ef7df2 100644
 @@ -55,8 +53,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
        assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
        const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
- 
+
 -      drmSyncobjTransfer(fd, queue->drm.syncobj, ++queue->drm.timeline_value,
 -                         syncobj->syncobj, wait->wait_value, 0);
 +      dev->vk.sync->transfer(dev->vk.sync, queue->drm.syncobj,
 +                             ++queue->drm.timeline_value, syncobj->syncobj,
 +                             wait->wait_value, 0);
     }
- 
+
     /* Transfer the queue timeline into each out fence. They will all be
 @@ -69,8 +68,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
        const struct vk_drm_syncobj *syncobj =
           vk_sync_as_drm_syncobj(signal->sync);
- 
+
 -      drmSyncobjTransfer(fd, syncobj->syncobj, signal->signal_value,
 -                         queue->drm.syncobj, queue->drm.timeline_value, 0);
 +      dev->vk.sync->transfer(dev->vk.sync, syncobj->syncobj,
 +                             signal->signal_value, queue->drm.syncobj,
 +                             queue->drm.timeline_value, 0);
     }
- 
+
     return VK_SUCCESS;
 @@ -898,8 +898,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
- 
+
     if (dev->dev.debug & AGX_DBG_SYNC) {
        /* Wait for completion */
 -      int err = drmSyncobjTimelineWait(
@@ -416,12 +416,12 @@ index e7e6aec..1ef7df2 100644
 +      int err = dev->vk.sync->timeline_wait(
 +         dev->vk.sync, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
           INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
- 
+
        if (err) {
 @@ -973,7 +973,7 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
     queue->drm.id = agx_create_command_queue(&dev->dev, drm_priority);
     queue->drm.virt_ring_idx = drm_priority + 1;
- 
+
 -   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
 +   if (dev->vk.sync->create(dev->vk.sync, 0, &queue->drm.syncobj)) {
        mesa_loge("drmSyncobjCreate() failed %d\n", errno);
@@ -429,7 +429,7 @@ index e7e6aec..1ef7df2 100644
        vk_queue_finish(&queue->vk);
 @@ -983,8 +983,8 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
     }
- 
+
     uint64_t initial_value = 1;
 -   if (drmSyncobjTimelineSignal(dev->dev.fd, &queue->drm.syncobj,
 -                                &initial_value, 1)) {
@@ -447,6 +447,5 @@ index e7e6aec..1ef7df2 100644
     agx_destroy_command_queue(&dev->dev, queue->drm.id);
     vk_queue_finish(&queue->vk);
     vk_free(&dev->vk.alloc, queue);
--- 
+--
 2.50.1 (Apple Git-155)
-

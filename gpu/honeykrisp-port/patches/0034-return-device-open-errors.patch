@@ -1,0 +1,85 @@
+From c8d7d6f7b99d1c60544f0f5de22783cc671f5cd1 Mon Sep 17 00:00:00 2001
+From: NTASI GPU <gpu@ntasi.local>
+Date: Sat, 8 Aug 2026 05:10:00 -0400
+Subject: [PATCH] asahi/lib: return device-open ioctl failures
+
+Opening a second Vulkan process after the KMD had failed closed produced a
+normal VM_CREATE error, but agx_open_device asserted and aborted the process.
+A full user dump pinned the fast-fail to agx_device.c's VM_CREATE assertion.
+
+Treat GET_PARAMS and VM_CREATE as fallible provider calls.  Delay the local
+decode/sparse-array/lock setup until the VM exists so the caller's existing
+failure path only needs to close its device handle.  Physical-device
+enumeration can then report the error without a fatal CRT assertion.
+---
+ src/asahi/lib/agx_device.c | 38 +++++++++++++++++++++-----------------
+ 1 file changed, 21 insertions(+), 17 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
+index 1871a3079ef..2ff754a6ee5 100644
+--- a/src/asahi/lib/agx_device.c
++++ b/src/asahi/lib/agx_device.c
+@@ -626,10 +626,15 @@ agx_open_device(void *memctx, struct agx_device *dev)
+
+    params_size = dev->ops.get_params(dev, &dev->params, sizeof(dev->params));
+    if (params_size <= 0) {
+-      assert(0);
++      fprintf(stderr, "Failed to query AGX device parameters: %m\n");
+       return false;
+    }
+-   assert(params_size >= sizeof(dev->params));
++   if (params_size < sizeof(dev->params)) {
++      fprintf(stderr,
++              "AGX parameter reply is too short (%zd, expected at least %zu)\n",
++              params_size, sizeof(dev->params));
++      return false;
++   }
+
+    dev->chip = agx_chip_from_params(&dev->params);
+    if (dev->chip == AGX_CHIP_UNKNOWN) {
+@@ -714,19 +719,6 @@ agx_open_device(void *memctx, struct agx_device *dev)
+    assert(dev->shader_base >= dev->params.vm_start);
+    assert(user_start < dev->params.vm_end);
+
+-   dev->agxdecode = agxdecode_new_context(dev->shader_base);
+-
+-   agx_init_timestamps(dev);
+-
+-   util_sparse_array_init(&dev->bo_map, sizeof(struct agx_bo), 512);
+-   simple_mtx_init(&dev->bo_map_lock, mtx_plain);
+-
+-   simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
+-   list_inithead(&dev->bo_cache.lru);
+-
+-   for (unsigned i = 0; i < ARRAY_SIZE(dev->bo_cache.buckets); ++i)
+-      list_inithead(&dev->bo_cache.buckets[i]);
+-
+    // Put the kernel heap at the top of the address space.
+    // Give it 32GB of address space, should be more than enough for any
+    // reasonable use case.
+@@ -740,10 +732,22 @@ agx_open_device(void *memctx, struct agx_device *dev)
+    int ret = dev->ops.simple_ioctl(dev, DRM_IOCTL_ASAHI_VM_CREATE, &vm_create);
+    if (ret) {
+       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_CREATE failed: %m\n");
+-      assert(0);
+       return false;
+    }
+
++   dev->agxdecode = agxdecode_new_context(dev->shader_base);
++
++   agx_init_timestamps(dev);
++
++   util_sparse_array_init(&dev->bo_map, sizeof(struct agx_bo), 512);
++   simple_mtx_init(&dev->bo_map_lock, mtx_plain);
++
++   simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
++   list_inithead(&dev->bo_cache.lru);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(dev->bo_cache.buckets); ++i)
++      list_inithead(&dev->bo_cache.buckets[i]);
++
+    /* Round the user VA window to powers-of-two... */
+    user_start = util_next_power_of_two64(user_start);
+    user_size = util_next_power_of_two64(user_size + 1) >> 1;
+--
+2.50.1

@@ -72,6 +72,21 @@ struct ntasi_agx_heap_set {
     struct ntasi_agx_heap heaps[NTASI_AGX_HEAP_CLASS_COUNT];
 };
 
+/*
+ * Exact firmware-cache garbage licensed by one cache-flushing DeviceControl
+ * command.  Counts are sampled before command publication and collection
+ * removes only those oldest objects after firmware acknowledges it.  Objects
+ * retired while the command is in flight therefore remain quarantined for a
+ * later flush, matching Linux Asahi's allocator-lock ordering without making
+ * the platform hold a blocking lock across a firmware wait.
+ */
+struct ntasi_agx_heap_garbage_snapshot {
+    uint32_t private_count;
+    uint32_t gpu_ro_count;
+    uint64_t private_bytes;
+    uint64_t gpu_ro_bytes;
+};
+
 struct ntasi_agx_heap_transaction_allocation {
     struct ntasi_agx_heap_allocation allocation;
     uint16_t role;
@@ -149,5 +164,15 @@ int ntasi_agx_heap_transaction_discard_unobserved(
 int ntasi_agx_heap_allocation_retire(
     struct ntasi_agx_heap_set *set,
     const struct ntasi_agx_heap_transaction_allocation *allocation);
+
+int ntasi_agx_heap_garbage_snapshot(
+    const struct ntasi_agx_heap_set *set,
+    struct ntasi_agx_heap_garbage_snapshot *out);
+
+/* Collects exactly the pre-command prefix captured by snapshot.  Both class
+ * counts are validated before either heap is mutated. */
+int ntasi_agx_heap_garbage_collect(
+    struct ntasi_agx_heap_set *set,
+    const struct ntasi_agx_heap_garbage_snapshot *snapshot);
 
 #endif /* NTASI_AGX_HEAP_SET_H */

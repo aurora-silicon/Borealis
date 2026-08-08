@@ -223,6 +223,61 @@ static void test_ring_backpressure_and_reuse(void)
           "wrapped reservation still aborts safely");
 }
 
+static void test_idle_event_reuse_does_not_reregister_workqueue(void)
+{
+    struct ntasi_agx_queue_store store;
+    struct ntasi_agx_queue_reservation reservation;
+    struct ntasi_agx_queue_outcome outcome;
+    uint32_t compute[3] = {0, 0, 1};
+    uint32_t generation;
+    uint32_t previous_stamp = 0;
+    uint8_t slot = NTASI_AGX_QUEUE_NO_SLOT;
+
+    ntasi_agx_queue_store_init(&store);
+    create_queue(&store, 7, 4, &generation);
+
+    /* Seven complete idle cycles reproduce the live failure boundary: the
+     * seventh compute is published at ring index 2 (done/rptr=2, wptr=3).
+     * Only cycle zero may advertise the persistent QueueInfo as new. */
+    for (uint32_t submit = 0; submit < 7u; submit++) {
+        check(ntasi_agx_queue_prepare(
+                  &store, 7, compute, compute, NULL, 0, &reservation) ==
+                  NTASI_AGX_QUEUE_OK,
+              "prepare repeated compute on persistent WorkQueue");
+        if (submit == 0) {
+            slot = reservation.event_slot[2];
+            check(reservation.new_pipe_mask ==
+                      NTASI_AGX_QUEUE_PIPE_COMPUTE_BIT,
+                  "first compute registers its WorkQueue exactly once");
+        } else {
+            check(reservation.event_slot[2] == slot,
+                  "same WorkQueue reacquires its tokenized Event slot");
+            check(reservation.new_pipe_mask == 0,
+                  "Event reacquisition does not re-register QueueInfo");
+            check(reservation.start_stamp[2] == previous_stamp,
+                  "reacquired Event preserves stamp continuity");
+        }
+        check(reservation.start_wptr[2] == submit % 4u &&
+                  reservation.end_wptr[2] == (submit + 1u) % 4u,
+              "persistent WorkQueue advances and wraps exact ring slots");
+        previous_stamp = reservation.target_stamp[2];
+        check(ntasi_agx_queue_arm(&store, reservation.token) ==
+                      NTASI_AGX_QUEUE_OK &&
+                  ntasi_agx_queue_publish(&store, reservation.token) ==
+                      NTASI_AGX_QUEUE_OK &&
+                  ntasi_agx_queue_complete_slot(
+                      &store, slot, reservation.target_stamp[2]) ==
+                      NTASI_AGX_QUEUE_OK &&
+                  ntasi_agx_queue_take_outcome(&store, &outcome) ==
+                      NTASI_AGX_QUEUE_OK,
+              "complete repeated compute and release idle Event slot");
+        check(!store.slots[slot].in_use &&
+                  store.queues[6].pipes[2].event_slot ==
+                      NTASI_AGX_QUEUE_NO_SLOT,
+              "idle Event release does not recreate WorkQueue");
+    }
+}
+
 static void test_prior_dependency_snapshot(void)
 {
     struct ntasi_agx_queue_store store;
@@ -477,6 +532,7 @@ int main(void)
     test_retained_arm_unarm_and_prior_query();
     test_multpipe_completion_transaction();
     test_ring_backpressure_and_reuse();
+    test_idle_event_reuse_does_not_reregister_workqueue();
     test_prior_dependency_snapshot();
     test_stamp_window_backpressure();
     test_invalid_stamp_fault_and_recovery();

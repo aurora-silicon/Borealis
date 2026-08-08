@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 7 Aug 2026 18:00:00 -0400
+Subject: [PATCH] asahi/win: make every CDM non-read say which non-read it was
+
+An all-zero CDM control stream is the headline hypothesis for this bug. 0021
+could therefore produce its most important result -- "the dispatch describes
+no work" -- from a buffer that was simply never filled, because three
+different non-reads all collapsed into one message and a zeroed output buffer.
+
+Zero bytes and zero content are different findings. Each reason is now
+distinct, none of them prints bytes, and the hexdump is gated on an explicit
+OK status rather than on a nonzero length:
+
+  UNTRANSLATED  the stream base has no valid leaf PTE. A FINDING: the GPU
+                cannot translate it, so there are genuinely no bytes.
+  MAP_FAILED    the physical page could not be mapped for reading. The
+                DIAGNOSTIC failed; nothing is implied about the contents.
+  RANGE_EMPTY   the stream range is under 4 bytes -- an empty control stream.
+  NOT_ATTEMPTED no compute command carried a stream base.
+
+Generalised from the Wi-Fi workstream's tally tonight: four rounds lost to
+fields that read as measurements while being unmeasured -- a receipt declared
+but never set, a hardcoded sentinel, a read skipped by an over-broad gate, and
+an initialiser mistaken for a verdict. Every field must be able to say "I was
+not taken", distinct from reading zero. This is that rule applied to the one
+output in this series where a false zero would have been most expensive.
+
+Diagnostics only.
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index f9c0e14..a57ce4b 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -603,7 +603,7 @@ ntagx_submit_verify(struct agx_device *dev)
+               "defect.\n");
+    }
+
+-   if (q.cdm_dump_bytes) {
++   if (q.cdm_dump_bytes && q.cdm_dump_status == AGXKMD_DIAG_CDM_OK) {
+       fprintf(stderr,
+               "NTAGX_CDM: %u bytes at gpu_va 0x%" PRIx64 " (pa 0x%" PRIx64
+               ", bo handle %u), read through the physical page the leaf PTE "
+@@ -627,9 +627,36 @@ ntagx_submit_verify(struct agx_device *dev)
+                  "complete instantly, store nothing and fault nowhere. "
+                  "Whatever userspace built did not reach these pages.\n");
+    } else if (compute) {
+-      fprintf(stderr,
+-              "NTAGX_CDM: not dumped (stream not readable through its leaf "
+-              "PTE)\n");
++      /*
++       * NAME THE NON-READ. An all-zero dump is the headline hypothesis for
++       * this bug, so a failed read must never be presentable as a zeroed
++       * stream. Each reason is distinct and none of them prints bytes.
++       */
++      const char *why;
++      switch (q.cdm_dump_status) {
++      case AGXKMD_DIAG_CDM_UNTRANSLATED:
++         why = "the stream base has NO VALID LEAF PTE -- the GPU cannot "
++               "translate it, so there are no bytes to read (this is a "
++               "finding, not a missing measurement)";
++         break;
++      case AGXKMD_DIAG_CDM_MAP_FAILED:
++         why = "the physical page could not be mapped for reading -- the "
++               "diagnostic failed, and NOTHING is implied about the stream's "
++               "contents";
++         break;
++      case AGXKMD_DIAG_CDM_RANGE_EMPTY:
++         why = "the stream range is under 4 bytes -- the dispatch describes "
++               "an empty control stream";
++         break;
++      case AGXKMD_DIAG_CDM_NOT_ATTEMPTED:
++         why = "not attempted (no compute command carried a stream base)";
++         break;
++      default:
++         why = "unrecognised status";
++         break;
++      }
++      fprintf(stderr, "NTAGX_CDM: NOT READ (status=%u): %s\n",
++              (unsigned)q.cdm_dump_status, why);
+    }
+
+    static bool reported;

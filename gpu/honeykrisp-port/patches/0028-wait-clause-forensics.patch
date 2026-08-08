@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 7 Aug 2026 02:00:00 -0400
+Subject: [PATCH] asahi/win: name the clause that satisfies the fence
+
+0027 measured the thing that had been invisible: NO fence is ever signalled by
+the driver. outcome_signals_hardware and outcome_signals_host are both 0 across
+eight submissions, the Event ring has never once held an event, and the mailbox
+interrupt has fired exactly once -- at boot, with a message that was not an RX
+doorbell. Meanwhile vkWaitForFences returns success and sync_wait_pends stays 0,
+so the wait is satisfied INLINE, every time, without ever going pending.
+
+Reading the source alongside that produced two hard facts and one dead end.
+
+The fact. Every clause of the evaluator that could satisfy a binary fence is
+eliminated on paper: the fence's object is BINARY, the async submit worker's
+output arm (agxkmd_async_submit.c:341-356) clears binary_signaled and raises
+submission_refs, WAIT_AVAILABLE is rejected outright by the binary wait ioctl,
+and nothing in the driver signals the payload before completion. A wait on that
+object should pend. It does not.
+
+Worth recording because it nearly became a finding: a first pass concluded the
+output arm "has no call site anywhere in the driver". It has two --
+src/portable/agxkmd_async_submit.c and cores/agx-cmdstream-core/
+agx_submission_arm.c -- and the grep that missed them was scoped to
+src/driver/. That claim would have redirected the entire next round. It is
+retracted here rather than quietly dropped, and the counters below measure the
+arm instead of asserting anything about it. Note the arm is gated on
+output_count != 0, so a submission that reaches it with zero outputs arms
+nothing -- which is now a measured number rather than a possibility.
+
+The dead end. When every explanation is eliminated, one premise is wrong. This
+project has a rule about what to do next, and it is not to pick the most
+appealing survivor -- four rounds have been lost to exactly that. Two premises
+are unfalsifiable from outside the kernel, and one of them is a gap in 0027's
+own instrumentation: sync_wait_pends == 0 is produced identically by "the wait
+ioctl was satisfied inline" and by "the wait ioctl was never issued at all",
+and those are entirely different bugs in entirely different codebases.
+
+So this build records the evaluation rather than reasoning about it:
+
+  - which wait ioctl reached the driver, counted before validation. That alone
+    separates the two indistinguishable cases above.
+  - how every wait was classified: satisfied / pending / enoent / timeout /
+    error. These sum to the entry count; a shortfall is itself a defect.
+  - every route that can make a binary payload read as signalled --
+    CREATE_SIGNALED, SYNCOBJ_SIGNAL, SYNCOBJ_RESET, TIMELINE_SIGNAL, and the
+    completion-driven output signal. If a fence is satisfied and all of them
+    are zero, nothing signalled it and the evaluator is the bug.
+  - how many out-syncs SUBMIT actually derived from the ioctl, split binary vs
+    timeline, counted where the count is derived rather than inferred from its
+    absence downstream. output_arm_binary == 0 means the VkFence never reached
+    the driver as an output of anything: nothing un-signalled it, nothing
+    raised its submission_refs, and no completion could ever have signalled
+    it.
+  - ONCE, the complete object state at the first wait satisfied without
+    pending: kind, binary_signaled, submission_refs, requested/signaled/
+    submitted points, flags, timeout. Captured inside the SAME SyncLock hold
+    the evaluator ran under, not re-read afterwards -- a sample taken next to
+    the moment instead of at it can be perfectly consistent and still describe
+    different state, which is the failure mode this series keeps paying for.
+
+Userspace also logs what it asked for and what came back, because that fact
+stays true even when the kernel has nothing to report.
+
+inline_valid is the sampled bit: zero means no wait was ever satisfied inline,
+which is a real answer and must not be read as a record of zeroes.
+counters_version goes to 2, and the reader compares it for equality, so a
+mismatched driver reports NOT MEASURED instead of a confident wrong number.
+
+Diagnostics only; the KMD query stays read-only.
+
+ROUND 2 CORRECTION -- THIS READER'S OWN FALSE POSITIVE.
+
+Run 1 of this patch fired "the fence's binary payload was ALREADY SIGNALLED"
+on create_signaled=1, and that verdict was WRONG. The captured record reads
+handle=1, count=1, flags=0x1 (WAIT_ALL), timeout=0, taken when exactly one
+syncobj existed and before any submission -- which is, exactly,
+vk_drm_syncobj_get_type_from_provider() (vk_drm_syncobj.c:718-763): create a
+syncobj with DRM_SYNCOBJ_CREATE_SIGNALED, wait on it with timeout 0 and
+WAIT_ALL, destroy it. If that wait does NOT return 0, Mesa clears
+VK_SYNC_FEATURE_CPU_WAIT and wait_many and vkWaitForFences stops working
+altogether. It is required behaviour, it always runs first, and a one-shot
+record that captures "the first inline satisfaction" will capture it every
+single time and never the fence.
+
+So the record is now taken only AFTER the first SUBMIT ioctl, carries the
+submit count at capture so it says where in the timeline it was taken, and the
+probe is counted apart (syncobj_create_signaled_pre_submit,
+wait_eval_satisfied_pre_submit) and NAMED in the output rather than accused.
+Inline satisfaction is split pre/post submit for the same reason: a wait
+satisfied before any work has ever been submitted cannot be a fence reporting
+GPU progress.
+
+The verdict that matters is now the one run 1 could not reach: the probe
+accounts for exactly one wait ioctl, so if submissions have been issued and no
+wait beyond it ever reaches the driver, every vkWaitForFences is being resolved
+inside Mesa without asking the kernel anything -- and the search moves above
+the sync provider, to vk_drm_syncobj_wait_many's wait_count==0 short circuit.
+counters_version goes to 3.
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index 8365495..ed14cd4 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -907,6 +907,153 @@ ntagx_completion_counters_report(void *hdev, const char *when)
+
+ #undef D
+
++   fprintf(stderr,
++           "NTAGX_FENCE[%s]: wait_ioctl=%u/%u eval=%u -> sat=%u pend=%u "
++           "enoent=%u timeout=%u err=%u | create=%u(sig=%u,sig_pre=%u) "
++           "signal=%u reset=%u tl_signal=%u out_signal=%u\n"
++           "NTAGX_FENCE[%s]: satisfied inline: pre_submit=%u post_submit=%u\n",
++           when, (unsigned)q.syncobj_wait_ioctl_entries,
++           (unsigned)q.syncobj_timeline_wait_ioctl_entries,
++           (unsigned)q.wait_eval_entries, (unsigned)q.wait_eval_satisfied,
++           (unsigned)q.wait_eval_pending, (unsigned)q.wait_eval_enoent,
++           (unsigned)q.wait_eval_timeout, (unsigned)q.wait_eval_error,
++           (unsigned)q.syncobj_create_calls,
++           (unsigned)q.syncobj_create_signaled,
++           (unsigned)q.syncobj_create_signaled_pre_submit,
++           (unsigned)q.syncobj_signal_calls, (unsigned)q.syncobj_reset_calls,
++           (unsigned)q.syncobj_timeline_signal_calls,
++           (unsigned)q.output_signal_calls, when,
++           (unsigned)q.wait_eval_satisfied_pre_submit,
++           (unsigned)q.wait_eval_satisfied_post_submit);
++   fprintf(stderr,
++           "NTAGX_FENCE[%s]: out_syncs armed by submit: calls=%u binary=%u "
++           "timeline=%u\n",
++           when, (unsigned)q.output_arm_calls, (unsigned)q.output_arm_binary,
++           (unsigned)q.output_arm_timeline);
++   if (q.output_arm_binary == 0 && q.output_arm_calls > 0) {
++      static bool no_binary_out;
++      if (!no_binary_out) {
++         no_binary_out = true;
++         fprintf(stderr,
++                 "NTAGX FATAL: %u submission(s) reached the driver and NOT ONE "
++                 "carried a binary out-sync. The VkFence was never registered "
++                 "as an output of anything: nothing un-signalled it, nothing "
++                 "raised its submission_refs, and no completion could ever "
++                 "have signalled it.\n",
++                 (unsigned)q.output_arm_calls);
++      }
++   }
++
++   /*
++    * The one-shot record, printed once. This is the whole point of the
++    * build: it names which clause of the evaluator satisfied the fence,
++    * instead of leaving it to be inferred from a set of alternatives that
++    * reading the source has already exhausted.
++    */
++   static bool inline_reported;
++   if (q.inline_valid && !inline_reported) {
++      inline_reported = true;
++      fprintf(stderr,
++              "NTAGX_FENCE: FIRST POST-SUBMIT INLINE-SATISFIED WAIT "
++              "(submits=%u at capture) -- ioctl=%s handle=%u "
++              "count=%u flags=0x%x first_index=%u timeout=%lld\n"
++              "             object: in_use=%u kind=%u(0=untyped,1=binary,"
++              "2=timeline) binary_signaled=%u submission_refs=%u\n"
++              "             points: requested=%llu signaled=%llu "
++              "submitted=%llu\n",
++              (unsigned)q.inline_submit_entries_at_capture,
++              q.inline_from_timeline_ioctl ? "TIMELINE_WAIT" : "SYNCOBJ_WAIT",
++              (unsigned)q.inline_handle, (unsigned)q.inline_count,
++              (unsigned)q.inline_flags, (unsigned)q.inline_first_index,
++              (long long)q.inline_timeout_nsec, (unsigned)q.inline_obj_in_use,
++              (unsigned)q.inline_obj_kind, (unsigned)q.inline_binary_signaled,
++              (unsigned)q.inline_submission_refs,
++              (unsigned long long)q.inline_requested_point,
++              (unsigned long long)q.inline_signaled_point,
++              (unsigned long long)q.inline_submitted_point);
++
++      if (q.inline_obj_kind == 2 && q.inline_requested_point == 0) {
++         fprintf(stderr,
++                 "NTAGX FATAL: the evaluator's TIMELINE clause treats point 0 "
++                 "as unconditionally satisfied, and this wait asked for point "
++                 "0 on a TIMELINE object. Every fence on this object is "
++                 "satisfied the instant it is asked about, forever, whatever "
++                 "the GPU did.\n");
++      } else if (q.inline_obj_kind != 2 && q.inline_binary_signaled) {
++         fprintf(stderr,
++                 "NTAGX FATAL: the fence's binary payload was ALREADY "
++                 "SIGNALLED when Mesa asked. Compare signal=%u reset=%u "
++                 "create_signaled=%u out_signal=%u above: if all four are 0, "
++                 "nothing in the driver signalled it and the payload's "
++                 "initial state is the bug.\n",
++                 (unsigned)q.syncobj_signal_calls,
++                 (unsigned)q.syncobj_reset_calls,
++                 (unsigned)q.syncobj_create_signaled,
++                 (unsigned)q.output_signal_calls);
++      } else if (q.inline_obj_kind != 2 && !q.inline_binary_signaled) {
++         fprintf(stderr,
++                 "NTAGX FATAL: an UNSIGNALLED binary object was reported "
++                 "SATISFIED. The evaluator itself is wrong -- this is in "
++                 "kmd-syncobj-core, not in the driver wiring around it.\n");
++      }
++   }
++   /*
++    * NAME THE PROBE, so nobody chases it a second time.
++    *
++    * vk_drm_syncobj_get_type_from_provider() (vk_drm_syncobj.c:718) creates a
++    * syncobj with DRM_SYNCOBJ_CREATE_SIGNALED, waits on it with timeout 0 and
++    * WAIT_ALL, and destroys it -- all before any submission exists. That wait
++    * MUST be satisfied inline: if it is not, Mesa clears
++    * VK_SYNC_FEATURE_CPU_WAIT and wait_many, and vkWaitForFences stops
++    * working entirely. It is required behaviour. An earlier build of this
++    * reader reported exactly this sequence as the defect.
++    */
++   static bool probe_named;
++   if (!probe_named && q.syncobj_create_signaled_pre_submit > 0) {
++      probe_named = true;
++      fprintf(stderr,
++              "NTAGX_FENCE: create_signaled=%u of which %u before any submit "
++              "-- that is Mesa's vk_drm_syncobj_get_type feature probe "
++              "(create SIGNALED, wait timeout=0 WAIT_ALL, destroy). It is "
++              "REQUIRED to be satisfied inline and is NOT a defect.\n",
++              (unsigned)q.syncobj_create_signaled,
++              (unsigned)q.syncobj_create_signaled_pre_submit);
++   }
++
++   /*
++    * The fence waits themselves. The probe accounts for exactly one wait
++    * ioctl; anything the application waits on must show up beyond it.
++    */
++   static bool wait_verdict;
++   if (!wait_verdict && q.submit_ioctl_entries > 0) {
++      uint32_t waits = q.syncobj_wait_ioctl_entries +
++                       q.syncobj_timeline_wait_ioctl_entries;
++      uint32_t probe_waits = q.wait_eval_satisfied_pre_submit;
++
++      if (waits <= probe_waits) {
++         wait_verdict = true;
++         fprintf(stderr,
++                 "NTAGX FATAL: %u submission(s) have been issued and NO wait "
++                 "ioctl beyond the init-time probe has ever reached the "
++                 "driver (waits=%u, probe accounts for %u). Every "
++                 "vkWaitForFences is being resolved inside Mesa without "
++                 "asking the kernel anything -- look above the sync provider "
++                 "(vk_drm_syncobj_wait_many's wait_count==0 short circuit), "
++                 "not at the KMD.\n",
++                 (unsigned)q.submit_ioctl_entries, waits, probe_waits);
++      } else if (q.wait_eval_pending == 0 &&
++                 q.wait_eval_satisfied_post_submit > 0) {
++         wait_verdict = true;
++         fprintf(stderr,
++                 "NTAGX FATAL: %u wait(s) after a submission were ALL "
++                 "satisfied inline and not one ever pended, while "
++                 "out_signal=%u. The fence is resolved without any completion "
++                 "having signalled it.\n",
++                 (unsigned)q.wait_eval_satisfied_post_submit,
++                 (unsigned)q.output_signal_calls);
++      }
++   }
++
+    /*
+     * The verdicts. Each names the alternative it rules out, because a bare
+     * number here has already been misread once per debugging round on this
+diff --git a/src/asahi/lib/agx_sync_win.c b/src/asahi/lib/agx_sync_win.c
+index c2d4537..d839e90 100644
+--- a/src/asahi/lib/agx_sync_win.c
++++ b/src/asahi/lib/agx_sync_win.c
+@@ -145,6 +145,20 @@ ntagx_syncobj_wait(struct util_sync_provider *p, uint32_t *handles,
+    int ret =
+       ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_WAIT, &req);
+
++   /*
++    * What was actually asked for, and what came back. A userspace-only fact,
++    * so it is still true when the KMD reports nothing -- which matters
++    * because "the wait was satisfied inline" and "no wait ioctl was ever
++    * issued" are indistinguishable from the kernel's side.
++    */
++   if (ntagx_fence_log_enabled()) {
++      fprintf(stderr,
++              "NTAGX_FENCE: SYNCOBJ_WAIT n=%u flags=0x%x timeout=%lld "
++              "handle[0]=%u -> ret=%d errno=%d\n",
++              num_handles, flags, (long long)timeout_nsec,
++              num_handles ? handles[0] : 0u, ret, ret ? errno : 0);
++   }
++
+    /*
+     * THE AFTER HALF OF THE BRACKET, AND IT MUST BE HERE.
+     *
+@@ -230,9 +244,18 @@ ntagx_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
+    int ret = ntagx_ioctl(ntagx_hdev(p),
+                           NTASI_KMD_UAPI_IOCTL_SYNCOBJ_TIMELINE_WAIT, &req);
+
++   if (ntagx_fence_log_enabled()) {
++      fprintf(stderr,
++              "NTAGX_FENCE: TIMELINE_WAIT n=%u flags=0x%x timeout=%lld "
++              "handle[0]=%u point[0]=%llu -> ret=%d errno=%d\n",
++              num_handles, flags, (long long)timeout_nsec,
++              num_handles ? handles[0] : 0u,
++              num_handles ? (unsigned long long)points[0] : 0ull, ret,
++              ret ? errno : 0);
++   }
++
+    /* Same contract as ntagx_syncobj_wait above: sampled after the wait has
+-    * resolved, never before. Honeykrisp's fences are timeline syncobjs, so
+-    * this is the site that fires for vkWaitForFences. */
++    * resolved, never before. */
+    ntagx_completion_counters_report(ntagx_hdev(p),
+                                     "after syncobj_timeline_wait");

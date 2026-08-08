@@ -565,6 +565,17 @@ int ntasi_agx_initdata_g14x_v13_5_plan_make(
 int ntasi_agx_initdata_g14x_v13_5_channel_layout_make(
     struct ntasi_agx_initdata_g14x_v13_5_channel_layout *layout)
 {
+    /*
+     * Per-channel firmware message size, G14X/V13.5 branch of m1n1's
+     * channels.py table: RunCmdQueue/DeviceControl 0x30 (the 0x40 variants are
+     * gated G14-and-not-G14X), Event/KTrace 0x38, Stats 0x40 (V >= V13_0B4),
+     * FWCtl 0x14. Index 14 (FWLog) is 0x38 here and that is NOT the 0xd8
+     * FWLogMsg from channels.py: the 0xd8 x 0x100 x 6 log ring is a SEPARATE
+     * allocation, NTASI_AGX_INITDATA_G14X_V13_5_FWLOG_PAYLOAD_SIZE (0x51000),
+     * published to firmware as runtime_pointers->fwlog_ring2. Raising this
+     * entry to 0xd8 double-counts that ring, breaks the shared-region size
+     * assertion below, and the driver refuses to start.
+     */
     static const uint32_t message_sizes[] = {
         0x30u, 0x30u, 0x30u, 0x30u, 0x30u, 0x30u,
         0x30u, 0x30u, 0x30u, 0x30u, 0x30u, 0x30u,

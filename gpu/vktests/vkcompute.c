@@ -113,7 +113,10 @@ struct buf {
     VkBuffer buffer;
     VkDeviceMemory memory;
     uint32_t memtype;
-    void *cpu_va;          /* what vkMapMemory handed back, for aliasing checks */
+    /* What vkMapMemory handed back, for the aliasing check. Only meaningful
+     * when every buffer's mapping is live AT THE SAME TIME -- see the
+     * simultaneous-mapping block in main(). */
+    void *cpu_va;
     const char *name;
 };
 
@@ -181,17 +184,16 @@ static int make_buffer(VkDevice dev, VkDeviceSize size, uint32_t usage,
         printf("FAIL: vkBindBufferMemory(%s) -> %s\n", what, vkres(r));
         return 0;
     }
-    {
-        /* The CPU virtual address, to be correlated against the GPU VA that
-         * NTAGX_BO_LOG=1 prints for the BO of the same size. */
-        void *cpu = NULL;
-        if (pfn_vkMapMemory(dev, out->memory, 0, VK_WHOLE_SIZE, 0, &cpu) == VK_SUCCESS) {
-            printf("  %-10s cpu_va=%p\n", what, cpu);
-            out->cpu_va = cpu;
-            pfn_vkUnmapMemory(dev, out->memory);
-        }
-        out->name = what;
-    }
+    /* Deliberately do NOT map here to sample a CPU address.
+     *
+     * A map/unmap pair per buffer, done one buffer at a time, cannot say
+     * anything about aliasing: vkUnmapMemory reaches GEM_MUNMAP, which
+     * releases the user VA, and the OS then hands the freed 64 KiB slot
+     * straight back to the next mapping. Four buffers sampled that way
+     * legitimately report ONE address, and reading that as "four buffers
+     * share a page" is exactly the false positive that cost a debugging
+     * round. cpu_va is sampled in main() with all four mappings live. */
+    out->name = what;
     printf("  %-10s %6llu B  memtype %u (flags 0x%x)  align %llu\n", what,
            (unsigned long long)mr.size, idx,
            g_memprops.memoryTypes[idx].propertyFlags,
@@ -459,36 +461,72 @@ int main(int argc, char **argv)
      * Before trusting any result: are these four allocations actually four
      * pieces of memory?
      *
-     * MEASURED on J414s 2026-08-06: they were not. Four distinct KMD handles
-     * with four distinct, correctly-spaced GPU VAs all mapped to ONE CPU
-     * address, so every CPU write landed in the same page while the GPU wrote
-     * the pages it was really bound to. That presents as "the GPU never ran"
-     * and survived three rounds of debugging because nothing checked it.
-     * Checking is four comparisons.
+     * THE MAPPINGS MUST ALL BE LIVE AT ONCE FOR THIS TO MEAN ANYTHING.
+     *
+     * An earlier version of this check sampled each buffer's address inside
+     * make_buffer with a map/unmap pair, then compared the four samples. On
+     * J414s that reported all four buffers at one address and was read as a
+     * kernel GEM_MMAP aliasing defect. It was not: vkUnmapMemory routes to
+     * GEM_MUNMAP, the kernel releases the user VA, and Windows hands the
+     * freed 64 KiB slot back to the very next mapping. Four addresses
+     * sampled one at a time are SUPPOSED to collide -- and every long-lived
+     * Mesa-internal BO, which is never unmapped, got its own distinct
+     * address in the same run, which is what the recycling explanation
+     * predicts and the aliasing one does not.
+     *
+     * Holding all four mappings simultaneously removes the ambiguity: no
+     * VA can be recycled while its mapping is live, so a repeat here is a
+     * genuine aliasing defect and nothing else.
      */
     {
         struct buf *all[4] = { &hostIn, &hostOut, &devIn, &devOut };
-        int aliased = 0;
+        int aliased = 0, mapped = 0;
+
+        for (int i = 0; i < 4; i++) {
+            void *p = NULL;
+            VkResult mr2 = pfn_vkMapMemory(dev, all[i]->memory, 0,
+                                           VK_WHOLE_SIZE, 0, &p);
+            if (mr2 != VK_SUCCESS) {
+                printf("  %-10s NOT MAPPABLE (%s) -- aliasing check skipped\n",
+                       all[i]->name, vkres(mr2));
+                continue;
+            }
+            all[i]->cpu_va = p;
+            mapped++;
+            /* Correlate against the GPU VA that NTAGX_BO_LOG=1 prints. */
+            printf("  %-10s cpu_va=%p\n", all[i]->name, p);
+        }
+
         for (int a = 0; a < 4; a++) {
             for (int b = a + 1; b < 4; b++) {
                 if (all[a]->cpu_va && all[a]->cpu_va == all[b]->cpu_va) {
-                    printf("FAIL: %s and %s share CPU mapping %p -- distinct "
-                           "buffers, one page\n",
+                    printf("FAIL: %s and %s share CPU mapping %p while BOTH "
+                           "mappings are live -- distinct buffers, one page\n",
                            all[a]->name, all[b]->name, all[a]->cpu_va);
                     aliased = 1;
                 }
             }
         }
+
+        for (int i = 0; i < 4; i++) {
+            if (all[i]->cpu_va) {
+                pfn_vkUnmapMemory(dev, all[i]->memory);
+                all[i]->cpu_va = NULL;
+            }
+        }
+
         if (aliased) {
             printf("\n  vkMapMemory is handing out one mapping for several "
-                   "allocations. Nothing downstream of this can be trusted: "
-                   "CPU writes and GPU results cannot reach each other, and a "
-                   "correct GPU looks exactly like a dead one.\n");
-            printf("  This is a kernel-side GEM_MMAP defect -- the winsys "
-                   "passes a distinct BO handle per call. Rerun the ICD with "
-                   "NTAGX_BO_LOG=1 for the handle -> user_va pairing.\n");
+                   "simultaneously-mapped allocations. Nothing downstream of "
+                   "this can be trusted: CPU writes and GPU results cannot "
+                   "reach each other, and a correct GPU looks exactly like a "
+                   "dead one.\n");
+            printf("  Rerun the ICD with NTAGX_BO_LOG=1 for the handle -> "
+                   "user_va pairing before blaming any one layer.\n");
             return 7;
         }
+        if (mapped == 4)
+            printf("  mappings: 4 distinct CPU addresses, all live at once\n");
     }
 
     /* Fill the input, and poison the readback buffer. The poison matters: if

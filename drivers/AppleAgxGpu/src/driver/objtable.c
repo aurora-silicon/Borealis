@@ -165,17 +165,46 @@ AgxkmdObjBindingCommitBatch(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t VmId,
     return rc;
 }
 
+/*
+ * THE 0.11.0.0 0xD1 LIVED HERE. ObjTableLock is a WDFSPINLOCK, so
+ * everything between acquire and release runs at DISPATCH_LEVEL -- and this
+ * function used to run agxkmd_binding_snapshot_vm() under it, writing the
+ * CALLER'S buffer while the lock was held. Both real callers pass
+ * POOL_FLAG_PAGED buffers (the diag query's 8192-entry snapshot at
+ * uat.c ~2137, and AgxkmdReleaseFileBindings' close-time buffer at
+ * device.c ~442): one non-resident page during that write is bugcheck
+ * 0xD1, taken WHILE HOLDING ObjTableLock -- which then strands every
+ * submit/lookup path behind the dead owner. That is exactly the measured
+ * failure: DRIVER_IRQL_NOT_LESS_OR_EQUAL in AppleAgxGpu.sys with CPU 0
+ * spinning in KxWaitForLockOwnerShip and no crash dump ever flushed.
+ *
+ * The fix is the same snapshot-under-lock / work-after-release pattern
+ * AgxkmdObjBindingValidateBatch (above) has always used: copy the table
+ * into a NONPAGED shadow under the spinlock -- a bounded, nonpageable,
+ * fault-free write -- release, then filter into the caller's buffer at
+ * PASSIVE where a paged target is legal. Fixing it here, at the choke
+ * point, keeps every present and future caller safe regardless of what
+ * pool their buffer lives in.
+ */
 int
 AgxkmdObjBindingSnapshotVm(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t VmId,
                             struct agxkmd_binding *Out, uint32_t Capacity,
                             uint32_t *OutCount)
 {
+    struct agxkmd_objtable *shadow;
     int rc;
 
+    if (Dev == NULL)
+        return AGXKMD_ERR_ARGUMENT;
+    shadow = (struct agxkmd_objtable *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*shadow), AGXKMD_OBJ_SHADOW_POOL_TAG);
+    if (shadow == NULL)
+        return AGXKMD_ERR_NO_SPACE;
     WdfSpinLockAcquire(Dev->ObjTableLock);
-    rc = agxkmd_binding_snapshot_vm(&Dev->ObjTable, VmId, Out, Capacity,
-                                    OutCount);
+    RtlCopyMemory(shadow, &Dev->ObjTable, sizeof(*shadow));
     WdfSpinLockRelease(Dev->ObjTableLock);
+    rc = agxkmd_binding_snapshot_vm(shadow, VmId, Out, Capacity, OutCount);
+    ExFreePoolWithTag(shadow, AGXKMD_OBJ_SHADOW_POOL_TAG);
     return rc;
 }
 

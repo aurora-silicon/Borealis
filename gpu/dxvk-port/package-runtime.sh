@@ -55,6 +55,11 @@ esac
 out=$build_root/$bundle_name/$target
 bundle_epoch=${SOURCE_DATE_EPOCH:-$(git -C "$project_dir" show -s --format=%ct HEAD)}
 bundle_utc=$(date -u -r "$bundle_epoch" +%Y-%m-%dT%H:%M:%SZ)
+icd_sha256=$(shasum -a 256 "$honeykrisp/bin/vulkan_asahi.dll" | awk '{print $1}')
+# Packaging a new binary must not inherit an older hardware claim. Automation
+# may set this only after the complete bounded ladder passes for these exact
+# component hashes.
+runtime_proof=${J414S_D3D11_PROOF_LEVEL:-build/link/import/export and bounded-runner audited; D3D11 hardware gate pending}
 
 required=(
     "$dxvk/bin/d3d11.dll"
@@ -76,6 +81,7 @@ required=(
     "$probes/icdprobe-$target.exe"
     "$probes/vkprobe-$target.exe"
     "$port/run-headless-d3d11.cmd"
+    "$port/run-d3d11-smoke.ps1"
     "$port/dwm-evidence.cmd"
     "$port/RUNTIME-BUNDLE.md"
     "$port/validate-runtime-bundle.py"
@@ -140,7 +146,8 @@ cp "$honeykrisp/icd/asahi_icd.json" "$out/icd/"
 cp "$dxvk/symbols/d3d11.unstripped.dll" "$dxvk/symbols/dxgi.unstripped.dll" \
     "$loader/symbols/vulkan-1.unstripped.dll" \
     "$honeykrisp/symbols/vulkan_asahi.unstripped.dll" "$out/symbols/"
-cp "$port/run-headless-d3d11.cmd" "$port/dwm-evidence.cmd" "$out/"
+cp "$port/run-headless-d3d11.cmd" "$port/run-d3d11-smoke.ps1" \
+    "$port/dwm-evidence.cmd" "$out/"
 cp "$port/RUNTIME-BUNDLE.md" "$out/README.md"
 cp "$project_dir/docs/gpu/dwm-and-wddm-assessment.md" "$out/docs/"
 cp "$dxvk/BUILD-MANIFEST.txt" "$out/manifests/dxvk-d3d11.txt"
@@ -159,8 +166,9 @@ cp "$dxvk_source/LICENSE" "$out/licenses/DXVK-LICENSE.txt"
     if [[ $honeykrisp_component == honeykrisp-d3dkmt-windows ]]; then
         print "REQUIRES a working AppleAgxWddm miniport; enumerates nothing without one"
     fi
-    print "Proof level: build/link/import/export audited; not run on J414s"
-    print "Execution ladder: ICD -> Vulkan -> D3D11 device -> compute -> raster"
+    print "Proof level: $runtime_proof"
+    print "Execution ladder: direct ICD -> Vulkan loader -> DXVK D3D11 -> compute -> raster -> readback"
+    print "Honeykrisp production ICD SHA256: $icd_sha256"
     print "Installs nothing: copy bin/ next to an executable, or run the ladder here"
     print "Does NOT accelerate DWM -- see docs/dwm-and-wddm-assessment.md"
     print "Source epoch UTC: $bundle_utc"

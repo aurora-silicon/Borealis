@@ -101,7 +101,13 @@ AgxkmdHeapProtection(uint8_t Access)
     case NTASI_AGX_HEAP_ACCESS_FW_SHARED_RO:
         return AgxkmdUatKernelFwSharedRo;
     case NTASI_AGX_HEAP_ACCESS_GPU_FW_SHARED_RW:
-        return AgxkmdUatKernelGpuSharedRw;
+        /* Was AgxkmdUatKernelGpuSharedRw (AP_GPU=2, GPU-only): the name said
+         * FW+GPU but the PTE said GPU-only, so the FIRMWARE had no access to
+         * anything in the GPU_SHARED kernel heap -- including the G14X Scene
+         * control word, the one object Asahi's G14X comment singles out
+         * (gpu.rs:664-667). Compute never touches it; the TA path dies on
+         * it: work consumed, buffer armed, then silence. */
+        return AgxkmdUatKernelGpuFwSharedRw;
     default:
         return AgxkmdUatKernelProtectionCount;
     }
@@ -138,6 +144,11 @@ AgxkmdHeapRuntimeInitialize(PAGXKMD_DEVICE_CONTEXT Dev)
         ExFreePoolWithTag(runtime, AGXKMD_HEAP_RUNTIME_POOL_TAG);
         goto done;
     }
+    ntasi_agx_devctrl_destroy_transaction_init(
+        &Dev->HeapFlushTransaction);
+    RtlZeroMemory(&Dev->HeapFlushGarbage,
+                  sizeof(Dev->HeapFlushGarbage));
+    Dev->HeapFlushGarbageSnapshotted = FALSE;
     Dev->HeapRuntime = runtime;
 done:
     WdfWaitLockRelease(Dev->HeapLock);
@@ -251,6 +262,75 @@ AgxkmdHeapProvisionNewBacking(PAGXKMD_DEVICE_CONTEXT Dev,
     return status;
 }
 
+/*
+ * The portable heaps use fixed node arrays. Private and GPU-RO retirement is
+ * deliberately quarantined because firmware may retain cache references, so
+ * a live queue can consume all 512 bookkeeping nodes even though its work has
+ * completed. Linux Asahi's allocator flushes the firmware cache under this
+ * pressure and then collects the pre-command garbage snapshot (gpu.rs:
+ * 1283-1322,1375-1405).
+ *
+ * Every caller of the global transaction prepare path owns QueueLock. That is
+ * the DeviceControl single-producer boundary. Never hold HeapLock while
+ * waiting for firmware: completion may retire more allocations under that
+ * lock, and the retained snapshot intentionally excludes those newer nodes.
+ */
+static NTSTATUS
+AgxkmdHeapEnsureNodeCapacity(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    const AGXKMD_HEAP_ALLOCATION_SPEC *Specs,
+    uint32_t Count)
+{
+    uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT];
+    PAGXKMD_HEAP_RUNTIME runtime;
+    BOOLEAN flushRequired = FALSE;
+    NTSTATUS status;
+
+    RtlZeroMemory(required, sizeof(required));
+    for (uint32_t i = 0; i < Count; i++) {
+        if ((uint32_t)Specs[i].HeapClass >= NTASI_AGX_HEAP_CLASS_COUNT ||
+            Specs[i].Reserved != 0)
+            return STATUS_INVALID_PARAMETER;
+        required[Specs[i].HeapClass]++;
+    }
+
+    /* Finish an accepted prior command before any other DeviceControl
+     * producer can advance the retained transaction's exact rptr target. */
+    if (Dev->HeapFlushTransaction.state !=
+            NTASI_AGX_DEVCTRL_DESTROY_IDLE ||
+        Dev->HeapFlushGarbageSnapshotted) {
+        status = AgxkmdRecoveryFlushFirmwareCache(Dev);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+
+    status = WdfWaitLockAcquire(Dev->HeapLock, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+    runtime = Dev->HeapRuntime;
+    if (runtime == NULL || runtime->Poisoned || !Dev->KernelUatReady) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto done;
+    }
+    for (uint32_t heapClass = NTASI_AGX_HEAP_PRIVATE;
+         heapClass <= NTASI_AGX_HEAP_GPU_RO; heapClass++) {
+        const struct ntasi_agx_heap *heap = &runtime->Set.heaps[heapClass];
+        uint32_t used = heap->active_count + heap->quarantine_count;
+        uint32_t freeNodes = used <= NTASI_AGX_HEAP_MAX_NODES ?
+            NTASI_AGX_HEAP_MAX_NODES - used : 0;
+
+        if (required[heapClass] > freeNodes &&
+            heap->quarantine_count != 0)
+            flushRequired = TRUE;
+    }
+    status = STATUS_SUCCESS;
+done:
+    WdfWaitLockRelease(Dev->HeapLock);
+    if (!NT_SUCCESS(status) || !flushRequired)
+        return status;
+    return AgxkmdRecoveryFlushFirmwareCache(Dev);
+}
+
 NTSTATUS
 AgxkmdHeapTransactionPrepare(
     PAGXKMD_DEVICE_CONTEXT Dev,
@@ -265,6 +345,9 @@ AgxkmdHeapTransactionPrepare(
         Count > NTASI_AGX_HEAP_SET_MAX_ALLOCATIONS)
         return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(Prepared, sizeof(*Prepared));
+    status = AgxkmdHeapEnsureNodeCapacity(Dev, Specs, Count);
+    if (!NT_SUCCESS(status))
+        return status;
     status = WdfWaitLockAcquire(Dev->HeapLock, NULL);
     if (!NT_SUCCESS(status))
         return status;
@@ -681,6 +764,55 @@ AgxkmdHeapAllocationInvalidate(
     KeMemoryBarrier();
     status = STATUS_SUCCESS;
 done:
+    WdfWaitLockRelease(Dev->HeapLock);
+    return status;
+}
+
+NTSTATUS
+AgxkmdHeapGarbageSnapshot(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    struct ntasi_agx_heap_garbage_snapshot *Snapshot)
+{
+    PAGXKMD_HEAP_RUNTIME runtime;
+    NTSTATUS status;
+
+    if (Dev == NULL || Snapshot == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Snapshot, sizeof(*Snapshot));
+    status = WdfWaitLockAcquire(Dev->HeapLock, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+    runtime = Dev->HeapRuntime;
+    if (runtime == NULL || runtime->Poisoned) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else {
+        status = AgxkmdHeapStatus(ntasi_agx_heap_garbage_snapshot(
+            &runtime->Set, Snapshot));
+    }
+    WdfWaitLockRelease(Dev->HeapLock);
+    return status;
+}
+
+NTSTATUS
+AgxkmdHeapGarbageCollect(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    const struct ntasi_agx_heap_garbage_snapshot *Snapshot)
+{
+    PAGXKMD_HEAP_RUNTIME runtime;
+    NTSTATUS status;
+
+    if (Dev == NULL || Snapshot == NULL)
+        return STATUS_INVALID_PARAMETER;
+    status = WdfWaitLockAcquire(Dev->HeapLock, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
+    runtime = Dev->HeapRuntime;
+    if (runtime == NULL || runtime->Poisoned) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else {
+        status = AgxkmdHeapStatus(ntasi_agx_heap_garbage_collect(
+            &runtime->Set, Snapshot));
+    }
     WdfWaitLockRelease(Dev->HeapLock);
     return status;
 }

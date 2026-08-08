@@ -9,6 +9,15 @@ _Static_assert(NTASI_AGX_EP_DOORBELL == 0x21u,
                "AGX work doorbells require RTKit endpoint 0x21");
 
 struct _AGXKMD_SUBMISSION_PUBLICATION_RUNTIME {
+    /* The notifier-threshold increment this submission staged, and whether it
+     * has been applied. Exactly-once across the transport commit's retry
+     * loop, and undone by rollback: a double raise, or one left unbalanced by
+     * a rolled-back submission, pushes the threshold permanently past the
+     * firmware-side count and silences completions exactly as the unfixed bug
+     * did. See cores/agx-cmdstream-core/agx_notifier_threshold.h. */
+    struct ntasi_agx_notifier_threshold_txn ThresholdTxn;
+    uint8_t *ThresholdData;
+    SIZE_T ThresholdSize;
     struct ntasi_agx_publication_coordinator_transaction Transaction;
     struct ntasi_agx_transport_identity TransportIdentity;
     struct ntasi_agx_transport_transaction Transport;
@@ -296,6 +305,19 @@ AgxkmdPublicationFree(PAGXKMD_SUBMISSION_PUBLICATION_RUNTIME Runtime)
 }
 
 NTSTATUS
+/*
+ * Record how far a RENDER got inside the pre-doorbell publication. Every gate
+ * below returns the same STATUS_INVALID_DEVICE_STATE, so without a stage the
+ * refusal is unnameable -- and the compute copy that follows every render
+ * overwrites DiagLastSubmit before any probe can read it. Only submissions
+ * that arm a render pipe (bit 0 vertex, bit 1 fragment) record here.
+ */
+#define AGXKMD_RPUB_MARK(stage)                                               \
+    do {                                                                       \
+        if ((Reservation->pipe_mask & 0x3u) != 0)                              \
+            InterlockedExchange(&Dev->DiagRenderPubStage, (LONG)(stage));      \
+    } while (0)
+
 AgxkmdSubmissionPublicationStagePreDoorbellLocked(
     PAGXKMD_DEVICE_CONTEXT Dev,
     const struct ntasi_agx_queue_reservation *Reservation,
@@ -331,6 +353,7 @@ AgxkmdSubmissionPublicationStagePreDoorbellLocked(
     runtime->Completion = Completion;
     runtime->PipeMask = Reservation->pipe_mask;
     runtime->Priority = (uint8_t)Priority;
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_ENTERED);
 
     if (!Dev->QueueLedgerCreated[slot] || Dev->QueueRetiring[slot] ||
         !Dev->QueueMemoryPublished[slot] ||
@@ -340,12 +363,13 @@ AgxkmdSubmissionPublicationStagePreDoorbellLocked(
         goto fail;
     }
     queueMemory = Dev->QueueMemory[slot];
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_QUEUE_LEDGER);
     runtime->QueueMemory = queueMemory;
     status = AgxkmdSubmissionCompletionView(
         Completion, &materialized, &shadow);
     if (!NT_SUCCESS(status))
         goto fail;
-    UNREFERENCED_PARAMETER(materialized);
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_COMPLETION);
     if (shadow->token != Reservation->token ||
         shadow->queue_id != Reservation->queue_id ||
         shadow->queue_generation != Reservation->queue_generation ||
@@ -353,28 +377,34 @@ AgxkmdSubmissionPublicationStagePreDoorbellLocked(
         status = STATUS_INVALID_DEVICE_STATE;
         goto fail;
     }
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_SHADOW_MATCH);
     for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
         if (shadow->end_wptr[pipe] != Reservation->end_wptr[pipe]) {
             status = STATUS_INVALID_DEVICE_STATE;
             goto fail;
         }
     }
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_WPTR_MATCH);
     runtime->Shadow = shadow;
     status = AgxkmdPublicationOwnerSnapshot(
         Dev, Completion, shadow, OwnerSlot, runtime);
     if (!NT_SUCCESS(status))
         goto fail;
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_OWNER);
     status = AgxkmdQueueMemoryRingLive(queueMemory, &runtime->Rings);
     if (!NT_SUCCESS(status))
         goto fail;
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_RINGS);
     status = AgxkmdQueueMemorySubmissionResources(
         Dev, queueMemory, &resources);
     if (!NT_SUCCESS(status))
         goto fail;
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_RESOURCES);
     status = AgxkmdPublicationChannelViews(
         Dev, Priority, Reservation->pipe_mask, runtime);
     if (!NT_SUCCESS(status))
         goto fail;
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_CHANNELS);
     for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
         struct ntasi_agx_run_cmdqueue_publication *publication =
             &runtime->Publications[pipe];
@@ -400,6 +430,7 @@ AgxkmdSubmissionPublicationStagePreDoorbellLocked(
         status = AgxkmdPublicationStatus(rc);
         goto fail;
     }
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_PREPARED);
     runtime->Prepared = TRUE;
     platform.context = runtime;
     platform.boundary = AgxkmdPublicationBoundary;
@@ -422,10 +453,103 @@ AgxkmdSubmissionPublicationStagePreDoorbellLocked(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     runtime->Staged = TRUE;
+    /* coordinator_stage wrote the queue ring, the pipe-channel ring, and
+     * advanced the channel wptr. Reached=4 lets the diag distinguish a
+     * staging failure (Reached stays 3) from a threshold-raise failure
+     * (Reached reaches 4 then stops). */
+    Dev->DiagLastSubmit.Reached = AGXKMD_DIAG_FATE_STAGED;
+
+    /*
+     * RAISE THE NOTIFIER THRESHOLD -- the value that gates every firmware
+     * completion event, and the one this driver never raised.
+     *
+     * Asahi does this per job and firmware withholds the completion until its
+     * processed count reaches the threshold (queue/mod.rs:284-330). Left at
+     * zero, firmware executes every submission, spends real time, and never
+     * notifies -- which is the entire symptom this investigation chased
+     * through four verified-correct layers.
+     *
+     * WHY HERE. This function is called exactly once per submission, from
+     * submit.c:813, OUTSIDE the transport retry loop -- the loop re-enters
+     * AgxkmdSubmissionPublicationCommitTransportLocked only. So the increment
+     * lands once per job by construction, and it lands before any doorbell,
+     * which is required because firmware may consume the work immediately.
+     * The raise is idempotent as well, so the ordering argument does not have
+     * to be the only thing keeping it exactly-once.
+     *
+     * Undone by AgxkmdSubmissionPublicationRollbackLocked, which runs only
+     * when no doorbell was sent at all. Without that pairing the threshold
+     * drifts permanently ahead of the firmware count and reproduces the exact
+     * silence this fixes -- see agx_notifier_threshold.h.
+     */
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_STAGED);
+    status = AgxkmdQueueMemoryNotifierThreshold(
+        queueMemory, &runtime->ThresholdData, &runtime->ThresholdSize);
+    Dev->DiagLastSubmit.ThresholdStatus = status;
+    if (!NT_SUCCESS(status))
+        goto fail_staged;
+    rc = ntasi_agx_notifier_threshold_raise(
+        runtime->ThresholdData, runtime->ThresholdSize,
+        materialized->notification_count, &runtime->ThresholdTxn);
+    AGXKMD_RPUB_MARK(AGXKMD_DIAG_RPUB_THRESHOLD);
+    Dev->DiagLastSubmit.ThresholdRaiseRc = (uint32_t)rc;
+    if (rc != NTASI_AGX_NOTIFIER_THRESHOLD_OK) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto fail_staged;
+    }
+    Dev->DiagLastSubmit.Reached = AGXKMD_DIAG_FATE_THRESHOLD_RAISED;
+    /*
+     * v16: if this submission armed a render pipe, record what it published.
+     * Queue ids are reused -- Honeykrisp's render queue dies after the fault
+     * and the trailing compute copy's new queue reclaims the id -- so a
+     * fault-time sample of "the render's queue" actually reads the copy's
+     * fresh rings. This is the render's OWN reservation, and nothing later can
+     * alias it. Bit 0 = vertex pipe, bit 1 = fragment pipe.
+     */
+    if ((Reservation->pipe_mask & 0x3u) != 0) {
+        uint32_t pipe;
+
+        for (pipe = 0; pipe < NTASI_AGX_G14X_PIPE_COUNT; pipe++)
+            InterlockedExchange(&Dev->DiagRenderPubEndWptr[pipe],
+                                 (LONG)Reservation->end_wptr[pipe]);
+        InterlockedExchange(&Dev->DiagRenderPubQueueId,
+                             (LONG)Reservation->queue_id);
+        InterlockedExchange(&Dev->DiagRenderPubPipeMask,
+                             (LONG)Reservation->pipe_mask);
+        InterlockedExchange64(
+            &Dev->DiagRenderPubThreshold,
+            (LONG64)ntasi_agx_notifier_threshold_read(runtime->ThresholdData));
+        /* Published last so a non-zero Sampled implies a complete record. */
+        InterlockedExchange(&Dev->DiagRenderPubStage,
+                             (LONG)AGXKMD_DIAG_RPUB_RAISED);
+        InterlockedExchange(&Dev->DiagRenderPubSampled, 1);
+    }
+    /* Firmware reads this buffer; make the store visible before the doorbell
+     * that may cause it to be read. The mapping is uncached, so ordering is
+     * all that is required -- there is no flush here. */
+    KeMemoryBarrier();
+
     *OutRuntime = runtime;
     return STATUS_SUCCESS;
 
+fail_staged:
+    /* The coordinator transaction is staged; hand the runtime back so the
+     * caller's rollback owns it rather than leaking a staged publication. */
+    *OutRuntime = runtime;
+    return status;
+
 fail:
+    /* Name the refusal. Every gate above collapses to the same NTSTATUS, so
+     * the stage recorded by AGXKMD_RPUB_MARK is what distinguishes them; this
+     * carries the status alongside it and licenses the whole block. */
+    if ((Reservation->pipe_mask & 0x3u) != 0) {
+        InterlockedExchange(&Dev->DiagRenderPubStatus, (LONG)status);
+        InterlockedExchange(&Dev->DiagRenderPubQueueId,
+                             (LONG)Reservation->queue_id);
+        InterlockedExchange(&Dev->DiagRenderPubPipeMask,
+                             (LONG)Reservation->pipe_mask);
+        InterlockedExchange(&Dev->DiagRenderPubSampled, 1);
+    }
     AgxkmdPublicationFree(runtime);
     return status;
 }
@@ -503,6 +627,14 @@ AgxkmdSubmissionPublicationCommitTransportLocked(
     rc = ntasi_agx_transport_commit(
         &Runtime->TransportIdentity, &platform, &Runtime->Transport);
     status = AgxkmdTransportStatus(rc);
+    Dev->DiagLastSubmit.DoorbellSentMask =
+        Runtime->Transport.sent_pipe_mask;
+    /* v16: the render's own doorbell mask. DiagLastSubmit is clobbered by the
+     * compute copy that follows every render, so "was the render actually rung
+     * on the vertex and fragment pipes?" is only answerable from here. */
+    if ((Runtime->PipeMask & 0x3u) != 0)
+        InterlockedExchange(&Dev->DiagRenderPubDoorbellMask,
+                             (LONG)Runtime->Transport.sent_pipe_mask);
 
     /* A direct SEND_TIMEOUT is always before the current pipe's two A2I
      * writes. Retain the transport and resume at that pipe. With no accepted
@@ -564,6 +696,24 @@ AgxkmdSubmissionPublicationRollbackLocked(
          !ntasi_agx_transport_can_rollback(
              &Runtime->TransportIdentity, &Runtime->Transport)))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /*
+     * UNDO THE THRESHOLD RAISE FIRST.
+     *
+     * Reached only when the transport can still roll back, i.e.
+     * sent_pipe_mask == 0 and no doorbell ever went out, so firmware was
+     * never told about work that would advance its processed count. Leaving
+     * the increment applied would park the threshold permanently ahead of
+     * that count and silence every LATER submission on this queue -- a bug
+     * indistinguishable from the one this raise fixes. No-op when the raise
+     * never happened; refuses rather than underflowing if the live value can
+     * no longer justify the subtraction.
+     */
+    if (ntasi_agx_notifier_threshold_restore(
+            Runtime->ThresholdData, Runtime->ThresholdSize,
+            &Runtime->ThresholdTxn) != NTASI_AGX_NOTIFIER_THRESHOLD_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    KeMemoryBarrier();
+
     platform.context = Runtime;
     platform.boundary = AgxkmdPublicationBoundary;
     if (Runtime->Staged) {

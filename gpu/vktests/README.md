@@ -48,3 +48,39 @@ make -C gpu/vktests sha
 ```
 
 Binaries are not committed (`*.exe` is ignored repo-wide).
+
+## Autonomous `.75` validation
+
+`validate-vulkan-75.ps1` turns the existing probes into a bounded, auditable
+Windows run. It records stdout, stderr, exit status, duration, and SHA-256 for
+every executable; exercises loader/ICD enumeration, Vulkan 1.4 advertisement,
+compute, meta image copy, offscreen render/readback, repeated one-frame process
+exit, 120-frame present, and a longer present; then captures raw AGCF/AGAF and
+`agx-submit-query` health before the first test and after every batch. Existing
+AGCF/AGAF bytes form the baseline, so stale evidence from a previous driver
+lifetime is not misreported as a new failure; any later change fails the run.
+It never clears the first-failure registry values.
+
+Stage `vkprobe-arm64.exe`, `icdprobe-arm64.exe`, `vkcompute-arm64.exe`,
+`vkcube-arm64.exe`, `vulkan_asahi.dll`, and an `agx-submit-query*.exe` under one
+bundle root, then run from an interactive Windows desktop session:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\validate-vulkan-75.ps1 `
+  -BinDir C:\NTASI\vulkan -OutDir C:\NTASI\results\vulkan-75 `
+  -RepeatCount 20 -LongFrames 1200
+```
+
+Use `-SkipWindowed` only for a session-0/headless pass; it deliberately does
+not count as WSI validation. Without that switch the harness compares its own
+session ID with `WTSGetActiveConsoleSessionId` and refuses all windowed cases
+unless they match and are nonzero. Thus invoking the full suite directly over
+OpenSSH cannot accidentally become “WSI proof.” If `vulkaninfo.exe` or
+`deqp-vk.exe` is staged the harness runs it too. `-RequireVulkanInfo` and
+`-RequireCts` make absence a hard failure. Without CTS, the summary says it was
+skipped and makes no conformance claim. Every native command is polled at
+250 ms and has a deadline; no command can wait forever. A line beginning
+with `FAIL:` in either redirected stream also fails that case even if a stale
+probe returns zero or faults later during cleanup. The offscreen batch repeats
+the draw with culling disabled, so a clear-only image can be separated from a
+front-face/cull convention error without weakening the primary oracle.

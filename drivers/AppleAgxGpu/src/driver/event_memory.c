@@ -190,3 +190,52 @@ AgxkmdEventMemoryPrepareFirmwareRead(
     Out->dva = allocation->allocation.dva;
     return STATUS_SUCCESS;
 }
+
+/*
+ * The array COMPLETION reads must come from: the SHARED stamps.
+ *
+ * The two per-slot pointers a submission hands firmware are wired
+ * Asahi-parity in agx_submission_materialize.c:310-311 -- stamp_dva is the
+ * SHARED slot (Asahi `stamps`, alloc.shared, event.rs:155), fw_stamp_dva is
+ * the PRIVATE slot (Asahi `fw_stamps`, alloc.private, event.rs:156).
+ * Firmware writes the driver-visible completion value through stamp_dva,
+ * i.e. into the SHARED array, and Asahi's event path reads completion state
+ * from `inner.stamps[slot]` (event.rs:161) -- never from fw_stamps, which
+ * is firmware-internal bookkeeping.
+ *
+ * Until 0.11.0.0 the event drain read observed_stamp from the PRIVATE array
+ * through its MmCached CPU alias (PrepareFirmwareRead above): the wrong
+ * array by Asahi's contract, and a cached CPU read of firmware-written
+ * bytes on top -- either alone can produce a stale or firmware-internal
+ * value that falsely equals (or never equals) a completion threshold.
+ */
+NTSTATUS
+AgxkmdEventMemoryPrepareCompletionRead(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_EVENT_MEMORY_RUNTIME Runtime,
+    struct ntasi_agx_event_drain_buffer *Out)
+{
+    const struct ntasi_agx_heap_transaction_allocation *allocation;
+    NTSTATUS status;
+
+    if (Dev == NULL || Runtime == NULL || Out == NULL ||
+        !Runtime->Published || !Runtime->Global.Valid ||
+        Runtime->Global.Transaction.allocation_count != 2u ||
+        Runtime->Global.CpuAddress[0] == NULL)
+        return STATUS_INVALID_PARAMETER;
+    allocation = &Runtime->Global.Transaction.allocations[0];
+    if (allocation->role != NTASI_AGX_EVENT_MEMORY_DRIVER_STAMPS ||
+        allocation->allocation.dva != Runtime->Config.driver_stamps_dva ||
+        allocation->allocation.real_size < NTASI_AGX_EVENT_ARRAY_SIZE)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* Shared-heap backing is uncached; the invalidate is then a cheap
+     * no-op, and if the backing policy ever changes this read stays
+     * correct instead of silently going stale. */
+    status = AgxkmdHeapAllocationInvalidate(Dev, allocation);
+    if (!NT_SUCCESS(status))
+        return status;
+    Out->data = (uint8_t *)Runtime->Global.CpuAddress[0];
+    Out->size = (SIZE_T)allocation->allocation.real_size;
+    Out->dva = allocation->allocation.dva;
+    return STATUS_SUCCESS;
+}

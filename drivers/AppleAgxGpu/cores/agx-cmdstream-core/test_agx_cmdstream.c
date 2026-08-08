@@ -179,10 +179,12 @@ static void test_barrier_golden(void)
     size_t len;
     int rc;
 
-    /* G13/G14: unpadded, exactly the captured 0x20-byte example. */
+    /* G13/G14: unpadded, exactly the captured 0x20-byte example. The struct
+     * ends at 0x20 here, so internal_barrier_type has nowhere to go and a
+     * non-zero request must not perturb the golden bytes. */
     len = sizeof(buf);
     rc = ntasi_agx_pack_barrier(&ntasi_agx_ver_g13, 0xffffffa00c378018ull, 0xc00u, 6u, 0x900u,
-                                 0x08002c9au, buf, &len);
+                                 0x08002c9au, 1u, buf, &len);
     check(rc == NTASI_AGX_OK, "pack_barrier g13 ok");
     check(len == 0x20u, "pack_barrier g13 len");
     if (memcmp(buf, golden, sizeof(golden)) != 0) {
@@ -190,10 +192,11 @@ static void test_barrier_golden(void)
         exit(1);
     }
 
-    /* G14X: same first 0x20 bytes, +0x20 zero pad, total 0x40. */
+    /* G14X internal render barrier: internal_barrier_type = 0, so the whole
+     * +0x20..+0x40 tail stays zero -- the historical shape. */
     len = sizeof(buf);
     rc = ntasi_agx_pack_barrier(&ntasi_agx_ver_g14x, 0xffffffa00c378018ull, 0xc00u, 6u, 0x900u,
-                                 0x08002c9au, buf, &len);
+                                 0x08002c9au, 0u, buf, &len);
     check(rc == NTASI_AGX_OK, "pack_barrier g14x ok");
     check(len == 0x40u, "pack_barrier g14x len");
     if (memcmp(buf, golden, sizeof(golden)) != 0) {
@@ -206,19 +209,40 @@ static void test_barrier_golden(void)
         exit(1);
     }
 
+    /* G14X explicit barrier: internal_barrier_type = 1 lands at +0x20 and
+     * NOTHING else moves. Asahi writes 1 here for the explicit cross-command
+     * barrier and 0 for the internal render one (queue/mod.rs:814 vs
+     * queue/render.rs:366); leaving it always-zero made every explicit barrier
+     * claim to be an internal one. */
+    len = sizeof(buf);
+    rc = ntasi_agx_pack_barrier(&ntasi_agx_ver_g14x, 0xffffffa00c378018ull, 0xc00u, 6u, 0x900u,
+                                 0x08002c9au, 1u, buf, &len);
+    check(rc == NTASI_AGX_OK, "pack_barrier g14x explicit ok");
+    check(len == 0x40u, "pack_barrier g14x explicit len");
+    if (memcmp(buf, golden, sizeof(golden)) != 0) {
+        printf("agx-cmdstream: FAIL: pack_barrier g14x explicit head mismatch\n");
+        exit(1);
+    }
+    check(buf[0x20] == 1u && buf[0x21] == 0u && buf[0x22] == 0u && buf[0x23] == 0u,
+          "pack_barrier g14x internal_barrier_type at +0x20");
+    if (memcmp(buf + 0x24, zero_pad, 0x1cu) != 0) {
+        printf("agx-cmdstream: FAIL: pack_barrier g14x tail after type not zero\n");
+        exit(1);
+    }
+
     /* Buffer-too-small reports the required size without writing. */
     uint8_t small[4] = {0xaa, 0xaa, 0xaa, 0xaa};
     len = sizeof(small);
-    rc = ntasi_agx_pack_barrier(&ntasi_agx_ver_g13, 0, 0, 0, 0, 0, small, &len);
+    rc = ntasi_agx_pack_barrier(&ntasi_agx_ver_g13, 0, 0, 0, 0, 0, 0, small, &len);
     check(rc == NTASI_AGX_ERR_RANGE, "pack_barrier reports range error");
     check(len == 0x20u, "pack_barrier reports required size");
     check(small[0] == 0xaa, "pack_barrier does not write on range error");
 
     /* Argument guards. */
-    check(ntasi_agx_pack_barrier(NULL, 0, 0, 0, 0, 0, buf, &len) == NTASI_AGX_ERR_ARGUMENT,
+    check(ntasi_agx_pack_barrier(NULL, 0, 0, 0, 0, 0, 0, buf, &len) == NTASI_AGX_ERR_ARGUMENT,
           "pack_barrier null ver");
     len = sizeof(buf);
-    check(ntasi_agx_pack_barrier(&ntasi_agx_ver_g13, 0, 0, 0, 0, 0, NULL, &len) ==
+    check(ntasi_agx_pack_barrier(&ntasi_agx_ver_g13, 0, 0, 0, 0, 0, 0, NULL, &len) ==
               NTASI_AGX_ERR_ARGUMENT,
           "pack_barrier null buf");
 }
@@ -386,6 +410,142 @@ static void test_device_control_recover_channel(void)
           "RecoverChannel reports required capacity without writing");
 }
 
+static void test_device_control_destroy_context(void)
+{
+    struct ntasi_agx_destroy_context context = {
+        .gpu_context_dva = UINT64_C(0xffffffa012345000),
+        .ctx_0 = 0x31,
+        .ctx_1 = 0x42,
+        .ctx_4 = 0x53,
+        .ctx_23 = 0x64,
+    };
+    struct ntasi_agx_devctrl_destroy_transaction transaction;
+    struct ntasi_agx_devctrl_live live;
+    uint8_t ring[4u * 0x30u];
+    uint8_t state[NTASI_AGX_CHANSTATE_SIZE];
+    uint8_t buffer[0x40];
+    bool acknowledged;
+    size_t length;
+
+    memset(buffer, 0xaa, sizeof(buffer));
+    length = sizeof(buffer);
+    check(ntasi_agx_pack_device_control_destroy_context(
+              &ntasi_agx_ver_g14x, &context, buffer, &length) ==
+              NTASI_AGX_OK,
+          "pack DeviceControl DestroyContext for G14X");
+    check(length == 0x30u && get_u32le(buffer) == 0x18u,
+          "DestroyContext is narrow and opcode 0x18 on firmware 13.5");
+    check(buffer[0x08] == context.ctx_23 &&
+              buffer[0x11] == context.ctx_0 &&
+              buffer[0x12] == context.ctx_1 &&
+              buffer[0x13] == context.ctx_4,
+          "DestroyContext live context bytes use compact ABI offsets");
+    check(get_u64le(buffer + 0x14) == context.gpu_context_dva,
+          "DestroyContext GpuWeakPointer is packed at offset 0x14");
+    check(get_u32le(buffer + 0x09) == 0u &&
+              get_u32le(buffer + 0x0d) == 0u,
+          "DestroyContext compact unknown u32 fields stay zero");
+    for (size_t i = 0x1cu; i < length; i++)
+        check(buffer[i] == 0u, "DestroyContext tail stays zero");
+    check(ntasi_agx_devctrl_opcode_destroy_context(&ntasi_agx_ver_g13) ==
+              0x17u &&
+              ntasi_agx_devctrl_opcode_destroy_context(&ntasi_agx_ver_g14x) ==
+              0x18u,
+          "DestroyContext opcode shifts 0x17 -> 0x18 at firmware 13.3");
+
+    length = 4u;
+    buffer[0] = 0xaa;
+    check(ntasi_agx_pack_device_control_destroy_context(
+              &ntasi_agx_ver_g14x, &context, buffer, &length) ==
+              NTASI_AGX_ERR_RANGE &&
+              length == 0x30u && buffer[0] == 0xaa,
+          "DestroyContext reports capacity without writing");
+    context.gpu_context_dva = 0;
+    length = sizeof(buffer);
+    check(ntasi_agx_pack_device_control_destroy_context(
+              &ntasi_agx_ver_g14x, &context, buffer, &length) ==
+              NTASI_AGX_ERR_ARGUMENT,
+          "DestroyContext rejects null GpuWeakPointer");
+    context.gpu_context_dva = UINT64_C(0xffffffa012345000);
+
+    ntasi_agx_destroy_context_cache_flush_init(&context);
+    check(ntasi_agx_destroy_context_is_cache_flush(&context),
+          "cache-flush DestroyContext has the exact sentinel identity");
+    memset(buffer, 0xaa, sizeof(buffer));
+    length = sizeof(buffer);
+    check(ntasi_agx_pack_device_control_destroy_context(
+              &ntasi_agx_ver_g14x, &context, buffer, &length) ==
+              NTASI_AGX_OK &&
+              length == 0x30u && get_u32le(buffer) == 0x18u &&
+              buffer[0x08] == 0 && buffer[0x11] == 0xffu &&
+              buffer[0x12] == 0xffu && buffer[0x13] == 0 &&
+              get_u64le(buffer + 0x14) == 0,
+          "cache-flush DestroyContext packs the source-pinned sentinel");
+    context.ctx_4 = 1;
+    length = sizeof(buffer);
+    check(ntasi_agx_pack_device_control_destroy_context(
+              &ntasi_agx_ver_g14x, &context, buffer, &length) ==
+              NTASI_AGX_ERR_ARGUMENT,
+          "null context pointer is accepted only for the exact cache flush");
+    context.gpu_context_dva = UINT64_C(0xffffffa012345000);
+    context.ctx_0 = 0x31;
+    context.ctx_1 = 0x42;
+    context.ctx_4 = 0x53;
+    context.ctx_23 = 0x64;
+
+    memset(ring, 0xa5, sizeof(ring));
+    memset(state, 0, sizeof(state));
+    live.ring = ring;
+    live.ring_size = sizeof(ring);
+    live.state = state;
+    live.state_size = sizeof(state);
+    live.message_count = 4u;
+    live.message_size = 0x30u;
+    ntasi_agx_devctrl_destroy_transaction_init(&transaction);
+    check(ntasi_agx_devctrl_destroy_prepare(
+              &ntasi_agx_ver_g14x, &context, &live, &transaction) ==
+              NTASI_AGX_OK &&
+              transaction.state == NTASI_AGX_DEVCTRL_DESTROY_PREPARED &&
+              get_u32le(state + NTASI_AGX_CHANSTATE_WPTR) == 0u &&
+              ring[0] == 0xa5,
+          "DestroyContext prepare is reversible and writes no live byte");
+    check(ntasi_agx_devctrl_destroy_write(&live, &transaction) ==
+              NTASI_AGX_OK &&
+              transaction.state == NTASI_AGX_DEVCTRL_DESTROY_WRITTEN &&
+              get_u32le(ring) == 0x18u &&
+              get_u32le(state + NTASI_AGX_CHANSTATE_WPTR) == 0u,
+          "DestroyContext writes ring entry before publishing wptr");
+    check(ntasi_agx_devctrl_destroy_publish(&live, &transaction) ==
+              NTASI_AGX_OK &&
+              transaction.state == NTASI_AGX_DEVCTRL_DESTROY_PUBLISHED &&
+              get_u32le(state + NTASI_AGX_CHANSTATE_WPTR) == 1u,
+          "DestroyContext publication advances wptr exactly once");
+    check(ntasi_agx_devctrl_destroy_observe(
+              &live, &transaction, &acknowledged) == NTASI_AGX_ERR_ARGUMENT,
+          "published-but-unsent DestroyContext cannot claim acknowledgement");
+    check(ntasi_agx_devctrl_destroy_mark_sent(&transaction) == NTASI_AGX_OK &&
+              transaction.state == NTASI_AGX_DEVCTRL_DESTROY_SENT,
+          "accepted DestroyContext crosses irreversible sent boundary");
+    check(ntasi_agx_devctrl_destroy_observe(
+              &live, &transaction, &acknowledged) == NTASI_AGX_OK &&
+              !acknowledged &&
+              transaction.state == NTASI_AGX_DEVCTRL_DESTROY_SENT,
+          "timeout observation retains exact sent transaction for retry");
+    /* A retry after timeout may only observe the original transaction. It
+     * cannot publish or mark it sent a second time. */
+    check(ntasi_agx_devctrl_destroy_publish(&live, &transaction) ==
+              NTASI_AGX_ERR_ARGUMENT &&
+              ntasi_agx_devctrl_destroy_mark_sent(&transaction) ==
+              NTASI_AGX_ERR_ARGUMENT,
+          "irreversible timeout retry cannot enqueue duplicate destroy");
+    state[NTASI_AGX_CHANSTATE_RPTR] = 1u;
+    check(ntasi_agx_devctrl_destroy_observe(
+              &live, &transaction, &acknowledged) == NTASI_AGX_OK &&
+              acknowledged &&
+              transaction.state == NTASI_AGX_DEVCTRL_DESTROY_ACKNOWLEDGED,
+          "firmware rptr is the sole DestroyContext retirement licence");
+}
+
 /* --------------------------------------------------------------------
  * Microsequence op headers (microsequence.py:897-909; fw/microseq.rs:21-40,64-71,111)
  * -------------------------------------------------------------------- */
@@ -519,6 +679,7 @@ int main(void)
     test_run_cmdqueue();
     test_device_control_initialize();
     test_device_control_recover_channel();
+    test_device_control_destroy_context();
     test_microseq();
     test_event_flag_slots();
     test_event_message_decode();

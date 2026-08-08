@@ -22,19 +22,30 @@
 #include "agxkmd.h"
 
 #define AGXKMD_CLOSE_BIND_POOL_TAG 'CBGA' /* "AGBC": close-time unbind batch */
+#define AGXKMD_FILE_CLEANUP_POOL_TAG 'FCGA'
 
-/*
- * How long a start must survive before the crash-once-then-refuse guard
- * believes it.
- *
- * The 0.6.0.0 failure did not happen inside any driver callback: KMDF
- * connects this device's interrupt AFTER EvtDeviceD0Entry returns, and the
- * machine died some seconds later when the boot USB controller stopped being
- * serviced. Thirty seconds of wall clock with the interrupt live is long
- * enough to have covered that, and short enough that an operator who set
- * AgxForceStart does not have to wait for the guard to re-arm behaviour they
- * are watching.
- */
+/* A WDF file context is destroyed as soon as EvtFileClose returns, while a
+ * successful SUBMIT deliberately outlives its WDFREQUEST.  Keep the teardown
+ * identity in device-owned nonpaged storage until every dependency has
+ * actually retired.  Zero ids are completed entries and make every phase
+ * exactly retryable after a partial platform failure. */
+typedef struct _AGXKMD_DEFERRED_FILE_CLEANUP {
+    LIST_ENTRY Link;
+    uint64_t TimestampOwnerId;
+    uint32_t VmIds[AGXKMD_MAX_VMS];
+    uint32_t VmCount;
+    uint32_t BoHandles[AGXKMD_MAX_BOS];
+    uint32_t BoCount;
+    uint32_t QueueIds[AGXKMD_MAX_QUEUES];
+    uint32_t QueueCount;
+    BOOLEAN QueueBusyReported[AGXKMD_MAX_QUEUES];
+    BOOLEAN TimestampCleaned;
+    BOOLEAN BindingsReleased;
+} AGXKMD_DEFERRED_FILE_CLEANUP, *PAGXKMD_DEFERRED_FILE_CLEANUP;
+
+/* Publish a positive liveness milestone after the interrupt has remained
+ * connected for this interval. This is telemetry only and never gates a
+ * future start. */
 #define AGXKMD_START_SETTLE_MS 30000
 
 static VOID
@@ -416,9 +427,27 @@ AgxkmdFileOwnsSync(PAGXKMD_FILE_CONTEXT FileCtx, uint32_t Handle)
     return FALSE;
 }
 
+/* v12: record the LAST failure inside AgxkmdReleaseOwnedBindings so the
+ * (lockless) diag query can name the exact teardown step that strands
+ * bindings/BOs/VMs on process exit. Step: 1=snapshot1, 2=alloc, 3=snapshot2,
+ * 4=validate, 5=uat_bind, 6=commit. */
+static __forceinline void
+AgxkmdRecordRelBindFail(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t Step,
+                        NTSTATUS Status, uint32_t VmId, uint32_t OpIndex,
+                        uint64_t OpAddr, uint64_t OpRange, uint32_t OpFlags)
+{
+    InterlockedExchange(&Dev->DiagRelBindFailStep, (LONG)Step);
+    InterlockedExchange(&Dev->DiagRelBindFailStatus, (LONG)Status);
+    InterlockedExchange(&Dev->DiagRelBindFailVmId, (LONG)VmId);
+    InterlockedExchange(&Dev->DiagRelBindFailOpIndex, (LONG)OpIndex);
+    InterlockedExchange64(&Dev->DiagRelBindFailOpAddr, (LONG64)OpAddr);
+    InterlockedExchange64(&Dev->DiagRelBindFailOpRange, (LONG64)OpRange);
+    InterlockedExchange(&Dev->DiagRelBindFailOpFlags, (LONG)OpFlags);
+}
+
 static NTSTATUS
-AgxkmdReleaseFileBindings(PAGXKMD_DEVICE_CONTEXT Dev,
-                           PAGXKMD_FILE_CONTEXT FileCtx)
+AgxkmdReleaseOwnedBindings(PAGXKMD_DEVICE_CONTEXT Dev,
+                            const uint32_t *VmIds, uint32_t VmCount)
 {
     NTSTATUS result = STATUS_SUCCESS;
     NTSTATUS status;
@@ -426,17 +455,26 @@ AgxkmdReleaseFileBindings(PAGXKMD_DEVICE_CONTEXT Dev,
     status = WdfWaitLockAcquire(Dev->BindLock, NULL);
     if (!NT_SUCCESS(status))
         return status;
-    for (uint32_t vmIndex = 0; vmIndex < FileCtx->OwnedVmCount; vmIndex++) {
-        uint32_t vmId = FileCtx->OwnedVmIds[vmIndex];
+    if (VmCount != 0 && VmIds == NULL) {
+        WdfWaitLockRelease(Dev->BindLock);
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (uint32_t vmIndex = 0; vmIndex < VmCount; vmIndex++) {
+        uint32_t vmId = VmIds[vmIndex];
         uint32_t count = 0;
         struct agxkmd_binding *bindings = NULL;
         struct ntasi_kmd_uapi_gem_bind_op *ops = NULL;
-        int rc = AgxkmdObjBindingSnapshotVm(Dev, vmId, NULL, 0, &count);
+        int rc;
+
+        if (vmId == 0)
+            continue;
+        rc = AgxkmdObjBindingSnapshotVm(Dev, vmId, NULL, 0, &count);
 
         if (rc == AGXKMD_OK && count == 0)
             continue;
         if (rc != AGXKMD_ERR_NO_SPACE || count == 0) {
             result = AgxkmdNtStatusFromObjStatus(rc);
+            AgxkmdRecordRelBindFail(Dev, 1, result, vmId, 0, 0, 0, 0);
             break;
         }
         bindings = (struct agxkmd_binding *)ExAllocatePool2(
@@ -447,6 +485,7 @@ AgxkmdReleaseFileBindings(PAGXKMD_DEVICE_CONTEXT Dev,
             AGXKMD_CLOSE_BIND_POOL_TAG);
         if (bindings == NULL || ops == NULL) {
             result = STATUS_INSUFFICIENT_RESOURCES;
+            AgxkmdRecordRelBindFail(Dev, 2, result, vmId, 0, 0, 0, 0);
             if (bindings != NULL)
                 ExFreePoolWithTag(bindings, AGXKMD_CLOSE_BIND_POOL_TAG);
             if (ops != NULL)
@@ -466,6 +505,9 @@ AgxkmdReleaseFileBindings(PAGXKMD_DEVICE_CONTEXT Dev,
              * BindLock keeps the snapshot stable through every chunk. */
             rc = AgxkmdObjBindingValidateBatch(Dev, vmId, ops, count);
             status = AgxkmdNtStatusFromObjStatus(rc);
+            if (rc != AGXKMD_OK)
+                AgxkmdRecordRelBindFail(Dev, 4, status, vmId, 0,
+                                        ops[0].addr, ops[0].range, ops[0].flags);
             for (uint32_t first = 0; NT_SUCCESS(status) && first < count;) {
                 uint32_t batchCount = 0;
                 uint64_t batchPages = 0;
@@ -489,12 +531,19 @@ AgxkmdReleaseFileBindings(PAGXKMD_DEVICE_CONTEXT Dev,
                     break;
                 }
                 status = AgxkmdUatBindBatch(Dev, vmId, &ops[first], batchCount);
-                if (!NT_SUCCESS(status))
+                if (!NT_SUCCESS(status)) {
+                    AgxkmdRecordRelBindFail(Dev, 5, status, vmId, first,
+                                            ops[first].addr, ops[first].range,
+                                            ops[first].flags);
                     break;
+                }
                 rc = AgxkmdObjBindingCommitBatch(Dev, vmId, &ops[first],
                                                  batchCount);
                 if (rc != AGXKMD_OK) {
                     status = STATUS_INTERNAL_ERROR;
+                    AgxkmdRecordRelBindFail(Dev, 6, status, vmId, first,
+                                            ops[first].addr, ops[first].range,
+                                            ops[first].flags);
                     break;
                 }
                 first += batchCount;
@@ -503,6 +552,7 @@ AgxkmdReleaseFileBindings(PAGXKMD_DEVICE_CONTEXT Dev,
                 result = status;
         } else {
             result = AgxkmdNtStatusFromObjStatus(rc);
+            AgxkmdRecordRelBindFail(Dev, 3, result, vmId, 0, 0, 0, 0);
         }
         ExFreePoolWithTag(ops, AGXKMD_CLOSE_BIND_POOL_TAG);
         ExFreePoolWithTag(bindings, AGXKMD_CLOSE_BIND_POOL_TAG);
@@ -511,6 +561,291 @@ AgxkmdReleaseFileBindings(PAGXKMD_DEVICE_CONTEXT Dev,
     }
     WdfWaitLockRelease(Dev->BindLock);
     return result;
+}
+
+static BOOLEAN
+AgxkmdDeferredFileCleanupTry(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_DEFERRED_FILE_CLEANUP Cleanup)
+{
+    BOOLEAN pending = FALSE;
+    NTSTATUS status;
+    uint32_t i;
+
+    if (Dev == NULL || Cleanup == NULL)
+        return FALSE;
+
+    /* AsyncWorkerLock makes the close/publication decision atomic.  Reversible
+     * WAITING/READY work is canceled.  IN_FLIGHT remains registered and makes
+     * the queue destroy below return BUSY until its real completion path owns
+     * the terminal transition. */
+    status = AgxkmdAsyncSubmissionCloseOwner(
+        Dev, Cleanup->TimestampOwnerId);
+    if (!NT_SUCCESS(status) && status != STATUS_DEVICE_BUSY)
+        pending = TRUE;
+
+    for (i = 0; i < Cleanup->QueueCount; i++) {
+        uint32_t queueId = Cleanup->QueueIds[i];
+        int rc;
+
+        if (queueId == 0)
+            continue;
+        status = AgxkmdQueueHwDestroy(Dev, queueId);
+        if (!NT_SUCCESS(status) && status != STATUS_NOT_FOUND) {
+            if (status == STATUS_DEVICE_BUSY &&
+                !Cleanup->QueueBusyReported[i]) {
+                Cleanup->QueueBusyReported[i] = TRUE;
+                InterlockedIncrement(&Dev->DiagCloseQueuesRetainedBusy);
+            }
+            pending = TRUE;
+            continue;
+        }
+        rc = AgxkmdObjQueueDestroy(Dev, queueId);
+        if (rc != AGXKMD_OK && rc != AGXKMD_ERR_NOT_FOUND) {
+            pending = TRUE;
+            continue;
+        }
+        Cleanup->QueueIds[i] = 0;
+        InterlockedIncrement(&Dev->DiagCloseQueuesDestroyed);
+    }
+
+    /* This is the hard lifetime gate.  No mapping is removed merely because
+     * QueueHwDestroy happened to make partial progress: every owned queue id
+     * and every async context for this immutable owner must be gone first. */
+    for (i = 0; i < Cleanup->QueueCount; i++)
+        if (Cleanup->QueueIds[i] != 0)
+            pending = TRUE;
+    if (AgxkmdAsyncSubmissionOwnerPending(
+            Dev, Cleanup->TimestampOwnerId))
+        pending = TRUE;
+    if (pending)
+        return FALSE;
+
+    if (!Cleanup->TimestampCleaned) {
+        status = AgxkmdTimestampOwnerCleanup(
+            Dev, Cleanup->TimestampOwnerId);
+        if (!NT_SUCCESS(status))
+            return FALSE;
+        Cleanup->TimestampCleaned = TRUE;
+    }
+
+    if (!Cleanup->BindingsReleased) {
+        status = AgxkmdReleaseOwnedBindings(
+            Dev, Cleanup->VmIds, Cleanup->VmCount);
+        if (!NT_SUCCESS(status)) {
+            InterlockedIncrement(&Dev->DiagCloseBindingsReleaseFail);
+            return FALSE;
+        }
+        Cleanup->BindingsReleased = TRUE;
+        InterlockedIncrement(&Dev->DiagCloseBindingsReleaseOk);
+    }
+
+    for (i = 0; i < Cleanup->BoCount; i++) {
+        uint32_t handle = Cleanup->BoHandles[i];
+        struct agxkmd_bo bo;
+        BOOLEAN timestampDeferred = TRUE;
+        int rc;
+
+        if (handle == 0)
+            continue;
+        rc = AgxkmdObjBoLookup(Dev, handle, &bo);
+        if (rc == AGXKMD_ERR_NOT_FOUND) {
+            Cleanup->BoHandles[i] = 0;
+            continue;
+        }
+        if (rc != AGXKMD_OK || bo.binding_count != 0) {
+            InterlockedIncrement(&Dev->DiagCloseBosSkippedBindings);
+            pending = TRUE;
+            continue;
+        }
+        status = AgxkmdTimestampPrepareBoClose(
+            Dev, Cleanup->TimestampOwnerId, handle,
+            &timestampDeferred);
+        if (!NT_SUCCESS(status) || timestampDeferred) {
+            InterlockedIncrement(&Dev->DiagCloseBosSkippedTimestamp);
+            pending = TRUE;
+            continue;
+        }
+        status = AgxkmdBoReleaseAndClose(Dev, handle);
+        if (!NT_SUCCESS(status)) {
+            pending = TRUE;
+            continue;
+        }
+        Cleanup->BoHandles[i] = 0;
+        InterlockedIncrement(&Dev->DiagCloseBosReleased);
+    }
+
+    for (i = 0; i < Cleanup->VmCount; i++) {
+        uint32_t vmId = Cleanup->VmIds[i];
+        struct agxkmd_vm vm;
+        int rc;
+
+        if (vmId == 0)
+            continue;
+        rc = AgxkmdObjVmLookup(Dev, vmId, &vm);
+        if (rc == AGXKMD_ERR_NOT_FOUND) {
+            Cleanup->VmIds[i] = 0;
+            continue;
+        }
+        if (rc != AGXKMD_OK || vm.binding_count != 0 ||
+            vm.bo_count != 0 || vm.queue_count != 0) {
+            InterlockedIncrement(&Dev->DiagCloseVmsRetained);
+            pending = TRUE;
+            continue;
+        }
+        status = AgxkmdUatContextDestroy(Dev, vmId);
+        if (!NT_SUCCESS(status) && status != STATUS_NOT_FOUND) {
+            InterlockedIncrement(&Dev->DiagCloseVmsRetained);
+            pending = TRUE;
+            continue;
+        }
+        rc = AgxkmdObjVmDestroy(Dev, vmId);
+        if (rc != AGXKMD_OK && rc != AGXKMD_ERR_NOT_FOUND) {
+            InterlockedIncrement(&Dev->DiagCloseVmsRetained);
+            pending = TRUE;
+            continue;
+        }
+        Cleanup->VmIds[i] = 0;
+        InterlockedIncrement(&Dev->DiagCloseVmsDestroyed);
+    }
+
+    for (i = 0; i < Cleanup->BoCount; i++)
+        if (Cleanup->BoHandles[i] != 0)
+            pending = TRUE;
+    for (i = 0; i < Cleanup->VmCount; i++)
+        if (Cleanup->VmIds[i] != 0)
+            pending = TRUE;
+    return !pending;
+}
+
+VOID
+AgxkmdDeferredFileCleanupKick(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    BOOLEAN enqueue = FALSE;
+
+    if (Dev == NULL || Dev->DeferredFileCleanupWorkItem == NULL)
+        return;
+    WdfSpinLockAcquire(Dev->DeferredFileCleanupLock);
+    if (!Dev->DeferredFileCleanupWorkScheduled) {
+        Dev->DeferredFileCleanupWorkScheduled = TRUE;
+        enqueue = TRUE;
+    } else {
+        Dev->DeferredFileCleanupWorkReschedule = TRUE;
+    }
+    WdfSpinLockRelease(Dev->DeferredFileCleanupLock);
+    if (enqueue)
+        WdfWorkItemEnqueue(Dev->DeferredFileCleanupWorkItem);
+}
+
+BOOLEAN
+AgxkmdDeferredFileCleanupPending(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    BOOLEAN pending;
+
+    if (Dev == NULL)
+        return FALSE;
+    WdfSpinLockAcquire(Dev->DeferredFileCleanupLock);
+    pending = Dev->DeferredFileCleanupCount != 0;
+    WdfSpinLockRelease(Dev->DeferredFileCleanupLock);
+    return pending;
+}
+
+VOID
+AgxkmdEvtDeferredFileCleanupWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PAGXKMD_DEVICE_CONTEXT dev = AgxkmdGetDeviceContext(device);
+
+    for (;;) {
+        uint32_t passCount;
+        uint32_t i;
+
+        /* Process each record present at the start of this pass at most once.
+         * A still-live hardware submission is expected, not a reason to spin.
+         * Its terminal path sets WorkReschedule via the kick hook below. */
+        WdfSpinLockAcquire(dev->DeferredFileCleanupLock);
+        passCount = dev->DeferredFileCleanupCount;
+        dev->DeferredFileCleanupWorkReschedule = FALSE;
+        WdfSpinLockRelease(dev->DeferredFileCleanupLock);
+
+        for (i = 0; i < passCount; i++) {
+            PAGXKMD_DEFERRED_FILE_CLEANUP cleanup;
+            PLIST_ENTRY entry;
+
+            WdfSpinLockAcquire(dev->DeferredFileCleanupLock);
+            if (IsListEmpty(&dev->DeferredFileCleanupList)) {
+                WdfSpinLockRelease(dev->DeferredFileCleanupLock);
+                break;
+            }
+            entry = RemoveHeadList(&dev->DeferredFileCleanupList);
+            dev->DeferredFileCleanupCount--;
+            WdfSpinLockRelease(dev->DeferredFileCleanupLock);
+            cleanup = CONTAINING_RECORD(
+                entry, AGXKMD_DEFERRED_FILE_CLEANUP, Link);
+
+            if (AgxkmdDeferredFileCleanupTry(dev, cleanup)) {
+                RtlSecureZeroMemory(cleanup, sizeof(*cleanup));
+                ExFreePoolWithTag(cleanup, AGXKMD_FILE_CLEANUP_POOL_TAG);
+            } else {
+                WdfSpinLockAcquire(dev->DeferredFileCleanupLock);
+                InsertTailList(&dev->DeferredFileCleanupList,
+                               &cleanup->Link);
+                dev->DeferredFileCleanupCount++;
+                WdfSpinLockRelease(dev->DeferredFileCleanupLock);
+            }
+        }
+
+        WdfSpinLockAcquire(dev->DeferredFileCleanupLock);
+        if (dev->DeferredFileCleanupWorkReschedule) {
+            dev->DeferredFileCleanupWorkReschedule = FALSE;
+            WdfSpinLockRelease(dev->DeferredFileCleanupLock);
+            continue;
+        }
+        dev->DeferredFileCleanupWorkScheduled = FALSE;
+        WdfSpinLockRelease(dev->DeferredFileCleanupLock);
+        return;
+    }
+}
+
+static NTSTATUS
+AgxkmdDeferredFileCleanupCapture(
+    PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx)
+{
+    PAGXKMD_DEFERRED_FILE_CLEANUP cleanup;
+
+    if (Dev == NULL || FileCtx == NULL ||
+        FileCtx->OwnedVmCount > AGXKMD_MAX_VMS ||
+        FileCtx->OwnedBoCount > AGXKMD_MAX_BOS ||
+        FileCtx->OwnedQueueCount > AGXKMD_MAX_QUEUES)
+        return STATUS_INVALID_PARAMETER;
+    cleanup = (PAGXKMD_DEFERRED_FILE_CLEANUP)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*cleanup),
+        AGXKMD_FILE_CLEANUP_POOL_TAG);
+    if (cleanup == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(cleanup, sizeof(*cleanup));
+    cleanup->TimestampOwnerId = FileCtx->TimestampOwnerId;
+    cleanup->VmCount = FileCtx->OwnedVmCount;
+    cleanup->BoCount = FileCtx->OwnedBoCount;
+    cleanup->QueueCount = FileCtx->OwnedQueueCount;
+    if (cleanup->VmCount != 0)
+        RtlCopyMemory(cleanup->VmIds, FileCtx->OwnedVmIds,
+                      (SIZE_T)cleanup->VmCount * sizeof(cleanup->VmIds[0]));
+    if (cleanup->BoCount != 0)
+        RtlCopyMemory(cleanup->BoHandles, FileCtx->OwnedBoHandles,
+                      (SIZE_T)cleanup->BoCount *
+                          sizeof(cleanup->BoHandles[0]));
+    if (cleanup->QueueCount != 0)
+        RtlCopyMemory(cleanup->QueueIds, FileCtx->OwnedQueueIds,
+                      (SIZE_T)cleanup->QueueCount *
+                          sizeof(cleanup->QueueIds[0]));
+
+    WdfSpinLockAcquire(Dev->DeferredFileCleanupLock);
+    InsertTailList(&Dev->DeferredFileCleanupList, &cleanup->Link);
+    Dev->DeferredFileCleanupCount++;
+    WdfSpinLockRelease(Dev->DeferredFileCleanupLock);
+    AgxkmdDeferredFileCleanupKick(Dev);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -636,6 +971,10 @@ AgxkmdCreateDevice(PWDFDEVICE_INIT DeviceInit)
         status = WdfSpinLockCreate(&lockAttrs, &devCtx->AsyncLock);
         if (!NT_SUCCESS(status))
             return status;
+        status = WdfSpinLockCreate(
+            &lockAttrs, &devCtx->DeferredFileCleanupLock);
+        if (!NT_SUCCESS(status))
+            return status;
         status = WdfSpinLockCreate(&lockAttrs, &devCtx->SubmissionLock);
         if (!NT_SUCCESS(status))
             return status;
@@ -669,10 +1008,14 @@ AgxkmdCreateDevice(PWDFDEVICE_INIT DeviceInit)
         status = WdfWaitLockCreate(&lockAttrs, &devCtx->AsyncWorkerLock);
         if (!NT_SUCCESS(status))
             return status;
+        status = WdfWaitLockCreate(&lockAttrs, &devCtx->MailboxWorkLock);
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     ntasi_agx_timestamp_table_init(&devCtx->TimestampObjects);
     devCtx->NextTimestampOwnerId = 1;
+    InitializeListHead(&devCtx->DeferredFileCleanupList);
 
     {
         WDF_OBJECT_ATTRIBUTES workItemAttrs;
@@ -684,6 +1027,20 @@ AgxkmdCreateDevice(PWDFDEVICE_INIT DeviceInit)
                                  AgxkmdEvtCompletionWorkItem);
         status = WdfWorkItemCreate(&workItemConfig, &workItemAttrs,
                                    &devCtx->CompletionWorkItem);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    {
+        WDF_OBJECT_ATTRIBUTES workItemAttrs;
+        WDF_WORKITEM_CONFIG workItemConfig;
+
+        WDF_OBJECT_ATTRIBUTES_INIT(&workItemAttrs);
+        workItemAttrs.ParentObject = device;
+        WDF_WORKITEM_CONFIG_INIT(
+            &workItemConfig, AgxkmdEvtDeferredFileCleanupWorkItem);
+        status = WdfWorkItemCreate(
+            &workItemConfig, &workItemAttrs,
+            &devCtx->DeferredFileCleanupWorkItem);
         if (!NT_SUCCESS(status))
             return status;
     }
@@ -706,7 +1063,7 @@ AgxkmdCreateDevice(PWDFDEVICE_INIT DeviceInit)
 
         WDF_OBJECT_ATTRIBUTES_INIT(&timerAttrs);
         timerAttrs.ParentObject = device;
-        /* Stated, not inherited. See the StartSettleTimer below for why. */
+        /* Stated, not inherited: registry telemetry is PASSIVE_LEVEL-only. */
         timerAttrs.ExecutionLevel = WdfExecutionLevelPassive;
         WDF_TIMER_CONFIG_INIT(&timerConfig, AgxkmdEvtSyncWaitTimer);
         timerConfig.AutomaticSerialization = FALSE;
@@ -733,31 +1090,9 @@ AgxkmdCreateDevice(PWDFDEVICE_INIT DeviceInit)
 
         WDF_OBJECT_ATTRIBUTES_INIT(&timerAttrs);
         timerAttrs.ParentObject = device;
-        /*
-         * STATED EXPLICITLY, NOT INHERITED.
-         *
-         * This callback writes and flushes the registry
-         * (AgxkmdStartGuardPersist -> WdfDeviceOpenRegistryKey /
-         * WdfRegistryAssignValue / ZwFlushKey), all of which are
-         * PASSIVE_LEVEL-only and pull PAGED pool through the configuration
-         * manager. Run at DISPATCH_LEVEL it is an IRQL_NOT_LESS_OR_EQUAL
-         * inside the heap's LFH commit path -- and on 2026-08-01 this machine
-         * took exactly that bugcheck
-         * (ntoskrnl!RtlpHpLfhSubsegmentCommitBlock+0x278, IRQL 2), once,
-         * shortly after a forced GPU start, with no attribution.
-         *
-         * Source audit says this timer was already passive: the WDFDEVICE sets
-         * WdfExecutionLevelPassive (above), WDF_OBJECT_ATTRIBUTES_INIT leaves
-         * WdfExecutionLevelInheritFromParent, and the two WdfWorkItemCreate
-         * calls above -- which KMDF fails with
-         * STATUS_WDF_INCOMPATIBLE_EXECUTION_LEVEL under a non-passive parent
-         * -- succeeded on that boot. That is an argument, not a guarantee, and
-         * it silently stops holding the day someone drops ParentObject.
-         *
-         * Saying it here costs nothing and turns the argument into a fact.
-         * AgxkmdStartGuardPersist additionally refuses at raised IRQL rather
-         * than bugchecking, so the containment survives even this being wrong.
-         */
+        /* The settle callback publishes registry telemetry, so state its
+         * PASSIVE_LEVEL execution requirement instead of relying on parent
+         * inheritance. */
         timerAttrs.ExecutionLevel = WdfExecutionLevelPassive;
         WDF_TIMER_CONFIG_INIT(&timerConfig, AgxkmdEvtStartSettleTimer);
         timerConfig.AutomaticSerialization = FALSE;
@@ -915,36 +1250,9 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
         return STATUS_INVALID_DEVICE_STATE;
     }
 
-    /*
-     * THE CRASH-ONCE-THEN-REFUSE GUARD RUNS FIRST, BEFORE ANYTHING IS READ,
-     * MAPPED, POWERED OR CONNECTED.
-     *
-     * This devnode is started on every boot. A start sequence that takes the
-     * machine down is therefore a boot loop, and a boot loop on this machine
-     * is recovered by physically moving the SSD. If the previous attempt
-     * armed the guard and never reached its settle point, refuse: the start
-     * telemetry from that attempt already says how far it got, and repeating
-     * it buys nothing.
-     */
-    if (AgxkmdStartGuardEvaluate(devCtx) == NTASI_AGX_START_GUARD_REFUSE) {
-        AgxkmdStartGuardNoteRefusal(devCtx);
-        devCtx->StartTelemetry.flags |=
-            APPLE_AGX_GPU_TELEMETRY_FLAG_START_REFUSED;
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-                   "AppleAgxGpu: REFUSING TO START. A previous start armed "
-                   "the crash guard at stage %lu and never survived to its "
-                   "settle point (attempts=%lu unclean=%lu refusals=%lu). "
-                   "Nothing was mapped, powered, or connected. To retry "
-                   "once: reg add \"<driver key>\" /v AgxForceStart /t "
-                   "REG_DWORD /d 1 /f, then restart the devnode.\n",
-                   (ULONG)devCtx->StartGuard.armed_stage,
-                   (ULONG)devCtx->StartGuard.attempt_count,
-                   (ULONG)devCtx->StartGuard.unclean_count,
-                   (ULONG)devCtx->StartGuard.refuse_count);
-        AgxkmdTelemetryStage(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED,
-                             STATUS_CANCELLED);
-        return STATUS_CANCELLED;
-    }
+    /* Diagnostic stage gates are loaded before any hardware access. They are
+     * absent by default. No persisted state can refuse a normal boot. */
+    AgxkmdStartGatesLoad(devCtx);
 
     if (!AgxkmdStageAllowed(devCtx,
                             APPLE_AGX_GPU_STAGE_RESOURCES_COLLECTED)) {
@@ -952,13 +1260,6 @@ AgxkmdEvtDevicePrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
                              STATUS_NOT_SUPPORTED);
         return STATUS_NOT_SUPPORTED;
     }
-
-    /*
-     * Arm now. Everything below this line either touches the device or hands
-     * a resource to Windows, and the whole point of the marker is that it is
-     * already on disk, already flushed, when the dangerous part runs.
-     */
-    AgxkmdStartGuardArm(devCtx, APPLE_AGX_GPU_STAGE_PREPARE_ENTERED);
 
     status = AgxkmdCollectResourceContract(
         devCtx, ResourcesRaw, ResourcesTranslated, ranges, &interruptRaw,
@@ -1259,6 +1560,10 @@ AgxkmdEvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
     WdfWorkItemFlush(devCtx->SubmissionWorkItem);
     if (AgxkmdAsyncSubmissionPending(devCtx))
         return STATUS_DEVICE_BUSY;
+    AgxkmdDeferredFileCleanupKick(devCtx);
+    WdfWorkItemFlush(devCtx->DeferredFileCleanupWorkItem);
+    if (AgxkmdDeferredFileCleanupPending(devCtx))
+        return STATUS_DEVICE_BUSY;
     if (!NT_SUCCESS(AgxkmdQueuePersistentShutdown(devCtx)))
         return STATUS_DEVICE_BUSY;
 
@@ -1294,12 +1599,8 @@ AgxkmdEvtDeviceReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resource
     devCtx->StartTelemetry.flags &=
         ~APPLE_AGX_GPU_TELEMETRY_FLAG_MAILBOX_ARMED;
 
-    /* KMDF also calls ReleaseHardware while unwinding a failed D0Entry.  Only
-     * the post-interrupt callback proves the start reached the point this
-     * guard protects; an orderly unwind by itself proves nothing. */
+    /* KMDF also calls ReleaseHardware while unwinding a failed D0Entry. */
     (VOID)WdfTimerStop(devCtx->StartSettleTimer, TRUE);
-    if (devCtx->StartReachedPostInterrupts)
-        AgxkmdStartGuardDisarm(devCtx);
     devCtx->StartReachedPostInterrupts = FALSE;
     return STATUS_SUCCESS;
 }
@@ -1555,14 +1856,8 @@ AgxkmdEvtDeviceD0EntryPostInterruptsEnabled(
         }
     }
 
-    /*
-     * Start the settle clock HERE, not earlier: this is the first moment at
-     * which everything dangerous has actually happened -- resources mapped,
-     * PMGR driven, and (when it exists) AIC line 1146 connected and unmasked.
-     * If the machine is still alive when the timer fires, the persisted crash
-     * marker is cleared; if it is not, the marker survives on disk and the
-     * next start refuses.
-     */
+    /* Start the liveness clock only after resources, power, and interrupt
+     * connection all succeeded. It publishes telemetry and gates nothing. */
     (VOID)WdfTimerStart(devCtx->StartSettleTimer,
                         WDF_REL_TIMEOUT_IN_MS(AGXKMD_START_SETTLE_MS));
     return STATUS_SUCCESS;
@@ -1572,34 +1867,53 @@ NTSTATUS
 AgxkmdEvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetState)
 {
     PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(Device);
+    NTSTATUS status;
 
     UNREFERENCED_PARAMETER(TargetState);
 
-    /* KMDF also calls D0Exit while unwinding a failed D0Entry.  Cancel the
-     * clock, but disarm only if the post-interrupt callback proved that the
-     * start had actually completed. */
+    /* KMDF also calls D0Exit while unwinding a failed D0Entry. */
     (VOID)WdfTimerStop(devCtx->StartSettleTimer, TRUE);
-    if (devCtx->StartReachedPostInterrupts)
-        AgxkmdStartGuardDisarm(devCtx);
+    /* Disabling the interrupt does not cancel a callback KMDF already queued.
+     * Take the same outermost lock as the callback before changing firmware,
+     * mailbox, async, queue, or submission lifetime. */
+    status = WdfWaitLockAcquire(devCtx->MailboxWorkLock, NULL);
+    if (!NT_SUCCESS(status))
+        return status;
     devCtx->StartReachedPostInterrupts = FALSE;
 
     AgxkmdCompletionRetirementKick(devCtx);
     WdfWorkItemFlush(devCtx->CompletionWorkItem);
-    if (AgxkmdCompletionRetirementPending(devCtx))
-        return STATUS_DEVICE_BUSY;
+    if (AgxkmdCompletionRetirementPending(devCtx)) {
+        status = STATUS_DEVICE_BUSY;
+        goto unlock;
+    }
     AgxkmdAsyncSubmissionKick(devCtx);
     WdfWorkItemFlush(devCtx->SubmissionWorkItem);
-    if (AgxkmdAsyncSubmissionPending(devCtx))
-        return STATUS_DEVICE_BUSY;
-    if (!NT_SUCCESS(AgxkmdQueuePersistentShutdown(devCtx)))
-        return STATUS_DEVICE_BUSY;
+    if (AgxkmdAsyncSubmissionPending(devCtx)) {
+        status = STATUS_DEVICE_BUSY;
+        goto unlock;
+    }
+    AgxkmdDeferredFileCleanupKick(devCtx);
+    WdfWorkItemFlush(devCtx->DeferredFileCleanupWorkItem);
+    if (AgxkmdDeferredFileCleanupPending(devCtx)) {
+        status = STATUS_DEVICE_BUSY;
+        goto unlock;
+    }
+    if (!NT_SUCCESS(AgxkmdQueuePersistentShutdown(devCtx))) {
+        status = STATUS_DEVICE_BUSY;
+        goto unlock;
+    }
 
     if (devCtx->FirmwareBooted || devCtx->AscCpuStarted ||
         devCtx->RtkitInitialized ||
         devCtx->KernelUatReady)
         AgxkmdFirmwareShutdown(devCtx);
 
-    return AgxkmdPowerDown(devCtx);
+    status = AgxkmdPowerDown(devCtx);
+
+unlock:
+    WdfWaitLockRelease(devCtx->MailboxWorkLock);
+    return status;
 }
 
 /* EVT_WDF_DEVICE_FILE_CREATE (wdfdevice.h) returns VOID, not NTSTATUS -- the
@@ -1653,81 +1967,31 @@ AgxkmdEvtFileClose(_In_ WDFFILEOBJECT FileObject)
     PAGXKMD_FILE_CONTEXT fileCtx = AgxkmdGetFileContext(FileObject);
     PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(fileCtx->WdfDevice);
     uint32_t i;
+    NTSTATUS cleanupCaptureStatus;
 
     /*
-     * Handle-scoped teardown, mirroring what closing a DRM render-node fd
-     * does on Linux: destroy every queue, BO, and VM this handle created
-     * that the client did not already destroy explicitly, in dependency
-     * order (queues and VM-private BOs before their owning VM, syncobjs
-     * last since nothing else depends on them). This is real, hardware-free
-     * bookkeeping (the portable object table + the syncobj store), so it is
-     * NOT behind TODO_GPU -- only AgxkmdObjQueueDestroy()'s eventual
-     * "actually retire in-flight work first" step is (see ioctl_queue.c).
+     * SUBMIT success transfers lifetime out of the WDFREQUEST, so EvtFileClose
+     * cannot assume that this WDF-owned context outlives a WAITING, READY, or
+     * PUBLISHED submission.  Snapshot every dependent id into device-owned
+     * nonpaged storage before returning.  The worker cancels only reversible
+     * work, waits for hardware-owned work, destroys queues, and only then is
+     * allowed to unmap bindings/release BOs and VMs.
      */
-    for (i = 0; i < fileCtx->OwnedQueueCount; i++) {
-        uint32_t queueId = fileCtx->OwnedQueueIds[i];
-        NTSTATUS status = AgxkmdQueueHwDestroy(devCtx, queueId);
-
-        if (NT_SUCCESS(status))
-            (VOID)AgxkmdObjQueueDestroy(devCtx, queueId);
-        else
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-                       "AppleAgxGpu: file-close retained queue %lu after "
-                       "0x%08lx\n", (ULONG)queueId, (ULONG)status);
-    }
-
-    {
-        NTSTATUS status = AgxkmdTimestampOwnerCleanup(
-            devCtx, fileCtx->TimestampOwnerId);
-
-        if (!NT_SUCCESS(status))
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-                       "AppleAgxGpu: file-close retained timestamp mappings "
-                       "after 0x%08lx\n", (ULONG)status);
-    }
-
-    /* Drop this DRM-file-equivalent handle's GPU mappings before releasing
-     * backing pages. A hardware failure leaves registry references intact,
-     * so the BO/VM loops below retain all still-reachable memory safely. */
-    {
-        NTSTATUS status = AgxkmdReleaseFileBindings(devCtx, fileCtx);
-        if (!NT_SUCCESS(status)) {
-            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-                       "AppleAgxGpu: file-close VM unbind failed: 0x%08lx; "
-                       "retaining referenced BO/UAT backing\n", (ULONG)status);
-        }
-    }
-
-    for (i = 0; i < fileCtx->OwnedBoCount; i++) {
-        uint32_t handle = fileCtx->OwnedBoHandles[i];
-        struct agxkmd_bo bo;
-        BOOLEAN timestampDeferred = TRUE;
-
-        if (AgxkmdObjBoLookup(devCtx, handle, &bo) != AGXKMD_OK ||
-            bo.binding_count != 0)
-            continue;
-        if (!NT_SUCCESS(AgxkmdTimestampPrepareBoClose(
-                devCtx, fileCtx->TimestampOwnerId, handle,
-                &timestampDeferred)))
-            continue;
-        if (timestampDeferred)
-            continue;
-        if (NT_SUCCESS(AgxkmdBoReleaseBacking(devCtx, handle)))
-            (VOID)AgxkmdObjBoClose(devCtx, handle);
-    }
-
-    for (i = 0; i < fileCtx->OwnedVmCount; i++) {
-        uint32_t vmId = fileCtx->OwnedVmIds[i];
-        struct agxkmd_vm vm;
-
-        /* Never free page tables beneath registry-visible mappings or other
-         * surviving VM children. This deliberately retains the full
-         * dependency graph after any hardware-side teardown failure. */
-        if (AgxkmdObjVmLookup(devCtx, vmId, &vm) != AGXKMD_OK ||
-            vm.binding_count != 0 || vm.bo_count != 0 || vm.queue_count != 0)
-            continue;
-        if (NT_SUCCESS(AgxkmdUatContextDestroy(devCtx, vmId)))
-            (VOID)AgxkmdObjVmDestroy(devCtx, vmId);
+    cleanupCaptureStatus = AgxkmdDeferredFileCleanupCapture(
+        devCtx, fileCtx);
+    if (!NT_SUCCESS(cleanupCaptureStatus)) {
+        /* Allocation failure is fail-closed: leave the complete ownership
+         * graph mapped and visible rather than freeing any page that the GPU
+         * might still reference.  This is intentionally loud; it is a safe
+         * leak, not an anonymous use-after-free. */
+        InterlockedIncrement(
+            &devCtx->DiagDeferredFileCleanupCaptureFailures);
+        InterlockedAdd(&devCtx->DiagCloseQueuesRetainedBusy,
+                       (LONG)fileCtx->OwnedQueueCount);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: file-close cleanup snapshot allocation "
+                   "failed: 0x%08lx; retaining all queue/VM/BO ownership\n",
+                   (ULONG)cleanupCaptureStatus);
     }
 
     WdfSpinLockAcquire(devCtx->SyncLock);
@@ -1743,7 +2007,7 @@ AgxkmdEvtFileClose(_In_ WDFFILEOBJECT FileObject)
                 rc = NTASI_KMD_SYNCOBJ_ERR_ARGUMENT;
             WdfSpinLockRelease(devCtx->AsyncLock);
         }
-        if (rc == NTASI_KMD_SYNCOBJ_ERR_BUSY && handle != 0 &&
+        if (rc != NTASI_KMD_SYNCOBJ_OK && handle != 0 &&
             handle <= NTASI_KMD_SYNCOBJ_MAX_OBJECTS)
             devCtx->DeferredSyncDestroyMask |=
                 UINT64_C(1) << (handle - 1u);

@@ -100,8 +100,114 @@ AgxkmdEvtIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size
     fileCtx = AgxkmdGetFileContext(fileObject);
     AgxkmdGetAsyncRequestContext(Request)->Dev = devCtx;
 
+    /* Diagnostic surface, checked before the UAPI table. It deliberately does
+     * NOT live in kmd-uapi-core: that header pins the 23 Linux-shaped DRM
+     * ioctls and kmd-uapi-conformance-core asserts their count and numbers
+     * against the real asahi_drm.h, so a debugging facility must not perturb
+     * it. See agxkmd_diag.h. Read-only, and it takes no file-scoped state, so
+     * it runs outside fileCtx->OperationLock. */
+    if ((uint32_t)IoControlCode == AGXKMD_DIAG_UAT_QUERY_CTL) {
+        struct agxkmd_diag_uat_query *query;
+        size_t queryLen;
+
+        if (InputBufferLength < sizeof(*query) ||
+            OutputBufferLength < sizeof(*query)) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*query),
+                                               (PVOID *)&query, &queryLen);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+        if (query->pad0 != 0) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        status = AgxkmdUatDiagQuery(devCtx, query);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS,
+                                          sizeof(*query));
+        return;
+    }
+
+    if ((uint32_t)IoControlCode == AGXKMD_DIAG_SUBMIT_QUERY_CTL) {
+        struct agxkmd_diag_submit_query *query;
+        size_t queryLen;
+
+        /* Submit diagnostics traverse live completion/queue/firmware-owned
+         * state.  Once the completion path is poisoned that state is exactly
+         * what the device-loss latch declares unsafe.  This diagnostic is
+         * dispatched before the normal UAPI gate below, so it needs the same
+         * fail-closed check here; otherwise an after-fault query bypasses the
+         * gate and can hang or fault in the syscall. */
+        if (InterlockedCompareExchange(
+                &devCtx->CompletionPathPoisoned, 0, 0) != 0) {
+            WdfRequestComplete(Request, STATUS_DEVICE_REMOVED);
+            return;
+        }
+        if (InputBufferLength < sizeof(*query) ||
+            OutputBufferLength < sizeof(*query)) {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        status = WdfRequestRetrieveInputBuffer(Request, sizeof(*query),
+                                               (PVOID *)&query, &queryLen);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+        if (query->pad0 != 0) {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        status = AgxkmdSubmitDiagQuery(devCtx, query);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(Request, status);
+            return;
+        }
+        /* Piggyback the AXGT v7 RX-watermark sample on the query the
+         * post-run tooling already issues, and republish, so a `reg`
+         * capture taken after a workload carries MEASURED channel
+         * watermarks (chan_watermarks_sampled bits set) instead of the
+         * boot-time NOT-SAMPLED zeros. PASSIVE_LEVEL, read-only over
+         * driver-owned mappings; see AgxkmdTelemetrySampleRxWatermarks. */
+        AgxkmdTelemetrySampleRxWatermarks(devCtx);
+        AgxkmdPublishStartTelemetry(devCtx);
+        WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS,
+                                          sizeof(*query));
+        return;
+    }
+
     if (agxkmd_ioctl_id_from_ctl((uint32_t)IoControlCode, &id) != 0) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+
+    /*
+     * DEVICE-DEAD GATE. Once a firmware fault/timeout poisons the completion
+     * path, refuse every operation that creates new GPU-visible state or
+     * publishes work.  Those paths can otherwise walk torn-down firmware or
+     * queue state and bugcheck in the syscall (the original reason for this
+     * gate).
+     *
+     * Do not, however, reject the host-only lifetime surface.  BO backing is
+     * still an MDL owned by this driver, and syncobjs/object records are still
+     * host bookkeeping.  Vulkan must be able to GEM_MMAP completed/readback
+     * memory and to destroy existing objects after device loss.  Rejecting
+     * GEM_MMAP here made hk_MapMemory fail after a terminal Event even though
+     * the PnP device and BO were valid, and blocked the very readback needed
+     * to diagnose the fault.  The portable exhaustive classifier keeps the
+     * safety boundary explicit and host-tested.
+     */
+    if (InterlockedCompareExchange(&devCtx->CompletionPathPoisoned, 0, 0) !=
+            0 &&
+        !agxkmd_ioctl_allowed_after_device_loss(id)) {
+        WdfRequestComplete(Request, STATUS_DEVICE_REMOVED);
         return;
     }
 

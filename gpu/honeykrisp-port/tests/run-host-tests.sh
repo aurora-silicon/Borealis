@@ -52,11 +52,13 @@ cleanup() { rm -rf "$out"; }
 trap cleanup EXIT HUP INT TERM
 
 # Extract only the new winsys sources. They are pure additions, so `git apply`
-# reproduces them into an empty directory with no Mesa tree present.
+# reproduces them into an empty directory with no Mesa tree present. Run with
+# the temporary tree as the working directory: `git apply --directory=$out`
+# can return success while selecting zero paths because the absolute prefix is
+# applied before the --include match (observed on macOS git 2.50), silently
+# skipping the entire suite.
 mkdir -p "$out/src"
-git apply --directory=. --include='src/asahi/lib/agx_d3dkmt*' \
-    --unsafe-paths --directory="$out" "$patch" 2>/dev/null ||
-    git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$patch"
 src=$out/src/asahi/lib
 [ -f "$src/agx_d3dkmt_core.c" ] || {
     echo "failed to extract the winsys sources from $patch" >&2

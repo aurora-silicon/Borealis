@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 7 Aug 2026 14:00:00 -0400
+Subject: [PATCH] asahi/win: dump the CDM control stream the GPU actually reads
+
+Everything structural now verifies: vm_slot matches the queue's VM resolved
+independently from the object table, the CDM stream is mapped, the USC carveout
+holds 4 bindings spanning 0x11fff88000..0x11ffffc000, every BO's leaf PTE is
+byte-identical to Asahi pgtable.rs's PROT_GPU_SHARED_RW, and the work item
+materializes 2 ms after the ioctl returns. The dispatch still stores nothing.
+
+So dump the one link nobody has looked inside: the CDM control stream. The KMD
+reads a prefix of it THROUGH THE PHYSICAL PAGE THE LEAF PTE NAMES -- the bytes
+the GPU fetches, not the bytes userspace believes it wrote. Those can differ and
+nothing else in this driver would notice.
+
+An all-zero stream is called out explicitly: a dispatch describing no work
+completes instantly, stores nothing and faults nowhere, which fits fence times
+that have ranged 0.02/0.07/10.46 ms across three runs of the same binary.
+
+The words are NOT decoded into threadgroup counts. That needs the CDM opcode
+tables, and this investigation has twice been sent down a blind alley by a
+confident reading of a structure nobody had verified -- a GEM_MMAP "aliasing"
+bug that was VA recycling, and an "unmapped" usc_exec_base that is a register
+never dereferenced. Raw words plus the address they came from is a fact; a
+decode would be an assertion.
+
+Two corrections in the same pass:
+
+  - helper.* and sampler_heap being null is now stated to be EXPECTED. Mesa
+    sets them only when the command stream uses scratch or a sampler heap
+    (hk_queue.c:92-102); a bare libagx fill uses neither. They had been sitting
+    in the output looking suspicious.
+
+  - 0019's "the work item was NEVER materialized" is downgraded to a WARN that
+    says "not within N ms", and the wait widened from 250 ms to 2000 ms.
+    Measured: a first submission after boot exceeded the 250 ms budget and then
+    appeared on the next run, so the counters said timeout while the text said
+    never. The counters being cumulative is what caught it.
+
+Diagnostics only; the KMD read is read-only, one page at most, mapped at the
+BO's own cache attribute so it cannot introduce an aliasing problem of its own.
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index 112f996..f9c0e14 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -482,7 +482,7 @@ ntagx_submit_verify(struct agx_device *dev)
+       if ((q.flags & AGXKMD_DIAG_S_VALID) &&
+           q.generation != ntagx_last_work_generation)
+          break;
+-      if (waited_ms >= 250)
++      if (waited_ms >= 2000)
+          break;
+       Sleep(2);
+       waited_ms += 2;
+@@ -514,12 +514,19 @@ ntagx_submit_verify(struct agx_device *dev)
+               (unsigned)q.submit_ioctl_entries,
+               (unsigned)q.materialize_entries);
+       if (q.submit_ioctl_entries > 0 && q.materialize_entries == 0) {
++         /* Deliberately NOT "never": these counters are cumulative and this
++          * reader waited a bounded time. A materialize that lands after the
++          * budget looks identical here to one that never happens, and saying
++          * "NEVER" asserts more than the data supports -- measured, a first
++          * submission after boot exceeded a 250 ms budget and then showed up
++          * on the next run. Re-run and compare the counters before concluding
++          * anything. */
+          fprintf(stderr,
+-                 "NTAGX FATAL: the submit ioctl was entered %u time(s) and the "
+-                 "firmware work item was NEVER materialized. Nothing was ever "
+-                 "built for the GPU to execute -- the failure is upstream of "
+-                 "the shader, the page tables and the command stream.\n",
+-                 (unsigned)q.submit_ioctl_entries);
++                 "NTAGX WARN: the submit ioctl was entered %u time(s) and no "
++                 "work item was materialized WITHIN %d ms. That is a timeout, "
++                 "not proof of absence -- re-run and see whether "
++                 "materialize_entries advances.\n",
++                 (unsigned)q.submit_ioctl_entries, waited_ms);
+       } else if (q.materialize_entries > 0) {
+          fprintf(stderr,
+                  "NTAGX_WORK: materialize ran %u time(s), so the work item IS "
+@@ -584,6 +591,47 @@ ntagx_submit_verify(struct agx_device *dev)
+               waited_ms, (unsigned)q.submit_ioctl_entries,
+               (unsigned)q.materialize_entries);
+
++   /* helper.* is populated only when the command stream uses scratch, and
++    * sampler_heap only when it uses a sampler heap (hk_queue.c:92-102). A
++    * bare libagx fill uses neither, so all-zero here is CORRECT, not a clue. */
++   if (compute && q.helper_binary == 0 && q.helper_data == 0 &&
++       q.sampler_heap == 0) {
++      fprintf(stderr,
++              "NTAGX_WORK: helper and sampler_heap are null -- expected for a "
++              "dispatch that uses neither scratch nor a sampler heap "
++              "(hk_queue.c sets them only under those conditions). Not a "
++              "defect.\n");
++   }
++
++   if (q.cdm_dump_bytes) {
++      fprintf(stderr,
++              "NTAGX_CDM: %u bytes at gpu_va 0x%" PRIx64 " (pa 0x%" PRIx64
++              ", bo handle %u), read through the physical page the leaf PTE "
++              "names:\n",
++              (unsigned)q.cdm_dump_bytes, q.cdm_ctrl_stream_base,
++              q.cdm_ctrl_stream_base_pa, (unsigned)q.cdm_bo_handle);
++      for (uint32_t off = 0; off < q.cdm_dump_bytes / 4; off += 8) {
++         fprintf(stderr, "NTAGX_CDM: +0x%03x ", off * 4);
++         for (uint32_t k = 0; k < 8 && (off + k) < q.cdm_dump_bytes / 4; k++)
++            fprintf(stderr, " %08x", q.cdm_dump[off + k]);
++         fprintf(stderr, "\n");
++      }
++      bool all_zero = true;
++      for (uint32_t k = 0; k < q.cdm_dump_bytes / 4; k++)
++         if (q.cdm_dump[k] != 0)
++            all_zero = false;
++      if (all_zero)
++         fprintf(stderr,
++                 "NTAGX FATAL: the CDM control stream is ALL ZEROES where the "
++                 "GPU reads it. The dispatch describes no work: it would "
++                 "complete instantly, store nothing and fault nowhere. "
++                 "Whatever userspace built did not reach these pages.\n");
++   } else if (compute) {
++      fprintf(stderr,
++              "NTAGX_CDM: not dumped (stream not readable through its leaf "
++              "PTE)\n");
++   }
++
+    static bool reported;
+    if (!(usc_ok && cdm_ok && vm_ok) && !reported) {
+       reported = true;

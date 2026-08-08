@@ -5275,7 +5275,7 @@ index 859e313..ba9a66c 100644
    libasahi_lib_files += files('agx_device_virtio.c')
 +  libasahi_lib_inc_win = []
  endif
- 
+
  # honeykrisp-h1-execution.md SS2.2 row P9: "is virtio available" define,
 @@ -138,7 +179,7 @@ libasahi_lib = static_library(
    'asahi_lib',
@@ -5297,7 +5297,7 @@ index b8c1612..1957e9c 100644
 +#include "asahi/lib/agx_device_d3dkmt.h"
  #include "asahi/lib/agx_device_win.h"
  #endif
- 
+
 @@ -323,14 +324,22 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
      * by hk_create_win_physical_device, SS2.2 row P1) instead.
      */
@@ -5331,7 +5331,7 @@ index b8c1612..1957e9c 100644
     drmDevicePtr drm_device = NULL;
 @@ -366,11 +375,20 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     }
- 
+
  #ifdef _WIN32
 -   agx_win_open_device(&dev->dev, dev->dev.hdev);
 +   if (pdev->d3dkmt) {
@@ -5385,7 +5385,7 @@ index 8a77054..23bd6f9 100644
 +#include "asahi/lib/agx_device_d3dkmt.h"
  #include "asahi/lib/agx_device_win.h"
  #endif
- 
+
 @@ -1421,17 +1422,23 @@ fail_fd:
  VkResult
  hk_create_win_physical_device(struct vk_instance *_instance,
@@ -5396,7 +5396,7 @@ index 8a77054..23bd6f9 100644
     struct hk_instance *instance = (struct hk_instance *)_instance;
 +   HANDLE hdev = INVALID_HANDLE_VALUE;
     VkResult result;
- 
+
 -   HANDLE hdev = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
 -                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
 -                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -5414,14 +5414,14 @@ index 8a77054..23bd6f9 100644
 +                          "failed to open device %s", path);
 +      }
     }
- 
+
     struct hk_physical_device *pdev =
 @@ -1445,12 +1452,22 @@ hk_create_win_physical_device(struct vk_instance *_instance,
- 
+
     /* We're render-only, same as the Linux path (hk_physical_device.h:34). */
     pdev->master_fd = -1;
 -   snprintf(pdev->device_path, sizeof(pdev->device_path), "%s", path);
- 
+
 -   agx_win_open_device(&pdev->dev, (void *)hdev);
 +   if (luid != NULL) {
 +      pdev->d3dkmt = true;
@@ -5440,7 +5440,7 @@ index 8a77054..23bd6f9 100644
 -      goto fail_pdev_alloc;
 +      goto fail_winsys;
     }
- 
+
     struct vk_physical_device_dispatch_table dispatch_table;
 @@ -1531,7 +1548,9 @@ hk_create_win_physical_device(struct vk_instance *_instance,
      * the Windows counterpart of vk_drm_syncobj_get_type(fd). */
@@ -5478,7 +5478,7 @@ index 5ecfdc7..be96a3b 100644
 --- a/src/asahi/vulkan/hk_physical_device.h
 +++ b/src/asahi/vulkan/hk_physical_device.h
 @@ -9,6 +9,7 @@
- 
+
  #include "asahi/lib/agx_device.h"
  #include <sys/types.h>
 +#include "asahi/lib/agx_d3dkmt.h"
@@ -5488,7 +5488,7 @@ index 5ecfdc7..be96a3b 100644
 @@ -42,6 +43,16 @@ struct hk_physical_device {
      */
     char device_path[260];
- 
+
 +   /*
 +    * The D3DKMT adapter this physical device was opened from, when it was
 +    * opened that way (d3dkmt == true). This is the identity Vulkan is
@@ -5501,7 +5501,7 @@ index 5ecfdc7..be96a3b 100644
 +
     /* Only used for VK_EXT_memory_budget */
     struct agx_device dev;
- 
+
 @@ -81,8 +92,15 @@ VkResult hk_create_drm_physical_device(struct vk_instance *vk_instance,
  #ifdef _WIN32
  /* honeykrisp-h1-execution.md SS2.2 row P1 (hk_physical_device.c) / SS4 item
@@ -5547,10 +5547,10 @@ index d1ac4b2..9bd2ea6 100644
 + * miniport behind it. Setting it opts out of D3DKMT entirely; leaving it
 + * unset is the production path.
   */
- 
+
  #include "hk_instance.h"
  #include "hk_physical_device.h"
- 
+
 +#include "asahi/lib/agx_device_d3dkmt.h"
 +
  #include "util/list.h"
@@ -5560,7 +5560,7 @@ index d1ac4b2..9bd2ea6 100644
 +
 +/* Enough for any Mac; the loop below simply ignores anything past it. */
 +#define HK_MAX_D3DKMT_ADAPTERS 8
- 
+
  VkResult
  hk_enumerate_physical_devices_win(struct vk_instance *_instance)
  {
@@ -5568,7 +5568,7 @@ index d1ac4b2..9bd2ea6 100644
     const char *path = os_get_option("NTAGX_DEVICE_PATH");
 +   struct vk_physical_device *pdevice;
 +   VkResult result;
- 
+
 -   /*
 -    * The KMD publishes a fixed \\.\AGXKMD link in addition to its device
 -    * interface. Use it for the single-adapter first-light path while the
@@ -5586,7 +5586,7 @@ index d1ac4b2..9bd2ea6 100644
 +       */
 +      if (path[0] == '\0')
 +         path = "\\\\.\\AGXKMD";
- 
+
 -   struct vk_physical_device *pdevice;
 -   VkResult result = hk_create_win_physical_device(_instance, path, &pdevice);
 +      result = hk_create_win_physical_device(_instance, path, NULL, &pdevice);
@@ -5594,7 +5594,7 @@ index d1ac4b2..9bd2ea6 100644
 +         return VK_SUCCESS;
 +      if (result != VK_SUCCESS)
 +         return result;
- 
+
 -   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
 +      list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
        return VK_SUCCESS;
@@ -5620,10 +5620,9 @@ index d1ac4b2..9bd2ea6 100644
 +
 +      list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
 +   }
- 
+
 -   list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
     return VK_SUCCESS;
  }
--- 
+--
 2.50.1 (Apple Git-155)
-

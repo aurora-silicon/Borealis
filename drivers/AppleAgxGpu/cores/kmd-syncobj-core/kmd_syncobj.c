@@ -109,6 +109,7 @@ static void propagate(struct ntasi_kmd_syncobj_store *store)
             struct ntasi_kmd_syncobj_edge_state *e = &store->edges[i];
             struct ntasi_kmd_syncobj_object_state *src, *dst;
             bool src_ok;
+            bool src_failed;
 
             if (!e->in_use)
                 continue;
@@ -129,13 +130,26 @@ static void propagate(struct ntasi_kmd_syncobj_store *store)
                          : (e->src_point == 0 || e->src_point <= src->signaled_point);
             if (!src_ok)
                 continue;
+            src_failed = src->kind != NTASI_KMD_SYNCOBJ_TIMELINE
+                             ? src->binary_failed
+                             : (e->src_point != 0 && src->timeline_failed &&
+                                e->src_point >= src->failed_point);
 
             dst = get_object(store, e->dst_handle);
             if (dst != NULL) {
-                if (dst->kind != NTASI_KMD_SYNCOBJ_TIMELINE)
+                if (dst->kind != NTASI_KMD_SYNCOBJ_TIMELINE) {
                     dst->binary_signaled = true;
-                else if (e->dst_point > dst->signaled_point)
-                    dst->signaled_point = e->dst_point;
+                    dst->binary_failed = src_failed;
+                } else {
+                    if (e->dst_point > dst->signaled_point)
+                        dst->signaled_point = e->dst_point;
+                    if (src_failed && e->dst_point != 0 &&
+                        (!dst->timeline_failed ||
+                         e->dst_point < dst->failed_point)) {
+                        dst->timeline_failed = true;
+                        dst->failed_point = e->dst_point;
+                    }
+                }
             }
 
             e->in_use = false;
@@ -193,8 +207,12 @@ int ntasi_kmd_syncobj_create(struct ntasi_kmd_syncobj_store *store,
         store->objects[i].kind =
             (flags & NTASI_KMD_SYNCOBJ_CREATE_SIGNALED) != 0 ? NTASI_KMD_SYNCOBJ_BINARY : kind;
         store->objects[i].binary_signaled = (flags & NTASI_KMD_SYNCOBJ_CREATE_SIGNALED) != 0;
+        store->objects[i].binary_failed = false;
+        store->objects[i].binary_output_attached = false;
         store->objects[i].signaled_point = 0;
         store->objects[i].submitted_point = 0;
+        store->objects[i].timeline_failed = false;
+        store->objects[i].failed_point = 0;
         store->objects[i].submission_refs = 0;
 
         *out_handle = i + 1;
@@ -254,6 +272,8 @@ int ntasi_kmd_syncobj_signal(struct ntasi_kmd_syncobj_store *store, uint32_t han
         return NTASI_KMD_SYNCOBJ_ERR_WRONG_KIND;
 
     obj->binary_signaled = true;
+    obj->binary_failed = false;
+    obj->binary_output_attached = false;
     propagate(store);
     store->clock++;
     return NTASI_KMD_SYNCOBJ_OK;
@@ -269,6 +289,12 @@ int ntasi_kmd_syncobj_reset(struct ntasi_kmd_syncobj_store *store, uint32_t hand
         return NTASI_KMD_SYNCOBJ_ERR_WRONG_KIND;
 
     obj->binary_signaled = false;
+    obj->binary_failed = false;
+    /* Vulkan consumes a submitted binary wait by resetting the handle after
+     * the consumer has captured the producer's immutable fence payload.  The
+     * producer reference remains live, but it no longer names this current
+     * handle payload. */
+    obj->binary_output_attached = false;
     store->clock++;
     return NTASI_KMD_SYNCOBJ_OK;
 }
@@ -384,6 +410,8 @@ int ntasi_kmd_syncobj_output_prepare(
         }
         if (outputs[i].kind == NTASI_KMD_SYNCOBJ_BINARY) {
             record->after.binary_signaled = false;
+            record->after.binary_failed = false;
+            record->after.binary_output_attached = true;
         } else if (outputs[i].point > record->after.submitted_point) {
             record->after.submitted_point = outputs[i].point;
         }
@@ -479,6 +507,15 @@ int ntasi_kmd_syncobj_output_signal_many(
     struct ntasi_kmd_syncobj_store *store,
     const struct ntasi_kmd_syncobj_output *outputs, uint32_t count)
 {
+    return ntasi_kmd_syncobj_output_complete_many(
+        store, outputs, count, true);
+}
+
+int ntasi_kmd_syncobj_output_complete_many(
+    struct ntasi_kmd_syncobj_store *store,
+    const struct ntasi_kmd_syncobj_output *outputs, uint32_t count,
+    bool succeeded)
+{
     uint32_t i;
 
     if (store == NULL || outputs == NULL || count == 0 ||
@@ -520,12 +557,26 @@ int ntasi_kmd_syncobj_output_signal_many(
                 duplicate = true;
 
         if (outputs[i].kind == NTASI_KMD_SYNCOBJ_BINARY) {
-            object->binary_signaled = true;
+            /* RESET can replace the handle's current payload after a
+             * consumer has retained this producer's immutable async fence.
+             * Finish the retained reference either way, but never resurrect
+             * or fail the replacement handle payload. */
+            if (object->binary_output_attached) {
+                object->binary_signaled = true;
+                object->binary_failed = !succeeded;
+            }
+            object->binary_output_attached = false;
         } else {
             if (outputs[i].point > object->submitted_point)
                 object->submitted_point = outputs[i].point;
             if (outputs[i].point > object->signaled_point)
                 object->signaled_point = outputs[i].point;
+            if (!succeeded && outputs[i].point != 0 &&
+                (!object->timeline_failed ||
+                 outputs[i].point < object->failed_point)) {
+                object->timeline_failed = true;
+                object->failed_point = outputs[i].point;
+            }
         }
         if (!duplicate)
             object->submission_refs--;
@@ -676,13 +727,14 @@ static void evaluate(const struct ntasi_kmd_syncobj_store *store,
     bool wait_all = (w->flags & NTASI_KMD_SYNCOBJ_WAIT_ALL) != 0;
     bool wait_for_submit = (w->flags & NTASI_KMD_SYNCOBJ_WAIT_FOR_SUBMIT) != 0;
     bool wait_available = (w->flags & NTASI_KMD_SYNCOBJ_WAIT_AVAILABLE) != 0;
-    bool any_satisfied = false, found_first = false;
+    bool any_satisfied = false, any_failed = false, found_first = false;
     uint32_t first_index = 0, unsatisfied = 0, enoent_blockers = 0;
 
     for (uint32_t i = 0; i < w->count; i++) {
         const struct ntasi_kmd_syncobj_object_state *obj =
             get_object_const(store, w->points[i].handle);
         bool satisfied;
+        bool failed = false;
         bool enoent = false;
 
         if (obj == NULL) {
@@ -698,6 +750,7 @@ static void evaluate(const struct ntasi_kmd_syncobj_store *store,
             satisfied = wait_available ?
                 (obj->binary_signaled || obj->submission_refs != 0) :
                 obj->binary_signaled;
+            failed = obj->binary_signaled && obj->binary_failed;
         } else {
             satisfied = (w->points[i].point == 0) ||
                 (w->points[i].point <=
@@ -706,10 +759,14 @@ static void evaluate(const struct ntasi_kmd_syncobj_store *store,
             if (!satisfied && w->points[i].point > obj->submitted_point &&
                 !wait_for_submit && !wait_available)
                 enoent = true;
+            failed = w->points[i].point != 0 && obj->timeline_failed &&
+                w->points[i].point >= obj->failed_point;
         }
 
         if (satisfied) {
             any_satisfied = true;
+            if (failed)
+                any_failed = true;
             if (!found_first) {
                 first_index = i;
                 found_first = true;
@@ -722,6 +779,10 @@ static void evaluate(const struct ntasi_kmd_syncobj_store *store,
     }
 
     if (wait_all) {
+        if (any_failed) {
+            *out_result = NTASI_KMD_SYNCOBJ_WAIT_FAILED;
+            return;
+        }
         if (unsatisfied == 0) {
             *out_result = NTASI_KMD_SYNCOBJ_WAIT_SATISFIED;
             if (out_first_index)
@@ -733,6 +794,10 @@ static void evaluate(const struct ntasi_kmd_syncobj_store *store,
             return;
         }
     } else {
+        if (any_failed) {
+            *out_result = NTASI_KMD_SYNCOBJ_WAIT_FAILED;
+            return;
+        }
         if (any_satisfied) {
             *out_result = NTASI_KMD_SYNCOBJ_WAIT_SATISFIED;
             if (out_first_index)

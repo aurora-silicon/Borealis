@@ -6,13 +6,13 @@
 # Two winsys backends are buildable from this one tree, and which one you get
 # is an explicit choice, never a side effect:
 #
-#   agxkmd (DEFAULT)  patches 0004-0013.  The ICD opens the KMD's private
+#   agxkmd (DEFAULT)  patches 0004-0013 and 0015-0034.  The ICD opens the KMD's private
 #                     \\.\AGXKMD ioctl node directly.  This is the
 #                     configuration that has enumerated a physical device on
 #                     J414s hardware ("Apple M2 Pro (G14S B1)", 2026-08-05),
 #                     and it needs only AppleAgxGpu.sys started.
 #
-#   d3dkmt            patches 0004-0014.  The ICD goes through dxgkrnl
+#   d3dkmt            patches 0004-0016 and 0017-0034.  The ICD goes through dxgkrnl
 #                     (D3DKMTEnumAdapters2 / CreateAllocation2 /
 #                     SubmitCommand), so Vulkan and D3D would share one
 #                     allocator, one GPU VA regime and one handle namespace.
@@ -58,15 +58,19 @@ case $target in
 esac
 
 wddm_core=$project_dir/drivers/AppleAgxWddm/core
+uat_diag=${HONEYKRISP_UAT_DIAG:-1}
+# Precomputed rather than substituted inline: `set -e` is active, and a failing
+# command substitution inside an assignment aborts the script in zsh.
+if [[ $uat_diag != 0 ]]; then patch_0017=", 0017 through 0029"; else patch_0017=""; fi
 case $winsys in
     agxkmd)
         out_component=honeykrisp-windows
-        patch_summary="0004 through 0008, 0010 through 0013, 0015, 0016"
+        patch_summary="0004 through 0008, 0010 through 0013, 0015, 0016$patch_0017, 0030 through 0034"
         build_kind="Honeykrisp production ICD (private \\\\.\\AGXKMD ioctl node; no shim)"
         ;;
     d3dkmt)
         out_component=honeykrisp-d3dkmt-windows
-        patch_summary="0004 through 0008, 0010 through 0016"
+        patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0034"
         build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
             print -u2 "missing AppleAgxWddm contract core: $wddm_core"
@@ -131,9 +135,78 @@ done
 # applying it first keeps the conditional below simple.
 (cd "$scratch" && git apply "$port/patches/0015-shader-upload-alloc-diagnostics.patch")
 (cd "$scratch" && git apply "$port/patches/0016-bo-and-submit-identity-logging.patch")
+# 0017 retires 0016's aliasing detector (a false positive -- serial map/unmap
+# recycles the user VA) and adds the post-VM_BIND check that GPU VAs actually
+# translate to their BO's physical pages.  It touches only agx_device_win.c,
+# which 0014 does not modify, so it is independent of the winsys choice.
+#
+# HONEYKRISP_UAT_DIAG=0 omits it, so a suspected regression can be bisected by
+# building both ways from one tree instead of by hand-editing this script.
+# The component name changes with it so the two builds cannot overwrite each
+# other -- losing the known-good artifact is what made the last bisect
+# impossible.
+if [[ $uat_diag != 0 ]]; then
+    (cd "$scratch" && git apply "$port/patches/0017-uat-translation-diagnostic.patch")
+    # 0018 reports the materialized firmware work item after every submit and
+    # checks that the USC/CDM addresses resolve in the queue's VM.  It builds
+    # on 0017's diagnostic surface, so it is gated by the same switch.
+    (cd "$scratch" && git apply "$port/patches/0018-submit-work-item-diagnostic.patch")
+    # 0019 makes that reader wait for the asynchronous work item instead of
+    # racing it, and replaces the bare negative with the two KMD path counters
+    # that distinguish "never built" from "looked too early".
+    (cd "$scratch" && git apply "$port/patches/0019-async-work-item-wait.patch")
+    # 0020 retires 0018's "usc_exec_base UNMAPPED is fatal" verdict -- that
+    # base is a register value, never dereferenced -- and replaces it with the
+    # carveout-occupancy check that actually detects shaders addressed outside
+    # every mapping.
+    (cd "$scratch" && git apply "$port/patches/0020-usc-carveout-check.patch")
+    # 0021 dumps the CDM control stream through the physical page its leaf PTE
+    # names, and downgrades 0019's overstated "NEVER materialized" verdict.
+    (cd "$scratch" && git apply "$port/patches/0021-cdm-stream-dump.patch")
+    # 0022 makes each CDM non-read name itself, so a failed read can never be
+    # presented as a genuinely zeroed stream.
+    (cd "$scratch" && git apply "$port/patches/0022-cdm-non-read-status.patch")
+    # 0023 dumps the shader binary at the address the CDM stream names, with
+    # the derivation done in userspace and labelled as observed, not decoded.
+    (cd "$scratch" && git apply "$port/patches/0023-shader-binary-dump.patch")
+    # 0024 surfaces the KMD's attribute-unknown REFUSAL, after 0023's probe
+    # mapped a write-combining page as cached and bugchecked the machine.
+    (cd "$scratch" && git apply "$port/patches/0024-attr-unknown-refusal.patch")
+    # 0025 reads the uploaded shader back in USERSPACE, through the mapping
+    # Mesa already holds -- no kernel physical read, no attribute question.
+    (cd "$scratch" && git apply "$port/patches/0025-userspace-shader-readback.patch")
+    # 0026 does the same for the LINKED EXECUTABLE -- the BO the CDM stream
+    # actually points at.  0025 only covered the preamble.
+    (cd "$scratch" && git apply "$port/patches/0026-linked-executable-readback.patch")
+    # 0027 reads the KMD's completion-path counters -- does the mailbox
+    # interrupt ever fire, and what actually signals the fence -- sampling
+    # AFTER the wait ioctl returns rather than after submit, because the
+    # counters are cumulative and submission is asynchronous.  Its own
+    # NTAGX_FENCE_LOG switch, so the latency under measurement is not
+    # perturbed by NTAGX_BO_LOG's 250 ms submit poll.
+    (cd "$scratch" && git apply "$port/patches/0027-completion-path-counters.patch")
+    # 0028 answers the question 0027 raised and could not close: with no fence
+    # ever signalled by the driver, WHY does the wait return success without
+    # pending?  It records which wait ioctl reached the kernel (0027 could not
+    # tell "satisfied inline" from "never issued"), how every wait was
+    # classified, every route that can signal a binary payload, and once, the
+    # complete object state at the instant a wait was satisfied inline.
+    (cd "$scratch" && git apply "$port/patches/0028-wait-clause-forensics.patch")
+    # 0029 asks whether firmware ever did anything WITHOUT going through the
+    # interrupt: 0027's drain counters all sit downstream of the mailbox ISR,
+    # so they read zero together when the interrupt is what failed.
+    (cd "$scratch" && git apply "$port/patches/0029-firmware-liveness.patch")
+else
+    print "HONEYKRISP_UAT_DIAG=0: omitting 0017 (UAT translation diagnostic)"
+fi
 if [[ $winsys == d3dkmt ]]; then
     (cd "$scratch" && git apply "$port/patches/0014-winsys-d3dkmt.patch")
 fi
+(cd "$scratch" && git apply "$port/patches/0030-fix-meta-copy-descriptor-layout.patch")
+(cd "$scratch" && git apply "$port/patches/0031-propagate-windows-memory-map-failure.patch")
+(cd "$scratch" && git apply "$port/patches/0032-propagate-sync-wait-device-loss.patch")
+(cd "$scratch" && git apply "$port/patches/0033-fix-promoted-texture-state.patch")
+(cd "$scratch" && git apply "$port/patches/0034-return-device-open-errors.patch")
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {
     print -u2 "libagx src/asahi include fix was not applied"
@@ -214,8 +287,16 @@ until configure_mesa; do
     # at meson.build:2258, on a bison that runs 5/5 times when tried by hand
     # immediately afterwards.  Retrying on the specific tool name would just
     # accumulate tool names, so match the signal-exit signature too.
+    # A COMPILER CAPABILITY PROBE THAT DIES BY SIGNAL READS AS "CAPABILITY
+    # ABSENT".  That is the same environmental flakiness as the two cases
+    # below, wearing a different mask: observed 2026-08-06 as "C++ Compiler
+    # does not support -std=c++14" from a toolchain that had just built this
+    # exact configuration four times, and which built it again on retry.
+    # Matching only the known strings meant the script declared it
+    # deterministic and gave up, which is the worse failure mode -- a real
+    # toolchain regression will still fail all three attempts.
     if [[ ! -f $meson_log ]] ||
-       ! rg -q "C shared or static library 'synchronization' not found|Library synchronization found: NO|failed with status -[0-9]+" "$meson_log"; then
+       ! rg -q "C shared or static library 'synchronization' not found|Library synchronization found: NO|failed with status -[0-9]+|Compiler does not support -std=|sanity check|Could not run|Broken pipe" "$meson_log"; then
         print -u2 "Mesa configuration failed with a deterministic error; not retrying"
         exit 3
     fi
@@ -235,6 +316,7 @@ done
 dll=$build_dir/src/asahi/vulkan/vulkan_asahi.dll
 [[ -f $dll ]] || { print -u2 "missing Honeykrisp artifact: $dll"; exit 3; }
 
+[[ $uat_diag != 0 ]] || out_component=$out_component-no-uat-diag
 out=$build_root/$out_component/$target
 mkdir -p "$out/bin" "$out/icd" "$out/symbols"
 cp "$dll" "$out/symbols/vulkan_asahi.unstripped.dll"
@@ -310,6 +392,16 @@ for symbol in vk_icdGetInstanceProcAddr vk_icdGetPhysicalDeviceProcAddr \
         exit 3
     }
 done
+
+# Load-safety audit.  The checks above all read directories the Windows
+# loader never reaches if the image itself is malformed, which is how an ICD
+# that failed LoadLibrary with ERROR_NOACCESS (998) once passed a green build.
+# This validates the structures ntdll touches on the load path.  It is static,
+# so it proves "not malformed", not "will load" -- see the script's header.
+python3 "$port/verify-pe-loadable.py" "$out/bin/vulkan_asahi.dll" || {
+    print -u2 "vulkan_asahi.dll failed the PE load-safety audit"
+    exit 3
+}
 
 imports=$("$objdump" -p "$out/bin/vulkan_asahi.dll")
 unexpected_imports=$(print -r -- "$imports" |

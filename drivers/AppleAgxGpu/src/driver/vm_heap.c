@@ -680,12 +680,24 @@ done:
 NTSTATUS
 AgxkmdVmHeapTransactionDetachSingle(
     PAGXKMD_VM_HEAP_PREPARED_TRANSACTION Prepared,
+    uint8_t ExpectedLifetime,
     struct ntasi_agx_vm_heap_transaction_allocation *Allocation)
 {
+    /*
+     * ::Lifetime carries values from TWO numbering domains (see
+     * AGXKMD_VM_HEAP_PREPARED_TRANSACTION), and this function serves one
+     * caller from each: the TVB growth path detaches a driver-local
+     * QUEUE_PERSISTENT transaction, while the render TPC path detaches a
+     * plan-prepared QUEUE_BUFFER one. Hard-coding either domain silently makes
+     * the other caller's detach unreachable -- it hard-coded QUEUE_PERSISTENT,
+     * so the render TPC detach always returned STATUS_INVALID_PARAMETER and no
+     * render could ever publish its backing. The caller now states which
+     * domain it prepared in, so the check still means something.
+     */
     if (Prepared == NULL || Allocation == NULL || !Prepared->Valid ||
         Prepared->Transaction.state != NTASI_AGX_VM_HEAP_TX_PUBLISHED ||
         Prepared->Transaction.allocation_count != 1 ||
-        Prepared->Lifetime != AGXKMD_VM_HEAP_LIFETIME_QUEUE_PERSISTENT)
+        Prepared->Lifetime != ExpectedLifetime)
         return STATUS_INVALID_PARAMETER;
     *Allocation = Prepared->Transaction.allocations[0];
     RtlSecureZeroMemory(Prepared, sizeof(*Prepared));

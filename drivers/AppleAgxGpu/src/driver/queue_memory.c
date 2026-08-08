@@ -22,8 +22,20 @@ struct _AGXKMD_QUEUE_MEMORY_RUNTIME {
     uint32_t Priority;
     uint64_t UscExecBase;
     uint64_t Counter;
+    /* Retained across deferred QueueHwDestroy retries. Once the DevCtrl wptr
+     * is published, this exact transaction may only be observed to ack; a
+     * second DestroyContext must never be enqueued for the same backing. */
+    struct ntasi_agx_devctrl_destroy_transaction ContextDestroy;
+    /* Linux Asahi samples allocator garbage before DestroyContext and only
+     * releases that exact prefix after the firmware rptr acknowledgement.
+     * Persist the sample across timeout/retry so later retirement cannot be
+     * accidentally licensed by an older cache flush. */
+    struct ntasi_agx_heap_garbage_snapshot ContextDestroyGarbage;
     BOOLEAN Published;
     BOOLEAN FirmwareObserved;
+    BOOLEAN ContextDestroyed;
+    BOOLEAN ContextDestroyGarbageSnapshotted;
+    BOOLEAN ContextDestroyGarbageCollected;
     BOOLEAN Poisoned;
     volatile LONG CompletionReferences;
 };
@@ -61,6 +73,48 @@ AgxkmdBufferSlotStatus(int Status)
     default:
         return STATUS_INVALID_DEVICE_STATE;
     }
+}
+
+/*
+ * Will this submission need an InitBuffer command on the vertex pipe?
+ *
+ * The reservation is taken BEFORE the memory prepare runs, but the InitBuffer
+ * occupies a vertex-pipe ring entry that the reservation must account for --
+ * validate_topology recomputes the count WITH it and refuses the whole
+ * submission with ERR_RESERVATION otherwise. That refusal is why no render
+ * ever reached the firmware: the first render on a queue always grows the TVB
+ * or rebinds its scene slot, so it always needed the extra entry and the
+ * reservation never reserved it.
+ *
+ * Read-only: it must not grow the TVB or take a slot, because the reservation
+ * it is sizing may still fail. It mirrors exactly the two conditions the
+ * prepare path uses (Asahi's `scene.rebind() || tvb_grown`,
+ * drivers/gpu/drm/asahi/queue/render.rs), and prepare verifies the prediction.
+ */
+NTSTATUS
+AgxkmdQueueMemoryPredictInitBuffer(PAGXKMD_DEVICE_CONTEXT Dev,
+                                    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime,
+                                    uint32_t RequiredBlocks,
+                                    BOOLEAN *OutNeed)
+{
+    BOOLEAN grow;
+    BOOLEAN rebind;
+
+    if (Dev == NULL || Runtime == NULL || OutNeed == NULL ||
+        Dev->BufferSlotLock == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!Runtime->Published || Runtime->Poisoned)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    grow = RequiredBlocks > Runtime->BufferGrowth.current_blocks;
+
+    WdfSpinLockAcquire(Dev->BufferSlotLock);
+    rebind = ntasi_agx_buffer_slot_scene_would_rebind(
+                 &Dev->BufferSlots, &Runtime->BufferSlot) ? TRUE : FALSE;
+    WdfSpinLockRelease(Dev->BufferSlotLock);
+
+    *OutNeed = (grow || rebind) ? TRUE : FALSE;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -269,6 +323,246 @@ AgxkmdQueueMemoryGlobal(
     return STATUS_SUCCESS;
 }
 
+/*
+ * The notifier threshold's CPU mapping -- the value that gates every firmware
+ * completion event.
+ *
+ * Exposed separately from AgxkmdQueueMemorySubmissionResources() because the
+ * submission path needs to WRITE this one, not just read its DVA, and it does
+ * so at a different point: once per submission, before the doorbell, from the
+ * publication stage. See cores/agx-cmdstream-core/agx_notifier_threshold.h.
+ *
+ * The buffer is FW_SHARED_RW and therefore uncached, so a plain store is
+ * visible to firmware once ordered; no flush is involved and no second
+ * mapping is created.
+ */
+NTSTATUS
+AgxkmdQueueMemoryNotifierThreshold(
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime, uint8_t **OutData, SIZE_T *OutSize)
+{
+    struct ntasi_agx_heap_transaction_allocation *global;
+    PVOID cpu;
+    NTSTATUS status;
+
+    if (Runtime == NULL || OutData == NULL || OutSize == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *OutData = NULL;
+    *OutSize = 0;
+    if (!Runtime->Published || Runtime->Poisoned)
+        return STATUS_INVALID_DEVICE_STATE;
+    status = AgxkmdQueueMemoryGlobal(
+        Runtime, NTASI_AGX_QUEUE_MEMORY_THRESHOLD, UINT8_MAX, &global, &cpu);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (cpu == NULL ||
+        global->allocation.real_size < NTASI_AGX_G14X_THRESHOLD_SIZE)
+        return STATUS_INVALID_DEVICE_STATE;
+    *OutData = (uint8_t *)cpu;
+    *OutSize = (SIZE_T)global->allocation.real_size;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Read-only pipeline probe for the diag query -- see kmd_diag.h v5.
+ *
+ * Caller holds QueueLock, which is what keeps this runtime and its backing
+ * alive; nothing here writes to any firmware-visible byte. Three sources:
+ *
+ *   - per-pipe RingState (HEAP_SHARED, uncached): gpu_doneptr / gpu_rptr are
+ *     FIRMWARE-written progress cursors, cpu_wptr is the driver's own
+ *     publish cursor. Offsets are the source-pinned agx_queue_backing.h set.
+ *   - the Threshold object (HEAP_SHARED, uncached): the value the
+ *     publication-stage raise writes and firmware compares against.
+ *   - the Notifier object (HEAP_PRIVATE, cached CPU alias): generation and
+ *     cur_count at +0x08/+0x0c per Asahi fw/event.rs raw::Notifier. The
+ *     alias is invalidated before the read, same contract as
+ *     AgxkmdEventMemoryPrepareFirmwareRead; a stale value remains possible
+ *     here, which is why these land in a separately-licensed sample bit.
+ *
+ * Deliberately tolerant of Poisoned: a poisoned queue is precisely the one
+ * whose progress state most needs reading. Only Published gates the sample,
+ * because unpublished backing may not be firmware-owned yet.
+ */
+static NTSTATUS
+AgxkmdQueueMemoryVm(
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime,
+    uint16_t Role,
+    uint16_t Instance,
+    struct ntasi_agx_vm_heap_transaction_allocation **Allocation,
+    PVOID *CpuAddress);
+
+NTSTATUS
+AgxkmdQueueMemoryDiagSample(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime,
+    PAGXKMD_QUEUE_MEMORY_DIAG_SAMPLE Out)
+{
+    struct ntasi_agx_heap_transaction_allocation *allocation;
+    PVOID cpu;
+    NTSTATUS status;
+    uint32_t pipe;
+
+    if (Dev == NULL || Runtime == NULL || Out == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (!Runtime->Published)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    for (pipe = 0; pipe < NTASI_AGX_G14X_PIPE_COUNT; pipe++) {
+        status = AgxkmdQueueMemoryGlobal(
+            Runtime, NTASI_AGX_QUEUE_MEMORY_PIPE_RING_STATE, (uint8_t)pipe,
+            &allocation, &cpu);
+        if (!NT_SUCCESS(status) || cpu == NULL ||
+            allocation->allocation.real_size <
+                NTASI_AGX_G14X_RING_CPU_WPTR + sizeof(uint32_t))
+            continue;
+        KeMemoryBarrier();
+        Out->WqGpuDoneptr[pipe] = *(volatile uint32_t *)(
+            (uint8_t *)cpu + NTASI_AGX_G14X_RING_GPU_DONEPTR);
+        Out->WqGpuRptr[pipe] = *(volatile uint32_t *)(
+            (uint8_t *)cpu + NTASI_AGX_G14X_RING_GPU_RPTR);
+        Out->WqCpuWptr[pipe] = *(volatile uint32_t *)(
+            (uint8_t *)cpu + NTASI_AGX_G14X_RING_CPU_WPTR);
+        Out->WqSampled |= 1u << pipe;
+    }
+
+    status = AgxkmdQueueMemoryGlobal(
+        Runtime, NTASI_AGX_QUEUE_MEMORY_THRESHOLD, UINT8_MAX, &allocation,
+        &cpu);
+    if (NT_SUCCESS(status) && cpu != NULL &&
+        allocation->allocation.real_size >= NTASI_AGX_G14X_THRESHOLD_SIZE) {
+        KeMemoryBarrier();
+        Out->Threshold = *(volatile uint64_t *)cpu;
+        Out->NotifierSampled |= 1u;
+    }
+
+    status = AgxkmdQueueMemoryGlobal(
+        Runtime, NTASI_AGX_QUEUE_MEMORY_NOTIFIER, UINT8_MAX, &allocation,
+        &cpu);
+    if (NT_SUCCESS(status) && cpu != NULL &&
+        allocation->allocation.real_size >= 0x10u &&
+        NT_SUCCESS(AgxkmdHeapAllocationInvalidate(Dev, allocation))) {
+        KeMemoryBarrier();
+        Out->NotifierGeneration =
+            *(volatile uint32_t *)((uint8_t *)cpu + 0x08u);
+        Out->NotifierCurCount =
+            *(volatile uint32_t *)((uint8_t *)cpu + 0x0cu);
+        Out->NotifierSampled |= 2u;
+    }
+
+    /* v24: persistent TVB Buffer state. Everything read here is written by the
+     * firmware, so a submit that leaves all of it at its driver-initialized
+     * value proves the TA never reached the buffer manager. */
+    for (pipe = 0; pipe < 2u; pipe++) {
+        status = AgxkmdQueueMemoryGlobal(
+            Runtime, NTASI_AGX_QUEUE_MEMORY_PIPE_INFO, (uint8_t)pipe,
+            &allocation, &cpu);
+        if (NT_SUCCESS(status) && cpu != NULL &&
+            allocation->allocation.real_size >=
+                NTASI_AGX_G14X_QUEUE_INFO_SIZE &&
+            NT_SUCCESS(AgxkmdHeapAllocationInvalidate(Dev, allocation))) {
+            KeMemoryBarrier();
+            for (uint32_t w = 0; w < 44u; w++)
+                Out->QueueInfoWords[pipe][w] =
+                    *((volatile uint32_t *)cpu + w);
+            Out->QueueInfoSampled |= 1u << pipe;
+        }
+        status = AgxkmdQueueMemoryGlobal(
+            Runtime, NTASI_AGX_QUEUE_MEMORY_PIPE_RING_STATE, (uint8_t)pipe,
+            &allocation, &cpu);
+        if (NT_SUCCESS(status) && cpu != NULL &&
+            allocation->allocation.real_size >= 0x70u &&
+            NT_SUCCESS(AgxkmdHeapAllocationInvalidate(Dev, allocation))) {
+            KeMemoryBarrier();
+            for (uint32_t w = 0; w < 7u; w++)
+                Out->RingStateWords[pipe][w] = *(volatile uint32_t *)(
+                    (uint8_t *)cpu + w * 0x10u);
+        }
+    }
+
+    status = AgxkmdQueueMemoryGlobal(
+        Runtime, NTASI_AGX_QUEUE_MEMORY_BUFFER_INFO, UINT8_MAX, &allocation,
+        &cpu);
+    if (NT_SUCCESS(status) && cpu != NULL &&
+        allocation->allocation.real_size >= NTASI_AGX_G14X_BUFFER_INFO_SIZE &&
+        NT_SUCCESS(AgxkmdHeapAllocationInvalidate(Dev, allocation))) {
+        const volatile uint8_t *info = (const volatile uint8_t *)cpu;
+
+        KeMemoryBarrier();
+        Out->BufGpuCounter = *(volatile uint32_t *)(info + 0x00u);
+        Out->BufLastId = *(volatile int32_t *)(info + 0x08u);
+        Out->BufCurId = *(volatile int32_t *)(info + 0x0cu);
+        Out->BufGpuCounter2 = *(volatile uint32_t *)(info + 0x14u);
+        Out->BufPageCount = *(volatile uint32_t *)(
+            info + NTASI_AGX_G14X_BUFFER_INFO_PAGE_COUNT);
+        Out->BufBlockCount = *(volatile uint32_t *)(
+            info + NTASI_AGX_G14X_BUFFER_INFO_BLOCK_COUNT);
+        Out->BufLastPage = *(volatile uint32_t *)(
+            info + NTASI_AGX_G14X_BUFFER_INFO_LAST_PAGE);
+        Out->BufGpuPagePtr1 = *(volatile uint32_t *)(info + 0x50u);
+        Out->BufGpuPagePtr2 = *(volatile uint32_t *)(info + 0x54u);
+        /* The DVAs the hardware buffer manager dereferences in the USER VM.
+         * These have only ever been checked by value, never walked. */
+        Out->BmPageListDva = *(volatile uint32_t *)(
+                                 info + NTASI_AGX_G14X_BUFFER_INFO_PAGE_LIST) |
+                             ((uint64_t)*(volatile uint32_t *)(
+                                  info + NTASI_AGX_G14X_BUFFER_INFO_PAGE_LIST +
+                                  4u) << 32);
+        Out->BmBlockListDva = *(volatile uint32_t *)(
+                                  info +
+                                  NTASI_AGX_G14X_BUFFER_INFO_BLOCK_LIST) |
+                              ((uint64_t)*(volatile uint32_t *)(
+                                   info +
+                                   NTASI_AGX_G14X_BUFFER_INFO_BLOCK_LIST +
+                                   4u) << 32);
+        Out->BufSampled |= 1u;
+    }
+
+    /* First TVB block page number, from the block list the hardware reads. */
+    {
+        struct ntasi_agx_vm_heap_transaction_allocation *blAlloc;
+        PVOID blCpu;
+
+        if (NT_SUCCESS(AgxkmdQueueMemoryVm(
+                Runtime, NTASI_AGX_QUEUE_MEMORY_BUFFER_BLOCK_LIST, 0,
+                &blAlloc, &blCpu)) &&
+            blCpu != NULL && blAlloc->allocation.real_size >= 8u) {
+            KeMemoryBarrier();
+            Out->BmTvbBlock0Dva =
+                ((uint64_t)*(volatile uint32_t *)blCpu) << 15;
+        }
+    }
+
+    status = AgxkmdQueueMemoryGlobal(
+        Runtime, NTASI_AGX_QUEUE_MEMORY_BUFFER_BLOCK_CONTROL, UINT8_MAX,
+        &allocation, &cpu);
+    if (NT_SUCCESS(status) && cpu != NULL &&
+        allocation->allocation.real_size >= 0x0cu &&
+        NT_SUCCESS(AgxkmdHeapAllocationInvalidate(Dev, allocation))) {
+        KeMemoryBarrier();
+        Out->BufCtlTotal = *(volatile uint32_t *)((uint8_t *)cpu + 0x00u);
+        Out->BufCtlWptr = *(volatile uint32_t *)((uint8_t *)cpu + 0x04u);
+        Out->BufCtlUnk = *(volatile uint32_t *)((uint8_t *)cpu + 0x08u);
+        Out->BufSampled |= 2u;
+    }
+
+    status = AgxkmdQueueMemoryGlobal(
+        Runtime, NTASI_AGX_QUEUE_MEMORY_BUFFER_STATS, UINT8_MAX, &allocation,
+        &cpu);
+    if (NT_SUCCESS(status) && cpu != NULL &&
+        allocation->allocation.real_size >= 0x24u &&
+        NT_SUCCESS(AgxkmdHeapAllocationInvalidate(Dev, allocation))) {
+        KeMemoryBarrier();
+        Out->BufStatsMaxPages = *(volatile uint32_t *)((uint8_t *)cpu + 0x00u);
+        Out->BufStatsMaxB = *(volatile uint32_t *)((uint8_t *)cpu + 0x04u);
+        Out->BufStatsOverflow = *(volatile uint32_t *)((uint8_t *)cpu + 0x08u);
+        Out->BufStatsGpuC = *(volatile uint32_t *)((uint8_t *)cpu + 0x0cu);
+        Out->BufStatsReset = *(volatile uint32_t *)((uint8_t *)cpu + 0x20u);
+        Out->BufSampled |= 4u;
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 AgxkmdQueueMemorySubmissionResources(
     PAGXKMD_DEVICE_CONTEXT Dev,
@@ -428,6 +722,113 @@ AgxkmdQueueMemoryMarkFirmwareObserved(
     NT_ASSERT(Runtime != NULL && Runtime->Published);
     if (Runtime != NULL && Runtime->Published)
         Runtime->FirmwareObserved = TRUE;
+}
+
+NTSTATUS
+AgxkmdQueueMemoryContextDestroySnapshot(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime,
+    struct ntasi_agx_destroy_context *OutContext,
+    struct ntasi_agx_devctrl_destroy_transaction **OutTransaction,
+    BOOLEAN *OutRequired)
+{
+    struct ntasi_agx_heap_transaction_allocation *allocation;
+    PVOID cpu;
+    NTSTATUS status;
+
+    if (Dev == NULL || Runtime == NULL || OutContext == NULL ||
+        OutTransaction == NULL || OutRequired == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(OutContext, sizeof(*OutContext));
+    *OutTransaction = &Runtime->ContextDestroy;
+    *OutRequired = FALSE;
+    if (!Runtime->Published || Runtime->Poisoned)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (!Runtime->FirmwareObserved || Runtime->ContextDestroyed)
+        return STATUS_SUCCESS;
+
+    *OutRequired = TRUE;
+    if (Runtime->ContextDestroy.state != NTASI_AGX_DEVCTRL_DESTROY_IDLE) {
+        /* Irreversible retry: retain the exact live-byte snapshot that was
+         * packed before first publication. Firmware backing stays mapped, but
+         * no retry is permitted to silently change the command identity. */
+        if (!Runtime->ContextDestroyGarbageSnapshotted)
+            return STATUS_INVALID_DEVICE_STATE;
+        *OutContext = Runtime->ContextDestroy.context;
+        return STATUS_SUCCESS;
+    }
+
+    status = AgxkmdQueueMemoryGlobal(
+        Runtime, NTASI_AGX_QUEUE_MEMORY_GPU_CONTEXT, UINT8_MAX,
+        &allocation, &cpu);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (cpu == NULL || allocation->allocation.dva == 0 ||
+        allocation->allocation.real_size < NTASI_AGX_G14X_GPU_CONTEXT_SIZE)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    /* GpuContextData is firmware-mutable. Capture these four scalars from the
+     * still-published 0x40-byte object immediately before the first pack;
+     * defaults are not a retirement identity. */
+    status = AgxkmdHeapAllocationInvalidate(Dev, allocation);
+    if (!NT_SUCCESS(status))
+        return status;
+    KeMemoryBarrier();
+    OutContext->gpu_context_dva = allocation->allocation.dva;
+    OutContext->ctx_0 = *(volatile uint8_t *)((uint8_t *)cpu + 0x00u);
+    OutContext->ctx_1 = *(volatile uint8_t *)((uint8_t *)cpu + 0x01u);
+    OutContext->ctx_4 = *(volatile uint8_t *)((uint8_t *)cpu + 0x04u);
+    OutContext->ctx_23 = *(volatile uint8_t *)((uint8_t *)cpu + 0x23u);
+    if (!Runtime->ContextDestroyGarbageSnapshotted) {
+        status = AgxkmdHeapGarbageSnapshot(
+            Dev, &Runtime->ContextDestroyGarbage);
+        if (!NT_SUCCESS(status))
+            return status;
+        Runtime->ContextDestroyGarbageSnapshotted = TRUE;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AgxkmdQueueMemoryCollectContextGarbage(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime)
+{
+    NTSTATUS status;
+
+    if (Dev == NULL || Runtime == NULL || !Runtime->Published ||
+        !Runtime->FirmwareObserved ||
+        Runtime->ContextDestroy.state !=
+            NTASI_AGX_DEVCTRL_DESTROY_ACKNOWLEDGED ||
+        !Runtime->ContextDestroyGarbageSnapshotted)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Runtime->ContextDestroyGarbageCollected)
+        return STATUS_SUCCESS;
+
+    /* The current queue transaction is still PUBLISHED here. Therefore it is
+     * not part of the quarantine prefix and remains alive until the caller
+     * marks the context destroyed and retires QueueMemory. Garbage retired
+     * after the snapshot has a later FIFO sequence and is not collected. */
+    status = AgxkmdHeapGarbageCollect(
+        Dev, &Runtime->ContextDestroyGarbage);
+    if (!NT_SUCCESS(status))
+        return status;
+    Runtime->ContextDestroyGarbageCollected = TRUE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+AgxkmdQueueMemoryMarkContextDestroyed(
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime)
+{
+    if (Runtime == NULL || !Runtime->Published ||
+        !Runtime->FirmwareObserved || Runtime->ContextDestroyed ||
+        !Runtime->ContextDestroyGarbageSnapshotted ||
+        !Runtime->ContextDestroyGarbageCollected ||
+        Runtime->ContextDestroy.state !=
+            NTASI_AGX_DEVCTRL_DESTROY_ACKNOWLEDGED)
+        return STATUS_INVALID_DEVICE_STATE;
+    Runtime->ContextDestroyed = TRUE;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -627,8 +1028,11 @@ AgxkmdQueueMemoryEnsureTvb(
         goto fail;
     published = TRUE;
     retainedIndex = Runtime->GrowthAllocationCount;
+    /* Growth allocations are prepared by AgxkmdQueueVmHeapGrowthPrepare in the
+     * driver-local QUEUE_PERSISTENT domain, not the core plan domain. */
     status = AgxkmdVmHeapTransactionDetachSingle(
-        prepared, &Runtime->GrowthAllocations[retainedIndex]);
+        prepared, AGXKMD_VM_HEAP_LIFETIME_QUEUE_PERSISTENT,
+        &Runtime->GrowthAllocations[retainedIndex]);
     if (!NT_SUCCESS(status)) {
         Runtime->Poisoned = TRUE;
         goto fail;
@@ -834,8 +1238,14 @@ AgxkmdQueueMemoryPrepare(
         Priority > 3)
         return STATUS_INVALID_PARAMETER;
     *OutRuntime = NULL;
+    /* BufferSlot, Tpc, and other queue-owned portable state are inspected
+     * while their WDF spin locks are held. WdfSpinLockAcquire raises to
+     * DISPATCH_LEVEL, so the containing allocation must never be pageable.
+     * A paged runtime can fault during file-close queue retirement after the
+     * process has been idle, turning otherwise-valid teardown into a D1
+     * bugcheck. */
     runtime = (PAGXKMD_QUEUE_MEMORY_RUNTIME)ExAllocatePool2(
-        POOL_FLAG_PAGED, sizeof(*runtime), AGXKMD_QUEUE_MEMORY_POOL_TAG);
+        POOL_FLAG_NON_PAGED, sizeof(*runtime), AGXKMD_QUEUE_MEMORY_POOL_TAG);
     if (runtime == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(runtime, sizeof(*runtime));
@@ -960,6 +1370,14 @@ AgxkmdQueueMemoryRetire(
 
     if (Dev == NULL || Runtime == NULL || !Runtime->Published)
         return STATUS_INVALID_PARAMETER;
+    /* Once any work doorbell was accepted, firmware owns a reference to this
+     * GpuContextData and its three QueueInfo objects. Only the synchronous
+     * DeviceControl rptr acknowledgement licenses unmap/free. */
+    if (Runtime->FirmwareObserved &&
+        (!Runtime->ContextDestroyed ||
+         Runtime->ContextDestroy.state !=
+             NTASI_AGX_DEVCTRL_DESTROY_ACKNOWLEDGED))
+        return STATUS_DEVICE_BUSY;
     if (InterlockedCompareExchange(
             &Runtime->CompletionReferences, 0, 0) != 0)
         return STATUS_DEVICE_BUSY;

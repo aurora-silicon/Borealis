@@ -50,6 +50,13 @@ void agxkmd_async_bridge_init(struct agxkmd_async_bridge *bridge);
 int agxkmd_async_binary_mutation_preflight(
     const struct ntasi_kmd_syncobj_store *syncobjs, uint32_t handle);
 
+/* RESET consumes the handle's current binary payload after a submission has
+ * already retained it.  Unlike signal/transfer-to/re-output, it is therefore
+ * legal while submission_refs is non-zero: the async fence token preserves
+ * the old payload and kmd-syncobj marks it detached from the replacement. */
+int agxkmd_async_binary_reset_preflight(
+    const struct ntasi_kmd_syncobj_store *syncobjs, uint32_t handle);
+
 /* Safe direct BINARY SIGNAL operation.  This performs the BUSY preflight,
  * detaches the old async payload, and only then signals the syncobj.  Captured
  * references to the replaced payload stay valid but are not signaled by this

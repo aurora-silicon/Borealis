@@ -492,6 +492,5 @@ index 0000000..2603782
 + * winsys so it can use ntagx_ioctl", plan SS3.1).
 + */
 +struct util_sync_provider *util_sync_provider_ntagx(void *hdev);
--- 
+--
 2.50.1 (Apple Git-155)
-

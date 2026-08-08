@@ -35,6 +35,10 @@ class J414sGpuSyncWaitContractTests(unittest.TestCase):
         self.assertIn("Mesa's Windows CLOCK_MONOTONIC", self.wait)
         self.assertIn("ntasi_agx_sync_wait_qpc_to_ns", self.wait)
 
+    def test_expired_wait_is_a_failing_ioctl_status(self):
+        self.assertIn("completion.Status = STATUS_IO_TIMEOUT", self.wait)
+        self.assertNotIn("completion.Status = STATUS_TIMEOUT", self.wait)
+
     def test_all_sync_mutation_boundaries_service_waiters(self):
         self.assertGreaterEqual(self.sync.count("AgxkmdSyncWaitService(Dev)"), 4)
         self.assertIn("AgxkmdSyncWaitService(Dev);", self.submit)

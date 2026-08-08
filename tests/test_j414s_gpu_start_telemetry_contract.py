@@ -63,7 +63,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
     def test_record_has_a_magic_a_version_and_a_stable_value_name(self):
         self.assertIn("APPLE_AGX_GPU_TELEMETRY_SIGNATURE", self.header)
         self.assertIn("0x54475841", self.header)  # "AXGT"
-        self.assertIn("#define APPLE_AGX_GPU_TELEMETRY_VERSION 6u",
+        self.assertIn("#define APPLE_AGX_GPU_TELEMETRY_VERSION 7u",
                       self.header)
         self.assertIn(
             'L"AppleAgxGpuStartTelemetryV1"', self.header)
@@ -73,8 +73,8 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         A REG_BINARY blob read by hand is nothing BUT offsets."""
         self.assertIn(
             "_Static_assert(sizeof(struct apple_agx_gpu_start_telemetry_v1)"
-            " == 480u,", self.header)
-        # v2 through v6 APPEND. Byte 144 -- v1's whole size -- is where
+            " == 712u,", self.header)
+        # v2 through v7 APPEND. Byte 144 -- v1's whole size -- is where
         # v2 starts, byte 224 -- v2's whole size -- is where v3 starts,
         # byte 264 -- v3's whole size -- is where v4 starts, and byte 280 --
         # v4's whole size -- is where v5 starts. This is what makes every
@@ -336,7 +336,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
                                 len(returns) - 1)
         self.assertIn("ZwFlushKey", body)
 
-    def test_registry_writers_refuse_at_raised_irql(self):
+    def test_registry_telemetry_writer_refuses_at_raised_irql(self):
         """Fail closed instead of bugchecking.
 
         WdfDeviceOpenRegistryKey / WdfRegistryAssignValue / ZwFlushKey are
@@ -348,16 +348,13 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
         kernel debugger. A runtime refusal turns a machine-killer into a
         skipped write and a log line.
         """
-        for source, name in ((self.writer, "AgxkmdPublishStartTelemetry"),
-                             (self.startguard, "AgxkmdStartGuardPersist")):
-            body = function_body(source, name)
-            self.assertIn("KeGetCurrentIrql() > PASSIVE_LEVEL", body,
-                          f"{name} must refuse at raised IRQL")
-            guard = body.split("KeGetCurrentIrql() > PASSIVE_LEVEL")[1]
-            # The refusal must return BEFORE any registry call ...
-            self.assertRegex(guard.split("}")[0] + "}", r"return;")
-            # ... and must be loud, never silent.
-            self.assertIn("DPFLTR_ERROR_LEVEL", guard.split("return;")[0])
+        body = function_body(self.writer, "AgxkmdPublishStartTelemetry")
+        self.assertIn("KeGetCurrentIrql() > PASSIVE_LEVEL", body)
+        guard = body.split("KeGetCurrentIrql() > PASSIVE_LEVEL")[1]
+        # The refusal must return BEFORE any registry call ...
+        self.assertRegex(guard.split("}")[0] + "}", r"return;")
+        # ... and must be loud, never silent.
+        self.assertIn("DPFLTR_ERROR_LEVEL", guard.split("return;")[0])
 
     def test_settle_timer_states_passive_execution_level(self):
         """Stated, not inherited.
@@ -423,7 +420,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
     def test_driver_version_moved_with_the_binary(self):
         """A stale DriverVer with changed .sys bytes is a live trap here:
         AppleDart shipped 0.4.0.0 twice and dism kept the old image."""
-        self.assertIn("DriverVer=08/05/2026,0.8.24.0", self.inf)
+        self.assertIn("DriverVer=08/08/2026,0.13.0.83", self.inf)
         self.assertNotIn("DriverVer=07/31/2026,0.5.0.0", self.inf)
         self.assertEqual(self.inf.count("DriverVer="), 1)
 
@@ -490,7 +487,7 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
                       "Dev->AscTransport.ops.mailbox_read32 != NULL"):
             self.assertIn(guard, readable)
 
-    # ---------------- the two new bring-up mechanisms ----------------
+    # ---------------- diagnostic bring-up gates ----------------
 
     def test_registry_stage_gate_exists_and_is_read(self):
         guard = (DRIVER / "startguard.c").read_text()
@@ -511,55 +508,45 @@ class J414sGpuStartTelemetryContractTests(unittest.TestCase):
                 r"AgxkmdStageAllowed\(devCtx,\s*%s\)" % re.escape(stage))
         self.assertIn("APPLE_AGX_GPU_TELEMETRY_FLAG_STAGE_GATED", self.header)
 
-    def test_crash_once_then_refuse_guard_is_armed_before_the_danger(self):
+    def test_persistent_start_refusal_is_retired(self):
         prepare = function_body(self.device,
                                 "AgxkmdEvtDevicePrepareHardware")
-        self.assertIn("AgxkmdStartGuardEvaluate(devCtx)", prepare)
-        self.assertIn("NTASI_AGX_START_GUARD_REFUSE", prepare)
-        self.assertIn("AgxkmdStartGuardArm(devCtx", prepare)
-        # Armed BEFORE the first mapping, and refused before anything at all.
-        self.assertLess(prepare.index("AgxkmdStartGuardEvaluate(devCtx)"),
-                        prepare.index("AgxkmdStartGuardArm(devCtx"))
-        self.assertLess(prepare.index("AgxkmdStartGuardArm(devCtx"),
+        self.assertIn("AgxkmdStartGatesLoad(devCtx)", prepare)
+        self.assertLess(prepare.index("AgxkmdStartGatesLoad(devCtx)"),
                         prepare.index("AgxkmdMapResource("))
+        combined = self.device + self.startguard + self.agxkmd
+        for retired in ("AgxkmdStartGuardEvaluate",
+                        "AgxkmdStartGuardArm",
+                        "AgxkmdStartGuardDisarm",
+                        "NTASI_AGX_START_GUARD_REFUSE",
+                        "AgxForceStart",
+                        "AppleAgxGpuStartGuard"):
+            self.assertNotIn(retired, combined)
+        self.assertNotIn("WdfRegistryAssignValue", self.startguard)
+        self.assertNotIn("ZwFlushKey", self.startguard)
 
-    def test_crash_marker_is_flushed_so_it_survives_a_bugcheck(self):
-        guard = (DRIVER / "startguard.c").read_text()
-        self.assertIn("ZwFlushKey", guard)
-        self.assertIn("APPLE_AGX_GPU_START_GUARD_VALUE", guard)
-        self.assertIn("REG_BINARY", guard)
-
-    def test_guard_is_only_disarmed_after_the_start_survives(self):
-        """The 0.6.0.0 failure happened AFTER EvtDeviceD0Entry returned, so no
-        callback inside the start sequence may claim the start worked."""
+    def test_settle_timer_is_liveness_only(self):
         post = function_body(
             self.device, "AgxkmdEvtDeviceD0EntryPostInterruptsEnabled")
         self.assertIn("WdfTimerStart(devCtx->StartSettleTimer", post)
-        self.assertNotIn("AgxkmdStartGuardDisarm", post)
         guard = (DRIVER / "startguard.c").read_text()
         settle = function_body(guard, "AgxkmdEvtStartSettleTimer")
-        self.assertIn("AgxkmdStartGuardDisarm(devCtx)", settle)
-
-        # A failed D0Entry is unwound through both callbacks. Neither may
-        # classify that unwind as a successful start merely because it was
-        # orderly.
+        self.assertIn("APPLE_AGX_GPU_TELEMETRY_FLAG_START_SETTLED", settle)
+        self.assertNotIn("StartGuard", settle)
         for callback in ("AgxkmdEvtDeviceD0Exit",
                          "AgxkmdEvtDeviceReleaseHardware"):
             body = function_body(self.device, callback)
-            self.assertIn("if (devCtx->StartReachedPostInterrupts)", body)
-            self.assertLess(
-                body.index("if (devCtx->StartReachedPostInterrupts)"),
-                body.index("AgxkmdStartGuardDisarm(devCtx)"))
+            self.assertIn("WdfTimerStop(devCtx->StartSettleTimer", body)
+            self.assertNotIn("StartGuard", body)
 
     def test_first_d0_failure_survives_later_pnp_refusals(self):
         telemetry = (DRIVER / "telemetry.c").read_text()
         failed = function_body(telemetry, "AgxkmdTelemetryD0EntryFailed")
-        guard = (DRIVER / "startguard.c").read_text()
 
         self.assertIn("APPLE_AGX_GPU_FIRST_FAILURE_TELEMETRY_VALUE",
                       self.header)
         self.assertIn("AgxkmdPublishFirstFailureTelemetry(Dev)", failed)
-        self.assertIn("AgxkmdClearFirstFailureTelemetry(Dev)", guard)
+        self.assertNotIn("AgxkmdClearFirstFailureTelemetry", self.agxkmd)
 
     def test_new_sources_are_in_every_build(self):
         for text in (self.cross_build, self.project):

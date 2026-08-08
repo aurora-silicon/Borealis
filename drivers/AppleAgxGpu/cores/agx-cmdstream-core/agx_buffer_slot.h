@@ -53,6 +53,12 @@ void ntasi_agx_buffer_slot_queue_init(
     struct ntasi_agx_buffer_slot_queue *queue);
 
 /* rebind is true only when Linux's Guard::changed() would be true. */
+/* Read-only mirror of scene_begin's rebind decision, for sizing the
+ * submission reservation before the real call can run. See the definition. */
+bool ntasi_agx_buffer_slot_scene_would_rebind(
+    const struct ntasi_agx_buffer_slot_allocator *allocator,
+    const struct ntasi_agx_buffer_slot_queue *queue);
+
 int ntasi_agx_buffer_slot_scene_begin(
     struct ntasi_agx_buffer_slot_allocator *allocator,
     struct ntasi_agx_buffer_slot_queue *queue,

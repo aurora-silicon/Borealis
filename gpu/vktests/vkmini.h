@@ -174,6 +174,7 @@ typedef uint32_t VkBool32;
 #define VK_IMAGE_TILING_OPTIMAL               0
 #define VK_IMAGE_TILING_LINEAR                1
 #define VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL  6
+#define VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL  7
 #define VK_ACCESS_COLOR_ATTACHMENT_READ_BIT   0x0080
 #define VK_IMAGE_VIEW_TYPE_2D                 1
 #define VK_IMAGE_ASPECT_COLOR_BIT             1
@@ -636,6 +637,7 @@ typedef void (__stdcall *PFN_vkDestroyImage)(VkDevice, VkImage, const void *);
 typedef void (__stdcall *PFN_vkGetImageMemoryRequirements)(VkDevice, VkImage, VkMemoryRequirements *);
 typedef VkResult (__stdcall *PFN_vkBindImageMemory)(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
 typedef void (__stdcall *PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
+typedef void (__stdcall *PFN_vkCmdClearColorImage)(VkCommandBuffer, VkImage, uint32_t, const VkClearColorValue *, uint32_t, const VkImageSubresourceRange *);
 typedef VkResult (__stdcall *PFN_vkCreateImageView)(VkDevice, const VkImageViewCreateInfo *, const void *, VkImageView *);
 typedef void (__stdcall *PFN_vkDestroyImageView)(VkDevice, VkImageView, const void *);
 typedef VkResult (__stdcall *PFN_vkCreateRenderPass)(VkDevice, const VkRenderPassCreateInfo *, const void *, VkRenderPass *);

@@ -362,9 +362,12 @@ AgxkmdSubmissionMemoryPrepare(
     PVOID tpcCpuAddress = NULL;
     uint32_t requiredBlocks = 0;
     uint32_t firstRender = UINT32_MAX;
-    uint32_t tpcCount;
+    uint32_t tpcCount = 0;
     BOOLEAN tvbGrew = FALSE;
-    BOOLEAN hasRender;
+    BOOLEAN hasRender = FALSE;
+    uint32_t failureStage = AGXKMD_DIAG_PREPARE_PLAN_INITIAL;
+    uint32_t initialGlobalCount = 0;
+    uint32_t initialVmCount = 0;
     NTSTATUS status;
 
     if (Dev == NULL || QueueMemory == NULL || SubmitPlan == NULL ||
@@ -374,6 +377,7 @@ AgxkmdSubmissionMemoryPrepare(
         SubmitPlan->hardware_command_count == 0 ||
         SubmitPlan->hardware_command_count > NTASI_AGX_SUBMIT_MAX_HW_COMMANDS)
         return STATUS_INVALID_PARAMETER;
+    InterlockedIncrement(&Dev->DiagPrepareEntries);
     *OutRuntime = NULL;
     runtime = (PAGXKMD_SUBMISSION_MEMORY_RUNTIME)ExAllocatePool2(
         POOL_FLAG_PAGED, sizeof(*runtime),
@@ -381,6 +385,11 @@ AgxkmdSubmissionMemoryPrepare(
     if (runtime == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(runtime, sizeof(*runtime));
+    /* A compute command has no render Scene.  Zero is a valid Scene slot, so
+     * initialize every command to the materializer's explicit no-Scene
+     * sentinel before assigning real slots to render commands below. */
+    for (uint32_t i = 0; i < NTASI_AGX_SUBMIT_MAX_HW_COMMANDS; i++)
+        runtime->SceneSlot[i] = UINT32_MAX;
     runtime->QueueMemory = QueueMemory;
     runtime->SubmissionToken = SubmissionToken;
     runtime->VmId = VmId;
@@ -393,6 +402,8 @@ AgxkmdSubmissionMemoryPrepare(
         status = STATUS_INVALID_PARAMETER;
         goto fail;
     }
+    initialGlobalCount = runtime->Plan.global_count;
+    initialVmCount = runtime->Plan.vm_count;
     for (uint32_t i = 0; i < runtime->Plan.command_count; i++) {
         if (SubmitPlan->commands[i].cmd_type != NTASI_KMD_UAPI_CMD_RENDER)
             continue;
@@ -404,6 +415,7 @@ AgxkmdSubmissionMemoryPrepare(
                 runtime->Plan.commands[i].tile_info.min_tvb_blocks;
     }
     if (requiredBlocks != 0) {
+        failureStage = AGXKMD_DIAG_PREPARE_TVB_GROW;
         status = AgxkmdQueueMemoryEnsureTvb(
             Dev, QueueMemory, requiredBlocks, &tvbGrew);
         if (!NT_SUCCESS(status))
@@ -417,6 +429,7 @@ AgxkmdSubmissionMemoryPrepare(
 
         if (SubmitPlan->commands[i].cmd_type != NTASI_KMD_UAPI_CMD_RENDER)
             continue;
+        failureStage = AGXKMD_DIAG_PREPARE_SCENE_BEGIN;
         status = AgxkmdQueueMemorySceneBegin(
             Dev, QueueMemory, &runtime->SceneSlot[i], &rebind);
         if (!NT_SUCCESS(status))
@@ -427,6 +440,31 @@ AgxkmdSubmissionMemoryPrepare(
             options.init_buffer_mask |= bit;
         }
     }
+#if AGXKMD_DEBUG_SUPPRESS_INIT_BUFFER
+    /* A/B: suppress the InitBuffer so the reservation (also suppressed) and
+     * the emit agree. See AGXKMD_DEBUG_SUPPRESS_INIT_BUFFER. */
+    options.init_buffer_mask = 0;
+#endif
+    /*
+     * Reconcile against the caller's prediction. The reservation was already
+     * sized from it, so a disagreement here means the ring window is the wrong
+     * size and the submission MUST NOT proceed -- materialize would refuse it
+     * with a bare ERR_RESERVATION anyway, and silently overriding the mask
+     * would corrupt end_wptr. Refuse loudly and namefully instead.
+     */
+    if (Options != NULL && Options->init_buffer_prediction_valid != 0 &&
+        firstRender != UINT32_MAX) {
+        uint64_t predictedMask =
+            Options->init_buffer_predicted != 0 ?
+                (UINT64_C(1) << firstRender) : 0;
+
+        if (options.init_buffer_mask != predictedMask) {
+            failureStage = AGXKMD_DIAG_PREPARE_INIT_PREDICTION;
+            status = STATUS_INVALID_DEVICE_STATE;
+            goto fail;
+        }
+    }
+    failureStage = AGXKMD_DIAG_PREPARE_PLAN_FINAL;
     if (ntasi_agx_submission_memory_plan_build(
             SubmitPlan, &options, &runtime->Plan) !=
         NTASI_AGX_SUBMISSION_MEMORY_OK) {
@@ -435,6 +473,7 @@ AgxkmdSubmissionMemoryPrepare(
     }
     hasRender = AgxkmdSubmissionHasRender(&runtime->Plan);
     tpcCount = AgxkmdSubmissionQueueTpcCount(&runtime->Plan);
+    failureStage = AGXKMD_DIAG_PREPARE_TOPOLOGY;
     if (tpcCount > 1 || (!hasRender && tpcCount != 0)) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
@@ -450,10 +489,12 @@ AgxkmdSubmissionMemoryPrepare(
             goto fail;
         }
     }
+    failureStage = AGXKMD_DIAG_PREPARE_GLOBAL_HEAP;
     status = AgxkmdSubmissionGlobalPrepare(
         Dev, &runtime->Plan, &runtime->Global);
     if (!NT_SUCCESS(status))
         goto fail;
+    failureStage = AGXKMD_DIAG_PREPARE_VM_HEAP;
     status = AgxkmdVmHeapTransactionPrepare(
         Dev, VmId, &runtime->Plan,
         NTASI_AGX_MEMORY_LIFETIME_SUBMISSION, &runtime->Vm);
@@ -461,6 +502,7 @@ AgxkmdSubmissionMemoryPrepare(
         goto fail;
     RtlZeroMemory(&tpcAllocation, sizeof(tpcAllocation));
     if (tpcCount == 1) {
+        failureStage = AGXKMD_DIAG_PREPARE_TPC_VM_HEAP;
         status = AgxkmdVmHeapTransactionPrepare(
             Dev, VmId, &runtime->Plan,
             NTASI_AGX_MEMORY_LIFETIME_QUEUE_BUFFER, &runtime->TpcVm);
@@ -476,6 +518,7 @@ AgxkmdSubmissionMemoryPrepare(
         newTpc = &runtime->TpcVm.Transaction.allocations[0];
     }
     if (hasRender) {
+        failureStage = AGXKMD_DIAG_PREPARE_TPC_QUEUE;
         status = AgxkmdQueueMemoryTpcPrepare(
             QueueMemory, SubmissionToken, runtime->Plan.final_tpc_size,
             newTpc, &tpcAllocation);
@@ -484,13 +527,23 @@ AgxkmdSubmissionMemoryPrepare(
         runtime->TpcPrepared = TRUE;
         if (newTpc != NULL) {
             tpcCpuAddress = runtime->TpcVm.CpuAddress[0];
+            /* A FRESH TPC generation. Asahi zero-fills it at allocation
+             * (buffer.rs:593, array_empty_tagged) and only then retains it
+             * across scenes; the KMD's heap recycles blocks, so without this
+             * the first pass reads garbage tail pointers. Retained
+             * generations (newTpc == NULL) keep their contents. */
+            if (tpcCpuAddress != NULL)
+                RtlZeroMemory(tpcCpuAddress,
+                              (SIZE_T)newTpc->allocation.real_size);
         } else {
+            failureStage = AGXKMD_DIAG_PREPARE_TPC_RESOLVE;
             status = AgxkmdVmHeapAllocationResolve(
                 Dev, VmId, &tpcAllocation, &tpcCpuAddress);
             if (!NT_SUCCESS(status))
                 goto fail;
         }
     }
+    failureStage = AGXKMD_DIAG_PREPARE_BINDINGS;
     status = AgxkmdSubmissionBind(
         runtime, hasRender ? &tpcAllocation : NULL, tpcCpuAddress);
     if (!NT_SUCCESS(status))
@@ -499,6 +552,27 @@ AgxkmdSubmissionMemoryPrepare(
     return STATUS_SUCCESS;
 
 fail:
+    /* Publish the record before its cumulative witness.  It is deliberately
+     * sticky: the successful copy command that follows a failed render must
+     * not erase the render failure. */
+    Dev->DiagLastPrepareFailure.Stage = failureStage;
+    Dev->DiagLastPrepareFailure.Status = status;
+    Dev->DiagLastPrepareFailure.HwCommandCount =
+        SubmitPlan->hardware_command_count;
+    Dev->DiagLastPrepareFailure.FirstCmdType =
+        SubmitPlan->hardware_command_count != 0 ?
+            SubmitPlan->commands[0].cmd_type : UINT32_MAX;
+    Dev->DiagLastPrepareFailure.InitialGlobalCount = initialGlobalCount;
+    Dev->DiagLastPrepareFailure.InitialVmCount = initialVmCount;
+    Dev->DiagLastPrepareFailure.FinalGlobalCount = runtime->Plan.global_count;
+    Dev->DiagLastPrepareFailure.FinalVmCount = runtime->Plan.vm_count;
+    Dev->DiagLastPrepareFailure.RequiredTvbBlocks = requiredBlocks;
+    Dev->DiagLastPrepareFailure.TpcCount = tpcCount;
+    Dev->DiagLastPrepareFailure.HasRender = hasRender ? 1u : 0u;
+    Dev->DiagLastPrepareFailure.SceneMask = runtime->SceneMask;
+    Dev->DiagLastPrepareFailure.FinalTpcSize = runtime->Plan.final_tpc_size;
+    KeMemoryBarrier();
+    InterlockedIncrement(&Dev->DiagPrepareFailures);
     {
         NTSTATUS cleanupStatus = AgxkmdSubmissionMemoryAbort(Dev, runtime);
 
@@ -528,6 +602,16 @@ AgxkmdSubmissionMemoryMaterialize(
     uint32_t counterCount = 0;
     NTSTATUS status;
     int rc;
+    /* Set once this submission is known to carry a render command, so the
+     * render's own materialize/ring-compose returns can be recorded. The
+     * compute copy that trails every render overwrites the DiagLastSubmit
+     * equivalents before any probe can read them. */
+    BOOLEAN renderCommandSeen = FALSE;
+
+    /* Counted on entry, before argument validation, so a materialize that is
+     * reached and then rejected is distinguishable from one never reached. */
+    if (Dev != NULL)
+        InterlockedIncrement(&Dev->DiagMaterializeEntries);
 
     if (Dev == NULL || EventMemory == NULL || Runtime == NULL ||
         SubmitPlan == NULL || Reservation == NULL || UserTimestamps == NULL ||
@@ -565,9 +649,308 @@ AgxkmdSubmissionMemoryMaterialize(
     if (!NT_SUCCESS(status))
         goto fail;
     resources.counter_base = counterBase;
-    rc = ntasi_agx_submission_materialize(
-        SubmitPlan, &Runtime->Plan, &Runtime->Bindings, Reservation,
-        &resources, UserTimestamps, Runtime->SceneSlot, materialized);
+
+    /*
+     * Snapshot what is about to be handed to the firmware. This is the exact
+     * `resources` the materializer consumes and the exact plan it consumes
+     * them with, captured at the one point where both are final -- not
+     * reconstructed afterwards from inputs, which is how the submit path came
+     * to be believed correct on the strength of cmdbuf_size alone.
+     *
+     * Read-only bookkeeping: nothing below consults it.
+     */
+    {
+        Dev->DiagLastSubmit.QueueId = resources.queue_id;
+        /* QueueVmId is deliberately NOT captured here. resources.vm_slot is
+         * derived from the same queue-memory runtime, so comparing the two
+         * would be tautological. The reader resolves the queue's VM from the
+         * portable object table instead -- an independent record written at
+         * QUEUE_CREATE from the uapi -- so the comparison can actually fail. */
+        Dev->DiagLastSubmit.VmSlot = resources.vm_slot;
+        Dev->DiagLastSubmit.UscExecBase = resources.usc_exec_base;
+        Dev->DiagLastSubmit.HardwareCommandCount =
+            SubmitPlan->hardware_command_count;
+        for (uint32_t i = 0; i < 3u; i++) {
+            Dev->DiagLastSubmit.CommandCount[i] = SubmitPlan->command_count[i];
+            Dev->DiagLastSubmit.EventCount[i] = SubmitPlan->event_count[i];
+        }
+        Dev->DiagLastSubmit.HasCompute = FALSE;
+        Dev->DiagLastSubmit.ComputeFlags = 0;
+        Dev->DiagLastSubmit.CdmCtrlStreamBase = 0;
+        Dev->DiagLastSubmit.CdmCtrlStreamEnd = 0;
+        Dev->DiagLastSubmit.SamplerHeap = 0;
+        Dev->DiagLastSubmit.HelperData = 0;
+        Dev->DiagLastSubmit.HelperBinary = 0;
+        Dev->DiagLastSubmit.HelperCfg = 0;
+        for (uint32_t i = 0; i < SubmitPlan->hardware_command_count; i++) {
+            const struct ntasi_agx_submit_hw_command *cmd =
+                &SubmitPlan->commands[i];
+            if (cmd->cmd_type != NTASI_KMD_UAPI_CMD_COMPUTE)
+                continue;
+            Dev->DiagLastSubmit.HasCompute = TRUE;
+            Dev->DiagLastSubmit.ComputeFlags = cmd->payload.compute.flags;
+            Dev->DiagLastSubmit.CdmCtrlStreamBase =
+                cmd->payload.compute.cdm_ctrl_stream_base;
+            Dev->DiagLastSubmit.CdmCtrlStreamEnd =
+                cmd->payload.compute.cdm_ctrl_stream_end;
+            Dev->DiagLastSubmit.SamplerHeap = cmd->payload.compute.sampler_heap;
+            Dev->DiagLastSubmit.HelperData = cmd->payload.compute.helper.data;
+            Dev->DiagLastSubmit.HelperBinary =
+                cmd->payload.compute.helper.binary;
+            Dev->DiagLastSubmit.HelperCfg = cmd->payload.compute.helper.cfg;
+            break; /* first compute command is the one under investigation */
+        }
+        /* v5: the reservation facts the post-run pipeline probes read
+         * against. EventSlot is the GLOBAL event slot the armed pipe
+         * signals; NotificationCount is what the publication stage will
+         * add to the notifier threshold for this submission. */
+        Dev->DiagLastSubmit.PipeMask = Reservation->pipe_mask;
+        Dev->DiagLastSubmit.NotificationCount = SubmitPlan->notification_count;
+        for (uint32_t i = 0; i < 3u; i++) {
+            BOOLEAN armed = (Reservation->pipe_mask & (1u << i)) != 0;
+
+            Dev->DiagLastSubmit.EventSlot[i] =
+                armed ? (uint32_t)Reservation->event_slot[i] : UINT32_MAX;
+            Dev->DiagLastSubmit.StartStamp[i] =
+                armed ? Reservation->start_stamp[i] : 0;
+            Dev->DiagLastSubmit.TargetStamp[i] =
+                armed ? Reservation->target_stamp[i] : 0;
+        }
+        /* v7: the validate_topology() operands, captured here because this is
+         * the one point where `resources`, the reservation and the plan are
+         * all final. Recorded BEFORE the call so a refusal is explained even
+         * though the call itself returns only a single collapsed code. */
+        Dev->DiagLastSubmit.MaterializeVmSlot = resources.vm_slot;
+        Dev->DiagLastSubmit.MaterializeTvbBlockCount = resources.tvb_block_count;
+        Dev->DiagLastSubmit.MaterializeNotifierDva = resources.notifier_dva;
+        Dev->DiagLastSubmit.MaterializeUscExecBase = resources.usc_exec_base;
+        Dev->DiagLastSubmit.MaterializeCounterBase = resources.counter_base;
+        Dev->DiagLastSubmit.MaterializePlanPipeMask = 0;
+        for (uint32_t i = 0; i < 3u; i++) {
+            Dev->DiagLastSubmit.MaterializeQueueInfoDva[i] =
+                resources.queue_info_dva[i];
+            Dev->DiagLastSubmit.MaterializeStatsDva[i] = resources.stats_dva[i];
+            Dev->DiagLastSubmit.MaterializePlanCommandCount[i] =
+                SubmitPlan->command_count[i];
+            Dev->DiagLastSubmit.MaterializeResCommandCount[i] =
+                Reservation->command_count[i];
+            Dev->DiagLastSubmit.MaterializePlanEventCount[i] =
+                SubmitPlan->event_count[i];
+            Dev->DiagLastSubmit.MaterializeResEventCount[i] =
+                Reservation->event_count[i];
+            Dev->DiagLastSubmit.MaterializeResEventSlot[i] =
+                (uint32_t)Reservation->event_slot[i];
+            if (SubmitPlan->command_count[i] != 0)
+                Dev->DiagLastSubmit.MaterializePlanPipeMask |= (1u << i);
+        }
+        Dev->DiagLastSubmit.MaterializeResPipeMask = Reservation->pipe_mask;
+        Dev->DiagLastSubmit.MaterializeMemoryCommandCount =
+            Runtime->Plan.command_count;
+        Dev->DiagLastSubmit.MaterializeBindingsCommandCount =
+            Runtime->Bindings.command_count;
+        Dev->DiagLastSubmit.MaterializeHwCommandCount =
+            SubmitPlan->hardware_command_count;
+        /* Published last: a reader that sees a new generation sees a complete
+         * record, never a half-written one. */
+        Dev->DiagLastSubmit.Generation++;
+    }
+
+    /* v13 (0.13.0.15): sticky most-recent RENDER submit. Honeykrisp follows a
+     * render ioctl with a compute-copy ioctl that overwrites DiagLastSubmit,
+     * so capture the render payload + reservation separately. Only the first
+     * RENDER command in the plan is recorded (the one under investigation). */
+    {
+        const struct ntasi_agx_submit_hw_command *renderCmd = NULL;
+        for (uint32_t i = 0; i < SubmitPlan->hardware_command_count; i++) {
+            if (SubmitPlan->commands[i].cmd_type ==
+                NTASI_KMD_UAPI_CMD_RENDER) {
+                renderCmd = &SubmitPlan->commands[i];
+                break;
+            }
+        }
+        if (renderCmd != NULL) {
+            const struct ntasi_kmd_uapi_cmd_render *r =
+                &renderCmd->payload.render;
+
+            renderCommandSeen = TRUE;
+            (VOID)InterlockedIncrement(&Dev->DiagRenderSubmitCount);
+            Dev->DiagLastRender.PipeMask = Reservation->pipe_mask;
+            for (uint32_t i = 0; i < 3u; i++) {
+                BOOLEAN armed = (Reservation->pipe_mask & (1u << i)) != 0;
+                Dev->DiagLastRender.EventSlot[i] =
+                    armed ? (uint32_t)Reservation->event_slot[i] : UINT32_MAX;
+                Dev->DiagLastRender.StartStamp[i] =
+                    armed ? Reservation->start_stamp[i] : 0;
+                Dev->DiagLastRender.TargetStamp[i] =
+                    armed ? Reservation->target_stamp[i] : 0;
+            }
+            Dev->DiagLastRender.VdmCtrlStreamBase = r->vdm_ctrl_stream_base;
+            Dev->DiagLastRender.VertexHelperBinary = r->vertex_helper.binary;
+            Dev->DiagLastRender.VertexHelperCfg = r->vertex_helper.cfg;
+            Dev->DiagLastRender.VertexHelperData = r->vertex_helper.data;
+            Dev->DiagLastRender.FragmentHelperBinary = r->fragment_helper.binary;
+            Dev->DiagLastRender.FragmentHelperCfg = r->fragment_helper.cfg;
+            Dev->DiagLastRender.FragmentHelperData = r->fragment_helper.data;
+            Dev->DiagLastRender.BgUsc = r->bg.usc;
+            Dev->DiagLastRender.BgRsrcSpec = r->bg.rsrc_spec;
+            Dev->DiagLastRender.EotUsc = r->eot.usc;
+            Dev->DiagLastRender.EotRsrcSpec = r->eot.rsrc_spec;
+            Dev->DiagLastRender.PartialBgUsc = r->partial_bg.usc;
+            Dev->DiagLastRender.PartialBgRsrcSpec = r->partial_bg.rsrc_spec;
+            Dev->DiagLastRender.PartialEotUsc = r->partial_eot.usc;
+            Dev->DiagLastRender.PartialEotRsrcSpec = r->partial_eot.rsrc_spec;
+            Dev->DiagLastRender.DepthBase = r->depth.base;
+            Dev->DiagLastRender.DepthStride = r->depth.stride;
+            Dev->DiagLastRender.StencilBase = r->stencil.base;
+            Dev->DiagLastRender.StencilStride = r->stencil.stride;
+            Dev->DiagLastRender.ZlsCtrl = r->zls_ctrl;
+            Dev->DiagLastRender.IspZlsPixels = r->isp_zls_pixels;
+            Dev->DiagLastRender.WidthPx = r->width_px;
+            Dev->DiagLastRender.HeightPx = r->height_px;
+            Dev->DiagLastRender.Layers = r->layers;
+            Dev->DiagLastRender.Samples = r->samples;
+            Dev->DiagLastRender.SampleSizeB = r->sample_size_B;
+            Dev->DiagLastRender.UscExecBase = resources.usc_exec_base;
+            Dev->DiagLastRender.TvbBlockCount = resources.tvb_block_count;
+            /* The RENDER's own queue. DiagLastSubmit.QueueId is clobbered by
+             * the compute copy Honeykrisp issues right after every render, and
+             * that copy runs on a DIFFERENT queue -- so keying the fault-time
+             * queue sample off DiagLastSubmit sampled the compute queue and
+             * reported the render's TA/3D rings as empty while the vertex had
+             * demonstrably executed. Record it here so the fault sample can ask
+             * about the queue that actually faulted. */
+            Dev->DiagLastRender.QueueId = resources.queue_id;
+            Dev->DiagLastRender.Pad = 0;
+            /* v25: the vertex-only buffers the TA writes into. The VDM stream
+             * is proven mapped and well-formed, so the next candidate for a
+             * TA that starts and immediately hangs is one of these resolving
+             * to nothing. Recorded by role from the binding set the submit is
+             * about to materialize from; the query translates them in the
+             * render VM. Zero means the role was not bound at all, which is
+             * itself the answer. */
+            for (uint32_t b = 0; b < 8u; b++)
+                Dev->DiagLastRender.TvbDva[b] = 0;
+            for (uint32_t b = 0; b < Runtime->Bindings.vm_count; b++) {
+                const struct ntasi_agx_submission_binding *bind =
+                    &Runtime->Bindings.vm[b].binding;
+                uint32_t idx;
+
+                switch (bind->role) {
+                case NTASI_AGX_MEMORY_SCENE:          idx = 0; break;
+                case NTASI_AGX_MEMORY_TVB_TILEMAP:    idx = 1; break;
+                case NTASI_AGX_MEMORY_TVB_HEAPMETA:   idx = 2; break;
+                case NTASI_AGX_MEMORY_RENDER_PREEMPT: idx = 3; break;
+                case NTASI_AGX_MEMORY_AUX_FB:         idx = 4; break;
+                /* Live whenever clustering is effective, which on this
+                 * 2-cluster T6020 it is. The TA writes per-cluster tilemaps
+                 * into these; unmapped would hang it exactly as observed. */
+                case NTASI_AGX_MEMORY_CLUSTER_TILEMAPS: idx = 6; break;
+                case NTASI_AGX_MEMORY_CLUSTER_META:     idx = 7; break;
+                default: continue;
+                }
+                if (Dev->DiagLastRender.TvbDva[idx] == 0)
+                    Dev->DiagLastRender.TvbDva[idx] = bind->dva;
+            }
+            if (Runtime->Bindings.has_tpc)
+                Dev->DiagLastRender.TvbDva[5] = Runtime->Bindings.tpc.dva;
+            /* Effective vertex clustering: with a 2-cluster part and
+             * NO_VERTEX_CLUSTERING from Mesa this reads 0 while
+             * live_num_clusters_total reads 2, which is the combination the
+             * TA stall has never been tested against. */
+            Dev->DiagLastRender.Clustering =
+                Runtime->Plan.commands[0].tile_info.clustering ? 1u : 0u;
+            Dev->DiagLastRender.ClusterPad = 0;
+            Dev->DiagLastRender.TileInfo =
+                Runtime->Plan.commands[0].tile_info;
+            Dev->DiagLastRender.UtileW = r->utile_width_px;
+            Dev->DiagLastRender.UtileH = r->utile_height_px;
+            Dev->DiagLastRender.TileInfoValid = 1u;
+#if AGXKMD_DEBUG_NULL_VDM
+            /* Resolve the stream VA to its BO in the queue VM and stamp a
+             * STREAM_TERMINATE over its first word. Same-process context
+             * (this IS the submit ioctl), so the user VA is directly
+             * writable under the BO lock. */
+            if (r->vdm_ctrl_stream_base != 0) {
+                struct agxkmd_binding *nvSnap;
+                uint32_t nvCount = 0;
+
+                nvSnap = (struct agxkmd_binding *)ExAllocatePool2(
+                    POOL_FLAG_PAGED,
+                    (SIZE_T)AGXKMD_MAX_BINDINGS * sizeof(*nvSnap),
+                    AGXKMD_SUBMISSION_MEMORY_POOL_TAG);
+                if (nvSnap != NULL) {
+                    if (AgxkmdObjBindingSnapshotVm(
+                            Dev, Runtime->VmId, nvSnap,
+                            AGXKMD_MAX_BINDINGS, &nvCount) == AGXKMD_OK) {
+                        for (uint32_t b = 0; b < nvCount; b++) {
+                            uint64_t within;
+                            uint32_t terminate = 0xc0000000u;
+
+                            if (r->vdm_ctrl_stream_base < nvSnap[b].addr ||
+                                r->vdm_ctrl_stream_base >=
+                                    nvSnap[b].addr + nvSnap[b].range)
+                                continue;
+                            within = r->vdm_ctrl_stream_base -
+                                     nvSnap[b].addr;
+                            if ((nvSnap[b].flags &
+                                 NTASI_KMD_UAPI_BIND_SINGLE_PAGE) != 0)
+                                within &= NTASI_AGX_UAT_PAGE_SIZE - 1u;
+                            (VOID)AgxkmdDiagWriteBoUserMapping(
+                                Dev, nvSnap[b].bo_handle,
+                                nvSnap[b].offset + within, &terminate,
+                                sizeof(terminate));
+                            break;
+                        }
+                    }
+                    ExFreePool(nvSnap);
+                }
+            }
+#endif
+            /* Published last as a fence. */
+            Dev->DiagLastRender.Generation =
+                (uint32_t)InterlockedCompareExchange(
+                    &Dev->DiagRenderSubmitCount, 0, 0);
+        } else {
+            (VOID)InterlockedIncrement(&Dev->DiagComputeSubmitCount);
+        }
+    }
+
+    {
+        struct ntasi_agx_submission_materialize_diag mdiag;
+
+        RtlZeroMemory(&mdiag, sizeof(mdiag));
+        rc = ntasi_agx_submission_materialize_ex(
+            SubmitPlan, &Runtime->Plan, &Runtime->Bindings, Reservation,
+            &resources, UserTimestamps, Runtime->SceneSlot, materialized,
+            &mdiag);
+        /* ERR_RESERVATION is returned from four different comparisons; only
+         * the site names which one, and only these operands say by how much. */
+        if (renderCommandSeen) {
+            InterlockedExchange(&Dev->DiagRenderMaterializeSite,
+                                 (LONG)mdiag.site);
+            InterlockedExchange(&Dev->DiagRenderMaterializePipe,
+                                 (LONG)mdiag.pipe);
+            InterlockedExchange(&Dev->DiagRenderMaterializeExpected,
+                                 (LONG)mdiag.expected);
+            InterlockedExchange(&Dev->DiagRenderMaterializeActual,
+                                 (LONG)mdiag.actual);
+        }
+    }
+    /* The RENDER's own materialize rc. DiagLastSubmit.MaterializeRc is
+     * overwritten by the compute copy Honeykrisp issues right after every
+     * render, so the render's own return -- the value that names why its
+     * submit dies with STATUS_DEVICE_CONFIGURATION_ERROR before it ever
+     * reaches publication -- is otherwise unreadable. Recorded whenever this
+     * submission carried a render command. */
+    if (renderCommandSeen) {
+        InterlockedExchange(&Dev->DiagRenderMaterializeRc, (LONG)rc);
+        InterlockedExchange(&Dev->DiagRenderMaterializeSampled, 1);
+    }
+    /* The core's own return, before it is collapsed into one NTSTATUS. Sampled
+     * flag is set here so 0 can only mean "materialize returned OK", never
+     * "never called". */
+    Dev->DiagLastSubmit.MaterializeRc = rc;
+    Dev->DiagLastSubmit.MaterializeRcSampled = 1u;
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
@@ -584,6 +967,8 @@ AgxkmdSubmissionMemoryMaterialize(
     rc = ntasi_agx_submission_shadow_ring_compose(
         Reservation, materialized, NTASI_AGX_G14X_WQ_ENTRY_COUNT,
         shadowRing);
+    if (renderCommandSeen)
+        InterlockedExchange(&Dev->DiagRenderRingComposeRc, (LONG)rc);
     if (rc != NTASI_AGX_SUBMISSION_RING_OK) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto fail;
@@ -611,6 +996,44 @@ AgxkmdSubmissionMemoryPublishBacking(
 {
     NTSTATUS status;
 
+    /*
+     * This guard is a twelve-term conjunction that collapses to one
+     * STATUS_INVALID_PARAMETER, and renders only began reaching it once the
+     * reservation stopped miscounting the InitBuffer entry -- so none of these
+     * terms had ever been exercised by a render. Record which ones are unhappy
+     * before returning, or the refusal is unnameable. One bit per term, in
+     * source order; a render records it even on success (mask 0) so "guard
+     * passed" is distinguishable from "never evaluated".
+     */
+    if (Dev != NULL && Runtime != NULL) {
+        uint32_t guard = 0;
+
+        if (Runtime->Materialized == NULL)          guard |= 1u << 0;
+        if (Runtime->ShadowRing == NULL)            guard |= 1u << 1;
+        if (Runtime->BackingPublished)              guard |= 1u << 2;
+        if (Runtime->TpcPublished)                  guard |= 1u << 3;
+        if (Runtime->DetachedTpcValid)              guard |= 1u << 4;
+        if (!Runtime->Global.Valid)                 guard |= 1u << 5;
+        if (!Runtime->Vm.Valid)                     guard |= 1u << 6;
+        if (Runtime->Global.Valid &&
+            Runtime->Global.Transaction.state != NTASI_AGX_HEAP_TX_OPEN)
+                                                    guard |= 1u << 7;
+        if (Runtime->Vm.Valid &&
+            Runtime->Vm.Transaction.state != NTASI_AGX_VM_HEAP_TX_OPEN)
+                                                    guard |= 1u << 8;
+        if (AgxkmdSubmissionHasRender(&Runtime->Plan) ?
+                !Runtime->TpcPrepared : Runtime->TpcPrepared)
+                                                    guard |= 1u << 9;
+        if (Runtime->TpcVm.Valid &&
+            Runtime->TpcVm.Transaction.state != NTASI_AGX_VM_HEAP_TX_OPEN)
+                                                    guard |= 1u << 10;
+        if (Runtime->TpcVm.Valid && !Runtime->TpcPrepared)
+                                                    guard |= 1u << 11;
+        if (AgxkmdSubmissionHasRender(&Runtime->Plan)) {
+            InterlockedExchange(&Dev->DiagRenderPublishGuard, (LONG)guard);
+            InterlockedExchange(&Dev->DiagRenderPublishGuardSampled, 1);
+        }
+    }
     if (Dev == NULL || Runtime == NULL || Runtime->Materialized == NULL ||
         Runtime->ShadowRing == NULL ||
         Runtime->BackingPublished || Runtime->TpcPublished ||
@@ -625,23 +1048,37 @@ AgxkmdSubmissionMemoryPublishBacking(
         (Runtime->TpcVm.Valid && !Runtime->TpcPrepared))
         return STATUS_INVALID_PARAMETER;
 
+    if (AgxkmdSubmissionHasRender(&Runtime->Plan))
+        InterlockedExchange(&Dev->DiagRenderPublishStep, 1);
     status = AgxkmdVmHeapTransactionPublish(Dev, &Runtime->Vm);
     if (!NT_SUCCESS(status))
         goto fail;
+    if (AgxkmdSubmissionHasRender(&Runtime->Plan))
+        InterlockedExchange(&Dev->DiagRenderPublishStep, 2);
     if (Runtime->TpcVm.Valid) {
         status = AgxkmdVmHeapTransactionPublish(Dev, &Runtime->TpcVm);
         if (!NT_SUCCESS(status))
             goto fail;
+        if (AgxkmdSubmissionHasRender(&Runtime->Plan))
+        InterlockedExchange(&Dev->DiagRenderPublishStep, 3);
+        /* The TPC transaction is plan-prepared, so it carries the CORE
+         * lifetime domain (QUEUE_BUFFER), not the driver-local one. */
         status = AgxkmdVmHeapTransactionDetachSingle(
-            &Runtime->TpcVm, &Runtime->DetachedTpc);
+            &Runtime->TpcVm,
+            (uint8_t)NTASI_AGX_MEMORY_LIFETIME_QUEUE_BUFFER,
+            &Runtime->DetachedTpc);
         if (!NT_SUCCESS(status))
             goto fail;
         Runtime->DetachedTpcValid = TRUE;
     }
+    if (AgxkmdSubmissionHasRender(&Runtime->Plan))
+        InterlockedExchange(&Dev->DiagRenderPublishStep, 4);
     status = AgxkmdHeapTransactionPublish(Dev, &Runtime->Global);
     if (!NT_SUCCESS(status))
         goto fail;
     if (Runtime->TpcPrepared) {
+        if (AgxkmdSubmissionHasRender(&Runtime->Plan))
+        InterlockedExchange(&Dev->DiagRenderPublishStep, 5);
         status = AgxkmdQueueMemoryTpcPublish(
             Runtime->QueueMemory, Runtime->SubmissionToken);
         if (!NT_SUCCESS(status))
@@ -654,6 +1091,8 @@ AgxkmdSubmissionMemoryPublishBacking(
             Runtime->DetachedTpcValid = FALSE;
         }
     }
+    if (AgxkmdSubmissionHasRender(&Runtime->Plan))
+        InterlockedExchange(&Dev->DiagRenderPublishStep, 99);
     Runtime->BackingPublished = TRUE;
     return STATUS_SUCCESS;
 

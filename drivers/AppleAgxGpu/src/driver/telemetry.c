@@ -17,6 +17,12 @@ AgxkmdTelemetryInit(PAGXKMD_DEVICE_CONTEXT Dev)
     if (Dev == NULL)
         return;
     RtlZeroMemory(&Dev->StartTelemetry, sizeof(Dev->StartTelemetry));
+    RtlZeroMemory(&Dev->CompletionFailureTelemetry,
+                  sizeof(Dev->CompletionFailureTelemetry));
+    RtlZeroMemory(&Dev->CompletionApplyFailureTelemetry,
+                  sizeof(Dev->CompletionApplyFailureTelemetry));
+    (VOID)InterlockedExchange(&Dev->CompletionFailureClaimed, 0);
+    (VOID)InterlockedExchange(&Dev->CompletionApplyFailureClaimed, 0);
     Dev->StartTelemetry.signature = APPLE_AGX_GPU_TELEMETRY_SIGNATURE;
     Dev->StartTelemetry.version = APPLE_AGX_GPU_TELEMETRY_VERSION;
     Dev->StartTelemetry.size = (uint32_t)sizeof(Dev->StartTelemetry);
@@ -125,6 +131,114 @@ AgxkmdTelemetrySum(const VOID *Base, SIZE_T Length)
 }
 
 /*
+ * The HwDataB layout probe (AXGT v7). READ-ONLY: measures the preboot
+ * hw_data_b source blob at the DERIVED io_mappings/sgx_sram_ptr offsets so
+ * the derivation becomes a measurement BEFORE any code writes 25 mapping
+ * slots into a copy of this blob. See AppleAgxGpuTelemetry.h "READING THE
+ * HWDATA-B LAYOUT PROBE BY HAND (v7)" for the predicted value of every
+ * field, and cores/agx-hwdata-iomap-core/agx_hwdata_iomap.h for how the
+ * offsets were derived from the m1n1 Rust builder's #[repr(C)] structs.
+ *
+ * Runs at PASSIVE_LEVEL over the driver's own read-only mapping. Every
+ * field is gated by PROBE_SAMPLED so an unsampled zero can never be read
+ * as a measured zero.
+ */
+_Static_assert(NTASI_AGX_HWDATA_B_G14X_V13_5_SIZE ==
+                   NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
+               "iomap core and initdata core disagree on the HwDataB size");
+static VOID
+AgxkmdTelemetryProbeHwDataB(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    struct apple_agx_gpu_start_telemetry_v1 *t = &Dev->StartTelemetry;
+    const UCHAR *bytes = (const UCHAR *)Dev->HwDataBBase;
+    uint32_t flags = APPLE_AGX_GPU_HWDATA_B_PROBE_SAMPLED;
+
+    if (bytes == NULL)
+        return;
+    t->hwdata_b_probe_flags = flags;
+    if (Dev->HwDataBLength < NTASI_AGX_HWDATA_B_G14X_V13_5_SIZE)
+        return;
+    flags |= APPLE_AGX_GPU_HWDATA_B_PROBE_LENGTH_OK;
+
+    /* Anchors, unaligned-safe. */
+    RtlCopyMemory(&t->hwdata_b_probe_qw0,
+                  bytes + NTASI_AGX_HWDATA_B_G14X_V13_5_QW0_OFF,
+                  sizeof(t->hwdata_b_probe_qw0));
+    RtlCopyMemory(&t->hwdata_b_probe_qw8,
+                  bytes + NTASI_AGX_HWDATA_B_G14X_V13_5_QW8_OFF,
+                  sizeof(t->hwdata_b_probe_qw8));
+    RtlCopyMemory(&t->hwdata_b_probe_ts_base,
+                  bytes + NTASI_AGX_HWDATA_B_G14X_V13_5_TS_BASE_OFF,
+                  sizeof(t->hwdata_b_probe_ts_base));
+    RtlCopyMemory(&t->hwdata_b_probe_sgx_sram_ptr,
+                  bytes + NTASI_AGX_HWDATA_B_G14X_V13_5_SGX_SRAM_PTR_OFF,
+                  sizeof(t->hwdata_b_probe_sgx_sram_ptr));
+    RtlCopyMemory(&t->hwdata_b_probe_chip_id,
+                  bytes + NTASI_AGX_HWDATA_B_G14X_V13_5_CHIP_ID_OFF,
+                  sizeof(t->hwdata_b_probe_chip_id));
+    RtlCopyMemory(&t->hwdata_b_probe_base_clock_khz,
+                  bytes + NTASI_AGX_HWDATA_B_G14X_V13_5_BASE_CLOCK_KHZ_OFF,
+                  sizeof(t->hwdata_b_probe_base_clock_khz));
+    RtlCopyMemory(&t->hwdata_b_probe_power_sample_period,
+                  bytes + NTASI_AGX_HWDATA_B_G14X_V13_5_POWER_PERIOD_OFF,
+                  sizeof(t->hwdata_b_probe_power_sample_period));
+
+    /* Scans. */
+    t->hwdata_b_probe_prefix_nonzero = 0;
+    for (uint32_t off = NTASI_AGX_HWDATA_B_G14X_V13_5_ZERO_PREFIX_OFF;
+         off < NTASI_AGX_HWDATA_B_G14X_V13_5_IO_MAPPINGS_OFF; off++) {
+        if (bytes[off] != 0)
+            t->hwdata_b_probe_prefix_nonzero++;
+    }
+    t->hwdata_b_probe_iomap_nonzero = 0;
+    for (uint32_t off = NTASI_AGX_HWDATA_B_G14X_V13_5_IO_MAPPINGS_OFF;
+         off < NTASI_AGX_HWDATA_B_G14X_V13_5_CHIP_ID_OFF; off++) {
+        if (bytes[off] != 0)
+            t->hwdata_b_probe_iomap_nonzero++;
+    }
+    t->hwdata_b_probe_slot_bitmap = 0;
+    for (uint32_t slot = 0; slot < NTASI_AGX_IOMAP_MAX_ENTRIES; slot++) {
+        const UCHAR *base = bytes +
+                            NTASI_AGX_HWDATA_B_G14X_V13_5_IO_MAPPINGS_OFF +
+                            slot * NTASI_AGX_IOMAP_WIRE_SIZE;
+        for (uint32_t i = 0; i < NTASI_AGX_IOMAP_WIRE_SIZE; i++) {
+            if (base[i] != 0) {
+                t->hwdata_b_probe_slot_bitmap |= 1u << slot;
+                break;
+            }
+        }
+    }
+    t->hwdata_b_probe_first_nonzero = APPLE_AGX_GPU_HWDATA_B_PROBE_NO_NONZERO;
+    for (uint32_t off = NTASI_AGX_HWDATA_B_G14X_V13_5_ZERO_PREFIX_OFF;
+         off < NTASI_AGX_HWDATA_B_G14X_V13_5_SIZE; off++) {
+        if (bytes[off] != 0) {
+            t->hwdata_b_probe_first_nonzero = off;
+            break;
+        }
+    }
+
+    /* Raw windows, so every verdict above can be re-derived by hand. */
+    RtlCopyMemory(t->hwdata_b_probe_window_640,
+                  bytes + NTASI_AGX_HWDATA_B_G14X_V13_5_IO_MAPPINGS_OFF,
+                  sizeof(t->hwdata_b_probe_window_640));
+    RtlCopyMemory(t->hwdata_b_probe_window_958, bytes + 0x958u,
+                  sizeof(t->hwdata_b_probe_window_958));
+
+    if (t->hwdata_b_probe_chip_id == AGXKMD_CHIP_ID_T6020)
+        flags |= APPLE_AGX_GPU_HWDATA_B_PROBE_CHIP_ANCHOR_OK;
+    if (t->hwdata_b_probe_iomap_nonzero == 0)
+        flags |= APPLE_AGX_GPU_HWDATA_B_PROBE_WINDOW_ZERO;
+    t->hwdata_b_probe_flags = flags;
+
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+               "AppleAgxGpu: HwDataB probe flags=0x%x chip@0x968=0x%x "
+               "iomap_nonzero=%u first_nonzero=0x%x\n",
+               t->hwdata_b_probe_flags, t->hwdata_b_probe_chip_id,
+               t->hwdata_b_probe_iomap_nonzero,
+               t->hwdata_b_probe_first_nonzero);
+}
+
+/*
  * Measure the three published calibration apertures, and separately record
  * firmware's own claim about them.
  *
@@ -185,6 +299,7 @@ AgxkmdTelemetryRecordHandoff(PAGXKMD_DEVICE_CONTEXT Dev, WDFDEVICE Device)
         if (Dev->StartTelemetry.hwdata_b_checksum != 0)
             Dev->StartTelemetry.handoff_flags |=
                 APPLE_AGX_GPU_HANDOFF_HWDATA_B_NONZERO;
+        AgxkmdTelemetryProbeHwDataB(Dev);
     }
     if (Dev->HwGlobalsBase != NULL) {
         Dev->StartTelemetry.handoff_flags |=
@@ -352,20 +467,119 @@ AgxkmdPublishFirstFailureTelemetry(PAGXKMD_DEVICE_CONTEXT Dev)
 }
 
 VOID
-AgxkmdClearFirstFailureTelemetry(PAGXKMD_DEVICE_CONTEXT Dev)
+AgxkmdPublishCompletionFailureTelemetry(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    const struct apple_agx_gpu_completion_failure_v1 *Failure)
 {
     DECLARE_CONST_UNICODE_STRING(
-        valueName, APPLE_AGX_GPU_FIRST_FAILURE_TELEMETRY_VALUE);
+        valueName, APPLE_AGX_GPU_COMPLETION_FAILURE_TELEMETRY_VALUE);
+    struct apple_agx_gpu_completion_failure_v1 *record;
     WDFKEY key;
+    NTSTATUS status;
 
-    if (Dev == NULL || Dev->WdfDevice == NULL ||
-        KeGetCurrentIrql() > PASSIVE_LEVEL)
+    /* The completion work item is PASSIVE_LEVEL. Refuse any future caller
+     * that weakens that contract: registry operations can block. */
+    if (Dev == NULL || Failure == NULL || Dev->WdfDevice == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
         return;
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
-            Dev->WdfDevice, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE,
-            WDF_NO_OBJECT_ATTRIBUTES, &key)))
+    if (InterlockedCompareExchange(
+            &Dev->CompletionFailureClaimed, 1, 0) != 0)
         return;
-    (VOID)WdfRegistryRemoveValue(key, &valueName);
+
+    record = &Dev->CompletionFailureTelemetry;
+    RtlCopyMemory(record, Failure, sizeof(*record));
+    record->signature = APPLE_AGX_GPU_COMPLETION_FAILURE_SIGNATURE;
+    record->version = APPLE_AGX_GPU_COMPLETION_FAILURE_VERSION;
+    record->size = (uint32_t)sizeof(*record);
+    record->generation = 0;
+    record->valid = 0;
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange((volatile LONG *)&record->generation, 1);
+    KeMemoryBarrier();
+    /* Valid is the reader's licence and is therefore always published last. */
+    (VOID)InterlockedExchange((volatile LONG *)&record->valid, 1);
+
+    status = WdfDeviceOpenRegistryKey(Dev->WdfDevice,
+                                      PLUGPLAY_REGKEY_DRIVER,
+                                      KEY_SET_VALUE,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: completion-failure telemetry NOT published: "
+                   "cannot open driver key (0x%08lx)\n", (ULONG)status);
+        return;
+    }
+    status = WdfRegistryAssignValue(key, &valueName, REG_BINARY,
+                                    (ULONG)sizeof(*record), record);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: completion-failure telemetry write failed "
+                   "(0x%08lx)\n", (ULONG)status);
+    } else {
+        HANDLE rawHandle = WdfRegistryWdmGetHandle(key);
+
+        if (rawHandle != NULL)
+            (VOID)ZwFlushKey(rawHandle);
+    }
+    WdfRegistryClose(key);
+}
+
+VOID
+AgxkmdPublishCompletionApplyFailureTelemetry(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    const struct apple_agx_gpu_completion_apply_failure_v1 *Failure)
+{
+    DECLARE_CONST_UNICODE_STRING(
+        valueName, APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_TELEMETRY_VALUE);
+    struct apple_agx_gpu_completion_apply_failure_v1 *record;
+    WDFKEY key;
+    NTSTATUS status;
+
+    /* Captured under SubmissionLock, published only after returning to the
+     * PASSIVE completion work item. Registry I/O never occurs under a spinlock. */
+    if (Dev == NULL || Failure == NULL || Dev->WdfDevice == NULL ||
+        Failure->failure_stage ==
+            APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_NONE ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (InterlockedCompareExchange(
+            &Dev->CompletionApplyFailureClaimed, 1, 0) != 0)
+        return;
+
+    record = &Dev->CompletionApplyFailureTelemetry;
+    RtlCopyMemory(record, Failure, sizeof(*record));
+    record->signature = APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_SIGNATURE;
+    record->version = APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_VERSION;
+    record->size = (uint32_t)sizeof(*record);
+    record->generation = 0;
+    record->valid = 0;
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange((volatile LONG *)&record->generation, 1);
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange((volatile LONG *)&record->valid, 1);
+
+    status = WdfDeviceOpenRegistryKey(Dev->WdfDevice,
+                                      PLUGPLAY_REGKEY_DRIVER,
+                                      KEY_SET_VALUE,
+                                      WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: completion-apply detail NOT published: "
+                   "cannot open driver key (0x%08lx)\n", (ULONG)status);
+        return;
+    }
+    status = WdfRegistryAssignValue(key, &valueName, REG_BINARY,
+                                    (ULONG)sizeof(*record), record);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxGpu: completion-apply detail write failed "
+                   "(0x%08lx)\n", (ULONG)status);
+    } else {
+        HANDLE rawHandle = WdfRegistryWdmGetHandle(key);
+
+        if (rawHandle != NULL)
+            (VOID)ZwFlushKey(rawHandle);
+    }
     WdfRegistryClose(key);
 }
 
@@ -380,8 +594,7 @@ AgxkmdPublishStartTelemetry(PAGXKMD_DEVICE_CONTEXT Dev)
         return;
 
     /*
-     * Same fail-closed IRQL rule as AgxkmdStartGuardPersist (startguard.c):
-     * this function opens and writes the driver software key, which is
+     * This function opens and writes the driver software key, which is
      * PASSIVE_LEVEL-only and reaches PAGED pool. Declining is a lost record;
      * proceeding at DISPATCH_LEVEL is a bugcheck that destroys the record AND
      * the machine. Note the counter is NOT advanced on this path, so a
@@ -423,17 +636,14 @@ AgxkmdPublishStartTelemetry(PAGXKMD_DEVICE_CONTEXT Dev)
     Dev->StartTelemetry.pmgr_offset = (uint32_t)NTASI_AGX_T6020_PMGR_OFFSET;
     Dev->StartTelemetry.pmgr_length = (uint32_t)Dev->PmgrLength;
 
-    /*
-     * The v3 bring-up-safety block, also refreshed on every publish so the
-     * record never mixes two attempts. start_guard_status is NOT refreshed
-     * here: it is written by startguard.c at the moment of the persist it
-     * describes, and overwriting it would erase the one fact that says
-     * whether crash-once protection is actually in force.
-     */
-    Dev->StartTelemetry.start_guard_flags = Dev->StartGuard.flags;
-    Dev->StartTelemetry.start_guard_attempts = Dev->StartGuard.attempt_count;
-    Dev->StartTelemetry.start_guard_unclean = Dev->StartGuard.unclean_count;
-    Dev->StartTelemetry.start_guard_refusals = Dev->StartGuard.refuse_count;
+    /* Bytes 224..239 are frozen legacy ABI from the retired persistent start
+     * refusal mechanism. Keep them zero so a new record can never look armed
+     * or refused to an older decoder. */
+    Dev->StartTelemetry.start_guard_flags = 0u;
+    Dev->StartTelemetry.start_guard_attempts = 0u;
+    Dev->StartTelemetry.start_guard_unclean = 0u;
+    Dev->StartTelemetry.start_guard_refusals = 0u;
+    Dev->StartTelemetry.start_guard_status = 0;
     Dev->StartTelemetry.stage_gate_present = Dev->StageGate.present ? 1u : 0u;
     Dev->StartTelemetry.stage_gate_max_stage = Dev->StageGate.max_stage;
     Dev->StartTelemetry.mailbox_interrupt_created =

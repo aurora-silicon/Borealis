@@ -348,3 +348,56 @@ int ntasi_agx_heap_allocation_retire(
         return NTASI_AGX_HEAP_SET_ERR_HEAP;
     return NTASI_AGX_HEAP_SET_OK;
 }
+
+int ntasi_agx_heap_garbage_snapshot(
+    const struct ntasi_agx_heap_set *set,
+    struct ntasi_agx_heap_garbage_snapshot *out)
+{
+    const struct ntasi_agx_heap *private_heap;
+    const struct ntasi_agx_heap *gpu_ro_heap;
+
+    if (set == NULL || out == NULL)
+        return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
+    private_heap = &set->heaps[NTASI_AGX_HEAP_PRIVATE];
+    gpu_ro_heap = &set->heaps[NTASI_AGX_HEAP_GPU_RO];
+    if (!private_heap->config.keep_garbage ||
+        !gpu_ro_heap->config.keep_garbage)
+        return NTASI_AGX_HEAP_SET_ERR_STATE;
+
+    out->private_count = private_heap->quarantine_count;
+    out->gpu_ro_count = gpu_ro_heap->quarantine_count;
+    out->private_bytes = private_heap->quarantined_bytes;
+    out->gpu_ro_bytes = gpu_ro_heap->quarantined_bytes;
+    return NTASI_AGX_HEAP_SET_OK;
+}
+
+int ntasi_agx_heap_garbage_collect(
+    struct ntasi_agx_heap_set *set,
+    const struct ntasi_agx_heap_garbage_snapshot *snapshot)
+{
+    struct ntasi_agx_heap *private_heap;
+    struct ntasi_agx_heap *gpu_ro_heap;
+    uint32_t private_collected;
+    uint32_t gpu_ro_collected;
+
+    if (set == NULL || snapshot == NULL)
+        return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
+    private_heap = &set->heaps[NTASI_AGX_HEAP_PRIVATE];
+    gpu_ro_heap = &set->heaps[NTASI_AGX_HEAP_GPU_RO];
+    if (!private_heap->config.keep_garbage ||
+        !gpu_ro_heap->config.keep_garbage ||
+        snapshot->private_count > private_heap->quarantine_count ||
+        snapshot->gpu_ro_count > gpu_ro_heap->quarantine_count ||
+        snapshot->private_bytes > private_heap->quarantined_bytes ||
+        snapshot->gpu_ro_bytes > gpu_ro_heap->quarantined_bytes)
+        return NTASI_AGX_HEAP_SET_ERR_STATE;
+
+    private_collected = ntasi_agx_heap_collect_garbage(
+        private_heap, snapshot->private_count);
+    gpu_ro_collected = ntasi_agx_heap_collect_garbage(
+        gpu_ro_heap, snapshot->gpu_ro_count);
+    if (private_collected != snapshot->private_count ||
+        gpu_ro_collected != snapshot->gpu_ro_count)
+        return NTASI_AGX_HEAP_SET_ERR_HEAP;
+    return NTASI_AGX_HEAP_SET_OK;
+}

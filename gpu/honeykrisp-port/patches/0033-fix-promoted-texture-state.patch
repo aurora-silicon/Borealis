@@ -1,0 +1,62 @@
+From 6e7c7f03cc5f5d4ace08fd7fb02f87bb1b2df2c1 Mon Sep 17 00:00:00 2001
+From: NTASI GPU <gpu@ntasi.local>
+Date: Sat, 8 Aug 2026 03:30:00 -0400
+Subject: [PATCH] asahi/compiler: fix promoted bindless texture state
+
+Texture promotion moves a bindless descriptor fetch into the preamble as a
+TEX_STATE_STORE.  Two compiler assumptions made the resulting program read a
+null texture state:
+
+* forward immediate propagation converted the byte offset into an immediate,
+  although bindless state-store packing requires a GPR offset;
+* the wait pass skipped outstanding async messages at every exit block, even
+  though a preamble's architectural texture/sampler state is consumed by the
+  main shader after the preamble stops.
+
+Keep state-store offsets in registers and drain preamble state stores before
+the preamble-to-main boundary.  This changes the broken sequence
+
+    load ts0, du2, r32, a   # r32 undefined
+    stop
+
+into
+
+    ldimm r0, 64
+    load ts0, du2, r0, a
+    wait a
+    stop
+
+and fixes image sampling through Honeykrisp's internal IMG2BUF meta shader.
+---
+ src/asahi/compiler/agx_insert_waits.c | 9 +++++----
+ src/asahi/compiler/agx_optimizer.c    |  2 ++
+ 2 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/src/asahi/compiler/agx_insert_waits.c b/src/asahi/compiler/agx_insert_waits.c
+index 8d2bbf3e7fd..b73cbf252cf 100644
+--- a/src/asahi/compiler/agx_insert_waits.c
++++ b/src/asahi/compiler/agx_insert_waits.c
+@@ -135,6 +135,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
+-   /* If there are outstanding messages, wait for them. We don't do this for the
+-    * exit block, though, since nothing else will execute in the shader so
+-    * waiting is pointless.
++   /* If there are outstanding messages, wait for them. An ordinary shader's
++    * exit block does not need a wait because nothing executes afterward.
++    * Preamble state stores are different: the main shader consumes their
++    * architectural texture/sampler state after the preamble stops.
+     */
+-   if (block != agx_exit_block(ctx)) {
++   if (block != agx_exit_block(ctx) || ctx->is_preamble) {
+       agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
+diff --git a/src/asahi/compiler/agx_optimizer.c b/src/asahi/compiler/agx_optimizer.c
+index 4a31ec0f5a9..3df21cbd53a 100644
+--- a/src/asahi/compiler/agx_optimizer.c
++++ b/src/asahi/compiler/agx_optimizer.c
+@@ -563,5 +563,7 @@ agx_optimizer_forward(agx_context *ctx)
+       /* Inline immediates if we can. TODO: systematic */
+       if (I->op != AGX_OPCODE_COLLECT && I->op != AGX_OPCODE_IMAGE_LOAD &&
+           I->op != AGX_OPCODE_TEXTURE_LOAD &&
++          I->op != AGX_OPCODE_TEX_STATE_STORE &&
++          I->op != AGX_OPCODE_SAMPLER_STATE_STORE &&
+           I->op != AGX_OPCODE_UNIFORM_STORE && I->op != AGX_OPCODE_EXPORT)
+          agx_optimizer_inline_imm(defs, I);

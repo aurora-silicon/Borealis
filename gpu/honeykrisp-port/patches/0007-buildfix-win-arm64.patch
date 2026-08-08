@@ -19,7 +19,7 @@ index ec201a6..b7aa484 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -983,7 +983,10 @@ with_poly = [
- 
+
  dep_clc = null_dep
  if with_clc
 -  dep_clc = dependency('libclc')
@@ -28,12 +28,12 @@ index ec201a6..b7aa484 100644
 +  # to Windows.
 +  dep_clc = dependency('libclc', native : host_machine.system() == 'windows' and meson.is_cross_build())
  endif
- 
+
  with_gfx_compute = [
 @@ -1995,9 +1998,31 @@ _shared_llvm = get_option('shared-llvm') \
    .disable_auto_if(host_machine.system() == 'windows') \
    .allowed()
- 
+
 +#
 +# honeykrisp-h1-execution.md SS5.2: cross-compiling to Windows (this port),
 +# LLVM/libclc are consumed ONLY by the native precompiler tools
@@ -65,7 +65,7 @@ index ec201a6..b7aa484 100644
    optional_modules : llvm_optional_modules,
 @@ -2069,7 +2094,12 @@ if with_clc
      '< @0@.@1@'.format(chosen_llvm_version_major, chosen_llvm_version_minor + 1) ]
- 
+
    # LLVMSPIRVLib is available at https://github.com/KhronosGroup/SPIRV-LLVM-Translator
 -  dep_llvmspirvlib = dependency('LLVMSPIRVLib', required : true, version : _llvmspirvlib_version)
 +  # honeykrisp-h1-execution.md SS5.2: same native-machine rationale as
@@ -80,7 +80,7 @@ index ec201a6..b7aa484 100644
 @@ -2077,6 +2107,17 @@ endif
  with_spirv_tools = get_option('spirv-tools') \
      .enable_if(with_clc, error_message : 'CLC requires SPIRV-Tools')
- 
+
 +# honeykrisp-h1-execution.md SS5.2: unlike dep_llvm/dep_clc/dep_llvmspirvlib
 +# above (native-only precompiler-tool deps), dep_spirv_tools is ALSO a real
 +# HOST-machine (cross Windows target) dependency -- src/compiler/spirv's
@@ -102,20 +102,20 @@ index e28bcc4..2bd1653 100644
 @@ -331,7 +331,7 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
     if (refcnt)
        return;
- 
+
 -   pthread_mutex_lock(&dev->bo_map_lock);
 +   simple_mtx_lock(&dev->bo_map_lock);
- 
+
     /* Someone might have imported this BO while we were waiting for the
      * lock, let's make sure it's still not referenced before freeing it.
 @@ -348,7 +348,7 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
- 
+
     agx_bo_dump_all_periodic(dev);
- 
+
 -   pthread_mutex_unlock(&dev->bo_map_lock);
 +   simple_mtx_unlock(&dev->bo_map_lock);
  }
- 
+
  struct agx_bo *
 diff --git a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
 index 63912da..7eb7889 100644
@@ -123,7 +123,7 @@ index 63912da..7eb7889 100644
 +++ b/src/asahi/lib/agx_device.c
 @@ -25,20 +25,27 @@
  #include "libagx_shaders.h"
- 
+
  #include <fcntl.h>
 +#ifdef HAVE_LIBDRM
  #include <xf86drm.h>
@@ -147,7 +147,7 @@ index 63912da..7eb7889 100644
  #include "git_sha1.h"
  #include "nir_serialize.h"
 -#include "vdrm.h"
- 
+
  /*
   * honeykrisp-h1-execution.md SS1/SS2.1: promoted from `static inline` to a
 @@ -46,7 +53,10 @@
@@ -166,41 +166,41 @@ index 63912da..7eb7889 100644
     drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &args);
  }
 +#endif /* HAVE_LIBDRM */
- 
+
  /* clang-format off */
  static const struct debug_named_value agx_debug_options[] = {
 @@ -125,8 +136,11 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
      */
     agx_va_free(dev, bo->va, false);
- 
+
 +#ifdef HAVE_LIBDRM
 +   /* prime_fd is always -1 on Windows (no dma-buf import path, SS2.1). */
     if (bo->prime_fd != -1)
        close(bo->prime_fd);
 +#endif
- 
+
     /* Reset the handle. This has to happen before the GEM close to avoid a race.
      */
 @@ -136,6 +150,7 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
     dev->ops.bo_free(dev, handle);
  }
- 
+
 +#ifdef HAVE_LIBDRM
  static int
  agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                  uint32_t count)
 @@ -154,6 +169,7 @@ agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
- 
+
     return ret;
  }
 +#endif /* HAVE_LIBDRM */
- 
+
  /*
   * Convenience helper to bind a single BO regardless of kernel module.
 @@ -192,6 +208,17 @@ agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo, uint32_t *handle)
     return ret;
  }
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS2.1: everything from here through
 + * `agx_device_drm_ops` below is the Linux/libdrm backend body -- the
@@ -216,25 +216,25 @@ index 63912da..7eb7889 100644
  agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
               enum agx_bo_flags flags)
 @@ -220,10 +247,10 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
- 
+
     handle = gem_create.handle;
- 
+
 -   pthread_mutex_lock(&dev->bo_map_lock);
 +   simple_mtx_lock(&dev->bo_map_lock);
     bo = agx_lookup_bo(dev, handle);
     dev->max_handle = MAX2(dev->max_handle, handle);
 -   pthread_mutex_unlock(&dev->bo_map_lock);
 +   simple_mtx_unlock(&dev->bo_map_lock);
- 
+
     /* Fresh handle */
     assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
 @@ -291,12 +318,12 @@ agx_bo_import(struct agx_device *dev, int fd)
     ASSERTED int ret;
     unsigned gem_handle;
- 
+
 -   pthread_mutex_lock(&dev->bo_map_lock);
 +   simple_mtx_lock(&dev->bo_map_lock);
- 
+
     ret = drmPrimeFDToHandle(dev->fd, fd, &gem_handle);
     if (ret) {
        fprintf(stderr, "import failed: Could not map fd %d to handle\n", fd);
@@ -242,25 +242,25 @@ index 63912da..7eb7889 100644
 +      simple_mtx_unlock(&dev->bo_map_lock);
        return NULL;
     }
- 
+
 @@ -376,7 +403,7 @@ agx_bo_import(struct agx_device *dev, int fd)
        assert(bo->flags & AGX_BO_SHARED);
        assert(bo->prime_fd != -1);
     }
 -   pthread_mutex_unlock(&dev->bo_map_lock);
 +   simple_mtx_unlock(&dev->bo_map_lock);
- 
+
     assert(bo->dev != NULL && "post-condition");
- 
+
 @@ -389,7 +416,7 @@ agx_bo_import(struct agx_device *dev, int fd)
- 
+
  error:
     memset(bo, 0, sizeof(*bo));
 -   pthread_mutex_unlock(&dev->bo_map_lock);
 +   simple_mtx_unlock(&dev->bo_map_lock);
     return NULL;
  }
- 
+
 @@ -507,6 +534,28 @@ const agx_device_ops_t agx_device_drm_ops = {
     .bo_munmap = agx_drm_bo_munmap,
     .bo_free = agx_drm_bo_close,
@@ -287,17 +287,17 @@ index 63912da..7eb7889 100644
 +   return -1;
 +}
 +#endif /* HAVE_LIBDRM */
- 
+
  static uint64_t
  gcd(uint64_t n, uint64_t m)
 @@ -537,16 +586,27 @@ agx_open_device(void *memctx, struct agx_device *dev)
     dev->debug =
        debug_get_flags_option("ASAHI_MESA_DEBUG", agx_debug_options, 0);
- 
+
 -   dev->ops = agx_device_drm_ops;
 -
     ssize_t params_size = -1;
- 
+
 -   /* DRM version check */
 -   {
 +   /*
@@ -321,11 +321,11 @@ index 63912da..7eb7889 100644
 -         return NULL;
 +         return false;
        }
- 
+
        if (!strcmp(version->name, "asahi")) {
 @@ -565,6 +625,12 @@ agx_open_device(void *memctx, struct agx_device *dev)
        }
- 
+
        drmFreeVersion(version);
 +#else
 +      /* No backend preset and no libdrm to probe one with -- shouldn't
@@ -334,12 +334,12 @@ index 63912da..7eb7889 100644
 +      return false;
 +#endif
     }
- 
+
     params_size = dev->ops.get_params(dev, &dev->params, sizeof(dev->params));
 @@ -582,10 +648,20 @@ agx_open_device(void *memctx, struct agx_device *dev)
                dev->params.gpu_generation, dev->params.gpu_variant,
                dev->params.num_clusters_total);
- 
+
 +      /* BUILD-STATUS.md stage-2: vdrm_device_close is a real libvdrm
 +       * function, only declared/linked when HAVE_LIBDRM (virtio is a
 +       * Linux-only backend -- Windows has no libdrm/libvdrm at all,
@@ -354,22 +354,22 @@ index 63912da..7eb7889 100644
           dev->vdrm = NULL;
        }
 +#endif
- 
+
        return false;
     }
 @@ -650,7 +726,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
     agx_init_timestamps(dev);
- 
+
     util_sparse_array_init(&dev->bo_map, sizeof(struct agx_bo), 512);
 -   pthread_mutex_init(&dev->bo_map_lock, NULL);
 +   simple_mtx_init(&dev->bo_map_lock, mtx_plain);
- 
+
     simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
     list_inithead(&dev->bo_cache.lru);
 @@ -770,7 +846,14 @@ agx_close_device(struct agx_device *dev)
     util_vma_heap_finish(&dev->usc_heap);
     glsl_type_singleton_decref();
- 
+
 +   /* honeykrisp-h1-execution.md SS2.1 row ":740": dev->fd is a posix fd
 +    * (always -1 on Windows); dev->hdev is the NT HANDLE (agx_device_win.c,
 +    * SS1). */
@@ -379,12 +379,12 @@ index 63912da..7eb7889 100644
     close(dev->fd);
 +#endif
  }
- 
+
  uint32_t
 @@ -822,6 +905,12 @@ agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id)
                                  &queue_destroy);
  }
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS2.1 row ":803, :820": dma-buf ioctls, only
 + * reachable from agx_bo_make_shared (itself HAVE_LIBDRM-only above) and
@@ -395,27 +395,27 @@ index 63912da..7eb7889 100644
  agx_import_sync_file(struct agx_device *dev, struct agx_bo *bo, int fd)
  {
 @@ -857,11 +946,12 @@ agx_export_sync_file(struct agx_device *dev, struct agx_bo *bo)
- 
+
     return ret >= 0 ? export_sync_file_ioctl.fd : ret;
  }
 +#endif /* HAVE_LIBDRM */
- 
+
  void
  agx_debug_fault(struct agx_device *dev, uint64_t addr)
  {
 -   pthread_mutex_lock(&dev->bo_map_lock);
 +   simple_mtx_lock(&dev->bo_map_lock);
- 
+
     struct agx_bo *best = NULL;
- 
+
 @@ -902,7 +992,7 @@ agx_debug_fault(struct agx_device *dev, uint64_t addr)
        }
     }
- 
+
 -   pthread_mutex_unlock(&dev->bo_map_lock);
 +   simple_mtx_unlock(&dev->bo_map_lock);
  }
- 
+
  uint64_t
 diff --git a/src/asahi/lib/agx_device.h b/src/asahi/lib/agx_device.h
 index b056e49..6e03b03 100644
@@ -423,7 +423,7 @@ index b056e49..6e03b03 100644
 +++ b/src/asahi/lib/agx_device.h
 @@ -6,7 +6,9 @@
  #pragma once
- 
+
  #include <stdint.h>
 +#ifdef HAVE_LIBDRM
  #include <xf86drm.h>
@@ -434,7 +434,7 @@ index b056e49..6e03b03 100644
 @@ -21,9 +23,23 @@
  #include "layout.h"
  #include "libagx_dgc.h"
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS2.1 row D2: vdrm.h and asahi_proto.h are not
 + * self-contained without libdrm (asahi_proto.h embeds struct vdrm_shmem,
@@ -453,13 +453,13 @@ index b056e49..6e03b03 100644
 +struct vdrm_device;
 +struct asahi_ccmd_submit_res;
 +#endif
- 
+
  enum agx_dbg {
     AGX_DBG_TRACE = BITFIELD_BIT(0),
 @@ -197,7 +213,14 @@ struct agx_device {
- 
+
     struct renderonly *ro;
- 
+
 -   pthread_mutex_t bo_map_lock;
 +   /*
 +    * honeykrisp-h1-execution.md SS2.1 "pthread inventory": simple_mtx_t
@@ -471,22 +471,22 @@ index b056e49..6e03b03 100644
 +   simple_mtx_t bo_map_lock;
     struct util_sparse_array bo_map;
     uint32_t max_handle;
- 
+
 diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
 index 63fee1b..13c9775 100644
 --- a/src/asahi/lib/agx_device_win.c
 +++ b/src/asahi/lib/agx_device_win.c
 @@ -152,10 +152,10 @@ win_bo_alloc(struct agx_device *dev, size_t size, size_t align,
- 
+
     handle = gem_create.handle;
- 
+
 -   pthread_mutex_lock(&dev->bo_map_lock);
 +   simple_mtx_lock(&dev->bo_map_lock);
     bo = agx_lookup_bo(dev, handle);
     dev->max_handle = MAX2(dev->max_handle, handle);
 -   pthread_mutex_unlock(&dev->bo_map_lock);
 +   simple_mtx_unlock(&dev->bo_map_lock);
- 
+
     /* Fresh handle */
     assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
 diff --git a/src/asahi/lib/meson.build b/src/asahi/lib/meson.build
@@ -504,7 +504,7 @@ index b1e5c38..00cd118 100644
 @@ -24,6 +23,56 @@ libasahi_lib_files = files(
    'pool.c',
  )
- 
+
 +# honeykrisp-h1-execution.md SS5.2 item 1: the winsys backend is
 +# OS-specific -- agx_device_virtio.c is Linux/virtio-gpu-only (needs
 +# libdrm's vdrm.h, HAVE_LIBDRM always set when it's reachable, see root
@@ -561,7 +561,7 @@ index b1e5c38..00cd118 100644
 @@ -58,14 +107,47 @@ idep_libagx_shaders_h = declare_dependency(
    include_directories : include_directories('.'),
  )
- 
+
 +# honeykrisp-h1-execution.md SS5.2 item 1: on Windows this target has no
 +# virtio-gpu (inc_virtio_gpu/inc_virtio_vdrm), no libvdrm to link (its
 +# sources are libdrm-only and never even attempted -- see the top of this
@@ -608,7 +608,7 @@ index b1e5c38..00cd118 100644
 +    : [dep_libdrm, dep_valgrind, idep_nir, idep_mesautil, idep_libagx, idep_libpoly],
    build_by_default : false,
  )
- 
+
 diff --git a/src/asahi/libagx/meson.build b/src/asahi/libagx/meson.build
 index 70d249d..79dd575 100644
 --- a/src/asahi/libagx/meson.build
@@ -638,9 +638,9 @@ index 9956819..1191648 100644
 --- a/src/asahi/meson.build
 +++ b/src/asahi/meson.build
 @@ -11,7 +11,8 @@ inc_asahi = include_directories([
- 
+
  subdir('isa')
- 
+
 -if with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi')
 +_asahi_genxml_entered = with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi')
 +if _asahi_genxml_entered
@@ -670,14 +670,14 @@ index 9956819..1191648 100644
 +   endif
     subdir('lib')
  endif
- 
+
 diff --git a/src/asahi/vulkan/hk_descriptor_table.c b/src/asahi/vulkan/hk_descriptor_table.c
 index 8b2ed29..e139d3d 100644
 --- a/src/asahi/vulkan/hk_descriptor_table.c
 +++ b/src/asahi/vulkan/hk_descriptor_table.c
 @@ -10,7 +10,15 @@
  #include "hk_physical_device.h"
- 
+
  #include "asahi/lib/agx_bo.h"
 +/* BUILD-STATUS.md stage-2: this include is unused in this file (no
 + * mmap / munmap / PROT_ / MAP_ constant reference anywhere below,
@@ -688,7 +688,7 @@ index 8b2ed29..e139d3d 100644
 +#ifndef _WIN32
  #include <sys/mman.h>
 +#endif
- 
+
  static VkResult
  hk_descriptor_table_grow_locked(struct hk_device *dev,
 diff --git a/src/asahi/vulkan/hk_device.c b/src/asahi/vulkan/hk_device.c
@@ -697,7 +697,7 @@ index b3263bf..9b6e0fb 100644
 +++ b/src/asahi/vulkan/hk_device.c
 @@ -35,7 +35,13 @@
  #include "vk_shader.h"
- 
+
  #include <fcntl.h>
 +#ifdef HAVE_LIBDRM
  #include <xf86drm.h>
@@ -706,13 +706,13 @@ index b3263bf..9b6e0fb 100644
 +#include <windows.h>
 +#include "asahi/lib/agx_device_win.h"
 +#endif
- 
+
  /* clang-format off */
  static const struct debug_named_value hk_perf_options[] = {
 @@ -307,6 +313,26 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     dev->vk.shader_ops = &hk_device_shader_ops;
     dev->vk.command_dispatch_table = &dev->cmd_dispatch;
- 
+
 +   /*
 +    * honeykrisp-h1-execution.md SS2.2 row P4: per-logical-device re-open.
 +    * The physical device already opened the KMD device once (for
@@ -741,13 +741,13 @@ index b3263bf..9b6e0fb 100644
        goto fail_init;
     }
 +#endif
- 
+
     dev->perftest = debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
- 
+
 @@ -338,6 +365,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
        dev->vk.enabled_features.pipelineRobustness = false;
     }
- 
+
 +#ifdef _WIN32
 +   agx_win_open_device(&dev->dev, dev->dev.hdev);
 +   bool succ = agx_open_device(NULL, &dev->dev);
@@ -806,18 +806,18 @@ index dde1437..33f1351 100644
 +++ b/src/asahi/vulkan/hk_device_memory.c
 @@ -15,7 +15,9 @@
  #include "util/u_atomic.h"
- 
+
  #include <inttypes.h>
 +#ifndef _WIN32
  #include <sys/mman.h>
 +#endif
- 
+
  /* Supports opaque fd only */
  const VkExternalMemoryProperties hk_opaque_fd_mem_props = {
 @@ -49,6 +51,18 @@ hk_memory_type_flags(const VkMemoryType *type,
     return flags;
  }
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS2.2 row P9 (same rationale, this file's
 + * analogue): this bookkeeping is virtio-gpu-only (guarded at every call
@@ -850,13 +850,13 @@ index dde1437..33f1351 100644
 +{
 +}
 +#endif /* HAVE_VDRM */
- 
+
  VKAPI_ATTR VkResult VKAPI_CALL
  hk_GetMemoryFdPropertiesKHR(VkDevice device,
 @@ -349,6 +376,16 @@ hk_UnmapMemory2KHR(VkDevice device,
     if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
        VK_FROM_HANDLE(hk_device, dev, device);
- 
+
 +      /*
 +       * honeykrisp-h1-execution.md SS2.2 row P7: the PROT_NONE over-map
 +       * path backs EXT_map_memory_placed's "unmap but reserve the VA"
@@ -898,7 +898,7 @@ index 3136557..f3da58a 100644
 @@ -833,6 +833,19 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
     const struct VkImageDrmFormatModifierExplicitCreateInfoEXT
        *mod_explicit_info = NULL;
- 
+
 +   /* BUILD-STATUS.md stage-2: struct vk_image's `drm_format_mod` field
 +    * (src/vulkan/runtime/vk_image.h) only exists under
 +    * `#if DETECT_OS_LINUX || DETECT_OS_BSD` -- VK_EXT_drm_format_modifier
@@ -917,7 +917,7 @@ index 3136557..f3da58a 100644
        mod_explicit_info = vk_find_struct_const(
 @@ -855,8 +868,11 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
        }
- 
+
        assert(modifier != DRM_FORMAT_MOD_INVALID);
 -      assert(image->vk.drm_format_mod == DRM_FORMAT_MOD_INVALID);
 +      assert(drm_format_mod == DRM_FORMAT_MOD_INVALID);
@@ -926,21 +926,21 @@ index 3136557..f3da58a 100644
        image->vk.drm_format_mod = modifier;
 +#endif
     }
- 
+
     const struct vk_format_ycbcr_info *ycbcr_info =
 @@ -875,15 +891,14 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
           ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[1] : 1;
- 
+
        uint32_t linear_stride_B = 0;
 -      if (mod_explicit_info &&
 -          image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR)
 +      if (mod_explicit_info && drm_format_mod == DRM_FORMAT_MOD_LINEAR)
           linear_stride_B = mod_explicit_info->pPlaneLayouts[plane].rowPitch;
- 
+
        bool compressed =
 -         hk_map_compression(dev, pCreateInfo, plane, image->vk.drm_format_mod);
 +         hk_map_compression(dev, pCreateInfo, plane, drm_format_mod);
- 
+
        image->planes[plane].layout = (struct ail_layout){
 -         .tiling = hk_map_tiling(dev, pCreateInfo, image->vk.drm_format_mod),
 +         .tiling = hk_map_tiling(dev, pCreateInfo, drm_format_mod),
@@ -959,7 +959,7 @@ index 79c65a9..948573f 100644
 +#include <string.h>
 +#include "git_sha1.h" /* SS2.2 row P8: PACKAGE_VERSION / MESA_GIT_SHA1 */
 +#endif
- 
+
  VKAPI_ATTR VkResult VKAPI_CALL
  hk_EnumerateInstanceVersion(uint32_t *pApiVersion)
 @@ -54,6 +58,11 @@ static const struct vk_instance_extension_table instance_extensions = {
@@ -975,9 +975,9 @@ index 79c65a9..948573f 100644
     .EXT_headless_surface = true,
  #endif
 @@ -120,10 +129,44 @@ hk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
- 
+
     hk_init_dri_options(instance);
- 
+
 +   /*
 +    * honeykrisp-h1-execution.md SS4 item 4: `enumerate` is consulted
 +    * before the drm-node walk (VERIFIED vk_instance.c:445-457) -- Windows
@@ -995,7 +995,7 @@ index 79c65a9..948573f 100644
        hk_create_drm_physical_device;
 +#endif
     instance->vk.physical_devices.destroy = hk_physical_device_destroy;
- 
+
 +#ifdef _WIN32
 +   /*
 +    * honeykrisp-h1-execution.md SS2.2 row P8: build_id_find_nhdr_for_addr
@@ -1020,11 +1020,11 @@ index 79c65a9..948573f 100644
        build_id_find_nhdr_for_addr(hk_CreateInstance);
     if (!note) {
 @@ -141,6 +184,7 @@ hk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
- 
+
     static_assert(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
     copy_build_id_to_sha1(instance->driver_build_sha, note);
 +#endif
- 
+
     *pInstance = hk_instance_to_handle(instance);
     return VK_SUCCESS;
 diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
@@ -1033,14 +1033,14 @@ index cc5fd0f..c2b94a3 100644
 +++ b/src/asahi/vulkan/hk_physical_device.c
 @@ -22,6 +22,7 @@
  #include "hk_wsi.h"
- 
+
  #include "util/simple_mtx.h"
 +#include "util/u_sync_provider.h"
  #include "vulkan/vulkan_core.h"
  #include "vulkan/wsi/wsi_common.h"
  #include "vk_drm_syncobj.h"
 @@ -30,9 +31,15 @@
- 
+
  #include <fcntl.h>
  #include <string.h>
 +#ifdef HAVE_LIBDRM
@@ -1052,7 +1052,7 @@ index cc5fd0f..c2b94a3 100644
 +#include <windows.h>
 +#include "asahi/lib/agx_device_win.h"
 +#endif
- 
+
  static uint32_t
  hk_get_vk_version()
 @@ -66,11 +73,19 @@ hk_get_device_extensions(const struct hk_instance *instance,
@@ -1128,7 +1128,7 @@ index cc5fd0f..c2b94a3 100644
 @@ -1192,6 +1217,17 @@ hk_get_sysmem_heap_available(struct hk_physical_device *pdev)
     return pdev->sysmem - total_used;
  }
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS2.2 row P1: the drm-node walk entry point
 + * (registered as vk.physical_devices.try_create_for_drm, hk_instance.c),
@@ -1317,7 +1317,7 @@ index cc5fd0f..c2b94a3 100644
 + * hk_create_win_physical_device (declared in hk_physical_device.h) above,
 + * not this file's static helpers, so it doesn't need to share a TU.
 + */
- 
+
  void
  hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
 diff --git a/src/asahi/vulkan/hk_physical_device.h b/src/asahi/vulkan/hk_physical_device.h
@@ -1325,13 +1325,13 @@ index 6446672..5ecfdc7 100644
 --- a/src/asahi/vulkan/hk_physical_device.h
 +++ b/src/asahi/vulkan/hk_physical_device.h
 @@ -30,9 +30,18 @@ struct hk_memory_heap {
- 
+
  struct hk_physical_device {
     struct vk_physical_device vk;
 -   dev_t render_dev;
 +   dev_t render_dev; /* unused on Windows -- see device_path below */
     int master_fd;
- 
+
 +   /*
 +    * honeykrisp-h1-execution.md SS2.2 row P1: the KMD device-interface
 +    * path this physical device was opened from (CreateFileA target),
@@ -1343,11 +1343,11 @@ index 6446672..5ecfdc7 100644
 +
     /* Only used for VK_EXT_memory_budget */
     struct agx_device dev;
- 
+
 @@ -69,10 +78,26 @@ VkResult hk_create_drm_physical_device(struct vk_instance *vk_instance,
                                         struct _drmDevice *drm_device,
                                         struct vk_physical_device **pdev_out);
- 
+
 +#ifdef _WIN32
 +/* honeykrisp-h1-execution.md SS2.2 row P1 (hk_physical_device.c) / SS4 item
 + * 4 (hk_physical_device_win.c). */
@@ -1358,7 +1358,7 @@ index 6446672..5ecfdc7 100644
 +#endif
 +
  void hk_physical_device_destroy(struct vk_physical_device *vk_device);
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS4 item 1: extend the WSI-platform guard with
 + * VK_USE_PLATFORM_WIN32_KHR -- turns on KHR_swapchain/present extensions
@@ -1379,7 +1379,7 @@ index 1ef7df2..44b35b4 100644
 @@ -262,17 +262,30 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
  {
     struct agx_submit_virt virt = {.ring_idx = ring_idx};
- 
+
 +   /*
 +    * honeykrisp-h1-execution.md SS2.2 row P9: both blocks are unreachable
 +    * on Windows already (dev->dev.is_virtio is unconditionally false,
@@ -1397,14 +1397,14 @@ index 1ef7df2..44b35b4 100644
        virt.extres = util_dynarray_begin(&dev->external_bos.list);
     }
 +#endif
- 
+
     int ret = dev->dev.ops.submit(&dev->dev, submit, &virt);
- 
+
 +#ifdef HAVE_VDRM
     if (dev->dev.is_virtio)
        u_rwlock_rdunlock(&dev->external_bos.lock);
 +#endif
- 
+
     /* XXX: don't trap */
     if (ret) {
 diff --git a/src/asahi/vulkan/hk_wsi.c b/src/asahi/vulkan/hk_wsi.c
@@ -1414,17 +1414,17 @@ index 5913661..517fb77 100644
 @@ -8,7 +8,9 @@
  #include "hk_instance.h"
  #include "wsi_common.h"
- 
+
 +#ifndef _WIN32
  #include <xf86drm.h>
 +#endif
- 
+
  static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
  hk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
 @@ -17,6 +19,14 @@ hk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
     return vk_instance_get_proc_addr_unchecked(pdev->vk.instance, pName);
  }
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS4 item 3 / SS2.2 row P6: drmGetDevice2-based
 + * on-device presentation probe, Linux-only. Not compiled on Windows --
@@ -1437,16 +1437,16 @@ index 5913661..517fb77 100644
  hk_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
  {
 @@ -38,6 +48,7 @@ hk_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
- 
+
     return match;
  }
 +#endif
- 
+
  VkResult
  hk_init_wsi(struct hk_physical_device *pdev)
 @@ -53,8 +64,15 @@ hk_init_wsi(struct hk_physical_device *pdev)
        return result;
- 
+
     pdev->wsi_device.supports_scanout = false;
 +#ifdef _WIN32
 +   /* honeykrisp-h1-execution.md SS4 item 3: the GDI/CPU present path
@@ -1457,9 +1457,9 @@ index 5913661..517fb77 100644
     pdev->wsi_device.supports_modifiers = true;
     pdev->wsi_device.can_present_on_device = hk_wsi_can_present_on_device;
 +#endif
- 
+
     pdev->vk.wsi_device = &pdev->wsi_device;
- 
+
 diff --git a/src/asahi/vulkan/meson.build b/src/asahi/vulkan/meson.build
 index dbe175d..0113571 100644
 --- a/src/asahi/vulkan/meson.build
@@ -1467,7 +1467,7 @@ index dbe175d..0113571 100644
 @@ -48,6 +48,14 @@ hk_files = files(
    'hk_wsi.h'
  )
- 
+
 +# honeykrisp-h1-execution.md SS5.2 item 2: hk_physical_device_win.c
 +# (SS4 item 4) is the Windows `enumerate` callback -- only reachable/needed
 +# there, the Linux drm-node walk (hk_create_drm_physical_device,
@@ -1482,7 +1482,7 @@ index dbe175d..0113571 100644
 @@ -72,8 +80,12 @@ hk_entrypoints = custom_target(
    depend_files : vk_entrypoints_gen_depend_files,
  )
- 
+
 +# honeykrisp-h1-execution.md SS5.2 item 2: dep_libdrm is null_dep on
 +# Windows anyway (root meson.build: system_has_kms_drm is false there, so
 +# dep_libdrm is never even a real dependency() call) -- only add it when
@@ -1500,7 +1500,7 @@ index dbe175d..0113571 100644
 +if dep_libdrm.found()
 +  hk_deps += dep_libdrm
 +endif
- 
+
 +# honeykrisp-h1-execution.md SS5.2 item 2: no virtio-gpu include dirs on
 +# Windows (same rationale as libasahi_lib, src/asahi/lib/meson.build); the
 +# overlay drm-uapi shim + kmd-uapi-core/kmd-syncobj-core headers hk_queue.c
@@ -1560,15 +1560,15 @@ index dbe175d..0113571 100644
 +  name_prefix : '',
    install : true,
  )
- 
+
 diff --git a/src/compiler/libcl/libcl.h b/src/compiler/libcl/libcl.h
 index 2c697b1..c0ebdac 100644
 --- a/src/compiler/libcl/libcl.h
 +++ b/src/compiler/libcl/libcl.h
 @@ -17,6 +17,24 @@
- 
+
  #ifndef __OPENCL_VERSION__
- 
+
 +/* BUILD-STATUS.md stage-2 cross build: on the host side (this #ifndef
 + * branch), common host/device headers such as
 + * src/asahi/libagx/libagx_dgc.h use OpenCL C's builtin `uint` scalar type
@@ -1597,7 +1597,7 @@ index 7da99c8..a42c168 100644
 @@ -54,9 +54,19 @@ vulkan_lite_runtime_deps = [
    idep_vulkan_util,
  ]
- 
+
 -if dep_libdrm.found()
 +# honeykrisp-h1-execution.md SS3.3: vk_drm_syncobj.c is provider-based
 +# already (vk_drm_syncobj_get_type_from_provider, used by hk on both OSes,
@@ -1614,7 +1614,7 @@ index 7da99c8..a42c168 100644
 +    vulkan_lite_runtime_deps += dep_libdrm
 +  endif
  endif
- 
+
  if with_platform_android
 diff --git a/src/vulkan/runtime/vk_drm_syncobj.c b/src/vulkan/runtime/vk_drm_syncobj.c
 index 57de98e..21acc07 100644
@@ -1622,14 +1622,14 @@ index 57de98e..21acc07 100644
 +++ b/src/vulkan/runtime/vk_drm_syncobj.c
 @@ -24,11 +24,24 @@
  #include "vk_drm_syncobj.h"
- 
+
  #include <sched.h>
 +#ifdef HAVE_LIBDRM
  #include <xf86drm.h>
 +#endif
- 
+
  #include "drm-uapi/drm.h"
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS3.3: libsync.h needs <poll.h>/<sys/ioctl.h>/
 + * <unistd.h> (util/libsync.h:33-40), none of which exist on Windows. Only
@@ -1644,11 +1644,11 @@ index 57de98e..21acc07 100644
 +#endif
  #include "util/os_time.h"
  #include "util/u_sync_provider.h"
- 
+
 @@ -208,6 +221,18 @@ vk_drm_syncobj_reset_many(struct vk_device *device,
     return VK_SUCCESS;
  }
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS3.3: sync_has_sync_file/spin_wait_for_sync_file
 + * are the "no timeline support" fd-spin fallback (only caller,
@@ -1665,7 +1665,7 @@ index 57de98e..21acc07 100644
  sync_has_sync_file(struct vk_device *device, struct vk_sync *sync)
  {
 @@ -277,6 +302,19 @@ spin_wait_for_sync_file(struct vk_device *device,
- 
+
     return VK_SUCCESS;
  }
 +#else /* !HAVE_LIBDRM */
@@ -1681,13 +1681,13 @@ index 57de98e..21acc07 100644
 +                    "unsupported (no libdrm)");
 +}
 +#endif /* HAVE_LIBDRM */
- 
+
  static VkResult
  vk_drm_syncobj_wait_many(struct vk_device *device,
 @@ -467,6 +505,14 @@ vk_drm_syncobj_move(struct vk_device *device,
     }
  }
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS3.3: the sync-file merge path (sync_merge(),
 + * util/libsync.h-only). Only caller, vk_drm_syncobj_copy_payloads below,
@@ -1700,7 +1700,7 @@ index 57de98e..21acc07 100644
  vk_drm_copy_sync_file_payloads(struct vk_device *device,
                                 uint32_t wait_count,
 @@ -527,6 +573,19 @@ fail:
- 
+
     return result;
  }
 +#else /* !HAVE_LIBDRM */
@@ -1716,6 +1716,6 @@ index 57de98e..21acc07 100644
 +                    "(no libdrm)");
 +}
 +#endif /* HAVE_LIBDRM */
- 
+
  static VkResult
  vk_drm_syncobj_transfer_payloads(struct vk_device *device,

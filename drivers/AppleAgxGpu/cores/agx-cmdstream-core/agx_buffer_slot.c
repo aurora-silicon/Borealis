@@ -29,6 +29,44 @@ void ntasi_agx_buffer_slot_queue_init(
     queue->active_token.slot = NTASI_AGX_BUFFER_SLOT_NONE;
 }
 
+/*
+ * Would the NEXT scene_begin on this queue rebind (i.e. take a fresh slot)?
+ *
+ * WHY A PREDICTOR EXISTS. The submission reservation must know, BEFORE it is
+ * taken, whether this submission will emit an InitBuffer command -- because
+ * that command occupies a vertex-pipe ring entry and the reservation's
+ * command_count is what sizes the ring window and end_wptr. The actual
+ * decision is made later, inside the memory prepare, which cannot run until it
+ * has the reservation's token. Reserving the wrong count is not a soft error:
+ * validate_topology recomputes the count WITH the InitBuffer and refuses the
+ * whole submission with ERR_RESERVATION, which is why no render ever reached
+ * the firmware.
+ *
+ * This is a pure read-only mirror of scene_begin's slot decision and must stay
+ * exactly in step with it; the prepare path verifies the prediction and fails
+ * loudly rather than silently disagreeing.
+ */
+bool ntasi_agx_buffer_slot_scene_would_rebind(
+    const struct ntasi_agx_buffer_slot_allocator *allocator,
+    const struct ntasi_agx_buffer_slot_queue *queue)
+{
+    if (allocator == NULL || queue == NULL)
+        return false;
+    /* An already-active scene keeps its slot. */
+    if (queue->active_scene_count != 0)
+        return false;
+    /* The queue's previous slot is reusable only if nobody else took it. */
+    if (token_valid(&queue->last_token)) {
+        const struct ntasi_agx_buffer_slot_entry *entry =
+            &allocator->entries[queue->last_token.slot];
+
+        if (entry->available && entry->get_time == queue->last_token.time)
+            return false;
+    }
+    /* Anything else allocates a fresh slot, which is a rebind. */
+    return true;
+}
+
 int ntasi_agx_buffer_slot_scene_begin(
     struct ntasi_agx_buffer_slot_allocator *allocator,
     struct ntasi_agx_buffer_slot_queue *queue,

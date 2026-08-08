@@ -143,6 +143,17 @@ struct ntasi_agx_queue_slot_state {
     uint32_t queue_generation;
     uint8_t pipe;
     uint32_t last_stamp;
+    /* Aging for Asahi-shaped allocation: freed_seq is the release counter
+     * value at the moment the slot was last freed (0 = never freed). The
+     * allocator prefers the COLDEST free slot -- the firmware may still be
+     * retiring a just-freed slot's event state, and immediately re-arming it
+     * for a different pipe flips the slot->workqueue binding mid-retirement
+     * (measured: the present copy reusing the vertex's warm slot 0 times out
+     * inside a second). Asahi's slotalloc gives the same owner its old slot
+     * back (token) and hands new owners an aged one. */
+    uint64_t freed_seq;
+    uint32_t owner_queue_id; /* identity retained across release for token reuse */
+    uint8_t owner_pipe;
 };
 
 struct ntasi_agx_queue_record {
@@ -167,6 +178,7 @@ struct ntasi_agx_queue_record {
 struct ntasi_agx_queue_store {
     struct ntasi_agx_queue_state queues[NTASI_AGX_QUEUE_MAX_LOGICAL];
     struct ntasi_agx_queue_slot_state slots[NTASI_AGX_QUEUE_EVENT_SLOTS];
+    uint64_t release_counter;
     struct ntasi_agx_queue_record records[NTASI_AGX_QUEUE_MAX_SUBMISSIONS];
     uint64_t next_token;
 };

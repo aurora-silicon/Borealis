@@ -25,6 +25,7 @@
  * result.
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "../../cores/kmd-uapi-core/kmd_uapi.h"
@@ -48,5 +49,15 @@
  * STATUS_INVALID_DEVICE_REQUEST (see ../driver/ioctl.c).
  */
 int agxkmd_ioctl_id_from_ctl(uint32_t ctl, uint32_t *out_id);
+
+/*
+ * Once firmware recovery has failed, existing BOs and object records remain
+ * ordinary driver-owned host objects: clients must still be able to read
+ * back/map them and tear them down after device loss.  New work, allocation,
+ * synchronization and mutation remain refused.  Keeping this classification
+ * in the portable seam makes the fail-closed boundary exhaustive and
+ * host-testable instead of duplicating an ad-hoc allowlist in WDF dispatch.
+ */
+bool agxkmd_ioctl_allowed_after_device_loss(uint32_t id);
 
 #endif /* AGXKMD_DISPATCH_H */

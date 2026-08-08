@@ -118,7 +118,7 @@ index 13c9775..dd91175 100644
 + * `ntagx_shim_close()`, called from `agx_win_open_device()` below and an
 + * `atexit()` hook, respectively), never DeviceIoControl.
   */
- 
+
  #include "agx_device_win.h"
 @@ -55,11 +102,16 @@
  #include <assert.h>
@@ -126,10 +126,10 @@ index 13c9775..dd91175 100644
  #include <stdio.h>
 +#include <stdlib.h> /* atexit(), NTAGX_SHIM_BACKEND close hook only */
  #include <string.h>
- 
+
  #include "kmd_uapi.h"
  #include "util/macros.h"
- 
+
 +#ifdef NTAGX_SHIM_BACKEND
 +#include "ntagx_shim.h" /* src/ntagx-shim -- TEST BACKEND ONLY, see file header */
 +#endif
@@ -140,7 +140,7 @@ index 13c9775..dd91175 100644
 @@ -98,6 +150,40 @@ _Static_assert(sizeof(struct drm_asahi_get_time) ==
                    sizeof(struct ntasi_kmd_uapi_get_time),
                 "drm_asahi_get_time / ntasi_kmd_uapi_get_time");
- 
+
 +#ifdef NTAGX_SHIM_BACKEND
 +/*
 + * TEST BACKEND ONLY (see file header). A single, process-wide fake KMD
@@ -208,15 +208,15 @@ index 13c9775..dd91175 100644
 +   return 0;
 +#else
     uint32_t ctl, in_size, out_size;
- 
+
     if (ntasi_kmd_uapi_cmd_to_ctl(drm_cmd, &ctl, &in_size, &out_size)) {
 @@ -122,6 +233,7 @@ ntagx_ioctl(void *hdev, uint32_t drm_cmd, void *req)
        return -1;
- 
+
     return 0;
 +#endif
  }
- 
+
  static struct agx_bo *
 @@ -352,5 +464,27 @@ agx_win_open_device(struct agx_device *dev, void *hdev)
     dev->hdev = hdev;
@@ -289,7 +289,7 @@ index 0113571..777e4ad 100644
 @@ -130,8 +130,17 @@ libhk = static_library(
    gnu_symbol_visibility : 'hidden',
  )
- 
+
 +# gpu/honeykrisp-port/patches/0009-shim-backend.patch: give the
 +# shim-backend test build a DISTINCT artifact name (task requirement --
 +# "so it can never be confused with the real driver"), derived from the
@@ -308,12 +308,11 @@ index 0113571..777e4ad 100644
 @@ -152,7 +161,7 @@ libvulkan_asahi = shared_library(
    install : true,
  )
- 
+
 -icd_file_name = libname_prefix + 'vulkan_asahi.' + libname_suffix
 +icd_file_name = libname_prefix + vulkan_asahi_name + '.' + libname_suffix
- 
+
  asahi_icd = custom_target(
    input : [vk_icd_gen, vk_api_xml],
--- 
+--
 2.50.1 (Apple Git-155)
-

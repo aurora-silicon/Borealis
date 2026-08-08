@@ -143,6 +143,23 @@ int agxkmd_async_binary_mutation_preflight(
     return AGXKMD_ASYNC_OK;
 }
 
+int agxkmd_async_binary_reset_preflight(
+    const struct ntasi_kmd_syncobj_store *syncobjs, uint32_t handle)
+{
+    const struct ntasi_kmd_syncobj_object_state *object;
+
+    if (syncobjs == NULL || handle == 0 ||
+        handle > NTASI_KMD_SYNCOBJ_MAX_OBJECTS)
+        return AGXKMD_ASYNC_ERR_ARGUMENT;
+    object = &syncobjs->objects[handle - 1u];
+    if (!object->in_use)
+        return AGXKMD_ASYNC_ERR_NOT_FOUND;
+    if (object->kind != NTASI_KMD_SYNCOBJ_UNTYPED &&
+        object->kind != NTASI_KMD_SYNCOBJ_BINARY)
+        return AGXKMD_ASYNC_ERR_ARGUMENT;
+    return AGXKMD_ASYNC_OK;
+}
+
 int agxkmd_async_binary_signal_replace(
     struct agxkmd_async_bridge *bridge,
     struct ntasi_agx_async_fence_store *fences,
@@ -435,8 +452,16 @@ int agxkmd_async_refresh(
             continue;
         rc = ntasi_agx_async_output_query(
             fences, identity->key, &token, &wake);
-        if (rc == NTASI_AGX_ASYNC_ERR_NOT_FOUND)
+        if (rc == NTASI_AGX_ASYNC_ERR_NOT_FOUND) {
+            /* Timeline consumers consult the scalar signaled point before
+             * looking up an identity.  Once that point is signaled, a missing
+             * binding therefore makes this bridge entry pure stale metadata.
+             * Binary payloads are different: RESET/reuse semantics require
+             * their current identity to survive until explicit replacement. */
+            if (identity->kind == NTASI_KMD_SYNCOBJ_TIMELINE)
+                memset(identity, 0, sizeof(*identity));
             continue;
+        }
         if (rc != NTASI_AGX_ASYNC_OK)
             return map_async_status(rc);
         rc = ntasi_agx_async_signal(scheduler, fences, token, &wake);
@@ -444,7 +469,20 @@ int agxkmd_async_refresh(
             return map_async_status(rc);
         if (wake)
             enqueue = true;
-        identity->external_wait = false;
+        if (identity->kind == NTASI_KMD_SYNCOBJ_TIMELINE) {
+            /* A captured input owns its own immutable fence-token reference.
+             * Drop only the bridge binding after signaling it; future waits
+             * use syncobj.signaled_point and no longer need this exact point.
+             * This prevents a long-lived timeline from exhausting the fixed
+             * 256-entry identity/output tables. */
+            rc = ntasi_agx_async_output_unbind(fences, identity->key);
+            if (rc != NTASI_AGX_ASYNC_OK &&
+                rc != NTASI_AGX_ASYNC_ERR_NOT_FOUND)
+                return map_async_status(rc);
+            memset(identity, 0, sizeof(*identity));
+        } else {
+            identity->external_wait = false;
+        }
     }
     *out_enqueue_passive_worker = enqueue;
     return AGXKMD_ASYNC_OK;

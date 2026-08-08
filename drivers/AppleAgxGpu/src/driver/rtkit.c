@@ -502,6 +502,19 @@ AgxkmdRtkitPlatformStartAsc(PAGXKMD_DEVICE_CONTEXT Dev)
     Dev->StartTelemetry.asc_start_pmgr_gfx =
         AgxkmdPmgrRead32ForTelemetry(
             Dev, (SIZE_T)NTASI_AGX_T6020_PMGR_GFX_PS_OFFSET);
+    /* macOS's driver writes SGX+0xd14000 = 0x70001 (read first, then write)
+     * immediately before starting gfx-asc -- measured in its MMIO trace, and
+     * reproduced by m1n1's python AGX stack in poke_sgx() on every start.
+     * Neither m1n1's C boot path nor this driver ever did it. Semantics
+     * unknown; candidates are a geometry/tiler frontend enable, which fits a
+     * TA that accepts work and never executes while compute runs fine. */
+    if (Dev->SgxBase != NULL &&
+        Dev->SgxLength >= 0xd14000u + sizeof(ULONG)) {
+        (VOID)READ_REGISTER_ULONG(
+            (volatile ULONG *)(Dev->SgxBase + 0xd14000u));
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Dev->SgxBase + 0xd14000u), 0x70001u);
+    }
     ntasi_asc_cpu_start(&Dev->AscTransport);
     Dev->StartTelemetry.asc_start_cpu_control_after =
         AgxkmdAscCpuRead32(Dev, NTASI_ASC_CPU_CONTROL);

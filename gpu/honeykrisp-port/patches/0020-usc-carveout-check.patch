@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 7 Aug 2026 09:00:00 -0400
+Subject: [PATCH] asahi/win: stop calling an unmapped usc_exec_base a defect
+
+0018 flagged usc_exec_base UNMAPPED as fatal. That was wrong, and it cost a
+hardware round.
+
+usc_exec_base is a REGISTER VALUE, not a pointer the GPU ever dereferences.
+asahi_drm.h, drm_asahi_queue_create::usc_exec_base:
+
+    GPU base address for all USC binaries (shaders) on this queue. USC
+    addresses are 32-bit relative to this 64-bit base. [...] we expect
+    userspace to fix a 4GiB VA carveout for USC memory and pass its base
+    address here.
+
+Mesa picks the BOTTOM of that carveout and allocates shaders near the top, so
+the base page is normally unmapped and that is entirely correct. Measured on
+J414s: usc_exec_base=0x1100000000 with "Internal programs" bound at
+0x11fffbc000 and "Linked executable" at 0x11fffac000 -- both inside
+[0x1100000000, 0x1200000000). The base was right all along.
+
+Replaced with the check that actually means something: the KMD counts this
+VM's bindings falling inside [usc_exec_base, +4GiB) and reports their extent.
+Zero bindings in the window is a real defect -- every 32-bit USC address on
+the queue would resolve outside every mapping, which IS a shader executing
+from nowhere. A non-empty window is proof the carveout is populated.
+
+The base page's own mapping state is still reported, labelled
+"unmapped (normal)", because it is worth seeing and worth never being alarmed
+by again.
+
+Diagnostics only; the KMD query remains read-only.
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index e72c1af..112f996 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -529,7 +529,21 @@ ntagx_submit_verify(struct agx_device *dev)
+       return;
+    }
+
+-   bool usc_ok = (q.flags & AGXKMD_DIAG_S_USC_MAPPED) != 0;
++   /*
++    * usc_exec_base is a REGISTER VALUE, not a pointer the GPU dereferences:
++    * "USC addresses are 32-bit relative to this 64-bit base [...] userspace
++    * fix[es] a 4GiB VA carveout for USC memory and pass[es] its base address
++    * here" (asahi_drm.h, drm_asahi_queue_create::usc_exec_base). Mesa picks
++    * the BOTTOM of that carveout and allocates shaders near the top, so the
++    * base page is normally UNMAPPED and that is correct.
++    *
++    * An earlier revision of this check called that unmapped base fatal and
++    * sent a hardware round chasing a non-bug. The real question is whether
++    * the shaders the base addresses live inside the carveout at all, which
++    * the KMD answers by counting this VM's bindings that fall within it.
++    */
++   bool usc_base_mapped = (q.flags & AGXKMD_DIAG_S_USC_MAPPED) != 0;
++   bool usc_ok = (q.flags & AGXKMD_DIAG_S_USC_WINDOW_OK) != 0;
+    bool cdm_ok = (q.flags & AGXKMD_DIAG_S_CDM_MAPPED) != 0;
+    bool vm_ok = (q.flags & AGXKMD_DIAG_S_QUEUE_VM_MATCH) != 0;
+    bool compute = (q.flags & AGXKMD_DIAG_S_HAS_COMPUTE) != 0;
+@@ -545,16 +559,23 @@ ntagx_submit_verify(struct agx_device *dev)
+            (unsigned)q.event_count[1], (unsigned)q.event_count[2]);
+    fprintf(stderr,
+            "NTAGX_WORK: usc_exec_base=0x%" PRIx64 " -> pa=0x%" PRIx64
+-           " (%s, walk=%d)  cdm=0x%" PRIx64 "..0x%" PRIx64 " -> pa=0x%" PRIx64
++           " (%s base page, walk=%d)  cdm=0x%" PRIx64 "..0x%" PRIx64 " -> pa=0x%" PRIx64
+            " (%s, walk=%d)  helper=0x%x/0x%" PRIx64 "/0x%x sampler_heap=0x%"
+            PRIx64 " flags=0x%x %s\n",
+-           q.usc_exec_base, q.usc_exec_base_pa, usc_ok ? "MAPPED" : "UNMAPPED",
++           q.usc_exec_base, q.usc_exec_base_pa,
++           usc_base_mapped ? "mapped" : "unmapped (normal)",
+            (int)q.usc_walk_status, q.cdm_ctrl_stream_base,
+            q.cdm_ctrl_stream_end, q.cdm_ctrl_stream_base_pa,
+            cdm_ok ? "MAPPED" : "UNMAPPED", (int)q.cdm_walk_status,
+            (unsigned)q.helper_binary, q.helper_data, (unsigned)q.helper_cfg,
+            q.sampler_heap, (unsigned)q.flags,
+            (usc_ok && cdm_ok && vm_ok) ? "OK" : "PROBLEM");
++   fprintf(stderr,
++           "NTAGX_WORK: usc carveout [0x%" PRIx64 "..0x%" PRIx64 ") holds %u "
++           "binding(s), occupied 0x%" PRIx64 "..0x%" PRIx64 " (%s)\n",
++           q.usc_exec_base, q.usc_exec_base + 0x100000000ull,
++           (unsigned)q.usc_window_bindings, q.usc_window_lowest_va,
++           q.usc_window_highest_end, usc_ok ? "OK" : "EMPTY");
+    if (waited_ms)
+       fprintf(stderr,
+               "NTAGX_WORK: (work item appeared %d ms after the ioctl returned "
+@@ -575,11 +596,14 @@ ntagx_submit_verify(struct agx_device *dev)
+                  (unsigned)q.vm_slot, (unsigned)q.queue_vm_id);
+       if (compute && !usc_ok)
+          fprintf(stderr,
+-                 "  usc_exec_base 0x%" PRIx64 " has no valid mapping in vm %u "
+-                 "(walk=%d). The shader executes from an address the GPU "
+-                 "cannot translate: it runs, stores nothing, and never "
+-                 "faults.\n",
+-                 q.usc_exec_base, (unsigned)q.vm_slot, (int)q.usc_walk_status);
++                 "  the USC carveout [0x%" PRIx64 "..0x%" PRIx64 ") contains "
++                 "NO bindings in vm %u. Every 32-bit USC address on this "
++                 "queue resolves outside every mapping, so the shader "
++                 "executes from nowhere: it runs, stores nothing, and never "
++                 "faults. (The base page itself being unmapped is normal and "
++                 "is NOT the defect.)\n",
++                 q.usc_exec_base, q.usc_exec_base + 0x100000000ull,
++                 (unsigned)q.vm_slot);
+       if (compute && !cdm_ok)
+          fprintf(stderr,
+                  "  cdm_ctrl_stream_base 0x%" PRIx64 " has no valid mapping "

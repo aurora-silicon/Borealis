@@ -40,6 +40,85 @@ def function_body(source: str, name: str) -> str:
 
 
 class J414sGpuDriverContractTests(unittest.TestCase):
+    def test_release_diag_query_never_reads_a_terminated_process_mapping(self):
+        agxkmd = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
+        uat = (GPU_DRIVER / "uat.c").read_text(encoding="utf-8")
+
+        self.assertIn("#define AGXKMD_QUERY_MEMORY_DUMPS 0", agxkmd)
+        self.assertIn("#define AGXKMD_QUERY_BO_DUMPS 0", agxkmd)
+        gate = uat.index("if (!AGXKMD_QUERY_BO_DUMPS)")
+        post_gate = uat.index("AgxkmdDiagReadBoUserMapping(", gate)
+        self.assertLess(gate, post_gate)
+
+    def test_release_pipe_channel_query_is_lifetime_locked_and_dump_independent(self):
+        agxkmd = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
+        uat = (GPU_DRIVER / "uat.c").read_text(encoding="utf-8")
+        device = (GPU_DRIVER / "device.c").read_text(encoding="utf-8")
+        helper = function_body(uat, "AgxkmdDiagSamplePipeChannels")
+        query = function_body(uat, "AgxkmdSubmitDiagQuery")
+        d0_exit = function_body(device, "\nAgxkmdEvtDeviceD0Exit(")
+
+        self.assertIn("#define AGXKMD_QUERY_PIPE_CHANNELS 1", agxkmd)
+        self.assertIn("#define AGXKMD_QUERY_MEMORY_DUMPS 0", agxkmd)
+        self.assertIn("#define AGXKMD_QUERY_BO_DUMPS 0", agxkmd)
+        acquire = helper.index("WdfWaitLockAcquire(Dev->MailboxWorkLock")
+        sample = helper.index("Query->pipe_chan_rptr[chan]")
+        release = helper.index("WdfWaitLockRelease(Dev->MailboxWorkLock)")
+        self.assertLess(acquire, sample)
+        self.assertLess(sample, release)
+        self.assertIn("NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED", helper)
+        self.assertIn("shared->Backing.CpuAddress", helper)
+        self.assertNotIn("AgxkmdDiagReadBoUserMapping", helper)
+        self.assertNotIn("AgxkmdUatDiagTranslateLocked", helper)
+        self.assertNotIn("RtlCopyMemory", helper)
+        self.assertLess(
+            query.index("AgxkmdDiagSamplePipeChannels(Dev, Query)"),
+            query.index("if (AGXKMD_QUERY_MEMORY_DUMPS"),
+        )
+        self.assertLess(
+            d0_exit.index("WdfWaitLockAcquire(devCtx->MailboxWorkLock"),
+            d0_exit.index("AgxkmdFirmwareShutdown(devCtx)"),
+        )
+        self.assertNotIn("queueConfig.PowerManaged = WdfFalse", device)
+
+    def test_release_queue_memory_query_is_lifetime_locked_and_bo_independent(self):
+        agxkmd = (GPU_DRIVER / "agxkmd.h").read_text(encoding="utf-8")
+        uat = (GPU_DRIVER / "uat.c").read_text(encoding="utf-8")
+        queue_memory = (GPU_DRIVER / "queue_memory.c").read_text(encoding="utf-8")
+        helper = function_body(uat, "AgxkmdDiagSampleQueueMemory")
+        query = function_body(uat, "AgxkmdSubmitDiagQuery")
+        sampler = function_body(queue_memory, "AgxkmdQueueMemoryDiagSample")
+
+        self.assertIn("#define AGXKMD_QUERY_QUEUE_MEMORY 1", agxkmd)
+        self.assertIn("#define AGXKMD_QUERY_LIVE_SAMPLING 0", agxkmd)
+        self.assertIn("#define AGXKMD_QUERY_BO_DUMPS 0", agxkmd)
+        acquire = helper.index("WdfWaitLockAcquire(Dev->QueueLock")
+        sample = helper.index("AgxkmdQueueMemoryDiagSample(")
+        publish = helper.index("Query->live_buf_sampled = live.BufSampled")
+        release = helper.rindex("WdfWaitLockRelease(Dev->QueueLock)")
+        self.assertLess(acquire, sample)
+        self.assertLess(sample, publish)
+        self.assertLess(publish, release)
+        self.assertIn("Query->live_buf_gpu_counter = live.BufGpuCounter", helper)
+        self.assertIn("Query->live_buf_last_id = live.BufLastId", helper)
+        self.assertIn("Query->live_buf_cur_id = live.BufCurId", helper)
+        self.assertIn("Query->live_buf_block_count = live.BufBlockCount", helper)
+        self.assertIn("Query->live_buf_ctl_total = live.BufCtlTotal", helper)
+        self.assertIn("Query->live_buf_ctl_wptr = live.BufCtlWptr", helper)
+        self.assertNotIn("AgxkmdDiagReadBoUserMapping", helper)
+        self.assertNotIn("AgxkmdUatDiagTranslateLocked", helper)
+        self.assertNotIn("RtlCopyMemory", helper)
+        self.assertIn("if (!Runtime->Published)", sampler)
+        self.assertNotIn("UserVa", sampler)
+        self.assertNotIn("MmMapIoSpace", sampler)
+        clear = query.index("Query->live_buf_sampled = 0")
+        call = query.index("AgxkmdDiagSampleQueueMemory(Dev, Query)")
+        self.assertLess(clear, call)
+        self.assertLess(
+            call,
+            query.index("if (AGXKMD_QUERY_LIVE_SAMPLING)"),
+        )
+
     def test_gpu_uses_dedicated_acpi_identity(self):
         gpu = GPU_INF.read_text(encoding="utf-8")
         mtp = MTP_INF.read_text(encoding="utf-8")

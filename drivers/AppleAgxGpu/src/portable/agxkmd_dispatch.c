@@ -14,3 +14,22 @@ int agxkmd_ioctl_id_from_ctl(uint32_t ctl, uint32_t *out_id)
     }
     return -1;
 }
+
+bool agxkmd_ioctl_allowed_after_device_loss(uint32_t id)
+{
+    switch (id) {
+    case NTASI_KMD_UAPI_GET_PARAMS:
+    case NTASI_KMD_UAPI_GET_TIME:
+    case NTASI_KMD_UAPI_VM_DESTROY:
+    case NTASI_KMD_UAPI_GEM_MMAP_OFFSET:
+    case NTASI_KMD_UAPI_GEM_BIND_OBJECT:
+    case NTASI_KMD_UAPI_QUEUE_DESTROY:
+    case NTASI_KMD_UAPI_EXT_SYNCOBJ_DESTROY:
+    case NTASI_KMD_UAPI_EXT_GEM_CLOSE:
+    case NTASI_KMD_UAPI_EXT_GEM_MMAP:
+    case NTASI_KMD_UAPI_EXT_GEM_MUNMAP:
+        return true;
+    default:
+        return false;
+    }
+}

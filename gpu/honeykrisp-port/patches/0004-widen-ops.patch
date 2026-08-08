@@ -32,7 +32,7 @@ index aed74c6..63912da 100644
 @@ -40,7 +40,14 @@
  #include "nir_serialize.h"
  #include "vdrm.h"
- 
+
 -static inline int
 +/*
 + * honeykrisp-h1-execution.md SS1/SS2.1: promoted from `static inline` to a
@@ -48,7 +48,7 @@ index aed74c6..63912da 100644
 @@ -50,6 +57,30 @@ asahi_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
     }
  }
- 
+
 +/*
 + * honeykrisp-h1-execution.md SS1/SS2.1: Linux body for the `bo_munmap` op.
 + * Installed in both agx_device_drm_ops and agx_virtio_device_ops -- plain
@@ -78,22 +78,22 @@ index aed74c6..63912da 100644
     {"trace",     AGX_DBG_TRACE,    "Trace the command stream"},
 @@ -87,7 +118,7 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
     const uint64_t handle = bo->handle;
- 
+
     if (bo->_map)
 -      munmap(bo->_map, bo->size);
 +      dev->ops.bo_munmap(dev, bo);
- 
+
     /* Free the VA. No need to unmap the BO or unbind the VA, as the kernel will
      * take care of that when we close it.
 @@ -102,8 +133,7 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
     memset(bo, 0, sizeof(*bo));
     __sync_synchronize();
- 
+
 -   struct drm_gem_close args = {.handle = handle};
 -   drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &args);
 +   dev->ops.bo_free(dev, handle);
  }
- 
+
  static int
 @@ -473,6 +503,9 @@ const agx_device_ops_t agx_device_drm_ops = {
     .submit = agx_submit,
@@ -103,12 +103,12 @@ index aed74c6..63912da 100644
 +   .bo_munmap = agx_drm_bo_munmap,
 +   .bo_free = agx_drm_bo_close,
  };
- 
+
  static uint64_t
 @@ -636,7 +669,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
- 
+
     uint64_t user_size = vm_create.kernel_start - user_start;
- 
+
 -   int ret = asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_VM_CREATE, &vm_create);
 +   int ret = dev->ops.simple_ioctl(dev, DRM_IOCTL_ASAHI_VM_CREATE, &vm_create);
     if (ret) {
@@ -116,7 +116,7 @@ index aed74c6..63912da 100644
        assert(0);
 @@ -761,7 +794,7 @@ agx_create_command_queue(struct agx_device *dev,
     };
- 
+
     int ret =
 -      asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_QUEUE_CREATE, &queue_create);
 +      dev->ops.simple_ioctl(dev, DRM_IOCTL_ASAHI_QUEUE_CREATE, &queue_create);
@@ -126,18 +126,18 @@ index aed74c6..63912da 100644
 @@ -785,8 +818,8 @@ agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id)
        .queue_id = queue_id,
     };
- 
+
 -   return asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_QUEUE_DESTROY,
 -                             &queue_destroy);
 +   return dev->ops.simple_ioctl(dev, DRM_IOCTL_ASAHI_QUEUE_DESTROY,
 +                                &queue_destroy);
  }
- 
+
  int
 @@ -877,7 +910,7 @@ agx_get_gpu_timestamp(struct agx_device *dev)
  {
     struct drm_asahi_get_time get_time = {.flags = 0};
- 
+
 -   int ret = asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_GET_TIME, &get_time);
 +   int ret = dev->ops.simple_ioctl(dev, DRM_IOCTL_ASAHI_GET_TIME, &get_time);
     if (ret) {
@@ -185,12 +185,12 @@ index cc9dfec..b056e49 100644
 +   void (*bo_munmap)(struct agx_device *dev, struct agx_bo *bo);
 +   void (*bo_free)(struct agx_device *dev, uint32_t handle);
  } agx_device_ops_t;
- 
+
  int agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
 @@ -92,6 +125,20 @@ int agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
  int agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo,
                          uint32_t *handle);
- 
+
 +/*
 + * Linux/virtio-shared op bodies backing the three ops added just above.
 + * Both agx_device_drm_ops (agx_device.c) and agx_virtio_device_ops
@@ -207,11 +207,11 @@ index cc9dfec..b056e49 100644
 +
  struct agx_device {
     uint32_t debug;
- 
+
 @@ -110,6 +157,16 @@ struct agx_device {
     /* Device handle */
     int fd;
- 
+
 +   /*
 +    * honeykrisp-h1-execution.md SS1: Windows winsys handle (agx_device_win.c
 +    * agx_win_open_device()), used as the DeviceIoControl target for every
@@ -224,7 +224,7 @@ index cc9dfec..b056e49 100644
 +
     /* VM handle */
     uint32_t vm_id;
- 
+
 diff --git a/src/asahi/lib/agx_device_virtio.c b/src/asahi/lib/agx_device_virtio.c
 index 3b8f3aa..834552d 100644
 --- a/src/asahi/lib/agx_device_virtio.c
@@ -244,8 +244,7 @@ index 3b8f3aa..834552d 100644
 +   .bo_munmap = agx_drm_bo_munmap,
 +   .bo_free = agx_drm_bo_close,
  };
- 
- bool
--- 
-2.50.1 (Apple Git-155)
 
+ bool
+--
+2.50.1 (Apple Git-155)

@@ -55,7 +55,7 @@ index 13c9775..3c66a36 100644
 +      }
        return -1;
 +   }
- 
+
     return 0;
  }
 diff --git a/src/asahi/lib/agx_sync_win.c b/src/asahi/lib/agx_sync_win.c
@@ -64,11 +64,11 @@ index e5f3ac1..8efd691 100644
 +++ b/src/asahi/lib/agx_sync_win.c
 @@ -39,6 +39,7 @@
  #include <windows.h>
- 
+
  #include <errno.h>
 +#include <stdbool.h>
  #include <stdint.h>
- 
+
  #include "kmd_uapi.h"
 @@ -48,8 +49,12 @@
  struct util_sync_provider_ntagx {
@@ -76,7 +76,7 @@ index e5f3ac1..8efd691 100644
     void *hdev;
 +   bool owns_hdev;
  };
- 
+
 +static struct util_sync_provider *
 +ntagx_sync_provider_create(void *hdev, bool owns_hdev);
 +
@@ -94,11 +94,11 @@ index e5f3ac1..8efd691 100644
 +
     free(p);
  }
- 
+
 @@ -271,11 +281,16 @@ ntagx_sync_provider_clone(struct util_sync_provider *p)
                           DUPLICATE_SAME_ACCESS))
        return NULL;
- 
+
 -   return util_sync_provider_ntagx(new_hdev);
 +   struct util_sync_provider *clone =
 +      ntagx_sync_provider_create(new_hdev, true);
@@ -107,7 +107,7 @@ index e5f3ac1..8efd691 100644
 +
 +   return clone;
  }
- 
+
 -struct util_sync_provider *
 -util_sync_provider_ntagx(void *hdev)
 +static struct util_sync_provider *
@@ -117,14 +117,14 @@ index e5f3ac1..8efd691 100644
        CALLOC_STRUCT(util_sync_provider_ntagx);
 @@ -283,6 +298,7 @@ util_sync_provider_ntagx(void *hdev)
        return NULL;
- 
+
     d->hdev = hdev;
 +   d->owns_hdev = owns_hdev;
     d->base = (struct util_sync_provider){
        .create = ntagx_syncobj_create,
        .destroy = ntagx_syncobj_destroy,
 @@ -310,3 +326,9 @@ util_sync_provider_ntagx(void *hdev)
- 
+
     return &d->base;
  }
 +
@@ -179,7 +179,7 @@ index 44b35b4..bc8c05b 100644
 @@ -287,11 +287,9 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
        u_rwlock_rdunlock(&dev->external_bos.lock);
  #endif
- 
+
 -   /* XXX: don't trap */
 -   if (ret) {
 -      fprintf(stderr, "DRM_IOCTL_ASAHI_SUBMIT failed: %m\n");
@@ -188,9 +188,8 @@ index 44b35b4..bc8c05b 100644
 +   if (ret)
 +      return vk_device_set_lost(&dev->vk,
 +                                "DRM_IOCTL_ASAHI_SUBMIT failed: %m");
- 
+
     return VK_SUCCESS;
  }
--- 
+--
 2.50.1 (Apple Git-155)
-

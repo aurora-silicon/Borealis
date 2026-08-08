@@ -67,7 +67,7 @@ index e131bcf..c16b8e5 100644
 @@ -3507,8 +3507,30 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
     bool selftest = false;
  #endif
- 
+
 +#ifdef _WIN32
 +   /* "/dev/null" resolves to C:\dev\null on Windows, and fopen returns NULL
 +    * unless C:\dev happens to exist -- the null device is spelled "NUL".
@@ -94,13 +94,13 @@ index e131bcf..c16b8e5 100644
 +#endif
        bool errors =
           agx2_disassemble(binary->data + offset, binary->size - offset, fp);
- 
+
 diff --git a/src/asahi/lib/agx_linker.c b/src/asahi/lib/agx_linker.c
 index 445b939..70e81aa 100644
 --- a/src/asahi/lib/agx_linker.c
 +++ b/src/asahi/lib/agx_linker.c
 @@ -122,7 +122,29 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
- 
+
     linked->bo = agx_bo_create(dev, size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
                                "Linked executable");
 +   if (!linked->bo) {
@@ -126,15 +126,15 @@ index 445b939..70e81aa 100644
 +      linked->bo = NULL;
 +      return;
 +   }
- 
+
     size_t offset = 0;
- 
+
 diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
 index 7824f4b..c99ef19 100644
 --- a/src/asahi/vulkan/hk_shader.c
 +++ b/src/asahi/vulkan/hk_shader.c
 @@ -947,7 +947,25 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
- 
+
        shader->bo = agx_bo_create(&dev->dev, size, 0,
                                   AGX_BO_EXEC | AGX_BO_LOW_VA, "Preamble");
 -      memcpy(agx_bo_map(shader->bo), shader->b.binary, size);

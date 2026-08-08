@@ -66,7 +66,7 @@ index 2bd1653..447aee3 100644
 @@ -351,6 +351,20 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
     simple_mtx_unlock(&dev->bo_map_lock);
  }
- 
+
 +/* NTAGX_BO_LOG=1 prints the identity of every BO.  Read straight from the
 + * environment rather than via dev->debug, so "the flag was not read" can never
 + * be mistaken for "the thing did not happen".  Cached; agx_bo_create is hot. */
@@ -87,7 +87,7 @@ index 2bd1653..447aee3 100644
 @@ -389,6 +403,28 @@ agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
        return NULL;
     }
- 
+
 +   /* vm_id is logged because two agx_device opens (physical device and logical
 +    * device) each allocate their own zero/scratch/printf BOs from their own
 +    * VMA heap, so identical GPU VAs across handles are EXPECTED when the vm_id
@@ -112,7 +112,7 @@ index 2bd1653..447aee3 100644
 +
     bo->label = label;
     p_atomic_set(&bo->refcnt, 1);
- 
+
 diff --git a/src/asahi/lib/agx_bo.h b/src/asahi/lib/agx_bo.h
 index d9eed7a..2b9f483 100644
 --- a/src/asahi/lib/agx_bo.h
@@ -120,7 +120,7 @@ index d9eed7a..2b9f483 100644
 @@ -124,6 +124,8 @@ agx_bo_writer(uint32_t queue, uint32_t syncobj)
     return (((uint64_t)queue) << 32) | syncobj;
  }
- 
+
 +bool ntagx_bo_log_enabled(void);
 +
  struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
@@ -133,14 +133,14 @@ index 3c66a36..8d4d980 100644
 @@ -48,6 +48,7 @@
   * generated-header dependencies, e.g. agx_pack.h).
   */
- 
+
 +#include <inttypes.h>
  #include "agx_device_win.h"
- 
+
  #include <windows.h>
 @@ -268,6 +269,46 @@ win_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
     }
- 
+
     bo->_map = (void *)(uintptr_t)gem_mmap.user_va;
 +
 +   if (ntagx_bo_log_enabled()) {
@@ -183,7 +183,7 @@ index 3c66a36..8d4d980 100644
 +   last_va = bo->_map;
 +   last_handle = bo->uapi_handle;
  }
- 
+
  static ssize_t
 @@ -297,7 +338,32 @@ win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
     /* `virt` is unused, matching agx_submit()'s Linux/drm body exactly --
@@ -217,5 +217,5 @@ index 3c66a36..8d4d980 100644
 +
 +   return submit_ret;
  }
- 
+
  static int

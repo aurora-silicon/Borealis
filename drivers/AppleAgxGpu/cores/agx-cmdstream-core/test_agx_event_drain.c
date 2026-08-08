@@ -457,6 +457,48 @@ static void test_backing_bounds_and_state_machine(void)
     fixture_free(&fixture);
 }
 
+static void test_overlapping_consumers_reproduce_stale_advance(void)
+{
+    struct ntasi_agx_event_drain_transaction first;
+    struct ntasi_agx_event_drain_transaction second;
+    struct fixture fixture;
+
+    fixture_init(&fixture);
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR, 12u);
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR, 13u);
+    set_flag(entry(&fixture, 12u), 3u, 35u, 99u);
+
+    /* This is the exact shape produced when two non-serialized KMDF work-item
+     * callbacks snapshot the same Event rptr before either publishes it. */
+    check(ntasi_agx_event_drain_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &first) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_prepare(
+                  &ntasi_agx_ver_g14x, &fixture.live, &second) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              first.before_rptr == second.before_rptr &&
+              first.after_rptr == second.after_rptr &&
+              ntasi_agx_event_drain_interpret(
+                  &ntasi_agx_ver_g14x, &fixture.live, &first) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_interpret(
+                  &ntasi_agx_ver_g14x, &fixture.live, &second) ==
+                  NTASI_AGX_EVENT_DRAIN_OK,
+          "overlapping consumers can prepare the same rptr snapshot");
+    check(ntasi_agx_event_drain_advance(
+              &ntasi_agx_ver_g14x, &fixture.live, &first) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 13u &&
+              ntasi_agx_event_drain_advance(
+                  &ntasi_agx_ver_g14x, &fixture.live, &second) ==
+                  NTASI_AGX_EVENT_DRAIN_ERR_STALE &&
+              NTASI_AGX_EVENT_DRAIN_ERR_STALE == -5 &&
+              second.state == 2u && second.before_rptr == 12u &&
+              second.after_rptr == 13u,
+          "second overlapping advance is the observed numeric -5 stale");
+    fixture_free(&fixture);
+}
+
 int main(void)
 {
     test_flag_wrap_progress_rollback_commit();
@@ -464,6 +506,7 @@ int main(void)
     test_identity_tamper_and_monotonicity();
     test_decode_and_completion_identity_guards();
     test_backing_bounds_and_state_machine();
+    test_overlapping_consumers_reproduce_stale_advance();
     printf("agx-event-drain: reversible Event RX drain passed\n");
     return 0;
 }

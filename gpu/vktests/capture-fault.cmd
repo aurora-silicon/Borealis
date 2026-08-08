@@ -52,11 +52,17 @@ set "ASAHI_MESA_DEBUG=sync,scratch,resource"
 call :runexe
 set "ASAHI_MESA_DEBUG="
 
-call :section "L0. MAP ALIASING -- handle -> user_va pairing (the live bug)"
-REM Four distinct KMD handles previously mapped to ONE CPU address. NTAGX_MMAP
-REM lines pair each handle with the user_va GEM_MMAP returned; the probe now
-REM refuses to continue if any two buffers share a mapping, so a pass here is
-REM meaningful and a fail names the handles.
+call :section "L0. MAP ALIASING -- handle -> user_va pairing"
+REM NOT A BUG, resolved 2026-08-06. The earlier reading of this section -- four
+REM distinct KMD handles mapped to ONE CPU address -- was a false positive. The
+REM probe sampled each address with its own map/unmap pair, and vkUnmapMemory
+REM reaches GEM_MUNMAP, which releases the user VA; Windows then hands the
+REM freed 64 KiB slot straight back to the next mapping. Addresses sampled one
+REM at a time are SUPPOSED to repeat. The probe now samples all four with the
+REM mappings simultaneously live, which is the only form of the check that can
+REM distinguish aliasing from VA recycling. NTAGX_MMAP lines still pair each
+REM handle with the user_va GEM_MMAP returned, which remains useful for
+REM correlating against GPU VAs.
 set "NTAGX_BO_LOG=1"
 echo $ NTAGX_BO_LOG=1 vkcompute-arm64.exe -v --mode fill >> "%OUT%"
 "%EXE%" -v --mode fill >> "%OUT%" 2>&1

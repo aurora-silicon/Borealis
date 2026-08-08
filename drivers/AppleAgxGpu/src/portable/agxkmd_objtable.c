@@ -244,8 +244,28 @@ int agxkmd_binding_map(struct agxkmd_objtable *t, uint32_t vm_id, uint32_t bo_ha
         }
         if (binding->vm_id == vm_id &&
             agxkmd_ranges_overlap(addr, end, binding->addr,
-                                  binding->addr + binding->range))
+                                  binding->addr + binding->range)) {
+            /* Idempotent re-bind.  Honeykrisp's Win32 WSI present path can
+             * re-assert an identical mapping for the same BO at the same
+             * address/offset/range/protection -- observed as the read-only
+             * "RO shadow" bind (Mesa hk_AllocateMemory: agx_bo_bind at
+             * agx_rw_addr_to_ro(va->addr) with BIND_READ) firing twice for
+             * one swapchain image BO.  Re-mapping the same pages with the
+             * same protection is a no-op: the UAT PTEs are already correct
+             * and no new binding record is needed.  The Linux Asahi KMD
+             * never sees this pattern (its WSI scanout path exports the BO
+             * as a DMA-BUF instead of re-binding), so this permissiveness is
+             * specific to the Windows port.  A genuine clash -- same VA,
+             * different BO/offset/range/prot -- still falls through to
+             * CONFLICT below. */
+            if (binding->bo_handle == bo_handle &&
+                binding->addr == addr &&
+                binding->offset == offset &&
+                binding->range == range &&
+                binding->flags == flags)
+                return AGXKMD_OK;
             return AGXKMD_ERR_CONFLICT;
+        }
     }
     if (free_slot == NULL)
         return AGXKMD_ERR_NO_SPACE;

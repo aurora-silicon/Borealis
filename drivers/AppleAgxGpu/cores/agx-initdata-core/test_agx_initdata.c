@@ -1097,6 +1097,18 @@ static void test_g14x_v13_5_channel_layout(void)
               layout.channels[NTASI_AGX_INITDATA_CHAN_STATS].message_size == 0x40 &&
               layout.channels[NTASI_AGX_INITDATA_CHAN_FWCTL].state_size == 0x20,
           "G14X/V13.5 channel geometry matches current Asahi");
+    for (unsigned int channelIndex = NTASI_AGX_INITDATA_CHAN_TA0;
+         channelIndex <= NTASI_AGX_INITDATA_CHAN_CL3; channelIndex++) {
+        const struct ntasi_agx_initdata_channel_layout_entry *entry =
+            &layout.channels[channelIndex];
+
+        check(entry->state_size >=
+                  NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t) &&
+                  entry->state_offset <= layout.shared_map_size &&
+                  NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t) <=
+                      layout.shared_map_size - entry->state_offset,
+              "all release-sampled pipe cursor words fit CHANNEL_SHARED");
+    }
     for (unsigned int channelIndex = 0;
          channelIndex < NTASI_AGX_INITDATA_CHANNEL_TOTAL_COUNT;
          channelIndex++) {

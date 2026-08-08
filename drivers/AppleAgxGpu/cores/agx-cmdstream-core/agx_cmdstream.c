@@ -289,6 +289,212 @@ uint32_t ntasi_agx_devctrl_opcode_recover_channel(const struct ntasi_agx_ver *v)
     return devctrl_shifted(v) ? 0x0fu : 0x0eu;
 }
 
+uint32_t ntasi_agx_devctrl_opcode_destroy_context(const struct ntasi_agx_ver *v)
+{
+    return devctrl_shifted(v) ? 0x18u : 0x17u;
+}
+
+void ntasi_agx_destroy_context_cache_flush_init(
+    struct ntasi_agx_destroy_context *context)
+{
+    if (context == NULL)
+        return;
+    memset(context, 0, sizeof(*context));
+    context->ctx_0 = 0xffu;
+    context->ctx_1 = 0xffu;
+}
+
+bool ntasi_agx_destroy_context_is_cache_flush(
+    const struct ntasi_agx_destroy_context *context)
+{
+    return context != NULL && context->gpu_context_dva == 0 &&
+           context->ctx_0 == 0xffu && context->ctx_1 == 0xffu &&
+           context->ctx_4 == 0 && context->ctx_23 == 0;
+}
+
+int ntasi_agx_pack_device_control_destroy_context(
+    const struct ntasi_agx_ver *v,
+    const struct ntasi_agx_destroy_context *context,
+    uint8_t *buf, size_t *len)
+{
+    size_t need;
+
+    if (v == NULL || context == NULL || buf == NULL || len == NULL ||
+        (context->gpu_context_dva == 0 &&
+         !ntasi_agx_destroy_context_is_cache_flush(context)))
+        return NTASI_AGX_ERR_ARGUMENT;
+    need = wide_pipe_msg(v) ? 0x40u : 0x30u;
+    if (*len < need) {
+        *len = need;
+        return NTASI_AGX_ERR_RANGE;
+    }
+    memset(buf, 0, need);
+    put_u32le(buf + 0x00, ntasi_agx_devctrl_opcode_destroy_context(v));
+    buf[0x08] = context->ctx_23;
+    buf[0x11] = context->ctx_0;
+    buf[0x12] = context->ctx_1;
+    buf[0x13] = context->ctx_4;
+    put_u64le(buf + 0x14, context->gpu_context_dva);
+    *len = need;
+    return NTASI_AGX_OK;
+}
+
+static bool devctrl_live_valid(const struct ntasi_agx_devctrl_live *live)
+{
+    size_t ring_need;
+
+    if (live == NULL || live->ring == NULL || live->state == NULL ||
+        live->message_count < 2u || live->message_size == 0u ||
+        live->message_size > NTASI_AGX_DEVCTRL_MAX_MESSAGE_SIZE ||
+        live->state_size < NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t) ||
+        live->message_count > SIZE_MAX / live->message_size)
+        return false;
+    ring_need = (size_t)live->message_count * live->message_size;
+    return live->ring_size >= ring_need;
+}
+
+static bool devctrl_transaction_matches(
+    const struct ntasi_agx_devctrl_live *live,
+    const struct ntasi_agx_devctrl_destroy_transaction *transaction)
+{
+    return devctrl_live_valid(live) && transaction != NULL &&
+           transaction->message_count == live->message_count &&
+           transaction->message_size == live->message_size;
+}
+
+void ntasi_agx_devctrl_destroy_transaction_init(
+    struct ntasi_agx_devctrl_destroy_transaction *transaction)
+{
+    if (transaction != NULL)
+        memset(transaction, 0, sizeof(*transaction));
+}
+
+int ntasi_agx_devctrl_destroy_prepare(
+    const struct ntasi_agx_ver *v,
+    const struct ntasi_agx_destroy_context *context,
+    const struct ntasi_agx_devctrl_live *live,
+    struct ntasi_agx_devctrl_destroy_transaction *transaction)
+{
+    struct ntasi_agx_devctrl_destroy_transaction next;
+    struct ntasi_agx_ring ring;
+    size_t message_length;
+    size_t offset;
+    uint32_t rptr;
+    uint32_t wptr;
+    int rc;
+
+    if (v == NULL || context == NULL || transaction == NULL ||
+        transaction->state != NTASI_AGX_DEVCTRL_DESTROY_IDLE ||
+        !devctrl_live_valid(live))
+        return NTASI_AGX_ERR_ARGUMENT;
+    rptr = get_u32le(live->state + NTASI_AGX_CHANSTATE_RPTR);
+    wptr = get_u32le(live->state + NTASI_AGX_CHANSTATE_WPTR);
+    if (rptr >= live->message_count || wptr >= live->message_count)
+        return NTASI_AGX_ERR_RANGE;
+    ring.count = live->message_count;
+    ring.msg_size = live->message_size;
+    if (ntasi_agx_ring_full(&ring, wptr, rptr))
+        return NTASI_AGX_ERR_RANGE;
+
+    memset(&next, 0, sizeof(next));
+    message_length = sizeof(next.after_message);
+    rc = ntasi_agx_pack_device_control_destroy_context(
+        v, context, next.after_message, &message_length);
+    if (rc != NTASI_AGX_OK)
+        return rc;
+    if (message_length != live->message_size)
+        return NTASI_AGX_ERR_RANGE;
+    offset = (size_t)wptr * live->message_size;
+    memcpy(next.before_message, live->ring + offset, live->message_size);
+    next.context = *context;
+    next.before_rptr = rptr;
+    next.before_wptr = wptr;
+    next.after_wptr = ntasi_agx_ring_next(&ring, wptr);
+    next.message_count = live->message_count;
+    next.message_size = live->message_size;
+    next.state = NTASI_AGX_DEVCTRL_DESTROY_PREPARED;
+    *transaction = next;
+    return NTASI_AGX_OK;
+}
+
+int ntasi_agx_devctrl_destroy_write(
+    const struct ntasi_agx_devctrl_live *live,
+    struct ntasi_agx_devctrl_destroy_transaction *transaction)
+{
+    size_t offset;
+
+    if (!devctrl_transaction_matches(live, transaction) ||
+        transaction->state != NTASI_AGX_DEVCTRL_DESTROY_PREPARED)
+        return NTASI_AGX_ERR_ARGUMENT;
+    if (get_u32le(live->state + NTASI_AGX_CHANSTATE_RPTR) !=
+            transaction->before_rptr ||
+        get_u32le(live->state + NTASI_AGX_CHANSTATE_WPTR) !=
+            transaction->before_wptr)
+        return NTASI_AGX_ERR_RANGE;
+    offset = (size_t)transaction->before_wptr * transaction->message_size;
+    if (memcmp(live->ring + offset, transaction->before_message,
+               transaction->message_size) != 0)
+        return NTASI_AGX_ERR_RANGE;
+    memcpy(live->ring + offset, transaction->after_message,
+           transaction->message_size);
+    transaction->state = NTASI_AGX_DEVCTRL_DESTROY_WRITTEN;
+    return NTASI_AGX_OK;
+}
+
+int ntasi_agx_devctrl_destroy_publish(
+    const struct ntasi_agx_devctrl_live *live,
+    struct ntasi_agx_devctrl_destroy_transaction *transaction)
+{
+    if (!devctrl_transaction_matches(live, transaction) ||
+        transaction->state != NTASI_AGX_DEVCTRL_DESTROY_WRITTEN)
+        return NTASI_AGX_ERR_ARGUMENT;
+    if (get_u32le(live->state + NTASI_AGX_CHANSTATE_RPTR) !=
+            transaction->before_rptr ||
+        get_u32le(live->state + NTASI_AGX_CHANSTATE_WPTR) !=
+            transaction->before_wptr)
+        return NTASI_AGX_ERR_RANGE;
+    put_u32le(live->state + NTASI_AGX_CHANSTATE_WPTR,
+              transaction->after_wptr);
+    transaction->state = NTASI_AGX_DEVCTRL_DESTROY_PUBLISHED;
+    return NTASI_AGX_OK;
+}
+
+int ntasi_agx_devctrl_destroy_mark_sent(
+    struct ntasi_agx_devctrl_destroy_transaction *transaction)
+{
+    if (transaction == NULL ||
+        transaction->state != NTASI_AGX_DEVCTRL_DESTROY_PUBLISHED)
+        return NTASI_AGX_ERR_ARGUMENT;
+    transaction->state = NTASI_AGX_DEVCTRL_DESTROY_SENT;
+    return NTASI_AGX_OK;
+}
+
+int ntasi_agx_devctrl_destroy_observe(
+    const struct ntasi_agx_devctrl_live *live,
+    struct ntasi_agx_devctrl_destroy_transaction *transaction,
+    bool *acknowledged)
+{
+    uint32_t rptr;
+
+    if (acknowledged == NULL)
+        return NTASI_AGX_ERR_ARGUMENT;
+    *acknowledged = false;
+    if (!devctrl_transaction_matches(live, transaction) ||
+        transaction->state != NTASI_AGX_DEVCTRL_DESTROY_SENT)
+        return NTASI_AGX_ERR_ARGUMENT;
+    if (get_u32le(live->state + NTASI_AGX_CHANSTATE_WPTR) !=
+        transaction->after_wptr)
+        return NTASI_AGX_ERR_RANGE;
+    rptr = get_u32le(live->state + NTASI_AGX_CHANSTATE_RPTR);
+    if (rptr == transaction->before_rptr)
+        return NTASI_AGX_OK;
+    if (rptr != transaction->after_wptr)
+        return NTASI_AGX_ERR_RANGE;
+    transaction->state = NTASI_AGX_DEVCTRL_DESTROY_ACKNOWLEDGED;
+    *acknowledged = true;
+    return NTASI_AGX_OK;
+}
+
 int ntasi_agx_pack_device_control_recover_channel(
     const struct ntasi_agx_ver *v, uint32_t pipe_type,
     uint64_t work_queue_dva, uint32_t event_value, uint8_t *buf, size_t *len)
@@ -321,7 +527,8 @@ int ntasi_agx_pack_device_control_recover_channel(
 }
 
 int ntasi_agx_pack_barrier(const struct ntasi_agx_ver *v, uint64_t stamp_dva, uint32_t wait_value,
-                            uint32_t event_slot, uint32_t stamp_self, uint32_t uuid, uint8_t *buf,
+                            uint32_t event_slot, uint32_t stamp_self, uint32_t uuid,
+                            uint32_t internal_barrier_type, uint8_t *buf,
                             size_t *len)
 {
     size_t need;
@@ -342,9 +549,13 @@ int ntasi_agx_pack_barrier(const struct ntasi_agx_ver *v, uint64_t stamp_dva, ui
     put_u32le(buf + 0x10, event_slot);
     put_u32le(buf + 0x14, stamp_self);
     put_u32le(buf + 0x18, uuid);
-    put_u32le(buf + 0x1c, 0u); /* unk = 0 */
-    /* +0x20..+0x40 zero pad, only present when need == 0x40, already zeroed
-     * by memset above. */
+    put_u32le(buf + 0x1c, 0u); /* external_barrier = 0 */
+    /* internal_barrier_type @ +0x20 exists only on G14X-or-later
+     * (fw/workqueue.rs:41-42, "G14X addition"). On older parts the struct ends
+     * at 0x20 and this word is not part of the command at all, so writing it
+     * would corrupt whatever follows. +0x24..+0x40 stay zero pad. */
+    if (is_g14x_or_later(v))
+        put_u32le(buf + 0x20, internal_barrier_type);
 
     *len = need;
     return NTASI_AGX_OK;

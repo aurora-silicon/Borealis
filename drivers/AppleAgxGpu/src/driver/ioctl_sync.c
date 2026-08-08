@@ -93,6 +93,65 @@ AgxkmdNtStatusFromAsyncStatus(int rc)
     }
 }
 
+static VOID
+AgxkmdSyncobjPoisonIdentityFailure(
+    PAGXKMD_DEVICE_CONTEXT Dev, uint32_t Handle, int ForgetRc)
+{
+    /* ntasi_kmd_syncobj_destroy() frees its numeric slot before the separate
+     * AsyncBridge identity is detached.  If that second invariant ever
+     * fails, CREATE must not be allowed to reuse the slot and associate the
+     * stale payload with a new client.  The global device-loss gate rejects
+     * CREATE while still permitting cleanup ioctls; only a new D0 lifetime
+     * reinitializes both stores and clears this latch. */
+    (VOID)InterlockedExchange(&Dev->CompletionPathPoisoned, 1);
+    Dev->FirmwareBooted = FALSE;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+               "AppleAgxGpu: syncobj %lu identity detach failed after "
+               "store destroy: %d; adapter fail-stopped\n",
+               (unsigned long)Handle, ForgetRc);
+}
+
+VOID
+AgxkmdReapDeferredSyncDestroys(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    uint32_t handle;
+
+    if (Dev == NULL)
+        return;
+
+    /* A DRM syncobj handle is only a user-visible reference to a fence
+     * payload.  SYNCOBJ_DESTROY therefore succeeds even when a submitted GPU
+     * job or an already-pending wait still retains that payload.  Our bounded
+     * store cannot reuse the numeric slot until those references disappear,
+     * so keep it private behind DeferredSyncDestroyMask and reap it at every
+     * reference-release boundary.  SyncLock -> AsyncLock is the canonical
+     * sync mutation order used everywhere in this driver. */
+    WdfSpinLockAcquire(Dev->SyncLock);
+    WdfSpinLockAcquire(Dev->AsyncLock);
+    for (handle = 1; handle <= NTASI_KMD_SYNCOBJ_MAX_OBJECTS; handle++) {
+        uint64_t bit = UINT64_C(1) << (handle - 1u);
+        int destroyRc;
+        int forgetRc;
+
+        if ((Dev->DeferredSyncDestroyMask & bit) == 0)
+            continue;
+        destroyRc = ntasi_kmd_syncobj_destroy(&Dev->SyncStore, handle);
+        if (destroyRc == NTASI_KMD_SYNCOBJ_ERR_BUSY)
+            continue;
+        if (destroyRc != NTASI_KMD_SYNCOBJ_OK &&
+            destroyRc != NTASI_KMD_SYNCOBJ_ERR_NOT_FOUND)
+            continue;
+        forgetRc = agxkmd_async_forget_handle(
+            &Dev->AsyncBridge, &Dev->AsyncFences, handle);
+        if (forgetRc == AGXKMD_ASYNC_OK)
+            Dev->DeferredSyncDestroyMask &= ~bit;
+        else
+            AgxkmdSyncobjPoisonIdentityFailure(Dev, handle, forgetRc);
+    }
+    WdfSpinLockRelease(Dev->AsyncLock);
+    WdfSpinLockRelease(Dev->SyncLock);
+}
+
 NTSTATUS
 AgxkmdIoctlSyncobjCreate(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, WDFREQUEST Request)
 {
@@ -120,7 +179,29 @@ AgxkmdIoctlSyncobjCreate(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCt
      * is itself a kind-implying operation for an UNTYPED object -- see
      * kmd_syncobj.h's NTASI_KMD_SYNCOBJ_CREATE_SIGNALED comment -- and is
      * handled entirely inside ntasi_kmd_syncobj_create() itself. */
+    /* CREATE_SIGNALED is one of only three things that can make a binary
+     * payload read as signalled, so it is counted separately from creation
+     * itself. */
+    InterlockedIncrement(&Dev->DiagSyncobjCreateCalls);
+    if ((args->flags & NTASI_KMD_SYNCOBJ_CREATE_SIGNALED) != 0) {
+        InterlockedIncrement(&Dev->DiagSyncobjCreateSignaled);
+        /* Before the first SUBMIT this is Mesa's feature probe, which is
+         * required to create a signalled object. Counted apart so it can
+         * never again be read as a fence that arrived signalled. */
+        if (InterlockedCompareExchange(&Dev->DiagSubmitIoctlEntries, 0, 0) == 0)
+            InterlockedIncrement(&Dev->DiagSyncobjCreateSignaledPreSubmit);
+    }
     WdfSpinLockAcquire(Dev->SyncLock);
+    /* The outer ioctl gate runs before this lock and another client's
+     * destroy/reaper can poison while CREATE waits here.  Recheck under the
+     * same lock that publishes identity-detach failure, closing that ABA
+     * window before the bounded store may recycle a numeric slot. */
+    if (InterlockedCompareExchange(
+            &Dev->CompletionPathPoisoned, 0, 0) != 0) {
+        WdfSpinLockRelease(Dev->SyncLock);
+        WdfRequestComplete(Request, STATUS_DEVICE_REMOVED);
+        return STATUS_DEVICE_REMOVED;
+    }
     rc = ntasi_kmd_syncobj_create(&Dev->SyncStore, NTASI_KMD_SYNCOBJ_UNTYPED, args->flags, &handle);
     WdfSpinLockRelease(Dev->SyncLock);
     if (rc != NTASI_KMD_SYNCOBJ_OK) {
@@ -145,6 +226,7 @@ AgxkmdIoctlSyncobjDestroy(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileC
     NTSTATUS status;
     size_t len;
     uint32_t i;
+    int forgetRc;
     int rc;
 
     status = WdfRequestRetrieveInputBuffer(Request, sizeof(*args), (PVOID *)&args, &len);
@@ -165,15 +247,24 @@ AgxkmdIoctlSyncobjDestroy(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileC
     rc = ntasi_kmd_syncobj_destroy(&Dev->SyncStore, args->handle);
     if (rc == NTASI_KMD_SYNCOBJ_OK) {
         WdfSpinLockAcquire(Dev->AsyncLock);
-        if (agxkmd_async_forget_handle(
-                &Dev->AsyncBridge, &Dev->AsyncFences,
-                args->handle) != AGXKMD_ASYNC_OK)
+        forgetRc = agxkmd_async_forget_handle(
+            &Dev->AsyncBridge, &Dev->AsyncFences, args->handle);
+        if (forgetRc != AGXKMD_ASYNC_OK) {
+            AgxkmdSyncobjPoisonIdentityFailure(
+                Dev, args->handle, forgetRc);
             rc = NTASI_KMD_SYNCOBJ_ERR_ARGUMENT;
+        }
         WdfSpinLockRelease(Dev->AsyncLock);
+    } else if (rc == NTASI_KMD_SYNCOBJ_ERR_BUSY) {
+        /* Match DRM handle lifetime: detach this file's handle now while the
+         * device-owned slot and async identity remain alive for retained GPU
+         * outputs or pending waits.  Completion/wait release reaps the slot;
+         * returning BUSY here makes Mesa assert during ordinary teardown. */
+        Dev->DeferredSyncDestroyMask |=
+            UINT64_C(1) << (args->handle - 1u);
+        rc = NTASI_KMD_SYNCOBJ_OK;
     }
     WdfSpinLockRelease(Dev->SyncLock);
-    if (rc == NTASI_KMD_SYNCOBJ_OK)
-        AgxkmdSyncWaitService(Dev);
     if (rc != NTASI_KMD_SYNCOBJ_OK) {
         status = AgxkmdNtStatusFromSyncStatus(rc);
         WdfRequestComplete(Request, status);
@@ -188,14 +279,21 @@ AgxkmdIoctlSyncobjDestroy(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileC
         }
     }
 
+    /* Remove file ownership before any waiter completion/reap can free and
+     * recycle the numeric slot.  A concurrent request from this file must
+     * never inherit access to another client's newly allocated object. */
+    AgxkmdSyncWaitService(Dev);
+
     WdfRequestComplete(Request, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
-/* Shared body for SIGNAL/RESET.  Binary payload replacement must not race an
- * armed GPU output, and a late bad handle must not leave an earlier array
- * element changed.  Therefore the complete array is preflighted under the
- * canonical SyncLock -> AsyncLock order before the first mutation. */
+/* Shared body for SIGNAL/RESET. A late bad handle must not leave an earlier
+ * array element changed, so the complete array is preflighted under the
+ * canonical SyncLock -> AsyncLock order before the first mutation. SIGNAL
+ * still excludes an armed GPU output. RESET is the Vulkan consumption
+ * operation and deliberately replaces the handle payload while the already-
+ * captured immutable producer fence remains retained. */
 static NTSTATUS
 AgxkmdSyncobjArrayApply(PAGXKMD_DEVICE_CONTEXT Dev,
                          PAGXKMD_FILE_CONTEXT FileCtx, WDFREQUEST Request,
@@ -233,13 +331,16 @@ AgxkmdSyncobjArrayApply(PAGXKMD_DEVICE_CONTEXT Dev,
     WdfSpinLockAcquire(Dev->SyncLock);
     WdfSpinLockAcquire(Dev->AsyncLock);
 
-    /* Transactional validation pass: no syncobj or async binding has been
-     * changed if any handle is invalid, wrong-kind, or still retained by a
-     * submission. The same gate covers SIGNAL, RESET, and is shared with the
-     * transfer-destination path below. */
+    /* Transactional validation pass: no syncobj or async binding has changed
+     * if any handle is invalid or wrong-kind. SIGNAL also rejects a retained
+     * output; RESET does not, because consuming a submitted binary wait is
+     * exactly the operation which detaches that old payload from the handle. */
     for (i = 0; i < args->count_handles; i++) {
-        int rc = agxkmd_async_binary_mutation_preflight(
-            &Dev->SyncStore, handlesLocal[i]);
+        int rc = Reset ?
+            agxkmd_async_binary_reset_preflight(
+                &Dev->SyncStore, handlesLocal[i]) :
+            agxkmd_async_binary_mutation_preflight(
+                &Dev->SyncStore, handlesLocal[i]);
 
         if (rc != AGXKMD_ASYNC_OK) {
             status = AgxkmdNtStatusFromAsyncStatus(rc);
@@ -313,6 +414,8 @@ AgxkmdSyncobjArrayUnlock:
 NTSTATUS
 AgxkmdIoctlSyncobjSignal(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, WDFREQUEST Request)
 {
+    /* The only userspace route to binary_signaled = true. */
+    InterlockedIncrement(&Dev->DiagSyncobjSignalCalls);
     return AgxkmdSyncobjArrayApply(
         Dev, FileCtx, Request, FALSE);
 }
@@ -320,6 +423,10 @@ AgxkmdIoctlSyncobjSignal(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCt
 NTSTATUS
 AgxkmdIoctlSyncobjReset(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, WDFREQUEST Request)
 {
+    /* vkResetFences lands here. If this never increments while vkcompute's
+     * --repeat loop calls it every round, the reset is not reaching the
+     * driver at all. */
+    InterlockedIncrement(&Dev->DiagSyncobjResetCalls);
     return AgxkmdSyncobjArrayApply(
         Dev, FileCtx, Request, TRUE);
 }
@@ -328,6 +435,8 @@ NTSTATUS
 AgxkmdIoctlSyncobjTimelineSignal(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx,
                                   WDFREQUEST Request)
 {
+    InterlockedIncrement(&Dev->DiagSyncobjTimelineSignalCalls);
+
     struct ntasi_kmd_uapi_syncobj_timeline_array *args;
     NTSTATUS status;
     size_t len;
@@ -550,12 +659,100 @@ AgxkmdSyncobjWaitEvaluate(PAGXKMD_DEVICE_CONTEXT Dev, WDFREQUEST Request,
     int rc;
     NTSTATUS status;
 
+    /* Counted before validation, like every other path counter here. */
+    InterlockedIncrement(&Dev->DiagWaitEvalEntries);
+
     deadlineNanoseconds = timeoutNanoseconds == INT64_MAX ? UINT64_MAX :
         (timeoutNanoseconds <= 0 ? 0 : (uint64_t)timeoutNanoseconds);
     WdfSpinLockAcquire(Dev->SyncLock);
     rc = ntasi_kmd_syncobj_wait_begin(&Dev->SyncStore, points, count, flags,
                                         NTASI_KMD_SYNCOBJ_TIMEOUT_INFINITE, &waiterId,
                                         &result, outFirstIndex);
+    /*
+     * Classify every outcome, and on the FIRST inline satisfaction capture
+     * the whole object state HERE -- inside the same SyncLock hold that the
+     * evaluator ran under. Re-reading it after the unlock would describe a
+     * later moment and could be perfectly consistent while the satisfying
+     * state was something else; that class of "measurement taken next to the
+     * thing rather than at it" is what this project keeps paying for.
+     *
+     * Read-only: it copies out of the store and mutates nothing.
+     */
+    if (rc != NTASI_KMD_SYNCOBJ_OK) {
+        InterlockedIncrement(&Dev->DiagWaitEvalError);
+    } else {
+        switch (result) {
+        case NTASI_KMD_SYNCOBJ_WAIT_SATISFIED: {
+            /*
+             * Split at the first SUBMIT, and capture ONLY post-submit.
+             *
+             * Mesa's vk_drm_syncobj_get_type_from_provider() probes this KMD
+             * at device init: create(CREATE_SIGNALED), wait(timeout 0,
+             * WAIT_ALL), destroy. That wait MUST be satisfied inline or Mesa
+             * drops VK_SYNC_FEATURE_CPU_WAIT and vkWaitForFences stops
+             * working. It is required behaviour, it always happens first, and
+             * capturing it is what made the previous build report a correct
+             * probe as the defect. A wait satisfied before any work has ever
+             * been submitted cannot be a fence reporting GPU progress.
+             */
+            LONG submits =
+                InterlockedCompareExchange(&Dev->DiagSubmitIoctlEntries, 0, 0);
+
+            InterlockedIncrement(&Dev->DiagWaitEvalSatisfied);
+            InterlockedIncrement(submits == 0 ?
+                                     &Dev->DiagWaitEvalSatisfiedPreSubmit :
+                                     &Dev->DiagWaitEvalSatisfiedPostSubmit);
+            if (submits != 0 &&
+                InterlockedCompareExchange(&Dev->DiagInlineClaim, 1, 0) == 0) {
+                uint32_t idx = (flags & NTASI_KMD_SYNCOBJ_WAIT_ALL) != 0 ?
+                    0u : (outFirstIndex != NULL ? *outFirstIndex : 0u);
+                uint32_t handle =
+                    idx < count ? points[idx].handle : 0u;
+
+                Dev->DiagInlineWait.SubmitEntriesAtCapture =
+                    (uint32_t)submits;
+                Dev->DiagInlineWait.FromTimelineIoctl =
+                    kind == NTASI_AGX_SYNC_WAIT_TIMELINE ? 1u : 0u;
+                Dev->DiagInlineWait.Handle = handle;
+                Dev->DiagInlineWait.Count = count;
+                Dev->DiagInlineWait.Flags = flags;
+                Dev->DiagInlineWait.FirstIndex = idx;
+                Dev->DiagInlineWait.RequestedPoint =
+                    idx < count ? points[idx].point : 0u;
+                Dev->DiagInlineWait.TimeoutNanoseconds = timeoutNanoseconds;
+                if (handle != 0 &&
+                    handle <= NTASI_KMD_SYNCOBJ_MAX_OBJECTS) {
+                    const struct ntasi_kmd_syncobj_object_state *obj =
+                        &Dev->SyncStore.objects[handle - 1u];
+
+                    Dev->DiagInlineWait.ObjInUse = obj->in_use ? 1u : 0u;
+                    Dev->DiagInlineWait.ObjKind = (uint32_t)obj->kind;
+                    Dev->DiagInlineWait.BinarySignaled =
+                        obj->binary_signaled ? 1u : 0u;
+                    Dev->DiagInlineWait.SubmissionRefs = obj->submission_refs;
+                    Dev->DiagInlineWait.SignaledPoint = obj->signaled_point;
+                    Dev->DiagInlineWait.SubmittedPoint = obj->submitted_point;
+                }
+                /* Published last: a half-written record must never read as
+                 * a complete one. */
+                Dev->DiagInlineWait.Valid = 1u;
+            }
+            break;
+        }
+        case NTASI_KMD_SYNCOBJ_WAIT_PENDING:
+            InterlockedIncrement(&Dev->DiagWaitEvalPending);
+            break;
+        case NTASI_KMD_SYNCOBJ_WAIT_TIMEOUT:
+            InterlockedIncrement(&Dev->DiagWaitEvalTimeout);
+            break;
+        case NTASI_KMD_SYNCOBJ_WAIT_FAILED:
+            InterlockedIncrement(&Dev->DiagWaitEvalError);
+            break;
+        default:
+            InterlockedIncrement(&Dev->DiagWaitEvalEnoent);
+            break;
+        }
+    }
     if (rc == NTASI_KMD_SYNCOBJ_OK &&
         result == NTASI_KMD_SYNCOBJ_WAIT_PENDING) {
         status = AgxkmdSyncWaitPendLocked(
@@ -589,6 +786,9 @@ AgxkmdSyncobjWaitEvaluate(PAGXKMD_DEVICE_CONTEXT Dev, WDFREQUEST Request,
     }
 
     switch (result) {
+    case NTASI_KMD_SYNCOBJ_WAIT_FAILED:
+        WdfRequestComplete(Request, STATUS_DEVICE_HARDWARE_ERROR);
+        return STATUS_DEVICE_HARDWARE_ERROR;
     case NTASI_KMD_SYNCOBJ_WAIT_SATISFIED:
         if ((flags & NTASI_KMD_SYNCOBJ_WAIT_ALL) == 0) {
             if (kind == NTASI_AGX_SYNC_WAIT_TIMELINE) {
@@ -634,6 +834,12 @@ AgxkmdSyncobjWaitEvaluate(PAGXKMD_DEVICE_CONTEXT Dev, WDFREQUEST Request,
 NTSTATUS
 AgxkmdIoctlSyncobjWait(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx, WDFREQUEST Request)
 {
+    /* Counted before validation: this is what separates "the wait ioctl was
+     * satisfied inline" from "the wait ioctl was never issued". The v1
+     * counters could not tell those apart, and they are entirely different
+     * bugs. */
+    InterlockedIncrement(&Dev->DiagSyncobjWaitIoctlEntries);
+
     struct ntasi_kmd_uapi_syncobj_wait *args;
     NTSTATUS status;
     size_t len;
@@ -699,6 +905,8 @@ NTSTATUS
 AgxkmdIoctlSyncobjTimelineWait(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx,
                                 WDFREQUEST Request)
 {
+    InterlockedIncrement(&Dev->DiagSyncobjTimelineWaitIoctlEntries);
+
     struct ntasi_kmd_uapi_syncobj_timeline_wait *args;
     NTSTATUS status;
     size_t len;

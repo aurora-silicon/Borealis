@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Thu, 6 Aug 2026 12:00:00 -0400
+Subject: [PATCH] asahi/win: verify GPU VA -> BO physical page after every
+ bind, and retire the aliasing detector
+
+Two changes, both about telling the truth after a round of not doing so.
+
+1. RETIRE THE ALIAS DETECTOR added in 0016. It was wrong. It compared each
+   GEM_MMAP result against the previous call's and declared a "kernel-side
+   GEM_MMAP defect" when two handles produced one address -- but GEM_MUNMAP
+   releases the user VA, and Windows hands the freed 64 KiB slot straight
+   back to the next mapping, so a caller that maps and unmaps serially is
+   SUPPOSED to see the same address repeatedly. vkcompute's make_buffer did
+   exactly that. The detector fired on healthy runs, sent three people after
+   a kernel bug that did not exist, and its text leaked into unrelated
+   captures. Aliasing is only observable while mappings are simultaneously
+   live, which this function cannot see one call at a time; the probe now
+   checks it where it is checkable (gpu/vktests/vkcompute.c maps all four
+   buffers at once). The NTAGX_MMAP log line stays -- it is still the right
+   way to pair a handle with its user_va.
+
+2. ADD THE CHECK THAT WAS ACTUALLY MISSING. After every successful VM_BIND,
+   ask the KMD what the bound GPU VA really translates to
+   (AGXKMD_DIAG_UAT_QUERY_CTL, drivers/AppleAgxGpu/cores/kmd-uapi-core/
+   kmd_diag.h) and whether that is the BO's own physical page.
+
+   This is the discriminator for the live symptom: vkCmdFillBuffer runs,
+   the fence signals after a real and variable 12-16 ms (an empty command
+   buffer returns in 0.02 ms, so the completion path is measuring real GPU
+   work), and every word the CPU reads back is still its own poison. A leaf
+   PTE that is VALID but points at the wrong physical page produces exactly
+   that: the GPU writes real, mapped, non-faulting memory that simply is not
+   the buffer. Soft faults are OFF on this KMD (ioctl_params.c passes
+   soft_faults=false, so GET_PARAMS reports features=0), which means an
+   ABSENT mapping would fault rather than be dropped -- so a wrong-but-valid
+   translation is the remaining shape that stays silent.
+
+   Every comparison is made by the KMD, under one lock, against live state,
+   and arrives as a single verdict bit. Userspace only prints it. That is
+   deliberate and is the direct lesson of change 1: the previous check
+   compared two things userspace had sampled at different times.
+
+Diagnostics only; no behaviour change beyond the reporting, and the query is
+read-only in the KMD (it never writes page-table or firmware state).
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index e0a71af..e62c22b 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -59,6 +59,7 @@
+ #include <string.h>
+
+ #include "kmd_uapi.h"
++#include "kmd_diag.h"
+ #include "util/macros.h"
+
+ /*
+@@ -223,6 +224,102 @@ win_bo_alloc(struct agx_device *dev, size_t size, size_t align,
+    return bo;
+ }
+
++/*
++ * Ask the KMD what a just-bound GPU VA actually translates to, and whether
++ * that is the BO's own physical memory.
++ *
++ * WHY THE KERNEL COMPUTES THE VERDICT AND NOT US: the previous round of this
++ * investigation was derailed by a userspace check that compared two values
++ * sampled at different times and declared them aliased. Every comparison that
++ * matters here -- firmware's page-table root versus the driver's, and the
++ * leaf PTE's output page versus the BO's real page -- is made inside the KMD
++ * under one lock, against live state, and arrives as a single verdict bit.
++ * Userspace only prints it.
++ *
++ * This is the discriminator for "the GPU ran for 12-16 ms and wrote nothing":
++ * a VALID leaf pointing at the WRONG physical page is a write to real,
++ * mapped, non-faulting memory that the CPU simply cannot see -- which looks
++ * identical to a dead GPU from every other vantage point.
++ */
++static void
++ntagx_uat_verify(struct agx_device *dev, const struct drm_asahi_gem_bind_op *op)
++{
++   struct agxkmd_diag_uat_query q = {
++      .vm_id = dev->vm_id,
++      .bo_handle = op->handle,
++      .gpu_va = op->addr,
++      .bo_offset = op->offset,
++   };
++   DWORD returned = 0;
++
++   if (!DeviceIoControl((HANDLE)dev->hdev, (DWORD)AGXKMD_DIAG_UAT_QUERY_CTL,
++                        &q, sizeof(q), &q, sizeof(q), &returned, NULL) ||
++       returned != sizeof(q)) {
++      /* An older KMD without the diagnostic returns ERROR_INVALID_FUNCTION /
++       * ERROR_NOT_SUPPORTED. Say so once rather than implying a bind fault. */
++      static bool complained;
++      if (!complained) {
++         complained = true;
++         fprintf(stderr,
++                 "NTAGX_UAT: diagnostic unavailable (win32 error %lu) -- KMD "
++                 "predates AGXKMD_DIAG_UAT_QUERY_CTL; bind itself succeeded\n",
++                 (unsigned long)GetLastError());
++      }
++      return;
++   }
++
++   bool pa_ok = (q.flags & AGXKMD_DIAG_F_BO_PA_MATCH) != 0;
++   bool root_ok = (q.flags & AGXKMD_DIAG_F_TTBAT_ROOT_MATCH) != 0;
++   bool leaf_ok = (q.flags & AGXKMD_DIAG_F_LEAF_VALID) != 0;
++
++   if (ntagx_bo_log_enabled()) {
++      fprintf(stderr,
++              "NTAGX_UAT: vm=%u handle=%u gpu_va=0x%" PRIx64 " pte=0x%" PRIx64
++              " pa=0x%" PRIx64 " bo_pa=0x%" PRIx64 " ctx_root=0x%" PRIx64
++              " ttbat_root=0x%" PRIx64 " asid=%u levels=%u perm=0x%x "
++              "flags=0x%x walk=%d %s\n",
++              (unsigned)q.vm_id, (unsigned)q.bo_handle, q.gpu_va, q.leaf_pte,
++              q.translated_pa, q.bo_expected_pa, q.context_root_pa,
++              q.ttbat_root_pa, (unsigned)q.ttbat_asid,
++              (unsigned)q.walk_level_count, (unsigned)q.gpu_perm,
++              (unsigned)q.flags, (int)q.walk_status,
++              (pa_ok && root_ok) ? "OK" : "PROBLEM");
++   }
++
++   /* Unconditional, because a wrong translation is never acceptable and is
++    * invisible everywhere else. Once per process: the failure is systematic. */
++   static bool reported;
++   if (!(pa_ok && root_ok && leaf_ok) && !reported) {
++      reported = true;
++      fprintf(stderr,
++              "NTAGX FATAL: GPU VA 0x%" PRIx64 " (vm %u, handle %u) does not "
++              "resolve to that BO's memory.\n",
++              q.gpu_va, (unsigned)q.vm_id, (unsigned)q.bo_handle);
++      if (!leaf_ok)
++         fprintf(stderr,
++                 "  no valid leaf PTE (walk reached %u level(s), status %d): "
++                 "the GPU has no mapping here at all.\n",
++                 (unsigned)q.walk_level_count, (int)q.walk_status);
++      else if (!pa_ok)
++         fprintf(stderr,
++                 "  leaf is VALID but points at 0x%" PRIx64 " while the BO's "
++                 "own page is 0x%" PRIx64 ". The GPU is writing real, mapped, "
++                 "non-faulting memory that is NOT this buffer -- work runs, "
++                 "time passes, and the CPU sees nothing.\n",
++                 q.translated_pa, q.bo_expected_pa);
++      if (!root_ok)
++         fprintf(stderr,
++                 "  firmware TTBAT root 0x%" PRIx64 " != driver page-table "
++                 "root 0x%" PRIx64 ": the firmware is walking tables the "
++                 "driver does not maintain.\n",
++                 q.ttbat_root_pa, q.context_root_pa);
++      if (!(q.flags & AGXKMD_DIAG_F_SOFT_FAULTS))
++         fprintf(stderr,
++                 "  soft faults are OFF, so an absent mapping would fault "
++                 "rather than be dropped silently.\n");
++   }
++}
++
+ static int
+ win_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+             uint32_t count)
+@@ -237,6 +334,12 @@ win_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+    int ret = ntagx_ioctl(dev->hdev, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
+    if (ret) {
+       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed\n");
++      return ret;
++   }
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (!(ops[i].flags & DRM_ASAHI_BIND_UNBIND))
++         ntagx_uat_verify(dev, &ops[i]);
+    }
+
+    return ret;
+@@ -277,38 +380,26 @@ win_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
+    }
+
+    /*
+-    * ALIAS DETECTOR -- unconditional, and deliberately so.
++    * NO ALIAS DETECTOR HERE, DELIBERATELY -- and this is a correction, not an
++    * omission.
+     *
+-    * MEASURED on J414s 2026-08-06: four allocations with four distinct KMD
+-    * handles and four correctly-spaced GPU VAs all mapped to ONE CPU address.
+-    * Every CPU write landed in the same 16 KiB page, the GPU wrote the pages
+-    * it was actually bound to, and the two never met -- which looked exactly
+-    * like "the GPU never ran" for three rounds of debugging.
++    * An earlier revision of this file compared each GEM_MMAP result against
++    * the previous call's and printed a fatal-looking "kernel-side GEM_MMAP
++    * defect" when two handles produced one address. That check was WRONG and
++    * its verdict has been retired: GEM_MUNMAP releases the user VA, and
++    * Windows hands the freed 64 KiB slot straight back to the next mapping,
++    * so a caller that maps and unmaps serially -- which vkMapMemory /
++    * vkUnmapMemory callers routinely do -- is SUPPOSED to see the same
++    * address repeatedly. The check fired on healthy runs, its text leaked
++    * into unrelated captures, and it cost a debugging round on its own.
+     *
+-    * GEM_MMAP returning the same user_va for a different handle is always
+-    * wrong: distinct BOs are distinct memory. Mesa cannot repair it, but it
+-    * must never again fail silently, so this is not gated on a debug flag.
+-    * One slot is enough -- the failure mode is systematic, not occasional.
++    * Aliasing is only observable while the mappings are simultaneously live,
++    * which is a property of the caller's map/unmap discipline and not
++    * something this function can see one call at a time. The probe checks it
++    * where it is actually checkable (gpu/vktests/vkcompute.c maps all four
++    * buffers at once before comparing). Do not reintroduce a per-call
++    * version here.
+     */
+-   static void *last_va;
+-   static uint32_t last_handle;
+-   static bool warned;
+-
+-   if (bo->_map != NULL && bo->_map == last_va &&
+-       bo->uapi_handle != last_handle && !warned) {
+-      warned = true;
+-      fprintf(stderr,
+-              "NTAGX FATAL: GEM_MMAP returned the same user_va %p for handle "
+-              "%u and handle %u. Distinct BOs are sharing one CPU mapping, so "
+-              "CPU reads and writes cannot see GPU results and vice versa. "
+-              "This is a kernel-side GEM_MMAP defect (the handle is being "
+-              "ignored or a single window is being handed out repeatedly), "
+-              "not a userspace one -- the winsys passes bo->uapi_handle "
+-              "per call.\n",
+-              bo->_map, (unsigned)last_handle, (unsigned)bo->uapi_handle);
+-   }
+-   last_va = bo->_map;
+-   last_handle = bo->uapi_handle;
+ }
+
+ static ssize_t

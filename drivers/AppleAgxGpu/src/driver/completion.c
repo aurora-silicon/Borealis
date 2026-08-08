@@ -22,7 +22,21 @@
 
 #define AGXKMD_SUBMISSION_ARM_POOL_TAG 'ASGA'
 #define AGXKMD_EVENT_DRAIN_POOL_TAG 'DSGA'
-#define AGXKMD_MAILBOX_SERVICE_LIMIT 1024u
+#define AGXKMD_COMPLETION_POOL_TAG 'CSGA'
+#define AGXKMD_RECORD_POISON(_reason, _status, _rc)                    \
+    do {                                                               \
+        if (poisonReason == APPLE_AGX_GPU_COMPLETION_POISON_NONE) {    \
+            poisonReason = (_reason);                                  \
+            poisonStatus = (_status);                                  \
+            poisonRc = (int32_t)(_rc);                                 \
+        }                                                              \
+    } while (0)
+
+#define AGXKMD_GOTO_POISON(_reason, _status, _rc)                      \
+    do {                                                               \
+        AGXKMD_RECORD_POISON((_reason), (_status), (_rc));             \
+        goto poison;                                                   \
+    } while (0)
 
 _Static_assert((int)NTASI_AGX_QUEUE_SYNC_BINARY ==
                    (int)NTASI_KMD_SYNCOBJ_BINARY,
@@ -30,6 +44,17 @@ _Static_assert((int)NTASI_AGX_QUEUE_SYNC_BINARY ==
 _Static_assert((int)NTASI_AGX_QUEUE_SYNC_TIMELINE ==
                    (int)NTASI_KMD_SYNCOBJ_TIMELINE,
                "timeline completion kind drift");
+_Static_assert((int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_DUP_TOKEN ==
+                   (int)APPLE_AGX_GPU_OWNER_FAILURE_DUP_TOKEN &&
+               (int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_NOT_FOUND ==
+                   (int)APPLE_AGX_GPU_OWNER_FAILURE_NOT_FOUND &&
+               (int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_IDENTITY_MISMATCH ==
+                   (int)APPLE_AGX_GPU_OWNER_FAILURE_IDENTITY_MISMATCH &&
+               (int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_BAD_STATE ==
+                   (int)APPLE_AGX_GPU_OWNER_FAILURE_BAD_STATE &&
+               (int)NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_TERMINAL_OUTCOME_MISMATCH ==
+                   (int)APPLE_AGX_GPU_OWNER_FAILURE_TERMINAL_OUTCOME_MISMATCH,
+               "portable and registry owner failure reasons drift");
 
 static NTSTATUS
 AgxkmdOwnerStatus(int Rc)
@@ -286,10 +311,20 @@ AgxkmdCompletionOwnerQueryArmed(
     return status;
 }
 
+/*
+ * FromHardwareEvent is DIAGNOSTIC ONLY and changes no behaviour. It records
+ * which mechanism signalled the output syncobjs, because the syncobj is
+ * signalled identically whether a firmware completion event retired the work
+ * or a host-side failure/recovery path manufactured a terminal outcome -- and
+ * Mesa cannot tell those apart from the fence. It is passed explicitly rather
+ * than inferred from OutHardwareToken != NULL so that a future caller cannot
+ * silently mislabel itself.
+ */
 static NTSTATUS
 AgxkmdCompletionDispatchNextOutcomeInternal(
     PAGXKMD_DEVICE_CONTEXT Dev, BOOLEAN *OutSucceeded,
-    enum ntasi_agx_queue_fault *OutFault, uint64_t *OutHardwareToken)
+    enum ntasi_agx_queue_fault *OutFault, uint64_t *OutHardwareToken,
+    BOOLEAN FromHardwareEvent)
 {
     struct ntasi_agx_queue_outcome outcome;
     struct ntasi_agx_queue_outcome taken;
@@ -301,6 +336,10 @@ AgxkmdCompletionDispatchNextOutcomeInternal(
     uint32_t i;
     BOOLEAN enqueueWorkItem = FALSE;
     int rc;
+
+    /* Before validation, so an entry that is rejected still counts. */
+    if (Dev != NULL)
+        InterlockedIncrement(&Dev->DiagOutcomeDispatchEntries);
 
     if (Dev == NULL || OutSucceeded == NULL || OutFault == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -347,15 +386,24 @@ AgxkmdCompletionDispatchNextOutcomeInternal(
         outputs[i].handle = outcome.out_syncs[i].handle;
         outputs[i].point = outcome.out_syncs[i].point;
     }
+    if (outcome.out_sync_count != 0)
+        InterlockedIncrement(&Dev->DiagOutputSignalCalls);
     if (outcome.out_sync_count != 0 &&
-        ntasi_kmd_syncobj_output_signal_many(
-            &Dev->SyncStore, outputs, outcome.out_sync_count) !=
+        ntasi_kmd_syncobj_output_complete_many(
+            &Dev->SyncStore, outputs, outcome.out_sync_count,
+            outcome.succeeded) !=
             NTASI_KMD_SYNCOBJ_OK) {
         /* Owner is already TERMINAL, but the queue outcome is retained.
          * Retrying this dispatcher is therefore lossless. */
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto unlock;
     }
+    /* Past this point the output syncobjs ARE signalled -- this is the exact
+     * instant the user-visible fence becomes satisfiable. Attribute it. */
+    if (outcome.out_sync_count != 0)
+        InterlockedIncrement(FromHardwareEvent ?
+                                 &Dev->DiagOutcomeSignalsHardware :
+                                 &Dev->DiagOutcomeSignalsHost);
     rc = ntasi_agx_queue_take_outcome(&Dev->SubmissionStore, &taken);
     if (rc != NTASI_AGX_QUEUE_OK || taken.token != outcome.token) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -398,8 +446,33 @@ AgxkmdCompletionDispatchNextOutcomeInternal(
         bit = UINT64_C(1) << (handle - 1u);
         if ((Dev->DeferredSyncDestroyMask & bit) != 0 &&
             ntasi_kmd_syncobj_destroy(&Dev->SyncStore, handle) ==
-                NTASI_KMD_SYNCOBJ_OK)
+                NTASI_KMD_SYNCOBJ_OK) {
+            int forgetRc;
+
+            /* Match the immediate FileClose destruction path: releasing the
+             * numeric syncobj slot must also remove its AsyncBridge identity
+             * before another process can reuse that handle.  SyncLock ->
+             * AsyncLock is the canonical order used by every sync mutation.
+             * A failure after destroy is fail-closed: retaining the mask and
+             * rejecting this completion prevents stale payload association
+             * from silently crossing into a reused handle. */
+            WdfSpinLockAcquire(Dev->AsyncLock);
+            forgetRc = agxkmd_async_forget_handle(
+                &Dev->AsyncBridge, &Dev->AsyncFences, handle);
+            WdfSpinLockRelease(Dev->AsyncLock);
+            if (forgetRc != AGXKMD_ASYNC_OK) {
+                /* Close the destroy->identity ABA before dropping SyncLock.
+                 * SYNCOBJ_CREATE rechecks this latch under the same lock, so
+                 * no other file can recycle the freed numeric slot while its
+                 * stale AsyncBridge identity remains reachable. */
+                (VOID)InterlockedExchange(
+                    &Dev->CompletionPathPoisoned, 1);
+                Dev->FirmwareBooted = FALSE;
+                status = STATUS_DEVICE_CONFIGURATION_ERROR;
+                goto unlock;
+            }
             Dev->DeferredSyncDestroyMask &= ~bit;
+        }
     }
     *OutSucceeded = outcome.succeeded ? TRUE : FALSE;
     *OutFault = outcome.fault;
@@ -426,24 +499,50 @@ AgxkmdCompletionDispatchNextOutcome(
      * lock is already held. It owns scheduler cleanup itself and therefore
      * deliberately does not request the hardware-tail token. */
     return AgxkmdCompletionDispatchNextOutcomeInternal(
-        Dev, OutSucceeded, OutFault, NULL);
+        Dev, OutSucceeded, OutFault, NULL, FALSE);
 }
 
 static NTSTATUS
 AgxkmdCompletionDispatchAllHardwareOutcomesLocked(
-    PAGXKMD_DEVICE_CONTEXT Dev)
+    PAGXKMD_DEVICE_CONTEXT Dev, BOOLEAN FromHardwareEvent,
+    BOOLEAN *OutObserved, BOOLEAN *OutSucceeded,
+    enum ntasi_agx_queue_fault *OutFault)
 {
+    BOOLEAN observed = FALSE;
+    BOOLEAN allSucceeded = TRUE;
+    enum ntasi_agx_queue_fault firstFault = NTASI_AGX_QUEUE_FAULT_NONE;
+
     for (;;) {
         BOOLEAN succeeded;
         enum ntasi_agx_queue_fault fault;
         uint64_t hardwareToken;
         NTSTATUS status = AgxkmdCompletionDispatchNextOutcomeInternal(
-            Dev, &succeeded, &fault, &hardwareToken);
+            Dev, &succeeded, &fault, &hardwareToken, FromHardwareEvent);
 
-        if (status == STATUS_NOT_FOUND)
+        if (status == STATUS_NOT_FOUND) {
+            if (OutObserved != NULL)
+                *OutObserved = observed;
+            if (OutSucceeded != NULL)
+                *OutSucceeded = allSucceeded;
+            if (OutFault != NULL)
+                *OutFault = firstFault;
             return STATUS_SUCCESS;
-        if (!NT_SUCCESS(status))
+        }
+        if (!NT_SUCCESS(status)) {
+            if (OutObserved != NULL)
+                *OutObserved = observed;
+            if (OutSucceeded != NULL)
+                *OutSucceeded = allSucceeded;
+            if (OutFault != NULL)
+                *OutFault = firstFault;
             return status;
+        }
+        observed = TRUE;
+        if (!succeeded) {
+            allSucceeded = FALSE;
+            if (firstFault == NTASI_AGX_QUEUE_FAULT_NONE)
+                firstFault = fault;
+        }
         status = AgxkmdAsyncSubmissionCompleteHardwareLocked(
             Dev, hardwareToken, succeeded, fault,
             succeeded ? STATUS_SUCCESS : AgxkmdHardwareOutcomeStatus(fault));
@@ -452,6 +551,12 @@ AgxkmdCompletionDispatchAllHardwareOutcomesLocked(
                 DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                 "AppleAgxGpu: async hardware-tail completion failed for "
                 "token 0x%llx: 0x%08lx\n", hardwareToken, (ULONG)status);
+            if (OutObserved != NULL)
+                *OutObserved = observed;
+            if (OutSucceeded != NULL)
+                *OutSucceeded = allSucceeded;
+            if (OutFault != NULL)
+                *OutFault = firstFault;
             return status;
         }
     }
@@ -673,6 +778,10 @@ AgxkmdEvtCompletionWorkItem(_In_ WDFWORKITEM WorkItem)
             WdfSpinLockRelease(devCtx->SubmissionLock);
             return;
         }
+        /* SubmissionCompletionRelease drops the queue-memory completion
+         * reference.  A dead file's queue may have been waiting on exactly
+         * this final reference before its mappings can be retired. */
+        AgxkmdDeferredFileCleanupKick(devCtx);
     }
 }
 
@@ -700,7 +809,7 @@ AgxkmdEvtCompletionWorkItem(_In_ WDFWORKITEM WorkItem)
 #define AGXKMD_RECOVERY_ATTEMPT_BUDGET 8u
 #define AGXKMD_CHANNEL_RECOVERY_ATTEMPT_BUDGET 8u
 
-static BOOLEAN
+static NTSTATUS
 AgxkmdCompletionTryRecoverFirmware(PAGXKMD_DEVICE_CONTEXT Dev)
 {
     AGXKMD_RECOVERY_REPORT report;
@@ -710,26 +819,28 @@ AgxkmdCompletionTryRecoverFirmware(PAGXKMD_DEVICE_CONTEXT Dev)
     UNREFERENCED_PARAMETER(Dev);
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                "AppleAgxGpu: GPU recovery disabled at build time; wedging\n");
-    return FALSE;
+    return STATUS_NOT_SUPPORTED;
 #else
+    if (Dev == NULL)
+        return STATUS_INVALID_PARAMETER;
     if (Dev->RecoveryAttempts >= AGXKMD_RECOVERY_ATTEMPT_BUDGET) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                    "AppleAgxGpu: firmware recovery budget exhausted after %lu "
                    "attempts (%lu succeeded); wedging fail-closed\n",
                    (ULONG)Dev->RecoveryAttempts,
                    (ULONG)Dev->RecoverySuccesses);
-        return FALSE;
+        return STATUS_DEVICE_BUSY;
     }
     Dev->RecoveryAttempts++;
     status = AgxkmdRecoveryHaltResume(Dev, &report);
     if (!NT_SUCCESS(status))
-        return FALSE;
+        return status;
     Dev->RecoverySuccesses++;
-    return TRUE;
+    return STATUS_SUCCESS;
 #endif
 }
 
-static BOOLEAN
+static NTSTATUS
 AgxkmdCompletionTryRecoverChannel(PAGXKMD_DEVICE_CONTEXT Dev,
                                   uint32_t PipeType,
                                   uint64_t QueueInfoDva,
@@ -743,7 +854,7 @@ AgxkmdCompletionTryRecoverChannel(PAGXKMD_DEVICE_CONTEXT Dev,
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                    "AppleAgxGpu: ChannelError recovery budget unavailable; "
                    "wedging fail-closed\n");
-        return FALSE;
+        return Dev == NULL ? STATUS_INVALID_PARAMETER : STATUS_DEVICE_BUSY;
     }
     Dev->ChannelRecoveryAttempts++;
     status = AgxkmdRecoveryRecoverChannel(
@@ -754,14 +865,151 @@ AgxkmdCompletionTryRecoverChannel(PAGXKMD_DEVICE_CONTEXT Dev,
                    "QueueInfo 0x%llx: 0x%08lx\n",
                    (ULONG)PipeType, (unsigned long long)QueueInfoDva,
                    (ULONG)status);
-        return FALSE;
+        return status;
     }
     Dev->ChannelRecoverySuccesses++;
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
                "AppleAgxGpu: ChannelError recovery consumed for pipe %lu "
                "QueueInfo 0x%llx\n",
                (ULONG)PipeType, (unsigned long long)QueueInfoDva);
-    return TRUE;
+    return STATUS_SUCCESS;
+}
+
+static VOID
+AgxkmdCompletionCaptureApplyFailure(
+    const struct ntasi_agx_event_channel_live *Live,
+    const struct ntasi_agx_event_drain_transaction *Event,
+    enum apple_agx_gpu_completion_apply_failure_stage Stage,
+    int FailureRc,
+    struct apple_agx_gpu_completion_apply_failure_v1 *Record)
+{
+    uint32_t liveRptr = 0;
+    uint32_t liveWptr = 0;
+
+    if (Live == NULL || Event == NULL || Record == NULL ||
+        Stage == APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_NONE ||
+        Record->failure_stage !=
+            APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_NONE)
+        return;
+    RtlZeroMemory(Record, sizeof(*Record));
+    Record->owner0_slot = APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_NO_SLOT;
+    Record->owner1_slot = APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_NO_SLOT;
+    Record->queue_record_slot =
+        APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_NO_SLOT;
+    Record->failure_stage = (uint32_t)Stage;
+    Record->failure_rc = (int32_t)FailureRc;
+    Record->drain_entry_offset = Event->entry_offset;
+    Record->drain_transaction_state = Event->state;
+    Record->drain_result_kind = (uint32_t)Event->result.kind;
+    Record->drain_ring_count = Event->ring_count;
+    Record->drain_message_size = Event->message_size;
+    Record->drain_before_rptr = Event->before_rptr;
+    Record->drain_before_wptr = Event->before_wptr;
+    Record->drain_after_rptr = Event->after_rptr;
+    Record->drain_pending_count = Event->pending_count;
+    Record->drain_published_wptr = Event->published_wptr;
+    if (Live->state.data != NULL &&
+        Live->state.size >= NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t)) {
+        RtlCopyMemory(&liveRptr,
+                      Live->state.data + NTASI_AGX_CHANSTATE_RPTR,
+                      sizeof(liveRptr));
+        RtlCopyMemory(&liveWptr,
+                      Live->state.data + NTASI_AGX_CHANSTATE_WPTR,
+                      sizeof(liveWptr));
+        Record->drain_live_rptr = liveRptr;
+        Record->drain_live_wptr = liveWptr;
+        Record->drain_live_state_valid = 1u;
+    }
+}
+
+static VOID
+AgxkmdCompletionCaptureOwnerFailure(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    const struct ntasi_agx_event_completion_owner_failure *Failure,
+    struct apple_agx_gpu_completion_apply_failure_v1 *Record)
+{
+    const struct ntasi_agx_event_completion_owner_match *owner0;
+    const struct ntasi_agx_event_completion_owner_match *owner1;
+
+    /* Caller holds SubmissionLock, which freezes both portable owner records
+     * and their platform completion-pointer side table for this scalar copy. */
+    if (Dev == NULL || Failure == NULL || Record == NULL ||
+        Failure->reason ==
+            NTASI_AGX_EVENT_COMPLETION_OWNER_FAILURE_NONE)
+        return;
+    Record->action_token = Failure->action_token;
+    Record->owner_failure_reason = Failure->reason;
+    Record->action_queue_id = Failure->action_queue_id;
+    Record->action_queue_generation = Failure->action_queue_generation;
+    Record->action_kind = Failure->action_kind;
+    Record->action_fault = Failure->action_fault;
+    Record->token_match_count = Failure->token_match_count;
+
+    owner0 = &Failure->matches[0];
+    Record->owner0_token = owner0->token;
+    Record->owner0_slot = owner0->slot;
+    Record->owner0_state = owner0->state;
+    Record->owner0_queue_id = owner0->queue_id;
+    Record->owner0_queue_generation = owner0->queue_generation;
+    Record->owner0_succeeded = owner0->succeeded;
+    Record->owner0_fault = owner0->fault;
+    Record->owner0_pointer_present =
+        owner0->slot < NTASI_AGX_SUBMISSION_OWNER_MAX &&
+        Dev->SubmissionOwnerPointers[owner0->slot] != NULL ? 1u : 0u;
+
+    owner1 = &Failure->matches[1];
+    Record->owner1_token = owner1->token;
+    Record->owner1_slot = owner1->slot;
+    Record->owner1_state = owner1->state;
+    Record->owner1_queue_id = owner1->queue_id;
+    Record->owner1_queue_generation = owner1->queue_generation;
+    Record->owner1_succeeded = owner1->succeeded;
+    Record->owner1_fault = owner1->fault;
+    Record->owner1_pointer_present =
+        owner1->slot < NTASI_AGX_SUBMISSION_OWNER_MAX &&
+        Dev->SubmissionOwnerPointers[owner1->slot] != NULL ? 1u : 0u;
+
+    Record->queue_record_slot = Failure->queue_record_slot;
+    Record->queue_record_state = Failure->queue_record_state;
+    Record->queue_record_queue_id = Failure->queue_record_queue_id;
+    Record->queue_record_queue_generation =
+        Failure->queue_record_queue_generation;
+    Record->queue_record_pipe_mask = Failure->queue_record_pipe_mask;
+    Record->queue_record_pipe_done_mask =
+        Failure->queue_record_pipe_done_mask;
+    Record->queue_record_fault = Failure->queue_record_fault;
+    Record->queue_record_out_sync_count =
+        Failure->queue_record_out_sync_count;
+    for (uint32_t pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++)
+        Record->queue_record_target_stamp[pipe] =
+            Failure->queue_record_target_stamp[pipe];
+}
+
+static VOID
+AgxkmdCompletionPublishFailure(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    struct apple_agx_gpu_completion_failure_v1 *Failure,
+    enum apple_agx_gpu_completion_poison_reason PoisonReason,
+    NTSTATUS PoisonStatus, int32_t PoisonRc, NTSTATUS RecoveryStatus,
+    BOOLEAN OutcomeObserved, BOOLEAN OutcomeSucceeded,
+    enum ntasi_agx_queue_fault OutcomeFault, NTSTATUS DispatcherStatus,
+    NTSTATUS BoundaryStatus)
+{
+    if (Dev == NULL || Failure == NULL)
+        return;
+    Failure->poison_reason = (uint32_t)PoisonReason;
+    Failure->poison_status = (int32_t)PoisonStatus;
+    Failure->poison_rc = PoisonRc;
+    Failure->recovery_status = (int32_t)RecoveryStatus;
+    Failure->outcome_succeeded = OutcomeObserved ?
+        (OutcomeSucceeded ? 1u : 0u) :
+        APPLE_AGX_GPU_COMPLETION_OUTCOME_NOT_OBSERVED;
+    Failure->outcome_fault = OutcomeObserved ?
+        (uint32_t)OutcomeFault :
+        APPLE_AGX_GPU_COMPLETION_OUTCOME_NOT_OBSERVED;
+    Failure->dispatcher_status = (int32_t)DispatcherStatus;
+    Failure->boundary_status = (int32_t)BoundaryStatus;
+    AgxkmdPublishCompletionFailureTelemetry(Dev, Failure);
 }
 
 /* ==========================================================================
@@ -838,6 +1086,29 @@ AgxkmdAscTransportReadable(PAGXKMD_DEVICE_CONTEXT Dev)
            Dev->AscTransport.ops.mailbox_read64 != NULL;
 }
 
+/*
+ * Diag-query probe: is at least one ASC message sitting in the I2A hardware
+ * FIFO right now? On a machine whose mailbox interrupt never asserts
+ * (isr_entries stays 0 while firmware demonstrably runs), a PENDING answer
+ * after a submission is a firmware message -- most importantly an RX
+ * doorbell -- that no code path will ever service.
+ *
+ * ONE status-register read behind exactly the guards the ISR itself uses:
+ * transport initialised, ASC started, GFX power up, and no replay window
+ * open (mid-window the accessors answer from memory, which would be a
+ * different measurement). Consumes nothing; ntasi_asc_can_receive is a read
+ * of i2a_control with no side effects. PASSIVE_LEVEL, diag ioctl only.
+ */
+uint32_t
+AgxkmdDiagMailboxPendingSample(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    if (Dev == NULL || Dev->MailboxReplayActive ||
+        !AgxkmdAscTransportReadable(Dev))
+        return AGXKMD_DIAG_MBX_NOT_SAMPLED;
+    return ntasi_asc_can_receive(&Dev->AscTransport) ?
+        AGXKMD_DIAG_MBX_PENDING : AGXKMD_DIAG_MBX_EMPTY;
+}
+
 /* DIRQL producer. Returns FALSE when the ring is full, which the ISR reports
  * as overflow rather than silently dropping a protocol message. */
 static BOOLEAN
@@ -878,6 +1149,19 @@ AgxkmdMailboxRingPop(PAGXKMD_DEVICE_CONTEXT Dev,
     return TRUE;
 }
 
+static BOOLEAN
+AgxkmdMailboxRingPending(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    LONG head;
+    LONG tail;
+
+    if (Dev == NULL)
+        return FALSE;
+    head = InterlockedCompareExchange(&Dev->MailboxRingHead, 0, 0);
+    tail = InterlockedCompareExchange(&Dev->MailboxRingTail, 0, 0);
+    return head != tail;
+}
+
 /*
  * Feed the RTKit runtime exactly one message that the ISR already lifted off
  * the hardware FIFO.
@@ -911,6 +1195,25 @@ AgxkmdEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
     PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(device);
     uint32_t serviceCount;
     BOOLEAN queued = FALSE;
+
+    /*
+     * COUNTED FIRST, BEFORE EVERY GUARD BELOW.
+     *
+     * This is the one fact nothing else in the driver can supply: whether AIC
+     * line 1146 ever asserts. AgxkmdEvtDeviceD0EntryPostInterruptsEnabled
+     * records that IoConnectInterruptEx ACCEPTED the interrupt, which is a
+     * statement about the connect call and not about delivery -- and this
+     * machine has a documented case of exactly that gap on another device.
+     * An ISR that fires and is then rejected by any guard below must still
+     * count as fired, so this runs before all of them. InterlockedIncrement
+     * on non-paged device context memory is legal at DIRQL and cannot fail.
+     *
+     * A NULL device context cannot be counted anywhere, but it also cannot be
+     * this bug: the context is created with the WDFDEVICE and outlives every
+     * interrupt connection.
+     */
+    if (devCtx != NULL)
+        InterlockedIncrement(&devCtx->DiagIsrEntries);
 
     /*
      * Runs at DIRQL. Nothing here may allocate, map, or touch RTKit state:
@@ -955,6 +1258,7 @@ AgxkmdEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
                 NTASI_ASC_OK)
                 break;
         }
+        InterlockedIncrement(&devCtx->DiagIsrClaims);
         return TRUE;
     }
     if (!devCtx->FirmwareBooted || !devCtx->RtkitInitialized ||
@@ -976,16 +1280,26 @@ AgxkmdEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
             (VOID)InterlockedExchange(&devCtx->MailboxRingOverflow, 1);
             break;
         }
+        InterlockedIncrement(&devCtx->DiagIsrMessages);
         queued = TRUE;
     }
-    /* A non-empty level FIFO that could not be drained within a strict bound
-     * is a wedged or hostile firmware peer. */
-    if (ntasi_asc_can_receive(&devCtx->AscTransport))
-        (VOID)InterlockedExchange(&devCtx->MailboxRingOverflow, 1);
+    /* Exhausting this DIRQL budget is backpressure, not corruption.  The ASC
+     * line is level-triggered, so a FIFO that is still non-empty will invoke
+     * this ISR again; the ring deliberately retains several complete bursts
+     * while the PASSIVE owner consumes them.  MailboxRingOverflow is reserved
+     * for AgxkmdMailboxRingPush() actually refusing a message.  Treating a
+     * post-budget can_receive sample as overflow poisoned healthy adapters
+     * under ordinary present traffic even though no message had been lost. */
     if (!queued && InterlockedCompareExchange(
                        &devCtx->MailboxRingOverflow, 0, 0) == 0)
         return FALSE;
+    /* Publish work before asking KMDF for a callback.  Queue requests may be
+     * coalesced while its internal DPC/callback is already outstanding; the
+     * active sole consumer observes Pending and drains the combined batch. */
+    (VOID)InterlockedExchange(&devCtx->MailboxWorkPending, 1);
+    InterlockedIncrement(&devCtx->DiagIsrWorkItemQueues);
     WdfInterruptQueueWorkItemForIsr(Interrupt);
+    InterlockedIncrement(&devCtx->DiagIsrClaims);
     return TRUE;
 }
 
@@ -997,34 +1311,83 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
     PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(device);
     struct ntasi_agx_event_drain_transaction *event = NULL;
     struct ntasi_agx_event_completion_transaction *completion = NULL;
+    struct ntasi_agx_event_completion_owner_failure ownerFailureDiagnostic;
+    struct apple_agx_gpu_completion_failure_v1 completionFailure;
+    struct apple_agx_gpu_completion_apply_failure_v1 applyFailureTelemetry;
     uint32_t serviceCount;
     BOOLEAN terminalEventObserved = FALSE;
+    enum apple_agx_gpu_completion_poison_reason poisonReason =
+        APPLE_AGX_GPU_COMPLETION_POISON_NONE;
+    NTSTATUS poisonStatus = STATUS_SUCCESS;
+    int32_t poisonRc = 0;
+    NTSTATUS recoveryStatus = STATUS_NOT_SUPPORTED;
+    NTSTATUS dispatcherStatus = STATUS_NOT_FOUND;
+    NTSTATUS boundaryStatus = STATUS_NOT_FOUND;
+    NTSTATUS mailboxWorkLockStatus;
+    BOOLEAN outcomeObserved = FALSE;
+    BOOLEAN outcomeSucceeded = TRUE;
+    enum ntasi_agx_queue_fault outcomeFault = NTASI_AGX_QUEUE_FAULT_NONE;
 
     UNREFERENCED_PARAMETER(AssociatedObject);
+    RtlZeroMemory(&ownerFailureDiagnostic, sizeof(ownerFailureDiagnostic));
+    RtlZeroMemory(&completionFailure, sizeof(completionFailure));
+    RtlZeroMemory(&applyFailureTelemetry, sizeof(applyFailureTelemetry));
+    completionFailure.outcome_succeeded =
+        APPLE_AGX_GPU_COMPLETION_OUTCOME_NOT_OBSERVED;
+    completionFailure.outcome_fault =
+        APPLE_AGX_GPU_COMPLETION_OUTCOME_NOT_OBSERVED;
 
-    /* Runs at PASSIVE_LEVEL, one instance at a time per WDFINTERRUPT, which
-     * is the same mutual exclusion the previous passive ISR had. */
+    /* Counted before every guard below, same rule as the ISR: a drain that is
+     * entered and then declines to interpret anything (poisoned, not booted,
+     * overflowed) is a different fact from a drain that never ran. */
+    if (devCtx != NULL)
+        InterlockedIncrement(&devCtx->DiagInterruptWorkItemEntries);
+
+    /* Runs at PASSIVE_LEVEL. AutomaticSerialization is deliberately disabled
+     * for the interrupt, so KMDF may reuse this callback while an earlier one
+     * is still draining. Serialize the complete transaction explicitly: a
+     * second prepare of the same rptr would otherwise reach DRAIN_ADVANCE after
+     * the first callback moved it and report the misleading numeric -5. */
     NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
     if (devCtx == NULL || !devCtx->HardwarePresent)
         return;
     if (InterlockedCompareExchange(
-            &devCtx->CompletionPathPoisoned, 0, 0) != 0) {
-        AgxkmdMailboxRingReset(devCtx);
+            &devCtx->MailboxWorkOwner, 1, 0) != 0) {
+        /* Never park another system worker behind the sole consumer.  The
+         * owner performs a stable-empty handoff before returning. */
+        (VOID)InterlockedExchange(&devCtx->MailboxWorkPending, 1);
         return;
     }
+    mailboxWorkLockStatus = WdfWaitLockAcquire(devCtx->MailboxWorkLock, NULL);
+    if (!NT_SUCCESS(mailboxWorkLockStatus)) {
+        (VOID)InterlockedExchange(&devCtx->MailboxWorkOwner, 0);
+        return;
+    }
+
+drain_owned:
+    (VOID)InterlockedExchange(&devCtx->MailboxWorkPending, 0);
+    if (InterlockedCompareExchange(
+            &devCtx->CompletionPathPoisoned, 0, 0) != 0) {
+        AgxkmdMailboxRingReset(devCtx);
+        goto done;
+    }
     if (InterlockedCompareExchange(&devCtx->MailboxRingOverflow, 0, 0) != 0)
-        goto poison;
+        AGXKMD_GOTO_POISON(
+            APPLE_AGX_GPU_COMPLETION_POISON_MAILBOX_OVERFLOW,
+            STATUS_DEVICE_CONFIGURATION_ERROR, 1);
     if (!devCtx->FirmwareBooted || !devCtx->RtkitInitialized ||
         !devCtx->AscCpuStarted) {
         AgxkmdMailboxRingReset(devCtx);
-        return;
+        goto done;
     }
     {
         NTSTATUS initStatus =
             AgxkmdFirmwareObserveDeviceControlInitialize(devCtx);
 
         if (initStatus != STATUS_SUCCESS && initStatus != STATUS_PENDING)
-            goto poison;
+            AGXKMD_GOTO_POISON(
+                APPLE_AGX_GPU_COMPLETION_POISON_DEVICE_CONTROL,
+                initStatus, initStatus);
     }
 
     event = (struct ntasi_agx_event_drain_transaction *)ExAllocatePool2(
@@ -1034,7 +1397,10 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
             POOL_FLAG_NON_PAGED, sizeof(*completion),
             AGXKMD_EVENT_DRAIN_POOL_TAG);
     if (event == NULL || completion == NULL)
-        goto poison;
+        AGXKMD_GOTO_POISON(
+            APPLE_AGX_GPU_COMPLETION_POISON_ALLOCATION,
+            STATUS_INSUFFICIENT_RESOURCES,
+            (event == NULL ? 1 : 0) | (completion == NULL ? 2 : 0));
 
     for (serviceCount = 0; serviceCount < AGXKMD_MAILBOX_SERVICE_LIMIT;
          serviceCount++) {
@@ -1048,7 +1414,9 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
         if (rc != NTASI_RTKIT_RUNTIME_APP_MESSAGE ||
             applicationMessage.endpoint != NTASI_AGX_EP_FIRMWARE ||
             !ntasi_agx_msg_is_rx_doorbell(applicationMessage.payload))
-            goto poison;
+            AGXKMD_GOTO_POISON(
+                APPLE_AGX_GPU_COMPLETION_POISON_RTKIT_MESSAGE,
+                STATUS_DEVICE_CONFIGURATION_ERROR, rc);
 
         for (;;) {
             struct ntasi_agx_initdata_g14x_v13_5_channel_layout layout;
@@ -1064,9 +1432,11 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
             BOOLEAN holdQueueBoundaryForChannel = FALSE;
 
             RtlZeroMemory(&live, sizeof(live));
-            if (ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout) !=
-                NTASI_AGX_INITDATA_G14X_V13_5_OK)
-                goto poison;
+            rc = ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout);
+            if (rc != NTASI_AGX_INITDATA_G14X_V13_5_OK)
+                AGXKMD_GOTO_POISON(
+                    APPLE_AGX_GPU_COMPLETION_POISON_CHANNEL_LAYOUT,
+                    STATUS_DEVICE_CONFIGURATION_ERROR, rc);
             sharedRecord = &devCtx->InitdataAllocations[
                 NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED];
             channel = &layout.channels[NTASI_AGX_INITDATA_CHAN_EVENT];
@@ -1089,7 +1459,9 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                     UINT64_MAX - channel->ring_offset ||
                 sharedRecord->PrimaryDva >
                     UINT64_MAX - channel->state_offset)
-                goto poison;
+                AGXKMD_GOTO_POISON(
+                    APPLE_AGX_GPU_COMPLETION_POISON_SHARED_BACKING,
+                    STATUS_DEVICE_CONFIGURATION_ERROR, 0);
             live.channel = NTASI_AGX_CHAN_EVENT;
             live.ring.data = (uint8_t *)sharedRecord->Backing.CpuAddress +
                              channel->ring_offset;
@@ -1099,34 +1471,237 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                               channel->state_offset;
             live.state.size = channel->state_size;
             live.state.dva = sharedRecord->PrimaryDva + channel->state_offset;
-            status = AgxkmdEventMemoryPrepareFirmwareRead(
+            /* The drain's `firmware_stamps` view is the array observed_stamp
+             * is read from. Bind it to the SHARED stamps -- the array the
+             * per-slot stamp_dva points firmware at and Asahi reads
+             * completion state from (event.rs:161) -- NOT the fw-private
+             * array, whose cached CPU alias returned firmware-internal or
+             * stale values here until 0.11.0.0. */
+            status = AgxkmdEventMemoryPrepareCompletionRead(
                 devCtx, devCtx->EventMemory, &live.firmware_stamps);
             if (!NT_SUCCESS(status))
-                goto poison;
+                AGXKMD_GOTO_POISON(
+                    APPLE_AGX_GPU_COMPLETION_POISON_STAMP_PREPARE,
+                    status, status);
 
             KeMemoryBarrier();
             RtlZeroMemory(event, sizeof(*event));
+            /* Counted around the only place the Event channel is ever read.
+             * `polls` says the ring was looked at; `events` says something was
+             * in it. Zero events with non-zero polls is a firmware that never
+             * posted a completion; zero polls is a drain that never ran. */
+            InterlockedIncrement(&devCtx->DiagEventDrainPolls);
             rc = ntasi_agx_event_drain_prepare(
                 &ntasi_agx_ver_g14x, &live, event);
             if (rc == NTASI_AGX_EVENT_DRAIN_ERR_EMPTY)
                 break;
-            if (rc != NTASI_AGX_EVENT_DRAIN_OK ||
-                ntasi_agx_event_drain_interpret(
-                    &ntasi_agx_ver_g14x, &live, event) !=
-                    NTASI_AGX_EVENT_DRAIN_OK)
-                goto poison;
+            /* Every decoded Event is its own failure transaction. A normal
+             * completion earlier in this same mailbox batch must not leak its
+             * outcome/status into a later malformed or terminal Event. */
+            RtlZeroMemory(&completionFailure, sizeof(completionFailure));
+            completionFailure.outcome_succeeded =
+                APPLE_AGX_GPU_COMPLETION_OUTCOME_NOT_OBSERVED;
+            completionFailure.outcome_fault =
+                APPLE_AGX_GPU_COMPLETION_OUTCOME_NOT_OBSERVED;
+            poisonReason = APPLE_AGX_GPU_COMPLETION_POISON_NONE;
+            poisonStatus = STATUS_SUCCESS;
+            poisonRc = 0;
+            recoveryStatus = STATUS_NOT_SUPPORTED;
+            dispatcherStatus = STATUS_NOT_FOUND;
+            boundaryStatus = STATUS_NOT_FOUND;
+            outcomeObserved = FALSE;
+            outcomeSucceeded = TRUE;
+            outcomeFault = NTASI_AGX_QUEUE_FAULT_NONE;
+            InterlockedIncrement(&devCtx->DiagEventDrainEvents);
+            if (rc != NTASI_AGX_EVENT_DRAIN_OK)
+                AGXKMD_GOTO_POISON(
+                    APPLE_AGX_GPU_COMPLETION_POISON_EVENT_DECODE,
+                    STATUS_DEVICE_CONFIGURATION_ERROR, rc);
+            rc = ntasi_agx_event_drain_interpret(
+                &ntasi_agx_ver_g14x, &live, event);
+            if (rc != NTASI_AGX_EVENT_DRAIN_OK)
+                AGXKMD_GOTO_POISON(
+                    APPLE_AGX_GPU_COMPLETION_POISON_EVENT_DECODE,
+                    STATUS_DEVICE_CONFIGURATION_ERROR, rc);
 
             RtlZeroMemory(completion, sizeof(*completion));
             terminalEvent =
                 event->result.kind == NTASI_AGX_EVENT_FAULT ||
                 event->result.kind == NTASI_AGX_EVENT_TIMEOUT ||
                 event->result.kind == NTASI_AGX_EVENT_CHANNEL_ERROR;
+#if AGXKMD_DEBUG_IGNORE_TIMEOUT
+            /* A/B: the firmware posts a TIMEOUT for the present copy's slot
+             * within a second, yet the copy's stamp reaches its target. If
+             * the completion is real and merely late, ignoring the timeout
+             * should let the fence signal and vkcube present. Diagnostic
+             * only: faults and channel errors stay terminal. */
+            if (event->result.kind == NTASI_AGX_EVENT_TIMEOUT) {
+                (VOID)InterlockedIncrement(&devCtx->DiagIgnoredTimeouts);
+                terminalEvent = FALSE;
+            }
+#endif
             holdQueueBoundaryForChannel =
                 event->result.kind == NTASI_AGX_EVENT_CHANNEL_ERROR;
+            if (terminalEvent) {
+                uint32_t termKind =
+                    event->result.kind == NTASI_AGX_EVENT_FAULT ? 1u :
+                    event->result.kind == NTASI_AGX_EVENT_TIMEOUT ? 2u : 3u;
+                enum apple_agx_gpu_completion_poison_reason termReason =
+                    termKind == 1u ?
+                        APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_FAULT :
+                    termKind == 2u ?
+                        APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_TIMEOUT :
+                        APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_CHANNEL_ERROR;
+
+                AGXKMD_RECORD_POISON(
+                    termReason,
+                    termKind == 2u ? STATUS_IO_TIMEOUT :
+                                     STATUS_DEVICE_HARDWARE_ERROR,
+                    event->result.kind);
+                completionFailure.terminal_kind = termKind;
+                completionFailure.terminal_pipe_type =
+                    event->result.channel_pipe_type;
+                completionFailure.terminal_slot =
+                    event->result.channel_event_slot;
+                completionFailure.terminal_value =
+                    event->result.channel_event_value;
+                completionFailure.terminal_observed_stamp =
+                    event->result.channel_observed_stamp;
+                completionFailure.terminal_timeout_slot =
+                    event->result.timeout_slot;
+                /* G14X fault registers, sampled NOW -- recovery resumes the
+                 * firmware moments later and the halt-time state is gone. */
+                if (devCtx->SgxBase != NULL &&
+                    devCtx->SgxLength >= 0xd8d0u) {
+                    ULONG64 faultInfo = READ_REGISTER_ULONG64(
+                        (volatile ULONG64 *)(devCtx->SgxBase + 0xd8c0u));
+                    ULONG64 faultAddress = READ_REGISTER_ULONG64(
+                        (volatile ULONG64 *)(devCtx->SgxBase + 0xd8c8u));
+
+                    completionFailure.fault_info = (uint64_t)faultInfo;
+                    completionFailure.fault_address = (uint64_t)faultAddress;
+                    InterlockedExchange64(
+                        &devCtx->DiagTermFaultInfo, (LONG64)faultInfo);
+                    InterlockedExchange64(
+                        &devCtx->DiagTermFaultAddr, (LONG64)faultAddress);
+                }
+                /* v12: sticky-record the terminal event so the fault that wedges
+                 * the adapter (FirmwareBooted=FALSE) can be named without a
+                 * kernel debugger. kind: 1=FAULT, 2=TIMEOUT, 3=CHANNEL_ERROR. */
+                (VOID)InterlockedIncrement(&devCtx->DiagTermEventCount);
+                InterlockedExchange(&devCtx->DiagTermEventKind, (LONG)termKind);
+                InterlockedExchange(&devCtx->DiagTermEventPipeType,
+                                     (LONG)event->result.channel_pipe_type);
+                InterlockedExchange(&devCtx->DiagTermEventSlot,
+                                     (LONG)event->result.channel_event_slot);
+                InterlockedExchange(&devCtx->DiagTermEventValue,
+                                     (LONG)event->result.channel_event_value);
+                InterlockedExchange(&devCtx->DiagTermEventObservedStamp,
+                                     (LONG)event->result.channel_observed_stamp);
+                InterlockedExchange(&devCtx->DiagTermEventTimeoutSlot,
+                                     (LONG)event->result.timeout_slot);
+                /*
+                 * v15: sample the queue's notifier threshold and workqueue
+                 * rings HERE, while the queue is still published.
+                 *
+                 * AgxkmdQueueMemoryDiagSample refuses an unpublished runtime,
+                 * and the driver resolves this very submission moments from
+                 * now -- after which teardown unpublishes the queue and every
+                 * later probe reads all-zero with Sampled == 0, i.e. NOT
+                 * MEASURED. Without this capture the two readings that decide
+                 * "did firmware withhold the fragment's completion?" (Asahi's
+                 * notifier threshold gate, queue/mod.rs:284-330) and "did
+                 * firmware ever consume the fragment work item?" (the per-pipe
+                 * ring rptr/doneptr vs the CPU wptr) are unobservable after a
+                 * fault, which is the only time they matter.
+                 *
+                 * PASSIVE_LEVEL here (asserted at the top of this work item)
+                 * and no submission lock is held yet, so taking QueueLock is
+                 * safe and cannot invert against the SubmissionLock acquired
+                 * below. Sampled stays 0 unless the sample actually ran.
+                 */
+                {
+                    /* Prefer the RENDER's queue. Honeykrisp follows every
+                     * render with a compute copy on a DIFFERENT queue, and
+                     * that copy overwrites DiagLastSubmit.QueueId -- so using
+                     * DiagLastSubmit here sampled the compute queue and
+                     * reported the render's TA/3D rings as empty even though
+                     * the vertex had run. Fall back to the last submit only
+                     * when no render has been seen at all. */
+                    uint32_t termQueueId =
+                        devCtx->DiagLastRender.QueueId != 0 ?
+                            devCtx->DiagLastRender.QueueId :
+                            devCtx->DiagLastSubmit.QueueId;
+
+                    /* Pool-allocated, never stack: this runs on the completion
+                     * work item's stack on EVERY fault/timeout, and the sample
+                     * struct grew to ~0.6 KiB (QueueInfoWords/RingStateWords/
+                     * buffer-manager fields). A large local this deep in the
+                     * fault path is a kernel-stack-overflow (KiKernelStackException)
+                     * candidate -- keep the fault path's stack footprint tiny. */
+                    AGXKMD_QUEUE_MEMORY_DIAG_SAMPLE *termSample =
+                        (AGXKMD_QUEUE_MEMORY_DIAG_SAMPLE *)ExAllocatePool2(
+                            POOL_FLAG_NON_PAGED, sizeof(*termSample),
+                            AGXKMD_COMPLETION_POOL_TAG);
+                    if (termQueueId >= 1u &&
+                        termQueueId <= AGXKMD_MAX_QUEUES &&
+                        termSample != NULL) {
+                        WdfWaitLockAcquire(devCtx->QueueLock, NULL);
+                        if (devCtx->QueueMemory[termQueueId - 1u] != NULL) {
+                            if (NT_SUCCESS(AgxkmdQueueMemoryDiagSample(
+                                    devCtx,
+                                    devCtx->QueueMemory[termQueueId - 1u],
+                                    termSample))) {
+                                uint32_t pipe;
+
+                                for (pipe = 0;
+                                     pipe < NTASI_AGX_G14X_PIPE_COUNT;
+                                     pipe++) {
+                                    InterlockedExchange(
+                                        &devCtx->DiagTermEventWqGpuDoneptr[pipe],
+                                        (LONG)termSample->WqGpuDoneptr[pipe]);
+                                    InterlockedExchange(
+                                        &devCtx->DiagTermEventWqGpuRptr[pipe],
+                                        (LONG)termSample->WqGpuRptr[pipe]);
+                                    InterlockedExchange(
+                                        &devCtx->DiagTermEventWqCpuWptr[pipe],
+                                        (LONG)termSample->WqCpuWptr[pipe]);
+                                }
+                                InterlockedExchange(
+                                    &devCtx->DiagTermEventWqSampled,
+                                    (LONG)termSample->WqSampled);
+                                InterlockedExchange64(
+                                    &devCtx->DiagTermEventThreshold,
+                                    (LONG64)termSample->Threshold);
+                                InterlockedExchange(
+                                    &devCtx->DiagTermEventNotifierGeneration,
+                                    (LONG)termSample->NotifierGeneration);
+                                InterlockedExchange(
+                                    &devCtx->DiagTermEventNotifierCurCount,
+                                    (LONG)termSample->NotifierCurCount);
+                                InterlockedExchange(
+                                    &devCtx->DiagTermEventQueueId,
+                                    (LONG)termQueueId);
+                                /* Published last: a reader that sees a
+                                 * non-zero Sampled sees a complete record. */
+                                InterlockedExchange(
+                                    &devCtx->DiagTermEventQueueSampled,
+                                    (LONG)termSample->NotifierSampled);
+                            }
+                        }
+                        WdfWaitLockRelease(devCtx->QueueLock);
+                    }
+                    if (termSample != NULL)
+                        ExFreePool(termSample);
+                }
+            }
             status = AgxkmdCompletionAcquireSubmissionBoundary(
                 devCtx, terminalEvent);
+            boundaryStatus = status;
             if (!NT_SUCCESS(status))
-                goto poison;
+                AGXKMD_GOTO_POISON(
+                    APPLE_AGX_GPU_COMPLETION_POISON_SUBMISSION_BOUNDARY,
+                    status, status);
             WdfSpinLockAcquire(devCtx->SubmissionLock);
             if (holdQueueBoundaryForChannel &&
                 event->result.channel_event_slot <
@@ -1151,9 +1726,31 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                     channelRecoveryCandidate = channelQueueInfoDva != 0;
                 }
             }
-            rc = ntasi_agx_event_completion_prepare(
+            rc = ntasi_agx_event_completion_prepare_diagnostic(
                 event, &devCtx->SubmissionStore,
-                &devCtx->SubmissionOwners, completion);
+                &devCtx->SubmissionOwners, completion,
+                &ownerFailureDiagnostic);
+            if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
+                AgxkmdCompletionCaptureApplyFailure(
+                    &live, event,
+                    APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_PREPARE,
+                    rc, &applyFailureTelemetry);
+            if (rc == NTASI_AGX_EVENT_COMPLETION_ERR_OWNER)
+                AgxkmdCompletionCaptureOwnerFailure(
+                    devCtx, &ownerFailureDiagnostic,
+                    &applyFailureTelemetry);
+            if (terminalEvent) {
+                completionFailure.terminal_fired_count =
+                    completion->fired_count;
+                completionFailure.terminal_fired_stamp0 =
+                    completion->fired_count > 0 ?
+                        completion->observed_stamp[0] : 0;
+                InterlockedExchange(&devCtx->DiagTermEventFiredCount,
+                                     (LONG)completion->fired_count);
+                InterlockedExchange(&devCtx->DiagTermEventFiredStamp0,
+                                     (LONG)(completion->fired_count > 0 ?
+                                            completion->observed_stamp[0] : 0));
+            }
             if (rc == NTASI_AGX_EVENT_COMPLETION_OK) {
                 /* A hardware event must never revoke a host-only PREPARED
                  * transaction. That recovery needs QueueLock-owned backing;
@@ -1167,10 +1764,23 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                     }
                 }
             }
-            if (rc == NTASI_AGX_EVENT_COMPLETION_OK)
+            if (rc != NTASI_AGX_EVENT_COMPLETION_OK &&
+                applyFailureTelemetry.failure_stage ==
+                    APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_NONE)
+                AgxkmdCompletionCaptureApplyFailure(
+                    &live, event,
+                    APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_PREPARE,
+                    rc, &applyFailureTelemetry);
+            if (rc == NTASI_AGX_EVENT_COMPLETION_OK) {
                 rc = ntasi_agx_event_completion_apply(
                     event, &devCtx->SubmissionStore,
                     &devCtx->SubmissionOwners, completion);
+                if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
+                    AgxkmdCompletionCaptureApplyFailure(
+                        &live, event,
+                        APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_APPLY,
+                        rc, &applyFailureTelemetry);
+            }
             if (rc == NTASI_AGX_EVENT_COMPLETION_OK) {
                 /* Ledger mutation is now irreversible. Publish rptr only
                  * after it succeeds; any failure beyond here poisons the
@@ -1179,18 +1789,27 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                 rc = ntasi_agx_event_drain_advance(
                     &ntasi_agx_ver_g14x, &live, event);
                 KeMemoryBarrier();
+                if (rc != NTASI_AGX_EVENT_DRAIN_OK)
+                    AgxkmdCompletionCaptureApplyFailure(
+                        &live, event,
+                        APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_DRAIN_ADVANCE,
+                        rc, &applyFailureTelemetry);
             }
             WdfSpinLockRelease(devCtx->SubmissionLock);
             if (rc != NTASI_AGX_EVENT_DRAIN_OK) {
                 AgxkmdCompletionReleaseQueueBoundary(devCtx);
                 AgxkmdCompletionReleaseAsyncBoundary(devCtx);
-                goto poison;
+                AGXKMD_GOTO_POISON(
+                    APPLE_AGX_GPU_COMPLETION_POISON_COMPLETION_APPLY,
+                    STATUS_DEVICE_CONFIGURATION_ERROR, rc);
             }
-            if (ntasi_agx_event_drain_commit(event) !=
-                NTASI_AGX_EVENT_DRAIN_OK) {
+            rc = ntasi_agx_event_drain_commit(event);
+            if (rc != NTASI_AGX_EVENT_DRAIN_OK) {
                 AgxkmdCompletionReleaseQueueBoundary(devCtx);
                 AgxkmdCompletionReleaseAsyncBoundary(devCtx);
-                goto poison;
+                AGXKMD_GOTO_POISON(
+                    APPLE_AGX_GPU_COMPLETION_POISON_EVENT_COMMIT,
+                    STATUS_DEVICE_CONFIGURATION_ERROR, rc);
             }
             if (terminalEvent && !holdQueueBoundaryForChannel) {
                 /* Fault/Timeout recovery stops new async hardware publication
@@ -1209,13 +1828,21 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
              * names queue backing that must not be destroyed concurrently. */
             if (!holdQueueBoundaryForChannel)
                 AgxkmdCompletionReleaseQueueBoundary(devCtx);
-            status =
-                AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx);
-            if (!NT_SUCCESS(status)) {
+            /* TRUE: this is the only dispatch that follows a firmware Event
+             * that was drained, interpreted and applied. The two below run
+             * after a host-manufactured queue_fail_all and are labelled as
+             * such. */
+            dispatcherStatus =
+                AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx,
+                    TRUE, &outcomeObserved, &outcomeSucceeded, &outcomeFault);
+            status = dispatcherStatus;
+            if (!NT_SUCCESS(dispatcherStatus)) {
                 if (holdQueueBoundaryForChannel)
                     AgxkmdCompletionReleaseQueueBoundary(devCtx);
                 AgxkmdCompletionReleaseAsyncBoundary(devCtx);
-                goto poison;
+                AGXKMD_GOTO_POISON(
+                    APPLE_AGX_GPU_COMPLETION_POISON_OUTCOME_DISPATCH,
+                    dispatcherStatus, dispatcherStatus);
             }
 
             if (holdQueueBoundaryForChannel) {
@@ -1224,12 +1851,20 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                  * command. If the exact owner or command path is unavailable,
                  * fail the remaining live work before quiescing so no output
                  * fence can wait forever. */
-                if (channelRecoveryCandidate &&
+                recoveryStatus = channelRecoveryCandidate ?
                     AgxkmdCompletionTryRecoverChannel(
                         devCtx, channelPipeType, channelQueueInfoDva,
-                        channelEventValue)) {
+                        channelEventValue) : STATUS_NOT_FOUND;
+                InterlockedExchange(&devCtx->DiagTermEventRecoverRc,
+                                    (LONG)recoveryStatus);
+                if (NT_SUCCESS(recoveryStatus)) {
                     AgxkmdCompletionReleaseQueueBoundary(devCtx);
                     AgxkmdCompletionReleaseAsyncBoundary(devCtx);
+                    AgxkmdCompletionPublishFailure(
+                        devCtx, &completionFailure, poisonReason,
+                        poisonStatus, poisonRc, recoveryStatus,
+                        outcomeObserved, outcomeSucceeded, outcomeFault,
+                        dispatcherStatus, boundaryStatus);
                     AgxkmdAsyncSubmissionKick(devCtx);
                     continue;
                 }
@@ -1239,8 +1874,10 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                     &devCtx->SubmissionStore,
                     NTASI_AGX_QUEUE_FAULT_RESET);
                 WdfSpinLockRelease(devCtx->SubmissionLock);
-                status = AgxkmdCompletionDispatchAllHardwareOutcomesLocked(
-                    devCtx);
+                dispatcherStatus =
+                    AgxkmdCompletionDispatchAllHardwareOutcomesLocked(
+                        devCtx, FALSE, NULL, NULL, NULL);
+                status = dispatcherStatus;
                 terminalEventObserved = TRUE;
                 (VOID)InterlockedExchange(
                     &devCtx->CompletionPathPoisoned, 1);
@@ -1248,8 +1885,10 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                 AgxkmdCompletionReleaseQueueBoundary(devCtx);
                 AgxkmdCompletionReleaseAsyncBoundary(devCtx);
                 AgxkmdAsyncSubmissionKick(devCtx);
-                if (!NT_SUCCESS(status))
-                    goto poison;
+                if (!NT_SUCCESS(dispatcherStatus))
+                    AGXKMD_GOTO_POISON(
+                        APPLE_AGX_GPU_COMPLETION_POISON_CHANNEL_OUTCOME_DISPATCH,
+                        dispatcherStatus, dispatcherStatus);
                 goto quiesce;
             }
 
@@ -1267,9 +1906,15 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                  * halt/resume handshake (gpu.rs:1058-1091, and both
                  * handle_fault/handle_timeout call it).
                  */
-                if (!AgxkmdCompletionTryRecoverFirmware(devCtx)) {
-                    terminalEventObserved = TRUE;
-                    goto quiesce;
+                {
+                    recoveryStatus =
+                        AgxkmdCompletionTryRecoverFirmware(devCtx);
+                    InterlockedExchange(&devCtx->DiagTermEventRecoverRc,
+                                        (LONG)recoveryStatus);
+                    if (!NT_SUCCESS(recoveryStatus)) {
+                        terminalEventObserved = TRUE;
+                        goto quiesce;
+                    }
                 }
                 /*
                  * Firmware accepted the resume. Re-open the completion path so
@@ -1280,21 +1925,22 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
                 devCtx->FirmwareBooted = TRUE;
                 (VOID)InterlockedExchange(
                     &devCtx->CompletionPathPoisoned, 0);
+                AgxkmdCompletionPublishFailure(
+                    devCtx, &completionFailure, poisonReason,
+                    poisonStatus, poisonRc, recoveryStatus,
+                    outcomeObserved, outcomeSucceeded, outcomeFault,
+                    dispatcherStatus, boundaryStatus);
                 continue;
             }
         }
     }
-    /*
-     * A non-empty level FIFO that cannot be drained within a strict bound is
-     * treated as a wedged/hostile firmware peer. The ISR, not this work
-     * item, is the thing that observes that condition (it owns the hardware
-     * FIFO now), so the flag it raised is what is tested here. Re-reading
-     * live I2A_CONTROL from here would instead poison the adapter for the
-     * perfectly ordinary case of firmware posting a NEW message between the
-     * ISR's drain and this loop finishing.
-     */
+    /* Only an actual producer-ring refusal poisons.  DIRQL budget exhaustion
+     * leaves the level IRQ asserted and is serviced by another ISR pass; a
+     * pending hardware FIFO by itself says nothing about message loss. */
     if (InterlockedCompareExchange(&devCtx->MailboxRingOverflow, 0, 0) != 0)
-        goto poison;
+        AGXKMD_GOTO_POISON(
+            APPLE_AGX_GPU_COMPLETION_POISON_MAILBOX_OVERFLOW,
+            STATUS_DEVICE_CONFIGURATION_ERROR, 2);
     goto observe_init;
 
 observe_init:
@@ -1306,19 +1952,29 @@ observe_init:
             AgxkmdFirmwareObserveDeviceControlInitialize(devCtx);
 
         if (initStatus != STATUS_SUCCESS && initStatus != STATUS_PENDING)
-            goto poison;
+            AGXKMD_GOTO_POISON(
+                APPLE_AGX_GPU_COMPLETION_POISON_DEVICE_CONTROL,
+                initStatus, initStatus);
     }
     goto done;
 
 quiesce:
     (VOID)InterlockedExchange(&devCtx->CompletionPathPoisoned, 1);
     devCtx->FirmwareBooted = FALSE;
+    AgxkmdCompletionPublishFailure(
+        devCtx, &completionFailure, poisonReason, poisonStatus, poisonRc,
+        recoveryStatus, outcomeObserved, outcomeSucceeded, outcomeFault,
+        dispatcherStatus, boundaryStatus);
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                "AppleAgxGpu: terminal Event outcome drained; firmware "
                "recovery failed, adapter quiesced\n");
     goto drain_mailbox_tail;
 
 poison:
+    if (poisonReason == APPLE_AGX_GPU_COMPLETION_POISON_NONE)
+        AGXKMD_RECORD_POISON(
+            APPLE_AGX_GPU_COMPLETION_POISON_OUTCOME_DISPATCH,
+            STATUS_DEVICE_CONFIGURATION_ERROR, 0);
     (VOID)InterlockedExchange(&devCtx->CompletionPathPoisoned, 1);
     devCtx->FirmwareBooted = FALSE;
     /* Protocol/ledger tamper is not allowed to strand already accepted work.
@@ -1327,12 +1983,14 @@ poison:
      * PREPARED work remains outside firmware ownership and is resolved by its
      * ordinary async cleanup after FirmwareBooted becomes false. */
     {
-        NTSTATUS boundaryStatus =
+        NTSTATUS poisonBoundaryStatus =
             AgxkmdCompletionAcquireSubmissionBoundary(devCtx, TRUE);
         NTSTATUS drainStatus =
             STATUS_DEVICE_CONFIGURATION_ERROR;
 
-        if (NT_SUCCESS(boundaryStatus)) {
+        if (boundaryStatus == STATUS_NOT_FOUND)
+            boundaryStatus = poisonBoundaryStatus;
+        if (NT_SUCCESS(poisonBoundaryStatus)) {
             WdfSpinLockAcquire(devCtx->SubmissionLock);
             ntasi_agx_queue_fail_all(
                 &devCtx->SubmissionStore,
@@ -1340,20 +1998,32 @@ poison:
             WdfSpinLockRelease(devCtx->SubmissionLock);
             AgxkmdCompletionReleaseQueueBoundary(devCtx);
             drainStatus =
-                AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx);
+                AgxkmdCompletionDispatchAllHardwareOutcomesLocked(devCtx,
+                    FALSE, &outcomeObserved, &outcomeSucceeded, &outcomeFault);
             AgxkmdCompletionReleaseAsyncBoundary(devCtx);
             AgxkmdAsyncSubmissionKick(devCtx);
         } else {
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                        "AppleAgxGpu: poison recovery boundary retained after "
-                       "0x%08lx\n", (ULONG)boundaryStatus);
+                       "0x%08lx\n", (ULONG)poisonBoundaryStatus);
         }
+
+        if (dispatcherStatus == STATUS_NOT_FOUND)
+            dispatcherStatus = drainStatus;
 
         if (!NT_SUCCESS(drainStatus))
             DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                        "AppleAgxGpu: poison outcome drain retained after "
                        "0x%08lx\n", (ULONG)drainStatus);
     }
+    AgxkmdCompletionPublishFailure(
+        devCtx, &completionFailure, poisonReason, poisonStatus, poisonRc,
+        recoveryStatus, outcomeObserved, outcomeSucceeded, outcomeFault,
+        dispatcherStatus, boundaryStatus);
+    if (applyFailureTelemetry.failure_stage !=
+        APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_NONE)
+        AgxkmdPublishCompletionApplyFailureTelemetry(
+            devCtx, &applyFailureTelemetry);
     /* The adapter is now unusable, but ASC may have queued more messages
      * behind the one that proved the protocol violation. Discard only the
      * already-asserted bounded FIFO tail so this exclusive level line cannot
@@ -1387,9 +2057,50 @@ done:
     if (completion != NULL) {
         RtlSecureZeroMemory(completion, sizeof(*completion));
         ExFreePoolWithTag(completion, AGXKMD_EVENT_DRAIN_POOL_TAG);
+        completion = NULL;
     }
     if (event != NULL) {
         RtlSecureZeroMemory(event, sizeof(*event));
         ExFreePoolWithTag(event, AGXKMD_EVENT_DRAIN_POOL_TAG);
+        event = NULL;
     }
+
+    /* Release sole-consumer ownership before the final pending check.  A
+     * reused callback either observes Owner==1, sets Pending and returns, or
+     * wins Owner==0 and waits on MailboxWorkLock.  If nobody won and work is
+     * visible, this callback atomically reclaims ownership and drains another
+     * full batch without a scheduling gap. */
+    (VOID)InterlockedExchange(&devCtx->MailboxWorkOwner, 0);
+    KeMemoryBarrier();
+    if (InterlockedCompareExchange(
+            &devCtx->CompletionPathPoisoned, 0, 0) == 0 &&
+        devCtx->FirmwareBooted && devCtx->RtkitInitialized &&
+        devCtx->AscCpuStarted &&
+        (InterlockedCompareExchange(
+             &devCtx->MailboxWorkPending, 0, 0) != 0 ||
+         AgxkmdMailboxRingPending(devCtx)) &&
+        InterlockedCompareExchange(
+            &devCtx->MailboxWorkOwner, 1, 0) == 0) {
+        RtlZeroMemory(&ownerFailureDiagnostic,
+                      sizeof(ownerFailureDiagnostic));
+        RtlZeroMemory(&completionFailure, sizeof(completionFailure));
+        RtlZeroMemory(&applyFailureTelemetry,
+                      sizeof(applyFailureTelemetry));
+        completionFailure.outcome_succeeded =
+            APPLE_AGX_GPU_COMPLETION_OUTCOME_NOT_OBSERVED;
+        completionFailure.outcome_fault =
+            APPLE_AGX_GPU_COMPLETION_OUTCOME_NOT_OBSERVED;
+        terminalEventObserved = FALSE;
+        poisonReason = APPLE_AGX_GPU_COMPLETION_POISON_NONE;
+        poisonStatus = STATUS_SUCCESS;
+        poisonRc = 0;
+        recoveryStatus = STATUS_NOT_SUPPORTED;
+        dispatcherStatus = STATUS_NOT_FOUND;
+        boundaryStatus = STATUS_NOT_FOUND;
+        outcomeObserved = FALSE;
+        outcomeSucceeded = TRUE;
+        outcomeFault = NTASI_AGX_QUEUE_FAULT_NONE;
+        goto drain_owned;
+    }
+    WdfWaitLockRelease(devCtx->MailboxWorkLock);
 }

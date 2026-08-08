@@ -258,6 +258,8 @@ enum ntasi_kmd_syncobj_wait_result {
     NTASI_KMD_SYNCOBJ_WAIT_ENOENT = 3,    /* a required timeline point was
                                             * never submitted and
                                             * WAIT_FOR_SUBMIT was not set */
+    NTASI_KMD_SYNCOBJ_WAIT_FAILED = 4,    /* the GPU terminalized a required
+                                            * output with a failed outcome */
 };
 
 /* One (handle, point) pair in a wait or transfer call. `point` is ignored
@@ -285,10 +287,18 @@ struct ntasi_kmd_syncobj_object_state {
                                  * an unsignaled BINARY one for satisfaction
                                  * purposes until something commits its kind
                                  * (see ensure_kind() in the .c file) */
+    bool binary_failed;        /* current binary payload was released by a
+                                 * failed GPU outcome, not a success */
+    bool binary_output_attached; /* current binary payload is still the one
+                                   * retained by submission_refs. RESET
+                                   * replaces only the current payload; the
+                                   * old immutable async fence remains live. */
     uint64_t signaled_point;   /* TIMELINE: highest point actually completed */
     uint64_t submitted_point;  /* TIMELINE: highest point ever materialized
                                  * (promised by submit(), timeline_signal(),
                                  * or a transfer() targeting it) */
+    bool timeline_failed;
+    uint64_t failed_point;     /* earliest failed non-zero timeline point */
     uint32_t submission_refs;  /* unique armed submissions awaiting outcome */
 };
 
@@ -359,7 +369,10 @@ int ntasi_kmd_syncobj_destroy(struct ntasi_kmd_syncobj_store *store, uint32_t ha
  * drmSyncobjReset via util_sync_provider::signal/reset,
  * u_sync_provider.h:24-25). On an UNTYPED handle, this IS the kind-implying
  * operation: it commits the handle to BINARY and proceeds. On an
- * already-TIMELINE handle, rejected with ERR_WRONG_KIND, unchanged. */
+ * already-TIMELINE handle, rejected with ERR_WRONG_KIND, unchanged. RESET
+ * may replace the current payload while an older GPU output is retained;
+ * completion of that old output then drops its reference without signaling
+ * the replacement payload. */
 int ntasi_kmd_syncobj_signal(struct ntasi_kmd_syncobj_store *store, uint32_t handle);
 int ntasi_kmd_syncobj_reset(struct ntasi_kmd_syncobj_store *store, uint32_t handle);
 
@@ -406,6 +419,12 @@ int ntasi_kmd_syncobj_output_abort(
 int ntasi_kmd_syncobj_output_signal_many(
     struct ntasi_kmd_syncobj_store *store,
     const struct ntasi_kmd_syncobj_output *outputs, uint32_t count);
+/* Same exact-once terminal transition, but retains whether the queue outcome
+ * succeeded so a fence wait cannot turn GPU device loss into success. */
+int ntasi_kmd_syncobj_output_complete_many(
+    struct ntasi_kmd_syncobj_store *store,
+    const struct ntasi_kmd_syncobj_output *outputs, uint32_t count,
+    bool succeeded);
 
 /* Read-only bridge query for asynchronous submit dependency capture. It
  * validates the caller-declared UAPI kind without committing an UNTYPED

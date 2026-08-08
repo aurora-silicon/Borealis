@@ -72,12 +72,11 @@
  *   184  handoff_flags         placeholder-vs-real calibration, measured
  *   188  preboot_handoff_present  firmware's own claim, or 0xffffffff
  *
- * READING A REFUSED START BY HAND (v3)
- * ------------------------------------
- *   224  start_guard_flags     bit 0 ARMED, bit 1 REFUSED, bit 2 FORCED,
- *                              bit 3 CLEAN -- see agx_start_guard.h
- *   228  start_guard_attempts  how many starts have ever armed the guard
- *   232  start_guard_unclean   consecutive starts that never survived
+ * READING THE LEGACY v3 BLOCK BY HAND
+ * -----------------------------------
+ *   224  start_guard_flags     retired; zero in current drivers
+ *   228  start_guard_attempts  retired; zero in current drivers
+ *   232  start_guard_unclean   retired; zero in current drivers
  *   240  stage_gate_present    1 when AgxMaxInitStage is set
  *   244  stage_gate_max_stage  the last stage the driver was allowed to run
  *   248  gate_stopped_stage    the stage the gate refused, or 0
@@ -127,11 +126,8 @@
  *   424  rtkit_boot_step
  *   428  rtkit_crashed
  *
- * If flags bit 12 (START_REFUSED) is set the driver deliberately did nothing:
- * a previous start armed the guard and never survived. Clear it with
- *   reg add "<driver key>" /v AgxForceStart /t REG_DWORD /d 1 /f
- * and restart the devnode; the driver clears AgxForceStart's effect itself by
- * rewriting the record, so the override is good for exactly one attempt.
+ * Flags bit 12 (START_REFUSED) is retained solely so saved v3 records remain
+ * decodable. Current drivers never set it and always attempt a normal start.
  */
 
 #define APPLE_AGX_GPU_TELEMETRY_SIGNATURE UINT32_C(0x54475841) /* "AXGT" */
@@ -145,7 +141,8 @@
  * v1 -> v2 (2026-08-01), append-only: bytes 0..143 are BYTE-IDENTICAL to v1,
  * so every v1 decoder and every saved v1 hex dump keeps working unchanged.
  * v2 adds the power-up forensic block at 144..223.
- * v3 adds the persistent start guard at 224..263.
+ * v3 added a start-refusal block at 224..263; those guard fields are retired
+ * and zeroed by current drivers while the stage-gate fields remain active.
  * v4 adds the firmware sub-step gate at 264..279.
  * v5 adds the pre-cleanup firmware diagnostic snapshot at 280..431.
  *
@@ -168,7 +165,7 @@
  * those are in the always-on PMGR block.
  *
  * v2 -> v3 (2026-08-01), append-only: bytes 0..223 are BYTE-IDENTICAL to v2.
- * v3 adds the start-guard / stage-gate block at 224..263.
+ * v3 adds the legacy guard / active stage-gate block at 224..263.
  *
  * WHY. 0.6.0.0 was the first build that ever returned STATUS_SUCCESS from
  * EvtDeviceD0Entry, which is what makes KMDF run
@@ -177,8 +174,8 @@
  * unrelated bugcheck (0x144, boot USB), and there was no way to bisect which
  * stage did it without one boot per attempt, and no way to stop the next boot
  * from repeating it. The v3 block publishes both new mechanisms that fix
- * that: the persisted crash-once-then-refuse guard, and the registry stage
- * gate. See cores/agx-start-guard-core.
+ * that: a persisted start-refusal mechanism, now retired, and the registry
+ * stage gate, which remains as an opt-in diagnostic tool.
  *
  * v3 -> v4 (2026-08-01), append-only: bytes 0..263 are BYTE-IDENTICAL to v3.
  * v4 adds the firmware-boot sub-step block at 264..279.
@@ -198,14 +195,261 @@
  * the way `AgxMaxInitStage` gates the stages, so each step costs a `reg add`
  * plus a devnode restart instead of a boot.
  */
-#define APPLE_AGX_GPU_TELEMETRY_VERSION 6u
+/*
+ * v6 -> v7 (2026-08-06), append-only: bytes 0..479 are BYTE-IDENTICAL to v6.
+ * v7 adds the HwDataB layout probe at 480..711 plus the four RX-channel
+ * watermarks.
+ *
+ * WHY. The KickFW stall (firmware boots, reports healthy, never consumes a
+ * message from ANY channel) is explained by HwDataB.io_mappings and
+ * HwDataB.sgx_sram_ptr being all-zero: neither m1n1's builder (rust
+ * initdata.rs never writes either field) nor this driver (verbatim
+ * RtlCopyMemory at firmware.c) fills them, and firmware needs them to reach
+ * SGX/MCache/PMGR when it acts on GFX INIT. Before the driver may WRITE 25
+ * mapping slots into the copied blob, the derived offsets (io_mappings at
+ * +0x640, sgx_sram_ptr at +0x960 -- field arithmetic over the m1n1 Rust
+ * builder's #[repr(C)] structs, see
+ * cores/agx-hwdata-iomap-core/agx_hwdata_iomap.h) must be MEASURED on a
+ * live blob: writing 25 slots at a wrong offset would corrupt whatever is
+ * actually there. This block is that measurement, plus raw windows so the
+ * verdict can be re-derived by hand.
+ *
+ * READING THE HWDATA-B LAYOUT PROBE BY HAND (v7)
+ * ----------------------------------------------
+ * All fields sample the PREBOOT SOURCE blob (the driver's read-only mapping
+ * of the hw_data_b aperture) in PrepareHardware, before anything could have
+ * written to a copy. Check hwdata_b_probe_flags bit 0 first: 0 means NOTHING
+ * ELSE IN THE BLOCK WAS SAMPLED and every zero below is meaningless.
+ *
+ *   480  hwdata_b_probe_qw0        LE u64 at +0x000; builder wrote
+ *                                  0x14_00000000
+ *   488  hwdata_b_probe_qw8        LE u64 at +0x008; builder wrote
+ *                                  0xffc00000
+ *   496  hwdata_b_probe_ts_base    LE u64 at +0x028; builder wrote
+ *                                  0xffffffae10000000
+ *   504  hwdata_b_probe_sgx_sram_ptr  LE u64 at +0x960; predicted 0
+ *   512  hwdata_b_probe_flags      bit0 SAMPLED, bit1 LENGTH_OK,
+ *                                  bit2 CHIP_ANCHOR_OK, bit3 WINDOW_ZERO
+ *   516  hwdata_b_probe_chip_id    LE u32 at +0x968; MUST read 0x6020.
+ *                                  THE anchor: it is the field immediately
+ *                                  after the bytes the fix will write.
+ *   520  hwdata_b_probe_base_clock_khz    LE u32 at +0x9a8; builder wrote
+ *                                         24000
+ *   524  hwdata_b_probe_power_sample_period  LE u32 at +0x9ac; hw cfg says 8
+ *   528  hwdata_b_probe_prefix_nonzero  nonzero bytes in [0x30,0x640);
+ *                                  predicted 0 (pad + unwritten yuv tables)
+ *   532  hwdata_b_probe_iomap_nonzero   nonzero bytes in [0x640,0x968);
+ *                                  predicted 0 -- THE defect measurement:
+ *                                  0 with anchors OK == io_mappings and
+ *                                  sgx_sram_ptr are genuinely unpopulated
+ *   536  hwdata_b_probe_slot_bitmap     bit i = io_mappings slot i has any
+ *                                  nonzero byte; predicted 0
+ *   540  hwdata_b_probe_first_nonzero   first nonzero offset in
+ *                                  [0x30,0x1884), 0xffffffff if none;
+ *                                  predicted 0x968 (chip_id itself)
+ *   544  hwdata_b_probe_window_640[32]  raw bytes 0x640..0x660
+ *                                  (io_mappings[0] verbatim)
+ *   576  hwdata_b_probe_window_958[96]  raw bytes 0x958..0x9b8 (tail of
+ *                                  slot 24, sgx_sram_ptr, chip_id, the
+ *                                  written-constants run through
+ *                                  power_sample_period). Predicted, from
+ *                                  m1n1 initdata.rs:445-455 with t6020
+ *                                  unk_454 = 0: 16 zero bytes, then
+ *                                  20 60 00 00 / 00*4 / 01 00 00 00 / 00*4 /
+ *                                  01 00 00 00 / 01 00 00 00 / 01 00 00 00 /
+ *                                  00*4 ... c0 5d 00 00 / 08 00 00 00.
+ *
+ * VERDICT TABLE. anchors OK + iomap_nonzero 0: offsets are MEASURED, the
+ * write is safe, and the KickFW-stall root cause is confirmed unpopulated.
+ * chip_id != 0x6020 at +0x968: the derived layout is WRONG -- nothing may
+ * write to the blob until window_958 says where the real boundary is.
+ * iomap_nonzero != 0 with anchors OK: something already fills io_mappings
+ * and the root-cause analysis is wrong; window_640 says what is there.
+ *
+ * CHANNEL WATERMARKS (v7, tail). Read with chan_watermarks_sampled: bit 0
+ * EVENT, bit 1 FWLOG, bit 2 KTRACE, bit 3 STATS -- a clear bit means that
+ * channel's state was not addressable and its two fields are meaningless.
+ * Sampled in the same pre-cleanup snapshot as the v5 block. The sharpened
+ * io_mappings prediction: FWLOG wptr stays 0 -- firmware that cannot reach
+ * its MMIO ranges never gets far enough to log. A NONZERO fwlog wptr with
+ * devctrl rptr still 0 would REFUTE the io_mappings theory and point back
+ * at the doorbell/channel path.
+ *
+ *   672  chan_event_rptr   676  chan_event_wptr
+ *   680  chan_fwlog_rptr   684  chan_fwlog_wptr
+ *   688  chan_ktrace_rptr  692  chan_ktrace_wptr
+ *   696  chan_stats_rptr   700  chan_stats_wptr
+ *   704  chan_watermarks_sampled
+ */
+#define APPLE_AGX_GPU_TELEMETRY_VERSION 7u
 #define APPLE_AGX_GPU_TELEMETRY_VALUE L"AppleAgxGpuStartTelemetryV1"
-/* Frozen copy of the first failing D0Entry in a forced attempt.  A later PnP
- * refusal may replace the live record, but must not erase the hardware
- * failure that armed the guard.  AgxForceStart clears this value before the
- * next deliberate attempt. */
+/* Frozen-name copy of a failing D0Entry. It remains useful independently of
+ * the retired start-refusal mechanism. */
 #define APPLE_AGX_GPU_FIRST_FAILURE_TELEMETRY_VALUE \
     L"AppleAgxGpuFirstFailureTelemetryV1"
+
+/*
+ * First completion-path failure in the current device lifetime.  Unlike the
+ * start record, this is written from the PASSIVE completion work item after
+ * the terminal outcome and recovery decision are known.  It deliberately
+ * contains only scalars already captured by the driver; publishing it never
+ * maps memory or dereferences a user/kernel alias.
+ *
+ * `generation` and `valid` are the final two fields and are published in that
+ * order after a full memory barrier.  A reader must require valid == 1.  The
+ * in-memory record is first-wins, so a later recovery or secondary protocol
+ * error cannot erase the event which originally lost the device.
+ */
+#define APPLE_AGX_GPU_COMPLETION_FAILURE_SIGNATURE \
+    UINT32_C(0x46434741) /* "AGCF" */
+#define APPLE_AGX_GPU_COMPLETION_FAILURE_VERSION 1u
+#define APPLE_AGX_GPU_COMPLETION_FAILURE_TELEMETRY_VALUE \
+    L"AppleAgxGpuLastCompletionFailureV1"
+#define APPLE_AGX_GPU_COMPLETION_OUTCOME_NOT_OBSERVED UINT32_C(0xffffffff)
+
+enum apple_agx_gpu_completion_poison_reason {
+    APPLE_AGX_GPU_COMPLETION_POISON_NONE = 0,
+    APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_FAULT = 1,
+    APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_TIMEOUT = 2,
+    APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_CHANNEL_ERROR = 3,
+    APPLE_AGX_GPU_COMPLETION_POISON_MAILBOX_OVERFLOW = 4,
+    APPLE_AGX_GPU_COMPLETION_POISON_DEVICE_CONTROL = 5,
+    APPLE_AGX_GPU_COMPLETION_POISON_ALLOCATION = 6,
+    APPLE_AGX_GPU_COMPLETION_POISON_RTKIT_MESSAGE = 7,
+    APPLE_AGX_GPU_COMPLETION_POISON_CHANNEL_LAYOUT = 8,
+    APPLE_AGX_GPU_COMPLETION_POISON_SHARED_BACKING = 9,
+    APPLE_AGX_GPU_COMPLETION_POISON_STAMP_PREPARE = 10,
+    APPLE_AGX_GPU_COMPLETION_POISON_EVENT_DECODE = 11,
+    APPLE_AGX_GPU_COMPLETION_POISON_SUBMISSION_BOUNDARY = 12,
+    APPLE_AGX_GPU_COMPLETION_POISON_COMPLETION_APPLY = 13,
+    APPLE_AGX_GPU_COMPLETION_POISON_EVENT_COMMIT = 14,
+    APPLE_AGX_GPU_COMPLETION_POISON_OUTCOME_DISPATCH = 15,
+    APPLE_AGX_GPU_COMPLETION_POISON_CHANNEL_OUTCOME_DISPATCH = 16,
+};
+
+struct apple_agx_gpu_completion_failure_v1 {
+    uint64_t fault_info;
+    uint64_t fault_address;
+
+    uint32_t signature;
+    uint32_t version;
+    uint32_t size;
+    uint32_t poison_reason;
+    int32_t poison_status;
+    int32_t poison_rc;
+
+    uint32_t terminal_kind; /* 0=none, 1=FAULT, 2=TIMEOUT, 3=CHANNEL_ERROR */
+    uint32_t terminal_pipe_type;
+    uint32_t terminal_slot;
+    uint32_t terminal_value;
+    uint32_t terminal_observed_stamp;
+    int32_t terminal_timeout_slot;
+    uint32_t terminal_fired_count;
+    uint32_t terminal_fired_stamp0;
+
+    int32_t recovery_status;
+    uint32_t outcome_succeeded;
+    uint32_t outcome_fault;
+    int32_t dispatcher_status;
+    int32_t boundary_status;
+    uint32_t reserved0;
+
+    /* Publish generation first and valid last. */
+    uint32_t generation;
+    uint32_t valid;
+};
+
+/* Exact first failure inside the three operations currently collapsed into
+ * AGCF poison reason COMPLETION_APPLY. This is a separate value so the frozen
+ * 104-byte AGCF ABI does not change. Owner details are populated only for a
+ * PREPARE/ERR_OWNER result; drain fields make an identically-valued
+ * DRAIN_ERR_STALE independently diagnosable. All fields are captured scalars;
+ * owner_pointer_present reports existence only and never exposes an address. */
+#define APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_SIGNATURE \
+    UINT32_C(0x46414741) /* "AGAF" */
+#define APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_VERSION 1u
+#define APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_TELEMETRY_VALUE \
+    L"AppleAgxGpuLastCompletionApplyFailureV1"
+#define APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_NO_SLOT UINT32_C(0xffffffff)
+
+enum apple_agx_gpu_completion_apply_failure_stage {
+    APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_NONE = 0,
+    APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_PREPARE = 1,
+    APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_APPLY = 2,
+    APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_DRAIN_ADVANCE = 3,
+};
+
+enum apple_agx_gpu_owner_failure_reason {
+    APPLE_AGX_GPU_OWNER_FAILURE_NONE = 0,
+    APPLE_AGX_GPU_OWNER_FAILURE_DUP_TOKEN = 1,
+    APPLE_AGX_GPU_OWNER_FAILURE_NOT_FOUND = 2,
+    APPLE_AGX_GPU_OWNER_FAILURE_IDENTITY_MISMATCH = 3,
+    APPLE_AGX_GPU_OWNER_FAILURE_BAD_STATE = 4,
+    APPLE_AGX_GPU_OWNER_FAILURE_TERMINAL_OUTCOME_MISMATCH = 5,
+};
+
+struct apple_agx_gpu_completion_apply_failure_v1 {
+    /* Keep all 64-bit fields first so the binary ABI has no implicit padding. */
+    uint64_t action_token;
+    uint64_t owner0_token;
+    uint64_t owner1_token;
+    uint64_t drain_entry_offset;
+
+    uint32_t signature;
+    uint32_t version;
+    uint32_t size;
+    uint32_t failure_stage;
+    int32_t failure_rc;
+    uint32_t owner_failure_reason;
+    uint32_t action_queue_id;
+    uint32_t action_queue_generation;
+    uint32_t action_kind;
+    uint32_t action_fault;
+    uint32_t token_match_count;
+
+    uint32_t owner0_slot;
+    uint32_t owner0_state;
+    uint32_t owner0_queue_id;
+    uint32_t owner0_queue_generation;
+    uint32_t owner0_succeeded;
+    uint32_t owner0_fault;
+    uint32_t owner0_pointer_present;
+
+    uint32_t owner1_slot;
+    uint32_t owner1_state;
+    uint32_t owner1_queue_id;
+    uint32_t owner1_queue_generation;
+    uint32_t owner1_succeeded;
+    uint32_t owner1_fault;
+    uint32_t owner1_pointer_present;
+
+    uint32_t queue_record_slot;
+    uint32_t queue_record_state;
+    uint32_t queue_record_queue_id;
+    uint32_t queue_record_queue_generation;
+    uint32_t queue_record_pipe_mask;
+    uint32_t queue_record_pipe_done_mask;
+    uint32_t queue_record_fault;
+    uint32_t queue_record_out_sync_count;
+    uint32_t queue_record_target_stamp[3];
+
+    uint32_t drain_transaction_state;
+    uint32_t drain_result_kind;
+    uint32_t drain_ring_count;
+    uint32_t drain_message_size;
+    uint32_t drain_before_rptr;
+    uint32_t drain_before_wptr;
+    uint32_t drain_after_rptr;
+    uint32_t drain_pending_count;
+    uint32_t drain_published_wptr;
+    uint32_t drain_live_rptr;
+    uint32_t drain_live_wptr;
+    uint32_t drain_live_state_valid;
+
+    /* Publish generation first and valid last. */
+    uint32_t generation;
+    uint32_t valid;
+};
 
 /*
  * Registry knobs, read from the driver's own software key (or its
@@ -221,11 +465,6 @@
  * more cheaply.
  */
 #define APPLE_AGX_GPU_MAX_FIRMWARE_STEP_VALUE L"AgxMaxFirmwareStep"
-#define APPLE_AGX_GPU_FORCE_START_VALUE    L"AgxForceStart"
-/* The persisted crash-once-then-refuse record, REG_BINARY, next to the
- * telemetry record so one `reg query` shows both. */
-#define APPLE_AGX_GPU_START_GUARD_VALUE    L"AppleAgxGpuStartGuard"
-
 /*
  * Bring-up stage.
  *
@@ -301,11 +540,9 @@ enum apple_agx_gpu_stage {
     APPLE_AGX_GPU_STAGE_INTERRUPTS_CONNECTED = 16,
 
     /*
-     * The start survived long enough to be believed, and the persisted
-     * crash-once-then-refuse guard was disarmed. Reaching 16 but never 17
-     * means the machine died between the interrupt connect and the settle
-     * point -- which is precisely the 0.6.0.0 0x144 signature -- and the next
-     * start will REFUSE. See cores/agx-start-guard-core.
+     * The interrupt remained connected through the telemetry settle window.
+     * Reaching 16 but never 17 still identifies a failure during that window,
+     * but it never blocks a later start.
      */
     APPLE_AGX_GPU_STAGE_START_SETTLED = 17,
 };
@@ -390,9 +627,7 @@ enum apple_agx_gpu_firmware_step {
 /* The documented "degrade to WARP" fail-open branch was taken. */
 #define APPLE_AGX_GPU_TELEMETRY_FLAG_FAIL_OPEN_TAKEN     UINT32_C(0x00000800)
 /*
- * The crash-once-then-refuse guard REFUSED this start: a previous attempt
- * armed it and never survived. The driver mapped nothing, powered nothing,
- * and created no interrupt. This is a deliberate, recoverable stop.
+ * Frozen legacy bit used by historical records. Current drivers never set it.
  */
 #define APPLE_AGX_GPU_TELEMETRY_FLAG_START_REFUSED       UINT32_C(0x00001000)
 /* The AgxMaxInitStage gate, not a hardware fact, stopped the start. */
@@ -406,7 +641,7 @@ enum apple_agx_gpu_firmware_step {
  * is the state that makes a fail-open start safe.
  */
 #define APPLE_AGX_GPU_TELEMETRY_FLAG_MAILBOX_ARMED       UINT32_C(0x00004000)
-/* The settle timer fired and disarmed the start guard. */
+/* The post-interrupt liveness settle timer fired. */
 #define APPLE_AGX_GPU_TELEMETRY_FLAG_START_SETTLED       UINT32_C(0x00008000)
 /*
  * The AgxMaxFirmwareStep gate, not a hardware fact, stopped firmware boot.
@@ -624,7 +859,7 @@ struct apple_agx_gpu_start_telemetry_v1 {
      * may move.
      * ---------------------------------------------------------------- */
 
-    /* NTASI_AGX_START_GUARD_FLAG_*, as persisted. */
+    /* Frozen legacy fields. Current drivers publish zero. */
     uint32_t start_guard_flags;
     uint32_t start_guard_attempts;
     uint32_t start_guard_unclean;
@@ -637,8 +872,7 @@ struct apple_agx_gpu_start_telemetry_v1 {
     uint32_t gate_stopped_stage;
     /* 1 iff WdfInterruptCreate was called for the ASC mailbox line. */
     uint32_t mailbox_interrupt_created;
-    /* The NTSTATUS of the last attempt to persist the guard record. A
-     * non-success here means the crash-once protection is NOT in force. */
+    /* Frozen legacy field. Current drivers publish zero. */
     int32_t start_guard_status;
     uint32_t reserved2;
 
@@ -725,11 +959,110 @@ struct apple_agx_gpu_start_telemetry_v1 {
     uint32_t asc_start_pmgr_afr;
     uint32_t asc_start_pmgr_gfx;
     uint32_t reserved3;
+
+    /* ----------------------------------------------------------------
+     * VERSION 7 APPENDS BELOW THIS LINE. Offset 480 onward. Nothing above
+     * may move. The HwDataB layout probe: read-only measurements of the
+     * preboot hw_data_b blob at the DERIVED io_mappings/sgx_sram_ptr
+     * offsets, taken in PrepareHardware next to the existing checksums.
+     * See "READING THE HWDATA-B LAYOUT PROBE BY HAND (v7)" above for every
+     * field's predicted value and the verdict table.
+     * ---------------------------------------------------------------- */
+
+    uint64_t hwdata_b_probe_qw0;
+    uint64_t hwdata_b_probe_qw8;
+    uint64_t hwdata_b_probe_ts_base;
+    uint64_t hwdata_b_probe_sgx_sram_ptr;
+    uint32_t hwdata_b_probe_flags;
+    uint32_t hwdata_b_probe_chip_id;
+    uint32_t hwdata_b_probe_base_clock_khz;
+    uint32_t hwdata_b_probe_power_sample_period;
+    uint32_t hwdata_b_probe_prefix_nonzero;
+    uint32_t hwdata_b_probe_iomap_nonzero;
+    uint32_t hwdata_b_probe_slot_bitmap;
+    uint32_t hwdata_b_probe_first_nonzero;
+    uint8_t hwdata_b_probe_window_640[32];
+    uint8_t hwdata_b_probe_window_958[96];
+
+    /* Pre-cleanup RX-channel watermarks; chan_watermarks_sampled bit i
+     * (0 EVENT, 1 FWLOG, 2 KTRACE, 3 STATS) gates each pair. */
+    uint32_t chan_event_rptr;
+    uint32_t chan_event_wptr;
+    uint32_t chan_fwlog_rptr;
+    uint32_t chan_fwlog_wptr;
+    uint32_t chan_ktrace_rptr;
+    uint32_t chan_ktrace_wptr;
+    uint32_t chan_stats_rptr;
+    uint32_t chan_stats_wptr;
+    uint32_t chan_watermarks_sampled;
+    uint32_t reserved4;
 };
 
+/* hwdata_b_probe_flags bits. SAMPLED without LENGTH_OK means the blob was
+ * shorter than the derived layout and only the flags field is meaningful. */
+#define APPLE_AGX_GPU_HWDATA_B_PROBE_SAMPLED        UINT32_C(0x00000001)
+#define APPLE_AGX_GPU_HWDATA_B_PROBE_LENGTH_OK      UINT32_C(0x00000002)
+#define APPLE_AGX_GPU_HWDATA_B_PROBE_CHIP_ANCHOR_OK UINT32_C(0x00000004)
+#define APPLE_AGX_GPU_HWDATA_B_PROBE_WINDOW_ZERO    UINT32_C(0x00000008)
+
+/* hwdata_b_probe_first_nonzero when every byte in [0x30,0x1884) is zero.
+ * Distinct from 0, which would be a real offset. */
+#define APPLE_AGX_GPU_HWDATA_B_PROBE_NO_NONZERO UINT32_C(0xffffffff)
+
+/* chan_watermarks_sampled bits. */
+#define APPLE_AGX_GPU_CHAN_SAMPLED_EVENT  UINT32_C(0x00000001)
+#define APPLE_AGX_GPU_CHAN_SAMPLED_FWLOG  UINT32_C(0x00000002)
+#define APPLE_AGX_GPU_CHAN_SAMPLED_KTRACE UINT32_C(0x00000004)
+#define APPLE_AGX_GPU_CHAN_SAMPLED_STATS  UINT32_C(0x00000008)
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 480u,
+_Static_assert(sizeof(struct apple_agx_gpu_completion_failure_v1) == 104u,
+               "AGCF ABI size drift");
+_Static_assert(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                        fault_info) == 0u, "AGCF offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                        fault_address) == 8u, "AGCF offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                        signature) == 16u, "AGCF offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                        poison_reason) == 28u, "AGCF offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                        terminal_kind) == 40u, "AGCF offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                        recovery_status) == 72u, "AGCF offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                        dispatcher_status) == 84u, "AGCF offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                        generation) == 96u, "AGCF offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                        valid) == 100u, "AGCF offset drift");
+_Static_assert(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 712u,
                "AXGT ABI size changed without a version bump");
+/* v6's total size, retained as the offset at which v7's HwDataB layout
+ * probe begins. */
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        hwdata_b_probe_qw0) == 480u,
+               "v7 fields must begin exactly where v6 ended");
+/* The offsets the v7 hand-decode table quotes, anchored. */
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        hwdata_b_probe_flags) == 512u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        hwdata_b_probe_chip_id) == 516u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        hwdata_b_probe_iomap_nonzero) == 532u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        hwdata_b_probe_window_640) == 544u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        hwdata_b_probe_window_958) == 576u,
+               "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        chan_event_rptr) == 672u, "AXGT offset drift");
+_Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                        chan_watermarks_sampled) == 704u,
+               "AXGT offset drift");
 /* v5's total size, retained as the offset at which v6's release-boundary
  * snapshot begins. */
 _Static_assert(offsetof(struct apple_agx_gpu_start_telemetry_v1,

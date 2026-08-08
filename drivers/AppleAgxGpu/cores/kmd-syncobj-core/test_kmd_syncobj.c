@@ -1266,6 +1266,158 @@ static void test_read_only_async_dependency_query(void)
           "timeline query honors point zero and monotonic completion");
 }
 
+static void test_failed_gpu_outcome_is_not_wait_success(void)
+{
+    struct ntasi_kmd_syncobj_store s;
+    struct ntasi_kmd_syncobj_output output;
+    struct ntasi_kmd_syncobj_output_transaction tx;
+    struct ntasi_kmd_syncobj_point point;
+    enum ntasi_kmd_syncobj_wait_result result;
+    uint32_t binary = 0, timeline = 0, transferred = 0, waiter = 0;
+
+    ntasi_kmd_syncobj_store_init(&s);
+    check(ntasi_kmd_syncobj_create(
+              &s, NTASI_KMD_SYNCOBJ_BINARY, 0, &binary) ==
+              NTASI_KMD_SYNCOBJ_OK,
+          "create failed-outcome binary");
+    output = (struct ntasi_kmd_syncobj_output){
+        .kind = NTASI_KMD_SYNCOBJ_BINARY, .handle = binary, .point = 0};
+    check(ntasi_kmd_syncobj_output_prepare(&s, &output, 1, &tx) ==
+              NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_apply(&s, &tx) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_commit(&tx) ==
+                  NTASI_KMD_SYNCOBJ_OK,
+          "arm failed-outcome binary");
+    point = (struct ntasi_kmd_syncobj_point){.handle = binary, .point = 0};
+    check(ntasi_kmd_syncobj_wait_begin(
+              &s, &point, 1, 0, NTASI_KMD_SYNCOBJ_TIMEOUT_INFINITE,
+              &waiter, &result, NULL) == NTASI_KMD_SYNCOBJ_OK &&
+              result == NTASI_KMD_SYNCOBJ_WAIT_PENDING,
+          "failed-outcome waiter starts pending");
+    check(ntasi_kmd_syncobj_output_complete_many(
+              &s, &output, 1, false) == NTASI_KMD_SYNCOBJ_OK,
+          "failed GPU outcome releases binary");
+    check(ntasi_kmd_syncobj_wait_poll(&s, waiter, &result, NULL) ==
+              NTASI_KMD_SYNCOBJ_OK &&
+              result == NTASI_KMD_SYNCOBJ_WAIT_FAILED,
+          "pending waiter observes failed GPU outcome");
+    ntasi_kmd_syncobj_wait_cancel(&s, waiter);
+    check(ntasi_kmd_syncobj_wait_begin(
+              &s, &point, 1, 0, NTASI_KMD_SYNCOBJ_TIMEOUT_INFINITE,
+              &waiter, &result, NULL) == NTASI_KMD_SYNCOBJ_OK &&
+              result == NTASI_KMD_SYNCOBJ_WAIT_FAILED,
+          "late waiter retains failed GPU outcome");
+    ntasi_kmd_syncobj_wait_cancel(&s, waiter);
+    check(ntasi_kmd_syncobj_reset(&s, binary) == NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_wait_begin(
+                  &s, &point, 1, 0, NTASI_KMD_SYNCOBJ_TIMEOUT_INFINITE,
+                  &waiter, &result, NULL) == NTASI_KMD_SYNCOBJ_OK &&
+              result == NTASI_KMD_SYNCOBJ_WAIT_PENDING,
+          "binary reset replaces failed payload");
+    ntasi_kmd_syncobj_wait_cancel(&s, waiter);
+
+    check(ntasi_kmd_syncobj_create(
+              &s, NTASI_KMD_SYNCOBJ_TIMELINE, 0, &timeline) ==
+              NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_create(
+                  &s, NTASI_KMD_SYNCOBJ_BINARY, 0, &transferred) ==
+                  NTASI_KMD_SYNCOBJ_OK,
+          "create failed timeline and transfer destination");
+    output = (struct ntasi_kmd_syncobj_output){
+        .kind = NTASI_KMD_SYNCOBJ_TIMELINE,
+        .handle = timeline,
+        .point = 7};
+    check(ntasi_kmd_syncobj_output_prepare(&s, &output, 1, &tx) ==
+              NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_apply(&s, &tx) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_commit(&tx) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_complete_many(
+                  &s, &output, 1, false) == NTASI_KMD_SYNCOBJ_OK,
+          "failed GPU outcome releases timeline point");
+    point = (struct ntasi_kmd_syncobj_point){.handle = timeline, .point = 7};
+    check(ntasi_kmd_syncobj_wait_begin(
+              &s, &point, 1, 0, NTASI_KMD_SYNCOBJ_TIMEOUT_INFINITE,
+              &waiter, &result, NULL) == NTASI_KMD_SYNCOBJ_OK &&
+              result == NTASI_KMD_SYNCOBJ_WAIT_FAILED,
+          "timeline failure is retained at its point");
+    ntasi_kmd_syncobj_wait_cancel(&s, waiter);
+    point.point = 6;
+    check(ntasi_kmd_syncobj_wait_begin(
+              &s, &point, 1, 0, NTASI_KMD_SYNCOBJ_TIMEOUT_INFINITE,
+              &waiter, &result, NULL) == NTASI_KMD_SYNCOBJ_OK &&
+              result == NTASI_KMD_SYNCOBJ_WAIT_SATISFIED,
+          "earlier timeline point remains successful");
+    ntasi_kmd_syncobj_wait_cancel(&s, waiter);
+    check(ntasi_kmd_syncobj_transfer(
+              &s, transferred, 0, timeline, 7, 0) ==
+              NTASI_KMD_SYNCOBJ_OK,
+          "transfer failed timeline point to binary");
+    point = (struct ntasi_kmd_syncobj_point){.handle = transferred, .point = 0};
+    check(ntasi_kmd_syncobj_wait_begin(
+              &s, &point, 1, 0, NTASI_KMD_SYNCOBJ_TIMEOUT_INFINITE,
+              &waiter, &result, NULL) == NTASI_KMD_SYNCOBJ_OK &&
+              result == NTASI_KMD_SYNCOBJ_WAIT_FAILED,
+          "transfer propagates failed outcome");
+    ntasi_kmd_syncobj_wait_cancel(&s, waiter);
+}
+
+static void test_binary_reset_detaches_inflight_output(void)
+{
+    struct ntasi_kmd_syncobj_store s;
+    struct ntasi_kmd_syncobj_output output;
+    struct ntasi_kmd_syncobj_output_transaction tx;
+    uint32_t binary = 0;
+
+    ntasi_kmd_syncobj_store_init(&s);
+    check(ntasi_kmd_syncobj_create(
+              &s, NTASI_KMD_SYNCOBJ_BINARY, 0, &binary) ==
+              NTASI_KMD_SYNCOBJ_OK,
+          "create binary payload-replacement fixture");
+    output = (struct ntasi_kmd_syncobj_output){
+        .kind = NTASI_KMD_SYNCOBJ_BINARY, .handle = binary, .point = 0};
+    check(ntasi_kmd_syncobj_output_prepare(&s, &output, 1, &tx) ==
+              NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_apply(&s, &tx) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_commit(&tx) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              s.objects[binary - 1u].submission_refs == 1 &&
+              s.objects[binary - 1u].binary_output_attached,
+          "producer owns current binary payload");
+
+    check(ntasi_kmd_syncobj_reset(&s, binary) == NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_reset(&s, binary) == NTASI_KMD_SYNCOBJ_OK &&
+              s.objects[binary - 1u].submission_refs == 1 &&
+              !s.objects[binary - 1u].binary_output_attached &&
+              !s.objects[binary - 1u].binary_signaled &&
+              !s.objects[binary - 1u].binary_failed,
+          "reset twice replaces handle payload without dropping producer");
+    check(ntasi_kmd_syncobj_output_complete_many(
+              &s, &output, 1, false) == NTASI_KMD_SYNCOBJ_OK &&
+              s.objects[binary - 1u].submission_refs == 0 &&
+              !s.objects[binary - 1u].binary_output_attached &&
+              !s.objects[binary - 1u].binary_signaled &&
+              !s.objects[binary - 1u].binary_failed,
+          "old failed producer cannot fail or signal replacement payload");
+
+    check(ntasi_kmd_syncobj_output_prepare(&s, &output, 1, &tx) ==
+              NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_apply(&s, &tx) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_commit(&tx) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_kmd_syncobj_output_complete_many(
+                  &s, &output, 1, true) == NTASI_KMD_SYNCOBJ_OK &&
+              s.objects[binary - 1u].submission_refs == 0 &&
+              !s.objects[binary - 1u].binary_output_attached &&
+              s.objects[binary - 1u].binary_signaled &&
+              !s.objects[binary - 1u].binary_failed,
+          "replacement payload can be reused by a later producer");
+}
+
 int main(void)
 {
     test_binary_signal_wait_reset();
@@ -1290,6 +1442,8 @@ int main(void)
     test_output_transaction_failures_are_atomic();
     test_overlapping_output_references();
     test_read_only_async_dependency_query();
+    test_failed_gpu_outcome_is_not_wait_success();
+    test_binary_reset_detaches_inflight_output();
     printf("kmd-syncobj: timeline+binary+transfer+wait-before-signal semantics "
            "+ honeykrisp-h1-execution.md Step 3 hk_queue.c idiom replays "
            "+ kind-less SYNCOBJ_CREATE regression passed\n");

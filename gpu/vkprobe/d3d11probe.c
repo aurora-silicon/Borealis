@@ -263,6 +263,7 @@ int main(int argc, char **argv)
     printf("device created, feature level %u.%u\n", (unsigned)(got >> 12) & 0xf,
            (unsigned)(got >> 8) & 0xf);
     report_module("vulkan-1.dll");
+    report_module("vulkan_asahi.dll");
 
     hr = ID3D11Device_QueryInterface(dev, &IID_IDXGIVkInteropDevice_, (void **)&interop);
     if (SUCCEEDED(hr)) {

@@ -325,9 +325,7 @@ int ntasi_agx_submission_binding_set_build(
             global[i].memory_class != spec->heap_class ||
             global[i].lifetime != NTASI_AGX_MEMORY_LIFETIME_SUBMISSION ||
             global[i].size != spec->size ||
-            (global[i].dva & (spec->alignment - 1u)) != 0 ||
-            (global[i].cpu_address &
-             (uintptr_t)(spec->alignment - 1u)) != 0)
+            (global[i].dva & (spec->alignment - 1u)) != 0)
             return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;
     }
     for (uint32_t i = 0; i < vm_count; i++) {
@@ -344,9 +342,7 @@ int ntasi_agx_submission_binding_set_build(
             vm[i].binding.memory_class != spec->memory_class ||
             vm[i].binding.lifetime != spec->lifetime ||
             vm[i].binding.size != spec->size ||
-            (vm[i].binding.dva & (spec->alignment - 1u)) != 0 ||
-            (vm[i].binding.cpu_address &
-             (uintptr_t)(spec->alignment - 1u)) != 0)
+            (vm[i].binding.dva & (spec->alignment - 1u)) != 0)
             return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;
         for (uint32_t j = 0; j < i; j++) {
             if (vm[j].plan_index == vm[i].plan_index)
@@ -360,9 +356,7 @@ int ntasi_agx_submission_binding_set_build(
             tpc->memory_class != NTASI_AGX_VM_MEMORY_GPU_FW_PRIVATE_RW ||
             tpc->lifetime != NTASI_AGX_MEMORY_LIFETIME_QUEUE_BUFFER ||
             tpc->size < plan->final_tpc_size ||
-            (tpc->dva & (NTASI_AGX_VM_MIN_ALIGNMENT - 1u)) != 0 ||
-            (tpc->cpu_address &
-             (uintptr_t)(NTASI_AGX_VM_MIN_ALIGNMENT - 1u)) != 0)
+            (tpc->dva & (NTASI_AGX_VM_MIN_ALIGNMENT - 1u)) != 0)
             return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;
     } else if (tpc != NULL) {
         return NTASI_AGX_SUBMISSION_BINDINGS_ERR_MISMATCH;

@@ -102,6 +102,7 @@ sources=(
     "$driver/cores/agx-cmdstream-core/agx_event_completion.c"
     "$driver/cores/agx-cmdstream-core/agx_queue.c"
     "$driver/cores/agx-cmdstream-core/agx_queue_backing.c"
+    "$driver/cores/agx-cmdstream-core/agx_notifier_threshold.c"
     "$driver/cores/agx-cmdstream-core/agx_queue_memory.c"
     "$driver/cores/agx-cmdstream-core/agx_queue_tpc.c"
     "$driver/cores/agx-cmdstream-core/agx_submit_plan.c"
@@ -119,6 +120,7 @@ sources=(
     "$driver/cores/agx-cmdstream-core/agx_submission_owner.c"
     "$driver/cores/agx-cmdstream-core/agx_vm_heap.c"
     "$driver/cores/agx-initdata-core/agx_initdata.c"
+    "$driver/cores/agx-hwdata-iomap-core/agx_hwdata_iomap.c"
     "$driver/cores/agx-rtkit-transport-core/agx_rtkit_transport.c"
     "$driver/cores/agx-resource-core/agx_resource.c"
     "$driver/cores/agx-carveout-core/agx_carveout.c"
@@ -245,6 +247,23 @@ headers=$("$readobj" --file-headers --coff-imports "$out/AppleAgxGpu.sys")
     print -u2 "AppleAgxGpu.sys is terminal-server aware; Windows rejects native images with this flag"
     exit 3
 }
+
+# A rebuild INVALIDATES any catalog sitting next to the binaries: this
+# script cannot produce AppleAgxGpu.cat (MakeCat+SignTool run in the WinPE
+# VM via tools/internal/driver/build-apple-agx-gpu-package.sh, which copies
+# a fresh catalog in AFTER this script returns). Leaving the old one here
+# is exactly the 0.10.0.0 failure: pnputil refused the package with the
+# misleading "hash for the file is not present in the specified catalog"
+# because the staged .cat still cataloged the previous binary. Removing it
+# is fail-closed -- a package staged from this directory without re-running
+# the packaging flow now fails with an OBVIOUS missing-catalog error
+# instead of a tamper claim, and a stale catalog can never be shipped.
+if [[ -f "$out/AppleAgxGpu.cat" ]]; then
+    rm -f "$out/AppleAgxGpu.cat"
+    print "NOTE: removed now-stale AppleAgxGpu.cat; run" \
+        "tools/internal/driver/build-apple-agx-gpu-package.sh to re-catalog" \
+        "before staging this package for pnputil."
+fi
 
 (cd "$out" && shasum -a 256 AppleAgxGpu.sys AppleAgxGpu.pdb \
     AppleAgxGpu.inf > SHA256SUMS.txt)

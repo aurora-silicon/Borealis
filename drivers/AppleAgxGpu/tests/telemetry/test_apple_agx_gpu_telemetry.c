@@ -46,9 +46,32 @@ static uint64_t load64(const unsigned char *bytes, size_t offset)
 
 static void test_abi_is_frozen(void)
 {
-    CHECK(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 480u);
+    CHECK(sizeof(struct apple_agx_gpu_start_telemetry_v1) == 712u);
     CHECK(APPLE_AGX_GPU_TELEMETRY_SIGNATURE == 0x54475841u);
-    CHECK(APPLE_AGX_GPU_TELEMETRY_VERSION == 6u);
+    CHECK(APPLE_AGX_GPU_TELEMETRY_VERSION == 7u);
+    /* v7 APPENDS at 480, where v6 ended. */
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   hwdata_b_probe_qw0) == 480u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   hwdata_b_probe_sgx_sram_ptr) == 504u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   hwdata_b_probe_flags) == 512u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   hwdata_b_probe_chip_id) == 516u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   hwdata_b_probe_iomap_nonzero) == 532u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   hwdata_b_probe_first_nonzero) == 540u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   hwdata_b_probe_window_640) == 544u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   hwdata_b_probe_window_958) == 576u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_event_rptr) == 672u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_fwlog_wptr) == 684u);
+    CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
+                   chan_watermarks_sampled) == 704u);
     /* v4 APPENDS at 264, where v3 ended. */
     CHECK(offsetof(struct apple_agx_gpu_start_telemetry_v1,
                    firmware_step) == 264u);
@@ -144,7 +167,10 @@ static void test_abi_is_frozen(void)
           /* v5: nine 64-bit and twenty 32-bit diagnostic fields. */
           8u * 9u + 4u * 20u +
           /* v6: twelve 32-bit release-boundary fields. */
-          4u * 12u);
+          4u * 12u +
+          /* v7: four 64-bit anchors, eight 32-bit probe fields, two raw
+           * windows of 32 and 96 bytes, ten 32-bit channel fields. */
+          8u * 4u + 4u * 8u + 32u + 96u + 4u * 10u);
 }
 
 /*
@@ -490,8 +516,8 @@ static void test_v3_start_guard_block_is_decodable(void)
 
     memcpy(bytes, &record, sizeof(record));
 
-    CHECK(load32(bytes, 32) == 480u);
-    CHECK(load32(bytes, 28) == 6u);
+    CHECK(load32(bytes, 32) == 712u);
+    CHECK(load32(bytes, 28) == 7u);
     CHECK((load32(bytes, 40) &
            APPLE_AGX_GPU_TELEMETRY_FLAG_START_REFUSED) != 0);
     CHECK(load32(bytes, 44) == 0xC0000120u);
@@ -707,8 +733,8 @@ static void test_v5_firmware_diagnostics_are_decodable(void)
     record.rtkit_crashed = 1u;
     memcpy(bytes, &record, sizeof(record));
 
-    CHECK(load32(bytes, 32) == 480u);
-    CHECK(load32(bytes, 28) == 6u);
+    CHECK(load32(bytes, 32) == 712u);
+    CHECK(load32(bytes, 28) == 7u);
     CHECK(load32(bytes, 280) == 0u);
     CHECK(load32(bytes, 284) == 1u);
     CHECK(load64(bytes, 288) == UINT64_C(0xffffffa000000000));
@@ -762,8 +788,8 @@ static void test_v6_asc_release_boundary_is_decodable(void)
     record.asc_start_pmgr_gfx = 0x0f0000ffu;
     memcpy(bytes, &record, sizeof(record));
 
-    CHECK(load32(bytes, 32) == 480u);
-    CHECK(load32(bytes, 28) == 6u);
+    CHECK(load32(bytes, 32) == 712u);
+    CHECK(load32(bytes, 28) == 7u);
     CHECK(load32(bytes, 432) == 0u);
     CHECK(load32(bytes, 436) == 0x2au);
     CHECK(load32(bytes, 440) == 0x00409d01u);
@@ -778,6 +804,282 @@ static void test_v6_asc_release_boundary_is_decodable(void)
     CHECK(load32(bytes, 476) == 0u);
 }
 
+/*
+ * The v7 HwDataB layout probe, decoded exactly the way the operator will
+ * decide the io_mappings question: by byte offset out of a hex dump, against
+ * the predictions written in the header.
+ */
+static void test_v7_hwdata_b_probe_is_decodable(void)
+{
+    struct apple_agx_gpu_start_telemetry_v1 record;
+    unsigned char bytes[sizeof(record)];
+
+    /* Flag bits, frozen. */
+    CHECK(APPLE_AGX_GPU_HWDATA_B_PROBE_SAMPLED == 0x00000001u);
+    CHECK(APPLE_AGX_GPU_HWDATA_B_PROBE_LENGTH_OK == 0x00000002u);
+    CHECK(APPLE_AGX_GPU_HWDATA_B_PROBE_CHIP_ANCHOR_OK == 0x00000004u);
+    CHECK(APPLE_AGX_GPU_HWDATA_B_PROBE_WINDOW_ZERO == 0x00000008u);
+    CHECK(APPLE_AGX_GPU_HWDATA_B_PROBE_NO_NONZERO == 0xffffffffu);
+    CHECK(APPLE_AGX_GPU_CHAN_SAMPLED_EVENT == 0x00000001u);
+    CHECK(APPLE_AGX_GPU_CHAN_SAMPLED_FWLOG == 0x00000002u);
+    CHECK(APPLE_AGX_GPU_CHAN_SAMPLED_KTRACE == 0x00000004u);
+    CHECK(APPLE_AGX_GPU_CHAN_SAMPLED_STATS == 0x00000008u);
+
+    /*
+     * Case 1: the PREDICTED capture -- anchors match the m1n1 builder's
+     * writes, the whole io_mappings+sgx_sram_ptr window is zero, and the
+     * first nonzero byte of the tail is chip_id itself. This is the shape
+     * that both CONFIRMS the derived offsets and CONFIRMS the fields are
+     * unpopulated (the root-cause measurement).
+     */
+    memset(&record, 0, sizeof(record));
+    record.signature = APPLE_AGX_GPU_TELEMETRY_SIGNATURE;
+    record.version = APPLE_AGX_GPU_TELEMETRY_VERSION;
+    record.size = (uint32_t)sizeof(record);
+    record.hwdata_b_probe_qw0 = UINT64_C(0x1400000000);
+    record.hwdata_b_probe_qw8 = UINT64_C(0xffc00000);
+    record.hwdata_b_probe_ts_base = UINT64_C(0xffffffae10000000);
+    record.hwdata_b_probe_sgx_sram_ptr = 0u;
+    record.hwdata_b_probe_flags =
+        APPLE_AGX_GPU_HWDATA_B_PROBE_SAMPLED |
+        APPLE_AGX_GPU_HWDATA_B_PROBE_LENGTH_OK |
+        APPLE_AGX_GPU_HWDATA_B_PROBE_CHIP_ANCHOR_OK |
+        APPLE_AGX_GPU_HWDATA_B_PROBE_WINDOW_ZERO;
+    record.hwdata_b_probe_chip_id = 0x6020u;
+    record.hwdata_b_probe_base_clock_khz = 24000u;
+    record.hwdata_b_probe_power_sample_period = 8u;
+    record.hwdata_b_probe_prefix_nonzero = 0u;
+    record.hwdata_b_probe_iomap_nonzero = 0u;
+    record.hwdata_b_probe_slot_bitmap = 0u;
+    record.hwdata_b_probe_first_nonzero = 0x968u;
+    /* window_958: 16 zero bytes then chip_id LE -- the builder's byte
+     * pattern at the boundary. */
+    record.hwdata_b_probe_window_958[16] = 0x20;
+    record.hwdata_b_probe_window_958[17] = 0x60;
+    record.chan_fwlog_rptr = 0u;
+    record.chan_fwlog_wptr = 0u;
+    record.chan_watermarks_sampled =
+        APPLE_AGX_GPU_CHAN_SAMPLED_EVENT | APPLE_AGX_GPU_CHAN_SAMPLED_FWLOG |
+        APPLE_AGX_GPU_CHAN_SAMPLED_KTRACE | APPLE_AGX_GPU_CHAN_SAMPLED_STATS;
+    memcpy(bytes, &record, sizeof(record));
+
+    CHECK(load64(bytes, 480) == UINT64_C(0x1400000000));
+    CHECK(load64(bytes, 488) == UINT64_C(0xffc00000));
+    CHECK(load64(bytes, 496) == UINT64_C(0xffffffae10000000));
+    CHECK(load64(bytes, 504) == 0u);
+    CHECK(load32(bytes, 512) == 0xfu);
+    CHECK(load32(bytes, 516) == 0x6020u);
+    CHECK(load32(bytes, 520) == 24000u);
+    CHECK(load32(bytes, 524) == 8u);
+    CHECK(load32(bytes, 528) == 0u);
+    CHECK(load32(bytes, 532) == 0u);   /* THE measurement */
+    CHECK(load32(bytes, 536) == 0u);
+    CHECK(load32(bytes, 540) == 0x968u);
+    /* The raw boundary window: bytes 576+16/+17 are chip_id LE. */
+    CHECK(bytes[576 + 16] == 0x20 && bytes[576 + 17] == 0x60);
+    CHECK(bytes[576] == 0 && bytes[576 + 15] == 0);
+    /* FWLOG wptr 0 AND sampled: the io_mappings-consistent shape. */
+    CHECK((load32(bytes, 704) & APPLE_AGX_GPU_CHAN_SAMPLED_FWLOG) != 0);
+    CHECK(load32(bytes, 684) == 0u);
+
+    /*
+     * Case 2: the layout-mismatch shape. chip_id reads something else at
+     * +0x968, so CHIP_ANCHOR_OK stays clear -- and the driver's populate
+     * gate must have refused to write. An unsampled record must also never
+     * be read as "measured zero": flags bit 0 clear says so.
+     */
+    memset(&record, 0, sizeof(record));
+    record.signature = APPLE_AGX_GPU_TELEMETRY_SIGNATURE;
+    record.version = APPLE_AGX_GPU_TELEMETRY_VERSION;
+    record.size = (uint32_t)sizeof(record);
+    record.hwdata_b_probe_flags = APPLE_AGX_GPU_HWDATA_B_PROBE_SAMPLED |
+                                  APPLE_AGX_GPU_HWDATA_B_PROBE_LENGTH_OK;
+    record.hwdata_b_probe_chip_id = 0x1884u; /* junk that landed there */
+    record.hwdata_b_probe_iomap_nonzero = 137u;
+    record.hwdata_b_probe_first_nonzero = 0x644u;
+    memcpy(bytes, &record, sizeof(record));
+
+    CHECK((load32(bytes, 512) &
+           APPLE_AGX_GPU_HWDATA_B_PROBE_CHIP_ANCHOR_OK) == 0);
+    CHECK((load32(bytes, 512) &
+           APPLE_AGX_GPU_HWDATA_B_PROBE_WINDOW_ZERO) == 0);
+    CHECK(load32(bytes, 516) != 0x6020u);
+    CHECK(load32(bytes, 532) == 137u);
+
+    /* And the never-sampled record: everything zero INCLUDING bit 0. */
+    memset(&record, 0, sizeof(record));
+    memcpy(bytes, &record, sizeof(record));
+    CHECK((load32(bytes, 512) & APPLE_AGX_GPU_HWDATA_B_PROBE_SAMPLED) == 0);
+    CHECK((load32(bytes, 704) & APPLE_AGX_GPU_CHAN_SAMPLED_FWLOG) == 0);
+}
+
+static void test_completion_failure_record_is_frozen(void)
+{
+    struct apple_agx_gpu_completion_failure_v1 record;
+    unsigned char bytes[sizeof(record)];
+
+    CHECK(sizeof(record) == 104u);
+    CHECK(APPLE_AGX_GPU_COMPLETION_FAILURE_SIGNATURE == 0x46434741u);
+    CHECK(APPLE_AGX_GPU_COMPLETION_FAILURE_VERSION == 1u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                   fault_info) == 0u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                   fault_address) == 8u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                   signature) == 16u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                   poison_reason) == 28u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                   terminal_kind) == 40u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                   recovery_status) == 72u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                   dispatcher_status) == 84u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                   generation) == 96u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_failure_v1,
+                   valid) == 100u);
+
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_POISON_NONE == 0);
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_FAULT == 1);
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_TIMEOUT == 2);
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_CHANNEL_ERROR == 3);
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_POISON_OUTCOME_DISPATCH == 15);
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_POISON_CHANNEL_OUTCOME_DISPATCH == 16);
+
+    memset(&record, 0, sizeof(record));
+    record.fault_info = UINT64_C(0x1122334455667788);
+    record.fault_address = UINT64_C(0x8877665544332211);
+    record.signature = APPLE_AGX_GPU_COMPLETION_FAILURE_SIGNATURE;
+    record.version = APPLE_AGX_GPU_COMPLETION_FAILURE_VERSION;
+    record.size = (uint32_t)sizeof(record);
+    record.poison_reason =
+        APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_FAULT;
+    record.poison_status = (int32_t)0xc0000185u;
+    record.terminal_kind = 1u;
+    record.terminal_slot = 9u;
+    record.terminal_value = 42u;
+    record.terminal_observed_stamp = 41u;
+    record.terminal_fired_count = 1u;
+    record.terminal_fired_stamp0 = 42u;
+    record.recovery_status = (int32_t)0xc00000bbu;
+    record.outcome_succeeded = 0u;
+    record.outcome_fault = 1u;
+    record.dispatcher_status = 0;
+    record.generation = 1u;
+    record.valid = 1u;
+    memcpy(bytes, &record, sizeof(record));
+
+    CHECK(load64(bytes, 0) == UINT64_C(0x1122334455667788));
+    CHECK(load64(bytes, 8) == UINT64_C(0x8877665544332211));
+    CHECK(load32(bytes, 16) == APPLE_AGX_GPU_COMPLETION_FAILURE_SIGNATURE);
+    CHECK(load32(bytes, 28) ==
+          APPLE_AGX_GPU_COMPLETION_POISON_TERMINAL_FAULT);
+    CHECK(load32(bytes, 40) == 1u);
+    CHECK(load32(bytes, 48) == 9u);
+    CHECK(load32(bytes, 56) == 41u);
+    CHECK(load32(bytes, 64) == 1u);
+    CHECK(load32(bytes, 68) == 42u);
+    CHECK(load32(bytes, 96) == 1u);
+    CHECK(load32(bytes, 100) == 1u);
+}
+
+static void test_completion_apply_failure_record_is_frozen(void)
+{
+    struct apple_agx_gpu_completion_apply_failure_v1 record;
+    unsigned char bytes[sizeof(record)];
+
+    CHECK(sizeof(record) == 232u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   action_token) == 0u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   drain_entry_offset) == 24u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   signature) == 32u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   failure_stage) == 44u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   owner_failure_reason) == 52u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   owner0_slot) == 76u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   owner1_slot) == 104u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   queue_record_slot) == 132u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   queue_record_target_stamp) == 164u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   drain_transaction_state) == 176u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   drain_live_rptr) == 212u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   generation) == 224u);
+    CHECK(offsetof(struct apple_agx_gpu_completion_apply_failure_v1,
+                   valid) == 228u);
+
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_NONE == 0);
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_PREPARE == 1);
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_APPLY == 2);
+    CHECK((int)APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_DRAIN_ADVANCE == 3);
+    CHECK((int)APPLE_AGX_GPU_OWNER_FAILURE_DUP_TOKEN == 1);
+    CHECK((int)APPLE_AGX_GPU_OWNER_FAILURE_NOT_FOUND == 2);
+    CHECK((int)APPLE_AGX_GPU_OWNER_FAILURE_IDENTITY_MISMATCH == 3);
+    CHECK((int)APPLE_AGX_GPU_OWNER_FAILURE_BAD_STATE == 4);
+    CHECK((int)APPLE_AGX_GPU_OWNER_FAILURE_TERMINAL_OUTCOME_MISMATCH == 5);
+
+    memset(&record, 0, sizeof(record));
+    record.action_token = UINT64_C(0x1122334455667788);
+    record.owner0_token = record.action_token;
+    record.drain_entry_offset = UINT64_C(0x12340);
+    record.signature = APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_SIGNATURE;
+    record.version = APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_VERSION;
+    record.size = (uint32_t)sizeof(record);
+    record.failure_stage =
+        APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_DRAIN_ADVANCE;
+    record.failure_rc = -5;
+    record.owner_failure_reason = APPLE_AGX_GPU_OWNER_FAILURE_NONE;
+    record.action_queue_id = 7u;
+    record.action_queue_generation = 3u;
+    record.owner0_slot = APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_NO_SLOT;
+    record.owner1_slot = APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_NO_SLOT;
+    record.queue_record_slot = 9u;
+    record.queue_record_state = 3u;
+    record.queue_record_target_stamp[2] = 0x02000100u;
+    record.drain_transaction_state = 2u;
+    record.drain_result_kind = 1u;
+    record.drain_ring_count = 0x100u;
+    record.drain_message_size = 0x38u;
+    record.drain_before_rptr = 4u;
+    record.drain_before_wptr = 6u;
+    record.drain_after_rptr = 5u;
+    record.drain_pending_count = 2u;
+    record.drain_live_rptr = 5u;
+    record.drain_live_wptr = 6u;
+    record.drain_live_state_valid = 1u;
+    record.generation = 1u;
+    record.valid = 1u;
+    memcpy(bytes, &record, sizeof(record));
+
+    CHECK(load64(bytes, 0) == UINT64_C(0x1122334455667788));
+    CHECK(load64(bytes, 24) == UINT64_C(0x12340));
+    CHECK(load32(bytes, 32) ==
+          APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_SIGNATURE);
+    CHECK(load32(bytes, 44) ==
+          APPLE_AGX_GPU_COMPLETION_APPLY_FAILURE_STAGE_DRAIN_ADVANCE);
+    CHECK(load32(bytes, 48) == (uint32_t)-5);
+    CHECK(load32(bytes, 52) == APPLE_AGX_GPU_OWNER_FAILURE_NONE);
+    CHECK(load32(bytes, 132) == 9u);
+    CHECK(load32(bytes, 172) == 0x02000100u);
+    CHECK(load32(bytes, 192) == 4u);
+    CHECK(load32(bytes, 196) == 6u);
+    CHECK(load32(bytes, 200) == 5u);
+    CHECK(load32(bytes, 212) == 5u);
+    CHECK(load32(bytes, 216) == 6u);
+    CHECK(load32(bytes, 220) == 1u);
+    CHECK(load32(bytes, 224) == 1u);
+    CHECK(load32(bytes, 228) == 1u);
+}
+
 int main(void)
 {
     test_abi_is_frozen();
@@ -790,6 +1092,9 @@ int main(void)
     test_v4_firmware_step_block_is_decodable();
     test_v5_firmware_diagnostics_are_decodable();
     test_v6_asc_release_boundary_is_decodable();
+    test_v7_hwdata_b_probe_is_decodable();
+    test_completion_failure_record_is_frozen();
+    test_completion_apply_failure_record_is_frozen();
 
     if (failures != 0) {
         printf("apple-agx-gpu telemetry: %d check(s) FAILED\n", failures);

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sat, 8 Aug 2026 03:30:00 -0400
+Subject: [PATCH] hk/win: propagate a failed BO map to Vulkan
+
+The Windows winsys reports GEM_MMAP failure by leaving bo->_map NULL, because
+agx_device_ops::bo_mmap has a void signature.  hk_MapMemory2KHR did not check
+that result: it performed pointer arithmetic on NULL, wrote that value to the
+application, and returned VK_SUCCESS.  The first readback access then crashed
+the application instead of reporting VK_ERROR_MEMORY_MAP_FAILED.
+
+This became deterministic when a terminal GPU Event set the KMD's device-loss
+latch: the old global gate rejected even host-only GEM_MMAP.  The KMD now lets
+existing BOs be mapped and cleaned up after loss, but allocation/resource
+failure is still possible and Vulkan must propagate it correctly regardless.
+
+Also print both errno and the original Win32 error at the transport boundary.
+The old log named only the handle, making STATUS_DEVICE_REMOVED and an actual
+mapping-resource failure indistinguishable.
+---
+ src/asahi/lib/agx_device_win.c       | 8 ++++++--
+ src/asahi/vulkan/hk_device_memory.c | 7 +++++++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index e62c22b..ca5be30 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -374,9 +374,13 @@ win_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
+
+    int ret = ntagx_ioctl(dev->hdev, NTASI_KMD_UAPI_IOCTL_GEM_MMAP, &gem_mmap);
+    if (ret) {
++      int error_number = errno;
++      DWORD win32_error = GetLastError();
++
+       bo->_map = NULL;
+-      fprintf(stderr, "NTASI_KMD_UAPI_IOCTL_GEM_MMAP failed: handle=%u\n",
+-              bo->uapi_handle);
++      fprintf(stderr, "NTASI_KMD_UAPI_IOCTL_GEM_MMAP failed: handle=%u "
++                      "errno=%d win32=%lu\n", bo->uapi_handle,
++              error_number, (unsigned long)win32_error);
+       return;
+    }
+
+diff --git a/src/asahi/vulkan/hk_device_memory.c b/src/asahi/vulkan/hk_device_memory.c
+index c99ef19..f9856cc 100644
+--- a/src/asahi/vulkan/hk_device_memory.c
++++ b/src/asahi/vulkan/hk_device_memory.c
+@@ -331,6 +331,13 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
+    }
+
+    mem->map = agx_bo_map_placed(mem->bo, fixed_addr);
++   if (mem->map == NULL) {
++      *ppData = NULL;
++      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
++                       "failed to map memory BO handle %u",
++                       mem->bo->uapi_handle);
++   }
++
+    assert(!fixed_addr || mem->map == fixed_addr);
+    *ppData = mem->map + offset;
+
+--
+2.50.1

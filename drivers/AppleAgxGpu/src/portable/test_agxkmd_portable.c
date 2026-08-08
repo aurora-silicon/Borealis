@@ -790,6 +790,46 @@ static void test_dispatch_id_from_ctl(void)
     check(AGXKMD_IOCTL_ID_COUNT == 23u, "23 total recognized ioctl ids (11 pinned + 12 extension)");
 }
 
+static void test_dispatch_device_loss_allowlist(void)
+{
+    static const uint32_t allowed[] = {
+        NTASI_KMD_UAPI_GET_PARAMS,
+        NTASI_KMD_UAPI_GET_TIME,
+        NTASI_KMD_UAPI_VM_DESTROY,
+        NTASI_KMD_UAPI_GEM_MMAP_OFFSET,
+        NTASI_KMD_UAPI_GEM_BIND_OBJECT,
+        NTASI_KMD_UAPI_QUEUE_DESTROY,
+        NTASI_KMD_UAPI_EXT_SYNCOBJ_DESTROY,
+        NTASI_KMD_UAPI_EXT_GEM_CLOSE,
+        NTASI_KMD_UAPI_EXT_GEM_MMAP,
+        NTASI_KMD_UAPI_EXT_GEM_MUNMAP,
+    };
+
+    for (uint32_t id = 0; id < AGXKMD_IOCTL_ID_COUNT; id++) {
+        bool expected_allowed = false;
+
+        for (uint32_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
+            if (id == allowed[i])
+                expected_allowed = true;
+
+        check(agxkmd_ioctl_allowed_after_device_loss(id) == expected_allowed,
+              "device-loss dispatch classification is exhaustive");
+    }
+
+    check(agxkmd_ioctl_allowed_after_device_loss(
+              NTASI_KMD_UAPI_EXT_GEM_MMAP),
+          "device loss still permits GEM_MMAP readback");
+    check(agxkmd_ioctl_allowed_after_device_loss(
+              NTASI_KMD_UAPI_EXT_GEM_MUNMAP),
+          "device loss still permits GEM_MUNMAP cleanup");
+    check(agxkmd_ioctl_allowed_after_device_loss(
+              NTASI_KMD_UAPI_EXT_GEM_CLOSE),
+          "device loss still permits GEM_CLOSE cleanup");
+    check(!agxkmd_ioctl_allowed_after_device_loss(
+              AGXKMD_IOCTL_ID_COUNT),
+          "device loss rejects an unknown ioctl id");
+}
+
 int main(void)
 {
     test_objtable_vm();
@@ -810,6 +850,7 @@ int main(void)
     test_validate_syncobj_and_gem_ext();
 
     test_dispatch_id_from_ctl();
+    test_dispatch_device_loss_allowlist();
 
     printf("agxkmd-portable: ioctl validation + object-table contract passed\n");
     return 0;

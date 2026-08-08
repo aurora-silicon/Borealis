@@ -303,8 +303,9 @@ static void test_mixed_materialization(void)
     check(get_u64le(scene_raw + 0x00) == control.dva &&
               get_u64le(scene_raw + 0x08) == control.dva &&
               get_u64le(scene_raw + 0x28) == user.dva &&
-              get_u64le(scene_raw + 0x40) ==
-                  f->resources.buffer_stats_dva,
+              get_u64le(scene_raw + 0x3c) ==
+                  f->resources.buffer_stats_dva &&
+              get_u32le(scene_raw + 0x44) == 0,
           "exact G14X Scene control/user/stats pointers");
     explicit_raw = (const uint8_t *)explicit.cpu_address;
     check(get_u32le(explicit_raw) == 4 &&

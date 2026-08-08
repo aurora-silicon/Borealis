@@ -184,11 +184,27 @@ def validate(root: pathlib.Path, arch: str) -> None:
 
     validate_icd_manifest(root / "icd/asahi_icd.json")
 
-    runner = (root / "run-headless-d3d11.cmd").read_text(encoding="utf-8")
+    cmd_runner = (root / "run-headless-d3d11.cmd").read_text(encoding="utf-8")
+    for marker in ("run-d3d11-smoke.ps1", "%errorlevel%"):
+        if marker not in cmd_runner:
+            raise ValueError(f"CMD runner is missing delegation contract: {marker}")
+
+    runner = (root / "run-d3d11-smoke.ps1").read_text(encoding="utf-8")
     for marker in (
         "J414S_D3D11_SMOKE_PASS",
         "J414S_D3D11_SMOKE_FAIL",
-        "d3d11probe-arm64.exe",
+        "VK_DRIVER_FILES",
+        "WaitForExit($TimeoutSeconds * 1000)",
+        "$process.Refresh()",
+        "[int]$exitCode = $process.ExitCode",
+        "icdprobe-{0}.exe",
+        "vkprobe-{0}.exe",
+        "d3d11probe-{0}.exe",
+        "IDXGIVkInteropDevice",
+        "VERIFIED Out\\[i\\] == 3i for all 64 elements",
+        "VERIFIED all 8 sampled texels exact",
+        "dxvk-log-missing",
+        "vulkan_asahi\\.dll",
     ):
         if marker not in runner:
             raise ValueError(f"runner is missing required stage/marker: {marker}")

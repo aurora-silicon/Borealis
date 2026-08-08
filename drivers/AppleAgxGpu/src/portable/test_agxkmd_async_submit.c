@@ -294,10 +294,12 @@ static void test_binary_output_busy_and_duplicate_rejected(void)
               syncobjs.objects[active - 1u].submission_refs == 1 &&
               agxkmd_async_binary_mutation_preflight(&syncobjs, active) ==
                   AGXKMD_ASYNC_ERR_BUSY &&
+              agxkmd_async_binary_reset_preflight(&syncobjs, active) ==
+                  AGXKMD_ASYNC_OK &&
               agxkmd_async_binary_signal_replace(
                   &bridge, &fences, &syncobjs, active) ==
                   AGXKMD_ASYNC_ERR_BUSY,
-          "active binary output blocks signal reset transfer-destination and re-output");
+          "active binary output blocks signal/transfer/re-output but permits consumption reset");
 
     bridge_before = bridge;
     scheduler_before = scheduler;
@@ -347,6 +349,83 @@ static void test_binary_output_busy_and_duplicate_rejected(void)
               agxkmd_async_binary_mutation_preflight(&syncobjs, active) ==
                   AGXKMD_ASYNC_OK,
           "terminal binary output releases the mutation gate");
+}
+
+static void test_binary_reset_preserves_captured_inflight_payload(void)
+{
+    struct agxkmd_async_bridge bridge;
+    struct ntasi_agx_async_scheduler scheduler;
+    struct ntasi_agx_async_fence_store fences;
+    struct ntasi_kmd_syncobj_store syncobjs;
+    struct ntasi_kmd_syncobj_output_transaction transaction;
+    struct agxkmd_async_accept_result producer, consumer;
+    struct ntasi_agx_async_ready ready;
+    struct ntasi_agx_async_terminal terminal;
+    struct ntasi_kmd_syncobj_output output;
+    struct ntasi_kmd_uapi_sync sync;
+    uint32_t handle = 0, producer_generation = 0, consumer_generation = 0;
+
+    agxkmd_async_bridge_init(&bridge);
+    ntasi_agx_async_scheduler_init(&scheduler);
+    ntasi_agx_async_fence_store_init(&fences);
+    ntasi_kmd_syncobj_store_init(&syncobjs);
+    check(ntasi_kmd_syncobj_create(
+              &syncobjs, NTASI_KMD_SYNCOBJ_BINARY, 0, &handle) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_agx_async_queue_open(
+                  &scheduler, 1, &producer_generation) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_queue_open(
+                  &scheduler, 2, &consumer_generation) ==
+                  NTASI_AGX_ASYNC_OK,
+          "prepare binary reset with captured producer payload");
+
+    sync = binary(handle);
+    check(agxkmd_async_accept_uapi(
+              &bridge, &scheduler, &fences, &syncobjs,
+              1, producer_generation, 80, (uintptr_t)0xa000,
+              &sync, 0, 1, &transaction, &producer) == AGXKMD_ASYNC_OK &&
+              agxkmd_async_accept_uapi(
+                  &bridge, &scheduler, &fences, &syncobjs,
+                  2, consumer_generation, 81, (uintptr_t)0xa100,
+                  &sync, 1, 0, NULL, &consumer) == AGXKMD_ASYNC_OK &&
+              syncobjs.objects[handle - 1u].submission_refs == 1 &&
+              syncobjs.objects[handle - 1u].binary_output_attached &&
+              agxkmd_async_binary_mutation_preflight(
+                  &syncobjs, handle) == AGXKMD_ASYNC_ERR_BUSY &&
+              agxkmd_async_binary_reset_preflight(
+                  &syncobjs, handle) == AGXKMD_ASYNC_OK,
+          "consumer captures immutable producer payload before reset");
+
+    check(agxkmd_async_forget_handle(&bridge, &fences, handle) ==
+              AGXKMD_ASYNC_OK &&
+              ntasi_kmd_syncobj_reset(&syncobjs, handle) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              !bridge.identities[0].in_use &&
+              syncobjs.objects[handle - 1u].submission_refs == 1 &&
+              !syncobjs.objects[handle - 1u].binary_output_attached &&
+              !syncobjs.objects[handle - 1u].binary_signaled,
+          "reset detaches handle while old producer payload stays retained");
+
+    output = (struct ntasi_kmd_syncobj_output){
+        .kind = NTASI_KMD_SYNCOBJ_BINARY, .handle = handle, .point = 0};
+    check(ntasi_agx_async_worker_take_next(&scheduler, &ready) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ready.submission_token == producer.submission_token &&
+              ntasi_kmd_syncobj_output_signal_many(
+                  &syncobjs, &output, 1) == NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_agx_async_finish(
+                  &scheduler, &fences, producer.submission_token,
+                  &terminal) == NTASI_AGX_ASYNC_OK &&
+              syncobjs.objects[handle - 1u].submission_refs == 0 &&
+              !syncobjs.objects[handle - 1u].binary_signaled &&
+              ntasi_agx_async_worker_take_next(&scheduler, &ready) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ready.submission_token == consumer.submission_token &&
+              ntasi_agx_async_finish(
+                  &scheduler, &fences, consumer.submission_token,
+                  &terminal) == NTASI_AGX_ASYNC_OK,
+          "old completion wakes captured consumer without signaling reset handle");
 }
 
 static void test_direct_binary_signal_replaces_payload(void)
@@ -478,6 +557,62 @@ static void test_timeline_multi_output_remains_monotonic(void)
           "timeline completion clamps to maximum point and retires one ref");
 }
 
+static void test_completed_timeline_points_do_not_exhaust_bridge(void)
+{
+    struct agxkmd_async_bridge bridge;
+    struct ntasi_agx_async_scheduler scheduler;
+    struct ntasi_agx_async_fence_store fences;
+    struct ntasi_kmd_syncobj_store syncobjs;
+    struct ntasi_kmd_syncobj_output_transaction transaction;
+    struct agxkmd_async_accept_result producer;
+    struct ntasi_agx_async_ready ready;
+    struct ntasi_agx_async_terminal terminal;
+    struct ntasi_kmd_syncobj_output output;
+    struct ntasi_kmd_uapi_sync sync;
+    uint32_t handle = 0, generation = 0;
+    uint32_t point;
+
+    agxkmd_async_bridge_init(&bridge);
+    ntasi_agx_async_scheduler_init(&scheduler);
+    ntasi_agx_async_fence_store_init(&fences);
+    ntasi_kmd_syncobj_store_init(&syncobjs);
+    check(ntasi_kmd_syncobj_create(
+              &syncobjs, NTASI_KMD_SYNCOBJ_TIMELINE, 0, &handle) ==
+                  NTASI_KMD_SYNCOBJ_OK &&
+              ntasi_agx_async_queue_open(&scheduler, 1, &generation) ==
+                  NTASI_AGX_ASYNC_OK,
+          "prepare long-lived timeline identity reclamation");
+
+    for (point = 1; point <= AGXKMD_ASYNC_MAX_IDENTITIES * 2u; point++) {
+        bool enqueue = true;
+
+        sync = timeline(handle, point);
+        output.kind = NTASI_KMD_SYNCOBJ_TIMELINE;
+        output.handle = handle;
+        output.point = point;
+        check(agxkmd_async_accept_uapi(
+                  &bridge, &scheduler, &fences, &syncobjs,
+                  1, generation, 90, (uintptr_t)(0xb000u + point),
+                  &sync, 0, 1, &transaction, &producer) ==
+                      AGXKMD_ASYNC_OK &&
+                  ntasi_agx_async_worker_take_next(&scheduler, &ready) ==
+                      NTASI_AGX_ASYNC_OK &&
+                  ntasi_kmd_syncobj_output_signal_many(
+                      &syncobjs, &output, 1) == NTASI_KMD_SYNCOBJ_OK &&
+                  ntasi_agx_async_finish(
+                      &scheduler, &fences, producer.submission_token,
+                      &terminal) == NTASI_AGX_ASYNC_OK &&
+                  agxkmd_async_refresh(
+                      &bridge, &scheduler, &fences, &syncobjs, &enqueue) ==
+                      AGXKMD_ASYNC_OK &&
+                  !bridge.identities[0].in_use,
+              "completed timeline point releases bridge identity");
+    }
+    check(syncobjs.objects[handle - 1u].signaled_point ==
+              AGXKMD_ASYNC_MAX_IDENTITIES * 2u,
+          "more than one bridge generation completes monotonically");
+}
+
 int main(void)
 {
     test_materialize_chain_and_passive_fifo();
@@ -485,8 +620,10 @@ int main(void)
     test_invalid_output_rolls_back_sync_store();
     test_binary_input_requires_current_payload();
     test_binary_output_busy_and_duplicate_rejected();
+    test_binary_reset_preserves_captured_inflight_payload();
     test_direct_binary_signal_replaces_payload();
     test_timeline_multi_output_remains_monotonic();
+    test_completed_timeline_points_do_not_exhaust_bridge();
     printf("agxkmd-async-submit: UAPI retention, binary payload safety, "
            "and passive FIFO passed\n");
     return 0;

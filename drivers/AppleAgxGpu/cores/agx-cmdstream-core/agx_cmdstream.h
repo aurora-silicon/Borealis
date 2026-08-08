@@ -209,10 +209,116 @@ int ntasi_agx_pack_run_cmdqueue(const struct ntasi_agx_ver *v, uint8_t queue_typ
 int ntasi_agx_pack_device_control_initialize(
     const struct ntasi_agx_ver *v, uint8_t *buf, size_t *len);
 
-/* The two DeviceControl opcodes this driver emits, exposed so a caller (and a
+/* The DeviceControl opcodes this driver emits, exposed so a caller (and a
  * regression test) can pin them without re-deriving the variant list. */
 uint32_t ntasi_agx_devctrl_opcode_initialize(const struct ntasi_agx_ver *v);
 uint32_t ntasi_agx_devctrl_opcode_recover_channel(const struct ntasi_agx_ver *v);
+uint32_t ntasi_agx_devctrl_opcode_destroy_context(const struct ntasi_agx_ver *v);
+
+/*
+ * DeviceControlMsg::DestroyContext. Asahi sends this synchronously when a
+ * RenderQueue or ComputeQueue is dropped, and does not release the referenced
+ * GpuContextData/QueueInfo backing until the DeviceControl read pointer has
+ * acknowledged the message. The four ctx bytes are firmware-mutated fields
+ * sampled from GpuContextData immediately before retirement.
+ *
+ * G14X/13.5 wire layout is the compact GPU ABI layout, not natural C
+ * alignment and not m1n1's stale DC_DestroyContext view:
+ *   +0x00 u32 opcode (0x18; 0x17 before firmware 13.3)
+ *   +0x04 u32 unk_4 = 0
+ *   +0x08 u8  ctx_23
+ *   +0x09 u32 unk_c = 0, +0x0d u32 unk_10 = 0
+ *   +0x11 u8  ctx_0, +0x12 u8 ctx_1, +0x13 u8 ctx_4
+ *   +0x14 u64 gpu_context
+ * all other bytes are zero. The message is 0x30 bytes on G14X.
+ */
+struct ntasi_agx_destroy_context {
+    uint64_t gpu_context_dva;
+    uint8_t ctx_0;
+    uint8_t ctx_1;
+    uint8_t ctx_4;
+    uint8_t ctx_23;
+};
+
+/*
+ * Asahi's allocator-pressure cache flush is encoded as the one non-context
+ * DestroyContext form accepted by firmware: both leading context bytes are
+ * 0xff and the weak context pointer (plus the remaining context bytes) is
+ * zero.  Keep construction and recognition explicit so a null pointer can
+ * never accidentally turn an ordinary context retirement into a global
+ * cache flush.
+ */
+void ntasi_agx_destroy_context_cache_flush_init(
+    struct ntasi_agx_destroy_context *context);
+bool ntasi_agx_destroy_context_is_cache_flush(
+    const struct ntasi_agx_destroy_context *context);
+
+int ntasi_agx_pack_device_control_destroy_context(
+    const struct ntasi_agx_ver *v,
+    const struct ntasi_agx_destroy_context *context,
+    uint8_t *buf, size_t *len);
+
+/*
+ * Retained DestroyContext publication transaction. The caller supplies the
+ * already-mapped private DeviceControl ring and shared ChannelState. The core
+ * writes the cached ring entry first and the shared wptr only in publish();
+ * the platform must flush/order between those two calls, then ring the
+ * DeviceControl doorbell and call mark_sent(). Acknowledgement is licensed
+ * only by observing firmware's rptr at after_wptr. Keeping this transaction
+ * in the queue lifetime object makes timeout retry idempotent: PUBLISHED may
+ * resend its doorbell, while SENT may only poll for the original ack.
+ */
+#define NTASI_AGX_DEVCTRL_MAX_MESSAGE_SIZE 0x40u
+
+enum ntasi_agx_devctrl_destroy_state {
+    NTASI_AGX_DEVCTRL_DESTROY_IDLE = 0,
+    NTASI_AGX_DEVCTRL_DESTROY_PREPARED,
+    NTASI_AGX_DEVCTRL_DESTROY_WRITTEN,
+    NTASI_AGX_DEVCTRL_DESTROY_PUBLISHED,
+    NTASI_AGX_DEVCTRL_DESTROY_SENT,
+    NTASI_AGX_DEVCTRL_DESTROY_ACKNOWLEDGED,
+};
+
+struct ntasi_agx_devctrl_live {
+    uint8_t *ring;
+    size_t ring_size;
+    uint8_t *state;
+    size_t state_size;
+    uint32_t message_count;
+    uint32_t message_size;
+};
+
+struct ntasi_agx_devctrl_destroy_transaction {
+    enum ntasi_agx_devctrl_destroy_state state;
+    struct ntasi_agx_destroy_context context;
+    uint32_t before_rptr;
+    uint32_t before_wptr;
+    uint32_t after_wptr;
+    uint32_t message_count;
+    uint32_t message_size;
+    uint8_t before_message[NTASI_AGX_DEVCTRL_MAX_MESSAGE_SIZE];
+    uint8_t after_message[NTASI_AGX_DEVCTRL_MAX_MESSAGE_SIZE];
+};
+
+void ntasi_agx_devctrl_destroy_transaction_init(
+    struct ntasi_agx_devctrl_destroy_transaction *transaction);
+int ntasi_agx_devctrl_destroy_prepare(
+    const struct ntasi_agx_ver *v,
+    const struct ntasi_agx_destroy_context *context,
+    const struct ntasi_agx_devctrl_live *live,
+    struct ntasi_agx_devctrl_destroy_transaction *transaction);
+int ntasi_agx_devctrl_destroy_write(
+    const struct ntasi_agx_devctrl_live *live,
+    struct ntasi_agx_devctrl_destroy_transaction *transaction);
+int ntasi_agx_devctrl_destroy_publish(
+    const struct ntasi_agx_devctrl_live *live,
+    struct ntasi_agx_devctrl_destroy_transaction *transaction);
+int ntasi_agx_devctrl_destroy_mark_sent(
+    struct ntasi_agx_devctrl_destroy_transaction *transaction);
+int ntasi_agx_devctrl_destroy_observe(
+    const struct ntasi_agx_devctrl_live *live,
+    struct ntasi_agx_devctrl_destroy_transaction *transaction,
+    bool *acknowledged);
 
 /*
  * DeviceControlMsg::RecoverChannel (fw/channels.rs:187-192), the message Asahi
@@ -238,8 +344,23 @@ int ntasi_agx_pack_device_control_recover_channel(
  * as ntasi_agx_pack_run_cmdqueue: 0x20 bytes, or 0x40 for G14X-or-later
  * (v->gen==14 && v->x, or v->gen>14) whose trailing 0x20 bytes are zero pad.
  */
+/*
+ * `internal_barrier_type` is the G14X-only word at +0x20 (fw/workqueue.rs:42,
+ * commented there as "G14X addition"). It is NOT a don't-care: Asahi writes a
+ * different value for each of the two barriers it emits, and they are the only
+ * two this driver emits as well --
+ *
+ *   0 -- the INTERNAL render barrier, queued on the fragment pipe so the 3D
+ *        phase waits for the vertex stamp (queue/render.rs:366).
+ *   1 -- the EXPLICIT cross-command barrier, which also carries the distinct
+ *        uuid 0xffffbbbb (queue/mod.rs:814).
+ *
+ * Before this parameter existed the field was left as memset zero for both,
+ * which silently made every explicit barrier claim to be an internal one.
+ */
 int ntasi_agx_pack_barrier(const struct ntasi_agx_ver *v, uint64_t stamp_dva, uint32_t wait_value,
-                            uint32_t event_slot, uint32_t stamp_self, uint32_t uuid, uint8_t *buf,
+                            uint32_t event_slot, uint32_t stamp_self, uint32_t uuid,
+                            uint32_t internal_barrier_type, uint8_t *buf,
                             size_t *len);
 
 /* End/RetireStamp microsequence op header word: OpCode::RetireStamp (0x18)

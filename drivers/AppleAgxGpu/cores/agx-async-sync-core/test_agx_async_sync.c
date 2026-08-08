@@ -458,6 +458,91 @@ static void test_imported_output_binding(void)
           "imported binding and snapshots retire independently");
 }
 
+static void test_file_close_retirement_gates_async_lifetime(void)
+{
+    struct ntasi_agx_async_fence_store fences;
+    struct ntasi_agx_async_scheduler scheduler;
+    struct ntasi_agx_async_submit submit;
+    struct ntasi_agx_async_ready ready;
+    struct ntasi_agx_async_terminal terminal;
+    uint64_t blocked = 0;
+    uint64_t waiting = 0, ready_token = 0, published = 0, completion = 0;
+    uint32_t waiting_generation = 0;
+    uint32_t ready_generation = 0;
+    uint32_t published_generation = 0;
+    bool enqueue;
+
+    ntasi_agx_async_fence_store_init(&fences);
+    ntasi_agx_async_scheduler_init(&scheduler);
+    check(ntasi_agx_async_fence_create(&fences, false, &blocked) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_queue_open(
+                  &scheduler, 1, &waiting_generation) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_queue_open(
+                  &scheduler, 2, &ready_generation) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_queue_open(
+                  &scheduler, 3, &published_generation) ==
+                  NTASI_AGX_ASYNC_OK,
+          "prepare file-close lifetime queues");
+
+    submit = submit_args(
+        1, waiting_generation, 101, &blocked, 1, NULL, 0);
+    check(ntasi_agx_async_accept(
+              &scheduler, &fences, &submit, &waiting, &completion,
+              &enqueue) == NTASI_AGX_ASYNC_OK && !enqueue &&
+              ntasi_agx_async_queue_close(
+                  &scheduler, 1, waiting_generation) ==
+                  NTASI_AGX_ASYNC_ERR_BUSY &&
+              ntasi_agx_async_cancel(
+                  &scheduler, &fences, waiting, &terminal) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_queue_close(
+                  &scheduler, 1, waiting_generation) == NTASI_AGX_ASYNC_OK,
+          "WAITING close stays busy until reversible work is canceled");
+
+    submit = submit_args(2, ready_generation, 102, NULL, 0, NULL, 0);
+    check(ntasi_agx_async_accept(
+              &scheduler, &fences, &submit, &ready_token, &completion,
+              &enqueue) == NTASI_AGX_ASYNC_OK && enqueue &&
+              ntasi_agx_async_queue_close(
+                  &scheduler, 2, ready_generation) ==
+                  NTASI_AGX_ASYNC_ERR_BUSY &&
+              ntasi_agx_async_cancel(
+                  &scheduler, &fences, ready_token, &terminal) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_queue_close(
+                  &scheduler, 2, ready_generation) == NTASI_AGX_ASYNC_OK,
+          "READY close stays busy until reversible work is canceled");
+
+    submit = submit_args(
+        3, published_generation, 103, NULL, 0, NULL, 0);
+    check(ntasi_agx_async_accept(
+              &scheduler, &fences, &submit, &published, &completion,
+              &enqueue) == NTASI_AGX_ASYNC_OK && enqueue &&
+              ntasi_agx_async_worker_take(
+                  &scheduler, 3, published_generation, &ready) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_worker_publish(
+                  &scheduler, published) == NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_cancel(
+                  &scheduler, &fences, published, &terminal) ==
+                  NTASI_AGX_ASYNC_ERR_BUSY &&
+              ntasi_agx_async_queue_close(
+                  &scheduler, 3, published_generation) ==
+                  NTASI_AGX_ASYNC_ERR_BUSY,
+          "PUBLISHED close cannot revoke hardware ownership");
+    check(ntasi_agx_async_finish(
+              &scheduler, &fences, published, &terminal) ==
+                  NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_queue_close(
+                  &scheduler, 3, published_generation) == NTASI_AGX_ASYNC_OK &&
+              ntasi_agx_async_fence_release(&fences, blocked) ==
+                  NTASI_AGX_ASYNC_OK,
+          "PUBLISHED queue becomes destroyable only after terminal outcome");
+}
+
 int main(void)
 {
     test_visibility_persistence_and_passive_worker();
@@ -468,6 +553,7 @@ int main(void)
     test_cancel_queued_head_before_blocked_follower();
     test_failure_is_mutation_free_and_generation_is_pinned();
     test_imported_output_binding();
+    test_file_close_retirement_gates_async_lifetime();
     printf("agx-async-sync: immutable tokens and FIFO scheduling passed\n");
     return 0;
 }

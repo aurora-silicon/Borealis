@@ -9,7 +9,16 @@ typedef struct _AGXKMD_SYNC_WAIT_COMPLETION {
     uint32_t FirstIndex;
     enum ntasi_agx_sync_wait_kind Kind;
     BOOLEAN WaitAll;
+    /* Diagnostic attribution only; neither field changes what is completed.
+     * FromTimer records whether the 1 ms poll timer is what noticed this
+     * wait, as opposed to a completion-path or ioctl-driven service call --
+     * i.e. whether the measured fence latency is that timer's phase. */
+    PAGXKMD_DEVICE_CONTEXT Dev;
+    BOOLEAN FromTimer;
 } AGXKMD_SYNC_WAIT_COMPLETION;
+
+static VOID
+AgxkmdSyncWaitServiceInternal(PAGXKMD_DEVICE_CONTEXT Dev, BOOLEAN FromTimer);
 
 static uint64_t
 AgxkmdSyncWaitNowNanoseconds(VOID)
@@ -79,6 +88,22 @@ AgxkmdSyncWaitComplete(
     }
     if (NT_SUCCESS(status))
         WdfRequestSetInformation(completion->Request, information);
+    /*
+     * COUNTED BEFORE WdfRequestComplete, DELIBERATELY.
+     *
+     * The user-mode reader samples these counters the instant its wait ioctl
+     * returns. Incrementing after the completion would let that reader run
+     * first and observe its own wait as uncounted -- a measurement published
+     * after the thing it measures, which is precisely the failure mode that
+     * has already produced false readings on this project. Counting first
+     * costs nothing and cannot race.
+     */
+    if (completion->Dev != NULL) {
+        InterlockedIncrement(&completion->Dev->DiagSyncWaitCompletions);
+        if (completion->FromTimer)
+            InterlockedIncrement(
+                &completion->Dev->DiagSyncWaitCompletionsFromTimer);
+    }
     WdfRequestComplete(completion->Request, status);
 }
 
@@ -93,6 +118,11 @@ AgxkmdSyncWaitPendLocked(
     uint64_t token;
     NTSTATUS status;
     int rc;
+
+    /* Before validation: a wait that reaches this path and is then rejected
+     * still counts as a wait that had to be parked. */
+    if (Dev != NULL)
+        InterlockedIncrement(&Dev->DiagSyncWaitPends);
 
     if (Dev == NULL || Request == NULL || WaiterId == 0 ||
         OutStartTimer == NULL)
@@ -132,14 +162,27 @@ AgxkmdSyncWaitPendLocked(
 VOID
 AgxkmdSyncWaitStartTimer(PAGXKMD_DEVICE_CONTEXT Dev)
 {
-    if (Dev != NULL && Dev->SyncWaitTimer != NULL)
+    if (Dev != NULL && Dev->SyncWaitTimer != NULL) {
+        /* Counted here rather than at the caller's decision, so that "the
+         * timer was armed" is the arming itself and not the intent to arm.
+         * NOTE the timer is only ever armed for a FINITE deadline; a wait
+         * with no timeout is never polled and can only be noticed by a
+         * service call from the completion path or another ioctl. */
+        InterlockedIncrement(&Dev->DiagSyncWaitTimerStarts);
         (VOID)WdfTimerStart(
             Dev->SyncWaitTimer,
             WDF_REL_TIMEOUT_IN_MS(AGXKMD_SYNC_WAIT_TIMER_MS));
+    }
 }
 
 VOID
 AgxkmdSyncWaitService(PAGXKMD_DEVICE_CONTEXT Dev)
+{
+    AgxkmdSyncWaitServiceInternal(Dev, FALSE);
+}
+
+static VOID
+AgxkmdSyncWaitServiceInternal(PAGXKMD_DEVICE_CONTEXT Dev, BOOLEAN FromTimer)
 {
     BOOLEAN start_timer = FALSE;
     BOOLEAN finite_pending = FALSE;
@@ -158,6 +201,13 @@ AgxkmdSyncWaitService(PAGXKMD_DEVICE_CONTEXT Dev)
         NTSTATUS unmark_status;
         BOOLEAN complete = FALSE;
         int rc;
+
+        /* Set once for every exit path below, so no completion can be
+         * counted against the wrong mechanism -- or left uncounted -- by a
+         * future edit that adds another AgxkmdSyncWaitComplete call. */
+        RtlZeroMemory(&completion, sizeof(completion));
+        completion.Dev = Dev;
+        completion.FromTimer = FromTimer;
 
         WdfSpinLockAcquire(Dev->SyncLock);
         if (ntasi_agx_sync_wait_peek(
@@ -227,10 +277,16 @@ AgxkmdSyncWaitService(PAGXKMD_DEVICE_CONTEXT Dev)
             removed.wait_all ? TRUE : FALSE;
         if (!NT_SUCCESS(unmark_status))
             completion.Status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        else if (result == NTASI_KMD_SYNCOBJ_WAIT_FAILED)
+            completion.Status = STATUS_DEVICE_HARDWARE_ERROR;
         else if (result == NTASI_KMD_SYNCOBJ_WAIT_SATISFIED)
             completion.Status = STATUS_SUCCESS;
         else if (result == NTASI_KMD_SYNCOBJ_WAIT_TIMEOUT)
-            completion.Status = STATUS_TIMEOUT;
+            /* STATUS_TIMEOUT (0x102) has success severity. Completing an
+             * IOCTL with it makes DeviceIoControl return TRUE, so Mesa
+             * mistakes an expired fence for completed GPU work. Use the
+             * failing I/O timeout status so the provider observes ETIME. */
+            completion.Status = STATUS_IO_TIMEOUT;
         else
             completion.Status =
                 STATUS_INVALID_PARAMETER;
@@ -257,6 +313,10 @@ AgxkmdSyncWaitService(PAGXKMD_DEVICE_CONTEXT Dev)
     WdfSpinLockRelease(Dev->SyncLock);
     if (start_timer)
         AgxkmdSyncWaitStartTimer(Dev);
+
+    /* A completed/cancelled waiter may have been the final private reference
+     * keeping a logically destroyed DRM handle's bounded store slot alive. */
+    AgxkmdReapDeferredSyncDestroys(Dev);
 }
 
 VOID
@@ -265,10 +325,16 @@ AgxkmdEvtSyncWaitTimer(_In_ WDFTIMER Timer)
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PAGXKMD_DEVICE_CONTEXT dev = AgxkmdGetDeviceContext(device);
 
+    /* Before anything else: the poll timer firing at all is the fact under
+     * test. If fence latency is this timer's phase, this count tracks the
+     * fences and sync_wait_completions_from_timer accounts for them. */
+    if (dev != NULL)
+        InterlockedIncrement(&dev->DiagSyncWaitTimerEntries);
+
     WdfSpinLockAcquire(dev->SyncLock);
     dev->SyncWaitTimerScheduled = FALSE;
     WdfSpinLockRelease(dev->SyncLock);
-    AgxkmdSyncWaitService(dev);
+    AgxkmdSyncWaitServiceInternal(dev, TRUE);
 }
 
 VOID
@@ -291,6 +357,7 @@ AgxkmdEvtSyncWaitCancel(_In_ WDFREQUEST Request)
                 &dev->SyncStore, removed.waiter_id);
         AgxkmdSyncWaitClearRequest(Request);
         WdfSpinLockRelease(dev->SyncLock);
+        AgxkmdReapDeferredSyncDestroys(dev);
     }
     NT_ASSERT(rc == NTASI_AGX_SYNC_WAIT_OK || dev == NULL);
     WdfRequestComplete(Request, STATUS_CANCELLED);
@@ -330,6 +397,7 @@ AgxkmdSyncWaitStop(WDFREQUEST Request, BOOLEAN Requeue)
             &dev->SyncStore, removed.waiter_id);
     AgxkmdSyncWaitClearRequest(Request);
     WdfSpinLockRelease(dev->SyncLock);
+    AgxkmdReapDeferredSyncDestroys(dev);
     if (!NT_SUCCESS(status))
         WdfRequestComplete(Request, STATUS_DEVICE_CONFIGURATION_ERROR);
     if (!NT_SUCCESS(status))

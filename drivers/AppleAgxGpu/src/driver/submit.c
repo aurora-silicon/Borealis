@@ -31,6 +31,20 @@
 #define AGXKMD_ASC_RETRY_BUDGET_100NS  (200ull * 10ull * 1000ull)
 #define AGXKMD_ASC_RETRY_DELAY_100NS   (1ll * 10ll * 1000ll)
 
+/*
+ * Name the gate a RENDER submission reached after materialize. Everything past
+ * materialize was unreachable for renders until the reservation stopped
+ * miscounting the InitBuffer entry, so these stages had never executed for a
+ * render and each collapses to a bare NTSTATUS. Only submissions that armed a
+ * render pipe record here; the compute copy that trails every render arms only
+ * the compute pipe and cannot clobber it.
+ */
+#define AGXKMD_RSUB_MARK(stage)                                               \
+    do {                                                                       \
+        if ((reservation.pipe_mask & 0x3u) != 0)                              \
+            InterlockedExchange(&Dev->DiagRenderSubmitStage, (LONG)(stage));   \
+    } while (0)
+
 /* Preserve portable queue failures without flattening retryable pressure,
  * stale ownership, and hardware-fault states into one NTSTATUS. */
 static NTSTATUS
@@ -251,7 +265,7 @@ AgxkmdSubmissionAbortPreparedLocked(
         status = AgxkmdSubmissionMemoryAbort(Dev, memory);
         if (!NT_SUCCESS(status))
             return status;
-        status = AgxkmdSubmissionMemoryRelease(memory);
+    status = AgxkmdSubmissionMemoryRelease(memory);
         if (!NT_SUCCESS(status))
             return status;
         Dev->PreparedSubmissionMemory[Slot] = NULL;
@@ -508,6 +522,18 @@ AgxkmdQueueHwDestroy(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId)
         }
         Dev->QueueRetiring[slot] = TRUE;
     }
+    if (Dev->QueueMemory[slot] != NULL &&
+        Dev->QueueMemoryPublished[slot]) {
+        /* First accepted RunWorkQueue gives firmware a persistent reference
+         * to GpuContextData and all three QueueInfo objects. Asahi invalidates
+         * that context synchronously on queue drop. Retain QueueMemory across
+         * BUSY/timeout and let deferred FileClose retry the exact transaction;
+         * retirement below is forbidden until its DevCtrl rptr ack. */
+        status = AgxkmdRecoveryDestroyContext(
+            Dev, Dev->QueueMemory[slot]);
+        if (!NT_SUCCESS(status))
+            goto unlock;
+    }
     status = AgxkmdQueueMemoryDispose(
         Dev, &Dev->QueueMemory[slot],
         &Dev->QueueMemoryPublished[slot]);
@@ -591,6 +617,11 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
     PAGXKMD_SUBMISSION_COMPLETION_RUNTIME completion = NULL;
     PAGXKMD_SUBMISSION_MEMORY_RUNTIME memory = NULL;
     PAGXKMD_QUEUE_MEMORY_RUNTIME queueMemory;
+    /* The reservation's per-pipe command counts. This is Plan->command_count
+     * plus the vertex-pipe InitBuffer entry when this submission will emit
+     * one -- see the reserve site for why the plan's own count is not enough. */
+    uint32_t reserveCommandCount[NTASI_AGX_QUEUE_PIPE_COUNT];
+    uint32_t requiredTvbBlocks = 0;
     struct agxkmd_queue queue;
     NTSTATUS cleanupStatus;
     NTSTATUS status;
@@ -701,6 +732,62 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
             status = STATUS_INVALID_PARAMETER;
             goto unlock;
         }
+        /*
+         * Size the reservation for the InitBuffer command the render may emit.
+         *
+         * process_render appends an InitBuffer entry to the VERTEX pipe when
+         * the TVB grew or the scene slot rebound, and validate_topology
+         * recomputes command_count WITH it -- but the reservation was taken
+         * from Plan->command_count, which never counted it. The plan carries
+         * optional_vertex_init_count for exactly this and nothing ever read it.
+         * The first render on any queue always grows the TVB or rebinds its
+         * slot, so it always needed the extra entry, the counts always
+         * disagreed, and every render died in materialize with
+         * ERR_RESERVATION before a single work item reached the firmware.
+         *
+         * The decision cannot simply be deferred to the memory prepare: that
+         * runs after this reservation and needs its token. So predict it
+         * read-only here (no TVB growth, no slot taken -- this reservation may
+         * still fail) and hand the same answer to the prepare, which verifies
+         * it rather than deciding again. */
+        /* The TVB blocks this submission's renders will need. Pure: builds
+         * tile_info from the render payload only, growing nothing. */
+        requiredTvbBlocks = 0;
+        for (uint32_t i = 0; i < Plan->hardware_command_count; i++) {
+            struct ntasi_agx_g14x_render_tile_info tileInfo;
+
+            if (Plan->commands[i].cmd_type != NTASI_KMD_UAPI_CMD_RENDER)
+                continue;
+            RtlZeroMemory(&tileInfo, sizeof(tileInfo));
+            if (ntasi_agx_g14x_render_tile_info_build(
+                    &Plan->commands[i].payload.render,
+                    memoryOptions.measured_clusters,
+                    memoryOptions.debug_disable_clustering,
+                    &tileInfo) != NTASI_AGX_RENDER_WORK_OK) {
+                status = STATUS_INVALID_PARAMETER;
+                goto unlock;
+            }
+            if (tileInfo.min_tvb_blocks > requiredTvbBlocks)
+                requiredTvbBlocks = tileInfo.min_tvb_blocks;
+        }
+        RtlZeroMemory(reserveCommandCount, sizeof(reserveCommandCount));
+        for (uint32_t pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++)
+            reserveCommandCount[pipe] = Plan->command_count[pipe];
+        if (Plan->optional_vertex_init_count != 0) {
+            BOOLEAN needInit = FALSE;
+
+            status = AgxkmdQueueMemoryPredictInitBuffer(
+                Dev, queueMemory, requiredTvbBlocks, &needInit);
+            if (!NT_SUCCESS(status))
+                goto unlock;
+#if AGXKMD_DEBUG_SUPPRESS_INIT_BUFFER
+            needInit = FALSE; /* A/B: see AGXKMD_DEBUG_SUPPRESS_INIT_BUFFER */
+#endif
+            memoryOptions.init_buffer_predicted = needInit ? 1u : 0u;
+            memoryOptions.init_buffer_prediction_valid = 1u;
+            if (needInit)
+                reserveCommandCount[0] += 1u;
+        }
         WdfSpinLockAcquire(Dev->SubmissionLock);
         rc = ntasi_agx_queue_query_prior_events(
             &Dev->SubmissionStore, QueueId, confirmedPriorEvents);
@@ -708,7 +795,7 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
             priorEvents[0] == confirmedPriorEvents[0] &&
             priorEvents[1] == confirmedPriorEvents[1]) {
             rc = ntasi_agx_queue_prepare(
-                &Dev->SubmissionStore, QueueId, Plan->command_count,
+                &Dev->SubmissionStore, QueueId, reserveCommandCount,
                 Plan->event_count, outputSyncs, Args->out_sync_count,
                 &reservation);
             WdfSpinLockRelease(Dev->SubmissionLock);
@@ -726,6 +813,11 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
     *OutHardwareToken = reservation.token;
     Dev->PreparedSubmissionToken[slot] = reservation.token;
 
+    /* Recorded here because the materializer never sees the raw ioctl args.
+     * Ordered before AgxkmdSubmissionMemoryMaterialize, which publishes the
+     * record's generation last. */
+    Dev->DiagLastSubmit.CmdbufSize = Args->cmdbuf_size;
+
     status = AgxkmdSubmissionMemoryPrepare(
         Dev, queueMemory, queue.vm_id, reservation.token, Plan,
         &memoryOptions, &memory);
@@ -737,9 +829,14 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
         UserTimestamps);
     if (!NT_SUCCESS(status))
         goto rollback;
+    /* Materialize published DiagLastSubmit.Generation; fate is now attributable
+     * to this submission. Reached advances at every gate that succeeds. */
+    Dev->DiagLastSubmit.Reached = AGXKMD_DIAG_FATE_MATERIALIZED;
+    AGXKMD_RSUB_MARK(AGXKMD_DIAG_RSUB_PUBLISH_BACKING);
     status = AgxkmdSubmissionMemoryPublishBacking(Dev, memory);
     if (!NT_SUCCESS(status))
         goto rollback;
+    AGXKMD_RSUB_MARK(AGXKMD_DIAG_RSUB_DETACH_COMPLETION);
     status = AgxkmdSubmissionMemoryDetachCompletion(memory, &completion);
     if (!NT_SUCCESS(status))
         goto rollback;
@@ -751,6 +848,7 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
     Dev->PreparedSubmissionMemory[slot] = NULL;
     memory = NULL;
 
+    AGXKMD_RSUB_MARK(AGXKMD_DIAG_RSUB_OWNER_REGISTER);
     status = AgxkmdCompletionOwnerRegister(
         Dev, &reservation, completion, &ownerSlot);
     if (!NT_SUCCESS(status))
@@ -761,6 +859,7 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
     /* Async acceptance already atomically reset and retained these outputs.
      * Transfer that one reference into the queue/completion owner instead of
      * acquiring a duplicate submission reference here. */
+    AGXKMD_RSUB_MARK(AGXKMD_DIAG_RSUB_OWNER_ARM);
     status = AgxkmdCompletionOwnerArmRetained(
         Dev, ownerSlot, reservation.token, reservation.queue_id,
         reservation.queue_generation, outputSyncs, Args->out_sync_count);
@@ -779,6 +878,7 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto rollback;
     }
+    Dev->DiagLastSubmit.Reached = AGXKMD_DIAG_FATE_OWNER_ARMED;
     transportDeadline = KeQueryInterruptTime() +
                         AGXKMD_ASC_RETRY_BUDGET_100NS;
     retryDelay.QuadPart = -AGXKMD_ASC_RETRY_DELAY_100NS;
@@ -790,16 +890,20 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
         if (StopRequested != NULL &&
             InterlockedCompareExchange(StopRequested, 0, 0) != 0) {
             status = STATUS_CANCELLED;
+            Dev->DiagLastSubmit.OpAcquireStatus = status;
             goto rollback;
         }
         if (KeQueryInterruptTime() >= transportDeadline) {
             status = STATUS_IO_TIMEOUT;
+            Dev->DiagLastSubmit.OpAcquireStatus = status;
             goto rollback;
         }
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
     }
+    Dev->DiagLastSubmit.OpAcquireStatus = status;
     if (!NT_SUCCESS(status))
         goto rollback;
+    Dev->DiagLastSubmit.Reached = AGXKMD_DIAG_FATE_OP_ACQUIRED;
     if (StopRequested != NULL &&
         InterlockedCompareExchange(StopRequested, 0, 0) != 0) {
         status = STATUS_CANCELLED;
@@ -808,6 +912,7 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
     status = AgxkmdSubmissionPublicationStagePreDoorbellLocked(
         Dev, &reservation, completion, ownerSlot, queue.priority,
         &Dev->PreparedSubmissionPublication[slot]);
+    Dev->DiagLastSubmit.StageStatus = status;
     if (!NT_SUCCESS(status))
         goto rollback;
     transportDeadline = KeQueryInterruptTime() +
@@ -863,11 +968,13 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
         (VOID)KeDelayExecutionThread(
             KernelMode, FALSE, &retryDelay);
     }
+    Dev->DiagLastSubmit.TransportStatus = status;
     if (!NT_SUCCESS(status)) {
         if (visibilityAccepted)
             goto fail_irreversible;
         goto rollback;
     }
+    Dev->DiagLastSubmit.Reached = AGXKMD_DIAG_FATE_TRANSPORT_COMMITTED;
 
     /* The portable queue record and completion owner now retain every live
      * reference. Clear only the abortable transaction aliases. */
@@ -880,6 +987,7 @@ AgxkmdSubmitEnqueue(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t QueueId,
     Dev->PreparedSubmissionOwnerArmed[slot] = FALSE;
     *OutOutputsTransferred = TRUE;
     status = STATUS_SUCCESS;
+    Dev->DiagLastSubmit.Reached = AGXKMD_DIAG_FATE_RETURNED_SUCCESS;
     goto unlock;
 
 fail_irreversible:
@@ -924,6 +1032,31 @@ rollback:
         status = cleanupStatus;
 
 unlock:
+    /* Publish fate last: a reader seeing FateFence == Generation sees a
+     * complete fate record for the same submission the Prepare block
+     * describes. Submits are serialized by QueueLock, so no concurrent
+     * writer overwrites this between the gates and the fence. */
+    Dev->DiagLastSubmit.FinalStatus = status;
+    Dev->DiagLastSubmit.FateFence = Dev->DiagLastSubmit.Generation;
+    /*
+     * The RENDER's own fate. Honeykrisp issues a compute copy immediately
+     * after every render, and it overwrites every DiagLastSubmit field before
+     * any probe can run -- so the render's Reached/FinalStatus, the two values
+     * that say how far the render's submit actually got, are otherwise
+     * unreadable. Recorded for any submission whose reservation armed a render
+     * pipe (bit 0 vertex, bit 1 fragment); the compute arms only bit 2 and
+     * cannot clobber it. Sampled last as the licence.
+     */
+    if ((reservation.pipe_mask & 0x3u) != 0) {
+        InterlockedExchange(&Dev->DiagRenderSubmitReached,
+                             (LONG)Dev->DiagLastSubmit.Reached);
+        InterlockedExchange(&Dev->DiagRenderSubmitStatus, (LONG)status);
+        InterlockedExchange(&Dev->DiagRenderSubmitStageStatus,
+                             (LONG)Dev->DiagLastSubmit.StageStatus);
+        InterlockedExchange(&Dev->DiagRenderSubmitOpAcquireStatus,
+                             (LONG)Dev->DiagLastSubmit.OpAcquireStatus);
+        InterlockedExchange(&Dev->DiagRenderSubmitSampled, 1);
+    }
     WdfWaitLockRelease(Dev->QueueLock);
     return status;
 }

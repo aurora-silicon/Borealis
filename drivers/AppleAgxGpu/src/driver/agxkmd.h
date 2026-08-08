@@ -38,6 +38,7 @@
 #include "../../cores/agx-cmdstream-core/agx_event_completion.h"
 #include "../../cores/agx-cmdstream-core/agx_queue.h"
 #include "../../cores/agx-cmdstream-core/agx_queue_backing.h"
+#include "../../cores/agx-cmdstream-core/agx_notifier_threshold.h"
 #include "../../cores/agx-cmdstream-core/agx_queue_memory.h"
 #include "../../cores/agx-cmdstream-core/agx_queue_tpc.h"
 #include "../../cores/agx-cmdstream-core/agx_submit_plan.h"
@@ -53,6 +54,7 @@
 #include "../../cores/agx-cmdstream-core/agx_submission_retirement.h"
 #include "../../cores/agx-cmdstream-core/agx_submission_arm.h"
 #include "../../cores/agx-cmdstream-core/agx_submission_owner.h"
+#include "../../cores/kmd-uapi-core/kmd_diag.h"
 #include "../../cores/agx-sync-wait-core/agx_sync_wait.h"
 #include "../../cores/agx-cmdstream-core/agx_vm_heap.h"
 #include "../../cores/agx-dsd-core/agx_dsd.h"
@@ -63,6 +65,7 @@
 #include "../../cores/agx-carveout-core/agx_carveout.h"
 #include "../../cores/agx-recovery-core/agx_recovery.h"
 #include "../../cores/agx-initdata-core/agx_initdata.h"
+#include "../../cores/agx-hwdata-iomap-core/agx_hwdata_iomap.h"
 #include "../../cores/agx-rtkit-transport-core/agx_rtkit_transport.h"
 #include "../../cores/agx-uat-core/agx_uat.h"
 #include "../../cores/apple-pmgr-core/apple_pmgr.h"
@@ -97,12 +100,21 @@
 #define AGXKMD_UAT_MAX_BATCH_PAGES 262144ull /* 4 GiB at 16 KiB/page */
 #define AGXKMD_MAX_KERNEL_MAPPINGS 768u
 
-/* One DIRQL ISR pass drains at most this many I2A messages into the replay
- * ring. It matches completion.c's AGXKMD_MAILBOX_SERVICE_LIMIT so a full
- * bounded service pass always fits without ever wrapping over unread
- * entries; the ISR reports "still non-empty at the bound" through
- * MailboxRingOverflow instead of overwriting. */
-#define AGXKMD_MAILBOX_RING_CAPACITY 1024u
+/* The one chip this driver is pinned to. The same value is measured into
+ * GET_PARAMS by agxkmd_t6020_params.c:15 and is the HwDataB anchor the
+ * io_mappings precheck requires at +0x968 before writing anything. */
+#define AGXKMD_CHIP_ID_T6020 0x6020u
+
+/* One DIRQL ISR pass drains at most this many I2A messages.  A circular ring
+ * sacrifices one slot to distinguish full from empty, so capacity must be
+ * strictly greater than the number of messages it promises to retain.  Keep
+ * several complete ISR bursts as headroom while the PASSIVE consumer applies
+ * an Event transaction; .74's capacity==limit off-by-one poisoned after the
+ * 1024th message even when no protocol message was actually excessive. */
+#define AGXKMD_MAILBOX_SERVICE_LIMIT 1024u
+#define AGXKMD_MAILBOX_RING_BURSTS 8u
+#define AGXKMD_MAILBOX_RING_CAPACITY \
+    (AGXKMD_MAILBOX_SERVICE_LIMIT * AGXKMD_MAILBOX_RING_BURSTS + 1u)
 
 /* Exact current-Linux-Asahi context-0 protection classes. Keep this typed:
  * accepting a caller-supplied raw PTE would let a firmware allocation escape
@@ -113,6 +125,24 @@ typedef enum _AGXKMD_UAT_KERNEL_PROTECTION {
     AgxkmdUatKernelFwSharedRw,
     AgxkmdUatKernelFwSharedRo,
     AgxkmdUatKernelGpuSharedRw,
+    /* Firmware AND GPU shared RW, uncached: AP_FW_GPU (0) with both RW bits.
+     * Asahi's kernel `gpu` allocator (IOVA_KERN_GPU_RANGE 0xffffffac...)
+     * maps with PROT_GPU_FW_SHARED_RW = from_bits(AP_FW_GPU, 1, 1) --
+     * pgtable.rs:107,157. This is the class the G14X Scene control word
+     * needs: the GPU writes it from user contexts AND the firmware accesses
+     * it. AP_GPU (2) instead makes the page invisible to the firmware. */
+    AgxkmdUatKernelGpuFwSharedRw,
+    /* HwDataB.io_mappings register apertures: Device memattr (attridx 1),
+     * firmware-only, VA inside IOVA_KERN_MMIO_RANGE. pgtable.rs
+     * PROT_FW_MMIO_RW / PROT_FW_MMIO_RO. */
+    AgxkmdUatKernelFwMmioRw,
+    AgxkmdUatKernelFwMmioRo,
+    /* SGX SRAM: firmware-shared UNCACHED bits (same PTE as FwSharedRw) but
+     * the VA lives in IOVA_KERN_MMIO_RANGE, because Asahi allocates
+     * sgx_sram_ptr's VA from the MMIO allocator while mapping it
+     * PROT_FW_SHARED_RW (gpu.rs:584-603). A separate class so the range
+     * validator can keep FwSharedRw out of the MMIO window. */
+    AgxkmdUatKernelFwSharedRwMmioVa,
     AgxkmdUatKernelProtectionCount
 } AGXKMD_UAT_KERNEL_PROTECTION;
 
@@ -122,6 +152,14 @@ typedef struct _AGXKMD_KERNEL_MAPPING {
     SIZE_T PageCount;
     AGXKMD_UAT_KERNEL_PROTECTION Protection;
 } AGXKMD_KERNEL_MAPPING, *PAGXKMD_KERNEL_MAPPING;
+
+/* One io_mappings entry's (or the SGX SRAM's) live UAT alias, retained so
+ * teardown can unmap exactly what was mapped. */
+typedef struct _AGXKMD_MMIO_MAPPING {
+    BOOLEAN InUse;
+    uint64_t Dva;
+    SIZE_T PageCount;
+} AGXKMD_MMIO_MAPPING, *PAGXKMD_MMIO_MAPPING;
 
 /* Cached or noncached host backing grouped into physically
  * contiguous/aligned 16-KiB UAT pages. The owner must unmap every UAT alias
@@ -158,6 +196,7 @@ typedef struct _AGXKMD_ASYNC_SUBMISSION_CONTEXT
 #define AGXKMD_SUBMIT_PLAN_POOL_TAG 'PKGA'
 #define AGXKMD_ASYNC_CONTEXT_POOL_TAG 'AKGA'
 #define AGXKMD_CARVEOUT_POOL_TAG 'CKGA'
+#define AGXKMD_MMIO_PAGES_POOL_TAG 'MKGA'
 #define AGXKMD_ASYNC_MAX_TIMESTAMP_REFS \
     (NTASI_AGX_SUBMIT_MAX_HW_COMMANDS * 4u)
 #define AGXKMD_ASYNC_CANCEL_UNMARKED 0L
@@ -196,7 +235,98 @@ typedef struct _AGXKMD_VM_HEAP_PREPARED_TRANSACTION {
 } AGXKMD_VM_HEAP_PREPARED_TRANSACTION,
     *PAGXKMD_VM_HEAP_PREPARED_TRANSACTION;
 
+/*
+ * ::Lifetime shares one uint8_t between two numbering domains: the CORE enum
+ * ntasi_agx_submission_memory_lifetime (SUBMISSION=0, QUEUE_BUFFER=1), written
+ * by the plan-driven AgxkmdVmHeapTransactionPrepare, and this driver-only
+ * value used by the queue-level heap paths that bypass the plan. Keep the
+ * ranges disjoint, and always compare against the domain the transaction was
+ * actually prepared in -- comparing a plan-prepared transaction against this
+ * constant is what made the render TPC detach permanently unreachable.
+ */
 #define AGXKMD_VM_HEAP_LIFETIME_QUEUE_PERSISTENT 2u
+
+/*
+ * TEMPORARY A/B SWITCH -- not a shipping knob.
+ *
+ * With the reservation and TPC-detach defects fixed, the render is published
+ * correctly and the firmware CONSUMES it (ring rptr advances on both pipes)
+ * but never completes it: no stamp, no event, no fault, no timeout, while a
+ * pure compute submitted moments earlier finishes in 12 ms. The InitBuffer is
+ * the one command in that ring the firmware had never executed before, so
+ * suppressing it separates "stalled on InitBuffer" from "stalled in the vertex
+ * work itself". Set to 1 to suppress; both the reservation sizing and the
+ * prepare's mask must agree or the submission is refused, so the switch is
+ * read in both places.
+ */
+#define AGXKMD_DEBUG_SUPPRESS_INIT_BUFFER 0
+/* Flip the firmware's ktrace_enable (first u32 of RegionC/globals) to
+ * 0xffffffff so the KTRACE/FWLog channels carry the firmware's own account of
+ * the TA stall. Diagnostic only; revert to 0 once the stall is understood. */
+#define AGXKMD_DEBUG_KTRACE_ENABLE 0
+/* Rewrite globals fault_control (RegionC+0x15820) to 0 = hard faults, so the
+ * silently-wedging TA produces a named fault instead. Diagnostic. */
+#define AGXKMD_DEBUG_HARD_FAULTS 0
+/* Null-VDM A/B: overwrite the first word of the render's VDM control stream
+ * with STREAM_TERMINATE (0xc0000000) at submit, so the TA sees an empty
+ * stream. Vertex stamp firing => the stall lives in Mesa's stream content;
+ * still hanging => the stall lives in the driver structures/hardware state. */
+#define AGXKMD_DEBUG_NULL_VDM 0
+/* Treat firmware TIMEOUT events as non-terminal (no poison, no recovery).
+ * Diagnostic for the present-copy timeout; see completion.c. */
+#define AGXKMD_DEBUG_IGNORE_TIMEOUT 0
+/* Gate the post-fault LIVE UAT/BO sampling in the diag query. It follows VM
+ * mappings and may attach to a process that is exiting; keep it OFF for
+ * routine queries (the sticky term_* records already name faults safely) and
+ * flip to 1 only for an intentional mid-stall capture on a live workload. */
+#define AGXKMD_QUERY_LIVE_SAMPLING 0
+/*
+ * Master gate for every diag-query read that touches memory the DRIVER does
+ * not exclusively own: firmware channel-shared mappings, physical-page dumps
+ * of user command streams, and UAT page-table walks.
+ *
+ * These are the ONLY thing that has ever bugchecked this guest. Mechanism
+ * (pinned on hardware, `abg hv state` + llvm-symbolizer): after a firmware
+ * fault/recovery those mappings are gone, the dump memcpy takes a kernel-mode
+ * access violation (measured FAR 0xfffff7e980005000), and it surfaces as
+ * SYSTEM_SERVICE_EXCEPTION 0x3B because it happened inside the ioctl syscall.
+ * SEH does NOT help -- on ARM64 the unwind re-faults on the same dead mapping
+ * and recurses __C_specific_handler/RtlUnwindEx until the kernel stack
+ * overflows (KiKernelStackException), which is strictly worse.
+ *
+ * Everything still reported with this at 0 comes from driver-owned context
+ * fields (the sticky term, counter and stamp records) and cannot fault. Turn it on
+ * only for a deliberate capture on a HEALTHY device, never after a fault.
+ */
+#define AGXKMD_QUERY_MEMORY_DUMPS 0
+/*
+ * Release-safe subset of the live initdata query.  The twelve pipe-channel
+ * state words live in the driver's own nonpaged CHANNEL_SHARED allocation;
+ * unlike the dumps above, sampling them neither maps physical memory nor
+ * follows a BO/user VA.  uat.c additionally holds MailboxWorkLock across the
+ * bounded reads, excluding the interrupt/recovery owner and D0Exit's firmware
+ * shutdown/initdata release.  Keep this gate independent: setting it must
+ * never enable Stats/FWLog copies, UAT walks, MMIO, or BO dumps.
+ */
+#define AGXKMD_QUERY_PIPE_CHANNELS 1
+/*
+ * Release-safe live sample of the last render queue's persistent BufferManager
+ * allocations.  QueueMemory is KMD-created nonpaged backing retained while
+ * Published; QueueLock excludes queue disposal while the bounded sample runs.
+ * This gate must never enable UAT walks or copies through a BO/user VA.
+ */
+#define AGXKMD_QUERY_QUEUE_MEMORY 1
+/*
+ * Intentional live-process-only diagnostic.  The UAT walk itself is
+ * driver-owned, but the subsequent stream copy attaches to the BO owner's
+ * userspace mapping.  That VA dies with the process even when deferred KMD
+ * cleanup still retains the BO/process identity.  A routine post-run query
+ * therefore must never enter this path: the ARM64 memcpy abort is not safely
+ * recoverable with SEH and surfaces as SYSTEM_SERVICE_EXCEPTION (0x3B).
+ * Enable only for a bounded `--linger-ms N` capture while the producer is
+ * demonstrably alive; production/repeated-process builds keep it off.
+ */
+#define AGXKMD_QUERY_BO_DUMPS 0
 
 typedef struct _AGXKMD_INITDATA_ALLOCATION {
     AGXKMD_KERNEL_ALLOCATION Backing;
@@ -231,6 +361,13 @@ typedef struct _AGXKMD_BO_BACKING {
     MEMORY_CACHING_TYPE CacheType;
     PVOID UserVa;
     PEPROCESS OwnerProcess;
+    /* Owner PID: the ONLY safe way to reach the owning process from a
+     * diagnostic. A user test exits while its BO handle is still open, so
+     * OwnerProcess becomes a dangling PEPROCESS -- KeStackAttachProcess on it
+     * corrupts and bugchecks 0x3B (measured via `abg hv state`: recursive
+     * RtlDispatchException unwind). PsLookupProcessByProcessId(pid) returns a
+     * REFERENCED live process or fails cleanly if it exited. */
+    HANDLE OwnerProcessId;
     uint32_t UatPageCount;
     uint64_t *UatPagePas; /* one verified 16 KiB-aligned physical base/page */
 } AGXKMD_BO_BACKING, *PAGXKMD_BO_BACKING;
@@ -271,15 +408,8 @@ typedef struct _AGXKMD_UAT_CONTEXT {
 typedef struct _AGXKMD_DEVICE_CONTEXT {
     WDFDEVICE WdfDevice;
 
-    /*
-     * Bring-up safety state. See cores/agx-start-guard-core.
-     *
-     * StartGuard is the persisted crash-once-then-refuse record; StageGate is
-     * the AgxMaxInitStage bisection knob. Both are established at the very
-     * top of EvtDevicePrepareHardware, BEFORE any mapping, any PMGR write,
-     * and before the mailbox WDFINTERRUPT is created.
-     */
-    struct ntasi_agx_start_guard_record StartGuard;
+    /* Opt-in diagnostic stage gates. Both are loaded at the top of
+     * EvtDevicePrepareHardware before mapping, PMGR, or interrupt setup. */
     struct ntasi_agx_start_stage_gate StageGate;
     /*
      * The same gate primitive applied to enum apple_agx_gpu_firmware_step
@@ -288,17 +418,11 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
      * from AgxMaxFirmwareStep; absent means "no cap".
      */
     struct ntasi_agx_start_stage_gate FirmwareStepGate;
-    BOOLEAN StartGuardArmed;
     /* Set only after KMDF has connected every interrupt and invoked
-     * EvtDeviceD0EntryPostInterruptsEnabled.  A D0Entry failure unwind also
-     * calls D0Exit/ReleaseHardware; those callbacks must not mistake that
-     * unwind for proof that the dangerous start survived. */
+     * EvtDeviceD0EntryPostInterruptsEnabled. Also exported by diagnostics as
+     * positive proof that interrupt connection completed. */
     BOOLEAN StartReachedPostInterrupts;
-    /*
-     * Non-periodic settle timer. If the machine is still alive when it fires
-     * the start is believed and StartGuard is disarmed. A bugcheck before
-     * then leaves the record armed on disk, and the next start refuses.
-     */
+    /* Non-periodic telemetry timer; it never controls a later start. */
     WDFTIMER StartSettleTimer;
 
     /* Device -> VM -> BO -> queue object tables (README.md SS5), guarded by
@@ -336,6 +460,20 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
     BOOLEAN SubmissionWorkScheduled;
     BOOLEAN SubmissionWorkReschedule;
     WDFWORKITEM SubmissionWorkItem;
+
+    /* File objects may disappear while their already-accepted async work is
+     * still WAITING, READY, or hardware-owned.  The WDF file context cannot
+     * own that deferred lifetime.  EvtFileClose copies its bounded ownership
+     * vectors into a nonpaged, device-owned record on this list.  The passive
+     * worker first retires every queue and only then unmaps bindings/releases
+     * BOs and VMs.  This spin lock protects only list/scheduling scalars and is
+     * never held while QueueLock, BindLock, BoLock, or UAT locks are taken. */
+    WDFSPINLOCK DeferredFileCleanupLock;
+    LIST_ENTRY DeferredFileCleanupList;
+    uint32_t DeferredFileCleanupCount;
+    BOOLEAN DeferredFileCleanupWorkScheduled;
+    BOOLEAN DeferredFileCleanupWorkReschedule;
+    WDFWORKITEM DeferredFileCleanupWorkItem;
 
     /* Submission transaction/event-slot/completion ledger.  The lock spans
      * prepare -> sync materialization -> publish so a completion DPC cannot
@@ -379,21 +517,35 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
      * EvtInterruptWorkItem, which replays the ring at PASSIVE_LEVEL.
      */
     WDFINTERRUPT MailboxInterrupt;
+    /* KMDF interrupt work-item callbacks are not automatically serialized when
+     * AutomaticSerialization is false. Hold this PASSIVE lock across the whole
+     * Event drain/prepare/apply/rptr-advance transaction so two callbacks can
+     * never consume the same firmware rptr snapshot. */
+    WDFWAITLOCK MailboxWorkLock;
+    /* A reused interrupt work-item callback never waits behind the active
+     * consumer.  It sets Pending and returns.  The owner drains to a stable
+     * empty ring, then releases ownership with a handoff check so an ISR edge
+     * racing the callback return can neither be lost nor create a second
+     * Event consumer. */
+    volatile LONG MailboxWorkOwner;
+    volatile LONG MailboxWorkPending;
     volatile LONG CompletionPathPoisoned;
     /*
      * Raw I2A messages captured by the DIRQL ISR for passive replay.
      *
      * Producer: AgxkmdEvtInterruptIsr at DIRQL, under the interrupt's own
      * spin lock, which is the only writer of Tail.
-     * Consumer: AgxkmdEvtInterruptWorkItem at PASSIVE_LEVEL, the only writer
-     * of Head. KMDF runs at most one EvtInterruptWorkItem per interrupt at a
-     * time, so the consumer needs no additional serialization.
+     * Consumer: the callback that owns MailboxWorkOwner at PASSIVE_LEVEL, the
+     * only writer of Head. AutomaticSerialization is false, so reused
+     * callbacks may overlap; non-owners set MailboxWorkPending and return,
+     * while MailboxWorkLock fences the owner against D0Exit.
      */
     struct ntasi_asc_message MailboxRing[AGXKMD_MAILBOX_RING_CAPACITY];
     volatile LONG MailboxRingHead;
     volatile LONG MailboxRingTail;
-    /* The ISR hit its bound with the level FIFO still non-empty, i.e. a
-     * wedged or hostile firmware peer. Poisons the completion path. */
+    /* A drained message could not be retained because the software ring was
+     * actually full.  Budget exhaustion alone is normal level-IRQ
+     * backpressure and must never set this flag. Poisons the completion path. */
     volatile LONG MailboxRingOverflow;
     /*
      * One-message replay window. While Active is set the ASC mailbox read
@@ -419,6 +571,15 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
     uint32_t ChannelRecoverySuccesses;
     /* Passive queue create/destroy and persistent backing ownership. */
     WDFWAITLOCK QueueLock;
+    /*
+     * Retained Asahi allocator-pressure cache-flush command. QueueLock is the
+     * single-producer lock for this transaction and every other DeviceControl
+     * message.  The garbage snapshot is kept across a timeout; only the exact
+     * acknowledged command may license collection of that FIFO prefix.
+     */
+    struct ntasi_agx_devctrl_destroy_transaction HeapFlushTransaction;
+    struct ntasi_agx_heap_garbage_snapshot HeapFlushGarbage;
+    BOOLEAN HeapFlushGarbageSnapshotted;
     PAGXKMD_QUEUE_MEMORY_RUNTIME QueueMemory[AGXKMD_MAX_QUEUES];
     /* Stable firmware QueueInfo pointers, captured when persistent queue
      * backing is published.  ChannelError recovery must name the exact
@@ -461,6 +622,423 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
      * page-aligned token for UMDs that exercise the common ABI sequence. */
     uint64_t NextMmapOffsetToken;
 
+    /* Last materialized submission, for the read-only submit diagnostic
+     * (cores/kmd-uapi-core/kmd_diag.h). Written under QueueLock on the submit
+     * path and read under it again; a plain snapshot, never consulted by any
+     * decision the driver makes. Generation is the freshness witness -- a
+     * stale record read as current is exactly the class of mistake this whole
+     * diagnostic exists to stop. */
+    /* Unconditional path counters, incremented before any validation, so
+     * "the work item was never built" and "the reader missed it" are
+     * distinguishable facts rather than one silent negative. Submission is
+     * ASYNCHRONOUS -- AgxkmdIoctlSubmit completes the request as soon as the
+     * work is enqueued to the passive worker, and materialization happens
+     * later -- so a reader that queries immediately after the ioctl returns
+     * legitimately sees a stale generation. */
+    volatile LONG DiagSubmitIoctlEntries;
+    volatile LONG DiagMaterializeEntries;
+    volatile LONG DiagPrepareEntries;
+    volatile LONG DiagPrepareFailures;
+    /* Sticky most-recent PREPARE failure.  A later successful command must
+     * not overwrite it: Honeykrisp normally follows a render ioctl with a
+     * compute copy ioctl, and v7 therefore only retained the copy record. */
+    struct {
+        uint32_t Stage;
+        int32_t Status;
+        uint32_t HwCommandCount;
+        uint32_t FirstCmdType;
+        uint32_t InitialGlobalCount;
+        uint32_t InitialVmCount;
+        uint32_t FinalGlobalCount;
+        uint32_t FinalVmCount;
+        uint32_t RequiredTvbBlocks;
+        uint32_t TpcCount;
+        uint32_t HasRender;
+        uint64_t SceneMask;
+        uint64_t FinalTpcSize;
+    } DiagLastPrepareFailure;
+    /* Sticky most-recent VM_BIND failure.  Same contract as
+     * DiagLastPrepareFailure: written before the failure completes the
+     * request, never reset, never overwritten by a later success.  Compute
+     * buffers bind fine; swapchain images do not, and this names the refusing
+     * gate.  See cores/kmd-uapi-core/kmd_diag.h AGXKMD_DIAG_VMBIND_*. */
+    volatile LONG DiagVmBindFailures;
+    struct {
+        uint32_t Stage;      /* AGXKMD_DIAG_VMBIND_* */
+        int32_t Status;      /* NTSTATUS returned */
+        uint32_t OpIndex;    /* AGXKMD_DIAG_VMBIND_OP_INDEX_NONE = header-level */
+        uint32_t VmId;
+        uint32_t NumBinds;
+        uint32_t Flags;      /* failing op flags */
+        uint32_t Handle;     /* failing op GEM handle */
+        uint64_t Offset;     /* failing op offset */
+        uint64_t Range;      /* failing op range */
+        uint64_t Addr;       /* failing op GPU VA */
+        /* v10: the pre-existing binding the failing op collided with
+         * (VALIDATE_BATCH AGXKMD_ERR_CONFLICT). ConflictBoHandle=0 = none. */
+        uint32_t ConflictBoHandle;
+        uint32_t ConflictFlags;
+        uint64_t ConflictOffset;
+        uint64_t ConflictRange;
+        uint64_t ConflictAddr;
+    } DiagLastVmBindFailure;
+    /*
+     * v11 teardown / resource-leak counters.  Cumulative across file closes,
+     * never reset, incremented at the exact retention point in
+     * AgxkmdEvtFileClose / AgxkmdReleaseFileBindings.  See kmd_diag.h v11.
+     * Volatile LONG so the diag-query path can read them without the lock the
+     * writer holds; each is independently incremented, never read-modify-
+     * written as a group. */
+    volatile LONG DiagCloseVmsDestroyed;
+    volatile LONG DiagCloseVmsRetained;
+    volatile LONG DiagCloseQueuesDestroyed;
+    volatile LONG DiagCloseQueuesRetainedBusy;
+    volatile LONG DiagCloseBosReleased;
+    volatile LONG DiagCloseBosSkippedBindings;
+    volatile LONG DiagCloseBosSkippedTimestamp;
+    volatile LONG DiagCloseBindingsReleaseOk;
+    volatile LONG DiagCloseBindingsReleaseFail;
+    /* A failed nonpaged ownership snapshot is a deliberate safe leak: no
+     * queue/mapping/backing teardown runs without durable retry identity. */
+    volatile LONG DiagDeferredFileCleanupCaptureFailures;
+    /*
+     * v12 release-bindings failure recorder.  The v11 close_* counters proved
+     * AgxkmdReleaseFileBindings fails (close_bindings_release_fail > 0) but the
+     * release path calls AgxkmdUatBindBatch / AgxkmdObjBindingValidateBatch
+     * directly, NOT through ioctl_vm.c, so the existing DiagLastVmBindFailure
+     * recorder never sees it.  These sticky fields capture the LAST failing
+     * step inside AgxkmdReleaseFileBindings: step (1=snapshot1, 2=alloc,
+     * 3=snapshot2, 4=validate, 5=uat_bind, 6=commit), the NTSTATUS, the vm_id,
+     * and the op_index/addr/range/flags of the op that was being processed.
+     * Written with InterlockedExchange so the lockless diag query reads a
+     * torn-free 32-bit value; the 64-bit op fields use InterlockedExchange64. */
+    volatile LONG DiagRelBindFailStep;
+    volatile LONG DiagRelBindFailStatus;
+    volatile LONG DiagRelBindFailVmId;
+    volatile LONG DiagRelBindFailOpIndex;
+    volatile LONG64 DiagRelBindFailOpAddr;
+    volatile LONG64 DiagRelBindFailOpRange;
+    volatile LONG DiagRelBindFailOpFlags;
+    /*
+     * v12 terminal-event recorder.  The render submit faults the firmware
+     * (counter_flags bit5 COMPLETION_POISONED set, bit2 FIRMWARE_BOOTED clear),
+     * and the v11 close_* / rel_bind_fail counters proved it but did not name
+     * the fault.  These sticky fields capture the LAST terminal event the
+     * completion work item drained: kind (1=FAULT,2=TIMEOUT,3=CHANNEL_ERROR),
+     * the channel pipe_type/slot/value/observed_stamp, the timeout_slot, the
+     * fired_count + first observed stamp, and the recovery attempt's NTSTATUS.
+     * Written with InterlockedExchange[64] from the completion work item. */
+    volatile LONG DiagTermEventCount;
+    volatile LONG DiagTermEventKind;
+    volatile LONG DiagTermEventPipeType;
+    volatile LONG DiagTermEventSlot;
+    volatile LONG DiagTermEventValue;
+    volatile LONG DiagTermEventObservedStamp;
+    volatile LONG DiagTermEventTimeoutSlot;
+    volatile LONG DiagTermEventFiredCount;
+    volatile LONG DiagTermEventFiredStamp0;
+    volatile LONG DiagTermEventRecoverRc;
+    /*
+     * v15: the queue's notifier + workqueue-ring state SAMPLED AT FAULT TIME.
+     *
+     * WHY THIS EXISTS. AgxkmdQueueMemoryDiagSample refuses an unpublished
+     * runtime, and the queue is unpublished during teardown -- which happens
+     * before any user-mode probe can run, because the driver resolves the
+     * submission itself after the terminal event. So every post-mortem read of
+     * notifier_threshold / wq_* returned all zeros with notifier_sampled == 0,
+     * i.e. NOT MEASURED. Reading those zeros as measurements is exactly the
+     * "a telemetry field must be able to say 'not taken'" failure, and it cost
+     * a full hardware round to tell the two apart.
+     *
+     * These are captured inside the completion work item, at the instant the
+     * terminal event is recorded, while the queue is still published. Sampled
+     * is the licence: 0 means the capture never ran (no fault, or the queue
+     * was already gone), and only a non-zero Sampled makes the rest readable.
+     * Asahi's threshold is the documented gate on every firmware completion
+     * (queue/mod.rs:284-330), so "was the fragment's notification gated?" is
+     * answerable only from a value read at this exact point. */
+    volatile LONG DiagTermEventQueueSampled;
+    volatile LONG DiagTermEventQueueId;
+    volatile LONG64 DiagTermEventThreshold;
+    volatile LONG DiagTermEventNotifierGeneration;
+    volatile LONG DiagTermEventNotifierCurCount;
+    volatile LONG DiagTermEventWqSampled;
+    volatile LONG DiagTermEventWqGpuDoneptr[NTASI_AGX_G14X_PIPE_COUNT];
+    volatile LONG DiagTermEventWqGpuRptr[NTASI_AGX_G14X_PIPE_COUNT];
+    volatile LONG DiagTermEventWqCpuWptr[NTASI_AGX_G14X_PIPE_COUNT];
+    /*
+     * v16: what the driver actually PUBLISHED for the render, recorded in the
+     * publication path itself.
+     *
+     * WHY NOT JUST SAMPLE THE QUEUE. Queue ids are REUSED. Honeykrisp's
+     * render queue is destroyed after the render faults and the trailing
+     * compute copy's brand-new queue reclaims the same id, so a fault-time
+     * sample of "queue 1" reads the copy's fresh rings -- TA/3D wptr 0, CL
+     * wptr 1, threshold 1 -- and none of it describes the render. Recording
+     * the render's own reservation at publication time is the only reading
+     * that cannot be aliased by a later queue with the same id.
+     *
+     * EndWptr[pipe] is the ring write pointer this submission committed for
+     * that pipe, PipeMask says which pipes it armed (a render arms 0 and 1),
+     * DoorbellMask is what the transport actually rang, and Threshold is the
+     * notifier gate immediately after this render's raise. Sampled is the
+     * licence: 0 means no render was ever published. */
+    volatile LONG DiagRenderPubSampled;
+    volatile LONG DiagRenderPubQueueId;
+    volatile LONG DiagRenderPubPipeMask;
+    volatile LONG DiagRenderPubEndWptr[NTASI_AGX_G14X_PIPE_COUNT];
+    volatile LONG DiagRenderPubDoorbellMask;
+    volatile LONG64 DiagRenderPubThreshold;
+    /*
+     * The render's publication STAGE and the status that stopped it. v16
+     * proved the render never reaches the notifier-threshold raise while the
+     * trailing compute copy does -- so the render is refused somewhere inside
+     * AgxkmdSubmissionPublicationStagePreDoorbellLocked, and every gate in
+     * there collapses to the same STATUS_INVALID_DEVICE_STATE. Stage names
+     * which gate; Status carries the NTSTATUS it returned. See
+     * AGXKMD_DIAG_RPUB_* below. */
+    volatile LONG DiagRenderPubStage;
+    volatile LONG DiagRenderPubStatus;
+    /* The RENDER submit ioctl's own fate, recorded at the single unlock exit
+     * in submit.c. DiagLastSubmit is overwritten by the compute copy that
+     * follows every render, so Reached/FinalStatus for the render itself are
+     * otherwise unreadable -- and v16 showed the render never even reaches
+     * publication, which means the stage that refuses it is upstream of
+     * anything the publication instrumentation can see. */
+    volatile LONG DiagRenderSubmitSampled;
+    volatile LONG DiagRenderSubmitReached;
+    volatile LONG DiagRenderSubmitStage;
+    /* One bit per PublishBacking guard term (source order). Sampled even on
+     * success, so mask 0 means "guard passed", not "never evaluated". */
+    volatile LONG DiagRenderPublishGuardSampled;
+    volatile LONG DiagRenderPublishGuard;
+    /* Which call inside PublishBacking was last entered: 1 Vm publish,
+     * 2 TpcVm publish, 3 TpcVm detach, 4 Global publish, 5 queue TPC publish,
+     * 99 completed. The guard passed (mask 0) yet the function still refused,
+     * so the refusal is in the body and every one of these had never run for a
+     * render before. */
+    volatile LONG DiagRenderPublishStep;
+    volatile LONG DiagRenderSubmitStatus;
+    volatile LONG DiagRenderSubmitStageStatus;
+    volatile LONG DiagRenderSubmitOpAcquireStatus;
+    /* The render's own materialize / shadow-ring-compose returns. Both collapse
+     * to STATUS_DEVICE_CONFIGURATION_ERROR in the caller, so the NTSTATUS alone
+     * cannot say which refused -- and the trailing compute copy overwrites the
+     * DiagLastSubmit equivalents. */
+    volatile LONG DiagRenderMaterializeSampled;
+    volatile LONG DiagRenderMaterializeRc;
+    volatile LONG DiagRenderRingComposeRc;
+    volatile LONG DiagRenderMaterializeSite;
+    volatile LONG DiagRenderMaterializePipe;
+    volatile LONG DiagRenderMaterializeExpected;
+    volatile LONG DiagRenderMaterializeActual;
+    /*
+     * Completion-path counters. Same contract as the two above -- incremented
+     * at the top of the path they name, before any validation, never reset --
+     * and published together with a version word so that "this KMD never
+     * wrote the block" is a different reading from "the count is zero". See
+     * cores/kmd-uapi-core/kmd_diag.h for what each one decides.
+     *
+     * These exist because the fence's latency is constant within a process
+     * and differs across processes, which is the signature of a fixed-phase
+     * mechanism rather than of a GPU doing work -- and nothing else in this
+     * driver could tell an ISR that never fires from one that fires and is
+     * rejected. Read-only from the diagnostic; nothing here feeds a decision.
+     */
+    volatile LONG DiagIsrEntries;
+    volatile LONG DiagIsrClaims;
+    volatile LONG DiagIsrMessages;
+    volatile LONG DiagIsrWorkItemQueues;
+    volatile LONG DiagInterruptWorkItemEntries;
+    volatile LONG DiagEventDrainPolls;
+    volatile LONG DiagEventDrainEvents;
+    volatile LONG DiagOutcomeDispatchEntries;
+    volatile LONG DiagOutcomeSignalsHardware;
+    volatile LONG DiagOutcomeSignalsHost;
+    volatile LONG DiagSyncWaitPends;
+    volatile LONG DiagSyncWaitTimerStarts;
+    volatile LONG DiagSyncWaitTimerEntries;
+    volatile LONG DiagSyncWaitCompletions;
+    volatile LONG DiagSyncWaitCompletionsFromTimer;
+    /*
+     * Wait forensics. The counters above proved no fence is ever signalled by
+     * this driver while the wait still returns success without pending; these
+     * say WHY that wait was satisfied, rather than leaving it to be inferred
+     * from a set of alternatives that static reading has already exhausted.
+     */
+    volatile LONG DiagSyncobjWaitIoctlEntries;
+    volatile LONG DiagSyncobjTimelineWaitIoctlEntries;
+    volatile LONG DiagWaitEvalEntries;
+    volatile LONG DiagWaitEvalSatisfied;
+    volatile LONG DiagWaitEvalSatisfiedPreSubmit;
+    volatile LONG DiagWaitEvalSatisfiedPostSubmit;
+    volatile LONG DiagWaitEvalPending;
+    volatile LONG DiagWaitEvalEnoent;
+    volatile LONG DiagWaitEvalTimeout;
+    volatile LONG DiagWaitEvalError;
+    volatile LONG DiagSyncobjCreateCalls;
+    volatile LONG DiagSyncobjCreateSignaled;
+    volatile LONG DiagSyncobjCreateSignaledPreSubmit;
+    volatile LONG DiagSyncobjSignalCalls;
+    volatile LONG DiagSyncobjResetCalls;
+    volatile LONG DiagSyncobjTimelineSignalCalls;
+    volatile LONG DiagOutputSignalCalls;
+    /* How many out-syncs SUBMIT actually derived from the ioctl, by kind.
+     * The async worker's arm is gated on a nonzero count, so zero here means
+     * nothing was ever armed and the fence's payload was never touched. */
+    volatile LONG DiagOutputArmCalls;
+    volatile LONG DiagOutputArmBinary;
+    volatile LONG DiagOutputArmTimeline;
+    /*
+     * One-shot snapshot of the first inline-satisfied wait, taken under
+     * SyncLock from the same store the evaluator read, at that instant.
+     * DiagInlineClaim is the claim gate: exactly one writer ever fills the
+     * record, and DiagInlineWait.Valid is published last so a reader can
+     * never see a half-written record as a complete one.
+     */
+    volatile LONG DiagInlineClaim;
+    struct {
+        uint32_t Valid;
+        uint32_t SubmitEntriesAtCapture;
+        uint32_t FromTimelineIoctl;
+        uint32_t Handle;
+        uint32_t Count;
+        uint32_t Flags;
+        uint32_t FirstIndex;
+        uint32_t ObjInUse;
+        uint32_t ObjKind;
+        uint32_t BinarySignaled;
+        uint32_t SubmissionRefs;
+        uint64_t RequestedPoint;
+        uint64_t SignaledPoint;
+        uint64_t SubmittedPoint;
+        int64_t  TimeoutNanoseconds;
+    } DiagInlineWait;
+    struct {
+        uint32_t Generation;
+        uint32_t QueueId;
+        uint32_t QueueVmId;
+        uint32_t VmSlot;
+        uint32_t CmdbufSize;
+        uint32_t HardwareCommandCount;
+        uint32_t CommandCount[3];
+        uint32_t EventCount[3];
+        BOOLEAN HasCompute;
+        uint32_t ComputeFlags;
+        uint64_t UscExecBase;
+        uint64_t CdmCtrlStreamBase;
+        uint64_t CdmCtrlStreamEnd;
+        uint64_t SamplerHeap;
+        uint64_t HelperData;
+        uint32_t HelperBinary;
+        uint32_t HelperCfg;
+        /* v5: the reservation facts the pipeline probes are read against.
+         * EventSlot[pipe] is the GLOBAL event slot (0..127) the armed pipe
+         * signals, 0xffffffff for a pipe outside PipeMask;
+         * NotificationCount is the value the publication-stage threshold
+         * raise adds, so the sampled notifier_threshold can be checked
+         * against what was supposed to be added. */
+        uint32_t PipeMask;
+        uint32_t NotificationCount;
+        uint32_t EventSlot[3];
+        uint32_t StartStamp[3];
+        uint32_t TargetStamp[3];
+        /* v6: submit-fate breadcrumb + per-gate NTSTATUS, written as the submit
+         * passes each gate and published last (FateFence == Generation) so a
+         * reader can tell fate belongs to this submission. See kmd_diag.h. */
+        uint32_t FateFence;       /* == Generation when fate block is complete */
+        uint32_t Reached;
+        int32_t  FinalStatus;
+        int32_t  OpAcquireStatus;
+        int32_t  StageStatus;
+        int32_t  ThresholdStatus;
+        uint32_t ThresholdRaiseRc;
+        int32_t  TransportStatus;
+        uint32_t DoorbellSentMask;
+        /* v7: the materialize refusal. Reached == ENTRY says the submit died
+         * inside Materialize; MaterializeRc is the core's own return, and the
+         * rest are the validate_topology() operands, so the exact gate that
+         * refused is read off the query. Written under the same QueueLock as
+         * the fate block; MaterializeRcSampled licenses them. */
+        uint32_t MaterializeRcSampled;
+        int32_t  MaterializeRc;
+        uint32_t MaterializeVmSlot;
+        uint32_t MaterializeTvbBlockCount;
+        uint64_t MaterializeNotifierDva;
+        uint64_t MaterializeUscExecBase;
+        uint64_t MaterializeCounterBase;
+        uint64_t MaterializeQueueInfoDva[3];
+        uint64_t MaterializeStatsDva[3];
+        uint32_t MaterializePlanPipeMask;
+        uint32_t MaterializeResPipeMask;
+        uint32_t MaterializePlanCommandCount[3];
+        uint32_t MaterializeResCommandCount[3];
+        uint32_t MaterializePlanEventCount[3];
+        uint32_t MaterializeResEventCount[3];
+        uint32_t MaterializeResEventSlot[3];
+        uint32_t MaterializeMemoryCommandCount;
+        uint32_t MaterializeBindingsCommandCount;
+        uint32_t MaterializeHwCommandCount;
+    } DiagLastSubmit;
+
+    /* v13 (0.13.0.15): sticky most-recent RENDER submit. DiagLastSubmit is
+     * overwritten by every submit, and Honeykrisp follows a render ioctl with
+     * a compute-copy ioctl, so the render that faults the firmware is always
+     * clobbered by the copy. This record only updates when the materialized
+     * submit contains a RENDER command, so the render payload (helper/eot/
+     * bg/depth/stencil) and its reservation (event slots/stamps) survive the
+     * copy. Generation is published last as a fence. Pair with
+     * DiagRenderSubmitCount/DiagComputeSubmitCount to confirm a render ran. */
+    volatile LONG DiagRenderSubmitCount;
+    volatile LONG DiagComputeSubmitCount;
+    struct {
+        uint32_t Generation;      /* fence; 0 = no render seen yet */
+        uint32_t PipeMask;        /* render == 0x3 (vtx+frag) */
+        uint32_t EventSlot[3];    /* global event slots; UINT32_MAX if unarmed */
+        uint32_t StartStamp[3];
+        uint32_t TargetStamp[3];
+        uint64_t VdmCtrlStreamBase;
+        uint32_t VertexHelperBinary;
+        uint32_t VertexHelperCfg;
+        uint64_t VertexHelperData;
+        uint32_t FragmentHelperBinary;
+        uint32_t FragmentHelperCfg;
+        uint64_t FragmentHelperData;
+        uint32_t BgUsc;
+        uint32_t BgRsrcSpec;
+        uint32_t EotUsc;
+        uint32_t EotRsrcSpec;
+        uint32_t PartialBgUsc;
+        uint32_t PartialBgRsrcSpec;
+        uint32_t PartialEotUsc;
+        uint32_t PartialEotRsrcSpec;
+        uint64_t DepthBase;
+        uint64_t DepthStride;
+        uint64_t StencilBase;
+        uint64_t StencilStride;
+        uint64_t ZlsCtrl;
+        uint32_t IspZlsPixels;
+        uint16_t WidthPx;
+        uint16_t HeightPx;
+        uint16_t Layers;
+        uint8_t  Samples;
+        uint8_t  SampleSizeB;
+        uint64_t UscExecBase;     /* from resources (queue-global) */
+        uint32_t TvbBlockCount;   /* from resources (KMD scene alloc) */
+        uint32_t QueueId;         /* the RENDER's queue, not the trailing copy's */
+        uint32_t Pad;
+        /* v25: vertex-only buffer DVAs, by role:
+         * 0 scene, 1 tvb_tilemap, 2 tvb_heapmeta, 3 render_preempt,
+         * 4 aux_fb, 5 tpc. Translated in the render VM by the diag query. */
+        uint64_t TvbDva[8];
+        uint32_t Clustering;      /* effective vertex clustering for this render */
+        struct ntasi_agx_g14x_render_tile_info TileInfo;
+        uint32_t TileInfoValid;
+        uint32_t UtileW;
+        uint32_t UtileH;
+        uint32_t ClusterPad;
+    } DiagLastRender;
+
     /* Context-0 timestamp objects are device-global so retained submission
      * references can finish after the creating file starts close teardown.
      * Every operation holds TimestampLock across the portable transaction
@@ -492,6 +1070,11 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
     volatile struct ntasi_agx_uat_slot_ttbs *UatTtbat;
     uint64_t KernelTtbr1Pa;
     BOOLEAN MapKernelTtbr1ToUser;
+    volatile LONG DiagIgnoredTimeouts;
+    /* Sticky: G14X fault registers sampled at the moment a terminal event is
+     * recorded, BEFORE recovery resumes the firmware and the state is lost. */
+    volatile LONG64 DiagTermFaultInfo;
+    volatile LONG64 DiagTermFaultAddr;
     BOOLEAN KernelUatReady;
     AGXKMD_KERNEL_MAPPING KernelMappings[AGXKMD_MAX_KERNEL_MAPPINGS];
     uint32_t KernelMappingCount;
@@ -535,6 +1118,14 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
     uint32_t InitdataAllocationCount;
     BOOLEAN InitdataGraphReady;
     BOOLEAN InitdataPublishedToFirmware;
+
+    /* HwDataB.io_mappings register apertures plus the SGX SRAM, mapped into
+     * IOVA_KERN_MMIO_RANGE by AgxkmdInitdataIoMappingsPopulate() and torn
+     * down by AgxkmdMmioMappingsRelease() alongside the initdata graph.
+     * One record per io_mappings entry (all of an entry's banks are one
+     * VA-contiguous UAT mutation) and one for the SRAM. */
+    AGXKMD_MMIO_MAPPING MmioMappings[NTASI_AGX_IOMAP_MAX_ENTRIES + 1u];
+    uint32_t MmioMappingCount;
     /* Current Asahi treats DeviceControl Initialize consumption as
      * asynchronous with respect to GPU-manager initialization.  Keep the
      * exact ring token explicit so the interrupt/timer/submission paths can
@@ -571,7 +1162,21 @@ typedef struct _AGXKMD_DEVICE_CONTEXT {
     /* Published to PLUGPLAY_REGKEY_DRIVER on every PrepareHardware/D0Entry
      * exit. See AppleAgxGpuTelemetry.h. */
     struct apple_agx_gpu_start_telemetry_v1 StartTelemetry;
+    /* First completion failure is retained even when firmware recovery later
+     * clears CompletionPathPoisoned. Claimed is separate from the record's
+     * generation/valid tail so no competing writer can expose half a record. */
+    volatile LONG CompletionFailureClaimed;
+    struct apple_agx_gpu_completion_failure_v1 CompletionFailureTelemetry;
+    /* Separate first-wins breakdown of the prepare/apply/drain-advance group.
+     * Keeping it independent preserves the frozen completion-failure record. */
+    volatile LONG CompletionApplyFailureClaimed;
+    struct apple_agx_gpu_completion_apply_failure_v1
+        CompletionApplyFailureTelemetry;
 } AGXKMD_DEVICE_CONTEXT, *PAGXKMD_DEVICE_CONTEXT;
+
+uint32_t
+AgxkmdDiagWriteBoUserMapping(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t BoHandle,
+                             uint64_t BoOffset, const void *In, SIZE_T Bytes);
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AGXKMD_DEVICE_CONTEXT, AgxkmdGetDeviceContext)
 
@@ -745,6 +1350,10 @@ NTSTATUS AgxkmdIoctlGemMmap(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT Fil
 NTSTATUS AgxkmdIoctlGemMunmap(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx,
                                WDFREQUEST Request);
 NTSTATUS AgxkmdBoReleaseBacking(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t Handle);
+/* Idempotent close-time pair: backing release and object-table close share
+ * BoLock, and a retry can finish the object close after backing is gone. */
+NTSTATUS AgxkmdBoReleaseAndClose(PAGXKMD_DEVICE_CONTEXT Dev,
+                                  uint32_t Handle);
 NTSTATUS AgxkmdBoGetUatPagePa(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t Handle,
                                uint64_t Offset, uint64_t *OutPa);
 NTSTATUS AgxkmdBoFinalizeDeferredClose(PAGXKMD_DEVICE_CONTEXT Dev,
@@ -796,12 +1405,24 @@ NTSTATUS AgxkmdAsyncSubmissionCompleteHardwareLocked(
 NTSTATUS AgxkmdAsyncSubmissionRecoverPreparedLocked(
     PAGXKMD_DEVICE_CONTEXT Dev, uint64_t HardwareToken,
     BOOLEAN PromoteHardwareOutcome, NTSTATUS OutcomeStatus);
+/* Called only at PASSIVE_LEVEL.  The close-owner operation serializes with
+ * publication using AsyncWorkerLock: WAITING/READY work is canceled, while an
+ * irreversible hardware publication is reported BUSY and retained. */
+NTSTATUS AgxkmdAsyncSubmissionCloseOwner(
+    PAGXKMD_DEVICE_CONTEXT Dev, uint64_t OwnerId);
+BOOLEAN AgxkmdAsyncSubmissionOwnerPending(
+    PAGXKMD_DEVICE_CONTEXT Dev, uint64_t OwnerId);
 /* Recovery-only cleanup. Caller holds QueueLock (and AsyncWorkerLock when
  * racing hardware completion) so retained PREPARED aliases cannot change. */
 NTSTATUS AgxkmdSubmissionAbortPreparedLocked(
     PAGXKMD_DEVICE_CONTEXT Dev, uint32_t Slot);
 EVT_WDF_WORKITEM AgxkmdEvtSubmissionWorkItem;
 EVT_WDF_REQUEST_CANCEL AgxkmdEvtAsyncSubmitCancel;
+
+/* ---- device.c: WDF-file-independent deferred teardown ---- */
+VOID AgxkmdDeferredFileCleanupKick(PAGXKMD_DEVICE_CONTEXT Dev);
+BOOLEAN AgxkmdDeferredFileCleanupPending(PAGXKMD_DEVICE_CONTEXT Dev);
+EVT_WDF_WORKITEM AgxkmdEvtDeferredFileCleanupWorkItem;
 
 /* ---- sync_wait.c: cancellable pending DRM syncobj waits ---- */
 NTSTATUS AgxkmdSyncWaitPendLocked(
@@ -815,6 +1436,7 @@ EVT_WDF_REQUEST_CANCEL AgxkmdEvtSyncWaitCancel;
 EVT_WDF_TIMER AgxkmdEvtSyncWaitTimer;
 
 /* ---- ioctl_sync.c ---- */
+VOID AgxkmdReapDeferredSyncDestroys(PAGXKMD_DEVICE_CONTEXT Dev);
 NTSTATUS AgxkmdIoctlSyncobjCreate(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx,
                                    WDFREQUEST Request);
 NTSTATUS AgxkmdIoctlSyncobjDestroy(PAGXKMD_DEVICE_CONTEXT Dev, PAGXKMD_FILE_CONTEXT FileCtx,
@@ -858,6 +1480,13 @@ NTSTATUS AgxkmdUatBindBatch(PAGXKMD_DEVICE_CONTEXT Dev, uint32_t VmId,
                              const struct ntasi_kmd_uapi_gem_bind_op *Ops,
                              uint32_t Count);
 VOID AgxkmdUatTlbiAsid(uint32_t VmId);
+/* Read-only translation diagnostic; see agxkmd_diag.h. Never mutates page
+ * tables or firmware state, so it is safe against a live device. */
+NTSTATUS AgxkmdUatDiagQuery(PAGXKMD_DEVICE_CONTEXT Dev,
+                             struct agxkmd_diag_uat_query *Query);
+/* Read-only last-submission diagnostic; see kmd_diag.h. */
+NTSTATUS AgxkmdSubmitDiagQuery(PAGXKMD_DEVICE_CONTEXT Dev,
+                                struct agxkmd_diag_submit_query *Query);
 NTSTATUS AgxkmdUatPublishAll(PAGXKMD_DEVICE_CONTEXT Dev);
 NTSTATUS AgxkmdUatKernelInitialize(PAGXKMD_DEVICE_CONTEXT Dev,
                                     PVOID Ttbr1Va, uint64_t Ttbr1Pa,
@@ -927,6 +1556,12 @@ NTSTATUS AgxkmdHeapAllocationFlush(
 NTSTATUS AgxkmdHeapAllocationInvalidate(
     PAGXKMD_DEVICE_CONTEXT Dev,
     const struct ntasi_agx_heap_transaction_allocation *Allocation);
+NTSTATUS AgxkmdHeapGarbageSnapshot(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    struct ntasi_agx_heap_garbage_snapshot *Snapshot);
+NTSTATUS AgxkmdHeapGarbageCollect(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    const struct ntasi_agx_heap_garbage_snapshot *Snapshot);
 
 /* ---- vm_heap.c: exact two-class per-VM heaps + selected-ASID backing ---- */
 NTSTATUS AgxkmdVmHeapRuntimeInitialize(
@@ -977,6 +1612,7 @@ NTSTATUS AgxkmdVmHeapAllocationFlush(
     const struct ntasi_agx_vm_heap_transaction_allocation *Allocation);
 NTSTATUS AgxkmdVmHeapTransactionDetachSingle(
     PAGXKMD_VM_HEAP_PREPARED_TRANSACTION Prepared,
+    uint8_t ExpectedLifetime,
     struct ntasi_agx_vm_heap_transaction_allocation *Allocation);
 
 /* ---- queue_memory.c: unpublished persistent Queue/Buffer composition ---- */
@@ -1001,6 +1637,20 @@ NTSTATUS AgxkmdQueueMemoryRetire(
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
 VOID AgxkmdQueueMemoryMarkFirmwareObserved(
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
+/* Snapshot firmware-mutated GpuContextData bytes immediately before the first
+ * DestroyContext pack and return the retained transaction used by deferred
+ * close retries. QueueLock is held by the caller. */
+NTSTATUS AgxkmdQueueMemoryContextDestroySnapshot(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime,
+    struct ntasi_agx_destroy_context *OutContext,
+    struct ntasi_agx_devctrl_destroy_transaction **OutTransaction,
+    BOOLEAN *OutRequired);
+NTSTATUS AgxkmdQueueMemoryCollectContextGarbage(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
+NTSTATUS AgxkmdQueueMemoryMarkContextDestroyed(
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
 NTSTATUS AgxkmdQueueMemoryRelease(
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
 /* Caller serializes these operations with the queue submission lock. */
@@ -1024,6 +1674,16 @@ NTSTATUS AgxkmdQueueMemoryTpcComplete(
 NTSTATUS AgxkmdQueueMemoryTpcCollect(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
+/* Read-only: will this submission need a vertex-pipe InitBuffer entry? The
+ * reservation is sized before the memory prepare can decide, and reserving the
+ * wrong count makes validate_topology refuse the submission outright. See the
+ * definition in queue_memory.c. */
+NTSTATUS AgxkmdQueueMemoryPredictInitBuffer(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime,
+    uint32_t RequiredBlocks,
+    BOOLEAN *OutNeed);
+
 NTSTATUS AgxkmdQueueMemorySceneBegin(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime,
@@ -1036,6 +1696,68 @@ NTSTATUS AgxkmdQueueMemorySceneComplete(
 NTSTATUS AgxkmdQueueMemorySceneInvalidate(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
+/* The notifier threshold's CPU mapping; the submission path raises it once
+ * per submission before the doorbell. See agx_notifier_threshold.h. */
+NTSTATUS AgxkmdQueueMemoryNotifierThreshold(
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime, uint8_t **OutData, SIZE_T *OutSize);
+
+/*
+ * Read-only diag sample of the queue's firmware-visible progress state:
+ * per-pipe workqueue ring cursors (gpu_doneptr/gpu_rptr/cpu_wptr), the
+ * notifier threshold VALUE, and the notifier's generation/cur_count.
+ * Caller holds QueueLock (the same lock that keeps the queue-memory
+ * runtime alive). Fields whose backing could not be read keep their
+ * sampled bit clear -- never reported as zero. See kmd_diag.h v5.
+ */
+typedef struct _AGXKMD_QUEUE_MEMORY_DIAG_SAMPLE {
+    uint32_t WqSampled; /* bit pipe */
+    uint32_t WqGpuDoneptr[3];
+    uint32_t WqGpuRptr[3];
+    uint32_t WqCpuWptr[3];
+    uint32_t NotifierSampled; /* bit0 threshold, bit1 notifier */
+    uint64_t Threshold;
+    uint32_t NotifierGeneration;
+    uint32_t NotifierCurCount;
+    /* v24: the persistent TVB Buffer's firmware-mutable state. These three
+     * allocations live for the queue's lifetime, so unlike the per-submission
+     * scene they are always safe to read. They are the only direct evidence of
+     * whether the TA ever touched the tiled vertex buffer: gpu_counter /
+     * gpu_page_ptr* / block_ctl.wptr / stats.max_pages are written by the
+     * firmware, never by us. All zero after a submit == the TA never ran. */
+    uint32_t BufSampled; /* bit0 info, bit1 block_ctl, bit2 stats */
+    uint32_t BufGpuCounter;      /* Info +0x00 */
+    int32_t  BufLastId;          /* Info +0x08 */
+    int32_t  BufCurId;           /* Info +0x0c */
+    uint32_t BufGpuCounter2;     /* Info +0x14 */
+    uint32_t BufPageCount;       /* Info +0x2c */
+    uint32_t BufBlockCount;      /* Info +0x34 */
+    uint32_t BufLastPage;        /* Info +0x4c */
+    uint32_t BufGpuPagePtr1;     /* Info +0x50 */
+    uint32_t BufGpuPagePtr2;     /* Info +0x54 */
+    uint32_t BufCtlTotal;        /* BlockControl +0x00 */
+    uint32_t BufCtlWptr;         /* BlockControl +0x04 */
+    uint32_t BufCtlUnk;          /* BlockControl +0x08 */
+    uint32_t BufStatsMaxPages;   /* Stats +0x00 */
+    uint32_t BufStatsMaxB;       /* Stats +0x04 */
+    uint32_t BufStatsOverflow;   /* Stats +0x08 */
+    uint32_t BufStatsGpuC;       /* Stats +0x0c */
+    uint32_t BufStatsReset;      /* Stats +0x20 */
+    /* v26: raw QueueInfo (0xb0 = 44 words) and RingState (7 stride-0x10
+     * words) for the vertex and fragment pipes. The firmware-status words
+     * (busy, unk_84_state, error_count, pending) live in here and have never
+     * been observed during the stall. */
+    uint64_t BmPageListDva;
+    uint64_t BmBlockListDva;
+    uint64_t BmTvbBlock0Dva;
+    uint32_t QueueInfoSampled; /* bit pipe */
+    uint32_t QueueInfoWords[2][44];
+    uint32_t RingStateWords[2][7];
+} AGXKMD_QUEUE_MEMORY_DIAG_SAMPLE, *PAGXKMD_QUEUE_MEMORY_DIAG_SAMPLE;
+NTSTATUS AgxkmdQueueMemoryDiagSample(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime,
+    PAGXKMD_QUEUE_MEMORY_DIAG_SAMPLE Out);
+
 NTSTATUS AgxkmdQueueMemorySubmissionResources(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime,
@@ -1098,6 +1820,13 @@ NTSTATUS AgxkmdEventMemoryPrepareFirmwareRead(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_EVENT_MEMORY_RUNTIME Runtime,
     struct ntasi_agx_event_drain_buffer *Out);
+/* The SHARED stamp array -- the one firmware writes driver-visible
+ * completion values into (Asahi event.rs:155,161). This, not the private
+ * array above, is what the event drain's observed_stamp reads must use. */
+NTSTATUS AgxkmdEventMemoryPrepareCompletionRead(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_EVENT_MEMORY_RUNTIME Runtime,
+    struct ntasi_agx_event_drain_buffer *Out);
 
 /* ---- recovery.c: firmware Fault/Timeout and ChannelError recovery ---- */
 
@@ -1122,6 +1851,19 @@ typedef struct _AGXKMD_RECOVERY_REPORT {
 NTSTATUS AgxkmdRecoveryHaltResume(
     PAGXKMD_DEVICE_CONTEXT Dev,
     PAGXKMD_RECOVERY_REPORT Report);
+
+/* Queue close calls this with QueueLock held before QueueMemory retirement.
+ * It is a no-op for never-observed queues; otherwise success means the
+ * DeviceControl rptr acknowledged the retained DestroyContext transaction. */
+NTSTATUS AgxkmdRecoveryDestroyContext(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    PAGXKMD_QUEUE_MEMORY_RUNTIME Runtime);
+
+/* Send or resume Asahi's context-free DestroyContext cache-flush sentinel.
+ * QueueLock and PASSIVE_LEVEL are required. Success means the acknowledged
+ * pre-command private/GPU-RO garbage prefix was collected. */
+NTSTATUS AgxkmdRecoveryFlushFirmwareCache(
+    PAGXKMD_DEVICE_CONTEXT Dev);
 
 /*
  * Send Asahi's DeviceControlMsg::RecoverChannel for the exact event owner.
@@ -1291,6 +2033,11 @@ EVT_WDF_WORKITEM AgxkmdEvtCompletionWorkItem;
 BOOLEAN AgxkmdMailboxRingPop(PAGXKMD_DEVICE_CONTEXT Dev,
                              struct ntasi_asc_message *Message);
 VOID AgxkmdMailboxRingReset(PAGXKMD_DEVICE_CONTEXT Dev);
+/* One guarded i2a_control status read for the diag query: is a message
+ * sitting in the hardware FIFO undelivered? Consumes nothing. Returns an
+ * AGXKMD_DIAG_MBX_* value; NOT_SAMPLED whenever the ISR's own readability
+ * guards would refuse the read. */
+uint32_t AgxkmdDiagMailboxPendingSample(PAGXKMD_DEVICE_CONTEXT Dev);
 
 /* ---- telemetry.c: PLUGPLAY_REGKEY_DRIVER start record ---- */
 VOID AgxkmdTelemetryInit(PAGXKMD_DEVICE_CONTEXT Dev);
@@ -1312,26 +2059,23 @@ VOID AgxkmdTelemetryD0EntryFailed(PAGXKMD_DEVICE_CONTEXT Dev,
                                   enum apple_agx_gpu_stage Stage,
                                   NTSTATUS Status);
 VOID AgxkmdPublishStartTelemetry(PAGXKMD_DEVICE_CONTEXT Dev);
+/* firmware.c: sample the four RX channel watermarks, the live DeviceControl
+ * pointers, and the RTKit counters into the telemetry record. Read-only
+ * over already-mapped shared uncached memory; callable at PASSIVE_LEVEL any
+ * time after the initdata graph is live, including from the diag-query
+ * ioctl after a workload run. */
+VOID AgxkmdTelemetrySampleRxWatermarks(PAGXKMD_DEVICE_CONTEXT Dev);
 VOID AgxkmdPublishFirstFailureTelemetry(PAGXKMD_DEVICE_CONTEXT Dev);
-VOID AgxkmdClearFirstFailureTelemetry(PAGXKMD_DEVICE_CONTEXT Dev);
-
-/* ---- startguard.c: crash-once-then-refuse + AgxMaxInitStage ---- */
-/*
- * Read AgxMaxInitStage / AgxForceStart and the persisted guard record, apply
- * a ForceStart override, and decide. Never fails: an unreadable registry
- * yields an absent gate and an unarmed guard, because a safety check that
- * cannot run must not be able to permanently refuse the device either.
- */
-enum ntasi_agx_start_guard_verdict
-AgxkmdStartGuardEvaluate(PAGXKMD_DEVICE_CONTEXT Dev);
-/* Persist ARMED before the first irreversible step of a start. */
-VOID AgxkmdStartGuardArm(PAGXKMD_DEVICE_CONTEXT Dev,
-                         enum apple_agx_gpu_stage Stage);
-/* Persist the refusal (keeps ARMED set) after AgxkmdStartGuardEvaluate
- * returned REFUSE. */
-VOID AgxkmdStartGuardNoteRefusal(PAGXKMD_DEVICE_CONTEXT Dev);
-/* Persist the disarm once the start is believed. Idempotent. */
-VOID AgxkmdStartGuardDisarm(PAGXKMD_DEVICE_CONTEXT Dev);
+VOID AgxkmdPublishCompletionFailureTelemetry(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    const struct apple_agx_gpu_completion_failure_v1 *Failure);
+VOID AgxkmdPublishCompletionApplyFailureTelemetry(
+    PAGXKMD_DEVICE_CONTEXT Dev,
+    const struct apple_agx_gpu_completion_apply_failure_v1 *Failure);
+/* ---- startguard.c: AgxMaxInitStage / AgxMaxFirmwareStep ---- */
+/* Read both optional diagnostic gates. An unreadable registry means no cap;
+ * persisted state never blocks a normal start. */
+VOID AgxkmdStartGatesLoad(PAGXKMD_DEVICE_CONTEXT Dev);
 /* TRUE when the stage gate permits `Stage`; records the stop when it does
  * not, so a gated stop is never mistaken for a failure. */
 BOOLEAN AgxkmdStageAllowed(PAGXKMD_DEVICE_CONTEXT Dev,

@@ -99,10 +99,89 @@ static void test_capacity_and_validation(void)
               "release capacity fixture");
 }
 
+/*
+ * The predictor must agree with scene_begin on EVERY transition, because the
+ * submission reservation is sized from the prediction while the ring entry is
+ * emitted from the real call. A single disagreement reserves the wrong number
+ * of vertex-pipe commands and validate_topology refuses the submission with
+ * ERR_RESERVATION -- the defect that kept every render off the GPU.
+ */
+static void test_would_rebind_matches_scene_begin(void)
+{
+    struct ntasi_agx_buffer_slot_allocator allocator;
+    struct ntasi_agx_buffer_slot_queue queue;
+    uint32_t slot;
+    bool rebind;
+
+    ntasi_agx_buffer_slot_allocator_init(&allocator);
+    ntasi_agx_buffer_slot_queue_init(&queue);
+
+    /* First ever scene on the queue: fresh slot, so a rebind. */
+    check(ntasi_agx_buffer_slot_scene_would_rebind(&allocator, &queue),
+          "predict rebind on first scene");
+    check(ntasi_agx_buffer_slot_scene_begin(&allocator, &queue, &slot,
+                                             &rebind) ==
+              NTASI_AGX_BUFFER_SLOT_OK && rebind,
+          "first scene actually rebinds");
+
+    /* Second concurrent scene shares the active slot: no rebind. */
+    check(!ntasi_agx_buffer_slot_scene_would_rebind(&allocator, &queue),
+          "predict no rebind while a scene is active");
+    check(ntasi_agx_buffer_slot_scene_begin(&allocator, &queue, &slot,
+                                             &rebind) ==
+              NTASI_AGX_BUFFER_SLOT_OK && !rebind,
+          "active scene actually does not rebind");
+
+    check(ntasi_agx_buffer_slot_scene_complete(&allocator, &queue, slot) ==
+              NTASI_AGX_BUFFER_SLOT_OK &&
+          ntasi_agx_buffer_slot_scene_complete(&allocator, &queue, slot) ==
+              NTASI_AGX_BUFFER_SLOT_OK,
+          "drain both scenes");
+
+    /* Idle queue reusing its own last slot: no rebind. */
+    check(!ntasi_agx_buffer_slot_scene_would_rebind(&allocator, &queue),
+          "predict no rebind when the queue's own slot is still free");
+    check(ntasi_agx_buffer_slot_scene_begin(&allocator, &queue, &slot,
+                                             &rebind) ==
+              NTASI_AGX_BUFFER_SLOT_OK && !rebind,
+          "sticky reuse actually does not rebind");
+    check(ntasi_agx_buffer_slot_scene_complete(&allocator, &queue, slot) ==
+              NTASI_AGX_BUFFER_SLOT_OK,
+          "drain sticky scene");
+
+    /* A second queue steals the slot, so the first must rebind next time. */
+    {
+        struct ntasi_agx_buffer_slot_queue thief;
+        uint32_t thiefSlot;
+        bool thiefRebind;
+        uint32_t taken = 0;
+
+        ntasi_agx_buffer_slot_queue_init(&thief);
+        /* Drain every free slot through the thief so nothing is reusable. */
+        for (uint32_t i = 0; i < NTASI_AGX_BUFFER_SLOT_COUNT; i++) {
+            struct ntasi_agx_buffer_slot_queue hog;
+
+            ntasi_agx_buffer_slot_queue_init(&hog);
+            if (ntasi_agx_buffer_slot_scene_begin(&allocator, &hog,
+                                                   &thiefSlot,
+                                                   &thiefRebind) !=
+                NTASI_AGX_BUFFER_SLOT_OK)
+                break;
+            taken++;
+        }
+        check(taken != 0, "thief consumed at least one slot");
+        /* The original queue's remembered slot is gone: predict a rebind, and
+         * with the pool exhausted scene_begin must refuse rather than lie. */
+        check(ntasi_agx_buffer_slot_scene_would_rebind(&allocator, &queue),
+              "predict rebind once the remembered slot was taken");
+    }
+}
+
 int main(void)
 {
     test_sticky_and_overlapping_scenes();
     test_capacity_and_validation();
+    test_would_rebind_matches_scene_begin();
     printf("agx-buffer-slot: sticky 127-slot BufferManager policy passed\n");
     return 0;
 }

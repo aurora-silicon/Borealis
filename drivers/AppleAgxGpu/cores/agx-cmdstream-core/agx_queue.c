@@ -99,20 +99,50 @@ static int allocate_slot(struct ntasi_agx_queue_store *store, uint32_t queue_id,
                          uint32_t generation, uint8_t pipe, uint8_t *slot_out)
 {
     uint32_t i;
+    uint32_t best = NTASI_AGX_QUEUE_EVENT_SLOTS;
+    uint64_t best_age = UINT64_MAX;
 
+    /* Token pass: the same (queue, pipe) gets its previous slot back, with
+     * its stamp continuity intact -- Asahi's slotalloc token reuse. */
     for (i = 0; i < NTASI_AGX_QUEUE_EVENT_SLOTS; i++) {
         struct ntasi_agx_queue_slot_state *slot = &store->slots[i];
 
-        if (slot->in_use)
+        if (slot->in_use || slot->freed_seq == 0)
             continue;
+        if (slot->owner_queue_id == queue_id && slot->owner_pipe == pipe) {
+            best = i;
+            break;
+        }
+    }
+    /* Cold pass: otherwise take the LEAST recently freed free slot.
+     * Never-freed slots (freed_seq 0) are coldest of all and preserve the
+     * old lowest-index-first behavior on a fresh store. */
+    if (best == NTASI_AGX_QUEUE_EVENT_SLOTS) {
+        for (i = 0; i < NTASI_AGX_QUEUE_EVENT_SLOTS; i++) {
+            struct ntasi_agx_queue_slot_state *slot = &store->slots[i];
+
+            if (slot->in_use)
+                continue;
+            if (slot->freed_seq < best_age) {
+                best_age = slot->freed_seq;
+                best = i;
+            }
+        }
+    }
+    if (best == NTASI_AGX_QUEUE_EVENT_SLOTS)
+        return NTASI_AGX_QUEUE_ERR_NO_SPACE;
+    {
+        struct ntasi_agx_queue_slot_state *slot = &store->slots[best];
+
         slot->in_use = true;
         slot->queue_id = queue_id;
         slot->queue_generation = generation;
         slot->pipe = pipe;
-        *slot_out = (uint8_t)i;
-        return NTASI_AGX_QUEUE_OK;
+        slot->owner_queue_id = queue_id;
+        slot->owner_pipe = pipe;
     }
-    return NTASI_AGX_QUEUE_ERR_NO_SPACE;
+    *slot_out = (uint8_t)best;
+    return NTASI_AGX_QUEUE_OK;
 }
 
 static void release_slot(struct ntasi_agx_queue_store *store, uint8_t slot_index)
@@ -126,6 +156,8 @@ static void release_slot(struct ntasi_agx_queue_store *store, uint8_t slot_index
     slot->queue_id = 0;
     slot->queue_generation = 0;
     slot->pipe = 0;
+    /* owner_queue_id/owner_pipe survive: they are the reuse token. */
+    slot->freed_seq = ++store->release_counter;
 }
 
 static void release_idle_slots(struct ntasi_agx_queue_store *store,
@@ -143,7 +175,12 @@ static void release_idle_slots(struct ntasi_agx_queue_store *store,
             continue;
         release_slot(store, p->event_slot);
         p->event_slot = NTASI_AGX_QUEUE_NO_SLOT;
-        p->is_new = true;
+        /* The event is idle, not the WorkQueue. Linux Asahi drops
+         * WorkQueueInner::event here but never resets WorkQueueInner::new;
+         * RunWorkQueueMsg.is_new is true exactly once for the lifetime of the
+         * persistent QueueInfo. Re-registering the same QueueInfo after every
+         * idle outcome leaks firmware queue-registration state and eventually
+         * leaves a later pipe-channel message published but unconsumed. */
     }
 }
 
@@ -383,7 +420,9 @@ int ntasi_agx_queue_prepare(struct ntasi_agx_queue_store *store, uint32_t queue_
         p->event_slot = allocated_slots[allocated_count++];
         p->submitted_stamp = store->slots[p->event_slot].last_stamp;
         p->completed_stamp = p->submitted_stamp;
-        p->is_new = true;
+        /* Reacquiring an Event slot does not recreate the persistent
+         * WorkQueue/QueueInfo. Preserve is_new=false after the first accepted
+         * RunWorkQueueMsg, matching Asahi WorkQueue::new_job()/run(). */
     }
 
     clear_record(record);

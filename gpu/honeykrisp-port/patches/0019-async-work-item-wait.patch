@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Thu, 6 Aug 2026 20:00:00 -0400
+Subject: [PATCH] asahi/win: wait for the async work item, and make the
+ negative name itself
+
+0018 queried the KMD for the materialized firmware work item the instant the
+submit ioctl returned, and got "no submission captured by the KMD" on a run
+whose fence signalled after 14 ms.
+
+That was the reader's fault, not the driver's. SUBMISSION IS ASYNCHRONOUS:
+AgxkmdIoctlSubmit completes the request as soon as the work is enqueued to the
+passive worker -- "Match DRM submit semantics: return success now" -- and
+AgxkmdSubmissionMemoryMaterialize runs on that worker afterwards. Querying
+immediately therefore races the capture, and on the first submit the
+generation is still 0.
+
+Two changes:
+
+1. Wait, bounded (250 ms, 2 ms poll), for the generation to advance past what
+   this process last observed, and report how long that took. A short wait is
+   the async path working; a timeout is a real finding.
+
+2. Never print a bare negative again. The reader now reports what it looked
+   for versus what it found -- wanted generation, observed generation,
+   requested queue -- alongside two unconditional KMD path counters:
+
+     submit_ioctl_entries > 0 && materialize_entries == 0
+         the firmware work item is genuinely never constructed, and the
+         failure is upstream of the shader, the page tables and the command
+         stream entirely.
+     both > 0 but no new generation
+         it IS constructed and this reader merely missed it.
+
+   Those two are indistinguishable from "no submission captured", which is
+   why that message cost a hardware round.
+
+The counters are incremented in the KMD before any validation, so a path that
+is entered and then rejected still counts as entered.
+
+Diagnostics only, gated on NTAGX_BO_LOG=1; the KMD query remains read-only.
+---
+diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
+index 29d4455..e72c1af 100644
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -443,18 +443,52 @@ win_get_params(struct agx_device *dev, void *buf, size_t size)
+  * As with the bind-time check, every verdict is computed inside the KMD
+  * against live state and arrives as a flag; userspace only prints it.
+  */
++static uint32_t ntagx_last_work_generation;
++
+ static void
+ ntagx_submit_verify(struct agx_device *dev)
+ {
+    struct agxkmd_diag_submit_query q = {0};
+    DWORD returned = 0;
++   int waited_ms = 0;
+
+    if (!ntagx_bo_log_enabled())
+       return;
+
+-   if (!DeviceIoControl((HANDLE)dev->hdev, (DWORD)AGXKMD_DIAG_SUBMIT_QUERY_CTL,
+-                        &q, sizeof(q), &q, sizeof(q), &returned, NULL) ||
+-       returned != sizeof(q)) {
++   /*
++    * SUBMISSION IS ASYNCHRONOUS. The KMD completes the submit ioctl as soon
++    * as the work is enqueued to its passive worker ("Match DRM submit
++    * semantics: return success now"), and materializes the firmware work item
++    * on that worker afterwards. Querying the instant the ioctl returns
++    * therefore races the capture -- which is exactly what produced a bare
++    * "no submission captured by the KMD" on a run whose fence signalled after
++    * 14 ms.
++    *
++    * So wait for the generation to actually advance past what we last saw,
++    * bounded, and report how long it took. A timeout here is a real finding
++    * (the work item is never built); a short wait is just the async path
++    * doing its job. Either way the counters below say which.
++    */
++   for (;;) {
++      memset(&q, 0, sizeof(q));
++      q.prior_generation = ntagx_last_work_generation;
++
++      if (!DeviceIoControl((HANDLE)dev->hdev,
++                           (DWORD)AGXKMD_DIAG_SUBMIT_QUERY_CTL, &q, sizeof(q),
++                           &q, sizeof(q), &returned, NULL) ||
++          returned != sizeof(q))
++         break;
++
++      if ((q.flags & AGXKMD_DIAG_S_VALID) &&
++          q.generation != ntagx_last_work_generation)
++         break;
++      if (waited_ms >= 250)
++         break;
++      Sleep(2);
++      waited_ms += 2;
++   }
++
++   if (returned != sizeof(q)) {
+       static bool complained;
+       if (!complained) {
+          complained = true;
+@@ -465,8 +499,33 @@ ntagx_submit_verify(struct agx_device *dev)
+       }
+       return;
+    }
+-   if (!(q.flags & AGXKMD_DIAG_S_VALID)) {
+-      fprintf(stderr, "NTAGX_WORK: no submission captured by the KMD\n");
++   ntagx_last_work_generation = q.generation;
++
++   if (!(q.flags & AGXKMD_DIAG_S_VALID) ||
++       q.generation == q.prior_generation_echo) {
++      /* Say what was looked for and what was found, so the negative names
++       * itself instead of collapsing to "nothing captured". */
++      fprintf(stderr,
++              "NTAGX_WORK: no NEW work item after %d ms  (generation: wanted "
++              ">%u, got %u; requested queue %u)  submit_ioctl_entries=%u "
++              "materialize_entries=%u\n",
++              waited_ms, (unsigned)q.prior_generation_echo,
++              (unsigned)q.generation, (unsigned)q.requested_queue_id_echo,
++              (unsigned)q.submit_ioctl_entries,
++              (unsigned)q.materialize_entries);
++      if (q.submit_ioctl_entries > 0 && q.materialize_entries == 0) {
++         fprintf(stderr,
++                 "NTAGX FATAL: the submit ioctl was entered %u time(s) and the "
++                 "firmware work item was NEVER materialized. Nothing was ever "
++                 "built for the GPU to execute -- the failure is upstream of "
++                 "the shader, the page tables and the command stream.\n",
++                 (unsigned)q.submit_ioctl_entries);
++      } else if (q.materialize_entries > 0) {
++         fprintf(stderr,
++                 "NTAGX_WORK: materialize ran %u time(s), so the work item IS "
++                 "built; this reader simply did not observe a new one.\n",
++                 (unsigned)q.materialize_entries);
++      }
+       return;
+    }
+
+@@ -496,6 +555,13 @@ ntagx_submit_verify(struct agx_device *dev)
+            (unsigned)q.helper_binary, q.helper_data, (unsigned)q.helper_cfg,
+            q.sampler_heap, (unsigned)q.flags,
+            (usc_ok && cdm_ok && vm_ok) ? "OK" : "PROBLEM");
++   if (waited_ms)
++      fprintf(stderr,
++              "NTAGX_WORK: (work item appeared %d ms after the ioctl returned "
++              "-- submission is asynchronous)  submit_ioctl_entries=%u "
++              "materialize_entries=%u\n",
++              waited_ms, (unsigned)q.submit_ioctl_entries,
++              (unsigned)q.materialize_entries);
+
+    static bool reported;
+    if (!(usc_ok && cdm_ok && vm_ok) && !reported) {

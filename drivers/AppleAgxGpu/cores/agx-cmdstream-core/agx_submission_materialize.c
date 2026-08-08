@@ -13,6 +13,20 @@ struct pass_state {
     uint64_t counter;
 };
 
+/* Records the first refusal only: the earliest disagreement is the cause, and
+ * later ones are consequences of it. */
+static void diag_note(struct ntasi_agx_submission_materialize_diag *diag,
+                      uint32_t site, uint32_t pipe, uint32_t expected,
+                      uint32_t actual)
+{
+    if (diag == NULL || diag->site != NTASI_AGX_MATERIALIZE_SITE_NONE)
+        return;
+    diag->site = site;
+    diag->pipe = pipe;
+    diag->expected = expected;
+    diag->actual = actual;
+}
+
 static void put_u32le(uint8_t *p, uint32_t value)
 {
     p[0] = (uint8_t)value;
@@ -156,9 +170,12 @@ static int explicit_barrier(
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
     buffer = write ? (uint8_t *)binding.cpu_address : scratch;
+    /* internal_barrier_type = 1 for the explicit cross-command barrier, which
+     * is also the one carrying uuid 0xffffbbbb (Asahi queue/mod.rs:806-816).
+     * The internal render barrier below uses 0 instead. */
     if (ntasi_agx_pack_barrier(
             &ntasi_agx_ver_g14x, addresses.firmware_stamp_dva,
-            source_stamp, source_slot, destination_stamp, 0xffffbbbbu,
+            source_stamp, source_slot, destination_stamp, 0xffffbbbbu, 1u,
             buffer, &length) != NTASI_AGX_OK ||
         length != NTASI_AGX_G14X_BARRIER_SIZE)
         return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_SERIALIZER;
@@ -249,7 +266,73 @@ static int scene_build(
     put_u64le(raw + 0x00, control.dva);
     put_u64le(raw + 0x08, control.dva);
     put_u64le(raw + 0x28, user.dva);
-    put_u64le(raw + 0x40, resources->buffer_stats_dva);
+    /* stats belongs at 0x3c, NOT 0x40. Every field of this struct is packed
+     * (Asahi types are `#[repr(C, packed(1))]`), so `unk_20` is a bare u32 and
+     * the V13_3 insertion that follows it starts at 0x34, not 0x38:
+     *
+     *   0x00 control_word   0x08 control_word2   0x10 pass_page_count
+     *   0x14 unk_4          0x18 unk_8 (u64)     0x20 unk_10 (u64)
+     *   0x28 user_buffer    0x30 unk_20 (u32)    0x34 unk_28 (u64, V>=13_3)
+     *   0x3c stats          0x44 total_page_count            -> size 0x48
+     *
+     * Asahi names the V13_3 field `unk_28` and m1n1 does too, which reads like
+     * it sits at 0x28 with a 4-byte hole in front -- that is what produced the
+     * old 0x40. It does not: in the pre-V13_3 layout the trailing G<G14X pads
+     * `unk_30`/`unk_38` land exactly on 0x30/0x38 only if stats immediately
+     * follows `unk_20`, so the V13_3 field is really inserted at 0x24 (base)
+     * and every name after it is stale by 8. m1n1's BufferThing types `unk_20`
+     * as Int32ul independently, so both references agree on 0x3c.
+     *
+     * Writing it at 0x40 left the firmware reading `stats` as
+     * (low32(stats_dva) << 32) -- a wild pointer -- and reading
+     * `total_page_count` out of high32(stats_dva) instead of zero. */
+    put_u64le(raw + 0x3c, resources->buffer_stats_dva);
+    /* Zero-init the per-scene TVB tilemap + heapmeta/layermeta before the
+     * vertex (TA) phase writes them. Asahi allocates these per scene via
+     * array_empty_tagged (zero-initialized GPU memory). The TA firmware writes
+     * a tilemap entry only for tiles that contain geometry; empty tiles must
+     * read as zero (the empty-tile sentinel) or the fragment (3D) phase follows
+     * stale/garbage tilemap pointers into invalid TVB-heap addresses and hangs
+     * forever in WaitForIdle2 -- exactly the observed "vertex fires one stamp,
+     * fragment never fires" TIMEOUT. The KMD's TVB pool is provisioned via
+     * MmAllocatePagesForMdlEx (MmNonCached), which does NOT zero the pages, and
+     * the pool is recycled across submissions, so without this zeroing every
+     * render -- including the first -- inherits garbage/stale tile entries.
+     * heapmeta covers layermeta too (layermeta_dva = heapmeta_dva + 0x200,
+     * heapmeta_size = 0x200 + layermeta_size). The TPC buffer is NOT zeroed:
+     * it is queue-retained (agx_queue_tpc.h -- Asahi retains the current TPC
+     * allocation in BufferInner, replacing it only when a larger scene needs
+     * it), so zeroing it would destroy the retained TPC generation. preempt and
+     * cluster buffers are left to their existing provisioning for now. */
+    if (tilemap.cpu_address != 0)
+        memset((void *)tilemap.cpu_address, 0, (size_t)tilemap.size);
+    if (heapmeta.cpu_address != 0)
+        memset((void *)heapmeta.cpu_address, 0, (size_t)heapmeta.size);
+    /* Asahi zero-initializes EVERY scene allocation, not just the tilemap and
+     * heapmeta: control_word, user_buffer, preempt_buf and the cluster arrays
+     * are all array_empty_tagged (buffer.rs:562,581,655), and the TPC is
+     * array_empty_tagged at first allocation (buffer.rs:593). The KMD's VM
+     * heap recycles blocks within a boot, so any of these can carry garbage
+     * from an earlier submission. A garbage preempt buffer is read by the TA
+     * as saved preemption state to restore -- a silent, faultless wedge. The
+     * The TPC is NOT zeroed here: emit_init_buffer also fires on a slot
+     * rebind whose TPC generation is retained, and the retained contents must
+     * survive (pinned by test). The driver zeroes a TPC once, at the moment
+     * it creates a fresh generation, where "fresh" is actually knowable. */
+    if (control.cpu_address != 0)
+        memset((void *)control.cpu_address, 0, (size_t)control.size);
+    if (user.cpu_address != 0)
+        memset((void *)user.cpu_address, 0, (size_t)user.size);
+    if (preempt.cpu_address != 0)
+        memset((void *)preempt.cpu_address, 0, (size_t)preempt.size);
+    if (memory->tile_info.measured_clusters > 1) {
+        if (cluster_tilemaps.cpu_address != 0)
+            memset((void *)cluster_tilemaps.cpu_address, 0,
+                   (size_t)cluster_tilemaps.size);
+        if (cluster_meta.cpu_address != 0)
+            memset((void *)cluster_meta.cpu_address, 0,
+                   (size_t)cluster_meta.size);
+    }
     return NTASI_AGX_SUBMISSION_MATERIALIZE_OK;
 }
 
@@ -422,9 +505,13 @@ static int process_render(
         return rc;
 
     barrier_bytes = write ? (uint8_t *)barrier.cpu_address : scratch;
+    /* The INTERNAL render barrier: queued on the fragment pipe so 3D waits for
+     * the vertex stamp. uuid = 0 (Asahi's uuid_3d) and internal_barrier_type =
+     * 0, both distinct from the explicit barrier above
+     * (Asahi queue/render.rs:358-368). */
     if (ntasi_agx_pack_barrier(
             &ntasi_agx_ver_g14x, vertex_event.firmware_stamp_dva,
-            vertex_stamp, reservation->event_slot[0], fragment_stamp, 0,
+            vertex_stamp, reservation->event_slot[0], fragment_stamp, 0, 0u,
             barrier_bytes, &barrier_length) != NTASI_AGX_OK ||
         barrier_length != NTASI_AGX_G14X_BARRIER_SIZE)
         return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_SERIALIZER;
@@ -551,6 +638,7 @@ static int process_render(
 }
 
 static int validate_topology(
+    struct ntasi_agx_submission_materialize_diag *diag,
     const struct ntasi_agx_submit_plan *submit,
     const struct ntasi_agx_submission_memory_plan *memory,
     const struct ntasi_agx_submission_binding_set *bindings,
@@ -617,15 +705,29 @@ static int validate_topology(
             return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_PLAN;
         }
     }
-    if (reservation->pipe_mask != pipe_mask)
+    if (reservation->pipe_mask != pipe_mask) {
+        diag_note(diag, NTASI_AGX_MATERIALIZE_SITE_PIPE_MASK, 0,
+                  reservation->pipe_mask, pipe_mask);
         return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESERVATION;
+    }
     for (uint32_t pipe = 0; pipe < 3; pipe++) {
-        if (reservation->command_count[pipe] != command_count[pipe] ||
-            reservation->event_count[pipe] != submit->event_count[pipe])
+        if (reservation->command_count[pipe] != command_count[pipe]) {
+            diag_note(diag, NTASI_AGX_MATERIALIZE_SITE_TOPO_COMMANDS, pipe,
+                      reservation->command_count[pipe], command_count[pipe]);
             return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESERVATION;
+        }
+        if (reservation->event_count[pipe] != submit->event_count[pipe]) {
+            diag_note(diag, NTASI_AGX_MATERIALIZE_SITE_TOPO_EVENTS, pipe,
+                      reservation->event_count[pipe], submit->event_count[pipe]);
+            return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESERVATION;
+        }
         if ((pipe_mask & (1u << pipe)) != 0 &&
-            reservation->event_slot[pipe] >= NTASI_AGX_EVENT_SLOT_COUNT)
+            reservation->event_slot[pipe] >= NTASI_AGX_EVENT_SLOT_COUNT) {
+            diag_note(diag, NTASI_AGX_MATERIALIZE_SITE_EVENT_SLOT, pipe,
+                      NTASI_AGX_EVENT_SLOT_COUNT,
+                      reservation->event_slot[pipe]);
             return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESERVATION;
+        }
     }
     return NTASI_AGX_SUBMISSION_MATERIALIZE_OK;
 }
@@ -638,7 +740,8 @@ static int run_pass(
     const struct ntasi_agx_submission_queue_resources *resources,
     const struct ntasi_agx_submission_user_timestamps *timestamps,
     const uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS], bool write,
-    struct ntasi_agx_submission_materialized *out)
+    struct ntasi_agx_submission_materialized *out,
+    struct ntasi_agx_submission_materialize_diag *diag)
 {
     struct pass_state state;
     int rc;
@@ -659,18 +762,31 @@ static int run_pass(
             return rc;
     }
     for (uint32_t pipe = 0; pipe < 3; pipe++) {
-        if (state.ring_count[pipe] != reservation->command_count[pipe] ||
-            state.ordinal[pipe] != reservation->event_count[pipe])
+        if (state.ring_count[pipe] != reservation->command_count[pipe]) {
+            diag_note(diag, NTASI_AGX_MATERIALIZE_SITE_RING_COUNT, pipe,
+                      reservation->command_count[pipe], state.ring_count[pipe]);
             return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESERVATION;
+        }
+        if (state.ordinal[pipe] != reservation->event_count[pipe]) {
+            diag_note(diag, NTASI_AGX_MATERIALIZE_SITE_ORDINAL, pipe,
+                      reservation->event_count[pipe], state.ordinal[pipe]);
+            return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESERVATION;
+        }
         if (write)
             out->ring_count[pipe] = state.ring_count[pipe];
     }
-    if (write)
+    if (write) {
         out->counter_end = state.counter;
+        /* Carried, not recomputed: submit->notification_count is the value
+         * the plan already derived per command kind (2 per render, 1 per
+         * compute), and deriving it a second time here would be a second
+         * chance to get it wrong. */
+        out->notification_count = submit->notification_count;
+    }
     return NTASI_AGX_SUBMISSION_MATERIALIZE_OK;
 }
 
-int ntasi_agx_submission_materialize(
+int ntasi_agx_submission_materialize_ex(
     const struct ntasi_agx_submit_plan *submit,
     const struct ntasi_agx_submission_memory_plan *memory,
     const struct ntasi_agx_submission_binding_set *bindings,
@@ -679,18 +795,19 @@ int ntasi_agx_submission_materialize(
     const struct ntasi_agx_submission_user_timestamps
         user_timestamps[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
     const uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
-    struct ntasi_agx_submission_materialized *out)
+    struct ntasi_agx_submission_materialized *out,
+    struct ntasi_agx_submission_materialize_diag *diag)
 {
     int rc;
 
     if (out == NULL)
         return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_ARGUMENT;
-    rc = validate_topology(submit, memory, bindings, reservation, resources,
+    rc = validate_topology(diag, submit, memory, bindings, reservation, resources,
                            user_timestamps, scene_slot);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
     rc = run_pass(submit, memory, bindings, reservation, resources,
-                  user_timestamps, scene_slot, false, NULL);
+                  user_timestamps, scene_slot, false, NULL, diag);
     if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
         return rc;
 
@@ -706,5 +823,21 @@ int ntasi_agx_submission_materialize(
                (size_t)bindings->vm[i].binding.size);
     memset(out, 0, sizeof(*out));
     return run_pass(submit, memory, bindings, reservation, resources,
-                    user_timestamps, scene_slot, true, out);
+                    user_timestamps, scene_slot, true, out, diag);
+}
+
+/* Compatibility entry point: same behaviour, no failure-site reporting. */
+int ntasi_agx_submission_materialize(
+    const struct ntasi_agx_submit_plan *submit,
+    const struct ntasi_agx_submission_memory_plan *memory,
+    const struct ntasi_agx_submission_binding_set *bindings,
+    const struct ntasi_agx_queue_reservation *reservation,
+    const struct ntasi_agx_submission_queue_resources *resources,
+    const struct ntasi_agx_submission_user_timestamps *timestamps,
+    const uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
+    struct ntasi_agx_submission_materialized *out)
+{
+    return ntasi_agx_submission_materialize_ex(
+        submit, memory, bindings, reservation, resources, timestamps,
+        scene_slot, out, NULL);
 }

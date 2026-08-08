@@ -62,6 +62,20 @@ struct ntasi_agx_submission_materialized {
     uint64_t ring_dva[NTASI_AGX_QUEUE_PIPE_COUNT]
                      [NTASI_AGX_SUBMISSION_MAX_RING_ENTRIES];
     uint64_t counter_end;
+    /*
+     * The notifier-threshold increment this submission owes.
+     *
+     * Asahi raises the notifier threshold by exactly this per job, and
+     * firmware withholds the completion event until its processed count
+     * reaches it (queue/mod.rs:284-330). It is carried out here because the
+     * plan that computes it dies at materialize, and the publication stage --
+     * which is the only place that runs exactly once, before any doorbell --
+     * already receives this struct. Consumed by
+     * ntasi_agx_notifier_threshold_raise(); see agx_notifier_threshold.h for
+     * why the arithmetic is not done inline.
+     */
+    uint32_t notification_count;
+    uint32_t reserved_notification;
     struct ntasi_agx_submission_command_result
         commands[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS];
 };
@@ -70,6 +84,42 @@ struct ntasi_agx_submission_materialized {
  * entries in scene_slot must be UINT32_MAX. User timestamp DVAs are resolved
  * by the platform object manager before this call. Failure before the write
  * pass leaves every bound allocation and out unchanged. */
+/*
+ * Which reconciliation refused, and with what numbers. ERR_RESERVATION is
+ * returned from four different comparisons and every one of them collapses to
+ * the same code, so the code alone cannot name the defect. `site` names the
+ * comparison; `pipe`, `expected` (what the reservation promised) and `actual`
+ * (what this pass produced) are the two operands that disagreed.
+ *
+ * Zero-initialize and pass NULL if not wanted.
+ */
+#define NTASI_AGX_MATERIALIZE_SITE_NONE            0u
+#define NTASI_AGX_MATERIALIZE_SITE_PIPE_MASK       1u
+#define NTASI_AGX_MATERIALIZE_SITE_TOPO_COMMANDS   2u
+#define NTASI_AGX_MATERIALIZE_SITE_TOPO_EVENTS     3u
+#define NTASI_AGX_MATERIALIZE_SITE_EVENT_SLOT      4u
+#define NTASI_AGX_MATERIALIZE_SITE_RING_COUNT      5u
+#define NTASI_AGX_MATERIALIZE_SITE_ORDINAL         6u
+#define NTASI_AGX_MATERIALIZE_SITE_PRIOR_EVENT     7u
+
+struct ntasi_agx_submission_materialize_diag {
+    uint32_t site;
+    uint32_t pipe;
+    uint32_t expected;
+    uint32_t actual;
+};
+
+int ntasi_agx_submission_materialize_ex(
+    const struct ntasi_agx_submit_plan *submit,
+    const struct ntasi_agx_submission_memory_plan *memory,
+    const struct ntasi_agx_submission_binding_set *bindings,
+    const struct ntasi_agx_queue_reservation *reservation,
+    const struct ntasi_agx_submission_queue_resources *resources,
+    const struct ntasi_agx_submission_user_timestamps *timestamps,
+    const uint32_t scene_slot[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS],
+    struct ntasi_agx_submission_materialized *out,
+    struct ntasi_agx_submission_materialize_diag *diag);
+
 int ntasi_agx_submission_materialize(
     const struct ntasi_agx_submit_plan *submit,
     const struct ntasi_agx_submission_memory_plan *memory,
