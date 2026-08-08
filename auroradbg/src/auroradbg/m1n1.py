@@ -14,6 +14,7 @@ from .config import Config
 from .errors import BusyError, NotConnectedError
 from .introspection import invoke, method_catalog
 from .processes import external_proxy_owners
+from .target import TargetSpec
 from .values import jsonable
 
 
@@ -22,6 +23,7 @@ class M1N1Manager:
 
     def __init__(self, config: Config, *, events=None):
         self.config = config
+        self.target = TargetSpec.load(config)
         self.events = events
         self.iface = None
         self.proxy = None
@@ -70,7 +72,7 @@ class M1N1Manager:
         self._suspended.clear()
 
     def _load_api(self):
-        proxyclient = self.config.m1n1 / "proxyclient"
+        proxyclient = self.target.m1n1_source / "proxyclient"
         if not proxyclient.exists():
             raise FileNotFoundError(f"m1n1 proxyclient not found: {proxyclient}")
         if str(proxyclient) not in sys.path:

@@ -57,6 +57,11 @@ Development has covered multiple hardware targets, including M1 Pro and M2 Pro
 systems, with preliminary testing also performed on M5 Pro hardware. M5 Pro is
 currently unsupported because of an unresolved iBoot issue.
 
+The repository also carries an experimental MacBook Air M5 target for
+`Mac17,3` / `J813`. Its merged T8142 m1n1 and Mu sources build as a sealed UEFI
+shell pair; that is a bring-up milestone, not a claim that Windows boots or that
+the platform is generally supported.
+
 The drivers are developed and tested against specific hardware configurations.
 We therefore cannot guarantee what will or will not work on other Apple Silicon
 systems. Users should be prepared to understand and adapt the codebase for their

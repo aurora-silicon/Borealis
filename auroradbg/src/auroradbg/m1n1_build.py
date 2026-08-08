@@ -32,7 +32,7 @@ class M1N1Builder:
 
     def _git(self, *args: str) -> str:
         return subprocess.check_output(
-            ["git", "-C", str(self.config.m1n1), *args], text=True
+            ["git", "-C", str(self.target.m1n1_source), *args], text=True
         ).strip()
 
     def doctor(self) -> dict:
@@ -40,7 +40,7 @@ class M1N1Builder:
         commit = self._git("rev-parse", "HEAD")
         dirty = bool(self._git("status", "--porcelain", "--untracked-files=no"))
         completed = subprocess.run(
-            ["git", "-C", str(self.config.m1n1), "submodule", "status", "--recursive"],
+            ["git", "-C", str(self.target.m1n1_source), "submodule", "status", "--recursive"],
             check=False,
             capture_output=True,
             text=True,
@@ -49,7 +49,7 @@ class M1N1Builder:
             {"line": line, "initialized": not line.startswith("-")}
             for line in completed.stdout.splitlines()
         ]
-        builder = self.config.m1n1 / "tools" / "build-j414s-windows-unified.py"
+        builder = self.target.m1n1_builder
         return {
             "branch": branch,
             "commit": commit,
@@ -67,13 +67,13 @@ class M1N1Builder:
 
     def artifact(self, source=None) -> dict:
         commit = self._git("rev-parse", "HEAD")
-        source = source or git_source_state(self.config.m1n1)
+        source = source or git_source_state(self.target.m1n1_source)
         artifacts = self.output_root / commit / source.fingerprint / "artifacts"
         manifest_path = artifacts / "manifest.json"
         if not manifest_path.is_file():
             return {"ready": False, "commit": commit, "path": str(artifacts)}
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("schema") != "ntasi.j414s.m1n1-unified.v1":
+        if manifest.get("schema") != self.target.m1n1_manifest_schema:
             raise RuntimeError(f"unexpected m1n1 manifest schema: {manifest_path}")
         if manifest.get("source", {}).get("commit") != commit:
             raise RuntimeError(f"m1n1 manifest does not describe current HEAD: {manifest_path}")
@@ -103,12 +103,12 @@ class M1N1Builder:
         }
 
     def build(self, *, jobs: int | None = None, initialize=True, validate_only=False) -> dict:
-        builder = self.config.m1n1 / "tools" / "build-j414s-windows-unified.py"
+        builder = self.target.m1n1_builder
         if not builder.is_file():
             raise FileNotFoundError(f"unified m1n1 builder not found: {builder}")
         if initialize and not validate_only:
             initialized = subprocess.run(
-                ["git", "-C", str(self.config.m1n1), "submodule", "update", "--init", "--recursive"],
+                ["git", "-C", str(self.target.m1n1_source), "submodule", "update", "--init", "--recursive"],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -120,12 +120,12 @@ class M1N1Builder:
             command.extend(("--jobs", str(jobs)))
         if validate_only:
             command.append("--validate-only")
-        source = git_source_state(self.config.m1n1)
+        source = git_source_state(self.target.m1n1_source)
         env = os.environ.copy()
         env["AURORADBG_SOURCE_FINGERPRINT"] = source.fingerprint
         completed = subprocess.run(
             command,
-            cwd=self.config.m1n1,
+            cwd=self.target.m1n1_source,
             env=env,
             check=False,
             capture_output=True,
@@ -145,7 +145,7 @@ class M1N1Builder:
     def ensure(
         self, *, jobs: int | None = None, force=False, initialize=True,
     ) -> dict:
-        source = git_source_state(self.config.m1n1)
+        source = git_source_state(self.target.m1n1_source)
         existing = self.artifact(source)
         sealed = existing.get("source", {})
         source_matches = (

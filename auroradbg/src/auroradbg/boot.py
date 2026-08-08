@@ -343,7 +343,7 @@ class BootManager:
         env = os.environ.copy()
         source = Path(__file__).resolve().parents[1]
         env["PYTHONPATH"] = str(source) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        env["M1N1_DIR"] = str(self.config.m1n1)
+        env["M1N1_DIR"] = str(self.target.m1n1_source)
         env["MU_DIR"] = str(self.config.mu)
         env["M1N1_PYTHON"] = str(self.config.python)
         env["M1N1_DEVICE"] = self.config.proxy_device

@@ -39,6 +39,11 @@ proxy_device = "/dev/cu.usbmodem<target-interface-1>"
 vuart_device = "/dev/cu.usbmodem<target-interface-3>"
 ```
 
+The default target is `j414s`. For the experimental M5 MacBook Air path, set
+`target = "j813"` in the same table (or export `AURORADBG_TARGET=j813`). That
+target deliberately selects the sibling `m1n1-windows` checkout and the
+`uefi-shell-aic` Mu profile; it does not enable the WinPE/Windows lane yet.
+
 For login-start and crash restart, install the generated per-user LaunchAgent:
 
 ```sh
@@ -102,6 +107,11 @@ abg boot windows # prepare, launch, stream state, exit on Windows or a real faul
 abg boot windows --no-xhc2 --usb3-left # left USB3 boot; right controller hidden
 abg boot status
 abg boot tail
+
+# Experimental MacBook Air M5: build and validate the UEFI-shell pair only.
+AURORADBG_TARGET=j813 abg m1n1 build
+AURORADBG_TARGET=j813 abg mu build --profile uefi-shell-aic
+AURORADBG_TARGET=j813 abg boot validate --profile uefi-shell-aic
 
 # Recovery is explicit because it immediately resets the attached target.
 abg vdm probe

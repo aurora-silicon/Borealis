@@ -25,6 +25,11 @@ class TargetSpec:
     mu_build_script: Path
     mu_output: Path
     m1n1_output: Path
+    m1n1_source: Path
+    m1n1_builder: Path
+    m1n1_manifest_schema: str
+    mu_manifest_schema: str
+    mu_firmware_name: str
     default_profile: str
     required_features: frozenset[str]
     left_usb3_acceptance: AcceptanceCandidate | None
@@ -61,6 +66,19 @@ class TargetSpec:
                 firmware_sha256=digest,
             )
 
+        m1n1_repo = raw.get("m1n1_repo")
+        m1n1_source = (
+            config.m1n1
+            if m1n1_repo is None
+            else relative(config.workspace, "m1n1_repo")
+        )
+
+        builder_value = Path(
+            raw.get("m1n1_builder", "tools/build-j414s-windows-unified.py")
+        )
+        if builder_value.is_absolute() or ".." in builder_value.parts:
+            raise RuntimeError("target manifest m1n1_builder must be a safe relative path")
+
         return cls(
             name=raw["name"],
             description=raw["description"],
@@ -69,6 +87,17 @@ class TargetSpec:
             mu_build_script=relative(config.mu, "mu_build_script"),
             mu_output=relative(config.drivers, "mu_output"),
             m1n1_output=relative(config.drivers, "m1n1_output"),
+            m1n1_source=m1n1_source,
+            m1n1_builder=m1n1_source / builder_value,
+            m1n1_manifest_schema=raw.get(
+                "m1n1_manifest_schema", "ntasi.j414s.m1n1-unified.v1"
+            ),
+            mu_manifest_schema=raw.get(
+                "mu_manifest_schema", "ntasi.j414s.mu-profile.v2"
+            ),
+            mu_firmware_name=raw.get(
+                "mu_firmware_name", "MACBOOKPROEARLY2023_EFI.fd"
+            ),
             default_profile=raw["default_profile"],
             required_features=frozenset(raw.get("required_features", ())),
             left_usb3_acceptance=left_usb3_acceptance,

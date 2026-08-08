@@ -87,6 +87,18 @@ class MuBuilder:
 
     def profiles(self) -> list[str]:
         table = self._profile_table()
+        if self.target.name != "j414s":
+            profiles = sorted(
+                profile
+                for profile, policy in table.items()
+                if policy.get("bootable")
+                and all(policy.get(feature) for feature in self.target.required_features)
+            )
+            if not profiles:
+                raise RuntimeError(
+                    f"target {self.target.name!r} has no bootable Mu profiles"
+                )
+            return profiles
         profiles = sorted(
             set(SAFE_PROFILES.values())
             | set(SAFE_DUAL_USB3_PROFILES.values())
@@ -123,6 +135,8 @@ class MuBuilder:
                 "left port cannot be both direct USB3 and a USB4 tunnel: "
                 "they are different PIPE mux values on the same PHY"
             )
+        if self.target.name != "j414s":
+            return self.require_safe_profile(self.target.default_profile)
         if xhc2 and usb3_left:
             profile = SAFE_DUAL_USB3_PROFILES[(bool(ans), bool(wireless))]
         else:
@@ -134,6 +148,19 @@ class MuBuilder:
         table = self._profile_table()
         if profile not in table:
             raise ValueError(f"unknown Mu profile {profile!r}")
+        if self.target.name != "j414s":
+            policy = table[profile]
+            missing = sorted(
+                feature
+                for feature in self.target.required_features
+                if not policy.get(feature)
+            )
+            if not policy.get("bootable") or missing:
+                detail = f"; missing required features: {', '.join(missing)}" if missing else ""
+                raise ValueError(
+                    f"refusing unsafe Mu profile {profile!r} for {self.target.name}{detail}"
+                )
+            return profile
         safe = (
             set(SAFE_PROFILES.values())
             | set(SAFE_DUAL_USB3_PROFILES.values())
@@ -173,7 +200,7 @@ class MuBuilder:
             firmware = output / firmware_record["path"]
             digest = hashlib.sha256(firmware.read_bytes()).hexdigest()
             valid = (
-                manifest.get("schema") == "ntasi.j414s.mu-profile.v2"
+                manifest.get("schema") == self.target.mu_manifest_schema
                 and manifest.get("artifact_status") == "READY_FOR_SUPERVISED_HARDWARE_TEST"
                 and manifest.get("hardware_touched") is False
                 and manifest.get("profile", {}).get("name") == profile
@@ -185,7 +212,7 @@ class MuBuilder:
         except (KeyError, OSError, ValueError, json.JSONDecodeError):
             valid = False
             source = {}
-            firmware = output / "artifacts" / "MACBOOKPROEARLY2023_EFI.fd"
+            firmware = output / "artifacts" / self.target.mu_firmware_name
             digest = None
         return {
             "ready": valid,

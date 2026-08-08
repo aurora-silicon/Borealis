@@ -1150,6 +1150,15 @@ class AuroraService:
     def _chainload_latest(self, *, wait: bool) -> dict:
         artifact = self.m1n1_builder.ensure()["artifact"]
         image = Path(artifact["files"]["m1n1.macho"]["path"])
+        selected_source = getattr(
+            getattr(self.m1n1_builder, "target", None), "m1n1_source", None
+        )
+        # Tests and third-party service embeddings may provide a lightweight
+        # builder double without a real TargetSpec. Preserve the legacy source
+        # in that case while real builders use their target-selected checkout.
+        m1n1_source = (
+            selected_source if isinstance(selected_source, Path) else self.config.m1n1
+        )
         if wait:
             self.m1n1.wait_connected(60)
         self.events.publish("target.chainload.started", {
@@ -1163,10 +1172,10 @@ class AuroraService:
             completed = subprocess.run(
                 [
                     str(self.config.python),
-                    str(self.config.m1n1 / "proxyclient" / "tools" / "chainload.py"),
+                    str(m1n1_source / "proxyclient" / "tools" / "chainload.py"),
                     str(image),
                 ],
-                cwd=self.config.m1n1,
+                cwd=m1n1_source,
                 env=env,
                 check=False,
                 capture_output=True,
