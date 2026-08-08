@@ -100,17 +100,60 @@ class BootRun:
     returncode: int | None = None
     detail: dict | None = None
     milestones: set[str] = field(default_factory=set)
+    root_pid: int | None = None
+    attempt: int = 1
+
+    def __post_init__(self) -> None:
+        if self.root_pid is None:
+            self.root_pid = self.pid
+
+
+@dataclass(frozen=True, slots=True)
+class BootStartSpec:
+    """The fully resolved inputs reused by a managed launcher retry."""
+
+    profile: str
+    usb3_right: bool | None
+    usb3_left: bool
+    usb4_left: bool
+    gpu_initdata: bool
+    m1n1_artifacts: Path
+    mu_artifacts: Path
+    winpe_image: Path | None
+    winpe_image_sha256: str | None
+    command: tuple[str, ...] = field(repr=False)
+    environment: tuple[tuple[str, str], ...] = field(repr=False)
+
+    def public(self) -> dict:
+        return {
+            "profile": self.profile,
+            "usb3_right": self.usb3_right,
+            "usb3_left": self.usb3_left,
+            "usb4_left": self.usb4_left,
+            "gpu_initdata": self.gpu_initdata,
+            "m1n1_artifacts": str(self.m1n1_artifacts),
+            "mu_artifacts": str(self.mu_artifacts),
+            "winpe_image": (
+                str(self.winpe_image) if self.winpe_image is not None else None
+            ),
+            "winpe_image_sha256": self.winpe_image_sha256,
+        }
 
 
 class BootManager:
     """Keep the launcher's PTY alive and classify every terminal boot outcome."""
-    def __init__(self, config: Config, m1n1: M1N1Manager, hv: HVClient, *, events=None, on_outcome=None):
+    def __init__(
+        self, config: Config, m1n1: M1N1Manager, hv: HVClient, *,
+        events=None, on_outcome=None, on_chainload_transport_failure=None,
+    ):
         self.config, self.m1n1, self.hv = config, m1n1, hv
         self.target = TargetSpec.load(config)
         self.events = events
         self.on_outcome = on_outcome
+        self.on_chainload_transport_failure = on_chainload_transport_failure
         self.run: BootRun | None = None
         self._process: subprocess.Popen | None = None
+        self._start_spec: BootStartSpec | None = None
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
 
@@ -718,6 +761,11 @@ class BootManager:
         with self._lock:
             if self._process and self._process.poll() is None:
                 raise BusyError(f"boot already active as pid {self._process.pid}")
+            if self.run is not None and self.run.state == "recovering":
+                raise BusyError(
+                    "boot chainload recovery is already in progress for "
+                    f"root pid {self.run.root_pid}"
+                )
             owners = external_proxy_owners()
             if owners:
                 # A managed paused guest can be shut down explicitly by the
@@ -746,55 +794,142 @@ class BootManager:
             )
             if not validation["valid"]:
                 raise RuntimeError(validation["output"])
-            # The boot script reboots the resident proxy and then opens the
-            # same endpoint to RAM-chainload m1n1. Merely disconnecting here
-            # races the manager's auto-connect loop, so hold ownership
-            # suspended for the entire launcher lifetime.
-            self.m1n1.suspend()
-            logs = self.config.state_dir / "logs"
-            logs.mkdir(parents=True, exist_ok=True)
-            log = logs / f"boot-{profile}-{time.strftime('%Y%m%d-%H%M%S')}.log"
-            master, slave = pty.openpty()
-            try:
-                process = subprocess.Popen(
-                    self._command(
-                        profile,
-                        m1n1_artifacts=m1n1_artifacts,
-                        mu_artifacts=mu_artifacts,
-                        winpe_image=winpe_image,
-                        winpe_image_sha256=winpe_image_sha256,
-                    ), cwd=self.config.drivers,
-                    env=self._environment(
-                        profile,
-                        usb3_right=usb3_right,
-                        usb3_left=usb3_left,
-                        usb4_left=usb4_left,
-                        gpu_initdata=gpu_initdata,
-                    ),
-                    stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True,
-                )
-            except Exception:
-                os.close(master)
-                os.close(slave)
-                self.m1n1.resume()
-                raise
-            os.close(slave)
-            self._process = process
-            # When a RAM disk is requested it is the ONLY intended boot target.
-            # Mu's BDS otherwise falls through to the internal ESP, which today
-            # boots a known-broken BCD: ~31 s recovery screen, guest
-            # self-SYSTEM_OFF, an HV that cannot pause, a VDM reboot and an
-            # orphaned launcher -- minutes of cost that also disguises a RAM
-            # disk defect as a BCD problem.
-            self._winpe_requested = winpe_image is not None
-            self._winpe_abort_sent = False
-            self.run = BootRun(profile, process.pid, time.time(), log)
-            if self.events:
-                self.events.publish("boot.started", self.status())
-            threading.Thread(target=self._drain, args=(master, process, log), daemon=True).start()
-            return self.status()
+            command = tuple(self._command(
+                profile,
+                m1n1_artifacts=m1n1_artifacts,
+                mu_artifacts=mu_artifacts,
+                winpe_image=winpe_image,
+                winpe_image_sha256=winpe_image_sha256,
+            ))
+            environment = tuple(sorted(self._environment(
+                profile,
+                usb3_right=usb3_right,
+                usb3_left=usb3_left,
+                usb4_left=usb4_left,
+                gpu_initdata=gpu_initdata,
+            ).items()))
+            spec = BootStartSpec(
+                profile=profile,
+                usb3_right=usb3_right,
+                usb3_left=usb3_left,
+                usb4_left=usb4_left,
+                gpu_initdata=gpu_initdata,
+                m1n1_artifacts=m1n1_artifacts,
+                mu_artifacts=mu_artifacts,
+                winpe_image=winpe_image,
+                winpe_image_sha256=winpe_image_sha256,
+                command=command,
+                environment=environment,
+            )
+            return self._spawn_locked(spec, attempt=1)
 
-    def _drain(self, master: int, process: subprocess.Popen, log: Path):
+    def _spawn_locked(self, spec: BootStartSpec, *, attempt: int) -> dict:
+        """Spawn one launcher attempt while ``self._lock`` is held."""
+        # The boot script reboots the resident proxy and then opens the same
+        # endpoint to RAM-chainload m1n1. Merely disconnecting here races the
+        # manager's auto-connect loop, so hold ownership suspended for the
+        # entire launcher lifetime.
+        self.m1n1.suspend()
+        logs = self.config.state_dir / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        suffix = "" if attempt == 1 else f"-retry{attempt - 1}"
+        log = logs / (
+            f"boot-{spec.profile}-{time.strftime('%Y%m%d-%H%M%S')}{suffix}.log"
+        )
+        master, slave = pty.openpty()
+        try:
+            process = subprocess.Popen(
+                list(spec.command), cwd=self.config.drivers,
+                env=dict(spec.environment),
+                stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+                start_new_session=True,
+            )
+        except Exception:
+            os.close(master)
+            os.close(slave)
+            self.m1n1.resume()
+            raise
+        os.close(slave)
+        self._process = process
+        self._start_spec = spec
+
+        # When a RAM disk is requested it is the ONLY intended boot target.
+        # Mu's BDS otherwise falls through to the internal ESP, which today
+        # boots a known-broken BCD: ~31 s recovery screen, guest
+        # self-SYSTEM_OFF, an HV that cannot pause, a VDM reboot and an
+        # orphaned launcher -- minutes of cost that also disguises a RAM disk
+        # defect as a BCD problem.
+        self._winpe_requested = spec.winpe_image is not None
+        self._winpe_abort_sent = False
+        if attempt == 1:
+            self.run = BootRun(spec.profile, process.pid, time.time(), log)
+            event = "boot.started"
+        else:
+            if self.run is None:
+                raise RuntimeError("cannot attach a retry to an absent boot run")
+            self.run.pid = process.pid
+            self.run.log = log
+            self.run.state = "launching"
+            self.run.outcome = None
+            self.run.returncode = None
+            self.run.detail = None
+            self.run.milestones.clear()
+            self.run.attempt = attempt
+            event = "boot.retry.launched"
+        if self.events:
+            self.events.publish(event, self.status())
+        threading.Thread(
+            target=self._drain, args=(master, process, log, spec), daemon=True,
+        ).start()
+        return self.status()
+
+    def retry_chainload_transport(
+        self, root_pid: int, spec: BootStartSpec,
+    ) -> dict:
+        """Relaunch the exact pinned request after managed proxy recovery."""
+        with self._lock:
+            if self.run is None or self.run.root_pid != root_pid:
+                raise RuntimeError("chainload retry no longer owns the active boot")
+            if self.run.state != "recovering" or self.run.attempt != 1:
+                raise RuntimeError(
+                    "chainload retry is not pending or was already consumed"
+                )
+            if self._start_spec != spec:
+                raise RuntimeError("chainload retry start spec changed")
+            if self._process is not None and self._process.poll() is None:
+                raise BusyError(
+                    f"boot launcher {self._process.pid} is still active"
+                )
+            owners = external_proxy_owners()
+            if owners:
+                raise BusyError(
+                    "proxy remained externally owned during chainload retry: "
+                    + ", ".join(str(owner.pid) for owner in owners)
+                )
+            return self._spawn_locked(spec, attempt=2)
+
+    def fail_chainload_transport_retry(self, root_pid: int, error: str) -> dict:
+        """Make a failed managed recovery terminal for the logical boot."""
+        with self._changed:
+            if self.run is None or self.run.root_pid != root_pid:
+                return self.status()
+            if self.run.state != "recovering":
+                return self.status()
+            detail = dict(self.run.detail or {})
+            detail["recovery_error"] = error
+            self.run.detail = detail
+            self.run.outcome = "launcher-exited"
+            self.run.state = "finished"
+            self._changed.notify_all()
+            status = self.status()
+        if self.events:
+            self.events.publish("boot.finished", status, level="error")
+        return status
+
+    def _drain(
+        self, master: int, process: subprocess.Popen, log: Path,
+        spec: BootStartSpec,
+    ):
         buffer = ""
         with log.open("ab", buffering=0) as output:
             try:
@@ -818,7 +953,13 @@ class BootManager:
                 os.close(master)
                 returncode = process.wait()
                 self.m1n1.resume()
-                if self.run and self.run.pid == process.pid:
+                retry_started = self._begin_chainload_transport_retry(
+                    process, returncode, buffer, spec,
+                )
+                if (
+                    not retry_started and self.run
+                    and self.run.pid == process.pid
+                ):
                     with self._changed:
                         self.run.returncode = returncode
                         if self.run.outcome is None:
@@ -827,6 +968,72 @@ class BootManager:
                         self._changed.notify_all()
                     if self.events:
                         self.events.publish("boot.finished", self.status(), level="error" if returncode else "info")
+
+    _CHAINLOAD_TRANSPORT_FAILURE_MARKERS = (
+        "Chainload failed after the confirmed USB cycle",
+        "Chainload failed twice after the confirmed USB cycle",
+    )
+
+    def _begin_chainload_transport_retry(
+        self, process: subprocess.Popen, returncode: int, output: str,
+        spec: BootStartSpec,
+    ) -> bool:
+        """Hold a pre-Mu transport exit open for one managed retry."""
+        if returncode == 0 or self.on_chainload_transport_failure is None:
+            return False
+        if not any(
+            marker in output
+            for marker in self._CHAINLOAD_TRANSPORT_FAILURE_MARKERS
+        ):
+            return False
+
+        with self._changed:
+            if self.run is None or self.run.pid != process.pid:
+                return False
+            if "mu" in self.run.milestones or self.run.attempt != 1:
+                return False
+            if self._start_spec != spec:
+                return False
+            root_pid = int(self.run.root_pid or self.run.pid)
+            detail = {
+                "classification": "chainload-transport-failed",
+                "failed_pid": process.pid,
+                "failed_returncode": returncode,
+                "attempt": self.run.attempt,
+                "retry_attempt": 2,
+                "start_spec": spec.public(),
+            }
+            self.run.returncode = returncode
+            self.run.detail = detail
+            self.run.state = "recovering"
+            # Deliberately leave outcome unset: boot.wait must span recovery
+            # and the replacement launcher rather than return this transient.
+            self._changed.notify_all()
+            status = self.status()
+
+        if self.events:
+            self.events.publish("boot.retry.started", status, level="warning")
+        threading.Thread(
+            target=self._invoke_chainload_transport_failure,
+            args=(root_pid, spec, status),
+            name="boot-chainload-recovery", daemon=True,
+        ).start()
+        return True
+
+    def _invoke_chainload_transport_failure(
+        self, root_pid: int, spec: BootStartSpec, status: dict,
+    ) -> None:
+        try:
+            self.on_chainload_transport_failure(root_pid, spec, status)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            failed = self.fail_chainload_transport_retry(root_pid, error)
+            if self.events:
+                self.events.publish(
+                    "boot.retry.failed",
+                    {"error": error, "boot": failed},
+                    level="error",
+                )
 
     # Mu emits these once BootRamdiskHelperDxe has given up on the appended
     # image; BDS then silently falls through to the internal ESP.
@@ -1048,6 +1255,21 @@ class BootManager:
             self.run.detail = {"banner": banner}
             self._changed.notify_all()
 
+    def mark_hv_bugcheck(self, detail: dict) -> bool:
+        """Record an HV-observed Windows halt without serial-agent evidence."""
+        with self._changed:
+            if not self.run or self.run.state == "finished":
+                return False
+            if self.run.outcome == "bugcheck" and self.run.detail == detail:
+                return False
+            self.run.outcome = "bugcheck"
+            self.run.state = "paused"
+            self.run.detail = dict(detail)
+            self._changed.notify_all()
+        if self.events:
+            self.events.publish("boot.outcome", self.status(), level="error")
+        return True
+
     def wait(self, timeout=600) -> dict:
         deadline = time.monotonic() + timeout
         with self._changed:
@@ -1137,6 +1359,7 @@ class BootManager:
             return {"state": "idle", "profiles": self.list_profiles()}
         return {
             "state": self.run.state, "profile": self.run.profile, "pid": self.run.pid,
+            "root_pid": self.run.root_pid, "attempt": self.run.attempt,
             "started_at": self.run.started_at, "log": str(self.run.log),
             "outcome": self.run.outcome, "returncode": self.run.returncode,
             "detail": self.run.detail,

@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-from .boot import BootManager
+from .boot import BootManager, BootStartSpec
 from .config import Config
 from .errors import BusyError, DaemonReloadRequired, ReloadRefused
 from .events import EventJournal
@@ -29,8 +30,81 @@ from .values import decode_typed
 _BUGCHECK_NAMES = {
     0x7B: "INACCESSIBLE_BOOT_DEVICE",
     0xED: "UNMOUNTABLE_BOOT_VOLUME",
+    0x101: "CLOCK_WATCHDOG_TIMEOUT",
     0x144: "BUGCODE_USB3_DRIVER",
 }
+
+
+def _classify_hv_bugcheck_sample(report: dict) -> dict | None:
+    """Recognize a Windows bugcheck halt from hypervisor CPU state alone.
+
+    Windows can remain executable from the hypervisor's point of view while
+    CPU 0 spins forever in xHalHaltSystem and the other CPUs are frozen in
+    KiCheckStall.  In that state the serial agent is stale rather than live, so
+    neither its connection bit nor a guest command is admissible evidence.
+
+    A non-zero x21 is required.  That keeps an ordinary xHalHaltSystem reached
+    during shutdown from being called a bugcheck.  The code is deliberately
+    labelled as halt-context evidence rather than KiBugCheckData.
+    """
+    if not isinstance(report, dict):
+        return None
+    cpus = report.get("cpus")
+    if not isinstance(cpus, list):
+        return None
+
+    halted = []
+    frozen = []
+    for cpu in cpus:
+        if not isinstance(cpu, dict):
+            continue
+        symbols = [str(cpu.get("pc_symbol") or "")]
+        symbols.extend(
+            str(frame.get("symbol") or "")
+            for frame in cpu.get("backtrace", [])
+            if isinstance(frame, dict)
+        )
+        lowered = " ".join(symbols).lower()
+        if "xhalhaltsystem" in lowered:
+            halted.append(cpu)
+        if "kicheckstall" in lowered:
+            frozen.append(int(cpu.get("cpu", -1)))
+
+    if not halted:
+        return None
+    primary = next((cpu for cpu in halted if cpu.get("cpu") == 0), halted[0])
+    registers = primary.get("registers") or {}
+    try:
+        code = int(registers.get("x21", 0))
+    except (TypeError, ValueError):
+        return None
+    if code == 0:
+        return None
+
+    stack = [str(primary.get("pc_symbol") or "")]
+    stack.extend(
+        str(frame.get("symbol") or "")
+        for frame in primary.get("backtrace", [])
+        if isinstance(frame, dict)
+    )
+    return {
+        "classification": "windows-bugcheck-halt",
+        "code": code,
+        "code_hex": f"0x{code:x}",
+        "name": _BUGCHECK_NAMES.get(code),
+        "primary_cpu": int(primary.get("cpu", -1)),
+        "primary_pc": int(primary.get("pc", 0)),
+        "primary_symbol": primary.get("pc_symbol"),
+        "frozen_cpus": frozen,
+        "active_cpu_count": len(cpus),
+        "stack": stack,
+        "register": "x21",
+        "confidence": "corroborated",
+        "provenance": (
+            "hypervisor CPU sample: non-zero x21 in xHalHaltSystem; "
+            "not a serial-agent result and not a KiBugCheckData read"
+        ),
+    }
 
 
 def _last_register_value(log_lines: list[str], register: int) -> int | None:
@@ -70,7 +144,11 @@ class AuroraService:
         self.m1n1_builder = M1N1Builder(config)
         self.hv = HVClient(config.control_socket)
         self.boot = BootManager(
-            config, self.m1n1, self.hv, events=self.events, on_outcome=self._boot_outcome
+            config, self.m1n1, self.hv, events=self.events,
+            on_outcome=self._boot_outcome,
+            on_chainload_transport_failure=(
+                self._recover_chainload_transport_failure
+            ),
         )
         self.serial = SerialAgentManager(
             config, events=self.events, on_ready=self._windows_ready
@@ -93,17 +171,40 @@ class AuroraService:
         self._shutdown_recovery_result: dict | None = None
         self._fault_lock = threading.Lock()
         self._fault_runs: set[int] = set()
+        self._hv_call_lock = threading.Lock()
+        self._hv_monitor_stop = threading.Event()
+        self._hv_monitor_thread: threading.Thread | None = None
+        self._hv_monitor_lock = threading.Lock()
+        self._hv_monitor_fingerprint: tuple | None = None
+        self._hv_monitor_liveness_failures = 0
+        self._hv_monitor_last_cpu_sample = 0.0
+        self._hv_monitor_endpoint = self._resolve_ssh_probe_endpoint()
+        self._hv_monitor_status = {
+            "state": "starting", "last_check": None, "last_error": None,
+            "last_detection": None, "passive_failures": 0,
+            "endpoint": self._hv_monitor_endpoint,
+        }
 
     def start(self):
         self.config.state_dir.mkdir(parents=True, exist_ok=True)
         self.events.publish("service.started", {"pid": os.getpid()})
         self.m1n1.start()
         self.serial.start()
+        self._hv_monitor_thread = threading.Thread(
+            target=self._monitor_hv_bugchecks,
+            name="auroradbg-hv-bugcheck-monitor",
+            daemon=True,
+        )
+        self._hv_monitor_thread.start()
 
     def stop(self):
         self.events.publish("service.stopping", {"pid": os.getpid()})
         if getattr(self, "windbg", None) is not None:
             self.windbg.stop()
+        self._hv_monitor_stop.set()
+        monitor = self._hv_monitor_thread
+        if monitor is not None and monitor is not threading.current_thread():
+            monitor.join(timeout=2)
         self.m1n1.stop()
         self.serial.stop()
 
@@ -132,6 +233,7 @@ class AuroraService:
         boot = self.boot.status()
         if (
             boot.get("state") != "finished"
+            and boot.get("outcome") in (None, "windows")
             and serial.get("agent_ready_at")
             and serial["agent_ready_at"] >= boot.get("started_at", float("inf"))
         ):
@@ -157,7 +259,9 @@ class AuroraService:
                 "reload_refused": self.reload_guard.refusal(current_revision),
             },
             "events": self.events.status(),
-            "m1n1": self.m1n1.status(), "hypervisor": hv, "windows_serial": serial,
+            "m1n1": self.m1n1.status(),
+            "hypervisor": dict(hv, bugcheck_monitor=self._hv_monitor_snapshot()),
+            "windows_serial": serial,
             "boot": boot, "windbg": windbg,
             "vdm": self.vdm.status(), "config": self.config.public(),
         }
@@ -478,20 +582,172 @@ class AuroraService:
 
     def _transient_hv_call(self, operation, *args, **kwargs):
         """Resume only when this operation paused a previously running guest."""
-        was_running = self.hv.status().get("state") == "running"
-        primary = None
+        lock = getattr(self, "_hv_call_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._hv_call_lock = lock
+        with lock:
+            was_running = self.hv.status().get("state") == "running"
+            primary = None
+            try:
+                return operation(*args, **kwargs)
+            except Exception as exc:
+                primary = exc
+                raise
+            finally:
+                if was_running:
+                    try:
+                        self.hv.continue_guest()
+                    except Exception:
+                        if primary is None:
+                            raise
+
+    def _hv_monitor_snapshot(self) -> dict:
+        lock = getattr(self, "_hv_monitor_lock", None)
+        status = getattr(self, "_hv_monitor_status", {"state": "unavailable"})
+        if lock is None:
+            return dict(status)
+        with lock:
+            return dict(status)
+
+    def _set_hv_monitor_status(self, **changes) -> None:
+        with self._hv_monitor_lock:
+            self._hv_monitor_status.update(changes)
+
+    def _resolve_ssh_probe_endpoint(self) -> dict:
+        """Resolve the configured SSH alias without contacting the guest."""
+        host = self.config.ssh_host
+        port = 22
         try:
-            return operation(*args, **kwargs)
-        except Exception as exc:
-            primary = exc
-            raise
-        finally:
-            if was_running:
-                try:
-                    self.hv.continue_guest()
-                except Exception:
-                    if primary is None:
-                        raise
+            result = subprocess.run(
+                ["ssh", "-G", host], capture_output=True, text=True,
+                timeout=2, check=True,
+            )
+            for line in result.stdout.splitlines():
+                key, _, value = line.partition(" ")
+                if key == "hostname" and value:
+                    host = value.strip()
+                elif key == "port" and value:
+                    port = int(value.strip())
+        except Exception:
+            pass
+        return {"host": host, "port": port}
+
+    def _guest_ssh_port_reachable(self) -> tuple[bool, str | None]:
+        """Probe TCP only; never run a guest command or consult serial state."""
+        endpoint = self._hv_monitor_endpoint
+        try:
+            with socket.create_connection(
+                (endpoint["host"], endpoint["port"]), timeout=2,
+            ):
+                return True, None
+        except OSError as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
+    def _check_hv_bugcheck_once(self) -> dict | None:
+        """Take one HV-only CPU sample and publish a deduplicated detection."""
+        hv_status = self.hv.status()
+        if hv_status.get("state") != "running":
+            self._set_hv_monitor_status(
+                state="idle", last_check=time.time(), last_error=None,
+            )
+            return None
+
+        response = self._transient_hv_call(
+            self.hv.call, "debug", "win_cpu_states", [True, 3], {}, timeout=20,
+        )
+        report = response.get("value") if isinstance(response, dict) else None
+        verdict = _classify_hv_bugcheck_sample(report)
+        now = time.time()
+        if verdict is None:
+            self._set_hv_monitor_status(
+                state="watching", last_check=now, last_error=None,
+            )
+            return None
+
+        boot = self.boot.status()
+        fingerprint = (
+            boot.get("pid"), verdict["code"], verdict["primary_pc"],
+        )
+        verdict = dict(verdict, boot_pid=boot.get("pid"), detected_at=now)
+        with self._hv_monitor_lock:
+            duplicate = fingerprint == self._hv_monitor_fingerprint
+            if not duplicate:
+                self._hv_monitor_fingerprint = fingerprint
+            self._hv_monitor_status.update({
+                "state": "detected", "last_check": now, "last_error": None,
+                "last_detection": verdict,
+            })
+        if duplicate:
+            return verdict
+
+        logs = self.config.state_dir / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        path = logs / f"fault-hv-bugcheck-{int(now)}.json"
+        path.write_text(
+            json.dumps({"verdict": verdict, "cpu_sample": report}, indent=2),
+            encoding="utf-8",
+        )
+        verdict["path"] = str(path)
+        self.events.publish("hv.bugcheck.detected", verdict, level="error")
+        self.boot.mark_hv_bugcheck(verdict)
+        return verdict
+
+    def _monitor_hv_bugchecks(self) -> None:
+        """Passively gate intrusive HV sampling; never consult serial state.
+
+        Capturing every CPU requires a short HV pause.  Doing that on a fixed
+        five-second cadence perturbs a healthy guest and can itself aggravate
+        watchdog timing.  A TCP connect to the configured SSH port is the
+        passive liveness signal only.  Three consecutive failures trigger one
+        corroborating HV CPU capture, rate-limited to once per 30 seconds.
+        SSH failure alone is never classified as a bugcheck.
+        """
+        while not self._hv_monitor_stop.is_set():
+            try:
+                hv_status = self.hv.status()
+                if hv_status.get("state") != "running":
+                    self._hv_monitor_liveness_failures = 0
+                    self._set_hv_monitor_status(
+                        state="idle", last_check=time.time(), last_error=None,
+                        passive_failures=0,
+                    )
+                    self._hv_monitor_stop.wait(5.0)
+                    continue
+
+                reachable, error = self._guest_ssh_port_reachable()
+                now = time.time()
+                if reachable:
+                    self._hv_monitor_liveness_failures = 0
+                    self._set_hv_monitor_status(
+                        state="watching", last_check=now, last_error=None,
+                        passive_failures=0, signal="ssh-tcp",
+                    )
+                    self._hv_monitor_stop.wait(5.0)
+                    continue
+
+                self._hv_monitor_liveness_failures += 1
+                failures = self._hv_monitor_liveness_failures
+                self._set_hv_monitor_status(
+                    state="suspected-unreachable", last_check=now,
+                    last_error=error, passive_failures=failures,
+                    signal="ssh-tcp",
+                )
+                if failures >= 3 and now - self._hv_monitor_last_cpu_sample >= 30:
+                    self._hv_monitor_last_cpu_sample = now
+                    verdict = self._check_hv_bugcheck_once()
+                    if verdict is None:
+                        self._set_hv_monitor_status(
+                            state="unreachable-not-bugcheck", last_check=time.time(),
+                            last_error=error, passive_failures=failures,
+                            last_cpu_sample=now,
+                        )
+            except Exception as exc:
+                self._set_hv_monitor_status(
+                    state="unavailable", last_check=time.time(),
+                    last_error=f"{type(exc).__name__}: {exc}",
+                )
+            self._hv_monitor_stop.wait(5.0)
 
     def _windows_ready(self, banner: str) -> None:
         self.boot.mark_windows(banner)
@@ -614,6 +870,39 @@ class AuroraService:
             "m1n1": connected,
             "vdm": recovery,
             "vdm_warning": helper_warning,
+        })
+
+    def _recover_chainload_transport_failure(
+        self, root_pid: int, spec: BootStartSpec, failed_status: dict,
+    ) -> None:
+        """Recover the resident proxy and retry one exact boot request.
+
+        This path intentionally uses only managed m1n1/VDM state.  A guest
+        serial banner can be stale after this failure and no Windows command
+        channel exists before Mu has launched.
+        """
+        try:
+            self._ensure_resident_proxy_for_boot()
+            retried = self.boot.retry_chainload_transport(root_pid, spec)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            terminal = self.boot.fail_chainload_transport_retry(root_pid, error)
+            self.events.publish(
+                "boot.retry.failed",
+                {
+                    "root_pid": root_pid,
+                    "error": error,
+                    "failed_boot": failed_status,
+                    "boot": terminal,
+                },
+                level="error",
+            )
+            return
+        self.events.publish("boot.retry.completed", {
+            "root_pid": root_pid,
+            "recovered_boot": failed_status,
+            "boot": retried,
+            "start_spec": spec.public(),
         })
 
     def _boot_outcome(self, outcome: str, status: dict) -> None:

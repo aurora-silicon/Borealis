@@ -840,11 +840,16 @@ else
 fi
 
 printf '[2/3] RAM-chainloading %s after confirmed USB re-enumeration...\n' "$M1N1_IMAGE"
-if ! "$PYTHON" "$M1N1_DIR/proxyclient/tools/chainload.py" "$M1N1_IMAGE" 2>&1 \
-        | tail -3; then
-    printf 'Chainload failed after the confirmed USB cycle; preserving the target for ABG recovery.\n' >&2
-    exit 1
-fi
+chainload_attempt=1
+while ! "$PYTHON" "$M1N1_DIR/proxyclient/tools/chainload.py" "$M1N1_IMAGE" 2>&1; do
+    if (( chainload_attempt >= 2 )); then
+        printf 'Chainload failed twice after the confirmed USB cycle; preserving the target for ABG recovery.\n' >&2
+        exit 1
+    fi
+    printf 'Chainload transport failed on attempt %d; retrying the exact pinned image once.\n' \
+        "$chainload_attempt" >&2
+    ((chainload_attempt += 1))
+done
 
 mkdir -p "$MU_LOG_DIR"
 MU_LOG="$MU_LOG_DIR/mu-$(date +%Y%m%d-%H%M%S).log"
