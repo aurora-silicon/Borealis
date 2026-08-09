@@ -984,13 +984,19 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
         /* D3D feature levels are strict supersets: an 11.0-capable device
          * must also report 10.1/10.0. Advertising 11.x alone is an invalid
          * mask and the runtime rejects the adapter (falling back to WARP).
-         * The host backend satisfies 10.x as a subset of its 11.x support,
-         * so report the contiguous range. */
+         *
+         * Do not advertise FL11_1 merely because this UMD serves the 11.1
+         * DDI table.  The interface version and pipeline feature level are
+         * independent contracts.  The current Honeykrisp/DXVK backend
+         * qualifies for FL11_0 (it lacks one of logicOp or vertex-pipeline
+         * stores/atomics); advertising 11_1 makes the runtime request 11_1
+         * even from an application whose only requested level is 11_0, and
+         * DXVK then rejects device creation before Triton can open a shared
+         * presentation resource. */
         pCaps->Caps =
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
         break;
     }
     default:
