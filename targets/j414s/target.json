@@ -1,14 +1,31 @@
 {
-  "schema": "aurora.target.v1",
+  "schema": "aurora.target.v2",
   "name": "j414s",
   "description": "MacBook Pro (14-inch/16-inch, 2023) M2 Pro target",
   "boot_runner": "targets/j414s/launch-windows.sh",
-  "mu_profile_manifest": "Tools/j414s_mu_profile_manifest.py",
-  "mu_build_script": "Tools/build-j414s-windows-native.sh",
+  "mu_profile_manifest": "Tools/mu_profile_manifest.py",
+  "mu_build_script": "Tools/build-windows-native.sh",
+  "m1n1_build_script": "tools/build-windows-unified.py",
   "mu_output": "build/m2-pro",
   "m1n1_output": "build/m1n1-unified",
-  "default_profile": "ans-gpu-wireless",
+  "default_profile": "internal-storage",
   "required_features": ["gpu"],
+  "hardware": {
+    "usb": {
+      "left_port": 1,
+      "right_port": 2,
+      "xhci_aliases": [
+        {"label": "left / boot", "guest": "0x60000000", "physical": "0xb02280000", "size": "0x10000"},
+        {"label": "right", "guest": "0x61000000", "physical": "0xf02280000", "size": "0x10000"}
+      ],
+      "mtp_staging_alias": {"guest": "0x1800000", "physical": "0x10020000000", "size": "0x100000"}
+    },
+    "usb4": {
+      "ports": [0, 1, 2],
+      "down_adapter": 4,
+      "lane_adapters": [1, 2]
+    }
+  },
   "acceptance_candidates": {
     "left_usb3_only": {
       "profile": "ans-gpu-wireless-no-xhc2",

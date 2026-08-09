@@ -1,7 +1,8 @@
 # Apple keyboard backlight (FPWM)
 
-Host-tested FPWM brightness core and an ARM64 KMDF driver for the J414s
-internal keyboard backlight.  The backlight is channel 0 of the SoC fixed
+Host-tested FPWM brightness core and an ARM64 KMDF driver for Apple Silicon
+internal keyboard backlights. Current target coverage is J414s. The backlight
+is channel 0 of the SoC fixed
 PWM block `fpwm0` — not an SMC key, not an MTP/DockChannel HID report — so
 this path is fully independent of the MTP input bring-up and needs no
 interrupt, DART, firmware, or coprocessor.

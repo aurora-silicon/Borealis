@@ -1,4 +1,4 @@
-"""Minimal J414s Windows MMIO aliases and deferred USB3 handoff."""
+"""Target-selected Windows MMIO aliases and deferred USB3 handoff."""
 from __future__ import annotations
 
 import os
@@ -36,19 +36,6 @@ DATA_DP = 1 << 8
 DATA_TBT = 1 << 16
 DATA_USB4 = 1 << 23
 
-XHCI_ALIASES = (
-    ("left / boot", 0x60000000, 0xB02280000, 0x10000),
-    ("right", 0x61000000, 0xF02280000, 0x10000),
-)
-
-# NTAS0050 publishes the MTP firmware staging DVA as a translated resource,
-# but Windows maps the raw resource base for this leaf device.  The MTP driver
-# then copies exactly 1 MiB through 0x1800000.  Map that CPU-visible alias onto
-# the physical staging window prepared by m1n1/DART.  Do not include the next
-# megabyte: it belongs to the live RTKit buffer pool.
-MTP_STAGING_ALIAS = (0x1800000, 0x10020000000, 0x100000)
-
-
 @dataclass(frozen=True, slots=True)
 class UsbHandoffState:
     enabled: bool
@@ -71,10 +58,24 @@ def _flag(environment, name: str, default: str = "0") -> bool:
 
 def _right_enabled(environment) -> bool:
     return _flag(
-        environment,
-        "AURORADBG_USB3_RIGHT",
+        environment, "AURORADBG_USB3_RIGHT",
         environment.get("NTASI_ATCPHY_ARM_GUEST_USB3", "0"),
     )
+
+
+def _target_port(value, name: str, expected: int) -> int:
+    """Validate the child environment against the selected target manifest."""
+    if value is None:
+        return expected
+    try:
+        port = int(value, 0)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError(f"{name} must be an integer") from error
+    if port != expected:
+        raise RuntimeError(
+            f"{name}={port} disagrees with selected target port {expected}"
+        )
+    return port
 
 
 def _require_link_state_selector(proxy) -> None:
@@ -308,7 +309,7 @@ class _LadderProxyShim:
         return {"skipped": "ACIO pre-power probe is not run in-boot"}
 
 
-def commit_usb4_tunnel(hv, port: int) -> dict:
+def commit_usb4_tunnel(hv, port: int, target) -> dict:
     """Bring the USB3 tunnel up in-boot and commit the routed PIPE mux.
 
     Reuses `Usb4Ladder.run(stop="tunnel")` verbatim -- firmware_start, router
@@ -335,7 +336,11 @@ def commit_usb4_tunnel(hv, port: int) -> dict:
         Usb4Ladder, PHASE_PIPE_COMMITTED, phase_name,
     )
 
-    ladder = Usb4Ladder(_LadderProxyShim(hv.p))
+    ladder = Usb4Ladder(
+        _LadderProxyShim(hv.p),
+        down_adapter=target.usb4_down_adapter,
+        lane_adapters=target.usb4_lane_adapters,
+    )
     bringup = ladder.run(port=port, stop="tunnel", flipped=None, thunderbolt=None)
     if not bringup.get("ok"):
         raise RuntimeError(
@@ -367,30 +372,43 @@ def commit_usb4_tunnel(hv, port: int) -> dict:
 
 
 def install(hv, *, environment=None) -> dict[int, UsbHandoffState]:
-    """Install fixed xHCI aliases and prepare a measured, deferred USB3 link.
+    """Install target xHCI aliases and prepare a measured, deferred USB3 link.
 
     This runs in run_guest's post-hv.init/pre-hv.start window. m1n1 powers and
     configures the PHY but leaves the PIPE mux on DUMMY; Mu switches it only
     after DWC3 core init. No sleeps, retries, or live-guest reconfiguration.
     """
     environment = os.environ if environment is None else environment
-    for label, guest, physical, size in XHCI_ALIASES:
+    from .config import Config
+    from .target import TargetSpec
+
+    target = TargetSpec.load(Config.defaults(target=environment.get("AURORADBG_TARGET")))
+    left_port = _target_port(
+        environment.get("AURORADBG_USB_LEFT_PORT"),
+        "AURORADBG_USB_LEFT_PORT",
+        target.usb_left_port,
+    )
+    right_port = _target_port(
+        environment.get("AURORADBG_USB_RIGHT_PORT"),
+        "AURORADBG_USB_RIGHT_PORT",
+        target.usb_right_port,
+    )
+    for label, guest, physical, size in target.usb_xhci_aliases:
         hv.map_hw(guest, physical, size)
         print(
             f"Windows xHCI MMIO alias ({label}): {guest:#x} -> "
             f"{physical:#x} ({size:#x} bytes)"
         )
-    guest, physical, size = MTP_STAGING_ALIAS
+    guest, physical, size = target.mtp_staging_alias
     hv.map_hw(guest, physical, size)
     print(
         f"Windows MTP firmware staging alias: {guest:#x} -> "
         f"{physical:#x} ({size:#x} bytes)"
     )
 
-    right_port = int(environment.get("AURORADBG_USB3_RIGHT_PORT", "2"), 0)
     enabled_ports = []
     if _flag(environment, "AURORADBG_USB3_LEFT"):
-        enabled_ports.append(1)
+        enabled_ports.append(left_port)
     if _right_enabled(environment) and right_port not in enabled_ports:
         enabled_ports.append(right_port)
 
@@ -398,7 +416,7 @@ def install(hv, *, environment=None) -> dict[int, UsbHandoffState]:
     # are different PIPE mux values on the same PHY, so the claim is checked
     # here -- at the code that actually touches the PHY -- and not only where
     # the environment is built.
-    usb4_ports = [1] if _flag(environment, "AURORADBG_USB4_LEFT") else []
+    usb4_ports = [left_port] if _flag(environment, "AURORADBG_USB4_LEFT") else []
     contested = sorted(set(usb4_ports) & set(enabled_ports))
     if contested:
         raise RuntimeError(
@@ -428,7 +446,7 @@ def install(hv, *, environment=None) -> dict[int, UsbHandoffState]:
                 "AURORADBG_USB4_LEFT_COMMIT=1 -> driving the full in-boot "
                 "sequence (fw_start -> router -> USB3 tunnel -> PIPE commit)"
             )
-            state["tunnel"] = commit_usb4_tunnel(hv, state["port"])
+            state["tunnel"] = commit_usb4_tunnel(hv, state["port"], target)
             state["armed"] = True
         else:
             print(

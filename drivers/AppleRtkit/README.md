@@ -3,11 +3,10 @@
 This directory is a **shared library, not a driver**: no `.inx`, no
 `.vcxproj`, no `Build-Arm64.ps1`, no ACPI enumeration ID, and no KMDF glue.
 It holds the two host-tested portable modules for the Apple coprocessor
-mailbox transport that every other coprocessor-backed driver in this tree
-builds on — starting with `AppleDcp` (the display coprocessor), which
-references these modules directly by relative path from its `.vcxproj`
-(e.g. `..\AppleRtkit\AppleRtkitCore.c`), exactly the way `AppleSpi3Diag`
-references `AppleSpiHid`'s shared modules.
+mailbox transport that every coprocessor-backed driver in this tree builds on
+— including `AppleDisplay`, which links the DCP portable runtimes from
+`drivers/AppleDcp` and the RTKit/AFK modules here directly into its project,
+exactly the way `AppleSpi3Diag` references `AppleSpiHid`'s shared modules.
 
 ## What's here
 
@@ -115,13 +114,13 @@ exercise, anything that requires live hardware or shared memory:
   for a given physical/virtual buffer is `AppleDart`'s job plus a live IOMMU,
   not this codec.
 - **Service discovery, std-service AP-calls, and the iboot/dptx/dcpep
-  layers** — those live in `AppleDcp`, which composes on top of this
-  library; they are out of scope here.
+  layers** — those live in the portable `drivers/AppleDcp` library and are
+  composed by `AppleDisplay`; they are out of scope here.
 
 Because this directory has no `.vcxproj`, **there is no KMDF build to verify
-or claim unverified** — it is a pure host-tested C library, consumed by
-`AppleDcp`'s KMDF build (which is itself unverified-on-host; see
-`../AppleDcp/README.md`).
+or claim unverified** — it is a pure host-tested C library. Its DCP-facing
+consumers are linked into the cross-built `AppleDisplay.sys`; see
+`../AppleDisplay/README.md` and `../AppleDcp/README.md`.
 
 ## Running the host tests
 

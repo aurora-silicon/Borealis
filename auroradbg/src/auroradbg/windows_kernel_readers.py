@@ -15,7 +15,7 @@ import zlib
 from pathlib import Path
 from m1n1.proxy import GUARD, ProxyCommandError
 from m1n1.sysreg import DBGBCR, DBGBCRn_EL1, DBGBVRn_EL1, TCR_EL12, TTBR0_EL12, TTBR1_EL12, VBAR_EL12
-_PDB_GLOB = 'build/m2-pro-readiness/symbols/**/ntkrnlmp.pdb'
+_PDB_GLOB = 'build/**/symbols/**/ntkrnlmp.pdb'
 _VECTORS_RVA = 6486016
 _KERNEL_WINDOW = 33554432
 _CANONICAL_MASK = 18446462598732840960
@@ -83,7 +83,7 @@ def _derive_wireless_reservation():
 
     m1n1 installs the handoff before Mu exists, so neither side can be told the
     address; both derive it from the same boot_args fields.  Mu's copy of the
-    formula is NtasiDeriveWirelessReservation() in mu-j414s-windows-unified,
+    formula is NtasiDeriveWirelessReservation() in the Mu target package,
     Silicon/Apple/T602XFamilyPkg/Library/MemoryInitPeiLib/MemoryInitPeiLib.c.
 
     The two structs involved are NOT the same struct, which is why this is

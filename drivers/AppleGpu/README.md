@@ -1,10 +1,12 @@
-# AppleGpu — J414s (T6020) AGX render-node driver, staged offline
+# AppleGpu — AGX render-node driver, staged offline
 
 Status: host-tested probe gate only. No `.sys`, no hardware contact, no
 firmware interaction. This directory is the in-repo home of the future
 non-WDDM AGX kernel-mode driver described by `drivers/AppleAgxGpu/README.md`
 (the architecture, the vkd3d-proton gap analysis, the firmware story, and
 the staged plan live there — read it first).
+
+Current target coverage: J414s (T6020/G14S).
 
 Current contents:
 

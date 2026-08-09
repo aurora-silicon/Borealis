@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any
 
 
+_LOCAL_ENV_KEYS = frozenset({"AURORADBG_TARGET", "AURORADBG_SSH_HOST"})
+
+
 def _workspace_from_source(source: Path | None = None) -> Path:
     """Find the checkout root across standalone and nested ABG layouts."""
     source = (source or Path(__file__)).resolve()
@@ -20,6 +23,49 @@ def _workspace_from_source(source: Path | None = None) -> Path:
     # Source distributions may be inspected before sibling repositories are
     # populated. Preserve the original standalone layout as a fallback.
     return source.parents[3]
+
+
+def _read_local_env(path: Path) -> dict[str, str]:
+    """Read the small, ignored set of ABG settings supported from ``.env``.
+
+    This is intentionally not a general dotenv loader: unrelated workspace
+    secrets never enter the process environment, and explicit process values
+    continue to take precedence.
+    """
+    if not path.is_file():
+        return {}
+
+    values: dict[str, str] = {}
+    for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key not in _LOCAL_ENV_KEYS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if not value:
+            raise ValueError(f"{path}:{line_number}: {key} must not be empty")
+        values[key] = value
+    return values
+
+
+def _available_targets(workspace: Path) -> tuple[str, ...]:
+    root = workspace / "AuroraSilicon" / "targets"
+    if not root.is_dir():
+        return ()
+    return tuple(sorted(
+        candidate.name
+        for candidate in root.iterdir()
+        if candidate.is_dir() and (candidate / "target.json").is_file()
+    ))
 
 
 def _discover_serial_pair() -> tuple[str, str]:
@@ -63,16 +109,16 @@ class Config:
     state_dir: Path
     vdm_socket: Path
     python: Path
+    target: str
     usb4_bootkc: Path | None = None
     auto_connect: bool = True
     proxy_poll_seconds: float = 1.0
     serial_poll_seconds: float = 1.0
-    target: str = "j414s"
     # SSH is preferred for windows run/ps/push/pull when the guest is up. It
     # is deliberately a separate setting from `target`: `target` names the
     # hardware profile, this names an ssh_config Host. Setting it empty, or
     # ssh_enabled = false, pins every operation back onto the serial agent.
-    ssh_host: str = "j414s"
+    ssh_host: str = ""
     ssh_enabled: bool = True
     ssh_connect_timeout: int = 5
 
@@ -95,8 +141,24 @@ class Config:
         return True
 
     @classmethod
-    def defaults(cls) -> "Config":
-        workspace = Path(os.environ.get("AURORADBG_WORKSPACE", _workspace_from_source()))
+    def defaults(
+        cls, *, target: str | None = None, workspace: Path | str | None = None
+    ) -> "Config":
+        workspace = Path(
+            workspace or os.environ.get("AURORADBG_WORKSPACE", _workspace_from_source())
+        ).expanduser()
+        local_env = _read_local_env(workspace / ".env")
+        target = target or os.environ.get("AURORADBG_TARGET") or local_env.get(
+            "AURORADBG_TARGET"
+        )
+        if not target:
+            available = _available_targets(workspace)
+            detail = f" Available targets: {', '.join(available)}." if available else ""
+            raise ValueError(
+                "Aurora target is not configured. Set AURORADBG_TARGET, add "
+                "AURORADBG_TARGET=<target> to the workspace .env, or set target "
+                f"in auroradbg config.toml.{detail}"
+            )
         uid = os.getuid()
         state_dir = Path.home() / "Library" / "Application Support" / "AuroraDbg"
         m1n1 = workspace / "m1n1"
@@ -134,23 +196,23 @@ class Config:
                 if os.environ.get("AURORADBG_USB4_BOOTKC")
                 else _discover_usb4_bootkc()
             ),
-            target=os.environ.get("AURORADBG_TARGET", "j414s"),
+            target=target,
             ssh_host=os.environ.get(
-                "AURORADBG_SSH_HOST", os.environ.get("AURORADBG_TARGET", "j414s")
+                "AURORADBG_SSH_HOST", local_env.get("AURORADBG_SSH_HOST", target)
             ),
             ssh_enabled=os.environ.get("AURORADBG_SSH", "1") not in ("0", "false", "no"),
         )
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
-        cfg = cls.defaults()
         path = path or Path(os.environ.get(
             "AURORADBG_CONFIG", Path.home() / ".config" / "auroradbg" / "config.toml"
         ))
-        if not path.exists():
-            return cfg
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
-        values: dict[str, Any] = dict(raw.get("auroradbg", raw))
+        values: dict[str, Any] = {}
+        if path.exists():
+            raw = tomllib.loads(path.read_text(encoding="utf-8"))
+            values = dict(raw.get("auroradbg", raw))
+        cfg = cls.defaults(target=values.get("target"), workspace=values.get("workspace"))
         path_names = {
             "workspace", "m1n1", "mu", "drivers", "socket", "control_socket",
             "state_dir", "vdm_socket", "python",

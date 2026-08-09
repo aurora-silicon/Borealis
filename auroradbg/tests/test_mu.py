@@ -135,7 +135,8 @@ class MuTests(unittest.TestCase):
             result = builder.build(progress=progress)
         self.assertEqual(result["profile"], "ans-gpu-wireless")
         self.assertNotIn("backend", result)
-        self.assertTrue(str(popen.call_args.args[0][0]).endswith("build-j414s-windows-native.sh"))
+        self.assertTrue(str(popen.call_args.args[0][0]).endswith("build-windows-native.sh"))
+        self.assertEqual(popen.call_args.args[0][1:3], ["j414s", "ans-gpu-wireless"])
         progress.assert_called_once_with("Building firmware")
 
 

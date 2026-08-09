@@ -219,12 +219,22 @@ class Usb4Ladder:
     service's single-owner discipline.
     """
 
-    def __init__(self, m1n1, down_adapter: int = 4, up_route: int = 0,
-                 up_adapter: int = 1, lane_adapters=(1, 2)):
+    def __init__(self, m1n1, down_adapter: int | None = None, up_route: int = 0,
+                 up_adapter: int = 1, lane_adapters=None):
         self.m1n1 = m1n1
-        # J414s host router: adapter 4 is USB3 Down, measured from the ADT
-        # portmap (0x00200101). The up side needs an attached device router,
-        # so these are overridable rather than baked in.
+        if down_adapter is None or lane_adapters is None:
+            from .config import Config
+            from .target import TargetSpec
+
+            target = TargetSpec.load(Config.defaults())
+            down_adapter = (
+                target.usb4_down_adapter if down_adapter is None else down_adapter
+            )
+            lane_adapters = (
+                target.usb4_lane_adapters if lane_adapters is None else lane_adapters
+            )
+        # The target profile owns router adapter topology. The up side needs
+        # an attached device router, so explicit overrides remain supported.
         self.down_adapter = down_adapter
         self.up_route = up_route
         self.up_adapter = up_adapter
@@ -657,8 +667,8 @@ class Usb4Ladder:
                 return self._failed(port, stop, steps, override=mismatch)
 
         if stop == "tunnel":
-            # Host router's USB3 Down adapter is 4 on J414s (measured from the
-            # ADT portmap). The far end is DISCOVERED, never assumed.
+            # The target profile supplies the host router's USB3 Down adapter.
+            # The far end is DISCOVERED, never assumed.
             #
             # This used to pass `up_route=0, up_adapter=1` -- both endpoints on
             # the host router, and adapter 1 is a LANE adapter, not a USB3-Up

@@ -141,7 +141,7 @@ unset AURORA_HARDWARE_LOCK_HELD
 PYTHON="${M1N1_PYTHON:-$M1N1_DIR/.venv/bin/python}"
 M1N1_IMAGE=""
 M1N1_PROXY_CLIENT="$M1N1_DIR/proxyclient/m1n1/proxy.py"
-MU_PROFILE_VERIFIER="$MU_DIR/Tools/verify-j414s-windows-profile.py"
+MU_PROFILE_VERIFIER="$MU_DIR/Tools/verify-windows-profile.py"
 
 [[ -n "$M1N1_ARTIFACT_DIR" ]] || {
     printf '%s\n' 'Missing required --m1n1-artifacts; mutable checkout builds are forbidden' >&2
@@ -228,7 +228,7 @@ fi
 }
 # The Mu verifier also correlates the sealed manifest against the LIVE Mu
 # checkout (branch/commit/tree/dirty/gitlink-lock -- verify_source() in
-# j414s_mu_profile_manifest.py). Per the same "always use latest builds"
+# mu_profile_manifest.py). Per the same "always use latest builds"
 # instruction that relaxed the m1n1 checks above, a checkout that has merely
 # moved on must not refuse the launch.
 #
@@ -284,7 +284,11 @@ actual_manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
 if actual_manifest_sha != sys.argv[2]:
     raise SystemExit("unified Mu manifest hash mismatch")
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-if manifest.get("schema") != "ntasi.j414s.mu-profile.v2":
+schema = manifest.get("schema")
+if not (
+    schema == "ntasi.j414s.mu-profile.v2"
+    or (schema == "ntasi.mu-profile.v3" and manifest.get("target") == "j414s")
+):
     raise SystemExit("unsupported unified Mu manifest schema")
 source = manifest.get("source", {})
 # The Mu branch was renamed feature/j414s-windows-unified -> main on
@@ -320,7 +324,7 @@ if profile not in (
     "ans-gpu-usb3-dual",
     "ans-gpu-wireless-usb3-dual",
     # 2026-08-01: the GPU-free counterpart of ans-gpu-wireless.  Turning only
-    # NTAS0023 publication off still built with NTASI_J414S_GPU_RESOURCE_PROFILE=1,
+    # NTAS0023 publication off still built with NTASI_GPU_RESOURCE_PROFILE=1,
     # which carves the GPU reservations out of the memory map with no device to
     # own them; this profile turns both off.
     "ans-wireless",

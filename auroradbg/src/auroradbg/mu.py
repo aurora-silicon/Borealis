@@ -172,8 +172,15 @@ class MuBuilder:
             firmware_record = manifest["firmware"]
             firmware = output / firmware_record["path"]
             digest = hashlib.sha256(firmware.read_bytes()).hexdigest()
+            schema = manifest.get("schema")
+            target_matches = (
+                schema == "ntasi.j414s.mu-profile.v2" and self.target.name == "j414s"
+            ) or (
+                schema == "ntasi.mu-profile.v3"
+                and manifest.get("target") == self.target.name
+            )
             valid = (
-                manifest.get("schema") == "ntasi.j414s.mu-profile.v2"
+                target_matches
                 and manifest.get("artifact_status") == "READY_FOR_SUPERVISED_HARDWARE_TEST"
                 and manifest.get("hardware_touched") is False
                 and manifest.get("profile", {}).get("name") == profile
@@ -322,8 +329,12 @@ class MuBuilder:
         script = self.target.mu_build_script
         env = os.environ.copy()
         env["AURORADBG_MU_OUTPUT_ROOT"] = str(self.output_root)
+        command = [str(script)]
+        if self.target.schema == "aurora.target.v2":
+            command.append(self.target.name)
+        command.append(profile)
         process = subprocess.Popen(
-            [str(script), profile], cwd=self.config.mu, env=env,
+            command, cwd=self.config.mu, env=env,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1,
         )
         output = []

@@ -49,7 +49,7 @@ class M1N1Builder:
             {"line": line, "initialized": not line.startswith("-")}
             for line in completed.stdout.splitlines()
         ]
-        builder = self.config.m1n1 / "tools" / "build-j414s-windows-unified.py"
+        builder = self.target.m1n1_build_script
         return {
             "branch": branch,
             "commit": commit,
@@ -73,7 +73,14 @@ class M1N1Builder:
         if not manifest_path.is_file():
             return {"ready": False, "commit": commit, "path": str(artifacts)}
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("schema") != "ntasi.j414s.m1n1-unified.v1":
+        schema = manifest.get("schema")
+        target_matches = (
+            schema == "ntasi.j414s.m1n1-unified.v1" and self.target.name == "j414s"
+        ) or (
+            schema == "ntasi.m1n1-unified.v2"
+            and manifest.get("target") == self.target.name
+        )
+        if not target_matches:
             raise RuntimeError(f"unexpected m1n1 manifest schema: {manifest_path}")
         if manifest.get("source", {}).get("commit") != commit:
             raise RuntimeError(f"m1n1 manifest does not describe current HEAD: {manifest_path}")
@@ -103,7 +110,7 @@ class M1N1Builder:
         }
 
     def build(self, *, jobs: int | None = None, initialize=True, validate_only=False) -> dict:
-        builder = self.config.m1n1 / "tools" / "build-j414s-windows-unified.py"
+        builder = self.target.m1n1_build_script
         if not builder.is_file():
             raise FileNotFoundError(f"unified m1n1 builder not found: {builder}")
         if initialize and not validate_only:
@@ -115,7 +122,11 @@ class M1N1Builder:
             )
             if initialized.returncode:
                 raise RuntimeError(initialized.stdout + initialized.stderr)
-        command = [str(self.config.python), str(builder), "--output", str(self.output_root)]
+        command = [
+            str(self.config.python), str(builder),
+            "--target", self.target.name,
+            "--output", str(self.output_root),
+        ]
         if jobs is not None:
             command.extend(("--jobs", str(jobs)))
         if validate_only:

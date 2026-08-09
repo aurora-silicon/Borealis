@@ -1112,10 +1112,15 @@ class AuroraService:
         """
         from .usb4_ladder import Usb4Ladder, STOP_NAMES
 
-        ladder = Usb4Ladder(self.m1n1)
-        port = int(params.get("port", 1))
-        if port not in (0, 1, 2):
-            raise ValueError("USB4 port must be 0, 1 or 2")
+        ladder = Usb4Ladder(
+            self.m1n1,
+            down_adapter=self.boot.target.usb4_down_adapter,
+            lane_adapters=self.boot.target.usb4_lane_adapters,
+        )
+        port = int(params.get("port", self.boot.target.usb_left_port))
+        if port not in self.boot.target.usb4_ports:
+            allowed = ", ".join(str(value) for value in self.boot.target.usb4_ports)
+            raise ValueError(f"USB4 port must be one of: {allowed}")
         if method == "usb4.preflight":
             return ladder.preflight()
         if method == "usb4.status":

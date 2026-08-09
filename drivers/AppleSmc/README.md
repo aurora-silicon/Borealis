@@ -10,7 +10,8 @@ two consumers:
   exercised (`drivers/AppleSmcGpio/README.md`, Stage 1).
 - **`../AppleSmcGpio`** (`ACPI\NTAS0052`): the GpioClx miniport serving
   the J414s MTP reset lines builds the same transport modules by relative
-  path, the way `AppleDcp` consumes `../AppleRtkit`.
+  path, the way `AppleDisplay` links DCP runtimes from `../AppleDcp` together
+  with the shared modules in `../AppleRtkit`.
 
 The two ACPI devices describe the same mailbox hardware and are **mutually
 exclusive**: exactly one may be published per firmware build. The current

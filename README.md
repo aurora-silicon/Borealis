@@ -1,87 +1,49 @@
 # Aurora Silicon
 
-Experimental Windows-on-Arm drivers and HAL extensions for Apple Silicon
-systems.
+Experimental Windows-on-Arm drivers, HAL extensions, and bring-up tooling for
+Apple Silicon.
 
 > [!WARNING]
-> This is research software. It is not production-ready, has not received a
-> complete security review, and may crash Windows, corrupt data, or leave test
-> hardware needing recovery. Use it only on systems and installations you can
-> afford to lose. Keep verified backups and a known-good recovery path.
+> This is research software. It can crash Windows, corrupt data, or leave a
+> test machine needing recovery. Use disposable installations, verified
+> backups, and a known-good recovery path.
 
-## Disclaimers
+## Scope and status
 
-The software is provided without warranty. The contributors accept no
-responsibility for damage, data loss, security issues, downtime, or other
-consequences arising from its use.
+Apple Silicon does not expose the standard PC interfaces Windows expects.
+Aurora provides portable hardware cores, Windows drivers, ACPI/firmware
+contracts, and diagnostics for closing that gap.
 
-Substantial parts of this repository were developed with assistance from large
-language models. Hardware traces, host tests, code review, and repeatable builds
-are used to validate that work, but they do not make it inherently safe or
-correct. Treat every implementation as untrusted until it has been independently
-reviewed and proven on the exact target configuration.
+Support is target-specific. Hardware facts belong in `targets/<target>`, Mu
+board packages, or explicit support tables; reusable code should select
+capabilities rather than branch on a board name. A successful build or boot is
+not proof that a driver is safe or complete.
 
-This is an independent experimental effort. It is not an official product of,
-or supported by, Asahi Linux or the upstream NT-for-ASi project. Do not report
-bugs produced by these experimental drivers to either project unless an
-upstream maintainer explicitly asks for that information. Report them through
-this repository or contact `djdev` or `rttdev` on Discord.
+The repository includes hardware-tested components, diagnostic-only drivers,
+and design/host-test scaffolding. Each component README states its own level.
+`drivers/README.md` defines the common status language.
 
-## About the project
+This repository is one part of the boot stack. Matching m1n1, Project Mu,
+ACPI, Windows image, signing, and boot configuration may also be required.
 
-Apple Silicon machines do not expose the standard PC hardware interfaces that
-Windows normally expects. This repository explores the Windows drivers,
-portable hardware-support code, and early-boot HAL extensions needed to bridge
-that gap.
-
-Implementations use clean, attributable sources wherever possible:
-
-- Asahi Linux and upstream Linux for public hardware descriptions and behavior;
-- upstream `m1n1` and the NT-for-ASi `m1n1_windows` work for firmware and
-  hypervisor integration;
-- public Arm, ACPI, UEFI, Microsoft Learn, WDK, and Windows Driver Samples
-  documentation;
-- Microsoft public symbols where exact Windows behavior must be understood; and
-- traces captured from hardware owned by the project.
-
-Leaked source, private Apple documentation, and material of uncertain
-provenance are not acceptable inputs.
-
-These drivers are only one layer of the complete boot stack. Depending on the
-experiment, matching m1n1, Project Mu/UEFI, ACPI, Windows image, signing, and
-boot-configuration changes may also be required.
-
-## Current status
-
-Development has covered multiple hardware targets, including M1 Pro and M2 Pro
-systems, with preliminary testing also performed on M5 Pro hardware. M5 Pro is
-currently unsupported because of an unresolved iBoot issue.
-
-The drivers are developed and tested against specific hardware configurations.
-We therefore cannot guarantee what will or will not work on other Apple Silicon
-systems. Users should be prepared to understand and adapt the codebase for their
-particular hardware, whether working independently or with assistance from an LLM.
-Any LLM-assisted changes must still be reviewed, tested, and validated on the target device.
-
-## Repository layout
-
-> [!WARNING]
-> Subject to change or refactoring at any time. Please refer to this guide for a general idea
-> of the project structure, not as a bible. Each component's individual README is more authoritative
-> and lists its build requirements and limitations.
+## Layout
 
 | Path | Purpose |
 | --- | --- |
-| [`drivers/AicHal/`](drivers/AicHal/) | Windows ARM64 HAL-extension adapter for the native Apple interrupt controller. |
-| [`drivers/`](drivers/) | Experimental Apple platform-driver cores and WDK projects. |
-| [`tools/driver`](tools/driver) | Single driver build, package, verification, and host-test command. |
-| [`tests/`](tests/) | Repository-level host-test entry points. |
+| `drivers/` | Windows drivers and portable hardware cores |
+| `drivers/AicHal/` | Native Apple interrupt-controller HAL extension |
+| `umd/` | D3D11 user-mode display driver work |
+| `gpu/` | AGX/Honeykrisp/DXVK integration |
+| `auroradbg/` | `abg` build, boot, recovery, and guest-control service |
+| `targets/` | Selected-machine manifests and launch contracts |
+| `tools/driver` | Driver build/package/test entry point |
+| `tests/` | Repository-level host contracts |
 
-## Building and testing
+## Build and test
 
-Use the single driver entry point for supported host operations:
+Use the shared driver command where a native recipe exists:
 
-```console
+```sh
 tools/driver list
 tools/driver build usb-dwc3
 tools/driver test usb-dwc3
@@ -89,94 +51,53 @@ tools/driver package usb-bot
 tools/driver test all
 ```
 
-`tools/driver list` reports which operations exist for each component. Drivers
-without a native macOS recipe must be built from their Visual Studio project
-with the WDK.
+Drivers without a macOS recipe require Visual Studio 2022, the matching
+Windows SDK/WDK, ARM64 tools, and test signing. HAL-extension signing needs
+credentials and policy that are not distributed here.
 
-End-to-end build, boot, logging, recovery, and guest control are provided by
-the sibling `auroradbg` project through the `abg` CLI. Target-specific launch
-contracts live under [`targets/`](targets/); component documentation remains
-next to the corresponding driver.
+End-to-end firmware builds and supervised boots use `abg`. Select a target
+explicitly with `AURORADBG_TARGET` or the ignored workspace `.env`; see
+`targets/README.md` and `auroradbg/README.md`.
 
-Windows driver and HAL-extension builds generally require:
+## Evidence and bug reports
 
-- Visual Studio 2022 Build Tools or Visual Studio 2022;
-- the Windows 11 SDK and WDK matching the component documentation;
-- an ARM64 build environment; and
-- an appropriate test-signing setup.
+Useful reports include:
 
-HAL-extension signing also requires credentials and
-policy intended for HAL extensions; required certificates and Microsoft
-binaries are not distributed here.
-
-## Reporting problems
-
-When reporting a reproducible problem, include:
-
-- the exact Mac model and SoC;
+- exact Mac model, SoC, and selected target;
 - Windows build and image type;
-- driver, firmware, and m1n1 commit IDs;
+- driver, Mu, and m1n1 commit IDs;
 - package and payload hashes;
-- the complete serial, hypervisor, and debugger logs; and
+- complete serial/hypervisor/debugger logs; and
 - the last known-good configuration.
 
-Photos and symptoms are useful, but they do not replace logs. Avoid testing
-multiple unrelated changes in one hardware boot when isolating a failure.
+Test one meaningful variable per hardware boot when isolating a failure.
+Photos and symptoms help, but they do not replace logs.
 
-## Security
+## Provenance, licensing, and security
 
-Do not deploy these drivers on a system containing irreplaceable or sensitive
-data. Test signing, modified boot policy, private HAL interfaces, direct MMIO,
-and early-boot instrumentation materially change the system's security and
-failure model.
+Acceptable inputs include Asahi/Linux sources, upstream m1n1/Mu work, public
+Arm/ACPI/UEFI/WDK documentation, Microsoft public symbols, and traces captured
+from project-owned hardware. Leaked source, private Apple documentation, and
+material of uncertain provenance are not acceptable.
 
-Please disclose suspected vulnerabilities privately to the repository
-maintainers before publishing details. No response-time or remediation SLA is
-offered for this research project.
+File SPDX headers and the most specific accompanying license control. New
+original work is generally MIT; adapted GPL code remains under its applicable
+terms. Every import must retain source revision, license, attribution, and the
+copy/adaptation/reimplementation method. See `LICENSES.md`.
 
-## Licensing and provenance
+Test signing, modified boot policy, private HAL interfaces, and direct MMIO
+change the system's security model. Do not use this stack on a machine holding
+irreplaceable or sensitive data. Report suspected vulnerabilities privately
+to the maintainers before publishing details.
 
-The license of a particular file is defined by that file's SPDX identifier,
-copyright notice, or the most specific accompanying license information. Do
-not assume that every file has the same license.
+Substantial work was produced with LLM assistance. Host tests, traces, review,
+and reproducible builds reduce risk but do not make generated code trustworthy.
 
-New original work is generally MIT-licensed. Code copied or adapted from
-GPL-licensed Linux or Asahi Linux implementations remains subject to the
-applicable GPL terms. Hardware behavior and public register descriptions may
-also be used for a documented clean implementation where license boundaries
-require it.
+## Project relationship
 
-Every imported or adapted change must retain attribution and record its source,
-revision, original license, and whether it was copied, adapted, or independently
-reimplemented. See [`LICENSES.md`](LICENSES.md) for the repository's detailed
-licensing, provenance, and binary-distribution policy.
+Aurora is independent experimental work, not an official Asahi Linux or
+NT-for-ASi product. Report Aurora failures here rather than to those projects
+unless an upstream maintainer asks for them.
 
-Microsoft and Apple binaries, certificates, firmware, and installation media
-are not licensed for redistribution merely because this source repository can
-interoperate with them.
-
-## Contributing
-
-Contributions should:
-
-- use only clean and clearly attributable sources;
-- preserve file-level licensing and provenance;
-- identify the exact hardware and software version being targeted;
-- include host tests for portable logic where practical;
-- include reproducible hardware evidence for hardware claims; and
-- clearly distinguish implemented behavior from assumptions or future work.
-
-Until the project is ready for public upstream coordination, keep experimental
-issues and discussions within this repository and the project's own channels.
-
-## Credits and acknowledgements
-
-- [Asahi Linux](https://asahilinux.org/) for its extensive Apple Silicon
-  hardware enablement and public documentation.
-- [NT-for-ASi](https://github.com/NT-for-ASi) for the Windows-on-Apple-Silicon
-  firmware, hypervisor, and platform work that makes this research possible.
-- [m1n1](https://github.com/AsahiLinux/m1n1), Project Mu, TianoCore, the Arm
-  architecture documentation, and the public Microsoft Windows driver
-  documentation and samples.
-- Everyone contributing hardware time, traces, reviews, testing, and recovery
-  work to this project.
+Thanks to Asahi Linux, NT-for-ASi, m1n1, Project Mu, TianoCore, and everyone
+contributing hardware time, traces, recovery work, reviews, and tests.

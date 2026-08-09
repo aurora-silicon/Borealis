@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from auroradbg.config import Config, _workspace_from_source
+from auroradbg.config import Config, _read_local_env, _workspace_from_source
 
 
 class ConfigTests(unittest.TestCase):
@@ -40,6 +40,63 @@ class ConfigTests(unittest.TestCase):
         with patch("auroradbg.config._discover_serial_pair") as discover:
             self.assertFalse(config.refresh_unresolved_serial_pair())
         discover.assert_not_called()
+
+    def test_workspace_env_supplies_explicit_target(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            (workspace / ".env").write_text(
+                "UNRELATED_SECRET=ignored\nAURORADBG_TARGET=machine-a\n",
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {}, clear=True):
+                config = Config.defaults(workspace=workspace)
+        self.assertEqual(config.target, "machine-a")
+        self.assertEqual(config.ssh_host, "machine-a")
+
+    def test_process_environment_overrides_workspace_env(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            (workspace / ".env").write_text(
+                "AURORADBG_TARGET=local-target\n", encoding="utf-8"
+            )
+            with patch.dict(
+                "os.environ", {"AURORADBG_TARGET": "process-target"}, clear=True
+            ):
+                config = Config.defaults(workspace=workspace)
+        self.assertEqual(config.target, "process-target")
+
+    def test_config_file_target_works_without_environment_default(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            config_path = workspace / "config.toml"
+            config_path.write_text(
+                f'[auroradbg]\nworkspace = "{workspace}"\ntarget = "configured-target"\n',
+                encoding="utf-8",
+            )
+            with patch.dict("os.environ", {}, clear=True):
+                config = Config.load(config_path)
+        self.assertEqual(config.target, "configured-target")
+
+    def test_missing_target_is_rejected_with_available_targets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            target = workspace / "AuroraSilicon" / "targets" / "machine-a"
+            target.mkdir(parents=True)
+            (target / "target.json").write_text("{}", encoding="utf-8")
+            with patch.dict("os.environ", {}, clear=True):
+                with self.assertRaisesRegex(
+                    ValueError, "Aurora target is not configured.*machine-a"
+                ):
+                    Config.defaults(workspace=workspace)
+
+    def test_local_env_reader_ignores_unrelated_values(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / ".env"
+            path.write_text(
+                "SECRET=value\nexport AURORADBG_TARGET='machine-a'\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(_read_local_env(path), {"AURORADBG_TARGET": "machine-a"})
 
 
 if __name__ == "__main__":

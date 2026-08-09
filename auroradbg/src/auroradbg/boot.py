@@ -350,6 +350,9 @@ class BootManager:
         env["MU_UART_DEVICE"] = self.config.vuart_device
         env["AURORADBG_M1N1_CONTROL_SOCKET"] = str(self.config.control_socket)
         env["AURORADBG_DRIVERS"] = str(self.config.drivers)
+        env["AURORADBG_TARGET"] = self.target.name
+        env["AURORADBG_USB_LEFT_PORT"] = str(self.target.usb_left_port)
+        env["AURORADBG_USB_RIGHT_PORT"] = str(self.target.usb_right_port)
         if self.config.usb4_bootkc is not None:
             env["AURORADBG_USB4_BOOTKC"] = str(self.config.usb4_bootkc)
         env["WINDOWS_DEBUG_MODULE"] = str(Path(__file__).with_name("m1n1_plugin.py"))
@@ -536,9 +539,18 @@ class BootManager:
             ]
         return []
 
-    # Bit positions in Mu's PcdAppleUsb3PipeSwitchPortMask.
-    PORT_LEFT = 1
-    PORT_RIGHT = 2
+    @staticmethod
+    def _target_port(env: dict, name: str) -> int:
+        value = env.get(name)
+        if value is None:
+            raise ValueError(f"{name} is required by the selected target profile")
+        try:
+            port = int(value, 0)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{name} must be an integer") from error
+        if port < 0 or port >= 32:
+            raise ValueError(f"{name} must be in the range 0..31")
+        return port
 
     @staticmethod
     def deferred_usb3_port_mask(env: dict) -> int:
@@ -569,11 +581,13 @@ class BootManager:
                 "they are different PIPE mux values on the same PHY"
             )
 
+        left_port = BootManager._target_port(env, "AURORADBG_USB_LEFT_PORT")
+        right_port = BootManager._target_port(env, "AURORADBG_USB_RIGHT_PORT")
         mask = 0
         if left_usb3:
-            mask |= 1 << BootManager.PORT_LEFT
+            mask |= 1 << left_port
         if right_usb3:
-            mask |= 1 << BootManager.PORT_RIGHT
+            mask |= 1 << right_port
         return mask
 
     @staticmethod
@@ -597,7 +611,7 @@ class BootManager:
                 "refusing to commit a routed PIPE on a port whose USB4 contract "
                 "was never verified"
             )
-        return 1 << BootManager.PORT_LEFT
+        return 1 << BootManager._target_port(env, "AURORADBG_USB_LEFT_PORT")
 
     @staticmethod
     def _mu_usb4_contract_errors(mu_artifacts: Path, env: dict) -> list[str]:

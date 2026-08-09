@@ -203,6 +203,8 @@ class BootTests(unittest.TestCase):
             environment = {
                 "AURORADBG_USB3_LEFT": "1",
                 "AURORADBG_USB3_RIGHT": "0",
+                "AURORADBG_USB_LEFT_PORT": "1",
+                "AURORADBG_USB_RIGHT_PORT": "2",
             }
             self.assertEqual(
                 self.manager()._mu_usb3_contract_errors(artifacts, environment),
@@ -309,6 +311,8 @@ class BootTests(unittest.TestCase):
             errors = self.manager()._mu_usb3_contract_errors(artifacts, {
                 "AURORADBG_USB3_LEFT": "1",
                 "AURORADBG_USB3_RIGHT": "1",
+                "AURORADBG_USB_LEFT_PORT": "1",
+                "AURORADBG_USB_RIGHT_PORT": "2",
             })
             self.assertEqual(errors, [])
 
@@ -326,6 +330,8 @@ class BootTests(unittest.TestCase):
             errors = self.manager()._mu_usb3_contract_errors(artifacts, {
                 "AURORADBG_USB3_LEFT": "1",
                 "AURORADBG_USB3_RIGHT": "0",
+                "AURORADBG_USB_LEFT_PORT": "1",
+                "AURORADBG_USB_RIGHT_PORT": "2",
             })
             self.assertEqual(len(errors), 1)
             self.assertIn("usb_dwc3_reset_dart_handoff", errors[0])

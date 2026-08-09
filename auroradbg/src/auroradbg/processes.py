@@ -33,4 +33,4 @@ def external_proxy_owners() -> list[ProcessInfo]:
 
 
 def external_vuart_owners() -> list[ProcessInfo]:
-    return matching_processes(r"tools/serial/ntasid.py|m2-pro-mu-uart")
+    return matching_processes(r"tools/serial/ntasid.py|[A-Za-z0-9._-]*mu-uart")
