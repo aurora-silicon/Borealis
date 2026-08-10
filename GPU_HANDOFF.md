@@ -10,6 +10,22 @@ scanout path so Windows sees **one** adapter. The legacy `AppleAgxGpu`
 and diagnostic reference.
 **Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.163.0.**
 
+## Session-3 UPDATE-3: 0.1.168 regression CONFIRMED (clean-boot retry also FAILED_POST_START)
+
+Two independent clean VDM-reset boots both give AGX CM_PROB_FAILED_POST_START ->
+NOT the start guard, a real 0.1.168 regression. Failure is before the zero-copy leaf
+path (ZcLeaf counters never written, PagingFailureStatus=0x0). Leading hypothesis:
+the display/primary path at post-start (first CommitVidPn/present) -- 0.1.167's
+display read the BOUND shadow (goto Exit); with the leaf pointing at source the shadow
+is unbound so present takes the aperture fallback, which apparently fails at init.
+BISECT PLAN (next session): (1) re-add ONLY the AppleAgxWddmDisplay.c shadow-read
+(reverting that one hunk) on top of the zero-copy leaf+submit changes, rebuild, boot
+-> if AGX OK, the display aperture-fallback is the culprit (fix: make the primary's
+zero-copy present read source via the ledger correctly, or keep a display-only
+path). (2) If still failing, re-add the submit syncs. (3) The encode itself is
+exonerated (never ran). REVERTED HW to 0.1.167 (working GPU) at end of session 3 so
+the machine is usable; 0.1.168 code stays committed (4203c30) for the bisect.
+
 ## Session-3 UPDATE-2: 0.1.168 zero-copy FAILS post-start on HW — diagnose before shipping
 
 0.1.168 boots Windows but the AGX driver reports **CM_PROB_FAILED_POST_START**
