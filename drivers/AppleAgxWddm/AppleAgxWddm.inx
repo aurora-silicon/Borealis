@@ -624,7 +624,17 @@ Provider    = %ProviderString%
 ; its persistent base+8 rewind point (the never-realigning UpdateGpuVirtualAddress
 ; companion). Untracked unaligned ops stay byte-free -> immediate CPU completion
 ; restored. Keeps the VA-interlock fence advancing; un-regresses CreateSyncObject.
-DriverVer   = 08/10/2026,0.1.163.0
+; 0.1.164.0 fixes 0.1.163's over-correction: the companion is NEVER aligned (born
+; and re-presented at base+8 every bind), so the aligned-birth track was never
+; created for it and every bind went byte-free again (fence stranded at 1). Now a
+; PER-OP companion signature emits a token on any op whose cursor sits exactly one
+; token past a page boundary with the whole buffer behind it (low bits == token
+; size, cursor+DmaSize page-rounds, DmaSize >= PAGE_SIZE) -- works whether the
+; companion buffer is persistent or fresh-per-bind, and a system-queue mid-packet
+; op can never reach it untracked (its packet began aligned). The unaligned
+; INSUFFICIENT_DMA_BUFFER retry (the 0.1.162 CreateSynchronizationObject wedge) is
+; removed: only the aligned case returns INSUFFICIENT; unaligned degrades byte-free.
+DriverVer   = 08/10/2026,0.1.164.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
