@@ -634,7 +634,14 @@ Provider    = %ProviderString%
 ; op can never reach it untracked (its packet began aligned). The unaligned
 ; INSUFFICIENT_DMA_BUFFER retry (the 0.1.162 CreateSynchronizationObject wedge) is
 ; removed: only the aligned case returns INSUFFICIENT; unaligned degrades byte-free.
-DriverVer   = 08/10/2026,0.1.164.0
+; 0.1.165.0 fixes 0.1.164: the companion is NOT at a fixed base+token-size offset --
+; dxgmms2's reserved buffer header is version-dependent (measured base+16, DmaSize
+; 0x3FF0, not base+8), so the hard-coded low-bits==token-size test failed and the
+; companion went byte-free (fence stuck 1). The fresh-packet signature now keys only
+; on the whole page-rounded buffer being behind the cursor (DmaCapacity page-rounds,
+; >= PAGE_SIZE), matching any dxgmms2 header size; a tracked system-queue mid-packet
+; op can never reach it.
+DriverVer   = 08/10/2026,0.1.165.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

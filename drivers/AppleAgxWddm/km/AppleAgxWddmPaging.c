@@ -2626,12 +2626,18 @@ static BOOLEAN AgxwPagingPacketNeedsTokenLocked(
     track = AgxwPagingFindBufferTrackLocked(
         Adapter, DmaCursor + DmaCapacity);
     if (track == NULL) {
-        /* Fresh single-op packet signature: exactly one token consumed at a
-         * page-aligned base, whole (page-rounding, at least one page)
-         * capacity still behind the cursor. */
-        return (DmaCursor & (PAGE_SIZE - 1u)) ==
-                   (ULONG_PTR)AGXW_PAGING_DMA_TOKEN_SIZE &&
-               ((DmaCursor + DmaCapacity) & (PAGE_SIZE - 1u)) == 0u &&
+        /* Fresh single-op packet signature (the UpdateGpuVirtualAddress
+         * companion): the whole page-rounded buffer is still behind the cursor.
+         * dxgmms2 reserves a small header at the buffer base whose size is
+         * version-dependent -- MEASURED at both base+8 and base+16 -- so this
+         * must NOT key on a fixed offset (== token size was wrong; the
+         * companion arrived at base+16 with DmaSize 0x3FF0 and went byte-free).
+         * A system-queue mid-packet op can never reach this branch: its packet
+         * began with an aligned op that created a track, so it is never
+         * untracked-and-unaligned here.  We are already past the aligned check
+         * above, so DmaCursor is non-aligned; keying on the page-rounding whole
+         * capacity uniquely identifies a brand-new companion packet. */
+        return ((DmaCursor + DmaCapacity) & (PAGE_SIZE - 1u)) == 0u &&
                DmaCapacity >= (UINT)PAGE_SIZE;
     }
     return DmaCursor == track->PacketStart ||

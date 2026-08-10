@@ -299,16 +299,17 @@ tracker = PAGING[
 require("(DmaCursor & (PAGE_SIZE - 1u)) == 0u" in tracker and
         "DmaCursor == track->PacketStart ||" in tracker and
         "DmaCursor != track->Continuation" in tracker and
-        "(ULONG_PTR)AGXW_PAGING_DMA_TOKEN_SIZE" in tracker and
         "((DmaCursor + DmaCapacity) & (PAGE_SIZE - 1u)) == 0u" in tracker and
         "DmaCapacity >= (UINT)PAGE_SIZE" in tracker and
         "ExAllocatePool" not in tracker,
         "the token decision does not combine the aligned packet-start rule, "
-        "the untracked fresh-single-op-packet companion signature (cursor "
-        "one token past a page boundary with whole page-rounding capacity "
-        "behind it -- the companion is NEVER aligned, so track creation must "
-        "not require an aligned birth), tracked-companion packet "
-        "recognition, and allocation-free tracking")
+        "the untracked fresh-single-op-packet companion signature (the whole "
+        "page-rounding capacity is still behind the cursor -- keyed on that "
+        "alone, NOT a fixed base offset, because dxgmms2's reserved buffer "
+        "header is version-dependent (measured base+8 and base+16); the "
+        "companion is NEVER aligned so track creation must not require an "
+        "aligned birth), tracked-companion packet recognition, and "
+        "allocation-free tracking")
 # A token-required op with no room must never spin on
 # INSUFFICIENT_DMA_BUFFER from an unaligned cursor: that counter-invisible
 # retry loop is the 0.1.162 NtGdiDdDDICreateSynchronizationObject hang.
