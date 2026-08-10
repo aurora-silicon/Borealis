@@ -8,11 +8,12 @@ Two of the properties this driver needs under HVCI cannot be expressed as a
 compile-time assert, because the mistake is *calling the wrong function* rather
 than getting a value wrong. A convention would not hold; this gate does.
 
-  1. NON-EXECUTABLE MMIO. On ARM64, plain `MmMapIoSpace` maps the range
-     **executable**. Under HVCI that is a W^X violation for a driver that maps
-     eight MMIO apertures. `MmMapIoSpaceEx(pa, len, PAGE_READWRITE|PAGE_NOCACHE)`
-     is the only acceptable form. The virtio-gpu prior art still uses the legacy
-     call at its one site.
+  1. NON-EXECUTABLE HARDWARE MAPPINGS. On ARM64, plain `MmMapIoSpace` maps the
+     range **executable**. Under HVCI that is a W^X violation. Register apertures
+     use PAGE_READWRITE|PAGE_NOCACHE; reserved firmware DRAM must instead use a
+     cacheable PAGE_READWRITE/PAGE_READONLY mapping so ARM64 exclusive atomics
+     and the shared-memory coherency contract remain valid. The virtio-gpu prior
+     art still uses the legacy call at its one site.
 
   2. NX POOL. `ExAllocatePool2` is non-executable by construction. The legacy
      `ExAllocatePoolWithTag` family is not, and is only remapped to NX when
@@ -72,8 +73,15 @@ BANNED = [
     ),
 ]
 
-# Every MmMapIoSpaceEx call must carry these in its protection argument.
-REQUIRED_MMIO_PROT = ("PAGE_READWRITE", "PAGE_NOCACHE")
+# Every MmMapIoSpaceEx call must use an explicit non-executable protection or
+# the structurally audited per-role Apple AGX helper. PAGE_NOCACHE is required
+# only for register MMIO; forcing it on reserved DRAM changes the ARM64 memory
+# type to Device and makes LDAXR/STLXR illegal.
+NX_MAPPING_PROTECTIONS = (
+    "PAGE_READWRITE",
+    "PAGE_READONLY",
+    "AgxwApertureProtection(",
+)
 
 
 def strip_comments_and_strings(text: str) -> str:
@@ -119,7 +127,8 @@ def scan(paths) -> list:
                 line = code.count("\n", 0, m.start()) + 1
                 findings.append(f"{path.name}:{line}: {m.group(0).strip()} -- {why}")
 
-        # Positive check: MmMapIoSpaceEx must ask for RW + NOCACHE.
+        # Positive check: MmMapIoSpaceEx must ask for an NX mapping. Cache
+        # policy is resource-specific and pinned by the hardware-backend gate.
         for m in re.finditer(r"\bMmMapIoSpaceEx\s*\(", code):
             line = code.count("\n", 0, m.start()) + 1
             depth, j = 0, m.end() - 1
@@ -132,12 +141,16 @@ def scan(paths) -> list:
                         break
                 j += 1
             args = code[m.end() : j]
-            for need in REQUIRED_MMIO_PROT:
-                if need not in args:
-                    findings.append(
-                        f"{path.name}:{line}: MmMapIoSpaceEx without {need} -- "
-                        "MMIO must be mapped non-executable and uncached"
-                    )
+            if not any(protection in args
+                       for protection in NX_MAPPING_PROTECTIONS):
+                findings.append(
+                    f"{path.name}:{line}: MmMapIoSpaceEx without a proven "
+                    "non-executable protection"
+                )
+            if "PAGE_EXECUTE" in args:
+                findings.append(
+                    f"{path.name}:{line}: executable MmMapIoSpaceEx mapping"
+                )
     return findings
 
 
@@ -149,7 +162,7 @@ def selftest() -> None:
     void f(void) {
         void *p = ExAllocatePoolWithTag(NonPagedPool, 16, 'test');
         void *m = MmMapIoSpace(pa, 4096, MmNonCached);
-        void *q = MmMapIoSpaceEx(pa, 4096, PAGE_READWRITE);
+        void *q = MmMapIoSpaceEx(pa, 4096, PAGE_EXECUTE_READWRITE);
     }
     """
     good = """
@@ -167,8 +180,8 @@ def selftest() -> None:
         good_p.write_text(good)
 
         bad_findings = scan([bad_p])
-        # ExAllocatePoolWithTag, NonPagedPool, MmMapIoSpace, and the
-        # MmMapIoSpaceEx missing PAGE_NOCACHE.
+        # ExAllocatePoolWithTag, NonPagedPool, MmMapIoSpace, plus the
+        # executable MmMapIoSpaceEx and its missing approved NX protection.
         if len(bad_findings) < 4:
             print("kernel-safety: SELFTEST FAILED: gate did not fire on bad input")
             for f in bad_findings:

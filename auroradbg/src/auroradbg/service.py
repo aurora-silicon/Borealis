@@ -28,24 +28,43 @@ from .values import decode_typed
 
 
 _BUGCHECK_NAMES = {
+    0x2C: "PORT_DRIVER_INTERNAL",
+    0x3B: "SYSTEM_SERVICE_EXCEPTION",
     0x7B: "INACCESSIBLE_BOOT_DEVICE",
     0xED: "UNMOUNTABLE_BOOT_VOLUME",
     0x101: "CLOCK_WATCHDOG_TIMEOUT",
     0x144: "BUGCODE_USB3_DRIVER",
+    0x1DB: "IPI_WATCHDOG_TIMEOUT",
 }
+
+# A failed chainload can leave the resident proxy in a two-reset transition:
+# the first normal VDM reboot restores the USB nodes, while only the next one
+# restores a proxy that answers the bootstrap protocol.  Keep this recovery
+# deliberately small and bounded.  The old single 120-second wait made that
+# state terminal even though an immediate manual boot recovered it in seconds.
+_BOOT_VDM_MAX_ATTEMPTS = 2
+_BOOT_VDM_RECONNECT_TIMEOUT = 15
+_BOOT_RECOVERY_POLL_SLICE = 5
+_PAUSED_RECOVERY_TIMEOUT = 15
 
 
 def _classify_hv_bugcheck_sample(report: dict) -> dict | None:
     """Recognize a Windows bugcheck halt from hypervisor CPU state alone.
 
     Windows can remain executable from the hypervisor's point of view while
-    CPU 0 spins forever in xHalHaltSystem and the other CPUs are frozen in
-    KiCheckStall.  In that state the serial agent is stale rather than live, so
-    neither its connection bit nor a guest command is admissible evidence.
+    its CPUs are parked in the bugcheck rendezvous.  The usual final state has
+    one CPU in xHalHaltSystem and the others in KiCheckStall.  A recursive
+    SYSTEM_SERVICE_EXCEPTION can instead stop before xHalHaltSystem: one CPU
+    remains in the kernel exception dispatcher, another retains
+    KiSystemServiceException, and every remaining sampled CPU is frozen in
+    KiCheckStall.  In either state the serial agent is stale rather than live,
+    so neither its connection bit nor a guest command is admissible evidence.
 
-    A non-zero x21 is required.  That keeps an ordinary xHalHaltSystem reached
-    during shutdown from being called a bugcheck.  The code is deliberately
-    labelled as halt-context evidence rather than KiBugCheckData.
+    The xHalHaltSystem form requires a non-zero x21.  That keeps an ordinary
+    shutdown halt from being called a bugcheck.  The pre-halt 0x3B form is
+    inferred only from the complete multi-CPU signature described above.  The
+    result is deliberately labelled as halt-context evidence rather than a
+    KiBugCheckData read.
     """
     if not isinstance(report, dict):
         return None
@@ -53,8 +72,13 @@ def _classify_hv_bugcheck_sample(report: dict) -> dict | None:
     if not isinstance(cpus, list):
         return None
 
+    sampled = []
     halted = []
     frozen = []
+    freeze_token_cpus = []
+    system_service = []
+    exception_dispatch = []
+    ipi_unlock_stalls = []
     for cpu in cpus:
         if not isinstance(cpu, dict):
             continue
@@ -65,13 +89,101 @@ def _classify_hv_bugcheck_sample(report: dict) -> dict | None:
             if isinstance(frame, dict)
         )
         lowered = " ".join(symbols).lower()
+        try:
+            cpu_id = int(cpu.get("cpu", -1))
+        except (TypeError, ValueError):
+            cpu_id = -1
+        sampled.append((cpu, cpu_id, symbols, lowered))
         if "xhalhaltsystem" in lowered:
             halted.append(cpu)
         if "kicheckstall" in lowered:
-            frozen.append(int(cpu.get("cpu", -1)))
+            frozen.append(cpu_id)
+            registers = cpu.get("registers") or {}
+            try:
+                if int(registers.get("x21", 0)) == 1:
+                    freeze_token_cpus.append(cpu_id)
+            except (TypeError, ValueError):
+                pass
+        if "kisystemserviceexception" in lowered:
+            system_service.append((cpu, cpu_id, symbols))
+        if "ppmunlockprocessors" in lowered:
+            ipi_unlock_stalls.append((cpu, cpu_id, symbols))
+        if (
+            "kikernelexceptionhandler" in lowered
+            and any(marker in lowered for marker in (
+                "rtldispatchexception",
+                "rtlraisestatus",
+                "rtlunwindex",
+                "__c_specific_handler",
+            ))
+        ):
+            exception_dispatch.append((cpu, cpu_id, symbols))
 
     if not halted:
-        return None
+        # A 0x3B raised recursively while unwinding a system service can park
+        # the machine before the final xHalHaltSystem frame is reached.  Do not
+        # infer this from a single exception stack: require three independent
+        # pieces of the observed multi-CPU rendezvous, and require every
+        # sampled CPU to be accounted for by one of them.  That keeps a normal
+        # syscall exception or an arbitrary debugger pause from matching.
+        system_service_ids = {
+            cpu_id for _cpu, cpu_id, _symbols in system_service
+        }
+        dispatch_ids_set = {
+            cpu_id for _cpu, cpu_id, _symbols in exception_dispatch
+        }
+        exception_ids = system_service_ids | dispatch_ids_set
+        frozen_ids = set(frozen)
+        freeze_token_ids = set(freeze_token_cpus)
+        sampled_ids = {cpu_id for _cpu, cpu_id, _symbols, _lowered in sampled}
+        valid_cpu_ids = (
+            len(sampled_ids) == len(sampled)
+            and all(cpu_id >= 0 for cpu_id in sampled_ids)
+        )
+        fully_parked = (
+            len(sampled_ids) >= 3
+            and sampled_ids == exception_ids | frozen_ids
+            and system_service_ids.isdisjoint(dispatch_ids_set)
+            and exception_ids.isdisjoint(frozen_ids)
+            and frozen_ids == freeze_token_ids
+        )
+        if not (
+            system_service and exception_dispatch and frozen
+            and valid_cpu_ids and fully_parked
+        ):
+            return None
+
+        primary, primary_id, stack = exception_dispatch[0]
+        service_ids = sorted({cpu_id for _cpu, cpu_id, _stack in system_service})
+        dispatch_ids = sorted({
+            cpu_id for _cpu, cpu_id, _stack in exception_dispatch
+        })
+        return {
+            "classification": "windows-bugcheck-halt",
+            "signature": "system-service-exception-multicpu-halt",
+            "code": 0x3B,
+            "code_hex": "0x3b",
+            "name": _BUGCHECK_NAMES[0x3B],
+            "primary_cpu": primary_id,
+            "primary_pc": int(primary.get("pc", 0)),
+            "primary_symbol": primary.get("pc_symbol"),
+            "frozen_cpus": sorted(frozen_ids),
+            "freeze_token_register": "x21=1",
+            "system_service_cpus": service_ids,
+            "exception_dispatch_cpus": dispatch_ids,
+            "active_cpu_count": len(sampled),
+            "stack": stack,
+            "register": None,
+            "confidence": "corroborated",
+            "provenance": (
+                "hypervisor CPU sample: KiKernelExceptionHandler with RTL "
+                "dispatch/unwind recursion, KiSystemServiceException on a "
+                "sampled CPU, and every remaining CPU in KiCheckStall with "
+                "the x21=1 freeze token; "
+                "not a serial-agent result and not a KiBugCheckData read"
+            ),
+        }
+
     primary = next((cpu for cpu in halted if cpu.get("cpu") == 0), halted[0])
     registers = primary.get("registers") or {}
     try:
@@ -87,6 +199,86 @@ def _classify_hv_bugcheck_sample(report: dict) -> dict | None:
         for frame in primary.get("backtrace", [])
         if isinstance(frame, dict)
     )
+
+    # IPI_WATCHDOG_TIMEOUT can be obscured after Windows enters crash-dump
+    # I/O.  The j414s dump stack then raises a secondary 0x2C from AppleNvme,
+    # leaving x21 with PORT_DRIVER_INTERNAL rather than the stop code still
+    # displayed by the framebuffer.  Recover the original 0x1DB only for the
+    # complete captured signature: a CPU stranded in PpmUnlockProcessors, a
+    # 0x2C xHalHaltSystem CPU recursively below the AppleNvme/StorPort dump
+    # path, and every remaining CPU frozen with KiCheckStall's x21=1 token.
+    lowered_stack = " ".join(stack).lower()
+    dump_markers = (
+        "dump_storport.sys",
+        "dump_applenvme.sys",
+        "crashdmp.sys",
+        "iowritecrashdump",
+        "ioretryasminidump",
+    )
+    sampled_ids = {
+        cpu_id for _cpu, cpu_id, _symbols, _lowered in sampled
+    }
+    halted_ids = {
+        int(cpu.get("cpu", -1)) for cpu in halted
+        if isinstance(cpu.get("cpu", -1), int)
+    }
+    ipi_stall_ids = {
+        cpu_id for _cpu, cpu_id, _symbols in ipi_unlock_stalls
+    }
+    frozen_ids = set(frozen)
+    freeze_token_ids = set(freeze_token_cpus)
+    fully_parked_ipi_watchdog = (
+        len(sampled_ids) == len(sampled)
+        and len(sampled_ids) >= 3
+        and all(cpu_id >= 0 for cpu_id in sampled_ids)
+        and sampled_ids == halted_ids | ipi_stall_ids | frozen_ids
+        and halted_ids.isdisjoint(ipi_stall_ids | frozen_ids)
+        and ipi_stall_ids.isdisjoint(frozen_ids)
+        and frozen_ids == freeze_token_ids
+    )
+    if (
+        code == 0x2C
+        and ipi_unlock_stalls
+        and frozen
+        and fully_parked_ipi_watchdog
+        and all(marker in lowered_stack for marker in dump_markers)
+    ):
+        stuck_cpu, stuck_id, stuck_stack = ipi_unlock_stalls[0]
+        return {
+            "classification": "windows-bugcheck-halt",
+            "signature": "ipi-watchdog-nested-dump-failure",
+            "code": 0x1DB,
+            "code_hex": "0x1db",
+            "name": _BUGCHECK_NAMES[0x1DB],
+            "primary_cpu": stuck_id,
+            "primary_pc": int(stuck_cpu.get("pc", 0)),
+            "primary_symbol": stuck_cpu.get("pc_symbol"),
+            "frozen_cpus": sorted(frozen_ids),
+            "freeze_token_register": "x21=1",
+            "ipi_unlock_stall_cpus": sorted(ipi_stall_ids),
+            "active_cpu_count": len(sampled),
+            "stack": stuck_stack,
+            "register": None,
+            "secondary_bugcheck": {
+                "code": 0x2C,
+                "code_hex": "0x2c",
+                "name": _BUGCHECK_NAMES[0x2C],
+                "register": "x21",
+                "cpu": int(primary.get("cpu", -1)),
+                "pc": int(primary.get("pc", 0)),
+                "symbol": primary.get("pc_symbol"),
+                "stack": stack,
+            },
+            "confidence": "corroborated",
+            "provenance": (
+                "hypervisor CPU sample: PpmUnlockProcessors stall plus all "
+                "peer CPUs parked in KiCheckStall with x21=1, while the dump "
+                "CPU recursively bugchecked 0x2C in the StorPort/AppleNvme "
+                "crash-dump path; inferred original stop code, not a serial-"
+                "agent result and not a KiBugCheckData read"
+            ),
+        }
+
     return {
         "classification": "windows-bugcheck-halt",
         "code": code,
@@ -654,7 +846,7 @@ class AuroraService:
             return None
 
         response = self._transient_hv_call(
-            self.hv.call, "debug", "win_cpu_states", [True, 3], {}, timeout=20,
+            self.hv.call, "debug", "win_cpu_states", [True, 16], {}, timeout=20,
         )
         report = response.get("value") if isinstance(response, dict) else None
         verdict = _classify_hv_bugcheck_sample(report)
@@ -752,21 +944,50 @@ class AuroraService:
     def _windows_ready(self, banner: str) -> None:
         self.boot.mark_windows(banner)
 
-    def _request_vdm_recovery(self) -> tuple[dict | None, str | None]:
+    def _request_vdm_recovery(
+        self, command: str = "reboot",
+    ) -> tuple[dict | None, str | None]:
         """Request only a normal reboot through the fixed ABG helper.
 
         The installed m1n1/m1n2 environment owns serial enumeration. ABG must
-        never ask VDM to select serial, debug-USB, or Recovery Mode.
+        never ask VDM to select serial, debug-USB, or Recovery Mode.  An
+        integrated helper may use ``recover-reboot`` once per recovery cycle;
+        that remains a normal target reboot, with one bounded local HPM reset
+        available only when the helper inherits an already-wedged DBMa state.
         """
         try:
-            return self.vdm.request("reboot"), None
+            return self.vdm.request(command), None
         except Exception as exc:
             warning = f"{type(exc).__name__}: {exc}"
             self.events.publish("boot.recovery.vdm-warning", {
+                "command": command,
                 "warning": warning,
                 "vdm": self.vdm.status(),
             }, level="warning")
             return None, warning
+
+    @staticmethod
+    def _poll_recovery_wait(waiter, timeout: int, description: str) -> dict:
+        """Wait for a recovery transition without any wait longer than 5s."""
+        remaining = timeout
+        last_timeout = None
+        while remaining > 0:
+            interval = min(_BOOT_RECOVERY_POLL_SLICE, remaining)
+            try:
+                return waiter(interval)
+            except TimeoutError as exc:
+                last_timeout = exc
+                remaining -= interval
+        raise TimeoutError(
+            f"{description} did not complete within {timeout}s"
+        ) from last_timeout
+
+    @staticmethod
+    def _vdm_recovery_command(helper: dict, *, reset_capable: bool) -> str:
+        """Select the one bounded normal-reboot path supported by a helper."""
+        if reset_capable and helper.get("backend") == "integrated":
+            return "recover-reboot"
+        return "reboot"
 
     def _recover_paused_guest_for_boot(self) -> None:
         status = self.boot.status()
@@ -778,10 +999,18 @@ class AuroraService:
         try:
             reboot = self.hv.reboot()
             self.events.publish("boot.recovery.hv-reboot", reboot)
-            self.boot.wait_finished(90)
-            connected = self.m1n1.wait_connected(90)
+            self._poll_recovery_wait(
+                self.boot.wait_finished, _PAUSED_RECOVERY_TIMEOUT,
+                "paused boot launcher",
+            )
+            connected = self._poll_recovery_wait(
+                self.m1n1.wait_connected, _PAUSED_RECOVERY_TIMEOUT,
+                "resident m1n1 reconnect",
+            )
+            connected = self.m1n1.probe()
         except Exception as normal_error:
-            if not self.vdm.status().get("installed"):
+            helper = self.vdm.status()
+            if not helper.get("installed"):
                 self.events.publish("boot.recovery.failed", {
                     "normal_error": f"{type(normal_error).__name__}: {normal_error}",
                     "vdm": "integrated helper unavailable",
@@ -793,9 +1022,15 @@ class AuroraService:
             self.events.publish("boot.recovery.vdm", {
                 "reason": f"{type(normal_error).__name__}: {normal_error}"
             })
-            _, helper_warning = self._request_vdm_recovery()
+            recovery_command = self._vdm_recovery_command(
+                helper, reset_capable=True,
+            )
+            _, helper_warning = self._request_vdm_recovery(recovery_command)
             try:
-                self.boot.wait_finished(90)
+                self._poll_recovery_wait(
+                    self.boot.wait_finished, _PAUSED_RECOVERY_TIMEOUT,
+                    "boot launcher after VDM recovery",
+                )
             except TimeoutError:
                 # The VDM reboot just reset the UART out from under the
                 # launcher, so it can never complete. Reap it here instead of
@@ -803,9 +1038,16 @@ class AuroraService:
                 # lock blocks proxy re-adoption and any pending source reload,
                 # which previously required manual operator cleanup.
                 self.boot.reap_launcher()
-                self.boot.wait_finished(30)
+                self._poll_recovery_wait(
+                    self.boot.wait_finished, _BOOT_RECOVERY_POLL_SLICE,
+                    "reaped boot launcher",
+                )
             try:
-                connected = self.m1n1.wait_connected(120)
+                connected = self._poll_recovery_wait(
+                    self.m1n1.wait_connected, _BOOT_VDM_RECONNECT_TIMEOUT,
+                    "resident m1n1 after VDM recovery",
+                )
+                connected = self.m1n1.probe()
             except Exception as reconnect_error:
                 if helper_warning:
                     raise RuntimeError(
@@ -828,7 +1070,15 @@ class AuroraService:
         """
         status = self.m1n1.status()
         if status.get("state") == "connected":
-            return
+            try:
+                self.m1n1.probe()
+                return
+            except Exception as probe_error:
+                status = self.m1n1.status()
+                self.events.publish("boot.recovery.protocol-stale", {
+                    "error": f"{type(probe_error).__name__}: {probe_error}",
+                    "m1n1": status,
+                }, level="warning")
         if status.get("state") in ("suspended", "external-owner"):
             raise BusyError(
                 "resident m1n1 proxy is not available for boot: "
@@ -841,8 +1091,9 @@ class AuroraService:
         if not status.get("last_error"):
             try:
                 self.m1n1.wait_connected(5)
+                self.m1n1.probe()
                 return
-            except TimeoutError:
+            except Exception:
                 status = self.m1n1.status()
 
         helper = self.vdm.status()
@@ -851,26 +1102,73 @@ class AuroraService:
                 "resident m1n1 proxy is unresponsive and ABG VDM recovery "
                 "is not installed"
             )
-        self.events.publish("boot.recovery.vdm", {
-            "reason": "resident-proxy-unresponsive",
-            "m1n1": status,
-            "vdm": helper,
-        })
-        recovery, helper_warning = self._request_vdm_recovery()
-        try:
-            connected = self.m1n1.wait_connected(120)
-        except Exception as reconnect_error:
-            if helper_warning:
+        recoveries = []
+        warnings = []
+        reconnect_errors = []
+        for attempt in range(1, _BOOT_VDM_MAX_ATTEMPTS + 1):
+            recovery_command = self._vdm_recovery_command(
+                helper, reset_capable=attempt == 1,
+            )
+            self.events.publish("boot.recovery.vdm", {
+                "reason": (
+                    "resident-proxy-unresponsive" if attempt == 1 else
+                    "protocol-unresponsive-after-vdm"
+                ),
+                "attempt": attempt,
+                "max_attempts": _BOOT_VDM_MAX_ATTEMPTS,
+                "m1n1": status,
+                "vdm": helper,
+                "command": recovery_command,
+            })
+            recovery, helper_warning = self._request_vdm_recovery(
+                recovery_command
+            )
+            recoveries.append(recovery)
+            warnings.append(helper_warning)
+            try:
+                connected = self._poll_recovery_wait(
+                    self.m1n1.wait_connected,
+                    _BOOT_VDM_RECONNECT_TIMEOUT,
+                    "resident m1n1 after VDM recovery",
+                )
+                connected = self.m1n1.probe()
+            except Exception as reconnect_error:
+                reconnect_errors.append(
+                    f"attempt {attempt}: {type(reconnect_error).__name__}: "
+                    f"{reconnect_error}"
+                )
+                status = self.m1n1.status()
+                if attempt < _BOOT_VDM_MAX_ATTEMPTS:
+                    self.events.publish("boot.recovery.vdm-retry", {
+                        "attempt": attempt,
+                        "next_attempt": attempt + 1,
+                        "max_attempts": _BOOT_VDM_MAX_ATTEMPTS,
+                        "timeout_seconds": _BOOT_VDM_RECONNECT_TIMEOUT,
+                        "error": reconnect_errors[-1],
+                        "m1n1": status,
+                        "vdm_warning": helper_warning,
+                    }, level="warning")
+                    continue
+
+                helper_errors = [warning for warning in warnings if warning]
+                detail = "; ".join(reconnect_errors)
+                if helper_errors:
+                    detail += "; VDM helper: " + "; ".join(helper_errors)
                 raise RuntimeError(
-                    "ABG VDM recovery reported an error and resident m1n1 "
-                    f"did not reconnect: {helper_warning}"
+                    "resident m1n1 stayed protocol-unresponsive after "
+                    f"{_BOOT_VDM_MAX_ATTEMPTS} bounded VDM recovery attempts "
+                    f"({_BOOT_VDM_RECONNECT_TIMEOUT}s each): {detail}"
                 ) from reconnect_error
-            raise
-        self.events.publish("boot.recovery.completed", {
-            "m1n1": connected,
-            "vdm": recovery,
-            "vdm_warning": helper_warning,
-        })
+
+            self.events.publish("boot.recovery.completed", {
+                "m1n1": connected,
+                "attempt": attempt,
+                "vdm": recovery,
+                "vdm_attempts": recoveries,
+                "vdm_warning": helper_warning,
+                "vdm_warnings": warnings,
+            })
+            return
 
     def _recover_chainload_transport_failure(
         self, root_pid: int, spec: BootStartSpec, failed_status: dict,
@@ -1156,7 +1454,10 @@ class AuroraService:
         artifact = self.m1n1_builder.ensure()["artifact"]
         image = Path(artifact["files"]["m1n1.macho"]["path"])
         if wait:
-            self.m1n1.wait_connected(60)
+            self._poll_recovery_wait(
+                self.m1n1.wait_connected, 60,
+                "resident m1n1 before chainload",
+            )
         self.events.publish("target.chainload.started", {
             "image": str(image), "sha256": artifact["files"]["m1n1.macho"]["sha256"],
         })
@@ -1181,7 +1482,10 @@ class AuroraService:
         finally:
             self.m1n1.resume()
         try:
-            reconnected = self.m1n1.wait_connected(60)
+            reconnected = self._poll_recovery_wait(
+                self.m1n1.wait_connected, 60,
+                "resident m1n1 after chainload",
+            )
         except Exception as reconnect_error:
             if completed is not None and completed.returncode:
                 detail = (completed.stdout + completed.stderr).strip()

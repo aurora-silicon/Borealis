@@ -129,6 +129,9 @@ static void test_aliases_never_overlap_msi(void)
         NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV,
         NTASI_AIC2_T6020_XHCI_RIGHT_PHYSICAL_IRQ));
     assert(ntasi_aic2_t6020_alias_is_disjoint_from_msi(
+        NTASI_AIC2_T6020_UART_PUBLISHED_GSIV,
+        NTASI_AIC2_T6020_UART_PHYSICAL_IRQ));
+    assert(ntasi_aic2_t6020_alias_is_disjoint_from_msi(
         UINT32_C(1671), UINT32_C(1704)));
     assert(!ntasi_aic2_t6020_alias_is_disjoint_from_msi(
         UINT32_C(1672), UINT32_C(1274)));
@@ -142,12 +145,9 @@ static void test_aliases_never_overlap_msi(void)
     count = ntasi_aic2_t6020_m2_pro_aliases(
         aliases, NTASI_AIC2_T6020_FIXED_ALIAS_COUNT);
     assert(count == NTASI_AIC2_T6020_FIXED_ALIAS_COUNT);
-    assert(aliases[0].published_gsiv != aliases[1].published_gsiv);
-    assert(aliases[0].physical_irq != aliases[1].physical_irq);
-    assert(aliases[0].published_gsiv != aliases[2].published_gsiv);
-    assert(aliases[0].physical_irq != aliases[2].physical_irq);
-    assert(aliases[1].published_gsiv != aliases[2].published_gsiv);
-    assert(aliases[1].physical_irq != aliases[2].physical_irq);
+    assert(ntasi_aic2_t6020_aliases_are_wellformed(aliases, count));
+    assert(aliases[3].published_gsiv == NTASI_AIC2_T6020_UART_PUBLISHED_GSIV);
+    assert(aliases[3].physical_irq == NTASI_AIC2_T6020_UART_PHYSICAL_IRQ);
 }
 
 static void test_j316s_profile_is_unchanged(void)

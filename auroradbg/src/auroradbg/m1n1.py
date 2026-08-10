@@ -128,6 +128,27 @@ class M1N1Manager:
             raise TimeoutError(f"m1n1 did not reconnect within {timeout}s")
         return self.status()
 
+    def probe(self) -> dict:
+        """Require one live framed NOP from the cached resident proxy.
+
+        ``status() == connected`` only proves that an earlier bootstrap
+        succeeded.  A target reset can invalidate that open handle before the
+        reconnect thread observes a device-node change.  Boot recovery must
+        not hand such a stale connection to a launcher.
+        """
+        with self._lock:
+            if self.proxy is None or self.iface is None:
+                raise NotConnectedError("m1n1 direct proxy is not connected")
+            try:
+                self.iface.nop()
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.disconnect()
+                raise RuntimeError(
+                    f"resident m1n1 protocol probe failed: {self.last_error}"
+                ) from None
+            return self.status()
+
     def methods(self) -> dict:
         with self._lock:
             if self.proxy is not None:

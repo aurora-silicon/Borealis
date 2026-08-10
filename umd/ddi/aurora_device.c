@@ -24,6 +24,9 @@ AuroraCalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,
     (void)hAdapter;
     (void)pData;
 
+    AURORA_UMD_DIAG_TRACE("CalcPrivateDeviceSize.Interface",
+                          pData ? pData->Interface : 0);
+
     size = aurora_umd_size_align(sizeof(AuroraDevice));
     if (size == AURORA_UMD_SIZE_INVALID) {
         /* Unreachable for a fixed-size struct, but the DDI has no error
@@ -43,6 +46,9 @@ AuroraCreateDevice(D3D10DDI_HADAPTER hAdapter,
     AuroraAdapter *pAdapter = AuroraCastAdapter(hAdapter);
     AuroraDevice  *pDevice;
     enum aurora_umd_devicefuncs_kind kind;
+
+    AURORA_UMD_DIAG_TRACE("CreateDevice.Interface",
+                          pCreateData ? pCreateData->Interface : 0);
 
     if (pAdapter == NULL || pAdapter->Signature != AURORA_ADAPTER_SIGNATURE)
         return E_INVALIDARG;

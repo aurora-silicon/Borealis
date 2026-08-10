@@ -1,0 +1,106 @@
+; SPDX-License-Identifier: MIT
+;
+; Apple Touch ID (Mesa) biometric sensor — Windows Biometric Framework unit.
+;
+; Two hardware IDs are offered on purpose:
+;
+;   ACPI\NTAS00B0        the real device, once the ACPI tables emitted from
+;                        mu/ describe the SEP's biometric endpoint.
+;   ROOT\AppleMesaBio    a root-enumerated instance for bring-up on a machine
+;                        with no such ACPI node. With MESA_BIO_ENABLE_SEP=0 the
+;                        driver has no hardware dependency at all, so this is
+;                        how the whole Windows Hello path gets exercised before
+;                        any SEP work lands:
+;                            pnputil /add-driver AppleMesaBio.inf /install
+;                            devcon install AppleMesaBio.inf ROOT\AppleMesaBio
+;
+; VERIFY ON FIRST BUILD: the WbioSrvc\Databases values below follow the WBDI
+; sample INF. Check them against the current WDK "Biometric device INF" docs —
+; a database registration WbioSrvc dislikes shows up as a unit that enumerates
+; and then refuses to open, not as an install failure.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Biometric
+ClassGuid   = {53D29EF7-377C-4D14-864B-EB3A85769359}
+Provider    = %ProviderName%
+DriverVer   = 08/08/2026,0.1.0.0
+CatalogFile = AppleMesaBio.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+AdapterCopyFiles = 11
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleMesaBio.sys = 1,,
+AppleMesaBioAdapter.dll = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleMesaBio.DeviceDesc% = AppleMesaBio_Install, ACPI\NTAS00B0
+%AppleMesaBio.DeviceDesc% = AppleMesaBio_Install, ROOT\AppleMesaBio
+
+[AppleMesaBio_Install.NT]
+CopyFiles = DriverCopyFiles, AdapterCopyFiles
+
+[DriverCopyFiles]
+AppleMesaBio.sys
+
+[AdapterCopyFiles]
+AppleMesaBioAdapter.dll
+
+; Device hardware key: this is where WbioSrvc looks for the plug-in adapters.
+; One binary is named three times — see AppleMesaBioAdapter.def for why that is
+; legitimate rather than a copy/paste slip.
+[AppleMesaBio_Install.NT.HW]
+AddReg = AppleMesaBio_Device_AddReg
+
+[AppleMesaBio_Device_AddReg]
+HKR,, "SensorAdapterBinary",  , %AdapterFileName%
+HKR,, "EngineAdapterBinary",  , %AdapterFileName%
+HKR,, "StorageAdapterBinary", , %AdapterFileName%
+HKR,, "DatabaseId",           , %DatabaseId%
+HKR,, "SystemSensor",  0x00010001, 1
+
+[AppleMesaBio_Install.NT.Services]
+AddService = AppleMesaBio, %SPSVCINST_ASSOCSERVICE%, AppleMesaBio_Service
+
+[AppleMesaBio_Service]
+DisplayName   = %AppleMesaBio.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\AppleMesaBio.sys
+
+[AppleMesaBio_Install.NT.CoInstallers]
+AddReg = AppleMesaBio_Database_AddReg
+
+; The "database" is the enclave; nothing is stored on disk. AutoCreate/AutoName
+; are 0 and InitialSize is 0 for exactly that reason — an advanced sensor owns
+; its own storage and WbioSrvc must not try to create a file for it.
+[AppleMesaBio_Database_AddReg]
+HKLM, %DatabaseKey%, "BiometricType",    0x00010001, 0x00000008
+HKLM, %DatabaseKey%, "Attributes",       0x00010001, 0x00000001
+HKLM, %DatabaseKey%, "AutoCreate",       0x00010001, 0x00000000
+HKLM, %DatabaseKey%, "AutoName",         0x00010001, 0x00000000
+HKLM, %DatabaseKey%, "InitialSize",      0x00010001, 0x00000000
+HKLM, %DatabaseKey%, "Format",           , "{6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A02}"
+HKLM, %DatabaseKey%, "ConnectionString", , ""
+HKLM, %DatabaseKey%, "FilePath",         , ""
+
+[Strings]
+SPSVCINST_ASSOCSERVICE   = 0x00000002
+ProviderName             = "Aurora Silicon"
+ManufacturerName         = "Aurora Silicon"
+DiskName                 = "Aurora Silicon Apple Touch ID driver"
+AdapterFileName          = "AppleMesaBioAdapter.dll"
+DatabaseId               = "{6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A05}"
+DatabaseKey              = "SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{6B3A3E1C-2B4D-4E6F-9A11-0C5E7D2F8A05}"
+AppleMesaBio.DeviceDesc  = "Apple Touch ID biometric sensor"
+AppleMesaBio.ServiceDesc = "Apple Touch ID biometric sensor driver"

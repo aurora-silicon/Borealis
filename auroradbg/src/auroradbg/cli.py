@@ -101,8 +101,16 @@ def _add_feature_flags(parser, *, boot=False):
             help="keep XHC2 visible but leave its USB3 PHY off (USB2 isolation)",
         )
         parser.add_argument(
-            "--gpu-initdata", action="store_true",
-            help="publish the exact measured AGX preboot initdata handoff",
+            "--gpu-initdata", dest="gpu_initdata", action="store_true", default=True,
+            help="publish the exact measured AGX preboot initdata handoff (default: on)",
+        )
+        parser.add_argument(
+            "--no-gpu-initdata", dest="gpu_initdata", action="store_false",
+            help="suppress the AGX preboot initdata handoff; without it the driver's "
+                 "handoff validation rejects Mu's zero-filled placeholder pages "
+                 "(calibration_rc -2) and takes its fail-open path: the ASC CPU is "
+                 "never started, KernelUatReady stays FALSE, and every BO create and "
+                 "VM_BIND fails while the devnode still reports CM_PROB_NONE",
         )
 
 

@@ -14,8 +14,9 @@ re-vendor is a straight copy and this manifest re-verifies it.
 
 Deliberately NOT vendored -- see umd/README.md SS10.2.  These encode a
 virtio-gpu memory model (VM-global res_id, virtgpu blob_id, dmabuf
-export/import, virgl formats) rather than a wire format, and are
-reimplemented against OPAQUE_WIN32_KMT:
+export/import, virgl formats) rather than a wire format. Their portable DDI
+wiring is reimplemented in umd/compat/; shared/open/present storage currently
+fails closed pending OPAQUE_WIN32_KMT aliasing:
     tritonResource.c (sharing half)   tritonSharedBridge.[ch]
     tritonPresent.[ch]                tritonDxgi.c (allocation backing)
 

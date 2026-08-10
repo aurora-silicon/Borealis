@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Pin the durable evidence boundary around AppleDisplay's DCP takeover.
+
+AppleDisplay 0.5.3.0 flushed ADST at DART_ADOPT immediately before calling
+AppleDisplayRtkitPlatformBoot.  If boot failed and the subsequent release
+also failed, StartDevice returned that cleanup status while the only durable
+record remained STATUS_PENDING and carried neither result.  That exact shape
+was measured on J414s as a boot-time Code 43.
+
+This source contract does not guess at a firmware fix.  It proves the next
+hardware run will preserve both raw statuses before any failure return.
+"""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+DRIVER = REPO / "drivers/AppleDisplay/AppleDisplay.c"
+HEADER = REPO / "drivers/AppleDisplay/AppleDisplayStartTelemetry.h"
+
+
+def function_body(text: str, name: str) -> str:
+    match = re.search(r"\b" + re.escape(name) + r"\s*\([^;]*?\)\s*\{", text, re.S)
+    if match is None:
+        raise AssertionError(f"could not locate {name}")
+    start = match.end()
+    depth = 1
+    for index in range(start, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index]
+    raise AssertionError(f"unterminated {name}")
+
+
+class DcpFailureTelemetry(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.driver = DRIVER.read_text()
+        cls.header = HEADER.read_text()
+        cls.start = function_body(cls.driver, "AppleDisplayStartDevice")
+        cls.initialize = function_body(
+            cls.driver, "AppleDisplayInitializeStartTelemetry"
+        )
+
+    def test_v3_appends_both_exact_statuses(self) -> None:
+        self.assertIn("APPLE_DISPLAY_START_TELEMETRY_VERSION 3u", self.header)
+        takeover = self.header.index("int32_t dcp_takeover_status;")
+        cleanup = self.header.index("int32_t dcp_cleanup_status;")
+        legacy_tail = self.header.index("uint32_t swap_complete_layout;")
+        self.assertLess(legacy_tail, takeover)
+        self.assertLess(takeover, cleanup)
+
+    def test_never_attempted_is_distinct_from_success(self) -> None:
+        self.assertRegex(
+            self.initialize,
+            r"dcp_takeover_status\s*=\s*\n?\s*\(int32_t\)STATUS_NOT_SUPPORTED",
+        )
+        self.assertRegex(
+            self.initialize,
+            r"dcp_cleanup_status\s*=\s*\n?\s*\(int32_t\)STATUS_NOT_SUPPORTED",
+        )
+
+    def test_boot_result_is_recorded_immediately(self) -> None:
+        boot = self.start.index("AppleDisplayRtkitPlatformBoot")
+        record = self.start.index("dcp_takeover_status", boot)
+        branch = self.start.index("if (NT_SUCCESS(Status))", record)
+        self.assertLess(boot, record)
+        self.assertLess(record, branch)
+
+    def test_cleanup_failure_is_flushed_before_return(self) -> None:
+        release = self.start.index("AppleDisplayDcpPlatformRelease", self.start.index("opt-in DCP takeover failed"))
+        record = self.start.index("dcp_cleanup_status", release)
+        publish = self.start.index("AppleDisplayPublishStartTelemetry", record)
+        failure = self.start.index("if (!NT_SUCCESS(ReleaseStatus))", publish)
+        returned = self.start.index("return ReleaseStatus;", failure)
+        self.assertLess(release, record)
+        self.assertLess(record, publish)
+        self.assertLess(publish, failure)
+        self.assertLess(failure, returned)
+        publish_call = self.start[publish:failure]
+        self.assertIn("NT_SUCCESS(ReleaseStatus) ? STATUS_PENDING : ReleaseStatus", publish_call)
+        self.assertIn("TRUE", publish_call, "failure evidence must be flushed")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -63,6 +63,28 @@ static const uint8_t agx_uat_perm_fw_os_table[4][4] = {
     {P_NONE, P_NONE, P_NONE, P_NONE},
 };
 
+int ntasi_agx_uat_user_protection(bool read, bool write,
+                                  struct ntasi_agx_uat_prot *prot_out)
+{
+    if (prot_out == NULL)
+        return NTASI_AGX_UAT_ERR_ARGUMENT;
+
+    *prot_out = (struct ntasi_agx_uat_prot){
+        .os = 1,
+        .ap = 2,      /* Asahi pgtable.rs AP_GPU */
+        .uxn = 0,
+        .pxn = 0,
+        .attridx = 2, /* PROT_GPU_SHARED_* uses MEMATTR_UNCACHED */
+        .sh = 0,
+        .ng = 1,
+    };
+    if (read && write)
+        prot_out->uxn = 1; /* PROT_GPU_RW: AP_GPU, UXN=1, PXN=0 */
+    else if (write)
+        prot_out->pxn = 1; /* PROT_GPU_WO: AP_GPU, UXN=0, PXN=1 */
+    return NTASI_AGX_UAT_OK; /* RO: AP_GPU, UXN=0, PXN=0 */
+}
+
 int ntasi_agx_uat_pte_encode(const struct ntasi_agx_uat_params *p, uint64_t paddr,
                               const struct ntasi_agx_uat_prot *prot, uint64_t *pte_out)
 {
@@ -242,6 +264,12 @@ static int agx_uat_table_empty(const struct ntasi_agx_uat_pt_ops *ops, void *ctx
     }
     *empty_out = true;
     return NTASI_AGX_UAT_OK;
+}
+
+static bool agx_uat_table_owned(const struct ntasi_agx_uat_pt_ops *ops,
+                                void *ctx, uint64_t base)
+{
+    return ops->owns_page == NULL || ops->owns_page(ctx, base);
 }
 
 int ntasi_agx_uat_snapshot_path(const struct ntasi_agx_uat_params *p,
@@ -459,14 +487,14 @@ int ntasi_agx_uat_unmap_page(const struct ntasi_agx_uat_params *p,
     leaf_pa = l3 + (uint64_t)ntasi_agx_uat_index(p, va, 3) * 8u;
     if (ops->read64(ctx, leaf_pa, &leaf) != 0)
         return NTASI_AGX_UAT_ERR_READ;
-    if (leaf == 0)
-        return NTASI_AGX_UAT_OK;
-    if (ops->write64(ctx, leaf_pa, 0) != 0)
+    if (leaf != 0 && ops->write64(ctx, leaf_pa, 0) != 0)
         return NTASI_AGX_UAT_ERR_WRITE;
 
     rc = agx_uat_table_empty(ops, ctx, l3, 1u << NTASI_AGX_UAT_LX_INDEX_BITS, &empty);
     if (rc != NTASI_AGX_UAT_OK || !empty)
         return rc;
+    if (!agx_uat_table_owned(ops, ctx, l3))
+        return NTASI_AGX_UAT_OK;
     if (ops->write64(ctx, l2_entry_pa, 0) != 0)
         return NTASI_AGX_UAT_ERR_WRITE;
     ops->free_page(ctx, l3);
@@ -474,6 +502,8 @@ int ntasi_agx_uat_unmap_page(const struct ntasi_agx_uat_params *p,
     rc = agx_uat_table_empty(ops, ctx, l2, 1u << NTASI_AGX_UAT_LX_INDEX_BITS, &empty);
     if (rc != NTASI_AGX_UAT_OK || !empty)
         return rc;
+    if (!agx_uat_table_owned(ops, ctx, l2))
+        return NTASI_AGX_UAT_OK;
     if (ops->write64(ctx, l1_entry_pa, 0) != 0)
         return NTASI_AGX_UAT_ERR_WRITE;
     ops->free_page(ctx, l2);

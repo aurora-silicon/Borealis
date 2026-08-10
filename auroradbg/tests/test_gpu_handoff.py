@@ -323,5 +323,44 @@ class DriverMirrorTests(unittest.TestCase):
             )
 
 
+class MuMirrorTests(unittest.TestCase):
+    """Mu must reserve the exact geometry m1n1 generated and ABG published."""
+
+    HEADER = (
+        REPO.parent / "mu" / "Silicon" / "Apple" / "AppleSiliconPkg"
+        / "Drivers" / "AcpiPlatformDxe" / "NtasiGpuReservationGuard.h"
+    )
+
+    def _define(self, name):
+        import re
+
+        text = self.HEADER.read_text(encoding="utf-8")
+        match = re.search(
+            rf"^#define\s+{name}\s+(0[xX][0-9a-fA-F]+|\d+)U?L?L?\s*$",
+            text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(match, f"{name} missing from {self.HEADER}")
+        return int(match.group(1), 0)
+
+    def test_mu_canonical_reservation_constants_match_m1n1(self):
+        for name, expected in (
+            ("NTASI_GPU_HANDOFF_PAGE_SIZE", helper.PAGE_SIZE),
+            ("NTASI_GPU_HANDOFF_TOP_MARGIN", helper.TOP_MARGIN),
+            ("NTASI_GPU_HANDOFF_HWDATA_A_SIZE", helper.HWDATA_A_MAP_SIZE),
+            ("NTASI_GPU_HANDOFF_HWDATA_B_SIZE", helper.HWDATA_B_MAP_SIZE),
+            ("NTASI_GPU_HANDOFF_GLOBALS_SIZE", helper.GLOBALS_MAP_SIZE),
+        ):
+            with self.subTest(constant=name):
+                self.assertEqual(self._define(name), expected)
+
+    def test_mu_checks_canonical_geometry_before_marking_handoff_present(self):
+        acpi = self.HEADER.parent / "AcpiPlatform.c"
+        source = acpi.read_text(encoding="utf-8")
+        geometry = source.index("NtasiGpuHandoffGeometryIsCanonical")
+        present = source.index("Handoff->PrebootHandoffPresent =")
+        self.assertLess(geometry, present)
+
+
 if __name__ == "__main__":
     unittest.main()

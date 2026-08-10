@@ -16,13 +16,10 @@ enum agxw_start_mode agxw_start_mode_from_registry(uint32_t raw_value,
     case AGXW_START_MODE_CAPS_PROBE:
         return AGXW_START_MODE_CAPS_PROBE;
     case AGXW_START_MODE_FULL:
-        /*
-         * Deliberately NOT honoured yet. The hardware lift is not implemented,
-         * and a stale registry value from a future build must not half-start
-         * this one -- a driver that publishes a render adapter it cannot back
-         * is worse than one that refuses.
-         */
-        return AGXW_START_MODE_DISABLED;
+        /* StartDevice's transactional hardware-backend preflight is now the
+         * fail-closed gate. FULL may resolve, but cannot publish an adapter
+         * until every required hardware stage succeeds. */
+        return AGXW_START_MODE_FULL;
     default:
         return AGXW_START_MODE_DISABLED;
     }
@@ -62,13 +59,76 @@ int agxw_start_policy_for_mode(enum agxw_start_mode mode,
         return 0;
 
     case AGXW_START_MODE_FULL:
-        /* Unreachable while agxw_start_mode_from_registry refuses to resolve
-         * to FULL; kept explicit so enabling it is a deliberate edit here. */
+        /* These permissions become observable only after the complete
+         * hardware transaction succeeds. Individual DDIs retain their own
+         * readiness checks as a second fail-closed boundary. */
+        out_policy->publish_adapter = 1;
+        out_policy->answer_capability_queries = 1;
+        out_policy->touch_hardware = 1;
+        out_policy->connect_interrupt = 1;
+        out_policy->create_devices = 1;
+        out_policy->create_allocations = 1;
+        out_policy->submit_work = 1;
+        out_policy->answer_escapes = 1;
         return 0;
 
     default:
         return -1;
     }
+}
+
+void agxw_full_start_result_capture(
+    struct agxw_full_start_result *result,
+    int32_t orchestrator_status,
+    uint32_t failed_stage,
+    uint32_t acquired_mask,
+    int32_t backend_status,
+    int32_t start_backend_status,
+    int32_t returned_status)
+{
+    unsigned char *bytes;
+    uint32_t i;
+
+    if (result == NULL) {
+        return;
+    }
+    bytes = (unsigned char *)result;
+    for (i = 0; i < (uint32_t)sizeof(*result); i++) {
+        bytes[i] = 0;
+    }
+    result->magic = AGXW_FULL_START_MAGIC;
+    result->version = AGXW_FULL_START_VERSION;
+    result->struct_size = (uint32_t)sizeof(*result);
+    result->start_mode = (uint32_t)AGXW_START_MODE_FULL;
+    result->orchestrator_status = orchestrator_status;
+    result->failed_stage = failed_stage;
+    result->acquired_mask = acquired_mask;
+    result->backend_status = backend_status;
+    result->start_backend_status = start_backend_status;
+    result->returned_status = returned_status;
+    result->stage_count = AGXW_FULL_START_STAGE_COUNT;
+}
+
+int agxw_full_start_result_valid(
+    const struct agxw_full_start_result *result)
+{
+    const uint32_t complete_mask =
+        (UINT32_C(1) << AGXW_FULL_START_STAGE_COUNT) - UINT32_C(1);
+
+    if (result == NULL || result->magic != AGXW_FULL_START_MAGIC ||
+        result->version != AGXW_FULL_START_VERSION ||
+        result->struct_size != (uint32_t)sizeof(*result) ||
+        result->start_mode != (uint32_t)AGXW_START_MODE_FULL ||
+        result->stage_count != AGXW_FULL_START_STAGE_COUNT ||
+        result->reserved != 0u ||
+        (result->acquired_mask & ~complete_mask) != 0u) {
+        return 0;
+    }
+    if (result->failed_stage != AGXW_FULL_START_NO_STAGE &&
+        result->failed_stage >= AGXW_FULL_START_STAGE_COUNT) {
+        return 0;
+    }
+    return 1;
 }
 
 void agxw_probe_init(struct agxw_probe_result *result,
@@ -109,6 +169,46 @@ void agxw_probe_note_query(struct agxw_probe_result *result,
         return;
     }
     result->qai_types_requested |= (uint32_t)1u << (uint32_t)which;
+}
+
+void agxw_probe_note_unsupported_query(struct agxw_probe_result *result,
+                                       uint32_t raw_type)
+{
+    if (result == NULL) {
+        return;
+    }
+    if (result->unsupported_query_type_count == 0u) {
+        result->unsupported_query_type0 = raw_type;
+        result->unsupported_query_type_count = 1u;
+    } else if (result->unsupported_query_type_count == 1u) {
+        result->unsupported_query_type1 = raw_type;
+        result->unsupported_query_type_count = 2u;
+    }
+    result->unsupported_queries++;
+}
+
+void agxw_probe_note_query_call(struct agxw_probe_result *result,
+                                uint32_t raw_type,
+                                uint32_t input_size,
+                                uint32_t output_size,
+                                int32_t status)
+{
+    uint32_t index;
+
+    if (result == NULL) {
+        return;
+    }
+    index = result->query_call_count;
+    if (index < UINT32_MAX) {
+        result->query_call_count = index + 1u;
+    }
+    if (index >= AGXW_PROBE_QUERY_TRACE_COUNT) {
+        return;
+    }
+    result->query_trace[index].raw_type = raw_type;
+    result->query_trace[index].input_size = input_size;
+    result->query_trace[index].output_size = output_size;
+    result->query_trace[index].status = status;
 }
 
 void agxw_probe_note_pagetable_level(struct agxw_probe_result *result,

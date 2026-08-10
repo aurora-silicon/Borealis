@@ -1,0 +1,140 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef AGXW_KERNEL_UAT_H
+#define AGXW_KERNEL_UAT_H
+
+/*
+ * Context-0 kernel UAT mapper.
+ *
+ * The mapper owns L2/L3 page-table pages below two externally owned L1 roots
+ * and journals an entire multi-page mutation before publishing one ASID-zero
+ * TLBI. Capacity covers the complete G14X firmware graph: RTKit buffers,
+ * initdata (including BufferManager's second alias), HwDataB MMIO/SRAM aliases,
+ * and later kernel-heap backing. Platform code still validates each mapping
+ * against a typed, non-overlapping DVA/protection class.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "agx_uat.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#define AGXW_KERNEL_UAT_MAX_TABLES 256u
+#define AGXW_KERNEL_UAT_MAX_MAPPINGS 256u
+
+enum agxw_kernel_uat_status {
+    AGXW_KERNEL_UAT_OK = 0,
+    AGXW_KERNEL_UAT_ERR_ARGUMENT = -1,
+    AGXW_KERNEL_UAT_ERR_PLATFORM_UNAVAILABLE = -2,
+    AGXW_KERNEL_UAT_ERR_NOT_CONFIGURED = -3,
+    AGXW_KERNEL_UAT_ERR_STATE = -4,
+    AGXW_KERNEL_UAT_ERR_NO_SPACE = -5,
+    AGXW_KERNEL_UAT_ERR_CONFLICT = -6,
+    AGXW_KERNEL_UAT_ERR_NOT_FOUND = -7,
+    AGXW_KERNEL_UAT_ERR_CORE = -8,
+    AGXW_KERNEL_UAT_ERR_PLATFORM = -9,
+    AGXW_KERNEL_UAT_ERR_ROLLBACK = -10,
+    AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED = -11
+};
+
+struct agxw_kernel_uat_page {
+    uint64_t physical_address;
+    uint64_t cpu_cookie;
+    uint64_t platform_cookie;
+};
+
+typedef int32_t (*agxw_kernel_uat_allocate_page_fn)(
+    void *context, uint32_t level, struct agxw_kernel_uat_page *out_page);
+typedef void (*agxw_kernel_uat_free_page_fn)(
+    void *context, const struct agxw_kernel_uat_page *page);
+typedef int32_t (*agxw_kernel_uat_read64_fn)(
+    void *context, const struct agxw_kernel_uat_page *page,
+    uint32_t offset, uint64_t *out_value);
+typedef int32_t (*agxw_kernel_uat_write64_fn)(
+    void *context, const struct agxw_kernel_uat_page *page,
+    uint32_t offset, uint64_t value);
+typedef void (*agxw_kernel_uat_sync_fn)(void *context);
+/* Optional resolver for externally owned page-table pages discovered while
+ * walking a root the mapper does not own (for example a VidMm TTBR0). The
+ * returned page is borrowed: the mapper may read/write it but never frees it. */
+typedef int32_t (*agxw_kernel_uat_resolve_page_fn)(
+    void *context, uint64_t physical_address,
+    struct agxw_kernel_uat_page *out_page);
+
+struct agxw_kernel_uat_ops {
+    void *context;
+    agxw_kernel_uat_allocate_page_fn allocate_page;
+    agxw_kernel_uat_free_page_fn free_page;
+    agxw_kernel_uat_read64_fn read64;
+    agxw_kernel_uat_write64_fn write64;
+    agxw_kernel_uat_sync_fn sync_tlbi;
+    agxw_kernel_uat_resolve_page_fn resolve_page;
+};
+
+struct agxw_kernel_uat_table {
+    struct agxw_kernel_uat_page page;
+    uint8_t level;
+    uint8_t in_use;
+    uint8_t owned;
+    uint8_t transaction_existing;
+    uint8_t transaction_deferred_free;
+};
+
+struct agxw_kernel_uat_mapping {
+    uint64_t device_address;
+    uint32_t page_count;
+    uint8_t in_use;
+};
+
+struct agxw_kernel_uat_mapper {
+    struct agxw_kernel_uat_ops ops;
+    struct agxw_kernel_uat_table tables[AGXW_KERNEL_UAT_MAX_TABLES];
+    struct agxw_kernel_uat_mapping mappings[AGXW_KERNEL_UAT_MAX_MAPPINGS];
+    uint64_t ttbr[2];
+    uint64_t allowed_start;
+    uint64_t allowed_limit;
+    int32_t platform_status;
+    uint32_t table_count;
+    uint32_t mapping_count;
+    uint8_t configured;
+    uint8_t transaction_active;
+    uint8_t recovery_required;
+};
+
+void agxw_kernel_uat_init(struct agxw_kernel_uat_mapper *mapper,
+                          const struct agxw_kernel_uat_ops *ops);
+
+int agxw_kernel_uat_configure(
+    struct agxw_kernel_uat_mapper *mapper,
+    const struct agxw_kernel_uat_page *ttbr0_root,
+    const struct agxw_kernel_uat_page *ttbr1_root,
+    uint64_t allowed_start, uint64_t allowed_limit);
+int agxw_kernel_uat_unconfigure(struct agxw_kernel_uat_mapper *mapper);
+
+/* Resolve one already-tracked table span to its platform CPU cookie. This is
+ * read-only and never imports or allocates a table; callers use it while the
+ * platform lock that serializes mapper mutation is held. */
+int agxw_kernel_uat_resolve_cpu_span(
+    const struct agxw_kernel_uat_mapper *mapper, uint64_t physical_address,
+    size_t size, uint64_t *cpu_cookie);
+
+/* journal_count must be at least page_count. Callers choose the allocation
+ * policy; the portable core never performs an unbounded hidden allocation. */
+int agxw_kernel_uat_map_pages(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    const uint64_t *physical_pages, uint32_t page_count,
+    const struct ntasi_agx_uat_prot *protection,
+    struct ntasi_agx_uat_path_snapshot *journal, size_t journal_count);
+int agxw_kernel_uat_unmap_pages(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    uint32_t page_count, struct ntasi_agx_uat_path_snapshot *journal,
+    size_t journal_count);
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif /* AGXW_KERNEL_UAT_H */

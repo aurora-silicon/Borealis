@@ -1,0 +1,139 @@
+; SPDX-License-Identifier: MIT
+;
+; AppleSdHost -- the J414s SD host controller FUNCTION driver.
+;
+; THIS PACKAGE AND drivers/AppleSdhc ARE MUTUALLY EXCLUSIVE.
+;
+; AppleSdhc is an upper FILTER that leaves inbox sdbus.sys as the function
+; driver.  This package REPLACES sdbus.sys.  Both claim the same hardware ID,
+; PCI\VEN_17A0&DEV_9755, so installing both means the higher DriverVer wins and
+; the loser's service is left registered but unbound -- a confusing state that
+; no capture distinguishes cleanly.  Install exactly one.  AppleSdhc remains
+; useful as a diagnostic instrument over the inbox stack; it cannot make the
+; inbox stack work, for the reasons in AppleSdHost.c's header.
+;
+; WHY THIS BINDS AS THE FUNCTION DRIVER AND HOW IT OUTRANKS sdbus
+;
+; sdbus.inf matches the COMPATIBLE id PCI\CC_080501.  This INF matches the
+; HARDWARE id PCI\VEN_17A0&DEV_9755, and a hardware-ID match always outranks a
+; compatible-ID match regardless of date or version, so no DriverVer race with
+; the inbox package is possible.  AddService carries flag 2
+; (SPSVCINST_ASSOCSERVICE), which is what makes AppleSdHost the function driver
+; rather than a filter -- the AppleSdhc package deliberately omits that flag
+; for the opposite reason.
+;
+; There is no Include/Needs of sdbus.inf here, and there must not be: pulling in
+; [SDHost.Services] would re-add sdbus as the associated service and the two
+; would fight over the same devnode.
+;
+; sdport.sys needs no AddService.  It ships inbox with no INF of its own and is
+; loaded by the kernel loader as an ordinary import of this image, the same way
+; every SoC SD miniport gets it.  It exports DllInitialize for exactly that
+; purpose.
+;
+; VERSION HISTORY
+;
+; 0.1.0.0 (08/06/2026): first revision.  Replaces inbox sdbus.sys because
+; sdbus cannot drive this part on this platform, for two independent reasons:
+;
+;   1. The GL9755 answers sub-word MMIO reads with all-ones and sdbus polls
+;      SOFTWARE_RESET (0x2F) as a byte, which is the measured 0xC00000A3.
+;      sdbus contains the correct dword-read/shift/mask path -- byte reader at
+;      .text+0x3050, halfword reader at .text+0x3158, both branching on flags
+;      bit 22 -- but that quirk is selected by the `CompatType` devnode value
+;      and the whole block is gated at VA 0x14001f1c8 on the device's bus-type
+;      GUID being GUID_BUS_TYPE_ACPI.  This reader is PCI-enumerated, so no
+;      registry value or filter can reach it.
+;   2. MSI never delivers on this platform and sdbus has no polled completion
+;      path for a PCI SD controller.
+;
+; This driver reads the aperture 32 bits wide unconditionally and completes
+; every request from a poll timer.  It transfers by PIO only; see
+; AppleSdHost.c's header for why the DMA path is deliberately not taken until
+; dart-apcie1's reset state has been read back.
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = SDHost
+ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
+Provider = %ProviderName%
+DriverVer = 08/06/2026,0.1.0.0
+CatalogFile = AppleSdHost.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleSdHost.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleSdHost.DeviceDesc% = AppleSdHost_Install, PCI\VEN_17A0&DEV_9755
+
+[AppleSdHost_Install.NT]
+CopyFiles = AppleSdHost_CopyFiles
+AddReg = AppleSdHost_Breadcrumb_Driver
+
+[AppleSdHost_CopyFiles]
+AppleSdHost.sys
+
+[AppleSdHost_Install.NT.HW]
+AddReg = AppleSdHost_DeviceParameters
+AddReg = AppleSdHost_Breadcrumb_HW
+
+[AppleSdHost_DeviceParameters]
+; sdbus.inf writes this on its own devnodes; keep it so the slot is described
+; the same way in Device Manager.
+HKR,,"UINumberDescFormat",,%SDHostSlot%
+;
+; NO "Interrupt Management\Affinity Policy" AddReg.  Measured on hardware
+; through the AppleSdhc filter at 0.2.0.0 and 0.3.0.0: DevicePolicy 2 and
+; DevicePolicy 3 BOTH produced code 12 on this devnode, and with no policy set
+; at all the arbiter already grants a single-processor translated mask
+; (affinity 0x200 of an active 0x3ff).  Asking for anything here has only ever
+; made it worse.  See drivers/AppleSdhc/AppleSdhc.inx 0.4.0.0.
+;
+; MSISupported is left alone for the same reason it stopped mattering: this
+; driver never waits on an interrupt.  Whatever PnP grants, the poll timer is
+; the completion path.
+
+[AppleSdHost_Install.NT.Services]
+AddService = AppleSdHost, 2, AppleSdHost_Service
+
+[AppleSdHost_Service]
+DisplayName = %AppleSdHost.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleSdHost.sys
+LoadOrderGroup = System Bus Extender
+AddReg = AppleSdHost_ServiceParameters
+
+[AppleSdHost_ServiceParameters]
+; The completion drain's period, in milliseconds.  The driver clamps this to
+; [1, 50] and REFUSES zero: on a device whose only completion path is this
+; timer, a zero interval is not "poll continuously", it is "never complete
+; anything".  This project has already lost a driver to a poll interval that
+; was allowed to be zero.
+HKR,"Parameters","NtasiSdHostPollIntervalMs",0x00010001,1
+
+[AppleSdHost_Breadcrumb_Driver]
+HKR,,"NtasiSdHostInstallSection",0x00010001,0x00010000
+HKLM,"SOFTWARE\NTASP\AppleSdHost","PackageVersion",0x00010001,0x00010000
+
+[AppleSdHost_Breadcrumb_HW]
+HKR,,"NtasiSdHostHwSection",0x00010001,0x00010000
+
+[Strings]
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple SD host controller"
+SDHostSlot = "SD Host Slot %1!u!"
+AppleSdHost.DeviceDesc = "Genesys Logic GL9755 SD Host Controller (Aurora Silicon)"
+AppleSdHost.ServiceDesc = "Aurora Silicon SD host controller miniport"

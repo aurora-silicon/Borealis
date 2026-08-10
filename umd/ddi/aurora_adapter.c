@@ -72,6 +72,9 @@ AuroraGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
 
     (void)hAdapter;
 
+    AURORA_UMD_DIAG_TRACE("GetSupportedVersions",
+                          pSupportedDDIInterfaceVersions != NULL);
+
     if (puEntries == NULL)
         return E_INVALIDARG;
 
@@ -151,6 +154,9 @@ AuroraGetCaps(D3D10DDI_HADAPTER hAdapter, CONST D3D10_2DDIARG_GETCAPS *pData)
 {
     (void)hAdapter;
     (void)AuroraWriteCaps;   /* used once a real payload is reported */
+
+    AURORA_UMD_DIAG_TRACE("GetCaps.Type", pData ? (unsigned long)pData->Type
+                                                : 0xfffffffful);
 
     if (pData == NULL || pData->pData == NULL)
         return E_INVALIDARG;
@@ -241,6 +247,9 @@ AuroraOpenAdapterCommon(D3D10DDIARG_OPENADAPTER *pOpenData, BOOL is10_2)
 HRESULT APIENTRY
 OpenAdapter10(D3D10DDIARG_OPENADAPTER *pOpenData)
 {
+    AURORA_UMD_DIAG_TRACE("OpenAdapter10",
+                          pOpenData ? pOpenData->Interface : 0);
+
     if (pOpenData == NULL)
         return E_INVALIDARG;
 
@@ -261,7 +270,12 @@ OpenAdapter10(D3D10DDIARG_OPENADAPTER *pOpenData)
 HRESULT APIENTRY
 OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
 {
-    HRESULT hr = AuroraOpenAdapterCommon(pOpenData, TRUE);
+    HRESULT hr;
+
+    AURORA_UMD_DIAG_TRACE("OpenAdapter10_2",
+                          pOpenData ? pOpenData->Interface : 0);
+
+    hr = AuroraOpenAdapterCommon(pOpenData, TRUE);
 
     if (SUCCEEDED(hr)) {
         pOpenData->pAdapterFuncs_2->pfnGetSupportedVersions =

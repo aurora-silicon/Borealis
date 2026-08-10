@@ -157,6 +157,17 @@ struct ntasi_agx_uat_prot {
     uint8_t ng;      /* 0 or 1 */
 };
 
+/*
+ * Canonical user-VM protection class used by Linux Asahi and AppleAgxGpu.
+ * AGX's AP/UXN/PXN fields form a combined GPU/firmware permission matrix;
+ * they are not the conventional ARM execute-never controls their names might
+ * suggest. User mappings are host-owned, ASID-local, Shared/uncached memory
+ * (AttrIndex 2), and deliberately inaccessible to firmware. A caller that
+ * asks for neither read nor write retains Asahi's read-only default.
+ */
+int ntasi_agx_uat_user_protection(bool read, bool write,
+                                  struct ntasi_agx_uat_prot *prot_out);
+
 /* Current Linux Asahi mmu.rs firmware-shared layouts. These are plain
  * volatile fields here; the OS wrapper supplies atomic ordering. There are
  * 65 flush slots (contexts 0..64 inclusive) even though the TTBAT has 64
@@ -254,12 +265,17 @@ typedef int (*ntasi_agx_read64_fn)(void *ctx, uint64_t pa, uint64_t *out);
 typedef int (*ntasi_agx_write64_fn)(void *ctx, uint64_t pa, uint64_t value);
 typedef int (*ntasi_agx_alloc_pt_page_fn)(void *ctx, unsigned level, uint64_t *pa_out);
 typedef void (*ntasi_agx_free_pt_page_fn)(void *ctx, uint64_t pa);
+typedef bool (*ntasi_agx_owns_pt_page_fn)(void *ctx, uint64_t pa);
 
 struct ntasi_agx_uat_pt_ops {
     ntasi_agx_read64_fn read64;
     ntasi_agx_write64_fn write64;
     ntasi_agx_alloc_pt_page_fn alloc_page;
     ntasi_agx_free_pt_page_fn free_page;
+    /* Optional for trees shared with an external page-table owner. NULL
+     * retains the original contract that every lower-level page is owned by
+     * this backend. A false result preserves the borrowed table itself. */
+    ntasi_agx_owns_pt_page_fn owns_page;
 };
 
 /* Raw descriptor-path journal used to make a caller's multi-page operation
@@ -289,8 +305,9 @@ int ntasi_agx_uat_restore_path(const struct ntasi_agx_uat_pt_ops *ops, void *ctx
  * page-table memory only; the caller must perform the architecture-specific
  * barrier/TLBI and firmware handoff protocol before reporting completion.
  * map_page allocates L2/L3 tables on demand and rolls new tables back on any
- * failure. unmap_page is idempotent for an absent leaf and reclaims empty
- * L3/L2 tables. */
+ * failure. unmap_page is idempotent for an absent leaf, reclaims empty owned
+ * L3/L2 tables even when the leaf was already cleared, and preserves empty
+ * borrowed tables when owns_page reports false. */
 int ntasi_agx_uat_map_page(const struct ntasi_agx_uat_params *p,
                            const struct ntasi_agx_uat_pt_ops *ops, void *ctx,
                            const uint64_t ttbr[2], uint64_t va, uint64_t pa,

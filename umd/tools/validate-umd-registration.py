@@ -45,25 +45,57 @@ ADDREG = re.compile(
 )
 
 
+# A DriverStore-relative runtime dirid, e.g. the %13% in %13%\AuroraD3D11.dll.
+# The shipping INF (drivers/AppleAgxWddm/AppleAgxWddm.inx) uses this form
+# deliberately -- a bare filename resolves against a directory the driver does
+# not control -- and the miniport's own gate
+# (drivers/AppleAgxWddm/tests/check-inf-umd-registration.py) REQUIRES it.  This
+# validator therefore accepts it and compares the trailing filename.
+DIRID_PREFIX = re.compile(r"^%\d+%\\")
+
+
 def split_entries(data: str) -> list[str] | None:
-    """Split an INF value list into its quoted strings."""
-    out: list[str] = []
+    """Split an INF value list into entries.
+
+    Accepts both the quoted form ("AuroraD3D11.dll") and the bare token form
+    (%13%\\AuroraD3D11.dll).  Returns None only for malformed input (an
+    unterminated quote), which genuinely cannot be checked.
+    """
+    fields: list[str] = []
+    field = ""
+    in_quotes = False
     i = 0
     while i < len(data):
         c = data[i]
-        if c in " \t,":
-            i += 1
-            continue
-        if c == ";":
+        if in_quotes:
+            if c == '"':
+                in_quotes = False
+            else:
+                field += c
+        elif c == '"':
+            in_quotes = True
+        elif c == ",":
+            fields.append(field.strip())
+            field = ""
+        elif c == ";":
             break                      # trailing comment
-        if c != '"':
-            return None                # unquoted token: not a form we check
-        j = data.find('"', i + 1)
-        if j < 0:
-            return None
-        out.append(data[i + 1:j])
-        i = j + 1
-    return out
+        else:
+            field += c
+        i += 1
+    if in_quotes:
+        return None                    # unterminated quote: malformed
+    fields.append(field.strip())
+    # A trailing run of empty fields is indistinguishable from trailing commas;
+    # only strip the final field if it is empty AND the list is otherwise
+    # non-empty, so "a,b," parses as [a, b] but "" still yields [""].
+    if len(fields) > 1 and fields[-1] == "":
+        fields.pop()
+    return fields
+
+
+def entry_filename(entry: str) -> str:
+    """The filename an entry names, with any %13%-style dirid prefix removed."""
+    return DIRID_PREFIX.sub("", entry)
 
 
 def check_value(label: str, entries: list[str], driver: str,
@@ -103,10 +135,14 @@ def check_value(label: str, entries: list[str], driver: str,
 
     for idx in indices:
         if idx < len(effective):
-            if effective[idx].lower() != driver.lower():
+            # Compare the filename only: %13%\AuroraD3D11.dll and
+            # "AuroraD3D11.dll" register the same file, and the dirid form is
+            # the one the shipping INF prefers (see DIRID_PREFIX above).
+            if entry_filename(effective[idx]).lower() != driver.lower():
                 problems.append(
                     f"{label}: index {idx} ({INDEX_LABELS.get(idx, idx)}) is "
-                    f"{effective[idx]!r}, expected {driver!r}."
+                    f"{effective[idx]!r}, expected {driver!r} "
+                    f"(a %13%\\ prefix is accepted)."
                 )
 
     return problems
@@ -170,7 +206,9 @@ def main() -> int:
         print(f"  {label}: {len(entries)} listed entr"
               f"{'y' if len(entries) == 1 else 'ies'}: [{shown}]")
         problems.extend(check_value(label, entries, expected, indices))
-        seen_values[label.lower()] = [e for e in entries if e != ""][:1]
+        seen_values[label.lower()] = [
+            entry_filename(e).lower() for e in entries if e != ""
+        ][:1]
 
     print()
     if found == 0:

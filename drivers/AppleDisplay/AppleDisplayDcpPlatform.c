@@ -21,13 +21,13 @@ NTSTATUS AppleDisplayDcpPlatformPrepare(
     _Out_ PAPPLE_DISPLAY_DCP_PLATFORM Platform)
 {
     struct asi_disp_dcp_memory_resource
-        Memory[ASI_DISP_DCP_RESOURCE_COUNT];
+        Memory[ASI_DISP_DCP_MEMORY_RESOURCE_COUNT];
+    struct asi_disp_dcp_resource_inventory Inventory;
     uint32_t Interrupts[ASI_DISP_DCP_INTERRUPT_COUNT];
     SIZE_T MemoryCount = 0;
     SIZE_T InterruptCount = 0;
     ULONG FullIndex;
     int CoreStatus;
-    SIZE_T Role;
 
     if (Platform == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -49,7 +49,7 @@ NTSTATUS AppleDisplayDcpPlatformPrepare(
                 &Full->PartialResourceList.PartialDescriptors[PartialIndex];
 
             if (Descriptor->Type == CmResourceTypeMemory) {
-                if (MemoryCount >= ASI_DISP_DCP_RESOURCE_COUNT ||
+                if (MemoryCount >= ASI_DISP_DCP_MEMORY_RESOURCE_COUNT ||
                     Descriptor->u.Memory.Start.QuadPart < 0) {
                     return STATUS_DEVICE_CONFIGURATION_ERROR;
                 }
@@ -72,10 +72,50 @@ NTSTATUS AppleDisplayDcpPlatformPrepare(
         return STATUS_NOT_FOUND;
     }
     CoreStatus = asi_disp_dcp_resources_validate(
-        Memory, MemoryCount, Interrupts, InterruptCount, &Platform->Inventory);
+        Memory, MemoryCount, Interrupts, InterruptCount, &Inventory);
     if (CoreStatus != ASI_DISP_DCP_RESOURCE_OK) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    return AppleDisplayDcpPlatformPrepareInventory(&Inventory, Platform);
+}
+
+NTSTATUS AppleDisplayDcpPlatformPrepareInventory(
+    _In_ const struct asi_disp_dcp_resource_inventory *Inventory,
+    _Out_ PAPPLE_DISPLAY_DCP_PLATFORM Platform)
+{
+    struct asi_disp_dcp_memory_resource
+        memory[ASI_DISP_DCP_MEMORY_RESOURCE_COUNT];
+    struct asi_disp_dcp_resource_inventory validated;
+    uint32_t interrupts[ASI_DISP_DCP_INTERRUPT_COUNT];
+    SIZE_T memory_count;
+    SIZE_T interrupt_count;
+    SIZE_T Role;
+    int CoreStatus;
+
+    if (Inventory == NULL || Platform == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    memory_count = ASI_DISP_DCP_RESOURCE_COUNT;
+    for (Role = 0; Role < ASI_DISP_DCP_RESOURCE_COUNT; Role++) {
+        memory[Role] = Inventory->memory[Role];
+    }
+    if (Inventory->boot_framebuffer_present) {
+        memory[memory_count++] = Inventory->boot_framebuffer;
+    }
+    interrupt_count = Inventory->interrupts_ready
+                          ? ASI_DISP_DCP_INTERRUPT_COUNT
+                          : 0u;
+    for (Role = 0; Role < interrupt_count; Role++) {
+        interrupts[Role] = Inventory->interrupts[Role];
+    }
+    CoreStatus = asi_disp_dcp_resources_validate(
+        memory, memory_count, interrupts, interrupt_count, &validated);
+    if (CoreStatus != ASI_DISP_DCP_RESOURCE_OK) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    RtlZeroMemory(Platform, sizeof(*Platform));
+    Platform->Inventory = validated;
     for (Role = 0; Role < ASI_DISP_DCP_RESOURCE_COUNT; Role++) {
         Platform->Mmio[Role].PhysicalAddress.QuadPart =
             (LONGLONG)Platform->Inventory.memory[Role].start;

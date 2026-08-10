@@ -1,0 +1,268 @@
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -40,6 +40,29 @@
+ #include "agx_bo.h"
+ #include "layout.h"
+ 
++/* GPU virtual-address reservations are owned by dxgkrnl's process/adapter
++ * address space, not by an individual D3DKMT device.  Vulkan keeps a
++ * physical-device winsys alive while creating one or more logical-device
++ * winsyses, so blindly reserving the fixed Honeykrisp layout for every
++ * winsys collides with the first reservation.  Keep an exact process-local
++ * lease keyed by adapter LUID and release it only after the last winsys.
++ *
++ * A partially failed last release is retained with a per-range mask.  The
++ * next acquire repairs only the missing ranges before publishing a new
++ * reference, so a FreeGpuVirtualAddress failure cannot turn into an ABA hole.
++ */
++struct agx_d3dkmt_va_lease {
++   struct agx_kmt_luid luid;
++   struct agx_d3dkmt_va_range ranges[2];
++   uint32_t range_count;
++   uint32_t reserved_mask;
++   uint32_t references;
++   struct agx_d3dkmt_va_lease *next;
++};
++
++static SRWLOCK agx_d3dkmt_va_lease_lock = SRWLOCK_INIT;
++static struct agx_d3dkmt_va_lease *agx_d3dkmt_va_leases;
++
+ /* The mirrored constants in agx_d3dkmt_core.h must equal the real ones. This
+  * is the tripwire that keeps the Mesa-free core honest. */
+ static_assert(AGX_D3DKMT_BIND_UNBIND == DRM_ASAHI_BIND_UNBIND, "BIND_UNBIND");
+@@ -1401,8 +1424,192 @@
+    }
+ 
+    return agx_d3dkmt_wait_paging(ws, reserve.PagingFenceValue);
++}
++
++static bool
++d3dkmt_luid_equal(struct agx_kmt_luid a, struct agx_kmt_luid b)
++{
++   return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
++}
++
++static bool
++d3dkmt_ranges_equal(const struct agx_d3dkmt_va_lease *lease,
++                    const struct agx_d3dkmt_va_range *ranges, uint32_t count)
++{
++   if (lease->range_count != count)
++      return false;
++
++   for (uint32_t i = 0; i < count; ++i) {
++      if (lease->ranges[i].base != ranges[i].base ||
++          lease->ranges[i].size != ranges[i].size)
++         return false;
++   }
++
++   return true;
++}
++
++static int
++d3dkmt_free_va_range(struct agx_d3dkmt_winsys *ws,
++                     const struct agx_d3dkmt_va_range *range)
++{
++   struct agx_kmt_freegpuva free_va = {
++      .hAdapter = ws->adapter,
++      .BaseAddress = range->base,
++      .Size = range->size,
++   };
++   agx_kmt_status st = ws->fns.FreeGpuVirtualAddress(&free_va);
++
++   if (!AGX_KMT_SUCCESS(st)) {
++      fprintf(stderr,
++              "D3DKMTFreeGpuVirtualAddress(0x%llx, 0x%llx) failed "
++              "status=0x%08x\n",
++              (unsigned long long)range->base,
++              (unsigned long long)range->size, (unsigned)st);
++      return agx_d3dkmt_fail(st);
++   }
++
++   return 0;
++}
++
++static int
++d3dkmt_acquire_va_lease(struct agx_d3dkmt_winsys *ws,
++                        const struct agx_d3dkmt_va_range *ranges,
++                        uint32_t count)
++{
++   struct agx_d3dkmt_va_lease **link;
++   struct agx_d3dkmt_va_lease *lease;
++   uint32_t acquired_mask = 0;
++   int saved_errno = 0;
++
++   if (count == 0 || count > ARRAY_SIZE(ws->va)) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   AcquireSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++   for (link = &agx_d3dkmt_va_leases; *link != NULL;
++        link = &(*link)->next) {
++      if (d3dkmt_luid_equal((*link)->luid, ws->luid))
++         break;
++   }
++
++   lease = *link;
++   if (lease != NULL) {
++      if (!d3dkmt_ranges_equal(lease, ranges, count) ||
++          lease->references != 0) {
++         if (!d3dkmt_ranges_equal(lease, ranges, count)) {
++            ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++            errno = EINVAL;
++            return -1;
++         }
++
++         lease->references++;
++         memcpy(ws->va, ranges, count * sizeof(ranges[0]));
++         ws->va_count = count;
++         ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++         return 0;
++      }
++   } else {
++      lease = calloc(1, sizeof(*lease));
++      if (lease == NULL) {
++         ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++         errno = ENOMEM;
++         return -1;
++      }
++      lease->luid = ws->luid;
++      lease->range_count = count;
++      memcpy(lease->ranges, ranges, count * sizeof(ranges[0]));
++      lease->next = agx_d3dkmt_va_leases;
++      agx_d3dkmt_va_leases = lease;
++   }
++
++   /* references==0 means a prior final release either completed or retained
++    * only the ranges whose free failed. Rebuild the missing subset exactly. */
++   for (uint32_t i = 0; i < count; ++i) {
++      const uint32_t bit = 1u << i;
++      if ((lease->reserved_mask & bit) != 0)
++         continue;
++      if (d3dkmt_reserve(ws, ranges[i].base, ranges[i].size)) {
++         saved_errno = errno;
++         goto rollback;
++      }
++      lease->reserved_mask |= bit;
++      acquired_mask |= bit;
++   }
++
++   lease->references = 1;
++   memcpy(ws->va, ranges, count * sizeof(ranges[0]));
++   ws->va_count = count;
++   ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++   return 0;
++
++rollback:
++   for (uint32_t i = 0; i < count; ++i) {
++      const uint32_t bit = 1u << i;
++      if ((acquired_mask & bit) != 0 &&
++          d3dkmt_free_va_range(ws, &ranges[i]) == 0)
++         lease->reserved_mask &= ~bit;
++   }
++   if (lease->reserved_mask == 0) {
++      for (link = &agx_d3dkmt_va_leases; *link != NULL;
++           link = &(*link)->next) {
++         if (*link == lease) {
++            *link = lease->next;
++            break;
++         }
++      }
++      free(lease);
++   }
++   ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++   errno = saved_errno;
++   return -1;
+ }
+ 
++static void
++d3dkmt_release_va_lease(struct agx_d3dkmt_winsys *ws)
++{
++   struct agx_d3dkmt_va_lease **link;
++   struct agx_d3dkmt_va_lease *lease;
++
++   if (ws->va_count == 0)
++      return;
++
++   AcquireSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++   for (link = &agx_d3dkmt_va_leases; *link != NULL;
++        link = &(*link)->next) {
++      if (d3dkmt_luid_equal((*link)->luid, ws->luid))
++         break;
++   }
++   lease = *link;
++   if (lease == NULL || !d3dkmt_ranges_equal(lease, ws->va, ws->va_count) ||
++       lease->references == 0) {
++      fprintf(stderr, "D3DKMT GPUVA lease invariant failure\n");
++      ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++      ws->va_count = 0;
++      return;
++   }
++
++   lease->references--;
++   if (lease->references != 0) {
++      ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++      ws->va_count = 0;
++      return;
++   }
++
++   for (uint32_t i = 0; i < lease->range_count; ++i) {
++      const uint32_t bit = 1u << i;
++      if ((lease->reserved_mask & bit) != 0 &&
++          d3dkmt_free_va_range(ws, &lease->ranges[i]) == 0)
++         lease->reserved_mask &= ~bit;
++   }
++   if (lease->reserved_mask == 0) {
++      *link = lease->next;
++      free(lease);
++   }
++   ReleaseSRWLockExclusive(&agx_d3dkmt_va_lease_lock);
++   ws->va_count = 0;
++}
++
+ static int
+ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
+ {
+@@ -1442,24 +1649,8 @@
+       return -1;
+    }
+ 
+-   for (uint32_t i = 0; i < n; ++i) {
+-      if (d3dkmt_reserve(ws, ranges[i].base, ranges[i].size)) {
+-         /* Roll back anything already taken so a retry is clean. */
+-         for (uint32_t j = 0; j < i; ++j) {
+-            struct agx_kmt_freegpuva f = {
+-               .hAdapter = ws->adapter,
+-               .BaseAddress = ranges[j].base,
+-               .Size = ranges[j].size,
+-            };
+-            ws->fns.FreeGpuVirtualAddress(&f);
+-         }
+-         return -1;
+-      }
+-   }
+-
+-   ws->va_count = n;
+-   for (uint32_t i = 0; i < n; ++i)
+-      ws->va[i] = ranges[i];
++   if (d3dkmt_acquire_va_lease(ws, ranges, n))
++      return -1;
+ 
+    /*
+     * CONTRACT.md SS3.3: AGX_BO_EXEC is a MAPPING protection, not an
+@@ -1945,14 +2136,7 @@
+       ws->va_fence = 0;
+    }
+ 
+-   for (uint32_t i = 0; i < ws->va_count; ++i) {
+-      struct agx_kmt_freegpuva fva = {
+-         .hAdapter = ws->adapter,
+-         .BaseAddress = ws->va[i].base,
+-         .Size = ws->va[i].size,
+-      };
+-      ws->fns.FreeGpuVirtualAddress(&fva);
+-   }
++   d3dkmt_release_va_lease(ws);
+ 
+    struct agx_kmt_destroypagingqueue dpq = {.hPagingQueue = ws->paging_queue};
+    ws->fns.DestroyPagingQueue(&dpq);

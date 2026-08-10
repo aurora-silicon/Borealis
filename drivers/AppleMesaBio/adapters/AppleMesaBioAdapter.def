@@ -1,0 +1,12 @@
+; SPDX-License-Identifier: MIT
+;
+; WbioSrvc locates each adapter by export name, which is why one binary can host
+; all three: the names do not collide. The INF simply lists this DLL for
+; SensorAdapterBinary, EngineAdapterBinary and StorageAdapterBinary alike.
+
+LIBRARY AppleMesaBioAdapter
+
+EXPORTS
+    WbioQuerySensorInterface
+    WbioQueryEngineInterface
+    WbioQueryStorageInterface

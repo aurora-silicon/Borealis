@@ -19,7 +19,26 @@ Signature = "$WINDOWS NT$"
 Class = MEDIA
 ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 07/30/2026,0.1.0.0
+; GENERATED PER BUILD by build-macos.sh -- do NOT replace this with a literal.
+;
+; `pnputil /add-driver` and `dism /Add-Driver` will NOT replace a package in the
+; driver store whose DriverVer is unchanged. MEASURED on AppleBcmWifi
+; 2026-07-31: its INF gained an AddReg, was deployed twice with DriverVer still
+; 07/30/2026,0.5.0.0, and Windows kept serving the OLD package through an
+; uninstall and rescan -- so the machine was tested against a binary nobody
+; believed was running. A stale DriverVer with changed .sys bytes is the single
+; most expensive failure mode in this workflow, because every symptom it
+; produces is attributed to the code you think you just deployed.
+;
+; The generated value is strictly monotonic: field 3 is days since 2026-01-01
+; and field 4 is minutes since midnight, so any two builds more than a minute
+; apart compare correctly and Windows always takes the newer package.
+;
+; Never work around a stale package with `pnputil /delete-driver` first --
+; Windows falls back to an older store package and you test a stale binary
+; while believing it is new. A plain `/add-driver /install` with a bumped
+; DriverVer is the safe form.
+DriverVer = $DRIVERVER$
 CatalogFile = AppleAopAudio.cat
 PnpLockdown = 1
 
@@ -62,11 +81,30 @@ ServiceBinary = %13%\AppleAopAudio.sys
 ;   2 FORCE_COLD    always patch the bootargs and set CPU_RUN
 ;   3 PROBE_ONLY    take the five measurements, write nothing, stop
 ;
-; AUTO is shipped.  PROBE_ONLY is the setting for the one boot that answers
-; "was the AOP already running when Windows started?" with certainty; see
-; drivers/AppleAopAudio/README.md, "The two open questions".
+; PROBE_ONLY (3) IS SHIPPED, AND CHANGING IT IS A DELIBERATE ACT.
+;
+; This driver has never executed on hardware.  Its first boot is therefore the
+; one boot most likely to end in a data abort, and a machine that will not boot
+; costs several recovery boots to get back.  PROBE_ONLY takes the five
+; measurements and writes NOTHING -- no CPU_CONTROL, no bootargs, no mailbox
+; traffic -- so the first boot can only prove that the devnode enumerates, the
+; four windows map and aop_dart is in bypass.  Those are exactly the facts that
+; must hold before a write is worth attempting, and none of them requires one.
+;
+; This is not defensive by default.  It is defensive for the FIRST boot only:
+; once a probe-only boot has come back clean, raise this to 0 (AUTO) and
+; reinstall for the cold bring-up.  m1n1 measured CPU_CONTROL = 0x00000000 on
+; 2026-08-05, so the core is NOT running and AUTO will take the COLD path --
+; i.e. it will patch the bootargs and set CPU_RUN.  Expect that, and expect the
+; persisted Stage to reach BRINGUP (4) before it does.
+;
+; Asahi's aop.rs start_cpu() is an unconditional read-modify-write that never
+; tests the bit (aop.rs:804-806), so a stopped core is the case it handles --
+; whatever breaks AOP probe on J414 under Linux, it is not "nobody started the
+; core".  Do not assume this driver inherits that bug, and do not assume it
+; escapes it either; the probe boot is what tells us which.
 [AppleAopAudio_Install.NT.AddReg]
-HKR,, BootPolicy, %REG_DWORD%, 0
+HKR,, BootPolicy, %REG_DWORD%, 3
 
 [AppleAopAudio_Install.NT.Wdf]
 KmdfService = AppleAopAudio, AppleAopAudio_Wdf

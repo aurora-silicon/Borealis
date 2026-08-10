@@ -1,0 +1,1214 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * NT platform for core/agxw_uat_backend: contiguous 16 KiB TTBR0 roots,
+ * firmware handoff serialization, atomic TTBAT publication and ASID TLBI.
+ *
+ * Nothing here discovers or maps hardware. The aperture stage supplies exact
+ * TTBAT/handoff extents; the context-0 stage below then performs the bounded
+ * firmware handshake, owns slot zero and enables user-ASID root creation.
+ */
+
+#include "AppleAgxWddm.h"
+
+#define AGXW_ARM64_TLBI_ASIDE1OS ARM64_SYSINSTR(1, 0, 8, 1, 2)
+#define AGXW_KERNEL_UAT_JOURNAL_TAG 'JKWA'
+#define AGXW_USER_UAT_STATE_TAG 'SUWA'
+#define AGXW_USER_UAT_JOURNAL_TAG 'JUWA'
+
+struct _AGXW_USER_UAT_STATE {
+    PAGXW_DEVICE Device;
+    struct agxw_kernel_uat_ops Ops;
+    struct agxw_kernel_uat_mapper Mapper;
+    uint64_t RootPhysicalAddress;
+    BOOLEAN Configured;
+};
+
+#pragma intrinsic(__sys)
+
+static BOOLEAN AgxwUatSharedExtentsValid(const PAGXW_ADAPTER Adapter)
+{
+    SIZE_T ttbat_required =
+        (SIZE_T)NTASI_AGX_UAT_NUM_CONTEXTS *
+        sizeof(struct ntasi_agx_uat_slot_ttbs);
+
+    return Adapter != NULL && Adapter->UatTtbat != NULL &&
+           Adapter->UatHandoff != NULL &&
+           Adapter->UatTtbatLength >= ttbat_required &&
+           Adapter->UatHandoffLength >=
+               sizeof(struct ntasi_agx_uat_handoff);
+}
+
+static int32_t AgxwUatAllocateRoot(
+    void *Context,
+    uint32_t VmId,
+    uint32_t Level,
+    struct agxw_uat_page *OutPage)
+{
+    PHYSICAL_ADDRESS low;
+    PHYSICAL_ADDRESS high;
+    PHYSICAL_ADDRESS boundary;
+    PHYSICAL_ADDRESS physical;
+    PVOID virtual_address;
+
+    AGXW_UNUSED(Context);
+    if (VmId > AGXW_VM_MAX_USER_CONTEXTS || Level < 1u || Level > 3u ||
+        OutPage == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+
+    low.QuadPart = 0;
+    high.QuadPart = 0x0000ffffffffffffull;
+    boundary.QuadPart = NTASI_AGX_UAT_PAGE_SIZE;
+    virtual_address = MmAllocateContiguousMemorySpecifyCache(
+        NTASI_AGX_UAT_PAGE_SIZE, low, high, boundary, MmCached);
+    if (virtual_address == NULL) {
+        return (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    physical = MmGetPhysicalAddress(virtual_address);
+    if (physical.QuadPart <= 0 ||
+        ((uint64_t)physical.QuadPart &
+         (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
+        ((uint64_t)physical.QuadPart >> 48) != 0u) {
+        MmFreeContiguousMemorySpecifyCache(
+            virtual_address, NTASI_AGX_UAT_PAGE_SIZE, MmCached);
+        return (int32_t)STATUS_DATATYPE_MISALIGNMENT;
+    }
+
+    RtlZeroMemory(virtual_address, NTASI_AGX_UAT_PAGE_SIZE);
+    RtlZeroMemory(OutPage, sizeof(*OutPage));
+    OutPage->physical_address = (uint64_t)physical.QuadPart;
+    OutPage->cpu_cookie = (uint64_t)(ULONG_PTR)virtual_address;
+    return 0;
+}
+
+static VOID AgxwUatFreeRoot(
+    void *Context,
+    uint32_t VmId,
+    const struct agxw_uat_page *Page)
+{
+    AGXW_UNUSED(Context);
+    AGXW_UNUSED(VmId);
+    if (Page == NULL || Page->cpu_cookie == 0u) {
+        return;
+    }
+    MmFreeContiguousMemorySpecifyCache(
+        (PVOID)(ULONG_PTR)Page->cpu_cookie,
+        NTASI_AGX_UAT_PAGE_SIZE,
+        MmCached);
+}
+
+static NTSTATUS AgxwUatHandoffLockRaw(PAGXW_ADAPTER Adapter)
+{
+    volatile struct ntasi_agx_uat_handoff *handoff;
+    ULONGLONG deadline;
+
+    if (!AgxwUatSharedExtentsValid(Adapter)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    handoff = Adapter->UatHandoff;
+
+    /* Same two-party Dekker protocol used by current Asahi mem.rs and the
+     * existing KMDF path. One second is a terminal firmware-handoff failure,
+     * not an unbounded wait. */
+    deadline = KeQueryInterruptTime() + 10ull * 1000ull * 1000ull;
+    handoff->lock_ap = 1;
+    KeMemoryBarrier();
+    while (handoff->lock_fw != 0u) {
+        if (handoff->turn != 0u) {
+            handoff->lock_ap = 0;
+            KeMemoryBarrier();
+            while (handoff->turn != 0u) {
+                if (KeQueryInterruptTime() >= deadline) {
+                    return STATUS_IO_TIMEOUT;
+                }
+                YieldProcessor();
+            }
+            handoff->lock_ap = 1;
+            KeMemoryBarrier();
+        }
+        if (KeQueryInterruptTime() >= deadline) {
+            handoff->lock_ap = 0;
+            KeMemoryBarrier();
+            return STATUS_IO_TIMEOUT;
+        }
+        YieldProcessor();
+    }
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwUatHandoffLock(PAGXW_ADAPTER Adapter)
+{
+    if (!AgxwUatSharedExtentsValid(Adapter) ||
+        Adapter->UatHandoff->magic_ap != NTASI_AGX_UAT_PPL_MAGIC ||
+        Adapter->UatHandoff->magic_fw != NTASI_AGX_UAT_PPL_MAGIC) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    return AgxwUatHandoffLockRaw(Adapter);
+}
+
+static VOID AgxwUatHandoffUnlock(PAGXW_ADAPTER Adapter)
+{
+    Adapter->UatHandoff->turn = 1;
+    KeMemoryBarrier();
+    Adapter->UatHandoff->lock_ap = 0;
+}
+
+static int32_t AgxwUatPublish(void *Context, uint32_t VmId,
+                              uint64_t Ttbr0, uint64_t Ttbr1)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    volatile struct ntasi_agx_uat_slot_ttbs *slot;
+    uint64_t physical;
+    uint16_t asid;
+    NTSTATUS status;
+
+    if (adapter == NULL || !adapter->FirmwareBooted ||
+        !AgxwUatSharedExtentsValid(adapter) ||
+        ntasi_agx_uat_ttbr_decode(Ttbr0, &physical, &asid) !=
+            NTASI_AGX_UAT_OK ||
+        asid != (uint16_t)VmId ||
+        ntasi_agx_uat_ttbr_decode(Ttbr1, &physical, &asid) !=
+            NTASI_AGX_UAT_OK ||
+        asid != (uint16_t)VmId) {
+        return (int32_t)STATUS_DEVICE_NOT_READY;
+    }
+
+    status = AgxwUatHandoffLock(adapter);
+    if (!NT_SUCCESS(status)) {
+        return (int32_t)status;
+    }
+    if (adapter->UatHandoff->cur_slot == VmId) {
+        AgxwUatHandoffUnlock(adapter);
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+    slot = &adapter->UatTtbat[VmId];
+    (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb0,
+                                (LONG64)Ttbr0);
+    (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb1,
+                                (LONG64)Ttbr1);
+    AgxwUatHandoffUnlock(adapter);
+    return 0;
+}
+
+static int32_t AgxwUatUnpublish(void *Context, uint32_t VmId)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    volatile struct ntasi_agx_uat_slot_ttbs *slot;
+    NTSTATUS status;
+
+    if (adapter == NULL || !adapter->FirmwareBooted ||
+        !AgxwUatSharedExtentsValid(adapter) || VmId == 0u ||
+        VmId > AGXW_VM_MAX_USER_CONTEXTS) {
+        return (int32_t)STATUS_DEVICE_NOT_READY;
+    }
+    status = AgxwUatHandoffLock(adapter);
+    if (!NT_SUCCESS(status)) {
+        return (int32_t)status;
+    }
+    if (adapter->UatHandoff->cur_slot == VmId) {
+        AgxwUatHandoffUnlock(adapter);
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+    slot = &adapter->UatTtbat[VmId];
+    (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb0, 0);
+    (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb1, 0);
+    AgxwUatHandoffUnlock(adapter);
+    return 0;
+}
+
+static VOID AgxwUatTlbiAsid(void *Context, uint32_t VmId)
+{
+    AGXW_UNUSED(Context);
+    (VOID)__sys(AGXW_ARM64_TLBI_ASIDE1OS,
+                ((uint64_t)(VmId & 0xffu)) << 48);
+    __dsb(_ARM64_BARRIER_SY);
+}
+
+static NTSTATUS AgxwUatBackendStatusToNtStatus(
+    int Result,
+    int32_t PlatformStatus)
+{
+    switch (Result) {
+    case AGXW_UAT_BACKEND_OK:
+        return STATUS_SUCCESS;
+    case AGXW_UAT_BACKEND_ERR_ARGUMENT:
+        return STATUS_INVALID_PARAMETER;
+    case AGXW_UAT_BACKEND_ERR_PLATFORM_UNAVAILABLE:
+        return STATUS_NOT_SUPPORTED;
+    case AGXW_UAT_BACKEND_ERR_NOT_CONFIGURED:
+        return STATUS_DEVICE_NOT_READY;
+    case AGXW_UAT_BACKEND_ERR_STATE:
+        return STATUS_OBJECT_NAME_COLLISION;
+    case AGXW_UAT_BACKEND_ERR_ROOT:
+        return STATUS_DATATYPE_MISALIGNMENT;
+    case AGXW_UAT_BACKEND_ERR_NOT_FOUND:
+        return STATUS_NOT_FOUND;
+    case AGXW_UAT_BACKEND_ERR_BUSY:
+        return STATUS_DEVICE_BUSY;
+    case AGXW_UAT_BACKEND_ERR_PLATFORM:
+        if (!NT_SUCCESS((NTSTATUS)PlatformStatus)) {
+            return (NTSTATUS)PlatformStatus;
+        }
+        return STATUS_UNSUCCESSFUL;
+    default:
+        return STATUS_DRIVER_INTERNAL_ERROR;
+    }
+}
+
+static int32_t AgxwUatVmCreate(
+    void *Context,
+    uint32_t VmId,
+    const struct agxw_vm_description *Description)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    int32_t platform_status;
+    int result;
+
+    if (adapter == NULL || Description == NULL ||
+        Description->kernel_start != AGXW_VM_KERNEL_START ||
+        Description->kernel_end != AGXW_VM_ADDRESS_END) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    result = agxw_uat_backend_context_create(
+        &adapter->UserUat, VmId, &platform_status);
+    return (int32_t)AgxwUatBackendStatusToNtStatus(result, platform_status);
+}
+
+static int32_t AgxwUatVmDestroy(
+    void *Context,
+    uint32_t VmId,
+    const struct agxw_vm_description *Description)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    int32_t platform_status;
+    int result;
+
+    if (adapter == NULL || Description == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    result = agxw_uat_backend_context_destroy(
+        &adapter->UserUat, VmId, &platform_status);
+    return (int32_t)AgxwUatBackendStatusToNtStatus(result, platform_status);
+}
+
+_Use_decl_annotations_
+VOID AgxwInitializeUserUat(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_uat_platform_ops ops;
+
+    RtlZeroMemory(&ops, sizeof(ops));
+    ops.context = Adapter;
+    ops.allocate_root = AgxwUatAllocateRoot;
+    ops.free_root = AgxwUatFreeRoot;
+    ops.publish = AgxwUatPublish;
+    ops.unpublish = AgxwUatUnpublish;
+    ops.tlbi_asid = AgxwUatTlbiAsid;
+    agxw_uat_backend_init(&Adapter->UserUat, &ops);
+
+    Adapter->VmBackend.context = Adapter;
+    Adapter->VmBackend.create_context = AgxwUatVmCreate;
+    Adapter->VmBackend.destroy_context = AgxwUatVmDestroy;
+    Adapter->Uat = &Adapter->UserUat;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwConfigureUserUatKernelRoot(
+    PAGXW_ADAPTER Adapter,
+    uint64_t KernelTtbr1Physical)
+{
+    int result;
+
+    if (Adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    result = agxw_uat_backend_configure_kernel_root(
+        &Adapter->UserUat, KernelTtbr1Physical);
+    if (result == AGXW_UAT_BACKEND_OK) {
+        Adapter->KernelTtbr1Physical = KernelTtbr1Physical;
+    }
+    return AgxwUatBackendStatusToNtStatus(result, 0);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUnconfigureUserUatKernelRoot(PAGXW_ADAPTER Adapter)
+{
+    int result;
+
+    if (Adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    result = agxw_uat_backend_unconfigure_kernel_root(&Adapter->UserUat);
+    if (result == AGXW_UAT_BACKEND_OK) {
+        Adapter->KernelTtbr1Physical = 0;
+    }
+    return AgxwUatBackendStatusToNtStatus(result, 0);
+}
+
+static int32_t AgxwContext0PrepareHandoff(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    volatile struct ntasi_agx_uat_handoff *handoff;
+    ULONGLONG deadline;
+    LARGE_INTEGER delay;
+    NTSTATUS status;
+
+    if (adapter == NULL || !adapter->AscCpuStarted ||
+        !adapter->PowerDomainsAcquired || !AgxwUatSharedExtentsValid(adapter) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return (int32_t)STATUS_DEVICE_NOT_READY;
+    }
+    handoff = adapter->UatHandoff;
+    handoff->magic_ap = NTASI_AGX_UAT_PPL_MAGIC;
+    handoff->cur_slot = 0;
+    handoff->unk3 = 0;
+    KeMemoryBarrier();
+
+    deadline = KeQueryInterruptTime() + 10ull * 1000ull * 1000ull;
+    delay.QuadPart = -10ll * 1000ll; /* relative 1 ms, 100 ns units */
+    for (;;) {
+        status = AgxwUatHandoffLockRaw(adapter);
+        if (!NT_SUCCESS(status)) {
+            return (int32_t)status;
+        }
+        if (handoff->magic_fw == NTASI_AGX_UAT_PPL_MAGIC) {
+            SIZE_T index;
+
+            for (index = 0; index < ARRAYSIZE(handoff->flush); index++) {
+                handoff->flush[index].state = 0;
+                handoff->flush[index].addr = 0;
+                handoff->flush[index].size = 0;
+            }
+            KeMemoryBarrier();
+            AgxwUatHandoffUnlock(adapter);
+            return 0;
+        }
+        AgxwUatHandoffUnlock(adapter);
+        if (KeQueryInterruptTime() >= deadline) {
+            return (int32_t)STATUS_IO_TIMEOUT;
+        }
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+}
+
+static int32_t AgxwContext0AllocateRoot(
+    void *Context, struct agxw_context0_page *OutPage)
+{
+    struct agxw_uat_page page;
+    int32_t status;
+
+    if (OutPage == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&page, sizeof(page));
+    status = AgxwUatAllocateRoot(Context, 0u, 1u, &page);
+    if (status != 0) {
+        return status;
+    }
+    OutPage->physical_address = page.physical_address;
+    OutPage->cpu_cookie = page.cpu_cookie;
+    OutPage->platform_cookie = page.platform_cookie;
+    return 0;
+}
+
+static VOID AgxwContext0FreeRoot(
+    void *Context, const struct agxw_context0_page *Page)
+{
+    struct agxw_uat_page page;
+
+    if (Page == NULL) {
+        return;
+    }
+    page.physical_address = Page->physical_address;
+    page.cpu_cookie = Page->cpu_cookie;
+    page.platform_cookie = Page->platform_cookie;
+    AgxwUatFreeRoot(Context, 0u, &page);
+}
+
+static int32_t AgxwContext0Publish(
+    void *Context, uint64_t Ttbr0, uint64_t Ttbr1)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    volatile struct ntasi_agx_uat_slot_ttbs *slot;
+    uint64_t physical;
+    uint16_t asid;
+    NTSTATUS status;
+
+    if (adapter == NULL || !adapter->AscCpuStarted ||
+        !AgxwUatSharedExtentsValid(adapter) ||
+        ntasi_agx_uat_ttbr_decode(Ttbr0, &physical, &asid) !=
+            NTASI_AGX_UAT_OK || asid != 0u ||
+        ntasi_agx_uat_ttbr_decode(Ttbr1, &physical, &asid) !=
+            NTASI_AGX_UAT_OK || asid != 0u) {
+        return (int32_t)STATUS_DEVICE_NOT_READY;
+    }
+    status = AgxwUatHandoffLock(adapter);
+    if (!NT_SUCCESS(status)) {
+        return (int32_t)status;
+    }
+    slot = &adapter->UatTtbat[0];
+    (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb0,
+                                (LONG64)Ttbr0);
+    (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb1,
+                                (LONG64)Ttbr1);
+    AgxwUatHandoffUnlock(adapter);
+    return 0;
+}
+
+static int32_t AgxwContext0Unpublish(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    volatile struct ntasi_agx_uat_slot_ttbs *slot;
+    NTSTATUS status;
+
+    if (adapter == NULL || adapter->FirmwareBooted ||
+        adapter->UserUat.live_count != 0u ||
+        !AgxwUatSharedExtentsValid(adapter)) {
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+    /* A partial RTKit boot is independently quiesced by stopping ASC before
+     * context-0 teardown. The handoff words remain ordinary reserved DRAM and
+     * lock_fw is then stable at zero, matching AppleAgxGpu's proven shutdown
+     * order. Do not require a running peer merely to clear its dead slot. */
+    status = AgxwUatHandoffLock(adapter);
+    if (!NT_SUCCESS(status)) {
+        return (int32_t)status;
+    }
+    slot = &adapter->UatTtbat[0];
+    (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb0, 0);
+    (VOID)InterlockedExchange64((volatile LONG64 *)&slot->ttb1, 0);
+    AgxwUatHandoffUnlock(adapter);
+    return 0;
+}
+
+static VOID AgxwContext0Tlbi(void *Context)
+{
+    AgxwUatTlbiAsid(Context, 0u);
+}
+
+static int32_t AgxwContext0ConfigureUsers(
+    void *Context, uint64_t KernelTtbr1Physical)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    struct agxw_kernel_uat_page root0;
+    struct agxw_kernel_uat_page root1;
+    NTSTATUS status;
+    int result;
+
+    if (adapter == NULL ||
+        adapter->Context0State.root.cpu_cookie == 0u ||
+        adapter->ApertureBases[NTASI_AGX_RESOURCE_PAGETABLES] == NULL ||
+        adapter->ApertureLengths[NTASI_AGX_RESOURCE_PAGETABLES] <
+            NTASI_AGX_UAT_PAGE_SIZE) {
+        return (int32_t)STATUS_DEVICE_NOT_READY;
+    }
+    RtlZeroMemory(&root0, sizeof(root0));
+    RtlZeroMemory(&root1, sizeof(root1));
+    root0.physical_address =
+        adapter->Context0State.root.physical_address;
+    root0.cpu_cookie = adapter->Context0State.root.cpu_cookie;
+    root0.platform_cookie = adapter->Context0State.root.platform_cookie;
+    root1.physical_address = KernelTtbr1Physical;
+    root1.cpu_cookie = (uint64_t)(ULONG_PTR)
+        adapter->ApertureBases[NTASI_AGX_RESOURCE_PAGETABLES];
+
+    result = agxw_kernel_uat_configure(
+        &adapter->KernelUatMapper, &root0, &root1,
+        0u, UINT64_C(0xffffffffffffc000));
+    if (result != AGXW_KERNEL_UAT_OK) {
+        return result == AGXW_KERNEL_UAT_ERR_PLATFORM_UNAVAILABLE
+                   ? (int32_t)STATUS_NOT_SUPPORTED
+                   : (int32_t)STATUS_INVALID_DEVICE_STATE;
+    }
+    status = AgxwConfigureUserUatKernelRoot(
+        adapter, KernelTtbr1Physical);
+    if (!NT_SUCCESS(status)) {
+        (VOID)agxw_kernel_uat_unconfigure(&adapter->KernelUatMapper);
+        return (int32_t)status;
+    }
+    return 0;
+}
+
+static int32_t AgxwContext0UnconfigureUsers(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    NTSTATUS status;
+    int result;
+
+    status = AgxwUnconfigureUserUatKernelRoot(adapter);
+    if (!NT_SUCCESS(status)) {
+        return (int32_t)status;
+    }
+    result = agxw_kernel_uat_unconfigure(&adapter->KernelUatMapper);
+    if (result == AGXW_KERNEL_UAT_OK) {
+        return 0;
+    }
+    if (result == AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED) {
+        return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    return (int32_t)STATUS_DEVICE_BUSY;
+}
+
+static int32_t AgxwKernelUatAllocatePage(
+    void *Context, uint32_t Level, struct agxw_kernel_uat_page *OutPage)
+{
+    struct agxw_uat_page page;
+    int32_t status;
+
+    if (OutPage == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&page, sizeof(page));
+    status = AgxwUatAllocateRoot(Context, 0u, Level, &page);
+    if (status != 0) {
+        return status;
+    }
+    OutPage->physical_address = page.physical_address;
+    OutPage->cpu_cookie = page.cpu_cookie;
+    OutPage->platform_cookie = page.platform_cookie;
+    return 0;
+}
+
+static VOID AgxwKernelUatFreePage(
+    void *Context, const struct agxw_kernel_uat_page *Page)
+{
+    struct agxw_uat_page page;
+
+    if (Page == NULL) {
+        return;
+    }
+    page.physical_address = Page->physical_address;
+    page.cpu_cookie = Page->cpu_cookie;
+    page.platform_cookie = Page->platform_cookie;
+    AgxwUatFreeRoot(Context, 0u, &page);
+}
+
+static int32_t AgxwKernelUatRead64(
+    void *Context, const struct agxw_kernel_uat_page *Page,
+    uint32_t Offset, uint64_t *OutValue)
+{
+    AGXW_UNUSED(Context);
+    if (Page == NULL || Page->cpu_cookie == 0u || OutValue == NULL ||
+        (Offset & 7u) != 0u ||
+        Offset > NTASI_AGX_UAT_PAGE_SIZE - sizeof(uint64_t)) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    *OutValue = *(volatile uint64_t *)(
+        (PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset);
+    return 0;
+}
+
+static int32_t AgxwKernelUatWrite64(
+    void *Context, const struct agxw_kernel_uat_page *Page,
+    uint32_t Offset, uint64_t Value)
+{
+    AGXW_UNUSED(Context);
+    if (Page == NULL || Page->cpu_cookie == 0u || (Offset & 7u) != 0u ||
+        Offset > NTASI_AGX_UAT_PAGE_SIZE - sizeof(uint64_t)) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    *(volatile uint64_t *)(
+        (PUCHAR)(ULONG_PTR)Page->cpu_cookie + Offset) = Value;
+    return 0;
+}
+
+static VOID AgxwKernelUatSync(void *Context)
+{
+    AgxwUatTlbiAsid(Context, 0u);
+}
+
+_Use_decl_annotations_
+VOID AgxwInitializeContext0(PAGXW_ADAPTER Adapter)
+{
+    RtlZeroMemory(&Adapter->Context0Ops, sizeof(Adapter->Context0Ops));
+    Adapter->Context0Ops.context = Adapter;
+    Adapter->Context0Ops.prepare_handoff = AgxwContext0PrepareHandoff;
+    Adapter->Context0Ops.allocate_root = AgxwContext0AllocateRoot;
+    Adapter->Context0Ops.free_root = AgxwContext0FreeRoot;
+    Adapter->Context0Ops.publish = AgxwContext0Publish;
+    Adapter->Context0Ops.unpublish = AgxwContext0Unpublish;
+    Adapter->Context0Ops.tlbi = AgxwContext0Tlbi;
+    Adapter->Context0Ops.configure_users = AgxwContext0ConfigureUsers;
+    Adapter->Context0Ops.unconfigure_users = AgxwContext0UnconfigureUsers;
+    agxw_context0_state_init(&Adapter->Context0State);
+
+    RtlZeroMemory(&Adapter->KernelUatOps,
+                  sizeof(Adapter->KernelUatOps));
+    Adapter->KernelUatOps.context = Adapter;
+    Adapter->KernelUatOps.allocate_page = AgxwKernelUatAllocatePage;
+    Adapter->KernelUatOps.free_page = AgxwKernelUatFreePage;
+    Adapter->KernelUatOps.read64 = AgxwKernelUatRead64;
+    Adapter->KernelUatOps.write64 = AgxwKernelUatWrite64;
+    Adapter->KernelUatOps.sync_tlbi = AgxwKernelUatSync;
+    agxw_kernel_uat_init(&Adapter->KernelUatMapper,
+                         &Adapter->KernelUatOps);
+}
+
+static int32_t AgxwUserUatAllocatePage(
+    void *Context, uint32_t Level, struct agxw_kernel_uat_page *OutPage)
+{
+    PAGXW_USER_UAT_STATE state = (PAGXW_USER_UAT_STATE)Context;
+    struct agxw_uat_page page;
+    int32_t status;
+
+    if (state == NULL || state->Device == NULL || OutPage == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&page, sizeof(page));
+    status = AgxwUatAllocateRoot(
+        state->Device->Adapter, state->Device->VmId, Level, &page);
+    if (status != 0) {
+        return status;
+    }
+    OutPage->physical_address = page.physical_address;
+    OutPage->cpu_cookie = page.cpu_cookie;
+    OutPage->platform_cookie = page.platform_cookie;
+    return 0;
+}
+
+static VOID AgxwUserUatFreePage(
+    void *Context, const struct agxw_kernel_uat_page *Page)
+{
+    PAGXW_USER_UAT_STATE state = (PAGXW_USER_UAT_STATE)Context;
+    struct agxw_uat_page page;
+
+    if (state == NULL || state->Device == NULL || Page == NULL) {
+        return;
+    }
+    page.physical_address = Page->physical_address;
+    page.cpu_cookie = Page->cpu_cookie;
+    page.platform_cookie = Page->platform_cookie;
+    AgxwUatFreeRoot(
+        state->Device->Adapter, state->Device->VmId, &page);
+}
+
+static int32_t AgxwUserUatRead64(
+    void *Context, const struct agxw_kernel_uat_page *Page,
+    uint32_t Offset, uint64_t *OutValue)
+{
+    AGXW_UNUSED(Context);
+    return AgxwKernelUatRead64(NULL, Page, Offset, OutValue);
+}
+
+static int32_t AgxwUserUatWrite64(
+    void *Context, const struct agxw_kernel_uat_page *Page,
+    uint32_t Offset, uint64_t Value)
+{
+    AGXW_UNUSED(Context);
+    return AgxwKernelUatWrite64(NULL, Page, Offset, Value);
+}
+
+static VOID AgxwUserUatSync(void *Context)
+{
+    PAGXW_USER_UAT_STATE state = (PAGXW_USER_UAT_STATE)Context;
+
+    if (state != NULL && state->Device != NULL) {
+        AgxwUatTlbiAsid(
+            state->Device->Adapter, state->Device->VmId);
+    }
+}
+
+static int32_t AgxwUserUatResolvePage(
+    void *Context, uint64_t PhysicalAddress,
+    struct agxw_kernel_uat_page *OutPage)
+{
+    PAGXW_USER_UAT_STATE state = (PAGXW_USER_UAT_STATE)Context;
+    uint64_t cpu_cookie;
+
+    if (state == NULL || state->Device == NULL || OutPage == NULL ||
+        !AgxwResolveGpuCpuPageLocked(
+            state->Device->Adapter, PhysicalAddress, &cpu_cookie)) {
+        return (int32_t)STATUS_NOT_FOUND;
+    }
+    RtlZeroMemory(OutPage, sizeof(*OutPage));
+    OutPage->physical_address = PhysicalAddress;
+    OutPage->cpu_cookie = cpu_cookie;
+    return 0;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwInitializeUserUatDevice(PAGXW_DEVICE Device)
+{
+    PAGXW_USER_UAT_STATE state;
+
+    if (Device == NULL || Device->Adapter == NULL || Device->SystemDevice ||
+        Device->UserUatState != NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    state = (PAGXW_USER_UAT_STATE)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*state), AGXW_USER_UAT_STATE_TAG);
+    if (state == NULL) {
+        return STATUS_NO_MEMORY;
+    }
+    RtlZeroMemory(state, sizeof(*state));
+    state->Device = Device;
+    state->Ops.context = state;
+    state->Ops.allocate_page = AgxwUserUatAllocatePage;
+    state->Ops.free_page = AgxwUserUatFreePage;
+    state->Ops.read64 = AgxwUserUatRead64;
+    state->Ops.write64 = AgxwUserUatWrite64;
+    state->Ops.sync_tlbi = AgxwUserUatSync;
+    state->Ops.resolve_page = AgxwUserUatResolvePage;
+    agxw_kernel_uat_init(&state->Mapper, &state->Ops);
+    Device->UserUatState = state;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwConfigureUserUatVmLocked(
+    PAGXW_ADAPTER Adapter, uint32_t VmId)
+{
+    PAGXW_DEVICE device;
+    PAGXW_USER_UAT_STATE state;
+    struct agxw_uat_context context;
+    struct agxw_kernel_uat_page root0;
+    struct agxw_kernel_uat_page root1;
+    uint64_t root_cpu;
+    int result;
+
+    if (Adapter == NULL || VmId == 0u ||
+        VmId >= AGXW_VM_CONTEXT_COUNT) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    device = Adapter->UserDevices[VmId];
+    if (device == NULL || device->Magic != AGXW_DEVICE_MAGIC ||
+        device->Adapter != Adapter || device->VmId != VmId ||
+        device->UserUatState == NULL ||
+        agxw_uat_backend_context_lookup(
+            &Adapter->UserUat, VmId, &context) != AGXW_UAT_BACKEND_OK ||
+        context.root_owned != 0u ||
+        !AgxwResolveGpuCpuPageLocked(
+            Adapter, context.root.physical_address, &root_cpu) ||
+        Adapter->KernelTtbr1Physical == 0u ||
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_PAGETABLES] == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    state = device->UserUatState;
+    if (state->Configured &&
+        state->RootPhysicalAddress == context.root.physical_address) {
+        return STATUS_SUCCESS;
+    }
+    if (state->Configured) {
+        result = agxw_kernel_uat_unconfigure(&state->Mapper);
+        if (result != AGXW_KERNEL_UAT_OK) {
+            return STATUS_DEVICE_BUSY;
+        }
+        agxw_kernel_uat_init(&state->Mapper, &state->Ops);
+        state->Configured = FALSE;
+        state->RootPhysicalAddress = 0u;
+    }
+
+    RtlZeroMemory(&root0, sizeof(root0));
+    RtlZeroMemory(&root1, sizeof(root1));
+    root0.physical_address = context.root.physical_address;
+    root0.cpu_cookie = root_cpu;
+    root1.physical_address = Adapter->KernelTtbr1Physical;
+    root1.cpu_cookie = (uint64_t)(ULONG_PTR)
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_PAGETABLES];
+    result = agxw_kernel_uat_configure(
+        &state->Mapper, &root0, &root1,
+        AGXW_VM_KERNEL_START, AGXW_VM_ADDRESS_END);
+    if (result != AGXW_KERNEL_UAT_OK) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    state->RootPhysicalAddress = context.root.physical_address;
+    state->Configured = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/* DeviceLock must be held. The user mapper retains both imported VidMm
+ * tables and KMD-owned intermediate tables with their exact CPU cookies, so
+ * a submit walk never needs to remap arbitrary physical memory. */
+_Use_decl_annotations_
+BOOLEAN AgxwResolveUserUatCpuSpanLocked(
+    PAGXW_ADAPTER Adapter, uint32_t VmId, uint64_t PhysicalAddress,
+    SIZE_T Length, uint64_t *CpuCookie)
+{
+    PAGXW_DEVICE device;
+    PAGXW_USER_UAT_STATE state;
+
+    if (CpuCookie != NULL) {
+        *CpuCookie = 0u;
+    }
+    if (Adapter == NULL || CpuCookie == NULL || Length == 0u || VmId == 0u ||
+        VmId >= AGXW_VM_CONTEXT_COUNT) {
+        return FALSE;
+    }
+    device = Adapter->UserDevices[VmId];
+    if (device == NULL || device->Magic != AGXW_DEVICE_MAGIC ||
+        device->Adapter != Adapter || device->VmId != VmId ||
+        device->UserUatState == NULL) {
+        return FALSE;
+    }
+    state = device->UserUatState;
+    if (!state->Configured) {
+        return FALSE;
+    }
+    return agxw_kernel_uat_resolve_cpu_span(
+               &state->Mapper, PhysicalAddress, Length, CpuCookie) ==
+           AGXW_KERNEL_UAT_OK;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwEnsureUserUatConfiguredLocked(PAGXW_DEVICE Device)
+{
+    PAGXW_ADAPTER adapter;
+    PAGXW_USER_UAT_STATE state;
+    struct agxw_uat_context context;
+    uint64_t process_root;
+    UINT root_entries;
+    int32_t platform_status = STATUS_SUCCESS;
+    int result;
+
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->Adapter == NULL || Device->SystemDevice ||
+        Device->VmId == 0u || Device->UserUatState == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    adapter = Device->Adapter;
+    state = Device->UserUatState;
+    if (state->Configured)
+        return STATUS_SUCCESS;
+    if (!AgxwProcessRootSnapshotLocked(
+            adapter, Device->KmdProcess, Device->Pasid,
+            &process_root, &root_entries))
+        return STATUS_INVALID_HANDLE;
+    if (process_root == 0u ||
+        root_entries != agxw_page_table_entry_count(2u))
+        return STATUS_DEVICE_NOT_READY;
+    if (agxw_uat_backend_context_lookup(
+            &adapter->UserUat, Device->VmId, &context) !=
+        AGXW_UAT_BACKEND_OK)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (context.root.physical_address != process_root ||
+        context.root_owned != 0u) {
+        result = agxw_uat_backend_context_set_root(
+            &adapter->UserUat, Device->VmId, process_root,
+            &platform_status);
+        if (result != AGXW_UAT_BACKEND_OK) {
+            if (!NT_SUCCESS((NTSTATUS)platform_status))
+                return (NTSTATUS)platform_status;
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+    }
+    return AgxwConfigureUserUatVmLocked(adapter, Device->VmId);
+}
+
+static NTSTATUS AgxwUserUatStatus(
+    PAGXW_USER_UAT_STATE State, int Result)
+{
+    if (Result == AGXW_KERNEL_UAT_OK) {
+        return STATUS_SUCCESS;
+    }
+    if (State != NULL &&
+        (Result == AGXW_KERNEL_UAT_ERR_PLATFORM ||
+         Result == AGXW_KERNEL_UAT_ERR_ROLLBACK) &&
+        !NT_SUCCESS((NTSTATUS)State->Mapper.platform_status)) {
+        return (NTSTATUS)State->Mapper.platform_status;
+    }
+    switch (Result) {
+    case AGXW_KERNEL_UAT_ERR_ARGUMENT:
+        return STATUS_INVALID_PARAMETER;
+    case AGXW_KERNEL_UAT_ERR_NOT_CONFIGURED:
+        return STATUS_DEVICE_NOT_READY;
+    case AGXW_KERNEL_UAT_ERR_NO_SPACE:
+        return STATUS_INSUFFICIENT_RESOURCES;
+    case AGXW_KERNEL_UAT_ERR_CONFLICT:
+        return STATUS_CONFLICTING_ADDRESSES;
+    case AGXW_KERNEL_UAT_ERR_NOT_FOUND:
+        return STATUS_NOT_FOUND;
+    case AGXW_KERNEL_UAT_ERR_ROLLBACK:
+    case AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED:
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    default:
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatMapPagesLocked(
+    PAGXW_DEVICE Device, uint64_t DeviceAddress,
+    const uint64_t *PhysicalPages, SIZE_T PageCount,
+    const struct ntasi_agx_uat_prot *Protection)
+{
+    PAGXW_USER_UAT_STATE state;
+    struct ntasi_agx_uat_path_snapshot *journal;
+    SIZE_T index;
+    int result;
+
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        PhysicalPages == NULL || Protection == NULL || PageCount == 0u ||
+        PageCount > UINT32_MAX ||
+        PageCount > MAXSIZE_T / sizeof(*journal) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    state = Device->UserUatState;
+    if (!state->Configured) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    for (index = 0u; index < PageCount; index++) {
+        if (PhysicalPages[index] == 0u ||
+            (PhysicalPages[index] &
+             (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
+            (PhysicalPages[index] >> 48) != 0u) {
+            return STATUS_DATATYPE_MISALIGNMENT;
+        }
+    }
+    journal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+        POOL_FLAG_PAGED, PageCount * sizeof(*journal),
+        AGXW_USER_UAT_JOURNAL_TAG);
+    if (journal == NULL) {
+        return STATUS_NO_MEMORY;
+    }
+    result = agxw_kernel_uat_map_pages(
+        &state->Mapper, DeviceAddress, PhysicalPages,
+        (uint32_t)PageCount, Protection, journal, PageCount);
+    ExFreePoolWithTag(journal, AGXW_USER_UAT_JOURNAL_TAG);
+    return AgxwUserUatStatus(state, result);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatUnmapPagesLocked(
+    PAGXW_DEVICE Device, uint64_t DeviceAddress, SIZE_T PageCount)
+{
+    PAGXW_USER_UAT_STATE state;
+    struct ntasi_agx_uat_path_snapshot *journal;
+    int result;
+
+    if (Device == NULL || Device->Magic != AGXW_DEVICE_MAGIC ||
+        Device->SystemDevice || Device->UserUatState == NULL ||
+        PageCount == 0u || PageCount > UINT32_MAX ||
+        PageCount > MAXSIZE_T / sizeof(*journal) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    state = Device->UserUatState;
+    if (!state->Configured) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    journal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+        POOL_FLAG_PAGED, PageCount * sizeof(*journal),
+        AGXW_USER_UAT_JOURNAL_TAG);
+    if (journal == NULL) {
+        return STATUS_NO_MEMORY;
+    }
+    result = agxw_kernel_uat_unmap_pages(
+        &state->Mapper, DeviceAddress, (uint32_t)PageCount,
+        journal, PageCount);
+    ExFreePoolWithTag(journal, AGXW_USER_UAT_JOURNAL_TAG);
+    return AgxwUserUatStatus(state, result);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwUserUatDeviceCanDestroyLocked(PAGXW_DEVICE Device)
+{
+    PAGXW_USER_UAT_STATE state;
+
+    if (Device == NULL || Device->UserUatState == NULL) {
+        return Device != NULL;
+    }
+    state = Device->UserUatState;
+    return state->Mapper.mapping_count == 0u &&
+           state->Mapper.transaction_active == 0u &&
+           state->Mapper.recovery_required == 0u;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwDestroyUserUatDeviceLocked(PAGXW_DEVICE Device)
+{
+    PAGXW_USER_UAT_STATE state;
+    int result;
+
+    if (Device == NULL || Device->UserUatState == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return Device != NULL && Device->UserUatState == NULL
+                   ? STATUS_SUCCESS
+                   : STATUS_INVALID_PARAMETER;
+    }
+    state = Device->UserUatState;
+    if (state->Configured) {
+        result = agxw_kernel_uat_unconfigure(&state->Mapper);
+        if (result != AGXW_KERNEL_UAT_OK) {
+            return AgxwUserUatStatus(state, result);
+        }
+    }
+    Device->UserUatState = NULL;
+    state->Device = NULL;
+    ExFreePoolWithTag(state, AGXW_USER_UAT_STATE_TAG);
+    return STATUS_SUCCESS;
+}
+
+static int32_t AgxwContext0FailureStatus(PAGXW_ADAPTER Adapter, int Result)
+{
+    NTSTATUS status = (NTSTATUS)Adapter->Context0State.platform_status;
+
+    if (Result == AGXW_CONTEXT0_ERR_ROLLBACK ||
+        (Adapter->Context0State.published != 0u &&
+         Adapter->Context0State.root_allocated != 0u)) {
+        return AGXW_HW_BACKEND_ACQUIRE_RETAINED;
+    }
+    if (!NT_SUCCESS(status)) {
+        return (int32_t)status;
+    }
+    switch (Result) {
+    case AGXW_CONTEXT0_ERR_ARGUMENT:
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    case AGXW_CONTEXT0_ERR_PLATFORM_UNAVAILABLE:
+        return (int32_t)STATUS_NOT_SUPPORTED;
+    case AGXW_CONTEXT0_ERR_STATE:
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+    case AGXW_CONTEXT0_ERR_ROOT:
+        return (int32_t)STATUS_DATATYPE_MISALIGNMENT;
+    default:
+        return (int32_t)STATUS_DRIVER_INTERNAL_ERROR;
+    }
+}
+
+_Use_decl_annotations_
+int32_t AgxwAcquireKernelUat(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    int result;
+
+    if (adapter == NULL || !adapter->AscCpuStarted ||
+        adapter->KernelTtbr1Physical == 0u) {
+        return (int32_t)STATUS_DEVICE_NOT_READY;
+    }
+    result = agxw_context0_start(
+        &adapter->Context0State, &adapter->Context0Ops,
+        adapter->KernelTtbr1Physical);
+    return result == AGXW_CONTEXT0_OK
+               ? 0
+               : AgxwContext0FailureStatus(adapter, result);
+}
+
+_Use_decl_annotations_
+int32_t AgxwReleaseKernelUat(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    int result;
+
+    if (adapter == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->RtkitInitialized) {
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+    result = agxw_context0_stop(
+        &adapter->Context0State, &adapter->Context0Ops);
+    if (result == AGXW_CONTEXT0_OK) {
+        return 0;
+    }
+    if (!NT_SUCCESS((NTSTATUS)adapter->Context0State.platform_status)) {
+        return adapter->Context0State.platform_status;
+    }
+    return (int32_t)STATUS_INVALID_DEVICE_STATE;
+}
+
+static NTSTATUS AgxwKernelUatStatus(PAGXW_ADAPTER Adapter, int Result)
+{
+    if (Result == AGXW_KERNEL_UAT_OK) {
+        return STATUS_SUCCESS;
+    }
+    if (Adapter != NULL &&
+        (Result == AGXW_KERNEL_UAT_ERR_PLATFORM ||
+         Result == AGXW_KERNEL_UAT_ERR_ROLLBACK) &&
+        !NT_SUCCESS((NTSTATUS)Adapter->KernelUatMapper.platform_status)) {
+        return (NTSTATUS)Adapter->KernelUatMapper.platform_status;
+    }
+    switch (Result) {
+    case AGXW_KERNEL_UAT_ERR_ARGUMENT:
+        return STATUS_INVALID_PARAMETER;
+    case AGXW_KERNEL_UAT_ERR_NOT_CONFIGURED:
+        return STATUS_DEVICE_NOT_READY;
+    case AGXW_KERNEL_UAT_ERR_NO_SPACE:
+        return STATUS_INSUFFICIENT_RESOURCES;
+    case AGXW_KERNEL_UAT_ERR_CONFLICT:
+        return STATUS_CONFLICTING_ADDRESSES;
+    case AGXW_KERNEL_UAT_ERR_NOT_FOUND:
+        return STATUS_NOT_FOUND;
+    case AGXW_KERNEL_UAT_ERR_ROLLBACK:
+    case AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED:
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    default:
+        return STATUS_DATA_ERROR;
+    }
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwKernelUatMapPages(
+    PAGXW_ADAPTER Adapter, uint64_t DeviceAddress,
+    const uint64_t *PhysicalPages, SIZE_T PageCount,
+    AGXW_KERNEL_PROTECTION Protection)
+{
+    const struct ntasi_agx_uat_prot *protection;
+    struct ntasi_agx_uat_path_snapshot *journal;
+    uint64_t length;
+    NTSTATUS status;
+    int result;
+
+    if (Adapter == NULL || PhysicalPages == NULL || PageCount == 0u ||
+        PageCount > UINT32_MAX ||
+        PageCount > MAXSIZE_T / sizeof(*journal)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (PageCount > UINT64_MAX / NTASI_AGX_UAT_PAGE_SIZE) {
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    length = (uint64_t)PageCount * NTASI_AGX_UAT_PAGE_SIZE;
+    protection = agxw_kernel_policy_protection(Protection);
+    if (protection == NULL ||
+        !agxw_kernel_policy_validate(DeviceAddress, length, Protection)) {
+        return STATUS_INVALID_ADDRESS;
+    }
+    journal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+        POOL_FLAG_PAGED, PageCount * sizeof(*journal),
+        AGXW_KERNEL_UAT_JOURNAL_TAG);
+    if (journal == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    result = agxw_kernel_uat_map_pages(
+        &Adapter->KernelUatMapper, DeviceAddress, PhysicalPages,
+        (uint32_t)PageCount, protection, journal, PageCount);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    status = AgxwKernelUatStatus(Adapter, result);
+    ExFreePoolWithTag(journal, AGXW_KERNEL_UAT_JOURNAL_TAG);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwKernelUatUnmapPages(
+    PAGXW_ADAPTER Adapter, uint64_t DeviceAddress, SIZE_T PageCount)
+{
+    struct ntasi_agx_uat_path_snapshot *journal;
+    NTSTATUS status;
+    int result;
+
+    if (Adapter == NULL || PageCount == 0u || PageCount > UINT32_MAX ||
+        PageCount > MAXSIZE_T / sizeof(*journal)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    journal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+        POOL_FLAG_PAGED, PageCount * sizeof(*journal),
+        AGXW_KERNEL_UAT_JOURNAL_TAG);
+    if (journal == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    result = agxw_kernel_uat_unmap_pages(
+        &Adapter->KernelUatMapper, DeviceAddress, (uint32_t)PageCount,
+        journal, PageCount);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    status = AgxwKernelUatStatus(Adapter, result);
+    ExFreePoolWithTag(journal, AGXW_KERNEL_UAT_JOURNAL_TAG);
+    return status;
+}

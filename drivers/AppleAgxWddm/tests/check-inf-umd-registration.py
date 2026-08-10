@@ -23,28 +23,39 @@ loaded by 32-bit x86 emulated apps. An ARM64X image is PE32+ and has no 32-bit
 view, so a native DLL can NEVER satisfy an emulated app. Naming the same file in
 both leaves every emulated app without a UMD -- and again, silently.
 
-Both are structurally invalid data that is syntactically fine, which is exactly
-the class of defect the _Static_assert discipline in core/ catches for C. This
-is the INF-side equivalent.
+BUG 3 -- shipping a reference to a file that does not exist (HARDWARE-MEASURED).
+On J414s, 2026-08-06, `pnputil /add-driver AppleAgxWddm.inf /install` failed
+outright with "The system cannot find the file specified": [SourceDisksFiles]
+and CopyFiles named AuroraD3D11_x86.dll, no such build exists, and SetupAPI
+stages every [SourceDisksFiles] member before anything else happens. The whole
+caps-probe run was lost to it. The contract is therefore CONDITIONAL: while no
+x86 binary is produced, the WOW registration, its [SourceDisksFiles] line and
+its CopyFiles line must ALL be absent; the moment an x86 binary ships they must
+ALL be present. Half-states in either direction fail this gate.
+
+All three are structurally invalid data that is syntactically fine, which is
+exactly the class of defect the _Static_assert discipline in core/ catches for
+C. This is the INF-side equivalent.
 """
 
 import re
 import sys
 from pathlib import Path
 
-NATIVE_DLL = "AuroraD3D11.dll"
+NATIVE_DLL = "AuroraD3D11Triton.dll"
 WOW_DLL = "AuroraD3D11_x86.dll"
+RENDER_BUNDLE = (
+    NATIVE_DLL,
+    "dxvk_d3d11.dll",
+    "dxvk_dxgi.dll",
+    "vulkan_asahi.dll",
+    "asahi_d3dkmt_icd.json",
+)
 
 # Both values must carry the same number of entries: they are parallel index
 # spaces, and a mismatch means one runtime version silently has no WOW driver.
 # Three = DX9, DX10, DX11. There is no D3D12 UMD.
 EXPECTED_ENTRY_COUNT = 3
-
-KEYS = {
-    "UserModeDriverName": NATIVE_DLL,
-    "UserModeDriverNameWow": WOW_DLL,
-}
-
 
 def fail(msg: str) -> None:
     print(f"inf-umd-registration: FAIL: {msg}")
@@ -58,9 +69,9 @@ def parse_entries(text: str, key: str) -> list:
     )
     matches = list(pattern.finditer(text))
     if not matches:
-        fail(f"no {key} REG_MULTI_SZ directive found")
+        return None
     if len(matches) > 1:
-        fail(f"{key} declared {len(matches)} times; exactly one is required")
+        fail(f"{key} declared {len(matches)} times; at most one is allowed")
 
     raw = matches[0].group(1).strip()
     # Accept both the quoted form and the bare %13%\Name.dll form.
@@ -80,12 +91,28 @@ def main() -> None:
     text = inf.read_text(encoding="utf-8")
 
     checks = 0
-    parsed = {}
 
-    for key, expected_dll in KEYS.items():
-        entries = parse_entries(text, key)
-        parsed[key] = entries
+    if not re.search(
+        r"(?im)^\s*DelReg\s*=\s*AppleAgxWddm_LegacyHybridSettings\s*$",
+        text,
+    ):
+        fail("DDInstall does not delete obsolete split/hybrid settings")
+    legacy_match = re.search(
+        r"(?ims)^\[AppleAgxWddm_LegacyHybridSettings\]\s*(.*?)(?=^\s*\[|\Z)",
+        text,
+    )
+    if legacy_match is None:
+        fail("legacy split/hybrid cleanup section is missing")
+    legacy = legacy_match.group(1)
+    for obsolete in ("RenderOnlyAdapter", "UserModeDListDriverName"):
+        if not re.search(
+            rf"(?im)^\s*HKR\s*,\s*,\s*{obsolete}\s*$", legacy
+        ):
+            fail(f"legacy cleanup does not delete {obsolete}")
+        checks += 1
 
+    def check_entries(key: str, expected_dll: str, entries: list) -> int:
+        done = 0
         # BUG 1.
         for index, entry in enumerate(entries):
             if entry == "":
@@ -95,14 +122,14 @@ def main() -> None:
                     "silently truncates the value and registers nothing from "
                     "this point on. Name a real file at every index."
                 )
-        checks += 1
+        done += 1
 
         if len(entries) != EXPECTED_ENTRY_COUNT:
             fail(
                 f"{key} has {len(entries)} entries, expected "
                 f"{EXPECTED_ENTRY_COUNT} (DX9, DX10, DX11)"
             )
-        checks += 1
+        done += 1
 
         for index, entry in enumerate(entries):
             # The prior art uses a full dirid path rather than a bare filename;
@@ -117,38 +144,154 @@ def main() -> None:
                     f"{key} index {index} is {entry!r}, expected "
                     f"'%13%\\{expected_dll}'"
                 )
-            checks += 1
+            done += 1
+        return done
 
-    # Both values must describe the same number of runtime indices, or one
-    # runtime version silently has no WOW driver.
-    if len(parsed["UserModeDriverName"]) != len(parsed["UserModeDriverNameWow"]):
-        fail("UserModeDriverName and UserModeDriverNameWow have different lengths")
+    def is_copyfiled(dll: str) -> bool:
+        return bool(
+            re.search(r"^\s*" + re.escape(dll) + r"\s*,,,0\s*$", text, re.MULTILINE)
+        )
+
+    def is_sourcedisked(dll: str) -> bool:
+        return bool(
+            re.search(r"^\s*" + re.escape(dll) + r"\s*=\s*1\s*,", text, re.MULTILINE)
+        )
+
+    # The native registration is unconditional: the ARM64 UMD exists and ships.
+    native = parse_entries(text, "UserModeDriverName")
+    if native is None:
+        fail("no UserModeDriverName REG_MULTI_SZ directive found")
+    checks += check_entries("UserModeDriverName", NATIVE_DLL, native)
+
+    # BUG 3: a shipped file reference must be exactly as real as the file.
+    if not is_copyfiled(NATIVE_DLL):
+        fail(f"{NATIVE_DLL} is named in the registry but never CopyFiles'd")
+    checks += 1
+    if not is_sourcedisked(NATIVE_DLL):
+        fail(f"{NATIVE_DLL} is not listed in [SourceDisksFiles]")
     checks += 1
 
-    # BUG 2 -- the check that matters most, stated as its own rule so it cannot
-    # be satisfied by accident.
-    overlap = set(parsed["UserModeDriverName"]) & set(parsed["UserModeDriverNameWow"])
-    if overlap:
+    # HKR rows are add-registry data, not DDInstall directives.  The 0.1.9
+    # package named this section but never referenced it, so SetupAPI silently
+    # skipped the UMD values and dxgkrnl rejected AddAdapter after StartDevice.
+    install = re.search(
+        r"^\[AppleAgxWddm_Device\.NT\]\s*$(.*?)(?=^\[)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not install or not re.search(
+        r"(?im)^\s*AddReg\s*=.*\bAppleAgxWddm_SoftwareDeviceSettings\b",
+        install.group(1),
+    ):
+        fail("DDInstall does not AddReg AppleAgxWddm_SoftwareDeviceSettings")
+    checks += 1
+    installed = parse_entries(text, "InstalledDisplayDrivers")
+    expected_installed = ["AuroraD3D11Triton"] * EXPECTED_ENTRY_COUNT
+    if installed != expected_installed:
         fail(
-            "UserModeDriverName and UserModeDriverNameWow both name "
-            f"{sorted(overlap)!r}. They must be DIFFERENT binaries: an ARM64X "
-            "image is PE32+ with no 32-bit view, so a native DLL can never be "
-            "loaded by an emulated x86 application. Naming the same file leaves "
-            "every emulated app without a UMD, silently."
+            "InstalledDisplayDrivers must parallel DX9/DX10/DX11 as "
+            f"{expected_installed!r}, got {installed!r}"
         )
     checks += 1
 
-    # Every named binary must be a catalogued package member, or
-    # UserModeDriverName points outside the driver store and INF validation
-    # fails at install time.
-    for dll in (NATIVE_DLL, WOW_DLL):
-        if not re.search(r"^\s*" + re.escape(dll) + r"\s*,,,0\s*$", text, re.MULTILINE):
-            fail(f"{dll} is named in the registry but never CopyFiles'd")
+    # A loadable D3D11 entry point is not a render stack by itself. Triton
+    # loads the renamed DXVK pair from beside itself, and DXVK reaches the
+    # D3DKMT Honeykrisp ICD through a loader manifest in that same directory.
+    # All five members therefore form one atomic DriverStore package.
+    for member in RENDER_BUNDLE:
+        if not is_copyfiled(member):
+            fail(f"render bundle member {member} is never CopyFiles'd")
         checks += 1
-        if not re.search(
-            r"^\s*" + re.escape(dll) + r"\s*=\s*1\s*,", text, re.MULTILINE
-        ):
-            fail(f"{dll} is not listed in [SourceDisksFiles]")
+        if not is_sourcedisked(member):
+            fail(f"render bundle member {member} is absent from [SourceDisksFiles]")
+        checks += 1
+
+    vulkan_registration = re.search(
+        r'(?im)^\s*HKLM\s*,\s*"SOFTWARE\\Khronos\\Vulkan\\Drivers"\s*,'
+        r'\s*"%13%\\asahi_d3dkmt_icd\.json"\s*,\s*%REG_DWORD%\s*,\s*0\s*$',
+        text,
+    )
+    if vulkan_registration is None:
+        fail(
+            "no enabled machine-wide Vulkan ICD registration for "
+            "%13%\\asahi_d3dkmt_icd.json"
+        )
+    checks += 1
+
+    install_addreg = install.group(1)
+    if not re.search(
+        r"(?im)^\s*AddReg\s*=.*\bAppleAgxWddm_VulkanIcd\b",
+        install_addreg,
+    ):
+        fail("DDInstall does not apply AppleAgxWddm_VulkanIcd")
+    checks += 1
+
+    # Microsoft and dxgkrnl spell "Deivce" this way. The render-only ACPI
+    # adapter must never be auto-promoted to POST after the exact framebuffer
+    # resource scan; NTAS0070 owns that resource in Mu.
+    if not re.search(
+        r"(?im)^\s*AddReg\s*=.*\bAppleAgxWddm_PostPolicy\b",
+        install_addreg,
+    ):
+        fail("DDInstall does not apply AppleAgxWddm_PostPolicy")
+    checks += 1
+    if not re.search(
+        r'(?im)^\s*HKLM\s*,\s*"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers"\s*,'
+        r'\s*"DisableAutoAcpiPostDeivce"\s*,\s*0x00010001\s*,\s*1\s*$',
+        text,
+    ):
+        fail("render-only POST policy is missing, misspelled, or not DWORD 1")
+    checks += 1
+
+    # The WOW registration is conditional on the x86 binary existing. Its
+    # three artifacts -- the registry value, the [SourceDisksFiles] line and
+    # the CopyFiles line -- must be all-present or all-absent; a half-state
+    # either registers a file the package does not ship (BUG 3, which failed
+    # a hardware install on 2026-08-06) or ships a file nothing registers.
+    wow = parse_entries(text, "UserModeDriverNameWow")
+    if wow is not None:
+        checks += check_entries("UserModeDriverNameWow", WOW_DLL, wow)
+
+        if len(native) != len(wow):
+            fail(
+                "UserModeDriverName and UserModeDriverNameWow have different "
+                "lengths"
+            )
+        checks += 1
+
+        # BUG 2 -- stated as its own rule so it cannot pass by accident.
+        overlap = set(native) & set(wow)
+        if overlap:
+            fail(
+                "UserModeDriverName and UserModeDriverNameWow both name "
+                f"{sorted(overlap)!r}. They must be DIFFERENT binaries: an "
+                "ARM64X image is PE32+ with no 32-bit view, so a native DLL "
+                "can never be loaded by an emulated x86 application. Naming "
+                "the same file leaves every emulated app without a UMD, "
+                "silently."
+            )
+        checks += 1
+
+        if not is_copyfiled(WOW_DLL):
+            fail(f"{WOW_DLL} is named in the registry but never CopyFiles'd")
+        checks += 1
+        if not is_sourcedisked(WOW_DLL):
+            fail(f"{WOW_DLL} is not listed in [SourceDisksFiles]")
+        checks += 1
+    else:
+        if is_copyfiled(WOW_DLL):
+            fail(
+                f"{WOW_DLL} is CopyFiles'd but UserModeDriverNameWow is "
+                "absent; the WOW artifacts must be all-present or all-absent"
+            )
+        checks += 1
+        if is_sourcedisked(WOW_DLL):
+            fail(
+                f"{WOW_DLL} is in [SourceDisksFiles] but UserModeDriverNameWow "
+                "is absent. A [SourceDisksFiles] member that is not in the "
+                "package fails the whole install (measured 2026-08-06: "
+                "pnputil: 'The system cannot find the file specified')"
+            )
         checks += 1
 
     # The start mode must ship disabled. An adapter that starts but cannot

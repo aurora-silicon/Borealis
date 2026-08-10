@@ -34,7 +34,7 @@ The vendored DDI layer reaches the virtio-specific present path through
 | `compat/npt_log.c` | Neptune's logger | `OutputDebugStringA`: a UMD runs inside the application's process and has no console |
 | `compat/tritonPresent.[ch]` | upstream's | upstream includes `virtio/virtio-gpu/wddm_hw.h` directly and types a `VIOGPU_ESCAPE` into its API — the one part that cannot be re-pointed |
 
-## Remaining implementation surface — 51 symbols, from the linker
+## Original implementation surface — 55 symbols, from the linker
 
 Not from reading the source: computed as *undefined minus defined* across the
 six objects, so it is exactly what must exist for this to link.
@@ -53,3 +53,24 @@ six objects, so it is exactly what must exist for this to link.
 
 That list is the work item, and it is short because the bridge really is
 separable.
+
+## Current result — link closed and ARM64 bundle emitted
+
+Aurora now supplies the missing resource and DXGI surfaces in
+`umd/compat/tritonResource.c` and `umd/compat/tritonDxgi.c`, alongside the
+existing present/factory/logging seams. `build-vendor-check.sh` compiles both
+halves and reports **0 unresolved project symbols**; system CRT calls and the
+six D3D11 COM IIDs resolve from the final link libraries.
+
+`umd/build-macos.sh` emits and audits:
+
+- `AuroraD3D11Triton.dll` — ARM64, exports only `OpenAdapter10_2`, contains
+  the vendored Triton implementation and Aurora seams;
+- `dxvk_d3d11.dll` + `dxvk_dxgi.dll` — the UMD-safe renamed backend pair;
+- `TRITON-BUILD-MANIFEST.txt` and SHA-256 sums for all three.
+
+Ordinary resources are real DXVK objects; Honeykrisp's Windows winsys backs
+them through D3DKMT/dxgkrnl. Shared/open/present resources fail closed until
+Honeykrisp exposes `OPAQUE_WIN32_KMT` import/export. Aurora deliberately does
+not allocate a second unaliased WDDM surface, because that would present
+stale/zero storage while appearing to work.

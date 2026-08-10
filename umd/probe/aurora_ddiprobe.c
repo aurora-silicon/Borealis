@@ -292,6 +292,86 @@ StageA(HMODULE hUmd)
 }
 
 /* ------------------------------------------------------------------------
+ * Stage ENV -- what does dxgkrnl's adapter world look like here?
+ *
+ * Diagnostic, never pass/fail: it exists because Stage B failed E_UNEXPECTED
+ * in the WinPE VM while the diag DLL's trace proved the runtime never called
+ * into the software module at all -- so the failure is upstream of the UMD,
+ * in the runtime's own early path.  The modern SOFTWARE/WARP path still
+ * stands up a dxgkrnl device (BasicRender is the software adapter), so the
+ * first question about any environment is which KMT adapters it can
+ * enumerate.  gdi32 is resolved lazily for the same reason d3d11 is.
+ * --------------------------------------------------------------------- */
+
+typedef LONG PROBE_NTSTATUS;
+
+typedef struct PROBE_KMT_ADAPTERINFO {
+    UINT32 hAdapter;
+    LUID   AdapterLuid;
+    ULONG  NumOfSources;
+    BOOL   bPrecisePresentRegionsPreferred;
+} PROBE_KMT_ADAPTERINFO;
+
+typedef struct PROBE_KMT_ENUMADAPTERS2 {
+    ULONG                  NumAdapters;
+    PROBE_KMT_ADAPTERINFO *pAdapters;
+} PROBE_KMT_ENUMADAPTERS2;
+
+typedef PROBE_NTSTATUS(APIENTRY *PFN_KMT_ENUMADAPTERS2)(
+    PROBE_KMT_ENUMADAPTERS2 *);
+
+static void
+StageEnv(void)
+{
+    HMODULE hGdi32;
+    PFN_KMT_ENUMADAPTERS2 pfnEnum;
+    PROBE_KMT_ENUMADAPTERS2 args;
+    PROBE_KMT_ADAPTERINFO adapters[16];
+    PROBE_NTSTATUS st;
+    ULONG i;
+
+    hGdi32 = LoadLibraryA("gdi32.dll");
+    if (hGdi32 == NULL) {
+        printf("ENV      .... no gdi32.dll; no D3DKMT surface at all\n");
+        return;
+    }
+    pfnEnum = (PFN_KMT_ENUMADAPTERS2)(void *)
+        GetProcAddress(hGdi32, "D3DKMTEnumAdapters2");
+    if (pfnEnum == NULL) {
+        printf("ENV      .... gdi32.dll exports no D3DKMTEnumAdapters2\n");
+        return;
+    }
+
+    ZeroMemory(&args, sizeof args);
+    st = pfnEnum(&args);            /* count query: pAdapters == NULL */
+    if (st < 0) {
+        printf("ENV      .... D3DKMTEnumAdapters2(count) -> 0x%08lx\n",
+               (unsigned long)st);
+        return;
+    }
+    printf("ENV      .... dxgkrnl enumerates %lu adapter(s)\n",
+           (unsigned long)args.NumAdapters);
+
+    if (args.NumAdapters == 0 || args.NumAdapters > ARRAYSIZE(adapters))
+        return;
+    ZeroMemory(adapters, sizeof adapters);
+    args.pAdapters = adapters;
+    st = pfnEnum(&args);
+    if (st < 0) {
+        printf("ENV      .... D3DKMTEnumAdapters2(fill) -> 0x%08lx\n",
+               (unsigned long)st);
+        return;
+    }
+    for (i = 0; i < args.NumAdapters; ++i) {
+        printf("ENV      ....   adapter %lu: luid %08lx:%08lx sources %lu\n",
+               (unsigned long)i,
+               (unsigned long)adapters[i].AdapterLuid.HighPart,
+               (unsigned long)adapters[i].AdapterLuid.LowPart,
+               (unsigned long)adapters[i].NumOfSources);
+    }
+}
+
+/* ------------------------------------------------------------------------
  * Stage B -- resolved lazily so a machine without the D3D runtime SKIPs.
  * --------------------------------------------------------------------- */
 
@@ -300,7 +380,13 @@ typedef HRESULT(WINAPI *PFN_D3D11_CREATE_DEVICE)(
     const UINT *pFeatureLevels, UINT FeatureLevels, UINT SDKVersion,
     void **ppDevice, UINT *pFeatureLevel, void **ppImmediateContext);
 
-#define PROBE_DRIVER_TYPE_SOFTWARE 5u   /* D3D_DRIVER_TYPE_SOFTWARE */
+/* MEASURED, SDK 26100.6584 um/d3dcommon.h:85-90: UNKNOWN=0, HARDWARE=1,
+ * REFERENCE=2, NULL=3, SOFTWARE=4, WARP=5.  The first WinPE execution of this
+ * probe (2026-08-06) had 5 here -- WARP -- and a non-NULL Software module with
+ * DriverType != SOFTWARE is exactly the documented E_INVALIDARG, so Stage B
+ * failed before the negotiation question was ever asked.  The mirrored
+ * constant is now pinned to the header value it mirrors. */
+#define PROBE_DRIVER_TYPE_SOFTWARE 4u   /* D3D_DRIVER_TYPE_SOFTWARE */
 #define PROBE_FEATURE_LEVEL_10_0   0xa000u
 #define PROBE_D3D11_SDK_VERSION    7u
 
@@ -367,6 +453,8 @@ main(int argc, char **argv)
     if (!StageA(hUmd))
         printf("A        .... stage A stopped early; stage B is not "
                "interpretable\n");
+    printf("\n");
+    StageEnv();
     printf("\n");
     StageB(hUmd);
 

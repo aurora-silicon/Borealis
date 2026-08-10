@@ -383,6 +383,37 @@ static void test_cache_flush_snapshot_boundary(void)
     free(old_tx);
 }
 
+static void test_cache_flush_pressure(void)
+{
+    struct ntasi_agx_heap_set set;
+    uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT];
+    bool flush_required = false;
+
+    memset(required, 0, sizeof(required));
+    check(ntasi_agx_heap_set_init(&set, NULL) == NTASI_AGX_HEAP_SET_OK,
+          "pressure set init");
+    set.heaps[NTASI_AGX_HEAP_PRIVATE].active_count = 3u;
+    set.heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count =
+        NTASI_AGX_HEAP_MAX_NODES - 3u;
+    required[NTASI_AGX_HEAP_PRIVATE] = 1u;
+    check(ntasi_agx_heap_garbage_flush_required(
+              &set, required, &flush_required) == NTASI_AGX_HEAP_SET_OK &&
+              flush_required,
+          "quarantined node pressure requires firmware cache flush");
+    required[NTASI_AGX_HEAP_PRIVATE] = 0u;
+    check(ntasi_agx_heap_garbage_flush_required(
+              &set, required, &flush_required) == NTASI_AGX_HEAP_SET_OK &&
+              !flush_required,
+          "no requested nodes does not require cache flush");
+    set.heaps[NTASI_AGX_HEAP_PRIVATE].active_count =
+        NTASI_AGX_HEAP_MAX_NODES;
+    set.heaps[NTASI_AGX_HEAP_PRIVATE].quarantine_count = 1u;
+    check(ntasi_agx_heap_garbage_flush_required(
+              &set, required, &flush_required) ==
+              NTASI_AGX_HEAP_SET_ERR_STATE,
+          "impossible heap accounting is rejected");
+}
+
 int main(void)
 {
     test_exact_classes();
@@ -393,6 +424,7 @@ int main(void)
     test_compact_allocation_retire();
     test_unobserved_publication_reuse();
     test_cache_flush_snapshot_boundary();
+    test_cache_flush_pressure();
     printf("agx-heap-set: exact classes and cross-heap transaction passed\n");
     return 0;
 }

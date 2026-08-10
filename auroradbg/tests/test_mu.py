@@ -47,6 +47,19 @@ class MuTests(unittest.TestCase):
             builder.require_safe_profile("internal-storage"),
             "internal-storage",
         )
+        self.assertEqual(
+            builder._profile_table()["internal-storage"]["gpu_acpi_hid"],
+            "NTAS0024",
+        )
+
+    def test_launcher_accepts_only_the_two_sealed_gpu_hids(self):
+        launcher = (
+            Path(__file__).resolve().parents[2]
+            / "targets" / "j414s" / "launch-windows.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn('gpu_hid not in ("NTAS0023", "NTAS0024")', launcher)
+        self.assertIn("unified Mu GPU ACPI HID/build-define mismatch", launcher)
+        self.assertIn("Selected Mu GPU ACPI HID", launcher)
 
     def test_gpu_noacpi_profile_keeps_gpu_reservation_but_hides_devnode(self):
         builder = MuBuilder(Config.defaults())
@@ -68,7 +81,7 @@ class MuTests(unittest.TestCase):
     def test_safe_feature_combinations_never_disable_gpu(self):
         builder = MuBuilder(Config.defaults())
         expected = {
-            (True, True, True): "ans-gpu-wireless",
+            (True, True, True): "internal-storage",
             (True, False, True): "ans-gpu",
             (False, True, True): "gpu-wireless",
             (False, False, True): "gpu",
@@ -107,7 +120,7 @@ class MuTests(unittest.TestCase):
         builder = MuBuilder(Config.defaults())
 
         self.assertEqual(
-            builder.resolve_profile(usb4_left=True), "ans-gpu-wireless"
+            builder.resolve_profile(usb4_left=True), "internal-storage"
         )
         self.assertEqual(
             builder.resolve_profile(usb4_left=True, xhc2=False),
@@ -133,10 +146,10 @@ class MuTests(unittest.TestCase):
             "ready": True, "missing_tools": [], "uninitialized_submodules": []
         }), patch("auroradbg.mu.subprocess.Popen", return_value=process) as popen:
             result = builder.build(progress=progress)
-        self.assertEqual(result["profile"], "ans-gpu-wireless")
+        self.assertEqual(result["profile"], "internal-storage")
         self.assertNotIn("backend", result)
         self.assertTrue(str(popen.call_args.args[0][0]).endswith("build-windows-native.sh"))
-        self.assertEqual(popen.call_args.args[0][1:3], ["j414s", "ans-gpu-wireless"])
+        self.assertEqual(popen.call_args.args[0][1:3], ["j414s", "internal-storage"])
         progress.assert_called_once_with("Building firmware")
 
 

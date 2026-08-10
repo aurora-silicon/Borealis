@@ -9,20 +9,24 @@ trap 'rm -rf "$out"' EXIT HUP INT TERM
 build_and_run() {
     compiler=$1
     name=$2
-    test_source=$3
-    shift 3
+    lib_source=$3
+    test_source=$4
+    shift 4
 
     "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
-        -I "$root" "$@" "$root/AppleBcmMsiDiag.c" "$root/tests/$test_source" \
+        -I "$root" "$@" "$root/$lib_source" "$root/tests/$test_source" \
         -o "$out/$name"
     "$out/$name"
 }
 
 compiler=${CC:-cc}
-build_and_run "$compiler" msi-diag AppleBcmMsiDiagTests.c
+build_and_run "$compiler" msi-diag AppleBcmMsiDiag.c AppleBcmMsiDiagTests.c
+build_and_run "$compiler" ring AppleBcmRing.c AppleBcmRingTests.c
 
 if command -v clang >/dev/null 2>&1; then
-    build_and_run clang msi-diag-sanitize AppleBcmMsiDiagTests.c \
+    build_and_run clang msi-diag-sanitize AppleBcmMsiDiag.c \
+        AppleBcmMsiDiagTests.c -fsanitize=address,undefined
+    build_and_run clang ring-sanitize AppleBcmRing.c AppleBcmRingTests.c \
         -fsanitize=address,undefined
 fi
 

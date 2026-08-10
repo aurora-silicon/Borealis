@@ -41,6 +41,8 @@
 #define NTASI_AIC2_T6020_ANS_PHYSICAL_IRQ    UINT32_C(1832)
 #define NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV UINT32_C(39)
 #define NTASI_AIC2_T6020_XHCI_RIGHT_PHYSICAL_IRQ   UINT32_C(1292)
+#define NTASI_AIC2_T6020_UART_PUBLISHED_GSIV       UINT32_C(47)
+#define NTASI_AIC2_T6020_UART_PHYSICAL_IRQ         UINT32_C(1198)
 
 /*
  * There is deliberately NO alias here for the APCIE ports, and this comment
@@ -73,16 +75,16 @@
  * MSI is therefore not the preferred path on this machine, it is the only
  * path, and PCIe interrupt work belongs in the [1672,1704) V2m bank below.
  */
-#define NTASI_AIC2_T6020_FIXED_ALIAS_COUNT   3u
+#define NTASI_AIC2_T6020_FIXED_ALIAS_COUNT   4u
 
 /*
  * Media-profile aliases: the MCA audio complex.
  *
  * These are ONLY emitted into the CSRT built for the "m2-pro-media" profile,
  * which the Mu media profile selects. The plain "m2-pro" CSRT that every other
- * profile uses keeps exactly the three entries above and stays byte-for-byte
- * what it has always been, so a build without the media flag is unchanged on
- * disk, not merely unchanged in behaviour.
+ * profile uses keeps the fixed entries above. COM0's 47 -> 1198 translation is
+ * fixed because every T6020 profile publishes the debug UART, while only the
+ * media profiles add the MCA entries below.
  *
  * Every published GSIV below was validated against the pinned live ADT before
  * being written down: it must be inside the carrier window, must not duplicate
@@ -110,7 +112,7 @@
 #define NTASI_AIC2_T6020_SIO_DART_PUBLISHED_GSIV  UINT32_C(45)
 #define NTASI_AIC2_T6020_SIO_DART_PHYSICAL_IRQ    UINT32_C(1231)
 
-#define NTASI_AIC2_T6020_MEDIA_ALIAS_COUNT   8u
+#define NTASI_AIC2_T6020_MEDIA_ALIAS_COUNT   9u
 
 /*
  * GPU-profile alias: the AGX ASC mailbox "recv not empty" doorbell.
@@ -130,7 +132,7 @@
  * documentary in _DSD only.  46 is proven free: it is claimed by no node in the
  * live ADT (drivers/AppleAic/README.md section 2), it is in no .asl,
  * and no profile publishes it.  tools/verify-j414s-gsiv-allocation.py now
- * checks it alongside the other eight.
+ * checks it alongside the other aliases.
  *
  * With 46 the media and GPU alias sets are disjoint on both sides, so they can
  * be selected together; the #error was replaced by a well-formedness assertion
@@ -139,8 +141,8 @@
 #define NTASI_AIC2_T6020_AGX_MAILBOX_PUBLISHED_GSIV UINT32_C(46)
 #define NTASI_AIC2_T6020_AGX_MAILBOX_PHYSICAL_IRQ   UINT32_C(1146)
 
-#define NTASI_AIC2_T6020_GPU_ALIAS_COUNT       4u
-#define NTASI_AIC2_T6020_MEDIA_GPU_ALIAS_COUNT 9u
+#define NTASI_AIC2_T6020_GPU_ALIAS_COUNT       5u
+#define NTASI_AIC2_T6020_MEDIA_GPU_ALIAS_COUNT 10u
 
 struct ntasi_aic2_hal_line_range {
     uint32_t controller_id;
@@ -351,10 +353,10 @@ struct ntasi_aic2_csrt_v1 ntasi_aic2_t6000_j316s_fixture(void);
 struct ntasi_aic2_csrt_v1 ntasi_aic2_t6020_m2_pro_fixture(void);
 
 /*
- * The M2 Pro left-front xHCI, ANS, and right-side xHCI controllers use real
- * AIC lines 1274, 1832, and 1292.  They sit in GIC's reserved 1024..4095 gap
+ * The M2 Pro left-front xHCI, ANS, right-side xHCI, and COM0 devices use real
+ * AIC lines 1274, 1832, 1292, and 1198. They sit in GIC's reserved 1024..4095 gap
  * and are refused by Windows' PnP interrupt arbiter.  Publish them as the
- * dedicated low GSIVs 37, 38, and 39, respectively, and let the HAL translate
+ * dedicated low GSIVs 37, 38, 39, and 47, respectively, and let the HAL translate
  * to the physical lines in both directions.  The platform ACPI profile owns
  * those low numbers; host tests audit the generated DSDT/SSDT and alias set.
  *
@@ -366,12 +368,12 @@ size_t ntasi_aic2_t6020_m2_pro_aliases(
     struct ntasi_aic2_csrt_alias_entry_v1 *out, size_t max_count);
 
 /*
- * The media-profile alias set: the three fixed entries above PLUS the five MCA
+ * The media-profile alias set: the four fixed entries above PLUS the five MCA
  * audio translations, in that order.  Returns NTASI_AIC2_T6020_MEDIA_ALIAS_COUNT
  * on success, or 0 if the caller cannot accept the complete set or the result
  * would not be well formed.  No partial contract is emitted.
  *
- * The first three entries are byte-identical to ntasi_aic2_t6020_m2_pro_aliases(),
+ * The first four entries are byte-identical to ntasi_aic2_t6020_m2_pro_aliases(),
  * so a media CSRT is a strict superset of the ordinary one and the boot USB
  * controller's translation (37 -> 1274) is unchanged and still first.
  */
@@ -379,7 +381,7 @@ size_t ntasi_aic2_t6020_m2_pro_media_aliases(
     struct ntasi_aic2_csrt_alias_entry_v1 *out, size_t max_count);
 
 /*
- * The GPU-profile alias set: the three fixed entries PLUS the AGX mailbox
+ * The GPU-profile alias set: the four fixed entries PLUS the AGX mailbox
  * (46 -> 1146), in that order.  Returns NTASI_AIC2_T6020_GPU_ALIAS_COUNT on
  * success, or 0 if the caller cannot accept the complete set or the result
  * would not be well formed.  No partial contract is emitted.
@@ -388,7 +390,7 @@ size_t ntasi_aic2_t6020_m2_pro_gpu_aliases(
     struct ntasi_aic2_csrt_alias_entry_v1 *out, size_t max_count);
 
 /*
- * The combined media+GPU alias set: the eight media entries PLUS the AGX
+ * The combined media+GPU alias set: the nine media entries PLUS the AGX
  * mailbox, in that order.  This exists because the two features are no longer
  * mutually exclusive -- the AGX mailbox moved from published GSIV 40 to 46 so
  * the two sets are disjoint on both sides -- and because the eventual baseline

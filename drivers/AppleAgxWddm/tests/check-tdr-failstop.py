@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Structural guard for the WDDM TDR/power fail-stop ownership boundary."""
+
+import re
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "km" / "AppleAgxWddm.c").read_text(encoding="utf-8")
+QUEUE = (ROOT / "km" / "AppleAgxWddmQueue.c").read_text(encoding="utf-8")
+CAPS = (ROOT / "km" / "AppleAgxWddmCaps.c").read_text(encoding="utf-8")
+PROBE = (ROOT / "km" / "AppleAgxWddmProbe.c").read_text(encoding="utf-8")
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise SystemExit(f"tdr-failstop: FAIL: {message}")
+
+
+def function(name: str) -> str:
+    match = re.search(
+        rf"^[A-Za-z_][A-Za-z0-9_\s*]*\b{name}\s*\([^;]*?\)\s*\{{",
+        SOURCE,
+        re.S | re.M,
+    )
+    require(match is not None, f"missing function {name}")
+    cursor = match.end() - 1
+    depth = 0
+    while cursor < len(SOURCE):
+        if SOURCE[cursor] == "{":
+            depth += 1
+        elif SOURCE[cursor] == "}":
+            depth -= 1
+            if depth == 0:
+                return SOURCE[match.start() : cursor + 1]
+        cursor += 1
+    raise SystemExit(f"tdr-failstop: FAIL: unterminated function {name}")
+
+
+stop = function("AgxwQuiesceGpuDmaFailStop")
+for token in (
+    "PagingPoisoned",
+    "CompletionPoisoned",
+    "MailboxPoisoned",
+    "MailboxQuiescing",
+    "DeviceLock",
+    "AgxwQueueCompletionFailAllLocked",
+    "NTASI_AGX_QUEUE_FAULT_RESET",
+    "ntasi_rtkit_runtime_quiesce",
+    "ntasi_asc_cpu_stop",
+    "ntasi_asc_cpu_running",
+    "TdrDmaQuiesced",
+    "TdrDeferredAbandon",
+    "ntasi_agx_rtkit_transport_mark_firmware_quiesced",
+    "AgxwCompletionAbandonAfterDmaStopLocked",
+):
+    require(token in stop, f"fail-stop omits {token}")
+
+for forbidden in (
+    "AgxwStopDevice",
+    "agxw_hardware_stop",
+    "AgxwReleaseFirmwareHandoff",
+    "agxw_firmware_stop",
+    "ntasi_agx_rtkit_transport_release",
+    "ExFreePool",
+):
+    require(forbidden not in stop,
+            f"fail-stop tears down live backing through {forbidden}")
+
+require(stop.index("PagingPoisoned") < stop.index("DeviceLock"),
+        "submission gate is not closed before waiting for DeviceLock")
+require(stop.index("DeviceLock") < stop.index("ntasi_asc_cpu_stop"),
+        "ASC can stop before an in-flight submit leaves DeviceLock")
+require(stop.index("ntasi_asc_cpu_running") <
+        stop.rindex("TdrDmaQuiesced, 1") <
+        stop.index("TdrDeferredAbandon") <
+        stop.index("AgxwCompletionAbandonAfterDmaStopLocked") <
+        stop.rindex("InitdataPublished = FALSE"),
+    "transient abandon is not between physical STOP proof and initdata close")
+require("ntasi_asc_cpu_status" not in stop and
+        "NTASI_ASC_CPU_STATUS_STOPPED" not in stop,
+        "TDR incorrectly gates on diagnostic-only CPU_STATUS encoding")
+deferred = stop[
+    stop.index("SubmissionPublicationInFlight") :
+    stop.index("KeEnterCriticalRegion();", stop.index("CompletionNotificationDrainOwner"))
+]
+require(
+    "SubmissionPublicationInFlight" in deferred
+    and "ApplicationCompletionDrainOwner" in deferred
+    and "LegacySchedulerDrainOwner" in deferred
+    and "PreemptNotificationDrainOwner" in deferred
+    and "TdrDeferredAbandon, 1" in deferred
+    and "return TRUE;" in deferred,
+    "reentrant dxgkrnl reset cannot defer completion abandonment",
+)
+abandon_failure = stop[
+    stop.index("if (!NT_SUCCESS(abandonStatus))") :
+    stop.index("}", stop.index("if (!NT_SUCCESS(abandonStatus))")) + 1
+]
+require("TdrDeferredAbandon, 1" in abandon_failure and
+        "return TRUE;" in abandon_failure,
+        "post-STOP ledger failure incorrectly bugchecks instead of retaining")
+require("return FALSE;" in stop and "return TRUE;" in stop,
+        "fail-stop does not distinguish verified and unverified DMA stop")
+
+for callback in (
+    "AgxwSetPowerState",
+    "AgxwResetFromTimeout",
+    "AgxwRestartFromTimeout",
+):
+    body = function(callback)
+    require("AgxwQuiesceGpuDmaFailStop" in body,
+            f"{callback} bypasses the verified DMA stop")
+    require("KeBugCheckEx" in body,
+            f"{callback} can report success after unverified DMA stop")
+    require("return STATUS_SUCCESS;" in body,
+            f"{callback} leaks a dxgkrnl-fatal status")
+    require("STATUS_NOT_IMPLEMENTED" not in body,
+            f"{callback} is still a refusal stub")
+
+for callback in ("AgxwResetFromTimeout", "AgxwRestartFromTimeout"):
+    body = function(callback)
+    require(body.index("AgxwQuiesceGpuDmaFailStop") <
+            body.index("AgxwPersistTdrPagingDiagnostics"),
+            f"{callback} persists diagnostics before reset reaches no-DMA state")
+
+persist = function("AgxwPersistTdrPagingDiagnostics")
+for token in (
+    "ExAllocatePool2",
+    "POOL_FLAG_NON_PAGED",
+    "AgxwCapturePagingDiagnostics",
+    "AgxwWritePagingDiagnostics",
+    "ExFreePoolWithTag",
+):
+    require(token in persist, f"TDR persistence omits {token}")
+require("VOID AgxwCapturePagingDiagnostics(" in CAPS and
+        "AgxwQueryUmdPrivate(Adapter, &query)" in CAPS,
+        "persistent TDR evidence does not share the live QAI snapshot")
+require("VOID AgxwWritePagingDiagnostics(" in PROBE and
+        "AGXW_PAGING_DIAGNOSTICS_VALUE_NAME" in PROBE and
+        "ZwSetValueKey(" in PROBE and "ZwFlushKey(key)" in PROBE,
+        "TDR evidence is not durably written to the device driver key")
+
+power = function("AgxwSetPowerState")
+require("DevicePowerState != PowerDeviceD0" in power,
+        "redundant D0 is not a safe no-op")
+
+engine = function("AgxwQueryEngineStatus")
+require("EngineStatus.Responsive" in engine and
+        "return STATUS_SUCCESS;" in engine,
+        "engine status does not initialize Responsive and succeed")
+
+for token in (
+    "state->Poisoned",
+    "TdrDmaQuiesced",
+    "MailboxQuiescing",
+    "!adapter->FirmwareBooted",
+    "!adapter->AscCpuStarted",
+    "!tdr_dma_quiesced",
+):
+    require(token in QUEUE,
+            f"post-TDR no-ACK queue teardown omits {token}")
+
+print("tdr-failstop: OK")

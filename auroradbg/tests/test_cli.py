@@ -118,7 +118,7 @@ class CliDefaultsTests(unittest.TestCase):
         self.assertEqual(method, "boot.start")
         self.assertTrue(params["gpu_initdata"])
 
-    def test_boot_gpu_initdata_defaults_off(self):
+    def test_boot_gpu_initdata_defaults_on(self):
         args = build_parser().parse_args([
             "boot", "validate", "--profile", "internal-storage",
         ])
@@ -128,7 +128,7 @@ class CliDefaultsTests(unittest.TestCase):
         execute(args, client)
 
         _, params = client.request.call_args.args
-        self.assertFalse(params["gpu_initdata"])
+        self.assertTrue(params["gpu_initdata"])
 
     def test_hidden_xhc2_never_arms_right_usb3(self):
         args = build_parser().parse_args(["boot", "validate", "--no-xhc2"])
@@ -184,9 +184,20 @@ class CliDefaultsTests(unittest.TestCase):
         self.assertEqual(params["m1n1_artifacts"], "/sealed/m1n1/artifacts")
         self.assertEqual(params["mu_artifacts"], "/sealed/mu/artifacts")
 
-    def test_no_gpu_flag_is_not_exposed(self):
-        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-            build_parser().parse_args(["boot", "run", "--no-gpu"])
+    def test_boot_gpu_initdata_opt_out_reaches_rpc(self):
+        args = build_parser().parse_args([
+            "boot", "run", "--no-gpu-initdata",
+        ])
+        client = Mock()
+        with patch(
+            "auroradbg.cli._request_with_progress",
+            return_value={"prepared": True},
+        ) as request:
+            execute(args, client)
+
+        method, params = request.call_args.args[1:3]
+        self.assertEqual(method, "boot.run")
+        self.assertFalse(params["gpu_initdata"])
 
     def test_vdm_exposes_only_plain_normal_reboot(self):
         args = build_parser().parse_args(["vdm", "reboot"])

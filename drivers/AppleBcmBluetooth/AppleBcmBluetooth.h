@@ -563,6 +563,40 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     volatile LONG LeExtAdvPhyFixups;
 
     /*
+     * THE OTHER TWO BCM4388 QUIRKS THE REFERENCE DECLARES AND 0.21.0.0 DID NOT
+     * PORT (hci_bcm4377.c:2520-2522 sets THREE host quirks; only the
+     * ext-adv-PHY one above was carried). Same companion-pair discipline as
+     * the pair above: Replies counts every matching Command Complete this
+     * driver walked, Stripped counts the ones that actually carried the false
+     * claim -- so "the reply never passed this shim" and "the chip does not
+     * claim it here" stay distinguishable in the record.
+     *
+     * LeFeaturesReplies/LeCodedPhyStripped: LE_Read_Local_Supported_Features
+     * (0x2003) replies, and how many claimed LE Coded PHY (LE_Features[1] bit
+     * 0x08) before this driver cleared it. Upstream marks the claim broken for
+     * this silicon (HCI_QUIRK_BROKEN_LE_CODED, hci_bcm4377.c:2395-2396).
+     *
+     * LocalCommandsReplies/MwsSupportStripped: Read_Local_Supported_Commands
+     * (0x1002) replies, and how many claimed Get_MWS_Transport_Layer_
+     * Configuration support (octet 30 bit 0x08) before this driver cleared it
+     * (HCI_QUIRK_BROKEN_MWS_TRANSPORT_CONFIG, hci_bcm4377.c:2391-2392).
+     */
+    volatile LONG LeFeaturesReplies;
+    volatile LONG LeCodedPhyStripped;
+    volatile LONG LocalCommandsReplies;
+    volatile LONG MwsSupportStripped;
+    /*
+     * OVERFLOW POLICY EVIDENCE. Every event-queue overflow still loses exactly
+     * one frame and still raises HciEventDropCount; this counts the overflows
+     * resolved by evicting the STALEST refreshable frame so the ARRIVING one
+     * -- under the modal's scan flood, preferentially the Command Complete the
+     * stack is timing -- got in. HciEventDropCount minus this (minus oversize
+     * and failed-delivery drops) is the count of arriving frames refused
+     * because the queue was full of protected command replies.
+     */
+    volatile LONG EventOldestEvicted;
+
+    /*
      * The rolling event trace, written under InterruptLock in the drain and
      * copied into the record at persist time. It lives here rather than in the
      * record for the same reason every other cross-IRQL counter does: the

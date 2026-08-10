@@ -44,6 +44,16 @@
 #define APPLE_NVME_MMIO_BLOCK_NVME      3u
 #define APPLE_NVME_MMIO_BLOCK_SART      4u
 #define APPLE_NVME_DMA_POOL_SIZE        (16u * 1024u * 1024u)
+/*
+ * Crash StorPort cannot allocate the normal 16 MiB common buffer.  Reserve a
+ * small, physically contiguous dump region during the live boot instead.
+ * 128 KiB covers the current worst-case controller layout even when the
+ * region begins 12 KiB short of the required 16 KiB queue alignment:
+ * separate admin/I/O SQs, CQs and TCBs, two PRP-list pages, and Identify.
+ * The dump path adopts the already-running RTKit session and therefore never
+ * allocates crashlog/syslog/IOReport buffers from this region.
+ */
+#define APPLE_NVME_DUMP_POOL_SIZE       (128u * 1024u)
 #define APPLE_NVME_MAX_TRANSFER         (1024u * 1024u)
 #define APPLE_NVME_MAX_BREAKS           257u
 #define APPLE_NVME_PRP_LIST_PAGES       2u
@@ -134,6 +144,14 @@ typedef struct _APPLE_NVME_ADAPTER {
     struct ntasi_apple_nvme_scsi_policy ScsiPolicy;
 
     BOOLEAN ResourcesMapped;
+    /*
+     * The crash-dump image is a separate copy of this miniport, entered above
+     * PASSIVE_LEVEL with no normal PnP services.  Keep the mode in adapter
+     * state so every callback can refuse normal-only work (passive init,
+     * RTKit allocation, bus restart, and interrupt synchronization).
+     */
+    BOOLEAN CrashDumpMode;
+    UCHAR DumpMode;
     /*
      * HwPassiveInitialize was entered, i.e. bring-up actually ran.
      *

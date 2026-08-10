@@ -11,6 +11,11 @@ project_dir=${AURORA_REPO_ROOT:-${script_dir:h:h:h}}
 driver_dir=$project_dir/drivers/AppleAgxWddm
 input_dir=$project_dir/integration/hardware/m2-pro/agx-wddm
 driver_build=${AGX_WDDM_BUILD_DIR:-$project_dir/build/apple-agx-wddm}
+# The INF CopyFiles an atomic render bundle: Triton, its renamed DXVK pair,
+# and the D3DKMT Honeykrisp ICD. Missing any member either makes SetupAPI reject
+# the package or leaves a UMD that loads but cannot render.
+umd_build=${AURORA_UMD_BUILD_DIR:-$project_dir/build/aurora-umd}
+honeykrisp_build=${HONEYKRISP_D3DKMT_BUILD_DIR:-$project_dir/build/honeykrisp-d3dkmt-windows/arm64}
 stage=${STAGE_DIR:-$project_dir/build/apple-agx-wddm-stage}
 stage_image=${STAGE_IMAGE:-$project_dir/build/apple-agx-wddm-stage.dmg}
 asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE to the toolchain workspace}
@@ -27,13 +32,40 @@ signtool=$sdk/bin/10.0.26100.0/arm64/signtool.exe
     print -u2 "refusing an unexpected AppleAgxWddm stage image: $stage_image"; exit 2
 }
 for required in "$driver_dir/build-macos.sh" "$driver_dir/AppleAgxWddm.cdf" \
+    "$driver_dir/asahi_d3dkmt_icd.json" \
     "$input_dir/make-apple-agx-wddm-catalog.cmd" \
+    "$umd_build/AuroraD3D11Triton.dll" \
+    "$umd_build/dxvk_d3d11.dll" "$umd_build/dxvk_dxgi.dll" \
+    "$honeykrisp_build/bin/vulkan_asahi.dll" \
+    "$honeykrisp_build/icd/asahi_icd.json" \
+    "$honeykrisp_build/BUILD-MANIFEST.txt" \
     "$sdk/bin/10.0.26100.0/arm64/makecat.exe" "$signtool" \
     "$certs/OEM_Test_Cert_2017.pfx" \
     "$certs/OEM_Intermediate_Cert_2017.cer" \
     "$wdk/tools/10.0.26100.0/ARM64/devcon.exe"; do
     [[ -f $required ]] || { print -u2 "missing package input: $required"; exit 2; }
 done
+grep -Fq 'Winsys backend: d3dkmt' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
+    print -u2 'Honeykrisp package input is not the D3DKMT winsys build'; exit 2
+}
+grep -Fq '0030 through 0055' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
+    print -u2 'Honeykrisp package input does not include the D3DKMT USC W^X path through 0055'; exit 2
+}
+python3 - "$driver_dir/asahi_d3dkmt_icd.json" \
+    "$honeykrisp_build/icd/asahi_icd.json" <<'PYEOF'
+import json, pathlib, sys
+flat = json.loads(pathlib.Path(sys.argv[1]).read_text())
+source = json.loads(pathlib.Path(sys.argv[2]).read_text())
+if flat.get("file_format_version") != "1.0.0":
+    raise SystemExit("flat ICD manifest has unsupported file_format_version")
+icd = flat.get("ICD", {})
+if icd.get("library_path") != ".\\vulkan_asahi.dll":
+    raise SystemExit("flat ICD manifest must load .\\vulkan_asahi.dll")
+if icd.get("library_arch") != "64":
+    raise SystemExit("flat ICD manifest must declare library_arch 64")
+if icd.get("api_version") != source.get("ICD", {}).get("api_version"):
+    raise SystemExit("flat ICD API version differs from Honeykrisp build manifest")
+PYEOF
 [[ -n $signer && -x $signer ]] || {
     print -u2 'missing osslsigncode; set OSSLSIGNCODE to its executable'; exit 2
 }
@@ -47,7 +79,7 @@ for artifact in "$driver_build/AppleAgxWddm.sys" \
     [[ -f $artifact ]] || { print -u2 "driver build did not produce $artifact"; exit 3; }
 done
 
-# WinPE cannot run SignTool. Sign the binary before MakeCat hashes it so the
+# WinPE cannot run SignTool. Sign every PE before MakeCat hashes it so the
 # catalog covers the exact bytes Windows will load.
 sign_dir=$(mktemp -d "${TMPDIR:-/tmp}/ntasi-agx-wddm-sign.XXXXXX")
 trap '[[ -d $sign_dir ]] && rm -rf "$sign_dir"' EXIT HUP INT TERM
@@ -56,14 +88,59 @@ trap '[[ -d $sign_dir ]] && rm -rf "$sign_dir"' EXIT HUP INT TERM
     -n 'Aurora Silicon Apple T6020 AGX WDDM render miniport' \
     -in "$driver_build/AppleAgxWddm.sys" -out "$sign_dir/AppleAgxWddm.sys" >/dev/null
 mv "$sign_dir/AppleAgxWddm.sys" "$driver_build/AppleAgxWddm.sys"
+for render_member in AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll; do
+    "$signer" sign -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" -pass '' \
+        -ac "$certs/OEM_Intermediate_Cert_2017.cer" -h sha256 \
+        -n 'Aurora Silicon D3D11 render userspace' \
+        -in "$umd_build/$render_member" -out "$sign_dir/$render_member" >/dev/null
+    mv "$sign_dir/$render_member" "$driver_build/$render_member"
+done
+"$signer" sign -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" -pass '' \
+    -ac "$certs/OEM_Intermediate_Cert_2017.cer" -h sha256 \
+    -n 'Aurora Silicon Honeykrisp D3DKMT Vulkan ICD' \
+    -in "$honeykrisp_build/bin/vulkan_asahi.dll" \
+    -out "$sign_dir/vulkan_asahi.dll" >/dev/null
+mv "$sign_dir/vulkan_asahi.dll" "$driver_build/vulkan_asahi.dll"
+cp -f "$driver_dir/asahi_d3dkmt_icd.json" "$driver_build/asahi_d3dkmt_icd.json"
 (cd "$driver_build" && shasum -a 256 AppleAgxWddm.sys \
-    AppleAgxWddm.inf > SHA256SUMS.txt)
+    AppleAgxWddm.inf AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll \
+    vulkan_asahi.dll asahi_d3dkmt_icd.json > SHA256SUMS.txt)
 
 rm -rf "$stage" "$stage_image"
 mkdir -p "$stage/package" "$stage/makecat" "$stage/signing" "$stage/results"
 cp -f "$driver_build/AppleAgxWddm.sys" \
     "$driver_build/AppleAgxWddm.inf" "$driver_dir/AppleAgxWddm.cdf" \
+    "$driver_build/AuroraD3D11Triton.dll" \
+    "$driver_build/dxvk_d3d11.dll" "$driver_build/dxvk_dxgi.dll" \
+    "$driver_build/vulkan_asahi.dll" "$driver_build/asahi_d3dkmt_icd.json" \
     "$stage/package/"
+
+# Fail-closed completeness gate: every file the packaged INF's
+# [SourceDisksFiles] names must exist in the package, or pnputil refuses the
+# entire package at install time. This is the exact failure the 2026-08-06
+# hardware run measured; it must never survive to a target again.
+python3 - "$stage/package/AppleAgxWddm.inf" "$stage/package" <<'PYEOF'
+import re, sys
+from pathlib import Path
+inf, package = Path(sys.argv[1]), Path(sys.argv[2])
+text = inf.read_text(encoding="utf-8", errors="replace")
+m = re.search(r"^\[SourceDisksFiles\]\s*$(.*?)(?=^\[)", text,
+              re.MULTILINE | re.DOTALL)
+if not m:
+    sys.exit("AppleAgxWddm.inf has no [SourceDisksFiles] section")
+missing = []
+for line in m.group(1).splitlines():
+    line = line.split(";", 1)[0].strip()
+    if not line or "=" not in line:
+        continue
+    name = line.split("=", 1)[0].strip()
+    if not (package / name).is_file():
+        missing.append(name)
+if missing:
+    sys.exit("package is missing [SourceDisksFiles] members "
+             f"{missing}; pnputil would refuse the whole package")
+print("package completeness: every [SourceDisksFiles] member is present")
+PYEOF
 cp -f "$input_dir/make-apple-agx-wddm-catalog.cmd" "$stage/"
 # devcon creates the root-enumerated node the caps probe installs against
 # (CAPS-PROBE.md). Staged with the package so the target needs nothing else.
@@ -101,7 +178,9 @@ STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" \
     zsh "$script_dir/make-apple-agx-wddm-catalog-qemu.sh"
 cp -f "$stage/package/AppleAgxWddm.cat" "$driver_build/AppleAgxWddm.cat"
 (cd "$driver_build" && shasum -a 256 AppleAgxWddm.sys \
-    AppleAgxWddm.inf AppleAgxWddm.cat > SHA256SUMS.txt)
+    AppleAgxWddm.inf AppleAgxWddm.cat AuroraD3D11Triton.dll \
+    dxvk_d3d11.dll dxvk_dxgi.dll vulkan_asahi.dll \
+    asahi_d3dkmt_icd.json > SHA256SUMS.txt)
 print 'AppleAgxWddm signed package ready:'
 print "  $stage/package (AppleAgxWddm; ACPI\\NTAS0024 and Root\\AppleAgxWddm)"
 print ''

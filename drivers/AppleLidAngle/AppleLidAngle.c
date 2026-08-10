@@ -432,11 +432,86 @@ NTSTATUS AppleLidAngleEvtD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetS
     return STATUS_SUCCESS;
 }
 
+/*
+ * The read-only consumer interface.  See AppleLidAngleIoctl.h for why it
+ * exists and why it carries no timestamp and no write path.
+ *
+ * The queue is NOT power managed.  A consumer -- drivers/AuroraPlatformPower --
+ * polls this to decide whether the lid is shut, and the honest answer to
+ * "what is the angle" when this device is out of D0 is "the counter has
+ * stopped", not "your request is parked until I come back".  A parked request
+ * would make the policy driver's staleness detector see a stall it cannot
+ * distinguish from a wedged coprocessor, and staleness is the thing that
+ * decides whether the angle is allowed to sleep the machine.
+ */
+VOID AppleLidAngleEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
+                                     size_t OutputBufferLength, size_t InputBufferLength,
+                                     ULONG IoControlCode)
+{
+    PNTASI_LAS_ADAPTER adapter;
+    PAPPLE_LID_ANGLE_STATE_OUT out;
+    NTSTATUS status;
+    size_t written = 0;
+
+    UNREFERENCED_PARAMETER(InputBufferLength);
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    PAGED_CODE();
+
+    adapter = AppleLidAngleGetContext(WdfIoQueueGetDevice(Queue));
+
+    if (IoControlCode != IOCTL_APPLE_LID_ANGLE_GET_STATE) {
+        WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+
+    RtlZeroMemory(out, sizeof(*out));
+    out->Version = APPLE_LID_ANGLE_STATE_VERSION;
+
+    if (adapter->HardwareReady)
+        out->Flags |= APPLE_LID_ANGLE_STATE_FLAG_HARDWARE_READY;
+    if (adapter->LasServiceFound)
+        out->Flags |= APPLE_LID_ANGLE_STATE_FLAG_SERVICE_BOUND;
+    if (adapter->Sensor.have_sample)
+        out->Flags |= APPLE_LID_ANGLE_STATE_FLAG_HAVE_SAMPLE;
+    if (ntasi_las_scale_is_identity(&adapter->Sensor.scale))
+        out->Flags |= APPLE_LID_ANGLE_STATE_FLAG_SCALE_DEFAULT;
+    if (adapter->Sensor.samples_clamped != 0u)
+        out->Flags |= APPLE_LID_ANGLE_STATE_FLAG_EVER_CLAMPED;
+
+    out->RawAngle = adapter->Sensor.last_raw;
+    out->Centidegrees = adapter->Sensor.last_centidegrees;
+    out->SamplesReceived = adapter->Sensor.samples_received;
+    out->SamplesPublished = adapter->Sensor.samples_published;
+    out->SamplesMalformed = adapter->Sensor.samples_malformed;
+    if (adapter->Sensor.observed_any) {
+        out->ObservedRawMin = adapter->Sensor.observed_raw_min;
+        out->ObservedRawMax = adapter->Sensor.observed_raw_max;
+    }
+    out->ScaleNumerator = adapter->Sensor.scale.numerator;
+    out->ScaleDenominator = adapter->Sensor.scale.denominator;
+    out->ScaleOffsetCentidegrees = adapter->Sensor.scale.offset_centidegrees;
+    out->SensorState = (ULONG)adapter->Sensor.state;
+    out->LasEndpoint = adapter->LasEndpoint;
+    out->LasChannel = adapter->LasChannel;
+    out->ServicesAnnounced = adapter->ServicesAnnounced;
+
+    written = sizeof(*out);
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, written);
+}
+
 NTSTATUS AppleLidAngleEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_PNPPOWER_EVENT_CALLBACKS pnpPower;
     WDF_TIMER_CONFIG timerConfig;
+    WDF_IO_QUEUE_CONFIG queueConfig;
+    WDFQUEUE queue;
     WDFDEVICE device;
     PNTASI_LAS_ADAPTER adapter;
     NTSTATUS status;
@@ -486,6 +561,29 @@ NTSTATUS AppleLidAngleEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     status = WdfTimerCreate(&timerConfig, &attributes, &adapter->PollTimer);
     if (!NT_SUCCESS(status))
         return status;
+
+    /*
+     * The consumer interface.  A failure here is NOT fatal to the start, for
+     * the same reason a refused boot plan is not: this driver's first job is
+     * to publish evidence about a coprocessor nobody has talked to yet, and a
+     * device that refuses to start destroys the context that would explain
+     * why.  Losing the interface costs the lid policy; it does not cost the
+     * sensor or the telemetry record.
+     */
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchSequential);
+    queueConfig.PowerManaged = WdfFalse;
+    queueConfig.EvtIoDeviceControl = AppleLidAngleEvtIoDeviceControl;
+    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &queue);
+    if (NT_SUCCESS(status)) {
+        status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_APPLE_LID_ANGLE,
+                                                NULL);
+    }
+    if (!NT_SUCCESS(status)) {
+        LAS_LOG(DPFLTR_WARNING_LEVEL,
+                "consumer interface unavailable (%08lX); the sensor and the start "
+                "telemetry are unaffected, the lid policy is not\n",
+                status);
+    }
 
     AppleLidAnglePublishTelemetry(adapter, TRUE);
     return STATUS_SUCCESS;

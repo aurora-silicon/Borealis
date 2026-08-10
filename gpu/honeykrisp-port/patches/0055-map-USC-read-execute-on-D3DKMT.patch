@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <drivers@aurorasilicon.invalid>
+Date: Mon, 10 Aug 2026 08:45:00 -0400
+Subject: [PATCH] asahi/d3dkmt: map USC as read-execute
+
+Windows enforces W^X while materializing GPU page tables.  Honeykrisp's bind
+flags describe the BO's generic capabilities, so shader-heap allocations can
+arrive as GPU read/write even though the GPU only fetches them after placement
+inside the dedicated USC VA window.  Asking VidMm for Write+Execute makes it
+publish DXGK_PTE.NoExecute=1; the miniport then correctly refuses the
+contradictory USC mapping and dxgkrnl retries UPDATE_PAGE_TABLE forever.
+
+The VA-region policy is already the source of executability because the DRM
+bind ABI has no execute bit.  Make the same policy authoritative for write
+access: mappings wholly inside the USC window are GPU read-execute, never
+write-execute or write-only.  CPU shader uploads remain unchanged through the
+allocation mapping, and AGX receives the same GPU-readable user UAT class used
+by the native driver.
+---
+ src/asahi/lib/agx_d3dkmt_core.c       | 6 ++++++
+ src/asahi/lib/agx_d3dkmt_core_tests.c | 9 +++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/src/asahi/lib/agx_d3dkmt_core.c b/src/asahi/lib/agx_d3dkmt_core.c
+index 11111111111..22222222222 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -231,6 +231,12 @@ translate_one(const struct agx_d3dkmt_bind *b,
+     * field -- so executability is derived from the address, exactly as the
+     * Linux driver derives it from the VA region. */
+    if (in_usc(policy, b->addr, b->range)) {
++      /* VidMm enforces W^X. The BO may be generically writable, but once it
++       * is placed in the dedicated shader window AGX only fetches it; CPU
++       * uploads use the allocation mapping rather than GPU write access.
++       * A Write+Execute request otherwise returns a NoExecute DXGK_PTE. */
++      prot &= ~AGX_KMT_GPUVA_PROT_WRITE;
++      drv &= ~(uint64_t)AGXW_VAPROT_WRITE_ONLY;
+       prot |= AGX_KMT_GPUVA_PROT_EXECUTE;
+       drv |= AGXW_VAPROT_USC;
+    }
+diff --git a/src/asahi/lib/agx_d3dkmt_core_tests.c b/src/asahi/lib/agx_d3dkmt_core_tests.c
+index 33333333333..44444444444 100644
+--- a/src/asahi/lib/agx_d3dkmt_core_tests.c
++++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
+@@ -362,6 +362,15 @@ test_bind_write_only_and_usc(void)
+    CHECK(ops[0].MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_EXECUTE);
+    CHECK(ops[0].MapProtect.DriverProtection & AGXW_VAPROT_USC);
+ 
++   /* A generic RW BO becomes RX after placement in the USC VA window. */
++   usc.flags = AGX_D3DKMT_BIND_READ | AGX_D3DKMT_BIND_WRITE;
++   CHECK_EQ(agx_d3dkmt_translate_binds(&usc, 1, &policy, ops, 4, &n),
++            AGX_D3DKMT_OK);
++   CHECK(ops[0].MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_EXECUTE);
++   CHECK(!(ops[0].MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_WRITE));
++   CHECK(!(ops[0].MapProtect.DriverProtection & AGXW_VAPROT_WRITE_ONLY));
++   usc.flags = AGX_D3DKMT_BIND_READ;
++
+    /* Last page of the window is still inside it. */
+    usc.addr = policy.usc_base + policy.usc_size - AGXW_PAGE_SIZE;
+    usc.range = AGXW_PAGE_SIZE;
+-- 
+2.50.1

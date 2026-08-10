@@ -24,7 +24,7 @@
  * DLL's own exports needs no elevation). This is how a loader talks to any
  * ICD; it is not a way of forging device enumeration.
  *
- * Usage: icdprobe.exe <path-to-icd.dll>
+ * Usage: icdprobe.exe <path-to-icd.dll> [--create-device]
  *
  * Same style as vkprobe.c: pure C99, no Vulkan SDK header dependency, links
  * only kernel32. Exit codes: 0 ok, 2 no LoadLibrary, 3 missing entry point,
@@ -38,11 +38,14 @@
 
 typedef void *VkInstance_T;      typedef VkInstance_T *VkInstance;
 typedef void *VkPhysicalDevice_T; typedef VkPhysicalDevice_T *VkPhysicalDevice;
+typedef void *VkDevice_T; typedef VkDevice_T *VkDevice;
 typedef int VkResult;
 typedef unsigned VkBool32;
 #define VK_SUCCESS 0
 #define VK_STRUCTURE_TYPE_APPLICATION_INFO 0
 #define VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1
+#define VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO 2
+#define VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO 3
 #define VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT 1000128004
 #define VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT 0x00000001
 #define VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT 0x00000010
@@ -104,6 +107,15 @@ typedef struct {
 
 typedef struct { unsigned queueFlags, queueCount, timestampValidBits;
     unsigned w, h, d; } VkQueueFamilyProperties_local;
+typedef struct { unsigned sType; const void *pNext; unsigned flags;
+    unsigned queueFamilyIndex; unsigned queueCount;
+    const float *pQueuePriorities; } VkDeviceQueueCreateInfo_local;
+typedef struct { unsigned sType; const void *pNext; unsigned flags;
+    unsigned queueCreateInfoCount;
+    const VkDeviceQueueCreateInfo_local *pQueueCreateInfos;
+    unsigned enabledLayerCount; const char *const *ppEnabledLayerNames;
+    unsigned enabledExtensionCount; const char *const *ppEnabledExtensionNames;
+    const void *pEnabledFeatures; } VkDeviceCreateInfo_local;
 
 typedef void (*PFN_vkVoidFunction)(void);
 typedef PFN_vkVoidFunction (__stdcall *PFN_vk_icdGetInstanceProcAddr)(VkInstance, const char *);
@@ -114,6 +126,11 @@ typedef VkResult (__stdcall *PFN_vkEnumeratePhysicalDevices)(VkInstance, unsigne
 typedef void (__stdcall *PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties_local *);
 typedef void (__stdcall *PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties_local *);
 typedef void (__stdcall *PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, unsigned *, VkQueueFamilyProperties_local *);
+typedef VkResult (__stdcall *PFN_vkCreateDevice)(VkPhysicalDevice,
+    const VkDeviceCreateInfo_local *, const void *, VkDevice *);
+typedef void (__stdcall *PFN_vkDestroyDevice)(VkDevice, const void *);
+typedef PFN_vkVoidFunction (__stdcall *PFN_vkGetDeviceProcAddr)(VkDevice,
+    const char *);
 
 static const char *devtype(unsigned t)
 {
@@ -144,7 +161,19 @@ static VkBool32 __stdcall debug_message(
 
 int main(int argc, char **argv)
 {
+    /* Keep every stage visible when the probe is driven over SSH or redirected
+     * into a watchdog log.  Fully-buffered stdout otherwise hides the exact
+     * call that wedged until process exit, which is precisely the evidence
+     * this diagnostic exists to preserve. */
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
     const char *dllpath = (argc > 1) ? argv[1] : "vulkan_asahi_shim.dll";
+    const int create_device = argc > 2 && strcmp(argv[2], "--create-device") == 0;
+    if (argc > 3 || (argc > 2 && !create_device)) {
+        printf("usage: icdprobe.exe <path-to-icd.dll> [--create-device]\n");
+        return 2;
+    }
 
     HMODULE icd = LoadLibraryA(dllpath);
     if (!icd) {
@@ -259,6 +288,60 @@ int main(int argc, char **argv)
                        m.memoryHeaps[k].flags,
                        (m.memoryHeaps[k].flags & 1) ? " DEVICE_LOCAL" : "");
         }
+    }
+
+    if (create_device) {
+        PFN_vkCreateDevice createDevice =
+            (PFN_vkCreateDevice)(void *)gipa(inst, "vkCreateDevice");
+        PFN_vkGetDeviceProcAddr gdpa =
+            (PFN_vkGetDeviceProcAddr)(void *)gipa(inst, "vkGetDeviceProcAddr");
+        VkQueueFamilyProperties_local qf[8];
+        unsigned q = 8;
+        unsigned family = ~0u;
+        float priority = 1.0f;
+        VkDeviceQueueCreateInfo_local qci = {0};
+        VkDeviceCreateInfo_local dci = {0};
+        VkDevice device = NULL;
+
+        if (!createDevice || !gdpa || !getQF) {
+            printf("FAIL: missing logical-device entry points\n");
+            return 8;
+        }
+        memset(qf, 0, sizeof qf);
+        getQF(devs[0], &q, qf);
+        for (unsigned i = 0; i < q; ++i) {
+            if (qf[i].queueCount != 0) {
+                family = i;
+                break;
+            }
+        }
+        if (family == ~0u) {
+            printf("FAIL: no usable queue family\n");
+            return 8;
+        }
+
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = family;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &priority;
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        r = createDevice(devs[0], &dci, NULL, &device);
+        if (r != VK_SUCCESS) {
+            printf("FAIL: vkCreateDevice -> %d\n", r);
+            return 8;
+        }
+        printf("logical device: created\n");
+
+        PFN_vkDestroyDevice destroyDevice =
+            (PFN_vkDestroyDevice)(void *)gdpa(device, "vkDestroyDevice");
+        if (!destroyDevice) {
+            printf("FAIL: no vkDestroyDevice\n");
+            return 8;
+        }
+        destroyDevice(device, NULL);
+        printf("logical device: destroyed\n");
     }
 
     PFN_vkDestroyInstance destroyInstance =

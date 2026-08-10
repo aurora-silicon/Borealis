@@ -15,9 +15,36 @@ Provider = %ProviderName%
 ; installed one. PnP ranks candidates and keeps the driver it already has when
 ; the challenger is not strictly better, so shipping an unchanged version makes
 ; `pnputil /install` a silent no-op that looks exactly like a broken package.
-; 0.4.0.0 is the present-completion revision: swap retirement, the dcpep
-; callback fix, the non-storming ISR, the v3 scanout ABI, diagnostics v4.
-DriverVer = 08/06/2026,0.4.0.0
+;
+; 0.5.0.0 carries the same code as the present-completion revision (swap
+; retirement, the dcpep callback fix, the non-storming ISR, the v3 scanout
+; ABI, diagnostics v4, the Parameters\EnableDcpTakeover read fix). The number
+; jumps because the J414s guest holds a PRE-REPO package "0.4.12.0, dated
+; 07/30/2026" (measured 2026-08-06, `pnputil /enum-devices ACPI\NTAS0070
+; /drivers`) that this repo cannot rebuild or audit. The 08/06 0.4.0.0 outranked
+; it -- but only on DATE, with the version field reading as a downgrade, and a
+; rollback silently reinstates the unauditable binary. Every repo version from
+; here on is strictly above 0.4.12.0 so ranking never depends on the date
+; tiebreaker and a lower-versioned package is by construction not ours.
+; 0.5.1.0 added the durable AppleDisplayRuntimeTelemetryV1 record; its first
+; hardware read isolated the dark panel to EnumVidPnCofuncModality failing
+; STATUS_GRAPHICS_INVALID_FREQUENCY (commit/visibility/present never called).
+; 0.5.2.0 acts on that: a second, Microsoft-sample-shaped NOTSPECIFIED target
+; mode so a committable topology exists whichever signal representation
+; dxgkrnl accepts, plus ADRT v2 recording WHICH internal enum step failed and
+; both target pfnAddMode statuses.
+; 0.5.3.0: ADST v2 -- the DCP takeover boot stage, dcpep callback counters,
+; swap counters and the observed D589 in_len are now in the DURABLE start
+; record, so the first EnableDcpTakeover=1 hardware run is fully readable
+; from the registry even if it hangs; the JDSP snapshot reader stays off the
+; critical path.
+; 0.5.4.0: ADST v3 appends the exact DCP boot and cleanup NTSTATUS values and
+; flushes a post-call record. A failed opt-in takeover can no longer leave the
+; only durable evidence at the pre-call DART_ADOPT/STATUS_PENDING snapshot.
+; 0.5.5.0: accepts NTAS0070's live boot-framebuffer _CRS range as a seventh
+; ownership-only resource, cross-checks it against acquired POST geometry, and
+; never maps it as DCP MMIO.
+DriverVer = 08/08/2026,0.5.5.0
 CatalogFile = AppleDisplay.cat
 PnpLockdown = 1
 

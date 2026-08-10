@@ -16,6 +16,25 @@
 
 #include "AppleAgxWddm.h"
 
+#define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
+#define AGXW_ESCAPE_ERR_IO (-5)
+#define AGXW_ESCAPE_ERR_NODEV (-19)
+
+static NTSTATUS AgxwEscapeWriteReply(
+    struct agxw_escape_header *Header,
+    void *Destination,
+    const void *Source,
+    SIZE_T Size)
+{
+    __try {
+        RtlCopyMemory(Destination, Source, Size);
+        Header->status = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
+    return STATUS_SUCCESS;
+}
+
 /*
  * Write the errno-style result back into the caller's buffer. Every write
  * through a probed user pointer still needs SEH: the probe proved the address
@@ -54,30 +73,17 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
     header = (struct agxw_escape_header *)Escape->pPrivateDriverData;
 
     /*
-     * PROBE FIRST. THIS IS A USER/KERNEL SECURITY BOUNDARY.
+     * Dxgkrnl marshals D3DKMT_ESCAPE::pPrivateDriverData before invoking the
+     * miniport DDI, so this is a kernel-addressed DDI buffer, not the caller's
+     * raw user pointer. ProbeForWrite therefore rejects every valid escape
+     * with STATUS_INVALID_USER_BUFFER. Validate the complete private-data
+     * contract as Microsoft requires, and retain SEH around every access so a
+     * malformed DDI buffer cannot bugcheck the machine.
      *
-     * D3DKMTEscape is reachable from any process with a handle to this adapter,
-     * and pPrivateDriverData is that process's pointer. Two things follow, and
-     * the second is the one that gets missed:
-     *
-     *   1. The buffer may be unmapped or read-only -> SEH.
-     *   2. SEH IS NOT ENOUGH. A caller can pass a KERNEL address, which is
-     *      mapped, so no exception is raised and the writes below would modify
-     *      kernel memory on the caller's behalf. ProbeForWrite is what rejects
-     *      that, and it is mandatory rather than defensive. The virtio-gpu
-     *      miniport shipped an escape without it
-     *      (reference-utm-neptune-kmd 9e401e94).
-     *
-     * We probe for WRITE because the handler writes `status` back even on the
-     * failure paths; ProbeForWrite implies readability.
-     *
-     * The header is then copied to a local before validation, so a second
-     * thread cannot mutate the fields between the check and their use --
-     * validating in place would be a TOCTOU on every field.
+     * Copy the header once and use only that snapshot for dispatch, closing
+     * field-by-field validation/use drift even if the producer is faulty.
      */
     __try {
-        ProbeForWrite(Escape->pPrivateDriverData, Escape->PrivateDriverDataSize,
-                      __alignof(struct agxw_escape_header));
         RtlCopyMemory(&local, header, sizeof(local));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_USER_BUFFER;
@@ -95,7 +101,7 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
 
     payload = (void *)(header + 1);
 
-    switch (header->op) {
+    switch (local.op) {
     case AGXW_ESC_GET_PARAMS:
         /*
          * SEAM: fill `payload` from agxkmd_t6020_params, the same portable core
@@ -110,17 +116,34 @@ NTSTATUS AgxwEscape(PAGXW_ADAPTER Adapter, const DXGKARG_ESCAPE *Escape)
          * drm_asahi_get_params indirection and no user pointer to marshal.
          */
         NT_ASSERT(required == AGXW_PARAMS_GLOBAL_SIZE);
-        AGXW_UNUSED(payload);
-        AgxwEscapeSetStatus(header, -1); /* -EPERM until the params core is wired */
-        return STATUS_NOT_IMPLEMENTED;
+        if (!Adapter->MeasuredParamsValid) {
+            AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_NODEV);
+            return STATUS_DEVICE_NOT_READY;
+        }
+        KeMemoryBarrier();
+        return AgxwEscapeWriteReply(
+            header, payload, &Adapter->MeasuredParams,
+            sizeof(Adapter->MeasuredParams));
 
     case AGXW_ESC_GET_TIME:
-        /* SEAM: CNTPCT_EL0 / CNTFRQ_EL0 read, as ioctl_params.c does. The
-         * existing build gate disassembles ioctl_params.obj and fails if those
-         * register reads are absent. */
+    {
+        struct ntasi_kmd_uapi_get_time time = {0};
+        uint64_t raw_counter;
+
         NT_ASSERT(required == AGXW_GET_TIME_SIZE);
-        AgxwEscapeSetStatus(header, -1);
-        return STATUS_NOT_IMPLEMENTED;
+        if ((uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0) !=
+            NTASI_AGX_T6020_COUNTER_HZ) {
+            AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_IO);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        raw_counter = (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0);
+        if (ntasi_agx_t6020_ticks_to_ns(
+                raw_counter, &time.gpu_timestamp) != NTASI_AGX_TIME_OK) {
+            AgxwEscapeSetStatus(header, AGXW_ESCAPE_ERR_IO);
+            return STATUS_INTEGER_OVERFLOW;
+        }
+        return AgxwEscapeWriteReply(header, payload, &time, sizeof(time));
+    }
 
     default:
         /* Unreachable: agxw_escape_validate already rejected unknown ops. Kept

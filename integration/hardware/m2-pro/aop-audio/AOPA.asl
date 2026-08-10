@@ -1,6 +1,24 @@
 /** @file
   J414s AOP (Always-On Processor) internal microphone array ACPI device.
 
+  ==========================================================================
+  THIS FILE IS THE SPECIFICATION.  THE BUILD DOES NOT COMPILE IT.
+  ==========================================================================
+  It is NOT listed in any INF [Sources] section and produces no .aml in the
+  firmware volume.  NtasiInstallMediaTables() in
+  Silicon/Apple/AppleSiliconPkg/Drivers/AcpiPlatformDxe/AcpiPlatform.c builds
+  the equivalent SSDT with AmlLib at DXE runtime, gated on
+  NTASI_ENABLE_MEDIA_PUBLICATION.  See ISP.asl's header for why a static table
+  was not used and for the string-_DSD omission.
+  Tests/test_j414s_media_acpi_contract.py pins this file against that C table.
+
+  This is the only one of the three media devices with no pmgr_east window, so
+  it is also the only one with no resource overlap against KBL0 -- see the
+  "KNOWN RESOURCE OVERLAP" section of ISP.asl for what the other two hit.
+
+  Originally authored as drivers-side specification in
+  the retained AuroraSilicon M2 Pro AOP-audio evidence.
+
   AppleAopAudio drives the machine's INTERNAL PDM microphone array, which is
   not on the MCA I2S complex at all: it is a PDM front end owned by the AOP
   coprocessor, decimated in AOP firmware, and delivered over the AOP's own
@@ -131,6 +149,31 @@ DefinitionBlock ("AOPA.aml", "SSDT", 0x02, "Apple", "J414AOPA", 0x00000001)
                     0x0000000000000000,
                     0x0000000000034000
                     )
+                //
+                // AIC line 631 (admac-aop-audio), published LAST, after all
+                // four memory windows.  Below the carrier's 1019 limit, so it
+                // is identity-mapped and needs NO CSRT ALI2 entry.
+                //
+                // MEASURED CAVEAT, recorded so nobody assumes otherwise:
+                // AppleAopAudio contains no CmResourceTypeInterrupt handling
+                // and no WdfInterrupt object at all.  This descriptor is
+                // therefore inert for the shipped driver -- the capture ring
+                // is still advanced by a 2 ms WDF timer and the RTKit/AFK
+                // handshake still polls the ASC mailbox.  It is published so
+                // the resource is already in the devnode when the driver grows
+                // an ISR, and because the arbiter granting it now is evidence
+                // it will grant it then.
+                //
+                // The mailbox lines 613/614/615/616 and dart-aop 628 are NOT
+                // published.  They are equally legal, and each one is another
+                // descriptor the arbiter must satisfy for a devnode that reads
+                // none of them; 631 is the single line a future capture ISR
+                // actually needs.  Adding the others is one line each.
+                //
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, , , )
+                {
+                    631
+                }
             })
 
             //
@@ -168,7 +211,7 @@ DefinitionBlock ("AOPA.aml", "SSDT", 0x02, "Apple", "J414AOPA", 0x00000001)
                     Package () { "ntasp,aop-aic-mailbox-3", 616 },
                     Package () { "ntasp,aop-aic-dart", 628 },
                     Package () { "ntasp,aop-aic-admac", 631 },
-                    Package () { "ntasp,aop-interrupts-published", Zero },
+                    Package () { "ntasp,aop-interrupts-published", One },
                     Package () { "ntasp,aop-csrt-ali2-required", Zero },
 
                     // Coprocessor facts.

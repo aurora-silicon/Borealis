@@ -41,6 +41,60 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v44 = 1920 bytes (the random seed, recorded in full, appended 2026-08-06
+ *                    after the five-boot diff left the 0x100-byte seed as the
+ *                    ONLY host-side input that varies per boot and is absent
+ *                    from the record -- and signed boot completes 2-in-7
+ *                    with byte-identical everything else)
+ *  v43 = 1656 bytes (the download-entry ladder, appended 2026-08-06 after
+ *                    gens 93 and 172 both stopped with publish_count 11,
+ *                    last site DOWNLOAD_ENTRY, download_step 0 -- and the
+ *                    span from that flush through the gate probes and the
+ *                    2.27 MB windowed copy turned out to publish NOTHING,
+ *                    so gate_state 0 had been read as "the gate never ran"
+ *                    when it only meant "nothing published after the gate
+ *                    started")
+ *  v42 = 1640 bytes (the gate given a SECOND probe point and moved ahead of
+ *                    the image copy, appended 2026-08-06 -- one address
+ *                    cannot prove an aperture the m1n1 trace already showed
+ *                    is live above RamBase and dead below it)
+ *  v41 = 1624 bytes (the SECOND GATE for the backplane TCM route, appended
+ *                    2026-08-06 after the disassembly put the bugcheck on an
+ *                    ordinary windowed TCM read licensed by arithmetic alone
+ *                    -- the backplane route relocated BAR2's abort rather
+ *                    than avoiding it)
+ *  v40 = 1592 bytes (the CA7 wrapper read a THIRD time, when the wait gives
+ *                    up, appended 2026-08-06 after five failures split into
+ *                    two modes -- wrote a verdict, or wrote nothing -- that
+ *                    an identical release cannot explain)
+ *  v39 = 1576 bytes (real elapsed wait time and the timeout actually in
+ *                    force, appended 2026-08-06 after a five-record diff left
+ *                    firmware_wait_ms as the ONLY differing field -- and it
+ *                    turned out to be arithmetic over a loop counter, not a
+ *                    clock)
+ *  v38 = 1560 bytes (the shared flags and the host-ready receipt, appended
+ *                    2026-08-06 after a cold boot produced a verifiably live
+ *                    firmware that consumed nothing -- and datapath_step
+ *                    HOST_READY_DONE turned out to prove only that the
+ *                    branch was reached, not that the doorbell was written)
+ *  v37 = 1544 bytes (the publish trajectory deepened to 32, appended
+ *                    2026-08-06 after publish_count 25 against a 16-deep
+ *                    window meant nine entries -- all of PrepareHardware --
+ *                    had already been discarded from every trace read)
+ *  v36 = 1528 bytes (the publish trajectory and the four retained
+ *                    generation slots, appended 2026-08-06 after a retry
+ *                    storm overwrote the only run that ever reached the
+ *                    msgbuf layer -- on a device PnP retries, the
+ *                    informative start is always the one destroyed first)
+ *  v35 = 1512 bytes (the publish provenance, appended 2026-08-06 after v34's
+ *                    own pre-doorbell flush produced a record whose
+ *                    DOORBELL_ARMED bit was clear BECAUSE THE FLUSH RAN
+ *                    FIRST -- and was read as the doorbell having failed)
+ *  v34 = 1480 bytes (the msgbuf instrumentation, appended 2026-08-06 after
+ *                    the radio came up and the FIRST command timed out --
+ *                    rings built, GET_VERSION issued, no completion, and no
+ *                    way to tell a doorbell the firmware never saw from a
+ *                    completion nobody read)
  *  v33 = 1416 bytes (the post-release SRAM diff, appended 2026-08-06 after
  *                    the first fully clean failure: image verified in SRAM,
  *                    CA7 released with CPUHALT cleared, a full minute of
@@ -184,7 +238,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 33u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 44u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -571,7 +625,16 @@ enum apple_bcm_wifi_tcm_gate {
     APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_DISABLED = 10,
     APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_UNPLANNABLE = 11,
     APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_PROBE_FAILED = 12,
-    APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_PROVEN = 13,
+    /*
+     * RENAMED from BACKPLANE_PROVEN (0.66.0.0), value unchanged -- records
+     * carrying 13 exist and keep their meaning. Its only licence is
+     * backend == BACKPLANE out of AppleBcmWifiSelectTcmBackend(): it is a
+     * route SELECTION taken by arithmetic, not a probe result, and by 0.65
+     * it was being leaned on as an execution marker while its name asserted
+     * evidence it never gathered. The gathered evidence lives in
+     * tcm_backplane_gate_state, and only after the two-ended gate runs.
+     */
+    APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_SELECTED = 13,
     /*
      * 0.28.0.0. The six-access round trip PASSED and then the pre-write read
      * sweep did not: some page of the RAM window between the two proven ends
@@ -2139,7 +2202,851 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t post_release_after[4];
     uint32_t post_release_changed;
     uint32_t post_release_sampled;
+
+    /* ---- Appended in version 34 (2026-08-06). ----
+     *
+     * THE MSGBUF LAYER, INSTRUMENTED. NOTHING HERE CHANGES RING BEHAVIOUR.
+     *
+     * MEASURED 2026-08-06, 0.52 gen 69: the radio RUNS. The image is resident
+     * and read-back verified in SRAM, signed boot completes (signed_step 18),
+     * firmware_status 0, and the firmware publishes its shared-info pointer --
+     * firmware_shared_word_last moved from the seeded 0xe9bf1640 to 0x0043b800
+     * on its own. The rings then build cleanly (ring_status 0), GET_VERSION is
+     * issued, and nothing comes back: stage 13 GET_VERSION_COMPLETE with
+     * terminal_status 0xC00000B5 STATUS_IO_TIMEOUT.
+     *
+     * This is NOT an interrupt-wait bug. AppleBcmWifiHwIoctl()'s bounded wait
+     * calls AppleBcmWifiHwServiceRings() itself on every iteration when no
+     * interrupt has been seen, and no interrupt ever has been on this platform
+     * (firmware_boot_interrupts_before/_after 0, _observed 0). The driver is
+     * its own completion drain. Also measured after the timeout:
+     * firmware_mailbox_probe = 0, a genuine read of PCIe2 MAILBOXINT through
+     * the fixed alias -- the firmware never raised the doorbell bit either.
+     *
+     * So the record has to separate three worlds that today all read
+     * identically, as "the IOCTL timed out":
+     *
+     *   1. The firmware never saw the doorbell. The host write index advanced
+     *      and the doorbell was written, but the device read index never
+     *      moves and the device write index never moves. Chase the doorbell
+     *      ADDRESS and VALUE -- doorbell_address / doorbell_value are here so
+     *      the register actually written is in the record rather than
+     *      re-derived from Reg.H2DMailbox0 by whoever reads it.
+     *   2. The completion landed and nobody read it. The device's D2H write
+     *      index moved -- so firmware answered -- but service_rings_messages
+     *      stayed 0. Then the ring geometry (depth, item_len, the TCM index
+     *      addresses) is what is wrong, not the doorbell.
+     *   3. The submit path never ran at all. Nothing moves and
+     *      MSGBUF_SUBMIT_SITE_REACHED is clear.
+     *
+     * PACKING. Each index word carries BOTH ends of that ring, because one
+     * half alone cannot tell those worlds apart and two half-words cost the
+     * same as one:
+     *
+     *   h2d_write_index_*  low 16 = the HOST write index, high 16 = the
+     *                      DEVICE read index, both read back FROM TCM
+     *                      (H2D_CONTROL_SUBMIT).
+     *   d2h_read_index_*   low 16 = the HOST read index, high 16 = the
+     *                      DEVICE write index, both read FROM TCM
+     *                      (D2H_CONTROL_COMPLETE).
+     *
+     * The low half is exactly the field its name says. The high half is its
+     * counterpart, and it is the one that answers "did the firmware move".
+     * Reading back from TCM rather than reporting Ring->State is deliberate:
+     * the cached host index proves only that this driver incremented a
+     * variable, which is the class of phantom this project has now paid for
+     * seven times. Reading it back proves the index reached device-visible
+     * memory.
+     *
+     * WHEN EACH IS TAKEN.
+     *   _before      LATCHED ONCE, immediately before the FIRST doorbell
+     *                write -- the msgbuf layer's first device-visible action.
+     *                Never overwritten afterwards, so it is a true baseline.
+     *   _after       immediately after EVERY doorbell write, so it ends up
+     *                holding the state at the last one.
+     *   _at_timeout  in AppleBcmWifiHwIoctl()'s timeout branch, AFTER the
+     *                full bounded wait has expired. THIS is the sample that
+     *                decides world 2. An _after taken microseconds after the
+     *                doorbell cannot show a completion that arrives
+     *                milliseconds later; only this one spans the wait.
+     *
+     * EVERY FIELD CAN SAY "I WAS NOT TAKEN". msgbuf_sampled carries a receipt
+     * per half per sample point, gated on TcmRead16 actually returning TRUE,
+     * so a refused window move can never be read as an index of zero.
+     *
+     * The counters are LONGs incremented with Interlocked in the hardware
+     * block and copied into the record at publish time, exactly like
+     * window_readback_mismatches -- so they are never torn and never stale.
+     *
+     * WHY BOTH DRAIN PATHS ARE COUNTED. AppleBcmWifiHwServiceRings() and
+     * AppleBcmWifiHwPollService() take the SAME single-drainer token
+     * (hw->DrainBusy), and the poll timer is started before GET_VERSION is
+     * issued. So "service_rings_messages == 0" on its own is ambiguous
+     * between "nobody consumed the completion" and "the poll timer consumed
+     * it first", and a sweep count that stays flat while the pass count
+     * climbs means the token is being lost to the other path rather than the
+     * ring being empty. passes counts ENTRIES (before the gate); sweeps
+     * counts the drains that actually ran (after it); drain_collisions is the
+     * shared token-contention counter. passes - sweeps - collisions is the
+     * refusals that were neither.
+     */
+    uint32_t h2d_write_index_before;
+    uint32_t h2d_write_index_after;
+    uint32_t d2h_read_index_before;
+    uint32_t d2h_read_index_after;
+    uint32_t doorbell_address;
+    uint32_t doorbell_value;
+    uint32_t doorbell_writes;
+    uint32_t service_rings_passes;
+    uint32_t service_rings_messages;
+    uint32_t service_rings_sweeps;
+    uint32_t poll_service_passes;
+    uint32_t poll_service_messages;
+    uint32_t drain_collisions;
+    uint32_t h2d_write_index_at_timeout;
+    uint32_t d2h_read_index_at_timeout;
+    uint32_t msgbuf_sampled;
+
+    /* ---- Appended in version 35 (2026-08-06). ----
+     *
+     * WHICH PUBLISH WROTE THIS RECORD. THE EIGHTH PHANTOM, AND v34 BUILT IT.
+     *
+     * MEASURED 2026-08-06, 0.53 gen 93, machine alive: stage 12
+     * COMMON_RINGS_READY, terminal_status 0, msgbuf_sampled 0xB033 --
+     * SUBMIT_SITE_REACHED, BEFORE_LATCHED, all four before-halves, and
+     * FIRST_DOORBELL_FLUSHED all set, DOORBELL_ARMED CLEAR, doorbell_writes 0.
+     *
+     * That was read as "the submit path ran and then something between the
+     * flush and the doorbell returned or faulted". IT IS NOT. Look at the
+     * order in AppleBcmWifiRingSubmitLocked(): FIRST_DOORBELL_FLUSHED is set
+     * BEFORE AppleBcmWifiHwPublishTelemetryNow(), and DOORBELL_ARMED is set
+     * inside AppleBcmWifiRingDoorbell(), which runs AFTER it. So the record
+     * that flush writes ALWAYS has FIRST_DOORBELL_FLUSHED set and
+     * DOORBELL_ARMED clear, whatever happens next. Nothing sits between them
+     * except the flush itself.
+     *
+     * DOORBELL_ARMED clear in that record therefore says NOTHING about
+     * whether the doorbell was written. It is the same trap download_step was
+     * added for -- "firmware_image_readback_ok = 0 is the value at a flush
+     * that happened before the read-back was attempted" -- rebuilt one layer
+     * up, by the very version that was supposed to end this class of error.
+     *
+     * WHAT gen 93 ACTUALLY ESTABLISHES, and it is still worth having:
+     *   - the msgbuf layer reached its first submit;
+     *   - the host write index reached TCM and read back as 1;
+     *   - the device read index genuinely was 0 (receipted, not assumed);
+     *   - AND NO PUBLISH HAPPENED AFTERWARDS. The failure path in
+     *     EvtDeviceD0EntryPostInterruptsEnabled sets terminal_status to the
+     *     failure code and publishes; terminal_status is still 0, the value
+     *     EvtDeviceD0Entry's successful attach left. So
+     *     AppleBcmWifiStartInterruptDependentPhase() NEVER RETURNED.
+     *
+     * THE FIX IS GENERAL, NOT LOCAL. Any flush placed mid-path leaves a
+     * record whose later fields are all zero, and no amount of care at one
+     * call site prevents the next one. So the record now says WHO WROTE IT:
+     *
+     *   publish_count      every publish attempt, refused ones included
+     *   publish_last_site  the site code of the publish that wrote THIS image
+     *
+     * With those two, a reader can never again mistake a mid-flight snapshot
+     * for a terminal record: everything stamped after publish_last_site is
+     * unmeasured BY CONSTRUCTION, and the site says exactly where the cut is.
+     *
+     * AND THE PRE-DOORBELL FLUSH IS NO LONGER THE LAST WORD. A second flush
+     * follows the first doorbell, so the pair brackets it:
+     *   last site = PRE_FIRST_DOORBELL   -> stopped at or before the doorbell
+     *   last site = POST_FIRST_DOORBELL  -> the doorbell completed; look later
+     *
+     * doorbell_attempts / doorbell_completions straddle the Pcie2Write32
+     * itself, so "the MMIO write did not return" is separable from "execution
+     * never got there" -- which is the question gen 93 could not answer and
+     * which no single receipt bit can.
+     *
+     * datapath_step is the ordered marker through AppleBcmWifiHwStartDatapath,
+     * the region gen 93 stopped somewhere inside. It is published WITHOUT
+     * ZwFlushKey: the value still reaches the hive lazily, and on a machine
+     * that stays alive that is enough, while six synchronous hive flushes
+     * inside a PnP start callback would be a new hazard of exactly the kind
+     * this driver keeps discovering the hard way.
+     */
+    uint32_t publish_count;
+    uint32_t publish_last_site;
+    uint32_t submit_site_entries;
+    uint32_t doorbell_attempts;
+    uint32_t doorbell_completions;
+    uint32_t datapath_step;
+    uint32_t datapath_event_posted;
+    uint32_t datapath_rx_posted;
+
+    /* ---- Appended in version 36 (2026-08-06). ----
+     *
+     * THE TRAJECTORY, NOT JUST THE ENDPOINT -- AND A RECORD THAT SURVIVES THE
+     * RETRY THAT FOLLOWS IT.
+     *
+     * MEASURED 2026-08-06, 0.54 gen 96: publish_last_site 10
+     * (RELEASE_HARDWARE), publish_count 25, datapath_step 0,
+     * submit_site_entries 0, msgbuf_sampled 0, stage 10, terminal_status
+     * 0xC00000A3. The site did its job immediately -- that record was written
+     * by AppleBcmWifiSetTeardownStage(), i.e. it is a POST-MORTEM from the
+     * unwind, not a snapshot of the start. But it also exposed two gaps.
+     *
+     * GAP 1: publish_count 25 is a number with no shape. Twenty-five
+     * publishes for a start that never reached the datapath is either
+     * completely normal (PrepareHardware alone stamps eight stages, the
+     * download stamps seven steps, the unwind stamps up to six) or a loop,
+     * and the record could not say which. publish_site_history is the last
+     * sixteen sites in order, newest at index 15, so the shape of the run is
+     * in the record: a healthy start reads as a rising staircase, a retry
+     * loop repeats, and a run that died mid-path simply stops.
+     *
+     * GAP 2, AND IT IS THE ONE BLOCKING PROGRESS. Every start writes the same
+     * registry value, so each retry DESTROYS the record of the attempt before
+     * it. Generation 93 -- the only run that ever reached the msgbuf layer --
+     * was overwritten by 94, 95 and 96 before it could be read a second time.
+     * On a device that PnP retries after every failure, the informative run is
+     * ALWAYS the one that gets overwritten, because it is always first.
+     *
+     * So every publish is now ALSO mirrored into one of four generation-keyed
+     * slots, AppleBcmWifiStartTelemetryGen0..3, chosen by start_generation % 4.
+     * Four consecutive starts therefore survive in full, and a retry storm
+     * becomes four complete records instead of one wreck. The mirror is
+     * written under the SAME already-open key, so it costs one extra value
+     * assignment and no extra open, close or flush -- deliberately, after
+     * 0.53 taught this driver that instrumentation which changes the cost of
+     * the path it measures is not instrumentation.
+     *
+     * Note the mirror happens on EVERY publish, not only terminal ones. That
+     * is the whole point: generation 93 never reached a terminal publish at
+     * all -- it never returned -- and a mirror that only ran at the end would
+     * have preserved precisely nothing about the one run that mattered.
+     */
+    uint8_t publish_site_history[16];
+
+    /* ---- Appended in version 37 (2026-08-06). ----
+     *
+     * THE FIRST SIXTEEN ENTRIES WERE FALLING OFF THE FRONT.
+     *
+     * MEASURED 2026-08-06, 0.55 gen 97 and 0.56 gen 98: publish_count 25
+     * against a sixteen-deep window, so NINE entries had already been
+     * discarded -- every one of them from PrepareHardware, which alone stamps
+     * eight stages. Both traces began at D0_ENTRY_ATTACH not because that is
+     * where the run began but because that is where the window started.
+     *
+     * That is derivable (publish_count > depth means entries were dropped)
+     * but it is exactly the kind of derivation this project keeps getting
+     * wrong under time pressure, and it made the one genuinely ambiguous
+     * question -- were there five download-step publishes or six? -- turn on
+     * whether a byte at the front had been pushed off. Sixteen more bytes
+     * removes the ambiguity for any start that publishes fewer than 32 times,
+     * which is every start observed so far.
+     *
+     * The two arrays are read as ONE sequence: publish_site_history first,
+     * then publish_site_history_ext, oldest to newest. They are separate
+     * fields only because this record appends and never inserts.
+     */
+    uint8_t publish_site_history_ext[16];
+
+    /* ---- Appended in version 38 (2026-08-06). ----
+     *
+     * PHANTOM #11: A STEP NAMED AFTER AN ACTION THAT IS CONDITIONAL, STAMPED
+     * UNCONDITIONALLY. 0.54 introduced it; this block is the correction.
+     *
+     * MEASURED 2026-08-06, 0.58 gen 109, COLD boot, guest alive throughout --
+     * and the best-posed record this driver has ever produced:
+     *
+     *   post_release_changed 0xE   signed_step 18 COMPLETE
+     *   shared_word_last 0x004c2800 (moved)   firmware_vstatus populated
+     *   datapath_step 7 COMPLETE   event_posted 8   rx_posted 256
+     *   doorbell_address 0x0a20 (the CORRECT 64-bit register)
+     *   doorbell_writes / attempts / completions  266 / 266 / 266
+     *   h2d control ring:  host 1 -> 10,  DEVICE READ INDEX 0 THROUGHOUT
+     *   d2h control ring:  host 0, device 0
+     *   service_rings 1000 passes / 987 sweeps / 0 messages
+     *   poll_service 334 passes / 0 messages,  drain_collisions 332
+     *   msgbuf_sampled 0x7FFFFF -- every receipt fired
+     *
+     * The firmware is ALIVE and CONSUMES NOTHING. Ten control requests
+     * published to TCM, 266 doorbells to the right register, every MMIO write
+     * returned, and the device read index never left zero.
+     *
+     * datapath_step 7 was read as proof that host-ready had been signalled.
+     * IT IS NOT. AppleBcmWifiHwStartDatapath() writes H2DMailbox1 only when
+     * the firmware advertised HOSTRDY_DB1 in its shared flags -- and the
+     * HOST_READY_DONE marker and hw->HostReady = TRUE both sit OUTSIDE that
+     * if/else. So the step proves the BRANCH WAS REACHED, never that the
+     * doorbell was written, while being named for the doorbell. If the flag
+     * is absent the driver silently skips host-ready, declares itself ready,
+     * and posts into a firmware that was never told to start.
+     *
+     * That is the eleventh value in this driver to read as a measurement
+     * while being unmeasured, and the fourth this instrumentation effort
+     * created rather than found. The pattern is identical every time: a
+     * receipt placed where control flow always reaches it, describing
+     * something that only sometimes happens.
+     *
+     * NOTHING HERE CHANGES BEHAVIOUR BY DEFAULT. The shared flags word is
+     * recorded so the next record can simply be read; the host-ready write
+     * gets its own receipt so "reached" and "signalled" stop being the same
+     * bit. HostReadyForce (REG_DWORD, default 0) exists so the hypothesis can
+     * be tested in the SAME boot cycle rather than costing another build --
+     * and when it is used, host_ready_state says so, because a forced write
+     * must never be mistaken for one the firmware asked for.
+     */
+    uint32_t firmware_shared_flags;
+    uint32_t firmware_shared_version;
+    uint32_t host_ready_state;
+    uint32_t host_ready_mailbox_address;
+
+    /* ---- Appended in version 39 (2026-08-06). ----
+     *
+     * PHANTOM #12: A FIELD NAMED _ms THAT IS ARITHMETIC OVER A LOOP COUNTER.
+     *
+     * MEASURED 2026-08-06, five cold boots fully diffed. Of ~380 fields,
+     * EXACTLY ONE non-outcome field separates the two successes from the
+     * three failures: firmware_wait_ms, 1000 versus 5250. pwr_ctl, clk_ctl,
+     * both power-domain validity masks, the whole CA7 block (arm_ioctl 0x21
+     * -> 0x01, arm_state_valid 0xF), the seed status, the boot path, the
+     * image read-back and the derived RAM size are BYTE-IDENTICAL across
+     * every success and every failure. The power-domain block finally got the
+     * success/failure comparison it was built for in 0.40 and the answer is
+     * that it does not vary.
+     *
+     * But firmware_wait_ms is not a clock. It is
+     *
+     *     FW_SETTLE_MS + (iterations) * FW_POLL_INTERVAL_MS
+     *   = 250 + n * 50
+     *
+     * so 1000 means fifteen poll iterations and 5250 means all one hundred --
+     * the full 5000 ms default timeout. It is quantised to 50 ms, it is
+     * NOMINAL rather than elapsed, and it silently excludes the real cost of
+     * each iteration's TcmRead32, which on the backplane route is several
+     * config-space transactions. A hundred of those is not free, so true
+     * elapsed time is strictly greater than this number by an unknown margin.
+     *
+     * The consequence for the work in hand: every success reads exactly 1000,
+     * so a ten-boot run would produce a CONSTANT rather than the distribution
+     * of firmware start-up time it is being run to measure. That is the
+     * difference between "the timeout is too short" and "the timeout is
+     * irrelevant", and the derived field cannot express it.
+     *
+     * So: real elapsed time, from KeQueryInterruptTime across the whole wait,
+     * in the same 100 ns units start_uptime_100ns already uses.
+     *
+     * AND THE TIMEOUT ACTUALLY IN FORCE. FwUpTimeoutMs is read into a LOCAL,
+     * clamped to [1000, 60000], and never recorded. A 60000 ms retest whose
+     * record shows a failure is therefore unverifiable from the record alone
+     * -- there is no way to confirm the knob took effect without trusting a
+     * log line. This driver has been caught by a knob believed set and not in
+     * force before; the value that was used is now in the record beside the
+     * result it produced.
+     */
+    uint64_t firmware_wait_elapsed_100ns;
+    uint32_t firmware_wait_timeout_ms;
+    uint32_t reserved39;
+
+    /* ---- Appended in version 40 (2026-08-06). ----
+     *
+     * WHAT THE CA7 IS DOING WHEN THE WAIT GIVES UP.
+     *
+     * MEASURED 2026-08-06, seven cold boots: 2 successes, 5 failures, and the
+     * failures split into TWO MODES that nothing upstream distinguishes:
+     *
+     *   post_release_changed 0x4  (gens 125, 127, +1): the CA7 ran, wrote
+     *       0xfffff000 / 4 / 1 into the verdict area, and stopped. The shared
+     *       word stayed seeded and the trailer was never consumed.
+     *   post_release_changed 0x0  (gens 126, 132): the CA7 wrote NOTHING AT
+     *       ALL -- gen 132 across a full THIRTY SECONDS, six times the
+     *       default timeout, 600 poll iterations.
+     *
+     * And the release itself is not the variable: arm_ioctl_before 0x21 ->
+     * arm_ioctl_after 0x01 with arm_state_valid 0xF is byte-identical on
+     * every success and every failure. CPUHALT set going in, cleared coming
+     * out, all four reads window-verified, every time.
+     *
+     * So the CA7 is released identically and then does one of three things,
+     * and the record samples its wrapper exactly twice -- both times BEFORE
+     * any of that has happened. The state at the END of the wait has never
+     * been read.
+     *
+     * That is the measurement that separates the modes:
+     *
+     *   still out of reset, CPUHALT clear  -> the core is executing and stuck
+     *       somewhere that writes none of the four watched words. A wrong
+     *       entry point or a spin, not a rejection.
+     *   back in reset, or CPUHALT re-set   -> the core faulted or a watchdog
+     *       pulled it down. Then 0xfffff000 is a rejection verdict written on
+     *       the way out, and the prc=0x0 mode is one that never got far
+     *       enough to write even that.
+     *
+     * Those need completely different fixes, and guessing between them has
+     * cost this project a cut every previous time.
+     *
+     * Read through the same backplane route and the same window-discipline
+     * cross-check as the other two samples -- the windowed page is compared
+     * against the FIXED PCIe2 alias at BAR0+0x2000, so a window that failed
+     * to move reports itself instead of returning some other core's registers
+     * as the ARM's.
+     */
+    uint32_t arm_ioctl_at_timeout;
+    uint32_t arm_reset_ctl_at_timeout;
+    uint32_t reserved40;
+    uint32_t reserved41;
+
+    /* ---- Appended in version 41 (2026-08-06). ----
+     *
+     * THE SECOND GATE, FOR THE BACKPLANE TCM ROUTE.
+     *
+     * MEASURED 2026-08-06, 0.61 and 0.63, cold boot, GUEST LOST both times.
+     * Disassembled from the shipped binary rather than guessed:
+     *
+     *   ELR  = module + 0x12118  -> HwRead32's volatile load
+     *   x30  = module + 0x1DA7C  -> AppleBcmWifiHardware.c:529, the
+     *                               HwRead32(Context->Bar0, page + index)
+     *                               inside TcmBackplaneCopyOut
+     *   x1   = page + index = 0   ESR 0x92000010 EC 0x24, FAR = BAR0 + 0
+     *
+     * So the fault is an ordinary TCM READ through the BAR0 window, at a
+     * backplane address whose page offset computed to zero. Not the literal
+     * offset-0 read 0.63 deleted -- a computed one, which is why a contract
+     * keyed on the literal could never have caught it.
+     *
+     * WHY IT ABORTS, AND IT IS THIS FILE'S OWN DOCTRINE. The comment above
+     * the TCM accessors (AppleBcmWifiHardware.c) states it exactly:
+     *
+     *   "THERE ARE TWO GATES, AND THE PLANNER IS ONLY THE FIRST. The planner
+     *    decides everything decidable by arithmetic against the length
+     *    Windows granted. The second gate is the one the arithmetic cannot
+     *    reach: has anything that CANNOT FAULT shown that the endpoint
+     *    actually decodes this address?"
+     *
+     * TcmBackplaneChunk() runs the planner and refuses on IRQL and on the
+     * latched-window invariant. It has NO SECOND GATE. So the backplane route
+     * reaches the SAME unbacked SRAM that made BAR2 fatal on contact, through
+     * a different aperture, licensed by arithmetic alone. It did not avoid
+     * the abort; it RELOCATED it.
+     *
+     * THE PROOF THAT CANNOT FAULT. A PCIe memory WRITE is posted -- no
+     * completion, so no abort at the CPU. A READ is non-posted: an
+     * Unsupported Request completion becomes an external abort. And PCI
+     * config space is root-complex terminated, so reading it cannot abort
+     * whatever the endpoint is doing. That gives a sequence with no faulting
+     * step:
+     *
+     *   1. read cfg 0x04 (Command/Status)          -- cannot fault
+     *   2. W1C the Status error bits, READ BACK to confirm they cleared
+     *   3. issue the POSTED write to the probe address
+     *   4. read cfg 0x04 again                     -- cannot fault
+     *   5. any error bit latched -> the endpoint did not accept it -> REFUSE
+     *   6. only now is a read-back safe; take it and compare
+     *
+     * Step 2 and step 6 both exist because a write returning success does not
+     * mean the register accepted it -- measured freshly on USB4 the same day,
+     * where a config write returned success and the register silently read
+     * back its original value.
+     *
+     * WHERE IT PROBES. RamBase + RamSize - 4, the shared-info word. The
+     * driver already zeroes that word deliberately during download, so
+     * writing it is non-destructive BY DESIGN -- it is the one location in
+     * TCM this driver owns outright. The proof is taken ONCE and cached: after
+     * the firmware publishes, that word holds the shared-info pointer and must
+     * never be clobbered.
+     *
+     * WHAT IS GATED. READS ONLY. Posted writes cannot abort, so the image
+     * copy-in is left alone; it is TcmBackplaneCopyOut that faults and
+     * TcmBackplaneCopyOut that refuses. Every caller already handles a FALSE
+     * return -- the post-release sampler skips the slot, the read-back
+     * verifier reports a mismatch -- so failing closed costs a code-10
+     * devnode where the alternative costs the machine and a six-minute
+     * recovery.
+     *
+     * EVERY VALUE HERE HAS A COMPANION SAMPLED BIT. tcm_backplane_gate_sampled
+     * says which words were genuinely taken, so a status of zero is never
+     * confusable with a status that was never read -- the rule this driver has
+     * now paid for twelve times.
+     */
+    uint32_t tcm_backplane_gate_state;
+    uint32_t tcm_backplane_gate_status_pre;
+    uint32_t tcm_backplane_gate_status_post;
+    uint32_t tcm_backplane_gate_address;
+    uint32_t tcm_backplane_gate_written;
+    uint32_t tcm_backplane_gate_readback;
+    uint32_t tcm_backplane_gate_refusals;
+    uint32_t tcm_backplane_gate_sampled;
+
+    /* ---- Appended in version 42 (2026-08-06). ----
+     *
+     * THE PROBE HAS TWO ENDS, BECAUSE ONE ADDRESS CANNOT PROVE AN APERTURE.
+     *
+     * v41's gate probed a single word and reported PROVEN. That is necessary
+     * and not sufficient, and we already had the counter-evidence in hand:
+     * MEASURED 2026-08-06 in m1n1 (0.41), the aperture is live from RamBase
+     * (0x200000) UPWARD and dead below it EVEN WHEN FULLY OPEN. The endpoint
+     * demonstrably backs some addresses and not others, so a point proof
+     * cannot generalise across the range the driver reads.
+     *
+     * Two captures of the same bugcheck made the same point from the other
+     * direction: x1 = 0 on one, x1 = 0xffc on another -- same function, same
+     * caller, same abort, different offset. "pageOffset computes to 0"
+     * described the sample, not the defect. The aborting thing is a RANGE.
+     *
+     * So the gate now probes BOTH ENDS of the range the driver actually uses
+     * -- RamBase and RamBase + RamSize - 4 -- and PROVEN requires both.
+     *
+     * AND IT MOVED EARLIER, to download entry BEFORE the image copy. At the
+     * first CopyOut (the read-back verification) RamBase already holds the
+     * image entry vector, so a posted write there would corrupt the very
+     * thing the read-back exists to check. Before CopyIn, TCM contents are
+     * don't-care and both ends are non-destructive. The lazy call from
+     * CopyOut survives as a backstop for any read that somehow precedes the
+     * download.
+     *
+     * Each end records its own address, its own post-probe status and its own
+     * read-back, so a later abort still shows exactly what was proven and
+     * where. That property is what kept the one-address gate honest rather
+     * than phantom, and it scales with the probe rather than being diluted by
+     * it.
+     */
+    uint32_t tcm_backplane_gate_address_hi;
+    uint32_t tcm_backplane_gate_status_post_hi;
+    uint32_t tcm_backplane_gate_readback_hi;
+    uint32_t tcm_backplane_gate_ends_proven;
+
+    /* ---- Appended in version 43 (2026-08-06). ----
+     *
+     * THE DOWNLOAD-ENTRY LADDER: the last large blind window in the driver.
+     *
+     * MEASURED 2026-08-06, 0.65, generations 93 and 172, identical
+     * signature: publish_count 11, publish_last_site 16 (DOWNLOAD_ENTRY --
+     * the flush at the END of the download preamble, after the pre-copy
+     * re-edge), download_step 0, and no 12th publish ever.
+     * AppleBcmWifiHwDownloadFirmware() passed its whole preamble and then
+     * neither returned nor published again. The devnode reads OK throughout
+     * because the download runs on a WDF work item; CM_PROB_NONE cannot
+     * reflect anything that happens here.
+     *
+     * WHAT THE RECORD COULD NOT SAY. Between that flush and the next publish
+     * (download_step IMAGE_COPIED) sit: the two-ended backplane gate --
+     * config reads, a window move, a POSTED write and a READ-BACK per end --
+     * and the whole 2 270 871-byte windowed image copy. The gate stamps
+     * tcm_backplane_gate_state in MEMORY as it goes, but nothing publishes
+     * in that span, so a stall anywhere inside it leaves a record that still
+     * shows the preamble flush. That is exactly what gens 93 and 172 show --
+     * and why gate_state 0 in those records is NOT evidence the gate never
+     * ran. It was read as exactly that once. The record is a snapshot at
+     * publish time; in-memory stamps after the last publish do not exist to
+     * a reader.
+     *
+     * THE FABRIC ASYMMETRY THE FLUSH POLICY IS SHAPED BY (the doctrine above
+     * AppleBcmWifiHwSweepBackplaneTcm, measured 2026-08-01): a READ the chip
+     * does not answer is a synchronous external abort -- the guest can die,
+     * so the rung stamped immediately before each gate read-back is
+     * published WITH a flush. A WRITE the chip does not answer is posted: it
+     * fails to retire, the issuing CPU wedges, and the rest of the guest
+     * limps on -- a registry assign made before it is then still readable
+     * over SSH, no flush required. So: rungs that precede only writes
+     * publish; rungs that precede a read publish and flush.
+     *
+     * download_entry_step is the rung. Zero is NOT_ENTERED, and rung 1 is
+     * stamped immediately after the argument check, so zero is never
+     * ambiguous. COPY_PROGRESS recurs BY DESIGN -- once per 256 KiB
+     * milestone of any single backplane copy-in that is large enough to
+     * matter (the image; the trailer too if it crosses the threshold), with
+     * tcm_backplane_bytes_written saying how far. Every other rung is
+     * stamped once, in order, when its step has COMPLETED -- except the two
+     * *_ARMED rungs, which mean "the very next device access is the
+     * read-back at the recorded end".
+     *
+     * download_entry_gate_page is the BAR0 page offset the pending gate
+     * probe touches -- the exact value HwWrite32/HwRead32 are given. Zero is
+     * a LEGAL page offset (both bugcheck captures had page + index == 0), so
+     * its companion is the ladder itself: a rung at or past
+     * GATE_LOW_WINDOWED means this field was genuinely stamped this start.
+     */
+    uint32_t download_entry_step;
+    uint32_t download_entry_gate_page;
+    /* Explicit tail padding, the same rule as reserved1..41: with it the
+     * struct's 8-byte size multiple is by construction, not by compiler
+     * charity. */
+    uint32_t reserved42;
+    uint32_t reserved43;
+
+    /* ---- Appended in version 44 (2026-08-06). ----
+     *
+     * THE SEED, IN FULL. THE LAST HOST-SIDE INPUT THAT WAS NEVER RECORDED.
+     *
+     * MEASURED (the v39 note above): five cold boots fully diffed, ~380
+     * fields, and EXACTLY ONE non-outcome field separated the two signed-boot
+     * successes from the three failures -- the poll count. Power domain, CA7
+     * wrapper, seed STATUS, boot path, image read-back: byte-identical. The
+     * host-visible record is exhausted as a discriminator, and the one input
+     * that genuinely differs on every boot -- the 0x100-byte random seed the
+     * signed bootloader mixes into its PRNG -- was represented here only by
+     * BCryptGenRandom's NTSTATUS. Success 2-in-7 with a fresh random seed
+     * each time is exactly the shape a content-dependent acceptance would
+     * produce, and nothing on file could test that.
+     *
+     * Recorded IN FULL, not as a hash: a hash can only say "different every
+     * boot", which is already known. The full bytes allow (a) any content
+     * property to be tested offline against outcomes, and (b) the decisive
+     * experiment -- REPLAY. FwSeedOverride (REG_BINARY, exactly 0x100 bytes,
+     * service Parameters key) substitutes the recorded seed of a previous
+     * boot; if the outcome follows the seed, the mechanism is confirmed in
+     * two boots with no rebuild. That is the HostReadyForce pattern: the
+     * hypothesis gets tested in the same boot cycle rather than costing a
+     * build, and the record says the value was forced so it can never be
+     * read as an organic measurement.
+     *
+     * HONESTY RULES. BCryptGenRandom runs and stamps its status on EVERY
+     * boot, forced or not, so firmware_seed_status stays a real measurement;
+     * a valid override then REPLACES the bytes and sets FORCED. The words
+     * here are copied from the exact buffer handed to the trailer builder --
+     * after any override -- so they are what reached TCM, not what the RNG
+     * produced. RECORDED is the companion bit: without it, 256 bytes of
+     * zeros would read as a (wildly improbable but not impossible) seed.
+     *
+     * SECURITY: these bytes seed the firmware's PRNG and land in the
+     * registry in the clear. On this bring-up machine that exposure IS the
+     * instrument. A production build retires this field and the override
+     * together.
+     */
+    uint32_t firmware_seed_state;
+    uint32_t reserved44;
+    uint32_t firmware_seed_words[64];
 };
+
+/* Both ends of the probed range succeeded. PROVEN is set only with both. */
+#define APPLE_BCM_WIFI_TCM_GATE_LOW_PROVEN 0x0200u
+#define APPLE_BCM_WIFI_TCM_GATE_HIGH_PROVEN 0x0400u
+/* The gate ran at download entry, before the image copy, where both ends are
+ * non-destructive -- rather than lazily from the first read-back. */
+#define APPLE_BCM_WIFI_TCM_GATE_EARLY 0x0800u
+/* A fully proven, early, two-ended gate. */
+#define APPLE_BCM_WIFI_TCM_GATE_FULLY_PROVEN 0xFFFu
+
+#define APPLE_BCM_WIFI_TCM_GATE_SAMPLED_STATUS_POST_HI 0x10u
+#define APPLE_BCM_WIFI_TCM_GATE_SAMPLED_READBACK_HI 0x20u
+#define APPLE_BCM_WIFI_TCM_GATE_SAMPLED_TARGET_HI 0x40u
+
+/* The gate's progress. Ordered, and each is set only once its step COMPLETED,
+ * so the record names the last thing that succeeded. */
+#define APPLE_BCM_WIFI_TCM_GATE_NOT_ATTEMPTED 0u
+#define APPLE_BCM_WIFI_TCM_GATE_ATTEMPTED 0x0001u
+#define APPLE_BCM_WIFI_TCM_GATE_STATUS_PRE_READ 0x0002u
+/* The W1C actually took: the error bits read back clear. A write returning
+ * success is not the same as the register accepting it. */
+#define APPLE_BCM_WIFI_TCM_GATE_ERRORS_CLEARED 0x0004u
+#define APPLE_BCM_WIFI_TCM_GATE_PROBE_WRITTEN 0x0008u
+#define APPLE_BCM_WIFI_TCM_GATE_STATUS_POST_READ 0x0010u
+/* No abort latched by the posted write -- the endpoint accepted it. */
+#define APPLE_BCM_WIFI_TCM_GATE_NO_ABORT 0x0020u
+#define APPLE_BCM_WIFI_TCM_GATE_READBACK_TAKEN 0x0040u
+#define APPLE_BCM_WIFI_TCM_GATE_READBACK_MATCHED 0x0080u
+/* THE VERDICT. Only this licenses a backplane TCM read. */
+#define APPLE_BCM_WIFI_TCM_GATE_PROVEN 0x0100u
+/* At least one read was refused because the verdict was absent. */
+#define APPLE_BCM_WIFI_TCM_GATE_REFUSED 0x8000u
+
+/* Which words were genuinely taken. Zero is "not sampled", never "read as
+ * zero" -- the companion-bit rule. */
+#define APPLE_BCM_WIFI_TCM_GATE_SAMPLED_STATUS_PRE 0x1u
+#define APPLE_BCM_WIFI_TCM_GATE_SAMPLED_STATUS_POST 0x2u
+#define APPLE_BCM_WIFI_TCM_GATE_SAMPLED_READBACK 0x4u
+#define APPLE_BCM_WIFI_TCM_GATE_SAMPLED_TARGET 0x8u
+
+/* The PCI Status error bits live in the UPPER half of the Command/Status
+ * dword at config 0x04. APPLE_BCM_WIFI_PCI_STATUS_ERROR_MASK (0xf900) is
+ * already defined in AppleBcmWifiCore.h in status-register space; this is the
+ * same mask positioned for the combined dword. All RW1C -- any of them
+ * latched after a posted write means the endpoint did not accept it. */
+#define APPLE_BCM_WIFI_PCI_CFG_STATUS_ERROR_DWORD_MASK                         \
+    (APPLE_BCM_WIFI_PCI_STATUS_ERROR_MASK << 16)
+
+/* firmware_wait_ms (offset 372) is DERIVED, not measured:
+ * FW_SETTLE_MS + iterations * FW_POLL_INTERVAL_MS. Use
+ * firmware_wait_elapsed_100ns for elapsed time and firmware_poll_iterations
+ * (offset 472) for the raw count. Kept for continuity with older records. */
+#define APPLE_BCM_WIFI_WAIT_MS_IS_DERIVED 1
+
+/* The host-ready doorbell, receipted. Zero is "AppleBcmWifiHwStartDatapath()
+ * never got that far", which is distinct from every value below. */
+#define APPLE_BCM_WIFI_HOST_READY_NOT_REACHED 0u
+/* Control flow reached the host-ready decision. This is what datapath_step
+ * HOST_READY_DONE actually meant all along. */
+#define APPLE_BCM_WIFI_HOST_READY_REACHED 0x0001u
+/* The firmware advertised HOSTRDY_DB1 in its shared flags. */
+#define APPLE_BCM_WIFI_HOST_READY_ADVERTISED 0x0002u
+/* The Pcie2Write32 to H2DMailbox1 was issued... */
+#define APPLE_BCM_WIFI_HOST_READY_WRITTEN 0x0004u
+/* ...and returned. Straddled, like the H2D doorbell, so an MMIO write that
+ * does not come back is separable from one never attempted. */
+#define APPLE_BCM_WIFI_HOST_READY_RETURNED 0x0008u
+/* Written because HostReadyForce was set, NOT because the firmware asked.
+ * A forced write must never read as an advertised one. */
+#define APPLE_BCM_WIFI_HOST_READY_FORCED 0x0010u
+/* Reached, not advertised, not forced -- so no doorbell was written and the
+ * firmware was never told the host is ready. THE SIGNATURE TO LOOK FOR. */
+#define APPLE_BCM_WIFI_HOST_READY_SKIPPED 0x8000u
+
+/* How many publish sites the record remembers, newest LAST. The history is
+ * split across two appended arrays that are read as one sequence; see the
+ * version-37 note above. */
+#define APPLE_BCM_WIFI_PUBLISH_HISTORY_DEPTH 32u
+#define APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT 16u
+
+/* How many whole starts are retained in generation-keyed slots. The value
+ * name is APPLE_BCM_WIFI_TELEMETRY_SLOT_PREFIX with the slot digit appended,
+ * and the slot is start_generation % this. */
+/*
+ * WIDENED 4 -> 16 (0.60.0.0). MEASURED 2026-08-06: generation 109 -- one of
+ * only two starts that has ever completed signed boot -- was destroyed by
+ * generation 125, because 109 % 4 == 125 % 4. Four slots against a counter
+ * that advances every start means a retained record survives exactly three
+ * further starts, and a night of cold-boot cycling burns three in minutes.
+ *
+ * The retention the mirror was added for was therefore real but far too
+ * short: it saved gen 93's successor and lost gen 109.
+ *
+ * TWENTY-FOUR, NOT SIXTEEN, AND THE HOST TEST IS WHY. 109 and 125 are exactly
+ * 16 apart, so a 16-slot ring reproduces the very collision that destroyed
+ * the record -- the assertion written to pin the incident failed against the
+ * first fix proposed for it. 24 survives 23 starts and is not a power of two,
+ * so it does not alias with the binary strides a retry storm tends to
+ * produce. The cost is registry space (24 x 1560 bytes, ~37 KB) and nothing
+ * else: each publish still writes exactly ONE slot, so the per-publish cost
+ * is unchanged.
+ *
+ * This is not a substitute for saving an interesting record off-box the
+ * moment it appears. Nothing bounded ever is.
+ */
+#define APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT 24u
+#define APPLE_BCM_WIFI_TELEMETRY_SLOT_PREFIX L"AppleBcmWifiStartTelemetryGen"
+
+/*
+ * WHICH CALL SITE WROTE THE RECORD. Zero is "no publish has completed", which
+ * cannot happen in a record that exists -- so a zero here means an older
+ * driver, not a missing publish.
+ */
+#define APPLE_BCM_WIFI_PUBLISH_SITE_NONE 0u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_SET_STAGE 1u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_PREPARE_HARDWARE_END 2u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_D0_ENTRY_ATTACH 3u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_FAILED 4u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_COMPLETE 5u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_HARDWARE_PROBE 6u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_PRE_FIRST_DOORBELL 7u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_POST_FIRST_DOORBELL 8u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_DATAPATH_STEP 9u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_RELEASE_HARDWARE 10u
+/* ---- Added in 0.56.0.0. ----
+ *
+ * MEASURED 2026-08-06, 0.55 gen 97: publish_site_history read
+ *
+ *     3  6 6 6 6 6 6 6  1  4  10 10 10 10 10 10
+ *
+ * -- a complete narrative of a start, in sixteen bytes, and the first record
+ * in this driver to show SEQUENCE rather than one terminal state. Attach, a
+ * run of seven, the stage stamp, the D0-post failure, a six-step unwind
+ * ending at RELEASE_COMPLETE.
+ *
+ * But the seven are all HARDWARE_PROBE, and HARDWARE_PROBE was a catch-all
+ * shared by thirteen call sites across four unrelated subsystems -- the
+ * download's step markers, the post-release SRAM sample, the BAR2 liveness
+ * probe, the backplane sweep and the aperture probe. Seven of them in a row
+ * is consistent with "the download completed all six steps and the
+ * post-release sample ran", and equally consistent with several other
+ * compositions, and the history cannot say which.
+ *
+ * A trace whose most interesting run of entries is a catch-all is a trace
+ * that still needs a second question asked. So the catch-all is split. Site 6
+ * survives as a genuine catch-all for anything not yet named, which is the
+ * honest thing for it to be.
+ */
+#define APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_STEP 11u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_POST_RELEASE_SAMPLE 12u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_TCM_RAMBASE_PROBE 13u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_BACKPLANE_PROBE 14u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_TCM_APERTURE_PROBE 15u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_ENTRY 16u
+/* A download-entry ladder rung (v43): download_entry_step names the rung. */
+#define APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_ENTRY_STEP 17u
+
+/* Ordered. Each is stamped once its step has COMPLETED, so the record names
+ * the last thing that finished and the fault is in whatever comes next. */
+#define APPLE_BCM_WIFI_DATAPATH_STEP_NOT_ENTERED 0u
+#define APPLE_BCM_WIFI_DATAPATH_STEP_ENTERED 1u
+#define APPLE_BCM_WIFI_DATAPATH_STEP_IOCTLRESP_POSTED 2u
+#define APPLE_BCM_WIFI_DATAPATH_STEP_EVENT_BUFFERS_POSTED 3u
+#define APPLE_BCM_WIFI_DATAPATH_STEP_RX_BUFFERS_POSTED 4u
+#define APPLE_BCM_WIFI_DATAPATH_STEP_MAILBOX_UNMASKED 5u
+#define APPLE_BCM_WIFI_DATAPATH_STEP_HOST_READY_DONE 6u
+#define APPLE_BCM_WIFI_DATAPATH_STEP_COMPLETE 7u
+
+/* Receipts for the msgbuf block. Each is set ONLY when the TcmRead16 that
+ * produced the half actually returned TRUE, so zero is always "not taken",
+ * never "read as zero". */
+#define APPLE_BCM_WIFI_MSGBUF_H2D_BEFORE_HOST_OK 0x00000001u
+#define APPLE_BCM_WIFI_MSGBUF_H2D_BEFORE_DEV_OK 0x00000002u
+#define APPLE_BCM_WIFI_MSGBUF_H2D_AFTER_HOST_OK 0x00000004u
+#define APPLE_BCM_WIFI_MSGBUF_H2D_AFTER_DEV_OK 0x00000008u
+#define APPLE_BCM_WIFI_MSGBUF_D2H_BEFORE_HOST_OK 0x00000010u
+#define APPLE_BCM_WIFI_MSGBUF_D2H_BEFORE_DEV_OK 0x00000020u
+#define APPLE_BCM_WIFI_MSGBUF_D2H_AFTER_HOST_OK 0x00000040u
+#define APPLE_BCM_WIFI_MSGBUF_D2H_AFTER_DEV_OK 0x00000080u
+#define APPLE_BCM_WIFI_MSGBUF_TIMEOUT_H2D_HOST_OK 0x00000100u
+#define APPLE_BCM_WIFI_MSGBUF_TIMEOUT_H2D_DEV_OK 0x00000200u
+#define APPLE_BCM_WIFI_MSGBUF_TIMEOUT_D2H_HOST_OK 0x00000400u
+#define APPLE_BCM_WIFI_MSGBUF_TIMEOUT_D2H_DEV_OK 0x00000800u
+/* AppleBcmWifiRingSubmitLocked() reached the sample site at least once. Without
+ * this, "no index moved" cannot be told from "the submit path never ran". */
+#define APPLE_BCM_WIFI_MSGBUF_SUBMIT_SITE_REACHED 0x00001000u
+/* The _before pair is latched. Distinguishes a genuine index of 0 at the first
+ * doorbell from a baseline that was never captured. */
+#define APPLE_BCM_WIFI_MSGBUF_BEFORE_LATCHED 0x00002000u
+/* doorbell_address / doorbell_value hold what AppleBcmWifiRingDoorbell()
+ * really wrote, not what the reader assumed it would write. */
+#define APPLE_BCM_WIFI_MSGBUF_DOORBELL_ARMED 0x00004000u
+/* The stamp-and-flush before the FIRST doorbell was issued. It is issued
+ * through the ordinary publish, so it is REFUSED (and counted in
+ * publish_irql_refusals) if the first submit ever reaches this point above
+ * PASSIVE_LEVEL -- which on the backplane route it cannot, because that
+ * route's submit runs under a KMUTEX at PASSIVE by construction. */
+#define APPLE_BCM_WIFI_MSGBUF_FIRST_DOORBELL_FLUSHED 0x00008000u
+/* AppleBcmWifiHwServiceRings() / AppleBcmWifiHwPollService() were entered at
+ * least once. Separates a pass count of 0 from an uninstrumented build. */
+#define APPLE_BCM_WIFI_MSGBUF_SERVICE_RINGS_ENTERED 0x00010000u
+#define APPLE_BCM_WIFI_MSGBUF_POLL_SERVICE_ENTERED 0x00020000u
+/* The timeout sample ran at all -- i.e. AppleBcmWifiHwIoctl() took its
+ * timeout branch. A record with none of the TIMEOUT_* bits and this bit clear
+ * simply never timed out. */
+#define APPLE_BCM_WIFI_MSGBUF_TIMEOUT_SAMPLED 0x00040000u
+/* ---- Added in 0.54.0.0 alongside the version-35 block. ----
+ *
+ * The pre-doorbell publish RETURNED. Set after the call, so it can only ever
+ * appear in a LATER record -- which is the point: if the pre-doorbell record
+ * is the last one and this bit is clear in every record, the flush itself
+ * (ZwFlushKey, synchronous hive I/O inside a PnP start callback) is where
+ * execution stopped, and that is a completely different fault from the
+ * doorbell. gen 93 could not distinguish the two. */
+#define APPLE_BCM_WIFI_MSGBUF_FIRST_FLUSH_RETURNED 0x00080000u
+/* The Pcie2Write32 that IS the doorbell returned. DOORBELL_ARMED means only
+ * that it was ATTEMPTED -- the address and value are stamped before the write
+ * so they survive a write that never comes back. */
+#define APPLE_BCM_WIFI_MSGBUF_DOORBELL_RETURNED 0x00100000u
+/* The second flush, placed AFTER the first doorbell, was attempted. The pair
+ * brackets the doorbell: a record from PRE_FIRST_DOORBELL means execution
+ * stopped at or before it, one from POST_FIRST_DOORBELL means it completed. */
+#define APPLE_BCM_WIFI_MSGBUF_POST_DOORBELL_FLUSHED 0x00200000u
+/* A doorbell on a ring other than the control submit ring was deliberately
+ * NOT sampled. 0.53 sampled every doorbell, which added four TCM reads to
+ * each of up to 256 RX-buffer posts -- roughly a thousand extra config-space
+ * window moves that 0.52 never performed, inside the very region gen 93
+ * stopped in. The indices that matter all live on the control ring. */
+#define APPLE_BCM_WIFI_MSGBUF_SAMPLE_SKIPPED_NON_CONTROL 0x00400000u
+
+/* Extract the two halves of a packed index word. */
+#define APPLE_BCM_WIFI_MSGBUF_HOST_INDEX(word) ((uint16_t)((word) & 0xffffu))
+#define APPLE_BCM_WIFI_MSGBUF_DEVICE_INDEX(word)                               \
+    ((uint16_t)(((word) >> 16) & 0xffffu))
 
 #define APPLE_BCM_WIFI_POST_RELEASE_SAMPLES 4u
 #define APPLE_BCM_WIFI_POST_RELEASE_BEFORE_TAKEN 0x1u
@@ -2162,6 +3069,55 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_DOWNLOAD_STEP_CA7_RELEASE_ISSUED 5u
 #define APPLE_BCM_WIFI_DOWNLOAD_STEP_WAIT_ENTERED 6u
 
+/*
+ * THE DOWNLOAD-ENTRY LADDER (v43, 0.66.0.0). Rungs, in execution order,
+ * through AppleBcmWifiHwDownloadFirmware() and the backplane gate and copy
+ * beneath it -- the span between the DOWNLOAD_ENTRY flush and the first
+ * DOWNLOAD_STEP publish, which until now published nothing at all.
+ *
+ * Zero is "the function was never entered". The GATE_* rungs are stamped
+ * only on the backplane route; a record that goes from ARMED_PUBLISHED
+ * straight to COPY_ENTERED is the direct-BAR2 route (or a gate short-circuit
+ * on an already-attempted start). The two *_ARMED rungs mean "the very next
+ * device access is the read-back at the recorded end" and are the only rungs
+ * flushed mid-gate -- see the fabric-asymmetry note on the v43 append block.
+ * COPY_PROGRESS recurs by design; every other rung is stamped once.
+ */
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_NOT_ENTERED 0u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_ENTERED 1u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_PLAN_RECORDED 2u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_RAMBASE_PROBE_DONE 3u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_CFG_SNAPSHOT_DONE 4u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_APERTURE_PROBED 5u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_STATE_ENTERED 6u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_REEDGE_DONE 7u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_ARMED_PUBLISHED 8u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_ENTERED 9u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_LOW_WINDOWED 10u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_LOW_ARMED 11u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_LOW_DONE 12u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_HIGH_WINDOWED 13u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_HIGH_ARMED 14u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_HIGH_DONE 15u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_COPY_ENTERED 16u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_COPY_PROGRESS 17u
+#define APPLE_BCM_WIFI_DOWNLOAD_ENTRY_COPY_RETURNED 18u
+
+/*
+ * firmware_seed_state (v44). Zero is "nothing recorded" -- a pre-0.67 record
+ * or a start that never reached the seed -- which is why RECORDED is a bit
+ * and not implied. FORCED means the bytes came from FwSeedOverride, not the
+ * RNG; a forced seed must never read as an organic one. OVERRIDE_MALFORMED
+ * means an override VALUE existed and was refused (wrong type or not exactly
+ * 0x100 bytes), and the boot proceeded on the RNG seed -- so "knob believed
+ * set and not in force" is visible in the record, the failure mode the
+ * FwUpTimeoutMs receipt exists for.
+ */
+#define APPLE_BCM_WIFI_SEED_STATE_NONE 0u
+#define APPLE_BCM_WIFI_SEED_STATE_RECORDED 0x1u
+#define APPLE_BCM_WIFI_SEED_STATE_FORCED 0x2u
+#define APPLE_BCM_WIFI_SEED_STATE_OVERRIDE_MALFORMED 0x4u
+
 #define APPLE_BCM_WIFI_ARM_STATE_BEFORE_READ 0x0001u
 #define APPLE_BCM_WIFI_ARM_STATE_AFTER_READ 0x0002u
 /* The dynamic window genuinely moved: the windowed page no longer reads the
@@ -2170,6 +3126,17 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_ARM_STATE_BEFORE_WINDOWED 0x0004u
 #define APPLE_BCM_WIFI_ARM_STATE_AFTER_WINDOWED 0x0008u
 #define APPLE_BCM_WIFI_ARM_STATE_SKIPPED_NO_EDGE 0x8000u
+/* ---- Added in 0.62.0.0 with the version-40 block. ----
+ * The third sample, taken when the firmware-up wait GIVES UP. Without it the
+ * record says what the CA7 looked like before and just after its release and
+ * nothing about what it was doing when the boot was declared failed. */
+#define APPLE_BCM_WIFI_ARM_STATE_TIMEOUT_READ 0x0010u
+#define APPLE_BCM_WIFI_ARM_STATE_TIMEOUT_WINDOWED 0x0020u
+
+/* Which of the three CA7 wrapper captures a call is taking. */
+#define APPLE_BCM_WIFI_ARM_SLOT_BEFORE_RELEASE 0u
+#define APPLE_BCM_WIFI_ARM_SLOT_AFTER_RELEASE 1u
+#define APPLE_BCM_WIFI_ARM_SLOT_AT_TIMEOUT 2u
 
 /* Which point in bring-up a BAR2 + RamBase liveness read was taken at. */
 #define APPLE_BCM_WIFI_TCM_PROBE_AFTER_D0_EDGE 0x1u
@@ -2189,8 +3156,115 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1416u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1920u,
                "ABWT ABI size changed without a version bump");
+/* Version 44 must APPEND at 1656, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        firmware_seed_state) == 1656u,
+               "version 44 must APPEND at 1656, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        firmware_seed_words) == 1664u,
+               "firmware_seed_words is at 1664");
+_Static_assert(sizeof(((struct apple_bcm_wifi_start_telemetry_v1 *)0)
+                          ->firmware_seed_words) == 256u,
+               "the seed is recorded in FULL: 0x100 bytes, the exact length "
+               "handed to the trailer builder");
+/* Version 43 must APPEND at 1640, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        download_entry_step) == 1640u,
+               "version 43 must APPEND at 1640, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        download_entry_gate_page) == 1644u,
+               "download_entry_gate_page is at 1644");
+/* Version 42 must APPEND at 1624, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        tcm_backplane_gate_address_hi) == 1624u,
+               "version 42 must APPEND at 1624, never insert");
+/* Version 41 must APPEND at 1592, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        tcm_backplane_gate_state) == 1592u,
+               "version 41 must APPEND at 1592, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        tcm_backplane_gate_sampled) == 1620u,
+               "tcm_backplane_gate_sampled is at 1620");
+/* Version 40 must APPEND at 1576, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        arm_ioctl_at_timeout) == 1576u,
+               "version 40 must APPEND at 1576, never insert");
+/* Version 39 must APPEND at 1560, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        firmware_wait_elapsed_100ns) == 1560u,
+               "version 39 must APPEND at 1560, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        firmware_wait_timeout_ms) == 1568u,
+               "firmware_wait_timeout_ms is at 1568");
+/* Version 38 must APPEND at 1544, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        firmware_shared_flags) == 1544u,
+               "version 38 must APPEND at 1544, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        host_ready_state) == 1552u,
+               "host_ready_state is at 1552");
+/* Version 37 must APPEND at 1528, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        publish_site_history_ext) == 1528u,
+               "version 37 must APPEND at 1528, never insert");
+/* The two halves must be CONTIGUOUS, because they are read as one sequence.
+ * A compiler that padded between them would silently reorder the trace. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        publish_site_history_ext) ==
+                   offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                            publish_site_history) +
+                       APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT,
+               "the publish history halves must be contiguous");
+/* Version 36 must APPEND at 1512, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        publish_site_history) == 1512u,
+               "version 36 must APPEND at 1512, never insert");
+_Static_assert(sizeof(((struct apple_bcm_wifi_start_telemetry_v1 *)0)
+                          ->publish_site_history) +
+                       sizeof(((struct apple_bcm_wifi_start_telemetry_v1 *)0)
+                                  ->publish_site_history_ext) ==
+                   APPLE_BCM_WIFI_PUBLISH_HISTORY_DEPTH,
+               "the publish history is read byte by byte; its depth is ABI");
+/* Version 35 must APPEND at 1480, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        publish_count) == 1480u,
+               "version 35 must APPEND at 1480, never insert");
+/* publish_last_site is what makes every other field in the record readable:
+ * it says which flush wrote this image, and therefore where the cut between
+ * measured and unmeasured falls. Pin it. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        publish_last_site) == 1484u,
+               "publish_last_site is at 1484");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        doorbell_attempts) == 1492u,
+               "doorbell_attempts is at 1492");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        datapath_step) == 1500u,
+               "datapath_step is at 1500");
+/* Version 34 must APPEND at 1416, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        h2d_write_index_before) == 1416u,
+               "version 34 must APPEND at 1416, never insert");
+/* The msgbuf block is read field by field by hand from a registry hex dump,
+ * so every offset in it is pinned, not just its first. A compiler that padded
+ * anywhere inside would otherwise silently shift the discriminator. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        doorbell_address) == 1432u,
+               "msgbuf: doorbell_address is at 1432");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        doorbell_writes) == 1440u,
+               "msgbuf: doorbell_writes is at 1440");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        service_rings_messages) == 1448u,
+               "msgbuf: service_rings_messages is at 1448");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        h2d_write_index_at_timeout) == 1468u,
+               "msgbuf: h2d_write_index_at_timeout is at 1468");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        msgbuf_sampled) == 1476u,
+               "msgbuf: msgbuf_sampled is at 1476");
 /* Version 33 must APPEND at 1360, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         post_release_offsets) == 1360u,

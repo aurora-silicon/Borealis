@@ -288,10 +288,10 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         self.assertNotIn("SCSI_DMA64_SYSTEM_SUPPORTED", self.source)
 
     def test_ans_uses_one_contiguous_high_dma_pool(self):
-        self.assertIn(
-            "StorPortGetUncachedExtension(\n"
-            "        adapter, ConfigInfo, APPLE_NVME_DMA_POOL_SIZE)",
+        self.assertRegex(
             self.source,
+            r"StorPortGetUncachedExtension\(\s*"
+            r"adapter, ConfigInfo, APPLE_NVME_DMA_POOL_SIZE\)",
         )
         self.assertIn(
             "contiguousLength < APPLE_NVME_DMA_POOL_SIZE", self.source
@@ -1218,10 +1218,16 @@ class AppleNvmeBootContractTests(unittest.TestCase):
 
         # 2. a doorbell-issuing controller start is hoisted ahead of the RTKit
         #    boot that must precede it.
-        early_start = self.code.replace(
-            "status = ntasi_sart_runtime_init(",
-            "status = ntasi_ans_controller_start_variant(NULL);\n"
-            "    status = ntasi_sart_runtime_init(", 1)
+        start_hardware = self.code.index("StartHardware(\n")
+        early_start = (
+            self.code[:start_hardware]
+            + self.code[start_hardware:].replace(
+                "status = ntasi_sart_runtime_init(",
+                "status = ntasi_ans_controller_start_variant(NULL);\n"
+                "    status = ntasi_sart_runtime_init(",
+                1,
+            )
+        )
         self.assertNotEqual(self.code, early_start)
         violations = cold_path_order_violations(early_start)
         self.assertTrue(violations, "a hoisted controller start was accepted")
@@ -1368,6 +1374,97 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         core = (SOURCE.parents[1] /
                 "AppleRtkit/AppleRtkitRuntimeCore.c").read_text(encoding="utf-8")
         self.assertNotIn("NTASI_ASC_CPU_STATUS", core)
+
+    def test_crash_dump_uses_the_reserved_dump_region_not_a_live_allocation(self):
+        """The dump copy runs above PASSIVE_LEVEL and has no normal common
+        buffer.  The live copy must reserve the region and the dump copy must
+        consume exactly that region without asking StorPort to allocate."""
+        header = (SOURCE.parent / "AppleNvme.h").read_text(encoding="utf-8")
+        self.assertIn(
+            "#define APPLE_NVME_DUMP_POOL_SIZE       (128u * 1024u)",
+            header,
+        )
+        find = self.code[self.code.index("AppleNvmeHwFindAdapter("):]
+        find = find[:find.index("AppleNvmeHwInitialize(")]
+        self.assertIn(
+            "ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_SIZE;",
+            find,
+        )
+        crash = find[find.index("if (crashDumpMode) {"):]
+        normal = crash[crash.index("} else {"):]
+        crash = crash[:crash.index("} else {")]
+        self.assertIn("ConfigInfo->DumpRegion.VirtualBase", crash)
+        self.assertIn("ConfigInfo->DumpRegion.PhysicalBase", crash)
+        self.assertIn("ConfigInfo->DumpRegion.Length", crash)
+        self.assertNotIn("StorPortGetUncachedExtension", crash)
+        self.assertNotIn("StorPortGetPhysicalAddress", crash)
+        self.assertIn("StorPortGetUncachedExtension", normal)
+        self.assertIn("StorPortGetPhysicalAddress", normal)
+        self.assertIn(
+            "physical = ConfigInfo->DumpRegion.PhysicalBase;", crash
+        )
+        self.assertIn("dumpMode == DUMP_MODE_MARK_MEMORY", find)
+        self.assertIn("StorPortMarkDumpMemory(", find)
+
+    def test_crash_dump_is_ready_synchronously_before_hwinitialize_returns(self):
+        initialize = self.code[self.code.index("AppleNvmeHwInitialize("):]
+        initialize = initialize[:initialize.index(
+            "AppleNvmeHwPassiveInitialize(", 1)]
+        crash = initialize.index("if (adapter->CrashDumpMode)")
+        start = initialize.index("return StartCrashDumpHardware(adapter)")
+        passive = initialize.index("StorPortEnablePassiveInitialization(")
+        self.assertLess(crash, start)
+        self.assertLess(start, passive)
+
+    def test_crash_dump_bringup_contains_only_dump_safe_dependencies(self):
+        dump = self.code[self.code.index("StartCrashDumpHardware("):]
+        dump = dump[:dump.index("\nstatic BOOLEAN\nStartHardware(")]
+        for required in (
+            "AllocateControllerMemory(Adapter)",
+            "ntasi_sart_runtime_init(",
+            "DumpRegionAlreadyPermitted(Adapter)",
+            "ntasi_sart_runtime_add(",
+            "ntasi_asc_cpu_running(&Adapter->Asc)",
+            "ntasi_ans_controller_start_variant(",
+            "ntasi_ans_block_identify(",
+            "Adapter->HardwareReady = TRUE",
+        ):
+            self.assertIn(required, dump)
+        for forbidden in (
+            "MmMapIoSpace",
+            "StorPortGetUncachedExtension",
+            "StorPortEnablePassiveInitialization",
+            "PublishStartTelemetry",
+            "ntasi_rtkit_runtime_boot",
+            "AllocateRtkitShared",
+        ):
+            self.assertNotIn(forbidden, dump)
+        self.assertRegex(dump, r"\.service\s*=\s*NULL")
+        self.assertRegex(dump, r"\.synchronize\s*=\s*NULL")
+
+    def test_crash_dump_skips_normal_irql_and_reset_paths(self):
+        mapping = self.code[self.code.index("MapResources("):]
+        mapping = mapping[:mapping.index("UnmapResources(")]
+        skip = mapping.index("if (Adapter->CrashDumpMode)")
+        derive = mapping.index("MmMapIoSpace")
+        validate = mapping.index("ValidateApertures:")
+        self.assertLess(skip, derive)
+        self.assertLess(derive, validate)
+        self.assertIn("goto ValidateApertures;", mapping[skip:derive])
+
+        reset = self.code[self.code.index("AppleNvmeHwResetBus("):]
+        reset = reset[:reset.index("AppleNvmeHwAdapterControl(")]
+        self.assertRegex(
+            reset,
+            r"if \(adapter->DumpMode != 0\)\s*return TRUE;",
+        )
+        interrupt = self.code[self.code.index("AppleNvmeHwInterrupt("):]
+        interrupt = interrupt[:interrupt.index("AppleNvmeHwResetBus(")]
+        self.assertRegex(
+            interrupt,
+            r"if \(adapter != NULL && adapter->DumpMode != 0\)\s*"
+            r"return FALSE;",
+        )
 
 
 if __name__ == "__main__":

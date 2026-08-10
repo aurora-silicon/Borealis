@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sun, 9 Aug 2026 03:00:00 -0400
+Subject: [PATCH] asahi/d3dkmt: trace params and device open
+
+Complete NTAGX_ENUM_LOG coverage of physical-device construction by recording
+the GET_PARAMS escape result/errno and CreateDevice result/handle. No behavior
+changes when diagnostics are disabled.
+---
+ src/asahi/lib/agx_device_d3dkmt.c | 18 ++++++++++++++----
+ 1 file changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index 22222222222..33333333333 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -1658,12 +1658,22 @@ agx_d3dkmt_open_device(struct agx_device *dev, const struct agx_kmt_luid *luid)
+    ws->params_size = identity.params_blob_size;
+    ws->params = malloc(ws->params_size);
+    if (ws->params == NULL)
+       goto fail_adapter;
+-   if (d3dkmt_escape(ws, AGXW_ESC_GET_PARAMS, ws->params, ws->params_size))
++   int params_status =
++      d3dkmt_escape(ws, AGXW_ESC_GET_PARAMS, ws->params, ws->params_size);
++   if (enum_log_enabled())
++      fprintf(stderr, "NTAGX_ENUM get_params result=%d errno=%d size=%u\n",
++              params_status, errno, ws->params_size);
++   if (params_status != 0)
+       goto fail_params;
+ 
+    struct agx_kmt_createdevice create = {.hAdapter = ws->adapter};
+-   if (!AGX_KMT_SUCCESS(ws->fns.CreateDevice(&create)))
++   agx_kmt_status device_status = ws->fns.CreateDevice(&create);
++   if (enum_log_enabled())
++      fprintf(stderr,
++              "NTAGX_ENUM create_device status=0x%08x device=0x%08x\n",
++              (unsigned)device_status, (unsigned)create.hDevice);
++   if (!AGX_KMT_SUCCESS(device_status))
+       goto fail_params;
+    ws->device = create.hDevice;
+ 
+-- 
+2.50.1

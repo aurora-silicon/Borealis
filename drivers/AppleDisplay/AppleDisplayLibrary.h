@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ASI_APPLE_DISPLAY_LIBRARY_H
+#define ASI_APPLE_DISPLAY_LIBRARY_H
+
+/*
+ * Reusable display half of AppleDisplay.
+ *
+ * The standalone AppleDisplay.sys KMDOD and the full AppleAgxWddm miniport
+ * must not grow independent copies of the J414s panel/DCP/VidPN state
+ * machine.  AppleDisplay.c remains the one implementation; when it is built
+ * with APPLE_DISPLAY_EMBEDDED_LIBRARY it omits DriverEntry and exports this
+ * narrow wrapper surface.  The caller owns APPLE_DISPLAY_DEVICE storage and
+ * passes that storage -- never the enclosing adapter -- to every callback.
+ */
+
+#include "AppleDisplay.h"
+
+NTSTATUS AppleDisplayLibraryInitializeEmbedded(
+    _Out_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ SIZE_T DeviceSize,
+    _In_ SIZE_T StartedOffset,
+    _In_ SIZE_T InventoryReadyOffset,
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject);
+NTSTATUS AppleDisplayLibraryRemoveEmbedded(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+NTSTATUS AppleDisplayLibrarySetResourceInventory(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const struct asi_disp_dcp_resource_inventory *Inventory);
+
+DXGKDDI_START_DEVICE AppleDisplayLibraryStartDevice;
+DXGKDDI_STOP_DEVICE AppleDisplayLibraryStopDevice;
+DXGKDDI_INTERRUPT_ROUTINE AppleDisplayLibraryInterruptRoutine;
+DXGKDDI_DPC_ROUTINE AppleDisplayLibraryDpcRoutine;
+DXGKDDI_QUERY_CHILD_RELATIONS AppleDisplayLibraryQueryChildRelations;
+DXGKDDI_QUERY_CHILD_STATUS AppleDisplayLibraryQueryChildStatus;
+DXGKDDI_QUERY_DEVICE_DESCRIPTOR AppleDisplayLibraryQueryDeviceDescriptor;
+DXGKDDI_SET_POWER_STATE AppleDisplayLibrarySetPowerState;
+DXGKDDI_NOTIFY_ACPI_EVENT AppleDisplayLibraryNotifyAcpiEvent;
+DXGKDDI_RESET_DEVICE AppleDisplayLibraryResetDevice;
+DXGKDDI_QUERY_INTERFACE AppleDisplayLibraryQueryInterface;
+DXGKDDI_SETPOINTERPOSITION AppleDisplayLibrarySetPointerPosition;
+DXGKDDI_SETPOINTERSHAPE AppleDisplayLibrarySetPointerShape;
+DXGKDDI_ISSUPPORTEDVIDPN AppleDisplayLibraryIsSupportedVidPn;
+DXGKDDI_RECOMMENDFUNCTIONALVIDPN AppleDisplayLibraryRecommendFunctionalVidPn;
+DXGKDDI_ENUMVIDPNCOFUNCMODALITY AppleDisplayLibraryEnumVidPnCofuncModality;
+DXGKDDI_SETVIDPNSOURCEVISIBILITY
+    AppleDisplayLibrarySetVidPnSourceVisibility;
+DXGKDDI_COMMITVIDPN AppleDisplayLibraryCommitVidPn;
+DXGKDDI_UPDATEACTIVEVIDPNPRESENTPATH
+    AppleDisplayLibraryUpdateActiveVidPnPresentPath;
+DXGKDDI_RECOMMENDMONITORMODES AppleDisplayLibraryRecommendMonitorModes;
+DXGKDDI_QUERYVIDPNHWCAPABILITY AppleDisplayLibraryQueryVidPnHWCapability;
+DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP
+    AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership;
+DXGKDDI_SYSTEM_DISPLAY_ENABLE AppleDisplayLibrarySystemDisplayEnable;
+DXGKDDI_SYSTEM_DISPLAY_WRITE AppleDisplayLibrarySystemDisplayWrite;
+
+#endif /* ASI_APPLE_DISPLAY_LIBRARY_H */

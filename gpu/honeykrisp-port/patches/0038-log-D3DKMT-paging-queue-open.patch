@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sun, 9 Aug 2026 02:35:00 -0400
+Subject: [PATCH] asahi/d3dkmt: trace paging queue open boundary
+
+Extend NTAGX_ENUM_LOG across the only silent interval after an accepted
+adapter and successful CreateDevice: CreatePagingQueue and the Win32 wait
+event. This is diagnostics-only and leaves the default behavior unchanged.
+---
+ src/asahi/lib/agx_device_d3dkmt.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index 11111111111..22222222222 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -1668,7 +1668,15 @@ agx_d3dkmt_open_device(struct agx_device *dev, const struct agx_kmt_luid *luid)
+    ws->device = create.hDevice;
+ 
+    struct agx_kmt_createpagingqueue pq = {.hDevice = ws->device};
+-   if (!AGX_KMT_SUCCESS(ws->fns.CreatePagingQueue(&pq)))
++   agx_kmt_status paging_status = ws->fns.CreatePagingQueue(&pq);
++   if (enum_log_enabled())
++      fprintf(stderr,
++              "NTAGX_ENUM paging_queue status=0x%08x device=0x%08x "
++              "queue=0x%08x fence=0x%08x cpu=%p\n",
++              (unsigned)paging_status, (unsigned)ws->device,
++              (unsigned)pq.hPagingQueue, (unsigned)pq.hSyncObject,
++              pq.FenceValueCPUVirtualAddress);
++   if (!AGX_KMT_SUCCESS(paging_status))
+       goto fail_device;
+    ws->paging_queue = pq.hPagingQueue;
+    ws->paging_fence = pq.hSyncObject;
+@@ -1682,6 +1690,10 @@ agx_d3dkmt_open_device(struct agx_device *dev, const struct agx_kmt_luid *luid)
+ 
+    ws->wait_event = CreateEventW(NULL, TRUE /* manual reset */, FALSE, NULL);
+-   if (ws->wait_event == NULL)
++   if (ws->wait_event == NULL) {
++      if (enum_log_enabled())
++         fprintf(stderr, "NTAGX_ENUM wait_event error=%lu\n",
++                 (unsigned long)GetLastError());
+       goto fail_paging;
++   }
+ 
+    simple_mtx_init(&ws->lock, mtx_plain);
+@@ -1696,6 +1708,8 @@ agx_d3dkmt_open_device(struct agx_device *dev, const struct agx_kmt_luid *luid)
+    dev->fd = -1;
+    dev->is_virtio = false;
+    dev->ops = agx_device_d3dkmt_ops;
++   if (enum_log_enabled())
++      fprintf(stderr, "NTAGX_ENUM open_device=ready\n");
+    return true; /* caller then runs agx_open_device() */
+ 
+ fail_paging:;
+-- 
+2.50.1

@@ -25,3 +25,95 @@ Future Mesa-facing meson wiring (`-I` ordering: this dir first, then
 `src/kmd-uapi-core`, then the mesa worktree's `include/`) is plan step 8,
 out of scope here — this directory is deliberately Mesa-independent so it
 can be exercised standalone on this host without a toolchain.
+
+## D3DKMT external memory
+
+The `d3dkmt` build applies patch 0035 on top of the source-pinned Mesa tree and
+advertises `VK_KHR_external_memory_win32`. Both opaque handle forms alias the
+original dxgkrnl allocation: `OPAQUE_WIN32` uses an owning NT handle minted by
+`D3DKMTShareObjects`, while `OPAQUE_WIN32_KMT` retains the non-owning
+`hGlobalShare` identifier. Shared allocations are one-allocation resources
+(`CreateResource | CreateShared`), and import uses `OpenResource*`; it never
+creates or copies replacement backing. Foreign resource shapes, named imports,
+mixed NT/KMT export requests, keyed-mutex resources, and non-D3DKMT builds fail
+closed.
+
+Patch 0050 adds the narrower same-process present path used by Aurora's D3D11
+UMD. A private DXVK interop method tags the already-validated local D3DKMT
+allocation handle and imports it as `OPAQUE_WIN32_KMT`. Honeykrisp makes the
+allocation resident and creates only its BO/GPU-VA wrapper; the record is
+marked borrowed, so teardown never calls `D3DKMTDestroyAllocation2`. The tag
+is accepted only for the exact KMT/allocation-only shape and is rejected by
+the public handle-properties path. Conventional NT/global-share imports remain
+unchanged.
+
+## D3DKMT GPU-VA reservations
+
+Patch 0036 keeps AGX's native 16 KiB bind/page-table contract unchanged while
+aligning the outer `D3DDDI_RESERVEGPUVIRTUALADDRESS` envelope inward to the
+Windows-required 64 KiB granularity. The complete 64 KiB block containing the
+fixed firmware carve-out is omitted. This rule lives in the portable D3DKMT
+core and is exercised by the regular and ASan/UBSan host suites.
+
+Set `NTAGX_ENUM_LOG=1` to print the two `D3DKMTEnumAdapters2` results and each
+candidate's complete `KMTQAITYPE_UMDRIVERPRIVATE` identity/parser result. The
+switch is diagnostics-only; adapter filtering remains fail-closed and silent
+by default.
+
+## D3DKMT GPU-VA update context
+
+Patch 0041 keeps all AGX ownership in `AppleAgxWddm` and fixes the first
+post-device-open mapping boundary. `D3DKMTUpdateGpuVirtualAddress` is issued
+against one ordinary WDDM virtual-addressing context plus its own monitored
+fence; it no longer passes a null context or aliases the paging-queue fence.
+Update N waits for fence N, completion signals N+1, and the winsys waits for
+N+1 before returning so Honeykrisp retains DRM VM_BIND's synchronous contract.
+This context is created only after the fixed VA reservations and USC window
+exist and is destroyed before the D3DKMT device.
+
+Patch 0044 gives those process-global reservations an exact adapter-LUID lease.
+Patch 0045 extends that ownership boundary to the D3DKMT device itself: a
+physical-device winsys and its logical-device winsyses retain one dxgkrnl
+device/VM/root while keeping their paging queues, contexts, and fences private.
+The physical-device winsys and every logical-device winsys reuse one reservation
+set, and the last reference releases it. Partial release failures retain their
+range bits and are repaired transactionally by the next acquire, so logical
+device creation cannot collide with enumeration or create an ABA hole.
+
+Patch 0046 closes that ownership chain on every successful Vulkan teardown.
+`agx_close_device` now recognizes the D3DKMT ops and invokes the ordered winsys
+close instead of passing the winsys pointer to `CloseHandle`.  Queue contexts,
+the VA context, paging queues, the shared device lease, and the adapter are
+therefore released while their UMD bookkeeping is still live, rather than being
+left to dxgkrnl's process-exit cleanup.
+
+## Fragment attachment cache ranges
+
+Patch 0047 snapshots the exact image planes used as color/depth/stencil render
+targets into each VDM control stream and emits them through
+`DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS`. These records give firmware the concrete
+ranges needed for render-to-compute cache management, including Vulkan's
+image-to-buffer readback path. The submit splitter counts only hardware
+commands and keeps synthetic attachment records in the same ioctl as the VDM
+command they describe.
+
+Patch 0048 makes the existing `AGX_MESA_DEBUG=nopreamble` diagnostic apply to
+internal Honeykrisp meta shaders as its name promises. The default compiler
+path is unchanged; this provides a bounded A/B for promoted texture state in
+IMG2BUF without maintaining a special binary.
+
+Patch 0049 adds an `ASAHI_MESA_DEBUG=resource`-gated record of the exact
+fragment attachment ranges carried by a VDM stream. It is silent in normal
+operation and makes live cache-transition evidence reproducible.
+
+Patch 0051 keeps AGX shader compilation fail-safe when backend-specific NIR
+violates the iadd/imad immediate-shift domain.  Valid shifts 0 through 4 keep
+the single-instruction fast path; larger or nonconstant shifts use the general
+BFI lowering before iadd/imad, preserving arithmetic without a release-build
+packer abort in a system process.
+
+Patch 0052 makes the native UVS boundary type-correct. ST_VARY stores a
+32-bit component, so a 16-bit mediump producer is converted according to the
+logical store-output type before native lowering; already-32-bit output values
+retain the zero-cost path. This prevents valid system shaders from reaching
+the ST_VARY packer with an impossible 16-bit source register.

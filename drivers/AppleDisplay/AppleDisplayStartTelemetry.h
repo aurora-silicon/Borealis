@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define APPLE_DISPLAY_START_TELEMETRY_SIGNATURE UINT32_C(0x54534441) /* ADST */
-#define APPLE_DISPLAY_START_TELEMETRY_VERSION 1u
+#define APPLE_DISPLAY_START_TELEMETRY_VERSION 3u
 #define APPLE_DISPLAY_START_TELEMETRY_VALUE L"AppleDisplayStartTelemetryV1"
 
 enum apple_display_start_stage {
@@ -62,10 +62,40 @@ struct apple_display_start_telemetry_v1 {
     uint32_t acpi_id;
     uint32_t reserved0;
     uint32_t reserved1;
+
+    /* v2: the DCP takeover (rung b) evidence, synced from the RTKit
+     * platform on every publish so the record survives a takeover that
+     * hangs or crashes the guest.  dcp_boot_stage is the monotonic
+     * APPLE_DISPLAY_DCP_BOOT_* enum (AppleDisplayRtkitPlatform.h); 0 means
+     * the takeover never ran (gate off) -- its own honest sentinel.
+     * swap_complete_input_size is the observed D589 in_len, THE datum that
+     * resolves the m1n1-vs-Asahi payload conflict (architecture doc
+     * SS9.2); 0 means no D589 was ever seen. */
+    uint32_t dcp_boot_stage;
+    uint32_t dcp_takeover_active;
+    uint32_t dcp_rtkit_crashed;
+    uint32_t dcp_panel_powered;
+    uint32_t dcp_timing_count;
+    uint32_t dcpep_callbacks_seen;
+    uint32_t dcpep_callbacks_declined;
+    uint32_t dcpep_last_declined_tag; /* 4 tag chars, e.g. 'D110' */
+    uint32_t swaps_submitted;
+    uint32_t swaps_completed;
+    uint32_t swap_complete_input_size;
+    uint32_t swap_complete_layout;
+
+    /* v3: exact result of the opt-in takeover attempt and its rollback.
+     * v2 stopped its durable record at DART_ADOPT/STATUS_PENDING before
+     * calling AppleDisplayRtkitPlatformBoot.  A boot or cleanup failure
+     * therefore discarded the only two statuses that identify the failing
+     * side of that boundary.  STATUS_NOT_SUPPORTED means the gate was off
+     * or the retained surface was unavailable, so no attempt was made. */
+    int32_t dcp_takeover_status;
+    int32_t dcp_cleanup_status;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_display_start_telemetry_v1) == 112u,
+_Static_assert(sizeof(struct apple_display_start_telemetry_v1) == 168u,
                "ADST ABI size changed without a version bump");
 #endif
 

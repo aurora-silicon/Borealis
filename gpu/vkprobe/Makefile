@@ -94,8 +94,8 @@ d3dgolden-arm64.exe: d3dgolden.c
 # cannot silently come from Microsoft's D3D11, and it compiles its shaders at
 # runtime through d3dcompiler_47.dll (also LoadLibrary'd, so its absence is a
 # clean diagnostic rather than a launch failure). --control-warp runs the same
-# oracle against Microsoft D3D11 + WARP, which is what makes a pass here
-# self-validating: the probe is proven able to fail and able to pass.
+# oracle against Microsoft D3D11 + WARP. --system-hardware loads the Microsoft
+# runtime but selects the Apple AGX adapter, proving the registered Aurora UMD.
 d3d11probe-x64.exe: d3d11probe.c
 	$(CC_X64) $(CFLAGS) -o $@ $< -ldxguid -luuid
 	$(STRIP) $@

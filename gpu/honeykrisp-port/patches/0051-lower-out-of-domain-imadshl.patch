@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sun, 9 Aug 2026 23:55:00 -0400
+Subject: [PATCH] agx: lower out-of-domain imadshl shifts safely
+
+The AGX iadd/imad immediate shift field can encode only 0..4.  The NIR
+backend contract normally guarantees that range, but Windows LogonUI supplied
+a shader which reached the backend with a larger constant.  Release builds
+compile out the early assert, so the later always-live pack assertion aborted
+the process in ucrtbase.
+
+Treat every out-of-domain constant exactly like the already-supported
+nonconstant case: materialize the shift with the general BFI instruction and
+emit the add/multiply-add with an immediate shift of zero.  This preserves the
+requested arithmetic and keeps malformed or newly optimized NIR from turning
+shader compilation into a process-fatal abort.  Retain the domain assert only
+on the immediate-encoding path.
+---
+ src/asahi/compiler/agx_compile.c | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/src/asahi/compiler/agx_compile.c b/src/asahi/compiler/agx_compile.c
+index 05b0c89..b38e3e5 100644
+--- a/src/asahi/compiler/agx_compile.c
++++ b/src/asahi/compiler/agx_compile.c
+@@ -1782,16 +1782,23 @@ agx_emit_imadshl_agx(agx_builder *b, nir_alu_instr *alu, agx_index dst,
+                      agx_index s0, agx_index s1, agx_index s2, agx_index s3)
+ {
+-   /* If the shift is not constant, use a variable shift. This should never
+-    * happen in practice but we don't want to constrain the NIR.
++   /* The immediate iadd/imad encoding accepts only shifts 0..4.  NIR normally
++    * guarantees that domain, but this backend is also a process boundary for
++    * arbitrary SPIR-V/DXIL-derived shaders.  Keep every out-of-domain value
++    * on the general shift path instead of letting the packer's always-live
++    * domain check abort a release process.
+     */
+    unsigned shift;
+-   if (!nir_src_is_const(alu->src[3].src)) {
++   bool constant_shift = nir_src_is_const(alu->src[3].src);
++
++   if (constant_shift)
++      shift = nir_alu_src_as_uint(alu->src[3]);
++
++   if (!constant_shift || shift > 4) {
+       s2 = agx_bfi(b, agx_immediate(0), s2, s3, 0);
+       shift = 0;
+-   } else {
+-      shift = nir_alu_src_as_uint(alu->src[3]);
+    }
+ 
++   /* Only the immediate-encoding path reaches this assertion. */
+    assert(shift <= 4 && "domain restriction on the input NIR");
+ 
+    /* Emit iadd if possible, else imad */
+-- 
+2.50.1

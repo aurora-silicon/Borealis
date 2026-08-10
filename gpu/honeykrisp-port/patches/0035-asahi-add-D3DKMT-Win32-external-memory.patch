@@ -1,0 +1,1435 @@
+From 0adcd2bd7dbdb0c5e8ab5ae7888f9b0b045900ca Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sat, 8 Aug 2026 11:22:33 -0400
+Subject: [PATCH] asahi: add D3DKMT Win32 external memory
+
+---
+ src/asahi/lib/agx_d3dkmt.c               |   6 +
+ src/asahi/lib/agx_d3dkmt.h               |  78 ++++
+ src/asahi/lib/agx_d3dkmt_conformance.cpp |  66 ++++
+ src/asahi/lib/agx_d3dkmt_core.c          | 127 +++++--
+ src/asahi/lib/agx_d3dkmt_core.h          |  35 +-
+ src/asahi/lib/agx_d3dkmt_core_tests.c    |  36 ++
+ src/asahi/lib/agx_device_d3dkmt.c        | 462 +++++++++++++++++++----
+ src/asahi/lib/agx_device_d3dkmt.h        |  18 +
+ src/asahi/vulkan/hk_buffer.c             |  10 +
+ src/asahi/vulkan/hk_device_memory.c      | 166 +++++++-
+ src/asahi/vulkan/hk_device_memory.h      |   4 +
+ src/asahi/vulkan/hk_image.c              |  10 +
+ src/asahi/vulkan/hk_physical_device.c    |   2 +
+ 13 files changed, 914 insertions(+), 106 deletions(-)
+
+diff --git a/src/asahi/lib/agx_d3dkmt.c b/src/asahi/lib/agx_d3dkmt.c
+index 509c4b0..2e09840 100644
+--- a/src/asahi/lib/agx_d3dkmt.c
++++ b/src/asahi/lib/agx_d3dkmt.c
+@@ -53,6 +53,12 @@ agx_d3dkmt_load(struct agx_d3dkmt_fns *fns)
+    LOAD(DestroyDevice, "D3DKMTDestroyDevice");
+ 
+    LOAD(CreateAllocation2, "D3DKMTCreateAllocation2");
++   LOAD(QueryResourceInfo, "D3DKMTQueryResourceInfo");
++   LOAD(QueryResourceInfoFromNtHandle,
++        "D3DKMTQueryResourceInfoFromNtHandle");
++   LOAD(ShareObjects, "D3DKMTShareObjects");
++   LOAD(OpenResource, "D3DKMTOpenResource");
++   LOAD(OpenResourceFromNtHandle, "D3DKMTOpenResourceFromNtHandle");
+    LOAD(DestroyAllocation2, "D3DKMTDestroyAllocation2");
+    LOAD(Lock2, "D3DKMTLock2");
+    LOAD(Unlock2, "D3DKMTUnlock2");
+diff --git a/src/asahi/lib/agx_d3dkmt.h b/src/asahi/lib/agx_d3dkmt.h
+index 0d2e723..00de6e6 100644
+--- a/src/asahi/lib/agx_d3dkmt.h
++++ b/src/asahi/lib/agx_d3dkmt.h
+@@ -203,6 +203,74 @@ struct agx_kmt_createallocation { /* D3DKMT_CREATEALLOCATION */
+    void *hPrivateRuntimeResourceHandle;
+ };
+ 
++/* D3DDDI_OPENALLOCATIONINFO2. The pointer-sized Reserved words are 64-bit in
++ * both supported builds (Windows/arm64 and Windows/x64). */
++struct agx_kmt_openallocationinfo2 {
++   agx_kmt_handle hAllocation;
++   const void *pPrivateDriverData;
++   uint32_t PrivateDriverDataSize;
++   agx_kmt_gpuva GpuVirtualAddress;
++   uintptr_t Reserved[6];
++};
++
++struct agx_kmt_queryresourceinfo { /* D3DKMT_QUERYRESOURCEINFO */
++   agx_kmt_handle hDevice;
++   agx_kmt_handle hGlobalShare;
++   void *pPrivateRuntimeData;
++   uint32_t PrivateRuntimeDataSize;
++   uint32_t TotalPrivateDriverDataSize;
++   uint32_t ResourcePrivateDriverDataSize;
++   uint32_t NumAllocations;
++};
++
++struct agx_kmt_queryresourceinfofromnthandle {
++   agx_kmt_handle hDevice;
++   void *hNtHandle;
++   void *pPrivateRuntimeData;
++   uint32_t PrivateRuntimeDataSize;
++   uint32_t TotalPrivateDriverDataSize;
++   uint32_t ResourcePrivateDriverDataSize;
++   uint32_t NumAllocations;
++};
++
++struct agx_kmt_openresource { /* D3DKMT_OPENRESOURCE */
++   agx_kmt_handle hDevice;
++   agx_kmt_handle hGlobalShare;
++   uint32_t NumAllocations;
++   union {
++      void *pOpenAllocationInfo;
++      struct agx_kmt_openallocationinfo2 *pOpenAllocationInfo2;
++   };
++   void *pPrivateRuntimeData;
++   uint32_t PrivateRuntimeDataSize;
++   void *pResourcePrivateDriverData;
++   uint32_t ResourcePrivateDriverDataSize;
++   void *pTotalPrivateDriverDataBuffer;
++   uint32_t TotalPrivateDriverDataBufferSize;
++   agx_kmt_handle hResource;
++};
++
++struct agx_kmt_openresourcefromnthandle {
++   agx_kmt_handle hDevice;
++   void *hNtHandle;
++   uint32_t NumAllocations;
++   struct agx_kmt_openallocationinfo2 *pOpenAllocationInfo2;
++   uint32_t PrivateRuntimeDataSize;
++   void *pPrivateRuntimeData;
++   uint32_t ResourcePrivateDriverDataSize;
++   void *pResourcePrivateDriverData;
++   uint32_t TotalPrivateDriverDataBufferSize;
++   void *pTotalPrivateDriverDataBuffer;
++   agx_kmt_handle hResource;
++   agx_kmt_handle hKeyedMutex;
++   void *pKeyedMutexPrivateRuntimeData;
++   uint32_t KeyedMutexPrivateRuntimeDataSize;
++   agx_kmt_handle hSyncObject;
++};
++
++/* d3dkmthk.h: SHARED_ALLOCATION_ALL_ACCESS. */
++#define AGX_KMT_SHARED_ALLOCATION_ALL_ACCESS 0x000f0001u
++
+ struct agx_kmt_destroyallocation2 { /* D3DKMT_DESTROYALLOCATION2 */
+    agx_kmt_handle hDevice;
+    agx_kmt_handle hResource;
+@@ -552,6 +620,16 @@ struct agx_d3dkmt_fns {
+ 
+    agx_kmt_status(AGX_KMT_API *CreateAllocation2)(
+       struct agx_kmt_createallocation *);
++   agx_kmt_status(AGX_KMT_API *QueryResourceInfo)(
++      struct agx_kmt_queryresourceinfo *);
++   agx_kmt_status(AGX_KMT_API *QueryResourceInfoFromNtHandle)(
++      struct agx_kmt_queryresourceinfofromnthandle *);
++   agx_kmt_status(AGX_KMT_API *ShareObjects)(uint32_t,
++                                             const agx_kmt_handle *, void *,
++                                             uint32_t, void **);
++   agx_kmt_status(AGX_KMT_API *OpenResource)(struct agx_kmt_openresource *);
++   agx_kmt_status(AGX_KMT_API *OpenResourceFromNtHandle)(
++      struct agx_kmt_openresourcefromnthandle *);
+    agx_kmt_status(AGX_KMT_API *DestroyAllocation2)(
+       const struct agx_kmt_destroyallocation2 *);
+    agx_kmt_status(AGX_KMT_API *Lock2)(struct agx_kmt_lock2 *);
+diff --git a/src/asahi/lib/agx_d3dkmt_conformance.cpp b/src/asahi/lib/agx_d3dkmt_conformance.cpp
+index dc05661..9dab0c5 100644
+--- a/src/asahi/lib/agx_d3dkmt_conformance.cpp
++++ b/src/asahi/lib/agx_d3dkmt_conformance.cpp
+@@ -133,6 +133,67 @@ CHECK_OFF(D3DKMT_CREATEALLOCATION, agx_kmt_createallocation, Flags);
+ CHECK_OFF(D3DKMT_CREATEALLOCATION, agx_kmt_createallocation,
+           hPrivateRuntimeResourceHandle);
+ 
++CHECK_SIZE(D3DDDI_OPENALLOCATIONINFO2, agx_kmt_openallocationinfo2);
++CHECK_OFF(D3DDDI_OPENALLOCATIONINFO2, agx_kmt_openallocationinfo2,
++          hAllocation);
++CHECK_OFF(D3DDDI_OPENALLOCATIONINFO2, agx_kmt_openallocationinfo2,
++          pPrivateDriverData);
++CHECK_OFF(D3DDDI_OPENALLOCATIONINFO2, agx_kmt_openallocationinfo2,
++          PrivateDriverDataSize);
++CHECK_OFF(D3DDDI_OPENALLOCATIONINFO2, agx_kmt_openallocationinfo2,
++          GpuVirtualAddress);
++CHECK_OFF(D3DDDI_OPENALLOCATIONINFO2, agx_kmt_openallocationinfo2, Reserved);
++
++CHECK_SIZE(D3DKMT_QUERYRESOURCEINFO, agx_kmt_queryresourceinfo);
++CHECK_OFF(D3DKMT_QUERYRESOURCEINFO, agx_kmt_queryresourceinfo, hDevice);
++CHECK_OFF(D3DKMT_QUERYRESOURCEINFO, agx_kmt_queryresourceinfo, hGlobalShare);
++CHECK_OFF(D3DKMT_QUERYRESOURCEINFO, agx_kmt_queryresourceinfo,
++          pPrivateRuntimeData);
++CHECK_OFF(D3DKMT_QUERYRESOURCEINFO, agx_kmt_queryresourceinfo,
++          PrivateRuntimeDataSize);
++CHECK_OFF(D3DKMT_QUERYRESOURCEINFO, agx_kmt_queryresourceinfo,
++          TotalPrivateDriverDataSize);
++CHECK_OFF(D3DKMT_QUERYRESOURCEINFO, agx_kmt_queryresourceinfo,
++          ResourcePrivateDriverDataSize);
++CHECK_OFF(D3DKMT_QUERYRESOURCEINFO, agx_kmt_queryresourceinfo, NumAllocations);
++
++CHECK_SIZE(D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE,
++           agx_kmt_queryresourceinfofromnthandle);
++CHECK_OFF(D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE,
++          agx_kmt_queryresourceinfofromnthandle, hNtHandle);
++CHECK_OFF(D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE,
++          agx_kmt_queryresourceinfofromnthandle, NumAllocations);
++
++CHECK_SIZE(D3DKMT_OPENRESOURCE, agx_kmt_openresource);
++CHECK_OFF(D3DKMT_OPENRESOURCE, agx_kmt_openresource, hDevice);
++CHECK_OFF(D3DKMT_OPENRESOURCE, agx_kmt_openresource, hGlobalShare);
++CHECK_OFF(D3DKMT_OPENRESOURCE, agx_kmt_openresource, NumAllocations);
++CHECK_OFF(D3DKMT_OPENRESOURCE, agx_kmt_openresource, pOpenAllocationInfo2);
++CHECK_OFF(D3DKMT_OPENRESOURCE, agx_kmt_openresource, pPrivateRuntimeData);
++CHECK_OFF(D3DKMT_OPENRESOURCE, agx_kmt_openresource,
++          pResourcePrivateDriverData);
++CHECK_OFF(D3DKMT_OPENRESOURCE, agx_kmt_openresource,
++          pTotalPrivateDriverDataBuffer);
++CHECK_OFF(D3DKMT_OPENRESOURCE, agx_kmt_openresource, hResource);
++
++CHECK_SIZE(D3DKMT_OPENRESOURCEFROMNTHANDLE,
++           agx_kmt_openresourcefromnthandle);
++CHECK_OFF(D3DKMT_OPENRESOURCEFROMNTHANDLE,
++          agx_kmt_openresourcefromnthandle, hNtHandle);
++CHECK_OFF(D3DKMT_OPENRESOURCEFROMNTHANDLE,
++          agx_kmt_openresourcefromnthandle, pOpenAllocationInfo2);
++CHECK_OFF(D3DKMT_OPENRESOURCEFROMNTHANDLE,
++          agx_kmt_openresourcefromnthandle, pTotalPrivateDriverDataBuffer);
++CHECK_OFF(D3DKMT_OPENRESOURCEFROMNTHANDLE,
++          agx_kmt_openresourcefromnthandle, hResource);
++CHECK_OFF(D3DKMT_OPENRESOURCEFROMNTHANDLE,
++          agx_kmt_openresourcefromnthandle, hKeyedMutex);
++CHECK_OFF(D3DKMT_OPENRESOURCEFROMNTHANDLE,
++          agx_kmt_openresourcefromnthandle, hSyncObject);
++static_assert(SHARED_ALLOCATION_ALL_ACCESS ==
++                 AGX_KMT_SHARED_ALLOCATION_ALL_ACCESS,
++              "SHARED_ALLOCATION_ALL_ACCESS");
++
+ CHECK_SIZE(D3DKMT_DESTROYALLOCATION2, agx_kmt_destroyallocation2);
+ CHECK_OFF(D3DKMT_DESTROYALLOCATION2, agx_kmt_destroyallocation2, hDevice);
+ CHECK_OFF(D3DKMT_DESTROYALLOCATION2, agx_kmt_destroyallocation2, hResource);
+@@ -376,6 +437,11 @@ static const struct {
+    PFND3DKMT_CREATEDEVICE e;
+    PFND3DKMT_DESTROYDEVICE f;
+    PFND3DKMT_CREATEALLOCATION2 g;
++   PFND3DKMT_QUERYRESOURCEINFO g1;
++   PFND3DKMT_QUERYRESOURCEINFOFROMNTHANDLE g2;
++   PFND3DKMT_SHAREOBJECTS g3;
++   PFND3DKMT_OPENRESOURCE g4;
++   PFND3DKMT_OPENRESOURCEFROMNTHANDLE g5;
+    PFND3DKMT_DESTROYALLOCATION2 h;
+    PFND3DKMT_LOCK2 i;
+    PFND3DKMT_UNLOCK2 j;
+diff --git a/src/asahi/lib/agx_d3dkmt_core.c b/src/asahi/lib/agx_d3dkmt_core.c
+index b536c05..bd7d1be 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -28,7 +28,7 @@ agx_d3dkmt_pool_init(struct agx_d3dkmt_handle_pool *pool)
+ void
+ agx_d3dkmt_pool_finish(struct agx_d3dkmt_handle_pool *pool)
+ {
+-   free(pool->kmt);
++   free(pool->records);
+    free(pool->freelist);
+    memset(pool, 0, sizeof(*pool));
+ }
+@@ -46,16 +46,25 @@ pool_grow(struct agx_d3dkmt_handle_pool *pool, uint32_t need)
+       cap *= 2;
+    }
+ 
+-   agx_kmt_handle *kmt = realloc(pool->kmt, (size_t)cap * sizeof(*kmt));
+-   if (!kmt)
++   struct agx_d3dkmt_allocation_record *records =
++      calloc(cap, sizeof(*records));
++   uint32_t *fl = malloc((size_t)cap * sizeof(*fl));
++   if (!records || !fl) {
++      free(records);
++      free(fl);
+       return false;
+-   pool->kmt = kmt;
+-   memset(pool->kmt + pool->capacity, 0,
+-          (size_t)(cap - pool->capacity) * sizeof(*kmt));
++   }
+ 
+-   uint32_t *fl = realloc(pool->freelist, (size_t)cap * sizeof(*fl));
+-   if (!fl)
+-      return false;
++   if (pool->capacity > 0) {
++      memcpy(records, pool->records,
++             (size_t)pool->capacity * sizeof(*records));
++      memcpy(fl, pool->freelist,
++             (size_t)pool->capacity * sizeof(*fl));
++   }
++
++   free(pool->records);
++   free(pool->freelist);
++   pool->records = records;
+    pool->freelist = fl;
+ 
+    pool->capacity = cap;
+@@ -65,12 +74,34 @@ pool_grow(struct agx_d3dkmt_handle_pool *pool, uint32_t need)
+ uint32_t
+ agx_d3dkmt_pool_alloc(struct agx_d3dkmt_handle_pool *pool, agx_kmt_handle kmt)
+ {
+-   if (kmt == 0)
++   const struct agx_d3dkmt_allocation_record record = {
++      .allocation = kmt,
++   };
++   return agx_d3dkmt_pool_alloc_record(pool, &record);
++}
++
++uint32_t
++agx_d3dkmt_pool_alloc_record(
++   struct agx_d3dkmt_handle_pool *pool,
++   const struct agx_d3dkmt_allocation_record *record)
++{
++   if (record == NULL || record->allocation == 0)
++      return 0;
++
++   if (record->external_type != AGX_D3DKMT_EXTERNAL_MEMORY_NONE &&
++       record->resource == 0)
++      return 0;
++   if (record->external_type == AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT &&
++       record->global_share == 0)
++      return 0;
++   if (record->external_type !=
++          AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT &&
++       record->global_share != 0)
+       return 0;
+ 
+    if (pool->nfree > 0) {
+       uint32_t dense = pool->freelist[--pool->nfree];
+-      pool->kmt[dense] = kmt;
++      pool->records[dense] = *record;
+       return dense;
+    }
+ 
+@@ -80,7 +111,7 @@ agx_d3dkmt_pool_alloc(struct agx_d3dkmt_handle_pool *pool, agx_kmt_handle kmt)
+       return 0;
+ 
+    uint32_t dense = pool->next++;
+-   pool->kmt[dense] = kmt;
++   pool->records[dense] = *record;
+    return dense;
+ }
+ 
+@@ -89,23 +120,45 @@ agx_d3dkmt_pool_get(const struct agx_d3dkmt_handle_pool *pool, uint32_t dense)
+ {
+    if (dense == 0 || dense >= pool->capacity)
+       return 0;
+-   return pool->kmt[dense];
++   return pool->records[dense].allocation;
++}
++
++bool
++agx_d3dkmt_pool_get_record(const struct agx_d3dkmt_handle_pool *pool,
++                           uint32_t dense,
++                           struct agx_d3dkmt_allocation_record *record)
++{
++   if (record == NULL || dense == 0 || dense >= pool->capacity ||
++       pool->records[dense].allocation == 0)
++      return false;
++
++   *record = pool->records[dense];
++   return true;
+ }
+ 
+ agx_kmt_handle
+ agx_d3dkmt_pool_release(struct agx_d3dkmt_handle_pool *pool, uint32_t dense)
+ {
+-   if (dense == 0 || dense >= pool->capacity)
++   struct agx_d3dkmt_allocation_record record;
++   if (!agx_d3dkmt_pool_release_record(pool, dense, &record))
+       return 0;
++   return record.allocation;
++}
+ 
+-   agx_kmt_handle kmt = pool->kmt[dense];
+-   if (kmt == 0)
+-      return 0;
++bool
++agx_d3dkmt_pool_release_record(
++   struct agx_d3dkmt_handle_pool *pool, uint32_t dense,
++   struct agx_d3dkmt_allocation_record *record)
++{
++   if (record == NULL || dense == 0 || dense >= pool->capacity ||
++       pool->records[dense].allocation == 0)
++      return false;
+ 
+-   pool->kmt[dense] = 0;
+-   /* freelist is sized with kmt, so nfree can never exceed capacity. */
++   *record = pool->records[dense];
++   memset(&pool->records[dense], 0, sizeof(pool->records[dense]));
++   /* freelist is sized with records, so nfree can never exceed capacity. */
+    pool->freelist[pool->nfree++] = dense;
+-   return kmt;
++   return true;
+ }
+ 
+ /* -------------------------------------------------------------------------
+@@ -487,15 +540,35 @@ agx_d3dkmt_agxw_alloc_flags(uint32_t agx_bo_flags)
+ uint32_t
+ agx_d3dkmt_create_flags(uint32_t agx_bo_flags)
+ {
++   enum agx_d3dkmt_external_memory_type type =
++      (agx_bo_flags & (AGX_D3DKMT_BO_SHARED | AGX_D3DKMT_BO_SHAREABLE))
++         ? AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32
++         : AGX_D3DKMT_EXTERNAL_MEMORY_NONE;
++   return agx_d3dkmt_create_flags_external(agx_bo_flags, type);
++}
++
++uint32_t
++agx_d3dkmt_create_flags_external(
++   uint32_t agx_bo_flags,
++   enum agx_d3dkmt_external_memory_type external_type)
++{
++   if (external_type > AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT)
++      return 0;
++   if (external_type != AGX_D3DKMT_EXTERNAL_MEMORY_NONE &&
++       !(agx_bo_flags &
++         (AGX_D3DKMT_BO_SHARED | AGX_D3DKMT_BO_SHAREABLE)))
++      return 0;
++
+    uint32_t flags = 0;
+ 
+-   if (agx_bo_flags & (AGX_D3DKMT_BO_SHARED | AGX_D3DKMT_BO_SHAREABLE)) {
+-      /* NT-handle sharing rather than the legacy global shared handle: that
+-       * is what VK_KHR_external_memory_win32 and D3D11.1 shared NT handles
+-       * both require, and it is the reason this port exists -- one shared
+-       * handle namespace across Vulkan and D3D. */
+-      flags |= AGX_KMT_CREATEALLOC_CREATESHARED |
+-               AGX_KMT_CREATEALLOC_NTSECURITYSHARING;
++   if (external_type != AGX_D3DKMT_EXTERNAL_MEMORY_NONE) {
++      /* A global share handle always names a RESOURCE, never a bare
++       * allocation. One allocation per resource is the miniport contract. */
++      flags |= AGX_KMT_CREATEALLOC_CREATERESOURCE |
++               AGX_KMT_CREATEALLOC_CREATESHARED;
++
++      if (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32)
++         flags |= AGX_KMT_CREATEALLOC_NTSECURITYSHARING;
+    }
+ 
+    /* Honeykrisp memsets or fully overwrites everything it allocates, and
+diff --git a/src/asahi/lib/agx_d3dkmt_core.h b/src/asahi/lib/agx_d3dkmt_core.h
+index dc4379c..7b2e930 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.h
++++ b/src/asahi/lib/agx_d3dkmt_core.h
+@@ -116,8 +116,25 @@ agx_d3dkmt_policy_default(void)
+  * ops.bo_free -- which is why this pool must also answer "what D3DKMT handle
+  * did dense handle N have" AFTER agx_bo_free() has zeroed the struct agx_bo.
+  * ------------------------------------------------------------------------- */
++enum agx_d3dkmt_external_memory_type {
++   AGX_D3DKMT_EXTERNAL_MEMORY_NONE = 0,
++   AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32 = 1,
++   AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT = 2,
++};
++
++/* Every local allocation handle has exactly one lifetime owner. A non-zero
++ * resource owns the allocation and is destroyed as a resource; otherwise the
++ * allocation itself is destroyed. global_share is only the non-owning KMT
++ * identifier and must never be closed or treated as a reference. */
++struct agx_d3dkmt_allocation_record {
++   agx_kmt_handle allocation;
++   agx_kmt_handle resource;
++   agx_kmt_handle global_share;
++   enum agx_d3dkmt_external_memory_type external_type;
++};
++
+ struct agx_d3dkmt_handle_pool {
+-   agx_kmt_handle *kmt; /* kmt[i] for dense handle i; 0 means unused */
++   struct agx_d3dkmt_allocation_record *records;
+    uint32_t *freelist;
+    uint32_t capacity;
+    uint32_t next;  /* lowest dense handle never yet handed out */
+@@ -135,10 +152,18 @@ void agx_d3dkmt_pool_finish(struct agx_d3dkmt_handle_pool *pool);
+ uint32_t agx_d3dkmt_pool_alloc(struct agx_d3dkmt_handle_pool *pool,
+                                agx_kmt_handle kmt);
+ 
++uint32_t agx_d3dkmt_pool_alloc_record(
++   struct agx_d3dkmt_handle_pool *pool,
++   const struct agx_d3dkmt_allocation_record *record);
++
+ /* The D3DKMT handle for `dense`, or 0 if `dense` is not live. */
+ agx_kmt_handle agx_d3dkmt_pool_get(const struct agx_d3dkmt_handle_pool *pool,
+                                    uint32_t dense);
+ 
++bool agx_d3dkmt_pool_get_record(
++   const struct agx_d3dkmt_handle_pool *pool, uint32_t dense,
++   struct agx_d3dkmt_allocation_record *record);
++
+ /*
+  * Release `dense` and return the D3DKMT handle it held (0 if not live). The
+  * dense handle becomes reusable, which keeps dev->max_handle proportional to
+@@ -147,6 +172,10 @@ agx_kmt_handle agx_d3dkmt_pool_get(const struct agx_d3dkmt_handle_pool *pool,
+ agx_kmt_handle agx_d3dkmt_pool_release(struct agx_d3dkmt_handle_pool *pool,
+                                        uint32_t dense);
+ 
++bool agx_d3dkmt_pool_release_record(
++   struct agx_d3dkmt_handle_pool *pool, uint32_t dense,
++   struct agx_d3dkmt_allocation_record *record);
++
+ /* -------------------------------------------------------------------------
+  * 2. VM_BIND translation.
+  * ------------------------------------------------------------------------- */
+@@ -371,6 +400,10 @@ uint32_t agx_d3dkmt_agxw_alloc_flags(uint32_t agx_bo_flags);
+ /* enum agx_bo_flags -> D3DKMT_CREATEALLOCATIONFLAGS. */
+ uint32_t agx_d3dkmt_create_flags(uint32_t agx_bo_flags);
+ 
++uint32_t agx_d3dkmt_create_flags_external(
++   uint32_t agx_bo_flags,
++   enum agx_d3dkmt_external_memory_type external_type);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/asahi/lib/agx_d3dkmt_core_tests.c b/src/asahi/lib/agx_d3dkmt_core_tests.c
+index 37729f0..6ad30cd 100644
+--- a/src/asahi/lib/agx_d3dkmt_core_tests.c
++++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
+@@ -88,6 +88,34 @@ test_handle_pool_is_dense(void)
+    /* A zero D3DKMT handle is not a valid allocation. */
+    CHECK_EQ(agx_d3dkmt_pool_alloc(&pool, 0), 0);
+ 
++   /* Resource/global-handle identity survives agx_bo's memset and is returned
++    * atomically with the allocation owner. KMT is explicitly non-owning: it
++    * is metadata, while hResource is the object DestroyAllocation2 closes. */
++   struct agx_d3dkmt_allocation_record shared = {
++      .allocation = 0x4000abcdu,
++      .resource = 0x5000abcdu,
++      .global_share = 0x6000abcdu,
++      .external_type = AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT,
++   };
++   uint32_t shared_dense = agx_d3dkmt_pool_alloc_record(&pool, &shared);
++   CHECK(shared_dense != 0);
++   struct agx_d3dkmt_allocation_record got;
++   CHECK(agx_d3dkmt_pool_get_record(&pool, shared_dense, &got));
++   CHECK_EQ(got.allocation, shared.allocation);
++   CHECK_EQ(got.resource, shared.resource);
++   CHECK_EQ(got.global_share, shared.global_share);
++   CHECK_EQ(got.external_type, shared.external_type);
++   memset(&got, 0, sizeof(got));
++   CHECK(agx_d3dkmt_pool_release_record(&pool, shared_dense, &got));
++   CHECK_EQ(got.resource, shared.resource);
++   CHECK(!agx_d3dkmt_pool_get_record(&pool, shared_dense, &got));
++
++   shared.resource = 0;
++   CHECK_EQ(agx_d3dkmt_pool_alloc_record(&pool, &shared), 0);
++   shared.resource = 0x5000abcdu;
++   shared.global_share = 0;
++   CHECK_EQ(agx_d3dkmt_pool_alloc_record(&pool, &shared), 0);
++
+    /* Churn: 4000 create/destroy cycles must not grow the dense space. */
+    for (unsigned i = 0; i < 4000; ++i) {
+       uint32_t h = agx_d3dkmt_pool_alloc(&pool, 0x40000000u + i);
+@@ -729,6 +757,7 @@ test_alloc_flags(void)
+ 
+    /* D3DKMT-side creation flags. */
+    uint32_t cf = agx_d3dkmt_create_flags(AGX_D3DKMT_BO_SHARED);
++   CHECK(cf & AGX_KMT_CREATEALLOC_CREATERESOURCE);
+    CHECK(cf & AGX_KMT_CREATEALLOC_CREATESHARED);
+    /* NT-handle sharing, not the legacy global handle: a global shared handle
+     * cannot be duplicated into another process the way
+@@ -736,6 +765,13 @@ test_alloc_flags(void)
+    CHECK(cf & AGX_KMT_CREATEALLOC_NTSECURITYSHARING);
+    CHECK(!(agx_d3dkmt_create_flags(0) & AGX_KMT_CREATEALLOC_CREATESHARED));
+ 
++   uint32_t kmt = agx_d3dkmt_create_flags_external(
++      AGX_D3DKMT_BO_SHARED,
++      AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT);
++   CHECK(kmt & AGX_KMT_CREATEALLOC_CREATERESOURCE);
++   CHECK(kmt & AGX_KMT_CREATEALLOC_CREATESHARED);
++   CHECK(!(kmt & AGX_KMT_CREATEALLOC_NTSECURITYSHARING));
++
+    /* ExistingSysMem is refused by the miniport (CONTRACT.md SS3.6) because
+     * AGX BOs must be 16 KiB physically chunked. Never request it. */
+    CHECK(!(agx_d3dkmt_create_flags(0xFFFFFFFFu) &
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index a189d61..ce46b18 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -31,9 +31,11 @@
+ #include <errno.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <winternl.h>
+ 
+ #include "util/macros.h"
+ #include "util/u_math.h"
++#include "util/u_atomic.h"
+ #include "agx_bo.h"
+ #include "layout.h"
+ 
+@@ -177,9 +179,55 @@ ctx_get(struct agx_d3dkmt_winsys *ws, uint32_t queue_id)
+ /* -------------------------------------------------------------------------
+  * GEM_CREATE / GEM_CLOSE.
+  * ------------------------------------------------------------------------- */
+-static agx_kmt_handle
++static void
++d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
++                      const struct agx_d3dkmt_allocation_record *record)
++{
++   if (record == NULL ||
++       (record->allocation == 0 && record->resource == 0))
++      return;
++
++   const agx_kmt_handle list[1] = {record->allocation};
++   struct agx_kmt_destroyallocation2 destroy = {
++      .hDevice = ws->device,
++      .hResource = record->resource,
++      .phAllocationList = record->resource ? NULL : list,
++      .AllocationCount = record->resource ? 0 : 1,
++   };
++
++   agx_kmt_status st = ws->fns.DestroyAllocation2(&destroy);
++   if (!AGX_KMT_SUCCESS(st))
++      agx_d3dkmt_fail(st);
++}
++
++static bool
++d3dkmt_make_resident(struct agx_d3dkmt_winsys *ws,
++                     agx_kmt_handle allocation)
++{
++   if (!ws->policy.needs_residency)
++      return true;
++
++   const agx_kmt_handle list[1] = {allocation};
++   struct agx_kmt_makeresident mr = {
++      .hPagingQueue = ws->paging_queue,
++      .NumAllocations = 1,
++      .AllocationList = list,
++   };
++
++   agx_kmt_status st = ws->fns.MakeResident(&mr);
++   if (!AGX_KMT_SUCCESS(st)) {
++      agx_d3dkmt_fail(st);
++      return false;
++   }
++
++   return agx_d3dkmt_wait_paging(ws, mr.PagingFenceValue) == 0;
++}
++
++static bool
+ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
+-                         enum agx_bo_flags flags)
++                         enum agx_bo_flags flags,
++                         enum agx_d3dkmt_external_memory_type external_type,
++                         struct agx_d3dkmt_allocation_record *record)
+ {
+    /*
+     * CONTRACT.md SS12.1: the private-data size is pinned, and treated as a
+@@ -208,84 +256,58 @@ d3dkmt_create_allocation(struct agx_d3dkmt_winsys *ws, uint64_t size,
+       .hDevice = ws->device,
+       .NumAllocations = 1,
+       .pAllocationInfo2 = &info,
+-      .Flags = agx_d3dkmt_create_flags((uint32_t)flags),
++      .Flags = agx_d3dkmt_create_flags_external((uint32_t)flags,
++                                                external_type),
+    };
+ 
+    agx_kmt_status st = ws->fns.CreateAllocation2(&create);
+    if (!AGX_KMT_SUCCESS(st)) {
+       agx_d3dkmt_fail(st);
+-      return 0;
++      return false;
+    }
+ 
+-   /*
+-    * CONTRACT.md SS7.2 item 3: residency is expressed by MakeResident, not by
+-    * a per-submit allocation list. SS4.8 notes the v0.1 aperture never evicts
+-    * so the paging fence is normally already signalled -- but the call is not
+-    * optional, and getting it wrong faults the GPU rather than returning an
+-    * error.
+-    */
+-   if (ws->policy.needs_residency) {
+-      const agx_kmt_handle list[1] = {info.hAllocation};
+-      struct agx_kmt_makeresident mr = {
+-         .hPagingQueue = ws->paging_queue,
+-         .NumAllocations = 1,
+-         .AllocationList = list,
+-      };
++   *record = (struct agx_d3dkmt_allocation_record){
++      .allocation = info.hAllocation,
++      .resource = create.hResource,
++      .global_share = create.hGlobalShare,
++      .external_type = external_type,
++   };
+ 
+-      st = ws->fns.MakeResident(&mr);
+-      if (!AGX_KMT_SUCCESS(st)) {
+-         struct agx_kmt_destroyallocation2 destroy = {
+-            .hDevice = ws->device,
+-            .phAllocationList = list,
+-            .AllocationCount = 1,
+-         };
+-         ws->fns.DestroyAllocation2(&destroy);
+-         agx_d3dkmt_fail(st);
+-         return 0;
+-      }
++   const bool expected_resource =
++      external_type != AGX_D3DKMT_EXTERNAL_MEMORY_NONE;
++   const bool expected_global =
++      external_type == AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT;
++   if (record->allocation == 0 || (!!record->resource != expected_resource) ||
++       (!!record->global_share != expected_global)) {
++      errno = EIO;
++      d3dkmt_destroy_record(ws, record);
++      memset(record, 0, sizeof(*record));
++      return false;
++   }
+ 
+-      if (agx_d3dkmt_wait_paging(ws, mr.PagingFenceValue))
+-         return 0;
++   if (!d3dkmt_make_resident(ws, record->allocation)) {
++      d3dkmt_destroy_record(ws, record);
++      memset(record, 0, sizeof(*record));
++      return false;
+    }
+ 
+-   return info.hAllocation;
++   return true;
+ }
+ 
+-/*
+- * Clone of agx_bo_alloc()/win_bo_alloc() with GEM_CREATE replaced by
+- * D3DKMTCreateAllocation2. The handle split is the only structural change:
+- * bo->handle stays a dense index into dev->bo_map (see agx_d3dkmt_core.h),
+- * bo->uapi_handle carries the D3DKMT allocation handle that every kernel-
+- * facing call site already passes.
+- */
+ static struct agx_bo *
+-d3dkmt_bo_alloc(struct agx_device *dev, size_t size, size_t align,
+-                enum agx_bo_flags flags)
++d3dkmt_adopt_allocation(
++   struct agx_device *dev, size_t size, size_t align, enum agx_bo_flags flags,
++   const struct agx_d3dkmt_allocation_record *record)
+ {
+    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+    struct agx_bo *bo;
+ 
+-   /* executable implies low va */
+-   assert(!(flags & AGX_BO_EXEC) || (flags & AGX_BO_LOW_VA));
+-
+-   agx_kmt_handle alloc = d3dkmt_create_allocation(ws, size, flags);
+-   if (alloc == 0) {
+-      fprintf(stderr, "D3DKMTCreateAllocation2 failed\n");
+-      return NULL;
+-   }
+-
+    simple_mtx_lock(&ws->lock);
+-   uint32_t handle = agx_d3dkmt_pool_alloc(&ws->pool, alloc);
++   uint32_t handle = agx_d3dkmt_pool_alloc_record(&ws->pool, record);
+    simple_mtx_unlock(&ws->lock);
+ 
+    if (handle == 0) {
+-      const agx_kmt_handle list[1] = {alloc};
+-      struct agx_kmt_destroyallocation2 destroy = {
+-         .hDevice = ws->device,
+-         .phAllocationList = list,
+-         .AllocationCount = 1,
+-      };
+-      ws->fns.DestroyAllocation2(&destroy);
++      d3dkmt_destroy_record(ws, record);
+       return NULL;
+    }
+ 
+@@ -294,15 +316,13 @@ d3dkmt_bo_alloc(struct agx_device *dev, size_t size, size_t align,
+    dev->max_handle = MAX2(dev->max_handle, handle);
+    simple_mtx_unlock(&dev->bo_map_lock);
+ 
+-   /* Fresh handle */
+    assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
+-
+    bo->dev = dev;
+    bo->size = size;
+    bo->align = align;
+    bo->flags = flags;
+    bo->handle = handle;
+-   bo->uapi_handle = alloc;
++   bo->uapi_handle = record->allocation;
+    bo->prime_fd = -1;
+ 
+    enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
+@@ -325,6 +345,38 @@ d3dkmt_bo_alloc(struct agx_device *dev, size_t size, size_t align,
+    return bo;
+ }
+ 
++/*
++ * Clone of agx_bo_alloc()/win_bo_alloc() with GEM_CREATE replaced by
++ * D3DKMTCreateAllocation2. The handle split is the only structural change:
++ * bo->handle stays a dense index into dev->bo_map (see agx_d3dkmt_core.h),
++ * bo->uapi_handle carries the D3DKMT allocation handle that every kernel-
++ * facing call site already passes.
++ */
++static struct agx_bo *
++d3dkmt_bo_alloc(struct agx_device *dev, size_t size, size_t align,
++                enum agx_bo_flags flags)
++{
++   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
++
++   /* executable implies low va */
++   assert(!(flags & AGX_BO_EXEC) || (flags & AGX_BO_LOW_VA));
++
++   struct agx_d3dkmt_allocation_record record;
++   enum agx_d3dkmt_external_memory_type external_type =
++      (flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE))
++         ? AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32
++         : AGX_D3DKMT_EXTERNAL_MEMORY_NONE;
++   if (!d3dkmt_create_allocation(ws, size, flags,
++                                 external_type, &record)) {
++      fprintf(stderr, "D3DKMTCreateAllocation2 failed\n");
++      return NULL;
++   }
++
++   struct agx_bo *bo =
++      d3dkmt_adopt_allocation(dev, size, align, flags, &record);
++   return bo;
++}
++
+ /*
+  * GEM_CLOSE. Takes the DENSE handle, because agx_bo_free() memsets struct
+  * agx_bo to zero before calling this (agx_device.c:100-105, deliberately, to
+@@ -337,22 +389,290 @@ d3dkmt_bo_free(struct agx_device *dev, uint32_t handle)
+    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+ 
+    simple_mtx_lock(&ws->lock);
+-   agx_kmt_handle alloc = agx_d3dkmt_pool_release(&ws->pool, handle);
++   struct agx_d3dkmt_allocation_record record;
++   bool found = agx_d3dkmt_pool_release_record(&ws->pool, handle, &record);
+    simple_mtx_unlock(&ws->lock);
+ 
+-   if (alloc == 0)
++   if (!found)
+       return;
+ 
+-   const agx_kmt_handle list[1] = {alloc};
+-   struct agx_kmt_destroyallocation2 destroy = {
+-      .hDevice = ws->device,
+-      .phAllocationList = list,
+-      .AllocationCount = 1,
+-   };
++   d3dkmt_destroy_record(ws, &record);
++}
+ 
+-   agx_kmt_status st = ws->fns.DestroyAllocation2(&destroy);
+-   if (!AGX_KMT_SUCCESS(st))
++static bool
++d3dkmt_external_query(struct agx_d3dkmt_winsys *ws, uintptr_t handle,
++                      enum agx_d3dkmt_external_memory_type external_type)
++{
++   uint32_t runtime_size = 0;
++   uint32_t total_driver_size = 0;
++   uint32_t resource_driver_size = 0;
++   uint32_t allocation_count = 0;
++   agx_kmt_status st;
++
++   if (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32) {
++      if (handle == 0)
++         return false;
++      struct agx_kmt_queryresourceinfofromnthandle query = {
++         .hDevice = ws->device,
++         .hNtHandle = (void *)handle,
++      };
++      st = ws->fns.QueryResourceInfoFromNtHandle(&query);
++      runtime_size = query.PrivateRuntimeDataSize;
++      total_driver_size = query.TotalPrivateDriverDataSize;
++      resource_driver_size = query.ResourcePrivateDriverDataSize;
++      allocation_count = query.NumAllocations;
++   } else if (external_type ==
++              AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT) {
++      if (handle == 0 || handle > UINT32_MAX)
++         return false;
++      struct agx_kmt_queryresourceinfo query = {
++         .hDevice = ws->device,
++         .hGlobalShare = (agx_kmt_handle)handle,
++      };
++      st = ws->fns.QueryResourceInfo(&query);
++      runtime_size = query.PrivateRuntimeDataSize;
++      total_driver_size = query.TotalPrivateDriverDataSize;
++      resource_driver_size = query.ResourcePrivateDriverDataSize;
++      allocation_count = query.NumAllocations;
++   } else {
++      errno = EINVAL;
++      return false;
++   }
++
++   if (!AGX_KMT_SUCCESS(st)) {
+       agx_d3dkmt_fail(st);
++      return false;
++   }
++
++   /* This miniport's source-pinned contract is one allocation per resource,
++    * no runtime/resource blob, and exactly one AGXW allocation blob. Refuse a
++    * foreign D3DKMT object before supplying any output buffers to OpenResource.
++    */
++   if (allocation_count != AGXW_MAX_ALLOCATIONS_PER_RESOURCE ||
++       runtime_size != 0 || resource_driver_size != 0 ||
++       total_driver_size != AGXW_ALLOC_PRIVATE_SIZE) {
++      errno = EINVAL;
++      return false;
++   }
++
++   return true;
++}
++
++static bool
++d3dkmt_external_open(
++   struct agx_d3dkmt_winsys *ws, uintptr_t handle,
++   enum agx_d3dkmt_external_memory_type external_type,
++   struct agx_d3dkmt_allocation_record *record,
++   struct agxw_alloc_private *private_data)
++{
++   if (!d3dkmt_external_query(ws, handle, external_type))
++      return false;
++
++   uint8_t total_driver_data[AGXW_ALLOC_PRIVATE_SIZE] = {0};
++   struct agx_kmt_openallocationinfo2 info = {0};
++   agx_kmt_handle resource = 0;
++   agx_kmt_status st;
++
++   if (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32) {
++      struct agx_kmt_openresourcefromnthandle open = {
++         .hDevice = ws->device,
++         .hNtHandle = (void *)handle,
++         .NumAllocations = AGXW_MAX_ALLOCATIONS_PER_RESOURCE,
++         .pOpenAllocationInfo2 = &info,
++         .TotalPrivateDriverDataBufferSize = sizeof(total_driver_data),
++         .pTotalPrivateDriverDataBuffer = total_driver_data,
++      };
++      st = ws->fns.OpenResourceFromNtHandle(&open);
++      resource = open.hResource;
++      if (AGX_KMT_SUCCESS(st) &&
++          (open.hKeyedMutex != 0 || open.hSyncObject != 0)) {
++         errno = ENOTSUP;
++         st = (agx_kmt_status)0xc00000bbu; /* STATUS_NOT_SUPPORTED */
++      }
++   } else {
++      struct agx_kmt_openresource open = {
++         .hDevice = ws->device,
++         .hGlobalShare = (agx_kmt_handle)handle,
++         .NumAllocations = AGXW_MAX_ALLOCATIONS_PER_RESOURCE,
++         .pOpenAllocationInfo2 = &info,
++         .pTotalPrivateDriverDataBuffer = total_driver_data,
++         .TotalPrivateDriverDataBufferSize = sizeof(total_driver_data),
++      };
++      st = ws->fns.OpenResource(&open);
++      resource = open.hResource;
++   }
++
++   if (!AGX_KMT_SUCCESS(st)) {
++      if (resource != 0) {
++         const struct agx_d3dkmt_allocation_record opened = {
++            .allocation = info.hAllocation,
++            .resource = resource,
++         };
++         d3dkmt_destroy_record(ws, &opened);
++      }
++      agx_d3dkmt_fail(st);
++      return false;
++   }
++
++   const uintptr_t data_begin = (uintptr_t)total_driver_data;
++   const uintptr_t data_end = data_begin + sizeof(total_driver_data);
++   const uintptr_t private_begin = (uintptr_t)info.pPrivateDriverData;
++   if (resource == 0 || info.hAllocation == 0 ||
++       info.PrivateDriverDataSize != AGXW_ALLOC_PRIVATE_SIZE ||
++       private_begin < data_begin || private_begin > data_end ||
++       AGXW_ALLOC_PRIVATE_SIZE > data_end - private_begin) {
++      errno = EINVAL;
++      const struct agx_d3dkmt_allocation_record opened = {
++         .allocation = info.hAllocation,
++         .resource = resource,
++      };
++      d3dkmt_destroy_record(ws, &opened);
++      return false;
++   }
++
++   memcpy(private_data, info.pPrivateDriverData, sizeof(*private_data));
++   if (agxw_alloc_private_validate(private_data, sizeof(*private_data)) != 0 ||
++       !(private_data->flags & AGXW_ALLOC_SHAREABLE) ||
++       (private_data->flags & AGXW_ALLOC_VM_PRIVATE) ||
++       private_data->size == 0 ||
++       private_data->size > SIZE_MAX - (AIL_PAGESIZE - 1)) {
++      errno = EINVAL;
++      const struct agx_d3dkmt_allocation_record opened = {
++         .allocation = info.hAllocation,
++         .resource = resource,
++      };
++      d3dkmt_destroy_record(ws, &opened);
++      return false;
++   }
++
++   *record = (struct agx_d3dkmt_allocation_record){
++      .allocation = info.hAllocation,
++      .resource = resource,
++      .global_share =
++         external_type == AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT
++            ? (agx_kmt_handle)handle
++            : 0,
++      .external_type = external_type,
++   };
++
++   if (!d3dkmt_make_resident(ws, record->allocation)) {
++      d3dkmt_destroy_record(ws, record);
++      memset(record, 0, sizeof(*record));
++      return false;
++   }
++
++   return true;
++}
++
++struct agx_bo *
++agx_d3dkmt_bo_create_external(
++   struct agx_device *dev, size_t size, unsigned align,
++   enum agx_bo_flags flags,
++   enum agx_d3dkmt_external_memory_type external_type, const char *label)
++{
++   if (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_NONE ||
++       external_type > AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT ||
++       size == 0 || size > SIZE_MAX - (AIL_PAGESIZE - 1)) {
++      errno = EINVAL;
++      return NULL;
++   }
++
++   size = ALIGN_POT(size, AIL_PAGESIZE);
++   align = MAX2(align, AIL_PAGESIZE);
++   flags |= AGX_BO_SHARED | AGX_BO_SHAREABLE;
++
++   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
++   struct agx_d3dkmt_allocation_record record;
++   if (!d3dkmt_create_allocation(ws, size, flags, external_type, &record))
++      return NULL;
++
++   struct agx_bo *bo =
++      d3dkmt_adopt_allocation(dev, size, align, flags, &record);
++   if (bo != NULL) {
++      bo->label = label;
++      p_atomic_set(&bo->refcnt, 1);
++   }
++   return bo;
++}
++
++struct agx_bo *
++agx_d3dkmt_bo_import_external(
++   struct agx_device *dev, uintptr_t handle,
++   enum agx_d3dkmt_external_memory_type external_type, const char *label)
++{
++   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
++   struct agx_d3dkmt_allocation_record record;
++   struct agxw_alloc_private private_data;
++   if (!d3dkmt_external_open(ws, handle, external_type, &record,
++                             &private_data))
++      return NULL;
++
++   enum agx_bo_flags flags = AGX_BO_SHARED | AGX_BO_SHAREABLE;
++   if (private_data.flags & AGXW_ALLOC_WRITEBACK)
++      flags |= AGX_BO_WRITEBACK;
++   const size_t size = ALIGN_POT((size_t)private_data.size, AIL_PAGESIZE);
++
++   struct agx_bo *bo =
++      d3dkmt_adopt_allocation(dev, size, AIL_PAGESIZE, flags, &record);
++   if (bo != NULL) {
++      bo->label = label;
++      p_atomic_set(&bo->refcnt, 1);
++   }
++   return bo;
++}
++
++int
++agx_d3dkmt_bo_export_external(
++   struct agx_device *dev, struct agx_bo *bo,
++   enum agx_d3dkmt_external_memory_type external_type, uintptr_t *handle)
++{
++   if (bo == NULL || handle == NULL ||
++       external_type == AGX_D3DKMT_EXTERNAL_MEMORY_NONE ||
++       external_type > AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
++   struct agx_d3dkmt_allocation_record record;
++   simple_mtx_lock(&ws->lock);
++   bool found =
++      agx_d3dkmt_pool_get_record(&ws->pool, bo->handle, &record);
++   simple_mtx_unlock(&ws->lock);
++   if (!found || record.allocation != bo->uapi_handle ||
++       record.external_type != external_type || record.resource == 0) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   if (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT) {
++      if (record.global_share == 0) {
++         errno = EINVAL;
++         return -1;
++      }
++      /* Non-owning by Vulkan definition: return the stable identifier itself,
++       * not a duplicated/closable kernel handle. */
++      *handle = (uintptr_t)record.global_share;
++      return 0;
++   }
++
++   OBJECT_ATTRIBUTES attributes;
++   InitializeObjectAttributes(&attributes, NULL, 0, NULL, NULL);
++   void *nt_handle = NULL;
++   agx_kmt_status st = ws->fns.ShareObjects(
++      1, &record.resource, &attributes,
++      AGX_KMT_SHARED_ALLOCATION_ALL_ACCESS, &nt_handle);
++   if (!AGX_KMT_SUCCESS(st) || nt_handle == NULL) {
++      if (AGX_KMT_SUCCESS(st))
++         errno = EIO;
++      else
++         agx_d3dkmt_fail(st);
++      return -1;
++   }
++
++   /* The caller owns this NT handle and closes it. The BO retains no copy. */
++   *handle = (uintptr_t)nt_handle;
++   return 0;
+ }
+ 
+ /* -------------------------------------------------------------------------
+diff --git a/src/asahi/lib/agx_device_d3dkmt.h b/src/asahi/lib/agx_device_d3dkmt.h
+index ef897ba..ff93c74 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.h
++++ b/src/asahi/lib/agx_device_d3dkmt.h
+@@ -46,6 +46,7 @@
+ #include <stdint.h>
+ 
+ #include "agx_d3dkmt.h"
++#include "agx_d3dkmt_core.h"
+ #include "agx_device.h"
+ 
+ struct util_sync_provider;
+@@ -80,6 +81,23 @@ void agx_d3dkmt_close_device(struct agx_device *dev);
+  * and for matching against a D3D adapter. */
+ struct agx_kmt_luid agx_d3dkmt_device_luid(const struct agx_device *dev);
+ 
++/* Resource-backed external memory. `handle` is an owning NT HANDLE for
++ * OPAQUE_WIN32 and the zero-extended, non-owning hGlobalShare identifier for
++ * OPAQUE_WIN32_KMT. Import never closes either kind. Export returns a fresh
++ * owning NT HANDLE for OPAQUE_WIN32 and the retained identifier for KMT. */
++struct agx_bo *agx_d3dkmt_bo_create_external(
++   struct agx_device *dev, size_t size, unsigned align,
++   enum agx_bo_flags flags,
++   enum agx_d3dkmt_external_memory_type external_type, const char *label);
++
++struct agx_bo *agx_d3dkmt_bo_import_external(
++   struct agx_device *dev, uintptr_t handle,
++   enum agx_d3dkmt_external_memory_type external_type, const char *label);
++
++int agx_d3dkmt_bo_export_external(
++   struct agx_device *dev, struct agx_bo *bo,
++   enum agx_d3dkmt_external_memory_type external_type, uintptr_t *handle);
++
+ /*
+  * The Windows util_sync_provider, backed by D3DKMT monitored fences.
+  *
+diff --git a/src/asahi/vulkan/hk_buffer.c b/src/asahi/vulkan/hk_buffer.c
+index b6c886d..efc39be 100644
+--- a/src/asahi/vulkan/hk_buffer.c
++++ b/src/asahi/vulkan/hk_buffer.c
+@@ -235,6 +235,16 @@ hk_GetPhysicalDeviceExternalBufferProperties(
+       pExternalBufferProperties->externalMemoryProperties =
+          hk_dma_buf_mem_props;
+       return;
++#ifdef _WIN32
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
++      pExternalBufferProperties->externalMemoryProperties =
++         hk_opaque_win32_mem_props;
++      return;
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:
++      pExternalBufferProperties->externalMemoryProperties =
++         hk_opaque_win32_kmt_mem_props;
++      return;
++#endif
+    default:
+       goto unsupported;
+    }
+diff --git a/src/asahi/vulkan/hk_device_memory.c b/src/asahi/vulkan/hk_device_memory.c
+index 33f1351..59353ca 100644
+--- a/src/asahi/vulkan/hk_device_memory.c
++++ b/src/asahi/vulkan/hk_device_memory.c
+@@ -14,6 +14,11 @@
+ #include "asahi/lib/agx_bo.h"
+ #include "util/u_atomic.h"
+ 
++#ifdef _WIN32
++#include <windows.h>
++#include "asahi/lib/agx_device_d3dkmt.h"
++#endif
++
+ #include <inttypes.h>
+ #ifndef _WIN32
+ #include <sys/mman.h>
+@@ -39,6 +44,42 @@ const VkExternalMemoryProperties hk_dma_buf_mem_props = {
+                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+ };
+ 
++#ifdef _WIN32
++/* The NT and KMT forms deliberately are not mutually compatible. Creating an
++ * NT-security shared resource does not mint hGlobalShare, while the legacy KMT
++ * form is non-owning. Advertising them as compatible would allow an export
++ * allocation that no D3DKMT_CREATEALLOCATION flag set can satisfy. */
++const VkExternalMemoryProperties hk_opaque_win32_mem_props = {
++   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++   .exportFromImportedHandleTypes =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
++   .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
++};
++
++const VkExternalMemoryProperties hk_opaque_win32_kmt_mem_props = {
++   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++   .exportFromImportedHandleTypes =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
++   .compatibleHandleTypes =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
++};
++
++static enum agx_d3dkmt_external_memory_type
++hk_d3dkmt_external_type(VkExternalMemoryHandleTypeFlags handle_types)
++{
++   switch (handle_types) {
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
++      return AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32;
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:
++      return AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT;
++   default:
++      return AGX_D3DKMT_EXTERNAL_MEMORY_NONE;
++   }
++}
++#endif
++
+ static enum agx_bo_flags
+ hk_memory_type_flags(const VkMemoryType *type,
+                      VkExternalMemoryHandleTypeFlagBits handle_types)
+@@ -184,6 +225,40 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
+    return VK_SUCCESS;
+ }
+ 
++#ifdef _WIN32
++VKAPI_ATTR VkResult VKAPI_CALL
++hk_GetMemoryWin32HandlePropertiesKHR(
++   VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType,
++   HANDLE handle, VkMemoryWin32HandlePropertiesKHR *pProperties)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   struct hk_physical_device *pdev = hk_device_physical(dev);
++   const enum agx_d3dkmt_external_memory_type external_type =
++      hk_d3dkmt_external_type(handleType);
++   if (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_NONE || handle == NULL)
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   struct agx_bo *bo = agx_d3dkmt_bo_import_external(
++      &dev->dev, (uintptr_t)handle, external_type,
++      "Win32 memory property query");
++   if (bo == NULL)
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   uint32_t type_bits = 0;
++   for (unsigned t = 0; t < ARRAY_SIZE(pdev->mem_types); t++) {
++      const unsigned flags =
++         hk_memory_type_flags(&pdev->mem_types[t], handleType);
++      if (!(flags & ~bo->flags))
++         type_bits |= (1 << t);
++   }
++   pProperties->memoryTypeBits = type_bits;
++   agx_bo_unreference(&dev->dev, bo);
++
++   return type_bits ? VK_SUCCESS
++                    : vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++}
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+                   const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMem)
+@@ -197,13 +272,34 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+    const VkExportMemoryAllocateInfo *export_info =
+       vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
++#ifdef _WIN32
++   const VkImportMemoryWin32HandleInfoKHR *win32_info =
++      vk_find_struct_const(pAllocateInfo->pNext,
++                           IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
++#endif
+    const VkMemoryType *type = &pdev->mem_types[pAllocateInfo->memoryTypeIndex];
+ 
+-   VkExternalMemoryHandleTypeFlagBits handle_types = 0;
++   VkExternalMemoryHandleTypeFlags handle_types = 0;
+    if (export_info != NULL)
+       handle_types |= export_info->handleTypes;
+    if (fd_info != NULL)
+       handle_types |= fd_info->handleType;
++#ifdef _WIN32
++   if (win32_info != NULL)
++      handle_types |= win32_info->handleType;
++
++   const enum agx_d3dkmt_external_memory_type win32_type =
++      hk_d3dkmt_external_type(handle_types);
++   if ((handle_types != 0 && win32_type == AGX_D3DKMT_EXTERNAL_MEMORY_NONE) ||
++       (win32_info != NULL &&
++        (win32_info->handle == NULL || win32_info->name != NULL)) ||
++       (win32_info != NULL && fd_info != NULL) ||
++       (win32_info != NULL && export_info != NULL &&
++        export_info->handleTypes != 0 &&
++        export_info->handleTypes != win32_info->handleType)) {
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++#endif
+ 
+    const unsigned flags = hk_memory_type_flags(type, handle_types);
+ 
+@@ -222,6 +318,20 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    mem->map = NULL;
++#ifdef _WIN32
++   if (win32_info != NULL) {
++      mem->bo = agx_d3dkmt_bo_import_external(
++         &dev->dev, (uintptr_t)win32_info->handle, win32_type,
++         "Imported Win32 memory");
++      if (mem->bo == NULL || mem->bo->size != aligned_size ||
++          (flags & ~mem->bo->flags)) {
++         if (mem->bo != NULL)
++            agx_bo_unreference(&dev->dev, mem->bo);
++         result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto fail_alloc;
++      }
++   } else
++#endif
+    if (fd_info && fd_info->handleType) {
+       assert(
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+@@ -234,13 +344,22 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+       }
+       assert(!(flags & ~mem->bo->flags));
+    } else {
+-      enum agx_bo_flags flags = 0;
++      enum agx_bo_flags bo_flags = 0;
+       if (handle_types)
+-         flags |= AGX_BO_SHAREABLE;
++         bo_flags |= AGX_BO_SHAREABLE;
+       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+-         flags |= AGX_BO_WRITEBACK;
++         bo_flags |= AGX_BO_WRITEBACK;
+ 
+-      mem->bo = agx_bo_create(&dev->dev, aligned_size, 0, flags, "App memory");
++#ifdef _WIN32
++      if (win32_type != AGX_D3DKMT_EXTERNAL_MEMORY_NONE) {
++         mem->bo = agx_d3dkmt_bo_create_external(
++            &dev->dev, aligned_size, 0, bo_flags, win32_type, "App memory");
++      } else
++#endif
++      {
++         mem->bo =
++            agx_bo_create(&dev->dev, aligned_size, 0, bo_flags, "App memory");
++      }
+       if (!mem->bo) {
+          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+          goto fail_alloc;
+@@ -251,8 +370,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+    int ret = agx_bo_bind(&dev->dev, mem->bo,
+                          agx_rw_addr_to_ro(&dev->dev, mem->bo->va->addr),
+                          mem->bo->size, 0, DRM_ASAHI_BIND_READ);
+-   if (ret)
+-      return VK_ERROR_UNKNOWN;
++   if (ret) {
++      result = vk_error(dev, VK_ERROR_UNKNOWN);
++      goto fail_bo;
++   }
+ 
+    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
+       hk_add_ext_bo(dev, mem->bo);
+@@ -281,6 +402,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+ 
+    return VK_SUCCESS;
+ 
++fail_bo:
++   agx_bo_unreference(&dev->dev, mem->bo);
+ fail_alloc:
+    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
+    return result;
+@@ -456,6 +579,35 @@ hk_GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
+    }
+ }
+ 
++#ifdef _WIN32
++VKAPI_ATTR VkResult VKAPI_CALL
++hk_GetMemoryWin32HandleKHR(
++   VkDevice device,
++   const VkMemoryGetWin32HandleInfoKHR *pGetWin32HandleInfo, HANDLE *pHandle)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   VK_FROM_HANDLE(hk_device_memory, memory,
++                  pGetWin32HandleInfo->memory);
++   const enum agx_d3dkmt_external_memory_type external_type =
++      hk_d3dkmt_external_type(pGetWin32HandleInfo->handleType);
++
++   if (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_NONE || memory == NULL ||
++       !(memory->vk.export_handle_types &
++         pGetWin32HandleInfo->handleType)) {
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++
++   uintptr_t handle = 0;
++   if (agx_d3dkmt_bo_export_external(&dev->dev, memory->bo, external_type,
++                                     &handle) != 0) {
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++
++   *pHandle = (HANDLE)handle;
++   return VK_SUCCESS;
++}
++#endif
++
+ VKAPI_ATTR uint64_t VKAPI_CALL
+ hk_GetDeviceMemoryOpaqueCaptureAddress(
+    UNUSED VkDevice device,
+diff --git a/src/asahi/vulkan/hk_device_memory.h b/src/asahi/vulkan/hk_device_memory.h
+index 29d3651..b5f1216 100644
+--- a/src/asahi/vulkan/hk_device_memory.h
++++ b/src/asahi/vulkan/hk_device_memory.h
+@@ -29,3 +29,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,
+ 
+ extern const VkExternalMemoryProperties hk_opaque_fd_mem_props;
+ extern const VkExternalMemoryProperties hk_dma_buf_mem_props;
++#ifdef _WIN32
++extern const VkExternalMemoryProperties hk_opaque_win32_mem_props;
++extern const VkExternalMemoryProperties hk_opaque_win32_kmt_mem_props;
++#endif
+diff --git a/src/asahi/vulkan/hk_image.c b/src/asahi/vulkan/hk_image.c
+index f3da58a..71c5f46 100644
+--- a/src/asahi/vulkan/hk_image.c
++++ b/src/asahi/vulkan/hk_image.c
+@@ -526,6 +526,16 @@ hk_GetPhysicalDeviceImageFormatProperties2(
+          ext_mem_props = &hk_dma_buf_mem_props;
+          break;
+ 
++#ifdef _WIN32
++      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
++         ext_mem_props = &hk_opaque_win32_mem_props;
++         break;
++
++      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT:
++         ext_mem_props = &hk_opaque_win32_kmt_mem_props;
++         break;
++#endif
++
+       default:
+          /* From the Vulkan 1.3.256 spec:
+           *
+diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
+index 23bd6f9..5375f95 100644
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -82,6 +82,8 @@ hk_get_device_extensions(const struct hk_instance *instance,
+       .KHR_external_memory = true,
+ #ifndef _WIN32
+       .KHR_external_memory_fd = true,
++#else
++      .KHR_external_memory_win32 = true,
+ #endif
+       .KHR_external_semaphore = true,
+ #ifndef _WIN32
+-- 
+2.54.0 (Apple Git-156)
+

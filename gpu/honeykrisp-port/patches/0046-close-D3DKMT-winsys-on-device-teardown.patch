@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <aurora@example.invalid>
+Date: Sun, 9 Aug 2026 13:30:00 -0400
+Subject: [PATCH] asahi: close the D3DKMT winsys from common device teardown
+
+The D3DKMT backend stores a winsys object in dev->hdev, not an NT HANDLE.
+The Windows branch of agx_close_device nevertheless passed that pointer to
+CloseHandle and never called agx_d3dkmt_close_device on successful Vulkan
+device or physical-device destruction.  Queue/context/device ownership was
+therefore left for dxgkrnl process cleanup, after the UMD had already thrown
+away the state needed for ordered DestroyContext.
+
+Keep the common agx_close_device ownership boundary.  Select the D3DKMT
+backend by its installed ops and run its ordered teardown there; retain the
+existing CloseHandle path for the private AGXKMD backend.  Existing explicit
+D3DKMT failure cleanup becomes a harmless no-op because the close routine
+clears dev->hdev.
+---
+ src/asahi/lib/agx_device.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
+--- a/src/asahi/lib/agx_device.c
++++ b/src/asahi/lib/agx_device.c
+@@ -30,7 +30,8 @@
+ #include "drm-uapi/dma-buf.h"
+ #include "vdrm.h"
+ #endif
+ #ifdef _WIN32
++#include "agx_device_d3dkmt.h"
+ #include <windows.h> /* HANDLE / CloseHandle, agx_close_device() */
+ #endif
+ #include "util/blob.h"
+@@ -854,11 +855,14 @@ agx_close_device(struct agx_device *dev)
+    util_vma_heap_finish(&dev->usc_heap);
+    glsl_type_singleton_decref();
+ 
+-   /* honeykrisp-h1-execution.md SS2.1 row ":740": dev->fd is a posix fd
+-    * (always -1 on Windows); dev->hdev is the NT HANDLE (agx_device_win.c,
+-    * SS1). */
++   /* D3DKMT stores its winsys object in hdev; only the private AGXKMD
++    * backend stores an NT HANDLE there.  Keep both behind this common final
++    * ownership boundary so successful Vulkan teardown cannot bypass either. */
+ #ifdef _WIN32
+-   CloseHandle((HANDLE)dev->hdev);
++   if (dev->ops.simple_ioctl == agx_device_d3dkmt_ops.simple_ioctl)
++      agx_d3dkmt_close_device(dev);
++   else
++      CloseHandle((HANDLE)dev->hdev);
+ #else
+    close(dev->fd);
+ #endif
+-- 
+2.51.0

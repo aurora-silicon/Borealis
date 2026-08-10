@@ -114,6 +114,7 @@ echo "aurora-umd-registration-wow-distinct: OK"
 miniport_inf=$umd/../drivers/AppleAgxWddm/AppleAgxWddm.inx
 if [ -f "$miniport_inf" ]; then
     if python3 "$umd/tools/validate-umd-registration.py" "$miniport_inf" \
+           --driver AuroraD3D11Triton.dll \
            --driver-wow AuroraD3D11_x86.dll >/dev/null 2>&1; then
         echo "aurora-umd-registration-miniport-inf: OK"
     else
@@ -131,5 +132,9 @@ if [ -d "$umd/../build/aurora-umd/winddk" ]; then
 else
     echo "aurora-umd-vendored-triton: SKIP (run umd/build-macos.sh first)"
 fi
+
+python3 "$here/test_triton_feature_level_fallback.py"
+python3 "$here/test_triton_external_present_contract.py"
+python3 "$here/test_hybrid_dlist_contract.py"
 
 echo "aurora-umd host tests: OK"

@@ -844,6 +844,69 @@ uint32_t AppleBcmBtFixupLeExtAdvReportPhy(uint8_t *Data, size_t Length,
                                           uint32_t *ReportsSeen);
 
 /*
+ * THE OTHER TWO QUIRKS IN THE REFERENCE'S BCM4388 ENTRY. hci_bcm4377.c's
+ * BCM4388 table sets THREE host-behavior quirks (:2520-2522):
+ *
+ *     .broken_mws_transport_config = true,
+ *     .broken_le_coded = true,
+ *     .broken_le_ext_adv_report_phy = true,
+ *
+ * 0.21.0.0 ported only the third (the fixup above). These two are the same
+ * shape of defect -- the chip CLAIMS a capability whose implementation is
+ * broken -- and Linux handles both by making the host IGNORE the claim, not by
+ * touching the wire. Windows has no quirk mechanism, so the only equivalent is
+ * to remove the claim from the one place BthPort learns it: the Command
+ * Complete that carries it. Both helpers below operate on a caller-owned COPY
+ * of the frame (never the DART arena), match the answering opcode explicitly
+ * so no other Command Complete is touched, and are counted seen/stripped so
+ * the record can distinguish "the reply never passed" from "the chip does not
+ * claim it".
+ *
+ * Command Complete framing, from the event code (the same base every other
+ * validator here indexes): [0]=0x0e, [1]=param_len, [2]=Num_HCI_Command_
+ * Packets, [3..4]=opcode LE16, [5]=status, [6..]=return parameters.
+ */
+/*
+ * LE Coded PHY: the BCM4388 falsely claims it in LE_Read_Local_Supported_
+ * Features (opcode 0x2003), whose reply carries LE_Features[0..7] at [6..13];
+ * spec bit 11 (LE Coded PHY) is byte 1 bit 0x08 -- exactly the bit Linux tests
+ * as `le_features[1] & HCI_LE_PHY_CODED` (hci_core.h:1984-1986, hci.h:643).
+ * HCI_QUIRK_BROKEN_LE_CODED (raised for this part at hci_bcm4377.c:2395-2396,
+ * documented at hci.h:333-341 -- "erroneously claim to support it but it
+ * causes problems with extended scanning") makes le_coded_capable() false, so
+ * upstream never adds Coded to the default PHYs (hci_sync.c:4931-4936) and
+ * never includes LE_SCAN_PHY_CODED in extended-scan parameters
+ * (hci_sync.c:2996-3001). Clearing the feature bit before BthPort reads it
+ * produces the identical host behavior.
+ */
+#define APPLE_BCM_BT_HCI_OP_LE_READ_LOCAL_FEATURES     0x2003u
+#define APPLE_BCM_BT_LE_FEATURES_OFFSET                6u  /* after status   */
+#define APPLE_BCM_BT_LE_FEATURE_CODED_PHY_BYTE         1u  /* spec bit 11    */
+#define APPLE_BCM_BT_LE_FEATURE_CODED_PHY_MASK         0x08u
+/*
+ * MWS transport config: mws_transport_config_capable() is `(commands[30] &
+ * 0x08) && !quirk` (hci_core.h:2080), gating HCI_OP_GET_MWS_TRANSPORT_CONFIG
+ * during init (hci_sync.c:4810-4817). The claim reaches the host in
+ * Read_Local_Supported_Commands (opcode 0x1002): 64 octets at [6..69], octet
+ * 30 at [36], bit 0x08.
+ */
+#define APPLE_BCM_BT_HCI_OP_READ_LOCAL_COMMANDS        0x1002u
+#define APPLE_BCM_BT_SUPPORTED_COMMANDS_OCTETS         64u
+#define APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_OCTET      30u
+#define APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_MASK       0x08u
+
+/*
+ * Each returns nonzero when it actually CLEARED the claim, and reports through
+ * RepliesSeen (0 or 1) whether the frame was a successful Command Complete for
+ * its opcode at all. A frame for any other opcode, a failed reply, or a
+ * truncated one is left byte-for-byte untouched and reports 0 seen.
+ */
+int AppleBcmBtMaskLeCodedPhyClaim(uint8_t *Data, size_t Length,
+                                  uint32_t *RepliesSeen);
+int AppleBcmBtMaskMwsTransportConfigClaim(uint8_t *Data, size_t Length,
+                                          uint32_t *RepliesSeen);
+
+/*
  * THE HOST-COMMAND LATENCY HISTOGRAM: eight log2 buckets in milliseconds.
  *
  *   0: <1   1: 1-2   2: 2-4   3: 4-8

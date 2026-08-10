@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sun, 9 Aug 2026 00:55:00 -0400
+Subject: [PATCH] asahi/d3dkmt: align GPU VA reservations to 64 KiB
+
+AGX maps native 16 KiB pages, but D3DDDI_RESERVEGPUVIRTUALADDRESS is a
+different ABI: BaseAddress, MinimumAddress, MaximumAddress and Size must all
+be 64 KiB aligned.  The D3DKMT winsys passed vm_start=0x4000 directly, so
+VidMm rejected Honeykrisp's first reservation with STATUS_INVALID_PARAMETER
+before the first BO existed.  This was observed on J414s with the exact WDDM
+0.1.36 ICD after GET_PARAMS, CreateDevice and CreatePagingQueue succeeded.
+
+Align the requested envelope inward and omit the entire 64 KiB reservation
+block containing the fixed 16 KiB firmware carve-out.  Native binds remain
+16 KiB; this changes only the Windows reservation boundary.  Overflow and
+sub-granularity ranges fail closed, with portable regular and sanitizer
+coverage.
+---
+ src/asahi/lib/agx_d3dkmt_core.c       | 18 ++++++++++++------
+ src/asahi/lib/agx_d3dkmt_core.h       | 14 +++++++++++---
+ src/asahi/lib/agx_d3dkmt_core_tests.c | 55 ++++++++++++++++++++++-------------
+ 3 files changed, 58 insertions(+), 29 deletions(-)
+
+--- a/src/asahi/lib/agx_d3dkmt_core.h
++++ b/src/asahi/lib/agx_d3dkmt_core.h
+@@ -52,6 +52,12 @@
+  * Mesa-free; agx_device_d3dkmt.c static_asserts the two agree. */
+ #define AGX_D3DKMT_PAGE_SIZE AGXW_PAGE_SIZE
+ 
++/* D3DDDI_RESERVEGPUVIRTUALADDRESS is a Windows UMD ABI rather than an AGX
++ * page-table ABI: BaseAddress, MinimumAddress, MaximumAddress and Size are
++ * all required to be 64 KiB aligned even though AGX maps native 16 KiB
++ * pages. Keep that distinction at the D3DKMT boundary. */
++#define AGX_D3DKMT_RESERVATION_GRANULARITY UINT64_C(0x10000)
++
+ /*
+  * Runtime policy: contract answers that may legitimately differ per adapter or
+  * per contract revision, kept out of the call sites so reconciling them is a
+@@ -256,9 +262,11 @@
+  * never hands it out -- but a reservation spanning it would still be asking
+  * for a range that includes it.
+  *
+- * Split [base, base+size) around the carve-out. Writes 1 or 2 sub-ranges into
+- * out[] and returns the count; returns 0 if the whole range is the carve-out.
+- * out must have room for 2.
++ * Align [base, base+size) inward to the WDDM 64 KiB reservation ABI, then
++ * split it around the 64 KiB reservation block containing the 16 KiB AGX
++ * carve-out. Writes 1 or 2 sub-ranges into out[] and returns the count;
++ * returns 0 when no complete WDDM reservation block remains. out must have
++ * room for 2.
+  */
+ struct agx_d3dkmt_va_range {
+    uint64_t base;
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -278,19 +278,27 @@
+ agx_d3dkmt_va_split_carveout(uint64_t base, uint64_t size,
+                              struct agx_d3dkmt_va_range out[2])
+ {
+-   const uint64_t cb = AGXW_VM_KERNEL_CARVEOUT_BASE;
+-   const uint64_t ce = AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE;
++   const uint64_t gran = AGX_D3DKMT_RESERVATION_GRANULARITY;
++   const uint64_t mask = gran - 1;
++   const uint64_t cb = AGXW_VM_KERNEL_CARVEOUT_BASE & ~mask;
++   const uint64_t ce =
++      (AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE + mask) &
++      ~mask;
+    uint32_t n = 0;
+ 
+-   if (size == 0)
++   if (size == 0 || base > UINT64_MAX - size || base > UINT64_MAX - mask)
+       return 0;
+ 
+    uint64_t end = base + size;
++   base = (base + mask) & ~mask;
++   end &= ~mask;
++   if (base >= end)
++      return 0;
+ 
+-   /* Entirely below or entirely above: one range, unchanged. */
++   /* Entirely below or entirely above: one inward-aligned range. */
+    if (end <= cb || base >= ce) {
+       out[0].base = base;
+-      out[0].size = size;
++      out[0].size = end - base;
+       return 1;
+    }
+ 
+--- a/src/asahi/lib/agx_d3dkmt_core_tests.c
++++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
+@@ -402,46 +402,55 @@
+    struct agx_d3dkmt_va_range r[2];
+    const uint64_t cb = AGXW_VM_KERNEL_CARVEOUT_BASE;
+    const uint64_t cs = AGXW_VM_KERNEL_CARVEOUT_SIZE;
++   const uint64_t gran = AGX_D3DKMT_RESERVATION_GRANULARITY;
+ 
+-   /* Entirely below. */
++   /* The 16 KiB AGX lower bound is rounded inward to WDDM's 64 KiB ABI. */
+    CHECK_EQ(agx_d3dkmt_va_split_carveout(AGXW_VM_USER_START, cb - AGXW_VM_USER_START, r), 1);
+-   CHECK_EQ(r[0].base, AGXW_VM_USER_START);
+-   CHECK_EQ(r[0].size, cb - AGXW_VM_USER_START);
++   CHECK_EQ(r[0].base, gran);
++   CHECK_EQ(r[0].size, cb - gran);
+ 
+-   /* Entirely above. */
+-   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb + cs, AGXW_PAGE_SIZE, r), 1);
+-   CHECK_EQ(r[0].base, cb + cs);
++   /* A sub-64 KiB range cannot be reserved through D3DKMT. */
++   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb + cs, AGXW_PAGE_SIZE, r), 0);
+ 
+-   /* Spanning it: two ranges that exactly omit the carve-out. */
+-   uint64_t base = cb - 4 * AGXW_PAGE_SIZE;
+-   uint64_t size = 9 * AGXW_PAGE_SIZE;
++   /* Spanning it omits the complete 64 KiB block containing the carve-out. */
++   uint64_t base = cb - gran;
++   uint64_t size = 3 * gran;
+    CHECK_EQ(agx_d3dkmt_va_split_carveout(base, size, r), 2);
+    CHECK_EQ(r[0].base, base);
+-   CHECK_EQ(r[0].size, 4 * AGXW_PAGE_SIZE);
+-   CHECK_EQ(r[1].base, cb + cs);
+-   CHECK_EQ(r[1].size, base + size - (cb + cs));
+-   CHECK_EQ(r[0].size + r[1].size + cs, size);
++   CHECK_EQ(r[0].size, gran);
++   CHECK_EQ(r[1].base, cb + gran);
++   CHECK_EQ(r[1].size, gran);
++   CHECK_EQ(r[0].size + r[1].size + gran, size);
+ 
+-   /* Ending exactly at the carve-out, and starting exactly after it. */
+-   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb - AGXW_PAGE_SIZE, AGXW_PAGE_SIZE, r), 1);
+-   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb + cs, AGXW_PAGE_SIZE, r), 1);
++   /* Ending exactly at the block and starting exactly after it are legal. */
++   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb - gran, gran, r), 1);
++   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb + gran, gran, r), 1);
+ 
+-   /* Exactly the carve-out: nothing reservable. */
+-   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb, cs, r), 0);
++   /* Exactly the carve-out block: nothing reservable. */
++   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb, gran, r), 0);
+ 
+-   /* Starting on it and extending above: one range above. */
+-   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb, cs + AGXW_PAGE_SIZE, r), 1);
+-   CHECK_EQ(r[0].base, cb + cs);
+-   CHECK_EQ(r[0].size, AGXW_PAGE_SIZE);
++   /* Starting on it and extending above: one aligned range above. */
++   CHECK_EQ(agx_d3dkmt_va_split_carveout(cb, 2 * gran, r), 1);
++   CHECK_EQ(r[0].base, cb + gran);
++   CHECK_EQ(r[0].size, gran);
+ 
+    CHECK_EQ(agx_d3dkmt_va_split_carveout(cb, 0, r), 0);
+ 
+-   /* The whole user window: exactly two ranges, and they tile it. */
++   /* The whole user window becomes two legal WDDM reservations. */
+    CHECK_EQ(agx_d3dkmt_va_split_carveout(AGXW_VM_USER_START,
+                                          AGXW_VM_USER_END - AGXW_VM_USER_START,
+                                          r),
+             2);
+-   CHECK_EQ(r[0].size + r[1].size + cs, AGXW_VM_USER_END - AGXW_VM_USER_START);
++   CHECK_EQ(r[0].base % gran, 0);
++   CHECK_EQ(r[0].size % gran, 0);
++   CHECK_EQ(r[1].base % gran, 0);
++   CHECK_EQ(r[1].size % gran, 0);
++   CHECK_EQ(r[0].base, gran);
++   CHECK_EQ(r[1].base, cb + gran);
++
++   CHECK_EQ(agx_d3dkmt_va_split_carveout(UINT64_MAX - gran + 1, gran,
++                                         r),
++            0);
+ }
+ 
+ static void
+-- 
+2.50.1

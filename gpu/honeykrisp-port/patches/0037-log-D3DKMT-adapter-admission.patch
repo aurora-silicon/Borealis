@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sun, 9 Aug 2026 02:10:00 -0400
+Subject: [PATCH] asahi/d3dkmt: log adapter admission on request
+
+Physical-device enumeration deliberately skips foreign D3DKMT adapters, but
+the same fail-closed behavior also hides which boundary rejected the intended
+AppleAgxWddm adapter. Add a diagnostics-only NTAGX_ENUM_LOG switch which
+records thunk loading, both EnumAdapters2 calls, every candidate LUID and the
+complete UMDRIVERPRIVATE identity reply plus parser result.
+
+The default path remains silent and behavior is unchanged.
+---
+ src/asahi/lib/agx_device_d3dkmt.c | 64 ++++++++++++++++++++++++++-----
+ 1 file changed, 55 insertions(+), 9 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index 00000000000..11111111111 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -31,3 +31,4 @@
+ #include <errno.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+@@ -1537,5 +1538,12 @@ const agx_device_ops_t agx_device_d3dkmt_ops = {
+  * discriminator, and getting it wrong means claiming another vendor's GPU.
+  */
++static bool
++enum_log_enabled(void)
++{
++   const char *value = getenv("NTAGX_ENUM_LOG");
++   return value != NULL && value[0] != '\0' && value[0] != '0';
++}
++
+ static bool
+ query_identity(const struct agx_d3dkmt_fns *fns, agx_kmt_handle adapter,
+                struct agx_d3dkmt_policy *policy,
+@@ -1553,11 +1560,28 @@ query_identity(const struct agx_d3dkmt_fns *fns, agx_kmt_handle adapter,
+       .PrivateDriverDataSize = sizeof(blob),
+    };
+ 
+-   if (!AGX_KMT_SUCCESS(fns->QueryAdapterInfo(&query)))
++   agx_kmt_status status = fns->QueryAdapterInfo(&query);
++   if (!AGX_KMT_SUCCESS(status)) {
++      if (enum_log_enabled())
++         fprintf(stderr,
++                 "NTAGX_ENUM identity adapter=0x%08x query=0x%08x\n",
++                 (unsigned)adapter, (unsigned)status);
+       return false;
++   }
+ 
+-   return agx_d3dkmt_parse_identity(&blob, sizeof(blob), policy, out) ==
+-          AGX_D3DKMT_OK;
++   int parsed =
++      agx_d3dkmt_parse_identity(&blob, sizeof(blob), policy, out);
++   if (enum_log_enabled())
++      fprintf(stderr,
++              "NTAGX_ENUM identity adapter=0x%08x query=0x%08x "
++              "magic=0x%08x version=%u size=%u chip=0x%04x gen=%u "
++              "variant=0x%02x revision=0x%02x contract=%u params=%u "
++              "reserved=%u parse=%d\n",
++              (unsigned)adapter, (unsigned)status, blob.magic, blob.version,
++              blob.struct_size, blob.chip_id, blob.gpu_generation,
++              blob.gpu_variant, blob.gpu_revision, blob.contract_version,
++              blob.params_blob_size, blob.reserved, parsed);
++   return parsed == AGX_D3DKMT_OK;
+ }
+ 
+ bool
+@@ -1571,11 +1595,18 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
+ 
+    *count = 0;
+ 
+-   if (!agx_d3dkmt_load(&fns))
++   if (!agx_d3dkmt_load(&fns)) {
++      if (enum_log_enabled())
++         fprintf(stderr, "NTAGX_ENUM load=failed\n");
+       return false;
++   }
+ 
+    struct agx_kmt_enumadapters2 e = {0};
+-   if (!AGX_KMT_SUCCESS(fns.EnumAdapters2(&e)))
++   agx_kmt_status status = fns.EnumAdapters2(&e);
++   if (enum_log_enabled())
++      fprintf(stderr, "NTAGX_ENUM count status=0x%08x adapters=%u\n",
++              (unsigned)status, e.NumAdapters);
++   if (!AGX_KMT_SUCCESS(status))
+       return false;
+    if (e.NumAdapters == 0)
+       return true;
+@@ -1587,9 +1618,13 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
+       return false;
+ 
+    e.pAdapters = infos;
+-   if (!AGX_KMT_SUCCESS(fns.EnumAdapters2(&e))) {
++   status = fns.EnumAdapters2(&e);
++   if (enum_log_enabled())
++      fprintf(stderr, "NTAGX_ENUM fill status=0x%08x adapters=%u\n",
++              (unsigned)status, e.NumAdapters);
++   if (!AGX_KMT_SUCCESS(status)) {
+       free(infos);
+       return false;
+    }
+ 
+    for (uint32_t i = 0; i < e.NumAdapters; ++i) {
+@@ -1598,5 +1633,13 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
+       struct agxw_adapter_identity id;
+ 
++      if (enum_log_enabled())
++         fprintf(stderr,
++                 "NTAGX_ENUM candidate=%u adapter=0x%08x "
++                 "luid=%08x:%08x\n",
++                 i, (unsigned)infos[i].hAdapter,
++                 (unsigned)infos[i].AdapterLuid.HighPart,
++                 (unsigned)infos[i].AdapterLuid.LowPart);
++
+       /* A foreign adapter's UMDRIVERPRIVATE blob fails the magic/version/
+        * contract-version check and is skipped. */
+       if (!query_identity(&fns, infos[i].hAdapter, &policy, &id))
+@@ -1609,5 +1652,8 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
+ 
+    free(infos);
+    *count = found;
++   if (enum_log_enabled())
++      fprintf(stderr, "NTAGX_ENUM accepted=%u capacity=%u\n", found,
++              capacity);
+    return true;
+ }
+-- 
+2.50.1

@@ -259,6 +259,14 @@ recovery owns proxy retry, fixed-command VDM fallback, event-driven
 reconnection, and m1n1 chainload.
 The explicit `abg vdm` commands are operator diagnostics only.
 
+Managed boot's integrated first fallback may use the internal
+`recover-reboot` command. It still requests only a normal target reboot; when
+the local HPM controller is inherited wedged in DBMa, it permits at most one
+local controller reset before retrying. It never selects serial, debug-USB,
+DFU, or Recovery Mode. The second bounded fallback and the legacy migration
+backend use plain `reboot`. All helper and reconnect waits are polled in
+five-second-or-shorter slices.
+
 ## Agent patterns
 
 ```sh

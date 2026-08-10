@@ -15,7 +15,7 @@ from .source_state import SourceState, git_source_state
 from .target import TargetSpec
 
 
-DEFAULT_PROFILE = "ans-gpu-wireless"
+DEFAULT_PROFILE = "internal-storage"
 # `internal-storage` is the profile that boots Windows off the internal NVMe
 # today. `internal-storage-usb4` is that same sealed shape plus the routed-USB4
 # PIPE opt-in for the left port (mask 0x2); its direct-USB3 mask is unchanged at
@@ -28,10 +28,20 @@ DEFAULT_PROFILE = "ans-gpu-wireless"
 # internal-storage variant preserves the ANS/NVMe warm handoff and wireless
 # policy of the normal internal-storage profile.
 EXPLICIT_SAFE_PROFILES = {
+    # Kept available for explicit recovery/bring-up requests.  It is not the
+    # default because it does not boot this target's installed Windows system.
+    "ans-gpu-wireless",
     "internal-storage",
     "internal-storage-usb4",
     "gpu-noacpi",
     "internal-storage-gpu-noacpi",
+    # internal-storage plus AOPA (NTAS0081), the internal microphone array.
+    # AOP publication is the ONLY variable against internal-storage: same ANS
+    # DXE/ACPI/Block-I/O/live-handoff posture, same GPU, same wireless. AOPA
+    # publishes AIC 631 -- below the carrier's 1019 limit, so identity mapped,
+    # no CSRT alias -- and claims no pmgr_east window, so it takes no resource
+    # from a devnode that already boots.
+    "internal-storage-aop-mic",
 }
 COMMON_TOOL_DIRS = (
     Path("/opt/homebrew/bin"),
@@ -139,7 +149,15 @@ class MuBuilder:
             | set(SAFE_DUAL_USB3_PROFILES.values())
             | EXPLICIT_SAFE_PROFILES
         )
-        internal_storage_profiles = {"internal-storage", "internal-storage-gpu-noacpi"}
+        # Every profile that boots off the internal NVMe must be CHECKED for the
+        # full ANS chain, not merely allow-listed by name. internal-storage-aop-mic
+        # is listed here as well as in EXPLICIT_SAFE_PROFILES so that adding the
+        # microphone cannot accidentally ship a profile that reaches no OS.
+        internal_storage_profiles = {
+            "internal-storage",
+            "internal-storage-gpu-noacpi",
+            "internal-storage-aop-mic",
+        }
         internal_storage_ready = profile not in internal_storage_profiles or all(
             table[profile].get(key)
             for key in ("gpu", "ans", "ans_acpi", "ans_dxe", "ans_block_io", "ans_preserve")

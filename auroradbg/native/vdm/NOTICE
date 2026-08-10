@@ -1,0 +1,9 @@
+AuroraDbg HPM recovery includes code derived from AsahiLinux/macvdmtool:
+https://github.com/AsahiLinux/macvdmtool
+
+Pinned upstream revision: b22ae518be4a8024fa82fd4309ce1510c2025aec
+Original files: AppleHPMLib.h, main.cpp
+License: Apache License 2.0
+Copyright © 2019 osy86. All rights reserved.
+
+The full Apache License 2.0 text is in LICENSE.Apache-2.0.

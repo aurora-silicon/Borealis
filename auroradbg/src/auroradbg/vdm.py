@@ -4,13 +4,18 @@ import errno
 import socket
 import struct
 import subprocess
+import time
 from pathlib import Path
 
 from .errors import NotConnectedError
 
 MAGIC = 0x56444D31
 MAX_OUTPUT = 1024 * 1024
-ALLOWED = {"nop", "reboot"}
+# ``recover-reboot`` is still a normal target reboot.  The dedicated native
+# implementation may reset the *local* HPM controller once when it inherits a
+# wedged DBMa session; it cannot select serial, debug-USB, DFU, or Recovery.
+ALLOWED = {"nop", "reboot", "recover-reboot"}
+REQUEST_TIMEOUT_SECONDS = 5.0
 LEGACY_SOCKET = Path("/var/run/vdmservice.sock")
 LEGACY_CLIENT = Path("/usr/local/bin/vdmctl")
 
@@ -23,10 +28,12 @@ class VdmClient:
         *,
         legacy_socket: Path = LEGACY_SOCKET,
         legacy_client: Path = LEGACY_CLIENT,
+        request_timeout: float = REQUEST_TIMEOUT_SECONDS,
     ):
         self.socket_path = socket_path
         self.legacy_socket = legacy_socket
         self.legacy_client = legacy_client
+        self.request_timeout = request_timeout
 
     def _active_socket(self) -> tuple[Path, str]:
         if self.socket_path.exists():
@@ -46,7 +53,7 @@ class VdmClient:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                timeout=30,
+                timeout=self.request_timeout,
                 check=False,
             )
             if completed.returncode:
@@ -64,6 +71,12 @@ class VdmClient:
             }
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
+            # The privileged helper is a boot-recovery dependency.  A wedged
+            # launchd child must not make the daemon's boot RPC wait forever.
+            # Keep every IPC wait to one bounded poll slice; the service owns
+            # any higher-level retry policy.
+            sock.settimeout(self.request_timeout)
+            deadline = time.monotonic() + self.request_timeout
             sock.connect(str(path))
             sock.sendall(command.encode("ascii") + b"\n")
             try:
@@ -74,11 +87,13 @@ class VdmClient:
                 # The reply remains readable from the socket buffer.
                 if exc.errno not in (errno.ENOTCONN, errno.EPIPE):
                     raise
-            header = self._read_exact(sock, 12)
+            header = self._read_exact(sock, 12, deadline)
             magic, status, size = struct.unpack("!III", header)
             if magic != MAGIC or size > MAX_OUTPUT:
                 raise IOError("invalid VDM helper response")
-            output = self._read_exact(sock, size).decode("utf-8", "replace")
+            output = self._read_exact(
+                sock, size, deadline
+            ).decode("utf-8", "replace")
         finally:
             sock.close()
         if status:
@@ -93,9 +108,16 @@ class VdmClient:
         }
 
     @staticmethod
-    def _read_exact(sock: socket.socket, size: int) -> bytes:
+    def _read_exact(
+        sock: socket.socket, size: int, deadline: float | None = None,
+    ) -> bytes:
         result = bytearray()
         while len(result) < size:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("VDM helper reply timed out")
+                sock.settimeout(remaining)
             chunk = sock.recv(size - len(result))
             if not chunk:
                 raise EOFError("incomplete VDM helper response")

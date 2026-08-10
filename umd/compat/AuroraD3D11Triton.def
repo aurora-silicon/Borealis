@@ -1,0 +1,9 @@
+; SPDX-License-Identifier: MIT
+;
+; Triton's modern D3D11 UMD entry point.  The vendored bridge intentionally
+; has no legacy OpenAdapter10 implementation: that interface receives the
+; smaller D3D10DDI_ADAPTERFUNCS table, while OpenAdapter10_2 negotiates the
+; D3D11.0/11.1 table through pfnGetSupportedVersions.
+LIBRARY AuroraD3D11Triton
+EXPORTS
+    OpenAdapter10_2

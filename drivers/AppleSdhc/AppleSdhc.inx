@@ -90,11 +90,68 @@
 ; registry payload ([SDBUSServiceReg]) in sync with the inbox INF instead of
 ; forking a copy of it.
 
+; 0.10.0.0 (08/06/2026): PUBLISH WHY THE WIDTH PROBE DID OR DID NOT RUN.
+; 0.9.0.0 shipped the sub-word width probe but published neither the verdict
+; nor the refusal reason as discrete values, and left
+; APPLE_SDHC_FILTER_REVISION at 0x00080000 under a 0.9.0.0 stamp.  Both fixed.
+; Four new REG_DWORDs -- NtasiSdhcMmioReadStatus, NtasiSdhcLivenessAtAperture,
+; NtasiSdhcCommandStatusAtAperture, NtasiSdhcVendorDeviceAtAperture -- name
+; which of the five aperture gates refused, so a capture that measures nothing
+; still says why.  No behavioural change.
+;
 [Version]
 Signature = "$WINDOWS NT$"
 Class = SDHost
 ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
 Provider = %ProviderName%
+;
+; 0.8.0.0 (08/06/2026): MAKE THE FAILING PATH MEASURABLE, and re-stamp a
+; package that had already diverged from its version.
+;
+; 0.7.0.0 ran on hardware and the capture is unambiguous.  MEASURED from the
+; live driver software key
+; HKLM\SYSTEM\CurrentControlSet\Control\Class\{a0a588a4-...}\0000:
+;
+;   NtasiSdhcRawDecision      6   REWRITE  (message interrupt, Group 0)
+;   NtasiSdhcRewriteApplied   0   STATUS_SUCCESS
+;   NtasiSdhcRewriteReverted  0   STATUS_SUCCESS
+;   NtasiSdhcLowerStartStatus 0xC00000A3
+;   AppleSdhcStartTelemetryV1 flags 0x13ff (LOWER_IS_PDO clear: sdbus IS below)
+;
+; THE FIX THIS PACKAGE EXISTS FOR WORKS.  sdbus is past the raw-Group gate --
+; the status is no longer 0xC0000001 -- and what remains is a different fault:
+; 0xC00000A3 is the exhaustion exit of a 100-iteration poll of the SD host
+; controller's SOFTWARE RESET (0x2F) or CLOCK CONTROL (0x2C) register, over
+; MMIO to the mapped BAR.  Nothing about a card, a polarity or an interrupt.
+; The full disassembly trail is in AppleSdhcTelemetry.h above
+; `lower_start_status` and in AppleSdhc.c's header.
+;
+; Two changes, and only two:
+;
+;   1. NtasiSdhcSampleApertureOnFailedStart.  0.7.0.0's aperture sample refuses
+;      unless sdbus's START SUCCEEDED, and on this devnode it never has -- so
+;      the one measurement that separates the three candidate causes could not
+;      be taken.  The new value lifts that gate and RAISES the liveness bar
+;      behind it to exactly NTASI_SDHC_LIVENESS_OK.  Default 0, like every
+;      other bus-touching switch.
+;   2. DriverVer.  The 0.7.0.0 sources had already gained
+;      ntasi_sdhc_link_status_is_evidence() and the config_link_capabilities
+;      telemetry field WITHOUT a version change -- the live record reports
+;      config_link_capabilities = 0 and liveness = 4 LINK_DOWN, a verdict the
+;      current sources cannot produce.  That is the "unchanged stamp with a
+;      changed package" trap this file already records twice.  One bump fixes
+;      both.
+;
+; ALSO OBSERVED, NOT CHANGED HERE.  The live machine still carries
+; HKLM\SYSTEM\CurrentControlSet\Control\Class\{a0a588a4-...}\UpperFilters =
+; AppleSdhc and HKLM\SOFTWARE\NTASP\AppleSdhc\ClassUpperFilter, left behind by
+; the 0.6.0.0 install (Services\AppleSdhc\Owners lists oem48, oem45, oem28).
+; An INF AddReg cannot remove a value, so 0.7.0.0 dropping the directive did
+; not delete it.  It is survivable -- AppleSdhcPdoIsTheSdReader declines any
+; PDO that is not PCI\VEN_17A0&DEV_9755 and AppleSdhcAlreadyAttached declines a
+; second attach, and the live record confirms both (add_device_calls 1,
+; DUPLICATE_DECLINED clear) -- but it still loads this image into every
+; SDHost-class stack.  Delete it by hand when convenient; do not add it back.
 ;
 ; 0.7.0.0 (08/01/2026): THE CLASS-LEVEL UpperFilters IS REMOVED, and every bus
 ; access in the driver is off by default.
@@ -153,7 +210,51 @@ Provider = %ProviderName%
 ; already correct.  The .sys is unchanged; the INF is not, and dism keys off
 ; DriverVer alone -- an unchanged stamp with a changed package is the trap this
 ; repo has already paid for twice.
-DriverVer = 08/01/2026,0.7.0.0
+; 0.9.0.0 (08/06/2026): MEASURE THE ACCESS WIDTH, because 32-bit evidence has
+; now exonerated everything it is capable of exonerating.
+;
+; A bare-metal m1n1 session on 2026-08-06 hand-assigned BAR0 (bus 0xC2100000,
+; CPU 0x5C2100000), opened the bridge window and enabled memory decode, and
+; MEASURED:
+;
+;   PCI cfg 0x00 = 0x975517a0   cfg 0x08 = 0x08050101   cfg 0x40 = 0x00000000
+;   SDHCI +0x40 = 0x396a3281   +0x44 = 0x1803057f   +0x24 = 0x200f0000
+;   SDHCI +0xfc = 0x00050000   (spec version 0x05 = SDHCI 4.20)
+;   SDHCI_RESET_ALL cleared on the FIRST poll, internal clock OFF, and with no
+;   GLI vendor init of any kind.
+;
+; That kills three of the four live hypotheses at once.  cfg 0x40 bits 6:4 = 0
+; means ONE slot, so the multi-slot theory in AppleSdhcTelemetry.h is dead.
+; The controller resets, so "it genuinely will not reset without gl9755 vendor
+; setup" is dead.  The aperture answers with plausible values, so "the BAR is
+; dead" is dead.  Separately, AppleBcmWifi's granted resources prove the
+; _TRA +0x500000000 translation works: raw 0xC20F0000 -> translated
+; 0x5C20F0000 in the same non-prefetchable window this BAR uses.
+;
+; EVERY ONE OF THOSE READS WAS 32 BITS WIDE, and that is now the whole point.
+; m1n1's proxy returns all-ones for every sub-word read at every address,
+; including addresses that read correctly at 32 bits -- an instrument fault
+; that mimics the predicted failure exactly, and one that nearly produced a
+; false confirmation.  So sub-word MMIO to this BAR has never been observed by
+; anything, on either side of the OS boundary.
+;
+; sdbus is the ONLY consumer here that reads at sub-word width.  Its byte
+; reader is at .text+0x3050 and its halfword reader at .text+0x3158, and the
+; two loops that exhaust into 0xC00000A3 poll SOFTWARE RESET (0x2f) as a BYTE
+; and CLOCK CONTROL (0x2c) as a HALFWORD.  If those widths return all-ones the
+; SRST bits never appear to clear and the 100-iteration loop cannot terminate
+; -- which is precisely the observed status, and precisely what no 32-bit
+; measurement can see.
+;
+; One change: the aperture sample now reads 0x2c as a USHORT, 0x2f as a UCHAR
+; and 0x40 as a USHORT immediately after their ULONG counterparts over the same
+; mapping, and publishes NtasiSdhcWidthVerdict.  Telemetry version 3; the v3
+; tail is append-only so a v2 decoder still reads the record.  No new policy
+; switch and no new default: this rides the existing
+; NtasiSdhcSampleAperture + NtasiSdhcSampleApertureOnFailedStart gates, which
+; still default to 0.
+;
+DriverVer = 08/06/2026,0.10.0.0
 CatalogFile = AppleSdhc.cat
 PnpLockdown = 1
 
@@ -202,7 +303,7 @@ AppleSdhc.sys
 ; tools/driver verify sdhc fails the package if it reappears.
 
 ; ---------------------------------------------------------------------------
-; INSTALL-TIME BREADCRUMBS.  0x00070000 is the same revision the driver
+; INSTALL-TIME BREADCRUMBS.  0x000A0000 is the same revision the driver
 ; compiles in (APPLE_SDHC_FILTER_REVISION) and publishes as
 ; NtasiSdhcFilterRevision, so all three can be compared.
 ;
@@ -223,11 +324,11 @@ AppleSdhc.sys
 ; points in a DDInstall.HW section on this build of Windows -- a fact this
 ; project has now guessed at twice and should never have to guess at again.
 [AppleSdhc_Breadcrumb_Driver]
-HKR,,"NtasiSdhcInstallSection",0x00010001,0x00070000
-HKLM,"SOFTWARE\NTASP\AppleSdhc","PackageVersion",0x00010001,0x00070000
+HKR,,"NtasiSdhcInstallSection",0x00010001,0x000A0000
+HKLM,"SOFTWARE\NTASP\AppleSdhc","PackageVersion",0x00010001,0x000A0000
 
 [AppleSdhc_Breadcrumb_HW]
-HKR,,"NtasiSdhcHwSection",0x00010001,0x00070000
+HKR,,"NtasiSdhcHwSection",0x00010001,0x000A0000
 
 ; HKR in a DDInstall.HW section is the devnode's own hardware key, which is
 ; where a device-specific filter list lives.  0x00010000 = FLG_ADDREG_TYPE_MULTI_SZ.
@@ -271,7 +372,16 @@ HKR,,"UpperFilters",0x00010000,"AppleSdhc"
 HKR,"Interrupt Management\MessageSignaledInterruptProperties","MSISupported",0x00010001,1
 HKR,"Interrupt Management\MessageSignaledInterruptProperties","MessageNumberLimit",0x00010001,1
 ; NO "Interrupt Management\Affinity Policy" AddReg.  This is deliberate, it is
-; the only behavioural change in 0.4.0.0, and the reasoning is in [Version].
+; the only behavioural change in 0.4.0.0, and the reasoning is in ; 0.10.0.0 (08/06/2026): PUBLISH WHY THE WIDTH PROBE DID OR DID NOT RUN.
+; 0.9.0.0 shipped the sub-word width probe but published neither the verdict
+; nor the refusal reason as discrete values, and left
+; APPLE_SDHC_FILTER_REVISION at 0x00080000 under a 0.9.0.0 stamp.  Both fixed.
+; Four new REG_DWORDs -- NtasiSdhcMmioReadStatus, NtasiSdhcLivenessAtAperture,
+; NtasiSdhcCommandStatusAtAperture, NtasiSdhcVendorDeviceAtAperture -- name
+; which of the five aperture gates refused, so a capture that measures nothing
+; still says why.  No behavioural change.
+;
+[Version].
 ;
 ; Short form: this package writes exactly two things to the devnode -- the
 ; UpperFilters entry above and, until now, an affinity policy.  Installing it

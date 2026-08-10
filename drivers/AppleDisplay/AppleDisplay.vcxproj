@@ -83,8 +83,10 @@
     <ClCompile Include="..\AppleRtkit\AppleRtkitCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleRtkitRuntimeCore.c" />
     <ClInclude Include="AppleDisplay.h" />
+    <ClInclude Include="AppleDisplayLibrary.h" />
     <ClInclude Include="AppleDisplayDiagnostics.h" />
     <ClInclude Include="AppleDisplayStartTelemetry.h" />
+    <ClInclude Include="AppleDisplayRuntimeTelemetry.h" />
     <ClInclude Include="AppleDisplayDartPlatform.h" />
     <ClInclude Include="AppleDisplayDcpPlatform.h" />
     <ClInclude Include="AppleDisplayDcpResourceCore.h" />

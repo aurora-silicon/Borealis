@@ -12,7 +12,7 @@
  * transport (umd/README.md SS10.1).
  *
  * What DOES transfer is the WDDM wiring, and it is reproduced exactly:
- * pfnCreateContextCb for a kernel context, pfnPresentCb against that context
+ * pfnCreateContextVirtualCb for a VM-only kernel context, pfnPresentCb against that context
  * and a D3DKMT allocation handle, torn down under the same lock discipline.
  *
  * MEASURED: the vendored DDI layer (umd/vendor/triton/, 6,752 lines)
@@ -33,7 +33,7 @@ extern "C" {
 /* Create the present kernel context on demand.
  *
  * DELIBERATELY LAZY, and this is not a style choice.  Creating the kernel
- * context inside CreateDevice makes the runtime reject or retry the adapter:
+ * virtual context inside CreateDevice makes the runtime reject or retry the adapter:
  * runtimes probe-create a device during adapter evaluation, and a kernel
  * context appearing during that probe is treated as a failure.  Upstream
  * documents the same constraint and pays the same price for it; inheriting the

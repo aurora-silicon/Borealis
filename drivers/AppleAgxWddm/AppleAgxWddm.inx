@@ -2,18 +2,16 @@
 ;
 ; AppleAgxWddm -- WDDM render miniport for the Apple AGX GPU (G14S / T6020).
 ;
-; STATUS: this INF has never been installed. It is written so the registration
-; shape can be reviewed against drivers/AppleAgxGpu's proven INF before anyone
-; risks a live install.
+; STATUS: the NTAS0024 path is live-tested on J414s. This package is the sole
+; production AGX owner; AppleAgxGpu contributes shared source cores but never
+; binds concurrently.
 ;
-; BINDS TWO IDS:
+; BINDS TWO PURPOSES:
 ;
 ;   ACPI\NTAS0024  -- the real adapter. A DIFFERENT hardware ID from
-;                     drivers/AppleAgxGpu's
-; ACPI\NTAS0023, on purpose. See README.md SS5: keeping the two front ends on
-; separate ACPI nodes is what lets \\.\AGXKMD keep working while the Honeykrisp
-; winsys migrates onto D3DKMT, instead of forcing a hard cutover. Only one node
-; is published by the SSDT at a time, so only one driver can ever claim the GPU.
+;                     legacy AppleAgxGpu's ACPI\NTAS0023. Production firmware
+;                     publishes NTAS0024 only, so there is one allocator, one
+;                     GPU-VA namespace and one ASC owner.
 ;
 ;   Root\AppleAgxWddm -- the capability probe (CAPS-PROBE.md). Root-enumerated
 ;                     devices are never created by enumeration; one exists only
@@ -33,7 +31,571 @@ Signature   = "$WINDOWS NT$"
 Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderString%
-DriverVer   = 08/05/2026,0.1.0.0
+; 0.1.1.0: the 0.1.0.0 package could not install AT ALL -- measured on J414s
+; 2026-08-06, `pnputil /add-driver AppleAgxWddm.inf /install` failed with
+; "The system cannot find the file specified", because [SourceDisksFiles]
+; named AuroraD3D11.dll and AuroraD3D11_x86.dll and the package shipped
+; neither. SetupAPI stages every [SourceDisksFiles] member before anything
+; else happens, so a file may be listed here ONLY if the package contains it.
+; 0.1.2.0: first package with the complete, fail-closed nine-stage FULL
+; hardware transaction. A new identity is mandatory so Windows cannot retain
+; the earlier skeleton SYS while reporting a successful package update.
+; 0.1.3.0: fixes the first measured FULL-start crash by restoring the proven
+; per-resource ARM64 memory types: register MMIO is uncached, firmware/UAT
+; reserved DRAM is cacheable, and stamped initdata remains read-only.
+; 0.1.4.0: preserves the underlying firmware platform and cleanup NTSTATUS in
+; FULL telemetry when the outer transaction reports ACQUIRE_RETAINED.
+; 0.1.5.0: permits a bounded direct HELLO poll only when dxgkrnl rejects
+; interrupt synchronization during initial StartDevice, and independently
+; stops ASC before reclaiming DMA mappings after a partial RTKit boot.
+; 0.1.6.0: fixes context-0 rollback after independent ASC stop and persists a
+; 112-byte RTKit/mailbox boot trace before rollback can erase the evidence.
+; 0.1.7.0: keeps the ISR and runtime worker out of the I2A FIFO until the
+; synchronous RTKit boot owns and completes the HELLO handshake.
+; 0.1.8.0: persists an observational ASC release-boundary trace with exact
+; CPU execution, mailbox FIFO, PMGR and SGX-poke state before rollback.
+; 0.1.9.0: first complete dxgkrnl execution path: VidMm paging and per-process
+; UAT roots, persistent AGX queues, compute submit/doorbell, Event completion,
+; scheduler fences, and verified no-DMA TDR fail-stop ownership.
+; 0.1.10.0: installs display software settings through the DDInstall AddReg
+; directive and supplies InstalledDisplayDrivers. The previous unreferenced
+; registry section made dxgkrnl reject AddAdapter after a successful FULL
+; StartDevice with STATUS_OBJECT_NAME_NOT_FOUND.
+; 0.1.11.0: pins DRIVER_INITIALIZATION_DATA to the WDDM 2.0 interface actually
+; implemented by the miniport and zeros DXGK_DRIVERCAPS.WDDMVersion, which is
+; reserved for every Win7+ interface. The prior WDK-default WDDM 3.2 table plus
+; nonzero 2.0 caps value made dxgkrnl reject AddAdapter with
+; STATUS_REVISION_MISMATCH after a successful hardware start.
+; 0.1.12.0: makes the WDDM 2.0 capability revision match the pinned callback
+; table and completes the render-only adapter's required DDI/QAI admission
+; surface, including QuerySegment4, standard allocations, clock calibration,
+; history precision, stable power and interrupt control.
+; 0.1.13.0: follows the working UTM/Neptune adapter-admission contract by
+; clearing the complete caller-owned DRIVERCAPS buffer, publishing consistent
+; context/preemption-aware scheduling caps, and reporting a nonzero 1 GiB
+; aperture. Probe v2 records the first unsupported QueryAdapterInfo types.
+; 0.1.14.0: answers the physical-adapter and 64-bit-only capability queries
+; observed after the 0.1.13 FULL hardware transaction, reporting one GPU-MMU
+; adapter/node and the package's native ARM64-only userspace contract.
+; 0.1.15.0: completes the Stage-3 render path: render submissions retain the
+; Buffer/TVB/Scene/TPC generations through Event completion, classic Render
+; performs bounded AGX DMA translation, and unsupported pre-Stage4 Present
+; fails through a documented recoverable status instead of a refusal stub.
+; 0.1.16.0: seals the complete post-admission candidate: non-contiguous VidMm
+; page-table allocations are mirrored into owned 16 KiB AGX shadow tables,
+; physical-adapter/64-bit-only QAI answers and probe-v2 diagnostics are in the
+; same signed binary as the Stage-3 render/submit/completion implementation.
+; 0.1.17.0: extends the probe to retain the first four QueryAdapterInfo raw
+; types, input/output sizes and returned NTSTATUS values. This localizes the
+; post-Start revision mismatch without changing the admitted capabilities.
+; 0.1.18.0: accepts the exact 20-byte WDDM 2.0 PHYSICALADAPTERCAPS wire prefix
+; instead of requiring the ARM64 C type's 24-byte tail-padded sizeof. The live
+; v3 trace proved this was the sole failing post-Start QueryAdapterInfo call.
+; 0.1.19.0: A/B test of a zero DXGK_DRIVERCAPS.WDDMVersion. Live evidence
+; disproved it: dxgkrnl stopped immediately after DRIVERCAPS and never issued
+; the physical-adapter or 64-bit capability queries accepted by 0.1.18.
+; 0.1.20.0: restores the live-proven WDDM 2.0 model report and makes the
+; cross-adapter-resource contract complete: standard allocations retain exact
+; geometry and DxgkDdiDescribeAllocation reports it through the UTM-proven
+; callback table shape.
+; 0.1.21.0: advertises the MMIO-vsync flip scheduling capability required by
+; dxgkrnl's WDDM 2.0 render-core validator. The prior zero bit produced the
+; measured post-QAI STATUS_INVALID_PARAMETER before segment enumeration.
+; 0.1.22.0: diagnostic A/B for independent flip. Exact target disassembly
+; later proved the check is skipped for this zero-source render-only adapter.
+; 0.1.23.0: accepts dxgkrnl's one-physical-adapter CreateProcess contract when
+; the platform has no GPUVA-IOMMU PASID array. The 0.1.21 cold trace completed
+; all hardware and adapter queries, then failed solely because NumPasid was 1
+; while pPasid was NULL; PASID 0 is the coherent implicit identity.
+; 0.1.24.0: keys process/device lifetime by the KMD process handle and PASID,
+; not SystemProcess/SystemDevice flag parity. Target dxgkrnl creates both
+; ordinary render devices and scheduler SystemDevices for its system process;
+; their flags differ while their process/PASID ownership is identical.
+; 0.1.25.0: admits dxgkrnl's NULL-private scheduling context only on an
+; ordinary device owned by the validated system process. It has a separate
+; lightweight lifetime and cannot enter the UMD render/submit path.
+; 0.1.26.0: adds persistent process/device/context admission breadcrumbs for
+; exact post-StartDevice Code 43 localization without a kernel debugger.
+; 0.1.27.0: accepts the target scheduler's SystemDevice CreateDevice call with
+; a NULL runtime hDevice and substitutes the KMD object's stable identity.
+; 0.1.28.0: accepts dxgkrnl's NULL runtime hContext on scheduler-created
+; contexts and uses the KMD context object's stable identity as the cookie.
+; 0.1.29.0: disables dxgkrnl's automatic ACPI-POST fallback using Microsoft's
+; literal misspelled registry ABI. Mu now publishes the live boot framebuffer
+; only on NTAS0070, so exact resource containment selects AppleDisplay as POST
+; while this zero-source NTAS0024 adapter remains render-only.
+; 0.1.30.0: accepts dxgmms2's valid initial CPU_VIRTUAL UPDATE_PAGE_TABLE
+; before MAP_APERTURE_SEGMENT by creating a provisional 16 KiB AGX hardware
+; shadow and binding its lifetime to the later VidMm MDL mapping.
+; 0.1.31.0: publishes CPU_VIRTUAL page-table updates with serialized ordinary
+; 64-bit stores. The OS paging alias does not guarantee exclusive-access
+; support, and InterlockedExchange64 trapped as LDAXR with STATUS_ILLEGAL_INSTRUCTION.
+; 0.1.32.0: reconstructs DXGK_PTE.PageAddress's high 52 bits into a byte
+; physical address before segment/UAT translation. Live VidMm value 0x10136c90
+; therefore resolves to 0x10136c90000 instead of failing 16 KiB alignment.
+; 0.1.33.0: resolves Segment0 parent-table PTEs through the child table's
+; physically contiguous AGX shadow before encoding. VidMm's canonical first
+; PFN may be only 4 KiB aligned and its four table pages may be discontiguous.
+; 0.1.34.0: assigns every page-table twin to its KMD process and retires the
+; complete shadow hierarchy after all devices and VM roots are gone. This also
+; collects UPDATE-before-MAP provisional shadows that never receive UNMAP.
+; 0.1.35.0: accepts VidMm's 4 KiB-aligned Segment0 canonical root address and
+; resolves it through the process-owned 16 KiB AGX hardware twin before
+; FLUSH_TLB or SetRootPageTable validates/publishes the hardware address.
+; 0.1.36.0: implements the two property escapes needed by the Vulkan ICD:
+; GET_PARAMS is measured from powered T6020 identity registers using the same
+; portable producer as AppleAgxGpu, and GET_TIME reads/converts CNTPCT_EL0.
+; 0.1.37.0: fixes the property-escape DDI boundary. Dxgkrnl has already
+; marshalled pPrivateDriverData into a kernel-addressed buffer; probing it as a
+; raw user pointer rejected every valid Vulkan GET_PARAMS request with
+; STATUS_INVALID_USER_BUFFER before CreateDevice.
+; 0.1.38.0: moves the real-user queue graph plan/view workspace out of
+; DxgkDdiCreateContext's kernel stack. The previous ARM64 object reserved
+; 0x850 bytes in AgxwQueueCreate and live first-user-context creation ended in
+; PANIC_STACK_SWITCH; the compiled frame is now gated at or below 0x200.
+; 0.1.39.0: accepts VidMm's repeated-invalid InitialUpdate leaf span 1..8191
+; by rounding only that all-zero clear outward across AGX's 4-to-1 logical-4K
+; to physical-16K coalescing groups. Live/valid partial mappings stay rejected.
+; The build also freezes the one-AGX-owner/shared-core contract.
+; 0.1.40.0: accepts VidMm's 4 KiB-offset paging-process scratch VA for the
+; same all-invalid initial clear; that metadata is never encoded into UAT.
+; Fail-closed CPU-virtual paging now returns only the target-dxgmms2-approved
+; INSUFFICIENT_DMA_BUFFER retry status instead of bugcheck-fatal BUSY.
+; 0.1.41.0: accepts VidMm's allocationless one-PTE InitialUpdate used to map a
+; page-table allocation into the paging-process leaf. The canonical 4 KiB PFN
+; is accepted only when it resolves to an existing contiguous 16 KiB AGX page-
+; table twin; every other allocationless valid leaf mapping remains refused.
+; 0.1.42.0: handles VidMm publishing that canonical first PFN before it has
+; supplied either the page table's CPU alias or aperture MDL. A zeroed,
+; process-owned 16 KiB AGX twin is created at InitialUpdate and later bound to
+; those identities; raw/noncontiguous canonical pages are never GPU-visible.
+; 0.1.43.0: gives UpdateGpuVirtualAddress its required generation-safe WDDM
+; context/VM interlock without prematurely materializing an AGX WorkQueue.
+; VidMm publishes the VM root through that context first; ordinary render
+; contexts continue to require the full queue backend and GPU-visible backing.
+; 0.1.44.0: bounds hot page-table and aperture lookups by their live ledger
+; counts and enables the production optimizer. The former fixed-capacity /Od
+; scans held VidMm's CPU-virtual paging callback for minutes during the first
+; 4,900-entry Honeykrisp bind and could starve the guest into a watchdog.
+; 0.1.45.0: preserves dxgkrnl's paging DMA cursor and remaining sizes while
+; testing whether an untouched zero-byte CPU paging packet is submitted. Live
+; WDDM 2.0 evidence showed that it is not: UpdateGpuVirtualAddress still waited
+; forever at the input monitored-fence value.
+; 0.1.46.0: emits one fixed eight-byte no-op token after each successful
+; CPU-virtual paging operation. Token space is preflighted before any page-table
+; mutation; the resulting legacy paging SubmitCommand reports DMA_COMPLETED and
+; gives dxgkrnl a scheduler boundary at which to advance the monitored fence.
+; 0.1.47.0: handles that WDDM 2.0 paging packet on SubmitCommandVirtual. Live
+; 0.1.46 proved dxgkrnl uses the virtual submit DDI here: rejecting Flags.Paging
+; returned STATUS_INVALID_PARAMETER and produced bugcheck 0x119 arguments
+; {2, C000000D}. The fixed path retains the exact fence and reports completion
+; from the adapter DPC after the submit callback, never as a reentrant notify.
+; 0.1.48.0: defers CPU-completed paging terminals behind a bounded nonperiodic
+; timer. Target dxgmms2 attaches UpdateGpuVirtualAddress's N -> N+1 monitored-
+; fence signal only after FlushPagingBufferInternal returns; an immediately
+; queued DPC could retire the scheduler packet first, leaving that later signal
+; unattached even though the paging DMA statistics reported completed. The
+; deferred path preserves real hardware's asynchronous completion boundary.
+; 0.1.49.0: extends that initial diagnostic grace from 2 ms to 100 ms. Live
+; 0.1.48 completed both paging DMA packets but still beat dxgmms2's custom
+; monitored-fence attachment during the multi-thousand-entry initial bind.
+; This isolates the attachment race before replacing the diagnostic delay with
+; a protocol-level readiness condition and tightening normal-path latency.
+; 0.1.50.0: answers the WDDM 2.4-era node/adapter performance QAI values that
+; Windows 26200 sends even to this WDDM 2.0 render adapter. Cold-boot telemetry
+; proved types 24/25 were the only refused queries after FULL hardware start;
+; returning NOT_SUPPORTED made dxgkrnl fail post-start with Code 43.
+; 0.1.51.0: accepts scheduler-owned incidental flags on WDDM2 virtual paging
+; submits and preserves BuildPagingBuffer's input DMA capacity. The former
+; exact flag-value check returned public SUCCESS without queueing the matching
+; DMA_COMPLETED terminal, so UpdateGpuVirtualAddress completed both KMD paging
+; packets but never advanced its N -> N+1 monitored fence.
+; 0.1.52.0: adds a size-discriminated, read-only paging diagnostic snapshot to
+; UMDRIVERPRIVATE. The production identity is unchanged; the larger record
+; exposes any internal paging refusal normalized by the no-fail VidMm DDI.
+; 0.1.53.0: preserves distinct internal leaf-translation refusal statuses in
+; that snapshot, localizing malformed PTEs, unresolved physical references,
+; missing allocation ownership and non-coalescible 4K groups independently.
+; 0.1.54.0: corrects the WDDM 2.0 allocation union to byte Alignment and uses
+; VidMm's 64 KiB leaf mode. Each 64 KiB physical PTE expands losslessly into
+; four native 16 KiB AGX UAT entries, removing the invalid assumption that
+; arbitrary Windows system-memory PFNs arrive as contiguous 4 KiB quartets.
+; 0.1.55.0: extends the read-only paging snapshot with the exact refused
+; UPDATE_PAGE_TABLE callback shape and decision point, and pairs it with the
+; D3DKMT ICD's adapter-LUID GPUVA lease so physical/logical Vulkan devices
+; share the process-global fixed reservation instead of colliding.
+; 0.1.56.0: materializes a process-owned contiguous AGX child-table twin when
+; VidMm publishes a parent PTE before the child's first UPDATE/MAP callback.
+; The canonical 4 KiB first PFN is never treated as a 16 KiB physical table.
+; 0.1.57.0: admits the exact global/system paging parent-link shape where
+; hProcess is NULL. The provisional twin remains driver-lifetime-owned until
+; later CPU/MAP identity arrives and never erases an established owner.
+; 0.1.58.0: preserves exact parent-table refusal subdetails so the remaining
+; logical-device paging blocker can be diagnosed from the fail-closed record.
+; 0.1.59.0: validates but does not encode UMD leaf DriverProtection into AGX
+; non-leaf table descriptors, which carry no leaf mapping semantics.
+; 0.1.60.0: records the exact queue-backend provisioning step and NTSTATUS
+; after Vulkan clears paging and reaches CreateContextVirtual.
+; 0.1.61.0: binds every later D3DKMT device ASID to its process-owned VidMm
+; root before queue backing is mapped; dxgkrnl publishes that root only once.
+; 0.1.65.0: writes back CPU-authored firmware work heaps in the proven
+; host-to-device DMA direction before publishing their ring pointers.
+; 0.1.66.0: persists the exact compute plan, control-stream UAT walk and first
+; stream words across process teardown for non-invasive execution diagnosis.
+; 0.1.67.0: records SubmitCommandVirtual entry arguments and exact internal
+; rejection stage/status before command-stream preflight.
+; 0.1.68.0: records every physical-path SubmitCommand packet so user work
+; cannot be mistaken for a virtual-DDI rejection.
+; 0.1.69.0: keeps the non-paging virtual submit snapshot sticky across the
+; paging packets emitted during Vulkan teardown.
+; 0.1.70.0: captures the live TTBAT and complete L1/L2/L3 descriptor path for
+; the scheduler DMA buffer before user-context teardown can erase the failed
+; translation, isolating the remaining D3DKMT execution boundary.
+; 0.1.71.0: reads the firmware-reserved TTBAT through its validated cacheable
+; _CRS aperture instead of MmCopyMemory, which rejects non-OS physical RAM
+; before a valid user page-table walk can reach L1.
+; 0.1.72.0: reports GPU failures through WDDM2 DMA_PAGE_FAULTED with an exact
+; adapter-reset policy; legacy type 4 unconditionally bugchecks dxgmms2.
+; 0.1.73.0: makes ResetFromTimeout reentrant with a synchronous scheduler fault
+; callback by deferring completion-ledger abandonment until its drain unwinds.
+; 0.1.74.0: treats verified ASC STOP as the TDR no-DMA boundary and retry-
+; retains logical submission/completion cleanup instead of bugchecking.
+; 0.1.75.0: proves TDR physical stop from CPU_CONTROL.START readback; the
+; unverified CPU_STATUS encoding remains diagnostic-only as AppleAscCore says.
+; 0.1.76.0: snapshots firmware Event, pipe-channel cursors and all three
+; persistent work-queue cursors before a TIMEOUT can trigger TDR teardown.
+; 0.1.77.0: snapshots every compute WorkCommand dependency, live UAT walk and
+; critical command/microsequence words before firmware queue retirement.
+; 0.1.78.0: keeps CPU-virtual VidMm paging and its scheduler completions alive
+; after a verified TDR stop, preventing reset cleanup retry loops.
+; 0.1.79.0: persists the full command/UAT fault snapshot from the PASSIVE TDR
+; boundary so evidence survives blocked post-reset D3DKMT adapter calls.
+; 0.1.80.0: derives every user PTE from the shared Asahi AGX permission matrix;
+; USC pages are now GPU-readable instead of present-but-inaccessible.
+; 0.1.81.0: resolves later page-table twins from their captured physical
+; identity without dereferencing a VidMm CPU alias after callback lifetime.
+; 0.1.82.0: maps DRM syncobj-transfer point zero to the binary monitored-fence
+; epoch, so QueueWaitIdle and DeviceWaitIdle signal and retire cleanly.
+; 0.1.83.0: safely recycles unreachable process-owned page-table twins when
+; VidMm reuses their canonical PFN, preserves immediate paging-process CPU
+; updates, and reports recoverable KMD faults with DMA_PAGE_FAULTED.
+; 0.1.84.0: treats VidMm canonical PFNs as process-local allocation identities;
+; referenced old AGX hardware twins coexist with a new owner's twin and every
+; parent/root lookup is owner-qualified, preventing second-process MapGpuVA
+; deadlock without reclaiming a live UAT root.
+; 0.1.85.0: retires every firmware-observed queue through the shared Asahi
+; DeviceControl DestroyContext transaction, waits for the exact firmware rptr
+; acknowledgement, and collects only the pre-command heap-garbage generation
+; before releasing context, VM and page-table-shadow ownership.
+; 0.1.86.0: exposes generation-safe Context, Device and Process teardown
+; counters plus the exact first failing status/backend stage, so a successful
+; GPU fence cannot hide a leaked ASID or process-owned page-table shadow.
+; 0.1.87.0: closes the D3DKMT winsys explicitly on Vulkan device teardown,
+; retires the UserUAT mapper and process edge before withdrawing its VM root,
+; and reports GPU failures through legal page-fault/reset notifications rather
+; than dxgkrnl's reserved bugcheck-only DMA_FAULTED interrupt type.
+; 0.1.88.0: preserves VidMm-owned page-table topology while reclaiming empty
+; KMD-owned descendants, including an idempotently cleared final leaf, so a
+; completed Vulkan device teardown cannot strand its UserUAT mapper or ASID.
+; 0.1.89.0: reclaims only KMD-owned UserUAT table subtrees that are provably
+; unreachable from both live VidMm roots after all tracked mappings retire,
+; covering a parent descriptor replaced by VidMm without freeing borrowed or
+; still-reachable page-table state.
+; 0.1.90.0: closes the scheduler-wakeup teardown race by draining and
+; bounded-retrying a user context after DMA_COMPLETED while the completion
+; worker commits its terminal owner and retires token-owned submit backing.
+; 0.1.91.0: appends sticky queue-backend destroy stage/status telemetry so a
+; single-shot WDDM DestroyContext refusal remains attributable after later
+; contexts succeed and the UMD process exits.
+; 0.1.92.0: refines the sticky queue-destroy record to name the exact retained
+; DeviceControl DestroyContext transaction substage.
+; 0.1.93.0: removes WDDM's re-derived queue-role namespace and aliases every
+; persistent object to the shared AppleAgxGpu queue-memory identity, preventing
+; Buffer block-control from masquerading as a second GpuContextData object.
+; 0.1.94.0: captures the first raster submission independently of its trailing
+; compute copy: exact render payload, UAT walks, VDM stream, serialized work
+; heads and pre-firmware TVB zero state. GPU failures now use the supported
+; DMA_PAGE_FAULTED notification with whole-adapter reset policy instead of the
+; reserved DMA_FAULTED type that makes dxgkrnl bugcheck 0x119/0xD.
+; 0.1.95.0: follows the VDM stream into the GPU-physical vertex pipeline,
+; background/end-of-tile programs and first three PPP state blocks, retaining
+; their UAT leaves and bytes so CPU-cache staleness can be distinguished from
+; a valid but non-rasterizing state stream.
+; 0.1.96.0: makes the VDM diagnostic parser consume every optional VDM-state
+; payload word before looking for following PPP blocks, preventing pipeline
+; configuration words from being misidentified as GPU addresses.
+; 0.1.97.0: follows the decoded vertex and fragment pipeline records into the
+; executable shader code and captures all three GPU-physical blocks, directly
+; separating command-stream correctness from stale cached code visibility.
+; 0.1.98.0: follows the same GPU-physical stream into the vkcube push-constant
+; matrix, stage-uniform data and coefficient bindings after executable code was
+; proven valid, separating missing vertex inputs from raster/PBE behavior.
+; 0.1.99.0: snapshots the first completed render's scene, tilemap, heap metadata,
+; cluster metadata, preemption and TPC buffers before retirement, separating a
+; vertex/TA no-primitive outcome from downstream fragment/PBE behavior.
+; 0.1.100.0: summarizes every word of those completed TA outputs so geometry
+; outside the first tilemap cache line cannot be mistaken for an empty scene.
+; 0.1.101.0: keeps queue-retained render TPC backing out of compute-only
+; submission plans, allowing the image-to-buffer compute copy following a
+; completed render to reach materialization and firmware publication.
+; 0.1.102.0: lets the registered D3D11 UMD fall back from the runtime's 11.1
+; pipeline request to DXVK's implemented 11.0 feature level. Passing only
+; 11.1 returned E_INVALIDARG before DXVK could even load Vulkan.
+; 0.1.103.0: aliases D3D11 presentable textures to one dxgkrnl allocation
+; across Triton, DXVK and Honeykrisp, adds the VM-only present context and
+; synchronous empty Present packet completion, and replaces the reserved
+; DMA_FAULTED interrupt with the supported DMA_PAGE_FAULTED reset request.
+; 0.1.104.0: resolves Vulkan image-memory requirements through the loader's
+; device dispatch instead of passing its wrapped VkDevice directly to the ICD.
+; 0.1.105.0: adds exact live stage telemetry for D3D11 shared-image
+; allocation, NT sharing, metadata publication and Honeykrisp import.
+; 0.1.106.0: supplies the explicit KMD resource-private blob when allocating
+; a D3D presentable texture so dxgkrnl returns the shareable hKMResource.
+; 0.1.107.0: shares the runtime allocation handle accepted by
+; D3DKMTShareObjects even when pfnAllocateCb legitimately returns no separate
+; hKMResource, and deallocates allocation-only resources without leaking them.
+; 0.1.108.0: imports the runtime-owned present allocation directly into the
+; renamed DXVK/Honeykrisp device with a private same-process KMT bridge. The
+; Vulkan BO borrows storage and owns only its GPUVA wrapper, so windowed D3D11
+; uses one allocation without requiring NT sharing or duplicating pixels.
+; 0.1.109.0: makes a refused cross-device local import fail closed in DXVK,
+; then renders through Honeykrisp and synchronously copies completed pixels
+; into the runtime-owned writeback allocation before each Present. The direct
+; borrowed-allocation path remains the zero-copy fast path.
+; 0.1.110.0: serializes the firmware and CPU scheduler completion streams at
+; the synchronized dxgkrnl boundary, suppressing a stale fence already
+; subsumed by a newer terminal instead of triggering 0x119/1. DXGI shared
+; rotation buffers now use the same bounded CPU-present shadow as the primary
+; when cross-device Honeykrisp import is unavailable.
+; 0.1.111.0: ports the shared Asahi allocator-pressure cache-flush transaction
+; into the WDDM submit path. Long-lived queues now issue the retained
+; ff/ff/null DestroyContext command and collect only its acknowledged garbage
+; snapshot before the 512-node private/GPU-RO quarantine can reject a healthy
+; mixed render/compute submission.
+; 0.1.112.0: reports failed submissions with the supported WDDM2
+; DMA_PAGE_FAULTED adapter-reset notification instead of reserved type 4,
+; which dxgmms2 treats as an unconditional 0x119/0xD bugcheck. It also
+; hardens out-of-domain AGX iadd/imad shifts through the general BFI path.
+; 0.1.113.0: fixes the exact LogonUI shader-compiler abort captured from the
+; 0.1.112 process dump. Native ST_VARY accepts a 32-bit UVS component, so
+; Honeykrisp now type-correctly upconverts a retained 16-bit mediump producer
+; before hardware lowering instead of reaching the release pack assertion.
+; 0.1.114.0: preserves the resource/allocation handle-domain split when DWM
+; opens a shared D3D11 texture. Triton now passes hKMResource to
+; D3DKMTShareObjects and reserves hAllocation for Lock/Present and the local
+; Honeykrisp import, avoiding STATUS_INVALID_PARAMETER device removal.
+; 0.1.115.0: replaces the live-falsified plain render-only selection assumption
+; with Windows' hybrid-discrete contract and a bounded dList DLL that directs
+; DWM and other Direct3D clients to hardware AGX instead of WARP.
+; 0.1.116.0: replaces the live-falsified split/hybrid experiment with one full
+; WDDM adapter. NTAS0024 owns AGX render/compute plus the embedded DCP
+; display/VidPN path and boot framebuffer; a steady synchronized CRTC cadence
+; retires flips only after their primary reaches the inherited surface.
+; 0.1.117.0: keeps DxgkCbGetDeviceInformation single-owner during unified
+; StartDevice. The AGX resource transaction already validates and normalizes
+; the full translated inventory; the embedded display path now consumes that
+; inventory instead of issuing a second callback rejected by dxgkrnl 26200.
+; Installation also deletes obsolete split/hybrid registry values so an
+; upgraded full adapter cannot retain RenderOnlyAdapter or a dList DLL.
+; 0.1.118.0: persists the exact embedded-display resource and start stage on
+; the adapter software key before unified rollback. This distinguishes the
+; callback, DCP inventory, POST-ownership and framebuffer boundaries without
+; changing display or hardware behavior.
+; 0.1.119.0: pins the embedded AppleDisplay translation unit to WDDM 2.0 and
+; validates the shared APPLE_DISPLAY_DEVICE layout before caller storage is
+; touched. This fixes the live field-offset skew that falsely read Started.
+; 0.1.120.0: registers the required GetScanLine/ControlInterrupt display DDI
+; pair. DCP has no raster counter, so GetScanLine uses the proven virtual-GPU
+; no-scanline contract (always vblank, line zero) while synchronized CRTC
+; notifications remain the independent refresh source.
+; 0.1.121.0: keeps VidMm's CPU page-table engine live after a terminal
+; completion fault clears FirmwareBooted, preventing an unbounded paging-DMA
+; retry storm before ResetFromTimeout can establish physical stop.
+; 0.1.122.0: makes PnP StopDevice a retained, verified no-DMA boundary so
+; dxgkrnl can destroy live process/device/context objects before the next
+; StartDevice performs the full ASC/RTKit/firmware teardown and cold restart.
+; 0.1.123.0: keeps the periodic-vsync rundown live across retained PnP stop,
+; avoiding a StopDevice/DxgkCbSynchronizeExecution deadlock, and preserves the
+; first rejected VidMm page-table update for exact 16-KiB paging diagnosis.
+; 0.1.124.0: fixes the WDDM 2.0 DXGK_ALLOCATIONINFO union: minimum and
+; recommended page sizes are now encoded as 64 KiB instead of the legacy byte
+; Alignment value that live VidMm decoded as {4 KiB, 8 KiB}.
+; 0.1.125.0: rejects dxgkrnl's cached NOTSPECIFIED target timing because DMM
+; cannot add that same timing to a mode set. The single advertised target now
+; exactly matches the selected 60/120-Hz timing, forcing a fresh committable
+; VidPN instead of retaining a topology that never reaches CommitVidPn.
+; 0.1.126.0: announces the fixed panel's initial connected transition from the
+; first post-StartDevice refresh DPC. Live QueryDisplayConfig on 0.1.125 had a
+; started APP1414 monitor but zero paths, so DMM never committed or exposed a
+; primary; the callback is documented safe through DISPATCH_LEVEL.
+; 0.1.127.0: removes unproven MmCopyMemory physical remapping from submission
+; UAT walks. Live 0.1.125 faulted at that exact call after 88 successful jobs;
+; retained user-UAT/table-shadow/MDL CPU aliases now cover every table and
+; command-payload read under DeviceLock.
+; 0.1.128.0: models the unified panel as an interruptible child so the
+; post-StartDevice connected indication becomes a real DMM transition.  On
+; 0.1.127 the monitor PDO and modes existed but QueryChildStatus was never
+; called and QueryDisplayConfig exposed zero active and all paths.
+; 0.1.129.0: restores the BasicDisplay-compatible NOTSPECIFIED target mode
+; that the earlier standalone AppleDisplay proved with a committed topology
+; and 513 successful presents.  It also removes the ineffective periodic
+; hotplug notification and returns the physically fixed panel to
+; AlwaysConnected; 0.1.128 reached QueryChildStatus but still no CommitVidPn.
+; 0.1.130.0: moves the AGX compiler's 64-KiB parallel-copy scratch context
+; from the shader worker stack to the heap. The prior frame deterministically
+; overflowed DWM's shader-compilation thread in vulkan_asahi.dll before the
+; compositor could establish the first desktop surface.
+; 0.1.131.0: persists the exact standard/create/open/describe allocation
+; boundary reached by display topology application. This isolates a validated
+; SetDisplayConfig path that currently stops before CommitVidPn without
+; changing allocation, VidPN, scanout, or hardware behaviour.
+; 0.1.132.0: accepts dxgkrnl's defined GdiDevice CreateDevice flag and keeps
+; it on the ordinary process-owned GPU-VA lifetime. The prior strict
+; SystemDevice-only mask returned STATUS_NO_MEMORY before primary allocation.
+; 0.1.133.0: retains independent cumulative standard/create/open/describe
+; allocation counters. DWM context creation can overwrite the global last
+; admission record, so this separates the next topology failure without
+; changing display or memory-manager semantics.
+; 0.1.134.0: reads VidMm-owned system-memory DMA payloads through a bounded
+; MmCopyMemory physical fallback after the process UAT walk proves the exact
+; address and GPU read permission. Page-table reads remain restricted to
+; retained table/MDL aliases, and the copy destination is nonpaged. Live
+; 0.1.133 reached both topology SubmitCommandVirtual packets but failed their
+; first 88-byte command read because ordinary DMA pages have no durable MDL.
+; 0.1.135.0 advertises the KMDOD color-conversion capability used by the
+; Microsoft samples and the working UTM/Neptune display driver.  The monitor
+; mode is sRGB while the source/target VidPN path is scRGB; live 0.1.134
+; completed 899 GPU submissions but DMM returned STATUS_UNSUCCESSFUL before
+; CommitVidPn.  ADRT v3 now records the exact HW-capability query and returned
+; bits so this topology boundary is directly measurable.
+; 0.1.136.0 removes the fixed-capacity 4096-slot scan from the hot VidMm
+; page-table reconciliation path.  Exact owner matches now bypass PFN-reuse
+; reconciliation, while the uncommon adoption path visits only live shadow
+; entries.  A live SetDisplayConfig capture on 0.1.135 spent its worker time
+; in the old empty-slot scan before DMM could reach CommitVidPn.
+; 0.1.137.0 emits one fixed scheduler token per recycled paging DMA packet,
+; using the lightweight context's private marker as the packet boundary.
+; CPU page-table operations after the first remain byte-free inside that
+; packet.  The former token-per-operation path filled the 16-KiB DMA buffer
+; during DMM's large GPU-VA commit and then retried INSUFFICIENT_DMA_BUFFER
+; forever before SetDisplayConfig could reach CommitVidPn.
+; 0.1.138.0 resets the retained paging terminal's 500-ms quiet interval after
+; every later byte-free CPU paging operation.  Live 0.1.137 removed the DMA-
+; buffer retry storm, but its first token completed before dxgmms2 finished the
+; logical VA transaction and attached the monitored-fence signal, leaving DMM
+; idle forever after all table stores.  The terminal now follows the last CPU
+; operation rather than the first packet byte.
+; 0.1.139.0 removes the invalid private-data dependency from paging packet
+; detection.  WDDM guarantees the first available DMA byte of a fresh paging
+; packet is 4-KiB aligned; after the one eight-byte token, later operations are
+; necessarily unaligned and remain byte-free.  Live 0.1.138 proved dxgmms2 can
+; supply no paging private-data area: the old guard rejected every UPDATE before
+; SubmitCommand and accumulated 117 million retriable failures.
+; 0.1.140.0 clears DisableLargePageMapping so VidMm honors the driver's
+; required/recommended 64 KiB allocation pages.  Live Windows still supplied
+; unrelated 4-KiB PFNs, proving that allocation granularity is not physical
+; contiguity and cannot satisfy the AGX 16-KiB UAT granule.
+; 0.1.141.0 gives each dxgkrnl allocation a shared-core, physically contiguous
+; 16-KiB AGX shadow.  Paging binds arbitrary VidMm 4-KiB source PFNs to those
+; leaves, submit copies CPU input in before visibility, and completion copies
+; GPU output back before notifying dxgkrnl.  One retained submission owner
+; serializes the initial correctness bridge until dirty-range tracking lands.
+; 0.1.142.0 treats the firmware RX doorbell as a coalescible hint rather than
+; completion ownership.  Every published scheduler owner now retains a bounded
+; PASSIVE Event-channel poll; an advanced Event stamp is applied and reported
+; even when no distinct mailbox doorbell arrives, then polling stops exactly
+; when the accepted-owner ledger reaches zero.
+; 0.1.143.0 separates hardware Event polling from the VidMm scheduler quiet
+; timer.  Published GPU work now receives its own 10-ms retained timer, so a
+; later paging operation cannot postpone completion toward TDR; counters in
+; diagnostics v22 distinguish timer delivery from an unadvanced Event stamp.
+; 0.1.144.0 preserves the exact allocation-shadow substage when a 4-KiB VidMm
+; leaf group cannot enter the native 16-KiB backing bridge.  The live retry
+; boundary is now distinguishable from generic leaf validation without adding
+; allocation, I/O, or mutable work to BuildPagingBuffer.
+; 0.1.145.0 splits the final shadow encoder refusal into source-protection,
+; intra-group protection, and native-physical-address invariants.  This keeps
+; the next hardware observation exact without weakening 4-KiB semantics.
+; 0.1.146.0 samples current pipe-channel and work-queue cursors whenever the
+; retained completion poll finds no Event entry.  It is observation-only:
+; only the firmware Event stamp can retire scheduler work.
+; 0.1.147.0 identifies the exact architected DXGK_PTE/protection field that
+; makes a native allocation-shadow leaf unencodable on the live warm path.
+; 0.1.148.0 walks the compute executable named by CDM word[1], not the
+; optional helper-program field, after firmware has consumed a stalled job.
+; 0.1.149.0 keeps USC executable shadows CPU-authoritative across submissions.
+; This prevents an earlier GPU submission from suppressing later UMD shader
+; uploads into VidMm's canonical 4-KiB pages before the native 16-KiB copy-in.
+; 0.1.150.0 captures the compute pipeline and its referenced USC executable
+; through the exact post-coherency user-UAT path before firmware publication.
+; This is observation-only and distinguishes valid shader bytes from a silent
+; zero-code stall without touching scheduler or hardware semantics.
+; 0.1.151.0 retains a driver-owned kernel alias for every VidMm source PFN
+; group while its native 16-KiB UAT shadow is bound.  The aperture callback's
+; MDL is transient and vanished before completion, so 0.1.150 completed real
+; firmware work but could not copy GPU output back to CPU-visible allocations.
+; 0.1.152.0 makes Honeykrisp mappings inside the dedicated USC shader window
+; GPU read-execute rather than generic write-execute.  Windows W^X otherwise
+; materializes the first graphics shader mapping as NoExecute and the KMD
+; correctly refuses the contradictory page-table update.
+; 0.1.153.0 rebuilds the signed package from the Honeykrisp artifact that
+; actually includes the preceding USC W^X patch.  The 0.1.152 package was
+; sealed from the prior 0054 artifact even though its source/history had
+; already advanced, so system-D3D11 shader creation still reached the exact
+; NoExecute/USC refusal after hundreds of otherwise completed submissions.
+; 0.1.154.0 restores the single BasicDisplay-style NOTSPECIFIED target mode
+; that previously reached CommitVidPn and sustained presentation.  Publishing
+; it after an explicit target made dxgkrnl reject the wildcard with
+; INVALID_FREQUENCY and left DMM looping before CommitVidPn; the monitor set
+; remains the authoritative fully specified 60/120-Hz timing source.
+; 0.1.155.0 incorporates the live WDDM2 discriminator: unlike the standalone
+; WDDM1.2 KMDOD, full WDDM2 rejects the NOTSPECIFIED target even when it is the
+; only mode.  The target and monitor sets now expose one identical explicit
+; timing, ready for the bounded WinSta0 topology-supply gate.
+; 0.1.156.0 adds durable VidPN-cofunctionality diagnostics: every DMM pivot,
+; pinned/unpinned source and target observation, mode-set rebuild, path-support
+; update, and pre/post transformation mask.  It is semantics-preserving and
+; localizes the explicit-mode search cycle before another display-policy edit.
+; 0.1.157.0 replaces the adapter-global multi-GB submit coherency copy -- which
+; touched every allocation of every process and was both the dominant DWM submit
+; cost and a coherency violation -- with UAT-selected per-submit page syncing
+; (only the DMA range, GPU inputs, and compute pipeline/USC code named by the
+; parsed plan).  Absent compute executables (USC code that reads back all-zero
+; through the live UAT) now fail STATUS_INVALID_IMAGE_FORMAT before firmware
+; sees the submit, instead of faulting the GPU MMU mid-execution.
+; 0.1.158.0 fixes the CommitVidPn black screen.  DMM never committed because the
+; target VidPN signal was built from the EDID's own DTD raster (10 kHz-quantized
+; clock, unreduced fractions), so no monitor source mode carried a byte-identical
+; signal for DMM to pair -- it re-ran EnumVidPnCofuncModality over the one-path
+; VidPN forever (the 7x5 pivot cycle, commit_calls=0).  AppleDisplayFillSignalInfo
+; now emits the proven synthetic full-WDDM2 signal (TotalSize==ActiveSize,
+; 148500000/2475000, 67500/1, 148.5 MHz) used by every driver that commits on
+; this dxgkrnl (UTM viogpu3d, MS roskmd Vc4); it cannot collide with any
+; EDID-derived mode, so the exact (target, monitor) pair always survives.  The
+; DCP still owns the real raster; the EDID keeps the monitor identity.
+; 0.1.159.0 fixes the GPU-completion wedge that hung ALL GPU consumers (vkcompute,
+; LogonUI/DWM compositor -- all blocked in WaitForSingleObject on a fence the node
+; never signaled).  The 0.1.157 UAT-selected-sync refactor made completion dispatch
+; fail-and-cancel: AgxwSyncAllocationsForCpuLocked returned INVALID_PARAMETER for the
+; legal "not the last outstanding submission" case, cancelling the DMA_COMPLETED
+; notification so AcceptedSubmissionCount never fell and the serialized node wedged;
+; and a STATUS_RETRY on the poll-drain path failed to re-arm the sole poll timer.
+; Fixes: deliver the completion unconditionally (deferred CPU copy-out is a skip, not
+; an error, per the UTM/asahi contract), and keep the hardware poll self-sustaining
+; while work is outstanding.
+; 0.1.160.0 fixes the real GPU-work hang: D3DKMTUpdateGpuVirtualAddress makes
+; dxgkrnl lazily create a DEDICATED PAGING COMPANION context (via CreateContext)
+; on the ordinary user device that owns the rendering context, then signals the
+; caller's monitored fence to FenceValue+1 when the VA update completes.  Our
+; CreateContext admission gate refused every kernel-owned context shape on
+; app-owned devices (required SystemDevice/SystemProcessOwner), silently parking
+; the deferred VA update forever -- so Honeykrisp's device-open UpdateGpuVA
+; interlock (and every DX11/Vulkan client, and DWM/LogonUI compositing, and
+; CommitVidPn's idle-the-source prep) waited on a fence that never advanced.
+; The gate now admits dxgkrnl's exact dedicated-paging shape on both device
+; classes; both remain non-submittable.  Introduced by the Aug-9 UMD that began
+; sequencing GPU VA updates on a context (first exercise of this KMD path).
+DriverVer   = 08/10/2026,0.1.160.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -47,10 +609,19 @@ AppleAgxWddm_UMD    = 13
 [SourceDisksNames]
 1 = %DiskName%,,,""
 
+; EVERY file listed here must exist in the package directory when pnputil
+; stages it. Listing a file that does not ship fails the whole install with
+; "The system cannot find the file specified" -- measured on J414s 2026-08-06.
+; AuroraD3D11_x86.dll is therefore NOT listed: no x86 build exists yet. It is
+; re-added here, in CopyFiles, and in the CDF in the same commit that first
+; produces it.
 [SourceDisksFiles]
-AppleAgxWddm.sys    = 1,,
-AuroraD3D11.dll     = 1,,
-AuroraD3D11_x86.dll = 1,,
+AppleAgxWddm.sys          = 1,,
+AuroraD3D11Triton.dll     = 1,,
+dxvk_d3d11.dll            = 1,,
+dxvk_dxgi.dll             = 1,,
+vulkan_asahi.dll          = 1,,
+asahi_d3dkmt_icd.json     = 1,,
 
 [Manufacturer]
 %StdMfg% = Standard,NT$ARCH$.10.0...26100
@@ -62,16 +633,35 @@ AuroraD3D11_x86.dll = 1,,
 [AppleAgxWddm_Device.NT]
 FeatureScore = D6
 CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
+AddReg       = AppleAgxWddm_SoftwareDeviceSettings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_PostPolicy
+DelReg       = AppleAgxWddm_LegacyHybridSettings
+
+[AppleAgxWddm_LegacyHybridSettings]
+; Values left by the abandoned split/hybrid 0.1.115 experiment survive an
+; ordinary INF upgrade unless they are explicitly deleted.
+HKR,,RenderOnlyAdapter
+HKR,,UserModeDListDriverName
+
+[AppleAgxWddm_PostPolicy]
+; Official graphics sample ABI; Deivce is Microsoft's literal spelling.
+; This disables only the automatic ACPI fallback, not exact boot-framebuffer
+; containment. Unified NTAS0024 owns that resource and is the one
+; POST+display+render adapter; NTAS0070 is absent in this profile.
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers","DisableAutoAcpiPostDeivce",0x00010001,1
 
 [AppleAgxWddm_Driver]
 AppleAgxWddm.sys
 
 ; The UMD must be a catalogued member of this package: UserModeDriverName
 ; points at a file in the driver store, so the INF must CopyFiles it and the
-; CDF must cover it, or the package fails INF validation.
+; CDF must cover it, or the package fails INF validation. Only files that
+; actually ship may appear here (see [SourceDisksFiles]).
 [AppleAgxWddm_UMD]
-AuroraD3D11.dll,,,0
-AuroraD3D11_x86.dll,,,0
+AuroraD3D11Triton.dll,,,0
+dxvk_d3d11.dll,,,0
+dxvk_dxgi.dll,,,0
+vulkan_asahi.dll,,,0
+asahi_d3dkmt_icd.json,,,0
 
 [AppleAgxWddm_Device.NT.Services]
 AddService = AppleAgxWddm, 0x00000002, AppleAgxWddm_Service_Inst
@@ -138,10 +728,20 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 ;   AuroraD3D11_ec.dll      ARM64EC implementation, for x64-emulated apps
 ;   AuroraD3D11_x86.dll     separate x86 PE32 build, for WOW
 ;
-; Until the ARM64X/EC/x86 builds exist, only AuroraD3D11.dll is produced and the
-; _arm64/_ec/_x86 members are absent -- so an emulated app still gets no UMD,
-; but it gets that from a MISSING file rather than from a wrong-architecture
-; one, which fails cleanly and diagnosably instead of silently.
+; Until the ARM64X/EC/x86 builds exist, only AuroraD3D11.dll is produced.
+; CORRECTION, measured on J414s 2026-08-06: the earlier plan -- register the
+; _x86 name and let it fail as a missing file at UMD load -- is not reachable,
+; because putting the missing file in [SourceDisksFiles]/CopyFiles fails the
+; whole PACKAGE INSTALL first ("The system cannot find the file specified"
+; from pnputil, before any device ever started). "Fails cleanly at load time"
+; only applies to files the package does not try to copy. So while no x86
+; build exists, the WOW registration is DEFERRED ENTIRELY: no
+; UserModeDriverNameWow value is written. A 32-bit emulated app finds no WOW
+; UMD value and gets no UMD -- the same net result the missing-file plan
+; intended, without making the package uninstallable.
+; UserModeDriverNameWow is restored, naming AuroraD3D11_x86.dll, in the same
+; commit that first builds that DLL; tests/check-inf-umd-registration.py
+; enforces both sides of that contract.
 ;
 ; %13%\ (the DriverStore dirid) is used rather than a bare filename, matching
 ; the prior art. Note dirid 13 has NO WoW64 redirection, so the 32-bit UMD
@@ -159,10 +759,13 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 ; The two INFs must not diverge on this.
 ;
 [AppleAgxWddm_SoftwareDeviceSettings]
-HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll,%13%\AuroraD3D11.dll
-HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, %13%\AuroraD3D11_x86.dll,%13%\AuroraD3D11_x86.dll,%13%\AuroraD3D11_x86.dll
-; Render-only adapter: no display, so no VidPN-related settings are published.
-HKR,, RenderOnlyAdapter,     %REG_DWORD%,    1
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton
+HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll
+; UserModeDriverNameWow deliberately absent: no x86 UMD binary exists yet.
+; See the correction block above; check-inf-umd-registration.py fails the
+; build if this value names a file the package does not ship.
+; One physical adapter owns the panel and AGX. Do not publish RenderOnlyAdapter
+; or a hybrid dList: both were live-falsified and kept DWM on WARP.
 
 ; Start mode. 0 = disabled (StartDevice fails closed, no adapter is published),
 ; 1 = caps probe (inert adapter: answers capability queries, maps no MMIO,
@@ -174,13 +777,21 @@ HKR,, RenderOnlyAdapter,     %REG_DWORD%,    1
 ; tests/check-inf-umd-registration.py fails the build if this default changes.
 HKR,, AgxwStartMode,         %REG_DWORD%,    0
 
+; The Vulkan loader requires a full manifest path in this machine-wide key.
+; The JSON and ICD are copied beside the registered D3D11 UMD in DriverStore;
+; the JSON therefore uses the relative path `.\vulkan_asahi.dll`. Elevated
+; applications ignore loader environment overrides, so this registration is
+; part of the package contract rather than a developer-shell convenience.
+[AppleAgxWddm_VulkanIcd]
+HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,0
+
 [Strings]
 ProviderString           = "Aurora Silicon"
 StdMfg                   = "Aurora Silicon"
 DiskName                 = "Aurora Silicon AGX WDDM Installation Disk"
-AppleAgxWddm.DeviceDesc  = "Apple M2 Pro GPU (AGX, WDDM render miniport)"
+AppleAgxWddm.DeviceDesc  = "Apple M2 Pro GPU and Display (AGX/DCP WDDM)"
 AppleAgxWddm.ProbeDeviceDesc = "Apple AGX WDDM capability probe (no hardware)"
-AppleAgxWddm.SVCDESC     = "Apple AGX WDDM Render Miniport"
+AppleAgxWddm.SVCDESC     = "Apple AGX/DCP Full WDDM Miniport"
 
 REG_MULTI_SZ = 0x00010000
 REG_DWORD    = 0x00010001

@@ -20,11 +20,18 @@ _Static_assert(NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV >=
                    NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV <
                    NTASI_AIC2_T6020_CARRIER_MAX,
                "right-side xHCI published GSIV must stay in the carrier low range");
+_Static_assert(NTASI_AIC2_T6020_UART_PUBLISHED_GSIV >=
+                   NTASI_AIC2_T6020_CARRIER_MIN &&
+                   NTASI_AIC2_T6020_UART_PUBLISHED_GSIV <
+                   NTASI_AIC2_T6020_CARRIER_MAX,
+               "UART published GSIV must stay in the carrier low range");
 _Static_assert(NTASI_AIC2_T6020_XHCI_PHYSICAL_IRQ <
                    NTASI_AIC2_T6020_NR_IRQ &&
                    NTASI_AIC2_T6020_ANS_PHYSICAL_IRQ <
                    NTASI_AIC2_T6020_NR_IRQ &&
                    NTASI_AIC2_T6020_XHCI_RIGHT_PHYSICAL_IRQ <
+                   NTASI_AIC2_T6020_NR_IRQ &&
+                   NTASI_AIC2_T6020_UART_PHYSICAL_IRQ <
                    NTASI_AIC2_T6020_NR_IRQ,
                "fixed device aliases must name real T6020 AIC lines");
 _Static_assert(NTASI_AIC2_T6020_XHCI_PUBLISHED_GSIV !=
@@ -33,11 +40,23 @@ _Static_assert(NTASI_AIC2_T6020_XHCI_PUBLISHED_GSIV !=
                    NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV &&
                    NTASI_AIC2_T6020_ANS_PUBLISHED_GSIV !=
                    NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV &&
+                   NTASI_AIC2_T6020_UART_PUBLISHED_GSIV !=
+                   NTASI_AIC2_T6020_XHCI_PUBLISHED_GSIV &&
+                   NTASI_AIC2_T6020_UART_PUBLISHED_GSIV !=
+                   NTASI_AIC2_T6020_ANS_PUBLISHED_GSIV &&
+                   NTASI_AIC2_T6020_UART_PUBLISHED_GSIV !=
+                   NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV &&
                    NTASI_AIC2_T6020_XHCI_PHYSICAL_IRQ !=
                    NTASI_AIC2_T6020_ANS_PHYSICAL_IRQ &&
                    NTASI_AIC2_T6020_XHCI_PHYSICAL_IRQ !=
                    NTASI_AIC2_T6020_XHCI_RIGHT_PHYSICAL_IRQ &&
                    NTASI_AIC2_T6020_ANS_PHYSICAL_IRQ !=
+                   NTASI_AIC2_T6020_XHCI_RIGHT_PHYSICAL_IRQ &&
+                   NTASI_AIC2_T6020_UART_PHYSICAL_IRQ !=
+                   NTASI_AIC2_T6020_XHCI_PHYSICAL_IRQ &&
+                   NTASI_AIC2_T6020_UART_PHYSICAL_IRQ !=
+                   NTASI_AIC2_T6020_ANS_PHYSICAL_IRQ &&
+                   NTASI_AIC2_T6020_UART_PHYSICAL_IRQ !=
                    NTASI_AIC2_T6020_XHCI_RIGHT_PHYSICAL_IRQ,
                "fixed device aliases must be one-to-one");
 
@@ -121,6 +140,8 @@ size_t ntasi_aic2_t6020_m2_pro_aliases(
     out[1].physical_irq = NTASI_AIC2_T6020_ANS_PHYSICAL_IRQ;
     out[2].published_gsiv = NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV;
     out[2].physical_irq = NTASI_AIC2_T6020_XHCI_RIGHT_PHYSICAL_IRQ;
+    out[3].published_gsiv = NTASI_AIC2_T6020_UART_PUBLISHED_GSIV;
+    out[3].physical_irq = NTASI_AIC2_T6020_UART_PHYSICAL_IRQ;
     for (i = 0; i < NTASI_AIC2_T6020_FIXED_ALIAS_COUNT; ++i) {
         if (!ntasi_aic2_t6020_alias_is_disjoint_from_msi(
                 out[i].published_gsiv, out[i].physical_irq))
@@ -155,16 +176,16 @@ size_t ntasi_aic2_t6020_m2_pro_media_aliases(
     if (base != NTASI_AIC2_T6020_FIXED_ALIAS_COUNT)
         return 0;
 
-    out[3].published_gsiv = NTASI_AIC2_T6020_MCA_ADMAC_PUBLISHED_GSIV;
-    out[3].physical_irq = NTASI_AIC2_T6020_MCA_ADMAC_PHYSICAL_IRQ;
-    out[4].published_gsiv = NTASI_AIC2_T6020_MCA_CL0_PUBLISHED_GSIV;
-    out[4].physical_irq = NTASI_AIC2_T6020_MCA_CL0_PHYSICAL_IRQ;
-    out[5].published_gsiv = NTASI_AIC2_T6020_MCA_CL2_PUBLISHED_GSIV;
-    out[5].physical_irq = NTASI_AIC2_T6020_MCA_CL2_PHYSICAL_IRQ;
-    out[6].published_gsiv = NTASI_AIC2_T6020_MCA_I2C2_PUBLISHED_GSIV;
-    out[6].physical_irq = NTASI_AIC2_T6020_MCA_I2C2_PHYSICAL_IRQ;
-    out[7].published_gsiv = NTASI_AIC2_T6020_SIO_DART_PUBLISHED_GSIV;
-    out[7].physical_irq = NTASI_AIC2_T6020_SIO_DART_PHYSICAL_IRQ;
+    out[base + 0].published_gsiv = NTASI_AIC2_T6020_MCA_ADMAC_PUBLISHED_GSIV;
+    out[base + 0].physical_irq = NTASI_AIC2_T6020_MCA_ADMAC_PHYSICAL_IRQ;
+    out[base + 1].published_gsiv = NTASI_AIC2_T6020_MCA_CL0_PUBLISHED_GSIV;
+    out[base + 1].physical_irq = NTASI_AIC2_T6020_MCA_CL0_PHYSICAL_IRQ;
+    out[base + 2].published_gsiv = NTASI_AIC2_T6020_MCA_CL2_PUBLISHED_GSIV;
+    out[base + 2].physical_irq = NTASI_AIC2_T6020_MCA_CL2_PHYSICAL_IRQ;
+    out[base + 3].published_gsiv = NTASI_AIC2_T6020_MCA_I2C2_PUBLISHED_GSIV;
+    out[base + 3].physical_irq = NTASI_AIC2_T6020_MCA_I2C2_PHYSICAL_IRQ;
+    out[base + 4].published_gsiv = NTASI_AIC2_T6020_SIO_DART_PUBLISHED_GSIV;
+    out[base + 4].physical_irq = NTASI_AIC2_T6020_SIO_DART_PHYSICAL_IRQ;
 
     /*
      * The same set-level validation the fixed set gets.  A duplicate here
@@ -188,8 +209,8 @@ size_t ntasi_aic2_t6020_m2_pro_gpu_aliases(
     if (base != NTASI_AIC2_T6020_FIXED_ALIAS_COUNT)
         return 0;
 
-    out[3].published_gsiv = NTASI_AIC2_T6020_AGX_MAILBOX_PUBLISHED_GSIV;
-    out[3].physical_irq = NTASI_AIC2_T6020_AGX_MAILBOX_PHYSICAL_IRQ;
+    out[base].published_gsiv = NTASI_AIC2_T6020_AGX_MAILBOX_PUBLISHED_GSIV;
+    out[base].physical_irq = NTASI_AIC2_T6020_AGX_MAILBOX_PHYSICAL_IRQ;
 
     if (!ntasi_aic2_t6020_aliases_are_wellformed(
             out, NTASI_AIC2_T6020_GPU_ALIAS_COUNT))
@@ -207,15 +228,15 @@ size_t ntasi_aic2_t6020_m2_pro_media_gpu_aliases(
 
     /*
      * Media first, verbatim, so this table is a strict superset of the media
-     * one exactly as the media table is a strict superset of the fixed three.
+     * one exactly as the media table is a strict superset of the fixed four.
      * The boot USB controller's 37 -> 1274 stays first in all four variants.
      */
     base = ntasi_aic2_t6020_m2_pro_media_aliases(out, max_count);
     if (base != NTASI_AIC2_T6020_MEDIA_ALIAS_COUNT)
         return 0;
 
-    out[8].published_gsiv = NTASI_AIC2_T6020_AGX_MAILBOX_PUBLISHED_GSIV;
-    out[8].physical_irq = NTASI_AIC2_T6020_AGX_MAILBOX_PHYSICAL_IRQ;
+    out[base].published_gsiv = NTASI_AIC2_T6020_AGX_MAILBOX_PUBLISHED_GSIV;
+    out[base].physical_irq = NTASI_AIC2_T6020_AGX_MAILBOX_PHYSICAL_IRQ;
 
     /*
      * THIS is what replaced CSRT.aslc's #error.  The two feature sets used to

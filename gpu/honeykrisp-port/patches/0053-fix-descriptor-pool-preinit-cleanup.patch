@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Mon, 10 Aug 2026 02:18:00 -0400
+Subject: [PATCH] hk: avoid destroying an uninitialized descriptor heap
+
+The descriptor-pool BO allocation precedes util_vma_heap_init.  Calling the
+generic pool destructor when that allocation fails therefore passes a zeroed,
+never-initialized heap to util_vma_heap_finish.  On Windows this was captured
+as LogonUI crashing in util_vma_heap_finish after dxgkrnl allocation pressure
+made agx_bo_create fail.
+
+At this point the pool has no descriptor sets and owns no BO.  Free only the
+Vulkan object; the generic destructor remains correct for every path after
+the heap has been initialized.
+---
+ src/asahi/vulkan/hk_descriptor_set.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/asahi/vulkan/hk_descriptor_set.c b/src/asahi/vulkan/hk_descriptor_set.c
+--- a/src/asahi/vulkan/hk_descriptor_set.c
++++ b/src/asahi/vulkan/hk_descriptor_set.c
+@@ -491,7 +491,7 @@ hk_CreateDescriptorPool(VkDevice _device,
+    if (bo_size) {
+       pool->bo = agx_bo_create(&dev->dev, bo_size, 0, 0, "Descriptor pool");
+       if (!pool->bo) {
+-         hk_destroy_descriptor_pool(dev, pAllocator, pool);
++         vk_object_free(&dev->vk, pAllocator, pool);
+          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       }
+ 
+-- 
+2.50.1

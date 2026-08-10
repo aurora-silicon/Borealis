@@ -1,0 +1,193 @@
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.h b/src/asahi/vulkan/hk_cmd_buffer.h
+--- a/src/asahi/vulkan/hk_cmd_buffer.h
++++ b/src/asahi/vulkan/hk_cmd_buffer.h
+@@ -331,6 +331,13 @@ struct hk_timestamp_req {
+    uint32_t offset_B;
+ };
+ 
++#define HK_CS_MAX_ATTACHMENTS 16
++
++struct hk_cs_attachment {
++   uint64_t pointer;
++   uint64_t size;
++};
++
+ /*
+  * hk_cs represents a single control stream, to be enqueued either to the
+  * CDM or VDM for compute/3D respectively.
+@@ -383,6 +390,14 @@ struct hk_cs {
+       uint32_t calls, cmds, flushes, merged;
+    } stats;
+ 
++   /* Shader-written image ranges forwarded to firmware for the fragment
++    * command.  The kernel UAPI makes these hints optional, but omitting a
++    * known render target loses the range needed for cross-pipe cache
++    * management on bare-metal firmware.
++    */
++   struct hk_cs_attachment fragment_attachments[HK_CS_MAX_ATTACHMENTS];
++   uint32_t fragment_attachment_count;
++
+    /* Timestamp writes. Currently just compute end / fragment end. We could
+     * flesh this out later if we want finer info. (We will, but it's not
+     * required for conformance.)
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.c b/src/asahi/vulkan/hk_cmd_buffer.c
+--- a/src/asahi/vulkan/hk_cmd_buffer.c
++++ b/src/asahi/vulkan/hk_cmd_buffer.c
+@@ -779,12 +779,64 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                prog->b.workgroup);
+ }
+ 
++static void
++hk_cs_add_fragment_attachment(struct hk_cs *cs, struct hk_image_view *view)
++{
++   if (view == NULL)
++      return;
++
++   struct hk_image *image =
++      container_of(view->vk.image, struct hk_image, vk);
++
++   for (unsigned p = 0; p < view->plane_count; p++) {
++      unsigned plane = view->planes[p].image_plane;
++      uint64_t pointer = image->planes[plane].addr;
++      uint64_t size = image->planes[plane].layout.size_B;
++
++      if (pointer == 0 || size == 0 || pointer > UINT64_MAX - size)
++         continue;
++
++      bool duplicate = false;
++      for (unsigned i = 0; i < cs->fragment_attachment_count; i++) {
++         const struct hk_cs_attachment *att = &cs->fragment_attachments[i];
++         if (att->pointer == pointer && att->size == size) {
++            duplicate = true;
++            break;
++         }
++      }
++      if (duplicate)
++         continue;
++
++      /* The UAPI advertises 16 attachments on supported AGX firmware.  A
++       * larger bindless set is legal because these records are hints; retain
++       * the first unique ranges without making command recording fallible.
++       */
++      if (cs->fragment_attachment_count == HK_CS_MAX_ATTACHMENTS)
++         return;
++
++      cs->fragment_attachments[cs->fragment_attachment_count++] =
++         (struct hk_cs_attachment){.pointer = pointer, .size = size};
++   }
++}
++
++static void
++hk_cs_init_fragment_attachments(struct hk_cs *cs,
++                                struct hk_rendering_state *render)
++{
++   for (unsigned i = 0; i < render->color_att_count; i++)
++      hk_cs_add_fragment_attachment(cs, render->color_att[i].iview);
++
++   hk_cs_add_fragment_attachment(cs, render->depth_att.iview);
++   hk_cs_add_fragment_attachment(cs, render->stencil_att.iview);
++}
++
+ void
+ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+ {
+    struct hk_rendering_state *render = &cmd->state.gfx.render;
+    uint8_t *map = cs->current;
+ 
+    cs->tib = render->tilebuffer;
++   hk_cs_init_fragment_attachments(cs, render);
+ 
+    /* Assume this is not the first control stream of the render pass, so
+     * initially use the partial background/EOT program and ZLS control.
+diff --git a/src/asahi/vulkan/hk_queue.c b/src/asahi/vulkan/hk_queue.c
+--- a/src/asahi/vulkan/hk_queue.c
++++ b/src/asahi/vulkan/hk_queue.c
+@@ -323,15 +323,33 @@ queue_submit_looped(struct hk_device *dev, struct drm_asahi_submit *submit,
+       unsigned base_offs = offs;
+       unsigned cdm_count = 0, vdm_count = 0;
+ 
+-      /* We need to fix up the barriers since barriers are ioctl-relative */
+-      for (unsigned i = 0; i < count; ++i) {
++      /* We need to fix up the barriers since barriers are ioctl-relative.
++       * Synthetic attachment records do not count against the firmware
++       * command limit and must travel in the same ioctl as the following
++       * hardware command.
++       */
++      unsigned hardware_count = 0;
++      struct drm_asahi_cmd_header *first_hardware = NULL;
++      while (hardware_count < count) {
+          struct drm_asahi_cmd_header *cmd = (void *)(cmdbuf + offs);
+          offs += sizeof(*cmd) + cmd->size;
+ 
+-         if (cmd->cmd_type == DRM_ASAHI_CMD_RENDER)
++         if (cmd->cmd_type == DRM_ASAHI_SET_VERTEX_ATTACHMENTS ||
++             cmd->cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS ||
++             cmd->cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS) {
++            assert(cmd->vdm_barrier == DRM_ASAHI_BARRIER_NONE);
++            assert(cmd->cdm_barrier == DRM_ASAHI_BARRIER_NONE);
++            continue;
++         } else if (cmd->cmd_type == DRM_ASAHI_CMD_RENDER) {
+             vdm_count++;
+-         else if (cmd->cmd_type == DRM_ASAHI_CMD_COMPUTE)
++         } else {
++            assert(cmd->cmd_type == DRM_ASAHI_CMD_COMPUTE);
+             cdm_count++;
++         }
++
++         if (first_hardware == NULL)
++            first_hardware = cmd;
++         hardware_count++;
+ 
+          if (cmd->vdm_barrier != DRM_ASAHI_BARRIER_NONE) {
+             assert(cmd->vdm_barrier >= submitted_vdm);
+@@ -349,13 +366,11 @@ queue_submit_looped(struct hk_device *dev, struct drm_asahi_submit *submit,
+        * TODO: there might be a more performant way to do this.
+        */
+       if (last && !first) {
+-         struct drm_asahi_cmd_header *cmd = (void *)(cmdbuf + base_offs);
+-
+-         if (cmd->vdm_barrier == DRM_ASAHI_BARRIER_NONE)
+-            cmd->vdm_barrier = 0;
++         if (first_hardware->vdm_barrier == DRM_ASAHI_BARRIER_NONE)
++            first_hardware->vdm_barrier = 0;
+ 
+-         if (cmd->cdm_barrier == DRM_ASAHI_BARRIER_NONE)
+-            cmd->cdm_barrier = 0;
++         if (first_hardware->cdm_barrier == DRM_ASAHI_BARRIER_NONE)
++            first_hardware->cdm_barrier = 0;
+       }
+ 
+       bool has_in_syncs = first;
+@@ -817,7 +833,32 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
+       struct hk_cmd_buffer *cmdbuf =
+          (struct hk_cmd_buffer *)submit->command_buffers[i];
+ 
+       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
++         if (cs->type == HK_CS_VDM && cs->fragment_attachment_count) {
++            struct drm_asahi_attachment
++               attachments[HK_CS_MAX_ATTACHMENTS] = {0};
++
++            assert(cs->fragment_attachment_count <=
++                   dev->dev.params.max_attachments);
++            for (unsigned j = 0; j < cs->fragment_attachment_count; j++) {
++               attachments[j].pointer = cs->fragment_attachments[j].pointer;
++               attachments[j].size = cs->fragment_attachments[j].size;
++            }
++
++            struct drm_asahi_cmd_header attachment_header = {
++               .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
++               .size = sizeof(attachments[0]) *
++                       cs->fragment_attachment_count,
++               .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
++               .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
++            };
++
++            util_dynarray_append(&payload, attachment_header);
++            util_dynarray_append_array(
++               &payload, struct drm_asahi_attachment, attachments,
++               cs->fragment_attachment_count);
++         }
++
+          /* Barrier on previous command */
+          struct drm_asahi_cmd_header header =
+             agx_cmd_header(cs->type == HK_CS_CDM, nr_vdm, nr_cdm);

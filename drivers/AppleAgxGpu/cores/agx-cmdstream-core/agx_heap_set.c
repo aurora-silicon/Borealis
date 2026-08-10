@@ -371,6 +371,33 @@ int ntasi_agx_heap_garbage_snapshot(
     return NTASI_AGX_HEAP_SET_OK;
 }
 
+int ntasi_agx_heap_garbage_flush_required(
+    const struct ntasi_agx_heap_set *set,
+    const uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT],
+    bool *flush_required)
+{
+    uint32_t i;
+
+    if (set == NULL || required == NULL || flush_required == NULL)
+        return NTASI_AGX_HEAP_SET_ERR_ARGUMENT;
+    *flush_required = false;
+    for (i = 0; i < NTASI_AGX_HEAP_CLASS_COUNT; i++) {
+        const struct ntasi_agx_heap *heap = &set->heaps[i];
+        uint32_t used;
+        uint32_t free_nodes;
+
+        if (heap->active_count > NTASI_AGX_HEAP_MAX_NODES ||
+            heap->quarantine_count >
+                NTASI_AGX_HEAP_MAX_NODES - heap->active_count)
+            return NTASI_AGX_HEAP_SET_ERR_STATE;
+        used = heap->active_count + heap->quarantine_count;
+        free_nodes = NTASI_AGX_HEAP_MAX_NODES - used;
+        if (required[i] > free_nodes && heap->quarantine_count != 0u)
+            *flush_required = true;
+    }
+    return NTASI_AGX_HEAP_SET_OK;
+}
+
 int ntasi_agx_heap_garbage_collect(
     struct ntasi_agx_heap_set *set,
     const struct ntasi_agx_heap_garbage_snapshot *snapshot)

@@ -758,6 +758,139 @@ AppleBcmBtFixupLeExtAdvReportPhy(uint8_t *Data, size_t Length,
     return fixed;
 }
 
+/*
+ * Common gate for the two capability-claim strips below: is this frame a
+ * SUCCESSFUL Command Complete for `Opcode`, long enough to carry `ParamBytes`
+ * of return parameters after the status byte, with a self-consistent embedded
+ * length? Anything else must pass through byte-for-byte untouched -- the
+ * opcode is matched explicitly (both bytes) so no other Command Complete can
+ * ever be modified, and a failed reply (status != 0) is left alone because its
+ * return parameters are not valid data to edit.
+ */
+static int
+AppleBcmBtIsSuccessfulCommandComplete(const uint8_t *Data, size_t Length,
+                                      uint16_t Opcode, size_t ParamBytes)
+{
+    if (Data == NULL || Length < 6u + ParamBytes)
+        return 0;
+    if (Data[0] != APPLE_BCM_BT_HCI_EVT_COMMAND_COMPLETE)
+        return 0;
+    /* The embedded parameter length must describe exactly the bytes present
+     * -- the same rule every publishable event already satisfies. */
+    if ((size_t)Data[1] != Length - APPLE_BCM_BT_HCI_EVENT_HEADER_SIZE)
+        return 0;
+    /* Opcode LE16 at [3..4], matched explicitly on both bytes. */
+    if (Data[3] != (uint8_t)(Opcode & 0xffu) ||
+        Data[4] != (uint8_t)(Opcode >> 8))
+        return 0;
+    /* Status at [5]: only a SUCCESSFUL reply carries meaningful params. */
+    if (Data[5] != 0x00u)
+        return 0;
+    return 1;
+}
+
+/*
+ * THE BCM4388 FALSELY CLAIMS LE CODED PHY, AND LINUX HAS A CORE QUIRK FOR IT.
+ *
+ * hci_bcm4377.c:2521 sets `.broken_le_coded = true` for BCM4388 (:2506 for
+ * BCM4387, :2492 for BCM4378) and :2395-2396 raises HCI_QUIRK_BROKEN_LE_CODED,
+ * documented at include/net/bluetooth/hci.h:333-341: "When this quirk is set,
+ * LE Coded PHY shall not be used ... erroneously claim to support it but it
+ * causes problems with extended scanning". The commit that applied it to this
+ * silicon family (41e9cdea9c4a, "Bluetooth: hci_bcm4377: Mark bcm4378/bcm4387
+ * as BROKEN_LE_CODED") measured the failure: "claim to support LE Coded PHY
+ * but fail to pair (reliably) with BLE devices if it is enabled ... pairing
+ * appears to be completely broken".
+ *
+ * EFFECT IN THE LINUX CORE. le_coded_capable(dev) is `(dev->le_features[1] &
+ * HCI_LE_PHY_CODED) && !quirk` (hci_core.h:1984-1986, HCI_LE_PHY_CODED 0x08 at
+ * hci.h:643), so the quirked host never adds Coded to the default PHYs
+ * (hci_sync.c:4931-4936) and never sets LE_SCAN_PHY_CODED in
+ * LE_Set_Extended_Scan_Parameters (hci_sync.c:2996-3001). The controller is
+ * never asked to scan on the PHY it cannot deliver.
+ *
+ * WHY THE TRANSPORT DOES IT HERE. Windows has no quirk mechanism: BthPort
+ * selects extended-scan PHYs from the controller's own LE feature claims, and
+ * the claim travels in exactly one standard place -- the Command Complete for
+ * LE_Read_Local_Supported_Features (0x2003). Clearing the bit there produces
+ * the identical host behavior the reference produces. A host that never
+ * intended to use Coded PHY reads a byte it would have ignored; a host that
+ * did is stopped from driving the exact configuration upstream calls broken.
+ *
+ * WHY IT IS INTERESTING HERE. The Settings "Add a device" modal is the only
+ * Windows surface that starts LE EXTENDED scanning -- the precise surface this
+ * quirk exists for -- and it is the one surface still failing after 0.21.0.0
+ * proved the report frames themselves arrive clean. Every working surface
+ * (Control-Center pairing: classic ACL + plain HCI events) never touches Coded
+ * PHY.
+ *
+ * Frame layout, from the event code (same base as every validator above):
+ * [0]=0x0e [1]=plen [2]=num_pkts [3..4]=opcode LE [5]=status
+ * [6..13]=LE_Features[0..7]; byte 1 at [7], bit 0x08 = LE Coded PHY (spec bit
+ * 11). Operates in place on a caller-owned COPY; never point it at the DART
+ * arena.
+ */
+int
+AppleBcmBtMaskLeCodedPhyClaim(uint8_t *Data, size_t Length,
+                              uint32_t *RepliesSeen)
+{
+    size_t codedByte =
+        APPLE_BCM_BT_LE_FEATURES_OFFSET + APPLE_BCM_BT_LE_FEATURE_CODED_PHY_BYTE;
+
+    if (RepliesSeen != NULL)
+        *RepliesSeen = 0;
+    if (!AppleBcmBtIsSuccessfulCommandComplete(
+            Data, Length, APPLE_BCM_BT_HCI_OP_LE_READ_LOCAL_FEATURES,
+            8u /* LE_Features */))
+        return 0;
+    if (RepliesSeen != NULL)
+        *RepliesSeen = 1;
+    if ((Data[codedByte] & APPLE_BCM_BT_LE_FEATURE_CODED_PHY_MASK) == 0)
+        return 0;
+    Data[codedByte] &= (uint8_t)~APPLE_BCM_BT_LE_FEATURE_CODED_PHY_MASK;
+    return 1;
+}
+
+/*
+ * THE BCM4388 ALSO CLAIMS A BROKEN MWS TRANSPORT CONFIG IMPLEMENTATION.
+ *
+ * hci_bcm4377.c:2520 sets `.broken_mws_transport_config = true` for BCM4388;
+ * :2391-2392 raises HCI_QUIRK_BROKEN_MWS_TRANSPORT_CONFIG, and the core's
+ * mws_transport_config_capable() -- `(dev->commands[30] & 0x08) && !quirk`
+ * (hci_core.h:2080) -- then skips HCI_OP_GET_MWS_TRANSPORT_CONFIG during init
+ * (hci_sync.c:4810-4817). The claim the quirk suppresses reaches the host in
+ * the Command Complete for Read_Local_Supported_Commands (0x1002): octet 30
+ * bit 0x08 of the 64-octet Supported_Commands mask. BthPort reads that reply
+ * during its own init, so this IS a Windows-visible surface, and the analogous
+ * strip is to clear the bit there. A host that never issues the MWS command is
+ * unaffected; one that would have is spared a reply from an implementation the
+ * vendor marks broken. Not the modal's bug -- init demonstrably survives --
+ * ported for parity and counted so the record can say whether it ever fires.
+ *
+ * Frame layout: [0]=0x0e [1]=plen(0x44) [2]=num_pkts [3]=0x02 [4]=0x10
+ * [5]=status [6..69]=Supported_Commands[0..63]; octet 30 at [36], bit 0x08.
+ */
+int
+AppleBcmBtMaskMwsTransportConfigClaim(uint8_t *Data, size_t Length,
+                                      uint32_t *RepliesSeen)
+{
+    size_t mwsByte = APPLE_BCM_BT_LE_FEATURES_OFFSET +
+                     APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_OCTET;
+
+    if (RepliesSeen != NULL)
+        *RepliesSeen = 0;
+    if (!AppleBcmBtIsSuccessfulCommandComplete(
+            Data, Length, APPLE_BCM_BT_HCI_OP_READ_LOCAL_COMMANDS,
+            APPLE_BCM_BT_SUPPORTED_COMMANDS_OCTETS))
+        return 0;
+    if (RepliesSeen != NULL)
+        *RepliesSeen = 1;
+    if ((Data[mwsByte] & APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_MASK) == 0)
+        return 0;
+    Data[mwsByte] &= (uint8_t)~APPLE_BCM_BT_SUPPORTED_COMMANDS_MWS_MASK;
+    return 1;
+}
+
 uint8_t
 AppleBcmBtLatencyBucket(uint32_t Microseconds)
 {

@@ -6,13 +6,13 @@
 # Two winsys backends are buildable from this one tree, and which one you get
 # is an explicit choice, never a side effect:
 #
-#   agxkmd (DEFAULT)  patches 0004-0013 and 0015-0034.  The ICD opens the KMD's private
+#   agxkmd (DEFAULT)  patches 0004-0013, 0015-0034 and 0047-0049.  The ICD opens the KMD's private
 #                     \\.\AGXKMD ioctl node directly.  This is the
 #                     configuration that has enumerated a physical device on
 #                     J414s hardware ("Apple M2 Pro (G14S B1)", 2026-08-05),
 #                     and it needs only AppleAgxGpu.sys started.
 #
-#   d3dkmt            patches 0004-0016 and 0017-0034.  The ICD goes through dxgkrnl
+#   d3dkmt            patches 0004-0016 and 0017-0055 as selected below.  The ICD goes through dxgkrnl
 #                     (D3DKMTEnumAdapters2 / CreateAllocation2 /
 #                     SubmitCommand), so Vulkan and D3D would share one
 #                     allocator, one GPU VA regime and one handle namespace.
@@ -65,12 +65,12 @@ if [[ $uat_diag != 0 ]]; then patch_0017=", 0017 through 0029"; else patch_0017=
 case $winsys in
     agxkmd)
         out_component=honeykrisp-windows
-        patch_summary="0004 through 0008, 0010 through 0013, 0015, 0016$patch_0017, 0030 through 0034"
+        patch_summary="0004 through 0008, 0010 through 0013, 0015, 0016$patch_0017, 0030 through 0034, 0047 through 0049, 0051 through 0054"
         build_kind="Honeykrisp production ICD (private \\\\.\\AGXKMD ioctl node; no shim)"
         ;;
     d3dkmt)
         out_component=honeykrisp-d3dkmt-windows
-        patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0034"
+        patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0055"
         build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
             print -u2 "missing AppleAgxWddm contract core: $wddm_core"
@@ -191,7 +191,11 @@ if [[ $uat_diag != 0 ]]; then
     # tell "satisfied inline" from "never issued"), how every wait was
     # classified, every route that can signal a binary payload, and once, the
     # complete object state at the instant a wait was satisfied inline.
-    (cd "$scratch" && git apply "$port/patches/0028-wait-clause-forensics.patch")
+    # This patch deliberately uses exact, context-free replacements around
+    # blank-line boundaries so a formatter cannot corrupt unified-diff space
+    # prefixes again.  Removed lines still pin every replacement byte-for-byte.
+    (cd "$scratch" && git apply --unidiff-zero \
+        "$port/patches/0028-wait-clause-forensics.patch")
     # 0029 asks whether firmware ever did anything WITHOUT going through the
     # interrupt: 0027's drain counters all sit downstream of the mailbox ISR,
     # so they read zero together when the interrupt is what failed.
@@ -201,12 +205,103 @@ else
 fi
 if [[ $winsys == d3dkmt ]]; then
     (cd "$scratch" && git apply "$port/patches/0014-winsys-d3dkmt.patch")
+    # Resource-backed OPAQUE_WIN32 / OPAQUE_WIN32_KMT import/export. Kept
+    # D3DKMT-only: the private AGXKMD node has no dxgkrnl resource namespace.
+    (cd "$scratch" && git apply \
+        "$port/patches/0035-asahi-add-D3DKMT-Win32-external-memory.patch")
+    # D3DKMT reservations are 64 KiB-granular even though AGX binds native
+    # 16 KiB pages. Align only the Windows reservation envelope.
+    (cd "$scratch" && git apply \
+        "$port/patches/0036-align-D3DKMT-GPUVA-reservations.patch")
+    # Enumeration remains fail-closed, but NTAGX_ENUM_LOG=1 exposes the exact
+    # D3DKMT/identity boundary responsible for a skipped adapter.
+    (cd "$scratch" && git apply \
+        "$port/patches/0037-log-D3DKMT-adapter-admission.patch")
+    (cd "$scratch" && git apply \
+        "$port/patches/0038-log-D3DKMT-paging-queue-open.patch")
+    (cd "$scratch" && git apply \
+        "$port/patches/0039-log-D3DKMT-params-and-device-open.patch")
+    (cd "$scratch" && git apply \
+        "$port/patches/0040-log-D3DKMT-UpdateGpuVA-failure.patch")
+    # UpdateGpuVirtualAddress is synchronized against a real rendering
+    # context, never hContext=0 or the unrelated paging-queue fence.
+    (cd "$scratch" && git apply \
+        "$port/patches/0041-bind-GPUVA-updates-to-WDDM-context.patch")
+    # The dedicated VA context has no rendering signal to wait for. Skip only
+    # that input wait; the paging context still signals the monitored fence.
+    (cd "$scratch" && git apply \
+        "$port/patches/0042-use-nonblocking-GPUVA-interlock.patch")
+    # VidMm provides 64 KiB physical pages; the winsys pads allocation, VA and
+    # bind envelopes while AGX continues to address native 16 KiB subpages.
+    (cd "$scratch" && git apply \
+        "$port/patches/0043-use-64K-D3DKMT-allocation-pages.patch")
+    # A physical-device winsys and each logical-device winsys share dxgkrnl's
+    # process/adapter VA space. Reference the fixed reservations instead of
+    # colliding with the physical-device copy during vkCreateDevice.
+    (cd "$scratch" && git apply \
+        "$port/patches/0044-share-D3DKMT-GPUVA-reservations.patch")
+    # A Vulkan physical-device winsys and its logical-device winsys also share
+    # one dxgkrnl GPU-VA root. Keep one D3DKMT device/VM and give each winsys
+    # independent paging queues, contexts and fences beneath it.
+    (cd "$scratch" && git apply \
+        "$port/patches/0045-share-D3DKMT-device-per-adapter.patch")
+    # D3DKMT keeps a winsys object, not an NT HANDLE, in dev->hdev. Route the
+    # common successful agx_close_device boundary through the ordered winsys
+    # teardown so contexts and the shared dxgkrnl device are not process-exit
+    # leaks.
+    (cd "$scratch" && git apply \
+        "$port/patches/0046-close-D3DKMT-winsys-on-device-teardown.patch")
 fi
 (cd "$scratch" && git apply "$port/patches/0030-fix-meta-copy-descriptor-layout.patch")
 (cd "$scratch" && git apply "$port/patches/0031-propagate-windows-memory-map-failure.patch")
 (cd "$scratch" && git apply "$port/patches/0032-propagate-sync-wait-device-loss.patch")
 (cd "$scratch" && git apply "$port/patches/0033-fix-promoted-texture-state.patch")
 (cd "$scratch" && git apply "$port/patches/0034-return-device-open-errors.patch")
+# Honeykrisp knows its render targets even though the UAPI permits omitting
+# attachment hints. Forward those exact ranges so firmware can perform the
+# render-to-compute cache transition used by image-to-buffer copies. The patch
+# also keeps synthetic records with their following hardware command when the
+# default one-hardware-command submit splitter is active.
+(cd "$scratch" && git apply \
+    "$port/patches/0047-hk-fragment-attachment-hints.patch")
+# Make AGX_MESA_DEBUG=nopreamble truthful for Honeykrisp's internal meta
+# shaders as a bounded render-to-texture diagnostic. The production default is
+# unchanged; only the explicit debug option selects this path.
+(cd "$scratch" && git apply \
+    "$port/patches/0048-honor-nopreamble-for-internal-shaders.patch")
+(cd "$scratch" && git apply \
+    "$port/patches/0049-log-fragment-attachment-debug.patch")
+if [[ $winsys == d3dkmt ]]; then
+    (cd "$scratch" && git apply \
+        "$port/patches/0050-import-borrowed-local-D3DKMT-allocation.patch")
+fi
+# The AGX immediate iadd/imad shift is limited to 0..4. Keep the domain fast
+# path, but lower every other shift to the already-supported general BFI path
+# so malformed backend-specific NIR cannot abort shader compilation.
+(cd "$scratch" && git apply \
+    "$port/patches/0051-lower-out-of-domain-imadshl.patch")
+# ST_VARY stores a 32-bit UVS component. NIR may retain a 16-bit mediump
+# producer behind a logically 32-bit output, so perform the type-correct
+# upconversion before creating the native store instruction.
+(cd "$scratch" && git apply \
+    "$port/patches/0052-upconvert-16bit-uvs-outputs.patch")
+# Descriptor-pool BO allocation happens before the VMA heap is initialized.
+# Its failure path must free the bare Vulkan object instead of invoking the
+# normal destructor on an uninitialized heap (captured as a LogonUI crash).
+(cd "$scratch" && git apply \
+    "$port/patches/0053-fix-descriptor-pool-preinit-cleanup.patch")
+# The parallel-copy lowering context is a fixed ~64 KiB structure.  Leaving it
+# automatic makes DWM's shader-compilation thread fault in __chkstk before the
+# first desktop shader is emitted; its lifetime is one lowering invocation.
+(cd "$scratch" && git apply \
+    "$port/patches/0054-heap-agx-parallel-copy-context.patch")
+
+# VidMm enforces W^X. Generic RW BO capabilities must become RX once the BO
+# is placed in Honeykrisp's dedicated USC executable VA window.
+if [[ $winsys == d3dkmt ]]; then
+    (cd "$scratch" && git apply \
+        "$port/patches/0055-map-USC-read-execute-on-D3DKMT.patch")
+fi
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {
     print -u2 "libagx src/asahi include fix was not applied"
@@ -231,6 +326,16 @@ if [[ $winsys == d3dkmt ]]; then
     rg -Fq 'agx_d3dkmt_enumerate_adapters' \
         "$scratch/src/asahi/vulkan/hk_physical_device_win.c" || {
         print -u2 "0014 applied but enumeration is not D3DKMT-shaped"
+        exit 3
+    }
+    rg -Fq '.KHR_external_memory_win32 = true' \
+        "$scratch/src/asahi/vulkan/hk_physical_device.c" || {
+        print -u2 "D3DKMT build does not advertise Win32 external memory"
+        exit 3
+    }
+    rg -Fq 'agx_d3dkmt_bo_import_external' \
+        "$scratch/src/asahi/vulkan/hk_device_memory.c" || {
+        print -u2 "D3DKMT build is missing resource-backed external import"
         exit 3
     }
 else

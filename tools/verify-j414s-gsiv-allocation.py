@@ -56,12 +56,13 @@ SHIPPED_ALIASES = [
     (37, 1274, "XHC1 left / boot USB"),
     (38, 1832, "ANS / NVMe"),
     (39, 1292, "XHC2 right"),
+    (47, 1198, "COM0 debug UART"),
 ]
 
 # Emitted into the "m2-pro-media" CSRT, which the Mu media profile selects.
-# The ordinary "m2-pro" CSRT keeps only the three entries above and stays
-# byte-for-byte unchanged, so a build without the media flag is untouched on
-# disk. These are live allocations, not reservations.
+# The ordinary "m2-pro" CSRT keeps only the four entries above. COM0 is fixed
+# because the debug UART is published by every J414s profile. These are live
+# allocations, not reservations.
 MEDIA_ALIASES = [
     (40, 1218, "admac-sio (IRQ output index 1)"),
     (41, 1211, "mca0 - I/V sense cluster"),

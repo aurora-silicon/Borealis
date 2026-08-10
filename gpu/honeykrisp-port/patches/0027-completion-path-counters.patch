@@ -72,13 +72,15 @@ index a67bced..8365495 100644
  #include "kmd_diag.h"
  #include "util/macros.h"
 +#include "util/simple_mtx.h"
-
+-
++
  /*
   * Cross-check the "byte-identical mirror" claim this file relies on
 @@ -782,6 +783,187 @@ ntagx_submit_verify(struct agx_device *dev)
     }
  }
-
+-
++
 +/*
 + * ---------------------------------------------------------------------------
 + * The completion-path counter readout.
@@ -263,10 +265,11 @@ index a67bced..8365495 100644
  static int
  win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             struct agx_submit_virt *virt)
-@@ -817,6 +999,17 @@ win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -817,5 +999,16 @@ win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
     if (submit_ret == 0)
        ntagx_submit_verify(dev);
-
+-
++
 +   /*
 +    * The BEFORE half of the bracket. Nothing of this submission has completed
 +    * yet -- the submit ioctl returns as soon as the work is enqueued to the
@@ -280,7 +283,6 @@ index a67bced..8365495 100644
 +
     return submit_ret;
  }
-
 @@ -905,5 +1098,8 @@ agx_win_open_device(struct agx_device *dev, void *hdev)
     dev->hdev = hdev;
     dev->is_virtio = false;
@@ -297,7 +299,8 @@ index 2603782..207e4d5 100644
 @@ -74,6 +74,35 @@ bool agx_win_open_device(struct agx_device *dev, void *hdev);
   */
  int ntagx_ioctl(void *hdev, uint32_t drm_cmd, void *req);
-
+-
++
 +/*
 + * NTAGX_FENCE_LOG=1 -- the completion-path counter readout.
 + *
@@ -334,8 +337,7 @@ diff --git a/src/asahi/lib/agx_sync_win.c b/src/asahi/lib/agx_sync_win.c
 index 8efd691..c2d4537 100644
 --- a/src/asahi/lib/agx_sync_win.c
 +++ b/src/asahi/lib/agx_sync_win.c
-@@ -144,6 +144,24 @@ ntagx_syncobj_wait(struct util_sync_provider *p, uint32_t *handles,
-
+@@ -145,4 +145,22 @@ ntagx_syncobj_wait(struct util_sync_provider *p, uint32_t *handles,
     int ret =
        ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_WAIT, &req);
 +
@@ -358,9 +360,7 @@ index 8efd691..c2d4537 100644
 +
     if (ret)
        return ret;
-
-@@ -211,6 +229,13 @@ ntagx_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
-
+@@ -212,4 +230,11 @@ ntagx_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
     int ret = ntagx_ioctl(ntagx_hdev(p),
                            NTASI_KMD_UAPI_IOCTL_SYNCOBJ_TIMELINE_WAIT, &req);
 +

@@ -40,8 +40,32 @@ port=$(dirname "$here")
 project_dir=$(dirname "$(dirname "$port")")
 wddm_core=${AGXW_CONTRACT_CORE:-$project_dir/drivers/AppleAgxWddm/core}
 patch=$port/patches/0014-winsys-d3dkmt.patch
+external_patch=$port/patches/0035-asahi-add-D3DKMT-Win32-external-memory.patch
+reservation_patch=$port/patches/0036-align-D3DKMT-GPUVA-reservations.patch
+close_patch=$port/patches/0046-close-D3DKMT-winsys-on-device-teardown.patch
+attachment_patch=$port/patches/0047-hk-fragment-attachment-hints.patch
+nopreamble_patch=$port/patches/0048-honor-nopreamble-for-internal-shaders.patch
+attachment_log_patch=$port/patches/0049-log-fragment-attachment-debug.patch
+local_allocation_patch=$port/patches/0050-import-borrowed-local-D3DKMT-allocation.patch
+imadshl_patch=$port/patches/0051-lower-out-of-domain-imadshl.patch
+uvs_patch=$port/patches/0052-upconvert-16bit-uvs-outputs.patch
+descriptor_pool_patch=$port/patches/0053-fix-descriptor-pool-preinit-cleanup.patch
+parallel_copy_patch=$port/patches/0054-heap-agx-parallel-copy-context.patch
+usc_wx_patch=$port/patches/0055-map-USC-read-execute-on-D3DKMT.patch
 
 [ -f "$patch" ] || { echo "missing $patch" >&2; exit 2; }
+[ -f "$external_patch" ] || { echo "missing $external_patch" >&2; exit 2; }
+[ -f "$reservation_patch" ] || { echo "missing $reservation_patch" >&2; exit 2; }
+[ -f "$close_patch" ] || { echo "missing $close_patch" >&2; exit 2; }
+[ -f "$attachment_patch" ] || { echo "missing $attachment_patch" >&2; exit 2; }
+[ -f "$nopreamble_patch" ] || { echo "missing $nopreamble_patch" >&2; exit 2; }
+[ -f "$attachment_log_patch" ] || { echo "missing $attachment_log_patch" >&2; exit 2; }
+[ -f "$local_allocation_patch" ] || { echo "missing $local_allocation_patch" >&2; exit 2; }
+[ -f "$imadshl_patch" ] || { echo "missing $imadshl_patch" >&2; exit 2; }
+[ -f "$uvs_patch" ] || { echo "missing $uvs_patch" >&2; exit 2; }
+[ -f "$descriptor_pool_patch" ] || { echo "missing $descriptor_pool_patch" >&2; exit 2; }
+[ -f "$parallel_copy_patch" ] || { echo "missing $parallel_copy_patch" >&2; exit 2; }
+[ -f "$usc_wx_patch" ] || { echo "missing $usc_wx_patch" >&2; exit 2; }
 [ -f "$wddm_core/agxw_contract.c" ] || {
     echo "missing AppleAgxWddm contract core at $wddm_core" >&2
     exit 2
@@ -59,11 +83,113 @@ trap cleanup EXIT HUP INT TERM
 # skipping the entire suite.
 mkdir -p "$out/src"
 git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$external_patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$reservation_patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$local_allocation_patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$usc_wx_patch"
 src=$out/src/asahi/lib
 [ -f "$src/agx_d3dkmt_core.c" ] || {
     echo "failed to extract the winsys sources from $patch" >&2
     exit 3
 }
+
+# Successful logical- and physical-device destruction both converge on
+# agx_close_device.  The D3DKMT backend must close its winsys there instead of
+# treating the winsys pointer as an NT HANDLE and relying on process cleanup.
+grep -Fq 'dev->ops.simple_ioctl == agx_device_d3dkmt_ops.simple_ioctl' \
+    "$close_patch"
+grep -Fq 'agx_d3dkmt_close_device(dev);' "$close_patch"
+grep -Fq '0046-close-D3DKMT-winsys-on-device-teardown.patch' \
+    "$port/build-windows.sh"
+
+# Render targets are known precisely at command-record time. Keep their
+# firmware attachment hints adjacent to the VDM command, including through
+# the default one-hardware-command submit splitter.
+grep -Fq 'hk_cs_init_fragment_attachments(cs, render);' "$attachment_patch"
+grep -Fq '.cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS' "$attachment_patch"
+grep -Fq 'while (hardware_count < count)' "$attachment_patch"
+grep -Fq 'first_hardware->vdm_barrier' "$attachment_patch"
+grep -Fq '0047-hk-fragment-attachment-hints.patch' \
+    "$port/build-windows.sh"
+
+# The explicit compiler diagnostic must cover internal IMG2BUF shaders; the
+# default compilation path is unchanged when AGX_MESA_DEBUG is absent.
+grep -Fq 'preamble_size && !(agx_compiler_debug & AGX_DBG_NOPREAMBLE)' \
+    "$nopreamble_patch"
+grep -Fq '0048-honor-nopreamble-for-internal-shaders.patch' \
+    "$port/build-windows.sh"
+grep -Fq 'AGX_DBG_RESOURCE' "$attachment_log_patch"
+grep -Fq 'HK_FRAGMENT_ATTACHMENTS count=%u' "$attachment_log_patch"
+grep -Fq '0049-log-fragment-attachment-debug.patch' \
+    "$port/build-windows.sh"
+grep -Fq 'if (record->borrowed)' "$local_allocation_patch"
+grep -Fq 'agx_d3dkmt_bo_import_local' "$local_allocation_patch"
+grep -Fq 'AGX_D3DKMT_LOCAL_ALLOCATION_TAG' "$local_allocation_patch"
+grep -Fq '0050-import-borrowed-local-D3DKMT-allocation.patch' \
+    "$port/build-windows.sh"
+
+# A backend-specific NIR intrinsic is an optimization contract, not a license
+# to terminate a system process.  Shifts 0..4 retain the immediate encoding;
+# nonconstant and out-of-domain constants must converge on the general BFI
+# lowering before the packer's always-live assertion.
+grep -Fq 'if (!constant_shift || shift > 4)' "$imadshl_patch"
+grep -Fq 's2 = agx_bfi(b, agx_immediate(0), s2, s3, 0);' \
+    "$imadshl_patch"
+grep -Fq 'shift = 0;' "$imadshl_patch"
+grep -Fq 'assert(shift <= 4 && "domain restriction on the input NIR");' \
+    "$imadshl_patch"
+grep -Fq '0051-lower-out-of-domain-imadshl.patch' \
+    "$port/build-windows.sh"
+
+# Native ST_VARY accepts only a 32-bit value.  Preserve already-32-bit output
+# values and use the logical store_output source type to upconvert every
+# 16-bit mediump producer before the backend-specific intrinsic is created.
+grep -Fq 'if (value->bit_size == 32)' "$uvs_patch"
+grep -Fq 'assert(value->bit_size == 16);' "$uvs_patch"
+grep -Fq 'nir_alu_type_get_base_type(nir_intrinsic_src_type(intr))' \
+    "$uvs_patch"
+grep -Fq 'nir_convert_to_bit_size(b, value, type, 32)' "$uvs_patch"
+grep -Fq 'value = upconvert_uvs_value(b, intr, value);' "$uvs_patch"
+grep -Fq '0052-upconvert-16bit-uvs-outputs.patch' \
+    "$port/build-windows.sh"
+
+# agx_bo_create can fail before util_vma_heap_init.  The pre-init path owns no
+# BO or descriptor set and must not enter the generic destructor, whose first
+# action is util_vma_heap_finish on an initialized heap.
+grep -Fq 'vk_object_free(&dev->vk, pAllocator, pool);' \
+    "$descriptor_pool_patch"
+if grep -Eq '^\+[[:space:]]*hk_destroy_descriptor_pool\(' \
+    "$descriptor_pool_patch"; then
+    echo "descriptor-pool allocation failure still calls generic destroy" >&2
+    exit 3
+fi
+grep -Fq '0053-fix-descriptor-pool-preinit-cleanup.patch' \
+    "$port/build-windows.sh"
+
+# DWM has substantially less than 64 KiB of stack available when DXVK asks
+# Honeykrisp to compile its first desktop shader.  The backend's register-wide
+# parallel-copy scratch context must therefore be heap-owned and freed at the
+# same function boundary; the old automatic _ctx deterministically faults in
+# ARM64 __chkstk.
+grep -Fq 'struct copy_ctx *ctx = calloc(1, sizeof(*ctx));' \
+    "$parallel_copy_patch"
+grep -Fq 'UNREACHABLE("failed to allocate parallel-copy context");' \
+    "$parallel_copy_patch"
+grep -Fq 'free(ctx);' "$parallel_copy_patch"
+if grep -Eq '^\+[[:space:]]*struct copy_ctx _ctx' "$parallel_copy_patch"; then
+    echo "parallel-copy context remains stack allocated" >&2
+    exit 3
+fi
+grep -Fq '0054-heap-agx-parallel-copy-context.patch' \
+    "$port/build-windows.sh"
+
+# Windows materializes a writable executable request as NoExecute.  The USC
+# VA policy is already the source of executability, so it must also remove GPU
+# write access before D3DKMTUpdateGpuVirtualAddress reaches VidMm.
+grep -Fq 'prot &= ~AGX_KMT_GPUVA_PROT_WRITE;' "$usc_wx_patch"
+grep -Fq 'drv &= ~(uint64_t)AGXW_VAPROT_WRITE_ONLY;' "$usc_wx_patch"
+grep -Fq '0055-map-USC-read-execute-on-D3DKMT.patch' \
+    "$port/build-windows.sh"
 
 compiler=${CC:-cc}
 sanitizer=${SANITIZER_CC:-clang}

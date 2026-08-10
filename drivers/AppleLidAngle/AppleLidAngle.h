@@ -63,6 +63,7 @@
 
 #include "AppleLidAngleCore.h"
 #include "AppleLidAngleHidCore.h"
+#include "AppleLidAngleIoctl.h"
 #include "AppleLidAngleTelemetry.h"
 
 /*
@@ -242,6 +243,8 @@ EVT_WDF_TIMER AppleLidAngleEvtPollTimer;
 VOID AppleLidAngleStageReached(PNTASI_LAS_ADAPTER Adapter,
                                enum apple_lid_angle_stage Stage);
 VOID AppleLidAnglePublishTelemetry(PNTASI_LAS_ADAPTER Adapter, BOOLEAN Force);
+
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppleLidAngleEvtIoDeviceControl;
 
 EVT_WDF_DRIVER_DEVICE_ADD       AppleLidAngleEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE AppleLidAngleEvtPrepareHardware;

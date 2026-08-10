@@ -81,20 +81,65 @@
  * STATUS_NOT_SUPPORTED, when nothing matches.  A filter that narrows that mask
  * guarantees a mismatch.
  *
- * THE PROBLEM THIS DRIVER STILL HAS TO SOLVE
- * ------------------------------------------
- * With the filter attached, sdbus fails START with STATUS_DEVICE_NOT_READY
- * (0xC00000A3), whose only reachable source in the shipped image is the
- * exhaustion exit of a bounded card-level retry loop (sdbus.sys .text+0x37dc
- * compares a counter against 100; .text+0x3808 loads the 0xC00000A3 literal at
- * .text+0x3aa4).  README.md section 9.1 predicted this shape in advance:
- * Linux's gli_probe_slot_gl9755() sets PECONF (PCI config 0x44) bits 30/31
+ * WHAT 0.8.0.0 CHANGED, AND WHY
+ * -----------------------------
+ * The 0.7.0.0 capture is in.  MEASURED, from the live driver software key of
+ * PCI\VEN_17A0&DEV_9755&SUBSYS_975517A0&REV_01\4&25E88142&0&0008:
+ *
+ *   flags 0x13ff        DRIVER_ENTRY|ADD_DEVICE|HW_ID_MATCHED|ATTACHED|
+ *                       START_SEEN|START_COMPLETED|both lists|both descriptors|
+ *                       BUS_INTERFACE.  LOWER_IS_PDO is CLEAR, so sdbus really
+ *                       is the function driver underneath this filter.
+ *   raw_decision 6      REWRITE; raw flags 3 = LATCHED|MESSAGE; group 0
+ *   rewrite_applied 0   STATUS_SUCCESS.  rewrite_reverted 0.
+ *   lower_start_status  0xC00000A3.
+ *
+ * So THE RAW-GROUP REWRITE WORKS.  sdbus is past the gate at 0x140040adc that
+ * this driver was written for -- the status is no longer 0xC0000001 -- and the
+ * remaining failure is a different one, further into sdbus's start path.
+ *
+ * WHAT 0xC00000A3 ACTUALLY IS.  Not a card-level retry loop; that claim was in
+ * this comment and in AppleSdhcTelemetry.h and it is wrong.  The literal
+ * occurs seven times in the shipped ARM64 sdbus.sys and six of them are the
+ * exhaustion exit of a 100-iteration poll of an SD HOST CONTROLLER register:
+ * .text+0x37dc/+0x3808 after writing 0x02 and then 0x04 to register 0x2F
+ * (SOFTWARE RESET: bit 1 SRST_CMD, bit 2 SRST_DAT) and polling those bits
+ * clear, and .text+0x1c83c after polling bit 1 of register 0x2C (CLOCK
+ * CONTROL: INTERNAL CLOCK STABLE).  Both go through sdbus's MMIO accessors at
+ * .text+0x3050/+0x3158/+0x17160, which take the mapped register base from its
+ * device extension +0x228 -- filled by MmMapIoSpaceEx over the
+ * CmResourceTypeMemory descriptor whose ordinal matches the slot number, at
+ * .text+0x1e0cc and .text+0x30e5c.  No card can influence either register.
+ *
+ * That leaves exactly three candidates, and they are indistinguishable from
+ * the status alone:
+ *
+ *   (a) the BAR was never mapped for the slot sdbus was starting.  The byte
+ *       reader returns a hardcoded 0xFF when +0x228 is NULL (.text+0x30b4),
+ *       0xFF has SRST_CMD set, and the poll cannot terminate.  The way this
+ *       happens with one granted BAR is a SLOT INFORMATION register (PCI
+ *       config 0x40) claiming more than one slot, so read that first.
+ *   (b) the BAR was mapped and reads come back all-ones -- the same symptom,
+ *       from the fabric rather than from a NULL pointer.
+ *   (c) the BAR was mapped, reads are real, and the controller genuinely does
+ *       not complete a software reset.
+ *
+ * ONE MEASUREMENT SEPARATES ALL THREE: read the SDHCI register block.  0.7.0.0
+ * could not, because AppleSdhcSampleAperture refuses the sample unless sdbus's
+ * START SUCCEEDED -- which on this devnode it never has.
+ * NtasiSdhcSampleApertureOnFailedStart lifts that one gate and raises the
+ * liveness bar behind it from "permits_aperture" to "exactly OK"; see
+ * APPLE_SDHC_POLICY_SAMPLE_MMIO_ON_FAILED_START.  Read
+ * sdhci_capabilities_low/high and sdhci_slot_int_version: all-ones is (b),
+ * plausible values are (c), and mmio_read_status still refusing is (a) or a
+ * device that changed state.
+ *
+ * THE PECONF REPAIR IS UNCHANGED AND STAYS OFF.  Linux's
+ * gli_probe_slot_gl9755() sets PECONF (PCI config 0x44) bits 30/31
  * INVERT_CD/INVERT_WP from the device tree, Apple's ADT and Asahi's
  * t600x-j314-j316.dtsi both ask for them, and nothing in the Windows stack
- * writes them -- so an empty slot reports a card, and a card that is not there
- * never answers.  The repair is implemented here, gated behind
- * NtasiSdhcInvertCardDetect AND the liveness ladder, so it can be tested on a
- * boot the operator chooses to spend rather than on every boot.
+ * writes them -- so an empty slot reports a card.  That will matter once the
+ * controller starts.  It is not what a software-reset poll is failing on.
  *
  * WHY THIS IS SAFE
  * ----------------
@@ -235,6 +280,9 @@ static ULONG AppleSdhcReadPolicy(_In_ PDEVICE_OBJECT Pdo)
         policy |= APPLE_SDHC_POLICY_PROBE_EXTENDED_CONFIG;
     if (AppleSdhcReadDword(key, APPLE_SDHC_VALUE_SAMPLE_MMIO, 0u) != 0u)
         policy |= APPLE_SDHC_POLICY_SAMPLE_MMIO;
+    if (AppleSdhcReadDword(key, APPLE_SDHC_VALUE_SAMPLE_MMIO_FAILED_START,
+                           0u) != 0u)
+        policy |= APPLE_SDHC_POLICY_SAMPLE_MMIO_ON_FAILED_START;
     if (AppleSdhcReadDword(key, APPLE_SDHC_VALUE_INVERT_CD, 0u) != 0u)
         policy |= APPLE_SDHC_POLICY_INVERT_CARD_DETECT;
     if (AppleSdhcReadDword(key, APPLE_SDHC_VALUE_PIN_AFFINITY, 0u) != 0u)
@@ -252,6 +300,15 @@ static ULONG AppleSdhcReadPolicy(_In_ PDEVICE_OBJECT Pdo)
         policy &= ~(APPLE_SDHC_POLICY_PROBE_EXTENDED_CONFIG |
                     APPLE_SDHC_POLICY_SAMPLE_MMIO |
                     APPLE_SDHC_POLICY_INVERT_CARD_DETECT);
+    /*
+     * Likewise: "sample the aperture even though START failed" is a relaxation
+     * of the aperture gate, not a second way to reach it.  With
+     * NtasiSdhcSampleAperture clear there is no sample to relax, and resolving
+     * that here means AppleSdhcSampleAperture's first gate stays the single
+     * place the sample can be switched off.
+     */
+    if ((policy & APPLE_SDHC_POLICY_SAMPLE_MMIO) == 0u)
+        policy &= ~APPLE_SDHC_POLICY_SAMPLE_MMIO_ON_FAILED_START;
 
     ZwClose(key);
     return policy;
@@ -383,6 +440,50 @@ static VOID AppleSdhcPublishTelemetry(_In_ PAPPLE_SDHC_FILTER_EXTENSION Ext)
     AppleSdhcWriteDword(key, L"NtasiSdhcHardwareAccess",
                         record->hardware_access_flags);
     AppleSdhcWriteDword(key, L"NtasiSdhcLiveness", record->liveness);
+    /*
+     * 0.9.0.0.  The width verdict is the single value this whole package now
+     * exists to produce, and until this change it was reachable only by
+     * decoding the REG_BINARY record -- the INF's own changelog claimed the
+     * filter "publishes NtasiSdhcWidthVerdict" while nothing wrote it.  The
+     * three raw samples go with it: a verdict without the numbers it was
+     * derived from cannot be re-checked, and NtasiSdhcHardwareAccess bit
+     * APPLE_SDHC_HW_APERTURE_READ (0x100) is what says whether they were
+     * sampled at all.  A zero here with that bit clear means "not probed",
+     * NOT "probed and read zero".
+     */
+    AppleSdhcWriteDword(key, L"NtasiSdhcWidthVerdict",
+                        record->sdhci_width_verdict);
+    /*
+     * 0.10.0.0.  WHY THE SAMPLE DID OR DID NOT HAPPEN, discretely.  The width
+     * verdict alone cannot distinguish "probed, and the device answered
+     * consistently" from "never probed", and the five gates in
+     * AppleSdhcSampleAperture refuse for five different reasons that need
+     * different fixes.  mmio_read_status names which gate refused
+     * (enum apple_sdhc_mmio_read_status: 1 = read, 4 = decode disabled,
+     * 5 = no config access, 8 = disabled by policy, 11 = failed-start liveness),
+     * liveness_at_aperture is the fresh ladder verdict it refused on
+     * (9 = OK is the only value the failed-start path accepts), and the command
+     * word is the direct evidence -- bit 1 clear is Memory Space Enable off,
+     * which is the single most likely reason this probe returns nothing.
+     */
+    AppleSdhcWriteDword(key, L"NtasiSdhcMmioReadStatus",
+                        record->mmio_read_status);
+    AppleSdhcWriteDword(key, L"NtasiSdhcLivenessAtAperture",
+                        record->liveness_at_aperture);
+    AppleSdhcWriteDword(key, L"NtasiSdhcCommandStatusAtAperture",
+                        record->config_command_status_at_aperture);
+    AppleSdhcWriteDword(key, L"NtasiSdhcVendorDeviceAtAperture",
+                        record->config_vendor_device_at_aperture);
+    AppleSdhcWriteDword(key, L"NtasiSdhcClockControlU32",
+                        record->sdhci_clock_control);
+    AppleSdhcWriteDword(key, L"NtasiSdhcClockControlU16",
+                        record->sdhci_clock_control_u16);
+    AppleSdhcWriteDword(key, L"NtasiSdhcSoftwareResetU8",
+                        record->sdhci_software_reset_u8);
+    AppleSdhcWriteDword(key, L"NtasiSdhcCapabilitiesU32",
+                        record->sdhci_capabilities_low);
+    AppleSdhcWriteDword(key, L"NtasiSdhcCapabilitiesU16",
+                        record->sdhci_capabilities_u16);
     ZwClose(key);
 }
 
@@ -855,11 +956,16 @@ static VOID AppleSdhcSampleConfigSpace(
  * HAVE IT:
  *
  *   1. NtasiSdhcSampleAperture must be set.  It defaults to 0.
- *   2. sdbus's START must have SUCCEEDED.  This is the one that matters most:
+ *   2. sdbus's START must have SUCCEEDED -- unless
+ *      NtasiSdhcSampleApertureOnFailedStart is ALSO set, which is new in
+ *      0.8.0.0 and is what makes the failing case measurable at all.
  *      0.6.0.0 read the aperture on the FAILING path, which is exactly when
  *      the device may have been dropped to D3hot with its BAR unrouted.  A
  *      successful start is also positive proof that sdbus itself just mapped
- *      and read this same register block.
+ *      and read this same register block.  When the opt-in relaxes this gate,
+ *      gate 3 below is tightened from "permits_aperture" to "exactly OK", so
+ *      the evidence required goes up rather than down: 0.6.0.0's defect was
+ *      reading with a STALE sample, not reading after a failure.
  *   3. A FRESH liveness re-probe, taken now rather than before the IRP went
  *      down.  0.6.0.0 judged memory decode from a sample that was stale by
  *      precisely the window in which the device could have changed state.
@@ -882,7 +988,9 @@ static VOID AppleSdhcSampleAperture(_In_ PAPPLE_SDHC_FILTER_EXTENSION Extension,
         record->mmio_read_status = AppleSdhcMmioDisabledByPolicy;
         return;
     }
-    if (!StartSucceeded) {
+    if (!StartSucceeded &&
+        (record->policy_flags &
+         APPLE_SDHC_POLICY_SAMPLE_MMIO_ON_FAILED_START) == 0u) {
         record->mmio_read_status = AppleSdhcMmioRefusedStartFailed;
         return;
     }
@@ -919,6 +1027,22 @@ static VOID AppleSdhcSampleAperture(_In_ PAPPLE_SDHC_FILTER_EXTENSION Extension,
                  record->liveness_at_aperture);
         return;
     }
+    /*
+     * On the FAILED-start path the bar is raised: nothing short of a clean
+     * NTASI_SDHC_LIVENESS_OK is accepted.  ERROR_LATCHED is good enough after
+     * a successful start -- sdbus has just driven this same register block, so
+     * the device is demonstrably decoding -- but after a failure there is no
+     * such witness, and a latched error is the one clue available that the
+     * function has already had trouble answering.
+     */
+    if (!StartSucceeded &&
+        record->liveness_at_aperture != (uint32_t)NTASI_SDHC_LIVENESS_OK) {
+        record->mmio_read_status = AppleSdhcMmioRefusedFailedStartLiveness;
+        SDHC_LOG(DPFLTR_WARNING_LEVEL,
+                 "start failed and liveness is %u, not OK; not mapping BAR0\n",
+                 record->liveness_at_aperture);
+        return;
+    }
 
     physical.QuadPart = (LONGLONG)Base;
     aperture = (volatile UCHAR *)MmMapIoSpaceEx(
@@ -948,7 +1072,31 @@ static VOID AppleSdhcSampleAperture(_In_ PAPPLE_SDHC_FILTER_EXTENSION Extension,
         (volatile ULONG *)(aperture + APPLE_SDHC_MMIO_CAPABILITIES_HIGH));
     record->sdhci_slot_int_version = READ_REGISTER_ULONG(
         (volatile ULONG *)(aperture + APPLE_SDHC_MMIO_SLOT_INT_VERSION));
-    record->mmio_read_status = AppleSdhcMmioRead;
+
+    /*
+     * ACCESS-WIDTH PROBES.  Read immediately after their ULONG counterparts,
+     * over the same mapping, so the comparison cannot be spoiled by the device
+     * changing state in between.  These are the only sub-word reads this
+     * driver performs, and they exist because sdbus polls at sub-word width
+     * and nothing else in this project ever has -- including the m1n1 session
+     * that cleared the controller of every other suspicion, whose proxy could
+     * not read sub-word at all.  See the version 3 block in
+     * AppleSdhcTelemetry.h.
+     */
+    record->sdhci_clock_control_u16 = (uint32_t)READ_REGISTER_USHORT(
+        (volatile USHORT *)(aperture + APPLE_SDHC_MMIO_CLOCK_CONTROL));
+    record->sdhci_software_reset_u8 = (uint32_t)READ_REGISTER_UCHAR(
+        (volatile UCHAR *)(aperture + APPLE_SDHC_MMIO_SOFTWARE_RESET));
+    record->sdhci_capabilities_u16 = (uint32_t)READ_REGISTER_USHORT(
+        (volatile USHORT *)(aperture + APPLE_SDHC_MMIO_CAPABILITIES_LOW));
+    record->sdhci_width_verdict = ntasi_sdhc_classify_width(
+        record->sdhci_clock_control, record->sdhci_capabilities_low,
+        record->sdhci_clock_control_u16, record->sdhci_software_reset_u8,
+        record->sdhci_capabilities_u16);
+
+    record->mmio_read_status = StartSucceeded
+                                   ? (ULONG)AppleSdhcMmioRead
+                                   : (ULONG)AppleSdhcMmioReadAfterFailedStart;
 
     MmUnmapIoSpace((PVOID)aperture, APPLE_SDHC_MMIO_MINIMUM_LENGTH);
     SDHC_LOG(DPFLTR_INFO_LEVEL,
@@ -1231,11 +1379,16 @@ static NTSTATUS AppleSdhcStartDevice(
     record->flags |= APPLE_SDHC_FLAG_START_COMPLETED;
 
     /*
-     * Only now, and only on the SUCCEEDING path.  0.6.0.0 sampled the aperture
-     * after a FAILED start -- when pci.sys may already have dropped the device
-     * to D3hot and stopped routing its BAR -- and judged the memory-decode
-     * gate from a config sample taken before the IRP went down.  Both halves
-     * of that are fixed here; see AppleSdhcSampleAperture's five gates.
+     * Only now -- after the IRP has come back, so the sample can never be the
+     * thing that delays it -- and by default only on the SUCCEEDING path.
+     * 0.6.0.0 sampled the aperture after a FAILED start, when pci.sys may
+     * already have dropped the device to D3hot and stopped routing its BAR,
+     * and judged the memory-decode gate from a config sample taken BEFORE the
+     * IRP went down.  The stale sample is fixed unconditionally; the failed
+     * start is now an opt-in with a strictly higher evidence bar, because on
+     * this devnode START has never once succeeded and a gate that only opens
+     * on success is a gate the SD reader can never pass.  See
+     * AppleSdhcSampleAperture's gates.
      */
     AppleSdhcSampleAperture(Extension, apertureBase, apertureLength,
                             (BOOLEAN)NT_SUCCESS(status));

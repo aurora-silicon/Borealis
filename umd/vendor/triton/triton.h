@@ -91,7 +91,7 @@ typedef struct TRITON_DEVICE {
     const D3D11DDI_CORELAYER_DEVICECALLBACKS        *pUMCallbacks;
 
     /* Kernel context for present submission, created lazily via
-     * KTCallbacks.pfnCreateContextCb on the first primary-create or present
+     * KTCallbacks.pfnCreateContextVirtualCb on the first primary-create or present
      * (tritonPresentEnsureKernelContext). pfnPresentCb (recorded from
      * DXGIBaseDDI.pDXGIBaseCallbacks) consumes it to reach the KMD's
      * DxgkDdiPresent / DxgkDdiSetVidPnSourceAddress. NULL until created:
@@ -266,13 +266,20 @@ typedef struct TRITON_RESOURCE {
      * via SET_SCANOUT_BLOB. */
     BOOL                   IsPresentable;
 
-    /* KM allocation backing this resource's virtio-gpu blob (shared
-     * textures and primaries; 0 otherwise).  Owned by the creator;
-     * consumers leave it 0 (the runtime owns their opened allocation). */
+    /* Runtime resource handle and its local allocation are distinct D3DKMT
+     * handle domains.  ShareObjects consumes hKMResource; Lock/Present and
+     * the Honeykrisp local-allocation import consume hKMAllocation. */
+    D3DKMT_HANDLE          hKMResource;
     D3DKMT_HANDLE          hKMAllocation;
 
     /* TRUE when the resource is shared (creator) or opened (consumer). */
     BOOL                   IsShared;
+
+    /* The creator owns the runtime resource passed to pfnAllocateCb and must
+     * pair it with pfnDeallocateCb. An opened consumer still records its local
+     * hAllocation for pfnPresentCb, but dxgkrnl owns that open and the UMD must
+     * not deallocate it. */
+    BOOL                   OwnsKmResource;
 
     /* Consumer-side import rig: WDDM handles of the transport-device
      * TYPE_IMPORT allocation that keeps the blob attached to this
@@ -281,6 +288,15 @@ typedef struct TRITON_RESOURCE {
     D3DKMT_HANDLE          hImportResKmt;
 
     ID3D11Resource        *pResource;
+
+    /* The fast path imports hKMAllocation directly into Honeykrisp. Some
+     * dxgkrnl allocations are scoped to the outer runtime device and cannot
+     * be rebound by DXVK's nested D3DKMT device. Presentable resources then
+     * render into pResource, copy through this staging texture, and Lock2 the
+     * runtime-owned allocation immediately before pfnPresentCb. */
+    ID3D11Texture2D       *pPresentStaging;
+    SIZE_T                 PresentAllocationSize;
+    BOOL                   UsesCpuPresentCopy;
 
     /* Head of the intrusive list of live views wrapping this resource. */
     TRITON_VIEWLINK       *pViewList;

@@ -89,7 +89,26 @@ done
     "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib" "$wdk_lib/libcntpr.lib" \
     "$wdk_lib/ksguid.lib" "$wdk_lib/bufferoverflowfastfailk.lib"
 
-sed 's/\$ARCH\$/arm64/g' "$driver/AppleAopAudio.inx" > "$out/AppleAopAudio.inf"
+# DriverVer is generated, never literal. See the block comment above DriverVer
+# in AppleAopAudio.inx: an unchanged DriverVer makes pnputil/dism silently keep
+# the OLD driver-store package, so the machine gets tested against a binary
+# nobody believes is running. Monotonic by construction -- field 3 is days since
+# 2026-01-01, field 4 is minutes since midnight, both well inside the 65535
+# limit Windows imposes on each field.
+driver_date=$(date -u +%m/%d/%Y)
+epoch_days=$(( ( $(date -u +%s) - $(date -u -j -f %Y-%m-%d 2026-01-01 +%s) ) / 86400 ))
+minute_of_day=$(( 10#$(date -u +%H) * 60 + 10#$(date -u +%M) ))
+driver_ver="${driver_date},0.1.${epoch_days}.${minute_of_day}"
+(( epoch_days >= 0 && epoch_days <= 65535 && minute_of_day <= 65535 )) || {
+    print -u2 "generated DriverVer is out of range: $driver_ver"; exit 3
+}
+# [$] rather than \$ -- a trailing \$ is an end-of-line ANCHOR in sed BRE, not a
+# literal dollar, so the naive form silently matches nothing.
+sed -e 's/\$ARCH\$/arm64/g' -e "s|[\$]DRIVERVER[\$]|$driver_ver|g" \
+    "$driver/AppleAopAudio.inx" > "$out/AppleAopAudio.inf"
+grep -q '^DriverVer = [0-9]' "$out/AppleAopAudio.inf" || {
+    print -u2 'DriverVer substitution failed; the INF would be rejected'; exit 3
+}
 headers=$("$readobj" --file-headers --coff-imports "$out/AppleAopAudio.sys")
 [[ $headers == *IMAGE_FILE_MACHINE_ARM64* &&
    $headers == *"Name: WDFLDR.SYS"* ]] || {

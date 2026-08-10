@@ -12,6 +12,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 umd=$(dirname "$here")
+project=$(dirname "$umd")
 staged=${AURORA_WINDDK_DIR:-$umd/../build/aurora-umd/winddk}
 cc=${CC:-$HOME/Toolchains/llvm-mingw/bin/aarch64-w64-mingw32-clang}
 nm=${LLVM_NM:-/opt/homebrew/opt/llvm/bin/llvm-nm}
@@ -39,4 +40,32 @@ done
 "$nm" --undefined-only "$out"/*.o 2>/dev/null | awk 'NF==2{print $2}' | sort -u > "$out/und"
 n=$(comm -23 "$out/und" "$out/def" | grep -vcE '^(__|_?imp_)' || true)
 echo "  remaining link surface: $n symbols (see vendor/triton/BUILD-STATUS.md)"
+
+# Compile Aurora's replacements too and prove that every project-owned symbol
+# is now closed.  The remaining names are ordinary CRT calls and COM IIDs
+# supplied by kernel32/UCRT/dxguid at the final DLL link in build-macos.sh.
+for path in \
+    "$project/drivers/AppleAgxWddm/core/agxw_contract.c" \
+    "$umd/compat/tritonResource.c" \
+    "$umd/compat/tritonDxgi.c" \
+    "$umd/compat/tritonPresent.c" \
+    "$umd/compat/aurora_d3d11_factory.c" \
+    "$umd/compat/npt_log.c"; do
+    f=$(basename "$path" .c)
+    "$cc" -std=c11 -O2 -c "$path" -o "$out/compat_$f.o" \
+        -I"$staged" -I"$umd/compat" -I"$umd/vendor/triton" \
+        -I"$project/drivers/AppleAgxWddm/core" \
+        -Wno-unknown-pragmas
+done
+"$nm" --defined-only "$out"/*.o 2>/dev/null | awk 'NF==3{print $3}' | sort -u > "$out/all-def"
+"$nm" --undefined-only "$out"/*.o 2>/dev/null | awk 'NF==2{print $2}' | sort -u > "$out/all-und"
+comm -23 "$out/all-und" "$out/all-def" | grep -vE \
+    '^(D3DKMTShareObjects$|__|_?imp_|IID_ID3D11Device[123]$|IID_ID3D11DeviceContext[123]$|IID_ID3D11Texture2D$|memcpy$|memset$|strcat$|strcmp$|strlen$|strrchr$|vsnprintf$)' \
+    > "$out/project-und" || true
+if [ -s "$out/project-und" ]; then
+    echo "Aurora Triton seam still has unresolved project symbols:" >&2
+    sed 's/^/  /' "$out/project-und" >&2
+    exit 1
+fi
+echo "  integrated Aurora seam: 0 unresolved project symbols"
 echo "aurora-umd vendored-triton build check: OK"

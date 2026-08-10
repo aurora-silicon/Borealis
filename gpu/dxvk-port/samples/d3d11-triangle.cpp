@@ -40,8 +40,11 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dxgi.h>
+#include <dxgi1_2.h>
 
 #include <cstdio>
+#include <cwchar>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -97,9 +100,56 @@ bool Fail(const char *what, HRESULT hr) {
   return false;
 }
 
+bool ReportModule(const wchar_t *name) {
+  HMODULE module = GetModuleHandleW(name);
+  wchar_t path[MAX_PATH] = {};
+  char marker[2 * MAX_PATH];
+  if (!module || !GetModuleFileNameW(module, path, MAX_PATH)) {
+    std::snprintf(marker, sizeof(marker),
+                  "Aurora D3D11 triangle: required module %ls ABSENT\n", name);
+    OutputDebugStringA(marker);
+    return false;
+  }
+  std::snprintf(marker, sizeof(marker),
+                "Aurora D3D11 triangle: module %ls = %ls\n", name, path);
+  OutputDebugStringA(marker);
+  return true;
+}
+
+bool IsAppleAgxAdapter(const wchar_t *description) {
+  // The adapter is ACPI-enumerated, so DXGI's PCI VendorId/DeviceId fields
+  // are not a stable identity channel.  This executable is only a bounded
+  // bring-up probe; select the same project-owned adapter name emitted by
+  // AppleAgxWddm and verify the loaded module chain below.
+  return description != nullptr &&
+         std::wcsstr(description, L"Apple M2") != nullptr;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+  unsigned frameLimit = 0;
+  const wchar_t *framesArg = std::wcsstr(GetCommandLineW(), L"--frames=");
+  if (framesArg) {
+    wchar_t *end = nullptr;
+    const unsigned long parsed = std::wcstoul(framesArg + 9, &end, 10);
+    if (end != framesArg + 9 && parsed <= 1000000ul)
+      frameLimit = static_cast<unsigned>(parsed);
+  }
+
+  wchar_t station[64] = {};
+  DWORD stationBytes = 0;
+  if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_NAME,
+                                station, sizeof(station), &stationBytes)) {
+    char marker[192];
+    DWORD session = 0xffffffffu;
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    std::snprintf(marker, sizeof(marker),
+                  "Aurora D3D11 triangle: window station=%ls session=%lu\n",
+                  station, session);
+    OutputDebugStringA(marker);
+  }
+
   WNDCLASSW wc = {};
   wc.lpfnWndProc = WndProc;
   wc.hInstance = hInstance;
@@ -134,18 +184,83 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   ID3D11Device *device = nullptr;
   ID3D11DeviceContext *context = nullptr;
   IDXGISwapChain *swapchain = nullptr;
+  IDXGIFactory1 *factory = nullptr;
+  IDXGIAdapter1 *agxAdapter = nullptr;
+  HRESULT hr;
+
+  hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+                          reinterpret_cast<void **>(&factory));
+  if (FAILED(hr)) return Fail("CreateDXGIFactory1", hr) ? 0 : 1;
+  for (UINT adapterIndex = 0; ; ++adapterIndex) {
+    IDXGIAdapter1 *candidate = nullptr;
+    DXGI_ADAPTER_DESC1 candidateDesc = {};
+    if (factory->EnumAdapters1(adapterIndex, &candidate) != S_OK)
+      break;
+    if (SUCCEEDED(candidate->GetDesc1(&candidateDesc))) {
+      char marker[512];
+      std::snprintf(marker, sizeof(marker),
+                    "Aurora D3D11 triangle: enum[%u]=%ls vendor=0x%04x "
+                    "device=0x%04x flags=0x%x\n",
+                    adapterIndex, candidateDesc.Description,
+                    candidateDesc.VendorId, candidateDesc.DeviceId,
+                    candidateDesc.Flags);
+      OutputDebugStringA(marker);
+      if (IsAppleAgxAdapter(candidateDesc.Description)) {
+        agxAdapter = candidate;
+        break;
+      }
+    }
+    candidate->Release();
+  }
+  factory->Release();
+  if (!agxAdapter) {
+    OutputDebugStringA("Aurora D3D11 triangle: Apple AGX adapter absent\n");
+    return 1;
+  }
 
   UINT flags = 0;
 #ifndef NDEBUG
   flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
 
-  HRESULT hr = D3D11CreateDeviceAndSwapChain(
-      nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+  hr = D3D11CreateDeviceAndSwapChain(
+      agxAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
       requested, 1, D3D11_SDK_VERSION, &scd, &swapchain, &device,
       &obtained, &context);
+  agxAdapter->Release();
   if (FAILED(hr)) {
     return Fail("D3D11CreateDeviceAndSwapChain", hr) ? 0 : 1;
+  }
+  {
+    IDXGIDevice *dxgiDevice = nullptr;
+    IDXGIAdapter *selectedAdapter = nullptr;
+    DXGI_ADAPTER_DESC desc = {};
+    char marker[512];
+    hr = device->QueryInterface(__uuidof(IDXGIDevice),
+                                reinterpret_cast<void **>(&dxgiDevice));
+    if (FAILED(hr)) return Fail("QueryInterface(IDXGIDevice)", hr) ? 0 : 1;
+    hr = dxgiDevice->GetAdapter(&selectedAdapter);
+    dxgiDevice->Release();
+    if (FAILED(hr)) return Fail("IDXGIDevice::GetAdapter", hr) ? 0 : 1;
+    hr = selectedAdapter->GetDesc(&desc);
+    selectedAdapter->Release();
+    if (FAILED(hr)) return Fail("IDXGIAdapter::GetDesc", hr) ? 0 : 1;
+    std::snprintf(marker, sizeof(marker),
+                  "Aurora D3D11 triangle: adapter=%ls vendor=0x%04x "
+                  "device=0x%04x feature=0x%04x\n",
+                  desc.Description, desc.VendorId, desc.DeviceId,
+                  static_cast<unsigned>(obtained));
+    OutputDebugStringA(marker);
+    const bool tritonLoaded =
+        ReportModule(L"AuroraD3D11Triton.dll") ||
+        ReportModule(L"AuroraD3D11Triton-next.dll");
+    if (!IsAppleAgxAdapter(desc.Description) ||
+        !tritonLoaded ||
+        !ReportModule(L"dxvk_d3d11.dll") ||
+        !ReportModule(L"vulkan_asahi.dll")) {
+      OutputDebugStringA("Aurora D3D11 triangle: registered AGX stack absent\n");
+      return 1;
+    }
   }
 
   ID3D11Texture2D *backbuffer = nullptr;
@@ -214,6 +329,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   D3D11_VIEWPORT vp = { 0.0f, 0.0f, 800.0f, 600.0f, 0.0f, 1.0f };
 
   bool running = true;
+  unsigned framesPresented = 0;
   while (running) {
     MSG msg;
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -236,7 +352,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     context->PSSetShader(ps, nullptr, 0);
     context->Draw(3, 0);
 
-    swapchain->Present(1, 0);
+    hr = swapchain->Present(1, 0);
+    if (FAILED(hr)) {
+      Fail("Present", hr);
+      running = false;
+      framesPresented = 0;
+      break;
+    }
+    ++framesPresented;
+    if (frameLimit != 0 && framesPresented >= frameLimit)
+      running = false;
   }
 
   vbuf->Release();
@@ -247,5 +372,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
   swapchain->Release();
   context->Release();
   device->Release();
+  DestroyWindow(hwnd);
+  if (framesPresented == 0)
+    return 1;
+  {
+    char marker[128];
+    std::snprintf(marker, sizeof(marker),
+                  "J414S_D3D11_WINDOWED_PRESENT_PASS frames=%u\n",
+                  framesPresented);
+    OutputDebugStringA(marker);
+  }
   return 0;
 }

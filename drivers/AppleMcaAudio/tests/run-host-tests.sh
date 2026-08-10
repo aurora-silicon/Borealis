@@ -76,6 +76,13 @@ build_and_run_multi "$compiler" mcadma \
 build_and_run_multi "$compiler" mcacapture \
     AppleMcaCaptureCore.c AppleMcaCore.c AppleAdmacCore.c AppleTas2764Core.c \
     tests/AppleMcaCaptureCoreTests.c
+# The render suite links the speaker-safety supervisor on purpose: its whole
+# subject is that no TX plan can be produced without a token that only the
+# supervisor mints, and a stub supervisor would test nothing.
+build_and_run_multi "$compiler" mcarender \
+    AppleMcaRenderCore.c AppleMcaCaptureCore.c AppleMcaCore.c AppleAdmacCore.c \
+    AppleTas2764Core.c AppleSpeakerSafetyCore.c \
+    tests/AppleMcaRenderCoreTests.c -- -lm
 
 if command -v clang >/dev/null 2>&1; then
     san="-fsanitize=address,undefined"
@@ -90,6 +97,10 @@ if command -v clang >/dev/null 2>&1; then
     build_and_run_multi clang mcacapture-sanitize \
         AppleMcaCaptureCore.c AppleMcaCore.c AppleAdmacCore.c AppleTas2764Core.c \
         tests/AppleMcaCaptureCoreTests.c -- $san
+    build_and_run_multi clang mcarender-sanitize \
+        AppleMcaRenderCore.c AppleMcaCaptureCore.c AppleMcaCore.c \
+        AppleAdmacCore.c AppleTas2764Core.c AppleSpeakerSafetyCore.c \
+        tests/AppleMcaRenderCoreTests.c -- $san -lm
 fi
 
 # --- live-ADT topology contract -------------------------------------------

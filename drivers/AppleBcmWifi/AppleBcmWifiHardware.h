@@ -76,15 +76,42 @@
 
 /*
  * [ARCH] ChipCommon register offsets:
- *   chipid   +0x000  (BCMA_CC_ID)
- *   eromptr  +0x0fc  (BCMA_CC_EROM)
- *   watchdog +0x080  (BCMA_CC_WATCHDOG) -- used for the subsystem reset that
- *                    brcmf_pcie_reset_device() performs via WRITECC32(watchdog, 4)
- *                    (pcie.c, "Watchdog reset").
+ *   chipid    +0x000  (BCMA_CC_ID)
+ *   eromptr   +0x0fc  (BCMA_CC_EROM)
+ *   watchdog  +0x080  (BCMA_CC_WATCHDOG)
+ *   intstatus +0x020  (chipcregs intstatus)
+ *
+ * CORRECTED 2026-08-08: this comment used to say brcmf_pcie_reset_device()
+ * performs the reset "via WRITECC32(watchdog, 4)". That is only its
+ * ChipCommon rev < 65 branch. On rev >= 65 parts -- which is every chip in
+ * the Apple 4377/4378/4387/4388 family, ChipCommon rev 75 here -- the
+ * reference instead programs a SCOPED subsystem reset: it selects WHAT the
+ * expiring counter resets via the watchdog register's top nibble
+ * (CC_WD_ENABLE_MASK), arms counter = 4, waits 10 ms, and W1C-acks the
+ * SSRESET-done bit in intstatus (pcie.c:767-788; constants
+ * chipcommon.h:306-311). A bare watchdog=4 write on such a part clears the
+ * enable nibble and resets nothing.
  */
 #define APPLE_BCM_WIFI_CC_CHIPID 0x000u
+#define APPLE_BCM_WIFI_CC_INTSTATUS 0x020u
 #define APPLE_BCM_WIFI_CC_EROMPTR 0x0fcu
 #define APPLE_BCM_WIFI_CC_WATCHDOG 0x080u
+
+/*
+ * [ARCH] The rev>=65 watchdog register's field layout, cited from
+ * chipcommon.h:306-311. The top nibble selects the reset SCOPE; the low 28
+ * bits are the counter.
+ */
+#define APPLE_BCM_WIFI_CC_WD_SSRESET_PCIE_F0_EN 0x10000000u
+#define APPLE_BCM_WIFI_CC_WD_SSRESET_PCIE_ALL_FN_EN 0x80000000u
+#define APPLE_BCM_WIFI_CC_WD_COUNTER_MASK 0x0fffffffu
+#define APPLE_BCM_WIFI_CC_WD_ENABLE_MASK 0xf0000000u
+/* brcmf_pcie_reset_device()'s two revision gates (pcie.c:767-772): the
+ * SSRESET path exists from ChipCommon rev 65, and PCIe2 rev >= 66 drops the
+ * ALL_FN bit so only function 0 is reset -- which on this die is also the
+ * branch that leaves the Bluetooth function 1 alone. PCIe2 is rev 74 here. */
+#define APPLE_BCM_WIFI_CC_SSRESET_MIN_REV 65u
+#define APPLE_BCM_WIFI_PCIE2_SSRESET_F0_ONLY_REV 66u
 
 /*
  * [ARCH] The AI/AIDMP agent (wrapper) registers -- APPLE_BCM_WIFI_AI_IOCTL,
@@ -287,6 +314,27 @@
 #define APPLE_BCM_WIFI_SHARED_CONSOLE_ADDR_OFFSET 20u
 
 /*
+ * [ARCH] The host capability words the HOST writes INTO the shared block for
+ * a version >= 6 firmware, cited from brcmf_pcie_init_share_ram_info()
+ * (pcie.c:1846-1861; offsets BRCMF_SHARED_HOST_CAP_OFFSET 84 and
+ * BRCMF_SHARED_HOST_CAP2_OFFSET 112 at pcie.c:296-298, bit values at
+ * pcie.c:258-280).
+ *
+ * host_cap is composed as: the negotiated shared version in the low byte
+ * (BRCMF_HOSTCAP_PCIEAPI_VERSION_MASK), H2D_ENABLE_HOSTRDY iff the firmware
+ * advertised HOSTRDY_DB1, H2D_DAR iff the firmware advertised DAR, plus
+ * DS_NO_OOB_DW unconditionally ("Disable DS: this is not currently properly
+ * supported"). host_cap2 is written as 0. A firmware that reads host_cap == 0
+ * believes the host speaks PCIEAPI version 0 -- pre-msgbuf -- and may
+ * legitimately never arm the engine the rings were built for.
+ */
+#define APPLE_BCM_WIFI_SHARED_HOST_CAP_OFFSET 84u
+#define APPLE_BCM_WIFI_SHARED_HOST_CAP2_OFFSET 112u
+#define APPLE_BCM_WIFI_HOSTCAP_H2D_ENABLE_HOSTRDY 0x00000400u
+#define APPLE_BCM_WIFI_HOSTCAP_DS_NO_OOB_DW 0x00001000u
+#define APPLE_BCM_WIFI_HOSTCAP_H2D_DAR 0x00010000u
+
+/*
  * [ARCH] The firmware console descriptor, pointed at by the shared block's
  * console_addr word. Cited from pcie.c:253-255:
  *   BRCMF_CONSOLE_BUFADDR_OFFSET   8
@@ -328,6 +376,81 @@
 #define APPLE_BCM_WIFI_D2H_DEV_DS_EXIT_NOTE 0x00000004u
 #define APPLE_BCM_WIFI_D2H_DEV_FWHALT 0x10000000u
 #define APPLE_BCM_WIFI_H2D_HOST_DS_ACK 0x00000002u
+
+/*
+ * [ARCH] The SB mailbox doorbell in PCI CONFIG space --
+ * BRCMF_PCIE_REG_SBMBX 0x98 (pcie.c:138). In the TCM-mailbox transport this,
+ * not the H2D_MAILBOX_1 register, is what notifies the firmware that a new
+ * H2D mailbox word is waiting: brcmf_pcie_send_mb_data() writes the word to
+ * htod_mb_data_addr and then pci_write_config_dword(SBMBX, 1)
+ * (pcie.c:914-915). H2D_MAILBOX_1 is the HOST-READY doorbell and nothing
+ * else; this driver used to ring it for the deep-sleep ack, which no
+ * brcmfmac path ever does.
+ */
+#define APPLE_BCM_WIFI_PCI_CFG_SBMBX 0x98u
+
+/*
+ * [ARCH] msgbuf message types handled by the bring-up engine beyond
+ * AppleBcmWifiCore.h's set, cited from msgbuf.c:30-75:
+ *   GEN_STATUS  (0x1) / RING_STATUS (0x2) -- the firmware's own report of a
+ *     general error or of a REJECTED RING CONFIGURATION; the message that
+ *     names the ring a firmware objects to.
+ *   H2D_MAILBOX_DATA (0x23) / D2H_MAILBOX_DATA (0x24) -- the mailbox-data
+ *     transport used when the shared flags do NOT carry USE_MAILBOX
+ *     (mb_via_ctl, pcie.c:1841-1843): H2D words travel as 0x23 messages on
+ *     the control submit ring (msgbuf.c:1522-1550), D2H words arrive as 0x24
+ *     on the control complete ring (msgbuf.c:1327-1334, 1379-1382).
+ */
+#define APPLE_BCM_WIFI_MSG_GEN_STATUS 0x01u
+#define APPLE_BCM_WIFI_MSG_RING_STATUS 0x02u
+#define APPLE_BCM_WIFI_MSG_H2D_MAILBOX_DATA 0x23u
+#define APPLE_BCM_WIFI_MSG_D2H_MAILBOX_DATA 0x24u
+
+#pragma pack(push, 1)
+/* struct msgbuf_h2d_mailbox_data (msgbuf.c:247-251): the common header, the
+ * 32-bit mailbox word, and reserved padding out to the control submit ring's
+ * 40-byte item. */
+typedef struct _APPLE_BCM_WIFI_H2D_MAILBOX_DATA_MSG {
+    APPLE_BCM_WIFI_MESSAGE_HEADER Header;
+    uint32_t Data;
+    uint32_t Reserved0[7];
+} APPLE_BCM_WIFI_H2D_MAILBOX_DATA_MSG;
+
+/* struct msgbuf_d2h_mailbox_data (msgbuf.c:253-258). */
+typedef struct _APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG {
+    APPLE_BCM_WIFI_MESSAGE_HEADER Header;
+    APPLE_BCM_WIFI_COMPLETION_HEADER Completion;
+    uint32_t Data;
+    uint32_t Reserved0[2];
+} APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG;
+
+/* msgbuf_gen_status / msgbuf_ring_status share this decoded prefix
+ * (msgbuf.c:156-169); only the completion header is consumed
+ * (msgbuf.c:1243-1269 reads compl_hdr.status / compl_hdr.flow_ring_id). */
+typedef struct _APPLE_BCM_WIFI_STATUS_REPORT {
+    APPLE_BCM_WIFI_MESSAGE_HEADER Header;
+    APPLE_BCM_WIFI_COMPLETION_HEADER Completion;
+    uint16_t WriteIndex;
+} APPLE_BCM_WIFI_STATUS_REPORT;
+#pragma pack(pop)
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(APPLE_BCM_WIFI_H2D_MAILBOX_DATA_MSG) == 40u,
+               "H2D mailbox data message must fill the 40-byte control "
+               "submit item");
+_Static_assert(sizeof(APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG) == 24u,
+               "D2H mailbox data message is 24 bytes (msgbuf.c:253-258)");
+#endif
+
+/*
+ * The largest rx_dataoffset this driver will honour. The reference applies
+ * the firmware-published offset blindly (msgbuf.c:1404-1405); on this
+ * platform a wild value would walk every D2H decode off its ring item, so a
+ * value at or beyond the smallest D2H item (16 bytes, the pre-v7 TX status)
+ * is refused as a protocol error at shared-info time instead of being
+ * dereferenced. Every PCIe msgbuf firmware observed publishes 0.
+ */
+#define APPLE_BCM_WIFI_RX_DATAOFFSET_LIMIT 16u
 
 /* [ARCH] pcie.c:117 -- firmware-up timeout in milliseconds. */
 #define APPLE_BCM_WIFI_FW_UP_TIMEOUT_MS 5000u
@@ -657,6 +780,24 @@
 #define APPLE_BCM_WIFI_REG_FW_UP_TIMEOUT L"FwUpTimeoutMs"
 
 /*
+ * THE SEED REPLAY KNOB (0.67.0.0). REG_BINARY, exactly 0x100 bytes, absent
+ * by default. When present and well-formed, its bytes REPLACE the
+ * BCryptGenRandom seed in the signed-boot trailer, and firmware_seed_state
+ * records FORCED so the record can never pass the substitution off as an
+ * organic boot. Wrong type or length is refused, recorded as
+ * OVERRIDE_MALFORMED, and the boot proceeds on the RNG seed -- a malformed
+ * knob must degrade to the default behaviour, not to a half-applied one.
+ *
+ * WHY A KNOB. Signed boot completes 2-in-7 with byte-identical recorded
+ * inputs (the v39 five-boot diff); the seed is the one per-boot-varying
+ * input. v44 records the seed of every boot; this knob replays a recorded
+ * seed on demand. If the outcome follows the seed, the mechanism is
+ * confirmed in two boots with no rebuild -- the same shape as FwUpTimeoutMs
+ * and HostReadyForce, both of which earned their place.
+ */
+#define APPLE_BCM_WIFI_REG_FW_SEED_OVERRIDE L"FwSeedOverride"
+
+/*
  * ==========================================================================
  * THE ARMING KNOB FOR THE DIRECT BAR2 ROUTE. DEFAULT 0. (0.40.0.0)
  * ==========================================================================
@@ -715,6 +856,25 @@
  * Arm 0x4 to bracket the interval that actually varies.
  */
 #define APPLE_BCM_WIFI_REG_TCM_PROBE_ARMED L"TcmProbeArmed"
+
+/*
+ * Signal host-ready on H2DMailbox1 even when the firmware did not advertise
+ * HOSTRDY_DB1. REG_DWORD, DEFAULT 0 -- measurement first, always.
+ *
+ * MEASURED 2026-08-06, 0.58 gen 109: the firmware is provably alive
+ * (post_release_changed 0xE, signed_step 18, shared word moved) and consumes
+ * NOTHING -- ten requests published to TCM, 266 doorbells to the correct
+ * 0x0a20, every write returned, device read index zero throughout. The one
+ * host action that tells msgbuf firmware to start is host-ready, and this
+ * driver writes it only when the advertised bit is set.
+ *
+ * So: read firmware_shared_flags first. If HOSTRDY_DB1 (0x10000000) is
+ * absent, this knob tests whether the firmware wants the doorbell anyway
+ * without costing another build -- and host_ready_state records FORCED, so a
+ * doorbell we chose to send can never be mistaken for one the firmware asked
+ * for. That distinction is the whole reason this is a knob and not a change.
+ */
+#define APPLE_BCM_WIFI_REG_HOST_READY_FORCE L"HostReadyForce"
 
 /*
  * The word written and expected back by the round-trip probe, and its
@@ -1054,7 +1214,13 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     APPLE_BCM_WIFI_RING_INFO RingInfo;
     uint32_t SharedAddress;
     uint16_t MaxRxBufPost;
-    uint16_t RxDataOffset;
+    /* The FULL 32-bit rx_dataoffset word from shared+36. This was a uint16_t
+     * decoded from the field's low half; brcmf_pcie_init_share_ram_info()
+     * reads all 32 bits (pcie.c:1814-1815), and the D2H drain, the event
+     * payload start and the RX fallback all apply it (msgbuf.c:1404-1405,
+     * 1164-1165, 1210-1213). Bounded by APPLE_BCM_WIFI_RX_DATAOFFSET_LIMIT
+     * at parse time. */
+    uint32_t RxDataOffset;
 
     /*
      * Serialises every host-to-device submission ring operation.
@@ -1152,6 +1318,38 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     volatile LONG PollDrains;
     volatile LONG DpcDrains;
     volatile LONG DrainCollisions;
+    /*
+     * MSGBUF INSTRUMENTATION (0.53.0.0). Counters only -- nothing here alters
+     * ring behaviour. They live as LONGs here and are Interlocked because
+     * every one of them is incremented from paths that reach DISPATCH_LEVEL,
+     * and are copied into the telemetry record at publish time (the same
+     * shape as WindowReadbackMismatches). Copying at publish rather than
+     * stamping in place is what keeps ServiceRings a pure stamper: it must
+     * never publish, because it is reachable at DISPATCH_LEVEL and
+     * AppleBcmWifiPublishTelemetry() does registry I/O.
+     *
+     * Passes counts ENTRIES into the sweep function; Sweeps counts the drains
+     * that survived the single-drainer gate. The two differ by exactly the
+     * refusals, and DrainCollisions above names the commonest cause -- so a
+     * drain that is being starved by the other path is visible as such
+     * instead of looking like an empty ring.
+     */
+    volatile LONG DoorbellWrites;
+    /* Straddle the Pcie2Write32 that IS the doorbell: attempts is incremented
+     * BEFORE it, completions AFTER it returns. attempts > completions means
+     * the MMIO write did not come back -- which no single receipt bit can say,
+     * and which gen 93 had no way to distinguish from never reaching it. */
+    volatile LONG DoorbellAttempts;
+    volatile LONG DoorbellCompletions;
+    /* Every entry to the sample site in AppleBcmWifiRingSubmitLocked(), so a
+     * retry storm is visible inside one record rather than only as a jump in
+     * the cross-restart generation counter. */
+    volatile LONG SubmitSiteEntries;
+    volatile LONG ServiceRingsPasses;
+    volatile LONG ServiceRingsSweeps;
+    volatile LONG ServiceRingsMessages;
+    volatile LONG PollServicePasses;
+    volatile LONG PollServiceMessages;
     BOOLEAN InterruptSeen;
     BOOLEAN PolledFallbackActive;
 
@@ -1205,6 +1403,27 @@ NTSTATUS AppleBcmWifiHwIdentify(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
  */
 VOID AppleBcmWifiHwPublishTelemetryNow(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/*
+ * The same publish, naming its own call site, and able to skip ZwFlushKey.
+ *
+ * THE SITE IS THE POINT (0.54.0.0). A publish placed mid-path leaves a record
+ * whose later fields are all zero, and 0.53 proved that a reader cannot be
+ * expected to reconstruct which flush produced the image they are holding:
+ * gen 93's DOORBELL_ARMED read as "the doorbell failed" when it only meant
+ * "the flush ran first". publish_last_site removes the guesswork permanently
+ * -- everything stamped after the named site is unmeasured BY CONSTRUCTION.
+ *
+ * Flush = FALSE writes the value without forcing it through to the hive. Use
+ * it for progress markers; reserve Flush = TRUE for records that may be this
+ * machine's last words, because a synchronous hive flush inside a PnP start
+ * callback is itself a hazard.
+ *
+ * PASSIVE_LEVEL only, enforced by the implementation.
+ */
+VOID AppleBcmWifiHwPublishTelemetryAtSite(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, uint32_t Site,
+    BOOLEAN Flush);
 
 /*
  * Sample the PCIe2 clock/power-domain registers into one v26 telemetry slot.

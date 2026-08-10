@@ -291,8 +291,15 @@ jitter into GPU scheduling buys nothing.
 ## 5. Staged plan
 
 **Rung (a) — inherited framebuffer takeover.** §3. Code complete; 0.3.8 was
-hardware-run and failed with problem 43, 0.3.9 addresses the measured cause
-and is not yet hardware-proven.
+hardware-run and failed with problem 43, 0.3.9 addresses the measured cause.
+On 2026-08-06 the 0.4.0.0 package (0.3.9's gate plus present completion)
+installed on the live guest and `ACPI\NTAS0070\0` reported `Started`,
+problem-free, before being rolled back — a concurrent panel blackout was
+measured to be an `AppleBcmWifi.sys+0x11e30` guest exception on a
+wireless-enabled boot, not this driver (see the driver README's deployment
+record). `Started` without the telemetry record read is not proof of
+takeover, so rung (a) remains **not hardware-proven**; the pending step is a
+redeploy plus `tools/decode-apple-display-start-telemetry.py`.
 
 **Rung (b) — DCP-driven modesetting and swaps.** Opt-in, gated on the
 per-device software key DWORD `Parameters\EnableDcpTakeover=1`; the packaged

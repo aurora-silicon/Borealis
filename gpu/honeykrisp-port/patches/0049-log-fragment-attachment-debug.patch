@@ -1,0 +1,29 @@
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.c b/src/asahi/vulkan/hk_cmd_buffer.c
+--- a/src/asahi/vulkan/hk_cmd_buffer.c
++++ b/src/asahi/vulkan/hk_cmd_buffer.c
+@@ -30,6 +30,8 @@
+ #include "util/u_dynarray.h"
+ #include "vulkan/vulkan_core.h"
+ 
++#include <stdio.h>
++
+ static void
+ hk_descriptor_state_fini(struct hk_cmd_buffer *cmd,
+                          struct hk_descriptor_state *desc)
+@@ -838,6 +840,16 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+ 
+    cs->tib = render->tilebuffer;
+    hk_cs_init_fragment_attachments(cs, render);
++   if (hk_cmd_buffer_device(cmd)->dev.debug & AGX_DBG_RESOURCE) {
++      fprintf(stderr, "HK_FRAGMENT_ATTACHMENTS count=%u",
++              cs->fragment_attachment_count);
++      for (unsigned i = 0; i < cs->fragment_attachment_count; i++) {
++         fprintf(stderr, " [%u]=0x%llx+0x%llx", i,
++                 (unsigned long long)cs->fragment_attachments[i].pointer,
++                 (unsigned long long)cs->fragment_attachments[i].size);
++      }
++      fprintf(stderr, "\n");
++   }
+ 
+    /* Assume this is not the first control stream of the render pass, so
+     * initially use the partial background/EOT program and ZLS control.

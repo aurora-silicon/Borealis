@@ -103,10 +103,10 @@ diff --git a/src/asahi/lib/agx_device_win.c b/src/asahi/lib/agx_device_win.c
 index 8365495..ed14cd4 100644
 --- a/src/asahi/lib/agx_device_win.c
 +++ b/src/asahi/lib/agx_device_win.c
-@@ -907,6 +907,153 @@ ntagx_completion_counters_report(void *hdev, const char *when)
-
- #undef D
-
+@@ -908,1 +908,148 @@ ntagx_completion_counters_report(void *hdev, const char *when)
+-#undef D
++#undef D
++
 +   fprintf(stderr,
 +           "NTAGX_FENCE[%s]: wait_ioctl=%u/%u eval=%u -> sat=%u pend=%u "
 +           "enoent=%u timeout=%u err=%u | create=%u(sig=%u,sig_pre=%u) "
@@ -253,18 +253,16 @@ index 8365495..ed14cd4 100644
 +                 (unsigned)q.output_signal_calls);
 +      }
 +   }
-+
-    /*
-     * The verdicts. Each names the alternative it rules out, because a bare
-     * number here has already been misread once per debugging round on this
 diff --git a/src/asahi/lib/agx_sync_win.c b/src/asahi/lib/agx_sync_win.c
 index c2d4537..d839e90 100644
 --- a/src/asahi/lib/agx_sync_win.c
 +++ b/src/asahi/lib/agx_sync_win.c
-@@ -145,6 +145,20 @@ ntagx_syncobj_wait(struct util_sync_provider *p, uint32_t *handles,
-    int ret =
-       ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_WAIT, &req);
-
+@@ -145,2 +145,16 @@ ntagx_syncobj_wait(struct util_sync_provider *p, uint32_t *handles,
+-   int ret =
+-      ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_WAIT, &req);
++   int ret =
++      ntagx_ioctl(ntagx_hdev(p), NTASI_KMD_UAPI_IOCTL_SYNCOBJ_WAIT, &req);
++
 +   /*
 +    * What was actually asked for, and what came back. A userspace-only fact,
 +    * so it is still true when the KMD reports nothing -- which matters
@@ -278,14 +276,12 @@ index c2d4537..d839e90 100644
 +              num_handles, flags, (long long)timeout_nsec,
 +              num_handles ? handles[0] : 0u, ret, ret ? errno : 0);
 +   }
+@@ -230,2 +244,12 @@ ntagx_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
+-   int ret = ntagx_ioctl(ntagx_hdev(p),
+-                          NTASI_KMD_UAPI_IOCTL_SYNCOBJ_TIMELINE_WAIT, &req);
++   int ret = ntagx_ioctl(ntagx_hdev(p),
++                          NTASI_KMD_UAPI_IOCTL_SYNCOBJ_TIMELINE_WAIT, &req);
 +
-    /*
-     * THE AFTER HALF OF THE BRACKET, AND IT MUST BE HERE.
-     *
-@@ -230,9 +244,18 @@ ntagx_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
-    int ret = ntagx_ioctl(ntagx_hdev(p),
-                           NTASI_KMD_UAPI_IOCTL_SYNCOBJ_TIMELINE_WAIT, &req);
-
 +   if (ntagx_fence_log_enabled()) {
 +      fprintf(stderr,
 +              "NTAGX_FENCE: TIMELINE_WAIT n=%u flags=0x%x timeout=%lld "
@@ -295,10 +291,13 @@ index c2d4537..d839e90 100644
 +              num_handles ? (unsigned long long)points[0] : 0ull, ret,
 +              ret ? errno : 0);
 +   }
-+
-    /* Same contract as ntagx_syncobj_wait above: sampled after the wait has
+@@ -233,5 +247,4 @@ ntagx_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles,
+-   /* Same contract as ntagx_syncobj_wait above: sampled after the wait has
 -    * resolved, never before. Honeykrisp's fences are timeline syncobjs, so
 -    * this is the site that fires for vkWaitForFences. */
+-   ntagx_completion_counters_report(ntagx_hdev(p),
+-                                    "after syncobj_timeline_wait");
++   /* Same contract as ntagx_syncobj_wait above: sampled after the wait has
 +    * resolved, never before. */
-    ntagx_completion_counters_report(ntagx_hdev(p),
-                                     "after syncobj_timeline_wait");
++   ntagx_completion_counters_report(ntagx_hdev(p),
++                                    "after syncobj_timeline_wait");

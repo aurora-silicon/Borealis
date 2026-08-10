@@ -1,0 +1,1283 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Minimal D3DKMT Stage-2 memory probe for AppleAgxWddm.
+ *
+ * This deliberately bypasses D3D, DXGI and Vulkan. It answers the two hardware
+ * questions that gate the D3DKMT Honeykrisp winsys:
+ *
+ *   1. Does VidMm accept the miniport's native 16 KiB UAT geometry?
+ *   2. Does ReserveGpuVirtualAddress honour an exact non-zero BaseAddress?
+ *
+ * Success additionally proves CreateDevice, CreatePagingQueue,
+ * CreateAllocation2, MakeResident, MapGpuVirtualAddress, Lock2/Unlock2 and
+ * teardown all route through dxgkrnl without falling back to a private render
+ * node.
+ */
+
+#include <windows.h>
+#include <d3dkmthk.h>
+
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "agxw_contract.h"
+
+#define PROBE_BYTES UINT64_C(0x10000)
+#define PROBE_GPU_VA UINT64_C(0x0000000100000000)
+#define PROBE_TIMEOUT_MS UINT64_C(5000)
+#define HONEYKRISP_KERNEL_HEAP_SIZE UINT64_C(0x0000000800000000)
+#define HONEYKRISP_KERNEL_START \
+    (AGXW_VM_USER_END - HONEYKRISP_KERNEL_HEAP_SIZE)
+
+struct probe_va_range {
+    UINT64 base;
+    UINT64 size;
+};
+
+static int
+status_failed(const char *stage, NTSTATUS status)
+{
+    fprintf(stderr, "FAIL stage=%s status=0x%08" PRIx32 "\n",
+            stage, (uint32_t)status);
+    return 0;
+}
+
+static int
+wait_paging_fence(const volatile UINT64 *cpu_fence, UINT64 value,
+                  const char *stage)
+{
+    const ULONGLONG deadline = GetTickCount64() + PROBE_TIMEOUT_MS;
+
+    if (value == 0)
+        return 1;
+    if (cpu_fence == NULL) {
+        fprintf(stderr, "FAIL stage=%s reason=no_cpu_fence\n", stage);
+        return 0;
+    }
+
+    while (*cpu_fence < value) {
+        if (GetTickCount64() >= deadline) {
+            fprintf(stderr,
+                    "FAIL stage=%s reason=timeout expected=%" PRIu64
+                    " observed=%" PRIu64 "\n",
+                    stage, (uint64_t)value, (uint64_t)*cpu_fence);
+            return 0;
+        }
+        Sleep(1);
+    }
+
+    return 1;
+}
+
+static int
+reserve_exact(D3DKMT_HANDLE paging_queue,
+              const volatile UINT64 *paging_fence,
+              const struct probe_va_range *range,
+              const char *stage,
+              UINT64 *reserved_va)
+{
+    D3DDDI_RESERVEGPUVIRTUALADDRESS reserve = {0};
+    NTSTATUS status;
+
+    if (range == NULL || reserved_va == NULL || range->size == 0 ||
+        range->base > UINT64_MAX - range->size) {
+        fprintf(stderr, "FAIL stage=%s reason=bad_range\n", stage);
+        return 0;
+    }
+
+    reserve.hPagingQueue = paging_queue;
+    reserve.BaseAddress = range->base;
+    reserve.MinimumAddress = range->base;
+    reserve.MaximumAddress = range->base + range->size;
+    reserve.Size = range->size;
+    reserve.ReservationType = D3DDDIGPUVIRTUALADDRESS_RESERVE_NO_ACCESS;
+
+    status = D3DKMTReserveGpuVirtualAddress(&reserve);
+    if (status < 0) {
+        status_failed(stage, status);
+        return 0;
+    }
+    *reserved_va = reserve.VirtualAddress;
+    if (!wait_paging_fence(paging_fence, reserve.PagingFenceValue, stage))
+        return 0;
+    if (*reserved_va != range->base) {
+        fprintf(stderr,
+                "FAIL stage=%s reason=base_relocated requested=0x%016" PRIx64
+                " returned=0x%016" PRIx64 "\n",
+                stage, (uint64_t)range->base, (uint64_t)*reserved_va);
+        return 0;
+    }
+    printf("PASS stage=%s base=0x%016" PRIx64 " size=0x%016" PRIx64
+           " fence=%" PRIu64 "\n",
+           stage, (uint64_t)*reserved_va, (uint64_t)range->size,
+           (uint64_t)reserve.PagingFenceValue);
+    return 1;
+}
+
+static int
+identity_is_ours(const struct agxw_adapter_identity *identity)
+{
+    return identity != NULL &&
+           identity->magic == AGXW_ADAPTER_IDENTITY_MAGIC &&
+           identity->version == AGXW_ADAPTER_IDENTITY_VERSION &&
+           identity->struct_size == sizeof(*identity) &&
+           identity->contract_version == AGXW_CONTRACT_VERSION &&
+           identity->params_blob_size == AGXW_PARAMS_GLOBAL_SIZE &&
+           identity->reserved == 0;
+}
+
+static int
+load_paging_diagnostics_registry(
+    struct agxw_paging_diagnostics *diagnostics)
+{
+    static const char enum_path[] =
+        "SYSTEM\\CurrentControlSet\\Enum\\ACPI\\NTAS0024\\0";
+    static const char value_name[] = "AgxwPagingDiagnostics";
+    HKEY enum_key = NULL;
+    HKEY class_key = NULL;
+    char driver_relative[256] = {0};
+    char class_path[512] = {0};
+    DWORD type = 0;
+    DWORD bytes = sizeof(driver_relative);
+    LONG error;
+    int path_length;
+
+    if (diagnostics == NULL)
+        return 0;
+    error = RegOpenKeyExA(
+        HKEY_LOCAL_MACHINE, enum_path, 0, KEY_QUERY_VALUE, &enum_key);
+    if (error != ERROR_SUCCESS) {
+        fprintf(stderr, "FAIL stage=registry_enum_open error=%ld\n", error);
+        return 0;
+    }
+    error = RegQueryValueExA(
+        enum_key, "Driver", NULL, &type,
+        (BYTE *)driver_relative, &bytes);
+    RegCloseKey(enum_key);
+    if (error != ERROR_SUCCESS || type != REG_SZ || bytes < 2u ||
+        bytes > sizeof(driver_relative) ||
+        driver_relative[sizeof(driver_relative) - 1u] != '\0') {
+        fprintf(stderr,
+                "FAIL stage=registry_driver_path error=%ld type=%lu bytes=%lu\n",
+                error, type, bytes);
+        return 0;
+    }
+    path_length = snprintf(
+        class_path, sizeof(class_path),
+        "SYSTEM\\CurrentControlSet\\Control\\Class\\%s",
+        driver_relative);
+    if (path_length < 0 || (size_t)path_length >= sizeof(class_path)) {
+        fprintf(stderr, "FAIL stage=registry_class_path reason=overflow\n");
+        return 0;
+    }
+    error = RegOpenKeyExA(
+        HKEY_LOCAL_MACHINE, class_path, 0, KEY_QUERY_VALUE, &class_key);
+    if (error != ERROR_SUCCESS) {
+        fprintf(stderr, "FAIL stage=registry_class_open error=%ld\n", error);
+        return 0;
+    }
+    RtlZeroMemory(diagnostics, sizeof(*diagnostics));
+    bytes = (DWORD)sizeof(*diagnostics);
+    type = 0;
+    error = RegQueryValueExA(
+        class_key, value_name, NULL, &type, (BYTE *)diagnostics, &bytes);
+    RegCloseKey(class_key);
+    /* The registry record is an append-only diagnostic ABI.  A newer probe
+     * must remain able to decode the stable prefix left by an older installed
+     * KMD; the zeroed tail below labels fields added after that KMD as absent.
+     * Require the complete v1 header, self-consistent byte count, and never
+     * accept a future record that would have been truncated into this buffer. */
+    if (error != ERROR_SUCCESS || type != REG_BINARY ||
+        bytes < 4u * sizeof(uint32_t) || bytes > sizeof(*diagnostics) ||
+        diagnostics->magic != AGXW_PAGING_DIAGNOSTICS_MAGIC ||
+        diagnostics->version == 0u ||
+        diagnostics->version > AGXW_PAGING_DIAGNOSTICS_VERSION ||
+        diagnostics->struct_size != bytes) {
+        fprintf(stderr,
+                "FAIL stage=registry_paging_diagnostics error=%ld "
+                "type=%lu bytes=%lu maximum=%zu magic=0x%08" PRIx32
+                " version=%" PRIu32 " declared=%" PRIu32 "\n",
+                error, type, bytes, sizeof(*diagnostics),
+                diagnostics->magic, diagnostics->version,
+                diagnostics->struct_size);
+        return 0;
+    }
+    return 1;
+}
+
+int
+main(int argc, char **argv)
+{
+    D3DKMT_ENUMADAPTERS2 enumeration = {0};
+    D3DKMT_ADAPTERINFO *adapters = NULL;
+    D3DKMT_HANDLE adapter = 0;
+    D3DKMT_HANDLE device = 0;
+    D3DKMT_HANDLE paging_queue = 0;
+    D3DKMT_HANDLE allocation = 0;
+    LUID adapter_luid = {0};
+    volatile UINT64 *paging_fence = NULL;
+    UINT64 reserved_va = 0;
+    UINT64 reserved_size = 0;
+    struct probe_va_range diagnostic_range = {0, 0};
+    struct probe_va_range honeykrisp_ranges[2] = {
+        {AGXW_VM_USER_START,
+         AGXW_VM_KERNEL_CARVEOUT_BASE - AGXW_VM_USER_START},
+        {AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE,
+         HONEYKRISP_KERNEL_START -
+             (AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE)}
+    };
+    UINT64 honeykrisp_reserved[2] = {0, 0};
+    int honeykrisp_vm = 0;
+    int get_params_only = 0;
+    int scheduler_stats_only = 0;
+    int paging_diagnostics_only = 0;
+    int registry_paging_diagnostics_only = 0;
+    int locked = 0;
+    int result = 0;
+    NTSTATUS status;
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
+    if (argc == 2 && strcmp(argv[1], "--honeykrisp-vm") == 0) {
+        honeykrisp_vm = 1;
+    } else if (argc == 2 && strcmp(argv[1], "--get-params") == 0) {
+        get_params_only = 1;
+    } else if (argc == 2 && strcmp(argv[1], "--scheduler-stats") == 0) {
+        scheduler_stats_only = 1;
+    } else if (argc == 2 && strcmp(argv[1], "--paging-diagnostics") == 0) {
+        paging_diagnostics_only = 1;
+    } else if (argc == 2 &&
+               strcmp(argv[1], "--registry-paging-diagnostics") == 0) {
+        registry_paging_diagnostics_only = 1;
+    } else if (argc == 4 && strcmp(argv[1], "--reserve-range") == 0) {
+        char *base_end = NULL;
+        char *size_end = NULL;
+
+        diagnostic_range.base = strtoull(argv[2], &base_end, 0);
+        diagnostic_range.size = strtoull(argv[3], &size_end, 0);
+        if (base_end == argv[2] || *base_end != '\0' ||
+            size_end == argv[3] || *size_end != '\0' ||
+            diagnostic_range.size == 0) {
+            fprintf(stderr, "FAIL stage=arguments reason=bad_reserve_range\n");
+            return 2;
+        }
+    } else if (argc != 1) {
+        fprintf(stderr,
+                "usage: agxw-memory-probe "
+                "[--honeykrisp-vm|--get-params|--scheduler-stats|"
+                "--paging-diagnostics|--registry-paging-diagnostics|"
+                "--reserve-range BASE SIZE]\n");
+        return 2;
+    }
+
+    if (registry_paging_diagnostics_only)
+        goto paging_diagnostics;
+
+    status = D3DKMTEnumAdapters2(&enumeration);
+    if (status < 0) {
+        status_failed("enum_count", status);
+        return 2;
+    }
+    if (enumeration.NumAdapters == 0) {
+        fprintf(stderr, "FAIL stage=enum_count reason=no_adapters\n");
+        return 2;
+    }
+
+    adapters = (D3DKMT_ADAPTERINFO *)calloc(enumeration.NumAdapters,
+                                             sizeof(*adapters));
+    if (adapters == NULL) {
+        fprintf(stderr, "FAIL stage=enum_alloc reason=out_of_memory\n");
+        return 2;
+    }
+    enumeration.pAdapters = adapters;
+    status = D3DKMTEnumAdapters2(&enumeration);
+    if (status < 0) {
+        status_failed("enum_fill", status);
+        result = 2;
+        goto cleanup;
+    }
+
+    for (UINT i = 0; i < enumeration.NumAdapters; ++i) {
+        struct agxw_adapter_identity identity = {0};
+        D3DKMT_QUERYADAPTERINFO query = {0};
+
+        query.hAdapter = adapters[i].hAdapter;
+        query.Type = KMTQAITYPE_UMDRIVERPRIVATE;
+        query.pPrivateDriverData = &identity;
+        query.PrivateDriverDataSize = sizeof(identity);
+
+        status = D3DKMTQueryAdapterInfo(&query);
+        if (status >= 0 && identity_is_ours(&identity)) {
+            if (adapter != 0) {
+                fprintf(stderr,
+                        "FAIL stage=identity reason=multiple_agxw_adapters\n");
+                result = 2;
+                goto cleanup;
+            }
+            adapter = adapters[i].hAdapter;
+            adapter_luid = adapters[i].AdapterLuid;
+            printf("PASS stage=identity luid=%08" PRIx32 ":%08" PRIx32
+                   " chip=0x%04" PRIx32 " generation=%" PRIu32
+                   " variant=%c revision=0x%02" PRIx32 "\n",
+                   (uint32_t)adapters[i].AdapterLuid.HighPart,
+                   (uint32_t)adapters[i].AdapterLuid.LowPart,
+                   identity.chip_id, identity.gpu_generation,
+                   (char)identity.gpu_variant, identity.gpu_revision);
+        }
+    }
+    if (adapter == 0) {
+        fprintf(stderr, "FAIL stage=identity reason=agxw_not_found\n");
+        result = 2;
+        goto cleanup;
+    }
+
+    if (get_params_only) {
+        struct {
+            struct agxw_escape_header header;
+            uint8_t payload[AGXW_PARAMS_GLOBAL_SIZE];
+        } blob = {0};
+        D3DKMT_ESCAPE escape = {0};
+
+        blob.header.magic = AGXW_ESCAPE_MAGIC;
+        blob.header.version = AGXW_ESCAPE_VERSION;
+        blob.header.op = AGXW_ESC_GET_PARAMS;
+        blob.header.payload_size = AGXW_PARAMS_GLOBAL_SIZE;
+        escape.hAdapter = adapter;
+        escape.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+        escape.pPrivateDriverData = &blob;
+        escape.PrivateDriverDataSize = sizeof(blob);
+
+        status = D3DKMTEscape(&escape);
+        printf("INFO stage=get_params ntstatus=0x%08" PRIx32
+               " escape_status=%" PRId32 " bytes=%zu\n",
+               (uint32_t)status, blob.header.status, sizeof(blob.payload));
+        if (status < 0) {
+            result = 3;
+            goto cleanup;
+        }
+        if (blob.header.status != 0) {
+            fprintf(stderr,
+                    "FAIL stage=get_params reason=provider_status status=%" PRId32
+                    "\n",
+                    blob.header.status);
+            result = 3;
+            goto cleanup;
+        }
+        printf("AGXW_GET_PARAMS_PROBE_PASS\n");
+        goto cleanup;
+    }
+
+    if (scheduler_stats_only) {
+        D3DKMT_QUERYSTATISTICS query = {0};
+        const D3DKMT_QUERYSTATISTICS_PROCESS_NODE_INFORMATION *global;
+        const D3DKMT_QUERYSTATISTICS_PROCESS_NODE_INFORMATION *system;
+        UINT packet;
+
+        query.Type = D3DKMT_QUERYSTATISTICS_NODE;
+        query.AdapterLuid = adapter_luid;
+        query.QueryNode.NodeId = 0u;
+        status = D3DKMTQueryStatistics(&query);
+        if (status < 0) {
+            status_failed("scheduler_stats", status);
+            result = 3;
+            goto cleanup;
+        }
+        global = &query.QueryResult.NodeInformation.GlobalInformation;
+        system = &query.QueryResult.NodeInformation.SystemInformation;
+        for (packet = 0u;
+             packet < D3DKMT_QUERYSTATISTICS_DMA_PACKET_TYPE_MAX;
+             packet++) {
+            printf("SCHED_DMA packet=%u global=%lu/%lu/%lu/%lu "
+                   "system=%lu/%lu/%lu/%lu\n",
+                   packet,
+                   global->PacketStatistics.DmaPacket[packet].PacketSubmited,
+                   global->PacketStatistics.DmaPacket[packet].PacketCompleted,
+                   global->PacketStatistics.DmaPacket[packet].PacketPreempted,
+                   global->PacketStatistics.DmaPacket[packet].PacketFaulted,
+                   system->PacketStatistics.DmaPacket[packet].PacketSubmited,
+                   system->PacketStatistics.DmaPacket[packet].PacketCompleted,
+                   system->PacketStatistics.DmaPacket[packet].PacketPreempted,
+                   system->PacketStatistics.DmaPacket[packet].PacketFaulted);
+        }
+        printf("AGXW_SCHEDULER_STATS_PASS\n");
+        goto cleanup;
+    }
+
+paging_diagnostics:
+    if (paging_diagnostics_only || registry_paging_diagnostics_only) {
+        struct agxw_paging_diagnostics diagnostics = {0};
+        D3DKMT_QUERYADAPTERINFO query = {0};
+        static const char *const compute_pointer_name[
+            AGXW_COMPUTE_DIAG_POINTER_COUNT] = {
+            "work", "micro", "notifier", "queue_info", "stats",
+            "preempt", "timestamps", "driver_stamp", "firmware_stamp",
+            "shader", "helper_data", "sampler_heap"
+        };
+        static const char *const render_pointer_name[
+            AGXW_RENDER_DIAG_POINTER_COUNT] = {
+            "vdm", "vertex_shader", "fragment_shader", "bg", "eot",
+            "partial_bg", "partial_eot", "vertex_helper_data",
+            "fragment_helper_data", "sampler_heap", "depth", "stencil",
+            "scene", "tilemap", "heapmeta", "preempt"
+        };
+        static const char *const render_zero_name[
+            AGXW_RENDER_DIAG_ZERO_ROLE_COUNT] = {
+            "control", "user", "tilemap", "heapmeta", "preempt",
+            "cluster_tilemaps", "cluster_meta"
+        };
+        static const char *const render_block_name[
+            AGXW_RENDER_DIAG_BLOCK_COUNT] = {
+            "pipeline", "bg", "eot", "ppp0", "ppp1", "ppp2",
+            "vertex_code", "fragment_pipeline", "fragment_code",
+            "root_push", "vertex_uniform", "fragment_uniform",
+            "cf_bindings", "post_scene", "post_tilemap", "post_heapmeta",
+            "post_cluster_tilemaps", "post_cluster_meta", "post_preempt",
+            "post_tpc"
+        };
+        static const char *const render_post_name[
+            AGXW_RENDER_DIAG_POST_ROLE_COUNT] = {
+            "scene", "tilemap", "heapmeta", "cluster_tilemaps",
+            "cluster_meta", "preempt", "tpc"
+        };
+
+        if (registry_paging_diagnostics_only) {
+            if (!load_paging_diagnostics_registry(&diagnostics)) {
+                result = 3;
+                goto cleanup;
+            }
+        } else {
+            query.hAdapter = adapter;
+            query.Type = KMTQAITYPE_UMDRIVERPRIVATE;
+            query.pPrivateDriverData = &diagnostics;
+            query.PrivateDriverDataSize = sizeof(diagnostics);
+            status = D3DKMTQueryAdapterInfo(&query);
+            if (status < 0) {
+                status_failed("paging_diagnostics", status);
+                result = 3;
+                goto cleanup;
+            }
+        }
+        printf("PAGING_DIAG magic=0x%08" PRIx32
+               " version=%" PRIu32 " size=%" PRIu32
+               " failure=%" PRIu32 "/0x%08" PRIx32 "/%" PRId32
+               " poison=%" PRIu32 " aperture=%" PRIu32
+               " shadows=%" PRIu32 " uat=%" PRIu32
+               " fence=%" PRIu32 " legacy=%" PRIu32
+               " timer=%" PRIu32 " completion_poison=%" PRIu32
+               " accepted=%" PRIu32 " publishing=%" PRIu32
+               " allocations=%" PRIu32 " shadow_bound=%" PRIu32
+               " shadow_dirty=%" PRIu32 " shadow_failures=%" PRIu32
+               " shadow_in=%" PRIu64 " shadow_out=%" PRIu64
+               " hw_poll=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               "/%" PRIu32 "\n",
+               diagnostics.magic, diagnostics.version,
+               diagnostics.struct_size, diagnostics.failure_count,
+               (uint32_t)diagnostics.failure_status,
+               diagnostics.failure_operation, diagnostics.poisoned,
+               diagnostics.aperture_mapping_count,
+               diagnostics.page_table_shadow_count,
+               diagnostics.user_uat_live_count,
+               diagnostics.last_completed_fence,
+               diagnostics.legacy_notification_count,
+               diagnostics.scheduler_timer_armed,
+               diagnostics.completion_poisoned,
+               diagnostics.accepted_submission_count,
+               diagnostics.publication_in_flight,
+               diagnostics.allocation_count,
+               diagnostics.allocation_shadow_bound_pages,
+               diagnostics.allocation_shadow_dirty_pages,
+               diagnostics.allocation_shadow_sync_failures,
+               diagnostics.allocation_shadow_copy_in_bytes,
+               diagnostics.allocation_shadow_copy_out_bytes,
+               diagnostics.hardware_completion_poll_armed,
+               diagnostics.hardware_completion_poll_arm_count,
+               diagnostics.hardware_completion_poll_fire_count,
+               diagnostics.hardware_completion_poll_drain_count);
+        printf("PAGING_UPDATE detail=%" PRIu32 " flags=0x%08" PRIx32
+               " level=%" PRIu32 " start=%" PRIu32 " count=%" PRIu32
+               " allocation=%" PRIu32 " mode=%" PRIu32
+               " pte_pagesize=%" PRIu32 " pte_valid=%" PRIu32
+               " pte_segment=%" PRIu32 " first_va=0x%08" PRIx32
+               "%08" PRIx32 " allocation_offset=0x%08" PRIx32
+               "%08" PRIx32 " pte_address=0x%08" PRIx32
+               "%08" PRIx32 "\n",
+               diagnostics.failure_detail, diagnostics.update_flags,
+               diagnostics.page_table_level, diagnostics.start_index,
+               diagnostics.entry_count, diagnostics.allocation_present,
+               diagnostics.update_mode,
+               diagnostics.pte_page_table_page_size,
+               diagnostics.pte_valid, diagnostics.pte_segment,
+               diagnostics.first_pte_va_high,
+               diagnostics.first_pte_va_low,
+               diagnostics.allocation_offset_high,
+               diagnostics.allocation_offset_low,
+               diagnostics.pte_page_address_high,
+               diagnostics.pte_page_address_low);
+        printf("QUEUE_CREATE step=%" PRIu32 " status=0x%08" PRIx32 "\n",
+               diagnostics.queue_create_failure_step,
+               (uint32_t)diagnostics.queue_create_failure_status);
+        printf("ROOT_PUBLISH reason=%" PRIu32 " refs=%" PRIu32
+               " vms=%" PRIu32 " old=0x%08" PRIx32 "%08" PRIx32
+               " new=0x%08" PRIx32 "%08" PRIx32 "\n",
+               diagnostics.root_publish_failure_reason,
+               diagnostics.root_publish_device_references,
+               diagnostics.root_publish_matching_vm_count,
+               diagnostics.root_publish_old_root_high,
+               diagnostics.root_publish_old_root_low,
+               diagnostics.root_publish_new_root_high,
+               diagnostics.root_publish_new_root_low);
+        printf("SUBMIT gen=%" PRIu32 " phase=%" PRIu32 " vm=%" PRIu32
+               " queue=%" PRIu32 " hw=%" PRIu32 " notify=%" PRIu32
+               " cmds=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               " events=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               " pipes=0x%08" PRIx32 "\n",
+               diagnostics.submit_generation, diagnostics.submit_phase,
+               diagnostics.submit_vm_id, diagnostics.submit_queue_id,
+               diagnostics.submit_hardware_command_count,
+               diagnostics.submit_notification_count,
+               diagnostics.submit_command_count[0],
+               diagnostics.submit_command_count[1],
+               diagnostics.submit_command_count[2],
+               diagnostics.submit_event_count[0],
+               diagnostics.submit_event_count[1],
+               diagnostics.submit_event_count[2],
+               diagnostics.submit_pipe_mask);
+        printf("SUBMIT_EXEC cdm=0x%08" PRIx32 "%08" PRIx32
+               "..0x%08" PRIx32 "%08" PRIx32
+               " walk=%" PRId32 " pa=0x%08" PRIx32 "%08" PRIx32
+               " words=%08" PRIx32 "/%08" PRIx32 "/%08" PRIx32
+               "/%08" PRIx32 " usc=0x%08" PRIx32 "%08" PRIx32
+               " walk=%" PRId32 " pa=0x%08" PRIx32 "%08" PRIx32
+               " work=0x%08" PRIx32 "%08" PRIx32
+               " ring=%" PRIu32 " target=0x%08" PRIx32 "\n",
+               diagnostics.submit_cdm_base_high,
+               diagnostics.submit_cdm_base_low,
+               diagnostics.submit_cdm_end_high,
+               diagnostics.submit_cdm_end_low,
+               diagnostics.submit_cdm_walk_status,
+               diagnostics.submit_cdm_physical_high,
+               diagnostics.submit_cdm_physical_low,
+               diagnostics.submit_cdm_word[0],
+               diagnostics.submit_cdm_word[1],
+               diagnostics.submit_cdm_word[2],
+               diagnostics.submit_cdm_word[3],
+               diagnostics.submit_usc_base_high,
+               diagnostics.submit_usc_base_low,
+               diagnostics.submit_usc_walk_status,
+               diagnostics.submit_usc_physical_high,
+               diagnostics.submit_usc_physical_low,
+               diagnostics.submit_work_dva_high,
+               diagnostics.submit_work_dva_low,
+               diagnostics.submit_compute_ring_count,
+               diagnostics.submit_target_stamp);
+        printf("SUBMIT_COMPUTE helper=0x%08" PRIx32
+               " cfg=0x%08" PRIx32 " sampler_count=%" PRIu32
+               " data=0x%08" PRIx32 "%08" PRIx32
+               " sampler=0x%08" PRIx32 "%08" PRIx32
+               " shader=0x%08" PRIx32 "%08" PRIx32 "\n",
+               diagnostics.submit_compute_helper_binary,
+               diagnostics.submit_compute_helper_cfg,
+               diagnostics.submit_compute_sampler_count,
+               diagnostics.submit_compute_helper_data_high,
+               diagnostics.submit_compute_helper_data_low,
+               diagnostics.submit_compute_sampler_heap_high,
+               diagnostics.submit_compute_sampler_heap_low,
+               diagnostics.submit_compute_shader_dva_high,
+               diagnostics.submit_compute_shader_dva_low);
+        for (uint32_t index = 0u;
+             index < AGXW_COMPUTE_DIAG_POINTER_COUNT; index++) {
+            printf("SUBMIT_COMPUTE_PTR role=%s dva=0x%08" PRIx32
+                   "%08" PRIx32 " walk=%" PRId32
+                   " pa=0x%08" PRIx32 "%08" PRIx32 "\n",
+                   compute_pointer_name[index],
+                   diagnostics.submit_compute_pointer_dva_high[index],
+                   diagnostics.submit_compute_pointer_dva_low[index],
+                   diagnostics.submit_compute_pointer_walk_status[index],
+                   diagnostics.submit_compute_pointer_physical_high[index],
+                   diagnostics.submit_compute_pointer_physical_low[index]);
+        }
+        printf("SUBMIT_COMPUTE_WORK_HEAD");
+        for (uint32_t index = 0u;
+             index < AGXW_COMPUTE_DIAG_WORK_HEAD_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.submit_compute_work_head[index]);
+        printf("\nSUBMIT_COMPUTE_WORK_TAIL");
+        for (uint32_t index = 0u;
+             index < AGXW_COMPUTE_DIAG_WORK_TAIL_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.submit_compute_work_tail[index]);
+        printf("\nSUBMIT_COMPUTE_WORK_META");
+        for (uint32_t index = 0u;
+             index < AGXW_COMPUTE_DIAG_WORK_META_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.submit_compute_work_meta[index]);
+        printf("\nSUBMIT_COMPUTE_MICRO_HEAD");
+        for (uint32_t index = 0u;
+             index < AGXW_COMPUTE_DIAG_MICRO_HEAD_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.submit_compute_micro_head[index]);
+        printf("\nSUBMIT_COMPUTE_PIPELINE copy=%" PRId32,
+               diagnostics.submit_compute_pipeline_copy_status);
+        for (uint32_t index = 0u;
+             index < AGXW_COMPUTE_DIAG_PIPELINE_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.submit_compute_pipeline_word[index]);
+        printf("\nSUBMIT_COMPUTE_CODE offset=0x%08" PRIx32
+               " dva=0x%08" PRIx32 "%08" PRIx32
+               " walk=%" PRId32 " pa=0x%08" PRIx32 "%08" PRIx32
+               " copy=%" PRId32 " nonzero=%" PRIu32,
+               diagnostics.submit_compute_code_offset,
+               diagnostics.submit_compute_code_dva_high,
+               diagnostics.submit_compute_code_dva_low,
+               diagnostics.submit_compute_code_walk_status,
+               diagnostics.submit_compute_code_physical_high,
+               diagnostics.submit_compute_code_physical_low,
+               diagnostics.submit_compute_code_copy_status,
+               diagnostics.submit_compute_code_nonzero_words);
+        for (uint32_t index = 0u;
+             index < AGXW_COMPUTE_DIAG_CODE_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.submit_compute_code_word[index]);
+        printf("\n");
+        printf("SUBMIT_RENDER gen=%" PRIu32 " vm=%" PRIu32
+               " queue=%" PRIu32 " pipes=0x%08" PRIx32
+               " events=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               " stamps=%08" PRIx32 "-%08" PRIx32
+               "/%08" PRIx32 "-%08" PRIx32
+               "/%08" PRIx32 "-%08" PRIx32 "\n",
+               diagnostics.render_generation, diagnostics.render_vm_id,
+               diagnostics.render_queue_id, diagnostics.render_pipe_mask,
+               diagnostics.render_event_slot[0],
+               diagnostics.render_event_slot[1],
+               diagnostics.render_event_slot[2],
+               diagnostics.render_start_stamp[0],
+               diagnostics.render_target_stamp[0],
+               diagnostics.render_start_stamp[1],
+               diagnostics.render_target_stamp[1],
+               diagnostics.render_start_stamp[2],
+               diagnostics.render_target_stamp[2]);
+        printf("SUBMIT_RENDER_PAYLOAD flags=0x%08" PRIx32
+               " vdm=0x%08" PRIx32 "%08" PRIx32
+               " vertex=%08" PRIx32 "/%08" PRIx32
+               "/0x%08" PRIx32 "%08" PRIx32
+               " fragment=%08" PRIx32 "/%08" PRIx32
+               "/0x%08" PRIx32 "%08" PRIx32
+               " bg=%08" PRIx32 "/%08" PRIx32
+               " eot=%08" PRIx32 "/%08" PRIx32
+               " partial_bg=%08" PRIx32 "/%08" PRIx32
+               " partial_eot=%08" PRIx32 "/%08" PRIx32 "\n",
+               diagnostics.render_flags,
+               diagnostics.render_vdm_base_high,
+               diagnostics.render_vdm_base_low,
+               diagnostics.render_vertex_helper_binary,
+               diagnostics.render_vertex_helper_cfg,
+               diagnostics.render_vertex_helper_data_high,
+               diagnostics.render_vertex_helper_data_low,
+               diagnostics.render_fragment_helper_binary,
+               diagnostics.render_fragment_helper_cfg,
+               diagnostics.render_fragment_helper_data_high,
+               diagnostics.render_fragment_helper_data_low,
+               diagnostics.render_bg_usc,
+               diagnostics.render_bg_rsrc_spec,
+               diagnostics.render_eot_usc,
+               diagnostics.render_eot_rsrc_spec,
+               diagnostics.render_partial_bg_usc,
+               diagnostics.render_partial_bg_rsrc_spec,
+               diagnostics.render_partial_eot_usc,
+               diagnostics.render_partial_eot_rsrc_spec);
+        printf("SUBMIT_RENDER_TARGET size=%" PRIu32 "x%" PRIu32
+               " layers=%" PRIu32 " samples=%" PRIu32 "/%" PRIu32
+               " isp_zls=0x%08" PRIx32
+               " zls=0x%08" PRIx32 "%08" PRIx32
+               " depth=0x%08" PRIx32 "%08" PRIx32 "/%" PRIu32
+               " stencil=0x%08" PRIx32 "%08" PRIx32 "/%" PRIu32
+               " usc=0x%08" PRIx32 "%08" PRIx32
+               " tvb=%" PRIu32 " cluster=%" PRIu32
+               " tiles=%" PRIu32 " (%" PRIu32 "x%" PRIu32 ")\n",
+               diagnostics.render_width_px, diagnostics.render_height_px,
+               diagnostics.render_layers, diagnostics.render_samples,
+               diagnostics.render_sample_size_b,
+               diagnostics.render_isp_zls_pixels,
+               diagnostics.render_zls_ctrl_high,
+               diagnostics.render_zls_ctrl_low,
+               diagnostics.render_depth_base_high,
+               diagnostics.render_depth_base_low,
+               diagnostics.render_depth_stride,
+               diagnostics.render_stencil_base_high,
+               diagnostics.render_stencil_base_low,
+               diagnostics.render_stencil_stride,
+               diagnostics.render_usc_base_high,
+               diagnostics.render_usc_base_low,
+               diagnostics.render_tvb_block_count,
+               diagnostics.render_clustering,
+               diagnostics.render_tile_count,
+               diagnostics.render_tiles_x,
+               diagnostics.render_tiles_y);
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_POINTER_COUNT; index++) {
+            printf("SUBMIT_RENDER_PTR role=%s dva=0x%08" PRIx32
+                   "%08" PRIx32 " walk=%" PRId32
+                   " pa=0x%08" PRIx32 "%08" PRIx32 "\n",
+                   render_pointer_name[index],
+                   diagnostics.render_pointer_dva_high[index],
+                   diagnostics.render_pointer_dva_low[index],
+                   diagnostics.render_pointer_walk_status[index],
+                   diagnostics.render_pointer_physical_high[index],
+                   diagnostics.render_pointer_physical_low[index]);
+        }
+        printf("SUBMIT_RENDER_VDM copy=%" PRId32,
+               diagnostics.render_vdm_copy_status);
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_VDM_WORDS; index++)
+            printf(" %08" PRIx32, diagnostics.render_vdm_word[index]);
+        printf("\nSUBMIT_RENDER_ZERO");
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_ZERO_ROLE_COUNT; index++)
+            printf(" %s=%08" PRIx32, render_zero_name[index],
+                   diagnostics.render_zero_first_nonzero[index]);
+        printf("\nSUBMIT_RENDER_WORK vertex=0x%08" PRIx32 "%08" PRIx32,
+               diagnostics.render_vertex_work_dva_high,
+               diagnostics.render_vertex_work_dva_low);
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_WORK_HEAD_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.render_vertex_work_head[index]);
+        printf("\nSUBMIT_RENDER_WORK fragment=0x%08" PRIx32 "%08" PRIx32,
+               diagnostics.render_fragment_work_dva_high,
+               diagnostics.render_fragment_work_dva_low);
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_WORK_HEAD_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.render_fragment_work_head[index]);
+        printf("\nSUBMIT_RENDER_MICRO vertex");
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_MICRO_HEAD_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.render_vertex_micro_head[index]);
+        printf("\nSUBMIT_RENDER_MICRO fragment");
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_MICRO_HEAD_WORDS; index++)
+            printf(" %08" PRIx32,
+                   diagnostics.render_fragment_micro_head[index]);
+        printf("\n");
+        for (uint32_t block = 0u;
+             block < AGXW_RENDER_DIAG_BLOCK_COUNT; block++) {
+            printf("SUBMIT_RENDER_BLOCK role=%s"
+                   " dva=0x%08" PRIx32 "%08" PRIx32
+                   " walk=%" PRId32
+                   " pa=0x%08" PRIx32 "%08" PRIx32
+                   " leaf=0x%08" PRIx32 "%08" PRIx32
+                   " copy=%" PRId32 " declared=%" PRIu32,
+                   render_block_name[block],
+                   diagnostics.render_block_dva_high[block],
+                   diagnostics.render_block_dva_low[block],
+                   diagnostics.render_block_walk_status[block],
+                   diagnostics.render_block_physical_high[block],
+                   diagnostics.render_block_physical_low[block],
+                   diagnostics.render_block_leaf_high[block],
+                   diagnostics.render_block_leaf_low[block],
+                   diagnostics.render_block_copy_status[block],
+                   diagnostics.render_block_declared_words[block]);
+            for (uint32_t index = 0u;
+                 index < AGXW_RENDER_DIAG_BLOCK_WORDS; index++)
+                printf(" %08" PRIx32,
+                       diagnostics.render_block_word[block][index]);
+            printf("\n");
+        }
+        printf("SUBMIT_RENDER_POST generation=%" PRIu32 "\n",
+               diagnostics.render_post_generation);
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_POST_ROLE_COUNT; index++) {
+            printf("SUBMIT_RENDER_POST_SUMMARY role=%s"
+                   " size=0x%08" PRIx32 "%08" PRIx32
+                   " nonzero=%" PRIu32 " first=%08" PRIx32
+                   " last=%08" PRIx32 " xor=%08" PRIx32
+                   " hash=%08" PRIx32 "\n",
+                   render_post_name[index],
+                   diagnostics.render_post_size_high[index],
+                   diagnostics.render_post_size_low[index],
+                   diagnostics.render_post_nonzero_words[index],
+                   diagnostics.render_post_first_nonzero[index],
+                   diagnostics.render_post_last_nonzero[index],
+                   diagnostics.render_post_xor[index],
+                   diagnostics.render_post_hash[index]);
+        }
+        printf("SUBMIT_DDI entries=%" PRIu32 " stage=%" PRIu32
+               " status=0x%08" PRIx32 " flags=0x%08" PRIx32
+               " node=%" PRIu32 " engine=%" PRIu32
+               " dma=%" PRIu32 " umd_private=%" PRIu32
+               " private=%" PRIu32 " va=0x%08" PRIx32 "%08" PRIx32
+               " context=0x%08" PRIx32 "%08" PRIx32 "\n",
+               diagnostics.submit_ddi_entry_count,
+               diagnostics.submit_ddi_stage,
+               (uint32_t)diagnostics.submit_ddi_status,
+               diagnostics.submit_ddi_flags,
+               diagnostics.submit_ddi_node,
+               diagnostics.submit_ddi_engine,
+               diagnostics.submit_ddi_dma_size,
+               diagnostics.submit_ddi_umd_private_size,
+               diagnostics.submit_ddi_private_size,
+               diagnostics.submit_ddi_va_high,
+               diagnostics.submit_ddi_va_low,
+               diagnostics.submit_ddi_context_high,
+               diagnostics.submit_ddi_context_low);
+        printf("LEGACY_SUBMIT entries=%" PRIu32 " flags=0x%08" PRIx32
+               " node=%" PRIu32 " engine=%" PRIu32 " segment=%" PRIu32
+               " dma=%" PRIu32 " range=%" PRIu32 "..%" PRIu32
+               " private=%" PRIu32 " range=%" PRIu32 "..%" PRIu32
+               " va=0x%08" PRIx32 "%08" PRIx32
+               " pa=0x%08" PRIx32 "%08" PRIx32
+               " context=0x%08" PRIx32 "%08" PRIx32
+               " fence=%" PRIu32 "\n",
+               diagnostics.legacy_submit_entry_count,
+               diagnostics.legacy_submit_flags,
+               diagnostics.legacy_submit_node,
+               diagnostics.legacy_submit_engine,
+               diagnostics.legacy_submit_segment,
+               diagnostics.legacy_submit_dma_size,
+               diagnostics.legacy_submit_start,
+               diagnostics.legacy_submit_end,
+               diagnostics.legacy_submit_private_size,
+               diagnostics.legacy_submit_private_start,
+               diagnostics.legacy_submit_private_end,
+               diagnostics.legacy_submit_va_high,
+               diagnostics.legacy_submit_va_low,
+               diagnostics.legacy_submit_physical_high,
+               diagnostics.legacy_submit_physical_low,
+               diagnostics.legacy_submit_context_high,
+               diagnostics.legacy_submit_context_low,
+               diagnostics.legacy_submit_fence);
+        printf("SUBMIT_DMA vm=%" PRIu32 " fetch=%" PRId32
+               " walk=%" PRId32 " path=%" PRId32
+               " failure_va=0x%08" PRIx32 "%08" PRIx32
+               " ttbr0=0x%08" PRIx32 "%08" PRIx32
+               " ttbr1=0x%08" PRIx32 "%08" PRIx32
+               " count=%" PRIu32 "\n",
+               diagnostics.submit_dma_vm_id,
+               diagnostics.submit_dma_fetch_status,
+               diagnostics.submit_dma_walk_status,
+               diagnostics.submit_dma_path_status,
+               diagnostics.submit_dma_failure_va_high,
+               diagnostics.submit_dma_failure_va_low,
+               diagnostics.submit_dma_ttbr0_high,
+               diagnostics.submit_dma_ttbr0_low,
+               diagnostics.submit_dma_ttbr1_high,
+               diagnostics.submit_dma_ttbr1_low,
+               diagnostics.submit_dma_path_count);
+        for (uint32_t index = 0u;
+             index < diagnostics.submit_dma_path_count && index < 3u;
+             index++) {
+            printf("SUBMIT_DMA_PATH level=%" PRIu32
+                   " pa=0x%08" PRIx32 "%08" PRIx32
+                   " value=0x%08" PRIx32 "%08" PRIx32 "\n",
+                   index + 1u,
+                   diagnostics.submit_dma_path_pa_high[index],
+                   diagnostics.submit_dma_path_pa_low[index],
+                   diagnostics.submit_dma_path_value_high[index],
+                   diagnostics.submit_dma_path_value_low[index]);
+        }
+        printf("SUBMIT_TRANSPORT attempts=%" PRIu32
+               " status=0x%08" PRIx32 " committed=%" PRIu32
+               " irreversible=%" PRIu32 " terminal=%" PRIu32
+               " publish_status=0x%08" PRIx32 "\n",
+               diagnostics.submit_transport_attempts,
+               (uint32_t)diagnostics.submit_transport_status,
+               diagnostics.submit_transport_committed,
+               diagnostics.submit_transport_irreversible,
+               diagnostics.submit_terminal_faulted,
+               (uint32_t)diagnostics.submit_publish_status);
+        printf("COMPLETION_NOTIFY count=%" PRIu32
+               " success=%" PRIu32 " fault=%" PRIu32
+               " fence=%" PRIu32 " type=%" PRIu32
+               " flags=0x%08" PRIx32 " status=0x%08" PRIx32
+               " tdr_deferred=%" PRIu32 "\n",
+               diagnostics.completion_notify_count,
+               diagnostics.completion_notify_succeeded,
+               diagnostics.completion_notify_fault,
+               diagnostics.completion_notify_fence,
+               diagnostics.completion_notify_interrupt_type,
+               diagnostics.completion_notify_page_fault_flags,
+               (uint32_t)diagnostics.completion_notify_status,
+               diagnostics.tdr_deferred_abandon);
+        printf("COMPLETION_EVENT endpoint=%" PRIu32
+               " payload=0x%08" PRIx32 "%08" PRIx32
+               " prepare=%" PRId32 " kind=%" PRIu32
+               " timeout=%" PRIu32 "/0x%08" PRIx32 "/%" PRId32
+               " event=%" PRIu32 "/%" PRIu32
+               " actions=%" PRIu32 " token=0x%08" PRIx32 "%08" PRIx32
+               " progress=0x%08" PRIx32
+               " queue=%" PRIu32 "/%" PRIu32
+               " priority=%" PRIu32 "\n",
+               diagnostics.completion_message_endpoint,
+               diagnostics.completion_message_payload_high,
+               diagnostics.completion_message_payload_low,
+               diagnostics.completion_event_prepare_result,
+               diagnostics.completion_event_kind,
+               diagnostics.completion_event_timeout_counter,
+               diagnostics.completion_event_timeout_unk,
+               diagnostics.completion_event_timeout_slot,
+               diagnostics.completion_event_before_rptr,
+               diagnostics.completion_event_before_wptr,
+               diagnostics.completion_event_action_count,
+               diagnostics.completion_event_action_token_high,
+               diagnostics.completion_event_action_token_low,
+               (uint32_t)diagnostics.completion_progress_status,
+               diagnostics.completion_progress_queue_id,
+               diagnostics.completion_progress_queue_generation,
+               diagnostics.completion_progress_priority);
+        for (uint32_t index = 0u; index < 3u; index++) {
+            printf("COMPLETION_PROGRESS pipe=%" PRIu32
+                   " channel=%" PRIu32 "/%" PRIu32
+                   " work=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "\n",
+                   index,
+                   diagnostics.completion_pipe_channel_rptr[index],
+                   diagnostics.completion_pipe_channel_wptr[index],
+                   diagnostics.completion_work_queue_doneptr[index],
+                   diagnostics.completion_work_queue_rptr[index],
+                   diagnostics.completion_work_queue_wptr[index]);
+        }
+        printf("TEARDOWN context=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               " last=0x%08" PRIx32 "/0x%08" PRIx32 "/%" PRId32
+               " device=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               " last=0x%08" PRIx32 "/%" PRIu32 "/%" PRId32
+               "/0x%08" PRIx32
+               " process=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+               " last=0x%08" PRIx32 "/%" PRIu32
+               " live=%" PRIu32 "/%" PRIu32 "\n",
+               diagnostics.context_destroy_entry_count,
+               diagnostics.context_destroy_success_count,
+               diagnostics.context_destroy_failure_count,
+               (uint32_t)diagnostics.context_destroy_last_status,
+               (uint32_t)diagnostics.context_destroy_last_backend_status,
+               diagnostics.context_destroy_last_result,
+               diagnostics.device_destroy_entry_count,
+               diagnostics.device_destroy_success_count,
+               diagnostics.device_destroy_failure_count,
+               (uint32_t)diagnostics.device_destroy_last_status,
+               diagnostics.device_destroy_last_detail,
+               diagnostics.device_destroy_last_vm_result,
+               (uint32_t)diagnostics.device_destroy_last_backend_status,
+               diagnostics.process_destroy_entry_count,
+               diagnostics.process_destroy_success_count,
+               diagnostics.process_destroy_failure_count,
+               (uint32_t)diagnostics.process_destroy_last_status,
+               diagnostics.process_destroy_last_detail,
+               diagnostics.vm_live_count,
+               diagnostics.context_live_count);
+        printf("QUEUE_DESTROY entry=%" PRIu32 " success=%" PRIu32
+               " failure=%" PRIu32 " context=%" PRIu32
+               " stage=%" PRIu32 " status=0x%08" PRIx32 "\n",
+               diagnostics.queue_destroy_entry_count,
+               diagnostics.queue_destroy_success_count,
+               diagnostics.queue_destroy_failure_count,
+               diagnostics.queue_destroy_last_context_id,
+               diagnostics.queue_destroy_last_stage,
+               (uint32_t)diagnostics.queue_destroy_last_status);
+        printf("AGXW_PAGING_DIAGNOSTICS_PASS\n");
+        goto cleanup;
+    }
+
+    {
+        D3DKMT_CREATEDEVICE create_device = {0};
+        create_device.hAdapter = adapter;
+        status = D3DKMTCreateDevice(&create_device);
+        if (status < 0) {
+            status_failed("create_device", status);
+            result = 3;
+            goto cleanup;
+        }
+        device = create_device.hDevice;
+        printf("PASS stage=create_device handle=%" PRIu32 "\n", device);
+    }
+
+    {
+        D3DKMT_CREATEPAGINGQUEUE create_queue = {0};
+        create_queue.hDevice = device;
+        create_queue.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+        create_queue.PhysicalAdapterIndex = 0;
+        status = D3DKMTCreatePagingQueue(&create_queue);
+        if (status < 0) {
+            status_failed("create_paging_queue", status);
+            result = 4;
+            goto cleanup;
+        }
+        paging_queue = create_queue.hPagingQueue;
+        paging_fence =
+            (volatile UINT64 *)create_queue.FenceValueCPUVirtualAddress;
+        printf("PASS stage=create_paging_queue queue=%" PRIu32
+               " fence=%" PRIu32 "\n",
+               paging_queue, create_queue.hSyncObject);
+    }
+
+    if (honeykrisp_vm) {
+        if (!reserve_exact(paging_queue, paging_fence,
+                           &honeykrisp_ranges[0],
+                           "honeykrisp_reserve_low",
+                           &honeykrisp_reserved[0]) ||
+            !reserve_exact(paging_queue, paging_fence,
+                           &honeykrisp_ranges[1],
+                           "honeykrisp_reserve_high",
+                           &honeykrisp_reserved[1])) {
+            result = 5;
+        }
+        goto cleanup;
+    }
+
+    if (diagnostic_range.size != 0) {
+        if (!reserve_exact(paging_queue, paging_fence, &diagnostic_range,
+                           "diagnostic_reserve", &reserved_va)) {
+            result = 5;
+        } else {
+            reserved_size = diagnostic_range.size;
+        }
+        goto cleanup;
+    }
+
+    {
+        D3DDDI_RESERVEGPUVIRTUALADDRESS reserve = {0};
+        reserve.hPagingQueue = paging_queue;
+        reserve.BaseAddress = PROBE_GPU_VA;
+        reserve.MinimumAddress = PROBE_GPU_VA;
+        reserve.MaximumAddress = PROBE_GPU_VA + PROBE_BYTES;
+        reserve.Size = PROBE_BYTES;
+        reserve.ReservationType = D3DDDIGPUVIRTUALADDRESS_RESERVE_NO_ACCESS;
+
+        status = D3DKMTReserveGpuVirtualAddress(&reserve);
+        if (status < 0) {
+            status_failed("reserve_gpu_va", status);
+            result = 5;
+            goto cleanup;
+        }
+        reserved_va = reserve.VirtualAddress;
+        reserved_size = PROBE_BYTES;
+        if (!wait_paging_fence(paging_fence, reserve.PagingFenceValue,
+                               "reserve_gpu_va")) {
+            result = 5;
+            goto cleanup;
+        }
+        if (reserved_va != PROBE_GPU_VA) {
+            fprintf(stderr,
+                    "FAIL stage=reserve_gpu_va reason=base_relocated"
+                    " requested=0x%016" PRIx64 " returned=0x%016" PRIx64
+                    "\n",
+                    (uint64_t)PROBE_GPU_VA, (uint64_t)reserved_va);
+            result = 5;
+            goto cleanup;
+        }
+        printf("PASS stage=reserve_gpu_va base=0x%016" PRIx64
+               " size=0x%" PRIx64 "\n",
+               (uint64_t)reserved_va, (uint64_t)PROBE_BYTES);
+    }
+
+    {
+        struct agxw_alloc_private private_data = {
+            AGXW_ALLOC_PRIVATE_VERSION,
+            sizeof(struct agxw_alloc_private),
+            PROBE_BYTES,
+            AGXW_ALLOC_WRITEBACK,
+            AGXW_PAGE_BITS,
+            0
+        };
+        D3DDDI_ALLOCATIONINFO2 allocation_info = {0};
+        D3DKMT_CREATEALLOCATION create_allocation = {0};
+
+        allocation_info.pPrivateDriverData = &private_data;
+        allocation_info.PrivateDriverDataSize = sizeof(private_data);
+        create_allocation.hDevice = device;
+        create_allocation.NumAllocations = 1;
+        create_allocation.pAllocationInfo2 = &allocation_info;
+
+        status = D3DKMTCreateAllocation2(&create_allocation);
+        if (status < 0) {
+            status_failed("create_allocation", status);
+            result = 6;
+            goto cleanup;
+        }
+        allocation = allocation_info.hAllocation;
+        printf("PASS stage=create_allocation handle=%" PRIu32
+               " bytes=%" PRIu64 " page=0x%" PRIx64 "\n",
+               allocation, (uint64_t)PROBE_BYTES,
+               (uint64_t)AGXW_PAGE_SIZE);
+    }
+
+    {
+        D3DDDI_MAKERESIDENT resident = {0};
+        resident.hPagingQueue = paging_queue;
+        resident.NumAllocations = 1;
+        resident.AllocationList = &allocation;
+        status = D3DKMTMakeResident(&resident);
+        if (status < 0) {
+            status_failed("make_resident", status);
+            result = 7;
+            goto cleanup;
+        }
+        if (!wait_paging_fence(paging_fence, resident.PagingFenceValue,
+                               "make_resident")) {
+            result = 7;
+            goto cleanup;
+        }
+        printf("PASS stage=make_resident fence=%" PRIu64 "\n",
+               (uint64_t)resident.PagingFenceValue);
+    }
+
+    {
+        D3DDDI_MAPGPUVIRTUALADDRESS map = {0};
+        map.hPagingQueue = paging_queue;
+        map.BaseAddress = PROBE_GPU_VA;
+        map.MinimumAddress = PROBE_GPU_VA;
+        map.MaximumAddress = PROBE_GPU_VA + PROBE_BYTES;
+        map.hAllocation = allocation;
+        map.OffsetInPages = 0;
+        map.SizeInPages = PROBE_BYTES / AGXW_WDDM_PAGE_SIZE;
+        map.Protection.Write = 1;
+
+        status = D3DKMTMapGpuVirtualAddress(&map);
+        if (status < 0) {
+            status_failed("map_gpu_va", status);
+            result = 8;
+            goto cleanup;
+        }
+        if (!wait_paging_fence(paging_fence, map.PagingFenceValue,
+                               "map_gpu_va")) {
+            result = 8;
+            goto cleanup;
+        }
+        if (map.VirtualAddress != PROBE_GPU_VA) {
+            fprintf(stderr,
+                    "FAIL stage=map_gpu_va reason=base_relocated"
+                    " requested=0x%016" PRIx64 " returned=0x%016" PRIx64
+                    "\n",
+                    (uint64_t)PROBE_GPU_VA, (uint64_t)map.VirtualAddress);
+            result = 8;
+            goto cleanup;
+        }
+        printf("PASS stage=map_gpu_va base=0x%016" PRIx64
+               " wddm_pages=%" PRIu64 " uat_pages=%" PRIu64 "\n",
+               (uint64_t)map.VirtualAddress,
+               (uint64_t)map.SizeInPages,
+               (uint64_t)(PROBE_BYTES / AGXW_PAGE_SIZE));
+    }
+
+    {
+        D3DKMT_LOCK2 lock = {0};
+        uint32_t *words;
+        const size_t word_count = (size_t)(PROBE_BYTES / sizeof(uint32_t));
+
+        lock.hDevice = device;
+        lock.hAllocation = allocation;
+        status = D3DKMTLock2(&lock);
+        if (status < 0) {
+            status_failed("lock", status);
+            result = 9;
+            goto cleanup;
+        }
+        locked = 1;
+        if (lock.pData == NULL) {
+            fprintf(stderr, "FAIL stage=lock reason=null_mapping\n");
+            result = 9;
+            goto cleanup;
+        }
+
+        words = (uint32_t *)lock.pData;
+        for (size_t i = 0; i < word_count; ++i)
+            words[i] = UINT32_C(0xa5000000) ^ (uint32_t)i;
+        MemoryBarrier();
+        for (size_t i = 0; i < word_count; ++i) {
+            const uint32_t expected = UINT32_C(0xa5000000) ^ (uint32_t)i;
+            if (words[i] != expected) {
+                fprintf(stderr,
+                        "FAIL stage=cpu_verify index=%zu expected=0x%08" PRIx32
+                        " observed=0x%08" PRIx32 "\n",
+                        i, expected, words[i]);
+                result = 9;
+                goto cleanup;
+            }
+        }
+        printf("PASS stage=cpu_verify words=%zu\n", word_count);
+    }
+
+cleanup:
+    if (locked) {
+        D3DKMT_UNLOCK2 unlock = {0};
+        unlock.hDevice = device;
+        unlock.hAllocation = allocation;
+        status = D3DKMTUnlock2(&unlock);
+        if (status < 0 && result == 0) {
+            status_failed("unlock", status);
+            result = 10;
+        }
+    }
+    if (reserved_va != 0) {
+        D3DKMT_FREEGPUVIRTUALADDRESS free_va = {0};
+        free_va.hAdapter = adapter;
+        free_va.BaseAddress = reserved_va;
+        free_va.Size = reserved_size;
+        status = D3DKMTFreeGpuVirtualAddress(&free_va);
+        if (status < 0 && result == 0) {
+            status_failed("free_gpu_va", status);
+            result = 10;
+        }
+    }
+    for (UINT i = 0; i < 2; ++i) {
+        if (honeykrisp_reserved[i] != 0) {
+            D3DKMT_FREEGPUVIRTUALADDRESS free_va = {0};
+            free_va.hAdapter = adapter;
+            free_va.BaseAddress = honeykrisp_reserved[i];
+            free_va.Size = honeykrisp_ranges[i].size;
+            status = D3DKMTFreeGpuVirtualAddress(&free_va);
+            if (status < 0 && result == 0) {
+                status_failed("free_honeykrisp_gpu_va", status);
+                result = 10;
+            }
+        }
+    }
+    if (allocation != 0) {
+        D3DKMT_DESTROYALLOCATION2 destroy_allocation = {0};
+        destroy_allocation.hDevice = device;
+        destroy_allocation.phAllocationList = &allocation;
+        destroy_allocation.AllocationCount = 1;
+        status = D3DKMTDestroyAllocation2(&destroy_allocation);
+        if (status < 0 && result == 0) {
+            status_failed("destroy_allocation", status);
+            result = 10;
+        }
+    }
+    if (paging_queue != 0) {
+        D3DDDI_DESTROYPAGINGQUEUE destroy_queue = {0};
+        destroy_queue.hPagingQueue = paging_queue;
+        status = D3DKMTDestroyPagingQueue(&destroy_queue);
+        if (status < 0 && result == 0) {
+            status_failed("destroy_paging_queue", status);
+            result = 10;
+        }
+    }
+    if (device != 0) {
+        D3DKMT_DESTROYDEVICE destroy_device = {0};
+        destroy_device.hDevice = device;
+        status = D3DKMTDestroyDevice(&destroy_device);
+        if (status < 0 && result == 0) {
+            status_failed("destroy_device", status);
+            result = 10;
+        }
+    }
+    if (adapters != NULL) {
+        for (UINT i = 0; i < enumeration.NumAdapters; ++i) {
+            if (adapters[i].hAdapter != 0) {
+                D3DKMT_CLOSEADAPTER close_adapter = {0};
+                close_adapter.hAdapter = adapters[i].hAdapter;
+                (void)D3DKMTCloseAdapter(&close_adapter);
+            }
+        }
+    }
+    free(adapters);
+
+    if (result == 0) {
+        printf(honeykrisp_vm ? "AGXW_HONEYKRISP_VM_PROBE_PASS\n"
+                            : "AGXW_MEMORY_PROBE_PASS\n");
+    }
+    return result;
+}

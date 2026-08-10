@@ -367,7 +367,8 @@ static int classify_terminal_event(
                 event->result.channel_event_value))
             return NTASI_AGX_EVENT_COMPLETION_ERR_TAMPER;
         transaction->fired_count = 1u;
-        transaction->fired_slot[0] = event->result.channel_event_slot;
+        transaction->fired_slot[0] =
+            (uint8_t)event->result.channel_event_slot;
         transaction->slot_class[0] =
             NTASI_AGX_EVENT_COMPLETION_SLOT_PROGRESS;
         transaction->observed_stamp[0] =

@@ -36,6 +36,21 @@
 #include "aurora_umd_objsize.h"
 
 /* ---------------------------------------------------------------------------
+ * Diagnostic trace hook -- compiled in ONLY for AuroraD3D11_diag.dll, the
+ * Stage B instrumentation variant (umd/probe/aurora_kmt_diag.c provides the
+ * implementation).  The shipping build does not define AURORA_UMD_DIAG, the
+ * macro erases to a no-op, and the audited export surface and behaviour of
+ * AuroraD3D11.dll are untouched -- build-macos.sh enforces the export half.
+ * ------------------------------------------------------------------------- */
+#ifdef AURORA_UMD_DIAG
+void AuroraUmdDiagRecord(const char *what, unsigned long value);
+#define AURORA_UMD_DIAG_TRACE(what, value) \
+    AuroraUmdDiagRecord((what), (unsigned long)(value))
+#else
+#define AURORA_UMD_DIAG_TRACE(what, value) ((void)0)
+#endif
+
+/* ---------------------------------------------------------------------------
  * Adapter and device objects
  *
  * The runtime owns the storage for the device: it asks pfnCalcPrivateDeviceSize

@@ -32,6 +32,9 @@ typedef struct _APPLE_DISPLAY_DCP_PLATFORM {
 NTSTATUS AppleDisplayDcpPlatformPrepare(
     _In_opt_ PCM_RESOURCE_LIST TranslatedResources,
     _Out_ PAPPLE_DISPLAY_DCP_PLATFORM Platform);
+NTSTATUS AppleDisplayDcpPlatformPrepareInventory(
+    _In_ const struct asi_disp_dcp_resource_inventory *Inventory,
+    _Out_ PAPPLE_DISPLAY_DCP_PLATFORM Platform);
 NTSTATUS AppleDisplayDcpPlatformRelease(
     _Inout_ PAPPLE_DISPLAY_DCP_PLATFORM Platform);
 NTSTATUS AppleDisplayDcpPlatformAdoptInheritedFramebuffer(

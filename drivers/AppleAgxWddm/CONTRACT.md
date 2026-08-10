@@ -145,15 +145,13 @@ keeps the panel and the POST display ownership it takes at
 `AppleDisplay.c:509`. We never call `DxgkCbAcquirePostDisplayOwnership` and we
 never implement a VidPN DDI.
 
-`HybridIntegrated` is left 0 deliberately: setting it invites the OS hybrid
-DList/mux machinery (`HybridAcpiChainingRequired`,
-`NoHybridDiscreteDListDllSupport` in `DXGK_DRIVERCAPS`, `d3dkmddi.h:2455-2480`)
-which has ACPI `_DSM` expectations we cannot satisfy. Cross-adapter composition
-with `AppleDisplay` uses the plain cross-adapter-resource path
-(`DXGK_VIDMMCAPS.CrossAdapterResource`, `d3dkmddi.h:2266`), not the hybrid path.
-**ASSUMED**: that DWM will composite across two adapters this way without the
-hybrid flags. Falsified if DWM refuses to use a render-only adapter that is not
-marked hybrid.
+`HybridIntegrated` is 0 and `HybridDiscrete` is 1. Live 0.1.114 evidence
+falsified the earlier plain-cross-adapter assumption: LogonUI explicitly opened
+AGX, but DWM bound the AppleDisplay KMDOD and loaded WARP without attempting the
+AGX UMD. The zero-output AGX adapter therefore follows Windows' documented
+hybrid-discrete contract. `CrossAdapterResource` carries the composed surface,
+and the package registers the separate allocation-free `AuroraDList.dll` which
+returns the high-performance preference through `QueryDListForApplication2`.
 
 ### 2.3 VendorId / DeviceId — read this carefully
 
@@ -428,14 +426,14 @@ Enforced by `agxw_va_protection_validate()` and host-tested:
 placeholder — it kept the escape count at two while flagging the defect — but
 it is not what the contract says now.
 
-### 3.6 What is **not** in v0.1
+### 3.6 Standard-allocation boundary
 
-- **No Standard Allocations.** `DxgkDdiGetStandardAllocationDriverData` returns
-  `STATUS_NOT_SUPPORTED`. There is no primary, no shared primary surface, no
-  GDI-renderable staging surface.
-- **No `DxgkDdiDescribeAllocation`.** It exists only to describe primaries to
-  the OS; with zero VidPN sources there is nothing to describe. Returns
-  `STATUS_NOT_SUPPORTED`.
+- `DxgkDdiGetStandardAllocationDriverData` supports the linear shared-primary,
+  shadow, staging, and GDI/cross-adapter shapes required by the render table.
+  It preserves width, height, and format in the pinned 32-byte allocation blob.
+- `DxgkDdiDescribeAllocation` returns that retained geometry for exactly those
+  allocations. Ordinary Honeykrisp/Vulkan allocations remain undescribed;
+  the callback never invents texture metadata for a raw BO.
 - **`CREATEALLOCATIONFLAGS.ExistingSysMem`: NO.** AGX BOs must be 16 KiB
   physically-chunked (§3.2); arbitrary user pages are not. Returns
   `STATUS_INVALID_PARAMETER`. **This is a real limitation** — it means no
@@ -1421,12 +1419,11 @@ are mild:
    **Resolved without compromise:** the blob is optional, `blob_size == 0` is
    legal, and the validator accepts it. Neither consumer pays for the other's
    model.
-2. **What "the allocator" means for a primary.** Task #9 will eventually need
-   primaries and `DxgkDdiDescribeAllocation`; task #11 never will. v0.1 has
-   neither (§3.6), so the conflict is deferred, not resolved. When primaries
-   land in Stage 4 they will be an `AGXW_ALLOC_*` flag, not a separate
-   allocation path — I am recording that here so it does not get designed
-   twice.
+2. **What "the allocator" means for a primary.** The shared allocation path
+   now retains and describes standard linear geometry without changing the BO
+   allocator or the pinned private-data size. Honeykrisp continues to pass a
+   zero descriptor for ordinary Vulkan allocations; no second allocator was
+   introduced.
 
 There is **no conflict on any of the load-bearing decisions** — VA regime,
 sync, submission, escapes, private-data sizes. Both consumers asked for GPU-VA

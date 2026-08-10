@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sun, 9 Aug 2026 20:10:00 -0400
+Subject: [PATCH] d3d11: import a borrowed local D3DKMT allocation
+
+The D3D runtime creates swap-chain allocations through the UMD callback, but
+those allocations are not NT-security-shareable resources. A conventional
+OpenSharedResource path therefore cannot alias the runtime allocation into
+the renamed DXVK/Honeykrisp device and would require a second pixel store.
+
+Add one private method at the tail of Aurora's UMD-only interop interface. It
+constructs a normal DXVK texture using the KMT external-memory path, but tags
+the 32-bit same-process D3DKMT allocation handle in the otherwise pointer-wide
+HANDLE. Honeykrisp recognizes this exact tag, imports the existing allocation
+as borrowed storage, and leaves its lifetime with the outer D3D runtime.
+
+The method is deliberately absent from the app-local DXVK build: this patch is
+applied only to the renamed UMD variant, and appending it preserves every
+existing interop vtable slot.
+---
+ src/d3d11/d3d11_interop.cpp | 60 ++++++++++++++++++++++++++++++++++++-
+ src/d3d11/d3d11_interop.h   |  7 ++++-
+ src/dxgi/dxgi_interfaces.h  | 18 +++++++++++
+ src/dxvk/dxvk_image.cpp     |  3 ++
+ 4 files changed, 86 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_interop.cpp b/src/d3d11/d3d11_interop.cpp
+index 04fef38..0ca537c 100644
+--- a/src/d3d11/d3d11_interop.cpp
++++ b/src/d3d11/d3d11_interop.cpp
+@@ -157,4 +157,62 @@ namespace dxvk {
+       return E_INVALIDARG;
+     }
+   }
+-}
+\ No newline at end of file
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInterop::CreateTexture2DFromD3DKMTAllocation(
++          const D3D11_TEXTURE2D_DESC1 *pDesc,
++          UINT hAllocation,
++          ID3D11Texture2D **ppTexture2D) {
++
++    InitReturnPtr(ppTexture2D);
++
++    if (!pDesc || !hAllocation)
++      return E_INVALIDARG;
++
++    D3D11_COMMON_TEXTURE_DESC desc;
++    desc.Width          = pDesc->Width;
++    desc.Height         = pDesc->Height;
++    desc.Depth          = 1;
++    desc.MipLevels      = pDesc->MipLevels;
++    desc.ArraySize      = pDesc->ArraySize;
++    desc.Format         = pDesc->Format;
++    desc.SampleDesc     = pDesc->SampleDesc;
++    desc.Usage          = pDesc->Usage;
++    desc.BindFlags      = pDesc->BindFlags;
++    desc.CPUAccessFlags = pDesc->CPUAccessFlags;
++    desc.MiscFlags      = pDesc->MiscFlags;
++    desc.TextureLayout  = pDesc->TextureLayout;
++
++    // A runtime allocation is process-local, not an NT security handle.
++    // Select the KMT external-memory path and strip mutually exclusive
++    // sharing modes supplied by the outer D3D runtime.
++    desc.MiscFlags &= ~(D3D11_RESOURCE_MISC_SHARED_NTHANDLE
++                      | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
++    desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
++
++    HRESULT hr = D3D11CommonTexture::NormalizeTextureProperties(&desc);
++
++    if (FAILED(hr))
++      return hr;
++
++    if (!ppTexture2D)
++      return S_FALSE;
++
++    // This tag is private to the Aurora UMD stack. Honeykrisp accepts it only
++    // for OPAQUE_WIN32_KMT imports and extracts the low 32-bit allocation
++    // handle without attempting OpenResource or taking allocation ownership.
++    static_assert(sizeof(uintptr_t) == sizeof(uint64_t));
++    constexpr uint64_t LocalD3DKMTAllocationTag = UINT64_C(0x4157584c00000000);
++    const HANDLE taggedHandle = reinterpret_cast<HANDLE>(
++      static_cast<uintptr_t>(LocalD3DKMTAllocationTag | hAllocation));
++
++    try {
++      Com<D3D11Texture2D> texture = new D3D11Texture2D(
++        m_device, &desc, nullptr, taggedHandle);
++      *ppTexture2D = texture.ref();
++      return S_OK;
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      return E_INVALIDARG;
++    }
++  }
++}
+diff --git a/src/d3d11/d3d11_interop.h b/src/d3d11/d3d11_interop.h
+index 48ee4c3..e9f5f3e 100644
+--- a/src/d3d11/d3d11_interop.h
++++ b/src/d3d11/d3d11_interop.h
+@@ -56,6 +56,11 @@ namespace dxvk {
+             const D3D11_TEXTURE2D_DESC1* pDesc,
+             VkImage                      vkImage,
+             ID3D11Texture2D**            ppTexture2D);
++
++    HRESULT STDMETHODCALLTYPE CreateTexture2DFromD3DKMTAllocation(
++            const D3D11_TEXTURE2D_DESC1* pDesc,
++            UINT                         hAllocation,
++            ID3D11Texture2D**            ppTexture2D);
+     
+   private:
+     
+@@ -64,4 +69,4 @@ namespace dxvk {
+     
+   };
+   
+-}
+\ No newline at end of file
++}
+diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
+index 390eee5..a7e231c 100644
+--- a/src/dxgi/dxgi_interfaces.h
++++ b/src/dxgi/dxgi_interfaces.h
+@@ -413,6 +413,24 @@ IDXGIVkInteropDevice1 : public IDXGIVkInteropDevice {
+     const D3D11_TEXTURE2D_DESC1* pDesc,
+           VkImage               vkImage,
+           ID3D11Texture2D**     ppTexture2D) = 0;
++
++  /**
++   * \brief Creates a texture over a same-process D3DKMT allocation
++   *
++   * Aurora's D3D UMD receives a runtime-owned allocation for swap-chain
++   * back buffers. Such an allocation is deliberately not an NT-shareable
++   * object, but it is already a valid process-local D3DKMT allocation on the
++   * same adapter. This private UMD-only entry point wraps that allocation in
++   * a DXVK texture without allocating a second pixel store.
++   *
++   * The allocation remains owned by the caller and must outlive the returned
++   * texture. The Vulkan driver recognizes the tagged KMT import generated by
++   * this method and treats the underlying allocation as borrowed.
++   */
++  virtual HRESULT STDMETHODCALLTYPE CreateTexture2DFromD3DKMTAllocation(
++    const D3D11_TEXTURE2D_DESC1* pDesc,
++          UINT                  hAllocation,
++          ID3D11Texture2D**     ppTexture2D) = 0;
+ };
+ 
+ /**
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index 01e7953..b61c3f3 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -354,5 +354,8 @@ namespace dxvk {
+           Rc<DxvkResourceAllocation>&& resource,
+     const DxvkImageUsageInfo&         usageInfo) {
++    if (!resource)
++      throw DxvkError("DxvkImage: Failed to allocate image storage");
++
+     Rc<DxvkResourceAllocation> old = std::move(m_storage);
+
+     // Self-assignment is possible here if we
+-- 
+2.50.1

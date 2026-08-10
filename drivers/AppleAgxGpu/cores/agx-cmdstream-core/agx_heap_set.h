@@ -169,6 +169,17 @@ int ntasi_agx_heap_garbage_snapshot(
     const struct ntasi_agx_heap_set *set,
     struct ntasi_agx_heap_garbage_snapshot *out);
 
+/*
+ * Reports whether a cache-flushing DeviceControl command can make enough
+ * bookkeeping nodes available for the requested transaction. This is the
+ * shared allocator-pressure rule used by both Windows KMD front ends;
+ * platforms still own publication, acknowledgement, and collection.
+ */
+int ntasi_agx_heap_garbage_flush_required(
+    const struct ntasi_agx_heap_set *set,
+    const uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT],
+    bool *flush_required);
+
 /* Collects exactly the pre-command prefix captured by snapshot.  Both class
  * counts are validated before either heap is mutated. */
 int ntasi_agx_heap_garbage_collect(

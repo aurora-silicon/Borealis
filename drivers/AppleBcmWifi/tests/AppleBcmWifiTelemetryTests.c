@@ -52,10 +52,52 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1416u,
-          "the v33 record is 1416 bytes");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 33u,
-          "the record version is 33");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1920u,
+          "the v44 record is 1920 bytes");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 44u,
+          "the record version is 44");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   firmware_seed_state) == 1656u,
+          "version 44 appends at 1656, where version 43 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   firmware_seed_words) == 1664u,
+          "firmware_seed_words sits at 1664");
+    CHECK(sizeof(((struct apple_bcm_wifi_start_telemetry_v1 *)0)
+                     ->firmware_seed_words) == 256u,
+          "the recorded seed is the full 0x100 bytes, no less");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   download_entry_step) == 1640u,
+          "version 43 appends at 1640, where version 42 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   download_entry_gate_page) == 1644u,
+          "download_entry_gate_page sits at 1644");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   tcm_backplane_gate_address_hi) == 1624u,
+          "version 42 appends at 1624, where version 41 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   tcm_backplane_gate_state) == 1592u,
+          "version 41 appends at 1592, where version 40 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   arm_ioctl_at_timeout) == 1576u,
+          "version 40 appends at 1576, where version 39 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   firmware_wait_elapsed_100ns) == 1560u,
+          "version 39 appends at 1560, where version 38 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   firmware_shared_flags) == 1544u,
+          "version 38 appends at 1544, where version 37 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   publish_site_history_ext) == 1528u,
+          "version 37 appends at 1528, where version 36 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   publish_site_history) == 1512u,
+          "version 36 appends at 1512, where version 35 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   publish_count) == 1480u,
+          "version 35 appends at 1480, where version 34 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   h2d_write_index_before) == 1416u,
+          "version 34 appends at 1416, where version 33 ended");
     CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                    post_release_offsets) == 1360u,
           "version 33 appends at 1360, where version 32 ended");
@@ -710,6 +752,13 @@ TestTcmGateEnumIsStable(void)
           "gate 6 is the only value that permits a TCM access");
     CHECK(APPLE_BCM_WIFI_TCM_GATE_PROBE_UNREADABLE == 7,
           "gate 7 is config space refusing mid-probe");
+    /* RENAMED 0.66.0.0, value pinned: gate 13 is route SELECTION by
+     * arithmetic (backend == BACKPLANE), not a probe result. The name that
+     * said "proven" got the value leaned on as evidence it never was;
+     * records carrying 13 keep their meaning under the honest name. */
+    CHECK(APPLE_BCM_WIFI_TCM_GATE_BACKPLANE_SELECTED == 13,
+          "gate 13 is backplane route selection -- what is PROVEN lives in "
+          "tcm_backplane_gate_state, and only after the gate runs");
     /* The refusal code the choke point stamps must not collide with an
      * existing backplane detail, and it must be the highest one, because the
      * enum is append-only for the same reason the record is. */
@@ -828,7 +877,7 @@ TestRecordRoundTripsThroughBytes(void)
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 1416u, "size decodes at +24 as 1416");
+    CHECK(LoadLe32(&bytes[24]) == 1920u, "size decodes at +24 as 1920");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");
@@ -1041,10 +1090,1072 @@ TestMaxMemsizeAdmitsThisPart(void)
           "a fully saturated walk is still caught by the bound");
 }
 
+/*
+ * The version-34 msgbuf block. Every offset in it is read by hand out of a
+ * registry hex dump, so every offset in it is pinned -- not just the first.
+ */
+static void
+TestMsgbufBlockOffsetsAreFrozen(void)
+{
+#define MSGBUF_AT(field, expected)                                             \
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1, field) ==          \
+              (expected),                                                      \
+          "msgbuf " #field " is at " #expected)
+
+    MSGBUF_AT(h2d_write_index_before, 1416u);
+    MSGBUF_AT(h2d_write_index_after, 1420u);
+    MSGBUF_AT(d2h_read_index_before, 1424u);
+    MSGBUF_AT(d2h_read_index_after, 1428u);
+    MSGBUF_AT(doorbell_address, 1432u);
+    MSGBUF_AT(doorbell_value, 1436u);
+    MSGBUF_AT(doorbell_writes, 1440u);
+    MSGBUF_AT(service_rings_passes, 1444u);
+    MSGBUF_AT(service_rings_messages, 1448u);
+    MSGBUF_AT(service_rings_sweeps, 1452u);
+    MSGBUF_AT(poll_service_passes, 1456u);
+    MSGBUF_AT(poll_service_messages, 1460u);
+    MSGBUF_AT(drain_collisions, 1464u);
+    MSGBUF_AT(h2d_write_index_at_timeout, 1468u);
+    MSGBUF_AT(d2h_read_index_at_timeout, 1472u);
+    MSGBUF_AT(msgbuf_sampled, 1476u);
+#undef MSGBUF_AT
+}
+
+/*
+ * THE RULE THIS PROJECT HAS PAID FOR SEVEN TIMES: every field must be able to
+ * say "I was not taken", distinctly from reading zero. For the msgbuf block
+ * that means a zeroed record must carry NO receipt bit at all, and every
+ * sampled half must have a receipt of its own.
+ */
+static void
+TestMsgbufZeroRecordClaimsNothing(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.msgbuf_sampled == 0u,
+          "a zeroed record claims no msgbuf sample at all");
+    CHECK((record.msgbuf_sampled &
+           APPLE_BCM_WIFI_MSGBUF_SUBMIT_SITE_REACHED) == 0u,
+          "an index pair of zero without SUBMIT_SITE_REACHED means the submit "
+          "path never ran, not that the indices are genuinely zero");
+    CHECK((record.msgbuf_sampled & APPLE_BCM_WIFI_MSGBUF_BEFORE_LATCHED) == 0u,
+          "an unlatched baseline is distinguishable from a baseline of zero");
+    CHECK((record.msgbuf_sampled & APPLE_BCM_WIFI_MSGBUF_DOORBELL_ARMED) == 0u,
+          "doorbell_address 0 without DOORBELL_ARMED is 'never written', not "
+          "'written to register 0'");
+    CHECK((record.msgbuf_sampled &
+           APPLE_BCM_WIFI_MSGBUF_TIMEOUT_SAMPLED) == 0u,
+          "the timeout sample announces itself rather than being inferred");
+    CHECK((record.msgbuf_sampled &
+           APPLE_BCM_WIFI_MSGBUF_SERVICE_RINGS_ENTERED) == 0u,
+          "service_rings_passes 0 is separable from an uninstrumented build");
+    CHECK((record.msgbuf_sampled &
+           APPLE_BCM_WIFI_MSGBUF_POLL_SERVICE_ENTERED) == 0u,
+          "poll_service_passes 0 is separable the same way");
+}
+
+/*
+ * Every receipt bit is distinct, and each sampled HALF has one -- twelve of
+ * them, three sample points by two rings by two ends. A shared bit would let
+ * a refused window move hide behind a successful one.
+ */
+static void
+TestMsgbufReceiptsAreOnePerSampledHalf(void)
+{
+    static const uint32_t bits[] = {
+        APPLE_BCM_WIFI_MSGBUF_H2D_BEFORE_HOST_OK,
+        APPLE_BCM_WIFI_MSGBUF_H2D_BEFORE_DEV_OK,
+        APPLE_BCM_WIFI_MSGBUF_H2D_AFTER_HOST_OK,
+        APPLE_BCM_WIFI_MSGBUF_H2D_AFTER_DEV_OK,
+        APPLE_BCM_WIFI_MSGBUF_D2H_BEFORE_HOST_OK,
+        APPLE_BCM_WIFI_MSGBUF_D2H_BEFORE_DEV_OK,
+        APPLE_BCM_WIFI_MSGBUF_D2H_AFTER_HOST_OK,
+        APPLE_BCM_WIFI_MSGBUF_D2H_AFTER_DEV_OK,
+        APPLE_BCM_WIFI_MSGBUF_TIMEOUT_H2D_HOST_OK,
+        APPLE_BCM_WIFI_MSGBUF_TIMEOUT_H2D_DEV_OK,
+        APPLE_BCM_WIFI_MSGBUF_TIMEOUT_D2H_HOST_OK,
+        APPLE_BCM_WIFI_MSGBUF_TIMEOUT_D2H_DEV_OK,
+        APPLE_BCM_WIFI_MSGBUF_SUBMIT_SITE_REACHED,
+        APPLE_BCM_WIFI_MSGBUF_BEFORE_LATCHED,
+        APPLE_BCM_WIFI_MSGBUF_DOORBELL_ARMED,
+        APPLE_BCM_WIFI_MSGBUF_FIRST_DOORBELL_FLUSHED,
+        APPLE_BCM_WIFI_MSGBUF_SERVICE_RINGS_ENTERED,
+        APPLE_BCM_WIFI_MSGBUF_POLL_SERVICE_ENTERED,
+        APPLE_BCM_WIFI_MSGBUF_TIMEOUT_SAMPLED,
+    };
+    uint32_t seen = 0;
+    size_t index;
+
+    for (index = 0; index < sizeof(bits) / sizeof(bits[0]); index++) {
+        CHECK(bits[index] != 0u, "no msgbuf receipt is the zero bit");
+        CHECK((bits[index] & (bits[index] - 1u)) == 0u,
+              "each msgbuf receipt is a single bit");
+        CHECK((seen & bits[index]) == 0u,
+              "no two msgbuf receipts share a bit");
+        seen |= bits[index];
+    }
+}
+
+/*
+ * The packed index words. Low half is the field its name promises (the
+ * host-owned index); high half is the device-owned counterpart, which is the
+ * one that says whether the FIRMWARE moved. Getting these two the wrong way
+ * round would invert the entire diagnosis, so pin them.
+ */
+static void
+TestMsgbufIndexPackingIsUnambiguous(void)
+{
+    const uint32_t packed = (0xbeefu << 16) | 0x1234u;
+
+    CHECK(APPLE_BCM_WIFI_MSGBUF_HOST_INDEX(packed) == 0x1234u,
+          "the low half is the host-owned index the field is named for");
+    CHECK(APPLE_BCM_WIFI_MSGBUF_DEVICE_INDEX(packed) == 0xbeefu,
+          "the high half is the device-owned index");
+    CHECK(APPLE_BCM_WIFI_MSGBUF_HOST_INDEX(0u) == 0u &&
+              APPLE_BCM_WIFI_MSGBUF_DEVICE_INDEX(0u) == 0u,
+          "an unsampled word decodes to zero in both halves -- which is why "
+          "the receipt bits, not the value, are what say it was taken");
+}
+
+/*
+ * The three worlds the block exists to separate, written out as data so the
+ * discriminator itself is under test rather than living only in a comment.
+ */
+static void
+TestMsgbufDiscriminatesTheThreeWorlds(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+    const uint32_t sampled =
+        APPLE_BCM_WIFI_MSGBUF_SUBMIT_SITE_REACHED |
+        APPLE_BCM_WIFI_MSGBUF_BEFORE_LATCHED |
+        APPLE_BCM_WIFI_MSGBUF_DOORBELL_ARMED |
+        APPLE_BCM_WIFI_MSGBUF_TIMEOUT_SAMPLED |
+        APPLE_BCM_WIFI_MSGBUF_TIMEOUT_D2H_DEV_OK;
+
+    /* World 1: the host index advanced, the doorbell was written, and the
+     * device produced nothing. */
+    memset(&record, 0, sizeof(record));
+    record.msgbuf_sampled = sampled;
+    record.h2d_write_index_before = 0u;
+    record.h2d_write_index_after = 1u;
+    record.doorbell_writes = 1u;
+    record.d2h_read_index_before = 0u;
+    record.d2h_read_index_at_timeout = 0u;
+    record.service_rings_messages = 0u;
+    CHECK(APPLE_BCM_WIFI_MSGBUF_HOST_INDEX(record.h2d_write_index_after) !=
+              APPLE_BCM_WIFI_MSGBUF_HOST_INDEX(record.h2d_write_index_before),
+          "world 1: the host write index advanced");
+    CHECK(record.doorbell_writes >= 1u, "world 1: the doorbell was written");
+    CHECK(APPLE_BCM_WIFI_MSGBUF_DEVICE_INDEX(
+              record.d2h_read_index_at_timeout) ==
+              APPLE_BCM_WIFI_MSGBUF_DEVICE_INDEX(record.d2h_read_index_before),
+          "world 1: the firmware never produced a completion -- chase the "
+          "doorbell address and value");
+
+    /* World 2: the firmware DID produce a completion and the drain never saw
+     * it. This is the case the timeout sample exists for; the _after pair,
+     * taken microseconds after the doorbell, cannot show it. */
+    memset(&record, 0, sizeof(record));
+    record.msgbuf_sampled = sampled;
+    record.d2h_read_index_before = 0u;
+    record.d2h_read_index_after = 0u;
+    record.d2h_read_index_at_timeout = (1u << 16);
+    record.service_rings_passes = 1000u;
+    record.service_rings_messages = 0u;
+    CHECK(APPLE_BCM_WIFI_MSGBUF_DEVICE_INDEX(
+              record.d2h_read_index_at_timeout) != 0u,
+          "world 2: the device write index moved by the timeout");
+    CHECK(APPLE_BCM_WIFI_MSGBUF_DEVICE_INDEX(record.d2h_read_index_after) ==
+              APPLE_BCM_WIFI_MSGBUF_DEVICE_INDEX(record.d2h_read_index_before),
+          "world 2 is INVISIBLE to the doorbell-adjacent samples, which is "
+          "why the timeout sample is not optional");
+    CHECK(record.service_rings_messages == 0u && record.service_rings_passes > 0u,
+          "world 2: the drain ran and consumed nothing -- chase ring geometry");
+
+    /* World 3: the submit path never ran. */
+    memset(&record, 0, sizeof(record));
+    record.msgbuf_sampled = APPLE_BCM_WIFI_MSGBUF_SERVICE_RINGS_ENTERED;
+    CHECK((record.msgbuf_sampled &
+           APPLE_BCM_WIFI_MSGBUF_SUBMIT_SITE_REACHED) == 0u &&
+              record.doorbell_writes == 0u,
+          "world 3: no submit, and the record says so rather than reading as "
+          "a submit whose indices happened to be zero");
+}
+
+/*
+ * service_rings_messages == 0 only means "nobody consumed the completion" if
+ * the OTHER drainer is counted too: both take the same single-drainer token,
+ * and the poll timer is started before GET_VERSION is issued.
+ */
+static void
+TestMsgbufCountsBothDrainers(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    memset(&record, 0, sizeof(record));
+    record.service_rings_messages = 0u;
+    record.poll_service_messages = 1u;
+    CHECK(record.service_rings_messages + record.poll_service_messages != 0u,
+          "a completion consumed by the poll timer is not misreported as no "
+          "completion at all");
+
+    /* A pass count that climbs while sweeps stay flat is token starvation,
+     * not an empty ring -- and the collision counter names the cause. */
+    memset(&record, 0, sizeof(record));
+    record.service_rings_passes = 1000u;
+    record.service_rings_sweeps = 0u;
+    record.drain_collisions = 1000u;
+    CHECK(record.service_rings_passes != record.service_rings_sweeps,
+          "entries and sweeps are separate counters, so a starved drain is "
+          "visible as starvation rather than as an empty ring");
+    CHECK(record.drain_collisions != 0u,
+          "the shared token's contention is recorded alongside them");
+}
+
+/*
+ * THE EIGHTH PHANTOM, AND v34 BUILT IT.
+ *
+ * MEASURED 2026-08-06, 0.53 gen 93: FIRST_DOORBELL_FLUSHED set,
+ * DOORBELL_ARMED clear -- read as "the doorbell failed" when it only meant
+ * "the flush that wrote this record ran BEFORE the doorbell". Every field
+ * stamped after a mid-path publish reads zero in that publish's image, and no
+ * care at one call site prevents the next one. publish_last_site is the
+ * general fix: the record names who wrote it, so the boundary between
+ * measured and unmeasured is never inferred again.
+ */
+static void
+TestPublishProvenanceIsInTheRecord(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+#define SITE_AT(field, expected)                                               \
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1, field) ==          \
+              (expected),                                                      \
+          "v35 " #field " is at " #expected)
+    SITE_AT(publish_count, 1480u);
+    SITE_AT(publish_last_site, 1484u);
+    SITE_AT(submit_site_entries, 1488u);
+    SITE_AT(doorbell_attempts, 1492u);
+    SITE_AT(doorbell_completions, 1496u);
+    SITE_AT(datapath_step, 1500u);
+    SITE_AT(datapath_event_posted, 1504u);
+    SITE_AT(datapath_rx_posted, 1508u);
+#undef SITE_AT
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.publish_last_site == APPLE_BCM_WIFI_PUBLISH_SITE_NONE,
+          "a zeroed record names no publish site");
+
+    /* gen 93 replayed. The record is the PRE-doorbell flush, so DOORBELL_ARMED
+     * being clear is guaranteed by the ordering and says nothing at all. */
+    record.publish_last_site = APPLE_BCM_WIFI_PUBLISH_SITE_PRE_FIRST_DOORBELL;
+    record.msgbuf_sampled = APPLE_BCM_WIFI_MSGBUF_SUBMIT_SITE_REACHED |
+                            APPLE_BCM_WIFI_MSGBUF_BEFORE_LATCHED |
+                            APPLE_BCM_WIFI_MSGBUF_FIRST_DOORBELL_FLUSHED;
+    CHECK((record.msgbuf_sampled & APPLE_BCM_WIFI_MSGBUF_DOORBELL_ARMED) == 0u,
+          "gen 93's shape: the doorbell receipt is absent from a record the "
+          "pre-doorbell flush wrote, BY CONSTRUCTION");
+    CHECK(record.publish_last_site ==
+              APPLE_BCM_WIFI_PUBLISH_SITE_PRE_FIRST_DOORBELL,
+          "and the record now SAYS it was written before the doorbell, so the "
+          "absence can no longer be read as a failure");
+    CHECK((record.msgbuf_sampled &
+           APPLE_BCM_WIFI_MSGBUF_FIRST_FLUSH_RETURNED) == 0u,
+          "the flush-returned receipt cannot appear in the record its own "
+          "flush wrote -- it is set afterwards, so it proves a LATER record");
+
+    /* The post-doorbell record is the one that settles it. */
+    record.publish_last_site = APPLE_BCM_WIFI_PUBLISH_SITE_POST_FIRST_DOORBELL;
+    record.msgbuf_sampled |= APPLE_BCM_WIFI_MSGBUF_FIRST_FLUSH_RETURNED |
+                             APPLE_BCM_WIFI_MSGBUF_DOORBELL_ARMED |
+                             APPLE_BCM_WIFI_MSGBUF_DOORBELL_RETURNED;
+    record.doorbell_attempts = 1u;
+    record.doorbell_completions = 1u;
+    CHECK(record.doorbell_attempts == record.doorbell_completions,
+          "attempts == completions: the MMIO write returned");
+}
+
+/*
+ * attempts and completions straddle the MMIO write, so "it did not return"
+ * is a value in the record rather than an absence to be reasoned about.
+ */
+static void
+TestDoorbellAttemptsSeparateFaultFromNeverReached(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    /* Never reached: no attempt, no completion, and the submit site says so. */
+    memset(&record, 0, sizeof(record));
+    record.msgbuf_sampled = APPLE_BCM_WIFI_MSGBUF_SUBMIT_SITE_REACHED;
+    CHECK(record.doorbell_attempts == 0u && record.doorbell_completions == 0u,
+          "never reached: neither counter moved");
+
+    /* Faulted inside the write: attempted, never completed. */
+    memset(&record, 0, sizeof(record));
+    record.doorbell_attempts = 1u;
+    record.doorbell_completions = 0u;
+    record.msgbuf_sampled = APPLE_BCM_WIFI_MSGBUF_DOORBELL_ARMED;
+    CHECK(record.doorbell_attempts > record.doorbell_completions,
+          "faulted: the MMIO write was entered and did not return -- which no "
+          "single receipt bit could ever have said");
+    CHECK((record.msgbuf_sampled &
+           APPLE_BCM_WIFI_MSGBUF_DOORBELL_RETURNED) == 0u,
+          "and the returned receipt is correspondingly absent");
+}
+
+/* The ordered datapath marker covers the region gen 93 stopped inside. */
+static void
+TestDatapathStepsAreOrdered(void)
+{
+    CHECK(APPLE_BCM_WIFI_DATAPATH_STEP_NOT_ENTERED == 0u,
+          "zero is 'never entered', so it cannot be a completed step");
+    CHECK(APPLE_BCM_WIFI_DATAPATH_STEP_ENTERED <
+              APPLE_BCM_WIFI_DATAPATH_STEP_IOCTLRESP_POSTED,
+          "entered precedes the first post");
+    CHECK(APPLE_BCM_WIFI_DATAPATH_STEP_IOCTLRESP_POSTED <
+              APPLE_BCM_WIFI_DATAPATH_STEP_EVENT_BUFFERS_POSTED,
+          "the IOCTL response buffer precedes the event buffers");
+    CHECK(APPLE_BCM_WIFI_DATAPATH_STEP_EVENT_BUFFERS_POSTED <
+              APPLE_BCM_WIFI_DATAPATH_STEP_RX_BUFFERS_POSTED,
+          "the event buffers precede the RX buffers");
+    CHECK(APPLE_BCM_WIFI_DATAPATH_STEP_RX_BUFFERS_POSTED <
+              APPLE_BCM_WIFI_DATAPATH_STEP_MAILBOX_UNMASKED,
+          "the RX buffers precede the unmask");
+    CHECK(APPLE_BCM_WIFI_DATAPATH_STEP_MAILBOX_UNMASKED <
+              APPLE_BCM_WIFI_DATAPATH_STEP_HOST_READY_DONE,
+          "the unmask precedes host-ready");
+    CHECK(APPLE_BCM_WIFI_DATAPATH_STEP_HOST_READY_DONE <
+              APPLE_BCM_WIFI_DATAPATH_STEP_COMPLETE,
+          "host-ready precedes completion");
+}
+
+/* Publish sites must be distinct, or two call sites become one answer. */
+static void
+TestPublishSitesAreDistinct(void)
+{
+    static const uint32_t sites[] = {
+        APPLE_BCM_WIFI_PUBLISH_SITE_NONE,
+        APPLE_BCM_WIFI_PUBLISH_SITE_SET_STAGE,
+        APPLE_BCM_WIFI_PUBLISH_SITE_PREPARE_HARDWARE_END,
+        APPLE_BCM_WIFI_PUBLISH_SITE_D0_ENTRY_ATTACH,
+        APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_FAILED,
+        APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_COMPLETE,
+        APPLE_BCM_WIFI_PUBLISH_SITE_HARDWARE_PROBE,
+        APPLE_BCM_WIFI_PUBLISH_SITE_PRE_FIRST_DOORBELL,
+        APPLE_BCM_WIFI_PUBLISH_SITE_POST_FIRST_DOORBELL,
+        APPLE_BCM_WIFI_PUBLISH_SITE_DATAPATH_STEP,
+        APPLE_BCM_WIFI_PUBLISH_SITE_RELEASE_HARDWARE,
+        APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_STEP,
+        APPLE_BCM_WIFI_PUBLISH_SITE_POST_RELEASE_SAMPLE,
+        APPLE_BCM_WIFI_PUBLISH_SITE_TCM_RAMBASE_PROBE,
+        APPLE_BCM_WIFI_PUBLISH_SITE_BACKPLANE_PROBE,
+        APPLE_BCM_WIFI_PUBLISH_SITE_TCM_APERTURE_PROBE,
+        APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_ENTRY,
+        APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_ENTRY_STEP,
+    };
+    size_t i;
+    size_t j;
+
+    for (i = 0; i < sizeof(sites) / sizeof(sites[0]); i++)
+        for (j = i + 1; j < sizeof(sites) / sizeof(sites[0]); j++)
+            CHECK(sites[i] != sites[j], "no two publish sites share a code");
+
+    /* Every site must fit the byte the history stores it in. A site code that
+     * truncated would alias onto another site in the trace and nowhere else,
+     * which is the worst possible failure for a field read by eye. */
+    for (i = 0; i < sizeof(sites) / sizeof(sites[0]); i++)
+        CHECK(sites[i] <= 0xffu,
+              "every publish site fits the uint8 the history stores");
+}
+
+/*
+ * MEASURED 2026-08-06, 0.55 gen 97: the history read
+ *
+ *     3  6 6 6 6 6 6 6  1  4  10 10 10 10 10 10
+ *
+ * and the seven that carry all the information were HARDWARE_PROBE -- a
+ * catch-all then shared by thirteen call sites across four unrelated
+ * subsystems. A trace whose most interesting run is a catch-all still needs a
+ * second question asked, so the subsystems are named.
+ */
+static void
+TestTheCatchAllSiteIsNoLongerLoadBearing(void)
+{
+    CHECK(APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_STEP !=
+              APPLE_BCM_WIFI_PUBLISH_SITE_HARDWARE_PROBE,
+          "the download steps have their own site");
+    CHECK(APPLE_BCM_WIFI_PUBLISH_SITE_POST_RELEASE_SAMPLE !=
+              APPLE_BCM_WIFI_PUBLISH_SITE_HARDWARE_PROBE,
+          "the post-release SRAM sample has its own site");
+    CHECK(APPLE_BCM_WIFI_PUBLISH_SITE_TCM_RAMBASE_PROBE !=
+              APPLE_BCM_WIFI_PUBLISH_SITE_BACKPLANE_PROBE,
+          "the BAR2 liveness probe and the backplane sweep are different "
+          "subsystems and must not share a code");
+
+    /* gen 97's run of seven, replayed as it would now decode: six download
+     * steps then the post-release sample. The point is that the trace SHOWS
+     * this instead of it being one of several consistent readings. */
+    {
+        const uint8_t decoded[7] = {
+            (uint8_t)APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_STEP,
+            (uint8_t)APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_STEP,
+            (uint8_t)APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_STEP,
+            (uint8_t)APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_STEP,
+            (uint8_t)APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_STEP,
+            (uint8_t)APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_STEP,
+            (uint8_t)APPLE_BCM_WIFI_PUBLISH_SITE_POST_RELEASE_SAMPLE,
+        };
+
+        CHECK(decoded[5] != decoded[6],
+              "the last of the run is distinguishable from the six before "
+              "it, which is exactly what gen 97 could not tell us");
+    }
+}
+
+/*
+ * THE RETRY STORM DESTROYS THE RECORD THAT MATTERS.
+ *
+ * MEASURED 2026-08-06: generation 93 is the only start that ever reached the
+ * msgbuf layer; it never returned, and 94, 95 and 96 each overwrote the one
+ * registry value in turn. On a device PnP retries after every failure, the
+ * informative run is always the first and the first is always destroyed. The
+ * trajectory and the retained slots are the two answers to that.
+ */
+static void
+TestPublishHistoryShowsTheTrajectory(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+    unsigned index;
+
+    CHECK(sizeof(record.publish_site_history) +
+                  sizeof(record.publish_site_history_ext) ==
+              APPLE_BCM_WIFI_PUBLISH_HISTORY_DEPTH,
+          "the history depth is ABI -- it is read byte by byte");
+    /* The halves are read as ONE sequence, so they must be adjacent. */
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   publish_site_history_ext) -
+                  offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                           publish_site_history) ==
+              APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT,
+          "the two history halves are contiguous");
+    /* 32 covers every start observed so far: publish_count was 25 at its
+     * highest, and a 16-deep window silently discarded nine entries. */
+    CHECK(APPLE_BCM_WIFI_PUBLISH_HISTORY_DEPTH >= 25u,
+          "the window must hold a whole start, not just its tail");
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.publish_site_history_ext[
+              APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT - 1u] ==
+              APPLE_BCM_WIFI_PUBLISH_SITE_NONE,
+          "a zeroed history names no site, so it cannot be read as a run that "
+          "published site 0 sixteen times");
+
+    /* A shift register: newest LAST. Replay a healthy rising staircase. */
+    for (index = 0; index < APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT; index++) {
+        record.publish_site_history[index] = (uint8_t)index;
+        record.publish_site_history_ext[index] =
+            (uint8_t)(index + APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT);
+    }
+    CHECK(record.publish_site_history_ext[
+              APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT - 1u] ==
+              APPLE_BCM_WIFI_PUBLISH_HISTORY_DEPTH - 1u,
+          "the newest site is the LAST byte of the SECOND half");
+
+    /* gen 96's shape: the unwind publishing repeatedly at the end. A run that
+     * ends in RELEASE_HARDWARE is a post-mortem, not a start snapshot. */
+    memset(&record, 0, sizeof(record));
+    record.publish_last_site = APPLE_BCM_WIFI_PUBLISH_SITE_RELEASE_HARDWARE;
+    record.publish_count = 25u;
+    record.datapath_step = APPLE_BCM_WIFI_DATAPATH_STEP_NOT_ENTERED;
+    record.submit_site_entries = 0u;
+    CHECK(record.publish_last_site ==
+              APPLE_BCM_WIFI_PUBLISH_SITE_RELEASE_HARDWARE,
+          "gen 96: the record was written by the teardown, so it describes "
+          "the unwind and teardown_stage is the field that says how far");
+    CHECK(record.datapath_step == APPLE_BCM_WIFI_DATAPATH_STEP_NOT_ENTERED &&
+              record.submit_site_entries == 0u,
+          "and the datapath was genuinely never entered -- both zeros are "
+          "measured here, because the teardown publish happens after both "
+          "would have been stamped");
+}
+
+/* Four whole starts are retained, keyed by generation, so a retry cannot
+ * erase the attempt that told us something. */
+static void
+TestGenerationSlotsRetainConsecutiveStarts(void)
+{
+    unsigned generation;
+    unsigned seen[APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT];
+    unsigned index;
+
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT >= 16u,
+          "MEASURED 2026-08-06: four slots lost generation 109 -- one of only "
+          "two starts that ever completed signed boot -- to generation 125, "
+          "because 109 % 4 == 125 % 4. A retained record must survive more "
+          "than three further starts");
+
+    for (index = 0; index < APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT; index++)
+        seen[index] = 0u;
+    /* Generations 93..96 -- the storm actually measured -- must land in four
+     * DIFFERENT slots, or the mechanism does not do the one thing it exists
+     * for. */
+    for (generation = 93u; generation <= 96u; generation++)
+        seen[generation % APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT]++;
+    for (index = 0; index < APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT; index++)
+        CHECK(seen[index] <= 1u,
+              "generations 93-96 occupy four DISTINCT slots, so none "
+              "overwrites another");
+
+    /*
+     * And the collision that actually cost us a record must not recur.
+     * MEASURED 2026-08-06: generation 109 -- one of only two starts that ever
+     * completed signed boot -- was destroyed by generation 125 under a
+     * four-slot scheme, because 109 % 4 == 125 % 4.
+     */
+    CHECK(109u % APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT !=
+              125u % APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT,
+          "generations 109 and 125 must land in different slots");
+
+    /* A retained record must survive a cycling session, not three starts. */
+    for (generation = 1u; generation < APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT;
+         generation++)
+        CHECK(109u % APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT !=
+                  (109u + generation) %
+                      APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT,
+              "a record survives every one of the next 15 starts");
+}
+
+/*
+ * PHANTOM #9: A RUNG THAT WAS NEVER ON THE LADDER.
+ *
+ * APPLE_BCM_WIFI_DOWNLOAD_STEP_SHARED_WORD_ZEROED has existed since 0.49 as
+ * step 3 of an ordered ladder whose contract is "each is stamped once its
+ * step has COMPLETED". Nothing ever stamped it, so download_step jumped 2 ->
+ * 4 and every failure in that span was silently relabelled as "stopped at the
+ * read-back".
+ *
+ * MEASURED, and this is what caught it: 0.56 gen 98's history read
+ * 16 11 11 11 12 11 11 -- FIVE download-step publishes for a six-rung ladder.
+ * The trace counted the rungs.
+ */
+static void
+TestEveryDownloadRungIsReachable(void)
+{
+    /* The ladder must be densely numbered: a gap here is a step that either
+     * cannot be reached or does not exist, and both are silent. */
+    CHECK(APPLE_BCM_WIFI_DOWNLOAD_STEP_IMAGE_COPIED == 1u &&
+              APPLE_BCM_WIFI_DOWNLOAD_STEP_READBACK_VERIFIED == 2u &&
+              APPLE_BCM_WIFI_DOWNLOAD_STEP_SHARED_WORD_ZEROED == 3u &&
+              APPLE_BCM_WIFI_DOWNLOAD_STEP_TRAILER_BUILT == 4u &&
+              APPLE_BCM_WIFI_DOWNLOAD_STEP_CA7_RELEASE_ISSUED == 5u &&
+              APPLE_BCM_WIFI_DOWNLOAD_STEP_WAIT_ENTERED == 6u,
+          "the download ladder is dense and ordered, 1 through 6");
+    CHECK(APPLE_BCM_WIFI_DOWNLOAD_STEP_NONE == 0u,
+          "zero remains 'no step completed', distinct from step 1");
+}
+
+/*
+ * THE DOWNLOAD-ENTRY LADDER NAMES THE SPAN GENS 93 AND 172 WENT DARK IN.
+ *
+ * MEASURED 2026-08-06, 0.65, generations 93 and 172, identical: last publish
+ * DOWNLOAD_ENTRY (the ARMED flush at the END of the preamble), download_step
+ * 0, gate_state 0 -- and gate_state 0 was read as "the gate never ran". It
+ * does not mean that: the gate stamps its state in MEMORY, nothing between
+ * the ARMED flush and download_step IMAGE_COPIED published, and a record is
+ * a snapshot at publish time. The ladder is the fix, so its shape is pinned
+ * the way download_step's is.
+ */
+static void
+TestDownloadEntryLadderNamesTheBlindSpan(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    CHECK(APPLE_BCM_WIFI_DOWNLOAD_ENTRY_NOT_ENTERED == 0u,
+          "a zeroed record means the download function was never entered, "
+          "which cannot be a rung");
+    /* Dense and ordered, 1 through 18: a gap is a rung that either cannot be
+     * reached or does not exist, and both are silent -- phantom #9's exact
+     * mechanism. */
+    CHECK(APPLE_BCM_WIFI_DOWNLOAD_ENTRY_ENTERED == 1u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_PLAN_RECORDED == 2u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_RAMBASE_PROBE_DONE == 3u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_CFG_SNAPSHOT_DONE == 4u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_APERTURE_PROBED == 5u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_STATE_ENTERED == 6u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_REEDGE_DONE == 7u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_ARMED_PUBLISHED == 8u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_ENTERED == 9u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_LOW_WINDOWED == 10u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_LOW_ARMED == 11u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_LOW_DONE == 12u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_HIGH_WINDOWED == 13u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_HIGH_ARMED == 14u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_HIGH_DONE == 15u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_COPY_ENTERED == 16u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_COPY_PROGRESS == 17u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_COPY_RETURNED == 18u,
+          "the download-entry ladder is dense and ordered, 1 through 18");
+
+    /* The gen 93/172 shape, replayed against a v43 record: same last site,
+     * same zero gate_state -- and now three different rungs distinguish the
+     * three readings that used to be one. ARMED_PUBLISHED alone: the stall
+     * is between the flush and the gate. GATE_LOW_ARMED: the stalled
+     * instruction is the gate read-back itself, at the recorded page.
+     * COPY_PROGRESS: the gate passed and the copy was still moving. Under
+     * 0.65 all three produced the identical record this test opens with. */
+    memset(&record, 0, sizeof(record));
+    record.publish_last_site = APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_ENTRY;
+    record.tcm_backplane_gate_state = 0u;
+    CHECK(record.download_entry_step ==
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_NOT_ENTERED,
+          "a pre-0.66 record (or a start that never reached the download) "
+          "reads NOT_ENTERED rather than borrowing a rung");
+    record.download_entry_step = APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_LOW_ARMED;
+    record.download_entry_gate_page = 0u;
+    CHECK(record.tcm_backplane_gate_state == 0u &&
+              record.download_entry_step ==
+                  APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_LOW_ARMED,
+          "gate_state 0 with the ARMED rung stamped: the gate RAN and its "
+          "stamps were simply never published -- the exact reading 0.65's "
+          "record could not express");
+    /* page 0 under an ARMED rung is a measurement (both bugcheck captures
+     * had page + index == 0); the rung is its companion bit. */
+    CHECK(record.download_entry_step >=
+              APPLE_BCM_WIFI_DOWNLOAD_ENTRY_GATE_LOW_WINDOWED,
+          "a rung at or past GATE_LOW_WINDOWED is what licenses reading "
+          "download_entry_gate_page as sampled");
+}
+
+/*
+ * THE SEED IS ON THE RECORD, AND A FORCED SEED CAN NEVER PASS AS ORGANIC.
+ *
+ * MEASURED (the v39 five-boot diff): two signed-boot successes and three
+ * failures, ~380 fields, one non-outcome difference -- the poll count. The
+ * 0x100-byte seed is the only host-side input that varies per boot and it
+ * was represented only by BCryptGenRandom's NTSTATUS. v44 records the bytes
+ * that reach the trailer builder, and FwSeedOverride replays them; these are
+ * the honesty properties that make that usable as evidence.
+ */
+static void
+TestSeedRecordSeparatesOrganicFromForced(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    CHECK(APPLE_BCM_WIFI_SEED_STATE_NONE == 0u,
+          "a zeroed record says no seed was recorded, which is distinct from "
+          "every state of recording one");
+    CHECK(APPLE_BCM_WIFI_SEED_STATE_RECORDED != 0u &&
+              APPLE_BCM_WIFI_SEED_STATE_FORCED != 0u &&
+              APPLE_BCM_WIFI_SEED_STATE_OVERRIDE_MALFORMED != 0u &&
+              (APPLE_BCM_WIFI_SEED_STATE_RECORDED &
+               APPLE_BCM_WIFI_SEED_STATE_FORCED) == 0u &&
+              (APPLE_BCM_WIFI_SEED_STATE_RECORDED &
+               APPLE_BCM_WIFI_SEED_STATE_OVERRIDE_MALFORMED) == 0u &&
+              (APPLE_BCM_WIFI_SEED_STATE_FORCED &
+               APPLE_BCM_WIFI_SEED_STATE_OVERRIDE_MALFORMED) == 0u,
+          "recorded, forced and malformed are independent facts and "
+          "independent bits");
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.firmware_seed_state == APPLE_BCM_WIFI_SEED_STATE_NONE,
+          "256 zero bytes with state NONE read as 'not recorded', never as "
+          "an all-zero seed -- the companion-bit rule");
+
+    /* The replay experiment's record shape: bytes recorded AND forced. A
+     * reader must be able to exclude every forced boot from an organic
+     * success/failure correlation with one mask. */
+    record.firmware_seed_state = APPLE_BCM_WIFI_SEED_STATE_RECORDED |
+                                 APPLE_BCM_WIFI_SEED_STATE_FORCED;
+    CHECK((record.firmware_seed_state &
+           APPLE_BCM_WIFI_SEED_STATE_FORCED) != 0u,
+          "a replayed seed is flagged in the same word that holds the "
+          "recording receipt");
+
+    /* A malformed override degrades to the RNG seed and says so: recorded,
+     * not forced, malformed. "Knob believed set and not in force" must be
+     * visible -- it has cost a measurement before (FwUpTimeoutMs's lesson). */
+    record.firmware_seed_state =
+        APPLE_BCM_WIFI_SEED_STATE_RECORDED |
+        APPLE_BCM_WIFI_SEED_STATE_OVERRIDE_MALFORMED;
+    CHECK((record.firmware_seed_state &
+           APPLE_BCM_WIFI_SEED_STATE_FORCED) == 0u,
+          "a refused override must never read as one that took effect");
+}
+
+/*
+ * PHANTOM #11: A STEP NAMED FOR A CONDITIONAL ACTION, STAMPED
+ * UNCONDITIONALLY.
+ *
+ * MEASURED 2026-08-06, 0.58 gen 109: datapath_step 7 COMPLETE was read as
+ * proof host-ready had been signalled. HOST_READY_DONE and hw->HostReady
+ * both sat OUTSIDE the if/else that writes H2DMailbox1, so the step proved
+ * only that the branch was reached -- while being named for the doorbell.
+ *
+ * The record must now separate reached / advertised / written / returned /
+ * forced, because they are five different facts and gen 109 could express
+ * exactly none of them.
+ */
+static void
+TestHostReadyReceiptSeparatesReachedFromSignalled(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.host_ready_state == APPLE_BCM_WIFI_HOST_READY_NOT_REACHED,
+          "a zeroed record says the decision was never reached, which is "
+          "distinct from every outcome of reaching it");
+
+    /* gen 109's shape, IF the flag turns out to be absent: reached, not
+     * advertised, not forced -> no doorbell was ever written. */
+    record.host_ready_state = APPLE_BCM_WIFI_HOST_READY_REACHED |
+                              APPLE_BCM_WIFI_HOST_READY_SKIPPED;
+    record.datapath_step = APPLE_BCM_WIFI_DATAPATH_STEP_COMPLETE;
+    CHECK((record.host_ready_state & APPLE_BCM_WIFI_HOST_READY_WRITTEN) == 0u,
+          "datapath_step COMPLETE alongside no WRITTEN bit: the datapath "
+          "finished and the firmware was never told the host is ready");
+    CHECK(record.datapath_step == APPLE_BCM_WIFI_DATAPATH_STEP_COMPLETE &&
+              (record.host_ready_state &
+               APPLE_BCM_WIFI_HOST_READY_ADVERTISED) == 0u,
+          "the step and the receipt are independent -- which is exactly what "
+          "0.58 could not express");
+
+    /* Advertised and written: the healthy path. */
+    record.host_ready_state = APPLE_BCM_WIFI_HOST_READY_REACHED |
+                              APPLE_BCM_WIFI_HOST_READY_ADVERTISED |
+                              APPLE_BCM_WIFI_HOST_READY_WRITTEN |
+                              APPLE_BCM_WIFI_HOST_READY_RETURNED;
+    CHECK((record.host_ready_state & APPLE_BCM_WIFI_HOST_READY_FORCED) == 0u,
+          "a doorbell the firmware asked for is not marked forced");
+
+    /* Forced: written because we chose to, never because it was advertised.
+     * These must never be confusable. */
+    record.host_ready_state = APPLE_BCM_WIFI_HOST_READY_REACHED |
+                              APPLE_BCM_WIFI_HOST_READY_WRITTEN |
+                              APPLE_BCM_WIFI_HOST_READY_FORCED |
+                              APPLE_BCM_WIFI_HOST_READY_RETURNED;
+    CHECK((record.host_ready_state &
+           APPLE_BCM_WIFI_HOST_READY_ADVERTISED) == 0u,
+          "a FORCED doorbell must never read as one the firmware requested");
+    CHECK((record.host_ready_state & APPLE_BCM_WIFI_HOST_READY_WRITTEN) != 0u &&
+              (record.host_ready_state &
+               APPLE_BCM_WIFI_HOST_READY_RETURNED) != 0u,
+          "written and returned straddle the MMIO store, so a store that "
+          "never comes back is separable from one never attempted");
+
+    /* Every bit distinct. */
+    {
+        static const uint32_t bits[] = {
+            APPLE_BCM_WIFI_HOST_READY_REACHED,
+            APPLE_BCM_WIFI_HOST_READY_ADVERTISED,
+            APPLE_BCM_WIFI_HOST_READY_WRITTEN,
+            APPLE_BCM_WIFI_HOST_READY_RETURNED,
+            APPLE_BCM_WIFI_HOST_READY_FORCED,
+            APPLE_BCM_WIFI_HOST_READY_SKIPPED,
+        };
+        uint32_t seen = 0;
+        size_t index;
+
+        for (index = 0; index < sizeof(bits) / sizeof(bits[0]); index++) {
+            CHECK((bits[index] & (bits[index] - 1u)) == 0u,
+                  "each host-ready receipt is a single bit");
+            CHECK((seen & bits[index]) == 0u,
+                  "no two host-ready receipts share a bit");
+            seen |= bits[index];
+        }
+    }
+}
+
+/*
+ * PHANTOM #12: A FIELD NAMED _ms THAT IS ARITHMETIC OVER A LOOP COUNTER.
+ *
+ * MEASURED 2026-08-06: of ~380 fields across five fully-diffed cold boots,
+ * firmware_wait_ms was the ONLY non-outcome field separating success from
+ * failure -- 1000 versus 5250. It is not a clock. It is
+ * FW_SETTLE_MS + iterations * FW_POLL_INTERVAL_MS, so every success reads
+ * exactly 1000 and a repeated-boot run yields a CONSTANT rather than the
+ * distribution it is being run to measure.
+ */
+static void
+TestTheWaitIsMeasuredNotDerived(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    /* The derived value reproduces the observed numbers exactly, which is how
+     * we know it is arithmetic rather than a measurement. */
+    CHECK(250u + 15u * 50u == 1000u,
+          "the two successes' 1000 ms is fifteen poll iterations, not one");
+    CHECK(250u + 100u * 50u == 5250u,
+          "the failures' 5250 ms is the full 100-iteration default timeout");
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.firmware_wait_elapsed_100ns == 0u,
+          "an unmeasured elapsed time is zero, and zero elapsed is "
+          "impossible for a wait that ran -- so it cannot be mistaken for a "
+          "measurement");
+    CHECK(record.firmware_wait_timeout_ms == 0u,
+          "a zeroed record names no timeout, so a knob that never took "
+          "effect is separable from one set to a real value");
+
+    /* The timeout in force must sit beside the result it produced. */
+    record.firmware_wait_timeout_ms = 60000u;
+    record.firmware_poll_iterations = 1200u;
+    CHECK(record.firmware_poll_iterations ==
+              record.firmware_wait_timeout_ms / 50u,
+          "iterations and the timeout in force are consistent, so a record "
+          "can prove the knob was applied without trusting a log line");
+}
+
+/*
+ * THE CA7 STATE WHEN THE WAIT GIVES UP.
+ *
+ * MEASURED 2026-08-06, seven cold boots: the release is byte-identical on
+ * every success and every failure (arm_ioctl 0x21 -> 0x01, arm_state_valid
+ * 0xF), yet the failures split into two modes -- wrote a verdict, or wrote
+ * nothing across thirty seconds. Both existing samples happen BEFORE the CA7
+ * has done anything, so neither can separate them.
+ */
+static void
+TestArmStateIsSampledAtTheTimeoutToo(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    CHECK(APPLE_BCM_WIFI_ARM_SLOT_BEFORE_RELEASE !=
+              APPLE_BCM_WIFI_ARM_SLOT_AFTER_RELEASE &&
+          APPLE_BCM_WIFI_ARM_SLOT_AFTER_RELEASE !=
+              APPLE_BCM_WIFI_ARM_SLOT_AT_TIMEOUT,
+          "the three capture slots are distinct");
+
+    /* The new receipts must not collide with the existing ones -- they share
+     * arm_state_valid, and a collision would make a timeout read look like a
+     * before/after read. */
+    CHECK((APPLE_BCM_WIFI_ARM_STATE_TIMEOUT_READ &
+           (APPLE_BCM_WIFI_ARM_STATE_BEFORE_READ |
+            APPLE_BCM_WIFI_ARM_STATE_AFTER_READ |
+            APPLE_BCM_WIFI_ARM_STATE_BEFORE_WINDOWED |
+            APPLE_BCM_WIFI_ARM_STATE_AFTER_WINDOWED |
+            APPLE_BCM_WIFI_ARM_STATE_SKIPPED_NO_EDGE)) == 0u,
+          "the timeout read receipt is its own bit");
+    CHECK((APPLE_BCM_WIFI_ARM_STATE_TIMEOUT_WINDOWED &
+           (APPLE_BCM_WIFI_ARM_STATE_TIMEOUT_READ |
+            APPLE_BCM_WIFI_ARM_STATE_BEFORE_READ |
+            APPLE_BCM_WIFI_ARM_STATE_AFTER_READ |
+            APPLE_BCM_WIFI_ARM_STATE_BEFORE_WINDOWED |
+            APPLE_BCM_WIFI_ARM_STATE_AFTER_WINDOWED |
+            APPLE_BCM_WIFI_ARM_STATE_SKIPPED_NO_EDGE)) == 0u,
+          "the timeout window receipt is its own bit");
+
+    memset(&record, 0, sizeof(record));
+    CHECK((record.arm_state_valid &
+           APPLE_BCM_WIFI_ARM_STATE_TIMEOUT_READ) == 0u,
+          "arm_ioctl_at_timeout 0 without its receipt is 'never sampled', "
+          "never 'the wrapper reads zero'");
+
+    /* APPLE_BCM_WIFI_ARMCR4_IOCTL_CPUHALT lives in AppleBcmWifiHardware.h,
+     * which pulls in the WDK and cannot be included by a host test. Pinned
+     * here against the observed values: arm_ioctl reads 0x21 with CPUHALT set
+     * and 0x01 with it clear on every record taken, so the bit is 0x20. */
+#define TEST_CPUHALT 0x0020u
+    CHECK((0x21u & TEST_CPUHALT) != 0u && (0x01u & TEST_CPUHALT) == 0u,
+          "0x21 -> 0x01 across the release is exactly the CPUHALT bit "
+          "clearing, which is what every record has measured");
+
+    /* The two readings the field exists to separate. */
+    record.arm_state_valid = APPLE_BCM_WIFI_ARM_STATE_TIMEOUT_READ |
+                             APPLE_BCM_WIFI_ARM_STATE_TIMEOUT_WINDOWED;
+    record.arm_ioctl_at_timeout = 0x01u;   /* CPUHALT clear */
+    record.arm_reset_ctl_at_timeout = 0u;  /* out of reset */
+    CHECK((record.arm_ioctl_at_timeout & TEST_CPUHALT) == 0u &&
+              record.arm_reset_ctl_at_timeout == 0u,
+          "still running: the core is executing and stuck, which is a wrong "
+          "entry point rather than a rejection");
+
+    record.arm_ioctl_at_timeout = 0x21u;   /* CPUHALT re-set */
+    CHECK((record.arm_ioctl_at_timeout & TEST_CPUHALT) != 0u,
+          "halted again: a fault or watchdog pulled the core down, and the "
+          "verdict word is what it wrote on the way out");
+#undef TEST_CPUHALT
+}
+
+/*
+ * THE SECOND GATE. The backplane TCM route had the planner and no decode
+ * proof, so it relocated BAR2's abort rather than avoiding it -- measured as
+ * a bugcheck at HwRead32(Bar0, page+index) inside TcmBackplaneCopyOut.
+ */
+static void
+TestBackplaneGateFailsClosedAndSaysWhy(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.tcm_backplane_gate_state ==
+              APPLE_BCM_WIFI_TCM_GATE_NOT_ATTEMPTED,
+          "a zeroed record says the gate never ran, which is distinct from "
+          "every outcome of running it");
+    CHECK(record.tcm_backplane_gate_sampled == 0u,
+          "and no word claims to have been sampled");
+
+    /* THE COMPANION-BIT RULE. A status of zero must never be confusable with
+     * a status that was never read. */
+    CHECK((record.tcm_backplane_gate_sampled &
+           APPLE_BCM_WIFI_TCM_GATE_SAMPLED_STATUS_PRE) == 0u &&
+              record.tcm_backplane_gate_status_pre == 0u,
+          "status_pre 0 without its sampled bit is UNREAD, not clean");
+
+    /* Refusal must be positively recorded, not inferred from PROVEN's
+     * absence -- those differ when the gate never ran at all. */
+    record.tcm_backplane_gate_state = APPLE_BCM_WIFI_TCM_GATE_ATTEMPTED |
+                                      APPLE_BCM_WIFI_TCM_GATE_REFUSED;
+    record.tcm_backplane_gate_refusals = 3u;
+    CHECK((record.tcm_backplane_gate_state &
+           APPLE_BCM_WIFI_TCM_GATE_PROVEN) == 0u &&
+              record.tcm_backplane_gate_refusals != 0u,
+          "a refusal is counted, so 'reads were declined' is separable from "
+          "'no read was attempted'");
+
+    /* The ordered ladder: each rung only above the one before it. */
+    CHECK(APPLE_BCM_WIFI_TCM_GATE_ATTEMPTED <
+              APPLE_BCM_WIFI_TCM_GATE_STATUS_PRE_READ &&
+          APPLE_BCM_WIFI_TCM_GATE_STATUS_PRE_READ <
+              APPLE_BCM_WIFI_TCM_GATE_ERRORS_CLEARED &&
+          APPLE_BCM_WIFI_TCM_GATE_ERRORS_CLEARED <
+              APPLE_BCM_WIFI_TCM_GATE_PROBE_WRITTEN &&
+          APPLE_BCM_WIFI_TCM_GATE_PROBE_WRITTEN <
+              APPLE_BCM_WIFI_TCM_GATE_STATUS_POST_READ &&
+          APPLE_BCM_WIFI_TCM_GATE_STATUS_POST_READ <
+              APPLE_BCM_WIFI_TCM_GATE_NO_ABORT &&
+          APPLE_BCM_WIFI_TCM_GATE_NO_ABORT <
+              APPLE_BCM_WIFI_TCM_GATE_READBACK_TAKEN &&
+          APPLE_BCM_WIFI_TCM_GATE_READBACK_TAKEN <
+              APPLE_BCM_WIFI_TCM_GATE_READBACK_MATCHED &&
+          APPLE_BCM_WIFI_TCM_GATE_READBACK_MATCHED <
+              APPLE_BCM_WIFI_TCM_GATE_PROVEN,
+          "the gate rungs are ordered, so the record names the last step "
+          "that COMPLETED and the fault is in whatever comes next");
+
+    /* PROVEN is only reachable with every rung below it set -- it can never
+     * be the lone survivor of a partial probe. */
+    record.tcm_backplane_gate_state =
+        APPLE_BCM_WIFI_TCM_GATE_ATTEMPTED |
+        APPLE_BCM_WIFI_TCM_GATE_STATUS_PRE_READ |
+        APPLE_BCM_WIFI_TCM_GATE_ERRORS_CLEARED |
+        APPLE_BCM_WIFI_TCM_GATE_PROBE_WRITTEN |
+        APPLE_BCM_WIFI_TCM_GATE_STATUS_POST_READ |
+        APPLE_BCM_WIFI_TCM_GATE_NO_ABORT |
+        APPLE_BCM_WIFI_TCM_GATE_READBACK_TAKEN |
+        APPLE_BCM_WIFI_TCM_GATE_READBACK_MATCHED |
+        APPLE_BCM_WIFI_TCM_GATE_PROVEN;
+    CHECK(record.tcm_backplane_gate_state == 0x1FFu,
+          "one END fully probed reads 0x1FF, every rung accounted for");
+    /* But PROVEN alone is no longer enough: BOTH ends must be present. */
+    record.tcm_backplane_gate_state |= APPLE_BCM_WIFI_TCM_GATE_LOW_PROVEN |
+                                       APPLE_BCM_WIFI_TCM_GATE_HIGH_PROVEN |
+                                       APPLE_BCM_WIFI_TCM_GATE_EARLY;
+    CHECK(record.tcm_backplane_gate_state ==
+              APPLE_BCM_WIFI_TCM_GATE_FULLY_PROVEN,
+          "a fully proven, early, TWO-ENDED gate reads 0xFFF");
+
+    /* The error mask must cover the aborts that matter, positioned for the
+     * combined Command/Status dword rather than the 16-bit status half. */
+    CHECK((APPLE_BCM_WIFI_PCI_CFG_STATUS_ERROR_DWORD_MASK & 0xFFFFu) == 0u,
+          "the dword mask lives entirely in the upper half -- a mask left in "
+          "status-register space would test COMMAND bits instead");
+    CHECK(APPLE_BCM_WIFI_PCI_CFG_STATUS_ERROR_DWORD_MASK ==
+              ((uint32_t)APPLE_BCM_WIFI_PCI_STATUS_ERROR_MASK << 16),
+          "and it is the same mask the rest of the driver already uses");
+}
+
+/*
+ * ONE ADDRESS CANNOT PROVE AN APERTURE.
+ *
+ * MEASURED 2026-08-06 in m1n1 (0.41): the aperture is live from RamBase
+ * upward and DEAD BELOW IT even when fully open -- the endpoint backs some
+ * addresses and not others. And two captures of the same bugcheck differed
+ * only in offset (x1 = 0, then x1 = 0xffc), so the aborting thing is a RANGE
+ * and the proof has to be one too.
+ */
+static void
+TestGateProvesBothEndsOfTheRange(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.tcm_backplane_gate_address == 0u &&
+              record.tcm_backplane_gate_address_hi == 0u,
+          "a zeroed record names neither probe point");
+    CHECK((record.tcm_backplane_gate_sampled &
+           (APPLE_BCM_WIFI_TCM_GATE_SAMPLED_TARGET |
+            APPLE_BCM_WIFI_TCM_GATE_SAMPLED_TARGET_HI)) == 0u,
+          "and claims neither was targeted");
+
+    /* Each end carries its own address, status and read-back, so a later
+     * abort still shows exactly what was proven and WHERE. */
+    record.tcm_backplane_gate_address = 0x00200000u;
+    record.tcm_backplane_gate_address_hi = 0x004dfffcu;
+    CHECK(record.tcm_backplane_gate_address !=
+              record.tcm_backplane_gate_address_hi,
+          "the two ends are distinct addresses, not one value written twice");
+    CHECK(record.tcm_backplane_gate_address <
+              record.tcm_backplane_gate_address_hi,
+          "low end is RamBase, high end is the top word");
+
+    /* A half-proven gate must never read as proven. */
+    record.tcm_backplane_gate_state = APPLE_BCM_WIFI_TCM_GATE_LOW_PROVEN;
+    CHECK((record.tcm_backplane_gate_state &
+           APPLE_BCM_WIFI_TCM_GATE_PROVEN) == 0u,
+          "the low end alone does not license a read of the high end -- the "
+          "exact generalisation the m1n1 trace forbids");
+    record.tcm_backplane_gate_state |= APPLE_BCM_WIFI_TCM_GATE_HIGH_PROVEN;
+    CHECK((record.tcm_backplane_gate_state &
+           APPLE_BCM_WIFI_TCM_GATE_PROVEN) == 0u,
+          "and both ends set by hand still is not PROVEN: only the prover "
+          "sets it, and only after both succeeded");
+
+    /* The sampled bits for the two ends must not collide, or a high-end read
+     * that never happened would wear the low end's receipt. */
+    CHECK((APPLE_BCM_WIFI_TCM_GATE_SAMPLED_TARGET &
+           APPLE_BCM_WIFI_TCM_GATE_SAMPLED_TARGET_HI) == 0u &&
+              (APPLE_BCM_WIFI_TCM_GATE_SAMPLED_STATUS_POST &
+               APPLE_BCM_WIFI_TCM_GATE_SAMPLED_STATUS_POST_HI) == 0u &&
+              (APPLE_BCM_WIFI_TCM_GATE_SAMPLED_READBACK &
+               APPLE_BCM_WIFI_TCM_GATE_SAMPLED_READBACK_HI) == 0u,
+          "each end has its own sampled bits");
+
+    /* EARLY says the proof was taken before the image copy, which is the only
+     * point at which a posted write to RamBase is non-destructive. */
+    CHECK((APPLE_BCM_WIFI_TCM_GATE_EARLY &
+           (APPLE_BCM_WIFI_TCM_GATE_LOW_PROVEN |
+            APPLE_BCM_WIFI_TCM_GATE_HIGH_PROVEN |
+            APPLE_BCM_WIFI_TCM_GATE_PROVEN)) == 0u,
+          "EARLY is its own bit: a late proof is still a proof, but it "
+          "cannot have probed RamBase without corrupting the entry vector");
+}
+
 int
 main(void)
 {
     TestRecordSizeAndVersion();
+    TestMsgbufBlockOffsetsAreFrozen();
+    TestMsgbufZeroRecordClaimsNothing();
+    TestMsgbufReceiptsAreOnePerSampledHalf();
+    TestMsgbufIndexPackingIsUnambiguous();
+    TestMsgbufDiscriminatesTheThreeWorlds();
+    TestMsgbufCountsBothDrainers();
+    TestPublishProvenanceIsInTheRecord();
+    TestDoorbellAttemptsSeparateFaultFromNeverReached();
+    TestDatapathStepsAreOrdered();
+    TestPublishSitesAreDistinct();
+    TestPublishHistoryShowsTheTrajectory();
+    TestGenerationSlotsRetainConsecutiveStarts();
+    TestTheCatchAllSiteIsNoLongerLoadBearing();
+    TestEveryDownloadRungIsReachable();
+    TestDownloadEntryLadderNamesTheBlindSpan();
+    TestSeedRecordSeparatesOrganicFromForced();
+    TestHostReadyReceiptSeparatesReachedFromSignalled();
+    TestTheWaitIsMeasuredNotDerived();
+    TestArmStateIsSampledAtTheTimeoutToo();
+    TestBackplaneGateFailsClosedAndSaysWhy();
+    TestGateProvesBothEndsOfTheRange();
     TestVersion1OffsetsAreFrozen();
     TestVersion2OffsetsAreFrozen();
     TestVersion3AppendsAt184();

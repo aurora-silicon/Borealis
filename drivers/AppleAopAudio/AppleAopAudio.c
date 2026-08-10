@@ -19,15 +19,36 @@ C_ASSERT(NTASI_AOP_IOCTL_COEFF_BYTES == NTASI_AOP_PDM_COEFF_BYTES);
 
 /* --------------------------------------------------------------- report -- */
 
+/*
+ * Copy the three PnP-derived flags out of the adapter and into the telemetry
+ * block itself.
+ *
+ * THIS MUST RUN BEFORE THE BLOCK IS PERSISTED, NOT ONLY BEFORE IT IS RETURNED
+ * OVER THE IOCTL.  Until 2026-08-06 the fix-up lived exclusively in
+ * AppleAopFillTelemetry, which only the IOCTL path reaches, while
+ * AppleAopPublishTelemetry wrote &Adapter->Telemetry raw.  `HardwareReady` is
+ * set on the adapter (AppleAopEvtPrepareHardware) and was never written to the
+ * telemetry field at all, so the registry record -- the only evidence a boot
+ * that dies before a prompt leaves behind -- reported HardwareReady = 0 even
+ * at Stage COMPLETE.  It was structurally impossible for the decoder to ever
+ * print anything else.
+ */
+static VOID AppleAopSyncPnpFlags(PNTASI_AOP_ADAPTER Adapter)
+{
+    Adapter->Telemetry.HardwareReady = Adapter->HardwareReady ? 1 : 0;
+    Adapter->Telemetry.CircuitCreated = (Adapter->Circuit != NULL) ? 1 : 0;
+    Adapter->Telemetry.CaptureAvailable = Adapter->CaptureAvailable ? 1 : 0;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_PNP_FLAGS;
+}
+
 static VOID AppleAopFillTelemetry(PNTASI_AOP_ADAPTER Adapter,
                                   PNTASI_AOP_TELEMETRY_REPORT Report)
 {
+    AppleAopSyncPnpFlags(Adapter);
     RtlCopyMemory(Report, &Adapter->Telemetry, sizeof(*Report));
     Report->Version = NTASI_AOP_TELEMETRY_VERSION;
     Report->Size = sizeof(*Report);
-    Report->HardwareReady = Adapter->HardwareReady ? 1 : 0;
-    Report->CircuitCreated = (Adapter->Circuit != NULL) ? 1 : 0;
-    Report->CaptureAvailable = Adapter->CaptureAvailable ? 1 : 0;
+    Report->Signature = NTASI_AOP_TELEMETRY_SIGNATURE;
 }
 
 static VOID AppleAopFillPdmReport(PNTASI_AOP_ADAPTER Adapter,
@@ -162,7 +183,82 @@ static VOID AppleAopReadBootPolicy(PNTASI_AOP_ADAPTER Adapter, WDFDEVICE Device)
     if (NT_SUCCESS(status) && value <= (ULONG)NTASI_AOP_BOOT_POLICY_PROBE_ONLY)
         Adapter->BootPolicy = (enum ntasi_aop_boot_policy)value;
 
+    /*
+     * Mirror the effective policy into the telemetry block HERE, next to the
+     * bit that vouches for it.  AppleAopProbeBoot also writes this field, but
+     * it does not run on every path (a boot that dies in MAP_RESOURCES never
+     * reaches it) -- so setting the sampled bit here while leaving the value to
+     * ProbeBoot would vouch for a zero that means AUTO by default rather than
+     * by measurement.  A missing registry value legitimately means AUTO, and
+     * that is what is recorded.
+     */
+    Adapter->Telemetry.BootPolicy = (ULONG)Adapter->BootPolicy;
+    Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_BOOT_POLICY;
+
     WdfRegistryClose(key);
+}
+
+/* --------------------------------------------- persistent start evidence -- */
+
+/*
+ * Persist the telemetry block to the devnode's Device Parameters key and, when
+ * asked, force it to disk before returning.
+ *
+ * IRQL GATE. WdfDeviceOpenRegistryKey / WdfRegistryAssignValue / ZwFlushKey all
+ * REQUIRE PASSIVE_LEVEL. Every caller below is a PnP callback, which is always
+ * PASSIVE. Do NOT call this from the ADMAC poll DPC or from any ACX stream
+ * callback that can run at DISPATCH -- that is an immediate
+ * IRQL_NOT_LESS_OR_EQUAL, which is the bugcheck AppleBcmWifi took on
+ * 2026-08-01 doing exactly this from a DPC.
+ */
+static VOID AppleAopPublishTelemetry(PNTASI_AOP_ADAPTER Adapter, BOOLEAN Flush)
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, NTASI_AOP_TELEMETRY_VALUE);
+    WDFKEY key;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Adapter->Device == NULL)
+        return;
+
+    /*
+     * Refresh the header and the PnP flags on EVERY publish, so the persisted
+     * record and the IOCTL record can never disagree.  The signature is
+     * re-stamped here rather than only in AddDevice so that a block zeroed by
+     * a partially-completed write is not silently decoded as a valid record.
+     */
+    Adapter->Telemetry.Version = NTASI_AOP_TELEMETRY_VERSION;
+    Adapter->Telemetry.Size = sizeof(Adapter->Telemetry);
+    Adapter->Telemetry.Signature = NTASI_AOP_TELEMETRY_SIGNATURE;
+    AppleAopSyncPnpFlags(Adapter);
+
+    status = WdfDeviceOpenRegistryKey(Adapter->Device, PLUGPLAY_REGKEY_DEVICE,
+                                      KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status))
+        return;
+
+    (VOID)WdfRegistryAssignValue(key, &valueName, REG_BINARY,
+                                 (ULONG)sizeof(Adapter->Telemetry),
+                                 &Adapter->Telemetry);
+
+    if (Flush) {
+        HANDLE rawHandle = WdfRegistryWdmGetHandle(key);
+        if (rawHandle != NULL)
+            (VOID)ZwFlushKey(rawHandle);
+    }
+
+    WdfRegistryClose(key);
+}
+
+/*
+ * Stamp the stage the driver is ABOUT TO ATTEMPT and flush it before attempting
+ * it. If the machine dies during that attempt, the value left in the registry
+ * names the operation that killed it -- which is the only thing that makes a
+ * boot ending in a data abort worth anything.
+ */
+static VOID AppleAopSetStage(PNTASI_AOP_ADAPTER Adapter, ULONG Stage)
+{
+    Adapter->Telemetry.Stage = (UCHAR)Stage;
+    AppleAopPublishTelemetry(Adapter, TRUE);
 }
 
 /* ------------------------------------------------------------- PnP path -- */
@@ -175,9 +271,21 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
 
+    /*
+     * FIRST STATEMENT, BEFORE A SINGLE WINDOW IS MAPPED. A boot that finds
+     * ENTRY and nothing else proves the devnode started and the driver ran --
+     * which distinguishes "the ACPI node was never published" from "the node
+     * was published and the driver died on its first access", and those two
+     * failures look identical from a machine that will not boot.
+     */
+    AppleAopSetStage(adapter, NTASI_AOP_STAGE_ENTRY);
+
+    AppleAopSetStage(adapter, NTASI_AOP_STAGE_MAP_RESOURCES);
     status = AppleAopMapResources(adapter, ResourcesTranslated);
     if (!NT_SUCCESS(status)) {
         adapter->Telemetry.LastError = (LONG)status;
+        adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_LAST_ERROR;
+        AppleAopPublishTelemetry(adapter, TRUE);
         return status;
     }
 
@@ -189,6 +297,7 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
      * translating DART is not fatal here: the AOP still gets brought up, the
      * capture path just never arms.
      */
+    AppleAopSetStage(adapter, NTASI_AOP_STAGE_DART_INSPECT);
     (VOID)AppleAopDartInspect(adapter);
 
     if (adapter->BootPolicy == NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {
@@ -196,14 +305,24 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
          * Measure and stop.  This is the mode that answers "was the AOP already
          * running?" with certainty and without writing a single register.
          */
+        AppleAopSetStage(adapter, NTASI_AOP_STAGE_PROBE_BOOT);
         status = AppleAopProbeBoot(adapter);
         adapter->Telemetry.LastError = (LONG)status;
+        adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_LAST_ERROR;
+        AppleAopPublishTelemetry(adapter, TRUE);
         return NT_SUCCESS(status) ? STATUS_SUCCESS : status;
     }
 
+    /*
+     * The first WRITE of the whole driver is inside AppleAopBringUp(). Flush
+     * before it, not after.
+     */
+    AppleAopSetStage(adapter, NTASI_AOP_STAGE_BRINGUP);
     status = AppleAopBringUp(adapter);
     if (!NT_SUCCESS(status)) {
         adapter->Telemetry.LastError = (LONG)status;
+        adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_LAST_ERROR;
+        AppleAopPublishTelemetry(adapter, TRUE);
         /*
          * Keep the windows mapped on failure so the telemetry IOCTL can still
          * be served: a failed start whose evidence is unreadable is a wasted
@@ -213,6 +332,7 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     }
 
     adapter->HardwareReady = TRUE;
+    AppleAopSetStage(adapter, NTASI_AOP_STAGE_REFRESH_VOLATILE);
     AppleAopRefreshVolatile(adapter);
 
     /*
@@ -223,13 +343,19 @@ NTSTATUS AppleAopEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
      * would be silence with no error anywhere.
      */
     if (adapter->Telemetry.DataPathState == NtasiAopDataPathBypass) {
+        AppleAopSetStage(adapter, NTASI_AOP_STAGE_CREATE_CIRCUIT);
         status = AppleAopAcxCreateCircuit(adapter);
         if (!NT_SUCCESS(status)) {
             adapter->Telemetry.LastError = (LONG)status;
+            adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_LAST_ERROR;
+            AppleAopPublishTelemetry(adapter, TRUE);
             return status;
         }
     }
 
+    adapter->Telemetry.LastError = (LONG)STATUS_SUCCESS;
+    adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_LAST_ERROR;
+    AppleAopSetStage(adapter, NTASI_AOP_STAGE_COMPLETE);
     return STATUS_SUCCESS;
 }
 
@@ -245,6 +371,16 @@ NTSTATUS AppleAopEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTran
     }
 
     AppleAopUnmapResources(adapter);
+
+    /*
+     * Publish the final block AFTER unmapping rather than before: this is the
+     * only stage that is a report rather than a warning, because by the time it
+     * is written every hardware window is gone and nothing further can fault.
+     * A devnode that reached RELEASED had an orderly teardown; one whose last
+     * persisted stage is BRINGUP did not.
+     */
+    adapter->Telemetry.Stage = (UCHAR)NTASI_AOP_STAGE_RELEASED;
+    AppleAopPublishTelemetry(adapter, TRUE);
     return STATUS_SUCCESS;
 }
 
@@ -384,6 +520,12 @@ NTSTATUS AppleAopEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     adapter->Telemetry.Size = sizeof(adapter->Telemetry);
     adapter->Telemetry.AdmacChannel = NTASI_AOP_MIC_ADMAC_CHANNEL;
     adapter->Telemetry.AdmacIrqIndex = NTASI_AOP_ADMAC_IRQ_INDEX;
+    /*
+     * Signature stamped at AddDevice so a record persisted from the very first
+     * stage is locatable.  AdmacChannel/AdmacIrqIndex above are compile-time
+     * constants and get NO sampled bit -- see AppleAopIoctl.h.
+     */
+    adapter->Telemetry.Signature = NTASI_AOP_TELEMETRY_SIGNATURE;
 
     status = AppleAopAcxAddDevice(device);
     if (!NT_SUCCESS(status))

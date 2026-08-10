@@ -586,6 +586,56 @@ uint32_t ntasi_sdhc_classify_liveness(uint32_t vendor_device,
                                       uint32_t link_status,
                                       int link_status_valid);
 
+/*
+ * Does sub-word MMIO to the SDHCI aperture agree with 32-bit MMIO?
+ *
+ * WHY THIS EXISTS.  Bare metal on 2026-08-06 cleared the controller of every
+ * other suspicion: with the BAR hand-assigned from m1n1 the capabilities read
+ * 0x396a3281, SDHCI_RESET_ALL cleared on the first poll with no internal clock
+ * and no GLI vendor init, and PCI config 0x40 read 0 (one slot).  All of those
+ * reads were 32-bit, because m1n1's proxy returns all-ones for EVERY sub-word
+ * read -- an instrument fault that happens to mimic the failure exactly.
+ *
+ * sdbus is the only consumer here that polls at sub-word width: a byte read of
+ * SOFTWARE RESET (0x2f) and a halfword read of CLOCK CONTROL (0x2c) are the
+ * two loops that exhaust into STATUS_DEVICE_NOT_READY.  If those widths return
+ * all-ones while ULONG reads do not, the SRST bits look permanently set and
+ * the loop cannot terminate -- and no 32-bit measurement can ever see it.
+ *
+ * The ULONG values are passed in alongside the sub-word ones so the verdict is
+ * derived from agreement rather than from any single read: a register that is
+ * legitimately 0xffff at both widths must not be reported as a fault, and an
+ * aperture that is dead at ALL widths is a different diagnosis entirely.
+ */
+enum ntasi_sdhc_width_verdict {
+    /* No aperture sample ran, so nothing was compared. */
+    NTASI_SDHC_WIDTH_NOT_PROBED = 0,
+    /* Every sub-word read matched the corresponding slice of its ULONG.
+     * Sub-word MMIO is sound and the 0xC00000A3 diagnosis lies elsewhere. */
+    NTASI_SDHC_WIDTH_CONSISTENT = 1,
+    /* Sub-word reads are all-ones while their ULONG counterparts are not.
+     * THE HEADLINE RESULT: sdbus polls a register that can only ever read
+     * 0xff, so its SRST_CMD/SRST_DAT bits never appear to clear. */
+    NTASI_SDHC_WIDTH_ALL_ONES = 2,
+    /* Sub-word reads disagree with the ULONG slices but are not all-ones:
+     * byte lanes are being mangled rather than dropped. */
+    NTASI_SDHC_WIDTH_MISMATCH = 3,
+    /* The ULONG reads were themselves all-ones, so the sub-word reads prove
+     * nothing.  This is the dead-aperture case, not a width case. */
+    NTASI_SDHC_WIDTH_ULONG_DEAD = 4,
+};
+
+/*
+ * `clock_control_u32` is the ULONG at 0x2c (whose low half is CLOCK CONTROL
+ * and whose top byte is SOFTWARE RESET) and `capabilities_u32` the ULONG at
+ * 0x40; the remaining three are the sub-word reads of the same registers.
+ */
+uint32_t ntasi_sdhc_classify_width(uint32_t clock_control_u32,
+                                   uint32_t capabilities_u32,
+                                   uint32_t clock_control_u16,
+                                   uint32_t software_reset_u8,
+                                   uint32_t capabilities_u16);
+
 /* True only for the verdicts that permit touching the BAR aperture. */
 bool ntasi_sdhc_liveness_permits_aperture(uint32_t liveness);
 

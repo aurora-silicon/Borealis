@@ -121,6 +121,14 @@ typedef struct _APPLE_BCM_DART_CLIENT {
 
     BOOLEAN TargetOpen;
     BOOLEAN Acquired;
+    /*
+     * Set by ClientClose iff the provider CONFIRMED the RELEASE (a reply was
+     * received and its core_status was OK). ArenaDestroy's free decision
+     * consults this rather than Acquired -- which Close clears whether or not
+     * the release round trip worked -- so a Destroy that runs after Close
+     * leaks rather than frees when PTE retraction was never confirmed.
+     */
+    BOOLEAN ReleaseConfirmed;
     uint64_t Token;
     uint32_t Rid;
 
@@ -203,7 +211,13 @@ NTSTATUS AppleBcmDartArenaCreate(PAPPLE_BCM_DART_CLIENT Client,
                                  PAPPLE_BCM_DART_ARENA Arena, SIZE_T Length,
                                  PCSTR LogPrefix);
 
-/* Unmap and free. Safe on a zeroed/never-created arena. */
+/* Unmap and free. Safe on a zeroed/never-created arena.
+ *
+ * ORDERING CONTRACT: destroy every arena BEFORE AppleBcmDartClientClose.
+ * Destroy needs the open, acquired client to send the UNMAP; after Close it
+ * can only free when Close's RELEASE was confirmed (Client->ReleaseConfirmed)
+ * and otherwise LEAKS the arena -- the fail-safe direction when PTE
+ * retraction is unconfirmed. Both drivers order Destroy -> Close today. */
 VOID AppleBcmDartArenaDestroy(PAPPLE_BCM_DART_CLIENT Client,
                               PAPPLE_BCM_DART_ARENA Arena, PCSTR LogPrefix);
 
@@ -218,11 +232,17 @@ BOOLEAN AppleBcmDartArenaAlloc(PAPPLE_BCM_DART_ARENA Arena, SIZE_T Length,
                                uint64_t *Iova);
 
 /* Reset the bump pointer, invalidating every previous sub-allocation. Used
- * when a bring-up attempt is retried from the top. */
+ * when a bring-up attempt is retried from the top. Zeroes device-visible
+ * memory with no barrier of its own: the caller must have quiesced the device
+ * first, and must issue its own WriteBarrier before re-ringing any doorbell
+ * (current callers do both). */
 VOID AppleBcmDartArenaReset(PAPPLE_BCM_DART_ARENA Arena);
 
 /* Release the client slot (which retracts every mapping the provider still
- * holds for it) and close the target. Idempotent. */
+ * holds for it) and close the target. Idempotent. Call only after every
+ * arena has been destroyed -- see AppleBcmDartArenaDestroy's ordering
+ * contract; an arena destroyed after this close is leaked unless the
+ * release was confirmed. */
 VOID AppleBcmDartClientClose(PAPPLE_BCM_DART_CLIENT Client, PCSTR LogPrefix);
 
 /* Ordering barriers for the shared-memory protocols. Named rather than

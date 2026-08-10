@@ -58,6 +58,7 @@
 #include "AppleIspCore.h"
 #include "AppleIspIovaCore.h"
 #include "AppleIspIpcCore.h"
+#include "AppleIspStreamCore.h"
 #include "../AppleDart/AppleDartCore.h"
 
 #define NTASI_ISP_POOL_TAG 'psIA' /* "AIsp" */
@@ -112,11 +113,29 @@ typedef enum _NTASI_ISP_PHASE {
     NtasiIspPhaseSensorIdentified,
     NtasiIspPhaseConfigSelected,
     NtasiIspPhaseCaptureConfigured,
+    /* Frame buffers allocated, DART-mapped and handed to the firmware.  This
+     * is a distinct phase from Streaming because it happens BEFORE CH_START --
+     * the reference submits the first batch and only then starts the channel
+     * (isp-v4l2.c:344-360), and "we could not allocate 4 MiB of contiguous
+     * memory" must not be reported as "the firmware refused to start". */
+    NtasiIspPhaseBuffersSubmitted,
     NtasiIspPhaseStreaming,
+    /* The firmware handed a buffer back on BUF_T2H.  THE measurement that says
+     * the frame loop closed; everything before it is the host talking to
+     * itself. */
+    NtasiIspPhaseFirstBufferReturned,
+    /* ...and that buffer came back flagged RENDER, i.e. with valid contents. */
+    NtasiIspPhaseFirstFrameRendered,
     NtasiIspPhaseCount
 } NTASI_ISP_PHASE;
 
-#define NTASI_ISP_TELEMETRY_VERSION 1u
+/*
+ * Version 2 adds the frame-loop counters and the luma instrument.  Bumped, not
+ * extended in place: a decoder that reads a v1 record and a v2 record with the
+ * same version number would silently mis-report the new fields as zero on the
+ * one boot they were added to answer.
+ */
+#define NTASI_ISP_TELEMETRY_VERSION 2u
 
 typedef struct _NTASI_ISP_TELEMETRY {
     ULONG Version;
@@ -147,11 +166,64 @@ typedef struct _NTASI_ISP_TELEMETRY {
     ULONG FramesDropped;
     ULONG CommandTimeouts;
 
+    /*
+     * The frame loop, counted at each stage it can fail at.  These four are
+     * deliberately separate rather than one "frames" number, because each gap
+     * between them names a different bug:
+     *
+     *   Submitted   > 0, Returned  == 0 -- the firmware never finished a frame:
+     *                                      wrong pool type, or the sensor never
+     *                                      lit up, or CH_START did nothing.
+     *   Returned    > 0, Rendered  == 0 -- buffers come back but always flagged
+     *                                      something other than RENDER: the
+     *                                      contents are not valid.
+     *   Rendered    > 0, Delivered == 0 -- frames are arriving and nothing is
+     *                                      reading them: no KS client, or the
+     *                                      Process handler is not being called.
+     *   Unmatched   > 0                 -- a returned IOVA matched no slot,
+     *                                      which is the low-32-bit rule going
+     *                                      wrong.  Should always be 0.
+     */
+    ULONG BuffersSubmitted;
+    ULONG BuffersReturned;
+    ULONG FramesRendered;
+    ULONG ReturnsUnmatched;
+    ULONG SubmitFailures;
+    ULONG ShortKsBuffers;   /* a KS buffer smaller than the frame */
+
+    /*
+     * The luma instrument, from the most recent delivered frame.  On a machine
+     * with no working display driver this is the only way to tell "a frame
+     * arrived" from "a frame arrived with an image in it": an all-zero frame
+     * means the firmware returned a buffer it never wrote.
+     * LumaMean/Min/Max are 0/255/0 until the first frame.
+     */
+    ULONG LumaValid;
+    ULONG LumaMean;
+    ULONG LumaMin;
+    ULONG LumaMax;
+
+    /* What the firmware said it rendered, from isp_bufexc_stat.  Compare with
+     * the mode's output size: a mismatch means the crop/output config did not
+     * take, which is otherwise invisible. */
+    ULONG BesWidth;
+    ULONG BesHeight;
+
     /* Static posture, so a reader does not have to trust the build. */
     ULONG ConfigIndexPinned;    /* always 1: CAMERA_CONFIG_SELECT is 0-only */
     ULONG PublishedModeCount;   /* always 5: landscape only */
     ULONG InterruptConnected;
     ULONG Gsiv;
+    /* 0 always, in this revision: the IMX558 setfile is Apple-proprietary and
+     * is not shipped.  The reference treats its absence as non-fatal (isp-cam.c
+     * :348-355) -- frames still arrive, without lens-shading or colour
+     * calibration.  Recorded so a washed-out picture is not mistaken for a bug
+     * in the frame loop. */
+    ULONG CalibrationLoaded;
+    /* 1 when the poll timer is what drains BUF_T2H, which is the expected
+     * state on this machine -- the AIC line has never been observed to fire. */
+    ULONG PollTimerActive;
+    ULONG ServiceTicks;
 } NTASI_ISP_TELEMETRY, *PNTASI_ISP_TELEMETRY;
 
 /*

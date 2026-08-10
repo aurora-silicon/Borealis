@@ -94,8 +94,56 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
     if (alloc->align_log2 > 63u) {
         return -1;
     }
-    if (alloc->reserved != 0) {
+    if (alloc->reserved != 0 &&
+        (alloc->flags & AGXW_ALLOC_SHAREABLE) == 0) {
         return -1;
+    }
+    if (alloc->reserved != 0 &&
+        agxw_standard_desc_unpack(alloc->reserved, NULL, NULL, NULL) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int agxw_standard_desc_pack(uint32_t width, uint32_t height, uint32_t format,
+                            uint64_t *out_descriptor)
+{
+    if (out_descriptor == NULL || width == 0 || height == 0 ||
+        width > AGXW_STANDARD_DESC_DIM_MASK ||
+        height > AGXW_STANDARD_DESC_DIM_MASK ||
+        format > AGXW_STANDARD_DESC_FORMAT_MASK) {
+        return -1;
+    }
+
+    *out_descriptor =
+        (AGXW_STANDARD_DESC_TAG << 56) |
+        ((uint64_t)format << 40) |
+        ((uint64_t)height << 20) |
+        (uint64_t)width;
+    return 0;
+}
+
+int agxw_standard_desc_unpack(uint64_t descriptor, uint32_t *out_width,
+                              uint32_t *out_height, uint32_t *out_format)
+{
+    const uint32_t width = (uint32_t)(descriptor & AGXW_STANDARD_DESC_DIM_MASK);
+    const uint32_t height =
+        (uint32_t)((descriptor >> 20) & AGXW_STANDARD_DESC_DIM_MASK);
+    const uint32_t format =
+        (uint32_t)((descriptor >> 40) & AGXW_STANDARD_DESC_FORMAT_MASK);
+
+    if ((descriptor >> 56) != AGXW_STANDARD_DESC_TAG || width == 0 ||
+        height == 0) {
+        return -1;
+    }
+    if (out_width != NULL) {
+        *out_width = width;
+    }
+    if (out_height != NULL) {
+        *out_height = height;
+    }
+    if (out_format != NULL) {
+        *out_format = format;
     }
     return 0;
 }
@@ -214,7 +262,7 @@ int agxw_context_private_validate(const struct agxw_context_private *ctx,
     if (ctx->priority > (uint32_t)AGXW_PRIORITY_REALTIME) {
         return -1;
     }
-    if (ctx->flags != 0) {
+    if ((ctx->flags & ~AGXW_CONTEXT_PRIVATE_FLAGS_KNOWN) != 0u) {
         return -1;
     }
     if ((ctx->usc_exec_base & AGXW_PAGE_MASK) != 0) {

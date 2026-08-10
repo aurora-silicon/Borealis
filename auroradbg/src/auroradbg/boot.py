@@ -88,6 +88,14 @@ MILESTONES = (
     ("windows", ("Mu ExitBootServices observed",), "Windows booting"),
 )
 
+# The launcher has its own exact in-process retry because a newly enumerated
+# CDC endpoint can still be settling.  Two observed logical boots then needed
+# one more managed reset boundary: launcher attempt 2 failed identically, and
+# a fresh manual logical boot immediately succeeded.  Keep that third launch
+# inside the original BootRun so waiters, evidence and artifact pins describe
+# one bounded operation rather than requiring an operator to create a new one.
+_CHAINLOAD_MAX_LAUNCH_ATTEMPTS = 3
+
 
 @dataclass(slots=True)
 class BootRun:
@@ -356,6 +364,11 @@ class BootManager:
         if self.config.usb4_bootkc is not None:
             env["AURORADBG_USB4_BOOTKC"] = str(self.config.usb4_bootkc)
         env["WINDOWS_DEBUG_MODULE"] = str(Path(__file__).with_name("m1n1_plugin.py"))
+        # The resident proxy is healthy, while a RAM-refresh jump currently
+        # loses its USB CDC endpoint before the replacement proxy enumerates.
+        # Keep boot progress deterministic until that transport regression is
+        # repaired; the selected m1n1 artifact is still fully validated.
+        env["AURORADBG_REUSE_RESIDENT_M1N1"] = "1"
         # These Mu profiles publish DRT0 and the BCM4388 functions. Their
         # required post-hv.init PCIe + SID-1 setup lives in the compact ABG
         # preload; a non-wireless profile must leave those rails untouched.
@@ -904,7 +917,10 @@ class BootManager:
         with self._lock:
             if self.run is None or self.run.root_pid != root_pid:
                 raise RuntimeError("chainload retry no longer owns the active boot")
-            if self.run.state != "recovering" or self.run.attempt != 1:
+            if (
+                self.run.state != "recovering"
+                or self.run.attempt >= _CHAINLOAD_MAX_LAUNCH_ATTEMPTS
+            ):
                 raise RuntimeError(
                     "chainload retry is not pending or was already consumed"
                 )
@@ -920,7 +936,7 @@ class BootManager:
                     "proxy remained externally owned during chainload retry: "
                     + ", ".join(str(owner.pid) for owner in owners)
                 )
-            return self._spawn_locked(spec, attempt=2)
+            return self._spawn_locked(spec, attempt=self.run.attempt + 1)
 
     def fail_chainload_transport_retry(self, root_pid: int, error: str) -> dict:
         """Make a failed managed recovery terminal for the logical boot."""
@@ -992,7 +1008,7 @@ class BootManager:
         self, process: subprocess.Popen, returncode: int, output: str,
         spec: BootStartSpec,
     ) -> bool:
-        """Hold a pre-Mu transport exit open for one managed retry."""
+        """Hold a pre-Mu transport exit open for a bounded managed retry."""
         if returncode == 0 or self.on_chainload_transport_failure is None:
             return False
         if not any(
@@ -1004,7 +1020,10 @@ class BootManager:
         with self._changed:
             if self.run is None or self.run.pid != process.pid:
                 return False
-            if "mu" in self.run.milestones or self.run.attempt != 1:
+            if (
+                "mu" in self.run.milestones
+                or self.run.attempt >= _CHAINLOAD_MAX_LAUNCH_ATTEMPTS
+            ):
                 return False
             if self._start_spec != spec:
                 return False
@@ -1014,7 +1033,8 @@ class BootManager:
                 "failed_pid": process.pid,
                 "failed_returncode": returncode,
                 "attempt": self.run.attempt,
-                "retry_attempt": 2,
+                "retry_attempt": self.run.attempt + 1,
+                "max_attempts": _CHAINLOAD_MAX_LAUNCH_ATTEMPTS,
                 "start_spec": spec.public(),
             }
             self.run.returncode = returncode

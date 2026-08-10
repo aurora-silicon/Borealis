@@ -299,22 +299,12 @@ AgxkmdUatStatusFromCore(int Rc)
 static struct ntasi_agx_uat_prot
 AgxkmdUatProtFromBindFlags(uint32_t Flags)
 {
-    struct ntasi_agx_uat_prot prot = {
-        .os = 1,
-        .ap = 2,       /* Asahi pgtable.rs AP_GPU */
-        .uxn = 0,
-        .pxn = 0,
-        .attridx = 2,  /* PROT_GPU_SHARED_* uses MEMATTR_UNCACHED */
-        .sh = 0,
-        .ng = 1,       /* user page tables are ASID-local */
-    };
-    BOOLEAN read = (Flags & NTASI_KMD_UAPI_BIND_READ) != 0;
-    BOOLEAN write = (Flags & NTASI_KMD_UAPI_BIND_WRITE) != 0;
-    if (read && write)
-        prot.uxn = 1; /* PROT_GPU_RW = AP_GPU, UXN=1, PXN=0 */
-    else if (write)
-        prot.pxn = 1; /* PROT_GPU_WO = AP_GPU, UXN=0, PXN=1 */
-    return prot;      /* RO = AP_GPU, UXN=0, PXN=0 */
+    struct ntasi_agx_uat_prot prot;
+
+    (void)ntasi_agx_uat_user_protection(
+        (Flags & NTASI_KMD_UAPI_BIND_READ) != 0,
+        (Flags & NTASI_KMD_UAPI_BIND_WRITE) != 0, &prot);
+    return prot;
 }
 
 static VOID AgxkmdUatHandoffUnlock(PAGXKMD_DEVICE_CONTEXT Dev);

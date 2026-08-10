@@ -54,7 +54,11 @@
  * system runtime.  Kept as a macro so the packaging and the loader agree by
  * construction rather than by convention. */
 #ifndef AURORA_DXVK_D3D11_DLL
-#define AURORA_DXVK_D3D11_DLL "AuroraDxvkD3D11.dll"
+/* This is the exact output name enforced by
+ * gpu/dxvk-port/patches/0001-umd-safe-module-names.patch and audited by its
+ * build script.  Keeping a hypothetical AuroraDxvk* name here made a valid
+ * renamed backend artifact undiscoverable at runtime. */
+#define AURORA_DXVK_D3D11_DLL "dxvk_d3d11.dll"
 #endif
 
 typedef HRESULT(WINAPI *PFN_AURORA_D3D11_CREATE_DEVICE)(

@@ -1272,6 +1272,58 @@ static bool fake_config_read(void *context, uint32_t offset, uint32_t *value)
     return true;
 }
 
+/*
+ * The width classifier, against the values MEASURED bare metal on 2026-08-06:
+ * the ULONG at 0x2c read 0x00000003 with the internal clock enabled, and the
+ * ULONG at 0x40 read 0x396a3281.  Those are the fixtures, so a regression here
+ * is a regression against real silicon rather than an invented one.
+ */
+static void test_width_classifier_separates_dead_from_narrow(void)
+{
+    const uint32_t clk = 0x00000003u; /* 0x2c: INTCLK_EN|INTCLK_STABLE, SRST 0 */
+    const uint32_t caps = 0x396a3281u; /* 0x40, measured */
+
+    /* Sub-word agrees with the ULONG slices: sound, and the bug is elsewhere. */
+    check(ntasi_sdhc_classify_width(clk, caps, 0x0003u, 0x00u, 0x3281u) ==
+              (uint32_t)NTASI_SDHC_WIDTH_CONSISTENT,
+          "matching sub-word reads are CONSISTENT");
+
+    /* The headline case: ULONG is fine, every sub-word read is all-ones. */
+    check(ntasi_sdhc_classify_width(clk, caps, 0xffffu, 0xffu, 0xffffu) ==
+              (uint32_t)NTASI_SDHC_WIDTH_ALL_ONES,
+          "all-ones sub-word over a live ULONG is ALL_ONES");
+
+    /*
+     * A dead aperture reads all-ones at EVERY width, which makes every
+     * comparison trivially equal.  It must not be reported as CONSISTENT --
+     * this is the ordering bug the classifier is written to avoid.
+     */
+    check(ntasi_sdhc_classify_width(0xffffffffu, 0xffffffffu, 0xffffu, 0xffu,
+                                    0xffffu) ==
+              (uint32_t)NTASI_SDHC_WIDTH_ULONG_DEAD,
+          "all-ones at every width is ULONG_DEAD, not CONSISTENT");
+
+    /* Byte lanes mangled rather than dropped. */
+    check(ntasi_sdhc_classify_width(clk, caps, 0x0300u, 0x00u, 0x8132u) ==
+              (uint32_t)NTASI_SDHC_WIDTH_MISMATCH,
+          "byte-swapped sub-word reads are MISMATCH");
+
+    /*
+     * A register that is legitimately 0xffff at both widths must not be a
+     * fault: here the ULONG at 0x2c is 0x0000ffff and the halfword agrees.
+     */
+    check(ntasi_sdhc_classify_width(0x0000ffffu, caps, 0xffffu, 0x00u,
+                                    0x3281u) ==
+              (uint32_t)NTASI_SDHC_WIDTH_CONSISTENT,
+          "a legitimately all-ones register is not a width fault");
+
+    /* Only the SOFTWARE RESET byte disagrees -- still a fault, and it is the
+     * exact register whose poll produces 0xC00000A3. */
+    check(ntasi_sdhc_classify_width(clk, caps, 0x0003u, 0xffu, 0x3281u) ==
+              (uint32_t)NTASI_SDHC_WIDTH_MISMATCH,
+          "a lone bad SOFTWARE RESET byte is still reported");
+}
+
 static void test_capability_walk_is_bounded(void)
 {
     struct fake_config config;
@@ -1367,6 +1419,7 @@ int main(void)
     test_liveness_accepts_a_healthy_function();
     test_aperture_bounds_are_enforced();
     test_capability_walk_is_bounded();
+    test_width_classifier_separates_dead_from_narrow();
     printf("AppleSdhcCore: raw interrupt descriptor rewrite contract passed\n");
     printf("AppleSdhcCore: translated affinity pin contract passed\n");
     printf("AppleSdhcCore: read-only observation contract passed\n");

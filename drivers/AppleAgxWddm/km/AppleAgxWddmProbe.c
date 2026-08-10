@@ -93,3 +93,327 @@ VOID AgxwWriteProbeResult(_In_ DEVICE_OBJECT *PhysicalDeviceObject,
                         (ULONG)sizeof(*Result));
     ZwClose(key);
 }
+
+/* ResetFromTimeout persists the exact pre-reset command/UAT evidence here.
+ * D3DKMT adapter calls can remain blocked while dxgkrnl dismantles the failed
+ * scheduler epoch, but the device driver key stays readable over SSH.  One
+ * REG_BINARY update is atomic; the record's own magic/version/size rejects a
+ * stale or incompatible payload. */
+VOID AgxwWritePagingDiagnostics(
+    _In_ DEVICE_OBJECT *PhysicalDeviceObject,
+    _In_ const struct agxw_paging_diagnostics *Diagnostics)
+{
+    HANDLE key = NULL;
+    NTSTATUS status;
+    UNICODE_STRING value_name;
+
+    if (PhysicalDeviceObject == NULL || Diagnostics == NULL ||
+        Diagnostics->magic != AGXW_PAGING_DIAGNOSTICS_MAGIC ||
+        Diagnostics->version != AGXW_PAGING_DIAGNOSTICS_VERSION ||
+        Diagnostics->struct_size != sizeof(*Diagnostics) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    status = IoOpenDeviceRegistryKey(
+        PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+        KEY_SET_VALUE, &key);
+    if (!NT_SUCCESS(status)) {
+        return;
+    }
+    RtlInitUnicodeString(
+        &value_name, AGXW_PAGING_DIAGNOSTICS_VALUE_NAME);
+    status = ZwSetValueKey(
+        key, &value_name, 0, REG_BINARY, (PVOID)Diagnostics,
+        (ULONG)sizeof(*Diagnostics));
+    if (NT_SUCCESS(status)) {
+        status = ZwFlushKey(key);
+    }
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxWddm: paging diagnostics write failed: "
+                   "0x%08lx\n", (ULONG)status);
+    }
+    ZwClose(key);
+}
+
+/*
+ * Record the last process/device/context admission boundary reached during
+ * dxgkrnl adapter finalization. These callbacks run at PASSIVE_LEVEL, and the
+ * tiny best-effort overwrite is diagnostic-only: it lets a Code 43 distinguish
+ * a KMD refusal from a later dxgkrnl allocation failure without a debugger.
+ */
+VOID AgxwWriteAdmissionTrace(
+    _In_ DEVICE_OBJECT *PhysicalDeviceObject,
+    _In_ UINT32 Stage,
+    _In_ UINT32 Detail,
+    _In_ NTSTATUS Status,
+    _In_ UINT32 Arg0,
+    _In_ UINT32 Arg1,
+    _In_ UINT32 Arg2)
+{
+    struct agxw_admission_trace trace;
+    HANDLE key = NULL;
+    NTSTATUS open_status;
+    UNICODE_STRING value_name;
+
+    if (PhysicalDeviceObject == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    RtlZeroMemory(&trace, sizeof(trace));
+    trace.Magic = AGXW_ADMISSION_TRACE_MAGIC;
+    trace.Version = AGXW_ADMISSION_TRACE_VERSION;
+    trace.StructSize = (UINT32)sizeof(trace);
+    trace.Stage = Stage;
+    trace.Detail = Detail;
+    trace.Status = (INT32)Status;
+    trace.Arg0 = Arg0;
+    trace.Arg1 = Arg1;
+    trace.Arg2 = Arg2;
+
+    open_status = IoOpenDeviceRegistryKey(
+        PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &key);
+    if (!NT_SUCCESS(open_status)) {
+        return;
+    }
+    RtlInitUnicodeString(&value_name, AGXW_ADMISSION_TRACE_VALUE_NAME);
+    (VOID)ZwSetValueKey(key, &value_name, 0, REG_BINARY,
+                        &trace, (ULONG)sizeof(trace));
+    ZwClose(key);
+}
+
+_Use_decl_annotations_
+VOID AgxwInitializeDisplayAllocationTrace(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    RtlZeroMemory(&Adapter->DisplayAllocationTrace,
+                  sizeof(Adapter->DisplayAllocationTrace));
+    Adapter->DisplayAllocationTrace.Magic =
+        AGXW_DISPLAY_ALLOCATION_TRACE_MAGIC;
+    Adapter->DisplayAllocationTrace.Version =
+        AGXW_DISPLAY_ALLOCATION_TRACE_VERSION;
+    Adapter->DisplayAllocationTrace.StructSize =
+        (UINT32)sizeof(Adapter->DisplayAllocationTrace);
+}
+
+_Use_decl_annotations_
+VOID AgxwWriteDisplayAllocationTrace(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_display_allocation_trace snapshot;
+    HANDLE key = NULL;
+    NTSTATUS status;
+    UNICODE_STRING value_name;
+
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    RtlCopyMemory(&snapshot, &Adapter->DisplayAllocationTrace,
+                  sizeof(snapshot));
+    if (snapshot.Magic != AGXW_DISPLAY_ALLOCATION_TRACE_MAGIC ||
+        snapshot.Version != AGXW_DISPLAY_ALLOCATION_TRACE_VERSION ||
+        snapshot.StructSize != sizeof(snapshot))
+        return;
+
+    status = IoOpenDeviceRegistryKey(
+        Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+        KEY_SET_VALUE, &key);
+    if (!NT_SUCCESS(status))
+        return;
+    RtlInitUnicodeString(&value_name,
+                         AGXW_DISPLAY_ALLOCATION_TRACE_VALUE_NAME);
+    (VOID)ZwSetValueKey(key, &value_name, 0, REG_BINARY,
+                        &snapshot, (ULONG)sizeof(snapshot));
+    ZwClose(key);
+}
+
+static BOOLEAN AgxwReadRegistryDword(_In_ HANDLE Key,
+                                     _In_ PCWSTR ValueName,
+                                     _Out_ PULONG Value)
+{
+    UNICODE_STRING valueName;
+    ULONG resultLength = 0;
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    const KEY_VALUE_PARTIAL_INFORMATION *info;
+    NTSTATUS status;
+
+    if (Key == NULL || ValueName == NULL || Value == NULL) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&valueName, ValueName);
+    RtlZeroMemory(buffer, sizeof(buffer));
+    status = ZwQueryValueKey(Key, &valueName, KeyValuePartialInformation,
+                             buffer, sizeof(buffer), &resultLength);
+    if (!NT_SUCCESS(status)) {
+        return FALSE;
+    }
+    info = (const KEY_VALUE_PARTIAL_INFORMATION *)buffer;
+    if (info->Type != REG_DWORD || info->DataLength != sizeof(*Value)) {
+        return FALSE;
+    }
+    RtlCopyMemory(Value, info->Data, sizeof(*Value));
+    return TRUE;
+}
+
+/*
+ * Preserve the first FULL attempt across PnP retries and resets. The valid
+ * DWORD is a commit record, not merely a version: every preceding write is
+ * flushed before it becomes AGXW_FULL_START_COMMIT_VALUE. A reset at any
+ * earlier instruction therefore leaves an explicitly invalid record.
+ *
+ * Best-effort telemetry must not alter StartDevice's result. Once committed,
+ * the record is intentionally immutable until an operator deletes both values
+ * to start a new experiment.
+ */
+VOID AgxwWriteFirstFullStartResult(
+    _In_ DEVICE_OBJECT *PhysicalDeviceObject,
+    _In_ const struct agxw_full_start_result *Result)
+{
+    HANDLE key = NULL;
+    NTSTATUS status;
+    UNICODE_STRING validName;
+    UNICODE_STRING resultName;
+    ULONG marker = 0;
+
+    if (PhysicalDeviceObject == NULL ||
+        !agxw_full_start_result_valid(Result)) {
+        return;
+    }
+
+    status = IoOpenDeviceRegistryKey(PhysicalDeviceObject,
+                                     PLUGPLAY_REGKEY_DRIVER,
+                                     KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    if (!NT_SUCCESS(status)) {
+        return;
+    }
+
+    RtlInitUnicodeString(&validName,
+                         AGXW_FULL_START_FIRST_VALID_VALUE_NAME);
+    RtlInitUnicodeString(&resultName, AGXW_FULL_START_FIRST_VALUE_NAME);
+
+    if (AgxwReadRegistryDword(
+            key, AGXW_FULL_START_FIRST_VALID_VALUE_NAME, &marker) &&
+        marker == AGXW_FULL_START_COMMIT_VALUE) {
+        ZwClose(key);
+        return;
+    }
+
+    marker = 0;
+    status = ZwSetValueKey(key, &validName, 0, REG_DWORD, &marker,
+                           (ULONG)sizeof(marker));
+    if (!NT_SUCCESS(status)) {
+        goto Done;
+    }
+    status = ZwFlushKey(key);
+    if (!NT_SUCCESS(status)) {
+        goto Done;
+    }
+
+    status = ZwSetValueKey(key, &resultName, 0, REG_BINARY, (PVOID)Result,
+                           (ULONG)sizeof(*Result));
+    if (!NT_SUCCESS(status)) {
+        goto Done;
+    }
+    status = ZwFlushKey(key);
+    if (!NT_SUCCESS(status)) {
+        goto Done;
+    }
+
+    marker = AGXW_FULL_START_COMMIT_VALUE;
+    status = ZwSetValueKey(key, &validName, 0, REG_DWORD, &marker,
+                           (ULONG)sizeof(marker));
+    if (!NT_SUCCESS(status)) {
+        goto Done;
+    }
+    status = ZwFlushKey(key);
+
+Done:
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxWddm: FULL-start telemetry write failed: "
+                   "0x%08lx\n", (ULONG)status);
+    }
+    ZwClose(key);
+}
+
+/* The RTKit trace is already frozen before rollback and carries an internal
+ * valid-last word. Persist it only after the outer transaction has returned;
+ * registry I/O inside a firmware callback would make recovery reentrant. */
+VOID AgxwWriteFirmwareBootTrace(
+    _In_ DEVICE_OBJECT *PhysicalDeviceObject,
+    _In_ const struct agxw_firmware_boot_trace *Trace)
+{
+    HANDLE key = NULL;
+    NTSTATUS status;
+    UNICODE_STRING valueName;
+
+    if (PhysicalDeviceObject == NULL || Trace == NULL ||
+        Trace->magic != AGXW_FIRMWARE_BOOT_TRACE_MAGIC ||
+        Trace->version != AGXW_FIRMWARE_BOOT_TRACE_VERSION ||
+        Trace->struct_size != sizeof(*Trace) || Trace->valid != 1u ||
+        Trace->reserved != 0u) {
+        return;
+    }
+    status = IoOpenDeviceRegistryKey(
+        PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+        KEY_SET_VALUE, &key);
+    if (!NT_SUCCESS(status)) {
+        return;
+    }
+    RtlInitUnicodeString(&valueName,
+                         AGXW_FIRMWARE_BOOT_TRACE_VALUE_NAME);
+    status = ZwSetValueKey(key, &valueName, 0, REG_BINARY,
+                           (PVOID)Trace, (ULONG)sizeof(*Trace));
+    if (NT_SUCCESS(status)) {
+        status = ZwFlushKey(key);
+    }
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxWddm: firmware boot trace write failed: "
+                   "0x%08lx\n", (ULONG)status);
+    }
+    ZwClose(key);
+}
+
+/* AAST follows the same split-phase rule as AWFT: MMIO is sampled while the
+ * transaction still owns every aperture, but registry I/O happens only after
+ * agxw_hardware_start has returned and completed any rollback. Keeping a
+ * distinct magic/version/size preserves the deployed AWFT v1 decoder exactly. */
+VOID AgxwWriteAscBootTrace(
+    _In_ DEVICE_OBJECT *PhysicalDeviceObject,
+    _In_ const struct agxw_asc_boot_trace *Trace)
+{
+    HANDLE key = NULL;
+    NTSTATUS status;
+    UNICODE_STRING valueName;
+
+    if (PhysicalDeviceObject == NULL || Trace == NULL ||
+        Trace->magic != AGXW_ASC_BOOT_TRACE_MAGIC ||
+        Trace->version != AGXW_ASC_BOOT_TRACE_VERSION ||
+        Trace->struct_size != sizeof(*Trace) || Trace->valid != 1u ||
+        Trace->sample_flags == 0u ||
+        (Trace->sample_flags & ~AGXW_ASC_BOOT_TRACE_FLAG_MASK) != 0u ||
+        (Trace->sample_flags & AGXW_ASC_BOOT_TRACE_FLAG_PRE_RELEASE) == 0u ||
+        ((Trace->sample_flags & AGXW_ASC_BOOT_TRACE_FLAG_BOOT_TERMINAL) != 0u &&
+         (Trace->sample_flags & AGXW_ASC_BOOT_TRACE_FLAG_POST_RELEASE) == 0u) ||
+        Trace->reserved_header != 0u || Trace->reserved_tail != 0u) {
+        return;
+    }
+    status = IoOpenDeviceRegistryKey(
+        PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+        KEY_SET_VALUE, &key);
+    if (!NT_SUCCESS(status)) {
+        return;
+    }
+    RtlInitUnicodeString(&valueName, AGXW_ASC_BOOT_TRACE_VALUE_NAME);
+    status = ZwSetValueKey(key, &valueName, 0, REG_BINARY,
+                           (PVOID)Trace, (ULONG)sizeof(*Trace));
+    if (NT_SUCCESS(status)) {
+        status = ZwFlushKey(key);
+    }
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                   "AppleAgxWddm: ASC boot trace write failed: "
+                   "0x%08lx\n", (ULONG)status);
+    }
+    ZwClose(key);
+}

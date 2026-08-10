@@ -129,6 +129,13 @@ C_ASSERT(CM_RESOURCE_INTERRUPT_MESSAGE == NTASI_SDHC_INTERRUPT_MESSAGE);
 #define APPLE_SDHC_VALUE_REWRITE_GROUP L"NtasiSdhcRewriteRawGroup"
 #define APPLE_SDHC_VALUE_SAMPLE_MMIO L"NtasiSdhcSampleAperture"
 /*
+ * Permit that sample on the path this devnode actually takes -- the one where
+ * sdbus FAILED IRP_MN_START_DEVICE.  Requires the two values above and a fresh
+ * NTASI_SDHC_LIVENESS_OK; see APPLE_SDHC_POLICY_SAMPLE_MMIO_ON_FAILED_START.
+ */
+#define APPLE_SDHC_VALUE_SAMPLE_MMIO_FAILED_START \
+    L"NtasiSdhcSampleApertureOnFailedStart"
+/*
  * The master switch for every PCI configuration access, and separately for the
  * one that reaches EXTENDED config space.  Both default to 0.  Nothing
  * downstream -- the aperture sample, the PECONF repair -- can run without the

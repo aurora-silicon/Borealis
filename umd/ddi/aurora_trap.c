@@ -47,6 +47,19 @@ AuroraUmdReportError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
 
     InterlockedIncrement(&pDevice->UnimplementedHits);
 
+#ifdef AURORA_UMD_DIAG
+    /* Diag build only: record that the runtime reached a trapped entry, and
+     * the running hit count.  The typed traps share addresses, so this cannot
+     * name the slot -- but "how many device functions did the runtime call
+     * after CreateDevice before giving up" is exactly the measurement that
+     * separates 'the runtime rejected the adapter' (zero hits) from 'the
+     * runtime hit the honest E_NOTIMPL skeleton' (nonzero).  Capped so a
+     * pathological caller cannot flood the log. */
+    if (pDevice->UnimplementedHits <= 64)
+        AURORA_UMD_DIAG_TRACE("TrapHit.count",
+                              (unsigned long)pDevice->UnimplementedHits);
+#endif
+
     if (pDevice->UMCallbacks.pfnSetErrorCb != NULL)
         pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
 }

@@ -16,6 +16,7 @@ WINPE_DIR="${WINPE_DIR:-$REPO_DIR}"
 M1N1_DEVICE="${M1N1_DEVICE:-}"
 MU_UART_DEVICE="${MU_UART_DEVICE:-}"
 MU_UART_SCREEN="${MU_UART_SCREEN:-aurora-mu-uart}"
+REUSE_RESIDENT_M1N1="${AURORADBG_REUSE_RESIDENT_M1N1:-0}"
 M1N1_ARTIFACT_DIR="${AURORA_M1N1_ARTIFACT_DIR:-${NTASI_M1N1_ARTIFACT_DIR:-}}"
 MU_ARTIFACT_DIR="${AURORA_MU_ARTIFACT_DIR:-${NTASI_MU_ARTIFACT_DIR:-}}"
 M1N1_MANIFEST_EXPECTED_SHA256="${AURORA_M1N1_MANIFEST_SHA256:-${NTASI_M1N1_MANIFEST_SHA256:-}}"
@@ -26,6 +27,7 @@ MU_EXPECTED_SHA256=""
 MU_PROFILE=""
 MU_PROFILE_ABI=""
 MU_SOURCE_COMMIT=""
+MU_GPU_ACPI_HID=""
 MU_FIRMWARE=""
 WINPE_PROFILE_DIR="${AURORA_WINPE_PROFILE_DIR:-${NTASI_WINPE_PROFILE_DIR:-}}"
 WINPE_MANIFEST_EXPECTED_SHA256="${AURORA_WINPE_MANIFEST_SHA256:-${NTASI_WINPE_MANIFEST_SHA256:-}}"
@@ -447,9 +449,33 @@ GPU_ACPI_PROFILES = tuple(
 # the same trap the media keys hit. Use the marker key to tell "old firmware"
 # from "new firmware that stopped publishing", and only cross-check the latter.
 gpu_contract_present = features.get("gpu_published_gsivs") is not None
-if gpu_contract_present and \
-        bool(features.get("gpu_acpi_ntas0023_publication")) != (profile in GPU_ACPI_PROFILES):
-    print("warning: unified Mu NTAS0023 publication feature/profile mismatch", file=sys.stderr)
+gpu_publication = features.get(
+    "gpu_acpi_publication",
+    features.get("gpu_acpi_ntas0023_publication"),
+)
+if gpu_contract_present and bool(gpu_publication) != (profile in GPU_ACPI_PROFILES):
+    raise SystemExit("unified Mu GPU ACPI publication feature/profile mismatch")
+
+# New seals name the exact runtime-generated _HID and tie it to the compiler
+# define captured in the same manifest. Both IDs are intentional: NTAS0023
+# binds AppleAgxGpu, NTAS0024 binds AppleAgxWddm. Older seals predate this key
+# and are unambiguously NTAS0023 because that was the only compiled identity.
+gpu_hid_present = "gpu_acpi_hid" in features
+gpu_hid = features.get("gpu_acpi_hid")
+if gpu_hid_present:
+    if profile in GPU_ACPI_PROFILES:
+        if gpu_hid not in ("NTAS0023", "NTAS0024"):
+            raise SystemExit("unified Mu manifest has an unsupported GPU ACPI HID")
+        expected_define = {"NTAS0023": "23", "NTAS0024": "24"}[gpu_hid]
+        actual_define = manifest.get("build", {}).get("defines", {}).get(
+            "NTASI_GPU_ACPI_HID"
+        )
+        if actual_define != expected_define:
+            raise SystemExit("unified Mu GPU ACPI HID/build-define mismatch")
+    elif gpu_hid is not None:
+        raise SystemExit("unified Mu unpublished GPU profile records an ACPI HID")
+elif profile in GPU_ACPI_PROFILES:
+    gpu_hid = "NTAS0023"
 # The published GSIV set for the GPU, pinned EXACTLY and in both directions.
 # There is exactly one: the AGX ASC mailbox, translated 46 -> 1146 by the CSRT
 # ALI2 tail. 'or []' for the same reason as the media keys below -- a manifest
@@ -546,14 +572,14 @@ profile_abi = profile_record.get("profile_abi")
 if not isinstance(profile_abi, str) or not profile_abi.startswith(
         ("aurora.j414s.windows.", "ntasi.j414s.windows.")):
     raise SystemExit("unified Mu manifest has no profile ABI")
-print(f"{firmware}\t{expected}\t{profile}\t{profile_abi}\t{commit}")
+print(f"{firmware}\t{expected}\t{profile}\t{profile_abi}\t{commit}\t{gpu_hid or 'none'}")
 PY
-IFS=$'\t' read -r MU_FIRMWARE MU_EXPECTED_SHA256 MU_PROFILE MU_PROFILE_ABI MU_SOURCE_COMMIT < <(
+IFS=$'\t' read -r MU_FIRMWARE MU_EXPECTED_SHA256 MU_PROFILE MU_PROFILE_ABI MU_SOURCE_COMMIT MU_GPU_ACPI_HID < <(
     python3 "$MU_RESOLVE_PY" "$MU_ARTIFACT_DIR" "$MU_MANIFEST_EXPECTED_SHA256"
 )
 rm -f -- "$MU_RESOLVE_PY"
 [[ -n "$MU_FIRMWARE" && -n "$MU_EXPECTED_SHA256" && -n "$MU_PROFILE" && \
-   -n "$MU_PROFILE_ABI" && -n "$MU_SOURCE_COMMIT" ]] || {
+   -n "$MU_PROFILE_ABI" && -n "$MU_SOURCE_COMMIT" && -n "$MU_GPU_ACPI_HID" ]] || {
     printf 'Failed to resolve immutable unified Mu artifacts: %s\n' \
         "$MU_ARTIFACT_DIR" >&2
     exit 1
@@ -785,6 +811,7 @@ fi
 printf 'Selected Mu firmware: %s\n' "$MU_FIRMWARE"
 printf 'Selected Mu SHA-256: %s\n' "$MU_FIRMWARE_SHA256"
 printf 'Selected Mu profile: %s\n' "$MU_PROFILE"
+printf 'Selected Mu GPU ACPI HID: %s\n' "$MU_GPU_ACPI_HID"
 printf 'Selected m1n1 SHA-256: %s\n' "$M1N1_IMAGE_SHA256"
 
 if ((VALIDATE_ONLY)); then
@@ -794,6 +821,10 @@ fi
 
 export M1N1DEVICE="$M1N1_DEVICE"
 export M1N1TIMEOUT="${M1N1TIMEOUT:-5}"
+# The CDC node can be stable before m1n1 accepts framed NOPs.  Keep protocol
+# acquisition bounded and inside the process that will perform the operation,
+# so no close/reopen gap exists between a readiness probe and chainload.py.
+export M1N1BOOTSTRAPTIMEOUT="${M1N1BOOTSTRAPTIMEOUT:-8}"
 export PYTHONUNBUFFERED=1
 
 # Preserve the caller-selected endpoints across a reboot.  The target's USB
@@ -843,17 +874,21 @@ else
     printf '[1/3] Target reset was requested externally.\n'
 fi
 
-printf '[2/3] RAM-chainloading %s after confirmed USB re-enumeration...\n' "$M1N1_IMAGE"
-chainload_attempt=1
-while ! "$PYTHON" "$M1N1_DIR/proxyclient/tools/chainload.py" "$M1N1_IMAGE" 2>&1; do
-    if (( chainload_attempt >= 2 )); then
-        printf 'Chainload failed twice after the confirmed USB cycle; preserving the target for ABG recovery.\n' >&2
-        exit 1
-    fi
-    printf 'Chainload transport failed on attempt %d; retrying the exact pinned image once.\n' \
-        "$chainload_attempt" >&2
-    ((chainload_attempt += 1))
-done
+if [[ "$REUSE_RESIDENT_M1N1" == "1" ]]; then
+    printf '[2/3] Reusing the live resident m1n1 proxy; RAM-refresh USB re-enumeration is bypassed.\n'
+else
+    printf '[2/3] RAM-chainloading %s after confirmed USB re-enumeration and bounded protocol acquisition...\n' "$M1N1_IMAGE"
+    chainload_attempt=1
+    while ! "$PYTHON" "$M1N1_DIR/proxyclient/tools/chainload.py" "$M1N1_IMAGE" 2>&1; do
+        if (( chainload_attempt >= 2 )); then
+            printf 'Chainload failed twice after the confirmed USB cycle; preserving the target for ABG recovery.\n' >&2
+            exit 1
+        fi
+        printf 'Chainload transport failed on attempt %d; retrying the exact pinned image once.\n' \
+            "$chainload_attempt" >&2
+        ((chainload_attempt += 1))
+    done
+fi
 
 mkdir -p "$MU_LOG_DIR"
 MU_LOG="$MU_LOG_DIR/mu-$(date +%Y%m%d-%H%M%S).log"

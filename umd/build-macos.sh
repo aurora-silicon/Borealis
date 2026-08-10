@@ -43,11 +43,12 @@ triple=aarch64-w64-mingw32
 cc=${CC:-$toolchains/llvm-mingw/bin/$triple-clang}
 strip=${LLVM_STRIP:-$toolchains/llvm-mingw/bin/llvm-strip}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
+nm=${LLVM_NM:-/opt/homebrew/opt/llvm/bin/llvm-nm}
 
 out=$build_root/aurora-umd
 gen=$port/ddi/aurora_devicefuncs_gen.inc
 
-for required in "$cc" "$strip" "$readobj" \
+for required in "$cc" "$strip" "$readobj" "$nm" \
     "$wdk_include/um/d3d10umddi.h" \
     "$sdk_include/shared/d3dkmthk.h" \
     "$sdk_include/um/dxgiddi.h"; do
@@ -87,6 +88,14 @@ done
 for header in dxgiddi.h dxmini.h; do
     cp "$sdk_include/um/$header" "$out/winddk/"
 done
+
+# d3d10umddi.h's 201 namespace-scope initialized `const` objects have
+# internal linkage in C++ but external linkage in C.  Triton is C, so every
+# translation unit would otherwise define all 201 symbols and lld refuses the
+# link.  Transform only the staged copy to the C spelling of the header's
+# intended linkage; the tool pins the exact count so a WDK change fails loud.
+python3 "$port/tools/staticize-wdk-c-constants.py" \
+    "$out/winddk/d3d10umddi.h"
 
 # ---------------------------------------------------------------------------
 # 3. Compile.
@@ -160,6 +169,109 @@ cp "$out/aurora-ddiprobe.exe" "$out/aurora-ddiprobe.unstripped.exe"
 "$strip" --strip-all "$out/aurora-ddiprobe.exe"
 
 # ---------------------------------------------------------------------------
+# 3c. The KMT-diagnostic UMD variant (umd/probe/aurora_kmt_diag.c) -- the same
+#     driver objects plus 37 logging D3DKMT* stubs, for the Stage B SOFTWARE
+#     path in the WinPE VM.  A probe asset, never packaged: the shipping DLL's
+#     export surface stays exactly OpenAdapter10/OpenAdapter10_2 and is audited
+#     below, while this variant exists to record which D3DKMT entry points the
+#     runtime resolves from a software driver's module.
+# ---------------------------------------------------------------------------
+"$cc" "$cflags[@]" -c "$port/probe/aurora_kmt_diag.c" \
+    -o "$out/obj/aurora_kmt_diag.o"
+# The adapter/device TUs are recompiled with the trace hook live, so the diag
+# DLL records which DDI entry points the runtime actually reaches.  Every
+# other object is byte-identical with the shipping DLL's.
+diag_objects=()
+for source in "$sources[@]"; do
+    case ${source:t} in
+    aurora_adapter.c|aurora_device.c|aurora_trap.c|aurora_devicefuncs.c)
+        object=$out/obj/${source:t:r}_diag.o
+        "$cc" "$cflags[@]" -DAURORA_UMD_DIAG -c "$source" -o "$object"
+        ;;
+    *)
+        object=$out/obj/${source:t:r}.o
+        ;;
+    esac
+    diag_objects+=("$object")
+done
+"$cc" -shared -o "$out/AuroraD3D11_diag.dll" "$diag_objects[@]" \
+    "$out/obj/aurora_kmt_diag.o" \
+    "$port/ddi/AuroraD3D11.def" \
+    -Wl,--kill-at \
+    -lkernel32
+
+# ---------------------------------------------------------------------------
+# 3d. Link the vendored Triton D3D11 DDI bridge against Aurora's resource,
+#     DXGI, present and renamed-DXVK factory seams.  This is a separate output
+#     from the original skeleton so their two OpenAdapter implementations can
+#     never be selected accidentally by link order.
+#
+#     The resource seam has no fake storage: ordinary resources are real DXVK
+#     ID3D11 resources (Honeykrisp allocates them through D3DKMT), while
+#     shared/open/present resources fail closed until OPAQUE_WIN32_KMT can make
+#     the runtime allocation and Vulkan image the same object.
+# ---------------------------------------------------------------------------
+triton_sources=(
+    "$project_dir/drivers/AppleAgxWddm/core/agxw_contract.c"
+    "$port/vendor/triton/tritonDDI.c"
+    "$port/vendor/triton/tritonState.c"
+    "$port/vendor/triton/tritonView.c"
+    "$port/vendor/triton/tritonQuery.c"
+    "$port/vendor/triton/tritonShader.c"
+    "$port/vendor/triton/tritonDxbc.c"
+    "$port/compat/tritonResource.c"
+    "$port/compat/tritonDxgi.c"
+    "$port/compat/tritonPresent.c"
+    "$port/compat/aurora_d3d11_factory.c"
+    "$port/compat/npt_log.c"
+)
+triton_cflags=(
+    "$cflags[@]"
+    -Wno-unused-parameter
+    -Wno-missing-field-initializers
+    -I"$port/compat"
+    -I"$port/vendor/triton"
+    -I"$project_dir/drivers/AppleAgxWddm/core"
+)
+triton_objects=()
+for source in "$triton_sources[@]"; do
+    object=$out/obj/triton_${source:t:r}.o
+    "$cc" "$triton_cflags[@]" -c "$source" -o "$object"
+    triton_objects+=("$object")
+done
+"$cc" -shared -o "$out/AuroraD3D11Triton.dll" "$triton_objects[@]" \
+    "$port/compat/AuroraD3D11Triton.def" \
+    -Wl,--kill-at \
+    -ldxguid -luuid -lgdi32 -lkernel32
+cp "$out/AuroraD3D11Triton.dll" "$out/AuroraD3D11Triton.unstripped.dll"
+"$strip" --strip-all "$out/AuroraD3D11Triton.dll"
+
+# Windows' hybrid-discrete selection path must not load the full D3D UMD just
+# to decide which GPU a process should use.  Build the separate allocation-free
+# dList DLL required by WDDM 2.9+; its public contract is exactly two callbacks.
+"$cc" "$cflags[@]" -c "$port/dlist/aurora_dlist.c" \
+    -o "$out/obj/aurora_dlist.o"
+"$cc" -shared -o "$out/AuroraDList.dll" "$out/obj/aurora_dlist.o" \
+    "$port/dlist/AuroraDList.def" \
+    -Wl,--kill-at \
+    -lkernel32
+cp "$out/AuroraDList.dll" "$out/AuroraDList.unstripped.dll"
+"$strip" --strip-all "$out/AuroraDList.dll"
+
+# The factory loads this exact, already-audited pair from beside the UMD.
+# Do not silently fall back to app-local d3d11.dll/dxgi.dll: those names
+# recurse into the system runtime when loaded from a UMD.
+dxvk_umd_dir=${AURORA_DXVK_UMD_DIR:-$build_root/dxvk-d3d11-umd-windows/arm64/bin}
+for backend in dxvk_d3d11.dll dxvk_dxgi.dll; do
+    [[ -f $dxvk_umd_dir/$backend ]] || {
+        print -u2 "missing renamed DXVK UMD backend: $dxvk_umd_dir/$backend"
+        print -u2 "build it with: gpu/dxvk-port/build-d3d11-windows.sh arm64 umd"
+        exit 3
+    }
+    cp "$dxvk_umd_dir/$backend" "$out/$backend"
+done
+
+# ---------------------------------------------------------------------------
 # 4. Audit the produced PE.  A UMD that is the wrong architecture, or that is
 #    missing an entry point, fails at LoadLibrary time inside every D3D
 #    application on the machine -- so these are checked here, not on the guest.
@@ -181,6 +293,103 @@ for symbol in OpenAdapter10 OpenAdapter10_2; do
         exit 3
     }
 done
+# The shipping DLL must NOT have grown the diagnostic KMT surface.
+if print -r -- "$exports" | grep -q "Name: D3DKMT"; then
+    print -u2 "AuroraD3D11.dll exports D3DKMT* symbols; the KMT diagnostic"
+    print -u2 "surface belongs only in AuroraD3D11_diag.dll"
+    exit 3
+fi
+diag_exports=$("$readobj" --coff-exports "$out/AuroraD3D11_diag.dll")
+for symbol in OpenAdapter10_2 D3DKMTQueryAdapterInfo D3DKMTCreateDevice; do
+    print -r -- "$diag_exports" | grep -q "Name: $symbol\$" || {
+        print -u2 "AuroraD3D11_diag.dll does not export $symbol"
+        exit 3
+    }
+done
+
+triton_headers=$("$readobj" --file-headers "$out/AuroraD3D11Triton.dll")
+[[ $triton_headers == *"IMAGE_FILE_MACHINE_ARM64"* &&
+   $triton_headers == *"IMAGE_FILE_DLL"* ]] || {
+    print -u2 "AuroraD3D11Triton.dll is not an ARM64 DLL"
+    exit 3
+}
+triton_exports=$("$readobj" --coff-exports "$out/AuroraD3D11Triton.dll")
+print -r -- "$triton_exports" | grep -q "Name: OpenAdapter10_2\$" || {
+    print -u2 "AuroraD3D11Triton.dll does not export OpenAdapter10_2"
+    exit 3
+}
+[[ $(print -r -- "$triton_exports" | grep -c '^[[:space:]]*Name:') == 1 ]] || {
+    print -u2 "AuroraD3D11Triton.dll grew an unexpected public export"
+    exit 3
+}
+triton_imports=$("$readobj" --coff-imports "$out/AuroraD3D11Triton.dll")
+if print -r -- "$triton_imports" | grep -qiE \
+    'Name: (d3d11|dxgi|d3d10)[.]dll$'; then
+    print -u2 "Triton UMD statically imports a system D3D/DXGI runtime"
+    exit 3
+fi
+triton_symbols=$("$nm" "$out/AuroraD3D11Triton.unstripped.dll")
+for symbol in tritonCreateResource tritonInstallDXGIFuncs \
+              npt_d3d11_create_device_internal; do
+    print -r -- "$triton_symbols" | grep -q " $symbol\$" || {
+        print -u2 "Triton UMD is missing implementation symbol $symbol"
+        exit 3
+    }
+done
+strings -a "$out/AuroraD3D11Triton.dll" | grep -q '^dxvk_d3d11[.]dll$' || {
+    print -u2 "Triton UMD does not name the audited renamed backend"
+    exit 3
+}
+
+dlist_headers=$("$readobj" --file-headers "$out/AuroraDList.dll")
+[[ $dlist_headers == *"IMAGE_FILE_MACHINE_ARM64"* &&
+   $dlist_headers == *"IMAGE_FILE_DLL"* ]] || {
+    print -u2 "AuroraDList.dll is not an ARM64 DLL"
+    exit 3
+}
+dlist_exports=$("$readobj" --coff-exports "$out/AuroraDList.dll")
+for symbol in QueryDListForApplication1 QueryDListForApplication2; do
+    print -r -- "$dlist_exports" | grep -q "Name: $symbol\$" || {
+        print -u2 "AuroraDList.dll does not export $symbol"
+        exit 3
+    }
+done
+[[ $(print -r -- "$dlist_exports" | grep -c '^[[:space:]]*Name:') == 2 ]] || {
+    print -u2 "AuroraDList.dll grew an unexpected public export"
+    exit 3
+}
+dlist_size=$(wc -c < "$out/AuroraDList.dll" | tr -d '[:space:]')
+[[ $dlist_size -le 204800 ]] || {
+    print -u2 "AuroraDList.dll exceeds Microsoft's 200 KiB dList bound"
+    exit 3
+}
+
+for backend in dxvk_d3d11.dll dxvk_dxgi.dll; do
+    backend_headers=$("$readobj" --file-headers --coff-exports "$out/$backend")
+    [[ $backend_headers == *"IMAGE_FILE_MACHINE_ARM64"* &&
+       $backend_headers == *"IMAGE_FILE_DLL"* ]] || {
+        print -u2 "$backend is not an ARM64 DLL"
+        exit 3
+    }
+done
+backend_d3d11=$("$readobj" --coff-exports --coff-imports "$out/dxvk_d3d11.dll")
+print -r -- "$backend_d3d11" | grep -q 'Name: D3D11CreateDevice$' || {
+    print -u2 "dxvk_d3d11.dll exports no D3D11CreateDevice"
+    exit 3
+}
+print -r -- "$backend_d3d11" | grep -qi 'Name: DXVK_DXGI[.]DLL$' || {
+    print -u2 "dxvk_d3d11.dll does not import its renamed DXGI"
+    exit 3
+}
+if print -r -- "$backend_d3d11" | grep -qi 'Name: DXGI[.]DLL$'; then
+    print -u2 "dxvk_d3d11.dll imports the system DXGI runtime"
+    exit 3
+fi
+backend_dxgi=$("$readobj" --coff-exports "$out/dxvk_dxgi.dll")
+print -r -- "$backend_dxgi" | grep -q 'Name: CreateDXGIFactory1$' || {
+    print -u2 "dxvk_dxgi.dll exports no CreateDXGIFactory1"
+    exit 3
+}
 
 probe_headers=$("$readobj" --file-headers "$out/aurora-ddiprobe.exe")
 [[ $probe_headers == *"IMAGE_FILE_MACHINE_ARM64"* ]] || {
@@ -197,6 +406,10 @@ if print -r -- "$probe_imports" | grep -qiE "Name: (d3d11|dxgi|d3d10)"; then
 fi
 
 (cd "$out" && shasum -a 256 AuroraD3D11.dll AuroraD3D11.unstripped.dll \
+    AuroraD3D11_diag.dll \
+    AuroraD3D11Triton.dll AuroraD3D11Triton.unstripped.dll \
+    AuroraDList.dll AuroraDList.unstripped.dll \
+    dxvk_d3d11.dll dxvk_dxgi.dll \
     aurora-ddiprobe.exe aurora-ddiprobe.unstripped.exe > SHA256SUMS.txt)
 
 # ---------------------------------------------------------------------------
@@ -244,5 +457,18 @@ backend_line=$(python3 "$port/tools/verify-backend-provenance.py" \
     print "Blocked on:   WDDM render miniport (see umd/README.md)"
 } > "$out/BUILD-MANIFEST.txt"
 
+{
+    print "Aurora native D3D11 UMD backend bundle"
+    print "Architecture: ARM64 (aarch64-w64-mingw32)"
+    print "UMD:          AuroraD3D11Triton.dll (OpenAdapter10_2)"
+    print "dList:        AuroraDList.dll (WDDM 2.9+ high-performance preference)"
+    print "Bridge:       vendored Triton D3D11 DDI -> D3D11 API"
+    print "Backend:      dxvk_d3d11.dll + dxvk_dxgi.dll (renamed UMD-safe pair)"
+    print "Allocator:    DXVK -> Vulkan ICD; Honeykrisp Windows uses D3DKMT/dxgkrnl"
+    print "Proof level:  links; ARM64/export/import/symbol/backend pair audited"
+    print "Present:      borrowed local alias, with synchronized staging/Lock2 fallback"
+} > "$out/TRITON-BUILD-MANIFEST.txt"
+
 print "Aurora UMD built at $out"
 cat "$out/BUILD-MANIFEST.txt"
+cat "$out/TRITON-BUILD-MANIFEST.txt"

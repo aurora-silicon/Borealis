@@ -796,12 +796,37 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
      * device clamped to the requested feature level. */
     const D3D11DDI_3DPIPELINELEVEL level =
         D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(pArgs->Flags);
-    D3D_FEATURE_LEVEL requested;
+    D3D_FEATURE_LEVEL requestedLevels[4];
+    UINT requestedLevelCount;
     switch (level) {
-    case D3D11DDI_3DPIPELINELEVEL_10_0:    requested = D3D_FEATURE_LEVEL_10_0; break;
-    case D3D11DDI_3DPIPELINELEVEL_10_1:    requested = D3D_FEATURE_LEVEL_10_1; break;
-    case D3D11DDI_3DPIPELINELEVEL_11_0:    requested = D3D_FEATURE_LEVEL_11_0; break;
-    case D3D11_1DDI_3DPIPELINELEVEL_11_1:  requested = D3D_FEATURE_LEVEL_11_1; break;
+    case D3D11DDI_3DPIPELINELEVEL_10_0:
+        requestedLevels[0] = D3D_FEATURE_LEVEL_10_0;
+        requestedLevelCount = 1;
+        break;
+    case D3D11DDI_3DPIPELINELEVEL_10_1:
+        requestedLevels[0] = D3D_FEATURE_LEVEL_10_1;
+        requestedLevels[1] = D3D_FEATURE_LEVEL_10_0;
+        requestedLevelCount = 2;
+        break;
+    case D3D11DDI_3DPIPELINELEVEL_11_0:
+        requestedLevels[0] = D3D_FEATURE_LEVEL_11_0;
+        requestedLevels[1] = D3D_FEATURE_LEVEL_10_1;
+        requestedLevels[2] = D3D_FEATURE_LEVEL_10_0;
+        requestedLevelCount = 3;
+        break;
+    case D3D11_1DDI_3DPIPELINELEVEL_11_1:
+        /* The system runtime asks a D3D11.1 UMD for the 11.1 pipeline even
+         * when the application accepts lower levels.  Honeykrisp/DXVK is
+         * currently feature-level 11.0: passing only 11.1 makes DXVK reject
+         * the call with E_INVALIDARG before it even loads Vulkan.  Preserve
+         * the runtime's maximum first, then supply the legal descending
+         * fallback list exactly as an ordinary D3D11CreateDevice caller does. */
+        requestedLevels[0] = D3D_FEATURE_LEVEL_11_1;
+        requestedLevels[1] = D3D_FEATURE_LEVEL_11_0;
+        requestedLevels[2] = D3D_FEATURE_LEVEL_10_1;
+        requestedLevels[3] = D3D_FEATURE_LEVEL_10_0;
+        requestedLevelCount = 4;
+        break;
     default:
         TR_LOG("CreateDevice: pipeline level %d unsupported (Triton requires >= 10.0; Flags=0x%08x)",
                level, pArgs->Flags);
@@ -815,7 +840,8 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     ID3D11DeviceContext *raw_ctx = NULL;
     HRESULT hr = npt_d3d11_create_device_internal(
         NULL /* pAdapter */, D3D_DRIVER_TYPE_HARDWARE, NULL,
-        0 /* Flags */, &requested, 1, D3D11_SDK_VERSION,
+        0 /* Flags */, requestedLevels, requestedLevelCount,
+        D3D11_SDK_VERSION,
         &raw_dev, &p->FeatureLevel, &raw_ctx);
     if (FAILED(hr) || !raw_dev || !raw_ctx) {
         TR_LOG("CreateDevice: npt_d3d11_create_device_internal failed 0x%08lx", hr);
@@ -860,7 +886,7 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
            p->pDev2 ? "yes" : "no", p->pDev3 ? "yes" : "no",
            p->pCtx2 ? "yes" : "no", p->pCtx3 ? "yes" : "no");
 
-    /* The present kernel context (pfnCreateContextCb) is created lazily on
+    /* The present kernel context (pfnCreateContextVirtualCb) is created lazily on
      * the first present (tritonPresentEnsureKernelContext), not here: some
      * runtimes probe-create the device and creating a kernel context during
      * that probe makes them reject/retry the adapter.  Wire DXGI runtime

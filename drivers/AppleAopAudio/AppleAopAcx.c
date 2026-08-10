@@ -268,7 +268,15 @@ static NTSTATUS AppleAopEvtStreamRun(ACXSTREAM Stream)
     WdfWaitLockAcquire(ctx->Adapter->TransportLock, NULL);
     ctx->Adapter->Stream = Stream;
     status = AppleAopCaptureStart(ctx->Adapter);
-    ctx->Adapter->Telemetry.StreamState = AcxStreamStateRun;
+    /*
+     * Only claim RUN if the capture path actually started.  This used to be
+     * assigned unconditionally, one line after a status it ignored, so a
+     * failed start still reported StreamState = Run -- a telemetry field
+     * asserting a hardware state that had just failed to be reached.
+     */
+    if (NT_SUCCESS(status))
+        ctx->Adapter->Telemetry.StreamState = AcxStreamStateRun;
+    ctx->Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_STREAM;
     WdfWaitLockRelease(ctx->Adapter->TransportLock);
     return status;
 }
@@ -283,6 +291,7 @@ static NTSTATUS AppleAopEvtStreamPause(ACXSTREAM Stream)
     WdfWaitLockAcquire(ctx->Adapter->TransportLock, NULL);
     AppleAopCaptureStop(ctx->Adapter);
     ctx->Adapter->Telemetry.StreamState = AcxStreamStatePause;
+    ctx->Adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_STREAM;
     WdfWaitLockRelease(ctx->Adapter->TransportLock);
     return STATUS_SUCCESS;
 }
@@ -572,6 +581,7 @@ NTSTATUS AppleAopEvtCircuitCreateStream(WDFDEVICE Device, ACXCIRCUIT Circuit, AC
     ctx->Adapter = adapter;
     adapter->Stream = stream;
     adapter->Telemetry.StreamState = AcxStreamStateAcquire;
+    adapter->Telemetry.Sampled |= NTASI_AOP_SAMPLED_STREAM;
     return STATUS_SUCCESS;
 }
 

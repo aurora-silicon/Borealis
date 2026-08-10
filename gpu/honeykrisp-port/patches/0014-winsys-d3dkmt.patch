@@ -26,6 +26,7 @@ transcribed, so the UMD runs the same validators the kernel runs):
   QUEUE_CREATE    -> D3DKMTCreateContextVirtual
   QUEUE_DESTROY   -> D3DKMTDestroyContext
   SUBMIT          -> WaitForSynchronizationObjectFromGpu + SubmitCommand
+                     + SignalSynchronizationObjectFromGpu
   syncobjs        -> D3DDDI_MONITORED_FENCE
   GET_PARAMS      -> D3DKMTEscape (AGXW_ESC_GET_PARAMS)
   GET_TIME        -> D3DKMTEscape (AGXW_ESC_GET_TIME)
@@ -1215,7 +1216,7 @@ new file mode 100644
 index 0000000..b536c05
 --- /dev/null
 +++ b/src/asahi/lib/agx_d3dkmt_core.c
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,524 @@
 +/*
 + * Copyright 2026 the Asahi Linux contributors
 + * SPDX-License-Identifier: MIT
@@ -1609,6 +1610,21 @@ index 0000000..b536c05
 +   return agx_d3dkmt_sync_current(s);
 +}
 +
++void
++agx_d3dkmt_sync_transfer_values(const struct agx_d3dkmt_sync *src,
++                                const struct agx_d3dkmt_sync *dst,
++                                uint64_t src_point, uint64_t dst_point,
++                                uint64_t *src_value, uint64_t *dst_value)
++{
++   /* DRM syncobj transfer uses point zero to name the binary payload.  A
++    * D3DKMT monitored fence never has a replaceable binary payload, so the
++    * portable epoch model maps that payload to base + 1.  Non-zero points
++    * are timeline values and pass through unchanged. */
++   *src_value = src_point ? src_point : agx_d3dkmt_binary_wait_value(src);
++   *dst_value = dst_point ? dst_point
++                          : agx_d3dkmt_binary_signal_value(dst, NULL);
++}
++
 +/* -------------------------------------------------------------------------
 + * Timeouts.
 + * ------------------------------------------------------------------------- */
@@ -1730,7 +1746,7 @@ new file mode 100644
 index 0000000..dc4379c
 --- /dev/null
 +++ b/src/asahi/lib/agx_d3dkmt_core.h
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,385 @@
 +/*
 + * Copyright 2026 the Asahi Linux contributors
 + * SPDX-License-Identifier: MIT
@@ -2046,6 +2062,15 @@ index 0000000..dc4379c
 +/* New epoch base for a binary reset(). */
 +uint64_t agx_d3dkmt_binary_reset_base(const struct agx_d3dkmt_sync *s);
 +
++/* Translate DRM syncobj-transfer points to monotonic D3DKMT fence values.
++ * Point zero denotes the binary payload; non-zero points are timeline
++ * values. */
++void agx_d3dkmt_sync_transfer_values(const struct agx_d3dkmt_sync *src,
++                                     const struct agx_d3dkmt_sync *dst,
++                                     uint64_t src_point, uint64_t dst_point,
++                                     uint64_t *src_value,
++                                     uint64_t *dst_value);
++
 +/* -------------------------------------------------------------------------
 + * 4. Timeouts and wait bookkeeping.
 + * ------------------------------------------------------------------------- */
@@ -2112,7 +2137,7 @@ new file mode 100644
 index 0000000..a583d01
 --- /dev/null
 +++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,853 @@
 +/*
 + * Copyright 2026 the Asahi Linux contributors
 + * SPDX-License-Identifier: MIT
@@ -2656,6 +2681,21 @@ index 0000000..a583d01
 +    * degradation, not silent: this is the Q5 fallback. */
 +   CHECK(s2->cpu_va == NULL);
 +
++   /* DRM transfer point zero is the binary payload, not monitored-fence
++    * value zero.  QueueWaitIdle depends on this exact timeline->binary
++    * conversion: signalling zero would leave its fresh binary wait stuck on
++    * base + 1 forever.  The inverse conversion protects binary queue waits. */
++   uint64_t src_value = 0, dst_value = 0;
++   agx_d3dkmt_sync_transfer_values(s2, s, 42, 0, &src_value, &dst_value);
++   CHECK_EQ(src_value, 42);
++   CHECK_EQ(dst_value, agx_d3dkmt_binary_signal_value(s, NULL));
++   agx_d3dkmt_sync_transfer_values(s, s2, 0, 43, &src_value, &dst_value);
++   CHECK_EQ(src_value, agx_d3dkmt_binary_wait_value(s));
++   CHECK_EQ(dst_value, 43);
++   agx_d3dkmt_sync_transfer_values(s2, s2, 7, 9, &src_value, &dst_value);
++   CHECK_EQ(src_value, 7);
++   CHECK_EQ(dst_value, 9);
++
 +   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h), 0x40000011u);
 +   CHECK(agx_d3dkmt_sync_table_get(&t, h) == NULL);
 +   CHECK_EQ(agx_d3dkmt_sync_table_remove(&t, h), 0);
@@ -2874,31 +2914,21 @@ index 0000000..a583d01
 +                                          0x100000000ull),
 +            0);
 +
-+   struct {
-+      struct agxw_submit_private hdr;
-+      struct agxw_sync syncs[2];
-+   } submit = {
-+      .hdr =
-+         {
-+            .version = AGXW_SUBMIT_PRIVATE_VERSION,
-+            .struct_size = sizeof(struct agxw_submit_private),
-+            .in_sync_count = 0, /* MUST be 0 in contract version 1 */
-+            .out_sync_count = 2,
-+         },
-+      .syncs =
-+         {
-+            {.sync_type = AGXW_SYNC_TIMELINE, .handle = 7, .timeline_value = 3},
-+            {.sync_type = AGXW_SYNC_BINARY, .handle = 9},
-+         },
++   struct agxw_submit_private submit = {
++      .version = AGXW_SUBMIT_PRIVATE_VERSION,
++      .struct_size = sizeof(struct agxw_submit_private),
++      /* D3DKMT handles belong to dxgkrnl's namespace. They are never
++       * embedded in KMD private data; GPU signals are separate KMT packets. */
++      .in_sync_count = 0,
++      .out_sync_count = 0,
 +   };
-+   CHECK_EQ(agxw_submit_private_validate(&submit.hdr, sizeof(submit)), 0);
++   CHECK_EQ(agxw_submit_private_validate(&submit, sizeof(submit)), 0);
 +
 +   /* A non-zero in_sync_count is rejected: AppleAgxGpu's submit path refuses
 +    * it (submit.c:629-630) and this front end inherits the gap, so input
 +    * dependencies go through WaitForSynchronizationObjectFromGpu instead. */
-+   submit.hdr.in_sync_count = 1;
-+   submit.hdr.out_sync_count = 1;
-+   CHECK(agxw_submit_private_validate(&submit.hdr, sizeof(submit)) != 0);
++   submit.in_sync_count = 1;
++   CHECK(agxw_submit_private_validate(&submit, sizeof(submit)) != 0);
 +
 +   struct {
 +      struct agxw_escape_header hdr;
@@ -2966,7 +2996,7 @@ new file mode 100644
 index 0000000..c3dc486
 --- /dev/null
 +++ b/src/asahi/lib/agx_d3dkmt_priv.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,138 @@
 +/*
 + * Copyright 2026 the Asahi Linux contributors
 + * SPDX-License-Identifier: MIT
@@ -3008,6 +3038,9 @@ index 0000000..c3dc486
 +   agx_kmt_handle fence;
 +   const volatile uint64_t *fence_cpu;
 +   uint64_t fence_next;
++   bool submit_failed;
++   bool completion_unknown;
++   uint32_t submit_refs;
 +
 +   struct agx_bo *staging[AGX_D3DKMT_STAGING_RING];
 +   uint64_t staging_retire[AGX_D3DKMT_STAGING_RING];
@@ -3041,6 +3074,8 @@ index 0000000..c3dc486
 +
 +   struct agx_d3dkmt_ctx *ctxs;
 +   uint32_t ctx_capacity;
++   uint32_t active_submits;
++   bool device_lost;
 +
 +   /* Lazily created SynchronizationOnly context used to implement DRM
 +    * syncobj transfer as a GPU-side wait-then-signal. */
@@ -3056,6 +3091,28 @@ index 0000000..c3dc486
 +   void *params;
 +   uint32_t params_size;
 +};
++
++static inline void
++agx_d3dkmt_mark_device_lost(struct agx_d3dkmt_winsys *ws,
++                            struct agx_d3dkmt_ctx *ctx)
++{
++   simple_mtx_lock(&ws->lock);
++   ws->device_lost = true;
++   if (ctx != NULL)
++      ctx->submit_failed = true;
++   simple_mtx_unlock(&ws->lock);
++}
++
++static inline void
++agx_d3dkmt_mark_completion_unknown(struct agx_d3dkmt_winsys *ws,
++                                    struct agx_d3dkmt_ctx *ctx)
++{
++   simple_mtx_lock(&ws->lock);
++   ws->device_lost = true;
++   ctx->submit_failed = true;
++   ctx->completion_unknown = true;
++   simple_mtx_unlock(&ws->lock);
++}
 +
 +static inline struct agx_d3dkmt_winsys *
 +agx_d3dkmt_ws(struct agx_device *dev)
@@ -3083,7 +3140,7 @@ new file mode 100644
 index 0000000..27e4992
 --- /dev/null
 +++ b/src/asahi/lib/agx_device_d3dkmt.c
-@@ -0,0 +1,1384 @@
+@@ -0,0 +1,1448 @@
 +/*
 + * Copyright 2026 the Asahi Linux contributors
 + * SPDX-License-Identifier: MIT
@@ -3774,15 +3831,17 @@ index 0000000..27e4992
 + *      followed by the verbatim AGX command stream. No allocation list, no
 + *      patch locations: final GPU VAs are already in the stream, exactly as on
 + *      Linux (CONTRACT.md SS7.2 item 3).
-+ *   3. Out-syncs travel inline in the submit private data, so the miniport
-+ *      signals them from the completion path rather than the UMD racing to
-+ *      queue a separate signal.
++ *   3. D3DKMTSignalSynchronizationObjectFromGpu, on the same context, for
++ *      every out-sync and the staging-retire fence. This queues an ordered
++ *      dxgkrnl software signal packet behind the submitted DMA. D3DKMT sync
++ *      handles are dxgkrnl handles and MUST NOT appear in KMD private data.
 + *
-+ * A D3DKMT context is a strictly serial queue, so (1) then (2) is equivalent
++ * A D3DKMT context is a strictly serial queue, so (1)-(3) are equivalent
 + * to the atomic ioctl PROVIDED nothing fails in between -- a failure after the
-+ * wait would leave a dangling dependency on the context. Everything that can
-+ * fail (context lookup, staging allocation, sync resolution, blob sizing) is
-+ * therefore done BEFORE the first D3DKMT call.
++ * wait would leave a dangling dependency on the context. Everything under
++ * UMD control (context lookup, staging allocation, sync resolution, blob
++ * sizing) is therefore done BEFORE the first D3DKMT call. A thunk failure
++ * after sync values are reserved poisons the context fail-closed.
 + */
 +static int
 +d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
@@ -3793,7 +3852,8 @@ index 0000000..27e4992
 +      (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
 +   agx_kmt_handle *waits = NULL;
 +   uint64_t *wait_values = NULL;
-+   uint8_t *blob = NULL;
++   agx_kmt_handle *signals = NULL;
++   uint64_t *signal_values = NULL;
 +   int ret = -1;
 +
 +   (void)virt; /* no vdrm concept here, same as the Linux drm backend */
@@ -3808,25 +3868,42 @@ index 0000000..27e4992
 +      return -1;
 +   }
 +
-+   simple_mtx_lock(&ws->lock);
-+   struct agx_d3dkmt_ctx *ctx = ctx_get(ws, submit->queue_id);
-+   simple_mtx_unlock(&ws->lock);
-+
-+   if (ctx == NULL) {
++   struct agxw_submit_private priv = {
++      .version = AGXW_SUBMIT_PRIVATE_VERSION,
++      .struct_size = sizeof(priv),
++      .in_sync_count = 0,
++      .out_sync_count = 0,
++   };
++   if (agxw_submit_private_validate(&priv, sizeof(priv)) != 0) {
 +      errno = EINVAL;
 +      return -1;
 +   }
 +
-+   const uint32_t blob_size =
-+      (uint32_t)sizeof(struct agxw_submit_private) +
-+      (n_out + 1) * (uint32_t)sizeof(struct agxw_sync);
++   simple_mtx_lock(&ws->lock);
++   struct agx_d3dkmt_ctx *ctx = ctx_get(ws, submit->queue_id);
++   if (ctx == NULL) {
++      simple_mtx_unlock(&ws->lock);
++      errno = EINVAL;
++      return -1;
++   }
++   if (ws->device_lost || ctx->submit_failed || ctx->submit_refs != 0) {
++      simple_mtx_unlock(&ws->lock);
++      errno = (ws->device_lost || ctx->submit_failed) ? EIO : EBUSY;
++      return -1;
++   }
++   ctx->submit_refs = 1;
++   ws->active_submits++;
++   const unsigned staging_slot = ctx->staging_slot;
++   simple_mtx_unlock(&ws->lock);
 +
-+   blob = calloc(1, blob_size);
++   signals = malloc((size_t)(n_out + 1) * sizeof(*signals));
++   signal_values = malloc((size_t)(n_out + 1) * sizeof(*signal_values));
 +   if (n_in > 0) {
 +      waits = malloc((size_t)n_in * sizeof(*waits));
 +      wait_values = malloc((size_t)n_in * sizeof(*wait_values));
 +   }
-+   if (blob == NULL || (n_in > 0 && (waits == NULL || wait_values == NULL))) {
++   if (signals == NULL || signal_values == NULL ||
++       (n_in > 0 && (waits == NULL || wait_values == NULL))) {
 +      errno = ENOMEM;
 +      goto out;
 +   }
@@ -3857,10 +3934,7 @@ index 0000000..27e4992
 +   memcpy(map + sizeof(dma), (const void *)(uintptr_t)submit->cmdbuf,
 +          submit->cmdbuf_size);
 +
-+   /* Resolve every syncobj handle up front: after this point nothing can fail
-+    * before the submit is issued. */
-+   struct agxw_sync *out_syncs =
-+      (struct agxw_sync *)(blob + sizeof(struct agxw_submit_private));
++   /* Resolve every syncobj handle before the first D3DKMT call. */
 +   uint32_t n_sig = 0;
 +   uint64_t retire;
 +
@@ -3893,39 +3967,18 @@ index 0000000..27e4992
 +                      ? src->timeline_value
 +                      : agx_d3dkmt_binary_signal_value(e, NULL);
 +
-+      out_syncs[n_sig].sync_type = src->sync_type;
-+      out_syncs[n_sig].handle = e->kmt;
-+      out_syncs[n_sig].timeline_value = v;
++      signals[n_sig] = e->kmt;
++      signal_values[n_sig] = v;
 +      if (v > e->last_request)
 +         e->last_request = v;
 +      n_sig++;
 +   }
 +
 +   retire = ++ctx->fence_next;
-+   out_syncs[n_sig].sync_type = AGXW_SYNC_TIMELINE;
-+   out_syncs[n_sig].handle = ctx->fence;
-+   out_syncs[n_sig].timeline_value = retire;
++   signals[n_sig] = ctx->fence;
++   signal_values[n_sig] = retire;
 +   n_sig++;
-+
-+   ctx->staging_retire[ctx->staging_slot] = retire;
-+   ctx->staging_slot = (ctx->staging_slot + 1) % AGX_D3DKMT_STAGING_RING;
 +   simple_mtx_unlock(&ws->lock);
-+
-+   struct agxw_submit_private priv = {
-+      .version = AGXW_SUBMIT_PRIVATE_VERSION,
-+      .struct_size = sizeof(priv),
-+      .in_sync_count = 0, /* MUST be 0; see the comment above */
-+      .out_sync_count = n_sig,
-+   };
-+   memcpy(blob, &priv, sizeof(priv));
-+
-+   /* Fail here rather than in the kernel: the validator is the same code the
-+    * miniport runs, so a rejection means the same thing on both sides. */
-+   if (agxw_submit_private_validate((const struct agxw_submit_private *)blob,
-+                                    blob_size) != 0) {
-+      errno = EINVAL;
-+      goto out;
-+   }
 +
 +   if (n_in > 0) {
 +      struct agx_kmt_waitsyncfromgpu wait = {
@@ -3937,6 +3990,7 @@ index 0000000..27e4992
 +      agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
 +      if (!AGX_KMT_SUCCESS(st)) {
 +         ret = agx_d3dkmt_fail(st);
++         agx_d3dkmt_mark_device_lost(ws, ctx);
 +         goto out;
 +      }
 +   }
@@ -3945,19 +3999,50 @@ index 0000000..27e4992
 +      .Commands = staging->va->addr,
 +      .CommandLength =
 +         (uint32_t)sizeof(struct agxw_dma_header) + submit->cmdbuf_size,
-+      .pPrivateDriverData = blob,
-+      .PrivateDriverDataSize = blob_size,
++      .pPrivateDriverData = &priv,
++      .PrivateDriverDataSize = sizeof(priv),
 +      .BroadcastContextCount = 1,
 +      .BroadcastContext = {ctx->hContext},
 +   };
 +
 +   agx_kmt_status st = ws->fns.SubmitCommand(&cmd);
-+   ret = AGX_KMT_SUCCESS(st) ? 0 : agx_d3dkmt_fail(st);
++   if (!AGX_KMT_SUCCESS(st)) {
++      ret = agx_d3dkmt_fail(st);
++      agx_d3dkmt_mark_device_lost(ws, ctx);
++      goto out;
++   }
++
++   struct agx_kmt_signalsyncfromgpu signal = {
++      .hContext = ctx->hContext,
++      .ObjectCount = n_sig,
++      .ObjectHandleArray = signals,
++      .MonitoredFenceValueArray = signal_values,
++   };
++   st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
++   if (!AGX_KMT_SUCCESS(st)) {
++      /* The DMA is already in flight but its completion signals were not
++       * queued. Poison the context so staging can never be reused unsafely. */
++      ret = agx_d3dkmt_fail(st);
++      agx_d3dkmt_mark_completion_unknown(ws, ctx);
++      goto out;
++   }
++
++   simple_mtx_lock(&ws->lock);
++   ctx->staging_retire[staging_slot] = retire;
++   ctx->staging_slot = (staging_slot + 1) % AGX_D3DKMT_STAGING_RING;
++   simple_mtx_unlock(&ws->lock);
++   ret = 0;
 +
 +out:
-+   free(blob);
++   simple_mtx_lock(&ws->lock);
++   assert(ctx->submit_refs == 1 && ws->active_submits > 0);
++   ctx->submit_refs = 0;
++   ws->active_submits--;
++   simple_mtx_unlock(&ws->lock);
 +   free(waits);
 +   free(wait_values);
++   free(signals);
++   free(signal_values);
 +   return ret;
 +}
 +
@@ -4096,6 +4181,11 @@ index 0000000..27e4992
 +      slot++;
 +
 +   if (slot == ws->ctx_capacity) {
++      /* A realloc would invalidate a ctx pointer held by submit(). */
++      if (ws->active_submits != 0) {
++         errno = EBUSY;
++         goto out;
++      }
 +      uint32_t cap = ws->ctx_capacity ? ws->ctx_capacity * 2 : 4;
 +      struct agx_d3dkmt_ctx *ctxs =
 +         realloc(ws->ctxs, (size_t)cap * sizeof(*ctxs));
@@ -4185,13 +4275,23 @@ index 0000000..27e4992
 +      errno = EINVAL;
 +      return -1;
 +   }
++   if (ctx->submit_refs != 0 || ctx->completion_unknown) {
++      simple_mtx_unlock(&ws->lock);
++      errno = EBUSY;
++      return -1;
++   }
 +
 +   struct agx_d3dkmt_ctx local = *ctx;
 +   memset(ctx, 0, sizeof(*ctx));
 +   simple_mtx_unlock(&ws->lock);
 +
 +   struct agx_kmt_destroycontext destroy = {.hContext = local.hContext};
-+   ws->fns.DestroyContext(&destroy);
++   agx_kmt_status destroy_status = ws->fns.DestroyContext(&destroy);
++   if (enum_log_enabled())
++      fprintf(stderr,
++              "NTAGX_ENUM destroy_context queue=%u context=0x%08x status=0x%08x\n",
++              q->queue_id, (unsigned)local.hContext,
++              (unsigned)destroy_status);
 +
 +   for (unsigned i = 0; i < AGX_D3DKMT_STAGING_RING; ++i) {
 +      if (local.staging[i] != NULL)
@@ -4418,12 +4518,33 @@ index 0000000..27e4992
 +   if (ws == NULL)
 +      return;
 +
++   /* Adapter teardown is the forced-retirement boundary for a transfer
++    * context or render context whose completion became unknowable. */
++   if (ws->xfer_ctx != 0) {
++      struct agx_kmt_destroycontext dc = {.hContext = ws->xfer_ctx};
++      agx_kmt_status status = ws->fns.DestroyContext(&dc);
++      if (enum_log_enabled())
++         fprintf(stderr,
++                 "NTAGX_ENUM destroy_context xfer context=0x%08x status=0x%08x\n",
++                 (unsigned)dc.hContext, (unsigned)status);
++      ws->xfer_ctx = 0;
++   }
++
 +   for (uint32_t i = 0; i < ws->ctx_capacity; ++i) {
 +      if (ws->ctxs[i].hContext == 0)
 +         continue;
 +
 +      struct agx_kmt_destroycontext dc = {.hContext = ws->ctxs[i].hContext};
-+      ws->fns.DestroyContext(&dc);
++      agx_kmt_status status = ws->fns.DestroyContext(&dc);
++      if (enum_log_enabled())
++         fprintf(stderr,
++                 "NTAGX_ENUM destroy_context close slot=%u context=0x%08x status=0x%08x\n",
++                 i, (unsigned)dc.hContext, (unsigned)status);
++
++      for (unsigned slot = 0; slot < AGX_D3DKMT_STAGING_RING; ++slot) {
++         if (ws->ctxs[i].staging[slot] != NULL)
++            agx_bo_unreference(dev, ws->ctxs[i].staging[slot]);
++      }
 +
 +      struct agx_kmt_destroysyncobj ds = {.hSyncObject = ws->ctxs[i].fence};
 +      ws->fns.DestroySynchronizationObject(&ds);
@@ -4573,7 +4694,7 @@ new file mode 100644
 index 0000000..fb406c6
 --- /dev/null
 +++ b/src/asahi/lib/agx_sync_d3dkmt.c
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,702 @@
 +/*
 + * Copyright 2026 the Asahi Linux contributors
 + * SPDX-License-Identifier: MIT
@@ -4672,6 +4793,13 @@ index 0000000..fb406c6
 +                      uint32_t *handle)
 +{
 +   struct agx_d3dkmt_winsys *ws = ws_of(p);
++   simple_mtx_lock(&ws->lock);
++   bool lost = ws->device_lost;
++   simple_mtx_unlock(&ws->lock);
++   if (lost) {
++      errno = EIO;
++      return -1;
++   }
 +
 +   /*
 +    * DRM_SYNCOBJ_CREATE_SIGNALED means "already signalled". With the epoch
@@ -4694,17 +4822,20 @@ index 0000000..fb406c6
 +      return agx_d3dkmt_fail(st);
 +
 +   simple_mtx_lock(&ws->lock);
-+   uint32_t h = agx_d3dkmt_sync_table_add(
-+      &ws->syncs, create.hSyncObject,
-+      (const volatile uint64_t *)create.Info.MonitoredFence
-+         .FenceValueCPUVirtualAddress,
-+      initial);
++   uint32_t h = ws->device_lost
++                   ? 0
++                   : agx_d3dkmt_sync_table_add(
++                        &ws->syncs, create.hSyncObject,
++                        (const volatile uint64_t *)create.Info.MonitoredFence
++                           .FenceValueCPUVirtualAddress,
++                        initial);
++   lost = ws->device_lost;
 +   simple_mtx_unlock(&ws->lock);
 +
 +   if (h == 0) {
 +      struct agx_kmt_destroysyncobj d = {.hSyncObject = create.hSyncObject};
 +      ws->fns.DestroySynchronizationObject(&d);
-+      errno = ENOMEM;
++      errno = lost ? EIO : ENOMEM;
 +      return -1;
 +   }
 +
@@ -4790,6 +4921,11 @@ index 0000000..fb406c6
 +   }
 +
 +   simple_mtx_lock(&ws->lock);
++   if (ws->device_lost) {
++      simple_mtx_unlock(&ws->lock);
++      errno = EIO;
++      goto out;
++   }
 +   for (unsigned i = 0; i < num_handles; ++i) {
 +      struct agx_d3dkmt_sync *s =
 +         agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
@@ -4913,6 +5049,11 @@ index 0000000..fb406c6
 +   struct agx_d3dkmt_winsys *ws = ws_of(p);
 +
 +   simple_mtx_lock(&ws->lock);
++   if (ws->device_lost) {
++      simple_mtx_unlock(&ws->lock);
++      errno = EIO;
++      return -1;
++   }
 +   for (uint32_t i = 0; i < handle_count; ++i) {
 +      struct agx_d3dkmt_sync *s =
 +         agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
@@ -4949,6 +5090,11 @@ index 0000000..fb406c6
 +   }
 +
 +   simple_mtx_lock(&ws->lock);
++   if (ws->device_lost) {
++      simple_mtx_unlock(&ws->lock);
++      errno = EIO;
++      goto out;
++   }
 +   for (uint32_t i = 0; i < handle_count; ++i) {
 +      struct agx_d3dkmt_sync *s =
 +         agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
@@ -4985,7 +5131,12 @@ index 0000000..fb406c6
 +   };
 +
 +   agx_kmt_status st = ws->fns.SignalSynchronizationObjectFromCpu(&signal);
-+   ret = AGX_KMT_SUCCESS(st) ? 0 : agx_d3dkmt_fail(st);
++   if (!AGX_KMT_SUCCESS(st)) {
++      ret = agx_d3dkmt_fail(st);
++      agx_d3dkmt_mark_device_lost(ws, NULL);
++   } else {
++      ret = 0;
++   }
 +
 +out:
 +   free(kmt);
@@ -5012,6 +5163,11 @@ index 0000000..fb406c6
 +   }
 +
 +   simple_mtx_lock(&ws->lock);
++   if (ws->device_lost) {
++      simple_mtx_unlock(&ws->lock);
++      errno = EIO;
++      goto out;
++   }
 +   for (uint32_t i = 0; i < handle_count; ++i) {
 +      struct agx_d3dkmt_sync *s =
 +         agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
@@ -5034,7 +5190,12 @@ index 0000000..fb406c6
 +   };
 +
 +   agx_kmt_status st = ws->fns.SignalSynchronizationObjectFromCpu(&signal);
-+   ret = AGX_KMT_SUCCESS(st) ? 0 : agx_d3dkmt_fail(st);
++   if (!AGX_KMT_SUCCESS(st)) {
++      ret = agx_d3dkmt_fail(st);
++      agx_d3dkmt_mark_device_lost(ws, NULL);
++   } else {
++      ret = 0;
++   }
 +
 +out:
 +   free(kmt);
@@ -5055,6 +5216,11 @@ index 0000000..fb406c6
 +   struct agx_d3dkmt_winsys *ws = ws_of(p);
 +
 +   simple_mtx_lock(&ws->lock);
++   if (ws->device_lost) {
++      simple_mtx_unlock(&ws->lock);
++      errno = EIO;
++      return -1;
++   }
 +   for (uint32_t i = 0; i < handle_count; ++i) {
 +      struct agx_d3dkmt_sync *s =
 +         agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
@@ -5117,6 +5283,11 @@ index 0000000..fb406c6
 +   (void)flags; /* drm.h defines none */
 +
 +   simple_mtx_lock(&ws->lock);
++   if (ws->device_lost) {
++      simple_mtx_unlock(&ws->lock);
++      errno = EIO;
++      return -1;
++   }
 +   struct agx_d3dkmt_sync *src =
 +      agx_d3dkmt_sync_table_get(&ws->syncs, src_handle);
 +   struct agx_d3dkmt_sync *dst =
@@ -5127,12 +5298,14 @@ index 0000000..fb406c6
 +      return -1;
 +   }
 +
++   uint64_t src_value, dst_value;
++   agx_d3dkmt_sync_transfer_values(src, dst, src_point, dst_point,
++                                   &src_value, &dst_value);
 +   src_kmt = src->kmt;
 +   dst_kmt = dst->kmt;
-+   if (dst_point > dst->last_request)
-+      dst->last_request = dst_point;
-+
 +   ctx = xfer_context(ws);
++   if (ctx != 0 && dst_value > dst->last_request)
++      dst->last_request = dst_value;
 +   simple_mtx_unlock(&ws->lock);
 +
 +   if (ctx == 0) {
@@ -5141,7 +5314,7 @@ index 0000000..fb406c6
 +   }
 +
 +   const agx_kmt_handle src_arr[1] = {src_kmt};
-+   const uint64_t src_vals[1] = {src_point};
++   const uint64_t src_vals[1] = {src_value};
 +   struct agx_kmt_waitsyncfromgpu wait = {
 +      .hContext = ctx,
 +      .ObjectCount = 1,
@@ -5150,11 +5323,14 @@ index 0000000..fb406c6
 +   };
 +
 +   agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromGpu(&wait);
-+   if (!AGX_KMT_SUCCESS(st))
-+      return agx_d3dkmt_fail(st);
++   if (!AGX_KMT_SUCCESS(st)) {
++      int ret = agx_d3dkmt_fail(st);
++      agx_d3dkmt_mark_device_lost(ws, NULL);
++      return ret;
++   }
 +
 +   const agx_kmt_handle dst_arr[1] = {dst_kmt};
-+   const uint64_t dst_vals[1] = {dst_point};
++   const uint64_t dst_vals[1] = {dst_value};
 +   struct agx_kmt_signalsyncfromgpu signal = {
 +      .hContext = ctx,
 +      .ObjectCount = 1,
@@ -5163,7 +5339,12 @@ index 0000000..fb406c6
 +   };
 +
 +   st = ws->fns.SignalSynchronizationObjectFromGpu(&signal);
-+   return AGX_KMT_SUCCESS(st) ? 0 : agx_d3dkmt_fail(st);
++   if (!AGX_KMT_SUCCESS(st)) {
++      int ret = agx_d3dkmt_fail(st);
++      agx_d3dkmt_mark_device_lost(ws, NULL);
++      return ret;
++   }
++   return 0;
 +}
 +
 +static void

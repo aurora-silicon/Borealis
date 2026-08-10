@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <launch.h>
+#include <poll.h>
 #include <spawn.h>
 #include <string>
 #include <sys/socket.h>
@@ -18,6 +21,8 @@
 #include <vector>
 
 namespace {
+constexpr auto kChildDeadline = std::chrono::milliseconds(4000);
+
 bool read_request(int fd, std::string &request)
 {
     char byte = 0;
@@ -39,14 +44,17 @@ bool read_request(int fd, std::string &request)
     return false;
 }
 
-bool arguments_for(const std::string &request, std::vector<std::string> &storage,
-                   std::vector<char *> &arguments)
+bool arguments_for(const std::string &request, const char *&tool_path,
+                   std::vector<std::string> &storage, std::vector<char *> &arguments)
 {
-    storage = {auroradbg::vdm::kToolPath};
+    tool_path = auroradbg::vdm::kToolPath;
     if (request == "nop") {
-        storage.push_back("nop");
+        storage = {tool_path, "nop"};
     } else if (request == "reboot") {
-        storage.push_back("reboot");
+        storage = {tool_path, "reboot"};
+    } else if (request == "recover-reboot") {
+        tool_path = auroradbg::vdm::kRecoveryToolPath;
+        storage = {tool_path};
     } else {
         return false;
     }
@@ -57,7 +65,7 @@ bool arguments_for(const std::string &request, std::vector<std::string> &storage
     return true;
 }
 
-int run_tool(std::vector<char *> &arguments, std::string &output)
+int run_tool(const char *tool_path, std::vector<char *> &arguments, std::string &output)
 {
     int pipes[2];
     if (pipe(pipes) != 0) {
@@ -73,8 +81,8 @@ int run_tool(std::vector<char *> &arguments, std::string &output)
     char path[] = "PATH=/usr/bin:/bin";
     char *environment[] = {path, nullptr};
     pid_t child = 0;
-    const int result = posix_spawn(&child, auroradbg::vdm::kToolPath, &actions, nullptr,
-                                   arguments.data(), environment);
+    const int result =
+        posix_spawn(&child, tool_path, &actions, nullptr, arguments.data(), environment);
     posix_spawn_file_actions_destroy(&actions);
     close(pipes[1]);
     if (result != 0) {
@@ -83,23 +91,74 @@ int run_tool(std::vector<char *> &arguments, std::string &output)
         return 69;
     }
     char buffer[4096];
-    while (output.size() < auroradbg::vdm::kMaxOutputSize) {
-        const auto remaining = auroradbg::vdm::kMaxOutputSize - output.size();
-        const ssize_t count = read(pipes[0], buffer, std::min(sizeof(buffer), remaining));
-        if (count == 0)
-            break;
-        if (count < 0) {
-            if (errno == EINTR)
+    const int old_flags = fcntl(pipes[0], F_GETFL, 0);
+    if (old_flags >= 0)
+        fcntl(pipes[0], F_SETFL, old_flags | O_NONBLOCK);
+    const auto deadline = std::chrono::steady_clock::now() + kChildDeadline;
+    int status = 0;
+    bool pipe_open = true;
+    for (;;) {
+        while (pipe_open) {
+            const ssize_t count = read(pipes[0], buffer, sizeof(buffer));
+            if (count > 0) {
+                const auto available = auroradbg::vdm::kMaxOutputSize - output.size();
+                output.append(buffer, std::min(static_cast<std::size_t>(count), available));
                 continue;
+            }
+            if (count == 0) {
+                close(pipes[0]);
+                pipe_open = false;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                close(pipes[0]);
+                pipe_open = false;
+            }
             break;
         }
-        output.append(buffer, static_cast<std::size_t>(count));
-    }
-    close(pipes[0]);
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0) {
-        if (errno != EINTR)
+
+        const pid_t waited = waitpid(child, &status, WNOHANG);
+        if (waited == child)
+            break;
+        if (waited < 0 && errno != EINTR) {
+            if (pipe_open)
+                close(pipes[0]);
             return 71;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            kill(child, SIGKILL);
+            for (unsigned poll_count = 0; poll_count < 25; ++poll_count) {
+                const pid_t killed = waitpid(child, &status, WNOHANG);
+                if (killed == child || (killed < 0 && errno == ECHILD))
+                    break;
+                usleep(10000);
+            }
+            if (pipe_open)
+                close(pipes[0]);
+            output.append("auroradbg-vdm-helper: child exceeded 4 second deadline\n");
+            return 124;
+        }
+
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int timeout = static_cast<int>(std::min<std::int64_t>(remaining, 50));
+        if (pipe_open) {
+            pollfd descriptor{pipes[0], POLLIN | POLLHUP, 0};
+            if (poll(&descriptor, 1, timeout) < 0 && errno != EINTR) {
+                close(pipes[0]);
+                pipe_open = false;
+            }
+        } else {
+            usleep(static_cast<useconds_t>(timeout) * 1000);
+        }
+    }
+    if (pipe_open) {
+        ssize_t count = 0;
+        while ((count = read(pipes[0], buffer, sizeof(buffer))) > 0) {
+            const auto available = auroradbg::vdm::kMaxOutputSize - output.size();
+            output.append(buffer, std::min(static_cast<std::size_t>(count), available));
+        }
+        close(pipes[0]);
     }
     if (WIFEXITED(status))
         return WEXITSTATUS(status);
@@ -141,16 +200,18 @@ void handle(int fd)
         return;
     }
     std::string request;
+    const char *tool_path = nullptr;
     std::vector<std::string> storage;
     std::vector<char *> arguments;
-    if (!read_request(fd, request) || !arguments_for(request, storage, arguments)) {
+    if (!read_request(fd, request) ||
+        !arguments_for(request, tool_path, storage, arguments)) {
         syslog(LOG_WARNING, "rejected request from uid %u", uid);
         respond(fd, 64, "auroradbg-vdm-helper: request is not allowed\n");
         return;
     }
     syslog(LOG_NOTICE, "uid %u requested %s", uid, request.c_str());
     std::string output;
-    const int status = run_tool(arguments, output);
+    const int status = run_tool(tool_path, arguments, output);
     respond(fd, status, output);
 }
 } // namespace

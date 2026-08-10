@@ -6,6 +6,8 @@
 #include <stdint.h>
 
 #define ASI_DISP_DCP_RESOURCE_COUNT 6u
+#define ASI_DISP_DCP_MEMORY_RESOURCE_COUNT \
+    (ASI_DISP_DCP_RESOURCE_COUNT + 1u)
 #define ASI_DISP_DCP_INTERRUPT_COUNT 5u
 
 #define ASI_DISP_DCP_REG0_BASE UINT64_C(0x388000000)
@@ -61,14 +63,18 @@ struct asi_disp_dcp_memory_resource {
 struct asi_disp_dcp_resource_inventory {
     struct asi_disp_dcp_memory_resource
         memory[ASI_DISP_DCP_RESOURCE_COUNT];
+    struct asi_disp_dcp_memory_resource boot_framebuffer;
     uint32_t interrupts[ASI_DISP_DCP_INTERRUPT_COUNT];
+    int boot_framebuffer_present;
     int polling_only;
     int interrupts_ready;
 };
 
 /*
- * Validate the exact J414s DCP/DART resource set. Memory ordering is ignored
- * and output is normalized by role. Interrupts are deliberately all-or-none:
+ * Validate the exact J414s DCP/DART resource set plus an optional seventh
+ * boot-framebuffer window. The latter is a PnP ownership association for
+ * dxgkrnl and is never mapped as DCP MMIO. Memory ordering is ignored and
+ * output is normalized by role. Interrupts are deliberately all-or-none:
  * zero means bounded polling bring-up; exactly {911,932,933,934,935} enables
  * the later ISR path. Partial or unexpected interrupt routing is rejected.
  */
@@ -76,5 +82,11 @@ int asi_disp_dcp_resources_validate(
     const struct asi_disp_dcp_memory_resource *memory, size_t memory_count,
     const uint32_t *interrupts, size_t interrupt_count,
     struct asi_disp_dcp_resource_inventory *inventory);
+
+/* Match the later DxgkCbAcquirePostDisplayOwnership result against the
+ * firmware-published ownership resource without mapping that resource. */
+int asi_disp_boot_framebuffer_matches(
+    const struct asi_disp_dcp_resource_inventory *inventory,
+    uint64_t physical_address, uint32_t pitch, uint32_t height);
 
 #endif

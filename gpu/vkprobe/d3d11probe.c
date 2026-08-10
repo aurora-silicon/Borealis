@@ -168,12 +168,13 @@ static HRESULT make_structured(ID3D11Device *dev, UINT count, UINT bind,
 
 /* ------------------------------------------------------------------- main */
 
-/* Control mode: run the *identical* compute/graphics rungs against Microsoft's
- * System32 D3D11 on WARP. This validates the expected values themselves --
- * if WARP reproduces them exactly, then a later DXVK pass is trustworthy and a
- * later DXVK mismatch is a real DXVK/AGX bug rather than a bad oracle. Put the
- * exe in a directory that does NOT contain the DXVK DLLs when using this. */
+/* Alternate modes load Microsoft's System32 runtime by base name.  The WARP
+ * control validates the oracle itself.  The system-hardware mode is the real
+ * WDDM/UMD acceptance path: DXGI selects AppleAgxWddm, the runtime loads the
+ * registered AuroraD3D11Triton.dll, and the same numerical workload must pass.
+ * Put the exe in a directory without sibling d3d11.dll/dxgi.dll for either. */
 static int g_control;
+static int g_system_hardware;
 
 int main(int argc, char **argv)
 {
@@ -192,12 +193,16 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     g_control = (argc > 1 && !strcmp(argv[1], "--control-warp"));
+    g_system_hardware =
+        (argc > 1 && !strcmp(argv[1], "--system-hardware"));
     printf("== d3d11probe: %s ==\n", g_control
            ? "CONTROL RUN, Microsoft System32 D3D11 on WARP"
-           : "app-local DXVK D3D11 on AGX");
+           : (g_system_hardware
+              ? "SYSTEM D3D11 runtime + registered Aurora UMD on AGX"
+              : "app-local DXVK D3D11 on AGX"));
 
     /* ---- rung 1: load the sibling DLLs, not System32's ---- */
-    if (g_control) {
+    if (g_control || g_system_hardware) {
         printf("  loading dxgi.dll / d3d11.dll by base name (System32)\n");
         hDxgi = LoadLibraryA("dxgi.dll");
         hD3d11 = LoadLibraryA("d3d11.dll");
@@ -232,18 +237,37 @@ int main(int argc, char **argv)
     hr = pCreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
     if (FAILED(hr)) return fail_hr("CreateDXGIFactory1", hr);
 
-    for (i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) == S_OK; i++) {
+    for (i = 0; ; i++) {
+        IDXGIAdapter1 *candidate = NULL;
+        BOOL select;
+
+        if (IDXGIFactory1_EnumAdapters1(factory, i, &candidate) != S_OK)
+            break;
         memset(&ad, 0, sizeof ad);
-        IDXGIAdapter1_GetDesc1(adapter, &ad);
+        IDXGIAdapter1_GetDesc1(candidate, &ad);
         printf("adapter %u: %ls  vendor=0x%04x device=0x%04x vram=%llu MiB flags=0x%x\n",
                i, ad.Description, (unsigned)ad.VendorId, (unsigned)ad.DeviceId,
                (unsigned long long)(ad.DedicatedVideoMemory >> 20),
                (unsigned)ad.Flags);
-        if (i == 0) break;                 /* keep adapter 0 */
-        IDXGIAdapter1_Release(adapter);
-        adapter = NULL;
+        select = g_system_hardware
+            ? ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+               (ad.VendorId == 0x10005 ||
+                wcsstr(ad.Description, L"Apple M2") != NULL))
+            : (i == 0);
+        if (select && adapter == NULL) {
+            adapter = candidate;
+            if (!g_system_hardware)
+                break;
+        } else {
+            IDXGIAdapter1_Release(candidate);
+        }
     }
-    if (!adapter) { printf("FAIL no DXGI adapter\n"); return 4; }
+    if (!adapter) {
+        printf(g_system_hardware
+               ? "FAIL no Apple AGX WDDM DXGI adapter\n"
+               : "FAIL no DXGI adapter\n");
+        return 4;
+    }
 
     /* ---- rung 3: create the D3D11 device on that adapter ---- */
     {
@@ -251,19 +275,39 @@ int main(int argc, char **argv)
             D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
             D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
         };
+        const D3D_FEATURE_LEVEL want_system[] = {
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        };
         if (g_control)
             hr = pD3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0,
                                     want, 4, D3D11_SDK_VERSION, &dev, &got, &ctx);
+        else if (g_system_hardware)
+            hr = pD3D11CreateDevice((IDXGIAdapter *)adapter,
+                                    D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
+                                    want_system, 3, D3D11_SDK_VERSION,
+                                    &dev, &got, &ctx);
         else
             hr = pD3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN,
                                     NULL, 0, want, 4, D3D11_SDK_VERSION,
                                     &dev, &got, &ctx);
     }
-    if (FAILED(hr)) return fail_hr("D3D11CreateDevice", hr);
+    if (FAILED(hr)) {
+        report_module("AuroraD3D11Triton.dll");
+        report_module("dxvk_d3d11.dll");
+        report_module("dxvk_dxgi.dll");
+        report_module("vulkan-1.dll");
+        report_module("vulkan_asahi.dll");
+        return fail_hr("D3D11CreateDevice", hr);
+    }
     printf("device created, feature level %u.%u\n", (unsigned)(got >> 12) & 0xf,
            (unsigned)(got >> 8) & 0xf);
     report_module("vulkan-1.dll");
     report_module("vulkan_asahi.dll");
+    report_module("AuroraD3D11Triton.dll");
+    report_module("dxvk_d3d11.dll");
+    report_module("dxvk_dxgi.dll");
 
     hr = ID3D11Device_QueryInterface(dev, &IID_IDXGIVkInteropDevice_, (void **)&interop);
     if (SUCCEEDED(hr)) {
@@ -272,7 +316,8 @@ int main(int argc, char **argv)
     } else {
         printf("IDXGIVkInteropDevice: ABSENT hr=0x%08lx  (NOT a DXVK device)\n",
                (unsigned long)hr);
-        if (!g_control) return 4;   /* expected to be absent in the control run */
+        if (!g_control && !g_system_hardware)
+            return 4;   /* expected absent through the Microsoft runtime */
     }
 
     /* ---- rung 4: compute + numerically verified readback ---- */
@@ -460,6 +505,8 @@ int main(int argc, char **argv)
         ID3D10Blob_Release(ps_blob);
     }
 
-    printf(g_control ? "J414S_D3D11_CONTROL_PASS\n" : "J414S_D3D11_SMOKE_PASS\n");
+    printf(g_control ? "J414S_D3D11_CONTROL_PASS\n"
+           : (g_system_hardware ? "J414S_D3D11_SYSTEM_UMD_PASS\n"
+                                : "J414S_D3D11_SMOKE_PASS\n"));
     return 0;
 }

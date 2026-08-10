@@ -1,0 +1,19 @@
+diff --git a/src/asahi/compiler/agx_compile.c b/src/asahi/compiler/agx_compile.c
+--- a/src/asahi/compiler/agx_compile.c
++++ b/src/asahi/compiler/agx_compile.c
+@@ -2965,11 +2965,11 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
+     */
+    NIR_PASS(_, nir, agx_nir_lower_fminmax);
+ 
+-   /* Force preamble generation for internal shaders since hk's meta copies
+-    * depend on it for correctness with imgwblk intrinsics.
++   /* Internal shaders normally use the same preamble path. Honour the
++    * documented nopreamble diagnostic for them too so image-copy failures can
++    * be isolated from promoted texture/sampler state without a special build.
+     */
+-   if (preamble_size &&
+-       (!(agx_compiler_debug & AGX_DBG_NOPREAMBLE) || nir->info.internal)) {
++   if (preamble_size && !(agx_compiler_debug & AGX_DBG_NOPREAMBLE)) {
+       unsigned sizes[] = {
+          *preamble_size,
+          ts_count ? *ts_count : 1000 /* large finite */,

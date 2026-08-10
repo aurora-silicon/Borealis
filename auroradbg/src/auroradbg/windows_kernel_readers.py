@@ -726,6 +726,50 @@ def _unicode_string(address):
     raw = _read(pointer, length)
     return raw.decode('utf-16-le', errors='replace') if raw else ''
 
+def _cm_resource_list(address):
+    """Decode the bounded CM_RESOURCE_LIST fields useful for PnP conflicts."""
+    if not _is_kernel_pointer(address):
+        return []
+    full_count = _u32(address)
+    if full_count is None or full_count > 16:
+        return []
+    cursor = address + 4
+    resources = []
+    for _ in range(full_count):
+        interface_type = _u32(cursor)
+        bus_number = _u32(cursor + 4)
+        partial_count = _u32(cursor + 12)
+        if partial_count is None or partial_count > 256:
+            break
+        descriptor = cursor + 16
+        for index in range(partial_count):
+            raw = _read(descriptor, 20)
+            if not raw or len(raw) != 20:
+                return resources
+            resource_type, share, flags = struct.unpack_from('<BBH', raw)
+            item = {
+                'interface_type': interface_type,
+                'bus_number': bus_number,
+                'index': index,
+                'type': resource_type,
+                'share': share,
+                'flags': flags,
+            }
+            if resource_type in (1, 3, 4):
+                start, length = struct.unpack_from('<QI', raw, 4)
+                item.update({'start': start, 'length': length,
+                             'end': start + length})
+            elif resource_type == 2:
+                level, vector, affinity = struct.unpack_from('<IIQ', raw, 4)
+                item.update({'level': level, 'vector': vector,
+                             'affinity': affinity})
+            else:
+                item['data'] = raw[4:].hex()
+            resources.append(item)
+            descriptor += 20
+        cursor = descriptor
+    return resources
+
 def win_pnp(pattern='PNP0D15|USBXHCI', limit=50):
     """Walk the live Windows device tree and summarize matching devnodes.
 
@@ -760,6 +804,8 @@ def win_pnp(pattern='PNP0D15|USBXHCI', limit=50):
         if regex and (not regex.search(text_value)):
             continue
         row = {'node': node, 'instance': instance, 'service': service, 'state': _u32(node + 300), 'completion_status': _u32(node + 392), 'problem': _u32(node + 404), 'problem_status': _u32(node + 408), 'resource_list': _u64(node + 416), 'resource_list_translated': _u64(node + 424), 'resource_requirements': _u64(node + 440), 'boot_resources': _u64(node + 544), 'boot_resources_translated': _u64(node + 552)}
+        row['resources_decoded'] = _cm_resource_list(row['resource_list_translated'])
+        row['boot_resources_decoded'] = _cm_resource_list(row['boot_resources_translated'])
         matches.append(row)
         state_name = _DEVNODE_STATE.get(row['state'], str(row['state']))
         print(f"PNP {instance or '<unnamed>'} service={service or '<none>'} state={state_name} problem={row['problem']} status={row['problem_status']:#010x} completion={row['completion_status']:#010x}")

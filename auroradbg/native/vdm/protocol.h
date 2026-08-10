@@ -5,6 +5,7 @@
 
 namespace auroradbg::vdm {
 constexpr const char *kToolPath = "/usr/local/libexec/auroradbg/macvdmtool";
+constexpr const char *kRecoveryToolPath = "/usr/local/libexec/auroradbg/hpm-recover-reboot";
 constexpr std::uint32_t kResponseMagic = 0x56444d31; // VDM1
 constexpr std::size_t kMaxRequestSize = 64;
 constexpr std::size_t kMaxOutputSize = 1024 * 1024;

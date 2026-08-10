@@ -453,6 +453,23 @@ AppleBcmBtTelemetrySetLeExtAdv(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
     Record->LeExtAdvPhyFixups = PhyFixups;
 }
 
+void
+AppleBcmBtTelemetrySetFeatureMasking(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                     uint32_t LeFeaturesReplies,
+                                     uint32_t LeCodedStripped,
+                                     uint32_t LocalCommandsReplies,
+                                     uint32_t MwsStripped,
+                                     uint32_t OldestEvicted)
+{
+    if (Record == NULL)
+        return;
+    Record->LeFeaturesReplies = LeFeaturesReplies;
+    Record->LeCodedPhyStripped = LeCodedStripped;
+    Record->LocalCommandsReplies = LocalCommandsReplies;
+    Record->MwsSupportStripped = MwsStripped;
+    Record->EventOldestEvicted = OldestEvicted;
+}
+
 const char *
 AppleBcmBtTelemetryFrameKindName(uint8_t Kind)
 {

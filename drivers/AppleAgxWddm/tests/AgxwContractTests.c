@@ -39,6 +39,67 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
+    check(sizeof(struct agxw_paging_diagnostics) == 6040,
+          "paging diagnostics v23 is 6040 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 23,
+          "paging diagnostics version 23");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   hardware_completion_poll_armed) == 5792,
+          "hardware completion poll diagnostics append at +5792");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   allocation_count) == 5760,
+          "allocation-shadow diagnostics append at +5760");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   queue_destroy_entry_count) == 1356,
+          "queue destroy diagnostics append at +1356");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   context_destroy_entry_count) == 1276,
+          "teardown diagnostics append at +1276");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_generation) == 1380,
+          "render diagnostics append at +1380");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_pointer_dva_low) == 1592,
+          "render pointer DVAs begin at +1592");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_vdm_word) == 1916,
+          "render VDM words begin at +1916");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_block_dva_low) == 2280,
+          "render physical-state blocks append at +2280");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_transport_attempts) == 512,
+          "publication diagnostics append at +512");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   completion_notify_status) == 560,
+          "completion notify status at +560");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   tdr_deferred_abandon) == 564,
+          "TDR deferred-abandon evidence at +564");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   completion_message_endpoint) == 568,
+          "completion Event intake evidence at +568");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   completion_progress_status) == 620,
+          "completion queue-progress status at +620");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   completion_pipe_channel_rptr) == 636,
+          "pipe-channel progress begins at +636");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   completion_work_queue_wptr) == 684,
+          "work-queue wptrs begin at +684");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_compute_helper_binary) == 696,
+          "compute materialization diagnostics append at +696");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_compute_pointer_dva_low) == 732,
+          "compute pointer DVAs begin at +732");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_compute_work_head) == 972,
+          "compute work head begins at +972");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_compute_micro_head) == 1180,
+          "compute microsequence head begins at +1180");
 
     /* agxw_sync must stay byte-identical to ntasi_kmd_uapi_sync so the
      * miniport's translation is a field copy. */
@@ -61,6 +122,12 @@ static void test_pinned_constants(void)
     check(AGXW_VA_BITS == 39, "UAT input address size is 39 bits");
     check(AGXW_PAGE_TABLE_LEVELS == 3, "UAT is 3-level");
     check(AGXW_PAGES_PER_UAT_PAGE == 4, "four WDDM pages per UAT page");
+    check(AGXW_APERTURE_SEGMENT_SIZE == UINT64_C(0x40000000),
+          "initial VidMm aperture is 1 GiB");
+    check((AGXW_APERTURE_SEGMENT_SIZE % AGXW_WDDM_PAGE_SIZE) == 0,
+          "VidMm aperture is WDDM-page aligned");
+    check((AGXW_APERTURE_SEGMENT_SIZE % AGXW_PAGE_SIZE) == 0,
+          "VidMm aperture is UAT-page aligned");
     check(AGXW_VM_USER_START == UINT64_C(0x4000), "vm_start");
     check(AGXW_VM_USER_END == UINT64_C(0x7fffff8000), "vm_end");
     check(AGXW_VM_KERNEL_MIN_SIZE == UINT64_C(0x20000000), "vm_kernel_min_size");
@@ -79,6 +146,48 @@ static void test_pinned_constants(void)
     check(AGXW_VM_USER_END <= (UINT64_C(1) << AGXW_VA_BITS), "vm_end fits 39 bits");
     check((AGXW_VM_USER_END & AGXW_PAGE_MASK) == 0, "vm_end is page aligned");
     check((AGXW_VM_USER_START & AGXW_PAGE_MASK) == 0, "vm_start is page aligned");
+}
+
+static void test_standard_allocation_descriptor(void)
+{
+    uint64_t descriptor = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t format = 0;
+    struct agxw_alloc_private allocation;
+
+    check(agxw_standard_desc_pack(1920, 1080, 21, &descriptor) == 0,
+          "standard allocation descriptor packs");
+    check(agxw_standard_desc_unpack(descriptor, &width, &height, &format) == 0,
+          "standard allocation descriptor unpacks");
+    check(width == 1920 && height == 1080 && format == 21,
+          "standard allocation geometry round-trips");
+    check(agxw_standard_desc_pack(0, 1080, 21, &descriptor) == -1,
+          "zero standard width rejected");
+    check(agxw_standard_desc_pack(1, AGXW_STANDARD_DESC_DIM_MASK + 1u, 21,
+                                  &descriptor) == -1,
+          "oversized standard height rejected");
+    check(agxw_standard_desc_pack(1, 1,
+                                  AGXW_STANDARD_DESC_FORMAT_MASK + 1u,
+                                  &descriptor) == -1,
+          "oversized standard format rejected");
+    check(agxw_standard_desc_unpack(UINT64_C(0xa600000000100001), NULL, NULL,
+                                    NULL) == -1,
+          "wrong standard descriptor tag rejected");
+
+    memset(&allocation, 0, sizeof(allocation));
+    allocation.version = AGXW_ALLOC_PRIVATE_VERSION;
+    allocation.struct_size = sizeof(allocation);
+    allocation.size = AGXW_PAGE_SIZE;
+    allocation.flags = AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE;
+    allocation.align_log2 = AGXW_PAGE_BITS;
+    check(agxw_standard_desc_pack(64, 64, 21, &allocation.reserved) == 0,
+          "shareable standard descriptor prepared");
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == 0,
+          "shareable standard descriptor accepted");
+    allocation.flags &= ~(uint32_t)AGXW_ALLOC_SHAREABLE;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "non-shareable standard descriptor rejected");
 }
 
 static void test_va_bindable(void)
@@ -414,9 +523,12 @@ static void test_context_private(void)
           "out-of-range priority rejected");
 
     c = make_ctx();
-    c.flags = 1;
+    c.flags = AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK;
+    check(agxw_context_private_validate(&c, sizeof(c), 0, 0) == 0,
+          "VA interlock context flag accepted");
+    c.flags = AGXW_CONTEXT_PRIVATE_FLAGS_KNOWN << 1;
     check(agxw_context_private_validate(&c, sizeof(c), 0, 0) == -1,
-          "non-zero flags rejected");
+          "unknown context private flags rejected");
 
     c = make_ctx();
     c.usc_exec_base = 0x100000 + 0x1000;
@@ -596,6 +708,7 @@ int main(void)
 {
     test_layout();
     test_pinned_constants();
+    test_standard_allocation_descriptor();
     test_va_bindable();
     test_va_user_window();
     test_alloc_private();

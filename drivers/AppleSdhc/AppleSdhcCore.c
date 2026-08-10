@@ -639,6 +639,41 @@ bool ntasi_sdhc_link_status_is_evidence(uint32_t link_capabilities)
            0u;
 }
 
+uint32_t ntasi_sdhc_classify_width(uint32_t clock_control_u32,
+                                   uint32_t capabilities_u32,
+                                   uint32_t clock_control_u16,
+                                   uint32_t software_reset_u8,
+                                   uint32_t capabilities_u16)
+{
+    bool ulong_dead;
+    bool subword_all_ones;
+    bool consistent;
+
+    /*
+     * Order matters.  When BOTH widths read all-ones every comparison below is
+     * trivially "consistent", so the dead-aperture case has to be taken first
+     * or a completely unresponsive BAR would be reported as healthy.
+     */
+    ulong_dead =
+        (clock_control_u32 == 0xffffffffu) && (capabilities_u32 == 0xffffffffu);
+    if (ulong_dead)
+        return (uint32_t)NTASI_SDHC_WIDTH_ULONG_DEAD;
+
+    consistent = (clock_control_u16 == (clock_control_u32 & 0xffffu)) &&
+                 (software_reset_u8 == ((clock_control_u32 >> 24) & 0xffu)) &&
+                 (capabilities_u16 == (capabilities_u32 & 0xffffu));
+    if (consistent)
+        return (uint32_t)NTASI_SDHC_WIDTH_CONSISTENT;
+
+    subword_all_ones = (clock_control_u16 == 0xffffu) &&
+                       (software_reset_u8 == 0xffu) &&
+                       (capabilities_u16 == 0xffffu);
+    if (subword_all_ones)
+        return (uint32_t)NTASI_SDHC_WIDTH_ALL_ONES;
+
+    return (uint32_t)NTASI_SDHC_WIDTH_MISMATCH;
+}
+
 bool ntasi_sdhc_liveness_permits_aperture(uint32_t liveness)
 {
     return liveness == (uint32_t)NTASI_SDHC_LIVENESS_OK ||

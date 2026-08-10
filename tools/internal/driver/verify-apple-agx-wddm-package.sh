@@ -15,7 +15,12 @@ signer_cert=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}/t
 
 for required in "$manifest" \
     "$stage/package/AppleAgxWddm.inf" "$stage/package/AppleAgxWddm.sys" \
-    "$stage/package/AppleAgxWddm.cat" "$catalog_verifier" "$signer_cert"; do
+    "$stage/package/AppleAgxWddm.cat" \
+    "$stage/package/AuroraD3D11Triton.dll" \
+    "$stage/package/dxvk_d3d11.dll" "$stage/package/dxvk_dxgi.dll" \
+    "$stage/package/vulkan_asahi.dll" \
+    "$stage/package/asahi_d3dkmt_icd.json" \
+    "$catalog_verifier" "$signer_cert"; do
     [[ -f $required ]] || { print -u2 "missing AppleAgxWddm package input: $required"; exit 2; }
 done
 [[ -n $signer && -x $signer ]] || { print -u2 'missing osslsigncode'; exit 2; }
@@ -26,13 +31,41 @@ fi
 
 (cd "$stage" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 for member in package/AppleAgxWddm.inf package/AppleAgxWddm.sys \
-    package/AppleAgxWddm.cat; do
+    package/AppleAgxWddm.cat package/AuroraD3D11Triton.dll \
+    package/dxvk_d3d11.dll package/dxvk_dxgi.dll \
+    package/vulkan_asahi.dll package/asahi_d3dkmt_icd.json; do
     grep -Eq "^[[:xdigit:]]{64}  ./$member$" "$manifest" || {
         print -u2 "SHA256SUMS.txt does not pin $member"; exit 3
     }
 done
 
 inf=$stage/package/AppleAgxWddm.inf
+
+# Completeness: every [SourceDisksFiles] member must exist in the package.
+# pnputil stages those files before anything else, so one missing file
+# refuses the ENTIRE package -- measured on J414s 2026-08-06 ("The system
+# cannot find the file specified"), which silently cost the caps-probe run.
+python3 - "$inf" "$stage/package" <<'PYEOF'
+import re, sys
+from pathlib import Path
+inf, package = Path(sys.argv[1]), Path(sys.argv[2])
+text = inf.read_text(encoding="utf-8", errors="replace")
+m = re.search(r"^\[SourceDisksFiles\]\s*$(.*?)(?=^\[)", text,
+              re.MULTILINE | re.DOTALL)
+if not m:
+    sys.exit("AppleAgxWddm.inf has no [SourceDisksFiles] section")
+missing = []
+for line in m.group(1).splitlines():
+    line = line.split(";", 1)[0].strip()
+    if not line or "=" not in line:
+        continue
+    name = line.split("=", 1)[0].strip()
+    if not (package / name).is_file():
+        missing.append(name)
+if missing:
+    sys.exit("package is missing [SourceDisksFiles] members "
+             f"{missing}; pnputil would refuse the whole package")
+PYEOF
 grep -Eiq '^[[:space:]]*CatalogFile[[:space:]]*=[[:space:]]*AppleAgxWddm\.cat[[:space:]]*$' "$inf" || {
     print -u2 "$inf does not name AppleAgxWddm.cat"; exit 3
 }
@@ -69,6 +102,52 @@ headers=$($readobj --file-headers --coff-imports "$stage/package/AppleAgxWddm.sy
 [[ $headers == *IMAGE_FILE_MACHINE_ARM64* ]] || {
     print -u2 'AppleAgxWddm is not an ARM64 PE'; exit 3
 }
+for user_pe in AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll vulkan_asahi.dll; do
+    user_headers=$($readobj --file-headers "$stage/package/$user_pe")
+    [[ $user_headers == *IMAGE_FILE_MACHINE_ARM64* ]] || {
+        print -u2 "$user_pe is not an ARM64 PE"; exit 3
+    }
+done
+triton_exports=$($readobj --coff-exports "$stage/package/AuroraD3D11Triton.dll")
+[[ $triton_exports == *OpenAdapter10_2* ]] || {
+    print -u2 'AuroraD3D11Triton.dll does not export OpenAdapter10_2'; exit 3
+}
+dxvk_imports=$($readobj --coff-imports "$stage/package/dxvk_d3d11.dll")
+[[ $dxvk_imports == *DXVK_DXGI.DLL* ]] || {
+    print -u2 'dxvk_d3d11.dll does not import the renamed dxvk_dxgi.dll'; exit 3
+}
+[[ $dxvk_imports != *$'Name: DXGI.DLL'* ]] || {
+    print -u2 'dxvk_d3d11.dll still imports the system dxgi.dll'; exit 3
+}
+icd_exports=$($readobj --coff-exports "$stage/package/vulkan_asahi.dll")
+for symbol in vk_icdGetInstanceProcAddr vk_icdGetPhysicalDeviceProcAddr \
+    vk_icdNegotiateLoaderICDInterfaceVersion; do
+    [[ $icd_exports == *$symbol* ]] || {
+        print -u2 "vulkan_asahi.dll does not export $symbol"; exit 3
+    }
+done
+python3 - "$stage/package/asahi_d3dkmt_icd.json" <<'PYEOF'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+manifest = json.loads(path.read_text(encoding="utf-8"))
+if manifest.get("file_format_version") != "1.0.0":
+    raise SystemExit("ICD manifest file_format_version is not 1.0.0")
+icd = manifest.get("ICD", {})
+if icd.get("library_path") != ".\\vulkan_asahi.dll":
+    raise SystemExit("ICD manifest does not load the colocated vulkan_asahi.dll")
+if icd.get("library_arch") != "64":
+    raise SystemExit("ICD manifest is not restricted to the 64-bit library")
+api = str(icd.get("api_version", ""))
+if not api.startswith("1.4."):
+    raise SystemExit(f"ICD manifest does not advertise Vulkan 1.4: {api!r}")
+PYEOF
+# The packaged INF must satisfy the UMD-registration contract exactly as the
+# source .inx does -- including the all-present-or-all-absent WOW rule that
+# the 2026-08-06 install failure created.
+python3 "$project_dir/drivers/AppleAgxWddm/tests/check-inf-umd-registration.py" \
+    --inf "$inf" >/dev/null || {
+    print -u2 'packaged AppleAgxWddm.inf fails the UMD-registration contract'; exit 3
+}
 # NOT a KMDF import check -- this is a WDDM display miniport, not a KMDF driver,
 # so there is no WDFLDR.SYS and looking for one would fail a correct build.
 #
@@ -88,22 +167,38 @@ PYEOF
 python3 "$catalog_verifier" --catalog "$stage/package/AppleAgxWddm.cat" \
     --member "$stage/package/AppleAgxWddm.inf" \
     --allow-additional-members --expected-signer-cert "$signer_cert" >/dev/null
+python3 "$catalog_verifier" --catalog "$stage/package/AppleAgxWddm.cat" \
+    --member "$stage/package/asahi_d3dkmt_icd.json" \
+    --allow-additional-members --expected-signer-cert "$signer_cert" >/dev/null
 
-set +e
-verify_output=$($signer verify -catalog "$stage/package/AppleAgxWddm.cat" \
-    -in "$stage/package/AppleAgxWddm.sys" 2>&1)
-set -e
-print -r -- "$verify_output" | grep -Fq \
-    'Subject: CN=Windows OEM Test Cert 2017 (TEST ONLY)'
-print -r -- "$verify_output" | grep -Fq \
-    "File is signed in catalog: $stage/package/AppleAgxWddm.cat"
-current_digest=$(print -r -- "$verify_output" | awk \
-    '/Current message digest/ { print $NF; exit }')
-calculated_digest=$(print -r -- "$verify_output" | awk \
-    '/Calculated message digest/ { print $NF; exit }')
-[[ -n $current_digest && $current_digest == $calculated_digest ]] || {
-    print -u2 'AppleAgxWddm catalog SYS digest verification failed'; exit 4
-}
+# The UMD DLL is CopyFiles'd into the driver store, so the catalog must cover
+# it too (as a PE member, i.e. by authenticode digest), or driver-store
+# validation rejects the package. Verify it exactly the way the .sys is
+# verified.
+for pe_member in AppleAgxWddm.sys AuroraD3D11Triton.dll dxvk_d3d11.dll \
+    dxvk_dxgi.dll vulkan_asahi.dll; do
+    set +e
+    verify_output=$($signer verify -catalog "$stage/package/AppleAgxWddm.cat" \
+        -in "$stage/package/$pe_member" 2>&1)
+    set -e
+    print -r -- "$verify_output" | grep -Fq \
+        'Subject: CN=Windows OEM Test Cert 2017 (TEST ONLY)' || {
+        print -u2 "catalog signer check failed for $pe_member"; exit 4
+    }
+    print -r -- "$verify_output" | grep -Fq \
+        "File is signed in catalog: $stage/package/AppleAgxWddm.cat" || {
+        print -u2 "$pe_member is not covered by the catalog"; exit 4
+    }
+    current_digest=$(print -r -- "$verify_output" | awk \
+        '/Current message digest/ { print $NF; exit }')
+    calculated_digest=$(print -r -- "$verify_output" | awk \
+        '/Calculated message digest/ { print $NF; exit }')
+    [[ -n $current_digest && $current_digest == $calculated_digest ]] || {
+        print -u2 "AppleAgxWddm catalog digest verification failed for $pe_member"; exit 4
+    }
+done
 
 print 'AppleAgxWddm signed package verification: PASS'
-(cd "$stage/package" && shasum -a 256 AppleAgxWddm.inf AppleAgxWddm.sys AppleAgxWddm.cat)
+(cd "$stage/package" && shasum -a 256 AppleAgxWddm.inf AppleAgxWddm.sys \
+    AppleAgxWddm.cat AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll \
+    vulkan_asahi.dll asahi_d3dkmt_icd.json)

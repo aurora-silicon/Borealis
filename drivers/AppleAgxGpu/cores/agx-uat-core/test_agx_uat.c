@@ -16,6 +16,55 @@ static void check(int cond, const char *what)
     }
 }
 
+static void test_user_protection(void)
+{
+    struct ntasi_agx_uat_prot prot;
+    uint64_t pte = 0;
+
+    check(ntasi_agx_uat_user_protection(true, true, &prot) ==
+              NTASI_AGX_UAT_OK,
+          "user RW protection derives");
+    check(ntasi_agx_uat_pte_encode(&ntasi_agx_uat_params_g13g14,
+                                    UINT64_C(0x100000), &prot, &pte) ==
+              NTASI_AGX_UAT_OK &&
+              pte == UINT64_C(0x00c0000000100c8b),
+          "user RW protection has exact Asahi encoding");
+    check(ntasi_agx_uat_perm_gpu(pte) ==
+                  (NTASI_AGX_UAT_PERM_R | NTASI_AGX_UAT_PERM_W) &&
+              ntasi_agx_uat_perm_fw(pte, false) == 0u,
+          "user RW is GPU-RW and firmware-inaccessible");
+
+    check(ntasi_agx_uat_user_protection(true, false, &prot) ==
+              NTASI_AGX_UAT_OK &&
+              ntasi_agx_uat_pte_encode(&ntasi_agx_uat_params_g13g14,
+                                        UINT64_C(0x100000), &prot, &pte) ==
+                  NTASI_AGX_UAT_OK &&
+              pte == UINT64_C(0x0080000000100c8b),
+          "user RO protection has exact Asahi encoding");
+    check(ntasi_agx_uat_perm_gpu(pte) == NTASI_AGX_UAT_PERM_R &&
+              ntasi_agx_uat_perm_fw(pte, false) == 0u,
+          "user RO is GPU-readable and firmware-inaccessible");
+
+    check(ntasi_agx_uat_user_protection(false, true, &prot) ==
+              NTASI_AGX_UAT_OK &&
+              ntasi_agx_uat_pte_encode(&ntasi_agx_uat_params_g13g14,
+                                        UINT64_C(0x100000), &prot, &pte) ==
+                  NTASI_AGX_UAT_OK &&
+              pte == UINT64_C(0x00a0000000100c8b),
+          "user WO protection has exact Asahi encoding");
+    check(ntasi_agx_uat_perm_gpu(pte) == NTASI_AGX_UAT_PERM_W &&
+              ntasi_agx_uat_perm_fw(pte, false) == 0u,
+          "user WO is GPU-writable and firmware-inaccessible");
+
+    check(ntasi_agx_uat_user_protection(false, false, &prot) ==
+                  NTASI_AGX_UAT_OK &&
+              prot.ap == 2u && prot.uxn == 0u && prot.pxn == 0u,
+          "empty user access retains Asahi read-only default");
+    check(ntasi_agx_uat_user_protection(true, true, NULL) ==
+              NTASI_AGX_UAT_ERR_ARGUMENT,
+          "user protection rejects NULL output");
+}
+
 /* ---- Tiny mock physical-memory model for ntasi_agx_uat_walk() tests ---- */
 struct mock_mem_entry {
     uint64_t addr;
@@ -649,8 +698,62 @@ static void test_mutable_page_tables(void)
           "allocation failure clears parent descriptor");
 }
 
+static void test_absent_leaf_reclaims_owned_path(void)
+{
+    struct mut_mem mem = {0};
+    const struct ntasi_agx_uat_pt_ops ops = {
+        .read64 = mut_read64,
+        .write64 = mut_write64,
+        .alloc_page = mut_alloc_page,
+        .free_page = mut_free_page,
+    };
+    const struct ntasi_agx_uat_prot rw = {
+        .os = 1, .ap = 2, .uxn = 1, .pxn = 0,
+        .attridx = 2, .sh = 0, .ng = 1,
+    };
+    const uint64_t va = UINT64_C(0x200000);
+    const uint64_t pa = UINT64_C(0x81000000);
+    uint64_t ttbr[2] = {
+        ntasi_agx_uat_ttbr_encode(mut_page_pa(0), 7), 0
+    };
+    uint64_t l1e;
+    uint64_t l2e;
+    uint64_t l2;
+    uint64_t l3;
+    unsigned i1 = ntasi_agx_uat_index(
+        &ntasi_agx_uat_params_g13g14, va, 1u);
+    unsigned i2 = ntasi_agx_uat_index(
+        &ntasi_agx_uat_params_g13g14, va, 2u);
+    unsigned i3 = ntasi_agx_uat_index(
+        &ntasi_agx_uat_params_g13g14, va, 3u);
+
+    mem.used[0] = true;
+    mem.level[0] = 1u;
+    mem.alloc_budget = UINT_MAX;
+    check(ntasi_agx_uat_map_page(
+              &ntasi_agx_uat_params_g13g14, &ops, &mem,
+              ttbr, va, pa, &rw) == NTASI_AGX_UAT_OK,
+          "absent-leaf setup owns a complete path");
+    check(mut_read64(&mem, mut_page_pa(0) + (uint64_t)i1 * 8u,
+                     &l1e) == 0,
+          "absent-leaf setup reads L1");
+    l2 = l1e & NTASI_AGX_UAT_OFFSET_MASK;
+    check(mut_read64(&mem, l2 + (uint64_t)i2 * 8u, &l2e) == 0,
+          "absent-leaf setup reads L2");
+    l3 = l2e & NTASI_AGX_UAT_OFFSET_MASK;
+    check(mut_write64(&mem, l3 + (uint64_t)i3 * 8u, 0u) == 0,
+          "external owner clears the tracked leaf first");
+    check(ntasi_agx_uat_unmap_page(
+              &ntasi_agx_uat_params_g13g14, &ops, &mem,
+              ttbr, va) == NTASI_AGX_UAT_OK,
+          "idempotent unmap prunes an already-absent leaf path");
+    check(mut_live_pages(&mem) == 1u && mem.words[0][i1] == 0u,
+          "already-absent leaf does not strand owned tables");
+}
+
 int main(void)
 {
+    test_user_protection();
     test_masks();
     test_pte_worked_vector();
     test_ttbr_worked_vector();
@@ -659,6 +762,7 @@ int main(void)
     test_rejects();
     test_walk();
     test_mutable_page_tables();
+    test_absent_leaf_reclaims_owned_path();
     test_path_journal();
     printf("agx-uat: UAT PTE/TTBR/index/walk/map/unmap/journal contract passed\n");
     return 0;

@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Host tests for the five AppleIsp cores.  No hardware is touched: nothing
+# Host tests for the six AppleIsp cores.  No hardware is touched: nothing
 # opens /dev/cu.usbmodem*, no proxy connection is made, and the optional
 # live-ADT step imports m1n1/proxyclient purely as a decoding library for a
 # pinned capture file.
@@ -23,6 +23,7 @@ compiler=${CC:-cc}
 #   Cmd              AppleIspCmdCore.c   (also needs AppleIspIpcCore.c)
 #   Boot             AppleIspBootCore.c
 #   Iova             AppleIspIovaCore.c
+#   Stream           AppleIspStreamCore.c (also needs AppleIspIpcCore.c)
 run_suite() {
     name=$1
     shift
@@ -48,6 +49,7 @@ run_suite BootCore "$root/AppleIspBootCore.c"
 # codec rather than duplicating it, and the driver build compiles that same
 # sibling file directly -- the AppleMcaAudio/AppleI2cCore precedent.
 run_suite IovaCore "$root/AppleIspIovaCore.c" "$root/../AppleDart/AppleDartCore.c"
+run_suite StreamCore "$root/AppleIspStreamCore.c" "$root/AppleIspIpcCore.c"
 
 # --- live-ADT topology contract -------------------------------------------
 # Parses the pinned J414s ADT capture (sha256 93d96b4a...) with m1n1's ADT

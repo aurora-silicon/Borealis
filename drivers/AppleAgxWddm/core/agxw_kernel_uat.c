@@ -1,0 +1,804 @@
+/* SPDX-License-Identifier: MIT */
+
+#include "agxw_kernel_uat.h"
+
+static void agxw_kernel_uat_zero(void *value, size_t size)
+{
+    unsigned char *bytes = (unsigned char *)value;
+    size_t index;
+
+    for (index = 0; index < size; index++) {
+        bytes[index] = 0;
+    }
+}
+
+static int agxw_kernel_uat_page_valid(
+    const struct agxw_kernel_uat_page *page)
+{
+    return page != NULL && page->physical_address != 0u &&
+           (page->physical_address &
+            (NTASI_AGX_UAT_PAGE_SIZE - 1u)) == 0u &&
+           (page->physical_address >> 48) == 0u && page->cpu_cookie != 0u;
+}
+
+static int agxw_kernel_uat_ops_complete(
+    const struct agxw_kernel_uat_ops *ops)
+{
+    return ops != NULL && ops->context != NULL &&
+           ops->allocate_page != NULL && ops->free_page != NULL &&
+           ops->read64 != NULL && ops->write64 != NULL &&
+           ops->sync_tlbi != NULL;
+}
+
+void agxw_kernel_uat_init(struct agxw_kernel_uat_mapper *mapper,
+                          const struct agxw_kernel_uat_ops *ops)
+{
+    if (mapper == NULL) {
+        return;
+    }
+    agxw_kernel_uat_zero(mapper, sizeof(*mapper));
+    if (ops != NULL) {
+        mapper->ops = *ops;
+    }
+}
+
+static struct agxw_kernel_uat_table *agxw_kernel_uat_find_table(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t physical_address)
+{
+    uint32_t index;
+
+    for (index = 0; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        struct agxw_kernel_uat_table *table = &mapper->tables[index];
+
+        if (table->in_use != 0u &&
+            physical_address >= table->page.physical_address &&
+            physical_address - table->page.physical_address <
+                NTASI_AGX_UAT_PAGE_SIZE) {
+            return table;
+        }
+    }
+    return NULL;
+}
+
+static struct agxw_kernel_uat_table *agxw_kernel_uat_free_table_slot(
+    struct agxw_kernel_uat_mapper *mapper)
+{
+    uint32_t index;
+
+    for (index = 0; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        if (mapper->tables[index].in_use == 0u) {
+            return &mapper->tables[index];
+        }
+    }
+    return NULL;
+}
+
+static struct agxw_kernel_uat_table *agxw_kernel_uat_import_table(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t physical_address)
+{
+    struct agxw_kernel_uat_table *table;
+    struct agxw_kernel_uat_page page;
+    uint64_t base;
+    int32_t status;
+
+    if (mapper == NULL || mapper->ops.resolve_page == NULL) {
+        return NULL;
+    }
+    base = physical_address &
+           ~(uint64_t)(NTASI_AGX_UAT_PAGE_SIZE - 1u);
+    table = agxw_kernel_uat_free_table_slot(mapper);
+    if (table == NULL) {
+        return NULL;
+    }
+    agxw_kernel_uat_zero(&page, sizeof(page));
+    status = mapper->ops.resolve_page(
+        mapper->ops.context, base, &page);
+    if (status != 0) {
+        mapper->platform_status = status;
+        return NULL;
+    }
+    if (!agxw_kernel_uat_page_valid(&page) ||
+        page.physical_address != base ||
+        agxw_kernel_uat_find_table(mapper, base) != NULL) {
+        return NULL;
+    }
+    table->page = page;
+    table->in_use = 1u;
+    table->owned = 0u;
+    mapper->table_count++;
+    return table;
+}
+
+static void agxw_kernel_uat_release_table(
+    struct agxw_kernel_uat_mapper *mapper,
+    struct agxw_kernel_uat_table *table)
+{
+    if (table->owned != 0u) {
+        mapper->ops.free_page(mapper->ops.context, &table->page);
+    }
+    agxw_kernel_uat_zero(table, sizeof(*table));
+    if (mapper->table_count != 0u) {
+        mapper->table_count--;
+    }
+}
+
+static int agxw_kernel_uat_add_root(
+    struct agxw_kernel_uat_mapper *mapper,
+    const struct agxw_kernel_uat_page *page)
+{
+    struct agxw_kernel_uat_table *table;
+
+    if (!agxw_kernel_uat_page_valid(page) ||
+        agxw_kernel_uat_find_table(mapper, page->physical_address) != NULL) {
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    table = agxw_kernel_uat_free_table_slot(mapper);
+    if (table == NULL) {
+        return AGXW_KERNEL_UAT_ERR_NO_SPACE;
+    }
+    table->page = *page;
+    table->level = 1;
+    table->in_use = 1;
+    mapper->table_count++;
+    return AGXW_KERNEL_UAT_OK;
+}
+
+int agxw_kernel_uat_configure(
+    struct agxw_kernel_uat_mapper *mapper,
+    const struct agxw_kernel_uat_page *ttbr0_root,
+    const struct agxw_kernel_uat_page *ttbr1_root,
+    uint64_t allowed_start, uint64_t allowed_limit)
+{
+    int result;
+
+    if (mapper == NULL || ttbr0_root == NULL || ttbr1_root == NULL ||
+        allowed_start >= allowed_limit ||
+        (allowed_start & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
+        (allowed_limit & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u) {
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    if (!agxw_kernel_uat_ops_complete(&mapper->ops)) {
+        return AGXW_KERNEL_UAT_ERR_PLATFORM_UNAVAILABLE;
+    }
+    if (mapper->configured != 0u || mapper->table_count != 0u ||
+        mapper->mapping_count != 0u || mapper->transaction_active != 0u ||
+        mapper->recovery_required != 0u) {
+        return AGXW_KERNEL_UAT_ERR_STATE;
+    }
+    result = agxw_kernel_uat_add_root(mapper, ttbr0_root);
+    if (result != AGXW_KERNEL_UAT_OK) {
+        return result;
+    }
+    result = agxw_kernel_uat_add_root(mapper, ttbr1_root);
+    if (result != AGXW_KERNEL_UAT_OK) {
+        agxw_kernel_uat_zero(&mapper->tables[0],
+                             sizeof(mapper->tables[0]));
+        mapper->table_count = 0;
+        return result;
+    }
+    mapper->ttbr[NTASI_AGX_UAT_TTBR0] = ntasi_agx_uat_ttbr_encode(
+        ttbr0_root->physical_address, 0);
+    mapper->ttbr[NTASI_AGX_UAT_TTBR1] = ntasi_agx_uat_ttbr_encode(
+        ttbr1_root->physical_address, 0);
+    mapper->allowed_start = allowed_start;
+    mapper->allowed_limit = allowed_limit;
+    mapper->configured = 1;
+    return AGXW_KERNEL_UAT_OK;
+}
+
+int agxw_kernel_uat_resolve_cpu_span(
+    const struct agxw_kernel_uat_mapper *mapper, uint64_t physical_address,
+    size_t size, uint64_t *cpu_cookie)
+{
+    uint32_t index;
+
+    if (cpu_cookie != NULL)
+        *cpu_cookie = 0u;
+    if (mapper == NULL || cpu_cookie == NULL || size == 0u ||
+        (uint64_t)size > UINT64_MAX - physical_address)
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    for (index = 0u; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        const struct agxw_kernel_uat_table *table = &mapper->tables[index];
+        uint64_t offset;
+
+        if (table->in_use == 0u || table->page.cpu_cookie == 0u ||
+            physical_address < table->page.physical_address)
+            continue;
+        offset = physical_address - table->page.physical_address;
+        if (offset >= NTASI_AGX_UAT_PAGE_SIZE ||
+            (uint64_t)size > NTASI_AGX_UAT_PAGE_SIZE - offset)
+            continue;
+        *cpu_cookie = table->page.cpu_cookie + offset;
+        return AGXW_KERNEL_UAT_OK;
+    }
+    return AGXW_KERNEL_UAT_ERR_NOT_FOUND;
+}
+
+static int agxw_kernel_uat_mark_reachable_tables(
+    struct agxw_kernel_uat_mapper *mapper,
+    uint8_t reachable[AGXW_KERNEL_UAT_MAX_TABLES])
+{
+    uint32_t index;
+    unsigned select;
+    uint8_t depth;
+
+    agxw_kernel_uat_zero(
+        reachable, sizeof(uint8_t) * AGXW_KERNEL_UAT_MAX_TABLES);
+    for (select = 0u; select < 2u; select++) {
+        uint64_t root_physical;
+        uint16_t asid;
+        int found = 0;
+
+        if (ntasi_agx_uat_ttbr_decode(
+                mapper->ttbr[select], &root_physical, &asid) !=
+            NTASI_AGX_UAT_OK) {
+            return AGXW_KERNEL_UAT_ERR_STATE;
+        }
+        for (index = 0u; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+            if (mapper->tables[index].in_use != 0u &&
+                mapper->tables[index].page.physical_address ==
+                    root_physical) {
+                reachable[index] = 1u;
+                found = 1;
+                break;
+            }
+        }
+        if (found == 0) {
+            return AGXW_KERNEL_UAT_ERR_STATE;
+        }
+    }
+
+    for (depth = 1u; depth < 3u; depth++) {
+        for (index = 0u; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+            struct agxw_kernel_uat_table *table = &mapper->tables[index];
+            uint32_t entry;
+
+            if (table->in_use == 0u || reachable[index] != depth) {
+                continue;
+            }
+            for (entry = 0u;
+                 entry < NTASI_AGX_UAT_PAGE_SIZE / sizeof(uint64_t);
+                 entry++) {
+                uint64_t descriptor;
+                uint64_t child_physical;
+                int32_t status = mapper->ops.read64(
+                    mapper->ops.context, &table->page,
+                    entry * (uint32_t)sizeof(uint64_t), &descriptor);
+                uint32_t child_index;
+
+                if (status != 0) {
+                    mapper->platform_status = status;
+                    return AGXW_KERNEL_UAT_ERR_PLATFORM;
+                }
+                if ((descriptor & (NTASI_AGX_UAT_PTE_VALID |
+                                   NTASI_AGX_UAT_PTE_TYPE)) !=
+                    (NTASI_AGX_UAT_PTE_VALID |
+                     NTASI_AGX_UAT_PTE_TYPE)) {
+                    continue;
+                }
+                child_physical =
+                    descriptor & NTASI_AGX_UAT_OFFSET_MASK;
+                for (child_index = 0u;
+                     child_index < AGXW_KERNEL_UAT_MAX_TABLES;
+                     child_index++) {
+                    if (mapper->tables[child_index].in_use != 0u &&
+                        mapper->tables[child_index].page.physical_address ==
+                            child_physical) {
+                        if (reachable[child_index] == 0u) {
+                            reachable[child_index] =
+                                (uint8_t)(depth + 1u);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return AGXW_KERNEL_UAT_OK;
+}
+
+static int agxw_kernel_uat_reclaim_orphaned_owned_tables(
+    struct agxw_kernel_uat_mapper *mapper)
+{
+    uint8_t reachable[AGXW_KERNEL_UAT_MAX_TABLES];
+    uint32_t index;
+    uint8_t level;
+    int result;
+    int orphaned = 0;
+
+    result = agxw_kernel_uat_mark_reachable_tables(mapper, reachable);
+    if (result != AGXW_KERNEL_UAT_OK) {
+        return result;
+    }
+    for (index = 0u; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        if (mapper->tables[index].in_use != 0u &&
+            mapper->tables[index].owned != 0u &&
+            reachable[index] == 0u) {
+            orphaned = 1;
+            break;
+        }
+    }
+    if (orphaned == 0) {
+        return AGXW_KERNEL_UAT_OK;
+    }
+
+    /* VidMm may replace a parent descriptor after this mapper installed its
+     * KMD-only descendant. Once every tracked leaf mapping is gone, such a
+     * descendant is unreachable from both live roots but can still contain
+     * stale descriptors. One ASID TLBI makes prior walk-cache state harmless;
+     * reclaim children before parents without touching any borrowed page. */
+    mapper->ops.sync_tlbi(mapper->ops.context);
+    for (level = 3u; level >= 2u; level--) {
+        for (index = 0u; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+            struct agxw_kernel_uat_table *table = &mapper->tables[index];
+
+            if (table->in_use != 0u && table->owned != 0u &&
+                table->level == level && reachable[index] == 0u) {
+                agxw_kernel_uat_release_table(mapper, table);
+            }
+        }
+    }
+    return AGXW_KERNEL_UAT_OK;
+}
+
+int agxw_kernel_uat_unconfigure(struct agxw_kernel_uat_mapper *mapper)
+{
+    uint32_t index;
+    int result;
+
+    if (mapper == NULL) {
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    if (mapper->configured == 0u) {
+        return AGXW_KERNEL_UAT_OK;
+    }
+    if (mapper->mapping_count != 0u || mapper->transaction_active != 0u ||
+        mapper->recovery_required != 0u || mapper->table_count < 2u) {
+        return mapper->recovery_required != 0u
+                   ? AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED
+                   : AGXW_KERNEL_UAT_ERR_STATE;
+    }
+    result = agxw_kernel_uat_reclaim_orphaned_owned_tables(mapper);
+    if (result != AGXW_KERNEL_UAT_OK) {
+        return result;
+    }
+    for (index = 0; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        if (mapper->tables[index].in_use != 0u &&
+            mapper->tables[index].owned != 0u) {
+            return AGXW_KERNEL_UAT_ERR_STATE;
+        }
+    }
+    agxw_kernel_uat_zero(mapper->tables, sizeof(mapper->tables));
+    agxw_kernel_uat_zero(mapper->ttbr, sizeof(mapper->ttbr));
+    mapper->allowed_start = 0;
+    mapper->allowed_limit = 0;
+    mapper->table_count = 0;
+    mapper->configured = 0;
+    mapper->platform_status = 0;
+    return AGXW_KERNEL_UAT_OK;
+}
+
+static int agxw_kernel_uat_read64(void *context, uint64_t physical_address,
+                                   uint64_t *out_value)
+{
+    struct agxw_kernel_uat_mapper *mapper =
+        (struct agxw_kernel_uat_mapper *)context;
+    struct agxw_kernel_uat_table *table;
+    uint64_t offset;
+    int32_t status;
+
+    if (mapper == NULL || out_value == NULL ||
+        (physical_address & 7u) != 0u) {
+        return -1;
+    }
+    table = agxw_kernel_uat_find_table(mapper, physical_address);
+    if (table == NULL) {
+        table = agxw_kernel_uat_import_table(mapper, physical_address);
+    }
+    if (table == NULL) {
+        return -1;
+    }
+    offset = physical_address - table->page.physical_address;
+    if (offset > UINT32_MAX ||
+        offset > NTASI_AGX_UAT_PAGE_SIZE - sizeof(uint64_t)) {
+        return -1;
+    }
+    status = mapper->ops.read64(mapper->ops.context, &table->page,
+                                (uint32_t)offset, out_value);
+    if (status != 0) {
+        mapper->platform_status = status;
+        return -1;
+    }
+    return 0;
+}
+
+static int agxw_kernel_uat_write64(void *context, uint64_t physical_address,
+                                    uint64_t value)
+{
+    struct agxw_kernel_uat_mapper *mapper =
+        (struct agxw_kernel_uat_mapper *)context;
+    struct agxw_kernel_uat_table *table;
+    uint64_t offset;
+    int32_t status;
+
+    if (mapper == NULL || (physical_address & 7u) != 0u) {
+        return -1;
+    }
+    table = agxw_kernel_uat_find_table(mapper, physical_address);
+    if (table == NULL) {
+        table = agxw_kernel_uat_import_table(mapper, physical_address);
+    }
+    if (table == NULL) {
+        return -1;
+    }
+    offset = physical_address - table->page.physical_address;
+    if (offset > UINT32_MAX ||
+        offset > NTASI_AGX_UAT_PAGE_SIZE - sizeof(uint64_t)) {
+        return -1;
+    }
+    status = mapper->ops.write64(mapper->ops.context, &table->page,
+                                 (uint32_t)offset, value);
+    if (status != 0) {
+        mapper->platform_status = status;
+        return -1;
+    }
+    return 0;
+}
+
+static int agxw_kernel_uat_alloc_page(void *context, unsigned level,
+                                      uint64_t *out_physical_address)
+{
+    struct agxw_kernel_uat_mapper *mapper =
+        (struct agxw_kernel_uat_mapper *)context;
+    struct agxw_kernel_uat_table *table;
+    struct agxw_kernel_uat_page page;
+    int32_t status;
+
+    if (mapper == NULL || out_physical_address == NULL || level < 2u ||
+        level > 3u) {
+        return -1;
+    }
+    table = agxw_kernel_uat_free_table_slot(mapper);
+    if (table == NULL) {
+        return -1;
+    }
+    agxw_kernel_uat_zero(&page, sizeof(page));
+    status = mapper->ops.allocate_page(mapper->ops.context, level, &page);
+    if (status != 0) {
+        mapper->platform_status = status;
+        return -1;
+    }
+    if (!agxw_kernel_uat_page_valid(&page) ||
+        agxw_kernel_uat_find_table(mapper, page.physical_address) != NULL) {
+        mapper->ops.free_page(mapper->ops.context, &page);
+        return -1;
+    }
+    table->page = page;
+    table->level = (uint8_t)level;
+    table->in_use = 1;
+    table->owned = 1;
+    mapper->table_count++;
+    *out_physical_address = page.physical_address;
+    return 0;
+}
+
+static void agxw_kernel_uat_free_page(void *context,
+                                      uint64_t physical_address)
+{
+    struct agxw_kernel_uat_mapper *mapper =
+        (struct agxw_kernel_uat_mapper *)context;
+    struct agxw_kernel_uat_table *table;
+
+    if (mapper == NULL) {
+        return;
+    }
+    table = agxw_kernel_uat_find_table(mapper, physical_address);
+    if (table == NULL || table->page.physical_address != physical_address ||
+        table->owned == 0u || table->level < 2u) {
+        return;
+    }
+    if (mapper->transaction_active != 0u) {
+        table->transaction_deferred_free = 1;
+        return;
+    }
+    agxw_kernel_uat_release_table(mapper, table);
+}
+
+static bool agxw_kernel_uat_owns_page(void *context,
+                                      uint64_t physical_address)
+{
+    struct agxw_kernel_uat_mapper *mapper =
+        (struct agxw_kernel_uat_mapper *)context;
+    struct agxw_kernel_uat_table *table;
+
+    if (mapper == NULL) {
+        return false;
+    }
+    table = agxw_kernel_uat_find_table(mapper, physical_address);
+    return table != NULL &&
+           table->page.physical_address == physical_address &&
+           table->owned != 0u;
+}
+
+static const struct ntasi_agx_uat_pt_ops agxw_kernel_uat_pt_ops = {
+    .read64 = agxw_kernel_uat_read64,
+    .write64 = agxw_kernel_uat_write64,
+    .alloc_page = agxw_kernel_uat_alloc_page,
+    .free_page = agxw_kernel_uat_free_page,
+    .owns_page = agxw_kernel_uat_owns_page,
+};
+
+static void agxw_kernel_uat_transaction_begin(
+    struct agxw_kernel_uat_mapper *mapper)
+{
+    uint32_t index;
+
+    mapper->transaction_active = 1;
+    mapper->platform_status = 0;
+    for (index = 0; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        struct agxw_kernel_uat_table *table = &mapper->tables[index];
+
+        if (table->in_use != 0u) {
+            table->transaction_existing = 1;
+            table->transaction_deferred_free = 0;
+        }
+    }
+}
+
+static void agxw_kernel_uat_transaction_commit(
+    struct agxw_kernel_uat_mapper *mapper)
+{
+    uint32_t index;
+
+    mapper->ops.sync_tlbi(mapper->ops.context);
+    for (index = 0; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        struct agxw_kernel_uat_table *table = &mapper->tables[index];
+
+        if (table->in_use == 0u) {
+            continue;
+        }
+        if (table->transaction_deferred_free != 0u) {
+            agxw_kernel_uat_release_table(mapper, table);
+        } else {
+            table->transaction_existing = 0;
+        }
+    }
+    mapper->transaction_active = 0;
+}
+
+static int agxw_kernel_uat_transaction_rollback(
+    struct agxw_kernel_uat_mapper *mapper,
+    struct ntasi_agx_uat_path_snapshot *journal, size_t journal_used)
+{
+    uint32_t index;
+    int restore_failed = 0;
+
+    while (journal_used != 0u) {
+        journal_used--;
+        if (ntasi_agx_uat_restore_path(
+                &agxw_kernel_uat_pt_ops, mapper,
+                &journal[journal_used]) != NTASI_AGX_UAT_OK) {
+            restore_failed = 1;
+        }
+    }
+    mapper->ops.sync_tlbi(mapper->ops.context);
+    if (restore_failed != 0) {
+        mapper->transaction_active = 0;
+        mapper->recovery_required = 1;
+        return AGXW_KERNEL_UAT_ERR_ROLLBACK;
+    }
+
+    for (index = 0; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+        struct agxw_kernel_uat_table *table = &mapper->tables[index];
+
+        if (table->in_use == 0u) {
+            continue;
+        }
+        if (table->transaction_existing == 0u) {
+            agxw_kernel_uat_release_table(mapper, table);
+        } else {
+            table->transaction_existing = 0;
+            table->transaction_deferred_free = 0;
+        }
+    }
+    mapper->transaction_active = 0;
+    return AGXW_KERNEL_UAT_OK;
+}
+
+static int agxw_kernel_uat_range_valid(
+    const struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    uint32_t page_count)
+{
+    uint64_t length =
+        (uint64_t)page_count * NTASI_AGX_UAT_PAGE_SIZE;
+
+    return page_count != 0u &&
+           (device_address & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) == 0u &&
+           device_address >= mapper->allowed_start &&
+           device_address < mapper->allowed_limit &&
+           length <= mapper->allowed_limit - device_address;
+}
+
+static int agxw_kernel_uat_ranges_overlap(
+    uint64_t first, uint32_t first_pages,
+    uint64_t second, uint32_t second_pages)
+{
+    uint64_t first_end = first +
+        (uint64_t)first_pages * NTASI_AGX_UAT_PAGE_SIZE;
+    uint64_t second_end = second +
+        (uint64_t)second_pages * NTASI_AGX_UAT_PAGE_SIZE;
+
+    return first < second_end && second < first_end;
+}
+
+static struct agxw_kernel_uat_mapping *agxw_kernel_uat_mapping_for_unmap(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    uint32_t page_count)
+{
+    uint32_t index;
+
+    for (index = 0; index < AGXW_KERNEL_UAT_MAX_MAPPINGS; index++) {
+        struct agxw_kernel_uat_mapping *mapping = &mapper->mappings[index];
+
+        if (mapping->in_use != 0u &&
+            mapping->device_address == device_address &&
+            mapping->page_count == page_count) {
+            return mapping;
+        }
+    }
+    return NULL;
+}
+
+static struct agxw_kernel_uat_mapping *agxw_kernel_uat_mapping_for_map(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    uint32_t page_count, int *out_conflict)
+{
+    struct agxw_kernel_uat_mapping *free_mapping = NULL;
+    uint32_t index;
+
+    *out_conflict = 0;
+    for (index = 0; index < AGXW_KERNEL_UAT_MAX_MAPPINGS; index++) {
+        struct agxw_kernel_uat_mapping *mapping = &mapper->mappings[index];
+
+        if (mapping->in_use == 0u) {
+            if (free_mapping == NULL) {
+                free_mapping = mapping;
+            }
+        } else if (agxw_kernel_uat_ranges_overlap(
+                       mapping->device_address, mapping->page_count,
+                       device_address, page_count)) {
+            *out_conflict = 1;
+            return NULL;
+        }
+    }
+    return free_mapping;
+}
+
+static int agxw_kernel_uat_mutate(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    const uint64_t *physical_pages, uint32_t page_count,
+    const struct ntasi_agx_uat_prot *protection,
+    struct ntasi_agx_uat_path_snapshot *journal, size_t journal_count,
+    int map)
+{
+    struct agxw_kernel_uat_mapping *mapping;
+    size_t journal_used = 0;
+    uint32_t index;
+    int core_status = NTASI_AGX_UAT_OK;
+    int mapping_conflict = 0;
+
+    if (mapper == NULL || journal == NULL ||
+        journal_count < (size_t)page_count ||
+        (map != 0 && (physical_pages == NULL || protection == NULL))) {
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    if (mapper->configured == 0u) {
+        return AGXW_KERNEL_UAT_ERR_NOT_CONFIGURED;
+    }
+    if (!agxw_kernel_uat_range_valid(
+            mapper, device_address, page_count)) {
+        return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    if (mapper->transaction_active != 0u ||
+        mapper->recovery_required != 0u) {
+        return mapper->recovery_required != 0u
+                   ? AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED
+                   : AGXW_KERNEL_UAT_ERR_STATE;
+    }
+    if (map != 0) {
+        for (index = 0; index < page_count; index++) {
+            if ((physical_pages[index] &
+                 (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
+                (physical_pages[index] >> 48) != 0u) {
+                return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+            }
+        }
+        mapping = agxw_kernel_uat_mapping_for_map(
+            mapper, device_address, page_count, &mapping_conflict);
+        if (mapping == NULL) {
+            return mapping_conflict != 0
+                       ? AGXW_KERNEL_UAT_ERR_CONFLICT
+                       : AGXW_KERNEL_UAT_ERR_NO_SPACE;
+        }
+    } else {
+        mapping = agxw_kernel_uat_mapping_for_unmap(
+            mapper, device_address, page_count);
+        if (mapping == NULL) {
+            return AGXW_KERNEL_UAT_ERR_NOT_FOUND;
+        }
+    }
+
+    agxw_kernel_uat_transaction_begin(mapper);
+    for (index = 0; index < page_count; index++) {
+        uint64_t virtual_address = device_address +
+            (uint64_t)index * NTASI_AGX_UAT_PAGE_SIZE;
+
+        core_status = ntasi_agx_uat_snapshot_path(
+            &ntasi_agx_uat_params_g13g14, &agxw_kernel_uat_pt_ops,
+            mapper, mapper->ttbr, virtual_address,
+            &journal[journal_used]);
+        journal_used++;
+        if (core_status != NTASI_AGX_UAT_OK) {
+            break;
+        }
+        if (map != 0) {
+            core_status = ntasi_agx_uat_map_page(
+                &ntasi_agx_uat_params_g13g14,
+                &agxw_kernel_uat_pt_ops, mapper, mapper->ttbr,
+                virtual_address, physical_pages[index], protection);
+        } else {
+            core_status = ntasi_agx_uat_unmap_page(
+                &ntasi_agx_uat_params_g13g14,
+                &agxw_kernel_uat_pt_ops, mapper, mapper->ttbr,
+                virtual_address);
+        }
+        if (core_status != NTASI_AGX_UAT_OK) {
+            break;
+        }
+    }
+
+    if (core_status != NTASI_AGX_UAT_OK) {
+        int rollback_status = agxw_kernel_uat_transaction_rollback(
+            mapper, journal, journal_used);
+
+        if (rollback_status != AGXW_KERNEL_UAT_OK) {
+            return rollback_status;
+        }
+        return mapper->platform_status != 0
+                   ? AGXW_KERNEL_UAT_ERR_PLATFORM
+                   : AGXW_KERNEL_UAT_ERR_CORE;
+    }
+
+    agxw_kernel_uat_transaction_commit(mapper);
+    if (map != 0) {
+        mapping->device_address = device_address;
+        mapping->page_count = page_count;
+        mapping->in_use = 1;
+        mapper->mapping_count++;
+    } else {
+        agxw_kernel_uat_zero(mapping, sizeof(*mapping));
+        mapper->mapping_count--;
+    }
+    return AGXW_KERNEL_UAT_OK;
+}
+
+int agxw_kernel_uat_map_pages(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    const uint64_t *physical_pages, uint32_t page_count,
+    const struct ntasi_agx_uat_prot *protection,
+    struct ntasi_agx_uat_path_snapshot *journal, size_t journal_count)
+{
+    return agxw_kernel_uat_mutate(
+        mapper, device_address, physical_pages, page_count, protection,
+        journal, journal_count, 1);
+}
+
+int agxw_kernel_uat_unmap_pages(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    uint32_t page_count, struct ntasi_agx_uat_path_snapshot *journal,
+    size_t journal_count)
+{
+    return agxw_kernel_uat_mutate(
+        mapper, device_address, NULL, page_count, NULL, journal,
+        journal_count, 0);
+}

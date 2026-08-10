@@ -56,7 +56,7 @@ static NTSTATUS AppleBcmWifiEvtPrepareHardwarePhysical(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WDFCMRESLIST ResourcesRaw,
     WDFCMRESLIST ResourcesTranslated);
 static VOID AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                                         BOOLEAN Flush);
+                                         BOOLEAN Flush, uint32_t Site);
 static NTSTATUS AppleBcmWifiStartInterruptDependentPhase(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
 static VOID AppleBcmWifiReleaseDartClient(
@@ -215,7 +215,8 @@ AppleBcmWifiSetTeardownStage(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                              enum apple_bcm_wifi_teardown_stage Stage)
 {
     Context->StartTelemetry.teardown_stage = (uint32_t)Stage;
-    AppleBcmWifiPublishTelemetry(Context, FALSE);
+    AppleBcmWifiPublishTelemetry(Context, FALSE,
+                                 APPLE_BCM_WIFI_PUBLISH_SITE_RELEASE_HARDWARE);
 }
 
 static VOID
@@ -269,7 +270,8 @@ AppleBcmWifiSetStage(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     default:
         break;
     }
-    AppleBcmWifiPublishTelemetry(Context, FALSE);
+    AppleBcmWifiPublishTelemetry(Context, FALSE,
+                                 APPLE_BCM_WIFI_PUBLISH_SITE_SET_STAGE);
 }
 
 /*
@@ -306,7 +308,7 @@ AppleBcmWifiBumpStartGeneration(VOID)
 
 static VOID
 AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                             BOOLEAN Flush)
+                             BOOLEAN Flush, uint32_t Site)
 {
     DECLARE_CONST_UNICODE_STRING(valueName, APPLE_BCM_WIFI_TELEMETRY_VALUE);
     WDFKEY key;
@@ -333,6 +335,7 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * So it is checked. A refusal costs one unpublished record and is counted
      * where the next reader will see it; the alternative costs the machine.
      */
+    Context->StartTelemetry.publish_count++;
     if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
         Context->StartTelemetry.publish_irql_refusals++;
         WIFI_LOG(DPFLTR_ERROR_LEVEL,
@@ -363,6 +366,38 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     Context->StartTelemetry.chip_id = Context->ChipCommonId;
     Context->StartTelemetry.window_readback_mismatches =
         (uint32_t)Context->Hardware.WindowReadbackMismatches;
+    /*
+     * MSGBUF COUNTERS (0.53.0.0). Copied HERE, at publish time, and nowhere
+     * else. They are Interlocked LONGs on the hardware block because every
+     * one of them is incremented from a path that reaches DISPATCH_LEVEL, and
+     * this function is the only place in the driver guaranteed to be at
+     * PASSIVE_LEVEL -- it enforces that itself, a few lines above. Copying
+     * here is what lets AppleBcmWifiHwServiceRings() remain a pure stamper
+     * that never publishes.
+     *
+     * Every one of these has a real setter. There is no field in this block
+     * that is declared and then only ever read.
+     */
+    Context->StartTelemetry.doorbell_writes =
+        (uint32_t)Context->Hardware.DoorbellWrites;
+    Context->StartTelemetry.doorbell_attempts =
+        (uint32_t)Context->Hardware.DoorbellAttempts;
+    Context->StartTelemetry.doorbell_completions =
+        (uint32_t)Context->Hardware.DoorbellCompletions;
+    Context->StartTelemetry.submit_site_entries =
+        (uint32_t)Context->Hardware.SubmitSiteEntries;
+    Context->StartTelemetry.service_rings_passes =
+        (uint32_t)Context->Hardware.ServiceRingsPasses;
+    Context->StartTelemetry.service_rings_messages =
+        (uint32_t)Context->Hardware.ServiceRingsMessages;
+    Context->StartTelemetry.service_rings_sweeps =
+        (uint32_t)Context->Hardware.ServiceRingsSweeps;
+    Context->StartTelemetry.poll_service_passes =
+        (uint32_t)Context->Hardware.PollServicePasses;
+    Context->StartTelemetry.poll_service_messages =
+        (uint32_t)Context->Hardware.PollServiceMessages;
+    Context->StartTelemetry.drain_collisions =
+        (uint32_t)Context->Hardware.DrainCollisions;
     if (Context->OtpIdentity.wifi_module[0] != '\0') {
         RtlCopyMemory(Context->StartTelemetry.wifi_module,
                      Context->OtpIdentity.wifi_module,
@@ -392,6 +427,42 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 status);
         return;
     }
+    /*
+     * THE SITE IS STAMPED HERE, INSIDE THE PUBLISH, AFTER THE KEY IS OPEN AND
+     * IMMEDIATELY BEFORE THE BYTES GO OUT. That ordering is the whole point:
+     * the image on disk names the call site that produced IT, so a reader can
+     * always tell where the boundary between measured and unmeasured falls in
+     * the record they are holding. Stamping it at the call site instead would
+     * leave the previous site's value in any record a refusal produced.
+     */
+    Context->StartTelemetry.publish_last_site = Site;
+    /*
+     * THE TRAJECTORY, NOT JUST THE ENDPOINT (0.55.0.0). A shift register:
+     * oldest falls off the front, newest is always the last byte. gen 96's
+     * publish_count of 25 was a number with no shape -- normal for a start
+     * that stamps eight stages, seven download steps and six teardown stages,
+     * and indistinguishable from a loop. The order tells them apart.
+     */
+    {
+        uint8_t *head = Context->StartTelemetry.publish_site_history;
+        uint8_t *tail = Context->StartTelemetry.publish_site_history_ext;
+        /*
+         * One 32-entry sequence stored as two contiguous 16-byte halves --
+         * appended rather than widened, because this record appends and never
+         * inserts. Shifted half by half so every index stays inside its own
+         * declared array: walking off the end of the first one would be
+         * undefined behaviour that happens to work, which is not a thing this
+         * driver gets to rely on.
+         */
+        uint8_t carry = tail[0];
+
+        RtlMoveMemory(&head[0], &head[1],
+                      APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT - 1u);
+        head[APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT - 1u] = carry;
+        RtlMoveMemory(&tail[0], &tail[1],
+                      APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT - 1u);
+        tail[APPLE_BCM_WIFI_PUBLISH_HISTORY_SPLIT - 1u] = (uint8_t)Site;
+    }
     status = WdfRegistryAssignValue(key, &valueName, REG_BINARY,
                                     (ULONG)sizeof(Context->StartTelemetry),
                                     &Context->StartTelemetry);
@@ -401,6 +472,90 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 "(0x%08lx)\n",
                 status);
     }
+
+    /*
+     * ==================================================================
+     * THE RETRY STORM DESTROYS THE RECORD THAT MATTERS. MIRROR IT.
+     * ==================================================================
+     *
+     * MEASURED 2026-08-06: generation 93 is the only start that has ever
+     * reached the msgbuf layer. It never returned, PnP tore the devnode down
+     * and retried, and generations 94, 95 and 96 each overwrote this single
+     * registry value in turn. By the time anyone could look at 93 a second
+     * time it was gone.
+     *
+     * That is not bad luck, it is the shape of the problem: on a device PnP
+     * retries after every failure, the informative run is ALWAYS the first
+     * one, and the first one is ALWAYS the one destroyed. Every diagnosis
+     * from here has to survive the retries that follow it.
+     *
+     * So the same bytes go to one of four generation-keyed slots as well.
+     * Four consecutive starts survive in full, and a storm becomes four
+     * complete records rather than one wreck plus three overwrites.
+     *
+     * ON EVERY PUBLISH, not only terminal ones -- generation 93 never reached
+     * a terminal publish at all, so a mirror that only ran at the end would
+     * have preserved exactly nothing about the one run that mattered.
+     *
+     * Under the SAME already-open key: one extra value assignment, no extra
+     * open, close or flush. 0.53 added a thousand config-space window moves
+     * to the path it was measuring and that is very likely why generation 93
+     * stopped where it did; this driver does not get to make that mistake
+     * twice.
+     *
+     * Best-effort throughout. A slot that cannot be written is logged and
+     * ignored: a diagnostic that can fail a start is worse than no
+     * diagnostic.
+     */
+    {
+        /* Built with RtlInitUnicodeString rather than RTL_CONSTANT_STRING:
+         * that macro divides sizeof(array) by sizeof(a type-check call) and
+         * clang rejects the idiom under -Wsizeof-array-div, which this build
+         * compiles as an error. */
+        static const PCWSTR slotNames[APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT] = {
+            L"AppleBcmWifiStartTelemetryGen00",
+            L"AppleBcmWifiStartTelemetryGen01",
+            L"AppleBcmWifiStartTelemetryGen02",
+            L"AppleBcmWifiStartTelemetryGen03",
+            L"AppleBcmWifiStartTelemetryGen04",
+            L"AppleBcmWifiStartTelemetryGen05",
+            L"AppleBcmWifiStartTelemetryGen06",
+            L"AppleBcmWifiStartTelemetryGen07",
+            L"AppleBcmWifiStartTelemetryGen08",
+            L"AppleBcmWifiStartTelemetryGen09",
+            L"AppleBcmWifiStartTelemetryGen10",
+            L"AppleBcmWifiStartTelemetryGen11",
+            L"AppleBcmWifiStartTelemetryGen12",
+            L"AppleBcmWifiStartTelemetryGen13",
+            L"AppleBcmWifiStartTelemetryGen14",
+            L"AppleBcmWifiStartTelemetryGen15",
+            L"AppleBcmWifiStartTelemetryGen16",
+            L"AppleBcmWifiStartTelemetryGen17",
+            L"AppleBcmWifiStartTelemetryGen18",
+            L"AppleBcmWifiStartTelemetryGen19",
+            L"AppleBcmWifiStartTelemetryGen20",
+            L"AppleBcmWifiStartTelemetryGen21",
+            L"AppleBcmWifiStartTelemetryGen22",
+            L"AppleBcmWifiStartTelemetryGen23",
+        };
+        ULONG slot = (ULONG)(Context->StartTelemetry.start_generation %
+                             APPLE_BCM_WIFI_TELEMETRY_SLOT_COUNT);
+        UNICODE_STRING slotName;
+        NTSTATUS slotStatus;
+
+        RtlInitUnicodeString(&slotName, slotNames[slot]);
+        slotStatus =
+            WdfRegistryAssignValue(key, &slotName, REG_BINARY,
+                                   (ULONG)sizeof(Context->StartTelemetry),
+                                   &Context->StartTelemetry);
+
+        if (!NT_SUCCESS(slotStatus))
+            WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                     "generation slot %lu not written (0x%08lx); the live "
+                     "record still landed\n",
+                     slot, slotStatus);
+    }
+
     if (Flush) {
         WDFKEY flushKey = key;
         HANDLE rawHandle = WdfRegistryWdmGetHandle(flushKey);
@@ -422,7 +577,26 @@ AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 VOID
 AppleBcmWifiHwPublishTelemetryNow(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
-    AppleBcmWifiPublishTelemetry(Context, TRUE);
+    AppleBcmWifiPublishTelemetry(Context, TRUE,
+                                 APPLE_BCM_WIFI_PUBLISH_SITE_HARDWARE_PROBE);
+}
+
+/*
+ * The same publish, naming its own site -- and optionally skipping ZwFlushKey.
+ *
+ * SKIPPING THE FLUSH IS NOT A SHORTCUT. A synchronous hive flush inside a PnP
+ * start callback is itself a hazard, and 0.53 gen 93 could not rule out that
+ * its single new flush was where execution stopped. The value still reaches
+ * the registry; only the forced write-through is skipped, and on a machine
+ * that stays alive -- which this one now does -- the lazy write lands. Use
+ * Flush = TRUE only where the record may genuinely be this machine's last
+ * words.
+ */
+VOID
+AppleBcmWifiHwPublishTelemetryAtSite(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                     uint32_t Site, BOOLEAN Flush)
+{
+    AppleBcmWifiPublishTelemetry(Context, Flush, Site);
 }
 
 /* ==========================================================================
@@ -1627,7 +1801,8 @@ AppleBcmWifiEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
      */
     if (NT_SUCCESS(status) && context->SyntheticDevice)
         AppleBcmWifiSetStage(context, APPLE_BCM_WIFI_STAGE_COMPLETE, status);
-    AppleBcmWifiPublishTelemetry(context, TRUE);
+    AppleBcmWifiPublishTelemetry(
+        context, TRUE, APPLE_BCM_WIFI_PUBLISH_SITE_PREPARE_HARDWARE_END);
     return status;
 }
 
@@ -2065,7 +2240,8 @@ AppleBcmWifiEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     context->StartTelemetry.d0_attach_status = (int32_t)status;
     context->StartTelemetry.d0_attach_complete = NT_SUCCESS(status) ? 1u : 0u;
     context->StartTelemetry.terminal_status = (int32_t)status;
-    AppleBcmWifiPublishTelemetry(context, TRUE);
+    AppleBcmWifiPublishTelemetry(context, TRUE,
+                                 APPLE_BCM_WIFI_PUBLISH_SITE_D0_ENTRY_ATTACH);
     if (!NT_SUCCESS(status)) {
         WIFI_LOG(DPFLTR_ERROR_LEVEL,
                  "native attach reset in D0Entry failed (0x%08lx)\n", status);
@@ -2329,11 +2505,13 @@ AppleBcmWifiEvtD0EntryPostInterruptsEnabled(WDFDEVICE Device,
         AppleBcmWifiStopPollTimer(context);
         AppleBcmWifiHwStop(context);
         context->StartTelemetry.terminal_status = (int32_t)status;
-        AppleBcmWifiPublishTelemetry(context, TRUE);
+        AppleBcmWifiPublishTelemetry(context, TRUE,
+                                     APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_FAILED);
         return status;
     }
     AppleBcmWifiSetStage(context, APPLE_BCM_WIFI_STAGE_COMPLETE, status);
-    AppleBcmWifiPublishTelemetry(context, TRUE);
+    AppleBcmWifiPublishTelemetry(context, TRUE,
+                                 APPLE_BCM_WIFI_PUBLISH_SITE_D0_POST_COMPLETE);
     return STATUS_SUCCESS;
 }
 

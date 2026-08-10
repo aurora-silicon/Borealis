@@ -283,7 +283,7 @@ AgxkmdHeapEnsureNodeCapacity(
 {
     uint32_t required[NTASI_AGX_HEAP_CLASS_COUNT];
     PAGXKMD_HEAP_RUNTIME runtime;
-    BOOLEAN flushRequired = FALSE;
+    bool flushRequired = false;
     NTSTATUS status;
 
     RtlZeroMemory(required, sizeof(required));
@@ -312,18 +312,8 @@ AgxkmdHeapEnsureNodeCapacity(
         status = STATUS_DEVICE_NOT_READY;
         goto done;
     }
-    for (uint32_t heapClass = NTASI_AGX_HEAP_PRIVATE;
-         heapClass <= NTASI_AGX_HEAP_GPU_RO; heapClass++) {
-        const struct ntasi_agx_heap *heap = &runtime->Set.heaps[heapClass];
-        uint32_t used = heap->active_count + heap->quarantine_count;
-        uint32_t freeNodes = used <= NTASI_AGX_HEAP_MAX_NODES ?
-            NTASI_AGX_HEAP_MAX_NODES - used : 0;
-
-        if (required[heapClass] > freeNodes &&
-            heap->quarantine_count != 0)
-            flushRequired = TRUE;
-    }
-    status = STATUS_SUCCESS;
+    status = AgxkmdHeapStatus(ntasi_agx_heap_garbage_flush_required(
+        &runtime->Set, required, &flushRequired));
 done:
     WdfWaitLockRelease(Dev->HeapLock);
     if (!NT_SUCCESS(status) || !flushRequired)

@@ -98,7 +98,7 @@ class BootChainloadRetryTests(unittest.TestCase):
         self.assertEqual(result[0]["outcome"], "windows")
         self.assertEqual(callback_status[0]["state"], "recovering")
 
-    def test_retry_classification_is_pre_mu_nonzero_and_one_shot_only(self):
+    def test_retry_classification_is_pre_mu_nonzero_and_bounded(self):
         marker = "Chainload failed twice after the confirmed USB cycle"
         process = SimpleNamespace(pid=101)
 
@@ -115,6 +115,14 @@ class BootChainloadRetryTests(unittest.TestCase):
 
         manager = self.manager()
         manager.run.attempt = 2
+        self.assertTrue(manager._begin_chainload_transport_retry(
+            process, 1, marker, self.spec()
+        ))
+        self.assertEqual(manager.run.detail["retry_attempt"], 3)
+        self.assertEqual(manager.run.detail["max_attempts"], 3)
+
+        manager = self.manager()
+        manager.run.attempt = 3
         self.assertFalse(manager._begin_chainload_transport_retry(
             process, 1, marker, self.spec()
         ))
@@ -143,9 +151,26 @@ class BootChainloadRetryTests(unittest.TestCase):
                 )
         manager._spawn_locked.assert_not_called()
 
-        manager.run.attempt = 2
+        manager.run.attempt = 3
         with self.assertRaisesRegex(RuntimeError, "already consumed"):
             manager.retry_chainload_transport(101, self.spec())
+
+    def test_second_recovery_reuses_root_run_and_launches_attempt_three(self):
+        manager = self.manager()
+        manager.run.state = "recovering"
+        manager.run.attempt = 2
+        manager.run.pid = 202
+        manager._process = SimpleNamespace(pid=202, poll=lambda: 1)
+        manager._spawn_locked = Mock(return_value={
+            "state": "launching", "root_pid": 101, "attempt": 3,
+        })
+
+        with patch("auroradbg.boot.external_proxy_owners", return_value=[]):
+            result = manager.retry_chainload_transport(101, self.spec())
+
+        self.assertEqual(result["root_pid"], 101)
+        self.assertEqual(result["attempt"], 3)
+        manager._spawn_locked.assert_called_once_with(self.spec(), attempt=3)
 
     def test_service_recovery_uses_managed_proxy_then_relaunches(self):
         service = AuroraService.__new__(AuroraService)

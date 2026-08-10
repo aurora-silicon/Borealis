@@ -48,7 +48,8 @@ index e62c22b..29d4455 100644
 @@ -422,6 +422,108 @@ win_get_params(struct agx_device *dev, void *buf, size_t size)
     return get_param.size;
  }
-
+-
++
 +/*
 + * Ask the KMD what firmware work item it actually materialized from the last
 + * submission, and whether the addresses that dispatch depends on resolve.
@@ -154,10 +155,11 @@ index e62c22b..29d4455 100644
  static int
  win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             struct agx_submit_virt *virt)
-@@ -454,6 +556,9 @@ win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -454,5 +556,8 @@ win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
     if (submit_log)
        fprintf(stderr, "NTAGX_SUBMIT: ioctl returned %d\n", submit_ret);
-
+-
++
 +   if (submit_ret == 0)
 +      ntagx_submit_verify(dev);
 +

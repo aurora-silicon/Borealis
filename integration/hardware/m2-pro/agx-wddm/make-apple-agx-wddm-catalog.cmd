@@ -9,6 +9,12 @@ if not exist "%MEDIA%NTASI-APPLE-AGX-WDDM-STAGE.TAG" exit /b 21
 if not exist "%MEDIA%package\AppleAgxWddm.inf" exit /b 22
 if not exist "%MEDIA%package\AppleAgxWddm.sys" exit /b 23
 if not exist "%MEDIA%package\AppleAgxWddm.cdf" exit /b 24
+rem The CDF hashes the complete render bundle. MakeCat must see every member.
+if not exist "%MEDIA%package\AuroraD3D11Triton.dll" exit /b 30
+if not exist "%MEDIA%package\dxvk_d3d11.dll" exit /b 31
+if not exist "%MEDIA%package\dxvk_dxgi.dll" exit /b 32
+if not exist "%MEDIA%package\vulkan_asahi.dll" exit /b 33
+if not exist "%MEDIA%package\asahi_d3dkmt_icd.json" exit /b 34
 if not exist "%MEDIA%makecat\makecat.exe" exit /b 25
 if not exist "%MEDIA%signing\signtool.exe" exit /b 26
 if not exist "%MEDIA%signing\OEM_Test_Cert_2017.pfx" exit /b 27

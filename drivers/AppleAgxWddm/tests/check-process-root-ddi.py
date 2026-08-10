@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Structural gates for process identity and VidMm-root ownership."""
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = (ROOT / "km" / "AppleAgxWddm.c").read_text()
+DEVICE = (ROOT / "km" / "AppleAgxWddmDevice.c").read_text()
+PAGING = (ROOT / "km" / "AppleAgxWddmPaging.c").read_text()
+PROCESS = (ROOT / "km" / "AppleAgxWddmProcess.c").read_text()
+UAT = (ROOT / "core" / "agxw_uat_backend.c").read_text()
+KM_UAT = (ROOT / "km" / "AppleAgxWddmUat.c").read_text()
+QUEUE = (ROOT / "km" / "AppleAgxWddmQueue.c").read_text()
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise SystemExit(f"process-root-ddi: FAIL: {message}")
+
+
+for name in (
+    "CreateProcess",
+    "DestroyProcess",
+    "GetRootPageTableSize",
+    "SetRootPageTable",
+):
+    require(f"init.DxgkDdi{name} = Agxw{name};" in DRIVER,
+            f"{name} is not registered")
+
+require("pArgs->NumPasid != 1u" in PROCESS and
+        "pArgs->pPasid != NULL ? pArgs->pPasid[0] : 0u" in PROCESS and
+        "pArgs->NumPasid != 1u || pArgs->pPasid == NULL" not in PROCESS,
+        "single-adapter implicit-PASID identity is not pinned")
+require("AgxwProcessFindLocked" in PROCESS and
+        "if ((HANDLE)process == ProcessHandle)" in PROCESS,
+        "opaque process handles are dereferenced before list validation")
+require("*SystemProcessOwner = (process->Flags & 0x1u) != 0u" in PROCESS and
+        "SystemProcessOwner == SystemDevice" not in PROCESS and
+        "SystemProcessOwner != SystemDevice" not in PROCESS,
+        "system-process ownership is not captured independently of device kind")
+require("slot->description.process_cookie" in PROCESS and
+        "return STATUS_DEVICE_BUSY;" in PROCESS,
+        "DestroyProcess can free a live VM process_cookie")
+destroy_process = PROCESS[PROCESS.index("NTSTATUS AgxwDestroyProcess"):
+                          PROCESS.index("SIZE_T AgxwGetRootPageTableSize")]
+require("AgxwReleasePageTableShadowsForProcessLocked(" in destroy_process and
+        destroy_process.index("slot->description.process_cookie") <
+        destroy_process.index("AgxwReleasePageTableShadowsForProcessLocked(") <
+        destroy_process.index("process->Magic = 0u;"),
+        "DestroyProcess does not retire table twins after VM checks and before free")
+require("AgxwProcessRootSnapshotLocked(" in PROCESS and
+        "process->RootPhysicalAddress" in PROCESS and
+        "process->RootEntries != expected_entries" in PROCESS,
+        "a later device cannot safely adopt its process GPU-VA root")
+require("AgxwProcessRootPublishFromPagingLocked(" in PROCESS and
+        "Update->PageTableLevel == 2u" in PAGING and
+        "table_shadow->HardwarePhysicalAddress.QuadPart" in PAGING and
+        "AgxwProcessRootPublishFromPagingLocked(" in PAGING,
+        "the CPU_VIRTUAL root update does not publish its AGX hardware twin")
+require("AgxwEnsureUserUatConfiguredLocked(Device)" in QUEUE and
+        "agxw_uat_backend_context_set_root(" in KM_UAT and
+        "AgxwProcessRootSnapshotLocked(" in KM_UAT,
+        "queue creation does not bind a later D3DKMT device to the process root")
+create_device = DEVICE.index("NTSTATUS AgxwCreateDevice")
+require("AgxwProcessDeviceCompatible" in DEVICE and
+        DEVICE.index("AgxwDeviceLock(adapter);", create_device) <
+        DEVICE.index("AgxwProcessDeviceCompatible", create_device),
+        "CreateDevice does not validate process identity at its locked commit")
+
+resolver = PROCESS.index("AgxwResolveContextVmId")
+lock_after_resolver = PROCESS.index("AgxwProcessLock(adapter);", resolver)
+require(resolver < lock_after_resolver,
+        "SetRoot calls the locking context resolver while DeviceLock is held")
+require("pSetPageTable->NumEntries != root_entries" in PROCESS and
+        "Address->Padding == 0u" in PROCESS and
+        "agxw_root_page_table_address_validate(" in PROCESS and
+        "root_physical & (AGXW_PAGE_SIZE - 1u)" in PROCESS,
+        "VidMm root geometry/physical-address validation is incomplete")
+require("agxw_uat_backend_context_set_root(" in PROCESS,
+        "SetRoot does not publish VidMm's root into the resolved ASID")
+require("backend->ops.publish(" in UAT and
+        UAT.index("backend->ops.publish(", UAT.index(
+            "int agxw_uat_backend_context_set_root")) <
+        UAT.index("context->root.physical_address = root_physical_address"),
+        "portable root replacement mutates ownership before publication")
+
+require("AgxwProcessHandleValid(Adapter, Flush->hProcess)" in PAGING and
+        "slot->description.process_cookie" in PAGING,
+        "FLUSH_TLB is not filtered by its KMD process handle")
+require("context.root_owned == 0u" in PAGING and
+        "root_physical" in PAGING and
+        "AgxwResolveGpuPhysicalAddressLocked" in PAGING,
+        "FLUSH_TLB can invalidate an ASID not bound to the exact VidMm root")
+require("UserUat.contexts[index]" not in PAGING,
+        "the old broad all-ASID flush survived")
+paging_ready = PAGING[
+    PAGING.index("static BOOLEAN AgxwPagingAdapterReady"):
+    PAGING.index("static BOOLEAN AgxwPagingRootAddressValid")
+]
+build_paging = PAGING[PAGING.index("NTSTATUS AgxwBuildPagingBuffer"):]
+require("PagingPoisoned" not in paging_ready and
+        "PagingPoisoned" not in build_paging,
+        "a SetRoot failure can deadlock VidMm by disabling paging DDIs")
+
+print("process-root-ddi: OK (18 checks)")

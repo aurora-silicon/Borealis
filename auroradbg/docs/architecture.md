@@ -115,6 +115,16 @@ proxy ownership. VDM is reserved for an unusable resident proxy after normal
 recovery has failed; ABG may use the protocol-compatible legacy socket only as
 an explicitly reported migration backend.
 
+The integrated helper's first boot-recovery attempt is `recover-reboot`. Its
+only target-side action is the same normal reboot. If the local HPM controller
+was inherited already wedged in DBMa, the helper tries to leave DBMa and may
+issue exactly one local `Gaid` reset before re-unlocking and retrying that
+normal reboot. It cannot select serial, debug-USB, DFU, or Recovery Mode. A
+second boot-recovery attempt is plain `reboot`, so a single boot-recovery cycle
+cannot loop local controller resets. The legacy migration helper remains plain
+`reboot` only. Helper IPC and reconnect waits use at most five-second poll
+slices, and the number and total duration of recovery attempts are bounded.
+
 The compact m1n1 preload also owns the Windows boot-storage compatibility
 boundary. It masks xHCI static-stream capability on both guest aliases and
 applies the exact-image-guarded UASPStor Full64 DMA correction before device

@@ -37,6 +37,23 @@ static int match_memory(const struct asi_disp_dcp_memory_resource *resource)
     return -1;
 }
 
+static int ranges_overlap(
+    const struct asi_disp_dcp_memory_resource *left,
+    const struct asi_disp_dcp_memory_resource *right)
+{
+    uint64_t left_end;
+    uint64_t right_end;
+
+    if (left->length == 0 || right->length == 0 ||
+        left->start > UINT64_MAX - left->length ||
+        right->start > UINT64_MAX - right->length) {
+        return 1;
+    }
+    left_end = left->start + left->length;
+    right_end = right->start + right->length;
+    return left->start < right_end && right->start < left_end;
+}
+
 int asi_disp_dcp_resources_validate(
     const struct asi_disp_dcp_memory_resource *memory, size_t memory_count,
     const uint32_t *interrupts, size_t interrupt_count,
@@ -50,7 +67,8 @@ int asi_disp_dcp_resources_validate(
         (interrupt_count != 0 && interrupts == NULL)) {
         return ASI_DISP_DCP_RESOURCE_ERR_ARGUMENT;
     }
-    if (memory_count != ASI_DISP_DCP_RESOURCE_COUNT ||
+    if ((memory_count != ASI_DISP_DCP_RESOURCE_COUNT &&
+         memory_count != ASI_DISP_DCP_MEMORY_RESOURCE_COUNT) ||
         (interrupt_count != 0 &&
          interrupt_count != ASI_DISP_DCP_INTERRUPT_COUNT)) {
         return ASI_DISP_DCP_RESOURCE_ERR_COUNT;
@@ -58,11 +76,39 @@ int asi_disp_dcp_resources_validate(
     memset(inventory, 0, sizeof(*inventory));
     for (index = 0; index < memory_count; index++) {
         int role = match_memory(&memory[index]);
-        if (role < 0 || memory_seen[(size_t)role] != 0) {
+        if (role < 0) {
+            size_t expected;
+
+            if (memory_count != ASI_DISP_DCP_MEMORY_RESOURCE_COUNT ||
+                inventory->boot_framebuffer_present ||
+                memory[index].length == 0 ||
+                memory[index].start > UINT64_MAX - memory[index].length) {
+                return ASI_DISP_DCP_RESOURCE_ERR_MEMORY;
+            }
+            for (expected = 0; expected < ASI_DISP_DCP_RESOURCE_COUNT;
+                 expected++) {
+                if (ranges_overlap(&memory[index], &expected_memory[expected])) {
+                    return ASI_DISP_DCP_RESOURCE_ERR_MEMORY;
+                }
+            }
+            inventory->boot_framebuffer = memory[index];
+            inventory->boot_framebuffer_present = 1;
+            continue;
+        }
+        if (memory_seen[(size_t)role] != 0) {
             return ASI_DISP_DCP_RESOURCE_ERR_MEMORY;
         }
         memory_seen[(size_t)role] = 1;
         inventory->memory[(size_t)role] = memory[index];
+    }
+    for (index = 0; index < ASI_DISP_DCP_RESOURCE_COUNT; index++) {
+        if (memory_seen[index] == 0) {
+            return ASI_DISP_DCP_RESOURCE_ERR_MEMORY;
+        }
+    }
+    if (memory_count == ASI_DISP_DCP_MEMORY_RESOURCE_COUNT &&
+        !inventory->boot_framebuffer_present) {
+        return ASI_DISP_DCP_RESOURCE_ERR_MEMORY;
     }
     if (interrupt_count == 0) {
         inventory->polling_only = 1;
@@ -89,4 +135,20 @@ int asi_disp_dcp_resources_validate(
     }
     inventory->interrupts_ready = 1;
     return ASI_DISP_DCP_RESOURCE_OK;
+}
+
+int asi_disp_boot_framebuffer_matches(
+    const struct asi_disp_dcp_resource_inventory *inventory,
+    uint64_t physical_address, uint32_t pitch, uint32_t height)
+{
+    uint64_t required;
+
+    if (inventory == NULL || !inventory->boot_framebuffer_present ||
+        pitch == 0 || height == 0 ||
+        (uint64_t)pitch > UINT64_MAX / (uint64_t)height) {
+        return 0;
+    }
+    required = (uint64_t)pitch * (uint64_t)height;
+    return inventory->boot_framebuffer.start == physical_address &&
+           inventory->boot_framebuffer.length >= required;
 }

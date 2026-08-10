@@ -190,6 +190,230 @@ AuroraSetTextFilterSize(D3D10DDI_HDEVICE hDevice, UINT Width, UINT Height)
     (void)Height;
 }
 
+/* ---------------------------------------------------------------------------
+ * Store-only state objects: blend, depth-stencil, rasterizer, sampler.
+ *
+ * WHY THESE FOUR, AND WHY NOW.  MEASURED (2026-08-06, real guest and WinPE
+ * QEMU, identically): after this driver's pfnCreateDevice returns S_OK, the
+ * 26200 runtime calls exactly 8 trapped device functions and then reports
+ * DXGI_ERROR_DEVICE_REMOVED.  8 = 4 x (CalcPrivate*Size + Create*) matches the
+ * runtime constructing its default state objects.  See README §1.6.8.
+ *
+ * A state object without a backend is genuinely just storage: the DDI hands
+ * the desc back at every Set*, so recording that the object exists -- with a
+ * signature so a stale handle is detectable -- is the complete store-only
+ * implementation, not a fake.  What a backend later adds is *translation* of
+ * the desc, not existence.
+ *
+ * The paired pfnDestroy* entries are implemented alongside, as the pairing
+ * rule in aurora_trap.c requires: a silent destroy trap is only correct while
+ * its constructor is also a trap.
+ * ------------------------------------------------------------------------- */
+
+#define AURORA_STATEOBJ_SIGNATURE 0x4f545341u   /* 'ASTO' */
+
+enum aurora_stateobj_kind {
+    AURORA_STATEOBJ_BLEND = 1,
+    AURORA_STATEOBJ_DEPTHSTENCIL,
+    AURORA_STATEOBJ_RASTERIZER,
+    AURORA_STATEOBJ_SAMPLER
+};
+
+typedef struct AuroraStateObject {
+    UINT32 Signature;
+    UINT32 Kind;
+} AuroraStateObject;
+
+static SIZE_T
+AuroraStateObjectSize(void)
+{
+    uint64_t size = aurora_umd_size_align(sizeof(AuroraStateObject));
+
+    return (size == AURORA_UMD_SIZE_INVALID)
+        ? sizeof(AuroraStateObject) : (SIZE_T)size;
+}
+
+static VOID
+AuroraStateObjectInit(D3D10DDI_HDEVICE hDevice, void *pDrvPrivate,
+                      UINT32 kind, const char *what)
+{
+    AuroraStateObject *pObj = pDrvPrivate;
+
+    (void)what;
+    AURORA_UMD_DIAG_TRACE(what, kind);
+
+    if (pObj == NULL) {
+        AuroraUmdReportError(hDevice, E_INVALIDARG);
+        return;
+    }
+    pObj->Signature = AURORA_STATEOBJ_SIGNATURE;
+    pObj->Kind      = kind;
+}
+
+static VOID
+AuroraStateObjectDestroy(void *pDrvPrivate, UINT32 kind)
+{
+    AuroraStateObject *pObj = pDrvPrivate;
+
+    if (pObj == NULL || pObj->Signature != AURORA_STATEOBJ_SIGNATURE ||
+        pObj->Kind != kind)
+        return;             /* not ours / already gone: nothing to release */
+    pObj->Signature = 0;
+    pObj->Kind      = 0;
+}
+
+/* Blend.  NOTE the width split: the D3D10 table takes D3D10_DDI_BLEND_DESC,
+ * the D3D11 table takes the D3D10_1 per-RT desc (PFND3D10_1DDI_CREATEBLENDSTATE
+ * in the header's D3D11DDI_DEVICEFUNCS).  Store-only ignores the desc either
+ * way, but the pointer types differ, so each table gets its own entry. */
+static SIZE_T APIENTRY
+AuroraCalcPrivateBlendStateSize10(D3D10DDI_HDEVICE hDevice,
+                                  CONST D3D10_DDI_BLEND_DESC *pDesc)
+{
+    (void)hDevice; (void)pDesc;
+    return AuroraStateObjectSize();
+}
+
+static VOID APIENTRY
+AuroraCreateBlendState10(D3D10DDI_HDEVICE hDevice,
+                         CONST D3D10_DDI_BLEND_DESC *pDesc,
+                         D3D10DDI_HBLENDSTATE hBlendState,
+                         D3D10DDI_HRTBLENDSTATE hRTBlendState)
+{
+    (void)pDesc; (void)hRTBlendState;
+    AuroraStateObjectInit(hDevice, hBlendState.pDrvPrivate,
+                          AURORA_STATEOBJ_BLEND, "CreateBlendState10");
+}
+
+static SIZE_T APIENTRY
+AuroraCalcPrivateBlendStateSize10_1(D3D10DDI_HDEVICE hDevice,
+                                    CONST D3D10_1_DDI_BLEND_DESC *pDesc)
+{
+    (void)hDevice; (void)pDesc;
+    return AuroraStateObjectSize();
+}
+
+static VOID APIENTRY
+AuroraCreateBlendState10_1(D3D10DDI_HDEVICE hDevice,
+                           CONST D3D10_1_DDI_BLEND_DESC *pDesc,
+                           D3D10DDI_HBLENDSTATE hBlendState,
+                           D3D10DDI_HRTBLENDSTATE hRTBlendState)
+{
+    (void)pDesc; (void)hRTBlendState;
+    AuroraStateObjectInit(hDevice, hBlendState.pDrvPrivate,
+                          AURORA_STATEOBJ_BLEND, "CreateBlendState10_1");
+}
+
+static VOID APIENTRY
+AuroraDestroyBlendState(D3D10DDI_HDEVICE hDevice,
+                        D3D10DDI_HBLENDSTATE hBlendState)
+{
+    (void)hDevice;
+    AuroraStateObjectDestroy(hBlendState.pDrvPrivate, AURORA_STATEOBJ_BLEND);
+}
+
+/* Depth-stencil state. */
+static SIZE_T APIENTRY
+AuroraCalcPrivateDepthStencilStateSize(D3D10DDI_HDEVICE hDevice,
+                                       CONST D3D10_DDI_DEPTH_STENCIL_DESC *pDesc)
+{
+    (void)hDevice; (void)pDesc;
+    return AuroraStateObjectSize();
+}
+
+static VOID APIENTRY
+AuroraCreateDepthStencilState(D3D10DDI_HDEVICE hDevice,
+                              CONST D3D10_DDI_DEPTH_STENCIL_DESC *pDesc,
+                              D3D10DDI_HDEPTHSTENCILSTATE hState,
+                              D3D10DDI_HRTDEPTHSTENCILSTATE hRTState)
+{
+    (void)pDesc; (void)hRTState;
+    AuroraStateObjectInit(hDevice, hState.pDrvPrivate,
+                          AURORA_STATEOBJ_DEPTHSTENCIL,
+                          "CreateDepthStencilState");
+}
+
+static VOID APIENTRY
+AuroraDestroyDepthStencilState(D3D10DDI_HDEVICE hDevice,
+                               D3D10DDI_HDEPTHSTENCILSTATE hState)
+{
+    (void)hDevice;
+    AuroraStateObjectDestroy(hState.pDrvPrivate, AURORA_STATEOBJ_DEPTHSTENCIL);
+}
+
+/* Rasterizer state. */
+static SIZE_T APIENTRY
+AuroraCalcPrivateRasterizerStateSize(D3D10DDI_HDEVICE hDevice,
+                                     CONST D3D10_DDI_RASTERIZER_DESC *pDesc)
+{
+    (void)hDevice; (void)pDesc;
+    return AuroraStateObjectSize();
+}
+
+static VOID APIENTRY
+AuroraCreateRasterizerState(D3D10DDI_HDEVICE hDevice,
+                            CONST D3D10_DDI_RASTERIZER_DESC *pDesc,
+                            D3D10DDI_HRASTERIZERSTATE hState,
+                            D3D10DDI_HRTRASTERIZERSTATE hRTState)
+{
+    (void)pDesc; (void)hRTState;
+    AuroraStateObjectInit(hDevice, hState.pDrvPrivate,
+                          AURORA_STATEOBJ_RASTERIZER, "CreateRasterizerState");
+}
+
+static VOID APIENTRY
+AuroraDestroyRasterizerState(D3D10DDI_HDEVICE hDevice,
+                             D3D10DDI_HRASTERIZERSTATE hState)
+{
+    (void)hDevice;
+    AuroraStateObjectDestroy(hState.pDrvPrivate, AURORA_STATEOBJ_RASTERIZER);
+}
+
+/* Sampler. */
+static SIZE_T APIENTRY
+AuroraCalcPrivateSamplerSize(D3D10DDI_HDEVICE hDevice,
+                             CONST D3D10_DDI_SAMPLER_DESC *pDesc)
+{
+    (void)hDevice; (void)pDesc;
+    return AuroraStateObjectSize();
+}
+
+static VOID APIENTRY
+AuroraCreateSampler(D3D10DDI_HDEVICE hDevice,
+                    CONST D3D10_DDI_SAMPLER_DESC *pDesc,
+                    D3D10DDI_HSAMPLER hSampler,
+                    D3D10DDI_HRTSAMPLER hRTSampler)
+{
+    (void)pDesc; (void)hRTSampler;
+    AuroraStateObjectInit(hDevice, hSampler.pDrvPrivate,
+                          AURORA_STATEOBJ_SAMPLER, "CreateSampler");
+}
+
+static VOID APIENTRY
+AuroraDestroySampler(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSAMPLER hSampler)
+{
+    (void)hDevice;
+    AuroraStateObjectDestroy(hSampler.pDrvPrivate, AURORA_STATEOBJ_SAMPLER);
+}
+
+/* The three width-shared pairs; blend is assigned per table because the desc
+ * pointer types differ (see above). */
+#define AURORA_UMD_FILL_STATE_OBJECT_ENTRIES(pFuncs)                          \
+    do {                                                                      \
+        (pFuncs)->pfnCalcPrivateDepthStencilStateSize =                       \
+            AuroraCalcPrivateDepthStencilStateSize;                           \
+        (pFuncs)->pfnCreateDepthStencilState  = AuroraCreateDepthStencilState;\
+        (pFuncs)->pfnDestroyDepthStencilState = AuroraDestroyDepthStencilState;\
+        (pFuncs)->pfnCalcPrivateRasterizerStateSize =                         \
+            AuroraCalcPrivateRasterizerStateSize;                             \
+        (pFuncs)->pfnCreateRasterizerState  = AuroraCreateRasterizerState;    \
+        (pFuncs)->pfnDestroyRasterizerState = AuroraDestroyRasterizerState;   \
+        (pFuncs)->pfnCalcPrivateSamplerSize = AuroraCalcPrivateSamplerSize;   \
+        (pFuncs)->pfnCreateSampler  = AuroraCreateSampler;                    \
+        (pFuncs)->pfnDestroySampler = AuroraDestroySampler;                   \
+        (pFuncs)->pfnDestroyBlendState = AuroraDestroyBlendState;             \
+    } while (0)
+
 /* The seven entries below are the ones whose *correct* implementation does not
  * depend on a backend, so they are the same in both tables.  The macro keeps
  * the two fill functions from drifting apart, which matters because a slot
@@ -220,6 +444,9 @@ AuroraUmdFillDeviceFuncs10(AuroraDevice *pDevice, D3D10DDI_DEVICEFUNCS *pFuncs)
     AuroraUmdFillDeviceFuncTraps10(pFuncs);
 
     AURORA_UMD_FILL_BACKEND_FREE_ENTRIES(pFuncs);
+    AURORA_UMD_FILL_STATE_OBJECT_ENTRIES(pFuncs);
+    pFuncs->pfnCalcPrivateBlendStateSize = AuroraCalcPrivateBlendStateSize10;
+    pFuncs->pfnCreateBlendState          = AuroraCreateBlendState10;
     pFuncs->pfnRelocateDeviceFuncs = AuroraRelocateDeviceFuncs10;
 
     /* Checked here, not trusted to review: a silent destructor is correct only
@@ -237,6 +464,9 @@ AuroraUmdFillDeviceFuncs11(AuroraDevice *pDevice, D3D11DDI_DEVICEFUNCS *pFuncs)
     AuroraUmdFillDeviceFuncTraps11(pFuncs);
 
     AURORA_UMD_FILL_BACKEND_FREE_ENTRIES(pFuncs);
+    AURORA_UMD_FILL_STATE_OBJECT_ENTRIES(pFuncs);
+    pFuncs->pfnCalcPrivateBlendStateSize = AuroraCalcPrivateBlendStateSize10_1;
+    pFuncs->pfnCreateBlendState          = AuroraCreateBlendState10_1;
     pFuncs->pfnRelocateDeviceFuncs = AuroraRelocateDeviceFuncs11;
 
     if (!AuroraUmdCheckDestroyPairing11(pFuncs))

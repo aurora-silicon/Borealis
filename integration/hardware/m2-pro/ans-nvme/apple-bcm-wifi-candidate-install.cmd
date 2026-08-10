@@ -19,6 +19,7 @@ set "CANDIDATE_OEM="
 set "SUPERSEDED_OEM_COUNT=0"
 set "BLUETOOTH_DISABLED_COUNT=0"
 set "WIFI_DEVNODE_NORMALIZED_COUNT=0"
+set "FAILSAFE_DISABLED_COUNT=0"
 if not exist "%OUT%" mkdir "%OUT%" >nul 2>&1
 
 call :emit "AURORA_BCM_WIFI_CANDIDATE_BEGIN build=%AURORA_BUILD%"
@@ -36,6 +37,14 @@ call :require_file "%STAGE%certs\OEM_Intermediate_Cert_2017.cer" intermediate-ce
 if errorlevel 1 goto done
 call :require_file "%STAGE%certs\OEM_Test_Cert_2017.cer" publisher-cert
 if errorlevel 1 goto done
+rem The installer later recognizes the candidate OEM INF by this exact
+rem DriverVer line. Runs 0.64-v1 and 0.65-v1 shipped an embedded value whose
+rem DATE the builder had hardcoded (08/05/2026) while the INF said 08/06/2026;
+rem every install then aborted at superseded-package removal with the old
+rem driver still bound. Fail closed at step one if the embedded value cannot
+rem match the staged INF, before anything is written anywhere.
+find.exe /i "DriverVer = %CANDIDATE_DRIVER_VER%" "%STAGE%candidate-wifi\AppleBcmWifi.inf" >nul 2>&1
+if errorlevel 1 goto abort_selfcheck
 call :emit "AURORA_BCM_WIFI_CANDIDATE_PAYLOAD image-pinned sys=%CANDIDATE_SYS_SHA% inf=%CANDIDATE_INF_SHA% cat=%CANDIDATE_CAT_SHA%"
 
 certutil.exe -addstore -f Root "%STAGE%certs\OEM_Root_CA_2017.cer" >"%OUT%\cert-root.txt" 2>&1
@@ -68,10 +77,34 @@ set "PERSIST=!WINVOL!\AuroraWifiDeployment\__AURORA_BUILD__"
 if not exist "!PERSIST!" mkdir "!PERSIST!" >nul 2>&1
 if not exist "!PERSIST!\scratch" mkdir "!PERSIST!\scratch" >nul 2>&1
 
+rem Surface every verdict an earlier run persisted. The console reaches the
+rem framebuffer, and the host can read it with
+rem `abg windows debug framebuffer <label>` while this shell holds, so this
+rem is the one place a previous silent failure becomes evidence.
+for /f "delims=" %%P in ('dir /b /ad "!WINVOL!\AuroraWifiDeployment" 2^>nul') do (
+    if exist "!WINVOL!\AuroraWifiDeployment\%%P\LAST-RESULT.txt" (
+        call :emit "AURORA_BCM_WIFI_CANDIDATE_PRIOR_RESULT dir=%%P"
+        type "!WINVOL!\AuroraWifiDeployment\%%P\LAST-RESULT.txt"
+        copy /y "!WINVOL!\AuroraWifiDeployment\%%P\LAST-RESULT.txt" "%OUT%\prior-%%P.txt" >nul 2>&1
+    )
+)
+
+rem An earlier partial run may already have staged this exact package (both
+rem 0.64-v1 and 0.65-v1 aborted AFTER their DISM add succeeded). Re-adding is
+rem the only step whose duplicate behavior is not fully predictable, so skip
+rem DISM when the exact candidate is already present and recognized.
+call :count_candidate_oem
+call :find_staged_candidate
+if errorlevel 1 goto stage_candidate
+if !CANDIDATE_OEM_COUNT! LSS 1 goto stage_candidate
+call :emit "AURORA_BCM_WIFI_CANDIDATE_DISM_SKIPPED already-staged matches=!STAGED_CANDIDATE_COUNT! oem=!CANDIDATE_OEM_COUNT!"
+goto staged
+:stage_candidate
 call :emit "AURORA_BCM_WIFI_CANDIDATE_DISM_BEGIN package=!CANDIDATE_INF!"
 Dism.exe /Image:!WINVOL!\ /Add-Driver /Driver:"!CANDIDATE_INF!" /ScratchDir:"!PERSIST!\scratch" >"%OUT%\dism-add-wifi.txt" 2>&1
 if errorlevel 1 goto abort_dism
 call :emit "AURORA_BCM_WIFI_CANDIDATE_DISM_END rc=0"
+:staged
 call :find_staged_candidate
 if errorlevel 1 goto abort_driverstore
 call :emit "AURORA_BCM_WIFI_CANDIDATE_DRIVERSTORE_READY matches=!STAGED_CANDIDATE_COUNT!"
@@ -115,6 +148,7 @@ call :emit "AURORA_BCM_WIFI_CANDIDATE_BLUETOOTH_DISABLED controlsets=!BLUETOOTH_
 call :emit "AURORA_BCM_WIFI_CANDIDATE_DEVNODE_UNBOUND instances=!WIFI_DEVNODE_NORMALIZED_COUNT!"
 call :emit "AURORA_BCM_WIFI_CANDIDATE_NO_HAL_WRITES"
 call :emit "AURORA_BCM_WIFI_CANDIDATE_NO_BCD_CHANGES"
+call :emit "AURORA_BCM_WIFI_CANDIDATE_VERDICT verdict=installed failsafe=0"
 call :emit "AURORA_BCM_WIFI_CANDIDATE_HOLD"
 title AURORA_BCM_WIFI_CANDIDATE_HOLD
 exit /b 0
@@ -206,12 +240,10 @@ for /f "usebackq delims=" %%F in (`dir /s /b "!WINVOL!\Windows\System32\DriverSt
 if !STAGED_CANDIDATE_COUNT! LSS 1 exit /b 1
 exit /b 0
 
-:remove_superseded_packages
-rem Offline DISM stages a package but does not update an already-bound PnP
-rem devnode. On the next boot Windows can therefore restore the old service
-rem binary from the old OEM package before loading it. Identify the exact new
-rem OEM INF by its unique DriverVer + hardware ID, then remove every other
-rem AppleBcmWifi OEM package before installing the exact target binary.
+:count_candidate_oem
+rem Count the OEM INFs whose DriverVer is exactly the candidate's. More than
+rem one is legitimate after a partial earlier run left the identical package
+rem staged; every copy carries the same signed payload.
 set "CANDIDATE_OEM_COUNT=0"
 set "CANDIDATE_OEM="
 for %%F in ("!WINVOL!\Windows\INF\oem*.inf") do (
@@ -220,19 +252,31 @@ for %%F in ("!WINVOL!\Windows\INF\oem*.inf") do (
         call :is_candidate_inf "%%F"
         if not errorlevel 1 (
             set /a CANDIDATE_OEM_COUNT+=1
-            set "CANDIDATE_OEM=%%~nxF"
+            if not defined CANDIDATE_OEM set "CANDIDATE_OEM=%%~nxF"
         )
     )
 )
-if not "!CANDIDATE_OEM_COUNT!"=="1" exit /b 1
+exit /b 0
+
+:remove_superseded_packages
+rem Offline DISM stages a package but does not update an already-bound PnP
+rem devnode. On the next boot Windows can therefore restore the old service
+rem binary from the old OEM package before loading it. Identify every OEM INF
+rem carrying the candidate's unique DriverVer, then remove every other
+rem AppleBcmWifi OEM package before installing the exact target binary.
+call :count_candidate_oem
+if !CANDIDATE_OEM_COUNT! LSS 1 exit /b 1
 
 for %%F in ("!WINVOL!\Windows\INF\oem*.inf") do (
     call :is_wifi_inf "%%F"
-    if not errorlevel 1 if /i not "%%~nxF"=="!CANDIDATE_OEM!" (
-        call :emit "AURORA_BCM_WIFI_CANDIDATE_REMOVE_SUPERSEDED package=%%~nxF"
-        Dism.exe /Image:!WINVOL!\ /Remove-Driver /Driver:%%~nxF /ScratchDir:"!PERSIST!\scratch" >"%OUT%\dism-remove-%%~nF.txt" 2>&1
-        if errorlevel 1 exit /b 1
-        set /a SUPERSEDED_OEM_COUNT+=1
+    if not errorlevel 1 (
+        call :is_candidate_inf "%%F"
+        if errorlevel 1 (
+            call :emit "AURORA_BCM_WIFI_CANDIDATE_REMOVE_SUPERSEDED package=%%~nxF"
+            Dism.exe /Image:!WINVOL!\ /Remove-Driver /Driver:%%~nxF /ScratchDir:"!PERSIST!\scratch" >"%OUT%\dism-remove-%%~nF.txt" 2>&1
+            if errorlevel 1 exit /b 1
+            set /a SUPERSEDED_OEM_COUNT+=1
+        )
     )
 )
 
@@ -240,7 +284,10 @@ rem Fail if a superseded matching package survived removal. This is the gate
 rem that prevents PnP from silently replacing the exact target on next boot.
 for %%F in ("!WINVOL!\Windows\INF\oem*.inf") do (
     call :is_wifi_inf "%%F"
-    if not errorlevel 1 if /i not "%%~nxF"=="!CANDIDATE_OEM!" exit /b 1
+    if not errorlevel 1 (
+        call :is_candidate_inf "%%F"
+        if errorlevel 1 exit /b 1
+    )
 )
 exit /b 0
 
@@ -299,6 +346,7 @@ if not exist "!VERDICT_DIR!" mkdir "!VERDICT_DIR!" >nul 2>&1
 >>"!VERDICT_DIR!\LAST-RESULT.txt" echo superseded_removed=!SUPERSEDED_OEM_COUNT!
 >>"!VERDICT_DIR!\LAST-RESULT.txt" echo devnodes_normalized=!WIFI_DEVNODE_NORMALIZED_COUNT!
 >>"!VERDICT_DIR!\LAST-RESULT.txt" echo bluetooth_disabled=!BLUETOOTH_DISABLED_COUNT!
+>>"!VERDICT_DIR!\LAST-RESULT.txt" echo failsafe_disabled=!FAILSAFE_DISABLED_COUNT!
 exit /b 0
 
 :persist_results
@@ -311,6 +359,10 @@ if exist "%~1" exit /b 0
 call :emit "AURORA_BCM_WIFI_CANDIDATE_ABORT missing=%~2 path=%~1 -- NOTHING WRITTEN"
 exit /b 1
 
+:abort_selfcheck
+set "VERDICT=embedded-driverver-mismatch"
+call :emit "AURORA_BCM_WIFI_CANDIDATE_ABORT embedded DriverVer %CANDIDATE_DRIVER_VER% is not in the staged INF -- builder drift -- NOTHING WRITTEN"
+goto done
 :abort_cert
 set "VERDICT=certificate-import-failed"
 call :emit "AURORA_BCM_WIFI_CANDIDATE_ABORT certificate import failed -- NOTHING WRITTEN"
@@ -351,13 +403,40 @@ set "VERDICT=offline-registry-normalization-failed"
 call :emit "AURORA_BCM_WIFI_CANDIDATE_ABORT offline registry normalization failed"
 goto done
 
+:failsafe_disable
+rem A failed install used to leave the fault-looping 0.63 driver bound, which
+rem also took down the NEXT Windows boot and with it the online (pnputil over
+rem SSH) repair path. When the read gate identified exactly one Windows
+rem volume, force the Wi-Fi service off in every control set present so
+rem Windows always comes back up for an online install. The success path
+rem writes Start=3, so this runs only on non-installed verdicts. Never let a
+rem failure here replace the original verdict.
+if /i "!VERDICT!"=="installed" exit /b 0
+if not "!WINCOUNT!"=="1" exit /b 0
+if not defined WINVOL exit /b 0
+reg.exe load HKLM\AURORA_WIFI_SYSTEM "!WINVOL!\Windows\System32\config\SYSTEM" >"%OUT%\reg-failsafe-load.txt" 2>&1
+if errorlevel 1 (
+    call :emit "AURORA_BCM_WIFI_CANDIDATE_FAILSAFE_UNAVAILABLE hive-load-failed"
+    exit /b 0
+)
+for /f "delims=" %%C in ('reg.exe query HKLM\AURORA_WIFI_SYSTEM 2^>nul ^| find.exe /i "\AURORA_WIFI_SYSTEM\ControlSet"') do (
+    reg.exe add "%%C\Services\AppleBcmWifi" /v Start /t REG_DWORD /d 4 /f >nul 2>&1
+    if not errorlevel 1 set /a FAILSAFE_DISABLED_COUNT+=1
+)
+reg.exe unload HKLM\AURORA_WIFI_SYSTEM >"%OUT%\reg-failsafe-unload.txt" 2>&1
+call :emit "AURORA_BCM_WIFI_CANDIDATE_FAILSAFE_DISABLED controlsets=!FAILSAFE_DISABLED_COUNT!"
+exit /b 0
+
 :emit
 echo %~1
 goto :eof
 :done
 if "!HIVE_LOADED!"=="1" reg.exe unload HKLM\AURORA_WIFI_SYSTEM >nul 2>&1
+set "HIVE_LOADED=0"
+call :failsafe_disable
 call :persist_verdict
 if defined PERSIST call :persist_results
+call :emit "AURORA_BCM_WIFI_CANDIDATE_VERDICT verdict=!VERDICT! failsafe=!FAILSAFE_DISABLED_COUNT!"
 call :emit "AURORA_BCM_WIFI_CANDIDATE_END"
 title AURORA_BCM_WIFI_CANDIDATE_ABORT
 exit /b 1

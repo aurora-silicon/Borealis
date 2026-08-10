@@ -150,12 +150,17 @@ static void test_alias_round_trip(void)
            NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV);
     assert(aliases[2].physical_irq ==
            NTASI_AIC2_T6020_XHCI_RIGHT_PHYSICAL_IRQ);
+    assert(aliases[3].published_gsiv ==
+           NTASI_AIC2_T6020_UART_PUBLISHED_GSIV);
+    assert(aliases[3].physical_irq ==
+           NTASI_AIC2_T6020_UART_PHYSICAL_IRQ);
 
     assert(ntasi_aic2_csrt_build_with_aliases(table, sizeof(table), &input,
                                               aliases, alias_count,
                                               &table_length) ==
            NTASI_CSRT_OK);
-    assert(table_length == NTASI_AIC2_CSRT_TABLE_SIZE + 16 + 24);
+    assert(table_length == NTASI_AIC2_CSRT_TABLE_SIZE + 16 +
+                               NTASI_AIC2_T6020_FIXED_ALIAS_COUNT * 8);
     assert(ntasi_acpi_checksum(table, table_length) == 0);
 
     {
@@ -180,6 +185,10 @@ static void test_alias_round_trip(void)
                NTASI_AIC2_T6020_XHCI_RIGHT_PUBLISHED_GSIV);
         assert(parsed[2].physical_irq ==
                NTASI_AIC2_T6020_XHCI_RIGHT_PHYSICAL_IRQ);
+        assert(parsed[3].published_gsiv ==
+               NTASI_AIC2_T6020_UART_PUBLISHED_GSIV);
+        assert(parsed[3].physical_irq ==
+               NTASI_AIC2_T6020_UART_PHYSICAL_IRQ);
 
         /* A too-small caller buffer must fail, not silently truncate. */
         assert(ntasi_aic2_csrt_parse_with_aliases(table, table_length, &output,
@@ -278,23 +287,21 @@ static void test_alias_set_collision_rejection(void)
     assert(ntasi_aic2_t6020_aliases_are_wellformed(a, 1) == 0);
 
     /*
-     * The media-profile reservations must be well formed alongside the three
-     * shipped entries.  They are NOT emitted by any build -- the media profile
-     * publishes zero interrupts -- but if they ever are, this is the check that
-     * says they can be.  Note 45 rather than 44: AIC 44 is a real line owned by
+     * The media-profile aliases must be well formed alongside the four fixed
+     * entries. Note 45 rather than 44: AIC 44 is a real line owned by
      * /arm-io/i2c0/hpmBusManager, which tools/verify-j414s-gsiv-allocation.py
      * enforces against the pinned ADT.
      */
     {
-        struct ntasi_aic2_csrt_alias_entry_v1 future[8];
-        size_t n = ntasi_aic2_t6020_m2_pro_aliases(future, 8);
+        struct ntasi_aic2_csrt_alias_entry_v1 future[9];
+        size_t n = ntasi_aic2_t6020_m2_pro_aliases(future, 9);
         assert(n == NTASI_AIC2_T6020_FIXED_ALIAS_COUNT);
-        future[3].published_gsiv = 40; future[3].physical_irq = 1218;
-        future[4].published_gsiv = 41; future[4].physical_irq = 1211;
-        future[5].published_gsiv = 42; future[5].physical_irq = 1213;
-        future[6].published_gsiv = 43; future[6].physical_irq = 1221;
-        future[7].published_gsiv = 45; future[7].physical_irq = 1231;
-        assert(ntasi_aic2_t6020_aliases_are_wellformed(future, 8) == 1);
+        future[4].published_gsiv = 40; future[4].physical_irq = 1218;
+        future[5].published_gsiv = 41; future[5].physical_irq = 1211;
+        future[6].published_gsiv = 42; future[6].physical_irq = 1213;
+        future[7].published_gsiv = 43; future[7].physical_irq = 1221;
+        future[8].published_gsiv = 45; future[8].physical_irq = 1231;
+        assert(ntasi_aic2_t6020_aliases_are_wellformed(future, 9) == 1);
     }
 }
 
@@ -327,25 +334,26 @@ static void test_emitted_table_is_byte_stable(void)
 
     n = ntasi_aic2_t6020_m2_pro_aliases(aliases,
                                         NTASI_AIC2_T6020_FIXED_ALIAS_COUNT);
-    assert(n == 3);
+    assert(n == NTASI_AIC2_T6020_FIXED_ALIAS_COUNT);
     assert(ntasi_aic2_csrt_build_with_aliases(table, sizeof(table), &m2,
                                               aliases, n, &length) ==
            NTASI_CSRT_OK);
-    /* 216-byte base table + 16-byte ALI2 header + 3 * 8-byte entries. */
-    assert(length == 256);
+    /* 216-byte base table + 16-byte ALI2 header + fixed 8-byte entries. */
+    assert(length == 264);
 
-    /* The three alias records, in order, at their exact offsets. */
+    /* The four alias records, in order, at their exact offsets. */
     {
         const uint8_t *tail = table + 216;
         assert(tail[0] == 'A' && tail[1] == 'L' && tail[2] == 'I' && tail[3] == '2');
-        assert(csrt_test_get_u32(tail + 8) == 3);
+        assert(csrt_test_get_u32(tail + 8) == 4);
         assert(csrt_test_get_u32(tail + 16) == 37 && csrt_test_get_u32(tail + 20) == 1274);
         assert(csrt_test_get_u32(tail + 24) == 38 && csrt_test_get_u32(tail + 28) == 1832);
         assert(csrt_test_get_u32(tail + 32) == 39 && csrt_test_get_u32(tail + 36) == 1292);
+        assert(csrt_test_get_u32(tail + 40) == 47 && csrt_test_get_u32(tail + 44) == 1198);
     }
 
     /*
-     * The media variant: a strict superset. Same three entries first, in the
+     * The media variant: a strict superset. Same four entries first, in the
      * same order, so the boot USB controller's translation is unchanged and
      * still first; then the five MCA audio translations.
      */
@@ -358,7 +366,7 @@ static void test_emitted_table_is_byte_stable(void)
 
         mn = ntasi_aic2_t6020_m2_pro_media_aliases(
             media, NTASI_AIC2_T6020_MEDIA_ALIAS_COUNT);
-        assert(mn == 8);
+        assert(mn == NTASI_AIC2_T6020_MEDIA_ALIAS_COUNT);
         /* refuses a short buffer rather than emitting a partial contract */
         assert(ntasi_aic2_t6020_m2_pro_media_aliases(
                    media, NTASI_AIC2_T6020_MEDIA_ALIAS_COUNT - 1) == 0);
@@ -369,12 +377,12 @@ static void test_emitted_table_is_byte_stable(void)
             assert(media[k].published_gsiv == aliases[k].published_gsiv);
             assert(media[k].physical_irq == aliases[k].physical_irq);
         }
-        assert(media[3].published_gsiv == 40 && media[3].physical_irq == 1218);
-        assert(media[4].published_gsiv == 41 && media[4].physical_irq == 1211);
-        assert(media[5].published_gsiv == 42 && media[5].physical_irq == 1213);
-        assert(media[6].published_gsiv == 43 && media[6].physical_irq == 1221);
+        assert(media[4].published_gsiv == 40 && media[4].physical_irq == 1218);
+        assert(media[5].published_gsiv == 41 && media[5].physical_irq == 1211);
+        assert(media[6].published_gsiv == 42 && media[6].physical_irq == 1213);
+        assert(media[7].published_gsiv == 43 && media[7].physical_irq == 1221);
         /* 45, NOT 44: AIC 44 belongs to /arm-io/i2c0/hpmBusManager. */
-        assert(media[7].published_gsiv == 45 && media[7].physical_irq == 1231);
+        assert(media[8].published_gsiv == 45 && media[8].physical_irq == 1231);
         for (k = 0; k < mn; ++k)
             assert(media[k].published_gsiv != 44);
 
@@ -401,25 +409,25 @@ static void test_emitted_table_is_byte_stable(void)
 
             gn = ntasi_aic2_t6020_m2_pro_gpu_aliases(
                 gpu, NTASI_AIC2_T6020_GPU_ALIAS_COUNT);
-            assert(gn == 4);
+            assert(gn == NTASI_AIC2_T6020_GPU_ALIAS_COUNT);
             /* refuses a short buffer rather than emitting a partial contract */
             assert(ntasi_aic2_t6020_m2_pro_gpu_aliases(
                        gpu, NTASI_AIC2_T6020_GPU_ALIAS_COUNT - 1) == 0);
-            /* the three fixed entries first, unchanged and in order */
+            /* the four fixed entries first, unchanged and in order */
             for (i = 0; i < NTASI_AIC2_T6020_FIXED_ALIAS_COUNT; ++i) {
                 assert(gpu[i].published_gsiv == aliases[i].published_gsiv);
                 assert(gpu[i].physical_irq == aliases[i].physical_irq);
             }
             /* 46, NOT 40 (media's admac-sio) and NOT 44 (hpmBusManager). */
-            assert(gpu[3].published_gsiv == 46);
-            assert(gpu[3].physical_irq == 1146);
-            assert(gpu[3].published_gsiv != 40);
-            assert(gpu[3].published_gsiv != 44);
+            assert(gpu[4].published_gsiv == 46);
+            assert(gpu[4].physical_irq == 1146);
+            assert(gpu[4].published_gsiv != 40);
+            assert(gpu[4].published_gsiv != 44);
             assert(ntasi_aic2_t6020_aliases_are_wellformed(gpu, gn) == 1);
 
             bn = ntasi_aic2_t6020_m2_pro_media_gpu_aliases(
                 both, NTASI_AIC2_T6020_MEDIA_GPU_ALIAS_COUNT);
-            assert(bn == 9);
+            assert(bn == NTASI_AIC2_T6020_MEDIA_GPU_ALIAS_COUNT);
             assert(ntasi_aic2_t6020_m2_pro_media_gpu_aliases(
                        both, NTASI_AIC2_T6020_MEDIA_GPU_ALIAS_COUNT - 1) == 0);
             /* a strict superset of the media set, AGX appended */
@@ -427,7 +435,7 @@ static void test_emitted_table_is_byte_stable(void)
                 assert(both[i].published_gsiv == media[i].published_gsiv);
                 assert(both[i].physical_irq == media[i].physical_irq);
             }
-            assert(both[8].published_gsiv == 46 && both[8].physical_irq == 1146);
+            assert(both[9].published_gsiv == 46 && both[9].physical_irq == 1146);
             /*
              * The property the #error used to approximate, asserted directly:
              * across the WHOLE combined set no published GSIV repeats, no
@@ -449,20 +457,20 @@ static void test_emitted_table_is_byte_stable(void)
         assert(ntasi_aic2_csrt_build_with_aliases(mtable, sizeof(mtable), &m2,
                                                   media, mn, &mlength) ==
                NTASI_CSRT_OK);
-        /* 216 + 16 + 8 * 8 */
-        assert(mlength == 296);
+        /* 216 + 16 + 9 * 8 */
+        assert(mlength == 304);
         /*
          * The ordinary table is unchanged by the existence of the media one.
          *
          * The first 232 bytes are NOT byte-equal between the two and must not
          * be asserted to be: the ACPI header carries the table length and its
          * checksum, and the ALI2 header carries the entry count, so 256-byte
-         * and 296-byte tables legitimately differ there. What must match is
-         * the part that describes hardware -- the three fixed alias records --
+         * and 304-byte tables legitimately differ there. What must match is
+         * the part that describes hardware -- the four fixed alias records --
          * and in particular that the boot USB controller's translation is
          * identical and still first.
          */
-        assert(length == 256);
+        assert(length == 264);
         assert(memcmp(mtable + 216 + 16, table + 216 + 16,
                       NTASI_AIC2_T6020_FIXED_ALIAS_COUNT *
                           NTASI_AIC2_CSRT_ALIAS_ENTRY_SIZE) == 0);

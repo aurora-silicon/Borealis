@@ -1,0 +1,209 @@
+/* SPDX-License-Identifier: MIT */
+/* Host tests for the DxgkDdiCreateAllocation planning boundary. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "agxw_memory.h"
+
+static int g_checks;
+
+static void check(int condition, const char *what)
+{
+    g_checks++;
+    if (!condition) {
+        printf("agxw-memory: FAIL: %s\n", what);
+        exit(1);
+    }
+}
+
+static struct agxw_alloc_private make_allocation(uint64_t size, uint32_t flags)
+{
+    struct agxw_alloc_private allocation;
+
+    memset(&allocation, 0, sizeof(allocation));
+    allocation.version = AGXW_ALLOC_PRIVATE_VERSION;
+    allocation.struct_size = sizeof(allocation);
+    allocation.size = size;
+    allocation.flags = flags;
+    allocation.align_log2 = AGXW_PAGE_BITS;
+    return allocation;
+}
+
+static struct agxw_resource_private make_resource(void)
+{
+    struct agxw_resource_private resource;
+
+    memset(&resource, 0, sizeof(resource));
+    resource.version = AGXW_RESOURCE_PRIVATE_VERSION;
+    resource.struct_size = sizeof(resource);
+    resource.allocation_count = 1;
+    return resource;
+}
+
+static int plan(const struct agxw_resource_private *resource,
+                uint32_t resource_size, uint32_t resource_requested,
+                const struct agxw_alloc_private *allocation,
+                struct agxw_allocation_plan *out)
+{
+    return agxw_create_allocation_plan(
+        resource, resource_size, resource_requested, 1, allocation,
+        allocation == NULL ? 0u : (uint32_t)sizeof(*allocation), out);
+}
+
+static void test_vulkan_bo(void)
+{
+    struct agxw_alloc_private allocation = make_allocation(1, 0);
+    struct agxw_allocation_plan p;
+
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
+          "a bare Vulkan BO is accepted");
+    check(p.requested_size == 1, "requested size is retained for diagnostics");
+    check(p.allocation_size == AGXW_WDDM_LARGE_PAGE_SIZE,
+          "one byte rounds to one 64 KiB VidMm page");
+    check(p.align_log2 == AGXW_WDDM_LARGE_PAGE_BITS,
+          "VidMm allocation alignment is 64 KiB");
+    check(p.preferred_segment == AGXW_SEGMENT_APERTURE,
+          "the only segment is preferred");
+    check(p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET,
+          "read/write segment mask names the aperture");
+    check(p.cpu_visible == 1, "ordinary BO is CPU-visible");
+    check(p.cached == 0, "ordinary BO defaults to write-combined/uncached");
+    check(p.disable_large_page_mapping == 0,
+          "64 KiB allocation-page mapping remains enabled");
+    check(p.vm_private == 0 && p.shareable == 0,
+          "ordinary BO has neither lifetime modifier");
+
+    allocation.size = AGXW_WDDM_LARGE_PAGE_SIZE * 3u;
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
+          "an aligned allocation is accepted");
+    check(p.allocation_size == AGXW_WDDM_LARGE_PAGE_SIZE * 3u,
+          "an aligned size is not enlarged");
+
+    allocation.size = AGXW_WDDM_LARGE_PAGE_SIZE + 1u;
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
+          "an unaligned allocation is accepted");
+    check(p.allocation_size == AGXW_WDDM_LARGE_PAGE_SIZE * 2u,
+          "an unaligned size rounds up exactly once");
+}
+
+static void test_allocation_policy(void)
+{
+    struct agxw_alloc_private allocation =
+        make_allocation(AGXW_PAGE_SIZE,
+                        AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE);
+    struct agxw_allocation_plan p;
+
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
+          "writeback VM-private BO is accepted");
+    check(p.cached == 1, "WRITEBACK becomes a cached allocation");
+    check(p.vm_private == 1, "VM_PRIVATE is retained in the plan");
+
+    allocation = make_allocation(AGXW_PAGE_SIZE, AGXW_ALLOC_NO_CPU_MAP);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
+          "GPU-only BO is accepted");
+    check(p.cpu_visible == 0, "NO_CPU_MAP suppresses CPU-visible allocation flag");
+
+    allocation = make_allocation(AGXW_PAGE_SIZE, 0);
+    allocation.align_log2 = 0;
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK,
+          "zero alignment selects the contract default");
+    check(p.align_log2 == AGXW_WDDM_LARGE_PAGE_BITS,
+          "default request is strengthened to 64 KiB alignment");
+
+    allocation.align_log2 = AGXW_PAGE_BITS + 1u;
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_OK &&
+              p.align_log2 == AGXW_WDDM_LARGE_PAGE_BITS,
+          "a 32 KiB request is satisfied by the stronger 64 KiB alignment");
+
+    allocation.align_log2 = AGXW_WDDM_LARGE_PAGE_BITS + 1u;
+    memset(&p, 0xa5, sizeof(p));
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_UNSUPPORTED,
+          "a request above 64 KiB fails closed");
+    check(p.allocation_size == 0 && p.flags == 0,
+          "unsupported alignment leaves no partial output plan");
+}
+
+static void test_resource_ownership(void)
+{
+    struct agxw_resource_private resource = make_resource();
+    struct agxw_alloc_private allocation =
+        make_allocation(AGXW_PAGE_SIZE,
+                        AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE);
+    struct agxw_allocation_plan p;
+
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_INVALID,
+          "a shareable bare allocation is rejected");
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK,
+          "a shareable resource-owned allocation is accepted");
+    check(p.shareable == 1, "shareable policy is retained");
+    check(p.cached == 1,
+          "standard-allocation WRITEBACK policy is retained");
+
+    check(plan(NULL, 0, 1, &allocation, &p) == AGXW_MEMORY_OK,
+          "a shareable Vulkan resource needs no resource-private blob");
+    check(p.shareable == 1,
+          "blob-less Vulkan resource retains shareable ownership");
+
+    allocation.flags = 0;
+    check(plan(&resource, sizeof(resource), 0, &allocation, &p) ==
+              AGXW_MEMORY_INVALID,
+          "resource data without the Resource flag is rejected");
+    check(plan(NULL, 0, 1, &allocation, &p) == AGXW_MEMORY_INVALID,
+          "a non-shareable Resource still requires a resource blob");
+
+    resource.allocation_count = 2;
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_INVALID,
+          "resource allocation-count mismatch is rejected");
+}
+
+static void test_malformed_requests(void)
+{
+    struct agxw_alloc_private allocation = make_allocation(AGXW_PAGE_SIZE, 0);
+    struct agxw_allocation_plan p;
+
+    check(agxw_create_allocation_plan(NULL, 0, 0, 0, &allocation,
+                                      sizeof(allocation), &p) ==
+              AGXW_MEMORY_INVALID,
+          "zero allocations are rejected");
+    check(agxw_create_allocation_plan(NULL, 0, 0, 2, &allocation,
+                                      sizeof(allocation), &p) ==
+              AGXW_MEMORY_INVALID,
+          "multiple allocations are rejected in contract v2");
+    check(agxw_create_allocation_plan(NULL, 0, 2, 1, &allocation,
+                                      sizeof(allocation), &p) ==
+              AGXW_MEMORY_INVALID,
+          "non-boolean resource flag is rejected");
+    check(plan(NULL, 0, 0, NULL, &p) == AGXW_MEMORY_INVALID,
+          "NULL allocation private data is rejected");
+    check(agxw_create_allocation_plan(NULL, 0, 0, 1, &allocation,
+                                      sizeof(allocation), NULL) ==
+              AGXW_MEMORY_INVALID,
+          "NULL output is rejected");
+
+    allocation.size = 0;
+    memset(&p, 0xa5, sizeof(p));
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_INVALID,
+          "zero-sized allocation is rejected");
+    check(p.allocation_size == 0 && p.requested_size == 0,
+          "invalid request leaves output zeroed");
+
+    allocation = make_allocation(
+        UINT64_MAX - AGXW_WDDM_LARGE_PAGE_MASK + 1u, 0);
+    check(plan(NULL, 0, 0, &allocation, &p) == AGXW_MEMORY_INVALID,
+          "64 KiB round-up overflow is rejected by the planner");
+}
+
+int main(void)
+{
+    test_vulkan_bo();
+    test_allocation_policy();
+    test_resource_ownership();
+    test_malformed_requests();
+
+    printf("agxw-memory: OK (%d checks)\n", g_checks);
+    return 0;
+}

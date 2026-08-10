@@ -142,6 +142,33 @@ ParseProfile(
     return AppleNvmeProfileInvalid;
 }
 
+/*
+ * The dump port is permitted to replace the service's DriverParameter with
+ * the legacy "dump=1" marker.  Do not turn that into a guessed hardware
+ * profile: the one profile we can recover without registry or ACPI method
+ * evaluation is the exact T602x/J414s fingerprint already used to license
+ * the PMGR address derivation in the normal path.
+ */
+static enum apple_nvme_profile
+InferCrashDumpProfile(
+    _In_opt_ PPORT_CONFIGURATION_INFORMATION ConfigInfo
+    )
+{
+    PACCESS_RANGE ranges;
+
+    if (ConfigInfo == NULL || ConfigInfo->AccessRanges == NULL ||
+        ConfigInfo->NumberOfAccessRanges < 3)
+        return AppleNvmeProfileInvalid;
+    ranges = *ConfigInfo->AccessRanges;
+    if (ranges == NULL || !ranges[0].RangeInMemory ||
+        !ranges[2].RangeInMemory ||
+        (ULONGLONG)ranges[0].RangeStart.QuadPart !=
+            NTASI_ANS_T602X_ASC_BASE ||
+        ranges[2].RangeLength < APPLE_NVME_SART_V3_REQUIRED)
+        return AppleNvmeProfileInvalid;
+    return AppleNvmeProfileModernSart3;
+}
+
 static BOOLEAN
 SelectProfile(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter,
@@ -1535,7 +1562,8 @@ RecordFindAdapterResult(
      * lands it, and HwPassiveInitialize issues the flushed write once the
      * storage stack is actually up.
      */
-    PublishStartTelemetry(Adapter, FALSE);
+    if (Adapter->DumpMode == 0)
+        PublishStartTelemetry(Adapter, FALSE);
     return Result;
 }
 
@@ -2001,6 +2029,155 @@ AllocateControllerMemory(
         if (Adapter->PrpLists[index].entries == NULL)
             return FALSE;
     }
+    return TRUE;
+}
+
+static BOOLEAN
+DumpRegionAlreadyPermitted(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    ULONGLONG wantedBase = Adapter->Pool.PhysicalBase;
+    ULONGLONG wantedSize = Adapter->Pool.Size;
+
+    for (unsigned int entry = 0; entry < NTASI_SART_MAX_ENTRIES; ++entry) {
+        ULONGLONG base;
+        ULONGLONG size;
+        UCHAR flags;
+
+        if (ntasi_sart_runtime_read(&Adapter->Sart, entry, &flags, &base,
+                                    &size) != NTASI_SART_RUNTIME_OK ||
+            flags == 0 || base > wantedBase || size < wantedSize)
+            continue;
+        if (wantedBase - base <= size - wantedSize)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * Bring up the dump copy synchronously and with dump-port-safe primitives.
+ *
+ * StorPort's crash environment calls every miniport routine above
+ * PASSIVE_LEVEL.  It also requires the boot disk to be usable before
+ * HwInitialize returns.  Consequently this path deliberately does not call
+ * StorPortEnablePassiveInitialization, MmMapIoSpace, the registry telemetry
+ * publisher, or the RTKit allocator/boot machinery.  A crash dump starts
+ * only after the live AppleNvme instance successfully exposed the boot disk,
+ * so ANS/RTKit and its power domains are still running while the other CPUs
+ * are frozen.  This copy admits its reserved DumpRegion through SART, replaces
+ * the controller queues, and identifies the same namespace synchronously.
+ */
+static BOOLEAN
+StartCrashDumpHardware(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    static const struct ntasi_asc_ops ascOps = {
+        CpuRead32, CpuWrite32, MailboxRead32, MailboxRead64, MailboxWrite64,
+        DmaBarrier, DmaBarrier, PollPause,
+    };
+    static const struct ntasi_sart_runtime_ops sartOps = {
+        SartRead32, SartWrite32, DmaBarrier,
+    };
+    static const struct ntasi_ans_controller_ops controllerOps = {
+        .read32 = NvmeRead32,
+        .write32 = NvmeWrite32,
+        .dma_read_barrier = DmaBarrier,
+        .dma_write_barrier = DmaBarrier,
+        /* No RTKit service or interrupt synchronization exists in dump I/O. */
+        .service = NULL,
+        .synchronize = NULL,
+    };
+    int status;
+
+    Adapter->Pool.Offset = 0;
+    Adapter->Fatal = FALSE;
+    Adapter->Stopping = FALSE;
+    Adapter->HardwareReady = FALSE;
+    RtlZeroMemory(&Adapter->AdminMemory, sizeof(Adapter->AdminMemory));
+    RtlZeroMemory(&Adapter->IoMemory, sizeof(Adapter->IoMemory));
+    RtlZeroMemory(&Adapter->PrpLists, sizeof(Adapter->PrpLists));
+    RtlZeroMemory(&Adapter->BlockDevice, sizeof(Adapter->BlockDevice));
+    RtlZeroMemory(&Adapter->Controller, sizeof(Adapter->Controller));
+    if (!AllocateControllerMemory(Adapter)) {
+        ANS_LOG("FATAL dump init: %lu-byte DumpRegion cannot hold controller "
+                "queues/TCBs/PRPs/Identify\n", Adapter->Pool.Size);
+        return FALSE;
+    }
+
+    /*
+     * There is no legal PMGR mapping fallback at dump IRQL.  The crash copy
+     * may touch the device apertures because the successfully started live
+     * boot miniport kept the domains on; the live run bit and BOOT_STATUS are
+     * checked immediately below before any controller register is changed.
+     */
+    Adapter->PmgrDomainsActive = TRUE;
+    status = ntasi_sart_runtime_init(&Adapter->Sart, Adapter->SartParams,
+                                     &sartOps, Adapter);
+    if (status != NTASI_SART_RUNTIME_OK) {
+        ANS_LOG("FATAL dump init: SART init status=%d\n", status);
+        return FALSE;
+    }
+    if (!DumpRegionAlreadyPermitted(Adapter)) {
+        status = ntasi_sart_runtime_add(&Adapter->Sart,
+                                        Adapter->Pool.PhysicalBase,
+                                        Adapter->Pool.Size, NULL);
+        if (status != NTASI_SART_RUNTIME_OK) {
+            ANS_LOG("FATAL dump init: cannot admit DumpRegion through SART "
+                    "status=%d phys=%08llx%08llx size=%lu\n", status,
+                    (ULONGLONG)(Adapter->Pool.PhysicalBase >> 32),
+                    (ULONGLONG)(Adapter->Pool.PhysicalBase & 0xffffffffu),
+                    Adapter->Pool.Size);
+            return FALSE;
+        }
+    }
+
+    status = ntasi_asc_init_variant(&Adapter->Asc, &ascOps, Adapter->AscHw,
+                                    Adapter, APPLE_NVME_POLL_LIMIT);
+    if (status != NTASI_ASC_OK ||
+        !ntasi_asc_cpu_running(&Adapter->Asc) ||
+        NvmeRead32(Adapter, NTASI_ANS_REG_BOOT_STATUS) !=
+            NTASI_ANS_BOOT_STATUS_OK) {
+        ANS_LOG("FATAL dump init: live ANS session is unavailable "
+                "asc-status=%d running=%u boot=%08lx\n", status,
+                status == NTASI_ASC_OK &&
+                    ntasi_asc_cpu_running(&Adapter->Asc) ? 1u : 0u,
+                status == NTASI_ASC_OK ?
+                    NvmeRead32(Adapter, NTASI_ANS_REG_BOOT_STATUS) : 0u);
+        return FALSE;
+    }
+
+    status = ntasi_ans_controller_start_variant(
+                 &Adapter->Controller, &controllerOps, Adapter->NvmeHw,
+                 Adapter, Adapter->NvmeHw->max_queue_depth,
+                 APPLE_NVME_POLL_LIMIT, &Adapter->AdminMemory,
+                 &Adapter->IoMemory);
+    if (status != NTASI_ANS_CONTROLLER_OK) {
+        ANS_LOG("FATAL dump init: ANS controller start status=%d\n", status);
+        return FALSE;
+    }
+    status = ntasi_ans_block_device_init(
+                 &Adapter->BlockDevice, BlockExecute, Adapter,
+                 Adapter->BlockDevice.dma_buffer,
+                 Adapter->BlockDevice.dma_address,
+                 NTASI_ANS_IDENTIFY_DATA_SIZE);
+    if (status == NTASI_ANS_BLOCK_OK)
+        status = ntasi_ans_block_identify(&Adapter->BlockDevice,
+                                          APPLE_NVME_NAMESPACE_ID);
+    if (status != NTASI_ANS_BLOCK_OK) {
+        ANS_LOG("FATAL dump init: namespace Identify status=%d\n", status);
+        return FALSE;
+    }
+
+    Adapter->HardwareReady = TRUE;
+    ANS_LOG("dump init complete: namespace ready blocks=%llu block-size=%lu "
+            "pool=%08llx%08llx/+%lu\n",
+            Adapter->BlockDevice.media.block_count,
+            Adapter->BlockDevice.media.block_size,
+            (ULONGLONG)(Adapter->Pool.PhysicalBase >> 32),
+            (ULONGLONG)(Adapter->Pool.PhysicalBase & 0xffffffffu),
+            Adapter->Pool.Size);
     return TRUE;
 }
 
@@ -3329,25 +3506,43 @@ MapResources(
         Adapter, ConfigInfo->AdapterInterfaceType,
         ConfigInfo->SystemIoBusNumber, ranges[2].RangeStart,
         ranges[2].RangeLength, FALSE);
-    if (Adapter->PmgrResourcesPresent) {
-        for (ULONG index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT; ++index) {
-            const struct ntasi_ans_pmgr_domain_step *step =
-                &ntasi_ans_pmgr_power_sequence[index];
-            ULONG resource = step->resource_index;
+    if (!Adapter->CrashDumpMode) {
+        if (Adapter->PmgrResourcesPresent) {
+            for (ULONG index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT;
+                 ++index) {
+                const struct ntasi_ans_pmgr_domain_step *step =
+                    &ntasi_ans_pmgr_power_sequence[index];
+                ULONG resource = step->resource_index;
 
-            /*
-             * Index by domain id, not by sequence position: the _CRS emission
-             * order (ANS2 first) is not the bring-up order (APCIE_ST first).
-             */
-            Adapter->PmgrPowerBase[step->domain] = StorPortGetDeviceBase(
-                Adapter, ConfigInfo->AdapterInterfaceType,
-                ConfigInfo->SystemIoBusNumber, ranges[resource].RangeStart,
-                APPLE_NVME_PMGR_RESET_REQUIRED, FALSE);
-            Adapter->PmgrPowerLength[step->domain] =
-                APPLE_NVME_PMGR_RESET_REQUIRED;
-            Adapter->PmgrPowerPhysical[step->domain] =
-                (ULONGLONG)ranges[resource].RangeStart.QuadPart;
+                /*
+                 * Index by domain id, not by sequence position: the _CRS
+                 * emission order (ANS2 first) is not the bring-up order
+                 * (APCIE_ST first).
+                 */
+                Adapter->PmgrPowerBase[step->domain] = StorPortGetDeviceBase(
+                    Adapter, ConfigInfo->AdapterInterfaceType,
+                    ConfigInfo->SystemIoBusNumber,
+                    ranges[resource].RangeStart,
+                    APPLE_NVME_PMGR_RESET_REQUIRED, FALSE);
+                Adapter->PmgrPowerLength[step->domain] =
+                    APPLE_NVME_PMGR_RESET_REQUIRED;
+                Adapter->PmgrPowerPhysical[step->domain] =
+                    (ULONGLONG)ranges[resource].RangeStart.QuadPart;
+            }
         }
+    }
+    if (Adapter->CrashDumpMode) {
+        /*
+         * Dump HwFindAdapter runs above PASSIVE_LEVEL.  In particular,
+         * MmMapIoSpace is not available here, and the PMGR page is outside
+         * the translated resource list on current Mu firmware.  The dedicated
+         * dump initializer adopts the power state left by the live boot
+         * miniport and verifies the running ASC plus BOOT_STATUS before it
+         * changes the controller, so skip the normal PMGR derive/reset path.
+         */
+        ANS_LOG("dump mapping: skipping normal PMGR page derivation; using "
+                "only StorPort-translated ASC/NVMe/SART resources\n");
+        goto ValidateApertures;
     }
     /*
      * DERIVE THE ps_ans2 RESET WORD when firmware described none.
@@ -3595,6 +3790,7 @@ MapResources(
      * Anything else refuses the adapter with its own status instead of
      * handing a non-pointer to READ_REGISTER_ULONG.
      */
+ValidateApertures:
     Adapter->ApertureMapFlags = 0;
     if (Adapter->CpuBase != NULL)
         Adapter->ApertureMapFlags |= APPLE_NVME_APERTURE_ASC_MAPPED;
@@ -3739,12 +3935,23 @@ AppleNvmeHwFindAdapter(
     PAPPLE_NVME_ADAPTER adapter = DeviceExtension;
     STOR_PHYSICAL_ADDRESS physical;
     ULONG contiguousLength;
+    UCHAR dumpMode;
+    BOOLEAN crashDumpMode;
+    BOOLEAN markDumpMemoryMode;
     int policyStatus;
 
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(BusInformation);
     UNREFERENCED_PARAMETER(Reserved3);
+    if (ConfigInfo == NULL)
+        return SP_RETURN_BAD_CONFIG;
+    dumpMode = ConfigInfo->DumpMode;
+    crashDumpMode = (BOOLEAN)(dumpMode == DUMP_MODE_CRASH ||
+        (dumpMode == 0 && ArgumentContains(ArgumentString, "dump=1")));
+    markDumpMemoryMode = (BOOLEAN)(dumpMode == DUMP_MODE_MARK_MEMORY);
     RtlZeroMemory(adapter, sizeof(*adapter));
+    adapter->CrashDumpMode = crashDumpMode;
+    adapter->DumpMode = crashDumpMode ? DUMP_MODE_CRASH : dumpMode;
     InitStartTelemetry(adapter);
     /*
      * Recorded before the first gate, so a HwFindAdapter refusal still says
@@ -3754,10 +3961,45 @@ AppleNvmeHwFindAdapter(
      * SP_RETURN_BAD_CONFIG.
      */
     adapter->StartTelemetry.access_range_count =
-        ConfigInfo != NULL ? ConfigInfo->NumberOfAccessRanges : 0;
-    ANS_LOG("HwFindAdapter: entry DriverParameter=\"%s\" ranges=%lu\n",
+        ConfigInfo->NumberOfAccessRanges;
+    ANS_LOG("HwFindAdapter: entry DriverParameter=\"%s\" ranges=%lu "
+            "dump-mode=%u\n",
             ArgumentString != NULL ? ArgumentString : "(null)",
-            ConfigInfo != NULL ? ConfigInfo->NumberOfAccessRanges : 0);
+            ConfigInfo->NumberOfAccessRanges, adapter->DumpMode);
+    if (dumpMode != 0 && dumpMode != DUMP_MODE_CRASH &&
+        dumpMode != DUMP_MODE_MARK_MEMORY) {
+        ANS_LOG("FATAL unsupported StorPort dump mode %u (crash mode %u and "
+                "its memory-marking pass are supported)\n", dumpMode,
+                (UCHAR)DUMP_MODE_CRASH);
+        return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
+    }
+    if (markDumpMemoryMode) {
+        ULONG storStatus;
+
+        /*
+         * StorPort uses a separate MARK_MEMORY pass while constructing the
+         * crash stack.  It must not map or reset hardware; its only job is to
+         * retain the preallocated common buffer that the later CRASH pass
+         * receives as DumpRegion.
+         */
+        if (ConfigInfo->DumpRegion.VirtualBase == NULL ||
+            ConfigInfo->DumpRegion.Length < APPLE_NVME_DUMP_POOL_SIZE) {
+            ANS_LOG("FATAL dump mark: region unavailable base=%p length=%lu "
+                    "need=%lu\n", ConfigInfo->DumpRegion.VirtualBase,
+                    ConfigInfo->DumpRegion.Length,
+                    (ULONG)APPLE_NVME_DUMP_POOL_SIZE);
+            return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
+        }
+        storStatus = StorPortMarkDumpMemory(
+            adapter, ConfigInfo->DumpRegion.VirtualBase,
+            APPLE_NVME_DUMP_POOL_SIZE, 0);
+        ANS_LOG("dump mark: StorPortMarkDumpMemory=%lu base=%p length=%lu\n",
+                storStatus, ConfigInfo->DumpRegion.VirtualBase,
+                (ULONG)APPLE_NVME_DUMP_POOL_SIZE);
+        return RecordFindAdapterResult(
+            adapter, storStatus == STOR_STATUS_SUCCESS ? SP_RETURN_FOUND :
+                                                        SP_RETURN_ERROR);
+    }
     policyStatus = ntasi_apple_nvme_scsi_policy_init(
         &adapter->ScsiPolicy, ArgumentString,
         NTASI_APPLE_NVME_REQUIRE_READ_ONLY != 0);
@@ -3767,6 +4009,8 @@ AppleNvmeHwFindAdapter(
         return RecordFindAdapterResult(adapter, SP_RETURN_BAD_CONFIG);
     }
     adapter->Profile = ParseProfile(ArgumentString);
+    if (adapter->Profile == AppleNvmeProfileInvalid && crashDumpMode)
+        adapter->Profile = InferCrashDumpProfile(ConfigInfo);
     if (!SelectProfile(adapter, adapter->Profile)) {
         ANS_LOG("FATAL missing/invalid hardware profile: \"%s\"\n",
                 ArgumentString != NULL ? ArgumentString : "(null)");
@@ -3805,31 +4049,75 @@ AppleNvmeHwFindAdapter(
     ConfigInfo->MaxIOsPerLun = 1;
     ConfigInfo->InitialLunQueueDepth = 1;
     ConfigInfo->SrbType = SRB_TYPE_SCSI_REQUEST_BLOCK;
-    adapter->Pool.Base = StorPortGetUncachedExtension(
-        adapter, ConfigInfo, APPLE_NVME_DMA_POOL_SIZE);
-    if (adapter->Pool.Base == NULL) {
-        UnmapResources(adapter);
-        ANS_LOG("FATAL StorPortGetUncachedExtension(%lu) returned NULL\n",
-                (ULONG)APPLE_NVME_DMA_POOL_SIZE);
-        return RecordFindAdapterResult(adapter, SP_RETURN_ERROR);
+    if (crashDumpMode) {
+        /*
+         * This is the allocation the live FindAdapter requested for the dump
+         * stack.  Allocating here is illegal: dump callbacks run above
+         * PASSIVE_LEVEL and the normal 16 MiB uncached extension does not
+         * exist in this separate driver image.  DumpRegion already carries
+         * both translations of the physically contiguous allocation.  Do not
+         * call StorPortGetPhysicalAddress for it: on the J414s crash stack
+         * that call re-entered dump_storport while StorPortInitialize was
+         * still constructing the dump miniport, leaving crashdmp at 0% until
+         * the secondary IPI watchdog fired.  The captured return addresses,
+         * dump_AppleNvme+0x16c0 and +0x6738 in 0.23.0.1, are respectively the
+         * calls to StorPortGetPhysicalAddress and StorPortInitialize.
+         */
+        if (ConfigInfo->DumpRegion.VirtualBase == NULL ||
+            ConfigInfo->DumpRegion.PhysicalBase.QuadPart == 0 ||
+            ConfigInfo->DumpRegion.Length < APPLE_NVME_DUMP_POOL_SIZE) {
+            UnmapResources(adapter);
+            ANS_LOG("FATAL dump region unavailable: base=%p "
+                    "phys=%08llx%08llx length=%lu need=%lu\n",
+                    ConfigInfo->DumpRegion.VirtualBase,
+                    (ULONGLONG)(
+                        ConfigInfo->DumpRegion.PhysicalBase.QuadPart >> 32),
+                    (ULONGLONG)(
+                        ConfigInfo->DumpRegion.PhysicalBase.QuadPart &
+                        0xffffffffu),
+                    ConfigInfo->DumpRegion.Length,
+                    (ULONG)APPLE_NVME_DUMP_POOL_SIZE);
+            return RecordFindAdapterResult(adapter, SP_RETURN_ERROR);
+        }
+        adapter->Pool.Base = ConfigInfo->DumpRegion.VirtualBase;
+        adapter->Pool.Size = APPLE_NVME_DUMP_POOL_SIZE;
+        physical = ConfigInfo->DumpRegion.PhysicalBase;
+        contiguousLength = ConfigInfo->DumpRegion.Length;
+    } else {
+        /* Reserve this now; crash StorPort returns it as DumpRegion later. */
+        ConfigInfo->RequestedDumpBufferSize = APPLE_NVME_DUMP_POOL_SIZE;
+        adapter->Pool.Base = StorPortGetUncachedExtension(
+            adapter, ConfigInfo, APPLE_NVME_DMA_POOL_SIZE);
+        adapter->Pool.Size = APPLE_NVME_DMA_POOL_SIZE;
+        if (adapter->Pool.Base == NULL) {
+            UnmapResources(adapter);
+            ANS_LOG("FATAL StorPortGetUncachedExtension(%lu) returned NULL\n",
+                    (ULONG)APPLE_NVME_DMA_POOL_SIZE);
+            return RecordFindAdapterResult(adapter, SP_RETURN_ERROR);
+        }
+        contiguousLength = 0;
+        physical = StorPortGetPhysicalAddress(adapter, NULL,
+                                              adapter->Pool.Base,
+                                              &contiguousLength);
     }
-    contiguousLength = 0;
-    physical = StorPortGetPhysicalAddress(adapter, NULL, adapter->Pool.Base,
-                                          &contiguousLength);
-    if (physical.QuadPart == 0 || contiguousLength < APPLE_NVME_DMA_POOL_SIZE) {
+    if (physical.QuadPart == 0 ||
+        (!crashDumpMode &&
+         contiguousLength < APPLE_NVME_DMA_POOL_SIZE) ||
+        (crashDumpMode &&
+         contiguousLength < APPLE_NVME_DUMP_POOL_SIZE)) {
         UnmapResources(adapter);
         ANS_LOG("FATAL DMA pool not physically contiguous: phys=%08llx%08llx "
                 "contiguous=%lu need=%lu\n",
                 (ULONGLONG)(physical.QuadPart >> 32),
                 (ULONGLONG)(physical.QuadPart & 0xffffffffu),
-                contiguousLength, (ULONG)APPLE_NVME_DMA_POOL_SIZE);
+                contiguousLength, adapter->Pool.Size);
         return RecordFindAdapterResult(adapter, SP_RETURN_ERROR);
     }
     adapter->Pool.PhysicalBase = (ULONGLONG)physical.QuadPart;
-    adapter->Pool.Size = APPLE_NVME_DMA_POOL_SIZE;
-    ANS_LOG("HwFindAdapter -> SP_RETURN_FOUND build-policy=%s "
+    ANS_LOG("HwFindAdapter -> SP_RETURN_FOUND build-policy=%s dump=%u "
             "runtime-readonly=%u pool=%08llx%08llx/+%lu\n",
             APPLE_NVME_BUILD_POLICY,
+            crashDumpMode ? 1u : 0u,
             adapter->ScsiPolicy.read_only ? 1u : 0u,
             (ULONGLONG)(adapter->Pool.PhysicalBase >> 32),
             (ULONGLONG)(adapter->Pool.PhysicalBase & 0xffffffffu),
@@ -3841,8 +4129,18 @@ _Use_decl_annotations_
 BOOLEAN
 AppleNvmeHwInitialize(PVOID DeviceExtension)
 {
-    BOOLEAN enabled = StorPortEnablePassiveInitialization(
-                          DeviceExtension, AppleNvmeHwPassiveInitialize);
+    PAPPLE_NVME_ADAPTER adapter = DeviceExtension;
+    BOOLEAN enabled;
+
+    if (adapter->DumpMode == DUMP_MODE_MARK_MEMORY)
+        return TRUE;
+    if (adapter->CrashDumpMode) {
+        /* The dump device must be usable before HwInitialize returns. */
+        ANS_LOG("HwInitialize: synchronous DUMP_MODE_CRASH bring-up\n");
+        return StartCrashDumpHardware(adapter);
+    }
+    enabled = StorPortEnablePassiveInitialization(
+                  DeviceExtension, AppleNvmeHwPassiveInitialize);
 
     /*
      * Reaching here proves StorPort accepted the adapter and connected the
@@ -3861,6 +4159,10 @@ AppleNvmeHwPassiveInitialize(PVOID DeviceExtension)
 {
     PAPPLE_NVME_ADAPTER adapter = DeviceExtension;
 
+    if (adapter->DumpMode != 0) {
+        ANS_LOG("FATAL HwPassiveInitialize entered in crash-dump mode\n");
+        return FALSE;
+    }
     ANS_LOG("HwPassiveInitialize: starting ANS bring-up (profile=%d)\n",
             (int)adapter->Profile);
     /*
@@ -4361,14 +4663,15 @@ AppleNvmeHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
         PSCSI_POWER_REQUEST_BLOCK power = (PSCSI_POWER_REQUEST_BLOCK)Srb;
 
         if (power->DevicePowerState == StorPowerDeviceD0) {
-            if (!adapter->HardwareReady)
+            if (!adapter->HardwareReady && adapter->DumpMode == 0)
                 adapter->HardwareReady = StartHardware(adapter);
             power->SrbStatus = adapter->HardwareReady ? SRB_STATUS_SUCCESS :
                                                         SRB_STATUS_ERROR;
         } else if (power->DevicePowerState == StorPowerDeviceD1 ||
                    power->DevicePowerState == StorPowerDeviceD2 ||
                    power->DevicePowerState == StorPowerDeviceD3) {
-            power->SrbStatus = !adapter->HardwareReady ||
+            power->SrbStatus = adapter->CrashDumpMode ||
+                               !adapter->HardwareReady ||
                                StopHardware(adapter) ? SRB_STATUS_SUCCESS :
                                                        SRB_STATUS_ERROR;
         } else {
@@ -4426,6 +4729,8 @@ AppleNvmeHwInterrupt(PVOID DeviceExtension)
      * the level source. The polling waiter takes the same CQE exactly once via
      * StorPortSynchronizeAccess. No ASC/RTKit work or long polling occurs here.
      */
+    if (adapter != NULL && adapter->DumpMode != 0)
+        return FALSE;
     if (adapter != NULL && adapter->HardwareReady &&
         ntasi_ans_controller_handle_interrupt(&adapter->Controller)) {
         InterlockedIncrement(&adapter->InterruptClaims);
@@ -4444,6 +4749,9 @@ AppleNvmeHwResetBus(PVOID DeviceExtension, ULONG PathId)
     PAPPLE_NVME_ADAPTER adapter = DeviceExtension;
     UNREFERENCED_PARAMETER(PathId);
 
+    /* Crash-dump StorPort requests no destructive bus reset. */
+    if (adapter->DumpMode != 0)
+        return TRUE;
     if (!adapter->HardwareReady)
         return FALSE;
     (void)StopHardware(adapter);
@@ -4468,16 +4776,22 @@ AppleNvmeHwAdapterControl(
             return ScsiAdapterControlUnsuccessful;
         if (list->MaxControlType > ScsiQuerySupportedControlTypes)
             list->SupportedTypeList[ScsiQuerySupportedControlTypes] = TRUE;
-        if (list->MaxControlType > ScsiStopAdapter)
+        if (adapter->DumpMode == 0 &&
+            list->MaxControlType > ScsiStopAdapter)
             list->SupportedTypeList[ScsiStopAdapter] = TRUE;
-        if (list->MaxControlType > ScsiRestartAdapter)
+        if (adapter->DumpMode == 0 &&
+            list->MaxControlType > ScsiRestartAdapter)
             list->SupportedTypeList[ScsiRestartAdapter] = TRUE;
         return ScsiAdapterControlSuccess;
     }
     case ScsiStopAdapter:
+        if (adapter->DumpMode != 0)
+            return ScsiAdapterControlUnsuccessful;
         return StopHardware(adapter) ? ScsiAdapterControlSuccess :
                                        ScsiAdapterControlUnsuccessful;
     case ScsiRestartAdapter:
+        if (adapter->DumpMode != 0)
+            return ScsiAdapterControlUnsuccessful;
         return StartHardware(adapter) ? ScsiAdapterControlSuccess :
                                         ScsiAdapterControlUnsuccessful;
     default:
@@ -4498,7 +4812,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * image (service/registry/signature problem), which is a completely
      * different investigation from the driver failing to bind.
      */
-    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.23.0.0\n",
+    ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.23.0.2\n",
             APPLE_NVME_BUILD_POLICY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One

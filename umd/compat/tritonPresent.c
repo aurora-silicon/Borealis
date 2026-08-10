@@ -5,15 +5,17 @@
 
 #include "tritonPresent.h"
 #include "triton_log.h"
+#include "agxw_contract.h"
 
 void
 tritonPresentEnsureKernelContext(PTRITON_DEVICE pD)
 {
-    D3DDDICB_CREATECONTEXT cc;
+    D3DDDICB_CREATECONTEXTVIRTUAL cc;
+    struct agxw_context_private private_data;
 
     if (pD == NULL || pD->hKMContext != NULL)
         return;                         /* idempotent */
-    if (pD->KTCallbacks.pfnCreateContextCb == NULL)
+    if (pD->KTCallbacks.pfnCreateContextVirtualCb == NULL)
         return;
 
     /* Taken under the HCONTEXT-domain lock for the same reason the teardown
@@ -24,16 +26,24 @@ tritonPresentEnsureKernelContext(PTRITON_DEVICE pD)
 
     if (pD->hKMContext == NULL) {       /* re-check under the lock */
         memset(&cc, 0, sizeof cc);
-        /* Node 0, 3D + compute: AGX sequences VDM and CDM as sub-queues
-         * inside one command queue, so the miniport reports a single node
-         * (AGXW_NODE_COUNT == 1, AGXW_NODE_3D == 0 in the contract header). */
-        cc.NodeOrdinal   = 0;
-        cc.EngineAffinity = 0;
+        memset(&private_data, 0, sizeof(private_data));
+        private_data.version = AGXW_CONTEXT_PRIVATE_VERSION;
+        private_data.struct_size = sizeof(private_data);
+        private_data.priority = AGXW_PRIORITY_MEDIUM;
+        private_data.flags = AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK;
+        private_data.usc_exec_base = AGXW_VM_USER_START;
+        /* Present itself has no AGX command queue.  A VM-only virtual context
+         * supplies the scheduler HCONTEXT without allocating another firmware
+         * WorkQueue or pretending the empty flip packet executes GPU work. */
+        cc.NodeOrdinal = 0u;
+        cc.EngineAffinity = 1u;
+        cc.pPrivateDriverData = &private_data;
+        cc.PrivateDriverDataSize = sizeof(private_data);
 
-        if (SUCCEEDED(pD->KTCallbacks.pfnCreateContextCb(pD->hRTDevice.handle,
-                                                         &cc))) {
+        if (SUCCEEDED(pD->KTCallbacks.pfnCreateContextVirtualCb(
+                          pD->hRTDevice.handle, &cc))) {
             pD->hKMContext = cc.hContext;
-            TR_LOG("present: kernel context created lazily (node 0)");
+            TR_LOG("present: VM-only kernel context created lazily (node 0)");
         } else {
             /* Leave hKMContext NULL: the DDI layer treats that as "present
              * unavailable, rendering still works", which is the correct

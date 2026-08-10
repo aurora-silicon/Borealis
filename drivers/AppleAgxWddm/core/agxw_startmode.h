@@ -49,8 +49,9 @@ enum agxw_start_mode {
     AGXW_START_MODE_DISABLED = 0,
     /* Inert adapter. Answers capability queries and nothing else. */
     AGXW_START_MODE_CAPS_PROBE = 1,
-    /* The real hardware lift. Not implemented yet; treated as DISABLED until
-     * it is, so a stale registry value cannot half-start a driver. */
+    /* The real hardware lift. It resolves to a complete, hardware-permitting
+     * policy, but StartDevice still preflights every backend callback and
+     * fails before touching hardware while that backend is incomplete. */
     AGXW_START_MODE_FULL = 2,
     AGXW_START_MODE_COUNT
 };
@@ -93,7 +94,68 @@ int agxw_start_policy_for_mode(enum agxw_start_mode mode,
 
 #define AGXW_PROBE_VALUE_NAME L"AgxwCapsProbeResult"
 #define AGXW_PROBE_MAGIC 0x50584741u /* 'AGXP', little-endian */
-#define AGXW_PROBE_VERSION 1u
+#define AGXW_PROBE_VERSION 3u
+#define AGXW_PROBE_QUERY_TRACE_COUNT 4u
+
+/*
+ * Persistent first FULL-start result.
+ *
+ * The binary record and its commit marker are separate registry values.  The
+ * writer first stores/flushes a zero marker, then stores/flushes the binary,
+ * and only then stores/flushes AGXW_FULL_START_COMMIT_VALUE.  A reader MUST
+ * ignore the binary unless the marker has that exact value.  This prevents a
+ * reset during ZwSetValueKey from turning a partial record into evidence.
+ *
+ * A committed record is never overwritten.  It therefore preserves the first
+ * FULL attempt across later PnP retries, including a later disabled start that
+ * would otherwise erase the only useful failure evidence.
+ */
+#define AGXW_FULL_START_FIRST_VALUE_NAME L"AgxwFullStartFirstResult"
+#define AGXW_FULL_START_FIRST_VALID_VALUE_NAME \
+    L"AgxwFullStartFirstResultValid"
+#define AGXW_FULL_START_MAGIC UINT32_C(0x46574741) /* 'AGWF', LE */
+#define AGXW_FULL_START_VERSION 1u
+#define AGXW_FULL_START_COMMIT_VALUE UINT32_C(0x56584741) /* 'AGXV', LE */
+#define AGXW_FULL_START_STAGE_COUNT 9u
+#define AGXW_FULL_START_NO_STAGE UINT32_MAX
+
+struct agxw_full_start_result {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t struct_size;
+    uint32_t start_mode;
+
+    /* agxw_hardware_start() return (enum agxw_hardware_status). */
+    int32_t orchestrator_status;
+    /* The failing acquire/release stage, or AGXW_FULL_START_NO_STAGE. */
+    uint32_t failed_stage;
+    /* Stages still owned after rollback. A success has all nine bits set. */
+    uint32_t acquired_mask;
+    /* Exact current backend NTSTATUS, not its collapsed StartDevice status. */
+    int32_t backend_status;
+    /* Exact original acquire NTSTATUS if rollback later failed. */
+    int32_t start_backend_status;
+    /* NTSTATUS returned by DxgkDdiStartDevice. */
+    int32_t returned_status;
+    uint32_t stage_count;
+    uint32_t reserved;
+};
+
+_Static_assert(sizeof(struct agxw_full_start_result) == 48u,
+               "FULL-start telemetry ABI drift");
+
+void agxw_full_start_result_capture(
+    struct agxw_full_start_result *result,
+    int32_t orchestrator_status,
+    uint32_t failed_stage,
+    uint32_t acquired_mask,
+    int32_t backend_status,
+    int32_t start_backend_status,
+    int32_t returned_status);
+
+/* Structural validation for both the kernel writer and offline decoders. */
+int agxw_full_start_result_valid(
+    const struct agxw_full_start_result *result);
 
 /* Which DxgkDdiQueryAdapterInfo types dxgkrnl asked for. Bit positions are our
  * own dense numbering, NOT the DXGK_QUERYADAPTERINFOTYPE values, so the record
@@ -101,12 +163,25 @@ int agxw_start_policy_for_mode(enum agxw_start_mode mode,
 enum agxw_probe_qai_bit {
     AGXW_PROBE_QAI_UMDRIVERPRIVATE = 0,
     AGXW_PROBE_QAI_DRIVERCAPS = 1,
-    AGXW_PROBE_QAI_QUERYSEGMENT3 = 2,
+    AGXW_PROBE_QAI_QUERYSEGMENT4 = 2,
     AGXW_PROBE_QAI_GPUMMUCAPS = 3,
     AGXW_PROBE_QAI_PAGETABLELEVELDESC = 4,
     AGXW_PROBE_QAI_ADAPTERTYPE = 5,
     AGXW_PROBE_QAI_OTHER = 6,
+    AGXW_PROBE_QAI_PHYSICALADAPTERCAPS = 7,
+    AGXW_PROBE_QAI_64BITONLYCAPS = 8,
+    AGXW_PROBE_QAI_NODEPERFDATA = 9,
+    AGXW_PROBE_QAI_ADAPTERPERFDATA = 10,
+    AGXW_PROBE_QAI_ADAPTERPERFDATA_CAPS = 11,
+    AGXW_PROBE_QAI_GPUVERSION = 12,
     AGXW_PROBE_QAI_BIT_COUNT
+};
+
+struct agxw_probe_query_trace {
+    uint32_t raw_type;
+    uint32_t input_size;
+    uint32_t output_size;
+    int32_t status;
 };
 
 struct agxw_probe_result {
@@ -144,12 +219,37 @@ struct agxw_probe_result {
     uint32_t reported_page_size;
     uint32_t reported_wddm_version;
     uint32_t reported_segment_count;
+
+    /* Raw WDK DXGK_QUERYADAPTERINFOTYPE values for the first two refused
+     * queries. The dense qai_types_requested bitset intentionally cannot
+     * answer which future/reserved numeric type dxgkrnl supplied. */
+    uint32_t unsupported_query_type_count;
+    uint32_t unsupported_query_type0;
+    uint32_t unsupported_query_type1;
     uint32_t reserved;
+
+    /* Exact first calls at the public DDI boundary. This distinguishes a
+     * future-QAI refusal from a struct-size/version mismatch without needing
+     * a kernel debugger. query_call_count is the total, not merely the number
+     * retained in query_trace. */
+    uint32_t query_call_count;
+    struct agxw_probe_query_trace query_trace[AGXW_PROBE_QUERY_TRACE_COUNT];
 };
 
 /* Record one QueryAdapterInfo call. Total and safe on any input. */
 void agxw_probe_note_query(struct agxw_probe_result *result,
                            enum agxw_probe_qai_bit which);
+
+/* Record both the total and, for the first two calls, the exact raw WDK QAI
+ * numeric type. Total and safe on any input. */
+void agxw_probe_note_unsupported_query(struct agxw_probe_result *result,
+                                       uint32_t raw_type);
+
+void agxw_probe_note_query_call(struct agxw_probe_result *result,
+                                uint32_t raw_type,
+                                uint32_t input_size,
+                                uint32_t output_size,
+                                int32_t status);
 
 /* Record that page-table level `level` was requested. Levels >= 32 are ignored
  * rather than shifting out of range. */

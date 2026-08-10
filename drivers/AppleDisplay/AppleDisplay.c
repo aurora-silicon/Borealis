@@ -24,6 +24,9 @@
  */
 
 #include "AppleDisplay.h"
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
+#include "AppleDisplayLibrary.h"
+#endif
 
 /* ---- forward declarations (DXGK DDI set for a KMDOD) ---- */
 
@@ -261,6 +264,33 @@ static VOID AppleDisplayPublishStartTelemetry(
         (uint32_t)Device->PostDisplayInfo.ColorFormat;
     Device->StartTelemetry.target_id = Device->PostDisplayInfo.TargetId;
     Device->StartTelemetry.acpi_id = Device->PostDisplayInfo.AcpiId;
+    /* v2: DCP takeover evidence, refreshed on every publish. */
+    Device->StartTelemetry.dcp_boot_stage =
+        Device->DcpPlatform.Rtkit.BootStage;
+    Device->StartTelemetry.dcp_takeover_active =
+        Device->DcpTakeoverActive ? 1u : 0u;
+    Device->StartTelemetry.dcp_rtkit_crashed =
+        AppleDisplayRtkitPlatformHasCrashed(&Device->DcpPlatform.Rtkit)
+            ? 1u : 0u;
+    Device->StartTelemetry.dcp_panel_powered =
+        Device->DcpPlatform.Rtkit.PanelPowered ? 1u : 0u;
+    Device->StartTelemetry.dcp_timing_count =
+        Device->DcpPlatform.Rtkit.TimingCount;
+    Device->StartTelemetry.dcpep_callbacks_seen =
+        Device->DcpPlatform.Rtkit.Dcpep.callbacks_seen;
+    Device->StartTelemetry.dcpep_callbacks_declined =
+        Device->DcpPlatform.Rtkit.Dcpep.callbacks_declined;
+    RtlCopyMemory(&Device->StartTelemetry.dcpep_last_declined_tag,
+                  Device->DcpPlatform.Rtkit.Dcpep.last_declined_tag,
+                  sizeof(Device->StartTelemetry.dcpep_last_declined_tag));
+    Device->StartTelemetry.swaps_submitted =
+        Device->DcpPlatform.Rtkit.Swap.submitted_count;
+    Device->StartTelemetry.swaps_completed =
+        Device->DcpPlatform.Rtkit.Swap.completed_count;
+    Device->StartTelemetry.swap_complete_input_size =
+        Device->DcpPlatform.Rtkit.SwapCompleteInputSize;
+    Device->StartTelemetry.swap_complete_layout =
+        Device->DcpPlatform.Rtkit.SwapCompleteLayout;
 
     Status = IoOpenDeviceRegistryKey(
         Device->PhysicalDeviceObject, PLUGPLAY_REGKEY_DEVICE,
@@ -273,6 +303,140 @@ static VOID AppleDisplayPublishStartTelemetry(
     Status = ZwSetValueKey(Key, &ValueName, 0, REG_BINARY,
                            &Device->StartTelemetry,
                            (ULONG)sizeof(Device->StartTelemetry));
+    if (Flush && NT_SUCCESS(Status)) {
+        (void)ZwFlushKey(Key);
+    }
+    ZwClose(Key);
+}
+
+/* ---- runtime (present/visibility) telemetry ---- */
+
+static VOID AppleDisplayInitializeRuntimeTelemetry(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    RtlZeroMemory(&Device->RuntimeTelemetry,
+                  sizeof(Device->RuntimeTelemetry));
+    Device->RuntimeTelemetry.signature =
+        APPLE_DISPLAY_RUNTIME_TELEMETRY_SIGNATURE;
+    Device->RuntimeTelemetry.version =
+        APPLE_DISPLAY_RUNTIME_TELEMETRY_VERSION;
+    Device->RuntimeTelemetry.size =
+        (uint32_t)sizeof(Device->RuntimeTelemetry);
+}
+
+/* Mirror the VidPN state the drop gate actually tests, so every snapshot
+ * carries it.  Caller holds DcpRuntimeLock. */
+static VOID AppleDisplayRuntimeTelemetrySyncLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    Device->RuntimeTelemetry.committed = Device->Committed ? 1u : 0u;
+    Device->RuntimeTelemetry.committed_source_id =
+        (uint32_t)Device->CommittedSourceId;
+    Device->RuntimeTelemetry.source_visible =
+        Device->SourceVisible ? 1u : 0u;
+}
+
+/* Take the publishable snapshot.  Caller holds DcpRuntimeLock; the registry
+ * write itself must happen OUTSIDE the lock (a fast mutex raises to
+ * APC_LEVEL and Zw registry calls require PASSIVE_LEVEL). */
+static VOID AppleDisplayRuntimeTelemetrySnapshotLocked(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _Out_ struct apple_display_runtime_telemetry_v1 *Snapshot)
+{
+    AppleDisplayRuntimeTelemetrySyncLocked(Device);
+    Device->RuntimeTelemetry.publish_count++;
+    *Snapshot = Device->RuntimeTelemetry;
+}
+
+static VOID AppleDisplayPublishRuntimeTelemetry(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const struct apple_display_runtime_telemetry_v1 *Snapshot,
+    _In_ BOOLEAN Flush)
+{
+    UNICODE_STRING ValueName;
+    HANDLE Key = NULL;
+    NTSTATUS Status;
+
+    if (Device == NULL || Device->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    Status = IoOpenDeviceRegistryKey(
+        Device->PhysicalDeviceObject, PLUGPLAY_REGKEY_DEVICE,
+        KEY_SET_VALUE, &Key);
+    if (!NT_SUCCESS(Status)) {
+        InterlockedIncrement(
+            (volatile LONG *)&Device->RuntimeTelemetry.publish_failures);
+        return;
+    }
+    RtlInitUnicodeString(&ValueName,
+                         APPLE_DISPLAY_RUNTIME_TELEMETRY_VALUE);
+    Status = ZwSetValueKey(Key, &ValueName, 0, REG_BINARY,
+                           (PVOID)Snapshot, (ULONG)sizeof(*Snapshot));
+    if (!NT_SUCCESS(Status)) {
+        InterlockedIncrement(
+            (volatile LONG *)&Device->RuntimeTelemetry.publish_failures);
+    } else if (Flush) {
+        (void)ZwFlushKey(Key);
+    }
+    ZwClose(Key);
+}
+
+/* Record one DMM/monitor-probe event and publish the snapshot.  Counter and
+ * LastStatus point INTO Device->RuntimeTelemetry (stable addresses); they are
+ * only dereferenced under the lock.  Unflushed: these matter while the
+ * machine is up and reachable, and the flushed visibility/commit events
+ * bound the loss window if it is not. */
+static VOID AppleDisplayRuntimeRecordDmm(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device, _Inout_ uint32_t *Counter,
+    _Out_opt_ int32_t *LastStatus, _In_ NTSTATUS Status)
+{
+    struct apple_display_runtime_telemetry_v1 Snapshot;
+
+    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    (*Counter)++;
+    if (LastStatus != NULL) {
+        *LastStatus = (int32_t)Status;
+    }
+    Device->RuntimeTelemetry.sampled |= APPLE_DISPLAY_RUNTIME_SAMPLED_DMM;
+    AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot, FALSE);
+}
+
+/* ---- cofunctionality diagnostics ----
+ *
+ * Raw, unmasked DMM evidence as individual REG_DWORD values under the
+ * device's Device Parameters key.  The 360-byte ADRT ABI stays untouched.
+ * These exist because the 0.1.158 boot proved the DMM pivot loop is
+ * invariant to every signal this driver publishes: the next round of
+ * evidence must therefore come from what dxgkrnl HOLDS (the pinned modes
+ * it desires, the monitor set monitor.sys actually built), not from what
+ * we publish. */
+static VOID AppleDisplayWriteDiagValue(
+    _In_ PAPPLE_DISPLAY_DEVICE Device, _In_z_ PCWSTR Name, _In_ ULONG Value,
+    _In_ BOOLEAN Flush)
+{
+    UNICODE_STRING ValueName;
+    HANDLE Key = NULL;
+    NTSTATUS Status;
+
+    if (Device == NULL || Device->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    Status = IoOpenDeviceRegistryKey(
+        Device->PhysicalDeviceObject, PLUGPLAY_REGKEY_DEVICE,
+        KEY_SET_VALUE, &Key);
+    if (!NT_SUCCESS(Status)) {
+        return;
+    }
+    RtlInitUnicodeString(&ValueName, Name);
+    Status = ZwSetValueKey(Key, &ValueName, 0, REG_DWORD, &Value,
+                           (ULONG)sizeof(Value));
     if (Flush && NT_SUCCESS(Status)) {
         (void)ZwFlushKey(Key);
     }
@@ -304,6 +468,10 @@ static VOID AppleDisplayInitializeStartTelemetry(
     Device->StartTelemetry.initial_black_status =
         (int32_t)STATUS_NOT_SUPPORTED;
     Device->StartTelemetry.dart_adopt_status =
+        (int32_t)STATUS_NOT_SUPPORTED;
+    Device->StartTelemetry.dcp_takeover_status =
+        (int32_t)STATUS_NOT_SUPPORTED;
+    Device->StartTelemetry.dcp_cleanup_status =
         (int32_t)STATUS_NOT_SUPPORTED;
 }
 
@@ -411,10 +579,27 @@ static NTSTATUS AppleDisplaySetSourceVisibilityLocked(
 
 /* ---- device lifecycle ---- */
 
+static NTSTATUS AppleDisplayInitializeDeviceStorage(
+    _Out_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject)
+{
+    if (Device == NULL || PhysicalDeviceObject == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(Device, sizeof(*Device));
+    Device->PhysicalDeviceObject = PhysicalDeviceObject;
+    ExInitializeFastMutex(&Device->DcpRuntimeLock);
+    InitializeListHead(&Device->ScanoutList);
+    asi_disp_scanout_state_init(&Device->ScanoutState);
+    Device->AdapterPowerState = PowerDeviceD0;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AppleDisplayAddDevice(_In_ const PDEVICE_OBJECT PhysicalDeviceObject,
                                       _Outptr_ PVOID *MiniportDeviceContext)
 {
     PAPPLE_DISPLAY_DEVICE Device;
+    NTSTATUS Status;
 
     if (PhysicalDeviceObject == NULL || MiniportDeviceContext == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -427,12 +612,12 @@ static NTSTATUS AppleDisplayAddDevice(_In_ const PDEVICE_OBJECT PhysicalDeviceOb
     /* ExAllocatePool2 deliberately returns uninitialized storage.  Every
      * lifecycle and fail-closed decision below depends on NULL/FALSE being
      * the initial state, especially FrameBufferVa and PostDisplayOwned. */
-    RtlZeroMemory(Device, sizeof(*Device));
-    Device->PhysicalDeviceObject = PhysicalDeviceObject;
-    ExInitializeFastMutex(&Device->DcpRuntimeLock);
-    InitializeListHead(&Device->ScanoutList);
-    asi_disp_scanout_state_init(&Device->ScanoutState);
-    Device->AdapterPowerState = PowerDeviceD0;
+    Status = AppleDisplayInitializeDeviceStorage(Device,
+                                                 PhysicalDeviceObject);
+    if (!NT_SUCCESS(Status)) {
+        ExFreePoolWithTag(Device, APPLE_DISPLAY_POOL_TAG);
+        return Status;
+    }
     *MiniportDeviceContext = Device;
     return STATUS_SUCCESS;
 }
@@ -459,6 +644,9 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         return STATUS_INVALID_PARAMETER;
     }
     AppleDisplayInitializeStartTelemetry(Device);
+    /* Runtime counters are per-start: a StopDevice -> StartDevice cycle
+     * must not carry stale present/visibility history into the new epoch. */
+    AppleDisplayInitializeRuntimeTelemetry(Device);
     Device->PostDisplayOwned = FALSE;
     Device->InheritedFallbackActive = FALSE;
     RtlZeroMemory(&Device->PostDisplayInfo,
@@ -482,8 +670,22 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     asi_disp_scanout_state_restore_inherited(&Device->ScanoutState);
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
     Device->DxgkInterface = *DxgkInterface;
-    Status = DxgkInterface->DxgkCbGetDeviceInformation(DxgkInterface->DeviceHandle,
-                                                       &Device->DeviceInfo);
+    if (Device->EmbeddedResourceInventoryReady) {
+        /* The unified AppleAgxWddm owner has already called
+         * DxgkCbGetDeviceInformation and validated/copied the complete
+         * translated-resource inventory before touching AGX hardware.
+         * Reissuing that callback from the embedded display consumer is not
+         * only redundant: target dxgkrnl 26200 rejects the second invocation
+         * during the same StartDevice transaction with
+         * STATUS_INVALID_PARAMETER. The embedded path consumes only the
+         * normalized inventory below, so the outer owner remains the sole
+         * callback consumer. */
+        RtlZeroMemory(&Device->DeviceInfo, sizeof(Device->DeviceInfo));
+        Status = STATUS_SUCCESS;
+    } else {
+        Status = DxgkInterface->DxgkCbGetDeviceInformation(
+            DxgkInterface->DeviceHandle, &Device->DeviceInfo);
+    }
     Device->StartTelemetry.device_info_status = (int32_t)Status;
     AppleDisplayPublishStartTelemetry(
         Device, APPLE_DISPLAY_START_STAGE_DEVICE_INFO,
@@ -492,8 +694,14 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         return Status;
     }
 
-    Status = AppleDisplayDcpPlatformPrepare(
-        Device->DeviceInfo.TranslatedResourceList, &Device->DcpPlatform);
+    if (Device->EmbeddedResourceInventoryReady) {
+        Status = AppleDisplayDcpPlatformPrepareInventory(
+            &Device->EmbeddedResourceInventory, &Device->DcpPlatform);
+    } else {
+        Status = AppleDisplayDcpPlatformPrepare(
+            Device->DeviceInfo.TranslatedResourceList,
+            &Device->DcpPlatform);
+    }
     Device->StartTelemetry.dcp_prepare_status = (int32_t)Status;
     AppleDisplayPublishStartTelemetry(
         Device, APPLE_DISPLAY_START_STAGE_DCP_PREPARE,
@@ -540,6 +748,27 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         DxgkInterface->DeviceHandle, &Device->PostDisplayInfo);
     Device->StartTelemetry.acquire_post_status = (int32_t)AcquireStatus;
     if (NT_SUCCESS(AcquireStatus) && Device->PostDisplayInfo.Width != 0) {
+        if (Device->DcpPlatform.Inventory.boot_framebuffer_present &&
+            !asi_disp_boot_framebuffer_matches(
+                &Device->DcpPlatform.Inventory,
+                (uint64_t)Device->PostDisplayInfo.PhysicAddress.QuadPart,
+                Device->PostDisplayInfo.Pitch,
+                Device->PostDisplayInfo.Height)) {
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                       "AppleDisplay: POST framebuffer does not match "
+                       "firmware ownership resource pa=%llx pitch=%lu "
+                       "height=%lu resource=%llx/+%llx\n",
+                       Device->PostDisplayInfo.PhysicAddress.QuadPart,
+                       Device->PostDisplayInfo.Pitch,
+                       Device->PostDisplayInfo.Height,
+                       Device->DcpPlatform.Inventory.boot_framebuffer.start,
+                       Device->DcpPlatform.Inventory.boot_framebuffer.length);
+            (void)AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
+            AppleDisplayPublishStartTelemetry(
+                Device, APPLE_DISPLAY_START_STAGE_POST_ACQUIRE,
+                STATUS_DEVICE_CONFIGURATION_ERROR, TRUE);
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
         Device->PostDisplayOwned = TRUE;
         Device->StartTelemetry.source = APPLE_DISPLAY_START_SOURCE_POST;
         AppleDisplayPublishStartTelemetry(
@@ -661,8 +890,16 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     if (Device->DcpPlatform.InheritedFramebufferReady &&
         AppleDisplayDcpTakeoverEnabled(Device)) {
         Status = AppleDisplayRtkitPlatformBoot(&Device->DcpPlatform.Rtkit);
+        Device->StartTelemetry.dcp_takeover_status = (int32_t)Status;
         if (NT_SUCCESS(Status)) {
             TakeoverActive = TRUE;
+            /* Boot can advance through several firmware stages after the
+             * pre-call DART_ADOPT snapshot.  Flush the post-call state so a
+             * later start failure does not erase the successful takeover
+             * boundary either. */
+            AppleDisplayPublishStartTelemetry(
+                Device, APPLE_DISPLAY_START_STAGE_DART_ADOPT,
+                STATUS_PENDING, TRUE);
             DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                        "AppleDisplay: DCP takeover active hpd=%u "
                        "timings=%lu colors=%lu\n",
@@ -679,6 +916,16 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                        Device->DcpPlatform.Rtkit.BootStage, Status);
             ReleaseStatus =
                 AppleDisplayDcpPlatformRelease(&Device->DcpPlatform);
+            Device->StartTelemetry.dcp_cleanup_status =
+                (int32_t)ReleaseStatus;
+            /* v2 returned a failed cleanup here while the durable record
+             * still said DART_ADOPT/STATUS_PENDING.  Publish both raw
+             * results before deciding whether the safe POST-only fallback
+             * can continue. */
+            AppleDisplayPublishStartTelemetry(
+                Device, APPLE_DISPLAY_START_STAGE_DART_ADOPT,
+                NT_SUCCESS(ReleaseStatus) ? STATUS_PENDING : ReleaseStatus,
+                TRUE);
             if (!NT_SUCCESS(ReleaseStatus)) {
                 DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
                            "AppleDisplay: DCP takeover cleanup failed "
@@ -694,16 +941,15 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
                    "unavailable; POST-only scanout remains active\n");
     }
 
-    /* A 120 Hz VidPN is truthful only after the DCP path has both selected
-     * the native timing and completed the dcpep timestamp handshake.  The
-     * POST-only and dcpep-fallback paths retain the firmware's 60 Hz mode. */
-    RefreshHz = (TakeoverActive && Device->DcpPlatform.Rtkit.DcpepReady &&
-                 asi_disp_fb_is_j414s_native(
-                     Device->PostDisplayInfo.Width,
-                     Device->PostDisplayInfo.Height,
-                     Device->PostDisplayInfo.Pitch))
-                    ? ASI_DISP_J414S_REFRESH_HZ
-                    : 60u;
+    /* The WDDM-visible signal (AppleDisplayFillSignalInfo) is synthetic
+     * and refresh-independent; NativeTiming only contributes the visible
+     * geometry.  The EDID always carries the 60 Hz block -- its 16-bit
+     * 10-kHz pixel-clock field cannot express the native 120 Hz raster
+     * (74049 x 10 kHz, see AppleDisplayEdidCore.c) -- so keep the
+     * mode-core timing on the same 60 Hz block and every derived artifact
+     * stays EDID-consistent regardless of DCP state.  The DCP may still
+     * pace flips faster internally. */
+    RefreshHz = 60u;
 
     /*
      * Advertise the same EDID the firmware publishes so the monitor keeps
@@ -870,10 +1116,10 @@ static NTSTATUS AppleDisplayStopDeviceAndReleasePostDisplayOwnership(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AppleDisplayRemoveDevice(_In_ const PVOID MiniportDeviceContext)
+static NTSTATUS AppleDisplayRemoveDeviceCommon(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ BOOLEAN FreeStorage)
 {
-    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(MiniportDeviceContext);
-
     if (Device != NULL) {
         if (InterlockedCompareExchange(&Device->InterfaceReferenceCount, 0, 0) !=
             0) {
@@ -903,14 +1149,24 @@ static NTSTATUS AppleDisplayRemoveDevice(_In_ const PVOID MiniportDeviceContext)
         }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
         AppleDisplayUnmapFrameBuffer(Device);
-        ExFreePoolWithTag(Device, APPLE_DISPLAY_POOL_TAG);
+        if (FreeStorage) {
+            ExFreePoolWithTag(Device, APPLE_DISPLAY_POOL_TAG);
+        } else {
+            RtlZeroMemory(Device, sizeof(*Device));
+        }
     }
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AppleDisplayRemoveDevice(_In_ const PVOID MiniportDeviceContext)
+{
+    return AppleDisplayRemoveDeviceCommon(
+        AppleDisplayFromContext(MiniportDeviceContext), TRUE);
+}
+
 /* ---- children / monitor ---- */
 
-static NTSTATUS AppleDisplayQueryChildRelations(
+static NTSTATUS AppleDisplayQueryChildRelationsInner(
     _In_ const PVOID MiniportDeviceContext,
     _Inout_updates_bytes_(ChildRelationsSize) PDXGK_CHILD_DESCRIPTOR ChildRelations,
     _In_ ULONG ChildRelationsSize)
@@ -927,7 +1183,8 @@ static NTSTATUS AppleDisplayQueryChildRelations(
      * dxgkrnl having cleared caller-owned storage. */
     RtlZeroMemory(ChildRelations, ChildRelationsSize);
     ChildRelations[0].ChildDeviceType = TypeVideoOutput;
-    ChildRelations[0].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
+    ChildRelations[0].ChildCapabilities.HpdAwareness =
+        HpdAwarenessAlwaysConnected;
     ChildRelations[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
         D3DKMDT_VOT_INTERNAL;
     ChildRelations[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
@@ -938,7 +1195,7 @@ static NTSTATUS AppleDisplayQueryChildRelations(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AppleDisplayQueryChildStatus(_In_ const PVOID MiniportDeviceContext,
+static NTSTATUS AppleDisplayQueryChildStatusInner(_In_ const PVOID MiniportDeviceContext,
                                              _Inout_ PDXGK_CHILD_STATUS ChildStatus,
                                              _In_ BOOLEAN NonDestructiveOnly)
 {
@@ -971,7 +1228,7 @@ static NTSTATUS AppleDisplayQueryChildStatus(_In_ const PVOID MiniportDeviceCont
     }
 }
 
-static NTSTATUS AppleDisplayQueryDeviceDescriptor(
+static NTSTATUS AppleDisplayQueryDeviceDescriptorInner(
     _In_ const PVOID MiniportDeviceContext, _In_ ULONG ChildUid,
     _Inout_ PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor)
 {
@@ -1046,21 +1303,40 @@ static VOID AppleDisplayFillSignalInfo(const PAPPLE_DISPLAY_DEVICE Device,
                                        D3DKMDT_VIDEO_SIGNAL_INFO *Signal)
 {
     const struct asi_disp_timing *T = &Device->NativeTiming;
-    uint32_t Htotal = (uint32_t)T->hactive + T->hblank;
-    uint32_t Vtotal = (uint32_t)T->vactive + T->vblank;
-    uint32_t PixelHz = T->pclk_10khz * 10000u;
 
+    /* The proven full-WDDM2 signal shape, verbatim from the two drivers
+     * known to commit on this dxgkrnl family: the raster equals the
+     * visible region (TotalSize == ActiveSize) and the frequencies are
+     * the fixed constants 148500000/2475000 (= 60 Hz), 67500/1 and a
+     * 148.5 MHz pixel rate (UTM viogpu3d viogpu_vidpn.cpp
+     * BuildVideoSignalInfo; Microsoft roskmd Vc4Display.cpp
+     * dxgkVideoSignalInfo).
+     *
+     * This deliberately does NOT reproduce the EDID DTD raster.  DMM only
+     * commits a target mode that pairs with a monitor source mode
+     * carrying the identical signal, and it compares the representation,
+     * not the timing: publishing the DTD's own raster here (real
+     * blanking, 10 kHz-quantized clock, unreduced 370240000/6170752
+     * fractions) left the pairing at the mercy of monitor.sys's canonical
+     * reconstruction of the same DTD, which absorbs our byte-different
+     * copy at pfnAddMode (MODE_ALREADY_IN_MODESET) and stores its own
+     * field encoding.  The exact (target, monitor) pair then never
+     * existed, DMM re-ran EnumVidPnCofuncModality over the same
+     * single-path VidPN (the observed 7x5 pivot cycle) and CommitVidPn
+     * was never reached.  The synthetic signal cannot collide with any
+     * EDID-derived mode, so the pair below always survives in both sets.
+     * No hardware is programmed from these values in rung (a); the DCP
+     * owns the real raster and the EDID keeps the monitor identity. */
     RtlZeroMemory(Signal, sizeof(*Signal));
     Signal->VideoStandard = D3DKMDT_VSS_OTHER;
-    Signal->TotalSize.cx = (LONG)Htotal;
-    Signal->TotalSize.cy = (LONG)Vtotal;
-    Signal->ActiveSize.cx = (LONG)T->hactive;
-    Signal->ActiveSize.cy = (LONG)T->vactive;
-    Signal->VSyncFreq.Numerator = PixelHz;
-    Signal->VSyncFreq.Denominator = Htotal * Vtotal;
-    Signal->HSyncFreq.Numerator = PixelHz;
-    Signal->HSyncFreq.Denominator = Htotal;
-    Signal->PixelRate = PixelHz;
+    Signal->TotalSize.cx = (LONG)T->hactive;
+    Signal->TotalSize.cy = (LONG)T->vactive;
+    Signal->ActiveSize = Signal->TotalSize;
+    Signal->VSyncFreq.Numerator = 148500000u;
+    Signal->VSyncFreq.Denominator = 2475000u;
+    Signal->HSyncFreq.Numerator = 67500u;
+    Signal->HSyncFreq.Denominator = 1u;
+    Signal->PixelRate = 148500000u;
     Signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
@@ -1085,29 +1361,127 @@ static BOOLEAN AppleDisplaySourceModeMatches(
            Format->PixelValueAccessMode == D3DKMDT_PVAM_DIRECT;
 }
 
+static BOOLEAN AppleDisplaySignalInfosEqual(
+    const D3DKMDT_VIDEO_SIGNAL_INFO *Signal,
+    const D3DKMDT_VIDEO_SIGNAL_INFO *Expected)
+{
+    return Signal->VideoStandard == Expected->VideoStandard &&
+           Signal->TotalSize.cx == Expected->TotalSize.cx &&
+           Signal->TotalSize.cy == Expected->TotalSize.cy &&
+           Signal->ActiveSize.cx == Expected->ActiveSize.cx &&
+           Signal->ActiveSize.cy == Expected->ActiveSize.cy &&
+           Signal->VSyncFreq.Numerator == Expected->VSyncFreq.Numerator &&
+           Signal->VSyncFreq.Denominator == Expected->VSyncFreq.Denominator &&
+           Signal->HSyncFreq.Numerator == Expected->HSyncFreq.Numerator &&
+           Signal->HSyncFreq.Denominator == Expected->HSyncFreq.Denominator &&
+           Signal->PixelRate == Expected->PixelRate &&
+           Signal->ScanLineOrdering == Expected->ScanLineOrdering;
+}
+
+/* Census of the monitor source mode set as monitor.sys actually built it,
+ * taken at the only moment the driver holds its handle.  Captures the set
+ * size, how many member signals equal our published target signal, and the
+ * preferred mode's canonical field encoding -- the representation dxgkrnl
+ * pairs against, which no amount of publishing on our side can reveal. */
+static VOID AppleDisplayDiagCensusMonitorModes(
+    _In_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const DXGK_MONITORSOURCEMODESET_INTERFACE *Interface,
+    _In_ D3DKMDT_HMONITORSOURCEMODESET hModeSet)
+{
+    D3DKMDT_VIDEO_SIGNAL_INFO Ours;
+    const D3DKMDT_MONITOR_SOURCE_MODE *Mode = NULL;
+    const D3DKMDT_MONITOR_SOURCE_MODE *Preferred = NULL;
+    SIZE_T NumModes = 0;
+    ULONG MatchCount = 0;
+    NTSTATUS Status;
+
+    AppleDisplayFillSignalInfo(Device, &Ours);
+    if (NT_SUCCESS(Interface->pfnGetNumModes(hModeSet, &NumModes))) {
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonitorModeCount",
+                                   (ULONG)NumModes, FALSE);
+    }
+    for (Status = Interface->pfnAcquireFirstModeInfo(hModeSet, &Mode);
+         Status == STATUS_SUCCESS && Mode != NULL;) {
+        const D3DKMDT_MONITOR_SOURCE_MODE *Next = NULL;
+
+        if (AppleDisplaySignalInfosEqual(&Mode->VideoSignalInfo, &Ours)) {
+            MatchCount++;
+        }
+        Status = Interface->pfnAcquireNextModeInfo(hModeSet, Mode, &Next);
+        (VOID)Interface->pfnReleaseModeInfo(hModeSet, Mode);
+        Mode = Next;
+    }
+    AppleDisplayWriteDiagValue(Device, L"AgxDiagMonitorMatchCount",
+                               MatchCount, FALSE);
+    Status = Interface->pfnAcquirePreferredModeInfo(hModeSet, &Preferred);
+    AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefAcquireStatus",
+                               (ULONG)Status, !NT_SUCCESS(Status));
+    if (NT_SUCCESS(Status) && Preferred != NULL) {
+        const D3DKMDT_VIDEO_SIGNAL_INFO *S = &Preferred->VideoSignalInfo;
+
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefVideoStandard",
+                                   (ULONG)S->VideoStandard, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefTotalCx",
+                                   (ULONG)S->TotalSize.cx, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefTotalCy",
+                                   (ULONG)S->TotalSize.cy, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefActiveCx",
+                                   (ULONG)S->ActiveSize.cx, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefActiveCy",
+                                   (ULONG)S->ActiveSize.cy, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefVSyncNum",
+                                   S->VSyncFreq.Numerator, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefVSyncDen",
+                                   S->VSyncFreq.Denominator, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefHSyncNum",
+                                   S->HSyncFreq.Numerator, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefHSyncDen",
+                                   S->HSyncFreq.Denominator, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefPixelRate",
+                                   (ULONG)S->PixelRate, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagMonPrefScanLine",
+                                   (ULONG)S->ScanLineOrdering, TRUE);
+        (VOID)Interface->pfnReleaseModeInfo(hModeSet, Preferred);
+    }
+}
+
+/* BasicDisplay and the previously proven AppleDisplay desktop both use this
+ * target-mode shape.  Windows accepts it as the panel topology even when it
+ * rejects or ignores an otherwise equivalent fully specified timing. */
+static VOID AppleDisplayFillNotSpecifiedSignalInfo(
+    const PAPPLE_DISPLAY_DEVICE Device, D3DKMDT_VIDEO_SIGNAL_INFO *Signal)
+{
+    const struct asi_disp_timing *T = &Device->NativeTiming;
+
+    RtlZeroMemory(Signal, sizeof(*Signal));
+    Signal->VideoStandard = D3DKMDT_VSS_OTHER;
+    Signal->TotalSize.cx = (LONG)D3DKMDT_DIMENSION_NOTSPECIFIED;
+    Signal->TotalSize.cy = (LONG)D3DKMDT_DIMENSION_NOTSPECIFIED;
+    Signal->ActiveSize.cx = (LONG)T->hactive;
+    Signal->ActiveSize.cy = (LONG)T->vactive;
+    Signal->VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    Signal->VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    Signal->HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    Signal->HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    Signal->PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    Signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+}
+
 static BOOLEAN AppleDisplayTargetModeMatches(
     const PAPPLE_DISPLAY_DEVICE Device,
     const D3DKMDT_VIDPN_TARGET_MODE *Mode)
 {
     D3DKMDT_VIDEO_SIGNAL_INFO Expected;
-    const D3DKMDT_VIDEO_SIGNAL_INFO *Signal;
 
     if (Mode == NULL) {
         return FALSE;
     }
     AppleDisplayFillSignalInfo(Device, &Expected);
-    Signal = &Mode->VideoSignalInfo;
-    return Signal->VideoStandard == Expected.VideoStandard &&
-           Signal->TotalSize.cx == Expected.TotalSize.cx &&
-           Signal->TotalSize.cy == Expected.TotalSize.cy &&
-           Signal->ActiveSize.cx == Expected.ActiveSize.cx &&
-           Signal->ActiveSize.cy == Expected.ActiveSize.cy &&
-           Signal->VSyncFreq.Numerator == Expected.VSyncFreq.Numerator &&
-           Signal->VSyncFreq.Denominator == Expected.VSyncFreq.Denominator &&
-           Signal->HSyncFreq.Numerator == Expected.HSyncFreq.Numerator &&
-           Signal->HSyncFreq.Denominator == Expected.HSyncFreq.Denominator &&
-           Signal->PixelRate == Expected.PixelRate &&
-           Signal->ScanLineOrdering == Expected.ScanLineOrdering;
+    if (AppleDisplaySignalInfosEqual(&Mode->VideoSignalInfo, &Expected)) {
+        return TRUE;
+    }
+    AppleDisplayFillNotSpecifiedSignalInfo(Device, &Expected);
+    return AppleDisplaySignalInfosEqual(&Mode->VideoSignalInfo, &Expected);
 }
 
 static NTSTATUS AppleDisplayValidatePath(
@@ -1202,6 +1576,15 @@ static NTSTATUS AppleDisplayPinnedModesMatch(
     }
     Status = SourceInterface->pfnAcquirePinnedModeInfo(hSourceModeSet,
                                                        &SourceMode);
+    if (NT_SUCCESS(Status) && SourceMode != NULL) {
+        /* dxgkrnl's DESIRED pinned source mode: 1 = ours, 2 = foreign.
+         * Written only when a pinned mode exists, so a later unpinned
+         * probe never erases the evidence. */
+        AppleDisplayWriteDiagValue(
+            Device, L"AgxDiagDesiredSrcPinned",
+            AppleDisplaySourceModeMatches(Device, SourceMode) ? 1u : 2u,
+            FALSE);
+    }
     if (NT_SUCCESS(Status) && SourceMode != NULL &&
         !AppleDisplaySourceModeMatches(Device, SourceMode)) {
         Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -1233,6 +1616,40 @@ static NTSTATUS AppleDisplayPinnedModesMatch(
     }
     Status = TargetInterface->pfnAcquirePinnedModeInfo(hTargetModeSet,
                                                        &TargetMode);
+    if (NT_SUCCESS(Status) && TargetMode != NULL) {
+        /* dxgkrnl's DESIRED pinned target mode -- the strongest available
+         * probe of a stale CCD-database restore.  Shape: 1 = our explicit
+         * signal, 2 = the legacy NOTSPECIFIED shape (a mode this driver
+         * can no longer publish through pfnAddMode), 3 = foreign.  The raw
+         * fields identify exactly what dxgkrnl wants pinned. */
+        const D3DKMDT_VIDEO_SIGNAL_INFO *S = &TargetMode->VideoSignalInfo;
+        D3DKMDT_VIDEO_SIGNAL_INFO Expected;
+        ULONG Shape;
+
+        AppleDisplayFillSignalInfo(Device, &Expected);
+        if (AppleDisplaySignalInfosEqual(S, &Expected)) {
+            Shape = 1u;
+        } else {
+            AppleDisplayFillNotSpecifiedSignalInfo(Device, &Expected);
+            Shape = AppleDisplaySignalInfosEqual(S, &Expected) ? 2u : 3u;
+        }
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagDesiredTgtPinned",
+                                   Shape, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagDesiredTgtTotalCx",
+                                   (ULONG)S->TotalSize.cx, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagDesiredTgtTotalCy",
+                                   (ULONG)S->TotalSize.cy, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagDesiredTgtActiveCx",
+                                   (ULONG)S->ActiveSize.cx, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagDesiredTgtActiveCy",
+                                   (ULONG)S->ActiveSize.cy, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagDesiredTgtVSyncNum",
+                                   S->VSyncFreq.Numerator, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagDesiredTgtVSyncDen",
+                                   S->VSyncFreq.Denominator, FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagDesiredTgtPixelRate",
+                                   (ULONG)S->PixelRate, TRUE);
+    }
     if (NT_SUCCESS(Status) && TargetMode != NULL &&
         !AppleDisplayTargetModeMatches(Device, TargetMode)) {
         Status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
@@ -1260,7 +1677,7 @@ static NTSTATUS AppleDisplayPinnedModesMatch(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AppleDisplayIsSupportedVidPn(
+static NTSTATUS AppleDisplayIsSupportedVidPnInner(
     _In_ const HANDLE hAdapter, _Inout_ DXGKARG_ISSUPPORTEDVIDPN *pIsSupportedVidPn)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
@@ -1332,10 +1749,18 @@ static NTSTATUS AppleDisplayRecommendFunctionalVidPn(
     _In_ const HANDLE hAdapter,
     _In_ const DXGKARG_RECOMMENDFUNCTIONALVIDPN *const pRecommendFunctionalVidPn)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
+    NTSTATUS Status = STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
+
     UNREFERENCED_PARAMETER(pRecommendFunctionalVidPn);
     /* Let dxgkrnl construct the VidPN from our monitor modes. */
-    return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
+    if (Device != NULL) {
+        AppleDisplayRuntimeRecordDmm(
+            Device, &Device->RuntimeTelemetry.recommend_functional_calls,
+            &Device->RuntimeTelemetry.last_recommend_functional_status,
+            Status);
+    }
+    return Status;
 }
 
 static NTSTATUS AppleDisplayAddSingleSourceMode(
@@ -1367,25 +1792,47 @@ static NTSTATUS AppleDisplayAddSingleSourceMode(
 }
 
 static NTSTATUS AppleDisplayAddSingleTargetMode(
-    const PAPPLE_DISPLAY_DEVICE Device,
+    PAPPLE_DISPLAY_DEVICE Device,
     const DXGK_VIDPNTARGETMODESET_INTERFACE *ModeSetInterface,
     D3DKMDT_HVIDPNTARGETMODESET hModeSet)
 {
     D3DKMDT_VIDPN_TARGET_MODE *Mode;
     NTSTATUS Status;
 
+    /* Full WDDM2 rejects the BasicDisplay/KMDOD NOTSPECIFIED target shape
+     * with STATUS_GRAPHICS_INVALID_FREQUENCY even when it is the only mode in
+     * the set.  Publish exactly one explicit mode carrying the proven
+     * UTM/Vc4 synthetic signal (see AppleDisplayFillSignalInfo);
+     * RecommendMonitorModes adds the identical signal, so the
+     * (target, monitor) pair DMM pins always exists.  The EDID keeps the
+     * monitor identity and is deliberately not the source of this
+     * signal. */
     Status = ModeSetInterface->pfnCreateNewModeInfo(hModeSet, &Mode);
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
     AppleDisplayFillSignalInfo(Device, &Mode->VideoSignalInfo);
     Mode->Preference = D3DKMDT_MP_PREFERRED;
-
     Status = ModeSetInterface->pfnAddMode(hModeSet, Mode);
     if (!NT_SUCCESS(Status)) {
         (VOID)ModeSetInterface->pfnReleaseModeInfo(hModeSet, Mode);
     }
-    return Status;
+    /* Raw pfnAddMode status, before the ALREADY_IN_MODESET normalization
+     * on return. */
+    AppleDisplayWriteDiagValue(Device, L"AgxDiagTargetAddStatus",
+                               (ULONG)Status, FALSE);
+
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        Device->RuntimeTelemetry.target_native_add_status =
+            (int32_t)Status;
+        Device->RuntimeTelemetry.target_fallback_add_status =
+            (int32_t)STATUS_NOT_SUPPORTED;
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    }
+    return Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET
+               ? STATUS_SUCCESS
+               : Status;
 }
 
 /* pfnAssign{Source,Target}ModeSet consumes the new mode-set handle after it
@@ -1408,9 +1855,57 @@ static BOOLEAN AppleDisplayTargetModeSetWasConsumed(NTSTATUS Status)
            Status != STATUS_GRAPHICS_INVALID_VIDPN_TARGETMODESET;
 }
 
-static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
+typedef struct _APPLE_DISPLAY_ENUM_DIAGNOSTICS {
+    uint32_t PivotType;
+    uint32_t PivotSourceId;
+    uint32_t PivotTargetId;
+    uint32_t PathsSeen;
+    uint32_t LastPathSourceId;
+    uint32_t LastPathTargetId;
+    uint32_t SourcePinnedSeen;
+    uint32_t SourceUnpinnedSeen;
+    uint32_t SourceRebuilds;
+    uint32_t TargetPinnedSeen;
+    uint32_t TargetUnpinnedSeen;
+    uint32_t TargetRebuilds;
+    uint32_t PathUpdates;
+    uint32_t LastScaling;
+    uint32_t LastScalingSupportBefore;
+    uint32_t LastScalingSupportAfter;
+    uint32_t LastRotation;
+    uint32_t LastRotationSupportBefore;
+    uint32_t LastRotationSupportAfter;
+    uint32_t LastTargetColorBasis;
+} APPLE_DISPLAY_ENUM_DIAGNOSTICS;
+
+static uint32_t AppleDisplayScalingSupportMask(
+    _In_ const D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT *Support)
+{
+    return ((uint32_t)Support->Identity << 0) |
+           ((uint32_t)Support->Centered << 1) |
+           ((uint32_t)Support->Stretched << 2) |
+           ((uint32_t)Support->AspectRatioCenteredMax << 3) |
+           ((uint32_t)Support->Custom << 4);
+}
+
+static uint32_t AppleDisplayRotationSupportMask(
+    _In_ const D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT *Support)
+{
+    return ((uint32_t)Support->Identity << 0) |
+           ((uint32_t)Support->Rotate90 << 1) |
+           ((uint32_t)Support->Rotate180 << 2) |
+           ((uint32_t)Support->Rotate270 << 3) |
+           ((uint32_t)Support->Offset0 << 4) |
+           ((uint32_t)Support->Offset90 << 5) |
+           ((uint32_t)Support->Offset180 << 6) |
+           ((uint32_t)Support->Offset270 << 7);
+}
+
+static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner(
     _In_ const HANDLE hAdapter,
-    _In_ const DXGKARG_ENUMVIDPNCOFUNCMODALITY *const pEnumCofuncModality)
+    _In_ const DXGKARG_ENUMVIDPNCOFUNCMODALITY *const pEnumCofuncModality,
+    _Out_ uint32_t *FailStep,
+    _Out_ APPLE_DISPLAY_ENUM_DIAGNOSTICS *Diagnostics)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
     const DXGK_VIDPN_INTERFACE *VidPnInterface;
@@ -1419,15 +1914,45 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
     const D3DKMDT_VIDPN_PRESENT_PATH *Path;
     NTSTATUS Status;
 
-    if (Device == NULL || pEnumCofuncModality == NULL) {
+    /* FailStep names the call that is ABOUT to run; on a failure return it
+     * therefore names the call that produced the status.  Costs nothing on
+     * success and converts one status into a located status. */
+    *FailStep = APPLE_DISPLAY_ENUM_STEP_NONE;
+    if (Device == NULL || pEnumCofuncModality == NULL ||
+        Diagnostics == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    RtlZeroMemory(Diagnostics, sizeof(*Diagnostics));
+    Diagnostics->PivotType = (uint32_t)pEnumCofuncModality->EnumPivotType;
+    Diagnostics->PivotSourceId = UINT32_MAX;
+    Diagnostics->PivotTargetId = UINT32_MAX;
+    switch (pEnumCofuncModality->EnumPivotType) {
+    case D3DKMDT_EPT_VIDPNSOURCE:
+        Diagnostics->PivotSourceId =
+            (uint32_t)pEnumCofuncModality->EnumPivot.VidPnSourceId;
+        break;
+    case D3DKMDT_EPT_VIDPNTARGET:
+        Diagnostics->PivotTargetId =
+            (uint32_t)pEnumCofuncModality->EnumPivot.VidPnTargetId;
+        break;
+    case D3DKMDT_EPT_SCALING:
+    case D3DKMDT_EPT_ROTATION:
+        Diagnostics->PivotSourceId =
+            (uint32_t)pEnumCofuncModality->EnumPivot.VidPnSourceId;
+        Diagnostics->PivotTargetId =
+            (uint32_t)pEnumCofuncModality->EnumPivot.VidPnTargetId;
+        break;
+    default:
+        break;
+    }
+    *FailStep = APPLE_DISPLAY_ENUM_STEP_QUERY_VIDPN_INTERFACE;
     Status = Device->DxgkInterface.DxgkCbQueryVidPnInterface(
         pEnumCofuncModality->hConstrainingVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1,
         &VidPnInterface);
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
+    *FailStep = APPLE_DISPLAY_ENUM_STEP_GET_TOPOLOGY;
     Status = VidPnInterface->pfnGetTopology(pEnumCofuncModality->hConstrainingVidPn,
                                             &hTopology, &TopologyInterface);
     if (!NT_SUCCESS(Status)) {
@@ -1438,6 +1963,27 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
          Status == STATUS_SUCCESS;) {
         const D3DKMDT_VIDPN_PRESENT_PATH *NextPath = NULL;
 
+        Diagnostics->PathsSeen++;
+        Diagnostics->LastPathSourceId = (uint32_t)Path->VidPnSourceId;
+        Diagnostics->LastPathTargetId = (uint32_t)Path->VidPnTargetId;
+        Diagnostics->LastScaling =
+            (uint32_t)Path->ContentTransformation.Scaling;
+        Diagnostics->LastScalingSupportBefore =
+            AppleDisplayScalingSupportMask(
+                &Path->ContentTransformation.ScalingSupport);
+        Diagnostics->LastScalingSupportAfter =
+            Diagnostics->LastScalingSupportBefore;
+        Diagnostics->LastRotation =
+            (uint32_t)Path->ContentTransformation.Rotation;
+        Diagnostics->LastRotationSupportBefore =
+            AppleDisplayRotationSupportMask(
+                &Path->ContentTransformation.RotationSupport);
+        Diagnostics->LastRotationSupportAfter =
+            Diagnostics->LastRotationSupportBefore;
+        Diagnostics->LastTargetColorBasis =
+            (uint32_t)Path->VidPnTargetColorBasis;
+
+        *FailStep = APPLE_DISPLAY_ENUM_STEP_VALIDATE_PATH;
         Status = AppleDisplayValidatePath(Path, TRUE);
         if (!NT_SUCCESS(Status)) {
             goto ReleasePath;
@@ -1450,14 +1996,23 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
             const DXGK_VIDPNSOURCEMODESET_INTERFACE *SourceModeSetInterface;
             const D3DKMDT_VIDPN_SOURCE_MODE *PinnedMode = NULL;
 
+            *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_ACQUIRE;
             Status = VidPnInterface->pfnAcquireSourceModeSet(
                 pEnumCofuncModality->hConstrainingVidPn, Path->VidPnSourceId,
                 &hSourceModeSet, &SourceModeSetInterface);
             if (!NT_SUCCESS(Status)) {
                 goto ReleasePath;
             }
+            *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_PINNED_QUERY;
             Status = SourceModeSetInterface->pfnAcquirePinnedModeInfo(hSourceModeSet,
                                                                       &PinnedMode);
+            if (NT_SUCCESS(Status)) {
+                if (PinnedMode != NULL) {
+                    Diagnostics->SourcePinnedSeen++;
+                } else {
+                    Diagnostics->SourceUnpinnedSeen++;
+                }
+            }
             if (NT_SUCCESS(Status) && PinnedMode == NULL &&
                 !(pEnumCofuncModality->EnumPivotType ==
                       D3DKMDT_EPT_VIDPNSOURCE &&
@@ -1468,20 +2023,26 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
                 NTSTATUS ReleaseStatus;
                 BOOLEAN NewModeSetOwned = TRUE;
 
+                Diagnostics->SourceRebuilds++;
+
+                *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_RELEASE_OLD;
                 Status = VidPnInterface->pfnReleaseSourceModeSet(
                     pEnumCofuncModality->hConstrainingVidPn, hSourceModeSet);
                 if (!NT_SUCCESS(Status)) {
                     goto ReleasePath;
                 }
+                *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_CREATE;
                 Status = VidPnInterface->pfnCreateNewSourceModeSet(
                     pEnumCofuncModality->hConstrainingVidPn, Path->VidPnSourceId,
                     &hNewModeSet, &NewModeSetInterface);
                 if (!NT_SUCCESS(Status)) {
                     goto ReleasePath;
                 }
+                *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_ADD_MODE;
                 Status = AppleDisplayAddSingleSourceMode(Device, NewModeSetInterface,
                                                          hNewModeSet);
                 if (NT_SUCCESS(Status)) {
+                    *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_ASSIGN;
                     Status = VidPnInterface->pfnAssignSourceModeSet(
                         pEnumCofuncModality->hConstrainingVidPn,
                         Path->VidPnSourceId, hNewModeSet);
@@ -1510,7 +2071,10 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
                     }
                 }
                 {
-                    NTSTATUS ReleaseStatus =
+                    NTSTATUS ReleaseStatus;
+
+                    *FailStep = APPLE_DISPLAY_ENUM_STEP_SOURCE_RELEASE;
+                    ReleaseStatus =
                         VidPnInterface->pfnReleaseSourceModeSet(
                             pEnumCofuncModality->hConstrainingVidPn,
                             hSourceModeSet);
@@ -1532,14 +2096,23 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
             const DXGK_VIDPNTARGETMODESET_INTERFACE *TargetModeSetInterface;
             const D3DKMDT_VIDPN_TARGET_MODE *PinnedMode = NULL;
 
+            *FailStep = APPLE_DISPLAY_ENUM_STEP_TARGET_ACQUIRE;
             Status = VidPnInterface->pfnAcquireTargetModeSet(
                 pEnumCofuncModality->hConstrainingVidPn, Path->VidPnTargetId,
                 &hTargetModeSet, &TargetModeSetInterface);
             if (!NT_SUCCESS(Status)) {
                 goto ReleasePath;
             }
+            *FailStep = APPLE_DISPLAY_ENUM_STEP_TARGET_PINNED_QUERY;
             Status = TargetModeSetInterface->pfnAcquirePinnedModeInfo(hTargetModeSet,
                                                                       &PinnedMode);
+            if (NT_SUCCESS(Status)) {
+                if (PinnedMode != NULL) {
+                    Diagnostics->TargetPinnedSeen++;
+                } else {
+                    Diagnostics->TargetUnpinnedSeen++;
+                }
+            }
             if (NT_SUCCESS(Status) && PinnedMode == NULL &&
                 !(pEnumCofuncModality->EnumPivotType ==
                       D3DKMDT_EPT_VIDPNTARGET &&
@@ -1550,20 +2123,26 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
                 NTSTATUS ReleaseStatus;
                 BOOLEAN NewModeSetOwned = TRUE;
 
+                Diagnostics->TargetRebuilds++;
+
+                *FailStep = APPLE_DISPLAY_ENUM_STEP_TARGET_RELEASE_OLD;
                 Status = VidPnInterface->pfnReleaseTargetModeSet(
                     pEnumCofuncModality->hConstrainingVidPn, hTargetModeSet);
                 if (!NT_SUCCESS(Status)) {
                     goto ReleasePath;
                 }
+                *FailStep = APPLE_DISPLAY_ENUM_STEP_TARGET_CREATE;
                 Status = VidPnInterface->pfnCreateNewTargetModeSet(
                     pEnumCofuncModality->hConstrainingVidPn, Path->VidPnTargetId,
                     &hNewModeSet, &NewModeSetInterface);
                 if (!NT_SUCCESS(Status)) {
                     goto ReleasePath;
                 }
+                *FailStep = APPLE_DISPLAY_ENUM_STEP_TARGET_ADD_MODE;
                 Status = AppleDisplayAddSingleTargetMode(Device, NewModeSetInterface,
                                                          hNewModeSet);
                 if (NT_SUCCESS(Status)) {
+                    *FailStep = APPLE_DISPLAY_ENUM_STEP_TARGET_ASSIGN;
                     Status = VidPnInterface->pfnAssignTargetModeSet(
                         pEnumCofuncModality->hConstrainingVidPn,
                         Path->VidPnTargetId, hNewModeSet);
@@ -1592,7 +2171,10 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
                     }
                 }
                 {
-                    NTSTATUS ReleaseStatus =
+                    NTSTATUS ReleaseStatus;
+
+                    *FailStep = APPLE_DISPLAY_ENUM_STEP_TARGET_RELEASE;
+                    ReleaseStatus =
                         VidPnInterface->pfnReleaseTargetModeSet(
                             pEnumCofuncModality->hConstrainingVidPn,
                             hTargetModeSet);
@@ -1636,6 +2218,9 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
                     &ModifiedPath.ContentTransformation.ScalingSupport,
                     sizeof(ModifiedPath.ContentTransformation.ScalingSupport));
                 ModifiedPath.ContentTransformation.ScalingSupport.Identity = 1;
+                Diagnostics->LastScalingSupportAfter =
+                    AppleDisplayScalingSupportMask(
+                        &ModifiedPath.ContentTransformation.ScalingSupport);
             }
             if (ModifiedPath.ContentTransformation.Rotation ==
                     D3DKMDT_VPPR_UNPINNED &&
@@ -1652,7 +2237,12 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
                 ModifiedPath.ContentTransformation.RotationSupport.Rotate180 = 1;
                 ModifiedPath.ContentTransformation.RotationSupport.Rotate270 = 1;
                 ModifiedPath.ContentTransformation.RotationSupport.Offset0 = 1;
+                Diagnostics->LastRotationSupportAfter =
+                    AppleDisplayRotationSupportMask(
+                        &ModifiedPath.ContentTransformation.RotationSupport);
             }
+            *FailStep = APPLE_DISPLAY_ENUM_STEP_PATH_UPDATE;
+            Diagnostics->PathUpdates++;
             Status = TopologyInterface->pfnUpdatePathSupportInfo(hTopology,
                                                                  &ModifiedPath);
             if (!NT_SUCCESS(Status)) {
@@ -1660,6 +2250,7 @@ static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
             }
         }
 
+        *FailStep = APPLE_DISPLAY_ENUM_STEP_PATH_NEXT;
         Status = TopologyInterface->pfnAcquireNextPathInfo(
             hTopology, Path, &NextPath);
         {
@@ -1691,7 +2282,7 @@ ReleasePath:
     return Status;
 }
 
-static NTSTATUS AppleDisplayCommitVidPn(
+static NTSTATUS AppleDisplayCommitVidPnInner(
     _In_ const HANDLE hAdapter, _In_ const DXGKARG_COMMITVIDPN *const pCommitVidPn)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
@@ -1865,7 +2456,7 @@ ReleaseSourceModeSet:
     return Status;
 }
 
-static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPath(
+static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPathInner(
     _In_ const HANDLE hAdapter,
     _In_ const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *const pUpdateActiveVidPnPresentPath)
 {
@@ -1905,7 +2496,7 @@ static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPath(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AppleDisplayRecommendMonitorModes(
+static NTSTATUS AppleDisplayRecommendMonitorModesInner(
     _In_ const HANDLE hAdapter,
     _In_ const DXGKARG_RECOMMENDMONITORMODES *const pRecommendMonitorModes)
 {
@@ -1939,12 +2530,254 @@ static NTSTATUS AppleDisplayRecommendMonitorModes(
 
     Status = Interface->pfnAddMode(pRecommendMonitorModes->hMonitorSourceModeSet,
                                    Mode);
+    /* Raw pfnAddMode status.  The ALREADY_IN_MODESET normalization below
+     * has hidden on every boot so far whether monitor.sys absorbed this
+     * mode into an EDID-derived one. */
+    AppleDisplayWriteDiagValue(Device, L"AgxDiagMonitorAddStatus",
+                               (ULONG)Status, FALSE);
     if (!NT_SUCCESS(Status)) {
         (VOID)Interface->pfnReleaseModeInfo(
             pRecommendMonitorModes->hMonitorSourceModeSet, Mode);
         if (Status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
             Status = STATUS_SUCCESS; /* the EDID already described it */
         }
+    }
+    AppleDisplayDiagCensusMonitorModes(
+        Device, Interface, pRecommendMonitorModes->hMonitorSourceModeSet);
+    return Status;
+}
+
+/* ---- runtime-telemetry DDI wrappers ----
+ *
+ * Thin wrappers so every DMM/monitor-probe call and its result is durably
+ * countable.  The 2026-08-06 dark panel (start COMPLETE, DWM and LogonUI
+ * compositing, framebuffer all-zero) is undiagnosable without exactly this:
+ * whether dxgkrnl ever probed the child, built a VidPN, committed it, and
+ * turned visibility on -- each is a separate link and each gets its own
+ * counter, so one registry read names the first broken one. */
+
+static NTSTATUS AppleDisplayQueryChildRelations(
+    _In_ const PVOID MiniportDeviceContext,
+    _Inout_updates_bytes_(ChildRelationsSize) PDXGK_CHILD_DESCRIPTOR ChildRelations,
+    _In_ ULONG ChildRelationsSize)
+{
+    PAPPLE_DISPLAY_DEVICE Device =
+        AppleDisplayFromContext((PVOID)MiniportDeviceContext);
+    NTSTATUS Status = AppleDisplayQueryChildRelationsInner(
+        MiniportDeviceContext, ChildRelations, ChildRelationsSize);
+
+    if (Device != NULL) {
+        AppleDisplayRuntimeRecordDmm(
+            Device, &Device->RuntimeTelemetry.query_child_relations_calls,
+            NULL, Status);
+    }
+    return Status;
+}
+
+static NTSTATUS AppleDisplayQueryChildStatus(_In_ const PVOID MiniportDeviceContext,
+                                             _Inout_ PDXGK_CHILD_STATUS ChildStatus,
+                                             _In_ BOOLEAN NonDestructiveOnly)
+{
+    PAPPLE_DISPLAY_DEVICE Device =
+        AppleDisplayFromContext((PVOID)MiniportDeviceContext);
+    NTSTATUS Status = AppleDisplayQueryChildStatusInner(
+        MiniportDeviceContext, ChildStatus, NonDestructiveOnly);
+
+    if (Device != NULL) {
+        AppleDisplayRuntimeRecordDmm(
+            Device, &Device->RuntimeTelemetry.query_child_status_calls,
+            NULL, Status);
+    }
+    return Status;
+}
+
+static NTSTATUS AppleDisplayQueryDeviceDescriptor(
+    _In_ const PVOID MiniportDeviceContext, _In_ ULONG ChildUid,
+    _Inout_ PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor)
+{
+    PAPPLE_DISPLAY_DEVICE Device =
+        AppleDisplayFromContext((PVOID)MiniportDeviceContext);
+    NTSTATUS Status = AppleDisplayQueryDeviceDescriptorInner(
+        MiniportDeviceContext, ChildUid, DeviceDescriptor);
+
+    if (Device != NULL) {
+        AppleDisplayRuntimeRecordDmm(
+            Device, &Device->RuntimeTelemetry.query_device_descriptor_calls,
+            &Device->RuntimeTelemetry.last_query_device_descriptor_status,
+            Status);
+    }
+    return Status;
+}
+
+static NTSTATUS AppleDisplayIsSupportedVidPn(
+    _In_ const HANDLE hAdapter, _Inout_ DXGKARG_ISSUPPORTEDVIDPN *pIsSupportedVidPn)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
+    NTSTATUS Status =
+        AppleDisplayIsSupportedVidPnInner(hAdapter, pIsSupportedVidPn);
+
+    if (Device != NULL) {
+        if (NT_SUCCESS(Status) && pIsSupportedVidPn != NULL &&
+            !pIsSupportedVidPn->IsVidPnSupported &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            ExAcquireFastMutex(&Device->DcpRuntimeLock);
+            Device->RuntimeTelemetry.is_supported_vidpn_no++;
+            ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        }
+        AppleDisplayRuntimeRecordDmm(
+            Device, &Device->RuntimeTelemetry.is_supported_vidpn_calls,
+            &Device->RuntimeTelemetry.last_is_supported_vidpn_status, Status);
+    }
+    return Status;
+}
+
+static NTSTATUS AppleDisplayEnumVidPnCofuncModality(
+    _In_ const HANDLE hAdapter,
+    _In_ const DXGKARG_ENUMVIDPNCOFUNCMODALITY *const pEnumCofuncModality)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
+    uint32_t FailStep = APPLE_DISPLAY_ENUM_STEP_NONE;
+    APPLE_DISPLAY_ENUM_DIAGNOSTICS Diagnostics;
+    NTSTATUS Status;
+
+    RtlZeroMemory(&Diagnostics, sizeof(Diagnostics));
+    Diagnostics.PivotSourceId = UINT32_MAX;
+    Diagnostics.PivotTargetId = UINT32_MAX;
+    Status = AppleDisplayEnumVidPnCofuncModalityInner(
+        hAdapter, pEnumCofuncModality, &FailStep, &Diagnostics);
+
+    if (Device != NULL) {
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            ExAcquireFastMutex(&Device->DcpRuntimeLock);
+            if (!NT_SUCCESS(Status)) {
+                Device->RuntimeTelemetry.enum_cofunc_fail_step = FailStep;
+                Device->RuntimeTelemetry.enum_cofunc_fail_substatus =
+                    (int32_t)Status;
+            }
+            switch (Diagnostics.PivotType) {
+            case D3DKMDT_EPT_UNINITIALIZED:
+                Device->RuntimeTelemetry.enum_pivot_uninitialized_calls++;
+                break;
+            case D3DKMDT_EPT_VIDPNSOURCE:
+                Device->RuntimeTelemetry.enum_pivot_source_calls++;
+                break;
+            case D3DKMDT_EPT_VIDPNTARGET:
+                Device->RuntimeTelemetry.enum_pivot_target_calls++;
+                break;
+            case D3DKMDT_EPT_SCALING:
+                Device->RuntimeTelemetry.enum_pivot_scaling_calls++;
+                break;
+            case D3DKMDT_EPT_ROTATION:
+                Device->RuntimeTelemetry.enum_pivot_rotation_calls++;
+                break;
+            case D3DKMDT_EPT_NOPIVOT:
+                Device->RuntimeTelemetry.enum_pivot_no_pivot_calls++;
+                break;
+            default:
+                break;
+            }
+            Device->RuntimeTelemetry.enum_last_pivot_type =
+                Diagnostics.PivotType;
+            Device->RuntimeTelemetry.enum_last_pivot_source_id =
+                Diagnostics.PivotSourceId;
+            Device->RuntimeTelemetry.enum_last_pivot_target_id =
+                Diagnostics.PivotTargetId;
+            Device->RuntimeTelemetry.enum_paths_seen += Diagnostics.PathsSeen;
+            Device->RuntimeTelemetry.enum_last_path_source_id =
+                Diagnostics.LastPathSourceId;
+            Device->RuntimeTelemetry.enum_last_path_target_id =
+                Diagnostics.LastPathTargetId;
+            Device->RuntimeTelemetry.enum_source_pinned_seen +=
+                Diagnostics.SourcePinnedSeen;
+            Device->RuntimeTelemetry.enum_source_unpinned_seen +=
+                Diagnostics.SourceUnpinnedSeen;
+            Device->RuntimeTelemetry.enum_source_rebuilds +=
+                Diagnostics.SourceRebuilds;
+            Device->RuntimeTelemetry.enum_target_pinned_seen +=
+                Diagnostics.TargetPinnedSeen;
+            Device->RuntimeTelemetry.enum_target_unpinned_seen +=
+                Diagnostics.TargetUnpinnedSeen;
+            Device->RuntimeTelemetry.enum_target_rebuilds +=
+                Diagnostics.TargetRebuilds;
+            Device->RuntimeTelemetry.enum_path_updates +=
+                Diagnostics.PathUpdates;
+            Device->RuntimeTelemetry.enum_last_scaling =
+                Diagnostics.LastScaling;
+            Device->RuntimeTelemetry.enum_last_scaling_support_before =
+                Diagnostics.LastScalingSupportBefore;
+            Device->RuntimeTelemetry.enum_last_scaling_support_after =
+                Diagnostics.LastScalingSupportAfter;
+            Device->RuntimeTelemetry.enum_last_rotation =
+                Diagnostics.LastRotation;
+            Device->RuntimeTelemetry.enum_last_rotation_support_before =
+                Diagnostics.LastRotationSupportBefore;
+            Device->RuntimeTelemetry.enum_last_rotation_support_after =
+                Diagnostics.LastRotationSupportAfter;
+            Device->RuntimeTelemetry.enum_last_target_color_basis =
+                Diagnostics.LastTargetColorBasis;
+            ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        }
+        AppleDisplayRuntimeRecordDmm(
+            Device, &Device->RuntimeTelemetry.enum_cofunc_calls,
+            &Device->RuntimeTelemetry.last_enum_cofunc_status, Status);
+    }
+    return Status;
+}
+
+static NTSTATUS AppleDisplayUpdateActiveVidPnPresentPath(
+    _In_ const HANDLE hAdapter,
+    _In_ const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *const pUpdateActiveVidPnPresentPath)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
+    NTSTATUS Status = AppleDisplayUpdateActiveVidPnPresentPathInner(
+        hAdapter, pUpdateActiveVidPnPresentPath);
+
+    if (Device != NULL) {
+        AppleDisplayRuntimeRecordDmm(
+            Device, &Device->RuntimeTelemetry.update_active_path_calls,
+            &Device->RuntimeTelemetry.last_update_active_path_status, Status);
+    }
+    return Status;
+}
+
+static NTSTATUS AppleDisplayRecommendMonitorModes(
+    _In_ const HANDLE hAdapter,
+    _In_ const DXGKARG_RECOMMENDMONITORMODES *const pRecommendMonitorModes)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
+    NTSTATUS Status = AppleDisplayRecommendMonitorModesInner(
+        hAdapter, pRecommendMonitorModes);
+
+    if (Device != NULL) {
+        AppleDisplayRuntimeRecordDmm(
+            Device, &Device->RuntimeTelemetry.recommend_monitor_modes_calls,
+            &Device->RuntimeTelemetry.last_recommend_monitor_modes_status,
+            Status);
+    }
+    return Status;
+}
+
+static NTSTATUS AppleDisplayCommitVidPn(
+    _In_ const HANDLE hAdapter, _In_ const DXGKARG_COMMITVIDPN *const pCommitVidPn)
+{
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
+    NTSTATUS Status = AppleDisplayCommitVidPnInner(hAdapter, pCommitVidPn);
+
+    if (Device != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        struct apple_display_runtime_telemetry_v1 Snapshot;
+
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        Device->RuntimeTelemetry.commit_calls++;
+        if (!NT_SUCCESS(Status)) {
+            Device->RuntimeTelemetry.commit_failures++;
+        }
+        Device->RuntimeTelemetry.last_commit_status = (int32_t)Status;
+        Device->RuntimeTelemetry.sampled |=
+            APPLE_DISPLAY_RUNTIME_SAMPLED_COMMIT;
+        AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        /* Commits are the gate presents die on; each one is worth a flush. */
+        AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot, TRUE);
     }
     return Status;
 }
@@ -1965,15 +2798,32 @@ static NTSTATUS AppleDisplaySetVidPnSourceVisibility(
         return STATUS_INVALID_DEVICE_STATE;
     }
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
-    if (!Device->Started || Device->FrameBuffer.base == NULL) {
-        ExReleaseFastMutex(&Device->DcpRuntimeLock);
-        return STATUS_DEVICE_NOT_READY;
-    }
     {
-        NTSTATUS Status = AppleDisplaySetSourceVisibilityLocked(
-            Device, pSetVidPnSourceVisibility->Visible);
+        struct apple_display_runtime_telemetry_v1 Snapshot;
+        NTSTATUS Status;
 
+        if (!Device->Started || Device->FrameBuffer.base == NULL) {
+            Status = STATUS_DEVICE_NOT_READY;
+        } else {
+            Status = AppleDisplaySetSourceVisibilityLocked(
+                Device, pSetVidPnSourceVisibility->Visible);
+        }
+        Device->RuntimeTelemetry.visibility_calls++;
+        if (pSetVidPnSourceVisibility->Visible) {
+            Device->RuntimeTelemetry.visibility_on_calls++;
+        } else {
+            Device->RuntimeTelemetry.visibility_off_calls++;
+        }
+        Device->RuntimeTelemetry.last_visibility_value =
+            pSetVidPnSourceVisibility->Visible ? 1u : 0u;
+        Device->RuntimeTelemetry.last_visibility_status = (int32_t)Status;
+        Device->RuntimeTelemetry.sampled |=
+            APPLE_DISPLAY_RUNTIME_SAMPLED_VISIBILITY;
+        AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        /* Visibility transitions are the single most decisive runtime event
+         * for a dark panel; publish each one durably. */
+        AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot, TRUE);
         return Status;
     }
 }
@@ -1981,16 +2831,52 @@ static NTSTATUS AppleDisplaySetVidPnSourceVisibility(
 static NTSTATUS AppleDisplayQueryVidPnHWCapability(
     _In_ const HANDLE hAdapter, _Inout_ DXGKARG_QUERYVIDPNHWCAPABILITY *pVidPnHWCaps)
 {
-    if (AppleDisplayFromContext((PVOID)hAdapter) == NULL ||
-        pVidPnHWCaps == NULL ||
+    PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
+    struct apple_display_runtime_telemetry_v1 Snapshot;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (Device == NULL || pVidPnHWCaps == NULL ||
         pVidPnHWCaps->SourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
         pVidPnHWCaps->TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
-        return STATUS_INVALID_PARAMETER;
+        Status = STATUS_INVALID_PARAMETER;
+    } else {
+        RtlZeroMemory(&pVidPnHWCaps->VidPnHWCaps,
+                      sizeof(pVidPnHWCaps->VidPnHWCaps));
+        pVidPnHWCaps->VidPnHWCaps.DriverRotation = 1;
+        /* KMDOD presents BGRA scanout while the monitor mode is sRGB and the
+         * VidPN source/target path is scRGB.  Both Microsoft's display-only
+         * samples and the proven UTM/Neptune implementation advertise this
+         * conversion capability.  Without it DMM cannot functionalize that
+         * otherwise valid color-basis transition and SetDisplayConfig stops
+         * before CommitVidPn. */
+        pVidPnHWCaps->VidPnHWCaps.DriverColorConvert = 1;
     }
-    RtlZeroMemory(&pVidPnHWCaps->VidPnHWCaps,
-                  sizeof(pVidPnHWCaps->VidPnHWCaps));
-    pVidPnHWCaps->VidPnHWCaps.DriverRotation = 1;
-    return STATUS_SUCCESS;
+
+    if (Device != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        ExAcquireFastMutex(&Device->DcpRuntimeLock);
+        Device->RuntimeTelemetry.query_vidpn_hwcap_calls++;
+        Device->RuntimeTelemetry.last_query_vidpn_hwcap_status =
+            (int32_t)Status;
+        if (pVidPnHWCaps != NULL) {
+            Device->RuntimeTelemetry.last_query_vidpn_hwcap_source_id =
+                (uint32_t)pVidPnHWCaps->SourceId;
+            Device->RuntimeTelemetry.last_query_vidpn_hwcap_target_id =
+                (uint32_t)pVidPnHWCaps->TargetId;
+            if (NT_SUCCESS(Status)) {
+                Device->RuntimeTelemetry.last_query_vidpn_hwcap_rotation =
+                    pVidPnHWCaps->VidPnHWCaps.DriverRotation;
+                Device->RuntimeTelemetry
+                    .last_query_vidpn_hwcap_color_convert =
+                    pVidPnHWCaps->VidPnHWCaps.DriverColorConvert;
+            }
+        }
+        Device->RuntimeTelemetry.sampled |=
+            APPLE_DISPLAY_RUNTIME_SAMPLED_DMM;
+        AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot, FALSE);
+    }
+    return Status;
 }
 
 /* ---- present ---- */
@@ -2005,6 +2891,11 @@ static NTSTATUS AppleDisplayPresentDisplayOnly(
     enum asi_disp_rotation CoreRotation;
     BOOLEAN FullscreenPresent;
     NTSTATUS Status = STATUS_SUCCESS;
+    uint64_t RequestedBytes = 0;
+    int32_t LastRectLeft = 0;
+    int32_t LastRectTop = 0;
+    int32_t LastRectRight = 0;
+    int32_t LastRectBottom = 0;
 
     if (Device == NULL || pPresentDisplayOnly == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -2013,14 +2904,64 @@ static NTSTATUS AppleDisplayPresentDisplayOnly(
         return STATUS_INVALID_DEVICE_STATE;
     }
     ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    Device->RuntimeTelemetry.present_calls++;
     if (!Device->Started || !Device->Committed || !Device->SourceVisible ||
         Device->FrameBuffer.base == NULL ||
         pPresentDisplayOnly->VidPnSourceId != Device->CommittedSourceId) {
+        struct apple_display_runtime_telemetry_v1 Snapshot;
+        uint32_t *Reason;
+        BOOLEAN FirstOfReason;
+        BOOLEAN Due;
+
+        /* This gate returns STATUS_SUCCESS by WDDM contract, so these
+         * counters are the ONLY place a swallowed present is visible.
+         * Attribute the first failing condition, in gate order. */
+        if (!Device->Started) {
+            Reason = &Device->RuntimeTelemetry.present_dropped_not_started;
+        } else if (!Device->Committed) {
+            Reason = &Device->RuntimeTelemetry.present_dropped_not_committed;
+        } else if (!Device->SourceVisible) {
+            Reason = &Device->RuntimeTelemetry.present_dropped_not_visible;
+        } else if (Device->FrameBuffer.base == NULL) {
+            Reason = &Device->RuntimeTelemetry.present_dropped_no_framebuffer;
+        } else {
+            Reason = &Device->RuntimeTelemetry.present_dropped_wrong_source;
+        }
+        (*Reason)++;
+        Device->RuntimeTelemetry.present_dropped_total++;
+        Device->RuntimeTelemetry.sampled |=
+            APPLE_DISPLAY_RUNTIME_SAMPLED_PRESENT_DROP;
+        /* First drop of each reason publishes flushed; after that every
+         * 128th, unflushed, so a 60-120 Hz drop storm costs about one
+         * registry write every one to two seconds. */
+        FirstOfReason = (*Reason == 1u);
+        Due = FirstOfReason ||
+              ((Device->RuntimeTelemetry.present_dropped_total & 127u) == 1u);
+        if (Due) {
+            AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
+        }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        if (Due) {
+            AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot,
+                                                FirstOfReason);
+        }
         return STATUS_SUCCESS; /* nothing displayable; do not fail presents */
     }
     if (pPresentDisplayOnly->BytesPerPixel != 4) {
+        struct apple_display_runtime_telemetry_v1 Snapshot;
+        BOOLEAN Due;
+
+        Device->RuntimeTelemetry.present_rejected_bpp++;
+        Device->RuntimeTelemetry.sampled |=
+            APPLE_DISPLAY_RUNTIME_SAMPLED_PRESENT_REJECT;
+        Due = (Device->RuntimeTelemetry.present_rejected_bpp == 1u);
+        if (Due) {
+            AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
+        }
         ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        if (Due) {
+            AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot, TRUE);
+        }
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -2055,6 +2996,12 @@ static NTSTATUS AppleDisplayPresentDisplayOnly(
             FullRect.top = 0;
             FullRect.right = (int32_t)Source.width;
             FullRect.bottom = (int32_t)Source.height;
+            RequestedBytes =
+                (uint64_t)Source.width * (uint64_t)Source.height * 4u;
+            LastRectLeft = FullRect.left;
+            LastRectTop = FullRect.top;
+            LastRectRight = FullRect.right;
+            LastRectBottom = FullRect.bottom;
             if (asi_disp_present_copy_rects_rotated(
                     &Device->FrameBuffer, &Source, &FullRect, 1,
                     CoreRotation) != ASI_DISP_OK) {
@@ -2076,6 +3023,20 @@ static NTSTATUS AppleDisplayPresentDisplayOnly(
                 CoreMove.dst.top = Move->DestRect.top;
                 CoreMove.dst.right = Move->DestRect.right;
                 CoreMove.dst.bottom = Move->DestRect.bottom;
+                {
+                    int64_t W = (int64_t)Move->DestRect.right -
+                                (int64_t)Move->DestRect.left;
+                    int64_t H = (int64_t)Move->DestRect.bottom -
+                                (int64_t)Move->DestRect.top;
+
+                    if (W > 0 && H > 0) {
+                        RequestedBytes += (uint64_t)W * (uint64_t)H * 4u;
+                    }
+                }
+                LastRectLeft = Move->DestRect.left;
+                LastRectTop = Move->DestRect.top;
+                LastRectRight = Move->DestRect.right;
+                LastRectBottom = Move->DestRect.bottom;
                 if (asi_disp_present_move_rects_rotated(
                         &Device->FrameBuffer, &CoreMove, 1,
                         CoreRotation) != ASI_DISP_OK) {
@@ -2096,6 +3057,18 @@ static NTSTATUS AppleDisplayPresentDisplayOnly(
                 CoreRect.top = R->top;
                 CoreRect.right = R->right;
                 CoreRect.bottom = R->bottom;
+                {
+                    int64_t W = (int64_t)R->right - (int64_t)R->left;
+                    int64_t H = (int64_t)R->bottom - (int64_t)R->top;
+
+                    if (W > 0 && H > 0) {
+                        RequestedBytes += (uint64_t)W * (uint64_t)H * 4u;
+                    }
+                }
+                LastRectLeft = R->left;
+                LastRectTop = R->top;
+                LastRectRight = R->right;
+                LastRectBottom = R->bottom;
                 if (asi_disp_present_copy_rects_rotated(
                         &Device->FrameBuffer, &Source, &CoreRect, 1,
                         CoreRotation) != ASI_DISP_OK) {
@@ -2112,7 +3085,44 @@ static NTSTATUS AppleDisplayPresentDisplayOnly(
         }
         KeMemoryBarrier();
     }
-    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    {
+        struct apple_display_runtime_telemetry_v1 Snapshot;
+        BOOLEAN FlushDue;
+        BOOLEAN Due;
+
+        Device->RuntimeTelemetry.present_blits++;
+        if (!NT_SUCCESS(Status)) {
+            Device->RuntimeTelemetry.present_failures++;
+        }
+        Device->RuntimeTelemetry.last_present_status = (int32_t)Status;
+        Device->RuntimeTelemetry.last_present_fullscreen =
+            FullscreenPresent ? 1u : 0u;
+        Device->RuntimeTelemetry.last_present_dirty_rects =
+            (uint32_t)pPresentDisplayOnly->NumDirtyRects;
+        Device->RuntimeTelemetry.last_present_moves =
+            (uint32_t)pPresentDisplayOnly->NumMoves;
+        Device->RuntimeTelemetry.last_present_rect_left = LastRectLeft;
+        Device->RuntimeTelemetry.last_present_rect_top = LastRectTop;
+        Device->RuntimeTelemetry.last_present_rect_right = LastRectRight;
+        Device->RuntimeTelemetry.last_present_rect_bottom = LastRectBottom;
+        Device->RuntimeTelemetry.last_present_bytes = RequestedBytes;
+        Device->RuntimeTelemetry.bytes_blitted_total += RequestedBytes;
+        Device->RuntimeTelemetry.sampled |=
+            APPLE_DISPLAY_RUNTIME_SAMPLED_PRESENT_BLIT;
+        /* First executed present and every failure publish flushed; the
+         * steady state publishes every 128th, unflushed. */
+        FlushDue = (Device->RuntimeTelemetry.present_blits == 1u) ||
+                   !NT_SUCCESS(Status);
+        Due = FlushDue ||
+              ((Device->RuntimeTelemetry.present_blits & 127u) == 1u);
+        if (Due) {
+            AppleDisplayRuntimeTelemetrySnapshotLocked(Device, &Snapshot);
+        }
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        if (Due) {
+            AppleDisplayPublishRuntimeTelemetry(Device, &Snapshot, FlushDue);
+        }
+    }
     return Status;
 }
 
@@ -2288,7 +3298,10 @@ static VOID AppleDisplayDpcRoutine(_In_ const PVOID MiniportDeviceContext)
         Device->IsrMessagesObserved++;
         Device->IsrLastEndpoint = Message.endpoint;
     }
-    Device->DxgkInterface.DxgkCbNotifyDpc(Device->DxgkInterface.DeviceHandle);
+    if (!Device->EmbeddedSuppressNotifyDpc) {
+        Device->DxgkInterface.DxgkCbNotifyDpc(
+            Device->DxgkInterface.DeviceHandle);
+    }
 }
 
 static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext,
@@ -3050,6 +4063,215 @@ static NTSTATUS AppleDisplayCollectDbgInfo(
     return STATUS_SUCCESS;
 }
 
+/* ---- embedded full-miniport library surface ---- */
+
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
+
+NTSTATUS AppleDisplayLibraryInitializeEmbedded(
+    _Out_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ SIZE_T DeviceSize,
+    _In_ SIZE_T StartedOffset,
+    _In_ SIZE_T InventoryReadyOffset,
+    _In_ PDEVICE_OBJECT PhysicalDeviceObject)
+{
+    /* Fail before touching caller-owned storage if any translation unit was
+     * built against a different WDK interface layout.  The size catches tail
+     * growth; the two offsets catch a same-sized but differently arranged
+     * structure before SetResourceInventory can read a foreign Started bit. */
+    if (DeviceSize != sizeof(*Device) ||
+        StartedOffset != FIELD_OFFSET(APPLE_DISPLAY_DEVICE, Started) ||
+        InventoryReadyOffset != FIELD_OFFSET(
+                                    APPLE_DISPLAY_DEVICE,
+                                    EmbeddedResourceInventoryReady)) {
+        return STATUS_REVISION_MISMATCH;
+    }
+    NTSTATUS Status = AppleDisplayInitializeDeviceStorage(
+        Device, PhysicalDeviceObject);
+
+    if (NT_SUCCESS(Status)) {
+        Device->EmbeddedSuppressNotifyDpc = TRUE;
+    }
+    return Status;
+}
+
+NTSTATUS AppleDisplayLibraryRemoveEmbedded(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    return AppleDisplayRemoveDeviceCommon(Device, FALSE);
+}
+
+NTSTATUS AppleDisplayLibrarySetResourceInventory(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device,
+    _In_ const struct asi_disp_dcp_resource_inventory *Inventory)
+{
+    struct asi_disp_dcp_memory_resource
+        memory[ASI_DISP_DCP_MEMORY_RESOURCE_COUNT];
+    struct asi_disp_dcp_resource_inventory validated;
+    uint32_t interrupts[ASI_DISP_DCP_INTERRUPT_COUNT];
+    size_t memory_count = ASI_DISP_DCP_RESOURCE_COUNT;
+    size_t interrupt_count;
+    size_t index;
+
+    if (Device == NULL || Inventory == NULL || Device->Started) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (index = 0u; index < ASI_DISP_DCP_RESOURCE_COUNT; index++) {
+        memory[index] = Inventory->memory[index];
+    }
+    if (Inventory->boot_framebuffer_present) {
+        memory[memory_count++] = Inventory->boot_framebuffer;
+    }
+    interrupt_count = Inventory->interrupts_ready
+                          ? ASI_DISP_DCP_INTERRUPT_COUNT
+                          : 0u;
+    for (index = 0u; index < interrupt_count; index++) {
+        interrupts[index] = Inventory->interrupts[index];
+    }
+    if (asi_disp_dcp_resources_validate(
+            memory, memory_count, interrupts, interrupt_count,
+            &validated) != ASI_DISP_DCP_RESOURCE_OK ||
+        !validated.boot_framebuffer_present) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Device->EmbeddedResourceInventory = validated;
+    Device->EmbeddedResourceInventoryReady = TRUE;
+    return STATUS_SUCCESS;
+}
+
+#define APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(Name, Target, Params, Args) \
+    NTSTATUS Name Params { return Target Args; }
+
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryStartDevice, AppleDisplayStartDevice,
+    (const PVOID Context, PDXGK_START_INFO StartInfo,
+     PDXGKRNL_INTERFACE Interface, PULONG Sources, PULONG Children),
+    (Context, StartInfo, Interface, Sources, Children))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryStopDevice, AppleDisplayStopDevice,
+    (const PVOID Context), (Context))
+
+BOOLEAN AppleDisplayLibraryInterruptRoutine(
+    const PVOID Context, ULONG MessageNumber)
+{
+    return AppleDisplayInterruptRoutine(Context, MessageNumber);
+}
+
+VOID AppleDisplayLibraryDpcRoutine(const PVOID Context)
+{
+    AppleDisplayDpcRoutine(Context);
+}
+
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryQueryChildRelations, AppleDisplayQueryChildRelations,
+    (const PVOID Context, PDXGK_CHILD_DESCRIPTOR Relations, ULONG Size),
+    (Context, Relations, Size))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryQueryChildStatus, AppleDisplayQueryChildStatus,
+    (const PVOID Context, PDXGK_CHILD_STATUS Status,
+     BOOLEAN NonDestructiveOnly),
+    (Context, Status, NonDestructiveOnly))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryQueryDeviceDescriptor,
+    AppleDisplayQueryDeviceDescriptor,
+    (const PVOID Context, ULONG ChildUid,
+     PDXGK_DEVICE_DESCRIPTOR Descriptor),
+    (Context, ChildUid, Descriptor))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibrarySetPowerState, AppleDisplaySetPowerState,
+    (const PVOID Context, ULONG DeviceUid,
+     DEVICE_POWER_STATE DevicePowerState, POWER_ACTION ActionType),
+    (Context, DeviceUid, DevicePowerState, ActionType))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryNotifyAcpiEvent, AppleDisplayNotifyAcpiEvent,
+    (const PVOID Context, DXGK_EVENT_TYPE EventType, ULONG Event,
+     PVOID Argument, PULONG AcpiFlags),
+    (Context, EventType, Event, Argument, AcpiFlags))
+
+VOID AppleDisplayLibraryResetDevice(const PVOID Context)
+{
+    AppleDisplayResetDevice(Context);
+}
+
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryQueryInterface, AppleDisplayQueryInterface,
+    (const PVOID Context, PQUERY_INTERFACE QueryInterface),
+    (Context, QueryInterface))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibrarySetPointerPosition, AppleDisplaySetPointerPosition,
+    (const HANDLE Context, const DXGKARG_SETPOINTERPOSITION *Position),
+    (Context, Position))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibrarySetPointerShape, AppleDisplaySetPointerShape,
+    (const HANDLE Context, const DXGKARG_SETPOINTERSHAPE *Shape),
+    (Context, Shape))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryIsSupportedVidPn, AppleDisplayIsSupportedVidPn,
+    (const HANDLE Context, DXGKARG_ISSUPPORTEDVIDPN *Args),
+    (Context, Args))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryRecommendFunctionalVidPn,
+    AppleDisplayRecommendFunctionalVidPn,
+    (const HANDLE Context,
+     const DXGKARG_RECOMMENDFUNCTIONALVIDPN *Args),
+    (Context, Args))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryEnumVidPnCofuncModality,
+    AppleDisplayEnumVidPnCofuncModality,
+    (const HANDLE Context,
+     const DXGKARG_ENUMVIDPNCOFUNCMODALITY *Args),
+    (Context, Args))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibrarySetVidPnSourceVisibility,
+    AppleDisplaySetVidPnSourceVisibility,
+    (const HANDLE Context,
+     const DXGKARG_SETVIDPNSOURCEVISIBILITY *Args),
+    (Context, Args))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryCommitVidPn, AppleDisplayCommitVidPn,
+    (const HANDLE Context, const DXGKARG_COMMITVIDPN *Args),
+    (Context, Args))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryUpdateActiveVidPnPresentPath,
+    AppleDisplayUpdateActiveVidPnPresentPath,
+    (const HANDLE Context,
+     const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *Args),
+    (Context, Args))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryRecommendMonitorModes,
+    AppleDisplayRecommendMonitorModes,
+    (const HANDLE Context, const DXGKARG_RECOMMENDMONITORMODES *Args),
+    (Context, Args))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryQueryVidPnHWCapability,
+    AppleDisplayQueryVidPnHWCapability,
+    (const HANDLE Context, DXGKARG_QUERYVIDPNHWCAPABILITY *Args),
+    (Context, Args))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership,
+    AppleDisplayStopDeviceAndReleasePostDisplayOwnership,
+    (PVOID Context, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+     PDXGK_DISPLAY_INFORMATION DisplayInfo),
+    (Context, TargetId, DisplayInfo))
+APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
+    AppleDisplayLibrarySystemDisplayEnable, AppleDisplaySystemDisplayEnable,
+    (PVOID Context, D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+     PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS Flags, PUINT Width, PUINT Height,
+     D3DDDIFORMAT *ColorFormat),
+    (Context, TargetId, Flags, Width, Height, ColorFormat))
+
+VOID AppleDisplayLibrarySystemDisplayWrite(
+    PVOID Context, PVOID Source, UINT SourceWidth, UINT SourceHeight,
+    UINT SourceStride, UINT PositionX, UINT PositionY)
+{
+    AppleDisplaySystemDisplayWrite(Context, Source, SourceWidth,
+                                   SourceHeight, SourceStride,
+                                   PositionX, PositionY);
+}
+
+#undef APPLE_DISPLAY_LIBRARY_FORWARD_STATUS
+
+#else
+
 /* ---- entry ---- */
 
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
@@ -3153,3 +4375,5 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject,
 
     return DxgkInitializeDisplayOnlyDriver(DriverObject, RegistryPath, &InitialData);
 }
+
+#endif /* APPLE_DISPLAY_EMBEDDED_LIBRARY */

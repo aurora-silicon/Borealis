@@ -147,6 +147,13 @@
       "5": "foreign-group (processor group non-zero; declined, steering already refuses it)",
       "6": "pin (two or more processors granted; the only decision that authorises a write)",
       "7": "no-target (the granted mask was empty; there is no processor to pin to)"
+    },
+    "width_verdict": {
+      "0": "NOT_PROBED -- no aperture sample ran",
+      "1": "CONSISTENT -- sub-word reads match the ULONG slices; sub-word MMIO is sound and the fault is elsewhere",
+      "2": "ALL_ONES -- sub-word reads are all-ones while the ULONG reads are live. sdbus polls a register that can only read 0xff, so SRST never appears to clear",
+      "3": "MISMATCH -- sub-word disagrees with the ULONG slices but is not all-ones; byte lanes mangled rather than dropped",
+      "4": "ULONG_DEAD -- the ULONG reads were themselves all-ones, so the sub-word reads prove nothing; this is a dead aperture, not a width fault"
     }
   },
   "binary_record": {
@@ -154,8 +161,8 @@
     "struct": "apple_sdhc_start_telemetry_v1",
     "type": "REG_BINARY",
     "signature": "0x48445341 (\"ASDH\")",
-    "version": 2,
-    "size": 280,
+    "version": 3,
+    "size": 296,
     "header": "drivers/AppleSdhc/AppleSdhcTelemetry.h",
     "registry": {
       "primary": "PLUGPLAY_REGKEY_DRIVER via the PDO -- HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{a0a588a4-c46f-4b37-b7ea-c82fe89870c6}\\<NNNN>",
@@ -543,6 +550,31 @@
         "name": "config_link_capabilities",
         "type": "u32",
         "doc": "PCI Express Link Capabilities (capability + 0x0c). READ THIS BEFORE BELIEVING config_link_status: bit 20 is Data Link Layer Link Active Reporting Capable, and with it CLEAR the device may hardwire Link Status bit 13 to zero, so a clear DL_Active is not evidence of a down link. 0 means not sampled."
+      },
+      {
+        "offset": 280,
+        "name": "sdhci_clock_control_u16",
+        "type": "u32",
+        "doc": "READ_REGISTER_USHORT at SDHCI 0x2c, taken immediately after the ULONG at the same offset over the same mapping. Compare against the low half of sdhci_clock_control."
+      },
+      {
+        "offset": 284,
+        "name": "sdhci_software_reset_u8",
+        "type": "u32",
+        "doc": "READ_REGISTER_UCHAR at SDHCI 0x2f, the SOFTWARE RESET byte -- the exact register AND width whose 100-iteration poll in sdbus exhausts into 0xC00000A3. Compare against bits 31:24 of sdhci_clock_control."
+      },
+      {
+        "offset": 288,
+        "name": "sdhci_capabilities_u16",
+        "type": "u32",
+        "doc": "READ_REGISTER_USHORT at SDHCI 0x40. A second width probe on a register whose ULONG value is known-good and non-trivial (measured 0x396a3281 bare metal), so a false PASS cannot come from a register that is legitimately zero."
+      },
+      {
+        "offset": 292,
+        "name": "sdhci_width_verdict",
+        "type": "u32",
+        "enum": "width_verdict",
+        "doc": "Derived verdict comparing the three sub-word probes against their ULONG counterparts. 2 ALL_ONES is the result that closes the 0xC00000A3 investigation."
       }
     ]
   }

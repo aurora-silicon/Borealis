@@ -1,0 +1,1305 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * FULL-mode hardware startup:
+ *   DxgkCbGetDeviceInformation -> translated _CRS contract
+ *   -> prove DRAM carveouts are outside OS-managed memory
+ *   -> map all eight apertures and prove every virtual page's physical origin
+ *   -> validate the dxgkrnl-owned interrupt resource
+ *   -> transactionally acquire GPX/AFR/GFX through apple-pmgr-core
+ *   -> release the ASC CPU and publish context-0 UAT roots
+ *   -> construct RTKit and perform the firmware initdata/endpoint handoff.
+ *
+ * HardwareOps preflights every callback before callback zero. The backend is
+ * complete at source level and remains reachable only in explicit FULL mode;
+ * default disabled/caps-probe starts cannot execute any of these routines.
+ */
+
+#include "AppleAgxWddm.h"
+
+#include "agx_carveout.h"
+
+#define AGXW_OS_RANGE_POOL_TAG 'CWGA'
+#define AGXW_MAX_OS_PHYSICAL_RANGES 4096u
+#define AGXW_ASC_POLL_LIMIT 200000u
+#define AGXW_SGX_START_POKE_OFFSET UINT64_C(0xd14000)
+#define AGXW_SGX_START_POKE_VALUE UINT32_C(0x70001)
+#define AGXW_SGX_ID_VERSION UINT64_C(0xd04000)
+#define AGXW_SGX_ID_COUNTS_1 UINT64_C(0xd04010)
+#define AGXW_SGX_ID_COUNTS_2 UINT64_C(0xd04014)
+#define AGXW_SGX_CORE_MASKS_G14X UINT64_C(0xe01500)
+
+static const enum ntasi_agx_resource_role AgxwDramRoles[] = {
+    NTASI_AGX_RESOURCE_TTBS,
+    NTASI_AGX_RESOURCE_PAGETABLES,
+    NTASI_AGX_RESOURCE_HANDOFF,
+    NTASI_AGX_RESOURCE_HWDATA_A,
+    NTASI_AGX_RESOURCE_HWDATA_B,
+    NTASI_AGX_RESOURCE_GLOBALS,
+};
+
+static const PCSTR AgxwResourceNames[NTASI_AGX_RESOURCE_COUNT] = {
+    "asc", "sgx", "uat-ttbs", "uat-pagetables", "uat-handoff",
+    "hw-data-a", "hw-data-b", "globals",
+};
+
+static int32_t AgxwAcquireResourceContract(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    DXGK_DEVICE_INFO device_info;
+    struct agxw_resource_inventory inventory;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR interrupt_resource = NULL;
+    PCM_RESOURCE_LIST translated;
+    uint32_t ordinal = 0;
+    ULONG full_index;
+    NTSTATUS status;
+    int result;
+
+    if (adapter == NULL || adapter->ResourceContractValid ||
+        adapter->DxgkInterfaceSize <
+            RTL_SIZEOF_THROUGH_FIELD(
+                DXGKRNL_INTERFACE, DxgkCbGetDeviceInformation) ||
+        adapter->DxgkInterface.DxgkCbGetDeviceInformation == NULL) {
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+    }
+
+    RtlZeroMemory(&device_info, sizeof(device_info));
+    agxw_resource_inventory_init(&inventory);
+    status = adapter->DxgkInterface.DxgkCbGetDeviceInformation(
+        adapter->DxgkInterface.DeviceHandle, &device_info);
+    if (!NT_SUCCESS(status)) {
+        return (int32_t)status;
+    }
+    translated = device_info.TranslatedResourceList;
+    if (translated == NULL || translated->Count == 0u) {
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    for (full_index = 0; full_index < translated->Count; full_index++) {
+        PCM_PARTIAL_RESOURCE_LIST partial =
+            &translated->List[full_index].PartialResourceList;
+        ULONG partial_index;
+
+        for (partial_index = 0; partial_index < partial->Count;
+             partial_index++) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor =
+                &partial->PartialDescriptors[partial_index];
+            enum agxw_resource_descriptor_kind kind =
+                AGXW_RESOURCE_DESCRIPTOR_OTHER;
+            uint64_t start = 0;
+            uint64_t length = 0;
+
+            if (ordinal == UINT32_MAX) {
+                return (int32_t)STATUS_INTEGER_OVERFLOW;
+            }
+            if (descriptor->Type == CmResourceTypeMemory) {
+                if (descriptor->u.Memory.Start.QuadPart < 0) {
+                    return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+                }
+                kind = AGXW_RESOURCE_DESCRIPTOR_MEMORY;
+                start = (uint64_t)descriptor->u.Memory.Start.QuadPart;
+                length = descriptor->u.Memory.Length;
+            } else if (descriptor->Type == CmResourceTypeInterrupt) {
+                kind = AGXW_RESOURCE_DESCRIPTOR_INTERRUPT;
+                if (interrupt_resource == NULL) {
+                    interrupt_resource = descriptor;
+                }
+            }
+            result = agxw_resource_inventory_add(
+                &inventory, kind, ordinal, start, length);
+            if (result != AGXW_RESOURCES_OK) {
+                return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            ordinal++;
+        }
+    }
+
+    result = agxw_resource_inventory_finalize(&inventory);
+    if (result != AGXW_RESOURCES_OK || interrupt_resource == NULL) {
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    for (full_index = 0; full_index < NTASI_AGX_RESOURCE_COUNT;
+         full_index++) {
+        if (inventory.ranges[full_index].length > MAXSIZE_T) {
+            return (int32_t)STATUS_INTEGER_OVERFLOW;
+        }
+    }
+
+    adapter->DeviceInfo = device_info;
+    adapter->ResourceInventory = inventory;
+    adapter->InterruptResource = interrupt_resource;
+    adapter->ResourceContract = &adapter->ResourceInventory;
+    adapter->ResourceContractValid = TRUE;
+    return 0;
+}
+
+static int32_t AgxwReleaseResourceContract(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->CarveoutsValidated || adapter->AperturesMapped ||
+        adapter->InterruptResourceValid) {
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+    adapter->ResourceContract = NULL;
+    adapter->ResourceContractValid = FALSE;
+    adapter->InterruptResource = NULL;
+    RtlZeroMemory(&adapter->ResourceInventory,
+                  sizeof(adapter->ResourceInventory));
+    RtlZeroMemory(&adapter->DeviceInfo, sizeof(adapter->DeviceInfo));
+    return 0;
+}
+
+static int32_t AgxwAcquireCarveoutContract(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    PPHYSICAL_MEMORY_RANGE os_ranges;
+    struct ntasi_agx_carveout_range *os_list = NULL;
+    SIZE_T os_count = 0;
+    ULONG unsafe_count = 0;
+    ULONG role_index;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (adapter == NULL || !adapter->ResourceContractValid ||
+        adapter->CarveoutsValidated) {
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+    }
+    os_ranges = MmGetPhysicalMemoryRanges();
+    if (os_ranges == NULL) {
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    while (os_count < AGXW_MAX_OS_PHYSICAL_RANGES &&
+           (os_ranges[os_count].BaseAddress.QuadPart != 0 ||
+            os_ranges[os_count].NumberOfBytes.QuadPart != 0)) {
+        os_count++;
+    }
+    if (os_count == 0u || os_count == AGXW_MAX_OS_PHYSICAL_RANGES ||
+        os_count > MAXSIZE_T / sizeof(*os_list)) {
+        ExFreePool(os_ranges);
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    os_list = (struct ntasi_agx_carveout_range *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, os_count * sizeof(*os_list),
+        AGXW_OS_RANGE_POOL_TAG);
+    if (os_list == NULL) {
+        ExFreePool(os_ranges);
+        return (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+    }
+    for (SIZE_T index = 0; index < os_count; index++) {
+        LONGLONG base = os_ranges[index].BaseAddress.QuadPart;
+        LONGLONG length = os_ranges[index].NumberOfBytes.QuadPart;
+
+        if (base < 0 || length <= 0) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        os_list[index].start = (uint64_t)base;
+        os_list[index].length = (uint64_t)length;
+    }
+    ExFreePool(os_ranges);
+    if (!NT_SUCCESS(status)) {
+        goto done;
+    }
+
+    for (role_index = 0; role_index < ARRAYSIZE(AgxwDramRoles);
+         role_index++) {
+        enum ntasi_agx_resource_role role = AgxwDramRoles[role_index];
+        const struct ntasi_agx_resource_range *range =
+            &adapter->ResourceInventory.ranges[role];
+        struct ntasi_agx_carveout_range carveout;
+        struct ntasi_agx_carveout_conflict conflict;
+        enum ntasi_agx_carveout_verdict verdict;
+        int result;
+
+        carveout.start = range->start;
+        carveout.length = range->length;
+        RtlZeroMemory(&conflict, sizeof(conflict));
+        result = ntasi_agx_carveout_classify(
+            &carveout, os_list, os_count, &verdict, &conflict);
+        if (result != NTASI_AGX_CARVEOUT_OK) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+        if (ntasi_agx_carveout_verdict_is_safe(verdict)) {
+            continue;
+        }
+        unsafe_count++;
+        DbgPrintEx(
+            DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+            "AppleAgxWddm: carveout %s [0x%llx +0x%llx] is %s; "
+            "conflict [0x%llx +0x%llx]\n",
+            AgxwResourceNames[role],
+            (unsigned long long)carveout.start,
+            (unsigned long long)carveout.length,
+            ntasi_agx_carveout_verdict_name(verdict),
+            (unsigned long long)conflict.start,
+            (unsigned long long)conflict.length);
+    }
+    if (NT_SUCCESS(status) && unsafe_count != 0u) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+done:
+    RtlSecureZeroMemory(os_list, os_count * sizeof(*os_list));
+    ExFreePoolWithTag(os_list, AGXW_OS_RANGE_POOL_TAG);
+    if (!NT_SUCCESS(status)) {
+        return (int32_t)status;
+    }
+    adapter->CarveoutsValidated = TRUE;
+    return 0;
+}
+
+static int32_t AgxwReleaseCarveoutContract(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->AperturesMapped) {
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+    adapter->CarveoutsValidated = FALSE;
+    return 0;
+}
+
+static ULONG AgxwApertureProtection(uint32_t Role)
+{
+    switch (Role) {
+    case NTASI_AGX_RESOURCE_ASC:
+    case NTASI_AGX_RESOURCE_SGX:
+        return PAGE_READWRITE | PAGE_NOCACHE;
+    case NTASI_AGX_RESOURCE_TTBS:
+    case NTASI_AGX_RESOURCE_PAGETABLES:
+    case NTASI_AGX_RESOURCE_HANDOFF:
+        return PAGE_READWRITE;
+    case NTASI_AGX_RESOURCE_HWDATA_A:
+    case NTASI_AGX_RESOURCE_HWDATA_B:
+    case NTASI_AGX_RESOURCE_GLOBALS:
+        return PAGE_READONLY;
+    default:
+        return 0;
+    }
+}
+
+static PVOID AgxwMapAperture(
+    uint32_t Role,
+    const struct ntasi_agx_resource_range *Range)
+{
+    PHYSICAL_ADDRESS physical;
+
+    if (Range == NULL || AgxwApertureProtection(Role) == 0) {
+        return NULL;
+    }
+
+    physical.QuadPart = (LONGLONG)Range->start;
+    /* Match the proven AppleAgxGpu memory-type contract exactly. ASC/SGX are
+     * device registers and remain uncached. The firmware-shared UAT control
+     * ranges are normal cacheable memory so ARM64 exclusive atomics used for
+     * TTBAT publication are legal. The stamped initdata ranges are read-only.
+     * The preceding carveout gate proves Windows has no conflicting alias. */
+    return MmMapIoSpaceEx(
+        physical, (SIZE_T)Range->length,
+        AgxwApertureProtection(Role));
+}
+
+static VOID AgxwUnmapApertures(PAGXW_ADAPTER Adapter)
+{
+    uint32_t role = NTASI_AGX_RESOURCE_COUNT;
+
+    Adapter->UatTtbat = NULL;
+    Adapter->UatTtbatLength = 0;
+    Adapter->UatHandoff = NULL;
+    Adapter->UatHandoffLength = 0;
+    Adapter->KernelTtbr1Physical = 0;
+    Adapter->HandoffValidated = FALSE;
+    while (role != 0u) {
+        uint32_t current = role - 1u;
+
+        if (Adapter->ApertureBases[current] != NULL) {
+            MmUnmapIoSpace(Adapter->ApertureBases[current],
+                           Adapter->ApertureLengths[current]);
+        }
+        Adapter->ApertureBases[current] = NULL;
+        Adapter->ApertureLengths[current] = 0;
+        role = current;
+    }
+    Adapter->AperturesMapped = FALSE;
+}
+
+static int AgxwObserveMappedPhysical(
+    void *Context,
+    uint32_t Role,
+    uint64_t Offset,
+    uint64_t *OutPhysicalAddress)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    PHYSICAL_ADDRESS physical;
+
+    if (adapter == NULL || Role >= NTASI_AGX_RESOURCE_COUNT ||
+        adapter->ApertureBases[Role] == NULL ||
+        adapter->ApertureLengths[Role] < PAGE_SIZE ||
+        Offset > adapter->ApertureLengths[Role] - PAGE_SIZE ||
+        OutPhysicalAddress == NULL) {
+        return -1;
+    }
+    physical = MmGetPhysicalAddress(
+        (PUCHAR)adapter->ApertureBases[Role] + (SIZE_T)Offset);
+    if (physical.QuadPart < 0) {
+        return -1;
+    }
+    *OutPhysicalAddress = (uint64_t)physical.QuadPart;
+    return 0;
+}
+
+static int32_t AgxwAcquireApertures(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    struct agxw_provenance_failure failure;
+    uint32_t role;
+    int result;
+
+    if (adapter == NULL || !adapter->ResourceContractValid ||
+        !adapter->CarveoutsValidated || adapter->AperturesMapped) {
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+    }
+    for (role = 0; role < NTASI_AGX_RESOURCE_COUNT; role++) {
+        const struct ntasi_agx_resource_range *range =
+            &adapter->ResourceInventory.ranges[role];
+
+        adapter->ApertureBases[role] = AgxwMapAperture(role, range);
+        adapter->ApertureLengths[role] = (SIZE_T)range->length;
+        if (adapter->ApertureBases[role] == NULL) {
+            AgxwUnmapApertures(adapter);
+            return (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+
+    result = agxw_resource_validate_provenance(
+        adapter->ResourceInventory.ranges, NTASI_AGX_RESOURCE_COUNT,
+        PAGE_SIZE, AgxwObserveMappedPhysical, adapter, &failure);
+    if (result != AGXW_RESOURCES_OK) {
+        DbgPrintEx(
+            DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+            "AppleAgxWddm: aperture %s provenance failed at +0x%llx: "
+            "expected 0x%llx observed 0x%llx\n",
+            failure.role < NTASI_AGX_RESOURCE_COUNT
+                ? AgxwResourceNames[failure.role]
+                : "unknown",
+            (unsigned long long)failure.offset,
+            (unsigned long long)failure.expected_physical,
+            (unsigned long long)failure.observed_physical);
+        AgxwUnmapApertures(adapter);
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    /* Validate the m1n1/Mu handoff while the apertures are mapped but before
+     * PMGR can touch hardware. Placeholder, wrong-variant, incoherent, and
+     * CRC-corrupt graphs consequently fail as inert starts before ASC release. */
+    result = ntasi_agx_initdata_g14x_v13_5_handoff_validate(
+        adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A],
+        adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_A],
+        adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B],
+        adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_B],
+        adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS],
+        adapter->ApertureLengths[NTASI_AGX_RESOURCE_GLOBALS], NULL);
+    if (result != NTASI_AGX_INITDATA_HANDOFF_OK) {
+        DbgPrintEx(
+            DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+            "AppleAgxWddm: preboot G14X/13.5 handoff rejected before "
+            "PMGR (rc=%d; -2 placeholder, -4 wrong variant)\n",
+            result);
+        AgxwUnmapApertures(adapter);
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    adapter->HandoffValidated = TRUE;
+
+    adapter->UatTtbat =
+        (volatile struct ntasi_agx_uat_slot_ttbs *)
+            adapter->ApertureBases[NTASI_AGX_RESOURCE_TTBS];
+    adapter->UatTtbatLength =
+        adapter->ApertureLengths[NTASI_AGX_RESOURCE_TTBS];
+    adapter->UatHandoff =
+        (volatile struct ntasi_agx_uat_handoff *)
+            adapter->ApertureBases[NTASI_AGX_RESOURCE_HANDOFF];
+    adapter->UatHandoffLength =
+        adapter->ApertureLengths[NTASI_AGX_RESOURCE_HANDOFF];
+    adapter->KernelTtbr1Physical =
+        adapter->ResourceInventory.ranges[
+            NTASI_AGX_RESOURCE_PAGETABLES].start;
+    adapter->AperturesMapped = TRUE;
+    return 0;
+}
+
+static int32_t AgxwReleaseApertures(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->AscCpuStarted || adapter->RtkitInitialized ||
+        adapter->Context0State.root_allocated != 0u ||
+        adapter->Context0State.published != 0u ||
+        adapter->UserUat.live_count != 0u ||
+        adapter->UserUat.kernel_root_configured != 0u) {
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+    AgxwUnmapApertures(adapter);
+    return 0;
+}
+
+static int32_t AgxwAcquireInterruptResource(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter == NULL || !adapter->ResourceContractValid ||
+        adapter->InterruptResource == NULL ||
+        adapter->InterruptResource->Type != CmResourceTypeInterrupt ||
+        adapter->InterruptResourceValid ||
+        adapter->DxgkInterfaceSize < RTL_SIZEOF_THROUGH_FIELD(
+            DXGKRNL_INTERFACE, DxgkCbNotifyDpc) ||
+        adapter->DxgkInterface.DxgkCbSynchronizeExecution == NULL ||
+        adapter->DxgkInterface.DxgkCbQueueDpc == NULL ||
+        adapter->DxgkInterface.DxgkCbNotifyDpc == NULL) {
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    /* dxgkrnl owns connection for a display miniport and invokes the ISR/DPC
+     * registered in DRIVER_INITIALIZATION_DATA. There is no WDF interrupt
+     * object to create here; this stage proves the translated descriptor. */
+    adapter->InterruptResourceValid = TRUE;
+    return 0;
+}
+
+static int32_t AgxwReleaseInterruptResource(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    adapter->InterruptResourceValid = FALSE;
+    return 0;
+}
+
+static volatile ULONG *AgxwPmgrRegister(
+    PAGXW_ADAPTER Adapter,
+    enum apple_pmgr_gpu_domain Domain)
+{
+    uint64_t domain_offset;
+    uint64_t register_offset;
+
+    switch (Domain) {
+    case APPLE_PMGR_GPU_GPX:
+        domain_offset = NTASI_AGX_T6020_PMGR_GPX_PS_OFFSET;
+        break;
+    case APPLE_PMGR_GPU_AFR:
+        domain_offset = NTASI_AGX_T6020_PMGR_AFR_PS_OFFSET;
+        break;
+    case APPLE_PMGR_GPU_GFX:
+        domain_offset = NTASI_AGX_T6020_PMGR_GFX_PS_OFFSET;
+        break;
+    default:
+        return NULL;
+    }
+
+    register_offset = NTASI_AGX_T6020_PMGR_OFFSET + domain_offset;
+    if (Adapter == NULL || !Adapter->AperturesMapped ||
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_SGX] == NULL ||
+        register_offset > MAXSIZE_T ||
+        Adapter->ApertureLengths[NTASI_AGX_RESOURCE_SGX] < sizeof(ULONG) ||
+        (SIZE_T)register_offset >
+            Adapter->ApertureLengths[NTASI_AGX_RESOURCE_SGX] -
+                sizeof(ULONG)) {
+        return NULL;
+    }
+    return (volatile ULONG *)(
+        (PUCHAR)Adapter->ApertureBases[NTASI_AGX_RESOURCE_SGX] +
+        (SIZE_T)register_offset);
+}
+
+static int AgxwPmgrRead(void *Context,
+                        enum apple_pmgr_gpu_domain Domain,
+                        uint32_t *Value)
+{
+    volatile ULONG *reg;
+
+    if (Value == NULL) {
+        return -1;
+    }
+    reg = AgxwPmgrRegister((PAGXW_ADAPTER)Context, Domain);
+    if (reg == NULL) {
+        return -1;
+    }
+    *Value = READ_REGISTER_ULONG(reg);
+    return 0;
+}
+
+static int AgxwPmgrWrite(void *Context,
+                         enum apple_pmgr_gpu_domain Domain,
+                         uint32_t Value)
+{
+    volatile ULONG *reg =
+        AgxwPmgrRegister((PAGXW_ADAPTER)Context, Domain);
+
+    if (reg == NULL) {
+        return -1;
+    }
+    WRITE_REGISTER_ULONG(reg, Value);
+    return 0;
+}
+
+static void AgxwPmgrStall(void *Context, uint32_t Usec)
+{
+    AGXW_UNUSED(Context);
+    KeStallExecutionProcessor(Usec);
+}
+
+static void AgxwPmgrInitializeIo(PAGXW_ADAPTER Adapter,
+                                 struct apple_pmgr_gpu_io *Io)
+{
+    RtlZeroMemory(Io, sizeof(*Io));
+    Io->opaque = Adapter;
+    Io->read = AgxwPmgrRead;
+    Io->write = AgxwPmgrWrite;
+    Io->stall_us = AgxwPmgrStall;
+}
+
+static int32_t AgxwPmgrStatus(int Result)
+{
+    switch (Result) {
+    case APPLE_PMGR_TRANSITION_OK:
+        return 0;
+    case APPLE_PMGR_TRANSITION_BLOCKED:
+        return (int32_t)STATUS_DEVICE_NOT_READY;
+    case APPLE_PMGR_TRANSITION_TIMEOUT:
+        return (int32_t)STATUS_IO_TIMEOUT;
+    case APPLE_PMGR_TRANSITION_IO:
+        return (int32_t)STATUS_IO_DEVICE_ERROR;
+    case APPLE_PMGR_TRANSITION_RECOVERY_REQUIRED:
+        return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+    default:
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+    }
+}
+
+static volatile ULONG *AgxwSgxRegister(PAGXW_ADAPTER Adapter,
+                                       uint64_t Offset)
+{
+    if (Adapter == NULL ||
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_SGX] == NULL ||
+        Offset > MAXSIZE_T ||
+        Adapter->ApertureLengths[NTASI_AGX_RESOURCE_SGX] < sizeof(ULONG) ||
+        (SIZE_T)Offset >
+            Adapter->ApertureLengths[NTASI_AGX_RESOURCE_SGX] -
+                sizeof(ULONG)) {
+        return NULL;
+    }
+    return (volatile ULONG *)(
+        (PUCHAR)Adapter->ApertureBases[NTASI_AGX_RESOURCE_SGX] +
+        (SIZE_T)Offset);
+}
+
+/* Read the same powered T6020 identity registers and run the same portable
+ * decoder as AppleAgxGpu.  The board maximum is the exact J414s _DSD value
+ * emitted by Mu; this miniport binds only that board/HID today. */
+static int32_t AgxwMeasureGpuParams(PAGXW_ADAPTER Adapter)
+{
+    struct agxkmd_t6020_id_registers registers;
+    volatile ULONG *reg;
+    uint32_t index;
+    int result;
+
+    if (Adapter == NULL || !Adapter->GpuPower.active) {
+        return (int32_t)STATUS_DEVICE_NOT_READY;
+    }
+    RtlZeroMemory(&registers, sizeof(registers));
+    RtlZeroMemory(&Adapter->MeasuredParams,
+                  sizeof(Adapter->MeasuredParams));
+    Adapter->MeasuredParamsValid = FALSE;
+
+    reg = AgxwSgxRegister(Adapter, AGXW_SGX_ID_VERSION);
+    if (reg == NULL) {
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    registers.id_version = READ_REGISTER_ULONG(reg);
+    reg = AgxwSgxRegister(Adapter, AGXW_SGX_ID_COUNTS_1);
+    if (reg == NULL) {
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    registers.id_counts_1 = READ_REGISTER_ULONG(reg);
+    reg = AgxwSgxRegister(Adapter, AGXW_SGX_ID_COUNTS_2);
+    if (reg == NULL) {
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    registers.id_counts_2 = READ_REGISTER_ULONG(reg);
+    for (index = 0; index < ARRAYSIZE(registers.core_masks_g14x); index++) {
+        reg = AgxwSgxRegister(
+            Adapter,
+            AGXW_SGX_CORE_MASKS_G14X +
+                (uint64_t)index * sizeof(uint32_t));
+        if (reg == NULL) {
+            return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        registers.core_masks_g14x[index] = READ_REGISTER_ULONG(reg);
+    }
+
+    result = agxkmd_t6020_params_measured(
+        &registers, AGXW_J414S_MAX_FREQUENCY_KHZ, false,
+        &Adapter->MeasuredParams);
+    if (result != AGXKMD_T6020_ID_OK) {
+        RtlZeroMemory(&Adapter->MeasuredParams,
+                      sizeof(Adapter->MeasuredParams));
+        return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    KeMemoryBarrier();
+    Adapter->MeasuredParamsValid = TRUE;
+    return 0;
+}
+
+static int32_t AgxwAcquirePowerDomains(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    struct apple_pmgr_gpu_io io;
+    int result;
+
+    if (adapter == NULL || !adapter->AperturesMapped ||
+        !adapter->HandoffValidated || !adapter->InterruptResourceValid ||
+        adapter->PowerDomainsAcquired ||
+        adapter->GpuPower.active || adapter->GpuPower.recovery_required ||
+        adapter->FirmwareBooted || adapter->AscCpuStarted ||
+        adapter->RtkitInitialized ||
+        adapter->Context0State.root_allocated != 0u ||
+        adapter->UserUat.live_count != 0u ||
+        adapter->UserUat.kernel_root_configured != 0u ||
+        AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_GPX) == NULL ||
+        AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_AFR) == NULL ||
+        AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_GFX) == NULL) {
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+    }
+
+    RtlZeroMemory(&adapter->GpuPowerTrace,
+                  sizeof(adapter->GpuPowerTrace));
+    AgxwPmgrInitializeIo(adapter, &io);
+    result = apple_pmgr_gpu_power_up_traced(
+        &io, &adapter->GpuPower, &adapter->GpuPowerTrace);
+    if (result == APPLE_PMGR_TRANSITION_RECOVERY_REQUIRED) {
+        /* The core could not restore a register it changed. Tell the hardware
+         * orchestrator this failed stage still owns state; its release will
+         * fail closed and preserve all mapped prerequisites for diagnosis. */
+        adapter->Pmgr = &adapter->GpuPower;
+        adapter->PowerDomainsAcquired = TRUE;
+        return AGXW_HW_BACKEND_ACQUIRE_RETAINED;
+    }
+    if (result != APPLE_PMGR_TRANSITION_OK) {
+        return AgxwPmgrStatus(result);
+    }
+
+    /* GET_PARAMS must never expose the architecture-only provisional record:
+     * Honeykrisp classifies zero clusters as AGX_CHIP_UNKNOWN and silently
+     * omits the physical device.  Treat a failed fuse/topology read as a real
+     * hardware-start failure and roll the power transaction back locally. */
+    {
+        int32_t measure_status = AgxwMeasureGpuParams(adapter);
+
+        if (measure_status != 0) {
+            result = apple_pmgr_gpu_power_down(&io, &adapter->GpuPower);
+            if (result != APPLE_PMGR_TRANSITION_OK) {
+                adapter->Pmgr = &adapter->GpuPower;
+                adapter->PowerDomainsAcquired = TRUE;
+                return AGXW_HW_BACKEND_ACQUIRE_RETAINED;
+            }
+            return measure_status;
+        }
+    }
+
+    adapter->Pmgr = &adapter->GpuPower;
+    adapter->PowerDomainsAcquired = TRUE;
+    return 0;
+}
+
+static int32_t AgxwReleasePowerDomains(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    struct apple_pmgr_gpu_io io;
+    int result;
+
+    if (adapter == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    if (!adapter->PowerDomainsAcquired) {
+        return adapter->GpuPower.active ||
+                       adapter->GpuPower.recovery_required
+                   ? (int32_t)STATUS_INVALID_DEVICE_STATE
+                   : 0;
+    }
+    if (adapter->FirmwareBooted || adapter->AscCpuStarted ||
+        adapter->RtkitInitialized ||
+        adapter->Context0State.root_allocated != 0u ||
+        adapter->UserUat.live_count != 0u ||
+        adapter->UserUat.kernel_root_configured != 0u) {
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+    if (adapter->GpuPower.recovery_required) {
+        return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+    }
+
+    AgxwPmgrInitializeIo(adapter, &io);
+    result = apple_pmgr_gpu_power_down(&io, &adapter->GpuPower);
+    if (result != APPLE_PMGR_TRANSITION_OK) {
+        return AgxwPmgrStatus(result);
+    }
+    adapter->PowerDomainsAcquired = FALSE;
+    adapter->Pmgr = NULL;
+    return 0;
+}
+
+_Use_decl_annotations_
+int32_t AgxwEnablePowerAuto(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    struct apple_pmgr_gpu_io io;
+
+    if (adapter == NULL || !adapter->PowerDomainsAcquired ||
+        !adapter->GpuPower.active || adapter->GpuPower.committed ||
+        adapter->GpuPower.auto_enabled ||
+        adapter->GpuPower.recovery_required) {
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+    }
+    AgxwPmgrInitializeIo(adapter, &io);
+    return AgxwPmgrStatus(
+        apple_pmgr_gpu_enable_auto(&io, &adapter->GpuPower));
+}
+
+_Use_decl_annotations_
+int32_t AgxwCommitPower(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter == NULL || !adapter->PowerDomainsAcquired) {
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+    }
+    return AgxwPmgrStatus(
+        apple_pmgr_gpu_power_commit(&adapter->GpuPower));
+}
+
+static PUCHAR AgxwAscAddress(PAGXW_ADAPTER Adapter,
+                             uint64_t Offset,
+                             SIZE_T Width)
+{
+    SIZE_T length;
+
+    if (Adapter == NULL || !Adapter->AperturesMapped || Width == 0u ||
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_ASC] == NULL ||
+        Offset > MAXSIZE_T) {
+        return NULL;
+    }
+    length = Adapter->ApertureLengths[NTASI_AGX_RESOURCE_ASC];
+    if ((SIZE_T)Offset > length || Width > length - (SIZE_T)Offset) {
+        return NULL;
+    }
+    return (PUCHAR)Adapter->ApertureBases[NTASI_AGX_RESOURCE_ASC] +
+           (SIZE_T)Offset;
+}
+
+static PUCHAR AgxwAscMailboxAddress(PAGXW_ADAPTER Adapter,
+                                    uint32_t Offset,
+                                    SIZE_T Width)
+{
+    uint64_t absolute = NTASI_AGX_T6020_MAILBOX_OFFSET + (uint64_t)Offset;
+
+    if (absolute < NTASI_AGX_T6020_MAILBOX_OFFSET) {
+        return NULL;
+    }
+    return AgxwAscAddress(Adapter, absolute, Width);
+}
+
+static uint32_t AgxwAscCpuRead32(void *Context, uint32_t Offset)
+{
+    volatile ULONG *reg = (volatile ULONG *)AgxwAscAddress(
+        (PAGXW_ADAPTER)Context, (uint64_t)Offset, sizeof(ULONG));
+
+    return reg != NULL ? READ_REGISTER_ULONG(reg) : 0u;
+}
+
+static void AgxwAscCpuWrite32(void *Context, uint32_t Offset, uint32_t Value)
+{
+    volatile ULONG *reg = (volatile ULONG *)AgxwAscAddress(
+        (PAGXW_ADAPTER)Context, (uint64_t)Offset, sizeof(ULONG));
+
+    if (reg != NULL) {
+        WRITE_REGISTER_ULONG(reg, Value);
+    }
+}
+
+static BOOLEAN AgxwMailboxSynchronizedReceive(PVOID Context);
+
+static uint32_t AgxwAscMailboxRead32(void *Context, uint32_t Offset)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    volatile ULONG *reg;
+
+    if (adapter != NULL && Offset == ntasi_asc_hw_v4.i2a_control) {
+        BOOLEAN received = FALSE;
+        NTSTATUS status;
+
+        if (adapter->MailboxReplayActive) {
+            if (!adapter->MailboxReplayConsumed) {
+                return 0u;
+            }
+            adapter->MailboxReplayActive = FALSE;
+            adapter->MailboxReplayConsumed = FALSE;
+        }
+        if (AgxwMailboxRingPop(adapter,
+                               &adapter->MailboxReplayMessage)) {
+            adapter->MailboxReplayActive = TRUE;
+            return 0u;
+        }
+        /* Never race a PASSIVE RTKit poll against the level-triggered ISR's
+         * RECV0/RECV1 pair. dxgkrnl raises this callback to the interrupt's
+         * synchronization IRQL and excludes our ISR while it snapshots one
+         * complete FIFO entry into the replay slot. */
+        if (adapter->DxgkInterfaceSize >= RTL_SIZEOF_THROUGH_FIELD(
+                DXGKRNL_INTERFACE, DxgkCbSynchronizeExecution) &&
+            adapter->DxgkInterface.DxgkCbSynchronizeExecution != NULL) {
+            status = adapter->DxgkInterface.DxgkCbSynchronizeExecution(
+                adapter->DxgkInterface.DeviceHandle,
+                AgxwMailboxSynchronizedReceive, adapter, 0u, &received);
+            if (InterlockedCompareExchange(
+                    &adapter->MailboxBootPolling, 0, 0) != 0) {
+                adapter->FirmwareBootTrace.sync_calls++;
+                adapter->FirmwareBootTrace.last_sync_status =
+                    (int32_t)status;
+                if (!NT_SUCCESS(status)) {
+                    adapter->FirmwareBootTrace.sync_failures++;
+                }
+            }
+            if (NT_SUCCESS(status) && received) {
+                return 0u;
+            }
+            if (NT_SUCCESS(status)) {
+                return NTASI_ASC_MBOX_CONTROL_EMPTY;
+            }
+        }
+        /* During DxgkDdiStartDevice, dxgkrnl may reject interrupt
+         * synchronization before the adapter has completed its first start.
+         * At that lifecycle point no display-miniport ISR can be live. Poll
+         * one raw message directly so the synchronous HELLO handshake cannot
+         * be converted into 200,000 fabricated EMPTY reads. This path is
+         * closed before boot returns and is never available at runtime. */
+        if (InterlockedCompareExchange(
+                &adapter->MailboxBootPolling, 0, 0) != 0 &&
+            AgxwMailboxReceiveRaw(
+                adapter, &adapter->MailboxReplayMessage)) {
+            adapter->MailboxReplayConsumed = FALSE;
+            adapter->MailboxReplayActive = TRUE;
+            adapter->FirmwareBootTrace.direct_fallback_messages++;
+            return 0u;
+        }
+        /* FULL preflight requires synchronization. Returning EMPTY here is a
+         * fail-closed fallback for partial lifecycle states, never a direct
+         * unsynchronized FIFO read outside the bounded initial boot. */
+        return NTASI_ASC_MBOX_CONTROL_EMPTY;
+    }
+    reg = (volatile ULONG *)AgxwAscMailboxAddress(
+        adapter, Offset, sizeof(ULONG));
+
+    return reg != NULL ? READ_REGISTER_ULONG(reg) : 0u;
+}
+
+static uint64_t AgxwAscMailboxRead64(void *Context, uint32_t Offset)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    volatile ULONG64 *reg;
+
+    if (adapter != NULL && adapter->MailboxReplayActive) {
+        if (Offset == ntasi_asc_hw_v4.i2a_recv0) {
+            return adapter->MailboxReplayMessage.payload;
+        }
+        if (Offset == ntasi_asc_hw_v4.i2a_recv1) {
+            adapter->MailboxReplayConsumed = TRUE;
+            return adapter->MailboxReplayMessage.endpoint;
+        }
+    }
+    reg = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        adapter, Offset, sizeof(ULONG64));
+
+    return reg != NULL ? READ_REGISTER_ULONG64(reg) : 0u;
+}
+
+static void AgxwAscMailboxWrite64(void *Context,
+                                  uint32_t Offset,
+                                  uint64_t Value)
+{
+    volatile ULONG64 *reg = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        (PAGXW_ADAPTER)Context, Offset, sizeof(ULONG64));
+
+    if (reg != NULL) {
+        WRITE_REGISTER_ULONG64(reg, Value);
+    }
+}
+
+static void AgxwAscBarrier(void *Context)
+{
+    AGXW_UNUSED(Context);
+    KeMemoryBarrier();
+}
+
+static void AgxwAscService(void *Context)
+{
+    AGXW_UNUSED(Context);
+    KeStallExecutionProcessor(1u);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwMailboxReceiveRaw(PAGXW_ADAPTER Adapter,
+                              struct ntasi_asc_message *Message)
+{
+    volatile ULONG *control;
+    volatile ULONG64 *receive0;
+    volatile ULONG64 *receive1;
+    ULONG raw_control;
+
+    if (Adapter == NULL || Message == NULL || !Adapter->AscCpuStarted ||
+        !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
+        Adapter->AscTransport.hw != &ntasi_asc_hw_v4) {
+        return FALSE;
+    }
+    control = (volatile ULONG *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_control, sizeof(*control));
+    receive0 = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_recv0, sizeof(*receive0));
+    receive1 = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_recv1, sizeof(*receive1));
+    if (control == NULL || receive0 == NULL || receive1 == NULL) {
+        return FALSE;
+    }
+    raw_control = READ_REGISTER_ULONG(control);
+    if (InterlockedCompareExchange(
+            &Adapter->MailboxBootPolling, 0, 0) != 0) {
+        Adapter->FirmwareBootTrace.raw_i2a_control = raw_control;
+    }
+    if ((raw_control & NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u) {
+        return FALSE;
+    }
+    Message->payload = READ_REGISTER_ULONG64(receive0);
+    Message->endpoint = (uint32_t)READ_REGISTER_ULONG64(receive1);
+    KeMemoryBarrier();
+    return TRUE;
+}
+
+static BOOLEAN AgxwMailboxSynchronizedReceive(PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+
+    if (adapter == NULL || adapter->MailboxReplayActive) {
+        return FALSE;
+    }
+    if (!AgxwMailboxReceiveRaw(adapter, &adapter->MailboxReplayMessage)) {
+        return FALSE;
+    }
+    adapter->MailboxReplayConsumed = FALSE;
+    adapter->MailboxReplayActive = TRUE;
+    return TRUE;
+}
+
+static volatile ULONG *AgxwSgxStartPoke(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || !Adapter->AperturesMapped ||
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_SGX] == NULL ||
+        Adapter->ApertureLengths[NTASI_AGX_RESOURCE_SGX] < sizeof(ULONG) ||
+        AGXW_SGX_START_POKE_OFFSET > MAXSIZE_T ||
+        (SIZE_T)AGXW_SGX_START_POKE_OFFSET >
+            Adapter->ApertureLengths[NTASI_AGX_RESOURCE_SGX] -
+                sizeof(ULONG)) {
+        return NULL;
+    }
+    return (volatile ULONG *)(
+        (PUCHAR)Adapter->ApertureBases[NTASI_AGX_RESOURCE_SGX] +
+        (SIZE_T)AGXW_SGX_START_POKE_OFFSET);
+}
+
+static uint32_t AgxwAscMailboxControlReadRaw(PAGXW_ADAPTER Adapter,
+                                             uint32_t Offset)
+{
+    volatile ULONG *reg = (volatile ULONG *)AgxwAscMailboxAddress(
+        Adapter, Offset, sizeof(ULONG));
+
+    /* Reading a control word is observational: unlike RECV0/RECV1 it cannot
+     * consume a FIFO entry. Do not use AgxwAscMailboxRead32 here; its I2A
+     * path intentionally asks the synchronized receive callback to drain one
+     * message for RTKit replay. Telemetry must never change the mailbox. */
+    return reg != NULL ? READ_REGISTER_ULONG(reg) : 0u;
+}
+
+static uint32_t AgxwPmgrReadForTrace(
+    PAGXW_ADAPTER Adapter,
+    enum apple_pmgr_gpu_domain Domain)
+{
+    volatile ULONG *reg = AgxwPmgrRegister(Adapter, Domain);
+
+    return reg != NULL ? READ_REGISTER_ULONG(reg) : 0u;
+}
+
+static VOID AgxwAscBootTraceBegin(PAGXW_ADAPTER Adapter,
+                                  uint32_t SgxPokeBefore)
+{
+    struct agxw_asc_boot_trace *trace;
+
+    if (Adapter == NULL) {
+        return;
+    }
+    trace = &Adapter->AscBootTrace;
+    RtlZeroMemory(trace, sizeof(*trace));
+    trace->magic = AGXW_ASC_BOOT_TRACE_MAGIC;
+    trace->version = AGXW_ASC_BOOT_TRACE_VERSION;
+    trace->struct_size = (uint32_t)sizeof(*trace);
+    trace->cpu_control_before =
+        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_CONTROL);
+    trace->cpu_status_before =
+        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_STATUS);
+    trace->a2i_control_before = AgxwAscMailboxControlReadRaw(
+        Adapter, ntasi_asc_hw_v4.a2i_control);
+    trace->i2a_control_before = AgxwAscMailboxControlReadRaw(
+        Adapter, ntasi_asc_hw_v4.i2a_control);
+    trace->pmgr_gpx_before =
+        AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GPX);
+    trace->pmgr_afr_before =
+        AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_AFR);
+    trace->pmgr_gfx_before =
+        AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GFX);
+    trace->sgx_poke_before = SgxPokeBefore;
+    trace->sample_flags = AGXW_ASC_BOOT_TRACE_FLAG_PRE_RELEASE;
+    KeMemoryBarrier();
+    trace->valid = 1u;
+}
+
+static VOID AgxwAscBootTraceCapturePostRelease(PAGXW_ADAPTER Adapter,
+                                               volatile ULONG *SgxPoke)
+{
+    struct agxw_asc_boot_trace *trace;
+
+    if (Adapter == NULL || SgxPoke == NULL) {
+        return;
+    }
+    trace = &Adapter->AscBootTrace;
+    if (trace->magic != AGXW_ASC_BOOT_TRACE_MAGIC ||
+        trace->version != AGXW_ASC_BOOT_TRACE_VERSION ||
+        trace->struct_size != sizeof(*trace) ||
+        (trace->sample_flags & AGXW_ASC_BOOT_TRACE_FLAG_PRE_RELEASE) == 0u) {
+        return;
+    }
+    trace->valid = 0u;
+    KeMemoryBarrier();
+    trace->cpu_control_after =
+        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_CONTROL);
+    trace->cpu_status_after =
+        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_STATUS);
+    trace->a2i_control_after = AgxwAscMailboxControlReadRaw(
+        Adapter, ntasi_asc_hw_v4.a2i_control);
+    trace->i2a_control_after = AgxwAscMailboxControlReadRaw(
+        Adapter, ntasi_asc_hw_v4.i2a_control);
+    trace->sgx_poke_after = READ_REGISTER_ULONG(SgxPoke);
+    trace->sample_flags |= AGXW_ASC_BOOT_TRACE_FLAG_POST_RELEASE;
+    KeMemoryBarrier();
+    trace->valid = 1u;
+}
+
+_Use_decl_annotations_
+VOID AgxwAscBootTraceCaptureTerminal(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_asc_boot_trace *trace;
+    volatile ULONG *sgx_poke;
+
+    if (Adapter == NULL ||
+        (sgx_poke = AgxwSgxStartPoke(Adapter)) == NULL) {
+        return;
+    }
+    trace = &Adapter->AscBootTrace;
+    if (trace->magic != AGXW_ASC_BOOT_TRACE_MAGIC ||
+        trace->version != AGXW_ASC_BOOT_TRACE_VERSION ||
+        trace->struct_size != sizeof(*trace) ||
+        (trace->sample_flags & AGXW_ASC_BOOT_TRACE_FLAG_POST_RELEASE) == 0u) {
+        return;
+    }
+    trace->valid = 0u;
+    KeMemoryBarrier();
+    trace->cpu_control_terminal =
+        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_CONTROL);
+    trace->cpu_status_terminal =
+        AgxwAscCpuRead32(Adapter, NTASI_ASC_CPU_STATUS);
+    trace->a2i_control_terminal = AgxwAscMailboxControlReadRaw(
+        Adapter, ntasi_asc_hw_v4.a2i_control);
+    trace->i2a_control_terminal = AgxwAscMailboxControlReadRaw(
+        Adapter, ntasi_asc_hw_v4.i2a_control);
+    trace->pmgr_gpx_terminal =
+        AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GPX);
+    trace->pmgr_afr_terminal =
+        AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_AFR);
+    trace->pmgr_gfx_terminal =
+        AgxwPmgrReadForTrace(Adapter, APPLE_PMGR_GPU_GFX);
+    trace->sgx_poke_terminal = READ_REGISTER_ULONG(sgx_poke);
+    trace->sample_flags |= AGXW_ASC_BOOT_TRACE_FLAG_BOOT_TERMINAL;
+    KeMemoryBarrier();
+    trace->valid = 1u;
+}
+
+static int32_t AgxwAcquireAscCpu(void *Context)
+{
+    static const struct ntasi_asc_ops asc_ops = {
+        AgxwAscCpuRead32,
+        AgxwAscCpuWrite32,
+        AgxwAscMailboxRead32,
+        AgxwAscMailboxRead64,
+        AgxwAscMailboxWrite64,
+        AgxwAscBarrier,
+        AgxwAscBarrier,
+        AgxwAscService,
+    };
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    volatile ULONG *sgx_poke;
+    int result;
+
+    if (adapter == NULL || !adapter->PowerDomainsAcquired ||
+        !adapter->GpuPower.active || adapter->AscCpuStarted ||
+        adapter->Context0State.root_allocated != 0u ||
+        AgxwAscAddress(adapter, NTASI_ASC_CPU_STATUS, sizeof(ULONG)) == NULL ||
+        AgxwAscMailboxAddress(adapter, ntasi_asc_hw_v4.a2i_send1,
+                              sizeof(ULONG64)) == NULL ||
+        AgxwAscMailboxAddress(adapter, ntasi_asc_hw_v4.i2a_recv1,
+                              sizeof(ULONG64)) == NULL ||
+        (sgx_poke = AgxwSgxStartPoke(adapter)) == NULL) {
+        return (int32_t)STATUS_DEVICE_NOT_READY;
+    }
+
+    result = ntasi_asc_init_variant(
+        &adapter->AscTransport, &asc_ops, &ntasi_asc_hw_v4, adapter,
+        AGXW_ASC_POLL_LIMIT);
+    if (result != NTASI_ASC_OK) {
+        return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (ntasi_asc_cpu_running(&adapter->AscTransport)) {
+        RtlZeroMemory(&adapter->AscTransport,
+                      sizeof(adapter->AscTransport));
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+
+    /* Measured macOS/m1n1 release sequence. Preserve the inherited word so a
+     * failed higher stage can restore it after ASC quiescence. */
+    adapter->SgxPokeOriginal = READ_REGISTER_ULONG(sgx_poke);
+    /* Mirror AppleAgxGpu's proven release-boundary observation without
+     * changing the boundary or adding a second read of the SGX poke: snapshot
+     * inherited CPU/mailbox/PMGR state after the original preservation read,
+     * program SGX+0xd14000, assert START, then snapshot immediate readback.
+     * CPU_STATUS is diagnostic only and never gates startup. */
+    AgxwAscBootTraceBegin(adapter, adapter->SgxPokeOriginal);
+    WRITE_REGISTER_ULONG(sgx_poke, AGXW_SGX_START_POKE_VALUE);
+    adapter->SgxPokeWritten = TRUE;
+    ntasi_asc_cpu_start(&adapter->AscTransport);
+    adapter->AscCpuStarted = TRUE;
+    AgxwAscBootTraceCapturePostRelease(adapter, sgx_poke);
+    if (!ntasi_asc_cpu_running(&adapter->AscTransport)) {
+        ntasi_asc_cpu_stop(&adapter->AscTransport);
+        if (ntasi_asc_cpu_running(&adapter->AscTransport)) {
+            return AGXW_HW_BACKEND_ACQUIRE_RETAINED;
+        }
+        adapter->AscCpuStarted = FALSE;
+        WRITE_REGISTER_ULONG(sgx_poke, adapter->SgxPokeOriginal);
+        adapter->SgxPokeWritten = FALSE;
+        RtlZeroMemory(&adapter->AscTransport,
+                      sizeof(adapter->AscTransport));
+        return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    return 0;
+}
+
+static int32_t AgxwReleaseAscCpu(void *Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    volatile ULONG *sgx_poke;
+
+    if (adapter == NULL) {
+        return (int32_t)STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->FirmwareBooted || adapter->RtkitInitialized ||
+        adapter->Context0State.root_allocated != 0u ||
+        adapter->Context0State.published != 0u ||
+        adapter->UserUat.live_count != 0u ||
+        adapter->UserUat.kernel_root_configured != 0u) {
+        return (int32_t)STATUS_DEVICE_BUSY;
+    }
+    if (!adapter->AscCpuStarted) {
+        if (!adapter->SgxPokeWritten) {
+            return 0;
+        }
+        sgx_poke = AgxwSgxStartPoke(adapter);
+        if (sgx_poke == NULL) {
+            return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+        }
+        WRITE_REGISTER_ULONG(sgx_poke, adapter->SgxPokeOriginal);
+        adapter->SgxPokeWritten = FALSE;
+        RtlZeroMemory(&adapter->AscTransport,
+                      sizeof(adapter->AscTransport));
+        return 0;
+    }
+
+    ntasi_asc_cpu_stop(&adapter->AscTransport);
+    if (ntasi_asc_cpu_running(&adapter->AscTransport)) {
+        return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    adapter->AscCpuStarted = FALSE;
+    if (adapter->SgxPokeWritten) {
+        sgx_poke = AgxwSgxStartPoke(adapter);
+        if (sgx_poke == NULL) {
+            return (int32_t)STATUS_DEVICE_HARDWARE_ERROR;
+        }
+        WRITE_REGISTER_ULONG(sgx_poke, adapter->SgxPokeOriginal);
+        adapter->SgxPokeWritten = FALSE;
+    }
+    RtlZeroMemory(&adapter->AscTransport, sizeof(adapter->AscTransport));
+    return 0;
+}
+
+_Use_decl_annotations_
+VOID AgxwInitializeHardwareBackend(PAGXW_ADAPTER Adapter)
+{
+    Adapter->HardwareOps.context = Adapter;
+    Adapter->HardwareOps.acquire[AGXW_HW_STAGE_RESOURCE_CONTRACT] =
+        AgxwAcquireResourceContract;
+    Adapter->HardwareOps.release[AGXW_HW_STAGE_RESOURCE_CONTRACT] =
+        AgxwReleaseResourceContract;
+    Adapter->HardwareOps.acquire[AGXW_HW_STAGE_CARVEOUT_CONTRACT] =
+        AgxwAcquireCarveoutContract;
+    Adapter->HardwareOps.release[AGXW_HW_STAGE_CARVEOUT_CONTRACT] =
+        AgxwReleaseCarveoutContract;
+    Adapter->HardwareOps.acquire[AGXW_HW_STAGE_APERTURES] =
+        AgxwAcquireApertures;
+    Adapter->HardwareOps.release[AGXW_HW_STAGE_APERTURES] =
+        AgxwReleaseApertures;
+    Adapter->HardwareOps.acquire[AGXW_HW_STAGE_INTERRUPT_RESOURCE] =
+        AgxwAcquireInterruptResource;
+    Adapter->HardwareOps.release[AGXW_HW_STAGE_INTERRUPT_RESOURCE] =
+        AgxwReleaseInterruptResource;
+    Adapter->HardwareOps.acquire[AGXW_HW_STAGE_POWER_DOMAINS] =
+        AgxwAcquirePowerDomains;
+    Adapter->HardwareOps.release[AGXW_HW_STAGE_POWER_DOMAINS] =
+        AgxwReleasePowerDomains;
+    Adapter->HardwareOps.acquire[AGXW_HW_STAGE_ASC_CPU] =
+        AgxwAcquireAscCpu;
+    Adapter->HardwareOps.release[AGXW_HW_STAGE_ASC_CPU] =
+        AgxwReleaseAscCpu;
+    Adapter->HardwareOps.acquire[AGXW_HW_STAGE_KERNEL_UAT] =
+        AgxwAcquireKernelUat;
+    Adapter->HardwareOps.release[AGXW_HW_STAGE_KERNEL_UAT] =
+        AgxwReleaseKernelUat;
+    Adapter->HardwareOps.acquire[AGXW_HW_STAGE_RTKIT_TRANSPORT] =
+        AgxwAcquireRtkitTransport;
+    Adapter->HardwareOps.release[AGXW_HW_STAGE_RTKIT_TRANSPORT] =
+        AgxwReleaseRtkitTransport;
+    Adapter->HardwareOps.acquire[AGXW_HW_STAGE_FIRMWARE_HANDOFF] =
+        AgxwAcquireFirmwareHandoff;
+    Adapter->HardwareOps.release[AGXW_HW_STAGE_FIRMWARE_HANDOFF] =
+        AgxwReleaseFirmwareHandoff;
+}

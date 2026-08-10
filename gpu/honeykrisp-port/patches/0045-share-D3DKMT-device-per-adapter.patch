@@ -1,0 +1,197 @@
+From 9d6a8cc5f1ffb0fb7c51f30b1c79ea70b4834d13 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <drivers@aurorasilicon.invalid>
+Date: Sun, 9 Aug 2026 05:58:00 -0400
+Subject: [PATCH] asahi/win: share one D3DKMT device per adapter
+
+Dxgkrnl owns one GPU-VA root for a process/adapter address space. Vulkan keeps
+one physical-device winsys and creates another winsys for each logical device;
+creating a separate D3DKMT device for each winsys therefore creates a second
+KMD VM/ASID even though UpdateGpuVirtualAddress continues using the first
+process root. The logical queue cannot map its persistent backing into that
+unpublished second root.
+
+Lease the D3DKMT device handle by adapter LUID and keep independent paging
+queues, contexts and fences per winsys. Destroy the shared device only after
+the last winsys has destroyed those children. A failed final DestroyDevice is
+retained at zero references and makes later acquisition fail closed instead
+of reusing an uncertain handle.
+---
+ src/asahi/lib/agx_d3dkmt_priv.h   |   1 +
+ src/asahi/lib/agx_device_d3dkmt.c | 109 +++++++++++++++++++++++++++++--
+ 2 files changed, 103 insertions(+), 7 deletions(-)
+
+diff --git a/src/asahi/lib/agx_d3dkmt_priv.h b/src/asahi/lib/agx_d3dkmt_priv.h
+index c29bc7f..1a5a5b6 100644
+--- a/src/asahi/lib/agx_d3dkmt_priv.h
++++ b/src/asahi/lib/agx_d3dkmt_priv.h
+@@ -55,6 +55,7 @@ struct agx_d3dkmt_winsys {
+ 
+    agx_kmt_handle adapter;
+    agx_kmt_handle device;
++   bool device_lease_held;
+ 
+    /* Paging queue: every GPU VA and residency operation is asynchronous on
+     * WDDM and completes on this queue's monitored fence. DRM's VM_BIND is
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index f8daec3..18a0032 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -60,8 +60,17 @@ struct agx_d3dkmt_va_lease {
+    struct agx_d3dkmt_va_lease *next;
+ };
+ 
++struct agx_d3dkmt_device_lease {
++   struct agx_kmt_luid luid;
++   agx_kmt_handle device;
++   uint32_t references;
++   struct agx_d3dkmt_device_lease *next;
++};
++
+ static SRWLOCK agx_d3dkmt_va_lease_lock = SRWLOCK_INIT;
+ static struct agx_d3dkmt_va_lease *agx_d3dkmt_va_leases;
++static SRWLOCK agx_d3dkmt_device_lease_lock = SRWLOCK_INIT;
++static struct agx_d3dkmt_device_lease *agx_d3dkmt_device_leases;
+ 
+ /* The mirrored constants in agx_d3dkmt_core.h must equal the real ones. This
+  * is the tripwire that keeps the Mesa-free core honest. */
+@@ -1994,6 +2003,97 @@ agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out, uint32_t capacity,
+    return true;
+ }
+ 
++static bool
++d3dkmt_device_lease_acquire(struct agx_d3dkmt_winsys *ws)
++{
++   struct agx_d3dkmt_device_lease **link;
++   struct agx_d3dkmt_device_lease *lease;
++   struct agx_kmt_createdevice create = {.hAdapter = ws->adapter};
++   agx_kmt_status status;
++
++   AcquireSRWLockExclusive(&agx_d3dkmt_device_lease_lock);
++   for (link = &agx_d3dkmt_device_leases; *link != NULL;
++        link = &(*link)->next) {
++      if (d3dkmt_luid_equal((*link)->luid, ws->luid))
++         break;
++   }
++   lease = *link;
++   if (lease != NULL) {
++      if (lease->references == 0 || lease->references == UINT32_MAX) {
++         ReleaseSRWLockExclusive(&agx_d3dkmt_device_lease_lock);
++         errno = EIO;
++         return false;
++      }
++      lease->references++;
++      ws->device = lease->device;
++      ws->device_lease_held = true;
++      ReleaseSRWLockExclusive(&agx_d3dkmt_device_lease_lock);
++      return true;
++   }
++
++   lease = calloc(1, sizeof(*lease));
++   if (lease == NULL) {
++      ReleaseSRWLockExclusive(&agx_d3dkmt_device_lease_lock);
++      errno = ENOMEM;
++      return false;
++   }
++   status = ws->fns.CreateDevice(&create);
++   if (!AGX_KMT_SUCCESS(status)) {
++      free(lease);
++      ReleaseSRWLockExclusive(&agx_d3dkmt_device_lease_lock);
++      agx_d3dkmt_fail(status);
++      return false;
++   }
++   lease->luid = ws->luid;
++   lease->device = create.hDevice;
++   lease->references = 1;
++   lease->next = agx_d3dkmt_device_leases;
++   agx_d3dkmt_device_leases = lease;
++   ws->device = create.hDevice;
++   ws->device_lease_held = true;
++   ReleaseSRWLockExclusive(&agx_d3dkmt_device_lease_lock);
++   return true;
++}
++
++static void
++d3dkmt_device_lease_release(struct agx_d3dkmt_winsys *ws)
++{
++   struct agx_d3dkmt_device_lease **link;
++   struct agx_d3dkmt_device_lease *lease;
++
++   if (!ws->device_lease_held)
++      return;
++   AcquireSRWLockExclusive(&agx_d3dkmt_device_lease_lock);
++   for (link = &agx_d3dkmt_device_leases; *link != NULL;
++        link = &(*link)->next) {
++      if (d3dkmt_luid_equal((*link)->luid, ws->luid))
++         break;
++   }
++   lease = *link;
++   if (lease == NULL || lease->device != ws->device ||
++       lease->references == 0) {
++      fprintf(stderr, "D3DKMT device lease invariant failure\n");
++      ReleaseSRWLockExclusive(&agx_d3dkmt_device_lease_lock);
++      ws->device_lease_held = false;
++      return;
++   }
++   lease->references--;
++   if (lease->references == 0) {
++      struct agx_kmt_destroydevice destroy = {.hDevice = lease->device};
++      agx_kmt_status status = ws->fns.DestroyDevice(&destroy);
++
++      if (AGX_KMT_SUCCESS(status)) {
++         *link = lease->next;
++         free(lease);
++      } else {
++         fprintf(stderr, "D3DKMTDestroyDevice failed status=0x%08x\n",
++                 (unsigned)status);
++      }
++   }
++   ReleaseSRWLockExclusive(&agx_d3dkmt_device_lease_lock);
++   ws->device_lease_held = false;
++}
++
+ bool
+ agx_d3dkmt_open_device(struct agx_device *dev, const struct agx_kmt_luid *luid)
+ {
+@@ -2031,15 +2131,14 @@ agx_d3dkmt_open_device(struct agx_device *dev, const struct agx_kmt_luid *luid)
+    if (params_status != 0)
+       goto fail_params;
+ 
+-   struct agx_kmt_createdevice create = {.hAdapter = ws->adapter};
+-   agx_kmt_status device_status = ws->fns.CreateDevice(&create);
++   bool device_status = d3dkmt_device_lease_acquire(ws);
+    if (enum_log_enabled())
+       fprintf(stderr,
+-              "NTAGX_ENUM create_device status=0x%08x device=0x%08x\n",
+-              (unsigned)device_status, (unsigned)create.hDevice);
+-   if (!AGX_KMT_SUCCESS(device_status))
++              "NTAGX_ENUM create_device status=%u device=0x%08x shared=%u\n",
++              device_status ? 0u : 1u, (unsigned)ws->device,
++              (unsigned)ws->device_lease_held);
++   if (!device_status)
+       goto fail_params;
+-   ws->device = create.hDevice;
+ 
+    struct agx_kmt_createpagingqueue pq = {.hDevice = ws->device};
+    agx_kmt_status paging_status = ws->fns.CreatePagingQueue(&pq);
+@@ -2081,8 +2180,7 @@ fail_paging:;
+    struct agx_kmt_destroypagingqueue dpq = {.hPagingQueue = ws->paging_queue};
+    ws->fns.DestroyPagingQueue(&dpq);
+ fail_device:;
+-   struct agx_kmt_destroydevice dd = {.hDevice = ws->device};
+-   ws->fns.DestroyDevice(&dd);
++   d3dkmt_device_lease_release(ws);
+ fail_params:
+    free(ws->params);
+ fail_adapter:;
+@@ -2141,8 +2239,7 @@ agx_d3dkmt_close_device(struct agx_device *dev)
+    struct agx_kmt_destroypagingqueue dpq = {.hPagingQueue = ws->paging_queue};
+    ws->fns.DestroyPagingQueue(&dpq);
+ 
+-   struct agx_kmt_destroydevice dd = {.hDevice = ws->device};
+-   ws->fns.DestroyDevice(&dd);
++   d3dkmt_device_lease_release(ws);
+ 
+    struct agx_kmt_closeadapter ca = {.hAdapter = ws->adapter};
+    ws->fns.CloseAdapter(&ca);
+-- 
+2.51.0

@@ -58,11 +58,36 @@ done
 
 # A stale DriverVer makes dism silently keep an old package, so pin the one
 # the INX is supposed to carry rather than trusting a hand edit.
-expected_driver_ver=${NTASI_SDHC_DRIVER_VER:-08/01/2026,0.7.0.0}
+expected_driver_ver=${NTASI_SDHC_DRIVER_VER:-08/06/2026,0.10.0.0}
 grep -Fxq "DriverVer = $expected_driver_ver" "$driver_build/AppleSdhc.inf" || {
     print -u2 "AppleSdhc.inf does not carry DriverVer $expected_driver_ver"
     exit 3
 }
+# The pin above went stale once already: it still said 0.9.0.0 after the INX
+# moved to 0.10.0.0, which would have shipped a package whose version nobody
+# had checked.  A hardcoded fourth copy of the version cannot fix a
+# three-copies-must-agree problem, so cross-check the two that actually reach
+# the target -- the INF's DriverVer and the revision the .sys compiles in.
+python3 - "$driver_build/AppleSdhc.inf" "$driver_dir/AppleSdhcTelemetry.h" <<'PY' || exit 3
+import re, sys
+inf, header = open(sys.argv[1]).read(), open(sys.argv[2]).read()
+version = re.search(r'^DriverVer\s*=\s*[\d/]+,([\d.]+)\s*$', inf, re.M)
+revision = re.search(r'#define APPLE_SDHC_FILTER_REVISION UINT32_C\((0x[0-9A-Fa-f]+)\)', header)
+if not version or not revision:
+    raise SystemExit("could not read DriverVer or APPLE_SDHC_FILTER_REVISION")
+parts = [int(p) for p in version.group(1).split('.')]
+while len(parts) < 4:
+    parts.append(0)
+encoded = (parts[0] << 24) | (parts[1] << 16)
+actual = int(revision.group(1), 16)
+if encoded != actual:
+    raise SystemExit(
+        "DriverVer %s encodes 0x%08X but APPLE_SDHC_FILTER_REVISION is 0x%08X; "
+        "the package and the binary would disagree about which build ran"
+        % (version.group(1), encoded, actual))
+print("version pin: DriverVer %s == APPLE_SDHC_FILTER_REVISION 0x%08X"
+      % (version.group(1), actual))
+PY
 grep -Fq 'PCI\VEN_17A0&DEV_9755' "$driver_build/AppleSdhc.inf" || {
     print -u2 'AppleSdhc.inf does not bind PCI\VEN_17A0&DEV_9755'
     exit 3
@@ -106,5 +131,21 @@ cleanup
 trap - EXIT HUP INT TERM
 
 STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" zsh "$script_dir/make-apple-sdhc-filter-catalog-qemu.sh"
+
+# THE CATALOG MUST COVER THE BYTES BEING SHIPPED.  A .cat generated against an
+# earlier .sys installs nothing and fails only at pnputil on the target, which
+# is three of today's failures.  Note the ordering that makes this meaningful:
+# the .sys is embed-signed BEFORE the catalog is generated, so the digest in
+# the catalog is the digest of the SIGNED file -- the one that lands on disk.
+[[ -f $stage/package/AppleSdhc.cat ]] || {
+    print -u2 "catalog stage produced no $stage/package/AppleSdhc.cat"
+    exit 3
+}
+python3 "$script_dir/verify-catalog-hashes.py" "$stage/package/AppleSdhc.cat" \
+    "$stage/package/AppleSdhc.sys" "$stage/package/AppleSdhc.inf" || exit 3
+
+shasum -a 256 "$stage/package/AppleSdhc.sys" "$stage/package/AppleSdhc.inf" \
+    "$stage/package/AppleSdhc.cat" > "$stage/SHA256SUMS.txt"
 print "Apple SD host controller filter signed package ready:"
 print "  $stage/package (AppleSdhc, PCI\\VEN_17A0&DEV_9755)"
+cat "$stage/SHA256SUMS.txt"

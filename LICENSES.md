@@ -14,6 +14,7 @@ specific file header.
 | Asahi U-Boot | `3b233f59d0b6b57eae5add46a6fa7787ea11388e` | GPL-2.0+ project | Keep U-Boot as a separate firmware artifact; do not copy its implementation into permissive or proprietary components without review. |
 | Linux/Asahi drivers | per future source lock | GPL-2.0 family | Hardware behavior is a reference. Reimplement cleanly when the destination license is incompatible. |
 | Microsoft Windows ISO/WDK | exact Microsoft distribution terms | Proprietary | Do not redistribute Microsoft binaries through this source tree. Record hashes and obtain media/tools from Microsoft. |
+| Asahi `macvdmtool` | `b22ae518be4a8024fa82fd4309ce1510c2025aec` | Apache-2.0 | `auroradbg/native/vdm/apple_hpm_lib.h` is adapted from `AppleHPMLib.h`; `hpm_recover_reboot.cpp` derives the fixed HPM operation from `main.cpp`. Retain `auroradbg/native/vdm/NOTICE`. |
 
 The code-level evidence behind this table is in
 [`docs/prior-art.md`](docs/prior-art.md). This is an engineering policy, not

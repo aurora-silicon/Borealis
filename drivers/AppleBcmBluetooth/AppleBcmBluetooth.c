@@ -632,6 +632,23 @@ AppleBcmBtPersistTelemetry(PAPPLE_BCM_BT_DEVICE_CONTEXT Context)
         (uint32_t)InterlockedCompareExchange(&Context->LeExtAdvReports, 0, 0),
         (uint32_t)InterlockedCompareExchange(&Context->LeExtAdvPhyFixups, 0,
                                              0));
+    /*
+     * ..and the v15 block: the two remaining un-ported BCM4388 quirks
+     * (hci_bcm4377.c:2520-2522), each a seen/stripped pair so the record can
+     * separate "the reply never passed" from "the chip does not claim it",
+     * plus the overflow-policy evidence for the drop-oldest event queue.
+     */
+    AppleBcmBtTelemetrySetFeatureMasking(
+        &Context->Telemetry,
+        (uint32_t)InterlockedCompareExchange(&Context->LeFeaturesReplies, 0, 0),
+        (uint32_t)InterlockedCompareExchange(&Context->LeCodedPhyStripped, 0,
+                                             0),
+        (uint32_t)InterlockedCompareExchange(&Context->LocalCommandsReplies, 0,
+                                             0),
+        (uint32_t)InterlockedCompareExchange(&Context->MwsSupportStripped, 0,
+                                             0),
+        (uint32_t)InterlockedCompareExchange(&Context->EventOldestEvicted, 0,
+                                             0));
     {
         /*
          * The event trace, copied under InterruptLock because the drain writes
@@ -1914,6 +1931,47 @@ AppleBcmBtEnqueueInboundFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
 
     WdfSpinLockAcquire(Context->EventLock);
     slot = (APPLE_BCM_BT_INBOUND_FRAME *)AppleBcmRingReserveWrite(Ring);
+    if (slot == NULL && Type != HciPacketAclData) {
+        /*
+         * EVENT-QUEUE OVERFLOW EVICTS THE STALEST REFRESHABLE FRAME, NOT THE
+         * ARRIVING ONE.
+         *
+         * The reference has no such queue to overflow -- bcm4377_handle_event
+         * allocates an skb per frame and hands it straight to hci_recv_frame
+         * (hci_bcm4377.c:686-692), unbounded. This driver's 32-slot queue used
+         * to drop the ARRIVING frame when full, which under the Add-a-device
+         * modal's scan flood has exactly the wrong bias: the frame most likely
+         * to arrive at the END of a drained burst is the Command Complete /
+         * Command Status for whatever the stack just wrote (scan enable,
+         * inquiry cancel, remote name request) -- i.e. drop-newest
+         * preferentially ate the one frame BthMini was timing, and a lost
+         * reply is a BthMini Event-3 timeout and a torn-down radio.
+         *
+         * Policy: consume the OLDEST queued frame -- during a flood, an
+         * advertising report the radio will re-produce within the scan window
+         * -- and enqueue the arriving frame in its place, preserving order for
+         * everything between. The head is never evicted when it is itself a
+         * Command Complete/Status: a queued command reply is the one frame
+         * that is NOT refreshable, so in that (delivery-stalled) corner the
+         * arriving frame is dropped instead, exactly as before. Either way
+         * exactly one frame is lost and HciEventDropCount still counts it;
+         * EventOldestEvicted says which policy resolved it. Credits are
+         * untouched: the completion-ring credit for every frame was already
+         * returned unconditionally by the drain (AppleBcmBtCreditD2hRing),
+         * exactly as hci_bcm4377.c:693-700 returns it on every path.
+         */
+        const APPLE_BCM_BT_INBOUND_FRAME *oldest =
+            (const APPLE_BCM_BT_INBOUND_FRAME *)AppleBcmRingPeekRead(Ring);
+
+        if (oldest != NULL && oldest->Length >= 1u &&
+            oldest->Data[0] != APPLE_BCM_BT_HCI_EVT_COMMAND_COMPLETE &&
+            oldest->Data[0] != APPLE_BCM_BT_HCI_EVT_COMMAND_STATUS) {
+            (VOID)AppleBcmRingConsume(Ring);
+            (VOID)InterlockedIncrement(&Context->EventOldestEvicted);
+            (VOID)InterlockedIncrement(drops);
+            slot = (APPLE_BCM_BT_INBOUND_FRAME *)AppleBcmRingReserveWrite(Ring);
+        }
+    }
     if (slot != NULL) {
         slot->Length = (uint16_t)Length;
         slot->EnqueuedQpc = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
@@ -1934,6 +1992,7 @@ AppleBcmBtEnqueueInboundFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
              * gated off the ACL path, where these bytes are payload.
              */
             uint32_t reportsSeen = 0;
+            uint32_t repliesSeen = 0;
             uint32_t fixed = AppleBcmBtFixupLeExtAdvReportPhy(
                 slot->Data, Length, &reportsSeen);
 
@@ -1944,6 +2003,44 @@ AppleBcmBtEnqueueInboundFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
                     (VOID)InterlockedExchangeAdd(&Context->LeExtAdvPhyFixups,
                                                  (LONG)fixed);
             }
+
+            /*
+             * THE SAME NORMALISATION FOR THE OTHER TWO QUIRKS IN THE
+             * REFERENCE'S BCM4388 ENTRY (hci_bcm4377.c:2520-2522 declares
+             * three; 0.21.0.0 ported only the PHY fixup above).
+             *
+             * broken_le_coded: the chip falsely claims LE Coded PHY in the
+             * LE_Read_Local_Supported_Features (0x2003) reply. Linux's
+             * HCI_QUIRK_BROKEN_LE_CODED (:2395-2396) makes le_coded_capable()
+             * false (hci_core.h:1984-1986) so the host never scans or
+             * connects on Coded PHY -- the configuration upstream commit
+             * 41e9cdea9c4a measured as "fail to pair (reliably) ... pairing
+             * appears to be completely broken" on this silicon family, and
+             * the exact configuration the Add-a-device modal's LE EXTENDED
+             * scan drives. Windows has no quirk mechanism, so the claim is
+             * cleared here, in the reply itself, before BthPort reads it.
+             *
+             * broken_mws_transport_config: same shape, lower stakes -- the
+             * Get_MWS_Transport_Layer_Configuration claim (octet 30 bit 3 of
+             * the 0x1002 reply) is stripped so a host consulting it skips a
+             * command whose implementation the vendor marks broken
+             * (hci_core.h:2080, hci_sync.c:4810-4817).
+             *
+             * Both operate on our own copy, match their opcode on both bytes
+             * (no other Command Complete is ever touched), and count
+             * seen/stripped so the next capture PROVES whether the chip made
+             * the claim and whether BthPort was ever shown it.
+             */
+            if (AppleBcmBtMaskLeCodedPhyClaim(slot->Data, Length,
+                                              &repliesSeen))
+                (VOID)InterlockedIncrement(&Context->LeCodedPhyStripped);
+            if (repliesSeen != 0)
+                (VOID)InterlockedIncrement(&Context->LeFeaturesReplies);
+            if (AppleBcmBtMaskMwsTransportConfigClaim(slot->Data, Length,
+                                                      &repliesSeen))
+                (VOID)InterlockedIncrement(&Context->MwsSupportStripped);
+            if (repliesSeen != 0)
+                (VOID)InterlockedIncrement(&Context->LocalCommandsReplies);
         }
         /*
          * HOW CLOSE THE RING EVER CAME. A zero drop count only says the ring
@@ -1960,19 +2057,22 @@ AppleBcmBtEnqueueInboundFrame(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
 
     if (slot == NULL) {
         /*
-         * THE ONLY REMAINING WAY THIS DRIVER CAN LOSE AN INBOUND FRAME.
-         *
-         * The no-reader path no longer drops anything -- it leaves the frame
-         * queued -- so a nonzero count here is unambiguous and directly
-         * actionable: the queue was too shallow, or it was not drained soon
-         * enough. It is counted rather than only logged because the log is not
-         * available on the machine this matters on.
+         * THE ARRIVING FRAME IS LOST. For ACL this is the unchanged overflow
+         * policy (ACL is ordered, flow-controlled payload; evicting queued
+         * data would corrupt the stream just as surely). For events it is now
+         * only the corner where the OLDEST queued frame is itself a Command
+         * Complete/Status -- delivery fully stalled with a protected reply at
+         * the head -- because the ordinary flood case above evicts the stalest
+         * refreshable frame instead. The no-reader path drops nothing (it
+         * leaves the frame queued), so a nonzero count here is unambiguous and
+         * directly actionable: the queue was too shallow, or it was not
+         * drained soon enough. Counted rather than only logged because the log
+         * is not available on the machine this matters on.
          */
         (VOID)InterlockedIncrement(drops);
         BT_LOG(DPFLTR_ERROR_LEVEL,
-              "inbound %hs queue FULL (%u slots); dropping one frame. This is "
-              "the only remaining frame-loss path in this driver, and a lost "
-              "Command Complete is a BthMini command timeout\n",
+              "inbound %hs queue FULL (%u slots); dropping the arriving "
+              "frame. A lost Command Complete is a BthMini command timeout\n",
               Type == HciPacketAclData ? "ACL" : "event",
               APPLE_BCM_BT_INBOUND_QUEUE_DEPTH - 1u);
     }
@@ -3924,7 +4024,6 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         const APPLE_BCM_BT_COMPLETION_RING_CONFIG *config =
             AppleBcmBtGetCompletionRingConfig(ringIds[index]);
         USHORT tail;
-        USHORT head;
 
         if (config == NULL)
             continue;
@@ -3933,8 +4032,21 @@ AppleBcmBtDrainCompletionRings(PAPPLE_BCM_BT_DEVICE_CONTEXT Context,
         WdfSpinLockAcquire(Context->InterruptLock);
         AppleBcmDartArenaReadBarrier();
         tail = state->CompletionTail[config->RingId];
-        head = state->CompletionHead[config->RingId];
-        while (tail != head) {
+        /*
+         * THE HEAD IS RE-READ EVERY ITERATION, NOT SNAPSHOTTED.
+         * bcm4377_poll_completion_ring's loop condition is `while (tail !=
+         * le16_to_cpu(READ_ONCE(heads[ring->ring_id])))` (hci_bcm4377.c:823),
+         * so a completion the controller publishes DURING the walk is drained
+         * in the same pass. A snapshot taken once above the loop parked such
+         * a completion until the next drain source -- worst case one whole
+         * poll tick (32 ms; MSI never delivers on this machine, so the timer
+         * is the only unsolicited drain), compounding exactly during the
+         * modal's bursts. The in-loop barrier below keeps the entry read
+         * ordered after this head load, and KeMemoryBarrier is a compiler
+         * barrier besides, so the load cannot be hoisted back into a
+         * snapshot.
+         */
+        while (tail != state->CompletionHead[config->RingId]) {
             /*
              * THE BARRIER BELONGS BETWEEN THE HEAD LOAD AND THE ENTRY READ,
              * NOT BEFORE THE HEAD LOAD.

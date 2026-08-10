@@ -120,6 +120,394 @@ _Static_assert(offsetof(struct agxw_adapter_identity, params_blob_size) == 40, "
 _Static_assert(offsetof(struct agxw_adapter_identity, reserved) == 44, "identity.reserved");
 _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_identity");
 
+/* Read-only bring-up diagnostics returned by UMDRIVERPRIVATE when the caller
+ * supplies this exact larger output size.  The ordinary 48-byte adapter
+ * identity remains unchanged.  This makes VidMm's deliberately normalized
+ * public paging failure actionable without logging or registry I/O from the
+ * paging callback. */
+#define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 23u
+#define AGXW_COMPUTE_DIAG_POINTER_COUNT 12u
+#define AGXW_COMPUTE_DIAG_WORK_HEAD_WORDS 16u
+#define AGXW_COMPUTE_DIAG_WORK_TAIL_WORDS 20u
+#define AGXW_COMPUTE_DIAG_WORK_META_WORDS 16u
+#define AGXW_COMPUTE_DIAG_MICRO_HEAD_WORDS 24u
+#define AGXW_COMPUTE_DIAG_PIPELINE_WORDS 32u
+#define AGXW_COMPUTE_DIAG_CODE_WORDS 16u
+#define AGXW_RENDER_DIAG_POINTER_COUNT 16u
+#define AGXW_RENDER_DIAG_VDM_WORDS 32u
+#define AGXW_RENDER_DIAG_BLOCK_COUNT 20u
+#define AGXW_RENDER_DIAG_BLOCK_WORDS 32u
+#define AGXW_RENDER_DIAG_POST_ROLE_COUNT 7u
+#define AGXW_RENDER_DIAG_ZERO_ROLE_COUNT 7u
+#define AGXW_RENDER_DIAG_WORK_HEAD_WORDS 16u
+#define AGXW_RENDER_DIAG_MICRO_HEAD_WORDS 8u
+
+struct agxw_paging_diagnostics {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t struct_size;
+    uint32_t failure_count;
+    int32_t failure_status;
+    int32_t failure_operation;
+    uint32_t poisoned;
+    uint32_t aperture_mapping_count;
+    uint32_t page_table_shadow_count;
+    uint32_t user_uat_live_count;
+    uint32_t last_completed_fence;
+    uint32_t legacy_notification_count;
+    uint32_t scheduler_timer_armed;
+    uint32_t completion_poisoned;
+    uint32_t accepted_submission_count;
+    uint32_t publication_in_flight;
+    uint32_t failure_detail;
+    uint32_t update_flags;
+    uint32_t page_table_level;
+    uint32_t start_index;
+    uint32_t entry_count;
+    uint32_t allocation_present;
+    uint32_t update_mode;
+    uint32_t pte_page_table_page_size;
+    uint32_t pte_valid;
+    uint32_t pte_segment;
+    uint32_t first_pte_va_low;
+    uint32_t first_pte_va_high;
+    uint32_t allocation_offset_low;
+    uint32_t allocation_offset_high;
+    uint32_t pte_page_address_low;
+    uint32_t pte_page_address_high;
+    uint32_t queue_create_failure_step;
+    int32_t queue_create_failure_status;
+    uint32_t root_publish_failure_reason;
+    uint32_t root_publish_device_references;
+    uint32_t root_publish_matching_vm_count;
+    uint32_t root_publish_old_root_low;
+    uint32_t root_publish_old_root_high;
+    uint32_t root_publish_new_root_low;
+    uint32_t root_publish_new_root_high;
+    /* Sticky last real SubmitCommandVirtual.  This survives queue/process
+     * teardown so a post-process probe can distinguish a command that never
+     * reached firmware from one whose user command stream was unreadable. */
+    uint32_t submit_generation;
+    uint32_t submit_phase;
+    uint32_t submit_vm_id;
+    uint32_t submit_queue_id;
+    uint32_t submit_hardware_command_count;
+    uint32_t submit_notification_count;
+    uint32_t submit_command_count[3];
+    uint32_t submit_event_count[3];
+    uint32_t submit_pipe_mask;
+    uint32_t submit_cdm_base_low;
+    uint32_t submit_cdm_base_high;
+    uint32_t submit_cdm_end_low;
+    uint32_t submit_cdm_end_high;
+    int32_t submit_cdm_walk_status;
+    uint32_t submit_cdm_physical_low;
+    uint32_t submit_cdm_physical_high;
+    uint32_t submit_cdm_word[4];
+    uint32_t submit_usc_base_low;
+    uint32_t submit_usc_base_high;
+    int32_t submit_usc_walk_status;
+    uint32_t submit_usc_physical_low;
+    uint32_t submit_usc_physical_high;
+    uint32_t submit_work_dva_low;
+    uint32_t submit_work_dva_high;
+    uint32_t submit_compute_ring_count;
+    uint32_t submit_target_stamp;
+    /* Earliest non-paging public-DDI evidence.  Paging teardown must never
+     * overwrite the packet that explains a user submission.  Unlike
+     * submit_generation, this advances before argument/context/DMA validation
+     * so a scheduler rejection cannot masquerade as "never called". */
+    uint32_t submit_ddi_entry_count;
+    uint32_t submit_ddi_stage;
+    int32_t submit_ddi_status;
+    uint32_t submit_ddi_flags;
+    uint32_t submit_ddi_node;
+    uint32_t submit_ddi_engine;
+    uint32_t submit_ddi_dma_size;
+    uint32_t submit_ddi_umd_private_size;
+    uint32_t submit_ddi_private_size;
+    uint32_t submit_ddi_va_low;
+    uint32_t submit_ddi_va_high;
+    uint32_t submit_ddi_context_low;
+    uint32_t submit_ddi_context_high;
+    /* DxgkDdiSubmitCommand is normally paging-only on this GPUVA adapter.
+     * Capture any non-paging packet precisely: a physical-path selection is
+     * otherwise indistinguishable from a missing virtual submission. */
+    uint32_t legacy_submit_entry_count;
+    uint32_t legacy_submit_flags;
+    uint32_t legacy_submit_node;
+    uint32_t legacy_submit_engine;
+    uint32_t legacy_submit_segment;
+    uint32_t legacy_submit_dma_size;
+    uint32_t legacy_submit_start;
+    uint32_t legacy_submit_end;
+    uint32_t legacy_submit_private_size;
+    uint32_t legacy_submit_private_start;
+    uint32_t legacy_submit_private_end;
+    uint32_t legacy_submit_va_low;
+    uint32_t legacy_submit_va_high;
+    uint32_t legacy_submit_physical_low;
+    uint32_t legacy_submit_physical_high;
+    uint32_t legacy_submit_context_low;
+    uint32_t legacy_submit_context_high;
+    uint32_t legacy_submit_fence;
+    /* Submit-time hardware-UAT evidence for the DMA buffer itself.  This is
+     * captured while the user context and TTBAT slot are still live, before
+     * process teardown can clear the ASID.  Each path entry is the physical
+     * descriptor address followed by its raw 64-bit value. */
+    uint32_t submit_dma_vm_id;
+    int32_t submit_dma_fetch_status;
+    int32_t submit_dma_walk_status;
+    int32_t submit_dma_path_status;
+    uint32_t submit_dma_failure_va_low;
+    uint32_t submit_dma_failure_va_high;
+    uint32_t submit_dma_ttbr0_low;
+    uint32_t submit_dma_ttbr0_high;
+    uint32_t submit_dma_ttbr1_low;
+    uint32_t submit_dma_ttbr1_high;
+    uint32_t submit_dma_path_count;
+    uint32_t submit_dma_path_pa_low[3];
+    uint32_t submit_dma_path_pa_high[3];
+    uint32_t submit_dma_path_value_low[3];
+    uint32_t submit_dma_path_value_high[3];
+    /* Publication and scheduler-terminal evidence. These fields distinguish
+     * a command that firmware accepted normally from one the no-fail WDDM
+     * submit boundary accepted and immediately terminalized after an
+     * irreversible transport or metadata failure. */
+    uint32_t submit_transport_attempts;
+    int32_t submit_transport_status;
+    uint32_t submit_transport_committed;
+    uint32_t submit_transport_irreversible;
+    uint32_t submit_terminal_faulted;
+    int32_t submit_publish_status;
+    uint32_t completion_notify_count;
+    uint32_t completion_notify_succeeded;
+    uint32_t completion_notify_fault;
+    uint32_t completion_notify_fence;
+    uint32_t completion_notify_interrupt_type;
+    uint32_t completion_notify_page_fault_flags;
+    int32_t completion_notify_status;
+    uint32_t tdr_deferred_abandon;
+    /* Snapshot the exact firmware Event and both queue intake layers before
+     * Event apply can poison/retire the live queue and before TDR stops ASC.
+     * Pipe order is vertex, fragment, compute.  These are observations only;
+     * a diagnostic read failure never changes completion behavior. */
+    uint32_t completion_message_endpoint;
+    uint32_t completion_message_payload_low;
+    uint32_t completion_message_payload_high;
+    int32_t completion_event_prepare_result;
+    uint32_t completion_event_kind;
+    uint32_t completion_event_timeout_counter;
+    uint32_t completion_event_timeout_unk;
+    int32_t completion_event_timeout_slot;
+    uint32_t completion_event_before_rptr;
+    uint32_t completion_event_before_wptr;
+    uint32_t completion_event_action_count;
+    uint32_t completion_event_action_token_low;
+    uint32_t completion_event_action_token_high;
+    int32_t completion_progress_status;
+    uint32_t completion_progress_queue_id;
+    uint32_t completion_progress_queue_generation;
+    uint32_t completion_progress_priority;
+    uint32_t completion_pipe_channel_rptr[3];
+    uint32_t completion_pipe_channel_wptr[3];
+    uint32_t completion_work_queue_doneptr[3];
+    uint32_t completion_work_queue_rptr[3];
+    uint32_t completion_work_queue_wptr[3];
+    /* Exact first-compute materialization evidence, captured while every
+     * submission allocation and both TTBAT roots are still live. Pointer
+     * order is work, microsequence, notifier, QueueInfo, stats, preempt,
+     * timestamps, driver stamp, firmware stamp, shader, helper data and
+     * sampler heap. Zero optional pointers retain ARGUMENT walk status. */
+    uint32_t submit_compute_helper_binary;
+    uint32_t submit_compute_helper_cfg;
+    uint32_t submit_compute_sampler_count;
+    uint32_t submit_compute_helper_data_low;
+    uint32_t submit_compute_helper_data_high;
+    uint32_t submit_compute_sampler_heap_low;
+    uint32_t submit_compute_sampler_heap_high;
+    uint32_t submit_compute_shader_dva_low;
+    uint32_t submit_compute_shader_dva_high;
+    uint32_t submit_compute_pointer_dva_low[AGXW_COMPUTE_DIAG_POINTER_COUNT];
+    uint32_t submit_compute_pointer_dva_high[AGXW_COMPUTE_DIAG_POINTER_COUNT];
+    int32_t submit_compute_pointer_walk_status[AGXW_COMPUTE_DIAG_POINTER_COUNT];
+    uint32_t submit_compute_pointer_physical_low[AGXW_COMPUTE_DIAG_POINTER_COUNT];
+    uint32_t submit_compute_pointer_physical_high[AGXW_COMPUTE_DIAG_POINTER_COUNT];
+    uint32_t submit_compute_work_head[AGXW_COMPUTE_DIAG_WORK_HEAD_WORDS];
+    uint32_t submit_compute_work_tail[AGXW_COMPUTE_DIAG_WORK_TAIL_WORDS];
+    uint32_t submit_compute_work_meta[AGXW_COMPUTE_DIAG_WORK_META_WORDS];
+    uint32_t submit_compute_micro_head[AGXW_COMPUTE_DIAG_MICRO_HEAD_WORDS];
+    uint32_t context_destroy_entry_count;
+    uint32_t context_destroy_success_count;
+    uint32_t context_destroy_failure_count;
+    int32_t context_destroy_last_status;
+    int32_t context_destroy_last_backend_status;
+    int32_t context_destroy_last_result;
+    uint32_t device_destroy_entry_count;
+    uint32_t device_destroy_success_count;
+    uint32_t device_destroy_failure_count;
+    int32_t device_destroy_last_status;
+    uint32_t device_destroy_last_detail;
+    int32_t device_destroy_last_vm_result;
+    int32_t device_destroy_last_backend_status;
+    uint32_t process_destroy_entry_count;
+    uint32_t process_destroy_success_count;
+    uint32_t process_destroy_failure_count;
+    int32_t process_destroy_last_status;
+    uint32_t process_destroy_last_detail;
+    uint32_t vm_live_count;
+    uint32_t context_live_count;
+    /* Sticky first failing queue-backend destroy boundary.  DestroyContext
+     * is a single-shot WDDM DDI, so a retained queue must remain diagnosable
+     * after later lightweight/user contexts tear down successfully. */
+    uint32_t queue_destroy_entry_count;
+    uint32_t queue_destroy_success_count;
+    uint32_t queue_destroy_failure_count;
+    uint32_t queue_destroy_last_context_id;
+    uint32_t queue_destroy_last_stage;
+    int32_t queue_destroy_last_status;
+    /* Sticky first-render evidence. A Vulkan render is normally followed by
+     * a compute image copy, so ordinary submit diagnostics are immediately
+     * overwritten. This record updates only for a RENDER command and captures
+     * the exact UAPI payload, user-UAT walks, serialized work heads and the
+     * zero-initialized TVB inputs before firmware can mutate them. Pointer
+     * order is VDM, vertex shader, fragment shader, bg, eot, partial-bg,
+     * partial-eot, vertex helper data, fragment helper data, sampler heap,
+     * depth, stencil, scene, tilemap, heapmeta and render-preempt. Zero-role
+     * order is control, user, tilemap, heapmeta, preempt, cluster-tilemaps and
+     * cluster-meta; UINT32_MAX means the whole binding was zero. */
+    uint32_t render_generation;
+    uint32_t render_vm_id;
+    uint32_t render_queue_id;
+    uint32_t render_pipe_mask;
+    uint32_t render_event_slot[3];
+    uint32_t render_start_stamp[3];
+    uint32_t render_target_stamp[3];
+    uint32_t render_flags;
+    uint32_t render_isp_zls_pixels;
+    uint32_t render_vdm_base_low;
+    uint32_t render_vdm_base_high;
+    uint32_t render_vertex_helper_binary;
+    uint32_t render_vertex_helper_cfg;
+    uint32_t render_vertex_helper_data_low;
+    uint32_t render_vertex_helper_data_high;
+    uint32_t render_fragment_helper_binary;
+    uint32_t render_fragment_helper_cfg;
+    uint32_t render_fragment_helper_data_low;
+    uint32_t render_fragment_helper_data_high;
+    uint32_t render_bg_usc;
+    uint32_t render_bg_rsrc_spec;
+    uint32_t render_eot_usc;
+    uint32_t render_eot_rsrc_spec;
+    uint32_t render_partial_bg_usc;
+    uint32_t render_partial_bg_rsrc_spec;
+    uint32_t render_partial_eot_usc;
+    uint32_t render_partial_eot_rsrc_spec;
+    uint32_t render_depth_base_low;
+    uint32_t render_depth_base_high;
+    uint32_t render_depth_stride;
+    uint32_t render_stencil_base_low;
+    uint32_t render_stencil_base_high;
+    uint32_t render_stencil_stride;
+    uint32_t render_zls_ctrl_low;
+    uint32_t render_zls_ctrl_high;
+    uint32_t render_width_px;
+    uint32_t render_height_px;
+    uint32_t render_layers;
+    uint32_t render_samples;
+    uint32_t render_sample_size_b;
+    uint32_t render_usc_base_low;
+    uint32_t render_usc_base_high;
+    uint32_t render_tvb_block_count;
+    uint32_t render_clustering;
+    uint32_t render_tile_count;
+    uint32_t render_tiles_x;
+    uint32_t render_tiles_y;
+    uint32_t render_pointer_dva_low[AGXW_RENDER_DIAG_POINTER_COUNT];
+    uint32_t render_pointer_dva_high[AGXW_RENDER_DIAG_POINTER_COUNT];
+    int32_t render_pointer_walk_status[AGXW_RENDER_DIAG_POINTER_COUNT];
+    uint32_t render_pointer_physical_low[AGXW_RENDER_DIAG_POINTER_COUNT];
+    uint32_t render_pointer_physical_high[AGXW_RENDER_DIAG_POINTER_COUNT];
+    int32_t render_vdm_copy_status;
+    uint32_t render_vdm_word[AGXW_RENDER_DIAG_VDM_WORDS];
+    uint32_t render_zero_first_nonzero[
+        AGXW_RENDER_DIAG_ZERO_ROLE_COUNT];
+    uint32_t render_vertex_work_dva_low;
+    uint32_t render_vertex_work_dva_high;
+    uint32_t render_fragment_work_dva_low;
+    uint32_t render_fragment_work_dva_high;
+    uint32_t render_vertex_work_head[AGXW_RENDER_DIAG_WORK_HEAD_WORDS];
+    uint32_t render_fragment_work_head[AGXW_RENDER_DIAG_WORK_HEAD_WORDS];
+    uint32_t render_vertex_micro_head[AGXW_RENDER_DIAG_MICRO_HEAD_WORDS];
+    uint32_t render_fragment_micro_head[AGXW_RENDER_DIAG_MICRO_HEAD_WORDS];
+    /* GPU-physical snapshots of the state blocks named by the VDM stream.
+     * Order is vertex pipeline, background program, end-of-tile program, the
+     * first three PPP State Update blocks, vertex executable, fragment
+     * pipeline/executable, root push constants, stage uniforms and fragment
+     * coefficient bindings. These are read through the same UAT+physical path
+     * the firmware consumes, not through the UMD CPU mapping, so stale cache
+     * contents cannot masquerade as valid commands. */
+    uint32_t render_block_dva_low[AGXW_RENDER_DIAG_BLOCK_COUNT];
+    uint32_t render_block_dva_high[AGXW_RENDER_DIAG_BLOCK_COUNT];
+    int32_t render_block_walk_status[AGXW_RENDER_DIAG_BLOCK_COUNT];
+    uint32_t render_block_physical_low[AGXW_RENDER_DIAG_BLOCK_COUNT];
+    uint32_t render_block_physical_high[AGXW_RENDER_DIAG_BLOCK_COUNT];
+    uint32_t render_block_leaf_low[AGXW_RENDER_DIAG_BLOCK_COUNT];
+    uint32_t render_block_leaf_high[AGXW_RENDER_DIAG_BLOCK_COUNT];
+    int32_t render_block_copy_status[AGXW_RENDER_DIAG_BLOCK_COUNT];
+    uint32_t render_block_declared_words[AGXW_RENDER_DIAG_BLOCK_COUNT];
+    uint32_t render_block_word[AGXW_RENDER_DIAG_BLOCK_COUNT]
+                              [AGXW_RENDER_DIAG_BLOCK_WORDS];
+    uint32_t render_post_generation;
+    /* Whole-binding post-TA summaries. The first 128 bytes of a tilemap can
+     * legitimately stay zero when geometry lands away from its first tile.
+     * Order is scene, tilemap, heapmeta, cluster tilemaps, cluster metadata,
+     * render preempt and the queue-retained TPC. UINT32_MAX means no nonzero
+     * word was observed anywhere in the binding. */
+    uint32_t render_post_size_low[AGXW_RENDER_DIAG_POST_ROLE_COUNT];
+    uint32_t render_post_size_high[AGXW_RENDER_DIAG_POST_ROLE_COUNT];
+    uint32_t render_post_nonzero_words[AGXW_RENDER_DIAG_POST_ROLE_COUNT];
+    uint32_t render_post_first_nonzero[AGXW_RENDER_DIAG_POST_ROLE_COUNT];
+    uint32_t render_post_last_nonzero[AGXW_RENDER_DIAG_POST_ROLE_COUNT];
+    uint32_t render_post_xor[AGXW_RENDER_DIAG_POST_ROLE_COUNT];
+    uint32_t render_post_hash[AGXW_RENDER_DIAG_POST_ROLE_COUNT];
+    /* v21: native allocation-shadow evidence for the Windows 4K -> AGX 16K
+     * bridge. Byte counters prove actual coherency traffic, not just that a
+     * shadow object was allocated. */
+    uint32_t allocation_count;
+    uint32_t allocation_shadow_bound_pages;
+    uint32_t allocation_shadow_dirty_pages;
+    uint32_t allocation_shadow_sync_failures;
+    uint64_t allocation_shadow_copy_in_bytes;
+    uint64_t allocation_shadow_copy_out_bytes;
+    /* v22: bounded Event polling retained independently of coalescible RX
+     * doorbells and of the VidMm paging quiet timer. */
+    uint32_t hardware_completion_poll_armed;
+    uint32_t hardware_completion_poll_arm_count;
+    uint32_t hardware_completion_poll_fire_count;
+    uint32_t hardware_completion_poll_drain_count;
+    /* v23: read the compute pipeline and the USC executable it names through
+     * the exact user-UAT path after the CPU->native-shadow coherency barrier.
+     * This distinguishes a valid consumed CDM job whose shader bytes reached
+     * GPU-visible memory from a silent all-zero executable stall. */
+    int32_t submit_compute_pipeline_copy_status;
+    uint32_t submit_compute_pipeline_word[
+        AGXW_COMPUTE_DIAG_PIPELINE_WORDS];
+    uint32_t submit_compute_code_offset;
+    uint32_t submit_compute_code_dva_low;
+    uint32_t submit_compute_code_dva_high;
+    int32_t submit_compute_code_walk_status;
+    uint32_t submit_compute_code_physical_low;
+    uint32_t submit_compute_code_physical_high;
+    int32_t submit_compute_code_copy_status;
+    uint32_t submit_compute_code_nonzero_words;
+    uint32_t submit_compute_code_word[AGXW_COMPUTE_DIAG_CODE_WORDS];
+};
+
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 6040,
+               "sizeof paging_diagnostics");
+
 /* J414s / M2 Pro pinned identity values. These are what the miniport reports
  * on this target; they are NOT a filter userspace should hard-code, which is
  * what contract_version is for. */
@@ -127,6 +515,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
 #define AGXW_J414S_GPU_GENERATION 14u
 #define AGXW_J414S_GPU_VARIANT    0x53u /* 'S' */
 #define AGXW_J414S_GPU_REVISION   0x10u /* "B1" */
+#define AGXW_J414S_MAX_FREQUENCY_KHZ 1398000u
 
 /* Synthetic PCI-style identity reported through DxgkDdiGetVendorAndDevice, if
  * dxgkrnl asks. Advisory only -- see the header comment above. */
@@ -179,8 +568,20 @@ struct agxw_alloc_private {
     uint64_t size;        /* requested bytes; KMD rounds up to AGXW_PAGE_SIZE */
     uint32_t flags;       /* enum agxw_alloc_flags */
     uint32_t align_log2;  /* 0 means AGXW_PAGE_BITS; must be >= AGXW_PAGE_BITS */
-    uint64_t reserved;    /* MBZ */
+    uint64_t reserved;    /* 0, or an AGXW standard-allocation descriptor */
 };
+
+/*
+ * GetStandardAllocationDriverData has no out-of-band cookie that survives
+ * until CreateAllocation.  Preserve the geometry DescribeAllocation needs in
+ * the existing 64-bit tail without changing the pinned UMD/KMD blob size.
+ * Ordinary UMD allocations keep this field zero.  The compact descriptor is
+ * deliberately limited to the linear standard surfaces this miniport emits:
+ * 20-bit width, 20-bit height, and a 16-bit D3DDDIFORMAT wire value.
+ */
+#define AGXW_STANDARD_DESC_TAG UINT64_C(0xa7)
+#define AGXW_STANDARD_DESC_DIM_MASK UINT32_C(0x000fffff)
+#define AGXW_STANDARD_DESC_FORMAT_MASK UINT32_C(0x0000ffff)
 
 /*
  * PINNED SIZE -- this is a memory-safety property, not a convenience.
@@ -262,8 +663,32 @@ _Static_assert(AGXW_PAGE_BITS + AGXW_PT_INDEX_BITS + AGXW_PT_INDEX_BITS +
  * and SizeInPages in. See CONTRACT.md SS4.6 for why this matters. */
 #define AGXW_WDDM_PAGE_SIZE UINT64_C(4096)
 #define AGXW_PAGES_PER_UAT_PAGE (AGXW_PAGE_SIZE / AGXW_WDDM_PAGE_SIZE) /* 4 */
+#define AGXW_WDDM_LARGE_PAGE_BITS 16u
+#define AGXW_WDDM_LARGE_PAGE_SIZE \
+    (UINT64_C(1) << AGXW_WDDM_LARGE_PAGE_BITS) /* 65536 */
+#define AGXW_WDDM_LARGE_PAGE_MASK (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)
+#define AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE \
+    (AGXW_WDDM_LARGE_PAGE_SIZE / AGXW_PAGE_SIZE) /* 4 */
+
+/*
+ * VidMm aperture address space advertised by the first WDDM 2.0 bring-up.
+ *
+ * This is an address-space/commit ceiling, not a claim of dedicated VRAM:
+ * every committed page is still system memory mapped through the UAT.  Keep
+ * the initial window deliberately bounded to the source-proven 1 GiB used by
+ * the working UTM/virtio-gpu WDDM driver.  It can grow later with measured
+ * allocation pressure, but it must never be left zero: a zero-sized sole
+ * segment is not a usable VidMm topology.
+ */
+#define AGXW_APERTURE_SEGMENT_SIZE UINT64_C(0x40000000) /* 1 GiB */
 
 _Static_assert(AGXW_PAGES_PER_UAT_PAGE == 4, "four 4 KiB WDDM pages per UAT page");
+_Static_assert(AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE == 4,
+               "four native UAT pages per 64 KiB WDDM page");
+_Static_assert(AGXW_APERTURE_SEGMENT_SIZE != 0u &&
+                   (AGXW_APERTURE_SEGMENT_SIZE % AGXW_WDDM_PAGE_SIZE) == 0u &&
+                   (AGXW_APERTURE_SEGMENT_SIZE % AGXW_PAGE_SIZE) == 0u,
+               "VidMm aperture must be nonzero and page aligned");
 
 /* User GPU VA window. MEASURED agxkmd_validate.h:48-50, published verbatim as
  * drm_asahi_params_global vm_start / vm_end / vm_kernel_min_size. */
@@ -340,6 +765,13 @@ int agxw_va_protection_validate(uint64_t driver_protection, uint64_t base,
 
 #define AGXW_CONTEXT_PRIVATE_VERSION 1u
 
+/* This context exists only to give D3DKMTUpdateGpuVirtualAddress the render-
+ * context interlock required by WDDM. It owns the parent VM, but deliberately
+ * has no AGX WorkQueue until VidMm publishes that VM's root page table. */
+#define AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK 0x00000001u
+#define AGXW_CONTEXT_PRIVATE_FLAGS_KNOWN \
+    AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK
+
 /* Mirrors enum ntasi_kmd_uapi_priority (kmd_uapi.h:373-378). */
 enum agxw_queue_priority {
     AGXW_PRIORITY_LOW = 0,
@@ -352,7 +784,7 @@ struct agxw_context_private {
     uint32_t version;       /* AGXW_CONTEXT_PRIVATE_VERSION */
     uint32_t struct_size;   /* sizeof(struct agxw_context_private) */
     uint32_t priority;      /* enum agxw_queue_priority */
-    uint32_t flags;         /* MBZ */
+    uint32_t flags;         /* AGXW_CONTEXT_PRIVATE_FLAG_* */
     uint64_t usc_exec_base; /* == drm_asahi_queue_create.usc_exec_base.
                              * MUST be AGXW_PAGE_SIZE aligned and MUST lie
                              * inside a VA reservation this device owns. */
@@ -584,6 +1016,14 @@ int agxw_va_range_is_user(uint64_t base, uint64_t size);
  * the caller's PrivateDriverDataSize. */
 int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
                                 uint32_t blob_size);
+
+/* Pack/unpack the standard-allocation metadata carried in alloc.reserved.
+ * Returns 0 on success and -1 for zero/oversized dimensions, an unrepresentable
+ * format, a bad tag, or a NULL out-parameter. */
+int agxw_standard_desc_pack(uint32_t width, uint32_t height, uint32_t format,
+                            uint64_t *out_descriptor);
+int agxw_standard_desc_unpack(uint64_t descriptor, uint32_t *out_width,
+                              uint32_t *out_height, uint32_t *out_format);
 
 /*
  * Every GPU VA mapping of one allocation must agree on cacheability

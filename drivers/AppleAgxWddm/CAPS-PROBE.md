@@ -26,6 +26,27 @@ the fallback is the WDDM 1.3 aperture/patch model the UTM prior art shipped.
 
 ## 1. Status: the package is built and verified
 
+**Install-failure post-mortem, 2026-08-06.** The 0.1.0.0 package could not be
+installed at all: `pnputil /add-driver AppleAgxWddm.inf /install` failed with
+*"The system cannot find the file specified"*, because the INF's
+`[SourceDisksFiles]` named `AuroraD3D11.dll` and `AuroraD3D11_x86.dll` and the
+package shipped neither. SetupAPI stages every `[SourceDisksFiles]` member
+before anything else happens, so one missing file refuses the whole package —
+the probe run was lost before any dxgkrnl question was asked. 0.1.1.0 fixes
+it: a real native ARM64 UMD now ships signed and catalogued in the package, the
+nonexistent x86 DLL is gone from the INF (its WOW registration is deferred
+until an x86 build exists —
+`tests/check-inf-umd-registration.py` enforces all-present-or-all-absent),
+and both the package builder and the verifier now fail closed if any
+`[SourceDisksFiles]` member is absent from the package.
+
+The current 0.1.25 package replaces the original non-rendering skeleton with
+the complete colocated userspace chain: `AuroraD3D11Triton.dll`, the renamed
+`dxvk_d3d11.dll`/`dxvk_dxgi.dll` pair, the Honeykrisp D3DKMT
+`vulkan_asahi.dll`, and its machine-registered loader manifest. Every PE and
+the JSON manifest is a catalog member; package verification checks the UMD
+entry point, renamed DXGI import, Vulkan ICD exports, and Vulkan 1.4 manifest.
+
 ```
 tools/internal/driver/build-apple-agx-wddm-package.sh   -> signed package
 tools/internal/driver/make-apple-agx-wddm-catalog-qemu.sh
@@ -123,7 +144,7 @@ reg query "<CLASSKEY from step 3>" /v AgxwCapsProbeResult
 ```
 
 It is a `REG_BINARY` of `struct agxw_probe_result` (`core/agxw_startmode.h`),
-little-endian, 64 bytes, written after **every** `QueryAdapterInfo` call — so a
+little-endian, 60 bytes, written after **every** `QueryAdapterInfo` call — so a
 record exists even if the adapter never finishes starting, which is exactly the
 case where it is most valuable.
 

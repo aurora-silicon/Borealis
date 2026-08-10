@@ -269,6 +269,7 @@ DECL(vkCreateImage); DECL(vkDestroyImage); DECL(vkGetImageMemoryRequirements);
 DECL(vkBindImageMemory); DECL(vkAllocateMemory); DECL(vkFreeMemory);
 DECL(vkCreateBuffer); DECL(vkDestroyBuffer); DECL(vkGetBufferMemoryRequirements);
 DECL(vkBindBufferMemory); DECL(vkMapMemory); DECL(vkUnmapMemory);
+DECL(vkInvalidateMappedMemoryRanges);
 DECL(vkCmdCopyImageToBuffer); DECL(vkCmdClearColorImage);
 DECL(vkCmdPipelineBarrier);
 #undef DECL
@@ -599,7 +600,8 @@ static char classify(float r, float g, float b, float br, float bg, float bb)
 static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
                             VkPipeline pipe, VkPipelineLayout pl,
                             uint32_t format, uint32_t w, uint32_t h,
-                            int meta_clear, int no_readback)
+                            int meta_clear, int no_readback,
+                            int raw_image_scan, int split_readback)
 {
     VkResult r;
     lg("\n--offscreen: %s one %ux%u frame in a private image "
@@ -667,6 +669,8 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = mr.size;
     mai.memoryTypeIndex = mt;
+    VkDeviceSize image_memory_size = mr.size;
+    uint32_t image_memory_type = mt;
     VkDeviceMemory imem = 0;
     r = pfn_vkAllocateMemory(g_dev, &mai, NULL, &imem);
     if (r != VK_SUCCESS) { lg("FAIL: vkAllocateMemory(image, %llu B) -> %s\n",
@@ -827,7 +831,7 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
         pfn_vkCmdEndRenderPass(cb);
     }
 
-    if (!no_readback) {
+    if (!no_readback && !split_readback) {
         VkBufferImageCopy bic;
         memset(&bic, 0, sizeof bic);
         bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -864,7 +868,125 @@ static int render_offscreen(VkPhysicalDevice pd, VkQueue queue, uint32_t qfi,
     }
     lg("offscreen %s%s: submitted and completed in %.2f ms\n",
        meta_clear ? "meta clear" : "draw",
-       no_readback ? " (no readback)" : "/copy", now_ms() - t_sub);
+       no_readback ? " (no readback)" :
+       (split_readback ? " (before split copy)" : "/copy"),
+       now_ms() - t_sub);
+
+    if (!no_readback && split_readback) {
+        VkCommandBuffer copy_cb = NULL;
+        VkBufferImageCopy bic;
+
+        r = pfn_vkResetFences(g_dev, 1, &fence);
+        if (r != VK_SUCCESS) {
+            lg("FAIL: split vkResetFences -> %s\n", vkres(r));
+            return 11;
+        }
+        r = pfn_vkAllocateCommandBuffers(g_dev, &cbai, &copy_cb);
+        if (r != VK_SUCCESS) {
+            lg("FAIL: split vkAllocateCommandBuffers -> %s\n", vkres(r));
+            return 11;
+        }
+        r = pfn_vkBeginCommandBuffer(copy_cb, &cbbi);
+        if (r != VK_SUCCESS) {
+            lg("FAIL: split vkBeginCommandBuffer -> %s\n", vkres(r));
+            return 11;
+        }
+        memset(&bic, 0, sizeof bic);
+        bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bic.imageSubresource.layerCount = 1;
+        bic.imageExtent.width = w;
+        bic.imageExtent.height = h;
+        bic.imageExtent.depth = 1;
+        pfn_vkCmdCopyImageToBuffer(copy_cb, img,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   rb, 1, &bic);
+        r = pfn_vkEndCommandBuffer(copy_cb);
+        if (r != VK_SUCCESS) {
+            lg("FAIL: split vkEndCommandBuffer -> %s\n", vkres(r));
+            return 11;
+        }
+        si.pCommandBuffers = &copy_cb;
+        t_sub = now_ms();
+        r = pfn_vkQueueSubmit(queue, 1, &si, fence);
+        if (r != VK_SUCCESS) {
+            lg("FAIL: split copy vkQueueSubmit -> %s\n", vkres(r));
+            return 11;
+        }
+        r = pfn_vkWaitForFences(g_dev, 1, &fence, 1, 10000000000ULL);
+        if (r != VK_SUCCESS) {
+            lg("FAIL: split copy fence -> %s\n", vkres(r));
+            return 11;
+        }
+        lg("offscreen split image-to-buffer copy completed in %.2f ms\n",
+           now_ms() - t_sub);
+    }
+
+    if (raw_image_scan) {
+        uint32_t memory_flags =
+            g_memprops.memoryTypes[image_memory_type].propertyFlags;
+        uint8_t *raw = NULL;
+
+        lg("raw image scan: bytes=%llu memory_type=%u flags=0x%x\n",
+           (unsigned long long)image_memory_size, image_memory_type,
+           memory_flags);
+        r = pfn_vkMapMemory(
+            g_dev, imem, 0, image_memory_size, 0, (void **)&raw);
+        if (r != VK_SUCCESS) {
+            lg("raw image scan: map unavailable (%s)\n", vkres(r));
+        } else {
+            if ((memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+                VkMappedMemoryRange mapped;
+
+                memset(&mapped, 0, sizeof mapped);
+                mapped.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                mapped.memory = imem;
+                mapped.size = VK_WHOLE_SIZE;
+                r = pfn_vkInvalidateMappedMemoryRanges(g_dev, 1, &mapped);
+                lg("raw image scan: invalidate=%s\n", vkres(r));
+            }
+            size_t nonzero = 0;
+            size_t first = SIZE_MAX;
+            size_t last = SIZE_MAX;
+            uint32_t hash = 2166136261u;
+            for (size_t i = 0; i < (size_t)image_memory_size; i++) {
+                uint8_t value = raw[i];
+                if (value != 0) {
+                    if (first == SIZE_MAX) first = i;
+                    last = i;
+                    nonzero++;
+                }
+                hash ^= value;
+                hash *= 16777619u;
+            }
+            lg("raw image scan: nonzero=%llu first=0x%llx last=0x%llx"
+               " hash=%08x\n",
+               (unsigned long long)nonzero,
+               (unsigned long long)first,
+               (unsigned long long)last, hash);
+            if (image_memory_size >= (VkDeviceSize)w * h * 4u) {
+                uint32_t reference;
+                size_t different = 0;
+
+                memcpy(&reference, raw, sizeof reference);
+                for (size_t i = 0; i < (size_t)w * h; i++) {
+                    uint32_t pixel;
+                    memcpy(&pixel, raw + i * sizeof pixel, sizeof pixel);
+                    if (pixel != reference) different++;
+                }
+                lg("raw image pixels: reference=%08x different=%llu/%llu"
+                   " samples=", reference,
+                   (unsigned long long)different,
+                   (unsigned long long)((size_t)w * h));
+                for (size_t i = 0; i < 16; i++) {
+                    uint32_t pixel;
+                    memcpy(&pixel, raw + i * sizeof pixel, sizeof pixel);
+                    lg("%s%08x", i == 0 ? "" : "/", pixel);
+                }
+                lg("\n");
+            }
+            pfn_vkUnmapMemory(g_dev, imem);
+        }
+    }
 
     int fail = 0;
     if (no_readback) {
@@ -1000,6 +1122,9 @@ int main(int argc, char **argv)
     int offscreen = 0;
     int meta_clear = 0;
     int no_readback = 0;
+    int raw_image_scan = 0;
+    int split_readback = 0;
+    int topmost = 0;
     uint32_t cull = VK_CULL_MODE_BACK_BIT;
     uint32_t want_pm = VK_PRESENT_MODE_FIFO_KHR;
     const char *log_path = NULL;
@@ -1019,6 +1144,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--offscreen")) offscreen = 1;
         else if (!strcmp(argv[i], "--meta-clear")) { offscreen = 1; meta_clear = 1; }
         else if (!strcmp(argv[i], "--no-readback")) { offscreen = 1; no_readback = 1; }
+        else if (!strcmp(argv[i], "--raw-image-scan")) { offscreen = 1; raw_image_scan = 1; }
+        else if (!strcmp(argv[i], "--split-readback")) { offscreen = 1; split_readback = 1; }
+        else if (!strcmp(argv[i], "--topmost")) topmost = 1;
         else if (!strcmp(argv[i], "--format") && i + 1 < argc) g_force_format = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--cull") && i + 1 < argc) {
             const char *c = argv[++i];
@@ -1033,7 +1161,8 @@ int main(int argc, char **argv)
             printf("usage: vkcube [--frames N] [--width W] [--height H] [--cull back|front|none]\n"
                    "              [--present-mode fifo|immediate|mailbox]\n"
                    "              [--probe-surface] [--offscreen] [--meta-clear] [--no-readback]\n"
-                   "              [--format VKFORMAT]\n"
+                   "              [--raw-image-scan] [--split-readback]\n"
+                   "              [--format VKFORMAT] [--topmost]\n"
                    "              [--timeout-ms N] [--linger-ms N] [--log PATH]\n"
                    "\n"
                    "  --offscreen       render one frame into a private image, read the\n"
@@ -1043,6 +1172,10 @@ int main(int argc, char **argv)
                    "                    no vertex or fragment work is submitted.\n"
                    "  --no-readback     submit and fence image work without copying it to\n"
                    "                    a buffer; isolates clear/draw from IMG2BUF.\n"
+                   "  --raw-image-scan  diagnostic scan of host-visible optimal image memory\n"
+                   "                    before any image-to-buffer copy.\n"
+                   "  --split-readback  submit and fence rendering before recording the\n"
+                   "                    image-to-buffer copy in a second command buffer.\n"
                    "  --linger-ms N     keep offscreen resources live after readback so a\n"
                    "                    second process can query their GPU mappings.\n"
                    "  --probe-surface   print surface caps/formats/present modes and exit\n");
@@ -1181,6 +1314,14 @@ int main(int argc, char **argv)
                              NULL, NULL, hinst, NULL);
     if (!g_hwnd) { lg("FAIL: CreateWindowExA err=%lu\n", GetLastError()); return 6; }
     ShowWindow(g_hwnd, SW_SHOW);
+    if (topmost) {
+        if (!SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)) {
+            lg("FAIL: SetWindowPos(HWND_TOPMOST) err=%lu\n", GetLastError());
+            return 6;
+        }
+        lg("window: promoted to HWND_TOPMOST for secure-desktop scanout proof\n");
+    }
     UpdateWindow(g_hwnd);
     lg("window: created %ux%u (hwnd %p)\n", g_win_w, g_win_h, (void *)g_hwnd);
 
@@ -1282,6 +1423,7 @@ int main(int argc, char **argv)
     GET(vkBindImageMemory); GET(vkAllocateMemory); GET(vkFreeMemory);
     GET(vkCreateBuffer); GET(vkDestroyBuffer); GET(vkGetBufferMemoryRequirements);
     GET(vkBindBufferMemory); GET(vkMapMemory); GET(vkUnmapMemory);
+    GET(vkInvalidateMappedMemoryRanges);
     GET(vkCmdCopyImageToBuffer); GET(vkCmdClearColorImage);
     GET(vkCmdPipelineBarrier);
 
@@ -1475,7 +1617,8 @@ int main(int argc, char **argv)
 
     if (offscreen) {
         int oc = render_offscreen(pd, queue, qfi, pipe, pl, rp_format,
-                                  g_win_w, g_win_h, meta_clear, no_readback);
+                                  g_win_w, g_win_h, meta_clear, no_readback,
+                                  raw_image_scan, split_readback);
         lg("\n--offscreen: exit code %d\n", oc);
         if (g_log) fclose(g_log);
         return oc;

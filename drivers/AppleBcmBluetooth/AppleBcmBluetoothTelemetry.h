@@ -18,7 +18,7 @@
 #include <stdint.h>
 
 #define APPLE_BCM_BT_TELEMETRY_MAGIC   0x54424241u /* "ABBT" little-endian */
-#define APPLE_BCM_BT_TELEMETRY_VERSION 14u
+#define APPLE_BCM_BT_TELEMETRY_VERSION 15u
 
 /*
  * v1 was 56 bytes, v2 64, v3 68, v4 124. All four prefixes are FROZEN: every
@@ -40,6 +40,7 @@
 #define APPLE_BCM_BT_TELEMETRY_V11_SIZE 292u
 #define APPLE_BCM_BT_TELEMETRY_V12_SIZE 504u
 #define APPLE_BCM_BT_TELEMETRY_V13_SIZE 516u
+#define APPLE_BCM_BT_TELEMETRY_V14_SIZE 604u
 /*
  * The host-command latency histogram's depth. This header is deliberately
  * standalone (it does not include AppleBcmBluetoothCore.h), so the bucket
@@ -1316,6 +1317,54 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
      */
     uint32_t LeExtAdvReports;
     uint32_t LeExtAdvPhyFixups;
+    /* ---- end of the frozen 604-byte v14 prefix; v15 appends only ---- */
+    /*
+     * THE TWO REMAINING UN-PORTED BCM4388 QUIRKS, MEASURED THE SAME WAY.
+     *
+     * The reference's BCM4388 entry sets THREE host-behavior quirks
+     * (hci_bcm4377.c:2520-2522); 0.21.0.0 ported only the ext-adv-PHY fixup
+     * above. Each pair below follows the LeExtAdvReports/Fixups companion
+     * discipline: Replies counts every successful Command Complete for the
+     * opcode that this driver walked on its way to BthPort, Stripped counts
+     * the ones that actually carried the false claim -- so one capture
+     * separates "the reply never reached the shim" from "the chip does not
+     * claim it here" from "the claim was real and BthPort never saw it".
+     *
+     * LeFeaturesReplies/LeCodedPhyStripped: LE_Read_Local_Supported_Features
+     * (0x2003), LE_Features byte 1 bit 0x08 -- the LE Coded PHY claim
+     * HCI_QUIRK_BROKEN_LE_CODED exists for (hci_bcm4377.c:2395-2396;
+     * hci.h:333-341 "erroneously claim to support it but it causes problems
+     * with extended scanning"; upstream commit 41e9cdea9c4a measured "pairing
+     * appears to be completely broken" with it enabled on this silicon
+     * family). The Add-a-device modal is the only Windows surface that starts
+     * LE EXTENDED scanning, so this is the strip aimed at the modal:
+     * LeFeaturesReplies > 0 with the modal still dying means BthPort was
+     * shown a Coded-free feature set and the fault is elsewhere;
+     * LeFeaturesReplies == 0 after a radio restart means the stack never
+     * re-read the features and a devnode restart is needed for the strip to
+     * take effect.
+     *
+     * LocalCommandsReplies/MwsSupportStripped: Read_Local_Supported_Commands
+     * (0x1002), octet 30 bit 0x08 -- the Get_MWS_Transport_Layer_
+     * Configuration support claim HCI_QUIRK_BROKEN_MWS_TRANSPORT_CONFIG
+     * suppresses (hci_bcm4377.c:2391-2392, hci_core.h:2080). Init-time
+     * parity, not the modal's bug.
+     */
+    uint32_t LeFeaturesReplies;
+    uint32_t LeCodedPhyStripped;
+    uint32_t LocalCommandsReplies;
+    uint32_t MwsSupportStripped;
+    /*
+     * EVENT-QUEUE OVERFLOWS RESOLVED BY EVICTING THE STALEST REFRESHABLE
+     * FRAME instead of refusing the arriving one (v15 policy change; the
+     * arriving frame under a scan flood is preferentially the Command
+     * Complete the stack is timing). Every overflow still loses exactly one
+     * frame and still raises HciEventDropCount; this says WHICH policy
+     * resolved it. Overflows counted in HciEventDropCount but not here (and
+     * not oversize/failed-delivery) were arriving frames refused because the
+     * queue head was itself a protected Command Complete/Status.
+     */
+    uint32_t EventOldestEvicted;
 } APPLE_BCM_BT_TELEMETRY_RECORD;
 #pragma pack(pop)
 
@@ -1557,6 +1606,17 @@ void AppleBcmBtTelemetrySetHostCommandLatency(
 /* The v14 LE extended-advertising erratum counters. */
 void AppleBcmBtTelemetrySetLeExtAdv(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
                                     uint32_t Reports, uint32_t PhyFixups);
+/*
+ * The v15 block: the two capability-claim strips (broken_le_coded /
+ * broken_mws_transport_config, each a seen/stripped companion pair) and the
+ * event-queue overflow policy evidence.
+ */
+void AppleBcmBtTelemetrySetFeatureMasking(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                          uint32_t LeFeaturesReplies,
+                                          uint32_t LeCodedStripped,
+                                          uint32_t LocalCommandsReplies,
+                                          uint32_t MwsStripped,
+                                          uint32_t OldestEvicted);
 /* Names for offline decoding; never returns NULL. */
 const char *AppleBcmBtTelemetryDrainSourceName(uint8_t Source);
 /*

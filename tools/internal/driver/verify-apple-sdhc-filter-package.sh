@@ -44,7 +44,7 @@ grep -Eiq '^[[:space:]]*CatalogFile[[:space:]]*=[[:space:]]*AppleSdhc\.cat[[:spa
 }
 # A stale DriverVer makes dism silently keep an older package on an offline
 # image, so the exact stamp is part of the contract, not a nicety.
-expected_driver_ver=${NTASI_SDHC_DRIVER_VER:-08/01/2026,0.7.0.0}
+expected_driver_ver=${NTASI_SDHC_DRIVER_VER:-08/06/2026,0.10.0.0}
 grep -Fxq "DriverVer = $expected_driver_ver" "$inf" || {
     print -u2 "$inf does not carry DriverVer $expected_driver_ver"; exit 3
 }
@@ -133,10 +133,20 @@ grep -Fq 'HKR,,"UINumberDescFormat",,%SDBUSSlot%' "$inf" || {
 # Install-time breadcrumbs.  Without these, "the driver never loaded" and "the
 # INF section never ran" write the same nothing, which is exactly the ambiguity
 # that cost a hardware cycle on 2026-08-01.
+# DERIVED from expected_driver_ver, not hardcoded.  Three literal copies of the
+# revision lived here and all three went stale when the INX moved 0.8 -> 0.9 ->
+# 0.10, so the verifier failed the package for carrying the CORRECT value.  The
+# encoding is the one AppleSdhcTelemetry.h uses: major << 24 | minor << 16.
+expected_revision=$(python3 -c '
+import sys
+parts = [int(p) for p in sys.argv[1].split(",")[1].split(".")]
+while len(parts) < 4:
+    parts.append(0)
+print("0x%08X" % ((parts[0] << 24) | (parts[1] << 16)))' "$expected_driver_ver")
 for breadcrumb in \
-    'HKR,,"NtasiSdhcInstallSection",0x00010001,0x00070000' \
-    'HKR,,"NtasiSdhcHwSection",0x00010001,0x00070000' \
-    'HKLM,"SOFTWARE\NTASP\AppleSdhc","PackageVersion",0x00010001,0x00070000'; do
+    "HKR,,\"NtasiSdhcInstallSection\",0x00010001,$expected_revision" \
+    "HKR,,\"NtasiSdhcHwSection\",0x00010001,$expected_revision" \
+    "HKLM,\"SOFTWARE\\NTASP\\AppleSdhc\",\"PackageVersion\",0x00010001,$expected_revision"; do
     grep -Fq "$breadcrumb" "$inf" || {
         print -u2 "$inf is missing the install breadcrumb: $breadcrumb"; exit 3
     }

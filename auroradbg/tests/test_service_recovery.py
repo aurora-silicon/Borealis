@@ -124,6 +124,7 @@ class ServiceRecoveryTests(unittest.TestCase):
 
         self.assertEqual(result["m1n1"]["state"], "connected")
         self.assertIn("new proxy reconnected", result["warning"])
+        service.m1n1.wait_connected.assert_called_once_with(5)
         service.m1n1.resume.assert_called_once_with()
 
     def test_exact_boot_artifacts_must_be_pinned_as_a_pair(self):
@@ -460,19 +461,35 @@ class ServiceRecoveryTests(unittest.TestCase):
         service._recover_paused_guest_for_boot()
 
         service.hv.reboot.assert_called_once_with()
-        service.boot.wait_finished.assert_called_once_with(90)
-        service.m1n1.wait_connected.assert_called_once_with(90)
+        service.boot.wait_finished.assert_called_once_with(5)
+        service.m1n1.wait_connected.assert_called_once_with(5)
+        service.m1n1.probe.assert_called_once_with()
         service.vdm.request.assert_not_called()
 
     def test_integrated_vdm_is_internal_fallback_only(self):
         service = self.service()
         service.hv.reboot.side_effect = RuntimeError("proxy lost")
-        service.vdm.status.return_value = {"installed": True}
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+
+        service._recover_paused_guest_for_boot()
+
+        service.vdm.request.assert_called_once_with("recover-reboot")
+        service.m1n1.wait_connected.assert_called_once_with(5)
+        service.m1n1.probe.assert_called_once_with()
+
+    def test_legacy_vdm_fallback_remains_normal_reboot_only(self):
+        service = self.service()
+        service.hv.reboot.side_effect = RuntimeError("proxy lost")
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "legacy-migration"
+        }
 
         service._recover_paused_guest_for_boot()
 
         service.vdm.request.assert_called_once_with("reboot")
-        service.m1n1.wait_connected.assert_called_once_with(120)
+        service.m1n1.probe.assert_called_once_with()
 
     def test_missing_integrated_vdm_reports_abg_recovery_failure(self):
         service = self.service()
@@ -496,28 +513,184 @@ class ServiceRecoveryTests(unittest.TestCase):
             "installed": True, "backend": "integrated"
         }
         service.vdm.request.return_value = {
-            "command": "reboot", "backend": "integrated"
+            "command": "recover-reboot", "backend": "integrated"
         }
         service.events = Mock()
 
         service._ensure_resident_proxy_for_boot()
 
-        service.vdm.request.assert_called_once_with("reboot")
-        service.m1n1.wait_connected.assert_called_once_with(120)
+        service.vdm.request.assert_called_once_with("recover-reboot")
+        service.m1n1.wait_connected.assert_called_once_with(5)
+        service.m1n1.probe.assert_called_once_with()
         self.assertEqual(
             [call.args[0] for call in service.events.publish.call_args_list],
             ["boot.recovery.vdm", "boot.recovery.completed"],
         )
 
+    def test_unresponsive_proxy_uses_second_bounded_vdm_cycle(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.side_effect = [
+            {
+                "state": "disconnected",
+                "external_owners": [],
+                "last_error": "UartTimeout: Expected 1 bytes, got 0 bytes",
+            },
+            {
+                "state": "disconnected",
+                "external_owners": [],
+                "last_error": "UartTimeout: Expected 1 bytes, got 0 bytes",
+            },
+        ]
+        service.m1n1.wait_connected.side_effect = [
+            TimeoutError("m1n1 did not reconnect within 5s"),
+            TimeoutError("m1n1 did not reconnect within 5s"),
+            TimeoutError("m1n1 did not reconnect within 5s"),
+            {"state": "connected"},
+        ]
+        service.m1n1.probe.return_value = {"state": "connected"}
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.side_effect = [
+            {"command": "recover-reboot", "cycle": 1},
+            {"command": "reboot", "cycle": 2},
+        ]
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        self.assertEqual(service.vdm.request.call_count, 2)
+        service.m1n1.probe.assert_called_once_with()
+        self.assertEqual(
+            [call.args for call in service.m1n1.wait_connected.call_args_list],
+            [(5,), (5,), (5,), (5,)],
+        )
+        self.assertEqual(
+            [call.args[0] for call in service.vdm.request.call_args_list],
+            ["recover-reboot", "reboot"],
+        )
+        self.assertEqual(
+            [call.args[0] for call in service.events.publish.call_args_list],
+            [
+                "boot.recovery.vdm",
+                "boot.recovery.vdm-retry",
+                "boot.recovery.vdm",
+                "boot.recovery.completed",
+            ],
+        )
+        completed = service.events.publish.call_args_list[-1].args[1]
+        self.assertEqual(completed["attempt"], 2)
+        self.assertEqual(len(completed["vdm_attempts"]), 2)
+
+    def test_unresponsive_proxy_recovery_is_terminal_after_two_cycles(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.return_value = {
+            "state": "disconnected",
+            "external_owners": [],
+            "last_error": "UartTimeout",
+        }
+        service.m1n1.wait_connected.side_effect = TimeoutError("no protocol")
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.return_value = {"command": "reboot"}
+        service.events = Mock()
+
+        with self.assertRaisesRegex(
+            RuntimeError, "after 2 bounded VDM recovery attempts"
+        ):
+            service._ensure_resident_proxy_for_boot()
+
+        self.assertEqual(service.vdm.request.call_count, 2)
+        self.assertEqual(service.m1n1.wait_connected.call_count, 6)
+
     def test_connected_resident_proxy_never_uses_vdm(self):
         service = AuroraService.__new__(AuroraService)
         service.m1n1 = Mock()
         service.m1n1.status.return_value = {"state": "connected"}
+        service.m1n1.probe.return_value = {"state": "connected"}
         service.vdm = Mock()
 
         service._ensure_resident_proxy_for_boot()
 
+        service.m1n1.probe.assert_called_once_with()
         service.vdm.assert_not_called()
+
+    def test_stale_cached_connection_is_not_accepted_as_boot_ready(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.side_effect = [
+            {"state": "connected", "connected_at": 10},
+            {
+                "state": "disconnected", "external_owners": [],
+                "last_error": "UartTimeout",
+            },
+        ]
+        service.m1n1.probe.side_effect = [
+            RuntimeError("stale descriptor"),
+            {"state": "connected"},
+        ]
+        service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.return_value = {"command": "reboot"}
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        self.assertEqual(service.m1n1.probe.call_count, 2)
+        service.vdm.request.assert_called_once_with("recover-reboot")
+        self.assertEqual(
+            [call.args[0] for call in service.events.publish.call_args_list],
+            [
+                "boot.recovery.protocol-stale",
+                "boot.recovery.vdm",
+                "boot.recovery.completed",
+            ],
+        )
+
+    def test_newly_connected_endpoint_must_pass_protocol_probe(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.side_effect = [
+            {
+                "state": "disconnected", "external_owners": [],
+                "last_error": None,
+            },
+            {
+                "state": "disconnected", "external_owners": [],
+                "last_error": "UartTimeout",
+            },
+        ]
+        service.m1n1.wait_connected.side_effect = [
+            {"state": "connected"},
+            {"state": "connected"},
+        ]
+        service.m1n1.probe.side_effect = [
+            RuntimeError("new node not framed yet"),
+            {"state": "connected"},
+        ]
+        service.vdm = Mock()
+        service.vdm.status.return_value = {
+            "installed": True, "backend": "integrated"
+        }
+        service.vdm.request.return_value = {"command": "reboot"}
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        self.assertEqual(
+            [call.args for call in service.m1n1.wait_connected.call_args_list],
+            [(5,), (5,)],
+        )
+        self.assertEqual(service.m1n1.probe.call_count, 2)
+        service.vdm.request.assert_called_once_with("recover-reboot")
 
     def test_vdm_finalization_error_is_nonfatal_when_m1n1_reconnects(self):
         service = AuroraService.__new__(AuroraService)
@@ -528,6 +701,7 @@ class ServiceRecoveryTests(unittest.TestCase):
             "last_error": "UartTimeout",
         }
         service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.m1n1.probe.return_value = {"state": "connected"}
         service.vdm = Mock()
         service.vdm.status.return_value = {
             "installed": True, "backend": "integrated"
@@ -539,7 +713,7 @@ class ServiceRecoveryTests(unittest.TestCase):
 
         service._ensure_resident_proxy_for_boot()
 
-        service.m1n1.wait_connected.assert_called_once_with(120)
+        service.m1n1.wait_connected.assert_called_once_with(5)
         calls = service.events.publish.call_args_list
         self.assertEqual(
             [call.args[0] for call in calls],
@@ -616,9 +790,9 @@ class ServiceRecoveryTests(unittest.TestCase):
         service = AuroraService.__new__(AuroraService)
         service.mu = MuBuilder(Config.defaults())
 
-        self.assertEqual(service._safe_profile({}), "ans-gpu-wireless")
+        self.assertEqual(service._safe_profile({}), "internal-storage")
         self.assertEqual(
-            service._safe_profile({"usb4_left": True}), "ans-gpu-wireless"
+            service._safe_profile({"usb4_left": True}), "internal-storage"
         )
         self.assertEqual(
             service._safe_profile({"usb3_left": True}),

@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Mon, 10 Aug 2026 02:48:00 -0400
+Subject: [PATCH] agx: move parallel-copy bookkeeping off the Windows stack
+
+The fixed copy_ctx is roughly 64 KiB: it contains three arrays indexed by all
+modeled AGX registers.  Clang inlines the parallel-copy lowering into shader
+compilation and emits a 0x10020-byte stack frame for it on ARM64 Windows.
+DWM's shader-compilation thread reaches this code with less than that much
+committed stack remaining, so __chkstk raises STATUS_STACK_OVERFLOW before
+the first desktop shader can finish.
+
+This is not shader-dependent temporary storage and there is no benefit to
+placing it on the scarce thread stack.  Allocate the zeroed context on the
+heap, retain the exact lifetime of the old local, and free it after both the
+path and cycle lowering phases.  Mesa's compiler has no recoverable OOM
+channel at this layer, so retain its fail-stop convention rather than silently
+emitting an incomplete parallel copy.
+
+The failure was captured in a full DWM dump: vulkan_asahi!__chkstk was probing
+the 0x10020-byte frame for agx_emit_parallel_copies_for_class, called from
+agx_ra during agx_compile_shader_nir.
+---
+ src/asahi/compiler/agx_lower_parallel_copy.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/asahi/compiler/agx_lower_parallel_copy.c b/src/asahi/compiler/agx_lower_parallel_copy.c
+index 0f78e83..d545c3b 100644
+--- a/src/asahi/compiler/agx_lower_parallel_copy.c
++++ b/src/asahi/compiler/agx_lower_parallel_copy.c
+@@ -190,8 +190,13 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
+    num_copies = num_copies2;
+ 
+    /* Set up the bookkeeping */
+-   struct copy_ctx _ctx = {.entry_count = num_copies};
+-   struct copy_ctx *ctx = &_ctx;
++   struct copy_ctx *ctx = calloc(1, sizeof(*ctx));
++   if (ctx == NULL) {
++      free(copies2);
++      UNREACHABLE("failed to allocate parallel-copy context");
++   }
++
++   ctx->entry_count = num_copies;
+ 
+    memset(ctx->physreg_dest, 0, sizeof(ctx->physreg_dest));
+    memset(ctx->physreg_use_count, 0, sizeof(ctx->physreg_use_count));
+@@ -390,6 +396,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
+       entry->done = true;
+    }
+ 
++   free(ctx);
+    free(copies2);
+ }
+ 
+-- 
+2.50.1

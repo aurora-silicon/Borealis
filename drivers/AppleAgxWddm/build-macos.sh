@@ -11,8 +11,9 @@
 #   PROVES  -- the DRIVER_INITIALIZATION_DATA table populates against the
 #              pinned WDK's real struct, every DDI prototype matches, and the
 #              cap structures have the fields this driver assigns.
-#   DOES NOT PROVE -- anything about runtime behaviour. This driver has never
-#              been loaded by dxgkrnl.
+#   DOES NOT PROVE -- anything about the current runtime behaviour. Loading,
+#              hardware start, paging, submission and completion still need a
+#              target boot using the exact artifact produced here.
 
 set -euo pipefail
 
@@ -31,8 +32,9 @@ sdk_lib=${SDK_LIB_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-arm64-26100.6584/
 CLANG_CL=${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}
 LINKER=${LINKER:-/opt/homebrew/bin/lld-link}
 LLVM_READOBJ=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
+LLVM_OBJDUMP=${LLVM_OBJDUMP:-/opt/homebrew/opt/llvm/bin/llvm-objdump}
 
-for tool in "$CLANG_CL" "$LINKER"; do
+for tool in "$CLANG_CL" "$LINKER" "$LLVM_OBJDUMP"; do
     if [[ ! -x $tool ]]; then
         print -u2 "error: $tool not found; install Homebrew LLVM"
         exit 1
@@ -52,7 +54,10 @@ sed 's/&##_variable/\&_variable/g' "$wdk_include/km/wdm.h" > "$out/shim/wdm.h"
 
 cflags=(
     --target=aarch64-pc-windows-msvc
-    /c /std:c11 /W4 /WX /kernel /GS /guard:cf /Zl
+    # This is the production miniport. CPU-virtual paging can translate
+    # thousands of logical PTEs in one VidMm callback; clang-cl's implicit
+    # /Od turns the bounded ledger walks into multi-minute kernel stalls.
+    /c /std:c11 /O2 /W4 /WX /kernel /GS /guard:cf /Zl
     /I "$out/shim"
     /I "$wdk_include/km/crt"
     /I "$wdk_include/km"
@@ -61,6 +66,21 @@ cflags=(
     /I "$sdk_include/ucrt"
     /I "$driver_dir/core"
     /I "$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-resource-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-carveout-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/apple-pmgr-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-rtkit-transport-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-initdata-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-hwdata-iomap-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-time-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-bo-backing-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/kmd-uapi-core"
+    /I "$project_dir/drivers/AppleAgxGpu/src/portable"
+    /I "$project_dir/drivers/AppleRtkit"
+    /I "$project_dir/drivers/AppleDart"
+    /I "$project_dir/drivers/AppleDcp"
+    /I "$project_dir/drivers/AppleDisplay"
     /I "$driver_dir/km"
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
     # HVCI. NOTE: this define is INERT on its own -- it only remaps the legacy
@@ -91,28 +111,164 @@ cflags=(
 sources=(
     "$driver_dir/km/AppleAgxWddm.c"
     "$driver_dir/km/AppleAgxWddmCaps.c"
+    "$driver_dir/km/AppleAgxWddmCompletion.c"
+    "$driver_dir/km/AppleAgxWddmContext.c"
+    "$driver_dir/km/AppleAgxWddmDevice.c"
+    "$driver_dir/km/AppleAgxWddmDisplay.c"
     "$driver_dir/km/AppleAgxWddmEscape.c"
+    "$driver_dir/km/AppleAgxWddmFirmware.c"
+    "$driver_dir/km/AppleAgxWddmHardware.c"
+    "$driver_dir/km/AppleAgxWddmMemory.c"
+    "$driver_dir/km/AppleAgxWddmPaging.c"
+    "$driver_dir/km/AppleAgxWddmProcess.c"
     "$driver_dir/km/AppleAgxWddmProbe.c"
+    "$driver_dir/km/AppleAgxWddmQueue.c"
+    "$driver_dir/km/AppleAgxWddmRender.c"
+    "$driver_dir/km/AppleAgxWddmRtkit.c"
+    "$driver_dir/km/AppleAgxWddmSubmit.c"
+    "$driver_dir/km/AppleAgxWddmUat.c"
     "$driver_dir/core/agxw_contract.c"
+    "$driver_dir/core/agxw_completion.c"
+    "$driver_dir/core/agxw_dma_copy.c"
+    "$driver_dir/core/agxw_context.c"
+    "$driver_dir/core/agxw_context0.c"
+    "$driver_dir/core/agxw_firmware.c"
+    "$driver_dir/core/agxw_hardware.c"
+    "$driver_dir/core/agxw_kernel_uat.c"
+    "$driver_dir/core/agxw_kernel_policy.c"
+    "$driver_dir/core/agxw_memory.c"
     "$driver_dir/core/agxw_paging.c"
+    "$driver_dir/core/agxw_queue.c"
+    "$driver_dir/core/agxw_render.c"
+    "$driver_dir/core/agxw_resources.c"
     "$driver_dir/core/agxw_scanout.c"
     "$driver_dir/core/agxw_startmode.c"
+    "$driver_dir/core/agxw_submit.c"
+    "$driver_dir/core/agxw_uat_backend.c"
+    "$driver_dir/core/agxw_vm.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-bo-backing-core/agx_bo_backing.c"
     "$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core/agx_uat.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-resource-core/agx_resource.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-carveout-core/agx_carveout.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/apple-pmgr-core/apple_pmgr.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-rtkit-transport-core/agx_rtkit_transport.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-initdata-core/agx_initdata.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-hwdata-iomap-core/agx_hwdata_iomap.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_heap.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_heap_set.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_queue_backing.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_buffer_backing.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_buffer_growth.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_buffer_slot.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_queue_tpc.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_owner.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_event_drain.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_event_completion.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submit_plan.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_ring.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_ring_publish.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_channel_publish.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_notifier_threshold.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_transport_commit.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_publication_coordinator.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_vm_heap.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-time-core/agx_time.c"
+    "$project_dir/drivers/AppleAgxGpu/src/portable/agxkmd_t6020_params.c"
+    "$project_dir/drivers/AppleDart/AppleDartCore.c"
+    "$project_dir/drivers/AppleDart/AppleDartHandoffCore.c"
+    "$project_dir/drivers/AppleDart/AppleDartInheritedLookupCore.c"
+    "$project_dir/drivers/AppleDart/AppleDartT8110HandoffMmioCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpRtkitTransportCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpAfkTransportCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIbootCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIbootPolicyCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIbootRuntimeCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpServiceCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpDcpepCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpDcpepRuntimeCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayDartPlatform.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayDcpPlatform.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayDcpResourceCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayRtkitPlatform.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayModeCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayEdidCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayPresentCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayScanoutMapCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayScanoutStateCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplaySwapCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayIsrCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplay.c"
+    "$project_dir/drivers/AppleRtkit/AppleAfkCore.c"
+    "$project_dir/drivers/AppleRtkit/AppleAfkRuntimeCore.c"
+    "$project_dir/drivers/AppleRtkit/AppleAscCore.c"
+    "$project_dir/drivers/AppleRtkit/AppleRtkitCore.c"
+    "$project_dir/drivers/AppleRtkit/AppleRtkitRuntimeCore.c"
 )
 
 objs=()
 for src in $sources; do
     obj="$out/${src:t:r}.obj"
     print "  CC  ${src:t}"
-    "$CLANG_CL" $cflags /Fo"$obj" -- "$src"
+    extra_flags=()
+    if [[ $src == "$project_dir/drivers/AppleDisplay/AppleDisplay.c" ]]; then
+        # Standalone-only AddDevice/DriverEntry callbacks are deliberately
+        # unreachable in library mode; the full miniport owns those outer
+        # lifecycle boundaries.
+        extra_flags=(/DAPPLE_DISPLAY_EMBEDDED_LIBRARY=1
+                     /clang:-Wno-unused-function)
+    fi
+    "$CLANG_CL" $cflags $extra_flags /Fo"$obj" -- "$src"
     objs+=("$obj")
 done
+
+# DxgkDdiCreateContext enters the queue backend through a deep dxgkrnl stack.
+# Pin the compiled user-queue frame, not merely its source spelling: an
+# innocent-looking local aggregate previously produced a 0x850-byte frame and
+# live ARM64 PANIC_STACK_SWITCH.  The transient graph workspace is nonpaged,
+# so AgxwQueueCreate itself must stay at or below 0x200 bytes.
+python3 - "$LLVM_OBJDUMP" "$out/AppleAgxWddmQueue.obj" <<'PY'
+import re
+import subprocess
+import sys
+
+objdump, obj = sys.argv[1:]
+text = subprocess.check_output([objdump, "-d", obj], text=True)
+match = re.search(
+    r"<AgxwQueueCreate>:(.*?)(?=\n[0-9a-fA-F]+ <|\Z)", text, re.S
+)
+if match is None:
+    sys.exit("error: AgxwQueueCreate missing from ARM64 object")
+amounts = [
+    int(value, 0)
+    for value in re.findall(
+        r"\bsub\s+sp,\s*sp,\s*#(0x[0-9a-fA-F]+|[0-9]+)",
+        match.group(1),
+    )
+]
+if not amounts:
+    sys.exit("error: AgxwQueueCreate stack frame is not inspectable")
+frame = sum(amounts)
+if frame > 0x200:
+    sys.exit(
+        f"error: AgxwQueueCreate ARM64 frame 0x{frame:x} exceeds 0x200"
+    )
+print(f"queue-create-stack: OK (ARM64 frame 0x{frame:x})")
+PY
 
 print "  LD  AppleAgxWddm.sys"
 "$LINKER" /driver /machine:arm64 /subsystem:native,10.0 /guard:cf \
     /nodefaultlib /tsaware:no /entry:DriverEntry \
     /libpath:"$wdk_lib" \
     /out:"$out/AppleAgxWddm.sys" \
+    /map:"$out/AppleAgxWddm.map" \
     $objs \
     displib.lib ntoskrnl.lib hal.lib libcntpr.lib bufferoverflowfastfailk.lib
 
@@ -149,6 +305,8 @@ fi
 # The INF gate runs against the .inx; re-run it against the generated .inf so a
 # substitution cannot break the UMD registration or re-enable the start mode.
 python3 "$driver_dir/tests/check-inf-umd-registration.py" --inf "$out/AppleAgxWddm.inf"
+python3 "$driver_dir/tests/check-interface-version.py"
+python3 "$driver_dir/tests/check-appleagx-shared-core-parity.py"
 
 (cd "$out" && shasum -a 256 AppleAgxWddm.sys AppleAgxWddm.inf > SHA256SUMS.txt)
 

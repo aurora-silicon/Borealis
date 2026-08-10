@@ -18,7 +18,12 @@ timeout_seconds=${QEMU_TIMEOUT_SECONDS:-240}
 
 for required in "$qemu" "$firmware" "$stage_image" "$startnet" "$winpeshl" \
     "$stage/package/AppleAgxWddm.inf" "$stage/package/AppleAgxWddm.sys" \
-    "$stage/package/AppleAgxWddm.cdf" "$stage/signing/signtool.exe" \
+    "$stage/package/AppleAgxWddm.cdf" \
+    "$stage/package/AuroraD3D11Triton.dll" \
+    "$stage/package/dxvk_d3d11.dll" "$stage/package/dxvk_dxgi.dll" \
+    "$stage/package/vulkan_asahi.dll" \
+    "$stage/package/asahi_d3dkmt_icd.json" \
+    "$stage/signing/signtool.exe" \
     "$stage/signing/OEM_Test_Cert_2017.pfx" \
     "$stage/signing/OEM_Intermediate_Cert_2017.cer" \
     "$setup_tree/sources/boot.wim" \

@@ -21,6 +21,31 @@
  * a device software-key gate can activate polling RTKit/AFK/iboot later.
  */
 
+/*
+ * The embedded AppleDisplay object is part of AppleAgxWddm's public in-memory
+ * ABI: the outer miniport embeds APPLE_DISPLAY_DEVICE while AppleDisplay.c is
+ * compiled as a separate translation unit and dereferences that storage.
+ * WDK 26100 defaults an otherwise undefined DXGKDDI_INTERFACE_VERSION to
+ * WDDM 3.2, whose DXGKRNL_INTERFACE is larger than WDDM 2.0.  Letting only
+ * the library translation unit take that default shifts every field after
+ * DxgkInterface (including Started) relative to the outer miniport.
+ *
+ * Pin before the first WDK include in embedded mode.  The standalone KMDOD
+ * keeps its independently selected interface; only the shared-object ABI is
+ * constrained to the enclosing WDDM driver's 0x5023 contract.
+ */
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
+#define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x5023
+#if defined(DXGKDDI_INTERFACE_VERSION)
+#if DXGKDDI_INTERFACE_VERSION != APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION
+#error Embedded AppleDisplay must use the enclosing WDDM 2.0 DDI layout
+#endif
+#else
+#define DXGKDDI_INTERFACE_VERSION \
+    APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION
+#endif
+#endif
+
 #include <ntddk.h>
 #include <dispmprt.h>
 
@@ -33,6 +58,7 @@
 #include "AppleDisplayGpuInterface.h"
 #include "AppleDisplayDiagnostics.h"
 #include "AppleDisplayStartTelemetry.h"
+#include "AppleDisplayRuntimeTelemetry.h"
 #include "AppleDisplayDcpPlatform.h"
 
 #define APPLE_DISPLAY_POOL_TAG 'psiD' /* 'Disp' */
@@ -65,12 +91,22 @@ typedef struct _APPLE_DISPLAY_DEVICE {
 
     /* Optional exact J414s DCP/DART platform resources. */
     APPLE_DISPLAY_DCP_PLATFORM DcpPlatform;
+    struct asi_disp_dcp_resource_inventory EmbeddedResourceInventory;
+    BOOLEAN EmbeddedResourceInventoryReady;
+    /* A full WDDM host combines AGX and DCP work in one DPC and owns the
+     * single DxgkCbNotifyDpc call after both halves drain. */
+    BOOLEAN EmbeddedSuppressNotifyDpc;
 
     /* Inherited framebuffer, from DxgkCbAcquirePostDisplayOwnership. */
     DXGK_DISPLAY_INFORMATION PostDisplayInfo;
     BOOLEAN PostDisplayOwned;
     BOOLEAN InheritedFallbackActive;
     struct apple_display_start_telemetry_v1 StartTelemetry;
+    /* Present/visibility-path counters, mutated only under DcpRuntimeLock and
+     * published (outside the lock, PASSIVE only) as the durable
+     * AppleDisplayRuntimeTelemetryV1 record. publish_failures is the one
+     * field also touched interlocked from the publish path itself. */
+    struct apple_display_runtime_telemetry_v1 RuntimeTelemetry;
 
     /* CPU mapping of the scanout (write-combined). */
     VOID *FrameBufferVa;
@@ -120,7 +156,9 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     BOOLEAN Started;
 } APPLE_DISPLAY_DEVICE, *PAPPLE_DISPLAY_DEVICE;
 
+#if !defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
 DRIVER_INITIALIZE DriverEntry;
+#endif
 
 /* DxgkDdi* prototypes live in AppleDisplay.c only; nothing else links
  * against this module. */

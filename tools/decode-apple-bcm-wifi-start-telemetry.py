@@ -103,7 +103,10 @@ TCM_GATE = {
     10: "BACKPLANE_DISABLED",
     11: "BACKPLANE_UNPLANNABLE",
     12: "BACKPLANE_PROBE_FAILED",
-    13: "BACKPLANE_PROVEN",
+    # Renamed from BACKPLANE_PROVEN in 0.66: this value is arithmetic route
+    # SELECTION, not a probe result.  Records carrying 13 keep their meaning;
+    # what is proven lives in tcm_backplane_gate_state.
+    13: "BACKPLANE_SELECTED",
     14: "BACKPLANE_SWEEP_FAILED",
 }
 
@@ -123,6 +126,34 @@ BACKPLANE_PROBE_STAGE = {
     12: "SWEEPING",
     13: "SWEEP_FAILED",
     14: "SWEPT",
+}
+
+# The v43 download-entry ladder (0.66): the rungs through
+# AppleBcmWifiHwDownloadFirmware() between the DOWNLOAD_ENTRY flush and the
+# first DOWNLOAD_STEP publish.  0 with a v43 record means the function was
+# never entered; the *_ARMED rungs mean "the very next device access was the
+# gate read-back at the recorded end"; COPY_PROGRESS recurs by design (one per
+# 256 KiB milestone -- read tcm_backplane_bytes_written next).
+DOWNLOAD_ENTRY_STEP = {
+    0: "NOT_ENTERED",
+    1: "ENTERED",
+    2: "PLAN_RECORDED",
+    3: "RAMBASE_PROBE_DONE",
+    4: "CFG_SNAPSHOT_DONE",
+    5: "APERTURE_PROBED",
+    6: "STATE_ENTERED",
+    7: "REEDGE_DONE",
+    8: "ARMED_PUBLISHED",
+    9: "GATE_ENTERED",
+    10: "GATE_LOW_WINDOWED",
+    11: "GATE_LOW_ARMED",
+    12: "GATE_LOW_DONE",
+    13: "GATE_HIGH_WINDOWED",
+    14: "GATE_HIGH_ARMED",
+    15: "GATE_HIGH_DONE",
+    16: "COPY_ENTERED",
+    17: "COPY_PROGRESS",
+    18: "COPY_RETURNED",
 }
 
 TEARDOWN_STAGE = {
@@ -161,6 +192,7 @@ ENUM_FIELDS = {
     "tcm_gate": TCM_GATE,
     "tcm_backplane_probe_stage": BACKPLANE_PROBE_STAGE,
     "teardown_stage": TEARDOWN_STAGE,
+    "download_entry_step": DOWNLOAD_ENTRY_STEP,
 }
 
 FLAGS = [

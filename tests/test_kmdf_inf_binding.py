@@ -49,7 +49,7 @@ EXEMPT = {
 #: entry needs the same three lines AppleDart got, with the version taken from
 #: that driver's own build script.
 KNOWN_UNREGISTERED = {
-    "AppleClk", "AppleCpuFreq", "AppleDapf", "AppleDcp", "AppleEfuse",
+    "AppleClk", "AppleCpuFreq", "AppleDapf", "AppleEfuse",
     "AppleGpio", "AppleI2c", "ApplePcie", "ApplePmgr", "AppleSio",
     "AppleSpi3Diag", "AppleSpmi", "AppleTypeC", "AppleUart", "AppleUsbDwc3",
     "AppleWdt",

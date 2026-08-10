@@ -38,7 +38,7 @@ int main(int argc, char **argv)
             aliases, NTASI_AIC2_CSRT_ALIAS_MAX_COUNT);
     } else if (strcmp(argv[1], "m2-pro-media") == 0) {
         /*
-         * The media profile's CSRT: the same three fixed aliases plus the five
+         * The media profile's CSRT: the same four fixed aliases plus the five
          * MCA audio translations (40->1218, 41->1211, 42->1213, 43->1221,
          * 45->1231).  The AOP microphone array and the ISP camera are absent on
          * purpose -- their lines are below the carrier's 1019 limit and are
@@ -57,7 +57,7 @@ int main(int argc, char **argv)
         }
     } else if (strcmp(argv[1], "m2-pro-gpu") == 0) {
         /*
-         * The GPU profile's CSRT: the same three fixed aliases plus the AGX
+         * The GPU profile's CSRT: the same four fixed aliases plus the AGX
          * ASC mailbox (46 -> 1146).  Physical line 1146 is /arm-io/gfx-asc's
          * interrupts[2] in the pinned live ADT and is above the carrier's 1019
          * limit, so it cannot be published directly.
@@ -75,7 +75,7 @@ int main(int argc, char **argv)
         }
     } else if (strcmp(argv[1], "m2-pro-media-gpu") == 0) {
         /*
-         * Both features at once: the eight media aliases plus the AGX mailbox.
+         * Both features at once: the nine media aliases plus the AGX mailbox.
          * This variant is why the AGX alias moved off 40 -- it is the table a
          * baseline carrying ANS, wireless, media and GPU together needs, and it
          * could not exist while one published number meant two physical lines.

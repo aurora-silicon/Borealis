@@ -1,0 +1,4 @@
+LIBRARY AuroraDList
+EXPORTS
+    QueryDListForApplication1
+    QueryDListForApplication2
