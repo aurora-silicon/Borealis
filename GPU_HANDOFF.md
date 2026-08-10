@@ -10,7 +10,37 @@ scanout path so Windows sees **one** adapter. The legacy `AppleAgxGpu`
 and diagnostic reference.
 **Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.163.0.**
 
-## Session-3 live frontier (READ THIS FIRST — the blocker MOVED)
+## Session-3 UPDATE (2026-08-10 late): ZERO-COPY UMA implemented (0.1.168), needs HW test
+
+Root cause of the compute-execution hang = working set not reaching GPU-visible
+memory (0.1.157 narrowed source->shadow sync). 0.1.167 full-coverage sync proved
+it (submits complete, fence advances) but copied the GLOBAL allocation list every
+submit (55-75k pages, ~1GB) -> unusable/too slow (looks hung). Maintainer directive:
+efficient, use AGX natively, unified memory, no hacks.
+
+**0.1.168 (committed 4203c30, host tests green, NOT yet HW-tested):** true zero-copy.
+The driver already requires 64K-contiguous VidMm backing (MinimumPageSize=64K,
+segment Use64KBPages=1), so every 16K UAT leaf already sits in a contiguous 64K run
+of the SOURCE pages -- the shadow solved a non-problem. Now the UAT leaves encode
+DIRECTLY from the normalized source PA (agxw_pte_expand_64k / group_coalesce), giving
+AGX native 16K paging on the SAME DRAM the CPU writes. Deleted the submit-side shadow
+bracket + display shadow-read; completion sync no-ops; compute-executable validation
+kept. Cache coherency needs nothing (AGX shared mappings IO-coherent, like the ring
+path). Census: AgxwZcLeaf64KValid (climbs), AgxwZcLeaf4KValid (expect 0). Fail-closed
+(STATUS_DATATYPE_MISALIGNMENT) on a valid discontiguous group. Full design +
+remaining cleanup (delete the now-dead shadow allocation + Memory.c Copy*/Sync*/
+Prepare* helpers + adapter shadow fields) in drivers/AppleAgxWddm/ZEROCOPY-DESIGN.md.
+
+**NEXT (HW test 0.1.168):** deploy (ALWAYS prune dead Khronos ICD regs -- see memory
+`purge-leaves-dangling-vulkan-icd-regs`), cold boot (VDM reboot -> service stop/start
+-> boot directly, NEVER poll m1n1 status), then ONE vkcompute run: expect it to
+EXIT with correct output (in[i]*2+1, NOT 0xdeadbeef) fast (no more multi-GB copies),
+AgxwZcLeaf64KValid>0, AgxwZcLeaf4KValid=0, AgxwShadowFullSyncPages=0. Then render/DWM.
+If a valid discontiguous group appears (ZcLeaf4KValid>0 or PagingFailureDetail 200/201),
+the 64K contract is violated -> use the design's carved-CPU-visible-segment fallback.
+Bounded shadow-submission wait (0.1.167) is gone from the hot path but still guards.
+
+## (prior) Session-3 live frontier
 
 **The VA-interlock is no longer the blocker.** Resolved and superseded by hardware
 evidence (0.1.166, deployed 2026-08-10):
