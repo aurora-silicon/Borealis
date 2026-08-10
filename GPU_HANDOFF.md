@@ -10,6 +10,25 @@ scanout path so Windows sees **one** adapter. The legacy `AppleAgxGpu`
 and diagnostic reference.
 **Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.163.0.**
 
+## Session-3 UPDATE-2: 0.1.168 zero-copy FAILS post-start on HW — diagnose before shipping
+
+0.1.168 boots Windows but the AGX driver reports **CM_PROB_FAILED_POST_START**
+(vkcompute -> VK_ERROR_INITIALIZATION_FAILED at vkEnumeratePhysicalDevices).
+Registry diag on the live class key: PagingFailureStatus=0x0, no PagingFailureDetail,
+**ZcLeaf64K/4K counters ABSENT** -> the zero-copy leaf path never ran; the failure is
+BEFORE allocation paging. So it is NOT the leaf-encode refuse (200/201 never fired).
+Suspects, in order: (1) the display shadow-read removal in AppleAgxWddmDisplay.c (the
+post-start CommitVidPn/present path may need the primary framebuffer image and the
+aperture fallback isn't ready at init); (2) the submit-sync removal breaking an EARLY
+firmware/initdata/warmup submit that the removed DMA-buffer sync at Submit.c ~2218
+used to cover; (3) the post-crash AGX start guard from 0.1.167's earlier wedge (a
+clean VDM reboot + retry rules this out -- if 0.1.168 then starts, it was the guard).
+NEXT: (a) clean-reboot retry to rule out the guard; (b) if still failing, bisect by
+re-adding ONLY the display shadow-read, then ONLY the submit syncs, to isolate; (c)
+worst case revert to 0.1.167 (which STARTS) for a working GPU while iterating. The
+zero-copy design is sound (64K contract verified in source); the regression is a
+sequencing/early-path issue in what was removed, not the encode itself.
+
 ## Session-3 UPDATE (2026-08-10 late): ZERO-COPY UMA implemented (0.1.168), needs HW test
 
 Root cause of the compute-execution hang = working set not reaching GPU-visible
