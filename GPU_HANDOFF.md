@@ -10,30 +10,47 @@ scanout path so Windows sees **one** adapter. The legacy `AppleAgxGpu`
 and diagnostic reference.
 **Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.163.0.**
 
-## Session-2 live frontier (READ THIS FIRST — threading a two-sided needle)
+## Session-3 live frontier (READ THIS FIRST — the blocker MOVED)
 
-The VA-interlock root cause is FOUND and the mechanism proven. The remaining work
-is one paging-token heuristic that must satisfy TWO opposing streams at once:
-- **VA-interlock companion** (Honeykrisp UpdateGpuVirtualAddress): dxgmms2 offers a
-  fresh ~16KB buffer per bind at **base+8** (low bits 0x008, DmaSize 0x3FF8), NEVER
-  4-KiB aligned, each op a single-op packet. It MUST get a scheduler token per op
-  or the monitored fence strands and every GPU client hangs at device open.
-- **Adapter-global system queue** (incl. dxgkrnl's monitored-fence-page residency
-  inside CreateSynchronizationObject): byte-free mid-packet ops complete IMMEDIATELY
-  on the CPU; forcing them into packets hangs CreateSynchronizationObject.
-Oscillation so far: **0.1.162** (token every non-NULL op) → VA-interlock FIXED
-(Tokens 241, fence→105) but CreateSynchronizationObject regressed. **0.1.163**
-(token only on aligned base OR tracked-companion packet) → CreateSynchronizationObject
-OK but VA-interlock re-broke (Tokens=2, fence stuck 1) because the companion is
-never aligned so no track is ever created. Likely each companion bind is a FRESH
-buffer, so detection must be PER-OP signature, not buffer-history: companion packet
-start = cursor low bits == sizeof(token) AND DmaSize == capacity - sizeof(token)
-(full buffer minus the token); system-queue continuation = partially-consumed
-DmaSize. Fable-5 agent aeeba940 iterating on the exact condition. Confirm next boot:
-AgxwVaTokens≈PkVirtCount≈Completed advancing ~1:1/bind, fence climbs, vkcompute
-passes CreateSynchronizationObject AND completes, commit_calls>0. Reboot loop
-(simple): shutdown→5s→`abg vdm reboot`(fallback `abg hv reboot`)→1s→clear launcher
-→`abg boot windows` (retry once on BusyError).
+**The VA-interlock is no longer the blocker.** Resolved and superseded by hardware
+evidence (0.1.166, deployed 2026-08-10):
+
+- **0.1.166** deleted every address-alignment token heuristic (0.1.162–0.1.165 all
+  failed) and classifies the paging stream by the semantic bit
+  `DXGKARG_BUILDPAGINGBUFFER.hSystemContext` (= the driver's own PAGXW_CONTEXT).
+  Companion = SystemContext on an ordinary user device → token every op;
+  adapter-global = SystemContext on the system paging device → byte-free/aligned.
+  A DeviceLock-protected live-context registry (Create/DestroyContext) classifies
+  it without dereferencing. **The classifier works on HW** (ClsGlobal=273, all
+  byte-free/aligned-start, fence advancing) — but **ClsCompanion=0**: the
+  UpdateGpuVirtualAddress companion NEVER FIRES in the deployed Mesa build (only 1
+  SystemContext admitted, and it's the global one). So the whole VA-interlock
+  companion saga does not apply to the current Mesa; keep 0.1.166 (correct, no
+  regression) but it is not the fix that matters now.
+- **vkcompute now runs all the way to the compute dispatch** (after fixing a
+  self-inflicted deploy regression — see below) and **hangs at COMPLETION**: the
+  GPU never writes the output buffer (reads back `0xdeadbeef` poison), process
+  STILL_HANGING. Repeated compute hangs **wedge the whole guest** (SSH connects at
+  TCP but times out during banner exchange) → needs VDM reboot to recover.
+
+**THE REAL BLOCKER NOW: GPU compute/render EXECUTION completion.** The dispatch
+submits but the GPU does not execute/finalize it (output unwritten, no completion,
+guest wedges). This is the same class as the known render TIMEOUT / empty-payload
+firmware-stall bugs. This blocks vkcompute AND desktop rendering. Next: capture ONE
+compute submit's firmware/completion telemetry (do NOT re-trigger repeatedly — it
+wedges the guest) and diagnose the execution stall. Secondary: context admission —
+`CcUserAdmit=8` works but `CcOtherRefuse=628` (DWM's D3D contexts arrive Flags=6 /
+no private data → detail-8 GRAPHICS_DRIVER_MISMATCH); DWM won't render on GPU until
+that shape is admitted.
+
+**Deploy hygiene (bit me this session):** purging old AppleAgxWddm packages leaves
+dead HKLM Khronos Vulkan ICD registrations → `vkCreateInstance` returns
+INCOMPATIBLE_DRIVER even with a valid live ICD. Prune registrations whose path no
+longer exists (see memory `purge-leaves-dangling-vulkan-icd-regs`). Reboot loop:
+`abg vdm reboot` → `abg service stop`/`start` (clears the stale resident m1n1 proxy)
+→ wait ~8s → `abg boot windows` directly. NEVER poll `abg m1n1 status` before boot —
+each poll registers a transient owner that blocks the boot (memory
+`boot-flakiness-stale-proxy-and-status-polls`).
 
 ## One-line status
 
