@@ -598,6 +598,12 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG AllocationShadowSyncFailures;
     volatile LONG AllocationShadowFullSyncPages;
     volatile LONG AllocationShadowSubmissionTimeouts;
+    /* Zero-copy UMA census: valid allocation leaves encoded directly from the
+     * source PA.  ZcLeaf4KValidCount is expected to stay 0 (everything is 64K
+     * under the MinimumPageSize=64K contract); nonzero proves an allocation
+     * slipped through 4K-granular and needs the group-coalesce contiguity. */
+    volatile LONG ZcLeaf64KValidCount;
+    volatile LONG ZcLeaf4KValidCount;
     UCHAR AllocationShadowStaging[NTASI_AGX_BO_UAT_PAGE_SIZE];
     KEVENT AllocationShadowSubmissionEvent;
     volatile LONG AllocationShadowSubmissionOwned;

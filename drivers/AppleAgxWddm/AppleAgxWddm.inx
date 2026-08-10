@@ -662,7 +662,7 @@ Provider    = %ProviderString%
 ; rework is the follow-up). Also bounds AgxwAcquireAllocationShadowSubmission (was an
 ; unbounded wait that wedged the whole guest when a dispatch never completed) to 3x5s ->
 ; STATUS_IO_TIMEOUT. New diag: AgxwShadowFullSyncPages/SubmitTimeouts/SyncFailures.
-DriverVer   = 08/10/2026,0.1.167.0
+DriverVer   = 08/10/2026,0.1.168.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

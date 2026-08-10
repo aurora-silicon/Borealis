@@ -504,6 +504,8 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwShadowSubmitTimeouts",
                       AllocationShadowSubmissionTimeouts);
     AGXW_VA_DIAG_DWORD(L"AgxwShadowSyncFailures", AllocationShadowSyncFailures);
+    AGXW_VA_DIAG_DWORD(L"AgxwZcLeaf64KValid", ZcLeaf64KValidCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwZcLeaf4KValid", ZcLeaf4KValidCount);
 #undef AGXW_VA_DIAG_DWORD
     ZwClose(key);
 }

@@ -187,15 +187,9 @@ NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer(
         status = STATUS_INVALID_BUFFER_SIZE;
         goto Exit;
     }
-    /* The AGX leaf points at the native 16-KiB shadow, not at VidMm's four
-     * arbitrary host PFNs. Prefer that authoritative image after a GPU flip;
-     * the aperture copy below remains the CPU-only/fallback path. */
-    if (AgxwCopyAllocationShadowToBufferLocked(
-            Adapter, View->Allocation,
-            Adapter->Display.FrameBuffer.base, (SIZE_T)required)) {
-        KeMemoryBarrier();
-        goto Exit;
-    }
+    /* Zero-copy UMA: the AGX leaf points at the allocation's own source pages
+     * (same DRAM the GPU flipped into), so read them directly through the
+     * aperture mapping below -- there is no separate shadow image. */
     requiredPages = ((SIZE_T)required + PAGE_SIZE - 1u) / PAGE_SIZE;
     for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
         PAGXW_APERTURE_MAPPING mapping =
