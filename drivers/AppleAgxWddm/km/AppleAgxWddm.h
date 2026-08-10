@@ -923,6 +923,37 @@ typedef struct _AGXW_ADAPTER {
     ULONG PreemptNotificationCount;
     volatile LONG PreemptNotificationDrainOwner;
 
+    /* --- one-boot VA-interlock triage ---
+     * Dedicated cumulative census, mirrored as individual AgxwVa* REG_DWORD
+     * values under the device driver key (AgxwWriteVaInterlockDiagnostics).
+     * Unlike the single last-writer AgxwAdmissionTrace record, counters
+     * cannot be overwritten into ambiguity.  All increments are DISPATCH-
+     * safe; the registry flush runs only at PASSIVE via
+     * AgxwVaDiagFlushIfDirty. */
+    volatile LONG VaDiagDirty;
+    volatile LONG VaDiagCcTotal;
+    volatile LONG VaDiagCcSystemAdmit;
+    volatile LONG VaDiagCcSystemRefuse;
+    volatile LONG VaDiagCcNullAdmit;
+    volatile LONG VaDiagCcNullRefuse;
+    volatile LONG VaDiagCcUserAdmit;
+    volatile LONG VaDiagCcOtherRefuse;
+    volatile LONG VaDiagCcLastKernelFlags;
+    volatile LONG VaDiagCcLastKernelNode;
+    volatile LONG VaDiagCcLastKernelPrivSize;
+    volatile LONG VaDiagUptCount;
+    volatile LONG VaDiagUptZeroPageCount;
+    volatile LONG VaDiagUptZeroPageLevel;
+    volatile LONG VaDiagFlushTlbCount;
+    volatile LONG VaDiagTokenCount;
+    volatile LONG VaDiagByteFreeCount;
+    volatile LONG VaDiagLastDmaPtrLow;
+    volatile LONG VaDiagLastDmaSize;
+    volatile LONG VaDiagPagingVirtCount;
+    volatile LONG VaDiagPagingVirtLastFence;
+    volatile LONG VaDiagPagingCompletedCount;
+    volatile LONG VaDiagQcfCount;
+
     /* --- interrupt --- */
     ULONG InterruptMessageNumber;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
@@ -1035,6 +1066,10 @@ VOID AgxwCapturePagingDiagnostics(
 VOID AgxwWritePagingDiagnostics(
     _In_ DEVICE_OBJECT *PhysicalDeviceObject,
     _In_ const struct agxw_paging_diagnostics *Diagnostics);
+VOID AgxwWriteVaInterlockDiagnostics(
+    _In_ DEVICE_OBJECT *PhysicalDeviceObject,
+    _In_ PAGXW_ADAPTER Adapter);
+VOID AgxwVaDiagFlushIfDirty(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwWriteFirstFullStartResult(
     _In_ DEVICE_OBJECT *PhysicalDeviceObject,
     _In_ const struct agxw_full_start_result *Result);

@@ -2129,6 +2129,14 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
      * dxgkrnl owns their exact shape and BuildPagingBuffer already validated
      * and completed the operation. */
     if (pure_paging) {
+        /* VA-interlock triage census: every scheduler paging packet and its
+         * fence, so a missing packet after a zero-page UPDATE_PAGE_TABLE is
+         * distinguishable from a packet whose completion never delivered. */
+        (void)InterlockedIncrement(&Adapter->VaDiagPagingVirtCount);
+        (void)InterlockedExchange(
+            &Adapter->VaDiagPagingVirtLastFence,
+            (LONG)Submit->SubmissionFenceId);
+        (void)InterlockedExchange(&Adapter->VaDiagDirty, 1);
         (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);
         fault = Submit->NodeOrdinal != AGXW_NODE_3D ||
                 Submit->EngineOrdinal != 0u;

@@ -417,3 +417,82 @@ VOID AgxwWriteAscBootTrace(
     }
     ZwClose(key);
 }
+
+/* One-boot VA-interlock triage census.
+ *
+ * The shared AgxwAdmissionTrace record is last-writer-wins and proved
+ * ambiguous under concurrent create traffic.  These are individual REG_DWORD
+ * values under the same device driver key; cumulative counters cannot be
+ * overwritten into ambiguity and two reads (before/after reproducing the
+ * hang) give exact deltas.  PASSIVE only; increments happen elsewhere at any
+ * IRQL, this function is the sole registry toucher. */
+static VOID AgxwVaDiagWriteDword(
+    _In_ HANDLE Key, _In_ PCWSTR Name, _In_ ULONG Value)
+{
+    UNICODE_STRING value_name;
+
+    RtlInitUnicodeString(&value_name, Name);
+    (VOID)ZwSetValueKey(Key, &value_name, 0, REG_DWORD, &Value,
+                        (ULONG)sizeof(Value));
+}
+
+_Use_decl_annotations_
+VOID AgxwWriteVaInterlockDiagnostics(
+    DEVICE_OBJECT *PhysicalDeviceObject, PAGXW_ADAPTER Adapter)
+{
+    HANDLE key = NULL;
+    NTSTATUS status;
+
+    if (PhysicalDeviceObject == NULL || Adapter == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    status = IoOpenDeviceRegistryKey(
+        PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &key);
+    if (!NT_SUCCESS(status)) {
+        return;
+    }
+#define AGXW_VA_DIAG_DWORD(name, field)                                     \
+    AgxwVaDiagWriteDword(                                                   \
+        key, name,                                                          \
+        (ULONG)InterlockedCompareExchange(&Adapter->field, 0, 0))
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcTotal", VaDiagCcTotal);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcSysAdmit", VaDiagCcSystemAdmit);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcSysRefuse", VaDiagCcSystemRefuse);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcNullAdmit", VaDiagCcNullAdmit);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcNullRefuse", VaDiagCcNullRefuse);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcUserAdmit", VaDiagCcUserAdmit);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcOtherRefuse", VaDiagCcOtherRefuse);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcLastKFlags", VaDiagCcLastKernelFlags);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcLastKNode", VaDiagCcLastKernelNode);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCcLastKPriv", VaDiagCcLastKernelPrivSize);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaUptCount", VaDiagUptCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaUptZeroPage", VaDiagUptZeroPageCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaUptZeroPageLevel", VaDiagUptZeroPageLevel);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaFlushTlb", VaDiagFlushTlbCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaTokens", VaDiagTokenCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaByteFree", VaDiagByteFreeCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaLastDmaPtr", VaDiagLastDmaPtrLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaLastDmaSize", VaDiagLastDmaSize);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaPkVirtCount", VaDiagPagingVirtCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaPkVirtLastFence", VaDiagPagingVirtLastFence);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaPkLegacyCount", LegacySubmitDiagEntryCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaPkLegacyLastFence", LegacySubmitDiagFence);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCompleted", VaDiagPagingCompletedCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaLastCompletedFence", LastCompletedFence);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaQcfCount", VaDiagQcfCount);
+#undef AGXW_VA_DIAG_DWORD
+    ZwClose(key);
+}
+
+_Use_decl_annotations_
+VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedExchange(&Adapter->VaDiagDirty, 0) == 0) {
+        return;
+    }
+    AgxwWriteVaInterlockDiagnostics(
+        Adapter->PhysicalDeviceObject, Adapter);
+}

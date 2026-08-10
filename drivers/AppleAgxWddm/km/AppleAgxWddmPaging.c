@@ -32,6 +32,11 @@ C_ASSERT(sizeof(struct agxw_paging_dma_token) == AGXW_PAGING_DMA_TOKEN_SIZE);
 #define AGXW_WDDM_PAGE_SIZE UINT64_C(4096)
 #define AGXW_VA_LIMIT (UINT64_C(1) << AGXW_VA_BITS)
 #define AGXW_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
+/* Honeykrisp's fixed zero-page anchor (agx_abi AGX_ZERO_PAGE_ADDRESS,
+ * 1ull << 32, 16 KiB) -- the first VA-interlock bind of every device open.
+ * Used only by the VA-interlock triage census. */
+#define AGXW_VA_DIAG_ZERO_PAGE_BASE (UINT64_C(1) << 32)
+#define AGXW_VA_DIAG_ZERO_PAGE_SPAN UINT64_C(0x4000)
 
 _Static_assert(sizeof(DXGK_PTE) == 16u, "DXGK_PTE ABI drift");
 _Static_assert(offsetof(DXGK_PTE, Flags) == 0u, "DXGK_PTE.Flags ABI drift");
@@ -2662,7 +2667,39 @@ NTSTATUS AgxwBuildPagingBuffer(
      * no hardware, allocation, or fallible paging work is introduced here. */
     AgxwCompletionNotePagingActivity(adapter);
 
+    /* VA-interlock triage census (successful operations only).  The zero
+     * page anchor at 1ull<<32 is the FIRST bind of every Honeykrisp device
+     * open, so an UPDATE_PAGE_TABLE covering it proves dxgkrnl executed the
+     * deferred UpdateGpuVirtualAddress ops; its absence proves the op was
+     * parked upstream.  Token-vs-byte-free counts expose the "zero emitted
+     * bytes lets dxgmms2 skip SubmitCommand and strand the monitored
+     * fence" hazard documented above. */
+    (VOID)InterlockedExchange(
+        &adapter->VaDiagLastDmaPtrLow,
+        (LONG)(uint32_t)(ULONG_PTR)pBuildPagingBuffer->pDmaBuffer);
+    (VOID)InterlockedExchange(
+        &adapter->VaDiagLastDmaSize, (LONG)pBuildPagingBuffer->DmaSize);
+    if (pBuildPagingBuffer->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE) {
+        uint64_t first_va = (uint64_t)
+            pBuildPagingBuffer->UpdatePageTable.FirstPteVirtualAddress;
+
+        (VOID)InterlockedIncrement(&adapter->VaDiagUptCount);
+        if (first_va >= AGXW_VA_DIAG_ZERO_PAGE_BASE &&
+            first_va < AGXW_VA_DIAG_ZERO_PAGE_BASE +
+                       AGXW_VA_DIAG_ZERO_PAGE_SPAN) {
+            (VOID)InterlockedIncrement(&adapter->VaDiagUptZeroPageCount);
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagUptZeroPageLevel,
+                (LONG)pBuildPagingBuffer->UpdatePageTable.PageTableLevel);
+            (VOID)InterlockedExchange(&adapter->VaDiagDirty, 1);
+        }
+    } else if (pBuildPagingBuffer->Operation == DXGK_OPERATION_FLUSH_TLB) {
+        (VOID)InterlockedIncrement(&adapter->VaDiagFlushTlbCount);
+    }
+
     if (!emit_token || !packet_token_required) {
+        (VOID)InterlockedIncrement(&adapter->VaDiagByteFreeCount);
+        AgxwVaDiagFlushIfDirty(adapter);
         return STATUS_SUCCESS;
     }
 
@@ -2677,6 +2714,8 @@ NTSTATUS AgxwBuildPagingBuffer(
     RtlCopyMemory(pBuildPagingBuffer->pDmaBuffer, &token, sizeof(token));
     pBuildPagingBuffer->pDmaBuffer =
         (UCHAR *)pBuildPagingBuffer->pDmaBuffer + sizeof(token);
+    (VOID)InterlockedIncrement(&adapter->VaDiagTokenCount);
+    AgxwVaDiagFlushIfDirty(adapter);
     /* DmaSize is the input capacity, not an output cursor.  The WDDM paging
      * ABI records consumption solely by advancing pDmaBuffer; Microsoft's
      * render-only and compute-only samples both preserve DmaSize.  Mutating

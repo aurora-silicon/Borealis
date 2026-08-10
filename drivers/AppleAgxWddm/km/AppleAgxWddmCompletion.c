@@ -859,6 +859,10 @@ NTSTATUS AgxwCompletionDrainApplicationRing(PAGXW_ADAPTER Adapter)
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
+    /* PASSIVE choke point on every completion pump: flush the VA-interlock
+     * triage census so DISPATCH-side increments become registry-visible
+     * within one worker pass. */
+    AgxwVaDiagFlushIfDirty(Adapter);
     if (InterlockedCompareExchange(
             &Adapter->ApplicationCompletionDrainOwner, 1, 0) != 0)
         return STATUS_RETRY;
@@ -1011,6 +1015,11 @@ drain_owned:
             (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
             break;
         }
+        /* VA-interlock triage census: this is the exact point a paging
+         * packet's DMA_COMPLETED (or fault terminal) was accepted by
+         * dxgkrnl -- or subsumed by a newer LastCompletedFence. */
+        (void)InterlockedIncrement(&Adapter->VaDiagPagingCompletedCount);
+        (void)InterlockedExchange(&Adapter->VaDiagDirty, 1);
         notified = TRUE;
     }
     (void)InterlockedExchange(&Adapter->LegacySchedulerDrainOwner, 0);
@@ -1364,6 +1373,9 @@ NTSTATUS AgxwSubmitCommand(
     (void)InterlockedExchange(
         &adapter->LegacySubmitDiagFence,
         (LONG)pSubmitCommand->SubmissionFenceId);
+    /* VA-interlock triage census: a legacy paging packet arrival must reach
+     * the registry mirrors (AgxwVaPkLegacy*) within one completion pump. */
+    (void)InterlockedExchange(&adapter->VaDiagDirty, 1);
     valid_paging = pSubmitCommand->Flags.Paging &&
                    pSubmitCommand->NodeOrdinal == 0u &&
                    pSubmitCommand->EngineOrdinal == 0u;
@@ -1406,6 +1418,12 @@ NTSTATUS AgxwQueryCurrentFence(
         pCurrentFence->NodeOrdinal != 0u ||
         pCurrentFence->EngineOrdinal != 0u)
         return STATUS_INVALID_PARAMETER;
+    /* VA-interlock triage census: dxgkrnl polling this DDI while a paging
+     * packet is outstanding is itself evidence of where it thinks the
+     * stall is.  Throttle the registry mirror to every 16th poll so a
+     * tight dxgkrnl polling loop cannot flood the device key. */
+    if ((InterlockedIncrement(&adapter->VaDiagQcfCount) & 0xF) == 1)
+        (void)InterlockedExchange(&adapter->VaDiagDirty, 1);
     /* Flush every retryable completion source that can safely be drained at
      * PASSIVE_LEVEL before taking the scheduler-visible fence snapshot. */
     AgxwCompletionRetryLegacyNotification(adapter);

@@ -8,25 +8,57 @@ render+compute submission, Vulkan/D3D11 UMD) and now embeds the AppleDisplay/DCP
 scanout path so Windows sees **one** adapter. The legacy `AppleAgxGpu`
 (`NTAS0023`) render node is disabled — it stays only as a portable-core producer
 and diagnostic reference.
-**Last updated:** 2026-08-10. **Live build: WDDM 0.1.156.0.**
+**Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.160.0.**
 
 ## One-line status
 
-The whole GPU pipeline runs on hardware — WDDM admits the adapter, DWM/LogonUI
-load our stack, and Vulkan compute+raster and system D3D11 execute correctly.
-**The desktop panel is still black.** The only thing left is display
-*presentation*: Windows never reaches `CommitVidPn`, so nothing scans out.
+ROOT CAUSE UNIFIED (session 2): the black screen, the "no CommitVidPn", and every
+GPU client hanging are **one bug** — Honeykrisp's device-open does
+`D3DKMTUpdateGpuVirtualAddress` on a **VA-interlock context** and waits
+(`WaitForSingleObject`) for that context's **monitored fence** to reach N+1; the
+KMD never signals it. Captured from a live minidump: `vkcompute` AND LogonUI's
+compositor both block at `vulkan_asahi.dll+0x135948/0x13baf8 → ZwWaitForSingleObject`.
+The 7×5 VidPN pivot loop is the **retry echo** of dxgkrnl's commit-prep stalling at
+*idle-the-source* (it must retire LogonUI/DWM's stuck submissions before creating
+the primary), so `commit_calls=0` follows from the same fence. Fix the fence →
+VK + DX11 + DWM/LogonUI compositing + CommitVidPn/scanout all unblock.
+
+## Session-2 progress (this is the live frontier)
+
+- **0.1.157**: UAT-selected per-submit sync; reject absent compute execs. (shipped)
+- **0.1.159**: completion-dispatch fix — deliver DMA_COMPLETED for the non-final
+  submission case (was cancelling→RETRY→wedge); self-sustaining poll drain.
+  **Confirmed on HW: the memory probe now passes end-to-end** (general
+  paging/completion works, incl. MapGpuVirtualAddress). (shipped)
+- **0.1.160**: admit dxgkrnl's dedicated UpdateGpuVA paging-companion CreateContext
+  shape. **FALSIFIED on HW** — vkcompute/LogonUI stack byte-identical; the
+  VA-interlock monitored fence still never signals. (shipped, but not the fix)
+- Display side is **provably consistent**: AgxDiag* live values show
+  DesiredTgtPinned=1, MonitorMatchCount=1 (exact target↔monitor pair), all
+  AddMode SUCCESS — the VidPN is fully pinned/matching; the ONLY gate is the fence.
+- **NEXT**: instrument the KMD UpdateGpuVirtualAddress→BuildPagingBuffer→monitored-
+  fence path (companion CreateContext census; is BuildPagingBuffer(UPDATE_PAGE_TABLE)
+  run for the VA-interlock context; does its DMA_COMPLETED arrive; what fence value
+  is signaled vs the awaited N+1). Fable-5 agent designing it. Then targeted fix.
+- KMD note: `AppleAgxWddmPaging.c:2597` already emits a token so zero-byte paging
+  buffers don't make dxgmms2 skip SubmitCommand and strand the monitored fence —
+  so the DMA_COMPLETED→monitored-fence mechanism is understood; the VA-interlock
+  *context's* completion is the specific gap.
+- Ops: reboot via `abg hv reboot` when VDM DBMa-wedges (HPM VOUT). Diagnose GPU
+  hangs by minidump (`dumpby.ps1` + `parseall.py`/`parsedmp2.py` in the session
+  scratchpad; resolve win32u/ntdll/kernelbase exports for the wait primitive).
 
 ## Current state
 
 | Capability | State |
 | --- | --- |
-| WDDM adapter admission (dxgkrnl) | **Solved.** Unified `AppleAgxWddm` admitted; all 9 hardware/firmware stages pass on cold boot. |
-| GPU memory / paging (VidMm ↔ AGX UAT) | **Solved.** Alloc, residency, GPU-VA map, CPU verify, 4K→16K bridge, repeated-process teardown clean. |
-| Vulkan 1.4 via D3DKMT | **Working.** Compute (4096/4096 exact) and pixel-verified cube raster + render→copy→readback through the installed driver. |
-| D3D11 (registered Windows UMD) | **Working.** MS D3D11 runtime loads our DriverStore UMD, FL 11.0, compute + raster; windowed present ran 240 frames. |
-| DWM / LogonUI on AGX | **Loading our stack.** `LogonUI → d3d11.dll → AuroraD3D11Triton → DXVK → vulkan_asahi` renders. |
-| Accelerated desktop (scanout) | **Blocked — the black screen.** dxgkrnl loops in VidPN/DMM enumeration and never calls `CommitVidPn`. |
+| WDDM adapter admission (dxgkrnl) | **Solved.** Unified `AppleAgxWddm` admitted; 9 stages pass cold. |
+| GPU memory / paging (VidMm ↔ AGX UAT) | **Solved.** Probe passes end-to-end (alloc, residency, MapGpuVA, verify). |
+| GPU submit completion (general) | **Fixed 0.1.159.** DMA_COMPLETED delivered; poll drain self-sustaining. |
+| VA-interlock UpdateGpuVA monitored fence | **THE BLOCKER.** Never signals N+1 → every GPU client hangs at device open. |
+| Vulkan / D3D11 clients | **Blocked** on the fence at device init (vkcompute, DWM/LogonUI all park in WaitForSingleObject). |
+| DWM / LogonUI compositing | **Blocked** on the same fence (LogonUI dcomp thread parked in vulkan_asahi). |
+| Accelerated desktop (scanout / CommitVidPn) | **Blocked** — commit-prep stalls at idle-the-source on the same fence; `commit_calls=0`. |
 
 ## What's already solved (the hard parts)
 

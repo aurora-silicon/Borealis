@@ -30,6 +30,69 @@ static VOID AgxwTraceCreateContext(
     _In_opt_ PAGXW_ADAPTER Adapter, UINT32 Detail, NTSTATUS Status,
     _In_opt_ const DXGKARG_CREATECONTEXT *Args)
 {
+    /* VA-interlock triage census: cumulative per-shape counters that,
+     * unlike the single AgxwAdmissionTrace record below, cannot be
+     * overwritten into ambiguity by later create traffic.  A kernel-owned
+     * shape is either SystemContext-flagged or NULL-private with zero
+     * flags; its exact triple is latched so a refused paging-companion
+     * create is identifiable in one boot.  DxgkDdiCreateContext is
+     * PASSIVE and every call site sits outside AgxwContextLock. */
+    if (Adapter != NULL) {
+        BOOLEAN kernel_shape =
+            Args != NULL &&
+            ((Args->Flags.Value & 0x1u) != 0u ||
+             (Args->Flags.Value == 0u &&
+              Args->pPrivateDriverData == NULL &&
+              Args->PrivateDriverDataSize == 0u));
+
+        if (Detail == 0u) {
+            (VOID)InterlockedIncrement(&Adapter->VaDiagCcTotal);
+        }
+        if (kernel_shape) {
+            (VOID)InterlockedExchange(
+                &Adapter->VaDiagCcLastKernelFlags,
+                (LONG)Args->Flags.Value);
+            (VOID)InterlockedExchange(
+                &Adapter->VaDiagCcLastKernelNode,
+                (LONG)Args->NodeOrdinal);
+            (VOID)InterlockedExchange(
+                &Adapter->VaDiagCcLastKernelPrivSize,
+                (LONG)Args->PrivateDriverDataSize);
+        }
+        switch (Detail) {
+        case 0u:
+            break;
+        case 0x80000001u:
+            (VOID)InterlockedIncrement(&Adapter->VaDiagCcSystemAdmit);
+            break;
+        case 0x80000002u:
+            (VOID)InterlockedIncrement(&Adapter->VaDiagCcNullAdmit);
+            break;
+        case 0x80000000u:
+            (VOID)InterlockedIncrement(&Adapter->VaDiagCcUserAdmit);
+            break;
+        case 3u:
+        case 4u:
+        case 5u:
+            (VOID)InterlockedIncrement(&Adapter->VaDiagCcSystemRefuse);
+            break;
+        case 6u:
+        case 7u:
+        case 8u:
+            if (kernel_shape)
+                (VOID)InterlockedIncrement(&Adapter->VaDiagCcNullRefuse);
+            else
+                (VOID)InterlockedIncrement(&Adapter->VaDiagCcOtherRefuse);
+            break;
+        default:
+            (VOID)InterlockedIncrement(&Adapter->VaDiagCcOtherRefuse);
+            break;
+        }
+        if (Detail != 0u) {
+            (VOID)InterlockedExchange(&Adapter->VaDiagDirty, 1);
+            AgxwVaDiagFlushIfDirty(Adapter);
+        }
+    }
     AgxwWriteAdmissionTrace(
         Adapter != NULL ? Adapter->PhysicalDeviceObject : NULL,
         AGXW_ADMISSION_CREATE_CONTEXT, Detail, Status,
