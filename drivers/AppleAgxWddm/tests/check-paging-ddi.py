@@ -263,7 +263,7 @@ require("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
         "pBuildPagingBuffer->Operation != DXGK_OPERATION_UPDATE_PAGE_TABLE" in live_paging and
         "if (!emit_token || !packet_token_required)" in live_paging and
         "packet_token_required" in live_paging and
-        "(PAGE_SIZE - 1u)" in live_paging and
+        "packet_token_required = TRUE" in live_paging and
         "pBuildPagingBuffer->pDmaBufferPrivateData" not in live_paging and
         "DmaBufferPrivateDataSize" not in live_paging and
         "pBuildPagingBuffer->DmaSize <" in live_paging and
@@ -275,7 +275,10 @@ require("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
             live_paging.index("AgxwPagingLock(adapter);") <
             live_paging.index("RtlCopyMemory(pBuildPagingBuffer->pDmaBuffer, &token"),
         "CPU-virtual paging does not preserve immediate paging-process updates "
-        "while emitting one alignment-delimited scheduler token per packet")
+        "while emitting a scheduler token for every DMA buffer with room "
+        "(unconditional, not alignment-gated: dxgmms2 never rewinds the "
+        "dedicated UpdateGpuVirtualAddress companion buffer, so an "
+        "alignment-delimited token stranded its monitored fence)")
 public_wrapper = live_paging[live_paging.index("NTSTATUS AgxwBuildPagingBuffer"):]
 for forbidden in ("return STATUS_INVALID_PARAMETER;",
                   "return STATUS_INVALID_DEVICE_STATE;",

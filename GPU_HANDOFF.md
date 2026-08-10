@@ -36,10 +36,24 @@ VK + DX11 + DWM/LogonUI compositing + CommitVidPn/scanout all unblock.
 - Display side is **provably consistent**: AgxDiag* live values show
   DesiredTgtPinned=1, MonitorMatchCount=1 (exact target↔monitor pair), all
   AddMode SUCCESS — the VidPN is fully pinned/matching; the ONLY gate is the fence.
-- **NEXT**: instrument the KMD UpdateGpuVirtualAddress→BuildPagingBuffer→monitored-
-  fence path (companion CreateContext census; is BuildPagingBuffer(UPDATE_PAGE_TABLE)
-  run for the VA-interlock context; does its DMA_COMPLETED arrive; what fence value
-  is signaled vs the awaited N+1). Fable-5 agent designing it. Then targeted fix.
+- **0.1.161**: 25 `AgxwVa*` instrumentation counters. **CONFIRMED ROOT CAUSE on HW**:
+  the VA-interlock `UpdateGpuVirtualAddress` PTE updates are CPU-virtual / not
+  4-KiB-aligned → `AgxwBuildPagingBuffer` emits **no token** (`Tokens` +0,
+  `ByteFree` +90 for a vkcompute run) → dxgmms2 skips `SubmitCommand`
+  (`PkVirtCount` +0, `Completed` +0) → the **monitored fence is stranded at 1**
+  while Mesa waits N+1. The companion context IS admitted (`CcSysAdmit=1`), so
+  0.1.160 was fine but not the fix. `AppleAgxWddmPaging.c:2602` `emit_token =
+  pDmaBuffer!=NULL` + the 4-KiB-aligned `packet_token_required` heuristic
+  (L2618) wrongly assumes a CPU UPDATE has "no scheduler fence to acknowledge" —
+  the VA-interlock op DOES carry a monitored fence.
+- **THE FIX (in progress, Fable-5 agent aeeba940)**: make `AgxwBuildPagingBuffer`
+  emit a token for the VA-interlock CPU-virtual UPDATE_PAGE_TABLE buffers so
+  dxgmms2 issues SubmitCommand → paging op completes → dxgkrnl advances the
+  monitored fence to N+1. Must NOT over-emit for the working
+  MapGpuVirtualAddress/MakeResident paths (probe passes; don't regress).
+  Confirm next boot: `Tokens`/`PkVirtCount`/`Completed` advance per bind,
+  `LastCompletedFence` climbs, vkcompute completes, LogonUI leaves the wait,
+  `commit_calls>0`, panel paints. **Do NOT revert the Mesa VA-interlock.**
 - KMD note: `AppleAgxWddmPaging.c:2597` already emits a token so zero-byte paging
   buffers don't make dxgmms2 skip SubmitCommand and strand the monitored fence —
   so the DMA_COMPLETED→monitored-fence mechanism is understood; the VA-interlock

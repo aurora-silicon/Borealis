@@ -595,7 +595,27 @@ Provider    = %ProviderString%
 ; The gate now admits dxgkrnl's exact dedicated-paging shape on both device
 ; classes; both remain non-submittable.  Introduced by the Aug-9 UMD that began
 ; sequencing GPU VA updates on a context (first exercise of this KMD path).
-DriverVer   = 08/10/2026,0.1.160.0
+; 0.1.161.0 adds VA-interlock instrumentation (25 AgxwVa* REG_DWORD counters under
+; the driver key): CreateContext census (companion admit/refuse + last kernel
+; shape), UPDATE_PAGE_TABLE execution incl. the zero-page anchor bind + token vs
+; byte-free accounting, paging-packet submit + DMA_COMPLETED delivery + last
+; completed/queried fence. Read baseline (probe) vs hang (vkcompute) deltas to
+; localize exactly where the UpdateGpuVA->monitored-fence chain breaks. Diagnostic
+; only; behavior unchanged from 0.1.160.
+; 0.1.162.0 THE FIX for the VA-interlock hang (confirmed by 0.1.161 instrumentation):
+; AgxwBuildPagingBuffer emitted a scheduler token only when pDmaBuffer was 4-KiB
+; aligned. dxgmms2 rewinds the adapter-global paging buffer to its base each packet
+; (so MapGpuVirtualAddress/MakeResident's first op is aligned and gets its token --
+; the working probe path), but it reuses ONE persistent CPU-virtual buffer for the
+; dedicated UpdateGpuVirtualAddress companion and never rewinds after a byte-free op
+; (measured: pDmaBuffer stuck at base+8, 0x3FF8 room), so every VA-interlock bind
+; failed the alignment test, went byte-free, dxgmms2 skipped SubmitCommand, and the
+; monitored fence stuck at 1 while Honeykrisp waited N+1 forever -- hanging vkcompute,
+; DX11, DWM/LogonUI compositing, and CommitVidPn's idle-the-source. Fix: emit a token
+; whenever there is a DMA buffer with room (packet_token_required = TRUE), so the
+; paging op is submitted, completes, and dxgkrnl advances the monitored fence.
+; Harmless on the system-queue path (dxgmms2 batches; one SubmitCommand per packet).
+DriverVer   = 08/10/2026,0.1.162.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

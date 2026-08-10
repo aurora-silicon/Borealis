@@ -2608,21 +2608,35 @@ NTSTATUS AgxwBuildPagingBuffer(
             adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER);
     }
     if (emit_token) {
-        /* Microsoft specifies that pDmaBuffer is 4-KiB aligned on the first
-         * BuildPagingBuffer call for a new packet and that each successful
-         * callback advances it past the emitted bytes.  Use that direct wire
-         * invariant as the packet boundary.  dxgmms2 does not guarantee a
-         * private-data allocation for its paging context; requiring one made
-         * the live 0.1.138 path reject UPDATE_PAGE_TABLE before SubmitCommand
-         * and spin on INSUFFICIENT_DMA_BUFFER forever. */
-        packet_token_required =
-            (((ULONG_PTR)pBuildPagingBuffer->pDmaBuffer &
-              (PAGE_SIZE - 1u)) == 0u)
-                ? TRUE
-                : FALSE;
-        if (packet_token_required &&
-            pBuildPagingBuffer->DmaSize <
-                (UINT)sizeof(struct agxw_paging_dma_token)) {
+        /* A non-NULL pDmaBuffer means dxgmms2 intends to submit a scheduler
+         * packet for this operation.  If the buffer carries zero emitted bytes
+         * dxgmms2 skips SubmitCommand, no DMA_COMPLETED is reported, and any
+         * monitored fence attached to that packet is stranded -- exactly the
+         * UpdateGpuVirtualAddress interlock hang.  So every operation that has
+         * a real DMA buffer with room MUST emit at least one byte.
+         *
+         * The earlier heuristic emitted a token only when pDmaBuffer was
+         * 4-KiB aligned, treating alignment as "first op of a fresh packet"
+         * and letting later ops go byte-free.  That invariant holds for the
+         * adapter-global system paging queue -- dxgmms2 rewinds that buffer's
+         * cursor to its 4-KiB base on every new packet, so its first op is
+         * always aligned and gets the one token the packet needs (this is the
+         * working MakeResident / MapGpuVirtualAddress path).  It does NOT hold
+         * for the dedicated UpdateGpuVirtualAddress paging companion: dxgmms2
+         * reuses one persistent CPU-virtual paging buffer for it and never
+         * rewinds the cursor once an op is byte-free, so after the first-ever
+         * token the buffer is presented forever at base+8 -- MEASURED on HW as
+         * LastDmaPtr low bits == 0x008 with LastDmaSize == 0x3FF8 (0x4000-8).
+         * Every VA-interlock bind then failed the alignment test, went
+         * byte-free, and the monitored fence stuck at 1 while Mesa waited for
+         * N+1 forever.  Alignment is therefore not a usable packet boundary;
+         * emit a token whenever there is a buffer with room.  Emitting one per
+         * op on the system-queue path is harmless: dxgmms2 still issues a
+         * single SubmitCommand per packet (it batches the emitted bytes) and
+         * the operation still completes -- the memory probe is unaffected. */
+        packet_token_required = TRUE;
+        if (pBuildPagingBuffer->DmaSize <
+            (UINT)sizeof(struct agxw_paging_dma_token)) {
             return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         }
     }
@@ -2706,8 +2720,10 @@ NTSTATUS AgxwBuildPagingBuffer(
     /* The operation itself is complete in the CPU aliases. Emit one durable
      * no-op token solely to force the legacy paging SubmitCommand boundary;
      * that DDI reports DMA_COMPLETED and lets dxgkrnl advance the monitored
-     * UpdateGpuVirtualAddress fence. Advancing the DMA cursor by eight bytes
-     * makes every later operation in this packet take the byte-free path. */
+     * UpdateGpuVirtualAddress fence. The cursor is advanced by eight bytes so
+     * dxgmms2 accounts the emitted bytes; every buffered operation emits its
+     * own token (a paging buffer that dxgmms2 hands us is one it intends to
+     * submit), so no bind can slip through byte-free and strand the fence. */
     token.magic = AGXW_PAGING_DMA_TOKEN_MAGIC;
     token.version = AGXW_PAGING_DMA_TOKEN_VERSION;
     token.operation = (uint16_t)pBuildPagingBuffer->Operation;
