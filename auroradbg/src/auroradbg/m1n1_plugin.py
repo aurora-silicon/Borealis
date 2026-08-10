@@ -69,6 +69,19 @@ from auroradbg.windows_storage import WindowsStorageHandoff
 auroradbg_storage = WindowsStorageHandoff(hv)
 auroradbg_storage_state = auroradbg_storage.install()
 
+# Print the exact ANS mapping that will be serialized into the guest ADT.  This
+# is deliberately read-only and runs after all handoff installers but before
+# run_guest calls hv.start().
+auroradbg_ans = hv.adt["/arm-io/ans"]
+auroradbg_ans_reg3 = auroradbg_ans.get_reg(3)
+auroradbg_ans_reg9 = auroradbg_ans.get_reg(9)
+print(
+    "J813 ANS guest handoff: "
+    f"secure={'nvme-secure-bar' in auroradbg_ans._properties} "
+    f"reg3={auroradbg_ans_reg3[0]:#x}/{auroradbg_ans_reg3[1]:#x} "
+    f"reg9={auroradbg_ans_reg9[0]:#x}/{auroradbg_ans_reg9[1]:#x}"
+)
+
 from auroradbg.windows_debug_preload import load as load_windows_debug
 
 auroradbg_windows_debug = load_windows_debug(

@@ -115,7 +115,14 @@ class M1N1Builder:
             )
             if initialized.returncode:
                 raise RuntimeError(initialized.stdout + initialized.stderr)
-        command = [str(self.config.python), str(builder), "--output", str(self.output_root)]
+        command = [
+            str(self.config.python),
+            str(builder),
+            "--output",
+            str(self.output_root),
+            "--target-profile",
+            self.target.name,
+        ]
         if jobs is not None:
             command.extend(("--jobs", str(jobs)))
         if validate_only:

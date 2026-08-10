@@ -24,21 +24,39 @@ class J813TargetTests(unittest.TestCase):
     def test_target_selects_merged_m5_sources(self):
         target = TargetSpec.load(self.config())
         self.assertEqual(target.name, "j813")
-        self.assertEqual(target.m1n1_source.name, "m1n1-windows")
+        self.assertEqual(target.m1n1_source.name, "m1n1")
+        self.assertFalse(target.default_usb3_right)
         self.assertEqual(
             target.m1n1_builder.name, "build-j414s-windows-unified.py"
+        )
+        self.assertEqual(
+            target.m1n1_manifest_schema, "aurora.j813.m1n1-unified.v1"
         )
         self.assertEqual(target.mu_manifest_schema, "aurora.j813.mu-profile.v1")
         self.assertEqual(target.mu_firmware_name, "J813MACBOOKAIR2026_EFI.fd")
         self.assertEqual(M1N1Builder(self.config()).target.m1n1_source, target.m1n1_source)
 
-    def test_only_the_visible_uefi_shell_profile_is_enabled(self):
+    def test_visible_shell_and_internal_storage_profiles_are_enabled(self):
         builder = MuBuilder(self.config())
-        self.assertEqual(builder.profiles(), ["uefi-shell-aic"])
+        self.assertEqual(
+            builder.profiles(), ["internal-storage", "uefi-shell-aic"]
+        )
         self.assertEqual(builder.resolve_profile(), "uefi-shell-aic")
         self.assertEqual(
             builder.require_safe_profile("uefi-shell-aic"), "uefi-shell-aic"
         )
+        self.assertEqual(
+            builder.require_safe_profile("internal-storage"), "internal-storage"
+        )
+
+        storage = builder.profile_policy("internal-storage")
+        self.assertTrue(storage["bootable"])
+        self.assertTrue(storage["aic"])
+        self.assertTrue(storage["ans"])
+        self.assertTrue(storage["ans_dxe"])
+        self.assertTrue(storage["ans_block_io"])
+        self.assertTrue(storage["ans_preserve"])
+        self.assertFalse(storage["ans_acpi"])
 
     def _artifacts(self, root: Path) -> tuple[Path, Path]:
         m1n1 = root / "m1n1" / "artifacts"
@@ -52,7 +70,11 @@ class J813TargetTests(unittest.TestCase):
         (m1n1 / "manifest.json").write_text(
             json.dumps(
                 {
-                    "schema": "ntasi.j414s.m1n1-unified.v1",
+                    "schema": "aurora.j813.m1n1-unified.v1",
+                    "target_profile": "j813",
+                    "profile": {
+                        "target": {"board": "J813", "soc": "T8142"},
+                    },
                     "files": {"m1n1.macho": {"sha256": macho_sha}},
                 }
             ),

@@ -100,7 +100,7 @@ class ServiceRecoveryTests(unittest.TestCase):
             service._shutdown_recovery_result["chainload"]["sha256"], "retried"
         )
 
-    def test_chainload_accepts_child_probe_failure_when_managed_proxy_reconnects(self):
+    def test_chainload_rejects_child_failure_before_probing_old_proxy(self):
         service = AuroraService.__new__(AuroraService)
         service.m1n1_builder = Mock()
         service.m1n1_builder.ensure.return_value = {"artifact": {
@@ -119,12 +119,21 @@ class ServiceRecoveryTests(unittest.TestCase):
             returncode=1, stdout="loaded image\n", stderr="final nop timed out\n"
         )
 
-        with patch("auroradbg.service.subprocess.run", return_value=completed):
-            result = service._chainload_latest(wait=False)
+        with patch(
+            "auroradbg.service.subprocess.run", return_value=completed
+        ) as run, self.assertRaisesRegex(
+            RuntimeError, "replacement image was not launched"
+        ):
+            service._chainload_latest(wait=False)
 
-        self.assertEqual(result["m1n1"]["state"], "connected")
-        self.assertIn("new proxy reconnected", result["warning"])
+        self.assertEqual(run.call_args.kwargs["env"]["TMPDIR"], "/tmp")
+        service.m1n1.wait_connected.assert_not_called()
         service.m1n1.resume.assert_called_once_with()
+        self.assertEqual(service.events.publish.call_count, 2)
+        self.assertEqual(
+            service.events.publish.call_args_list[-1].args[0],
+            "target.chainload.failed",
+        )
 
     def test_exact_boot_artifacts_must_be_pinned_as_a_pair(self):
         with self.assertRaisesRegex(ValueError, "requires both"):

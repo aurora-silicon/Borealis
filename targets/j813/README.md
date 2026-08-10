@@ -6,7 +6,7 @@ Silicon` with Aurora's existing build and boot supervisor.
 The current gate is intentionally narrow:
 
 - hardware: MacBook Air M5, `Mac17,3`, board `J813`;
-- m1n1 source: sibling `m1n1-windows`;
+- m1n1 source: sibling `m1n1`;
 - Mu platform: `Platform/MacBookAir2026Pkg`;
 - profile: `uefi-shell-aic`; and
 - expected result: visible UEFI shell or a useful m1n1/Mu trace.

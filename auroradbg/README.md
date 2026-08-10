@@ -41,7 +41,7 @@ vuart_device = "/dev/cu.usbmodem<target-interface-3>"
 
 The default target is `j414s`. For the experimental M5 MacBook Air path, set
 `target = "j813"` in the same table (or export `AURORADBG_TARGET=j813`). That
-target deliberately selects the sibling `m1n1-windows` checkout and the
+target deliberately selects the sibling `m1n1` checkout and the
 `uefi-shell-aic` Mu profile; it does not enable the WinPE/Windows lane yet.
 
 For login-start and crash restart, install the generated per-user LaunchAgent:

@@ -111,6 +111,11 @@ class MuBuilder:
             raise RuntimeError("a safe Mu profile disables the mandatory GPU")
         return profiles
 
+    def profile_policy(self, profile: str) -> dict:
+        """Return a copy of a validated target profile's declarative policy."""
+        self.require_safe_profile(profile)
+        return dict(self._profile_table()[profile])
+
     def resolve_profile(
         self, *, ans=True, wireless=True, xhc2=True, usb3_left=False,
         usb4_left=False,

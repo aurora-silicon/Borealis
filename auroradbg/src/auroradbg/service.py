@@ -1167,6 +1167,10 @@ class AuroraService:
         self.m1n1.suspend()
         env = os.environ.copy()
         env["M1N1DEVICE"] = self.config.proxy_device
+        # Daemons launched from GUI or helper contexts can inherit a transient
+        # TMPDIR that disappears before a later chainload.  clang uses TMPDIR
+        # while assembling the chainload stub, so give it a stable location.
+        env["TMPDIR"] = "/tmp"
         completed = None
         try:
             completed = subprocess.run(
@@ -1184,33 +1188,27 @@ class AuroraService:
             )
         finally:
             self.m1n1.resume()
+        if completed.returncode:
+            detail = (completed.stdout + completed.stderr).strip()
+            self.events.publish("target.chainload.failed", {
+                "status": completed.returncode,
+                "stdout": completed.stdout,
+                "stderr": completed.stderr,
+            }, level="error")
+            raise RuntimeError(
+                f"chainloader exited with status {completed.returncode}; "
+                f"replacement image was not launched\n{detail}"
+            )
         try:
             reconnected = self.m1n1.wait_connected(60)
         except Exception as reconnect_error:
-            if completed is not None and completed.returncode:
-                detail = (completed.stdout + completed.stderr).strip()
-                raise RuntimeError(
-                    f"chainloader exited with status {completed.returncode}; "
-                    f"new proxy did not reconnect: {reconnect_error}\n{detail}"
-                ) from reconnect_error
             raise
-        warning = None
-        if completed.returncode:
-            warning = (
-                f"chainloader exited with status {completed.returncode}, but the "
-                "new proxy reconnected and passed its managed probe"
-            )
-            self.events.publish("target.chainload.warning", {
-                "warning": warning,
-                "stdout": completed.stdout,
-                "stderr": completed.stderr,
-            }, level="warning")
         return {
             "image": str(image),
             "sha256": artifact["files"]["m1n1.macho"]["sha256"],
             "output": completed.stdout,
             "stderr": completed.stderr,
-            "warning": warning,
+            "warning": None,
             "m1n1": reconnected,
         }
 

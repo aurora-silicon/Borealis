@@ -31,6 +31,7 @@ class TargetSpec:
     mu_manifest_schema: str
     mu_firmware_name: str
     default_profile: str
+    default_usb3_right: bool
     required_features: frozenset[str]
     left_usb3_acceptance: AcceptanceCandidate | None
 
@@ -99,6 +100,7 @@ class TargetSpec:
                 "mu_firmware_name", "MACBOOKPROEARLY2023_EFI.fd"
             ),
             default_profile=raw["default_profile"],
+            default_usb3_right=bool(raw.get("default_usb3_right", True)),
             required_features=frozenset(raw.get("required_features", ())),
             left_usb3_acceptance=left_usb3_acceptance,
         )

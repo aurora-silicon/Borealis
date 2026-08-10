@@ -7,11 +7,12 @@
   "mu_build_script": "Tools/build-j813-windows-native.sh",
   "mu_output": "build/m5-air",
   "m1n1_output": "build/m1n1-m5-air",
-  "m1n1_repo": "m1n1-windows",
+  "m1n1_repo": "m1n1",
   "m1n1_builder": "tools/build-j414s-windows-unified.py",
-  "m1n1_manifest_schema": "ntasi.j414s.m1n1-unified.v1",
+  "m1n1_manifest_schema": "aurora.j813.m1n1-unified.v1",
   "mu_manifest_schema": "aurora.j813.mu-profile.v1",
   "mu_firmware_name": "J813MACBOOKAIR2026_EFI.fd",
   "default_profile": "uefi-shell-aic",
+  "default_usb3_right": false,
   "required_features": ["aic"]
 }

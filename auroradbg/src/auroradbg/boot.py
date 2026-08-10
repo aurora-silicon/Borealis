@@ -348,6 +348,7 @@ class BootManager:
         env["M1N1_PYTHON"] = str(self.config.python)
         env["M1N1_DEVICE"] = self.config.proxy_device
         env["MU_UART_DEVICE"] = self.config.vuart_device
+        env["AURORADBG_MU_PROFILE"] = profile or ""
         env["AURORADBG_M1N1_CONTROL_SOCKET"] = str(self.config.control_socket)
         env["AURORADBG_DRIVERS"] = str(self.config.drivers)
         if self.config.usb4_bootkc is not None:
@@ -411,7 +412,7 @@ class BootManager:
         env["WINDOWS_KERNEL_SYMBOL_MODE"] = "public-corroboration"
         xhc2_hidden = bool(profile and profile.endswith("-no-xhc2"))
         if usb3_right is None:
-            usb3_right = not xhc2_hidden
+            usb3_right = self.target.default_usb3_right and not xhc2_hidden
         elif xhc2_hidden:
             # Fail-safe for direct RPC/API callers: a hidden controller must
             # never cause its PHY/PIPE handoff to be armed.
