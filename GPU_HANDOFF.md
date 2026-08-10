@@ -8,7 +8,32 @@ render+compute submission, Vulkan/D3D11 UMD) and now embeds the AppleDisplay/DCP
 scanout path so Windows sees **one** adapter. The legacy `AppleAgxGpu`
 (`NTAS0023`) render node is disabled — it stays only as a portable-core producer
 and diagnostic reference.
-**Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.160.0.**
+**Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.163.0.**
+
+## Session-2 live frontier (READ THIS FIRST — threading a two-sided needle)
+
+The VA-interlock root cause is FOUND and the mechanism proven. The remaining work
+is one paging-token heuristic that must satisfy TWO opposing streams at once:
+- **VA-interlock companion** (Honeykrisp UpdateGpuVirtualAddress): dxgmms2 offers a
+  fresh ~16KB buffer per bind at **base+8** (low bits 0x008, DmaSize 0x3FF8), NEVER
+  4-KiB aligned, each op a single-op packet. It MUST get a scheduler token per op
+  or the monitored fence strands and every GPU client hangs at device open.
+- **Adapter-global system queue** (incl. dxgkrnl's monitored-fence-page residency
+  inside CreateSynchronizationObject): byte-free mid-packet ops complete IMMEDIATELY
+  on the CPU; forcing them into packets hangs CreateSynchronizationObject.
+Oscillation so far: **0.1.162** (token every non-NULL op) → VA-interlock FIXED
+(Tokens 241, fence→105) but CreateSynchronizationObject regressed. **0.1.163**
+(token only on aligned base OR tracked-companion packet) → CreateSynchronizationObject
+OK but VA-interlock re-broke (Tokens=2, fence stuck 1) because the companion is
+never aligned so no track is ever created. Likely each companion bind is a FRESH
+buffer, so detection must be PER-OP signature, not buffer-history: companion packet
+start = cursor low bits == sizeof(token) AND DmaSize == capacity - sizeof(token)
+(full buffer minus the token); system-queue continuation = partially-consumed
+DmaSize. Fable-5 agent aeeba940 iterating on the exact condition. Confirm next boot:
+AgxwVaTokens≈PkVirtCount≈Completed advancing ~1:1/bind, fence climbs, vkcompute
+passes CreateSynchronizationObject AND completes, commit_calls>0. Reboot loop
+(simple): shutdown→5s→`abg vdm reboot`(fallback `abg hv reboot`)→1s→clear launcher
+→`abg boot windows` (retry once on BusyError).
 
 ## One-line status
 
