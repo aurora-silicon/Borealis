@@ -481,6 +481,25 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwVaCompleted", VaDiagPagingCompletedCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaLastCompletedFence", LastCompletedFence);
     AGXW_VA_DIAG_DWORD(L"AgxwVaQcfCount", VaDiagQcfCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaOpMap", VaDiagOpMapCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaOpUnmap", VaDiagOpUnmapCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaOpOther", VaDiagOpOtherCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaOpOtherLastCode", VaDiagOpOtherLastCode);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaBfUptVaLow", VaDiagLastBfUptVaLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaBfUptVaHigh", VaDiagLastBfUptVaHigh);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaBfUptFlags", VaDiagLastBfUptFlags);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaBfUptInfo", VaDiagLastBfUptInfo);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaTokUptVaLow", VaDiagLastTokUptVaLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaTokUptVaHigh", VaDiagLastTokUptVaHigh);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaTokUptFlags", VaDiagLastTokUptFlags);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaTokUptInfo", VaDiagLastTokUptInfo);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaClsCompanion", VaDiagClsCompanionCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaClsGlobal", VaDiagClsGlobalCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaClsUnknown", VaDiagClsUnknownCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaLastCompanionCtx", VaDiagLastCompanionCtxLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaLastGlobalCtx", VaDiagLastGlobalCtxLow);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCompanionTok", VaDiagCompanionTokCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwVaCompanionBf", VaDiagCompanionBfCount);
 #undef AGXW_VA_DIAG_DWORD
     ZwClose(key);
 }

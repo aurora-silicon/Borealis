@@ -2556,157 +2556,97 @@ static NTSTATUS AgxwFlushTlb(
     return STATUS_SUCCESS;
 }
 
+/* Live SystemContext registry: the robust replacement for the per-buffer
+ * address heuristics that preceded it.  DXGKARG_BUILDPAGINGBUFFER.hSystemContext
+ * (d3dkmddi.h, base struct, present at every DDI version) is the driver's own
+ * PAGXW_CONTEXT for the paging stream whose DMA buffer is being built.  The two
+ * streams dxgmms2 drives are distinct contexts on distinct device classes:
+ *
+ *  - UpdateGpuVirtualAddress companion: a SystemContext admitted on an ORDINARY
+ *    user device (SystemContext && !Device->SystemDevice).  Its packet
+ *    completion is what advances the caller's monitored fence, so EVERY op must
+ *    emit a token -- a byte-free op lets dxgmms2 skip SubmitCommand and strands
+ *    the fence at N forever (the Honeykrisp device-open / vkcompute hang).
+ *
+ *  - Adapter-global paging context: a SystemContext on the SYSTEM paging device
+ *    (SystemContext && Device->SystemDevice).  dxgkrnl completes its byte-free
+ *    packets inline on the CPU and waits synchronously on that immediate
+ *    completion (CreateSynchronizationObject fence-storage residency); forcing
+ *    those through the scheduler wedged 0.1.162.  Keep the 0.1.161-proven
+ *    aligned-packet-start rule: only a fresh 4-KiB-aligned start tokens.
+ *
+ * All three routines run under DeviceLock (Create/DestroyContext via
+ * AgxwContextLock; BuildPagingBuffer via AgxwPagingLock -- the same push lock),
+ * so the set is never observed mid-mutation and a classified pointer is never
+ * dereferenced (classification is stored at register time). */
+typedef enum _AGXW_PCTX_CLASS {
+    AGXW_PCTX_UNKNOWN = 0,
+    AGXW_PCTX_COMPANION,
+    AGXW_PCTX_GLOBAL
+} AGXW_PCTX_CLASS;
+
 /* DeviceLock must be held. */
-static PAGXW_PAGING_BUFFER_TRACK AgxwPagingFindBufferTrackLocked(
-    PAGXW_ADAPTER Adapter, ULONG_PTR BufferEnd)
+static AGXW_PCTX_CLASS AgxwPagingClassifyContextLocked(
+    PAGXW_ADAPTER Adapter, PVOID Context)
 {
     ULONG index;
 
-    for (index = 0u; index < AGXW_PAGING_BUFFER_TRACK_CAPACITY; index++) {
-        PAGXW_PAGING_BUFFER_TRACK track =
-            &Adapter->PagingBufferTracks[index];
-
-        if (track->InUse && track->BufferEnd == BufferEnd) {
-            return track;
+    if (Context == NULL) {
+        return AGXW_PCTX_UNKNOWN;
+    }
+    for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
+        if (Adapter->PagingCtxReg[index].Context == Context) {
+            return Adapter->PagingCtxReg[index].IsCompanion
+                       ? AGXW_PCTX_COMPANION
+                       : AGXW_PCTX_GLOBAL;
         }
     }
-    return NULL;
+    return AGXW_PCTX_UNKNOWN;
 }
 
-/* DeviceLock must be held.  Decide whether this operation must consume
- * scheduler-visible DMA bytes.
- *
- * The rule is deliberately asymmetric between dxgmms2's two CPU-virtual
- * paging streams (both MEASURED on hardware):
- *
- *  - An op whose first available byte is 4-KiB aligned starts a fresh packet
- *    at a buffer base; it gets the packet's token.  This is the 0.1.161
- *    behavior the adapter-global paging queue and the memory probe were
- *    proven against.
- *
- *  - The UpdateGpuVirtualAddress companion is NEVER aligned -- not even on
- *    its first op of the boot.  MEASURED every boot: each of its packets is
- *    presented at base+8 (cursor page offset exactly
- *    AGXW_PAGING_DMA_TOKEN_SIZE) with the whole buffer behind it
- *    (DmaSize 0x3FF8 = 0x4000 - 8, so cursor offset + DmaSize rounds to a
- *    page multiple).  0.1.163 keyed track creation on an aligned first
- *    packet and therefore never tracked the companion at all: every bind
- *    went byte-free again and the monitored fence re-stranded at 1.  An
- *    UNTRACKED op carrying this exact fresh-single-op-packet signature IS a
- *    companion packet start -- whether dxgmms2 reuses one persistent buffer
- *    (later packets then also match the tracked packet-start rule) or hands
- *    a fresh buffer per bind (each bind arrives untracked and re-matches
- *    this signature): token it.  A system-queue continuation cannot forge
- *    the signature from the untracked state: its packet began with an
- *    aligned op that created the track, so its follow-on ops resolve
- *    through the tracked rules below.
- *
- *  - Any other unaligned op on an untracked buffer is a continuation of a
- *    packet whose token (if any) was already emitted, or a packet dxgmms2
- *    completes immediately on the CPU when it stays byte-free.  It must
- *    remain byte-free: forcing every such op into a scheduler packet
- *    (0.1.162) regressed dxgkrnl paths that wait synchronously on immediate
- *    paging (CreateSynchronizationObject fence-storage residency).
- *
- *  - An unaligned op on a TRACKED buffer: a new packet is recognized by the
- *    recorded packet-start rewind point (base+8 for the companion, packet
- *    after packet), or by any cursor that is not the expected in-packet
- *    continuation; each such packet must emit its own token or dxgmms2
- *    skips SubmitCommand and the monitored fence attached to the packet is
- *    stranded at N forever.  In-packet continuations (cursor == the
- *    expected continuation, != the packet-start point) stay byte-free. */
-static BOOLEAN AgxwPagingPacketNeedsTokenLocked(
-    PAGXW_ADAPTER Adapter, ULONG_PTR DmaCursor, UINT DmaCapacity)
+_Use_decl_annotations_
+VOID AgxwPagingRegisterSystemContextLocked(
+    PAGXW_ADAPTER Adapter, PVOID Context, BOOLEAN IsCompanion)
 {
-    PAGXW_PAGING_BUFFER_TRACK track;
+    ULONG index;
 
-    if ((DmaCursor & (PAGE_SIZE - 1u)) == 0u) {
-        return TRUE;
+    if (Adapter == NULL || Context == NULL) {
+        return;
     }
-    track = AgxwPagingFindBufferTrackLocked(
-        Adapter, DmaCursor + DmaCapacity);
-    if (track == NULL) {
-        /* Fresh single-op packet signature (the UpdateGpuVirtualAddress
-         * companion): the whole page-rounded buffer is still behind the cursor.
-         * dxgmms2 reserves a small header at the buffer base whose size is
-         * version-dependent -- MEASURED at both base+8 and base+16 -- so this
-         * must NOT key on a fixed offset (== token size was wrong; the
-         * companion arrived at base+16 with DmaSize 0x3FF0 and went byte-free).
-         * A system-queue mid-packet op can never reach this branch: its packet
-         * began with an aligned op that created a track, so it is never
-         * untracked-and-unaligned here.  We are already past the aligned check
-         * above, so DmaCursor is non-aligned; keying on the page-rounding whole
-         * capacity uniquely identifies a brand-new companion packet. */
-        return ((DmaCursor + DmaCapacity) & (PAGE_SIZE - 1u)) == 0u &&
-               DmaCapacity >= (UINT)PAGE_SIZE;
+    for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
+        if (Adapter->PagingCtxReg[index].Context == Context) {
+            Adapter->PagingCtxReg[index].IsCompanion = IsCompanion;
+            return;
+        }
     }
-    return DmaCursor == track->PacketStart ||
-           DmaCursor != track->Continuation;
+    if (Adapter->PagingCtxRegCount < AGXW_PAGING_CTX_REG_CAP) {
+        Adapter->PagingCtxReg[Adapter->PagingCtxRegCount].Context = Context;
+        Adapter->PagingCtxReg[Adapter->PagingCtxRegCount].IsCompanion =
+            IsCompanion;
+        Adapter->PagingCtxRegCount++;
+    }
+    /* Overflow (>AGXW_PAGING_CTX_REG_CAP live SystemContexts) leaves the newest
+     * unclassified; classify then returns UNKNOWN -> the aligned-start rule,
+     * the safe conservative default. */
 }
 
-/* DeviceLock must be held.  Record the outcome of a SUCCESSFUL operation so
- * the next call can classify its cursor.  Only token-emitting buffers are
- * tracked; a buffer that never earns a token keeps 0.1.161's byte-free
- * immediate-completion semantics untouched. */
-static VOID AgxwPagingTrackCommitLocked(
-    PAGXW_ADAPTER Adapter, ULONG_PTR DmaCursor, UINT DmaCapacity,
-    BOOLEAN TokenEmitted)
+_Use_decl_annotations_
+VOID AgxwPagingUnregisterSystemContextLocked(
+    PAGXW_ADAPTER Adapter, PVOID Context)
 {
-    const ULONG_PTR buffer_end = DmaCursor + DmaCapacity;
-    PAGXW_PAGING_BUFFER_TRACK track =
-        AgxwPagingFindBufferTrackLocked(Adapter, buffer_end);
+    ULONG index;
 
-    if (track == NULL) {
-        ULONG index;
-        PAGXW_PAGING_BUFFER_TRACK oldest = NULL;
-
-        if (!TokenEmitted) {
-            return;
-        }
-        for (index = 0u; index < AGXW_PAGING_BUFFER_TRACK_CAPACITY;
-             index++) {
-            PAGXW_PAGING_BUFFER_TRACK candidate =
-                &Adapter->PagingBufferTracks[index];
-
-            if (!candidate->InUse) {
-                oldest = candidate;
-                break;
-            }
-            if (oldest == NULL ||
-                (LONG)(candidate->LastSeen - oldest->LastSeen) < 0) {
-                oldest = candidate;
-            }
-        }
-        /* Evicting the least-recently-seen entry can only lose a stale or
-         * idle buffer: a live companion re-touches its track on every bind,
-         * a fresh-buffer-per-bind companion never needs its old tracks, and
-         * a mis-evicted persistent one re-earns its track through the
-         * untracked fresh-packet signature on its next bind. */
-        if (oldest == NULL) {
-            return;
-        }
-        track = oldest;
-        RtlZeroMemory(track, sizeof(*track));
-        track->BufferEnd = buffer_end;
-        track->InUse = TRUE;
-        /* The packet-start rewind point.  An aligned birth retains its token
-         * bytes (packets re-present at base+8); an unaligned companion birth
-         * is ALREADY at the persistent base+8 packet-start cursor. */
-        track->PacketStart =
-            (DmaCursor & (PAGE_SIZE - 1u)) == 0u
-                ? DmaCursor + AGXW_PAGING_DMA_TOKEN_SIZE
-                : DmaCursor;
-    } else if (TokenEmitted &&
-               (DmaCursor & (PAGE_SIZE - 1u)) != 0u &&
-               DmaCursor != track->PacketStart &&
-               DmaCursor != track->Continuation) {
-        /* dxgmms2 rewound to a new low-water: adopt it as the packet-start
-         * cursor so steady-state packets keep matching. */
-        track->PacketStart = DmaCursor;
+    if (Adapter == NULL || Context == NULL) {
+        return;
     }
-    track->Continuation =
-        DmaCursor + (TokenEmitted ? AGXW_PAGING_DMA_TOKEN_SIZE : 0u);
-    track->LastSeen = ++Adapter->PagingBufferTrackClock;
+    for (index = 0u; index < Adapter->PagingCtxRegCount; index++) {
+        if (Adapter->PagingCtxReg[index].Context == Context) {
+            Adapter->PagingCtxReg[index] =
+                Adapter->PagingCtxReg[Adapter->PagingCtxRegCount - 1u];
+            Adapter->PagingCtxRegCount--;
+            return;
+        }
+    }
 }
 
 static NTSTATUS AgxwPagingFailClosed(
@@ -2741,6 +2681,7 @@ NTSTATUS AgxwBuildPagingBuffer(
     struct agxw_paging_dma_token token;
     BOOLEAN emit_token;
     BOOLEAN packet_token_required = FALSE;
+    AGXW_PCTX_CLASS pctx = AGXW_PCTX_UNKNOWN;
     NTSTATUS status;
 
     if (adapter == NULL || pBuildPagingBuffer == NULL) {
@@ -2750,6 +2691,31 @@ NTSTATUS AgxwBuildPagingBuffer(
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return AgxwPagingFailClosed(
             adapter, NULL, STATUS_INVALID_DEVICE_STATE);
+    }
+
+    /* Per-operation census (IRQL-safe increments).  Runs BEFORE any FailClosed
+     * or the switch so a rejected operation is still recorded.  UPDATE_PAGE_
+     * TABLE / FLUSH_TLB are counted in the success path; MAP/UNMAP and any
+     * unexpected operation code are counted here so the exact operation mix
+     * dxgmms2 sends for the interlock is visible. */
+    switch (pBuildPagingBuffer->Operation) {
+    case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
+        (VOID)InterlockedIncrement(&adapter->VaDiagOpMapCount);
+        break;
+    case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
+        (VOID)InterlockedIncrement(&adapter->VaDiagOpUnmapCount);
+        break;
+    case DXGK_OPERATION_UPDATE_PAGE_TABLE:
+    case DXGK_OPERATION_FLUSH_TLB:
+        break; /* counted in the success path below */
+    default:
+        (VOID)InterlockedIncrement(&adapter->VaDiagOpOtherCount);
+        (VOID)InterlockedExchange(
+            &adapter->VaDiagOpOtherLastCode,
+            (LONG)pBuildPagingBuffer->Operation);
+        (VOID)InterlockedExchange(&adapter->VaDiagDirty, 1);
+        AgxwVaDiagFlushIfDirty(adapter);
+        break;
     }
 
     /* Ordinary CPU-virtual work needs a non-empty scheduler packet. With zero
@@ -2773,39 +2739,52 @@ NTSTATUS AgxwBuildPagingBuffer(
             adapter, pBuildPagingBuffer, STATUS_DEVICE_NOT_READY);
     }
     if (emit_token) {
-        /* A paging packet that consumes zero DMA bytes is completed by
-         * dxgmms2 immediately on the CPU with no SubmitCommand -- which is
-         * required behavior for the adapter-global paging queue (dxgkrnl
-         * waits synchronously on that immediate completion inside
-         * CreateSynchronizationObject's fence-storage residency; forcing it
-         * through the scheduler wedged 0.1.162), and fatal behavior for the
-         * dedicated UpdateGpuVirtualAddress companion, whose monitored-fence
-         * signal is attached to the SUBMITTED packet (a byte-free packet
-         * strands the fence at N forever -- the 0.1.161 device-open hang;
-         * its buffer never re-aligns: MEASURED persistently at base+8 with
-         * DmaSize 0x3FF8).  AgxwPagingPacketNeedsTokenLocked separates the
-         * two by per-buffer packet tracking: aligned packet starts and every
-         * packet on a token-tracked (companion) buffer emit one token; all
-         * other operations stay byte-free and complete immediately. */
-        packet_token_required = AgxwPagingPacketNeedsTokenLocked(
-            adapter,
-            (ULONG_PTR)pBuildPagingBuffer->pDmaBuffer,
-            pBuildPagingBuffer->DmaSize);
+        BOOLEAN aligned =
+            (((ULONG_PTR)pBuildPagingBuffer->pDmaBuffer) &
+             (PAGE_SIZE - 1u)) == 0u;
+
+        /* Classify the paging stream by its own context handle (the semantic
+         * bit, not an address heuristic).  The UpdateGpuVirtualAddress
+         * companion (SystemContext on an ordinary user device) must token
+         * EVERY op so its packet submits and the monitored fence advances; a
+         * byte-free companion op strands the fence at N forever (the device-
+         * open / vkcompute hang).  The adapter-global paging context
+         * (SystemContext on the system paging device) keeps the 0.1.161-proven
+         * aligned-packet-start rule -- dxgkrnl completes its byte-free packets
+         * inline and waits on them synchronously, so forcing them through the
+         * scheduler wedged CreateSynchronizationObject (0.1.162).  An unknown
+         * handle falls back to the conservative aligned-start rule. */
+        pctx = AgxwPagingClassifyContextLocked(
+            adapter, pBuildPagingBuffer->hSystemContext);
+        if (pctx == AGXW_PCTX_COMPANION) {
+            (VOID)InterlockedIncrement(&adapter->VaDiagClsCompanionCount);
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastCompanionCtxLow,
+                (LONG)(uint32_t)(ULONG_PTR)pBuildPagingBuffer->hSystemContext);
+        } else if (pctx == AGXW_PCTX_GLOBAL) {
+            (VOID)InterlockedIncrement(&adapter->VaDiagClsGlobalCount);
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastGlobalCtxLow,
+                (LONG)(uint32_t)(ULONG_PTR)pBuildPagingBuffer->hSystemContext);
+        } else {
+            (VOID)InterlockedIncrement(&adapter->VaDiagClsUnknownCount);
+        }
+
+        packet_token_required =
+            (pctx == AGXW_PCTX_COMPANION) ? TRUE : aligned;
+
         if (packet_token_required &&
             pBuildPagingBuffer->DmaSize <
                 (UINT)sizeof(struct agxw_paging_dma_token)) {
-            if ((((ULONG_PTR)pBuildPagingBuffer->pDmaBuffer) &
-                 (PAGE_SIZE - 1u)) == 0u) {
-                /* Aligned packet start with no room: ask for a bigger buffer
-                 * (0.1.161-proven retriable path). */
+            if (pctx == AGXW_PCTX_COMPANION || aligned) {
+                /* Never strand a companion, and keep the aligned-start
+                 * retriable path: ask dxgmms2 for a larger buffer. */
                 AgxwPagingUnlock(adapter);
                 return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
             }
-            /* Unaligned with no room: degrade to byte-free rather than
-             * looping on INSUFFICIENT_DMA_BUFFER -- that counter-invisible
-             * retry spin is the 0.1.162 CreateSynchronizationObject hang.
-             * The companion always presents a nearly-whole buffer, so this
-             * degrade can never strand an interlock bind. */
+            /* Unaligned continuation on a non-companion stream with no room:
+             * degrade to byte-free rather than looping on
+             * INSUFFICIENT_DMA_BUFFER (the 0.1.162 spin). */
             packet_token_required = FALSE;
         }
     }
@@ -2832,16 +2811,6 @@ NTSTATUS AgxwBuildPagingBuffer(
         break;
     }
 
-    if (NT_SUCCESS(status) && emit_token) {
-        /* Commit cursor expectations only for an operation that will really
-         * consume (or byte-free-continue) this buffer; a failed operation
-         * emits nothing and must not move the packet ledger. */
-        AgxwPagingTrackCommitLocked(
-            adapter,
-            (ULONG_PTR)pBuildPagingBuffer->pDmaBuffer,
-            pBuildPagingBuffer->DmaSize,
-            packet_token_required);
-    }
     AgxwPagingUnlock(adapter);
     if (!NT_SUCCESS(status)) {
         return AgxwPagingFailClosed(adapter, pBuildPagingBuffer, status);
@@ -2869,7 +2838,43 @@ NTSTATUS AgxwBuildPagingBuffer(
         uint64_t first_va = (uint64_t)
             pBuildPagingBuffer->UpdatePageTable.FirstPteVirtualAddress;
 
+        UINT upt_flags = *(const UINT *)
+            (const void *)&pBuildPagingBuffer->UpdatePageTable.Flags;
+        LONG upt_info =
+            ((LONG)pBuildPagingBuffer->UpdatePageTable.PageTableLevel << 24) |
+            ((LONG)pBuildPagingBuffer->UpdatePageTable.UpdateMode << 16) |
+            (pBuildPagingBuffer->UpdatePageTable.hAllocation != NULL
+                 ? 0x100 : 0) |
+            (pBuildPagingBuffer->UpdatePageTable.hProcess != NULL ? 0x1 : 0);
+
         (VOID)InterlockedIncrement(&adapter->VaDiagUptCount);
+        /* Capture the distinguisher fields split by the token decision.  The
+         * companion's stranded op lands in the byte-free slot; the residency
+         * op that must stay byte-free lands there too -- comparing their VA /
+         * flags / level / mode / alloc / process reveals a robust rule to
+         * replace the fragile alignment heuristic. */
+        if (emit_token && packet_token_required) {
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastTokUptVaLow, (LONG)(uint32_t)first_va);
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastTokUptVaHigh,
+                (LONG)(uint32_t)(first_va >> 32));
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastTokUptFlags, (LONG)upt_flags);
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastTokUptInfo, upt_info);
+        } else {
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastBfUptVaLow, (LONG)(uint32_t)first_va);
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastBfUptVaHigh,
+                (LONG)(uint32_t)(first_va >> 32));
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastBfUptFlags, (LONG)upt_flags);
+            (VOID)InterlockedExchange(
+                &adapter->VaDiagLastBfUptInfo, upt_info);
+        }
+        (VOID)InterlockedExchange(&adapter->VaDiagDirty, 1);
         if (first_va >= AGXW_VA_DIAG_ZERO_PAGE_BASE &&
             first_va < AGXW_VA_DIAG_ZERO_PAGE_BASE +
                        AGXW_VA_DIAG_ZERO_PAGE_SPAN) {
@@ -2885,8 +2890,16 @@ NTSTATUS AgxwBuildPagingBuffer(
 
     if (!emit_token || !packet_token_required) {
         (VOID)InterlockedIncrement(&adapter->VaDiagByteFreeCount);
+        if (pctx == AGXW_PCTX_COMPANION) {
+            /* Should stay at ~0 once the rule holds: a byte-free companion op
+             * strands its monitored fence. */
+            (VOID)InterlockedIncrement(&adapter->VaDiagCompanionBfCount);
+        }
         AgxwVaDiagFlushIfDirty(adapter);
         return STATUS_SUCCESS;
+    }
+    if (pctx == AGXW_PCTX_COMPANION) {
+        (VOID)InterlockedIncrement(&adapter->VaDiagCompanionTokCount);
     }
 
     /* The operation itself is complete in the CPU aliases. Emit one durable

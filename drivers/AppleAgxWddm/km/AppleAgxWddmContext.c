@@ -333,6 +333,13 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
         context->RuntimeHandle = runtime_handle;
         context->SystemContext = TRUE;
         device->SystemContextCount++;
+        /* Register this SystemContext so BuildPagingBuffer can classify its
+         * hSystemContext without dereferencing it.  The UpdateGpuVirtualAddress
+         * companion lives on the ordinary user device (!SystemDevice) and must
+         * token every paging op; the adapter-global paging context lives on the
+         * system paging device and keeps the aligned-start rule. */
+        AgxwPagingRegisterSystemContextLocked(
+            adapter, context, device->SystemDevice ? FALSE : TRUE);
         AgxwContextUnlock(adapter);
 
         /* CPU-virtual paging writes every descriptor synchronously. The
@@ -540,6 +547,7 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
             return STATUS_INVALID_HANDLE;
         }
         context->Device->SystemContextCount--;
+        AgxwPagingUnregisterSystemContextLocked(adapter, context);
         context->Magic = 0u;
         context->Adapter = NULL;
         context->Device = NULL;

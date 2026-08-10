@@ -641,7 +641,18 @@ Provider    = %ProviderString%
 ; on the whole page-rounded buffer being behind the cursor (DmaCapacity page-rounds,
 ; >= PAGE_SIZE), matching any dxgmms2 header size; a tracked system-queue mid-packet
 ; op can never reach it.
-DriverVer   = 08/10/2026,0.1.165.0
+; 0.1.166.0 REPLACES all address-alignment heuristics (0.1.162-0.1.165 each failed
+; on hardware) with the semantic signal: DXGKARG_BUILDPAGINGBUFFER.hSystemContext is
+; the driver's own PAGXW_CONTEXT for the paging stream. The UpdateGpuVirtualAddress
+; companion is a SystemContext on an ORDINARY user device (token EVERY op so its
+; packet submits and the monitored fence advances); the adapter-global paging context
+; is a SystemContext on the SYSTEM paging device (byte-free/aligned-start, else
+; CreateSynchronizationObject residency wedges). SystemContexts are registered in a
+; DeviceLock-protected adapter set at Create/DestroyContext; BuildPagingBuffer
+; classifies hSystemContext against it without dereferencing. The old per-buffer track
+; table + fresh-packet signature are deleted. Adds hSystemContext-classification census
+; (AgxwVaCls*/AgxwVaCompanion{Tok,Bf}) to confirm the two streams on hardware.
+DriverVer   = 08/10/2026,0.1.166.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

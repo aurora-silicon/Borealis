@@ -301,6 +301,11 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
  * preserving VidMm's immediate completion). */
 #define AGXW_PAGING_BUFFER_TRACK_CAPACITY 32u
 
+/* Live SystemContext registry capacity.  One adapter-global paging context
+ * plus one UpdateGpuVirtualAddress companion per rendering device; 64 covers
+ * many concurrent GPU clients with margin. */
+#define AGXW_PAGING_CTX_REG_CAP 64u
+
 typedef struct _AGXW_PAGING_BUFFER_TRACK {
     ULONG_PTR BufferEnd;    /* pDmaBuffer + DmaSize: stable buffer identity */
     ULONG_PTR Continuation; /* expected cursor of the next in-packet op */
@@ -991,6 +996,55 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG VaDiagPagingCompletedCount;
     volatile LONG VaDiagQcfCount;
 
+    /* Per-operation census + UPDATE_PAGE_TABLE distinguisher capture.  This
+     * driver negotiates WDDM 2.0 (static-asserted), so the monitored fence
+     * Mesa's VA-interlock waits on signals via paging-packet COMPLETION
+     * (DMA_COMPLETED), not the WDDM 2.2+ SIGNAL_MONITORED_FENCE op.  The open
+     * question is what reliably separates the companion's byte-free UPT ops
+     * (must emit a token so the packet submits and the fence signals) from the
+     * CreateSynchronizationObject residency ops (must stay byte-free).  Capture
+     * the VA / flags / allocation / process of the last byte-free vs last
+     * tokened UPT so a robust rule can replace the address-alignment heuristic.
+     * OpOther catches any unexpected operation code dxgmms2 sends. */
+    volatile LONG VaDiagOpMapCount;
+    volatile LONG VaDiagOpUnmapCount;
+    volatile LONG VaDiagOpOtherCount;
+    volatile LONG VaDiagOpOtherLastCode;
+    volatile LONG VaDiagLastBfUptVaLow;
+    volatile LONG VaDiagLastBfUptVaHigh;
+    volatile LONG VaDiagLastBfUptFlags;
+    volatile LONG VaDiagLastBfUptInfo;    /* (level<<24)|(mode<<16)|hasAlloc<<8|hasProc */
+    volatile LONG VaDiagLastTokUptVaLow;
+    volatile LONG VaDiagLastTokUptVaHigh;
+    volatile LONG VaDiagLastTokUptFlags;
+    volatile LONG VaDiagLastTokUptInfo;
+
+    /* hSystemContext classification census (DeviceLock-serialized paths, but
+     * counted with interlocked ops so a concurrent PASSIVE reader is safe).
+     * DXGKARG_BUILDPAGINGBUFFER.hSystemContext is the driver's own
+     * PAGXW_CONTEXT for the paging stream: the UpdateGpuVirtualAddress
+     * companion is a SystemContext on an ORDINARY user device (token every op
+     * so the packet submits and its monitored fence advances); the adapter-
+     * global paging context is a SystemContext on the SYSTEM paging device
+     * (keep byte-free / aligned-start, else CreateSynchronizationObject wedges).
+     * Companion{Tok,Bf} should read Companion≈Tok, Bf≈0 once the rule holds. */
+    volatile LONG VaDiagClsCompanionCount;
+    volatile LONG VaDiagClsGlobalCount;
+    volatile LONG VaDiagClsUnknownCount;
+    volatile LONG VaDiagLastCompanionCtxLow;
+    volatile LONG VaDiagLastGlobalCtxLow;
+    volatile LONG VaDiagCompanionTokCount;
+    volatile LONG VaDiagCompanionBfCount;
+
+    /* Live SystemContext registry (DeviceLock).  Register/unregister at
+     * Create/DestroyContext; BuildPagingBuffer classifies hSystemContext
+     * against this set without ever dereferencing a possibly-freed context. */
+    struct {
+        PVOID Context;
+        BOOLEAN IsCompanion;
+    } PagingCtxReg[AGXW_PAGING_CTX_REG_CAP];
+    ULONG PagingCtxRegCount;
+
     /* --- interrupt --- */
     ULONG InterruptMessageNumber;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
@@ -1230,6 +1284,14 @@ NTSTATUS AgxwBuildPagingBuffer(
     _Inout_ DXGKARG_BUILDPAGINGBUFFER *pBuildPagingBuffer);
 NTSTATUS AgxwInitializePagingState(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwDestroyPagingState(_Inout_ PAGXW_ADAPTER Adapter);
+/* Live SystemContext registry maintenance.  Both must be called with
+ * DeviceLock held (Create/DestroyContext hold it via AgxwContextLock, which is
+ * the same push lock BuildPagingBuffer takes via AgxwPagingLock). */
+VOID AgxwPagingRegisterSystemContextLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ PVOID Context,
+    _In_ BOOLEAN IsCompanion);
+VOID AgxwPagingUnregisterSystemContextLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ PVOID Context);
 /* DeviceLock must be held after all devices/VMs for ProcessHandle are gone. */
 VOID AgxwReleasePageTableShadowsForProcessLocked(
     _Inout_ PAGXW_ADAPTER Adapter,

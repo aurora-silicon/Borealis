@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PAGING = (ROOT / "km" / "AppleAgxWddmPaging.c").read_text()
 DRIVER = (ROOT / "km" / "AppleAgxWddm.c").read_text()
+CONTEXT = (ROOT / "km" / "AppleAgxWddmContext.c").read_text()
 HEADER = (ROOT / "km" / "AppleAgxWddm.h").read_text()
 CORE = (ROOT / "core" / "agxw_paging.c").read_text()
 BUILD = (ROOT / "build-macos.sh").read_text()
@@ -262,8 +263,11 @@ require("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
         "emit_token = pBuildPagingBuffer->pDmaBuffer != NULL" in live_paging and
         "pBuildPagingBuffer->Operation != DXGK_OPERATION_UPDATE_PAGE_TABLE" in live_paging and
         "if (!emit_token || !packet_token_required)" in live_paging and
-        "packet_token_required = AgxwPagingPacketNeedsTokenLocked(" in live_paging and
-        "packet_token_required = TRUE" not in live_paging and
+        "pctx = AgxwPagingClassifyContextLocked(" in live_paging and
+        "pBuildPagingBuffer->hSystemContext);" in live_paging and
+        "(pctx == AGXW_PCTX_COMPANION) ? TRUE : aligned;" in live_paging and
+        "AgxwPagingPacketNeedsTokenLocked(" not in live_paging and
+        "AgxwPagingTrackCommitLocked(" not in PAGING and
         "pBuildPagingBuffer->pDmaBufferPrivateData" not in live_paging and
         "DmaBufferPrivateDataSize" not in live_paging and
         "pBuildPagingBuffer->DmaSize <" in live_paging and
@@ -272,55 +276,50 @@ require("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
         "pBuildPagingBuffer->DmaSize -= (UINT)sizeof(token);" not in live_paging and
         "DmaSize is the input capacity" in live_paging and
         live_paging.index("AgxwPagingLock(adapter);") <
-            live_paging.index("packet_token_required = AgxwPagingPacketNeedsTokenLocked(") <
+            live_paging.index("pctx = AgxwPagingClassifyContextLocked(") <
             live_paging.index("pBuildPagingBuffer->DmaSize <") <
-            live_paging.index("AgxwPagingTrackCommitLocked(") <
             live_paging.index("RtlCopyMemory(pBuildPagingBuffer->pDmaBuffer, &token"),
-        "CPU-virtual paging does not emit exactly one scheduler token per "
-        "submitting packet (aligned packet starts plus every packet on the "
-        "tracked never-realigning UpdateGpuVirtualAddress companion buffer) "
-        "while keeping all other operations byte-free for VidMm's immediate "
-        "CPU completion")
-# The per-buffer packet tracker is the narrow discriminator between dxgmms2's
-# two CPU-virtual paging streams: the adapter-global queue (byte-free ops are
-# completed immediately on the CPU -- CreateSynchronizationObject residency
-# waits on this) and the dedicated UpdateGpuVirtualAddress companion (its
-# monitored fence is signaled only when the packet is SUBMITTED, and its
-# buffer is presented persistently unaligned at base+8).
-require("AGXW_PAGING_BUFFER_TRACK_CAPACITY" in HEADER and
-        "AGXW_PAGING_BUFFER_TRACK PagingBufferTracks[" in HEADER and
-        "ULONG_PTR BufferEnd;" in HEADER and
-        "ULONG_PTR Continuation;" in HEADER and
-        "ULONG_PTR PacketStart;" in HEADER,
-        "per-buffer paging-packet tracking state is absent from the adapter")
-tracker = PAGING[
-    PAGING.index("static PAGXW_PAGING_BUFFER_TRACK AgxwPagingFindBufferTrackLocked"):
+        "CPU-virtual paging does not token every UpdateGpuVirtualAddress "
+        "companion packet (classified by hSystemContext) while keeping the "
+        "adapter-global stream byte-free on the aligned-start rule for VidMm's "
+        "immediate CPU completion")
+# The discriminator between dxgmms2's two CPU-virtual paging streams is the
+# semantic context identity, not an address heuristic:
+# DXGKARG_BUILDPAGINGBUFFER.hSystemContext is the driver's own PAGXW_CONTEXT.
+# The companion is a SystemContext on an ordinary user device (token every op
+# so its packet submits and the monitored fence advances); the adapter-global
+# paging context is a SystemContext on the system paging device (byte-free /
+# aligned-start, else CreateSynchronizationObject residency wedges).
+require("AGXW_PAGING_CTX_REG_CAP" in HEADER and
+        "PagingCtxReg[" in HEADER and
+        "BOOLEAN IsCompanion;" in HEADER and
+        "ULONG PagingCtxRegCount;" in HEADER,
+        "the live SystemContext registry is absent from the adapter")
+classifier = PAGING[
+    PAGING.index("static AGXW_PCTX_CLASS AgxwPagingClassifyContextLocked"):
     PAGING.index("static NTSTATUS AgxwPagingFailClosed")]
-require("(DmaCursor & (PAGE_SIZE - 1u)) == 0u" in tracker and
-        "DmaCursor == track->PacketStart ||" in tracker and
-        "DmaCursor != track->Continuation" in tracker and
-        "((DmaCursor + DmaCapacity) & (PAGE_SIZE - 1u)) == 0u" in tracker and
-        "DmaCapacity >= (UINT)PAGE_SIZE" in tracker and
-        "ExAllocatePool" not in tracker,
-        "the token decision does not combine the aligned packet-start rule, "
-        "the untracked fresh-single-op-packet companion signature (the whole "
-        "page-rounding capacity is still behind the cursor -- keyed on that "
-        "alone, NOT a fixed base offset, because dxgmms2's reserved buffer "
-        "header is version-dependent (measured base+8 and base+16); the "
-        "companion is NEVER aligned so track creation must not require an "
-        "aligned birth), tracked-companion packet recognition, and "
-        "allocation-free tracking")
-# A token-required op with no room must never spin on
-# INSUFFICIENT_DMA_BUFFER from an unaligned cursor: that counter-invisible
-# retry loop is the 0.1.162 NtGdiDdDDICreateSynchronizationObject hang.
+require("AGXW_PCTX_COMPANION" in classifier and
+        "AGXW_PCTX_GLOBAL" in classifier and
+        ".IsCompanion" in classifier and
+        ".Context == Context" in classifier and
+        "ExAllocatePool" not in classifier,
+        "the context classifier does not resolve hSystemContext against the "
+        "live registry (no dereference, no allocation)")
+require("AgxwPagingRegisterSystemContextLocked(" in CONTEXT and
+        "AgxwPagingUnregisterSystemContextLocked(" in CONTEXT and
+        "device->SystemDevice ? FALSE : TRUE" in CONTEXT,
+        "SystemContexts are not registered/unregistered with their companion "
+        "classification at Create/DestroyContext")
+# A token-required op with no room must never spin on INSUFFICIENT_DMA_BUFFER
+# from an unaligned non-companion cursor: that counter-invisible retry loop is
+# the 0.1.162 NtGdiDdDDICreateSynchronizationObject hang.  A companion or an
+# aligned start instead asks for a larger buffer (never strands a fence).
 require("            packet_token_required = FALSE;" in live_paging and
+        "pctx == AGXW_PCTX_COMPANION || aligned" in live_paging and
         live_paging.index("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;") <
         live_paging.index("            packet_token_required = FALSE;"),
-        "an unaligned token-required op with insufficient room does not "
-        "degrade to byte-free")
-require("RtlZeroMemory(Adapter->PagingBufferTracks," in PAGING and
-        "Adapter->PagingBufferTrackClock = 0u;" in PAGING,
-        "paging-buffer tracks are not reset with adapter paging state")
+        "an unaligned non-companion token-required op with insufficient room "
+        "does not degrade to byte-free")
 public_wrapper = live_paging[live_paging.index("NTSTATUS AgxwBuildPagingBuffer"):]
 for forbidden in ("return STATUS_INVALID_PARAMETER;",
                   "return STATUS_INVALID_DEVICE_STATE;",
@@ -330,4 +329,4 @@ for forbidden in ("return STATUS_INVALID_PARAMETER;",
     require(forbidden not in public_wrapper,
             f"BuildPagingBuffer leaks fatal public status: {forbidden}")
 
-print("paging-ddi: OK (37 checks)")
+print("paging-ddi: OK (hSystemContext token contract)")
