@@ -2391,6 +2391,17 @@ NTSTATUS AgxwSubmitCommandVirtual(
         adapter, &source, &view, &preflight->plan);
     if (!NT_SUCCESS(status))
         goto unlock;
+    /* Full-coverage gather: the plan-named syncs above only cover the CDM
+     * stream, USC first range and sampler/helper pages.  A dispatch also
+     * dereferences Mesa's root/descriptor/uniform BOs (holding the input and
+     * output GPU addresses), the input data, and shader code past the first
+     * range -- all reached indirectly and NOT in the plan.  0.1.157 stopped
+     * syncing those, so the GPU walked valid streams into stale zero shadow and
+     * hung with no completion.  Restore full coverage so every bound CPU byte is
+     * in the GPU-visible shadow before publication. */
+    status = AgxwSyncAllocationsToShadowLocked(adapter);
+    if (!NT_SUCCESS(status))
+        goto unlock;
     AgxwSubmitDiagCapturePlanLocked(
         adapter, &source, &view, &preflight->plan);
 

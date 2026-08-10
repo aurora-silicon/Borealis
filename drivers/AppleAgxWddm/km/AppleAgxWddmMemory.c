@@ -32,6 +32,9 @@
 #define AGXW_ALLOCATION_SHADOW_RETRIES 4u
 #define AGXW_ALLOCATION_SHADOW_WAIT_100NS \
     (-(LONGLONG)5 * 1000 * 1000 * 10)
+/* Cap the shadow-submission acquire so a never-completing GPU dispatch fails
+ * the DDI (STATUS_IO_TIMEOUT) instead of wedging the node forever.  3 x 5s. */
+#define AGXW_ALLOCATION_SHADOW_WAIT_MAX_ATTEMPTS 3u
 /* AGX physical apertures never exceed 48 bits; matches AppleAgxWddmPaging.c
  * and the AGXW_SUBMIT_ variant in AppleAgxWddmSubmit.c. */
 #define AGXW_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
@@ -886,10 +889,67 @@ NTSTATUS AgxwSyncAllocationsForCpuLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwSyncAllocationsToShadowLocked(PAGXW_ADAPTER Adapter)
+{
+    AGXW_ALLOCATION *allocation;
+
+    /* Full-coverage source->shadow gather before a submit.  0.1.157 narrowed
+     * submit-time syncing to only the plan-named ranges (CDM stream, USC/shader
+     * first range, sampler/helper pages).  Everything a dispatch reaches
+     * INDIRECTLY -- Mesa's root/descriptor/uniform BOs that hold the input and
+     * output buffer GPU addresses, the input data, shader code past the first
+     * synced range -- was left as stale zero-filled shadow, so the CDM walked a
+     * valid stream into zeroed indirection and the GPU hung mid-dispatch with no
+     * completion (vkcompute output stayed poison).  Restore full coverage: copy
+     * every bound, non-gpu-dirty page of every live allocation into its 16 KiB
+     * shadow so the GPU sees the CPU's current bytes.  gpu_dirty pages are the
+     * GPU's own authoritative writes and are skipped (the copy helper also
+     * guards this).  Runs under DeviceLock, which protects AllocationList. */
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (allocation = Adapter->AllocationList; allocation != NULL;
+         allocation = allocation->Next) {
+        SIZE_T page_index;
+
+        if (!AgxwAllocationValid(allocation, Adapter)) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        for (page_index = 0u;
+             page_index < allocation->ShadowPageCount; page_index++) {
+            struct ntasi_agx_bo_shadow_page *page =
+                &allocation->ShadowPages[page_index];
+            NTSTATUS status;
+
+            /* Only fully-bound pages have a gathered 4x4 KiB source set; an
+             * unbound or partially-bound page has nothing to gather yet. */
+            if (page->bound == 0u ||
+                page->source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES) {
+                continue;
+            }
+            if (page->gpu_dirty != 0u) {
+                continue;
+            }
+            status = AgxwMemoryCopySourceToShadowPageLocked(
+                Adapter, allocation, page_index);
+            if (!NT_SUCCESS(status)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->AllocationShadowSyncFailures);
+                return status;
+            }
+            (VOID)InterlockedIncrement(
+                &Adapter->AllocationShadowFullSyncPages);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
 {
     LARGE_INTEGER timeout;
     NTSTATUS status;
+    ULONG attempts = 0u;
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_PARAMETER;
@@ -908,6 +968,20 @@ NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
         if (InterlockedCompareExchange(
                 &Adapter->AllocationShadowSubmissionOwned, 1, 0) == 0) {
             return STATUS_SUCCESS;
+        }
+        /* Bound the acquire.  If a prior submission's GPU work never completes
+         * it pins ownership forever; without a cap this loop blocks every later
+         * submit at PASSIVE on dxgkrnl's scheduler thread and wedges the
+         * serialized node (and the whole guest -- observed while iterating the
+         * compute-execution stall).  Fail the DDI after a bounded interval so
+         * the system stays live and re-triggering no longer needs a hardware
+         * reboot.  Only a genuine wait timeout counts toward the cap; a signaled
+         * event lost to a CAS race just retries. */
+        if (status == STATUS_TIMEOUT &&
+            ++attempts >= AGXW_ALLOCATION_SHADOW_WAIT_MAX_ATTEMPTS) {
+            (VOID)InterlockedIncrement(
+                &Adapter->AllocationShadowSubmissionTimeouts);
+            return STATUS_IO_TIMEOUT;
         }
     }
 }

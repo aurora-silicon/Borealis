@@ -596,6 +596,8 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 AllocationShadowCopyInBytes;
     volatile LONG64 AllocationShadowCopyOutBytes;
     volatile LONG AllocationShadowSyncFailures;
+    volatile LONG AllocationShadowFullSyncPages;
+    volatile LONG AllocationShadowSubmissionTimeouts;
     UCHAR AllocationShadowStaging[NTASI_AGX_BO_UAT_PAGE_SIZE];
     KEVENT AllocationShadowSubmissionEvent;
     volatile LONG AllocationShadowSubmissionOwned;
@@ -1235,6 +1237,8 @@ NTSTATUS AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(
 NTSTATUS AgxwSyncAllocationsForCpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ BOOLEAN LastOutstandingSubmission);
+/* Full-coverage source->shadow gather before a submit (DeviceLock held). */
+NTSTATUS AgxwSyncAllocationsToShadowLocked(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwAcquireAllocationShadowSubmission(
     _Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwReleaseAllocationShadowSubmission(

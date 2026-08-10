@@ -500,6 +500,10 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwVaLastGlobalCtx", VaDiagLastGlobalCtxLow);
     AGXW_VA_DIAG_DWORD(L"AgxwVaCompanionTok", VaDiagCompanionTokCount);
     AGXW_VA_DIAG_DWORD(L"AgxwVaCompanionBf", VaDiagCompanionBfCount);
+    AGXW_VA_DIAG_DWORD(L"AgxwShadowFullSyncPages", AllocationShadowFullSyncPages);
+    AGXW_VA_DIAG_DWORD(L"AgxwShadowSubmitTimeouts",
+                      AllocationShadowSubmissionTimeouts);
+    AGXW_VA_DIAG_DWORD(L"AgxwShadowSyncFailures", AllocationShadowSyncFailures);
 #undef AGXW_VA_DIAG_DWORD
     ZwClose(key);
 }

@@ -652,7 +652,17 @@ Provider    = %ProviderString%
 ; classifies hSystemContext against it without dereferencing. The old per-buffer track
 ; table + fresh-packet signature are deleted. Adds hSystemContext-classification census
 ; (AgxwVaCls*/AgxwVaCompanion{Tok,Bf}) to confirm the two streams on hardware.
-DriverVer   = 08/10/2026,0.1.166.0
+; 0.1.167.0 fixes the GPU compute-execution hang (Fable-5 diagnosis). 0.1.157 narrowed
+; submit-time source->shadow syncing to plan-named ranges only, so a dispatch's INDIRECT
+; working set (Mesa root/descriptor/uniform BOs holding the in/out buffer addresses, input
+; data, shader past the first range) reached the GPU as stale zero shadow -> CDM walked
+; valid streams into zeroed indirection -> GPU hung mid-dispatch, no completion (vkcompute
+; output stayed 0xdeadbeef). AgxwSyncAllocationsToShadowLocked now gathers EVERY bound
+; non-gpu-dirty page before publication (restores pre-0.1.157 coverage; zero-copy UMA
+; rework is the follow-up). Also bounds AgxwAcquireAllocationShadowSubmission (was an
+; unbounded wait that wedged the whole guest when a dispatch never completed) to 3x5s ->
+; STATUS_IO_TIMEOUT. New diag: AgxwShadowFullSyncPages/SubmitTimeouts/SyncFailures.
+DriverVer   = 08/10/2026,0.1.167.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
