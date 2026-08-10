@@ -262,8 +262,8 @@ require("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
         "emit_token = pBuildPagingBuffer->pDmaBuffer != NULL" in live_paging and
         "pBuildPagingBuffer->Operation != DXGK_OPERATION_UPDATE_PAGE_TABLE" in live_paging and
         "if (!emit_token || !packet_token_required)" in live_paging and
-        "packet_token_required" in live_paging and
-        "packet_token_required = TRUE" in live_paging and
+        "packet_token_required = AgxwPagingPacketNeedsTokenLocked(" in live_paging and
+        "packet_token_required = TRUE" not in live_paging and
         "pBuildPagingBuffer->pDmaBufferPrivateData" not in live_paging and
         "DmaBufferPrivateDataSize" not in live_paging and
         "pBuildPagingBuffer->DmaSize <" in live_paging and
@@ -271,14 +271,43 @@ require("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
         "AgxwCompletionNotePagingActivity(adapter);" in live_paging and
         "pBuildPagingBuffer->DmaSize -= (UINT)sizeof(token);" not in live_paging and
         "DmaSize is the input capacity" in live_paging and
-        live_paging.index("pBuildPagingBuffer->DmaSize <") <
-            live_paging.index("AgxwPagingLock(adapter);") <
+        live_paging.index("AgxwPagingLock(adapter);") <
+            live_paging.index("packet_token_required = AgxwPagingPacketNeedsTokenLocked(") <
+            live_paging.index("pBuildPagingBuffer->DmaSize <") <
+            live_paging.index("AgxwPagingTrackCommitLocked(") <
             live_paging.index("RtlCopyMemory(pBuildPagingBuffer->pDmaBuffer, &token"),
-        "CPU-virtual paging does not preserve immediate paging-process updates "
-        "while emitting a scheduler token for every DMA buffer with room "
-        "(unconditional, not alignment-gated: dxgmms2 never rewinds the "
-        "dedicated UpdateGpuVirtualAddress companion buffer, so an "
-        "alignment-delimited token stranded its monitored fence)")
+        "CPU-virtual paging does not emit exactly one scheduler token per "
+        "submitting packet (aligned packet starts plus every packet on the "
+        "tracked never-realigning UpdateGpuVirtualAddress companion buffer) "
+        "while keeping all other operations byte-free for VidMm's immediate "
+        "CPU completion")
+# The per-buffer packet tracker is the narrow discriminator between dxgmms2's
+# two CPU-virtual paging streams: the adapter-global queue (byte-free ops are
+# completed immediately on the CPU -- CreateSynchronizationObject residency
+# waits on this) and the dedicated UpdateGpuVirtualAddress companion (its
+# monitored fence is signaled only when the packet is SUBMITTED, and its
+# buffer is presented persistently unaligned at base+8).
+require("AGXW_PAGING_BUFFER_TRACK_CAPACITY" in HEADER and
+        "AGXW_PAGING_BUFFER_TRACK PagingBufferTracks[" in HEADER and
+        "ULONG_PTR BufferEnd;" in HEADER and
+        "ULONG_PTR Continuation;" in HEADER and
+        "ULONG_PTR PacketStart;" in HEADER,
+        "per-buffer paging-packet tracking state is absent from the adapter")
+tracker = PAGING[
+    PAGING.index("static PAGXW_PAGING_BUFFER_TRACK AgxwPagingFindBufferTrackLocked"):
+    PAGING.index("static NTSTATUS AgxwPagingFailClosed")]
+require("(DmaCursor & (PAGE_SIZE - 1u)) == 0u" in tracker and
+        "DmaCursor == track->PacketStart ||" in tracker and
+        "DmaCursor != track->Continuation" in tracker and
+        "if (track == NULL) {\n        return FALSE;\n    }" in tracker and
+        "AGXW_PAGING_DMA_TOKEN_SIZE" in tracker and
+        "ExAllocatePool" not in tracker,
+        "the token decision does not combine the aligned packet-start rule "
+        "with tracked-companion packet recognition, byte-free untracked "
+        "continuation, and allocation-free tracking")
+require("RtlZeroMemory(Adapter->PagingBufferTracks," in PAGING and
+        "Adapter->PagingBufferTrackClock = 0u;" in PAGING,
+        "paging-buffer tracks are not reset with adapter paging state")
 public_wrapper = live_paging[live_paging.index("NTSTATUS AgxwBuildPagingBuffer"):]
 for forbidden in ("return STATUS_INVALID_PARAMETER;",
                   "return STATUS_INVALID_DEVICE_STATE;",

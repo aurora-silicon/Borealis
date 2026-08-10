@@ -278,6 +278,37 @@ typedef struct _AGXW_PAGE_TABLE_SHADOW {
     BOOLEAN InUse;
 } AGXW_PAGE_TABLE_SHADOW, *PAGXW_PAGE_TABLE_SHADOW;
 
+/* Per-DMA-buffer paging-packet tracking (DeviceLock).
+ *
+ * dxgmms2 runs two kinds of CPU-virtual paging buffer against this driver,
+ * MEASURED on hardware in 0.1.161/0.1.162:
+ *
+ *  - the adapter-global paging queue presents byte-free/aligned packets whose
+ *    operations VidMm completes immediately on the CPU when no DMA bytes are
+ *    consumed (this immediate path is what CreateSynchronizationObject's
+ *    fence-storage residency and the memory probe depend on); and
+ *  - the dedicated UpdateGpuVirtualAddress paging companion reuses ONE
+ *    persistent buffer whose packet-start cursor never re-aligns (it is
+ *    presented at base+8 for every packet after the first), and whose
+ *    monitored-fence signal is attached to the SUBMITTED scheduler packet --
+ *    a byte-free packet there is never submitted and strands the fence.
+ *
+ * Each tracked buffer is identified by its stable end pointer
+ * (pDmaBuffer + DmaSize).  Only buffers that have emitted a token are
+ * tracked; on them the recorded packet-start rewind point and the expected
+ * in-packet continuation cursor distinguish "first operation of a new packet"
+ * (token required) from "further operation of the current packet" (byte-free,
+ * preserving VidMm's immediate completion). */
+#define AGXW_PAGING_BUFFER_TRACK_CAPACITY 32u
+
+typedef struct _AGXW_PAGING_BUFFER_TRACK {
+    ULONG_PTR BufferEnd;    /* pDmaBuffer + DmaSize: stable buffer identity */
+    ULONG_PTR Continuation; /* expected cursor of the next in-packet op */
+    ULONG_PTR PacketStart;  /* observed persistent packet-start rewind point */
+    ULONG LastSeen;         /* rolling clock for least-recently-seen reuse */
+    BOOLEAN InUse;
+} AGXW_PAGING_BUFFER_TRACK, *PAGXW_PAGING_BUFFER_TRACK;
+
 typedef struct _AGXW_DISPLAY_ALLOCATION_VIEW {
     HANDLE Allocation;
     uint64_t Size;
@@ -587,6 +618,12 @@ typedef struct _AGXW_ADAPTER {
     PAGXW_PAGE_TABLE_SHADOW PageTableShadows;
     ULONG PageTableShadowCapacity;
     ULONG PageTableShadowCount;
+    /* Token-emitting paging-buffer identities (DeviceLock).  Bounds the
+     * per-packet scheduler token to the buffers that need it -- see
+     * AGXW_PAGING_BUFFER_TRACK. */
+    AGXW_PAGING_BUFFER_TRACK PagingBufferTracks[
+        AGXW_PAGING_BUFFER_TRACK_CAPACITY];
+    ULONG PagingBufferTrackClock;
     volatile LONG PagingPoisoned;
     /* BuildPagingBuffer may publicly return only SUCCESS, ALLOCATION_BUSY or
      * INSUFFICIENT_DMA_BUFFER. Preserve the first/latest internal refusal for

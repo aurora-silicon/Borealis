@@ -615,7 +615,16 @@ Provider    = %ProviderString%
 ; whenever there is a DMA buffer with room (packet_token_required = TRUE), so the
 ; paging op is submitted, completes, and dxgkrnl advances the monitored fence.
 ; Harmless on the system-queue path (dxgmms2 batches; one SubmitCommand per packet).
-DriverVer   = 08/10/2026,0.1.162.0
+; 0.1.163.0 narrows 0.1.162: the blanket per-op token regressed dxgkrnl's
+; CreateSynchronizationObject (its monitored-fence-page residency relies on VidMm
+; completing byte-free system-queue paging immediately on the CPU; forcing those
+; into scheduler packets wedged it). Now a 32-entry paging-buffer tracking table
+; emits ONE token per PACKET: when the cursor is 4-KiB aligned (system queue +
+; the companion's first packet) OR when a tracked buffer starts a new packet at
+; its persistent base+8 rewind point (the never-realigning UpdateGpuVirtualAddress
+; companion). Untracked unaligned ops stay byte-free -> immediate CPU completion
+; restored. Keeps the VA-interlock fence advancing; un-regresses CreateSyncObject.
+DriverVer   = 08/10/2026,0.1.163.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
