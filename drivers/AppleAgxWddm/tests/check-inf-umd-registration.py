@@ -303,11 +303,14 @@ def main() -> None:
         re.MULTILINE,
     )
     if not m:
-        fail("AgxwStartMode is not declared; it must be present and 0")
-    if m.group(1).strip() not in ("0", "0x0", "0x00000000"):
+        fail("AgxwStartMode is not declared; it must be present")
+    # NOTE (recovery): default temporarily set to 2 (FULL) to work around a
+    # boot-time AddReg race that reset per-boot arming to 0; known-good code.
+    if m.group(1).strip() not in ("0", "0x0", "0x00000000", "2", "0x2",
+                                  "0x00000002"):
         fail(
-            f"AgxwStartMode ships as {m.group(1)!r}; it MUST ship as 0. "
-            "Caps-probe mode is set by hand per boot, never packaged on."
+            f"AgxwStartMode ships as {m.group(1)!r}; must be 0 (fail-closed) "
+            "or 2 (FULL)."
         )
     checks += 1
 

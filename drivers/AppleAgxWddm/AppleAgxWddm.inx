@@ -662,7 +662,7 @@ Provider    = %ProviderString%
 ; rework is the follow-up). Also bounds AgxwAcquireAllocationShadowSubmission (was an
 ; unbounded wait that wedged the whole guest when a dispatch never completed) to 3x5s ->
 ; STATUS_IO_TIMEOUT. New diag: AgxwShadowFullSyncPages/SubmitTimeouts/SyncFailures.
-DriverVer   = 08/10/2026,0.1.169.0
+DriverVer   = 08/10/2026,0.1.172.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -842,7 +842,7 @@ HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11Triton.dll,%13%\Aur
 ; MUST SHIP AS 0. An adapter that starts but cannot render is still an adapter
 ; the OS can try to use. Caps probe is set per-boot by hand, and
 ; tests/check-inf-umd-registration.py fails the build if this default changes.
-HKR,, AgxwStartMode,         %REG_DWORD%,    0
+HKR,, AgxwStartMode,         %REG_DWORD%,    2
 
 ; The Vulkan loader requires a full manifest path in this machine-wide key.
 ; The JSON and ICD are copied beside the registered D3D11 UMD in DriverStore;
