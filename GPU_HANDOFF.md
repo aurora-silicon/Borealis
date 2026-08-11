@@ -10,6 +10,27 @@ scanout path so Windows sees **one** adapter. The legacy `AppleAgxGpu`
 and diagnostic reference.
 **Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.163.0.**
 
+## Session-3 UPDATE-4 (CORRECTION): FAILED_POST_START was StartMode=0, NOT a 0.1.168 code bug
+
+DECISIVE: after reverting to 0.1.167, IT ALSO showed CM_PROB_FAILED_POST_START --
+but 0.1.167 started fine earlier this session. Scanning the class key found
+`AgxwStartMode was=0` (INF ships fail-closed 0). ROOT CAUSE of ALL the FAILED_POST_START
+this session: the deploy/revert scripts arm StartMode=2 via DEVPKEY_Device_Driver
+BEFORE the cold boot, so they arm the CURRENTLY-bound (old) driver's class key; after
+cold boot the NEW driver binds a DIFFERENT/fresh class key still at StartMode=0 ->
+fail-closed -> FAILED_POST_START. So 0.1.168 (zero-copy) was very likely NEVER a code
+regression -- it just never had StartMode=2 on its own key (consistent with ZcLeaf
+counters never running: fail-closed stops before paging).
+FIX for the deploy process: arm StartMode by SCANNING all Display class subkeys for
+AgxwStartMode and setting 2 (works pre- or post-boot, hits whatever key the new driver
+uses), e.g. Get-ChildItem the class GUID, Set-ItemProperty AgxwStartMode=2 where present.
+Watch the stray `0002"` bogus key (reg-quoting artifact) -- harmless.
+NEXT SESSION: re-arm via scan, reboot 0.1.167 to a working GPU; then REDEPLOY 0.1.168
+(zero-copy) and arm via scan -> it should start and the zero-copy vkcompute round-trip
+becomes the real test (expect correct output, ZcLeaf64K>0, ZcLeaf4K=0). The zero-copy
+architecture is most likely fine; only the arming was wrong. (Superseding UPDATE-3's
+"regression confirmed" conclusion.)
+
 ## Session-3 UPDATE-3: 0.1.168 regression CONFIRMED (clean-boot retry also FAILED_POST_START)
 
 Two independent clean VDM-reset boots both give AGX CM_PROB_FAILED_POST_START ->
