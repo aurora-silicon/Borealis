@@ -16,11 +16,28 @@
 #      terminates somewhere the loader accepts, and
 #   3. sets the BCD testsigning flag on the loader object.
 #
-# PnP binding is done through CriticalDeviceDatabase rather than a driver-store
-# install, because DISM does not exist on macOS.  CDDB is the documented way to
-# bind a service to a hardware id before the driver store is consulted, which is
-# exactly the WinPE case.  The KMDF binding is explicit for the same reason: the
-# INF's KmdfService directive is normally processed by the co-installer, so the
+# PnP binding cannot go through the driver store, because DISM does not exist on
+# macOS.  Two registry paths are written instead:
+#
+#   CriticalDeviceDatabase, which is the documented way to bind a service to a
+#   hardware id before the driver store is consulted, and
+#
+#   the devnode's own Enum key, pre-seeded with Service and ClassGUID.
+#
+# The Enum seed is the one that actually works, and it is not redundant.  A
+# CDDB-only image was measured on hardware: ACPI\NTAS0050\0 enumerated fine but
+# came up `service=<none> problem=28` (CM_PROB_FAILED_INSTALL), AppleMtpHid.sys
+# never appeared in the loaded-module list, and the DockChannel RX FIFO m1n1
+# hands over still read exactly the 1032 bytes m1n1 left in it -- nothing in the
+# guest had touched the hardware at all.  A stock Setup boot.wim ships no
+# CriticalDeviceDatabase key whatsoever, so nothing in this image binds that way
+# and there is no working entry to copy the shape from.  Pre-seeding Enum writes
+# the end state CDDB is supposed to produce, so it does not depend on whether or
+# when PnP consults CDDB, and it needs no INF, no catalog and no driver store --
+# only the .sys signature, which steps 1-3 above already cover.
+#
+# The KMDF binding is explicit for the same reason: the INF's KmdfService
+# directive is normally processed by the co-installer, so the
 # Parameters\Wdf\KmdfLibraryVersion value has to be written by hand here.
 #
 # The source image is never modified in place.
@@ -50,6 +67,12 @@ root_cer=$cert_dir/OEM_Root_CA_2017.cer
 
 # Hardware id from MTP.asl's _HID and the class from AppleMtpHid.inf.
 hardware_id='ACPI#NTAS0050'
+# The same device as an Enum path.  The instance id comes from MTP.asl's
+# _UID (Zero), and hardware agrees: the live devnode is ACPI\NTAS0050\0.
+acpi_enumerator='ACPI'
+acpi_hid='NTAS0050'
+acpi_instance='0'
+device_desc='Apple MTP keyboard and multitouch transport'
 class_guid='{4D36E97D-E325-11CE-BFC1-08002BE10318}'
 service_name='AppleMtpHid'
 kmdf_version='1.33'
@@ -217,6 +240,49 @@ hive_commands=$work_dir/hives/mtp-input.hivex
     print -r -- "string:$service_name"
     print -r -- 'ClassGUID'
     print -r -- "string:$class_guid"
+    # Pre-seed the devnode itself.  ACPI.sys recreates this key when it
+    # enumerates the device, but PnP keeps an existing Service/ClassGUID pair
+    # and calls that driver's AddDevice instead of hunting for a driver, which
+    # is the whole point -- it is the state a successful CDDB match would have
+    # written.  ConfigFlags must be 0: any CONFIGFLAG_REINSTALL/FAILEDINSTALL
+    # bit sends PnP back to the driver store that this image does not have.
+    print -r -- 'cd \ControlSet001\Enum'
+    enum_path=''
+    for enum_key in "$acpi_enumerator" "$acpi_hid" "$acpi_instance"; do
+        if ! printf 'cd \\ControlSet001\\Enum\\%s\nquit\n' \
+            "${enum_path:+$enum_path\\}$enum_key" | \
+            hivexsh "$system_hive" >/dev/null 2>&1; then
+            print -r -- "add $enum_key"
+        fi
+        print -r -- "cd $enum_key"
+        enum_path="${enum_path:+$enum_path\\}$enum_key"
+    done
+    # LowerFilters is not optional: the driver links vhfkm.lib and calls
+    # VhfCreate/VhfStart, and VHF only works when vhf.sys sits under the
+    # device.  It is REG_MULTI_SZ, which hivexsh only writes as raw hex --
+    # UTF-16LE "vhf" plus the string and list terminators.  The image already
+    # ships vhf.sys and a matching demand-start vhf service.
+    #
+    # These two values are the whole of AppleMtpHid.inx's [.NT.HW] section,
+    # which an INF-based install would have applied to this same key.
+    print -r -- 'setval 5'
+    print -r -- 'Service'
+    print -r -- "string:$service_name"
+    print -r -- 'ClassGUID'
+    print -r -- "string:$class_guid"
+    print -r -- 'DeviceDesc'
+    print -r -- "string:$device_desc"
+    print -r -- 'ConfigFlags'
+    print -r -- 'dword:00000000'
+    print -r -- 'LowerFilters'
+    print -r -- 'hex:7:76,00,68,00,66,00,00,00,00,00'
+    print -r -- 'add Interrupt Management'
+    print -r -- 'cd Interrupt Management'
+    print -r -- 'add Affinity Policy'
+    print -r -- 'cd Affinity Policy'
+    print -r -- 'setval 1'
+    print -r -- 'DevicePolicy'
+    print -r -- 'dword:00000003'
     print -r -- 'commit'
     print -r -- 'quit'
 } >"$hive_commands"
@@ -231,6 +297,19 @@ cddb_readback=$(printf 'cd \\ControlSet001\\Control\\CriticalDeviceDatabase\\%s\
     "$hardware_id" | hivexsh "$system_hive")
 [[ $cddb_readback == "$service_name" ]] || {
     print -u2 "CDDB service readback mismatch: $cddb_readback"; exit 3
+}
+enum_instance_path="\\ControlSet001\\Enum\\$acpi_enumerator\\$acpi_hid\\$acpi_instance"
+enum_readback=$(printf 'cd %s\nlsval Service\nquit\n' "$enum_instance_path" | hivexsh "$system_hive")
+[[ $enum_readback == "$service_name" ]] || {
+    print -u2 "devnode Enum service readback mismatch: $enum_readback"; exit 3
+}
+enum_class_readback=$(printf 'cd %s\nlsval ClassGUID\nquit\n' "$enum_instance_path" | hivexsh "$system_hive")
+[[ $enum_class_readback == "$class_guid" ]] || {
+    print -u2 "devnode Enum ClassGUID readback mismatch: $enum_class_readback"; exit 3
+}
+enum_filter_readback=$(printf 'cd %s\nlsval LowerFilters\nquit\n' "$enum_instance_path" | hivexsh "$system_hive")
+[[ $enum_filter_readback == *vhf* ]] || {
+    print -u2 "devnode Enum LowerFilters readback mismatch: $enum_filter_readback"; exit 3
 }
 
 wim_commands=$work_dir/wim-update.txt
