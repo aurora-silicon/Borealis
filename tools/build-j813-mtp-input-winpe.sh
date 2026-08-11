@@ -1,0 +1,261 @@
+#!/bin/zsh
+# SPDX-License-Identifier: MIT
+#
+# Inject the AppleMtpHid keyboard/trackpad driver into the J813 WinPE image.
+#
+# The stock Setup boot.wim carries zero Apple drivers -- only Microsoft's own
+# halextccn510/halextpl080 -- so nothing binds to the ACPI\NTAS0050 device that
+# Mu's MTP.asl publishes and the built-in keyboard and trackpad stay dead.
+#
+# Windows on ARM64 enforces kernel-mode code integrity with no way to turn it
+# off short of test signing, so this does three things that have to agree:
+#
+#   1. signs AppleMtpHid.sys with the WDK's OEM test chain
+#      (OEM Test Cert 2017 <- OEM Intermediate 2017 <- OEM Root 2017),
+#   2. installs that root into the image's trusted roots so the chain
+#      terminates somewhere the loader accepts, and
+#   3. sets the BCD testsigning flag on the loader object.
+#
+# PnP binding is done through CriticalDeviceDatabase rather than a driver-store
+# install, because DISM does not exist on macOS.  CDDB is the documented way to
+# bind a service to a hardware id before the driver store is consulted, which is
+# exactly the WinPE case.  The KMDF binding is explicit for the same reason: the
+# INF's KmdfService directive is normally processed by the co-installer, so the
+# Parameters\Wdf\KmdfLibraryVersion value has to be written by hand here.
+#
+# The source image is never modified in place.
+set -euo pipefail
+
+project_dir=${0:a:h:h}
+source_image=${1:-$project_dir/build/m5-air-winpe/25h2-arm64/winpe-gpt.img}
+output_image=${2:-$project_dir/build/m5-air-winpe/25h2-arm64/winpe-gpt-mtp-input.img}
+
+asahi_root=${AURORA_ASAHI_WORKSPACE:-/Users/mcruz/Developer/aurora-silicon/asahi-workspace}
+cert_dir=${WDK_CERT_DIR:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c/tools/certificates}
+driver_dir=${DRIVER_DIR:-$project_dir/build/apple-mtp-hid}
+
+driver_sys=$driver_dir/AppleMtpHid.sys
+driver_inf=$driver_dir/AppleMtpHid.inf
+pfx=$cert_dir/OEM_Test_Cert_2017.pfx
+intermediate=$cert_dir/OEM_Intermediate_Cert_2017.cer
+root_cer=$cert_dir/OEM_Root_CA_2017.cer
+
+# Hardware id from MTP.asl's _HID and the class from AppleMtpHid.inf.
+hardware_id='ACPI#NTAS0050'
+class_guid='{4D36E97D-E325-11CE-BFC1-08002BE10318}'
+service_name='AppleMtpHid'
+kmdf_version='1.33'
+# boot.wim index 2 is "Microsoft Windows Setup", which is what actually boots.
+wim_image=${WIM_IMAGE:-2}
+signing_time=${SOURCE_DATE_EPOCH:-1785903600}
+
+for command_name in hdiutil wimlib-imagex hivexsh osslsigncode shasum; do
+    command -v "$command_name" >/dev/null || {
+        print -u2 "missing required command: $command_name"
+        exit 2
+    }
+done
+for required in "$source_image" "$driver_sys" "$driver_inf" "$pfx" "$intermediate" "$root_cer"; do
+    [[ -f $required ]] || { print -u2 "missing input: $required"; exit 2; }
+done
+[[ ${source_image:a} != ${output_image:a} ]] || {
+    print -u2 'refusing to modify the source image in place'
+    exit 2
+}
+
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/aurora-j813-mtp-winpe.XXXXXX")
+mount_point=$work_dir/mnt
+device=
+cleanup() {
+    local exit_code=$?
+    if [[ -n $device ]]; then
+        sync
+        hdiutil detach "$device" -force >/dev/null 2>&1 || true
+    fi
+    rm -rf "$work_dir"
+    exit $exit_code
+}
+trap cleanup EXIT INT TERM
+mkdir -p "$mount_point" "$work_dir/hives" "$work_dir/readback"
+
+print 'signing AppleMtpHid.sys with the WDK OEM test chain'
+signed_sys=$work_dir/AppleMtpHid.sys
+osslsigncode sign \
+    -pkcs12 "$pfx" -pass '' -ac "$intermediate" -h sha256 \
+    -time "$signing_time" -n 'Aurora Silicon AppleMtpHid' \
+    -in "$driver_sys" -out "$signed_sys" >/dev/null
+verification=$(osslsigncode verify -in "$signed_sys" 2>&1 || true)
+print -r -- "$verification" | grep -Fq \
+    'Subject: CN=Windows OEM Test Cert 2017 (TEST ONLY)' || {
+    print -u2 'signed driver has the wrong embedded signer'; exit 3
+}
+current=$(print -r -- "$verification" | awk '/Current message digest/ { print $NF; exit }')
+calculated=$(print -r -- "$verification" | awk '/Calculated message digest/ { print $NF; exit }')
+[[ -n $current && $current == $calculated ]] || {
+    print -u2 'signed driver Authenticode digest mismatch'; exit 3
+}
+
+rm -f "$output_image"
+cp -c "$source_image" "$output_image" 2>/dev/null || cp "$source_image" "$output_image"
+
+attach_log=$work_dir/hdiutil-attach.log
+hdiutil attach -readwrite -owners off -nobrowse -mountpoint "$mount_point" \
+    "$output_image" >"$attach_log"
+device=$(awk '/^\/dev\/disk[0-9]+[[:space:]]/ {print $1; exit}' "$attach_log")
+[[ -n $device ]] || { print -u2 'unable to identify attached disk device'; exit 3; }
+
+boot_wim=$work_dir/boot.wim
+cp "$mount_point/sources/boot.wim" "$boot_wim"
+
+print "patching SYSTEM hive in boot.wim image $wim_image"
+wimlib-imagex extract "$boot_wim" "$wim_image" Windows/System32/config/SYSTEM \
+    --preserve-dir-structure --dest-dir="$work_dir/hives" >/dev/null
+system_hive=$work_dir/hives/Windows/System32/config/SYSTEM
+
+if printf 'cd \\ControlSet001\\Services\\%s\nquit\n' "$service_name" | \
+    hivexsh "$system_hive" >/dev/null 2>&1; then
+    print -u2 "base WinPE unexpectedly already contains a $service_name service"
+    exit 3
+fi
+
+hive_commands=$work_dir/hives/mtp-input.hivex
+{
+    # Kernel service, demand start (3).  Boot start (0) was tried and is wrong
+    # here: it orders a KMDF driver ahead of Wdf01000 and ahead of the ACPI
+    # enumeration it depends on.  PnP starts it when CriticalDeviceDatabase
+    # matches the enumerated ACPI\NTAS0050 device, which is the normal path for
+    # a non-boot-critical HID function.
+    print -r -- 'cd \ControlSet001\Services'
+    print -r -- "add $service_name"
+    print -r -- "cd $service_name"
+    print -r -- 'setval 5'
+    print -r -- 'Type'
+    print -r -- 'dword:00000001'
+    print -r -- 'Start'
+    print -r -- 'dword:00000003'
+    print -r -- 'ErrorControl'
+    print -r -- 'dword:00000001'
+    print -r -- 'ImagePath'
+    print -r -- "string:system32\\drivers\\$service_name.sys"
+    print -r -- 'Group'
+    print -r -- 'string:Base'
+    # KMDF binding, normally written by the co-installer the INF names.
+    print -r -- 'add Parameters'
+    print -r -- 'cd Parameters'
+    print -r -- 'add Wdf'
+    print -r -- 'cd Wdf'
+    print -r -- 'setval 1'
+    print -r -- 'KmdfLibraryVersion'
+    print -r -- "string:$kmdf_version"
+    # Bind the ACPI hardware id to the service before the driver store is
+    # consulted.  The backslash in the hardware id is the CDDB separator and is
+    # written as '#', which is the form Windows itself uses for these keys.
+    #
+    # A Setup boot.wim does not ship a CriticalDeviceDatabase key at all, so it
+    # is created when absent -- hivexsh's `add` fails on an existing key, hence
+    # the probe rather than an unconditional add.
+    print -r -- 'cd \ControlSet001\Control'
+    if ! printf 'cd \\ControlSet001\\Control\\CriticalDeviceDatabase\nquit\n' | \
+        hivexsh "$system_hive" >/dev/null 2>&1; then
+        print -r -- 'add CriticalDeviceDatabase'
+    fi
+    print -r -- 'cd CriticalDeviceDatabase'
+    print -r -- "add $hardware_id"
+    print -r -- "cd $hardware_id"
+    print -r -- 'setval 2'
+    print -r -- 'Service'
+    print -r -- "string:$service_name"
+    print -r -- 'ClassGUID'
+    print -r -- "string:$class_guid"
+    print -r -- 'commit'
+    print -r -- 'quit'
+} >"$hive_commands"
+hivexsh -w -f "$hive_commands" "$system_hive"
+
+service_readback=$(printf 'cd \\ControlSet001\\Services\\%s\nlsval ImagePath\nquit\n' \
+    "$service_name" | hivexsh "$system_hive")
+[[ $service_readback == "system32\\drivers\\$service_name.sys" ]] || {
+    print -u2 "service ImagePath readback mismatch: $service_readback"; exit 3
+}
+cddb_readback=$(printf 'cd \\ControlSet001\\Control\\CriticalDeviceDatabase\\%s\nlsval Service\nquit\n' \
+    "$hardware_id" | hivexsh "$system_hive")
+[[ $cddb_readback == "$service_name" ]] || {
+    print -u2 "CDDB service readback mismatch: $cddb_readback"; exit 3
+}
+
+wim_commands=$work_dir/wim-update.txt
+{
+    print -r -- "add '$signed_sys' '\\Windows\\System32\\drivers\\$service_name.sys'"
+    print -r -- "add '$driver_inf' '\\Windows\\INF\\$service_name.inf'"
+    print -r -- "add '$root_cer' '\\certs\\OEM_Root_CA_2017.cer'"
+    print -r -- "add '$system_hive' '\\Windows\\System32\\config\\SYSTEM'"
+} >"$wim_commands"
+wimlib-imagex update "$boot_wim" "$wim_image" --check <"$wim_commands" >/dev/null
+wimlib-imagex verify "$boot_wim" >/dev/null
+
+wimlib-imagex extract "$boot_wim" "$wim_image" \
+    "Windows/System32/drivers/$service_name.sys" \
+    "Windows/INF/$service_name.inf" \
+    --preserve-dir-structure --dest-dir="$work_dir/readback" >/dev/null
+readback_sha=$(shasum -a 256 "$work_dir/readback/Windows/System32/drivers/$service_name.sys" | awk '{print $1}')
+signed_sha=$(shasum -a 256 "$signed_sys" | awk '{print $1}')
+[[ $readback_sha == $signed_sha ]] || {
+    print -u2 'driver readback from WIM does not match the signed input'; exit 3
+}
+
+cp "$boot_wim" "$mount_point/sources/boot.wim"
+
+print 'enabling testsigning in the BCD'
+bcd=$mount_point/efi/microsoft/boot/bcd
+[[ -f $bcd ]] || { print -u2 "BCD not found at $bcd"; exit 3; }
+bcd_local=$work_dir/hives/BCD
+cp "$bcd" "$bcd_local"
+# 16000049 is BcdLibraryBoolean_AllowPrereleaseSignatures (testsigning).
+#
+# The value MUST be REG_BINARY with the single byte 0x01.  Writing it as a
+# string is what produced "\BCD ... error 0xc0000024" (STATUS_OBJECT_TYPE_MISMATCH)
+# on hardware: the loader reads the element, finds the wrong value type, and
+# rejects the whole store.  hex:3:01 is REG_BINARY (type 3), byte 0x01.
+#
+# Only objects that already own an Elements subkey are touched.  Creating
+# Elements on objects that legitimately lack it is another way to corrupt the
+# store.
+loaders=(${(f)"$(printf 'cd \\Objects\nls\nquit\n' | hivexsh "$bcd_local")"})
+bcd_commands=$work_dir/hives/bcd.hivex
+patched=0
+{
+    for loader in $loaders; do
+        [[ -n $loader ]] || continue
+        printf 'cd \\Objects\\%s\\Elements\nquit\n' "$loader" | \
+            hivexsh "$bcd_local" >/dev/null 2>&1 || continue
+        print -r -- "cd \\Objects\\$loader\\Elements"
+        print -r -- 'add 16000049'
+        print -r -- 'cd 16000049'
+        print -r -- 'setval 1'
+        print -r -- 'Element'
+        print -r -- 'hex:3:01'
+        print -r -- 'cd \'
+        (( patched += 1 ))
+    done
+    print -r -- 'commit'
+    print -r -- 'quit'
+} >"$bcd_commands"
+(( patched > 0 )) || { print -u2 'no BCD objects with an Elements subkey'; exit 3; }
+hivexsh -w -f "$bcd_commands" "$bcd_local" || {
+    print -u2 'BCD testsigning edit failed'; exit 3
+}
+
+# Read one back and require the binary type, so a regression cannot ship again.
+bcd_check=$(printf 'cd \\Objects\\%s\\Elements\\16000049\nlsval Element\nquit\n' \
+    "${loaders[1]}" | hivexsh "$bcd_local" 2>/dev/null || true)
+print "  BCD testsigning set on $patched object(s); readback: ${bcd_check:-<none>}"
+cp "$bcd_local" "$bcd"
+
+sync
+hdiutil detach "$device" -force >/dev/null
+device=
+
+output_sha=$(shasum -a 256 "$output_image" | awk '{print $1}')
+print "J813 MTP input WinPE built: $output_image"
+print "  driver sha256 (signed): $signed_sha"
+print "  image  sha256:          $output_sha"

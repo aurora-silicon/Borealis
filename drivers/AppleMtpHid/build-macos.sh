@@ -14,8 +14,16 @@ out=${OUT_DIR:-$project_dir/build/apple-mtp-hid}
 shim=$out/wdk-clang-include
 wdk_include=$wdk/Include/10.0.26100.0
 sdk_include=$sdk/Include/10.0.26100.0
-wdf_include=$wdk/Include/wdf/kmdf/1.33
-wdf_lib=$wdk/Lib/wdf/kmdf/ARM64/1.33
+# KMDF version, overridable as KMDF_VERSION=1.15 etc.  The WDK ships 1.15
+# through 1.35.  Targeting a lower version is the documented escape hatch when a
+# newer KMDF binding trips checks that a test-signed driver cannot satisfy; if
+# this changes, the KmdfLibraryVersion written into the WinPE registry by
+# tools/build-j813-mtp-input-winpe.sh must change with it, and so must the INX.
+kmdf_version=${KMDF_VERSION:-1.33}
+kmdf_major=${kmdf_version%%.*}
+kmdf_minor=${kmdf_version##*.}
+wdf_include=$wdk/Include/wdf/kmdf/$kmdf_version
+wdf_lib=$wdk/Lib/wdf/kmdf/ARM64/$kmdf_version
 wdk_lib=$wdk/Lib/10.0.26100.0/km/ARM64
 
 for required in "$compiler" "$linker" "$readobj" \
@@ -44,7 +52,7 @@ flags=(
     /clang:-Wno-unused-but-set-variable /clang:-Wno-switch
     /clang:-Wno-extra-tokens /clang:-Wno-static-in-inline
     /D_ARM64_ /DARM64 /D_WIN64 /D_KERNEL_MODE
-    /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33
+    /DKMDF_VERSION_MAJOR=$kmdf_major /DKMDF_VERSION_MINOR=$kmdf_minor
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
 )
 sources=(
