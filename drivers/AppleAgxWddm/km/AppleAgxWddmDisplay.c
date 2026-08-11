@@ -187,9 +187,19 @@ NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer(
         status = STATUS_INVALID_BUFFER_SIZE;
         goto Exit;
     }
-    /* Zero-copy UMA: the AGX leaf points at the allocation's own source pages
-     * (same DRAM the GPU flipped into), so read them directly through the
-     * aperture mapping below -- there is no separate shadow image. */
+    /* The primary/scanout allocation is APERTURE-mapped (MapApertureSegment,
+     * unchanged by the zero-copy leaf work), so its UAT still points at the
+     * bound 16 KiB shadow and the GPU composites there.  Read that authoritative
+     * image after a GPU flip; the aperture copy below is the CPU-only fallback.
+     * (Removing this in 0.1.168 forced the fallback and failed the first present
+     * -> CM_PROB_FAILED_POST_START.  Full zero-copy for aperture allocations --
+     * mapping the aperture UAT at source too -- is the follow-up.) */
+    if (AgxwCopyAllocationShadowToBufferLocked(
+            Adapter, View->Allocation,
+            Adapter->Display.FrameBuffer.base, (SIZE_T)required)) {
+        KeMemoryBarrier();
+        goto Exit;
+    }
     requiredPages = ((SIZE_T)required + PAGE_SIZE - 1u) / PAGE_SIZE;
     for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
         PAGXW_APERTURE_MAPPING mapping =
