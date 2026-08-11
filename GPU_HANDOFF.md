@@ -10,6 +10,24 @@ scanout path so Windows sees **one** adapter. The legacy `AppleAgxGpu`
 and diagnostic reference.
 **Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.163.0.**
 
+## Session-3 UPDATE-5: 0.1.168 post-start failure ISOLATED = display shadow-read removal; 0.1.169 fixes it
+
+Re-tested 0.1.168 with correct scan-arming (StartMode=2 on the live key, arm-loop across
+boots): still CM_PROB_FAILED_POST_START on all 3 rounds, while 0.1.167 starts on the SAME
+armed key. So 0.1.168 IS a real code regression (UPDATE-4's StartMode theory applied only
+to 0.1.167's revert). Failure diagnostic on the failed key: `Upt=0` (zero UPDATE_PAGE_TABLE),
+`FullStart` blob IDENTICAL to working 0.1.167, PagingFailureStatus=0x0 -> StartDevice
+succeeded; the device failed at the FIRST display present/CommitVidPn, BEFORE any leaf
+paging. ROOT CAUSE: the primary/scanout allocation is APERTURE-mapped (MapApertureSegment,
+which the zero-copy leaf change did NOT touch), so its UAT still points at the bound 16K
+shadow and the GPU composites there. Removing the display shadow-read (AppleAgxWddmDisplay.c)
+forced the CPU-only aperture fallback, which fails at the first present. 0.1.169 restores
+the display shadow-read: aperture-mapped allocations keep the shadow (small, per-present);
+zero-copy applies to leaf-paged compute/render BOs. FULL zero-copy for aperture allocations
+(point the aperture UAT at source too, in AgxwMapApertureSegment) is the clean follow-up.
+NEXT: deploy 0.1.169 (scp -> install -> arm-loop -> boot) -> expect AGX OK + vkcompute
+zero-copy round-trip (correct output, ZcLeaf64K>0, Zc4K=0, FullSync=0).
+
 ## Session-3 UPDATE-4 (CORRECTION): FAILED_POST_START was StartMode=0, NOT a 0.1.168 code bug
 
 DECISIVE: after reverting to 0.1.167, IT ALSO showed CM_PROB_FAILED_POST_START --
