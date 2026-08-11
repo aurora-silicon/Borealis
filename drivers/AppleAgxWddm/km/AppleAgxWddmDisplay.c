@@ -187,13 +187,9 @@ NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer(
         status = STATUS_INVALID_BUFFER_SIZE;
         goto Exit;
     }
-    /* The primary/scanout allocation is APERTURE-mapped (MapApertureSegment,
-     * unchanged by the zero-copy leaf work), so its UAT still points at the
-     * bound 16 KiB shadow and the GPU composites there.  Read that authoritative
-     * image after a GPU flip; the aperture copy below is the CPU-only fallback.
-     * (Removing this in 0.1.168 forced the fallback and failed the first present
-     * -> CM_PROB_FAILED_POST_START.  Full zero-copy for aperture allocations --
-     * mapping the aperture UAT at source too -- is the follow-up.) */
+    /* The AGX leaf points at the native 16-KiB shadow, not at VidMm's four
+     * arbitrary host PFNs. Prefer that authoritative image after a GPU flip;
+     * the aperture copy below remains the CPU-only/fallback path. */
     if (AgxwCopyAllocationShadowToBufferLocked(
             Adapter, View->Allocation,
             Adapter->Display.FrameBuffer.base, (SIZE_T)required)) {

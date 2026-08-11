@@ -10,6 +10,28 @@ scanout path so Windows sees **one** adapter. The legacy `AppleAgxGpu`
 and diagnostic reference.
 **Last updated:** 2026-08-10 (session 2). **Live build: WDDM 0.1.163.0.**
 
+## Session-3 UPDATE-6 (SUPERSEDES 3/4/5): FAILED_POST_START is an ENVIRONMENT wedge — zero-copy code EXONERATED
+
+Decisive isolation: built 0.1.170 = 0.1.167 CODE (Paging/Submit/Display git-reverted to
+6f2852f) -> still FAILED_POST_START. Then rebound the ORIGINAL 0.1.167 package (oem73,
+confirmed sole AppleAgxWddm package, ver 0.1.167.0) which WORKED earlier this session ->
+it ALSO now FAILED_POST_START. Therefore the post-start failure is NOT any driver code
+(0.1.166/167/168/169/170 all fail identically now); it is an ENVIRONMENT/HARDWARE wedge
+accumulated across the many hard VDM reboots + failed starts. StartDevice still succeeds
+(FullStart blob identical to the working run, firmware boots, GPU MMIO present) -- it is a
+post-StartDevice DDI that now fails on every driver. So: **the zero-copy 0.1.168 code is
+very likely FINE; it was never fairly tested because the GPU stopped starting.** UPDATE-3
+(0.1.168 regression), UPDATE-4 (StartMode), UPDATE-5 (display shadow-read) were all chasing
+a moving environmental target.
+RECOVERY: VDM reboot and `abg hv reboot` (m1n1-level, the deepest remote reset) both leave
+it wedged across a fresh firmware boot -> likely needs a FULL PHYSICAL POWER CYCLE of the
+Mac (no remote power-off in abg vdm/hv; only reboot). After a power cycle, rebind 0.1.167
+to confirm AGX OK, THEN redeploy 0.1.168 zero-copy (arm StartMode via class-key scan) and
+run the vkcompute round-trip -- that is the real, still-pending zero-copy test. If 0.1.167
+still fails post power-cycle, the wedge is Windows-state (repeated hard reboots corrupting
+NTFS/registry) -> chkdsk / clean shutdown-boot, or investigate the post-start DDI that
+fails (add a per-DDI post-start trace).
+
 ## Session-3 UPDATE-5: 0.1.168 post-start failure ISOLATED = display shadow-read removal; 0.1.169 fixes it
 
 Re-tested 0.1.168 with correct scan-arming (StartMode=2 on the live key, arm-loop across

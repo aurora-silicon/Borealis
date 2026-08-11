@@ -1863,22 +1863,25 @@ static NTSTATUS AgxwPrepareLeafEntries64K(
         if (pte.valid && !HasPlan) {
             return STATUS_INVALID_HANDLE;
         }
-        /* Zero-copy UMA: encode the four 16K UAT leaves DIRECTLY from the
-         * normalized SOURCE physical address.  The MinimumPageSize=64K
-         * allocation contract guarantees each 64K logical page is a single 64K-
-         * aligned physically-contiguous run, so agxw_pte_expand_64k (which
-         * enforces exactly that) maps the same DRAM the CPU writes -- no shadow,
-         * no copy.  A valid PTE that fails the 64K-contiguity check is a broken
-         * contract: refuse, never fall back to a copy. */
-        if (agxw_pte_expand_64k(
-                &pte, Update->DriverProtection,
-                &Staged[input_index *
-                        AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE]) != 0) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 200);
+        if (HasPlan) {
+            NTSTATUS status =
+                AgxwPrepareAllocationLeafShadow64KLocked(
+                    Adapter, Update->hAllocation,
+                    Update->AllocationOffsetInBytes +
+                        (uint64_t)input_index *
+                            AGXW_WDDM_LARGE_PAGE_SIZE,
+                    &pte, Update->DriverProtection,
+                    &Staged[input_index *
+                            AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE]);
+
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+        } else if (agxw_pte_expand_64k(
+                       &pte, Update->DriverProtection,
+                       &Staged[input_index *
+                               AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE]) != 0) {
             return STATUS_DATATYPE_MISALIGNMENT;
-        }
-        if (pte.valid) {
-            (VOID)InterlockedIncrement(&Adapter->ZcLeaf64KValidCount);
         }
     }
     return STATUS_SUCCESS;
@@ -1928,20 +1931,22 @@ static NTSTATUS AgxwPrepareLeafEntries(
                 }
             }
         }
-        /* Zero-copy UMA: coalesce the 4x4K SOURCE PTEs into one 16K UAT leaf.
-         * agxw_pte_group_coalesce enforces 4x4K physical contiguity + attribute
-         * uniformity; a valid discontiguous group is a contract violation
-         * (should never occur under the 64K allocation contract) -> refuse, no
-         * copy.  ZcLeaf4KValidCount is expected to stay 0 on hardware; a nonzero
-         * value means an allocation slipped through as 4K-granular. */
-        if (agxw_pte_group_coalesce(
-                group, AGXW_PTE_GROUP_COALESCE_4K,
-                Update->DriverProtection, &Staged[output_index]) != 0) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 201);
+        if (HasPlan) {
+            NTSTATUS status = AgxwPrepareAllocationLeafShadowLocked(
+                Adapter, Update->hAllocation,
+                Update->AllocationOffsetInBytes +
+                    (uint64_t)output_index * AGXW_PAGE_SIZE,
+                group, Update->DriverProtection,
+                &Staged[output_index]);
+
+            if (!NT_SUCCESS(status)) {
+                return status;
+            }
+        } else if (agxw_pte_group_coalesce(
+                       group, AGXW_PTE_GROUP_COALESCE_4K,
+                       Update->DriverProtection,
+                       &Staged[output_index]) != 0) {
             return STATUS_DATATYPE_MISALIGNMENT;
-        }
-        if (group[0].valid) {
-            (VOID)InterlockedIncrement(&Adapter->ZcLeaf4KValidCount);
         }
     }
     return STATUS_SUCCESS;

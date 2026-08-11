@@ -1085,6 +1085,221 @@ static VOID AgxwSubmitDiagCaptureComputeMaterializedLocked(
  * adapter allocation scan: DWM commonly has dozens of live allocations from
  * several processes, and copying all of them on every submission both moved
  * gigabytes and allowed unrelated GPU output to be copied over CPU pages. */
+static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    uint64_t GpuVa, uint64_t Length,
+    enum agxw_submit_shadow_action Action)
+{
+    const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
+    uint64_t first;
+    uint64_t end;
+    uint64_t current;
+
+    if (Adapter == NULL || Source == NULL || Length == 0u ||
+        GpuVa > UINT64_MAX - Length)
+        return STATUS_INVALID_PARAMETER;
+    end = GpuVa + Length;
+    if (GpuVa < AGXW_VM_USER_START || end > AGXW_VM_USER_END ||
+        (GpuVa < AGXW_VM_KERNEL_CARVEOUT_BASE +
+                     AGXW_VM_KERNEL_CARVEOUT_SIZE &&
+         AGXW_VM_KERNEL_CARVEOUT_BASE < end))
+        return STATUS_ACCESS_VIOLATION;
+    first = GpuVa & ~page_mask;
+    for (current = first; current < end;) {
+        uint64_t physical = 0u;
+        uint64_t leaf = 0u;
+        NTSTATUS status;
+        int walk_status = ntasi_agx_uat_walk(
+            &ntasi_agx_uat_params_g13g14, Source->read64,
+            Source->context, Source->ttbat_physical, Source->vm_id,
+            current, &physical, &leaf);
+
+        if (walk_status != NTASI_AGX_UAT_OK)
+            return STATUS_CONFLICTING_ADDRESSES;
+        if ((ntasi_agx_uat_perm_gpu(leaf) & NTASI_AGX_UAT_PERM_R) == 0u)
+            return STATUS_ACCESS_DENIED;
+        status = Action == AGXW_SUBMIT_SHADOW_SYNC_TO_GPU
+                     ? AgxwSyncAllocationShadowPhysicalForGpuLocked(
+                           Adapter, physical)
+                     : AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(
+                           Adapter, physical);
+        if (!NT_SUCCESS(status))
+            return status == STATUS_NOT_FOUND
+                       ? STATUS_CONFLICTING_ADDRESSES
+                       : status;
+        if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+            return STATUS_INTEGER_OVERFLOW;
+        current += NTASI_AGX_UAT_PAGE_SIZE;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwSubmitApplyOptionalShadowRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    uint64_t GpuVa, uint64_t Length,
+    enum agxw_submit_shadow_action Action)
+{
+    if (GpuVa == 0u)
+        return STATUS_SUCCESS;
+    return AgxwSubmitApplyShadowRangeLocked(
+        Adapter, Source, GpuVa, Length, Action);
+}
+
+static NTSTATUS AgxwSubmitApplyAttachmentSetLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    _In_ const struct ntasi_agx_submit_attachment_set *Set,
+    enum agxw_submit_shadow_action Action)
+{
+    uint32_t index;
+
+    if (Set == NULL || Set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS)
+        return STATUS_INVALID_PARAMETER;
+    for (index = 0u; index < Set->count; index++) {
+        uint64_t length = (uint64_t)Set->items[index].cache_lines << 7;
+        NTSTATUS status;
+
+        if (length == 0u)
+            continue;
+        status = AgxwSubmitApplyShadowRangeLocked(
+            Adapter, Source, Set->items[index].address, length, Action);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* Synchronize only GPU inputs named by this parsed submit. Attachments remain
+ * the authoritative complete BO set; the direct command fields below cover
+ * control streams and firmware-read tables even if userspace omitted a
+ * redundant attachment record. */
+static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
+    _In_ const struct ntasi_agx_submit_plan *Plan)
+{
+    uint32_t index;
+
+    if (View == NULL || Plan == NULL)
+        return STATUS_INVALID_PARAMETER;
+    for (index = 0u; index < Plan->hardware_command_count; index++) {
+        const struct ntasi_agx_submit_hw_command *command =
+            &Plan->commands[index];
+        uint32_t set_index;
+
+        for (set_index = 0u; set_index < 2u; set_index++) {
+            NTSTATUS status = AgxwSubmitApplyAttachmentSetLocked(
+                Adapter, Source, &command->attachments[set_index],
+                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+        if (command->cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE) {
+            const struct ntasi_kmd_uapi_cmd_compute *compute =
+                &command->payload.compute;
+            uint64_t stream_length;
+            NTSTATUS status;
+
+            if (compute->cdm_ctrl_stream_end <=
+                compute->cdm_ctrl_stream_base)
+                return STATUS_INVALID_PARAMETER;
+            stream_length = compute->cdm_ctrl_stream_end -
+                            compute->cdm_ctrl_stream_base;
+            status = AgxwSubmitApplyShadowRangeLocked(
+                Adapter, Source, compute->cdm_ctrl_stream_base,
+                stream_length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+            if (!NT_SUCCESS(status))
+                return status;
+            status = AgxwSubmitApplyOptionalShadowRangeLocked(
+                Adapter, Source, compute->sampler_heap,
+                NTASI_AGX_UAT_PAGE_SIZE,
+                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+            if (!NT_SUCCESS(status))
+                return status;
+            status = AgxwSubmitApplyOptionalShadowRangeLocked(
+                Adapter, Source, compute->helper.data,
+                NTASI_AGX_UAT_PAGE_SIZE,
+                AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+            if (!NT_SUCCESS(status))
+                return status;
+            if (compute->helper.binary != 0u) {
+                uint64_t helper;
+
+                if (View->UscExecBase >
+                    UINT64_MAX - compute->helper.binary)
+                    return STATUS_INTEGER_OVERFLOW;
+                helper = View->UscExecBase + compute->helper.binary;
+                status = AgxwSubmitApplyShadowRangeLocked(
+                    Adapter, Source, helper, NTASI_AGX_UAT_PAGE_SIZE,
+                    AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+        } else if (command->cmd_type == NTASI_KMD_UAPI_CMD_RENDER) {
+            const struct ntasi_kmd_uapi_cmd_render *render =
+                &command->payload.render;
+            const uint64_t addresses[] = {
+                render->vdm_ctrl_stream_base,
+                render->vertex_helper.data,
+                render->fragment_helper.data,
+                render->isp_scissor_base,
+                render->isp_dbias_base,
+                render->isp_oclqry_base,
+                render->depth.base,
+                render->depth.comp_base,
+                render->stencil.base,
+                render->stencil.comp_base,
+                render->sampler_heap,
+            };
+            const uint32_t usc_offsets[] = {
+                render->vertex_helper.binary,
+                render->fragment_helper.binary,
+                render->bg.usc,
+                render->eot.usc,
+                render->partial_bg.usc,
+                render->partial_eot.usc,
+            };
+            uint32_t address_index;
+
+            for (address_index = 0u;
+                 address_index < RTL_NUMBER_OF(addresses);
+                 address_index++) {
+                NTSTATUS status =
+                    AgxwSubmitApplyOptionalShadowRangeLocked(
+                        Adapter, Source, addresses[address_index],
+                        NTASI_AGX_UAT_PAGE_SIZE,
+                        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+            for (address_index = 0u;
+                 address_index < RTL_NUMBER_OF(usc_offsets);
+                 address_index++) {
+                uint64_t usc;
+                NTSTATUS status;
+
+                if (usc_offsets[address_index] == 0u)
+                    continue;
+                if (View->UscExecBase >
+                    UINT64_MAX - usc_offsets[address_index])
+                    return STATUS_INTEGER_OVERFLOW;
+                usc = View->UscExecBase + usc_offsets[address_index];
+                status = AgxwSubmitApplyShadowRangeLocked(
+                    Adapter, Source, usc, NTASI_AGX_UAT_PAGE_SIZE,
+                    AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
+        } else {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 /* The main compute executable is indirect: CDM word 1 names a USC pipeline,
  * and its USC Shader record names the linked code BO. Prove both mappings and
  * bytes before queue/backing publication. A missing linked executable used to
@@ -1097,10 +1312,6 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
 {
     uint32_t index;
 
-    /* Zero-copy: this validates the compute executable is present + non-zero by
-     * reading the source pages through agxw_dma_copy_from_gpu; it no longer
-     * syncs a shadow, so the adapter handle is unused. */
-    AGXW_UNUSED(Adapter);
     for (index = 0u; index < Plan->hardware_command_count; index++) {
         const struct ntasi_agx_submit_hw_command *command =
             &Plan->commands[index];
@@ -1112,6 +1323,7 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
         uint32_t code_offset;
         uint32_t word;
         BOOLEAN nonzero = FALSE;
+        NTSTATUS status;
 
         if (command->cmd_type != NTASI_KMD_UAPI_CMD_COMPUTE)
             continue;
@@ -1122,6 +1334,11 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
             View->UscExecBase > UINT64_MAX - cdm_words[1])
             return STATUS_INVALID_IMAGE_FORMAT;
         pipeline = View->UscExecBase + cdm_words[1];
+        status = AgxwSubmitApplyShadowRangeLocked(
+            Adapter, Source, pipeline, sizeof(pipeline_words),
+            AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+        if (!NT_SUCCESS(status))
+            return status;
         RtlZeroMemory(pipeline_words, sizeof(pipeline_words));
         if (agxw_dma_copy_from_gpu(
                 Source, pipeline, pipeline_words,
@@ -1132,6 +1349,11 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
             View->UscExecBase > UINT64_MAX - code_offset)
             return STATUS_INVALID_IMAGE_FORMAT;
         code = View->UscExecBase + code_offset;
+        status = AgxwSubmitApplyShadowRangeLocked(
+            Adapter, Source, code, sizeof(code_words),
+            AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+        if (!NT_SUCCESS(status))
+            return status;
         RtlZeroMemory(code_words, sizeof(code_words));
         if (agxw_dma_copy_from_gpu(
                 Source, code, code_words, sizeof(code_words), NULL) !=
@@ -1145,6 +1367,29 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
         }
         if (!nonzero)
             return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwSubmitMarkAttachmentsGpuDirtyLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    _In_ const struct ntasi_agx_submit_plan *Plan)
+{
+    uint32_t command_index;
+
+    for (command_index = 0u;
+         command_index < Plan->hardware_command_count; command_index++) {
+        uint32_t set_index;
+
+        for (set_index = 0u; set_index < 2u; set_index++) {
+            NTSTATUS status = AgxwSubmitApplyAttachmentSetLocked(
+                Adapter, Source,
+                &Plan->commands[command_index].attachments[set_index],
+                AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -2099,9 +2344,16 @@ NTSTATUS AgxwSubmitCommandVirtual(
     source.ttbat_physical = adapter->ResourceInventory.ranges[
         NTASI_AGX_RESOURCE_TTBS].start;
     source.vm_id = view.VmId;
-    /* Zero-copy UMA: the DMA command buffer's UAT leaves already resolve to its
-     * source pages, so there is no source->shadow sync of the command range --
-     * the GPU fetches the exact bytes dxgkrnl/UMD wrote. */
+    /* First synchronize only the DMA range selected by this context's live
+     * UAT. The old adapter-global pass copied every allocation from every
+     * process and was both the dominant DWM cost and a coherency violation. */
+    status = AgxwSubmitApplyShadowRangeLocked(
+        adapter, &source,
+        (uint64_t)pSubmitCommand->DmaBufferVirtualAddress,
+        (uint64_t)pSubmitCommand->DmaBufferSize,
+        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+    if (!NT_SUCCESS(status))
+        goto unlock;
     diag_stage = 8;
     AgxwSubmitDiagCaptureDmaPathLocked(
         adapter, &source,
@@ -2131,17 +2383,23 @@ NTSTATUS AgxwSubmitCommandVirtual(
         goto unlock;
     }
     diag_stage = 10;
-    /* Zero-copy UMA: the UAT leaves are encoded directly from the source
-     * physical pages, so the GPU reads/writes the SAME DRAM Mesa's CPU pointer
-     * writes.  There is no shadow to reconcile -- the source->shadow plan and
-     * full-coverage gathers are deleted (they copied gigabytes per DWM session
-     * and were the compute-execution confounder).  A KeMemoryBarrier before ring
-     * publication (below) is the only ordering needed; AGX shared mappings are
-     * IO-coherent with the CPU caches.  We still VALIDATE the compute executable
-     * is present + non-zero -- a missing linked shader reaches firmware, times
-     * out, and trips the scheduler reset -- reading the source pages directly. */
+    status = AgxwSubmitSyncPlanForGpuLocked(
+        adapter, &source, &view, &preflight->plan);
+    if (!NT_SUCCESS(status))
+        goto unlock;
     status = AgxwSubmitSyncComputeExecutablesLocked(
         adapter, &source, &view, &preflight->plan);
+    if (!NT_SUCCESS(status))
+        goto unlock;
+    /* Full-coverage gather: the plan-named syncs above only cover the CDM
+     * stream, USC first range and sampler/helper pages.  A dispatch also
+     * dereferences Mesa's root/descriptor/uniform BOs (holding the input and
+     * output GPU addresses), the input data, and shader code past the first
+     * range -- all reached indirectly and NOT in the plan.  0.1.157 stopped
+     * syncing those, so the GPU walked valid streams into stale zero shadow and
+     * hung with no completion.  Restore full coverage so every bound CPU byte is
+     * in the GPU-visible shadow before publication. */
+    status = AgxwSyncAllocationsToShadowLocked(adapter);
     if (!NT_SUCCESS(status))
         goto unlock;
     AgxwSubmitDiagCapturePlanLocked(
@@ -2406,12 +2664,13 @@ NTSTATUS AgxwSubmitCommandVirtual(
                  * the scheduler fence durable before ancillary metadata
                  * consumption, so any later invariant failure can be
                  * terminalized through the ordinary scheduler-fault route. */
-                /* Zero-copy UMA: no shadow to mark gpu-dirty; the GPU's writes
-                 * land directly in the source pages the CPU reads at
-                 * completion, so there is nothing to reconcile. */
                 publish_status =
-                    AgxwQueueSubmitTransactionPublishLocked(
-                        adapter, transaction, TRUE, TRUE, TRUE);
+                    AgxwSubmitMarkAttachmentsGpuDirtyLocked(
+                        adapter, &source, &preflight->plan);
+                if (NT_SUCCESS(publish_status))
+                    publish_status =
+                        AgxwQueueSubmitTransactionPublishLocked(
+                            adapter, transaction, TRUE, TRUE, TRUE);
                 if (NT_SUCCESS(publish_status)) {
                     queue_published = TRUE;
                     queue_armed = FALSE;
