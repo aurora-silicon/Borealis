@@ -21,7 +21,11 @@
 ;                     question it answers is entirely a dxgkrnl question.
 ;
 ; Both map to the same install section. What the driver actually does is
-; governed by AgxwStartMode, which ships 0 (fail closed) regardless of node.
+; governed by AgxwStartMode. As of 0.1.172 the package ships it =2 (FULL start:
+; the driver becomes the active WDDM display adapter). It ships =0 (fail closed)
+; only for a probe-only package; 1 (publish, no render) is never shipped. AddReg
+; is re-applied at every boot device-config, so the shipped value -- not any
+; per-boot hand-arm -- is authoritative.
 ;
 ; StartType is 3 (demand) and FeatureScore is weak, for the same reason
 ; AppleDisplay's is: a broken package must never cost the working desktop.
@@ -662,7 +666,34 @@ Provider    = %ProviderString%
 ; rework is the follow-up). Also bounds AgxwAcquireAllocationShadowSubmission (was an
 ; unbounded wait that wedged the whole guest when a dispatch never completed) to 3x5s ->
 ; STATUS_IO_TIMEOUT. New diag: AgxwShadowFullSyncPages/SubmitTimeouts/SyncFailures.
-DriverVer   = 08/10/2026,0.1.172.0
+; 0.1.168-0.1.172: zero-copy UMA rework (0.1.168) then the StartMode discovery. The whole
+; CM_PROB_FAILED_POST_START saga was AgxwStartMode=0 (fail-closed) baked into AddReg and
+; re-applied at every boot device-config, so per-boot arming could never win. 0.1.172 ships
+; AgxwStartMode=2 in the INF -> driver FULL-starts (AGX OK/CM_PROB_NONE, active WDDM display
+; adapter, DWM composites). Exonerated the zero-copy code and the DriverStore.
+; 0.1.173.0 fixes the two bugs full-start then exposed (dual Fable-5 diagnosis of a frozen
+; 0x133 crash captured via the m1n1 hypervisor):
+;  (A) BLANK PANEL / headless WinDisc 1024x768: dxgkrnl never committed a real VidPn.
+;      RecommendFunctionalVidPn was a stub returning NO_RECOMMENDED_FUNCTIONAL_VIDPN (the
+;      terminal "nothing displayable" -> headless). Now it builds+pins the one-path native
+;      VidPn. AppleDisplayFillSignalInfo published a physically-impossible signal (3024x1964
+;      active with 1080p 148.5MHz/67500 constants) that DMM cofunc-validation pruned every
+;      round -> made self-consistent from NativeTiming while keeping zero-blanking (no
+;      monitor.sys DTD collision). AppleDisplaySourceModeMatches widened (X8R8G8B8, CB_SRGB,
+;      flexible stride) so DMM-canonicalized pins pass IsSupportedVidPn/CommitVidPn. Child
+;      status now reports Connected unconditionally (fixed internal panel).
+;  (B) 0x133 DPC_WATCHDOG (cumulative; CPU0 spun in MiFastLockLeafPageTable during a user
+;      fault under the DWM crash-storm): completion-time shadow copy-out
+;      (AgxwMemoryCopyShadowToSourcePageLocked) wrote 16KiB through a stale kernel alias of
+;      pages VidMm had already freed+recycled (incl. user page-table pages) -> corrupt PTEs
+;      -> leaf-lock livelock. Fix: aperture UNMAP now unbinds allocation shadow ranges and
+;      releases their SourceAliases (copy-out only while still pinned); the copy-out now
+;      proves page ownership through a live aperture mapping before writing;
+;      DestroyAllocation never returns STATUS_DEVICE_BUSY (always unbinds/releases aliases).
+;      Display-side: a failed flip poisons only the display, not adapter-wide paging; the
+;      CRTC_VSYNC timer arms only on DxgkDdiControlInterrupt(enable), not at StartDevice.
+;      New diag: AllocationShadowStaleCopyOuts/StaleLastPa/AllocationDestroyDeferrals.
+DriverVer   = 08/10/2026,0.1.173.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

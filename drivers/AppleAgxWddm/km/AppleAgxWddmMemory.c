@@ -390,6 +390,64 @@ static NTSTATUS AgxwMemoryCopySourceToShadowPageLocked(
     return STATUS_SUCCESS;
 }
 
+/* DeviceLock must be held (every caller holds it; it also guards
+ * ApertureMappings).  Authoritative "VidMm still owns these source pages for
+ * us" test that the self-referential AgxwMemorySourceAliasMatches cannot give:
+ * every source subpage PA must still be reachable through a LIVE, non-Dummy
+ * aperture mapping for THIS allocation.  When VidMm reclaims an allocation it
+ * detaches the aperture first (AgxwUnmapApertureSegment replaces the range with
+ * a Dummy mapping) before the backing pages are freed and recycled, so a source
+ * PA that no longer appears in any live mapping is a page the driver must never
+ * write -- doing so is the completion-time 16 KiB write-after-free that
+ * bugchecks 0x133 once the pages have been recycled into user page tables. */
+static BOOLEAN AgxwAllocationSourcePagesMapped(
+    const AGXW_ADAPTER *Adapter, const AGXW_ALLOCATION *Allocation,
+    const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
+{
+    HANDLE allocationHandle = (HANDLE)(ULONG_PTR)Allocation;
+    SIZE_T subpage;
+
+    if (Adapter == NULL || Allocation == NULL || SourcePa == NULL ||
+        Adapter->ApertureMappings == NULL) {
+        return FALSE;
+    }
+    for (subpage = 0u;
+         subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
+        PFN_NUMBER want = (PFN_NUMBER)(SourcePa[subpage] >> PAGE_SHIFT);
+        BOOLEAN found = FALSE;
+        ULONG index;
+
+        for (index = 0u;
+             index < Adapter->ApertureMappingCapacity && !found; index++) {
+            const AGXW_APERTURE_MAPPING *mapping =
+                &Adapter->ApertureMappings[index];
+            PPFN_NUMBER pfns;
+            SIZE_T first;
+            SIZE_T limit;
+            SIZE_T mdl_page;
+
+            if (!mapping->InUse || mapping->Dummy ||
+                mapping->Mdl == NULL || mapping->NumberOfPages == 0u ||
+                mapping->Allocation != allocationHandle) {
+                continue;
+            }
+            pfns = MmGetMdlPfnArray(mapping->Mdl);
+            first = (SIZE_T)mapping->MdlOffset;
+            limit = first + mapping->NumberOfPages;
+            for (mdl_page = first; mdl_page < limit; mdl_page++) {
+                if (pfns[mdl_page] == want) {
+                    found = TRUE;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 static NTSTATUS AgxwMemoryCopyShadowToSourcePageLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     SIZE_T PageIndex)
@@ -866,6 +924,28 @@ NTSTATUS AgxwSyncAllocationsForCpuLocked(
             NTSTATUS status;
 
             if (allocation->ShadowPages[page_index].gpu_dirty == 0u) {
+                continue;
+            }
+            /* Ownership proof before the shadow->source write-back.  If VidMm
+             * has reclaimed this allocation's pages (aperture detached to a
+             * Dummy mapping), the source PAs no longer belong to us; writing the
+             * 16 KiB shadow through the stale alias would clobber whatever now
+             * owns those recycled pages -- the 0x133 write-after-free.  Skip it
+             * exactly like the benign no-alias case below. */
+            if (!AgxwAllocationSourcePagesMapped(
+                    Adapter, allocation,
+                    allocation->ShadowPages[page_index].source_pa)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->AllocationShadowStaleCopyOuts);
+                (VOID)InterlockedExchange(
+                    &Adapter->AllocationShadowStaleLastPaLow,
+                    (LONG)(uint32_t)
+                        allocation->ShadowPages[page_index].source_pa[0]);
+                (VOID)InterlockedExchange(
+                    &Adapter->AllocationShadowStaleLastPaHigh,
+                    (LONG)(uint32_t)
+                        (allocation->ShadowPages[page_index].source_pa[0] >>
+                         32));
                 continue;
             }
             status = AgxwMemoryCopyShadowToSourcePageLocked(

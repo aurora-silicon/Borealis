@@ -77,12 +77,14 @@ grep -Fq 'ACPI\NTAS0024' "$inf" || {
 grep -Fq 'Root\AppleAgxWddm' "$inf" || {
     print -u2 "$inf does not bind Root\AppleAgxWddm; the caps probe needs it"; exit 3
 }
-# The packaged start mode must be 0. An adapter that starts but cannot render is
-# still an adapter the OS can try to use, so probe mode is enabled by hand per
-# boot and must never ship on. Checked HERE as well as at build time because
-# this is the last artifact anyone inspects before it reaches the target.
-grep -Eq '^HKR,,[[:space:]]*AgxwStartMode,[[:space:]]*%REG_DWORD%,[[:space:]]*0[[:space:]]*$' "$inf" || {
-    print -u2 "$inf does not ship AgxwStartMode = 0"; exit 3
+# The packaged start mode must be 0 (fail-closed probe) or 2 (FULL start). The
+# INF AddReg is re-applied at every boot device-config, so a per-boot hand-arm
+# can never win against a baked 0 -- shipping 2 is the only way the driver
+# FULL-starts as the active WDDM display adapter. 1 (publish-only, no render) is
+# never a valid ship value. Checked HERE as well as at build time because this
+# is the last artifact anyone inspects before it reaches the target.
+grep -Eq '^HKR,,[[:space:]]*AgxwStartMode,[[:space:]]*%REG_DWORD%,[[:space:]]*[02][[:space:]]*$' "$inf" || {
+    print -u2 "$inf does not ship AgxwStartMode = 0 or 2"; exit 3
 }
 service_body=$(awk '
     $0 == "[AppleAgxWddm_Service_Inst]" { active = 1; next }

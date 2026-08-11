@@ -598,6 +598,15 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG AllocationShadowSyncFailures;
     volatile LONG AllocationShadowFullSyncPages;
     volatile LONG AllocationShadowSubmissionTimeouts;
+    /* Ownership-proof guard: a completion copy-out was refused because the
+     * source pages are no longer backed by a live, non-Dummy aperture mapping
+     * for the allocation (VidMm reclaimed them).  A nonzero count is direct
+     * evidence the driver would otherwise have written 16 KiB through a stale
+     * alias into recycled physical pages (the 0x133 write-after-free). */
+    volatile LONG AllocationShadowStaleCopyOuts;
+    volatile LONG AllocationShadowStaleLastPaLow;
+    volatile LONG AllocationShadowStaleLastPaHigh;
+    volatile LONG AllocationDestroyDeferrals;
     /* Zero-copy UMA census: valid allocation leaves encoded directly from the
      * source PA.  ZcLeaf4KValidCount is expected to stay 0 (everything is 64K
      * under the MinimumPageSize=64K contract); nonzero proves an allocation

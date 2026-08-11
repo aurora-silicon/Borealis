@@ -68,8 +68,6 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 
 VOID AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 {
-    LARGE_INTEGER due;
-
     if (Adapter == NULL) {
         return;
     }
@@ -86,12 +84,15 @@ VOID AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 0);
     (VOID)InterlockedExchange(&Adapter->DisplayFlipLastStatus,
                               (LONG)STATUS_SUCCESS);
-    (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 1);
+    /* Prime the flip machinery but do NOT arm the CRTC_VSYNC timer here.
+     * Reporting DXGK_INTERRUPT_CRTC_VSYNC before dxgkrnl has enabled the
+     * interrupt via DxgkDdiControlInterrupt feeds vblank notifications for a
+     * source dxgkrnl has not activated -- carrying a present address it never
+     * assigned -- which at best is ignored and at worst retires buffers against
+     * a phantom cadence.  AgxwControlDisplayVsync(enable) arms the periodic
+     * timer when dxgkrnl actually requests vblank. */
+    (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 0);
     KeMemoryBarrier();
-    due.QuadPart = -AGXW_DISPLAY_VSYNC_DUE_100NS;
-    (VOID)KeSetTimerEx(&Adapter->DisplayVsyncTimer, due,
-                       AGXW_DISPLAY_VSYNC_PERIOD_MS,
-                       &Adapter->DisplayVsyncTimerDpc);
 }
 
 NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
@@ -176,7 +177,12 @@ NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer(
         !Adapter->Display.Started || Adapter->Display.FrameBuffer.base == NULL ||
         Adapter->Display.FrameBuffer.width != View->Width ||
         Adapter->Display.FrameBuffer.height != View->Height ||
-        View->Format != D3DDDIFMT_A8R8G8B8) {
+        (View->Format != D3DDDIFMT_A8R8G8B8 &&
+         View->Format != D3DDDIFMT_X8R8G8B8)) {
+        /* X8R8G8B8 and A8R8G8B8 are byte-identical BGRA for a scanout blit;
+         * accept both so a DMM-canonicalized X8R8G8B8 primary (see the widened
+         * AppleDisplaySourceModeMatches) is copied instead of freezing the
+         * display. */
         status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
         goto Exit;
     }
@@ -460,8 +466,12 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                 &adapter->DisplayFlipDisplayedAddress,
                 address.QuadPart);
         } else {
+            /* A failed scanout copy is a DISPLAY problem -- poison only the
+             * flip path, never adapter-wide VidMm paging.  Setting
+             * PagingPoisoned here would convert a cosmetic flip failure into a
+             * whole-adapter wedge. */
             (VOID)InterlockedExchange(
-                &adapter->PagingPoisoned, 1);
+                &adapter->DisplayFlipPoisoned, 1);
         }
         AgxwDereferenceDisplayAllocation(adapter, view.Allocation);
     }

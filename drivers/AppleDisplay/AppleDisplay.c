@@ -1210,15 +1210,15 @@ static NTSTATUS AppleDisplayQueryChildStatusInner(_In_ const PVOID MiniportDevic
     }
     switch (ChildStatus->Type) {
     case StatusConnection: {
-        BOOLEAN Started;
-
-        ExAcquireFastMutex(&Device->DcpRuntimeLock);
-        Started = Device->Started;
-        ExReleaseFastMutex(&Device->DcpRuntimeLock);
-        /* The panel is physically fixed, but an inactive miniport no longer
-         * owns a child. This also closes the queued PnP query race described
-         * by Microsoft's KMDOD reference implementation. */
-        ChildStatus->HotPlug.Connected = Started;
+        /* The internal panel is physically fixed and can never be unplugged, so
+         * report connected UNCONDITIONALLY.  HpdAwareness is AlwaysConnected and
+         * nothing in this driver ever calls DxgkCbIndicateChildStatus, so a
+         * single FALSE -- e.g. a PnP QueryChildStatus that races ahead of
+         * Device->Started -- latches the child disconnected forever, which
+         * presents as a CM_PROB_PHANTOM monitor and drives dxgkrnl onto the
+         * headless WinDisc fallback with the real panel dark.  TRUE is always
+         * the physically correct answer for this fixed target. */
+        ChildStatus->HotPlug.Connected = TRUE;
         return STATUS_SUCCESS;
     }
     case StatusRotation:
@@ -1303,40 +1303,45 @@ static VOID AppleDisplayFillSignalInfo(const PAPPLE_DISPLAY_DEVICE Device,
                                        D3DKMDT_VIDEO_SIGNAL_INFO *Signal)
 {
     const struct asi_disp_timing *T = &Device->NativeTiming;
+    ULONGLONG pixelRate;
 
-    /* The proven full-WDDM2 signal shape, verbatim from the two drivers
-     * known to commit on this dxgkrnl family: the raster equals the
-     * visible region (TotalSize == ActiveSize) and the frequencies are
-     * the fixed constants 148500000/2475000 (= 60 Hz), 67500/1 and a
-     * 148.5 MHz pixel rate (UTM viogpu3d viogpu_vidpn.cpp
-     * BuildVideoSignalInfo; Microsoft roskmd Vc4Display.cpp
-     * dxgkVideoSignalInfo).
+    /* Zero-blanking signal shape (TotalSize == ActiveSize), which the two
+     * full-WDDM2 drivers known to commit on this dxgkrnl family use -- but with
+     * frequencies derived SELF-CONSISTENTLY from the panel's own native timing
+     * rather than the fixed 1080p CEA constants the earlier build hard-coded.
+     * Those constants (148500000/2475000, 67500/1, 148.5 MHz) on a 3024x1964
+     * ActiveSize describe a physically impossible, internally contradictory
+     * signal -- 67500 lines/s cannot scan 1964 active lines at 60 Hz, and
+     * 148.5 MHz cannot fill 3024x1964 at 60 Hz -- and DMM's cofunctional/commit
+     * validation pruned it every round, the endless EnumVidPnCofuncModality
+     * pivot cycle in which CommitVidPn was never reached.  A zero-blanking
+     * raster clocked at hactive*vactive*60 is internally consistent, so DMM
+     * keeps it.
      *
-     * This deliberately does NOT reproduce the EDID DTD raster.  DMM only
-     * commits a target mode that pairs with a monitor source mode
-     * carrying the identical signal, and it compares the representation,
-     * not the timing: publishing the DTD's own raster here (real
-     * blanking, 10 kHz-quantized clock, unreduced 370240000/6170752
-     * fractions) left the pairing at the mercy of monitor.sys's canonical
-     * reconstruction of the same DTD, which absorbs our byte-different
-     * copy at pfnAddMode (MODE_ALREADY_IN_MODESET) and stores its own
-     * field encoding.  The exact (target, monitor) pair then never
-     * existed, DMM re-ran EnumVidPnCofuncModality over the same
-     * single-path VidPN (the observed 7x5 pivot cycle) and CommitVidPn
-     * was never reached.  The synthetic signal cannot collide with any
-     * EDID-derived mode, so the pair below always survives in both sets.
-     * No hardware is programmed from these values in rung (a); the DCP
-     * owns the real raster and the EDID keeps the monitor identity. */
+     * This still deliberately does NOT reproduce the EDID DTD raster.  The
+     * zero-blanking synthetic raster (no blanking, un-quantized clock) cannot
+     * collide with monitor.sys's canonical reconstruction of the DTD (real
+     * blanking, 10 kHz-quantized clock), so our (target, monitor) pair is never
+     * absorbed at pfnAddMode (the 0.1.158 MODE_ALREADY_IN_MODESET bug).  Both
+     * the target mode and the RecommendMonitorModes monitor mode are built from
+     * THIS one function, so the pair stays byte-identical and always exists in
+     * both sets.  No hardware is programmed from these values; the DCP owns the
+     * real raster and the EDID keeps the monitor identity. */
     RtlZeroMemory(Signal, sizeof(*Signal));
+    pixelRate = (ULONGLONG)T->hactive * (ULONGLONG)T->vactive * 60ull;
     Signal->VideoStandard = D3DKMDT_VSS_OTHER;
     Signal->TotalSize.cx = (LONG)T->hactive;
     Signal->TotalSize.cy = (LONG)T->vactive;
     Signal->ActiveSize = Signal->TotalSize;
-    Signal->VSyncFreq.Numerator = 148500000u;
-    Signal->VSyncFreq.Denominator = 2475000u;
-    Signal->HSyncFreq.Numerator = 67500u;
+    /* VSync = PixelRate / (hactive*vactive) = 60 Hz, left unreduced (UTM
+     * style); HSync = vactive*60 lines/s.  Pair identity depends only on these
+     * exact field values, which are deterministic from NativeTiming. */
+    Signal->VSyncFreq.Numerator = (ULONG)pixelRate;
+    Signal->VSyncFreq.Denominator =
+        (ULONG)((ULONGLONG)T->hactive * (ULONGLONG)T->vactive);
+    Signal->HSyncFreq.Numerator = (ULONG)T->vactive * 60u;
     Signal->HSyncFreq.Denominator = 1u;
-    Signal->PixelRate = 148500000u;
+    Signal->PixelRate = pixelRate;
     Signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
@@ -1350,13 +1355,22 @@ static BOOLEAN AppleDisplaySourceModeMatches(
         return FALSE;
     }
     Format = &Mode->Format.Graphics;
+    /* Widened so DMM-canonicalized source pins survive IsSupportedVidPn and
+     * CommitVidPn: DMM commonly builds boot/CCD primaries as X8R8G8B8, derives
+     * the color basis from the sRGB monitor mode, and may leave Stride 0 or a
+     * larger-than-native pitch.  The CPU-copy scanout does not require the panel
+     * stride, so accept any stride that can hold one row.  Size and direct pixel
+     * access are still exact. */
     return Format->PrimSurfSize.cx == Device->FrameBuffer.width &&
            Format->PrimSurfSize.cy == Device->FrameBuffer.height &&
            Format->VisibleRegionSize.cx == Device->FrameBuffer.width &&
            Format->VisibleRegionSize.cy == Device->FrameBuffer.height &&
-           Format->Stride == Device->FrameBuffer.stride &&
-           Format->PixelFormat == D3DDDIFMT_A8R8G8B8 &&
+           (Format->Stride == 0 ||
+            Format->Stride >= Device->FrameBuffer.width * 4) &&
+           (Format->PixelFormat == D3DDDIFMT_A8R8G8B8 ||
+            Format->PixelFormat == D3DDDIFMT_X8R8G8B8) &&
            (Format->ColorBasis == D3DKMDT_CB_SCRGB ||
+            Format->ColorBasis == D3DKMDT_CB_SRGB ||
             Format->ColorBasis == D3DKMDT_CB_UNINITIALIZED) &&
            Format->PixelValueAccessMode == D3DKMDT_PVAM_DIRECT;
 }
@@ -1745,15 +1759,175 @@ static NTSTATUS AppleDisplayIsSupportedVidPnInner(
     return STATUS_SUCCESS;
 }
 
+/* Defined below; RecommendFunctionalVidPn builds and pins the native VidPN from
+ * the same single source/target modes the cofunctional enumeration publishes. */
+static NTSTATUS AppleDisplayAddSingleSourceMode(
+    const PAPPLE_DISPLAY_DEVICE Device,
+    const DXGK_VIDPNSOURCEMODESET_INTERFACE *ModeSetInterface,
+    D3DKMDT_HVIDPNSOURCEMODESET hModeSet);
+static NTSTATUS AppleDisplayAddSingleTargetMode(
+    PAPPLE_DISPLAY_DEVICE Device,
+    const DXGK_VIDPNTARGETMODESET_INTERFACE *ModeSetInterface,
+    D3DKMDT_HVIDPNTARGETMODESET hModeSet);
+static BOOLEAN AppleDisplaySourceModeSetWasConsumed(NTSTATUS Status);
+static BOOLEAN AppleDisplayTargetModeSetWasConsumed(NTSTATUS Status);
+
 static NTSTATUS AppleDisplayRecommendFunctionalVidPn(
     _In_ const HANDLE hAdapter,
     _In_ const DXGKARG_RECOMMENDFUNCTIONALVIDPN *const pRecommendFunctionalVidPn)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext((PVOID)hAdapter);
-    NTSTATUS Status = STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
+    D3DKMDT_HVIDPN hVidPn;
+    const DXGK_VIDPN_INTERFACE *VidPnInterface = NULL;
+    D3DKMDT_HVIDPNTOPOLOGY hTopology = 0;
+    const DXGK_VIDPNTOPOLOGY_INTERFACE *TopologyInterface = NULL;
+    D3DKMDT_VIDPN_PRESENT_PATH *Path = NULL;
+    D3DKMDT_HVIDPNSOURCEMODESET hSourceModeSet = 0;
+    const DXGK_VIDPNSOURCEMODESET_INTERFACE *SourceModeSetInterface = NULL;
+    D3DKMDT_HVIDPNTARGETMODESET hTargetModeSet = 0;
+    const DXGK_VIDPNTARGETMODESET_INTERFACE *TargetModeSetInterface = NULL;
+    const D3DKMDT_VIDPN_SOURCE_MODE *AddedSource = NULL;
+    const D3DKMDT_VIDPN_TARGET_MODE *AddedTarget = NULL;
+    D3DKMDT_VIDEO_PRESENT_SOURCE_MODE_ID SourceModeId;
+    D3DKMDT_VIDEO_PRESENT_TARGET_MODE_ID TargetModeId;
+    BOOLEAN sourceSetOwned = FALSE;
+    BOOLEAN targetSetOwned = FALSE;
+    NTSTATUS Status;
 
-    UNREFERENCED_PARAMETER(pRecommendFunctionalVidPn);
-    /* Let dxgkrnl construct the VidPN from our monitor modes. */
+    if (Device == NULL || pRecommendFunctionalVidPn == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    hVidPn = pRecommendFunctionalVidPn->hRecommendedFunctionalVidPn;
+
+    /* DMM's own cofunctional search cannot pair our single native mode into a
+     * committable VidPN, so when dxgkrnl falls back to asking the driver to
+     * build one we must actually build it -- returning NO_RECOMMENDED here is
+     * the terminal "this target can display nothing", after which dxgkrnl
+     * abandons the target and simulates the headless WinDisc source.  Construct
+     * the one path source0 -> target0 and PIN our single native source and
+     * target modes (same modes AddSingleSourceMode/AddSingleTargetMode publish,
+     * so the pair matches IsSupportedVidPn/CommitVidPn exactly). */
+    Status = Device->DxgkInterface.DxgkCbQueryVidPnInterface(
+        hVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &VidPnInterface);
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+    Status = VidPnInterface->pfnGetTopology(hVidPn, &hTopology,
+                                            &TopologyInterface);
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+
+    /* ---- present path source0 -> target0 ---- */
+    Status = TopologyInterface->pfnCreateNewPathInfo(hTopology, &Path);
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+    Path->VidPnSourceId = APPLE_DISPLAY_VIDPN_SOURCE_ID;
+    Path->VidPnTargetId = APPLE_DISPLAY_VIDPN_TARGET_ID;
+    Path->ImportanceOrdinal = D3DKMDT_VPPI_PRIMARY;
+    Path->ContentTransformation.Scaling = D3DKMDT_VPPS_IDENTITY;
+    Path->ContentTransformation.ScalingSupport.Identity = 1;
+    Path->ContentTransformation.Rotation = D3DKMDT_VPPR_IDENTITY;
+    Path->ContentTransformation.RotationSupport.Identity = 1;
+    Path->VidPnTargetColorBasis = D3DKMDT_CB_SCRGB;
+    Path->VidPnTargetColorCoeffDynamicRanges.FirstChannel = 8;
+    Path->VidPnTargetColorCoeffDynamicRanges.SecondChannel = 8;
+    Path->VidPnTargetColorCoeffDynamicRanges.ThirdChannel = 8;
+    Path->VidPnTargetColorCoeffDynamicRanges.FourthChannel = 0;
+    Path->Content = D3DKMDT_VPPC_GRAPHICS;
+    Path->GammaRamp.Type = D3DDDI_GAMMARAMP_DEFAULT;
+    Path->GammaRamp.DataSize = 0;
+    Status = TopologyInterface->pfnAddPath(hTopology, Path);
+    if (!NT_SUCCESS(Status)) {
+        (VOID)TopologyInterface->pfnReleasePathInfo(hTopology, Path);
+        goto Done;
+    }
+    Path = NULL; /* the topology owns it now */
+
+    /* ---- source mode set: add our native mode + pin ---- */
+    Status = VidPnInterface->pfnCreateNewSourceModeSet(
+        hVidPn, APPLE_DISPLAY_VIDPN_SOURCE_ID, &hSourceModeSet,
+        &SourceModeSetInterface);
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+    sourceSetOwned = TRUE;
+    Status = AppleDisplayAddSingleSourceMode(Device, SourceModeSetInterface,
+                                             hSourceModeSet);
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+    Status = SourceModeSetInterface->pfnAcquireFirstModeInfo(hSourceModeSet,
+                                                             &AddedSource);
+    if (!NT_SUCCESS(Status) || AddedSource == NULL) {
+        if (NT_SUCCESS(Status)) {
+            Status = STATUS_UNSUCCESSFUL;
+        }
+        goto Done;
+    }
+    SourceModeId = AddedSource->Id;
+    (VOID)SourceModeSetInterface->pfnReleaseModeInfo(hSourceModeSet, AddedSource);
+    AddedSource = NULL;
+    Status = SourceModeSetInterface->pfnPinMode(hSourceModeSet, SourceModeId);
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+    Status = VidPnInterface->pfnAssignSourceModeSet(
+        hVidPn, APPLE_DISPLAY_VIDPN_SOURCE_ID, hSourceModeSet);
+    if (AppleDisplaySourceModeSetWasConsumed(Status)) {
+        sourceSetOwned = FALSE;
+    }
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+
+    /* ---- target mode set: add our native mode + pin ---- */
+    Status = VidPnInterface->pfnCreateNewTargetModeSet(
+        hVidPn, APPLE_DISPLAY_VIDPN_TARGET_ID, &hTargetModeSet,
+        &TargetModeSetInterface);
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+    targetSetOwned = TRUE;
+    Status = AppleDisplayAddSingleTargetMode(Device, TargetModeSetInterface,
+                                             hTargetModeSet);
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+    Status = TargetModeSetInterface->pfnAcquireFirstModeInfo(hTargetModeSet,
+                                                             &AddedTarget);
+    if (!NT_SUCCESS(Status) || AddedTarget == NULL) {
+        if (NT_SUCCESS(Status)) {
+            Status = STATUS_UNSUCCESSFUL;
+        }
+        goto Done;
+    }
+    TargetModeId = AddedTarget->Id;
+    (VOID)TargetModeSetInterface->pfnReleaseModeInfo(hTargetModeSet, AddedTarget);
+    AddedTarget = NULL;
+    Status = TargetModeSetInterface->pfnPinMode(hTargetModeSet, TargetModeId);
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+    Status = VidPnInterface->pfnAssignTargetModeSet(
+        hVidPn, APPLE_DISPLAY_VIDPN_TARGET_ID, hTargetModeSet);
+    if (AppleDisplayTargetModeSetWasConsumed(Status)) {
+        targetSetOwned = FALSE;
+    }
+    if (!NT_SUCCESS(Status)) {
+        goto Done;
+    }
+
+    Status = STATUS_SUCCESS;
+
+Done:
+    if (sourceSetOwned && VidPnInterface != NULL) {
+        (VOID)VidPnInterface->pfnReleaseSourceModeSet(hVidPn, hSourceModeSet);
+    }
+    if (targetSetOwned && VidPnInterface != NULL) {
+        (VOID)VidPnInterface->pfnReleaseTargetModeSet(hVidPn, hTargetModeSet);
+    }
     if (Device != NULL) {
         AppleDisplayRuntimeRecordDmm(
             Device, &Device->RuntimeTelemetry.recommend_functional_calls,
