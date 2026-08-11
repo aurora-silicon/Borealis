@@ -36,6 +36,14 @@ driver_dir=${DRIVER_DIR:-$project_dir/build/apple-mtp-hid}
 
 driver_sys=$driver_dir/AppleMtpHid.sys
 driver_inf=$driver_dir/AppleMtpHid.inf
+
+# The trackpad's CBOR image.  Built from this machine's own Multitouch.im4p
+# rather than shipped in the repo: it is Apple firmware, and it is per-machine.
+# The name must match APPLE_MTP_HID_FIRMWARE_PATH in AppleMtpHidDriver.h.
+firmware_name='tpmtfw-j813.bin'
+firmware_bin=${MTP_FIRMWARE_BIN:-$project_dir/build/apple-mtp-hid/$firmware_name}
+multitouch_im4p=${MULTITOUCH_IM4P:-}
+installer_repo=${ASAHI_INSTALLER:-/Users/mcruz/Developer/aurora-silicon/asahi-installer}
 pfx=$cert_dir/OEM_Test_Cert_2017.pfx
 intermediate=$cert_dir/OEM_Intermediate_Cert_2017.cer
 root_cer=$cert_dir/OEM_Root_CA_2017.cer
@@ -77,6 +85,48 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 mkdir -p "$mount_point" "$work_dir/hives" "$work_dir/readback"
+
+# Build the CBOR image if it is not already there.  Without it the trackpad
+# never bootloads: the IOP reports "Grape interface configuration completed"
+# and then never becomes ready, and multi-touch produces no reports at all.
+if [[ ! -f $firmware_bin ]]; then
+    [[ -n $multitouch_im4p && -f $multitouch_im4p ]] || {
+        print -u2 "missing $firmware_bin"
+        print -u2 'set MULTITOUCH_IM4P to this machine'"'"'s Multitouch.im4p to build it.'
+        print -u2 'it lives in the IPSW under Firmware/, or on a running macOS at'
+        print -u2 '  /System/Volumes/iSCPreboot/<uuid>/restore/fud_firmware/j813/Multitouch.im4p'
+        exit 2
+    }
+    [[ -d $installer_repo/asahi_firmware ]] || {
+        print -u2 "need asahi-installer for the plist->CBOR conversion: $installer_repo"
+        exit 2
+    }
+    print "building $firmware_name from ${multitouch_im4p:t}"
+    mkdir -p "${firmware_bin:h}"
+    PYTHONPATH=$installer_repo /opt/homebrew/bin/python3.11 - \
+        "$multitouch_im4p" "$firmware_bin" <<'PY'
+import sys
+from asahi_firmware.multitouch import (load_plist_xml, plist_to_bin,
+    device_key_to_kind, DEVICE_KIND_UNKNOWN)
+from asahi_firmware.img4 import img4p_extract
+
+src, dst = sys.argv[1], sys.argv[2]
+tag, xml = img4p_extract(open(src, "rb").read())
+if tag != "mtfw":
+    sys.exit("unexpected im4p tag %r, expected mtfw" % tag)
+plist = load_plist_xml(xml.rstrip(b"\x00"))
+for key, value in plist.items():
+    if device_key_to_kind(key) == DEVICE_KIND_UNKNOWN:
+        continue
+    data = plist_to_bin[device_key_to_kind(key)](value)
+    open(dst, "wb").write(data)
+    print("  %s -> %d bytes" % (key, len(data)))
+    break
+else:
+    sys.exit("no trackpad key in %s" % src)
+PY
+fi
+[[ -f $firmware_bin ]] || { print -u2 "missing input: $firmware_bin"; exit 2; }
 
 print 'signing AppleMtpHid.sys with the WDK OEM test chain'
 signed_sys=$work_dir/AppleMtpHid.sys
@@ -187,6 +237,10 @@ wim_commands=$work_dir/wim-update.txt
 {
     print -r -- "add '$signed_sys' '\\Windows\\System32\\drivers\\$service_name.sys'"
     print -r -- "add '$driver_inf' '\\Windows\\INF\\$service_name.inf'"
+    # The driver opens this by absolute path at bootstrap time; see
+    # APPLE_MTP_HID_FIRMWARE_PATH.  It is not a driver-store payload, so it has
+    # to be placed here explicitly.
+    print -r -- "add '$firmware_bin' '\\Windows\\System32\\drivers\\$firmware_name'"
     print -r -- "add '$root_cer' '\\certs\\OEM_Root_CA_2017.cer'"
     print -r -- "add '$system_hive' '\\Windows\\System32\\config\\SYSTEM'"
 } >"$wim_commands"
@@ -195,12 +249,18 @@ wimlib-imagex verify "$boot_wim" >/dev/null
 
 wimlib-imagex extract "$boot_wim" "$wim_image" \
     "Windows/System32/drivers/$service_name.sys" \
+    "Windows/System32/drivers/$firmware_name" \
     "Windows/INF/$service_name.inf" \
     --preserve-dir-structure --dest-dir="$work_dir/readback" >/dev/null
 readback_sha=$(shasum -a 256 "$work_dir/readback/Windows/System32/drivers/$service_name.sys" | awk '{print $1}')
 signed_sha=$(shasum -a 256 "$signed_sys" | awk '{print $1}')
 [[ $readback_sha == $signed_sha ]] || {
     print -u2 'driver readback from WIM does not match the signed input'; exit 3
+}
+fw_readback_sha=$(shasum -a 256 "$work_dir/readback/Windows/System32/drivers/$firmware_name" | awk '{print $1}')
+fw_sha=$(shasum -a 256 "$firmware_bin" | awk '{print $1}')
+[[ $fw_readback_sha == $fw_sha ]] || {
+    print -u2 'firmware readback from WIM does not match the input'; exit 3
 }
 
 cp "$boot_wim" "$mount_point/sources/boot.wim"

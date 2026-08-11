@@ -30,8 +30,15 @@
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS 8U
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_BUFFER_CHARS \
     (APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS + 1U)
+/*
+ * The trackpad's CBOR image, staged next to the driver.  This is per-machine:
+ * it is built from that machine's own Multitouch.im4p, and the name has to
+ * match what tools/build-j813-mtp-input-winpe.sh installs.  J813 is the M5
+ * MacBook Air; the J414s name this used to carry is a different machine's
+ * firmware and will not bootload here.
+ */
 #define APPLE_MTP_HID_FIRMWARE_PATH         \
-    L"\\SystemRoot\\System32\\drivers\\tpmtfw-j414s.bin"
+    L"\\SystemRoot\\System32\\drivers\\tpmtfw-j813.bin"
 
 typedef struct _APPLE_MTP_MMIO {
     PUCHAR Base;

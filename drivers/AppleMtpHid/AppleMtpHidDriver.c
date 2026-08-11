@@ -347,8 +347,10 @@ AppleMtpBootstrapReportId(
         return APPLE_MTP_COMMAND_ENABLE_INTERFACE;
     case AppleMtpBootstrapCommandFirmware:
         return APPLE_MTP_COMMAND_SEND_FIRMWARE;
-    case AppleMtpBootstrapCommandResetAssert:
-    case AppleMtpBootstrapCommandResetRelease:
+    case AppleMtpBootstrapCommandResetAssertWill:
+    case AppleMtpBootstrapCommandResetAssertHas:
+    case AppleMtpBootstrapCommandResetReleaseWill:
+    case AppleMtpBootstrapCommandResetReleaseHas:
         return APPLE_MTP_COMMAND_RESET_INTERFACE;
     default:
         return 0U;
@@ -409,13 +411,39 @@ AppleMtpSendBootstrapCommand(
             Endpoint->FirmwareLength, context->TxPacket,
             sizeof(context->TxPacket), &length);
         break;
-    case AppleMtpBootstrapCommandResetAssert:
-    case AppleMtpBootstrapCommandResetRelease:
+    case AppleMtpBootstrapCommandResetAssertWill:
+    case AppleMtpBootstrapCommandResetAssertHas:
+    case AppleMtpBootstrapCommandResetReleaseWill:
+    case AppleMtpBootstrapCommandResetReleaseHas: {
+        UCHAR state =
+            (Command == AppleMtpBootstrapCommandResetAssertWill ||
+             Command == AppleMtpBootstrapCommandResetAssertHas) ? 0U : 2U;
+        UCHAR phase =
+            (Command == AppleMtpBootstrapCommandResetAssertWill ||
+             Command == AppleMtpBootstrapCommandResetReleaseWill) ?
+                APPLE_MTP_POWER_PHASE_WILL_CHANGE :
+                APPLE_MTP_POWER_PHASE_HAS_CHANGED;
+
+        /*
+         * The device needs time to settle between announcing the move into
+         * state 2 and being told it has happened; sending HasChanged too early
+         * is rejected.  Stalling here is safe because bootstrap commands are
+         * issued at PASSIVE_LEVEL from the endpoint work item.
+         */
+        if (Command == AppleMtpBootstrapCommandResetReleaseHas) {
+            LARGE_INTEGER delay;
+
+            delay.QuadPart = -(LONGLONG)APPLE_MTP_POWER_SETTLE_MS * 10000LL;
+            KeReleaseSpinLock(&context->TransportLock, oldIrql);
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            KeAcquireSpinLock(&context->TransportLock, &oldIrql);
+        }
+
         mtpStatus = AppleMtpBuildResetInterfacePacket(
-            sequence, Endpoint->Interface,
-            Command == AppleMtpBootstrapCommandResetAssert ? 0U : 2U,
+            sequence, Endpoint->Interface, state, phase, 0U,
             context->TxPacket, sizeof(context->TxPacket), &length);
         break;
+    }
     default:
         mtpStatus = AppleMtpInvalidArgument;
         break;

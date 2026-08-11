@@ -40,10 +40,19 @@ typedef enum _APPLE_MTP_BOOTSTRAP_STATE {
     AppleMtpBootstrapWaitEnable,
     AppleMtpBootstrapNeedFirmware,
     AppleMtpBootstrapWaitFirmware,
-    AppleMtpBootstrapNeedResetAssert,
-    AppleMtpBootstrapWaitResetAssert,
-    AppleMtpBootstrapNeedResetRelease,
-    AppleMtpBootstrapWaitResetRelease,
+    /*
+     * Power method 2 drives each state through a WillChange/HasChanged pair,
+     * so the two transitions the device needs -- state 0 ("assert") then
+     * state 2 ("release") -- are four messages, not two.
+     */
+    AppleMtpBootstrapNeedResetAssertWill,
+    AppleMtpBootstrapWaitResetAssertWill,
+    AppleMtpBootstrapNeedResetAssertHas,
+    AppleMtpBootstrapWaitResetAssertHas,
+    AppleMtpBootstrapNeedResetReleaseWill,
+    AppleMtpBootstrapWaitResetReleaseWill,
+    AppleMtpBootstrapNeedResetReleaseHas,
+    AppleMtpBootstrapWaitResetReleaseHas,
     AppleMtpBootstrapWaitReady,
     AppleMtpBootstrapReady,
     AppleMtpBootstrapFailed
@@ -53,9 +62,18 @@ typedef enum _APPLE_MTP_BOOTSTRAP_COMMAND {
     AppleMtpBootstrapCommandNone = 0,
     AppleMtpBootstrapCommandEnable,
     AppleMtpBootstrapCommandFirmware,
-    AppleMtpBootstrapCommandResetAssert,
-    AppleMtpBootstrapCommandResetRelease
+    AppleMtpBootstrapCommandResetAssertWill,
+    AppleMtpBootstrapCommandResetAssertHas,
+    AppleMtpBootstrapCommandResetReleaseWill,
+    AppleMtpBootstrapCommandResetReleaseHas
 } APPLE_MTP_BOOTSTRAP_COMMAND;
+
+/*
+ * Delay between WillChange and HasChanged for the transition into state 2.
+ * The interface's enable sequence specifies 50 ms, and the firmware only
+ * accepts HasChanged once the hardware has actually settled.
+ */
+#define APPLE_MTP_POWER_SETTLE_MS 50U
 
 typedef struct _APPLE_MTP_GPIO_REQUIREMENT {
     int Present;

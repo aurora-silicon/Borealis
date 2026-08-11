@@ -233,14 +233,53 @@ TestControlBuildersAndAcks(void)
     assert(command.Kind == AppleMtpControlCommandEnable &&
            command.TargetInterface == 3U);
 
+    /*
+     * Power method 2 on the wire.  Apple's setInterfacePowerHasChanged is
+     * 40 02 <iface> <state> 01 <status le32>; the four-byte method-1 form this
+     * once built is rejected by M5-era firmware with kIOReturnBadArgument
+     * before any field is read, so the length and the method byte are the two
+     * things worth pinning here.
+     */
     assert(AppleMtpBuildResetInterfacePacket(
-               10, 3, 2, packet, sizeof(packet), &length) == AppleMtpSuccess);
+               10, 3, 2, APPLE_MTP_POWER_PHASE_HAS_CHANGED, 0U,
+               packet, sizeof(packet), &length) == AppleMtpSuccess);
     ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(message.PayloadLength == 9U);
+    assert(message.Payload[0] == APPLE_MTP_COMMAND_RESET_INTERFACE &&
+           message.Payload[1] == APPLE_MTP_POWER_METHOD &&
+           message.Payload[2] == 3U && message.Payload[3] == 2U &&
+           message.Payload[4] == APPLE_MTP_POWER_PHASE_HAS_CHANGED &&
+           message.Payload[5] == 0U && message.Payload[6] == 0U &&
+           message.Payload[7] == 0U && message.Payload[8] == 0U);
     assert(AppleMtpParseControlCommand(&message, &command) == AppleMtpSuccess);
     assert(command.Kind == AppleMtpControlCommandReset &&
-           command.TargetInterface == 3U && command.ResetState == 2U);
+           command.TargetInterface == 3U && command.ResetState == 2U &&
+           command.PowerPhase == APPLE_MTP_POWER_PHASE_HAS_CHANGED &&
+           command.PowerStatus == 0U);
+
     assert(AppleMtpBuildResetInterfacePacket(
-               10, 3, 1, packet, sizeof(packet), &length) ==
+               10, 3, 0, APPLE_MTP_POWER_PHASE_WILL_CHANGE, 0U,
+               packet, sizeof(packet), &length) == AppleMtpSuccess);
+    ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(message.Payload[3] == 0U &&
+           message.Payload[4] == APPLE_MTP_POWER_PHASE_WILL_CHANGE);
+
+    /* The status word round-trips little-endian. */
+    assert(AppleMtpBuildResetInterfacePacket(
+               10, 3, 2, APPLE_MTP_POWER_PHASE_HAS_CHANGED, 0xdeadbeefU,
+               packet, sizeof(packet), &length) == AppleMtpSuccess);
+    ParsePacketAndMessage(packet, length, &packetView, &message);
+    assert(message.Payload[5] == 0xefU && message.Payload[6] == 0xbeU &&
+           message.Payload[7] == 0xadU && message.Payload[8] == 0xdeU);
+    assert(AppleMtpParseControlCommand(&message, &command) == AppleMtpSuccess);
+    assert(command.PowerStatus == 0xdeadbeefU);
+
+    assert(AppleMtpBuildResetInterfacePacket(
+               10, 3, 1, APPLE_MTP_POWER_PHASE_WILL_CHANGE, 0U,
+               packet, sizeof(packet), &length) ==
+           AppleMtpUnsupportedMessage);
+    assert(AppleMtpBuildResetInterfacePacket(
+               10, 3, 2, 2U, 0U, packet, sizeof(packet), &length) ==
            AppleMtpUnsupportedMessage);
 
     assert(AppleMtpBuildGetReportPacket(
@@ -563,17 +602,45 @@ TestBootstrapStateAndGpio(void)
     assert(AppleMtpBootstrapCommandComplete(
                &touch, AppleMtpBootstrapCommandFirmware, 0U) ==
            AppleMtpBootstrapSuccess);
+    /*
+     * Power method 2: each of the two states is a WillChange/HasChanged pair,
+     * so the firmware is followed by four messages in a fixed order.
+     */
+    assert(AppleMtpBootstrapNextCommand(&touch) ==
+           AppleMtpBootstrapCommandResetAssertWill);
     assert(AppleMtpBootstrapCommandSent(
-               &touch, AppleMtpBootstrapCommandResetAssert) ==
+               &touch, AppleMtpBootstrapCommandResetAssertWill) ==
            AppleMtpBootstrapSuccess);
     assert(AppleMtpBootstrapCommandComplete(
-               &touch, AppleMtpBootstrapCommandResetAssert, 0U) ==
+               &touch, AppleMtpBootstrapCommandResetAssertWill, 0U) ==
            AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapNextCommand(&touch) ==
+           AppleMtpBootstrapCommandResetAssertHas);
     assert(AppleMtpBootstrapCommandSent(
-               &touch, AppleMtpBootstrapCommandResetRelease) ==
+               &touch, AppleMtpBootstrapCommandResetAssertHas) ==
            AppleMtpBootstrapSuccess);
     assert(AppleMtpBootstrapCommandComplete(
-               &touch, AppleMtpBootstrapCommandResetRelease, 0U) ==
+               &touch, AppleMtpBootstrapCommandResetAssertHas, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapNextCommand(&touch) ==
+           AppleMtpBootstrapCommandResetReleaseWill);
+    assert(AppleMtpBootstrapCommandSent(
+               &touch, AppleMtpBootstrapCommandResetReleaseWill) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &touch, AppleMtpBootstrapCommandResetReleaseWill, 0U) ==
+           AppleMtpBootstrapSuccess);
+    /* Out-of-order HasChanged for the wrong state must not be accepted. */
+    assert(AppleMtpBootstrapCommandSent(
+               &touch, AppleMtpBootstrapCommandResetAssertHas) ==
+           AppleMtpBootstrapInvalidState);
+    assert(AppleMtpBootstrapNextCommand(&touch) ==
+           AppleMtpBootstrapCommandResetReleaseHas);
+    assert(AppleMtpBootstrapCommandSent(
+               &touch, AppleMtpBootstrapCommandResetReleaseHas) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &touch, AppleMtpBootstrapCommandResetReleaseHas, 0U) ==
            AppleMtpBootstrapSuccess);
     assert(touch.State == AppleMtpBootstrapWaitReady);
     assert(AppleMtpBootstrapMatchGpioEvent(&touch, &event) ==
