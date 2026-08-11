@@ -42,7 +42,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 usage() {
-    printf 'Usage: %s [--no-reboot] [--no-chainload] [--keep-rxdiag] [--pause-before-guest] [--m1n1-script PATH] [--validate-only] [--device PATH] [--uart-device PATH] [--no-uart-log] --m1n1-artifacts DIR --mu-artifacts DIR [--winpe-image PATH] [--winpe-image-sha256 SHA256]\n' "$0"
+    printf 'Usage: %s [--no-reboot] [--no-chainload] [--keep-rxdiag] [--pause-before-guest] [--m1n1-script PATH|--no-m1n1-script] [--validate-only] [--device PATH] [--uart-device PATH] [--no-uart-log] --m1n1-artifacts DIR --mu-artifacts DIR [--winpe-image PATH] [--winpe-image-sha256 SHA256]\n' "$0"
     printf '\nValidate the J813 artifacts, RAM-chainload m1n1, and launch the M5 UEFI shell or an appended WinPE disk.\n'
 }
 
@@ -53,6 +53,7 @@ while (($#)); do
         --keep-rxdiag) QUIET_RXDIAG=0; shift ;;
         --pause-before-guest) PAUSE_BEFORE_GUEST=1; shift ;;
         --m1n1-script) M1N1_PRELOAD_SCRIPT="$2"; shift 2 ;;
+        --no-m1n1-script) M1N1_PRELOAD_SCRIPT=""; shift ;;
         --validate-only) VALIDATE_ONLY=1; shift ;;
         --no-uart-log) CAPTURE_MU_UART=0; shift ;;
         --device) M1N1_DEVICE="$2"; shift 2 ;;
@@ -73,6 +74,10 @@ if [[ "$EXPECTED_MU_PROFILE" == "storage-probe" && -z "$WINPE_IMAGE" ]]; then
     printf 'The storage-probe Mu profile requires --winpe-image (or AURORA_WINPE_IMAGE); refusing to fall back to the firmware-volume application.\n' >&2
     exit 2
 fi
+
+# T8142 currently takes a pre-Mu EL2 timer-probe exception when any m1n1
+# run_guest preload is installed.  Keep WinPE launches preload-free by default;
+# observability remains opt-in through --m1n1-script once that path is safe.
 
 [[ -n "$M1N1_ARTIFACT_DIR" && -d "$M1N1_ARTIFACT_DIR" ]] || {
     printf 'Missing required m1n1 artifact directory: %s\n' "$M1N1_ARTIFACT_DIR" >&2
@@ -297,6 +302,7 @@ printf '[3/3] Launching J813 Mu; primary trace: %s\n' "$MU_LOG"
 args=(-r -E 0 -l "$MU_LOG" --abort-on-script-error)
 ((PAUSE_BEFORE_GUEST)) && args+=(-S)
 [[ -z "$M1N1_PRELOAD_SCRIPT" ]] || args+=(-m "$M1N1_PRELOAD_SCRIPT")
+[[ "${AURORADBG_HOOK_EXCEPTIONS:-0}" == "1" ]] && args+=(-e)
 if [[ -n "$WINPE_IMAGE" ]]; then
     args+=(-a "$WINPE_HEADER" -a "$WINPE_IMAGE")
 fi

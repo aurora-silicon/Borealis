@@ -142,6 +142,16 @@ class J813TargetTests(unittest.TestCase):
             self.assertNotEqual(completed.returncode, 0)
             self.assertIn("does not match its manifest", completed.stderr)
 
+    def test_winpe_launcher_defaults_to_no_preload(self):
+        launcher = LAUNCHER.read_text(encoding="utf-8")
+        self.assertNotIn(
+            'M1N1_PRELOAD_SCRIPT="$REPO_DIR/auroradbg/src/auroradbg/m1n1_control_plugin.py"',
+            launcher,
+        )
+        self.assertIn("--no-m1n1-script", launcher)
+        self.assertIn("--m1n1-script", launcher)
+        self.assertIn('args+=(-m "$M1N1_PRELOAD_SCRIPT")', launcher)
+
 
 if __name__ == "__main__":
     unittest.main()
