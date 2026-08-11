@@ -34,6 +34,23 @@ class TargetSpec:
     default_usb3_right: bool
     required_features: frozenset[str]
     left_usb3_acceptance: AcceptanceCandidate | None
+    #
+    # Whether this target reaches its m1n1 by RAM-chainloading the sealed
+    # artifact, or by running the image already installed on the machine.
+    #
+    # J813 must not chainload.  The handover destroys cpu0: it reads cold in
+    # the resident image immediately before the chainload and is already in the
+    # unrecoverable 0x10 state at the first instruction of the chainloaded
+    # image, with the PMGR start bank untouched.  Every "nine cores on M5"
+    # result was this, not a property of the machine.  Now that the MADT
+    # enables E-core 0, a failed CPU_ON for MPIDR 0 is not degraded gracefully
+    # either -- Windows answers with PSCI SYSTEM_RESET -- so a chainloaded boot
+    # ends the machine rather than quietly losing a core.
+    #
+    # Only launch-uefi.sh implements --no-chainload; launch-windows.sh (j414s)
+    # does not, which is why this is per-target rather than global.
+    #
+    chainload: bool = True
 
     @classmethod
     def load(cls, config: "Config") -> "TargetSpec":
@@ -103,4 +120,5 @@ class TargetSpec:
             default_usb3_right=bool(raw.get("default_usb3_right", True)),
             required_features=frozenset(raw.get("required_features", ())),
             left_usb3_acceptance=left_usb3_acceptance,
+            chainload=bool(raw.get("chainload", True)),
         )

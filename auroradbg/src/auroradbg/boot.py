@@ -321,6 +321,12 @@ class BootManager:
             "--m1n1-artifacts", str(m1n1_artifacts),
             "--mu-artifacts", str(mu_artifacts),
         ]
+        # A target that does not chainload runs the m1n1 already installed on
+        # the machine.  The launcher still validates and reports the sealed
+        # artifact, so keep passing --m1n1-artifacts: the digest it prints is
+        # the record of what the installed image is supposed to be.
+        if not self.target.chainload:
+            command.append("--no-chainload")
         # The launcher already implements `--winpe-image FILE
         # --winpe-image-sha256 HEX`; it verifies the digest itself and appends
         # the prepared FAT RAM disk to the Mu payload. ABG has to actually

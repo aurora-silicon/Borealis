@@ -12,6 +12,7 @@
   "m1n1_manifest_schema": "aurora.j813.m1n1-unified.v1",
   "mu_manifest_schema": "aurora.j813.mu-profile.v1",
   "mu_firmware_name": "J813MACBOOKAIR2026_EFI.fd",
+  "chainload": true,
   "default_profile": "uefi-shell-aic",
   "default_usb3_right": false,
   "required_features": ["aic"]

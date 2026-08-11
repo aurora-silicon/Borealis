@@ -262,7 +262,13 @@ if ((CHAINLOAD)); then
     printf '[2/3] RAM-chainloading merged J813 m1n1...\n'
     "$PYTHON" "$M1N1_DIR/proxyclient/tools/chainload.py" "$M1N1_IMAGE"
 else
+    # The sealed artifact above was validated but is NOT what runs here; the
+    # machine runs whatever m1n1 is installed on it. Say so, because the
+    # digest printed a few lines up otherwise reads as a guarantee about the
+    # running image, and a stale install would look like a code regression.
     printf '[2/3] Reusing installed resident m1n1 proxy.\n'
+    printf '      Running image is the INSTALLED m1n1, not the artifact above.\n'
+    printf '      Re-run the installer if that artifact has moved on.\n'
 fi
 if ((QUIET_RXDIAG)); then
     PYTHONPATH="$M1N1_DIR/proxyclient${PYTHONPATH:+:$PYTHONPATH}" \

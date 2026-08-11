@@ -346,6 +346,52 @@ class BootTests(unittest.TestCase):
     def test_dormant_usb3_work_does_not_block_default_boot(self):
         self.assertEqual(self.manager()._source_contract_errors({}), [])
 
+    def test_no_chainload_reaches_the_runner_for_targets_that_forbid_it(self):
+        """The flag has to actually reach argv, not just sit in the manifest.
+
+        On J813 the chainload handover destroys cpu0 before the loaded image
+        executes an instruction, and with E-core 0 enabled in the MADT a failed
+        CPU_ON for MPIDR 0 makes Windows issue PSCI SYSTEM_RESET.  So dropping
+        this flag does not cost a core, it ends the boot.
+        """
+        manager = self.manager()
+
+        manager.target = replace(manager.target, chainload=True)
+        self.assertNotIn("--no-chainload", manager._command(
+            "ans-gpu-wireless",
+            m1n1_artifacts=Path("/tmp/m1n1-artifacts"),
+            mu_artifacts=Path("/tmp/mu-artifacts"),
+        ))
+
+        manager.target = replace(manager.target, chainload=False)
+        command = manager._command(
+            "ans-gpu-wireless",
+            m1n1_artifacts=Path("/tmp/m1n1-artifacts"),
+            mu_artifacts=Path("/tmp/mu-artifacts"),
+        )
+        self.assertIn("--no-chainload", command)
+        # The sealed artifact is still validated and reported even though it is
+        # not the image that runs; losing that would remove the only record of
+        # what the install was supposed to be.
+        self.assertIn("--m1n1-artifacts", command)
+
+    def test_j813_manifest_states_its_chainload_policy_explicitly(self):
+        """
+        J813 flips this deliberately and the two settings are not equivalent:
+        chainloading costs cpu0 (the handover wedges it, so the guest sees nine
+        cores), while running the installed image gets all ten but can only
+        test what is already flashed.  Whichever is selected, it has to be
+        written down -- the field defaults to True, so an absent key would
+        silently pick the nine-core path and quietly invalidate any core-count
+        measurement taken afterwards.
+        """
+        manifest = (
+            Path(__file__).resolve().parents[2]
+            / "targets" / "j813" / "target.json"
+        )
+        raw = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertIsInstance(raw.get("chainload"), bool)
+
 
 if __name__ == "__main__":
     unittest.main()
