@@ -9,8 +9,23 @@
 #include "AppleMtpBootstrap.h"
 #include "AppleMtpHid.h"
 #include "AppleMtpStream.h"
+#include "AppleMtpTelemetry.h"
 #include "../AppleSpiHid/AppleTrackpadPrecision.h"
 
+/*
+ * T8142/J813 platform truths, each one measured on this machine after its
+ * J414s-inherited assumption proved false (do not "fix" these back):
+ *  - the _CRS GSIV 995 is an m1n1-published alias of physical AIC line 1277;
+ *    there is no CSRT and no AIC HAL extension on J813
+ *  - the MTP DART stream is 0 (J414s used 1)
+ *  - there are no GpioIo connections; the J813 IOP never sends a
+ *    GPIO_REQUEST init block, so the whole GPIO path is dormant
+ *  - Windows ignores _CRS AddressTranslation: the staging window is mapped
+ *    at the raw bus address 0x1800000, which m1n1 identity-backs with the
+ *    reserved carveout, making CPU and bus addresses the same number
+ *  - the last 4 KiB of the staging window is the telemetry page
+ *    (AppleMtpTelemetry.h); firmware payloads are capped below it
+ */
 #define APPLE_MTP_HID_POOL_TAG              'ptMA'
 #define APPLE_MTP_HID_DOCKCHANNEL_INDEX     1U
 #define APPLE_MTP_HID_FIFO_SIZE             0x800U
@@ -125,6 +140,19 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONG FramingErrors;
     ULONG ReportsSubmitted;
     ULONG ReportsDropped;
+    /*
+     * Telemetry page in the staging-window tail (see AppleMtpTelemetry.h).
+     * NULL whenever the window is absent or too small; every writer checks.
+     * TelemetrySeq lives here, not on the page: the page mapping is
+     * NonCacheable and interlocked RMW on it is not reliable on ARM64.
+     */
+    APPLE_MTP_TELEMETRY_PAGE *TelemetryPage;
+    ULONG FirmwareStagingCapacity;
+    volatile LONG TelemetrySeq;
+    ULONG D0EntryCount;
+    ULONG D0ExitCount;
+    ULONG TimeoutSweepHits;
+    ULONG WorkItemPasses;
     BOOLEAN TapToClickFallback;
     BOOLEAN ButtonDisabled;
     USHORT TapMaxTime100us;

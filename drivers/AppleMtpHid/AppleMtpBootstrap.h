@@ -75,6 +75,15 @@ typedef enum _APPLE_MTP_BOOTSTRAP_COMMAND {
  */
 #define APPLE_MTP_POWER_SETTLE_MS 50U
 
+/*
+ * Total sends of one bootstrap command before the endpoint fails for good:
+ * the original transmission plus up to two rewind-driven retries.  On this
+ * transport a lost or malformed ACK is indistinguishable from a device that
+ * never answered, and every ACK format here started life as an educated
+ * guess, so a single dropped exchange must not be permanent.
+ */
+#define APPLE_MTP_BOOTSTRAP_MAX_ATTEMPTS 3U
+
 typedef struct _APPLE_MTP_GPIO_REQUIREMENT {
     int Present;
     uint16_t Unknown;
@@ -94,6 +103,8 @@ typedef struct _APPLE_MTP_BOOTSTRAP_CONTEXT {
     APPLE_MTP_INTERFACE_KIND InterfaceKind;
     APPLE_MTP_GPIO_REQUIREMENT Gpio;
     uint8_t Interface;
+    /* Rewinds of the in-flight command; reset on every completed step. */
+    uint8_t Attempts;
     int RequiresFirmware;
     int ReadyObserved;
 } APPLE_MTP_BOOTSTRAP_CONTEXT;
@@ -140,6 +151,19 @@ AppleMtpBootstrapCommandComplete(
     APPLE_MTP_BOOTSTRAP_CONTEXT *Context,
     APPLE_MTP_BOOTSTRAP_COMMAND Command,
     uint32_t ReturnCode
+    );
+
+/*
+ * Rewind a WaitX state to its NeedX state so the pump re-sends the same
+ * command: the recovery for a timed-out, malformed, or NAKed exchange.
+ * Consumes one attempt; once APPLE_MTP_BOOTSTRAP_MAX_ATTEMPTS sends have
+ * been burned the state becomes Failed and DeviceError is returned so the
+ * caller records a terminal diagnosis.  Pure: touches State and Attempts
+ * only, and only from a WaitX state.
+ */
+APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpBootstrapRewind(
+    APPLE_MTP_BOOTSTRAP_CONTEXT *Context
     );
 
 APPLE_MTP_BOOTSTRAP_STATUS

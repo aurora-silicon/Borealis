@@ -191,10 +191,13 @@ AppleMtpBootstrapCommandComplete(
     }
     if (Context->State != expected)
         return AppleMtpBootstrapInvalidState;
-    if (ReturnCode != 0U) {
-        Context->State = AppleMtpBootstrapFailed;
+    /*
+     * A device NAK does not mutate state: the endpoint stays in WaitX and
+     * the caller chooses between AppleMtpBootstrapRewind() (retry the same
+     * command against the attempt budget) and AppleMtpBootstrapFail().
+     */
+    if (ReturnCode != 0U)
         return AppleMtpBootstrapDeviceError;
-    }
 
     switch (Command) {
     case AppleMtpBootstrapCommandEnable:
@@ -220,6 +223,53 @@ AppleMtpBootstrapCommandComplete(
     default:
         return AppleMtpBootstrapInvalidState;
     }
+    /* A completed step earns the next command a fresh attempt budget. */
+    Context->Attempts = 0U;
+    return AppleMtpBootstrapSuccess;
+}
+
+APPLE_MTP_BOOTSTRAP_STATUS
+AppleMtpBootstrapRewind(
+    APPLE_MTP_BOOTSTRAP_CONTEXT *Context
+    )
+{
+    APPLE_MTP_BOOTSTRAP_STATE need;
+
+    if (Context == NULL)
+        return AppleMtpBootstrapInvalidArgument;
+    switch (Context->State) {
+    case AppleMtpBootstrapWaitEnable:
+        need = AppleMtpBootstrapNeedEnable;
+        break;
+    case AppleMtpBootstrapWaitFirmware:
+        need = AppleMtpBootstrapNeedFirmware;
+        break;
+    case AppleMtpBootstrapWaitResetAssertWill:
+        need = AppleMtpBootstrapNeedResetAssertWill;
+        break;
+    case AppleMtpBootstrapWaitResetAssertHas:
+        need = AppleMtpBootstrapNeedResetAssertHas;
+        break;
+    case AppleMtpBootstrapWaitResetReleaseWill:
+        need = AppleMtpBootstrapNeedResetReleaseWill;
+        break;
+    case AppleMtpBootstrapWaitResetReleaseHas:
+        need = AppleMtpBootstrapNeedResetReleaseHas;
+        break;
+    default:
+        return AppleMtpBootstrapInvalidState;
+    }
+    /*
+     * Attempts counts rewinds of the in-flight command, so the total sends
+     * are Attempts + 1.  Refuse the rewind that would start send number
+     * APPLE_MTP_BOOTSTRAP_MAX_ATTEMPTS + 1.
+     */
+    if (Context->Attempts + 1U >= APPLE_MTP_BOOTSTRAP_MAX_ATTEMPTS) {
+        Context->State = AppleMtpBootstrapFailed;
+        return AppleMtpBootstrapDeviceError;
+    }
+    Context->Attempts++;
+    Context->State = need;
     return AppleMtpBootstrapSuccess;
 }
 

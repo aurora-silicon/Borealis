@@ -5,8 +5,10 @@
 #include "../AppleMtpHid.h"
 #include "../AppleMtpProtocol.h"
 #include "../AppleMtpStream.h"
+#include "../AppleMtpTelemetry.h"
 
 #include <assert.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -662,6 +664,147 @@ TestBootstrapStateAndGpio(void)
 }
 
 static void
+TestBootstrapRewindAndAttempts(void)
+{
+    APPLE_MTP_BOOTSTRAP_CONTEXT ctx;
+    APPLE_MTP_BOOTSTRAP_STATE wait;
+
+    /* A device NAK reports DeviceError but no longer mutates the state. */
+    assert(AppleMtpBootstrapInitialize(
+               &ctx, AppleMtpInterfaceKeyboard, 2U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapResourcesReady(&ctx, 1, 1) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandSent(
+               &ctx, AppleMtpBootstrapCommandEnable) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &ctx, AppleMtpBootstrapCommandEnable, 1U) ==
+           AppleMtpBootstrapDeviceError);
+    assert(ctx.State == AppleMtpBootstrapWaitEnable);
+
+    /* Rewind consumes attempts; the budget bounds total sends at MAX. */
+    assert(APPLE_MTP_BOOTSTRAP_MAX_ATTEMPTS == 3U);
+    assert(AppleMtpBootstrapRewind(&ctx) == AppleMtpBootstrapSuccess);
+    assert(ctx.State == AppleMtpBootstrapNeedEnable);
+    assert(ctx.Attempts == 1U);
+    assert(AppleMtpBootstrapCommandSent(
+               &ctx, AppleMtpBootstrapCommandEnable) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapRewind(&ctx) == AppleMtpBootstrapSuccess);
+    assert(ctx.Attempts == 2U);
+    assert(AppleMtpBootstrapCommandSent(
+               &ctx, AppleMtpBootstrapCommandEnable) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapRewind(&ctx) == AppleMtpBootstrapDeviceError);
+    assert(ctx.State == AppleMtpBootstrapFailed);
+
+    /* A completed step resets the budget for the next command. */
+    assert(AppleMtpBootstrapInitialize(
+               &ctx, AppleMtpInterfaceMultiTouch, 3U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapResourcesReady(&ctx, 1, 1) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandSent(
+               &ctx, AppleMtpBootstrapCommandEnable) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapRewind(&ctx) == AppleMtpBootstrapSuccess);
+    assert(ctx.Attempts == 1U);
+    assert(AppleMtpBootstrapCommandSent(
+               &ctx, AppleMtpBootstrapCommandEnable) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandComplete(
+               &ctx, AppleMtpBootstrapCommandEnable, 0U) ==
+           AppleMtpBootstrapSuccess);
+    assert(ctx.State == AppleMtpBootstrapNeedFirmware);
+    assert(ctx.Attempts == 0U);
+
+    /* Rewind is defined for every Wait state and only for Wait states. */
+    for (wait = AppleMtpBootstrapWaitEnable;
+         wait <= AppleMtpBootstrapWaitResetReleaseHas;
+         wait++) {
+        APPLE_MTP_BOOTSTRAP_STATE need;
+
+        switch (wait) {
+        case AppleMtpBootstrapWaitEnable:
+            need = AppleMtpBootstrapNeedEnable;
+            break;
+        case AppleMtpBootstrapWaitFirmware:
+            need = AppleMtpBootstrapNeedFirmware;
+            break;
+        case AppleMtpBootstrapWaitResetAssertWill:
+            need = AppleMtpBootstrapNeedResetAssertWill;
+            break;
+        case AppleMtpBootstrapWaitResetAssertHas:
+            need = AppleMtpBootstrapNeedResetAssertHas;
+            break;
+        case AppleMtpBootstrapWaitResetReleaseWill:
+            need = AppleMtpBootstrapNeedResetReleaseWill;
+            break;
+        case AppleMtpBootstrapWaitResetReleaseHas:
+            need = AppleMtpBootstrapNeedResetReleaseHas;
+            break;
+        default:
+            continue; /* the interleaved Need states */
+        }
+        assert(AppleMtpBootstrapInitialize(
+                   &ctx, AppleMtpInterfaceMultiTouch, 3U) ==
+               AppleMtpBootstrapSuccess);
+        ctx.State = wait;
+        assert(AppleMtpBootstrapRewind(&ctx) == AppleMtpBootstrapSuccess);
+        assert(ctx.State == need);
+        assert(ctx.Attempts == 1U);
+    }
+    assert(AppleMtpBootstrapInitialize(
+               &ctx, AppleMtpInterfaceKeyboard, 2U) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapRewind(&ctx) ==
+           AppleMtpBootstrapInvalidState);
+    assert(ctx.State == AppleMtpBootstrapNeedResources);
+    ctx.State = AppleMtpBootstrapReady;
+    assert(AppleMtpBootstrapRewind(&ctx) ==
+           AppleMtpBootstrapInvalidState);
+    assert(ctx.State == AppleMtpBootstrapReady);
+    ctx.State = AppleMtpBootstrapFailed;
+    assert(AppleMtpBootstrapRewind(&ctx) ==
+           AppleMtpBootstrapInvalidState);
+    assert(ctx.State == AppleMtpBootstrapFailed);
+    assert(AppleMtpBootstrapRewind(NULL) ==
+           AppleMtpBootstrapInvalidArgument);
+}
+
+static void
+TestTelemetryLayout(void)
+{
+    /*
+     * tools/decode-apple-mtp-hid-telemetry.py hardcodes this layout; the
+     * header's _Static_asserts pin most of it at compile time, and these
+     * pin the decoder-visible field offsets a struct edit could still move.
+     */
+    assert(sizeof(APPLE_MTP_TELEMETRY_PAGE) ==
+           APPLE_MTP_TELEMETRY_PAGE_SIZE);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, Magic) == 0U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, Version) == 4U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, PageSize) == 6U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, RingOffset) == 8U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, RingEntries) == 12U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, WriteSeq) == 16U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, InterruptCount) == 32U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, LastNtStatus) == 60U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, WorkItemPasses) == 80U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, Endpoint) == 96U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, Ring) ==
+           APPLE_MTP_TELEMETRY_RING_OFFSET);
+    assert(sizeof(APPLE_MTP_TELEMETRY_EVENT) == 16U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_EVENT, Seq) == 0U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_EVENT, Interface) == 4U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_EVENT, Status) == 8U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_EVENT, Aux) == 12U);
+    assert(sizeof(APPLE_MTP_TELEMETRY_ENDPOINT) == 8U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_ENDPOINT, DescriptorLength) == 6U);
+}
+
+static void
 TestFirmwareContainer(void)
 {
     uint8_t container[64];
@@ -815,7 +958,12 @@ TestActuatorBootstrapAndExtraction(void)
     assert(AppleMtpBootstrapObserveReady(&actuator, 4U) ==
            AppleMtpBootstrapSuccess);
     assert(actuator.State == AppleMtpBootstrapReady);
-    /* A non-zero enable ACK fails only this endpoint. */
+    /*
+     * A non-zero enable ACK reports DeviceError but leaves the state in
+     * WaitEnable: the caller chooses between AppleMtpBootstrapRewind()
+     * (retry against the budget) and AppleMtpBootstrapFail().  Exhausting
+     * the budget is what fails the endpoint.
+     */
     assert(AppleMtpBootstrapInitialize(
                &actuator, AppleMtpInterfaceActuator, 4U) ==
            AppleMtpBootstrapSuccess);
@@ -826,6 +974,17 @@ TestActuatorBootstrapAndExtraction(void)
            AppleMtpBootstrapSuccess);
     assert(AppleMtpBootstrapCommandComplete(
                &actuator, AppleMtpBootstrapCommandEnable, 1U) ==
+           AppleMtpBootstrapDeviceError);
+    assert(actuator.State == AppleMtpBootstrapWaitEnable);
+    assert(AppleMtpBootstrapRewind(&actuator) == AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandSent(
+               &actuator, AppleMtpBootstrapCommandEnable) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapRewind(&actuator) == AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapCommandSent(
+               &actuator, AppleMtpBootstrapCommandEnable) ==
+           AppleMtpBootstrapSuccess);
+    assert(AppleMtpBootstrapRewind(&actuator) ==
            AppleMtpBootstrapDeviceError);
     assert(actuator.State == AppleMtpBootstrapFailed);
 
@@ -953,6 +1112,8 @@ main(void)
     TestControlEventsAndInitBlocks();
     TestFirmwareCommand();
     TestBootstrapStateAndGpio();
+    TestBootstrapRewindAndAttempts();
+    TestTelemetryLayout();
     TestFirmwareContainer();
     TestHidExtraction();
     TestActuatorBootstrapAndExtraction();

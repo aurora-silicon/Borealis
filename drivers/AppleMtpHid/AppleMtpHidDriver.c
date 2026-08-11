@@ -107,6 +107,118 @@ AppleMtpDeadlineExpired(
     return Deadline != 0U && (LONGLONG)(Now - Deadline) >= 0;
 }
 
+/*
+ * Telemetry writers.  Contract and layout live in AppleMtpTelemetry.h.
+ * Every writer is DISPATCH_LEVEL-safe (callable under TransportLock and
+ * from the DPC path) and tolerates TelemetryPage == NULL.  The page mapping
+ * is NonCacheable, so the slot-claim counter is interlocked in the cached
+ * device context and the page itself only ever sees plain volatile stores.
+ */
+static void
+AppleMtpTelemetryRecord(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    UCHAR Interface,
+    UCHAR Kind,
+    UCHAR SiteId,
+    UCHAR StateAfter,
+    ULONG Status,
+    ULONG Aux
+    )
+{
+    volatile APPLE_MTP_TELEMETRY_PAGE *page = Context->TelemetryPage;
+    volatile APPLE_MTP_TELEMETRY_EVENT *entry;
+    ULONG seq;
+
+    if (page == NULL)
+        return;
+    seq = (ULONG)InterlockedIncrement(&Context->TelemetrySeq);
+    entry = &page->Ring[(seq - 1U) % APPLE_MTP_TELEMETRY_RING_ENTRIES];
+    entry->Seq = 0U;
+    KeMemoryBarrier();
+    entry->Interface = Interface;
+    entry->Kind = Kind;
+    entry->SiteId = SiteId;
+    entry->StateAfter = StateAfter;
+    entry->Status = Status;
+    entry->Aux = Aux;
+    KeMemoryBarrier();
+    entry->Seq = seq;
+    page->WriteSeq = seq;
+    if (Kind == AppleMtpTelemetryKindFail ||
+        Kind == AppleMtpTelemetryKindInitFail)
+        page->LastNtStatus = Status;
+}
+
+static void
+AppleMtpTelemetrySync(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    volatile APPLE_MTP_TELEMETRY_PAGE *page = Context->TelemetryPage;
+    ULONG index;
+
+    if (page == NULL)
+        return;
+    page->InterruptCount = Context->InterruptCount;
+    page->PacketCount = Context->PacketCount;
+    page->FramingErrors = Context->FramingErrors;
+    page->ReportsSubmitted = Context->ReportsSubmitted;
+    page->ReportsDropped = Context->ReportsDropped;
+    page->Active = (ULONG)Context->Active;
+    page->StmReady = (ULONG)Context->StmReady;
+    page->D0EntryCount = Context->D0EntryCount;
+    page->D0ExitCount = Context->D0ExitCount;
+    page->TimeoutSweepHits = Context->TimeoutSweepHits;
+    page->WorkItemPasses = Context->WorkItemPasses;
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        const APPLE_MTP_ENDPOINT *endpoint = &Context->Endpoints[index];
+        volatile APPLE_MTP_TELEMETRY_ENDPOINT *snap = &page->Endpoint[index];
+        UCHAR flags = 0U;
+
+        if (endpoint->Present)
+            flags |= APPLE_MTP_TELEMETRY_FLAG_PRESENT;
+        if (endpoint->DescriptorComplete)
+            flags |= APPLE_MTP_TELEMETRY_FLAG_DESCRIPTOR_COMPLETE;
+        if (endpoint->Ready)
+            flags |= APPLE_MTP_TELEMETRY_FLAG_READY;
+        if (endpoint->FirmwarePrepared)
+            flags |= APPLE_MTP_TELEMETRY_FLAG_FIRMWARE_PREPARED;
+        if (endpoint->CreatePending)
+            flags |= APPLE_MTP_TELEMETRY_FLAG_CREATE_PENDING;
+        if (endpoint->VhfCreateStarted != 0)
+            flags |= APPLE_MTP_TELEMETRY_FLAG_VHF_CREATE_STARTED;
+        if (endpoint->Vhf != NULL)
+            flags |= APPLE_MTP_TELEMETRY_FLAG_VHF_LIVE;
+        snap->State = (UCHAR)endpoint->Bootstrap.State;
+        snap->Attempts = endpoint->Bootstrap.Attempts;
+        snap->Kind = (UCHAR)endpoint->Kind;
+        snap->Interface = endpoint->Interface;
+        snap->Flags = flags;
+        snap->DescriptorLength = endpoint->DescriptorLength;
+    }
+    KeMemoryBarrier();
+}
+
+static void
+AppleMtpTelemetryInit(
+    PAPPLE_MTP_DEVICE_CONTEXT Context
+    )
+{
+    volatile APPLE_MTP_TELEMETRY_PAGE *page = Context->TelemetryPage;
+
+    if (page == NULL)
+        return;
+    RtlZeroMemory((void *)page, APPLE_MTP_TELEMETRY_PAGE_SIZE);
+    page->Version = (USHORT)APPLE_MTP_TELEMETRY_VERSION;
+    page->PageSize = (USHORT)APPLE_MTP_TELEMETRY_PAGE_SIZE;
+    page->RingOffset = APPLE_MTP_TELEMETRY_RING_OFFSET;
+    page->RingEntries = APPLE_MTP_TELEMETRY_RING_ENTRIES;
+    page->PrepareHardwareStatus = (ULONG)STATUS_SUCCESS;
+    KeMemoryBarrier();
+    page->Magic = APPLE_MTP_TELEMETRY_MAGIC;
+    InterlockedExchange(&Context->TelemetrySeq, 0);
+}
+
 static WCHAR
 AppleMtpVhfInstanceIdHexDigit(
     UCHAR Value
@@ -496,8 +608,15 @@ AppleMtpHandleInitEvent(
     status = AppleMtpInitBlockIteratorInitialize(Init, &iterator);
     if (status != AppleMtpSuccess) {
         gpioInterface->Invalid = TRUE;
-        if (endpoint != NULL)
+        if (endpoint != NULL) {
             AppleMtpBootstrapFail(&endpoint->Bootstrap);
+            AppleMtpTelemetryRecord(
+                Context, endpoint->Interface,
+                AppleMtpTelemetryKindInitFail,
+                AppleMtpTelemetrySiteInitIterator,
+                (UCHAR)endpoint->Bootstrap.State,
+                (ULONG)status << 16, 0U);
+        }
         return;
     }
     for (;;) {
@@ -506,8 +625,15 @@ AppleMtpHandleInitEvent(
             break;
         if (status != AppleMtpSuccess) {
             gpioInterface->Invalid = TRUE;
-            if (endpoint != NULL)
+            if (endpoint != NULL) {
                 AppleMtpBootstrapFail(&endpoint->Bootstrap);
+                AppleMtpTelemetryRecord(
+                    Context, endpoint->Interface,
+                    AppleMtpTelemetryKindInitFail,
+                    AppleMtpTelemetrySiteInitIterator,
+                    (UCHAR)endpoint->Bootstrap.State,
+                    (ULONG)status << 16, 1U);
+            }
             return;
         }
         if (block.Type == APPLE_MTP_INIT_HID_DESCRIPTOR) {
@@ -516,6 +642,13 @@ AppleMtpHandleInitEvent(
             if (endpoint->DescriptorLength != 0U || block.Length == 0U ||
                 block.Length > sizeof(endpoint->Descriptor)) {
                 AppleMtpBootstrapFail(&endpoint->Bootstrap);
+                AppleMtpTelemetryRecord(
+                    Context, endpoint->Interface,
+                    AppleMtpTelemetryKindInitFail,
+                    AppleMtpTelemetrySiteInitDescriptor,
+                    (UCHAR)endpoint->Bootstrap.State, 0U,
+                    ((ULONG)endpoint->DescriptorLength << 16) |
+                        (ULONG)block.Length);
                 return;
             }
             RtlCopyMemory(endpoint->Descriptor, block.Data, block.Length);
@@ -525,8 +658,14 @@ AppleMtpHandleInitEvent(
                     &gpioInterface->Requirement, &block) !=
                 AppleMtpBootstrapSuccess) {
                 gpioInterface->Invalid = TRUE;
-                if (endpoint != NULL)
+                if (endpoint != NULL) {
                     AppleMtpBootstrapFail(&endpoint->Bootstrap);
+                    AppleMtpTelemetryRecord(
+                        Context, endpoint->Interface,
+                        AppleMtpTelemetryKindInitFail,
+                        AppleMtpTelemetrySiteInitGpioRecord,
+                        (UCHAR)endpoint->Bootstrap.State, 0U, 0U);
+                }
                 return;
             }
         }
@@ -553,6 +692,12 @@ AppleMtpHandleInitEvent(
         endpoint->Descriptor, endpoint->DescriptorLength, &usesReportIds);
     if (status != AppleMtpSuccess) {
         AppleMtpBootstrapFail(&endpoint->Bootstrap);
+        AppleMtpTelemetryRecord(
+            Context, endpoint->Interface,
+            AppleMtpTelemetryKindInitFail,
+            AppleMtpTelemetrySiteInitReportIds,
+            (UCHAR)endpoint->Bootstrap.State, (ULONG)status << 16,
+            endpoint->DescriptorLength);
         return;
     }
     endpoint->UsesReportIds = usesReportIds != 0;
@@ -564,6 +709,12 @@ AppleMtpHandleInitEvent(
             AppleTrackpadPrecisionSuccess ||
             precisionDescriptorLength > UINT16_MAX) {
             AppleMtpBootstrapFail(&endpoint->Bootstrap);
+            AppleMtpTelemetryRecord(
+                Context, endpoint->Interface,
+                AppleMtpTelemetryKindInitFail,
+                AppleMtpTelemetrySiteInitPrecision,
+                (UCHAR)endpoint->Bootstrap.State, 0U,
+                endpoint->DescriptorLength);
             return;
         }
         endpoint->DescriptorLength = (USHORT)precisionDescriptorLength;
@@ -621,6 +772,12 @@ AppleMtpHandleControlReport(
                     &endpoint->Bootstrap, event.Ready.Interface) ==
                 AppleMtpBootstrapSuccess)
                 WdfWorkItemEnqueue(Context->EndpointWorkItem);
+            AppleMtpTelemetryRecord(
+                Context, endpoint->Interface,
+                AppleMtpTelemetryKindReady,
+                AppleMtpTelemetrySiteControlReady,
+                (UCHAR)endpoint->Bootstrap.State, 0U,
+                event.Ready.Unknown);
         }
         break;
     case AppleMtpControlEventGpio:
@@ -665,6 +822,7 @@ AppleMtpHandleCommandResponse(
     PHID_XFER_PACKET transfer;
     APPLE_MTP_ACK_VIEW ack;
     APPLE_MTP_STATUS mtpStatus;
+    APPLE_MTP_BOOTSTRAP_STATUS bootstrapStatus;
     NTSTATUS status;
     KIRQL oldIrql;
     ULONG index;
@@ -689,13 +847,64 @@ AppleMtpHandleCommandResponse(
                 APPLE_MTP_INTERFACE_COMM, AppleMtpFeatureReport,
                 AppleMtpSetReport, endpoint->BootstrapPendingReportId,
                 &ack);
-            if (mtpStatus != AppleMtpSuccess ||
-                AppleMtpBootstrapCommandComplete(
+            if (mtpStatus != AppleMtpSuccess) {
+                /*
+                 * Malformed or unexpected ACK shape.  Historically fatal --
+                 * and historically wrong: the WaitEnable payload-length
+                 * quirk dropped every bootstrap ACK and killed an endpoint
+                 * that had already announced a valid descriptor.  Rewind
+                 * and resend within the attempt budget instead.
+                 */
+                bootstrapStatus =
+                    AppleMtpBootstrapRewind(&endpoint->Bootstrap);
+                AppleMtpTelemetryRecord(
+                    Context, endpoint->Interface,
+                    bootstrapStatus == AppleMtpBootstrapSuccess ?
+                        AppleMtpTelemetryKindRewind :
+                        AppleMtpTelemetryKindFail,
+                    AppleMtpTelemetrySiteAckMalformed,
+                    (UCHAR)endpoint->Bootstrap.State,
+                    (ULONG)mtpStatus << 16,
+                    endpoint->Bootstrap.Attempts);
+            } else {
+                bootstrapStatus = AppleMtpBootstrapCommandComplete(
                     &endpoint->Bootstrap,
-                    endpoint->BootstrapPendingCommand,
-                    mtpStatus == AppleMtpSuccess ? ack.ReturnCode : 1U) !=
-                AppleMtpBootstrapSuccess) {
-                AppleMtpBootstrapFail(&endpoint->Bootstrap);
+                    endpoint->BootstrapPendingCommand, ack.ReturnCode);
+                if (bootstrapStatus == AppleMtpBootstrapSuccess) {
+                    AppleMtpTelemetryRecord(
+                        Context, endpoint->Interface,
+                        AppleMtpTelemetryKindCmdComplete,
+                        AppleMtpTelemetrySiteAckComplete,
+                        (UCHAR)endpoint->Bootstrap.State,
+                        ((ULONG)mtpStatus << 16) | ack.ReturnCode,
+                        endpoint->BootstrapPendingCommand);
+                } else if (bootstrapStatus == AppleMtpBootstrapDeviceError) {
+                    /*
+                     * Device NAK.  CommandComplete no longer self-fails, so
+                     * the state is still WaitX: retry against the budget.
+                     */
+                    bootstrapStatus =
+                        AppleMtpBootstrapRewind(&endpoint->Bootstrap);
+                    AppleMtpTelemetryRecord(
+                        Context, endpoint->Interface,
+                        bootstrapStatus == AppleMtpBootstrapSuccess ?
+                            AppleMtpTelemetryKindRewind :
+                            AppleMtpTelemetryKindFail,
+                        AppleMtpTelemetrySiteAckDeviceNak,
+                        (UCHAR)endpoint->Bootstrap.State,
+                        ((ULONG)mtpStatus << 16) | ack.ReturnCode,
+                        endpoint->Bootstrap.Attempts);
+                } else {
+                    /* An ACK for a state we are not in is a driver bug. */
+                    AppleMtpBootstrapFail(&endpoint->Bootstrap);
+                    AppleMtpTelemetryRecord(
+                        Context, endpoint->Interface,
+                        AppleMtpTelemetryKindFail,
+                        AppleMtpTelemetrySiteAckStateMismatch,
+                        (UCHAR)endpoint->Bootstrap.State,
+                        ((ULONG)mtpStatus << 16) | ack.ReturnCode,
+                        endpoint->BootstrapPendingCommand);
+                }
             }
             endpoint->BootstrapPendingCommand =
                 AppleMtpBootstrapCommandNone;
@@ -1258,12 +1467,31 @@ AppleMtpEvtOperationTimeout(
                 AppleMtpBootstrapCommandNone &&
             AppleMtpDeadlineExpired(
                 now, endpoint->BootstrapDeadline100ns)) {
+            APPLE_MTP_BOOTSTRAP_COMMAND expired =
+                endpoint->BootstrapPendingCommand;
+            APPLE_MTP_BOOTSTRAP_STATUS bootstrapStatus;
+
             endpoint->BootstrapPendingCommand =
                 AppleMtpBootstrapCommandNone;
             endpoint->BootstrapPendingSequence = 0U;
             endpoint->BootstrapPendingReportId = 0U;
             endpoint->BootstrapDeadline100ns = 0U;
-            AppleMtpBootstrapFail(&endpoint->Bootstrap);
+            /*
+             * A silent device is indistinguishable from a lost exchange:
+             * rewind and resend within the attempt budget instead of
+             * failing the endpoint on the first dropped ACK.
+             */
+            bootstrapStatus =
+                AppleMtpBootstrapRewind(&endpoint->Bootstrap);
+            context->TimeoutSweepHits++;
+            AppleMtpTelemetryRecord(
+                context, endpoint->Interface,
+                bootstrapStatus == AppleMtpBootstrapSuccess ?
+                    AppleMtpTelemetryKindRewind :
+                    AppleMtpTelemetryKindFail,
+                AppleMtpTelemetrySiteTimeoutSweep,
+                (UCHAR)endpoint->Bootstrap.State,
+                (ULONG)STATUS_IO_TIMEOUT, expired);
             queueWork = TRUE;
         }
         if (endpoint->PendingHandle != NULL &&
@@ -1284,6 +1512,8 @@ AppleMtpEvtOperationTimeout(
     }
     if (queueWork)
         WdfWorkItemEnqueue(context->EndpointWorkItem);
+    /* This sweep is the telemetry page's 100 ms refresh cadence too. */
+    AppleMtpTelemetrySync(context);
 }
 
 typedef struct _APPLE_MTP_GPIO_BINDING {
@@ -1501,7 +1731,8 @@ AppleMtpLoadTrackpadFirmware(
     if (AppleMtpPrepareFirmwarePayload(
             container, containerLength, Endpoint->Interface,
             context->FirmwareStaging.Base,
-            context->FirmwareStaging.Length, &payloadLength) !=
+            /* Window length minus the telemetry tail page. */
+            context->FirmwareStagingCapacity, &payloadLength) !=
         AppleMtpBootstrapSuccess) {
         status = STATUS_INVALID_IMAGE_FORMAT;
         goto Exit;
@@ -1560,8 +1791,15 @@ AppleMtpServicePendingGpio(
         GpioInterface->Invalid = TRUE;
         endpoint = AppleMtpFindEndpointByInterface(
             Context, GpioInterface->Interface);
-        if (endpoint != NULL)
+        if (endpoint != NULL) {
             AppleMtpBootstrapFail(&endpoint->Bootstrap);
+            /* Expect-never on J813: no GPIO traffic exists there. */
+            AppleMtpTelemetryRecord(
+                Context, endpoint->Interface,
+                AppleMtpTelemetryKindFail,
+                AppleMtpTelemetrySiteGpioService,
+                (UCHAR)endpoint->Bootstrap.State, (ULONG)status, 0U);
+        }
     }
 }
 
@@ -1602,6 +1840,7 @@ AppleMtpEvtEndpointWorkItem(
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     ULONG index;
 
+    context->WorkItemPasses++;
     for (index = 1U; index < APPLE_MTP_MAX_INTERFACES; index++) {
         PAPPLE_MTP_GPIO_INTERFACE gpioInterface =
             &context->GpioInterfaces[index];
@@ -1638,6 +1877,11 @@ AppleMtpEvtEndpointWorkItem(
             status = AppleMtpPrepareEndpointResources(endpoint);
             if (!NT_SUCCESS(status)) {
                 endpoint->CreatePending = FALSE;
+                AppleMtpTelemetryRecord(
+                    context, endpoint->Interface,
+                    AppleMtpTelemetryKindResourceFail,
+                    AppleMtpTelemetrySiteResources,
+                    (UCHAR)endpoint->Bootstrap.State, (ULONG)status, 0U);
                 MTP_LOG(DPFLTR_ERROR_LEVEL,
                         "interface=%u resources status=%08lx; endpoint disabled\n",
                         endpoint->Interface, status);
@@ -1655,9 +1899,36 @@ AppleMtpEvtEndpointWorkItem(
             status = AppleMtpSendBootstrapCommand(endpoint, command);
             if (status == STATUS_DEVICE_BUSY)
                 continue;
+            if (status == STATUS_DEVICE_NOT_READY) {
+                /*
+                 * Mid power transition (Active == 0).  Nothing was sent and
+                 * the state is still NeedX; D0Entry re-enqueues this work
+                 * item, so try again then instead of failing the endpoint.
+                 */
+                AppleMtpTelemetryRecord(
+                    context, endpoint->Interface,
+                    AppleMtpTelemetryKindSendFail,
+                    AppleMtpTelemetrySiteSendNotReady,
+                    (UCHAR)endpoint->Bootstrap.State, (ULONG)status,
+                    command);
+                continue;
+            }
             if (!NT_SUCCESS(status)) {
                 AppleMtpBootstrapFail(&endpoint->Bootstrap);
                 endpoint->CreatePending = FALSE;
+                AppleMtpTelemetryRecord(
+                    context, endpoint->Interface,
+                    AppleMtpTelemetryKindFail,
+                    AppleMtpTelemetrySiteSendFail,
+                    (UCHAR)endpoint->Bootstrap.State, (ULONG)status,
+                    command);
+            } else {
+                AppleMtpTelemetryRecord(
+                    context, endpoint->Interface,
+                    AppleMtpTelemetryKindCmdSent,
+                    AppleMtpTelemetrySiteSendCmd,
+                    (UCHAR)endpoint->Bootstrap.State, (ULONG)status,
+                    command);
             }
             MTP_LOG(NT_SUCCESS(status) ?
                         DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
@@ -1673,6 +1944,11 @@ AppleMtpEvtEndpointWorkItem(
         if (endpoint->Kind == AppleMtpHidControl) {
             if (endpoint->Ready && InterlockedCompareExchange(
                     &context->StmReady, 1, 0) == 0) {
+                AppleMtpTelemetryRecord(
+                    context, endpoint->Interface,
+                    AppleMtpTelemetryKindStmReady,
+                    AppleMtpTelemetrySiteStmLatch,
+                    (UCHAR)endpoint->Bootstrap.State, 0U, 0U);
                 WdfWorkItemEnqueue(context->EndpointWorkItem);
             }
             continue;
@@ -1708,6 +1984,11 @@ AppleMtpEvtEndpointWorkItem(
                 precisionDescriptorLength > UINT16_MAX) {
                 AppleMtpBootstrapFail(&endpoint->Bootstrap);
                 endpoint->CreatePending = FALSE;
+                AppleMtpTelemetryRecord(
+                    context, endpoint->Interface,
+                    AppleMtpTelemetryKindFail,
+                    AppleMtpTelemetrySitePrecisionRebuild,
+                    (UCHAR)endpoint->Bootstrap.State, 0U, 0U);
                 continue;
             }
             endpoint->DescriptorLength =
@@ -1747,6 +2028,11 @@ AppleMtpEvtEndpointWorkItem(
             VhfDelete(endpoint->Vhf, TRUE);
             endpoint->Vhf = NULL;
         }
+        AppleMtpTelemetryRecord(
+            context, endpoint->Interface,
+            AppleMtpTelemetryKindVhfCreate, AppleMtpTelemetrySiteVhfCreate,
+            (UCHAR)endpoint->Bootstrap.State, (ULONG)status,
+            endpoint->Kind);
         MTP_LOG(NT_SUCCESS(status) ? DPFLTR_INFO_LEVEL : DPFLTR_ERROR_LEVEL,
                 "interface=%u kind=%u descriptor=%u vhf=%08lx\n",
                 endpoint->Interface, endpoint->Kind,
@@ -1833,12 +2119,33 @@ AppleMtpEvtPrepareHardware(
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
         goto Exit;
     }
+    /*
+     * Claim the staging-window tail as the telemetry page (layout and
+     * rationale in AppleMtpTelemetry.h).  The firmware copy is bounded by
+     * FirmwareStagingCapacity, so payload and page can never overlap; a
+     * 3-window config simply leaves telemetry off and every writer
+     * NULL-checks.
+     */
+    context->FirmwareStagingCapacity = context->FirmwareStaging.Length;
+    context->TelemetryPage = NULL;
+    if (context->FirmwareStaging.Base != NULL &&
+        context->FirmwareStaging.Length >=
+            2U * APPLE_MTP_TELEMETRY_PAGE_SIZE) {
+        context->FirmwareStagingCapacity =
+            context->FirmwareStaging.Length -
+            APPLE_MTP_TELEMETRY_PAGE_SIZE;
+        context->TelemetryPage = (APPLE_MTP_TELEMETRY_PAGE *)
+            (context->FirmwareStaging.Base +
+             context->FirmwareStagingCapacity);
+        AppleMtpTelemetryInit(context);
+    }
     return STATUS_SUCCESS;
 
 Exit:
     RtlZeroMemory(
         context->GpioConnections, sizeof(context->GpioConnections));
     InterlockedExchange(&context->StmReady, 0);
+    context->TelemetryPage = NULL;
     AppleMtpUnmapResource(&context->FirmwareStaging);
     AppleMtpUnmapResource(&context->Data);
     AppleMtpUnmapResource(&context->Config);
@@ -1877,6 +2184,7 @@ AppleMtpEvtReleaseHardware(
     RtlZeroMemory(
         context->GpioConnections, sizeof(context->GpioConnections));
     InterlockedExchange(&context->StmReady, 0);
+    context->TelemetryPage = NULL;
     AppleMtpUnmapResource(&context->FirmwareStaging);
     AppleMtpUnmapResource(&context->Data);
     AppleMtpUnmapResource(&context->Config);
@@ -1917,6 +2225,11 @@ AppleMtpEvtD0Entry(
     WdfTimerStart(
         context->OperationTimer,
         WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+    context->D0EntryCount++;
+    AppleMtpTelemetryRecord(
+        context, 0xFFU, AppleMtpTelemetryKindD0Entry,
+        AppleMtpTelemetrySiteD0Entry, 0U, 0U, context->D0EntryCount);
+    AppleMtpTelemetrySync(context);
     WdfWorkItemEnqueue(context->EndpointWorkItem);
     return STATUS_SUCCESS;
 }
@@ -1954,12 +2267,29 @@ AppleMtpEvtD0Exit(
         context->Endpoints[index].PrecisionDimensionsPending = FALSE;
         if (context->Endpoints[index].BootstrapPendingCommand !=
             AppleMtpBootstrapCommandNone) {
+            APPLE_MTP_BOOTSTRAP_STATUS bootstrapStatus;
+
             context->Endpoints[index].BootstrapPendingCommand =
                 AppleMtpBootstrapCommandNone;
             context->Endpoints[index].BootstrapPendingSequence = 0U;
             context->Endpoints[index].BootstrapPendingReportId = 0U;
             context->Endpoints[index].BootstrapDeadline100ns = 0U;
-            AppleMtpBootstrapFail(&context->Endpoints[index].Bootstrap);
+            /*
+             * The device is untouched; only the transaction was abandoned
+             * by the power-down.  Rewind so D0Entry's work-item enqueue
+             * resumes the sequence instead of poisoning the endpoint for
+             * the rest of the prepare/release cycle.
+             */
+            bootstrapStatus = AppleMtpBootstrapRewind(
+                &context->Endpoints[index].Bootstrap);
+            AppleMtpTelemetryRecord(
+                context, context->Endpoints[index].Interface,
+                bootstrapStatus == AppleMtpBootstrapSuccess ?
+                    AppleMtpTelemetryKindRewind :
+                    AppleMtpTelemetryKindFail,
+                AppleMtpTelemetrySiteD0ExitRewind,
+                (UCHAR)context->Endpoints[index].Bootstrap.State, 0U,
+                context->Endpoints[index].Bootstrap.Attempts);
         }
     }
     KeReleaseSpinLock(&context->TransportLock, oldIrql);
@@ -1969,6 +2299,11 @@ AppleMtpEvtD0Exit(
                 cancelled[index], STATUS_DEVICE_NOT_READY);
         }
     }
+    context->D0ExitCount++;
+    AppleMtpTelemetryRecord(
+        context, 0xFFU, AppleMtpTelemetryKindD0Exit,
+        AppleMtpTelemetrySiteD0Exit, 0U, 0U, context->D0ExitCount);
+    AppleMtpTelemetrySync(context);
     return STATUS_SUCCESS;
 }
 
