@@ -37,7 +37,14 @@
 #include <stdint.h>
 
 #define APPLE_MTP_TELEMETRY_MAGIC        UINT32_C(0x5450544D) /* 'MTPT' LE */
-#define APPLE_MTP_TELEMETRY_VERSION      1U
+/*
+ * Version 2 widened the endpoint snapshot to 16 bytes for per-endpoint
+ * delivery counts and added PrecisionInputMode.  Version 3 added the VHF
+ * upstream-liveness counters; a v2 page reports them as zero, which is
+ * exactly the value that means "nothing is listening", so the decoder
+ * refuses anything older rather than inviting that misreading.
+ */
+#define APPLE_MTP_TELEMETRY_VERSION      3U
 #define APPLE_MTP_TELEMETRY_PAGE_SIZE    4096U
 #define APPLE_MTP_TELEMETRY_RING_OFFSET  2048U
 #define APPLE_MTP_TELEMETRY_RING_ENTRIES 128U
@@ -85,7 +92,8 @@ typedef enum _APPLE_MTP_TELEMETRY_SITE {
     AppleMtpTelemetrySiteD0Exit,
     AppleMtpTelemetrySiteD0ExitRewind,     /* in-flight command abandoned */
     AppleMtpTelemetrySiteGpioService,      /* GPIO pulse path failed (dead on J813) */
-    AppleMtpTelemetrySitePrecisionRebuild  /* post-dimensions rebuild failed */
+    AppleMtpTelemetrySitePrecisionRebuild, /* post-dimensions rebuild failed */
+    AppleMtpTelemetrySiteVhfChildSeed      /* bound a VHF child by hand */
 } APPLE_MTP_TELEMETRY_SITE;
 
 /* APPLE_MTP_TELEMETRY_ENDPOINT.Flags */
@@ -115,6 +123,16 @@ typedef struct _APPLE_MTP_TELEMETRY_ENDPOINT {
     uint8_t  Flags;      /* APPLE_MTP_TELEMETRY_FLAG_* */
     uint8_t  Reserved;
     uint16_t DescriptorLength;
+    /*
+     * Per-endpoint delivery counts.  The page-level ReportsSubmitted is a
+     * single total, which cannot answer the only question that matters when
+     * one device works and another does not: did *this* endpoint ever deliver
+     * anything?  Measured on J813 with 864 reports submitted and a dead
+     * keyboard, the total could not distinguish "the keyboard sent nothing"
+     * from "the keyboard sent reports Windows ignored".
+     */
+    uint32_t ReportsSubmitted;
+    uint32_t ReportsDropped;
 } APPLE_MTP_TELEMETRY_ENDPOINT;
 
 typedef struct _APPLE_MTP_TELEMETRY_PAGE {
@@ -139,9 +157,29 @@ typedef struct _APPLE_MTP_TELEMETRY_PAGE {
     uint32_t D0ExitCount;
     uint32_t TimeoutSweepHits;
     uint32_t WorkItemPasses;
-    uint32_t Reserved1[3];
+    /*
+     * The trackpad's Precision Touchpad Input Mode, as last set by the host.
+     * Zero means the host never selected multitouch, so the pad is still
+     * speaking the mouse collection -- which is the expected steady state in
+     * an environment that does not load the PTP stack.
+     */
+    uint32_t PrecisionInputMode;
+    /*
+     * Proof that something upstream is actually listening.
+     *
+     * VhfReadReportSubmit returns success whether or not a driver is bound
+     * above the virtual HID device, so a submitted count cannot distinguish
+     * "delivered" from "delivered into the void" -- measured on J813, 650
+     * trackpad and 20 keyboard reports submitted with no cursor and no keys.
+     *
+     * VHF raises ReadyForNextReadReport only when the HID stack has a read
+     * pending, and the async operations only fire when an upper driver issues
+     * one.  Both staying at zero while reports flow means nothing is bound.
+     */
+    uint32_t VhfReadyCallbacks;
+    uint32_t VhfUpstreamCalls;
     APPLE_MTP_TELEMETRY_ENDPOINT Endpoint[APPLE_MTP_TELEMETRY_ENDPOINTS];
-    uint8_t  Reserved2[APPLE_MTP_TELEMETRY_RING_OFFSET - 128U];
+    uint8_t  Reserved2[APPLE_MTP_TELEMETRY_RING_OFFSET - 160U];
     APPLE_MTP_TELEMETRY_EVENT Ring[APPLE_MTP_TELEMETRY_RING_ENTRIES];
 } APPLE_MTP_TELEMETRY_PAGE;
 
@@ -151,8 +189,8 @@ typedef struct _APPLE_MTP_TELEMETRY_PAGE {
  */
 _Static_assert(sizeof(APPLE_MTP_TELEMETRY_EVENT) == 16,
                "telemetry event must be 16 bytes");
-_Static_assert(sizeof(APPLE_MTP_TELEMETRY_ENDPOINT) == 8,
-               "telemetry endpoint snapshot must be 8 bytes");
+_Static_assert(sizeof(APPLE_MTP_TELEMETRY_ENDPOINT) == 16,
+               "telemetry endpoint snapshot must be 16 bytes");
 _Static_assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, InterruptCount) == 32,
                "globals must start at offset 32");
 _Static_assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, Endpoint) == 96,

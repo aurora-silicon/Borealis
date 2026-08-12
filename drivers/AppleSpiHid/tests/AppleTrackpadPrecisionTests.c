@@ -386,7 +386,14 @@ TestDescriptorInputLayouts(void)
     assert(layout.UsesReportIds == 1);
     assert(layout.ReportSeen[APPLE_TRACKPAD_PRECISION_REPORT_ID] == 1U);
     assert(layout.ReportBits[APPLE_TRACKPAD_PRECISION_REPORT_ID] == 392U);
-    assert(layout.ReportSeen[6] == 0U);
+    /*
+     * The mouse collection contributes a second input report: two button
+     * bits plus six of padding, then 8-bit relative X and Y.  Checked with
+     * an independent descriptor parser so a hand-written item stream cannot
+     * quietly disagree with what Windows will compute.
+     */
+    assert(layout.ReportSeen[APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID] == 1U);
+    assert(layout.ReportBits[APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID] == 24U);
 }
 
 static void
@@ -407,9 +414,122 @@ TestValidation(void)
            AppleTrackpadPrecisionInvalidReport);
 }
 
+/*
+ * Windows only binds mouhid -- and so only ever draws a cursor -- when the
+ * descriptor carries a top-level Generic Desktop/Mouse collection.  Shipping
+ * the digitizer half alone delivered 864 contact reports on J813 with no
+ * pointer on screen, so assert the collection is present and first.
+ */
+static void
+TestMouseCollectionPresent(void)
+{
+    static const uint8_t expected[] = {
+        0x05, 0x01, /* Usage Page (Generic Desktop) */
+        0x09, 0x02, /* Usage (Mouse) */
+        0xa1, 0x01, /* Collection (Application) */
+        0x85, APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID,
+    };
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    uint8_t built[APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH];
+    size_t length = 0;
+
+    assert(AppleTrackpadPrecisionDescriptorLength > sizeof(expected));
+    assert(memcmp(AppleTrackpadPrecisionDescriptor, expected,
+                  sizeof(expected)) == 0);
+
+    /* The dimension patcher must not disturb the mouse collection's X/Y. */
+    AppleTrackpadPrecisionReset(&state);
+    assert(AppleTrackpadPrecisionBuildDescriptor(
+               &state, built, sizeof(built), &length) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(length == AppleTrackpadPrecisionDescriptorLength);
+    assert(memcmp(built, expected, sizeof(expected)) == 0);
+}
+
+static void
+TestMouseModeAndReports(void)
+{
+    APPLE_TRACKPAD_PRECISION_STATE state;
+    uint8_t precision[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    uint8_t mouse[APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_LENGTH];
+
+    AppleTrackpadPrecisionReset(&state);
+    /* A pad the host has not configured is in mouse mode. */
+    assert(AppleTrackpadPrecisionMouseModeActive(&state));
+    state.InputMode = APPLE_TRACKPAD_PRECISION_INPUT_MODE_MULTITOUCH;
+    assert(!AppleTrackpadPrecisionMouseModeActive(&state));
+    state.InputMode = APPLE_TRACKPAD_PRECISION_INPUT_MODE_MOUSE;
+
+    memset(precision, 0, sizeof(precision));
+    precision[0] = APPLE_TRACKPAD_PRECISION_REPORT_ID;
+    precision[1] = 0x03;      /* contact 0: confidence + tip switch */
+    precision[6] = 0x00;      /* X = 0x1000 */
+    precision[7] = 0x10;
+    precision[8] = 0x00;      /* Y = 0x1000 */
+    precision[9] = 0x10;
+    precision[48] = 1;
+
+    /* The first frame of a touch establishes an origin and moves nothing. */
+    assert(AppleTrackpadPrecisionBuildMouseReport(&state, precision, mouse) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(mouse[0] == APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID);
+    assert(mouse[2] == 0 && mouse[3] == 0);
+
+    /* A 0x100 step scales down by 16 to 16 counts of pointer travel. */
+    precision[6] = 0x00;
+    precision[7] = 0x11;
+    assert(AppleTrackpadPrecisionBuildMouseReport(&state, precision, mouse) ==
+           AppleTrackpadPrecisionSuccess);
+    assert((int8_t)mouse[2] == 16);
+    assert((int8_t)mouse[3] == 0);
+
+    /* Motion below one step is carried, not discarded. */
+    AppleTrackpadPrecisionReset(&state);
+    memset(precision, 0, sizeof(precision));
+    precision[0] = APPLE_TRACKPAD_PRECISION_REPORT_ID;
+    precision[1] = 0x03;
+    precision[48] = 1;
+    assert(AppleTrackpadPrecisionBuildMouseReport(&state, precision, mouse) ==
+           AppleTrackpadPrecisionSuccess);
+    {
+        int total = 0;
+        int frame;
+
+        for (frame = 1; frame <= 16; frame++) {
+            precision[6] = (uint8_t)frame; /* advance one raw unit a frame */
+            precision[7] = 0x00;
+            assert(AppleTrackpadPrecisionBuildMouseReport(
+                       &state, precision, mouse) ==
+                   AppleTrackpadPrecisionSuccess);
+            total += (int8_t)mouse[2];
+        }
+        assert(total == 1); /* 16 sub-step frames become exactly one count */
+    }
+
+    /* The button rides through, and lifting off stops tracking. */
+    precision[49] = 1;
+    assert(AppleTrackpadPrecisionBuildMouseReport(&state, precision, mouse) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(mouse[1] == 1);
+    memset(precision + 1, 0, APPLE_TRACKPAD_PRECISION_CONTACT_LENGTH);
+    precision[48] = 0;
+    precision[49] = 0;
+    assert(AppleTrackpadPrecisionBuildMouseReport(&state, precision, mouse) ==
+           AppleTrackpadPrecisionSuccess);
+    assert(mouse[1] == 0 && mouse[2] == 0 && mouse[3] == 0);
+    assert(state.MouseTracking == 0U);
+
+    /* A report that is not a contact report is refused outright. */
+    precision[0] = 0x7f;
+    assert(AppleTrackpadPrecisionBuildMouseReport(&state, precision, mouse) ==
+           AppleTrackpadPrecisionInvalidReport);
+}
+
 int
 main(void)
 {
+    TestMouseCollectionPresent();
+    TestMouseModeAndReports();
     TestContactsAndRelease();
     TestFeatures();
     TestMtpFraming();

@@ -23,6 +23,10 @@ AppleMtpHid.sys = 1,,
 
 [Models.NT$ARCH$.10.0...26100]
 %AppleMtpHid.DeviceDesc% = AppleMtpHid_Install, ACPI\NTAS0050
+; Root-enumerated instance for synthetic-mode bring-up under QEMU, where
+; there is no ACPI NTAS0050 and no MTP transport.  Same install section, so
+; it keeps the vhf lower filter that VHF requires.
+%AppleMtpHid.DeviceDesc% = AppleMtpHid_Install, root\applemtphid
 
 [AppleMtpHid_Install.NT]
 CopyFiles = DriverCopyFiles

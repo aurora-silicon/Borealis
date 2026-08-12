@@ -54,6 +54,38 @@ driver_dir=${DRIVER_DIR:-$project_dir/build/apple-mtp-hid}
 driver_sys=$driver_dir/AppleMtpHid.sys
 driver_inf=$driver_dir/AppleMtpHid.inf
 
+# Microsoft's HID-to-KMDF shim INF, which Setup's boot.wim does not ship.
+#
+# hidvhf.inf is what claims a VHF child (compatible id HID_DEVICE_SYSTEM_VHF),
+# and all three of its install sections do `Include=MsHidKmdf.inf` with
+# `Needs=MsHidKmdf.NT*`.  MsHidKmdf.NT.Services is the one that matters: it does
+# `AddService=mshidkmdf,0x2,...`, and 0x2 is SPSVCINST_ASSOCSERVICE -- the flag
+# that makes mshidkmdf the child's *function driver*.  boot.wim ships
+# mshidkmdf.sys but not mshidkmdf.inf (246 INFs, measured, and it is not among
+# them).
+#
+# The INF is installed here for the sake of a later full Windows install, which
+# does run INF installs.  It is **not** what makes input work in WinPE, and the
+# missing include was never the reason it did not: Setup's WinPE attempts no
+# device installation at all, so no INF is ever read.  The proof is that X: is a
+# fresh RAM disk each boot and setupapi.dev.log does not exist in a running
+# Setup.  The VHF children are bound at runtime by the driver itself; see
+# AppleMtpSeedVhfChildDevnode in drivers/AppleMtpHid/AppleMtpHidDriver.c.
+#
+# Measured on J813 before that fix: VhfCreate and VhfStart both succeed and
+# reports flow, but the child devnode sits at CM_PROB_NOT_CONFIGURED with
+# problem status 0xC0000494 (STATUS_PNP_FUNCTION_DRIVER_REQUIRED) and a device
+# stack of just "vhf" -- 650 trackpad and 20 keyboard reports delivered into a
+# stack that was never built, with no cursor and no keys.
+#
+# The file is Apple-unrelated Microsoft content and is not committed here; take
+# it from the same media the WinPE image came from:
+#   hdiutil attach -nobrowse -readonly <Win11 ARM64 ISO>
+#   wimlib-imagex extract /Volumes/<vol>/sources/install.wim 3 \
+#       /Windows/INF/mshidkmdf.inf --dest-dir=build/apple-mtp-hid --no-acls
+mshidkmdf_inf=${MSHIDKMDF_INF:-$driver_dir/mshidkmdf.inf}
+mshidkmdf_service='mshidkmdf'
+
 # The trackpad's CBOR image.  Built from this machine's own Multitouch.im4p
 # rather than shipped in the repo: it is Apple firmware, and it is per-machine.
 # The name must match APPLE_MTP_HID_FIRMWARE_PATH in AppleMtpHidDriver.h.
@@ -89,6 +121,13 @@ done
 for required in "$source_image" "$driver_sys" "$driver_inf" "$pfx" "$intermediate" "$root_cer"; do
     [[ -f $required ]] || { print -u2 "missing input: $required"; exit 2; }
 done
+[[ -f $mshidkmdf_inf ]] || {
+    print -u2 "missing input: $mshidkmdf_inf"
+    print -u2 'Extract it from the Windows install media -- see the comment on'
+    print -u2 'mshidkmdf_inf near the top of this script.  Without it the VHF'
+    print -u2 'children get no function driver and input silently does nothing.'
+    exit 2
+}
 [[ ${source_image:a} != ${output_image:a} ]] || {
     print -u2 'refusing to modify the source image in place'
     exit 2
@@ -220,6 +259,27 @@ hive_commands=$work_dir/hives/mtp-input.hivex
     print -r -- 'setval 1'
     print -r -- 'KmdfLibraryVersion'
     print -r -- "string:$kmdf_version"
+    # The HID-to-KMDF shim's own service.  mshidkmdf.inf's AddService would
+    # normally create this, but a Setup boot.wim never runs that install, so
+    # seed it the same way the function driver above is seeded.  mshidkmdf.sys
+    # already ships in boot.wim; only the service and the INF were missing.
+    print -r -- 'cd \ControlSet001\Services'
+    if ! printf 'cd \\ControlSet001\\Services\\%s\nquit\n' "$mshidkmdf_service" | \
+        hivexsh "$system_hive" >/dev/null 2>&1; then
+        print -r -- "add $mshidkmdf_service"
+    fi
+    print -r -- "cd $mshidkmdf_service"
+    print -r -- 'setval 5'
+    print -r -- 'Type'
+    print -r -- 'dword:00000001'
+    print -r -- 'Start'
+    print -r -- 'dword:00000003'
+    print -r -- 'ErrorControl'
+    print -r -- 'dword:00000001'
+    print -r -- 'ImagePath'
+    print -r -- "string:system32\\drivers\\$mshidkmdf_service.sys"
+    print -r -- 'Group'
+    print -r -- 'string:Base'
     # Bind the ACPI hardware id to the service before the driver store is
     # consulted.  The backslash in the hardware id is the CDDB separator and is
     # written as '#', which is the form Windows itself uses for these keys.
@@ -240,6 +300,14 @@ hive_commands=$work_dir/hives/mtp-input.hivex
     print -r -- "string:$service_name"
     print -r -- 'ClassGUID'
     print -r -- "string:$class_guid"
+    # No CriticalDeviceDatabase entry is written for the VHF children this
+    # driver creates (compatible id HID_DEVICE_SYSTEM_VHF).  One was built and
+    # measured in QEMU against this image and it changed nothing -- the child
+    # still came up CM_PROB_NOT_CONFIGURED -- for the same reason the CDDB entry
+    # above was not enough for the parent.  Those children are bound at runtime
+    # by AppleMtpSeedVhfChildDevnode instead; their instance ids are not known
+    # until PnP reports them, so there is nothing to pre-seed here anyway.
+    #
     # Pre-seed the devnode itself.  ACPI.sys recreates this key when it
     # enumerates the device, but PnP keeps an existing Service/ClassGUID pair
     # and calls that driver's AddDevice instead of hunting for a driver, which
@@ -248,6 +316,7 @@ hive_commands=$work_dir/hives/mtp-input.hivex
     # bit sends PnP back to the driver store that this image does not have.
     print -r -- 'cd \ControlSet001\Enum'
     enum_path=''
+    synth_path=''
     for enum_key in "$acpi_enumerator" "$acpi_hid" "$acpi_instance"; do
         if ! printf 'cd \\ControlSet001\\Enum\\%s\nquit\n' \
             "${enum_path:+$enum_path\\}$enum_key" | \
@@ -276,6 +345,40 @@ hive_commands=$work_dir/hives/mtp-input.hivex
     print -r -- 'dword:00000000'
     print -r -- 'LowerFilters'
     print -r -- 'hex:7:76,00,68,00,66,00,00,00,00,00'
+    # Root-enumerated twin for synthetic mode, AURORA_WINPE_SYNTHETIC=1.
+    #
+    # QEMU has no ACPI NTAS0050, so the devnode above never appears there.  A
+    # ROOT instance with the same Service and the same vhf lower filter gets
+    # the driver loaded with an empty resource list, which is what selects
+    # SyntheticMode -- VHF and the descriptor with no MTP transport behind it.
+    # HardwareID matches the root\applemtphid model line in AppleMtpHid.inx.
+    if [[ ${AURORA_WINPE_SYNTHETIC:-0} == 1 ]]; then
+        print -r -- 'cd \ControlSet001\Enum'
+        for enum_key in ROOT APPLEMTPHID 0000; do
+            if ! printf 'cd \\ControlSet001\\Enum\\%s\nquit\n' \
+                "$synth_path${synth_path:+\\}$enum_key" | \
+                hivexsh "$system_hive" >/dev/null 2>&1; then
+                print -r -- "add $enum_key"
+            fi
+            print -r -- "cd $enum_key"
+            synth_path="$synth_path${synth_path:+\\}$enum_key"
+        done
+        print -r -- 'setval 6'
+        print -r -- 'Service'
+        print -r -- "string:$service_name"
+        print -r -- 'ClassGUID'
+        print -r -- "string:$class_guid"
+        print -r -- 'DeviceDesc'
+        print -r -- "string:$device_desc (synthetic)"
+        print -r -- 'ConfigFlags'
+        print -r -- 'dword:00000000'
+        print -r -- 'LowerFilters'
+        print -r -- 'hex:7:76,00,68,00,66,00,00,00,00,00'
+        print -r -- 'HardwareID'
+        # REG_MULTI_SZ, UTF-16LE "root\applemtphid".
+        print -r -- 'hex:7:72,00,6f,00,6f,00,74,00,5c,00,61,00,70,00,70,00,6c,00,65,00,6d,00,74,00,70,00,68,00,69,00,64,00,00,00,00,00'
+        print -r -- 'cd \ControlSet001\Enum\ACPI\NTAS0050\0'
+    fi
     print -r -- 'add Interrupt Management'
     print -r -- 'cd Interrupt Management'
     print -r -- 'add Affinity Policy'
@@ -312,10 +415,57 @@ enum_filter_readback=$(printf 'cd %s\nlsval LowerFilters\nquit\n' "$enum_instanc
     print -u2 "devnode Enum LowerFilters readback mismatch: $enum_filter_readback"; exit 3
 }
 
+# Optional PnP diagnostic pass, AURORA_WINPE_DIAG=1.
+#
+# The only remaining unknowns are on the Windows side of the boundary -- does
+# the VHF child devnode exist, and what problem code does it carry -- and there
+# is no way to ask from outside: Setup runs no agent, there is no kernel
+# debugger, and the keyboard that would open Shift+F10 is the thing being
+# debugged.  So have Setup answer on its way past.
+#
+# winpeshl.ini is the documented hook and runs LaunchApps in order, waiting for
+# each, so setup.exe listed last still starts normally even if the diagnostic
+# fails.  Setup's boot.wim ships no winpeshl.ini (startnet.cmd is just
+# `wpeinit`), so adding one takes over a sequence nothing else defines.
+diag_cmd=$work_dir/aurora-diag.cmd
+diag_ini=$work_dir/winpeshl.ini
+if [[ ${AURORA_WINPE_DIAG:-0} == 1 ]]; then
+    {
+        print -r -- '@echo off'
+        print -r -- 'set OUT=X:\aurora-diag.txt'
+        print -r -- 'echo ===== AURORA PNP DIAG =====> %OUT%'
+        print -r -- 'echo --- devices reporting a problem --->> %OUT%'
+        print -r -- 'pnputil /enum-devices /problem >> %OUT% 2>&1'
+        print -r -- 'echo --- HIDClass devices --->> %OUT%'
+        print -r -- 'pnputil /enum-devices /class HIDClass >> %OUT% 2>&1'
+        print -r -- 'echo --- our ACPI parent --->> %OUT%'
+        print -r -- 'pnputil /enum-devices /deviceid "ACPI\NTAS0050" >> %OUT% 2>&1'
+        print -r -- 'echo --- mshidkmdf / vhf services --->> %OUT%'
+        print -r -- 'sc query mshidkmdf >> %OUT% 2>&1'
+        print -r -- 'sc query AppleMtpHid >> %OUT% 2>&1'
+        print -r -- 'type %OUT%'
+        # No keyboard, so nothing can dismiss a pause; hold the screen instead.
+        print -r -- 'timeout /t 150 /nobreak'
+    } >"$diag_cmd"
+    {
+        print -r -- '[LaunchApps]'
+        print -r -- '%SYSTEMROOT%\system32\wpeinit.exe'
+        print -r -- '%SYSTEMROOT%\system32\cmd.exe /c X:\aurora-diag.cmd'
+        print -r -- '%SYSTEMDRIVE%\setup.exe'
+    } >"$diag_ini"
+fi
+
 wim_commands=$work_dir/wim-update.txt
 {
+    if [[ ${AURORA_WINPE_DIAG:-0} == 1 ]]; then
+        print -r -- "add '$diag_cmd' '\\aurora-diag.cmd'"
+        print -r -- "add '$diag_ini' '\\Windows\\System32\\winpeshl.ini'"
+    fi
     print -r -- "add '$signed_sys' '\\Windows\\System32\\drivers\\$service_name.sys'"
     print -r -- "add '$driver_inf' '\\Windows\\INF\\$service_name.inf'"
+    # Without this, hidvhf.inf's Include=MsHidKmdf.inf cannot resolve and the
+    # VHF children install no driver at all.  See the note by mshidkmdf_inf.
+    print -r -- "add '$mshidkmdf_inf' '\\Windows\\INF\\$mshidkmdf_service.inf'"
     # The driver opens this by absolute path at bootstrap time; see
     # APPLE_MTP_HID_FIRMWARE_PATH.  It is not a driver-store payload, so it has
     # to be placed here explicitly.

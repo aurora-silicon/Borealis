@@ -800,8 +800,16 @@ TestTelemetryLayout(void)
     assert(offsetof(APPLE_MTP_TELEMETRY_EVENT, Interface) == 4U);
     assert(offsetof(APPLE_MTP_TELEMETRY_EVENT, Status) == 8U);
     assert(offsetof(APPLE_MTP_TELEMETRY_EVENT, Aux) == 12U);
-    assert(sizeof(APPLE_MTP_TELEMETRY_ENDPOINT) == 8U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, PrecisionInputMode) == 84U);
+    assert(sizeof(APPLE_MTP_TELEMETRY_ENDPOINT) == 16U);
     assert(offsetof(APPLE_MTP_TELEMETRY_ENDPOINT, DescriptorLength) == 6U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_ENDPOINT, ReportsSubmitted) == 8U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_ENDPOINT, ReportsDropped) == 12U);
+    /* The decoder strides the endpoint array by this much. */
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, Endpoint[1]) == 96U + 16U);
+    assert(APPLE_MTP_TELEMETRY_VERSION == 3U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, VhfReadyCallbacks) == 88U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, VhfUpstreamCalls) == 92U);
 }
 
 static void

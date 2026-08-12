@@ -11,6 +11,16 @@
 #define APPLE_TRACKPAD_PRECISION_CERT_REPORT_ID 3U
 #define APPLE_TRACKPAD_PRECISION_MODE_REPORT_ID 4U
 #define APPLE_TRACKPAD_PRECISION_SELECT_REPORT_ID 5U
+#define APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID 6U
+/* Report ID, button bits, then relative X and Y. */
+#define APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_LENGTH 4U
+/*
+ * Windows Precision Touchpad input modes.  A conformant device starts in
+ * mouse mode and only emits contact reports once the host has selected
+ * multitouch, which it does through the Input Mode feature report.
+ */
+#define APPLE_TRACKPAD_PRECISION_INPUT_MODE_MOUSE 0U
+#define APPLE_TRACKPAD_PRECISION_INPUT_MODE_MULTITOUCH 3U
 #define APPLE_TRACKPAD_PRECISION_CONTACT_LENGTH 9U
 #define APPLE_TRACKPAD_PRECISION_REPORT_LENGTH 50U
 #define APPLE_TRACKPAD_PRECISION_DESCRIPTOR_MAX_LENGTH 640U
@@ -43,6 +53,18 @@ typedef struct _APPLE_TRACKPAD_PRECISION_STATE {
     uint16_t TapMaxDistanceRaw;
     int16_t TapStartRawX;
     int16_t TapStartRawY;
+    /*
+     * Mouse-mode pointer tracking.  The pad reports absolute positions, so a
+     * relative mouse report is the difference between successive frames of the
+     * primary contact.  The remainders carry the sub-step part of each delta
+     * forward; without them a slow drag divides to zero every frame and the
+     * cursor never moves at all.
+     */
+    uint8_t MouseTracking;
+    uint16_t MouseLastX;
+    uint16_t MouseLastY;
+    int16_t MouseRemainderX;
+    int16_t MouseRemainderY;
 } APPLE_TRACKPAD_PRECISION_STATE;
 
 typedef enum _APPLE_TRACKPAD_PRECISION_STATUS {
@@ -117,6 +139,27 @@ AppleTrackpadPrecisionTranslateMtp(
     size_t AppleReportLength,
     uint16_t ScanTime100us,
     uint8_t PrecisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH]
+    );
+
+/*
+ * Non-zero while the host has not selected multitouch.  A Precision Touchpad
+ * must emit mouse reports until then; see PTP_MOUSE_COLLECTION.
+ */
+int
+AppleTrackpadPrecisionMouseModeActive(
+    const APPLE_TRACKPAD_PRECISION_STATE *State
+    );
+
+/*
+ * Derive a relative mouse report from a freshly translated contact report.
+ * Consumes the contact report rather than the raw Apple frame so both
+ * transports get identical pointer behaviour for free.
+ */
+APPLE_TRACKPAD_PRECISION_STATUS
+AppleTrackpadPrecisionBuildMouseReport(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    const uint8_t PrecisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH],
+    uint8_t MouseReport[APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_LENGTH]
     );
 
 APPLE_TRACKPAD_PRECISION_STATUS

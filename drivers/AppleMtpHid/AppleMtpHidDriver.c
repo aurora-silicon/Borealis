@@ -170,6 +170,8 @@ AppleMtpTelemetrySync(
     page->D0ExitCount = Context->D0ExitCount;
     page->TimeoutSweepHits = Context->TimeoutSweepHits;
     page->WorkItemPasses = Context->WorkItemPasses;
+    page->VhfReadyCallbacks = Context->VhfReadyCallbacks;
+    page->VhfUpstreamCalls = Context->VhfUpstreamCalls;
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
         const APPLE_MTP_ENDPOINT *endpoint = &Context->Endpoints[index];
         volatile APPLE_MTP_TELEMETRY_ENDPOINT *snap = &page->Endpoint[index];
@@ -195,6 +197,10 @@ AppleMtpTelemetrySync(
         snap->Interface = endpoint->Interface;
         snap->Flags = flags;
         snap->DescriptorLength = endpoint->DescriptorLength;
+        snap->ReportsSubmitted = endpoint->ReportsSubmitted;
+        snap->ReportsDropped = endpoint->ReportsDropped;
+        if (endpoint->Kind == AppleMtpHidMultiTouch)
+            page->PrecisionInputMode = endpoint->Precision.InputMode;
     }
     KeMemoryBarrier();
 }
@@ -1092,8 +1098,10 @@ AppleMtpHandleInputReport(
     APPLE_MTP_HID_REPORT_VIEW report;
     HID_XFER_PACKET transfer;
     UCHAR precisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+    UCHAR mouseReport[APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_LENGTH];
     UCHAR tapReleaseReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
     BOOLEAN submitTapRelease = FALSE;
+    BOOLEAN mouseMode = FALSE;
     APPLE_MTP_STATUS mtpStatus;
     NTSTATUS status;
     KIRQL oldIrql;
@@ -1127,13 +1135,38 @@ AppleMtpHandleInputReport(
             (USHORT)(KeQueryInterruptTime() / 1000U), precisionReport) ==
             AppleTrackpadPrecisionSuccess ?
             STATUS_SUCCESS : STATUS_DEVICE_PROTOCOL_ERROR;
-        if (NT_SUCCESS(status))
+        if (NT_SUCCESS(status)) {
             endpoint->PrecisionReportsTranslated++;
+            /*
+             * Until the host selects multitouch through the Input Mode
+             * feature, a Precision Touchpad is required to speak the mouse
+             * collection -- and in an environment that never loads the PTP
+             * stack at all, such as Setup, that is the only collection with a
+             * driver bound to it.  Contact reports there are accepted and
+             * discarded.
+             */
+            mouseMode = AppleTrackpadPrecisionMouseModeActive(
+                &endpoint->Precision) ? TRUE : FALSE;
+            if (mouseMode &&
+                AppleTrackpadPrecisionBuildMouseReport(
+                    &endpoint->Precision, precisionReport, mouseReport) !=
+                AppleTrackpadPrecisionSuccess)
+                status = STATUS_DEVICE_PROTOCOL_ERROR;
+        }
         if (NT_SUCCESS(status) &&
             AppleTrackpadPrecisionTakeTapRelease(&endpoint->Precision)) {
-            RtlCopyMemory(
-                tapReleaseReport, precisionReport, sizeof(tapReleaseReport));
-            tapReleaseReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH - 1U] = 0U;
+            if (mouseMode) {
+                RtlCopyMemory(tapReleaseReport, mouseReport,
+                              APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_LENGTH);
+                tapReleaseReport[1] = 0U; /* buttons released */
+                tapReleaseReport[2] = 0U; /* the release frame moves nothing */
+                tapReleaseReport[3] = 0U;
+            } else {
+                RtlCopyMemory(tapReleaseReport, precisionReport,
+                              sizeof(tapReleaseReport));
+                tapReleaseReport[
+                    APPLE_TRACKPAD_PRECISION_REPORT_LENGTH - 1U] = 0U;
+            }
             submitTapRelease = TRUE;
         }
         KeReleaseSpinLock(&Context->TransportLock, oldIrql);
@@ -1141,26 +1174,38 @@ AppleMtpHandleInputReport(
             Context->ReportsDropped++;
             return;
         }
-        transfer.reportId = APPLE_TRACKPAD_PRECISION_REPORT_ID;
-        transfer.reportBuffer = precisionReport;
-        transfer.reportBufferLen = sizeof(precisionReport);
+        if (mouseMode) {
+            transfer.reportId = APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID;
+            transfer.reportBuffer = mouseReport;
+            transfer.reportBufferLen = sizeof(mouseReport);
+        } else {
+            transfer.reportId = APPLE_TRACKPAD_PRECISION_REPORT_ID;
+            transfer.reportBuffer = precisionReport;
+            transfer.reportBufferLen = sizeof(precisionReport);
+        }
     } else {
         transfer.reportId = report.ReportId;
         transfer.reportBuffer = (PUCHAR)report.WireReport;
         transfer.reportBufferLen = (ULONG)report.WireReportLength;
     }
     status = VhfReadReportSubmit(endpoint->Vhf, &transfer);
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
         Context->ReportsSubmitted++;
-    else
+        endpoint->ReportsSubmitted++;
+    } else {
         Context->ReportsDropped++;
+        endpoint->ReportsDropped++;
+    }
     if (submitTapRelease && NT_SUCCESS(status)) {
         transfer.reportBuffer = tapReleaseReport;
         status = VhfReadReportSubmit(endpoint->Vhf, &transfer);
-        if (NT_SUCCESS(status))
+        if (NT_SUCCESS(status)) {
             Context->ReportsSubmitted++;
-        else
+            endpoint->ReportsSubmitted++;
+        } else {
             Context->ReportsDropped++;
+            endpoint->ReportsDropped++;
+        }
     }
 }
 
@@ -1335,6 +1380,13 @@ AppleMtpQueueVhfOperation(
     size_t length = 0;
     UCHAR sequence;
 
+    /*
+     * Every VHF async operation originates upstream, so any of them arriving
+     * is proof that a driver is bound above the virtual HID device.  Counted
+     * before the multitouch shortcut below, which returns early.
+     */
+    context->VhfUpstreamCalls++;
+
     if (Endpoint->Kind == AppleMtpHidMultiTouch &&
         Kind != AppleMtpVhfWriteReport) {
         AppleMtpCompletePrecisionFeature(
@@ -1401,6 +1453,23 @@ ExitLocked:
         (void)VhfAsyncOperationComplete(VhfOperationHandle, status);
 }
 
+/*
+ * VHF raises this only when the HID stack above the virtual device has a read
+ * report pending -- that is, when a bound upper driver is waiting for input.
+ * It is the one signal that separates "we delivered a report" from "a report
+ * was delivered to something that exists".
+ */
+VOID
+AppleMtpEvtVhfReadyForNextReadReport(
+    PVOID VhfClientContext
+    )
+{
+    PAPPLE_MTP_ENDPOINT endpoint = (PAPPLE_MTP_ENDPOINT)VhfClientContext;
+
+    if (endpoint != NULL && endpoint->Device != NULL)
+        endpoint->Device->VhfReadyCallbacks++;
+}
+
 VOID
 AppleMtpEvtVhfGetFeature(
     PVOID VhfClientContext,
@@ -1455,6 +1524,55 @@ AppleMtpEvtOperationTimeout(
     BOOLEAN queueWork = FALSE;
     KIRQL oldIrql;
     ULONG index;
+
+    /*
+     * A VHF child devnode has to be bound by hand in WinPE, and it only shows
+     * up some time after VhfStart returns, so keep the work item running until
+     * every one has been seeded.  This has to sit above the synthetic
+     * early-return below, which would otherwise skip it on exactly the
+     * configuration used to test the seeder.
+     */
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        if (context->Endpoints[index].Vhf != NULL &&
+            !context->Endpoints[index].VhfChildSeeded) {
+            WdfWorkItemEnqueue(context->EndpointWorkItem);
+            break;
+        }
+    }
+
+    /*
+     * Synthetic mode drives the pointer in a slow square from this same sweep
+     * rather than adding a timer.  If the cursor moves under QEMU then the
+     * descriptor, the report framing and the submission contract are all
+     * correct, and whatever breaks input on J813 is not in this file.
+     */
+    if (context->SyntheticMode) {
+        PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[0];
+        UCHAR report[APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_LENGTH];
+        HID_XFER_PACKET transfer;
+        static const signed char stepX[4] = { 6, 0, -6, 0 };
+        static const signed char stepY[4] = { 0, 6, 0, -6 };
+        ULONG phase = (context->SyntheticPhase / 20U) & 3U;
+
+        context->SyntheticPhase++;
+        if (endpoint->Vhf != NULL) {
+            report[0] = APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID;
+            report[1] = 0U;
+            report[2] = (UCHAR)stepX[phase];
+            report[3] = (UCHAR)stepY[phase];
+            transfer.reportId = APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID;
+            transfer.reportBuffer = report;
+            transfer.reportBufferLen = sizeof(report);
+            if (NT_SUCCESS(VhfReadReportSubmit(endpoint->Vhf, &transfer))) {
+                context->ReportsSubmitted++;
+                endpoint->ReportsSubmitted++;
+            } else {
+                context->ReportsDropped++;
+                endpoint->ReportsDropped++;
+            }
+        }
+        return;
+    }
 
     if (InterlockedCompareExchange(&context->Active, 1, 1) == 0)
         return;
@@ -1831,6 +1949,214 @@ AppleMtpPrepareEndpointResources(
     return !NT_SUCCESS(gpioStatus) ? gpioStatus : firmwareStatus;
 }
 
+/*
+ * Give this endpoint's VHF child a function driver.
+ *
+ * Windows Setup's WinPE never runs PnP device installation.  The proof is that
+ * X: is a fresh RAM disk every boot and setupapi.dev.log does not exist in a
+ * running Setup, so not one install has even been attempted.  A VHF child
+ * therefore arrives with HardwareID=HID_DEVICE_SYSTEM_VHF and no Service, and
+ * sits at CM_PROB_NOT_CONFIGURED / 0xC0000494 STATUS_PNP_FUNCTION_DRIVER_REQUIRED
+ * with a device stack of just "vhf" -- for good, however long it waits.  Two
+ * cheaper fixes were built and measured against this exact image and neither
+ * moved it: staging mshidkmdf into the driver store (nothing parses an INF),
+ * and a CriticalDeviceDatabase binding on the compatible id (this WinPE ignores
+ * CDDB, the same way it ignored the one for the parent).
+ *
+ * Writing the end state by hand is what works.  It cannot be done at image
+ * build time: VHF contributes only the tail of the instance id (VhfInstanceId,
+ * "MTP-01-2") and PnP prefixes a hash of the parent's instance path, so the
+ * full id is not known until the child is reported and differs between J813
+ * and a root-enumerated QEMU parent.  Hence: find the child by its suffix once
+ * it exists, and seed the same three values the parent devnode gets.
+ *
+ * Deliberately a no-op when the child already has a Service.  On a full Windows
+ * install PnP installs hidvhf.inf properly, and this must not fight it.
+ */
+/*
+ * Publish a driver-visible counter into this device's own Device Parameters
+ * key, where `reg query` can read it from a Shift+F10 shell.
+ *
+ * The MMIO telemetry page needs the staging window, which a root-enumerated
+ * synthetic instance does not have, and KdPrintEx goes nowhere on this rig.
+ * This is the only channel that works in a WinPE with no debugger attached.
+ */
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+AppleMtpPublishDeviceParameter(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    PCUNICODE_STRING Name,
+    ULONG Value
+    )
+{
+    WDFKEY key = NULL;
+
+    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Context->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+            WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    (void)WdfRegistryAssignULong(key, Name, Value);
+    WdfRegistryClose(key);
+}
+
+/* How far AppleMtpSeedVhfChildDevnode got, published as AuroraSeedStage. */
+typedef enum _APPLE_MTP_SEED_STAGE {
+    AppleMtpSeedStageEntered = 1,
+    AppleMtpSeedStageOpenedParent,
+    AppleMtpSeedStageNoSuffixMatch,
+    AppleMtpSeedStageChildOpenFailed,
+    AppleMtpSeedStageAlreadyBound,
+    AppleMtpSeedStageWrote
+} APPLE_MTP_SEED_STAGE;
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+AppleMtpPublishSeedDiagnostics(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    APPLE_MTP_SEED_STAGE Stage,
+    ULONG Status
+    )
+{
+    DECLARE_CONST_UNICODE_STRING(stageName, L"AuroraSeedStage");
+    DECLARE_CONST_UNICODE_STRING(statusName, L"AuroraSeedStatus");
+
+    if (Context == NULL)
+        return;
+    AppleMtpPublishDeviceParameter(Context, &stageName, (ULONG)Stage);
+    AppleMtpPublishDeviceParameter(Context, &statusName, Status);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static BOOLEAN
+AppleMtpSeedVhfChildDevnode(
+    PAPPLE_MTP_ENDPOINT Endpoint
+    )
+{
+    static const WCHAR childEnumPath[] =
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Enum\\VHF\\"
+        L"HID_DEVICE_SYSTEM_VHF";
+    static const WCHAR serviceValue[] = APPLE_MTP_HID_VHF_CHILD_SERVICE;
+    static const WCHAR classGuidValue[] = APPLE_MTP_HID_HID_CLASS_GUID;
+    /*
+     * Longest observed child name is well inside these; PASSIVE_LEVEL stack.
+     * Both are cast to structures holding 64-bit fields (KEY_BASIC_INFORMATION
+     * starts with a LARGE_INTEGER), so they have to be aligned for one.
+     */
+    DECLSPEC_ALIGN(8) UCHAR nameBuffer[512];
+    DECLSPEC_ALIGN(8) UCHAR valueBuffer[128];
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE parentKey = NULL;
+    BOOLEAN seeded = FALSE;
+    BOOLEAN matched = FALSE;
+    NTSTATUS openStatus;
+    ULONG subkeyIndex;
+    size_t suffixChars;
+
+    suffixChars = wcslen(Endpoint->VhfInstanceId);
+    if (suffixChars == 0U)
+        return FALSE;
+    AppleMtpPublishSeedDiagnostics(
+        Endpoint->Device, AppleMtpSeedStageEntered, 0U);
+
+    RtlInitUnicodeString(&path, childEnumPath);
+    InitializeObjectAttributes(
+        &attributes, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL,
+        NULL);
+    /* Absent until VHF's PDO has been reported; the caller simply retries. */
+    openStatus = ZwOpenKey(&parentKey, KEY_READ, &attributes);
+    AppleMtpPublishSeedDiagnostics(
+        Endpoint->Device, AppleMtpSeedStageOpenedParent, (ULONG)openStatus);
+    if (!NT_SUCCESS(openStatus))
+        return FALSE;
+
+    for (subkeyIndex = 0U; ; subkeyIndex++) {
+        PKEY_BASIC_INFORMATION basic = (PKEY_BASIC_INFORMATION)nameBuffer;
+        PKEY_VALUE_PARTIAL_INFORMATION partial =
+            (PKEY_VALUE_PARTIAL_INFORMATION)valueBuffer;
+        UNICODE_STRING childName;
+        UNICODE_STRING suffix;
+        UNICODE_STRING valueName;
+        OBJECT_ATTRIBUTES childAttributes;
+        HANDLE childKey = NULL;
+        ULONG resultLength = 0U;
+        ULONG nameChars;
+        ULONG configFlags = 0U;
+
+        if (!NT_SUCCESS(ZwEnumerateKey(
+                parentKey, subkeyIndex, KeyBasicInformation, nameBuffer,
+                sizeof(nameBuffer), &resultLength)))
+            break;
+
+        nameChars = basic->NameLength / sizeof(WCHAR);
+        if (nameChars < suffixChars)
+            continue;
+        /* The child is "<pnp prefix>&<our VhfInstanceId>"; match the tail. */
+        childName.Buffer = &basic->Name[nameChars - suffixChars];
+        childName.Length = (USHORT)(suffixChars * sizeof(WCHAR));
+        childName.MaximumLength = childName.Length;
+        RtlInitUnicodeString(&suffix, Endpoint->VhfInstanceId);
+        if (RtlCompareUnicodeString(&childName, &suffix, TRUE) != 0)
+            continue;
+        matched = TRUE;
+
+        childName.Buffer = basic->Name;
+        childName.Length = (USHORT)basic->NameLength;
+        childName.MaximumLength = childName.Length;
+        InitializeObjectAttributes(
+            &childAttributes, &childName,
+            OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, parentKey, NULL);
+        openStatus = ZwOpenKey(
+            &childKey, KEY_QUERY_VALUE | KEY_SET_VALUE, &childAttributes);
+        if (!NT_SUCCESS(openStatus)) {
+            AppleMtpPublishSeedDiagnostics(
+                Endpoint->Device, AppleMtpSeedStageChildOpenFailed,
+                (ULONG)openStatus);
+            continue;
+        }
+
+        RtlInitUnicodeString(&valueName, L"Service");
+        if (NT_SUCCESS(ZwQueryValueKey(
+                childKey, &valueName, KeyValuePartialInformation, valueBuffer,
+                sizeof(valueBuffer), &resultLength)) &&
+            partial->DataLength > sizeof(WCHAR)) {
+            /* Somebody installed it properly; leave the stack alone. */
+            ZwClose(childKey);
+            seeded = FALSE;
+            Endpoint->VhfChildSeeded = TRUE;
+            AppleMtpPublishSeedDiagnostics(
+                Endpoint->Device, AppleMtpSeedStageAlreadyBound, 0U);
+            break;
+        }
+
+        openStatus = ZwSetValueKey(
+            childKey, &valueName, 0U, REG_SZ, (PVOID)serviceValue,
+            (ULONG)sizeof(serviceValue));
+        AppleMtpPublishSeedDiagnostics(
+            Endpoint->Device, AppleMtpSeedStageWrote, (ULONG)openStatus);
+        if (NT_SUCCESS(openStatus)) {
+            RtlInitUnicodeString(&valueName, L"ClassGUID");
+            (void)ZwSetValueKey(
+                childKey, &valueName, 0U, REG_SZ, (PVOID)classGuidValue,
+                (ULONG)sizeof(classGuidValue));
+            RtlInitUnicodeString(&valueName, L"ConfigFlags");
+            (void)ZwSetValueKey(
+                childKey, &valueName, 0U, REG_DWORD, &configFlags,
+                (ULONG)sizeof(configFlags));
+            seeded = TRUE;
+            Endpoint->VhfChildSeeded = TRUE;
+        }
+        ZwClose(childKey);
+        break;
+    }
+
+    ZwClose(parentKey);
+    if (!matched)
+        AppleMtpPublishSeedDiagnostics(
+            Endpoint->Device, AppleMtpSeedStageNoSuffixMatch, subkeyIndex);
+    return seeded;
+}
+
 VOID
 AppleMtpEvtEndpointWorkItem(
     WDFWORKITEM WorkItem
@@ -1841,6 +2167,56 @@ AppleMtpEvtEndpointWorkItem(
     ULONG index;
 
     context->WorkItemPasses++;
+
+    /*
+     * Seeding runs before the bootstrap loop below, which skips any endpoint
+     * that already holds a VHF handle.  The child devnode appears some time
+     * after VhfStart returns, so this is retried on later passes; the 100 ms
+     * operation sweep keeps enqueueing us until every child is seeded.
+     */
+    for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
+        PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[index];
+
+        /*
+         * Published only while a child is still unbound, which is a handful of
+         * passes at startup.  Everything here is a registry write, so it must
+         * never run on the steady-state path.
+         */
+        DECLARE_CONST_UNICODE_STRING(passName, L"AuroraSeedPasses");
+
+        if (endpoint->Vhf == NULL || endpoint->VhfChildSeeded)
+            continue;
+        AppleMtpPublishDeviceParameter(
+            context, &passName, context->WorkItemPasses);
+        if (AppleMtpSeedVhfChildDevnode(endpoint)) {
+            context->VhfChildrenSeeded++;
+            /*
+             * PnP looks for a function driver once, when a child is first
+             * reported, and does not revisit a devnode that already came up
+             * unconfigured -- measured: IoInvalidateDeviceRelations on our own
+             * PDO leaves it at CM_PROB_NOT_CONFIGURED.  So re-report it.  The
+             * teardown here plus the bootstrap loop below is the same
+             * remove-and-re-enumerate that `pnputil /restart-device` performs,
+             * and the child comes back onto an Enum key that now names a
+             * service.  VhfChildSeeded is already set, so this happens once.
+             *
+             * The instance id is unchanged across the cycle, which is what
+             * makes the seeded key apply to the new PDO.
+             */
+            VhfDelete(endpoint->Vhf, TRUE);
+            endpoint->Vhf = NULL;
+            InterlockedExchange(&endpoint->VhfCreateStarted, 0);
+            AppleMtpTelemetryRecord(
+                context, endpoint->Interface,
+                AppleMtpTelemetryKindVhfCreate,
+                AppleMtpTelemetrySiteVhfChildSeed,
+                (UCHAR)endpoint->Bootstrap.State, 0U, endpoint->Kind);
+            MTP_LOG(DPFLTR_INFO_LEVEL,
+                    "interface=%u kind=%u seeded VHF child devnode\n",
+                    endpoint->Interface, endpoint->Kind);
+        }
+    }
+
     for (index = 1U; index < APPLE_MTP_MAX_INTERFACES; index++) {
         PAPPLE_MTP_GPIO_INTERFACE gpioInterface =
             &context->GpioInterfaces[index];
@@ -2018,6 +2394,21 @@ AppleMtpEvtEndpointWorkItem(
         /* VHF's byte count includes the terminating UTF-16 NUL. */
         config.InstanceIDLength = (USHORT)sizeof(endpoint->VhfInstanceId);
         config.InstanceID = endpoint->VhfInstanceId;
+        /*
+         * EvtVhfReadyForNextReadReport is deliberately NOT registered.
+         *
+         * Registering it is not passive instrumentation: it opts the device
+         * into VHF's flow-controlled mode, where the client must wait for the
+         * callback before each VhfReadReportSubmit.  Measured on J813 with it
+         * registered and the submit path unchanged, exactly one report per
+         * endpoint was accepted and the next 739 were rejected.
+         *
+         * Honouring the contract properly -- one pending report per endpoint,
+         * latest-wins, submitted from the callback -- is the right end state,
+         * but it is a behaviour change and must not ride along with an
+         * unrelated fix.  VhfUpstreamCalls and PrecisionInputMode still show
+         * whether anything upstream is bound.
+         */
         config.EvtVhfAsyncOperationGetFeature = AppleMtpEvtVhfGetFeature;
         config.EvtVhfAsyncOperationSetFeature = AppleMtpEvtVhfSetFeature;
         config.EvtVhfAsyncOperationWriteReport = AppleMtpEvtVhfWriteReport;
@@ -2055,6 +2446,49 @@ AppleMtpEvtPrepareHardware(
     ULONG rawCount = WdfCmResourceListGetCount(ResourcesRaw);
     ULONG index;
     NTSTATUS status = STATUS_SUCCESS;
+
+    /*
+     * A root-enumerated instance brings no resources at all.  Stand the VHF
+     * side up on its own so the Windows half can be exercised where a virtual
+     * mouse is available; see SyntheticMode in the device context.
+     */
+    if (count == 0U && rawCount == 0U) {
+        PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[0];
+        size_t descriptorLength = 0;
+
+        context->SyntheticMode = TRUE;
+        context->FirmwareStagingCapacity = 0U;
+        context->TelemetryPage = NULL;
+        /*
+         * Latch the STM barrier by hand.  The endpoint work item defers every
+         * non-Control endpoint until a Control endpoint reaches Ready and sets
+         * StmReady; synthetic mode stands up a MultiTouch endpoint alone, so
+         * without this the loop skips it on every pass and VhfCreate is never
+         * reached.  There is no STM here and nothing to order against.
+         */
+        InterlockedExchange(&context->StmReady, 1);
+        endpoint->Device = context;
+        endpoint->Kind = AppleMtpHidMultiTouch;
+        endpoint->Interface = 1U;
+        endpoint->Present = TRUE;
+        AppleMtpInitializeVhfInstanceId(endpoint);
+        AppleTrackpadPrecisionReset(&endpoint->Precision);
+        if (AppleTrackpadPrecisionBuildDescriptor(
+                &endpoint->Precision, endpoint->Descriptor,
+                sizeof(endpoint->Descriptor), &descriptorLength) !=
+            AppleTrackpadPrecisionSuccess ||
+            descriptorLength > UINT16_MAX)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        endpoint->DescriptorLength = (USHORT)descriptorLength;
+        endpoint->DescriptorComplete = TRUE;
+        endpoint->Ready = TRUE;
+        endpoint->CreatePending = TRUE;
+        /* Nothing can answer a dimensions query here; use the fallbacks. */
+        endpoint->PrecisionDimensionsComplete = TRUE;
+        endpoint->Bootstrap.State = AppleMtpBootstrapReady;
+        WdfWorkItemEnqueue(context->EndpointWorkItem);
+        return STATUS_SUCCESS;
+    }
 
     for (index = 0; index < count; index++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR descriptor =
@@ -2173,6 +2607,8 @@ AppleMtpEvtReleaseHardware(
         }
         InterlockedExchange(
             &context->Endpoints[index].VhfCreateStarted, 0);
+        /* The next VhfStart reports a fresh devnode; seed it again. */
+        context->Endpoints[index].VhfChildSeeded = FALSE;
     }
     for (index = 1U; index < APPLE_MTP_MAX_INTERFACES; index++) {
         if (context->GpioInterfaces[index].Target != NULL) {
@@ -2205,6 +2641,19 @@ AppleMtpEvtD0Entry(
 
     UNREFERENCED_PARAMETER(PreviousState);
     AppleMtpStreamReset(&context->Stream);
+    /*
+     * Synthetic mode has no MMIO windows, so every register access below would
+     * dereference NULL.  A root-enumerated instance also starts during boot,
+     * which is early enough that the fault takes the machine down before
+     * anything can paint a bugcheck screen.
+     */
+    if (context->SyntheticMode) {
+        InterlockedExchange(&context->Active, 1);
+        context->D0EntryCount++;
+        WdfTimerStart(context->OperationTimer,
+                      WDF_REL_TIMEOUT_IN_MS(APPLE_MTP_HID_WATCHDOG_PERIOD_MS));
+        return STATUS_SUCCESS;
+    }
     if (AppleDockChannelIrqBits(
             APPLE_MTP_HID_DOCKCHANNEL_INDEX, &txBit, &rxBit) !=
         AppleDockChannelSuccess)

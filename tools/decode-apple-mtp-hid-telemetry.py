@@ -41,11 +41,12 @@ PHYS = 0x100200FF000
 PAGE_SIZE = 0x1000
 
 MAGIC = 0x5450544D  # 'MTPT' little-endian
-VERSION = 1
+VERSION = 3
 RING_OFFSET = 2048
 RING_ENTRIES = 128
 ENDPOINT_OFFSET = 96
 ENDPOINT_COUNT = 4
+ENDPOINT_STRIDE = 16  # v2 widened the snapshot for per-endpoint counters
 
 # APPLE_MTP_BOOTSTRAP_STATE
 STATES = [
@@ -70,6 +71,7 @@ SITES = [
     "InitGpioRecord", "InitReportIds", "InitPrecision", "ControlReady",
     "StmLatch", "VhfCreate", "SendNotReady", "SendFail", "Resources",
     "D0Entry", "D0Exit", "D0ExitRewind", "GpioService", "PrecisionRebuild",
+    "VhfChildSeed",
 ]
 
 # APPLE_MTP_BOOTSTRAP_COMMAND (Aux for Cmd* / TimeoutSweep events)
@@ -96,6 +98,14 @@ GLOBALS = [
     "ReportsDropped", "Active", "StmReady", "LastNtStatus",
     "PrepareHardwareStatus", "D0EntryCount", "D0ExitCount",
     "TimeoutSweepHits", "WorkItemPasses",
+    # 0 = host never selected multitouch, so the pad speaks the mouse
+    # collection.  That is the expected steady state wherever the Precision
+    # Touchpad stack is not loaded, e.g. Setup.
+    "PrecisionInputMode",
+    # The pair that says whether anything upstream is bound at all.  Reports
+    # submitted with both of these at zero went nowhere.
+    "VhfReadyCallbacks",
+    "VhfUpstreamCalls",
 ]
 
 
@@ -157,14 +167,15 @@ def decode(page: bytes) -> int:
 
     print("\n-- endpoints --")
     for index in range(ENDPOINT_COUNT):
-        state, attempts, kind, iface_num, flags, _rsvd, desclen = (
-            struct.unpack_from("<6BH", page, ENDPOINT_OFFSET + 8 * index)
-        )
+        (state, attempts, kind, iface_num, flags, _rsvd, desclen,
+         submitted, dropped) = struct.unpack_from(
+            "<6BH2I", page, ENDPOINT_OFFSET + ENDPOINT_STRIDE * index)
         if not flags and not state:
             continue
         print(f"  [{index}] {name(ENDPOINT_KINDS, kind):<10} if={iface_num} "
               f"state={name(STATES, state):<20} attempts={attempts} "
-              f"desclen={desclen:<4} {flags_str(flags)}")
+              f"desclen={desclen:<4} sent={submitted} drop={dropped} "
+              f"{flags_str(flags)}")
 
     print("\n-- ring (oldest -> newest) --")
     entries = []

@@ -46,6 +46,15 @@
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_BUFFER_CHARS \
     (APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS + 1U)
 /*
+ * What a VHF child devnode has to name to get a function driver: Microsoft's
+ * HID-to-KMDF shim, and the HID setup class.  These are the values hidvhf.inf
+ * would write if anything in Setup's WinPE ever ran an INF install; it does
+ * not, so AppleMtpSeedVhfChildDevnode writes them directly.
+ */
+#define APPLE_MTP_HID_VHF_CHILD_SERVICE L"mshidkmdf"
+#define APPLE_MTP_HID_HID_CLASS_GUID \
+    L"{745a17a0-74d3-11d0-b6fe-00a0c90f57da}"
+/*
  * The trackpad's CBOR image, staged next to the driver.  This is per-machine:
  * it is built from that machine's own Multitouch.im4p, and the name has to
  * match what tools/build-j813-mtp-input-winpe.sh installs.  J813 is the M5
@@ -93,6 +102,11 @@ typedef struct _APPLE_MTP_ENDPOINT {
     UCHAR Descriptor[APPLE_MTP_MAX_HID_DESCRIPTOR_SIZE];
     WCHAR VhfInstanceId[APPLE_MTP_HID_VHF_INSTANCE_ID_BUFFER_CHARS];
     volatile LONG VhfCreateStarted;
+    /*
+     * Set once this endpoint's VHF child devnode has been given a function
+     * driver, or found to already have one.  See AppleMtpSeedVhfChildDevnode.
+     */
+    BOOLEAN VhfChildSeeded;
     VHFHANDLE Vhf;
     APPLE_MTP_BOOTSTRAP_CONTEXT Bootstrap;
     APPLE_MTP_BOOTSTRAP_COMMAND BootstrapPendingCommand;
@@ -102,6 +116,9 @@ typedef struct _APPLE_MTP_ENDPOINT {
     ULONG FirmwareLength;
     APPLE_TRACKPAD_PRECISION_STATE Precision;
     ULONG PrecisionReportsTranslated;
+    /* Per-endpoint delivery, so one dead device is distinguishable. */
+    ULONG ReportsSubmitted;
+    ULONG ReportsDropped;
     BOOLEAN PrecisionDimensionsPending;
     BOOLEAN PrecisionDimensionsComplete;
     UCHAR PrecisionDimensionsSequence;
@@ -153,6 +170,23 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONG D0ExitCount;
     ULONG TimeoutSweepHits;
     ULONG WorkItemPasses;
+    /* Upstream liveness: see APPLE_MTP_TELEMETRY_PAGE.VhfReadyCallbacks. */
+    ULONG VhfReadyCallbacks;
+    ULONG VhfUpstreamCalls;
+    /* VHF child devnodes this driver had to bind by hand; see the seeder. */
+    ULONG VhfChildrenSeeded;
+    /*
+     * Synthetic mode: no MTP hardware, VHF exercised on its own.
+     *
+     * Entered when the device arrives with an empty resource list, which only
+     * happens for a root-enumerated instance -- the ACPI device always brings
+     * three or four memory windows and an interrupt.  It exists so the Windows
+     * half of this driver (descriptor, VhfCreate, report submission) can be
+     * run under QEMU, where a virtual mouse proves the HID stack works and the
+     * loop is seconds rather than a six-minute hardware boot.
+     */
+    BOOLEAN SyntheticMode;
+    ULONG SyntheticPhase;
     BOOLEAN TapToClickFallback;
     BOOLEAN ButtonDisabled;
     USHORT TapMaxTime100us;
@@ -176,6 +210,7 @@ EVT_WDF_TIMER AppleMtpEvtOperationTimeout;
 EVT_WDF_INTERRUPT_ISR AppleMtpEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleMtpEvtInterruptDpc;
 EVT_WDF_WORKITEM AppleMtpEvtEndpointWorkItem;
+EVT_VHF_READY_FOR_NEXT_READ_REPORT AppleMtpEvtVhfReadyForNextReadReport;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfGetFeature;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfSetFeature;
 EVT_VHF_ASYNC_OPERATION AppleMtpEvtVhfWriteReport;

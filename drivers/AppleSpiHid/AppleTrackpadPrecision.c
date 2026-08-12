@@ -51,7 +51,45 @@
     0x09, 0x31, 0x46, 0x3f, 0x01, 0x81, 0x02, /* Y, 3.19 in */              \
     0xc0
 
+/*
+ * The mouse collection is not optional decoration.
+ *
+ * Windows derives a HID device's compatible IDs from its *top-level*
+ * collections, and only a Generic Desktop/Mouse collection produces
+ * HID_DEVICE_SYSTEM_MOUSE -- the ID that mouhid, and through it mouclass,
+ * binds to.  A descriptor carrying the digitizer half alone is a perfectly
+ * valid HID device that no pointer driver will ever attach to, so the reports
+ * are delivered and silently discarded and no cursor is ever drawn.  Measured
+ * on J813: 864 contact reports accepted by VHF with no cursor on screen.
+ *
+ * Microsoft's Precision Touchpad specification requires both collections for
+ * exactly this reason.  A conformant pad also starts in mouse mode and only
+ * switches to contact reports once the host writes Input Mode -- which the
+ * host will not do until it has recognised the device, which it cannot do
+ * without this collection.
+ */
+#define PTP_MOUSE_COLLECTION                                                  \
+    0x05, 0x01,       /* Usage Page (Generic Desktop) */                     \
+    0x09, 0x02,       /* Usage (Mouse) */                                    \
+    0xa1, 0x01,       /* Collection (Application) */                         \
+    0x85, APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID,                          \
+    0x09, 0x01,       /* Usage (Pointer) */                                  \
+    0xa1, 0x00,       /* Collection (Physical) */                            \
+    0x05, 0x09,       /* Usage Page (Button) */                              \
+    0x19, 0x01, 0x29, 0x02, /* Buttons 1..2 */                               \
+    0x15, 0x00, 0x25, 0x01,                                                  \
+    0x75, 0x01, 0x95, 0x02, 0x81, 0x02,                                      \
+    0x75, 0x06, 0x95, 0x01, 0x81, 0x03, /* six padding bits */               \
+    0x05, 0x01,       /* Usage Page (Generic Desktop) */                     \
+    0x09, 0x30, 0x09, 0x31, /* X, Y */                                       \
+    0x15, 0x81, 0x25, 0x7f, /* -127..127 */                                  \
+    0x75, 0x08, 0x95, 0x02, 0x81, 0x06, /* relative */                       \
+    0xc0,                                                                    \
+    0xc0
+
 const uint8_t AppleTrackpadPrecisionDescriptor[] = {
+    PTP_MOUSE_COLLECTION,
+
     0x05, 0x0d,       /* Usage Page (Digitizers) */
     0x09, 0x05,       /* Usage (Touch Pad) */
     0xa1, 0x01,       /* Collection (Application) */
@@ -452,6 +490,105 @@ AppleTrackpadPrecisionBuildDescriptor(
         }
     }
     *DescriptorLength = AppleTrackpadPrecisionDescriptorLength;
+    return AppleTrackpadPrecisionSuccess;
+}
+
+/*
+ * Pad-space counts per unit of pointer motion.
+ *
+ * Contacts are reported over the full 0..32767 logical range regardless of the
+ * pad's physical size, so this is a pure sensitivity choice: a shift of 4 puts
+ * roughly two thousand counts of pointer travel across one edge-to-edge swipe,
+ * which lands a cursor about a screen-width away.
+ */
+#define APPLE_TRACKPAD_PRECISION_MOUSE_SCALE_SHIFT 4
+
+int
+AppleTrackpadPrecisionMouseModeActive(
+    const APPLE_TRACKPAD_PRECISION_STATE *State
+    )
+{
+    if (State == NULL)
+        return 0;
+    return State->InputMode != APPLE_TRACKPAD_PRECISION_INPUT_MODE_MULTITOUCH;
+}
+
+APPLE_TRACKPAD_PRECISION_STATUS
+AppleTrackpadPrecisionBuildMouseReport(
+    APPLE_TRACKPAD_PRECISION_STATE *State,
+    const uint8_t PrecisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH],
+    uint8_t MouseReport[APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_LENGTH]
+    )
+{
+    const int32_t divisor = 1 << APPLE_TRACKPAD_PRECISION_MOUSE_SCALE_SHIFT;
+    size_t index;
+    int found = 0;
+    uint16_t x = 0;
+    uint16_t y = 0;
+    int32_t stepX = 0;
+    int32_t stepY = 0;
+
+    if (State == NULL || PrecisionReport == NULL || MouseReport == NULL)
+        return AppleTrackpadPrecisionInvalidArgument;
+    if (PrecisionReport[0] != APPLE_TRACKPAD_PRECISION_REPORT_ID)
+        return AppleTrackpadPrecisionInvalidReport;
+
+    /*
+     * The primary contact is the first one still touching.  Tracking the
+     * lowest active slot rather than a remembered identifier keeps a lifted
+     * finger from dragging the cursor: when it goes, the next frame simply has
+     * a different primary and the discontinuity is absorbed by restarting.
+     */
+    for (index = 0; index < APPLE_TRACKPAD_PRECISION_MAX_CONTACTS; index++) {
+        const uint8_t *contact = PrecisionReport + 1 +
+            index * APPLE_TRACKPAD_PRECISION_CONTACT_LENGTH;
+
+        if ((contact[0] & 0x02U) == 0U) /* Tip Switch */
+            continue;
+        x = (uint16_t)(contact[5] | ((uint16_t)contact[6] << 8));
+        y = (uint16_t)(contact[7] | ((uint16_t)contact[8] << 8));
+        found = 1;
+        break;
+    }
+
+    if (!found) {
+        State->MouseTracking = 0U;
+        State->MouseRemainderX = 0;
+        State->MouseRemainderY = 0;
+    } else if (!State->MouseTracking) {
+        /* First frame of a touch establishes the origin and moves nothing. */
+        State->MouseTracking = 1U;
+        State->MouseRemainderX = 0;
+        State->MouseRemainderY = 0;
+    } else {
+        int32_t accX = (int32_t)State->MouseRemainderX +
+            ((int32_t)x - (int32_t)State->MouseLastX);
+        int32_t accY = (int32_t)State->MouseRemainderY +
+            ((int32_t)y - (int32_t)State->MouseLastY);
+
+        stepX = accX / divisor;
+        stepY = accY / divisor;
+        State->MouseRemainderX = (int16_t)(accX - stepX * divisor);
+        State->MouseRemainderY = (int16_t)(accY - stepY * divisor);
+        if (stepX > 127)
+            stepX = 127;
+        else if (stepX < -127)
+            stepX = -127;
+        if (stepY > 127)
+            stepY = 127;
+        else if (stepY < -127)
+            stepY = -127;
+    }
+
+    if (found) {
+        State->MouseLastX = x;
+        State->MouseLastY = y;
+    }
+
+    MouseReport[0] = APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID;
+    MouseReport[1] = (uint8_t)(PrecisionReport[49] & 0x01U);
+    MouseReport[2] = (uint8_t)(int8_t)stepX;
+    MouseReport[3] = (uint8_t)(int8_t)stepY;
     return AppleTrackpadPrecisionSuccess;
 }
 

@@ -32,3 +32,5 @@ screen-*.jpg
 *.iso
 *.dmg
 /*.plist
+
+drivers/build/
