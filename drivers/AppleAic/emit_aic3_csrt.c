@@ -4,29 +4,57 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
+/*
+ * Emit an AIC3 CSRT for one named platform.
+ *
+ * The profile argument is mandatory rather than defaulted. This program's
+ * output is transcribed verbatim into a Project Mu .aslc and then shipped in
+ * firmware, so "which machine is this table for" must be stated by the caller
+ * and visible in the build log -- a defaulted profile is how a T6050 register
+ * map ends up described as an M5 Air's.
+ */
 int main(int argc, char **argv)
 {
-    struct ntasi_aic3_csrt_v1 payload = ntasi_aic3_t6050_fixture();
-    uint8_t table[NTASI_AIC3_CSRT_TABLE_SIZE];
+    struct ntasi_aic3_csrt_v1 payload;
+    const struct ntasi_csrt_alias_entry_v1 *aliases = NULL;
+    size_t alias_count = 0;
+    uint8_t table[NTASI_AIC3_CSRT_TABLE_MAX_SIZE];
     size_t table_length;
+    const char *profile;
     FILE *file;
 
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s OUTPUT.bin\n", argv[0]);
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s PROFILE OUTPUT.bin\n"
+                        "  PROFILE: t6050 | t8142-j813\n", argv[0]);
         return EXIT_FAILURE;
     }
-    if (ntasi_aic3_csrt_build(table, sizeof(table), &payload,
-                              &table_length) != NTASI_CSRT_OK) {
+    profile = argv[1];
+
+    if (strcmp(profile, "t6050") == 0) {
+        payload = ntasi_aic3_t6050_fixture();
+    } else if (strcmp(profile, "t8142-j813") == 0) {
+        payload = ntasi_aic3_t8142_fixture();
+        aliases = ntasi_aic3_t8142_aliases(&alias_count);
+    } else {
+        fprintf(stderr, "%s: unknown profile\n", profile);
+        return EXIT_FAILURE;
+    }
+
+    if (ntasi_aic3_csrt_build_with_aliases(table, sizeof(table), &payload,
+                                           aliases, alias_count,
+                                           &table_length) != NTASI_CSRT_OK) {
         fputs("failed to build CSRT\n", stderr);
         return EXIT_FAILURE;
     }
-    file = fopen(argv[1], "wb");
+    file = fopen(argv[2], "wb");
     if (file == NULL || fwrite(table, 1, table_length, file) != table_length ||
         fclose(file) != 0) {
-        perror(argv[1]);
+        perror(argv[2]);
         return EXIT_FAILURE;
     }
-    printf("wrote %zu-byte T6050 AIC3 CSRT to %s\n", table_length, argv[1]);
+    printf("wrote %zu-byte %s AIC3 CSRT (%zu alias%s) to %s\n", table_length,
+           profile, alias_count, alias_count == 1 ? "" : "es", argv[2]);
     return EXIT_SUCCESS;
 }

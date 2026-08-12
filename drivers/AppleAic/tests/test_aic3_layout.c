@@ -77,9 +77,55 @@ static void test_rejects_bad_contracts(void)
     assert(ntasi_aic3_layout_from_csrt(&csrt, &layout) == NTASI_AIC3_ERR_LAYOUT);
 }
 
+/*
+ * T8142 / J813.  Asserts the values m1n1 measures on the live machine, so that
+ * if anyone "tidies" the fixture the divergence from hardware is caught here
+ * rather than as a silent registration failure at boot.
+ */
+static void test_t8142_layout(void)
+{
+    struct ntasi_aic3_csrt_v1 csrt = ntasi_aic3_t8142_fixture();
+    struct ntasi_aic3_layout layout;
+
+    assert(ntasi_aic3_layout_from_csrt(&csrt, &layout) == NTASI_AIC3_OK);
+    assert(layout.controller_base == UINT64_C(0x381000000));
+    assert(layout.config_offset == UINT32_C(0x10000));
+    /* EVENT is controller_base + the ADT's aic-iack-offset of 0x40000. */
+    assert(layout.event_address == UINT64_C(0x381040000));
+    assert(layout.nr_irq == 2400);
+    assert(layout.max_irq == 4096);
+    assert(layout.nr_die == 1);
+    assert(layout.max_die == 2);
+
+    /*
+     * The driver derives 0x4a00 (config 4096*4 = 0x4000, plus five bitmaps of
+     * (4096>>5)*4 = 0x200) and the ADT publishes 0x4a00, so the two agree and
+     * the strides are not load-bearing on this part.
+     *
+     * They do NOT agree inside m1n1: aic23_init()'s own fallback computes
+     * 0x4800 and is overridden by the ADT.  That is an m1n1-side detail --
+     * do not carry the 0x4800 figure across into anything driver-side.
+     */
+    assert(layout.computed_die_stride == UINT32_C(0x4a00));
+    assert(layout.extintrcfg_stride == UINT32_C(0x4a00));
+    assert(layout.intmaskset_stride == UINT32_C(0x4a00));
+    assert(layout.intmaskclear_stride == UINT32_C(0x4a00));
+
+    /*
+     * reserved[0] carries the CPU count on AIC3 -- there is no
+     * main_cpu_count field.  from_aic3() rejects zero, so a fixture that
+     * forgets this fails registration with no diagnostic.
+     */
+    assert(csrt.reserved[0] == 10);
+
+    /* m1n1 reserves [2352, 2400) for its own timer SW IRQs (hv_exc.c:94). */
+    assert(layout.nr_irq - (2 * 24) == 2352);
+}
+
 int main(void)
 {
     test_t6050_layout();
+    test_t8142_layout();
     test_irq_702_mask_clear();
     test_ranges_and_event();
     test_rejects_bad_contracts();
