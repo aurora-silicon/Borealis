@@ -100,6 +100,43 @@
  * reading gNtasiProgress at the first one, whose PC gives the module base --
  * identifies exactly how far registration got, with no symbols required.
  */
+/*
+ * The private call channel to the hypervisor.  Declared this early because
+ * NtasiRecord() below reports every step over it -- see NtasiProgressCall().
+ */
+#define NTASI_CALL_MAGIC UINT64_C(0x4e54414943) /* "NTAIC" */
+#define NTASI_CALL_PROGRESS UINT64_C(0x103)
+
+/*
+ * Leaf SMC: x18/KPCR is neither an operand nor a clobber, so this is safe from
+ * any point in HAL init, including before Windows has installed a KPCR.
+ */
+static ULONGLONG NtasiHypervisorCall(ULONGLONG Command, ULONGLONG Argument)
+{
+    register ULONGLONG X0 __asm("x0") = NTASI_CALL_MAGIC;
+    register ULONGLONG X1 __asm("x1") = Command;
+    register ULONGLONG X2 __asm("x2") = Argument;
+
+    __asm__ __volatile__("smc #0"
+                         : "+r"(X0), "+r"(X1), "+r"(X2)
+                         :
+                         : "memory");
+    return X0;
+}
+
+/*
+ * Publish each step to the hypervisor log as it happens.
+ *
+ * gNtasiTrace is only readable by walking the loaded-module list to find this
+ * image, and that list does not exist yet during HAL init phase 0 -- which is
+ * exactly where a failure to register lands.  Measured on J813: a boot that
+ * bugchecked 0x5C there reported "HalExtAppleInterruptController is not
+ * loaded", which was the reader failing to find the list, not evidence about
+ * the extension.  An SMC needs no symbols, no module list and no debugger, and
+ * works identically at every stage of boot.
+ *
+ * Unrecognised leaf SMCs are ignored, so this is inert on bare metal.
+ */
 static volatile ULONG gNtasiProgress;
 /*
  * Ordered history. gNtasiProgress alone only survives the last write, which in
@@ -118,6 +155,7 @@ static void NtasiRecord(ULONG Step)
         gNtasiTraceIndex = Index + 1;
     }
     gNtasiProgress = Step;
+    (VOID)NtasiHypervisorCall(NTASI_CALL_PROGRESS, (ULONGLONG)Step);
 }
 
 #define NTASI_MARK(step)                                                       \
@@ -164,11 +202,21 @@ static void NtasiRecord(ULONG Step)
 #define NTASI_STEP_LINE_STATE_REJECT 40
 #define NTASI_QEMU_IPI_DOORBELL     UINT32_C(0x104)
 #define NTASI_GIC_GTDT_VIRTUAL_LINE UINT32_C(27)
-#define NTASI_TIMER_REFLECT_CALL_MAGIC UINT64_C(0x4e54414943)
+#define NTASI_TIMER_REFLECT_CALL_MAGIC NTASI_CALL_MAGIC
 #define NTASI_TIMER_REFLECT_CALL_REPOST_V UINT64_C(0x101)
+/*
+ * "The native AIC controller is installed; release anything you parked for the
+ * firmware-to-Windows handoff."  AIC1/AIC2 convey this implicitly by writing
+ * the global CONFIG enable, which the hypervisor can watch; AIC3 has no such
+ * register, so it is stated outright.  See AppleAicInitializeIoUnit.
+ */
+#define NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY UINT64_C(0x102)
 #define NTASI_TIMER_REFLECT_REPOST_STALE UINT64_C(0)
 #define NTASI_TIMER_REFLECT_REPOSTED UINT64_C(1)
 #define NTASI_TIMER_REFLECT_REPOST_ALREADY_UNREAD UINT64_C(2)
+#define NTASI_TIMER_REFLECT_READY_IGNORED UINT64_C(0)
+#define NTASI_TIMER_REFLECT_READY_ACCEPTED UINT64_C(1)
+#define NTASI_TIMER_REFLECT_READY_ALREADY UINT64_C(2)
 #define NTASI_MPIDR_AFFINITY_MASK   UINT64_C(0x000000ff00ffffff)
 #define NTASI_AIC_NO_TARGET_CPU     UINT32_C(0xff)
 #define NTASI_AP_START_TIMEOUT_SECONDS UINT64_C(5)
@@ -553,6 +601,44 @@ NtasiResolveControllerCount(volatile UCHAR *KernelBase, ULONG ImageSize,
     return Found;
 }
 
+/*
+ * The first instruction of NT's vector table is not ours to depend on.
+ *
+ * A hypervisor may legitimately own vector slot 0 while we run under it.  m1n1
+ * does exactly that on T8142: it rewrites the slot with an `hvc` so that EL1
+ * accesses to sysregs this SoC does not implement can be forwarded to EL2 (this
+ * part has no PMUv3).  Measured on J813, live, at kernel + 0x62f800:
+ *
+ *     live   22a609d4 5fee7c92 ffc30dd1 92d038d5   (hvc #0x4d31)
+ *     pinned 124138d5 5fee7c92 ffc30dd1 92d038d5   (mrs x18, tpidr_el1)
+ *
+ * The twelve bytes after it are untouched.  Comparing all sixteen therefore
+ * failed, the extension returned STATUS_NOT_SUPPORTED at NTASI_STEP_PINNED_
+ * KERNEL, and the AIC handoff silently never happened -- with a CSRT that had
+ * already parsed correctly, which is what made it look like a firmware bug.
+ *
+ * That patch says nothing about *which* kernel this is, and this anchor is not
+ * what establishes identity: TimeDateStamp, SizeOfImage and CheckSum from the
+ * PE header do that below, and gRegisterControllerSignature /
+ * gRegisterLineSignature are checked after that.  So require the twelve bytes
+ * that locate the vector table to match exactly, and accept slot 0 being either
+ * the pinned instruction or any exception-generating one -- HVC, SVC, SMC, BRK
+ * and HLT all encode as 0xd4xxxxxx, so this tolerates a BRK-based hypervisor
+ * hook too without widening to "anything at all".
+ */
+static BOOLEAN NtasiVectorAnchorMatches(const volatile UCHAR *Vectors)
+{
+    ULONG First = NtasiReadU32(Vectors);
+
+    if (First != NtasiReadU32(gVectorSignature) &&
+        (First & UINT32_C(0xff000000)) != UINT32_C(0xd4000000)) {
+        return FALSE;
+    }
+    return NtasiBytesEqual(Vectors + sizeof(ULONG),
+                           gVectorSignature + sizeof(ULONG),
+                           sizeof(gVectorSignature) - sizeof(ULONG));
+}
+
 static NTSTATUS
 NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
 {
@@ -566,8 +652,7 @@ NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
     ULONG Index;
 
     Vbar = _ReadStatusReg(ARM64_SYSREG(3, 0, 12, 0, 0));
-    if (!NtasiBytesEqual((volatile UCHAR *)(ULONG_PTR)Vbar, gVectorSignature,
-                         sizeof(gVectorSignature))) {
+    if (!NtasiVectorAnchorMatches((volatile UCHAR *)(ULONG_PTR)Vbar)) {
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -2280,6 +2365,38 @@ AppleAicInitializeLocalUnit(PVOID InternalData, ULONG ProcessorNumber,
     }
     NTASI_LOG(NTASI_STEP_LOCALUNIT_OK);
     NTASI_MARK(NTASI_STEP_LOCAL_UNIT_READY);
+
+    /*
+     * Earliest point at which this processor can service an interrupt, so it is
+     * the earliest point at which the hypervisor may safely resume delivering
+     * one.  Tell it now rather than waiting for AppleAicInitializeIoUnit.
+     *
+     * Measured on J813, hooks ON, from the step trace this build reports over
+     * the same channel:
+     *
+     *   1 ENTER  5 REGISTER_ENTER  13 RETURN  20 LOCALUNIT_ENTER  22 LOCALUNIT_OK
+     *   35 LOCAL_UNIT_READY  14 REGCTL_RETURNED  32 LINES_EARLY  34 LINES_EARLY_OK
+     *
+     * ...and then nothing.  Windows never calls InitializeIoUnit (23), because
+     * immediately after LINES_EARLY_OK it enters a bounded busy-wait -- 4096
+     * emulated `mrs PMCCNTR_EL0` reads from a single site, guest PC pinned --
+     * waiting for an interrupt that cannot arrive, and gives up with
+     * bugcheck 0x5C (0x110, _, 0x19, STATUS_UNSUCCESSFUL).
+     *
+     * It cannot arrive because the hypervisor parks the timer bridge across
+     * ExitBootServices and its startup carrier, the intended stand-in for that
+     * window, only delivers the GTDT PPIs once the guest has enabled the GIC
+     * CPU interface (ICC_IGRPEN1_EL1).  A working native-AIC extension is
+     * precisely a Windows that never enables it -- so the fallback's own
+     * precondition is destroyed by the thing it exists to cover.  Announcing
+     * readiness at IoUnit time is therefore too late by construction.
+     *
+     * The hypervisor side is a one-shot, so the later call in
+     * AppleAicInitializeIoUnit stays as a backstop and simply reports ALREADY,
+     * as do the secondary processors arriving here after the boot processor.
+     */
+    (VOID)NtasiHypervisorCall(NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY, 0);
+
     return STATUS_SUCCESS;
 }
 
@@ -3884,6 +4001,32 @@ static NTSTATUS AppleAicInitializeIoUnit(PVOID InternalData)
         Context->Initialized = FALSE;
         return Status;
     }
+
+    /*
+     * Tell the hypervisor the controller is live.
+     *
+     * On AIC1/AIC2 the CONFIG write above is what m1n1 watches for: seeing
+     * CONFIG |= ENABLE arrive from the guest after ExitBootServices is how it
+     * knows Windows -- not Mu -- now owns interrupt delivery, and that is when
+     * it releases the FIQ-to-AIC-EVENT timer bridge it parked at the handoff.
+     *
+     * AIC3 has no global CONFIG register.  has_global_config is never set for
+     * it, so the block above is skipped and that signal simply does not exist.
+     * Measured on J813: every callback installed, ten local units up, progress
+     * NTASI_STEP_IOUNIT_OK -- and m1n1 still holding the timer bridge, so
+     * Windows got no tick and HAL init died with 0x5C (0x110, _, 0x19,
+     * 0xC0000001).  Nothing was racing; the event could never occur.
+     *
+     * Say it explicitly instead, on the SMC channel already used for timer
+     * reposts.  Issued here rather than beside the CONFIG write so it is never
+     * earlier than the AIC1/AIC2 trigger: the controller is fully initialized
+     * and its carrier line states are replayed by this point.  Harmless on a
+     * bare-metal or non-m1n1 host -- an unrecognised leaf SMC is a no-op -- and
+     * harmless on AIC2, where m1n1 has already made this transition and reports
+     * ALREADY.
+     */
+    (VOID)NtasiTimerReflectCall(NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY);
+
     NTASI_LOG(NTASI_STEP_IOUNIT_OK);
     return STATUS_SUCCESS;
 }
