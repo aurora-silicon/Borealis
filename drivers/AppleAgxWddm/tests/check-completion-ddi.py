@@ -157,7 +157,10 @@ for token in (
     "pSubmitCommand->Flags.Present",
     "pSubmitCommand->Flags.RedirectedPresent",
     "pSubmitCommand->Flags.Flip",
-    "valid_paging || valid_present",
+    "AgxwCompletionEnqueuePagingFence(",
+    "AgxwCompletionEnqueueImmediateFence(",
+    "!valid_paging",
+    "!valid_present",
 ):
     require(token in legacy_submit,
             f"empty scheduler Present is not completed normally: {token}")
@@ -200,15 +203,29 @@ require(
 )
 immediate = COMPLETION[
     COMPLETION.index("BOOLEAN AgxwCompletionEnqueueImmediateFence(") :
-    COMPLETION.index("static NTSTATUS AgxwLegacyNotificationTry(")
+    COMPLETION.index("BOOLEAN AgxwCompletionEnqueuePagingFence(")
 ]
 require(
     "AgxwLegacyNotificationPack(" in immediate
     and "AgxwLegacyNotificationEnqueue(" in immediate
     and "AgxwCompletionArmDeferred(Adapter)" in immediate
+    and "MailboxQuiescing" in immediate
+    and "SubmissionFenceId, Fault, FALSE" in immediate
     and "AgxwCompletionQueueDpc(Adapter)" not in immediate
     and "AgxwCompletionRetryLegacyNotification(" not in immediate,
-    "scheduler fences are not retained for deferred post-submit notification",
+    "nonpaging scheduler fences escaped the firmware reset epoch gate",
+)
+paging_immediate = COMPLETION[
+    COMPLETION.index("BOOLEAN AgxwCompletionEnqueuePagingFence(") :
+    COMPLETION.index("static NTSTATUS AgxwLegacyNotificationTry(")
+]
+require(
+    "MailboxQuiescing" not in paging_immediate
+    and "Stopping" in paging_immediate
+    and "SubmissionFenceId, Fault, TRUE" in paging_immediate
+    and "AgxwLegacyNotificationEnqueue(" in paging_immediate
+    and "AgxwCompletionArmDeferred(Adapter)" in paging_immediate,
+    "CPU-completed paging terminal cannot survive TDR mailbox quiescence",
 )
 deferred = COMPLETION[
     COMPLETION.index("static BOOLEAN AgxwCompletionArmDeferred") :
@@ -279,6 +296,14 @@ require(
     "post-ASC-STOP abandonment notifies or releases ledgers out of order",
 )
 require(
+    "AgxwLegacyNotificationRetainPagingOwned(" in abandon
+    and abandon.index("LegacySchedulerDrainOwner, 1, 0")
+        < abandon.index("AgxwLegacyNotificationRetainPagingOwned(")
+    and "RtlZeroMemory(\n            Adapter->LegacySchedulerNotifications" not in abandon
+    and "AgxwCompletionArmDeferred(Adapter)" in abandon,
+    "TDR abandonment can erase or race a reset-recovery paging terminal",
+)
+require(
     abandon.count("MailboxQuiescing") >= 1
     and "TdrDmaQuiesced" in abandon
     and COMPLETION.count("&Adapter->MailboxQuiescing, 0, 0) != 0") >= 2,
@@ -309,8 +334,12 @@ legacy_retry = COMPLETION[
     COMPLETION.index("static BOOLEAN AgxwPreemptNotificationEnqueue(")
 ]
 require(
-    "MailboxQuiescing" not in legacy_retry and "Stopping" in legacy_retry,
-    "CPU-completed paging fences cannot retire after TDR or can outlive StopDevice",
+    "Stopping" in legacy_retry
+    and "MailboxQuiescing" in legacy_retry
+    and "AgxwLegacyNotificationRetainPagingOwned(" in legacy_retry
+    and legacy_retry.index("AgxwLegacyNotificationRetainPagingOwned(")
+        < legacy_retry.index("AgxwLegacyNotificationTry("),
+    "post-TDR retry can leak old nonpaging state or discard paging terminals",
 )
 require(
     "MailboxQuiescing" not in timer_callback and "Stopping" in timer_callback,

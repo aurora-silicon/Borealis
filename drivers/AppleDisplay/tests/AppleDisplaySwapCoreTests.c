@@ -67,28 +67,32 @@ static void test_surface_retirement(void)
           "track surface A");
     check(asi_disp_swap_surface_track(&t, 0xBBBB) == ASI_DISP_SWAP_OK,
           "track surface B");
-    check(!asi_disp_swap_surface_retired(&t, 0xAAAA),
-          "a surface still on screen is not retired");
+    check(asi_disp_swap_surface_retired(&t, 0xAAAA),
+          "a mapped surface which was never presented is safe");
 
-    /* A is displaced by a swap that puts B on screen. */
-    check(asi_disp_swap_submitted(&t, 7, 0xBBBB, now) == ASI_DISP_SWAP_OK,
-          "submit swap 7 for B");
-    check(asi_disp_swap_surface_displaced(&t, 0xAAAA) == ASI_DISP_SWAP_OK,
-          "displace A");
-    check(!asi_disp_swap_surface_retired(&t, 0xAAAA),
-          "displacement alone does not retire: the swap has not completed");
+    /* Put A on screen first, then use the exact {7,B,A} transaction to
+     * displace it. */
+    check(asi_disp_swap_submitted(&t, 6, 0xAAAA, now) == ASI_DISP_SWAP_OK,
+          "submit swap 6 for A");
+    check(asi_disp_swap_completed(&t, 6, now + 1000000, NULL) ==
+              ASI_DISP_SWAP_OK,
+          "swap 6 completes");
+    check(!asi_disp_swap_surface_retired(&t, 0xAAAA), "A is active");
+    check(asi_disp_swap_submitted(&t, 7, 0xBBBB, now + FRAME) ==
+              ASI_DISP_SWAP_OK,
+          "reserve exact swap {7,B,A}");
+    check(!asi_disp_swap_surface_retired(&t, 0xAAAA) &&
+              !asi_disp_swap_surface_retired(&t, 0xBBBB),
+          "both sides stay pinned while swap 7 is pending");
 
-    check(asi_disp_swap_completed(&t, 7, now + 2000000, NULL) ==
+    check(asi_disp_swap_completed(&t, 7, now + FRAME + 2000000, NULL) ==
               ASI_DISP_SWAP_OK,
           "swap 7 completes");
     check(asi_disp_swap_surface_retired(&t, 0xAAAA),
-          "one completion after displacement retires A (Asahi iomfb_template.c:1335-1354)");
+          "only swap 7's exact completion retires its old surface A");
     check(!asi_disp_swap_surface_retired(&t, 0xBBBB),
           "B is on screen and must not be retired by its own completion");
 
-    /* An abandoned swap must not retire anything: nothing reached the panel. */
-    check(asi_disp_swap_surface_displaced(&t, 0xBBBB) == ASI_DISP_SWAP_OK,
-          "displace B");
     check(asi_disp_swap_submitted(&t, 8, 0xAAAA, now + FRAME) ==
               ASI_DISP_SWAP_OK,
           "submit swap 8");
@@ -96,22 +100,9 @@ static void test_surface_retirement(void)
               ASI_DISP_SWAP_OK,
           "swap 8 aborted");
     check(!asi_disp_swap_surface_retired(&t, 0xBBBB),
-          "an abandoned swap retires nothing");
-
-    check(asi_disp_swap_submitted(&t, 9, 0xAAAA, now + 2 * FRAME) ==
-              ASI_DISP_SWAP_OK,
-          "submit swap 9");
-    check(asi_disp_swap_completed(&t, 9, now + 2 * FRAME + 2000000, NULL) ==
-              ASI_DISP_SWAP_OK,
-          "swap 9 completes");
-    check(asi_disp_swap_surface_retired(&t, 0xBBBB),
-          "the next real completion retires B");
-
-    /* Re-displacement restarts the clock. */
-    check(asi_disp_swap_surface_displaced(&t, 0xBBBB) == ASI_DISP_SWAP_OK,
-          "B goes back on screen and is displaced again");
-    check(!asi_disp_swap_surface_retired(&t, 0xBBBB),
-          "an older generation no longer proves the newer displacement");
+          "a definitive abort leaves the old active surface B pinned");
+    check(asi_disp_swap_surface_retired(&t, 0xAAAA),
+          "the rejected new surface is safe after the definitive verdict");
 
     check(asi_disp_swap_surface_forget(&t, 0xAAAA) == ASI_DISP_SWAP_OK,
           "forget A");
@@ -124,7 +115,7 @@ static void test_surface_retirement(void)
  * retirement clock: scanout demonstrably moved on. It is counted separately
  * so the divergence is visible.
  */
-static void test_unknown_completion_still_retires(void)
+static void test_unknown_completion_never_retires(void)
 {
     struct asi_disp_swap_tracker t;
 
@@ -133,10 +124,12 @@ static void test_unknown_completion_still_retires(void)
     check(asi_disp_swap_surface_displaced(&t, 1) == ASI_DISP_SWAP_OK,
           "displace");
     check(asi_disp_swap_completed(&t, 4242, 5000000, NULL) == ASI_DISP_SWAP_OK,
-          "completion for an unsubmitted swap is accepted");
+          "completion for an unsubmitted swap remains usable for phase");
     check(t.unknown_completion_count == 1, "unknown completion counted");
-    check(asi_disp_swap_surface_retired(&t, 1),
-          "an unknown completion still proves scanout moved on");
+    check(!asi_disp_swap_surface_retired(&t, 1),
+          "an unknown completion cannot retire a specific surface");
+    check(asi_disp_swap_presents_closed(&t),
+          "a protocol-divergent completion closes further presents");
 }
 
 /* ---- The dead-swap edge ---- */
@@ -163,30 +156,34 @@ static void test_abandonment(void)
     check(asi_disp_swap_abandoned(&t, 1, ASI_DISP_SWAP_ABANDON_ABORTED) ==
               ASI_DISP_SWAP_ERR_STATE,
           "a terminal swap cannot be abandoned twice");
+    check(asi_disp_swap_submitted(&t, 1, 0, 2000) == ASI_DISP_SWAP_OK,
+          "a definitively terminal id may be reused");
+    check(asi_disp_swap_abandoned(&t, 1, ASI_DISP_SWAP_ABANDON_ABORTED) ==
+              ASI_DISP_SWAP_OK,
+          "the reused id owns a distinct exact transaction");
     check(asi_disp_swap_abandoned(&t, 99, ASI_DISP_SWAP_ABANDON_ABORTED) ==
               ASI_DISP_SWAP_ERR_NOT_FOUND,
           "abandoning an unknown swap is reported, not ignored");
 
-    /* A pending swap that neither completes nor aborts must still reach a
-     * terminal state, or a Windows present queue stalls into a TDR. */
+    /* A deadline is transport-uncertain, not a physical verdict. */
     check(asi_disp_swap_submitted(&t, 2, 0, 1000000) == ASI_DISP_SWAP_OK,
           "submit 2");
     check(asi_disp_swap_expire(&t, 1000000 + FRAME, 4 * FRAME) == 0,
           "a swap inside its deadline is not expired");
     check(asi_disp_swap_expire(&t, 1000000 + 5 * FRAME, 4 * FRAME) == 1,
-          "a swap past its deadline is abandoned");
+          "a swap past its deadline becomes uncertain");
     check(asi_disp_swap_outcome(&t, 2, &outcome, &reason) == ASI_DISP_SWAP_OK &&
-              outcome == ASI_DISP_SWAP_OUTCOME_ABANDONED &&
+              outcome == ASI_DISP_SWAP_OUTCOME_UNCERTAIN &&
               reason == ASI_DISP_SWAP_ABANDON_DEADLINE,
-          "expiry reason is DEADLINE");
+          "deadline tombstone preserves its diagnostic reason");
     check(asi_disp_swap_expire(&t, 1000000 + 9 * FRAME, 4 * FRAME) == 0,
           "expiry is idempotent");
 
-    /* Re-using a pending id would lose the first swap. */
-    check(asi_disp_swap_submitted(&t, 3, 0, 2000000) == ASI_DISP_SWAP_OK,
-          "submit 3");
-    check(asi_disp_swap_submitted(&t, 3, 0, 3000000) == ASI_DISP_SWAP_ERR_STATE,
-          "a duplicate pending swap id is rejected");
+    check(asi_disp_swap_presents_closed(&t),
+          "uncertainty closes all subsequent presents");
+    check(asi_disp_swap_submitted(&t, 3, 0, 2000000) ==
+              ASI_DISP_SWAP_ERR_STATE,
+          "no present can pass an unresolved tombstone");
 }
 
 /* A full tracker must never evict a pending swap to make room. */
@@ -207,6 +204,142 @@ static void test_capacity_protects_pending(void)
           "retire one slot");
     check(asi_disp_swap_submitted(&t, 1000, 0, 30000) == ASI_DISP_SWAP_OK,
           "a terminal slot is reusable");
+}
+
+static void test_reentrant_exact_transactions(void)
+{
+    struct asi_disp_swap_tracker t;
+    struct asi_disp_swap_event event;
+
+    check(asi_disp_swap_tracker_init(&t, FRAME) == ASI_DISP_SWAP_OK, "init");
+    check(asi_disp_swap_submitted(&t, 10, 0xA, 1000) == ASI_DISP_SWAP_OK,
+          "present A");
+    check(asi_disp_swap_completed(&t, 10, 2000, NULL) == ASI_DISP_SWAP_OK,
+          "A active");
+
+    check(asi_disp_swap_reserve(&t, 11, 0xB, 3000) == ASI_DISP_SWAP_OK,
+          "reserve {11,B,A} before A408");
+    check(asi_disp_swap_accept(&t, 11) == ASI_DISP_SWAP_OK,
+          "A408 accepts B");
+    check(asi_disp_swap_reserve(&t, 12, 0xC, 4000) == ASI_DISP_SWAP_OK,
+          "reserve {12,C,B} before entering the next A408");
+    check(asi_disp_swap_completed_event(&t, 11, 4500, &event) ==
+              ASI_DISP_SWAP_OK,
+          "prior D589 is drained reentrantly by A408 for swap 12");
+    check(event.old_surface_token == 0xA && event.new_surface_token == 0xB,
+          "prior completion retains its own exact transaction");
+    check(asi_disp_swap_surface_retired(&t, 0xA),
+          "prior D589 retires only A");
+    check(!asi_disp_swap_surface_retired(&t, 0xB),
+          "prior D589 cannot retire swap 12's old surface B");
+    check(asi_disp_swap_accept(&t, 12) == ASI_DISP_SWAP_OK,
+          "current A408 acceptance survives prior reentrancy");
+    check(asi_disp_swap_completed(&t, 12, 5000, NULL) == ASI_DISP_SWAP_OK,
+          "current exact D589");
+    check(asi_disp_swap_surface_retired(&t, 0xB) &&
+              !asi_disp_swap_surface_retired(&t, 0xC),
+          "only swap 12 retires B and activates C");
+}
+
+static void test_uncertain_late_verdicts_and_quiesce(void)
+{
+    struct asi_disp_swap_tracker t;
+    enum asi_disp_swap_outcome outcome;
+    struct asi_disp_swap_event events[2];
+
+    check(asi_disp_swap_tracker_init(&t, FRAME) == ASI_DISP_SWAP_OK, "init");
+    check(asi_disp_swap_submitted(&t, 20, 0xA, 1000) == ASI_DISP_SWAP_OK,
+          "present A");
+    check(asi_disp_swap_completed(&t, 20, 2000, NULL) == ASI_DISP_SWAP_OK,
+          "A active");
+    check(asi_disp_swap_submitted(&t, 21, 0xB, 3000) == ASI_DISP_SWAP_OK,
+          "present B");
+    check(asi_disp_swap_uncertain(&t, 21, ASI_DISP_SWAP_ABANDON_DEADLINE) ==
+              ASI_DISP_SWAP_OK,
+          "transport timeout creates a tombstone");
+    check(!asi_disp_swap_surface_retired(&t, 0xA) &&
+              !asi_disp_swap_surface_retired(&t, 0xB),
+          "uncertainty pins old and new");
+    check(asi_disp_swap_reserve(&t, 21, 0xB, 4000) ==
+              ASI_DISP_SWAP_ERR_STATE,
+          "uncertain swap id cannot be reused");
+    check(asi_disp_swap_completed(&t, 21, 5000, NULL) == ASI_DISP_SWAP_OK,
+          "late exact D589 resolves the tombstone");
+    check(asi_disp_swap_surface_retired(&t, 0xA) &&
+              !asi_disp_swap_surface_retired(&t, 0xB),
+          "late completion commits B and retires A");
+
+    check(asi_disp_swap_tracker_init(&t, FRAME) == ASI_DISP_SWAP_OK,
+          "reinit for late abort");
+    check(asi_disp_swap_submitted(&t, 30, 0xA, 1000) == ASI_DISP_SWAP_OK,
+          "present A");
+    check(asi_disp_swap_uncertain(&t, 30, ASI_DISP_SWAP_ABANDON_DEADLINE) ==
+              ASI_DISP_SWAP_OK,
+          "uncertain A");
+    check(asi_disp_swap_abandoned(&t, 30, ASI_DISP_SWAP_ABANDON_ABORTED) ==
+              ASI_DISP_SWAP_OK,
+          "late D592 is definitive");
+    check(asi_disp_swap_outcome(&t, 30, &outcome, NULL) == ASI_DISP_SWAP_OK &&
+              outcome == ASI_DISP_SWAP_OUTCOME_ABANDONED,
+          "late abort resolves the tombstone");
+    check(asi_disp_swap_surface_retired(&t, 0xA),
+          "aborted never-active new surface becomes safe");
+
+    check(asi_disp_swap_tracker_init(&t, FRAME) == ASI_DISP_SWAP_OK,
+          "reinit for quiesce");
+    check(asi_disp_swap_submitted(&t, 40, 0xA, 1000) == ASI_DISP_SWAP_OK,
+          "present A pending");
+    check(asi_disp_swap_uncertain(&t, 40, ASI_DISP_SWAP_ABANDON_DEADLINE) ==
+              ASI_DISP_SWAP_OK,
+          "A uncertain");
+    check(asi_disp_swap_quiesce(&t, ASI_DISP_SWAP_ABANDON_DEADLINE, events,
+                                2) == 1,
+          "D3 + RTKit barrier resolves one tombstone");
+    check(asi_disp_swap_surface_retired(&t, 0xA),
+          "quiesce releases all render-owned surfaces");
+    {
+        uint64_t generation = t.completion_generation;
+        uint64_t sequence = t.next_sequence;
+
+        check(asi_disp_swap_begin_epoch(
+                  &t, ASI_DISP_SWAP_FRAME_NS_60HZ) == ASI_DISP_SWAP_OK,
+              "quiesced tracker begins a fixed 60 Hz resume epoch");
+        check(t.frame_period_ns == ASI_DISP_SWAP_FRAME_NS_60HZ &&
+                  !asi_disp_swap_presents_closed(&t),
+              "resume epoch publishes its exact rate and reopens presents");
+        check(t.completion_generation == generation &&
+                  t.next_sequence == sequence,
+              "resume preserves monotonic completion and sequence counters");
+        check(asi_disp_swap_surface_retired(&t, 0xA),
+              "resume preserves retired surface knowledge");
+        check(asi_disp_swap_reserve(&t, 41, 0xA, 6000) == ASI_DISP_SWAP_OK,
+              "retained surface can be presented in the resumed epoch");
+        check(asi_disp_swap_begin_epoch(
+                  &t, ASI_DISP_SWAP_FRAME_NS_120HZ) ==
+                  ASI_DISP_SWAP_ERR_STATE,
+              "live transaction prevents an epoch/rate reset");
+    }
+}
+
+static void test_reentrant_completion_overrides_a408_error(void)
+{
+    struct asi_disp_swap_tracker t;
+
+    check(asi_disp_swap_tracker_init(&t, FRAME) == ASI_DISP_SWAP_OK, "init");
+    check(asi_disp_swap_begin_epoch(NULL, FRAME) ==
+              ASI_DISP_SWAP_ERR_ARGUMENT,
+          "epoch rejects null tracker");
+    check(asi_disp_swap_begin_epoch(&t, 0) == ASI_DISP_SWAP_ERR_ARGUMENT,
+          "epoch rejects zero period");
+    check(asi_disp_swap_reserve(&t, 50, 0xA, 1000) == ASI_DISP_SWAP_OK,
+          "reserve before A408");
+    check(asi_disp_swap_completed(&t, 50, 1500, NULL) == ASI_DISP_SWAP_OK,
+          "D589 arrives inside A408");
+    check(asi_disp_swap_abandoned(&t, 50, ASI_DISP_SWAP_ABANDON_REJECTED) ==
+              ASI_DISP_SWAP_ERR_STATE,
+          "contradictory A408 error cannot roll back physical completion");
+    check(t.active_surface_token == 0xA,
+          "completed surface remains active");
 }
 
 /* ---- Phase model ---- */
@@ -239,14 +372,17 @@ static void test_phase_lock_and_jitter_rejection(void)
      * would move the anchor the full 800 us; the filter must move it by
      * exactly error >> ASI_DISP_SWAP_PHASE_GAIN_SHIFT.
      *
-     * Swap 2 is deliberately never submitted, so the estimator has no submit
-     * time and passes the callback instant through unchanged -- isolating the
-     * loop filter from Asahi's slack correction.
+     * Swap 2 uses a submit instant equal to its callback instant, so the
+     * estimator passes it through unchanged while preserving exact
+     * correlation (an unknown D589 now correctly closes presents).
      */
     {
         uint64_t anchor = t.phase_anchor_ns;
         uint64_t predicted = anchor + FRAME;
 
+        check(asi_disp_swap_submitted(&t, 2, 0, predicted + 800000) ==
+                  ASI_DISP_SWAP_OK,
+              "correlate the jitter sample");
         check(asi_disp_swap_completed(&t, 2, predicted + 800000, NULL) ==
                   ASI_DISP_SWAP_OK,
               "a completion 800us late");
@@ -366,11 +502,8 @@ static void test_phase_discontinuity_resyncs(void)
      * see. Retirement state must survive it. */
     check(asi_disp_swap_surface_track(&t, 0xC0FFEE) == ASI_DISP_SWAP_OK,
           "track a surface");
-    check(asi_disp_swap_surface_displaced(&t, 0xC0FFEE) == ASI_DISP_SWAP_OK,
-          "displace it");
-    check(asi_disp_swap_completed(&t, 5, 20, NULL) == ASI_DISP_SWAP_OK,
-          "one completion retires it");
-    check(asi_disp_swap_surface_retired(&t, 0xC0FFEE), "retired");
+    check(asi_disp_swap_surface_retired(&t, 0xC0FFEE),
+          "never-presented surface is retired");
 
     asi_disp_swap_phase_reset(&t);
     check(t.resync_count == 3, "an explicit reset over a valid phase counts as a resync");
@@ -378,7 +511,7 @@ static void test_phase_discontinuity_resyncs(void)
               ASI_DISP_SWAP_PHASE_UNLOCKED,
           "reset returns the phase to UNLOCKED");
     check(asi_disp_swap_surface_retired(&t, 0xC0FFEE),
-          "a phase reset does not disturb retirement: it is generation based");
+          "a phase reset does not disturb exact retirement state");
     asi_disp_swap_phase_reset(&t);
     check(t.resync_count == 3, "resetting an already-unlocked phase is not a resync");
     asi_disp_swap_phase_reset(NULL);
@@ -465,8 +598,8 @@ static void test_submit_advice(void)
 
 /*
  * The producing half of the property the render side asserts: double
- * buffering needs BOTH a completion source and generation retirement, and
- * this side must never report the pair unless it holds. Reporting generation
+ * buffering needs BOTH a completion source and exact transaction retirement, and
+ * this side must never report the pair unless it holds. Reporting exact
  * retirement with no completion source would promise a retirement that can
  * never happen -- the render driver would wait forever on an UnmapScanout
  * that cannot succeed.
@@ -488,12 +621,12 @@ static void test_capability_pairing(void)
     asi_disp_swap_set_completion_source(&t, true);
     asi_disp_swap_caps(&t, &has_completion, &retirement);
     check(has_completion && retirement == ASI_DISP_SWAP_RETIREMENT_GENERATION,
-          "a completion source implies generation retirement");
+          "a completion source implies exact transaction retirement");
 
     asi_disp_swap_set_completion_source(&t, false);
     asi_disp_swap_caps(&t, &has_completion, &retirement);
     check(!has_completion && retirement == ASI_DISP_SWAP_RETIREMENT_QUIESCE,
-          "withdrawing the source withdraws generation retirement with it");
+          "withdrawing the source withdraws exact retirement with it");
 
     /* A NULL tracker must read as the safe pair too. */
     has_completion = true;
@@ -506,14 +639,14 @@ static void test_capability_pairing(void)
 
     /*
      * The structural half: with no completion source nothing advances the
-     * generation, so retirement can never fire regardless of what is
+     * exact verdict source, so retirement can never fire regardless of what is
      * reported. This is why the pairing is safe rather than merely tidy.
      */
     check(asi_disp_swap_surface_track(&t, 0x1234) == ASI_DISP_SWAP_OK, "track");
     check(asi_disp_swap_surface_displaced(&t, 0x1234) == ASI_DISP_SWAP_OK,
           "displace");
     check(!asi_disp_swap_surface_retired(&t, 0x1234),
-          "without completions the generation never advances and nothing retires");
+          "without exact completions a displaced surface does not retire");
 }
 
 static void test_argument_guards(void)
@@ -550,9 +683,12 @@ int main(void)
 {
     test_flip_estimate();
     test_surface_retirement();
-    test_unknown_completion_still_retires();
+    test_unknown_completion_never_retires();
     test_abandonment();
     test_capacity_protects_pending();
+    test_reentrant_exact_transactions();
+    test_uncertain_late_verdicts_and_quiesce();
+    test_reentrant_completion_overrides_a408_error();
     test_phase_lock_and_jitter_rejection();
     test_phase_discontinuity_resyncs();
     test_phase_goes_stale_without_swaps();
@@ -561,6 +697,6 @@ int main(void)
     test_capability_pairing();
     test_argument_guards();
 
-    printf("apple-display-swap: retirement, abandonment and phase policy passed\n");
+    printf("apple-display-swap: exact retirement, tombstones and phase policy passed\n");
     return 0;
 }

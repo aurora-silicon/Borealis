@@ -2,18 +2,18 @@
 rem SPDX-License-Identifier: MIT
 rem Guarded offline installation of a signed native-AIC HAL candidate.
 setlocal EnableExtensions EnableDelayedExpansion
-set "AURORA_BUILD=native-aic-timer-priority-v1 candidate=dde98eab expected=10760716 baseline=1f4ff36a"
+set "AURORA_BUILD=native-aic-postupdate-kernel-v1 candidate=0881a475 expected=dde98eab baseline=1f4ff36a"
 set "STAGE=X:\"
 set "OUT=X:\results"
 set "WINVOL="
 set "WINCOUNT=0"
 set "HIVE_LOADED=0"
 set "TARGET_STATE="
-set "CANDIDATE_SHA=dde98eab33f81acdecaabe0be9a5a1ebdbf99b28e0ca5784fe43908f96b23655"
-set "EXPECTED_CURRENT_SHA=1076071606d5d78cca4f59ed3f61e0b3ca3dd8109e41de3ee51ef741761c8dc3"
+set "CANDIDATE_SHA=0881a475fa0ed3bd74166ba63f479dcbc0f7c702563bbea688ef8cbbd0bb5083"
+set "EXPECTED_CURRENT_SHA=dde98eab33f81acdecaabe0be9a5a1ebdbf99b28e0ca5784fe43908f96b23655"
 set "BASELINE_SHA=1f4ff36aa2594b01f95ba127ab4b6d5d0d261e7bbe83233f5f38a242bedd4d35"
-set "PACKAGE_INF_SHA=2c728344de4814a7cf6067fc940606b1863969cdeafe3f406cd5e83f87c78696"
-set "PACKAGE_CAT_SHA=e57c0c5d22020139354a13cea739dd139d733469f77b23eb13681ea7246d2304"
+set "PACKAGE_INF_SHA=6a6f17c60aecde1788bb676b1984145149a694ffec450e83e892239d9d43cbdf"
+set "PACKAGE_CAT_SHA=2aa4668fda5710ee1a530a568b4d3cef39b1d0af7c9d42c8c88a6d0fe0d618ea"
 if not exist "%OUT%" mkdir "%OUT%" >nul 2>&1
 
 echo AURORA_AIC_CANDIDATE_BEGIN build=%AURORA_BUILD%
@@ -75,6 +75,17 @@ if errorlevel 1 goto abort_cert_hal_publisher
 call :emit "AURORA_AIC_CANDIDATE_CERT_OK store=TrustedPublisher role=hal-extension"
 call :emit "AURORA_AIC_CANDIDATE_CERTS_READY"
 
+rem Bring up AppleSerial before storage work so the read gate can mirror its
+rem complete report to the host.  Serial is a recovery aid, not an authority:
+rem failure here remains visible on the framebuffer and does not weaken any
+rem storage or target-identity gate below.
+if exist "%STAGE%serial\AppleSerial.inf" (
+    drvload.exe "%STAGE%serial\AppleSerial.inf" >"%OUT%\drvload-serial.txt" 2>&1
+    set "SERIAL_RESULT=!ERRORLEVEL!"
+    pnputil.exe /scan-devices >"%OUT%\scan-serial.txt" 2>&1
+    call :emit "AURORA_AIC_CANDIDATE_SERIAL result=!SERIAL_RESULT!"
+)
+
 call :emit "AURORA_AIC_CANDIDATE_NVME_LOAD_BEGIN"
 drvload.exe "%STAGE%package\AppleNvme.inf" >"%OUT%\drvload-nvme.txt" 2>&1
 if errorlevel 1 goto abort_nvme
@@ -85,7 +96,7 @@ rem back to that disk's partition offset. No drive letter or DiskPart index is
 rem trusted.
 call :emit "AURORA_AIC_CANDIDATE_GATE_BEGIN"
 "%STAGE%readgate\aurora-readgate.exe" --locate-windows >"%OUT%\gate.txt" 2>&1
-if errorlevel 1 goto abort_gate
+if errorlevel 1 goto survey_fallback
 type "%OUT%\gate.txt"
 for /f "tokens=2 delims==" %%V in ('find.exe /i "AURORA_WINDOWS_VOLUME=" ^< "%OUT%\gate.txt"') do (
     set /a WINCOUNT+=1
@@ -93,6 +104,33 @@ for /f "tokens=2 delims==" %%V in ('find.exe /i "AURORA_WINDOWS_VOLUME=" ^< "%OU
 )
 call :emit "AURORA_AIC_CANDIDATE_GATE_END rc=0 windows=!WINVOL! count=!WINCOUNT!"
 if !WINCOUNT! NEQ 1 goto abort_volume
+goto volume_ready
+
+:survey_fallback
+rem Windows Update may legitimately add/recreate recovery partitions and make
+rem the old whole-disk layout pin stale.  Preserve the strong read proof: run
+rem the read-only no-pin survey, then require exactly one mounted installation
+rem carrying SYSTEM, winload, ntoskrnl and one of the three explicitly approved
+rem HAL preimages.  The exact HAL hash below remains the final authorization;
+rem a drive letter or a Windows directory alone never is.
+type "%OUT%\gate.txt"
+call :emit "AURORA_AIC_CANDIDATE_SURVEY_FALLBACK_BEGIN"
+"%STAGE%readgate\aurora-readgate.exe" --survey >"%OUT%\survey.txt" 2>&1
+if errorlevel 1 goto abort_survey
+type "%OUT%\survey.txt"
+set "WINVOL="
+set "WINCOUNT=0"
+for %%L in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
+    call :approved_windows_volume %%L
+    if "!VOLUME_APPROVED!"=="1" (
+        set /a WINCOUNT+=1
+        set "WINVOL=%%L:"
+    )
+)
+call :emit "AURORA_AIC_CANDIDATE_SURVEY_FALLBACK_END windows=!WINVOL! count=!WINCOUNT!"
+if !WINCOUNT! NEQ 1 goto abort_volume
+
+:volume_ready
 
 set "TARGET=!WINVOL!\Windows\System32\HalExtAppleInterruptController.dll"
 set "CANDIDATE=%STAGE%candidate\HalExtAppleInterruptController.dll"
@@ -204,6 +242,10 @@ goto done
 call :emit "AURORA_AIC_CANDIDATE_ABORT read gate failed -- NOTHING WRITTEN"
 if exist "%OUT%\gate.txt" type "%OUT%\gate.txt"
 goto done
+:abort_survey
+call :emit "AURORA_AIC_CANDIDATE_ABORT read-only disk survey failed -- NOTHING WRITTEN"
+if exist "%OUT%\survey.txt" type "%OUT%\survey.txt"
+goto done
 :abort_volume
 call :emit "AURORA_AIC_CANDIDATE_ABORT Windows volume count is not exactly one -- NOTHING WRITTEN"
 goto done
@@ -253,6 +295,22 @@ reg.exe query "!OSEDB_KEY!" /v HALExtension >"%OUT%\reg-verify.txt" 2>&1
 if errorlevel 1 exit /b 1
 find.exe /i "HalExtAppleInterruptController.dll" "%OUT%\reg-verify.txt" >nul
 if errorlevel 1 exit /b 1
+exit /b 0
+
+:approved_windows_volume
+set "VOLUME_APPROVED=0"
+if not exist "%~1:\Windows\System32\config\SYSTEM" exit /b 0
+if not exist "%~1:\Windows\System32\winload.efi" exit /b 0
+if not exist "%~1:\Windows\System32\ntoskrnl.exe" exit /b 0
+if not exist "%~1:\Windows\System32\HalExtAppleInterruptController.dll" exit /b 0
+call :hash_file "%~1:\Windows\System32\HalExtAppleInterruptController.dll" "%EXPECTED_CURRENT_SHA%" "%OUT%\volume-%~1-preimage.txt"
+if not errorlevel 1 set "VOLUME_APPROVED=1"
+if "!VOLUME_APPROVED!"=="1" exit /b 0
+call :hash_file "%~1:\Windows\System32\HalExtAppleInterruptController.dll" "%CANDIDATE_SHA%" "%OUT%\volume-%~1-candidate.txt"
+if not errorlevel 1 set "VOLUME_APPROVED=1"
+if "!VOLUME_APPROVED!"=="1" exit /b 0
+call :hash_file "%~1:\Windows\System32\HalExtAppleInterruptController.dll" "%BASELINE_SHA%" "%OUT%\volume-%~1-baseline.txt"
+if not errorlevel 1 set "VOLUME_APPROVED=1"
 exit /b 0
 
 :audit_driverstore

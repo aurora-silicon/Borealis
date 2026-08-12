@@ -104,6 +104,115 @@ int agxw_page_table_shadow_owner_action(uint64_t existing_owner,
     return AGXW_SHADOW_OWNER_RECLAIM;
 }
 
+int agxw_page_table_root_update_action(uint64_t existing_root,
+                                       uint32_t existing_entries,
+                                       uint64_t update_root,
+                                       uint32_t update_entries,
+                                       uint32_t expected_entries)
+{
+    if (update_root == 0u || (update_root >> 48) != 0u ||
+        (update_root & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+        expected_entries == 0u || update_entries != expected_entries) {
+        return AGXW_ROOT_UPDATE_REFUSE;
+    }
+    if (existing_root == 0u) {
+        return existing_entries == 0u ? AGXW_ROOT_UPDATE_PUBLISH
+                                      : AGXW_ROOT_UPDATE_REFUSE;
+    }
+    if ((existing_root >> 48) != 0u ||
+        (existing_root & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+        existing_entries != expected_entries) {
+        return AGXW_ROOT_UPDATE_REFUSE;
+    }
+    return existing_root == update_root ? AGXW_ROOT_UPDATE_PUBLISH
+                                        : AGXW_ROOT_UPDATE_KEEP;
+}
+
+int agxw_flush_tlb_slot_action(uint8_t slot_free,
+                               uint8_t slot_live,
+                               uint32_t slot_vm_id,
+                               uint32_t expected_vm_id,
+                               uint8_t backend_context_valid,
+                               uint8_t process_filter,
+                               uint8_t process_matches,
+                               uint8_t root_owned,
+    uint64_t context_root,
+    uint64_t requested_root)
+{
+    if (slot_free != 0u) {
+        return slot_vm_id == 0u && backend_context_valid == 0u
+                   ? AGXW_FLUSH_SLOT_SKIP
+                   : AGXW_FLUSH_SLOT_FALLBACK_ALL;
+    }
+    if (slot_live == 0u || expected_vm_id == 0u ||
+        slot_vm_id != expected_vm_id || backend_context_valid == 0u) {
+        return AGXW_FLUSH_SLOT_FALLBACK_ALL;
+    }
+    if (requested_root == 0u || (requested_root >> 48) != 0u ||
+        (requested_root & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+        context_root == 0u || (context_root >> 48) != 0u ||
+        (context_root & (AGXW_PAGE_SIZE - 1u)) != 0u) {
+        return AGXW_FLUSH_SLOT_FALLBACK_ALL;
+    }
+    if (process_filter != 0u && process_matches == 0u) {
+        return AGXW_FLUSH_SLOT_SKIP;
+    }
+    if (root_owned != 0u || context_root != requested_root) {
+        return AGXW_FLUSH_SLOT_SKIP;
+    }
+    return AGXW_FLUSH_SLOT_TARGET;
+}
+
+int agxw_page_table_transaction_fault_hit(uint32_t fault_after,
+                                          uint32_t prepare_ordinal)
+{
+    return fault_after != 0u && prepare_ordinal == fault_after ? 1 : 0;
+}
+
+uint64_t agxw_update_protection_canonicalize(
+    uint64_t raw_driver_protection,
+    uint64_t update_base,
+    uint64_t update_size,
+    uint32_t same_process_live_window_count,
+    uint8_t live_window_inventory_complete,
+    uint8_t overlaps_live_usc_window,
+    uint32_t *reason_out)
+{
+    uint64_t update_end;
+    uint32_t reason = AGXW_UPDATE_PROTECTION_CANONICAL_NONE;
+
+    if (reason_out != NULL) {
+        *reason_out = reason;
+    }
+    /* Keep this paging primitive self-contained: the paging host/sanitizer
+     * target intentionally does not link the wider contract validator TU. */
+    if ((raw_driver_protection & AGXW_VAPROT_USC) == 0u ||
+        update_size == 0u ||
+        (update_base & AGXW_PAGE_MASK) != 0u ||
+        (update_size & AGXW_PAGE_MASK) != 0u ||
+        update_base > UINT64_MAX - update_size) {
+        return raw_driver_protection;
+    }
+
+    update_end = update_base + update_size;
+    if (update_base >= AGXW_HONEYKRISP_ZERO_PAGE_BASE &&
+        update_end <= AGXW_HONEYKRISP_ZERO_PAGE_BASE +
+                          AGXW_HONEYKRISP_ZERO_PAGE_SPAN) {
+        reason = AGXW_UPDATE_PROTECTION_CANONICAL_FIXED_ZERO;
+    } else if (live_window_inventory_complete != 0u &&
+               same_process_live_window_count != 0u &&
+               overlaps_live_usc_window == 0u) {
+        reason = AGXW_UPDATE_PROTECTION_CANONICAL_OUTSIDE_LIVE_USC;
+    }
+
+    if (reason_out != NULL) {
+        *reason_out = reason;
+    }
+    return reason != AGXW_UPDATE_PROTECTION_CANONICAL_NONE
+               ? raw_driver_protection & ~(uint64_t)AGXW_VAPROT_USC
+               : raw_driver_protection;
+}
+
 int agxw_pte_prot_from_dxgk(const struct agxw_dxgk_pte *pte,
                             uint64_t driver_protection,
                             struct ntasi_agx_uat_prot *prot_out)

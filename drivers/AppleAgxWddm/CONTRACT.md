@@ -1040,7 +1040,9 @@ typedef struct _AGXW_DMA_HEADER {
      * takes today. */
 } AGXW_DMA_HEADER;
 
-#define AGXW_SUBMIT_PRIVATE_VERSION 1u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V1 1u
+#define AGXW_SUBMIT_PRIVATE_VERSION 2u
+#define AGXW_SUBMIT_WRITE_SET_COMPLETE 0x00000001u
 
 /* D3DKMT_SUBMITCOMMAND::pPrivateDriverData */
 typedef struct _AGXW_SUBMIT_PRIVATE {
@@ -1059,10 +1061,20 @@ typedef struct _AGXW_SUBMIT_PRIVATE {
      * agxkmd_validate.h:47). */
     uint32_t result_allocation;  /* D3DKMT_HANDLE of the per-submit result BO,
                                   * or 0 */
-    uint32_t reserved;           /* MBZ */
+    uint32_t flags;              /* AGXW_SUBMIT_*; MBZ in version 1 */
     /* AGXW_SYNC syncs[in_sync_count + out_sync_count]; */
 } AGXW_SUBMIT_PRIVATE;
 ```
+
+Version 2 keeps the 24-byte layout unchanged and turns the former MBZ tail
+word into a bounded capability declaration. `AGXW_SUBMIT_WRITE_SET_COMPLETE`
+means that every shader and fixed-function GPU output range is enumerated by
+the command stream's vertex, fragment, or compute attachment records. The
+current KMD accepts a missing declaration at zero cost when all allocation
+leaves are directly GPU-backed. If any fallback-shadow leaf is live, it faults
+the scheduler packet before firmware publication rather than guessing which
+bytes require copyout. Version 1 remains accepted for direct-only operation and
+must keep the word zero.
 
 > **WARNING — `in_sync_count` must be 0 in v0.1.**
 > MEASURED: the existing submit path rejects `in_sync_count != 0` with

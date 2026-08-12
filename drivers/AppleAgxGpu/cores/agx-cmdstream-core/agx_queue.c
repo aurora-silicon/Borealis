@@ -299,6 +299,38 @@ int ntasi_agx_queue_recover(struct ntasi_agx_queue_store *store, uint32_t queue_
     return NTASI_AGX_QUEUE_OK;
 }
 
+int ntasi_agx_queue_resume_after_halt(
+    struct ntasi_agx_queue_store *store, uint32_t queue_id)
+{
+    struct ntasi_agx_queue_state *queue = get_queue(store, queue_id);
+    uint32_t pipe;
+
+    if (queue == NULL)
+        return NTASI_AGX_QUEUE_ERR_NOT_FOUND;
+    if (!queue->faulted)
+        return NTASI_AGX_QUEUE_ERR_BAD_STATE;
+    if (queue->prepared_record != NTASI_AGX_QUEUE_NO_RECORD ||
+        queue->live_records != 0)
+        return NTASI_AGX_QUEUE_ERR_BUSY;
+    for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
+        const struct ntasi_agx_queue_pipe_state *p = &queue->pipes[pipe];
+
+        if (p->pending_commands != 0 || p->pending_events != 0 ||
+            p->event_slot != NTASI_AGX_QUEUE_NO_SLOT)
+            return NTASI_AGX_QUEUE_ERR_BUSY;
+    }
+
+    /* queue_fail() already invalidated every event owner and advanced each
+     * freed slot through the last published stamp.  Preserve both that stamp
+     * continuity and each pipe's current wptr: the retained firmware ring was
+     * not recreated, so starting at zero would overwrite commands firmware
+     * can still name after resume. */
+    queue->faulted = false;
+    for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++)
+        queue->pipes[pipe].is_new = true;
+    return NTASI_AGX_QUEUE_OK;
+}
+
 int ntasi_agx_queue_prepare(struct ntasi_agx_queue_store *store, uint32_t queue_id,
                             const uint32_t command_count[NTASI_AGX_QUEUE_PIPE_COUNT],
                             const uint32_t event_count[NTASI_AGX_QUEUE_PIPE_COUNT],

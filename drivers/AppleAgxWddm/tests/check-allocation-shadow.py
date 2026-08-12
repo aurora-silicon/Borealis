@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pin the VidMm 4K -> AGX 16K allocation-shadow lifetime."""
+"""Pin direct 64K leaves and the measured fragmented-4K shadow fallback."""
 
 from pathlib import Path
 
@@ -9,119 +9,219 @@ HEADER = (ROOT / "km" / "AppleAgxWddm.h").read_text(encoding="utf-8")
 MEMORY = (ROOT / "km" / "AppleAgxWddmMemory.c").read_text(encoding="utf-8")
 PAGING = (ROOT / "km" / "AppleAgxWddmPaging.c").read_text(encoding="utf-8")
 SUBMIT = (ROOT / "km" / "AppleAgxWddmSubmit.c").read_text(encoding="utf-8")
-COMPLETION = (ROOT / "km" / "AppleAgxWddmCompletion.c").read_text(encoding="utf-8")
+COMPLETION = (ROOT / "km" / "AppleAgxWddmCompletion.c").read_text(
+    encoding="utf-8"
+)
 DISPLAY = (ROOT / "km" / "AppleAgxWddmDisplay.c").read_text(encoding="utf-8")
-BUILD = (ROOT / "build-macos.sh").read_text(encoding="utf-8")
+CAPS = (ROOT / "km" / "AppleAgxWddmCaps.c").read_text(encoding="utf-8")
 
 
 def require(condition: bool, message: str) -> None:
     if not condition:
-        raise SystemExit(f"allocation-shadow: FAIL: {message}")
+        raise SystemExit(f"allocation-zero-copy: FAIL: {message}")
 
 
 require(
-    '#include "agx_bo_backing.h"' in HEADER
-    and "agx-bo-backing-core/agx_bo_backing.c" in BUILD,
-    "WDDM stopped compiling the AppleAgxGpu BO layout owner",
+    "info->MinimumPageSize = AGXW_DXGK_PAGESIZE_64KB" in MEMORY
+    and "info->RecommendedPageSize = AGXW_DXGK_PAGESIZE_64KB" in MEMORY
+    and "seg->Flags.Use64KBPages = 1" in CAPS
+    and "seg->Flags.CpuVisible" not in CAPS
+    and "seg->Flags.CacheCoherent = 1" in CAPS,
+    "the allocation and aperture segment no longer guarantee coherent 64-KiB UMA pages",
+)
+
+leaf64 = PAGING[
+    PAGING.index("static NTSTATUS AgxwPrepareLeafEntries64K(") :
+    PAGING.index("static NTSTATUS AgxwPrepareLeafEntries(")
+]
+require(
+    "agxw_pte_expand_64k(" in leaf64
+    and "AgxwPrepareAllocationLeafTransactionLocked(" in leaf64
+    and "PagingLeafSourceGroups" in leaf64
+    and "AgxwPrepareAllocationLeafShadow64KLocked(" not in leaf64,
+    "64-KiB allocation leaves are not encoded directly from VidMm's source PA",
+)
+
+leaf4 = PAGING[
+    PAGING.index("static NTSTATUS AgxwPrepareLeafEntries(") :
+    PAGING.index("static NTSTATUS AgxwPrepareTableEntries(")
+]
+require(
+    "agxw_pte_group_coalesce(" in leaf4
+    and "AgxwPrepareAllocationLeafTransactionLocked(" in leaf4
+    and "if (HasPlan)" in leaf4
+    and "AgxwAllocationLeafTransactionDirectValidCount(" in leaf4
+    and "STATUS_DATATYPE_MISALIGNMENT" in leaf4,
+    "allocation-backed fragmented 4-KiB leaves lack their native shadow fallback",
+)
+
+leaf_preflight = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwValidateOneAllocationShadowPageLocked(") :
+    MEMORY.index("#if 0 /* Superseded by sparse-record identity classification. */")
+]
+leaf_transaction = MEMORY[
+    MEMORY.index("NTSTATUS AgxwPrepareAllocationLeafTransactionLocked(") :
+    MEMORY.index("uint32_t AgxwAllocationLeafTransactionDirectValidCount(")
+]
+require(
+    "agxw_pte_group_coalesce(" in leaf_preflight
+    and "AgxwMemorySourceAliasBind(" not in leaf_preflight
+    and "AgxwMemoryGatherSourcePageLocked(" not in leaf_preflight
+    and "ntasi_agx_bo_shadow_bind(" not in leaf_preflight
+    and "Phase 1: validate and classify the complete request" in leaf_transaction
+    and "Phase 2: prove every live binding" in leaf_transaction
+    and "Phase 3: prepare every representational fallback" in leaf_transaction
+    and leaf_transaction.index("AgxwValidateOneAllocationShadowPageLocked(")
+    < leaf_transaction.index("AgxwMemoryFallbackReserveLocked(")
+    < leaf_transaction.index("AgxwMemorySourceAliasBind(")
+    < leaf_transaction.index("AgxwMemoryGatherSourcePageLocked("),
+    "request-wide semantic validation does not precede every fallback side effect",
+)
+create_allocation = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwCreateAllocationImpl(") :
+    MEMORY.index("NTSTATUS AgxwCreateAllocation(")
+]
+require(
+    "ExAllocatePool2(" in create_allocation
+    and "sizeof(*allocation)" in create_allocation
+    and "ShadowPages" not in create_allocation
+    and "SourceAliases" not in create_allocation
+    and "ShadowBackings" not in create_allocation
+    and "ShadowLookupEntries" not in create_allocation,
+    "direct allocations still allocate dense per-native-page shadow metadata",
+)
+fallback_pool = MEMORY[
+    MEMORY.index("NTSTATUS AgxwInitializeAllocationFallbackPool(") :
+    MEMORY.index("VOID AgxwDestroyAllocationFallbackPool(")
+]
+require(
+    "AGXW_ALLOCATION_FALLBACK_CAPACITY" in fallback_pool
+    and "AgxwMemoryShadowBackingAllocate(" in fallback_pool
+    and "IoAllocateMdl(" in fallback_pool
+    and "MmAllocateMappingAddress(" in fallback_pool
+    and "AllocationLeafTransactionStorage" in fallback_pool
+    and "STATUS_OBJECT_NAME_COLLISION" in fallback_pool,
+    "fragmented fallback resources are not bounded, pre-reserved, and PA-unique",
+)
+shadow_lookup = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwFindAllocationShadowPhysicalLocked(") :
+    MEMORY.index("NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(")
+]
+require(
+    "AllocationShadowLookupBuckets" in shadow_lookup
+    and "AgxwMemoryShadowLookupBucket(" in shadow_lookup
+    and "AllocationList" not in shadow_lookup
+    and "ShadowPageCount; page_index++" not in shadow_lookup,
+    "submit shadow lookup still scans every allocation/native page",
 )
 require(
-    "MM_ALLOCATE_FULLY_REQUIRED |" in MEMORY
-    and "MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS" in MEMORY
-    and "ntasi_agx_bo_pfns_to_uat_pages(" in MEMORY,
-    "native 16-KiB backing is not allocated and proven transactionally",
+    "AgxwMemoryShadowLookupPublishCommittedLocked(" in MEMORY
+    and "AgxwMemoryShadowLookupRemoveCommittedLocked(" in MEMORY
+    and "PAGXW_ALLOCATION_FALLBACK_RECORD OldRecord" in MEMORY
+    and "PAGXW_ALLOCATION_FALLBACK_RECORD PreparedRecord" in MEMORY
+    and "AllocationShadowLookupBuckets" in HEADER,
+    "sparse fallback publication is not indexed by embedded prepared records",
 )
+update = PAGING[PAGING.index("static NTSTATUS AgxwUpdatePageTable(") :]
 require(
-    "struct ntasi_agx_bo_shadow_page *ShadowPages" in MEMORY
-    and "PAGXW_ALLOCATION_SOURCE_ALIAS SourceAliases" in MEMORY
-    and "AllocationShadowStaging" in HEADER,
-    "allocation source identity or fixed staging disappeared",
+    "AgxwCommitAllocationLeafTransactionLocked(leaf_transaction);" in update
+    and update.index("status = AgxwPrepareLeafEntries")
+    < update.index("status = AgxwPageTableTransactionBeginLocked(")
+    < update.index("status = AgxwPageTableTransactionPrepareCpuShadowLocked(")
+    < update.index("AgxwCommitAllocationLeafTransactionLocked(leaf_transaction);")
+    < update.index("AgxwPageTableTransactionCommitLocked(table_transaction);")
+    < update.index("canonical_destination[index] = (LONG64)staged[index];"),
+    "allocation leaf state or destination PTEs can publish before whole-request preparation",
 )
+
+apply_range = SUBMIT[
+    SUBMIT.index("static NTSTATUS AgxwSubmitApplyShadowRangeLocked(") :
+    SUBMIT.index("static NTSTATUS AgxwSubmitApplyOptionalShadowRangeLocked(")
+]
 require(
-    "IoAllocateMdl(" in MEMORY
-    and "MmMapLockedPagesSpecifyCache(" in MEMORY
-    and "AgxwMemorySourceAliasMatches(alias, page->source_pa)" in MEMORY
-    and "KeFlushIoBuffers(alias->Mdl, FALSE, TRUE)" in MEMORY,
-    "completion lost its persistent VidMm-source alias or cache flush",
+    "ntasi_agx_uat_walk(" in apply_range
+    and "ntasi_agx_uat_perm_gpu(leaf)" in apply_range
+    and "AgxwSyncAllocationShadowPhysicalForGpuLocked(" in apply_range
+    and "AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(" in apply_range
+    and "status != STATUS_NOT_FOUND && !NT_SUCCESS(status)" in apply_range
+    and "AgxwSyncAllocationsToShadowLocked(" not in apply_range,
+    "submit lacks bounded mixed direct/shadow ownership handling",
 )
-require(
-    "AGXW_VAPROT_USC" in MEMORY
-    and "ntasi_agx_bo_shadow_mark_cpu_authoritative(page)" in MEMORY
-    and "page->cpu_authoritative != 0u" in MEMORY,
-    "CPU-authored USC pages can become stale after an earlier submission",
-)
-require(
-    "AgxwPrepareAllocationLeafShadowLocked(" in PAGING
-    and "AgxwPrepareAllocationLeafShadow64KLocked(" in PAGING,
-    "leaf updates bypass the allocation shadow",
-)
-require(
-    "PagingFailureDetail, 171" in MEMORY
-    and "PagingFailureDetail, 177" in MEMORY
-    and "AGXW_UPDATE_DETAIL_LEAF_4K" in PAGING
-    and "PagingFailureDetail, 161" in MEMORY
-    and "PagingFailureDetail, 167" in MEMORY
-    and ">= 161" in PAGING,
-    "allocation-shadow failures collapse before the exact live substage",
-)
+
 submit = SUBMIT[SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(") :]
 require(
-    submit.index("AgxwAcquireAllocationShadowSubmission(")
-    < submit.index("ExAcquirePushLockExclusive(&adapter->DeviceLock)"),
-    "submission gate is acquired while DeviceLock could block completion",
+    "if (!AgxwQueueSubmitBackingHasWritebackLocked(backing))" in submit
+    and "AllocationShadowGateBypassCount" in submit
+    and "AgxwAcquireAllocationShadowSubmission(" in submit
+    and "AgxwSyncAllocationsToShadowLocked(" not in submit,
+    "direct work does not bypass the fallback-only submission gate",
 )
 require(
-    submit.index("AgxwSubmitApplyShadowRangeLocked(")
-    < submit.index("agxw_dma_fetch_command("),
-    "the live-VM DMA shadow is not synchronized before command fetch",
-)
-require(
-    submit.index("visibility_irreversible = TRUE")
-    < submit.index("AgxwSubmitMarkAttachmentsGpuDirtyLocked(")
-    < submit.index("AgxwQueueSubmitTransactionPublishLocked("),
-    "submitted attachment dirty ownership is not coupled to publication",
-)
-require(
-    "AgxwFindAllocationShadowPhysicalLocked(" in MEMORY
-    and "AgxwSyncAllocationShadowPhysicalForGpuLocked(" in MEMORY
-    and "AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(" in MEMORY
-    and "AgxwSyncAllocationsForGpuLocked(" not in MEMORY
-    and "AgxwMarkAllocationsGpuDirtyLocked(" not in MEMORY,
-    "adapter-global shadow copying can overwrite unrelated processes",
-)
-require(
-    "ntasi_agx_uat_walk(" in SUBMIT
-    and "AgxwSubmitSyncPlanForGpuLocked(" in submit
+    "agxw_dma_fetch_command(" in submit
     and "AgxwSubmitSyncComputeExecutablesLocked(" in submit,
-    "submit ranges are not selected by the exact live VM/UAT mapping",
+    "zero-copy removed command/executable validation instead of only copying",
 )
+
 dispatch = COMPLETION[
     COMPLETION.index("static NTSTATUS AgxwCompletionDispatchOutcomesOwned(") :
     COMPLETION.index("static NTSTATUS AgxwCompletionDispatchOutcomes(")
 ]
 require(
-    dispatch.index("AgxwSyncAllocationsForCpuLocked(")
-    < dispatch.index("AgxwCompletionNotifyScheduler("),
-    "GPU writes can become scheduler-visible before CPU copy-out",
-)
-require(
-    dispatch.index("AgxwQueueSubmitBackingRetireTokenLocked(")
-    < dispatch.index("AgxwReleaseAllocationShadowSubmission("),
-    "next submit can enter before token backing retires",
-)
-require(
-    "AcceptedSubmissionCount" in MEMORY
-    and "AllocationShadowSubmissionOwned" in MEMORY
-    and "return STATUS_DEVICE_BUSY;" in MEMORY,
-    "DestroyAllocation can free a firmware-visible shadow",
-)
-require(
-    "AgxwCopyAllocationShadowToBufferLocked(" in DISPLAY,
-    "display copy reads stale VidMm pages instead of native GPU output",
-)
-require(
-    "allocation_shadow_copy_in_bytes" in HEADER
-    or "AllocationShadowCopyInBytes" in HEADER,
-    "live shadow traffic is not observable",
+    "AgxwSyncAllocationsForCpuLocked(" not in dispatch
+    and "AgxwCompletionNotifyScheduler(" in dispatch,
+    "completion still copies GPU output through the obsolete shadow",
 )
 
-print("allocation-shadow: OK (shared native backing + serialized coherency)")
+display_copy = DISPLAY[
+    DISPLAY.index("NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer(") :
+    DISPLAY.index("static BOOLEAN AgxwDisplayNotifyVsyncSynchronized(")
+]
+require(
+    "AgxwCopyAllocationShadowToBufferLocked(" not in display_copy
+    and "AgxwCopyApertureAllocationToBufferLocked(" in display_copy
+    and "PrimaryAddress" in display_copy,
+    "display scanout does not forward the exact VidMm aperture address",
+)
+
+aperture_copy = MEMORY[
+    MEMORY.index("BOOLEAN AgxwCopyApertureAllocationToBufferLocked(") :
+    MEMORY.index("BOOLEAN AgxwReferenceDisplayAllocation(")
+]
+require(
+    "AperturePagePfns" in aperture_copy
+    and "ApertureMappings" in aperture_copy
+    and "AgxwAllocationFromDriverHandle(" in aperture_copy
+    and "MmCopyMemory(" in aperture_copy
+    and "mapping->Mdl" not in aperture_copy
+    and "mapping->CpuAddress" not in aperture_copy,
+    "deferred scanout does not use the lifetime-safe aperture PFN snapshot",
+)
+
+map_aperture = PAGING[
+    PAGING.index("static NTSTATUS AgxwMapApertureSegment(") :
+    PAGING.index("static NTSTATUS AgxwUnmapApertureSegment(")
+]
+unmap_aperture = PAGING[
+    PAGING.index("static NTSTATUS AgxwUnmapApertureSegment(") :
+    PAGING.index("static BOOLEAN AgxwNormalizeDxgkPteLocked(")
+]
+require(
+    "AgxwApertureSnapshotMapLocked(" in map_aperture
+    and "AgxwApertureSnapshotUnmapLocked(" in unmap_aperture
+    and "AperturePagePfns" in HEADER,
+    "MAP/UNMAP do not publish a persistent per-aperture PFN snapshot",
+)
+
+require(
+    "ZcLeaf64KValidCount" in HEADER and "ZcLeaf4KValidCount" in HEADER,
+    "live zero-copy page-size census disappeared",
+)
+require(
+    "AllocationFallbackCapacity" in HEADER
+    and "AllocationFallbackInUse" in HEADER
+    and "AllocationFallbackHighWater" in HEADER
+    and "AllocationFallbackExhaustions" in HEADER,
+    "bounded fallback capacity/high-water/exhaustion diagnostics disappeared",
+)
+
+print("allocation-backing: OK (zero-metadata direct leaves + transactional sparse fallback)")

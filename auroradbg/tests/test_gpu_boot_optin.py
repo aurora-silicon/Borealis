@@ -31,6 +31,14 @@ class GpuInitdataBootOptInTests(unittest.TestCase):
 
         self.assertEqual(env["AURORADBG_GPU_INITDATA"], "0")
 
+    def test_managed_boot_disables_gpu_mmio_tracing(self) -> None:
+        with patch.dict(os.environ, {"AURORADBG_GPU_MMIO_TRACE": "1"}):
+            env = _manager()._environment(
+                "internal-storage", gpu_initdata=True
+            )
+
+        self.assertEqual(env["AURORADBG_GPU_MMIO_TRACE"], "0")
+
     def test_gpu_noacpi_recovery_profile_refuses_initdata(self) -> None:
         with self.assertRaisesRegex(ValueError, "withholds"):
             _manager()._environment(

@@ -182,17 +182,18 @@ int asi_dcp_iboot_runtime_discover(
     return ASI_DCP_IBOOT_RUNTIME_ERR_TIMEOUT;
 }
 
-int asi_dcp_iboot_runtime_command(
+static int command(
     struct asi_dcp_iboot_runtime *runtime, uint32_t expected_op,
     const uint8_t *request, size_t request_size, uint8_t *response,
-    size_t response_capacity, size_t *response_size)
+    size_t response_capacity, size_t *response_size,
+    int no_response)
 {
     uint8_t command[NTASI_EPIC_CMD_MSG_SIZE];
     uint32_t attempt;
     int status;
 
-    if (runtime == NULL || request == NULL || response == NULL ||
-        response_size == NULL) {
+    if (runtime == NULL || request == NULL ||
+        (no_response == 0 && (response == NULL || response_size == NULL))) {
         return ASI_DCP_IBOOT_RUNTIME_ERR_ARGUMENT;
     }
     if (runtime->service_ready == 0 || runtime->buffers_ready == 0 ||
@@ -202,10 +203,14 @@ int asi_dcp_iboot_runtime_command(
     }
     if (request_size < ASI_DCP_IB_TXHDR_SIZE ||
         request_size > ASI_DCP_IB_TXBUF_LEN ||
-        response_capacity < ASI_DCP_IB_RXHDR_SIZE ||
+        (no_response == 0 &&
+         response_capacity < ASI_DCP_IB_RXHDR_SIZE) ||
         load_u32le(request) != expected_op ||
         load_u32le(request + 4u) != request_size) {
         return ASI_DCP_IBOOT_RUNTIME_ERR_RANGE;
+    }
+    if (no_response == 0) {
+        *response_size = 0;
     }
     memcpy(runtime->tx.allocation.cpu_address, request, request_size);
     memset(runtime->rx.allocation.cpu_address, 0,
@@ -255,9 +260,20 @@ int asi_dcp_iboot_runtime_command(
                         return ASI_DCP_IBOOT_RUNTIME_ERR_FIRMWARE;
                     }
                     if (rx_dva != runtime->rx.iova ||
-                        rx_length < ASI_DCP_IB_RXHDR_SIZE ||
                         rx_length > runtime->rx.mapped_length ||
-                        rx_length > response_capacity) {
+                        (no_response == 0 &&
+                         rx_length > response_capacity)) {
+                        return ASI_DCP_IBOOT_RUNTIME_ERR_RANGE;
+                    }
+                    /* m1n1's write-only iBoot calls accept the canonical
+                     * successful EPIC reply with no OOL bytes.  POWER is the
+                     * first such command in takeover, so forcing an iBoot
+                     * header here makes the panel visibly switch and then
+                     * falsely reports a protocol failure. */
+                    if (no_response != 0 && rx_length == 0) {
+                        return ASI_DCP_IBOOT_RUNTIME_OK;
+                    }
+                    if (rx_length < ASI_DCP_IB_RXHDR_SIZE) {
                         return ASI_DCP_IBOOT_RUNTIME_ERR_RANGE;
                     }
                     if (runtime->ops.read_barrier != NULL) {
@@ -267,14 +283,21 @@ int asi_dcp_iboot_runtime_command(
                             runtime->rx.allocation.cpu_address, rx_length,
                             &reply_op, &reply_length) != ASI_DCP_OK ||
                         reply_op != expected_op ||
-                        reply_length >
-                            rx_length - ASI_DCP_IB_RXHDR_SIZE) {
+                        /* The iBoot rx header length is the total message
+                         * size, not the body size (iboot.py returns
+                         * resp[8:rlen]).  Requiring equality also rejects
+                         * stale/trailing bytes in the reusable RX buffer. */
+                        reply_length != rx_length) {
                         return ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL;
                     }
-                    reply_length += ASI_DCP_IB_RXHDR_SIZE;
+                    if (no_response != 0) {
+                        return rx_length == ASI_DCP_IB_RXHDR_SIZE
+                                   ? ASI_DCP_IBOOT_RUNTIME_OK
+                                   : ASI_DCP_IBOOT_RUNTIME_ERR_PROTOCOL;
+                    }
                     memcpy(response, runtime->rx.allocation.cpu_address,
-                           reply_length);
-                    *response_size = reply_length;
+                           rx_length);
+                    *response_size = rx_length;
                     return ASI_DCP_IBOOT_RUNTIME_OK;
                 }
             }
@@ -289,6 +312,23 @@ int asi_dcp_iboot_runtime_command(
         }
     }
     return ASI_DCP_IBOOT_RUNTIME_ERR_TIMEOUT;
+}
+
+int asi_dcp_iboot_runtime_command(
+    struct asi_dcp_iboot_runtime *runtime, uint32_t expected_op,
+    const uint8_t *request, size_t request_size, uint8_t *response,
+    size_t response_capacity, size_t *response_size)
+{
+    return command(runtime, expected_op, request, request_size, response,
+                   response_capacity, response_size, 0);
+}
+
+int asi_dcp_iboot_runtime_command_no_response(
+    struct asi_dcp_iboot_runtime *runtime, uint32_t expected_op,
+    const uint8_t *request, size_t request_size)
+{
+    return command(runtime, expected_op, request, request_size, NULL, 0,
+                   NULL, 1);
 }
 
 int asi_dcp_iboot_runtime_mark_firmware_quiesced(

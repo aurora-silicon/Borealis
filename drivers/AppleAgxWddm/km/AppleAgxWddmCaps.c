@@ -19,6 +19,8 @@ static uint32_t AgxwDiagRead32(_In_ volatile LONG *Value)
 
 _Static_assert(sizeof(DXGK_64_BIT_ONLY_CAPS) == sizeof(UINT32),
                "pinned WDK 64-bit-only caps ABI drift");
+_Static_assert(sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION) == sizeof(UINT32),
+               "pinned WDDM 2.0 display caps extension ABI drift");
 
 /* GetPhysicalAdapterCapsSizeFromInterfaceVersion excludes the C structure's
  * trailing alignment padding.  On ARM64 the fields through Flags occupy 20
@@ -147,6 +149,17 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     caps->SupportSmoothRotation = FALSE;
     caps->SupportDirectFlip = FALSE;
     caps->SupportMultiPlaneOverlay = FALSE;
+
+    /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
+     * structure zero advertised a 2048x2048 ceiling, smaller than the native
+     * 3024x1964 panel, and let DWM size its primary around that false limit.
+     * Four-byte pitch alignment is the documented minimum.  Do not claim the
+     * separate CDD/DWM-interop bit until the copy-style Present contract is
+     * implemented; these fields only describe the texture geometry we do
+     * support. */
+    caps->PresentationCaps.AlignmentShift = 2;
+    caps->PresentationCaps.MaxTextureWidthShift = 1;
+    caps->PresentationCaps.MaxTextureHeightShift = 0;
 
     /*
      * dxgkrnl 26200 requires bit 1 of FlipCaps for every WDDM >= 2.0
@@ -517,6 +530,142 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.pte_page_address_high =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->PagingUpdatePteAddressHigh, 0, 0);
+        diagnostics.update_driver_protection_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateDriverProtectionLow, 0, 0);
+        diagnostics.update_driver_protection_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateDriverProtectionHigh, 0, 0);
+        diagnostics.update_effective_driver_protection_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateEffectiveDriverProtectionLow, 0, 0);
+        diagnostics.update_effective_driver_protection_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateEffectiveDriverProtectionHigh, 0, 0);
+        diagnostics.update_protection_canonicalization_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateProtectionCanonicalizationCount,
+                0, 0);
+        diagnostics.update_protection_canonicalization_reason =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateProtectionCanonicalizationReason,
+                0, 0);
+        diagnostics.update_first_pte_flags_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateFirstPteFlagsLow, 0, 0);
+        diagnostics.update_first_pte_flags_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateFirstPteFlagsHigh, 0, 0);
+        diagnostics.update_first_pte_no_execute =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateFirstPteNoExecute, 0, 0);
+        diagnostics.update_first_pte_read_only =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateFirstPteReadOnly, 0, 0);
+        diagnostics.update_first_pte_zero =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateFirstPteZero, 0, 0);
+        diagnostics.update_first_pte_large_page =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateFirstPteLargePage, 0, 0);
+        diagnostics.update_allocation_size_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateAllocationSizeLow, 0, 0);
+        diagnostics.update_allocation_size_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->PagingUpdateAllocationSizeHigh, 0, 0);
+        diagnostics.allocation_fallback_capacity =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationFallbackCapacity, 0, 0);
+        diagnostics.allocation_fallback_in_use =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationFallbackInUse, 0, 0);
+        diagnostics.allocation_fallback_high_water =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationFallbackHighWater, 0, 0);
+        diagnostics.allocation_fallback_exhaustions =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationFallbackExhaustions, 0, 0);
+        diagnostics.allocation_shadow_lookup_count =
+            Adapter->AllocationShadowLookupCount;
+        diagnostics.allocation_shadow_lookup_generation_low =
+            (uint32_t)Adapter->AllocationShadowLookupGeneration;
+        diagnostics.allocation_shadow_lookup_generation_high =
+            (uint32_t)(Adapter->AllocationShadowLookupGeneration >> 32);
+        diagnostics.display_scanout_mode =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutMode, 0, 0);
+        diagnostics.display_scanout_caps_version =
+            Adapter->DisplayScanoutCaps.version;
+        diagnostics.display_completion_source =
+            Adapter->DisplayScanoutCaps.completion_source;
+        diagnostics.display_retirement_model =
+            Adapter->DisplayScanoutCaps.retirement_model;
+        diagnostics.display_map_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutMapCount, 0, 0);
+        diagnostics.display_present_attempt_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutPresentAttemptCount, 0, 0);
+        diagnostics.display_present_submitted_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutPresentSubmittedCount, 0, 0);
+        diagnostics.display_present_uncertain_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutPresentUncertainCount, 0, 0);
+        diagnostics.display_completion_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutCompletionCount, 0, 0);
+        diagnostics.display_completion_completed_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutCompletionCompletedCount, 0, 0);
+        diagnostics.display_completion_abandoned_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutCompletionAbandonedCount, 0, 0);
+        diagnostics.display_retirement_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutRetirementCount, 0, 0);
+        diagnostics.display_refresh_hz =
+            Adapter->Display.ActiveRefreshHz;
+        diagnostics.display_refresh_millihz =
+            Adapter->Display.ActiveRefreshMilliHz;
+        diagnostics.display_dcp_timing_fps_16_16 =
+            Adapter->Display.ActiveDcpTimingFps16_16;
+        diagnostics.display_vsync_period_100ns =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayVsyncPeriod100ns, 0, 0);
+        diagnostics.display_vsync_enabled =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayVsyncEnabled, 0, 0);
+        {
+            uint64_t callbackCount = (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayVsyncCallbackCount, 0, 0);
+            uint64_t notifyCount = (uint64_t)InterlockedCompareExchange64(
+                &Adapter->DisplayVsyncNotifyCount, 0, 0);
+
+            diagnostics.display_vsync_callback_count_low =
+                (uint32_t)callbackCount;
+            diagnostics.display_vsync_callback_count_high =
+                (uint32_t)(callbackCount >> 32);
+            diagnostics.display_vsync_notify_count_low =
+                (uint32_t)notifyCount;
+            diagnostics.display_vsync_notify_count_high =
+                (uint32_t)(notifyCount >> 32);
+        }
+        diagnostics.display_resume_success_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->Display.RefreshResumeSuccessCount, 0, 0);
+        diagnostics.display_resume_rate_mismatch_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->Display.RefreshResumeRateMismatchCount, 0, 0);
+        diagnostics.display_resume_last_status =
+            InterlockedCompareExchange(
+                &Adapter->Display.RefreshResumeLastStatus, 0, 0);
+        diagnostics.display_resume_selected_fps_16_16 =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->Display.RefreshResumeSelectedFps16_16, 0, 0);
+        diagnostics.display_fixed_120_enabled =
+            Adapter->Display.ActiveFixed120Enabled ? 1u : 0u;
         diagnostics.queue_create_failure_step =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->QueueCreateFailureStep, 0, 0);
@@ -1211,7 +1360,195 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             diagnostics.render_post_hash[index] = AgxwDiagRead32(
                 &Adapter->SubmitRenderPostHash[index]);
         }
+        diagnostics.render_fragment_attachment_count = AgxwDiagRead32(
+            &Adapter->SubmitRenderFragmentAttachmentCount);
+        diagnostics.render_fragment_attachment_dva_low = AgxwDiagRead32(
+            &Adapter->SubmitRenderFragmentAttachmentDvaLow);
+        diagnostics.render_fragment_attachment_dva_high = AgxwDiagRead32(
+            &Adapter->SubmitRenderFragmentAttachmentDvaHigh);
+        diagnostics.render_fragment_attachment_cache_lines = AgxwDiagRead32(
+            &Adapter->SubmitRenderFragmentAttachmentCacheLines);
+        diagnostics.render_fragment_attachment_flags = AgxwDiagRead32(
+            &Adapter->SubmitRenderFragmentAttachmentFlags);
+        diagnostics.render_fragment_attachment_walk_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->SubmitRenderFragmentAttachmentWalkStatus);
+        diagnostics.render_fragment_attachment_physical_low = AgxwDiagRead32(
+            &Adapter->SubmitRenderFragmentAttachmentPhysicalLow);
+        diagnostics.render_fragment_attachment_physical_high = AgxwDiagRead32(
+            &Adapter->SubmitRenderFragmentAttachmentPhysicalHigh);
+        diagnostics.render_fragment_attachment_leaf_low = AgxwDiagRead32(
+            &Adapter->SubmitRenderFragmentAttachmentLeafLow);
+        diagnostics.render_fragment_attachment_leaf_high = AgxwDiagRead32(
+            &Adapter->SubmitRenderFragmentAttachmentLeafHigh);
+        diagnostics.render_fragment_attachment_copy_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->SubmitRenderFragmentAttachmentCopyStatus);
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_ATTACHMENT_WORDS; index++) {
+            diagnostics.render_fragment_attachment_word[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderFragmentAttachmentWord[index]);
+        }
+        AGXW_COPY_RENDER_U32(
+            render_plan_command_index, SubmitRenderPlanCommandIndex);
+        AGXW_COPY_RENDER_U32(
+            render_plan_explicit_barrier_mask,
+            SubmitRenderPlanExplicitBarrierMask);
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_BARRIER_KIND_COUNT; index++) {
+            diagnostics.render_plan_explicit_barrier_index[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderPlanExplicitBarrierIndex[index]);
+            diagnostics.render_barrier_source_owner_queue[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierSourceOwnerQueue[index]);
+            diagnostics.render_barrier_source_owner_generation[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierSourceOwnerGeneration[index]);
+            diagnostics.render_barrier_source_pipe[index] = AgxwDiagRead32(
+                &Adapter->SubmitRenderBarrierSourcePipe[index]);
+            diagnostics.render_barrier_source_slot[index] = AgxwDiagRead32(
+                &Adapter->SubmitRenderBarrierSourceSlot[index]);
+            diagnostics.render_barrier_source_target_stamp[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierSourceTargetStamp[index]);
+            diagnostics.render_barrier_source_stamp_status[index] =
+                (int32_t)AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierSourceStampStatus[index]);
+            diagnostics.render_barrier_source_driver_stamp[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierSourceDriverStamp[index]);
+            diagnostics.render_barrier_source_firmware_stamp[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierSourceFirmwareStamp[index]);
+            diagnostics.render_barrier_destination_pipe[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierDestinationPipe[index]);
+            diagnostics.render_barrier_destination_slot[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierDestinationSlot[index]);
+            diagnostics.render_barrier_destination_start_stamp[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierDestinationStartStamp[index]);
+            diagnostics.render_barrier_destination_target_stamp[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierDestinationTargetStamp[index]);
+            diagnostics.render_barrier_destination_barrier_stamp[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderBarrierDestinationBarrierStamp[index]);
+        }
+        AGXW_COPY_RENDER_U32(
+            render_init_prediction_valid,
+            SubmitRenderInitPredictionValid);
+        AGXW_COPY_RENDER_U32(
+            render_init_predicted, SubmitRenderInitPredicted);
+        AGXW_COPY_RENDER_U32(
+            render_init_actual_mask_low, SubmitRenderInitActualMaskLow);
+        AGXW_COPY_RENDER_U32(
+            render_init_actual_mask_high, SubmitRenderInitActualMaskHigh);
+        AGXW_COPY_RENDER_U32(
+            render_init_emitted, SubmitRenderInitEmitted);
+        for (uint32_t index = 0u;
+             index < NTASI_AGX_QUEUE_PIPE_COUNT; index++) {
+            diagnostics.render_reserved_ring_count[index] = AgxwDiagRead32(
+                &Adapter->SubmitRenderReservedRingCount[index]);
+            diagnostics.render_materialized_ring_count[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderMaterializedRingCount[index]);
+        }
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_DIAG_VERTEX_RING_HEAD_COUNT; index++) {
+            diagnostics.render_vertex_ring_role[index] = AgxwDiagRead32(
+                &Adapter->SubmitRenderVertexRingRole[index]);
+            diagnostics.render_vertex_ring_dva_low[index] = AgxwDiagRead32(
+                &Adapter->SubmitRenderVertexRingDvaLow[index]);
+            diagnostics.render_vertex_ring_dva_high[index] = AgxwDiagRead32(
+                &Adapter->SubmitRenderVertexRingDvaHigh[index]);
+        }
+        AGXW_COPY_RENDER_U32(
+            render_scheduler_fence_low, SubmitRenderSchedulerFenceLow);
+        AGXW_COPY_RENDER_U32(
+            render_scheduler_fence_high, SubmitRenderSchedulerFenceHigh);
 #undef AGXW_COPY_RENDER_U32
+        diagnostics.tdr_recovery_attempts = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryAttempts);
+        diagnostics.tdr_recovery_stage = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryStage);
+        diagnostics.tdr_recovery_status = (int32_t)AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryLastStatus);
+        diagnostics.tdr_recovery_halt_count_entry_low = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryHaltCountEntryLow);
+        diagnostics.tdr_recovery_halt_count_entry_high = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryHaltCountEntryHigh);
+        diagnostics.tdr_recovery_halt_count_exit_low = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryHaltCountExitLow);
+        diagnostics.tdr_recovery_halt_count_exit_high = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryHaltCountExitHigh);
+        diagnostics.tdr_recovery_halted_at_entry = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryHaltedAtEntry);
+        diagnostics.tdr_recovery_poll_count = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryPollCount);
+        diagnostics.tdr_recovery_boundary_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->TdrInPlaceRecoveryBoundaryStatus);
+        diagnostics.tdr_recovery_abandon_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->TdrInPlaceRecoveryAbandonStatus);
+        diagnostics.tdr_recovery_event_discard_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->TdrInPlaceRecoveryEventDiscardStatus);
+        diagnostics.tdr_recovery_queue_prepare_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->TdrInPlaceRecoveryQueuePrepareStatus);
+        diagnostics.tdr_recovery_ready = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoveryReadyObserved);
+        diagnostics.tdr_recovery_successes = AgxwDiagRead32(
+            &Adapter->TdrInPlaceRecoverySuccesses);
+        diagnostics.tdr_recovery_fallback_attempts = AgxwDiagRead32(
+            &Adapter->TdrRecoveryFallbackAttempts);
+        diagnostics.tdr_recovery_fallback_successes = AgxwDiagRead32(
+            &Adapter->TdrRecoveryFallbackSuccesses);
+        diagnostics.tdr_recovery_fallback_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->TdrRecoveryFallbackStatus);
+        diagnostics.tdr_recovery_restart_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->TdrRecoveryRestartStatus);
+        diagnostics.barrier_elision_attempt_count = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionAttemptCount);
+        diagnostics.barrier_elision_count = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionCount);
+        diagnostics.barrier_elision_original_mask = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionOriginalMask);
+        diagnostics.barrier_elision_post_mask = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionPostMask);
+        diagnostics.barrier_elision_last_reason = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionLastReason);
+        diagnostics.barrier_elision_last_command_index = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionLastCommandIndex);
+        diagnostics.barrier_elision_last_kind = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionLastKind);
+        diagnostics.barrier_elision_source_queue = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourceQueue);
+        diagnostics.barrier_elision_source_generation = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourceGeneration);
+        diagnostics.barrier_elision_source_pipe = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourcePipe);
+        diagnostics.barrier_elision_source_slot = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourceSlot);
+        diagnostics.barrier_elision_source_target_stamp = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourceTargetStamp);
+        diagnostics.barrier_elision_source_driver_stamp = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourceDriverStamp);
+        diagnostics.barrier_elision_source_firmware_stamp = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourceFirmwareStamp);
+        diagnostics.barrier_elision_source_token_low = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourceTokenLow);
+        diagnostics.barrier_elision_source_token_high = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourceTokenHigh);
+        diagnostics.barrier_elision_source_scheduler_fence = AgxwDiagRead32(
+            &Adapter->SubmitBarrierElisionSourceSchedulerFence);
         RtlCopyMemory(Query->pOutputData, &diagnostics, sizeof(diagnostics));
         return STATUS_SUCCESS;
     }
@@ -1336,6 +1673,29 @@ static NTSTATUS AgxwQuery64BitOnlyCaps(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AgxwQueryDisplayDriverCapsExtension(
+    const DXGKARG_QUERYADAPTERINFO *Query)
+{
+    DXGK_DISPLAY_DRIVERCAPS_EXTENSION *caps;
+
+    if (Query->OutputDataSize <
+        sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    caps = (DXGK_DISPLAY_DRIVERCAPS_EXTENSION *)Query->pOutputData;
+    RtlZeroMemory(caps, Query->OutputDataSize);
+
+    /* This is a mandatory WDDM 2.0 query once StartDevice publishes a
+     * display source.  Zero is a complete, truthful capability set: the
+     * driver supports neither secure display nor virtual modes, and the
+     * forbidden NonSpecificPrimarySupport bit remains clear.  Refusing the
+     * query made dxgkrnl collapse an otherwise successful StartDevice into
+     * STATUS_DEVICE_CONFIGURATION_ERROR after its system context was
+     * created. */
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwQueryNodePerfData(
     const DXGKARG_QUERYADAPTERINFO *Query)
 {
@@ -1445,6 +1805,12 @@ NTSTATUS AgxwQueryAdapterInfo(PAGXW_ADAPTER Adapter,
         agxw_probe_note_query(
             &Adapter->Probe, AGXW_PROBE_QAI_64BITONLYCAPS);
         status = AgxwQuery64BitOnlyCaps(Query);
+        break;
+    case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
+        agxw_probe_note_query(
+            &Adapter->Probe,
+            AGXW_PROBE_QAI_DISPLAY_DRIVERCAPS_EXTENSION);
+        status = AgxwQueryDisplayDriverCapsExtension(Query);
         break;
     case AGXW_QAI_NODEPERFDATA:
         agxw_probe_note_query(

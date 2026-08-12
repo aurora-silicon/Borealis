@@ -693,7 +693,673 @@ Provider    = %ProviderString%
 ;      Display-side: a failed flip poisons only the display, not adapter-wide paging; the
 ;      CRTC_VSYNC timer arms only on DxgkDdiControlInterrupt(enable), not at StartDevice.
 ;      New diag: AllocationShadowStaleCopyOuts/StaleLastPa/AllocationDestroyDeferrals.
-DriverVer   = 08/10/2026,0.1.173.0
+; 0.1.174.0 fixes the DMM cofunctional-modality LIVELOCK that left the panel black
+; even after 0.1.173 (measured from the driver's own RuntimeTelemetry on hardware:
+; is_supported_vidpn_no=0 but commit_calls=0, enum_cofunc_calls=4265 -- DMM pivoted
+; source/target/scaling/rotation 853 rounds each and never converged, so CommitVidPn
+; was never reached; recommend_functional_calls=0 so the headless-fallback path was
+; never the issue). Root cause: EnumVidPnCofuncModality advertised RotationSupport
+; Identity|Rotate90|Rotate180|Rotate270 and ValidatePath ACCEPTED rotated paths, but
+; the driver publishes only a landscape 3024x1964 source mode and a non-rotating
+; CPU-copy scanout -- a ROTATE90/270 path needs a transposed portrait source that can
+; never be pinned, so DMM re-explored that modality forever. Fix: advertise only
+; Identity|Offset0 rotation support (the known-good KMDOD BDD claim) and reject
+; non-identity rotation in ValidatePath, so IsSupportedVidPn says "no" to rotated
+; VidPNs and DMM converges to the identity VidPN -> CommitVidPn -> visibility ->
+; present. Screen rotation stays unavailable until portrait source modes are
+; published (correct scope for first light). Verify next boot: commit_calls>=1,
+; last_commit_status=0, enum_cofunc_calls collapses to single digits, present_calls>0.
+; 0.1.175.0 fixes the SECOND cofunctional blocker 0.1.174 exposed: the rotation fix cut
+; the pivot rate ~14x (4265 -> slow climb) but commit_calls stayed 0 -- DMM completed the
+; functionalize (all source/target/scaling/rotation pins succeeded, IsSupportedVidPn
+; approved) yet abandoned the finished VidPN before starting the commit transaction
+; (visibility_calls=0). Root cause (measured: last_tgt_color_basis=0x0 on the final
+; fully-pinned pass): EnumVidPnCofuncModality only ever wrote transform (scaling/rotation)
+; support, never the path COLOR properties, so VidPnTargetColorBasis and CopyProtection
+; stayed UNINITIALIZED forever. dxgkrnl's pre-commit color-transition validation cannot
+; functionalize an undetermined color triangle source(SCRGB)->path(UNINITIALIZED)->
+; monitor(SRGB) and discards the VidPN (the exact "SetDisplayConfig stops before
+; CommitVidPn" signature this driver documented before at DriverColorConvert). Fix: the
+; cofunc path-update now also DETERMINES every undetermined path property --
+; VidPnTargetColorBasis=SCRGB with 8/8/8/0 dynamic ranges and CopyProtection=NOPROTECTION
+; when UNINITIALIZED -- via pfnUpdatePathSupportInfo (its documented channel for path
+; transform+color support). Only UNINITIALIZED values are written, so no DMM decision is
+; overridden. RecommendFunctionalVidPn declares the same. Verify next boot: commit_calls>=1,
+; last_commit_status=0, enum_last_tgt_color_basis=3 (SCRGB), path_updates 5x/round (was 4x),
+; then visibility_on_calls>=1, present_calls>0.
+; 0.1.176.0 fixes the cofunctional livelock at the source -- by MATCHING the known-good
+; reference. 0.1.174/0.1.175 telemetry proved the modes+transforms all pin, the monitor
+; mode matches (MatchCount=1), IsSupportedVidPn always approves, yet DMM re-enumerates
+; forever (commit_calls=0). The color-basis theory (0.1.175) was a red herring: both our
+; CommitVidPn and the reference's ACCEPT VidPnTargetColorBasis=UNINITIALIZED, and writing
+; it via pfnUpdatePathSupportInfo didn't persist anyway. Root cause found by diffing UTM's
+; viogpu (viogpu3d/viogpu_vidpn.cpp), which COMMITS on this exact dxgkrnl: its
+; EnumVidPnCofuncModality constrains ONLY the source and target mode sets and NEVER calls
+; pfnUpdatePathSupportInfo (that DDI appears nowhere in the viogpu tree). Ours rewrote the
+; path support (scaling/rotation, +color in 0.1.175) on EVERY functionalize pass, so DMM
+; never reached a fixed point -- the perfectly equal 5-pivot cycle. Fix: delete our path-
+; support-update block entirely so EnumVidPnCofuncModality pins source+target modes only,
+; exactly like viogpu; scaling/rotation constraints remain enforced in ValidatePath
+; (IsSupportedVidPn). Note: this advertises no scaling/rotation modality -- correct, since
+; the driver publishes only the single native mode and a non-transforming CPU-copy scanout;
+; richer modality is a future additive feature (publish transposed/multi-res source modes +
+; a transforming scanout, THEN re-advertise). Verify next boot: commit_calls>=1,
+; last_commit_status=0, enum_cofunc_calls collapses, visibility_on_calls>=1, present_calls>0.
+; 0.1.176.0 removed the whole path-support-update block on a wrong premise (the reference
+; DOES call pfnUpdatePathSupportInfo). Result measured: DMM STOPPED the infinite pivot
+; (enum_cofunc plateaued at 365, path_updates=0) but never functionalized/committed
+; (commit_calls=0, vis=0) -- DMM needs the path support DETERMINED, so removal is wrong.
+; 0.1.177.0 is the real fix, isolated by diffing the committing reference (UTM viogpu
+; viogpu_vidpn.cpp EnumVidPnCofuncModality): restore the path-support-update, but advertise
+; ONLY realizable support with NO Offset bit -- scaling {Identity,Centered}, rotation
+; {Identity}. The Offset0 rotation-support bit (D3DKMDT WDDM1.3 path-independent rotation)
+; was the ONE bit present in every failing build (rot mask 0x1f in 0.1.17x, 0x11 in
+; 0.1.174/175) and ABSENT from the committing reference; it opts the path into a 16-value
+; rotation modality this KMDOD never implements, which DMM re-explored and re-failed every
+; round. This build = 0.1.174 minus Offset0 (+Centered scaling), block restored. Color/
+; copy-protection writes stay dropped (reference never sets them; CommitVidPn accepts an
+; UNINITIALIZED path color basis). Verify next boot: commit_calls>=1, last_commit_status=0,
+; then visibility_on_calls>=1, present_calls>0. If commit_calls>=1 but last_commit_status!=0,
+; relax CommitVidPn to the reference's tolerances (PathPoweredOff/no-pinned-source/target).
+; 0.1.177.0's Offset0 removal WORKED -- DMM converged and COMMITTED for the first time, then
+; dxgkrnl bugchecked 0x113 (VIDEO_DXGKRNL_FATAL_ERROR) at wininit during display bring-up.
+; 0.1.178.0 fixes that, disassembly-proven: the fault RVA AppleAgxWddm+0x65410 is
+; EnumVidPnCofuncModalityInner calling pfnUpdatePathSupportInfo; dxgkrnl's checked-build
+; validator raised 0x113 Arg1=0x1c Arg2=1 = ScalingSupport-group rejection. Cause: 0.1.177
+; newly advertised ScalingSupport.Centered=1 (copied from the viogpu reference), but Centered
+; (source-smaller-than-target) is UNREALIZABLE here -- we publish exactly ONE source mode
+; equal to the target, so there is nothing to center. viogpu can advertise Centered only
+; because it publishes a MULTI-mode source set. The validator is armed only once enumeration
+; converges, so Offset0-removal (converge) and Centered-add (0x1c) landed together and the
+; first unmasked the second. Fix: drop ScalingSupport.Centered -> scaling {Identity} only;
+; also dropped a stray RotationSupport.Offset0 in RecommendFunctionalVidPn. Net cofunc masks:
+; scaling {Identity}, rotation {Identity} -- every advertised bit realizable by the single
+; native mode. (Centered/Rotate90 return only when we publish the matching extra source
+; modes.) Verify next boot: NO 0x113 at wininit, commit_calls>=1, last_commit_status=0,
+; visibility_on_calls>=1, present_calls>0 -- and the panel renders LogonUI/DWM.
+; 0.1.178.0 RENDERED THE DESKTOP for the first time (LogonUI+DWM on the panel via the GPU),
+; then bugchecked 0x113 on the first post-commit RE-negotiation -- same RVA (+0x6540c,
+; EnumVidPnCofuncModality -> pfnUpdatePathSupportInfo). 0.1.179.0 fixes it, disassembly-proven
+; against dxgkrnl 26100.7920: pfnUpdatePathSupportInfo's rotation setter (+0x24888) bugchecks
+; 0x113/Arg1=0x1c whenever it runs against the LIVE COMMITTED path, with NO old-vs-new compare
+; (Arg2 is literally the written rotation mask, not a change-mask; the Arg3=2 sibling fires on
+; Offset0 -- retroactive proof of the Offset0 fix). Pre-commit there is no live path (safe,
+; which is why 5 builds made thousands of identical calls unharmed); the FIRST post-commit
+; re-enum pass with an unpinned transform triggered it. Fix: call pfnUpdatePathSupportInfo
+; ONLY when the resulting scaling/rotation mask genuinely DIFFERS from what the acquired path
+; already carries (compare *_supp_before captured at loop top vs *_supp_after). DMM persists
+; our written masks, so every re-enum arrives already at {Identity}/{Identity} -> no call ->
+; the fatal setter never runs; initial pre-commit determination still fires (masks differ) so
+; convergence/commit are unchanged. Verify: desktop STAYS up, no 0x113, commit_calls>=1,
+; present_calls climbing, path_updates plateaus at the small initial count (flat across
+; re-enums = the gate working).
+; 0.1.179.0 RENDERED (LogonUI+DWM) for ~80s again, then the SAME 0x113 on re-enum: the
+; mask-differs gate was insufficient because DMM re-presents the LIVE committed path with a
+; non-Identity mask on re-enum, so PathModified fired -> pfnUpdatePathSupportInfo -> the
+; fatal live-path rotation setter. 0.1.180.0 applies the decisive gate: NEVER call
+; pfnUpdatePathSupportInfo once Device->Committed. dxgkrnl's rotation setter bugchecks on ANY
+; call against the live committed path regardless of mask (live-path identity test at
+; dxgkrnl+0x23a420), and our cofunctional support is already determined+persisted at commit,
+; so post-commit re-enums are re-validation of the same single mode that need no re-assertion.
+; Pre-commit determination (Committed==FALSE) is unchanged; a display release clears Committed
+; so a fresh negotiation re-determines support. (Refine to per-path live-path detection once a
+; real multi-mode set is published.) Verify: desktop STAYS up indefinitely, no 0x113,
+; present_calls climbing, path_updates flat post-commit.
+; 0.1.180.0 rendered the desktop again but STILL 0x113 on re-enum -- the Device->Committed
+; gate had a hole: CommitVidPn(NumPaths==0) (a display release dxgkrnl issues DURING a
+; re-negotiation) sets Committed=FALSE, so the next EnumVidPnCofuncModality pass runs with
+; Committed==FALSE and calls the fatal pfnUpdatePathSupportInfo on the still-live path.
+; (Driver Verifier confirmed OFF, so this is a genuine retail dxgkrnl bugcheck, not a
+; verifier artifact.) 0.1.181.0 gates on a MONOTONIC HasEverCommitted flag instead -- set at
+; the first successful CommitVidPn and NEVER cleared -- so once the display has committed once,
+; the cofunc support update is suppressed permanently regardless of release/re-negotiation
+; toggling. Single-mode re-negotiations are re-validation of the same mode whose support is
+; already determined+persisted, so suppression is safe. Verify: desktop STAYS up through
+; re-enums (LogonUI+DWM), no 0x113, present_calls climbing.
+; 0.1.181.0 STILL 0x113 (5th commit-state gate to fail). Persisted telemetry from a crashed
+; boot read commit_calls=0/committed=0 -> the fatal pfnUpdatePathSupportInfo fires DURING
+; negotiation, BEFORE our commit flags ever flip, so no commit-state gate can work. Driver
+; Verifier confirmed OFF (genuine retail bugcheck). viogpu's commit+EnumCofunc are
+; structurally identical (it also calls pfnUpdatePathSupportInfo when transforms are
+; unpinned), so the divergence is NOT copyable code -- likely UTM's dxgkrnl doesn't arm this
+; checked live-path validator, or UTM never gets our ~15-20s post-render re-negotiation.
+; 0.1.182.0 is a DIAGNOSTIC build: writes AgxDbgUpdState (pivot|scaling|rotation|committed|
+; everCommitted) + AgxDbgUpdSeq synchronously before each pfnUpdatePathSupportInfo call, so
+; the value read back via a noacpi recovery names the FATAL call's exact state (tests whether
+; the transform is UNPINNED on an already-live path). No functional change to the gate.
+; 0.1.183.0 ROOT CAUSE, from the ACTUAL crash dump (C:\Windows\Minidump\081126-14296-01.dmp,
+; parsed off-target): bugcheck 0x113 P1=0x1c P2=1 P3=1 P4=0 -- dxgkrnl rotation setter +0x24888
+; on a LIVE path; P2=1 IS our RotationSupport.Identity mask, proving the mask value is
+; irrelevant. The earlier registry breadcrumbs read as SENTINELS because ZwSetValueKey without
+; ZwFlushKey never survives a bugcheck 1-2s later -- ALL prior "commit_calls=0/SEQ=0" data was
+; LOST WRITES, not measurements; the gates were tuned on phantoms. The persisted RUNTIME
+; TELEMETRY, however, IS flushed durably and survived: commit_calls=0 AND enum_cofunc_calls=0
+; -> the crash is on the FIRST EnumVidPnCofuncModality, BEFORE any commit. The path is live at
+; first enum because we inherit the POST display (dxgkrnl holds an active source0/target0 VidPn
+; from boot) -- the exact structural difference from UTM/viogpu that makes viogpu's
+; unconditional call safe there and uncopyable here. FIX: NEVER call pfnUpdatePathSupportInfo;
+; the inherited path is already functional so DMM re-validates the single native mode without a
+; cofunc re-assertion. Also flush enum telemetry durably so this boot's data is trustworthy.
+; 0.1.183.0 RESULT (hardware): 0x113 GONE -- GPU FULL-started (CM_PROB_NONE, drv 0.1.183),
+; ZERO bugchecks, stable 94s. BUT skipping the call traded the crash for a DMM LIVELOCK: durable
+; telemetry showed is_supported=33 / enum_cofunc=30 / commit=0 / present=0 -- DMM cycles all 5
+; pivots 6 rounds and never commits because the inherited path keeps RotationSupport=17
+; (Identity|Offset0); Offset0 is unrealizable by this single-mode KMDOD and only
+; pfnUpdatePathSupportInfo({Identity}=1) clears it. So the call IS required pre-commit.
+; 0.1.184.0 THE FIX: call pfnUpdatePathSupportInfo again, but gate it on a NEW monotonic
+; PathEverLive flag (skip once the path is live -- the only state the rotation setter bugchecks
+; in). Unlike 0.1.181's HasEverCommitted (set only inside CommitVidPn's
+; Started&&FrameBuffer.base!=NULL block, so an embedded commit with a NULL library framebuffer
+; left it FALSE and the re-enum still crashed), PathEverLive is armed BEFORE every framebuffer
+; check from ALL liveness signals: CommitVidPn (path validated), SetVidPnSourceVisibility(TRUE),
+; UpdateActiveVidPnPresentPath. Net: pre-commit enums clear Offset0 and DMM converges+commits
+; (as 0.1.178/9 did), and the post-commit re-enum is finally, reliably gated -> no 0x113.
+; 0.1.184.0 RESULT (hardware, crash dump 081126-13843-01.dmp): 0x113 P1=0x1c P2=1 P3=1 AGAIN,
+; and Windows NEVER reached ready (NO TELEMETRY) -> the call bugchecked BEFORE any commit, so
+; PathEverLive (set only at commit/visibility) could not gate it. PROVES the POST-inherited path
+; is LIVE at the FIRST enum: ANY pfnUpdatePathSupportInfo is fatal here and no commit-side gate
+; can ever help. So neither "call" (crash) nor plain "skip" (0.1.183 Offset0 livelock) works alone.
+; 0.1.185.0 THE SYNTHESIS: the livelock's Offset0 (RotationSupport bit4=16, mask 17) exists ONLY
+; because we advertised DriverRotation=1 (WDDM 1.3 path-independent rotation). Set DriverRotation=0
+; (this fixed single panel does not rotate) -> dxgkrnl never seeds Offset0 into the path -> nothing
+; to clear -> DMM functionalizes the native mode with the call SKIPPED (no live-path bugcheck) and
+; converges instead of livelocking. viogpu keeps DriverRotation=1 only because its first-enum path
+; is not live (it clears Offset0 via the very call POST inheritance makes fatal for us).
+; 0.1.185.0 RESULT (hardware): stable, GPU FULL-started, ZERO crashes -- but STILL livelocked
+; (commit=0, rotation_supp=17 Offset0 present, query_hwcap=0). DriverRotation=0 had NO effect:
+; dxgkrnl never queried HW caps during the cofunc loop, so Offset0 was NOT removed. Refuted the
+; "DriverRotation removes Offset0" theory. Then a full RE of dxgkrnl 10.0.26100.7920 (Fable 5,
+; against both crash dumps) pinned it: the 0x113 is a TEST-SIGNING-gated assertion via
+; watchdog.sys!WdLogSingleEntry5 (x1=0x113,x2=0x1c,x3=mask,x4=1,x5=0 == dump params), armed iff
+; test-signing ON + adapter DDI version >= 0x4003 (WDDM 2.0; viogpu's 0x4002 escapes ONLY here)
+; + the path is present in the COMMITTED topology (lookup RVA 0x3567e0) + the rotation setter
+; (RVA 0x24888) is called. If the path is ABSENT from the committed topology the setter writes
+; our {Identity} mask with NO bugcheck -- the one open door. POST ownership is what commits our
+; path; DriverRotation cannot lower us below 0x4003 while staying WDDM 2.0.
+; 0.1.186.0 THE FIX (binary-sound): StartDevice NO LONGER calls DxgkCbAcquirePostDisplayOwnership
+; -> no POST-committed VidPn -> our path is ABSENT from the committed topology during first DMM
+; negotiation -> pfnUpdatePathSupportInfo({Identity}) is re-enabled (gated !PathEverLive) and
+; SAFELY clears Offset0 -> DMM converges + commits. The identical scanout framebuffer is obtained
+; via the existing retained-DART discovery (m1n1 kept the boot FB at the same DVA). Cost: brief
+; BasicDisplay/blank instead of a seamless POST handoff. DriverRotation restored to 1. Post-commit
+; re-enum (path now live via our own commit) is skipped by PathEverLive -> no 0x113.
+; 0.1.186.0 RESULT (hardware, dump 081126-12640-01): STILL 0x113 [0x1c,1,1,0]. StartTelemetry
+; confirmed source=RETAINED_DART, acquire_post=0xC00000BB, framebuffer mapped OK, geometry
+; correct -- so we obtained the FB WITHOUT POST and the path was STILL live. PROVES POST ownership
+; is NOT what commits our path; dxgkrnl commits a boot VidPn regardless. The "make path absent"
+; door is real but POST-skip doesn't open it (RE resumed to find the real committer).
+; 0.1.187.0 EXPERIMENT (cannot crash): instead of narrowing rotation to Identity (mask 0x1, bit4
+; CLEAR -> fatal on live path), advertise Identity|Offset0 (mask 0x11, bit4 SET -> dxgkrnl's
+; benign SKIP branch) and CALL pfnUpdatePathSupportInfo UNCONDITIONALLY (viogpu-style), gated only
+; on the mask being in the skip branch. 0.1.183/0.1.185 never CALLED the setter at all (skipped)
+; and livelocked; this completes the cofunc handshake on every pivot without ever hitting the
+; fatal branch. If DMM converges -> the livelock was an incomplete handshake, FIXED. If it still
+; livelocks -> Offset0 itself is the unrealizable blocker and the fix must suppress its seeding.
+; 0.1.187.0 RESULT (hardware): NEW_CRASHES=0 (mask 0x11 skip branch confirmed non-crashing),
+; path_updates=30 (handshake fully completed every pivot), but STILL commit=0 -> livelock. PROVES
+; the livelock is Offset0 being unrealizable, NOT an incomplete handshake. Combined with 0.1.186
+; (path live even without POST), the RE resumed and closed it: the live-path binding is the
+; source0->target0 edge dxgkrnl builds for ANY connected monitor (inherent, POST-independent,
+; unsuppressible) -- so "make the path non-live" is dead. Offset0 is in the path default ONLY
+; because we advertise Caps->SupportSmoothRotation=TRUE (DRIVERCAPS, AppleDisplay.c:1316); the
+; rotation setter default is capability-derived (per-target flag from a rotation query), NOT
+; version-forced. Reductio: if DDI>=0x4003 alone forced Offset0, every Identity-only WDDM 2.0
+; miniport would bugcheck under test-signing; they don't.
+; 0.1.188.0 ROOT-CAUSE FIX: Caps->SupportSmoothRotation=FALSE -> dxgkrnl seeds the path default
+; RotationSupport = Identity-only (0x1, realizable) -> DMM converges to CommitVidPn and the fatal
+; rotation setter is NEVER called, so the test-signing + DDI>=0x4003 + live-path gates are all
+; off-path. pfnUpdatePathSupportInfo stays SKIPPED (nothing to narrow); DriverRotation=0 for
+; consistency; POST acquire RESTORED (0.1.186 proved it irrelevant to the crash, and it gives the
+; seamless boot handoff). WDDMVersion (small enum) and DDI 0x5023 left untouched.
+; 0.1.188.0 RESULT (hardware): no crash, GPU clean, but STILL commit=0 and enum_cofunc EXPLODED
+; 30->755+ (actively looping, not plateaued); rotation_supp_before still 17 on the rotation-pivot
+; enum. So SupportSmoothRotation=FALSE changed DMM behavior a lot but did NOT visibly remove
+; Offset0 (2nd RE fix refuted). BUT that 17 was read on a ROTATION-pivot enum (DMM's test value),
+; not necessarily the true default -- ambiguous.
+; 0.1.189.0 DIAGNOSTIC (keeps SupportSmoothRotation=FALSE): records rot/scal support DMM presents
+; keyed by pivot type (AgxDbgCofunc{NoPiv,Src,Tgt,Scal,Rot}), read live over SSH (livelock keeps
+; Windows up, no flush). AgxDbgCofuncNoPiv = the TRUE seeded default -> settles whether the default
+; rotation support has Offset0 (bit4) or is Identity-only (0x1). No functional change vs 0.1.188.
+; 0.1.189.0 RESULT (live read): AgxDbgCofuncNoPiv rot_supp=0x11 on the NO_PIVOT enum -> the TRUE
+; default HAS Offset0 (SupportSmoothRotation=FALSE did NOT remove it, definitively). Also
+; DesiredSrcPinned=1/DesiredTgtPinned=1, target matches monitor pref exactly, no display error
+; logged -> DMM has pinned+consistent modes + realizable support yet never commits. 3rd RE pass
+; (now checking OUR source) cracked it: the "live path" is the DispMgr ACTIVE/committed VidPn,
+; written at a CommitVidPn, and dxgkrnl BOOT-COMMITS one at adapter start because this session made
+; QueryChildStatus report Connected=TRUE unconditionally (was gated on Started) while HpdAwareness
+; is AlwaysConnected -> connected child + committable single-mode VidPn at start -> boot-commit ->
+; path live from enum 1. 0.1.178/179 rendered because their pre-commit path was NON-live.
+; 0.1.190.0 THE FIX (viogpu-matched): HpdAwareness=Interruptible + QueryChildStatus reports the
+; CACHED ChildConnected (FALSE until indicated) + a one-shot work item fires
+; DxgkCbIndicateChildStatus(Connected=TRUE) AFTER StartDevice returns. dxgkrnl then has no connected
+; child at initial enumeration -> no boot-commit -> the connect-triggered cofunc negotiation runs on
+; an EMPTY active VidPn (non-live), so the restored Identity pfnUpdatePathSupportInfo call clears
+; Offset0 without the 0x113 -> DMM converges -> OUR CommitVidPn binds the path -> PathEverLive gates
+; every post-commit re-enum. SupportSmoothRotation restored TRUE (0.1.188 FALSE was a regression).
+; 0.1.190.0 RESULT (hardware): outcome=bugcheck but NO new crash dump written, and StartTelemetry
+; stage=COMPLETE (POST acquired, fb mapped) -> crashed EARLY, AFTER StartDevice, in the deferred
+; IndicateChildStatus work item (before crashdump was ready). The fix direction is right but the
+; work-item threading faulted.
+; 0.1.191.0 DIAGNOSTIC: flushed AgxDbgWorker breadcrumbs in the connect work item (1=entered,
+; 0xE1=DxgkCbIndicateChildStatus was NULL, 3=pre-call, 0x40|status=returned) + a NULL guard on the
+; callback (embedded AppleAgxWddm copies the DXGKRNL_INTERFACE min-size, so the callback ptr may be
+; truncated). Read AgxDbgWorker + enum_cofunc_calls after the crash: pinpoints crash-in-indicate vs
+; crash-in-negotiation (0x113, deferral failed) vs NULL-callback.
+; 0.1.191.0 RESULT (breadcrumb): AgxDbgWorker=0x40 (IndicateChildStatus returned SUCCESS, non-NULL)
+; + enum_cofunc=0 + only QueryChildRelations/Status/DeviceDescriptor ran -> dxgkrnl crashed in its
+; OWN connect/monitor processing AFTER a successful indicate, BEFORE any VidPn DDI, no dump.
+; Declaring a VOT_INTERNAL panel HpdAwarenessInterruptible + firing a post-start connect is invalid
+; for an internal output -> the child-connect deferral is a dead end here.
+; 0.1.192.0 STABLE PARK: reverted to AlwaysConnected + unconditional QueryChildStatus=TRUE + SKIP
+; the Identity pfnUpdatePathSupportInfo call (no work item). This is the non-crashing livelock
+; (black screen, GPU FULL-starts, zero bugchecks, SSH up) -- the safe state to hold while the render
+; blocker is resolved (needs: suppress the dxgkrnl-seeded Offset0 default -- source is NOT
+; SupportSmoothRotation, needs its own RE -- OR a non-crashing way to keep the pre-commit path
+; non-live for an internal panel). SupportSmoothRotation=TRUE, DriverRotation=0, RecommendFunctional
+; build+pin all retained. Diagnostic AgxDbgCofunc* instrumentation retained (harmless).
+; 0.1.193.0 EXPERIMENT (RE step 5, not previously tested in isolation): RecommendFunctionalVidPn
+; returns NO_RECOMMENDED (gated by a volatile flag so the build+pin body stays compilable) to deny
+; dxgkrnl a committable boot VidPn, + restore the Identity pfnUpdatePathSupportInfo call gated
+; !PathEverLive. If denying the recommendation keeps dxgkrnl from boot-committing, the pre-commit
+; path is non-live -> Identity clears Offset0 -> DMM converges -> render. Outcomes: RENDER (step 5
+; correct), or 0x113 (path still live -> boot-commit not from RecommendFunctionalVidPn), or
+; headless/black (dxgkrnl abandons the target). AlwaysConnected + QueryChildStatus=TRUE retained.
+; 0.1.193.0 RESULT (hardware, dump 081126-15546-01): STILL 0x113 [0x1c,1,1,0], but a dump WAS
+; written (crashed later, negotiation progressed further). REFUTES step 5: NO_RECOMMENDED did NOT
+; stop the boot-commit -> the live-path binding is DMM pinning our single exact-match mode, not
+; RecommendFunctionalVidPn. That was the last subagent-suggested driver-side lever.
+; 0.1.194.0 STABLE PARK (identical behavior to 0.1.192): RecommendFunctionalVidPn build+pin
+; restored (flag=0), Identity call SKIPPED. Non-crashing black livelock; GPU FULL-starts, zero
+; bugchecks, SSH up. Render remains blocked; driver-side fixes exhausted (~9 refuted with hardware
+; evidence). Next requires: RE the true Offset0 seed (NOT SupportSmoothRotation/DriverRotation/MOA)
+; to make skip converge, OR break DMM's single-exact-match auto-pin, OR the 0.1.178/179 config.
+; KEY reframe (user): 0.1.178/179 RENDERED LogonUI then crashed on the POST-commit call (live path)
+; -> the render works; the fix is (a) keep the pre-commit path non-live so the Identity call
+; converges + commits, then (b) gate the post-commit re-enum (PathEverLive). My session regressed to
+; crashing on the FIRST cofunc call (0.1.193 telemetry all-zero: commit=0/enum_cofunc=0 -> never
+; rendered). So the job is to restore a non-live pre-commit path. LOOP of experiments:
+; 0.1.195.0 IDEA #1: mark the monitor mode D3DKMDT_MP_NOTPREFERRED (was PREFERRED) so dxgkrnl has no
+; preferred mode to auto-commit at boot -> must negotiate -> source0 non-live at first enum ->
+; restored Identity pfnUpdatePathSupportInfo call (gated !PathEverLive) converges+commits+renders,
+; post-commit re-enum gated by PathEverLive. Outcomes: RENDER / 0x113 (still live) / headless.
+; 0.1.195.0 RESULT (user watched screen): RENDERED LogonUI ~2-3s + interactive cursor, THEN crashed
+; 0x113. So idea #1 got us to a RENDER. But dump=0x113 and runtime telemetry all-zero (commit=0/
+; enum_cofunc=0) -- counters are unflushed/lost on the crash, so unreliable. Need flushed proof of
+; whether OUR CommitVidPn ran (PathEverLive set) vs dxgkrnl boot-committed and rendered while our
+; commit never ran (fatal cofunc call pre-our-commit).
+; 0.1.196.0 = 0.1.195 + FLUSHED breadcrumbs: AgxDbgOurCommit (our CommitVidPn reached) and
+; AgxDbgFatalCall (Committed|HasEverCommitted<<1|SourceVisible<<2|seq<<8 at the fatal call). Read
+; after the crash to pin whether PathEverLive should have gated it and why it didn't.
+; 0.1.196.0 RESULT (flushed breadcrumbs, survived crash): AgxDbgOurCommit=EMPTY (our CommitVidPn
+; NEVER ran) + AgxDbgFatalCall committed=0/sourceVisible=0/seq=1 -> the crash is the FIRST cofunc
+; call, pre-our-commit. PROVES: dxgkrnl BOOT-COMMITS + renders the desktop (user saw it) BEFORE
+; cofunc, so source0 is live from seq=1 and the Identity call bugchecks. Our commit never happens.
+; Key realization: the "black/livelock" skip-builds were mislabeled from commit_calls=0 -- that only
+; counts OUR commit, not dxgkrnl's boot-commit, so the display may already render with commit=0.
+; 0.1.197.0 = idea #1 (NOT-preferred) + SKIP the call. Hypothesis: the boot-commit already renders,
+; so never issuing the fatal setter lets that render PERSIST (no 0x113). USER WATCHES: does it stay
+; rendered? If yes -> stable render. If black -> DMM tears down the boot VidPn when we don't respond.
+; 0.1.197.0 RESULT (user): STILL BLACK (no crash). skip -> DMM tears down the boot VidPn (no active
+; mode, CurrentHRes empty). Render needs the Identity call to converge, which crashes on the live
+; boot-committed path. Must prevent the boot-commit.
+; 0.1.198.0 idea #3: QueryChildStatus reports connected only when Started (was unconditional-TRUE,
+; RE-flagged trigger) + Identity call restored + AgxDbgOurCommit/FatalCall breadcrumbs. Read after
+; boot: if AgxDbgOurCommit set -> boot-commit prevented, our commit ran; if seq=1 crash -> no-op.
+; 0.1.198.0 RESULT: idea#3 gated-QueryChildStatus is a NO-OP (Started already TRUE when queried);
+; still 0x113 seq=1, OurCommit empty. Child-connection levers exhausted (gate=no-op, Interruptible=
+; crash). boot-commit unavoidable for an internal panel.
+; 0.1.199.0: RESPOND to cofunc with Identity|Offset0 (0x11, dxgkrnl skip-branch, non-crashing),
+; UNCONDITIONALLY every enum. Middle ground: call Identity->0x113, skip->black-teardown. Does DMM
+; finalize the already-rendering boot VidPn on a 0x11 answer? USER WATCHES: render+stay or black.
+; 0.1.199.0 RESULT: "rendered a frame then went black" -- 0x11 answer does NOT finalize; DMM tears
+; the boot VidPn down. Only a cleared-Offset0 (Identity) narrowing finalizes, and that 0x113s on the
+; live boot-committed path. So the boot-commit itself must be prevented (path non-live at first enum).
+; 0.1.200.0 idea #2: advertise a SECOND native-res monitor mode (48 Hz, NOTPREFERRED) so the monitor
+; mode set has no single exact-match for dxgkrnl to auto-pin/adopt at boot. If the pre-cofunc boot-
+; commit was direct adoption of our lone monitor mode, two modes force EnumVidPnCofuncModality FIRST
+; (non-live) -> Identity converges+renders. Reverted rotation block to call Identity (clear Offset0,
+; gated !PathEverLive) since 0x11 was refuted. Same-res keeps scanout correct; 60 Hz stays the
+; (target,monitor) pair. Read AgxDiagMonitorAltAddStatus (alt-mode accepted?) + OurCommit/seq.
+; 0.1.200.0 RESULT (hardware): idea#2 NO-OP. AltAddStatus=0 (48 Hz mode ACCEPTED, MonitorModeCount=3)
+; yet STILL 0x113 [0x1c,1,1,0], no frame, all runtime counters 0. Breadcrumbs proved dxgkrnl pins our
+; SYNTHETIC TARGET mode (DesiredTgtPinned=1, PixelRate 356348160 = 3024*1964*60), NOT the monitor
+; mode -> every monitor-mode lever is downstream of the target-pin and cannot matter.
+; 0.1.201.0 THE FIX (full dxgkrnl 26100.7920 RE, disasm-grounded): the commit-FIRST vs cofunc-FIRST
+; decision is made ENTIRELY by DxgkDdiIsSupportedVidPn. Assert site RVA 0x24888 is gated by a byte set
+; once at init from ZwQuerySystemInformation(CodeIntegrity) -> exists ONLY under test-signing; live-
+; path test F_23a420 -> active-topology walk F_3567e0. Sequence: RFV pins src0->tgt0 -> dxgkrnl calls
+; IsSupportedVidPn(fully-pinned boot VidPn) -> we returned TRUE -> dxgkrnl SEAMLESS-COMMITS it
+; internally (no DxgkDdiCommitVidPn) -> path live -> first cofunc narrows rotation on the live path ->
+; 0x113. (Proven: DesiredTgtPinned breadcrumb is emitted ONLY from PinnedModesMatch<-IsSupportedVidPn
+; and is present with enum_cofunc==0.) This is why NO_RECOMMENDED + POST-skip failed: dxgkrnl self-
+; builds a VidPn and STILL gates it through IsSupportedVidPn, which we always answered TRUE. FIX:
+; IsSupportedVidPnInner returns IsVidPnSupported=FALSE for the FULLY-PINNED single-path boot VidPn
+; while !Committed && enum_cofunc_calls==0 (BothPinned out-param added to PinnedModesMatch so topology-
+; only/half-pinned probes are unaffected). Forces DMM to functionalize via cofunc FIRST -> Identity
+; narrowing lands non-live (isLive=FALSE, benign store) -> converge -> OUR CommitVidPn -> render; after
+; cofunc (counter>0) IsSupportedVidPn returns TRUE again -> commit. Reproduces 0.1.178/179 ordering, no
+; version change, no rewrite. Breadcrumb AgxDbgBootVidPnRefused=1 (flushed) confirms the refusal fired.
+; 0.1.201.0 RESULT (hardware): RENDERED (pre-cofunc wall broken!) but crashed -- and NON-DETERMINISTIC
+; (sometimes renders-then-0x113, sometimes 0x113 early). Live hv-stack capture (abg hv state, guest
+; halted via AutoReboot=0) PROVED the fault: KeBugCheckEx <- watchdog+0x33ac <- dxgkrnl+0x24948 (setter
+; 0x24888) <- dxgkrnl+0x35e8f8 (validator F_35e7a0) <- dxgkrnl+0x362510 (pfnUpdatePathSupportInfo
+; F_362390) <- AppleAgxWddm+0x652d4 (= AppleDisplayLibraryEnumVidPnCofuncModality+0x5a0, OUR cofunc)
+; <- dxgkrnl DMM cluster <- win32k display-config syscall. So the fatal call is OUR cofunc narrowing
+; Offset0-clear on a LIVE path; PathEverLive was FALSE because dxgkrnl (seamless/win32k) committed the
+; path, not our CommitVidPn -> the race = the "randomness".
+; 0.1.202.0 THE RACE-PROOF FIX: gate the rotation narrowing on !PathEverLive && !SourcePinnedOnEntry.
+; SourcePinnedOnEntry is sampled from the cofunc's own source pfnAcquirePinnedModeInfo BEFORE we pin
+; our mode -> TRUE iff the path arrives already committed/live (the exact state dxgkrnl's F_23a420
+; live-path test keys on), regardless of WHO committed it. On a live path we now leave dxgkrnl's seeded
+; 0x11 (Identity|Offset0, RE-proven benign branch) untouched -> no setter call, no 0x113; the committed
+; display stays. Only a genuinely unpinned pre-commit path is narrowed to Offset0-clear so DMM still
+; converges. Kept with the 0.1.201 IsSupportedVidPn refusal (biases toward converge-via-our-commit).
+; Breadcrumb AgxDbgLiveSkipNotOurs=1 (flushed) fires when the race-proof gate (not PathEverLive) is
+; what kept us off a dxgkrnl-committed live path. Boot with HALT-on-crash harness (bootverify2.sh).
+; 0.1.202.0 RESULT (hv-stack, guest halted): RENDERS then 0x113. Fatal call ALWAYS our cofunc
+; (AppleDisplayLibraryEnumVidPnCofuncModality+0x5a0 -> pfnUpdatePathSupportInfo 0x362510 -> validator
+; 0x35e8f8 -> setter 0x24948) narrowing Offset0-clear on a LIVE path, driven by a WIN32K display-config
+; syscall (win32k+0x628d8) through the DMM cluster 0x352968/0x356644/0x357664. PathEverLive=FALSE +
+; source UNPINNED at that cofunc => the render was dxgkrnl's SEAMLESS commit of the inherited display
+; (our CommitVidPn never ran), and win32k re-functionalizes with a fresh unpinned constraining VidPn
+; while our path is live in the ACTIVE topology -> no driver-visible liveness signal. Per-VidPn pin
+; state (SourcePinnedOnEntry) and PathEverLive both miss it.
+; 0.1.203.0 NOOP EXPERIMENT (user idea): never call pfnUpdatePathSupportInfo -> keep dxgkrnl's seeded
+; 0x11 (Identity|Offset0, RE-proven benign). Setter 0x24888 unreachable from our cofunc => 0x113
+; IMPOSSIBLE regardless of race/liveness. Settles cleanly in the current seamless-commit-renders
+; context: does DMM keep the committed display at 0x11 (render + STAY) or tear it down to black (Offset0
+; unrealizable)? 0.1.199 saw black, but before seamless-commit render existed. Gate: AppleDisplay
+; CofuncNoNarrow=1. RE agent resumed in parallel to find the real "make 0x11 realizable / stop the
+; Offset0 seed" lever if this is black.
+; 0.1.203.0 RESULT (objective): NO CRASH, STABLE, but HRES empty = BLACK. Proved noop skips the whole
+; pfnUpdatePathSupportInfo call -> ScalingSupport never narrowed -> DMM can't finalize -> black. NOT an
+; Offset0-realizability problem.
+; 0.1.204.0 THE FIX (full dxgkrnl RE truth-table): the setter's ONLY fatal branch is LIVE + Offset0
+; CLEARED (0x24928, x4=1). Mask 0x11 (Identity|Offset0, no Rotate90/180/270) hits the BENIGN branch in
+; EVERY liveness state -> 0x113 UNREACHABLE by construction, race or not. dxgkrnl SEEDS Offset0
+; unconditionally (F_366c60 @ 0x366f10; no capability removes it -> "stop the seed" impossible) and
+; bugchecks if you STRIP it live -> it treats Offset0 as a valid expected support bit, so DMM accepts an
+; Offset0-bearing set. FIX: respond RotationSupport = Identity|Offset0 (0x11, was Identity-only 0x1),
+; KEEP ScalingSupport narrowed to Identity, and call pfnUpdatePathSupportInfo UNCONDITIONALLY every enum
+; (drop all PathEverLive/SourcePinnedOnEntry/NoNarrow gates -- 0x11 cannot bugcheck so no liveness gate
+; is needed). Narrowed scaling lets DMM finalize (fixes 0.1.203 black); benign rotation avoids 0x113.
+; Kept 0.1.201 IsSupportedVidPn refusal (broke the pre-cofunc boot wall -> renders). ValidatePath checks
+; only pinned Rotation==IDENTITY, never the support bits, so Offset0 in the set is accepted. Render+STAY.
+; 0.1.204.0 RESULT (objective): NO CRASH, STABLE, HRES empty = BLACK. REFUTES RE Rank 1: DMM does NOT
+; finalize with Offset0 set (0x11) even with scaling narrowed + unconditional call. Matrix now IRONCLAD:
+; clear Offset0 (0x1) -> finalizes/renders but 0x113 on live; keep Offset0 (0x11) -> no crash but black.
+; No single mask works; the convergence cofunc must be NON-live.
+; 0.1.205.0 KERNEL-vs-USER DISTINGUISHER: hv-stacks show the fatal cofunc is ALWAYS the win32k
+; SetVidPnSourceOwner path (USER syscall: KiSystemServiceException->win32k->dxgkrnl->us) on the live
+; committed path, while the BOOT negotiation that converges+renders (0.1.200) runs in dxgkrnl's KERNEL
+; init/PnP context. ExGetPreviousMode() distinguishes: KernelMode (boot, non-live) -> clear Offset0
+; (0x1) so DMM finalizes -> render; UserMode (win32k, live) -> keep Offset0 (0x11, benign) -> no 0x113.
+; Scaling narrowed to Identity in both; call unconditional. Expect: boot renders (0x1 non-live) AND stays
+; (win32k re-config gets benign 0x11). If black: boot cofunc is also UserMode (heuristic wrong) -> fall
+; back to enum-count window. If crash: boot is UserMode too and it cleared on live -> hv-stack captured.
+; 0.1.205.0 RESULT: BLACK, no crash. ExGetPreviousMode REFUTED -- boot negotiation is ALSO a user
+; syscall (winlogon/csrss via GDI), so both boot AND win32k cofuncs are UserMode -> kept 0x11 at boot ->
+; never converged -> black. (m1n1 MMIO log confirms AGX actively submitting -- GPU render works, only the
+; display VidPn is black.)
+; 0.1.206.0 REAL-GPU-STYLE ROTATION SET: report Identity|Rotate90|Rotate180|Rotate270|Offset0 (mask 0x1F)
+; unconditionally. A rotation-capable WDDM 2.0 GPU reports a FULL rotation set and thus NEVER narrows to
+; Identity-only -> never clears Offset0 -> never trips LIVE+Offset0-clear, while DMM still finalizes. We
+; only ever tried 0x1 (clear->crash on live) and 0x11 (Identity+Offset0 alone = invalid combo -> black).
+; 0x1F keeps Offset0 SET (benign per RE: fatal Offset0-set variant needs bits5-7 SET, which stay clear)
+; AND is a VALID rotation combo DMM should finalize; committed Rotation stays IDENTITY. render+STAY=win;
+; black=DMM rejects Rotate+Offset0 combo; crash=Rotate bits ARE the fatal bits5-7 (internal layout).
+; 0.1.206.0 RESULT: BLACK. Confirmed dxgkrnl rejects Rotate90/180/270 advertised WITHOUT their offset
+; bits (Offset90/180/270) as unrealizable.
+; 0.1.207.0 THE CORRECT CONTRACT (dxgkrnl PUBLIC-SYMBOL RE, 16k symbols from MS symbol server): DMM's
+; BmlIsSupportedPathRotation (0x245a50) deems rotation R realizable IFF content-bit AND offset-bit both
+; set. Identity(0deg) needs bit0(Identity)+bit4(Offset0) = mask 0x11 -- the EXACT committable response.
+; Clearing Offset0 -> DMMVIDPNPRESENTPATH::SetRotationSupport(0x24888) live-path guard -> 0x113. Rotate
+; bits without their offset bits (0x1F) -> unrealizable -> DMM rejects -> black. So report 0x11 (drop
+; the Rotate90/180/270 bits from 0.1.206). ALSO REMOVED the 0.1.201-0.1.206 IsSupportedVidPn boot-VidPn
+; refusal: it existed only to force our (now-gone) live-path narrowing off the live path; with Offset0
+; always kept, seamless-commit is fine and the refusal was what actually blocked the commit (0.1.204
+; black). Net: cofunc always reports RotationSupport=Identity|Offset0 (0x11, realizable+benign), scaling
+; narrowed to Identity, IsSupportedVidPn answered naturally, all liveness gates gone. Expect render+STAY.
+; 0.1.208.0 fixes the 0.1.207 DMM cofunctional-modality livelock by matching
+; the converging viogpu support-update contract: publish Identity|Centered
+; scaling, retain the realizable Identity|Offset0 rotation mask, and call
+; pfnUpdatePathSupportInfo only when a support field actually changed.
+; 0.1.209.0 fixes the remaining measured no-pivot oscillation: DMM seeds
+; Identity-only scaling (0x1) on every no-pivot pass, so retain that fixed point
+; instead of adding Centered (0x3) and forcing BML to functionalize again.
+; 0.1.210.0 restores the exact 60 Hz target/monitor signal pair as preferred;
+; otherwise monitor.sys prefers the unmatched EDID DTD and BML repeats all five
+; cofunctional pivots even with zero path-support updates.
+; 0.1.210.0 RESULT: still black. 0.1.211 restores the proven 0.1.201 ordering:
+; refuse only the fully pinned pre-enum boot VidPN, clear Offset0 throughout the
+; first five-pivot non-live cofunc round so DMM converges, then retain safe 0x11
+; and skip identical path updates on every later win32k re-enumeration.
+; 0.1.211.0 RESULT: immediate 0x113 because IsSupportedVidPn opened its gate
+; after pivot 1 while pivots 2-5 still used the pre-commit 0x1 rotation mask.
+; 0.1.212.0 keeps the fully pinned VidPN refused through all five pivots, making
+; the liveness gate match the complete initial cofunctional window.
+; 0.1.212.0 RESULT: immediate 0x113 again. The first update can already be live;
+; moreover, 0x1 fails BmlIsSupportedPathRotation before the ROTATION pivot, so
+; the five-pivot admission bitmap can never complete. 0.1.213.0 returns to the
+; safe 0x1/0x11 contract with zero path-support setter calls while hardware
+; return breakpoints locate the rejection after successful functionalization.
+; 0.1.213.0 RESULT: no 0x113 and BML functionalization succeeds, but DMM repeats
+; complete five-pivot batches forever. The source-mode contract differed by
+; pivot: SourceModeMatches accepted DMM's canonical X8R8G8B8/sRGB pin while
+; every non-source pivot rebuilt the set with only A8R8G8B8/scRGB. DMM compares
+; all rendering-format fields exactly, so those modality sets could not reach a
+; fixed point. 0.1.214.0 keeps the proven A8/scRGB mode and also enumerates the
+; native X8/sRGB counterpart with a concrete framebuffer stride (Stride=0 is
+; illegal for a DDI-created mode). It also removes the synchronous registry
+; flush from every cofunc pivot so DMM and the GPU are not stalled by tracing.
+; 0.1.214.0 RESULT: the desktop rendered for about three seconds and then the
+; topology was torn down to zero active paths. ApplyTopologyOnAdapter returned
+; STATUS_GRAPHICS_DRIVER_MISMATCH before BML or SetTimings. The topology's
+; dedicated GdiDevice was already admitted, but its NULL-private GdiContext
+; was not: CreateContext accepted only SystemContext, zero-flag internal, or
+; VA-backed UMD shapes. 0.1.215.0 admits the exact GdiContext-only shape on a
+; GdiDevice and returns WDDM's required 256-entry GDI allocation-list capacity.
+; 0.1.215.0 RESULT: DWM repeatedly faulted in DXVK_DXGI.DLL+0xFEB4 after the
+; first Vulkan-instance initialization failure. Exact symbolization found the
+; Config copy reached through a null DxvkInstance: Singleton::acquire had
+; incremented its use count before construction, so an exception permanently
+; poisoned the singleton as {count=1, object=NULL}. 0.1.216.0 makes acquisition
+; exception-safe by incrementing only after construction succeeds. It also
+; publishes VulkanDriverName on the display devnode, the loader's primary
+; hardware-driver discovery path. DWM's failing process saw only the loader's
+; synthetic VK_KHR_win32_surface and no ICD extensions because the INF had only
+; the legacy machine-wide registry entry. DWM retries now discover Honeykrisp
+; and reconstruct the Vulkan instance instead of dereferencing a null object.
+; 0.1.216.0 RESULT: the DXVK crash loop is gone and Honeykrisp initializes, but
+; the panel still transitions from the inherited framebuffer to black. The
+; WDDM presentation contract had four independent gaps: Triton passed a
+; non-primary allocation to SetDisplayModeCb, DRIVERCAPS advertised a 2048-wide
+; presentation limit for the 3024-wide panel, the fast import was optimal-tiled
+; while the KMD consumes packed linear bytes, and CPU Lock2 writes remained in
+; VidMm source pages while scanout preferred a merely-bound shadow. 0.1.217.0
+; marks the primary before allocation, advertises native-capable geometry,
+; forces the format-correct CPU staging rung, chooses source/shadow bytes by
+; ownership, and publishes Honeykrisp's real D3DKMT adapter LUID.
+; 0.1.217.0 RESULT: hardware breakpoints proved BML functionalization,
+; PickColor, DEVMODE serialization, and native SetDisplayConfig validation all
+; succeed, but Windows never enters ApplyTopology or CommitVidPn and QDC stays
+; at zero paths. 0.1.218.0 changes the internal panel to Interruptible and
+; reports one delayed post-Start connection epoch. The first child-status query
+; returns disconnected and is the barrier proving the enclosing unified
+; StartDevice has returned; a one-shot DPC then announces the real fixed panel.
+; 0.1.218.0 RESULT: Windows reached real GPU paging/render work, but the old
+; allocation shadow copied more than 400 GiB during the first desktop startup
+; while holding DeviceLock. 0.1.219.0 maps VidMm's required contiguous 64-KiB
+; allocation pages directly as four native 16-KiB AGX UAT leaves and removes
+; the submit/completion/display shadow-coherency bracket.
+; 0.1.219.0 RESULT: the 400+ GiB copy storm is gone; repeated live CPU samples
+; are idle and no thread enters the shadow-copy/flush helpers. The artificial
+; delayed HPD epoch is not deterministic, however: the callback succeeds but
+; one boot receives no device-descriptor, VidPN, or Commit call at all. 0.1.220.0
+; restores the established fixed-panel lifecycle (connected synchronously with
+; StartDevice and HpdAwarenessAlwaysConnected), keeps exact-VM submit validation
+; without copying, removes an invalid CpuVisible aperture flag, and repairs the
+; remaining fixed-mode contracts: one 60-Hz monitor mode, reserved fourth color
+; channel zero, and identity rotation paired with Offset0 on newly built paths.
+; 0.1.220.0 RESULT: the fixed child enumerates deterministically and all five
+; cofunctional pivots succeed, but BML exhausts twelve candidate rounds and QDC
+; remains at zero paths. The target set still contained a synthetic zero-blanking
+; mode while monitor.sys preferred the real EDID DTD, and EnumCofunc calculated
+; transform support without ever completing pfnUpdatePathSupportInfo. 0.1.221.0
+; publishes the byte-canonical EDID/DCP raster as both the sole target and
+; recommended monitor mode, and restores the reference semantic handshake:
+; determine Identity scaling and Identity|Offset0 rotation for every unpinned
+; non-pivot field, then update even when dxgkrnl's incoming masks already match.
+; Offset0 is never cleared, so the known live-path 0x113 branch remains avoided.
+; 0.1.221.0 RESULT: BML functionalization and color selection succeed and CCD
+; enters ApplyTopology, but its dedicated GDI device creates a WDDM2 context
+; with GdiContext|VirtualAddressing (flags 0x6). The driver admitted only 0x2,
+; returned STATUS_GRAPHICS_DRIVER_MISMATCH, and dxgkrnl discarded the raw
+; failure as a generic topology error before CommitVidPn. 0.1.222.0 admits the
+; exact kernel-owned GDI flag family {0x2,0x6} into the same non-submit
+; lightweight context while retaining the mandatory 256-entry allocation list.
+; 0.1.224.0 fixes the immediate dxgmms2 crash exposed after 0.1.222 correctly
+; admitted the topology GdiContext|VirtualAddressing CreateContext shape.  The
+; crash was captured exactly: SYSTEM_SERVICE_EXCEPTION/AV at
+; dxgmms2!AddDmaBufferToPool+0x6cc, reading [x8+8] with x8=NULL.  With a VA GDI
+; context and DmaBufferSegmentSet=0, dxgmms2 selected its system-memory DMA
+; path, left the local VidMm allocation NULL, then unconditionally dereferenced
+; it in the VA setup path. Publish AGXW_APERTURE_SEGMENT_SET for every admitted
+; GDI bookkeeping buffer, matching Microsoft reference drivers; keep the
+; mandated GDI allocation-list size 256 and non-GDI lightweight contexts
+; unchanged. This also supersedes a staged 0.1.223 package that did not bind
+; to the retained display devnode, proven by live in-memory code comparison.
+; 0.1.224.0 RESULT: the GDI context crosses dxgmms2's former NULL-allocation
+; crash, but console creation stalls before winlogon while dxgmms2 retries
+; UpdatePageTable. Live first-failure state proved 319,772,409 identical
+; retries: STATUS_INVALID_HANDLE, operation UPDATE_PAGE_TABLE, detail LEAF_4K,
+; InitialUpdate, hAllocation=NULL. The four privileged-DMA PFNs were neither
+; contiguous nor 16-KiB aligned, so merely relaxing ownership cannot produce
+; an AGX leaf. 0.1.225.0 requests a 64-KiB GDI DMA pool, matching the
+; aperture's advertised Use64KBPages contract, and narrowly admits VidMm's
+; documented handleless DMA leaf only after its original PFNs match one live
+; allocationless aperture mapping. All ordinary handleless leaves remain
+; rejected, and the existing AGX coalescer/expander still enforces physical
+; alignment, contiguity, attributes and permissions. Aperture translation now
+; consumes the retained PFN snapshot rather than a callback-scoped MAP MDL.
+; 0.1.225.0 RESULT: the requested 64-KiB pool still arrived as sixteen
+; discontiguous 4-KiB Segment0 PTEs with flags=InitialUpdate, and no aperture
+; MAP ever exists for this WDDM2 VA allocation. dxgmms2 deliberately clears
+; AccessedPhysically for the VA GDI pool, so the live-map provenance gate can
+; never pass; BuildPagingBuffer consequently returned the retry status tens of
+; millions of times, monopolizing a CPU and leaving session-1 CSRSS callers
+; blocked in synchronous ALPC before their image entry points.
+; 0.1.226.0 maps only that exact inert GDI bookkeeping shape through one
+; adapter-lifetime, zeroed, physically contiguous and 64-KiB-aligned twin.
+; Admission requires an active GDI internal context, the identical KMD process,
+; hAllocation=NULL, initial/non-repeated level-0 CPU update, one aligned 64-KiB
+; VA span, and sixteen valid Segment0 4-KiB PTEs. Only their physical addresses
+; are replaced; the existing normalizer and four-entry coalescer still validate
+; every attribute and emit four native AGX leaves. The alias is safe because
+; this driver exposes no RenderKm/kernel command-buffer path and every ordinary
+; render, present, and submit resolver rejects InternalContext. A zero live-MAP
+; count now also fails the older provenance probe immediately instead of
+; scanning all 4096 fixed slots on every refused retry.
+; 0.1.226.0 RESULT: the exact InitialUpdate at leaf index 16 crossed the former
+; failure, proving the aligned twin and GDI process classifier. dxgmms2 then
+; mapped its second 64-KiB privileged pool buffer at index 32 / VA 0x20000 with
+; the same handleless Segment0 sixteen-PTE shape but Flags.Value=0. The
+; InitialUpdate-only classifier rejected that second buffer with the identical
+; detail-17 STATUS_INVALID_HANDLE retry, growing by 134,639 calls in under one
+; second. 0.1.227.0 admits flags zero or InitialUpdate inside the otherwise
+; unchanged exact GDI-only twin classifier; repeat, eviction, 64-KiB, foreign
+; process, allocation-backed, non-leaf, non-aligned, and non-16-PTE requests
+; remain rejected.
+; 0.1.227.0 RESULT: both GDI DMA-pool mappings crossed and LogonUI loaded
+; Triton, DXVK, the Vulkan loader and Honeykrisp. The next allocation-backed
+; UPDATE exposed the falsified zero-copy premise: a 64-KiB Honeykrisp
+; writeback+VM-private BO whose CreateAllocation plan required/recommended
+; 64-KiB pages still arrived as sixteen valid Segment0 4-KiB PTEs. The first
+; normalized AGX group was physically scattered across
+; {0x10087444000,0x10380746000,0x10042249000,0x1008774c000}; the native
+; coalescer correctly returned STATUS_DATATYPE_MISALIGNMENT and VidMm retried
+; it millions of times. 0.1.228.0 maps allocation-backed 4-KiB leaves through
+; the allocation's existing contiguous native-page shadow, including exact
+; source identity and initial source-to-shadow population. Direct 64-KiB
+; leaves remain zero-copy, handleless leaves retain their strict GDI/aperture
+; gates, and the known-unusable adapter-global submit gather remains disabled.
+; 0.1.228.0 RESULT: paging completes with zero failure/poison and the system
+; D3D11 path creates a feature-level-11 device, but the first compute Map
+; stalls before Vulkan or KMD submission. One-shot breakpoints proved the
+; producer entered DxvkSubmissionQueue::submit but never passed its mutex
+; acquisition; multiple threads slept on the exact queue SRW address while
+; the live SRW word was already zero. 0.1.229.0 makes DXVK's Windows lock
+; acquisition use try/yield polling and its condition waits perform bounded
+; one-millisecond predicate rechecks, so progress no longer depends on the
+; target's demonstrably lost native wake.
+; 0.1.229.0 RESULT: the lost-wake workaround is effective. The same probe
+; creates the feature-level-11 device, dispatches compute, maps readback, and
+; exits in under one second instead of hanging. The result remains all zero
+; because both SubmitCommandVirtual calls fail at stage 8 before transport:
+; the live UAT walk succeeds, but the 16-byte DMA header read from the
+; allocation-backed native shadow fails validation (fetch=-6, failure VA is
+; exactly DMA base+16). 0.1.228 restored 4-KiB shadow leaves but incorrectly
+; made every per-range submit ownership action a no-op. 0.1.230.0 restores
+; source-to-shadow refresh and GPU-dirty marking only for the exact submitted
+; VM ranges whose resolved physical pages belong to a native shadow. Direct
+; 64-KiB UMA leaves treat STATUS_NOT_FOUND as the expected zero-copy case; the
+; unusable adapter-global gather remains disabled.
+; 0.1.231.0 replaces the inherited-framebuffer CPU copy in normal operation
+; with AppleDisplay v3 direct DART scanout. It pins the exact AGX-visible 16K
+; backing, retains uncertain swaps, releases only after exact D589 retirement,
+; and publishes append-only v26 scanout counters. DCP takeover is enabled for
+; this production full-WDDM package; POST-only copying remains a distinct
+; diagnostic mode when takeover is explicitly disabled.
+; 0.1.232.0 implements an exact 120 Hz driver-origin target/monitor mode, gated
+; off by default until DCP takeover sustains a stable 60 Hz GPU desktop. Once
+; enabled, DCP takeover, dcpep, and firmware's selected 120.0 16.16 timing must
+; all agree. 60 Hz remains the default/POST/no-dcpep path and the EDID remains
+; byte-identical. CRTC cadence now uses the mode-derived 100-ns period on a
+; high-resolution executive timer; resume rate changes fail closed and v27
+; diagnostics retain selection, timer, callback, and resume-verdict evidence.
+; 0.1.233.0 keeps the adapter alive when DCP takeover succeeds through iBoot
+; but optional dcpep endpoint 0x37 is unavailable. A coherent v3
+; no-completion/quiesce-retirement reply selects the inherited-framebuffer
+; copy rung; malformed or contradictory v3 caps still fail StartDevice.
+; 0.1.234.0 fixes the high-performance direct-scanout prerequisite instead of
+; relying on that compatibility rung. Endpoint 0x37 now starts only after the
+; AFK/iBoot handshake, panel-power command, and HPD command complete, matching
+; the proven m1n1 DCP ordering. InitComplete uses a monotonic 500-ms deadline
+; with PASSIVE 100-us waits instead of the accidental ~4-ms busy-poll window.
+; ADST v4 durably records dcpep_ready and the exact terminal init status; the
+; coherent NONE+QUIESCE CPU-copy fallback remains available if endpoint 0x37
+; is genuinely absent or fails, while direct rotating surfaces still require
+; exact D589 completion and retirement.
+; 0.1.235.0 makes the first 64-KiB Honeykrisp zero-page bind a supported,
+; transactional paging operation even when VidMm echoes a stale USC metadata
+; bit from another reservation. The KMD preserves raw protection telemetry,
+; strips only the proven-non-USC bit using fixed-anchor or complete
+; same-process context-window proof, and publishes v28 raw/effective evidence.
+; Honeykrisp independently revalidates immutable USC bounds and every final
+; UpdateGpuVA operation before entering dxgkrnl.
+; 0.1.236.0 completes paging fences through TDR, rebuilds a retained firmware
+; epoch during RestartFromTimeout, preserves the full WDDM writeback set while
+; serializing the proven pre-attachment firmware microsequence shape, and
+; publishes the first fragment attachment's pre-publication
+; UAT/physical/content evidence in diagnostics v29.
+; 0.1.237.0 performs Asahi's firmware halt/resume handshake before destructive
+; TDR fallback, drains the failed epoch only while fw_status proves firmware
+; halted, preserves queue ring/stamp continuity, and publishes append-only v31
+; recovery plus exact cross-pipe barrier/driver-vs-firmware stamp diagnostics.
+; 0.1.238.0 removes a prior-submit cross-pipe barrier only after paired driver
+; and firmware stamps, the live queue/slot identity, and a durable successful
+; scheduler-terminal receipt prove the dependency complete. TDR recovery now
+; keeps the committed GPU power epoch intact: owner-held Reset paths establish
+; verified ASC STOP before returning, while Restart replays retained UAT,
+; queue, initdata, and RTKit state and requires fresh firmware magic and HELLO.
+; 0.1.239.0 answers the mandatory WDDM 2.0 display-driver caps extension with
+; an exact all-zero four-byte capability set. The unified adapter publishes a
+; display source, so refusing QAI type 16 made dxgkrnl reject the otherwise
+; successful hardware/display start with STATUS_DEVICE_CONFIGURATION_ERROR.
+; 0.1.240.0 isolates the fragment hang observed after successful desktop
+; startup by selecting the existing non-clustered T6020 render path while
+; retaining measured topology, paging, command streams, and display policy.
+DriverVer   = 08/12/2026,0.1.240.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -859,6 +1525,15 @@ AddReg = AppleAgxWddm_SoftwareDeviceSettings
 [AppleAgxWddm_SoftwareDeviceSettings]
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, AuroraD3D11Triton,AuroraD3D11Triton,AuroraD3D11Triton
 HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll,%13%\AuroraD3D11Triton.dll
+HKR,, VulkanDriverName,      %REG_SZ%,       %13%\asahi_d3dkmt_icd.json
+; Normal FULL mode owns DCP and must use AppleDisplay v3 direct scanout.
+; Set this to zero only for an explicit POST/inherited-framebuffer diagnostic
+; run; v27 diagnostics then report AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU.
+HKR, Parameters, EnableDcpTakeover, %REG_DWORD%, 1
+; Keep the new fixed-rate path at the stable 60 Hz milestone while the DCP
+; transport and sustained GPU desktop are qualified independently. Set to 1
+; only for an explicit 120 Hz A/B; missing and zero both fail closed to 60.
+HKR, Parameters, EnableFixed120Hz, %REG_DWORD%, 0
 ; UserModeDriverNameWow deliberately absent: no x86 UMD binary exists yet.
 ; See the correction block above; check-inf-umd-registration.py fails the
 ; build if this value names a file the package does not ship.
@@ -875,11 +1550,12 @@ HKR,, UserModeDriverName,    %REG_MULTI_SZ%, %13%\AuroraD3D11Triton.dll,%13%\Aur
 ; tests/check-inf-umd-registration.py fails the build if this default changes.
 HKR,, AgxwStartMode,         %REG_DWORD%,    2
 
-; The Vulkan loader requires a full manifest path in this machine-wide key.
-; The JSON and ICD are copied beside the registered D3D11 UMD in DriverStore;
-; the JSON therefore uses the relative path `.\vulkan_asahi.dll`. Elevated
-; applications ignore loader environment overrides, so this registration is
-; part of the package contract rather than a developer-shell convenience.
+; The Vulkan loader's primary hardware-driver discovery path is the
+; VulkanDriverName value above in this display devnode's Software key. Keep the
+; legacy machine-wide registration as a fallback for software/older-loader
+; discovery. Both values contain the full manifest path; the JSON and ICD are
+; copied beside the D3D11 UMD in DriverStore, so the JSON can safely use the
+; relative path `.\vulkan_asahi.dll`.
 [AppleAgxWddm_VulkanIcd]
 HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%13%\asahi_d3dkmt_icd.json",%REG_DWORD%,0
 
@@ -893,3 +1569,4 @@ AppleAgxWddm.SVCDESC     = "Apple AGX/DCP Full WDDM Miniport"
 
 REG_MULTI_SZ = 0x00010000
 REG_DWORD    = 0x00010001
+REG_SZ       = 0x00000000

@@ -11,13 +11,17 @@ expands each VidMm PTE into four native AGX entries.
 
 Keep the application's requested BO size, but reserve and bind the padded
 range. Make the fixed zero/scratch VAs occupy distinct 64 KiB slots and use a
-64 KiB Windows guard so unbind never overlaps a later VMA.
+64 KiB Windows guard so unbind never overlaps a later VMA.  Keep the fixed
+bookkeeping area, USC heap, and main heap on distinct 32 MiB UAT leaf-table
+boundaries as well: VidMm may demote an individual table to 4 KiB PTEs, and a
+demoted zero/scratch table must never force the render heaps off their native
+64 KiB WDDM / 16 KiB AGX path.
 ---
  src/asahi/lib/agx_abi.h           |  7 ++++++-
- src/asahi/lib/agx_device.c        |  4 ++++
+ src/asahi/lib/agx_device.c        | 23 +++++++++++++++++++++++
  src/asahi/lib/agx_device_d3dkmt.c | 23 +++++++++++++++++++++--
  src/asahi/lib/agx_va.c            | 10 +++++++++-
- 4 files changed, 40 insertions(+), 4 deletions(-)
+ 4 files changed, 59 insertions(+), 4 deletions(-)
 
 diff --git a/src/asahi/lib/agx_abi.h b/src/asahi/lib/agx_abi.h
 --- a/src/asahi/lib/agx_abi.h
@@ -70,6 +74,32 @@ diff --git a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
 +#endif
     // Put the USC heap at the bottom of the user address space, 4GiB aligned
     dev->shader_base =
+@@ -724,5 +728,24 @@ agx_open_device(void *memctx, struct agx_device *dev)
+    // Put the user heap after the USC heap
+    uint64_t user_start = dev->shader_base + shader_size;
+
++#ifdef _WIN32
++   /* One AGX leaf table covers 2048 native 16 KiB pages (32 MiB).  WDDM's
++    * 4 KiB/64 KiB choice is made at this table granularity, so isolate the
++    * fixed zero/scratch mappings from both long-lived render heaps. */
++   const uint64_t uat_leaf_span = UINT64_C(0x02000000);
++   if ((AGX_ZERO_PAGE_ADDRESS & (uat_leaf_span - 1)) != 0 ||
++       (dev->shader_base & (uat_leaf_span - 1)) != 0 ||
++       (user_start & (uat_leaf_span - 1)) != 0 ||
++       (AGX_ZERO_PAGE_ADDRESS / uat_leaf_span) ==
++          (dev->shader_base / uat_leaf_span) ||
++       (AGX_ZERO_PAGE_ADDRESS / uat_leaf_span) ==
++          (user_start / uat_leaf_span) ||
++       (dev->shader_base / uat_leaf_span) ==
++          (user_start / uat_leaf_span)) {
++      fprintf(stderr, "D3DKMT VA heaps do not occupy distinct UAT leaves\n");
++      return false;
++   }
++#endif
++
+    assert(dev->shader_base >= dev->params.vm_start);
+    assert(user_start < dev->params.vm_end);
+
 diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
 --- a/src/asahi/lib/agx_device_d3dkmt.c
 +++ b/src/asahi/lib/agx_device_d3dkmt.c

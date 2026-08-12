@@ -583,7 +583,7 @@ class NativeAicContractTests(unittest.TestCase):
 
         update_start = self.hv.index("static void hv_update_fiq(")
         update_end = self.hv.index(
-            "\n}\n\n#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH\nbool hv_native_aic_event_read",
+            "\n}\n\n#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH\nbool hv_native_aic_event_replay",
             update_start,
         )
         update = self.hv[update_start:update_end]
@@ -602,15 +602,21 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertNotIn("hv_write_hcr", native_tail)
         self.assertNotIn("hv_native_aic_route_hcr", native_tail)
 
-    def test_deferred_is_cleared_only_by_a_real_event_accept(self):
+    def test_deferred_is_cleared_only_by_a_real_or_reserved_event_accept(self):
         event_start = self.hv.index("bool hv_native_aic_event_read(")
         event_end = self.hv.index("static void hv_timer_reflect_guest_rearm(", event_start)
         event = self.hv[event_start:event_end]
         self.assertIn("if (raw_event != 0 && !reserved)", event)
         self.assertIn("native_irq_rearm_deferred[smp_id()] = false;", event)
+        reserved_start = event.index("if (reserved) {")
+        reserved_end = event.index("PERCPU(native_doorbell_posted) = false;", reserved_start)
+        self.assertIn(
+            "native_irq_rearm_deferred[smp_id()] = false;",
+            event[reserved_start:reserved_end],
+        )
         self.assertEqual(
             self.hv.count("native_irq_rearm_deferred[smp_id()] = false;"),
-            1,
+            2,
         )
 
     def test_timer_reflection_state_is_not_lost_by_status_polling(self):
@@ -634,23 +640,30 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertNotIn("hv_carrier_drain_pending", self.hv)
         update_start = self.hv.index("static void hv_update_fiq(")
         update_end = self.hv.index(
-            "\n}\n\n#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH\nbool hv_native_aic_event_read",
+            "\n}\n\n#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH\nbool hv_native_aic_event_replay",
             update_start,
         )
         update = self.hv[update_start:update_end]
-        self.assertEqual(update.count("hv_windows_repair_kpcr_x18(ctx);"), 1)
-        repair_start = self.hv.index("static void hv_windows_repair_kpcr_x18(")
-        repair_end = self.hv.index("enum hv_carrier_queue", repair_start)
-        repair = self.hv[repair_start:repair_end]
-        self.assertIn("ctx->regs[18] != 0 && PERCPU(carrier_stack_ready)", repair)
+        self.assertEqual(
+            update.count("hv_windows_update_carrier_readiness(ctx);"), 1
+        )
+        readiness_start = self.hv.index(
+            "static void hv_windows_update_carrier_readiness("
+        )
+        readiness_end = self.hv.index("enum hv_carrier_queue", readiness_start)
+        readiness = self.hv[readiness_start:readiness_end]
+        self.assertIn("ctx->regs[18] == 0 || PERCPU(carrier_stack_ready)", readiness)
+        self.assertNotIn("ctx->regs[18] = guest_pcr;", readiness)
 
     def test_carrier_stack_and_x18_diagnostics_do_not_use_uart_in_hot_paths(self):
-        repair_start = self.hv.index("static void hv_windows_repair_kpcr_x18(")
-        repair_end = self.hv.index("enum hv_carrier_queue", repair_start)
-        repair = self.hv[repair_start:repair_end]
-        self.assertNotIn("printf(", repair)
-        self.assertIn("HV_NATIVE_AIC_TRACE_STACK", repair)
-        self.assertIn("HV_NATIVE_AIC_TRACE_X18", repair)
+        readiness_start = self.hv.index(
+            "static void hv_windows_update_carrier_readiness("
+        )
+        readiness_end = self.hv.index("enum hv_carrier_queue", readiness_start)
+        readiness = self.hv[readiness_start:readiness_end]
+        self.assertNotIn("printf(", readiness)
+        self.assertIn("HV_NATIVE_AIC_TRACE_STACK", readiness)
+        self.assertNotIn("HV_NATIVE_AIC_TRACE_X18", readiness)
 
     def test_native_irq_fallback_releases_the_source_without_ack_or_vgic_injection(self):
         irq_start = self.hv.index("void hv_exc_irq(struct exc_info *ctx)")
@@ -688,12 +701,15 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertNotIn("return false;", native_cyc)
         self.assertIn("value |= CYC_OVRD_WFI_MODE(2);", cyc)
 
-        repair_start = self.hv.index("static void hv_windows_repair_kpcr_x18(")
-        repair_end = self.hv.index("enum hv_carrier_queue", repair_start)
-        repair = self.hv[repair_start:repair_end]
-        self.assertIn("mrs(TPIDR_EL1) & ~0xfffULL", repair)
-        self.assertIn("hv_translate(panic_stack - 8, false, true, NULL)", repair)
-        self.assertIn("if (ctx->regs[18] == 0)", repair)
+        readiness_start = self.hv.index(
+            "static void hv_windows_update_carrier_readiness("
+        )
+        readiness_end = self.hv.index("enum hv_carrier_queue", readiness_start)
+        readiness = self.hv[readiness_start:readiness_end]
+        self.assertIn("mrs(TPIDR_EL1) & ~0xfffULL", readiness)
+        self.assertIn("hv_translate(panic_stack - 8, false, true, NULL)", readiness)
+        self.assertIn("ctx->regs[18] == 0", readiness)
+        self.assertNotIn("ctx->regs[18] = guest_pcr;", readiness)
 
     def test_trace_context_keeps_the_x18_and_exception_registers_together(self):
         context_start = self.aic.index("void hv_native_aic_trace_context(")

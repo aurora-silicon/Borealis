@@ -59,6 +59,78 @@ static void test_j414s_native_timing(void)
     check(asi_disp_timing_vsync_ratio(&t, &num, &den) == ASI_DISP_OK, "ratio ok");
     check(num == 740490000u, "vsync numerator = pixel clock Hz");
     check(den == 3104u * 1988u, "vsync denominator = totals product");
+    check(asi_disp_timing_period_100ns(&t, &mhz) == ASI_DISP_OK,
+          "native 100ns period ok");
+    check(mhz == 83333u, "native timer period rounds to 8.3333 ms");
+}
+
+static void test_fixed_refresh_selection(void)
+{
+    struct asi_disp_timing t;
+    uint32_t refresh;
+    uint32_t period;
+
+    check(asi_disp_j414s_select_fixed_refresh(
+              false, false, false, 0u, &refresh) == ASI_DISP_OK &&
+              refresh == ASI_DISP_J414S_FALLBACK_REFRESH_HZ,
+          "POST path selects fixed 60 Hz fallback");
+    check(asi_disp_j414s_select_fixed_refresh(
+              true, false, false, ASI_DISP_J414S_FALLBACK_FPS_16_16,
+              &refresh) == ASI_DISP_OK &&
+              refresh == ASI_DISP_J414S_FALLBACK_REFRESH_HZ,
+          "DCP without dcpep stays fixed 60 Hz");
+    check(asi_disp_j414s_select_fixed_refresh(
+              true, true, false, ASI_DISP_J414S_FALLBACK_FPS_16_16,
+              &refresh) == ASI_DISP_OK &&
+              refresh == ASI_DISP_J414S_FALLBACK_REFRESH_HZ,
+          "default-disabled 120 gate keeps exact DCP 60 Hz");
+    check(asi_disp_j414s_select_fixed_refresh(
+              true, true, true, ASI_DISP_J414S_NATIVE_FPS_16_16,
+              &refresh) == ASI_DISP_OK &&
+              refresh == ASI_DISP_J414S_REFRESH_HZ,
+          "enabled gate plus DCP/dcpep exact timing selects 120 Hz");
+    check(asi_disp_j414s_select_fixed_refresh(
+              true, true, true, ASI_DISP_J414S_FALLBACK_FPS_16_16,
+              &refresh) == ASI_DISP_ERR_RANGE,
+          "enabled gate at 60 fails closed");
+    check(asi_disp_j414s_select_fixed_refresh(
+              true, true, false, ASI_DISP_J414S_NATIVE_FPS_16_16,
+              &refresh) == ASI_DISP_ERR_RANGE,
+          "disabled gate at 120 fails closed");
+    check(asi_disp_j414s_select_fixed_refresh(
+              true, true, true, ASI_DISP_J414S_NATIVE_FPS_16_16,
+              NULL) == ASI_DISP_ERR_ARGUMENT,
+          "fixed selection rejects NULL output");
+
+    check(asi_disp_timing_j414s_fixed(
+              ASI_DISP_J414S_FALLBACK_REFRESH_HZ, &t) == ASI_DISP_OK,
+          "fixed fallback timing builds");
+    check(t.pclk_10khz == 37024u, "fixed fallback pclk is EDID exact");
+    check(asi_disp_timing_period_100ns(&t, &period) == ASI_DISP_OK &&
+              period == 166669u,
+          "quantized EDID timing period remains measurable");
+    check(asi_disp_fixed_refresh_period_100ns(
+              ASI_DISP_J414S_FALLBACK_REFRESH_HZ, &period) == ASI_DISP_OK &&
+              period == 166667u,
+          "fixed 60 Hz mode period rounds to 16.6667 ms");
+    check(asi_disp_fixed_refresh_period_100ns(
+              ASI_DISP_J414S_REFRESH_HZ, &period) == ASI_DISP_OK &&
+              period == 83333u,
+          "fixed 120 Hz mode period rounds to 8.3333 ms");
+    check(asi_disp_fixed_refresh_period_100ns(0u, &period) ==
+              ASI_DISP_ERR_RANGE,
+          "fixed period rejects zero refresh");
+    check(asi_disp_fixed_refresh_period_100ns(60u, NULL) ==
+              ASI_DISP_ERR_ARGUMENT,
+          "fixed period rejects NULL output");
+    check(asi_disp_timing_j414s_fixed(90u, &t) == ASI_DISP_ERR_RANGE,
+          "arbitrary fixed rate rejected");
+    check(asi_disp_timing_period_100ns(NULL, &period) ==
+              ASI_DISP_ERR_ARGUMENT,
+          "period rejects NULL timing");
+    check(asi_disp_timing_j414s_fixed(
+              ASI_DISP_J414S_REFRESH_HZ, NULL) == ASI_DISP_ERR_ARGUMENT,
+          "fixed timing rejects NULL output");
 }
 
 static void test_timing_validation(void)
@@ -135,6 +207,7 @@ int main(void)
 {
     test_pinned_geometry();
     test_j414s_native_timing();
+    test_fixed_refresh_selection();
     test_timing_validation();
     test_fps_16_16();
     test_fb_validate();

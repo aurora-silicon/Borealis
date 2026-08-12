@@ -72,6 +72,14 @@ build_and_run agxw-bo-backing \
     "$root/../AppleAgxGpu/cores/agx-bo-backing-core/agx_bo_backing.c" \
     "$root/../AppleAgxGpu/cores/agx-bo-backing-core/test_agx_bo_backing.c"
 
+# TDR recovery is the exact Asahi fw_status halt/resume state machine. Keep its
+# exhaustive ordered-write and bounded-poll gate in the unified KMD suite even
+# though the WDK adapter itself is strict-cross-built below.
+build_and_run agxw-recovery \
+    -I "$root/../AppleAgxGpu/cores/agx-recovery-core" \
+    "$root/../AppleAgxGpu/cores/agx-recovery-core/agx_recovery.c" \
+    "$root/../AppleAgxGpu/cores/agx-recovery-core/test_agx_recovery.c"
+
 build_and_run agxw-resources \
     -I "$root/../AppleAgxGpu/cores/agx-resource-core" \
     -I "$root/../AppleDisplay" \
@@ -152,6 +160,37 @@ build_and_run agxw-submit \
     "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
     "$root/tests/AgxwSubmitTests.c"
 
+# WDDM may remove an index-zero cross-pipe barrier only after exact paired
+# Event-stamp, queue-record, slot-generation and scheduler-terminal proof.
+# This suite also materializes preserved/elided plans and pins ring order.
+build_and_run agxw-barrier-elision \
+    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    "$root/core/agxw_barrier_elision.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_owner.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
+    "$root/tests/AgxwBarrierElisionTests.c"
+
+# The WDDM-only fragment-attachment A/B is implemented at the shared
+# materializer seam. Exercise both the normal serializer and the opt-in
+# suppression mode against one parsed attachment-bearing render plan.
+build_and_run agxw-attachment-suppression \
+    -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submit_plan.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
+    "$root/../AppleAgxGpu/cores/agx-cmdstream-core/test_agx_submission_materialize.c"
+
 build_and_run agxw-completion \
     -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
     "$root/core/agxw_completion.c" \
@@ -176,6 +215,10 @@ build_and_run agxw-startmode \
     "$root/core/agxw_startmode.c" \
     "$root/tests/AgxwStartModeTests.c"
 
+build_and_run agxw-tdr-policy \
+    "$root/core/agxw_tdr_policy.c" \
+    "$root/tests/AgxwTdrPolicyTests.c"
+
 # INF gate. Catches structurally invalid registry data that is syntactically
 # fine -- see the script's header for the REG_MULTI_SZ bug it exists to prevent.
 python3 "$root/tests/check-inf-umd-registration.py"
@@ -183,8 +226,10 @@ python3 "$root/tests/check-render-package.py"
 python3 "$root/tests/check-interface-version.py"
 python3 "$root/tests/check-render-ddi-contract.py"
 python3 "$root/tests/check-allocation-shadow.py"
+python3 "$root/tests/check-submission-writeback.py"
 python3 "$root/tests/check-utm-render-parity.py"
 python3 "$root/tests/check-unified-display-ddi.py"
+python3 "$root/tests/check-direct-scanout-v3.py"
 python3 "$root/tests/check-appleagx-shared-core-parity.py"
 python3 "$root/tests/check-hardware-backend.py"
 python3 "$root/tests/check-paging-ddi.py"
@@ -193,9 +238,14 @@ python3 "$root/tests/check-memory-stage2.py"
 python3 "$root/tests/check-internal-context-ddi.py"
 python3 "$root/tests/check-va-interlock-context.py"
 python3 "$root/tests/check-submit-ddi.py"
+python3 "$root/tests/check-render-barrier-diagnostics.py"
+python3 "$root/tests/check-barrier-elision.py"
 python3 "$root/tests/check-queue-buffer-lifetime.py"
 python3 "$root/tests/check-completion-ddi.py"
 python3 "$root/tests/check-tdr-failstop.py"
+python3 "$root/tests/check-tdr-entry-persistence.py"
+python3 "$root/tests/check-tdr-restart.py"
+python3 "$root/tests/check-tdr-inplace-recovery.py"
 python3 "$root/tests/check-pnp-warm-restart.py"
 python3 "$root/tests/check-ddi-status-contract.py"
 python3 "$root/tests/check-escape-ddi.py"
@@ -392,6 +442,39 @@ if command -v clang >/dev/null 2>&1; then
         -fsanitize=address,undefined -fno-omit-frame-pointer \
         -I "$root/core" \
         -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        "$root/core/agxw_barrier_elision.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_owner.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
+        "$root/tests/AgxwBarrierElisionTests.c" \
+        -o "$out/agxw-barrier-elision-sanitize"
+    "$out/agxw-barrier-elision-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_materialize.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_bindings.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submission_memory.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_submit_plan.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_compute_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_render_work.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_event_backing.c" \
+        "$root/../AppleAgxGpu/cores/agx-cmdstream-core/test_agx_submission_materialize.c" \
+        -o "$out/agxw-attachment-suppression-sanitize"
+    "$out/agxw-attachment-suppression-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        -I "$root/../AppleAgxGpu/cores/agx-cmdstream-core" \
         "$root/core/agxw_completion.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_cmdstream.c" \
         "$root/../AppleAgxGpu/cores/agx-cmdstream-core/agx_queue.c" \
@@ -424,4 +507,12 @@ if command -v clang >/dev/null 2>&1; then
         "$root/core/agxw_startmode.c" "$root/tests/AgxwStartModeTests.c" \
         -o "$out/agxw-startmode-sanitize"
     "$out/agxw-startmode-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        "$root/core/agxw_tdr_policy.c" \
+        "$root/tests/AgxwTdrPolicyTests.c" \
+        -o "$out/agxw-tdr-policy-sanitize"
+    "$out/agxw-tdr-policy-sanitize"
 fi

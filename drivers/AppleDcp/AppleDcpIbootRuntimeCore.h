@@ -93,6 +93,18 @@ int asi_dcp_iboot_runtime_command(
     const uint8_t *request, size_t request_size, uint8_t *response,
     size_t response_capacity, size_t *response_size);
 
+/*
+ * Execute a write-only iBoot command.  Apple's disp0 service normally
+ * reports these as a successful EPIC descriptor with rxlen == 0 (the
+ * behavior accepted by m1n1's afk_epic_command).  Some firmware revisions
+ * instead return the optional eight-byte { op, total_length } iBoot header;
+ * that form is accepted only when it names expected_op and total_length is
+ * exactly ASI_DCP_IB_RXHDR_SIZE.  Any body is a protocol error.
+ */
+int asi_dcp_iboot_runtime_command_no_response(
+    struct asi_dcp_iboot_runtime *runtime, uint32_t expected_op,
+    const uint8_t *request, size_t request_size);
+
 /* Call only after AFK shutdown acknowledgement or a proven DCP quiesce. */
 int asi_dcp_iboot_runtime_mark_firmware_quiesced(
     struct asi_dcp_iboot_runtime *runtime);

@@ -1,4 +1,5 @@
 import json
+import inspect
 import tempfile
 import threading
 import unittest
@@ -23,6 +24,12 @@ def _cpu(cpu_id, *symbols, pc=None, registers=None):
 
 
 class HvBugcheckClassifierTests(unittest.TestCase):
+    def test_background_monitor_never_interrupts_unreachable_guest(self):
+        source = inspect.getsource(AuroraService._monitor_hv_bugchecks)
+        self.assertNotIn("_check_hv_bugcheck_once", source)
+        self.assertNotIn("win_cpu_states", source)
+        self.assertIn("unreachable-passive", source)
+
     def ipi_watchdog_dump_failure_sample(self):
         return {
             "cpus": [

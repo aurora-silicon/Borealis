@@ -1,0 +1,395 @@
+From 8c10d8b58f8a2b269c3d5369df2d29ef8aeb6ebc Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <drivers@aurorasilicon.invalid>
+Date: Wed, 12 Aug 2026 08:15:00 -0400
+Subject: [PATCH] asahi/win: guard immutable USC policy at the D3DKMT boundary
+
+The first Honeykrisp zero-page bind was observed reaching BuildPagingBuffer
+with AGXW_VAPROT_USC even though 0x100000000 is below the production USC heap.
+The staged translator cannot produce that combination from its initialized
+policy, so treat any disagreement between the two independently stored bounds
+as process corruption and stop before entering dxgkrnl.
+
+Rebuild a caller-local bind policy from agx_device::shader_base, require the
+winsys copy to match, and validate the fully materialized operation array again
+under the winsys lock immediately before D3DKMTUpdateGpuVirtualAddress.  An
+executable mapping below the first legal production USC base is an independent
+hard failure even if future translator changes accidentally agree with it.
+
+On failure, emit one bounded record through stderr and OutputDebugString and
+best-effort append it to ProgramData.  This preserves the policy, bind and
+operation values across a DWM restart while returning EIO instead of allowing
+an invalid paging callback to bugcheck the machine.
+---
+ src/asahi/lib/agx_d3dkmt_core.c       | 64 ++++++++++++++++++++++
+ src/asahi/lib/agx_d3dkmt_core.h       | 32 +++++++++++
+ src/asahi/lib/agx_d3dkmt_core_tests.c | 76 +++++++++++++++++++++++++++
+ src/asahi/lib/agx_device_d3dkmt.c     | 99 +++++++++++++++++++++++++++++++++--
+ 4 files changed, 268 insertions(+), 3 deletions(-)
+
+diff --git a/src/asahi/lib/agx_d3dkmt_core.c b/src/asahi/lib/agx_d3dkmt_core.c
+index bb81f88..04587eb 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -288,6 +288,70 @@ agx_d3dkmt_translate_binds(const struct agx_d3dkmt_bind *binds, uint32_t count,
+    return AGX_D3DKMT_OK;
+ }
+ 
++int
++agx_d3dkmt_bind_policy(uint64_t shader_base,
++                       const struct agx_d3dkmt_policy *runtime,
++                       struct agx_d3dkmt_policy *out)
++{
++   if (runtime == NULL || out == NULL ||
++       shader_base < AGX_D3DKMT_USC_MIN_BASE ||
++       (shader_base & (AGX_D3DKMT_USC_ALIGNMENT - 1)) != 0 ||
++       shader_base > UINT64_MAX - AGX_D3DKMT_USC_SIZE ||
++       !agxw_va_range_is_user(shader_base, AGX_D3DKMT_USC_SIZE) ||
++       runtime->usc_base != shader_base ||
++       runtime->usc_size != AGX_D3DKMT_USC_SIZE)
++      return AGX_D3DKMT_ERR_INVAL;
++
++   *out = *runtime;
++   /* Deliberately source the executable bounds from the independently stored
++    * agx_device field, even after proving the winsys copy agrees. */
++   out->usc_base = shader_base;
++   out->usc_size = AGX_D3DKMT_USC_SIZE;
++   return AGX_D3DKMT_OK;
++}
++
++int
++agx_d3dkmt_validate_translated_binds(
++   const struct agx_d3dkmt_bind *binds, uint32_t count,
++   const struct agx_d3dkmt_policy *policy,
++   const struct agx_kmt_updategpuva_op *ops, uint32_t op_count)
++{
++   if (policy == NULL || op_count != count ||
++       (count > 0 && (binds == NULL || ops == NULL)))
++      return AGX_D3DKMT_ERR_INVAL;
++
++   for (uint32_t i = 0; i < count; ++i) {
++      struct agx_kmt_updategpuva_op expected;
++      if (translate_one(&binds[i], policy, &expected) != AGX_D3DKMT_OK ||
++          memcmp(&expected, &ops[i], sizeof(expected)) != 0)
++         return AGX_D3DKMT_ERR_INVAL;
++
++      if (ops[i].OperationType == AGX_KMT_UPDATEGPUVA_MAP_PROTECT) {
++         const bool usc =
++            (ops[i].MapProtect.DriverProtection & AGXW_VAPROT_USC) != 0;
++         const bool execute =
++            (ops[i].MapProtect.Protection.Value &
++             AGX_KMT_GPUVA_PROT_EXECUTE) != 0;
++         const bool write =
++            (ops[i].MapProtect.Protection.Value &
++             AGX_KMT_GPUVA_PROT_WRITE) != 0;
++
++         /* An executable classification below the first legal production
++          * USC base is never recoverable.  Refuse it independently of the
++          * policy comparison above so this remains a hard tripwire if the
++          * translator is changed later. */
++         if (usc &&
++             (ops[i].MapProtect.BaseAddress < AGX_D3DKMT_USC_MIN_BASE ||
++              !execute || write))
++            return AGX_D3DKMT_ERR_INVAL;
++         if (!usc && execute)
++            return AGX_D3DKMT_ERR_INVAL;
++      }
++   }
++
++   return AGX_D3DKMT_OK;
++}
++
+ uint32_t
+ agx_d3dkmt_va_split_carveout(uint64_t base, uint64_t size,
+                              struct agx_d3dkmt_va_range out[2])
+diff --git a/src/asahi/lib/agx_d3dkmt_core.h b/src/asahi/lib/agx_d3dkmt_core.h
+index fcd78b5..cd0c569 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.h
++++ b/src/asahi/lib/agx_d3dkmt_core.h
+@@ -58,6 +58,17 @@ extern "C" {
+  * pages. Keep that distinction at the D3DKMT boundary. */
+ #define AGX_D3DKMT_RESERVATION_GRANULARITY UINT64_C(0x10000)
+ 
++/*
++ * Honeykrisp reserves the first 64 GiB for robust zero-extended indexing and
++ * the following 16 KiB for its fixed printf buffer.  The executable heap is
++ * therefore the next 4 GiB-aligned window.  Keep these invariants in the
++ * Windows-free core so a corrupted runtime policy can be rejected before it
++ * becomes DriverProtection metadata consumed by VidMm.
++ */
++#define AGX_D3DKMT_USC_ALIGNMENT UINT64_C(0x100000000)
++#define AGX_D3DKMT_USC_SIZE      UINT64_C(0x100000000)
++#define AGX_D3DKMT_USC_MIN_BASE  UINT64_C(0x1100000000)
++
+ /*
+  * Runtime policy: contract answers that may legitimately differ per adapter or
+  * per contract revision, kept out of the call sites so reconciling them is a
+@@ -278,6 +289,27 @@ int agx_d3dkmt_translate_binds(const struct agx_d3dkmt_bind *binds,
+                                struct agx_kmt_updategpuva_op *out,
+                                uint32_t out_capacity, uint32_t *out_count);
+ 
++/*
++ * Rebuild the bind-time executable policy from agx_device::shader_base and
++ * require the long-lived winsys copy to agree exactly.  The returned object
++ * is a caller-local snapshot: translation never trusts mutable USC bounds
++ * directly out of the winsys.
++ */
++int agx_d3dkmt_bind_policy(uint64_t shader_base,
++                           const struct agx_d3dkmt_policy *runtime,
++                           struct agx_d3dkmt_policy *out);
++
++/*
++ * Last-boundary validation for the exact operation array handed to
++ * D3DKMTUpdateGpuVirtualAddress.  It catches mutation, stale stack contents,
++ * and any USC bit outside the immutable production window before dxgkrnl can
++ * turn a malformed request into a paging callback.
++ */
++int agx_d3dkmt_validate_translated_binds(
++   const struct agx_d3dkmt_bind *binds, uint32_t count,
++   const struct agx_d3dkmt_policy *policy,
++   const struct agx_kmt_updategpuva_op *ops, uint32_t op_count);
++
+ /* -------------------------------------------------------------------------
+  * 2b. The user VA window is not contiguous.
+  *
+diff --git a/src/asahi/lib/agx_d3dkmt_core_tests.c b/src/asahi/lib/agx_d3dkmt_core_tests.c
+index 56948e1..1a95e58 100644
+--- a/src/asahi/lib/agx_d3dkmt_core_tests.c
++++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
+@@ -392,6 +392,81 @@ test_bind_write_only_and_usc(void)
+    CHECK(!(ops[0].MapProtect.DriverProtection & AGXW_VAPROT_USC));
+ }
+ 
++static void
++test_production_bind_policy_guard(void)
++{
++   struct agx_d3dkmt_policy runtime = agx_d3dkmt_policy_default();
++   struct agx_d3dkmt_policy immutable;
++   struct agx_kmt_updategpuva_op op;
++   uint32_t n = 0;
++
++   runtime.usc_base = AGX_D3DKMT_USC_MIN_BASE;
++   runtime.usc_size = AGX_D3DKMT_USC_SIZE;
++   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, &runtime, &immutable),
++            AGX_D3DKMT_OK);
++   CHECK_EQ(immutable.usc_base, AGX_D3DKMT_USC_MIN_BASE);
++   CHECK_EQ(immutable.usc_size, AGX_D3DKMT_USC_SIZE);
++
++   /* This is the exact production zero-page envelope after Windows pads the
++    * native 16 KiB request to one 64 KiB VidMm page. */
++   struct agx_d3dkmt_bind zero = {
++      .flags = AGX_D3DKMT_BIND_READ,
++      .kmt_handle = 7,
++      .range = AGX_D3DKMT_RESERVATION_GRANULARITY,
++      .addr = UINT64_C(0x100000000),
++   };
++   CHECK_EQ(agx_d3dkmt_translate_binds(&zero, 1, &immutable, &op, 1, &n),
++            AGX_D3DKMT_OK);
++   CHECK_EQ(n, 1);
++   CHECK_EQ(op.MapProtect.DriverProtection, 0);
++   CHECK_EQ(op.MapProtect.Protection.Value, 0);
++   CHECK_EQ(agx_d3dkmt_validate_translated_binds(
++               &zero, 1, &immutable, &op, 1),
++            AGX_D3DKMT_OK);
++
++   /* Reproduce the impossible callback shape from the 0x10e/0xb capture.
++    * It must die in userspace before D3DKMTUpdateGpuVirtualAddress. */
++   op.MapProtect.DriverProtection = AGXW_VAPROT_USC;
++   CHECK_EQ(agx_d3dkmt_validate_translated_binds(
++               &zero, 1, &immutable, &op, 1),
++            AGX_D3DKMT_ERR_INVAL);
++   op.MapProtect.Protection.Value = AGX_KMT_GPUVA_PROT_EXECUTE;
++   CHECK_EQ(agx_d3dkmt_validate_translated_binds(
++               &zero, 1, &immutable, &op, 1),
++            AGX_D3DKMT_ERR_INVAL);
++
++   /* A corrupt winsys policy cannot move the executable window onto the
++    * fixed zero page, even if its base and size are internally consistent. */
++   struct agx_d3dkmt_policy corrupt = runtime;
++   corrupt.usc_base = UINT64_C(0x100000000);
++   CHECK_EQ(agx_d3dkmt_bind_policy(corrupt.usc_base, &corrupt, &immutable),
++            AGX_D3DKMT_ERR_INVAL);
++   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, &corrupt, &immutable),
++            AGX_D3DKMT_ERR_INVAL);
++   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base + AGXW_PAGE_SIZE,
++                                   &runtime, &immutable),
++            AGX_D3DKMT_ERR_INVAL);
++
++   /* The first legal production USC mapping remains RX and passes the final
++    * operation-array validation. */
++   struct agx_d3dkmt_bind usc = {
++      .flags = AGX_D3DKMT_BIND_READ | AGX_D3DKMT_BIND_WRITE,
++      .kmt_handle = 8,
++      .range = AGX_D3DKMT_RESERVATION_GRANULARITY,
++      .addr = runtime.usc_base,
++   };
++   CHECK_EQ(agx_d3dkmt_bind_policy(runtime.usc_base, &runtime, &immutable),
++            AGX_D3DKMT_OK);
++   CHECK_EQ(agx_d3dkmt_translate_binds(&usc, 1, &immutable, &op, 1, &n),
++            AGX_D3DKMT_OK);
++   CHECK(op.MapProtect.DriverProtection & AGXW_VAPROT_USC);
++   CHECK(op.MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_EXECUTE);
++   CHECK(!(op.MapProtect.Protection.Value & AGX_KMT_GPUVA_PROT_WRITE));
++   CHECK_EQ(agx_d3dkmt_validate_translated_binds(
++               &usc, 1, &immutable, &op, 1),
++            AGX_D3DKMT_OK);
++}
++
+ static void
+ test_bind_rejects_kernel_carveout(void)
+ {
+@@ -918,6 +993,7 @@ main(void)
+    test_bind_alignment_is_rejected();
+    test_bind_single_page_is_one_op();
+    test_bind_write_only_and_usc();
++   test_production_bind_policy_guard();
+    test_bind_rejects_kernel_carveout();
+    test_va_split_carveout();
+    test_bind_sizing_and_overflow();
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index ee099a8..e6fda2d 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -758,6 +758,80 @@ agx_d3dkmt_bo_export_external(
+  * ------------------------------------------------------------------------- */
+ static bool enum_log_enabled(void);
+ 
++/*
++ * This path runs only for an invariant that would otherwise cross into VidMm
++ * and can bugcheck the machine.  Emit the same bounded record to stderr and
++ * OutputDebugString, then best-effort append the first failure in a process
++ * to ProgramData.  The file is intentionally fixed and append-only so a DWM
++ * failure remains inspectable after that process is restarted.
++ */
++static void
++d3dkmt_gpuva_guard_report(const char *reason, const struct agx_device *dev,
++                          const struct agx_d3dkmt_winsys *ws,
++                          const struct agx_d3dkmt_bind *binds,
++                          uint32_t bind_count,
++                          const struct agx_kmt_updategpuva_op *ops,
++                          uint32_t op_count)
++{
++   static volatile LONG persisted;
++   const struct agx_d3dkmt_bind *bind = bind_count > 0 ? &binds[0] : NULL;
++   const struct agx_kmt_updategpuva_op *op = op_count > 0 ? &ops[0] : NULL;
++   SYSTEMTIME now;
++   char message[1024];
++
++   GetSystemTime(&now);
++   int length = snprintf(
++      message, sizeof(message),
++      "NTAGX_GPUVA_GUARD utc=%04u-%02u-%02uT%02u:%02u:%02u.%03uZ "
++      "pid=%lu tid=%lu reason=%s shader=0x%llx policy_base=0x%llx "
++      "policy_size=0x%llx binds=%u bind0_addr=0x%llx "
++      "bind0_range=0x%llx bind0_flags=0x%x ops=%u op0_type=%d "
++      "op0_base=0x%llx op0_size=0x%llx op0_prot=0x%llx "
++      "op0_driver=0x%llx\n",
++      (unsigned)now.wYear, (unsigned)now.wMonth, (unsigned)now.wDay,
++      (unsigned)now.wHour, (unsigned)now.wMinute, (unsigned)now.wSecond,
++      (unsigned)now.wMilliseconds, (unsigned long)GetCurrentProcessId(),
++      (unsigned long)GetCurrentThreadId(), reason,
++      (unsigned long long)(dev ? dev->shader_base : 0),
++      (unsigned long long)(ws ? ws->policy.usc_base : 0),
++      (unsigned long long)(ws ? ws->policy.usc_size : 0), bind_count,
++      (unsigned long long)(bind ? bind->addr : 0),
++      (unsigned long long)(bind ? bind->range : 0), bind ? bind->flags : 0,
++      op_count, op ? op->OperationType : -1,
++      (unsigned long long)(op ? op->MapProtect.BaseAddress : 0),
++      (unsigned long long)(op ? op->MapProtect.SizeInBytes : 0),
++      (unsigned long long)(op ? op->MapProtect.Protection.Value : 0),
++      (unsigned long long)(op ? op->MapProtect.DriverProtection : 0));
++   if (length < 0)
++      return;
++
++   const DWORD bytes =
++      (DWORD)MIN2((size_t)length, sizeof(message) - (size_t)1);
++   fputs(message, stderr);
++   OutputDebugStringA(message);
++
++   if (InterlockedCompareExchange(&persisted, 1, 0) != 0)
++      return;
++
++   const char directory[] = "C:\\ProgramData\\AuroraSilicon";
++   const char path[] =
++      "C:\\ProgramData\\AuroraSilicon\\honeykrisp-gpuva-guard.log";
++   if (!CreateDirectoryA(directory, NULL) &&
++       GetLastError() != ERROR_ALREADY_EXISTS)
++      return;
++
++   HANDLE file = CreateFileA(path, FILE_APPEND_DATA,
++                             FILE_SHARE_READ | FILE_SHARE_WRITE |
++                                FILE_SHARE_DELETE,
++                             NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++   if (file == INVALID_HANDLE_VALUE)
++      return;
++
++   DWORD written;
++   (void)WriteFile(file, message, bytes, &written, NULL);
++   CloseHandle(file);
++}
++
+ static int
+ d3dkmt_va_update_init(struct agx_d3dkmt_winsys *ws)
+ {
+@@ -835,6 +909,7 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+                uint32_t count)
+ {
+    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
++   struct agx_d3dkmt_policy bind_policy;
+    struct agx_d3dkmt_bind stack_binds[8];
+    struct agx_kmt_updategpuva_op stack_ops[16];
+    struct agx_d3dkmt_bind *binds = stack_binds;
+@@ -877,8 +952,15 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+    }
+    simple_mtx_unlock(&ws->lock);
+ 
+-   if (agx_d3dkmt_translate_binds(binds, count, &ws->policy, NULL, 0, &nops) !=
++   if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy, &bind_policy) !=
+        AGX_D3DKMT_OK) {
++      d3dkmt_gpuva_guard_report("policy", dev, ws, binds, count, NULL, 0);
++      errno = EIO;
++      goto out;
++   }
++
++   if (agx_d3dkmt_translate_binds(binds, count, &bind_policy, NULL, 0,
++                                  &nops) != AGX_D3DKMT_OK) {
+       errno = EINVAL;
+       goto out;
+    }
+@@ -891,7 +973,7 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+       }
+    }
+ 
+-   if (agx_d3dkmt_translate_binds(binds, count, &ws->policy, uops, nops,
++   if (agx_d3dkmt_translate_binds(binds, count, &bind_policy, uops, nops,
+                                   &nops) != AGX_D3DKMT_OK) {
+       errno = EINVAL;
+       goto out;
+@@ -905,6 +987,17 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+     * the synchronous contract rather than push asynchrony up into Honeykrisp.
+     */
+    simple_mtx_lock(&ws->lock);
++   struct agx_d3dkmt_policy submit_policy;
++   if (agx_d3dkmt_bind_policy(dev->shader_base, &ws->policy,
++                              &submit_policy) != AGX_D3DKMT_OK ||
++       agx_d3dkmt_validate_translated_binds(
++          binds, count, &submit_policy, uops, nops) != AGX_D3DKMT_OK) {
++      simple_mtx_unlock(&ws->lock);
++      d3dkmt_gpuva_guard_report("pre-submit", dev, ws, binds, count, uops,
++                                nops);
++      errno = EIO;
++      goto out;
++   }
+    if (ws->device_lost || ws->va_context == 0 || ws->va_fence == 0 ||
+        ws->va_fence_next == UINT64_MAX) {
+       simple_mtx_unlock(&ws->lock);
+@@ -1715,7 +1808,7 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
+     * window is knowable.
+     */
+    ws->policy.usc_base = dev->shader_base;
+-   ws->policy.usc_size = 0x100000000ull;
++   ws->policy.usc_size = AGX_D3DKMT_USC_SIZE;
+ 
+    /* UpdateGpuVirtualAddress is defined against a real rendering context and
+     * its monitored fence. Establish that interlock after the VA reservations
+-- 
+2.50.1

@@ -107,7 +107,6 @@ require("return FALSE;" in stop and "return TRUE;" in stop,
 for callback in (
     "AgxwSetPowerState",
     "AgxwResetFromTimeout",
-    "AgxwRestartFromTimeout",
 ):
     body = function(callback)
     require("AgxwQuiesceGpuDmaFailStop" in body,
@@ -119,11 +118,24 @@ for callback in (
     require("STATUS_NOT_IMPLEMENTED" not in body,
             f"{callback} is still a refusal stub")
 
-for callback in ("AgxwResetFromTimeout", "AgxwRestartFromTimeout"):
-    body = function(callback)
-    require(body.index("AgxwQuiesceGpuDmaFailStop") <
-            body.index("AgxwPersistTdrPagingDiagnostics"),
-            f"{callback} persists diagnostics before reset reaches no-DMA state")
+reset = function("AgxwResetFromTimeout")
+require(reset.index("AgxwQuiesceGpuDmaFailStop") <
+        reset.rindex("AgxwPersistTdrPagingDiagnostics"),
+        "ResetFromTimeout lacks final diagnostics after reaching no-DMA state")
+
+restart = function("AgxwRestartFromTimeout")
+require("AgxwRestartRetainedGpuEpoch" in restart and
+        restart.index("AgxwRestartRetainedGpuEpoch") <
+        restart.rindex("AgxwPersistTdrPagingDiagnostics") <
+        restart.index("return status;"),
+        "RestartFromTimeout does not durably report the retained restart result")
+require("return STATUS_SUCCESS;" not in restart and
+        "STATUS_NOT_IMPLEMENTED" not in restart,
+        "RestartFromTimeout still masks failure or refuses restart")
+
+restart_epoch = function("AgxwRestartRetainedGpuEpoch")
+require("AgxwQuiesceGpuDmaFailStop" in restart_epoch,
+        "retained restart bypasses the verified DMA stop")
 
 persist = function("AgxwPersistTdrPagingDiagnostics")
 for token in (

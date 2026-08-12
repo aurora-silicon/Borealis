@@ -408,6 +408,7 @@ class AuroraService:
             "usb4.preflight", "usb4.status", "usb4.abort", "usb4.ladder",
             "hv.status", "hv.methods", "hv.call", "hv.eval", "hv.pause", "hv.continue", "hv.exit", "hv.reboot",
             "windows.status", "windows.ping", "windows.agent", "windows.agent.update", "windows.bluetooth", "windows.ps", "windows.run", "windows.shutdown", "windows.push", "windows.pull",
+            "windows.recovery.ping", "windows.recovery.info", "windows.recovery.run", "windows.recovery.ps",
             "windows.diagnostics", "windows.debug", "windows.kd.start", "windows.kd.stop", "windows.kd.status", "windows.kd.decode",
             "windbg.start", "windbg.stop", "windbg.status", "windbg.exec", "windbg.break", "windbg.continue", "windbg.events",
             "vdm.status", "vdm.request",
@@ -530,6 +531,27 @@ class AuroraService:
 
     def dispatch(self, method: str, params: dict):
         params = decode_typed(params)
+        if method == "boot.start":
+            # A retry after a client-side socket timeout must be a cheap,
+            # read-only lookup even when source changed while the launcher was
+            # running.  Doing this before the reload gate also prevents an
+            # identical retry from trying to retire the daemon that owns the
+            # active boot.
+            requested_m1n1, requested_mu = self._requested_boot_artifacts(params)
+            winpe_image, winpe_image_sha256 = self._requested_winpe_image(params)
+            active = self.boot.matching_active_start(
+                self._safe_profile(params),
+                m1n1_artifacts=requested_m1n1,
+                mu_artifacts=requested_mu,
+                winpe_image=winpe_image,
+                winpe_image_sha256=winpe_image_sha256,
+                usb3_right=params.get("usb3_right"),
+                usb3_left=params.get("usb3_left", False),
+                usb4_left=params.get("usb4_left", False),
+                gpu_initdata=params.get("gpu_initdata", False),
+            )
+            if active is not None:
+                return active
         if method in {
             "boot.validate", "boot.prepare", "boot.start", "boot.run",
             "mu.build", "m1n1.build", "windbg.start",
@@ -625,6 +647,20 @@ class AuroraService:
         if method == "windows.run":
             return self.windows.command(
                 params["command"], transport=params.get("transport", "auto")
+            )
+        if method.startswith("windows.recovery."):
+            recovery_verb = {
+                "windows.recovery.ping": "PING",
+                "windows.recovery.info": "INFO",
+                "windows.recovery.run": "CMD",
+                "windows.recovery.ps": "PS",
+            }.get(method)
+            if recovery_verb is None:
+                raise ValueError(f"unknown WinPE recovery method {method!r}")
+            return self.serial.winpe_call(
+                Path(params["key_file"]), recovery_verb,
+                params.get("command", ""),
+                timeout=float(params.get("timeout", 150)),
             )
         if method == "windows.shutdown":
             self.events.publish("windows.shutdown.requesting", {"mode": "full"})
@@ -925,15 +961,20 @@ class AuroraService:
                     last_error=error, passive_failures=failures,
                     signal="ssh-tcp",
                 )
-                if failures >= 3 and now - self._hv_monitor_last_cpu_sample >= 30:
-                    self._hv_monitor_last_cpu_sample = now
-                    verdict = self._check_hv_bugcheck_once()
-                    if verdict is None:
-                        self._set_hv_monitor_status(
-                            state="unreachable-not-bugcheck", last_check=time.time(),
-                            last_error=error, passive_failures=failures,
-                            last_cpu_sample=now,
-                        )
+                # Never interrupt a running guest merely because SSH is not
+                # reachable.  Early Windows boot legitimately has no SSH for
+                # minutes, and the old corroboration path stopped every CPU
+                # for a stack walk after three failed probes, then repeated the
+                # stop every 30 seconds.  That debugger traffic materially
+                # delayed boot and looked exactly like a spontaneous guest
+                # breakpoint.  Fault-driven pauses remain fully preserved and
+                # can be decoded explicitly; passive liveness monitoring must
+                # stay passive.
+                self._set_hv_monitor_status(
+                    state="unreachable-passive", last_check=now,
+                    last_error=error, passive_failures=failures,
+                    signal="ssh-tcp",
+                )
             except Exception as exc:
                 self._set_hv_monitor_status(
                     state="unavailable", last_check=time.time(),
@@ -1079,7 +1120,31 @@ class AuroraService:
                     "error": f"{type(probe_error).__name__}: {probe_error}",
                     "m1n1": status,
                 }, level="warning")
-        if status.get("state") in ("suspended", "external-owner"):
+        if status.get("state") == "suspended":
+            boot = self.boot.status()
+            owners = status.get("external_owners", [])
+            if not owners and boot.get("state") in ("idle", "finished"):
+                # A launcher always resumes this manager in its drain-finally,
+                # but a daemon/client interruption used to strand the bit.
+                # Recover that software-only state locally before escalating
+                # to a physical VDM reboot.
+                self.m1n1.resume()
+                self.events.publish("boot.recovery.resume-stale-suspension", {
+                    "boot": boot, "m1n1": status,
+                }, level="warning")
+                try:
+                    self.m1n1.wait_connected(5)
+                    self.m1n1.probe()
+                    return
+                except Exception:
+                    status = self.m1n1.status()
+            else:
+                raise BusyError(
+                    "resident m1n1 is intentionally suspended by an active "
+                    f"launcher: boot={boot.get('state')} "
+                    f"owners={owners}"
+                )
+        if status.get("state") == "external-owner":
             raise BusyError(
                 "resident m1n1 proxy is not available for boot: "
                 f"state={status.get('state')} owners={status.get('external_owners', [])}"

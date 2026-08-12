@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENTRY = (ROOT / "km" / "AppleAgxWddm.c").read_text(encoding="utf-8")
 DISPLAY = (ROOT / "km" / "AppleAgxWddmDisplay.c").read_text(encoding="utf-8")
 MEMORY = (ROOT / "km" / "AppleAgxWddmMemory.c").read_text(encoding="utf-8")
+CAPS = (ROOT / "km" / "AppleAgxWddmCaps.c").read_text(encoding="utf-8")
 HEADER = (ROOT / "km" / "AppleAgxWddm.h").read_text(encoding="utf-8")
 RESOURCES = (ROOT / "core" / "agxw_resources.c").read_text(encoding="utf-8")
 DISPLAY_LIBRARY = (ROOT.parent / "AppleDisplay" / "AppleDisplay.c").read_text(
@@ -20,6 +21,15 @@ DISPLAY_HEADER = (ROOT.parent / "AppleDisplay" / "AppleDisplay.h").read_text(
 DISPLAY_LIBRARY_HEADER = (
     ROOT.parent / "AppleDisplay" / "AppleDisplayLibrary.h"
 ).read_text(encoding="utf-8")
+DISPLAY_RTKIT = (
+    ROOT.parent / "AppleDisplay" / "AppleDisplayRtkitPlatform.c"
+).read_text(encoding="utf-8")
+DCPEP_RUNTIME = (
+    ROOT.parent / "AppleDcp" / "AppleDcpDcpepRuntimeCore.c"
+).read_text(encoding="utf-8")
+DCPEP_RUNTIME_HEADER = (
+    ROOT.parent / "AppleDcp" / "AppleDcpDcpepRuntimeCore.h"
+).read_text(encoding="utf-8")
 
 
 def require(condition: bool, message: str) -> None:
@@ -28,6 +38,17 @@ def require(condition: bool, message: str) -> None:
 
 
 checks = 0
+
+for token in (
+    "caps->PresentationCaps.AlignmentShift = 2;",
+    "caps->PresentationCaps.MaxTextureWidthShift = 1;",
+    "caps->PresentationCaps.MaxTextureHeightShift = 0;",
+):
+    require(token in CAPS, f"native presentation caps omit {token}")
+    checks += 1
+require("DriverSupportsCddDwmInterop" not in CAPS,
+        "driver claims the unimplemented CDD/DWM copy-present contract")
+checks += 1
 
 for token in (
     "APPLE_DISPLAY_DEVICE Display;",
@@ -127,13 +148,25 @@ checks += 1
 # WDDM1.2 device, but live full-WDDM2 dxgkrnl rejects it even as the only mode
 # with INVALID_FREQUENCY. Keep the single explicit timing accepted by WDDM2;
 # the monitor set carries the identical signal.
+signal_fill = DISPLAY_LIBRARY[
+    DISPLAY_LIBRARY.index("static VOID AppleDisplayFillSignalInfo"):
+    DISPLAY_LIBRARY.index("static BOOLEAN AppleDisplaySourceModeMatches")
+]
+require("ASI_DISP_J414S_REFRESH_HZ" in signal_fill and
+        "T->pclk_10khz * 10000ull" in signal_fill and
+        "T->hactive + (ULONG)T->hblank" in signal_fill and
+        "T->vactive + (ULONG)T->vblank" in signal_fill and
+        signal_fill.count("AppleDisplayGcdUlong") == 2 and
+        "hactive * (ULONGLONG)T->vactive" not in signal_fill,
+        "target signal is not the canonical EDID/DCP raster")
+checks += 1
 target_match = DISPLAY_LIBRARY[
     DISPLAY_LIBRARY.index("static BOOLEAN AppleDisplayTargetModeMatches"):
     DISPLAY_LIBRARY.index("static NTSTATUS AppleDisplayValidatePath")
 ]
 target_add = DISPLAY_LIBRARY[
-    DISPLAY_LIBRARY.index("static NTSTATUS AppleDisplayAddSingleTargetMode"):
-    DISPLAY_LIBRARY.index("static BOOLEAN AppleDisplaySourceModeSetWasConsumed")
+    DISPLAY_LIBRARY.rindex("static NTSTATUS AppleDisplayAddSingleTargetMode"):
+    DISPLAY_LIBRARY.rindex("static BOOLEAN AppleDisplaySourceModeSetWasConsumed")
 ]
 require("AppleDisplayFillNotSpecifiedSignalInfo" in DISPLAY_LIBRARY and
         "AppleDisplayFillSignalInfo" in target_match and
@@ -145,6 +178,19 @@ require("target_native_add_status" in target_add and
         "STATUS_NOT_SUPPORTED" in target_add and
         target_add.count("ModeSetInterface->pfnAddMode") == 1,
         "target mode enumeration is not the single WDDM2 explicit mode")
+checks += 1
+
+cofunc = DISPLAY_LIBRARY[
+    DISPLAY_LIBRARY.index("static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner"):
+    DISPLAY_LIBRARY.index("static NTSTATUS AppleDisplayCommitVidPnInner")
+]
+require("BOOLEAN SupportFieldsDetermined = FALSE;" in cofunc and
+        cofunc.count("SupportFieldsDetermined = TRUE;") == 2 and
+        "RotationSupport.Offset0 = 1;" in cofunc and
+        "pfnUpdatePathSupportInfo" in cofunc and
+        "Diagnostics->PathUpdates++;" in cofunc and
+        "PathModified" not in cofunc,
+        "cofunc does not complete the non-pivot support-determination handshake")
 checks += 1
 
 for field, callback in (
@@ -161,8 +207,17 @@ set_address = DISPLAY[
     DISPLAY.index("NTSTATUS AgxwSetVidPnSourceAddress"):
 ]
 require("AgxwReferenceDisplayAllocation" in set_address and
-        "DxgkCbQueueDpc" in set_address,
+        "DxgkCbQueueDpc" in set_address and
+        "AgxwDisplayReserveFlipSlot" in set_address and
+        "slot->Ready" in set_address and
+        "AgxwDisplayPublicationEnter" in set_address,
         "SetVidPnSourceAddress does not retain then defer the primary")
+checks += 1
+require("AgxwDisplayPublishLock" not in DISPLAY and
+        "DisplayFlipPublishLock" not in DISPLAY and
+        "DisplayFlipSlots" in DISPLAY and
+        "AgxwDisplayTakeNextFlip" in DISPLAY,
+        "DIRQL flip publication still uses a cross-IRQL busy-wait lock")
 checks += 1
 for forbidden in ("ExQueueWorkItem", "ExAcquirePushLock", "RtlCopyMemory"):
     require(forbidden not in set_address,
@@ -174,9 +229,12 @@ worker = DISPLAY[
     worker_start:
     DISPLAY.index("VOID AgxwQueueDisplayFlipWorker")
 ]
-require("AgxwCopyDisplayAllocationToFrameBuffer" in worker and
+require("PresentScanout" in worker and
+        "AgxwDisplayDrainOneCompletion" in worker and
+        "APPLE_DISPLAY_PRESENT_COMPLETED" in DISPLAY and
         "DisplayFlipDisplayedAddress" in worker,
-        "PASSIVE worker does not copy before publishing displayed address")
+        "PASSIVE worker does not wait for exact v3 completion before "
+        "publishing displayed address")
 checks += 1
 require("DxgkCbNotifyInterrupt" not in worker,
         "PASSIVE flip worker calls the DIRQL notification callback directly")
@@ -191,18 +249,74 @@ require("DXGK_INTERRUPT_CRTC_VSYNC" in vsync and
         "DisplayFlipDisplayedAddress" in vsync,
         "periodic CRTC notification is not synchronized to displayed pixels")
 checks += 1
-require("DxgkCbIndicateChildStatus" not in vsync and
-        "DisplayChildStatusAnnounced" not in HEADER,
-        "always-connected panel must not generate periodic connection events")
+require("DxgkCbIndicateChildStatus" not in vsync,
+        "vsync DPC must not synthesize display-connection events")
 checks += 1
+query_child_status = DISPLAY_LIBRARY[
+    DISPLAY_LIBRARY.index("static NTSTATUS AppleDisplayQueryChildStatusInner"):
+    DISPLAY_LIBRARY.index("static NTSTATUS AppleDisplayQueryDeviceDescriptorInner")
+]
 require("HpdAwarenessAlwaysConnected" in DISPLAY_LIBRARY and
+        "KeSetTimer(" not in query_child_status and
+        "APPLE_DISPLAY_CHILD_CONNECT_CONNECTED" in DISPLAY_LIBRARY and
+        "AppleDisplayQuiesceChildConnect(Device);" in DISPLAY_LIBRARY and
+        "ChildConnectRundown" in DISPLAY_HEADER and
         "AppleDisplayFillNotSpecifiedSignalInfo" in DISPLAY_LIBRARY and
         "target_fallback_add_status" in DISPLAY_LIBRARY,
-        "proven fixed-panel and BasicDisplay target-mode contract is missing")
+        "fixed internal-panel connection contract is missing")
 checks += 1
-require("KeSetTimerEx" in DISPLAY and
-        "AGXW_DISPLAY_VSYNC_PERIOD_MS" in DISPLAY,
-        "full display adapter has no steady refresh cadence")
+require("ExAllocateTimer" in DISPLAY and
+        "EX_TIMER_HIGH_RESOLUTION" in DISPLAY and
+        "ExSetTimer" in DISPLAY and
+        "DisplayVsyncPeriod100ns" in DISPLAY and
+        "KeSetTimerEx" not in DISPLAY and
+        "AGXW_DISPLAY_VSYNC_PERIOD_MS" not in DISPLAY,
+        "full display adapter does not use its exact 100-ns high-resolution cadence")
+checks += 1
+require("asi_disp_j414s_select_fixed_refresh" in DISPLAY_LIBRARY and
+        "EnableFixed120Hz" in DISPLAY_LIBRARY and
+        "Fixed120Enabled" in DISPLAY_LIBRARY and
+        "SelectedTimingFps16_16" in DISPLAY_LIBRARY and
+        "ActiveRefreshHz" in DISPLAY_HEADER and
+        "ActiveVsyncPeriod100ns" in DISPLAY_HEADER and
+        "STATUS_GRAPHICS_INVALID_FREQUENCY" in DISPLAY_LIBRARY,
+        "fixed 120 Hz is not gated by measured DCP/dcpep state or resume mismatch")
+checks += 1
+require("Platform->DcpepReady &&" in DISPLAY_RTKIT and
+        "Platform->Fixed120Enabled" in DISPLAY_RTKIT and
+        "SelectedTimingFps16_16 ==" in DISPLAY_RTKIT and
+        "ASI_DISP_SWAP_FRAME_NS_60HZ" in DISPLAY_RTKIT and
+        "ASI_DISP_SWAP_FRAME_NS_120HZ" in DISPLAY_RTKIT,
+        "DCP timing and swap epoch do not share the default-off fixed-rate gate")
+checks += 1
+rtkit_boot = DISPLAY_RTKIT[
+    DISPLAY_RTKIT.index("NTSTATUS AppleDisplayRtkitPlatformBoot"):
+    DISPLAY_RTKIT.index("NTSTATUS AppleDisplayRtkitPlatformQuiesce")
+]
+afk_ready = rtkit_boot.index("NTASI_AFK_STATE_STARTED")
+iboot_discover = rtkit_boot.index("asi_dcp_iboot_runtime_discover", afk_ready)
+panel_power = rtkit_boot.index("AppleDisplayIbootSetPower", iboot_discover)
+hpd_ready = rtkit_boot.index(
+    "if (!Hpd || Platform->TimingCount == 0", panel_power
+)
+dcpep_start = rtkit_boot.index("ASI_DCPEP_ENDPOINT", hpd_ready)
+timing_select = rtkit_boot.index("APPLE_DISPLAY_DCP_BOOT_TIMING", dcpep_start)
+require(afk_ready < iboot_discover < panel_power < hpd_ready <
+        dcpep_start < timing_select,
+        "async dcpep startup races AFK/iBoot panel readiness or misses timing")
+checks += 1
+dcpep_pump = DISPLAY_RTKIT[
+    DISPLAY_RTKIT.index("static int AppleDisplayDcpepPump"):
+    DISPLAY_RTKIT.index("static uint64_t AppleDisplayDcpepNowUs")
+]
+require("ASI_DCP_DCPEP_INIT_TIMEOUT_US UINT64_C(500000)" in
+        DCPEP_RUNTIME_HEADER and
+        "ASI_DCP_DCPEP_WAIT_INTERVAL_US 100u" in DCPEP_RUNTIME_HEADER and
+        "ops->now_us" in DCPEP_RUNTIME and
+        "init_elapsed_us >= ASI_DCP_DCPEP_INIT_TIMEOUT_US" in DCPEP_RUNTIME and
+        "KeDelayExecutionThread" in dcpep_pump and
+        "KeStallExecutionProcessor" not in dcpep_pump,
+        "dcpep readiness is not governed by the bounded PASSIVE elapsed-time contract")
 checks += 1
 require("init.DxgkDdiGetScanLine = AgxwGetScanLine;" in ENTRY and
         "init.DxgkDdiControlInterrupt = AgxwControlInterrupt;" in ENTRY,
@@ -226,8 +340,9 @@ final_display = DISPLAY[
     DISPLAY.index("VOID AgxwFinalizeDisplayFlip"):
     DISPLAY.index("NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer")
 ]
-require("KeCancelTimer" in quiesce and
+require("ExCancelTimer" in quiesce and
         "ExWaitForRundownProtectionRelease" not in quiesce and
+        "ExDeleteTimer" in final_display and
         "ExWaitForRundownProtectionRelease" in final_display,
         "PnP stop can deadlock on synchronized vsync or final remove skips "
         "rundown")

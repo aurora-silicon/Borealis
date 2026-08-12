@@ -58,9 +58,16 @@
 #define ASI_DISP_J414S_WIDTH_MM  302u
 #define ASI_DISP_J414S_HEIGHT_MM 196u
 
-/* J414s' native ProMotion timing.  Asahi's workaround uses the 120 Hz
- * timing entry plus non-zero timestamps in each dcpep A408 swap. */
+/* J414s' fixed-rate modes.  The firmware-compatible EDID and POST-only path
+ * remain 60 Hz.  The native ProMotion mode is legal only after DCP takeover
+ * has selected the exact 120 Hz timing and dcpep is available to carry the
+ * timestamped A408/D589 transaction. */
+#define ASI_DISP_J414S_FALLBACK_REFRESH_HZ 60u
 #define ASI_DISP_J414S_REFRESH_HZ 120u
+#define ASI_DISP_J414S_FALLBACK_FPS_16_16 \
+    (ASI_DISP_J414S_FALLBACK_REFRESH_HZ << 16)
+#define ASI_DISP_J414S_NATIVE_FPS_16_16 \
+    (ASI_DISP_J414S_REFRESH_HZ << 16)
 
 /* ---- Status codes (drivers/AppleDcp convention) ---- */
 
@@ -106,6 +113,19 @@ int asi_disp_timing_refresh_millihz(const struct asi_disp_timing *t, uint32_t *o
 int asi_disp_timing_vsync_ratio(const struct asi_disp_timing *t, uint32_t *num,
                                   uint32_t *den);
 
+/* Nearest representable Windows high-resolution timer period in 100 ns
+ * units.  The ratio is derived from the same quantized pixel clock and raster
+ * published in D3DKMDT_VIDEO_SIGNAL_INFO, so the WDDM mode and synthesized
+ * CRTC notifications cannot silently use different rates. */
+int asi_disp_timing_period_100ns(const struct asi_disp_timing *t,
+                                  uint32_t *out);
+
+/* Nearest 100-ns period for an exact fixed whole-Hz WDDM mode.  This is the
+ * cadence of the driver-origin 60/120 mode, not the quantized 10-kHz EDID
+ * compatibility clock. */
+int asi_disp_fixed_refresh_period_100ns(uint32_t refresh_hz,
+                                        uint32_t *out);
+
 /* DCP 16.16 fixed-point fps encoding for a whole-Hz rate (m1n1
  * src/display.c:133 treats fps as 16.16; rung (b) SET_MODE consumes this).
  * Rejects rates that do not fit 16 bits. */
@@ -128,6 +148,22 @@ int asi_disp_timing_mu_rb(uint32_t width, uint32_t height, uint32_t refresh_hz,
  * Expected (host-tested): pclk_10khz=74049 (740.49 MHz), htotal=3104,
  * vtotal=1988, refresh 119_999 mHz. */
 int asi_disp_timing_j414s_native(struct asi_disp_timing *out);
+
+/* Build one of the only two fixed J414s rates.  A caller must not pass an
+ * arbitrary rate and accidentally turn a timing approximation into a mode
+ * claim. */
+int asi_disp_timing_j414s_fixed(uint32_t refresh_hz,
+                                 struct asi_disp_timing *out);
+
+/* Choose the WDDM-visible fixed rate from measured DCP state and the explicit
+ * opt-in gate. POST-only is 60 Hz. A takeover must prove the exact selected
+ * firmware rate: 60 while the 120 gate is off (or dcpep is unavailable), 120
+ * only when both gate and dcpep are present. Any mismatch fails closed. */
+int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
+                                         bool dcpep_ready,
+                                         bool fixed_120_enabled,
+                                         uint32_t selected_fps_16_16,
+                                         uint32_t *refresh_hz);
 
 /* ---- Inherited framebuffer geometry validation ---- */
 

@@ -1,0 +1,107 @@
+From 755daa083319cdd6162365db439b1fb08c188ecc Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Wed, 12 Aug 2026 05:33:34 -0400
+Subject: [PATCH] d3d11: request exact Aurora scanout stride
+
+AIL normally cacheline-aligns linear image rows, turning the J414s native
+3024-pixel BGRA pitch from 12096 into 12160 bytes. Carry a versioned private
+row-pitch request from the already private linear-export texture flag through
+DXVK image relocation and place it at the vkCreateImage pNext chain head.
+Honeykrisp consumes and removes this record before generic Vulkan image
+initialization. No other D3D11 texture opts into this contract.
+---
+ src/d3d11/d3d11_texture.cpp | 12 ++++++++++++
+ src/dxvk/dxvk_image.cpp     | 18 ++++++++++++++++++
+ src/dxvk/dxvk_image.h       |  4 ++++
+ 3 files changed, 34 insertions(+)
+
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index cd469ed..62e527c 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -25,6 +25,12 @@ namespace dxvk {
+     const bool forceLinearExport =
+       (m_desc.MiscFlags & D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT) != 0;
+ 
++    const bool auroraScanoutFormat =
++      m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
++      m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
++      m_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
++      m_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
++
+     // Private to Aurora's renamed UMD build. Never expose this bit through
+     // GetDesc/shared metadata, and refuse every shape outside the one-image
+     // scanout contract rather than silently changing an application's image.
+@@ -34,6 +40,9 @@ namespace dxvk {
+         Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
+         m_desc.Usage != D3D11_USAGE_DEFAULT ||
+         m_desc.CPUAccessFlags != 0 ||
++        !auroraScanoutFormat ||
++        m_desc.Width == 0 || m_desc.Width > 0x3fffffffu ||
++        m_desc.Height == 0 ||
+         m_desc.MipLevels != 1 || m_desc.ArraySize != 1 ||
+         m_desc.SampleDesc.Count != 1 || m_desc.SampleDesc.Quality != 0 ||
+         !(m_desc.BindFlags & D3D11_BIND_RENDER_TARGET) ||
+@@ -64,6 +73,9 @@ namespace dxvk {
+     imageInfo.access          = VK_ACCESS_TRANSFER_READ_BIT
+                               | VK_ACCESS_TRANSFER_WRITE_BIT;
+     imageInfo.tiling          = VK_IMAGE_TILING_OPTIMAL;
++    imageInfo.auroraLinearRowPitch = forceLinearExport
++      ? m_desc.Width * 4u
++      : 0u;
+     imageInfo.layout          = VK_IMAGE_LAYOUT_GENERAL;
+     imageInfo.initialLayout   = VK_IMAGE_LAYOUT_UNDEFINED;
+     imageInfo.shared          = vkImage != VK_NULL_HANDLE;
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index 87e8ec3..7dd3c7f 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -280,6 +280,19 @@ namespace dxvk {
+ 
+     VkImageCreateInfo imageInfo = getImageCreateInfo(usageInfo);
+ 
++    // Private contract with Aurora's Honeykrisp build. Keep this on the stack
++    // so the pNext lifetime covers exactly the synchronous allocator call.
++    struct VkAuroraTightLinearImageCreateInfo {
++      VkStructureType sType;
++      const void*      pNext;
++      uint32_t         version;
++      uint32_t         flags;
++      VkDeviceSize     rowPitch;
++    } auroraLinearInfo = {
++      VkStructureType(0x7ff84158u), nullptr, 1u, 0u,
++      m_info.auroraLinearRowPitch,
++    };
++
+     // Set up view format list so that drivers can better enable
+     // compression. Skip for planar formats due to validation errors.
+     VkImageFormatListCreateInfo formatList = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
+@@ -339,6 +352,11 @@ namespace dxvk {
+     if (m_info.transient)
+       allocationInfo.mode.set(DxvkAllocationMode::NoDedicated);
+ 
++    // Make the private record the chain head so Honeykrisp can consume and
++    // unlink it before Mesa's generic Vulkan image initialization sees it.
++    if (m_info.auroraLinearRowPitch)
++      auroraLinearInfo.pNext = std::exchange(imageInfo.pNext, &auroraLinearInfo);
++
+     return m_allocator->createImageResource(imageInfo,
+       allocationInfo, sharedMemoryInfo);
+   }
+diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
+index 5dac215..e961b64 100644
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -49,6 +49,10 @@ namespace dxvk {
+     
+     /// Image tiling mode
+     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
++
++    // Aurora-private exact row pitch for a narrowly validated linear scanout
++    // image. Zero preserves the normal Vulkan/driver layout policy.
++    uint32_t auroraLinearRowPitch = 0u;
+     
+     /// Common image layout
+     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+-- 
+2.54.0 (Apple Git-156)

@@ -106,6 +106,47 @@ Patch 0049 adds an `ASAHI_MESA_DEBUG=resource`-gated record of the exact
 fragment attachment ranges carried by a VDM stream. It is silent in normal
 operation and makes live cache-transition evidence reproducible.
 
+Patch 0057 completes that per-command write set for outputs that do not come
+from image stores. A VDM stream records whether a draw actually enabled
+occlusion counting and, when it did, publishes the exact device query-table BO
+range named by `isp_oclqry_base`. Fragment and compute timestamp writes publish
+their retained eight-byte user DVA as well. Exceeding the firmware attachment
+limit fails the submission instead of silently dropping an output range; the
+KMD therefore never has to guess an allocation length or expose stale CPU bytes
+after a successful fence.
+
+Patch 0058 extends the same exact publication contract to general shader
+writes. Honeykrisp classifies NIR writes before descriptor lowering, snapshots
+push-descriptor ranges into each command stream, and resolves ordinary storage
+buffer, storage-image, and storage-texel descriptor ranges when the queue is
+submitted. Vertex, fragment, and compute write sets are kept separately,
+deduplicated, and bounded by the kernel's attachment limit. Transform-feedback
+ranges are included in the vertex set. Potential writes whose target cannot be
+enumerated exactly -- including raw/global/bindless addressing, dynamic storage
+offsets, update-after-bind descriptors, and tracker overflow -- clear the
+versioned completeness declaration. The Windows KMD may run such a submission
+only while every relevant allocation is directly GPU-backed; if fallback
+shadow pages exist, it completes the packet as a fault before firmware
+publication. Thus direct/native leaves keep the zero-copy fast path while no
+fragmented GPU write is reported coherent from an incomplete write set.
+
+Patch 0059 consumes Aurora's private linear-primary record before generic image
+initialization and permits the exact packed BGRA row stride only for that
+strictly validated scanout shape. Normal AIL image alignment remains unchanged,
+and malformed or non-linear requests fail rather than silently selecting a
+different layout.
+
+Patch 0060 makes executable-heap classification a checked production invariant
+at the D3DKMT boundary. Each bind rebuilds a caller-local USC window from the
+independent device shader base and requires the winsys policy copy to agree.
+Immediately before `D3DKMTUpdateGpuVirtualAddress`, under the winsys lock, the
+fully materialized operation array is regenerated and compared with the
+original binds. A USC mapping below the first legal production heap, a W+X
+mapping, or any policy/operation disagreement fails with `EIO` before entering
+dxgkrnl. The first invariant failure in a process is also emitted to stderr and
+the debugger and is best-effort appended to
+`C:\ProgramData\AuroraSilicon\honeykrisp-gpuva-guard.log`.
+
 Patch 0051 keeps AGX shader compilation fail-safe when backend-specific NIR
 violates the iadd/imad immediate-shift domain.  Valid shifts 0 through 4 keep
 the single-instruction fast path; larger or nonconstant shifts use the general

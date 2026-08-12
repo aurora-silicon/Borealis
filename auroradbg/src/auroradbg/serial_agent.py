@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import os
 import queue
 import re
@@ -48,6 +49,8 @@ class SerialAgentManager:
         self.port = None
         self.connected_at: float | None = None
         self.agent_ready: tuple[float, str] | None = None
+        self.winpe_ready: tuple[float, str] | None = None
+        self._winpe_session: str | None = None
         self.clock_sync: tuple[float, str] | None = None
         self.clock_sync_error: str | None = None
         self.last_error: str | None = None
@@ -169,6 +172,41 @@ class SerialAgentManager:
         line = raw.decode("utf-8", "replace").strip()
         if not line:
             return
+        if line.startswith("READY2|"):
+            fields = line.split("|")
+            if (
+                len(fields) == 6
+                and re.fullmatch(r"[0-9a-f]{32}", fields[1])
+                and fields[2].startswith("aurora-winpe-")
+            ):
+                self._winpe_session = fields[1]
+                self.winpe_ready = (time.time(), line)
+                self.agent_ready = None
+                with self._active_request_lock:
+                    self._blocked_request = None
+                with self._waiters_lock:
+                    self._expired_requests.clear()
+                with self._channel_changed:
+                    self._channel_changed.notify_all()
+                if self.events:
+                    self.events.publish(
+                        "windows.recovery.ready", {"banner": line}
+                    )
+                self._console.write(
+                    f"*** {time.strftime('%H:%M:%S')} {line}\n"
+                )
+                return
+        if line.startswith(("ACK2|", "RSP2|", "DONE2|", "ERROR2|")):
+            fields = line.split("|")
+            try:
+                seq = int(fields[2])
+            except (IndexError, ValueError):
+                return
+            with self._waiters_lock:
+                waiter = self._waiters.get(seq)
+            if waiter:
+                waiter.put(line)
+            return
         if line.startswith(("ACK|", "RSP|", "ERR|")):
             fields = line.split("|")
             try:
@@ -179,6 +217,8 @@ class SerialAgentManager:
                 try:
                     body = base64.b64decode(fields[4]).decode("utf-8", "replace")
                     if "AGENT READY" in body:
+                        self.winpe_ready = None
+                        self._winpe_session = None
                         self._agent_generation += 1
                         generation = self._agent_generation
                         self._last_agent_banner = body
@@ -242,9 +282,11 @@ class SerialAgentManager:
         return self.port
 
     def mark_guest_unavailable(self, reason: str) -> None:
-        was_ready = self.agent_ready is not None
+        was_ready = self.agent_ready is not None or self.winpe_ready is not None
         self._agent_generation += 1
         self.agent_ready = None
+        self.winpe_ready = None
+        self._winpe_session = None
         self.clock_sync = None
         self.clock_sync_error = None
         if was_ready and self.events:
@@ -443,6 +485,173 @@ class SerialAgentManager:
                 self.last_error = f"{type(last).__name__}: {last}"
                 if not recovery:
                     self.mark_guest_unavailable("serial-request-timeout")
+            with self._active_request_lock:
+                self._active_request = None
+            self._request_lock.release()
+
+    @staticmethod
+    def _load_winpe_key(path: Path) -> bytes:
+        path = path.expanduser().resolve(strict=True)
+        info = path.stat()
+        if not path.is_file():
+            raise ValueError(f"WinPE recovery key is not a regular file: {path}")
+        if info.st_mode & 0o077:
+            raise PermissionError(
+                f"WinPE recovery key permissions must be owner-only (chmod 600): {path}"
+            )
+        text = path.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", text):
+            raise ValueError("WinPE recovery key must contain exactly 64 hex digits")
+        return bytes.fromhex(text)
+
+    @staticmethod
+    def _winpe_tag(key: bytes, prefix: str) -> str:
+        return hmac.new(key, prefix.encode("ascii"), hashlib.sha256).hexdigest()
+
+    @classmethod
+    def _verify_winpe_line(cls, key: bytes, line: str) -> list[str]:
+        try:
+            prefix, supplied = line.rsplit("|", 1)
+        except ValueError as exc:
+            raise IOError("malformed WinPE recovery response") from exc
+        expected = cls._winpe_tag(key, prefix)
+        if not hmac.compare_digest(expected, supplied):
+            raise IOError("WinPE recovery response failed HMAC authentication")
+        return prefix.split("|")
+
+    def winpe_call(
+        self, key_path: Path, verb: str, payload: str = "", *,
+        timeout: float = 150.0,
+    ) -> dict:
+        """Run one authenticated command in the native WinPE recovery agent.
+
+        The daemon remains the sole vUART owner. Output frames are drained as
+        they arrive so neither the UART nor child-process pipes can deadlock;
+        stdout and stderr remain distinct in the returned result.
+        """
+        verb = verb.upper()
+        if verb not in {"PING", "INFO", "CMD", "PS"}:
+            raise ValueError("WinPE recovery verb must be PING, INFO, CMD, or PS")
+        key = self._load_winpe_key(Path(key_path))
+        session = self._winpe_session
+        if session is None or self.winpe_ready is None:
+            raise NotConnectedError(
+                "authenticated WinPE recovery agent has not announced READY2"
+            )
+        if not self._request_lock.acquire(timeout=1.0):
+            raise BusyError("another guest request is active")
+        waiter: queue.Queue[str] = queue.Queue()
+        with self._write_lock:
+            self._seq += 1
+            seq = self._seq
+        with self._active_request_lock:
+            self._active_request = (seq, f"WINPE-{verb}", time.monotonic())
+        with self._waiters_lock:
+            self._waiters[seq] = waiter
+        encoded = _b64(payload)
+        pieces = [
+            encoded[offset:offset + 512]
+            for offset in range(0, len(encoded), 512)
+        ] or [""]
+        stdout = bytearray()
+        stderr = bytearray()
+        next_stream_index = 1
+        started = time.monotonic()
+        try:
+            for index, piece in enumerate(pieces, 1):
+                prefix = (
+                    f"REQ2|{session}|{seq}|{verb}|{index}|{len(pieces)}|{piece}"
+                )
+                frame = (
+                    f"{prefix}|{self._winpe_tag(key, prefix)}\r\n"
+                ).encode("ascii")
+                acknowledged = False
+                for _attempt in range(3):
+                    self._write_wire_frame(frame)
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        try:
+                            response = waiter.get(timeout=0.2)
+                        except queue.Empty:
+                            continue
+                        fields = self._verify_winpe_line(key, response)
+                        if fields[0] == "ERROR2":
+                            message = base64.b64decode(fields[4]).decode(
+                                "utf-8", "replace"
+                            )
+                            raise RuntimeError(f"{fields[3]}: {message}")
+                        if (
+                            fields[0] == "ACK2"
+                            and fields[1] == session
+                            and int(fields[2]) == seq
+                            and int(fields[3]) == index
+                        ):
+                            acknowledged = True
+                            break
+                    if acknowledged:
+                        break
+                if not acknowledged:
+                    raise AgentRequestTimeout(
+                        f"WinPE request chunk {index}/{len(pieces)} was not acknowledged",
+                        acknowledged=False,
+                    )
+
+            deadline = started + timeout
+            while time.monotonic() < deadline:
+                try:
+                    response = waiter.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                fields = self._verify_winpe_line(key, response)
+                if fields[1] != session or int(fields[2]) != seq:
+                    continue
+                if fields[0] == "RSP2":
+                    stream = fields[3]
+                    stream_index = int(fields[4])
+                    if stream_index != next_stream_index:
+                        raise IOError(
+                            "WinPE recovery stream frame gap: expected "
+                            f"{next_stream_index}, got {stream_index}"
+                        )
+                    next_stream_index += 1
+                    raw = base64.b64decode(fields[5], validate=True)
+                    if stream == "OUT":
+                        stdout.extend(raw)
+                    elif stream == "ERR":
+                        stderr.extend(raw)
+                    else:
+                        raise IOError(f"unknown WinPE recovery stream {stream!r}")
+                    continue
+                if fields[0] == "ERROR2":
+                    message = base64.b64decode(fields[4]).decode(
+                        "utf-8", "replace"
+                    )
+                    raise RuntimeError(f"{fields[3]}: {message}")
+                if fields[0] == "DONE2":
+                    replayed = fields[6] == "1"
+                    output_bytes = int(fields[5])
+                    if not replayed and output_bytes != len(stdout) + len(stderr):
+                        raise IOError(
+                            "WinPE recovery output length mismatch: "
+                            f"received {len(stdout) + len(stderr)}, "
+                            f"agent reported {output_bytes}"
+                        )
+                    return {
+                        "stdout": stdout.decode("utf-8", "replace"),
+                        "stderr": stderr.decode("utf-8", "replace"),
+                        "exit_code": int(fields[3]),
+                        "reason": fields[4],
+                        "output_bytes": output_bytes,
+                        "replayed": replayed,
+                        "transport": "serial-winpe-authenticated",
+                    }
+            raise AgentRequestTimeout(
+                f"authenticated WinPE request {seq} did not finish within {timeout}s",
+                acknowledged=True,
+            )
+        finally:
+            with self._waiters_lock:
+                self._waiters.pop(seq, None)
             with self._active_request_lock:
                 self._active_request = None
             self._request_lock.release()
@@ -713,6 +922,12 @@ class SerialAgentManager:
             "connected_at": self.connected_at,
             "agent_ready_at": self.agent_ready[0] if self.agent_ready else None,
             "agent_banner": self.agent_ready[1] if self.agent_ready else None,
+            "winpe_recovery_ready_at": (
+                self.winpe_ready[0] if self.winpe_ready else None
+            ),
+            "winpe_recovery_banner": (
+                self.winpe_ready[1] if self.winpe_ready else None
+            ),
             "clock_sync_at": self.clock_sync[0] if self.clock_sync else None,
             "guest_clock": self.clock_sync[1] if self.clock_sync else None,
             "clock_sync_error": self.clock_sync_error,

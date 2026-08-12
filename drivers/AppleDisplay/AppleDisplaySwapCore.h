@@ -21,13 +21,11 @@
  * iomfb_template.c:124) -- and to free it once that tag no longer equals
  * `last_swap_id` (iomfb_template.c:741-751 and :1148-1158).
  *
- * This module keeps the rule and drops the mechanism. Asahi compares swap ids
- * for INEQUALITY, so their test silently fails if an id ever recurs; ids are
- * handed out by DCP through A407 and nothing in either source promises they
- * are monotonic or non-repeating. A completion GENERATION counter -- a local
- * u64 that only ever increments, once per observed completion -- expresses
- * exactly the same intent ("at least one swap has completed since this
- * surface was displaced") and cannot alias.
+ * This module keeps the rule and makes the transaction explicit. Every
+ * reservation is `{swap_id,new,old,state}`; only that swap's exact D589 can
+ * commit new and retire old. A local completion generation remains useful
+ * telemetry, but never authorizes an unmap. An unknown or earlier D589 is
+ * therefore physically powerless against a later surface.
  *
  * This is what replaces v2's requirement that a surface only be provably
  * retired by an adapter power-off plus RTKit quiesce barrier. That barrier
@@ -39,14 +37,17 @@
  *
  * A present that silently never completes is worse on Windows than upstream:
  * it stalls the compositor queue and then TDRs. Three upstream-documented
- * ways a swap dies, all of which land here as `abandoned`:
+ * ways a swap receives a definitive firmware verdict:
  *   - D592 abort_swap_ap_gated names the dead swap_id outright
  *     (m1n1 ipc.py:863; Asahi iomfb_template.c:1057-1061).
  *   - A408 returning non-zero: "we'll never get a swap complete event"
  *     (Asahi iomfb_template.c:1133-1143).
  *   - Loss of the display: "after unplug swap will not complete until the
  *     next set_digital_out_mode" (Asahi iomfb_template.c:1034-1039).
- * A bounded deadline covers everything else.
+ * A bounded deadline does not prove what firmware did. Timeout, transport
+ * failure, and parse failure become UNCERTAIN tombstones: both surfaces stay
+ * pinned and further presents close until a late exact verdict or a panel-off
+ * plus RTKit-quiesce barrier.
  *
  * ---- 3. WHEN DID THE PIXELS ACTUALLY LAND? (advisory only) ----
  *
@@ -120,6 +121,7 @@
 #define ASI_DISP_SWAP_MAX_SURFACES 8u
 
 /* J414s native timing: 120 Hz -> 8 333 333 ns. */
+#define ASI_DISP_SWAP_FRAME_NS_60HZ UINT64_C(16666667)
 #define ASI_DISP_SWAP_FRAME_NS_120HZ UINT64_C(8333333)
 
 /* Asahi's compensation constants, in nanoseconds (dcp.c:115-126). */
@@ -153,6 +155,20 @@ enum asi_disp_swap_outcome {
     ASI_DISP_SWAP_OUTCOME_PENDING = 0,
     ASI_DISP_SWAP_OUTCOME_COMPLETED = 1,
     ASI_DISP_SWAP_OUTCOME_ABANDONED = 2,
+    /* No firmware verdict was observed.  This is deliberately non-terminal:
+     * both sides of the transaction remain pinned until an exact late D589,
+     * D592, or a D3 + RTKit quiesce barrier resolves it. */
+    ASI_DISP_SWAP_OUTCOME_UNCERTAIN = 3,
+};
+
+enum asi_disp_swap_record_state {
+    ASI_DISP_SWAP_RECORD_FREE = 0,
+    ASI_DISP_SWAP_RECORD_RESERVED = 1,
+    ASI_DISP_SWAP_RECORD_PENDING = 2,
+    ASI_DISP_SWAP_RECORD_UNCERTAIN = 3,
+    ASI_DISP_SWAP_RECORD_COMPLETED = 4,
+    ASI_DISP_SWAP_RECORD_ABANDONED = 5,
+    ASI_DISP_SWAP_RECORD_QUIESCED = 6,
 };
 
 /* Why a swap will never complete. Kept distinct because they need different
@@ -181,27 +197,43 @@ enum asi_disp_swap_submit_advice {
 
 struct asi_disp_swap_record {
     uint32_t swap_id;
-    uint64_t surface_token;
+    uint64_t new_surface_token;
+    uint64_t old_surface_token;
     uint64_t submit_ns;
     uint64_t flip_ns; /* advisory; valid once outcome == COMPLETED */
+    uint64_t sequence;
     uint8_t outcome;
     uint8_t reason; /* enum asi_disp_swap_abandon_reason when ABANDONED */
+    uint8_t state;
     uint8_t used;
 };
 
 struct asi_disp_swap_surface {
     uint64_t token;
-    /* Completion generation observed at the moment this surface stopped being
-     * the scanout source. Retired once the tracker's generation exceeds it. */
-    uint64_t displaced_generation;
-    uint8_t displaced;
+    uint8_t retired;
     uint8_t used;
+};
+
+struct asi_disp_swap_event {
+    uint32_t swap_id;
+    uint32_t outcome;
+    uint32_t reason;
+    uint32_t reserved;
+    uint64_t new_surface_token;
+    uint64_t old_surface_token;
+    uint64_t flip_ns;
+    uint64_t completion_generation;
 };
 
 struct asi_disp_swap_tracker {
     uint64_t frame_period_ns;
-    /* Monotonic count of observed completions. The retirement clock. */
+    /* Monotonic count of observed exact completions.  This is diagnostic and
+     * callback ordering information only; retirement is transaction-exact. */
     uint64_t completion_generation;
+    uint64_t next_sequence;
+    uint64_t committed_sequence;
+    uint64_t active_surface_token;
+    uint64_t logical_surface_token;
     uint64_t phase_anchor_ns;
     uint64_t last_report_ns;
     uint64_t last_completion_ns;
@@ -211,6 +243,10 @@ struct asi_disp_swap_tracker {
     /* Whether a D589 source is known to be delivering. Gates the retirement
      * model this tracker is allowed to advertise. */
     uint8_t has_completion_source;
+    /* Once uncertainty or an unknown verdict is observed, no new present may
+     * be reserved until the display is quiesced and the tracker reinitialized. */
+    uint8_t presents_closed;
+    uint8_t quiesced;
     struct asi_disp_swap_record records[ASI_DISP_SWAP_MAX_TRACKED];
     struct asi_disp_swap_surface surfaces[ASI_DISP_SWAP_MAX_SURFACES];
     /* Counters. Every one of these is a distinct failure story; they are the
@@ -235,6 +271,14 @@ uint64_t asi_disp_swap_flip_estimate(uint64_t submit_ns, uint64_t callback_ns);
 int asi_disp_swap_tracker_init(struct asi_disp_swap_tracker *tracker,
                                uint64_t frame_period_ns);
 
+/* Open a new, fixed-rate firmware epoch without discarding surface-retirement
+ * knowledge.  This is valid for a pristine tracker or after a physical
+ * quiesce barrier; every retained surface must already be retired.  Exact
+ * completion/sequence counters remain monotonic across D3 resume, while old
+ * terminal transaction ids and phase state are cleared. */
+int asi_disp_swap_begin_epoch(struct asi_disp_swap_tracker *tracker,
+                              uint64_t frame_period_ns);
+
 /* Record an accepted A408/SET_SURFACE submission. `surface_token` is the
  * caller's opaque handle for the surface this swap scans out; zero means the
  * inherited framebuffer. */
@@ -242,30 +286,67 @@ int asi_disp_swap_submitted(struct asi_disp_swap_tracker *tracker,
                             uint32_t swap_id, uint64_t surface_token,
                             uint64_t submit_ns);
 
+/* Reserve {swap_id,new,old} before entering A408.  The caller must publish
+ * swap_id to its client before the call, because D589 may run reentrantly.
+ * old is captured from the logical submission chain, not inferred later. */
+int asi_disp_swap_reserve(struct asi_disp_swap_tracker *tracker,
+                          uint32_t swap_id, uint64_t new_surface_token,
+                          uint64_t submit_ns);
+
+/* A408 returned a syntactically valid response with Ret == 0.  A completion
+ * that arrived reentrantly wins and makes this an idempotent success. */
+int asi_disp_swap_accept(struct asi_disp_swap_tracker *tracker,
+                         uint32_t swap_id);
+
 /*
- * Record a D589 completion. Advances the retirement generation, updates the
- * phase estimate, and reports the advisory flip instant. A completion for an
- * unrecorded swap_id still advances the generation -- a swap this driver did
- * not see is still evidence that scanout moved on -- but is counted
- * separately.
+ * Record a D589 completion. An exact match commits new and retires old,
+ * updates the diagnostic completion count/phase, and reports the advisory
+ * flip instant. An unrecorded swap_id is counted and closes new presents but
+ * retires no surface.
  */
 int asi_disp_swap_completed(struct asi_disp_swap_tracker *tracker,
                             uint32_t swap_id, uint64_t callback_ns,
                             uint64_t *flip_ns);
 
-/* Record that a swap will never complete. Does NOT advance the retirement
- * generation: nothing reached the panel, so nothing was displaced. */
+int asi_disp_swap_completed_event(struct asi_disp_swap_tracker *tracker,
+                                  uint32_t swap_id, uint64_t callback_ns,
+                                  struct asi_disp_swap_event *event);
+
+/* Record a definitive D592/A408-Ret verdict. Nothing reached the panel, so
+ * the old surface remains active and the rejected new surface becomes safe. */
 int asi_disp_swap_abandoned(struct asi_disp_swap_tracker *tracker,
                             uint32_t swap_id,
                             enum asi_disp_swap_abandon_reason reason);
+
+int asi_disp_swap_abandoned_event(
+    struct asi_disp_swap_tracker *tracker, uint32_t swap_id,
+    enum asi_disp_swap_abandon_reason reason,
+    struct asi_disp_swap_event *event);
+
+/* Mark a transport/parse/deadline result indeterminate.  This never emits a
+ * terminal event and never releases either surface. */
+int asi_disp_swap_uncertain(struct asi_disp_swap_tracker *tracker,
+                            uint32_t swap_id,
+                            enum asi_disp_swap_abandon_reason reason);
+
+/* D3 panel-off plus successful RTKit quiesce is the physical retirement
+ * barrier.  It resolves all remaining tombstones and makes tracked surfaces
+ * safe to forget.  Returns the number of terminal events copied. */
+uint32_t asi_disp_swap_quiesce(struct asi_disp_swap_tracker *tracker,
+                              enum asi_disp_swap_abandon_reason reason,
+                              struct asi_disp_swap_event *events,
+                              uint32_t event_capacity);
+
+bool asi_disp_swap_presents_closed(
+    const struct asi_disp_swap_tracker *tracker);
 
 /* Look up a tracked swap's outcome. */
 int asi_disp_swap_outcome(const struct asi_disp_swap_tracker *tracker,
                           uint32_t swap_id, enum asi_disp_swap_outcome *outcome,
                           enum asi_disp_swap_abandon_reason *reason);
 
-/* Age out swaps that neither completed nor aborted within `deadline_ns` of
- * their submission. Returns the number abandoned. */
+/* Mark swaps with no exact verdict by their deadline UNCERTAIN.  Returns the
+ * number newly marked; it does not authorize retirement. */
 uint32_t asi_disp_swap_expire(struct asi_disp_swap_tracker *tracker,
                               uint64_t now_ns, uint64_t deadline_ns);
 
@@ -273,16 +354,15 @@ uint32_t asi_disp_swap_expire(struct asi_disp_swap_tracker *tracker,
 int asi_disp_swap_surface_track(struct asi_disp_swap_tracker *tracker,
                                 uint64_t surface_token);
 
-/* Note that `surface_token` is no longer the scanout source, as of now. */
+/* Compatibility helper: marks a tracked surface non-retired.  Exact present
+ * transactions should use asi_disp_swap_reserve instead. */
 int asi_disp_swap_surface_displaced(struct asi_disp_swap_tracker *tracker,
                                     uint64_t surface_token);
 
 /*
- * True once at least one swap has completed since the surface was displaced
- * -- Asahi's rule (iomfb_template.c:1335-1354, :1148-1158) expressed against
- * a generation counter that cannot alias. A surface that was never displaced
- * is never retired; a surface that is not tracked is reported not retired,
- * because "unknown" must never read as "safe to unmap".
+ * True only after the exact transaction which named the surface as `old`
+ * completed, or after a D3 + RTKit quiesce barrier.  An unknown surface is
+ * reported not retired because "unknown" must never mean "safe to unmap".
  */
 bool asi_disp_swap_surface_retired(const struct asi_disp_swap_tracker *tracker,
                                    uint64_t surface_token);
@@ -303,8 +383,8 @@ enum asi_disp_swap_phase asi_disp_swap_phase_state(
 /*
  * Declare the phase broken. The only way a caller can report a discontinuity
  * the arithmetic cannot see: a modeset, a resume, or a panel power cycle.
- * Leaves swap and surface tracking untouched -- retirement is generation
- * based and owes nothing to the phase.
+ * Leaves swap and surface tracking untouched -- exact retirement owes
+ * nothing to the phase.
  */
 void asi_disp_swap_phase_reset(struct asi_disp_swap_tracker *tracker);
 
@@ -312,14 +392,14 @@ void asi_disp_swap_phase_reset(struct asi_disp_swap_tracker *tracker);
  *
  * Double buffering needs BOTH halves, and neither alone is any use:
  *
- *   - Completions without generation retirement cannot prove that a SPECIFIC
- *     buffer left the panel, only that something advanced.
- *   - Generation retirement without a completion source never advances the
- *     generation, so nothing is ever retired.
+ *   - Completions without exact transaction correlation cannot prove that a
+ *     SPECIFIC buffer left the panel.
+ *   - Exact retirement without a completion source never receives a verdict,
+ *     so normal-path retirement cannot occur.
  *
  * The render side asserts that pairing when it reads the v3 caps. This is the
  * producing half: the display side must never REPORT the pair unless it holds.
- * Reporting GENERATION retirement with no completion source would be a
+ * Reporting exact retirement with no completion source would be a
  * promise that a surface will eventually retire when in fact it never can --
  * the render driver would wait forever on an UnmapScanout that cannot succeed.
  *
@@ -331,8 +411,10 @@ void asi_disp_swap_phase_reset(struct asi_disp_swap_tracker *tracker);
 enum asi_disp_swap_retirement {
     /* Mirrors APPLE_DISPLAY_RETIREMENT_QUIESCE_BARRIER. */
     ASI_DISP_SWAP_RETIREMENT_QUIESCE = 0,
-    /* Mirrors APPLE_DISPLAY_RETIREMENT_COMPLETION_GENERATION. */
+    /* Numeric value retained for ABI compatibility; semantics are now exact
+     * swap-transaction retirement, never a generic generation advance. */
     ASI_DISP_SWAP_RETIREMENT_GENERATION = 1,
+    ASI_DISP_SWAP_RETIREMENT_EXACT = 1,
 };
 
 void asi_disp_swap_set_completion_source(struct asi_disp_swap_tracker *tracker,

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "agxw_completion.h"
+#include "agxw_scheduler_notification.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -306,12 +307,49 @@ static void test_reversible_owner_and_poison_boundary(void)
     fixture_fini(&fixture);
 }
 
+static void test_reset_retains_only_paging_scheduler_terminals(void)
+{
+    uint64_t ring[8] = {0u};
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+
+    ring[6] = agxw_scheduler_notification_pack(4u, false, true);
+    ring[7] = agxw_scheduler_notification_pack(5u, false, false);
+    ring[0] = agxw_scheduler_notification_pack(7u, false, true);
+    ring[1] = agxw_scheduler_notification_pack(8u, true, false);
+    ring[2] = agxw_scheduler_notification_pack(9u, true, true);
+    check(agxw_scheduler_notification_retain_paging(
+              ring, 8u, 6u, 5u, &head, &tail, &count),
+          "compact wrapped reset scheduler ring");
+    check(head == 6u && tail == 1u && count == 3u,
+          "reset retains exact wrapped paging population");
+    check((uint32_t)ring[6] == 4u &&
+              agxw_scheduler_notification_is_paging(ring[6]) &&
+              (uint32_t)ring[7] == 7u &&
+              agxw_scheduler_notification_is_paging(ring[7]) &&
+              (uint32_t)ring[0] == 9u &&
+              agxw_scheduler_notification_is_paging(ring[0]),
+          "reset preserves paging FIFO order and fault terminal");
+    check(ring[1] == 0u && ring[2] == 0u,
+          "reset discards stale nonpaging terminals");
+
+    ring[3] = agxw_scheduler_notification_pack(10u, false, false);
+    ring[4] = agxw_scheduler_notification_pack(11u, true, false);
+    check(agxw_scheduler_notification_retain_paging(
+              ring, 8u, 3u, 2u, &head, &tail, &count) &&
+              head == 0u && tail == 0u && count == 0u &&
+              ring[3] == 0u && ring[4] == 0u,
+          "all-nonpaging reset epoch becomes an empty canonical ring");
+}
+
 int main(void)
 {
     test_success_retry_and_exact_retirement();
     test_unpublished_event_is_retained();
     test_host_failure_uses_same_fence_route();
     test_reversible_owner_and_poison_boundary();
+    test_reset_retains_only_paging_scheduler_terminals();
     printf("AgxwCompletionTests: PASS (%u checks)\n", checks);
     return 0;
 }

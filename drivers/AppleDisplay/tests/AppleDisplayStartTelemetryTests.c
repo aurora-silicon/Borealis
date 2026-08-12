@@ -15,7 +15,9 @@ static void check(int condition, const char *what)
 
 int main(void)
 {
-    check(sizeof(struct apple_display_start_telemetry_v1) == 168u,
+    check(APPLE_DISPLAY_START_TELEMETRY_VERSION == 4u,
+          "v4 identity accompanies the appended dcpep fields");
+    check(sizeof(struct apple_display_start_telemetry_v1) == 176u,
           "fixed record size");
     check(offsetof(struct apple_display_start_telemetry_v1, terminal_status) ==
               24u,
@@ -33,6 +35,12 @@ int main(void)
     check(offsetof(struct apple_display_start_telemetry_v1,
                    dcp_cleanup_status) == 164u,
           "v3 cleanup result follows takeover result");
+    check(offsetof(struct apple_display_start_telemetry_v1,
+                   dcpep_ready) == 168u,
+          "v4 dcpep readiness appended after the v3 prefix");
+    check(offsetof(struct apple_display_start_telemetry_v1,
+                   dcpep_init_status) == 172u,
+          "v4 dcpep terminal status follows readiness");
     check(APPLE_DISPLAY_START_SOURCE_RETAINED_DART == 2,
           "source numbering");
     puts("apple-display-start-telemetry: fixed registry ABI passed");

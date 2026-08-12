@@ -162,6 +162,16 @@ class BootManager:
         self.run: BootRun | None = None
         self._process: subprocess.Popen | None = None
         self._start_spec: BootStartSpec | None = None
+        # A caller can retry an RPC after its socket deadline while the first
+        # request is still validating a large WinPE image.  Publish that
+        # in-flight identity before doing any slow work so the retry is an
+        # immediate idempotent status read, never a second validation or a
+        # misleading BusyError.
+        self._pending_spec: BootStartSpec | None = None
+        self._pending_started_at: float | None = None
+        self._winpe_digest_cache: dict[
+            tuple[str, int, int, int, int, int], str
+        ] = {}
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
 
@@ -283,7 +293,20 @@ class BootManager:
             )
         if errors:
             return errors
-        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        stat = image.stat()
+        cache_key = (
+            str(image.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
+            stat.st_mtime_ns, stat.st_ctime_ns,
+        )
+        digest = self._winpe_digest_cache.get(cache_key)
+        if digest is None:
+            # Stream rather than materializing an 800+ MiB recovery image in
+            # the daemon.  The complete stat identity makes repeat starts
+            # instant, while the launcher independently re-hashes the image
+            # under the exclusive hardware lock before touching the target.
+            with image.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            self._winpe_digest_cache = {cache_key: digest}
         if digest != winpe_image_sha256:
             errors.append(
                 f"WinPE RAM disk SHA-256 mismatch for {image}: expected "
@@ -309,6 +332,93 @@ class BootManager:
                 "Wrap it with tools/wrap-fat-ramdisk-gpt.py."
             )
         return errors
+
+    def _resolve_start_spec(
+        self,
+        profile: str,
+        *,
+        usb3_right: bool | None,
+        usb3_left: bool,
+        usb4_left: bool,
+        gpu_initdata: bool,
+        m1n1_artifacts: Path | None,
+        mu_artifacts: Path | None,
+        winpe_image: Path | None,
+        winpe_image_sha256: str | None,
+    ) -> BootStartSpec:
+        """Resolve one exact launch identity without performing slow I/O."""
+        mu_artifacts = self._pin_left_usb3_artifact(
+            profile, mu_artifacts,
+            usb3_right=usb3_right, usb3_left=usb3_left, usb4_left=usb4_left,
+        )
+        m1n1_artifacts, mu_artifacts = self._artifact_paths(
+            profile, m1n1_artifacts, mu_artifacts
+        )
+        command = tuple(self._command(
+            profile,
+            m1n1_artifacts=m1n1_artifacts,
+            mu_artifacts=mu_artifacts,
+            winpe_image=winpe_image,
+            winpe_image_sha256=winpe_image_sha256,
+        ))
+        environment = tuple(sorted(self._environment(
+            profile,
+            usb3_right=usb3_right,
+            usb3_left=usb3_left,
+            usb4_left=usb4_left,
+            gpu_initdata=gpu_initdata,
+        ).items()))
+        return BootStartSpec(
+            profile=profile,
+            usb3_right=usb3_right,
+            usb3_left=usb3_left,
+            usb4_left=usb4_left,
+            gpu_initdata=gpu_initdata,
+            m1n1_artifacts=m1n1_artifacts,
+            mu_artifacts=mu_artifacts,
+            winpe_image=winpe_image,
+            winpe_image_sha256=winpe_image_sha256,
+            command=command,
+            environment=environment,
+        )
+
+    def matching_active_start(
+        self,
+        profile: str,
+        *,
+        usb3_right: bool | None = None,
+        usb3_left: bool = False,
+        usb4_left: bool = False,
+        gpu_initdata: bool = False,
+        m1n1_artifacts: Path | None = None,
+        mu_artifacts: Path | None = None,
+        winpe_image: Path | None = None,
+        winpe_image_sha256: str | None = None,
+    ) -> dict | None:
+        """Return immediately when this exact start is already in flight."""
+        spec = self._resolve_start_spec(
+            profile,
+            usb3_right=usb3_right,
+            usb3_left=usb3_left,
+            usb4_left=usb4_left,
+            gpu_initdata=gpu_initdata,
+            m1n1_artifacts=m1n1_artifacts,
+            mu_artifacts=mu_artifacts,
+            winpe_image=winpe_image,
+            winpe_image_sha256=winpe_image_sha256,
+        )
+        with self._lock:
+            if self._pending_spec == spec:
+                return {**self.status(), "accepted": True, "idempotent": True}
+            process_active = (
+                self._process is not None and self._process.poll() is None
+            )
+            recovery_active = (
+                self.run is not None and self.run.state == "recovering"
+            )
+            if (process_active or recovery_active) and self._start_spec == spec:
+                return {**self.status(), "accepted": True, "idempotent": True}
+        return None
 
     def _command(
         self,
@@ -419,6 +529,9 @@ class BootManager:
                 f"NTAS0023; {profile!r} withholds it"
             )
         env["AURORADBG_GPU_INITDATA"] = "1" if gpu_initdata else "0"
+        # The ASC mailbox is a hot path.  MMIO tracing is intentionally off for
+        # managed boots so AGX runs without a trap-and-log on every message.
+        env["AURORADBG_GPU_MMIO_TRACE"] = "0"
         # ABG owns a compact, side-effect-filtered snapshot of the managed
         # kernel readers. No boot path depends on the old driver checkout.
         # This image's running PE is age 1 while the same-GUID public PDB is
@@ -785,10 +898,37 @@ class BootManager:
         winpe_image: Path | None = None,
         winpe_image_sha256: str | None = None,
     ) -> dict:
+        spec = self._resolve_start_spec(
+            profile,
+            usb3_right=usb3_right,
+            usb3_left=usb3_left,
+            usb4_left=usb4_left,
+            gpu_initdata=gpu_initdata,
+            m1n1_artifacts=m1n1_artifacts,
+            mu_artifacts=mu_artifacts,
+            winpe_image=winpe_image,
+            winpe_image_sha256=winpe_image_sha256,
+        )
         with self._lock:
+            if self._pending_spec is not None:
+                if self._pending_spec == spec:
+                    return {
+                        **self.status(), "accepted": True, "idempotent": True,
+                    }
+                raise BusyError(
+                    "a different boot request is already being validated"
+                )
             if self._process and self._process.poll() is None:
+                if self._start_spec == spec:
+                    return {
+                        **self.status(), "accepted": True, "idempotent": True,
+                    }
                 raise BusyError(f"boot already active as pid {self._process.pid}")
             if self.run is not None and self.run.state == "recovering":
+                if self._start_spec == spec:
+                    return {
+                        **self.status(), "accepted": True, "idempotent": True,
+                    }
                 raise BusyError(
                     "boot chainload recovery is already in progress for "
                     f"root pid {self.run.root_pid}"
@@ -801,17 +941,14 @@ class BootManager:
                     "an existing run_guest owns the target; use `abg hv reboot` "
                     "or explicit `abg vdm reboot` recovery first"
                 )
-            mu_artifacts = self._pin_left_usb3_artifact(
-                profile, mu_artifacts,
-                usb3_right=usb3_right, usb3_left=usb3_left, usb4_left=usb4_left,
-            )
-            m1n1_artifacts, mu_artifacts = self._artifact_paths(
-                profile, m1n1_artifacts, mu_artifacts
-            )
+            self._pending_spec = spec
+            self._pending_started_at = time.time()
+
+        try:
             validation = self.validate(
                 profile,
-                m1n1_artifacts=m1n1_artifacts,
-                mu_artifacts=mu_artifacts,
+                m1n1_artifacts=spec.m1n1_artifacts,
+                mu_artifacts=spec.mu_artifacts,
                 winpe_image=winpe_image,
                 winpe_image_sha256=winpe_image_sha256,
                 usb3_right=usb3_right,
@@ -821,34 +958,25 @@ class BootManager:
             )
             if not validation["valid"]:
                 raise RuntimeError(validation["output"])
-            command = tuple(self._command(
-                profile,
-                m1n1_artifacts=m1n1_artifacts,
-                mu_artifacts=mu_artifacts,
-                winpe_image=winpe_image,
-                winpe_image_sha256=winpe_image_sha256,
-            ))
-            environment = tuple(sorted(self._environment(
-                profile,
-                usb3_right=usb3_right,
-                usb3_left=usb3_left,
-                usb4_left=usb4_left,
-                gpu_initdata=gpu_initdata,
-            ).items()))
-            spec = BootStartSpec(
-                profile=profile,
-                usb3_right=usb3_right,
-                usb3_left=usb3_left,
-                usb4_left=usb4_left,
-                gpu_initdata=gpu_initdata,
-                m1n1_artifacts=m1n1_artifacts,
-                mu_artifacts=mu_artifacts,
-                winpe_image=winpe_image,
-                winpe_image_sha256=winpe_image_sha256,
-                command=command,
-                environment=environment,
-            )
-            return self._spawn_locked(spec, attempt=1)
+            with self._lock:
+                if self._pending_spec != spec:
+                    raise RuntimeError("boot validation ownership changed")
+                owners = external_proxy_owners()
+                if owners:
+                    raise BusyError(
+                        "the target became externally owned during boot "
+                        "validation; retry after the owner exits"
+                    )
+                self._pending_spec = None
+                self._pending_started_at = None
+                return self._spawn_locked(spec, attempt=1)
+        except Exception:
+            with self._changed:
+                if self._pending_spec == spec:
+                    self._pending_spec = None
+                    self._pending_started_at = None
+                    self._changed.notify_all()
+            raise
 
     def _spawn_locked(self, spec: BootStartSpec, *, attempt: int) -> dict:
         """Spawn one launcher attempt while ``self._lock`` is held."""
@@ -1389,6 +1517,22 @@ class BootManager:
             return self.status()
 
     def status(self) -> dict:
+        if self._pending_spec is not None:
+            return {
+                "state": "validating",
+                "profile": self._pending_spec.profile,
+                "pid": None,
+                "root_pid": None,
+                "attempt": 1,
+                "started_at": self._pending_started_at,
+                "log": None,
+                "outcome": None,
+                "returncode": None,
+                "detail": {
+                    "start_spec": self._pending_spec.public(),
+                    "phase": "artifact-validation",
+                },
+            }
         if not self.run:
             return {"state": "idle", "profiles": self.list_profiles()}
         return {

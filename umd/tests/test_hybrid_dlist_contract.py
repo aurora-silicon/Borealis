@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Static contract for the bounded hybrid-discrete dList selector."""
+"""Static contract for the retired hybrid dList experiment.
+
+The unified NTAS0024 adapter owns both render and the internal panel.  Keep the
+small dList artifact buildable for provenance, but never advertise a hybrid
+role or register it in the active INF.
+"""
 
 from pathlib import Path
 
@@ -32,19 +37,20 @@ require("D3DDDI_DLIST_QUERY_DECISION_FACTOR_DLIST_APP_ENTRY" in SOURCE,
         "the dList decision is not attributed to its policy entry")
 require("malloc" not in SOURCE and "HeapAlloc" not in SOURCE,
         "the hot dList callback performs an allocation")
-require("caps->HybridDiscrete = TRUE;" in CAPS,
-        "the KMD does not advertise the discrete hybrid role")
+require("caps->HybridDiscrete = FALSE;" in CAPS,
+        "the unified KMD falsely advertises the discrete hybrid role")
 require("caps->HybridIntegrated = FALSE;" in CAPS,
-        "the render-only KMD falsely advertises an integrated role")
-require("caps->MemoryManagementCaps.CrossAdapterResource = 1;" in CAPS,
-        "hybrid selection is not paired with cross-adapter resources")
-require("UserModeDListDriverName" in INF and
-        "%REG_MULTI_SZ%, AuroraDList.dll" in INF,
-        "the dList DLL is not registered by name")
+        "the unified KMD falsely advertises an integrated hybrid role")
+require("DelReg       = AppleAgxWddm_LegacyHybridSettings" in INF,
+        "the active install does not remove stale hybrid settings")
+legacy = INF[INF.index("[AppleAgxWddm_LegacyHybridSettings]") :]
+legacy = legacy[:legacy.index("\n[")]
+require("HKR,,UserModeDListDriverName" in legacy,
+        "the legacy cleanup does not remove the dList registration")
 require("UserModeDListDriverNameWow" not in "\n".join(
             line.split(";", 1)[0] for line in INF.splitlines()),
         "the native ARM64 dList is incorrectly registered for WOW")
 require("AuroraDList.dll" in BUILD and "204800" in BUILD,
         "the build does not emit and bound the dList DLL")
 
-print("hybrid-dlist: OK (allocation-free high-performance selector)")
+print("hybrid-dlist: OK (unified adapter; legacy selector unregistered)")

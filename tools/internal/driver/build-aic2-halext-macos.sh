@@ -84,7 +84,7 @@ flags=(
     -Wno-everything -O2 -fno-stack-protector -gcodeview -c
 )
 
-for unit in HalExtAppleInterruptController aic1_layout aic2_layout aic3_layout aic_native aic2_ipi aic_target; do
+for unit in HalExtAppleInterruptController aic1_layout aic2_layout aic3_layout aic_native aic2_ipi aic_target nt_kernel_resolve; do
     case $unit in
         HalExtAppleInterruptController) input=$src/$unit.c ;;
         *) input=$aic/$unit.c ;;
@@ -103,7 +103,7 @@ done
     "$out/HalExtAppleInterruptController.obj" \
     "$out/aic1_layout.obj" "$out/aic2_layout.obj" \
     "$out/aic3_layout.obj" "$out/aic_native.obj" "$out/aic2_ipi.obj" \
-    "$out/aic_target.obj" \
+    "$out/aic_target.obj" "$out/nt_kernel_resolve.obj" \
     "$wdk/Lib/10.0.26100.0/km/ARM64/halextlib.lib" \
     "$wdk/Lib/10.0.26100.0/km/ARM64/libcntpr.lib" \
     "$wdk/Lib/10.0.26100.0/km/ARM64/bufferoverflowfastfailk.lib"

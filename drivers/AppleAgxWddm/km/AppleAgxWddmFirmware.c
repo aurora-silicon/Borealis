@@ -226,6 +226,9 @@ static NTSTATUS AgxwFirmwareInitdataRelease(PAGXW_ADAPTER Adapter)
     Adapter->DeviceControlChannelReady = FALSE;
     RtlZeroMemory(&Adapter->DeviceControlChannel,
                   sizeof(Adapter->DeviceControlChannel));
+    Adapter->EventChannelReady = FALSE;
+    RtlZeroMemory(&Adapter->EventChannel,
+                  sizeof(Adapter->EventChannel));
     for (index = Adapter->InitdataAllocationCount; index > 0u; index--) {
         PAGXW_INITDATA_ALLOCATION record =
             &Adapter->InitdataAllocations[index - 1u];
@@ -277,6 +280,7 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
     PAGXW_INITDATA_ALLOCATION private_record;
     PAGXW_INITDATA_ALLOCATION shared_record;
     const struct ntasi_agx_initdata_channel_layout_entry *channel;
+    const struct ntasi_agx_initdata_channel_layout_entry *event_channel;
     volatile LONG *read_pointer;
     volatile LONG *write_pointer;
     uint8_t *message;
@@ -286,6 +290,9 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
     Adapter->DeviceControlChannelReady = FALSE;
     RtlZeroMemory(&Adapter->DeviceControlChannel,
                   sizeof(Adapter->DeviceControlChannel));
+    Adapter->EventChannelReady = FALSE;
+    RtlZeroMemory(&Adapter->EventChannel,
+                  sizeof(Adapter->EventChannel));
     result = ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout);
     if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -295,6 +302,7 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
     shared_record = &Adapter->InitdataAllocations[
         NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED];
     channel = &layout.channels[NTASI_AGX_INITDATA_CHAN_DEVCTRL];
+    event_channel = &layout.channels[NTASI_AGX_INITDATA_CHAN_EVENT];
     if (private_record->Backing.CpuAddress == NULL ||
         private_record->Backing.Mdl == NULL ||
         shared_record->Backing.CpuAddress == NULL ||
@@ -304,7 +312,17 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
             private_record->Backing.Size - channel->ring_offset ||
         channel->state_offset > shared_record->Backing.Size ||
         NTASI_AGX_CHANSTATE_WPTR + sizeof(*write_pointer) >
-            shared_record->Backing.Size - channel->state_offset) {
+            shared_record->Backing.Size - channel->state_offset ||
+        event_channel->ring_access !=
+            NTASI_AGX_INITDATA_CHANNEL_RING_SHARED ||
+        event_channel->ring_offset > shared_record->Backing.Size ||
+        event_channel->ring_size >
+            shared_record->Backing.Size - event_channel->ring_offset ||
+        event_channel->state_offset > shared_record->Backing.Size ||
+        event_channel->state_size >
+            shared_record->Backing.Size - event_channel->state_offset ||
+        event_channel->state_size <
+            NTASI_AGX_CHANSTATE_WPTR + sizeof(*write_pointer)) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -332,6 +350,8 @@ static NTSTATUS AgxwFirmwareQueueDeviceControl(PAGXW_ADAPTER Adapter)
     KeMemoryBarrier();
     Adapter->DeviceControlChannel = *channel;
     Adapter->DeviceControlChannelReady = TRUE;
+    Adapter->EventChannel = *event_channel;
+    Adapter->EventChannelReady = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -347,10 +367,13 @@ static NTSTATUS AgxwFirmwarePopulateIoMappings(PAGXW_ADAPTER Adapter)
     enum ntasi_agx_iomap_status core_status;
     NTSTATUS status = STATUS_SUCCESS;
     uint32_t index;
+    BOOLEAN retained_mappings;
+    uint32_t retained_mapping_count;
 
-    if (Adapter->MmioMappingCount != 0u) {
+    retained_mappings = Adapter->MmioMappingCount != 0u;
+    retained_mapping_count = Adapter->MmioMappingCount;
+    if (retained_mapping_count > RTL_NUMBER_OF(Adapter->MmioMappings))
         return STATUS_INVALID_DEVICE_STATE;
-    }
     blob = Adapter->InitdataAllocations[
         NTASI_AGX_INITDATA_ALLOC_HWDATA_B].Backing.CpuAddress;
     if (blob == NULL) {
@@ -434,18 +457,33 @@ static NTSTATUS AgxwFirmwarePopulateIoMappings(PAGXW_ADAPTER Adapter)
                     page * NTASI_AGX_UAT_PAGE_SIZE;
             }
         }
-        status = AgxwKernelUatMapPages(
-            Adapter, next_dva, pages, page_count,
-            entries[index].readwrite != 0u ? AgxwKernelFwMmioRw
-                                            : AgxwKernelFwMmioRo);
-        if (!NT_SUCCESS(status)) {
-            goto done;
+        if (retained_mappings) {
+            const AGXW_MMIO_MAPPING *record;
+
+            if (record_index >= retained_mapping_count) {
+                status = STATUS_INVALID_DEVICE_STATE;
+                goto done;
+            }
+            record = &Adapter->MmioMappings[record_index];
+            if (!record->InUse || record->Dva != next_dva ||
+                record->PageCount != page_count) {
+                status = STATUS_INVALID_DEVICE_STATE;
+                goto done;
+            }
+        } else {
+            status = AgxwKernelUatMapPages(
+                Adapter, next_dva, pages, page_count,
+                entries[index].readwrite != 0u ? AgxwKernelFwMmioRw
+                                                : AgxwKernelFwMmioRo);
+            if (!NT_SUCCESS(status))
+                goto done;
+            Adapter->MmioMappings[record_index].InUse = TRUE;
+            Adapter->MmioMappings[record_index].Dva = next_dva;
+            Adapter->MmioMappings[record_index].PageCount = page_count;
         }
-        Adapter->MmioMappings[record_index].InUse = TRUE;
-        Adapter->MmioMappings[record_index].Dva = next_dva;
-        Adapter->MmioMappings[record_index].PageCount = page_count;
         record_index++;
-        Adapter->MmioMappingCount = record_index;
+        if (!retained_mappings)
+            Adapter->MmioMappingCount = record_index;
         entries[index].virt_addr = next_dva + entry_offset;
         next_dva += span;
     }
@@ -473,17 +511,32 @@ static NTSTATUS AgxwFirmwarePopulateIoMappings(PAGXW_ADAPTER Adapter)
             pages[page] = NTASI_AGX_IOMAP_T602X_SRAM_BASE +
                 (uint64_t)page * NTASI_AGX_UAT_PAGE_SIZE;
         }
-        status = AgxwKernelUatMapPages(
-            Adapter, next_dva, pages, sram_pages,
-            AgxwKernelFwSharedRwMmioVa);
-        if (!NT_SUCCESS(status)) {
-            goto done;
+        if (retained_mappings) {
+            const AGXW_MMIO_MAPPING *record;
+
+            if (record_index >= retained_mapping_count) {
+                status = STATUS_INVALID_DEVICE_STATE;
+                goto done;
+            }
+            record = &Adapter->MmioMappings[record_index];
+            if (!record->InUse || record->Dva != next_dva ||
+                record->PageCount != sram_pages) {
+                status = STATUS_INVALID_DEVICE_STATE;
+                goto done;
+            }
+        } else {
+            status = AgxwKernelUatMapPages(
+                Adapter, next_dva, pages, sram_pages,
+                AgxwKernelFwSharedRwMmioVa);
+            if (!NT_SUCCESS(status))
+                goto done;
+            Adapter->MmioMappings[record_index].InUse = TRUE;
+            Adapter->MmioMappings[record_index].Dva = next_dva;
+            Adapter->MmioMappings[record_index].PageCount = sram_pages;
         }
-        Adapter->MmioMappings[record_index].InUse = TRUE;
-        Adapter->MmioMappings[record_index].Dva = next_dva;
-        Adapter->MmioMappings[record_index].PageCount = sram_pages;
         record_index++;
-        Adapter->MmioMappingCount = record_index;
+        if (!retained_mappings)
+            Adapter->MmioMappingCount = record_index;
         if (ntasi_agx_iomap_blob_write_sram_ptr(
                 blob, NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE,
                 next_dva) != NTASI_AGX_IOMAP_OK) {
@@ -491,9 +544,132 @@ static NTSTATUS AgxwFirmwarePopulateIoMappings(PAGXW_ADAPTER Adapter)
         }
     }
 
+    if (retained_mappings &&
+        record_index != retained_mapping_count)
+        status = STATUS_INVALID_DEVICE_STATE;
+
 done:
     ExFreePoolWithTag(pages, AGXW_FW_IOMAP_TAG);
     return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwFirmwareRebuildRetainedGraph(PAGXW_ADAPTER Adapter)
+{
+    struct ntasi_agx_initdata_root_verstamped *root;
+    struct ntasi_agx_initdata_region_b_g14x *runtime;
+    struct ntasi_agx_initdata_fw_status *fw_status;
+    NTSTATUS status;
+    uint32_t index;
+    int result;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->RtkitInitialized || Adapter->AscCpuStarted ||
+        !Adapter->HandoffValidated || !Adapter->InitdataGraphReady ||
+        Adapter->InitdataPublished ||
+        Adapter->InitdataAllocationCount != NTASI_AGX_INITDATA_ALLOC_COUNT ||
+        Adapter->MmioMappingCount == 0u || Adapter->HeapSetState == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (Adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A] == NULL ||
+        Adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_A] <
+            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE ||
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B] == NULL ||
+        Adapter->ApertureLengths[NTASI_AGX_RESOURCE_HWDATA_B] <
+            NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE ||
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS] == NULL ||
+        Adapter->ApertureLengths[NTASI_AGX_RESOURCE_GLOBALS] <
+            NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    for (index = 0u; index < Adapter->InitdataAllocationCount; index++) {
+        const struct ntasi_agx_initdata_allocation *planned =
+            &Adapter->InitdataPlan.allocations[index];
+        PAGXW_INITDATA_ALLOCATION record =
+            &Adapter->InitdataAllocations[index];
+
+        if (!AgxwInitdataRecordReady(planned, record) ||
+            record->Backing.CpuAddress == NULL ||
+            record->Backing.Size < planned->map_size)
+            return STATUS_INVALID_DEVICE_STATE;
+        /* Every byte is firmware-private or firmware-shared backing. ASC is
+         * physically stopped and all transient submission owners are gone,
+         * so a fresh epoch must not inherit even an unused stale channel word. */
+        RtlZeroMemory(record->Backing.CpuAddress, record->Backing.Size);
+    }
+
+    RtlCopyMemory(
+        Adapter->InitdataAllocations[
+            NTASI_AGX_INITDATA_ALLOC_HWDATA_A].Backing.CpuAddress,
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_A],
+        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_A_SIZE);
+    RtlCopyMemory(
+        Adapter->InitdataAllocations[
+            NTASI_AGX_INITDATA_ALLOC_HWDATA_B].Backing.CpuAddress,
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_HWDATA_B],
+        NTASI_AGX_INITDATA_G14X_V13_5_HWDATA_B_SIZE);
+    RtlCopyMemory(
+        Adapter->InitdataAllocations[
+            NTASI_AGX_INITDATA_ALLOC_GLOBALS].Backing.CpuAddress,
+        Adapter->ApertureBases[NTASI_AGX_RESOURCE_GLOBALS],
+        NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
+
+    status = AgxwFirmwarePopulateIoMappings(Adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+    root = (struct ntasi_agx_initdata_root_verstamped *)
+        Adapter->InitdataAllocations[
+            NTASI_AGX_INITDATA_ALLOC_ROOT].Backing.CpuAddress;
+    runtime = (struct ntasi_agx_initdata_region_b_g14x *)
+        Adapter->InitdataAllocations[
+            NTASI_AGX_INITDATA_ALLOC_RUNTIME_POINTERS].Backing.CpuAddress;
+    fw_status = (struct ntasi_agx_initdata_fw_status *)
+        Adapter->InitdataAllocations[
+            NTASI_AGX_INITDATA_ALLOC_FW_STATUS].Backing.CpuAddress;
+    result = ntasi_agx_initdata_g14x_v13_5_build(
+        root, runtime, &Adapter->InitdataAddresses);
+    if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+        result = ntasi_agx_initdata_g14x_v13_5_channels_publish(
+            runtime, fw_status,
+            Adapter->InitdataPlan.allocations[
+                NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].dva,
+            Adapter->InitdataPlan.allocations[
+                NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE].data_size,
+            Adapter->InitdataPlan.allocations[
+                NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].dva,
+            Adapter->InitdataPlan.allocations[
+                NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED].data_size);
+    }
+    if (result == NTASI_AGX_INITDATA_G14X_V13_5_OK) {
+        result = ntasi_agx_initdata_g14x_v13_5_stats_frag_init(
+            Adapter->InitdataAllocations[
+                NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.CpuAddress,
+            Adapter->InitdataAllocations[
+                NTASI_AGX_INITDATA_ALLOC_STATS_FRAG].Backing.Size);
+    }
+    if (result != NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    Adapter->DeviceControlChannelReady = FALSE;
+    RtlZeroMemory(&Adapter->DeviceControlChannel,
+                  sizeof(Adapter->DeviceControlChannel));
+    Adapter->EventChannelReady = FALSE;
+    RtlZeroMemory(&Adapter->EventChannel,
+                  sizeof(Adapter->EventChannel));
+    status = AgxwFirmwareQueueDeviceControl(Adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+    for (index = 0u; index < Adapter->InitdataAllocationCount; index++) {
+        PAGXW_KERNEL_ALLOCATION backing =
+            &Adapter->InitdataAllocations[index].Backing;
+
+        if (backing->CacheType == MmCached)
+            KeFlushIoBuffers(backing->Mdl, FALSE, TRUE);
+    }
+    KeMemoryBarrier();
+    Adapter->FirmwareState.root_device_address =
+        Adapter->InitdataPlan.allocations[
+            NTASI_AGX_INITDATA_ALLOC_ROOT].dva;
+    Adapter->InitData = &Adapter->InitdataPlan;
+    return STATUS_SUCCESS;
 }
 
 static int32_t AgxwFirmwareBuildInitdata(
@@ -1107,6 +1283,40 @@ int32_t AgxwReleaseFirmwareHandoff(void *Context)
         return 0;
     }
     return AgxwFirmwareResultStatus(adapter, result);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwRestartFirmwareRetained(PAGXW_ADAPTER Adapter)
+{
+    NTSTATUS status;
+    int result;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->AscCpuStarted || !Adapter->RtkitInitialized ||
+        !Adapter->InitdataGraphReady || Adapter->InitdataPublished ||
+        Adapter->FirmwareBooted || Adapter->HeapSetState == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    result = agxw_firmware_restart_retained(
+        &Adapter->FirmwareState, &Adapter->FirmwareOps);
+    if (result == AGXW_FIRMWARE_OK) {
+        Adapter->InitData = &Adapter->InitdataPlan;
+        Adapter->FirmwareBooted = TRUE;
+        AgxwMailboxQueueWorker(Adapter);
+        return STATUS_SUCCESS;
+    }
+    Adapter->FirmwareBooted = FALSE;
+    status = !NT_SUCCESS((NTSTATUS)Adapter->FirmwareState.platform_status)
+                 ? (NTSTATUS)Adapter->FirmwareState.platform_status
+                 : !NT_SUCCESS(
+                       (NTSTATUS)Adapter->FirmwareState.release_status)
+                       ? (NTSTATUS)Adapter->FirmwareState.release_status
+                       : STATUS_DEVICE_HARDWARE_ERROR;
+    /* The portable failure transaction asks the RTKit platform to quiesce.
+     * Verify that its strongest postcondition (ASC STOP) is real before the
+     * DDI reports the exact primary error. */
+    if (!NT_SUCCESS(AgxwStopRestartedAscCpu(Adapter)))
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    return status;
 }
 
 VOID AgxwInitializeFirmwareHandoff(PAGXW_ADAPTER Adapter)

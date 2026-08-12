@@ -25,9 +25,9 @@ THREE THINGS THIS DECODER REFUSES TO ASSUME.
 
 2.  THE VERSION.  This tree's current driver writes the version and size
     declared by AppleDisplayStartTelemetry.h unconditionally from StartDevice
-    (AppleDisplay.c, publish/init).  The known repo v2 prefix (160 bytes) is
-    still accepted so evidence captured before the v3 post-RTKit result fields
-    were appended remains usable.  Every other version/size pair is foreign.
+    (AppleDisplay.c, publish/init).  The known repo v2 (160-byte) and v3
+    (168-byte) prefixes are still accepted so earlier takeover evidence remains
+    usable.  Every other version/size pair is foreign.
     Measured on J414s 2026-08-06: the guest holds a version 10, 552-byte
     record under the same value name -- written by the PRE-REPO
     "0.4.12.0 (07/30/2026)" lineage, whose struct and stage enum no source
@@ -93,10 +93,9 @@ SIGNATURE = _parse_define(
 )
 VERSION = _parse_define(r"APPLE_DISPLAY_START_TELEMETRY_VERSION\s+(\d+)u")
 
-# v2 is this repo's exact 160-byte prefix from AppleDisplay 0.5.3.0.  v3 only
-# appends two statuses, so the compiler-generated current layout can decode
-# every physically present v2 field without inventing the missing suffix.
-KNOWN_LEGACY_LAYOUTS = frozenset({(2, 160)})
+# v2 and v3 are exact prefixes of v4.  The compiler-generated current layout
+# can decode every physically present legacy field without inventing suffixes.
+KNOWN_LEGACY_LAYOUTS = frozenset({(2, 160), (3, 168)})
 
 
 def _parse_struct_fields() -> list[tuple[str, str]]:
@@ -201,6 +200,7 @@ SENTINEL_STATUS_FIELDS = frozenset(
         "dart_adopt_status",
         "dcp_takeover_status",
         "dcp_cleanup_status",
+        "dcpep_init_status",
     }
 )
 
@@ -417,8 +417,8 @@ def report(record: dict[str, int], provenance: str = "") -> int:
 
     if legacy:
         print(
-            f"NOTE: known repo legacy record v{version}/{declared}; the v3 "
-            "DCP takeover/cleanup status suffix is not present."
+            f"NOTE: known repo legacy record v{version}/{declared}; fields "
+            "added after this exact prefix are NOT PRESENT."
         )
         print()
 
@@ -482,6 +482,12 @@ def report(record: dict[str, int], provenance: str = "") -> int:
                   f"   rtkit_crashed: {record.get('dcp_rtkit_crashed')}"
                   f"   panel_powered: {record.get('dcp_panel_powered')}")
             print(f"  timing_count         : {record.get('dcp_timing_count')}")
+            dcpep_ready = record.get("dcpep_ready")
+            dcpep_status = record.get("dcpep_init_status")
+            print(f"  dcpep ready          : "
+                  f"{('NOT PRESENT' if dcpep_ready is None else dcpep_ready)}"
+                  + ("   init status: NOT PRESENT" if dcpep_status is None
+                     else f"   init status: {status_text(dcpep_status, 'dcpep_init_status')}"))
             print(f"  dcpep callbacks      : seen "
                   f"{record.get('dcpep_callbacks_seen')} declined "
                   f"{record.get('dcpep_callbacks_declined')} last tag "

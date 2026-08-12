@@ -299,14 +299,18 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
     if (blob_size < sizeof(struct agxw_submit_private)) {
         return -1;
     }
-    if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION) {
+    if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V1 &&
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION) {
         return -1;
     }
     if (submit->struct_size < sizeof(struct agxw_submit_private) ||
         submit->struct_size > blob_size) {
         return -1;
     }
-    if (submit->reserved != 0) {
+    if ((submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V1 &&
+         submit->flags != 0) ||
+        (submit->version == AGXW_SUBMIT_PRIVATE_VERSION &&
+         (submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) != 0)) {
         return -1;
     }
     /* Contract version 1 inherits AppleAgxGpu's gap: input dependency barriers

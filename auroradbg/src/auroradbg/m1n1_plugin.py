@@ -26,13 +26,13 @@ from auroradbg.gpu_handoff import install as install_gpu_handoff
 auroradbg_gpu = install_gpu_handoff(hv)
 hv.shell_locals["auroradbg_gpu"] = auroradbg_gpu
 
-# The initdata opt-in is a bring-up path, so retain a narrowly bounded trace of
-# the ownership boundary until the GPU firmware boot is proven.  These seven
-# write-only ranges catch the first PMGR transition, ASC RUN edge, mailbox
-# reset, and RTKit message without trapping any polling reads or ordinary GPU
-# MMIO.  ASYNC preserves the hardware write path; the host merely receives the
-# event record afterward with CPU and guest PC.
-if os.environ.get("AURORADBG_GPU_INITDATA") == "1":
+# GPU MMIO tracing is a separate, debug-only opt-in.  Normal GPU boots must not
+# trap the hot ASC mailbox path: doing so logs every RTKit message and prevents
+# the GPU from running at full speed.
+if (
+    os.environ.get("AURORADBG_GPU_INITDATA") == "1"
+    and os.environ.get("AURORADBG_GPU_MMIO_TRACE") == "1"
+):
     from m1n1.hv import TraceMode
     from m1n1.utils import irange
 
@@ -67,7 +67,10 @@ hv.shell_locals["auroradbg_usb"] = auroradbg_usb
 from auroradbg.windows_storage import WindowsStorageHandoff
 
 auroradbg_storage = WindowsStorageHandoff(hv)
-auroradbg_storage_state = auroradbg_storage.install()
+# Storage bring-up patches are quarantined while the external SSD is absent.
+# Keep the object available for read-only diagnostics, but install no Storport,
+# UASP Full64, xHCI capability, hypercall, or binary hooks during normal boot.
+auroradbg_storage_state = auroradbg_storage.status()
 
 from auroradbg.windows_debug_preload import load as load_windows_debug
 

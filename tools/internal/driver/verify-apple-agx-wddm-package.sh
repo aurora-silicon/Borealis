@@ -8,9 +8,11 @@ project_dir=${AURORA_REPO_ROOT:-${script_dir:h:h:h}}
 asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE to the toolchain workspace}
 stage=${1:-$project_dir/build/apple-agx-wddm-stage}
 manifest=$stage/SHA256SUMS.txt
+inf=$stage/package/AppleAgxWddm.inf
 signer=${OSSLSIGNCODE:-$(command -v osslsigncode || true)}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 catalog_verifier=$project_dir/integration/hardware/m2-pro/usb-bot/verify-inf-catalog.py
+umd_registration_checker=${AURORA_UMD_REGISTRATION_CHECKER:-$project_dir/drivers/AppleAgxWddm/tests/check-inf-umd-registration.py}
 signer_cert=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}/tools/certificates/OEM_Test_Cert_2017.cer
 
 for required in "$manifest" \
@@ -20,11 +22,18 @@ for required in "$manifest" \
     "$stage/package/dxvk_d3d11.dll" "$stage/package/dxvk_dxgi.dll" \
     "$stage/package/vulkan_asahi.dll" \
     "$stage/package/asahi_d3dkmt_icd.json" \
-    "$catalog_verifier" "$signer_cert"; do
+    "$catalog_verifier" "$umd_registration_checker" "$signer_cert"; do
     [[ -f $required ]] || { print -u2 "missing AppleAgxWddm package input: $required"; exit 2; }
 done
 [[ -n $signer && -x $signer ]] || { print -u2 'missing osslsigncode'; exit 2; }
 [[ -x $readobj ]] || { print -u2 "missing llvm-readobj: $readobj"; exit 2; }
+d3d12_umd_present=0
+if grep -Eiq '^[[:space:]]*HKR.*,.*UserModeDriverName.*d3d12agx_umd\.dll' "$inf"; then
+    d3d12_umd_present=1
+    [[ -f $stage/package/d3d12agx_umd.dll ]] || {
+        print -u2 'INF registers d3d12agx_umd.dll but the package omits it'; exit 2
+    }
+fi
 if find "$stage" -type f -iname '*.pfx' -print -quit | grep -q .; then
     print -u2 'refusing an AppleAgxWddm stage containing a private-key PFX'; exit 3
 fi
@@ -38,8 +47,11 @@ for member in package/AppleAgxWddm.inf package/AppleAgxWddm.sys \
         print -u2 "SHA256SUMS.txt does not pin $member"; exit 3
     }
 done
-
-inf=$stage/package/AppleAgxWddm.inf
+if (( d3d12_umd_present )); then
+    grep -Eq '^[[:xdigit:]]{64}  ./package/d3d12agx_umd\.dll$' "$manifest" || {
+        print -u2 'SHA256SUMS.txt does not pin package/d3d12agx_umd.dll'; exit 3
+    }
+fi
 
 # Completeness: every [SourceDisksFiles] member must exist in the package.
 # pnputil stages those files before anything else, so one missing file
@@ -104,7 +116,9 @@ headers=$($readobj --file-headers --coff-imports "$stage/package/AppleAgxWddm.sy
 [[ $headers == *IMAGE_FILE_MACHINE_ARM64* ]] || {
     print -u2 'AppleAgxWddm is not an ARM64 PE'; exit 3
 }
-for user_pe in AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll vulkan_asahi.dll; do
+user_pes=(AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll vulkan_asahi.dll)
+(( d3d12_umd_present )) && user_pes+=(d3d12agx_umd.dll)
+for user_pe in $user_pes; do
     user_headers=$($readobj --file-headers "$stage/package/$user_pe")
     [[ $user_headers == *IMAGE_FILE_MACHINE_ARM64* ]] || {
         print -u2 "$user_pe is not an ARM64 PE"; exit 3
@@ -114,6 +128,14 @@ triton_exports=$($readobj --coff-exports "$stage/package/AuroraD3D11Triton.dll")
 [[ $triton_exports == *OpenAdapter10_2* ]] || {
     print -u2 'AuroraD3D11Triton.dll does not export OpenAdapter10_2'; exit 3
 }
+if (( d3d12_umd_present )); then
+    d3d12_exports=$($readobj --coff-exports "$stage/package/d3d12agx_umd.dll" | \
+        awk '/^[[:space:]]*Name:/ { print $2 }')
+    [[ $d3d12_exports == OpenAdapter12 ]] || {
+        print -u2 "d3d12agx_umd.dll exports must be exactly OpenAdapter12; got ${(qq)d3d12_exports}"
+        exit 3
+    }
+fi
 dxvk_imports=$($readobj --coff-imports "$stage/package/dxvk_d3d11.dll")
 [[ $dxvk_imports == *DXVK_DXGI.DLL* ]] || {
     print -u2 'dxvk_d3d11.dll does not import the renamed dxvk_dxgi.dll'; exit 3
@@ -146,7 +168,7 @@ PYEOF
 # The packaged INF must satisfy the UMD-registration contract exactly as the
 # source .inx does -- including the all-present-or-all-absent WOW rule that
 # the 2026-08-06 install failure created.
-python3 "$project_dir/drivers/AppleAgxWddm/tests/check-inf-umd-registration.py" \
+python3 "$umd_registration_checker" \
     --inf "$inf" >/dev/null || {
     print -u2 'packaged AppleAgxWddm.inf fails the UMD-registration contract'; exit 3
 }
@@ -177,8 +199,10 @@ python3 "$catalog_verifier" --catalog "$stage/package/AppleAgxWddm.cat" \
 # it too (as a PE member, i.e. by authenticode digest), or driver-store
 # validation rejects the package. Verify it exactly the way the .sys is
 # verified.
-for pe_member in AppleAgxWddm.sys AuroraD3D11Triton.dll dxvk_d3d11.dll \
-    dxvk_dxgi.dll vulkan_asahi.dll; do
+catalog_pes=(AppleAgxWddm.sys AuroraD3D11Triton.dll dxvk_d3d11.dll \
+    dxvk_dxgi.dll vulkan_asahi.dll)
+(( d3d12_umd_present )) && catalog_pes+=(d3d12agx_umd.dll)
+for pe_member in $catalog_pes; do
     set +e
     verify_output=$($signer verify -catalog "$stage/package/AppleAgxWddm.cat" \
         -in "$stage/package/$pe_member" 2>&1)
@@ -201,6 +225,8 @@ for pe_member in AppleAgxWddm.sys AuroraD3D11Triton.dll dxvk_d3d11.dll \
 done
 
 print 'AppleAgxWddm signed package verification: PASS'
-(cd "$stage/package" && shasum -a 256 AppleAgxWddm.inf AppleAgxWddm.sys \
-    AppleAgxWddm.cat AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll \
-    vulkan_asahi.dll asahi_d3dkmt_icd.json)
+digest_members=(AppleAgxWddm.inf AppleAgxWddm.sys AppleAgxWddm.cat \
+    AuroraD3D11Triton.dll dxvk_d3d11.dll dxvk_dxgi.dll vulkan_asahi.dll \
+    asahi_d3dkmt_icd.json)
+(( d3d12_umd_present )) && digest_members+=(d3d12agx_umd.dll)
+(cd "$stage/package" && shasum -a 256 $digest_members)

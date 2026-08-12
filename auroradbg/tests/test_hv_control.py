@@ -2,10 +2,31 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from auroradbg.hv_control import HVControlAdapter, _FaultScope
+from auroradbg.hv_control import HVControlAdapter, _Command, _FaultScope
 
 
 class FaultScopeTests(unittest.TestCase):
+    def test_expired_queued_command_is_discarded_before_execution(self):
+        hv = SimpleNamespace(
+            shell_locals={}, run_shell=lambda: None, xfer_dev=None,
+        )
+        adapter = HVControlAdapter(hv, "/tmp/test-auroradbg-hv.sock")
+        adapter._execute = Mock()
+        expired = _Command({"id": "expired", "method": "eval"})
+        expired.cancelled.set()
+        resume = _Command({"id": "resume", "method": "continue"})
+        adapter.queue.put(expired)
+        adapter.queue.put(resume)
+
+        adapter.run_shell()
+
+        self.assertTrue(expired.done.is_set())
+        self.assertEqual(
+            expired.response["error"]["code"], "CancelledError",
+        )
+        adapter._execute.assert_not_called()
+        self.assertTrue(resume.started.is_set())
+
     def test_compact_storage_object_is_a_first_class_scope(self):
         storage = object()
         hv = SimpleNamespace(

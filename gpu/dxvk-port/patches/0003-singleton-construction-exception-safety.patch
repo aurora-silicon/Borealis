@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Tue, 11 Aug 2026 18:20:00 -0400
+Subject: [PATCH] util: keep singleton acquisition retryable after exceptions
+
+DxvkInstance construction can fail transiently while the display stack is
+coming up. Singleton::acquire currently increments its use count before it
+constructs the object. If construction throws, createDxgiFactory catches the
+DxvkError, but the singleton is left with a non-zero use count and a null
+object. Every later factory attempt therefore skips construction and returns
+null. DxgiFactory then evaluates m_instance->config() through that null Rc and
+faults while copying the resulting invalid Config reference.
+
+Only increment the use count after construction succeeds. An exception now
+leaves the original zero-count/null-object state intact, allowing DWM's next
+factory attempt to retry Vulkan initialization instead of crashing.
+---
+ src/util/util_singleton.h | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/util/util_singleton.h b/src/util/util_singleton.h
+index 13f858b..7a6a9b2 100644
+--- a/src/util/util_singleton.h
++++ b/src/util/util_singleton.h
+@@ -20,9 +20,11 @@ public:
+   Rc<T> acquire(Args... constantArgs) {
+     std::lock_guard lock(m_mutex);
+ 
+-    if (!(m_useCount++))
++    if (!m_useCount)
+       m_object = new T(constantArgs...);
+ 
++    m_useCount++;
++
+     return m_object;
+   }
+ 
+-- 
+2.50.1
+

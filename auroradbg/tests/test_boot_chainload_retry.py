@@ -61,6 +61,31 @@ class BootChainloadRetryTests(unittest.TestCase):
             "winpe_image_sha256": "abc123",
         })
 
+    def test_exact_duplicate_active_start_is_an_immediate_status_read(self):
+        manager = self.manager()
+        manager._process = SimpleNamespace(pid=101, poll=lambda: None)
+        manager._resolve_start_spec = Mock(return_value=self.spec())
+
+        result = manager.matching_active_start("internal-storage")
+
+        self.assertTrue(result["accepted"])
+        self.assertTrue(result["idempotent"])
+        self.assertEqual(result["pid"], 101)
+
+    def test_exact_duplicate_pending_validation_does_not_wait_on_hash(self):
+        manager = self.manager()
+        manager._process = None
+        manager.run = None
+        manager._pending_spec = self.spec()
+        manager._pending_started_at = 123.0
+        manager._resolve_start_spec = Mock(return_value=self.spec())
+
+        result = manager.matching_active_start("internal-storage")
+
+        self.assertEqual(result["state"], "validating")
+        self.assertTrue(result["idempotent"])
+        self.assertEqual(result["started_at"], 123.0)
+
     def test_pre_mu_transport_exit_enters_recovery_and_wait_spans_it(self):
         callback_seen = threading.Event()
         callback_status = []

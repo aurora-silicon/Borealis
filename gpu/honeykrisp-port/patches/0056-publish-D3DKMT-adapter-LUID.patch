@@ -1,0 +1,38 @@
+From 4c2fba8617cc4bb0a0f6ef7ae2a0aee788ead056 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <dev@aurorasilicon.dev>
+Date: Tue, 11 Aug 2026 19:00:00 -0400
+Subject: [PATCH] hk: publish the D3DKMT adapter LUID
+
+The Windows winsys already retains the exact LUID used to open the dxgkrnl
+adapter, but hk_get_device_properties leaves deviceLUIDValid false. DXVK then
+cannot associate QueryDisplayConfig paths with the Vulkan device and invents a
+process-local LUID for DXGI instead.
+
+Publish the real adapter identity for the D3DKMT backend. Vulkan requires a
+valid Windows device LUID to equal the corresponding IDXGIAdapter LUID, and a
+non-linked adapter must expose exactly one node bit. Keep the legacy private
+NTAGX path invalid because it has no dxgkrnl adapter identity.
+---
+ src/asahi/vulkan/hk_physical_device.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
+index 560313f30b1..9f9e7f7136c 100644
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -1512,6 +1512,13 @@ hk_create_win_physical_device(struct vk_instance *_instance,
+    struct vk_properties properties;
+    hk_get_device_properties(&pdev->dev, instance, &properties);
+ 
++   if (pdev->d3dkmt) {
++      STATIC_ASSERT(sizeof(pdev->adapter_luid) == VK_LUID_SIZE);
++      memcpy(properties.deviceLUID, &pdev->adapter_luid, VK_LUID_SIZE);
++      properties.deviceNodeMask = 1;
++      properties.deviceLUIDValid = true;
++   }
++
+    /* No DRM render node on Windows (SS2.2 P1). */
+    properties.drmHasRender = false;
+ 
+-- 
+2.51.0

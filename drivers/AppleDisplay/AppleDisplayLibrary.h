@@ -26,6 +26,11 @@ NTSTATUS AppleDisplayLibraryRemoveEmbedded(
 NTSTATUS AppleDisplayLibrarySetResourceInventory(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ const struct asi_disp_dcp_resource_inventory *Inventory);
+/* Phase-one stop: blocks Map/Present and obtains the panel-off + RTKit
+ * retirement barrier without releasing paired DART mappings.  The owner then
+ * UnmapScanout's every handle and calls AppleDisplayLibraryStopDevice. */
+NTSTATUS AppleDisplayLibraryBeginScanoutQuiesce(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 
 DXGKDDI_START_DEVICE AppleDisplayLibraryStartDevice;
 DXGKDDI_STOP_DEVICE AppleDisplayLibraryStopDevice;

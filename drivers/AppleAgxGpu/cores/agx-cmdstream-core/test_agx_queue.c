@@ -372,6 +372,63 @@ static void test_invalid_stamp_fault_and_recovery(void)
     check(recovered_generation == generation + 1, "recovery increments generation");
 }
 
+static void test_whole_gpu_halt_resume_preserves_ring_epoch(void)
+{
+    struct ntasi_agx_queue_store store;
+    struct ntasi_agx_queue_reservation failed;
+    struct ntasi_agx_queue_reservation replacement;
+    struct ntasi_agx_queue_outcome outcome;
+    uint32_t commands[3] = {2, 0, 1};
+    uint32_t next[3] = {1, 0, 1};
+    uint32_t generation;
+    uint32_t vertex_wptr;
+    uint32_t compute_wptr;
+
+    ntasi_agx_queue_store_init(&store);
+    create_queue(&store, 17, 8, &generation);
+    check(ntasi_agx_queue_prepare(
+              &store, 17, commands, commands, NULL, 0, &failed) ==
+              NTASI_AGX_QUEUE_OK &&
+          ntasi_agx_queue_arm(&store, failed.token) == NTASI_AGX_QUEUE_OK &&
+          ntasi_agx_queue_publish(&store, failed.token) ==
+              NTASI_AGX_QUEUE_OK,
+          "publish mixed-pipe work before whole-GPU halt");
+    vertex_wptr = failed.end_wptr[0];
+    compute_wptr = failed.end_wptr[2];
+
+    check(ntasi_agx_queue_fail(
+              &store, 17, NTASI_AGX_QUEUE_FAULT_RESET) ==
+              NTASI_AGX_QUEUE_OK,
+          "whole-GPU halt fails old queue epoch");
+    check(ntasi_agx_queue_resume_after_halt(&store, 17) ==
+              NTASI_AGX_QUEUE_ERR_BUSY,
+          "halt resume refuses before old outcome is consumed");
+    check(ntasi_agx_queue_take_outcome(&store, &outcome) ==
+              NTASI_AGX_QUEUE_OK &&
+          !outcome.succeeded && outcome.token == failed.token,
+          "whole-GPU halt drains exact old outcome");
+    check(ntasi_agx_queue_resume_after_halt(&store, 17) ==
+              NTASI_AGX_QUEUE_OK,
+          "halt resume reopens drained retained queue");
+    check(store.queues[16].generation == generation,
+          "halt resume preserves persistent queue generation");
+
+    check(ntasi_agx_queue_prepare(
+              &store, 17, next, next, NULL, 0, &replacement) ==
+              NTASI_AGX_QUEUE_OK,
+          "retained queue accepts replacement work");
+    check(replacement.start_wptr[0] == vertex_wptr &&
+          replacement.start_wptr[2] == compute_wptr,
+          "retained queue continues at post-fault ring pointers");
+    check((replacement.new_pipe_mask & 0x5u) == 0x5u,
+          "first post-halt work re-registers each used pipe");
+    check(replacement.target_stamp[0] ==
+              ntasi_agx_stamp_next(failed.target_stamp[0]) &&
+          replacement.target_stamp[2] ==
+              ntasi_agx_stamp_next(failed.target_stamp[2]),
+          "post-halt events advance beyond discarded stamp baselines");
+}
+
 static void test_fail_phase_rules(void)
 {
     struct ntasi_agx_queue_store store;
@@ -536,6 +593,7 @@ int main(void)
     test_prior_dependency_snapshot();
     test_stamp_window_backpressure();
     test_invalid_stamp_fault_and_recovery();
+    test_whole_gpu_halt_resume_preserves_ring_epoch();
     test_fail_phase_rules();
     test_failed_slot_reuse_rejects_late_completion();
     test_event_slot_exhaustion_is_atomic();

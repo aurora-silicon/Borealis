@@ -44,7 +44,11 @@ Provider = %ProviderName%
 ; 0.5.5.0: accepts NTAS0070's live boot-framebuffer _CRS range as a seventh
 ; ownership-only resource, cross-checks it against acquired POST geometry, and
 ; never maps it as DCP MMIO.
-DriverVer = 08/08/2026,0.5.5.0
+; 0.5.6.0: starts optional dcpep endpoint 0x37 only after the AFK/iBoot panel
+; path is live, replaces its accidental ~4 ms poll budget with a monotonic
+; 500 ms InitComplete deadline, and appends exact readiness/result fields in
+; ADST v4. The standalone package still defaults DCP takeover off.
+DriverVer = 08/12/2026,0.5.6.0
 CatalogFile = AppleDisplay.cat
 PnpLockdown = 1
 
@@ -72,6 +76,9 @@ AddReg = AppleDisplay_Parameters
 ; Hardware-validation gate. The inherited POST-only path remains the default
 ; until RTKit/iboot takeover has passed the J414s F6 boot procedure.
 HKR, Parameters, EnableDcpTakeover, 0x00010001, 0
+; Separate fail-closed milestone gate. Keep brightness v1 unavailable during
+; stable-desktop and fixed-120 qualification even when DCP takeover is on.
+HKR, Parameters, EnableBrightnessV1, 0x00010001, 0
 
 [DriverCopyFiles]
 AppleDisplay.sys

@@ -199,6 +199,34 @@ class TelemetryDecoder(unittest.TestCase):
         self.assertIn("cleanup_status", text)
         self.assertIn("0x80000011", text)
 
+    def test_v4_prints_dcpep_readiness_and_terminal_status(self) -> None:
+        blob = packed_record(
+            stage=11,
+            source=2,
+            terminal_status=0,
+            dcp_boot_stage=12,
+            dcp_takeover_active=1,
+            dcpep_ready=0,
+            dcpep_init_status=-1073741643,  # 0xC00000B5 STATUS_IO_TIMEOUT
+        )
+        record = decoder.decode(blob)
+        code, text = run_report(record)
+        self.assertEqual(code, 0)
+        self.assertIn("dcpep ready          : 0", text)
+        self.assertIn("STATUS_IO_TIMEOUT", text)
+
+    def test_known_repo_v3_prefix_remains_decodable(self) -> None:
+        blob = bytearray(packed_record(stage=11, source=2)[:168])
+        struct.pack_into("<I", blob, 4, 3)
+        struct.pack_into("<I", blob, 8, 168)
+        record = decoder.decode(bytes(blob))
+        self.assertNotIn("dcpep_ready", record)
+        self.assertNotIn("dcpep_init_status", record)
+        code, text = run_report(record)
+        self.assertEqual(code, 0)
+        self.assertIn("known repo legacy record v3/168", text)
+        self.assertIn("dcpep_init_status         : NOT PRESENT", text)
+
     def test_short_record_is_rejected(self) -> None:
         with self.assertRaises(SystemExit):
             decoder.decode(b"\x00" * 8)

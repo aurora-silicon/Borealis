@@ -71,6 +71,14 @@ struct agxw_firmware_state {
 void agxw_firmware_state_init(struct agxw_firmware_state *state);
 int agxw_firmware_start(struct agxw_firmware_state *state,
                         const struct agxw_firmware_ops *ops);
+/* Restart the firmware-facing tail while retaining already allocated
+ * initdata and heap backing. The platform must physically stop the old ASC
+ * epoch and rebuild every retained firmware-visible byte before entry. A
+ * failed restart quiesces the partial new RTKit epoch but never releases the
+ * retained graph. */
+int agxw_firmware_restart_retained(
+    struct agxw_firmware_state *state,
+    const struct agxw_firmware_ops *ops);
 int agxw_firmware_stop(struct agxw_firmware_state *state,
                        const struct agxw_firmware_ops *ops);
 

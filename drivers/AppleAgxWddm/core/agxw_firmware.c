@@ -191,6 +191,98 @@ int agxw_firmware_start(struct agxw_firmware_state *state,
     return AGXW_FIRMWARE_OK;
 }
 
+static int agxw_firmware_restart_fail(
+    struct agxw_firmware_state *state,
+    const struct agxw_firmware_ops *ops,
+    int32_t platform_status)
+{
+    int32_t quiesce_status = ops->quiesce_rtkit(ops->context);
+
+    state->platform_status = platform_status;
+    state->started = 0;
+    state->power_committed = 0;
+    state->device_control_sent = 0;
+    state->kick_firmware_sent = 0;
+    state->init_published = 0;
+    state->firmware_endpoint_started = 0;
+    state->doorbell_endpoint_started = 0;
+    state->rtkit_booted = quiesce_status == 0 ? 0u : 1u;
+    state->release_status = quiesce_status;
+    state->recovery_required = 1;
+    state->transition_active = 0;
+    return quiesce_status == 0 ? AGXW_FIRMWARE_ERR_PLATFORM
+                                : AGXW_FIRMWARE_ERR_RECOVERY_REQUIRED;
+}
+
+int agxw_firmware_restart_retained(
+    struct agxw_firmware_state *state,
+    const struct agxw_firmware_ops *ops)
+{
+    int32_t status;
+
+    if (state == NULL || ops == NULL)
+        return AGXW_FIRMWARE_ERR_ARGUMENT;
+    if (!agxw_firmware_ops_complete(ops))
+        return AGXW_FIRMWARE_ERR_BACKEND_UNAVAILABLE;
+    if (state->transition_active != 0u || state->initdata_ready == 0u ||
+        state->heaps_ready == 0u || state->root_device_address == 0u)
+        return AGXW_FIRMWARE_ERR_STATE;
+
+    /* The platform has proved the previous ASC physically stopped and rebuilt
+     * the retained graph. Normalize only firmware ownership; backing remains
+     * continuously owned by this state across every failure below. */
+    state->transition_active = 1;
+    state->started = 0;
+    state->rtkit_booted = 1;
+    state->power_auto_enabled = 0;
+    state->firmware_endpoint_started = 0;
+    state->doorbell_endpoint_started = 0;
+    state->init_published = 0;
+    state->device_control_sent = 0;
+    state->kick_firmware_sent = 0;
+    state->power_committed = 0;
+    state->platform_status = 0;
+    state->release_status = 0;
+    state->recovery_required = 1;
+
+    status = ops->boot_rtkit(ops->context);
+    if (status != 0)
+        return agxw_firmware_restart_fail(state, ops, status);
+    status = ops->enable_power_auto(ops->context);
+    if (status != 0)
+        return agxw_firmware_restart_fail(state, ops, status);
+    state->power_auto_enabled = 1;
+    status = ops->start_firmware_endpoint(ops->context);
+    if (status != 0)
+        return agxw_firmware_restart_fail(state, ops, status);
+    state->firmware_endpoint_started = 1;
+    status = ops->start_doorbell_endpoint(ops->context);
+    if (status != 0)
+        return agxw_firmware_restart_fail(state, ops, status);
+    state->doorbell_endpoint_started = 1;
+    status = ops->send_init(
+        ops->context, state->root_device_address);
+    if (status != 0)
+        return agxw_firmware_restart_fail(state, ops, status);
+    state->init_published = 1;
+    status = ops->send_device_control_doorbell(ops->context);
+    if (status != 0)
+        return agxw_firmware_restart_fail(state, ops, status);
+    state->device_control_sent = 1;
+    status = ops->send_kick_firmware_doorbell(ops->context);
+    if (status != 0)
+        return agxw_firmware_restart_fail(state, ops, status);
+    state->kick_firmware_sent = 1;
+    status = ops->commit_power(ops->context);
+    if (status != 0)
+        return agxw_firmware_restart_fail(state, ops, status);
+    state->power_committed = 1;
+    state->started = 1;
+    state->recovery_required = 0;
+    state->transition_active = 0;
+    return AGXW_FIRMWARE_OK;
+}
+
 int agxw_firmware_stop(struct agxw_firmware_state *state,
                        const struct agxw_firmware_ops *ops)
 {

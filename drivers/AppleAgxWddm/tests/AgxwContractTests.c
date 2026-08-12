@@ -39,10 +39,88 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 6040,
-          "paging diagnostics v23 is 6040 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 23,
-          "paging diagnostics version 23");
+    check(sizeof(struct agxw_paging_diagnostics) == 6768,
+          "paging diagnostics v33 is 6768 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 33,
+          "paging diagnostics version 33");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   update_driver_protection_low) == 6040,
+          "UPDATE classification diagnostics append at +6040");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   update_allocation_size_high) == 6076,
+          "UPDATE allocation bounds terminate v24 at +6076");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   allocation_fallback_capacity) == 6080,
+          "fallback pool diagnostics append at +6080");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   allocation_shadow_lookup_generation_high) == 6104,
+          "fallback/lookup diagnostics terminate v25 at +6104");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_scanout_mode) == 6112,
+          "direct scanout diagnostics append at +6112");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_retirement_count) == 6156,
+          "direct scanout diagnostics terminate v26 at +6156");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_refresh_hz) == 6160,
+          "fixed-refresh diagnostics append at +6160");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_resume_selected_fps_16_16) == 6208,
+          "fixed-refresh diagnostics terminate at +6208");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_fixed_120_enabled) == 6212,
+          "fixed-120 release gate terminates v27 at +6212");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   update_effective_driver_protection_low) == 6216,
+          "effective UPDATE protection appends at +6216");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   update_protection_canonicalization_reason) == 6228,
+          "USC canonicalization diagnostics terminate v28 at +6228");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_fragment_attachment_count) == 6232,
+          "fragment attachment diagnostics append at +6232");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_fragment_attachment_word) == 6276,
+          "fragment attachment bytes append at +6276");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   reserved_v29_tail) == 6404,
+          "fragment attachment diagnostics terminate v29 at +6404");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_plan_command_index) == 6408,
+          "render topology diagnostics append at +6408");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_vertex_ring_role) == 6468,
+          "vertex ring roles append at +6468");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_barrier_source_owner_queue) == 6512,
+          "barrier source ownership appends at +6512");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_barrier_source_stamp_status) == 6552,
+          "paired stamp status appends at +6552");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_barrier_destination_barrier_stamp) == 6608,
+          "render topology diagnostics terminate v30 at +6608");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   tdr_recovery_attempts) == 6616,
+          "in-place TDR diagnostics append at +6616");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   tdr_recovery_restart_status) == 6688,
+          "in-place TDR diagnostics terminate v31 at +6688");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   barrier_elision_attempt_count) == 6696,
+          "barrier elision diagnostics append at +6696");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   barrier_elision_source_firmware_stamp) == 6748,
+          "barrier elision diagnostics terminate v32 at +6748");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   barrier_elision_source_token_low) == 6752,
+          "barrier terminal identity appends at +6752");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   barrier_elision_source_scheduler_fence) == 6760,
+          "barrier terminal scheduler fence at +6760");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   reserved_v33_tail) == 6764,
+          "barrier terminal identity terminates v33 at +6764");
     check(offsetof(struct agxw_paging_diagnostics,
                    hardware_completion_poll_armed) == 5792,
           "hardware completion poll diagnostics append at +5792");
@@ -574,10 +652,19 @@ static void test_submit_private(void)
     check(agxw_submit_private_validate(NULL, sizeof(s)) == -1,
           "NULL submit rejected");
 
-    s.reserved = 1;
+    s.flags = AGXW_SUBMIT_FLAGS_ALL << 1;
     check(agxw_submit_private_validate(&s, sizeof(s)) == -1,
-          "non-zero reserved rejected");
-    s.reserved = 0;
+          "unknown submit flags rejected");
+    s.flags = AGXW_SUBMIT_WRITE_SET_COMPLETE;
+    check(agxw_submit_private_validate(&s, sizeof(s)) == 0,
+          "version 2 exact write-set declaration accepted");
+    s.version = AGXW_SUBMIT_PRIVATE_VERSION_V1;
+    check(agxw_submit_private_validate(&s, sizeof(s)) == -1,
+          "version 1 keeps the flags word MBZ");
+    s.flags = 0;
+    check(agxw_submit_private_validate(&s, sizeof(s)) == 0,
+          "version 1 zero flags remain backward compatible");
+    s.version = AGXW_SUBMIT_PRIVATE_VERSION;
 
     /* Contract version 1 must refuse input syncs rather than drop them. */
     s.in_sync_count = 1;

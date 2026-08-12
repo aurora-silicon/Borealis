@@ -8,6 +8,7 @@
 #include "../AppleAic/aic2_platform.h"
 #include "../AppleAic/aic_native.h"
 #include "../AppleAic/aic_target.h"
+#include "../AppleAic/nt_kernel_resolve.h"
 
 #define NTASI_AIC_MAX_CPUS 32u
 #define NTASI_AIC_MAX_ACTIVE_DEPTH 16u

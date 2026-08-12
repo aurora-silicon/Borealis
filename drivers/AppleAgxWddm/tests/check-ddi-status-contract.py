@@ -3,11 +3,12 @@
 """Pin the WDDM callbacks whose public status contract is bugcheck-sensitive.
 
 These callbacks are not ordinary NTSTATUS APIs.  dxgkrnl bugchecks on an
-error from the paging SubmitCommand/Patch path, ResetFromTimeout, or
-RestartFromTimeout; SetPowerState and QueryEngineStatus are likewise required
-to succeed.  CreateContext accepts only SUCCESS, NO_MEMORY, or
-GRAPHICS_DRIVER_MISMATCH.  Keep those public boundaries explicit even when an
-internal transaction has to fail-stop the adapter.
+error from the paging SubmitCommand/Patch path or ResetFromTimeout;
+SetPowerState and QueryEngineStatus are likewise required to succeed.
+RestartFromTimeout is different: it must return the exact retained-epoch
+restart result, because SUCCESS permits VidMm to restore purged allocations
+and issue paging work immediately. CreateContext accepts only SUCCESS,
+NO_MEMORY, or GRAPHICS_DRIVER_MISMATCH. Keep those boundaries explicit.
 """
 
 import re
@@ -65,11 +66,17 @@ require("EngineStatus.Responsive" in engine and
         "STATUS_NOT_IMPLEMENTED" not in engine,
         "QueryEngineStatus does not always publish a responsive result")
 
-for callback in ("AgxwResetFromTimeout", "AgxwRestartFromTimeout"):
-    body = function(DRIVER, callback)
-    require("return STATUS_SUCCESS;" in body and
-            "STATUS_NOT_IMPLEMENTED" not in body,
-            f"{callback} can return a fatal status")
+reset = function(DRIVER, "AgxwResetFromTimeout")
+require("return STATUS_SUCCESS;" in reset and
+        "STATUS_NOT_IMPLEMENTED" not in reset,
+        "ResetFromTimeout can return a fatal status")
+
+restart = function(DRIVER, "AgxwRestartFromTimeout")
+require("AgxwRestartRetainedGpuEpoch" in restart and
+        "return status;" in restart and
+        "return STATUS_SUCCESS;" not in restart and
+        "STATUS_NOT_IMPLEMENTED" not in restart,
+        "RestartFromTimeout masks or refuses the retained restart result")
 
 fence = function(COMPLETION, "AgxwQueryCurrentFence")
 require("CurrentFence" in fence and "return STATUS_SUCCESS;" in fence and

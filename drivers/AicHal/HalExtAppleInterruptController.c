@@ -45,6 +45,31 @@
 #define NTASI_NT_26200_GIC3_LINE_ADD UINT32_C(0x91034129)
 #define NTASI_NT_26200_PSCI_START_BL UINT32_C(0x97e7cd83)
 
+/* Exact post-update Windows 11 ARM64 kernel observed on J414s. */
+#define NTASI_NT_26200_UPDATE_TIMESTAMP UINT32_C(0x00587f24)
+#define NTASI_NT_26200_UPDATE_CHECKSUM UINT32_C(0x00b0c4de)
+#define NTASI_NT_26200_UPDATE_IMAGE_SIZE UINT32_C(0x0124a000)
+#define NTASI_NT_26200_UPDATE_VECTORS_RVA UINT32_C(0x0063a800)
+#define NTASI_NT_26200_UPDATE_REGISTER_CONTROLLER_RVA UINT32_C(0x004a0490)
+#define NTASI_NT_26200_UPDATE_REGISTER_LINE_RVA UINT32_C(0x004a0880)
+#define NTASI_NT_26200_UPDATE_GIC3_LOCAL_HOOK_RVA UINT32_C(0x004b3ef4)
+#define NTASI_NT_26200_UPDATE_GIC3_INITIALIZE_LOCAL_RVA UINT32_C(0x004b3500)
+#define NTASI_NT_26200_UPDATE_GIC3_LINE_HOOK_RVA UINT32_C(0x004b3f48)
+#define NTASI_NT_26200_UPDATE_GIC3_SET_LINE_STATE_RVA UINT32_C(0x004b4440)
+#define NTASI_NT_26200_UPDATE_PSCI_START_HOOK_RVA UINT32_C(0x00a982bc)
+#define NTASI_NT_26200_UPDATE_PSCI_START_PROCESSOR_RVA UINT32_C(0x00486d98)
+#define NTASI_NT_26200_UPDATE_INTERRUPT_REGISTRATION_ALLOWED_RVA             \
+    UINT32_C(0x00c03c30)
+#define NTASI_NT_26200_UPDATE_INTERRUPT_CONTROLLER_RVA UINT32_C(0x00c10508)
+#define NTASI_NT_26200_UPDATE_INTERRUPT_IPI_LINES_RVA UINT32_C(0x00c10598)
+#define NTASI_NT_26200_UPDATE_MM_GET_PHYSICAL_ADDRESS_RVA UINT32_C(0x003a4a80)
+#define NTASI_NT_26200_UPDATE_SWEEP_ICACHE_RANGE_RVA UINT32_C(0x0025c330)
+#define NTASI_NT_26200_UPDATE_GIC3_LOCAL_ADRP UINT32_C(0x90000009)
+#define NTASI_NT_26200_UPDATE_GIC3_LOCAL_ADD UINT32_C(0x9114012a)
+#define NTASI_NT_26200_UPDATE_GIC3_LINE_ADRP UINT32_C(0xb0000009)
+#define NTASI_NT_26200_UPDATE_GIC3_LINE_ADD UINT32_C(0x91110129)
+#define NTASI_NT_26200_UPDATE_PSCI_START_BL UINT32_C(0x97e7bab7)
+
 #define NTASI_REGISTER_CONTROLLER_SCAN_SIZE UINT32_C(0x3f0)
 #define NTASI_REGISTER_CONTROLLER_COUNT_SCAN_START UINT32_C(0x300)
 
@@ -279,6 +304,22 @@ typedef struct _NTASI_KERNEL_IDENTITY {
     ULONG VectorsRva;
     ULONG RegisterControllerRva;
     ULONG RegisterLineRva;
+    ULONG Gic3LocalHookRva;
+    ULONG Gic3InitializeLocalRva;
+    ULONG Gic3LineHookRva;
+    ULONG Gic3SetLineStateRva;
+    ULONG PsciStartHookRva;
+    ULONG PsciStartProcessorRva;
+    ULONG InterruptRegistrationAllowedRva;
+    ULONG InterruptControllerRva;
+    ULONG InterruptIpiLinesRva;
+    ULONG MmGetPhysicalAddressRva;
+    ULONG SweepIcacheRangeRva;
+    ULONG Gic3LocalAdrp;
+    ULONG Gic3LocalAdd;
+    ULONG Gic3LineAdrp;
+    ULONG Gic3LineAdd;
+    ULONG PsciStartBl;
 } NTASI_KERNEL_IDENTITY;
 
 static const NTASI_KERNEL_IDENTITY gKernelIdentities[] = {
@@ -289,6 +330,22 @@ static const NTASI_KERNEL_IDENTITY gKernelIdentities[] = {
         NTASI_NT_26100_VECTORS_RVA,
         NTASI_NT_26100_REGISTER_CONTROLLER_RVA,
         NTASI_NT_26100_REGISTER_LINE_RVA,
+        NTASI_NT_26200_GIC3_LOCAL_HOOK_RVA,
+        NTASI_NT_26200_GIC3_INITIALIZE_LOCAL_RVA,
+        NTASI_NT_26200_GIC3_LINE_HOOK_RVA,
+        NTASI_NT_26200_GIC3_SET_LINE_STATE_RVA,
+        NTASI_NT_26200_PSCI_START_HOOK_RVA,
+        NTASI_NT_26200_PSCI_START_PROCESSOR_RVA,
+        NTASI_NT_26200_INTERRUPT_REGISTRATION_ALLOWED_RVA,
+        NTASI_NT_26200_INTERRUPT_CONTROLLER_RVA,
+        NTASI_NT_26200_INTERRUPT_IPI_LINES_RVA,
+        NTASI_NT_26200_MM_GET_PHYSICAL_ADDRESS_RVA,
+        NTASI_NT_26200_SWEEP_ICACHE_RANGE_RVA,
+        NTASI_NT_26200_GIC3_LOCAL_ADRP,
+        NTASI_NT_26200_GIC3_LOCAL_ADD,
+        NTASI_NT_26200_GIC3_LINE_ADRP,
+        NTASI_NT_26200_GIC3_LINE_ADD,
+        NTASI_NT_26200_PSCI_START_BL,
     },
     {
         NTASI_NT_26200_TIMESTAMP,
@@ -297,8 +354,67 @@ static const NTASI_KERNEL_IDENTITY gKernelIdentities[] = {
         NTASI_NT_26200_VECTORS_RVA,
         NTASI_NT_26200_REGISTER_CONTROLLER_RVA,
         NTASI_NT_26200_REGISTER_LINE_RVA,
+        NTASI_NT_26200_GIC3_LOCAL_HOOK_RVA,
+        NTASI_NT_26200_GIC3_INITIALIZE_LOCAL_RVA,
+        NTASI_NT_26200_GIC3_LINE_HOOK_RVA,
+        NTASI_NT_26200_GIC3_SET_LINE_STATE_RVA,
+        NTASI_NT_26200_PSCI_START_HOOK_RVA,
+        NTASI_NT_26200_PSCI_START_PROCESSOR_RVA,
+        NTASI_NT_26200_INTERRUPT_REGISTRATION_ALLOWED_RVA,
+        NTASI_NT_26200_INTERRUPT_CONTROLLER_RVA,
+        NTASI_NT_26200_INTERRUPT_IPI_LINES_RVA,
+        NTASI_NT_26200_MM_GET_PHYSICAL_ADDRESS_RVA,
+        NTASI_NT_26200_SWEEP_ICACHE_RANGE_RVA,
+        NTASI_NT_26200_GIC3_LOCAL_ADRP,
+        NTASI_NT_26200_GIC3_LOCAL_ADD,
+        NTASI_NT_26200_GIC3_LINE_ADRP,
+        NTASI_NT_26200_GIC3_LINE_ADD,
+        NTASI_NT_26200_PSCI_START_BL,
+    },
+    {
+        NTASI_NT_26200_UPDATE_TIMESTAMP,
+        NTASI_NT_26200_UPDATE_CHECKSUM,
+        NTASI_NT_26200_UPDATE_IMAGE_SIZE,
+        NTASI_NT_26200_UPDATE_VECTORS_RVA,
+        NTASI_NT_26200_UPDATE_REGISTER_CONTROLLER_RVA,
+        NTASI_NT_26200_UPDATE_REGISTER_LINE_RVA,
+        NTASI_NT_26200_UPDATE_GIC3_LOCAL_HOOK_RVA,
+        NTASI_NT_26200_UPDATE_GIC3_INITIALIZE_LOCAL_RVA,
+        NTASI_NT_26200_UPDATE_GIC3_LINE_HOOK_RVA,
+        NTASI_NT_26200_UPDATE_GIC3_SET_LINE_STATE_RVA,
+        NTASI_NT_26200_UPDATE_PSCI_START_HOOK_RVA,
+        NTASI_NT_26200_UPDATE_PSCI_START_PROCESSOR_RVA,
+        NTASI_NT_26200_UPDATE_INTERRUPT_REGISTRATION_ALLOWED_RVA,
+        NTASI_NT_26200_UPDATE_INTERRUPT_CONTROLLER_RVA,
+        NTASI_NT_26200_UPDATE_INTERRUPT_IPI_LINES_RVA,
+        NTASI_NT_26200_UPDATE_MM_GET_PHYSICAL_ADDRESS_RVA,
+        NTASI_NT_26200_UPDATE_SWEEP_ICACHE_RANGE_RVA,
+        NTASI_NT_26200_UPDATE_GIC3_LOCAL_ADRP,
+        NTASI_NT_26200_UPDATE_GIC3_LOCAL_ADD,
+        NTASI_NT_26200_UPDATE_GIC3_LINE_ADRP,
+        NTASI_NT_26200_UPDATE_GIC3_LINE_ADD,
+        NTASI_NT_26200_UPDATE_PSCI_START_BL,
     },
 };
+
+static const NTASI_KERNEL_IDENTITY *gPinnedKernelIdentity;
+
+/*
+ * Filled in by NtasiResolveDynamicKernel when no entry of gKernelIdentities[]
+ * matches the running kernel -- a Windows Update replaced ntoskrnl.exe and
+ * moved every pinned RVA. The dynamic path recovers the same addresses from
+ * the image bytes; see ../AppleAic/nt_kernel_resolve.c and
+ * docs/native-aic-kernel-resolution.md.
+ *
+ * The pinned table is still tried first, so a known-good build never depends
+ * on a search. Fields that can only be resolved from live kernel state stay
+ * zero here until NtasiResolveDynamicCarrierSymbols runs.
+ */
+static NTASI_KERNEL_IDENTITY gDynamicKernelIdentity;
+static BOOLEAN gDynamicKernelResolved;
+static struct ntasi_nt_image gDynamicKernelImage;
+/* Last resolver status, surfaced through the diagnostics path on failure. */
+static ULONG gDynamicKernelStatus;
 
 static const UCHAR gVectorSignature[] = {
     0x12, 0x41, 0x38, 0xd5, 0x5f, 0xee, 0x7c, 0x92,
@@ -553,6 +669,259 @@ NtasiResolveControllerCount(volatile UCHAR *KernelBase, ULONG ImageSize,
     return Found;
 }
 
+/*
+ * Walk down from VBAR_EL1 one page at a time until the ntoskrnl PE header
+ * appears. VBAR points at the kernel's own exception vectors, so the image
+ * base is always below it and the walk stays inside mapped memory; the bound
+ * keeps a corrupted VBAR from running off into unmapped pages.
+ */
+#define NTASI_KERNEL_BASE_MAX_SCAN UINT32_C(0x01000000)
+
+static volatile UCHAR *
+NtasiFindKernelBaseFromVbar(ULONGLONG Vbar)
+{
+    ULONG_PTR Page = (ULONG_PTR)Vbar & ~(ULONG_PTR)0xfff;
+    ULONG Scanned;
+
+    for (Scanned = 0; Scanned < NTASI_KERNEL_BASE_MAX_SCAN;
+         Scanned += UINT32_C(0x1000)) {
+        const UCHAR *Candidate = (const UCHAR *)(Page - Scanned);
+        UINT32 ImageSize = 0;
+
+        if ((ULONG_PTR)Candidate > Page) {
+            break;
+        }
+        if (ntasi_nt_probe_image_header(Candidate, UINT32_C(0x1000),
+                                        &ImageSize) != NTASI_NT_RESOLVE_OK) {
+            continue;
+        }
+        /*
+         * A PE header alone is not proof: driver images sit above ntoskrnl in
+         * the same address range. Require the vectors we started from to fall
+         * inside this image.
+         */
+        if (Vbar < (ULONGLONG)(ULONG_PTR)Candidate ||
+            Vbar - (ULONGLONG)(ULONG_PTR)Candidate >= (ULONGLONG)ImageSize) {
+            continue;
+        }
+        return (volatile UCHAR *)Candidate;
+    }
+    return NULL;
+}
+
+/*
+ * Recover the pinned-table fields that can be read from image bytes alone.
+ * Everything that needs the live carrier record is left zero and filled in
+ * later by NtasiResolveDynamicCarrierSymbols; nothing here writes to the
+ * kernel, so a failure costs only the native-AIC handoff.
+ */
+static NTSTATUS
+NtasiResolveDynamicKernel(PNTASI_AIC_CONTEXT Context,
+                          volatile UCHAR *KernelBase)
+{
+    struct ntasi_nt_static_symbols Symbols;
+    enum ntasi_nt_resolve_status Status;
+    UINT32 ImageSize = 0;
+
+    gDynamicKernelResolved = FALSE;
+    Status = ntasi_nt_probe_image_header((const UCHAR *)KernelBase,
+                                         UINT32_C(0x1000), &ImageSize);
+    if (Status != NTASI_NT_RESOLVE_OK) {
+        gDynamicKernelStatus = (ULONG)Status;
+        return STATUS_NOT_SUPPORTED;
+    }
+    Status = ntasi_nt_image_parse((const UCHAR *)KernelBase, ImageSize,
+                                  (UINT64)(ULONG_PTR)KernelBase,
+                                  &gDynamicKernelImage);
+    if (Status != NTASI_NT_RESOLVE_OK) {
+        gDynamicKernelStatus = (ULONG)Status;
+        return STATUS_NOT_SUPPORTED;
+    }
+    Status = ntasi_nt_resolve_static(&gDynamicKernelImage,
+                                     gRegisterControllerSignature,
+                                     gRegisterLineSignature, &Symbols);
+    if (Status != NTASI_NT_RESOLVE_OK) {
+        gDynamicKernelStatus = (ULONG)Status;
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    RtlZeroMemory(&gDynamicKernelIdentity, sizeof(gDynamicKernelIdentity));
+    gDynamicKernelIdentity.TimeDateStamp = gDynamicKernelImage.timestamp;
+    gDynamicKernelIdentity.Checksum = gDynamicKernelImage.checksum;
+    gDynamicKernelIdentity.ImageSize = gDynamicKernelImage.image_size;
+    gDynamicKernelIdentity.VectorsRva =
+        (ULONG)(_ReadStatusReg(ARM64_SYSREG(3, 0, 12, 0, 0)) -
+                (ULONGLONG)(ULONG_PTR)KernelBase);
+    gDynamicKernelIdentity.RegisterControllerRva =
+        Symbols.register_controller_rva;
+    gDynamicKernelIdentity.RegisterLineRva = Symbols.register_line_rva;
+    gDynamicKernelIdentity.InterruptRegistrationAllowedRva =
+        Symbols.registration_allowed_rva;
+    gDynamicKernelIdentity.MmGetPhysicalAddressRva =
+        Symbols.mm_get_physical_address_rva;
+    gDynamicKernelIdentity.SweepIcacheRangeRva =
+        Symbols.sweep_icache_range_rva;
+    gDynamicKernelIdentity.PsciStartProcessorRva =
+        Symbols.psci_start_processor_rva;
+    gDynamicKernelIdentity.PsciStartHookRva = Symbols.psci_start_hook_rva;
+    gDynamicKernelIdentity.PsciStartBl = Symbols.psci_start_bl;
+
+    /*
+     * The GIC hooks are installed against a registration template that has not
+     * run yet, so there is no live record to read the two function pointers
+     * from. Recover them from the code that is about to store them into the
+     * initialization block, along with the hook sites and the exact original
+     * instructions to restore on unhook.
+     */
+    {
+        struct ntasi_nt_gic_sites Gic;
+
+        Status = ntasi_nt_resolve_gic_registration(
+            &gDynamicKernelImage, Symbols.register_controller_rva, &Gic);
+        if (Status != NTASI_NT_RESOLVE_OK) {
+            gDynamicKernelStatus = (ULONG)Status;
+            return STATUS_NOT_SUPPORTED;
+        }
+        gDynamicKernelIdentity.Gic3InitializeLocalRva =
+            Gic.initialize_local_rva;
+        gDynamicKernelIdentity.Gic3SetLineStateRva = Gic.set_line_state_rva;
+        gDynamicKernelIdentity.Gic3LocalHookRva = Gic.local.rva;
+        gDynamicKernelIdentity.Gic3LocalAdrp = Gic.local.insn0;
+        gDynamicKernelIdentity.Gic3LocalAdd = Gic.local.insn1;
+        gDynamicKernelIdentity.Gic3LineHookRva = Gic.line.rva;
+        gDynamicKernelIdentity.Gic3LineAdrp = Gic.line.insn0;
+        gDynamicKernelIdentity.Gic3LineAdd = Gic.line.insn1;
+        /*
+         * The hook rewrites these into `adrp x9,..` + `add x10/x9,..`, so the
+         * originals must already use those destination registers or the
+         * replacement would write a different register than the template
+         * reads back.
+         */
+        if (ntasi_nt_reg_rd(Gic.local.insn1) != 10u ||
+            ntasi_nt_reg_rd(Gic.line.insn1) != 9u ||
+            ntasi_nt_reg_rd(Gic.local.insn0) != 9u ||
+            ntasi_nt_reg_rd(Gic.line.insn0) != 9u) {
+            gDynamicKernelStatus = (ULONG)NTASI_NT_RESOLVE_NOT_FOUND;
+            return STATUS_NOT_SUPPORTED;
+        }
+    }
+
+    /*
+     * The gate must already be open when the HAL extension runs; if it is not,
+     * this byte is not the registration gate and every later write would land
+     * somewhere unintended.
+     */
+    if (*(KernelBase + Symbols.registration_allowed_rva) != TRUE) {
+        gDynamicKernelStatus = (ULONG)NTASI_NT_RESOLVE_NOT_FOUND;
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    (void)Context;
+    gDynamicKernelResolved = TRUE;
+    gDynamicKernelStatus = (ULONG)NTASI_NT_RESOLVE_OK;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Complete the dynamic identity from the two live pointers that only exist
+ * once the carrier has registered: HalpInterruptController holds the carrier
+ * record and HalpInterruptIpiLines holds its IPI line record. Pointer
+ * identity is the only build-independent way to find either slot, and both
+ * are needed before NtasiFinishDeferredGicHandoff may run.
+ *
+ * No-op when the pinned table matched. Fails closed on any ambiguity.
+ */
+static NTSTATUS
+NtasiResolveDynamicSelectedSlots(PNTASI_AIC_CONTEXT Context,
+                                 PVOID CarrierRecord, PVOID CarrierIpiLine)
+{
+    enum ntasi_nt_resolve_status Status;
+    ULONG ControllerSlot = 0;
+    ULONG IpiSlot = 0;
+
+    if (!gDynamicKernelResolved) {
+        return STATUS_SUCCESS;
+    }
+    if (Context == NULL || CarrierRecord == NULL || CarrierIpiLine == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (gDynamicKernelIdentity.InterruptControllerRva != 0u &&
+        gDynamicKernelIdentity.InterruptIpiLinesRva != 0u) {
+        return STATUS_SUCCESS;
+    }
+    Status = ntasi_nt_resolve_data_pointer_slot(
+        &gDynamicKernelImage, (UINT64)(ULONG_PTR)CarrierRecord,
+        &ControllerSlot);
+    if (Status != NTASI_NT_RESOLVE_OK) {
+        gDynamicKernelStatus = (ULONG)Status;
+        return STATUS_NOT_SUPPORTED;
+    }
+    Status = ntasi_nt_resolve_data_pointer_slot(
+        &gDynamicKernelImage, (UINT64)(ULONG_PTR)CarrierIpiLine, &IpiSlot);
+    if (Status != NTASI_NT_RESOLVE_OK) {
+        gDynamicKernelStatus = (ULONG)Status;
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (ControllerSlot == IpiSlot) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    gDynamicKernelIdentity.InterruptControllerRva = ControllerSlot;
+    gDynamicKernelIdentity.InterruptIpiLinesRva = IpiSlot;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * HalpInterruptIpiLines points at one of the carrier's own line records, but
+ * which one cannot be read without already knowing the slot. Walk the carrier
+ * line list instead and require exactly one record to have a data slot
+ * pointing at it; that record is the IPI line and that slot is the symbol.
+ */
+static NTSTATUS
+NtasiResolveDynamicSlotsFromCarrier(PNTASI_AIC_CONTEXT Context,
+                                    PLIST_ENTRY Carrier)
+{
+    PLIST_ENTRY CarrierLineHead;
+    PLIST_ENTRY Line;
+    PVOID IpiLine = NULL;
+    ULONG Walked = 0;
+
+    if (!gDynamicKernelResolved) {
+        return STATUS_SUCCESS;
+    }
+    if (gDynamicKernelIdentity.InterruptControllerRva != 0u &&
+        gDynamicKernelIdentity.InterruptIpiLinesRva != 0u) {
+        return STATUS_SUCCESS;
+    }
+    CarrierLineHead = (PLIST_ENTRY)((UCHAR *)Carrier +
+                                    NTASI_REGISTERED_LINE_LIST_OFFSET);
+    for (Line = CarrierLineHead->Flink; Line != CarrierLineHead;
+         Line = Line->Flink) {
+        ULONG Slot = 0;
+
+        if (Line == NULL || Line->Flink == NULL || Line->Blink == NULL ||
+            Line->Flink->Blink != Line || Line->Blink->Flink != Line) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        if (++Walked > NTASI_AIC_MAX_FLAT_IRQS) {
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        if (ntasi_nt_resolve_data_pointer_slot(
+                &gDynamicKernelImage, (UINT64)(ULONG_PTR)Line, &Slot) !=
+            NTASI_NT_RESOLVE_OK) {
+            continue;
+        }
+        if (IpiLine != NULL) {
+            /* Two candidates: nothing here distinguishes them. */
+            return STATUS_NOT_SUPPORTED;
+        }
+        IpiLine = Line;
+    }
+    if (IpiLine == NULL) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    return NtasiResolveDynamicSelectedSlots(Context, Carrier, IpiLine);
+}
+
 static NTSTATUS
 NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
 {
@@ -564,6 +933,9 @@ NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
     volatile UCHAR *RegisterLine = NULL;
     const NTASI_KERNEL_IDENTITY *Identity = NULL;
     ULONG Index;
+
+    gPinnedKernelIdentity = NULL;
+    gDynamicKernelResolved = FALSE;
 
     Vbar = _ReadStatusReg(ARM64_SYSREG(3, 0, 12, 0, 0));
     if (!NtasiBytesEqual((volatile UCHAR *)(ULONG_PTR)Vbar, gVectorSignature,
@@ -597,7 +969,23 @@ NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
         }
     }
     if (Identity == NULL) {
-        return STATUS_NOT_SUPPORTED;
+        /*
+         * Unknown kernel -- almost always a Windows Update that moved every
+         * pinned RVA at once. Recover them from the image instead of giving
+         * up; a failure here returns the same STATUS_NOT_SUPPORTED the pinned
+         * path used to, so the carrier GICv3 owner survives either way.
+         */
+        NTSTATUS DynamicStatus;
+
+        KernelBase = NtasiFindKernelBaseFromVbar(Vbar);
+        if (KernelBase == NULL) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        DynamicStatus = NtasiResolveDynamicKernel(Context, KernelBase);
+        if (!NT_SUCCESS(DynamicStatus)) {
+            return DynamicStatus;
+        }
+        Identity = &gDynamicKernelIdentity;
     }
 
     RegisterController = KernelBase + Identity->RegisterControllerRva;
@@ -622,6 +1010,7 @@ NtasiResolvePinnedKernel(PNTASI_AIC_CONTEXT Context)
         Context->RegisterLine = NULL;
         return STATUS_NOT_SUPPORTED;
     }
+    gPinnedKernelIdentity = Identity;
     Context->KernelBase = KernelBase;
     return STATUS_SUCCESS;
 }
@@ -664,25 +1053,25 @@ NtasiEncodeBl(volatile UCHAR *InstructionAddress, const VOID *Target)
 static NTSTATUS
 NtasiPrepareRegistrationAllowedAlias(PNTASI_AIC_CONTEXT Context)
 {
+    const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
     NTASI_MM_GET_PHYSICAL_ADDRESS GetPhysicalAddress;
     PHYSICAL_ADDRESS Physical;
     PHYSICAL_ADDRESS Page;
     volatile UCHAR *Address;
 
-    if (Context == NULL || Context->KernelBase == NULL) {
+    if (Context == NULL || Context->KernelBase == NULL || Identity == NULL) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if (Context->RegistrationAllowedAlias != NULL) {
         return STATUS_SUCCESS;
     }
-    Address = Context->KernelBase +
-              NTASI_NT_26200_INTERRUPT_REGISTRATION_ALLOWED_RVA;
+    Address = Context->KernelBase + Identity->InterruptRegistrationAllowedRva;
     if (*Address != TRUE) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     GetPhysicalAddress =
         (NTASI_MM_GET_PHYSICAL_ADDRESS)(ULONG_PTR)(
-            Context->KernelBase + NTASI_NT_26200_MM_GET_PHYSICAL_ADDRESS_RVA);
+            Context->KernelBase + Identity->MmGetPhysicalAddressRva);
     Physical = GetPhysicalAddress((PVOID)Address);
     if (Physical.QuadPart == 0) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -703,11 +1092,13 @@ NtasiWriteProtectedKernelByte(PNTASI_AIC_CONTEXT Context,
                               volatile UCHAR *Address, UCHAR Expected,
                               UCHAR Value)
 {
+    const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
     volatile UCHAR *Alias;
 
-    if (Context == NULL || Context->KernelBase == NULL || Address == NULL ||
+    if (Context == NULL || Context->KernelBase == NULL || Identity == NULL ||
+        Address == NULL ||
         Address != Context->KernelBase +
-                       NTASI_NT_26200_INTERRUPT_REGISTRATION_ALLOWED_RVA ||
+                       Identity->InterruptRegistrationAllowedRva ||
         Context->RegistrationAllowedAlias == NULL || *Address != Expected) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -724,6 +1115,7 @@ NtasiWriteProtectedKernelByte(PNTASI_AIC_CONTEXT Context,
 static NTSTATUS
 NtasiSetGicLocalHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
 {
+    const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
     volatile UCHAR *Site;
     NTASI_MM_GET_PHYSICAL_ADDRESS GetPhysicalAddress;
     NTASI_SWEEP_ICACHE_RANGE SweepIcacheRange;
@@ -736,19 +1128,19 @@ NtasiSetGicLocalHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
     ULONG Value0;
     ULONG Value1;
 
-    if (Context == NULL || Context->KernelBase == NULL) {
+    if (Context == NULL || Context->KernelBase == NULL || Identity == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    Site = Context->KernelBase + NTASI_NT_26200_GIC3_LOCAL_HOOK_RVA;
+    Site = Context->KernelBase + Identity->Gic3LocalHookRva;
     if (!Context->GicLocalHookInstalled) {
-        if (!Install || NtasiReadU32(Site) != NTASI_NT_26200_GIC3_LOCAL_ADRP ||
-            NtasiReadU32(Site + 4) != NTASI_NT_26200_GIC3_LOCAL_ADD) {
+        if (!Install || NtasiReadU32(Site) != Identity->Gic3LocalAdrp ||
+            NtasiReadU32(Site + 4) != Identity->Gic3LocalAdd) {
             return STATUS_NOT_SUPPORTED;
         }
         Context->GicLocalOriginalInstructions[0] =
-            NTASI_NT_26200_GIC3_LOCAL_ADRP;
+            Identity->Gic3LocalAdrp;
         Context->GicLocalOriginalInstructions[1] =
-            NTASI_NT_26200_GIC3_LOCAL_ADD;
+            Identity->Gic3LocalAdd;
         Context->GicLocalHookInstructions[0] = NtasiEncodeAdrp(
             Site, AppleAicDelayedGicInitializeLocalUnit, 9);
         Context->GicLocalHookInstructions[1] =
@@ -778,11 +1170,10 @@ NtasiSetGicLocalHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
 
     GetPhysicalAddress =
         (NTASI_MM_GET_PHYSICAL_ADDRESS)(ULONG_PTR)(
-            Context->KernelBase +
-            NTASI_NT_26200_MM_GET_PHYSICAL_ADDRESS_RVA);
+            Context->KernelBase + Identity->MmGetPhysicalAddressRva);
     SweepIcacheRange =
         (NTASI_SWEEP_ICACHE_RANGE)(ULONG_PTR)(
-            Context->KernelBase + NTASI_NT_26200_SWEEP_ICACHE_RANGE_RVA);
+            Context->KernelBase + Identity->SweepIcacheRangeRva);
     Physical = GetPhysicalAddress((PVOID)Site);
     if (Physical.QuadPart == 0) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -810,6 +1201,7 @@ NtasiSetGicLocalHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
 static NTSTATUS
 NtasiSetGicLineHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
 {
+    const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
     volatile UCHAR *Site;
     NTASI_MM_GET_PHYSICAL_ADDRESS GetPhysicalAddress;
     NTASI_SWEEP_ICACHE_RANGE SweepIcacheRange;
@@ -822,19 +1214,19 @@ NtasiSetGicLineHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
     ULONG Value0;
     ULONG Value1;
 
-    if (Context == NULL || Context->KernelBase == NULL) {
+    if (Context == NULL || Context->KernelBase == NULL || Identity == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    Site = Context->KernelBase + NTASI_NT_26200_GIC3_LINE_HOOK_RVA;
+    Site = Context->KernelBase + Identity->Gic3LineHookRva;
     if (!Context->GicLineHookInstalled) {
-        if (!Install || NtasiReadU32(Site) != NTASI_NT_26200_GIC3_LINE_ADRP ||
-            NtasiReadU32(Site + 4) != NTASI_NT_26200_GIC3_LINE_ADD) {
+        if (!Install || NtasiReadU32(Site) != Identity->Gic3LineAdrp ||
+            NtasiReadU32(Site + 4) != Identity->Gic3LineAdd) {
             return STATUS_NOT_SUPPORTED;
         }
         Context->GicLineOriginalInstructions[0] =
-            NTASI_NT_26200_GIC3_LINE_ADRP;
+            Identity->Gic3LineAdrp;
         Context->GicLineOriginalInstructions[1] =
-            NTASI_NT_26200_GIC3_LINE_ADD;
+            Identity->Gic3LineAdd;
         Context->GicLineHookInstructions[0] = NtasiEncodeAdrp(
             Site, AppleAicCarrierSetLineState, 9);
         Context->GicLineHookInstructions[1] =
@@ -847,7 +1239,7 @@ NtasiSetGicLineHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
         }
         Context->CarrierSetLineState =
             (PVOID)(ULONG_PTR)(Context->KernelBase +
-                              NTASI_NT_26200_GIC3_SET_LINE_STATE_RVA);
+                              Identity->Gic3SetLineStateRva);
     } else if (Install) {
         return STATUS_SUCCESS;
     }
@@ -867,11 +1259,10 @@ NtasiSetGicLineHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
 
     GetPhysicalAddress =
         (NTASI_MM_GET_PHYSICAL_ADDRESS)(ULONG_PTR)(
-            Context->KernelBase +
-            NTASI_NT_26200_MM_GET_PHYSICAL_ADDRESS_RVA);
+            Context->KernelBase + Identity->MmGetPhysicalAddressRva);
     SweepIcacheRange =
         (NTASI_SWEEP_ICACHE_RANGE)(ULONG_PTR)(
-            Context->KernelBase + NTASI_NT_26200_SWEEP_ICACHE_RANGE_RVA);
+            Context->KernelBase + Identity->SweepIcacheRangeRva);
     Physical = GetPhysicalAddress((PVOID)Site);
     if (Physical.QuadPart == 0) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -899,6 +1290,7 @@ NtasiSetGicLineHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
 static NTSTATUS
 NtasiSetPsciStartHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
 {
+    const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
     volatile UCHAR *Site;
     NTASI_MM_GET_PHYSICAL_ADDRESS GetPhysicalAddress;
     NTASI_SWEEP_ICACHE_RANGE SweepIcacheRange;
@@ -909,15 +1301,15 @@ NtasiSetPsciStartHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
     ULONG Expected;
     ULONG Value;
 
-    if (Context == NULL || Context->KernelBase == NULL) {
+    if (Context == NULL || Context->KernelBase == NULL || Identity == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    Site = Context->KernelBase + NTASI_NT_26200_PSCI_START_HOOK_RVA;
+    Site = Context->KernelBase + Identity->PsciStartHookRva;
     if (!Context->PsciStartHookInstalled) {
-        if (!Install || NtasiReadU32(Site) != NTASI_NT_26200_PSCI_START_BL) {
+        if (!Install || NtasiReadU32(Site) != Identity->PsciStartBl) {
             return STATUS_NOT_SUPPORTED;
         }
-        Context->PsciStartOriginalInstruction = NTASI_NT_26200_PSCI_START_BL;
+        Context->PsciStartOriginalInstruction = Identity->PsciStartBl;
         Context->PsciStartHookInstruction =
             NtasiEncodeBl(Site, AppleAicDelayedPsciStartProcessor);
         if (Context->PsciStartHookInstruction == 0) {
@@ -937,10 +1329,10 @@ NtasiSetPsciStartHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
 
     GetPhysicalAddress =
         (NTASI_MM_GET_PHYSICAL_ADDRESS)(ULONG_PTR)(
-            Context->KernelBase + NTASI_NT_26200_MM_GET_PHYSICAL_ADDRESS_RVA);
+            Context->KernelBase + Identity->MmGetPhysicalAddressRva);
     SweepIcacheRange =
         (NTASI_SWEEP_ICACHE_RANGE)(ULONG_PTR)(
-            Context->KernelBase + NTASI_NT_26200_SWEEP_ICACHE_RANGE_RVA);
+            Context->KernelBase + Identity->SweepIcacheRangeRva);
     Physical = GetPhysicalAddress((PVOID)Site);
     if (Physical.QuadPart == 0) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -2289,6 +2681,7 @@ AppleAicDelayedGicInitializeLocalUnit(PVOID InternalData,
                                       ULONG Unknown1, ULONG Unknown2,
                                       ULONG Unknown3, PULONG LocalUnitId)
 {
+    const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
     PNTASI_AIC_CONTEXT Context = &gAic;
     NTASI_INITIALIZE_LOCAL InitializeLocal;
     ULONG Expected;
@@ -2300,13 +2693,14 @@ AppleAicDelayedGicInitializeLocalUnit(PVOID InternalData,
     NTASI_QEMU_TRACE(UINT32_C(0xd6000000) |
                      (InternalData != NULL ? UINT32_C(1) : 0) |
                      (Context->GicLocalHookInstalled ? UINT32_C(2) : 0));
-    if (!Context->GicLocalHookInstalled || InternalData == NULL ||
+    if (Identity == NULL || !Context->GicLocalHookInstalled ||
+        InternalData == NULL ||
         InternalData == Context ||
         ProcessorNumber >= Context->ProcessorCount) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     InitializeLocal = (NTASI_INITIALIZE_LOCAL)(ULONG_PTR)(
-        Context->KernelBase + NTASI_NT_26200_GIC3_INITIALIZE_LOCAL_RVA);
+        Context->KernelBase + Identity->Gic3InitializeLocalRva);
     Status = InitializeLocal(InternalData, ProcessorNumber, Unknown1,
                              Unknown2, Unknown3, LocalUnitId);
     NTASI_QEMU_TRACE(UINT32_C(0xd7000000) |
@@ -2427,6 +2821,7 @@ NtasiWaitForBspHandoff(PNTASI_AIC_CONTEXT Context)
 static NTSTATUS
 AppleAicDelayedPsciStartProcessor(ULONG ProcessorNumber, PVOID StartContext)
 {
+    const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
     PNTASI_AIC_CONTEXT Context = &gAic;
     NTASI_START_PROCESSOR_PSCI StartProcessor;
     volatile UCHAR *RegistrationAllowed;
@@ -2436,8 +2831,11 @@ AppleAicDelayedPsciStartProcessor(ULONG ProcessorNumber, PVOID StartContext)
 
     NTASI_QEMU_TRACE(UINT32_C(0xdd000000) |
                      (ProcessorNumber & UINT32_C(0x00ffffff)));
+    if (Identity == NULL) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     StartProcessor = (NTASI_START_PROCESSOR_PSCI)(ULONG_PTR)(
-        Context->KernelBase + NTASI_NT_26200_PSCI_START_PROCESSOR_RVA);
+        Context->KernelBase + Identity->PsciStartProcessorRva);
     if (InterlockedCompareExchange(&Context->PsciRegistrationStarted, 1, 0) ==
         0) {
         NTASI_QEMU_TRACE(UINT32_C(0xc1000001));
@@ -2447,7 +2845,7 @@ AppleAicDelayedPsciStartProcessor(ULONG ProcessorNumber, PVOID StartContext)
             }
             RegistrationAllowed =
                 Context->KernelBase +
-                NTASI_NT_26200_INTERRUPT_REGISTRATION_ALLOWED_RVA;
+                Identity->InterruptRegistrationAllowedRva;
             if (*RegistrationAllowed != FALSE) {
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
@@ -3197,12 +3595,17 @@ NtasiGraftHighStandardLines(PNTASI_AIC_CONTEXT Context,
 static NTSTATUS
 NtasiParkAicController(PNTASI_AIC_CONTEXT Context, PVOID CarrierInternalData)
 {
+    const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
     PLIST_ENTRY Ours;
     PLIST_ENTRY Carrier;
     PLIST_ENTRY Head;
     PLIST_ENTRY Previous;
     PLIST_ENTRY Next;
     NTASI_SET_LINE_STATE *CarrierSetLineStateSlot;
+
+    if (Context == NULL || Identity == NULL || CarrierInternalData == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     Ours = (PLIST_ENTRY)Context->LookupController(
         NTASI_AIC_REGISTRATION_UNIT_ID);
@@ -3327,7 +3730,7 @@ NtasiParkAicController(PNTASI_AIC_CONTEXT Context, PVOID CarrierInternalData)
     Context->CarrierInternalData = CarrierInternalData;
     Context->CarrierInitializeLocalUnit =
         (PVOID)(ULONG_PTR)(Context->KernelBase +
-                          NTASI_NT_26200_GIC3_INITIALIZE_LOCAL_RVA);
+                          Identity->Gic3InitializeLocalRva);
     Context->DeferredOurs = Ours;
     Context->DeferredCarrier = Carrier;
     Context->DeferredListHead = Head;
@@ -3338,6 +3741,7 @@ NtasiParkAicController(PNTASI_AIC_CONTEXT Context, PVOID CarrierInternalData)
 
 static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
 {
+    const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
     PLIST_ENTRY Ours = (PLIST_ENTRY)Context->DeferredOurs;
     PLIST_ENTRY Carrier = (PLIST_ENTRY)Context->DeferredCarrier;
     PLIST_ENTRY Head = (PLIST_ENTRY)Context->DeferredListHead;
@@ -3345,12 +3749,8 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
     PLIST_ENTRY LineHead;
     PLIST_ENTRY Line;
     PLIST_ENTRY NextLine;
-    PVOID volatile *SelectedController =
-        (PVOID volatile *)(Context->KernelBase +
-                           NTASI_NT_26200_INTERRUPT_CONTROLLER_RVA);
-    PVOID volatile *SelectedIpiLines =
-        (PVOID volatile *)(Context->KernelBase +
-                           NTASI_NT_26200_INTERRUPT_IPI_LINES_RVA);
+    PVOID volatile *SelectedController = NULL;
+    PVOID volatile *SelectedIpiLines = NULL;
     PVOID CachedIpiLines;
     PVOID CarrierStandardLines = NULL;
     PVOID AicHardwareLines[NTASI_AIC2_T6020_LINE_RANGE_COUNT] = {0};
@@ -3364,7 +3764,34 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
     ULONG Index;
     BOOLEAN HasMsi;
 
-    if (!Context->DeferredCarrierHandoff || Ours == NULL || Carrier == NULL ||
+    /*
+     * In dynamic mode the two selected-controller slots are still unknown at
+     * this point: they can only be found from the live pointers they hold, and
+     * the carrier record does not exist until now. Resolve them before either
+     * slot address is formed.
+     */
+    if (Identity == NULL || !Context->DeferredCarrierHandoff ||
+        Carrier == NULL) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    if (gDynamicKernelResolved) {
+        NTSTATUS SlotStatus =
+            NtasiResolveDynamicSlotsFromCarrier(Context, Carrier);
+
+        if (!NT_SUCCESS(SlotStatus)) {
+            return SlotStatus;
+        }
+    }
+    if (Identity->InterruptControllerRva == 0u ||
+        Identity->InterruptIpiLinesRva == 0u) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    SelectedController = (PVOID volatile *)(Context->KernelBase +
+                                            Identity->InterruptControllerRva);
+    SelectedIpiLines = (PVOID volatile *)(Context->KernelBase +
+                                          Identity->InterruptIpiLinesRva);
+
+    if (Ours == NULL ||
         Ours == Carrier || Head == NULL || Head == Ours || Head == Carrier ||
         Head->Flink != Carrier || Head->Blink != Carrier ||
         Carrier->Flink != Head || Carrier->Blink != Head ||

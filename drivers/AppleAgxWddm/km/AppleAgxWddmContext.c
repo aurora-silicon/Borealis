@@ -13,6 +13,10 @@
 #define AGXW_CONTEXT_POOL_TAG 'CXGA'
 #define AGXW_CONTEXT_DESTROY_RETRY_LIMIT 250u
 #define AGXW_CONTEXT_DESTROY_RETRY_100NS (-10000LL)
+#define AGXW_CONTEXT_GDI_FLAG (1u << 1)
+#define AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG (1u << 2)
+#define AGXW_CONTEXT_GDI_ALLOWED_FLAGS \
+    (AGXW_CONTEXT_GDI_FLAG | AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG)
 
 static VOID AgxwContextLock(_In_ PAGXW_ADAPTER Adapter)
 {
@@ -40,7 +44,7 @@ static VOID AgxwTraceCreateContext(
     if (Adapter != NULL) {
         BOOLEAN kernel_shape =
             Args != NULL &&
-            ((Args->Flags.Value & 0x1u) != 0u ||
+            (Args->Flags.SystemContext || Args->Flags.GdiContext ||
              (Args->Flags.Value == 0u &&
               Args->pPrivateDriverData == NULL &&
               Args->PrivateDriverDataSize == 0u));
@@ -356,12 +360,18 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
      * render device before any UMD exists (observed on system-process-owned
      * devices, and required on app-owned devices for the same lazily
      * created kernel bookkeeping -- see the UpdateGpuVA companion note
-     * above).  This is not a user queue and it is not marked SystemContext.
-     * Admit only that exact NULL-private zero-flag kernel-owned shape;
-     * all ordinary user contexts still require the versioned private ABI
-     * and VirtualAddressing flag below. */
+     * above). Applying a display topology creates the same lightweight
+     * context on its dedicated GdiDevice. WDDM 2 can combine GdiContext with
+     * VirtualAddressing; both bits describe the same kernel-owned lightweight
+     * context and neither supplies the private ABI required by a user queue.
+     * Admit the exact zero-flag ordinary shape or a GDI shape containing only
+     * those two documented bits; user contexts still require the versioned
+     * private ABI and VirtualAddressing-only flag below. */
     if (!device->SystemDevice &&
-        pCreateContext->Flags.Value == 0u &&
+        (pCreateContext->Flags.Value == 0u ||
+         (device->GdiDevice && pCreateContext->Flags.GdiContext &&
+          (pCreateContext->Flags.Value &
+           ~AGXW_CONTEXT_GDI_ALLOWED_FLAGS) == 0u)) &&
         pCreateContext->NodeOrdinal == AGXW_NODE_3D &&
         pCreateContext->EngineAffinity == 1u &&
         pCreateContext->pPrivateDriverData == NULL &&
@@ -380,7 +390,12 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
 
         AgxwContextLock(adapter);
         if (!AgxwContextDeviceReady(device) || device->SystemDevice ||
-            device->InternalContextCount == MAXULONG) {
+            device->InternalContextCount == MAXULONG ||
+            (pCreateContext->Flags.GdiContext &&
+             (device->KmdProcess == NULL ||
+              adapter->GdiInternalContextCount == MAXULONG ||
+              (adapter->GdiInternalContextCount != 0u &&
+               adapter->GdiKmdProcess != device->KmdProcess)))) {
             AgxwContextUnlock(adapter);
             ExFreePoolWithTag(context, AGXW_CONTEXT_POOL_TAG);
             AgxwTraceCreateContext(adapter, 7u,
@@ -393,10 +408,36 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
         context->Device = device;
         context->RuntimeHandle = runtime_handle;
         context->InternalContext = TRUE;
+        context->GdiContext =
+            pCreateContext->Flags.GdiContext ? TRUE : FALSE;
         device->InternalContextCount++;
+        if (context->GdiContext) {
+            if (adapter->GdiInternalContextCount == 0u) {
+                adapter->GdiKmdProcess = device->KmdProcess;
+            }
+            adapter->GdiInternalContextCount++;
+        }
         AgxwContextUnlock(adapter);
 
         AgxwFillLightweightContextInfo(&pCreateContext->ContextInfo);
+        if (pCreateContext->Flags.GdiContext) {
+            /* The WDDM GDI context ABI requires this exact allocation-list
+             * capacity and a GPU-visible DMA buffer.  dxgmms2's GDI/VA
+             * DMA-pool path dereferences the VidMm allocation that is absent
+             * when DmaBufferSegmentSet is zero.  Microsoft reference drivers
+             * likewise place every GDI DMA buffer in their GPU-visible
+             * segment, independent of the VirtualAddressing flag. */
+            pCreateContext->ContextInfo.AllocationListSize =
+                DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT;
+            pCreateContext->ContextInfo.DmaBufferSegmentSet =
+                AGXW_APERTURE_SEGMENT_SET;
+            /* The aperture advertises Use64KBPages. dxgmms2 passes this size
+             * as both size and alignment when it creates the privileged GDI
+             * DMA pool; a 16-KiB request produced four arbitrary 4-KiB PFNs
+             * that no AGX 16-KiB leaf can represent. */
+            pCreateContext->ContextInfo.DmaBufferSize =
+                (UINT)AGXW_WDDM_LARGE_PAGE_SIZE;
+        }
         pCreateContext->hContext = context;
         AgxwTraceCreateContext(adapter, 0x80000002u, STATUS_SUCCESS,
                                pCreateContext);
@@ -560,11 +601,21 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
         if (context->Magic != AGXW_CONTEXT_MAGIC ||
             context->Device->Magic != AGXW_DEVICE_MAGIC ||
             context->Device->SystemDevice ||
-            context->Device->InternalContextCount == 0u) {
+            context->Device->InternalContextCount == 0u ||
+            (context->GdiContext &&
+             (adapter->GdiInternalContextCount == 0u ||
+              adapter->GdiKmdProcess !=
+                  context->Device->KmdProcess))) {
             AgxwContextUnlock(adapter);
             return STATUS_INVALID_HANDLE;
         }
         context->Device->InternalContextCount--;
+        if (context->GdiContext) {
+            adapter->GdiInternalContextCount--;
+            if (adapter->GdiInternalContextCount == 0u) {
+                adapter->GdiKmdProcess = NULL;
+            }
+        }
         context->Magic = 0u;
         context->Adapter = NULL;
         context->Device = NULL;

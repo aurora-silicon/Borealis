@@ -26,6 +26,26 @@ BROKEN_CANDIDATE = ImportSweep(failure=ImportFailure(
 
 
 class ServiceRecoveryTests(unittest.TestCase):
+    def test_duplicate_boot_start_bypasses_reload_and_recovery_work(self):
+        service = AuroraService.__new__(AuroraService)
+        service.boot = Mock()
+        service.boot.matching_active_start.return_value = {
+            "state": "booting", "pid": 42, "idempotent": True,
+        }
+        service._safe_profile = Mock(return_value="internal-storage-gpu-noacpi")
+        service._require_current_source = Mock()
+        service._recover_paused_guest_for_boot = Mock()
+        service._ensure_resident_proxy_for_boot = Mock()
+
+        result = service.dispatch("boot.start", {
+            "profile": "internal-storage-gpu-noacpi",
+        })
+
+        self.assertTrue(result["idempotent"])
+        service._require_current_source.assert_not_called()
+        service._recover_paused_guest_for_boot.assert_not_called()
+        service._ensure_resident_proxy_for_boot.assert_not_called()
+
     @staticmethod
     def shutdown_service():
         service = AuroraService.__new__(AuroraService)
@@ -617,6 +637,27 @@ class ServiceRecoveryTests(unittest.TestCase):
 
         service._ensure_resident_proxy_for_boot()
 
+        service.m1n1.probe.assert_called_once_with()
+        service.vdm.assert_not_called()
+
+    def test_idle_stale_suspension_resumes_without_vdm_reboot(self):
+        service = AuroraService.__new__(AuroraService)
+        service.m1n1 = Mock()
+        service.m1n1.status.return_value = {
+            "state": "suspended", "external_owners": [],
+            "last_error": None,
+        }
+        service.m1n1.wait_connected.return_value = {"state": "connected"}
+        service.m1n1.probe.return_value = {"state": "connected"}
+        service.boot = Mock()
+        service.boot.status.return_value = {"state": "finished"}
+        service.vdm = Mock()
+        service.events = Mock()
+
+        service._ensure_resident_proxy_for_boot()
+
+        service.m1n1.resume.assert_called_once_with()
+        service.m1n1.wait_connected.assert_called_once_with(5)
         service.m1n1.probe.assert_called_once_with()
         service.vdm.assert_not_called()
 

@@ -3,6 +3,8 @@
 
 #include <string.h>
 
+static int record_is_terminal(const struct asi_disp_swap_record *record);
+
 uint64_t asi_disp_swap_flip_estimate(uint64_t submit_ns, uint64_t callback_ns)
 {
     uint64_t delta;
@@ -38,6 +40,43 @@ int asi_disp_swap_tracker_init(struct asi_disp_swap_tracker *tracker,
     return ASI_DISP_SWAP_OK;
 }
 
+int asi_disp_swap_begin_epoch(struct asi_disp_swap_tracker *tracker,
+                              uint64_t frame_period_ns)
+{
+    uint32_t i;
+
+    if (tracker == NULL || frame_period_ns == 0)
+        return ASI_DISP_SWAP_ERR_ARGUMENT;
+    for (i = 0; i < ASI_DISP_SWAP_MAX_TRACKED; i++) {
+        if (tracker->records[i].used != 0 &&
+            !record_is_terminal(&tracker->records[i])) {
+            return ASI_DISP_SWAP_ERR_STATE;
+        }
+    }
+    for (i = 0; i < ASI_DISP_SWAP_MAX_SURFACES; i++) {
+        if (tracker->surfaces[i].used != 0 &&
+            tracker->surfaces[i].retired == 0) {
+            return ASI_DISP_SWAP_ERR_STATE;
+        }
+    }
+
+    tracker->frame_period_ns = frame_period_ns;
+    tracker->committed_sequence = 0;
+    tracker->active_surface_token = 0;
+    tracker->logical_surface_token = 0;
+    tracker->phase_anchor_ns = 0;
+    tracker->last_report_ns = 0;
+    tracker->last_completion_ns = 0;
+    tracker->last_completed_swap_id = 0;
+    tracker->have_report = 0;
+    tracker->phase_valid = 0;
+    tracker->has_completion_source = 0;
+    tracker->presents_closed = 0;
+    tracker->quiesced = 0;
+    memset(tracker->records, 0, sizeof(tracker->records));
+    return ASI_DISP_SWAP_OK;
+}
+
 static struct asi_disp_swap_record *find_record(
     struct asi_disp_swap_tracker *tracker, uint32_t swap_id)
 {
@@ -52,9 +91,15 @@ static struct asi_disp_swap_record *find_record(
     return NULL;
 }
 
-/* Reuse the oldest slot that has already reached a terminal outcome; never
- * evict a swap that is still pending, because forgetting a pending swap is
- * exactly the silent-never-completes failure this module exists to prevent. */
+static int record_is_terminal(const struct asi_disp_swap_record *record)
+{
+    return record->state == ASI_DISP_SWAP_RECORD_COMPLETED ||
+           record->state == ASI_DISP_SWAP_RECORD_ABANDONED ||
+           record->state == ASI_DISP_SWAP_RECORD_QUIESCED;
+}
+
+/* Never recycle a tombstone: RESERVED, PENDING, and UNCERTAIN all retain
+ * physical-page ownership until an exact verdict or the quiesce barrier. */
 static struct asi_disp_swap_record *take_record(
     struct asi_disp_swap_tracker *tracker)
 {
@@ -68,7 +113,7 @@ static struct asi_disp_swap_record *take_record(
     for (i = 0; i < ASI_DISP_SWAP_MAX_TRACKED; i++) {
         struct asi_disp_swap_record *record = &tracker->records[i];
 
-        if (record->outcome == ASI_DISP_SWAP_OUTCOME_PENDING)
+        if (!record_is_terminal(record))
             continue;
         if (oldest == NULL || record->submit_ns < oldest->submit_ns)
             oldest = record;
@@ -76,19 +121,127 @@ static struct asi_disp_swap_record *take_record(
     return oldest;
 }
 
-int asi_disp_swap_submitted(struct asi_disp_swap_tracker *tracker,
-                            uint32_t swap_id, uint64_t surface_token,
-                            uint64_t submit_ns)
+static struct asi_disp_swap_surface *find_surface(
+    struct asi_disp_swap_tracker *tracker, uint64_t token)
+{
+    uint32_t i;
+
+    for (i = 0; i < ASI_DISP_SWAP_MAX_SURFACES; i++) {
+        if (tracker->surfaces[i].used != 0 &&
+            tracker->surfaces[i].token == token) {
+            return &tracker->surfaces[i];
+        }
+    }
+    return NULL;
+}
+
+static int ensure_surface(struct asi_disp_swap_tracker *tracker,
+                          uint64_t token)
+{
+    uint32_t i;
+
+    /* Token zero is the inherited framebuffer.  It has no render-owned pages
+     * and therefore consumes no retirement slot. */
+    if (token == 0)
+        return ASI_DISP_SWAP_OK;
+    if (find_surface(tracker, token) != NULL)
+        return ASI_DISP_SWAP_OK;
+    for (i = 0; i < ASI_DISP_SWAP_MAX_SURFACES; i++) {
+        if (tracker->surfaces[i].used == 0) {
+            tracker->surfaces[i].token = token;
+            tracker->surfaces[i].retired = 1;
+            tracker->surfaces[i].used = 1;
+            return ASI_DISP_SWAP_OK;
+        }
+    }
+    return ASI_DISP_SWAP_ERR_FULL;
+}
+
+static int record_holds_surface(const struct asi_disp_swap_record *record,
+                                uint64_t token)
+{
+    if (record->used == 0 || record_is_terminal(record))
+        return 0;
+    return record->new_surface_token == token ||
+           record->old_surface_token == token;
+}
+
+static void recompute_surface_retirement(struct asi_disp_swap_tracker *tracker)
+{
+    uint32_t i;
+    uint32_t j;
+
+    for (i = 0; i < ASI_DISP_SWAP_MAX_SURFACES; i++) {
+        struct asi_disp_swap_surface *surface = &tracker->surfaces[i];
+
+        if (surface->used == 0)
+            continue;
+        surface->retired = surface->token == tracker->active_surface_token
+                               ? 0u
+                               : 1u;
+        for (j = 0; j < ASI_DISP_SWAP_MAX_TRACKED; j++) {
+            if (record_holds_surface(&tracker->records[j], surface->token)) {
+                surface->retired = 0;
+                break;
+            }
+        }
+    }
+}
+
+static void recompute_logical_surface(struct asi_disp_swap_tracker *tracker)
+{
+    uint64_t newest_sequence = 0;
+    uint64_t token = tracker->active_surface_token;
+    uint32_t i;
+
+    for (i = 0; i < ASI_DISP_SWAP_MAX_TRACKED; i++) {
+        const struct asi_disp_swap_record *record = &tracker->records[i];
+
+        if (record->used == 0 || record_is_terminal(record) ||
+            record->sequence < newest_sequence) {
+            continue;
+        }
+        newest_sequence = record->sequence;
+        token = record->new_surface_token;
+    }
+    tracker->logical_surface_token = token;
+}
+
+static void fill_event(const struct asi_disp_swap_tracker *tracker,
+                       const struct asi_disp_swap_record *record,
+                       struct asi_disp_swap_event *event)
+{
+    if (event == NULL)
+        return;
+    memset(event, 0, sizeof(*event));
+    event->swap_id = record->swap_id;
+    event->outcome = record->outcome;
+    event->reason = record->reason;
+    event->new_surface_token = record->new_surface_token;
+    event->old_surface_token = record->old_surface_token;
+    event->flip_ns = record->flip_ns;
+    event->completion_generation = tracker->completion_generation;
+}
+
+int asi_disp_swap_reserve(struct asi_disp_swap_tracker *tracker,
+                          uint32_t swap_id, uint64_t new_surface_token,
+                          uint64_t submit_ns)
 {
     struct asi_disp_swap_record *record;
+    int status;
 
     if (tracker == NULL || tracker->frame_period_ns == 0)
         return ASI_DISP_SWAP_ERR_ARGUMENT;
-    /* A repeated id for a still-pending swap is a protocol violation, not a
-     * resubmission: silently overwriting it would lose the first swap. */
-    record = find_record(tracker, swap_id);
-    if (record != NULL && record->outcome == ASI_DISP_SWAP_OUTCOME_PENDING)
+    if (tracker->presents_closed != 0 || tracker->quiesced != 0)
         return ASI_DISP_SWAP_ERR_STATE;
+    record = find_record(tracker, swap_id);
+    /* DCP ids may recur after a terminal verdict, but never while a tombstone
+     * still exists.  Reusing an uncertain id would make a late D589 ambiguous. */
+    if (record != NULL && !record_is_terminal(record))
+        return ASI_DISP_SWAP_ERR_STATE;
+    status = ensure_surface(tracker, new_surface_token);
+    if (status != ASI_DISP_SWAP_OK)
+        return status;
     if (record == NULL) {
         record = take_record(tracker);
         if (record == NULL)
@@ -96,12 +249,48 @@ int asi_disp_swap_submitted(struct asi_disp_swap_tracker *tracker,
     }
     memset(record, 0, sizeof(*record));
     record->swap_id = swap_id;
-    record->surface_token = surface_token;
+    record->new_surface_token = new_surface_token;
+    record->old_surface_token = tracker->logical_surface_token;
     record->submit_ns = submit_ns;
+    record->sequence = ++tracker->next_sequence;
     record->outcome = ASI_DISP_SWAP_OUTCOME_PENDING;
+    record->state = ASI_DISP_SWAP_RECORD_RESERVED;
     record->used = 1;
+    tracker->logical_surface_token = new_surface_token;
     tracker->submitted_count++;
+    recompute_surface_retirement(tracker);
     return ASI_DISP_SWAP_OK;
+}
+
+int asi_disp_swap_accept(struct asi_disp_swap_tracker *tracker,
+                         uint32_t swap_id)
+{
+    struct asi_disp_swap_record *record;
+
+    if (tracker == NULL)
+        return ASI_DISP_SWAP_ERR_ARGUMENT;
+    record = find_record(tracker, swap_id);
+    if (record == NULL)
+        return ASI_DISP_SWAP_ERR_NOT_FOUND;
+    /* D589 may have completed the exact reservation inside A408. */
+    if (record->state == ASI_DISP_SWAP_RECORD_COMPLETED)
+        return ASI_DISP_SWAP_OK;
+    if (record->state != ASI_DISP_SWAP_RECORD_RESERVED)
+        return ASI_DISP_SWAP_ERR_STATE;
+    record->state = ASI_DISP_SWAP_RECORD_PENDING;
+    return ASI_DISP_SWAP_OK;
+}
+
+int asi_disp_swap_submitted(struct asi_disp_swap_tracker *tracker,
+                            uint32_t swap_id, uint64_t surface_token,
+                            uint64_t submit_ns)
+{
+    int status = asi_disp_swap_reserve(tracker, swap_id, surface_token,
+                                       submit_ns);
+
+    return status == ASI_DISP_SWAP_OK
+               ? asi_disp_swap_accept(tracker, swap_id)
+               : status;
 }
 
 /* Fold a measured flip into the phase estimate. Returns nothing: the phase is
@@ -199,9 +388,9 @@ void asi_disp_swap_phase_reset(struct asi_disp_swap_tracker *tracker)
     tracker->last_completion_ns = 0;
 }
 
-int asi_disp_swap_completed(struct asi_disp_swap_tracker *tracker,
-                            uint32_t swap_id, uint64_t callback_ns,
-                            uint64_t *flip_ns)
+int asi_disp_swap_completed_event(struct asi_disp_swap_tracker *tracker,
+                                  uint32_t swap_id, uint64_t callback_ns,
+                                  struct asi_disp_swap_event *event)
 {
     struct asi_disp_swap_record *record;
     uint64_t estimate;
@@ -210,30 +399,101 @@ int asi_disp_swap_completed(struct asi_disp_swap_tracker *tracker,
         return ASI_DISP_SWAP_ERR_ARGUMENT;
 
     record = find_record(tracker, swap_id);
-    if (record == NULL || record->outcome != ASI_DISP_SWAP_OUTCOME_PENDING) {
-        /* A completion this driver has no submission for still proves scanout
-         * moved on, so it must advance the retirement clock. Counted, because
-         * a stream of these means the submission path and the callback path
-         * disagree about swap ids. */
+    if (record == NULL) {
+        /* An unknown D589 is evidence of a protocol disagreement, not proof
+         * that any particular render-owned surface retired. */
         tracker->unknown_completion_count++;
+        tracker->presents_closed = 1;
         estimate = callback_ns;
-    } else {
-        estimate = asi_disp_swap_flip_estimate(record->submit_ns, callback_ns);
-        record->outcome = ASI_DISP_SWAP_OUTCOME_COMPLETED;
-        record->flip_ns = estimate;
+        tracker->completed_count++;
+        tracker->last_completed_swap_id = swap_id;
+        tracker->last_completion_ns = callback_ns;
+        update_phase(tracker, estimate);
+        return ASI_DISP_SWAP_ERR_NOT_FOUND;
     }
+    if (record->state == ASI_DISP_SWAP_RECORD_COMPLETED)
+        return ASI_DISP_SWAP_ERR_STATE;
+    if (record->state == ASI_DISP_SWAP_RECORD_ABANDONED &&
+        record->reason == (uint8_t)ASI_DISP_SWAP_ABANDON_ABORTED) {
+        return ASI_DISP_SWAP_ERR_STATE;
+    }
+    if (record->state == ASI_DISP_SWAP_RECORD_QUIESCED)
+        return ASI_DISP_SWAP_ERR_STATE;
+
+    estimate = asi_disp_swap_flip_estimate(record->submit_ns, callback_ns);
+    record->outcome = ASI_DISP_SWAP_OUTCOME_COMPLETED;
+    record->state = ASI_DISP_SWAP_RECORD_COMPLETED;
+    record->flip_ns = estimate;
 
     tracker->completion_generation++;
     tracker->completed_count++;
     tracker->last_completed_swap_id = swap_id;
     tracker->last_completion_ns = callback_ns;
+    if (record->sequence >= tracker->committed_sequence) {
+        tracker->committed_sequence = record->sequence;
+        tracker->active_surface_token = record->new_surface_token;
+    }
+    recompute_logical_surface(tracker);
+    recompute_surface_retirement(tracker);
     update_phase(tracker, estimate);
-    if (flip_ns != NULL)
-        *flip_ns = estimate;
+    fill_event(tracker, record, event);
+    return ASI_DISP_SWAP_OK;
+}
+
+int asi_disp_swap_completed(struct asi_disp_swap_tracker *tracker,
+                            uint32_t swap_id, uint64_t callback_ns,
+                            uint64_t *flip_ns)
+{
+    struct asi_disp_swap_event event;
+    int status = asi_disp_swap_completed_event(tracker, swap_id, callback_ns,
+                                                &event);
+
+    /* Legacy phase-only callers historically fed uncorrelated D589 samples
+     * through this wrapper.  Keep accepting those for timing, while the event
+     * API exposes NOT_FOUND so no completion callback or retirement follows. */
+    if (status == ASI_DISP_SWAP_ERR_NOT_FOUND)
+        return ASI_DISP_SWAP_OK;
+    if (status == ASI_DISP_SWAP_OK && flip_ns != NULL)
+        *flip_ns = event.flip_ns;
+    return status;
+}
+
+int asi_disp_swap_abandoned_event(
+    struct asi_disp_swap_tracker *tracker, uint32_t swap_id,
+    enum asi_disp_swap_abandon_reason reason,
+    struct asi_disp_swap_event *event)
+{
+    struct asi_disp_swap_record *record;
+
+    if (tracker == NULL)
+        return ASI_DISP_SWAP_ERR_ARGUMENT;
+    record = find_record(tracker, swap_id);
+    if (record == NULL)
+        return ASI_DISP_SWAP_ERR_NOT_FOUND;
+    /* A current D589 may run from inside A408 before the contradictory A408
+     * error is parsed.  Completion is the physical verdict and wins. */
+    if (record->state == ASI_DISP_SWAP_RECORD_COMPLETED)
+        return ASI_DISP_SWAP_ERR_STATE;
+    if (record_is_terminal(record))
+        return ASI_DISP_SWAP_ERR_STATE;
+    record->outcome = ASI_DISP_SWAP_OUTCOME_ABANDONED;
+    record->reason = (uint8_t)reason;
+    record->state = ASI_DISP_SWAP_RECORD_ABANDONED;
+    tracker->abandoned_count++;
+    recompute_logical_surface(tracker);
+    recompute_surface_retirement(tracker);
+    fill_event(tracker, record, event);
     return ASI_DISP_SWAP_OK;
 }
 
 int asi_disp_swap_abandoned(struct asi_disp_swap_tracker *tracker,
+                            uint32_t swap_id,
+                            enum asi_disp_swap_abandon_reason reason)
+{
+    return asi_disp_swap_abandoned_event(tracker, swap_id, reason, NULL);
+}
+
+int asi_disp_swap_uncertain(struct asi_disp_swap_tracker *tracker,
                             uint32_t swap_id,
                             enum asi_disp_swap_abandon_reason reason)
 {
@@ -244,13 +504,15 @@ int asi_disp_swap_abandoned(struct asi_disp_swap_tracker *tracker,
     record = find_record(tracker, swap_id);
     if (record == NULL)
         return ASI_DISP_SWAP_ERR_NOT_FOUND;
-    if (record->outcome != ASI_DISP_SWAP_OUTCOME_PENDING)
+    if (record->state == ASI_DISP_SWAP_RECORD_COMPLETED)
         return ASI_DISP_SWAP_ERR_STATE;
-    record->outcome = ASI_DISP_SWAP_OUTCOME_ABANDONED;
+    if (record_is_terminal(record))
+        return ASI_DISP_SWAP_ERR_STATE;
+    record->outcome = ASI_DISP_SWAP_OUTCOME_UNCERTAIN;
     record->reason = (uint8_t)reason;
-    tracker->abandoned_count++;
-    /* Deliberately does NOT touch completion_generation: an abandoned swap
-     * never reached the panel, so it displaced nothing and retires nothing. */
+    record->state = ASI_DISP_SWAP_RECORD_UNCERTAIN;
+    tracker->presents_closed = 1;
+    recompute_surface_retirement(tracker);
     return ASI_DISP_SWAP_OK;
 }
 
@@ -294,47 +556,62 @@ uint32_t asi_disp_swap_expire(struct asi_disp_swap_tracker *tracker,
             now_ns - record->submit_ns < deadline_ns) {
             continue;
         }
-        record->outcome = ASI_DISP_SWAP_OUTCOME_ABANDONED;
+        record->outcome = ASI_DISP_SWAP_OUTCOME_UNCERTAIN;
         record->reason = (uint8_t)ASI_DISP_SWAP_ABANDON_DEADLINE;
-        tracker->abandoned_count++;
+        record->state = ASI_DISP_SWAP_RECORD_UNCERTAIN;
+        tracker->presents_closed = 1;
         expired++;
     }
     return expired;
 }
 
-static struct asi_disp_swap_surface *find_surface(
-    struct asi_disp_swap_tracker *tracker, uint64_t token)
+uint32_t asi_disp_swap_quiesce(struct asi_disp_swap_tracker *tracker,
+                              enum asi_disp_swap_abandon_reason reason,
+                              struct asi_disp_swap_event *events,
+                              uint32_t event_capacity)
 {
+    uint32_t count = 0;
     uint32_t i;
 
-    for (i = 0; i < ASI_DISP_SWAP_MAX_SURFACES; i++) {
-        if (tracker->surfaces[i].used != 0 &&
-            tracker->surfaces[i].token == token) {
-            return &tracker->surfaces[i];
-        }
+    if (tracker == NULL)
+        return 0;
+    tracker->presents_closed = 1;
+    tracker->quiesced = 1;
+    for (i = 0; i < ASI_DISP_SWAP_MAX_TRACKED; i++) {
+        struct asi_disp_swap_record *record = &tracker->records[i];
+
+        if (record->used == 0 || record_is_terminal(record))
+            continue;
+        record->outcome = ASI_DISP_SWAP_OUTCOME_ABANDONED;
+        record->reason = (uint8_t)reason;
+        record->state = ASI_DISP_SWAP_RECORD_QUIESCED;
+        tracker->abandoned_count++;
+        if (events != NULL && count < event_capacity)
+            fill_event(tracker, record, &events[count]);
+        count++;
     }
-    return NULL;
+    tracker->active_surface_token = 0;
+    tracker->logical_surface_token = 0;
+    for (i = 0; i < ASI_DISP_SWAP_MAX_SURFACES; i++) {
+        if (tracker->surfaces[i].used != 0)
+            tracker->surfaces[i].retired = 1;
+    }
+    return count;
+}
+
+bool asi_disp_swap_presents_closed(
+    const struct asi_disp_swap_tracker *tracker)
+{
+    return tracker == NULL || tracker->presents_closed != 0 ||
+           tracker->quiesced != 0;
 }
 
 int asi_disp_swap_surface_track(struct asi_disp_swap_tracker *tracker,
                                 uint64_t surface_token)
 {
-    uint32_t i;
-
     if (tracker == NULL)
         return ASI_DISP_SWAP_ERR_ARGUMENT;
-    if (find_surface(tracker, surface_token) != NULL)
-        return ASI_DISP_SWAP_OK;
-    for (i = 0; i < ASI_DISP_SWAP_MAX_SURFACES; i++) {
-        if (tracker->surfaces[i].used == 0) {
-            tracker->surfaces[i].token = surface_token;
-            tracker->surfaces[i].displaced = 0;
-            tracker->surfaces[i].displaced_generation = 0;
-            tracker->surfaces[i].used = 1;
-            return ASI_DISP_SWAP_OK;
-        }
-    }
-    return ASI_DISP_SWAP_ERR_FULL;
+    return ensure_surface(tracker, surface_token);
 }
 
 int asi_disp_swap_surface_displaced(struct asi_disp_swap_tracker *tracker,
@@ -347,11 +624,7 @@ int asi_disp_swap_surface_displaced(struct asi_disp_swap_tracker *tracker,
     surface = find_surface(tracker, surface_token);
     if (surface == NULL)
         return ASI_DISP_SWAP_ERR_NOT_FOUND;
-    /* Re-displacing an already-displaced surface restarts its clock: the
-     * surface went back on screen and came off again, so an older generation
-     * no longer proves anything. */
-    surface->displaced_generation = tracker->completion_generation;
-    surface->displaced = 1;
+    surface->retired = 0;
     return ASI_DISP_SWAP_OK;
 }
 
@@ -367,9 +640,7 @@ bool asi_disp_swap_surface_retired(const struct asi_disp_swap_tracker *tracker,
 
         if (surface->used == 0 || surface->token != surface_token)
             continue;
-        if (surface->displaced == 0)
-            return false;
-        return tracker->completion_generation > surface->displaced_generation;
+        return surface->retired != 0;
     }
     /* Unknown surface. "Not tracked" must never read as "safe to unmap". */
     return false;
@@ -385,6 +656,8 @@ int asi_disp_swap_surface_forget(struct asi_disp_swap_tracker *tracker,
     surface = find_surface(tracker, surface_token);
     if (surface == NULL)
         return ASI_DISP_SWAP_ERR_NOT_FOUND;
+    if (surface->retired == 0)
+        return ASI_DISP_SWAP_ERR_STATE;
     memset(surface, 0, sizeof(*surface));
     return ASI_DISP_SWAP_OK;
 }

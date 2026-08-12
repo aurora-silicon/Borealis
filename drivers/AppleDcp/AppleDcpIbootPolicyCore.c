@@ -29,7 +29,7 @@ static int timing_payload_valid(const uint8_t *payload, size_t payload_size,
 int asi_dcp_iboot_select_timing(
     const uint8_t *payload, size_t payload_size, uint32_t width,
     uint32_t height, uint32_t target_fps,
-    uint8_t selected[ASI_DCP_TIMING_MODE_SIZE])
+    uint8_t selected[ASI_DCP_TIMING_MODE_SIZE], uint32_t *selected_fps)
 {
     uint64_t best_distance = UINT64_MAX;
     uint32_t count;
@@ -37,7 +37,8 @@ int asi_dcp_iboot_select_timing(
     int found = 0;
     int status;
 
-    if (selected == NULL || width == 0 || height == 0) {
+    if (selected == NULL || selected_fps == NULL || width == 0 ||
+        height == 0) {
         return ASI_DCP_IBOOT_POLICY_ERR_ARGUMENT;
     }
     status = timing_payload_valid(payload, payload_size, &count);
@@ -68,6 +69,7 @@ int asi_dcp_iboot_select_timing(
                 (size_t)index * ASI_DCP_TIMING_MODE_SIZE;
 
             memcpy(selected, entry, ASI_DCP_TIMING_MODE_SIZE);
+            *selected_fps = fps;
             best_distance = distance;
             found = 1;
         }

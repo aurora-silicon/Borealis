@@ -221,6 +221,22 @@ def _plain_command_output(args, result) -> str | None:
         and isinstance(result.get("output"), str)
     ):
         return result["output"].replace("\r\n", "\n").replace("\r", "\n")
+    if (
+        not args.compact
+        and args.command == "windows"
+        and args.windows_command in (
+            "recovery-run", "recovery-ps", "recovery-ping", "recovery-info",
+        )
+        and isinstance(result, dict)
+    ):
+        stdout = result.get("stdout", "")
+        stderr = result.get("stderr", "")
+        if isinstance(stdout, str) and isinstance(stderr, str):
+            terminal = (
+                f"\n[winpe exit={result.get('exit_code')} "
+                f"reason={result.get('reason')} bytes={result.get('output_bytes')}]\n"
+            )
+            return (stdout + stderr + terminal).replace("\r\n", "\n").replace("\r", "\n")
     return None
 
 
@@ -440,6 +456,18 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--transport", choices=("auto", "ssh", "serial"), default="auto")
     run = w.add_parser("run"); run.add_argument("command_line")
     run.add_argument("--transport", choices=("auto", "ssh", "serial"), default="auto")
+    for recovery_name, command_help in (
+        ("recovery-run", "authenticated bounded CMD command in recovery WinPE"),
+        ("recovery-ps", "authenticated bounded PowerShell command in recovery WinPE"),
+    ):
+        recovery = w.add_parser(recovery_name, help=command_help)
+        recovery.add_argument("command_line")
+        recovery.add_argument("--key-file", type=Path, required=True)
+        recovery.add_argument("--timeout", type=float, default=150)
+    for recovery_name in ("recovery-ping", "recovery-info"):
+        recovery = w.add_parser(recovery_name)
+        recovery.add_argument("--key-file", type=Path, required=True)
+        recovery.add_argument("--timeout", type=float, default=30)
     push = w.add_parser("push"); push.add_argument("local", type=Path); push.add_argument("remote")
     push.add_argument("--transport", choices=("auto", "ssh", "proxy", "serial"), default="auto")
     pull = w.add_parser("pull"); pull.add_argument("remote"); pull.add_argument("local", type=Path)
@@ -585,7 +613,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def execute(args, client: Client):
-    if args.command == "status": return client.request("system.status")
+    if args.command == "status": return client.request("system.status", timeout=3)
     if args.command == "logs":
         _logs(client, lines=args.lines, stream=args.stream)
         return None
@@ -595,7 +623,7 @@ def execute(args, client: Client):
             "wait": args.timeout if args.follow else 0, "kinds": args.kind,
         }, timeout=args.timeout + 5)
     if args.command == "service":
-        if args.service_command == "start": return client.request("system.status")
+        if args.service_command == "start": return client.request("system.status", timeout=3)
         if args.service_command == "stop": return client.request("system.shutdown")
         return client.request("system.methods")
     if args.command == "m1n1":
@@ -622,7 +650,7 @@ def execute(args, client: Client):
     if args.command == "hv":
         name = args.hv_command
         if name in ("status", "methods", "continue", "exit"):
-            return client.request(f"hv.{name}")
+            return client.request(f"hv.{name}", timeout=3 if name == "status" else 30)
         if name == "break": return client.request("hv.pause")
         if name == "reboot": return client.request("hv.reboot")
         if name == "stack": return client.request("hv.call", {"scope": "hv", "method": "bt", "args": [] if args.frame is None else [args.frame]})
@@ -661,6 +689,18 @@ def execute(args, client: Client):
             return client.request("windows.run", {
                 "command": args.command_line, "transport": args.transport,
             })
+        if name.startswith("recovery-"):
+            recovery_method = name.removeprefix("recovery-")
+            params = {
+                "key_file": str(args.key_file.expanduser().resolve()),
+                "timeout": args.timeout,
+            }
+            if recovery_method in ("run", "ps"):
+                params["command"] = args.command_line
+            return client.request(
+                f"windows.recovery.{recovery_method}", params,
+                timeout=args.timeout + 20,
+            )
         if name == "push": return client.request("windows.push", {"local": str(args.local), "remote": args.remote, "transport": args.transport}, timeout=3600)
         if name == "pull": return client.request("windows.pull", {"remote": args.remote, "local": str(args.local), "transport": args.transport}, timeout=3600)
         if name == "debug":
@@ -740,9 +780,11 @@ def execute(args, client: Client):
             timeout=7200,
         )
     if args.command == "boot":
-        if args.boot_command in ("profiles", "status"): return client.request(f"boot.{args.boot_command}")
+        if args.boot_command in ("profiles", "status"):
+            return client.request(f"boot.{args.boot_command}", timeout=3)
         if args.boot_command == "wait": return client.request("boot.wait", {"timeout": args.timeout}, timeout=args.timeout + 5)
-        if args.boot_command == "tail": return client.request("boot.tail", {"lines": args.lines})
+        if args.boot_command == "tail":
+            return client.request("boot.tail", {"lines": args.lines}, timeout=3)
         features = {
             "profile": args.profile,
             "ans": not args.no_ans,
@@ -771,7 +813,8 @@ def execute(args, client: Client):
                 {**features, "jobs": args.jobs, "force_build": args.force_build},
                 timeout=9000,
             )
-        if args.boot_command == "start": return client.request("boot.start", features, timeout=600)
+        if args.boot_command == "start":
+            return client.request("boot.start", features, timeout=45)
         if args.boot_command == "run":
             return _request_with_progress(
                 client, "boot.run",

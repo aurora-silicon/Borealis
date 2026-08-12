@@ -10,7 +10,8 @@ from .config import Config
 from .errors import NotConnectedError, RpcError
 from .protocol import Request, encode_frame, recv_one
 
-DAEMON_START_TIMEOUT = 45.0
+DAEMON_START_TIMEOUT = 10.0
+DEFAULT_RPC_TIMEOUT = 30.0
 
 
 class Client:
@@ -57,7 +58,7 @@ class Client:
         )
         log.close()
 
-    def request(self, method: str, params=None, *, timeout=600):
+    def request(self, method: str, params=None, *, timeout=DEFAULT_RPC_TIMEOUT):
         for attempt in range(2):
             try:
                 return self._request_once(method, params, timeout=timeout)
@@ -67,7 +68,9 @@ class Client:
                 self._wait_for_daemon_reload()
         raise AssertionError("unreachable daemon reload retry state")
 
-    def _request_once(self, method: str, params=None, *, timeout=600):
+    def _request_once(
+        self, method: str, params=None, *, timeout=DEFAULT_RPC_TIMEOUT,
+    ):
         request = Request.create(method, params)
         sock = self._connect()
         sock.settimeout(timeout)

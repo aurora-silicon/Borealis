@@ -45,7 +45,7 @@
  */
 
 #define APPLE_DISPLAY_RUNTIME_TELEMETRY_SIGNATURE UINT32_C(0x54524441) /* ADRT */
-#define APPLE_DISPLAY_RUNTIME_TELEMETRY_VERSION 4u
+#define APPLE_DISPLAY_RUNTIME_TELEMETRY_VERSION 5u
 #define APPLE_DISPLAY_RUNTIME_TELEMETRY_VALUE L"AppleDisplayRuntimeTelemetryV1"
 
 /* Group-sampled bits: set the first time the owning path records anything. */
@@ -55,6 +55,7 @@
 #define APPLE_DISPLAY_RUNTIME_SAMPLED_PRESENT_DROP UINT32_C(0x00000008)
 #define APPLE_DISPLAY_RUNTIME_SAMPLED_PRESENT_REJECT UINT32_C(0x00000010)
 #define APPLE_DISPLAY_RUNTIME_SAMPLED_DMM UINT32_C(0x00000020)
+#define APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS UINT32_C(0x00000040)
 
 /* Which internal call of EnumVidPnCofuncModality failed last (v2).  The
  * 2026-08-06 run measured `enum_cofunc last = STATUS_GRAPHICS_INVALID_
@@ -225,10 +226,35 @@ struct apple_display_runtime_telemetry_v1 {
      * cumulative after recovery. */
     uint32_t publish_count;
     uint32_t publish_failures;
+
+    /* v4 ended at an 8-byte-aligned size and carried four bytes of implicit
+     * tail padding.  Name that slot before appending v5 so old field offsets
+     * and the decoder's padding-free wire-layout invariant both remain true. */
+    uint32_t reserved0;
+
+    /* v5: Windows brightness v1 and the A408 transport.  Desired state is
+     * durable across D3/D0 and RTKit reboot. applied_* advances only after a
+     * successful A408 carrying the desired DAC; pending remains set after a
+     * transport/protocol failure so the next present or resume retries it. */
+    uint32_t brightness_interface_queries;
+    uint32_t brightness_interface_rejections;
+    uint32_t brightness_get_possible_calls;
+    uint32_t brightness_get_calls;
+    uint32_t brightness_set_calls;
+    uint32_t brightness_set_failures;
+    int32_t last_brightness_status;
+    uint32_t desired_brightness_percent;
+    uint32_t desired_brightness_nits;
+    uint32_t desired_brightness_dac;
+    uint32_t applied_brightness_percent;
+    uint32_t applied_brightness_nits;
+    uint32_t applied_brightness_dac;
+    uint32_t brightness_update_pending;
+    uint32_t brightness_apply_count;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_display_runtime_telemetry_v1) == 360u,
+_Static_assert(sizeof(struct apple_display_runtime_telemetry_v1) == 424u,
                "ADRT ABI size changed without a version bump");
 #endif
 

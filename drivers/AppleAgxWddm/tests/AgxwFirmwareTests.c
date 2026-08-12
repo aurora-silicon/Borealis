@@ -249,6 +249,94 @@ static void test_incomplete_backend_is_inert(void)
           "incomplete firmware backend is inert");
 }
 
+static void retained_state(struct agxw_firmware_state *state)
+{
+    agxw_firmware_state_init(state);
+    state->root_device_address = UINT64_C(0xffffffa000000000);
+    state->initdata_ready = 1u;
+    state->heaps_ready = 1u;
+    state->rtkit_booted = 1u;
+    state->started = 1u;
+    state->recovery_required = 1u;
+}
+
+static void test_retained_restart_order_and_ownership(void)
+{
+    static const int expected[] = {
+        EVT_BOOT, EVT_AUTO, EVT_FW_EP, EVT_DB_EP, EVT_INIT,
+        EVT_DEVCTRL, EVT_KICK, EVT_COMMIT,
+    };
+    struct agxw_firmware_state state;
+    struct agxw_firmware_ops ops;
+    struct fixture fixture;
+    size_t index;
+
+    setup(&fixture, &ops);
+    retained_state(&state);
+    check(agxw_firmware_restart_retained(&state, &ops) ==
+              AGXW_FIRMWARE_OK,
+          "retained graph restart succeeds");
+    check(state.started != 0u && state.initdata_ready != 0u &&
+              state.heaps_ready != 0u && state.recovery_required == 0u,
+          "retained restart publishes new epoch without releasing backing");
+    check(fixture.event_count ==
+              (int)(sizeof(expected) / sizeof(expected[0])),
+          "retained restart callback count");
+    for (index = 0u; index < sizeof(expected) / sizeof(expected[0]); index++)
+        check(fixture.events[index] == expected[index],
+              "retained restart tail order");
+}
+
+static void test_retained_restart_failure_is_retryable(void)
+{
+    struct agxw_firmware_state state;
+    struct agxw_firmware_ops ops;
+    struct fixture fixture;
+
+    setup(&fixture, &ops);
+    retained_state(&state);
+    fixture.fail_event = EVT_DEVCTRL;
+    check(agxw_firmware_restart_retained(&state, &ops) ==
+              AGXW_FIRMWARE_ERR_PLATFORM,
+          "retained restart platform failure reported");
+    check(fixture.events[fixture.event_count - 1] == EVT_QUIESCE &&
+              state.started == 0u && state.rtkit_booted == 0u &&
+              state.initdata_ready != 0u && state.heaps_ready != 0u &&
+              state.recovery_required != 0u,
+          "failed retained restart quiesces but keeps backing");
+    fixture.fail_event = 0;
+    fixture.event_count = 0;
+    check(agxw_firmware_restart_retained(&state, &ops) ==
+              AGXW_FIRMWARE_OK && state.started != 0u,
+          "failed retained restart is idempotently retryable");
+}
+
+static void test_retained_restart_quiesce_failure_keeps_obligation(void)
+{
+    struct agxw_firmware_state state;
+    struct agxw_firmware_ops ops;
+    struct fixture fixture;
+
+    setup(&fixture, &ops);
+    retained_state(&state);
+    fixture.fail_event = EVT_QUIESCE;
+    /* Force a failure after RTKit boot so cleanup itself hits QUIESCE. */
+    ops.send_device_control_doorbell = NULL;
+    check(agxw_firmware_restart_retained(&state, &ops) ==
+              AGXW_FIRMWARE_ERR_BACKEND_UNAVAILABLE,
+          "incomplete retained backend remains inert");
+    ops.send_device_control_doorbell = devctrl;
+    fixture.fail_event = EVT_DEVCTRL;
+    /* The generic fixture can fail one event at a time; make quiesce fail by
+     * swapping the callback while the primary failure remains DEVCTRL. */
+    ops.quiesce_rtkit = devctrl;
+    check(agxw_firmware_restart_retained(&state, &ops) ==
+              AGXW_FIRMWARE_ERR_RECOVERY_REQUIRED &&
+              state.rtkit_booted != 0u && state.initdata_ready != 0u &&
+              state.heaps_ready != 0u && state.recovery_required != 0u,
+          "failed cleanup retains exact RTKit/backing obligation");
+}
+
 int main(void)
 {
     test_complete_order();
@@ -258,6 +346,9 @@ int main(void)
     test_post_boot_failure_quiesces_first();
     test_quiesce_failure_retains_everything();
     test_incomplete_backend_is_inert();
+    test_retained_restart_order_and_ownership();
+    test_retained_restart_failure_is_retryable();
+    test_retained_restart_quiesce_failure_keeps_obligation();
     printf("agxw-firmware: OK (%d checks)\n", checks);
     return 0;
 }

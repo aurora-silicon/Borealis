@@ -435,11 +435,24 @@ def _get_symbols():
 
 def _kernel_base():
     vbar = u.mrs(VBAR_EL12)
+
+    def is_kernel_image(address):
+        if _read(address, 2) != b'MZ':
+            return False
+        try:
+            identity = _read_pe_codeview(
+                lambda offset, size: _read(address + offset, size),
+                loaded_image=True,
+            )
+        except Exception:
+            return False
+        return identity.get('pdb_name', '').lower() == 'ntkrnlmp.pdb'
+
     candidate = vbar - _VECTORS_RVA
-    if _read(candidate, 2) == b'MZ':
+    if is_kernel_image(candidate):
         return (candidate, vbar)
     for address in range(vbar & ~65535, max(0, vbar - _KERNEL_WINDOW), -65536):
-        if _read(address, 2) == b'MZ':
+        if is_kernel_image(address):
             return (address, vbar)
     raise RuntimeError(f'cannot derive ntoskrnl base from VBAR_EL1={vbar:#x}')
 

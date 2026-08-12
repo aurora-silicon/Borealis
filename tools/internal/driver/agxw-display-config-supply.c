@@ -17,9 +17,30 @@
 #define AGXW_NATIVE_HEIGHT 1964u
 #define AGXW_NATIVE_HTOTAL 3104u
 #define AGXW_NATIVE_VTOTAL 1988u
-#define AGXW_NATIVE_REFRESH 60u
-#define AGXW_NATIVE_PIXEL_RATE UINT64_C(370245120)
-#define AGXW_NATIVE_HSYNC UINT64_C(119280)
+#define AGXW_NATIVE_PIXEL_RATE UINT64_C(370240000)
+#define AGXW_NATIVE_HSYNC_NUMERATOR UINT64_C(11570000)
+#define AGXW_NATIVE_HSYNC_DENOMINATOR 97u
+#define AGXW_NATIVE_VSYNC_NUMERATOR UINT64_C(2892500)
+#define AGXW_NATIVE_VSYNC_DENOMINATOR 48209u
+#ifndef AGXW_FORCED_ADAPTER_LUID_LOW
+#define AGXW_FORCED_ADAPTER_LUID_LOW 0u
+#endif
+#ifndef AGXW_FORCED_ADAPTER_LUID_HIGH
+#define AGXW_FORCED_ADAPTER_LUID_HIGH 0
+#endif
+
+#ifndef AGXW_DISPLAY_CONFIG_OUTPUT_PATH
+#if defined(AGXW_VALIDATE_ONLY)
+#define AGXW_DISPLAY_CONFIG_OUTPUT_PATH \
+    "C:\\NTASI\\agxw-display-config-validate.txt"
+#elif defined(AGXW_APPLY_INTERNAL_ONLY)
+#define AGXW_DISPLAY_CONFIG_OUTPUT_PATH \
+    "C:\\NTASI\\agxw-display-config-apply-internal.txt"
+#else
+#define AGXW_DISPLAY_CONFIG_OUTPUT_PATH \
+    "C:\\NTASI\\agxw-display-config-supply.txt"
+#endif
+#endif
 
 static HANDLE output_file = INVALID_HANDLE_VALUE;
 
@@ -132,17 +153,17 @@ int main(void)
     UINT32 paths = 0;
     UINT32 mode_count = 0;
     NTSTATUS status;
-    LONG validate_auto;
-    LONG apply_internal;
-    LONG apply_auto;
-    LONG validate_exact;
-    LONG apply_exact;
+    LONG validate_auto = ERROR_CALL_NOT_IMPLEMENTED;
+    LONG apply_internal = ERROR_CALL_NOT_IMPLEMENTED;
+    LONG apply_auto = ERROR_CALL_NOT_IMPLEMENTED;
+    LONG validate_exact = ERROR_CALL_NOT_IMPLEMENTED;
+    LONG apply_exact = ERROR_CALL_NOT_IMPLEMENTED;
     LONG query_status;
     char line[256];
     UINT32 i;
     UINT exit_code = ERROR_NOT_FOUND;
 
-    output_file = CreateFileA("C:\\NTASI\\agxw-display-config-supply.txt",
+    output_file = CreateFileA(AGXW_DISPLAY_CONFIG_OUTPUT_PATH,
                               GENERIC_WRITE, FILE_SHARE_READ, NULL,
                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 
@@ -187,18 +208,31 @@ int main(void)
         }
     }
     if (adapter_luid.HighPart == 0 && adapter_luid.LowPart == 0) {
+#if AGXW_FORCED_ADAPTER_LUID_LOW != 0u || \
+    AGXW_FORCED_ADAPTER_LUID_HIGH != 0
+        /* One-boot recovery diagnostic only. The launcher is fixed-command,
+         * and the value is compiled from the same boot's read-only KMD
+         * identity probe when console policy hides UMDRIVERPRIVATE. */
+        adapter_luid.HighPart = AGXW_FORCED_ADAPTER_LUID_HIGH;
+        adapter_luid.LowPart = AGXW_FORCED_ADAPTER_LUID_LOW;
+        out("IDENTITY reason=forced_current_boot\r\n");
+#else
         out("IDENTITY rc=1168 reason=not_found\r\n");
         goto done;
+#endif
     }
     wsprintfA(line, "IDENTITY luid=%08lx:%08lx\r\n",
               (ULONG)adapter_luid.HighPart, adapter_luid.LowPart);
     out(line);
+#if !defined(AGXW_SKIP_NAMES)
     query_names(&adapter_luid);
+#endif
 
     /* Exercise the same CCD topology request used by DisplaySwitch /internal
      * before constructing a private supplied path.  This is the canonical
      * one-internal-panel request and lets CCD choose every path and mode
      * field from the driver's VidPN callbacks. */
+#if !defined(AGXW_VALIDATE_ONLY)
     apply_internal = SetDisplayConfig(
         0u, NULL, 0u, NULL,
         SDC_APPLY | SDC_TOPOLOGY_INTERNAL);
@@ -207,6 +241,11 @@ int main(void)
               (ULONG)(SDC_APPLY | SDC_TOPOLOGY_INTERNAL),
               apply_internal, (ULONG)last_ntstatus());
     out(line);
+#if defined(AGXW_APPLY_INTERNAL_ONLY)
+    exit_code = (UINT)apply_internal;
+    goto done;
+#endif
+#endif
 
     ZeroMemory(&path, sizeof(path));
     path.sourceInfo.adapterId = adapter_luid;
@@ -218,8 +257,10 @@ int main(void)
     path.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL;
     path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
     path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
-    path.targetInfo.refreshRate.Numerator = AGXW_NATIVE_REFRESH;
-    path.targetInfo.refreshRate.Denominator = 1u;
+    path.targetInfo.refreshRate.Numerator =
+        (UINT32)AGXW_NATIVE_VSYNC_NUMERATOR;
+    path.targetInfo.refreshRate.Denominator =
+        AGXW_NATIVE_VSYNC_DENOMINATOR;
     path.targetInfo.scanLineOrdering =
         DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
     path.targetInfo.targetAvailable = TRUE;
@@ -227,9 +268,10 @@ int main(void)
 
     validate_auto = supplied_call(&path, 0u, NULL, SDC_VALIDATE,
                                   "VALIDATE_AUTO");
-    (void)validate_auto;
+#if !defined(AGXW_VALIDATE_ONLY)
     apply_auto = supplied_call(&path, 0u, NULL, SDC_APPLY,
                                "APPLY_AUTO");
+#endif
 
     ZeroMemory(modes, sizeof(modes));
     modes[0].infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
@@ -247,11 +289,13 @@ int main(void)
     modes[1].targetMode.targetVideoSignalInfo.pixelRate =
         AGXW_NATIVE_PIXEL_RATE;
     modes[1].targetMode.targetVideoSignalInfo.hSyncFreq.Numerator =
-        AGXW_NATIVE_HSYNC;
-    modes[1].targetMode.targetVideoSignalInfo.hSyncFreq.Denominator = 1u;
+        AGXW_NATIVE_HSYNC_NUMERATOR;
+    modes[1].targetMode.targetVideoSignalInfo.hSyncFreq.Denominator =
+        AGXW_NATIVE_HSYNC_DENOMINATOR;
     modes[1].targetMode.targetVideoSignalInfo.vSyncFreq.Numerator =
-        AGXW_NATIVE_REFRESH;
-    modes[1].targetMode.targetVideoSignalInfo.vSyncFreq.Denominator = 1u;
+        AGXW_NATIVE_VSYNC_NUMERATOR;
+    modes[1].targetMode.targetVideoSignalInfo.vSyncFreq.Denominator =
+        AGXW_NATIVE_VSYNC_DENOMINATOR;
     modes[1].targetMode.targetVideoSignalInfo.activeSize.cx =
         AGXW_NATIVE_WIDTH;
     modes[1].targetMode.targetVideoSignalInfo.activeSize.cy =
@@ -269,14 +313,24 @@ int main(void)
 
     validate_exact = supplied_call(&path, 2u, modes, SDC_VALIDATE,
                                    "VALIDATE_EXACT");
+#if !defined(AGXW_VALIDATE_ONLY)
     apply_exact = supplied_call(&path, 2u, modes, SDC_APPLY,
                                 "APPLY_EXACT");
+#endif
 
     query_status = GetDisplayConfigBufferSizes(QDC_ALL_PATHS,
                                                &paths, &mode_count);
     wsprintfA(line, "ALL_PATHS rc=%ld paths=%lu modes=%lu\r\n",
               query_status, paths, mode_count);
     out(line);
+#if defined(AGXW_VALIDATE_ONLY)
+    if (validate_auto == ERROR_SUCCESS || validate_exact == ERROR_SUCCESS)
+        exit_code = ERROR_SUCCESS;
+    else if (validate_exact != ERROR_CALL_NOT_IMPLEMENTED)
+        exit_code = (UINT)validate_exact;
+    else
+        exit_code = (UINT)validate_auto;
+#else
     if (apply_internal == ERROR_SUCCESS || apply_auto == ERROR_SUCCESS ||
         apply_exact == ERROR_SUCCESS)
         exit_code = ERROR_SUCCESS;
@@ -284,6 +338,7 @@ int main(void)
         exit_code = (UINT)validate_exact;
     else
         exit_code = (UINT)apply_exact;
+#endif
 
 done:
     if (adapters != NULL)

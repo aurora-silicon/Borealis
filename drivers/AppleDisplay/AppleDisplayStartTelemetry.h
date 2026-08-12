@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define APPLE_DISPLAY_START_TELEMETRY_SIGNATURE UINT32_C(0x54534441) /* ADST */
-#define APPLE_DISPLAY_START_TELEMETRY_VERSION 3u
+#define APPLE_DISPLAY_START_TELEMETRY_VERSION 4u
 #define APPLE_DISPLAY_START_TELEMETRY_VALUE L"AppleDisplayStartTelemetryV1"
 
 enum apple_display_start_stage {
@@ -92,10 +92,17 @@ struct apple_display_start_telemetry_v1 {
      * or the retained surface was unavailable, so no attempt was made. */
     int32_t dcp_takeover_status;
     int32_t dcp_cleanup_status;
+
+    /* v4: endpoint 0x37 initialization is optional, so a successful DCP/iBoot
+     * takeover does not prove that exact swap retirement is available.
+     * dcpep_init_status is the terminal NTSTATUS for that optional handshake;
+     * STATUS_NOT_SUPPORTED means it was never attempted. */
+    uint32_t dcpep_ready;
+    int32_t dcpep_init_status;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_display_start_telemetry_v1) == 168u,
+_Static_assert(sizeof(struct apple_display_start_telemetry_v1) == 176u,
                "ADST ABI size changed without a version bump");
 #endif
 

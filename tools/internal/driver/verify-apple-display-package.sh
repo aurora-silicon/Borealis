@@ -47,6 +47,9 @@ done
 
 check_inf() {
     local inf=$1
+    grep -Eq '^[[:space:]]*DriverVer[[:space:]]*=[[:space:]]*08/12/2026,0\.5\.6\.0[[:space:]]*$' "$inf" || {
+        print -u2 "$inf does not carry the ADST-v4/DCPEP DriverVer 08/12/2026,0.5.6.0"; exit 3
+    }
     grep -Eiq '^[[:space:]]*CatalogFile[[:space:]]*=[[:space:]]*AppleDisplay\.cat[[:space:]]*$' "$inf" || {
         print -u2 "$inf does not name AppleDisplay.cat"; exit 3
     }

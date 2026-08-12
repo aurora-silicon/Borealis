@@ -155,6 +155,127 @@ static VOID AgxwUatHandoffUnlock(PAGXW_ADAPTER Adapter)
     Adapter->UatHandoff->lock_ap = 0;
 }
 
+/* PASSIVE_LEVEL + DeviceLock, after verified ASC STOP and before ASC release.
+ * The committed active+auto PMGR transaction stays continuously owned; only
+ * the stopped firmware epoch is replaced. Validate the complete retained
+ * model before the first write, replay its exact sparse image, clear stale
+ * firmware magic, and publish magic_ap as the sole AP readiness boundary. */
+_Use_decl_annotations_
+NTSTATUS AgxwReplayRetainedUatEpochLocked(PAGXW_ADAPTER Adapter)
+{
+    volatile struct ntasi_agx_uat_handoff *handoff;
+    uint64_t physical;
+    uint16_t asid;
+    uint32_t vm_id;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
+        !Adapter->GpuPower.committed || !Adapter->GpuPower.auto_enabled ||
+        Adapter->GpuPower.recovery_required ||
+        Adapter->AscCpuStarted || Adapter->FirmwareBooted ||
+        InterlockedCompareExchange(
+            &Adapter->TdrDmaQuiesced, 0, 0) == 0 ||
+        !AgxwUatSharedExtentsValid(Adapter) ||
+        Adapter->Context0State.started == 0u ||
+        Adapter->Context0State.root_allocated == 0u ||
+        Adapter->Context0State.published == 0u ||
+        Adapter->Context0State.users_configured == 0u ||
+        Adapter->Context0State.transition_active != 0u ||
+        Adapter->KernelUatMapper.configured == 0u ||
+        Adapter->KernelUatMapper.transaction_active != 0u ||
+        Adapter->KernelUatMapper.recovery_required != 0u ||
+        Adapter->UserUat.kernel_root_configured == 0u ||
+        Adapter->UserUat.kernel_ttbr1_physical !=
+            Adapter->KernelTtbr1Physical ||
+        Adapter->Context0State.ttbr0 == 0u ||
+        Adapter->Context0State.ttbr1 == 0u ||
+        Adapter->KernelUatMapper.ttbr[NTASI_AGX_UAT_TTBR0] !=
+            Adapter->Context0State.ttbr0 ||
+        Adapter->KernelUatMapper.ttbr[NTASI_AGX_UAT_TTBR1] !=
+            Adapter->Context0State.ttbr1)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (ntasi_agx_uat_ttbr_decode(
+            Adapter->Context0State.ttbr0, &physical, &asid) !=
+            NTASI_AGX_UAT_OK ||
+        asid != 0u ||
+        physical != Adapter->Context0State.root.physical_address ||
+        ntasi_agx_uat_ttbr_decode(
+            Adapter->Context0State.ttbr1, &physical, &asid) !=
+            NTASI_AGX_UAT_OK ||
+        asid != 0u || physical != Adapter->KernelTtbr1Physical)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (agxw_uat_backend_replay_validate(&Adapter->UserUat) !=
+        AGXW_UAT_BACKEND_OK)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    handoff = Adapter->UatHandoff;
+    handoff->magic_ap = 0u;
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange64(
+        (volatile LONG64 *)&Adapter->UatTtbat[0].ttb0,
+        (LONG64)Adapter->Context0State.ttbr0);
+    (VOID)InterlockedExchange64(
+        (volatile LONG64 *)&Adapter->UatTtbat[0].ttb1,
+        (LONG64)Adapter->Context0State.ttbr1);
+    for (vm_id = 1u; vm_id < NTASI_AGX_UAT_NUM_CONTEXTS; vm_id++) {
+        uint64_t ttbr0;
+        uint64_t ttbr1;
+
+        if (agxw_uat_backend_replay_slot(
+                &Adapter->UserUat, vm_id, &ttbr0, &ttbr1) !=
+            AGXW_UAT_BACKEND_OK)
+            return STATUS_INVALID_DEVICE_STATE;
+
+        (VOID)InterlockedExchange64(
+            (volatile LONG64 *)&Adapter->UatTtbat[vm_id].ttb0,
+            (LONG64)ttbr0);
+        (VOID)InterlockedExchange64(
+            (volatile LONG64 *)&Adapter->UatTtbat[vm_id].ttb1,
+            (LONG64)ttbr1);
+    }
+    handoff->magic_fw = 0u;
+    handoff->lock_ap = 0u;
+    handoff->lock_fw = 0u;
+    handoff->turn = 0u;
+    handoff->cur_slot = 0u;
+    for (vm_id = 0u; vm_id < ARRAYSIZE(handoff->flush); vm_id++) {
+        handoff->flush[vm_id].state = 0u;
+        handoff->flush[vm_id].addr = 0u;
+        handoff->flush[vm_id].size = 0u;
+    }
+    KeMemoryBarrier();
+    handoff->magic_ap = NTASI_AGX_UAT_PPL_MAGIC;
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+/* PASSIVE_LEVEL and deliberately outside DeviceLock. The firmware-produced
+ * magic must be from the newly released ASC epoch because replay cleared it
+ * after verified ASC STOP. No stale inherited magic can pass this gate. */
+_Use_decl_annotations_
+NTSTATUS AgxwWaitForFreshUatFirmwareMagic(PAGXW_ADAPTER Adapter)
+{
+    ULONGLONG deadline;
+    LARGE_INTEGER delay;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
+        !Adapter->AscCpuStarted || !AgxwUatSharedExtentsValid(Adapter) ||
+        Adapter->UatHandoff->magic_ap != NTASI_AGX_UAT_PPL_MAGIC)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    deadline = KeQueryInterruptTime() + 10ull * 1000ull * 1000ull;
+    delay.QuadPart = -10ll * 1000ll; /* relative 1 ms */
+    do {
+        KeMemoryBarrier();
+        if (Adapter->UatHandoff->magic_fw ==
+            NTASI_AGX_UAT_PPL_MAGIC)
+            return STATUS_SUCCESS;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    } while (KeQueryInterruptTime() < deadline);
+    return STATUS_IO_TIMEOUT;
+}
+
 static int32_t AgxwUatPublish(void *Context, uint32_t VmId,
                               uint64_t Ttbr0, uint64_t Ttbr1)
 {

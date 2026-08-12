@@ -115,6 +115,48 @@ int asi_disp_timing_vsync_ratio(const struct asi_disp_timing *t, uint32_t *num,
     return ASI_DISP_OK;
 }
 
+int asi_disp_timing_period_100ns(const struct asi_disp_timing *t,
+                                  uint32_t *out)
+{
+    uint32_t numerator;
+    uint32_t denominator;
+    uint64_t scaled;
+    uint64_t rounded;
+    int rc;
+
+    if (out == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    rc = asi_disp_timing_vsync_ratio(t, &numerator, &denominator);
+    if (rc != ASI_DISP_OK)
+        return rc;
+
+    /* period_100ns = 10,000,000 * denominator / numerator.  Round to the
+     * nearest 100 ns; adding half the divisor is safe because denominator is
+     * bounded by the validated 13-bit totals. */
+    scaled = UINT64_C(10000000) * denominator;
+    rounded = (scaled + numerator / 2u) / numerator;
+    if (rounded == 0 || rounded > UINT32_MAX)
+        return ASI_DISP_ERR_RANGE;
+    *out = (uint32_t)rounded;
+    return ASI_DISP_OK;
+}
+
+int asi_disp_fixed_refresh_period_100ns(uint32_t refresh_hz,
+                                        uint32_t *out)
+{
+    uint64_t rounded;
+
+    if (out == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    if (refresh_hz == 0)
+        return ASI_DISP_ERR_RANGE;
+    rounded = (UINT64_C(10000000) + refresh_hz / 2u) / refresh_hz;
+    if (rounded == 0 || rounded > UINT32_MAX)
+        return ASI_DISP_ERR_RANGE;
+    *out = (uint32_t)rounded;
+    return ASI_DISP_OK;
+}
+
 int asi_disp_fps_16_16(uint32_t refresh_hz, uint32_t *out)
 {
     if (out == NULL)
@@ -163,6 +205,43 @@ int asi_disp_timing_j414s_native(struct asi_disp_timing *out)
 {
     return asi_disp_timing_mu_rb(ASI_DISP_J414S_WIDTH, ASI_DISP_J414S_HEIGHT,
                                    ASI_DISP_J414S_REFRESH_HZ, out);
+}
+
+int asi_disp_timing_j414s_fixed(uint32_t refresh_hz,
+                                 struct asi_disp_timing *out)
+{
+    if (refresh_hz != ASI_DISP_J414S_FALLBACK_REFRESH_HZ &&
+        refresh_hz != ASI_DISP_J414S_REFRESH_HZ) {
+        return ASI_DISP_ERR_RANGE;
+    }
+    return asi_disp_timing_mu_rb(ASI_DISP_J414S_WIDTH,
+                                  ASI_DISP_J414S_HEIGHT,
+                                  refresh_hz, out);
+}
+
+int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
+                                         bool dcpep_ready,
+                                         bool fixed_120_enabled,
+                                         uint32_t selected_fps_16_16,
+                                         uint32_t *refresh_hz)
+{
+    uint32_t expected_fps;
+
+    if (refresh_hz == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    if (!takeover_active) {
+        *refresh_hz = ASI_DISP_J414S_FALLBACK_REFRESH_HZ;
+        return ASI_DISP_OK;
+    }
+    expected_fps = dcpep_ready && fixed_120_enabled
+                       ? ASI_DISP_J414S_NATIVE_FPS_16_16
+                       : ASI_DISP_J414S_FALLBACK_FPS_16_16;
+    if (selected_fps_16_16 != expected_fps)
+        return ASI_DISP_ERR_RANGE;
+    *refresh_hz = expected_fps == ASI_DISP_J414S_NATIVE_FPS_16_16
+                      ? ASI_DISP_J414S_REFRESH_HZ
+                      : ASI_DISP_J414S_FALLBACK_REFRESH_HZ;
+    return ASI_DISP_OK;
 }
 
 int asi_disp_fb_validate(uint32_t width, uint32_t height, uint32_t stride,

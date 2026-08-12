@@ -54,10 +54,12 @@ require("AgxwProcessRootSnapshotLocked(" in PROCESS and
         "process->RootPhysicalAddress" in PROCESS and
         "process->RootEntries != expected_entries" in PROCESS,
         "a later device cannot safely adopt its process GPU-VA root")
-require("AgxwProcessRootPublishFromPagingLocked(" in PROCESS and
+require("AgxwPageTableRootPreflightLocked(" in PAGING and
+        "AgxwPageTableRootCommitLocked(" in PAGING and
         "Update->PageTableLevel == 2u" in PAGING and
         "table_shadow->HardwarePhysicalAddress.QuadPart" in PAGING and
-        "AgxwProcessRootPublishFromPagingLocked(" in PAGING,
+        PAGING.index("AgxwPageTableRootPreflightLocked(") <
+        PAGING.index("AgxwPageTableRootCommitLocked("),
         "the CPU_VIRTUAL root update does not publish its AGX hardware twin")
 require("AgxwEnsureUserUatConfiguredLocked(Device)" in QUEUE and
         "agxw_uat_backend_context_set_root(" in KM_UAT and
@@ -89,12 +91,19 @@ require("backend->ops.publish(" in UAT and
 require("AgxwProcessHandleValid(Adapter, Flush->hProcess)" in PAGING and
         "slot->description.process_cookie" in PAGING,
         "FLUSH_TLB is not filtered by its KMD process handle")
-require("context.root_owned == 0u" in PAGING and
+flush = PAGING[PAGING.index("static NTSTATUS AgxwFlushTlb"):
+               PAGING.index("static NTSTATUS AgxwPagingFailClosed")]
+require("agxw_flush_tlb_slot_action(" in flush and
+        "AGXW_FLUSH_SLOT_TARGET" in flush and
         "root_physical" in PAGING and
         "AgxwResolveGpuPhysicalAddressLocked" in PAGING,
         "FLUSH_TLB can invalidate an ASID not bound to the exact VidMm root")
-require("UserUat.contexts[index]" not in PAGING,
-        "the old broad all-ASID flush survived")
+require("if (action == AGXW_FLUSH_SLOT_FALLBACK_ALL)" in flush and
+        "conservative_all = TRUE;" in flush and
+        "observed_live != Adapter->VmTable.live_count" in flush and
+        "if (conservative_all)" in flush and
+        "index + 1u);" in flush,
+        "FLUSH_TLB lacks a bounded all-ASID fallback for ambiguous identity")
 paging_ready = PAGING[
     PAGING.index("static BOOLEAN AgxwPagingAdapterReady"):
     PAGING.index("static BOOLEAN AgxwPagingRootAddressValid")

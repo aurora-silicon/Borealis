@@ -21,6 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 DRIVER = REPO / "drivers/AppleDisplay/AppleDisplay.c"
 HEADER = REPO / "drivers/AppleDisplay/AppleDisplayStartTelemetry.h"
+PLATFORM = REPO / "drivers/AppleDisplay/AppleDisplayRtkitPlatform.c"
 
 
 def function_body(text: str, name: str) -> str:
@@ -44,18 +45,26 @@ class DcpFailureTelemetry(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.driver = DRIVER.read_text()
         cls.header = HEADER.read_text()
+        cls.platform = PLATFORM.read_text()
         cls.start = function_body(cls.driver, "AppleDisplayStartDevice")
+        cls.boot = function_body(
+            cls.platform, "AppleDisplayRtkitPlatformBoot"
+        )
         cls.initialize = function_body(
             cls.driver, "AppleDisplayInitializeStartTelemetry"
         )
 
-    def test_v3_appends_both_exact_statuses(self) -> None:
-        self.assertIn("APPLE_DISPLAY_START_TELEMETRY_VERSION 3u", self.header)
+    def test_v3_status_prefix_survives_the_v4_append(self) -> None:
+        self.assertIn("APPLE_DISPLAY_START_TELEMETRY_VERSION 4u", self.header)
         takeover = self.header.index("int32_t dcp_takeover_status;")
         cleanup = self.header.index("int32_t dcp_cleanup_status;")
+        dcpep_ready = self.header.index("uint32_t dcpep_ready;")
+        dcpep_status = self.header.index("int32_t dcpep_init_status;")
         legacy_tail = self.header.index("uint32_t swap_complete_layout;")
         self.assertLess(legacy_tail, takeover)
         self.assertLess(takeover, cleanup)
+        self.assertLess(cleanup, dcpep_ready)
+        self.assertLess(dcpep_ready, dcpep_status)
 
     def test_never_attempted_is_distinct_from_success(self) -> None:
         self.assertRegex(
@@ -73,6 +82,21 @@ class DcpFailureTelemetry(unittest.TestCase):
         branch = self.start.index("if (NT_SUCCESS(Status))", record)
         self.assertLess(boot, record)
         self.assertLess(record, branch)
+
+    def test_dcpep_starts_after_iboot_hpd_and_before_timing(self) -> None:
+        afk = self.boot.index("NTASI_AFK_STATE_STARTED")
+        discover = self.boot.index("asi_dcp_iboot_runtime_discover", afk)
+        power = self.boot.index("AppleDisplayIbootSetPower", discover)
+        hpd_ready = self.boot.index(
+            "if (!Hpd || Platform->TimingCount == 0", power
+        )
+        dcpep = self.boot.index("ASI_DCPEP_ENDPOINT", hpd_ready)
+        timing = self.boot.index("APPLE_DISPLAY_DCP_BOOT_TIMING", dcpep)
+        self.assertLess(afk, discover)
+        self.assertLess(discover, power)
+        self.assertLess(power, hpd_ready)
+        self.assertLess(hpd_ready, dcpep)
+        self.assertLess(dcpep, timing)
 
     def test_cleanup_failure_is_flushed_before_return(self) -> None:
         release = self.start.index("AppleDisplayDcpPlatformRelease", self.start.index("opt-in DCP takeover failed"))

@@ -390,6 +390,10 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define ASI_DCPEP_SWAP_TS1_OFFSET 0x00u
 #define ASI_DCPEP_SWAP_TS2_OFFSET 0x08u
 #define ASI_DCPEP_SWAP_TS3_OFFSET 0x30u
+#define ASI_DCPEP_SWAP_BL_VALUE_OFFSET 0x2EFu
+#define ASI_DCPEP_SWAP_BL_POWER_OFFSET 0x2F3u
+#define ASI_DCPEP_BACKLIGHT_DEFAULT_DAC UINT32_C(0x58F058D0)
+#define ASI_DCPEP_BACKLIGHT_POWER_ON 0x40u
 
 struct asi_dcpep_swap_submit_v13_5 {
     uint32_t swap_id;
@@ -400,6 +404,12 @@ struct asi_dcpep_swap_submit_v13_5 {
     uint32_t stride;
     bool use_timestamps;
     uint64_t timestamp;
+    /* A408 is also the firmware's backlight transaction.  False preserves
+     * the historical m1n1 99-nit value byte-for-byte; true carries the
+     * caller's cached brightness, including DAC zero at minimum luminance. */
+    bool use_backlight;
+    uint32_t backlight_dac;
+    uint8_t backlight_power;
 };
 
 /* A407's inline InOutPtr(uint) + InOutPtr(IOUserClient) payload. */

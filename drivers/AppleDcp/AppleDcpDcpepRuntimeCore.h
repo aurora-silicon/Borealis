@@ -68,8 +68,19 @@ enum asi_dcp_dcpep_runtime_status {
     ASI_DCP_DCPEP_RUNTIME_ERR_FIRMWARE = -186,
 };
 
+/* Endpoint 0x37 start is asynchronous.  The old initialization wait inherited
+ * RTKit's generic 4096-poll budget and the Windows pump stalled for one
+ * microsecond, so a healthy endpoint that needed more than roughly 4 ms to
+ * publish InitComplete was silently demoted to the iBoot-only path.  Use a
+ * real elapsed-time contract instead.  The platform wait hook sleeps for this
+ * interval; the monotonic clock, not the number of polls, is authoritative. */
+#define ASI_DCP_DCPEP_INIT_TIMEOUT_US UINT64_C(500000)
+#define ASI_DCP_DCPEP_WAIT_INTERVAL_US 100u
+
 struct asi_dcp_dcpep_runtime_ops {
-    /* Called after an empty mailbox poll; must be bounded and non-blocking. */
+    /* Called after an empty mailbox poll.  It must return within a bounded
+     * interval; PASSIVE platform implementations should yield rather than
+     * busy-spin. */
     int (*pump)(void *opaque);
     /* Optional handler for another RTKit application endpoint consumed while
      * a dcpep call is waiting. */
@@ -91,6 +102,9 @@ struct asi_dcp_dcpep_runtime_ops {
      */
     int (*callback)(void *opaque, const char tag[4], const uint8_t *input,
                     uint32_t input_len, uint8_t *output, uint32_t output_len);
+    /* Monotonic microsecond clock used to enforce the InitComplete deadline.
+     * It is required because a poll count is not a time bound. */
+    uint64_t (*now_us)(void *opaque);
 };
 
 struct asi_dcp_dcpep_runtime {
@@ -114,6 +128,11 @@ struct asi_dcp_dcpep_runtime {
      * that the governing rule above was exercised. */
     uint32_t foreign_messages;
     uint8_t first_foreign_endpoint;
+    /* InitComplete handshake observability.  These remain available after a
+     * failed initialize so the caller can distinguish a quick protocol error
+     * from a healthy but late endpoint. */
+    uint32_t init_poll_count;
+    uint64_t init_elapsed_us;
 };
 
 /* The caller owns the 1 MiB DART-mapped allocation.  This layer only writes

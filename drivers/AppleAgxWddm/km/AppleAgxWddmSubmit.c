@@ -1096,6 +1096,13 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
     uint64_t end;
     uint64_t current;
 
+    /* A 64-KiB VidMm leaf names source UMA directly, but the measured
+     * fragmented 4-KiB fallback names an allocation-owned native shadow.
+     * Walk only the submitted VM range and refresh/mark a shadow when the
+     * resolved physical page belongs to one. STATUS_NOT_FOUND means this is
+     * a validated direct leaf (or another driver-owned handleless leaf), for
+     * which CPU/GPU already share the same bytes and no ownership copy is
+     * required. The adapter-global gather remains deliberately disabled. */
     if (Adapter == NULL || Source == NULL || Length == 0u ||
         GpuVa > UINT64_MAX - Length)
         return STATUS_INVALID_PARAMETER;
@@ -1124,10 +1131,8 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
                            Adapter, physical)
                      : AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(
                            Adapter, physical);
-        if (!NT_SUCCESS(status))
-            return status == STATUS_NOT_FOUND
-                       ? STATUS_CONFLICTING_ADDRESSES
-                       : status;
+        if (status != STATUS_NOT_FOUND && !NT_SUCCESS(status))
+            return status;
         if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
             return STATUS_INTEGER_OVERFLOW;
         current += NTASI_AGX_UAT_PAGE_SIZE;
@@ -1371,10 +1376,58 @@ static NTSTATUS AgxwSubmitSyncComputeExecutablesLocked(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AgxwSubmitMarkAttachmentsGpuDirtyLocked(
+static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
-    _In_ const struct ntasi_agx_submit_plan *Plan)
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    uint64_t GpuVa, uint64_t Length)
+{
+    const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
+    uint64_t end;
+    uint64_t current;
+
+    if (Adapter == NULL || Source == NULL || Backing == NULL ||
+        Length == 0u || GpuVa > UINT64_MAX - Length)
+        return STATUS_INVALID_PARAMETER;
+    end = GpuVa + Length;
+    if (GpuVa < AGXW_VM_USER_START || end > AGXW_VM_USER_END ||
+        (GpuVa < AGXW_VM_KERNEL_CARVEOUT_BASE +
+                     AGXW_VM_KERNEL_CARVEOUT_SIZE &&
+         AGXW_VM_KERNEL_CARVEOUT_BASE < end))
+        return STATUS_ACCESS_VIOLATION;
+    current = GpuVa & ~page_mask;
+    while (current < end) {
+        uint64_t physical = 0u;
+        uint64_t leaf = 0u;
+        NTSTATUS status;
+        int walk_status = ntasi_agx_uat_walk(
+            &ntasi_agx_uat_params_g13g14, Source->read64,
+            Source->context, Source->ttbat_physical, Source->vm_id,
+            current, &physical, &leaf);
+
+        if (walk_status != NTASI_AGX_UAT_OK)
+            return STATUS_CONFLICTING_ADDRESSES;
+        /* Attachment records are the GPU write set. A readable mapping is
+         * insufficient proof that firmware may modify it; reject the packet
+         * before publication unless the live leaf grants GPU write access. */
+        if ((ntasi_agx_uat_perm_gpu(leaf) & NTASI_AGX_UAT_PERM_W) == 0u)
+            return STATUS_ACCESS_DENIED;
+        status = AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
+            Adapter, Backing, physical);
+        if (!NT_SUCCESS(status))
+            return status;
+        if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+            return STATUS_INTEGER_OVERFLOW;
+        current += NTASI_AGX_UAT_PAGE_SIZE;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    _In_ const struct ntasi_agx_submit_plan *Plan,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
     uint32_t command_index;
 
@@ -1383,15 +1436,70 @@ static NTSTATUS AgxwSubmitMarkAttachmentsGpuDirtyLocked(
         uint32_t set_index;
 
         for (set_index = 0u; set_index < 2u; set_index++) {
-            NTSTATUS status = AgxwSubmitApplyAttachmentSetLocked(
-                Adapter, Source,
-                &Plan->commands[command_index].attachments[set_index],
-                AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY);
-            if (!NT_SUCCESS(status))
-                return status;
+            const struct ntasi_agx_submit_attachment_set *set =
+                &Plan->commands[command_index].attachments[set_index];
+            uint32_t attachment_index;
+
+            /* drm_asahi_attachment is explicitly the shader write set; its
+             * flags are MBZ, not an unspecified access mode. Conservatively
+             * retain every named page until this token completes. */
+            if (set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS)
+                return STATUS_INVALID_PARAMETER;
+            for (attachment_index = 0u;
+                 attachment_index < set->count; attachment_index++) {
+                uint64_t length =
+                    (uint64_t)set->items[attachment_index].cache_lines << 7;
+                NTSTATUS status;
+
+                if (length == 0u)
+                    continue;
+                status = AgxwSubmitRetainWritebackRangeLocked(
+                    Adapter, Source, Backing,
+                    set->items[attachment_index].address, length);
+                if (!NT_SUCCESS(status))
+                    return status;
+            }
         }
     }
     return STATUS_SUCCESS;
+}
+
+static VOID AgxwSubmitCountAttachmentWriteSet(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct ntasi_agx_submit_plan *Plan)
+{
+    LONG64 count = 0;
+    LONG64 bytes = 0;
+    uint32_t command_index;
+
+    if (Adapter == NULL || Plan == NULL)
+        return;
+    for (command_index = 0u;
+         command_index < Plan->hardware_command_count; command_index++) {
+        uint32_t set_index;
+
+        for (set_index = 0u; set_index < 2u; set_index++) {
+            const struct ntasi_agx_submit_attachment_set *set =
+                &Plan->commands[command_index].attachments[set_index];
+            uint32_t index;
+
+            for (index = 0u; index < set->count; index++) {
+                uint64_t length =
+                    (uint64_t)set->items[index].cache_lines << 7;
+
+                if (count != MAXLONGLONG)
+                    count++;
+                if (length <= (uint64_t)(MAXLONGLONG - bytes))
+                    bytes += (LONG64)length;
+                else
+                    bytes = MAXLONGLONG;
+            }
+        }
+    }
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->AllocationShadowAttachmentCount, count);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->AllocationShadowAttachmentBytes, bytes);
 }
 
 static uint32_t AgxwSubmitDiagFirstNonzero(
@@ -1564,6 +1672,66 @@ static uint32_t AgxwSubmitDiagUscUniformBuffers(
     return count;
 }
 
+static uint64_t AgxwSubmitDiagUscTextureBuffer(
+    _In_reads_(AGXW_RENDER_DIAG_BLOCK_WORDS) const uint32_t *Words)
+{
+    const uint8_t *bytes;
+    const SIZE_T byte_count = AGXW_RENDER_DIAG_BLOCK_WORDS * sizeof(uint32_t);
+    SIZE_T offset = 0u;
+
+    if (Words == NULL)
+        return 0u;
+    bytes = (const uint8_t *)Words;
+    while (offset < byte_count) {
+        SIZE_T command_size;
+
+        switch (bytes[offset]) {
+        case 0xdd: /* Texture/PBE descriptor array. */
+            command_size = 8u;
+            if (command_size <= byte_count - offset) {
+                uint64_t raw;
+
+                RtlCopyMemory(&raw, bytes + offset, sizeof(raw));
+                return ((raw >> 27) &
+                        ((UINT64_C(1) << 36) - UINT64_C(1))) << 3;
+            }
+            return 0u;
+        case 0x1d: /* Uniform */
+        case 0x3d: /* Uniform high */
+        case 0x9d: /* Sampler */
+        case 0x38: /* Preshader */
+            command_size = 8u;
+            break;
+        case 0x4d: /* Shared */
+        case 0x8d: /* Registers */
+        case 0x58: /* Fragment properties */
+            command_size = 4u;
+            break;
+        case 0x88: /* No preshader */
+            command_size = 2u;
+            break;
+        case 0x0d: /* Shader terminates the control stream. */
+        default:
+            return 0u;
+        }
+        if (command_size > byte_count - offset)
+            return 0u;
+        offset += command_size;
+    }
+    return 0u;
+}
+
+static uint64_t AgxwSubmitDiagPbeTarget(
+    _In_reads_(AGXW_RENDER_DIAG_BLOCK_WORDS) const uint32_t *Words)
+{
+    uint64_t raw;
+
+    if (Words == NULL)
+        return 0u;
+    RtlCopyMemory(&raw, (const uint8_t *)Words + 8u, sizeof(raw));
+    return (raw & ((UINT64_C(1) << 36) - UINT64_C(1))) << 4;
+}
+
 static uint32_t AgxwSubmitDiagFragmentPipelineOffset(
     _In_reads_(AGXW_RENDER_DIAG_BLOCK_WORDS) const uint32_t *Words)
 {
@@ -1620,6 +1788,179 @@ static uint32_t AgxwSubmitDiagFragmentCfBindingsOffset(
     return Words[at + 2u] & ~UINT32_C(0x3);
 }
 
+static uint32_t AgxwSubmitDiagStampAdvance(uint32_t Stamp, uint32_t Count)
+{
+    while (Count-- != 0u)
+        Stamp = ntasi_agx_stamp_next(Stamp);
+    return Stamp;
+}
+
+static uint32_t AgxwSubmitDiagRenderRingRole(
+    _In_ const struct ntasi_agx_submission_binding_set *Bindings,
+    uint16_t CommandIndex, uint64_t Dva)
+{
+    static const uint16_t roles[] = {
+        NTASI_AGX_MEMORY_EXPLICIT_VDM_BARRIER,
+        NTASI_AGX_MEMORY_EXPLICIT_CDM_BARRIER,
+        NTASI_AGX_MEMORY_INIT_BUFFER,
+        NTASI_AGX_MEMORY_VERTEX_WORK,
+    };
+    struct ntasi_agx_submission_binding binding;
+    uint32_t index;
+
+    if (Bindings == NULL || Dva == 0u)
+        return 0u;
+    for (index = 0u; index < ARRAYSIZE(roles); index++) {
+        RtlZeroMemory(&binding, sizeof(binding));
+        if (ntasi_agx_submission_binding_find(
+                Bindings, CommandIndex, roles[index], &binding) ==
+                NTASI_AGX_SUBMISSION_BINDINGS_OK &&
+            binding.dva == Dva)
+            return roles[index];
+    }
+    return 0u;
+}
+
+static VOID AgxwSubmitDiagCaptureRenderTopologyLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct ntasi_agx_submit_plan *Plan,
+    _In_ const struct ntasi_agx_submission_memory_plan *Memory,
+    _In_ const struct ntasi_agx_submission_binding_set *Bindings,
+    _In_ const struct agxw_submit_transaction *Transaction,
+    uint32_t CommandIndex, uint64_t SchedulerFence,
+    uint32_t InitPredictionValid, uint32_t InitPredicted,
+    uint64_t ActualInitMask)
+{
+    const struct ntasi_agx_submit_hw_command *command;
+    uint32_t index;
+
+    if (Adapter == NULL || Plan == NULL || Memory == NULL ||
+        Bindings == NULL || Transaction == NULL ||
+        CommandIndex >= Plan->hardware_command_count ||
+        CommandIndex >= Memory->command_count)
+        return;
+    command = &Plan->commands[CommandIndex];
+    (void)InterlockedExchange(
+        &Adapter->SubmitRenderPlanCommandIndex, (LONG)CommandIndex);
+    (void)InterlockedExchange(
+        &Adapter->SubmitRenderPlanExplicitBarrierMask,
+        (LONG)command->explicit_barrier_mask);
+    for (index = 0u; index < AGXW_RENDER_DIAG_BARRIER_KIND_COUNT; index++) {
+        uint32_t source_pipe = index == 0u ? 1u : 2u;
+        uint32_t source_slot = NTASI_AGX_QUEUE_NO_SLOT;
+        uint32_t source_target = 0u;
+        uint32_t driver_stamp = 0u;
+        uint32_t firmware_stamp = 0u;
+        NTSTATUS stamp_status = STATUS_NOT_FOUND;
+
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderPlanExplicitBarrierIndex[index],
+            (LONG)command->explicit_barrier_index[index]);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierSourceOwnerQueue[index],
+            (LONG)Transaction->reservation.queue_id);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierSourceOwnerGeneration[index],
+            (LONG)Transaction->reservation.queue_generation);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierSourcePipe[index],
+            (LONG)source_pipe);
+        if ((command->explicit_barrier_mask & (1u << index)) != 0u) {
+            uint16_t source_index =
+                command->explicit_barrier_index[index];
+
+            if (source_index == 0u) {
+                if (Transaction->reservation.prior_event_valid[index]) {
+                    source_slot =
+                        Transaction->reservation.prior_event_slot[index];
+                    source_target =
+                        Transaction->reservation.prior_event_stamp[index];
+                }
+            } else {
+                source_slot =
+                    Transaction->reservation.event_slot[source_pipe];
+                source_target = AgxwSubmitDiagStampAdvance(
+                    Transaction->reservation.start_stamp[source_pipe],
+                    source_index);
+            }
+            if (source_slot < NTASI_AGX_EVENT_SLOT_COUNT) {
+                stamp_status = AgxwQueueDiagReadEventStampPairLocked(
+                    Adapter, source_slot, &driver_stamp, &firmware_stamp);
+            } else {
+                stamp_status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+        }
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierSourceSlot[index],
+            (LONG)source_slot);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierSourceTargetStamp[index],
+            (LONG)source_target);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierSourceStampStatus[index],
+            (LONG)stamp_status);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierSourceDriverStamp[index],
+            (LONG)driver_stamp);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierSourceFirmwareStamp[index],
+            (LONG)firmware_stamp);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierDestinationPipe[index],
+            (LONG)(((command->explicit_barrier_mask & (1u << index)) != 0u) ?
+                0u : UINT32_MAX));
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierDestinationSlot[index],
+            (LONG)(((command->explicit_barrier_mask & (1u << index)) != 0u) ?
+                Transaction->reservation.event_slot[0] :
+                NTASI_AGX_QUEUE_NO_SLOT));
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierDestinationStartStamp[index],
+            (LONG)Transaction->reservation.start_stamp[0]);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierDestinationTargetStamp[index],
+            (LONG)Transaction->reservation.target_stamp[0]);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderBarrierDestinationBarrierStamp[index],
+            (LONG)Transaction->materialized.commands[CommandIndex].stamp[0]);
+    }
+    (void)InterlockedExchange(
+        &Adapter->SubmitRenderInitPredictionValid,
+        (LONG)InitPredictionValid);
+    (void)InterlockedExchange(
+        &Adapter->SubmitRenderInitPredicted, (LONG)InitPredicted);
+    AgxwSubmitDiagStore64(
+        &Adapter->SubmitRenderInitActualMaskLow,
+        &Adapter->SubmitRenderInitActualMaskHigh, ActualInitMask);
+    (void)InterlockedExchange(
+        &Adapter->SubmitRenderInitEmitted,
+        Memory->commands[CommandIndex].emit_init_buffer ? 1 : 0);
+    for (index = 0u; index < NTASI_AGX_QUEUE_PIPE_COUNT; index++) {
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderReservedRingCount[index],
+            (LONG)Transaction->reservation.command_count[index]);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderMaterializedRingCount[index],
+            (LONG)Transaction->materialized.ring_count[index]);
+    }
+    for (index = 0u;
+         index < AGXW_RENDER_DIAG_VERTEX_RING_HEAD_COUNT; index++) {
+        uint64_t dva = index < Transaction->materialized.ring_count[0] ?
+            Transaction->materialized.ring_dva[0][index] : 0u;
+
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderVertexRingRole[index],
+            (LONG)AgxwSubmitDiagRenderRingRole(
+                Bindings, (uint16_t)CommandIndex, dva));
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitRenderVertexRingDvaLow[index],
+            &Adapter->SubmitRenderVertexRingDvaHigh[index], dva);
+    }
+    AgxwSubmitDiagStore64(
+        &Adapter->SubmitRenderSchedulerFenceLow,
+        &Adapter->SubmitRenderSchedulerFenceHigh, SchedulerFence);
+}
+
 static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
@@ -1627,7 +1968,9 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
     _In_ const struct ntasi_agx_submit_plan *Plan,
     _In_ const struct ntasi_agx_submission_memory_plan *Memory,
     _In_ const AGXW_SUBMIT_BACKING *Backing,
-    _In_ const struct agxw_submit_transaction *Transaction)
+    _In_ const struct agxw_submit_transaction *Transaction,
+    uint64_t SchedulerFence, uint32_t InitPredictionValid,
+    uint32_t InitPredicted, uint64_t ActualInitMask)
 {
     static const uint16_t zero_role[AGXW_RENDER_DIAG_ZERO_ROLE_COUNT] = {
         NTASI_AGX_MEMORY_CONTROL_WORD,
@@ -1656,8 +1999,11 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
     uint64_t ppp_dva[3] = { 0u, 0u, 0u };
     uint32_t ppp_words[3] = { 0u, 0u, 0u };
     uint32_t pipeline_word[AGXW_RENDER_DIAG_BLOCK_WORDS];
+    uint32_t bg_pipeline_word[AGXW_RENDER_DIAG_BLOCK_WORDS];
+    uint32_t eot_pipeline_word[AGXW_RENDER_DIAG_BLOCK_WORDS];
     uint32_t fragment_pipeline_word[AGXW_RENDER_DIAG_BLOCK_WORDS];
     uint32_t ppp2_word[AGXW_RENDER_DIAG_BLOCK_WORDS];
+    uint32_t eot_pbe_word[AGXW_RENDER_DIAG_BLOCK_WORDS];
     uint32_t vdm_word[AGXW_RENDER_DIAG_VDM_WORDS];
     uint64_t vertex_uniform[2] = { 0u, 0u };
     uint64_t fragment_uniform[2] = { 0u, 0u };
@@ -1838,10 +2184,12 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
     pointer[0] = render->vdm_ctrl_stream_base;
     pointer[1] = View->UscExecBase + render->vertex_helper.binary;
     pointer[2] = View->UscExecBase + render->fragment_helper.binary;
-    pointer[3] = View->UscExecBase + render->bg.usc;
-    pointer[4] = View->UscExecBase + render->eot.usc;
-    pointer[5] = View->UscExecBase + render->partial_bg.usc;
-    pointer[6] = View->UscExecBase + render->partial_eot.usc;
+    pointer[3] = View->UscExecBase + (render->bg.usc & ~UINT32_C(7));
+    pointer[4] = View->UscExecBase + (render->eot.usc & ~UINT32_C(7));
+    pointer[5] = View->UscExecBase +
+                 (render->partial_bg.usc & ~UINT32_C(7));
+    pointer[6] = View->UscExecBase +
+                 (render->partial_eot.usc & ~UINT32_C(7));
     pointer[7] = render->vertex_helper.data;
     pointer[8] = render->fragment_helper.data;
     pointer[9] = render->sampler_heap;
@@ -1938,12 +2286,14 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
         AGXW_RENDER_DIAG_BLOCK_WORDS, pipeline_word);
     AgxwSubmitDiagCaptureRenderBlock(
         Adapter, Source, 1u,
-        View->UscExecBase + (uint64_t)render->bg.usc,
-        AGXW_RENDER_DIAG_BLOCK_WORDS, NULL);
+        View->UscExecBase +
+            (uint64_t)(render->bg.usc & ~UINT32_C(7)),
+        AGXW_RENDER_DIAG_BLOCK_WORDS, bg_pipeline_word);
     AgxwSubmitDiagCaptureRenderBlock(
         Adapter, Source, 2u,
-        View->UscExecBase + (uint64_t)render->eot.usc,
-        AGXW_RENDER_DIAG_BLOCK_WORDS, NULL);
+        View->UscExecBase +
+            (uint64_t)(render->eot.usc & ~UINT32_C(7)),
+        AGXW_RENDER_DIAG_BLOCK_WORDS, eot_pipeline_word);
     for (index = 0u; index < 3u; index++)
         AgxwSubmitDiagCaptureRenderBlock(
             Adapter, Source, 3u + index, ppp_dva[index], ppp_words[index],
@@ -2004,6 +2354,110 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
             Adapter, Source, 12u, cf_bindings,
             AGXW_RENDER_DIAG_BLOCK_WORDS, NULL);
     }
+    {
+        uint32_t bg_shader_offset =
+            AgxwSubmitDiagUscShaderOffset(bg_pipeline_word);
+        uint32_t eot_shader_offset =
+            AgxwSubmitDiagUscShaderOffset(eot_pipeline_word);
+        uint64_t bg_shader_dva = 0u;
+        uint64_t eot_shader_dva = 0u;
+        uint64_t eot_pbe_dva =
+            AgxwSubmitDiagUscTextureBuffer(eot_pipeline_word);
+        uint64_t eot_pbe_target;
+
+        /* Slots 13..18 are deliberately pre-publication state.  The post-
+         * completion summary has dedicated fields and must not overwrite the
+         * only evidence available when a fragment job hangs before retiring. */
+        AgxwSubmitDiagCaptureRenderBlock(
+            Adapter, Source, 13u,
+            View->UscExecBase +
+                (uint64_t)(render->bg.usc & ~UINT32_C(7)),
+            AGXW_RENDER_DIAG_BLOCK_WORDS, NULL);
+        AgxwSubmitDiagCaptureRenderBlock(
+            Adapter, Source, 14u,
+            View->UscExecBase +
+                (uint64_t)(render->eot.usc & ~UINT32_C(7)),
+            AGXW_RENDER_DIAG_BLOCK_WORDS, NULL);
+        if (bg_shader_offset != 0u &&
+            View->UscExecBase <= UINT64_MAX - bg_shader_offset)
+            bg_shader_dva = View->UscExecBase + bg_shader_offset;
+        if (eot_shader_offset != 0u &&
+            View->UscExecBase <= UINT64_MAX - eot_shader_offset)
+            eot_shader_dva = View->UscExecBase + eot_shader_offset;
+        AgxwSubmitDiagCaptureRenderBlock(
+            Adapter, Source, 15u, bg_shader_dva,
+            AGXW_RENDER_DIAG_BLOCK_WORDS, NULL);
+        AgxwSubmitDiagCaptureRenderBlock(
+            Adapter, Source, 16u, eot_shader_dva,
+            AGXW_RENDER_DIAG_BLOCK_WORDS, NULL);
+        AgxwSubmitDiagCaptureRenderBlock(
+            Adapter, Source, 17u, eot_pbe_dva, 6u, eot_pbe_word);
+        eot_pbe_target = AgxwSubmitDiagPbeTarget(eot_pbe_word);
+        AgxwSubmitDiagCaptureRenderBlock(
+            Adapter, Source, 18u, eot_pbe_target,
+            AGXW_RENDER_DIAG_BLOCK_WORDS, NULL);
+    }
+    {
+        const struct ntasi_agx_submit_attachment_set *fragment_set =
+            &Plan->commands[command_index].attachments[1];
+        uint32_t words[AGXW_RENDER_DIAG_ATTACHMENT_WORDS];
+        uint64_t dva = 0u;
+        uint64_t physical = 0u;
+        uint64_t leaf = 0u;
+        uint32_t cache_lines = 0u;
+        uint32_t attributes = 0u;
+        int walk_status = NTASI_AGX_UAT_ERR_ARGUMENT;
+        int attachment_copy_status = AGXW_DMA_COPY_ERR_ARGUMENT;
+
+        RtlZeroMemory(words, sizeof(words));
+        if (fragment_set->count != 0u) {
+            dva = fragment_set->items[0].address;
+            cache_lines = fragment_set->items[0].cache_lines;
+            attributes =
+                (uint32_t)fragment_set->items[0].unk_c |
+                ((uint32_t)fragment_set->items[0].unk_e << 16);
+            if (dva != 0u) {
+                walk_status = ntasi_agx_uat_walk(
+                    &ntasi_agx_uat_params_g13g14, Source->read64,
+                    Source->context, Source->ttbat_physical, Source->vm_id,
+                    dva, &physical, &leaf);
+                attachment_copy_status = agxw_dma_copy_from_gpu(
+                    Source, dva, words, sizeof(words), NULL);
+            }
+        }
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderFragmentAttachmentCount,
+            (LONG)fragment_set->count);
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitRenderFragmentAttachmentDvaLow,
+            &Adapter->SubmitRenderFragmentAttachmentDvaHigh, dva);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderFragmentAttachmentCacheLines,
+            (LONG)cache_lines);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderFragmentAttachmentFlags,
+            (LONG)attributes);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderFragmentAttachmentWalkStatus,
+            (LONG)walk_status);
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitRenderFragmentAttachmentPhysicalLow,
+            &Adapter->SubmitRenderFragmentAttachmentPhysicalHigh,
+            walk_status == NTASI_AGX_UAT_OK ? physical : 0u);
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitRenderFragmentAttachmentLeafLow,
+            &Adapter->SubmitRenderFragmentAttachmentLeafHigh,
+            walk_status == NTASI_AGX_UAT_OK ? leaf : 0u);
+        (void)InterlockedExchange(
+            &Adapter->SubmitRenderFragmentAttachmentCopyStatus,
+            (LONG)attachment_copy_status);
+        for (index = 0u; index < AGXW_RENDER_DIAG_ATTACHMENT_WORDS;
+             index++) {
+            (void)InterlockedExchange(
+                &Adapter->SubmitRenderFragmentAttachmentWord[index],
+                (LONG)words[index]);
+        }
+    }
     for (index = 0u; index < AGXW_RENDER_DIAG_ZERO_ROLE_COUNT; index++) {
         uint32_t first_nonzero = UINT32_MAX - 1u;
 
@@ -2034,6 +2488,9 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
     AgxwSubmitDiagCopyWords(
         Adapter->SubmitRenderFragmentMicroHead, &fragment_micro, 0u,
         AGXW_RENDER_DIAG_MICRO_HEAD_WORDS);
+    AgxwSubmitDiagCaptureRenderTopologyLocked(
+        Adapter, Plan, Memory, bindings, Transaction, command_index,
+        SchedulerFence, InitPredictionValid, InitPredicted, ActualInitMask);
     KeMemoryBarrier();
     (void)InterlockedExchange(&Adapter->SubmitRenderGeneration, 1);
 }
@@ -2140,7 +2597,7 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
         (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);
         fault = Submit->NodeOrdinal != AGXW_NODE_3D ||
                 Submit->EngineOrdinal != 0u;
-        status = AgxwCompletionEnqueueImmediateFence(
+        status = AgxwCompletionEnqueuePagingFence(
             Adapter, Submit->SubmissionFenceId, fault) ?
                  STATUS_SUCCESS : STATUS_DEVICE_BUSY;
         if (InterlockedDecrement(
@@ -2228,9 +2685,10 @@ NTSTATUS AgxwSubmitCommandVirtual(
     BOOLEAN publication_in_flight = FALSE;
     BOOLEAN ddi_success = FALSE;
     BOOLEAN scheduler_packet = FALSE;
-    BOOLEAN shadow_submission_owned = FALSE;
     BOOLEAN has_render = FALSE;
     BOOLEAN scenes_transferred = FALSE;
+    BOOLEAN fallback_gate_acquired = FALSE;
+    BOOLEAN fallback_gate_fault = FALSE;
     BOOLEAN need_init_buffer = FALSE;
     BOOLEAN tvb_grew = FALSE;
     LONG diag_stage = 1;
@@ -2278,10 +2736,6 @@ NTSTATUS AgxwSubmitCommandVirtual(
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
-    status = AgxwAcquireAllocationShadowSubmission(adapter);
-    if (!NT_SUCCESS(status))
-        goto out;
-    shadow_submission_owned = TRUE;
     diag_stage = 5;
 
     RtlZeroMemory(&view, sizeof(view));
@@ -2383,6 +2837,40 @@ NTSTATUS AgxwSubmitCommandVirtual(
         goto unlock;
     }
     diag_stage = 10;
+    /* Index-zero cross-pipe barriers can survive after the source submission
+     * has already become a scheduler terminal (notably compute -> Map ->
+     * render).  Remove one only from this WDDM copy of the plan after the
+     * queue, slot, paired Event stamps, retired record, and scheduler owner
+     * all prove the exact dependency complete under DeviceLock.  Any missing
+     * proof preserves the original barrier and reservation count. */
+    AgxwQueueElideRedundantPriorBarriersLocked(
+        adapter, view.ContextId, view.QueueGeneration, &preflight->plan);
+    {
+        const struct agxw_submit_private *submit_private =
+            (const struct agxw_submit_private *)
+                pSubmitCommand->pDmaBufferPrivateData;
+
+        /* Version 2 makes attachments an explicit complete GPU write set.
+         * An older/incomplete UMD remains legal while every UAT leaf is
+         * direct. If any fallback-shadow page exists, however, an unknown
+         * shader device-address store could make fence-visible source bytes
+         * stale. Own the valid scheduler packet and fault it asynchronously;
+         * The callback's legal result set excludes retryable/unsupported
+         * outcomes for valid work; either would bugcheck the scheduler. */
+        if ((submit_private->flags &
+             AGXW_SUBMIT_WRITE_SET_COMPLETE) == 0u &&
+            InterlockedCompareExchange(
+                &adapter->AllocationFallbackInUse, 0, 0) != 0) {
+            if (!AgxwCompletionEnqueueImmediateFence(
+                    adapter, pSubmitCommand->SubmissionFenceId, TRUE)) {
+                (VOID)InterlockedExchange(
+                    &adapter->CompletionPoisoned, 1);
+            }
+            ddi_success = TRUE;
+            status = STATUS_SUCCESS;
+            goto unlock;
+        }
+    }
     status = AgxwSubmitSyncPlanForGpuLocked(
         adapter, &source, &view, &preflight->plan);
     if (!NT_SUCCESS(status))
@@ -2391,22 +2879,21 @@ NTSTATUS AgxwSubmitCommandVirtual(
         adapter, &source, &view, &preflight->plan);
     if (!NT_SUCCESS(status))
         goto unlock;
-    /* Full-coverage gather: the plan-named syncs above only cover the CDM
-     * stream, USC first range and sampler/helper pages.  A dispatch also
-     * dereferences Mesa's root/descriptor/uniform BOs (holding the input and
-     * output GPU addresses), the input data, and shader code past the first
-     * range -- all reached indirectly and NOT in the plan.  0.1.157 stopped
-     * syncing those, so the GPU walked valid streams into stale zero shadow and
-     * hung with no completion.  Restore full coverage so every bound CPU byte is
-     * in the GPU-visible shadow before publication. */
-    status = AgxwSyncAllocationsToShadowLocked(adapter);
-    if (!NT_SUCCESS(status))
-        goto unlock;
+    /* The UAT now maps VidMm's source pages directly. Indirect descriptor,
+     * uniform and shader reads are coherent without the adapter-global gather
+     * that copied every live process while holding DeviceLock. */
     AgxwSubmitDiagCapturePlanLocked(
         adapter, &source, &view, &preflight->plan);
 
     has_render = AgxwSubmitPlanContainsRender(&preflight->plan);
     memory_options.measured_clusters = AGXW_T6020_CLUSTER_COUNT;
+    /* The first accelerated desktop render reaches the fragment work queue
+     * with its vertex dependency retired, but clustered fragment execution
+     * never advances doneptr on J414s.  Use the cmdstream core's existing
+     * non-clustered T6020 path while retaining the measured two-cluster
+     * topology and every other render input.  This is deliberately a narrow
+     * hardware A/B: it changes tile/fragment cluster programming only. */
+    memory_options.debug_disable_clustering = true;
     /* TPC is persistent render-only backing. A compute-only submission made
      * after a render still sees a nonzero queue TPC, but must not carry it in
      * its per-submission memory plan: there is no Scene and therefore no TPC
@@ -2542,6 +3029,81 @@ NTSTATUS AgxwSubmitCommandVirtual(
     scenes_transferred = TRUE;
     scene_mask = 0u;
     rebind_mask = 0u;
+    status = AgxwSubmitRetainAttachmentsWritebackLocked(
+        adapter, &source, &preflight->plan, backing);
+    if (!NT_SUCCESS(status))
+        goto unlock;
+    AgxwSubmitCountAttachmentWriteSet(adapter, &preflight->plan);
+    if (!AgxwQueueSubmitBackingHasWritebackLocked(backing)) {
+        /* The expected 64-KiB/direct-coalesce path does not touch the
+         * fallback serialization event and retains normal queue depth. */
+        (VOID)InterlockedIncrement(
+            &adapter->AllocationShadowGateBypassCount);
+    } else {
+        /* Only fragmented native-shadow outputs serialize. Completion needs
+         * DeviceLock to copy out and signal this event, so never wait while
+         * holding it. The callback is already required to run at PASSIVE. */
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        status = AgxwAcquireAllocationShadowSubmission(adapter);
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        if (!NT_SUCCESS(status)) {
+            fallback_gate_fault = TRUE;
+            goto unlock;
+        }
+        fallback_gate_acquired = TRUE;
+        status = AgxwQueueSubmitBackingValidateWritebackLocked(
+            adapter, backing);
+        if (status == STATUS_RETRY) {
+            /* Paging replaced a clean fallback leaf while the lock was
+             * dropped. Rebuild the full exact vector from the live VM before
+             * any heap/token/firmware publication. */
+            status = AgxwQueueSubmitBackingResetWritebackLocked(
+                adapter, backing);
+            if (NT_SUCCESS(status))
+                status = AgxwResolveSubmitContextLocked(
+                    pSubmitCommand->hContext, adapter, &view);
+            if (NT_SUCCESS(status)) {
+                read_context.VmId = view.VmId;
+                source.vm_id = view.VmId;
+                status = AgxwSubmitRetainAttachmentsWritebackLocked(
+                    adapter, &source, &preflight->plan, backing);
+            }
+        }
+        if (!NT_SUCCESS(status)) {
+            fallback_gate_fault = TRUE;
+            goto unlock;
+        }
+        /* The wait deliberately dropped DeviceLock. Paging may have replaced
+         * a clean input shadow, and CPU-visible source pages may have changed
+         * before this scheduler packet became firmware-visible. Refresh and
+         * revalidate every exact input named by the retained plan now. */
+        status = AgxwSubmitSyncPlanForGpuLocked(
+            adapter, &source, &view, &preflight->plan);
+        if (NT_SUCCESS(status)) {
+            status = AgxwSubmitSyncComputeExecutablesLocked(
+                adapter, &source, &view, &preflight->plan);
+        }
+        if (!NT_SUCCESS(status)) {
+            fallback_gate_fault = TRUE;
+            goto unlock;
+        }
+        if (AgxwQueueSubmitBackingHasWritebackLocked(backing)) {
+            status = AgxwQueueSubmitBackingClaimWritebackGateLocked(
+                adapter, backing);
+            if (!NT_SUCCESS(status)) {
+                fallback_gate_fault = TRUE;
+                goto unlock;
+            }
+            fallback_gate_acquired = FALSE;
+        } else {
+            AgxwReleaseAllocationShadowSubmission(adapter);
+            fallback_gate_acquired = FALSE;
+            (VOID)InterlockedIncrement(
+                &adapter->AllocationShadowGateBypassCount);
+        }
+    }
     status = AgxwQueueSubmitTransactionMaterializeLocked(
         adapter, &view, &preflight->plan, memory, backing,
         transaction);
@@ -2552,7 +3114,9 @@ NTSTATUS AgxwSubmitCommandVirtual(
         transaction);
     AgxwSubmitDiagCaptureRenderMaterializedLocked(
         adapter, &source, &view, &preflight->plan, memory, backing,
-        transaction);
+        transaction, pSubmitCommand->SubmissionFenceId,
+        memory_options.init_buffer_prediction_valid,
+        memory_options.init_buffer_predicted, actual_init_mask);
     {
         uint32_t index;
 
@@ -2665,8 +3229,8 @@ NTSTATUS AgxwSubmitCommandVirtual(
                  * consumption, so any later invariant failure can be
                  * terminalized through the ordinary scheduler-fault route. */
                 publish_status =
-                    AgxwSubmitMarkAttachmentsGpuDirtyLocked(
-                        adapter, &source, &preflight->plan);
+                    AgxwQueueSubmitBackingMarkWritebackDirtyLocked(
+                        adapter, backing);
                 if (NT_SUCCESS(publish_status))
                     publish_status =
                         AgxwQueueSubmitTransactionPublishLocked(
@@ -2844,6 +3408,23 @@ unlock:
             if (NT_SUCCESS(cleanup))
                 backing = NULL;
         }
+        if (fallback_gate_acquired) {
+            AgxwReleaseAllocationShadowSubmission(adapter);
+            fallback_gate_acquired = FALSE;
+        }
+        if (fallback_gate_fault) {
+            /* A valid scheduler packet may not expose a gate timeout/busy:
+             * SubmitCommandVirtual permits only SUCCESS or malformed-input
+             * INVALID_PARAMETER. Retain an asynchronous legal terminal and
+             * let TDR/reset own the prior token if the gate timed out. */
+            if (!AgxwCompletionEnqueueImmediateFence(
+                    adapter, pSubmitCommand->SubmissionFenceId, TRUE)) {
+                (VOID)InterlockedExchange(
+                    &adapter->CompletionPoisoned, 1);
+            }
+            ddi_success = TRUE;
+            status = STATUS_SUCCESS;
+        }
     }
     if (publication_in_flight &&
         ((queue_published && owner_published) ||
@@ -2861,10 +3442,6 @@ unlock:
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
 out:
-    if (shadow_submission_owned && !ddi_success) {
-        AgxwReleaseAllocationShadowSubmission(adapter);
-        shadow_submission_owned = FALSE;
-    }
     if (publication != NULL) {
         RtlSecureZeroMemory(publication, sizeof(*publication));
         ExFreePoolWithTag(publication, AGXW_SUBMIT_PUBLICATION_TAG);

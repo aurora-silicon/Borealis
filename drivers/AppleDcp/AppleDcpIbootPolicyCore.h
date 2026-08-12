@@ -23,11 +23,13 @@ enum asi_dcp_iboot_policy_status {
 };
 
 /* Select an exact-geometry valid timing nearest target_fps (16.16). The raw
- * firmware entry, including its opaque pad bytes, is copied unchanged. */
+ * firmware entry, including its opaque pad bytes, is copied unchanged and the
+ * selected firmware rate is returned separately so the caller can distinguish
+ * an exact fixed-rate selection from a merely-nearest candidate. */
 int asi_dcp_iboot_select_timing(
     const uint8_t *payload, size_t payload_size, uint32_t width,
     uint32_t height, uint32_t target_fps,
-    uint8_t selected[ASI_DCP_TIMING_MODE_SIZE]);
+    uint8_t selected[ASI_DCP_TIMING_MODE_SIZE], uint32_t *selected_fps);
 
 /* Return the DCP target rate for the native J414s geometry, or the legacy
  * 60 Hz target for a non-J414s surface.  The fallback keeps this policy safe

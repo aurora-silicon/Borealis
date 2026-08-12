@@ -431,12 +431,12 @@ paging_diagnostics:
         };
         static const char *const render_block_name[
             AGXW_RENDER_DIAG_BLOCK_COUNT] = {
-            "pipeline", "bg", "eot", "ppp0", "ppp1", "ppp2",
+            "pipeline", "bg_pipeline", "eot_pipeline", "ppp0", "ppp1", "ppp2",
             "vertex_code", "fragment_pipeline", "fragment_code",
             "root_push", "vertex_uniform", "fragment_uniform",
-            "cf_bindings", "post_scene", "post_tilemap", "post_heapmeta",
-            "post_cluster_tilemaps", "post_cluster_meta", "post_preempt",
-            "post_tpc"
+            "cf_bindings", "bg_pipeline_full", "eot_pipeline_full",
+            "bg_code", "eot_code", "eot_pbe", "eot_pbe_target",
+            "reserved"
         };
         static const char *const render_post_name[
             AGXW_RENDER_DIAG_POST_ROLE_COUNT] = {
@@ -503,8 +503,15 @@ paging_diagnostics:
                " pte_pagesize=%" PRIu32 " pte_valid=%" PRIu32
                " pte_segment=%" PRIu32 " first_va=0x%08" PRIx32
                "%08" PRIx32 " allocation_offset=0x%08" PRIx32
+               "%08" PRIx32 " allocation_size=0x%08" PRIx32
                "%08" PRIx32 " pte_address=0x%08" PRIx32
-               "%08" PRIx32 "\n",
+               "%08" PRIx32 " driver_protection=0x%08" PRIx32
+               "%08" PRIx32 " effective_protection=0x%08" PRIx32
+               "%08" PRIx32 " canonicalized=%" PRIu32
+               " canonical_reason=%" PRIu32
+               " pte_flags=0x%08" PRIx32 "%08" PRIx32
+               " nx=%" PRIu32 " ro=%" PRIu32 " zero=%" PRIu32
+               " large=%" PRIu32 "\n",
                diagnostics.failure_detail, diagnostics.update_flags,
                diagnostics.page_table_level, diagnostics.start_index,
                diagnostics.entry_count, diagnostics.allocation_present,
@@ -515,8 +522,74 @@ paging_diagnostics:
                diagnostics.first_pte_va_low,
                diagnostics.allocation_offset_high,
                diagnostics.allocation_offset_low,
+               diagnostics.update_allocation_size_high,
+               diagnostics.update_allocation_size_low,
                diagnostics.pte_page_address_high,
-               diagnostics.pte_page_address_low);
+               diagnostics.pte_page_address_low,
+               diagnostics.update_driver_protection_high,
+               diagnostics.update_driver_protection_low,
+               diagnostics.update_effective_driver_protection_high,
+               diagnostics.update_effective_driver_protection_low,
+               diagnostics.update_protection_canonicalization_count,
+               diagnostics.update_protection_canonicalization_reason,
+               diagnostics.update_first_pte_flags_high,
+               diagnostics.update_first_pte_flags_low,
+               diagnostics.update_first_pte_no_execute,
+               diagnostics.update_first_pte_read_only,
+               diagnostics.update_first_pte_zero,
+               diagnostics.update_first_pte_large_page);
+        printf("PAGING_FALLBACK capacity=%" PRIu32 " in_use=%" PRIu32
+               " high_water=%" PRIu32 " exhaustions=%" PRIu32
+               " lookup=%" PRIu32 " generation=0x%08" PRIx32
+               "%08" PRIx32 "\n",
+               diagnostics.allocation_fallback_capacity,
+               diagnostics.allocation_fallback_in_use,
+               diagnostics.allocation_fallback_high_water,
+               diagnostics.allocation_fallback_exhaustions,
+               diagnostics.allocation_shadow_lookup_count,
+               diagnostics.allocation_shadow_lookup_generation_high,
+               diagnostics.allocation_shadow_lookup_generation_low);
+        printf("DISPLAY_SCANOUT mode=%" PRIu32 " caps=%" PRIu32
+               " completion_source=%" PRIu32 " retirement_model=%" PRIu32
+               " maps=%" PRIu32 " presents=%" PRIu32 "/%" PRIu32
+               " uncertain=%" PRIu32 " completions=%" PRIu32
+               " completed=%" PRIu32 " abandoned=%" PRIu32
+               " retirements=%" PRIu32 "\n",
+               diagnostics.display_scanout_mode,
+               diagnostics.display_scanout_caps_version,
+               diagnostics.display_completion_source,
+               diagnostics.display_retirement_model,
+               diagnostics.display_map_count,
+               diagnostics.display_present_attempt_count,
+               diagnostics.display_present_submitted_count,
+               diagnostics.display_present_uncertain_count,
+               diagnostics.display_completion_count,
+               diagnostics.display_completion_completed_count,
+               diagnostics.display_completion_abandoned_count,
+               diagnostics.display_retirement_count);
+        printf("DISPLAY_REFRESH hz=%" PRIu32 " millihz=%" PRIu32
+               " dcp_fps_16_16=0x%08" PRIx32
+               " period_100ns=%" PRIu32 " enabled=%" PRIu32
+               " callbacks=%" PRIu32 ":%08" PRIx32
+               " notified=%" PRIu32 ":%08" PRIx32
+               " resume_ok=%" PRIu32 " resume_mismatch=%" PRIu32
+               " resume_status=0x%08" PRIx32
+               " resume_fps_16_16=0x%08" PRIx32
+               " fixed_120_enabled=%" PRIu32 "\n",
+               diagnostics.display_refresh_hz,
+               diagnostics.display_refresh_millihz,
+               diagnostics.display_dcp_timing_fps_16_16,
+               diagnostics.display_vsync_period_100ns,
+               diagnostics.display_vsync_enabled,
+               diagnostics.display_vsync_callback_count_high,
+               diagnostics.display_vsync_callback_count_low,
+               diagnostics.display_vsync_notify_count_high,
+               diagnostics.display_vsync_notify_count_low,
+               diagnostics.display_resume_success_count,
+               diagnostics.display_resume_rate_mismatch_count,
+               (uint32_t)diagnostics.display_resume_last_status,
+               diagnostics.display_resume_selected_fps_16_16,
+               diagnostics.display_fixed_120_enabled);
         printf("QUEUE_CREATE step=%" PRIu32 " status=0x%08" PRIx32 "\n",
                diagnostics.queue_create_failure_step,
                (uint32_t)diagnostics.queue_create_failure_status);
@@ -805,6 +878,180 @@ paging_diagnostics:
                    diagnostics.render_post_last_nonzero[index],
                    diagnostics.render_post_xor[index],
                    diagnostics.render_post_hash[index]);
+        }
+        if (diagnostics.version >= 29u) {
+            printf("SUBMIT_RENDER_FRAGMENT_ATTACHMENT count=%" PRIu32
+                   " dva=0x%08" PRIx32 "%08" PRIx32
+                   " cache_lines=%" PRIu32 " flags=0x%08" PRIx32
+                   " walk=%" PRId32
+                   " pa=0x%08" PRIx32 "%08" PRIx32
+                   " leaf=0x%08" PRIx32 "%08" PRIx32
+                   " copy=%" PRId32,
+                   diagnostics.render_fragment_attachment_count,
+                   diagnostics.render_fragment_attachment_dva_high,
+                   diagnostics.render_fragment_attachment_dva_low,
+                   diagnostics.render_fragment_attachment_cache_lines,
+                   diagnostics.render_fragment_attachment_flags,
+                   diagnostics.render_fragment_attachment_walk_status,
+                   diagnostics.render_fragment_attachment_physical_high,
+                   diagnostics.render_fragment_attachment_physical_low,
+                   diagnostics.render_fragment_attachment_leaf_high,
+                   diagnostics.render_fragment_attachment_leaf_low,
+                   diagnostics.render_fragment_attachment_copy_status);
+            for (uint32_t index = 0u;
+                 index < AGXW_RENDER_DIAG_ATTACHMENT_WORDS; index++) {
+                printf(" %08" PRIx32,
+                       diagnostics.render_fragment_attachment_word[index]);
+            }
+            printf("\n");
+        }
+        if (diagnostics.version >= 30u) {
+            printf("SUBMIT_RENDER_TOPOLOGY command=%" PRIu32
+                   " barrier_mask=0x%08" PRIx32
+                   " barrier_index=%" PRIu32 "/%" PRIu32
+                   " init_valid=%" PRIu32 " init_predicted=%" PRIu32
+                   " init_actual=0x%08" PRIx32 "%08" PRIx32
+                   " init_emitted=%" PRIu32
+                   " reserved=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+                   " materialized=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+                   " fence=0x%08" PRIx32 "%08" PRIx32 "\n",
+                   diagnostics.render_plan_command_index,
+                   diagnostics.render_plan_explicit_barrier_mask,
+                   diagnostics.render_plan_explicit_barrier_index[0],
+                   diagnostics.render_plan_explicit_barrier_index[1],
+                   diagnostics.render_init_prediction_valid,
+                   diagnostics.render_init_predicted,
+                   diagnostics.render_init_actual_mask_high,
+                   diagnostics.render_init_actual_mask_low,
+                   diagnostics.render_init_emitted,
+                   diagnostics.render_reserved_ring_count[0],
+                   diagnostics.render_reserved_ring_count[1],
+                   diagnostics.render_reserved_ring_count[2],
+                   diagnostics.render_materialized_ring_count[0],
+                   diagnostics.render_materialized_ring_count[1],
+                   diagnostics.render_materialized_ring_count[2],
+                   diagnostics.render_scheduler_fence_high,
+                   diagnostics.render_scheduler_fence_low);
+            for (uint32_t index = 0u;
+                 index < AGXW_RENDER_DIAG_VERTEX_RING_HEAD_COUNT; index++) {
+                printf("SUBMIT_RENDER_VERTEX_RING index=%" PRIu32
+                       " role=%" PRIu32
+                       " dva=0x%08" PRIx32 "%08" PRIx32 "\n",
+                       index, diagnostics.render_vertex_ring_role[index],
+                       diagnostics.render_vertex_ring_dva_high[index],
+                       diagnostics.render_vertex_ring_dva_low[index]);
+            }
+            for (uint32_t index = 0u;
+                 index < AGXW_RENDER_DIAG_BARRIER_KIND_COUNT; index++) {
+                printf("SUBMIT_RENDER_BARRIER kind=%s"
+                       " owner=%" PRIu32 "/%" PRIu32
+                       " source_pipe=%" PRIu32
+                       " source_slot=%" PRIu32
+                       " source_target=%08" PRIx32
+                       " stamp_status=0x%08" PRIx32
+                       " driver=%08" PRIx32
+                       " firmware=%08" PRIx32
+                       " destination_pipe=%" PRIu32
+                       " destination_slot=%" PRIu32
+                       " destination_start=%08" PRIx32
+                       " destination_target=%08" PRIx32
+                       " barrier_stamp=%08" PRIx32 "\n",
+                       index == 0u ? "vdm" : "cdm",
+                       diagnostics.render_barrier_source_owner_queue[index],
+                       diagnostics
+                           .render_barrier_source_owner_generation[index],
+                       diagnostics.render_barrier_source_pipe[index],
+                       diagnostics.render_barrier_source_slot[index],
+                       diagnostics.render_barrier_source_target_stamp[index],
+                       (uint32_t)diagnostics
+                           .render_barrier_source_stamp_status[index],
+                       diagnostics.render_barrier_source_driver_stamp[index],
+                       diagnostics
+                           .render_barrier_source_firmware_stamp[index],
+                       diagnostics.render_barrier_destination_pipe[index],
+                       diagnostics.render_barrier_destination_slot[index],
+                       diagnostics
+                           .render_barrier_destination_start_stamp[index],
+                       diagnostics
+                           .render_barrier_destination_target_stamp[index],
+                       diagnostics
+                           .render_barrier_destination_barrier_stamp[index]);
+            }
+        }
+        if (diagnostics.version >= 31u) {
+            printf("TDR_RECOVERY attempts=%" PRIu32
+                   " stage=%" PRIu32
+                   " status=0x%08" PRIx32
+                   " halt_count=0x%08" PRIx32 "%08" PRIx32
+                   "->0x%08" PRIx32 "%08" PRIx32
+                   " halted_entry=%" PRIu32
+                   " polls=%" PRIu32
+                   " boundary=0x%08" PRIx32
+                   " abandon=0x%08" PRIx32
+                   " event_discard=0x%08" PRIx32
+                   " queue_prepare=0x%08" PRIx32
+                   " ready=%" PRIu32
+                   " successes=%" PRIu32
+                   " fallback=%" PRIu32 "/%" PRIu32
+                   " fallback_status=0x%08" PRIx32
+                   " restart_status=0x%08" PRIx32 "\n",
+                   diagnostics.tdr_recovery_attempts,
+                   diagnostics.tdr_recovery_stage,
+                   (uint32_t)diagnostics.tdr_recovery_status,
+                   diagnostics.tdr_recovery_halt_count_entry_high,
+                   diagnostics.tdr_recovery_halt_count_entry_low,
+                   diagnostics.tdr_recovery_halt_count_exit_high,
+                   diagnostics.tdr_recovery_halt_count_exit_low,
+                   diagnostics.tdr_recovery_halted_at_entry,
+                   diagnostics.tdr_recovery_poll_count,
+                   (uint32_t)diagnostics.tdr_recovery_boundary_status,
+                   (uint32_t)diagnostics.tdr_recovery_abandon_status,
+                   (uint32_t)diagnostics.tdr_recovery_event_discard_status,
+                   (uint32_t)diagnostics.tdr_recovery_queue_prepare_status,
+                   diagnostics.tdr_recovery_ready,
+                   diagnostics.tdr_recovery_successes,
+                   diagnostics.tdr_recovery_fallback_attempts,
+                   diagnostics.tdr_recovery_fallback_successes,
+                   (uint32_t)diagnostics.tdr_recovery_fallback_status,
+                   (uint32_t)diagnostics.tdr_recovery_restart_status);
+        }
+        if (diagnostics.version >= 32u) {
+            printf("BARRIER_ELISION attempts=%" PRIu32
+                   " elided=%" PRIu32
+                   " original=0x%08" PRIx32
+                   " post=0x%08" PRIx32
+                   " reason=%" PRIu32
+                   " command=%" PRIu32
+                   " kind=%s"
+                   " source=%" PRIu32 "/%" PRIu32
+                   " pipe=%" PRIu32
+                   " slot=%" PRIu32
+                   " target=%08" PRIx32
+                   " driver=%08" PRIx32
+                   " firmware=%08" PRIx32 "\n",
+                   diagnostics.barrier_elision_attempt_count,
+                   diagnostics.barrier_elision_count,
+                   diagnostics.barrier_elision_original_mask,
+                   diagnostics.barrier_elision_post_mask,
+                   diagnostics.barrier_elision_last_reason,
+                   diagnostics.barrier_elision_last_command_index,
+                   diagnostics.barrier_elision_last_kind == 0u ?
+                       "vdm" : "cdm",
+                   diagnostics.barrier_elision_source_queue,
+                   diagnostics.barrier_elision_source_generation,
+                   diagnostics.barrier_elision_source_pipe,
+                   diagnostics.barrier_elision_source_slot,
+                   diagnostics.barrier_elision_source_target_stamp,
+                   diagnostics.barrier_elision_source_driver_stamp,
+                   diagnostics.barrier_elision_source_firmware_stamp);
+        }
+        if (diagnostics.version >= 33u) {
+            printf("BARRIER_ELISION_TERMINAL token=0x%08" PRIx32
+                   "%08" PRIx32
+                   " scheduler_fence=%" PRIu32 "\n",
+                   diagnostics.barrier_elision_source_token_high,
+                   diagnostics.barrier_elision_source_token_low,
+                   diagnostics.barrier_elision_source_scheduler_fence);
         }
         printf("SUBMIT_DDI entries=%" PRIu32 " stage=%" PRIu32
                " status=0x%08" PRIx32 " flags=0x%08" PRIx32

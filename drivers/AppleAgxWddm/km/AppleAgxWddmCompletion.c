@@ -11,9 +11,8 @@
 #include "AppleAgxWddm.h"
 
 #include "agx_publication_coordinator.h"
+#include "agxw_scheduler_notification.h"
 
-#define AGXW_LEGACY_NOTIFICATION_VALID (UINT64_C(1) << 63)
-#define AGXW_LEGACY_NOTIFICATION_FAULT (UINT64_C(1) << 32)
 #define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (5000ll * 1000ll)
 #define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (100ll * 1000ll)
 
@@ -546,7 +545,6 @@ static NTSTATUS AgxwCompletionEventLiveLocked(
     PAGXW_ADAPTER Adapter,
     struct ntasi_agx_event_channel_live *Live)
 {
-    struct ntasi_agx_initdata_g14x_v13_5_channel_layout layout;
     const struct ntasi_agx_initdata_channel_layout_entry *channel;
     PAGXW_INITDATA_ALLOCATION private_record;
     PAGXW_INITDATA_ALLOCATION shared_record;
@@ -556,11 +554,9 @@ static NTSTATUS AgxwCompletionEventLiveLocked(
     if (Live != NULL)
         RtlZeroMemory(Live, sizeof(*Live));
     if (Adapter == NULL || Live == NULL || !Adapter->InitdataGraphReady ||
-        !Adapter->InitdataPublished ||
-        ntasi_agx_initdata_g14x_v13_5_channel_layout_make(&layout) !=
-            NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        !Adapter->InitdataPublished || !Adapter->EventChannelReady)
         return STATUS_DEVICE_NOT_READY;
-    channel = &layout.channels[NTASI_AGX_INITDATA_CHAN_EVENT];
+    channel = &Adapter->EventChannel;
     private_record = &Adapter->InitdataAllocations[
         NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE];
     shared_record = &Adapter->InitdataAllocations[
@@ -604,31 +600,109 @@ static NTSTATUS AgxwCompletionEventLiveLocked(
     return status;
 }
 
+_Use_decl_annotations_
+NTSTATUS AgxwCompletionDiscardEventTailAfterFirmwareHaltLocked(
+    PAGXW_ADAPTER Adapter)
+{
+    const struct ntasi_agx_initdata_channel_layout_entry *channel;
+    struct ntasi_agx_ring geometry;
+    PAGXW_INITDATA_ALLOCATION shared;
+    uint8_t *state;
+    uint32_t rptr;
+    uint32_t wptr;
+    unsigned int subrings = 0u;
+
+    /* Do not turn this into a generic ring reset.  Only a fresh firmware
+     * halted observation makes wptr stable while the AP discards old events;
+     * after halted=0 firmware may produce again immediately. */
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(
+            &Adapter->TdrFirmwareHalted, 0, 0) == 0 ||
+        InterlockedCompareExchange(
+            &Adapter->TdrDmaQuiesced, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &Adapter->MailboxQuiescing, 0, 0) == 0 ||
+        !Adapter->AscCpuStarted ||
+        !ntasi_asc_cpu_running(&Adapter->AscTransport) ||
+        !Adapter->InitdataGraphReady || !Adapter->InitdataPublished ||
+        !Adapter->EventChannelReady)
+        return STATUS_DEVICE_BUSY;
+    if (ntasi_agx_channel_geom(
+            &ntasi_agx_ver_g14x, NTASI_AGX_CHAN_EVENT,
+            &geometry, &subrings) != NTASI_AGX_OK ||
+        subrings != 1u || geometry.count == 0u)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    channel = &Adapter->EventChannel;
+    shared = &Adapter->InitdataAllocations[
+        NTASI_AGX_INITDATA_ALLOC_CHANNEL_SHARED];
+    if (!shared->PrimaryMapped || shared->Backing.CpuAddress == NULL ||
+        shared->Backing.Mdl == NULL ||
+        channel->state_offset > shared->Backing.Size ||
+        channel->state_size >
+            shared->Backing.Size - channel->state_offset ||
+        channel->state_size <
+            NTASI_AGX_CHANSTATE_WPTR + sizeof(uint32_t))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    if (shared->Backing.CacheType == MmCached)
+        KeFlushIoBuffers(shared->Backing.Mdl, TRUE, TRUE);
+    KeMemoryBarrier();
+    state = (uint8_t *)shared->Backing.CpuAddress + channel->state_offset;
+    RtlCopyMemory(&rptr, state + NTASI_AGX_CHANSTATE_RPTR, sizeof(rptr));
+    RtlCopyMemory(&wptr, state + NTASI_AGX_CHANSTATE_WPTR, sizeof(wptr));
+    if (rptr >= geometry.count || wptr >= geometry.count)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    (void)InterlockedExchange(
+        &Adapter->CompletionEventBeforeRptr, (LONG)rptr);
+    (void)InterlockedExchange(
+        &Adapter->CompletionEventBeforeWptr, (LONG)wptr);
+    RtlCopyMemory(state + NTASI_AGX_CHANSTATE_RPTR, &wptr, sizeof(wptr));
+    KeMemoryBarrier();
+    if (shared->Backing.CacheType == MmCached)
+        KeFlushIoBuffers(shared->Backing.Mdl, FALSE, TRUE);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
 {
     for (;;) {
         struct agxw_completion_notification notification;
+        uint32_t receipt_target_stamp[NTASI_AGX_QUEUE_PIPE_COUNT];
+        uint8_t receipt_pipe_mask = 0u;
+        BOOLEAN receipt_snapshot_valid = FALSE;
         NTSTATUS status;
         int result;
 
         RtlZeroMemory(&notification, sizeof(notification));
+        RtlZeroMemory(
+            receipt_target_stamp, sizeof(receipt_target_stamp));
         KeEnterCriticalRegion();
         ExAcquirePushLockExclusive(&Adapter->DeviceLock);
         result = AgxwQueueCompletionNotificationBeginLocked(
             Adapter, &Adapter->CompletionStore, &notification);
-        status = result == AGXW_COMPLETION_OK
-                     ? AgxwSyncAllocationsForCpuLocked(
-                           Adapter,
-                           InterlockedCompareExchange(
-                               &Adapter->AcceptedSubmissionCount,
-                               0, 0) == 1)
-                     : STATUS_SUCCESS;
-        if (!NT_SUCCESS(status) && result == AGXW_COMPLETION_OK) {
-            int cancel_result = agxw_completion_notification_cancel(
-                &Adapter->CompletionStore, &notification);
+        status = STATUS_SUCCESS;
+        if (result == AGXW_COMPLETION_OK) {
+            int cancel_result;
 
-            if (cancel_result != AGXW_COMPLETION_OK) {
-                status = STATUS_DEVICE_HARDWARE_ERROR;
+            /* A native fragmented-page shadow is private GPU backing. Make
+             * this token's exact attachment set CPU-visible before dxgkrnl
+             * observes its fence. Direct VidMm leaves never entered the set,
+             * so their completion path remains allocation- and copy-free. */
+            status = AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
+                Adapter, notification.token,
+                notification.succeeded ? TRUE : FALSE);
+            if (!NT_SUCCESS(status)) {
+                cancel_result = agxw_completion_notification_cancel(
+                    &Adapter->CompletionStore, &notification);
+                if (cancel_result != AGXW_COMPLETION_OK)
+                    status = STATUS_DEVICE_HARDWARE_ERROR;
+            } else if (notification.succeeded &&
+                       notification.fault ==
+                           NTASI_AGX_QUEUE_FAULT_NONE &&
+                       NT_SUCCESS(AgxwQueueSnapshotBarrierTerminalLocked(
+                           Adapter, &notification, receipt_target_stamp,
+                           &receipt_pipe_mask))) {
+                receipt_snapshot_valid = TRUE;
             }
         }
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
@@ -673,9 +747,12 @@ static NTSTATUS AgxwCompletionDispatchOutcomesOwned(PAGXW_ADAPTER Adapter)
                     (void)InterlockedExchange(
                         &Adapter->AcceptedSubmissionCount, 0);
                     status = STATUS_DEVICE_HARDWARE_ERROR;
-                } else if (accepted == 0) {
-                    AgxwReleaseAllocationShadowSubmission(Adapter);
                 }
+            }
+            if (NT_SUCCESS(status) && receipt_snapshot_valid) {
+                status = AgxwQueuePublishBarrierTerminalReceiptsLocked(
+                    Adapter, &notification, receipt_target_stamp,
+                    receipt_pipe_mask, TRUE, TRUE);
             }
         } else {
             status = STATUS_DEVICE_HARDWARE_ERROR;
@@ -872,24 +949,31 @@ NTSTATUS AgxwCompletionDrainApplicationRing(PAGXW_ADAPTER Adapter)
     return status;
 }
 
-static uint64_t AgxwLegacyNotificationPack(uint32_t FenceId, BOOLEAN Fault)
+static uint64_t AgxwLegacyNotificationPack(
+    uint32_t FenceId, BOOLEAN Fault, BOOLEAN Paging)
 {
-    return AGXW_LEGACY_NOTIFICATION_VALID |
-           (Fault ? AGXW_LEGACY_NOTIFICATION_FAULT : 0u) |
-           (uint64_t)FenceId;
+    return agxw_scheduler_notification_pack(
+        FenceId, Fault ? true : false, Paging ? true : false);
 }
 
 static BOOLEAN AgxwLegacyNotificationEnqueue(
-    PAGXW_ADAPTER Adapter, uint64_t Packed)
+    PAGXW_ADAPTER Adapter, uint64_t Packed, BOOLEAN AllowDuringQuiesce)
 {
     KIRQL old_irql;
     BOOLEAN queued = FALSE;
 
     if (Adapter == NULL ||
-        (Packed & AGXW_LEGACY_NOTIFICATION_VALID) == 0u)
+        (Packed & AGXW_SCHEDULER_NOTIFICATION_VALID) == 0u)
         return FALSE;
     KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
-    if (Adapter->LegacySchedulerCount <
+    /* Test the reset gate while owning the same lock as abandonment's ring
+     * filter. A producer that observed the old epoch must either publish
+     * before the filter acquires this lock, or observe quiescence and fail;
+     * it cannot append a stale nonpaging terminal after the filter. */
+    if ((AllowDuringQuiesce ||
+         InterlockedCompareExchange(
+             &Adapter->MailboxQuiescing, 0, 0) == 0) &&
+        Adapter->LegacySchedulerCount <
         AGXW_LEGACY_NOTIFICATION_CAPACITY) {
         Adapter->LegacySchedulerNotifications[
             Adapter->LegacySchedulerTail] = Packed;
@@ -945,6 +1029,38 @@ static BOOLEAN AgxwLegacyNotificationPopExact(
     return popped;
 }
 
+/* LegacySchedulerDrainOwner must be owned by the caller. */
+static BOOLEAN AgxwLegacyNotificationRetainPagingOwned(
+    PAGXW_ADAPTER Adapter, BOOLEAN *RetainedPaging)
+{
+    KIRQL old_irql;
+    uint32_t retained_head;
+    uint32_t retained_tail;
+    uint32_t retained_count = 0u;
+    BOOLEAN valid;
+
+    if (Adapter == NULL || RetainedPaging == NULL ||
+        InterlockedCompareExchange(
+            &Adapter->LegacySchedulerDrainOwner, 0, 0) == 0)
+        return FALSE;
+    KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
+    valid = agxw_scheduler_notification_retain_paging(
+                Adapter->LegacySchedulerNotifications,
+                AGXW_LEGACY_NOTIFICATION_CAPACITY,
+                Adapter->LegacySchedulerHead,
+                Adapter->LegacySchedulerCount,
+                &retained_head, &retained_tail, &retained_count) ?
+                TRUE : FALSE;
+    if (valid) {
+        Adapter->LegacySchedulerHead = retained_head;
+        Adapter->LegacySchedulerTail = retained_tail;
+        Adapter->LegacySchedulerCount = retained_count;
+    }
+    KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
+    *RetainedPaging = valid && retained_count != 0u;
+    return valid;
+}
+
 _Use_decl_annotations_
 BOOLEAN AgxwCompletionEnqueueImmediateFence(
     PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, BOOLEAN Fault)
@@ -955,16 +1071,32 @@ BOOLEAN AgxwCompletionEnqueueImmediateFence(
         InterlockedCompareExchange(
             &Adapter->MailboxQuiescing, 0, 0) != 0)
         return FALSE;
-    packed = AgxwLegacyNotificationPack(SubmissionFenceId, Fault);
-    if (!AgxwLegacyNotificationEnqueue(Adapter, packed))
+    packed = AgxwLegacyNotificationPack(
+        SubmissionFenceId, Fault, FALSE);
+    if (!AgxwLegacyNotificationEnqueue(Adapter, packed, FALSE))
         return FALSE;
-    /* Never call DxgkCbNotifyInterrupt reentrantly from SubmitCommandVirtual.
-     * More subtly, UpdateGpuVirtualAddress attaches its N -> N+1 monitored
-     * fence after FlushPagingBufferInternal submits this packet. A DPC queued
-     * directly here can win that race on a CPU-completed paging operation,
-     * leaving the custom fence unsignaled despite a completed DMA packet.
-     * The short timer preserves real hardware's asynchronous completion
-     * boundary and lets dxgmms2 attach the signal before DMA_COMPLETED. */
+    /* Never call DxgkCbNotifyInterrupt reentrantly from a submission DDI. The
+     * short timer preserves the scheduler's asynchronous completion boundary. */
+    return AgxwCompletionArmDeferred(Adapter);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionEnqueuePagingFence(
+    PAGXW_ADAPTER Adapter, UINT SubmissionFenceId, BOOLEAN Fault)
+{
+    uint64_t packed;
+
+    /* BuildPagingBuffer already performed this operation on the CPU.  Its
+     * scheduler terminal is legal while ResetFromTimeout has firmware and
+     * mailbox traffic quiesced: RestoreFromPurge cannot finish (and therefore
+     * cannot reach RestartFromTimeout) until this exact fence is reported.
+     * StopDevice remains the lifetime boundary. */
+    if (Adapter == NULL || Adapter->Stopping)
+        return FALSE;
+    packed = AgxwLegacyNotificationPack(
+        SubmissionFenceId, Fault, TRUE);
+    if (!AgxwLegacyNotificationEnqueue(Adapter, packed, TRUE))
+        return FALSE;
     return AgxwCompletionArmDeferred(Adapter);
 }
 
@@ -975,10 +1107,10 @@ static NTSTATUS AgxwLegacyNotificationTry(
     uint32_t fence_id = (uint32_t)Packed;
 
     if (Adapter == NULL ||
-        (Packed & AGXW_LEGACY_NOTIFICATION_VALID) == 0u)
+        (Packed & AGXW_SCHEDULER_NOTIFICATION_VALID) == 0u)
         return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(&data, sizeof(data));
-    if ((Packed & AGXW_LEGACY_NOTIFICATION_FAULT) == 0u) {
+    if ((Packed & AGXW_SCHEDULER_NOTIFICATION_FAULT) == 0u) {
         data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
         data.DmaCompleted.SubmissionFenceId = fence_id;
         data.DmaCompleted.NodeOrdinal = 0u;
@@ -997,6 +1129,7 @@ VOID AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter)
 {
     uint64_t packed;
     BOOLEAN notified = FALSE;
+    BOOLEAN retained_paging;
 
     /* The legacy FIFO is a dxgkrnl scheduler channel, not an ASC mailbox.
      * TDR abandonment drains the old epoch before firmware quiescence becomes
@@ -1007,6 +1140,19 @@ VOID AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter)
     if (InterlockedCompareExchange(
             &Adapter->LegacySchedulerDrainOwner, 1, 0) != 0)
         return;
+    /* Reset owns every queued nonpaging fence in the old hardware epoch.
+     * Remove those before the first post-quiesce callback, while retaining
+     * CPU-completed paging terminals even when abandonment was deferred by a
+     * callback that was already in flight. */
+    if (InterlockedCompareExchange(
+            &Adapter->MailboxQuiescing, 0, 0) != 0 &&
+        !AgxwLegacyNotificationRetainPagingOwned(
+            Adapter, &retained_paging)) {
+        (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
+        (void)InterlockedExchange(
+            &Adapter->LegacySchedulerDrainOwner, 0);
+        return;
+    }
 drain_owned:
     while (AgxwLegacyNotificationPeek(Adapter, &packed)) {
         if (!NT_SUCCESS(AgxwLegacyNotificationTry(Adapter, packed)))
@@ -1018,8 +1164,11 @@ drain_owned:
         /* VA-interlock triage census: this is the exact point a paging
          * packet's DMA_COMPLETED (or fault terminal) was accepted by
          * dxgkrnl -- or subsumed by a newer LastCompletedFence. */
-        (void)InterlockedIncrement(&Adapter->VaDiagPagingCompletedCount);
-        (void)InterlockedExchange(&Adapter->VaDiagDirty, 1);
+        if (agxw_scheduler_notification_is_paging(packed)) {
+            (void)InterlockedIncrement(
+                &Adapter->VaDiagPagingCompletedCount);
+            (void)InterlockedExchange(&Adapter->VaDiagDirty, 1);
+        }
         notified = TRUE;
     }
     (void)InterlockedExchange(&Adapter->LegacySchedulerDrainOwner, 0);
@@ -1041,7 +1190,9 @@ static BOOLEAN AgxwPreemptNotificationEnqueue(
     if (Adapter == NULL)
         return FALSE;
     KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
-    if (Adapter->PreemptNotificationCount <
+    if (InterlockedCompareExchange(
+            &Adapter->MailboxQuiescing, 0, 0) == 0 &&
+        Adapter->PreemptNotificationCount <
         AGXW_LEGACY_NOTIFICATION_CAPACITY) {
         Adapter->PreemptNotifications[
             Adapter->PreemptNotificationTail] = PreemptionFenceId;
@@ -1178,21 +1329,37 @@ _Use_decl_annotations_
 NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
     PAGXW_ADAPTER Adapter)
 {
+    BOOLEAN firmware_halted;
+    BOOLEAN physical_stop;
     LONG accepted;
     int result;
 
     /* This is not a scheduler completion path. dxgkrnl's TDR reset owns and
-     * discards the old fence state. It is legal only after physical ASC STOP
-     * proves firmware can no longer observe or mutate submission state. Keep
-     * InitdataPublished live until operation pending_submissions is released. */
-    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+     * discards the old fence state. It is legal only after either physical
+     * ASC STOP or a fresh firmware-halted boundary proves firmware cannot
+     * mutate submission state. Keep InitdataPublished live until operation
+     * pending_submissions is released. */
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_DEVICE_BUSY;
+    physical_stop =
+        InterlockedCompareExchange(
+            &Adapter->TdrDmaQuiesced, 0, 0) != 0 &&
+        !Adapter->AscCpuStarted && !Adapter->FirmwareBooted &&
+        !ntasi_asc_cpu_running(&Adapter->AscTransport);
+    firmware_halted =
+        InterlockedCompareExchange(
+            &Adapter->TdrFirmwareHalted, 0, 0) != 0 &&
+        InterlockedCompareExchange(
+            &Adapter->TdrDmaQuiesced, 0, 0) == 0 &&
+        Adapter->AscCpuStarted &&
+        ntasi_asc_cpu_running(&Adapter->AscTransport) &&
+        Adapter->FirmwareState.started != 0u &&
+        Adapter->PowerDomainsAcquired && Adapter->GpuPower.active;
+    if (
         InterlockedCompareExchange(
             &Adapter->MailboxQuiescing, 0, 0) == 0 ||
-        InterlockedCompareExchange(
-            &Adapter->TdrDmaQuiesced, 0, 0) == 0 ||
-        Adapter->AscCpuStarted || Adapter->FirmwareBooted ||
+        (!physical_stop && !firmware_halted) ||
         !Adapter->InitdataPublished ||
-        ntasi_asc_cpu_running(&Adapter->AscTransport) ||
         InterlockedCompareExchange(
             &Adapter->SubmissionPublicationInFlight, 0, 0) != 0 ||
         InterlockedCompareExchange(
@@ -1220,6 +1387,10 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
             break;
         if (result != AGXW_COMPLETION_OK)
             return STATUS_DEVICE_HARDWARE_ERROR;
+        status = AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
+            Adapter, notification.token, FALSE);
+        if (!NT_SUCCESS(status))
+            return status;
         result = AgxwQueueCompletionNotificationCommitLocked(
             Adapter, &Adapter->CompletionStore, &notification);
         if (result != AGXW_COMPLETION_OK)
@@ -1240,19 +1411,28 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
             &Adapter->AcceptedSubmissionCount, 0, 0) != 0)
         return STATUS_DEVICE_HARDWARE_ERROR;
 
-    /* No retry source may survive the reset fence epoch. MailboxQuiescing
-     * disables new drain attempts; the zero drain-owner preflight above
-     * excludes an already executing NotifyInterrupt callback. */
+    /* A reset discards old hardware/present/preempt fence state, but not a
+     * CPU-completed VidMm paging terminal. RestoreFromPurge is allowed to
+     * submit those while firmware remains quiesced and cannot reach
+     * RestartFromTimeout until they complete. Claim the drain owner across
+     * compaction so a synchronized callback cannot peek the old head while
+     * this code moves it. The ring lock serializes a concurrent enqueue on
+     * either side of the filter. */
     {
         KIRQL old_irql;
+        BOOLEAN retained_paging;
 
+        if (InterlockedCompareExchange(
+                &Adapter->LegacySchedulerDrainOwner, 1, 0) != 0)
+            return STATUS_DEVICE_BUSY;
+
+        if (!AgxwLegacyNotificationRetainPagingOwned(
+                Adapter, &retained_paging)) {
+            (void)InterlockedExchange(
+                &Adapter->LegacySchedulerDrainOwner, 0);
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
         KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
-        RtlZeroMemory(
-            Adapter->LegacySchedulerNotifications,
-            sizeof(Adapter->LegacySchedulerNotifications));
-        Adapter->LegacySchedulerHead = 0u;
-        Adapter->LegacySchedulerTail = 0u;
-        Adapter->LegacySchedulerCount = 0u;
         RtlZeroMemory(
             Adapter->PreemptNotifications,
             sizeof(Adapter->PreemptNotifications));
@@ -1260,12 +1440,16 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
         Adapter->PreemptNotificationTail = 0u;
         Adapter->PreemptNotificationCount = 0u;
         KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
+        (void)InterlockedExchange(
+            &Adapter->LegacySchedulerDrainOwner, 0);
+        KeMemoryBarrier();
+        if (retained_paging)
+            (void)AgxwCompletionArmDeferred(Adapter);
     }
     RtlZeroMemory(
         &Adapter->CompletionTransaction,
         sizeof(Adapter->CompletionTransaction));
     agxw_completion_store_init(&Adapter->CompletionStore);
-    AgxwReleaseAllocationShadowSubmission(Adapter);
     return STATUS_SUCCESS;
 }
 
@@ -1312,7 +1496,6 @@ NTSTATUS AgxwSubmitCommand(
     uint64_t context = 0u;
     uint64_t dma_va = 0u;
     uint64_t physical = 0u;
-    uint64_t packed;
     BOOLEAN valid_paging;
     BOOLEAN valid_present;
 
@@ -1389,10 +1572,13 @@ NTSTATUS AgxwSubmitCommand(
                     pSubmitCommand->EngineOrdinal == 0u &&
                     pSubmitCommand->DmaBufferSubmissionStartOffset ==
                         pSubmitCommand->DmaBufferSubmissionEndOffset;
-    packed = AgxwLegacyNotificationPack(
-        pSubmitCommand->SubmissionFenceId,
-        !(valid_paging || valid_present));
-    if (!AgxwLegacyNotificationEnqueue(adapter, packed)) {
+    if (!(pSubmitCommand->Flags.Paging
+              ? AgxwCompletionEnqueuePagingFence(
+                    adapter, pSubmitCommand->SubmissionFenceId,
+                    !valid_paging)
+              : AgxwCompletionEnqueueImmediateFence(
+                    adapter, pSubmitCommand->SubmissionFenceId,
+                    !valid_present))) {
         /* The preallocated FIFO is sized to the scheduler submission ledger.
          * Exhaustion means dxgkrnl issued more unacknowledged paging packets
          * than the adapter can own. Preserve the older fences and fail-stop;
@@ -1401,9 +1587,6 @@ NTSTATUS AgxwSubmitCommand(
         (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
         return STATUS_SUCCESS;
     }
-    /* Match the virtual paging path: completion must remain asynchronous to
-     * the submission callback and to any post-submit fence attachment. */
-    (void)AgxwCompletionArmDeferred(adapter);
     return STATUS_SUCCESS;
 }
 

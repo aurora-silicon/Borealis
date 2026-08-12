@@ -3,6 +3,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 
+static HANDLE output_file = INVALID_HANDLE_VALUE;
+
 static void out(const char *text)
 {
     DWORD written;
@@ -10,6 +12,9 @@ static void out(const char *text)
 
     if (handle != INVALID_HANDLE_VALUE && handle != NULL) {
         (void)WriteFile(handle, text, lstrlenA(text), &written, NULL);
+    }
+    if (output_file != INVALID_HANDLE_VALUE) {
+        (void)WriteFile(output_file, text, lstrlenA(text), &written, NULL);
     }
 }
 
@@ -161,7 +166,14 @@ done:
 
 void mainCRTStartup(void)
 {
+    output_file = CreateFileW(
+        L"C:\\NTASI\\agxw-display-config-probe.txt", GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, NULL);
     probe(QDC_ONLY_ACTIVE_PATHS);
     probe(QDC_ALL_PATHS);
+    if (output_file != INVALID_HANDLE_VALUE) {
+        CloseHandle(output_file);
+    }
     ExitProcess(0);
 }

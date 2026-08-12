@@ -215,6 +215,10 @@ struct observer {
     uint32_t in_len;
     int decline;
     uint8_t saw_zeroed_reply;
+    struct fake_mailbox *fake;
+    uint64_t now_us;
+    uint32_t pump_count;
+    uint32_t init_after_pumps;
 };
 
 static int observe(void *opaque, const char tag[4], const uint8_t *input,
@@ -259,11 +263,26 @@ struct fixture {
 
 static int fixture_pump(void *opaque)
 {
-    (void)opaque;
+    struct observer *observer = opaque;
+
+    observer->now_us += ASI_DCP_DCPEP_WAIT_INTERVAL_US;
+    observer->pump_count++;
+    if (observer->init_after_pumps != 0 &&
+        observer->pump_count == observer->init_after_pumps) {
+        enqueue(observer->fake, ASI_DCPEP_ENDPOINT,
+                asi_dcpep_msg_init_complete());
+    }
     return 0;
 }
 
-static void fixture_start(struct fixture *f, int install_callback)
+static uint64_t fixture_now_us(void *opaque)
+{
+    struct observer *observer = opaque;
+
+    return observer->now_us;
+}
+
+static void fixture_prepare(struct fixture *f, int install_callback)
 {
     struct asi_dcp_dcpep_runtime_ops ops;
 
@@ -274,6 +293,8 @@ static void fixture_start(struct fixture *f, int install_callback)
     memset(&ops, 0, sizeof(ops));
     ops.pump = fixture_pump;
     ops.callback = install_callback ? observe : NULL;
+    ops.now_us = fixture_now_us;
+    f->observer.fake = &f->fake;
 
     prepare_boot(&f->fake);
     check(ntasi_asc_init(&f->asc, &g_asc_ops, &f->fake, 64) == 0, "ASC init");
@@ -288,6 +309,11 @@ static void fixture_start(struct fixture *f, int install_callback)
                                      &ops, &f->observer) ==
               ASI_DCP_DCPEP_RUNTIME_OK,
           "dcpep runtime init");
+}
+
+static void fixture_start(struct fixture *f, int install_callback)
+{
+    fixture_prepare(f, install_callback);
 
     enqueue(&f->fake, ASI_DCPEP_ENDPOINT, asi_dcpep_msg_init_complete());
     check(asi_dcp_dcpep_runtime_initialize(&f->dcpep) ==
@@ -503,6 +529,8 @@ static void test_callback_before_init_complete(void)
     memset(&ops, 0, sizeof(ops));
     ops.pump = fixture_pump;
     ops.callback = observe;
+    ops.now_us = fixture_now_us;
+    observer.fake = &fake;
 
     prepare_boot(&fake);
     check(ntasi_asc_init(&asc, &g_asc_ops, &fake, 64) == 0, "ASC init");
@@ -534,6 +562,49 @@ static void test_callback_before_init_complete(void)
 
     asi_dcp_dcpep_runtime_stop(&dcpep);
     free(shmem);
+}
+
+/* START_ENDPOINT is fire-and-forget.  A healthy DCP that publishes
+ * InitComplete after 410 ms and 4100 empty polls must survive.  This is both
+ * later than the former ~4 ms Windows budget and beyond its hard 4096-poll
+ * cap, so restoring either old condition makes the test fail. */
+static void test_delayed_init_complete_uses_elapsed_deadline(void)
+{
+    struct fixture f;
+
+    fixture_prepare(&f, 0);
+    f.observer.init_after_pumps = 4100u;
+
+    check(asi_dcp_dcpep_runtime_initialize(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "InitComplete later than the old four-millisecond budget succeeds");
+    check(f.dcpep.initialized == 1, "delayed InitComplete initializes runtime");
+    check(f.dcpep.init_elapsed_us == 410000u &&
+              f.dcpep.init_elapsed_us > 4096u,
+          "initialization is governed by measured elapsed time");
+    check(f.observer.pump_count == 4100u,
+          "fake endpoint became ready after 4100 bounded waits");
+    fixture_stop(&f);
+}
+
+/* The larger readiness window must remain a hard bound.  Fake monotonic time
+ * makes this deterministic and fast under both native and sanitizers. */
+static void test_init_complete_timeout_is_bounded(void)
+{
+    struct fixture f;
+
+    fixture_prepare(&f, 0);
+    check(asi_dcp_dcpep_runtime_initialize(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT,
+          "missing InitComplete reaches the elapsed-time deadline");
+    check(f.dcpep.initialized == 0, "timeout does not publish initialized");
+    check(f.dcpep.init_elapsed_us == ASI_DCP_DCPEP_INIT_TIMEOUT_US,
+          "timeout records the exact 500-ms budget");
+    check(f.observer.pump_count ==
+              ASI_DCP_DCPEP_INIT_TIMEOUT_US /
+                  ASI_DCP_DCPEP_WAIT_INTERVAL_US,
+          "timeout performs only the bounded number of waits");
+    fixture_stop(&f);
 }
 
 /* A malformed callback frame is a protocol error, not something to ack. */
@@ -588,6 +659,8 @@ static void test_foreign_endpoint_is_ignored_not_fatal(void)
 
 int main(void)
 {
+    test_delayed_init_complete_uses_elapsed_deadline();
+    test_init_complete_timeout_is_bounded();
     test_swap_complete_interleaved_with_call();
     test_foreign_endpoint_is_ignored_not_fatal();
     test_unmodelled_callback_is_still_acknowledged();

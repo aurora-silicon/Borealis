@@ -1,0 +1,166 @@
+From f1738e1a87145a611d62692a3536419d6d8062f3 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Wed, 12 Aug 2026 05:33:52 -0400
+Subject: [PATCH] hk: honor exact Aurora scanout row pitch
+
+Aurora's direct DCP scanout consumes tightly packed BGRA rows, while AIL's
+ordinary linear-image policy rounds rows to a 128-byte cacheline. Consume a
+versioned private pNext record from the matching DXVK UMD before generic
+Vulkan initialization and force the exact row pitch only after validating the
+single-mip, single-layer, single-sample, 2D BGRA render-target contract. The
+requested pitch must be both tight and 16-byte aligned, as required by AGX
+descriptors. All ordinary Vulkan layouts retain the default AIL policy.
+---
+ src/asahi/vulkan/hk_aurora_scanout.h | 33 ++++++++++++
+ src/asahi/vulkan/hk_image.c          | 75 +++++++++++++++++++++++++++-
+ 2 files changed, 107 insertions(+), 1 deletion(-)
+ create mode 100644 src/asahi/vulkan/hk_aurora_scanout.h
+
+diff --git a/src/asahi/vulkan/hk_aurora_scanout.h b/src/asahi/vulkan/hk_aurora_scanout.h
+new file mode 100644
+index 0000000..3f1d712
+--- /dev/null
++++ b/src/asahi/vulkan/hk_aurora_scanout.h
+@@ -0,0 +1,33 @@
++/*
++ * Copyright 2026 Aurora Silicon
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef HK_AURORA_SCANOUT_H
++#define HK_AURORA_SCANOUT_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* Private pNext ABI shared with Aurora's renamed DXVK UMD build. */
++#define HK_AURORA_TIGHT_LINEAR_IMAGE_STYPE UINT32_C(0x7ff84158)
++#define HK_AURORA_TIGHT_LINEAR_IMAGE_VERSION UINT32_C(1)
++
++static inline bool
++hk_aurora_tight_linear_stride(uint32_t width_px, uint32_t bytes_per_pixel,
++                              uint64_t requested_stride_B,
++                              uint32_t *stride_B_out)
++{
++   const uint64_t tight_stride_B =
++      (uint64_t)width_px * (uint64_t)bytes_per_pixel;
++
++   if (stride_B_out == NULL || width_px == 0 || bytes_per_pixel == 0 ||
++       requested_stride_B != tight_stride_B ||
++       requested_stride_B > UINT32_MAX || (requested_stride_B & 15u) != 0)
++      return false;
++
++   *stride_B_out = (uint32_t)requested_stride_B;
++   return true;
++}
++
++#endif
+diff --git a/src/asahi/vulkan/hk_image.c b/src/asahi/vulkan/hk_image.c
+index 71c5f46..748008e 100644
+--- a/src/asahi/vulkan/hk_image.c
++++ b/src/asahi/vulkan/hk_image.c
+@@ -15,6 +15,7 @@
+ #include "vulkan/vulkan_core.h"
+ 
+ #include "agx_bo.h"
++#include "hk_aurora_scanout.h"
+ #include "hk_buffer.h"
+ #include "hk_device.h"
+ #include "hk_device_memory.h"
+@@ -34,6 +35,59 @@
+  */
+ #define HK_SPARSE_ALIGN_B 65536
+ 
++struct hk_aurora_tight_linear_image_create_info {
++   VkStructureType sType;
++   const void *pNext;
++   uint32_t version;
++   uint32_t flags;
++   VkDeviceSize row_pitch_B;
++};
++
++static const struct hk_aurora_tight_linear_image_create_info *
++hk_get_aurora_tight_linear_info(const void *pNext)
++{
++   const VkBaseInStructure *ext = pNext;
++
++   if (ext != NULL &&
++       (uint32_t)ext->sType == HK_AURORA_TIGHT_LINEAR_IMAGE_STYPE)
++      return (const struct hk_aurora_tight_linear_image_create_info *)ext;
++
++   return NULL;
++}
++
++static VkResult
++hk_validate_aurora_tight_linear_info(
++   struct hk_device *dev, const VkImageCreateInfo *info,
++   const struct hk_aurora_tight_linear_image_create_info *aurora,
++   uint32_t *stride_B_out)
++{
++   const VkImageCreateFlags allowed_flags =
++      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
++   const VkImageUsageFlags allowed_usage =
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++   const bool bgra = info->format == VK_FORMAT_B8G8R8A8_UNORM ||
++                     info->format == VK_FORMAT_B8G8R8A8_SRGB;
++
++   if (aurora->version != HK_AURORA_TIGHT_LINEAR_IMAGE_VERSION ||
++       aurora->flags != 0 || info->tiling != VK_IMAGE_TILING_LINEAR ||
++       info->imageType != VK_IMAGE_TYPE_2D || !bgra ||
++       info->extent.width == 0 || info->extent.height == 0 ||
++       info->extent.depth != 1 || info->mipLevels != 1 ||
++       info->arrayLayers != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT ||
++       (info->flags & ~allowed_flags) != 0 ||
++       (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0 ||
++       (info->usage & ~allowed_usage) != 0 ||
++       info->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
++       info->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
++       !hk_aurora_tight_linear_stride(info->extent.width, 4,
++                                      aurora->row_pitch_B, stride_B_out))
++      return vk_errorf(dev, VK_ERROR_FORMAT_NOT_SUPPORTED,
++                       "invalid Aurora tight-linear scanout image");
++
++   return VK_SUCCESS;
++}
++
+ static VkFormatFeatureFlags2
+ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
+                                    VkFormat vk_format, VkImageTiling tiling)
+@@ -808,6 +862,25 @@ static VkResult
+ hk_image_init(struct hk_device *dev, struct hk_image *image,
+               const VkImageCreateInfo *pCreateInfo)
+ {
++   const struct hk_aurora_tight_linear_image_create_info *aurora =
++      hk_get_aurora_tight_linear_info(pCreateInfo->pNext);
++   VkImageCreateInfo common_info;
++   uint32_t aurora_stride_B = 0;
++
++   /* Consume and validate the private record before the common image runtime
++    * sees the chain. The contract is deliberately narrower than Vulkan's
++    * ordinary linear-image rules and never changes their layout policy. */
++   if (aurora != NULL) {
++      VkResult result = hk_validate_aurora_tight_linear_info(
++         dev, pCreateInfo, aurora, &aurora_stride_B);
++      if (result != VK_SUCCESS)
++         return result;
++
++      common_info = *pCreateInfo;
++      common_info.pNext = aurora->pNext;
++      pCreateInfo = &common_info;
++   }
++
+    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+ 
+    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+@@ -900,7 +973,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
+       const uint8_t height_scale =
+          ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[1] : 1;
+ 
+-      uint32_t linear_stride_B = 0;
++      uint32_t linear_stride_B = aurora_stride_B;
+       if (mod_explicit_info && drm_format_mod == DRM_FORMAT_MOD_LINEAR)
+          linear_stride_B = mod_explicit_info->pPlaneLayouts[plane].rowPitch;
+ 
+-- 
+2.54.0 (Apple Git-156)

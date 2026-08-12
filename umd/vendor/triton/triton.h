@@ -298,6 +298,14 @@ typedef struct TRITON_RESOURCE {
     SIZE_T                 PresentAllocationSize;
     BOOL                   UsesCpuPresentCopy;
 
+    /* TRUE only when pResource is the Honeykrisp image imported directly
+     * over hKMAllocation with a Vulkan linear subresource whose offset is
+     * zero and whose row pitch is exactly Width*4. Such a resource needs no
+     * CPU staging copy, but Present must wait for its producer fence until
+     * the KMD accepts an explicit render-completion dependency. */
+    BOOL                   IsLinearScanout;
+    SIZE_T                 ScanoutRowPitch;
+
     /* Head of the intrusive list of live views wrapping this resource. */
     TRITON_VIEWLINK       *pViewList;
 } TRITON_RESOURCE, *PTRITON_RESOURCE;

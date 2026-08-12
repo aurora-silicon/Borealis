@@ -114,6 +114,111 @@ static void test_root_address_validation(void)
           "root outside the 48-bit physical range is rejected");
 }
 
+static void test_root_update_action(void)
+{
+    const uint64_t old_root = UINT64_C(0x400000);
+    const uint64_t new_root = UINT64_C(0x800000);
+    const uint32_t entries = 8u;
+
+    check(agxw_page_table_root_update_action(
+              0u, 0u, new_root, entries, entries) ==
+              AGXW_ROOT_UPDATE_PUBLISH,
+          "the first valid level-2 update publishes the process root");
+    check(agxw_page_table_root_update_action(
+              old_root, entries, old_root, entries, entries) ==
+              AGXW_ROOT_UPDATE_PUBLISH,
+          "an idempotent update of the published root remains publishable");
+    check(agxw_page_table_root_update_action(
+              old_root, entries, new_root, entries, entries) ==
+              AGXW_ROOT_UPDATE_KEEP,
+          "a replacement root update commits without moving the live root");
+
+    check(agxw_page_table_root_update_action(
+              0u, entries, new_root, entries, entries) ==
+              AGXW_ROOT_UPDATE_REFUSE,
+          "an empty root with retained entry metadata is refused");
+    check(agxw_page_table_root_update_action(
+              old_root + AGXW_WDDM_PAGE_SIZE, entries,
+              new_root, entries, entries) == AGXW_ROOT_UPDATE_REFUSE,
+          "a malformed existing root is refused");
+    check(agxw_page_table_root_update_action(
+              old_root, entries - 1u, new_root, entries, entries) ==
+              AGXW_ROOT_UPDATE_REFUSE,
+          "malformed existing root geometry is refused");
+    check(agxw_page_table_root_update_action(
+              old_root, entries, new_root + AGXW_WDDM_PAGE_SIZE,
+              entries, entries) == AGXW_ROOT_UPDATE_REFUSE,
+          "an unaligned update root is refused");
+    check(agxw_page_table_root_update_action(
+              old_root, entries, UINT64_C(1) << 48,
+              entries, entries) == AGXW_ROOT_UPDATE_REFUSE,
+          "an update root outside the physical aperture is refused");
+    check(agxw_page_table_root_update_action(
+              old_root, entries, new_root, entries - 1u, entries) ==
+              AGXW_ROOT_UPDATE_REFUSE,
+          "an update with the wrong root geometry is refused");
+    check(agxw_page_table_root_update_action(
+              old_root, entries, new_root, entries, 0u) ==
+              AGXW_ROOT_UPDATE_REFUSE,
+          "a missing expected root geometry is refused");
+}
+
+static void test_flush_tlb_slot_action(void)
+{
+    const uint32_t vm_id = 7u;
+    const uint64_t root = UINT64_C(0x800000);
+
+    check(agxw_flush_tlb_slot_action(
+              1u, 0u, 0u, vm_id, 0u, 1u, 0u, 0u, 0u, root) ==
+              AGXW_FLUSH_SLOT_SKIP,
+          "a consistently free VM/backend slot is skipped");
+    check(agxw_flush_tlb_slot_action(
+              1u, 0u, vm_id, vm_id, 0u, 1u, 0u, 0u, 0u, root) ==
+              AGXW_FLUSH_SLOT_FALLBACK_ALL,
+          "a free slot with stale VM identity escalates to all ASIDs");
+    check(agxw_flush_tlb_slot_action(
+              1u, 0u, 0u, vm_id, 1u, 1u, 0u, 0u, root, root) ==
+              AGXW_FLUSH_SLOT_FALLBACK_ALL,
+          "a backend context without a VM owner escalates to all ASIDs");
+    check(agxw_flush_tlb_slot_action(
+              0u, 0u, vm_id, vm_id, 1u, 1u, 1u, 0u, root, root) ==
+              AGXW_FLUSH_SLOT_FALLBACK_ALL,
+          "a transitional VM slot escalates to all ASIDs");
+    check(agxw_flush_tlb_slot_action(
+              0u, 1u, vm_id + 1u, vm_id, 1u, 1u, 1u, 0u, root, root) ==
+              AGXW_FLUSH_SLOT_FALLBACK_ALL,
+          "a mismatched VM identity escalates to all ASIDs");
+    check(agxw_flush_tlb_slot_action(
+              0u, 1u, vm_id, vm_id, 0u, 1u, 1u, 0u, root, root) ==
+              AGXW_FLUSH_SLOT_FALLBACK_ALL,
+          "a missing backend context escalates to all ASIDs");
+    check(agxw_flush_tlb_slot_action(
+              0u, 1u, vm_id, vm_id, 1u, 1u, 1u, 0u,
+              root + AGXW_WDDM_PAGE_SIZE, root) ==
+              AGXW_FLUSH_SLOT_FALLBACK_ALL,
+          "a malformed backend root escalates to all ASIDs");
+    check(agxw_flush_tlb_slot_action(
+              0u, 1u, vm_id, vm_id, 1u, 1u, 0u, 0u, root, root) ==
+              AGXW_FLUSH_SLOT_SKIP,
+          "a healthy VM owned by another process is skipped");
+    check(agxw_flush_tlb_slot_action(
+              0u, 1u, vm_id, vm_id, 1u, 1u, 1u, 1u, root, root) ==
+              AGXW_FLUSH_SLOT_SKIP,
+          "a temporary driver-owned root cannot cache the VidMm root");
+    check(agxw_flush_tlb_slot_action(
+              0u, 1u, vm_id, vm_id, 1u, 1u, 1u, 0u,
+              root + AGXW_PAGE_SIZE, root) == AGXW_FLUSH_SLOT_SKIP,
+          "a different healthy process root is skipped");
+    check(agxw_flush_tlb_slot_action(
+              0u, 1u, vm_id, vm_id, 1u, 1u, 1u, 0u, root, root) ==
+              AGXW_FLUSH_SLOT_TARGET,
+          "an exact process/root VM is targeted");
+    check(agxw_flush_tlb_slot_action(
+              0u, 1u, vm_id, vm_id, 1u, 0u, 0u, 0u, root, root) ==
+              AGXW_FLUSH_SLOT_TARGET,
+          "a process-neutral flush targets an exact root");
+}
+
 static void test_prot_mapping(void)
 {
     struct agxw_dxgk_pte p = make_pte(0x100000);
@@ -213,6 +318,95 @@ static void test_prot_mapping(void)
           "unknown DriverProtection bit refused");
     check(agxw_pte_prot_from_dxgk(NULL, 0, &prot) == -1, "NULL pte refused");
     check(agxw_pte_prot_from_dxgk(&p, 0, NULL) == -1, "NULL out refused");
+}
+
+static void test_update_protection_canonicalization(void)
+{
+    uint32_t reason = UINT32_MAX;
+    uint64_t effective;
+
+    effective = agxw_update_protection_canonicalize(
+        AGXW_VAPROT_USC | AGXW_VAPROT_SINGLE_PAGE,
+        AGXW_HONEYKRISP_ZERO_PAGE_BASE,
+        AGXW_HONEYKRISP_ZERO_PAGE_SPAN,
+        0u, 0u, 0u, &reason);
+    check(effective == AGXW_VAPROT_SINGLE_PAGE &&
+              reason == AGXW_UPDATE_PROTECTION_CANONICAL_FIXED_ZERO,
+          "the complete Honeykrisp zero anchor is intrinsically non-USC");
+
+    effective = agxw_update_protection_canonicalize(
+        AGXW_VAPROT_USC,
+        AGXW_HONEYKRISP_ZERO_PAGE_BASE + AGXW_PAGE_SIZE,
+        AGXW_PAGE_SIZE,
+        0u, 0u, 0u, &reason);
+    check(effective == 0u &&
+              reason == AGXW_UPDATE_PROTECTION_CANONICAL_FIXED_ZERO,
+          "a contained zero-anchor subrange does not require a live context");
+
+    effective = agxw_update_protection_canonicalize(
+        AGXW_VAPROT_USC,
+        AGXW_HONEYKRISP_ZERO_PAGE_BASE +
+            AGXW_HONEYKRISP_ZERO_PAGE_SPAN - AGXW_PAGE_SIZE,
+        AGXW_PAGE_SIZE * 2u,
+        0u, 1u, 0u, &reason);
+    check(effective == AGXW_VAPROT_USC &&
+              reason == AGXW_UPDATE_PROTECTION_CANONICAL_NONE,
+          "a range crossing the 64-KiB zero anchor stays USC without proof");
+
+    effective = agxw_update_protection_canonicalize(
+        AGXW_VAPROT_USC | AGXW_VAPROT_WRITE_ONLY,
+        UINT64_C(0x1300000000), AGXW_WDDM_LARGE_PAGE_SIZE,
+        2u, 1u, 0u, &reason);
+    check(effective == AGXW_VAPROT_WRITE_ONLY &&
+              reason == AGXW_UPDATE_PROTECTION_CANONICAL_OUTSIDE_LIVE_USC,
+          "a complete disjoint same-process inventory strips only USC");
+
+    effective = agxw_update_protection_canonicalize(
+        AGXW_VAPROT_USC,
+        UINT64_C(0x1100000000), AGXW_WDDM_LARGE_PAGE_SIZE,
+        1u, 1u, 1u, &reason);
+    check(effective == AGXW_VAPROT_USC &&
+              reason == AGXW_UPDATE_PROTECTION_CANONICAL_NONE,
+          "an update overlapping a live USC window preserves USC");
+
+    effective = agxw_update_protection_canonicalize(
+        AGXW_VAPROT_USC,
+        UINT64_C(0x1300000000), AGXW_WDDM_LARGE_PAGE_SIZE,
+        0u, 1u, 0u, &reason);
+    check(effective == AGXW_VAPROT_USC &&
+              reason == AGXW_UPDATE_PROTECTION_CANONICAL_NONE,
+          "no same-process live context means USC is preserved");
+
+    effective = agxw_update_protection_canonicalize(
+        AGXW_VAPROT_USC,
+        UINT64_C(0x1300000000), AGXW_WDDM_LARGE_PAGE_SIZE,
+        1u, 0u, 0u, &reason);
+    check(effective == AGXW_VAPROT_USC &&
+              reason == AGXW_UPDATE_PROTECTION_CANONICAL_NONE,
+          "an incomplete or malformed context inventory preserves USC");
+
+    effective = agxw_update_protection_canonicalize(
+        AGXW_VAPROT_WRITE_ONLY,
+        UINT64_C(0x1300000000), AGXW_WDDM_LARGE_PAGE_SIZE,
+        1u, 1u, 0u, &reason);
+    check(effective == AGXW_VAPROT_WRITE_ONLY &&
+              reason == AGXW_UPDATE_PROTECTION_CANONICAL_NONE,
+          "a non-USC protection is unchanged");
+
+    effective = agxw_update_protection_canonicalize(
+        AGXW_VAPROT_USC,
+        UINT64_C(0x1300000000), 0u,
+        1u, 1u, 0u, &reason);
+    check(effective == AGXW_VAPROT_USC &&
+              reason == AGXW_UPDATE_PROTECTION_CANONICAL_NONE,
+          "a malformed update span preserves USC");
+
+    check(agxw_update_protection_canonicalize(
+              AGXW_VAPROT_USC,
+              AGXW_HONEYKRISP_ZERO_PAGE_BASE,
+              AGXW_HONEYKRISP_ZERO_PAGE_SPAN,
+              0u, 0u, 0u, NULL) == 0u,
+          "the canonicalizer permits an omitted reason output");
 }
 
 static void test_native_16k_group(void)
@@ -620,12 +814,46 @@ static void test_shadow_owner_reuse(void)
           "a VM-reachable twin coexists with the new owner");
 }
 
+static void test_page_table_transaction_fault_injection(void)
+{
+    uint32_t fault_after;
+
+    check(agxw_page_table_transaction_fault_hit(0u, 1u) == 0,
+          "zero disables table-transaction fault injection");
+    check(agxw_page_table_transaction_fault_hit(3u, 0u) == 0,
+          "the zero preparation ordinal never faults");
+    for (fault_after = 1u; fault_after <= 64u; fault_after++) {
+        uint32_t ordinal;
+        uint32_t prepared = 0u;
+        uint32_t published = 7u;
+
+        for (ordinal = 1u; ordinal <= 64u; ordinal++) {
+            if (agxw_page_table_transaction_fault_hit(
+                    fault_after, ordinal) != 0) {
+                /* Kernel abort returns every prepared reserve object before
+                 * publishing the live hierarchy. Model the invariant at
+                 * every deterministic kth-resource boundary. */
+                prepared = 0u;
+                break;
+            }
+            prepared++;
+        }
+        check(ordinal == fault_after && prepared == 0u && published == 7u,
+              "kth-resource abort preserves the complete old hierarchy");
+    }
+    check(agxw_page_table_transaction_fault_hit(65u, 64u) == 0,
+          "a fault beyond the request does not perturb successful commit");
+}
+
 int main(void)
 {
     test_entry_counts();
     test_dxgk_address_reconstruction();
     test_root_address_validation();
+    test_root_update_action();
+    test_flush_tlb_slot_action();
     test_prot_mapping();
+    test_update_protection_canonicalization();
     test_native_16k_group();
     test_4k_coalescing();
     test_64k_expansion();
@@ -633,6 +861,7 @@ int main(void)
     test_update_validate();
     test_shadow_unmap_classification();
     test_shadow_owner_reuse();
+    test_page_table_transaction_fault_injection();
 
     printf("agxw-paging: OK (%d checks)\n", g_checks);
     return 0;

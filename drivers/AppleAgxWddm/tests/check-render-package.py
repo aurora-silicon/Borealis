@@ -14,6 +14,11 @@ INF = (DRIVER / "AppleAgxWddm.inx").read_text(encoding="utf-8")
 CDF = (DRIVER / "AppleAgxWddm.cdf").read_text(encoding="utf-8")
 BUILDER = (ROOT / "tools/internal/driver/build-apple-agx-wddm-package.sh").read_text()
 VERIFIER = (ROOT / "tools/internal/driver/verify-apple-agx-wddm-package.sh").read_text()
+UMD_BUILDER = (ROOT / "umd/build-macos.sh").read_text()
+DXVK_BUILDER = (ROOT / "gpu/dxvk-port/build-d3d11-windows.sh").read_text()
+DXVK_SYNC_PATCH = (
+    ROOT / "gpu/dxvk-port/patches/0004-windows-lost-wake-fallback.patch"
+).read_text()
 
 BUNDLE = (
     "AuroraD3D11Triton.dll",
@@ -72,9 +77,32 @@ def main() -> None:
                 line.endswith(",%REG_DWORD%,0") for line in active),
             "machine-wide enabled Vulkan ICD registration is absent")
     checks += 1
-    require("0030 through 0055" in BUILDER and
-            "D3DKMT USC W^X path through 0055" in BUILDER,
+    require("0030 through 0060" in BUILDER and
+            "D3DKMT identity/write-set/tight-scanout/USC-guard path through 0060"
+            in BUILDER,
             "package builder does not require the current D3DKMT/AGX patch set")
+    checks += 1
+
+    sync_additions = "\n".join(
+        line[1:] for line in DXVK_SYNC_PATCH.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    )
+    for proof in (
+        "TryAcquireSRWLockExclusive",
+        "TryAcquireSRWLockShared",
+        "TryEnterCriticalSection",
+        "lock.unlock();",
+        "Sleep(1);",
+        "std::chrono::steady_clock",
+    ):
+        require(proof in sync_additions,
+                f"DXVK Windows lost-wake fallback does not contain {proof}")
+        checks += 1
+    require("patch_list=($port/patches/*.patch(N))" in DXVK_BUILDER,
+            "DXVK UMD build does not apply the complete ordered patch set")
+    checks += 1
+    require("0004-windows-lost-wake-fallback.patch" in UMD_BUILDER,
+            "Triton UMD build does not reject a stale DXVK backend")
     checks += 1
 
     manifest = json.loads((DRIVER / "asahi_d3dkmt_icd.json").read_text())

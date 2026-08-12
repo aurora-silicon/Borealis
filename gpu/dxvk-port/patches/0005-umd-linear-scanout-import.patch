@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Tue, 12 Aug 2026 15:30:00 -0400
+Subject: [PATCH] d3d11: support strict linear local-allocation images
+
+Aurora's display scanout interface consumes tightly packed linear BGRA pages.
+The same-process D3DKMT import added for the UMD otherwise creates an optimal
+AGX image, whose tiled bytes cannot be scanned out directly.
+
+Recognize the UMD-private high MiscFlags bit on textures, validate its narrow
+single-subresource shared-image contract, strip it from the public descriptor,
+and force Vulkan linear tiling before image support and layout selection.  The
+caller still verifies the actual Vulkan subresource offset and row pitch, so
+unsupported hardware layouts fail closed and retain the existing staging
+fallback.
+---
+ src/d3d11/d3d11_texture.cpp | 30 +++++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 6f57df7..ca7f97d 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -5,6 +5,9 @@
+ #include "../util/util_win32_compat.h"
+ 
+ namespace dxvk {
++
++  constexpr UINT D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT = 0x40000000u;
++
+   
+   D3D11CommonTexture::D3D11CommonTexture(
+           ID3D11Resource*             pInterface,
+@@ -15,6 +18,26 @@ namespace dxvk {
+           HANDLE                      hSharedHandle)
+   : m_interface(pInterface), m_device(pDevice), m_dimension(Dimension), m_desc(*pDesc),
+     m_11on12(p11on12Info ? *p11on12Info : D3D11_ON_12_RESOURCE_INFO()), m_dxgiUsage(DxgiUsage) {
++    const bool forceLinearExport =
++      (m_desc.MiscFlags & D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT) != 0;
++
++    // Private to Aurora's renamed UMD build. Never expose this bit through
++    // GetDesc/shared metadata, and refuse every shape outside the one-image
++    // scanout contract rather than silently changing an application's image.
++    m_desc.MiscFlags &= ~D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT;
++
++    if (forceLinearExport && (
++        Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
++        m_desc.Usage != D3D11_USAGE_DEFAULT ||
++        m_desc.CPUAccessFlags != 0 ||
++        m_desc.MipLevels != 1 || m_desc.ArraySize != 1 ||
++        m_desc.SampleDesc.Count != 1 || m_desc.SampleDesc.Quality != 0 ||
++        !(m_desc.BindFlags & D3D11_BIND_RENDER_TARGET) ||
++        !(m_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) ||
++        (m_desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
++                             D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))))
++      throw DxvkError("D3D11: Invalid Aurora linear scanout texture");
++
+     DXGI_VK_FORMAT_MODE   formatMode   = GetFormatMode();
+     DXGI_VK_FORMAT_INFO   formatInfo   = m_device->LookupFormat(m_desc.Format, formatMode);
+     DXGI_VK_FORMAT_FAMILY formatFamily = m_device->LookupFamily(m_desc.Format, formatMode);
+@@ -163,7 +185,13 @@ namespace dxvk {
+ 
+     // Some image formats (i.e. the R32G32B32 ones) are
+     // only supported with linear tiling on most GPUs
+-    if (!CheckImageSupport(&imageInfo, VK_IMAGE_TILING_OPTIMAL))
++    if (forceLinearExport) {
++      if (!CheckImageSupport(&imageInfo, VK_IMAGE_TILING_LINEAR))
++        throw DxvkError("D3D11: Aurora linear scanout image is unsupported");
++
++      imageInfo.tiling = VK_IMAGE_TILING_LINEAR;
++    } else if (!CheckImageSupport(&imageInfo, VK_IMAGE_TILING_OPTIMAL)) {
+       imageInfo.tiling = VK_IMAGE_TILING_LINEAR;
++    }
+     
+     // Determine map mode based on our findings
+     VkMemoryPropertyFlags memoryProperties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+-- 
+2.50.1

@@ -48,7 +48,7 @@ for input in $required; do
     [[ -f $input ]] || { print -u2 "missing candidate input: $input"; exit 2; }
 done
 [[ ! -e $output ]] || { print -u2 "refusing to overwrite candidate output: $output"; exit 2; }
-for command_name in wimlib-imagex shasum python3 hdiutil; do
+for command_name in wimlib-imagex hivexsh shasum python3 hdiutil; do
     command -v $command_name >/dev/null || { print -u2 "$command_name is required"; exit 2; }
 done
 [[ -n $signer && -x $signer ]] || { print -u2 'missing osslsigncode'; exit 2; }
@@ -178,6 +178,38 @@ bcd_device=
 }
 
 cp -c "$base_wim" "$boot_wim"
+
+# Boot this recovery environment through the exact same candidate HAL that it
+# is about to install offline.  The base WIM intentionally has no Apple AIC
+# OSEDB binding, so merely carrying the DLL as a payload would leave WinPE on
+# its fallback interrupt path.  Bind the signed candidate into the boot image
+# and verify the offline hive before adding either file to the WIM.
+wimlib-imagex extract "$boot_wim" 2 Windows/System32/config/SYSTEM \
+    --preserve-dir-structure --dest-dir="$output/runtime" >/dev/null
+system_hive=$output/runtime/Windows/System32/config/SYSTEM
+if printf 'cd \\ControlSet001\\Control\\OSExtensionDatabase\\VEN_APPL&DEV_0008\nquit\n' | \
+    hivexsh "$system_hive" >/dev/null 2>&1; then
+    print -u2 'base WinPE unexpectedly already contains the Apple AIC OSEDB key'
+    exit 3
+fi
+hive_commands=$output/runtime/bind-aic-halext.hivex
+{
+    print -r -- 'cd \ControlSet001\Control\OSExtensionDatabase'
+    print -r -- 'add VEN_APPL&DEV_0008'
+    print -r -- 'cd VEN_APPL&DEV_0008'
+    print -r -- 'setval 1'
+    print -r -- 'HALExtension'
+    print -r -- 'string:HalExtAppleInterruptController.dll'
+    print -r -- 'commit'
+    print -r -- 'quit'
+} >"$hive_commands"
+hivexsh -w -f "$hive_commands" "$system_hive"
+hive_binding=$(printf 'cd \\ControlSet001\\Control\\OSExtensionDatabase\\VEN_APPL&DEV_0008\nlsval HALExtension\nquit\n' | \
+    hivexsh "$system_hive")
+[[ $hive_binding == 'HalExtAppleInterruptController.dll' ]] || {
+    print -u2 "candidate WinPE OSEDB readback mismatch: $hive_binding"; exit 3
+}
+
 perl -pe 's/\r?\n/\r\n/g' "$action" \
     > "$output/runtime/aic-hal-candidate-install.cmd"
 perl -pe 's/\r?\n/\r\n/g' "$shell" > "$output/runtime/winpeshl.ini"
@@ -210,6 +242,8 @@ manifest=$output/runtime/NTASI-AIC-CANDIDATE.TAG
 
 wim_commands=$output/wim-update.txt
 {
+    print -r -- "add '$candidate_hal' '\\Windows\\System32\\HalExtAppleInterruptController.dll'"
+    print -r -- "add '$system_hive' '\\Windows\\System32\\config\\SYSTEM'"
     print -r -- "add '$output/runtime/aic-hal-candidate-install.cmd' '\\Windows\\System32\\aic-hal-candidate-install.cmd'"
     print -r -- "add '$output/runtime/winpeshl.ini' '\\Windows\\System32\\winpeshl.ini'"
     print -r -- "add '$output/runtime/certutil.exe' '\\Windows\\System32\\certutil.exe'"
@@ -226,6 +260,8 @@ wimlib-imagex verify "$boot_wim" > "$output/wim-verify.txt"
 verify=$output/wim-readback
 mkdir -p "$verify"
 wimlib-imagex extract "$boot_wim" 2 \
+    Windows/System32/HalExtAppleInterruptController.dll \
+    Windows/System32/config/SYSTEM \
     Windows/System32/aic-hal-candidate-install.cmd \
     Windows/System32/winpeshl.ini Windows/System32/certutil.exe \
     NTASI-AIC-CANDIDATE.TAG \
@@ -242,6 +278,13 @@ wimlib-imagex extract "$boot_wim" 2 \
     --preserve-dir-structure --dest-dir="$verify" >/dev/null
 cmp -s "$verify/Windows/System32/aic-hal-candidate-install.cmd" \
     "$output/runtime/aic-hal-candidate-install.cmd"
+cmp -s "$verify/Windows/System32/HalExtAppleInterruptController.dll" "$candidate_hal"
+cmp -s "$verify/Windows/System32/config/SYSTEM" "$system_hive"
+readback_hive_binding=$(printf 'cd \\ControlSet001\\Control\\OSExtensionDatabase\\VEN_APPL&DEV_0008\nlsval HALExtension\nquit\n' | \
+    hivexsh "$verify/Windows/System32/config/SYSTEM")
+[[ $readback_hive_binding == "$hive_binding" ]] || {
+    print -u2 'candidate WinPE OSEDB binding changed during WIM update'; exit 3
+}
 python3 - "$verify/Windows/System32/aic-hal-candidate-install.cmd" <<'PY'
 from pathlib import Path
 import sys

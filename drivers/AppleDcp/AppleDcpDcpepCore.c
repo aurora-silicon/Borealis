@@ -383,8 +383,8 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define SWAP_REC_SWAP_COMPLETED_OFFSET 0x108u
 #define SWAP_REC_BG_COLOR_OFFSET 0x10Cu
 #define SWAP_REC_BL_UNK_OFFSET 0x2E7u
-#define SWAP_REC_BL_VALUE_OFFSET 0x2EFu
-#define SWAP_REC_BL_POWER_OFFSET 0x2F3u
+#define SWAP_REC_BL_VALUE_OFFSET ASI_DCPEP_SWAP_BL_VALUE_OFFSET
+#define SWAP_REC_BL_POWER_OFFSET ASI_DCPEP_SWAP_BL_POWER_OFFSET
 
 #define IOSURFACE_FORMAT_OFFSET 11u
 #define IOSURFACE_XFER_FUNC_OFFSET 19u
@@ -505,6 +505,11 @@ int asi_dcpep_swap_submit_v13_5_pack(
     if (config->stride != config->width * 4u) {
         return ASI_DCPEP_ERR_RANGE;
     }
+    if (config->use_backlight &&
+        config->backlight_power != 0u &&
+        config->backlight_power != ASI_DCPEP_BACKLIGHT_POWER_ON) {
+        return ASI_DCPEP_ERR_ARGUMENT;
+    }
     buffer_size64 = (uint64_t)config->stride * config->height;
     if (buffer_size64 > UINT32_MAX ||
         (config->use_timestamps && config->timestamp == 0)) {
@@ -527,8 +532,12 @@ int asi_dcpep_swap_submit_v13_5_pack(
     put_u32le(swap_record + SWAP_REC_SWAP_COMPLETED_OFFSET, UINT32_C(0x80000007));
     put_u32le(swap_record + SWAP_REC_BG_COLOR_OFFSET, 0);
     put_u64le(swap_record + SWAP_REC_BL_UNK_OFFSET, 1u);
-    put_u32le(swap_record + SWAP_REC_BL_VALUE_OFFSET, UINT32_C(0x58F058D0));
-    swap_record[SWAP_REC_BL_POWER_OFFSET] = 0x40u;
+    put_u32le(swap_record + SWAP_REC_BL_VALUE_OFFSET,
+              config->use_backlight ? config->backlight_dac
+                                    : ASI_DCPEP_BACKLIGHT_DEFAULT_DAC);
+    swap_record[SWAP_REC_BL_POWER_OFFSET] =
+        config->use_backlight ? config->backlight_power
+                              : ASI_DCPEP_BACKLIGHT_POWER_ON;
     if (config->use_timestamps &&
         asi_dcpep_swap_rec_set_timestamps(swap_record,
                                              config->timestamp) !=

@@ -1,0 +1,1106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Wed, 12 Aug 2026 05:08:15 -0400
+Subject: [PATCH] hk: publish exact general shader write sets
+
+---
+ src/asahi/lib/agx_device.h                  |   5 +
+ src/asahi/lib/agx_device_d3dkmt.c           |   8 +
+ src/asahi/vulkan/hk_buffer_view.c           |   2 +
+ src/asahi/vulkan/hk_buffer_view.h           |   1 +
+ src/asahi/vulkan/hk_cmd_buffer.c            | 181 +++++++++++++---
+ src/asahi/vulkan/hk_cmd_buffer.h            |  71 ++++++-
+ src/asahi/vulkan/hk_cmd_dispatch.c          |   7 +
+ src/asahi/vulkan/hk_cmd_draw.c              |  30 +++
+ src/asahi/vulkan/hk_descriptor_set.c        |  70 ++++++
+ src/asahi/vulkan/hk_descriptor_set.h        |   7 +
+ src/asahi/vulkan/hk_descriptor_set_layout.c |  23 ++
+ src/asahi/vulkan/hk_descriptor_set_layout.h |   8 +
+ src/asahi/vulkan/hk_queue.c                 | 223 +++++++++++++-------
+ src/asahi/vulkan/hk_shader.c                |  51 +++++
+ src/asahi/vulkan/hk_shader.h                |   5 +
+ 15 files changed, 581 insertions(+), 111 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device.h b/src/asahi/lib/agx_device.h
+index 6e03b03..849bf12 100644
+--- a/src/asahi/lib/agx_device.h
++++ b/src/asahi/lib/agx_device.h
+@@ -16,6 +16,10 @@
+ #include "util/timespec.h"
+ #include "util/u_printf.h"
+ #include "util/vma.h"
++
++/* Internal-only marker consumed by the D3DKMT winsys. It is never sent to
++ * drm_asahi; queue.c only emits it when write_set_contract is true. */
++#define AGX_SUBMIT_WRITE_SET_COMPLETE (1u << 31)
+ #include "agx_bo.h"
+ #include "agx_chip.h"
+ #include "agx_pack.h"
+@@ -164,6 +168,7 @@ struct agx_device {
+    char name[64];
+    struct drm_asahi_params_global params;
+    bool is_virtio;
++   bool write_set_contract;
+    agx_device_ops_t ops;
+ 
+    /* vdrm device */
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index 0b75e2f..ee099a8 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -1252,7 +1252,14 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+       .struct_size = sizeof(priv),
+       .in_sync_count = 0,
+       .out_sync_count = 0,
++      .flags = (submit->flags & AGX_SUBMIT_WRITE_SET_COMPLETE)
++                  ? AGXW_SUBMIT_WRITE_SET_COMPLETE
++                  : 0,
+    };
++   if (submit->flags & ~AGX_SUBMIT_WRITE_SET_COMPLETE) {
++      errno = EINVAL;
++      return -1;
++   }
+    if (agxw_submit_private_validate(&priv, sizeof(priv)) != 0) {
+       errno = EINVAL;
+       return -1;
+@@ -2215,6 +2222,7 @@ agx_d3dkmt_open_device(struct agx_device *dev, const struct agx_kmt_luid *luid)
+    dev->fd = -1;
+    dev->is_virtio = false;
+    dev->ops = agx_device_d3dkmt_ops;
++   dev->write_set_contract = true;
+    if (enum_log_enabled())
+       fprintf(stderr, "NTAGX_ENUM open_device=ready\n");
+    return true; /* caller then runs agx_open_device() */
+diff --git a/src/asahi/vulkan/hk_buffer_view.c b/src/asahi/vulkan/hk_buffer_view.c
+index 501d404..7a16270 100644
+--- a/src/asahi/vulkan/hk_buffer_view.c
++++ b/src/asahi/vulkan/hk_buffer_view.c
+@@ -97,6 +97,8 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+    uint64_t ro_base = hk_buffer_address_ro(buffer, 0) + head_offset_B;
+    uint32_t tail_offset_B = view->vk.offset & 0xf;
+    uint32_t tail_offset_el = tail_offset_B / util_format_get_blocksize(format);
++   view->write_range = hk_buffer_addr_range(
++      buffer, view->vk.offset, view->vk.range, false);
+    assert(tail_offset_el * util_format_get_blocksize(format) == tail_offset_B &&
+           "must be texel aligned");
+ 
+diff --git a/src/asahi/vulkan/hk_buffer_view.h b/src/asahi/vulkan/hk_buffer_view.h
+index 3b29111..a98257a 100644
+--- a/src/asahi/vulkan/hk_buffer_view.h
++++ b/src/asahi/vulkan/hk_buffer_view.h
+@@ -21,6 +21,7 @@ struct hk_buffer_view {
+    struct vk_buffer_view vk;
+    struct agx_texture_packed tex;
+    struct agx_pbe_packed pbe;
++   struct hk_addr_range write_range;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(hk_buffer_view, vk.base, VkBufferView,
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.c b/src/asahi/vulkan/hk_cmd_buffer.c
+index 0f05bfa..9f7d45a 100644
+--- a/src/asahi/vulkan/hk_cmd_buffer.c
++++ b/src/asahi/vulkan/hk_cmd_buffer.c
+@@ -406,6 +406,7 @@ hk_bind_descriptor_sets(UNUSED struct hk_cmd_buffer *cmd,
+ 
+          /* Binding descriptors invalidates push descriptors */
+          desc->push_dirty &= ~BITFIELD_BIT(s);
++         desc->push_active &= ~BITFIELD_BIT(s);
+       }
+ 
+       desc->root.set_dynamic_buffer_start[s] = dyn_buffer_start;
+@@ -492,6 +493,7 @@ hk_cmd_push_descriptors(struct hk_cmd_buffer *cmd,
+    /* Pushing descriptors replaces whatever sets are bound */
+    desc->sets[set] = NULL;
+    desc->push_dirty |= BITFIELD_BIT(set);
++   desc->push_active |= BITFIELD_BIT(set);
+ 
+    return desc->push[set];
+ }
+@@ -780,6 +782,156 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                prog->b.workgroup);
+ }
+ 
++static struct hk_cs_write_tracker *
++hk_cs_write_tracker(struct hk_cs *cs, enum hk_cs_write_pipe pipe)
++{
++   switch (pipe) {
++   case HK_CS_WRITE_VERTEX:
++      return &cs->vertex_writes;
++   case HK_CS_WRITE_FRAGMENT:
++      return &cs->fragment_writes;
++   case HK_CS_WRITE_COMPUTE:
++      return &cs->compute_writes;
++   default:
++      UNREACHABLE("invalid write pipe");
++   }
++}
++
++void
++hk_cs_mark_write_set_incomplete(struct hk_cs *cs, enum hk_cs_write_pipe pipe)
++{
++   hk_cs_write_tracker(cs, pipe)->incomplete = true;
++}
++
++void
++hk_cs_track_attachment(struct hk_cs *cs, enum hk_cs_write_pipe pipe,
++                       uint64_t pointer, uint64_t size)
++{
++   struct hk_cs_write_tracker *tracker = hk_cs_write_tracker(cs, pipe);
++
++   if (pointer == 0 || size == 0 || pointer > UINT64_MAX - size) {
++      tracker->incomplete = true;
++      return;
++   }
++
++   for (unsigned i = 0; i < tracker->attachment_count; i++) {
++      const struct hk_cs_attachment *att = &tracker->attachments[i];
++      if (att->pointer == pointer && att->size == size)
++         return;
++   }
++
++   if (tracker->attachment_count == HK_CS_MAX_ATTACHMENTS) {
++      tracker->incomplete = true;
++      return;
++   }
++
++   tracker->attachments[tracker->attachment_count++] =
++      (struct hk_cs_attachment){.pointer = pointer, .size = size};
++}
++
++static void
++hk_cs_track_descriptor_set(struct hk_cs_write_tracker *tracker,
++                           struct hk_descriptor_set *set)
++{
++   for (unsigned i = 0; i < tracker->set_count; i++) {
++      if (tracker->sets[i] == set)
++         return;
++   }
++
++   if (tracker->set_count == HK_CS_MAX_ATTACHMENTS) {
++      tracker->incomplete = true;
++      return;
++   }
++   tracker->sets[tracker->set_count++] = set;
++}
++
++static bool
++hk_descriptor_binding_has_live_range(const struct hk_descriptor_set *set,
++                                     unsigned binding)
++{
++   const struct hk_descriptor_set_binding_layout *layout =
++      &set->layout->binding[binding];
++   if (layout->write_range_index == UINT32_MAX)
++      return false;
++
++   for (unsigned i = 0; i < layout->array_size; i++) {
++      uint64_t index = (uint64_t)layout->write_range_index + i;
++      if (index >= set->write_range_count)
++         break;
++      if (set->write_ranges[index].addr && set->write_ranges[index].range)
++         return true;
++   }
++   return false;
++}
++
++void
++hk_cs_track_descriptor_writes(struct hk_cs *cs,
++                              struct hk_descriptor_state *desc,
++                              enum hk_cs_write_pipe pipe)
++{
++   struct hk_cs_write_tracker *tracker = hk_cs_write_tracker(cs, pipe);
++
++   for (unsigned s = 0; s < HK_MAX_SETS; s++) {
++      if (desc->push_active & BITFIELD_BIT(s)) {
++         const struct hk_push_descriptor_set *push = desc->push[s];
++         if (push == NULL || push->layout == NULL) {
++            tracker->incomplete = true;
++            continue;
++         }
++         for (unsigned b = 0; b < push->layout->binding_count; b++) {
++            const struct hk_descriptor_set_binding_layout *binding =
++               &push->layout->binding[b];
++            if (binding->write_range_index == UINT32_MAX)
++               continue;
++            for (unsigned i = 0; i < binding->array_size; i++) {
++               uint64_t index = (uint64_t)binding->write_range_index + i;
++               if (index >= ARRAY_SIZE(push->write_ranges)) {
++                  tracker->incomplete = true;
++                  break;
++               }
++               const struct hk_addr_range *range = &push->write_ranges[index];
++               if (range->addr && range->range)
++                  hk_cs_track_attachment(cs, pipe, range->addr, range->range);
++            }
++         }
++         continue;
++      }
++
++      struct hk_descriptor_set *set = desc->sets[s];
++      if (set == NULL)
++         continue;
++
++      bool has_queue_visible_range = false;
++      for (unsigned b = 0; b < set->layout->binding_count; b++) {
++         const struct hk_descriptor_set_binding_layout *binding =
++            &set->layout->binding[b];
++         if (binding->write_range_index == UINT32_MAX)
++            continue;
++
++         if (binding->flags &
++             (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
++              VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)) {
++            tracker->incomplete = true;
++            continue;
++         }
++         if (!hk_descriptor_binding_has_live_range(set, b))
++            continue;
++
++         /* Dynamic storage offsets are command state, while ordinary set
++          * contents are intentionally sampled at queue submit. A future ABI
++          * can carry per-bind dynamic snapshots; until then this rare case is
++          * explicitly incomplete rather than publishing the unoffset base. */
++         if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
++            tracker->incomplete = true;
++         } else {
++            has_queue_visible_range = true;
++         }
++      }
++      if (has_queue_visible_range)
++         hk_cs_track_descriptor_set(tracker, set);
++   }
++}
++
+ static void
+ hk_cs_add_fragment_attachment(struct hk_cs *cs, struct hk_image_view *view)
+ {
+@@ -797,26 +949,7 @@ hk_cs_add_fragment_attachment(struct hk_cs *cs, struct hk_image_view *view)
+       if (pointer == 0 || size == 0 || pointer > UINT64_MAX - size)
+          continue;
+ 
+-      bool duplicate = false;
+-      for (unsigned i = 0; i < cs->fragment_attachment_count; i++) {
+-         const struct hk_cs_attachment *att = &cs->fragment_attachments[i];
+-         if (att->pointer == pointer && att->size == size) {
+-            duplicate = true;
+-            break;
+-         }
+-      }
+-      if (duplicate)
+-         continue;
+-
+-      /* The UAPI advertises 16 attachments on supported AGX firmware.  A
+-       * larger bindless set is legal because these records are hints; retain
+-       * the first unique ranges without making command recording fallible.
+-       */
+-      if (cs->fragment_attachment_count == HK_CS_MAX_ATTACHMENTS)
+-         return;
+-
+-      cs->fragment_attachments[cs->fragment_attachment_count++] =
+-         (struct hk_cs_attachment){.pointer = pointer, .size = size};
++      hk_cs_track_attachment(cs, HK_CS_WRITE_FRAGMENT, pointer, size);
+    }
+ }
+ 
+@@ -841,11 +974,11 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+    hk_cs_init_fragment_attachments(cs, render);
+    if (hk_cmd_buffer_device(cmd)->dev.debug & AGX_DBG_RESOURCE) {
+       fprintf(stderr, "HK_FRAGMENT_ATTACHMENTS count=%u",
+-              cs->fragment_attachment_count);
+-      for (unsigned i = 0; i < cs->fragment_attachment_count; i++) {
++              cs->fragment_writes.attachment_count);
++      for (unsigned i = 0; i < cs->fragment_writes.attachment_count; i++) {
+          fprintf(stderr, " [%u]=0x%llx+0x%llx", i,
+-                 (unsigned long long)cs->fragment_attachments[i].pointer,
+-                 (unsigned long long)cs->fragment_attachments[i].size);
++                 (unsigned long long)cs->fragment_writes.attachments[i].pointer,
++                 (unsigned long long)cs->fragment_writes.attachments[i].size);
+       }
+       fprintf(stderr, "\n");
+    }
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.h b/src/asahi/vulkan/hk_cmd_buffer.h
+index 407ed7b..09f73db 100644
+--- a/src/asahi/vulkan/hk_cmd_buffer.h
++++ b/src/asahi/vulkan/hk_cmd_buffer.h
+@@ -135,6 +135,7 @@ struct hk_descriptor_state {
+ 
+    struct hk_push_descriptor_set *push[HK_MAX_SETS];
+    uint32_t push_dirty;
++   uint32_t push_active;
+ };
+ 
+ struct hk_attachment {
+@@ -329,6 +330,26 @@ struct hk_cs_attachment {
+    uint64_t size;
+ };
+ 
++enum hk_cs_write_pipe {
++   HK_CS_WRITE_VERTEX,
++   HK_CS_WRITE_FRAGMENT,
++   HK_CS_WRITE_COMPUTE,
++};
++
++struct hk_cs_write_tracker {
++   /* Values baked into the command buffer (push descriptors, render targets,
++    * XFB). */
++   struct hk_cs_attachment attachments[HK_CS_MAX_ATTACHMENTS];
++   uint32_t attachment_count;
++
++   /* Ordinary descriptor sets are inspected at queue submit so a legal host
++    * update made after command recording is reflected in the write set. */
++   struct hk_descriptor_set *sets[HK_CS_MAX_ATTACHMENTS];
++   uint32_t set_count;
++
++   bool incomplete;
++};
++
+ /*
+  * hk_cs represents a single control stream, to be enqueued either to the
+  * CDM or VDM for compute/3D respectively.
+@@ -391,13 +412,10 @@ struct hk_cs {
+       uint32_t calls, cmds, flushes, merged;
+    } stats;
+ 
+-   /* Shader-written image ranges forwarded to firmware for the fragment
+-    * command.  The kernel UAPI makes these hints optional, but omitting a
+-    * known render target loses the range needed for cross-pipe cache
+-    * management on bare-metal firmware.
+-    */
+-   struct hk_cs_attachment fragment_attachments[HK_CS_MAX_ATTACHMENTS];
+-   uint32_t fragment_attachment_count;
++   /* Exact GPU write ownership, split by hardware pipe to match the UAPI. */
++   struct hk_cs_write_tracker vertex_writes;
++   struct hk_cs_write_tracker fragment_writes;
++   struct hk_cs_write_tracker compute_writes;
+    bool writes_occlusion_queries;
+ 
+    /* Timestamp writes. Currently just compute end / fragment end. We could
+@@ -454,6 +472,38 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
+ 
+    a->timestamp = b->timestamp;
+ 
++   a->compute_writes.incomplete |= b->compute_writes.incomplete;
++   for (unsigned i = 0; i < b->compute_writes.attachment_count; i++) {
++      const struct hk_cs_attachment *src = &b->compute_writes.attachments[i];
++      bool duplicate = false;
++      for (unsigned j = 0; j < a->compute_writes.attachment_count; j++) {
++         const struct hk_cs_attachment *dst =
++            &a->compute_writes.attachments[j];
++         duplicate |= dst->pointer == src->pointer && dst->size == src->size;
++      }
++      if (!duplicate) {
++         if (a->compute_writes.attachment_count == HK_CS_MAX_ATTACHMENTS) {
++            a->compute_writes.incomplete = true;
++         } else {
++            a->compute_writes.attachments[
++               a->compute_writes.attachment_count++] = *src;
++         }
++      }
++   }
++   for (unsigned i = 0; i < b->compute_writes.set_count; i++) {
++      struct hk_descriptor_set *src = b->compute_writes.sets[i];
++      bool duplicate = false;
++      for (unsigned j = 0; j < a->compute_writes.set_count; j++)
++         duplicate |= a->compute_writes.sets[j] == src;
++      if (!duplicate) {
++         if (a->compute_writes.set_count == HK_CS_MAX_ATTACHMENTS) {
++            a->compute_writes.incomplete = true;
++         } else {
++            a->compute_writes.sets[a->compute_writes.set_count++] = src;
++         }
++      }
++   }
++
+    a->stats.calls += b->stats.calls;
+    a->stats.cmds += b->stats.cmds;
+    a->stats.flushes += b->stats.flushes;
+@@ -601,6 +651,13 @@ hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
+ }
+ 
+ void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
++void hk_cs_track_attachment(struct hk_cs *cs, enum hk_cs_write_pipe pipe,
++                            uint64_t pointer, uint64_t size);
++void hk_cs_track_descriptor_writes(struct hk_cs *cs,
++                                   struct hk_descriptor_state *desc,
++                                   enum hk_cs_write_pipe pipe);
++void hk_cs_mark_write_set_incomplete(struct hk_cs *cs,
++                                     enum hk_cs_write_pipe pipe);
+ uint32_t hk_default_sample_positions(unsigned nr_samples);
+ 
+ static inline struct hk_cs *
+diff --git a/src/asahi/vulkan/hk_cmd_dispatch.c b/src/asahi/vulkan/hk_cmd_dispatch.c
+index 7cb08bb..db73ab1 100644
+--- a/src/asahi/vulkan/hk_cmd_dispatch.c
++++ b/src/asahi/vulkan/hk_cmd_dispatch.c
+@@ -95,6 +95,13 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid)
+    if (!cs)
+       return;
+ 
++   if (s->info.descriptor_writes) {
++      hk_cs_track_descriptor_writes(cs, &cmd->state.cs.descriptors,
++                                    HK_CS_WRITE_COMPUTE);
++   }
++   if (s->info.untracked_writes)
++      hk_cs_mark_write_set_incomplete(cs, HK_CS_WRITE_COMPUTE);
++
+    struct agx_workgroup local_size =
+       agx_workgroup(s->b.info.workgroup_size[0], s->b.info.workgroup_size[1],
+                     s->b.info.workgroup_size[2]);
+diff --git a/src/asahi/vulkan/hk_cmd_draw.c b/src/asahi/vulkan/hk_cmd_draw.c
+index c6d8f2c..d6a4ca7 100644
+--- a/src/asahi/vulkan/hk_cmd_draw.c
++++ b/src/asahi/vulkan/hk_cmd_draw.c
+@@ -3530,6 +3530,36 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
+       if (!cs)
+          return;
+ 
++      for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
++           stage <= MESA_SHADER_MESH; stage++) {
++         if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_KERNEL)
++            continue;
++         struct hk_api_shader *api = cmd->state.gfx.shaders[stage];
++         if (api == NULL)
++            continue;
++
++         struct hk_shader *shader = hk_any_variant(api);
++         enum hk_cs_write_pipe pipe = stage == MESA_SHADER_FRAGMENT
++                                         ? HK_CS_WRITE_FRAGMENT
++                                         : HK_CS_WRITE_VERTEX;
++         if (shader->info.descriptor_writes) {
++            hk_cs_track_descriptor_writes(
++               cs, &cmd->state.gfx.descriptors, pipe);
++         }
++         if (shader->info.untracked_writes)
++            hk_cs_mark_write_set_incomplete(cs, pipe);
++      }
++
++      if (cmd->state.gfx.xfb_enabled) {
++         for (unsigned i = 0; i < ARRAY_SIZE(cmd->state.gfx.xfb); i++) {
++            const struct hk_addr_range *range = &cmd->state.gfx.xfb[i];
++            if (range->addr && range->range) {
++               hk_cs_track_attachment(cs, HK_CS_WRITE_VERTEX,
++                                      range->addr, range->range);
++            }
++         }
++      }
++
+       struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+       bool geom = cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY];
+       bool tess = cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL];
+diff --git a/src/asahi/vulkan/hk_descriptor_set.c b/src/asahi/vulkan/hk_descriptor_set.c
+index e58d882..e2590bf 100644
+--- a/src/asahi/vulkan/hk_descriptor_set.c
++++ b/src/asahi/vulkan/hk_descriptor_set.c
+@@ -16,6 +16,7 @@
+ #include "hk_device.h"
+ #include "hk_entrypoints.h"
+ #include "hk_image_view.h"
++#include "hk_image.h"
+ #include "hk_physical_device.h"
+ #include "hk_sampler.h"
+ 
+@@ -52,6 +53,24 @@ write_desc(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
+    memcpy(dst, desc_data, desc_size);
+ }
+ 
++static void
++write_range(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
++            uint64_t addr, uint64_t range)
++{
++   const struct hk_descriptor_set_binding_layout *binding_layout =
++      &set->layout->binding[binding];
++
++   if (binding_layout->write_range_index == UINT32_MAX)
++      return;
++
++   uint64_t index = (uint64_t)binding_layout->write_range_index + elem;
++   assert(index < set->write_range_count);
++   set->write_ranges[index] = (struct hk_addr_range){
++      .addr = addr,
++      .range = range,
++   };
++}
++
+ static void
+ write_sampled_image_view_desc(struct hk_descriptor_set *set,
+                               const VkDescriptorImageInfo *const info,
+@@ -153,9 +172,16 @@ write_storage_image_view_desc(struct hk_descriptor_set *set,
+ 
+       desc.tex = view->planes[plane].ro_storage;
+       desc.pbe = view->planes[plane].storage;
++
++      struct hk_image *image =
++         container_of(view->vk.image, struct hk_image, vk);
++      const unsigned image_plane = view->planes[plane].image_plane;
++      write_range(set, binding, elem, image->planes[image_plane].addr,
++                  image->planes[image_plane].layout.size_B);
+    } else {
+       agx_set_null_texture(&desc.tex);
+       agx_set_null_pbe(&desc.pbe);
++      write_range(set, binding, elem, 0, 0);
+    }
+ 
+    write_desc(set, binding, elem, &desc, sizeof(desc));
+@@ -183,6 +209,8 @@ write_buffer_desc(struct hk_descriptor_set *set,
+    const struct hk_buffer_address desc = get_buffer_address(info, read_only);
+ 
+    write_desc(set, binding, elem, &desc, sizeof(desc));
++   write_range(set, binding, elem, read_only ? 0 : desc.base_addr,
++               read_only ? 0 : desc.size);
+ }
+ 
+ static void
+@@ -197,6 +225,8 @@ write_dynamic_buffer_desc(struct hk_descriptor_set *set,
+       &set->dynamic_buffers[binding_layout->dynamic_buffer_index + elem];
+ 
+    *desc = get_buffer_address(info, read_only);
++   write_range(set, binding, elem, read_only ? 0 : desc->base_addr,
++               read_only ? 0 : desc->size);
+ }
+ 
+ static void
+@@ -210,9 +240,12 @@ write_buffer_view_desc(struct hk_descriptor_set *set,
+ 
+       desc.tex = view->tex;
+       desc.pbe = view->pbe;
++      write_range(set, binding, elem, view->write_range.addr,
++                  view->write_range.range);
+    } else {
+       agx_set_null_texture(&desc.tex);
+       agx_set_null_pbe(&desc.pbe);
++      write_range(set, binding, elem, 0, 0);
+    }
+ 
+    write_desc(set, binding, elem, &desc, sizeof(desc));
+@@ -326,6 +359,23 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
+          }
+       }
+ 
++      if (src_binding_layout->write_range_index != UINT32_MAX &&
++          dst_binding_layout->write_range_index != UINT32_MAX) {
++         for (uint32_t j = 0; j < copy->descriptorCount; j++) {
++            uint32_t src_index = src_binding_layout->write_range_index +
++                                 copy->srcArrayElement + j;
++            uint32_t dst_index = dst_binding_layout->write_range_index +
++                                 copy->dstArrayElement + j;
++            assert(src_index < src->write_range_count);
++            assert(dst_index < dst->write_range_count);
++            dst->write_ranges[dst_index] = src->write_ranges[src_index];
++         }
++      } else if (dst_binding_layout->write_range_index != UINT32_MAX) {
++         for (uint32_t j = 0; j < copy->descriptorCount; j++)
++            write_range(dst, copy->dstBinding,
++                        copy->dstArrayElement + j, 0, 0);
++      }
++
+       if (vk_descriptor_type_is_dynamic(src_binding_layout->type)) {
+          const uint32_t dst_dyn_start =
+             dst_binding_layout->dynamic_buffer_index + copy->dstArrayElement;
+@@ -349,7 +399,10 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
+       .layout = layout,
+       .size = sizeof(push_set->data),
+       .mapped_ptr = push_set->data,
++      .write_ranges = push_set->write_ranges,
++      .write_range_count = ARRAY_SIZE(push_set->write_ranges),
+    };
++   push_set->layout = layout;
+ 
+    for (uint32_t w = 0; w < write_count; w++) {
+       const VkWriteDescriptorSet *write = &writes[w];
+@@ -411,6 +464,7 @@ hk_descriptor_set_destroy(struct hk_device *dev,
+    list_del(&set->link);
+    if (set->size > 0)
+       hk_descriptor_pool_free(pool, set->addr, set->size);
++   vk_free(&dev->vk.alloc, set->write_ranges);
+    vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
+ 
+    vk_object_free(&dev->vk, NULL, set);
+@@ -557,6 +611,18 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
+    if (!set)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   set->write_range_count = layout->write_range_count;
++   if (set->write_range_count > 0) {
++      set->write_ranges = vk_zalloc(
++         &dev->vk.alloc,
++         (size_t)set->write_range_count * sizeof(*set->write_ranges),
++         8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (set->write_ranges == NULL) {
++         vk_object_free(&dev->vk, NULL, set);
++         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++   }
++
+    set->size = layout->non_variable_descriptor_buffer_size;
+ 
+    if (layout->binding_count > 0 &&
+@@ -576,6 +642,7 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
+       result = hk_descriptor_pool_alloc(pool, set->size, HK_MIN_UBO_ALIGNMENT,
+                                         &set->addr, &set->mapped_ptr);
+       if (result != VK_SUCCESS) {
++         vk_free(&dev->vk.alloc, set->write_ranges);
+          vk_object_free(&dev->vk, NULL, set);
+          return result;
+       }
+@@ -801,6 +868,9 @@ hk_push_descriptor_set_update_template(
+       .layout = layout,
+       .size = sizeof(push_set->data),
+       .mapped_ptr = push_set->data,
++      .write_ranges = push_set->write_ranges,
++      .write_range_count = ARRAY_SIZE(push_set->write_ranges),
+    };
++   push_set->layout = layout;
+    hk_descriptor_set_write_template(&tmp_set, template, data);
+ }
+diff --git a/src/asahi/vulkan/hk_descriptor_set.h b/src/asahi/vulkan/hk_descriptor_set.h
+index 54f9fc2..e72c7f5 100644
+--- a/src/asahi/vulkan/hk_descriptor_set.h
++++ b/src/asahi/vulkan/hk_descriptor_set.h
+@@ -83,6 +83,11 @@ struct hk_descriptor_set {
+    uint64_t addr;
+    uint32_t size;
+ 
++   /* Exact current ranges for storage descriptors. Descriptor bytes alone
++    * are deliberately not reverse-decoded at queue submit. */
++   struct hk_addr_range *write_ranges;
++   uint32_t write_range_count;
++
+    struct hk_buffer_address dynamic_buffers[];
+ };
+ 
+@@ -97,6 +102,8 @@ hk_descriptor_set_addr(const struct hk_descriptor_set *set)
+ 
+ struct hk_push_descriptor_set {
+    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
++   struct hk_descriptor_set_layout *layout;
++   struct hk_addr_range write_ranges[HK_MAX_PUSH_DESCRIPTORS];
+ };
+ 
+ void hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
+diff --git a/src/asahi/vulkan/hk_descriptor_set_layout.c b/src/asahi/vulkan/hk_descriptor_set_layout.c
+index 367768d..52bf4d0 100644
+--- a/src/asahi/vulkan/hk_descriptor_set_layout.c
++++ b/src/asahi/vulkan/hk_descriptor_set_layout.c
+@@ -27,6 +27,21 @@ binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
+    }
+ }
+ 
++static bool
++binding_may_be_shader_written(VkDescriptorType type)
++{
++   switch (type) {
++   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
++   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
++   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
++   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ void
+ hk_descriptor_stride_align_for_type(
+    const struct hk_physical_device *pdev, VkDescriptorType type,
+@@ -146,6 +161,9 @@ hk_CreateDescriptorSetLayout(VkDevice device,
+ 
+    layout->binding_count = num_bindings;
+ 
++   for (uint32_t b = 0; b < num_bindings; b++)
++      layout->binding[b].write_range_index = UINT32_MAX;
++
+    for (uint32_t j = 0; j < pCreateInfo->bindingCount; j++) {
+       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[j];
+       uint32_t b = binding->binding;
+@@ -191,6 +209,11 @@ hk_CreateDescriptorSetLayout(VkDevice device,
+ 
+       layout->binding[b].array_size = binding->descriptorCount;
+ 
++      if (binding_may_be_shader_written(binding->descriptorType)) {
++         layout->binding[b].write_range_index = layout->write_range_count;
++         layout->write_range_count += binding->descriptorCount;
++      }
++
+       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
+          layout->binding[b].dynamic_buffer_index = dynamic_buffer_count;
+          dynamic_buffer_count += binding->descriptorCount;
+diff --git a/src/asahi/vulkan/hk_descriptor_set_layout.h b/src/asahi/vulkan/hk_descriptor_set_layout.h
+index b48798f..eb67084 100644
+--- a/src/asahi/vulkan/hk_descriptor_set_layout.h
++++ b/src/asahi/vulkan/hk_descriptor_set_layout.h
+@@ -38,6 +38,10 @@ struct hk_descriptor_set_binding_layout {
+    /* Index into the dynamic buffer binding array */
+    uint8_t dynamic_buffer_index;
+ 
++   /* First element in hk_descriptor_set::write_ranges, or UINT32_MAX when
++    * this binding can never be shader-written. */
++   uint32_t write_range_index;
++
+    /* Immutable samplers (or NULL if no immutable samplers) */
+    struct hk_sampler **immutable_samplers;
+ };
+@@ -52,6 +56,10 @@ struct hk_descriptor_set_layout {
+    /* Number of bindings in this descriptor set */
+    uint32_t binding_count;
+ 
++   /* Host-only sidecar entries. These are never part of the GPU descriptor
++    * buffer and exist solely to publish exact shader-write ownership. */
++   uint32_t write_range_count;
++
+    /* Bindings in this descriptor set */
+    struct hk_descriptor_set_binding_layout binding[0];
+ };
+diff --git a/src/asahi/vulkan/hk_queue.c b/src/asahi/vulkan/hk_queue.c
+index 4029dfc..2912c10 100644
+--- a/src/asahi/vulkan/hk_queue.c
++++ b/src/asahi/vulkan/hk_queue.c
+@@ -21,6 +21,7 @@
+ #include "agx_pack.h"
+ #include "decode.h"
+ #include "hk_cmd_buffer.h"
++#include "hk_descriptor_set_layout.h"
+ #include "hk_device.h"
+ #include "hk_image.h"
+ #include "hk_physical_device.h"
+@@ -220,6 +221,108 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
+    }
+ }
+ 
++static bool
++hk_submit_attachment_add(struct drm_asahi_attachment *attachments,
++                         unsigned *count, unsigned limit,
++                         uint64_t pointer, uint64_t size)
++{
++   if (pointer == 0 || size == 0 || pointer > UINT64_MAX - size)
++      return false;
++
++   for (unsigned i = 0; i < *count; i++) {
++      if (attachments[i].pointer == pointer && attachments[i].size == size)
++         return true;
++   }
++   if (*count == limit)
++      return false;
++
++   attachments[(*count)++] = (struct drm_asahi_attachment){
++      .pointer = pointer,
++      .size = size,
++   };
++   return true;
++}
++
++static bool
++hk_submit_collect_write_set(struct hk_cs_write_tracker *tracker,
++                            struct drm_asahi_attachment *attachments,
++                            unsigned *count, unsigned limit)
++{
++   for (unsigned i = 0; i < tracker->attachment_count; i++) {
++      const struct hk_cs_attachment *att = &tracker->attachments[i];
++      if (!hk_submit_attachment_add(attachments, count, limit,
++                                    att->pointer, att->size))
++         return false;
++   }
++
++   for (unsigned i = 0; i < tracker->set_count; i++) {
++      const struct hk_descriptor_set *set = tracker->sets[i];
++      if (set == NULL || set->layout == NULL)
++         return false;
++
++      for (unsigned b = 0; b < set->layout->binding_count; b++) {
++         const struct hk_descriptor_set_binding_layout *binding =
++            &set->layout->binding[b];
++         if (binding->write_range_index == UINT32_MAX)
++            continue;
++
++         for (unsigned j = 0; j < binding->array_size; j++) {
++            uint64_t index = (uint64_t)binding->write_range_index + j;
++            if (index >= set->write_range_count)
++               return false;
++            const struct hk_addr_range *range = &set->write_ranges[index];
++            if (range->addr == 0 && range->range == 0)
++               continue;
++            if (!hk_submit_attachment_add(attachments, count, limit,
++                                          range->addr, range->range))
++               return false;
++         }
++      }
++   }
++   return true;
++}
++
++static VkResult
++hk_submit_emit_write_set(struct hk_device *dev, struct util_dynarray *payload,
++                         struct hk_cs_write_tracker *tracker,
++                         enum drm_asahi_cmd_type type,
++                         const struct drm_asahi_attachment *fixed,
++                         unsigned fixed_count, bool *complete)
++{
++   struct drm_asahi_attachment attachments[HK_CS_MAX_ATTACHMENTS] = {0};
++   unsigned count = 0;
++   unsigned limit = MIN2(HK_CS_MAX_ATTACHMENTS,
++                         dev->dev.params.max_attachments);
++
++   *complete &= !tracker->incomplete;
++
++   for (unsigned i = 0; i < fixed_count; i++) {
++      if (!hk_submit_attachment_add(attachments, &count, limit,
++                                    fixed[i].pointer, fixed[i].size))
++         goto incomplete;
++   }
++   if (!hk_submit_collect_write_set(tracker, attachments, &count, limit))
++      goto incomplete;
++   if (count == 0)
++      return VK_SUCCESS;
++
++   const struct drm_asahi_cmd_header header = {
++      .cmd_type = type,
++      .size = sizeof(attachments[0]) * count,
++      .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
++      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
++   };
++   util_dynarray_append(payload, header);
++   util_dynarray_append_array(payload, struct drm_asahi_attachment,
++                              attachments, count);
++   return VK_SUCCESS;
++
++incomplete:
++   return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
++                    "GPU write set exceeds %u attachments",
++                    limit);
++}
++
+ static void
+ asahi_fill_sync(struct drm_asahi_sync *sync, struct vk_sync *vk_sync,
+                 uint64_t value)
+@@ -839,99 +942,57 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
+    struct util_dynarray payload = UTIL_DYNARRAY_INIT;
+ 
+    unsigned nr_vdm = 0, nr_cdm = 0;
++   bool write_set_complete = true;
+ 
+    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+       struct hk_cmd_buffer *cmdbuf =
+          (struct hk_cmd_buffer *)submit->command_buffers[i];
+ 
+       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+-         if (cs->type == HK_CS_VDM &&
+-             (cs->fragment_attachment_count ||
+-              cs->writes_occlusion_queries || cs->timestamp.end.addr)) {
+-            struct drm_asahi_attachment
+-               attachments[HK_CS_MAX_ATTACHMENTS] = {0};
+-            unsigned attachment_count = 0;
+-            const unsigned fixed_count =
+-               cs->writes_occlusion_queries + !!cs->timestamp.end.addr;
+-            const unsigned attachment_limit =
+-               MIN2(HK_CS_MAX_ATTACHMENTS, dev->dev.params.max_attachments);
+-
+-            /* These records are now also the WDDM shadow-copy ownership set.
+-             * Never silently omit a GPU output when the firmware limit is
+-             * exhausted: fail this submission instead of exposing stale CPU
+-             * bytes after a successful fence. */
+-            if (fixed_count > attachment_limit ||
+-                cs->fragment_attachment_count >
+-                   attachment_limit - fixed_count) {
+-               util_dynarray_fini(&payload);
+-               return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
+-                                "GPU write set exceeds %u attachments",
+-                                attachment_limit);
+-            }
++         struct drm_asahi_attachment fixed[2] = {0};
++         unsigned fixed_count = 0;
++         VkResult write_result;
+ 
+-            /* isp_oclqry_base names an array written by the ISP, not an image
+-             * plane. UAPI attachments are the complete GPU write set, so
+-             * prepend the owning BO and its exact allocation size. This is
+-             * intentionally userspace-owned sizing: the KMD sees only the
+-             * base address and must never guess the table extent. */
++         if (cs->type == HK_CS_VDM) {
+             if (cs->writes_occlusion_queries) {
+                assert(dev->occlusion_queries.bo != NULL);
+-               attachments[attachment_count++] =
+-                  (struct drm_asahi_attachment){
+-                     .pointer = dev->occlusion_queries.bo->va->addr,
+-                     .size = dev->occlusion_queries.bo->size,
+-                  };
++               fixed[fixed_count++] = (struct drm_asahi_attachment){
++                  .pointer = dev->occlusion_queries.bo->va->addr,
++                  .size = dev->occlusion_queries.bo->size,
++               };
+             }
+-            /* The firmware timestamp object is addressed by handle+offset in
+-             * the command, but Honeykrisp also retains its exact user DVA.
+-             * Publish that eight-byte output so fragmented WDDM mappings are
+-             * copied back before the submission fence becomes visible. */
+             if (cs->timestamp.end.addr) {
+-               attachments[attachment_count++] =
+-                  (struct drm_asahi_attachment){
+-                     .pointer = cs->timestamp.end.addr,
+-                     .size = sizeof(uint64_t),
+-                  };
++               fixed[fixed_count++] = (struct drm_asahi_attachment){
++                  .pointer = cs->timestamp.end.addr,
++                  .size = sizeof(uint64_t),
++               };
+             }
+-            for (unsigned j = 0; j < cs->fragment_attachment_count; j++) {
+-               attachments[attachment_count++] =
+-                  (struct drm_asahi_attachment){
+-                     .pointer = cs->fragment_attachments[j].pointer,
+-                     .size = cs->fragment_attachments[j].size,
+-                  };
++
++            write_result = hk_submit_emit_write_set(
++               dev, &payload, &cs->vertex_writes,
++               DRM_ASAHI_SET_VERTEX_ATTACHMENTS, NULL, 0,
++               &write_set_complete);
++            if (write_result == VK_SUCCESS) {
++               write_result = hk_submit_emit_write_set(
++                  dev, &payload, &cs->fragment_writes,
++                  DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, fixed, fixed_count,
++                  &write_set_complete);
+             }
+-            assert(attachment_count <= dev->dev.params.max_attachments);
+-
+-            struct drm_asahi_cmd_header attachment_header = {
+-               .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
+-               .size = sizeof(attachments[0]) * attachment_count,
+-               .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+-               .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+-            };
+-
+-            util_dynarray_append(&payload, attachment_header);
+-            util_dynarray_append_array(
+-               &payload, struct drm_asahi_attachment, attachments,
+-               attachment_count);
+-         } else if (cs->type == HK_CS_CDM && cs->timestamp.end.addr) {
+-            const struct drm_asahi_attachment attachment = {
+-               .pointer = cs->timestamp.end.addr,
+-               .size = sizeof(uint64_t),
+-            };
+-            const struct drm_asahi_cmd_header attachment_header = {
+-               .cmd_type = DRM_ASAHI_SET_COMPUTE_ATTACHMENTS,
+-               .size = sizeof(attachment),
+-               .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+-               .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+-            };
+-
+-            if (dev->dev.params.max_attachments == 0) {
+-               util_dynarray_fini(&payload);
+-               return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
+-                                "timestamp output has no attachment slot");
++         } else {
++            if (cs->timestamp.end.addr) {
++               fixed[fixed_count++] = (struct drm_asahi_attachment){
++                  .pointer = cs->timestamp.end.addr,
++                  .size = sizeof(uint64_t),
++               };
+             }
+-            util_dynarray_append(&payload, attachment_header);
+-            util_dynarray_append(&payload, attachment);
++            write_result = hk_submit_emit_write_set(
++               dev, &payload, &cs->compute_writes,
++               DRM_ASAHI_SET_COMPUTE_ATTACHMENTS, fixed, fixed_count,
++               &write_set_complete);
++         }
++         if (write_result != VK_SUCCESS) {
++            util_dynarray_fini(&payload);
++            return write_result;
+          }
+ 
+          /* Barrier on previous command */
+@@ -977,7 +1038,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
+    }
+ 
+    struct drm_asahi_submit submit_ioctl = {
+-      .flags = 0,
++      .flags = dev->dev.write_set_contract && write_set_complete
++                  ? AGX_SUBMIT_WRITE_SET_COMPLETE
++                  : 0,
+       .queue_id = queue->drm.id,
+       .in_sync_count = wait_count,
+       .out_sync_count = submit->signal_count + 1,
+diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
+index ee8ab47..1185b7e 100644
+--- a/src/asahi/vulkan/hk_shader.c
++++ b/src/asahi/vulkan/hk_shader.c
+@@ -1127,6 +1127,52 @@ hk_lower_hw_vs(nir_shader *nir, struct hk_shader *shader, bool kill_psiz)
+    NIR_PASS(_, nir, agx_nir_lower_uvs, &shader->info.uvs);
+ }
+ 
++static bool
++hk_write_is_descriptor_backed(const nir_intrinsic_instr *intr)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_store_ssbo:
++   case nir_intrinsic_ssbo_atomic:
++   case nir_intrinsic_ssbo_atomic_swap:
++   case nir_intrinsic_image_store:
++   case nir_intrinsic_image_atomic:
++   case nir_intrinsic_image_atomic_swap:
++   case nir_intrinsic_image_deref_store:
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++      return true;
++   case nir_intrinsic_store_deref:
++   case nir_intrinsic_deref_atomic:
++   case nir_intrinsic_deref_atomic_swap:
++      return nir_deref_mode_may_be(nir_src_as_deref(intr->src[0]),
++                                   nir_var_mem_ssbo);
++   default:
++      return false;
++   }
++}
++
++static void
++hk_analyze_external_writes(nir_shader *nir, struct hk_shader_info *info)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (!nir_intrinsic_writes_external_memory(intr))
++               continue;
++
++            if (hk_write_is_descriptor_backed(intr))
++               info->descriptor_writes = true;
++            else
++               info->untracked_writes = true;
++         }
++      }
++   }
++}
++
+ static VkResult
+ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+                nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
+@@ -1138,6 +1184,11 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+    unsigned nr_vbos = 0;
+    bool kill_psiz = false;
+ 
++   /* Preserve the ownership class before descriptor and image lowering turns
++    * both Vulkan resources and raw device-address stores into global memory
++    * operations. */
++   hk_analyze_external_writes(nir, &shader->info);
++
+    /* For now, only shader objects are supported */
+    if (sw_stage == MESA_SHADER_VERTEX) {
+       nr_vbos = DIV_ROUND_UP(
+diff --git a/src/asahi/vulkan/hk_shader.h b/src/asahi/vulkan/hk_shader.h
+index dba428c..bfb29ca 100644
+--- a/src/asahi/vulkan/hk_shader.h
++++ b/src/asahi/vulkan/hk_shader.h
+@@ -109,6 +109,11 @@ struct hk_shader_info {
+    uint8_t cull_distance_array_size;
+    uint8_t set_count;
+ 
++   /* External stores whose ownership can be derived from bound Vulkan
++    * descriptors, versus raw/global/bindless stores that cannot. */
++   bool descriptor_writes;
++   bool untracked_writes;
++
+    /* XXX: is there a less goofy way to do this? I really don't want dynamic
+     * allocation here.
+     */

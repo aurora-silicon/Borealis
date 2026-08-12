@@ -26,6 +26,12 @@ _Static_assert(sizeof(struct apple_display_gpu_interface_v1) == 16,
                "portable v1 function-table drift");
 _Static_assert(sizeof(struct apple_display_gpu_interface_v2) == 40,
                "portable v2 function-table drift");
+_Static_assert(sizeof(struct apple_display_scanout_caps_v3) == 72,
+               "v3 capability ABI drift");
+_Static_assert(sizeof(struct apple_display_present_completion) == 32,
+               "v3 completion ABI drift");
+_Static_assert(sizeof(struct apple_display_gpu_interface_v3) == 56,
+               "portable v3 function-table drift");
 
 static int guid_equal(const struct test_guid *left,
                       const struct test_guid *right)
@@ -88,6 +94,7 @@ int main(void)
         APPLE_DISPLAY_COMPLETION_DCPEP_D589 != 1 ||
         APPLE_DISPLAY_RETIREMENT_QUIESCE_BARRIER != 0 ||
         APPLE_DISPLAY_RETIREMENT_COMPLETION_GENERATION != 1 ||
+        APPLE_DISPLAY_RETIREMENT_EXACT_SWAP != 1 ||
         APPLE_DISPLAY_PRESENT_COMPLETED != 0 ||
         APPLE_DISPLAY_PRESENT_ABANDONED != 1 ||
         APPLE_DISPLAY_ABANDON_ABORTED != 0 ||

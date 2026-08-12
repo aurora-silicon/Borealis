@@ -32,6 +32,10 @@ enum apple_display_dcp_boot_stage {
     APPLE_DISPLAY_DCP_BOOT_READY = 12,
 };
 
+typedef VOID (*PAPPLE_DISPLAY_RTKIT_SWAP_EVENT_CALLBACK)(
+    _In_opt_ PVOID Context,
+    _In_ const struct asi_disp_swap_event *Event);
+
 typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     PUCHAR CpuRegisters;
     SIZE_T CpuRegisterLength;
@@ -52,6 +56,8 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
      * docs/j414s-display-driver.md SS4 and SS7.
      */
     struct asi_disp_swap_tracker Swap;
+    PAPPLE_DISPLAY_RTKIT_SWAP_EVENT_CALLBACK SwapEventCallback;
+    PVOID SwapEventContext;
     /*
      * The observed D589 input length and which candidate layout it matched.
      * This is the single most valuable datum a hardware run can produce: it
@@ -64,10 +70,23 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     uint32_t SwapId;
     uint32_t TimingCount;
     uint32_t ColorCount;
+    /* Exact 16.16 rate copied from the firmware timing entry accepted by
+     * SET_MODE.  Zero means no timing is currently selected. */
+    uint32_t SelectedTimingFps16_16;
     uint64_t SurfaceDva;
     uint32_t SurfaceStride;
     uint32_t SurfaceWidth;
     uint32_t SurfaceHeight;
+    uint64_t CurrentSurfaceToken;
+    uint64_t CurrentSurfaceDva;
+    uint32_t CurrentSurfaceStride;
+    uint32_t CurrentSurfaceWidth;
+    uint32_t CurrentSurfaceHeight;
+    /* Desired A408 backlight state.  Initialization preserves m1n1's
+     * historical 99-nit value; setters only mark it dirty, and a successful
+     * A408 is the sole operation that clears the dirty bit. */
+    uint32_t BrightnessDac;
+    BOOLEAN BrightnessUpdatePending;
     uint32_t BootStage;
     volatile LONG Crashed;
     BOOLEAN CpuWasRunning;
@@ -80,9 +99,17 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     BOOLEAN IbootReady;
     BOOLEAN DcpepAllocated;
     BOOLEAN DcpepReady;
+    /* STATUS_SUCCESS only after endpoint 0x37 acknowledged SetShmem with
+     * InitComplete.  Optional-path failures are retained even though iBoot
+     * takeover continues at 60 Hz. */
+    NTSTATUS DcpepInitStatus;
+    /* Explicit device-parameter opt-in. Missing/false keeps takeover at the
+     * stable fixed 60 Hz milestone even when dcpep is ready. */
+    BOOLEAN Fixed120Enabled;
     BOOLEAN Hpd;
     BOOLEAN SurfaceConfigured;
     BOOLEAN PanelPowered;
+    BOOLEAN RetirementBarrierReady;
 } APPLE_DISPLAY_RTKIT_PLATFORM, *PAPPLE_DISPLAY_RTKIT_PLATFORM;
 
 /* Initializes callbacks and reads CPU state; sends no mailbox traffic. */
@@ -111,6 +138,28 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurface(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
     _In_ uint32_t Width, _In_ uint32_t Height);
+
+/* v3 dcpep present.  A407 is issued for every call.  The exact transaction is
+ * reserved and OutSwapId is written before entering A408, because D589 may be
+ * delivered reentrantly from inside that call.  On timeout/parse uncertainty
+ * OutSwapId remains valid and both surfaces remain owned until a late exact
+ * verdict or AppleDisplayRtkitPlatformQuiesce. */
+NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
+    _In_ uint32_t Width, _In_ uint32_t Height,
+    _In_ uint64_t SurfaceToken, _Out_ uint32_t *OutSwapId);
+
+/* PASSIVE_LEVEL only.  Brightness is part of A408, so this republishes the
+ * currently selected surface rather than inventing a second transport. */
+NTSTATUS AppleDisplayRtkitPlatformApplyBrightness(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_ uint32_t BrightnessDac);
+
+VOID AppleDisplayRtkitPlatformSetSwapEventCallback(
+    _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
+    _In_opt_ PAPPLE_DISPLAY_RTKIT_SWAP_EVENT_CALLBACK Callback,
+    _In_opt_ PVOID Context);
 
 /*
  * DIRQL-safe mailbox primitives for the ISR. These deliberately bypass the

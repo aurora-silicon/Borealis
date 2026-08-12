@@ -37,9 +37,8 @@ HCCPARAMS1_MAX_PSA_MASK = 0xF << 12
 HCCPARAMS1_AC64 = 1
 
 # Only the boot controller carries UASP storage and needs the software-stream
-# guard.  Trapping XHC2's capability read adds a synchronous host round-trip
-# while Windows is bringing XHC1's boot stack online; the right Ethernet
-# controller has no stream-capable storage device and must remain native.
+# guard.  Keep XHC2 native: masking its capability did not restore Ethernet or
+# desktop startup and was the sole handoff delta from the known-good boot.
 XHCI_STREAM_GUARD_LABELS = frozenset(("left / boot",))
 
 # Exact 26200.8037 ntkrnlmp public-symbol layout used by the qualified image.
@@ -94,6 +93,55 @@ STORPORT_SIGNATURES = {
     0x92B3C: 0xF94002CA,
 }
 
+# Windows can reach xHCI capability probing while boot drivers are resident as
+# prelinked images but PsLoadedModuleList.Flink is still zero.  The second
+# qualified 26200 image set has padded PE images and a shifted Storport
+# function.  Each variant is accepted only by its complete independent
+# identity: PE dimensions/provenance plus every instruction anchor (and, for
+# UASPStor, the canonical whole-function digest).
+STORPORT_VARIANTS = (
+    {
+        "size": STORPORT_IMAGE_SIZE,
+        "patch_rva": STORPORT_PATCH_RVA,
+        "signatures": STORPORT_SIGNATURES,
+    },
+    {
+        "size": 0x262000,
+        "timestamp": 0xE35F8AD4,
+        "checksum": 0x263A59,
+        "patch_rva": 0x949A4,
+        "signatures": {
+            0x94770: 0xD503237F,
+            0x9499C: 0x91210260,
+            0x949A4: 0xF9401268,
+            0x949A8: 0xB4000328,
+            0x949AC: 0x91006100,
+            0x949B0: 0xB0000688,
+            0x949B4: 0xF940B508,
+            0x949BC: 0xF9400300,
+            0x94A0C: 0xF94002CA,
+        },
+    },
+)
+UASP_VARIANTS = (
+    {
+        "size": UASP_IMAGE_SIZE,
+        "function_sha256": UASP_FIND_ADAPTER_SHA256,
+    },
+    {
+        "size": 0x1B000,
+        "timestamp": 0xC54F0901,
+        "checksum": 0x1E79E,
+        "function_sha256": (
+            "436628e6b12bb298647e48e54a5a7eac23102fdeb4c278f9a741217494c9f640"
+        ),
+    },
+)
+PRELINKED_SCAN_WINDOW = 0x8000000
+PE_IMAGE_ALIGNMENT = 0x10000
+PE_MACHINE_ARM64 = 0xAA64
+PE32_PLUS_MAGIC = 0x20B
+
 
 def _canonical_uasp_hash(function_bytes: bytes) -> str:
     if len(function_bytes) != UASP_FIND_ADAPTER_SIZE:
@@ -128,22 +176,9 @@ class WindowsStorageHandoff:
         self.hv = hv
         self.p = hv.p
         self.state = WindowsStorageState()
+        self._prelinked_modules_cache = None
 
     def install(self) -> WindowsStorageState:
-        # Storport can materialize the provisional boot unit before xHCI's
-        # first capability read.  Use the same early Windows-only checkpoint
-        # as the qualified storage baseline: an AP's trapped ID-register/MSR
-        # access after NT installs a canonical VBAR.  The HCCPARAMS hook below
-        # refuses to continue unless this early patch actually landed.
-        original_handle_msr = self.hv.handle_msr
-
-        def handle_msr(ctx, iss=None):
-            self._early_windows_checkpoint()
-            if iss is None:
-                return original_handle_msr(ctx)
-            return original_handle_msr(ctx, iss)
-
-        self.hv.handle_msr = handle_msr
         for label, guest, physical in XHCI_CONTROLLERS:
             if label not in XHCI_STREAM_GUARD_LABELS:
                 continue
@@ -162,11 +197,90 @@ class WindowsStorageHandoff:
     def status(self) -> dict:
         """Return the current boot-storage guard state without changing it."""
         return {
+            "disabled": bool(getattr(self, "_disabled", False)),
             "hooks": list(self.state.hooks),
             "reported": sorted(self.state.reported),
             "storport": self.state.storport,
             "uasp": self.state.uasp,
         }
+
+    def disable(self) -> dict:
+        """Restore binary patches and make armed HCC hooks pass through.
+
+        This is for an already-paused legacy boot. It is exact and idempotent:
+        executable bytes must be either our replacement or qualified original,
+        the UASP hvcall is removed only after its site is restored, and every
+        recorded HCC hook must resolve uniquely. The current hook PTE remains
+        in place but becomes a raw physical read so the faulting instruction
+        can retry without a reboot; future boots do not install it at all.
+        """
+        restored = []
+        uasp = self.state.uasp
+        if uasp is not None:
+            address = uasp["address"]
+            current = self._read(address, len(UASP_REPLACEMENT))
+            if current == UASP_REPLACEMENT:
+                self._write_executable(
+                    address, UASP_REPLACEMENT, UASP_ORIGINAL,
+                    "UASPStor Full64 hook disable",
+                )
+                restored.append("UASPStor Full64 hook")
+            elif current != UASP_ORIGINAL:
+                raise RuntimeError("UASPStor Full64 hook has foreign bytes")
+            self.hv.hvcall_handlers.pop(UASP_HVCALL_ID, None)
+            uasp["armed"] = False
+            uasp["disabled"] = True
+
+        storport = self.state.storport
+        if storport is not None:
+            address = storport["address"]
+            current = self._read(address, len(STORPORT_REPLACEMENT))
+            if current == STORPORT_REPLACEMENT:
+                self._write_executable(
+                    address, STORPORT_REPLACEMENT, STORPORT_ORIGINAL,
+                    "Storport ForwardIo guard disable",
+                )
+                restored.append("Storport ForwardIo guard")
+            elif current != STORPORT_ORIGINAL:
+                raise RuntimeError("Storport ForwardIo guard has foreign bytes")
+            storport["armed"] = False
+            storport["disabled"] = True
+
+        for address in self.state.hooks:
+            matches = [
+                index for index, entry in enumerate(self.hv.vm_hooks)
+                if entry[2] == address
+            ]
+            if len(matches) != 1:
+                raise RuntimeError(
+                    f"HCCPARAMS1 hook {address:#x} match count is {len(matches)}, "
+                    "expected exactly one"
+                )
+            index = matches[0]
+            old_read, old_write, base, kwargs = self.hv.vm_hooks[index]
+            if old_read is None or old_write is not None:
+                raise RuntimeError(f"HCCPARAMS1 hook {address:#x} shape changed")
+            physical = next(
+                physical
+                for _label, guest, physical in XHCI_CONTROLLERS
+                if guest + HCCPARAMS1_OFFSET == address
+            )
+
+            def passthrough(
+                hook_base, offset, width, *,
+                _address=address, _physical=physical,
+            ):
+                if hook_base + offset != _address or width != 32:
+                    raise RuntimeError(
+                        f"unexpected pass-through HCCPARAMS1 access "
+                        f"{hook_base + offset:#x}/w{width}"
+                    )
+                return self.p.read32(_physical + HCCPARAMS1_OFFSET)
+
+            self.hv.vm_hooks[index] = (passthrough, None, base, kwargs)
+
+        self._disabled = True
+        return {"restored": restored, **self.status()}
 
     def module(self, name: str) -> dict | None:
         """Return a loaded Windows kernel module's name, base, and image size."""
@@ -403,10 +517,6 @@ class WindowsStorageHandoff:
                 f"unexpected {label} HCCPARAMS1 access "
                 f"{base + offset:#x}/w{width}"
             )
-        if self.state.storport is None:
-            raise RuntimeError(
-                "Storport Forwarded-I/O guard missed the pre-adapter checkpoint"
-            )
         self._ensure_uasp_full64()
         raw = self.p.read32(physical + HCCPARAMS1_OFFSET)
         masked = raw & ~HCCPARAMS1_MAX_PSA_MASK
@@ -457,6 +567,162 @@ class WindowsStorageHandoff:
                 return address
         raise RuntimeError(f"cannot derive ntoskrnl base from VBAR_EL1={vbar:#x}")
 
+    def _loaded_module_list_head(self, kernel_base=None):
+        """Return PsLoadedModuleList.Flink, including its zero boot sentinel."""
+        if kernel_base is None:
+            kernel_base = self._kernel_base()
+        head = kernel_base + NT_PS_LOADED_MODULE_LIST_RVA
+        current = self._u64(head)
+        if current is None:
+            raise RuntimeError("cannot read PsLoadedModuleList head")
+        if current != 0 and current != head and not self._is_kernel_pointer(current):
+            raise RuntimeError(
+                f"invalid PsLoadedModuleList head pointer: {current:#x}"
+            )
+        return current
+
+    def _pe_identity(self, base):
+        """Parse the bounded identity fields of one mapped ARM64 PE image."""
+        dos = self._read(base, 64)
+        if not dos or len(dos) != 64 or dos[:2] != b"MZ":
+            return None
+        pe_offset = struct.unpack_from("<I", dos, 60)[0]
+        if pe_offset < 64 or pe_offset > 4096:
+            return None
+        coff = self._read(base + pe_offset, 24)
+        if not coff or len(coff) != 24 or coff[:4] != b"PE\0\0":
+            return None
+        machine = struct.unpack_from("<H", coff, 4)[0]
+        timestamp = struct.unpack_from("<I", coff, 8)[0]
+        optional_size = struct.unpack_from("<H", coff, 20)[0]
+        if machine != PE_MACHINE_ARM64 or optional_size < 68 or optional_size > 1024:
+            return None
+        optional = self._read(base + pe_offset + 24, optional_size)
+        if not optional or len(optional) != optional_size:
+            return None
+        if struct.unpack_from("<H", optional, 0)[0] != PE32_PLUS_MAGIC:
+            return None
+        size = struct.unpack_from("<I", optional, 56)[0]
+        checksum = struct.unpack_from("<I", optional, 64)[0]
+        if size == 0 or size > PRELINKED_SCAN_WINDOW:
+            return None
+        return {
+            "base": base,
+            "size": size,
+            "timestamp": timestamp,
+            "checksum": checksum,
+        }
+
+    def _variant_pe_matches(self, module, variant):
+        if module["size"] != variant["size"]:
+            return False
+        if any(field not in module for field in ("timestamp", "checksum")):
+            identity = self._pe_identity(module["base"])
+            if identity is None or identity["size"] != module["size"]:
+                return False
+            module.update(identity)
+        return (
+            (
+                "timestamp" not in variant
+                or module.get("timestamp") == variant["timestamp"]
+            )
+            and (
+                "checksum" not in variant
+                or module.get("checksum") == variant["checksum"]
+            )
+        )
+
+    def _storport_variant(self, module):
+        for variant in STORPORT_VARIANTS:
+            if not self._variant_pe_matches(module, variant):
+                continue
+            if all(
+                self._u32(module["base"] + rva) == expected
+                for rva, expected in variant["signatures"].items()
+            ):
+                return variant
+        return None
+
+    def _uasp_variant(self, module):
+        for variant in UASP_VARIANTS:
+            if not self._variant_pe_matches(module, variant):
+                continue
+            if not all(
+                self._u32(module["base"] + rva) == expected
+                for rva, expected in UASP_SIGNATURES.items()
+            ):
+                continue
+            function = self._read(
+                module["base"] + UASP_FIND_ADAPTER_RVA,
+                UASP_FIND_ADAPTER_SIZE,
+            )
+            try:
+                digest = _canonical_uasp_hash(function or b"")
+            except RuntimeError:
+                continue
+            if digest == variant["function_sha256"]:
+                return variant
+        return None
+
+    def _scan_prelinked_modules(self):
+        # getattr keeps this compatible with a paused run_guest whose existing
+        # handoff instance is upgraded to this class in place before retrying
+        # the faulting MMIO instruction.
+        cache = getattr(self, "_prelinked_modules_cache", None)
+        if cache is not None:
+            return cache
+        kernel_base = self._kernel_base()
+        start = max(0, kernel_base - PRELINKED_SCAN_WINDOW)
+        start = (start + PE_IMAGE_ALIGNMENT - 1) & ~(PE_IMAGE_ALIGNMENT - 1)
+        matches = {"storport.sys": [], "UASPStor.sys": []}
+        target_sizes = {
+            variant["size"]
+            for variant in (*STORPORT_VARIANTS, *UASP_VARIANTS)
+        }
+        for base in range(start, kernel_base, PE_IMAGE_ALIGNMENT):
+            module = self._pe_identity(base)
+            if module is None or module["size"] not in target_sizes:
+                continue
+            if self._storport_variant(module) is not None:
+                matches["storport.sys"].append(dict(module, name="storport.sys"))
+            if self._uasp_variant(module) is not None:
+                matches["UASPStor.sys"].append(dict(module, name="UASPStor.sys"))
+        resolved = {}
+        for name, candidates in matches.items():
+            if len(candidates) != 1:
+                raise RuntimeError(
+                    f"prelinked {name} identity match count is {len(candidates)}, "
+                    "expected exactly one"
+                )
+            resolved[name.casefold()] = candidates[0]
+        self._prelinked_modules_cache = resolved
+        return resolved
+
+    def prepare_prelinked_boot_guards(self):
+        """Resolve prelinked boot drivers and install both exact guards.
+
+        This is also the safe recovery operation for a guest paused on its
+        first trapped HCCPARAMS1 load: the caller can invoke it while paused,
+        inspect the returned identities, and continue only after both guarded
+        executable writes have passed readback.
+        """
+        if self._loaded_module_list_head() != 0:
+            raise RuntimeError("PsLoadedModuleList is already initialized")
+        modules = self._scan_prelinked_modules()
+        if self.state.uasp is None:
+            self._ensure_uasp_full64()
+        return {
+            "modules": {name: dict(module) for name, module in modules.items()},
+            "storport": self.state.storport,
+            "uasp": self.state.uasp,
+        }
+
+    def _find_prelinked_module(self, wanted_name):
+        module = self._scan_prelinked_modules().get(wanted_name.casefold())
+        if module is None:
+            raise RuntimeError(f"prelinked {wanted_name} identity is unavailable")
+        return dict(module)
+
     def _unicode_string(self, address):
         data = self._read(address, 16)
         if not data or len(data) != 16:
@@ -470,7 +736,7 @@ class WindowsStorageHandoff:
     def _find_module(self, wanted_name):
         kernel_base = self._kernel_base()
         head = kernel_base + NT_PS_LOADED_MODULE_LIST_RVA
-        current = self._u64(head)
+        current = self._loaded_module_list_head(kernel_base)
         seen = set()
         while (
             self._is_kernel_pointer(current)
@@ -506,18 +772,10 @@ class WindowsStorageHandoff:
         self._install_storport_guard(module)
 
     def _install_storport_guard(self, module):
-        if module["size"] != STORPORT_IMAGE_SIZE:
-            raise RuntimeError(
-                f"unexpected storport.sys image size: {module['size']:#x}"
-            )
-        for rva, expected in STORPORT_SIGNATURES.items():
-            actual = self._u32(module["base"] + rva)
-            if actual != expected:
-                raise RuntimeError(
-                    f"Storport RaidUnitAllocateResources identity mismatch at "
-                    f"RVA {rva:#x}: expected {expected:#010x}, got {actual!r}"
-                )
-        address = module["base"] + STORPORT_PATCH_RVA
+        variant = self._storport_variant(module)
+        if variant is None:
+            raise RuntimeError("Storport RaidUnitAllocateResources identity mismatch")
+        address = module["base"] + variant["patch_rva"]
         physical = self._write_executable(
             address,
             STORPORT_ORIGINAL,
@@ -557,30 +815,27 @@ class WindowsStorageHandoff:
     def _ensure_uasp_full64(self):
         if self.state.uasp is not None:
             return
-        module = self._find_module("UASPStor.sys")
+        module_list = self._loaded_module_list_head()
+        module = (
+            self._find_prelinked_module("UASPStor.sys")
+            if module_list == 0
+            else self._find_module("UASPStor.sys")
+        )
         if module is None:
             raise RuntimeError(
                 "UASPStor full64 guard missed the pre-enumeration checkpoint"
             )
-        if module["size"] != UASP_IMAGE_SIZE:
-            raise RuntimeError(
-                f"unexpected UASPStor.sys image size: {module['size']:#x}"
-            )
-        for rva, expected in UASP_SIGNATURES.items():
-            actual = self._u32(module["base"] + rva)
-            if actual != expected:
-                raise RuntimeError(
-                    f"UASPStor identity mismatch at RVA {rva:#x}: "
-                    f"expected {expected:#010x}, got {actual!r}"
-                )
+        variant = self._uasp_variant(module)
+        if variant is None:
+            raise RuntimeError("UASPStor UaspFindAdapter identity mismatch")
         function = self._read(
             module["base"] + UASP_FIND_ADAPTER_RVA, UASP_FIND_ADAPTER_SIZE
         )
         digest = _canonical_uasp_hash(function or b"")
-        if digest != UASP_FIND_ADAPTER_SHA256:
+        if digest != variant["function_sha256"]:
             raise RuntimeError(
                 "UASPStor UaspFindAdapter canonical identity mismatch: "
-                f"expected {UASP_FIND_ADAPTER_SHA256}, got {digest}"
+                f"expected {variant['function_sha256']}, got {digest}"
             )
         hccparams1 = self.p.read32(
             XHCI_CONTROLLERS[0][2] + HCCPARAMS1_OFFSET

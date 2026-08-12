@@ -96,6 +96,12 @@ d3dgolden-arm64.exe: d3dgolden.c
 # clean diagnostic rather than a launch failure). --control-warp runs the same
 # oracle against Microsoft D3D11 + WARP. --system-hardware loads the Microsoft
 # runtime but selects the Apple AGX adapter, proving the registered Aurora UMD.
+# --compute-only and --graphics-only split the two execution rungs while still
+# creating a fresh device, so a cross-pipe dependency can be tested separately.
+# --inter-rung-delay-ms N keeps the combined workload but inserts a bounded
+# delay only after compute readback has been numerically verified, allowing a
+# live-but-already-satisfied CDM->VDM barrier to be isolated without changing
+# command or barrier semantics.
 d3d11probe-x64.exe: d3d11probe.c
 	$(CC_X64) $(CFLAGS) -o $@ $< -ldxguid -luuid
 	$(STRIP) $@

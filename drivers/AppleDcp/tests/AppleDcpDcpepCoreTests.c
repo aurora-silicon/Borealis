@@ -24,6 +24,14 @@ static void check_bytes(const uint8_t *got, const uint8_t *want, size_t len, con
     }
 }
 
+static uint32_t test_get_u32le(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] |
+           ((uint32_t)bytes[1] << 8) |
+           ((uint32_t)bytes[2] << 16) |
+           ((uint32_t)bytes[3] << 24);
+}
+
 /* ---- Constants ---- */
 
 static void test_constants(void)
@@ -671,6 +679,11 @@ static void test_j414s_swap_payload(void)
                 "A408 ts3 = 120");
     check(payload[0x50] == 0x21 && payload[0x54] == 3,
           "A408 swap/surface IDs");
+    check(test_get_u32le(payload + ASI_DCPEP_SWAP_BL_VALUE_OFFSET) ==
+              ASI_DCPEP_BACKLIGHT_DEFAULT_DAC &&
+              payload[ASI_DCPEP_SWAP_BL_POWER_OFFSET] ==
+                  ASI_DCPEP_BACKLIGHT_POWER_ON,
+          "A408 unset brightness preserves the historical 99-nit default");
     check(memcmp(payload + 0x468u + 11u, "ARGB", 4) == 0,
           "A408 BGRA fourcc wire bytes");
     check(asi_dcpep_call_pack(
@@ -692,6 +705,25 @@ static void test_j414s_swap_payload(void)
     check(asi_dcpep_swap_rec_set_timestamps(payload, 0) ==
               ASI_DCPEP_ERR_ARGUMENT,
           "A408 rejects zero timestamp");
+
+    config.use_backlight = true;
+    config.backlight_dac = UINT32_C(0x12345670);
+    config.backlight_power = ASI_DCPEP_BACKLIGHT_POWER_ON;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
+          "A408 custom brightness pack");
+    check(test_get_u32le(payload + ASI_DCPEP_SWAP_BL_VALUE_OFFSET) ==
+              UINT32_C(0x12345670) &&
+              payload[ASI_DCPEP_SWAP_BL_POWER_OFFSET] ==
+                  ASI_DCPEP_BACKLIGHT_POWER_ON,
+          "A408 carries the requested brightness DAC and power");
+    config.backlight_dac = 0;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK &&
+              test_get_u32le(payload + ASI_DCPEP_SWAP_BL_VALUE_OFFSET) == 0,
+          "A408 custom minimum brightness preserves DAC zero");
+    config.backlight_power = 1;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "A408 rejects unknown backlight power flags");
 }
 
 /* ---- Pinned methods ---- */

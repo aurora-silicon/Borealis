@@ -455,6 +455,8 @@ static int process_render(
     struct ntasi_agx_g14x_render_scene scene;
     struct ntasi_agx_g14x_vertex_config vertex;
     struct ntasi_agx_g14x_fragment_config fragment;
+    const struct ntasi_agx_submit_attachment_set empty_fragment_attachments =
+        {0};
     struct ntasi_agx_g14x_vertex_buffers vertex_buffers;
     struct ntasi_agx_g14x_fragment_buffers fragment_buffers;
     uint32_t vertex_stamp = stamp_advance(
@@ -550,7 +552,8 @@ static int process_render(
     fragment.render = &command->payload.render;
     fragment.tile_info = &memory->tile_info;
     fragment.scene = &scene;
-    fragment.attachments = &command->attachments[1];
+    fragment.attachments = resources->suppress_fragment_attachments != 0u ?
+        &empty_fragment_attachments : &command->attachments[1];
     fragment.work_command_dva = fragment_work.dva;
     fragment.microsequence_dva = fragment_micro.dva;
     fragment.aux_fb_dva = aux_fb.dva;

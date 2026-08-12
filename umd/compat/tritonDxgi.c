@@ -22,6 +22,207 @@
 #include "tritonPresent.h"
 #include "triton_log.h"
 
+/* Own the D3D11.3/11.4 interface identifiers locally. llvm-mingw declares
+ * the SDK IID names as externs, which makes a compile-only seam audit depend
+ * on dxguid even though QueryInterface only needs their immutable bytes. */
+static const GUID TRITON_IID_ID3D11Device5 = {
+    0x8ffde202, 0xa0e7, 0x45df,
+    {0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0}
+};
+static const GUID TRITON_IID_ID3D11DeviceContext4 = {
+    0x917600da, 0xf58c, 0x4c33,
+    {0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24}
+};
+static const GUID TRITON_IID_ID3D11Fence = {
+    0xaffde9d1, 0x1df7, 0x4bb7,
+    {0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80}
+};
+
+static BOOL
+tritonPresentEnsureFenceLocked(PTRITON_DEVICE pD)
+{
+    ID3D11Device5 *device5 = NULL;
+    ID3D11DeviceContext4 *context4 = NULL;
+    ID3D11Fence *fence = NULL;
+    HRESULT hr;
+
+    if (pD->presentFenceReady)
+        return TRUE;
+    if (pD->presentFenceDisabled || pD->pDev1 == NULL || pD->pCtx1 == NULL)
+        return FALSE;
+    pD->presentFenceDisabled = TRUE;
+
+    hr = ID3D11Device1_QueryInterface(
+        pD->pDev1, &TRITON_IID_ID3D11Device5, (void **)&device5);
+    if (FAILED(hr) || device5 == NULL)
+        goto fail;
+    hr = ID3D11DeviceContext1_QueryInterface(
+        pD->pCtx1, &TRITON_IID_ID3D11DeviceContext4, (void **)&context4);
+    if (FAILED(hr) || context4 == NULL)
+        goto fail;
+    hr = ID3D11Device5_CreateFence(
+        device5, 0u, D3D11_FENCE_FLAG_NONE,
+        &TRITON_IID_ID3D11Fence, (void **)&fence);
+    if (FAILED(hr) || fence == NULL)
+        goto fail;
+
+    ID3D11Device5_Release(device5);
+    pD->pCtx4 = context4;
+    pD->pPresentFence = fence;
+    pD->presentFenceValue = 0u;
+    pD->presentFenceDisabled = FALSE;
+    pD->presentFenceReady = TRUE;
+    TR_LOG("present-fence: direct scanout completion gate ready");
+    return TRUE;
+
+fail:
+    if (fence != NULL)
+        ID3D11Fence_Release(fence);
+    if (context4 != NULL)
+        ID3D11DeviceContext4_Release(context4);
+    if (device5 != NULL)
+        ID3D11Device5_Release(device5);
+    TR_LOG("present-fence: unavailable hr=0x%08lx", (unsigned long)hr);
+    return FALSE;
+}
+
+static HANDLE
+tritonPresentTakeEventLocked(PTRITON_DEVICE pD)
+{
+    for (UINT i = 0u; i < pD->presentEventPoolCount; ++i) {
+        HANDLE event = pD->presentEventPool[i];
+        if (!pD->presentEventPoolArmed[i] ||
+            WaitForSingleObject(event, 0u) == WAIT_OBJECT_0) {
+            UINT last = --pD->presentEventPoolCount;
+            pD->presentEventPool[i] = pD->presentEventPool[last];
+            pD->presentEventPoolArmed[i] =
+                pD->presentEventPoolArmed[last];
+            return event;
+        }
+    }
+    return CreateEventW(NULL, FALSE, FALSE, NULL);
+}
+
+static void
+tritonPresentReturnEventLocked(PTRITON_DEVICE pD, HANDLE event, BOOL armed)
+{
+    if (event == NULL)
+        return;
+    if (pD->presentEventPoolCount < TRITON_PRESENT_EVENT_POOL) {
+        const UINT index = pD->presentEventPoolCount++;
+        pD->presentEventPool[index] = event;
+        pD->presentEventPoolArmed[index] = armed;
+    } else if (!armed) {
+        CloseHandle(event);
+    } else {
+        /* A late SetEventOnCompletion must never target a recycled handle.
+         * The leak is bounded by concurrent timed-out presents and is safer
+         * than signaling an unrelated future kernel object. */
+        TR_LOG("present-fence: retaining armed overflow event=%p", event);
+    }
+}
+
+static HRESULT
+tritonPresentFlushAndWait(PTRITON_DEVICE pD)
+{
+    ID3D11Fence *fence = NULL;
+    HANDLE event = NULL;
+    UINT64 value;
+    BOOL armed = FALSE;
+    HRESULT hr = S_OK;
+    unsigned extensions = 0u;
+    ULONGLONG deadline;
+
+    if (pD == NULL || pD->pCtx1 == NULL || !pD->presentLockInit)
+        return DXGI_ERROR_UNSUPPORTED;
+
+    EnterCriticalSection(&pD->presentLock);
+    if (!tritonPresentEnsureFenceLocked(pD)) {
+        LeaveCriticalSection(&pD->presentLock);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    value = ++pD->presentFenceValue;
+    ID3D11DeviceContext4_Signal(pD->pCtx4, pD->pPresentFence, value);
+    ID3D11DeviceContext1_Flush(pD->pCtx1);
+    if (ID3D11Fence_GetCompletedValue(pD->pPresentFence) >= value) {
+        LeaveCriticalSection(&pD->presentLock);
+        return S_OK;
+    }
+
+    event = tritonPresentTakeEventLocked(pD);
+    if (event == NULL) {
+        LeaveCriticalSection(&pD->presentLock);
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    while (WaitForSingleObject(event, 0u) == WAIT_OBJECT_0)
+        ;
+    hr = ID3D11Fence_SetEventOnCompletion(
+        pD->pPresentFence, value, event);
+    if (FAILED(hr)) {
+        /* DXVK/Honeykrisp may have armed the kernel event before a later
+         * transport step reported failure. Treat it as outstanding so a
+         * future handle reuse can never receive this fence's late signal. */
+        tritonPresentReturnEventLocked(pD, event, TRUE);
+        LeaveCriticalSection(&pD->presentLock);
+        return hr;
+    }
+    armed = TRUE;
+    fence = pD->pPresentFence;
+    ID3D11Fence_AddRef(fence);
+    LeaveCriticalSection(&pD->presentLock);
+
+    deadline = GetTickCount64() + TRITON_PRESENT_DEADLINE_MS;
+    while (ID3D11Fence_GetCompletedValue(fence) < value) {
+        ULONGLONG now = GetTickCount64();
+        DWORD wait_ms;
+        DWORD wait_result;
+
+        if (now >= deadline) {
+            if (extensions < TRITON_PRESENT_MAX_EXTENSIONS &&
+                ID3D11Device1_GetDeviceRemovedReason(pD->pDev1) == S_OK) {
+                ++extensions;
+                deadline = now + TRITON_PRESENT_DEADLINE_MS;
+                continue;
+            }
+            hr = DXGI_ERROR_DEVICE_HUNG;
+            break;
+        }
+        wait_ms = (DWORD)(deadline - now);
+        wait_result = WaitForSingleObject(event, wait_ms);
+        if (wait_result == WAIT_TIMEOUT)
+            continue;
+        if (wait_result != WAIT_OBJECT_0) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
+        armed = FALSE;
+        if (ID3D11Fence_GetCompletedValue(fence) >= value)
+            break;
+
+        /* The event and completed-value publication may race. Re-arm the
+         * one-shot event before sleeping again; the fence value remains the
+         * sole completion authority. */
+        EnterCriticalSection(&pD->presentLock);
+        hr = ID3D11Fence_SetEventOnCompletion(fence, value, event);
+        LeaveCriticalSection(&pD->presentLock);
+        if (FAILED(hr))
+            break;
+        armed = TRUE;
+    }
+
+    if (SUCCEEDED(hr) && ID3D11Fence_GetCompletedValue(fence) < value)
+        hr = DXGI_ERROR_DEVICE_HUNG;
+    ID3D11Fence_Release(fence);
+    EnterCriticalSection(&pD->presentLock);
+    tritonPresentReturnEventLocked(pD, event, armed);
+    LeaveCriticalSection(&pD->presentLock);
+    if (FAILED(hr))
+        TR_LOG("present-fence: direct scanout blocked hr=0x%08lx value=%llu",
+               (unsigned long)hr, (unsigned long long)value);
+    return hr;
+}
+
 static HRESULT
 tritonCopyPresentToRuntimeAllocation(PTRITON_DEVICE pD,
                                      PTRITON_RESOURCE src)
@@ -154,7 +355,15 @@ tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
-    ID3D11DeviceContext1_Flush(pD->pCtx1);
+    if (src->IsLinearScanout) {
+        hr = tritonPresentFlushAndWait(pD);
+        if (FAILED(hr)) {
+            InterlockedDecrement(&pD->presentInFlight);
+            return hr;
+        }
+    } else {
+        ID3D11DeviceContext1_Flush(pD->pCtx1);
+    }
     memset(&cb, 0, sizeof(cb));
     cb.hSrcAllocation = src->hKMAllocation;
     cb.hDstAllocation = dst ? dst->hKMAllocation : 0;
@@ -213,7 +422,15 @@ tritonDxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *args)
         return DXGI_ERROR_UNSUPPORTED;
     memset(&cb, 0, sizeof(cb));
     cb.hPrimaryAllocation = r->hKMAllocation;
-    return pD->KTCallbacks.pfnSetDisplayModeCb(pD->hRTDevice.handle, &cb);
+    TR_LOG("SetDisplayModeCb begin allocation=%u",
+           (unsigned)r->hKMAllocation);
+    {
+        HRESULT hr = pD->KTCallbacks.pfnSetDisplayModeCb(
+            pD->hRTDevice.handle, &cb);
+        TR_LOG("SetDisplayModeCb end allocation=%u hr=0x%08lx",
+               (unsigned)r->hKMAllocation, (unsigned long)hr);
+        return hr;
+    }
 }
 
 static HRESULT APIENTRY
@@ -244,8 +461,10 @@ tritonDxgiRotateResourceIdentities(
     D3DKMT_HANDLE importAllocation, importResource;
     ID3D11Texture2D *presentStaging;
     SIZE_T presentAllocationSize;
+    SIZE_T scanoutRowPitch;
     BOOL shared, presentable, ownsKmResource;
     BOOL usesCpuPresentCopy;
+    BOOL linearScanout;
 
     if (args == NULL)
         return E_INVALIDARG;
@@ -266,10 +485,12 @@ tritonDxgiRotateResourceIdentities(
     importResource = first->hImportResKmt;
     presentStaging = first->pPresentStaging;
     presentAllocationSize = first->PresentAllocationSize;
+    scanoutRowPitch = first->ScanoutRowPitch;
     shared = first->IsShared;
     presentable = first->IsPresentable;
     ownsKmResource = first->OwnsKmResource;
     usesCpuPresentCopy = first->UsesCpuPresentCopy;
+    linearScanout = first->IsLinearScanout;
     for (UINT i = 0; i + 1 < args->Resources; ++i) {
         PTRITON_RESOURCE a = (PTRITON_RESOURCE)(uintptr_t)args->pResources[i];
         PTRITON_RESOURCE b = (PTRITON_RESOURCE)(uintptr_t)args->pResources[i + 1];
@@ -280,10 +501,12 @@ tritonDxgiRotateResourceIdentities(
         a->hImportResKmt = b->hImportResKmt;
         a->pPresentStaging = b->pPresentStaging;
         a->PresentAllocationSize = b->PresentAllocationSize;
+        a->ScanoutRowPitch = b->ScanoutRowPitch;
         a->IsShared = b->IsShared;
         a->IsPresentable = b->IsPresentable;
         a->OwnsKmResource = b->OwnsKmResource;
         a->UsesCpuPresentCopy = b->UsesCpuPresentCopy;
+        a->IsLinearScanout = b->IsLinearScanout;
     }
     {
         PTRITON_RESOURCE last =
@@ -295,10 +518,12 @@ tritonDxgiRotateResourceIdentities(
         last->hImportResKmt = importResource;
         last->pPresentStaging = presentStaging;
         last->PresentAllocationSize = presentAllocationSize;
+        last->ScanoutRowPitch = scanoutRowPitch;
         last->IsShared = shared;
         last->IsPresentable = presentable;
         last->OwnsKmResource = ownsKmResource;
         last->UsesCpuPresentCopy = usesCpuPresentCopy;
+        last->IsLinearScanout = linearScanout;
     }
     for (UINT i = 0; i < args->Resources; ++i) {
         HRESULT hr = tritonResourceRecreateViews(

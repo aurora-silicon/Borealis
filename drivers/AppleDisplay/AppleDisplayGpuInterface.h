@@ -11,11 +11,11 @@
  * linear surfaces into both scanout DART streams and synchronously publishing
  * one through DCP. Version 2 deliberately exposes neither a display-complete
  * fence nor VSync: SET_SURFACE command acceptance is not scanout completion.
- * Version 3 adds present completion, swap-id correlation, a
- * completion-generation retirement rule that removes v2's panel-power-cycle
- * requirement, and an explicit dead-swap outcome. Its ABI is DEFINED here and
- * agreed with the render side; the display-side implementation is not wired
- * into DxgkDdiQueryInterface yet, so querying the v3 GUID currently fails.
+ * Version 3 adds present completion, exact swap-id transaction retirement
+ * that removes v2's panel-power-cycle requirement in the normal path, and an
+ * explicit definitive-death outcome. Its ABI is implemented under its own
+ * GUID. Transport-uncertain swaps remain pinned until a late exact verdict or
+ * a D3 + RTKit quiesce barrier.
  * Version 3 still exposes no VSync, because this hardware has none for
  * anybody -- see the v3 commentary below.
  * Nothing in
@@ -243,8 +243,8 @@ enum apple_display_retirement_model {
      * RTKit quiesce barrier. Correct, and unusable for double buffering. */
     APPLE_DISPLAY_RETIREMENT_QUIESCE_BARRIER = 0,
     /*
-     * A surface is retired once at least one swap has COMPLETED after the
-     * surface stopped being the scanout source.
+     * A surface is retired only when the exact swap transaction which named
+     * it as `old` completes.
      *
      * This is Asahi's rule. They keep a displaced framebuffer alive "until
      * after we get a swap complete for the swap unbinding it", because losing
@@ -253,21 +253,24 @@ enum apple_display_retirement_model {
      * the tagged swap id stops matching the last completed one
      * (iomfb_template.c:741-751, :1148-1158).
      *
-     * The display side implements it against a monotonic completion
-     * generation counter rather than swap ids. Asahi compare ids for
-     * inequality, which silently fails if an id recurs; ids come from DCP via
-     * A407 and nothing in m1n1 or Asahi promises they are monotonic or
-     * unique. A generation counter means the same thing and cannot alias.
+     * The display side retains a tombstone `{swap_id,new,old,state}`.  A D589
+     * lookup must match that exact transaction; an unknown or earlier
+     * completion cannot retire a later transaction's pages.  DCP ids may be
+     * reused only after a definitive terminal verdict has removed ambiguity.
      *
      * An ABANDONED swap retires NOTHING: nothing reached the panel, so
      * nothing was displaced.
      */
     APPLE_DISPLAY_RETIREMENT_COMPLETION_GENERATION = 1,
+    /* Preferred name for value 1.  The old enumerator remains ABI source
+     * compatible; completion_generation in callbacks is diagnostic only. */
+    APPLE_DISPLAY_RETIREMENT_EXACT_SWAP = 1,
 };
 
 enum apple_display_completion_status {
     APPLE_DISPLAY_PRESENT_COMPLETED = 0,
-    /* This swap will never complete. Retire it and move on; do not wait. */
+    /* Firmware gave a definitive D592 or A408 Ret!=0 verdict, or a physical
+     * D3 + RTKit quiesce barrier resolved an uncertain transaction. */
     APPLE_DISPLAY_PRESENT_ABANDONED = 1,
 };
 
@@ -339,10 +342,9 @@ struct apple_display_present_completion {
      */
     uint64_t flip_timestamp_qpc;
     /*
-     * Monotonic count of completions observed by the display side. A surface
-     * displaced at generation G is retired once this exceeds G. Provided so
-     * the render side can reason about retirement without polling, and so
-     * ordering is explicit rather than implied by callback arrival order.
+     * Monotonic count of exact completions observed by the display side.
+     * Diagnostic ordering only: it never authorizes page release. Use
+     * query_surface_retired or the transaction-correlated callback.
      */
     uint64_t completion_generation;
 };
@@ -351,16 +353,17 @@ struct apple_display_present_completion {
  * v3 contract additions on top of v2's rules 1, 2, 5, 6 and 7, which all
  * still apply unchanged:
  *
- * A. RETIREMENT. When caps.retirement_model is COMPLETION_GENERATION,
+ * A. RETIREMENT. When caps.retirement_model is EXACT_SWAP (numeric value 1),
  *    UnmapScanout succeeds as soon as the surface is retired -- no panel
  *    power cycle, no adapter D3. That is what makes A/B double buffering
  *    possible. The render driver must still retain every backing page until
  *    UnmapScanout returns success. When the model is QUIESCE_BARRIER the v2
  *    rule applies verbatim; check the cap, do not assume.
  *
- * B. CORRELATION. present_scanout hands back the swap_id the completion will
- *    carry, before the completion can arrive. A present that fails
- *    synchronously produces no completion and no swap_id.
+ * B. CORRELATION. present_scanout writes the A407 swap_id before entering
+ *    A408, so a reentrant D589 can already be correlated. If A408 transport or
+ *    response parsing is uncertain, the call may fail with a nonzero
+ *    out_swap_id: retain both surfaces until a late callback or quiesce.
  *
  * C. CALLBACK IRQL AND REENTRANCY -- read before writing the handler:
  *      - Write the callback for DISPATCH_LEVEL. Non-paged code, non-paged
@@ -376,10 +379,11 @@ struct apple_display_present_completion {
  *        NULL; unregistration is synchronous and, on return, no callback is
  *        running or will run.
  *
- * D. DEATH. Every present reaches exactly one terminal outcome. A swap that
- *    firmware neither completes nor aborts is abandoned with reason DEADLINE
- *    rather than left outstanding, so the render side always learns and the
- *    present queue never stalls into a TDR.
+ * D. DEATH. D592 and a syntactically valid A408 Ret!=0 are definitive.
+ *    Timeout, transport failure, and response-parse failure are UNCERTAIN,
+ *    close further presents, retain both surfaces, and are resolved only by a
+ *    late exact verdict or D3 + RTKit quiesce.  DEADLINE is reported as a
+ *    terminal callback only after that physical barrier.
  *
  * E. NO COMPLETION SOURCE. When caps.completion_source is NONE, registration
  *    succeeds but nothing is ever delivered, present_scanout still returns a

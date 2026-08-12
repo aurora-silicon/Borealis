@@ -94,7 +94,8 @@ int asi_dcp_dcpep_runtime_init(
 {
     if (runtime == NULL || rtkit == NULL || shmem == NULL || ops == NULL ||
         shmem_dva == 0 || shmem_size < ASI_DCPEP_SHMEM_SIZE ||
-        ops->pump == NULL || rtkit->booted == false) {
+        ops->pump == NULL || ops->now_us == NULL ||
+        rtkit->booted == false) {
         return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
     }
     memset(runtime, 0, sizeof(*runtime));
@@ -110,12 +111,15 @@ int asi_dcp_dcpep_runtime_init(
 int asi_dcp_dcpep_runtime_initialize(
     struct asi_dcp_dcpep_runtime *runtime)
 {
-    uint32_t attempt;
+    uint64_t start_us;
 
     if (runtime == NULL || runtime->rtkit == NULL || runtime->shmem == NULL ||
         runtime->initialized != 0 || runtime->rtkit->booted == false) {
         return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
     }
+    runtime->init_poll_count = 0;
+    runtime->init_elapsed_us = 0;
+    start_us = runtime->ops.now_us(runtime->opaque);
     memset(runtime->shmem, 0, ASI_DCPEP_SHMEM_SIZE);
     if (ntasi_rtkit_runtime_send_application(
             runtime->rtkit, ASI_DCPEP_ENDPOINT,
@@ -123,12 +127,19 @@ int asi_dcp_dcpep_runtime_initialize(
         NTASI_RTKIT_RUNTIME_OK) {
         return ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
     }
-    for (attempt = 0; attempt < runtime->rtkit->poll_limit; attempt++) {
+    for (;;) {
         struct ntasi_asc_message message;
         int status = service_once(runtime, &message);
+        uint64_t now_us;
+
+        runtime->init_poll_count++;
 
         if (status == ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE) {
             if (asi_dcpep_msg_is_init_complete(message.payload)) {
+                now_us = runtime->ops.now_us(runtime->opaque);
+                if (now_us < start_us)
+                    return ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
+                runtime->init_elapsed_us = now_us - start_us;
                 runtime->initialized = 1;
                 runtime->command_offset = 0;
                 return ASI_DCP_DCPEP_RUNTIME_OK;
@@ -138,14 +149,18 @@ int asi_dcp_dcpep_runtime_initialize(
             status = dispatch_callback(runtime, message.payload);
             if (status != ASI_DCP_DCPEP_RUNTIME_OK)
                 return status;
-            continue;
         }
         if (status < 0)
             return status;
+        now_us = runtime->ops.now_us(runtime->opaque);
+        if (now_us < start_us)
+            return ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
+        runtime->init_elapsed_us = now_us - start_us;
+        if (runtime->init_elapsed_us >= ASI_DCP_DCPEP_INIT_TIMEOUT_US)
+            return ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT;
         if (wait_pump(runtime) != ASI_DCP_DCPEP_RUNTIME_OK)
             return ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
     }
-    return ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT;
 }
 
 int asi_dcp_dcpep_runtime_call(

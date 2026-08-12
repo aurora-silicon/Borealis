@@ -42,6 +42,20 @@ typedef struct TRITON_VK_MEMORY_REQUIREMENTS {
     uint32_t padding;
 } TRITON_VK_MEMORY_REQUIREMENTS;
 
+typedef struct TRITON_VK_IMAGE_SUBRESOURCE {
+    uint32_t aspectMask;
+    uint32_t mipLevel;
+    uint32_t arrayLayer;
+} TRITON_VK_IMAGE_SUBRESOURCE;
+
+typedef struct TRITON_VK_SUBRESOURCE_LAYOUT {
+    uint64_t offset;
+    uint64_t size;
+    uint64_t rowPitch;
+    uint64_t arrayPitch;
+    uint64_t depthPitch;
+} TRITON_VK_SUBRESOURCE_LAYOUT;
+
 typedef struct TRITON_VK_INTEROP_DEVICE TRITON_VK_INTEROP_DEVICE;
 typedef struct TRITON_VK_INTEROP_DEVICE1 TRITON_VK_INTEROP_DEVICE1;
 typedef struct TRITON_VK_INTEROP_SURFACE TRITON_VK_INTEROP_SURFACE;
@@ -114,6 +128,9 @@ typedef void *(WINAPI *PFN_TRITON_VK_GET_DEVICE_PROC_ADDR)(
     void *, const char *);
 typedef void (WINAPI *PFN_TRITON_VK_GET_IMAGE_MEMORY_REQUIREMENTS)(
     void *, TRITON_VK_IMAGE, TRITON_VK_MEMORY_REQUIREMENTS *);
+typedef void (WINAPI *PFN_TRITON_VK_GET_IMAGE_SUBRESOURCE_LAYOUT)(
+    void *, TRITON_VK_IMAGE, const TRITON_VK_IMAGE_SUBRESOURCE *,
+    TRITON_VK_SUBRESOURCE_LAYOUT *);
 
 static const GUID TRITON_IID_IDXGIVkInteropSurface = {
     0x5546cf8c, 0x77e7, 0x4341,
@@ -141,6 +158,10 @@ typedef struct TRITON_SHARED_TEXTURE_METADATA {
 
 _Static_assert(sizeof(TRITON_VK_MEMORY_REQUIREMENTS) == 24u,
                "Vulkan memory-requirements ABI drift");
+_Static_assert(sizeof(TRITON_VK_IMAGE_SUBRESOURCE) == 12u,
+               "Vulkan image-subresource ABI drift");
+_Static_assert(sizeof(TRITON_VK_SUBRESOURCE_LAYOUT) == 40u,
+               "Vulkan subresource-layout ABI drift");
 _Static_assert(sizeof(TRITON_SHARED_TEXTURE_METADATA) == 48u,
                "DXVK shared-texture metadata ABI drift");
 
@@ -301,7 +322,8 @@ tritonShareKmObject(D3DKMT_HANDLE object, HANDLE *out_handle)
 static BOOL
 tritonMeasureExternalTexture(PTRITON_DEVICE pD,
                              const D3D11_TEXTURE2D_DESC *desc,
-                             uint64_t *out_size)
+                             uint64_t *out_size,
+                             TRITON_VK_SUBRESOURCE_LAYOUT *out_layout)
 {
     ID3D11Texture2D *probe = NULL;
     TRITON_VK_INTEROP_SURFACE *surface = NULL;
@@ -310,8 +332,11 @@ tritonMeasureExternalTexture(PTRITON_DEVICE pD,
     void *vk_device = NULL;
     TRITON_VK_IMAGE image = 0;
     TRITON_VK_MEMORY_REQUIREMENTS requirements;
+    TRITON_VK_IMAGE_SUBRESOURCE subresource;
+    TRITON_VK_SUBRESOURCE_LAYOUT layout;
     PFN_TRITON_VK_GET_DEVICE_PROC_ADDR gdpa = NULL;
     PFN_TRITON_VK_GET_IMAGE_MEMORY_REQUIREMENTS get_requirements = NULL;
+    PFN_TRITON_VK_GET_IMAGE_SUBRESOURCE_LAYOUT get_layout = NULL;
     HRESULT hr;
     BOOL ok = FALSE;
     union {
@@ -322,10 +347,16 @@ tritonMeasureExternalTexture(PTRITON_DEVICE pD,
         void *source;
         PFN_TRITON_VK_GET_IMAGE_MEMORY_REQUIREMENTS target;
     } requirements_cast;
+    union {
+        void *source;
+        PFN_TRITON_VK_GET_IMAGE_SUBRESOURCE_LAYOUT target;
+    } layout_cast;
 
     if (pD == NULL || pD->pDev1 == NULL || desc == NULL || out_size == NULL)
         return FALSE;
     *out_size = 0;
+    if (out_layout != NULL)
+        memset(out_layout, 0, sizeof(*out_layout));
     hr = ID3D11Device1_CreateTexture2D(pD->pDev1, desc, NULL, &probe);
     if (FAILED(hr) || probe == NULL) {
         TR_LOG("external: measure CreateTexture2D failed hr=0x%08lx texture=%p",
@@ -381,6 +412,15 @@ tritonMeasureExternalTexture(PTRITON_DEVICE pD,
         TR_LOG("external: vkGetImageMemoryRequirements is absent");
         goto done;
     }
+    if (out_layout != NULL) {
+        layout_cast.source =
+            gdpa(vk_device, "vkGetImageSubresourceLayout");
+        get_layout = layout_cast.target;
+        if (get_layout == NULL) {
+            TR_LOG("external: vkGetImageSubresourceLayout is absent");
+            goto done;
+        }
+    }
     memset(&requirements, 0, sizeof(requirements));
     get_requirements(vk_device, image, &requirements);
     if (requirements.size == 0u || requirements.alignment == 0u ||
@@ -398,6 +438,19 @@ tritonMeasureExternalTexture(PTRITON_DEVICE pD,
            (unsigned long long)requirements.alignment,
            (unsigned)requirements.memoryTypeBits);
     *out_size = requirements.size;
+    if (out_layout != NULL) {
+        memset(&subresource, 0, sizeof(subresource));
+        memset(&layout, 0, sizeof(layout));
+        subresource.aspectMask = 1u; /* VK_IMAGE_ASPECT_COLOR_BIT */
+        get_layout(vk_device, image, &subresource, &layout);
+        TR_LOG("external: linear layout offset=%llu size=%llu row=%llu array=%llu depth=%llu",
+               (unsigned long long)layout.offset,
+               (unsigned long long)layout.size,
+               (unsigned long long)layout.rowPitch,
+               (unsigned long long)layout.arrayPitch,
+               (unsigned long long)layout.depthPitch);
+        *out_layout = layout;
+    }
     ok = TRUE;
 
 done:
@@ -518,9 +571,15 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     struct agxw_alloc_private allocation_private;
     D3DDDI_ALLOCATIONINFO2 info;
     D3DDDICB_ALLOCATE allocate;
+    TRITON_VK_SUBRESOURCE_LAYOUT linear_layout;
     uint64_t allocation_size = 0;
+    uint64_t scanout_row_bytes = 0;
+    uint64_t scanout_used_bytes = 0;
     uint32_t d3d_format;
+    BOOL primary;
     BOOL presentable;
+    BOOL linear_candidate;
+    BOOL linear_scanout = FALSE;
     HRESULT import_hr;
     HRESULT hr;
 
@@ -533,6 +592,10 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         usage != D3D11_USAGE_DEFAULT || cpu != 0u ||
         !tritonDxgiToD3dFormat(args->Format, &d3d_format))
         return DXGI_ERROR_UNSUPPORTED;
+
+    primary = args->pPrimaryDesc != NULL &&
+        (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u;
+    presentable = primary;
 
     memset(&desc, 0, sizeof(desc));
     desc.Width = resource->Width;
@@ -547,15 +610,55 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     desc.MiscFlags = (misc | D3D11_RESOURCE_MISC_SHARED) &
                      ~(D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
                        D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
-    if (desc.Width == 0u || desc.Height == 0u ||
-        !tritonMeasureExternalTexture(pD, &desc, &allocation_size))
+    if (desc.Width == 0u || desc.Height == 0u)
+        return DXGI_ERROR_UNSUPPORTED;
+
+    /* Only the exact packed BGRA primary can become a direct scanout image.
+     * Ask Aurora's renamed DXVK for a Vulkan linear shared image, then verify
+     * the actual subresource layout rather than inferring pitch from width.
+     * If the format/driver cannot provide tight rows, remeasure an ordinary
+     * image and retain the correctness-first staging/Lock2 fallback. */
+    linear_candidate = primary &&
+        (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+         desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+         desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+         desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+    if (linear_candidate) {
+        scanout_row_bytes = (uint64_t)desc.Width * 4u;
+        if (desc.Height > UINT64_MAX / scanout_row_bytes)
+            return DXGI_ERROR_UNSUPPORTED;
+        scanout_used_bytes = scanout_row_bytes * (uint64_t)desc.Height;
+        desc.MiscFlags |= TRITON_D3D11_MISC_LINEAR_EXPORT;
+        memset(&linear_layout, 0, sizeof(linear_layout));
+        if (tritonMeasureExternalTexture(
+                pD, &desc, &allocation_size, &linear_layout) &&
+            linear_layout.offset == 0u &&
+            linear_layout.rowPitch == scanout_row_bytes &&
+            linear_layout.size >= scanout_used_bytes &&
+            allocation_size >= scanout_used_bytes &&
+            linear_layout.size <= allocation_size) {
+            linear_scanout = TRUE;
+        } else {
+            TR_LOG("external: tight linear scanout unavailable %ux%u fmt=%u; retaining CPU fallback",
+                   (unsigned)desc.Width, (unsigned)desc.Height,
+                   (unsigned)desc.Format);
+            desc.MiscFlags &= ~TRITON_D3D11_MISC_LINEAR_EXPORT;
+            allocation_size = 0u;
+        }
+    }
+    if (!linear_scanout &&
+        !tritonMeasureExternalTexture(pD, &desc, &allocation_size, NULL))
         return DXGI_ERROR_UNSUPPORTED;
 
     memset(&allocation_private, 0, sizeof(allocation_private));
     allocation_private.version = AGXW_ALLOC_PRIVATE_VERSION;
     allocation_private.struct_size = sizeof(allocation_private);
     allocation_private.size = allocation_size;
-    allocation_private.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_WRITEBACK;
+    /* A primary allocation may not be returned Cached by the KMD.  Omit the
+     * WRITEBACK request for scanout primaries; the resulting write-combined
+     * aperture is still CPU-visible for the bounded staging copy below. */
+    allocation_private.flags = AGXW_ALLOC_SHAREABLE |
+        (primary ? 0u : AGXW_ALLOC_WRITEBACK);
     allocation_private.align_log2 = AGXW_WDDM_LARGE_PAGE_BITS;
     if (agxw_standard_desc_pack(desc.Width, desc.Height, d3d_format,
                                 &allocation_private.reserved) != 0)
@@ -564,7 +667,11 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     memset(&info, 0, sizeof(info));
     info.pPrivateDriverData = &allocation_private;
     info.PrivateDriverDataSize = sizeof(allocation_private);
-    info.VidPnSourceId = D3DDDI_ID_UNINITIALIZED;
+    info.Flags.Primary = primary ? 1u : 0u;
+    if (primary) {
+        info.VidPnSourceId = args->pPrimaryDesc->VidPnSourceId;
+        args->pPrimaryDesc->DriverFlags = 0u;
+    }
     memset(&resource_private, 0, sizeof(resource_private));
     resource_private.version = AGXW_RESOURCE_PRIVATE_VERSION;
     resource_private.struct_size = sizeof(resource_private);
@@ -593,15 +700,20 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         return FAILED(hr) ? hr : E_FAIL;
     }
 
-    presentable =
-        (args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u ||
-        args->pPrimaryDesc != NULL;
     TR_LOG("external: create flags bind=0x%08x misc=0x%08x primary=%u presentable=%u",
            (unsigned)args->BindFlags, (unsigned)args->MiscFlags,
            args->pPrimaryDesc != NULL ? 1u : 0u,
            presentable ? 1u : 0u);
-    hr = tritonOpenLocalAllocationTexture(
-        pD, &desc, info.hAllocation, &resource->pResource);
+    /* Non-primary shared resources retain their ordinary optimal local
+     * import. A primary imports directly only after the measured Vulkan
+     * linear layout proved the exact packed scanout contract above. */
+    if (!primary || linear_scanout) {
+        hr = tritonOpenLocalAllocationTexture(
+            pD, &desc, info.hAllocation, &resource->pResource);
+    } else {
+        resource->pResource = NULL;
+        hr = DXGI_ERROR_UNSUPPORTED;
+    }
     if (FAILED(hr) || resource->pResource == NULL) {
         D3D11_TEXTURE2D_DESC render_desc = desc;
         D3D11_TEXTURE2D_DESC staging_desc = desc;
@@ -610,12 +722,9 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         import_hr = FAILED(hr) ? hr : E_FAIL;
         resource->pResource = NULL;
 
-        /* DXGI may lazily create a shared rotation buffer without setting
-         * D3D10_DDI_BIND_PRESENT.  Keep the same synchronized shadow model
-         * for every otherwise-valid external 2D allocation; only a resource
-         * that actually reaches Present pays the Lock2 copy below.  Opening
-         * the resource in another device remains fail-closed until the local
-         * Honeykrisp allocation import path succeeds. */
+        /* Primaries use the synchronized linear shadow model.  A non-primary
+         * reaches this fallback only when its ordinary local import failed;
+         * opening that fallback resource in another device remains fail-closed. */
         render_desc.MiscFlags &=
             ~(D3D11_RESOURCE_MISC_SHARED |
               D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
@@ -641,6 +750,15 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         resource->UsesCpuPresentCopy = TRUE;
         TR_LOG("external: local import unavailable hr=0x%08lx; using CPU present copy allocation=%u",
                (unsigned long)import_hr, (unsigned)info.hAllocation);
+    } else if (linear_scanout) {
+        resource->PresentAllocationSize = (SIZE_T)allocation_size;
+        resource->ScanoutRowPitch = (SIZE_T)scanout_row_bytes;
+        resource->IsLinearScanout = TRUE;
+        resource->UsesCpuPresentCopy = FALSE;
+        TR_LOG("external: direct linear scanout allocation=%u bytes=%llu row=%llu",
+               (unsigned)info.hAllocation,
+               (unsigned long long)allocation_size,
+               (unsigned long long)scanout_row_bytes);
     }
 
     resource->hKMResource = allocate.hKMResource;
@@ -655,6 +773,8 @@ fail:
     resource->pPresentStaging = NULL;
     resource->PresentAllocationSize = 0u;
     resource->UsesCpuPresentCopy = FALSE;
+    resource->IsLinearScanout = FALSE;
+    resource->ScanoutRowPitch = 0u;
     tritonDeallocateRuntimeResource(
         pD, hRTResource.handle, info.hAllocation);
     return FAILED(hr) ? hr : E_FAIL;

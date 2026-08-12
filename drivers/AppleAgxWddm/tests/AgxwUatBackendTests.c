@@ -370,6 +370,66 @@ static void test_all_asids_and_arguments(void)
           "double destroy refused");
 }
 
+static void test_retained_sparse_replay(void)
+{
+    struct agxw_uat_backend backend;
+    struct agxw_uat_platform_ops ops;
+    struct fake_platform platform;
+    uint64_t ttbr0;
+    uint64_t ttbr1;
+    uint64_t saved_ttbr0;
+    uint64_t saved_ttbr1;
+    int32_t platform_status;
+
+    init_backend(&backend, &platform, &ops);
+    check(agxw_uat_backend_configure_kernel_root(&backend, 0x8000000u) ==
+              AGXW_UAT_BACKEND_OK,
+          "replay configures inherited kernel root");
+    check(agxw_uat_backend_context_create(&backend, 2u, &platform_status) ==
+              AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_create(
+                  &backend, 61u, &platform_status) ==
+                  AGXW_UAT_BACKEND_OK,
+          "replay creates sparse retained contexts");
+    saved_ttbr0 = backend.contexts[1].ttbr0;
+    saved_ttbr1 = backend.contexts[1].ttbr1;
+    check(agxw_uat_backend_replay_validate(&backend) ==
+              AGXW_UAT_BACKEND_OK,
+          "sparse retained model validates before replay");
+    check(agxw_uat_backend_replay_slot(
+              &backend, 1u, &ttbr0, &ttbr1) == AGXW_UAT_BACKEND_OK &&
+              ttbr0 == 0u && ttbr1 == 0u,
+          "FREE slot materializes as an exact zero pair");
+    check(agxw_uat_backend_replay_slot(
+              &backend, 2u, &ttbr0, &ttbr1) == AGXW_UAT_BACKEND_OK &&
+              ttbr0 == saved_ttbr0 && ttbr1 == saved_ttbr1,
+          "PUBLISHED slot preserves its exact retained pair");
+    check(backend.live_count == 2u &&
+              backend.contexts[1].root.cpu_cookie != 0u,
+          "replay planning preserves roots, cookies and ownership");
+
+    backend.live_count++;
+    check(agxw_uat_backend_replay_validate(&backend) ==
+              AGXW_UAT_BACKEND_ERR_STATE,
+          "replay refuses a mismatched retained live count");
+    backend.live_count--;
+    backend.contexts[1].ttbr0 =
+        ntasi_agx_uat_ttbr_encode(
+            backend.contexts[1].root.physical_address, 3u);
+    check(agxw_uat_backend_replay_validate(&backend) ==
+              AGXW_UAT_BACKEND_ERR_STATE,
+          "replay refuses an ASID-corrupt retained pair");
+    check(agxw_uat_backend_replay_slot(
+              &backend, 2u, &ttbr0, &ttbr1) ==
+              AGXW_UAT_BACKEND_ERR_STATE &&
+              ttbr0 == 0u && ttbr1 == 0u,
+          "corrupt replay slot fails closed with zero outputs");
+    backend.contexts[1].ttbr0 = saved_ttbr0;
+    check(agxw_uat_backend_replay_validate(&backend) ==
+              AGXW_UAT_BACKEND_OK,
+          "restored sparse retained model validates again");
+}
+
 int main(void)
 {
     test_configuration_and_preflight();
@@ -377,6 +437,7 @@ int main(void)
     test_failure_transactions();
     test_vidmm_root_rebinding();
     test_all_asids_and_arguments();
+    test_retained_sparse_replay();
     printf("agxw-uat-backend: OK (%d checks)\n", g_checks);
     return 0;
 }

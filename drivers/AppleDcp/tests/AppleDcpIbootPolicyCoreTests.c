@@ -18,6 +18,7 @@ int main(void)
     uint8_t payload[ASI_DCP_MODES_RESP_HDR_SIZE +
                     2u * ASI_DCP_TIMING_MODE_SIZE];
     uint8_t selected[ASI_DCP_TIMING_MODE_SIZE];
+    uint32_t selected_fps = 0;
 
     memset(payload, 0, sizeof(payload));
     payload[0] = 2;
@@ -37,14 +38,22 @@ int main(void)
           "non-J414s target remains 60 Hz");
     check(asi_dcp_iboot_select_timing(
               payload, sizeof(payload), ASI_DCP_J414S_WIDTH,
-              ASI_DCP_J414S_HEIGHT, ASI_DCP_J414S_TARGET_FPS, selected) ==
+              ASI_DCP_J414S_HEIGHT, ASI_DCP_J414S_TARGET_FPS, selected,
+              &selected_fps) ==
               ASI_DCP_IBOOT_POLICY_OK,
           "120 Hz timing selected");
+    check(selected_fps == ASI_DCP_J414S_TARGET_FPS,
+          "selected timing reports exact 120 Hz firmware rate");
     check(memcmp(selected,
                  payload + ASI_DCP_MODES_RESP_HDR_SIZE +
                      ASI_DCP_TIMING_MODE_SIZE,
                  ASI_DCP_TIMING_MODE_SIZE) == 0,
           "selected entry is the 120 Hz entry");
+    check(asi_dcp_iboot_select_timing(
+              payload, sizeof(payload), ASI_DCP_J414S_WIDTH,
+              ASI_DCP_J414S_HEIGHT, ASI_DCP_J414S_TARGET_FPS, selected,
+              NULL) == ASI_DCP_IBOOT_POLICY_ERR_ARGUMENT,
+          "selected firmware rate is required");
 
     printf("apple-dcp-iboot-policy: J414s 120 Hz selection passed\n");
     return 0;

@@ -20,7 +20,10 @@ The current build:
 Offscreen compute and raster are live on AppleAgxWddm. Present-bound resources
 first attempt a zero-copy runtime-owned D3DKMT allocation: Triton asks dxgkrnl
 to allocate it, DXVK imports the process-local handle through Aurora's private
-interop extension, and Honeykrisp borrows it without taking destroy ownership.
+interop extension as a Vulkan linear image, and Honeykrisp borrows it without
+taking destroy ownership. Direct scanout is admitted only when Vulkan reports
+offset zero and a row pitch equal to `width * 4`; Triton then waits for a real
+GPU fence before handing that allocation to `pfnPresentCb`.
 Some runtime allocations are scoped to the outer D3D device and cannot be
 rebound by DXVK's nested device. That case uses a functional fallback: render
 on Honeykrisp, read back through a staging texture, Lock2 the runtime-owned
@@ -68,13 +71,15 @@ There must be one allocation model for one GPU:
 - AppleAgxWddm owns the WDDM allocation;
 - Honeykrisp imports/exports shared allocations through Win32 external-memory
   handles and attempts to borrow the runtime's process-local present storage;
-- the UMD retains a direct alias when available, otherwise copies GPU-complete
-  pixels into the CPU-visible runtime allocation immediately before present.
+- the UMD retains a measured, tightly packed linear alias when available and
+  gates its present on GPU completion; otherwise it copies GPU-complete pixels
+  into the CPU-visible runtime allocation immediately before present.
 
 Creating a separate Vulkan allocation and a separate `pfnAllocateCb`
 allocation without an explicit synchronization-and-copy transaction produces
-a black or stale frame. The fallback is deliberately bounded to presentable
-linear 32-bit textures and performs that transaction before every present.
+a black or stale frame. The direct route and the fallback are deliberately
+bounded to presentable linear 32-bit textures; unsupported pitch, import, or
+fence contracts fail closed rather than scanning out tiled or unfinished data.
 
 The present bridge deliberately does not call `D3DKMTShareObjects`: a swapchain
 backbuffer allocation is not necessarily created with `NtSecuritySharing`, so
@@ -135,7 +140,8 @@ completion, and present on the target.
 
 Prove the direct-or-copy present bridge through a finite WinSta0 swapchain run
 on the target: device-and-swapchain creation, repeated `Present`, clean
-wrapper-before-owner teardown, and no scheduler fault. Then replace the copy
-fallback with a shared D3DKMT-device or true resource alias, enable the same
-registered UMD path for DWM, and prove the accelerated desktop rather than
-inferring it from offscreen rendering.
+wrapper-before-owner teardown, exact linear-layout logging, real fence
+retirement, and no scheduler fault. Then connect that allocation to the KMD's
+direct AppleDisplay scanout interface, enable the same registered UMD path for
+DWM, and prove the accelerated desktop rather than inferring it from offscreen
+rendering.

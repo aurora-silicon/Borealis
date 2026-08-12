@@ -71,19 +71,25 @@ class TakeoverGate(unittest.TestCase):
         # PLUGPLAY_REGKEY_DRIVER is the software key the INF's HKR targets.
         # PLUGPLAY_REGKEY_DEVICE would be the hardware key -- a different
         # place entirely, and the classic way to get this wrong.
-        gate = re.search(
-            r"RtlInitUnicodeString\(&ValueName, L\"" + VALUE + r"\"\);(.*?)return Enabled",
+        helper = re.search(
+            r"static BOOLEAN AppleDisplayParameterEnabled\((.*?)\n}\n\n"
+            r"static BOOLEAN AppleDisplayDcpTakeoverEnabled",
             self.driver,
             re.S,
         )
-        self.assertIsNotNone(gate, "could not locate the gate query in the driver")
-        body = gate.group(1)
+        self.assertIsNotNone(helper, "could not locate the parameter gate helper")
+        body = helper.group(1)
         self.assertIn("PLUGPLAY_REGKEY_DRIVER", body)
         self.assertNotIn("PLUGPLAY_REGKEY_DEVICE", body)
         self.assertIn(
             f'L"{SUBKEY}"',
             body,
             "the driver does not open the Parameters subkey the INF writes to",
+        )
+        self.assertIn(
+            'AppleDisplayParameterEnabled(Device, L"' + VALUE + '")',
+            self.driver,
+            "the takeover gate does not use the fail-closed Parameters reader",
         )
 
     def test_driver_requires_exactly_one_to_enable(self) -> None:

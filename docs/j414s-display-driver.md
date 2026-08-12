@@ -444,7 +444,11 @@ Read the boot stage from the telemetry snapshot; it is a monotonic enum
 | `RTKIT` | Mailbox wake/HELLO/EPMAP failed — the coprocessor is not talking |
 | `AFK_START`/`AFK_HANDSHAKE` | Endpoint `0x23` ring setup failed |
 | `SERVICE` | `disp0-service` not announced — eclass/sub-type assumptions wrong |
-| `POWER`/`HPD` | Panel power or hotplug poll failed |
+| `POWER` | Panel power failed, or the host rejected the successful
+  write-only EPIC reply.  `SET_POWER` canonically returns `retcode=0` with
+  `rxlen=0`; no iBoot response header is required. |
+| `HPD` | Hotplug poll failed.  The iBoot rx header's `len` is the total
+  message length (header plus body), and must equal the EPIC `rxlen`. |
 | `TIMING`/`COLOR`/`SET_MODE` | Mode enumeration or selection failed; compare the reported timing count against the J414s expectation |
 | `SET_SURFACE` | Modeset succeeded, publishing the surface did not |
 | `READY` | Bring-up complete |

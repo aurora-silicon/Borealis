@@ -6,13 +6,14 @@
 # Two winsys backends are buildable from this one tree, and which one you get
 # is an explicit choice, never a side effect:
 #
-#   agxkmd (DEFAULT)  patches 0004-0013, 0015-0034 and 0047-0049.  The ICD opens the KMD's private
+#   agxkmd (DEFAULT)  patches 0004-0013, 0015-0034, 0047-0049 and 0051-0054,
+#                     0057.  The ICD opens the KMD's private
 #                     \\.\AGXKMD ioctl node directly.  This is the
 #                     configuration that has enumerated a physical device on
 #                     J414s hardware ("Apple M2 Pro (G14S B1)", 2026-08-05),
 #                     and it needs only AppleAgxGpu.sys started.
 #
-#   d3dkmt            patches 0004-0016 and 0017-0055 as selected below.  The ICD goes through dxgkrnl
+#   d3dkmt            patches 0004-0016 and 0017-0060 as selected below.  The ICD goes through dxgkrnl
 #                     (D3DKMTEnumAdapters2 / CreateAllocation2 /
 #                     SubmitCommand), so Vulkan and D3D would share one
 #                     allocator, one GPU VA regime and one handle namespace.
@@ -65,12 +66,12 @@ if [[ $uat_diag != 0 ]]; then patch_0017=", 0017 through 0029"; else patch_0017=
 case $winsys in
     agxkmd)
         out_component=honeykrisp-windows
-        patch_summary="0004 through 0008, 0010 through 0013, 0015, 0016$patch_0017, 0030 through 0034, 0047 through 0049, 0051 through 0054"
+        patch_summary="0004 through 0008, 0010 through 0013, 0015, 0016$patch_0017, 0030 through 0034, 0047 through 0049, 0051 through 0054, 0057"
         build_kind="Honeykrisp production ICD (private \\\\.\\AGXKMD ioctl node; no shim)"
         ;;
     d3dkmt)
         out_component=honeykrisp-d3dkmt-windows
-        patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0055"
+        patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0060"
         build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
             print -u2 "missing AppleAgxWddm contract core: $wddm_core"
@@ -295,12 +296,39 @@ fi
 # first desktop shader is emitted; its lifetime is one lowering invocation.
 (cd "$scratch" && git apply \
     "$port/patches/0054-heap-agx-parallel-copy-context.patch")
+# ISP occlusion results and firmware timestamps are GPU outputs too. Publish
+# their exact userspace-owned ranges beside each hardware command so the KMD
+# can bind completion writeback to the submission without guessing a size.
+(cd "$scratch" && git apply \
+    "$port/patches/0057-publish-nonshader-write-sets.patch")
 
 # VidMm enforces W^X. Generic RW BO capabilities must become RX once the BO
 # is placed in Honeykrisp's dedicated USC executable VA window.
 if [[ $winsys == d3dkmt ]]; then
     (cd "$scratch" && git apply \
         "$port/patches/0055-map-USC-read-execute-on-D3DKMT.patch")
+    # Publish the exact adapter identity used to open the D3DKMT winsys so
+    # Vulkan, DXGI and QueryDisplayConfig all name the same physical adapter.
+    (cd "$scratch" && git apply \
+        "$port/patches/0056-publish-D3DKMT-adapter-LUID.patch")
+    # Shader compilation classifies descriptor-backed versus unenumerable
+    # global writes. Snapshot push descriptors, resolve ordinary descriptor
+    # sets at queue submit, and publish exact per-pipe attachment sets. The
+    # versioned WDDM private-submit bit is emitted only when that enumeration
+    # is complete; unsupported fragmented-write cases remain fail-closed.
+    (cd "$scratch" && git apply \
+        "$port/patches/0058-publish-general-shader-write-sets.patch")
+    # The direct DCP path requires packed BGRA rows. Consume the matching
+    # renamed-DXVK private record and override AIL's default cacheline stride
+    # only for that strictly validated one-image scanout contract.
+    (cd "$scratch" && git apply \
+        "$port/patches/0059-honor-exact-Aurora-scanout-stride.patch")
+    # Treat the USC window as an immutable production invariant at bind time,
+    # validate the final operation array immediately before UpdateGpuVA, and
+    # preserve a bounded diagnostic if the two independently stored bounds
+    # ever disagree.
+    (cd "$scratch" && git apply \
+        "$port/patches/0060-guard-D3DKMT-USC-policy.patch")
 fi
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {
@@ -338,6 +366,11 @@ if [[ $winsys == d3dkmt ]]; then
         print -u2 "D3DKMT build is missing resource-backed external import"
         exit 3
     }
+    rg -Fq 'properties.deviceLUIDValid = true' \
+        "$scratch/src/asahi/vulkan/hk_physical_device.c" || {
+        print -u2 "D3DKMT build does not publish its adapter LUID"
+        exit 3
+    }
 else
     if rg -Fq 'agx_d3dkmt' "$scratch/src/asahi/vulkan/hk_physical_device_win.c"; then
         print -u2 "agxkmd build unexpectedly contains D3DKMT enumeration"
@@ -364,6 +397,7 @@ build_dir=$scratch/build-win-$target
 resolved_cross_file=$scratch/cross-$target.txt
 sed -e "s|[$]TOOLCHAINS|$toolchains|g" \
     -e "s|[$]NTAGX_KMD_UAPI_CORE|$kmd/cores/kmd-uapi-core|g" \
+    -e "s|[$]NTAGX_WDDM_CONTRACT_CORE|$wddm_core|g" \
     "$cross_file" > "$resolved_cross_file"
 
 configure_mesa() {

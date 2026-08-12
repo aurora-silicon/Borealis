@@ -59,6 +59,7 @@ endian     = 'little'
 # Codegen/host tools run natively; the target is Windows ARM64.
 needs_exe_wrapper = true
 ntagx_kmd_uapi_core = '$NTAGX_KMD_UAPI_CORE'
+ntagx_wddm_contract_core = '$NTAGX_WDDM_CONTRACT_CORE'
 
 # Host-machine pkg-config search path: ONLY our cross-built Windows-ARM64 deps.
 # Setting pkg_config_libdir (not _path) REPLACES the default search dirs, so the

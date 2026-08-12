@@ -226,6 +226,23 @@ GROUPS = {
         "enum_last_rotation_support_after",
         "enum_last_target_color_basis",
     ),
+    "BRIGHTNESS": (
+        "brightness_interface_queries",
+        "brightness_interface_rejections",
+        "brightness_get_possible_calls",
+        "brightness_get_calls",
+        "brightness_set_calls",
+        "brightness_set_failures",
+        "last_brightness_status",
+        "desired_brightness_percent",
+        "desired_brightness_nits",
+        "desired_brightness_dac",
+        "applied_brightness_percent",
+        "applied_brightness_nits",
+        "applied_brightness_dac",
+        "brightness_update_pending",
+        "brightness_apply_count",
+    ),
 }
 
 PIVOT_NAMES = {

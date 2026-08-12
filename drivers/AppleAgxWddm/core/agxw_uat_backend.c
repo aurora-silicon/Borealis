@@ -257,3 +257,78 @@ int agxw_uat_backend_context_lookup(
     *out_context = *context;
     return AGXW_UAT_BACKEND_OK;
 }
+
+static int agxw_uat_backend_replay_context_valid(
+    const struct agxw_uat_backend *backend,
+    uint32_t vm_id,
+    const struct agxw_uat_context *context)
+{
+    uint64_t physical;
+    uint16_t asid;
+
+    if (context->state == AGXW_UAT_CONTEXT_FREE)
+        return 1;
+    return context->state == AGXW_UAT_CONTEXT_PUBLISHED &&
+           context->vm_id == vm_id && context->ttbr0 != 0u &&
+           context->ttbr1 != 0u &&
+           ntasi_agx_uat_ttbr_decode(
+               context->ttbr0, &physical, &asid) == NTASI_AGX_UAT_OK &&
+           asid == (uint16_t)vm_id &&
+           physical == context->root.physical_address &&
+           ntasi_agx_uat_ttbr_decode(
+               context->ttbr1, &physical, &asid) == NTASI_AGX_UAT_OK &&
+           asid == (uint16_t)vm_id &&
+           physical == backend->kernel_ttbr1_physical;
+}
+
+int agxw_uat_backend_replay_validate(
+    const struct agxw_uat_backend *backend)
+{
+    uint32_t live_count = 0u;
+    uint32_t vm_id;
+
+    if (backend == NULL)
+        return AGXW_UAT_BACKEND_ERR_ARGUMENT;
+    if (backend->kernel_root_configured == 0u ||
+        !agxw_uat_physical_root_valid(backend->kernel_ttbr1_physical))
+        return AGXW_UAT_BACKEND_ERR_NOT_CONFIGURED;
+    for (vm_id = 1u; vm_id <= AGXW_VM_MAX_USER_CONTEXTS; vm_id++) {
+        const struct agxw_uat_context *context =
+            &backend->contexts[vm_id - 1u];
+
+        if (!agxw_uat_backend_replay_context_valid(
+                backend, vm_id, context))
+            return AGXW_UAT_BACKEND_ERR_STATE;
+        if (context->state == AGXW_UAT_CONTEXT_PUBLISHED)
+            live_count++;
+    }
+    return live_count == backend->live_count
+               ? AGXW_UAT_BACKEND_OK
+               : AGXW_UAT_BACKEND_ERR_STATE;
+}
+
+int agxw_uat_backend_replay_slot(
+    const struct agxw_uat_backend *backend,
+    uint32_t vm_id,
+    uint64_t *out_ttbr0,
+    uint64_t *out_ttbr1)
+{
+    const struct agxw_uat_context *context;
+
+    if (backend == NULL || out_ttbr0 == NULL || out_ttbr1 == NULL ||
+        !agxw_uat_vm_id_valid(vm_id))
+        return AGXW_UAT_BACKEND_ERR_ARGUMENT;
+    *out_ttbr0 = 0u;
+    *out_ttbr1 = 0u;
+    if (backend->kernel_root_configured == 0u)
+        return AGXW_UAT_BACKEND_ERR_NOT_CONFIGURED;
+    context = &backend->contexts[vm_id - 1u];
+    if (!agxw_uat_backend_replay_context_valid(
+            backend, vm_id, context))
+        return AGXW_UAT_BACKEND_ERR_STATE;
+    if (context->state == AGXW_UAT_CONTEXT_PUBLISHED) {
+        *out_ttbr0 = context->ttbr0;
+        *out_ttbr1 = context->ttbr1;
+    }
+    return AGXW_UAT_BACKEND_OK;
+}

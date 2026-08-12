@@ -75,6 +75,7 @@ cflags=(
     /I "$project_dir/drivers/AppleAgxGpu/cores/agx-cmdstream-core"
     /I "$project_dir/drivers/AppleAgxGpu/cores/agx-time-core"
     /I "$project_dir/drivers/AppleAgxGpu/cores/agx-bo-backing-core"
+    /I "$project_dir/drivers/AppleAgxGpu/cores/agx-recovery-core"
     /I "$project_dir/drivers/AppleAgxGpu/cores/kmd-uapi-core"
     /I "$project_dir/drivers/AppleAgxGpu/src/portable"
     /I "$project_dir/drivers/AppleRtkit"
@@ -123,10 +124,12 @@ sources=(
     "$driver_dir/km/AppleAgxWddmProcess.c"
     "$driver_dir/km/AppleAgxWddmProbe.c"
     "$driver_dir/km/AppleAgxWddmQueue.c"
+    "$driver_dir/km/AppleAgxWddmRecovery.c"
     "$driver_dir/km/AppleAgxWddmRender.c"
     "$driver_dir/km/AppleAgxWddmRtkit.c"
     "$driver_dir/km/AppleAgxWddmSubmit.c"
     "$driver_dir/km/AppleAgxWddmUat.c"
+    "$driver_dir/core/agxw_barrier_elision.c"
     "$driver_dir/core/agxw_contract.c"
     "$driver_dir/core/agxw_completion.c"
     "$driver_dir/core/agxw_dma_copy.c"
@@ -144,9 +147,11 @@ sources=(
     "$driver_dir/core/agxw_scanout.c"
     "$driver_dir/core/agxw_startmode.c"
     "$driver_dir/core/agxw_submit.c"
+    "$driver_dir/core/agxw_tdr_policy.c"
     "$driver_dir/core/agxw_uat_backend.c"
     "$driver_dir/core/agxw_vm.c"
     "$project_dir/drivers/AppleAgxGpu/cores/agx-bo-backing-core/agx_bo_backing.c"
+    "$project_dir/drivers/AppleAgxGpu/cores/agx-recovery-core/agx_recovery.c"
     "$project_dir/drivers/AppleAgxGpu/cores/agx-uat-core/agx_uat.c"
     "$project_dir/drivers/AppleAgxGpu/cores/agx-resource-core/agx_resource.c"
     "$project_dir/drivers/AppleAgxGpu/cores/agx-carveout-core/agx_carveout.c"
@@ -198,6 +203,7 @@ sources=(
     "$project_dir/drivers/AppleDisplay/AppleDisplayDcpPlatform.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayDcpResourceCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayRtkitPlatform.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayBrightnessCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayModeCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayEdidCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayPresentCore.c"
@@ -261,6 +267,78 @@ if frame > 0x200:
         f"error: AgxwQueueCreate ARM64 frame 0x{frame:x} exceeds 0x200"
     )
 print(f"queue-create-stack: OK (ARM64 frame 0x{frame:x})")
+PY
+
+# TDR runs on dxgkrnl recovery stacks while normal GPU work is wedged.  Pin
+# every in-place boundary frame from the compiled ARM64 objects so generated
+# layout aggregates or later diagnostics cannot silently consume ~1 KiB at
+# the worst possible point.  Count both explicit `sub sp` allocations and
+# ARM64 pre-indexed register-save allocations.
+python3 - "$LLVM_OBJDUMP" "$out" <<'PY'
+import re
+import subprocess
+import sys
+
+objdump, out = sys.argv[1:]
+gates = (
+    ("AppleAgxWddm.obj", "AgxwInPlaceTdrHaltedBoundary", 0x200),
+    ("AppleAgxWddmRecovery.obj", "AgxwRecoveryHaltResume", 0x200),
+    (
+        "AppleAgxWddmCompletion.obj",
+        "AgxwCompletionDiscardEventTailAfterFirmwareHaltLocked",
+        0x200,
+    ),
+    (
+        "AppleAgxWddmCompletion.obj",
+        "AgxwCompletionAbandonAfterDmaStopLocked",
+        0x200,
+    ),
+    (
+        "AppleAgxWddmQueue.obj",
+        "AgxwQueuePrepareInPlaceFirmwareEpochLocked",
+        0x200,
+    ),
+    (
+        "AppleAgxWddmQueue.obj",
+        "AgxwQueuePublishInPlaceFirmwareEpochLocked",
+        0x200,
+    ),
+)
+frames = []
+objects = {}
+for obj, function, limit in gates:
+    if obj not in objects:
+        objects[obj] = subprocess.check_output(
+            [objdump, "-d", f"{out}/{obj}"], text=True
+        )
+    match = re.search(
+        rf"<{re.escape(function)}>:(.*?)(?=\n[0-9a-fA-F]+ <|\Z)",
+        objects[obj],
+        re.S,
+    )
+    if match is None:
+        sys.exit(f"error: {function} missing from ARM64 object")
+    body = match.group(1)
+    frame = sum(
+        int(value, 0)
+        for value in re.findall(
+            r"\bsub\s+sp,\s*sp,\s*#(0x[0-9a-fA-F]+|[0-9]+)",
+            body,
+        )
+    )
+    frame += sum(
+        int(value, 0)
+        for value in re.findall(
+            r"\[sp,\s*#-(0x[0-9a-fA-F]+|[0-9]+)\]!", body
+        )
+    )
+    if frame > limit:
+        sys.exit(
+            f"error: {function} ARM64 frame 0x{frame:x} "
+            f"exceeds 0x{limit:x}"
+        )
+    frames.append(f"{function}=0x{frame:x}")
+print("tdr-recovery-stack: OK (" + ", ".join(frames) + ")")
 PY
 
 print "  LD  AppleAgxWddm.sys"

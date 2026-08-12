@@ -48,8 +48,8 @@ done
 grep -Fq 'Winsys backend: d3dkmt' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
     print -u2 'Honeykrisp package input is not the D3DKMT winsys build'; exit 2
 }
-grep -Fq '0030 through 0055' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
-    print -u2 'Honeykrisp package input does not include the D3DKMT USC W^X path through 0055'; exit 2
+grep -Fq '0030 through 0060' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
+    print -u2 'Honeykrisp package input does not include the D3DKMT identity/write-set/tight-scanout/USC-guard path through 0060'; exit 2
 }
 python3 - "$driver_dir/asahi_d3dkmt_icd.json" \
     "$honeykrisp_build/icd/asahi_icd.json" <<'PYEOF'
@@ -185,5 +185,5 @@ print 'AppleAgxWddm signed package ready:'
 print "  $stage/package (AppleAgxWddm; ACPI\\NTAS0024 and Root\\AppleAgxWddm)"
 print ''
 print 'Caps probe: see drivers/AppleAgxWddm/CAPS-PROBE.md.'
-print 'The package ships AgxwStartMode = 0 (fail closed); probe mode is enabled'
-print 'by hand per boot and is never a packaged default.' 
+print 'The package ships AgxwStartMode = 2 (FULL unified GPU/display start).'
+print 'Probe mode remains a manual diagnostic setting and is never the default.'

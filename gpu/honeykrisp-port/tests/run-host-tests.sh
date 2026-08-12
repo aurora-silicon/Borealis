@@ -52,6 +52,11 @@ uvs_patch=$port/patches/0052-upconvert-16bit-uvs-outputs.patch
 descriptor_pool_patch=$port/patches/0053-fix-descriptor-pool-preinit-cleanup.patch
 parallel_copy_patch=$port/patches/0054-heap-agx-parallel-copy-context.patch
 usc_wx_patch=$port/patches/0055-map-USC-read-execute-on-D3DKMT.patch
+luid_patch=$port/patches/0056-publish-D3DKMT-adapter-LUID.patch
+write_set_patch=$port/patches/0057-publish-nonshader-write-sets.patch
+shader_write_set_patch=$port/patches/0058-publish-general-shader-write-sets.patch
+scanout_stride_patch=$port/patches/0059-honor-exact-Aurora-scanout-stride.patch
+usc_guard_patch=$port/patches/0060-guard-D3DKMT-USC-policy.patch
 
 [ -f "$patch" ] || { echo "missing $patch" >&2; exit 2; }
 [ -f "$external_patch" ] || { echo "missing $external_patch" >&2; exit 2; }
@@ -66,6 +71,20 @@ usc_wx_patch=$port/patches/0055-map-USC-read-execute-on-D3DKMT.patch
 [ -f "$descriptor_pool_patch" ] || { echo "missing $descriptor_pool_patch" >&2; exit 2; }
 [ -f "$parallel_copy_patch" ] || { echo "missing $parallel_copy_patch" >&2; exit 2; }
 [ -f "$usc_wx_patch" ] || { echo "missing $usc_wx_patch" >&2; exit 2; }
+[ -f "$luid_patch" ] || { echo "missing $luid_patch" >&2; exit 2; }
+[ -f "$write_set_patch" ] || { echo "missing $write_set_patch" >&2; exit 2; }
+[ -f "$shader_write_set_patch" ] || {
+    echo "missing $shader_write_set_patch" >&2
+    exit 2
+}
+[ -f "$scanout_stride_patch" ] || {
+    echo "missing $scanout_stride_patch" >&2
+    exit 2
+}
+[ -f "$usc_guard_patch" ] || {
+    echo "missing $usc_guard_patch" >&2
+    exit 2
+}
 [ -f "$wddm_core/agxw_contract.c" ] || {
     echo "missing AppleAgxWddm contract core at $wddm_core" >&2
     exit 2
@@ -87,7 +106,11 @@ git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$external_patch"
 git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$reservation_patch"
 git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$local_allocation_patch"
 git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$usc_wx_patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$usc_guard_patch"
+git -C "$out" apply --include='src/asahi/vulkan/hk_aurora_scanout.h' \
+    "$scanout_stride_patch"
 src=$out/src/asahi/lib
+scanout_src=$out/src/asahi/vulkan
 [ -f "$src/agx_d3dkmt_core.c" ] || {
     echo "failed to extract the winsys sources from $patch" >&2
     exit 3
@@ -110,6 +133,22 @@ grep -Fq '.cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS' "$attachment_patch"
 grep -Fq 'while (hardware_count < count)' "$attachment_patch"
 grep -Fq 'first_hardware->vdm_barrier' "$attachment_patch"
 grep -Fq '0047-hk-fragment-attachment-hints.patch' \
+    "$port/build-windows.sh"
+
+# Fixed-function ISP query results and firmware timestamps are writes just as
+# render targets are. Honeykrisp owns their exact ranges, so it must add them
+# to the command-local set instead of making the KMD infer a size from a DVA.
+grep -Fq 'cmd->state.gfx.occlusion.mode != AGX_VISIBILITY_MODE_NONE' \
+    "$write_set_patch"
+grep -Fq '.pointer = dev->occlusion_queries.bo->va->addr' \
+    "$write_set_patch"
+grep -Fq '.size = dev->occlusion_queries.bo->size' "$write_set_patch"
+grep -Fq '.pointer = cs->timestamp.end.addr' "$write_set_patch"
+grep -Fq '.size = sizeof(uint64_t)' "$write_set_patch"
+grep -Fq '.cmd_type = DRM_ASAHI_SET_COMPUTE_ATTACHMENTS' \
+    "$write_set_patch"
+grep -Fq 'Never silently omit a GPU output' "$write_set_patch"
+grep -Fq '0057-publish-nonshader-write-sets.patch' \
     "$port/build-windows.sh"
 
 # The explicit compiler diagnostic must cover internal IMG2BUF shaders; the
@@ -191,6 +230,70 @@ grep -Fq 'drv &= ~(uint64_t)AGXW_VAPROT_WRITE_ONLY;' "$usc_wx_patch"
 grep -Fq '0055-map-USC-read-execute-on-D3DKMT.patch' \
     "$port/build-windows.sh"
 
+# The D3DKMT LUID is the one identity Vulkan and DXGI can legally share.
+grep -Fq 'memcpy(properties.deviceLUID, &pdev->adapter_luid, VK_LUID_SIZE);' \
+    "$luid_patch"
+grep -Fq 'properties.deviceNodeMask = 1;' "$luid_patch"
+grep -Fq 'properties.deviceLUIDValid = true;' "$luid_patch"
+grep -Fq '0056-publish-D3DKMT-adapter-LUID.patch' \
+    "$port/build-windows.sh"
+
+# General shader outputs are exact only when shader analysis, descriptor
+# sidecars and per-pipe queue publication all agree. Unsupported raw/global,
+# dynamic-offset and update-after-bind writes must clear the completeness bit
+# rather than silently claiming fence coherency on fragmented mappings.
+grep -Fq 'struct hk_cs_write_tracker' "$shader_write_set_patch"
+grep -Fq 'write_range_index' "$shader_write_set_patch"
+grep -Fq 'hk_analyze_external_writes' "$shader_write_set_patch"
+grep -Fq 'HK_CS_WRITE_VERTEX' "$shader_write_set_patch"
+grep -Fq 'HK_CS_WRITE_COMPUTE' "$shader_write_set_patch"
+grep -Fq 'DRM_ASAHI_SET_VERTEX_ATTACHMENTS' "$shader_write_set_patch"
+grep -Fq 'DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS' "$shader_write_set_patch"
+grep -Fq 'DRM_ASAHI_SET_COMPUTE_ATTACHMENTS' "$shader_write_set_patch"
+grep -Fq 'VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC' \
+    "$shader_write_set_patch"
+grep -Fq 'VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT' \
+    "$shader_write_set_patch"
+grep -Fq 'tracker->incomplete = true;' "$shader_write_set_patch"
+grep -Fq 'AGX_SUBMIT_WRITE_SET_COMPLETE' "$shader_write_set_patch"
+grep -Fq 'AGXW_SUBMIT_WRITE_SET_COMPLETE' "$shader_write_set_patch"
+grep -Fq '0058-publish-general-shader-write-sets.patch' \
+    "$port/build-windows.sh"
+
+# Only Aurora's private linear primary may override AIL's normal 128-byte row
+# alignment. The pNext record must be consumed before generic vk_image_init,
+# and the measured Vulkan layout must flow from this exact per-image stride.
+grep -Fq 'HK_AURORA_TIGHT_LINEAR_IMAGE_STYPE' "$scanout_stride_patch"
+grep -Fq 'common_info.pNext = aurora->pNext;' "$scanout_stride_patch"
+grep -Fq 'pCreateInfo = &common_info;' "$scanout_stride_patch"
+grep -Fq 'uint32_t linear_stride_B = aurora_stride_B;' \
+    "$scanout_stride_patch"
+grep -Fq 'requested_stride_B != tight_stride_B' "$scanout_stride_patch"
+grep -Fq '(requested_stride_B & 15u) != 0' "$scanout_stride_patch"
+grep -Fq '0059-honor-exact-Aurora-scanout-stride.patch' \
+    "$port/build-windows.sh"
+
+# A mutable policy value must never classify the fixed 4 GiB zero page as
+# executable.  Rebuild the bind-time window from shader_base, compare the
+# winsys copy, and validate the final operation array at the syscall boundary.
+# The impossible path must fail before dxgkrnl and leave one persistent record.
+grep -Fq 'shader_base < AGX_D3DKMT_USC_MIN_BASE' "$usc_guard_patch"
+grep -Fq 'runtime->usc_base != shader_base' "$usc_guard_patch"
+grep -Fq 'agx_d3dkmt_validate_translated_binds' "$usc_guard_patch"
+grep -Fq 'd3dkmt_gpuva_guard_report("pre-submit"' "$usc_guard_patch"
+grep -Fq 'honeykrisp-gpuva-guard.log' "$usc_guard_patch"
+grep -Fq '0060-guard-D3DKMT-USC-policy.patch' "$port/build-windows.sh"
+
+# Windows can demote one leaf-table span from 64 KiB to 4 KiB PTEs.  The
+# fixed zero/scratch table must therefore be disjoint from both render heaps,
+# or a harmless bookkeeping mapping can silently disable the native fast path.
+grep -Fq 'const uint64_t uat_leaf_span = UINT64_C(0x02000000);' \
+    "$reservation_patch" "$port/patches/0043-use-64K-D3DKMT-allocation-pages.patch"
+grep -Fq '(AGX_ZERO_PAGE_ADDRESS / uat_leaf_span) ==' \
+    "$port/patches/0043-use-64K-D3DKMT-allocation-pages.patch"
+grep -Fq '(dev->shader_base / uat_leaf_span) ==' \
+    "$port/patches/0043-use-64K-D3DKMT-allocation-pages.patch"
+
 compiler=${CC:-cc}
 sanitizer=${SANITIZER_CC:-clang}
 
@@ -218,6 +321,9 @@ suites() {
         "$src/agx_d3dkmt_core.c" \
         "$wddm_core/agxw_contract.c" \
         "$src/agx_d3dkmt_core_tests.c"
+    "$runner" aurora-scanout-stride \
+        -I"$scanout_src" \
+        "$here/HkAuroraScanoutTests.c"
 }
 
 suites build_and_run

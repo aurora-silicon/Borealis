@@ -26,6 +26,9 @@ from .values import decode_typed, jsonable
 class _Command:
     request: dict
     done: threading.Event = field(default_factory=threading.Event)
+    started: threading.Event = field(default_factory=threading.Event)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    state_lock: threading.Lock = field(default_factory=threading.Lock)
     response: dict | None = None
 
 
@@ -98,7 +101,24 @@ class HVControlAdapter:
                     if not self.paused.is_set():
                         self.hv.interrupt()
                     if not command.done.wait(float(request.get("timeout", 120))):
-                        raise TimeoutError("hypervisor did not enter a controllable pause")
+                        # Timed-out queued work must never execute later.  The
+                        # old queue retained it, so a harmless-looking state
+                        # command could unexpectedly pause the next boot many
+                        # minutes after its caller had given up.
+                        with command.state_lock:
+                            started = command.started.is_set()
+                            if not started:
+                                command.cancelled.set()
+                        if started:
+                            raise TimeoutError(
+                                "hypervisor request timed out while running; "
+                                "the active operation may still finish, but "
+                                "the CLI is no longer waiting"
+                            )
+                        raise TimeoutError(
+                            "hypervisor request timed out in the queue; it was "
+                            "cancelled and will not execute later"
+                        )
                     response = command.response
             except Exception as exc:
                 response = {
@@ -139,6 +159,21 @@ class HVControlAdapter:
         try:
             while True:
                 command = self.queue.get()
+                with command.state_lock:
+                    cancelled = command.cancelled.is_set()
+                    if not cancelled:
+                        command.started.set()
+                if cancelled:
+                    command.response = {
+                        "jsonrpc": "2.0",
+                        "id": command.request.get("id"),
+                        "error": {
+                            "code": "CancelledError",
+                            "message": "request expired before execution",
+                        },
+                    }
+                    command.done.set()
+                    continue
                 action = command.request.get("method")
                 if action == "pause":
                     command.response = {

@@ -19,6 +19,7 @@ DRIVER = (ROOT / "km" / "AppleAgxWddm.c").read_text()
 CONTEXT = (ROOT / "km" / "AppleAgxWddmContext.c").read_text()
 HEADER = (ROOT / "km" / "AppleAgxWddm.h").read_text()
 CORE = (ROOT / "core" / "agxw_paging.c").read_text()
+PAGING_HEADER = (ROOT / "core" / "agxw_paging.h").read_text()
 BUILD = (ROOT / "build-macos.sh").read_text()
 
 
@@ -57,6 +58,17 @@ require("PAGXW_PAGE_TABLE_SHADOW PageTableShadows;" in HEADER and
         "AGXW_PAGE_TABLE_SHADOW_CAPACITY" in HEADER and
         "uint64_t CanonicalPhysicalAddress;" in HEADER,
         "driver-owned hardware page-table shadow ledger is absent")
+require("AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY" in HEADER and
+        "AGXW_PAGE_TABLE_SHADOW_CAPACITY" in HEADER[
+            HEADER.index("#define AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY"):
+            HEADER.index("#define AGXW_APERTURE_INVALID_PFN")
+        ] and
+        "PageTableTwinReserveRecords" in HEADER and
+        "PageTableTransactionStorage" in HEADER and
+        "PageTableTransactionFaultAfter" in HEADER and
+        "AgxwInitializePageTableTransactionState" in PAGING and
+        "AgxwDestroyPageTableTransactionState" in PAGING,
+        "bounded full-ledger table transaction reserve is absent")
 live_paging = PAGING[PAGING.index("NTSTATUS AgxwBuildPagingBuffer"):]
 require("ExAllocatePool" not in live_paging and
         "ExFreePool" not in live_paging,
@@ -73,13 +85,19 @@ require("MmAllocateContiguousMemorySpecifyCache" in PAGING and
         "boundary.QuadPart = (LONGLONG)AGXW_PAGE_SIZE;" in PAGING and
         "MmFreeContiguousMemory" in PAGING,
         "16 KiB page-table twins are not physically aligned and owned")
-require("AgxwFindPageTableShadowLocked" in PAGING and
+require("a VidMm table has no allocation handle that can pin" in HEADER and
+        "PageTableTwinReserveRecords" in HEADER and
+        "DirectMdl" not in HEADER and
+        "MmMapLockedPagesWithReservedMapping(" not in PAGING,
+        "upper tables retain revocable VidMm PFNs instead of durable twins")
+require("AgxwFindPageTableApertureBackingLocked" in PAGING and
         "AgxwFindPageTableShadowByCanonicalPhysicalLocked" in PAGING and
-        "AgxwGetOrCreateInitialPageTableShadowLocked" in PAGING and
-        "AgxwFindPageTableBackingByCanonicalPhysicalLocked" in PAGING and
+        "AgxwPageTableTransactionPrepareShadowLocked" in PAGING and
+        "BackingAperturePage" in HEADER and
+        "BackingGeneration" in HEADER and
         "shadow->HardwarePhysicalAddress.QuadPart" in PAGING and
         "shadow->HardwareCpuAddress" in PAGING,
-        "table PA/CPU resolution cannot identify the hardware twin")
+        "durable PFN/aperture identity cannot identify the hardware twin")
 shadow_physical_lookup = PAGING[
     PAGING.rindex("static BOOLEAN AgxwFindPageTableShadowByCanonicalPhysicalLocked"):
     PAGING.index("static VOID AgxwReleasePageTableShadowLocked")]
@@ -88,11 +106,9 @@ require("shadow->CanonicalPhysicalAddress" in shadow_physical_lookup and
             shadow_physical_lookup,
         "physical shadow lookup dereferences a revoked VidMm callback alias")
 require("active_seen < Adapter->PageTableShadowCount" in PAGING and
-        "active_seen < Adapter->ApertureMappingCount" in PAGING and
         "Adapter->PageTableShadowCount >\n        Adapter->PageTableShadowCapacity" in PAGING and
-        "Adapter->ApertureMappingCount >\n        Adapter->ApertureMappingCapacity" in PAGING,
-        "hot PTE translation scans the full fixed-capacity ledgers instead "
-        "of the live entries")
+        "Adapter->AperturePagePfns" in PAGING,
+        "hot PTE translation lost bounded shadow/PFN-ledger validation")
 require("/c /std:c11 /O2 /W4 /WX /kernel" in BUILD,
         "the production miniport is compiled with implicit /Od")
 physical_resolver = PAGING[
@@ -106,26 +122,25 @@ require("Length == (SIZE_T)AGXW_PAGE_SIZE" in segment_zero and
         segment_zero.index("AgxwFindPageTableShadowByCanonicalPhysicalLocked(") <
         segment_zero.index("*PhysicalAddress = offset;"),
         "Segment0 table pointers do not prefer their contiguous hardware twin")
-require("AgxwFindProvisionalPageTableShadowLocked" in PAGING and
-        "AgxwBindProvisionalPageTableShadowsLocked" in PAGING and
-        "shadow->OwnerProcess = OwnerProcess;" in PAGING and
+require("AgxwBindProvisionalPageTableShadowsLocked" in PAGING and
+        "shadow->OwnerProcess = plan->OwnerProcess;" in PAGING and
         "AgxwReleasePageTableShadowsForProcessLocked" in PAGING and
-        "shadow->BackingMdl = has_backing ? backing_mdl : NULL;" in PAGING and
+        "plan->BackingAperturePage = has_backing" in PAGING and
+        "plan->BackingGeneration = has_backing" in PAGING and
+        "plan->BackingBound = has_backing ? TRUE : shadow->BackingBound;" in PAGING and
         PAGING.index("overlap->InUse = TRUE;") <
         PAGING.index("AgxwBindProvisionalPageTableShadowsLocked(Adapter);") <
         PAGING.index("static NTSTATUS AgxwUnmapApertureSegment"),
-        "UPDATE-before-MAP page-table shadows are not rebound to MDL identity")
+        "UPDATE-before-MAP page-table shadows are not rebound to durable PFN identity")
 readback = PAGING[
     PAGING.index("BOOLEAN AgxwResolveGpuReadbackCpuSpanLocked"):
     PAGING.index("static VOID AgxwPagingLock")
 ]
 require("Adapter->PageTableShadows" in readback and
-        "Adapter->ApertureMappings" in readback and
-        "MmGetMdlPfnArray" in readback and
-        "mapping->CpuAddress" in readback and
-        "mapping->Allocation != NULL" not in readback and
-        "MmCopyMemory" not in readback,
-        "submit readback cannot resolve both table twins and allocation MDLs")
+        "Adapter->ApertureMappings" not in readback and
+        "MmGetMdlPfnArray" not in readback and
+        "mapping->CpuAddress" not in readback,
+        "post-MAP readback retains a callback-scoped aperture MDL/CPU alias")
 require("canonical_destination" in PAGING and
         "hardware_destination" in PAGING and
         "canonical_destination[index] = (LONG64)staged[index];" in PAGING and
@@ -162,9 +177,11 @@ require("mapping->Dummy && mapping->OffsetInPages == offset" in unmap and
         "Adapter->ApertureMappings[right_index] = *mapping;" in unmap,
         "a partial re-unmap can rewrite an enclosing dummy span")
 require("AgxwPageTableShadowUnmapPreflightLocked" in unmap and
-        "AgxwReleasePageTableShadowsForUnmapLocked" in unmap and
+        "AgxwPageTableTransactionCommitLocked(table_transaction);" in unmap and
+        "AgxwDetachPageTableShadowsForUnmapLocked" in unmap and
         unmap.index("AgxwPageTableShadowUnmapPreflightLocked") <
-        unmap.index("AgxwReleasePageTableShadowsForUnmapLocked"),
+        unmap.index("AgxwPageTableTransactionCommitLocked(table_transaction);") <
+        unmap.index("AgxwDetachPageTableShadowsForUnmapLocked"),
         "shadow unmap is not preflighted before exact release")
 prepare = PAGING.index("status = AgxwPrepareLeafEntries")
 commit = PAGING.index("canonical_destination[index] = (LONG64)staged[index];")
@@ -177,9 +194,16 @@ require("AgxwResolveGpuPhysicalAddressLocked(" in flush and
         "root_physical & (AGXW_PAGE_SIZE - 1u)" in flush and
         "if (!Adapter->FirmwareBooted)" in flush and
         "KeMemoryBarrier();" in flush and
+        "agxw_flush_tlb_slot_action(" in flush and
+        "conservative_all = TRUE;" in flush and
+        "index + 1u);" in flush and
+        "return STATUS_INVALID_HANDLE" not in flush and
+        "return STATUS_DRIVER_INTERNAL_ERROR" not in flush and
+        flush.index("Adapter->UserUat.live_count == 0u") <
+        flush.index("AgxwResolveGpuPhysicalAddressLocked(") and
         flush.index("AgxwResolveGpuPhysicalAddressLocked(") <
         flush.index("root_physical & (AGXW_PAGE_SIZE - 1u)"),
-        "FLUSH_TLB does not validate the root or retire after firmware poison")
+        "FLUSH_TLB is not targeted normally and conservative/no-fail on ambiguity")
 require("KeGetCurrentIrql() != PASSIVE_LEVEL" in PAGING,
         "the WDK PASSIVE_LEVEL contract is not enforced")
 require("partial_initial_clear" in PAGING and
@@ -200,31 +224,71 @@ require("agxw_initial_table_leaf_span(" in PAGING and
         "flags == 0x2u" in PAGING and
         "Update->hAllocation == NULL" in PAGING,
         "VidMm's allocationless one-PTE table mapping is not narrowly classified")
-initial_table = PAGING[
-    PAGING.index("if (initial_table_leaf) {"):
-    PAGING.index("} else if (Update->PageTableLevel == 0u) {")]
-require("AgxwGetOrCreateInitialPageTableShadowLocked(" in initial_table and
+require("AGXW_HONEYKRISP_ZERO_PAGE_SPAN UINT64_C(0x10000)" in
+            PAGING_HEADER and
+        "agxw_update_protection_canonicalize(" in CORE and
+        "AGXW_UPDATE_PROTECTION_CANONICAL_FIXED_ZERO" in CORE and
+        "same_process_live_window_count != 0u" in CORE and
+        "live_window_inventory_complete != 0u" in CORE and
+        "overlaps_live_usc_window == 0u" in CORE and
+        "raw_driver_protection & ~(uint64_t)AGXW_VAPROT_USC" in CORE,
+        "the pure USC canonicalizer does not preserve the fixed-zero and "
+        "complete-disjoint-window contract")
+usc_inventory = PAGING[
+    PAGING.index("static VOID AgxwInspectProcessUscWindowsLocked"):
+    PAGING.index("static VOID AgxwCaptureEffectiveUpdateProtection")
+]
+require("slot->state != AGXW_CONTEXT_SLOT_LIVE" in usc_inventory and
+        "AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK" in usc_inventory and
+        "slot->description.private_flags !=" in usc_inventory and
+        "slot->backend_materialized == 0u" in usc_inventory and
+        "slot->backend_cookie != 0u" in usc_inventory and
+        "slot->backend_cookie == 0u" in usc_inventory and
+        "Adapter->UserDevices[vm_id]" in usc_inventory and
+        "device->KmdProcess != ProcessHandle" in usc_inventory and
+        "agxw_va_range_is_user(" in usc_inventory and
+        "AGXW_USC_EXEC_WINDOW_SIZE" in usc_inventory and
+        "UpdateBase < usc_end && usc_base < update_end" in usc_inventory,
+        "the KMD USC proof is not a complete DeviceLock-protected "
+        "same-process live-context inventory")
+require("if (has_plan && Update->PageTableLevel == 0u)" in PAGING and
+        "AgxwInspectProcessUscWindowsLocked(" in PAGING and
+        "effective_driver_protection =\n"
+        "            agxw_update_protection_canonicalize(" in PAGING and
+        "repeat, effective_driver_protection, staged, output_count" in PAGING and
+        "use_gdi_dma_twin, repeat, effective_driver_protection" in PAGING and
+        PAGING.count("DriverProtection, Staged, TransactionOut") == 2 and
+        "PagingUpdateEffectiveDriverProtectionLow" in PAGING and
+        "PagingUpdateProtectionCanonicalizationReason" in PAGING,
+        "allocation-backed level-zero UPDATEs do not propagate and diagnose "
+        "the effective protection through both leaf paths")
+initial_start = PAGING.find("if (initial_table_leaf) {")
+initial_end = PAGING.find("} else if (entries_prepared) {", initial_start)
+require(initial_start >= 0 and initial_end > initial_start,
+        "initial-table branch delimiters changed without updating this gate")
+initial_table = PAGING[initial_start:initial_end]
+require("AgxwPageTableTransactionPrepareShadowLocked(" in initial_table and
         "child_shadow->HardwarePhysicalAddress.QuadPart" in initial_table and
         "AGXW_PTE_GROUP_NATIVE_16K" in initial_table and
         "staged[0] == 0u" in initial_table,
         "allocationless table mappings do not require an exact live AGX twin")
-require("RtlZeroMemory(hardware, (SIZE_T)AGXW_PAGE_SIZE);" in PAGING and
+require("RtlZeroMemory(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);" in PAGING and
         "shadow->CanonicalPhysicalAddress = CanonicalPhysical;" in PAGING and
         "shadow->OwnerProcess = OwnerProcess;" in PAGING and
-        "Adapter == NULL || ShadowOut == NULL || CanonicalPhysical == 0u" in PAGING and
-        "if (OwnerProcess != NULL)" in PAGING,
+        "CanonicalPhysical == 0u" in PAGING and
+        "AgxwPageTableTwinReserveLocked(Adapter)" in PAGING,
         "first-PFN-only InitialUpdate does not create a zeroed process-owned twin")
 table_prepare = PAGING[
     PAGING.index("static NTSTATUS AgxwPrepareTableEntries"):
     PAGING.index("enum agxw_paging_update_detail")]
 require("pte.valid && pte.segment == 0u" in table_prepare and
-        "AgxwGetOrCreateInitialPageTableShadowLocked(" in table_prepare and
+        "AgxwPageTableTransactionPrepareShadowLocked(" in table_prepare and
         "child_shadow->HardwarePhysicalAddress.QuadPart" in table_prepare and
-        table_prepare.index("AgxwGetOrCreateInitialPageTableShadowLocked(") <
+        table_prepare.index("AgxwPageTableTransactionPrepareShadowLocked(") <
         table_prepare.index("agxw_table_pte_from_dxgk("),
         "a parent PTE can publish a raw canonical 4 KiB PFN before its child "
         "has a contiguous AGX hardware twin")
-require("AgxwReconcilePageTableShadowOwnerLocked" in PAGING and
+require("AgxwPageTableTransactionPreflightOwnerLocked" in PAGING and
         "agxw_page_table_shadow_owner_action(" in PAGING and
         "active_remaining = Adapter->PageTableShadowCount;" in PAGING and
         "active_remaining != 0u" in PAGING and
@@ -232,9 +296,9 @@ require("AgxwReconcilePageTableShadowOwnerLocked" in PAGING and
         "owner->DeviceReferences" in PAGING and
         "slot->description.process_cookie" in PAGING and
         "context->root.physical_address" in PAGING and
-        "owner->RootPhysicalAddress = 0u;" in PAGING and
-        "shadow->BackingMdl != NULL ? 1u : 0u" in PAGING,
-        "canonical PFN reuse is not gated by former process/MDL/VM reachability")
+        "process->RootPhysicalAddress = 0u;" in PAGING and
+        "shadow->BackingBound ? 1u : 0u" in PAGING,
+        "canonical PFN reuse is not gated by former process/PFN/VM reachability")
 require("AGX non-leaf descriptors carry no leaf permissions" in table_prepare and
         "Update->PageTableLevel, 0u," in table_prepare and
         "Update->PageTableLevel, Update->DriverProtection," not in table_prepare,
@@ -245,19 +309,125 @@ for subdetail in (181, 182, 183, 184, 185, 186, 188, 189, 190):
 require("detail == AGXW_UPDATE_DETAIL_TABLE" in PAGING and
         "&Adapter->PagingFailureDetail, 0, 0) >= 181" in PAGING,
         "table-PTE refusal subdetail is overwritten by the generic detail")
-require("if (!HasPlan)" in PAGING and
-        ("return STATUS_INVALID_PARAMETER;" in
-            PAGING[PAGING.index("if (!HasPlan)"):
-                   PAGING.index("if (agxw_pte_group_coalesce(")] or
-         "return STATUS_INVALID_HANDLE;" in
-            PAGING[PAGING.index("if (!HasPlan)"):
-                   PAGING.index("if (agxw_pte_group_coalesce(")]),
+transaction_begin = PAGING.index("status = AgxwPageTableTransactionBeginLocked(")
+table_destination = PAGING.index("canonical_destination =", transaction_begin)
+table_commit = PAGING.index(
+    "AgxwPageTableTransactionCommitLocked(table_transaction);",
+    table_destination)
+descriptor_commit = PAGING.index(
+    "canonical_destination[index] = (LONG64)staged[index];",
+    table_commit)
+require(transaction_begin < table_destination < table_commit < descriptor_commit and
+        "AgxwPageTableTransactionAbortLocked(table_transaction);" in
+            PAGING[transaction_begin:table_destination] and
+        "AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);" in
+            PAGING[transaction_begin:table_destination],
+        "upper-table resources are not request-transactional before publication")
+table_transaction = PAGING[
+    PAGING.index("static NTSTATUS AgxwPageTableTransactionBeginLocked"):
+    PAGING.index("static NTSTATUS AgxwPrepareTableEntries")
+]
+require("Prepared = TRUE;" in table_transaction and
+        "State = AGXW_PAGE_TABLE_TWIN_PREPARED;" in table_transaction and
+        "State = AGXW_PAGE_TABLE_TWIN_LIVE;" in table_transaction and
+        "AgxwPageTableShadowDiscardBacking(Adapter, plan->Shadow);" in
+            table_transaction and
+        "AgxwReleasePageTableShadowLocked(Adapter, shadow);" in
+            table_transaction and
+        "ExAllocatePool" not in table_transaction and
+        "MmAllocateContiguousMemory" not in table_transaction,
+        "table prepare/abort/commit can partially publish or allocate in paging")
+require("agxw_page_table_transaction_fault_hit(" in PAGING and
+        "PageTableTransactionPrepareOrdinal" in PAGING and
+        "PageTableTransactionFaultAfter" in PAGING and
+        "AgxwPageTableTransactionFaultInjected(Adapter)" in table_transaction,
+        "deterministic kth-resource table fault injection is absent")
+root_preflight = PAGING.index("if (!AgxwPageTableRootPreflightLocked(")
+root_commit = PAGING.index("AgxwPageTableRootCommitLocked(", root_preflight)
+require(root_preflight < table_commit < descriptor_commit < root_commit and
+        "agxw_page_table_root_update_action(" in
+            PAGING[PAGING.index("static BOOLEAN AgxwPageTableRootPreflightLocked"):
+                   root_preflight] and
+        "AGXW_ROOT_UPDATE_KEEP" in CORE and
+        "AgxwProcessRootPublishFromPagingLocked(" not in
+            PAGING[transaction_begin:root_commit],
+        "root relocation or publication can still reject after table commit")
+allocationless_dma = PAGING[
+    PAGING.index("static BOOLEAN AgxwAllocationlessDmaRunMappedLocked"):
+    PAGING.index("static NTSTATUS AgxwValidateAllocationRange")
+]
+require("mapping->Allocation != NULL" in allocationless_dma and
+        "mapping->Dummy" in allocationless_dma and
+        "Adapter->AperturePagePfns[aperture_page]" in allocationless_dma and
+        "AGXW_APERTURE_INVALID_PFN" in allocationless_dma and
+        "pte->segment != 0u" in allocationless_dma and
+        "pte->segment != AGXW_SEGMENT_APERTURE" in allocationless_dma,
+        "allocationless DMA leaves lack exact live-aperture PFN provenance")
+require("allow_allocationless_dma =" in PAGING and
+        "Update->hAllocation == NULL && !repeat" in PAGING and
+        "(flags == 0x2u || flags == 0xau)" in PAGING and
+        "Update->AllocationOffsetInBytes == 0u" in PAGING and
+        PAGING.count("!HasPlan && !allocationless_dma") == 2 and
+        "return STATUS_INVALID_HANDLE;" in PAGING,
         "ordinary allocationless valid leaf PTEs are no longer fail closed")
+require("MmGetMdlPfnArray(mapping->Mdl)" not in PAGING[
+            PAGING.index("BOOLEAN AgxwResolveGpuPhysicalAddressLocked"):
+            PAGING.index("BOOLEAN AgxwResolveGpuCpuPageLocked")
+        ] and
+        "Adapter->AperturePagePfns[request_page]" in PAGING,
+        "post-MAP address resolution still dereferences a callback-scoped MDL")
+gdi_twin_classifier = PAGING[
+    PAGING.index("static BOOLEAN AgxwGdiDmaTwinUpdateValidLocked"):
+    PAGING.index("static NTSTATUS AgxwValidateAllocationRange")
+]
+for predicate in (
+    "(Flags != 0u && Flags != 0x2u)",
+    "Adapter->GdiInternalContextCount == 0u",
+    "Adapter->GdiKmdProcess != Update->hProcess",
+    "Update->hAllocation != NULL",
+    "Update->PageTableLevel != 0u",
+    "Update->AllocationOffsetInBytes != 0u",
+    "Update->NumPageTableEntries !=",
+    "Update->pPageTableEntries64KB != NULL",
+    "pte.segment != 0u",
+    "pte.physical_adapter_index != 0u",
+    "pte.page_table_page_size != 0u",
+):
+    require(predicate in gdi_twin_classifier,
+            f"GDI DMA twin classifier omits {predicate}")
+require("AgxwAllocateGdiDmaTwin(" in PAGING and
+        "boundary.QuadPart = (LONGLONG)AGXW_WDDM_LARGE_PAGE_SIZE;" in PAGING and
+        "RtlZeroMemory(hardware, (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE);" in PAGING and
+        "MmFreeContiguousMemory(Adapter->GdiDmaTwinCpuAddress);" in PAGING and
+        "PVOID GdiDmaTwinCpuAddress;" in HEADER and
+        "PHYSICAL_ADDRESS GdiDmaTwinPhysicalAddress;" in HEADER,
+        "GDI DMA twin is not preallocated, aligned, zeroed, and adapter-owned")
+gdi_twin_prepare = PAGING[
+    PAGING.index("static NTSTATUS AgxwPrepareLeafEntries("):
+    PAGING.index("static NTSTATUS AgxwPrepareTableEntries")
+]
+require("allocationless_dma = UseGdiDmaTwin;" in gdi_twin_prepare and
+        "Adapter->GdiDmaTwinPhysicalAddress.QuadPart" in gdi_twin_prepare and
+        "group[group_index].page_address =" in gdi_twin_prepare and
+        "group[group_index].segment = 0u;" in gdi_twin_prepare and
+        gdi_twin_prepare.index("group[group_index].page_address =") <
+            gdi_twin_prepare.index("AgxwNormalizeDxgkPteLocked(") <
+            gdi_twin_prepare.index("agxw_pte_group_coalesce("),
+        "GDI DMA twin substitution does not precede normal validation/coalescing")
+require("Adapter->ApertureMappingCount == 0u" in allocationless_dma and
+        allocationless_dma.index("Adapter->ApertureMappingCount == 0u") <
+            allocationless_dma.index("for (mapping_index = 0u;"),
+        "empty aperture provenance still scans the complete fixed ledger")
 require("ExAcquirePushLockExclusive(&Adapter->DeviceLock)" in PAGING and
         "KeEnterCriticalRegion()" in PAGING,
         "page-table mutation is not serialized by the device lock")
 public_boundary = PAGING[PAGING.index("static NTSTATUS AgxwPagingFailClosed"):]
-require("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
+fail_closed = PAGING[
+    PAGING.index("static NTSTATUS AgxwPagingFailClosed"):
+    PAGING.index("NTSTATUS AgxwBuildPagingBuffer")]
+require("return InternalStatus;" in fail_closed and
+        "return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" not in fail_closed and
+        "return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
         "return STATUS_GRAPHICS_ALLOCATION_BUSY;" not in public_boundary and
         "AGXW_PAGING_DMA_TOKEN_MAGIC" in PAGING and
         "emit_token = pBuildPagingBuffer->pDmaBuffer != NULL" in live_paging and
@@ -279,7 +449,8 @@ require("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;" in public_boundary and
             live_paging.index("pctx = AgxwPagingClassifyContextLocked(") <
             live_paging.index("pBuildPagingBuffer->DmaSize <") <
             live_paging.index("RtlCopyMemory(pBuildPagingBuffer->pDmaBuffer, &token"),
-        "CPU-virtual paging does not token every UpdateGpuVirtualAddress "
+        "CPU-virtual paging error/token boundary or stream classification drifted; "
+        "it must token every UpdateGpuVirtualAddress "
         "companion packet (classified by hSystemContext) while keeping the "
         "adapter-global stream byte-free on the aligned-start rule for VidMm's "
         "immediate CPU completion")
@@ -320,6 +491,15 @@ require("            packet_token_required = FALSE;" in live_paging and
         live_paging.index("            packet_token_required = FALSE;"),
         "an unaligned non-companion token-required op with insufficient room "
         "does not degrade to byte-free")
+require("status == STATUS_DEVICE_BUSY" in live_paging and
+        "AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE" in live_paging and
+        "AgxwAcquireAllocationShadowSubmission(adapter)" in live_paging and
+        live_paging.index("AgxwPagingUnlock(adapter);",
+                          live_paging.index("status == STATUS_DEVICE_BUSY")) <
+            live_paging.index("AgxwAcquireAllocationShadowSubmission(adapter)") <
+            live_paging.index("status = AgxwUpdatePageTable(",
+                              live_paging.index("AgxwAcquireAllocationShadowSubmission(adapter)")),
+        "writer-conflicted UPDATE does not wait outside DeviceLock and rebuild")
 public_wrapper = live_paging[live_paging.index("NTSTATUS AgxwBuildPagingBuffer"):]
 for forbidden in ("return STATUS_INVALID_PARAMETER;",
                   "return STATUS_INVALID_DEVICE_STATE;",

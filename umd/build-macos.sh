@@ -262,6 +262,15 @@ cp "$out/AuroraDList.dll" "$out/AuroraDList.unstripped.dll"
 # Do not silently fall back to app-local d3d11.dll/dxgi.dll: those names
 # recurse into the system runtime when loaded from a UMD.
 dxvk_umd_dir=${AURORA_DXVK_UMD_DIR:-$build_root/dxvk-d3d11-umd-windows/arm64/bin}
+dxvk_umd_manifest=${AURORA_DXVK_UMD_MANIFEST:-${dxvk_umd_dir:h}/BUILD-MANIFEST.txt}
+[[ -f $dxvk_umd_manifest ]] || {
+    print -u2 "missing renamed DXVK UMD manifest: $dxvk_umd_manifest"
+    exit 3
+}
+grep -Fq '0004-windows-lost-wake-fallback.patch' "$dxvk_umd_manifest" || {
+    print -u2 'renamed DXVK UMD backend lacks the Windows lost-wake fallback'
+    exit 3
+}
 for backend in dxvk_d3d11.dll dxvk_dxgi.dll; do
     [[ -f $dxvk_umd_dir/$backend ]] || {
         print -u2 "missing renamed DXVK UMD backend: $dxvk_umd_dir/$backend"
@@ -466,7 +475,7 @@ backend_line=$(python3 "$port/tools/verify-backend-provenance.py" \
     print "Backend:      dxvk_d3d11.dll + dxvk_dxgi.dll (renamed UMD-safe pair)"
     print "Allocator:    DXVK -> Vulkan ICD; Honeykrisp Windows uses D3DKMT/dxgkrnl"
     print "Proof level:  links; ARM64/export/import/symbol/backend pair audited"
-    print "Present:      borrowed local alias, with synchronized staging/Lock2 fallback"
+    print "Present:      strict linear local alias + GPU fence, with staging/Lock2 fallback"
 } > "$out/TRITON-BUILD-MANIFEST.txt"
 
 print "Aurora UMD built at $out"

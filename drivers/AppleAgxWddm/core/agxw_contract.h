@@ -126,7 +126,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 23u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 33u
 #define AGXW_COMPUTE_DIAG_POINTER_COUNT 12u
 #define AGXW_COMPUTE_DIAG_WORK_HEAD_WORDS 16u
 #define AGXW_COMPUTE_DIAG_WORK_TAIL_WORDS 20u
@@ -142,6 +142,35 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
 #define AGXW_RENDER_DIAG_ZERO_ROLE_COUNT 7u
 #define AGXW_RENDER_DIAG_WORK_HEAD_WORDS 16u
 #define AGXW_RENDER_DIAG_MICRO_HEAD_WORDS 8u
+#define AGXW_RENDER_DIAG_ATTACHMENT_WORDS 32u
+#define AGXW_RENDER_DIAG_BARRIER_KIND_COUNT 2u
+#define AGXW_RENDER_DIAG_VERTEX_RING_HEAD_COUNT 3u
+
+enum agxw_tdr_recovery_stage {
+    AGXW_TDR_RECOVERY_STAGE_NONE = 0,
+    AGXW_TDR_RECOVERY_STAGE_CLOSE_PRODUCERS = 1,
+    AGXW_TDR_RECOVERY_STAGE_WAIT_HALT = 2,
+    AGXW_TDR_RECOVERY_STAGE_HALTED_ABANDON = 3,
+    AGXW_TDR_RECOVERY_STAGE_HALTED_EVENT_DISCARD = 4,
+    AGXW_TDR_RECOVERY_STAGE_HALTED_QUEUE_PREPARE = 5,
+    AGXW_TDR_RECOVERY_STAGE_RESUME_PUBLISHED = 6,
+    AGXW_TDR_RECOVERY_STAGE_RESTART_PUBLISH = 7,
+    AGXW_TDR_RECOVERY_STAGE_LIVE = 8,
+    AGXW_TDR_RECOVERY_STAGE_PHYSICAL_STOP = 9,
+    AGXW_TDR_RECOVERY_STAGE_PHYSICAL_RESTART = 10,
+    AGXW_TDR_RECOVERY_STAGE_RESET_ENTRY = 11,
+    AGXW_TDR_RECOVERY_STAGE_RESTART_ENTRY = 12,
+    AGXW_TDR_RECOVERY_STAGE_DEFERRED_OWNERS = 13,
+    AGXW_TDR_RECOVERY_STAGE_ASC_PREPARE_RTKIT = 14,
+    AGXW_TDR_RECOVERY_STAGE_ASC_REBUILD_GRAPH = 15,
+    AGXW_TDR_RECOVERY_STAGE_ASC_REBUILD_QUEUE = 16,
+    AGXW_TDR_RECOVERY_STAGE_ASC_REPLAY_UAT = 17,
+    AGXW_TDR_RECOVERY_STAGE_ASC_MAILBOX_PROOF = 18,
+    AGXW_TDR_RECOVERY_STAGE_ASC_START = 19,
+    AGXW_TDR_RECOVERY_STAGE_ASC_WAIT_UAT = 20,
+    AGXW_TDR_RECOVERY_STAGE_ASC_RESTART_FIRMWARE = 21,
+    AGXW_TDR_RECOVERY_STAGE_ASC_FAIL_STOP = 22,
+};
 
 struct agxw_paging_diagnostics {
     uint32_t magic;
@@ -503,9 +532,199 @@ struct agxw_paging_diagnostics {
     int32_t submit_compute_code_copy_status;
     uint32_t submit_compute_code_nonzero_words;
     uint32_t submit_compute_code_word[AGXW_COMPUTE_DIAG_CODE_WORDS];
+    /* v23 ended at 6040 bytes with four bytes of implicit tail padding.  Make
+     * that padding explicit so the first v24 field truly appends at +6040. */
+    uint32_t reserved_v23_tail;
+    /* v24: exact UPDATE_PAGE_TABLE classification evidence.  The stable v1-
+     * v23 prefix already records VA, allocation offset, and physical address;
+     * this tail proves whether the UMD classified that VA as USC and whether
+     * VidMm simultaneously emitted NoExecute, plus the allocation bounds used
+     * to validate the request. */
+    uint32_t update_driver_protection_low;
+    uint32_t update_driver_protection_high;
+    uint32_t update_first_pte_flags_low;
+    uint32_t update_first_pte_flags_high;
+    uint32_t update_first_pte_no_execute;
+    uint32_t update_first_pte_read_only;
+    uint32_t update_first_pte_zero;
+    uint32_t update_first_pte_large_page;
+    uint32_t update_allocation_size_low;
+    uint32_t update_allocation_size_high;
+    /* v25: fragmented 4-KiB fallback is a bounded safety net beneath the
+     * advertised 64-KiB allocation contract.  Capacity/high-water/exhaustion
+     * make any VidMm demotion measurable instead of silently double-resident. */
+    uint32_t allocation_fallback_capacity;
+    uint32_t allocation_fallback_in_use;
+    uint32_t allocation_fallback_high_water;
+    uint32_t allocation_fallback_exhaustions;
+    uint32_t allocation_shadow_lookup_count;
+    uint32_t allocation_shadow_lookup_generation_low;
+    uint32_t allocation_shadow_lookup_generation_high;
+    /* v25 ended at 6112 bytes because the structure is 8-byte aligned. Keep
+     * that historical tail padding explicit so v26 truly appends. */
+    uint32_t reserved_v25_tail;
+    /* v26: direct AppleDisplay v3 proof. Mode/caps distinguish POST-only
+     * diagnostic copying from DCP takeover; the transaction counters prove
+     * exact mapping, submission, uncertainty retention, callback verdicts,
+     * and surface retirement independently of what happened to be visible. */
+    uint32_t display_scanout_mode;
+    uint32_t display_scanout_caps_version;
+    uint32_t display_completion_source;
+    uint32_t display_retirement_model;
+    uint32_t display_map_count;
+    uint32_t display_present_attempt_count;
+    uint32_t display_present_submitted_count;
+    uint32_t display_present_uncertain_count;
+    uint32_t display_completion_count;
+    uint32_t display_completion_completed_count;
+    uint32_t display_completion_abandoned_count;
+    uint32_t display_retirement_count;
+    /* v27: fixed-refresh proof.  The selected DCP 16.16 rate, WDDM timing,
+     * high-resolution executive-timer period/cadence, and fail-closed resume
+     * verdicts make a 60/120 mismatch visible without kernel logging. */
+    uint32_t display_refresh_hz;
+    uint32_t display_refresh_millihz;
+    uint32_t display_dcp_timing_fps_16_16;
+    uint32_t display_vsync_period_100ns;
+    uint32_t display_vsync_enabled;
+    uint32_t display_vsync_callback_count_low;
+    uint32_t display_vsync_callback_count_high;
+    uint32_t display_vsync_notify_count_low;
+    uint32_t display_vsync_notify_count_high;
+    uint32_t display_resume_success_count;
+    uint32_t display_resume_rate_mismatch_count;
+    int32_t display_resume_last_status;
+    uint32_t display_resume_selected_fps_16_16;
+    uint32_t display_fixed_120_enabled;
+    /* v28: preserve VidMm/UMD's raw DriverProtection in the v24 fields while
+     * recording the effective leaf protection and the narrow USC
+     * canonicalization decision. Reasons are
+     * AGXW_UPDATE_PROTECTION_CANONICAL_* from agxw_paging.h. */
+    uint32_t update_effective_driver_protection_low;
+    uint32_t update_effective_driver_protection_high;
+    uint32_t update_protection_canonicalization_count;
+    uint32_t update_protection_canonicalization_reason;
+    /* v29: the first fragment write-set range is captured before firmware
+     * publication through the exact user-UAT path. This is normally the
+     * render target. It closes the previous diagnostic blind spot where the
+     * work item named a valid fragment program but its cache-maintenance
+     * attachment had already become unreadable or named stale bytes. */
+    uint32_t render_fragment_attachment_count;
+    uint32_t render_fragment_attachment_dva_low;
+    uint32_t render_fragment_attachment_dva_high;
+    uint32_t render_fragment_attachment_cache_lines;
+    uint32_t render_fragment_attachment_flags;
+    int32_t render_fragment_attachment_walk_status;
+    uint32_t render_fragment_attachment_physical_low;
+    uint32_t render_fragment_attachment_physical_high;
+    uint32_t render_fragment_attachment_leaf_low;
+    uint32_t render_fragment_attachment_leaf_high;
+    int32_t render_fragment_attachment_copy_status;
+    uint32_t render_fragment_attachment_word[
+        AGXW_RENDER_DIAG_ATTACHMENT_WORDS];
+    uint32_t reserved_v29_tail;
+    /* v30: exact pre-publication cross-pipe topology for the sticky first
+     * render. Barrier kind order is VDM then CDM; vertex-ring role values are
+     * enum ntasi_agx_submission_memory_role. Both event arrays are sampled
+     * only after the KMD invalidates their cached backing aliases. These are
+     * observations only and never participate in a submit decision. */
+    uint32_t render_plan_command_index;
+    uint32_t render_plan_explicit_barrier_mask;
+    uint32_t render_plan_explicit_barrier_index[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_init_prediction_valid;
+    uint32_t render_init_predicted;
+    uint32_t render_init_actual_mask_low;
+    uint32_t render_init_actual_mask_high;
+    uint32_t render_init_emitted;
+    uint32_t render_reserved_ring_count[3];
+    uint32_t render_materialized_ring_count[3];
+    uint32_t render_vertex_ring_role[
+        AGXW_RENDER_DIAG_VERTEX_RING_HEAD_COUNT];
+    uint32_t render_vertex_ring_dva_low[
+        AGXW_RENDER_DIAG_VERTEX_RING_HEAD_COUNT];
+    uint32_t render_vertex_ring_dva_high[
+        AGXW_RENDER_DIAG_VERTEX_RING_HEAD_COUNT];
+    uint32_t render_scheduler_fence_low;
+    uint32_t render_scheduler_fence_high;
+    uint32_t render_barrier_source_owner_queue[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_source_owner_generation[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_source_pipe[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_source_slot[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_source_target_stamp[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    int32_t render_barrier_source_stamp_status[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_source_driver_stamp[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_source_firmware_stamp[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_destination_pipe[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_destination_slot[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_destination_start_stamp[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_destination_target_stamp[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    uint32_t render_barrier_destination_barrier_stamp[
+        AGXW_RENDER_DIAG_BARRIER_KIND_COUNT];
+    /* v31: sticky in-place TDR state. This distinguishes firmware that never
+     * reached HALTED from a host-ledger drain failure, an ordered resume
+     * failure, and the destructive physical fallback. Status fields are raw
+     * NTSTATUS values; halt_count is telemetry only, never a success gate. */
+    uint32_t tdr_recovery_attempts;
+    uint32_t tdr_recovery_stage;
+    int32_t tdr_recovery_status;
+    uint32_t tdr_recovery_halt_count_entry_low;
+    uint32_t tdr_recovery_halt_count_entry_high;
+    uint32_t tdr_recovery_halt_count_exit_low;
+    uint32_t tdr_recovery_halt_count_exit_high;
+    uint32_t tdr_recovery_halted_at_entry;
+    uint32_t tdr_recovery_poll_count;
+    int32_t tdr_recovery_boundary_status;
+    int32_t tdr_recovery_abandon_status;
+    int32_t tdr_recovery_event_discard_status;
+    int32_t tdr_recovery_queue_prepare_status;
+    uint32_t tdr_recovery_ready;
+    uint32_t tdr_recovery_successes;
+    uint32_t tdr_recovery_fallback_attempts;
+    uint32_t tdr_recovery_fallback_successes;
+    int32_t tdr_recovery_fallback_status;
+    int32_t tdr_recovery_restart_status;
+    uint32_t reserved_v31_tail;
+    /* v32: latest exact WDDM-only index-zero barrier proof.  v30 topology is
+     * the post-policy materialized view; these fields retain the original
+     * mask and paired source evidence so an elision remains diagnosable. */
+    uint32_t barrier_elision_attempt_count;
+    uint32_t barrier_elision_count;
+    uint32_t barrier_elision_original_mask;
+    uint32_t barrier_elision_post_mask;
+    uint32_t barrier_elision_last_reason;
+    uint32_t barrier_elision_last_command_index;
+    uint32_t barrier_elision_last_kind;
+    uint32_t barrier_elision_source_queue;
+    uint32_t barrier_elision_source_generation;
+    uint32_t barrier_elision_source_pipe;
+    uint32_t barrier_elision_source_slot;
+    uint32_t barrier_elision_source_target_stamp;
+    uint32_t barrier_elision_source_driver_stamp;
+    uint32_t barrier_elision_source_firmware_stamp;
+    /* v33: scheduler terminal identity backing the v32 proof. */
+    uint32_t barrier_elision_source_token_low;
+    uint32_t barrier_elision_source_token_high;
+    uint32_t barrier_elision_source_scheduler_fence;
+    /* Keep the public wire size explicit: the preceding uint64_t members in
+     * this structure give it 8-byte alignment, so v33 ends on the next
+     * 8-byte boundary. */
+    uint32_t reserved_v33_tail;
 };
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 6040,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 6768,
                "sizeof paging_diagnostics");
 
 /* J414s / M2 Pro pinned identity values. These are what the miniport reports
@@ -925,7 +1144,14 @@ _Static_assert(offsetof(struct agxw_sync, handle) == 4, "sync.handle");
 _Static_assert(offsetof(struct agxw_sync, timeline_value) == 8, "sync.timeline_value");
 _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 
-#define AGXW_SUBMIT_PRIVATE_VERSION 1u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V1 1u
+#define AGXW_SUBMIT_PRIVATE_VERSION 2u
+
+/* Version 2 turns the old MBZ word into a bounded capability declaration.
+ * The UMD sets this bit only after enumerating every shader/fixed-function GPU
+ * output into the command stream's attachment records. */
+#define AGXW_SUBMIT_WRITE_SET_COMPLETE 0x00000001u
+#define AGXW_SUBMIT_FLAGS_ALL AGXW_SUBMIT_WRITE_SET_COMPLETE
 
 /* D3DKMT_SUBMITCOMMAND::pPrivateDriverData. The sync array follows inline:
  * in_sync_count input syncs first, then out_sync_count output syncs.
@@ -943,7 +1169,7 @@ struct agxw_submit_private {
     uint32_t out_sync_count;
     uint32_t result_allocation; /* D3DKMT_HANDLE of the per-submit result BO,
                                  * or 0 for none */
-    uint32_t reserved;          /* MBZ */
+    uint32_t flags;             /* AGXW_SUBMIT_*; MBZ in version 1 */
     /* struct agxw_sync syncs[in_sync_count + out_sync_count]; */
 };
 
@@ -952,7 +1178,7 @@ _Static_assert(offsetof(struct agxw_submit_private, struct_size) == 4, "submit.s
 _Static_assert(offsetof(struct agxw_submit_private, in_sync_count) == 8, "submit.in_sync_count");
 _Static_assert(offsetof(struct agxw_submit_private, out_sync_count) == 12, "submit.out_sync_count");
 _Static_assert(offsetof(struct agxw_submit_private, result_allocation) == 16, "submit.result_allocation");
-_Static_assert(offsetof(struct agxw_submit_private, reserved) == 20, "submit.reserved");
+_Static_assert(offsetof(struct agxw_submit_private, flags) == 20, "submit.flags");
 _Static_assert(sizeof(struct agxw_submit_private) == 24, "sizeof submit_private");
 
 /* -------------------------------------------------------------------------

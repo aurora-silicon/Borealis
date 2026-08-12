@@ -50,6 +50,7 @@
 #include <dispmprt.h>
 
 #include "AppleDisplayModeCore.h"
+#include "AppleDisplayBrightnessCore.h"
 #include "AppleDisplayEdidCore.h"
 #include "AppleDisplayPresentCore.h"
 #include "AppleDisplayScanoutMapCore.h"
@@ -79,6 +80,7 @@ typedef struct _APPLE_DISPLAY_SCANOUT {
     uint32_t Stride;
     uint32_t Format;
     uint64_t LastPresentedEpoch;
+    BOOLEAN V3Tracked;
 } APPLE_DISPLAY_SCANOUT, *PAPPLE_DISPLAY_SCANOUT;
 
 typedef struct apple_display_debug_snapshot APPLE_DISPLAY_DEBUG_SNAPSHOT,
@@ -116,11 +118,60 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     /* Synthesized EDID (byte-identical to Mu SimpleFbDxe's, host-tested). */
     UINT8 Edid[ASI_DISP_EDID_SIZE];
     struct asi_disp_timing NativeTiming;
+    /* One fixed WDDM/DCP refresh contract for the current StartDevice epoch.
+     * The EDID remains the byte-exact 60 Hz firmware compatibility block; the
+     * driver-origin target/monitor mode and AGX vblank timer use these values. */
+    uint32_t ActiveRefreshHz;
+    uint32_t ActiveRefreshMilliHz;
+    uint32_t ActiveVsyncPeriod100ns;
+    uint32_t ActiveDcpTimingFps16_16;
+    BOOLEAN ActiveFixed120Enabled;
+    volatile LONG RefreshResumeSuccessCount;
+    volatile LONG RefreshResumeRateMismatchCount;
+    volatile LONG RefreshResumeLastStatus;
+    volatile LONG RefreshResumeSelectedFps16_16;
 
     /* Current VidPN state. */
     BOOLEAN SourceVisible;
     D3DDDI_VIDEO_PRESENT_SOURCE_ID CommittedSourceId;
     BOOLEAN Committed;
+    /* Monotonic: set at the FIRST successful CommitVidPn and NEVER cleared --
+     * NOT even by a NumPaths==0 display release (which does clear Committed).
+     * dxgkrnl re-runs EnumVidPnCofuncModality on the still-live committed path
+     * after such a release, and any pfnUpdatePathSupportInfo call against the
+     * live committed path bugchecks 0x113/Arg1=0x1c.  Gating the cofunc support
+     * update on this flag (instead of Committed, which toggles back to FALSE
+     * during re-negotiation) closes that hole. */
+    BOOLEAN HasEverCommitted;
+    /* Monotonic "dxgkrnl now treats source0/target0 as a LIVE path" flag, the
+     * gate that finally fixes the 0x113.  0.1.183's crash dump + surviving
+     * flushed telemetry proved: pfnUpdatePathSupportInfo is REQUIRED pre-commit
+     * (it clears the unrealizable RotationSupport.Offset0 the inherited path
+     * carries, without which DMM re-enumerates forever -- measured as 30 enums
+     * / 0 commits) but FATAL once the path is live (dxgkrnl rotation setter
+     * +0x24888 bugchecks 0x113/0x1c on any call to a live path).  HasEverCommitted
+     * was the right gate but was set ONLY inside CommitVidPn's
+     * Started && FrameBuffer.base!=NULL block, so a commit that validated the
+     * path yet had no library framebuffer (the embedded AppleAgxWddm case) left
+     * it FALSE and the post-commit re-enum still fired the fatal call.
+     * PathEverLive is instead set the instant ANY liveness signal validates,
+     * BEFORE every framebuffer check, from CommitVidPn (path/mode validated),
+     * SetVidPnSourceVisibility(TRUE), PresentDisplayOnly and
+     * UpdateActiveVidPnPresentPath -- so the gate engages even when the
+     * library framebuffer is absent.  Never cleared. */
+    BOOLEAN PathEverLive;
+    /* Fixed-panel connection state.  The production path publishes connected
+     * synchronously with successful StartDevice; the timer/DPC storage remains
+     * only for teardown-safe experimentation and is never armed at boot. */
+    volatile LONG ChildConnected;
+    volatile LONG ChildConnectState;
+    volatile LONG ChildConnectLastStatus;
+    KTIMER ChildConnectTimer;
+    KDPC ChildConnectTimerDpc;
+    EX_RUNDOWN_REF ChildConnectRundown;
+    volatile LONG ChildConnectRundownCompleted;
+    /* Diagnostic: counts pfnUpdatePathSupportInfo calls this StartDevice epoch. */
+    volatile LONG DbgSupportSeq;
     BOOLEAN FullscreenPresentPending;
     /* D3DKMDT_VIDPN_PRESENT_PATH_ROTATION, atomically published because the
      * bugcheck callbacks cannot take DcpRuntimeLock. */
@@ -130,11 +181,41 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     /* Outstanding users of GUID_APPLE_DISPLAY_GPU_INTERFACE. */
     volatile LONG InterfaceReferenceCount;
 
+    /* Brightness v1 state is protected by DcpRuntimeLock.  Desired survives
+     * adapter/child D3 and is replayed through the next accepted A408 after
+     * D0. Applied is diagnostic truth, never optimistic bookkeeping. */
+    uint32_t BrightnessMaximumNits;
+    uint32_t DesiredBrightnessPercent;
+    uint32_t DesiredBrightnessNits;
+    uint32_t DesiredBrightnessDac;
+    uint32_t AppliedBrightnessPercent;
+    uint32_t AppliedBrightnessNits;
+    uint32_t AppliedBrightnessDac;
+    BOOLEAN BrightnessV1Configured;
+    BOOLEAN BrightnessInterfaceEnabled;
+    BOOLEAN BrightnessUpdatePending;
+
     /* Serializes all polling DCP traffic and both dynamic DART allocators.
      * ScanoutList contains only validated opaque v2 handles. */
     FAST_MUTEX DcpRuntimeLock;
     LIST_ENTRY ScanoutList;
     struct asi_disp_scanout_state ScanoutState;
+    BOOLEAN ScanoutQuiescing;
+    BOOLEAN ScanoutQuiesced;
+
+    /* v3 completion publication.  RTKit event capture is protected by the
+     * spin lock and external callbacks are always invoked after releasing it
+     * and DcpRuntimeLock.  The callback gate's high bit is CLOSED and its low
+     * bits count callbacks already in flight, making unregister synchronous. */
+    KSPIN_LOCK PresentEventLock;
+    struct apple_display_present_completion
+        PresentEvents[ASI_DISP_SWAP_MAX_TRACKED];
+    ULONG PresentEventHead;
+    ULONG PresentEventTail;
+    ULONG PresentEventCount;
+    volatile LONG PresentCallbackGate;
+    APPLE_DISPLAY_PRESENT_COMPLETION_CALLBACK PresentCallback;
+    PVOID PresentCallbackContext;
 
     /* Inbound DCP mailbox traffic captured at DIRQL and drained by the DPC.
      * Single-producer (ISR) / single-consumer (DPC); no lock, by construction.

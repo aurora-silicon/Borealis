@@ -128,6 +128,18 @@ int agxw_uat_backend_context_lookup(
     uint32_t vm_id,
     struct agxw_uat_context *out_context);
 
+/* Validate every retained user-ASID record before a destructive GPU reset is
+ * replayed. No platform callback runs and no ownership field changes. */
+int agxw_uat_backend_replay_validate(
+    const struct agxw_uat_backend *backend);
+/* Materialize one exact sparse TTBAT pair. A FREE context returns zeros; a
+ * PUBLISHED context returns its retained encoded pair after full validation. */
+int agxw_uat_backend_replay_slot(
+    const struct agxw_uat_backend *backend,
+    uint32_t vm_id,
+    uint64_t *out_ttbr0,
+    uint64_t *out_ttbr1);
+
 #if defined(__cplusplus)
 }
 #endif

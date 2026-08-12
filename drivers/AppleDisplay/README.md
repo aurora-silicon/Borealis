@@ -48,6 +48,17 @@ The current panel contract is derived from target EDID/timing data. Product
 identity belongs in target resources and support tables, not generic display
 APIs.
 
+## Release gates
+
+Both experimental firmware-facing milestones are independent, fail-closed
+`REG_DWORD` values in the driver software key's `Parameters` subkey:
+
+- `Parameters\EnableDcpTakeover=1` enables DCP takeover.
+- `Parameters\EnableBrightnessV1=1` permits the Windows brightness-v1
+  interface, but only when takeover and dcpep are also active. Missing, zero,
+  or malformed values keep it unavailable, so Monitor.sys cannot exercise
+  brightness during the stable-desktop and fixed-120 qualification gates.
+
 ## Build and test
 
 ```sh

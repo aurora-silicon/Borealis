@@ -109,6 +109,20 @@ require("sizeof(DXGK_64_BIT_ONLY_CAPS) == sizeof(UINT32)" in CAPS,
         "64-bit-only caps are not pinned to the WDK four-byte ABI")
 require("caps->SupportsOnly64Bit = 1;" in CAPS,
         "native ARM64 package does not reject unsupported 32-bit clients")
+require("case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:" in CAPS,
+        "mandatory WDDM 2.0 display-driver caps query is absent")
+require("AgxwQueryDisplayDriverCapsExtension" in CAPS,
+        "display-driver caps query has no implementation")
+require("sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION) == sizeof(UINT32)" in CAPS,
+        "display-driver caps extension is not pinned to the four-byte ABI")
+require("AGXW_PROBE_QAI_DISPLAY_DRIVERCAPS_EXTENSION = 13" in TELEMETRY,
+        "display-driver caps telemetry bit is absent or unstable")
+display_caps = CAPS[CAPS.index("static NTSTATUS AgxwQueryDisplayDriverCapsExtension"):
+                    CAPS.index("static NTSTATUS AgxwQueryNodePerfData")]
+require("RtlZeroMemory(caps, Query->OutputDataSize);" in display_caps,
+        "display-driver caps do not truthfully return an all-zero WDDM2 set")
+require("STATUS_NOT_SUPPORTED" not in display_caps,
+        "mandatory display-driver caps query can still be refused")
 for raw_type, handler, telemetry_bit in (
     ("AGXW_QAI_NODEPERFDATA", "AgxwQueryNodePerfData",
      "AGXW_PROBE_QAI_NODEPERFDATA = 9"),

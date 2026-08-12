@@ -51,7 +51,7 @@ static void test_success(void)
     check(submit->struct_size == sizeof(*submit), "submit struct size");
     check(submit->in_sync_count == 0u && submit->out_sync_count == 0u,
           "classic render emits no hidden synchronization");
-    check(submit->result_allocation == 0u && submit->reserved == 0u,
+    check(submit->result_allocation == 0u && submit->flags == 0u,
           "submit tail is zero");
 }
 

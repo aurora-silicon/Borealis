@@ -1,0 +1,134 @@
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.h b/src/asahi/vulkan/hk_cmd_buffer.h
+index 1e6dc0f..407ed7b 100644
+--- a/src/asahi/vulkan/hk_cmd_buffer.h
++++ b/src/asahi/vulkan/hk_cmd_buffer.h
+@@ -398,6 +398,7 @@ struct hk_cs {
+     */
+    struct hk_cs_attachment fragment_attachments[HK_CS_MAX_ATTACHMENTS];
+    uint32_t fragment_attachment_count;
++   bool writes_occlusion_queries;
+ 
+    /* Timestamp writes. Currently just compute end / fragment end. We could
+     * flesh this out later if we want finer info. (We will, but it's not
+diff --git a/src/asahi/vulkan/hk_cmd_draw.c b/src/asahi/vulkan/hk_cmd_draw.c
+index 1c3128b..2cb0bea 100644
+--- a/src/asahi/vulkan/hk_cmd_draw.c
++++ b/src/asahi/vulkan/hk_cmd_draw.c
+@@ -3535,6 +3535,11 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
+       if (tess && HK_PERF(dev, NOTESS))
+          continue;
+ 
++      /* ISP writes the device occlusion table directly, outside shader image
++       * stores. Carry that exact BO as a fragment attachment whenever this
++       * control stream actually executes a draw with visibility counting. */
++      cs->writes_occlusion_queries |=
++         cmd->state.gfx.occlusion.mode != AGX_VISIBILITY_MODE_NONE;
+       cs->stats.calls++;
+ 
+       if (geom || tess) {
+diff --git a/src/asahi/vulkan/hk_queue.c b/src/asahi/vulkan/hk_queue.c
+index 2c45c7a..41c9048 100644
+--- a/src/asahi/vulkan/hk_queue.c
++++ b/src/asahi/vulkan/hk_queue.c
+@@ -834,21 +834,66 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
+          (struct hk_cmd_buffer *)submit->command_buffers[i];
+ 
+       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+-         if (cs->type == HK_CS_VDM && cs->fragment_attachment_count) {
++         if (cs->type == HK_CS_VDM &&
++             (cs->fragment_attachment_count ||
++              cs->writes_occlusion_queries || cs->timestamp.end.addr)) {
+             struct drm_asahi_attachment
+                attachments[HK_CS_MAX_ATTACHMENTS] = {0};
++            unsigned attachment_count = 0;
++            const unsigned fixed_count =
++               cs->writes_occlusion_queries + !!cs->timestamp.end.addr;
++            const unsigned attachment_limit =
++               MIN2(HK_CS_MAX_ATTACHMENTS, dev->dev.params.max_attachments);
++
++            /* These records are now also the WDDM shadow-copy ownership set.
++             * Never silently omit a GPU output when the firmware limit is
++             * exhausted: fail this submission instead of exposing stale CPU
++             * bytes after a successful fence. */
++            if (fixed_count > attachment_limit ||
++                cs->fragment_attachment_count >
++                   attachment_limit - fixed_count) {
++               util_dynarray_fini(&payload);
++               return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
++                                "GPU write set exceeds %u attachments",
++                                attachment_limit);
++            }
+ 
+-            assert(cs->fragment_attachment_count <=
+-                   dev->dev.params.max_attachments);
++            /* isp_oclqry_base names an array written by the ISP, not an image
++             * plane. UAPI attachments are the complete GPU write set, so
++             * prepend the owning BO and its exact allocation size. This is
++             * intentionally userspace-owned sizing: the KMD sees only the
++             * base address and must never guess the table extent. */
++            if (cs->writes_occlusion_queries) {
++               assert(dev->occlusion_queries.bo != NULL);
++               attachments[attachment_count++] =
++                  (struct drm_asahi_attachment){
++                     .pointer = dev->occlusion_queries.bo->va->addr,
++                     .size = dev->occlusion_queries.bo->size,
++                  };
++            }
++            /* The firmware timestamp object is addressed by handle+offset in
++             * the command, but Honeykrisp also retains its exact user DVA.
++             * Publish that eight-byte output so fragmented WDDM mappings are
++             * copied back before the submission fence becomes visible. */
++            if (cs->timestamp.end.addr) {
++               attachments[attachment_count++] =
++                  (struct drm_asahi_attachment){
++                     .pointer = cs->timestamp.end.addr,
++                     .size = sizeof(uint64_t),
++                  };
++            }
+             for (unsigned j = 0; j < cs->fragment_attachment_count; j++) {
+-               attachments[j].pointer = cs->fragment_attachments[j].pointer;
+-               attachments[j].size = cs->fragment_attachments[j].size;
++               attachments[attachment_count++] =
++                  (struct drm_asahi_attachment){
++                     .pointer = cs->fragment_attachments[j].pointer,
++                     .size = cs->fragment_attachments[j].size,
++                  };
+             }
++            assert(attachment_count <= dev->dev.params.max_attachments);
+ 
+             struct drm_asahi_cmd_header attachment_header = {
+                .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
+-               .size = sizeof(attachments[0]) *
+-                       cs->fragment_attachment_count,
++               .size = sizeof(attachments[0]) * attachment_count,
+                .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+                .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+             };
+@@ -856,7 +901,26 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
+             util_dynarray_append(&payload, attachment_header);
+             util_dynarray_append_array(
+                &payload, struct drm_asahi_attachment, attachments,
+-               cs->fragment_attachment_count);
++               attachment_count);
++         } else if (cs->type == HK_CS_CDM && cs->timestamp.end.addr) {
++            const struct drm_asahi_attachment attachment = {
++               .pointer = cs->timestamp.end.addr,
++               .size = sizeof(uint64_t),
++            };
++            const struct drm_asahi_cmd_header attachment_header = {
++               .cmd_type = DRM_ASAHI_SET_COMPUTE_ATTACHMENTS,
++               .size = sizeof(attachment),
++               .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
++               .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
++            };
++
++            if (dev->dev.params.max_attachments == 0) {
++               util_dynarray_fini(&payload);
++               return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
++                                "timestamp output has no attachment slot");
++            }
++            util_dynarray_append(&payload, attachment_header);
++            util_dynarray_append(&payload, attachment);
+          }
+ 
+          /* Barrier on previous command */

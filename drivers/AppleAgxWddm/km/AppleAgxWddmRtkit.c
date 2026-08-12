@@ -352,3 +352,33 @@ int32_t AgxwReleaseRtkitTransport(void *Context)
     adapter->RtkitInitialized = FALSE;
     return 0;
 }
+
+_Use_decl_annotations_
+NTSTATUS AgxwPrepareRtkitRetainedRestart(PAGXW_ADAPTER Adapter)
+{
+    int result;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->RtkitInitialized || Adapter->AscCpuStarted ||
+        Adapter->FirmwareBooted ||
+        InterlockedCompareExchange(
+            &Adapter->TdrDmaQuiesced, 0, 0) == 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    result = ntasi_agx_rtkit_transport_mark_firmware_quiesced(
+        &Adapter->RtkitTransportState);
+    if (result == NTASI_AGX_RTKIT_TRANSPORT_OK) {
+        result = ntasi_agx_rtkit_transport_retry_release(
+            &Adapter->RtkitTransportState);
+    }
+    if (result == NTASI_AGX_RTKIT_TRANSPORT_OK) {
+        result = ntasi_agx_rtkit_transport_release(
+            &Adapter->RtkitTransportState);
+    }
+    if (result != NTASI_AGX_RTKIT_TRANSPORT_OK)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    Adapter->RtkitTransportState.rtkit.booted = false;
+    Adapter->RtkitTransportState.rtkit.crashed = false;
+    Adapter->RtkitTransportState.rtkit.boot_mode =
+        NTASI_RTKIT_BOOT_MODE_ALREADY_RELEASED;
+    return STATUS_SUCCESS;
+}

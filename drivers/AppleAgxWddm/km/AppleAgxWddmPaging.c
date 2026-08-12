@@ -27,16 +27,50 @@ struct agxw_paging_dma_token {
 C_ASSERT(sizeof(struct agxw_paging_dma_token) == AGXW_PAGING_DMA_TOKEN_SIZE);
 
 #define AGXW_APERTURE_POOL_TAG 'PWGA'
+#define AGXW_APERTURE_PFN_POOL_TAG 'FWGA'
 #define AGXW_PAGE_TABLE_SHADOW_POOL_TAG 'SWGA'
+#define AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG 'TWGA'
+#define AGXW_ALLOCATION_SHADOW_LOOKUP_POOL_TAG 'LWGA'
+#define AGXW_ALLOCATION_SHADOW_LOOKUP_CAPACITY 16384u
 #define AGXW_DXGK_PTE_KNOWN_FLAGS_MASK ((UINT64_C(1) << 19) - 1u)
 #define AGXW_WDDM_PAGE_SIZE UINT64_C(4096)
 #define AGXW_VA_LIMIT (UINT64_C(1) << AGXW_VA_BITS)
 #define AGXW_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
-/* Honeykrisp's fixed zero-page anchor (agx_abi AGX_ZERO_PAGE_ADDRESS,
- * 1ull << 32, 16 KiB) -- the first VA-interlock bind of every device open.
- * Used only by the VA-interlock triage census. */
-#define AGXW_VA_DIAG_ZERO_PAGE_BASE (UINT64_C(1) << 32)
-#define AGXW_VA_DIAG_ZERO_PAGE_SPAN UINT64_C(0x4000)
+/* The portable contract owns the complete 64-KiB Honeykrisp zero anchor.
+ * Keep the VA-interlock triage census on that same span. */
+#define AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE 185u
+#define AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS \
+    (AGXW_PAGING_MAX_STAGED_ENTRIES + 1u)
+
+#define AGXW_PAGE_TABLE_TWIN_FREE 0u
+#define AGXW_PAGE_TABLE_TWIN_PREPARED 1u
+#define AGXW_PAGE_TABLE_TWIN_LIVE 2u
+
+typedef struct _AGXW_PAGE_TABLE_TWIN_RECORD {
+    PVOID CpuAddress;
+    PHYSICAL_ADDRESS PhysicalAddress;
+    ULONG State;
+} AGXW_PAGE_TABLE_TWIN_RECORD, *PAGXW_PAGE_TABLE_TWIN_RECORD;
+
+typedef struct _AGXW_PAGE_TABLE_TRANSACTION_SHADOW {
+    PAGXW_PAGE_TABLE_SHADOW Shadow;
+    uint64_t CanonicalPhysicalAddress;
+    SIZE_T BackingAperturePage;
+    uint64_t BackingGeneration;
+    HANDLE OwnerProcess;
+    BOOLEAN NewShadow;
+    BOOLEAN BackingBound;
+} AGXW_PAGE_TABLE_TRANSACTION_SHADOW,
+    *PAGXW_PAGE_TABLE_TRANSACTION_SHADOW;
+
+typedef struct _AGXW_PAGE_TABLE_TRANSACTION {
+    PAGXW_ADAPTER Adapter;
+    ULONG ShadowCount;
+    ULONG ReclaimCount;
+    AGXW_PAGE_TABLE_TRANSACTION_SHADOW
+        Shadow[AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS];
+    PAGXW_PAGE_TABLE_SHADOW Reclaim[AGXW_PAGE_TABLE_SHADOW_CAPACITY];
+} AGXW_PAGE_TABLE_TRANSACTION, *PAGXW_PAGE_TABLE_TRANSACTION;
 
 _Static_assert(sizeof(DXGK_PTE) == 16u, "DXGK_PTE ABI drift");
 _Static_assert(offsetof(DXGK_PTE, Flags) == 0u, "DXGK_PTE.Flags ABI drift");
@@ -47,14 +81,213 @@ _Static_assert(sizeof(DXGK_UPDATEPAGETABLEFLAGS) == sizeof(UINT),
 _Static_assert(PAGE_SIZE == AGXW_WDDM_PAGE_SIZE,
                "WDDM aperture pages must be 4 KiB");
 
+static NTSTATUS AgxwAllocatePageTableHardwareTwin(
+    PVOID *HardwareOut, PHYSICAL_ADDRESS *PhysicalOut);
+
+static NTSTATUS AgxwAllocateGdiDmaTwin(
+    PVOID *HardwareOut, PHYSICAL_ADDRESS *PhysicalOut)
+{
+    PHYSICAL_ADDRESS lowest;
+    PHYSICAL_ADDRESS highest;
+    PHYSICAL_ADDRESS boundary;
+    PHYSICAL_ADDRESS physical;
+    PVOID hardware;
+
+    if (HardwareOut != NULL) {
+        *HardwareOut = NULL;
+    }
+    if (PhysicalOut != NULL) {
+        RtlZeroMemory(PhysicalOut, sizeof(*PhysicalOut));
+    }
+    if (HardwareOut == NULL || PhysicalOut == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    lowest.QuadPart = (LONGLONG)AGXW_WDDM_LARGE_PAGE_SIZE;
+    highest.QuadPart =
+        (LONGLONG)(AGXW_PHYSICAL_ADDRESS_LIMIT - UINT64_C(1));
+    boundary.QuadPart = (LONGLONG)AGXW_WDDM_LARGE_PAGE_SIZE;
+    hardware = MmAllocateContiguousMemorySpecifyCache(
+        (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE, lowest, highest,
+        boundary, MmCached);
+    if (hardware == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    physical = MmGetPhysicalAddress(hardware);
+    if (physical.QuadPart <= 0 ||
+        ((uint64_t)physical.QuadPart &
+         (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
+        (uint64_t)physical.QuadPart >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+        AGXW_WDDM_LARGE_PAGE_SIZE >
+            AGXW_PHYSICAL_ADDRESS_LIMIT -
+                (uint64_t)physical.QuadPart) {
+        MmFreeContiguousMemory(hardware);
+        return STATUS_DATATYPE_MISALIGNMENT;
+    }
+    RtlZeroMemory(hardware, (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE);
+    KeMemoryBarrier();
+    *HardwareOut = hardware;
+    *PhysicalOut = physical;
+    return STATUS_SUCCESS;
+}
+
+static VOID AgxwPageTableShadowDiscardBacking(
+    PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Shadow)
+{
+    PAGXW_PAGE_TABLE_TWIN_RECORD twin;
+
+    if (Shadow == NULL)
+        return;
+    twin = (PAGXW_PAGE_TABLE_TWIN_RECORD)Shadow->TwinRecord;
+    if (twin != NULL) {
+        if (twin->CpuAddress != NULL)
+            RtlZeroMemory(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+        if (twin->State != AGXW_PAGE_TABLE_TWIN_FREE && Adapter != NULL)
+            (VOID)InterlockedDecrement(
+                &Adapter->PageTableTwinReserveInUse);
+        twin->State = AGXW_PAGE_TABLE_TWIN_FREE;
+    }
+    RtlZeroMemory(Shadow, sizeof(*Shadow));
+}
+
+static NTSTATUS AgxwInitializePageTableTransactionState(
+    PAGXW_ADAPTER Adapter)
+{
+    PAGXW_PAGE_TABLE_TWIN_RECORD records;
+    SIZE_T records_size;
+    ULONG index;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (Adapter == NULL || Adapter->PageTableShadows == NULL ||
+        Adapter->PageTableTwinReserveRecords != NULL ||
+        Adapter->PageTableTransactionStorage != NULL)
+        return STATUS_INVALID_PARAMETER;
+
+    records_size = (SIZE_T)AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY *
+                   sizeof(*records);
+    records = (PAGXW_PAGE_TABLE_TWIN_RECORD)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, records_size,
+        AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG);
+    if (records == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(records, records_size);
+    Adapter->PageTableTwinReserveRecords = records;
+    Adapter->PageTableTwinReserveCapacity =
+        AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY;
+    for (index = 0u;
+         index < Adapter->PageTableTwinReserveCapacity; index++) {
+        ULONG prior;
+
+        status = AgxwAllocatePageTableHardwareTwin(
+            &records[index].CpuAddress,
+            &records[index].PhysicalAddress);
+        if (!NT_SUCCESS(status))
+            break;
+        RtlZeroMemory(
+            records[index].CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+        for (prior = 0u; prior < index; prior++) {
+            if (records[prior].PhysicalAddress.QuadPart ==
+                records[index].PhysicalAddress.QuadPart) {
+                status = STATUS_OBJECT_NAME_COLLISION;
+                break;
+            }
+        }
+        if (!NT_SUCCESS(status))
+            break;
+    }
+    if (!NT_SUCCESS(status))
+        return status;
+
+    Adapter->PageTableTransactionStorageSize =
+        sizeof(AGXW_PAGE_TABLE_TRANSACTION);
+    Adapter->PageTableTransactionStorage = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        Adapter->PageTableTransactionStorageSize,
+        AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG);
+    if (Adapter->PageTableTransactionStorage == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(
+        Adapter->PageTableTransactionStorage,
+        Adapter->PageTableTransactionStorageSize);
+    Adapter->PageTableShadowGeneration = 0u;
+    (VOID)InterlockedExchange(&Adapter->PageTableTwinReserveInUse, 0);
+    (VOID)InterlockedExchange(&Adapter->PageTableTwinReserveHighWater, 0);
+    (VOID)InterlockedExchange(&Adapter->PageTableTwinReserveExhaustions, 0);
+    (VOID)InterlockedExchange(&Adapter->PageTableTransactionInUse, 0);
+    (VOID)InterlockedExchange(&Adapter->PageTableTransactionFaultAfter, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->PageTableTransactionPrepareOrdinal, 0);
+    return STATUS_SUCCESS;
+}
+
+static VOID AgxwDestroyPageTableTransactionState(PAGXW_ADAPTER Adapter)
+{
+    PAGXW_PAGE_TABLE_TWIN_RECORD records;
+    ULONG index;
+
+    if (Adapter == NULL)
+        return;
+    if (Adapter->PageTableShadows != NULL) {
+        for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
+            PAGXW_PAGE_TABLE_SHADOW shadow =
+                &Adapter->PageTableShadows[index];
+
+            AgxwPageTableShadowDiscardBacking(Adapter, shadow);
+        }
+    }
+    records = (PAGXW_PAGE_TABLE_TWIN_RECORD)
+        Adapter->PageTableTwinReserveRecords;
+    for (index = 0u;
+         records != NULL && index < Adapter->PageTableTwinReserveCapacity;
+         index++) {
+        if (records[index].CpuAddress != NULL) {
+            RtlSecureZeroMemory(
+                records[index].CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+            MmFreeContiguousMemory(records[index].CpuAddress);
+        }
+    }
+    if (records != NULL) {
+        RtlSecureZeroMemory(
+            records,
+            (SIZE_T)Adapter->PageTableTwinReserveCapacity *
+                sizeof(*records));
+        ExFreePoolWithTag(
+            records, AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG);
+    }
+    if (Adapter->PageTableTransactionStorage != NULL) {
+        RtlSecureZeroMemory(
+            Adapter->PageTableTransactionStorage,
+            Adapter->PageTableTransactionStorageSize);
+        ExFreePoolWithTag(
+            Adapter->PageTableTransactionStorage,
+            AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG);
+    }
+    Adapter->PageTableTwinReserveRecords = NULL;
+    Adapter->PageTableTwinReserveCapacity = 0u;
+    Adapter->PageTableTransactionStorage = NULL;
+    Adapter->PageTableTransactionStorageSize = 0u;
+    Adapter->PageTableShadowGeneration = 0u;
+    (VOID)InterlockedExchange(&Adapter->PageTableTwinReserveInUse, 0);
+    (VOID)InterlockedExchange(&Adapter->PageTableTransactionInUse, 0);
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
 {
     SIZE_T mapping_bytes;
+    SIZE_T aperture_pfn_bytes;
     SIZE_T shadow_bytes;
+    SIZE_T lookup_bytes;
+    NTSTATUS status;
 
     if (Adapter == NULL || Adapter->ApertureMappings != NULL ||
-        Adapter->PageTableShadows != NULL) {
+        Adapter->AperturePagePfns != NULL ||
+        Adapter->PageTableShadows != NULL ||
+        Adapter->AllocationShadowLookupBuckets != NULL ||
+        Adapter->AllocationFallbackRecords != NULL ||
+        Adapter->AllocationLeafTransactionStorage != NULL ||
+        Adapter->ApertureSegmentSize < PAGE_SIZE ||
+        (Adapter->ApertureSegmentSize & (PAGE_SIZE - 1u)) != 0u) {
         return STATUS_INVALID_PARAMETER;
     }
     mapping_bytes = (SIZE_T)AGXW_APERTURE_MAPPING_CAPACITY *
@@ -68,6 +301,33 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
     RtlZeroMemory(Adapter->ApertureMappings, mapping_bytes);
     Adapter->ApertureMappingCapacity = AGXW_APERTURE_MAPPING_CAPACITY;
     Adapter->ApertureMappingCount = 0u;
+    Adapter->ApertureMappingGeneration = 0u;
+
+    Adapter->AperturePageCount =
+        Adapter->ApertureSegmentSize / PAGE_SIZE;
+    if (Adapter->AperturePageCount > MAXSIZE_T / sizeof(PFN_NUMBER)) {
+        ExFreePoolWithTag(
+            Adapter->ApertureMappings, AGXW_APERTURE_POOL_TAG);
+        Adapter->ApertureMappings = NULL;
+        Adapter->ApertureMappingCapacity = 0u;
+        Adapter->AperturePageCount = 0u;
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    aperture_pfn_bytes =
+        Adapter->AperturePageCount * sizeof(PFN_NUMBER);
+    Adapter->AperturePagePfns = (PPFN_NUMBER)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, aperture_pfn_bytes,
+        AGXW_APERTURE_PFN_POOL_TAG);
+    if (Adapter->AperturePagePfns == NULL) {
+        ExFreePoolWithTag(
+            Adapter->ApertureMappings, AGXW_APERTURE_POOL_TAG);
+        Adapter->ApertureMappings = NULL;
+        Adapter->ApertureMappingCapacity = 0u;
+        Adapter->AperturePageCount = 0u;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlFillMemory(
+        Adapter->AperturePagePfns, aperture_pfn_bytes, 0xff);
 
     shadow_bytes = (SIZE_T)AGXW_PAGE_TABLE_SHADOW_CAPACITY *
                    sizeof(*Adapter->PageTableShadows);
@@ -76,6 +336,12 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
             POOL_FLAG_NON_PAGED, shadow_bytes,
             AGXW_PAGE_TABLE_SHADOW_POOL_TAG);
     if (Adapter->PageTableShadows == NULL) {
+        RtlFillMemory(
+            Adapter->AperturePagePfns, aperture_pfn_bytes, 0xff);
+        ExFreePoolWithTag(
+            Adapter->AperturePagePfns, AGXW_APERTURE_PFN_POOL_TAG);
+        Adapter->AperturePagePfns = NULL;
+        Adapter->AperturePageCount = 0u;
         ExFreePoolWithTag(
             Adapter->ApertureMappings, AGXW_APERTURE_POOL_TAG);
         Adapter->ApertureMappings = NULL;
@@ -85,6 +351,42 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
     RtlZeroMemory(Adapter->PageTableShadows, shadow_bytes);
     Adapter->PageTableShadowCapacity = AGXW_PAGE_TABLE_SHADOW_CAPACITY;
     Adapter->PageTableShadowCount = 0u;
+    status = AgxwInitializePageTableTransactionState(Adapter);
+    if (!NT_SUCCESS(status)) {
+        AgxwDestroyPagingState(Adapter);
+        return status;
+    }
+    lookup_bytes =
+        (SIZE_T)AGXW_ALLOCATION_SHADOW_LOOKUP_CAPACITY *
+        sizeof(*Adapter->AllocationShadowLookupBuckets);
+    Adapter->AllocationShadowLookupBuckets =
+        (PAGXW_SHADOW_LOOKUP_ENTRY *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, lookup_bytes,
+            AGXW_ALLOCATION_SHADOW_LOOKUP_POOL_TAG);
+    if (Adapter->AllocationShadowLookupBuckets == NULL) {
+        AgxwDestroyPagingState(Adapter);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(
+        Adapter->AllocationShadowLookupBuckets, lookup_bytes);
+    Adapter->AllocationShadowLookupCapacity =
+        AGXW_ALLOCATION_SHADOW_LOOKUP_CAPACITY;
+    Adapter->AllocationShadowLookupCount = 0u;
+    Adapter->AllocationShadowLookupGeneration = 0u;
+    status = AgxwInitializeAllocationFallbackPool(Adapter);
+    if (!NT_SUCCESS(status)) {
+        AgxwDestroyPagingState(Adapter);
+        return status;
+    }
+    status = AgxwAllocateGdiDmaTwin(
+        &Adapter->GdiDmaTwinCpuAddress,
+        &Adapter->GdiDmaTwinPhysicalAddress);
+    if (!NT_SUCCESS(status)) {
+        AgxwDestroyPagingState(Adapter);
+        return status;
+    }
+    Adapter->GdiKmdProcess = NULL;
+    Adapter->GdiInternalContextCount = 0;
     RtlZeroMemory(Adapter->PagingBufferTracks,
                   sizeof(Adapter->PagingBufferTracks));
     Adapter->PagingBufferTrackClock = 0u;
@@ -99,20 +401,36 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
 _Use_decl_annotations_
 VOID AgxwDestroyPagingState(PAGXW_ADAPTER Adapter)
 {
-    ULONG index;
-
     if (Adapter == NULL) {
         return;
     }
+    if (Adapter->GdiDmaTwinCpuAddress != NULL) {
+        MmFreeContiguousMemory(Adapter->GdiDmaTwinCpuAddress);
+        Adapter->GdiDmaTwinCpuAddress = NULL;
+        RtlZeroMemory(
+            &Adapter->GdiDmaTwinPhysicalAddress,
+            sizeof(Adapter->GdiDmaTwinPhysicalAddress));
+    }
+    Adapter->GdiKmdProcess = NULL;
+    Adapter->GdiInternalContextCount = 0;
+    AgxwDestroyAllocationFallbackPool(Adapter);
+    if (Adapter->AllocationShadowLookupBuckets != NULL) {
+        /* Entries are embedded in live allocation metadata. Normal stop
+         * destroys allocations first; bucket storage owns no entry objects. */
+        RtlZeroMemory(
+            Adapter->AllocationShadowLookupBuckets,
+            (SIZE_T)Adapter->AllocationShadowLookupCapacity *
+                sizeof(*Adapter->AllocationShadowLookupBuckets));
+        ExFreePoolWithTag(
+            Adapter->AllocationShadowLookupBuckets,
+            AGXW_ALLOCATION_SHADOW_LOOKUP_POOL_TAG);
+        Adapter->AllocationShadowLookupBuckets = NULL;
+        Adapter->AllocationShadowLookupCapacity = 0u;
+        Adapter->AllocationShadowLookupCount = 0u;
+        Adapter->AllocationShadowLookupGeneration = 0u;
+    }
     if (Adapter->PageTableShadows != NULL) {
-        for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
-            PAGXW_PAGE_TABLE_SHADOW shadow =
-                &Adapter->PageTableShadows[index];
-
-            if (shadow->InUse && shadow->HardwareCpuAddress != NULL) {
-                MmFreeContiguousMemory(shadow->HardwareCpuAddress);
-            }
-        }
+        AgxwDestroyPageTableTransactionState(Adapter);
         RtlZeroMemory(
             Adapter->PageTableShadows,
             (SIZE_T)Adapter->PageTableShadowCapacity *
@@ -133,6 +451,15 @@ VOID AgxwDestroyPagingState(PAGXW_ADAPTER Adapter)
         Adapter->ApertureMappings = NULL;
         Adapter->ApertureMappingCapacity = 0u;
         Adapter->ApertureMappingCount = 0u;
+    }
+    if (Adapter->AperturePagePfns != NULL) {
+        RtlFillMemory(
+            Adapter->AperturePagePfns,
+            Adapter->AperturePageCount * sizeof(PFN_NUMBER), 0xff);
+        ExFreePoolWithTag(
+            Adapter->AperturePagePfns, AGXW_APERTURE_PFN_POOL_TAG);
+        Adapter->AperturePagePfns = NULL;
+        Adapter->AperturePageCount = 0u;
     }
     RtlZeroMemory(Adapter->PagingBufferTracks,
                   sizeof(Adapter->PagingBufferTracks));
@@ -207,79 +534,59 @@ static BOOLEAN AgxwApertureMdlValid(PMDL Mdl, ULONG MdlOffset,
     return TRUE;
 }
 
-/* DeviceLock must be held. */
-static PAGXW_PAGE_TABLE_SHADOW AgxwFindPageTableShadowLocked(
-    PAGXW_ADAPTER Adapter, PMDL BackingMdl, ULONG BackingMdlOffset,
-    HANDLE OwnerProcess)
+/* DeviceLock is held. The PFN snapshot, unlike the callback MDL, remains
+ * valid until the matching UNMAP transaction replaces it. */
+static BOOLEAN AgxwApertureSnapshotMatchesLocked(
+    PAGXW_ADAPTER Adapter, SIZE_T OffsetInPages, SIZE_T NumberOfPages,
+    PMDL Mdl, ULONG MdlOffset)
 {
-    ULONG index;
-    ULONG active_seen = 0u;
+    PPFN_NUMBER pfns;
+    SIZE_T page;
 
-    if (Adapter == NULL || BackingMdl == NULL ||
-        Adapter->PageTableShadows == NULL) {
-        return NULL;
+    if (Adapter == NULL || Adapter->AperturePagePfns == NULL ||
+        OffsetInPages > Adapter->AperturePageCount ||
+        NumberOfPages > Adapter->AperturePageCount - OffsetInPages ||
+        !AgxwApertureMdlValid(Mdl, MdlOffset, NumberOfPages)) {
+        return FALSE;
     }
-    if (Adapter->PageTableShadowCount >
-        Adapter->PageTableShadowCapacity) {
-        return NULL;
-    }
-    for (index = 0u;
-         index < Adapter->PageTableShadowCapacity &&
-             active_seen < Adapter->PageTableShadowCount;
-         index++) {
-        PAGXW_PAGE_TABLE_SHADOW shadow =
-            &Adapter->PageTableShadows[index];
-
-        if (!shadow->InUse) {
-            continue;
-        }
-        active_seen++;
-        if (shadow->BackingMdl == BackingMdl &&
-            shadow->BackingMdlOffset == BackingMdlOffset &&
-            (OwnerProcess == NULL || shadow->OwnerProcess == NULL ||
-             shadow->OwnerProcess == OwnerProcess)) {
-            return shadow;
+    pfns = MmGetMdlPfnArray(Mdl);
+    for (page = 0u; page < NumberOfPages; page++) {
+        if (Adapter->AperturePagePfns[OffsetInPages + page] !=
+            pfns[(SIZE_T)MdlOffset + page]) {
+            return FALSE;
         }
     }
-    return NULL;
+    return TRUE;
 }
 
-/* DeviceLock must be held. VidMm is allowed to initialize the CPU alias before
- * it maps the page-table allocation into the aperture. Such a shadow has no
- * MDL identity yet and is found by its exact 16 KiB CPU alias. */
-static PAGXW_PAGE_TABLE_SHADOW AgxwFindProvisionalPageTableShadowLocked(
-    PAGXW_ADAPTER Adapter, PVOID VidMmCpuAddress, HANDLE OwnerProcess)
+/* DeviceLock is held and every fallible part of MAP has completed. */
+static VOID AgxwApertureSnapshotMapLocked(
+    PAGXW_ADAPTER Adapter, SIZE_T OffsetInPages, SIZE_T NumberOfPages,
+    PMDL Mdl, ULONG MdlOffset)
 {
-    ULONG index;
-    ULONG active_seen = 0u;
+    PPFN_NUMBER pfns = MmGetMdlPfnArray(Mdl);
+    SIZE_T page;
 
-    if (Adapter == NULL || VidMmCpuAddress == NULL ||
-        Adapter->PageTableShadows == NULL) {
-        return NULL;
+    for (page = 0u; page < NumberOfPages; page++) {
+        Adapter->AperturePagePfns[OffsetInPages + page] =
+            pfns[(SIZE_T)MdlOffset + page];
     }
-    if (Adapter->PageTableShadowCount >
-        Adapter->PageTableShadowCapacity) {
-        return NULL;
-    }
-    for (index = 0u;
-         index < Adapter->PageTableShadowCapacity &&
-             active_seen < Adapter->PageTableShadowCount;
-         index++) {
-        PAGXW_PAGE_TABLE_SHADOW shadow =
-            &Adapter->PageTableShadows[index];
+    KeMemoryBarrier();
+}
 
-        if (!shadow->InUse) {
-            continue;
-        }
-        active_seen++;
-        if (shadow->BackingMdl == NULL &&
-            shadow->VidMmCpuAddress == VidMmCpuAddress &&
-            (OwnerProcess == NULL || shadow->OwnerProcess == NULL ||
-             shadow->OwnerProcess == OwnerProcess)) {
-            return shadow;
-        }
+/* DeviceLock is held and every fallible part of UNMAP has completed. Dummy
+ * translations remain in the interval ledger, but deferred scanout must
+ * never treat them as allocation pixels. */
+static VOID AgxwApertureSnapshotUnmapLocked(
+    PAGXW_ADAPTER Adapter, SIZE_T OffsetInPages, SIZE_T NumberOfPages)
+{
+    SIZE_T page;
+
+    for (page = 0u; page < NumberOfPages; page++) {
+        Adapter->AperturePagePfns[OffsetInPages + page] =
+            AGXW_APERTURE_INVALID_PFN;
     }
-    return NULL;
+    KeMemoryBarrier();
 }
 
 /* DeviceLock must be held. VidMm writes parent DXGK_PTEs with the system
@@ -372,18 +679,12 @@ static BOOLEAN AgxwFindPageTableShadowByCanonicalPhysicalLocked(
 static VOID AgxwReleasePageTableShadowLocked(
     PAGXW_ADAPTER Adapter, PAGXW_PAGE_TABLE_SHADOW Shadow)
 {
-    PVOID hardware;
-
     if (Adapter == NULL || Shadow == NULL || !Shadow->InUse) {
         return;
     }
-    hardware = Shadow->HardwareCpuAddress;
-    RtlZeroMemory(Shadow, sizeof(*Shadow));
+    AgxwPageTableShadowDiscardBacking(Adapter, Shadow);
     if (Adapter->PageTableShadowCount != 0u) {
         Adapter->PageTableShadowCount--;
-    }
-    if (hardware != NULL) {
-        MmFreeContiguousMemory(hardware);
     }
 }
 
@@ -392,14 +693,40 @@ static VOID AgxwReleasePageTableShadowLocked(
  * canonical PFN for a different process before DestroyProcess, the old
  * unbound hardware twin is stale. Reclaim it only after proving that neither
  * a device, VM slot nor published UAT root can still reach it. */
-static BOOLEAN AgxwReconcilePageTableShadowOwnerLocked(
-    PAGXW_ADAPTER Adapter, uint64_t CanonicalPhysical,
-    HANDLE RequestedOwner)
+static BOOLEAN AgxwPageTableTransactionAppendReclaimLocked(
+    PAGXW_PAGE_TABLE_TRANSACTION Transaction,
+    PAGXW_PAGE_TABLE_SHADOW Shadow)
 {
+    ULONG index;
+
+    if (Transaction == NULL || Shadow == NULL)
+        return FALSE;
+    for (index = 0u; index < Transaction->ReclaimCount; index++) {
+        if (Transaction->Reclaim[index] == Shadow)
+            return TRUE;
+    }
+    if (Transaction->ReclaimCount >=
+        AGXW_PAGE_TABLE_SHADOW_CAPACITY)
+        return FALSE;
+    Transaction->Reclaim[Transaction->ReclaimCount++] = Shadow;
+    return TRUE;
+}
+
+/* Validate every stale canonical-PFN owner without changing the live ledger.
+ * Reclaimable objects are transferred only by the final no-fail commit. */
+static BOOLEAN AgxwPageTableTransactionPreflightOwnerLocked(
+    PAGXW_PAGE_TABLE_TRANSACTION Transaction,
+    uint64_t CanonicalPhysical, HANDLE RequestedOwner)
+{
+    PAGXW_ADAPTER Adapter;
     ULONG index;
     ULONG active_remaining;
 
-    if (Adapter == NULL || RequestedOwner == NULL ||
+    if (Transaction == NULL || Transaction->Adapter == NULL ||
+        RequestedOwner == NULL)
+        return TRUE;
+    Adapter = Transaction->Adapter;
+    if (
         Adapter->PageTableShadows == NULL) {
         return TRUE;
     }
@@ -466,252 +793,65 @@ static BOOLEAN AgxwReconcilePageTableShadowOwnerLocked(
         action = agxw_page_table_shadow_owner_action(
             (uint64_t)(ULONG_PTR)shadow->OwnerProcess,
             (uint64_t)(ULONG_PTR)RequestedOwner,
-            shadow->BackingMdl != NULL ? 1u : 0u,
+            shadow->BackingBound ? 1u : 0u,
             device_references, vm_references);
         if (action == AGXW_SHADOW_OWNER_REFUSE) {
             return FALSE;
         }
         if (action == AGXW_SHADOW_OWNER_RECLAIM) {
-            if (owner != NULL && owner->RootPhysicalAddress ==
-                                     (uint64_t)shadow->
-                                         HardwarePhysicalAddress.QuadPart) {
-                owner->RootPhysicalAddress = 0u;
-                owner->RootEntries = 0u;
-            }
-            AgxwReleasePageTableShadowLocked(Adapter, shadow);
-        }
-    }
-    return TRUE;
-}
-
-static BOOLEAN AgxwCpuPagesMatchMdlRange(
-    PVOID CpuAddress, PMDL Mdl, ULONG MdlOffset)
-{
-    PPFN_NUMBER pfns;
-    SIZE_T page;
-
-    if (CpuAddress == NULL || Mdl == NULL ||
-        (((ULONG_PTR)CpuAddress) & (PAGE_SIZE - 1u)) != 0u) {
-        return FALSE;
-    }
-    pfns = MmGetMdlPfnArray(Mdl);
-    for (page = 0u; page < AGXW_PAGES_PER_UAT_PAGE; page++) {
-        PHYSICAL_ADDRESS physical = MmGetPhysicalAddress(
-            (PUCHAR)CpuAddress + page * PAGE_SIZE);
-
-        if (physical.QuadPart < 0 ||
-            ((uint64_t)physical.QuadPart >> PAGE_SHIFT) !=
-                (uint64_t)pfns[(SIZE_T)MdlOffset + page]) {
-            return FALSE;
-        }
-    }
-    return TRUE;
-}
-
-/*
- * DeviceLock must be held. Resolve VidMm's CPU alias back to the aperture MDL
- * identity. The fast path uses the canonical MDL system mapping. The PFN path
- * handles a distinct resident CPU alias without assuming the four pages are
- * physically contiguous.
- */
-static BOOLEAN AgxwFindPageTableBackingLocked(
-    PAGXW_ADAPTER Adapter, PVOID VidMmCpuAddress,
-    PMDL *BackingMdl, ULONG *BackingMdlOffset)
-{
-    ULONG index;
-    ULONG active_seen = 0u;
-    ULONG_PTR address;
-
-    if (BackingMdl != NULL) {
-        *BackingMdl = NULL;
-    }
-    if (BackingMdlOffset != NULL) {
-        *BackingMdlOffset = 0u;
-    }
-    if (Adapter == NULL || VidMmCpuAddress == NULL || BackingMdl == NULL ||
-        BackingMdlOffset == NULL || Adapter->ApertureMappings == NULL ||
-        (((ULONG_PTR)VidMmCpuAddress) & (PAGE_SIZE - 1u)) != 0u) {
-        return FALSE;
-    }
-    address = (ULONG_PTR)VidMmCpuAddress;
-
-    if (Adapter->ApertureMappingCount >
-        Adapter->ApertureMappingCapacity) {
-        return FALSE;
-    }
-    for (index = 0u;
-         index < Adapter->ApertureMappingCapacity &&
-             active_seen < Adapter->ApertureMappingCount;
-         index++) {
-        PAGXW_APERTURE_MAPPING mapping =
-            &Adapter->ApertureMappings[index];
-        ULONG_PTR start;
-        SIZE_T byte_count;
-        SIZE_T relative_pages;
-
-        if (!mapping->InUse) {
-            continue;
-        }
-        active_seen++;
-        if (mapping->Dummy || mapping->Mdl == NULL ||
-            mapping->Allocation != NULL ||
-            mapping->NumberOfPages < AGXW_PAGES_PER_UAT_PAGE ||
-            mapping->CpuAddress == NULL) {
-            continue;
-        }
-        if (mapping->NumberOfPages > MAXULONG_PTR / PAGE_SIZE ||
-            (SIZE_T)mapping->MdlOffset > MAXULONG_PTR / PAGE_SIZE) {
-            continue;
-        }
-        start = (ULONG_PTR)mapping->CpuAddress +
-                (ULONG_PTR)mapping->MdlOffset * PAGE_SIZE;
-        byte_count = mapping->NumberOfPages * PAGE_SIZE;
-        if (address < start || address - start > byte_count ||
-            AGXW_PAGE_SIZE > byte_count - (address - start) ||
-            ((address - start) & (PAGE_SIZE - 1u)) != 0u) {
-            continue;
-        }
-        relative_pages = (address - start) / PAGE_SIZE;
-        if (relative_pages > MAXULONG - mapping->MdlOffset) {
-            return FALSE;
-        }
-        *BackingMdl = mapping->Mdl;
-        *BackingMdlOffset =
-            mapping->MdlOffset + (ULONG)relative_pages;
-        return TRUE;
-    }
-
-    active_seen = 0u;
-    for (index = 0u;
-         index < Adapter->ApertureMappingCapacity &&
-             active_seen < Adapter->ApertureMappingCount;
-         index++) {
-        PAGXW_APERTURE_MAPPING mapping =
-            &Adapter->ApertureMappings[index];
-        SIZE_T relative_pages;
-
-        if (!mapping->InUse) {
-            continue;
-        }
-        active_seen++;
-        if (mapping->Dummy || mapping->Mdl == NULL ||
-            mapping->Allocation != NULL ||
-            mapping->NumberOfPages < AGXW_PAGES_PER_UAT_PAGE) {
-            continue;
-        }
-        for (relative_pages = 0u;
-             relative_pages + AGXW_PAGES_PER_UAT_PAGE <=
-                 mapping->NumberOfPages;
-             relative_pages++) {
-            SIZE_T mdl_page =
-                (SIZE_T)mapping->MdlOffset + relative_pages;
-
-            if (mdl_page > MAXULONG) {
+            if (!AgxwPageTableTransactionAppendReclaimLocked(
+                    Transaction, shadow))
                 return FALSE;
-            }
-            if (AgxwCpuPagesMatchMdlRange(
-                    VidMmCpuAddress, mapping->Mdl, (ULONG)mdl_page)) {
-                *BackingMdl = mapping->Mdl;
-                *BackingMdlOffset = (ULONG)mdl_page;
-                return TRUE;
-            }
         }
     }
-    return FALSE;
+    return TRUE;
 }
 
-/* DeviceLock must be held. The paging-process leaf can publish a valid PTE for
- * a freshly allocated page table before VidMm supplies either its CPU alias or
- * MAP_APERTURE_SEGMENT. Once the MDL arrives, bind that canonical first PFN to
- * the exact four-page table allocation without assuming the remaining PFNs
- * are physically contiguous. */
-static BOOLEAN AgxwFindPageTableBackingByCanonicalPhysicalLocked(
+static BOOLEAN AgxwFindPageTableApertureBackingLocked(
     PAGXW_ADAPTER Adapter, uint64_t CanonicalPhysical,
-    PMDL *BackingMdl, ULONG *BackingMdlOffset, PVOID *VidMmCpuAddress)
+    SIZE_T *AperturePage, uint64_t *Generation)
 {
-    PMDL found_mdl = NULL;
-    ULONG found_offset = 0u;
-    PVOID found_cpu = NULL;
+    BOOLEAN found = FALSE;
     ULONG mapping_index;
-    ULONG active_seen = 0u;
 
-    if (BackingMdl != NULL) {
-        *BackingMdl = NULL;
-    }
-    if (BackingMdlOffset != NULL) {
-        *BackingMdlOffset = 0u;
-    }
-    if (VidMmCpuAddress != NULL) {
-        *VidMmCpuAddress = NULL;
-    }
-    if (Adapter == NULL || BackingMdl == NULL ||
-        BackingMdlOffset == NULL || VidMmCpuAddress == NULL ||
-        CanonicalPhysical == 0u ||
-        (CanonicalPhysical & (PAGE_SIZE - 1u)) != 0u ||
-        CanonicalPhysical >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
-        Adapter->ApertureMappings == NULL) {
+    if (AperturePage != NULL)
+        *AperturePage = 0u;
+    if (Generation != NULL)
+        *Generation = 0u;
+    if (Adapter == NULL || AperturePage == NULL || Generation == NULL ||
+        Adapter->ApertureMappings == NULL ||
+        Adapter->AperturePagePfns == NULL)
         return FALSE;
-    }
-
-    if (Adapter->ApertureMappingCount >
-        Adapter->ApertureMappingCapacity) {
-        return FALSE;
-    }
     for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity &&
-             active_seen < Adapter->ApertureMappingCount;
+         mapping_index < Adapter->ApertureMappingCapacity;
          mapping_index++) {
         PAGXW_APERTURE_MAPPING mapping =
             &Adapter->ApertureMappings[mapping_index];
-        PPFN_NUMBER pfns;
-        SIZE_T relative_page;
+        SIZE_T relative;
 
-        if (!mapping->InUse) {
+        if (!mapping->InUse || mapping->Dummy ||
+            mapping->Allocation != NULL || mapping->Generation == 0u ||
+            mapping->OffsetInPages > Adapter->AperturePageCount ||
+            mapping->NumberOfPages >
+                Adapter->AperturePageCount - mapping->OffsetInPages)
             continue;
-        }
-        active_seen++;
-        if (mapping->Dummy || mapping->Mdl == NULL ||
-            mapping->Allocation != NULL ||
-            mapping->NumberOfPages < AGXW_PAGES_PER_UAT_PAGE) {
-            continue;
-        }
-        pfns = MmGetMdlPfnArray(mapping->Mdl);
-        for (relative_page = 0u;
-             relative_page + AGXW_PAGES_PER_UAT_PAGE <=
+        for (relative = 0u;
+             relative + AGXW_PAGES_PER_UAT_PAGE <=
                  mapping->NumberOfPages;
-             relative_page++) {
-            SIZE_T mdl_page =
-                (SIZE_T)mapping->MdlOffset + relative_page;
-            uint64_t physical;
-            PVOID cpu = NULL;
+             relative++) {
+            SIZE_T page = mapping->OffsetInPages + relative;
 
-            if (mdl_page > MAXULONG) {
-                return FALSE;
-            }
-            physical = (uint64_t)pfns[mdl_page] << PAGE_SHIFT;
-            if (physical != CanonicalPhysical) {
+            if (((uint64_t)Adapter->AperturePagePfns[page] <<
+                 PAGE_SHIFT) != CanonicalPhysical)
                 continue;
-            }
-            if (found_mdl != NULL) {
-                return FALSE; /* one canonical page cannot own two tables */
-            }
-            if (mapping->CpuAddress != NULL) {
-                if (mdl_page > MAXULONG_PTR / PAGE_SIZE) {
-                    return FALSE;
-                }
-                cpu = (PUCHAR)mapping->CpuAddress +
-                      mdl_page * PAGE_SIZE;
-            }
-            found_mdl = mapping->Mdl;
-            found_offset = (ULONG)mdl_page;
-            found_cpu = cpu;
+            if (found)
+                return FALSE;
+            *AperturePage = page;
+            *Generation = mapping->Generation;
+            found = TRUE;
         }
     }
-
-    *BackingMdl = found_mdl;
-    *BackingMdlOffset = found_offset;
-    *VidMmCpuAddress = found_cpu;
-    return TRUE;
+    return found;
 }
 
 /* DeviceLock must be held. MAP_APERTURE_SEGMENT can legally follow the first
@@ -729,44 +869,24 @@ static VOID AgxwBindProvisionalPageTableShadowsLocked(
     for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
         PAGXW_PAGE_TABLE_SHADOW shadow =
             &Adapter->PageTableShadows[index];
-        PAGXW_PAGE_TABLE_SHADOW existing;
-        PMDL backing_mdl;
-        ULONG backing_mdl_offset;
-        PVOID vidmm_cpu;
+        SIZE_T aperture_page;
+        uint64_t generation;
 
-        if (!shadow->InUse || shadow->BackingMdl != NULL) {
+        if (!shadow->InUse || shadow->BackingBound) {
             continue;
         }
-        if (shadow->VidMmCpuAddress != NULL) {
-            if (!AgxwFindPageTableBackingLocked(
-                    Adapter, shadow->VidMmCpuAddress, &backing_mdl,
-                    &backing_mdl_offset)) {
-                continue;
-            }
-            vidmm_cpu = shadow->VidMmCpuAddress;
-        } else {
-            if (!AgxwFindPageTableBackingByCanonicalPhysicalLocked(
-                    Adapter, shadow->CanonicalPhysicalAddress, &backing_mdl,
-                    &backing_mdl_offset, &vidmm_cpu) ||
-                backing_mdl == NULL) {
-                continue;
-            }
-        }
-        existing = AgxwFindPageTableShadowLocked(
-            Adapter, backing_mdl, backing_mdl_offset,
-            shadow->OwnerProcess);
-        if (existing != NULL && existing != shadow) {
-            /* A stable shadow already owns this hardware identity. The
-             * provisional copy was never addressable by firmware and can be
-             * discarded without changing the live table. */
-            AgxwReleasePageTableShadowLocked(Adapter, shadow);
+        if (!AgxwFindPageTableApertureBackingLocked(
+                Adapter, shadow->CanonicalPhysicalAddress,
+                &aperture_page, &generation)) {
             continue;
         }
-        shadow->BackingMdl = backing_mdl;
-        shadow->BackingMdlOffset = backing_mdl_offset;
-        if (vidmm_cpu != NULL) {
-            shadow->VidMmCpuAddress = vidmm_cpu;
-        }
+        shadow->BackingAperturePage = aperture_page;
+        shadow->BackingGeneration = generation;
+        shadow->BackingBound = TRUE;
+        Adapter->PageTableShadowGeneration++;
+        if (Adapter->PageTableShadowGeneration == 0u)
+            Adapter->PageTableShadowGeneration++;
+        shadow->Generation = Adapter->PageTableShadowGeneration;
     }
 }
 
@@ -813,162 +933,217 @@ static NTSTATUS AgxwAllocatePageTableHardwareTwin(
     return STATUS_SUCCESS;
 }
 
-/* DeviceLock must be held. */
-static NTSTATUS AgxwGetOrCreatePageTableShadowLocked(
-    PAGXW_ADAPTER Adapter, PVOID VidMmCpuAddress, HANDLE OwnerProcess,
+static NTSTATUS AgxwPageTableTransactionBeginLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_PAGE_TABLE_TRANSACTION *TransactionOut)
+{
+    PAGXW_PAGE_TABLE_TRANSACTION transaction;
+
+    if (TransactionOut != NULL)
+        *TransactionOut = NULL;
+    if (Adapter == NULL || TransactionOut == NULL ||
+        Adapter->PageTableTransactionStorage == NULL ||
+        Adapter->PageTableTransactionStorageSize <
+            sizeof(AGXW_PAGE_TABLE_TRANSACTION) ||
+        InterlockedCompareExchange(
+            &Adapter->PageTableTransactionInUse, 1, 0) != 0)
+        return STATUS_INVALID_DEVICE_STATE;
+    transaction = (PAGXW_PAGE_TABLE_TRANSACTION)
+        Adapter->PageTableTransactionStorage;
+    RtlZeroMemory(transaction, sizeof(*transaction));
+    transaction->Adapter = Adapter;
+    (VOID)InterlockedExchange(
+        &Adapter->PageTableTransactionPrepareOrdinal, 0);
+    *TransactionOut = transaction;
+    return STATUS_SUCCESS;
+}
+
+static PAGXW_PAGE_TABLE_TWIN_RECORD AgxwPageTableTwinReserveLocked(
+    PAGXW_ADAPTER Adapter)
+{
+    PAGXW_PAGE_TABLE_TWIN_RECORD records =
+        (PAGXW_PAGE_TABLE_TWIN_RECORD)
+            Adapter->PageTableTwinReserveRecords;
+    ULONG index;
+
+    for (index = 0u;
+         records != NULL && index < Adapter->PageTableTwinReserveCapacity;
+         index++) {
+        LONG in_use;
+        LONG high_water;
+
+        if (records[index].State != AGXW_PAGE_TABLE_TWIN_FREE)
+            continue;
+        records[index].State = AGXW_PAGE_TABLE_TWIN_PREPARED;
+        in_use = InterlockedIncrement(
+            &Adapter->PageTableTwinReserveInUse);
+        high_water = InterlockedCompareExchange(
+            &Adapter->PageTableTwinReserveHighWater, 0, 0);
+        while (in_use > high_water &&
+               InterlockedCompareExchange(
+                   &Adapter->PageTableTwinReserveHighWater,
+                   in_use, high_water) != high_water) {
+            high_water = InterlockedCompareExchange(
+                &Adapter->PageTableTwinReserveHighWater, 0, 0);
+        }
+        return &records[index];
+    }
+    (VOID)InterlockedIncrement(
+        &Adapter->PageTableTwinReserveExhaustions);
+    return NULL;
+}
+
+static BOOLEAN AgxwPageTableTransactionFaultInjected(
+    PAGXW_ADAPTER Adapter)
+{
+    LONG ordinal = InterlockedIncrement(
+        &Adapter->PageTableTransactionPrepareOrdinal);
+    LONG fail_after = InterlockedCompareExchange(
+        &Adapter->PageTableTransactionFaultAfter, 0, 0);
+
+    return agxw_page_table_transaction_fault_hit(
+               (uint32_t)fail_after, (uint32_t)ordinal) != 0
+               ? TRUE
+               : FALSE;
+}
+
+static PAGXW_PAGE_TABLE_TRANSACTION_SHADOW
+AgxwPageTableTransactionFindPrepared(
+    PAGXW_PAGE_TABLE_TRANSACTION Transaction,
+    uint64_t CanonicalPhysical, HANDLE OwnerProcess)
+{
+    PAGXW_PAGE_TABLE_TRANSACTION_SHADOW unowned = NULL;
+    ULONG index;
+
+    for (index = 0u; index < Transaction->ShadowCount; index++) {
+        PAGXW_PAGE_TABLE_TRANSACTION_SHADOW plan =
+            &Transaction->Shadow[index];
+
+        if (plan->CanonicalPhysicalAddress != CanonicalPhysical)
+            continue;
+        if (OwnerProcess == NULL || plan->OwnerProcess == OwnerProcess)
+            return plan;
+        if (plan->OwnerProcess == NULL) {
+            if (unowned != NULL)
+                return NULL;
+            unowned = plan;
+        }
+    }
+    return unowned;
+}
+
+static BOOLEAN AgxwPageTableShadowLiveValid(
+    PAGXW_PAGE_TABLE_SHADOW Shadow)
+{
+    PAGXW_PAGE_TABLE_TWIN_RECORD twin;
+
+    if (Shadow == NULL || !Shadow->InUse || Shadow->Prepared ||
+        Shadow->HardwareCpuAddress == NULL ||
+        Shadow->HardwarePhysicalAddress.QuadPart <= 0 ||
+        ((uint64_t)Shadow->HardwarePhysicalAddress.QuadPart &
+         (AGXW_PAGE_SIZE - 1u)) != 0u)
+        return FALSE;
+    twin = (PAGXW_PAGE_TABLE_TWIN_RECORD)Shadow->TwinRecord;
+    return twin != NULL && twin->State == AGXW_PAGE_TABLE_TWIN_LIVE &&
+           twin->CpuAddress == Shadow->HardwareCpuAddress &&
+           twin->PhysicalAddress.QuadPart ==
+               Shadow->HardwarePhysicalAddress.QuadPart;
+}
+
+static NTSTATUS AgxwPageTableTransactionPrepareNewLocked(
+    PAGXW_PAGE_TABLE_TRANSACTION Transaction,
+    uint64_t CanonicalPhysical, PVOID VidMmCpuAddress,
+    HANDLE OwnerProcess, BOOLEAN BackingBound,
+    SIZE_T BackingAperturePage, uint64_t BackingGeneration,
     PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
 {
-    PHYSICAL_ADDRESS canonical;
-    PHYSICAL_ADDRESS physical;
-    PAGXW_PAGE_TABLE_SHADOW shadow;
-    PMDL backing_mdl;
-    ULONG backing_mdl_offset;
-    PVOID hardware;
+    PAGXW_ADAPTER Adapter = Transaction->Adapter;
+    PAGXW_PAGE_TABLE_TRANSACTION_SHADOW plan;
+    PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
+    PAGXW_PAGE_TABLE_TWIN_RECORD twin = NULL;
     ULONG index;
-    BOOLEAN has_backing;
-    NTSTATUS status;
 
-    if (ShadowOut != NULL) {
-        *ShadowOut = NULL;
-    }
-    if (Adapter == NULL || VidMmCpuAddress == NULL || ShadowOut == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    canonical = MmGetPhysicalAddress(VidMmCpuAddress);
-    if (canonical.QuadPart <= 0 ||
-        ((uint64_t)canonical.QuadPart & (PAGE_SIZE - 1u)) != 0u ||
-        (uint64_t)canonical.QuadPart >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
-        return STATUS_DATATYPE_MISALIGNMENT;
-    }
-
-    has_backing = AgxwFindPageTableBackingLocked(
-        Adapter, VidMmCpuAddress, &backing_mdl, &backing_mdl_offset);
-
-    shadow = has_backing
-                 ? AgxwFindPageTableShadowLocked(
-                       Adapter, backing_mdl, backing_mdl_offset,
-                       OwnerProcess)
-                 : NULL;
-    if (shadow == NULL &&
-        !AgxwFindPageTableShadowByCanonicalPhysicalLocked(
-            Adapter, (uint64_t)canonical.QuadPart, OwnerProcess,
-            &shadow)) {
-        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 192);
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-    /* The overwhelmingly common UPDATE path revisits a table already owned
-     * by this process.  Its exact owner match proves that a recycled PFN is
-     * not being adopted, so do not rescan the entire shadow ledger and every
-     * VM slot.  Reconciliation is required only before adopting an unowned
-     * twin or creating a new owner for this canonical PFN. */
-    if (OwnerProcess != NULL &&
-        (shadow == NULL || shadow->OwnerProcess != OwnerProcess) &&
-        !AgxwReconcilePageTableShadowOwnerLocked(
-            Adapter, (uint64_t)canonical.QuadPart, OwnerProcess)) {
-        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 191);
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-    if (shadow == NULL) {
-        shadow = AgxwFindProvisionalPageTableShadowLocked(
-            Adapter, VidMmCpuAddress, OwnerProcess);
-    }
-    if (shadow != NULL) {
-        if (shadow->HardwareCpuAddress == NULL ||
-            shadow->HardwarePhysicalAddress.QuadPart <= 0 ||
-            ((uint64_t)shadow->HardwarePhysicalAddress.QuadPart &
-             (AGXW_PAGE_SIZE - 1u)) != 0u) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 193);
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        if (shadow->CanonicalPhysicalAddress != 0u &&
-            shadow->CanonicalPhysicalAddress !=
-                (uint64_t)canonical.QuadPart) {
-            (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 194);
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        if (has_backing) {
-            if (shadow->BackingMdl != NULL &&
-                (shadow->BackingMdl != backing_mdl ||
-                 shadow->BackingMdlOffset != backing_mdl_offset)) {
-                (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 195);
-                return STATUS_INVALID_DEVICE_STATE;
-            }
-            shadow->BackingMdl = backing_mdl;
-            shadow->BackingMdlOffset = backing_mdl_offset;
-        }
-        if (OwnerProcess != NULL) {
-            if (shadow->OwnerProcess != NULL &&
-                shadow->OwnerProcess != OwnerProcess) {
-                (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 196);
-                return STATUS_INVALID_DEVICE_STATE;
-            }
-            shadow->OwnerProcess = OwnerProcess;
-        }
-        shadow->VidMmCpuAddress = VidMmCpuAddress;
-        shadow->CanonicalPhysicalAddress =
-            (uint64_t)canonical.QuadPart;
-        *ShadowOut = shadow;
-        return STATUS_SUCCESS;
-    }
-
-    shadow = NULL;
+    if (Transaction->ShadowCount >=
+        AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    if (AgxwPageTableTransactionFaultInjected(Adapter))
+        return STATUS_INSUFFICIENT_RESOURCES;
     for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
-        if (!Adapter->PageTableShadows[index].InUse) {
+        if (!Adapter->PageTableShadows[index].InUse &&
+            !Adapter->PageTableShadows[index].Prepared) {
             shadow = &Adapter->PageTableShadows[index];
             break;
         }
     }
-    if (shadow == NULL) {
+    if (shadow == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    shadow->Prepared = TRUE;
+    twin = AgxwPageTableTwinReserveLocked(Adapter);
+    if (twin == NULL) {
+        AgxwPageTableShadowDiscardBacking(Adapter, shadow);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-
-    status = AgxwAllocatePageTableHardwareTwin(&hardware, &physical);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    /* Preserve VidMm's hardware-format bytes across aperture eviction. The
-     * first creation is followed by InitialUpdate; a remap copies the exact
-     * mirrored bytes left in VidMm's canonical allocation. */
-    RtlCopyMemory(hardware, VidMmCpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
-    RtlZeroMemory(shadow, sizeof(*shadow));
-    shadow->BackingMdl = has_backing ? backing_mdl : NULL;
-    shadow->BackingMdlOffset = has_backing ? backing_mdl_offset : 0u;
-    shadow->VidMmCpuAddress = VidMmCpuAddress;
-    shadow->HardwareCpuAddress = hardware;
-    shadow->HardwarePhysicalAddress = physical;
-    shadow->CanonicalPhysicalAddress = (uint64_t)canonical.QuadPart;
+    shadow->TwinRecord = twin;
+    shadow->HardwareCpuAddress = twin->CpuAddress;
+    shadow->HardwarePhysicalAddress = twin->PhysicalAddress;
+    if (VidMmCpuAddress != NULL)
+        RtlCopyMemory(
+            twin->CpuAddress, VidMmCpuAddress,
+            (SIZE_T)AGXW_PAGE_SIZE);
+    else
+        RtlZeroMemory(twin->CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
+    shadow->CanonicalPhysicalAddress = CanonicalPhysical;
     shadow->OwnerProcess = OwnerProcess;
-    shadow->InUse = TRUE;
-    Adapter->PageTableShadowCount++;
+    shadow->BackingBound = BackingBound;
+    shadow->BackingAperturePage = BackingAperturePage;
+    shadow->BackingGeneration = BackingGeneration;
+    shadow->Prepared = TRUE;
+
+    plan = &Transaction->Shadow[Transaction->ShadowCount++];
+    RtlZeroMemory(plan, sizeof(*plan));
+    plan->Shadow = shadow;
+    plan->CanonicalPhysicalAddress = CanonicalPhysical;
+    plan->BackingAperturePage = BackingAperturePage;
+    plan->BackingGeneration = BackingGeneration;
+    plan->OwnerProcess = OwnerProcess;
+    plan->NewShadow = TRUE;
+    plan->BackingBound = BackingBound;
     *ShadowOut = shadow;
     return STATUS_SUCCESS;
 }
 
-/* DeviceLock must be held. A parent-table PTE or allocationless InitialUpdate
- * can name a freshly allocated child page table before VidMm supplies its CPU
- * alias or aperture MDL. Create a zeroed AGX twin keyed by the canonical first
- * PFN; a later CPU_VIRTUAL UPDATE or MAP binds the aliases to this same object.
- * The canonical PFN is only 4 KiB aligned and is never assumed to describe
- * four contiguous pages. */
-static NTSTATUS AgxwGetOrCreateInitialPageTableShadowLocked(
-    PAGXW_ADAPTER Adapter, uint64_t CanonicalPhysical, HANDLE OwnerProcess,
-    PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
+static NTSTATUS AgxwPageTableTransactionPrepareShadowLocked(
+    PAGXW_PAGE_TABLE_TRANSACTION Transaction,
+    uint64_t CanonicalPhysical, PVOID VidMmCpuAddress,
+    HANDLE OwnerProcess, PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
 {
+    PAGXW_ADAPTER Adapter = Transaction->Adapter;
+    PAGXW_PAGE_TABLE_TRANSACTION_SHADOW plan;
     PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
-    PHYSICAL_ADDRESS physical;
-    PVOID hardware;
-    ULONG index;
-    NTSTATUS status;
+    SIZE_T backing_aperture_page = 0u;
+    uint64_t backing_generation = 0u;
+    BOOLEAN has_backing;
 
-    if (ShadowOut != NULL) {
+    if (ShadowOut != NULL)
         *ShadowOut = NULL;
-    }
-    if (Adapter == NULL || ShadowOut == NULL || CanonicalPhysical == 0u ||
+    if (CanonicalPhysical == 0u ||
         (CanonicalPhysical & (PAGE_SIZE - 1u)) != 0u ||
-        CanonicalPhysical >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
+        CanonicalPhysical >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+        ShadowOut == NULL)
         return STATUS_INVALID_PARAMETER;
+
+    plan = AgxwPageTableTransactionFindPrepared(
+        Transaction, CanonicalPhysical, OwnerProcess);
+    if (plan != NULL) {
+        if (OwnerProcess != NULL && plan->OwnerProcess == NULL)
+            plan->OwnerProcess = OwnerProcess;
+        *ShadowOut = plan->Shadow;
+        return STATUS_SUCCESS;
     }
+
+    has_backing = AgxwFindPageTableApertureBackingLocked(
+        Adapter, CanonicalPhysical,
+        &backing_aperture_page, &backing_generation);
     if (!AgxwFindPageTableShadowByCanonicalPhysicalLocked(
             Adapter, CanonicalPhysical, OwnerProcess, &shadow)) {
         (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 192);
@@ -976,52 +1151,148 @@ static NTSTATUS AgxwGetOrCreateInitialPageTableShadowLocked(
     }
     if (OwnerProcess != NULL &&
         (shadow == NULL || shadow->OwnerProcess != OwnerProcess) &&
-        !AgxwReconcilePageTableShadowOwnerLocked(
-            Adapter, CanonicalPhysical, OwnerProcess)) {
+        !AgxwPageTableTransactionPreflightOwnerLocked(
+            Transaction, CanonicalPhysical, OwnerProcess)) {
         (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 191);
         return STATUS_INVALID_DEVICE_STATE;
     }
-    if (shadow != NULL) {
-        if (OwnerProcess != NULL) {
-            if (shadow->OwnerProcess != NULL &&
-                shadow->OwnerProcess != OwnerProcess) {
-                (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 196);
-                return STATUS_INVALID_DEVICE_STATE;
-            }
-            shadow->OwnerProcess = OwnerProcess;
-        }
-        *ShadowOut = shadow;
-        return STATUS_SUCCESS;
-    }
-
-    for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
-        if (!Adapter->PageTableShadows[index].InUse) {
-            shadow = &Adapter->PageTableShadows[index];
-            break;
-        }
-    }
     if (shadow == NULL) {
+        return AgxwPageTableTransactionPrepareNewLocked(
+            Transaction, CanonicalPhysical, VidMmCpuAddress,
+            OwnerProcess, has_backing, backing_aperture_page,
+            backing_generation, ShadowOut);
+    }
+    if (!AgxwPageTableShadowLiveValid(shadow)) {
+        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 193);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (shadow->CanonicalPhysicalAddress != CanonicalPhysical) {
+        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 194);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (has_backing && shadow->BackingBound &&
+        (shadow->BackingAperturePage != backing_aperture_page ||
+         shadow->BackingGeneration != backing_generation)) {
+        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 195);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (OwnerProcess != NULL && shadow->OwnerProcess != NULL &&
+        shadow->OwnerProcess != OwnerProcess) {
+        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 196);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (Transaction->ShadowCount >=
+        AGXW_PAGE_TABLE_TRANSACTION_MAX_SHADOWS)
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    status = AgxwAllocatePageTableHardwareTwin(&hardware, &physical);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    RtlZeroMemory(hardware, (SIZE_T)AGXW_PAGE_SIZE);
-    RtlZeroMemory(shadow, sizeof(*shadow));
-    shadow->HardwareCpuAddress = hardware;
-    shadow->HardwarePhysicalAddress = physical;
-    shadow->CanonicalPhysicalAddress = CanonicalPhysical;
-    /* The global/system paging process can publish parent links with a NULL
-     * hProcess. Such a provisional twin is driver-lifetime-owned until a
-     * later CPU/MAP callback supplies process or MDL identity; never clear an
-     * already established owner when replaying that NULL system shape. */
-    shadow->OwnerProcess = OwnerProcess;
-    shadow->InUse = TRUE;
-    Adapter->PageTableShadowCount++;
+    plan = &Transaction->Shadow[Transaction->ShadowCount++];
+    RtlZeroMemory(plan, sizeof(*plan));
+    plan->Shadow = shadow;
+    plan->CanonicalPhysicalAddress = CanonicalPhysical;
+    plan->OwnerProcess = OwnerProcess != NULL
+                             ? OwnerProcess : shadow->OwnerProcess;
+    plan->BackingBound = has_backing ? TRUE : shadow->BackingBound;
+    plan->BackingAperturePage = has_backing
+                                    ? backing_aperture_page
+                                    : shadow->BackingAperturePage;
+    plan->BackingGeneration = has_backing
+                                  ? backing_generation
+                                  : shadow->BackingGeneration;
     *ShadowOut = shadow;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS AgxwPageTableTransactionPrepareCpuShadowLocked(
+    PAGXW_PAGE_TABLE_TRANSACTION Transaction,
+    PVOID VidMmCpuAddress, HANDLE OwnerProcess,
+    PAGXW_PAGE_TABLE_SHADOW *ShadowOut)
+{
+    PHYSICAL_ADDRESS canonical;
+
+    if (VidMmCpuAddress == NULL)
+        return STATUS_INVALID_PARAMETER;
+    canonical = MmGetPhysicalAddress(VidMmCpuAddress);
+    if (canonical.QuadPart <= 0)
+        return STATUS_DATATYPE_MISALIGNMENT;
+    return AgxwPageTableTransactionPrepareShadowLocked(
+        Transaction, (uint64_t)canonical.QuadPart,
+        VidMmCpuAddress, OwnerProcess, ShadowOut);
+}
+
+static VOID AgxwPageTableTransactionAbortLocked(
+    PAGXW_PAGE_TABLE_TRANSACTION Transaction)
+{
+    PAGXW_ADAPTER Adapter;
+    ULONG index;
+
+    if (Transaction == NULL || Transaction->Adapter == NULL)
+        return;
+    Adapter = Transaction->Adapter;
+    for (index = 0u; index < Transaction->ShadowCount; index++) {
+        PAGXW_PAGE_TABLE_TRANSACTION_SHADOW plan =
+            &Transaction->Shadow[index];
+
+        if (plan->NewShadow)
+            AgxwPageTableShadowDiscardBacking(Adapter, plan->Shadow);
+    }
+    RtlZeroMemory(Transaction, sizeof(*Transaction));
+    (VOID)InterlockedExchange(
+        &Adapter->PageTableTransactionInUse, 0);
+}
+
+/* All resource work and semantic validation has completed. This routine is a
+ * mechanical ownership transfer: it allocates, maps, copies and validates
+ * nothing, so no prefix of the hierarchy can become live on failure. */
+static VOID AgxwPageTableTransactionCommitLocked(
+    PAGXW_PAGE_TABLE_TRANSACTION Transaction)
+{
+    PAGXW_ADAPTER Adapter = Transaction->Adapter;
+    ULONG index;
+
+    for (index = 0u; index < Transaction->ReclaimCount; index++) {
+        PAGXW_PAGE_TABLE_SHADOW shadow = Transaction->Reclaim[index];
+        PAGXW_PROCESS process;
+
+        for (process = Adapter->ProcessList; process != NULL;
+             process = process->Next) {
+            if ((HANDLE)process == shadow->OwnerProcess &&
+                process->RootPhysicalAddress ==
+                    (uint64_t)shadow->HardwarePhysicalAddress.QuadPart) {
+                process->RootPhysicalAddress = 0u;
+                process->RootEntries = 0u;
+                break;
+            }
+        }
+        AgxwReleasePageTableShadowLocked(Adapter, shadow);
+    }
+    for (index = 0u; index < Transaction->ShadowCount; index++) {
+        PAGXW_PAGE_TABLE_TRANSACTION_SHADOW plan =
+            &Transaction->Shadow[index];
+        PAGXW_PAGE_TABLE_SHADOW shadow = plan->Shadow;
+
+        shadow->CanonicalPhysicalAddress =
+            plan->CanonicalPhysicalAddress;
+        shadow->BackingAperturePage = plan->BackingAperturePage;
+        shadow->BackingGeneration = plan->BackingGeneration;
+        shadow->OwnerProcess = plan->OwnerProcess;
+        shadow->BackingBound = plan->BackingBound;
+        Adapter->PageTableShadowGeneration++;
+        if (Adapter->PageTableShadowGeneration == 0u)
+            Adapter->PageTableShadowGeneration++;
+        shadow->Generation = Adapter->PageTableShadowGeneration;
+        if (plan->NewShadow) {
+            PAGXW_PAGE_TABLE_TWIN_RECORD twin =
+                (PAGXW_PAGE_TABLE_TWIN_RECORD)shadow->TwinRecord;
+
+            if (twin != NULL)
+                twin->State = AGXW_PAGE_TABLE_TWIN_LIVE;
+            shadow->Prepared = FALSE;
+            shadow->InUse = TRUE;
+            Adapter->PageTableShadowCount++;
+        }
+    }
+    RtlZeroMemory(Transaction, sizeof(*Transaction));
+    (VOID)InterlockedExchange(
+        &Adapter->PageTableTransactionInUse, 0);
 }
 
 /* DeviceLock must be held. DestroyProcess calls this only after device and VM
@@ -1051,44 +1322,68 @@ VOID AgxwReleasePageTableShadowsForProcessLocked(
 
 /* DeviceLock must be held. Partial destruction of one 16 KiB hardware table
  * is never representable and must be refused before the aperture split. */
-static BOOLEAN AgxwPageTableShadowUnmapPreflightLocked(
-    PAGXW_ADAPTER Adapter, PMDL BackingMdl,
-    ULONG FirstMdlPage, SIZE_T NumberOfPages)
+static NTSTATUS AgxwPageTableShadowUnmapPreflightLocked(
+    PAGXW_ADAPTER Adapter, SIZE_T FirstAperturePage,
+    SIZE_T NumberOfPages,
+    PAGXW_PAGE_TABLE_TRANSACTION *TransactionOut)
 {
+    PAGXW_PAGE_TABLE_TRANSACTION transaction = NULL;
     ULONG index;
+    NTSTATUS status;
+
+    if (TransactionOut == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *TransactionOut = NULL;
+    status = AgxwPageTableTransactionBeginLocked(
+        Adapter, &transaction);
+    if (!NT_SUCCESS(status))
+        return status;
 
     for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
         PAGXW_PAGE_TABLE_SHADOW shadow =
             &Adapter->PageTableShadows[index];
-        if (!shadow->InUse || shadow->BackingMdl != BackingMdl) {
+        int classification;
+
+        if (!shadow->InUse || !shadow->BackingBound) {
             continue;
         }
-        if (agxw_page_table_shadow_unmap_classify(
-                shadow->BackingMdlOffset, FirstMdlPage,
-                NumberOfPages) == AGXW_SHADOW_UNMAP_PARTIAL) {
-            return FALSE;
+        classification = agxw_page_table_shadow_unmap_classify(
+            shadow->BackingAperturePage, FirstAperturePage,
+            NumberOfPages);
+        if (classification == AGXW_SHADOW_UNMAP_PARTIAL) {
+            AgxwPageTableTransactionAbortLocked(transaction);
+            return STATUS_INVALID_DEVICE_STATE;
         }
     }
-    return TRUE;
+    *TransactionOut = transaction;
+    return STATUS_SUCCESS;
 }
 
-/* DeviceLock must be held; preflight has already proven whole-table ranges. */
-static VOID AgxwReleasePageTableShadowsForUnmapLocked(
-    PAGXW_ADAPTER Adapter, PMDL BackingMdl,
-    ULONG FirstMdlPage, SIZE_T NumberOfPages)
+/* Keep process-owned twins alive across VidMm eviction: a root or parent
+ * descriptor may still reach them. DestroyProcess is the exact final
+ * ownership boundary. */
+static VOID AgxwDetachPageTableShadowsForUnmapLocked(
+    PAGXW_ADAPTER Adapter, SIZE_T FirstAperturePage,
+    SIZE_T NumberOfPages)
 {
     ULONG index;
 
     for (index = 0u; index < Adapter->PageTableShadowCapacity; index++) {
         PAGXW_PAGE_TABLE_SHADOW shadow =
             &Adapter->PageTableShadows[index];
-        if (!shadow->InUse || shadow->BackingMdl != BackingMdl) {
+        if (!shadow->InUse || !shadow->BackingBound) {
             continue;
         }
         if (agxw_page_table_shadow_unmap_classify(
-                shadow->BackingMdlOffset, FirstMdlPage,
+                shadow->BackingAperturePage, FirstAperturePage,
                 NumberOfPages) == AGXW_SHADOW_UNMAP_CONTAINED) {
-            AgxwReleasePageTableShadowLocked(Adapter, shadow);
+            shadow->BackingAperturePage = 0u;
+            shadow->BackingGeneration = 0u;
+            shadow->BackingBound = FALSE;
+            Adapter->PageTableShadowGeneration++;
+            if (Adapter->PageTableShadowGeneration == 0u)
+                Adapter->PageTableShadowGeneration++;
+            shadow->Generation = Adapter->PageTableShadowGeneration;
         }
     }
 }
@@ -1186,20 +1481,31 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
             *PhysicalAddress = (uint64_t)mapping->DummyPage.QuadPart;
             return TRUE;
         } else {
-            PPFN_NUMBER pfns = MmGetMdlPfnArray(mapping->Mdl);
-            SIZE_T first_index =
-                (SIZE_T)mapping->MdlOffset + relative_page;
-            uint64_t first = (uint64_t)pfns[first_index] << PAGE_SHIFT;
+            PFN_NUMBER first_pfn;
+            uint64_t first;
             SIZE_T page;
 
-            if (request_pages == AGXW_PAGES_PER_UAT_PAGE &&
-                first_index <= MAXULONG) {
-                PAGXW_PAGE_TABLE_SHADOW shadow =
-                    AgxwFindPageTableShadowLocked(
-                        Adapter, mapping->Mdl, (ULONG)first_index,
-                        OwnerProcess);
+            if (Adapter->AperturePagePfns == NULL ||
+                request_page > Adapter->AperturePageCount ||
+                request_pages >
+                    Adapter->AperturePageCount - request_page) {
+                return FALSE;
+            }
+            first_pfn = Adapter->AperturePagePfns[request_page];
+            if (first_pfn == AGXW_APERTURE_INVALID_PFN) {
+                return FALSE;
+            }
+            first = (uint64_t)first_pfn << PAGE_SHIFT;
 
-                if (shadow != NULL &&
+            if (request_pages == AGXW_PAGES_PER_UAT_PAGE) {
+                PAGXW_PAGE_TABLE_SHADOW shadow = NULL;
+
+                if (!AgxwFindPageTableShadowByCanonicalPhysicalLocked(
+                        Adapter, first, OwnerProcess, &shadow))
+                    return FALSE;
+                if (shadow != NULL && shadow->BackingBound &&
+                    shadow->BackingAperturePage == request_page &&
+                    shadow->BackingGeneration == mapping->Generation &&
                     shadow->HardwarePhysicalAddress.QuadPart > 0) {
                     *PhysicalAddress =
                         (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
@@ -1209,9 +1515,12 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
 
             for (page = 1u; page < request_pages; page++) {
                 uint64_t physical =
-                    (uint64_t)pfns[first_index + page] << PAGE_SHIFT;
+                    (uint64_t)Adapter->AperturePagePfns[
+                        request_page + page] << PAGE_SHIFT;
 
-                if (physical != first + (uint64_t)page * PAGE_SIZE) {
+                if (Adapter->AperturePagePfns[request_page + page] ==
+                        AGXW_APERTURE_INVALID_PFN ||
+                    physical != first + (uint64_t)page * PAGE_SIZE) {
                     return FALSE;
                 }
             }
@@ -1233,7 +1542,6 @@ _Use_decl_annotations_
 BOOLEAN AgxwResolveGpuCpuPageLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress, uint64_t *CpuCookie)
 {
-    ULONG mapping_index;
     ULONG shadow_index;
 
     if (CpuCookie != NULL) {
@@ -1262,47 +1570,6 @@ BOOLEAN AgxwResolveGpuCpuPageLocked(
             }
         }
     }
-    for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
-         mapping_index++) {
-        PAGXW_APERTURE_MAPPING mapping =
-            &Adapter->ApertureMappings[mapping_index];
-        PPFN_NUMBER pfns;
-        SIZE_T page;
-
-        if (!mapping->InUse || mapping->Dummy || mapping->Mdl == NULL ||
-            mapping->CpuAddress == NULL || mapping->Allocation != NULL ||
-            mapping->NumberOfPages < AGXW_PTE_GROUP_COALESCE_4K) {
-            continue;
-        }
-        pfns = MmGetMdlPfnArray(mapping->Mdl);
-        for (page = 0u;
-             page + AGXW_PTE_GROUP_COALESCE_4K <=
-                 mapping->NumberOfPages;
-             page++) {
-            SIZE_T pfn_index = (SIZE_T)mapping->MdlOffset + page;
-            uint64_t first = (uint64_t)pfns[pfn_index] << PAGE_SHIFT;
-            SIZE_T subpage;
-
-            if (first != PhysicalAddress) {
-                continue;
-            }
-            for (subpage = 1u;
-                 subpage < AGXW_PTE_GROUP_COALESCE_4K;
-                 subpage++) {
-                if (((uint64_t)pfns[pfn_index + subpage] << PAGE_SHIFT) !=
-                    first + (uint64_t)subpage * PAGE_SIZE) {
-                    break;
-                }
-            }
-            if (subpage == AGXW_PTE_GROUP_COALESCE_4K) {
-                *CpuCookie = (uint64_t)(ULONG_PTR)(
-                    (PUCHAR)mapping->CpuAddress +
-                    ((SIZE_T)mapping->MdlOffset + page) * PAGE_SIZE);
-                return TRUE;
-            }
-        }
-    }
     return FALSE;
 }
 
@@ -1316,11 +1583,7 @@ BOOLEAN AgxwResolveGpuReadbackCpuSpanLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress, SIZE_T Length,
     uint64_t *CpuCookie)
 {
-    uint64_t page_base;
-    SIZE_T page_offset;
-    SIZE_T required_pages;
     ULONG shadow_index;
-    ULONG mapping_index;
 
     if (CpuCookie != NULL) {
         *CpuCookie = 0u;
@@ -1361,61 +1624,6 @@ BOOLEAN AgxwResolveGpuReadbackCpuSpanLocked(
         }
     }
 
-    page_base = PhysicalAddress & ~(uint64_t)(PAGE_SIZE - 1u);
-    page_offset = (SIZE_T)(PhysicalAddress - page_base);
-    if (Length > MAXSIZE_T - page_offset) {
-        return FALSE;
-    }
-    required_pages =
-        (page_offset + Length - 1u) / PAGE_SIZE + 1u;
-    if (required_pages == 0u || Adapter->ApertureMappings == NULL) {
-        return FALSE;
-    }
-    for (mapping_index = 0u;
-         mapping_index < Adapter->ApertureMappingCapacity;
-         mapping_index++) {
-        PAGXW_APERTURE_MAPPING mapping =
-            &Adapter->ApertureMappings[mapping_index];
-        PPFN_NUMBER pfns;
-        SIZE_T page;
-
-        if (!mapping->InUse || mapping->Dummy || mapping->Mdl == NULL ||
-            mapping->CpuAddress == NULL ||
-            required_pages > mapping->NumberOfPages) {
-            continue;
-        }
-        pfns = MmGetMdlPfnArray(mapping->Mdl);
-        for (page = 0u; page < mapping->NumberOfPages; page++) {
-            SIZE_T pfn_index;
-            SIZE_T subpage;
-
-            if (page > MAXULONG - mapping->MdlOffset) {
-                break;
-            }
-            pfn_index = (SIZE_T)mapping->MdlOffset + page;
-            if (((uint64_t)pfns[pfn_index] << PAGE_SHIFT) != page_base ||
-                required_pages > mapping->NumberOfPages - page) {
-                continue;
-            }
-            for (subpage = 1u; subpage < required_pages; subpage++) {
-                uint64_t expected =
-                    page_base + (uint64_t)subpage * PAGE_SIZE;
-
-                if (((uint64_t)pfns[pfn_index + subpage] << PAGE_SHIFT) !=
-                    expected) {
-                    break;
-                }
-            }
-            if (subpage != required_pages ||
-                pfn_index > MAXSIZE_T / PAGE_SIZE) {
-                continue;
-            }
-            *CpuCookie = (uint64_t)(ULONG_PTR)(
-                (PUCHAR)mapping->CpuAddress +
-                pfn_index * PAGE_SIZE + page_offset);
-            return TRUE;
-        }
-    }
     return FALSE;
 }
 
@@ -1522,13 +1730,12 @@ static NTSTATUS AgxwMapApertureSegment(
     const SIZE_T offset = Args->MapApertureSegment.OffsetInPages;
     const SIZE_T pages = Args->MapApertureSegment.NumberOfPages;
     PAGXW_APERTURE_MAPPING overlap = NULL;
-    PVOID mdl_system_address;
-    PVOID cpu_page_base = NULL;
     ULONG overlap_index = MAXULONG;
     ULONG index;
 
     if (Args->MapApertureSegment.SegmentId != AGXW_SEGMENT_APERTURE ||
         (Args->MapApertureSegment.Flags.Value & ~0x1u) != 0u ||
+        Adapter->AperturePagePfns == NULL ||
         !AgxwApertureRangeValid(Adapter, offset, pages) ||
         !AgxwApertureMdlValid(
             Args->MapApertureSegment.pMdl,
@@ -1538,15 +1745,6 @@ static NTSTATUS AgxwMapApertureSegment(
             Args->MapApertureSegment.hAllocation)) {
         return STATUS_INVALID_PARAMETER;
     }
-    mdl_system_address = MmGetSystemAddressForMdlSafe(
-        Args->MapApertureSegment.pMdl,
-        NormalPagePriority | MdlMappingNoExecute);
-    if (mdl_system_address != NULL) {
-        cpu_page_base =
-            (PUCHAR)mdl_system_address -
-            MmGetMdlByteOffset(Args->MapApertureSegment.pMdl);
-    }
-
     for (index = 0u; index < Adapter->ApertureMappingCapacity; index++) {
         PAGXW_APERTURE_MAPPING current =
             &Adapter->ApertureMappings[index];
@@ -1570,11 +1768,13 @@ static NTSTATUS AgxwMapApertureSegment(
          * provenance for one of the mappings and is refused atomically. */
         if (overlap->OffsetInPages == offset &&
             overlap->NumberOfPages == pages &&
-            overlap->Mdl == Args->MapApertureSegment.pMdl &&
-            overlap->MdlOffset == Args->MapApertureSegment.MdlOffset &&
             overlap->Device == Args->MapApertureSegment.hDevice &&
             overlap->Allocation == Args->MapApertureSegment.hAllocation &&
-            overlap->MapFlags == Args->MapApertureSegment.Flags.Value) {
+            overlap->MapFlags == Args->MapApertureSegment.Flags.Value &&
+            AgxwApertureSnapshotMatchesLocked(
+                Adapter, offset, pages,
+                Args->MapApertureSegment.pMdl,
+                Args->MapApertureSegment.MdlOffset)) {
             return STATUS_SUCCESS;
         }
         return STATUS_INVALID_DEVICE_STATE;
@@ -1633,13 +1833,17 @@ static NTSTATUS AgxwMapApertureSegment(
     RtlZeroMemory(overlap, sizeof(*overlap));
     overlap->OffsetInPages = offset;
     overlap->NumberOfPages = pages;
-    overlap->Mdl = Args->MapApertureSegment.pMdl;
-    overlap->MdlOffset = Args->MapApertureSegment.MdlOffset;
-    overlap->CpuAddress = cpu_page_base;
+    Adapter->ApertureMappingGeneration++;
+    if (Adapter->ApertureMappingGeneration == 0u)
+        Adapter->ApertureMappingGeneration++;
+    overlap->Generation = Adapter->ApertureMappingGeneration;
     overlap->Device = Args->MapApertureSegment.hDevice;
     overlap->Allocation = Args->MapApertureSegment.hAllocation;
     overlap->MapFlags = Args->MapApertureSegment.Flags.Value;
     overlap->InUse = TRUE;
+    AgxwApertureSnapshotMapLocked(
+        Adapter, offset, pages, Args->MapApertureSegment.pMdl,
+        Args->MapApertureSegment.MdlOffset);
     AgxwBindProvisionalPageTableShadowsLocked(Adapter);
     return STATUS_SUCCESS;
 }
@@ -1652,11 +1856,13 @@ static NTSTATUS AgxwUnmapApertureSegment(
     const uint64_t dummy =
         (uint64_t)Args->UnmapApertureSegment.DummyPage.QuadPart;
     PAGXW_APERTURE_MAPPING mapping = NULL;
-    SIZE_T mapping_relative = 0u;
+    PAGXW_PAGE_TABLE_TRANSACTION table_transaction = NULL;
     ULONG mapping_index = MAXULONG;
     ULONG index;
+    NTSTATUS status;
 
     if (Args->UnmapApertureSegment.SegmentId != AGXW_SEGMENT_APERTURE ||
+        Adapter->AperturePagePfns == NULL ||
         !AgxwApertureRangeValid(Adapter, offset, pages) ||
         Args->UnmapApertureSegment.DummyPage.QuadPart < 0 ||
         (dummy & (PAGE_SIZE - 1u)) != 0u ||
@@ -1679,7 +1885,6 @@ static NTSTATUS AgxwUnmapApertureSegment(
         if (relative <= current->NumberOfPages &&
             pages <= current->NumberOfPages - relative) {
             mapping = current;
-            mapping_relative = relative;
             mapping_index = index;
             break;
         }
@@ -1706,15 +1911,19 @@ static NTSTATUS AgxwUnmapApertureSegment(
          mapping->Allocation != Args->UnmapApertureSegment.hAllocation)) {
         return STATUS_SUCCESS;
     }
-    if (!mapping->Dummy && mapping->Mdl != NULL) {
-        SIZE_T first_mdl_page =
-            (SIZE_T)mapping->MdlOffset + mapping_relative;
-
-        if (first_mdl_page > MAXULONG ||
-            !AgxwPageTableShadowUnmapPreflightLocked(
-                Adapter, mapping->Mdl, (ULONG)first_mdl_page, pages)) {
-            return STATUS_INVALID_DEVICE_STATE;
-        }
+    /* Direct scanout retains this exact durable aperture generation until the
+     * display transport retires it. Splitting or replacing the interval would
+     * redirect the physical vector while AppleDisplay still consumes it. */
+    if (InterlockedCompareExchange(
+            &mapping->DisplayReferenceCount, 0, 0) != 0) {
+        (VOID)InterlockedExchange(&Adapter->PagingFailureDetail, 187);
+        return STATUS_DEVICE_BUSY;
+    }
+    if (!mapping->Dummy) {
+        status = AgxwPageTableShadowUnmapPreflightLocked(
+            Adapter, offset, pages, &table_transaction);
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     {
@@ -1730,6 +1939,7 @@ static NTSTATUS AgxwUnmapApertureSegment(
             left_index = AgxwApertureFindFreeLocked(
                 Adapter, mapping_index, MAXULONG);
             if (left_index == MAXULONG) {
+                AgxwPageTableTransactionAbortLocked(table_transaction);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
@@ -1737,13 +1947,15 @@ static NTSTATUS AgxwUnmapApertureSegment(
             right_index = AgxwApertureFindFreeLocked(
                 Adapter, mapping_index, left_index);
             if (right_index == MAXULONG) {
+                AgxwPageTableTransactionAbortLocked(table_transaction);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
-        if (!mapping->Dummy && mapping->Mdl != NULL) {
-            AgxwReleasePageTableShadowsForUnmapLocked(
-                Adapter, mapping->Mdl,
-                mapping->MdlOffset + (ULONG)mapping_relative, pages);
+        if (!mapping->Dummy) {
+            AgxwPageTableTransactionCommitLocked(table_transaction);
+            table_transaction = NULL;
+            AgxwDetachPageTableShadowsForUnmapLocked(
+                Adapter, offset, pages);
         }
         if (need_left) {
             Adapter->ApertureMappings[left_index] = *mapping;
@@ -1756,10 +1968,6 @@ static NTSTATUS AgxwUnmapApertureSegment(
             Adapter->ApertureMappings[right_index].OffsetInPages = unmap_end;
             Adapter->ApertureMappings[right_index].NumberOfPages =
                 old_end - unmap_end;
-            if (!mapping->Dummy) {
-                Adapter->ApertureMappings[right_index].MdlOffset +=
-                    (ULONG)(unmap_end - old_offset);
-            }
             Adapter->ApertureMappingCount++;
         }
     }
@@ -1772,6 +1980,7 @@ static NTSTATUS AgxwUnmapApertureSegment(
     mapping->Allocation = Args->UnmapApertureSegment.hAllocation;
     mapping->InUse = TRUE;
     mapping->Dummy = TRUE;
+    AgxwApertureSnapshotUnmapLocked(Adapter, offset, pages);
     return STATUS_SUCCESS;
 }
 
@@ -1794,6 +2003,170 @@ static BOOLEAN AgxwNormalizeDxgkPteLocked(
     }
     Pte->page_address = physical;
     Pte->segment = 0u;
+    return TRUE;
+}
+
+/* DeviceLock must be held. VidMm creates privileged DMA buffers itself, so
+ * UPDATE_PAGE_TABLE is documented to carry a NULL hAllocation for them. Do
+ * not turn that into a general allocationless-leaf escape: prove that every
+ * original PTE names consecutive pages of one live, non-dummy aperture MAP
+ * whose allocation handle was also NULL. The durable PFN snapshot is used
+ * because the MAP callback's MDL is not owned past BuildPagingBuffer. */
+static BOOLEAN AgxwAllocationlessDmaRunMappedLocked(
+    PAGXW_ADAPTER Adapter, const struct agxw_dxgk_pte *Ptes,
+    uint32_t EntryCount, SIZE_T EntryLength)
+{
+    SIZE_T pages_per_entry;
+    SIZE_T total_pages;
+    ULONG mapping_index;
+
+    if (Adapter == NULL || Ptes == NULL || EntryCount == 0u ||
+        Adapter->ApertureMappingCount == 0u ||
+        Adapter->ApertureMappings == NULL ||
+        Adapter->AperturePagePfns == NULL ||
+        (EntryLength != (SIZE_T)AGXW_WDDM_PAGE_SIZE &&
+         EntryLength != (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE) ||
+        (EntryLength & (PAGE_SIZE - 1u)) != 0u) {
+        return FALSE;
+    }
+    pages_per_entry = EntryLength / PAGE_SIZE;
+    if ((SIZE_T)EntryCount > MAXSIZE_T / pages_per_entry) {
+        return FALSE;
+    }
+    total_pages = (SIZE_T)EntryCount * pages_per_entry;
+
+    for (mapping_index = 0u;
+         mapping_index < Adapter->ApertureMappingCapacity;
+         mapping_index++) {
+        PAGXW_APERTURE_MAPPING mapping =
+            &Adapter->ApertureMappings[mapping_index];
+        SIZE_T relative;
+
+        if (!mapping->InUse || mapping->Dummy ||
+            mapping->Allocation != NULL ||
+            mapping->NumberOfPages < total_pages ||
+            mapping->OffsetInPages > Adapter->AperturePageCount ||
+            mapping->NumberOfPages >
+                Adapter->AperturePageCount - mapping->OffsetInPages) {
+            continue;
+        }
+        for (relative = 0u;
+             relative <= mapping->NumberOfPages - total_pages;
+             relative++) {
+            SIZE_T entry;
+            BOOLEAN match = TRUE;
+
+            for (entry = 0u; entry < (SIZE_T)EntryCount && match;
+                 entry++) {
+                const struct agxw_dxgk_pte *pte = &Ptes[entry];
+                SIZE_T subpage;
+
+                if (!pte->valid || pte->zero || pte->large_page ||
+                    pte->physical_adapter_index != 0u ||
+                    (pte->page_address & (PAGE_SIZE - 1u)) != 0u ||
+                    (pte->segment != 0u &&
+                     pte->segment != AGXW_SEGMENT_APERTURE)) {
+                    match = FALSE;
+                    break;
+                }
+                for (subpage = 0u; subpage < pages_per_entry;
+                     subpage++) {
+                    SIZE_T aperture_page =
+                        mapping->OffsetInPages + relative +
+                        entry * pages_per_entry + subpage;
+                    PFN_NUMBER snapshot =
+                        Adapter->AperturePagePfns[aperture_page];
+
+                    if (snapshot == AGXW_APERTURE_INVALID_PFN) {
+                        match = FALSE;
+                        break;
+                    }
+                    if (pte->segment == 0u) {
+                        uint64_t expected =
+                            pte->page_address +
+                            (uint64_t)subpage * PAGE_SIZE;
+
+                        if (expected >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+                            (uint64_t)snapshot !=
+                                (expected >> PAGE_SHIFT)) {
+                            match = FALSE;
+                            break;
+                        }
+                    } else if ((pte->page_address >> PAGE_SHIFT) +
+                                   subpage !=
+                               (uint64_t)aperture_page) {
+                        match = FALSE;
+                        break;
+                    }
+                }
+            }
+            if (match) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+/* DeviceLock must be held. The dedicated GDI device has no RenderKm entry and
+ * every ordinary render/submit path rejects its InternalContext, so dxgmms2's
+ * privileged DMA-pool pages are scheduler bookkeeping rather than executable
+ * commands. VidMm publishes them as handleless, discontiguous 4-KiB PFNs
+ * before any aperture MAP. The first pool buffer uses InitialUpdate and the
+ * second uses an otherwise identical flags-zero update. Admit only those two
+ * measured 64-KiB leaf shapes, owned by the exact GDI process, for
+ * substitution with the immutable zero twin. */
+static BOOLEAN AgxwGdiDmaTwinUpdateValidLocked(
+    PAGXW_ADAPTER Adapter,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
+    UINT Flags, BOOLEAN Repeat)
+{
+    uint64_t first_va;
+    uint32_t index;
+
+    if (Adapter == NULL || Update == NULL || Repeat ||
+        (Flags != 0u && Flags != 0x2u) ||
+        Adapter->GdiInternalContextCount == 0u ||
+        Adapter->GdiKmdProcess == NULL ||
+        Adapter->GdiKmdProcess != Update->hProcess ||
+        Adapter->GdiDmaTwinCpuAddress == NULL ||
+        Adapter->GdiDmaTwinPhysicalAddress.QuadPart <= 0 ||
+        ((uint64_t)Adapter->GdiDmaTwinPhysicalAddress.QuadPart &
+         (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
+        Update->hAllocation != NULL || Update->PageTableLevel != 0u ||
+        Update->AllocationOffsetInBytes != 0u ||
+        Update->NumPageTableEntries !=
+            AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE ||
+        (Update->StartIndex %
+         (AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE)) != 0u ||
+        Update->pPageTableEntries == NULL ||
+        Update->pPageTableEntries64KB != NULL) {
+        return FALSE;
+    }
+    first_va = (uint64_t)Update->FirstPteVirtualAddress;
+    if ((first_va & (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
+        ((first_va >> PAGE_SHIFT) &
+         ((AGXW_PAGING_MAX_STAGED_ENTRIES *
+           AGXW_PTE_GROUP_COALESCE_4K) - 1u)) !=
+            Update->StartIndex) {
+        return FALSE;
+    }
+    for (index = 0u; index < Update->NumPageTableEntries; index++) {
+        struct agxw_dxgk_pte pte;
+
+        if (!AgxwDxgkPteConvert(
+                &Update->pPageTableEntries[index], &pte) ||
+            !pte.valid || pte.zero || pte.large_page ||
+            pte.segment != 0u || pte.physical_adapter_index != 0u ||
+            pte.page_table_page_size != 0u ||
+            (pte.page_address & (PAGE_SIZE - 1u)) != 0u ||
+            pte.page_address == 0u ||
+            pte.page_address >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+            PAGE_SIZE >
+                AGXW_PHYSICAL_ADDRESS_LIMIT - pte.page_address) {
+            return FALSE;
+        }
+    }
     return TRUE;
 }
 
@@ -1835,55 +2208,102 @@ static NTSTATUS AgxwPrepareLeafEntries64K(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     BOOLEAN HasPlan,
+    BOOLEAN AllowAllocationlessDma,
     BOOLEAN Repeat,
+    uint64_t DriverProtection,
     uint64_t *Staged,
-    uint32_t OutputCount)
+    uint32_t OutputCount,
+    PAGXW_ALLOCATION_LEAF_TRANSACTION *TransactionOut,
+    LONG *ZeroCopyDelta)
 {
     uint32_t input_count;
     uint32_t input_index;
+    LONG zero_copy_delta = 0;
 
-    if (OutputCount == 0u ||
+    if (TransactionOut != NULL)
+        *TransactionOut = NULL;
+    if (ZeroCopyDelta != NULL)
+        *ZeroCopyDelta = 0;
+
+    if (TransactionOut == NULL || ZeroCopyDelta == NULL ||
+        OutputCount == 0u ||
         OutputCount % AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE != 0u) {
         return STATUS_INVALID_PARAMETER;
     }
     input_count = OutputCount / AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE;
     for (input_index = 0u; input_index < input_count; input_index++) {
         struct agxw_dxgk_pte pte;
+        BOOLEAN allocationless_dma;
         uint32_t source_index = Repeat ? 0u : input_index;
 
         if (!AgxwDxgkPteConvert(
                 &Update->pPageTableEntries[source_index], &pte)) {
             return STATUS_DATA_ERROR;
         }
+        allocationless_dma =
+            AllowAllocationlessDma &&
+            AgxwAllocationlessDmaRunMappedLocked(
+                Adapter, &pte, 1u,
+                (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE);
         if (!AgxwNormalizeDxgkPteLocked(
                 Adapter, &pte, (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE,
                 Update->hProcess)) {
             return STATUS_CONFLICTING_ADDRESSES;
         }
-        if (pte.valid && !HasPlan) {
+        if (pte.valid && !HasPlan && !allocationless_dma) {
             return STATUS_INVALID_HANDLE;
         }
+        /* CreateAllocation and the resident aperture segment both require
+         * VidMm's 64-KiB page format. One normalized source PTE therefore
+         * names a physically contiguous 64-KiB run, which the AGX UAT can
+         * address directly as four 16-KiB leaves. */
         if (HasPlan) {
-            NTSTATUS status =
-                AgxwPrepareAllocationLeafShadow64KLocked(
-                    Adapter, Update->hAllocation,
-                    Update->AllocationOffsetInBytes +
-                        (uint64_t)input_index *
-                            AGXW_WDDM_LARGE_PAGE_SIZE,
-                    &pte, Update->DriverProtection,
-                    &Staged[input_index *
-                            AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE]);
+            uint32_t native_page;
 
-            if (!NT_SUCCESS(status)) {
-                return status;
+            for (native_page = 0u;
+                 native_page < AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE;
+                 native_page++) {
+                uint32_t output_index =
+                    input_index * AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE +
+                    native_page;
+                uint32_t subpage;
+
+                for (subpage = 0u;
+                     subpage < AGXW_PTE_GROUP_COALESCE_4K; subpage++) {
+                    struct agxw_dxgk_pte *group_pte =
+                        &Adapter->PagingLeafSourceGroups[
+                            output_index * AGXW_PTE_GROUP_COALESCE_4K +
+                            subpage];
+
+                    *group_pte = pte;
+                    if (pte.valid) {
+                        group_pte->page_address =
+                            pte.page_address +
+                            (uint64_t)native_page * AGXW_PAGE_SIZE +
+                            (uint64_t)subpage * AGXW_WDDM_PAGE_SIZE;
+                    }
+                }
             }
         } else if (agxw_pte_expand_64k(
-                       &pte, Update->DriverProtection,
+                       &pte, DriverProtection,
                        &Staged[input_index *
                                AGXW_UAT_PAGES_PER_WDDM_LARGE_PAGE]) != 0) {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
+        if (pte.valid && (HasPlan || allocationless_dma))
+            zero_copy_delta++;
     }
+    if (HasPlan) {
+        NTSTATUS status = AgxwPrepareAllocationLeafTransactionLocked(
+            Adapter, Update->hAllocation,
+            Update->AllocationOffsetInBytes,
+            Adapter->PagingLeafSourceGroups, OutputCount,
+            DriverProtection, Staged, TransactionOut);
+
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    *ZeroCopyDelta = zero_copy_delta;
     return STATUS_SUCCESS;
 }
 
@@ -1891,16 +2311,32 @@ static NTSTATUS AgxwPrepareLeafEntries(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     BOOLEAN HasPlan,
+    BOOLEAN AllowAllocationlessDma,
+    BOOLEAN UseGdiDmaTwin,
     BOOLEAN Repeat,
+    uint64_t DriverProtection,
     uint64_t *Staged,
-    uint32_t OutputCount)
+    uint32_t OutputCount,
+    PAGXW_ALLOCATION_LEAF_TRANSACTION *TransactionOut,
+    LONG *ZeroCopyDelta)
 {
-    struct agxw_dxgk_pte group[AGXW_PTE_GROUP_COALESCE_4K];
     uint32_t output_index;
+    LONG zero_copy_delta = 0;
+
+    if (TransactionOut == NULL || ZeroCopyDelta == NULL)
+        return STATUS_INVALID_PARAMETER;
+    *TransactionOut = NULL;
+    *ZeroCopyDelta = 0;
 
     for (output_index = 0; output_index < OutputCount; output_index++) {
+        struct agxw_dxgk_pte *group =
+            &Adapter->PagingLeafSourceGroups[
+                output_index * AGXW_PTE_GROUP_COALESCE_4K];
+        BOOLEAN allocationless_dma;
         uint32_t group_index;
 
+        /* Preserve original segment/PFN identity until the complete
+         * allocationless DMA group has been proven against the MAP ledger. */
         for (group_index = 0;
              group_index < AGXW_PTE_GROUP_COALESCE_4K;
              group_index++) {
@@ -1914,6 +2350,30 @@ static NTSTATUS AgxwPrepareLeafEntries(
                     &group[group_index])) {
                 return STATUS_DATA_ERROR;
             }
+        }
+        allocationless_dma = UseGdiDmaTwin;
+        if (UseGdiDmaTwin) {
+            uint64_t twin =
+                (uint64_t)Adapter->GdiDmaTwinPhysicalAddress.QuadPart +
+                (uint64_t)output_index * AGXW_PAGE_SIZE;
+
+            for (group_index = 0;
+                 group_index < AGXW_PTE_GROUP_COALESCE_4K;
+                 group_index++) {
+                group[group_index].page_address =
+                    twin + (uint64_t)group_index * PAGE_SIZE;
+                group[group_index].segment = 0u;
+            }
+        } else {
+            allocationless_dma =
+                AllowAllocationlessDma &&
+                AgxwAllocationlessDmaRunMappedLocked(
+                    Adapter, group, AGXW_PTE_GROUP_COALESCE_4K,
+                    (SIZE_T)AGXW_WDDM_PAGE_SIZE);
+        }
+        for (group_index = 0;
+             group_index < AGXW_PTE_GROUP_COALESCE_4K;
+             group_index++) {
             if (!AgxwNormalizeDxgkPteLocked(
                     Adapter, &group[group_index],
                     (SIZE_T)AGXW_WDDM_PAGE_SIZE,
@@ -1926,34 +2386,45 @@ static NTSTATUS AgxwPrepareLeafEntries(
                  * CPU caching flag. The portable encoder validates both legal
                  * UAT policies, so only missing allocation ownership is an
                  * error here. */
-                if (!HasPlan) {
+                if (!HasPlan && !allocationless_dma) {
                     return STATUS_INVALID_HANDLE;
                 }
             }
         }
-        if (HasPlan) {
-            NTSTATUS status = AgxwPrepareAllocationLeafShadowLocked(
-                Adapter, Update->hAllocation,
-                Update->AllocationOffsetInBytes +
-                    (uint64_t)output_index * AGXW_PAGE_SIZE,
-                group, Update->DriverProtection,
-                &Staged[output_index]);
-
-            if (!NT_SUCCESS(status)) {
-                return status;
+        if (!HasPlan) {
+            /* Handleless paging leaves have no allocation-owned native
+             * backing.  Keep them fail-closed unless the GDI twin or live
+             * aperture proof above made the four source pages representable
+             * as one attribute-identical AGX leaf. */
+            if (group[0].valid && allocationless_dma)
+                zero_copy_delta++;
+            if (agxw_pte_group_coalesce(
+                    group, AGXW_PTE_GROUP_COALESCE_4K,
+                    DriverProtection,
+                    &Staged[output_index]) != 0) {
+                return STATUS_DATATYPE_MISALIGNMENT;
             }
-        } else if (agxw_pte_group_coalesce(
-                       group, AGXW_PTE_GROUP_COALESCE_4K,
-                       Update->DriverProtection,
-                       &Staged[output_index]) != 0) {
-            return STATUS_DATATYPE_MISALIGNMENT;
         }
     }
+    if (HasPlan) {
+        NTSTATUS status = AgxwPrepareAllocationLeafTransactionLocked(
+            Adapter, Update->hAllocation,
+            Update->AllocationOffsetInBytes,
+            Adapter->PagingLeafSourceGroups, OutputCount,
+            DriverProtection, Staged, TransactionOut);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        zero_copy_delta = (LONG)
+            AgxwAllocationLeafTransactionDirectValidCount(*TransactionOut);
+    }
+    *ZeroCopyDelta = zero_copy_delta;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwPrepareTableEntries(
     PAGXW_ADAPTER Adapter,
+    PAGXW_PAGE_TABLE_TRANSACTION TableTransaction,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     BOOLEAN Repeat,
     uint64_t *Staged,
@@ -2009,9 +2480,9 @@ static NTSTATUS AgxwPrepareTableEntries(
                     &Adapter->PagingFailureDetail, 186);
                 return STATUS_INVALID_PARAMETER;
             }
-            status = AgxwGetOrCreateInitialPageTableShadowLocked(
-                Adapter, pte.page_address, Update->hProcess,
-                &child_shadow);
+            status = AgxwPageTableTransactionPrepareShadowLocked(
+                TableTransaction, pte.page_address, NULL,
+                Update->hProcess, &child_shadow);
             if (!NT_SUCCESS(status)) {
                 LONG detail = InterlockedCompareExchange(
                     &Adapter->PagingFailureDetail, 0, 0);
@@ -2088,9 +2559,13 @@ static VOID AgxwCaptureUpdate(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update)
 {
+    struct agxw_allocation_plan plan;
     struct agxw_dxgk_pte pte;
     uint64_t first_va = 0u;
     uint64_t allocation_offset = 0u;
+    uint64_t allocation_size = 0u;
+    uint64_t driver_protection = 0u;
+    uint64_t first_pte_flags = 0u;
     uint64_t pte_address = 0u;
     UINT flags = 0u;
 
@@ -2112,10 +2587,23 @@ static VOID AgxwCaptureUpdate(
     (VOID)InterlockedExchange(&Adapter->PagingUpdatePtePageSize, 0);
     (VOID)InterlockedExchange(&Adapter->PagingUpdatePteValid, 0);
     (VOID)InterlockedExchange(&Adapter->PagingUpdatePteSegment, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateFirstPteNoExecute, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateFirstPteReadOnly, 0);
+    (VOID)InterlockedExchange(&Adapter->PagingUpdateFirstPteZero, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateFirstPteLargePage, 0);
     if (Update != NULL) {
         flags = AgxwUpdateFlagsValue(&Update->Flags);
         first_va = (uint64_t)Update->FirstPteVirtualAddress;
         allocation_offset = (uint64_t)Update->AllocationOffsetInBytes;
+        driver_protection = Update->DriverProtection;
+        if (Update->hAllocation != NULL &&
+            AgxwGetAllocationPagingPlan(
+                Adapter, Update->hAllocation, &plan)) {
+            allocation_size = plan.allocation_size;
+        }
         (VOID)InterlockedExchange(
             &Adapter->PagingUpdateLevel, (LONG)Update->PageTableLevel);
         (VOID)InterlockedExchange(
@@ -2130,6 +2618,9 @@ static VOID AgxwCaptureUpdate(
             &Adapter->PagingUpdateMode, (LONG)Update->UpdateMode);
 
         RtlZeroMemory(&pte, sizeof(pte));
+        if (Update->pPageTableEntries != NULL) {
+            first_pte_flags = Update->pPageTableEntries[0].Flags;
+        }
         if (Update->pPageTableEntries != NULL &&
             AgxwDxgkPteConvert(&Update->pPageTableEntries[0], &pte)) {
             pte_address = pte.page_address;
@@ -2140,6 +2631,17 @@ static VOID AgxwCaptureUpdate(
                 &Adapter->PagingUpdatePteValid, (LONG)pte.valid);
             (VOID)InterlockedExchange(
                 &Adapter->PagingUpdatePteSegment, (LONG)pte.segment);
+            (VOID)InterlockedExchange(
+                &Adapter->PagingUpdateFirstPteNoExecute,
+                (LONG)pte.no_execute);
+            (VOID)InterlockedExchange(
+                &Adapter->PagingUpdateFirstPteReadOnly,
+                (LONG)pte.read_only);
+            (VOID)InterlockedExchange(
+                &Adapter->PagingUpdateFirstPteZero, (LONG)pte.zero);
+            (VOID)InterlockedExchange(
+                &Adapter->PagingUpdateFirstPteLargePage,
+                (LONG)pte.large_page);
         }
     }
     (VOID)InterlockedExchange(&Adapter->PagingUpdateFlags, (LONG)flags);
@@ -2158,6 +2660,227 @@ static VOID AgxwCaptureUpdate(
     (VOID)InterlockedExchange(
         &Adapter->PagingUpdatePteAddressHigh,
         (LONG)(uint32_t)(pte_address >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateDriverProtectionLow,
+        (LONG)(uint32_t)driver_protection);
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateDriverProtectionHigh,
+        (LONG)(uint32_t)(driver_protection >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateEffectiveDriverProtectionLow,
+        (LONG)(uint32_t)driver_protection);
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateEffectiveDriverProtectionHigh,
+        (LONG)(uint32_t)(driver_protection >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateProtectionCanonicalizationReason,
+        AGXW_UPDATE_PROTECTION_CANONICAL_NONE);
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateFirstPteFlagsLow,
+        (LONG)(uint32_t)first_pte_flags);
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateFirstPteFlagsHigh,
+        (LONG)(uint32_t)(first_pte_flags >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateAllocationSizeLow,
+        (LONG)(uint32_t)allocation_size);
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateAllocationSizeHigh,
+        (LONG)(uint32_t)(allocation_size >> 32));
+}
+
+/* DeviceLock is held by BuildPagingBuffer. A non-fixed zero USC decision must
+ * be based on a complete same-process inventory: any live/transitional slot
+ * that cannot be traced through its VM to a valid KMD device makes the proof
+ * incomplete and therefore preserves the raw USC bit. */
+static VOID AgxwInspectProcessUscWindowsLocked(
+    PAGXW_ADAPTER Adapter,
+    HANDLE ProcessHandle,
+    uint64_t UpdateBase,
+    uint64_t UpdateSize,
+    uint32_t *LiveWindowCount,
+    BOOLEAN *InventoryComplete,
+    BOOLEAN *OverlapsWindow)
+{
+    uint64_t update_end;
+    uint32_t index;
+
+    if (LiveWindowCount == NULL || InventoryComplete == NULL ||
+        OverlapsWindow == NULL) {
+        return;
+    }
+    *LiveWindowCount = 0u;
+    *InventoryComplete = FALSE;
+    *OverlapsWindow = FALSE;
+    if (Adapter == NULL || ProcessHandle == NULL || UpdateSize == 0u ||
+        (UpdateBase & AGXW_PAGE_MASK) != 0u ||
+        (UpdateSize & AGXW_PAGE_MASK) != 0u ||
+        UpdateBase > UINT64_MAX - UpdateSize) {
+        return;
+    }
+    update_end = UpdateBase + UpdateSize;
+    *InventoryComplete = TRUE;
+
+    for (index = 0u; index < AGXW_MAX_CONTEXTS; index++) {
+        const struct agxw_context_slot *slot =
+            &Adapter->ContextTable.slots[index];
+        PAGXW_DEVICE device;
+        uint32_t vm_id;
+        uint64_t usc_base;
+        uint64_t usc_end;
+
+        if (slot->state == AGXW_CONTEXT_SLOT_FREE)
+            continue;
+        if (slot->state != AGXW_CONTEXT_SLOT_LIVE) {
+            *InventoryComplete = FALSE;
+            continue;
+        }
+        if ((slot->description.private_flags &
+             AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK) != 0u) {
+            /* The VA-interlock context is deliberately queue-less: it is the
+             * first same-process owner available while VidMm establishes the
+             * user root and therefore is valid only in this exact shape. */
+            if (slot->description.private_flags !=
+                    AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK ||
+                slot->backend_materialized != 0u ||
+                slot->backend_cookie != 0u) {
+                *InventoryComplete = FALSE;
+                continue;
+            }
+        } else if (slot->backend_materialized == 0u ||
+                   slot->backend_cookie == 0u) {
+            *InventoryComplete = FALSE;
+            continue;
+        }
+
+        vm_id = slot->description.vm_id;
+        if (vm_id == 0u || vm_id >= AGXW_VM_CONTEXT_COUNT) {
+            *InventoryComplete = FALSE;
+            continue;
+        }
+        device = Adapter->UserDevices[vm_id];
+        if (device == NULL || device->Magic != AGXW_DEVICE_MAGIC ||
+            device->Adapter != Adapter || device->VmId != vm_id ||
+            device->KmdProcess == NULL) {
+            *InventoryComplete = FALSE;
+            continue;
+        }
+        if (device->KmdProcess != ProcessHandle)
+            continue;
+
+        (*LiveWindowCount)++;
+        usc_base = slot->description.usc_exec_base;
+        if ((usc_base & AGXW_PAGE_MASK) != 0u ||
+            !agxw_va_range_is_user(
+                usc_base, AGXW_USC_EXEC_WINDOW_SIZE)) {
+            *InventoryComplete = FALSE;
+            continue;
+        }
+        usc_end = usc_base + AGXW_USC_EXEC_WINDOW_SIZE;
+        if (UpdateBase < usc_end && usc_base < update_end)
+            *OverlapsWindow = TRUE;
+    }
+}
+
+static VOID AgxwCaptureEffectiveUpdateProtection(
+    PAGXW_ADAPTER Adapter,
+    uint64_t EffectiveDriverProtection,
+    uint32_t CanonicalizationReason)
+{
+    /* Preserve the first poisoned callback exactly like AgxwCaptureUpdate. */
+    if (InterlockedCompareExchange(
+            &Adapter->PagingPoisoned, 0, 0) != 0) {
+        return;
+    }
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateEffectiveDriverProtectionLow,
+        (LONG)(uint32_t)EffectiveDriverProtection);
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateEffectiveDriverProtectionHigh,
+        (LONG)(uint32_t)(EffectiveDriverProtection >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->PagingUpdateProtectionCanonicalizationReason,
+        (LONG)CanonicalizationReason);
+    if (CanonicalizationReason !=
+        AGXW_UPDATE_PROTECTION_CANONICAL_NONE) {
+        (VOID)InterlockedIncrement(
+            &Adapter->PagingUpdateProtectionCanonicalizationCount);
+    }
+}
+
+/* DeviceLock is held. Resolve the exact process object and decide whether
+ * this UPDATE publishes, replays, or merely prepares a replacement root
+ * before any table transaction becomes live.  A publish candidate remains
+ * stable until commit because process destruction takes the same lock. */
+static BOOLEAN AgxwPageTableRootPreflightLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
+    uint64_t RootPhysicalAddress, UINT RootEntries,
+    PAGXW_PROCESS *PublishProcess)
+{
+    PAGXW_PROCESS process;
+    UINT expected_entries = agxw_page_table_entry_count(2u);
+    int action;
+
+    if (PublishProcess == NULL)
+        return FALSE;
+    *PublishProcess = NULL;
+
+    for (process = Adapter->ProcessList; process != NULL;
+         process = process->Next) {
+        if ((HANDLE)process == ProcessHandle)
+            break;
+    }
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter || process->NumPasid != 1u)
+        return FALSE;
+
+    action = agxw_page_table_root_update_action(
+        process->RootPhysicalAddress, process->RootEntries,
+        RootPhysicalAddress, RootEntries, expected_entries);
+    if (action == AGXW_ROOT_UPDATE_REFUSE)
+        return FALSE;
+    if (action == AGXW_ROOT_UPDATE_PUBLISH)
+        *PublishProcess = process;
+    return TRUE;
+}
+
+/* Preflight already retained this exact object under DeviceLock. Publish is
+ * assignment-only and therefore cannot strand a committed table update. */
+static VOID AgxwPageTableRootCommitLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_PROCESS Process,
+    uint64_t RootPhysicalAddress, UINT RootEntries)
+{
+    uint32_t matching_vms = 0u;
+    uint32_t index;
+
+    (VOID)InterlockedExchange(
+        &Adapter->RootPublishNewRootLow,
+        (LONG)(uint32_t)RootPhysicalAddress);
+    (VOID)InterlockedExchange(
+        &Adapter->RootPublishNewRootHigh,
+        (LONG)(uint32_t)(RootPhysicalAddress >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->RootPublishOldRootLow,
+        (LONG)(uint32_t)Process->RootPhysicalAddress);
+    (VOID)InterlockedExchange(
+        &Adapter->RootPublishOldRootHigh,
+        (LONG)(uint32_t)(Process->RootPhysicalAddress >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->RootPublishDeviceReferences,
+        (LONG)Process->DeviceReferences);
+    for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
+        const struct agxw_vm_slot *slot = &Adapter->VmTable.slots[index];
+
+        if (slot->state != AGXW_VM_SLOT_FREE &&
+            slot->description.process_cookie ==
+                (uint64_t)(ULONG_PTR)Process)
+            matching_vms++;
+    }
+    (VOID)InterlockedExchange(
+        &Adapter->RootPublishMatchingVmCount, (LONG)matching_vms);
+    Process->RootPhysicalAddress = RootPhysicalAddress;
+    Process->RootEntries = RootEntries;
+    (VOID)InterlockedExchange(&Adapter->RootPublishFailureReason, 0);
 }
 
 static NTSTATUS AgxwUpdatePageTable(
@@ -2168,7 +2891,10 @@ static NTSTATUS AgxwUpdatePageTable(
     struct agxw_dxgk_pte initial_table_pte;
     struct agxw_dxgk_pte repeated_pte;
     struct agxw_dxgk_pte repeated_group[AGXW_PTE_GROUP_COALESCE_4K];
+    PAGXW_ALLOCATION_LEAF_TRANSACTION leaf_transaction = NULL;
+    PAGXW_PAGE_TABLE_TRANSACTION table_transaction = NULL;
     PAGXW_PAGE_TABLE_SHADOW table_shadow;
+    PAGXW_PROCESS root_process = NULL;
     volatile LONG64 *canonical_destination;
     volatile LONG64 *hardware_destination;
     uint64_t *staged = Adapter->PagingStaging;
@@ -2177,12 +2903,20 @@ static NTSTATUS AgxwUpdatePageTable(
     uint32_t output_count;
     UINT flags;
     uint64_t logical_page_size = AGXW_WDDM_PAGE_SIZE;
+    uint64_t effective_driver_protection = 0u;
     BOOLEAN has_plan = FALSE;
+    BOOLEAN allow_allocationless_dma = FALSE;
+    BOOLEAN use_gdi_dma_twin = FALSE;
     BOOLEAN partial_initial_clear = FALSE;
     BOOLEAN initial_table_leaf = FALSE;
+    BOOLEAN entries_prepared = FALSE;
     BOOLEAN repeat;
     BOOLEAN use64k;
     NTSTATUS status;
+    LONG zero_copy_64k_delta = 0;
+    LONG zero_copy_4k_delta = 0;
+    uint32_t protection_reason =
+        AGXW_UPDATE_PROTECTION_CANONICAL_NONE;
     uint32_t index;
 
     AgxwCaptureUpdate(Adapter, Update);
@@ -2212,6 +2946,16 @@ static NTSTATUS AgxwUpdatePageTable(
     }
     repeat = (flags & 0x1u) != 0u ? TRUE : FALSE;
     use64k = (flags & 0x8u) != 0u ? TRUE : FALSE;
+    /* The privileged DMA-pool allocation is created by VidMm, not by the
+     * miniport, so its first GPU mapping has no hAllocation. Keep this
+     * exception initial/non-repeated and require leaf preparation to prove
+     * every source page against one live allocationless aperture MAP. */
+    allow_allocationless_dma =
+        Update->hAllocation == NULL && !repeat &&
+        (flags == 0x2u || flags == 0xau) &&
+        Update->AllocationOffsetInBytes == 0u;
+    use_gdi_dma_twin = AgxwGdiDmaTwinUpdateValidLocked(
+        Adapter, Update, flags, repeat);
     if (use64k) {
         if (Update->PageTableLevel != 0u) {
             return AgxwUpdateRefuse(
@@ -2344,16 +3088,27 @@ static NTSTATUS AgxwUpdatePageTable(
         return AgxwUpdateRefuse(
             Adapter, AGXW_UPDATE_DETAIL_ALLOCATION_RANGE, status);
     }
-    status = AgxwGetOrCreatePageTableShadowLocked(
-        Adapter, Update->PageTableAddress.CpuVirtual, Update->hProcess,
-        &table_shadow);
-    if (!NT_SUCCESS(status)) {
-        if (InterlockedCompareExchange(
-                &Adapter->PagingFailureDetail, 0, 0) >= 191) {
-            return status;
-        }
-        return AgxwUpdateRefuse(
-            Adapter, AGXW_UPDATE_DETAIL_SHADOW, status);
+
+    effective_driver_protection = Update->DriverProtection;
+    if (has_plan && Update->PageTableLevel == 0u) {
+        uint64_t update_size =
+            (uint64_t)Update->NumPageTableEntries * logical_page_size;
+        uint32_t live_window_count;
+        BOOLEAN inventory_complete;
+        BOOLEAN overlaps_window;
+
+        AgxwInspectProcessUscWindowsLocked(
+            Adapter, Update->hProcess,
+            (uint64_t)Update->FirstPteVirtualAddress, update_size,
+            &live_window_count, &inventory_complete, &overlaps_window);
+        effective_driver_protection =
+            agxw_update_protection_canonicalize(
+                Update->DriverProtection,
+                (uint64_t)Update->FirstPteVirtualAddress, update_size,
+                live_window_count, inventory_complete ? 1u : 0u,
+                overlaps_window ? 1u : 0u, &protection_reason);
+        AgxwCaptureEffectiveUpdateProtection(
+            Adapter, effective_driver_protection, protection_reason);
     }
 
     if (output_count > AGXW_PAGING_MAX_STAGED_ENTRIES) {
@@ -2362,18 +3117,75 @@ static NTSTATUS AgxwUpdatePageTable(
             STATUS_INVALID_PARAMETER);
     }
 
+    /* Prepare the complete leaf transaction before publishing even the page-
+     * table twin that will receive it.  This makes late semantic/resource
+     * failures incapable of leaving a shadow table or an allocation prefix
+     * behind.  The transaction remains private until the final no-fail
+     * commit below. */
+    if (!initial_table_leaf && Update->PageTableLevel == 0u) {
+        if (use64k) {
+            status = AgxwPrepareLeafEntries64K(
+                Adapter, Update, has_plan, allow_allocationless_dma,
+                repeat, effective_driver_protection, staged, output_count,
+                &leaf_transaction,
+                &zero_copy_64k_delta);
+        } else {
+            status = AgxwPrepareLeafEntries(
+                Adapter, Update, has_plan, allow_allocationless_dma,
+                use_gdi_dma_twin, repeat, effective_driver_protection,
+                staged, output_count,
+                &leaf_transaction, &zero_copy_4k_delta);
+        }
+        if (!NT_SUCCESS(status)) {
+            enum agxw_paging_update_detail detail =
+                use64k ? AGXW_UPDATE_DETAIL_LEAF_64K
+                       : AGXW_UPDATE_DETAIL_LEAF_4K;
+
+            if (!use64k && InterlockedCompareExchange(
+                    &Adapter->PagingFailureDetail, 0, 0) >= 161) {
+                return status;
+            }
+            return AgxwUpdateRefuse(Adapter, detail, status);
+        }
+        entries_prepared = TRUE;
+    }
+    status = AgxwPageTableTransactionBeginLocked(
+        Adapter, &table_transaction);
+    if (!NT_SUCCESS(status)) {
+        AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
+        return AgxwUpdateRefuse(
+            Adapter, AGXW_UPDATE_DETAIL_SHADOW, status);
+    }
+    status = AgxwPageTableTransactionPrepareCpuShadowLocked(
+        table_transaction, Update->PageTableAddress.CpuVirtual,
+        Update->hProcess, &table_shadow);
+    if (!NT_SUCCESS(status)) {
+        AgxwPageTableTransactionAbortLocked(table_transaction);
+        AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
+        if (InterlockedCompareExchange(
+                &Adapter->PagingFailureDetail, 0, 0) >= 191) {
+            return status;
+        }
+        return AgxwUpdateRefuse(
+            Adapter, AGXW_UPDATE_DETAIL_SHADOW, status);
+    }
+
     if (initial_table_leaf) {
         PAGXW_PAGE_TABLE_SHADOW child_shadow = NULL;
 
         if (output_count != 1u) {
+            AgxwPageTableTransactionAbortLocked(table_transaction);
+            AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
             return AgxwUpdateRefuse(
                 Adapter, AGXW_UPDATE_DETAIL_CHILD_SHADOW,
                 STATUS_INVALID_PARAMETER);
         }
-        status = AgxwGetOrCreateInitialPageTableShadowLocked(
-            Adapter, initial_table_pte.page_address, Update->hProcess,
-            &child_shadow);
+        status = AgxwPageTableTransactionPrepareShadowLocked(
+            table_transaction, initial_table_pte.page_address, NULL,
+            Update->hProcess, &child_shadow);
         if (!NT_SUCCESS(status) || child_shadow == NULL) {
+            AgxwPageTableTransactionAbortLocked(table_transaction);
+            AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
             if (InterlockedCompareExchange(
                     &Adapter->PagingFailureDetail, 0, 0) >= 191) {
                 return NT_SUCCESS(status)
@@ -2391,22 +3203,23 @@ static NTSTATUS AgxwUpdatePageTable(
                 &initial_table_pte, AGXW_PTE_GROUP_NATIVE_16K,
                 Update->DriverProtection, &staged[0]) != 0 ||
             staged[0] == 0u) {
+            AgxwPageTableTransactionAbortLocked(table_transaction);
+            AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
             return AgxwUpdateRefuse(
                 Adapter, AGXW_UPDATE_DETAIL_INITIAL_ENCODE,
                 STATUS_INVALID_PARAMETER);
         }
         status = STATUS_SUCCESS;
-    } else if (use64k) {
-        status = AgxwPrepareLeafEntries64K(
-            Adapter, Update, has_plan, repeat, staged, output_count);
-    } else if (Update->PageTableLevel == 0u) {
-        status = AgxwPrepareLeafEntries(
-            Adapter, Update, has_plan, repeat, staged, output_count);
+    } else if (entries_prepared) {
+        status = STATUS_SUCCESS;
     } else {
         status = AgxwPrepareTableEntries(
-            Adapter, Update, repeat, staged, output_count);
+            Adapter, table_transaction, Update, repeat, staged,
+            output_count);
     }
     if (!NT_SUCCESS(status)) {
+        AgxwPageTableTransactionAbortLocked(table_transaction);
+        AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
         enum agxw_paging_update_detail detail =
             use64k ? AGXW_UPDATE_DETAIL_LEAF_64K
                    : (Update->PageTableLevel == 0u
@@ -2425,12 +3238,39 @@ static NTSTATUS AgxwUpdatePageTable(
         return AgxwUpdateRefuse(Adapter, detail, status);
     }
 
+    if (Update->PageTableLevel == 2u && Update->hProcess != NULL) {
+        if (!AgxwPageTableRootPreflightLocked(
+                Adapter, Update->hProcess,
+                (uint64_t)table_shadow->HardwarePhysicalAddress.QuadPart,
+                agxw_page_table_entry_count(2u), &root_process)) {
+            AgxwPageTableTransactionAbortLocked(table_transaction);
+            AgxwAbortAllocationLeafTransactionLocked(leaf_transaction);
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+    }
+
     canonical_destination =
         (volatile LONG64 *)Update->PageTableAddress.CpuVirtual +
         destination_index;
     hardware_destination =
         (volatile LONG64 *)table_shadow->HardwareCpuAddress +
         destination_index;
+
+    /* All validation, allocation, source gathering, alias creation, table-
+     * shadow resolution, and PTE encoding has completed.  Commit cannot fail:
+     * dirty old bytes copy through mappings proven during preflight, embedded
+     * lookup entries publish under DeviceLock, then the exact staged PTE image
+     * becomes canonical and hardware-visible. */
+    AgxwCommitAllocationLeafTransactionLocked(leaf_transaction);
+    leaf_transaction = NULL;
+    AgxwPageTableTransactionCommitLocked(table_transaction);
+    table_transaction = NULL;
+    if (zero_copy_64k_delta != 0)
+        (VOID)InterlockedExchangeAdd(
+            &Adapter->ZcLeaf64KValidCount, zero_copy_64k_delta);
+    if (zero_copy_4k_delta != 0)
+        (VOID)InterlockedExchangeAdd(
+            &Adapter->ZcLeaf4KValidCount, zero_copy_4k_delta);
 
     /* All fallible work is complete. VidMm's allocation is the persisted
      * canonical copy; AGX walks the physically contiguous hardware twin.
@@ -2449,16 +3289,11 @@ static NTSTATUS AgxwUpdatePageTable(
         hardware_destination[index] = (LONG64)staged[index];
     }
     KeMemoryBarrier();
-    if (Update->PageTableLevel == 2u && Update->hProcess != NULL) {
-        uint64_t root_physical =
-            (uint64_t)table_shadow->HardwarePhysicalAddress.QuadPart;
-
-        if (!AgxwProcessRootPublishFromPagingLocked(
-                Adapter, Update->hProcess, root_physical,
-                agxw_page_table_entry_count(2u))) {
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-    }
+    if (root_process != NULL)
+        AgxwPageTableRootCommitLocked(
+            Adapter, root_process,
+            (uint64_t)table_shadow->HardwarePhysicalAddress.QuadPart,
+            agxw_page_table_entry_count(2u));
     return STATUS_SUCCESS;
 }
 
@@ -2467,37 +3302,39 @@ static NTSTATUS AgxwFlushTlb(
     const DXGK_BUILDPAGINGBUFFER_FLUSHTLB *Flush)
 {
     uint32_t index;
+    uint32_t observed_live = 0u;
     uint32_t invalidated = 0u;
-    uint64_t root_physical;
+    uint64_t targets = 0u;
+    uint64_t root_physical = 0u;
+    BOOLEAN conservative_all = FALSE;
 
-    if (Flush == NULL ||
-        !AgxwPagingRootAddressValid(&Flush->RootPageTableAddress) ||
-        Flush->StartVirtualAddress > Flush->EndVirtualAddress ||
-        Flush->StartVirtualAddress > AGXW_VA_LIMIT ||
-        Flush->EndVirtualAddress > AGXW_VA_LIMIT ||
-        (Flush->StartVirtualAddress & (AGXW_WDDM_PAGE_SIZE - 1u)) != 0u ||
-        (Flush->EndVirtualAddress & (AGXW_WDDM_PAGE_SIZE - 1u)) != 0u) {
+    if (Flush == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (Flush->hProcess != NULL &&
-        !AgxwProcessHandleValid(Adapter, Flush->hProcess)) {
-        return STATUS_INVALID_HANDLE;
-    }
-    if (!AgxwResolveGpuPhysicalAddressLocked(
-            Adapter, &Flush->RootPageTableAddress,
-            (SIZE_T)AGXW_PAGE_SIZE, Flush->hProcess,
-            &root_physical) ||
-        root_physical == 0u ||
-        (root_physical & (AGXW_PAGE_SIZE - 1u)) != 0u) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
     if (Adapter->UserUat.live_count == 0u) {
+        BOOLEAN tables_empty =
+            Adapter->VmTable.live_count == 0u ? TRUE : FALSE;
+
+        for (index = 0u;
+             tables_empty && index < AGXW_VM_MAX_USER_CONTEXTS;
+             index++) {
+            if (Adapter->VmTable.slots[index].state !=
+                    AGXW_VM_SLOT_FREE ||
+                Adapter->UserUat.contexts[index].state !=
+                    AGXW_UAT_CONTEXT_FREE) {
+                tables_empty = FALSE;
+            }
+        }
         /* Paging-process tables are initialized before a user ASID exists.
          * There is no hardware translation to invalidate yet, and returning
          * success avoids turning harmless initialization into a paging
-         * dependency cycle. */
-        return STATUS_SUCCESS;
+         * dependency cycle.  A mismatched zero counter is instead treated as
+         * an identity ambiguity and falls through to all-ASID invalidation. */
+        if (tables_empty) {
+            KeMemoryBarrier();
+            return STATUS_SUCCESS;
+        }
+        conservative_all = TRUE;
     }
     if (Adapter->UserUat.ops.tlbi_asid == NULL ||
         !Adapter->HardwarePrepared) {
@@ -2514,39 +3351,90 @@ static NTSTATUS AgxwFlushTlb(
         return STATUS_SUCCESS;
     }
 
+    /* A full-ASID invalidation does not depend on the range or root hint.
+     * Treat malformed/stale callback identity as a request to invalidate more,
+     * never as a semantic paging failure which dxgmms2 cannot repair. */
+    if (!conservative_all &&
+        (!AgxwPagingRootAddressValid(&Flush->RootPageTableAddress) ||
+        Flush->StartVirtualAddress > Flush->EndVirtualAddress ||
+        Flush->StartVirtualAddress > AGXW_VA_LIMIT ||
+        Flush->EndVirtualAddress > AGXW_VA_LIMIT ||
+        (Flush->StartVirtualAddress &
+         (AGXW_WDDM_PAGE_SIZE - 1u)) != 0u ||
+        (Flush->EndVirtualAddress &
+         (AGXW_WDDM_PAGE_SIZE - 1u)) != 0u ||
+        (Flush->hProcess != NULL &&
+         !AgxwProcessHandleValid(Adapter, Flush->hProcess)))) {
+        conservative_all = TRUE;
+    }
+    if (!conservative_all &&
+        (!AgxwResolveGpuPhysicalAddressLocked(
+             Adapter, &Flush->RootPageTableAddress,
+             (SIZE_T)AGXW_PAGE_SIZE, Flush->hProcess,
+             &root_physical) ||
+         root_physical == 0u ||
+         (root_physical & (AGXW_PAGE_SIZE - 1u)) != 0u)) {
+        conservative_all = TRUE;
+    }
+
     /* CreateDevice can precede CreateContext/SetRootPageTable. Such a VM still
      * owns its temporary driver root and cannot cache translations from
      * VidMm's root, so it is intentionally skipped. This lets MapGpuVA finish
      * without invalidating unrelated ASIDs or introducing a paging cycle. */
     KeMemoryBarrier();
-    for (index = 0; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
-        const struct agxw_vm_slot *slot = &Adapter->VmTable.slots[index];
-        struct agxw_uat_context context;
-        uint32_t vm_id;
+    if (!conservative_all) {
+        for (index = 0; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
+            const struct agxw_vm_slot *slot = &Adapter->VmTable.slots[index];
+            struct agxw_uat_context context;
+            uint32_t vm_id = index + 1u;
+            int backend_result;
+            int action;
 
-        if (slot->state == AGXW_VM_SLOT_FREE) {
-            continue;
+            RtlZeroMemory(&context, sizeof(context));
+            backend_result = agxw_uat_backend_context_lookup(
+                &Adapter->UserUat, vm_id, &context);
+            action = agxw_flush_tlb_slot_action(
+                slot->state == AGXW_VM_SLOT_FREE ? 1u : 0u,
+                slot->state == AGXW_VM_SLOT_LIVE ? 1u : 0u,
+                slot->vm_id, vm_id,
+                backend_result == AGXW_UAT_BACKEND_OK ? 1u : 0u,
+                Flush->hProcess != NULL ? 1u : 0u,
+                slot->description.process_cookie ==
+                        (uint64_t)(ULONG_PTR)Flush->hProcess
+                    ? 1u
+                    : 0u,
+                context.root_owned, context.root.physical_address,
+                root_physical);
+            if (action == AGXW_FLUSH_SLOT_FALLBACK_ALL) {
+                conservative_all = TRUE;
+                break;
+            }
+            if (slot->state == AGXW_VM_SLOT_LIVE)
+                observed_live++;
+            if (action == AGXW_FLUSH_SLOT_TARGET)
+                targets |= UINT64_C(1) << index;
         }
-        if (slot->state != AGXW_VM_SLOT_LIVE ||
-            slot->vm_id != index + 1u) {
-            return STATUS_DRIVER_INTERNAL_ERROR;
+        if (observed_live != Adapter->VmTable.live_count ||
+            observed_live != Adapter->UserUat.live_count) {
+            conservative_all = TRUE;
         }
-        if (Flush->hProcess != NULL &&
-            slot->description.process_cookie !=
-                (uint64_t)(ULONG_PTR)Flush->hProcess) {
-            continue;
-        }
-        vm_id = slot->vm_id;
-        if (agxw_uat_backend_context_lookup(
-                &Adapter->UserUat, vm_id, &context) !=
-            AGXW_UAT_BACKEND_OK) {
-            return STATUS_DRIVER_INTERNAL_ERROR;
-        }
-        if (context.root_owned == 0u &&
-            context.root.physical_address ==
-                root_physical) {
+    }
+
+    if (conservative_all) {
+        /* A stale table identity or half-transitioned VM makes filtering less
+         * trustworthy, not the invalidation itself.  Invalidating all 63 user
+         * ASIDs is bounded, allocation-free, and cannot expose memory. */
+        for (index = 0; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
             Adapter->UserUat.ops.tlbi_asid(
-                Adapter->UserUat.ops.context, vm_id);
+                Adapter->UserUat.ops.context, index + 1u);
+            invalidated++;
+        }
+    } else {
+        for (index = 0; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
+            if ((targets & (UINT64_C(1) << index)) == 0u)
+                continue;
+            Adapter->UserUat.ops.tlbi_asid(
+                Adapter->UserUat.ops.context, index + 1u);
             invalidated++;
         }
     }
@@ -2654,6 +3542,8 @@ static NTSTATUS AgxwPagingFailClosed(
     const DXGKARG_BUILDPAGINGBUFFER *Args,
     NTSTATUS InternalStatus)
 {
+    BOOLEAN poison = FALSE;
+
     if (Adapter != NULL) {
         (VOID)InterlockedExchange(
             &Adapter->PagingFailureStatus, (LONG)InternalStatus);
@@ -2661,15 +3551,27 @@ static NTSTATUS AgxwPagingFailClosed(
             &Adapter->PagingFailureOperation,
             Args != NULL ? (LONG)Args->Operation : -1);
         (VOID)InterlockedIncrement(&Adapter->PagingFailureCount);
-        (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
+        /* Malformed or unrepresentable mapping input is refused before live
+         * state changes and must not permanently disable an otherwise healthy
+         * adapter.  Poison only statuses that prove retained driver state or
+         * the hardware contract itself is no longer trustworthy. */
+        poison = InternalStatus == STATUS_INVALID_DEVICE_STATE ||
+                 InternalStatus == STATUS_DEVICE_NOT_READY ||
+                 InternalStatus == STATUS_DEVICE_REMOVED ||
+                 InternalStatus == STATUS_IO_TIMEOUT ||
+                 InternalStatus == STATUS_DATA_ERROR ||
+                 InternalStatus == STATUS_INTERNAL_ERROR;
+        if (poison)
+            (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
     }
 
-    /* The target dxgmms2 accepts only INSUFFICIENT_DMA_BUFFER as a retriable
-     * failure for CPU-virtual UPDATE_PAGE_TABLE. ALLOCATION_BUSY is valid for
-     * allocation-ownership operations, but dxgmms2 bugchecks when it escapes
-     * this path. No DMA bytes were emitted, so request a larger/retried buffer
-     * while the captured internal failure remains latched for diagnosis. */
-    return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    /* A larger DMA buffer cannot repair a semantic, resource, or internal
+     * failure.  Returning INSUFFICIENT here caused dxgmms2 to replay the exact
+     * refused UPDATE forever.  The only such return in this DDI is now the
+     * explicit token-capacity check, where additional DMA bytes really are
+     * sufficient.  Preserve the exact latched status here so an impossible
+     * supported-path failure stops diagnostically instead of burning a CPU. */
+    return InternalStatus;
 }
 
 _Use_decl_annotations_
@@ -2681,6 +3583,8 @@ NTSTATUS AgxwBuildPagingBuffer(
     struct agxw_paging_dma_token token;
     BOOLEAN emit_token;
     BOOLEAN packet_token_required = FALSE;
+    BOOLEAN paging_lock_held = FALSE;
+    BOOLEAN shadow_gate_acquired = FALSE;
     AGXW_PCTX_CLASS pctx = AGXW_PCTX_UNKNOWN;
     NTSTATUS status;
 
@@ -2733,8 +3637,10 @@ NTSTATUS AgxwBuildPagingBuffer(
             adapter, pBuildPagingBuffer, STATUS_INVALID_PARAMETER);
     }
     AgxwPagingLock(adapter);
+    paging_lock_held = TRUE;
     if (!AgxwPagingAdapterReady(adapter)) {
         AgxwPagingUnlock(adapter);
+        paging_lock_held = FALSE;
         return AgxwPagingFailClosed(
             adapter, pBuildPagingBuffer, STATUS_DEVICE_NOT_READY);
     }
@@ -2780,6 +3686,7 @@ NTSTATUS AgxwBuildPagingBuffer(
                 /* Never strand a companion, and keep the aligned-start
                  * retriable path: ask dxgmms2 for a larger buffer. */
                 AgxwPagingUnlock(adapter);
+                paging_lock_held = FALSE;
                 return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
             }
             /* Unaligned continuation on a non-companion stream with no room:
@@ -2799,6 +3706,32 @@ NTSTATUS AgxwBuildPagingBuffer(
     case DXGK_OPERATION_UPDATE_PAGE_TABLE:
         status = AgxwUpdatePageTable(
             adapter, &pBuildPagingBuffer->UpdatePageTable);
+        if (status == STATUS_DEVICE_BUSY &&
+            InterlockedCompareExchange(
+                &adapter->PagingFailureDetail, 0, 0) ==
+                AGXW_PAGING_DETAIL_SHADOW_WRITER_ACTIVE) {
+            /* The exact fallback leaf is retained by GPU work.  UPDATE has
+             * published nothing, and BuildPagingBuffer is PASSIVE, so wait
+             * outside DeviceLock for completion's ownership gate.  Reacquire
+             * the lock and rebuild the entire transaction from the original
+             * callback arguments; generation/source validation is repeated
+             * by AgxwUpdatePageTable before anything can commit. */
+            AgxwPagingUnlock(adapter);
+            paging_lock_held = FALSE;
+            status = AgxwAcquireAllocationShadowSubmission(adapter);
+            if (NT_SUCCESS(status)) {
+                shadow_gate_acquired = TRUE;
+                AgxwPagingLock(adapter);
+                paging_lock_held = TRUE;
+                if (!AgxwPagingAdapterReady(adapter)) {
+                    status = STATUS_DEVICE_NOT_READY;
+                } else {
+                    status = AgxwUpdatePageTable(
+                        adapter,
+                        &pBuildPagingBuffer->UpdatePageTable);
+                }
+            }
+        }
         break;
     case DXGK_OPERATION_FLUSH_TLB:
         status = AgxwFlushTlb(adapter, &pBuildPagingBuffer->FlushTlb);
@@ -2811,7 +3744,14 @@ NTSTATUS AgxwBuildPagingBuffer(
         break;
     }
 
-    AgxwPagingUnlock(adapter);
+    if (paging_lock_held) {
+        AgxwPagingUnlock(adapter);
+        paging_lock_held = FALSE;
+    }
+    if (shadow_gate_acquired) {
+        AgxwReleaseAllocationShadowSubmission(adapter);
+        shadow_gate_acquired = FALSE;
+    }
     if (!NT_SUCCESS(status)) {
         return AgxwPagingFailClosed(adapter, pBuildPagingBuffer, status);
     }
@@ -2875,9 +3815,9 @@ NTSTATUS AgxwBuildPagingBuffer(
                 &adapter->VaDiagLastBfUptInfo, upt_info);
         }
         (VOID)InterlockedExchange(&adapter->VaDiagDirty, 1);
-        if (first_va >= AGXW_VA_DIAG_ZERO_PAGE_BASE &&
-            first_va < AGXW_VA_DIAG_ZERO_PAGE_BASE +
-                       AGXW_VA_DIAG_ZERO_PAGE_SPAN) {
+        if (first_va >= AGXW_HONEYKRISP_ZERO_PAGE_BASE &&
+            first_va < AGXW_HONEYKRISP_ZERO_PAGE_BASE +
+                       AGXW_HONEYKRISP_ZERO_PAGE_SPAN) {
             (VOID)InterlockedIncrement(&adapter->VaDiagUptZeroPageCount);
             (VOID)InterlockedExchange(
                 &adapter->VaDiagUptZeroPageLevel,

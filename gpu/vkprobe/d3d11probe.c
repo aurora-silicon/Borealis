@@ -42,6 +42,11 @@
  * Exit codes: 0 pass, 2 DLL load failure, 3 missing export, 4 a D3D11/DXGI
  * call failed, 5 the computed values were WRONG.
  *
+ * `--compute-only` and `--graphics-only` isolate the two execution rungs on
+ * the same freshly created device.  They may be combined with
+ * `--system-hardware` or `--control-warp`; omitting both runs compute followed
+ * by graphics, preserving the original cross-pipe stress case.
+ *
  * SPDX-License-Identifier: MIT
  */
 #define WIN32_LEAN_AND_MEAN
@@ -172,9 +177,73 @@ static HRESULT make_structured(ID3D11Device *dev, UINT count, UINT bind,
  * control validates the oracle itself.  The system-hardware mode is the real
  * WDDM/UMD acceptance path: DXGI selects AppleAgxWddm, the runtime loads the
  * registered AuroraD3D11Triton.dll, and the same numerical workload must pass.
- * Put the exe in a directory without sibling d3d11.dll/dxgi.dll for either. */
+ * Put the exe in a directory without sibling d3d11.dll/dxgi.dll for either.
+ * Workload options are parsed independently so the hardware ladder can run a
+ * fresh-device compute-only or graphics-only probe before the combined path. */
 static int g_control;
 static int g_system_hardware;
+static int g_run_compute;
+static int g_run_graphics;
+static DWORD g_inter_rung_delay_ms;
+
+static int parse_delay_ms(const char *text, DWORD *out)
+{
+    char *end = NULL;
+    unsigned long value;
+
+    if (!text || !text[0] || text[0] == '-')
+        return 0;
+    value = strtoul(text, &end, 10);
+    if (!end || *end != '\0' || value > 60000ul)
+        return 0;
+    *out = (DWORD)value;
+    return 1;
+}
+
+static int parse_mode(int argc, char **argv)
+{
+    int compute_only = 0;
+    int graphics_only = 0;
+    int arg;
+
+    for (arg = 1; arg < argc; arg++) {
+        if (!strcmp(argv[arg], "--control-warp")) {
+            g_control = 1;
+        } else if (!strcmp(argv[arg], "--system-hardware")) {
+            g_system_hardware = 1;
+        } else if (!strcmp(argv[arg], "--compute-only")) {
+            compute_only = 1;
+        } else if (!strcmp(argv[arg], "--graphics-only")) {
+            graphics_only = 1;
+        } else if (!strcmp(argv[arg], "--inter-rung-delay-ms")) {
+            if (arg + 1 >= argc ||
+                !parse_delay_ms(argv[++arg], &g_inter_rung_delay_ms)) {
+                printf("FAIL --inter-rung-delay-ms requires an integer 0..60000\n");
+                return 0;
+            }
+        } else {
+            printf("FAIL unknown option: %s\n", argv[arg]);
+            return 0;
+        }
+    }
+
+    if (g_control && g_system_hardware) {
+        printf("FAIL --control-warp and --system-hardware are mutually exclusive\n");
+        return 0;
+    }
+    if (compute_only && graphics_only) {
+        printf("FAIL --compute-only and --graphics-only are mutually exclusive\n");
+        return 0;
+    }
+    if ((compute_only || graphics_only) && g_inter_rung_delay_ms != 0) {
+        printf("FAIL --inter-rung-delay-ms requires the combined compute+graphics workload\n");
+        return 0;
+    }
+
+    g_run_compute = !graphics_only;
+    g_run_graphics = !compute_only;
+    return 1;
+}
 
 int main(int argc, char **argv)
 {
@@ -192,14 +261,16 @@ int main(int argc, char **argv)
     UINT i;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    g_control = (argc > 1 && !strcmp(argv[1], "--control-warp"));
-    g_system_hardware =
-        (argc > 1 && !strcmp(argv[1], "--system-hardware"));
+    if (!parse_mode(argc, argv))
+        return 4;
     printf("== d3d11probe: %s ==\n", g_control
            ? "CONTROL RUN, Microsoft System32 D3D11 on WARP"
            : (g_system_hardware
               ? "SYSTEM D3D11 runtime + registered Aurora UMD on AGX"
               : "app-local DXVK D3D11 on AGX"));
+    printf("  workload: %s\n", g_run_compute && g_run_graphics
+           ? "compute then graphics"
+           : (g_run_compute ? "compute only" : "graphics only"));
 
     /* ---- rung 1: load the sibling DLLs, not System32's ---- */
     if (g_control || g_system_hardware) {
@@ -321,7 +392,7 @@ int main(int argc, char **argv)
     }
 
     /* ---- rung 4: compute + numerically verified readback ---- */
-    {
+    if (g_run_compute) {
         ID3DBlob *cs_blob;
         ID3D11ComputeShader *cs = NULL;
         ID3D11Buffer *bufA = NULL, *bufB = NULL, *bufOut = NULL, *bufStage = NULL;
@@ -408,10 +479,18 @@ int main(int argc, char **argv)
         if (bad) { printf("FAIL compute: %u/%u wrong\n", bad, NUM_ELEMS); return 5; }
         printf("  VERIFIED Out[i] == 3i for all %u elements\n", NUM_ELEMS);
         ID3D10Blob_Release(cs_blob);
+
+        if (g_run_graphics && g_inter_rung_delay_ms != 0) {
+            printf("  cross-pipe diagnostic delay: %lu ms after verified compute Map\n",
+                   (unsigned long)g_inter_rung_delay_ms);
+            Sleep(g_inter_rung_delay_ms);
+            printf("J414S_D3D11_INTER_RUNG_DELAY_COMPLETE ms=%lu\n",
+                   (unsigned long)g_inter_rung_delay_ms);
+        }
     }
 
     /* ---- rung 5: rasterise + numerically verified texel readback ---- */
-    {
+    if (g_run_graphics) {
         ID3DBlob *vs_blob, *ps_blob;
         ID3D11VertexShader *vs = NULL;
         ID3D11PixelShader *ps = NULL;
@@ -505,8 +584,13 @@ int main(int argc, char **argv)
         ID3D10Blob_Release(ps_blob);
     }
 
-    printf(g_control ? "J414S_D3D11_CONTROL_PASS\n"
-           : (g_system_hardware ? "J414S_D3D11_SYSTEM_UMD_PASS\n"
-                                : "J414S_D3D11_SMOKE_PASS\n"));
+    if (g_run_compute && !g_run_graphics)
+        printf("J414S_D3D11_COMPUTE_ONLY_PASS\n");
+    else if (!g_run_compute && g_run_graphics)
+        printf("J414S_D3D11_GRAPHICS_ONLY_PASS\n");
+    else
+        printf(g_control ? "J414S_D3D11_CONTROL_PASS\n"
+               : (g_system_hardware ? "J414S_D3D11_SYSTEM_UMD_PASS\n"
+                                    : "J414S_D3D11_SMOKE_PASS\n"));
     return 0;
 }

@@ -22,6 +22,16 @@ COMPLETION = (
 DXVK_LOCAL_IMPORT = (
     ROOT / "gpu/dxvk-port/patches/0002-umd-local-d3dkmt-allocation-import.patch"
 ).read_text(encoding="utf-8")
+DXVK_LINEAR_IMPORT = (
+    ROOT / "gpu/dxvk-port/patches/0005-umd-linear-scanout-import.patch"
+).read_text(encoding="utf-8")
+DXVK_SCANOUT_STRIDE = (
+    ROOT / "gpu/dxvk-port/patches/0006-request-exact-scanout-stride.patch"
+).read_text(encoding="utf-8")
+HK_SCANOUT_STRIDE = (
+    ROOT
+    / "gpu/honeykrisp-port/patches/0059-honor-exact-Aurora-scanout-stride.patch"
+).read_text(encoding="utf-8")
 HK_LOCAL_IMPORT = (
     ROOT
     / "gpu/honeykrisp-port/patches/0050-import-borrowed-local-D3DKMT-allocation.patch"
@@ -42,7 +52,7 @@ class ExternalPresentContract(unittest.TestCase):
             'GetModuleHandleA("vulkan-1.dll")',
             'GetProcAddress(loader, "vkGetDeviceProcAddr")',
             "vkGetImageMemoryRequirements",
-            "AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_WRITEBACK",
+            "primary ? 0u : AGXW_ALLOC_WRITEBACK",
             "agxw_standard_desc_pack(",
         ):
             self.assertIn(token, RESOURCE)
@@ -64,7 +74,7 @@ class ExternalPresentContract(unittest.TestCase):
             "D3D11_USAGE_STAGING",
             "D3D11_CPU_ACCESS_READ",
             "PresentAllocationSize",
-            "DXGI may lazily create a shared rotation buffer",
+            "Primaries use the synchronized linear shadow model",
         ):
             self.assertIn(token, RESOURCE + TRITON)
         self.assertNotIn("if (!presentable)\n            goto fail;", RESOURCE)
@@ -85,6 +95,88 @@ class ExternalPresentContract(unittest.TestCase):
             submit.index("tritonCopyPresentToRuntimeAllocation"),
             submit.index("hr = pD->pfnPresentCb"),
         )
+
+    def test_primary_is_declared_before_allocate_and_measures_linear_layout(self) -> None:
+        create = RESOURCE[
+            RESOURCE.index("tritonCreateAliasedTexture2D(") :
+            RESOURCE.index("tritonBuildInitData(")
+        ]
+        allocate = create.index("pD->KTCallbacks.pfnAllocateCb(")
+        for token in (
+            "primary = args->pPrimaryDesc != NULL &&",
+            "(args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u;",
+            "presentable = primary;",
+            "info.Flags.Primary = primary ? 1u : 0u;",
+            "info.VidPnSourceId = args->pPrimaryDesc->VidPnSourceId;",
+            "args->pPrimaryDesc->DriverFlags = 0u;",
+            "TRITON_D3D11_MISC_LINEAR_EXPORT",
+            "linear_layout.offset == 0u",
+            "linear_layout.rowPitch == scanout_row_bytes",
+            "linear_layout.size >= scanout_used_bytes",
+        ):
+            self.assertIn(token, create)
+            self.assertLess(create.index(token), allocate)
+        self.assertIn(
+            'gdpa(vk_device, "vkGetImageSubresourceLayout")', RESOURCE
+        )
+        self.assertGreater(
+            create.index("resource->IsLinearScanout = TRUE;"), allocate
+        )
+        self.assertIn("if (!primary || linear_scanout)", create)
+        self.assertIn("hr = DXGI_ERROR_UNSUPPORTED;", create)
+        self.assertIn("SetDisplayModeCb begin allocation=", DXGI)
+        self.assertIn("SetDisplayModeCb end allocation=", DXGI)
+
+    def test_direct_scanout_fails_closed_without_gpu_completion(self) -> None:
+        for token in (
+            "tritonPresentEnsureFenceLocked",
+            "ID3D11Device5_CreateFence",
+            "ID3D11DeviceContext4_Signal",
+            "ID3D11Fence_SetEventOnCompletion",
+            "tritonPresentFlushAndWait",
+            "if (src->IsLinearScanout)",
+            "return DXGI_ERROR_UNSUPPORTED;",
+            "hr = DXGI_ERROR_DEVICE_HUNG;",
+        ):
+            self.assertIn(token, DXGI)
+        submit = DXGI[
+            DXGI.index("tritonSubmitPresent(") :
+            DXGI.index("tritonDxgiPresent(")
+        ]
+        self.assertLess(
+            submit.index("tritonPresentFlushAndWait"),
+            submit.index("hr = pD->pfnPresentCb"),
+        )
+        self.assertIn("BOOL                   IsLinearScanout;", TRITON)
+
+    def test_dxvk_private_flag_is_stripped_and_forces_linear_tiling(self) -> None:
+        for token in (
+            "D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT",
+            "m_desc.MiscFlags &= ~D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT",
+            "forceLinearExport",
+            "CheckImageSupport(&imageInfo, VK_IMAGE_TILING_LINEAR)",
+            "imageInfo.tiling = VK_IMAGE_TILING_LINEAR",
+            "Invalid Aurora linear scanout texture",
+        ):
+            self.assertIn(token, DXVK_LINEAR_IMPORT)
+
+    def test_private_tight_stride_contract_is_exact_and_consumed(self) -> None:
+        for token in (
+            "auroraLinearRowPitch",
+            "m_desc.Width * 4u",
+            "VkStructureType(0x7ff84158u)",
+            "std::exchange(imageInfo.pNext, &auroraLinearInfo)",
+        ):
+            self.assertIn(token, DXVK_SCANOUT_STRIDE)
+        for token in (
+            "HK_AURORA_TIGHT_LINEAR_IMAGE_STYPE",
+            "requested_stride_B != tight_stride_B",
+            "(requested_stride_B & 15u) != 0",
+            "common_info.pNext = aurora->pNext",
+            "pCreateInfo = &common_info",
+            "uint32_t linear_stride_B = aurora_stride_B",
+        ):
+            self.assertIn(token, HK_SCANOUT_STRIDE)
 
     def test_owner_and_consumer_lifetimes_are_distinct(self) -> None:
         self.assertIn("BOOL                   OwnsKmResource;", TRITON)

@@ -38,6 +38,10 @@ struct ntasi_agx_submission_queue_resources {
     uint64_t buffer_stats_dva;
     uint64_t usc_exec_base;
     uint32_t tvb_block_count;
+    /* Internal serialization A/B. The validated plan remains unchanged so
+     * KMD residency/writeback ownership still covers every attachment; only
+     * the firmware StartFragment/Finalize attachment table is omitted. */
+    uint8_t suppress_fragment_attachments;
     struct ntasi_agx_event_backing_config events;
 };
 

@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define APPLE_DISPLAY_DEBUG_SIGNATURE 0x5053444Au /* "JDSP" */
-#define APPLE_DISPLAY_DEBUG_VERSION   4u
+#define APPLE_DISPLAY_DEBUG_VERSION   5u
 #define APPLE_DISPLAY_ESCAPE_SIGNATURE 0x5345444Au /* "JDES" */
 #define APPLE_DISPLAY_ESCAPE_VERSION   1u
 #define APPLE_DISPLAY_ESCAPE_QUERY_SNAPSHOT 1u
@@ -81,6 +81,27 @@ struct apple_display_debug_snapshot {
     uint32_t isr_entries_not_ours;
     uint32_t isr_messages;
     uint32_t isr_dropped;
+    /* v5: brightness-v1 policy and accepted A408 truth.  Interface-enabled
+     * is a per-start capability gate; pending means desired survived a power
+     * transition or failed/busy transaction and still needs an accepted A408. */
+    uint32_t brightness_v1_configured;
+    uint32_t brightness_interface_enabled;
+    uint32_t brightness_maximum_nits;
+    uint32_t desired_brightness_percent;
+    uint32_t desired_brightness_nits;
+    uint32_t desired_brightness_dac;
+    uint32_t applied_brightness_percent;
+    uint32_t applied_brightness_nits;
+    uint32_t applied_brightness_dac;
+    uint32_t brightness_update_pending;
+    uint32_t brightness_interface_queries;
+    uint32_t brightness_interface_rejections;
+    uint32_t brightness_get_possible_calls;
+    uint32_t brightness_get_calls;
+    uint32_t brightness_set_calls;
+    uint32_t brightness_set_failures;
+    int32_t last_brightness_status;
+    uint32_t brightness_apply_count;
 };
 
 /* D3DKMT_ESCAPE_DRIVERPRIVATE request/response. The caller initializes the
@@ -94,9 +115,9 @@ struct apple_display_escape_v1 {
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_display_debug_snapshot) == 176u,
+_Static_assert(sizeof(struct apple_display_debug_snapshot) == 248u,
                "JDSP ABI size changed without a version bump");
-_Static_assert(sizeof(struct apple_display_escape_v1) == 192u,
+_Static_assert(sizeof(struct apple_display_escape_v1) == 264u,
                "JDES ABI size changed without a version bump");
 #endif
 

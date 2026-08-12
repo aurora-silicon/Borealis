@@ -138,8 +138,12 @@ class Daemon:
         return 0
 
     def _start_handler(self, conn: socket.socket) -> None:
+        # RPC handlers must not make a source reload unkillable.  A wedged HV
+        # evaluation used to keep one non-daemon handler alive forever after
+        # the control socket was removed, leaving every new `abg` invocation
+        # waiting for a daemon that could never start.
         thread = threading.Thread(
-            target=self._handle_tracked, args=(conn,), daemon=False
+            target=self._handle_tracked, args=(conn,), daemon=True
         )
         with self._handlers_lock:
             self._handlers.add(thread)
@@ -152,14 +156,18 @@ class Daemon:
             with self._handlers_lock:
                 self._handlers.discard(threading.current_thread())
 
-    def _drain_handlers(self) -> None:
+    def _drain_handlers(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
         while True:
             with self._handlers_lock:
                 handlers = list(self._handlers)
             if not handlers:
                 return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
             for thread in handlers:
-                thread.join()
+                thread.join(timeout=min(0.1, remaining))
 
     def _handle(self, conn: socket.socket):
         with conn:

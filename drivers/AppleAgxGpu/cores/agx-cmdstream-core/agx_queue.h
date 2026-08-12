@@ -195,6 +195,16 @@ int ntasi_agx_queue_destroy(struct ntasi_agx_queue_store *store, uint32_t queue_
 int ntasi_agx_queue_recover(struct ntasi_agx_queue_store *store, uint32_t queue_id,
                             uint32_t *out_generation);
 
+/* Re-open a queue after a whole-GPU firmware halt/resume.  Unlike
+ * ntasi_agx_queue_recover(), this preserves the persistent QueueInfo identity,
+ * generation, ring wptrs, and event-stamp baselines.  The caller must first
+ * fail and consume every old outcome while firmware is proved halted.  This
+ * is the retained-firmware counterpart to recreating a queue after a channel
+ * error: the next RunWorkQueue is marked new, but it continues at the exact
+ * ring position following the discarded work. */
+int ntasi_agx_queue_resume_after_halt(
+    struct ntasi_agx_queue_store *store, uint32_t queue_id);
+
 /* Apply Asahi's WorkQueue::mark_error() semantics to one event slot. The
  * observed stamp is completed successfully first; work on that pipe through
  * event_value is then failed, while later submissions and the queue itself

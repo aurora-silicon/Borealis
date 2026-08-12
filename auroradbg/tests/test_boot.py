@@ -1,3 +1,4 @@
+import ast
 import tempfile
 import threading
 import unittest
@@ -160,6 +161,22 @@ class BootTests(unittest.TestCase):
             source.index("install_wireless_handoff(hv)"),
             source.index("install_usb_handoff(hv)"),
         )
+
+    def test_windows_storage_patches_are_quarantined(self):
+        source = (Path(__file__).resolve().parents[1] / "src" / "auroradbg" /
+                  "m1n1_plugin.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        installs = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "auroradbg_storage"
+            and node.func.attr == "install"
+        ]
+        self.assertEqual(installs, [])
+        self.assertIn("auroradbg_storage_state = auroradbg_storage.status()", source)
+        self.assertIn("install no Storport", source)
 
     def test_right_usb3_can_be_disabled_without_hiding_xhc2(self):
         manager = self.manager()

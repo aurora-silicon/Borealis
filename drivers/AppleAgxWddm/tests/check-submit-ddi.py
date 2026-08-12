@@ -11,6 +11,21 @@ HEADER = (ROOT / "km" / "AppleAgxWddm.h").read_text(encoding="utf-8")
 QUEUE = (ROOT / "km" / "AppleAgxWddmQueue.c").read_text(encoding="utf-8")
 SUBMIT = (ROOT / "km" / "AppleAgxWddmSubmit.c").read_text(encoding="utf-8")
 CORE = (ROOT / "core" / "agxw_submit.c").read_text(encoding="utf-8")
+PROBE = (ROOT / "tools" / "agxw-memory-probe.c").read_text(encoding="utf-8")
+MATERIALIZE_HEADER = (
+    ROOT.parent
+    / "AppleAgxGpu"
+    / "cores"
+    / "agx-cmdstream-core"
+    / "agx_submission_materialize.h"
+).read_text(encoding="utf-8")
+MATERIALIZE = (
+    ROOT.parent
+    / "AppleAgxGpu"
+    / "cores"
+    / "agx-cmdstream-core"
+    / "agx_submission_materialize.c"
+).read_text(encoding="utf-8")
 
 
 def require(condition: bool, message: str) -> None:
@@ -86,6 +101,17 @@ require(
     and "free to carry incidental command flags" in SUBMIT,
     "paging packets are still rejected for scheduler-owned incidental flags",
 )
+pure_paging = SUBMIT[
+    SUBMIT.index("if (pure_paging) {") :
+    SUBMIT.index("RtlZeroMemory(&view", SUBMIT.index("if (pure_paging) {"))
+]
+require(
+    "AgxwCompletionEnqueuePagingFence(" in pure_paging
+    and "AgxwCompletionEnqueueImmediateFence(" not in pure_paging
+    and pure_paging.index("VaDiagPagingVirtCount")
+        < pure_paging.index("AgxwCompletionEnqueuePagingFence("),
+    "virtual paging still routes through the TDR-quiesced hardware terminal",
+)
 require(
     "Any error status escaping an accepted scheduler packet is bugcheck" in ddi
     and "if (!NT_SUCCESS(status) && adapter != NULL)" in ddi
@@ -109,6 +135,10 @@ require(
         < ddi.index("memory_options.existing_tpc_size = has_render ?")
         < ddi.index("ntasi_agx_submission_memory_plan_build("),
     "compute-only work can inherit render TPC backing and fail before copy",
+)
+require(
+    "memory_options.debug_disable_clustering = true;" in ddi,
+    "J414s desktop bring-up must use the bounded non-clustered render path",
 )
 for token in (
     "AgxwQueueSubmitBackingPrepareLocked(",
@@ -275,5 +305,105 @@ require(
     ).read_text(encoding="utf-8"),
     "device teardown does not release its per-VM submission heap",
 )
+
+# The first hardware A/B after the fragment hang intentionally restores the
+# proven 0.13.0.83 firmware microsequence shape without weakening WDDM memory
+# ownership.  Pin both halves: plan attachments still drive UAT validation and
+# exact shadow writeback, while only the fragment work serializer receives an
+# immutable empty attachment set.  A global plan mutation would make a passing
+# render corrupt fragmented outputs and is therefore forbidden.
+require(
+    "uint8_t suppress_fragment_attachments;" in MATERIALIZE_HEADER
+    and "resources.suppress_fragment_attachments = 1u;" in QUEUE,
+    "WDDM does not explicitly select the fragment-attachment compatibility A/B",
+)
+fragment_materialize = MATERIALIZE[
+    MATERIALIZE.index("static int process_render(") :
+    MATERIALIZE.index("static int validate_topology(")
+]
+require(
+    "const struct ntasi_agx_submit_attachment_set empty_fragment_attachments" in
+        fragment_materialize
+    and "fragment.attachments = resources->suppress_fragment_attachments != 0u ?"
+        in fragment_materialize
+    and "&empty_fragment_attachments : &command->attachments[1];" in
+        fragment_materialize
+    and "vertex.attachments = &command->attachments[0];" in fragment_materialize,
+    "compatibility A/B is not isolated to the serialized fragment attachment table",
+)
+require(
+    "preflight->plan.commands" not in QUEUE[
+        QUEUE.index("resources.suppress_fragment_attachments = 1u;") :
+        QUEUE.index("agxw_submit_transaction_materialize(")
+    ]
+    and ddi.index("AgxwSubmitRetainAttachmentsWritebackLocked(") <
+        ddi.index("AgxwQueueSubmitTransactionMaterializeLocked("),
+    "fragment attachment suppression mutates or bypasses the retained write set",
+)
+require(
+    "SubmitRenderFragmentAttachmentCount" in SUBMIT
+    and ddi.index("AgxwQueueSubmitTransactionMaterializeLocked(") <
+        ddi.index("AgxwSubmitDiagCaptureRenderMaterializedLocked(") <
+        ddi.index("AgxwQueueSubmitTransactionPublishLocked("),
+    "the original plan attachment is not captured before firmware publication",
+)
+
+# A fragment hang never reaches the retirement snapshot. Keep the USC flag bits
+# out of diagnostic addresses and preserve the pre-publication chain from the
+# BG/EOT control streams through shaders, the EOT PBE, and its render target.
+render_diag = SUBMIT[
+    SUBMIT.index("static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(") :
+    SUBMIT.index("static NTSTATUS AgxwSubmitScenesRollbackLocked(")
+]
+for token in (
+    "render->bg.usc & ~UINT32_C(7)",
+    "render->eot.usc & ~UINT32_C(7)",
+    "render->partial_bg.usc & ~UINT32_C(7)",
+    "render->partial_eot.usc & ~UINT32_C(7)",
+):
+    require(token in render_diag, f"render USC diagnostic retains flag bits: {token}")
+for token in (
+    "static uint64_t AgxwSubmitDiagUscTextureBuffer(",
+    "((raw >> 27) &",
+    "((UINT64_C(1) << 36) - UINT64_C(1))) << 3",
+    "static uint64_t AgxwSubmitDiagPbeTarget(",
+    "(raw & ((UINT64_C(1) << 36) - UINT64_C(1))) << 4",
+):
+    require(token in SUBMIT, f"missing USC/PBE diagnostic decode: {token}")
+for token in (
+    "Adapter, Source, 13u,",
+    "Adapter, Source, 14u,",
+    "Adapter, Source, 15u, bg_shader_dva,",
+    "Adapter, Source, 16u, eot_shader_dva,",
+    "Adapter, Source, 17u, eot_pbe_dva, 6u, eot_pbe_word",
+    "Adapter, Source, 18u, eot_pbe_target,",
+):
+    require(token in render_diag, f"missing pre-publication render block: {token}")
+require(
+    ddi.index("AgxwSubmitDiagCaptureRenderMaterializedLocked(") <
+        ddi.index("AgxwSubmitPublicationPrepareLocked("),
+    "render failure-chain telemetry is captured after firmware publication",
+)
+retire_snapshot = QUEUE[
+    QUEUE.index("static const uint16_t post_role[") :
+    QUEUE.index(
+        "SubmitRenderPostGeneration",
+        QUEUE.index("static const uint16_t post_role["),
+    )
+]
+require(
+    "SubmitRenderBlockDvaLow" not in retire_snapshot
+    and "SubmitRenderBlockWord" not in retire_snapshot,
+    "completion overwrites pre-publication render failure-chain blocks",
+)
+for label in (
+    '"bg_pipeline_full"',
+    '"eot_pipeline_full"',
+    '"bg_code"',
+    '"eot_code"',
+    '"eot_pbe"',
+    '"eot_pbe_target"',
+):
+    require(label in PROBE, f"memory probe omits render block role {label}")
 
 print("check-submit-ddi: PASS")

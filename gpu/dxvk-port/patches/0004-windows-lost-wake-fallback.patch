@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Wed, 12 Aug 2026 03:15:00 -0400
+Subject: [PATCH] util: avoid lost Windows synchronization wakes
+
+On the Windows-on-Apple-Silicon ARM64 target, a DXVK submission producer was
+captured indefinitely asleep in NtWaitForAlertByThreadId while acquiring the
+submission queue SRW lock, even though the live SRW word was already zero.
+Other DXVK workers showed the same free-lock/waiter contradiction.  A lost
+native wake can therefore stop command submission before Vulkan or the KMD is
+ever called.
+
+Keep the Win32 synchronization ABI, but make forward progress independent of
+native waiter wakeups.  Acquire SRW locks and critical sections with bounded
+try/yield loops, and implement condition waits as legal one-millisecond
+spurious wakeups followed by predicate rechecks.  Timed predicate waits retain
+their deadline semantics.  This is deliberately scoped to DXVK's Win32
+wrapper; other platforms retain the standard-library implementation.
+---
+ src/util/thread.h | 55 +++++++++++++++++++++++++++++++++++--------------------
+ 1 file changed, 35 insertions(+), 20 deletions(-)
+
+diff --git a/src/util/thread.h b/src/util/thread.h
+index ae6f01d..121caf3 100644
+--- a/src/util/thread.h
++++ b/src/util/thread.h
+@@ -151,7 +151,10 @@ namespace dxvk {
+     mutex& operator = (const mutex&) = delete;
+ 
+     void lock() {
+-      AcquireSRWLockExclusive(&m_lock);
++      while (!TryAcquireSRWLockExclusive(&m_lock)) {
++        if (!SwitchToThread())
++          Sleep(1);
++      }
+     }
+ 
+     void unlock() {
+@@ -188,11 +191,17 @@ namespace dxvk {
+     shared_mutex& operator = (const shared_mutex&) = delete;
+ 
+     void lock() {
+-      AcquireSRWLockExclusive(&m_lock);
++      while (!TryAcquireSRWLockExclusive(&m_lock)) {
++        if (!SwitchToThread())
++          Sleep(1);
++      }
+     }
+ 
+     void lock_shared() {
+-      AcquireSRWLockShared(&m_lock);
++      while (!TryAcquireSRWLockShared(&m_lock)) {
++        if (!SwitchToThread())
++          Sleep(1);
++      }
+     }
+ 
+     void unlock() {
+@@ -246,7 +255,10 @@ namespace dxvk {
+     recursive_mutex& operator = (const recursive_mutex&) = delete;
+ 
+     void lock() {
+-      EnterCriticalSection(&m_lock);
++      while (!TryEnterCriticalSection(&m_lock)) {
++        if (!SwitchToThread())
++          Sleep(1);
++      }
+     }
+ 
+     void unlock() {
+@@ -297,8 +309,9 @@ namespace dxvk {
+     }
+ 
+     void wait(std::unique_lock<dxvk::mutex>& lock) {
+-      auto srw = lock.mutex()->native_handle();
+-      SleepConditionVariableSRW(&m_cond, srw, INFINITE, 0);
++      lock.unlock();
++      Sleep(1);
++      lock.lock();
+     }
+ 
+     template<typename Predicate>
+@@ -312,37 +325,39 @@ namespace dxvk {
+       auto now = Clock::now();
+ 
+       return (now < time)
+-        ? wait_for(lock, now - time)
++        ? wait_for(lock, time - now)
+         : std::cv_status::timeout;
+     }
+ 
+     template<typename Clock, typename Duration, typename Predicate>
+     bool wait_until(std::unique_lock<dxvk::mutex>& lock, const std::chrono::time_point<Clock, Duration>& time, Predicate pred) {
+-      if (pred())
+-        return true;
++      while (!pred()) {
++        if (Clock::now() >= time)
++          return pred();
+ 
+-      auto now = Clock::now();
+-      return now < time && wait_for(lock, now - time, pred);
++        wait(lock);
++      }
++
++      return true;
+     }
+ 
+     template<typename Rep, typename Period>
+     std::cv_status wait_for(std::unique_lock<dxvk::mutex>& lock, const std::chrono::duration<Rep, Period>& timeout) {
+-      auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(timeout);
+-      auto srw = lock.mutex()->native_handle();
++      auto deadline = std::chrono::steady_clock::now() + timeout;
+ 
+-      return SleepConditionVariableSRW(&m_cond, srw, ms.count(), 0)
+-        ? std::cv_status::no_timeout
+-        : std::cv_status::timeout;
++      if (std::chrono::steady_clock::now() >= deadline)
++        return std::cv_status::timeout;
++
++      wait(lock);
++
++      return std::chrono::steady_clock::now() < deadline
++        ? std::cv_status::no_timeout
++        : std::cv_status::timeout;
+     }
+ 
+     template<typename Rep, typename Period, typename Predicate>
+     bool wait_for(std::unique_lock<dxvk::mutex>& lock, const std::chrono::duration<Rep, Period>& timeout, Predicate pred) {
+-      bool result = pred();
+-
+-      if (!result && wait_for(lock, timeout) == std::cv_status::no_timeout)
+-        result = pred();
+-
+-      return result;
++      return wait_until(lock, std::chrono::steady_clock::now() + timeout, pred);
+     }
+ 
+     native_handle_type native_handle() {
+-- 
+2.50.1

@@ -44,6 +44,8 @@ from pathlib import Path
 
 NATIVE_DLL = "AuroraD3D11Triton.dll"
 WOW_DLL = "AuroraD3D11_x86.dll"
+D3D12_DLL = "d3d12agx_umd.dll"
+EXPECTED_DRIVER_VER = "08/12/2026,0.1.240.0"
 RENDER_BUNDLE = (
     NATIVE_DLL,
     "dxvk_d3d11.dll",
@@ -52,10 +54,10 @@ RENDER_BUNDLE = (
     "asahi_d3dkmt_icd.json",
 )
 
-# Both values must carry the same number of entries: they are parallel index
-# spaces, and a mismatch means one runtime version silently has no WOW driver.
-# Three = DX9, DX10, DX11. There is no D3D12 UMD.
-EXPECTED_ENTRY_COUNT = 3
+# The first three KMTUMDVERSION indices are DX9, DX10 and DX11. Native ARM64
+# packages may additionally register the native AGX DX12 UMD at index 3. WOW
+# remains a three-entry x86 contract until a real x86 DX12 UMD exists.
+LEGACY_ENTRY_COUNT = 3
 
 def fail(msg: str) -> None:
     print(f"inf-umd-registration: FAIL: {msg}")
@@ -92,6 +94,16 @@ def main() -> None:
 
     checks = 0
 
+    driver_versions = re.findall(
+        r"(?im)^\s*DriverVer\s*=\s*([^\r\n;]+?)\s*$", text
+    )
+    if driver_versions != [EXPECTED_DRIVER_VER]:
+        fail(
+            "package identity is stale or ambiguous: expected exactly "
+            f"DriverVer = {EXPECTED_DRIVER_VER}, got {driver_versions!r}"
+        )
+    checks += 1
+
     if not re.search(
         r"(?im)^\s*DelReg\s*=\s*AppleAgxWddm_LegacyHybridSettings\s*$",
         text,
@@ -111,7 +123,7 @@ def main() -> None:
             fail(f"legacy cleanup does not delete {obsolete}")
         checks += 1
 
-    def check_entries(key: str, expected_dll: str, entries: list) -> int:
+    def check_entries(key: str, expected_dlls: list, entries: list) -> int:
         done = 0
         # BUG 1.
         for index, entry in enumerate(entries):
@@ -124,14 +136,16 @@ def main() -> None:
                 )
         done += 1
 
-        if len(entries) != EXPECTED_ENTRY_COUNT:
+        if len(entries) != len(expected_dlls):
             fail(
                 f"{key} has {len(entries)} entries, expected "
-                f"{EXPECTED_ENTRY_COUNT} (DX9, DX10, DX11)"
+                f"{len(expected_dlls)}"
             )
         done += 1
 
-        for index, entry in enumerate(entries):
+        for index, (entry, expected_dll) in enumerate(
+            zip(entries, expected_dlls)
+        ):
             # The prior art uses a full dirid path rather than a bare filename;
             # a bare name resolves against a directory we do not control.
             if not entry.startswith("%13%\\"):
@@ -161,15 +175,59 @@ def main() -> None:
     native = parse_entries(text, "UserModeDriverName")
     if native is None:
         fail("no UserModeDriverName REG_MULTI_SZ directive found")
-    checks += check_entries("UserModeDriverName", NATIVE_DLL, native)
+    if len(native) not in (LEGACY_ENTRY_COUNT, LEGACY_ENTRY_COUNT + 1):
+        fail(
+            "UserModeDriverName must contain DX9/DX10/DX11 and optionally "
+            f"native DX12; got {len(native)} entries"
+        )
+    has_native_d3d12 = len(native) == LEGACY_ENTRY_COUNT + 1
+    native_dlls = [NATIVE_DLL] * LEGACY_ENTRY_COUNT
+    if has_native_d3d12:
+        native_dlls.append(D3D12_DLL)
+    checks += check_entries("UserModeDriverName", native_dlls, native)
 
     # BUG 3: a shipped file reference must be exactly as real as the file.
     if not is_copyfiled(NATIVE_DLL):
         fail(f"{NATIVE_DLL} is named in the registry but never CopyFiles'd")
     checks += 1
+
+    if not re.search(
+        r"(?im)^\s*HKR\s*,\s*Parameters\s*,\s*EnableDcpTakeover\s*,"
+        r"\s*%REG_DWORD%\s*,\s*1\s*$",
+        text,
+    ):
+        fail(
+            "production FULL package does not enable "
+            "Parameters\\EnableDcpTakeover DWORD 1"
+        )
+    checks += 1
+    if not re.search(
+        r"(?im)^\s*HKR\s*,\s*Parameters\s*,\s*EnableFixed120Hz\s*,"
+        r"\s*%REG_DWORD%\s*,\s*0\s*$",
+        text,
+    ):
+        fail("production package does not default EnableFixed120Hz to DWORD 0")
+    checks += 1
     if not is_sourcedisked(NATIVE_DLL):
         fail(f"{NATIVE_DLL} is not listed in [SourceDisksFiles]")
     checks += 1
+
+    # A DX12 registration is atomic with the staged DLL. Conversely, a DX12
+    # DLL in CopyFiles/SourceDisksFiles without index 3 is dead package weight
+    # and cannot be selected by the runtime.
+    for description, present in (
+        ("CopyFiles", is_copyfiled(D3D12_DLL)),
+        ("[SourceDisksFiles]", is_sourcedisked(D3D12_DLL)),
+    ):
+        if present != has_native_d3d12:
+            state = "present" if present else "absent"
+            registration = "present" if has_native_d3d12 else "absent"
+            fail(
+                f"{D3D12_DLL} is {state} in {description} while native "
+                f"DX12 registration is {registration}; all three must be "
+                "present or absent together"
+            )
+        checks += 1
 
     # HKR rows are add-registry data, not DDInstall directives.  The 0.1.9
     # package named this section but never referenced it, so SetupAPI silently
@@ -186,10 +244,12 @@ def main() -> None:
         fail("DDInstall does not AddReg AppleAgxWddm_SoftwareDeviceSettings")
     checks += 1
     installed = parse_entries(text, "InstalledDisplayDrivers")
-    expected_installed = ["AuroraD3D11Triton"] * EXPECTED_ENTRY_COUNT
+    expected_installed = ["AuroraD3D11Triton"] * LEGACY_ENTRY_COUNT
+    if has_native_d3d12:
+        expected_installed.append("d3d12agx_umd")
     if installed != expected_installed:
         fail(
-            "InstalledDisplayDrivers must parallel DX9/DX10/DX11 as "
+            "InstalledDisplayDrivers must parallel the native UMD table as "
             f"{expected_installed!r}, got {installed!r}"
         )
     checks += 1
@@ -205,6 +265,18 @@ def main() -> None:
         if not is_sourcedisked(member):
             fail(f"render bundle member {member} is absent from [SourceDisksFiles]")
         checks += 1
+
+    pnp_vulkan_registration = re.search(
+        r'(?im)^\s*HKR\s*,\s*,\s*VulkanDriverName\s*,'
+        r'\s*%REG_SZ%\s*,\s*%13%\\asahi_d3dkmt_icd\.json\s*$',
+        text,
+    )
+    if pnp_vulkan_registration is None:
+        fail(
+            "no display-devnode VulkanDriverName registration for "
+            "%13%\\asahi_d3dkmt_icd.json"
+        )
+    checks += 1
 
     vulkan_registration = re.search(
         r'(?im)^\s*HKLM\s*,\s*"SOFTWARE\\Khronos\\Vulkan\\Drivers"\s*,'
@@ -250,14 +322,9 @@ def main() -> None:
     # a hardware install on 2026-08-06) or ships a file nothing registers.
     wow = parse_entries(text, "UserModeDriverNameWow")
     if wow is not None:
-        checks += check_entries("UserModeDriverNameWow", WOW_DLL, wow)
-
-        if len(native) != len(wow):
-            fail(
-                "UserModeDriverName and UserModeDriverNameWow have different "
-                "lengths"
-            )
-        checks += 1
+        checks += check_entries(
+            "UserModeDriverNameWow", [WOW_DLL] * LEGACY_ENTRY_COUNT, wow
+        )
 
         # BUG 2 -- stated as its own rule so it cannot pass by accident.
         overlap = set(native) & set(wow)

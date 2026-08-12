@@ -21,6 +21,7 @@
 #define AGXW_OS_RANGE_POOL_TAG 'CWGA'
 #define AGXW_MAX_OS_PHYSICAL_RANGES 4096u
 #define AGXW_ASC_POLL_LIMIT 200000u
+#define AGXW_ASC_STALE_DRAIN_LIMIT 4096u
 #define AGXW_SGX_START_POKE_OFFSET UINT64_C(0xd14000)
 #define AGXW_SGX_START_POKE_VALUE UINT32_C(0x70001)
 #define AGXW_SGX_ID_VERSION UINT64_C(0xd04000)
@@ -763,11 +764,16 @@ int32_t AgxwEnablePowerAuto(void *Context)
     struct apple_pmgr_gpu_io io;
 
     if (adapter == NULL || !adapter->PowerDomainsAcquired ||
-        !adapter->GpuPower.active || adapter->GpuPower.committed ||
-        adapter->GpuPower.auto_enabled ||
-        adapter->GpuPower.recovery_required) {
+        !adapter->GpuPower.active || adapter->GpuPower.recovery_required) {
         return (int32_t)STATUS_INVALID_DEVICE_STATE;
     }
+    /* A retained ASC-only restart deliberately leaves the already committed
+     * GFX/AFR transaction untouched.  The portable firmware transaction still
+     * calls this stage, so treat that exact proven state as idempotent. */
+    if (adapter->GpuPower.committed && adapter->GpuPower.auto_enabled)
+        return 0;
+    if (adapter->GpuPower.committed || adapter->GpuPower.auto_enabled)
+        return (int32_t)STATUS_INVALID_DEVICE_STATE;
     AgxwPmgrInitializeIo(adapter, &io);
     return AgxwPmgrStatus(
         apple_pmgr_gpu_enable_auto(&io, &adapter->GpuPower));
@@ -778,9 +784,13 @@ int32_t AgxwCommitPower(void *Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
 
-    if (adapter == NULL || !adapter->PowerDomainsAcquired) {
+    if (adapter == NULL || !adapter->PowerDomainsAcquired ||
+        !adapter->GpuPower.active || adapter->GpuPower.recovery_required) {
         return (int32_t)STATUS_INVALID_DEVICE_STATE;
     }
+    /* Matching idempotence for a non-destructive retained firmware epoch. */
+    if (adapter->GpuPower.committed && adapter->GpuPower.auto_enabled)
+        return 0;
     return AgxwPmgrStatus(
         apple_pmgr_gpu_power_commit(&adapter->GpuPower));
 }
@@ -952,6 +962,20 @@ static void AgxwAscService(void *Context)
     AGXW_UNUSED(Context);
     KeStallExecutionProcessor(1u);
 }
+
+/* The ASC register transport has to be reconstructed after a real GFX power
+ * loss: ntasi_asc_transport contains poll/runtime state from the old silicon
+ * epoch, even though its accessors and backing address remain unchanged. */
+static const struct ntasi_asc_ops AgxwAscOps = {
+    AgxwAscCpuRead32,
+    AgxwAscCpuWrite32,
+    AgxwAscMailboxRead32,
+    AgxwAscMailboxRead64,
+    AgxwAscMailboxWrite64,
+    AgxwAscBarrier,
+    AgxwAscBarrier,
+    AgxwAscService,
+};
 
 _Use_decl_annotations_
 BOOLEAN AgxwMailboxReceiveRaw(PAGXW_ADAPTER Adapter,
@@ -1148,16 +1172,6 @@ VOID AgxwAscBootTraceCaptureTerminal(PAGXW_ADAPTER Adapter)
 
 static int32_t AgxwAcquireAscCpu(void *Context)
 {
-    static const struct ntasi_asc_ops asc_ops = {
-        AgxwAscCpuRead32,
-        AgxwAscCpuWrite32,
-        AgxwAscMailboxRead32,
-        AgxwAscMailboxRead64,
-        AgxwAscMailboxWrite64,
-        AgxwAscBarrier,
-        AgxwAscBarrier,
-        AgxwAscService,
-    };
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     volatile ULONG *sgx_poke;
     int result;
@@ -1175,7 +1189,7 @@ static int32_t AgxwAcquireAscCpu(void *Context)
     }
 
     result = ntasi_asc_init_variant(
-        &adapter->AscTransport, &asc_ops, &ntasi_asc_hw_v4, adapter,
+        &adapter->AscTransport, &AgxwAscOps, &ntasi_asc_hw_v4, adapter,
         AGXW_ASC_POLL_LIMIT);
     if (result != NTASI_ASC_OK) {
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1260,6 +1274,117 @@ static int32_t AgxwReleaseAscCpu(void *Context)
     }
     RtlZeroMemory(&adapter->AscTransport, sizeof(adapter->AscTransport));
     return 0;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwRestartAscCpuRetained(PAGXW_ADAPTER Adapter)
+{
+    volatile ULONG *a2i_control;
+    volatile ULONG *i2a_control;
+    volatile ULONG64 *i2a_receive0;
+    volatile ULONG64 *i2a_receive1;
+    uint32_t discarded;
+    int result;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
+        !Adapter->GpuPower.committed || !Adapter->GpuPower.auto_enabled ||
+        Adapter->GpuPower.recovery_required ||
+        !Adapter->RtkitInitialized || Adapter->FirmwareBooted ||
+        Adapter->AscCpuStarted || !Adapter->SgxPokeWritten ||
+        InterlockedCompareExchange(
+            &Adapter->TdrDmaQuiesced, 0, 0) == 0 ||
+        AgxwSgxStartPoke(Adapter) == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    /* The verified ASC STOP cleared CPU_CONTROL.START while the outer GPU
+     * power transaction and SGX release poke remained continuously owned.
+     * Rebuild only the host ASC transport and assert START again.  RTKit points
+     * at this stable embedded address and its next boot must observe a fresh
+     * HELLO; no undocumented PMGR GFX/AFR reset is involved. */
+    RtlZeroMemory(&Adapter->AscTransport, sizeof(Adapter->AscTransport));
+    result = ntasi_asc_init_variant(
+        &Adapter->AscTransport, &AgxwAscOps, &ntasi_asc_hw_v4, Adapter,
+        AGXW_ASC_POLL_LIMIT);
+    if (result != NTASI_ASC_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (ntasi_asc_cpu_running(&Adapter->AscTransport)) {
+        RtlZeroMemory(&Adapter->AscTransport,
+                      sizeof(Adapter->AscTransport));
+        return STATUS_DEVICE_BUSY;
+    }
+    Adapter->MailboxReplayActive = FALSE;
+    Adapter->MailboxReplayConsumed = FALSE;
+    RtlZeroMemory(&Adapter->MailboxReplayMessage,
+                  sizeof(Adapter->MailboxReplayMessage));
+    (VOID)InterlockedExchange(&Adapter->MailboxRingHead, 0);
+    (VOID)InterlockedExchange(&Adapter->MailboxRingTail, 0);
+    (VOID)InterlockedExchange(&Adapter->ApplicationRingHead, 0);
+    (VOID)InterlockedExchange(&Adapter->ApplicationRingTail, 0);
+    (VOID)InterlockedExchange(&Adapter->MailboxOverflow, 0);
+    KeMemoryBarrier();
+
+    /* CPU_CONTROL.START is clear and every AP producer is poisoned.  Prove
+     * that no AP->IOP message survived the old epoch (there is no safe AP-side
+     * operation that can consume that FIFO), then discard the bounded stale
+     * IOP->AP tail while the stopped ASC cannot race us.  Otherwise an old
+     * message could be mistaken for the fresh RTKit HELLO below. */
+    a2i_control = (volatile ULONG *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.a2i_control, sizeof(*a2i_control));
+    i2a_control = (volatile ULONG *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_control, sizeof(*i2a_control));
+    i2a_receive0 = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_recv0, sizeof(*i2a_receive0));
+    i2a_receive1 = (volatile ULONG64 *)AgxwAscMailboxAddress(
+        Adapter, ntasi_asc_hw_v4.i2a_recv1, sizeof(*i2a_receive1));
+    if (a2i_control == NULL || i2a_control == NULL ||
+        i2a_receive0 == NULL || i2a_receive1 == NULL)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if ((READ_REGISTER_ULONG(a2i_control) &
+         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u)
+        return STATUS_DEVICE_BUSY;
+    for (discarded = 0u; discarded < AGXW_ASC_STALE_DRAIN_LIMIT;
+         discarded++) {
+        if ((READ_REGISTER_ULONG(i2a_control) &
+             NTASI_ASC_MBOX_CONTROL_EMPTY) != 0u)
+            break;
+        (VOID)READ_REGISTER_ULONG64(i2a_receive0);
+        (VOID)READ_REGISTER_ULONG64(i2a_receive1);
+        KeMemoryBarrier();
+    }
+    if ((READ_REGISTER_ULONG(i2a_control) &
+         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u ||
+        (READ_REGISTER_ULONG(a2i_control) &
+         NTASI_ASC_MBOX_CONTROL_EMPTY) == 0u)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+
+    (VOID)InterlockedExchange(
+        &Adapter->TdrInPlaceRecoveryStage,
+        AGXW_TDR_RECOVERY_STAGE_ASC_START);
+    KeMemoryBarrier();
+    ntasi_asc_cpu_start(&Adapter->AscTransport);
+    if (!ntasi_asc_cpu_running(&Adapter->AscTransport)) {
+        ntasi_asc_cpu_stop(&Adapter->AscTransport);
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Adapter->AscCpuStarted = TRUE;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwStopRestartedAscCpu(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    if (!Adapter->AscCpuStarted)
+        return ntasi_asc_cpu_running(&Adapter->AscTransport)
+                   ? STATUS_DEVICE_HARDWARE_ERROR
+                   : STATUS_SUCCESS;
+    ntasi_asc_cpu_stop(&Adapter->AscTransport);
+    if (ntasi_asc_cpu_running(&Adapter->AscTransport))
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    Adapter->AscCpuStarted = FALSE;
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_

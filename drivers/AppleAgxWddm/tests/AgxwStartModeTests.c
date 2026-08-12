@@ -136,6 +136,8 @@ static void test_probe_record(void)
           "physical-adapter caps keep stable telemetry bit 7");
     check(AGXW_PROBE_QAI_64BITONLYCAPS == 8u,
           "64-bit-only caps keep stable telemetry bit 8");
+    check(AGXW_PROBE_QAI_DISPLAY_DRIVERCAPS_EXTENSION == 13u,
+          "display-driver caps keep stable telemetry bit 13");
     agxw_probe_note_query(&r, AGXW_PROBE_QAI_PHYSICALADAPTERCAPS);
     agxw_probe_note_query(&r, AGXW_PROBE_QAI_64BITONLYCAPS);
     check(r.qai_types_requested ==

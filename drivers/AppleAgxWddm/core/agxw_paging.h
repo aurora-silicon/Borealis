@@ -94,6 +94,29 @@ struct agxw_dxgk_pte {
 #define AGXW_SHADOW_OWNER_RECLAIM 1
 #define AGXW_SHADOW_OWNER_COEXIST 2
 
+#define AGXW_ROOT_UPDATE_REFUSE (-1)
+#define AGXW_ROOT_UPDATE_KEEP 0
+#define AGXW_ROOT_UPDATE_PUBLISH 1
+
+#define AGXW_FLUSH_SLOT_SKIP 0
+#define AGXW_FLUSH_SLOT_TARGET 1
+#define AGXW_FLUSH_SLOT_FALLBACK_ALL 2
+
+/* Honeykrisp reserves the first 64 KiB at 4 GiB as its fixed zero anchor.
+ * It is ordinary non-executable data even when VidMm echoes a stale USC bit
+ * from the surrounding reserve operation. */
+#define AGXW_HONEYKRISP_ZERO_PAGE_BASE (UINT64_C(1) << 32)
+#define AGXW_HONEYKRISP_ZERO_PAGE_SPAN UINT64_C(0x10000)
+
+/* usc_exec_base is the origin of a 32-bit shader offset. */
+#define AGXW_USC_EXEC_WINDOW_SIZE (UINT64_C(1) << 32)
+
+enum agxw_update_protection_canonicalization_reason {
+    AGXW_UPDATE_PROTECTION_CANONICAL_NONE = 0,
+    AGXW_UPDATE_PROTECTION_CANONICAL_FIXED_ZERO = 1,
+    AGXW_UPDATE_PROTECTION_CANONICAL_OUTSIDE_LIVE_USC = 2
+};
+
 /*
  * Reconstruct a byte physical address from DXGK_PTE.PageAddress's high-52-bit
  * wire representation. This is deliberately portable and checked: accepting a
@@ -244,6 +267,56 @@ int agxw_page_table_shadow_owner_action(uint64_t existing_owner,
                                         uint8_t backing_present,
                                         uint32_t device_references,
                                         uint32_t vm_references);
+
+/* Decide whether a level-2 UPDATE may publish its hardware twin as the
+ * process root.  Rebuilding a different valid root is not an error: the table
+ * transaction commits, while SetRootPageTable remains the sole operation
+ * which moves a live process/ASID to that replacement. */
+int agxw_page_table_root_update_action(uint64_t existing_root,
+                                       uint32_t existing_entries,
+                                       uint64_t update_root,
+                                       uint32_t update_entries,
+                                       uint32_t expected_entries);
+
+/* Classify one VM slot for a root-scoped FLUSH_TLB.  Any identity/backend
+ * inconsistency escalates the complete request to an all-ASID invalidation;
+ * extra invalidation is safe, while a missed stale translation is not. */
+int agxw_flush_tlb_slot_action(uint8_t slot_free,
+                               uint8_t slot_live,
+                               uint32_t slot_vm_id,
+                               uint32_t expected_vm_id,
+                               uint8_t backend_context_valid,
+                               uint8_t process_filter,
+                               uint8_t process_matches,
+                               uint8_t root_owned,
+                               uint64_t context_root,
+                               uint64_t requested_root);
+
+/* Deterministic page-table transaction fault point. Zero disables injection;
+ * otherwise exactly the requested one-based preparation ordinal fails. This
+ * tiny portable predicate is shared with the kernel path so host tests can
+ * exhaust every kth-resource rollback boundary without WDK dependencies. */
+int agxw_page_table_transaction_fault_hit(uint32_t fault_after,
+                                          uint32_t prepare_ordinal);
+
+/* Canonicalize the protection attached to an allocation-backed level-zero
+ * UPDATE_PAGE_TABLE after the kernel wrapper has inspected every live context
+ * belonging to the update's process.  The fixed zero anchor is intrinsically
+ * non-USC.  Every other range loses USC only when at least one same-process
+ * live window exists, the inventory is complete, and the whole update is
+ * disjoint from all of those windows.  Missing/malformed/overlapping evidence
+ * deliberately preserves the raw protection.
+ *
+ * Only AGXW_VAPROT_USC can be cleared.  Unknown and unrelated bits pass
+ * through unchanged so their ordinary validators remain fail-closed. */
+uint64_t agxw_update_protection_canonicalize(
+    uint64_t raw_driver_protection,
+    uint64_t update_base,
+    uint64_t update_size,
+    uint32_t same_process_live_window_count,
+    uint8_t live_window_inventory_complete,
+    uint8_t overlaps_live_usc_window,
+    uint32_t *reason_out);
 
 #if defined(__cplusplus)
 }
