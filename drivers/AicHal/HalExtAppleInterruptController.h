@@ -231,7 +231,6 @@ typedef struct _NTASI_AIC_CONTEXT {
     volatile LONG InitializedProcessorMask;
     volatile LONG HandoffStarted;
     volatile LONG PsciRegistrationStarted;
-    volatile LONG BspHandoffComplete;
     volatile LONG LocalEnabled[NTASI_AIC_MAX_CPUS];
     volatile LONG PendingIpiMask[NTASI_AIC_MAX_CPUS];
     volatile LONG CurrentPriority[NTASI_AIC_MAX_CPUS];
@@ -251,6 +250,8 @@ typedef struct _NTASI_AIC_CONTEXT {
     ULONG GicLineHookInstructions[2];
     ULONG PsciStartOriginalInstruction;
     ULONG PsciStartHookInstruction;
+    ULONG PsciWaitOriginalInstruction;
+    ULONG PsciWaitHookInstruction;
     volatile UCHAR *RegistrationAllowedAlias;
     ULONG RegistrationAllowedAliasOffset;
     PVOID DeferredOurs;
@@ -266,6 +267,7 @@ typedef struct _NTASI_AIC_CONTEXT {
     BOOLEAN GicLocalHookInstalled;
     BOOLEAN GicLineHookInstalled;
     BOOLEAN PsciStartHookInstalled;
+    BOOLEAN PsciWaitHookInstalled;
     BOOLEAN CarrierLineStateCaptured;
     /*
      * HalRequestClockInterrupt can request an architected processor-local

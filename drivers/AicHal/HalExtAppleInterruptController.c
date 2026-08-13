@@ -33,6 +33,8 @@
 #define NTASI_NT_26200_GIC3_SET_LINE_STATE_RVA UINT32_C(0x004ad0d0)
 #define NTASI_NT_26200_PSCI_START_HOOK_RVA UINT32_C(0x00a8c2bc)
 #define NTASI_NT_26200_PSCI_START_PROCESSOR_RVA UINT32_C(0x0047f8c8)
+#define NTASI_NT_26200_PSCI_WAIT_HOOK_RVA UINT32_C(0x00a8c31c)
+#define NTASI_NT_26200_PSCI_WAIT_PROCESSOR_RVA UINT32_C(0x0047f930)
 #define NTASI_NT_26200_INTERRUPT_REGISTRATION_ALLOWED_RVA                    \
     UINT32_C(0x00c03c30)
 #define NTASI_NT_26200_INTERRUPT_CONTROLLER_RVA UINT32_C(0x00c10368)
@@ -44,6 +46,7 @@
 #define NTASI_NT_26200_GIC3_LINE_ADRP UINT32_C(0xb0000009)
 #define NTASI_NT_26200_GIC3_LINE_ADD UINT32_C(0x91034129)
 #define NTASI_NT_26200_PSCI_START_BL UINT32_C(0x97e7cd83)
+#define NTASI_NT_26200_PSCI_WAIT_BL UINT32_C(0x97e7cd85)
 
 #define NTASI_REGISTER_CONTROLLER_SCAN_SIZE UINT32_C(0x3f0)
 #define NTASI_REGISTER_CONTROLLER_COUNT_SCAN_START UINT32_C(0x300)
@@ -282,6 +285,7 @@ typedef NTSTATUS (*NTASI_INITIALIZE_LOCAL)(PVOID, ULONG, ULONG, ULONG, ULONG,
 typedef PHYSICAL_ADDRESS (*NTASI_MM_GET_PHYSICAL_ADDRESS)(PVOID);
 typedef VOID (*NTASI_SWEEP_ICACHE_RANGE)(BOOLEAN, PVOID, SIZE_T);
 typedef NTSTATUS (*NTASI_START_PROCESSOR_PSCI)(ULONG, PVOID);
+typedef ULONG (*NTASI_WAIT_PROCESSOR_READY)(volatile UCHAR *, BOOLEAN);
 typedef NTSTATUS (*NTASI_SET_LINE_STATE)(PVOID, INTERRUPT_LINE *,
                                          INTERRUPT_LINE_STATE *);
 
@@ -302,9 +306,6 @@ static NTSTATUS NtasiGraftHighStandardLines(PNTASI_AIC_CONTEXT Context,
 static NTSTATUS NtasiParkAicController(PNTASI_AIC_CONTEXT Context,
                                       PVOID CarrierInternalData);
 static NTSTATUS NtasiRingFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu);
-static NTSTATUS NtasiWaitForProcessorLocalReady(
-    PNTASI_AIC_CONTEXT Context, ULONG ProcessorNumber);
-static NTSTATUS NtasiWaitForBspHandoff(PNTASI_AIC_CONTEXT Context);
 static BOOLEAN NtasiBeginFastIpiTransport(ULONG Cpu, ULONG RawEvent);
 static BOOLEAN NtasiCommitFastIpiTransport(ULONG Cpu, ULONG RawEvent);
 static BOOLEAN NtasiFinishFastIpiTransport(ULONG Cpu, ULONG RawEvent);
@@ -320,6 +321,8 @@ static NTSTATUS AppleAicDelayedGicInitializeLocalUnit(
     ULONG Unknown3, PULONG LocalUnitId);
 static NTSTATUS AppleAicDelayedPsciStartProcessor(ULONG ProcessorNumber,
                                                   PVOID StartContext);
+static ULONG AppleAicDelayedPsciWaitProcessorReady(volatile UCHAR *Ready,
+                                                   BOOLEAN ExtendedTimeout);
 
 typedef struct _NTASI_KERNEL_IDENTITY {
     ULONG TimeDateStamp;
@@ -1047,6 +1050,71 @@ NtasiSetPsciStartHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     Context->PsciStartHookInstalled = Install;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+NtasiSetPsciWaitHook(PNTASI_AIC_CONTEXT Context, BOOLEAN Install)
+{
+    volatile UCHAR *Site;
+    NTASI_MM_GET_PHYSICAL_ADDRESS GetPhysicalAddress;
+    NTASI_SWEEP_ICACHE_RANGE SweepIcacheRange;
+    PHYSICAL_ADDRESS Physical;
+    PHYSICAL_ADDRESS Page;
+    volatile UCHAR *Alias;
+    ULONG Offset;
+    ULONG Expected;
+    ULONG Value;
+
+    if (Context == NULL || Context->KernelBase == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Site = Context->KernelBase + NTASI_NT_26200_PSCI_WAIT_HOOK_RVA;
+    if (!Context->PsciWaitHookInstalled) {
+        if (!Install || NtasiReadU32(Site) != NTASI_NT_26200_PSCI_WAIT_BL) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        Context->PsciWaitOriginalInstruction = NTASI_NT_26200_PSCI_WAIT_BL;
+        Context->PsciWaitHookInstruction =
+            NtasiEncodeBl(Site, AppleAicDelayedPsciWaitProcessorReady);
+        if (Context->PsciWaitHookInstruction == 0) {
+            return STATUS_NOT_SUPPORTED;
+        }
+    } else if (Install) {
+        return STATUS_SUCCESS;
+    }
+
+    Expected = Install ? Context->PsciWaitOriginalInstruction
+                       : Context->PsciWaitHookInstruction;
+    Value = Install ? Context->PsciWaitHookInstruction
+                    : Context->PsciWaitOriginalInstruction;
+    if (NtasiReadU32(Site) != Expected) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    GetPhysicalAddress = (NTASI_MM_GET_PHYSICAL_ADDRESS)(ULONG_PTR)(
+        Context->KernelBase + NTASI_NT_26200_MM_GET_PHYSICAL_ADDRESS_RVA);
+    SweepIcacheRange = (NTASI_SWEEP_ICACHE_RANGE)(ULONG_PTR)(
+        Context->KernelBase + NTASI_NT_26200_SWEEP_ICACHE_RANGE_RVA);
+    Physical = GetPhysicalAddress((PVOID)Site);
+    if (Physical.QuadPart == 0) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Offset = (ULONG)(Physical.QuadPart & UINT64_C(0xfff));
+    Page.QuadPart = Physical.QuadPart & ~UINT64_C(0xfff);
+    Alias = (volatile UCHAR *)HalMapIoSpace(Page, UINT32_C(0x1000),
+                                            MmNonCached);
+    if (Alias == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Alias + Offset), Value);
+    KeMemoryBarrier();
+    HalUnmapIoSpace((PVOID)Alias, UINT32_C(0x1000));
+    SweepIcacheRange(FALSE, (PVOID)Site, sizeof(ULONG));
+    _InstructionSynchronizationBarrier();
+    if (NtasiReadU32(Site) != Value) {
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    Context->PsciWaitHookInstalled = Install;
     return STATUS_SUCCESS;
 }
 
@@ -2445,8 +2513,6 @@ AppleAicDelayedGicInitializeLocalUnit(PVOID InternalData,
 {
     PNTASI_AIC_CONTEXT Context = &gAic;
     NTASI_INITIALIZE_LOCAL InitializeLocal;
-    ULONG Expected;
-    ULONG Initialized;
     NTSTATUS Status;
 
     NTASI_QEMU_TRACE(UINT32_C(0xd5000000) |
@@ -2487,95 +2553,16 @@ AppleAicDelayedGicInitializeLocalUnit(PVOID InternalData,
             }
         }
     }
-    Initialized = (ULONG)InterlockedOr(
-                      &Context->InitializedProcessorMask,
-                      (LONG)(UINT32_C(1) << ProcessorNumber)) |
-                  (UINT32_C(1) << ProcessorNumber);
-    Expected = Context->ProcessorCount == 32
-        ? MAXULONG
-        : (UINT32_C(1) << Context->ProcessorCount) - 1;
-    if (Initialized == Expected) {
-        /*
-         * Hold the final AP at the same proven line-state boundary used by
-         * the original QEMU handoff, but never mutate Unit 0 from this AP's
-         * startup stack.  The BSP-side PSCI wrapper is already waiting for
-         * this bit; it performs the complete conversion and releases us only
-         * after InitializeIo succeeds.  This prevents the AP from racing
-         * three additional GIC line-state updates ahead of the BSP, which
-         * leaves Windows'
-         * cached clock vector acknowledging without reaching its ISR.
-         */
-        Status = NtasiWaitForBspHandoff(Context);
-    }
+    /*
+     * Publishing this bit is the AP's complete contribution to the deferred
+     * handoff.  Windows 11 26200 waits for this callback to return before its
+     * PSCI start routine returns to the BSP, so waiting here for the BSP-side
+     * conversion creates a lock inversion.  The BSP wrapper waits for this
+     * bit and remains the sole owner of the Unit-0 conversion.
+     */
+    (VOID)InterlockedOr(&Context->InitializedProcessorMask,
+                        (LONG)(UINT32_C(1) << ProcessorNumber));
     return Status;
-}
-
-static NTSTATUS
-NtasiWaitForProcessorLocalReady(PNTASI_AIC_CONTEXT Context,
-                                ULONG ProcessorNumber)
-{
-    ULONGLONG Frequency;
-    ULONGLONG Start;
-    ULONG ProcessorBit;
-
-    if (ProcessorNumber >= Context->ProcessorCount || ProcessorNumber >= 32) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    ProcessorBit = UINT32_C(1) << ProcessorNumber;
-    if (((ULONG)Context->InitializedProcessorMask & ProcessorBit) != 0) {
-        return STATUS_SUCCESS;
-    }
-
-    Frequency = _ReadStatusReg(ARM64_CNTFRQ_EL0);
-    if (Frequency == 0) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    Start = _ReadStatusReg(ARM64_CNTVCT_EL0);
-    NTASI_QEMU_TRACE(UINT32_C(0xdc000000) | ProcessorNumber);
-    do {
-        YieldProcessor();
-        KeMemoryBarrier();
-        if (((ULONG)Context->InitializedProcessorMask & ProcessorBit) != 0) {
-            NTASI_QEMU_TRACE(UINT32_C(0xdb000000) | ProcessorNumber);
-            return STATUS_SUCCESS;
-        }
-    } while (_ReadStatusReg(ARM64_CNTVCT_EL0) - Start <
-             Frequency * NTASI_AP_START_TIMEOUT_SECONDS);
-
-    NTASI_QEMU_TRACE(UINT32_C(0xda000000) | ProcessorNumber);
-    return STATUS_IO_TIMEOUT;
-}
-
-static NTSTATUS
-NtasiWaitForBspHandoff(PNTASI_AIC_CONTEXT Context)
-{
-    ULONGLONG Frequency;
-    ULONGLONG Start;
-
-    if (Context == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (Context->BspHandoffComplete) {
-        return STATUS_SUCCESS;
-    }
-    Frequency = _ReadStatusReg(ARM64_CNTFRQ_EL0);
-    if (Frequency == 0) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    Start = _ReadStatusReg(ARM64_CNTVCT_EL0);
-    NTASI_QEMU_TRACE(UINT32_C(0xd8000000));
-    do {
-        YieldProcessor();
-        KeMemoryBarrier();
-        if (Context->BspHandoffComplete) {
-            NTASI_QEMU_TRACE(UINT32_C(0xd8000001));
-            return STATUS_SUCCESS;
-        }
-    } while (_ReadStatusReg(ARM64_CNTVCT_EL0) - Start <
-             Frequency * NTASI_AP_START_TIMEOUT_SECONDS);
-
-    NTASI_QEMU_TRACE(UINT32_C(0xd80000ff));
-    return STATUS_IO_TIMEOUT;
 }
 
 static NTSTATUS
@@ -2584,8 +2571,6 @@ AppleAicDelayedPsciStartProcessor(ULONG ProcessorNumber, PVOID StartContext)
     PNTASI_AIC_CONTEXT Context = &gAic;
     NTASI_START_PROCESSOR_PSCI StartProcessor;
     volatile UCHAR *RegistrationAllowed;
-    ULONG Expected;
-    ULONGLONG SavedDaif;
     NTSTATUS Status;
 
     NTASI_QEMU_TRACE(UINT32_C(0xdd000000) |
@@ -2648,58 +2633,43 @@ AppleAicDelayedPsciStartProcessor(ULONG ProcessorNumber, PVOID StartContext)
     Status = StartProcessor(ProcessorNumber, StartContext);
     NTASI_QEMU_TRACE(UINT32_C(0xde000000) |
                      ((ULONG)Status & UINT32_C(0x00ffffff)));
-    if (!NT_SUCCESS(Status)) {
-        return Status;
+    return Status;
+}
+
+static ULONG
+AppleAicDelayedPsciWaitProcessorReady(volatile UCHAR *Ready,
+                                      BOOLEAN ExtendedTimeout)
+{
+    PNTASI_AIC_CONTEXT Context = &gAic;
+    NTASI_WAIT_PROCESSOR_READY WaitProcessorReady;
+    ULONGLONG SavedDaif;
+    NTSTATUS Status;
+    ULONG WaitResult;
+
+    WaitProcessorReady = (NTASI_WAIT_PROCESSOR_READY)(ULONG_PTR)(
+        Context->KernelBase + NTASI_NT_26200_PSCI_WAIT_PROCESSOR_RVA);
+    WaitResult = WaitProcessorReady(Ready, ExtendedTimeout);
+    if (WaitResult != 4) {
+        return WaitResult;
     }
+
     /*
-     * HalpInterruptStartProcessorPsci can return before the new processor has
-     * run its GIC local-unit callback.  Merely sampling the aggregate mask
-     * here therefore loses a race on the final AP: every wrapper can return
-     * before the last bit appears, leaving the carrier installed forever.
-     * Wait only for this invocation's AP callback.  The callback runs before
-     * KiInitializeKernel's release barrier, so it does not depend on the BSP
-     * completing the controller handoff.  Once this bit is visible, the last
-     * BSP wrapper can execute the deferred handoff without doing so on an AP
-     * whose KPCR/startup state is still changing.
-     */
-    Status = NtasiWaitForProcessorLocalReady(Context, ProcessorNumber);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
-    Expected = Context->ProcessorCount == 32
-        ? MAXULONG
-        : (UINT32_C(1) << Context->ProcessorCount) - 1;
-    if ((ULONG)Context->InitializedProcessorMask != Expected) {
-        return STATUS_SUCCESS;
-    }
-    /*
-     * The final AP is held in its local-unit callback, so Windows cannot
-     * mutate the cached timer mapping between observing the complete mask and
-     * converting Unit 0.  Perform the conversion on the BSP with IRQ/FIQ
-     * masked, then publish BspHandoffComplete to release that AP.  This
-     * preserves the validated early handoff boundary without running
-     * registration or InitializeIo on an AP whose KPCR/startup state is still
-     * in transition.
+     * Windows has observed the AP's post-local-unit ready byte. This is the
+     * first BSP-side point where converting Unit 0 cannot strand the AP and
+     * make the caller raise HAL_INITIALIZATION_FAILED subcode 0x203.
      */
     SavedDaif = _ReadStatusReg(NTASI_ARM64_DAIF);
     _WriteStatusReg(NTASI_ARM64_DAIF,
                     SavedDaif | NTASI_DAIF_IRQ_FIQ_MASK);
     _InstructionSynchronizationBarrier();
-    Status = NtasiSetPsciStartHook(Context, FALSE);
-    if (NT_SUCCESS(Status)) {
-        Status = NtasiTryFinishDeferredGicHandoff(Context);
-    }
-    if (NT_SUCCESS(Status)) {
-        if (!Context->CarrierRemoved || !Context->Initialized) {
-            Status = STATUS_DEVICE_CONFIGURATION_ERROR;
-        } else {
-            InterlockedExchange(&Context->BspHandoffComplete, 1);
-            KeMemoryBarrier();
-        }
+    Status = NtasiTryFinishDeferredGicHandoff(Context);
+    if (NT_SUCCESS(Status) && Context->HandoffStarted &&
+        (!Context->CarrierRemoved || !Context->Initialized)) {
+        Status = STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     _WriteStatusReg(NTASI_ARM64_DAIF, SavedDaif);
     _InstructionSynchronizationBarrier();
-    return Status;
+    return NT_SUCCESS(Status) ? WaitResult : 2;
 }
 
 /*
@@ -3779,10 +3749,7 @@ NtasiTryFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
                      (NtasiCurrentProcessor(Context) & UINT32_C(0xff)));
     NTASI_QEMU_TRACE(UINT32_C(0xd8000000) |
                      ((ULONG)*Context->ControllerCount & UINT32_C(0xffff)));
-    Status = NtasiSetGicLocalHook(Context, FALSE);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
-    }
+    /* Convert and initialize native AIC while IRQ/FIQ remain masked. */
     Status = NtasiFinishDeferredGicHandoff(Context);
     if (!NT_SUCCESS(Status)) {
         return Status;
@@ -5747,6 +5714,9 @@ NtasiRegisterAic(ULONG Handle,
         Status = NtasiSetPsciStartHook(&gAic, TRUE);
     }
     if (NT_SUCCESS(Status)) {
+        Status = NtasiSetPsciWaitHook(&gAic, TRUE);
+    }
+    if (NT_SUCCESS(Status)) {
         Status = NtasiPrepareRegistrationAllowedAlias(&gAic);
     }
     if (NT_SUCCESS(Status)) {
@@ -5761,6 +5731,9 @@ NtasiRegisterAic(ULONG Handle,
         NTASI_QEMU_TRACE(UINT32_C(0xe1000001));
         gAic.Registered = TRUE;
         return STATUS_SUCCESS;
+    }
+    if (gAic.PsciWaitHookInstalled) {
+        (void)NtasiSetPsciWaitHook(&gAic, FALSE);
     }
     if (gAic.PsciStartHookInstalled) {
         (void)NtasiSetPsciStartHook(&gAic, FALSE);

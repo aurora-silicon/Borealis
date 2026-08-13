@@ -317,6 +317,38 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertIn("(mpidr >> 8) & UINT64_C(0xff000000)", self.target_source)
         self.assertNotIn("*LocalUnitId = ProcessorNumber", self.local_unit)
 
+    def test_native_handoff_waits_for_windows_ap_ready_byte(self):
+        start_wrapper = function_body(
+            self.source,
+            "AppleAicDelayedPsciStartProcessor",
+            "AppleAicDelayedPsciWaitProcessorReady",
+        )
+        wait_start = self.source.index(
+            "\nAppleAicDelayedPsciWaitProcessorReady("
+        )
+        wait_end = self.source.index(
+            "\n/*\n * T6020 MSI-bank profile", wait_start
+        )
+        wait_wrapper = self.source[wait_start:wait_end]
+
+        self.assertIn(
+            "NTASI_NT_26200_PSCI_WAIT_HOOK_RVA UINT32_C(0x00a8c31c)",
+            self.source,
+        )
+        self.assertIn(
+            "NTASI_NT_26200_PSCI_WAIT_BL UINT32_C(0x97e7cd85)",
+            self.source,
+        )
+        self.assertNotIn("NtasiTryFinishDeferredGicHandoff", start_wrapper)
+        original_wait = wait_wrapper.index(
+            "WaitResult = WaitProcessorReady(Ready, ExtendedTimeout)"
+        )
+        ready_check = wait_wrapper.index("if (WaitResult != 4)")
+        handoff = wait_wrapper.index("NtasiTryFinishDeferredGicHandoff")
+        self.assertLess(original_wait, ready_check)
+        self.assertLess(ready_check, handoff)
+        self.assertIn("Status = NtasiSetPsciWaitHook(&gAic, TRUE)", self.source)
+
     def test_hardware_build_is_the_default(self):
         self.assertIn(
             "enable_aic_diagnostics=${NTASI_AIC_DIAGNOSTICS:-0}",
