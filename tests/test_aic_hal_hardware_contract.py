@@ -279,6 +279,11 @@ class AicHalHardwareContractTests(unittest.TestCase):
         cls.capture_carrier = function_body(
             cls.source,
             "NtasiCaptureCarrierLineState",
+            "NtasiRefreshCachedCarrierAliasStates",
+        )
+        cls.refresh_carrier_aliases = function_body(
+            cls.source,
+            "NtasiRefreshCachedCarrierAliasStates",
             "AppleAicCarrierSetLineState",
         )
         cls.replay_carrier = function_body(
@@ -306,6 +311,21 @@ class AicHalHardwareContractTests(unittest.TestCase):
         set_line_start = cls.source.index("\nAppleAicSetLineState(", eoi_start)
         cls.accept = cls.source[accept_start:eoi_start]
         cls.eoi = cls.source[eoi_start:set_line_start]
+        cls.request_interrupt = function_body(
+            cls.source,
+            "AppleAicRequestInterrupt",
+            "AppleAicStartProcessor",
+        )
+        finish_handoff_start = cls.source.index(
+            "\nstatic NTSTATUS NtasiFinishDeferredGicHandoff("
+        )
+        finish_handoff_end = cls.source.index(
+            "\nstatic NTSTATUS\nNtasiTryFinishDeferredGicHandoff(",
+            finish_handoff_start,
+        )
+        cls.finish_handoff = cls.source[
+            finish_handoff_start:finish_handoff_end
+        ]
 
     def test_local_unit_id_is_compact_mpidr_not_logical_index(self):
         self.assertIn("Mpidr = _ReadStatusReg", self.local_unit)
@@ -518,6 +538,79 @@ class AicHalHardwareContractTests(unittest.TestCase):
             "&Context->PendingLocalRequestMask[Cpu]",
             self.rearm_pending,
         )
+
+    def test_native_handoff_reuses_windows_initialized_ipi_lines(self):
+        self.assertIn(
+            "*SelectedIpiLines = CachedIpiLines", self.finish_handoff
+        )
+        self.assertNotIn(
+            "*SelectedIpiLines = AicIpiLines", self.finish_handoff
+        )
+        self.assertIn(
+            "if (Type != InterruptLineProcessorLocal)", self.finish_handoff
+        )
+        self.assertIn("MovedLineCount != 1", self.finish_handoff)
+        self.assertIn(
+            "NTASI_NT_26200_CARRIER_IPI_MIN + IpiClass", self.accept
+        )
+        self.assertIn("Context->CarrierRemoved", self.accept)
+        self.assertIn(
+            "IpiClass = FlatIrq - NTASI_NT_26200_CARRIER_IPI_MIN",
+            self.request_interrupt,
+        )
+        self.assertIn(
+            "FlatIrq < NTASI_NT_26200_CARRIER_IPI_MIN +",
+            self.request_interrupt,
+        )
+
+    def test_late_pnp_alias_state_is_reconciled_from_carrier_cache(self):
+        self.assertNotIn("gNtasiCarrierStandardStateMin", self.source)
+        self.assertIn(
+            "NTASI_REGISTERED_LINE_STATE_FIRST_OFFSET", self.finish_handoff
+        )
+        self.assertIn(
+            "sizeof(INTERRUPT_LINE_STATE)", self.finish_handoff
+        )
+        self.assertIn(
+            "gNtasiCarrierStandardStates", self.finish_handoff
+        )
+        self.assertIn(
+            "Context->Layout.aliases.entries[Index]",
+            self.refresh_carrier_aliases,
+        )
+        self.assertIn(
+            "Alias->published_gsiv", self.refresh_carrier_aliases
+        )
+        self.assertIn(
+            "Alias->physical_irq", self.refresh_carrier_aliases
+        )
+        self.assertGreaterEqual(
+            self.refresh_carrier_aliases.count(
+                "NTASI_NT_26200_CARRIER_STANDARD_MIN"
+            ),
+            2,
+        )
+        self.assertIn(
+            "HighMin - NTASI_NT_26200_CARRIER_STANDARD_MIN",
+            self.finish_handoff,
+        )
+        self.assertIn(
+            "NtasiCaptureCarrierLineState(Context, &Line, &State)",
+            self.refresh_carrier_aliases,
+        )
+        refresh = self.set_priority.index(
+            "NtasiRefreshCachedCarrierAliasStates(Context)"
+        )
+        early_return = self.set_priority.index(
+            "if (OldPriority == NewPriority)"
+        )
+        self.assertLess(refresh, early_return)
+
+        accept_refresh = self.accept.index(
+            "NtasiRefreshCachedCarrierAliasStates(Context)"
+        )
+        event_read = self.accept.index("READ_REGISTER_ULONG(Event)")
+        self.assertLess(accept_refresh, event_read)
 
     def test_retry_finds_an_ipi_below_a_nested_hardware_token(self):
         raw_ipi = 0x01020004
