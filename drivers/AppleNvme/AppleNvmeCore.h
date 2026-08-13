@@ -161,6 +161,14 @@ enum ntasi_ans_pmgr_power_status {
      * rather than both looking like an indistinguishable success.
      */
     NTASI_ANS_PMGR_POWER_OK_ALREADY_ACTIVE = 1,
+    /*
+     * The SoC layout marks this domain ABSENT or ADVISORY, so the sequence
+     * stepped over it without reading or writing a register.  Distinct from
+     * ALREADY_ACTIVE because "we chose not to touch it" and "we looked and it
+     * was on" are different claims, and on T8142 the advisory domain is
+     * measurably NOT on.
+     */
+    NTASI_ANS_PMGR_POWER_OK_SKIPPED = 2,
     NTASI_ANS_PMGR_POWER_ERR_ARGUMENT = -20,
     NTASI_ANS_PMGR_POWER_ERR_TIMEOUT = -21,
 };
@@ -236,6 +244,88 @@ enum ntasi_ans_pmgr_domain_id {
 #define NTASI_ANS_PMGR_OFFSET_APCIE_ST1_SYS UINT64_C(0x410)
 #define NTASI_ANS_PMGR_WORD_SIZE            UINT64_C(4)
 
+/*
+ * ------------------------------------------------------------------
+ * T8142 (M5, J813) -- A SECOND SoC, AND WHY THE LAYOUT HAD TO BECOME DATA.
+ * ------------------------------------------------------------------
+ *
+ * Everything above is T602x.  It was written as compile-time constants with
+ * ntasi_ans_pmgr_validate_layout() hard-comparing against
+ * NTASI_ANS_PMGR_T602X_EAST_BASE, which made "wrong SoC" and "wrong address"
+ * the same rejection.  On T8142 that is a false negative: the addresses are
+ * right, they simply belong to a different die.  MEASURED 2026-08-12 from
+ * Mu's own live-ADT walk on this J813, printed on the UART before Windows
+ * starts:
+ *
+ *   ASC/cpu aperture 0x481600000  (vs T602x 0x347400000)
+ *   nvme 0x485CC0000, sart 0x485C50000
+ *   PMGR "ANS"          @0x380700300 = 0x0F0020FF  actual=0xF target=0xF
+ *   PMGR "APCIE_ST"     @0x380700410 = 0x000002FF  actual=0xF target=0xF
+ *   PMGR "APCIE_SYS_ST" @0x380700520 = 0x1000030F  actual=0x0 target=0xF
+ *   (no APCIE_ST1_SYS on this SoC)
+ *
+ * All three live in the SAME 4 KiB page, 0x380700000, which is `pmgr` reg
+ * tuple 0 -- not a separate pmgr_east die block as on T602x.  T8142 also
+ * dropped the ADT `ps-regs` table for `ps-groups`, which is why Mu resolves
+ * only three of the four ANS domain names here (the "ANS2"/"APCIE_ST_SYS"
+ * spellings do not exist; "ANS"/"APCIE_SYS_ST" do).
+ *
+ * APCIE_SYS_ST IS DELIBERATELY NOT REQUIRED.  It reads PS_ACTUAL 0 with
+ * PS_TARGET already 0xF, so a power-on write would set the target it already
+ * has and then poll to a timeout.  It is not a missing bring-up step: Mu's
+ * own AppleANS DXE completes every stage and reports "namespace 1 ready:
+ * 122138133 blocks x 4096 bytes" with this domain in exactly that state, on
+ * the same boot the values above were captured.  So it is ADVISORY -- read,
+ * recorded and printed, never written, never fatal.
+ */
+#define NTASI_ANS_T8142_ASC_BASE                  UINT64_C(0x481600000)
+#define NTASI_ANS_PMGR_T8142_BASE                 UINT64_C(0x380700000)
+#define NTASI_ANS_PMGR_T8142_OFFSET_ANS2          UINT64_C(0x300)
+#define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST      UINT64_C(0x410)
+#define NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST_SYS  UINT64_C(0x520)
+
+/*
+ * What this driver is allowed to do with a domain, per SoC.
+ *
+ * ABSENT   -- the SoC has no such domain.  Its address must be 0; nothing
+ *             reads it, nothing writes it, and validate_layout treats a
+ *             non-zero address for it as a layout error rather than
+ *             silently trusting a word nobody can identify.
+ * ADVISORY -- the word exists and is read into the preflight record, but the
+ *             bring-up sequence never writes it and never fails on it.
+ * REQUIRED -- part of the dependency chain; powered on parent-first, and a
+ *             failure stops the sequence before any later domain is touched.
+ */
+enum ntasi_ans_pmgr_domain_policy {
+    NTASI_ANS_PMGR_POLICY_ABSENT = 0,
+    NTASI_ANS_PMGR_POLICY_ADVISORY = 1,
+    NTASI_ANS_PMGR_POLICY_REQUIRED = 2,
+};
+
+/*
+ * A SoC's ANS PMGR geometry, selected by the one piece of SoC identity the
+ * driver always has before it touches anything: the ASC aperture firmware
+ * published in _CRS.  `offset` and `policy` are indexed by
+ * enum ntasi_ans_pmgr_domain_id, NOT by sequence position.
+ */
+struct ntasi_ans_pmgr_soc_layout {
+    const char *name;
+    uint64_t asc_base;
+    uint64_t block_base;
+    uint64_t offset[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    uint8_t policy[NTASI_ANS_PMGR_DOMAIN_COUNT];
+};
+
+/*
+ * Resolve the SoC layout from the ASC aperture, or NULL for an ASC base this
+ * driver has never measured.  NULL is the honest answer and the caller must
+ * treat it as "no PMGR word may be read or written here" -- deriving an
+ * address from another SoC's constants is precisely the failure this gate
+ * exists to prevent.
+ */
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base);
+
 struct ntasi_ans_pmgr_domain_step {
     enum ntasi_ans_pmgr_domain_id domain;
     /* ACPI _CRS ACCESS_RANGE index, per Mu AcpiPlatform.c's documented ABI. */
@@ -277,9 +367,15 @@ enum ntasi_ans_pmgr_layout_status {
  *
  * `addresses` is indexed by enum ntasi_ans_pmgr_domain_id.
  * On failure, *failed_step (if non-NULL) receives the offending index.
+ *
+ * `soc` names which SoC's geometry the addresses are being judged against and
+ * must not be NULL -- see ntasi_ans_pmgr_soc_for_asc_base().  A domain the
+ * layout marks ABSENT must have address 0 and is otherwise skipped; every
+ * other domain must be exactly soc->block_base + soc->offset[domain].
  */
 int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
                                    unsigned int count,
+                                   const struct ntasi_ans_pmgr_soc_layout *soc,
                                    unsigned int *failed_step);
 
 struct ntasi_ans_pmgr_sequence_ops {
@@ -293,14 +389,20 @@ struct ntasi_ans_pmgr_sequence_ops {
 };
 
 /*
- * Power on every domain in ntasi_ans_pmgr_power_sequence order, stopping at
- * the first failure and never touching a later domain.  Returns
+ * Power on every REQUIRED domain in ntasi_ans_pmgr_power_sequence order,
+ * stopping at the first failure and never touching a later domain.  Returns
  * NTASI_ANS_PMGR_POWER_OK (or the argument error), and on failure returns
  * the failing domain's status with *failed_step set to its table index.
+ *
+ * Domains the SoC layout marks ABSENT or ADVISORY are stepped over: their
+ * `done` hook still fires, with NTASI_ANS_PMGR_POWER_OK_SKIPPED, so the log
+ * records the decision rather than leaving a silent gap in the sequence.
+ * `soc` must not be NULL.
  */
 int ntasi_ans_pmgr_power_on_sequence(
     const struct ntasi_ans_pmgr_reset_ops *ops,
     const struct ntasi_ans_pmgr_sequence_ops *sequence_ops,
+    const struct ntasi_ans_pmgr_soc_layout *soc,
     void *context, uint32_t poll_limit, unsigned int *failed_step);
 
 uint32_t ntasi_ans_pmgr_disable_value(uint32_t current);

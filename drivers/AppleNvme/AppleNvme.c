@@ -892,7 +892,9 @@ PmgrSequenceDone(void *Context,
             Status == NTASI_ANS_PMGR_POWER_OK_ALREADY_ACTIVE ?
                 "already-active, no write issued" :
                 (Status == NTASI_ANS_PMGR_POWER_OK ? "powered on" :
-                                                     "FAILED"));
+                 (Status == NTASI_ANS_PMGR_POWER_OK_SKIPPED ?
+                    "skipped -- absent or advisory on this SoC, not touched" :
+                    "FAILED")));
 }
 
 /*
@@ -2236,13 +2238,17 @@ StartHardware(
         stageCode = AppleNvmeStartPmgrPreflight;
         status = APPLE_NVME_PMGR_STATUS_NO_WORDS;
         ANS_LOG("FATAL PMGR bring-up IMPOSSIBLE: no _CRS resources and no "
-                "derived page (derive-status=%lu).  There is no PMGR word to "
-                "read, so no ANS domain can be PROVEN powered -- refusing to "
-                "issue ASC/SART/NVMe MMIO.  That load is a synchronous "
-                "external abort on an unpowered domain, which kills the boot "
-                "and writes no record; failing the adapter here at least "
-                "leaves one\n",
-                Adapter->Ans2DeriveStatus);
+                "derived page (derive-status=%lu, soc=%s, asc=%08llx%08llx).  "
+                "There is no PMGR word to read, so no ANS domain can be "
+                "PROVEN powered -- refusing to issue ASC/SART/NVMe MMIO.  "
+                "That load is a synchronous external abort on an unpowered "
+                "domain, which kills the boot and writes no record; failing "
+                "the adapter here at least leaves one\n",
+                Adapter->Ans2DeriveStatus,
+                Adapter->PmgrSoc != NULL ? Adapter->PmgrSoc->name :
+                    "UNKNOWN -- add a row to ntasi_ans_pmgr_soc_layouts[]",
+                (ULONGLONG)(Adapter->AscAperturePhysical >> 32),
+                (ULONGLONG)(Adapter->AscAperturePhysical & 0xffffffffu));
         goto Fail;
     } else if (Adapter->Profile == AppleNvmeProfileModernSart3) {
         static const struct ntasi_ans_pmgr_sequence_ops pmgrSequenceOps = {
@@ -2265,26 +2271,48 @@ StartHardware(
          */
         stage = "PMGR-resource-validate";
         stageCode = AppleNvmeStartPmgrValidate;
+        /*
+         * REACHABLE ONLY VIA _CRS, AND IT MUST NOT DEREFERENCE NULL.
+         *
+         * The derived path cannot get here without a layout -- the derivation
+         * is gated on one.  The _CRS path can: firmware may hand over four
+         * well-formed PMGR addresses on an ASC aperture this driver has never
+         * measured.  There is then nothing to judge them against, so refuse
+         * before the diagnostics (which quote soc->block_base and soc->name)
+         * run at all.
+         */
+        if (Adapter->PmgrSoc == NULL) {
+            Adapter->PmgrPreflightStatus = AppleNvmePmgrPreflightNoWords;
+            Adapter->PmgrPreflightFailedDomain = APPLE_NVME_PMGR_DOMAIN_COUNT;
+            status = APPLE_NVME_PMGR_STATUS_NO_WORDS;
+            ANS_LOG("FATAL PMGR layout unjudgeable: firmware published PMGR "
+                    "words but ASC aperture %08llx%08llx matches no SoC layout "
+                    "this driver has measured, so no address can be proven to "
+                    "be an ANS domain word.  Add a row to "
+                    "ntasi_ans_pmgr_soc_layouts[]\n",
+                    (ULONGLONG)(Adapter->AscAperturePhysical >> 32),
+                    (ULONGLONG)(Adapter->AscAperturePhysical & 0xffffffffu));
+            goto Fail;
+        }
         status = ntasi_ans_pmgr_validate_layout(
             Adapter->PmgrPowerPhysical, APPLE_NVME_PMGR_DOMAIN_COUNT,
-            &failedStep);
+            Adapter->PmgrSoc, &failedStep);
         if (status != NTASI_ANS_PMGR_LAYOUT_OK) {
+            ULONGLONG expected = Adapter->PmgrSoc->block_base +
+                (failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
+                 Adapter->PmgrSoc->offset[
+                     ntasi_ans_pmgr_power_sequence[failedStep].domain] : 0);
+
             ANS_LOG("FATAL PMGR resource layout rejected: status=%d step=%u "
                     "domain=%s expected=%08llx%08llx actual=%08llx%08llx -- "
-                    "firmware _CRS does not describe the T602x pmgr_east "
-                    "ANS domains; refusing to write any PMGR word\n",
+                    "the addresses do not describe the %s pmgr ANS domains; "
+                    "refusing to write any PMGR word\n",
                     status, failedStep,
                     failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
                         ntasi_ans_pmgr_power_sequence[failedStep].adt_name :
                         "n/a",
-                    (ULONGLONG)((NTASI_ANS_PMGR_T602X_EAST_BASE +
-                        (failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
-                         ntasi_ans_pmgr_power_sequence[failedStep].block_offset
-                         : 0)) >> 32),
-                    (ULONGLONG)((NTASI_ANS_PMGR_T602X_EAST_BASE +
-                        (failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
-                         ntasi_ans_pmgr_power_sequence[failedStep].block_offset
-                         : 0)) & 0xffffffffu),
+                    (ULONGLONG)(expected >> 32),
+                    (ULONGLONG)(expected & 0xffffffffu),
                     (ULONGLONG)(failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
                         Adapter->PmgrPowerPhysical[
                             ntasi_ans_pmgr_power_sequence[failedStep].domain]
@@ -2292,12 +2320,15 @@ StartHardware(
                     (ULONGLONG)(failedStep < APPLE_NVME_PMGR_DOMAIN_COUNT ?
                         Adapter->PmgrPowerPhysical[
                             ntasi_ans_pmgr_power_sequence[failedStep].domain]
-                            & 0xffffffffu : 0));
+                            & 0xffffffffu : 0),
+                    Adapter->PmgrSoc->name);
             goto Fail;
         }
-        /* The four words are provably the pmgr_east ANS domain words. */
+        /* The words are provably this SoC's ANS domain words. */
         Adapter->PmgrLayoutValidated = TRUE;
-        /* ... and THAT is what licenses writing all four, not just ANS2. */
+        /* ... and THAT is what licenses writing the required ones, not just
+         * ANS2.  Domains the SoC marks ABSENT or ADVISORY are never written
+         * regardless -- see ntasi_ans_pmgr_power_on_sequence(). */
         Adapter->PmgrAllDomainsValidated = TRUE;
 
         /*
@@ -2332,8 +2363,8 @@ StartHardware(
         stage = "PMGR-power-on-sequence";
         stageCode = AppleNvmeStartPmgrSequence;
         status = ntasi_ans_pmgr_power_on_sequence(
-            &pmgrResetOps, &pmgrSequenceOps, pmgr, APPLE_NVME_POLL_LIMIT,
-            &failedStep);
+            &pmgrResetOps, &pmgrSequenceOps, Adapter->PmgrSoc, pmgr,
+            APPLE_NVME_POLL_LIMIT, &failedStep);
         if (status != NTASI_ANS_PMGR_POWER_OK) {
             stageCode = PmgrStageCodeForStep(failedStep);
             Adapter->PmgrPreflightStatus = AppleNvmePmgrPreflightPowerOnFailed;
@@ -3399,12 +3430,22 @@ MapResources(
      * inputs it judged are published alongside it, because a verdict without
      * its inputs is one more boot.
      */
-    Adapter->Ans2DerivedPhysical =
-        NTASI_ANS_PMGR_T602X_EAST_BASE + NTASI_ANS_PMGR_OFFSET_ANS2;
+    /*
+     * WHICH SoC IS THIS?  Resolved from the ASC aperture firmware published,
+     * which is the only SoC identity available before anything is mapped.  A
+     * NULL layout is not a soft failure: it means every PMGR address this
+     * driver could compute would come from another machine's constants.
+     */
+    Adapter->PmgrSoc =
+        ntasi_ans_pmgr_soc_for_asc_base(Adapter->AscAperturePhysical);
+    if (Adapter->PmgrSoc != NULL)
+        Adapter->Ans2DerivedPhysical =
+            Adapter->PmgrSoc->block_base +
+            Adapter->PmgrSoc->offset[NTASI_ANS_PMGR_DOMAIN_ANS2];
     /*
      * The derivation and the domain table must not be able to drift apart:
-     * ANS2's table entry is the single source of the offset, and this is the
-     * address that entry describes.
+     * ANS2's table entry is the single source of the T602x offset, and the
+     * layout row for T602x must describe the same word.
      */
     NT_ASSERT(ntasi_ans_pmgr_power_sequence[NTASI_ANS_PMGR_DOMAIN_ANS2]
                   .block_offset == NTASI_ANS_PMGR_OFFSET_ANS2);
@@ -3412,17 +3453,20 @@ MapResources(
         Adapter->Ans2DeriveStatus = AppleNvmeAns2DeriveWrongProfile;
     } else if (Adapter->PmgrResourcesPresent) {
         Adapter->Ans2DeriveStatus = AppleNvmeAns2DeriveUsedCrs;
-    } else if (Adapter->AscAperturePhysical != NTASI_ANS_T602X_ASC_BASE) {
+    } else if (Adapter->PmgrSoc == NULL) {
         Adapter->Ans2DeriveStatus = AppleNvmeAns2DeriveWrongSoc;
         ANS_LOG("PMGR ps_ans2 NOT derived (status=%lu wrong-soc): ASC aperture "
-                "%08llx%08llx is not the T602x ANS base %08llx%08llx, so the "
-                "compiled-in pmgr_east address cannot be assumed to describe "
-                "this SoC.  A halted coprocessor cannot be restarted here\n",
+                "%08llx%08llx matches no SoC layout this driver has measured "
+                "(known: T602x %08llx%08llx, T8142 %08llx%08llx), so no "
+                "pmgr block address can be assumed to describe this SoC.  A "
+                "halted coprocessor cannot be restarted here\n",
                 Adapter->Ans2DeriveStatus,
                 (ULONGLONG)(Adapter->AscAperturePhysical >> 32),
                 (ULONGLONG)(Adapter->AscAperturePhysical & 0xffffffffu),
                 (ULONGLONG)(NTASI_ANS_T602X_ASC_BASE >> 32),
-                (ULONGLONG)(NTASI_ANS_T602X_ASC_BASE & 0xffffffffu));
+                (ULONGLONG)(NTASI_ANS_T602X_ASC_BASE & 0xffffffffu),
+                (ULONGLONG)(NTASI_ANS_T8142_ASC_BASE >> 32),
+                (ULONGLONG)(NTASI_ANS_T8142_ASC_BASE & 0xffffffffu));
     } else {
         STOR_PHYSICAL_ADDRESS pagePhysical;
 
@@ -3446,7 +3490,7 @@ MapResources(
          * four ANS domain words for free -- read-only evidence for whether a
          * parent domain is the thing holding ANS2 down.
          */
-        Adapter->PmgrPagePhysical = NTASI_ANS_PMGR_T602X_EAST_BASE;
+        Adapter->PmgrPagePhysical = Adapter->PmgrSoc->block_base;
         NT_ASSERT((Adapter->PmgrPagePhysical &
                    (APPLE_NVME_PMGR_PAGE_SIZE - 1u)) == 0);
         pagePhysical.QuadPart = (LONGLONG)Adapter->PmgrPagePhysical;
@@ -3500,21 +3544,28 @@ MapResources(
                 Adapter->PmgrDeriveFlags |=
                     APPLE_NVME_PMGR_DERIVE_MAPPED_BY_MM;
             /*
-             * Index the page from the domain table, which is the single source
-             * of the offsets.  All four are resolved; only ANS2 is ever
-             * written (PmgrResetWrite32 refuses the rest outright).
+             * Index the page from the SELECTED SoC layout, which is the single
+             * source of the offsets.  Every domain the SoC has is resolved;
+             * only ANS2 is ever written (PmgrResetWrite32 refuses the rest
+             * outright).  A domain the SoC does not have stays NULL/0 so that
+             * validate_layout sees the absence it requires and nothing can
+             * dereference a word that does not exist.
              */
             for (ULONG index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT;
                  ++index) {
                 const struct ntasi_ans_pmgr_domain_step *step =
                     &ntasi_ans_pmgr_power_sequence[index];
+                ULONGLONG offset = Adapter->PmgrSoc->offset[step->domain];
 
+                if (Adapter->PmgrSoc->policy[step->domain] ==
+                    NTASI_ANS_PMGR_POLICY_ABSENT)
+                    continue;
                 Adapter->PmgrPowerBase[step->domain] =
-                    Adapter->PmgrPageBase + step->block_offset;
+                    Adapter->PmgrPageBase + offset;
                 Adapter->PmgrPowerLength[step->domain] =
                     APPLE_NVME_PMGR_RESET_REQUIRED;
                 Adapter->PmgrPowerPhysical[step->domain] =
-                    Adapter->PmgrPagePhysical + step->block_offset;
+                    Adapter->PmgrPagePhysical + offset;
             }
             /*
              * THE OFFSET, PROVEN RATHER THAN ASSUMED.  If the low 12 bits of
@@ -3524,7 +3575,8 @@ MapResources(
             Adapter->PmgrAns2VaOffset = (ULONG)
                 ((ULONG_PTR)Adapter->PmgrPowerBase[NTASI_ANS_PMGR_DOMAIN_ANS2] &
                  (APPLE_NVME_PMGR_PAGE_SIZE - 1u));
-            if (Adapter->PmgrAns2VaOffset == NTASI_ANS_PMGR_OFFSET_ANS2)
+            if (Adapter->PmgrAns2VaOffset ==
+                Adapter->PmgrSoc->offset[NTASI_ANS_PMGR_DOMAIN_ANS2])
                 Adapter->PmgrDeriveFlags |=
                     APPLE_NVME_PMGR_DERIVE_VA_OFFSET_OK;
             Adapter->PmgrAns2Derived = TRUE;
@@ -3536,9 +3588,10 @@ MapResources(
              * gate may open.
              */
             Adapter->PmgrLayoutValidated = TRUE;
-            ANS_LOG("PMGR pmgr_east page DERIVED at %08llx%08llx via %s "
+            ANS_LOG("PMGR %s pmgr page DERIVED at %08llx%08llx via %s "
                     "(status=%lu): ps_ans2 at VA offset %03lx (expected %03lx, "
                     "%s); all %lu ANS domain words readable, ANS2 writable\n",
+                    Adapter->PmgrSoc->name,
                     (ULONGLONG)(Adapter->PmgrPagePhysical >> 32),
                     (ULONGLONG)(Adapter->PmgrPagePhysical & 0xffffffffu),
                     Adapter->PmgrAns2MappedByMm ?
@@ -3716,6 +3769,7 @@ UnmapResources(
     }
     Adapter->PmgrAns2MappedByMm = FALSE;
     Adapter->PmgrAns2Derived = FALSE;
+    Adapter->PmgrSoc = NULL;
     Adapter->PmgrDeriveFlags = 0;
     Adapter->PmgrPagePhysical = 0;
     Adapter->CpuBase = NULL;

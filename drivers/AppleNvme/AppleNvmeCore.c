@@ -112,8 +112,78 @@ const struct ntasi_ans_pmgr_domain_step
      NTASI_ANS_PMGR_OFFSET_APCIE_ST1_SYS, "APCIE_ST1_SYS"},
 };
 
+/*
+ * The measured SoC geometries.  Adding a machine means adding a row here and
+ * a test, not editing arithmetic -- which is the whole point of the change
+ * that introduced this table (see the T8142 comment in AppleNvmeCore.h).
+ *
+ * The T602x row must agree with the compile-time constants the rest of this
+ * file and its tests still reference; ntasi_ans_pmgr_soc_layout_selfcheck()
+ * proves that rather than leaving it to review.
+ */
+static const struct ntasi_ans_pmgr_soc_layout ntasi_ans_pmgr_soc_layouts[] = {
+    {
+        "T602x", NTASI_ANS_T602X_ASC_BASE, NTASI_ANS_PMGR_T602X_EAST_BASE,
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_OFFSET_APCIE_ST,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_OFFSET_ANS2,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_OFFSET_APCIE_ST_SYS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
+                NTASI_ANS_PMGR_OFFSET_APCIE_ST1_SYS,
+        },
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
+                NTASI_ANS_PMGR_POLICY_REQUIRED,
+        },
+    },
+    {
+        "T8142", NTASI_ANS_T8142_ASC_BASE, NTASI_ANS_PMGR_T8142_BASE,
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] =
+                NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_T8142_OFFSET_ANS2,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_T8142_OFFSET_APCIE_ST_SYS,
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] = 0,
+        },
+        {
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            [NTASI_ANS_PMGR_DOMAIN_ANS2] = NTASI_ANS_PMGR_POLICY_REQUIRED,
+            /* Reads PS_ACTUAL 0 with PS_TARGET already 0xF; Mu's ANS DXE
+             * completes bring-up anyway.  Observed, never written. */
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] =
+                NTASI_ANS_PMGR_POLICY_ADVISORY,
+            /* No such domain on this SoC. */
+            [NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
+                NTASI_ANS_PMGR_POLICY_ABSENT,
+        },
+    },
+};
+
+const struct ntasi_ans_pmgr_soc_layout *
+ntasi_ans_pmgr_soc_for_asc_base(uint64_t asc_base)
+{
+    unsigned int index;
+
+    if (asc_base == 0)
+        return NULL;
+    for (index = 0;
+         index < sizeof(ntasi_ans_pmgr_soc_layouts) /
+                 sizeof(ntasi_ans_pmgr_soc_layouts[0]);
+         ++index)
+        if (ntasi_ans_pmgr_soc_layouts[index].asc_base == asc_base)
+            return &ntasi_ans_pmgr_soc_layouts[index];
+    return NULL;
+}
+
 int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
                                    unsigned int count,
+                                   const struct ntasi_ans_pmgr_soc_layout *soc,
                                    unsigned int *failed_step)
 {
     unsigned int index;
@@ -121,7 +191,8 @@ int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
 
     if (failed_step != NULL)
         *failed_step = 0;
-    if (addresses == NULL || count != NTASI_ANS_PMGR_DOMAIN_COUNT)
+    if (addresses == NULL || soc == NULL ||
+        count != NTASI_ANS_PMGR_DOMAIN_COUNT)
         return NTASI_ANS_PMGR_LAYOUT_ERR_ARGUMENT;
 
     for (index = 0; index < count; ++index) {
@@ -131,6 +202,16 @@ int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
 
         if (failed_step != NULL)
             *failed_step = index;
+        /*
+         * A domain this SoC does not have must be absent, not plausible.  An
+         * address here means the caller resolved something it cannot name, and
+         * the whole purpose of this function is to refuse exactly that.
+         */
+        if (soc->policy[step->domain] == NTASI_ANS_PMGR_POLICY_ABSENT) {
+            if (address != 0)
+                return NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK;
+            continue;
+        }
         if (address == 0 ||
             (address & (NTASI_ANS_PMGR_WORD_SIZE - 1u)) != 0)
             return NTASI_ANS_PMGR_LAYOUT_ERR_ALIGNMENT;
@@ -139,15 +220,21 @@ int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
          * ntasi_ans_pmgr_validate_layout() comment in the header: the wrong
          * base makes these offsets land on always-on DRAM controller
          * power-state registers, so "close enough" is not acceptable here.
+         * The base is now the SELECTED SoC's, so a T602x address on a T8142
+         * (and the reverse) fails here instead of being waved through.
          */
-        if ((address & ~UINT64_C(0xffff)) != NTASI_ANS_PMGR_T602X_EAST_BASE)
+        if ((address & ~UINT64_C(0xffff)) != soc->block_base)
             return NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK;
-        if ((address - NTASI_ANS_PMGR_T602X_EAST_BASE) != step->block_offset)
+        if ((address - soc->block_base) != soc->offset[step->domain])
             return NTASI_ANS_PMGR_LAYOUT_ERR_OFFSET;
-        for (other = 0; other < index; ++other)
-            if (addresses[ntasi_ans_pmgr_power_sequence[other].domain] ==
-                address)
+        for (other = 0; other < index; ++other) {
+            enum ntasi_ans_pmgr_domain_id prior =
+                ntasi_ans_pmgr_power_sequence[other].domain;
+
+            if (soc->policy[prior] != NTASI_ANS_PMGR_POLICY_ABSENT &&
+                addresses[prior] == address)
                 return NTASI_ANS_PMGR_LAYOUT_ERR_DUPLICATE;
+        }
     }
     if (failed_step != NULL)
         *failed_step = count;
@@ -157,13 +244,14 @@ int ntasi_ans_pmgr_validate_layout(const uint64_t *addresses,
 int ntasi_ans_pmgr_power_on_sequence(
     const struct ntasi_ans_pmgr_reset_ops *ops,
     const struct ntasi_ans_pmgr_sequence_ops *sequence_ops,
+    const struct ntasi_ans_pmgr_soc_layout *soc,
     void *context, uint32_t poll_limit, unsigned int *failed_step)
 {
     unsigned int index;
 
     if (failed_step != NULL)
         *failed_step = 0;
-    if (ops == NULL || sequence_ops == NULL ||
+    if (ops == NULL || sequence_ops == NULL || soc == NULL ||
         sequence_ops->domain == NULL || poll_limit == 0)
         return NTASI_ANS_PMGR_POWER_ERR_ARGUMENT;
 
@@ -175,6 +263,18 @@ int ntasi_ans_pmgr_power_on_sequence(
 
         if (failed_step != NULL)
             *failed_step = index;
+        /*
+         * Step over what this SoC does not have or does not need, BEFORE
+         * resolving the opaque -- an absent domain has no mapped word, so
+         * sequence_ops->domain() would return NULL and be indistinguishable
+         * from a real resolution failure.
+         */
+        if (soc->policy[step->domain] != NTASI_ANS_PMGR_POLICY_REQUIRED) {
+            if (sequence_ops->done != NULL)
+                sequence_ops->done(context, step,
+                                   NTASI_ANS_PMGR_POWER_OK_SKIPPED);
+            continue;
+        }
         opaque = sequence_ops->domain(context, step->domain);
         if (opaque == NULL)
             return NTASI_ANS_PMGR_POWER_ERR_ARGUMENT;

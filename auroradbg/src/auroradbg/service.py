@@ -512,6 +512,8 @@ class AuroraService:
                 mu_artifacts=mu_artifacts,
                 winpe_image=winpe_image,
                 winpe_image_sha256=winpe_image_sha256,
+                m1n1_script=params.get("m1n1_script"),
+                no_m1n1_script=params.get("no_m1n1_script", False),
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
                 usb4_left=params.get("usb4_left", False),
@@ -540,6 +542,8 @@ class AuroraService:
                 mu_artifacts=mu_artifacts,
                 winpe_image=winpe_image,
                 winpe_image_sha256=winpe_image_sha256,
+                m1n1_script=params.get("m1n1_script"),
+                no_m1n1_script=params.get("no_m1n1_script", False),
                 usb3_right=params.get("usb3_right"),
                 usb3_left=params.get("usb3_left", False),
                 usb4_left=params.get("usb4_left", False),
@@ -573,6 +577,8 @@ class AuroraService:
                     mu_artifacts=Path(prepared["mu"]["artifact"]["path"]),
                     winpe_image=winpe_image,
                     winpe_image_sha256=winpe_image_sha256,
+                    m1n1_script=params.get("m1n1_script"),
+                    no_m1n1_script=params.get("no_m1n1_script", False),
                 ),
             }
         if method == "boot.status": return self.boot.status()

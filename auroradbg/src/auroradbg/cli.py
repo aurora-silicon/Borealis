@@ -125,6 +125,17 @@ def _add_artifact_flags(parser):
         help="expected SHA-256 of --winpe-image; the boot fails closed on any "
              "mismatch instead of silently booting without the RAM disk",
     )
+    parser.add_argument(
+        "--m1n1-script", type=Path,
+        help="run_guest preload to install (-m). A WinPE boot installs the "
+             "minimal control preload by default, which is what makes "
+             "`abg hv eval` and `abg windows debug` work at all",
+    )
+    parser.add_argument(
+        "--no-m1n1-script", action="store_true",
+        help="install no run_guest preload; leaves the boot with no hv "
+             "control socket, so guest forensics are unavailable",
+    )
 
 
 def _request_with_progress(
@@ -755,6 +766,11 @@ def execute(args, client: Client):
                 str(args.winpe_image) if args.winpe_image else None
             ),
             "winpe_image_sha256": args.winpe_image_sha256,
+            "m1n1_script": (
+                str(args.m1n1_script) if getattr(args, "m1n1_script", None)
+                else None
+            ),
+            "no_m1n1_script": getattr(args, "no_m1n1_script", False),
         }
         if args.boot_command == "validate": return client.request("boot.validate", features, timeout=600)
         if args.boot_command == "prepare":

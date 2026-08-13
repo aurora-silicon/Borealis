@@ -222,6 +222,14 @@ typedef struct _APPLE_NVME_ADAPTER {
      * identity the _CRS path always required.
      */
     BOOLEAN PmgrAllDomainsValidated;
+    /*
+     * The SoC geometry every PMGR address on this adapter is judged against,
+     * resolved once from the _CRS ASC aperture in MapResources.  NULL means
+     * this driver has never measured this SoC's pmgr block and therefore may
+     * not read or write a single PMGR word here -- see
+     * ntasi_ans_pmgr_soc_for_asc_base().
+     */
+    const struct ntasi_ans_pmgr_soc_layout *PmgrSoc;
     /* enum apple_nvme_ans2_derive_status -- WHICH gate decided, not just
      * whether one did.  See the long comment in AppleNvmeTelemetry.h. */
     ULONG Ans2DeriveStatus;

@@ -302,6 +302,50 @@ class BootManager:
             )
         return errors
 
+    # The minimal run_guest preload: it installs Aurora's control socket and
+    # NOTHING else.  Deliberately not m1n1_plugin.py, which also applies
+    # wireless/GPU/USB/ANS handoff policy that a WinPE launch has no business
+    # opting into.
+    CONTROL_PRELOAD = Path(__file__).with_name("m1n1_control_plugin.py")
+
+    def _preload_script(
+        self,
+        *,
+        winpe_image: Path | None,
+        m1n1_script: str | None,
+        no_m1n1_script: bool,
+    ) -> Path | None:
+        """Which run_guest preload to install, if any.
+
+        WHY THERE IS A DEFAULT HERE.  launch-uefi.sh keeps WinPE launches
+        preload-free unless told otherwise, and ABG never passed
+        --m1n1-script -- so every WinPE boot came up with no control socket and
+        `abg hv eval` / `abg windows debug` failed with a bare
+        "[Errno 61] Connection refused" that reads like a broken daemon rather
+        than an unimplemented path.  That cost real debugging time: a WinPE
+        boot is exactly when guest forensics are most needed, because there is
+        no SSH, no PowerShell and no disk to write a log to.
+
+        So a WinPE boot now installs the control preload by default.  The
+        launcher's comment about T8142 taking a pre-Mu EL2 timer-probe
+        exception "when any run_guest preload is installed" did NOT reproduce
+        when measured on 2026-08-11 (m1n1 e6f03b61): the socket came up clean
+        and the guest reached the full Setup GUI.  --no-m1n1-script restores
+        the old behaviour if it ever does.
+
+        Non-WinPE boots are left exactly as they were.
+        """
+        if no_m1n1_script:
+            return None
+        if m1n1_script:
+            script = Path(m1n1_script).expanduser()
+            if not script.is_file():
+                raise RuntimeError(f"m1n1 preload script not found: {script}")
+            return script.resolve()
+        if winpe_image is not None:
+            return self.CONTROL_PRELOAD
+        return None
+
     def _command(
         self,
         profile: str,
@@ -310,6 +354,8 @@ class BootManager:
         mu_artifacts: Path | None = None,
         winpe_image: Path | None = None,
         winpe_image_sha256: str | None = None,
+        m1n1_script: str | None = None,
+        no_m1n1_script: bool = False,
         validate=False,
     ) -> list[str]:
         m1n1_artifacts, mu_artifacts = self._artifact_paths(
@@ -336,6 +382,13 @@ class BootManager:
                 "--winpe-image", str(winpe_image),
                 "--winpe-image-sha256", str(winpe_image_sha256),
             ]
+        preload = self._preload_script(
+            winpe_image=winpe_image,
+            m1n1_script=m1n1_script,
+            no_m1n1_script=no_m1n1_script,
+        )
+        if preload is not None:
+            command += ["--m1n1-script", str(preload)]
         if validate:
             command.append("--validate-only")
         return command
@@ -453,6 +506,8 @@ class BootManager:
         mu_artifacts: Path | None = None,
         winpe_image: Path | None = None,
         winpe_image_sha256: str | None = None,
+        m1n1_script: str | None = None,
+        no_m1n1_script: bool = False,
         usb3_right: bool | None = None,
         usb3_left: bool = False,
         usb4_left: bool = False,
@@ -498,6 +553,8 @@ class BootManager:
                 mu_artifacts=mu_artifacts,
                 winpe_image=winpe_image,
                 winpe_image_sha256=winpe_image_sha256,
+                m1n1_script=m1n1_script,
+                no_m1n1_script=no_m1n1_script,
                 validate=True,
             ), cwd=self.config.drivers,
             env=env, check=False, capture_output=True, text=True,
@@ -764,6 +821,8 @@ class BootManager:
         mu_artifacts: Path | None = None,
         winpe_image: Path | None = None,
         winpe_image_sha256: str | None = None,
+        m1n1_script: str | None = None,
+        no_m1n1_script: bool = False,
     ) -> dict:
         with self._lock:
             if self._process and self._process.poll() is None:
@@ -807,6 +866,8 @@ class BootManager:
                 mu_artifacts=mu_artifacts,
                 winpe_image=winpe_image,
                 winpe_image_sha256=winpe_image_sha256,
+                m1n1_script=m1n1_script,
+                no_m1n1_script=no_m1n1_script,
             ))
             environment = tuple(sorted(self._environment(
                 profile,

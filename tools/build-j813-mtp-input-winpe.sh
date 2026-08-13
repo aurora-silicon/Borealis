@@ -108,6 +108,75 @@ device_desc='Apple MTP keyboard and multitouch transport'
 class_guid='{4D36E97D-E325-11CE-BFC1-08002BE10318}'
 service_name='AppleMtpHid'
 kmdf_version='1.33'
+
+# Internal Apple ANS/NVMe storage, injected only when AURORA_WINPE_ANS=1.
+#
+# Gated rather than always-on so the input-only image stays exactly the shape
+# that was verified on J813, and a storage failure cannot be confused with an
+# input regression.  Requires a Mu build from the internal-storage-windows
+# profile, which is the only one that publishes \_SB.ANS0.
+#
+# The J414s ANS WinPE flow does not transfer.  It injects a stage plus
+# install-apple-nvme-offline.cmd driven by winpeshl.ini, which assumes WinPE
+# runs a real driver install; Setup's WinPE runs none and ignores winpeshl.ini.
+# The devnode is therefore seeded, exactly like the MTP one above.
+ans_enabled=${AURORA_WINPE_ANS:-0}
+ans_driver_dir=${APPLE_NVME_PACKAGE:-$project_dir/build/apple-nvme}
+ans_sys=$ans_driver_dir/AppleNvme.sys
+# AppleNvme.inx picks the model by SART version; J813's ADT reports
+# sart-version = 3, and Mu's AcpiPlatformDxe derives the _HID from that same
+# live property, so NTAS2003 is the node both sides agree on.
+ans_acpi_hid='NTAS2003'
+ans_acpi_instance='0'
+# AppleSerial, injected only when AURORA_WINPE_SERIAL=1.
+#
+# THIS IS THE DEBUG CHANNEL, not a feature of the image under test.
+#
+# Setup's WinPE has no agent, no kernel debugger and no network, so every
+# question so far has been answered by photographing a console off the panel
+# and transcribing hex.  Mu's DSDT already declares \_SB.COM0 (_HID APPL8900)
+# unconditionally, and drivers/AppleSerial binds it and presents COM1, which
+# m1n1 carries out over its vUART to the host.  Inject that driver and WinPE
+# gains a real serial port; hand cmd its stdin and stdout (see the winpeshl
+# block below) and the host gets an interactive shell.
+#
+# Deliberately gated OFF by default: this is a KMDF driver bound to a port
+# Mu's own console also writes to, and it has no business in an image whose
+# behaviour is being measured.
+serial_enabled=${AURORA_WINPE_SERIAL:-0}
+# Report-only by default (banner + aurora-diag.txt over the vUART, then Setup
+# starts).  Set this to 1 only when the goal is an interactive WinPE shell and
+# Setup is expendable -- see the comment where aurora-serial.cmd is generated.
+serial_shell=${AURORA_WINPE_SERIAL_SHELL:-0}
+serial_driver_dir=${APPLE_SERIAL_PACKAGE:-$project_dir/build/apple-serial}
+serial_sys=$serial_driver_dir/AppleSerial.sys
+serial_service_name='AppleSerial'
+serial_acpi_hid='APPL8900'
+serial_acpi_instance='0'
+serial_device_desc='Apple UART debug console'
+# Ports class, from AppleSerial.inx.
+serial_class_guid='{4D36E978-E325-11CE-BFC1-08002BE10318}'
+serial_port_name='COM1'
+serial_rx_poll_ms=20
+# The shell is launched from winpeshl.ini, which only exists under
+# AURORA_WINPE_DIAG=1.  Fail loudly rather than build an image that carries the
+# driver and silently never starts a session on it.
+if [[ $serial_enabled == 1 && ${AURORA_WINPE_DIAG:-0} != 1 ]]; then
+    print -u2 'AURORA_WINPE_SERIAL=1 requires AURORA_WINPE_DIAG=1 (winpeshl.ini launches the shell)'
+    exit 2
+fi
+
+ans_service_name='AppleNvmeSart3'
+# Must match [AppleNvme_Sart3_Parameters] in the GENERATED AppleNvme.inf, not
+# the .inx: the .inx carries a $READONLY_PARAMETER$ stamp that the driver build
+# resolves to ';readonly=1' only for a readonly-validation build. A mismatch
+# here is not cosmetic -- the driver parses this string for its profile AND its
+# write policy, and refuses to start on anything it does not recognise.
+ans_driver_parameter='profile=modern;sart=3'
+ans_device_desc='Apple ANS NVMe storage controller'
+# SCSIAdapter.  AppleNvme is a StorPort miniport, not a KMDF driver, so it
+# needs no Parameters\Wdf binding and no lower filter.
+ans_class_guid='{4D36E97B-E325-11CE-BFC1-08002BE10318}'
 # boot.wim index 2 is "Microsoft Windows Setup", which is what actually boots.
 wim_image=${WIM_IMAGE:-2}
 signing_time=${SOURCE_DATE_EPOCH:-1785903600}
@@ -201,6 +270,46 @@ print -r -- "$verification" | grep -Fq \
     'Subject: CN=Windows OEM Test Cert 2017 (TEST ONLY)' || {
     print -u2 'signed driver has the wrong embedded signer'; exit 3
 }
+if [[ $ans_enabled == 1 ]]; then
+    [[ -f $ans_sys ]] || {
+        print -u2 "missing input: $ans_sys"
+        print -u2 'build it with tools/internal/driver/build-apple-nvme-macos.sh'
+        exit 2
+    }
+    print 'signing AppleNvme.sys with the WDK OEM test chain'
+    signed_ans_sys=$work_dir/AppleNvme.sys
+    osslsigncode sign \
+        -pkcs12 "$pfx" -pass '' -ac "$intermediate" -h sha256 \
+        -time "$signing_time" -n 'Aurora Silicon AppleNvme' \
+        -in "$ans_sys" -out "$signed_ans_sys" >/dev/null
+    # verify exits nonzero for an untrusted test chain, which is expected here
+    # and must not be read as a signing failure under pipefail.
+    ans_verification=$(osslsigncode verify -in "$signed_ans_sys" 2>&1 || true)
+    print -r -- "$ans_verification" | grep -Fq \
+        'Subject: CN=Windows OEM Test Cert 2017 (TEST ONLY)' || {
+        print -u2 'signed AppleNvme has the wrong embedded signer'; exit 3
+    }
+fi
+
+if [[ $serial_enabled == 1 ]]; then
+    [[ -f $serial_sys ]] || {
+        print -u2 "missing AppleSerial.sys: $serial_sys"
+        print -u2 'build it with AURORA_ASAHI_WORKSPACE=... drivers/AppleSerial/build-macos.sh'
+        exit 2
+    }
+    print 'signing AppleSerial.sys with the WDK OEM test chain'
+    signed_serial_sys=$work_dir/AppleSerial.sys
+    osslsigncode sign \
+        -pkcs12 "$pfx" -pass '' -ac "$intermediate" -h sha256 \
+        -time "$signing_time" -n 'Aurora Silicon AppleSerial' \
+        -in "$serial_sys" -out "$signed_serial_sys" >/dev/null
+    serial_verification=$(osslsigncode verify -in "$signed_serial_sys" 2>&1 || true)
+    print -r -- "$serial_verification" | grep -Fq \
+        'Subject: CN=Windows OEM Test Cert 2017 (TEST ONLY)' || {
+        print -u2 'signed AppleSerial has the wrong embedded signer'; exit 3
+    }
+fi
+
 current=$(print -r -- "$verification" | awk '/Current message digest/ { print $NF; exit }')
 calculated=$(print -r -- "$verification" | awk '/Calculated message digest/ { print $NF; exit }')
 [[ -n $current && $current == $calculated ]] || {
@@ -379,6 +488,181 @@ hive_commands=$work_dir/hives/mtp-input.hivex
         print -r -- 'hex:7:72,00,6f,00,6f,00,74,00,5c,00,61,00,70,00,70,00,6c,00,65,00,6d,00,74,00,70,00,68,00,69,00,64,00,00,00,00,00'
         print -r -- 'cd \ControlSet001\Enum\ACPI\NTAS0050\0'
     fi
+    if [[ $serial_enabled == 1 ]]; then
+        # AppleSerial: the debug console channel.  Every value below is one of
+        # AppleSerial.inx's AddReg sections, which a hand-seeded install never
+        # runs -- the class of bug that cost several boots on AppleNvme.
+        #   [.NT.Services] AddService  -> the service key
+        #   [.NT.Wdf] KmdfLibraryVersion 1.33 -> Services\<svc>\Parameters\Wdf
+        #   [.NT.HW] HKR,,"PortName","COM1"  -> the devnode's Device Parameters
+        #   [Service] AddReg RxPollIntervalMs 20 -> Services\<svc>\Parameters
+        # PortName is what makes this COM1 rather than an unnamed port, and
+        # cmd can only be pointed at \\.\COM1 if that name exists.
+        print -r -- 'cd \ControlSet001\Services'
+        if ! printf 'cd \\ControlSet001\\Services\\%s\nquit\n' \
+            "$serial_service_name" | hivexsh "$system_hive" >/dev/null 2>&1; then
+            print -r -- "add $serial_service_name"
+        fi
+        print -r -- "cd $serial_service_name"
+        print -r -- 'setval 5'
+        print -r -- 'Type'
+        print -r -- 'dword:0x1'
+        print -r -- 'Start'
+        print -r -- 'dword:0x3'
+        print -r -- 'ErrorControl'
+        print -r -- 'dword:0x1'
+        print -r -- 'ImagePath'
+        print -r -- "string:system32\\drivers\\$serial_service_name.sys"
+        print -r -- 'Group'
+        print -r -- 'string:Base'
+        print -r -- 'add Parameters'
+        print -r -- 'cd Parameters'
+        print -r -- 'setval 1'
+        print -r -- 'RxPollIntervalMs'
+        print -r -- "dword:0x$(printf '%x' "$serial_rx_poll_ms")"
+        # KMDF binding, normally written by the co-installer the INF names.
+        print -r -- 'add Wdf'
+        print -r -- 'cd Wdf'
+        print -r -- 'setval 1'
+        print -r -- 'KmdfLibraryVersion'
+        print -r -- "string:$kmdf_version"
+        # Devnode.  Start below the enumerator: \Enum\ACPI is created earlier
+        # in this same generated script, and re-probing would look at the
+        # pre-edit hive and emit a second `add ACPI` that fails the whole run.
+        print -r -- "cd \\ControlSet001\\Enum\\$acpi_enumerator"
+        serial_enum_path=$acpi_enumerator
+        for enum_key in "$serial_acpi_hid" "$serial_acpi_instance"; do
+            if ! printf 'cd \\ControlSet001\\Enum\\%s\nquit\n' \
+                "$serial_enum_path\\$enum_key" | \
+                hivexsh "$system_hive" >/dev/null 2>&1; then
+                print -r -- "add $enum_key"
+            fi
+            print -r -- "cd $enum_key"
+            serial_enum_path="$serial_enum_path\\$enum_key"
+        done
+        print -r -- 'setval 4'
+        print -r -- 'Service'
+        print -r -- "string:$serial_service_name"
+        print -r -- 'ClassGUID'
+        print -r -- "string:$serial_class_guid"
+        print -r -- 'DeviceDesc'
+        print -r -- "string:$serial_device_desc"
+        print -r -- 'ConfigFlags'
+        print -r -- 'dword:0x0'
+        print -r -- 'add Device Parameters'
+        print -r -- 'cd Device Parameters'
+        print -r -- 'setval 1'
+        print -r -- 'PortName'
+        print -r -- "string:$serial_port_name"
+    fi
+    if [[ $ans_enabled == 1 ]]; then
+        # StorPort miniport for internal Apple ANS/NVMe.
+        #
+        # Start is DEMAND (3), deliberately not BOOT_START (0).  AppleNvme.inx
+        # carries a measured 2026-07-31 note that declaring 0 there regressed
+        # the offline deploy, and a failed internal controller must not be able
+        # to take down a working USB boot.  Setup only has to *see* the disk to
+        # install onto it; booting Windows from it later is a separate step
+        # with its own start-type decision.
+        #
+        # Group is SCSI Miniport so it loads with the storage stack rather than
+        # in Base with the HID transport above.
+        print -r -- 'cd \ControlSet001\Services'
+        if ! printf 'cd \\ControlSet001\\Services\\%s\nquit\n' \
+            "$ans_service_name" | hivexsh "$system_hive" >/dev/null 2>&1; then
+            print -r -- "add $ans_service_name"
+        fi
+        print -r -- "cd $ans_service_name"
+        print -r -- 'setval 5'
+        print -r -- 'Type'
+        print -r -- 'dword:00000001'
+        print -r -- 'Start'
+        print -r -- 'dword:00000003'
+        print -r -- 'ErrorControl'
+        print -r -- 'dword:00000001'
+        print -r -- 'ImagePath'
+        print -r -- 'string:system32\drivers\AppleNvme.sys'
+        print -r -- 'Group'
+        print -r -- 'string:SCSI Miniport'
+        # Parameters\Device\DriverParameter IS NOT OPTIONAL.
+        #
+        # MEASURED 2026-08-12 on J813: with the service key seeded but this
+        # subtree absent, ACPI\NTAS2003\0 enumerated correctly, bound this
+        # driver, started it -- and failed with CM_PROB_FAILED_START,
+        # 0xC0000182 (STATUS_DEVICE_CONFIGURATION_ERROR).
+        #
+        # AppleNvme does not detect its hardware profile from the silicon; it
+        # PARSES it out of StorPort's ArgumentString, which StorPort reads from
+        # this value.  With no value the string is NULL, ParseProfile() returns
+        # AppleNvmeProfileInvalid, SelectProfile() fails and HwFindAdapter
+        # returns SP_RETURN_BAD_CONFIG before it ever looks at a resource.
+        #
+        # These three values are exactly what AppleNvme.inx's
+        # [AppleNvme_Sart3_Parameters] AddReg writes.  That AddReg hangs off the
+        # service-install section, so its HKR is this service key -- which is
+        # why seeding the service without it produces a service that loads and
+        # then refuses.  Keep them byte-identical to the generated INF; the
+        # readback below asserts the DriverParameter string.
+        print -r -- 'cd \ControlSet001\Services'
+        print -r -- "cd $ans_service_name"
+        # Unlike the \Enum\ACPI case below, probing is correct here: nothing
+        # earlier in this generated script creates these keys, so the pre-edit
+        # hive is an accurate answer for whether they already exist.
+        if ! printf 'cd \\ControlSet001\\Services\\%s\\Parameters\nquit\n' \
+            "$ans_service_name" | hivexsh "$system_hive" >/dev/null 2>&1; then
+            print -r -- 'add Parameters'
+        fi
+        print -r -- 'cd Parameters'
+        # 0x-PREFIXED ON PURPOSE.  hivexsh parses `dword:` with xstrtol base 0,
+        # so a zero-padded literal is read as OCTAL: "00000011" would silently
+        # become 9, not 17, and "0000000e" is not valid octal at all (that is
+        # the "invalid integer parameter" this first produced).  The values
+        # above survive only because 1 and 3 are the same in every base.
+        # BusType 17 = BusTypeNvme, matching AppleNvme.inx's decimal 17.
+        print -r -- 'setval 1'
+        print -r -- 'BusType'
+        print -r -- 'dword:0x11'
+        if ! printf 'cd \\ControlSet001\\Services\\%s\\Parameters\\Device\nquit\n' \
+            "$ans_service_name" | hivexsh "$system_hive" >/dev/null 2>&1; then
+            print -r -- 'add Device'
+        fi
+        print -r -- 'cd Device'
+        print -r -- 'setval 2'
+        print -r -- 'DriverParameter'
+        print -r -- "string:$ans_driver_parameter"
+        print -r -- 'UncachedExtAlignment'
+        print -r -- 'dword:0xe'
+        # Bind the ACPI device Mu publishes as \_SB.ANS0.  Same reasoning as the
+        # MTP devnode above: Setup's WinPE attempts no install, so write the end
+        # state an install would have produced.  _UID is Zero, so the instance
+        # is 0, matching the ACPI\NTAS0050\0 shape already confirmed on this
+        # machine.
+        # Start below the enumerator: the MTP block above already created or
+        # found \Enum\ACPI in this same generated script.  Probing for it again
+        # here would look at the pre-edit hive, decide it is missing, and emit a
+        # second `add ACPI` that fails the whole run with "File exists".
+        print -r -- "cd \\ControlSet001\\Enum\\$acpi_enumerator"
+        ans_enum_path=$acpi_enumerator
+        for enum_key in "$ans_acpi_hid" "$ans_acpi_instance"; do
+            if ! printf 'cd \\ControlSet001\\Enum\\%s\nquit\n' \
+                "$ans_enum_path\\$enum_key" | \
+                hivexsh "$system_hive" >/dev/null 2>&1; then
+                print -r -- "add $enum_key"
+            fi
+            print -r -- "cd $enum_key"
+            ans_enum_path="$ans_enum_path\\$enum_key"
+        done
+        print -r -- 'setval 4'
+        print -r -- 'Service'
+        print -r -- "string:$ans_service_name"
+        print -r -- 'ClassGUID'
+        print -r -- "string:$ans_class_guid"
+        print -r -- 'DeviceDesc'
+        print -r -- "string:$ans_device_desc"
+        print -r -- 'ConfigFlags'
+        print -r -- 'dword:00000000'
+        print -r -- "cd \\ControlSet001\\Enum\\$acpi_enumerator\\$acpi_hid\\$acpi_instance"
+    fi
     print -r -- 'add Interrupt Management'
     print -r -- 'cd Interrupt Management'
     print -r -- 'add Affinity Policy'
@@ -396,6 +680,81 @@ service_readback=$(printf 'cd \\ControlSet001\\Services\\%s\nlsval ImagePath\nqu
 [[ $service_readback == "system32\\drivers\\$service_name.sys" ]] || {
     print -u2 "service ImagePath readback mismatch: $service_readback"; exit 3
 }
+if [[ $ans_enabled == 1 ]]; then
+    ans_service_readback=$(printf 'cd \\ControlSet001\\Services\\%s\nlsval ImagePath\nquit\n' \
+        "$ans_service_name" | hivexsh "$system_hive")
+    [[ $ans_service_readback == 'system32\drivers\AppleNvme.sys' ]] || {
+        print -u2 "ANS service ImagePath readback mismatch: $ans_service_readback"
+        exit 3
+    }
+    ans_enum_readback=$(printf 'cd \\ControlSet001\\Enum\\%s\\%s\\%s\nlsval Service\nquit\n' \
+        "$acpi_enumerator" "$ans_acpi_hid" "$ans_acpi_instance" | \
+        hivexsh "$system_hive")
+    [[ $ans_enum_readback == "$ans_service_name" ]] || {
+        print -u2 "ANS devnode Service readback mismatch: $ans_enum_readback"
+        exit 3
+    }
+    # The value whose absence cost a boot: without it the driver starts and
+    # then refuses with 0xC0000182, which looks identical to a resource
+    # problem.  Assert it landed, and assert it still agrees with the driver
+    # package actually being injected -- a readonly-validation build stamps
+    # ";readonly=1" into the INF, and shipping that driver with this string
+    # (or the reverse) is a silent profile/policy mismatch.
+    ans_param_readback=$(printf \
+        'cd \\ControlSet001\\Services\\%s\\Parameters\\Device\nlsval DriverParameter\nquit\n' \
+        "$ans_service_name" | hivexsh "$system_hive")
+    [[ $ans_param_readback == "$ans_driver_parameter" ]] || {
+        print -u2 "ANS DriverParameter readback mismatch: $ans_param_readback"
+        exit 3
+    }
+    # Assert the two DWORDs too.  hivexsh's base-0 parsing makes a zero-padded
+    # literal octal, so a wrong-but-plausible value lands silently and only
+    # shows up as a misbehaving driver on hardware.
+    ans_bustype_readback=$(printf \
+        'cd \\ControlSet001\\Services\\%s\\Parameters\nlsval BusType\nquit\n' \
+        "$ans_service_name" | hivexsh "$system_hive")
+    [[ $ans_bustype_readback == 17 || $ans_bustype_readback == 0x11 ]] || {
+        print -u2 "ANS BusType readback is not 17: $ans_bustype_readback"
+        exit 3
+    }
+    ans_align_readback=$(printf \
+        'cd \\ControlSet001\\Services\\%s\\Parameters\\Device\nlsval UncachedExtAlignment\nquit\n' \
+        "$ans_service_name" | hivexsh "$system_hive")
+    [[ $ans_align_readback == 14 || $ans_align_readback == 0xe ]] || {
+        print -u2 "ANS UncachedExtAlignment readback is not 14: $ans_align_readback"
+        exit 3
+    }
+    if [[ -f $ans_driver_dir/AppleNvme.inf ]]; then
+        ans_inf_parameter=$(sed -n \
+            's/^HKR,"Parameters\\Device","DriverParameter",[^,]*,"\(.*\)"$/\1/p' \
+            "$ans_driver_dir/AppleNvme.inf" | tail -1)
+        [[ -z $ans_inf_parameter || $ans_inf_parameter == "$ans_driver_parameter" ]] || {
+            print -u2 "ANS DriverParameter disagrees with the built INF:"
+            print -u2 "  seeded: $ans_driver_parameter"
+            print -u2 "  INF:    $ans_inf_parameter"
+            exit 3
+        }
+    fi
+fi
+if [[ $serial_enabled == 1 ]]; then
+    # PortName is the value the whole channel hangs on: without it the devnode
+    # starts but never becomes \\.\COM1, and cmd has nothing to attach to.
+    serial_port_readback=$(printf \
+        'cd \\ControlSet001\\Enum\\%s\\%s\\%s\\Device Parameters\nlsval PortName\nquit\n' \
+        "$acpi_enumerator" "$serial_acpi_hid" "$serial_acpi_instance" | \
+        hivexsh "$system_hive")
+    [[ $serial_port_readback == "$serial_port_name" ]] || {
+        print -u2 "AppleSerial PortName readback mismatch: $serial_port_readback"
+        exit 3
+    }
+    serial_wdf_readback=$(printf \
+        'cd \\ControlSet001\\Services\\%s\\Parameters\\Wdf\nlsval KmdfLibraryVersion\nquit\n' \
+        "$serial_service_name" | hivexsh "$system_hive")
+    [[ $serial_wdf_readback == "$kmdf_version" ]] || {
+        print -u2 "AppleSerial KmdfLibraryVersion readback mismatch: $serial_wdf_readback"
+        exit 3
+    }
+fi
 cddb_readback=$(printf 'cd \\ControlSet001\\Control\\CriticalDeviceDatabase\\%s\nlsval Service\nquit\n' \
     "$hardware_id" | hivexsh "$system_hive")
 [[ $cddb_readback == "$service_name" ]] || {
@@ -440,19 +799,153 @@ if [[ ${AURORA_WINPE_DIAG:-0} == 1 ]]; then
         print -r -- 'pnputil /enum-devices /class HIDClass >> %OUT% 2>&1'
         print -r -- 'echo --- our ACPI parent --->> %OUT%'
         print -r -- 'pnputil /enum-devices /deviceid "ACPI\NTAS0050" >> %OUT% 2>&1'
-        print -r -- 'echo --- mshidkmdf / vhf services --->> %OUT%'
-        print -r -- 'sc query mshidkmdf >> %OUT% 2>&1'
-        print -r -- 'sc query AppleMtpHid >> %OUT% 2>&1'
+        # sc.exe is NOT present in Setup's WinPE (measured).  Ask the registry
+        # directly rather than emitting a "not recognized" line per service.
+        print -r -- 'echo --- mshidkmdf / AppleMtpHid service keys --->> %OUT%'
+        print -r -- 'reg query "HKLM\SYSTEM\CurrentControlSet\Services\mshidkmdf" >> %OUT% 2>&1'
+        print -r -- 'reg query "HKLM\SYSTEM\CurrentControlSet\Services\AppleMtpHid" >> %OUT% 2>&1'
+        if [[ $ans_enabled == 1 ]]; then
+            # The ANS side.  StartTelemetry is the whole point: it is the only
+            # channel that says what HwFindAdapter actually saw, and it is
+            # written even when the devnode never starts.
+            print -r -- 'echo --- ANS storage devnode --->> %OUT%'
+            print -r -- "pnputil /enum-devices /deviceid \"ACPI\\\\$ans_acpi_hid\" >> %OUT% 2>&1"
+            print -r -- 'echo --- ANS service + seeded DriverParameter --->> %OUT%'
+            print -r -- "reg query \"HKLM\\SYSTEM\\CurrentControlSet\\Services\\$ans_service_name\" /s >> %OUT% 2>&1"
+            print -r -- 'echo --- ANS start telemetry (driver key) --->> %OUT%'
+            print -r -- 'reg query "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e97b-e325-11ce-bfc1-08002be10318}" /s /v AppleNvmeStartTelemetryV1 >> %OUT% 2>&1'
+            # DECODE IT HERE, don't make a human transcribe it.
+            #
+            # The record is 744 bytes and reg prints it as one hex run, which
+            # off a photographed panel is both unreadable and easy to get wrong
+            # by a nibble.  cmd substring expansion (%VAR:~offset,len%) slices
+            # it directly: hex offset = byte offset * 2.  Offsets come from
+            # drivers/AppleNvme/AppleNvmeStartTelemetry.layout.json, which
+            # tests/test_apple_nvme_telemetry_layout.py proves against the C
+            # header -- so these stay honest as long as that test passes.
+            #
+            # Values print BYTE-REVERSED (little-endian on the wire): signature
+            # reads 414E5352 = "ANSR" and confirms the slice is aligned before
+            # any other field is believed.
+            print -r -- 'set TEL='
+            print -r -- 'for /f "tokens=3" %%v in ('"'"'reg query "HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e97b-e325-11ce-bfc1-08002be10318}" /s /v AppleNvmeStartTelemetryV1 ^| find "REG_BINARY"'"'"') do set TEL=%%v'
+            print -r -- 'if not defined TEL ('
+            print -r -- '  echo TELEMETRY: absent - driver never published a record>> %OUT%'
+            print -r -- ') else ('
+            print -r -- '  echo TELEMETRY decoded ^(little-endian, signature must read 414E5352^):>> %OUT%'
+            print -r -- '  echo   signature.........%TEL:~96,8%>> %OUT%'
+            print -r -- '  echo   stage.............%TEL:~120,8%>> %OUT%'
+            print -r -- '  echo   flags.............%TEL:~128,8%>> %OUT%'
+            print -r -- '  echo   start_status......%TEL:~136,8%>> %OUT%'
+            print -r -- '  echo   find_adapter_res..%TEL:~144,8%>> %OUT%'
+            print -r -- '  echo   access_range_cnt..%TEL:~152,8%>> %OUT%'
+            print -r -- '  echo   profile...........%TEL:~168,8%>> %OUT%'
+            print -r -- '  echo   asc_cpu_control...%TEL:~208,8%>> %OUT%'
+            print -r -- '  echo   last_substage.....%TEL:~288,8%>> %OUT%'
+            print -r -- '  echo   rtkit_boot_step...%TEL:~440,8%>> %OUT%'
+            print -r -- '  echo   asc_cpu_status....%TEL:~528,8%>> %OUT%'
+            # The fields that say whether the per-SoC PMGR layout took effect.
+            # ans2_derive_status names WHICH gate decided (wrong-soc vs mapped
+            # by StorPort vs mapped by Mm), pmgr_word_usable says a word could
+            # actually be read, and preflight_before[] is the four domain words
+            # as sampled BEFORE any write -- on T8142 the expected reading is
+            # ANS 0x0F0020FF, APCIE_ST 0x000002FF, APCIE_SYS_ST 0x1000030F and
+            # ST1_SYS 0 (absent).  Byte offsets are field_offset*2 and the
+            # values print byte-reversed, same as every field above.
+            print -r -- '  echo   ans2_derive_stat..%TEL:~728,8%>> %OUT%'
+            print -r -- '  echo   pmgr_word_usable..%TEL:~752,8%>> %OUT%'
+            print -r -- '  echo   pmgr_derive_flags.%TEL:~824,8%>> %OUT%'
+            print -r -- '  echo   pmgr_ans2_va_off..%TEL:~816,8%>> %OUT%'
+            print -r -- '  echo   preflight[APCIE_ST]%TEL:~1296,8%>> %OUT%'
+            print -r -- '  echo   preflight[ANS2]...%TEL:~1304,8%>> %OUT%'
+            print -r -- '  echo   preflight[ST_SYS].%TEL:~1312,8%>> %OUT%'
+            print -r -- '  echo   preflight[ST1_SYS]%TEL:~1320,8%>> %OUT%'
+            print -r -- ')'
+            print -r -- 'echo --- disks --->> %OUT%'
+            print -r -- 'echo list disk > X:\aurora-dp.txt'
+            print -r -- 'diskpart /s X:\aurora-dp.txt >> %OUT% 2>&1'
+        fi
+        # GET THE BYTES OFF THE MACHINE.
+        #
+        # Everything above lands on the WinPE RAM disk, which evaporates at
+        # reboot, and there is no agent, no hv control socket and no network to
+        # pull it over -- so without this the only way out is photographing
+        # 744 bytes of REG_BINARY hex off the panel and transcribing it.
+        # Copy to any writable volume that is not the RAM disk; a USB stick
+        # left plugged in turns this into an exact-bytes channel.
+        print -r -- 'for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do ('
+        print -r -- '  if exist %%d:\ ('
+        print -r -- '    >%%d:\aurora-probe.tmp echo probe 2>nul'
+        print -r -- '    if exist %%d:\aurora-probe.tmp ('
+        print -r -- '      del /q %%d:\aurora-probe.tmp'
+        print -r -- '      copy /y %OUT% %%d:\aurora-diag.txt >nul 2>&1'
+        print -r -- '      echo saved a copy to %%d:\aurora-diag.txt'
+        print -r -- '    )'
+        print -r -- '  )'
+        print -r -- ')'
         print -r -- 'type %OUT%'
-        # No keyboard, so nothing can dismiss a pause; hold the screen instead.
+        # Hold the screen. The keyboard now works, so this is dismissable, but
+        # keep /nobreak so an unattended boot still leaves it readable.
         print -r -- 'timeout /t 150 /nobreak'
     } >"$diag_cmd"
     {
         print -r -- '[LaunchApps]'
         print -r -- '%SYSTEMROOT%\system32\wpeinit.exe'
         print -r -- '%SYSTEMROOT%\system32\cmd.exe /c X:\aurora-diag.cmd'
+        if [[ $serial_enabled == 1 ]]; then
+            # THE REMOTE SHELL.  cmd with stdin and stdout bound to the serial
+            # port is a full interactive prompt on the host end of m1n1's
+            # vUART -- no PowerShell (Setup's WinPE ships none), no agent, no
+            # protocol.  It runs BEFORE setup.exe and LaunchApps waits for
+            # each entry, so the session holds the boot open until the host
+            # closes it; exiting the shell lets Setup start normally.
+            print -r -- '%SYSTEMROOT%\system32\cmd.exe /c X:\aurora-serial.cmd'
+        fi
         print -r -- '%SYSTEMDRIVE%\setup.exe'
     } >"$diag_ini"
+fi
+serial_cmd=$work_dir/aurora-serial.cmd
+if [[ $serial_enabled == 1 ]]; then
+    {
+        print -r -- '@echo off'
+        # Announce on the port first: if the host sees this banner, the whole
+        # chain (ACPI COM0 -> AppleSerial -> PortName COM1 -> m1n1 vUART) is
+        # proven before anything depends on it.  If it never arrives, the
+        # devnode did not start and X:\aurora-diag.txt says why.
+        # PROBE WITH mode, NOT `if exist`.
+        #
+        # cmd's `if exist` does not resolve device-namespace paths: `if exist
+        # \\.\COM1` is false even when the port is there.  The first build of
+        # this script used it, took the absent branch on a boot where the
+        # devnode was in fact seeded correctly, and let Setup start -- which
+        # read exactly like "AppleSerial failed" until the image's own hive was
+        # dumped and found perfect.  `mode COMn` sets errorlevel instead.
+        print -r -- 'mode COM1 >nul 2>&1'
+        print -r -- 'if errorlevel 1 ('
+        print -r -- '  echo AURORA: COM1 absent - AppleSerial did not start>> X:\aurora-diag.txt'
+        print -r -- '  mode >> X:\aurora-diag.txt 2>&1'
+        print -r -- '  goto :eof'
+        print -r -- ')'
+        # 115200 8N1 to match the host end; the vUART ignores line settings but
+        # cmd will not open a port it thinks is misconfigured.
+        print -r -- 'mode COM1 BAUD=115200 PARITY=n DATA=8 STOP=1 to=off dtr=on rts=on >nul 2>&1'
+        print -r -- 'echo AURORA-SERIAL-READY > \\.\COM1'
+        print -r -- 'type X:\aurora-diag.txt > \\.\COM1'
+        print -r -- 'echo AURORA-SERIAL-DIAG-END > \\.\COM1'
+        # HANDING THE PORT TO cmd BLOCKS SETUP, so it is opt-in.
+        #
+        # winpeshl's [LaunchApps] runs entries IN ORDER AND WAITS FOR EACH, so
+        # `cmd < \\.\COM1` -- which returns only when the host closes the
+        # session -- means setup.exe never launches.  That is the right trade
+        # when the question is about WinPE itself, and the wrong one whenever
+        # the question is about a device Setup has to enumerate.  Report-only
+        # is therefore the default: the banner plus the whole diagnostic file
+        # still reach the host over the vUART, and Setup starts immediately
+        # afterwards.
+        if [[ $serial_shell == 1 ]]; then
+            print -r -- 'cmd < \\.\COM1 > \\.\COM1 2>&1'
+        fi
+    } >"$serial_cmd"
 fi
 
 wim_commands=$work_dir/wim-update.txt
@@ -470,6 +963,13 @@ wim_commands=$work_dir/wim-update.txt
     # APPLE_MTP_HID_FIRMWARE_PATH.  It is not a driver-store payload, so it has
     # to be placed here explicitly.
     print -r -- "add '$firmware_bin' '\\Windows\\System32\\drivers\\$firmware_name'"
+    if [[ $ans_enabled == 1 ]]; then
+        print -r -- "add '$signed_ans_sys' '\\Windows\\System32\\drivers\\AppleNvme.sys'"
+    fi
+    if [[ $serial_enabled == 1 ]]; then
+        print -r -- "add '$signed_serial_sys' '\\Windows\\System32\\drivers\\AppleSerial.sys'"
+        print -r -- "add '$serial_cmd' '\\aurora-serial.cmd'"
+    fi
     print -r -- "add '$root_cer' '\\certs\\OEM_Root_CA_2017.cer'"
     print -r -- "add '$system_hive' '\\Windows\\System32\\config\\SYSTEM'"
 } >"$wim_commands"

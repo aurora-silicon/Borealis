@@ -614,7 +614,12 @@ struct pmgr_sequence_model {
     int begun[NTASI_ANS_PMGR_DOMAIN_COUNT];
     unsigned begin_count;
     int refuse_domain; /* domain that never reaches ACTUAL=ACTIVE, or -1 */
+    /* Per-domain `done` status, indexed by domain id.  Seeded with a value
+     * no status can take so "never reported" is distinguishable from
+     * NTASI_ANS_PMGR_POWER_OK, which is zero. */
+    int done_status[NTASI_ANS_PMGR_DOMAIN_COUNT];
 };
+#define PMGR_SEQUENCE_DONE_UNSET (-999)
 
 static struct pmgr_sequence_model *sequence_model;
 static int sequence_current_domain;
@@ -681,8 +686,17 @@ static void sequence_begin(void *context,
 static const struct ntasi_ans_pmgr_reset_ops sequence_ops = {
     sequence_read, sequence_write, sequence_stall,
 };
+static void sequence_done(void *context,
+                          const struct ntasi_ans_pmgr_domain_step *step,
+                          int status)
+{
+    struct pmgr_sequence_model *model = context;
+
+    model->done_status[step->domain] = status;
+}
+
 static const struct ntasi_ans_pmgr_sequence_ops sequence_seq_ops = {
-    sequence_domain, sequence_begin, NULL,
+    sequence_domain, sequence_begin, sequence_done,
 };
 
 static void init_sequence_model(struct pmgr_sequence_model *model,
@@ -692,14 +706,18 @@ static void init_sequence_model(struct pmgr_sequence_model *model,
 
     memset(model, 0, sizeof(*model));
     model->refuse_domain = refuse;
-    for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i)
+    for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i) {
         model->domains[i].value = value;
+        model->done_status[i] = PMGR_SEQUENCE_DONE_UNSET;
+    }
     sequence_model = model;
     sequence_current_domain = -1;
 }
 
 static void test_pmgr_sequence_executes_in_table_order(void)
 {
+    const struct ntasi_ans_pmgr_soc_layout *t602x =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T602X_ASC_BASE);
     struct pmgr_sequence_model model;
     unsigned int failed = 99;
 
@@ -710,7 +728,7 @@ static void test_pmgr_sequence_executes_in_table_order(void)
         model.domains[i].value = NTASI_ANS_PMGR_ACTUAL_ACTIVE;
     /* ACTUAL is active but TARGET is not, so a corrective write is required. */
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 4, &failed) ==
+                                           t602x, &model, 4, &failed) ==
               NTASI_ANS_PMGR_POWER_OK,
           "cold sequence powers on all four domains");
     check(failed == NTASI_ANS_PMGR_DOMAIN_COUNT,
@@ -733,6 +751,8 @@ static void test_pmgr_sequence_executes_in_table_order(void)
 
 static void test_pmgr_sequence_already_active_is_a_noop(void)
 {
+    const struct ntasi_ans_pmgr_soc_layout *t602x =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T602X_ASC_BASE);
     struct pmgr_sequence_model model;
     unsigned int failed = 99;
     unsigned i;
@@ -746,7 +766,7 @@ static void test_pmgr_sequence_already_active_is_a_noop(void)
                             NTASI_ANS_PMGR_TARGET_ACTIVE,
                         -1);
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 4, &failed) ==
+                                           t602x, &model, 4, &failed) ==
               NTASI_ANS_PMGR_POWER_OK,
           "already-active sequence succeeds");
     for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i) {
@@ -761,6 +781,8 @@ static void test_pmgr_sequence_already_active_is_a_noop(void)
 
 static void test_pmgr_sequence_stale_control_still_corrected(void)
 {
+    const struct ntasi_ans_pmgr_soc_layout *t602x =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T602X_ASC_BASE);
     struct pmgr_sequence_model model;
     unsigned int failed = 99;
 
@@ -774,7 +796,7 @@ static void test_pmgr_sequence_stale_control_still_corrected(void)
                             NTASI_ANS_PMGR_DEV_DISABLE,
                         -1);
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 4, &failed) ==
+                                           t602x, &model, 4, &failed) ==
               NTASI_ANS_PMGR_POWER_OK,
           "stale-control domains are corrected");
     check(model.domains[0].writes > 0,
@@ -785,6 +807,8 @@ static void test_pmgr_sequence_stale_control_still_corrected(void)
 
 static void test_pmgr_sequence_fails_closed_midway(void)
 {
+    const struct ntasi_ans_pmgr_soc_layout *t602x =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T602X_ASC_BASE);
     struct pmgr_sequence_model model;
     unsigned int failed = 99;
 
@@ -798,7 +822,7 @@ static void test_pmgr_sequence_fails_closed_midway(void)
     model.domains[NTASI_ANS_PMGR_DOMAIN_APCIE_ST].value =
         NTASI_ANS_PMGR_ACTUAL_ACTIVE;
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 3, &failed) ==
+                                           t602x, &model, 3, &failed) ==
               NTASI_ANS_PMGR_POWER_ERR_TIMEOUT,
           "sequence reports the failing domain's timeout");
     check(failed == 1, "failed step is ANS2 at index 1");
@@ -814,16 +838,18 @@ static void test_pmgr_sequence_fails_closed_midway(void)
 
 static void test_pmgr_sequence_missing_resource_fails_closed(void)
 {
+    const struct ntasi_ans_pmgr_soc_layout *t602x =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T602X_ASC_BASE);
     struct pmgr_sequence_model model;
     unsigned int failed = 99;
 
     init_sequence_model(&model, NTASI_ANS_PMGR_ACTUAL_ACTIVE, -1);
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           NULL, 4, &failed) ==
+                                           t602x, NULL, 4, &failed) ==
               NTASI_ANS_PMGR_POWER_ERR_ARGUMENT,
           "NULL context fails closed");
     check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
-                                           &model, 0, &failed) ==
+                                           t602x, &model, 0, &failed) ==
               NTASI_ANS_PMGR_POWER_ERR_ARGUMENT,
           "zero poll limit fails closed");
 }
@@ -837,6 +863,8 @@ static void test_pmgr_sequence_missing_resource_fails_closed(void)
  */
 static void test_pmgr_layout_validation(void)
 {
+    const struct ntasi_ans_pmgr_soc_layout *t602x =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T602X_ASC_BASE);
     uint64_t good[NTASI_ANS_PMGR_DOMAIN_COUNT];
     uint64_t bad[NTASI_ANS_PMGR_DOMAIN_COUNT];
     unsigned int failed = 99;
@@ -849,7 +877,7 @@ static void test_pmgr_layout_validation(void)
             NTASI_ANS_PMGR_T602X_EAST_BASE + step->block_offset;
     }
     check(ntasi_ans_pmgr_validate_layout(good, NTASI_ANS_PMGR_DOMAIN_COUNT,
-                                         &failed) ==
+                                         t602x, &failed) ==
               NTASI_ANS_PMGR_LAYOUT_OK,
           "live-measured J414s PMGR addresses validate");
     check(failed == NTASI_ANS_PMGR_DOMAIN_COUNT,
@@ -861,14 +889,14 @@ static void test_pmgr_layout_validation(void)
         bad[i] = good[i] - NTASI_ANS_PMGR_T602X_EAST_BASE +
                  UINT64_C(0x28e080000);
     check(ntasi_ans_pmgr_validate_layout(bad, NTASI_ANS_PMGR_DOMAIN_COUNT,
-                                         &failed) ==
+                                         t602x, &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK,
           "wrong pmgr block base (ps_dcs_09/10 aliases) is rejected");
 
     memcpy(bad, good, sizeof(bad));
     bad[NTASI_ANS_PMGR_DOMAIN_ANS2] += 1u;
     check(ntasi_ans_pmgr_validate_layout(bad, NTASI_ANS_PMGR_DOMAIN_COUNT,
-                                         &failed) ==
+                                         t602x, &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_ALIGNMENT,
           "misaligned PMGR word is rejected");
 
@@ -876,7 +904,7 @@ static void test_pmgr_layout_validation(void)
     bad[NTASI_ANS_PMGR_DOMAIN_ANS2] =
         good[NTASI_ANS_PMGR_DOMAIN_APCIE_ST];
     check(ntasi_ans_pmgr_validate_layout(bad, NTASI_ANS_PMGR_DOMAIN_COUNT,
-                                         &failed) !=
+                                         t602x, &failed) !=
               NTASI_ANS_PMGR_LAYOUT_OK,
           "duplicate/swapped PMGR addresses are rejected");
 
@@ -884,18 +912,165 @@ static void test_pmgr_layout_validation(void)
     bad[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
         NTASI_ANS_PMGR_T602X_EAST_BASE + UINT64_C(0x418);
     check(ntasi_ans_pmgr_validate_layout(bad, NTASI_ANS_PMGR_DOMAIN_COUNT,
-                                         &failed) ==
+                                         t602x, &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_OFFSET,
           "right block but wrong offset (ps_apcie_gp_sys) is rejected");
     check(failed == 3, "offset failure reports the APCIE_ST1_SYS step");
 
     check(ntasi_ans_pmgr_validate_layout(NULL, NTASI_ANS_PMGR_DOMAIN_COUNT,
-                                         &failed) ==
+                                         t602x, &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_ARGUMENT,
           "NULL address array fails closed");
-    check(ntasi_ans_pmgr_validate_layout(good, 3, &failed) ==
+    check(ntasi_ans_pmgr_validate_layout(good, 3, t602x, &failed) ==
               NTASI_ANS_PMGR_LAYOUT_ERR_ARGUMENT,
           "short address array fails closed");
+    check(ntasi_ans_pmgr_validate_layout(good, NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         NULL, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_ERR_ARGUMENT,
+          "unknown SoC (NULL layout) fails closed rather than assuming T602x");
+}
+
+/*
+ * The SoC table itself.  Every value below is what Mu's live-ADT walk printed
+ * on the UART of the actual machine, so a regression here is a regression
+ * against measured hardware rather than against a restatement of the code.
+ */
+static void test_pmgr_soc_layouts(void)
+{
+    const struct ntasi_ans_pmgr_soc_layout *t602x =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T602X_ASC_BASE);
+    const struct ntasi_ans_pmgr_soc_layout *t8142 =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T8142_ASC_BASE);
+    uint64_t addresses[NTASI_ANS_PMGR_DOMAIN_COUNT];
+    unsigned int failed = 99;
+    unsigned i;
+
+    check(t602x != NULL && t8142 != NULL, "both measured SoCs resolve");
+    check(t602x != t8142, "the two SoCs are distinct rows");
+    check(ntasi_ans_pmgr_soc_for_asc_base(0) == NULL,
+          "a zero ASC aperture resolves to no SoC");
+    check(ntasi_ans_pmgr_soc_for_asc_base(UINT64_C(0x38F400000)) == NULL,
+          "an unmeasured SoC (T600x ANS base) resolves to no SoC");
+
+    /*
+     * The T602x row must still be the compile-time constants the rest of the
+     * driver and these tests reference -- the refactor that introduced the
+     * table must not have moved J414s by a byte.
+     */
+    check(t602x->block_base == NTASI_ANS_PMGR_T602X_EAST_BASE,
+          "T602x block base unchanged by the SoC-table refactor");
+    for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i) {
+        const struct ntasi_ans_pmgr_domain_step *step =
+            &ntasi_ans_pmgr_power_sequence[i];
+
+        check(t602x->offset[step->domain] == step->block_offset,
+              "T602x layout offset matches the domain table");
+        check(t602x->policy[step->domain] == NTASI_ANS_PMGR_POLICY_REQUIRED,
+              "every T602x domain is still required");
+    }
+
+    /* J813, measured 2026-08-12 from Mu's pmgr-domain-report. */
+    check(t8142->block_base == UINT64_C(0x380700000),
+          "T8142 pmgr block is reg tuple 0");
+    check(t8142->block_base + t8142->offset[NTASI_ANS_PMGR_DOMAIN_ANS2] ==
+              UINT64_C(0x380700300),
+          "T8142 ANS word is 0x380700300");
+    check(t8142->block_base + t8142->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] ==
+              UINT64_C(0x380700410),
+          "T8142 APCIE_ST word is 0x380700410");
+    check(t8142->block_base +
+              t8142->offset[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] ==
+              UINT64_C(0x380700520),
+          "T8142 APCIE_SYS_ST word is 0x380700520");
+    check(t8142->policy[NTASI_ANS_PMGR_DOMAIN_ANS2] ==
+              NTASI_ANS_PMGR_POLICY_REQUIRED &&
+          t8142->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST] ==
+              NTASI_ANS_PMGR_POLICY_REQUIRED,
+          "T8142 requires ANS and APCIE_ST");
+    check(t8142->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS] ==
+              NTASI_ANS_PMGR_POLICY_ADVISORY,
+          "T8142 APCIE_SYS_ST is advisory -- read, never written");
+    check(t8142->policy[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] ==
+              NTASI_ANS_PMGR_POLICY_ABSENT,
+          "T8142 has no APCIE_ST1_SYS");
+    /* Every offset must stay inside the single 4 KiB page the driver maps. */
+    for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i)
+        check(t8142->offset[i] < UINT64_C(0x1000),
+              "T8142 offsets fit the one mapped page");
+
+    /*
+     * THE REGRESSION THIS WHOLE CHANGE EXISTS FOR: on 2026-08-12 the driver
+     * refused to start on J813 with PMGR-preflight status NO_WORDS, because
+     * validate_layout compared T8142 addresses against the T602x block.
+     */
+    for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i)
+        addresses[i] = t8142->policy[i] == NTASI_ANS_PMGR_POLICY_ABSENT ?
+                       0 : t8142->block_base + t8142->offset[i];
+    check(ntasi_ans_pmgr_validate_layout(addresses,
+                                         NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         t8142, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_OK,
+          "measured J813 PMGR addresses validate against the T8142 layout");
+    check(failed == NTASI_ANS_PMGR_DOMAIN_COUNT,
+          "successful T8142 validation reports past-the-end step");
+
+    /* ...and are still rejected when judged as the wrong SoC, both ways. */
+    check(ntasi_ans_pmgr_validate_layout(addresses,
+                                         NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         t602x, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK,
+          "T8142 addresses are rejected against the T602x layout");
+
+    /* An absent domain that somehow resolved to an address is a refusal, not
+     * a shrug: the driver would be about to write a word it cannot name. */
+    addresses[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS] =
+        t8142->block_base + UINT64_C(0x530);
+    check(ntasi_ans_pmgr_validate_layout(addresses,
+                                         NTASI_ANS_PMGR_DOMAIN_COUNT,
+                                         t8142, &failed) ==
+              NTASI_ANS_PMGR_LAYOUT_ERR_BLOCK,
+          "an address for a domain this SoC lacks is rejected");
+}
+
+/*
+ * A non-required domain must be stepped over without a single register
+ * access.  If this ever regresses, J813 takes a power-on timeout on
+ * APCIE_SYS_ST -- whose PS_TARGET is already 0xF, so the write cannot help --
+ * and the adapter fails at PMGR-power-on-sequence instead of starting.
+ */
+static void test_pmgr_sequence_skips_absent_and_advisory(void)
+{
+    const struct ntasi_ans_pmgr_soc_layout *t8142 =
+        ntasi_ans_pmgr_soc_for_asc_base(NTASI_ANS_T8142_ASC_BASE);
+    struct pmgr_sequence_model model;
+    unsigned int failed = 99;
+    unsigned i;
+
+    /* Required domains already ACTIVE; the advisory one wedged exactly as
+     * measured on J813 -- PS_ACTUAL 0 with PS_TARGET already ACTIVE. */
+    init_sequence_model(&model,
+                        NTASI_ANS_PMGR_ACTUAL_ACTIVE |
+                            NTASI_ANS_PMGR_TARGET_ACTIVE,
+                        -1);
+    model.domains[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS].value =
+        NTASI_ANS_PMGR_TARGET_ACTIVE;
+    model.domains[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS].writes = 0;
+    model.domains[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS].writes = 0;
+
+    check(ntasi_ans_pmgr_power_on_sequence(&sequence_ops, &sequence_seq_ops,
+                                           t8142, &model, 4, &failed) ==
+              NTASI_ANS_PMGR_POWER_OK,
+          "a wedged advisory domain does not fail the T8142 sequence");
+    check(model.domains[NTASI_ANS_PMGR_DOMAIN_APCIE_ST_SYS].writes == 0,
+          "the advisory domain was never written");
+    check(model.domains[NTASI_ANS_PMGR_DOMAIN_APCIE_ST1_SYS].writes == 0,
+          "the absent domain was never written");
+    for (i = 0; i < NTASI_ANS_PMGR_DOMAIN_COUNT; ++i)
+        check(model.done_status[i] ==
+                  (t8142->policy[i] == NTASI_ANS_PMGR_POLICY_REQUIRED ?
+                       NTASI_ANS_PMGR_POWER_OK_ALREADY_ACTIVE :
+                       NTASI_ANS_PMGR_POWER_OK_SKIPPED),
+              "every domain reported the status its policy implies");
 }
 
 int main(void)
@@ -927,6 +1102,8 @@ int main(void)
     test_pmgr_sequence_fails_closed_midway();
     test_pmgr_sequence_missing_resource_fails_closed();
     test_pmgr_layout_validation();
+    test_pmgr_soc_layouts();
+    test_pmgr_sequence_skips_absent_and_advisory();
 
     printf("apple-nvme: ANS2 SQE/CQE/TCB + linear-SQ + NVMMU contract passed\n");
     return 0;
