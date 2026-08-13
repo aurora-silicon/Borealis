@@ -2396,6 +2396,42 @@ AppleAicInitializeLocalUnit(PVOID InternalData, ULONG ProcessorNumber,
      * AppleAicInitializeIoUnit stays as a backstop and simply reports ALREADY,
      * as do the secondary processors arriving here after the boot processor.
      */
+
+    /*
+     * Restore the AIC global enable before announcing readiness.  Firmware
+     * masks every source and clears CONFIG.ENABLE in its ExitBootServices
+     * handler, and the only Windows-side re-enable used to be
+     * AppleAicInitializeIoUnit -- which is unreachable until the first clock
+     * tick, leaving the physical controller disabled across exactly the
+     * window in which Windows busy-waits for an interrupt.  On AIC1/AIC2 this
+     * same write is what the hypervisor watches as the implicit handoff
+     * trigger, so issuing it here gives AIC3 the trigger AIC2 always had and
+     * makes the SMC below a confirmation rather than the sole signal.  The
+     * reference Linux driver (irq-apple-aic.c) enables CONFIG for v2 and v3
+     * alike at irqchip init, long before any line is unmasked; every source
+     * here is still masked from the firmware teardown, so the early enable
+     * cannot deliver anything Windows has not asked for.  Idempotent: the
+     * IoUnit write later reads the same value back and rewrites it.
+     */
+    if (Context->Layout.has_global_config) {
+        volatile ULONG *EarlyConfiguration;
+
+        EarlyConfiguration = NtasiMmio32(
+            Context, Context->Layout.global_config_address);
+        if (EarlyConfiguration != NULL) {
+            ULONG EarlyValue;
+
+            EarlyValue = READ_REGISTER_ULONG(EarlyConfiguration);
+            if (ntasi_aic_native_enable_value(&Context->Layout, EarlyValue) !=
+                EarlyValue) {
+                WRITE_REGISTER_ULONG(
+                    EarlyConfiguration,
+                    ntasi_aic_native_enable_value(&Context->Layout,
+                                                  EarlyValue));
+            }
+        }
+    }
+
     (VOID)NtasiHypervisorCall(NTASI_TIMER_REFLECT_CALL_CONTROLLER_READY, 0);
 
     return STATUS_SUCCESS;
