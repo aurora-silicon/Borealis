@@ -859,11 +859,37 @@ class AicHalHardwareContractTests(unittest.TestCase):
         self.assertNotIn("active->valid = true", local)
         self.assertNotIn("raw_event = raw_event", local)
 
-    def test_controller_eoi_rejects_local_tokens_before_stack_access(self):
-        local_prefix = self.eoi[: self.eoi.index("Cpu = NtasiCurrentProcessor")]
-        self.assertIn("((RawEvent >> 16) & UINT32_C(0xff)) == 0", local_prefix)
-        self.assertIn("return;", local_prefix)
-        self.assertNotIn("NtasiFinishFastIpiTransport", local_prefix)
+    def test_controller_eoi_consults_the_active_stack_before_local_identity(self):
+        """The active stack is the authority; `Token` is only a fallback.
+
+        This test used to require the opposite -- that EOI reject local tokens
+        *before* touching the stack, gated on
+        `((RawEvent >> 16) & UINT32_C(0xff)) == 0`.  That gate was the defect.
+        Windows does not hand back the raw AIC EVENT word; it hands back the
+        published GSIV from AcceptAndGetSource's `Line`, and every GSIV on this
+        machine is a small integer, so the type-field test was true for EVERY
+        hardware completion.  The MTP line was accepted (which auto-masks the
+        source in hardware), never completed and never re-enabled, so the
+        trackpad died a few seconds into Setup.
+
+        Assert the order that fixed it, and that the type-field test is not
+        used as a gate anywhere in EOI.
+        """
+        find_active = self.eoi.index("NtasiFindActiveEvent")
+        local_phys = self.eoi.index("Token == NTASI_AIC_FIQ_GUEST_PHYS")
+        self.assertLess(find_active, local_phys)
+
+        # The processor-local identities must be matched BY VALUE, never by the
+        # token's type field.
+        self.assertNotIn("((Token >> 16) & UINT32_C(0xff)) == 0", self.eoi)
+        self.assertIn("Token == NTASI_AIC_FIQ_GUEST_VIRT", self.eoi)
+        self.assertIn("NtasiLineIsProcessorLocal(Token)", self.eoi)
+
+        # The original hazard this test guarded still holds structurally: a
+        # local identity cannot match a live hardware token, so it cannot pop
+        # one.  IPI transport completion stays behind a matched entry.
+        prefix = self.eoi[:find_active]
+        self.assertNotIn("NtasiFinishFastIpiTransport", prefix)
 
     def test_forward_queue_has_exact_generation_ownership(self):
         self.assertIn("NTASI_AIC_FORWARD_CONTROL_GENERATION_MASK", self.source)
