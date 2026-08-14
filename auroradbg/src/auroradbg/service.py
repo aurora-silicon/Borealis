@@ -721,6 +721,21 @@ class AuroraService:
                     self._hv_monitor_stop.wait(5.0)
                     continue
 
+                # With SSH disabled there is no passive liveness signal at all,
+                # so the TCP probe below can only ever fail.  Escalating on that
+                # would pin the monitor at >=3 failures forever and fire an
+                # intrusive HV CPU capture every 30s for the life of the boot --
+                # strictly worse than leaving SSH on.  No signal means no
+                # sampling, not permanent sampling.
+                if not self.ssh.enabled:
+                    self._hv_monitor_liveness_failures = 0
+                    self._set_hv_monitor_status(
+                        state="disabled", last_check=time.time(), last_error=None,
+                        passive_failures=0, signal="none",
+                    )
+                    self._hv_monitor_stop.wait(5.0)
+                    continue
+
                 reachable, error = self._guest_ssh_port_reachable()
                 now = time.time()
                 if reachable:

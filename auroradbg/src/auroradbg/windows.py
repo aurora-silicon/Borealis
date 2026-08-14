@@ -195,6 +195,8 @@ DIAGNOSTICS = {
     "msi": Diagnostic("debug", "win_msi", "inspect MSI routing end to end"),
     "irq-arbiter": Diagnostic("debug", "win_irq_arbiter", "walk PnP IRQ arbiter state"),
     "aic-aliases": Diagnostic("debug", "win_aic_aliases", "inspect AIC HAL aliases"),
+    "aic-state": Diagnostic("debug", "win_msi_aic_state", "read AIC MASK_SET/HW_STATE for a line range"),
+    "aic-halext": Diagnostic("debug", "win_msi_halext", "read the AIC HAL extension's counters and step trace"),
     "cpu-states": Diagnostic("debug", "win_cpu_states", "capture all guest CPU states with symbols"),
     "exception-frame": Diagnostic("debug", "win_ef", "capture exception-frame evidence"),
     "framebuffer": Diagnostic("debug", "win_capture_framebuffer", "capture the Windows framebuffer"),

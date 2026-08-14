@@ -20,6 +20,14 @@ WINDOWS_READERS = (
     "win_exception_record", "win_usb_darts", "win_ans_liveness",
     "win_wireless_dart", "win_msi", "win_irq_arbiter", "win_aic_aliases",
     "win_ef", "win_capture_framebuffer", "win_push",
+    # The AIC HAL-extension readers.  Both are pure reads (counters out of the
+    # extension's .bss, and AIC MASK_SET/HW_STATE), so they belong here for the
+    # same reason the rest do.  Omitting them made `abg windows debug
+    # aic-halext` fail with "unavailable in the active preload", which reads as
+    # a broken build rather than a missing allow-list entry -- and it is the
+    # one reader that can explain a HAL that registers but never completes its
+    # handoff.
+    "win_msi_halext", "win_msi_aic_state",
 )
 BUILTIN_SOURCE = Path(__file__).with_name("windows_kernel_readers.py").resolve()
 

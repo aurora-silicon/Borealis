@@ -147,13 +147,35 @@ control_sets=(${(f)"$(printf 'cd \\\nls\nquit\n' | hivexsh "$system_hive" | grep
 (( ${#control_sets} > 0 )) || { print -u2 'SYSTEM hive has no ControlSetNNN keys'; exit 3; }
 print "binding the HAL extension in: ${control_sets[*]}"
 
+#
+# An image that already carries the binding is the NORMAL input when swapping
+# one HAL build for another -- re-patching the known-good input image is how a
+# HAL change gets A/B'd against a boot that already had keyboard and trackpad
+# working.  Refusing it outright forced a rebuild from the plain MTP image
+# instead, which silently dropped whatever else the known-good image carried
+# and produced a boot where AppleMtpHid loaded but never claimed its line.
+#
+# So: accept an existing key when it already names this exact module (only the
+# DLL then needs replacing), and still refuse when it names something else --
+# that is a genuinely ambiguous image.
+#
+already_bound=0
 for control_set in $control_sets; do
     if printf 'cd \\%s\\Control\\OSExtensionDatabase\\%s\nquit\n' \
         "$control_set" "$osedb_key" | hivexsh "$system_hive" >/dev/null 2>&1; then
-        print -u2 "$control_set already contains the Apple AIC OSEDB key"
-        exit 3
+        existing=$(printf 'cd \\%s\\Control\\OSExtensionDatabase\\%s\nlsval HALExtension\nquit\n' \
+            "$control_set" "$osedb_key" | hivexsh "$system_hive" 2>/dev/null)
+        if [[ $existing != $module_name ]]; then
+            print -u2 "$control_set already binds a DIFFERENT HAL extension:"
+            print -u2 "  HALExtension=${existing:-<unset>}, expected $module_name"
+            exit 3
+        fi
+        already_bound=1
     fi
 done
+if (( already_bound )); then
+    print "OSEDB key already binds $module_name; replacing the DLL only"
+fi
 
 hive_commands=$work_dir/runtime/bind-aic-halext.hivex
 {
@@ -168,7 +190,12 @@ hive_commands=$work_dir/runtime/bind-aic-halext.hivex
             print -r -- 'add OSExtensionDatabase'
         fi
         print -r -- "cd \\$control_set\\Control\\OSExtensionDatabase"
-        print -r -- "add $osedb_key"
+        # Same reason as the parent key above: `add` fails on an existing key,
+        # and re-patching an already-bound image is a supported input now.
+        if ! printf 'cd \\%s\\Control\\OSExtensionDatabase\\%s\nquit\n' \
+            "$control_set" "$osedb_key" | hivexsh "$system_hive" >/dev/null 2>&1; then
+            print -r -- "add $osedb_key"
+        fi
         print -r -- "cd $osedb_key"
         print -r -- 'setval 1'
         print -r -- 'HALExtension'
@@ -230,8 +257,44 @@ for control_set in $control_sets; do
     }
 done
 
+#
+# The readback above proves the WORK copy is correct.  It says nothing about
+# the image, and the difference is not academic: a run that passed every check
+# above and exited 0 still shipped the PREVIOUS build's boot.wim, which then
+# cost a hardware boot and a long misdiagnosis ("the running HAL matches no map
+# on disk").  The FAT volume has only ~120 MiB spare against a ~620 MiB WIM, so
+# this copy is exactly the step most likely to fail quietly.
+#
+# Check the space up front, then verify the DLL by reading it back out of the
+# FINISHED IMAGE -- the artifact that actually boots.
+#
+wim_bytes=$(stat -f %z "$boot_wim")
+free_bytes=$(( $(df -k "$mount_point" | awk 'NR==2 {print $4}') * 1024 ))
+old_bytes=$(stat -f %z "$mount_point/sources/boot.wim")
+(( wim_bytes <= free_bytes + old_bytes )) || {
+    print -u2 "new boot.wim ($wim_bytes bytes) does not fit: only $free_bytes"
+    print -u2 "bytes free plus $old_bytes reclaimable on the image volume."
+    exit 3
+}
 cp "$boot_wim" "$mount_point/sources/boot.wim"
 sync
+hdiutil detach "$device" -force >/dev/null
+device=
+
+verify_mount=$work_dir/verify
+verify_log=$work_dir/hdiutil-verify.log
+mkdir -p "$verify_mount"
+hdiutil attach -readonly -owners off -nobrowse -mountpoint "$verify_mount" \
+    "$output_image" >"$verify_log"
+device=$(awk '/^\/dev\/disk[0-9]+[[:space:]]/ {print $1; exit}' "$verify_log")
+wimlib-imagex extract "$verify_mount/sources/boot.wim" "$wim_image" \
+    "Windows/System32/$module_name" \
+    --preserve-dir-structure --dest-dir="$work_dir/imageback" >/dev/null
+cmp -s "$work_dir/imageback/Windows/System32/$module_name" "$hal_dll" || {
+    print -u2 "the HAL inside $output_image is NOT the signed candidate;"
+    print -u2 'the boot.wim copy back into the image did not take effect.'
+    exit 3
+}
 hdiutil detach "$device" -force >/dev/null
 device=
 
