@@ -58,10 +58,10 @@ class NativeAicTimerModel:
     """Reference state for one CPU-local physical timer source.
 
     Windows-ready delivery has two distinct edges: the first asserted timer
-    condition creates one synthetic EVENT, and a guest timer write completes
-    that reflected generation.  Reading EVENT only consumes the wakeup; it
-    must not re-enable the physical source while the old deadline is still
-    asserted.
+    condition creates one synthetic EVENT, and either a guest timer write or
+    EOI accepts that consumed generation. Reading EVENT or accepting EOI must
+    not re-enable the physical source while the old deadline is still asserted;
+    a later deassertion proves direct Windows timer programming completed it.
     """
 
     def __init__(self, event_code):
@@ -69,6 +69,7 @@ class NativeAicTimerModel:
         self.fiq_count = 0
         self.reflection_pending = False
         self.event_unread = False
+        self.eoi_accepted = False
         self.fiq_enabled = True
 
     def observe(self, asserted):
@@ -81,11 +82,18 @@ class NativeAicTimerModel:
             self.fiq_count += 1
             self.reflection_pending = True
             self.event_unread = True
+            self.eoi_accepted = False
             return True
 
         if self.reflection_pending:
-            # A still-pending generation keeps the physical FIQ suppressed.
-            self.fiq_enabled = False
+            # A consumed generation releases only after the architectural
+            # source deasserts; an unread one stays masked.
+            if not self.event_unread:
+                self.reflection_pending = False
+                self.eoi_accepted = False
+                self.fiq_enabled = True
+            else:
+                self.fiq_enabled = False
             return False
 
         self.fiq_enabled = True
@@ -105,7 +113,34 @@ class NativeAicTimerModel:
 
         self.reflection_pending = False
         self.event_unread = False
+        self.eoi_accepted = False
         self.fiq_enabled = True
+
+    def complete_consumed(self):
+        """Complete only a pending generation whose EVENT was consumed."""
+
+        if (
+            not self.reflection_pending
+            or self.event_unread
+            or self.eoi_accepted
+        ):
+            return False
+        self.eoi_accepted = True
+        return True
+
+    def expired_completion_timeout(self, elapsed_us):
+        """Rate-limit one coalesced redelivery of a still-asserted level."""
+
+        if (
+            not self.reflection_pending
+            or self.event_unread
+            or not self.eoi_accepted
+            or elapsed_us < 1000
+        ):
+            return False
+        self.reflection_pending = False
+        self.eoi_accepted = False
+        return self.observe(asserted=True)
 
 
 class NativeAicFastIpiModel:
@@ -362,12 +397,14 @@ class NativeAicContractTests(unittest.TestCase):
         self.assertEqual(timer.fiq_count, 1)
 
         # EVENT consumption clears only the HCR wake condition.  The physical
-        # timer remains masked until Windows programs its next deadline.
+        # timer remains masked while asserted, then releases when Windows's
+        # direct timer programming deasserts the source.
         self.assertEqual(timer.read_event(), 2)
         self.assertFalse(timer.event_unread)
         self.assertTrue(timer.reflection_pending)
         self.assertFalse(timer.observe(asserted=False))
-        self.assertFalse(timer.fiq_enabled)
+        self.assertFalse(timer.reflection_pending)
+        self.assertTrue(timer.fiq_enabled)
 
         timer.guest_timer_write()
         self.assertFalse(timer.reflection_pending)
@@ -389,6 +426,49 @@ class NativeAicContractTests(unittest.TestCase):
         physical.guest_timer_write()
         self.assertFalse(physical.reflection_pending)
         self.assertTrue(virtual.reflection_pending)
+
+    def test_timer_eoi_completes_only_its_consumed_generation(self):
+        timer = NativeAicTimerModel(event_code=3)
+
+        # An EOI cannot consume a token Windows has not acknowledged.
+        self.assertTrue(timer.observe(asserted=True))
+        self.assertFalse(timer.complete_consumed())
+        self.assertTrue(timer.reflection_pending)
+        self.assertTrue(timer.event_unread)
+
+        # Once EVENT is consumed, exactly one matching EOI may accept it, but an
+        # asserted one-shot remains masked until Windows changes its deadline.
+        self.assertEqual(timer.read_event(), 3)
+        self.assertTrue(timer.complete_consumed())
+        self.assertTrue(timer.reflection_pending)
+        self.assertFalse(timer.fiq_enabled)
+        self.assertFalse(timer.complete_consumed())
+        self.assertFalse(timer.observe(asserted=False))
+        self.assertFalse(timer.reflection_pending)
+        self.assertTrue(timer.fiq_enabled)
+
+        # A timer write can finish the old generation and a new deadline can
+        # fire before its late EOI.  The unread guard must preserve that newer
+        # generation instead of clearing it as the v11 bridge did.
+        self.assertTrue(timer.observe(asserted=True))
+        self.assertEqual(timer.read_event(), 3)
+        timer.guest_timer_write()
+        self.assertTrue(timer.observe(asserted=True))
+        self.assertFalse(timer.complete_consumed())
+        self.assertTrue(timer.reflection_pending)
+        self.assertTrue(timer.event_unread)
+
+    def test_expired_eoi_redelivery_is_bounded_not_starved(self):
+        timer = NativeAicTimerModel(event_code=3)
+
+        self.assertTrue(timer.observe(asserted=True))
+        self.assertEqual(timer.read_event(), 3)
+        self.assertTrue(timer.complete_consumed())
+        self.assertFalse(timer.expired_completion_timeout(elapsed_us=999))
+        self.assertEqual(timer.fiq_count, 1)
+        self.assertTrue(timer.expired_completion_timeout(elapsed_us=1000))
+        self.assertEqual(timer.fiq_count, 2)
+        self.assertTrue(timer.event_unread)
 
     def test_windows_ready_timer_bridge_uses_synthetic_events_not_aic2_targeting(self):
         ready_start = self.hv.index(

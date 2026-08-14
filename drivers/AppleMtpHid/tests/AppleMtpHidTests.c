@@ -807,9 +807,30 @@ TestTelemetryLayout(void)
     assert(offsetof(APPLE_MTP_TELEMETRY_ENDPOINT, ReportsDropped) == 12U);
     /* The decoder strides the endpoint array by this much. */
     assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, Endpoint[1]) == 96U + 16U);
-    assert(APPLE_MTP_TELEMETRY_VERSION == 3U);
+    assert(APPLE_MTP_TELEMETRY_VERSION == 5U);
     assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, VhfReadyCallbacks) == 88U);
     assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, VhfUpstreamCalls) == 92U);
+    /* Version 4: the motion counters, immediately after the endpoint array. */
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, MouseReportsWithMotion) == 160U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, LastMouseDx) == 164U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, LastMouseDy) == 168U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, LastContactCount) == 172U);
+    /*
+     * Version 5: the raw wire-frame ring.  The decoder hardcodes offset 184
+     * and stride 116, and the ring must still start where it always did --
+     * the capture buffer is carved out of Reserved2, not appended.
+     */
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, RawFrameCount) == 176U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, RawFrameDropped) == 180U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, RawFrame) == 184U);
+    assert(sizeof(APPLE_MTP_TELEMETRY_RAW_FRAME) == 116U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_PAGE, RawFrame[1]) == 184U + 116U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_RAW_FRAME, Length) == 4U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_RAW_FRAME, Interface) == 6U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_RAW_FRAME, Captured) == 7U);
+    assert(offsetof(APPLE_MTP_TELEMETRY_RAW_FRAME, Data) == 8U);
+    /* A 2-finger 98-byte frame must fit without truncation. */
+    assert(APPLE_MTP_TELEMETRY_RAW_FRAME_MAX >= 98U);
 }
 
 static void

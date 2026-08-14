@@ -149,6 +149,52 @@ AppleMtpTelemetryRecord(
         page->LastNtStatus = Status;
 }
 
+/*
+ * Capture one input frame verbatim.
+ *
+ * Called after extraction succeeds but before translation, so the bytes are
+ * what the device actually sent rather than what this driver made of them.
+ * That distinction is the whole point: every summary counter reads identically
+ * whether the device sends empty frames or sends good frames we mis-parse.
+ *
+ * Same claim-then-publish discipline as the event ring -- the page is device
+ * mapped, so the sequence counter lives in the cached context.
+ */
+static void
+AppleMtpTelemetryCaptureFrame(
+    PAPPLE_MTP_DEVICE_CONTEXT Context,
+    UCHAR Interface,
+    const UCHAR *Wire,
+    size_t WireLength
+    )
+{
+    volatile APPLE_MTP_TELEMETRY_PAGE *page = Context->TelemetryPage;
+    volatile APPLE_MTP_TELEMETRY_RAW_FRAME *slot;
+    ULONG seq;
+    ULONG copy;
+    ULONG index;
+
+    if (page == NULL || Wire == NULL || WireLength == 0U)
+        return;
+    seq = (ULONG)InterlockedIncrement(&Context->RawFrameSeq);
+    page->RawFrameCount = seq;
+    slot = &page->RawFrame[(seq - 1U) % APPLE_MTP_TELEMETRY_RAW_FRAMES];
+    copy = (ULONG)WireLength;
+    if (copy > APPLE_MTP_TELEMETRY_RAW_FRAME_MAX) {
+        copy = APPLE_MTP_TELEMETRY_RAW_FRAME_MAX;
+        page->RawFrameDropped++;
+    }
+    slot->Seq = 0U;
+    KeMemoryBarrier();
+    slot->Length = (USHORT)WireLength;
+    slot->Interface = Interface;
+    slot->Captured = (UCHAR)copy;
+    for (index = 0; index < copy; index++)
+        slot->Data[index] = Wire[index];
+    KeMemoryBarrier();
+    slot->Seq = seq;
+}
+
 static void
 AppleMtpTelemetrySync(
     PAPPLE_MTP_DEVICE_CONTEXT Context
@@ -172,6 +218,10 @@ AppleMtpTelemetrySync(
     page->WorkItemPasses = Context->WorkItemPasses;
     page->VhfReadyCallbacks = Context->VhfReadyCallbacks;
     page->VhfUpstreamCalls = Context->VhfUpstreamCalls;
+    page->MouseReportsWithMotion = Context->MouseReportsWithMotion;
+    page->LastMouseDx = Context->LastMouseDx;
+    page->LastMouseDy = Context->LastMouseDy;
+    page->LastContactCount = Context->LastContactCount;
     for (index = 0; index < APPLE_MTP_HID_ENDPOINT_COUNT; index++) {
         const APPLE_MTP_ENDPOINT *endpoint = &Context->Endpoints[index];
         volatile APPLE_MTP_TELEMETRY_ENDPOINT *snap = &page->Endpoint[index];
@@ -1127,6 +1177,16 @@ AppleMtpHandleInputReport(
         Context->ReportsDropped++;
         return;
     }
+    /*
+     * Capture before translating.  Both devices go through here, and the
+     * Interface field in the slot says which one, so a single boot answers
+     * "what is the trackpad sending" and "what is the keyboard sending" at
+     * once.  Replay the bytes offline through AppleTrackpadPrecisionTranslateMtp
+     * to see exactly what this driver would have produced from them.
+     */
+    AppleMtpTelemetryCaptureFrame(
+        Context, endpoint->Interface, report.WireReport,
+        report.WireReportLength);
     if (endpoint->Kind == AppleMtpHidMultiTouch) {
         KeAcquireSpinLock(&Context->TransportLock, &oldIrql);
         status = AppleTrackpadPrecisionTranslateMtp(
@@ -1138,15 +1198,31 @@ AppleMtpHandleInputReport(
         if (NT_SUCCESS(status)) {
             endpoint->PrecisionReportsTranslated++;
             /*
-             * Until the host selects multitouch through the Input Mode
-             * feature, a Precision Touchpad is required to speak the mouse
-             * collection -- and in an environment that never loads the PTP
-             * stack at all, such as Setup, that is the only collection with a
-             * driver bound to it.  Contact reports there are accepted and
-             * discarded.
+             * Honour the host's Input Mode selection.
+             *
+             * This used to claim that Setup never loads the PTP stack, so that
+             * contact reports there were "accepted and discarded" and only the
+             * mouse collection had a driver bound to it.  That is FALSE, and
+             * it was measured false under QEMU on 2026-08-14 with this exact
+             * 565-byte descriptor: with Input Mode = 3 and contact reports
+             * being submitted, the Setup cursor tracks them.  The axis test
+             * that showed it moved the contact only in Y and saw the cursor
+             * travel 336 px in Y against 2 px in X.  Setup also selects
+             * Input Mode = 3 by itself, so a PTP consumer is demonstrably
+             * bound there.
+             *
+             * DISPROVEN as the cause of dead input, 2026-08-14.  The v28
+             * candidate forced `mouseMode = TRUE` here so the driver ignored
+             * MTConfig's Input Mode = 3 and kept speaking the mouse
+             * collection.  The cursor still did not move.  The real defect was
+             * one layer down: a stale hardware-line claim in the HAL extension
+             * made every accept for AIC line 1277 return spurious, so the
+             * reports being translated here had already stopped arriving.
+             * Honour the host's selection again -- overriding it costs
+             * gestures and bought nothing.
              */
-            mouseMode = AppleTrackpadPrecisionMouseModeActive(
-                &endpoint->Precision) ? TRUE : FALSE;
+            mouseMode =
+                AppleTrackpadPrecisionMouseModeActive(&endpoint->Precision);
             if (mouseMode &&
                 AppleTrackpadPrecisionBuildMouseReport(
                     &endpoint->Precision, precisionReport, mouseReport) !=
@@ -1182,6 +1258,27 @@ AppleMtpHandleInputReport(
             transfer.reportId = APPLE_TRACKPAD_PRECISION_REPORT_ID;
             transfer.reportBuffer = precisionReport;
             transfer.reportBufferLen = sizeof(precisionReport);
+        }
+        /*
+         * Record whether this report carries movement, before VHF sees it.
+         *
+         * ReportsSubmitted counts what was handed over, not what was in it, so
+         * it cannot separate "the device frames are empty" from "Windows is
+         * discarding good reports" -- the two remaining explanations for a
+         * frozen cursor.  Contact count is at report[48] and the button at
+         * [49] (AppleTrackpadPrecisionTests.c:183), not at the end.
+         * mouseReport is only populated in mouse mode, so read dx/dy only
+         * there.
+         */
+        Context->LastContactCount = precisionReport[48];
+        if (mouseMode) {
+            Context->LastMouseDx = (LONG)(CHAR)mouseReport[2];
+            Context->LastMouseDy = (LONG)(CHAR)mouseReport[3];
+            if (mouseReport[2] != 0U || mouseReport[3] != 0U) {
+                Context->MouseReportsWithMotion++;
+            }
+        } else if (precisionReport[48] != 0U) {
+            Context->MouseReportsWithMotion++;
         }
     } else {
         transfer.reportId = report.ReportId;
@@ -1273,6 +1370,17 @@ AppleMtpEvtInterruptIsr(
         AppleDockChannelSuccess || (flags & rxBit) == 0U)
         return FALSE;
 
+    /*
+     * DockChannel RX is level-triggered by the non-empty FIFO.  Acknowledge
+     * alone therefore reasserts the line before this DPC can run and may
+     * starve the only code that drains the FIFO.  Mask RX at the source while
+     * preserving every other channel and the TX state; the DPC owns the mask
+     * until it has consumed this batch.
+     */
+    flags = AppleMtpReadRegister(
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
+    AppleMtpWriteRegister(
+        &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, flags & ~rxBit);
     AppleMtpWriteRegister(
         &context->Irq, APPLE_DOCKCHANNEL_IRQ_FLAG_OFFSET, rxBit);
     context->InterruptCount++;
@@ -1290,6 +1398,9 @@ AppleMtpEvtInterruptDpc(
     PAPPLE_MTP_DEVICE_CONTEXT context = AppleMtpGetDeviceContext(device);
     ULONG available;
     ULONG budget;
+    ULONG mask;
+    uint32_t txBit;
+    uint32_t rxBit;
 
     UNREFERENCED_PARAMETER(AssociatedObject);
     if (InterlockedCompareExchange(&context->Active, 1, 1) == 0)
@@ -1315,6 +1426,21 @@ AppleMtpEvtInterruptDpc(
     }
     AppleMtpWriteRegister(
         &context->Config, APPLE_DOCKCHANNEL_CONFIG_RX_THRESH, 1U);
+
+    /*
+     * The ISR masked this level source before deferring.  Re-enable it only
+     * after the FIFO snapshot has been drained; bytes that arrived meanwhile
+     * leave RX_COUNT non-zero and assert a fresh interrupt immediately.
+     */
+    if (AppleDockChannelIrqBits(
+            APPLE_MTP_HID_DOCKCHANNEL_INDEX, &txBit, &rxBit) ==
+            AppleDockChannelSuccess &&
+        InterlockedCompareExchange(&context->Active, 1, 1) != 0) {
+        mask = AppleMtpReadRegister(
+            &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET);
+        AppleMtpWriteRegister(
+            &context->Irq, APPLE_DOCKCHANNEL_IRQ_MASK_OFFSET, mask | rxBit);
+    }
 }
 
 static void
@@ -1391,6 +1517,25 @@ AppleMtpQueueVhfOperation(
         Kind != AppleMtpVhfWriteReport) {
         AppleMtpCompletePrecisionFeature(
             Endpoint, VhfOperationHandle, HidTransferPacket, Kind);
+        return;
+    }
+
+    /*
+     * Synthetic mode has no DockChannel and no MMIO windows, so the transport
+     * path below would dereference NULL.  Only the MultiTouch endpoint is
+     * saved by the shortcut above; every other synthetic endpoint reaches
+     * here the moment Windows queries one of its feature reports -- and the
+     * real keyboard descriptor declares feature report ID 9, so Windows does,
+     * during enumeration.  That crashed the guest into a boot loop before
+     * Setup finished painting, which read as "the keyboard endpoint is
+     * broken" rather than "the harness has no transport".
+     *
+     * D0Entry sets Active = 1 in synthetic mode too, so the Active == 0
+     * early-out below does not cover this.
+     */
+    if (context->SyntheticMode) {
+        (void)VhfAsyncOperationComplete(
+            VhfOperationHandle, STATUS_NOT_SUPPORTED);
         return;
     }
 
@@ -1548,27 +1693,162 @@ AppleMtpEvtOperationTimeout(
      */
     if (context->SyntheticMode) {
         PAPPLE_MTP_ENDPOINT endpoint = &context->Endpoints[0];
-        UCHAR report[APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_LENGTH];
+        UCHAR apple[1U + 38U + 30U];
+        UCHAR precisionReport[APPLE_TRACKPAD_PRECISION_REPORT_LENGTH];
+        UCHAR mouseReport[APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_LENGTH];
         HID_XFER_PACKET transfer;
-        static const signed char stepX[4] = { 6, 0, -6, 0 };
-        static const signed char stepY[4] = { 0, 6, 0, -6 };
-        ULONG phase = (context->SyntheticPhase / 20U) & 3U;
+        static const SHORT stepX[4] = { 100, 0, -100, 0 };
+        static const SHORT stepY[4] = { 0, 100, 0, -100 };
+        static SHORT synthX;
+        static SHORT synthY;
+        static BOOLEAN modeSelected;
+        ULONG pass = context->SyntheticPhase;
+        ULONG phase = (pass / 20U) & 3U;
+        ULONG finger = 1U + 38U;
+        BOOLEAN mouseMode;
 
         context->SyntheticPhase++;
-        if (endpoint->Vhf != NULL) {
-            report[0] = APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID;
-            report[1] = 0U;
-            report[2] = (UCHAR)stepX[phase];
-            report[3] = (UCHAR)stepY[phase];
+        if (endpoint->Vhf == NULL)
+            return;
+
+        /*
+         * Start in the middle of the pad's usable raw range
+         * (X -5900..6500, Y -200..7400).  A square that leaves the range
+         * saturates to the clamp and parks the cursor in a screen corner,
+         * which reads exactly like "nothing is being delivered".
+         */
+        if (pass == 0U) {
+            synthX = 300;
+            synthY = 3600;
+        }
+
+        /*
+         * One mode for the whole run, selected at build time.  Segmenting a
+         * single boot into timed arms was tried and is not readable: there is
+         * no on-screen marker for the moment the mode flips, so a cursor that
+         * keeps moving cannot be told apart from a flip that never happened.
+         *
+         * Select on the first pass that actually has a VHF handle, NOT on a
+         * sweep count.  SyntheticPhase advances from the first sweep, but
+         * VhfCreate lands several sweeps later; keying the flip to pass 0 ran
+         * it while Vhf was still NULL -- above the early return -- so the mode
+         * was never selected and the run silently measured the mouse arm.
+         */
+        if (!modeSelected) {
+            modeSelected = TRUE;
+            if (APPLE_MTP_HID_SYNTHETIC_CONTACT_MODE) {
+                UCHAR mode[2];
+
+                mode[0] = APPLE_TRACKPAD_PRECISION_MODE_REPORT_ID;
+                mode[1] =
+                    (UCHAR)APPLE_TRACKPAD_PRECISION_INPUT_MODE_MULTITOUCH;
+                (VOID)AppleTrackpadPrecisionSetFeature(
+                    &endpoint->Precision, mode[0], mode, sizeof(mode));
+            }
+        }
+
+        /*
+         * Move the contact along a different AXIS depending on which branch
+         * will submit, so the direction of cursor travel identifies the branch
+         * that actually ran:
+         *
+         *   cursor travels HORIZONTALLY -> mouse collection was submitted
+         *   cursor travels VERTICALLY   -> contact collection was submitted,
+         *                                  and Setup consumes it
+         *   cursor does not move        -> contacts submitted and discarded
+         *
+         * Both collections produce *relative* pointer motion -- a Windows
+         * Precision Touchpad is not an absolute digitiser -- so position
+         * cannot discriminate and only the axis can.  An earlier attempt used
+         * "square vs vertical", which failed because the mouse arm was never
+         * actually entered and both runs looked alike.
+         */
+        mouseMode = AppleTrackpadPrecisionMouseModeActive(
+                        &endpoint->Precision) ? TRUE : FALSE;
+        if (mouseMode) {
+            synthX = (SHORT)(synthX + (((pass / 20U) & 1U) ? -100 : 100));
+        } else {
+            synthY = (SHORT)(synthY + (((pass / 20U) & 1U) ? -100 : 100));
+        }
+        (VOID)stepX; (VOID)stepY; (VOID)phase;
+
+        /*
+         * Build a real MTP frame and run the real translate, so this exercises
+         * the same code the hardware path does rather than a hand-rolled
+         * report.  Layout mirrors MakeMtpReport in AppleTrackpadPrecisionTests.
+         */
+        RtlZeroMemory(apple, sizeof(apple));
+        apple[0] = 0x75U;                  /* MTP synthetic report id */
+        apple[1U + 22U] = 1U;              /* one contact */
+        apple[1U + 23U] = 0U;              /* button clear */
+        apple[finger + 4U] = (UCHAR)((USHORT)synthX & 0xffU);
+        apple[finger + 5U] = (UCHAR)(((USHORT)synthX >> 8) & 0xffU);
+        apple[finger + 6U] = (UCHAR)((USHORT)synthY & 0xffU);
+        apple[finger + 7U] = (UCHAR)(((USHORT)synthY >> 8) & 0xffU);
+        apple[finger + 18U] = 10U;         /* non-zero size, or it is ignored */
+
+        if (AppleTrackpadPrecisionTranslateMtp(
+                &endpoint->Precision, apple, sizeof(apple),
+                (USHORT)(KeQueryInterruptTime() / 1000U),
+                precisionReport) != AppleTrackpadPrecisionSuccess)
+            return;
+
+        if (mouseMode) {
+            if (AppleTrackpadPrecisionBuildMouseReport(
+                    &endpoint->Precision, precisionReport, mouseReport) !=
+                AppleTrackpadPrecisionSuccess)
+                return;
             transfer.reportId = APPLE_TRACKPAD_PRECISION_MOUSE_REPORT_ID;
-            transfer.reportBuffer = report;
-            transfer.reportBufferLen = sizeof(report);
-            if (NT_SUCCESS(VhfReadReportSubmit(endpoint->Vhf, &transfer))) {
-                context->ReportsSubmitted++;
-                endpoint->ReportsSubmitted++;
-            } else {
-                context->ReportsDropped++;
-                endpoint->ReportsDropped++;
+            transfer.reportBuffer = mouseReport;
+            transfer.reportBufferLen = sizeof(mouseReport);
+        } else {
+            transfer.reportId = APPLE_TRACKPAD_PRECISION_REPORT_ID;
+            transfer.reportBuffer = precisionReport;
+            transfer.reportBufferLen = sizeof(precisionReport);
+        }
+        if (NT_SUCCESS(VhfReadReportSubmit(endpoint->Vhf, &transfer))) {
+            context->ReportsSubmitted++;
+            endpoint->ReportsSubmitted++;
+        } else {
+            context->ReportsDropped++;
+            endpoint->ReportsDropped++;
+        }
+
+        /*
+         * Keyboard arm: press Shift+F10 once, then release.  Setup opens a
+         * command prompt on Shift+F10, so a console window appearing is an
+         * unmistakable full-screen signal that a synthesised HID report
+         * reached an application -- far more reliable to read than a character
+         * landing in a text box that may not have focus.
+         *
+         * Report layout is the device's own: ID 1, modifiers, reserved, six
+         * key slots, then one consumer bit and seven vendor bits.  0x02 is
+         * LeftShift, 0x43 is F10.
+         */
+        {
+            PAPPLE_MTP_ENDPOINT kbd = &context->Endpoints[1];
+            UCHAR key[10];
+
+            if (APPLE_MTP_HID_SYNTHETIC_KEYBOARD_ENDPOINT &&
+                kbd->Vhf != NULL &&
+                (pass == APPLE_MTP_HID_SYNTHETIC_KEY_PASS ||
+                 pass == APPLE_MTP_HID_SYNTHETIC_KEY_PASS + 3U)) {
+                RtlZeroMemory(key, sizeof(key));
+                key[0] = 1U;                       /* report id */
+                if (pass == APPLE_MTP_HID_SYNTHETIC_KEY_PASS) {
+                    key[1] = 0x02U;                /* LeftShift */
+                    key[3] = 0x43U;                /* F10 */
+                }
+                transfer.reportId = 1U;
+                transfer.reportBuffer = key;
+                transfer.reportBufferLen = sizeof(key);
+                if (NT_SUCCESS(VhfReadReportSubmit(kbd->Vhf, &transfer))) {
+                    context->ReportsSubmitted++;
+                    kbd->ReportsSubmitted++;
+                } else {
+                    context->ReportsDropped++;
+                    kbd->ReportsDropped++;
+                }
             }
         }
         return;
@@ -2431,6 +2711,39 @@ AppleMtpEvtEndpointWorkItem(
     }
 }
 
+
+/*
+ * The J813 keyboard's REAL HID report descriptor, captured from the device over
+ * MTP on bare m1n1 (mtp_cbor.log, interface 2/keyboard).  189 bytes, which is
+ * exactly the desclen the live Windows telemetry reports, so this is the
+ * deployed descriptor and not a reconstruction.
+ *
+ * Report ID 1 input is 1 modifier byte + 1 reserved + 6 key slots + 1 consumer
+ * bit + 7 vendor bits = 9 data bytes, so 10 bytes on the wire including the ID.
+ * That matches the captured reports (01 00 00 2c 00 ... = Space) exactly.
+ *
+ * Synthetic mode uses it to test the keyboard collection end to end, which the
+ * trackpad-only synthetic endpoint never could.
+ */
+static const UCHAR gAppleMtpSyntheticKeyboardDescriptor[] = {
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xe0,
+    0x29, 0xe7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01, 0x05, 0x08,
+    0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xff, 0x00, 0x05, 0x07, 0x19,
+    0x00, 0x29, 0xff, 0x81, 0x00, 0x05, 0x0c, 0x75, 0x01, 0x95, 0x01, 0x09,
+    0xb8, 0x15, 0x00, 0x25, 0x01, 0x81, 0x02, 0x05, 0xff, 0x09, 0x03, 0x75,
+    0x07, 0x95, 0x01, 0x81, 0x02, 0xc0, 0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
+    0x85, 0x52, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x09, 0xcd,
+    0x81, 0x02, 0x09, 0xb3, 0x81, 0x02, 0x09, 0xb4, 0x81, 0x02, 0x09, 0xb5,
+    0x81, 0x02, 0x09, 0xb6, 0x81, 0x02, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01,
+    0x85, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x06, 0x01,
+    0xff, 0x09, 0x0b, 0xb1, 0x02, 0x75, 0x08, 0x95, 0x02, 0xb1, 0x01, 0xc0,
+    0x06, 0x00, 0xff, 0x09, 0x06, 0xa1, 0x01, 0x06, 0x00, 0xff, 0x09, 0x06,
+    0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x40, 0x85, 0x3f, 0x81,
+    0x22, 0x76, 0x00, 0x40, 0x95, 0x02, 0xb1, 0x01, 0xc0,
+};
+
 NTSTATUS
 AppleMtpEvtPrepareHardware(
     WDFDEVICE Device,
@@ -2486,6 +2799,34 @@ AppleMtpEvtPrepareHardware(
         /* Nothing can answer a dimensions query here; use the fallbacks. */
         endpoint->PrecisionDimensionsComplete = TRUE;
         endpoint->Bootstrap.State = AppleMtpBootstrapReady;
+
+        /*
+         * Second endpoint: the real keyboard, with the device's own captured
+         * descriptor.  The trackpad endpoint alone could never test the
+         * keyboard collection, and the keyboard is the cleaner J813 failure --
+         * its path has no Precision/PTP logic at all, yet 14 reports were
+         * submitted with kbdhid Started and nothing appeared on screen.
+         */
+        if (APPLE_MTP_HID_SYNTHETIC_KEYBOARD_ENDPOINT) {
+            PAPPLE_MTP_ENDPOINT kbd = &context->Endpoints[1];
+
+            kbd->Device = context;
+            kbd->Kind = AppleMtpHidKeyboard;
+            kbd->Interface = 2U;
+            kbd->Present = TRUE;
+            AppleMtpInitializeVhfInstanceId(kbd);
+            RtlCopyMemory(kbd->Descriptor,
+                          gAppleMtpSyntheticKeyboardDescriptor,
+                          sizeof(gAppleMtpSyntheticKeyboardDescriptor));
+            kbd->DescriptorLength =
+                (USHORT)sizeof(gAppleMtpSyntheticKeyboardDescriptor);
+            kbd->DescriptorComplete = TRUE;
+            kbd->UsesReportIds = 1;
+            kbd->Ready = TRUE;
+            kbd->CreatePending = TRUE;
+            kbd->Bootstrap.State = AppleMtpBootstrapReady;
+        }
+
         WdfWorkItemEnqueue(context->EndpointWorkItem);
         return STATUS_SUCCESS;
     }

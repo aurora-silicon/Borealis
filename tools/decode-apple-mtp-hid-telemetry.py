@@ -41,7 +41,7 @@ PHYS = 0x100200FF000
 PAGE_SIZE = 0x1000
 
 MAGIC = 0x5450544D  # 'MTPT' little-endian
-VERSION = 3
+VERSION = 5
 RING_OFFSET = 2048
 RING_ENTRIES = 128
 ENDPOINT_OFFSET = 96
@@ -102,11 +102,29 @@ GLOBALS = [
     # collection.  That is the expected steady state wherever the Precision
     # Touchpad stack is not loaded, e.g. Setup.
     "PrecisionInputMode",
-    # The pair that says whether anything upstream is bound at all.  Reports
-    # submitted with both of these at zero went nowhere.
+    # VhfUpstreamCalls proves an upper driver is bound (async feature/output
+    # operations only arrive from one).  VhfReadyCallbacks is structurally
+    # pinned at zero -- the callback is deliberately unregistered -- so it is
+    # evidence of nothing.  Do not read it as "nothing is listening".
     "VhfReadyCallbacks",
     "VhfUpstreamCalls",
 ]
+
+# Offset 160, added in version 4.  Answers whether a submitted report actually
+# carried movement: MouseReportsWithMotion near zero against a large
+# ReportsSubmitted means the frames are empty; near-parity means the reports
+# are good and something above VHF is discarding them.
+MOTION_OFFSET = 160
+# Offset 176, added in version 5: the raw wire frames, exactly as the device
+# sent them.  Every counter above is a summary, and the two live explanations
+# for dead input (the device sends empty frames / it sends good frames we
+# mis-parse) produce identical summaries.  Only these bytes separate them.
+RAW_OFFSET = 176
+RAW_FRAMES = 8
+RAW_FRAME_MAX = 108
+RAW_FRAME_STRIDE = 116
+MOTION = ["MouseReportsWithMotion", "LastMouseDx", "LastMouseDy",
+          "LastContactCount"]
 
 
 def name(table: list[str], value: int) -> str:
@@ -164,6 +182,28 @@ def decode(page: bytes) -> int:
             print(f"  {label:<22} 0x{value:08x}")
         else:
             print(f"  {label:<22} {value}")
+
+    motion = struct.unpack_from("<IiiI", page, MOTION_OFFSET)
+    print("\n-- motion --")
+    for label, value in zip(MOTION, motion):
+        print(f"  {label:<22} {value}")
+
+    raw_count, raw_dropped = struct.unpack_from("<II", page, RAW_OFFSET)
+    print("\n-- raw wire frames --")
+    print(f"  RawFrameCount          {raw_count}  (truncated: {raw_dropped})")
+    frames = []
+    for slot in range(RAW_FRAMES):
+        base = RAW_OFFSET + 8 + RAW_FRAME_STRIDE * slot
+        seq, length, iface_num, captured = struct.unpack_from("<IHBB", page, base)
+        if seq == 0:
+            continue
+        data = page[base + 8:base + 8 + min(captured, RAW_FRAME_MAX)]
+        frames.append((seq, iface_num, length, data))
+    if not frames:
+        print("  (none captured -- no input frame ever reached the driver)")
+    for seq, iface_num, length, data in sorted(frames):
+        print(f"  #{seq} if{iface_num} len={length}")
+        print(f"      {data.hex()}")
 
     print("\n-- endpoints --")
     for index in range(ENDPOINT_COUNT):
