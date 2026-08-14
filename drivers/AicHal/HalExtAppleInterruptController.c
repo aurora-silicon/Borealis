@@ -204,6 +204,84 @@ static void NtasiRecord(ULONG Step)
  * the last thing the machine does, so it must be visible in gNtasiProgress.
  */
 #define NTASI_STEP_LINE_STATE_REJECT 40
+/*
+ * The EOI early-returns, as steps rather than counters.
+ *
+ * AppleAicEndOfInterrupt can return six different ways without re-enabling the
+ * auto-masked hardware source.  Measured on J813 2026-08-14: the MTP line goes
+ * masked=1 asserted=1 and stays there forever -- keyboard and trackpad die a
+ * few seconds after they start working -- so exactly one of these ran.  The
+ * gNtasiAic* counters that would say which are behind NTASI_AIC_DIAGNOSTICS,
+ * and reading them needs a live guest, the matching map and a working preload;
+ * one path had no counter at all.
+ *
+ * Steps need none of that: they land in m1n1's log as `ntasi-step: N` in the
+ * shipping build.  One-shot per class via NTASI_EOI_FAULT, so a repeating
+ * fault cannot flood the SMC channel or perturb the timing of the path being
+ * measured.
+ */
+#define NTASI_STEP_EOI_BAD_CPU       41
+#define NTASI_STEP_EOI_NO_DEPTH      42
+#define NTASI_STEP_EOI_MISMATCH      43
+#define NTASI_STEP_EOI_COMPLETE_ERR  44
+#define NTASI_STEP_EOI_RELEASE_FAIL  45
+#define NTASI_STEP_EOI_ADMISSION_FAIL 46
+/*
+ * The exits that were still silent after the first pass.  Measured 2026-08-14:
+ * the trackpad dies with line 1277 masked+asserted and NONE of 41..46 set, so
+ * EndOfInterrupt is not bailing out any of those six ways.  The remaining ways
+ * to strand a line are the two uninstrumented EOI exits, and -- far more
+ * likely -- the ACCEPT side: AcceptAndGetSource reads the EVENT register,
+ * which auto-masks the source in hardware, and if it then swallows the event
+ * as spurious/fatal Windows is never told to dispatch, so no EOI is ever
+ * called and the line stays masked forever.  That matches the trace exactly:
+ * 67 clean unmasks, then nothing at all.
+ */
+#define NTASI_STEP_EOI_TYPE0_WITH_HW 47
+#define NTASI_STEP_EOI_CONTEXT_NULL  48
+#define NTASI_STEP_ACCEPT_SPURIOUS   49
+#define NTASI_STEP_ACCEPT_FATAL      50
+/*
+ * Step 49 was shared by nine different `return InterruptBeginSpurious` sites,
+ * which is one step too few to answer the only question that mattered.
+ *
+ * Measured on the v28 boot (`boot-internal-storage-windows-20260814-083028.log`)
+ * the guest unmask of line 1277 and step 49 alternate in exact lockstep --
+ * unmask #28, 49, #29, 49, #30, 49, #31 -- and then the line stays
+ * masked=1 asserted=1 for the remaining 15,000 lines of the boot.  Every
+ * accept for that line was being refused, so the site had to be the one below
+ * that refuses on a failed hardware claim.  Splitting the sites turns that
+ * inference into a reading.
+ */
+#define NTASI_STEP_ACCEPT_CLAIM_DUPLICATE 51
+#define NTASI_STEP_ACCEPT_CLAIM_STALE     52
+#define NTASI_STEP_ACCEPT_SPUR_BRIDGE     53
+#define NTASI_STEP_ACCEPT_SPUR_LOCAL_OFF  54
+#define NTASI_STEP_ACCEPT_SPUR_FORWARDED  55
+#define NTASI_STEP_ACCEPT_SPUR_FWD_DROP   56
+#define NTASI_STEP_ACCEPT_SPUR_IPI_CLASS  57
+#define NTASI_STEP_ACCEPT_SPUR_IPI_EMPTY  58
+#define NTASI_STEP_ACCEPT_SPUR_AFFINITY   59
+#define NTASI_STEP_ACCEPT_SPUR_DECODE     60
+/*
+ * Line enable/disable transitions, with the physical AIC line encoded in the
+ * step number itself so it lands in m1n1's log as a readable number
+ * (line 1277 disabled -> `ntasi-step: 101277`).
+ *
+ * Measured on the v29 boot: line 1277 was unmasked four times by
+ * NtasiProgramLineAdmission -- which requires Enabled == TRUE -- and then read
+ * back as claim-clear, priority-mask-clear and still masked, which is only
+ * possible with Enabled == FALSE.  So Windows disabled the line under us and
+ * the interesting question is when, and next to what else.  A step is the only
+ * instrument that survives the guest bugchecking afterwards.
+ */
+/*
+ * A carrier-cache refresh that would have disabled a natively-enabled line,
+ * and was refused.  Rate-limited through NTASI_EOI_FAULT like the others.
+ */
+#define NTASI_STEP_CARRIER_REFRESH_BLOCKED 61
+#define NTASI_STEP_LINE_DISABLE_BASE UINT32_C(100000)
+#define NTASI_STEP_LINE_ENABLE_BASE  UINT32_C(200000)
 #define NTASI_QEMU_IPI_DOORBELL     UINT32_C(0x104)
 /* T8142FamilyPkg.dsc.inc publishes the virtual timer as GSIV 18. */
 #define NTASI_GIC_GTDT_VIRTUAL_LINE UINT32_C(18)
@@ -234,6 +312,53 @@ static void NtasiRecord(ULONG Step)
  * instead of one `g` per probe.
  */
 #define NTASI_LOG(step) NtasiRecord((ULONG)(step))
+
+/*
+ * One-shot-per-class reporting for the EOI early-returns.
+ *
+ * A dropped EOI leaves the AIC source auto-masked forever, so the interesting
+ * event is the FIRST one of each kind; every later occurrence is a consequence.
+ * Reporting once also keeps this safe: the SMC cannot repeat inside an
+ * interrupt path, so it cannot change the timing of the fault it is measuring.
+ */
+static volatile LONG gNtasiAicFaultCount[21];   /* steps 41..61 */
+
+/*
+ * Who last disabled a standard hardware line, for reading off a live guest.
+ * The step marker says when; these say from where.  _ReturnAddress() lands in
+ * whatever kernel routine called SetLineState, which is the caller we cannot
+ * otherwise name.
+ */
+static volatile LONG gNtasiLineTransitionCount;
+static volatile ULONG gNtasiLastDisabledLine;
+static volatile ULONG gNtasiLastDisabledCpu;
+static volatile ULONGLONG gNtasiLastDisabledCaller;
+static volatile ULONG gNtasiLastEnabledLine;
+static volatile ULONGLONG gNtasiLastEnabledCaller;
+
+/*
+ * Rate-limited, NOT one-shot.
+ *
+ * One-shot proved the paths exist but could not answer the question that
+ * matters: which one runs at the instant the line strands.  Both 47 and 49
+ * fired during the driver's startup burst and were then spent, so the death
+ * 54 unmasks later reported nothing at all.
+ *
+ * First 16 of each class, then every 64th, so a hot path cannot flood the SMC
+ * channel while a rare one still lands next to the final unmask in the log.
+ */
+#define NTASI_EOI_FAULT(step)                                                  \
+    do {                                                                       \
+        ULONG _ntasi_i = (ULONG)((step) - NTASI_STEP_EOI_BAD_CPU);             \
+        if (_ntasi_i < RTL_NUMBER_OF(gNtasiAicFaultCount)) {                   \
+            LONG _ntasi_n =                                                    \
+                InterlockedIncrement(&gNtasiAicFaultCount[_ntasi_i]);          \
+            if (_ntasi_n <= 16 || (_ntasi_n & 63) == 0) {                      \
+                NTASI_LOG(step);                                               \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
+
 #define NTASI_QEMU_TRACE(value)                                                \
     do {                                                                       \
         if (NTASI_ENABLE_QEMU_MMIO_TRACING && gAic.Registers != NULL) {       \
@@ -1299,6 +1424,41 @@ static volatile LONG gNtasiConnectedLineCount;
  * CSRT alias set before an asserted high AIC line remains masked forever.
  */
 static volatile INTERRUPT_LINE_STATE *gNtasiCarrierStandardStates;
+
+/*
+ * Physical AIC lines that Windows enabled through OUR controller.
+ *
+ * An aliased line can be programmed either way: through the carrier's
+ * SetLineState (the usual route for a CSRT alias, which is what
+ * NtasiRefreshCachedCarrierAliasStates exists to reconcile) or, once we own
+ * the controller, through AppleAicSetLineState.  The carrier cache is only
+ * authoritative for the first kind.  For the second it holds whatever it held
+ * before the handoff -- which for MTP's GSIV 995 is "disabled" -- and the
+ * refresh then "reconciles" a live line back to disabled on the very next
+ * accept, masking it for the rest of the boot with no SetLineState call to
+ * show for it.  Measured on J813: 16 unmasks, then Enabled=FALSE with claim
+ * and priority-mask bits both clear.
+ */
+static volatile LONG gNtasiNativeEnabledLine[NTASI_AIC_BITMAP_WORDS];
+
+/*
+ * Admission call trace for one line.
+ *
+ * The J813 MTP line ends every boot enabled, unclaimed, not priority-parked
+ * and still masked -- a state NtasiProgramLineAdmission cannot produce, since
+ * those inputs give ShouldSignal = TRUE and an unmask.  Three fixes were built
+ * on the inference that admission ran and decided to mask; each was wrong.
+ * Count the calls instead, and record the decision inputs of the last one, so
+ * "admission never ran again" stops being an inference.
+ */
+#define NTASI_ADMISSION_WATCH_LINE 1277u
+static volatile LONG gNtasiEoiEntries;            /* every EOI, any token */
+static volatile LONG gNtasiEoiWatchedCompletions; /* watched line completed */
+static volatile LONG gNtasiAcceptWatched;         /* watched line accepted */
+static volatile LONG gNtasiAdmissionCalls;        /* for the watched line */
+static volatile LONG gNtasiAdmissionWrites;       /* of those, that wrote */
+static volatile ULONG gNtasiAdmissionLastTerms;   /* see the packing below */
+static volatile ULONG gNtasiAdmissionLastCpu;
 static ULONG gNtasiCarrierStandardStateCount;
 
 /*
@@ -2291,6 +2451,23 @@ NtasiProgramLineAdmission(PNTASI_AIC_CONTEXT Context, ULONG FlatIrq,
         if (HardwareMasked && !ShouldSignal) {
             Write = FALSE;
         }
+        if (FlatIrq == NTASI_ADMISSION_WATCH_LINE) {
+            /*
+             * bit0 Enabled, bit1 Active, bit2 PriorityBlocked,
+             * bit3 ShouldSignal, bit4 Write, bit5 HardwareMasked,
+             * bits 8..15 the live service mask.
+             */
+            gNtasiAdmissionLastTerms =
+                (Enabled ? 1u : 0u) | (Active ? 2u : 0u) |
+                (PriorityBlocked ? 4u : 0u) | (ShouldSignal ? 8u : 0u) |
+                (Write ? 16u : 0u) | (HardwareMasked ? 32u : 0u) |
+                ((NtasiLineServiceMask(Context, FlatIrq) & 0xffu) << 8);
+            gNtasiAdmissionLastCpu = NtasiCurrentProcessor(Context);
+            InterlockedIncrement(&gNtasiAdmissionCalls);
+            if (Write) {
+                InterlockedIncrement(&gNtasiAdmissionWrites);
+            }
+        }
         if (Write) {
             Status = NtasiWriteBank(
                 Context,
@@ -3097,6 +3274,24 @@ NtasiRefreshCachedCarrierAliasStates(PNTASI_AIC_CONTEXT Context)
             (State.Flags & NTASI_LINE_STATE_ENABLED) != 0;
         if (CachedEnabled ==
             NtasiLineIsEnabled(Context, Alias->physical_irq)) {
+            continue;
+        }
+        /*
+         * Never let the carrier cache turn OFF a line the native controller
+         * was told to enable.  Windows programs an aliased line through
+         * whichever controller owns it; for MTP that is us (AppleAicSetLineState
+         * logged the enable), and the carrier's entry for that GSIV still holds
+         * its stale pre-handoff "disabled".  Reconciling on that stale value
+         * masked line 1277 permanently, which is the whole reason keyboard and
+         * trackpad died a few seconds into Setup.
+         *
+         * Enabling from the cache is still allowed -- that is this function's
+         * actual job, and the xHCI 1274 case it was written for.
+         */
+        if (!CachedEnabled &&
+            NtasiAtomicLineBitIsSet(gNtasiNativeEnabledLine,
+                                    Alias->physical_irq)) {
+            NTASI_EOI_FAULT(NTASI_STEP_CARRIER_REFRESH_BLOCKED);
             continue;
         }
         Line.UnitId = NTASI_AIC_UNIT_ID;
@@ -4115,6 +4310,50 @@ static NTSTATUS AppleAicInitializeIoUnit(PVOID InternalData)
     return STATUS_SUCCESS;
 }
 
+/*
+ * Does any processor actually hold a live active event for this line?
+ *
+ * gNtasiHardwareLineActive is a derived cache of that fact, and it is only
+ * ever cleared by NtasiReleaseHardwareLine -- which runs at EOI and on the two
+ * forward-failure paths.  Every other way out of the accept path leaves the
+ * bit set, so the cache can outlive its owner.  When it does, the consequence
+ * is permanent: the EVENT read auto-masks the source, the claim below fails,
+ * the event is dropped, and nothing ever unmasks the line again.
+ *
+ * Context->Active[][] is the authority, so consult it before treating a failed
+ * claim as a real duplicate.  Bounded by the live ActiveDepth per processor,
+ * on a path that only runs when a claim has already failed.
+ */
+static BOOLEAN
+NtasiHardwareLineHasLiveOwner(PNTASI_AIC_CONTEXT Context, ULONG FlatIrq)
+{
+    ULONG Cpu;
+
+    if (Context == NULL) {
+        return TRUE;
+    }
+    for (Cpu = 0; Cpu < NTASI_AIC_MAX_CPUS; ++Cpu) {
+        LONG Depth = Context->ActiveDepth[Cpu];
+        LONG Index;
+
+        if (Depth <= 0) {
+            continue;
+        }
+        if (Depth > (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
+            Depth = (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH;
+        }
+        for (Index = 0; Index < Depth; ++Index) {
+            const struct ntasi_aic_native_active_event *Candidate =
+                &Context->Active[Cpu][Index];
+
+            if (Candidate->valid && Candidate->flat_irq == FlatIrq) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
 static INTERRUPT_RESULT
 AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
 {
@@ -4134,6 +4373,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     if (Context == NULL || Line == NULL || Flags == NULL ||
         !Context->Initialized) {
         NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_FATAL);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginFatalError);
         if (Context != NULL) {
@@ -4144,6 +4384,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     Cpu = NtasiCurrentProcessor(Context);
     if (Cpu >= NTASI_AIC_MAX_CPUS) {
         NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_FATAL);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginFatalError);
         Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_CPU;
@@ -4154,6 +4395,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     Event = NtasiMmio32(Context, Context->Layout.event_address);
     if (Event == NULL) {
         NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_FATAL);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginFatalError);
         Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_EVENT_MAP;
@@ -4195,11 +4437,16 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     if ((Raw >> 16) == NTASI_AIC_EVENT_TYPE_HW) {
         NTASI_TRACE_HW_ACCEPT(Raw);
     }
+    if ((Raw & UINT32_C(0xffff)) == NTASI_ADMISSION_WATCH_LINE &&
+        ((Raw >> 16) & UINT32_C(0xff)) == NTASI_AIC_EVENT_TYPE_HW) {
+        InterlockedIncrement(&gNtasiAcceptWatched);
+    }
     Depth = Context->ActiveDepth[Cpu];
     NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastDepth,
                        Depth > 0 ? (ULONG)Depth : 0);
     if (Depth < 0 || Depth >= (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
         NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_FATAL);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginFatalError);
         Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_DEPTH;
@@ -4212,6 +4459,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     if (ntasi_aic_native_begin_event(&Context->Layout, Raw, Active,
                                &Result) != NTASI_AIC_NATIVE_OK) {
         NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_FATAL);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginFatalError);
         Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_DECODE;
@@ -4226,9 +4474,34 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
          * legitimately acquire a second Windows owner before EOI.  If a stale
          * unmask raced that boundary, keep the original owner and consume this
          * duplicate without publishing another active token.
+         *
+         * But only when there really is an original owner.  Dropping the event
+         * unconditionally is what killed J813 input: the claim bit is a cache
+         * that several accept exits leave set without an owner, and once it is
+         * stale for a line, EVERY later accept for that line takes this branch
+         * -- each one having already auto-masked the source by reading EVENT.
+         * The line can then never be delivered again.  That is visible in the
+         * v28 trace as exact lockstep between the driver's retry unmasks of
+         * line 1277 and this refusal (#28, 49, #29, 49, #30, 49, #31), ending
+         * in masked=1 asserted=1 for the rest of the boot.
+         *
+         * So ask the active stacks, which are the authority.  With a live owner
+         * this is a true duplicate and consuming it is correct -- that owner's
+         * EOI re-enables the line.  With no owner the bit is stale: drop it and
+         * re-admit the source so hardware can retry.  The retry re-enters here
+         * and claims cleanly, which bounds the recovery at one extra event and
+         * cannot spin.
          */
         *Active = (struct ntasi_aic_native_active_event){0};
         NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        if (NtasiHardwareLineHasLiveOwner(Context, Result.flat_irq)) {
+            NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_CLAIM_DUPLICATE);
+        } else {
+            (VOID)NtasiReleaseHardwareLine(Result.flat_irq);
+            (VOID)NtasiProgramLineAdmission(
+                Context, Result.flat_irq, TRUE, TRUE);
+            NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_CLAIM_STALE);
+        }
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginSpurious);
         return InterruptBeginSpurious;
@@ -4245,6 +4518,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     *Flags = Raw;
     if (Result.kind == NTASI_AIC_NATIVE_BEGIN_SPURIOUS) {
         NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_SPUR_DECODE);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginSpurious);
         return InterruptBeginSpurious;
@@ -4252,6 +4526,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
     if (Result.kind == NTASI_AIC_NATIVE_BEGIN_IPI) {
         if (Result.ipi_reason != NTASI_AIC_IPI_REASON_OTHER) {
             NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_SPUR_IPI_CLASS);
             NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                                InterruptBeginSpurious);
             return InterruptBeginSpurious;
@@ -4279,6 +4554,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
             if (!NtasiOwnsFastIpiTransport(Cpu, Raw)) {
                 Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
                 NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_FATAL);
                 NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                                    InterruptBeginFatalError);
                 return InterruptBeginFatalError;
@@ -4293,6 +4569,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
              * represented by this CPU's active IPI token. */
             Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
             NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_FATAL);
             NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                                InterruptBeginFatalError);
             return InterruptBeginFatalError;
@@ -4374,6 +4651,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                 (VOID)NtasiCommitFastIpiTransport(Cpu, Raw);
                 NtasiRearmPendingWork(Context, Cpu);
                 NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_SPUR_AFFINITY);
                 NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                                    InterruptBeginSpurious);
                 return InterruptBeginSpurious;
@@ -4420,6 +4698,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
             (VOID)NtasiCommitFastIpiTransport(Cpu, Raw);
             NtasiRearmPendingWork(Context, Cpu);
             NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_SPUR_IPI_EMPTY);
             NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                                InterruptBeginSpurious);
             return InterruptBeginSpurious;
@@ -4434,6 +4713,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
             }
             Context->LastAcceptFatalReason = NTASI_ACCEPT_FATAL_IPI_BEGIN;
             NTASI_AIC_DIAG_INC(gNtasiAicAcceptFatalCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_FATAL);
             NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                                InterruptBeginFatalError);
             Context->LastAcceptFatalActiveRaw =
@@ -4484,6 +4764,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
             KeMemoryBarrier();
             NtasiTryRepostTimerBridge(Context, Cpu);
             NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_SPUR_BRIDGE);
             NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                                InterruptBeginSpurious);
             return InterruptBeginSpurious;
@@ -4535,6 +4816,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
         */
         *Active = (struct ntasi_aic_native_active_event){0};
         NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_SPUR_LOCAL_OFF);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginSpurious);
         return InterruptBeginSpurious;
@@ -4589,6 +4871,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                     Context, Cpu, Raw, Result.flat_irq, ServiceMask)) {
                 *Active = (struct ntasi_aic_native_active_event){0};
                 NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_SPUR_FORWARDED);
                 NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                                    InterruptBeginSpurious);
                 return InterruptBeginSpurious;
@@ -4608,6 +4891,7 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
                 Context, Result.flat_irq, TRUE, TRUE);
             InterlockedIncrement(&gNtasiForwardDropped);
             NTASI_AIC_DIAG_INC(gNtasiAicAcceptSpuriousCount);
+        NTASI_EOI_FAULT(NTASI_STEP_ACCEPT_SPUR_FWD_DROP);
             NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                                InterruptBeginSpurious);
             return InterruptBeginSpurious;
@@ -4635,9 +4919,29 @@ AcceptLine:
     return InterruptBeginLine;
 }
 
+/*
+ * Match a live token against this CPU's active stack.
+ *
+ * `Token` is whatever Windows handed back to EndOfInterrupt, and there are two
+ * candidate values because the two sides of the ABI disagreed:
+ *
+ *   - the raw AIC EVENT word, which is what this file historically assumed
+ *     (see the comment at the completion site below), and
+ *   - the *published GSIV*, which is what AcceptAndGetSource actually returned
+ *     to Windows through its `Line` out-parameter.
+ *
+ * The second is what the HAL extension ABI really passes -- INTERRUPT_FUNCTION_
+ * TABLE declares `VOID (*EndOfInterrupt)(PVOID, ULONG)` and the kernel fills it
+ * with the Gsiv it was dispatched. Accepting both costs one extra comparison
+ * and makes the completion path correct under either reading, which matters
+ * because getting this wrong is silent: a hardware source is auto-masked by the
+ * EVENT read, so an unmatched EOI strands the line forever with no error
+ * anywhere. That is exactly how the J813 trackpad died a few seconds into
+ * Setup.
+ */
 static struct ntasi_aic_native_active_event *
 NtasiFindActiveEvent(PNTASI_AIC_CONTEXT Context, ULONG Cpu, LONG Depth,
-                     ULONG RawEvent, PLONG MatchIndex)
+                     ULONG Token, PLONG MatchIndex)
 {
     LONG Index;
 
@@ -4650,7 +4954,12 @@ NtasiFindActiveEvent(PNTASI_AIC_CONTEXT Context, ULONG Cpu, LONG Depth,
         struct ntasi_aic_native_active_event *Active =
             &Context->Active[Cpu][Index];
 
-        if (Active->valid && Active->raw_event == RawEvent) {
+        if (!Active->valid) {
+            continue;
+        }
+        if (Active->raw_event == Token ||
+            ntasi_aic_native_translate_physical_to_published(
+                &Context->Layout, Active->flat_irq) == Token) {
             *MatchIndex = Index;
             return Active;
         }
@@ -4678,56 +4987,146 @@ NtasiRemoveActiveEvent(PNTASI_AIC_CONTEXT Context, ULONG Cpu, LONG Depth,
     Context->ActiveDepth[Cpu] = Depth - 1;
 }
 
-static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
+static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG Token)
 {
     PNTASI_AIC_CONTEXT Context = (PNTASI_AIC_CONTEXT)InternalData;
     struct ntasi_aic_native_active_event *Active;
     struct ntasi_aic_native_eoi_operation Operation;
     ULONG Cpu;
+    ULONG RawEvent;
     ULONG FlatIrq;
     LONG Depth;
     LONG MatchIndex;
 
     if (Context == NULL) {
+        NTASI_EOI_FAULT(NTASI_STEP_EOI_CONTEXT_NULL);
         return;
     }
     NTASI_AIC_DIAG_INC(gNtasiAicEoiCount);
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastRaw, RawEvent);
-    NTASI_TRACE_EOI(RawEvent);
-    if (((RawEvent >> 16) & UINT32_C(0xff)) == 0) {
-        /*
-         * Type-0 timer/PMU values are processor-local FIQ identities, not AIC
-         * hardware EVENTs. Windows' architected timer/PMU path does not own a
-         * controller EOI for them. In particular, never let a local EOI pop
-         * the top hardware token of a nested peripheral interrupt or commit
-         * an unrelated Fast-IPI transport.  Do not use controller EOI as a
-         * timer-rearm edge: the v11 hardware candidate proved that doing so
-         * feeds an extra timer generation back into Windows and eventually
-         * trips KiCheckStall with CRITICAL_STRUCTURE_CORRUPTION (0x109/0x108).
-         * The timer-write/repost path owns reflection completion.
-         */
-        NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
-        return;
-    }
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastRaw, Token);
+    NTASI_TRACE_EOI(Token);
+    InterlockedIncrement(&gNtasiEoiEntries);
+    /*
+     * Ask the active stack first, and only then fall back to reading `Token`
+     * as a processor-local identity.
+     *
+     * This order is load-bearing.  The old code tested `((Token >> 16) & 0xff)
+     * == 0` up front and returned, on the assumption that Windows hands back
+     * the raw AIC EVENT word.  It does not -- it hands back the published GSIV
+     * from AcceptAndGetSource's `Line` out-parameter, and every GSIV on this
+     * machine is a small integer, so that test was true for *every* hardware
+     * completion.  The MTP line was therefore accepted (which auto-masks it in
+     * hardware), never completed, and never re-enabled: the trackpad worked for
+     * a few seconds at Setup and then died permanently, with ActiveDepth[6]
+     * pinned above zero for the rest of the boot.
+     *
+     * Matching first also preserves the hazard the old comment was really
+     * about -- "never let a local EOI pop the top hardware token of a nested
+     * peripheral interrupt" -- because a local identity cannot match a live
+     * hardware token, so it still cannot pop one.
+     */
     Cpu = NtasiCurrentProcessor(Context);
-    if (Cpu >= NTASI_AIC_MAX_CPUS) {
+    Depth = (Cpu < NTASI_AIC_MAX_CPUS) ? Context->ActiveDepth[Cpu] : 0;
+    MatchIndex = -1;
+    Active = NtasiFindActiveEvent(Context, Cpu, Depth, Token, &MatchIndex);
+    if (Active == NULL) {
+        /*
+         * Nothing live on this CPU answers to this token.  A processor-local
+         * timer/PMU FIQ identity is the legitimate case: it owns no AIC line
+         * and there is nothing to re-enable.  The identities still mark
+         * Windows' completion of a reflected generation; m1n1 accepts that
+         * request only for (pending && !unread), so a timer write makes the
+         * EOI stale and a newer unread generation is preserved.  That
+         * generation guard is the distinction the v11 candidate lacked, whose
+         * unconditional rearm eventually tripped KiCheckStall with 0x109/0x108.
+         */
+        /*
+         * Identify a processor-local identity BY VALUE, never by the type
+         * field of the token.
+         *
+         * `Token` is the published GSIV, and every GSIV on this machine is a
+         * small integer, so `((Token >> 16) & 0xff) == 0` is true for all of
+         * them -- MTP's GSIV 995 included.  This branch therefore swallowed
+         * every unmatched *hardware* completion: it matched neither identity,
+         * did nothing, and returned.  The source had already been auto-masked
+         * by the EVENT read, so the line stayed masked for the rest of the
+         * boot, and NTASI_STEP_EOI_MISMATCH below could never be reached --
+         * which is why it read as zero on every boot and was mistaken for
+         * evidence that this path was healthy.
+         *
+         * This is the same wrong test that v27 removed from the matched path;
+         * it survived here.  See NtasiFindActiveEvent.
+         */
+        if (Token == NTASI_AIC_FIQ_GUEST_PHYS) {
+            NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
+            (VOID)NtasiTimerReflectCall(UINT64_C(17));
+            return;
+        }
+        if (Token == NTASI_AIC_FIQ_GUEST_VIRT) {
+            NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
+            (VOID)NtasiTimerReflectCall(UINT64_C(18));
+            return;
+        }
+        if (NtasiLineIsProcessorLocal(Token)) {
+            NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
+            return;
+        }
+        if (Cpu >= NTASI_AIC_MAX_CPUS) {
+            NTASI_EOI_FAULT(NTASI_STEP_EOI_BAD_CPU);
+            return;
+        }
+        /*
+         * An unmatched completion for a real hardware line.  Whatever lost the
+         * active entry, the source is masked and nobody else will reopen it:
+         * EOI and SetLineState are the only callers of admission, and
+         * SetPriority only revisits a line on an IRQL transition that crosses
+         * its priority.  Release and re-admit so a dropped completion costs one
+         * interrupt instead of the line.
+         */
+        {
+            ULONG MissedIrq =
+                ntasi_aic_native_translate_published_to_physical(
+                    &Context->Layout, Token);
+
+            if (NtasiLineIsValid(Context, MissedIrq)) {
+                (VOID)NtasiReleaseHardwareLine(MissedIrq);
+                (VOID)NtasiProgramLineAdmission(Context, MissedIrq, TRUE, TRUE);
+            }
+        }
+        if (Depth <= 0 || Depth > (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
+            NTASI_AIC_DIAG_INC(gNtasiAicEoiNoDepthCount);
+            NTASI_EOI_FAULT(NTASI_STEP_EOI_NO_DEPTH);
+            return;
+        }
+        NTASI_AIC_DIAG_INC(gNtasiAicEoiMismatchCount);
+        NTASI_EOI_FAULT(NTASI_STEP_EOI_MISMATCH);
         return;
     }
+    /*
+     * From here on the authority is the matched event, not the token: the
+     * stack holds the real EVENT word whichever of the two values Windows
+     * chose to return.
+     */
+    RawEvent = Active->raw_event;
     NTASI_AIC_DIAG_SET(gNtasiAicEoiLastCpu, Cpu);
-    Depth = Context->ActiveDepth[Cpu];
-    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastDepth,
-                       Depth > 0 ? (ULONG)Depth : 0);
-    if (Depth <= 0 || Depth > (LONG)NTASI_AIC_MAX_ACTIVE_DEPTH) {
-        NTASI_AIC_DIAG_INC(gNtasiAicEoiNoDepthCount);
-        return;
-    }
+    NTASI_AIC_DIAG_SET(gNtasiAicEoiLastDepth, (ULONG)Depth);
     NTASI_AIC_DIAG_SET(gNtasiAicEoiLastExpectedRaw,
                        Context->Active[Cpu][Depth - 1].raw_event);
-    MatchIndex = -1;
-    Active = NtasiFindActiveEvent(Context, Cpu, Depth, RawEvent,
-                                  &MatchIndex);
-    if (Active == NULL) {
-        NTASI_AIC_DIAG_INC(gNtasiAicEoiMismatchCount);
+    /*
+     * A matched event that is neither hardware nor IPI owns no line to
+     * re-enable, but it does own a slot.  Drain it: leaving it behind is what
+     * pins ActiveDepth above zero and makes every later completion on this CPU
+     * look nested.
+     */
+    if (((RawEvent >> 16) & UINT32_C(0xff)) != NTASI_AIC_EVENT_TYPE_HW &&
+        ((RawEvent >> 16) & UINT32_C(0xff)) != NTASI_AIC_EVENT_TYPE_IPI) {
+        NTASI_AIC_DIAG_INC(gNtasiAicTimerEoiCount);
+        NtasiRemoveActiveEvent(Context, Cpu, Depth, MatchIndex);
+        if (Token == NTASI_AIC_FIQ_GUEST_PHYS) {
+            (VOID)NtasiTimerReflectCall(UINT64_C(17));
+        } else if (Token == NTASI_AIC_FIQ_GUEST_VIRT) {
+            (VOID)NtasiTimerReflectCall(UINT64_C(18));
+        }
         return;
     }
     NTASI_AIC_DIAG_SET(gNtasiAicEoiLastMatchIndex, (ULONG)MatchIndex);
@@ -4754,21 +5153,29 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
         return;
     }
     /*
-     * The callback's second argument is the opaque acknowledge token emitted
-     * through AcceptAndGetSource's third argument, not the translated line.
-     * GIC writes this value back to ICC_EOIR; AIC uses it to match the active
-     * EVENT before re-enabling the auto-masked hardware source.
+     * `RawEvent` here is the EVENT word off the active stack, not the callback
+     * argument.  The argument is the published GSIV -- despite the shape of a
+     * GIC's ICC_EOIR write, the HAL extension ABI passes back the Gsiv that
+     * AcceptAndGetSource returned through `Line`, not the token it left in
+     * `Flags`.  complete_event() requires the real EVENT word (it re-checks
+     * both the active match and the type field), so it has to be sourced from
+     * the stack.
      */
     FlatIrq = Active->flat_irq;
+    if (FlatIrq == NTASI_ADMISSION_WATCH_LINE) {
+        InterlockedIncrement(&gNtasiEoiWatchedCompletions);
+    }
     if (ntasi_aic_native_complete_event(
             &Context->Layout, Active, RawEvent, FALSE,
             &Operation) != NTASI_AIC_NATIVE_OK) {
         NTASI_AIC_DIAG_INC(gNtasiAicEoiCompleteErrorCount);
+        NTASI_EOI_FAULT(NTASI_STEP_EOI_COMPLETE_ERR);
         return;
     }
     NtasiRemoveActiveEvent(Context, Cpu, Depth, MatchIndex);
     if (!NtasiReleaseHardwareLine(FlatIrq)) {
         NTASI_AIC_DIAG_INC(gNtasiAicEoiCompleteErrorCount);
+        NTASI_EOI_FAULT(NTASI_STEP_EOI_RELEASE_FAIL);
         return;
     }
     NTASI_AIC_DIAG_INC(gNtasiAicHardwareEoiCount);
@@ -4776,6 +5183,7 @@ static VOID AppleAicEndOfInterrupt(PVOID InternalData, ULONG RawEvent)
     if (!NT_SUCCESS(NtasiProgramLineAdmission(
             Context, FlatIrq, TRUE, TRUE))) {
         NTASI_AIC_DIAG_INC(gNtasiAicEoiCompleteErrorCount);
+        NTASI_EOI_FAULT(NTASI_STEP_EOI_ADMISSION_FAIL);
     }
     /* Forwarded hardware work can consume the transport EVENT that was also
      * carrying a Windows IPI class.  Hardware EOI is a second exact point at
@@ -4938,6 +5346,12 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
         Context->TargetCpu[FlatIrq] = (UCHAR)TargetCpu;
         NtasiRecordLineTarget(Context, FlatIrq, State, Enabled);
         NtasiRememberLineState(Context, FlatIrq, Enabled);
+        /*
+         * Claim this line for the native controller.  From here on the stale
+         * carrier cache must not be allowed to reconcile it away; see
+         * gNtasiNativeEnabledLine.
+         */
+        (VOID)NtasiAtomicLineBitSet(gNtasiNativeEnabledLine, FlatIrq, Enabled);
         KeMemoryBarrier();
 
         Status = NtasiProgramLineAdmission(Context, FlatIrq, TRUE, FALSE);
@@ -4961,6 +5375,25 @@ AppleAicSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
         if (Enabled && Context->CarrierRemoved &&
             FlatIrq == NTASI_GIC_GTDT_VIRTUAL_LINE) {
             NTASI_MARK(NTASI_STEP_CARRIER_TIMER_ON);
+        }
+        /*
+         * Report the transition, not every call: Windows re-states a line's
+         * priority and affinity constantly, and only a change of Enabled can
+         * strand a source.  Bounded so a disconnect storm cannot flood the SMC
+         * channel or perturb the timing of the path being measured.
+         */
+        if (PreviousEnabled != Enabled &&
+            InterlockedIncrement(&gNtasiLineTransitionCount) <= 64) {
+            if (Enabled) {
+                gNtasiLastEnabledLine = FlatIrq;
+                gNtasiLastEnabledCaller = (ULONGLONG)_ReturnAddress();
+                NTASI_LOG(NTASI_STEP_LINE_ENABLE_BASE + FlatIrq);
+            } else {
+                gNtasiLastDisabledLine = FlatIrq;
+                gNtasiLastDisabledCpu = NtasiCurrentProcessor(Context);
+                gNtasiLastDisabledCaller = (ULONGLONG)_ReturnAddress();
+                NTASI_LOG(NTASI_STEP_LINE_DISABLE_BASE + FlatIrq);
+            }
         }
         return Status;
     }
