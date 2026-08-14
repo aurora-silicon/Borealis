@@ -40,6 +40,37 @@
 #define APPLE_MTP_HID_OPERATION_TIMEOUT_MS_MIN 250U
 #define APPLE_MTP_HID_OPERATION_TIMEOUT_MS_MAX 60000U
 #define APPLE_MTP_HID_WATCHDOG_PERIOD_MS    100U
+/*
+ * Synthetic-mode A/B, one mode per boot.  1 selects the contact collection for
+ * the whole run by imitating MTConfig's Input Mode = 3; 0 leaves the endpoint
+ * in the mouse collection as the control.  Selection happens on the first sweep
+ * that has a VHF handle -- see the flip site for why a sweep count is wrong.
+ */
+#define APPLE_MTP_HID_SYNTHETIC_CONTACT_MODE 1
+/*
+ * Sweep pass at which synthetic mode presses Shift+F10 on the keyboard
+ * endpoint, and (+3) releases it.  Counted from the first sweep that has a VHF
+ * handle, ~40 s in, which is comfortably after Setup has painted.
+ *
+ * PROVEN 2026-08-14: at 400 the guest opens Administrator: cmd.exe at
+ * X:\sources>, and with this set to a pass the run never reaches -- the same
+ * image otherwise byte for byte -- no prompt appears in any frame.  So the
+ * keyboard collection works end to end on the device's own 189-byte
+ * descriptor.  Set it out of range to re-run that control.
+ */
+#define APPLE_MTP_HID_SYNTHETIC_KEY_PASS 400U
+/*
+ * Stand up a second synthetic endpoint carrying the device's real captured
+ * 189-byte keyboard descriptor, so the keyboard collection can be tested end to
+ * end.  The trackpad-only synthetic endpoint never could.
+ *
+ * This boot-looped the guest until the cause was found: a non-MultiTouch
+ * endpoint falls past the MultiTouch shortcut in AppleMtpQueueVhfOperation into
+ * the DockChannel transport, which has no MMIO in synthetic mode.  Windows
+ * queries the keyboard's feature report ID 9 during enumeration, so it hit
+ * immediately.  See the SyntheticMode guard there.
+ */
+#define APPLE_MTP_HID_SYNTHETIC_KEYBOARD_ENDPOINT 1
 #define APPLE_MTP_HID_TAP_MAX_TIME_MS_DEFAULT 220U
 #define APPLE_MTP_HID_TAP_MAX_DISTANCE_DEFAULT 250U
 #define APPLE_MTP_HID_VHF_INSTANCE_ID_CHARS 8U
@@ -166,6 +197,8 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     APPLE_MTP_TELEMETRY_PAGE *TelemetryPage;
     ULONG FirmwareStagingCapacity;
     volatile LONG TelemetrySeq;
+    /* Claim counter for the raw wire-frame ring, cached for the same reason. */
+    volatile LONG RawFrameSeq;
     ULONG D0EntryCount;
     ULONG D0ExitCount;
     ULONG TimeoutSweepHits;
@@ -175,6 +208,11 @@ typedef struct _APPLE_MTP_DEVICE_CONTEXT {
     ULONG VhfUpstreamCalls;
     /* VHF child devnodes this driver had to bind by hand; see the seeder. */
     ULONG VhfChildrenSeeded;
+    /* Does a submitted report carry motion?  See the telemetry page. */
+    ULONG MouseReportsWithMotion;
+    LONG  LastMouseDx;
+    LONG  LastMouseDy;
+    ULONG LastContactCount;
     /*
      * Synthetic mode: no MTP hardware, VHF exercised on its own.
      *
