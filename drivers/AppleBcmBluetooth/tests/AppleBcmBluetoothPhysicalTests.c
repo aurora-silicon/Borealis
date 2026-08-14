@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 /*
  * Local copies of the geometry the driver header defines, so this test proves
@@ -528,6 +529,47 @@ TestCreateTransferCarriesVirtualAndSync(void)
            == 0);
 }
 
+/*
+ * THE DESTROY-RING MESSAGES, BYTE FOR BYTE.
+ *
+ * bcm4377_hci_close tears every ring down with these (hci_bcm4377.c:
+ * 1377-1396); the wire shape is msg_type, one pad byte, ring_id LE16, then
+ * zeros to the fixed 0x34-byte control message (:234-241, :286-293). The
+ * teardown these serve runs against live firmware on an orderly stop, so a
+ * stray nonzero byte here is a message the firmware has never been shown.
+ */
+static void
+TestDestroyRingMessagesMatchTheReference(void)
+{
+    APPLE_BCM_BT_DESTROY_RING message;
+    const uint8_t *bytes = (const uint8_t *)&message;
+    size_t index;
+
+    assert(sizeof(message) == APPLE_BCM_BT_CONTROL_MESSAGE_SIZE);
+    assert(APPLE_BCM_BT_CONTROL_DESTROY_TRANSFER == 3u);
+    assert(APPLE_BCM_BT_CONTROL_DESTROY_COMPLETION == 4u);
+
+    memset(&message, 0xa5, sizeof(message));
+    AppleBcmBtBuildDestroyTransfer(&message, 6);
+    assert(message.MessageType == APPLE_BCM_BT_CONTROL_DESTROY_TRANSFER);
+    assert(message.RingId == 6);
+    assert(bytes[1] == 0);
+    for (index = 4; index < sizeof(message); index++)
+        assert(bytes[index] == 0);
+
+    memset(&message, 0x5a, sizeof(message));
+    AppleBcmBtBuildDestroyCompletion(&message, 4);
+    assert(message.MessageType == APPLE_BCM_BT_CONTROL_DESTROY_COMPLETION);
+    assert(message.RingId == 4);
+    assert(bytes[1] == 0);
+    for (index = 4; index < sizeof(message); index++)
+        assert(bytes[index] == 0);
+
+    /* ring_id sits at bytes 2-3, little-endian, same as the create shapes. */
+    AppleBcmBtBuildDestroyTransfer(&message, 0x0201);
+    assert(bytes[2] == 0x01 && bytes[3] == 0x02);
+}
+
 int
 main(void)
 {
@@ -551,6 +593,7 @@ main(void)
     TestRestoreNeverReplaysInitiateFlr();
     TestAllOnesIsTreatedAsAbsentNotAsData();
     TestCreateTransferCarriesVirtualAndSync();
+    TestDestroyRingMessagesMatchTheReference();
     printf("AppleBcmBluetoothPhysicalTests: all tests passed\n");
     return 0;
 }

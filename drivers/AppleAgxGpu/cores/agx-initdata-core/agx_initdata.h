@@ -816,6 +816,13 @@ struct ntasi_agx_initdata_root_verstamped {
 #define NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_MAP_SIZE 0x18000u
 #define NTASI_AGX_INITDATA_G14X_V13_5_FRAG_CUR_STAMP_OFFSET 0x0a18u
 #define NTASI_AGX_INITDATA_G14X_V13_5_FRAG_UNK_ID_OFFSET 0x0a30u
+/* RuntimePointers owns the outer global-stat objects.  Work microsequences
+ * instead point at their embedded per-pipe statistics payloads: Asahi uses
+ * inner_weak_ptr!(stats.vtx, stats) and inner_weak_ptr!(stats.frag, stats).
+ * Compute has no outer wrapper. */
+#define NTASI_AGX_INITDATA_G14X_V13_5_WORK_STATS_VTX_OFFSET 0x04u
+#define NTASI_AGX_INITDATA_G14X_V13_5_WORK_STATS_FRAG_OFFSET 0x08u
+#define NTASI_AGX_INITDATA_G14X_V13_5_WORK_STATS_COMP_OFFSET 0x00u
 
 enum ntasi_agx_initdata_g14x_v13_5_result {
     NTASI_AGX_INITDATA_G14X_V13_5_OK = 0,
@@ -860,6 +867,13 @@ int ntasi_agx_initdata_g14x_v13_5_build(
  * The allocation is otherwise zero, with cur_stamp_id and unk_id set to -1. */
 int ntasi_agx_initdata_g14x_v13_5_stats_frag_init(void *buffer,
                                                    size_t buffer_size);
+
+/* Derive the three Start/Finalize work pointers without changing the outer
+ * addresses published through RuntimePointers.  `work_stats` is unchanged on
+ * failure. */
+int ntasi_agx_initdata_g14x_v13_5_work_stats_addresses(
+    const struct ntasi_agx_initdata_g14x_v13_5_addresses *addresses,
+    uint64_t work_stats[3]);
 
 /* Validate the three opaque calibration payload lengths before any copy or
  * UAT mapping. Larger or smaller blobs indicate a version/generation

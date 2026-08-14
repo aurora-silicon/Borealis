@@ -51,6 +51,25 @@ bool ntasi_smcgpio_key_crosscheck(uint32_t pin, uint32_t independent_key)
     return algorithmic == independent_key;
 }
 
+bool ntasi_smcgpio_diag_preprocess_owns(uint32_t ioctl_code,
+                                        bool has_file_object,
+                                        size_t file_name_bytes)
+{
+    /*
+     * Own exactly the case GpioClx refuses by construction (see the header
+     * for the measured routing): the diagnostic IOCTL on a plain
+     * device-interface open, recognizable by its empty remaining file name.
+     * A resource-hub connection open always carries the 16-hex-digit
+     * connection id as its file name, so it never matches, and GpioClx's
+     * working connection-handle dispatch stays untouched.
+     */
+    if (ioctl_code != NTASI_SMCGPIO_DIAG_IOCTL)
+        return false;
+    if (!has_file_object)
+        return false;
+    return file_name_bytes == 0;
+}
+
 int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
                                   uint64_t clear_mask,
                                   uint64_t connected_mask,
@@ -92,4 +111,84 @@ int ntasi_smcgpio_plan_mask_write(uint64_t set_mask,
     }
     *count = emitted;
     return NTASI_SMCGPIO_OK;
+}
+
+int ntasi_smc_plan_charge_limit(uint32_t percent,
+                                bool chwa_present, uint8_t chwa_size,
+                                bool chls_present, uint8_t chls_size,
+                                struct ntasi_smc_charge_plan *out)
+{
+    if (out == NULL)
+        return NTASI_SMC_CHARGE_ERR_ARGUMENT;
+
+    out->method = NTASI_SMC_CHARGE_METHOD_NONE;
+    out->chwa_value = 0;
+    out->chls_value = 0;
+    out->write_size = 0;
+    out->applied_percent = NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
+
+    /* The app-facing contract is a percent in [0,100]. */
+    if (percent > NTASI_SMC_CHARGE_NO_LIMIT_PERCENT)
+        return NTASI_SMC_CHARGE_ERR_ARGUMENT;
+
+    /*
+     * Prefer CHWA when present, exactly like macsmc-power.c's detection order
+     * (macsmc-power.c:956-960).  A present key of an unexpected width is a key
+     * whose meaning changed: refuse rather than write a mis-sized value the
+     * SMC would reject -- or, worse, silently misinterpret.
+     */
+    if (chwa_present) {
+        bool enable;
+
+        if (chwa_size != NTASI_SMC_CHWA_KEY_SIZE)
+            return NTASI_SMC_CHARGE_ERR_WIDTH;
+
+        /*
+         * CHWA is a boolean: enabled caps at a fixed 80% end threshold,
+         * disabled charges to 100%.  macsmc-power.c enables it when the
+         * requested end threshold is <= 95 (CHWA_PROP_WRITE_THRESHOLD).  The
+         * app contract additionally reserves 0 (and 100) for "no limit", so
+         * the enable window is [1, 95]; 0 and 96..100 disable.
+         */
+        enable = (percent >= 1u &&
+                  percent <= NTASI_SMC_CHWA_PROP_WRITE_THRESHOLD);
+        out->method = NTASI_SMC_CHARGE_METHOD_CHWA;
+        out->chwa_value = (uint8_t)(enable ? 1u : 0u);
+        out->write_size = NTASI_SMC_CHWA_KEY_SIZE;
+        out->applied_percent = enable ? NTASI_SMC_CHWA_FIXED_END_THRESHOLD
+                                      : NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
+        return NTASI_SMC_CHARGE_OK;
+    }
+
+    if (chls_present) {
+        uint32_t effective;
+        uint16_t value;
+
+        if (chls_size != NTASI_SMC_CHLS_KEY_SIZE)
+            return NTASI_SMC_CHARGE_ERR_WIDTH;
+
+        /*
+         * CHLS carries the end-threshold percent in its low byte with the
+         * 0x100 CHLS_FORCE_DISCHARGE bit set (macsmc-power.c:617-624).  0 (or
+         * >= 100) is "no limit" -> write 0; 1..9 clamps up to the firmware
+         * minimum of 10; 10..99 pass through.
+         */
+        if (percent == 0u || percent >= NTASI_SMC_CHARGE_NO_LIMIT_PERCENT) {
+            value = 0u;
+            effective = NTASI_SMC_CHARGE_NO_LIMIT_PERCENT;
+        } else {
+            effective = percent;
+            if (effective < NTASI_SMC_CHLS_MIN_END_THRESHOLD)
+                effective = NTASI_SMC_CHLS_MIN_END_THRESHOLD;
+            value = (uint16_t)(NTASI_SMC_CHLS_FORCE_DISCHARGE |
+                               (effective & 0xFFu));
+        }
+        out->method = NTASI_SMC_CHARGE_METHOD_CHLS;
+        out->chls_value = value;
+        out->write_size = NTASI_SMC_CHLS_KEY_SIZE;
+        out->applied_percent = effective;
+        return NTASI_SMC_CHARGE_OK;
+    }
+
+    return NTASI_SMC_CHARGE_ERR_UNSUPPORTED;
 }

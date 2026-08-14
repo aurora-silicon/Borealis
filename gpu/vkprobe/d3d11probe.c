@@ -90,6 +90,22 @@ static HMODULE load_sibling(const char *dll)
     return LoadLibraryA(path);
 }
 
+static HMODULE load_from_dir(const char *dir, const char *dll)
+{
+    char path[MAX_PATH * 2] = {0};
+    size_t length;
+
+    if (!dir || !dir[0]) return NULL;
+    length = strlen(dir);
+    if (length + 1 + strlen(dll) + 1 > sizeof(path)) return NULL;
+    memcpy(path, dir, length);
+    if (length != 0 && path[length - 1] != '\\' && path[length - 1] != '/')
+        path[length++] = '\\';
+    strcpy(path + length, dll);
+    printf("  loading %s\n", path);
+    return LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
+
 static void report_module(const char *name)
 {
     HMODULE m = GetModuleHandleA(name);
@@ -182,8 +198,12 @@ static HRESULT make_structured(ID3D11Device *dev, UINT count, UINT bind,
  * fresh-device compute-only or graphics-only probe before the combined path. */
 static int g_control;
 static int g_system_hardware;
+static const char *g_direct_dxvk_dir;
+static const char *g_preload_icd_path;
 static int g_run_compute;
 static int g_run_graphics;
+static int g_create_only;
+static int g_setup_only;
 static DWORD g_inter_rung_delay_ms;
 
 static int parse_delay_ms(const char *text, DWORD *out)
@@ -211,10 +231,26 @@ static int parse_mode(int argc, char **argv)
             g_control = 1;
         } else if (!strcmp(argv[arg], "--system-hardware")) {
             g_system_hardware = 1;
+        } else if (!strcmp(argv[arg], "--direct-dxvk")) {
+            if (arg + 1 >= argc) {
+                printf("FAIL --direct-dxvk requires a DriverStore directory\n");
+                return 0;
+            }
+            g_direct_dxvk_dir = argv[++arg];
+        } else if (!strcmp(argv[arg], "--preload-icd")) {
+            if (arg + 1 >= argc) {
+                printf("FAIL --preload-icd requires an absolute DLL path\n");
+                return 0;
+            }
+            g_preload_icd_path = argv[++arg];
         } else if (!strcmp(argv[arg], "--compute-only")) {
             compute_only = 1;
         } else if (!strcmp(argv[arg], "--graphics-only")) {
             graphics_only = 1;
+        } else if (!strcmp(argv[arg], "--create-only")) {
+            g_create_only = 1;
+        } else if (!strcmp(argv[arg], "--setup-only")) {
+            g_setup_only = 1;
         } else if (!strcmp(argv[arg], "--inter-rung-delay-ms")) {
             if (arg + 1 >= argc ||
                 !parse_delay_ms(argv[++arg], &g_inter_rung_delay_ms)) {
@@ -227,12 +263,25 @@ static int parse_mode(int argc, char **argv)
         }
     }
 
-    if (g_control && g_system_hardware) {
-        printf("FAIL --control-warp and --system-hardware are mutually exclusive\n");
+    if ((g_control ? 1 : 0) + (g_system_hardware ? 1 : 0) +
+            (g_direct_dxvk_dir ? 1 : 0) > 1) {
+        printf("FAIL --control-warp, --system-hardware, and --direct-dxvk are mutually exclusive\n");
+        return 0;
+    }
+    if (g_preload_icd_path && !g_direct_dxvk_dir) {
+        printf("FAIL --preload-icd requires --direct-dxvk\n");
         return 0;
     }
     if (compute_only && graphics_only) {
         printf("FAIL --compute-only and --graphics-only are mutually exclusive\n");
+        return 0;
+    }
+    if (g_create_only && (compute_only || graphics_only)) {
+        printf("FAIL --create-only cannot select a workload rung\n");
+        return 0;
+    }
+    if (g_setup_only && !compute_only && !graphics_only) {
+        printf("FAIL --setup-only requires --compute-only or --graphics-only\n");
         return 0;
     }
     if ((compute_only || graphics_only) && g_inter_rung_delay_ms != 0) {
@@ -242,12 +291,16 @@ static int parse_mode(int argc, char **argv)
 
     g_run_compute = !graphics_only;
     g_run_graphics = !compute_only;
+    if (g_create_only) {
+        g_run_compute = 0;
+        g_run_graphics = 0;
+    }
     return 1;
 }
 
 int main(int argc, char **argv)
 {
-    HMODULE hDxgi, hD3d11, hCompiler;
+    HMODULE hDxgi, hD3d11, hCompiler, hPreloadedIcd = NULL;
     PFN_CreateDXGIFactory1_ pCreateDXGIFactory1;
     PFN_D3D11_CREATE_DEVICE pD3D11CreateDevice;
     IDXGIFactory1 *factory = NULL;
@@ -265,18 +318,41 @@ int main(int argc, char **argv)
         return 4;
     printf("== d3d11probe: %s ==\n", g_control
            ? "CONTROL RUN, Microsoft System32 D3D11 on WARP"
+           : (g_direct_dxvk_dir
+              ? "DIRECT renamed DXVK + Honeykrisp on AGX (no Triton)"
            : (g_system_hardware
               ? "SYSTEM D3D11 runtime + registered Aurora UMD on AGX"
-              : "app-local DXVK D3D11 on AGX"));
-    printf("  workload: %s\n", g_run_compute && g_run_graphics
+              : "app-local DXVK D3D11 on AGX")));
+    printf("  workload: %s\n", g_create_only
+           ? "device creation only (no resource or GPU workload)"
+           : (g_run_compute && g_run_graphics
            ? "compute then graphics"
-           : (g_run_compute ? "compute only" : "graphics only"));
+           : (g_run_compute ? "compute only" : "graphics only")));
+
+    /* Elevated Vulkan loader sessions intentionally ignore VK_DRIVER_FILES.
+     * Preloading by exact absolute path gives an app-local diagnostic A/B:
+     * the loader's later LoadLibrary of the registered same-basename ICD
+     * resolves to this already-loaded module without mutating DriverStore or
+     * the Vulkan registry. The module-path report below is the proof gate. */
+    if (g_preload_icd_path) {
+        printf("  preloading ICD %s\n", g_preload_icd_path);
+        hPreloadedIcd = LoadLibraryExA(g_preload_icd_path, NULL,
+                                      LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!hPreloadedIcd) {
+            printf("FAIL preload ICD GetLastError=%lu\n",
+                   (unsigned long)GetLastError());
+            return 2;
+        }
+    }
 
     /* ---- rung 1: load the sibling DLLs, not System32's ---- */
     if (g_control || g_system_hardware) {
         printf("  loading dxgi.dll / d3d11.dll by base name (System32)\n");
         hDxgi = LoadLibraryA("dxgi.dll");
         hD3d11 = LoadLibraryA("d3d11.dll");
+    } else if (g_direct_dxvk_dir) {
+        hDxgi = load_from_dir(g_direct_dxvk_dir, "dxvk_dxgi.dll");
+        hD3d11 = load_from_dir(g_direct_dxvk_dir, "dxvk_d3d11.dll");
     } else {
         hDxgi = load_sibling("dxgi.dll");
         hD3d11 = load_sibling("d3d11.dll");
@@ -380,6 +456,11 @@ int main(int argc, char **argv)
     report_module("dxvk_d3d11.dll");
     report_module("dxvk_dxgi.dll");
 
+    if (g_create_only) {
+        printf("J414S_D3D11_CREATE_ONLY_PASS\n");
+        return 0;
+    }
+
     hr = ID3D11Device_QueryInterface(dev, &IID_IDXGIVkInteropDevice_, (void **)&interop);
     if (SUCCEEDED(hr)) {
         printf("IDXGIVkInteropDevice: PRESENT  (this device is DXVK, on Vulkan)\n");
@@ -450,6 +531,11 @@ int main(int argc, char **argv)
         hr = ID3D11Device_CreateUnorderedAccessView(dev, (ID3D11Resource *)bufOut, &uavd, &uav);
         if (FAILED(hr)) return fail_hr("CreateUAV(Out)", hr);
 
+        if (g_setup_only) {
+            printf("J414S_D3D11_COMPUTE_SETUP_ONLY_PASS\n");
+            return 0;
+        }
+
         srvs[0] = srvA; srvs[1] = srvB;
         ID3D11DeviceContext_CSSetShader(ctx, cs, NULL, 0);
         ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 2, srvs);
@@ -462,6 +548,10 @@ int main(int argc, char **argv)
         hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)bufStage, 0,
                                      D3D11_MAP_READ, 0, &map);
         if (FAILED(hr)) return fail_hr("Map(staging)", hr);
+        hr = ID3D11Device_GetDeviceRemovedReason(dev);
+        printf("  device status after compute Map: 0x%08lx\n",
+               (unsigned long)hr);
+        if (FAILED(hr)) return fail_hr("GetDeviceRemovedReason(compute)", hr);
         outp = (const UINT *)map.pData;
         printf("  Out[0..7]  =");
         for (i = 0; i < 8; i++) printf(" %u", outp[i]);
@@ -545,6 +635,11 @@ int main(int argc, char **argv)
         hr = ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)rt, NULL, &rtv);
         if (FAILED(hr)) return fail_hr("CreateRenderTargetView", hr);
 
+        if (g_setup_only) {
+            printf("J414S_D3D11_GRAPHICS_SETUP_ONLY_PASS\n");
+            return 0;
+        }
+
         ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, clear);
         ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
         memset(&vp, 0, sizeof vp);
@@ -565,6 +660,10 @@ int main(int argc, char **argv)
         hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)stage, 0,
                                      D3D11_MAP_READ, 0, &map);
         if (FAILED(hr)) return fail_hr("Map(rt staging)", hr);
+        hr = ID3D11Device_GetDeviceRemovedReason(dev);
+        printf("  device status after graphics Map: 0x%08lx\n",
+               (unsigned long)hr);
+        if (FAILED(hr)) return fail_hr("GetDeviceRemovedReason(graphics)", hr);
         rows = (const unsigned char *)map.pData;
         for (e = 0; e < sizeof expect / sizeof expect[0]; e++) {
             const unsigned char *px = rows + expect[e].y * map.RowPitch + expect[e].x * 4;

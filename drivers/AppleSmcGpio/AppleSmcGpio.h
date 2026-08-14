@@ -4,6 +4,9 @@
 
 #include <ntddk.h>
 #include <wdf.h>
+/* IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION, which the DEVICE_CONTROL
+ * preprocess must recognize; gpioclx.h does not pull it in. */
+#include <gpio.h>
 #include <gpioclx.h>
 /* Defines GUID_DEVINTERFACE_APPLE_SMC's storage in this driver, so the SMC
  * device interface below is a real symbol and not just a declaration. */
@@ -40,6 +43,10 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
     UINT32 KeyReadsAttempted;
     UINT32 KeyReadsSucceeded;
     UINT32 PinWrites;
+    /* Diagnostic calls serviced by the DEVICE_CONTROL preprocess -- the
+     * battery transport's delivery path, since GpioClx never routes the
+     * diagnostic IOCTL for a device-interface handle. */
+    UINT32 DiagPreprocessServed;
 
     /*
      * The record itself, plus the copy last written, so the IOCTL path only
@@ -54,6 +61,9 @@ typedef struct _APPLE_SMCGPIO_CONTEXT {
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD AppleSmcGpioEvtDeviceAdd;
 EVT_WDF_DRIVER_UNLOAD AppleSmcGpioEvtDriverUnload;
+/* Serves the diagnostic surface on the device-interface handle ahead of
+ * GpioClx's queues; passes everything else down unchanged. */
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS AppleSmcGpioEvtWdmIoctlPreprocess;
 
 GPIO_CLIENT_PREPARE_CONTROLLER AppleSmcGpioPrepareController;
 GPIO_CLIENT_RELEASE_CONTROLLER AppleSmcGpioReleaseController;

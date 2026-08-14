@@ -26,7 +26,8 @@ int agxw_resource_inventory_add(
     enum agxw_resource_descriptor_kind kind,
     uint32_t descriptor_ordinal,
     uint64_t start,
-    uint64_t length)
+    uint64_t length,
+    uint32_t flags)
 {
     if (inventory == NULL) {
         return AGXW_RESOURCES_ERR_ARGUMENT;
@@ -46,6 +47,15 @@ int agxw_resource_inventory_add(
 
             inventory->display_memory[display_index].start = start;
             inventory->display_memory[display_index].length = length;
+        } else if (inventory->memory_count ==
+                   AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX) {
+            /* The adapter keeps the translated resource itself in an
+             * append-only crash-ABI tail.  Reject anything but the one exact
+             * cacheable memory descriptor here without growing this frozen
+             * inventory structure. */
+            if (length == 0u ||
+                flags != AGXW_RESOURCE_MEMORY_CACHEABLE_FLAG)
+                return AGXW_RESOURCES_ERR_CONTRACT;
         }
         if (inventory->memory_count == UINT32_MAX) {
             return AGXW_RESOURCES_ERR_COUNT;
@@ -59,6 +69,9 @@ int agxw_resource_inventory_add(
         if (inventory->interrupt_count == UINT32_MAX) {
             return AGXW_RESOURCES_ERR_COUNT;
         }
+        if (inventory->interrupt_count >= AGXW_RESOURCE_MAX_INTERRUPTS) {
+            return AGXW_RESOURCES_ERR_COUNT;
+        }
         inventory->interrupt_count++;
         return AGXW_RESOURCES_OK;
     default:
@@ -67,16 +80,20 @@ int agxw_resource_inventory_add(
 }
 
 int agxw_resource_inventory_finalize(
-    struct agxw_resource_inventory *inventory)
+    struct agxw_resource_inventory *inventory,
+    const uint32_t *display_interrupts,
+    size_t display_interrupt_count)
 {
     if (inventory == NULL) {
         return AGXW_RESOURCES_ERR_ARGUMENT;
     }
     if ((inventory->memory_count != NTASI_AGX_RESOURCE_COUNT &&
          inventory->memory_count !=
-             NTASI_AGX_RESOURCE_COUNT +
-                 ASI_DISP_DCP_MEMORY_RESOURCE_COUNT) ||
-        inventory->interrupt_count != 1u ||
+             AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX &&
+         inventory->memory_count !=
+             AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX + 1u) ||
+        (inventory->interrupt_count != 1u &&
+         inventory->interrupt_count != AGXW_RESOURCE_MAX_INTERRUPTS) ||
         inventory->first_interrupt_ordinal == UINT32_MAX) {
         return AGXW_RESOURCES_ERR_COUNT;
     }
@@ -85,13 +102,20 @@ int agxw_resource_inventory_finalize(
         NTASI_AGX_RESOURCE_OK) {
         return AGXW_RESOURCES_ERR_CONTRACT;
     }
-    if (inventory->memory_count ==
-        NTASI_AGX_RESOURCE_COUNT +
-            ASI_DISP_DCP_MEMORY_RESOURCE_COUNT) {
+    if (inventory->memory_count >=
+        AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX) {
+        /* Vector 0 is the AGX doorbell and is never the display's. Hand the
+         * remainder over: an empty tail keeps the display on bounded polling
+         * exactly as before, while the full five promote it to interrupt
+         * completion. The display validator refuses any partial or foreign
+         * set, so a wrong firmware grant fails closed here rather than
+         * half-enabling a completion path. */
         if (asi_disp_dcp_resources_validate(
                 inventory->display_memory,
                 ASI_DISP_DCP_MEMORY_RESOURCE_COUNT,
-                NULL, 0u, &inventory->display) !=
+                display_interrupt_count != 0u ? display_interrupts : NULL,
+                display_interrupt_count,
+                &inventory->display) !=
                 ASI_DISP_DCP_RESOURCE_OK ||
             !inventory->display.boot_framebuffer_present) {
             return AGXW_RESOURCES_ERR_CONTRACT;

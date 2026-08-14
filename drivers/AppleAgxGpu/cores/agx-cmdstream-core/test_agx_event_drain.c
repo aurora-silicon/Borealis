@@ -90,6 +90,13 @@ static void set_flag(uint8_t *message, uint8_t a, uint8_t b, uint8_t c)
     store_u32le(message + 0x10u, UINT32_C(1) << (c - 96u));
 }
 
+static void set_timeout(uint8_t *message, int32_t slot)
+{
+    memset(message, 0, NTASI_AGX_EVENT_MSG_SIZE);
+    store_u32le(message, NTASI_AGX_EVENT_TIMEOUT);
+    store_u32le(message + 0x0cu, (uint32_t)slot);
+}
+
 static void expectation_init(
     struct ntasi_agx_event_completion_expectation *expectation,
     uint8_t slot, uint32_t target)
@@ -499,6 +506,150 @@ static void test_overlapping_consumers_reproduce_stale_advance(void)
     fixture_free(&fixture);
 }
 
+static void test_timeout_successor_requires_flag_and_target(void)
+{
+    struct ntasi_agx_event_drain_transaction transaction;
+    struct ntasi_agx_event_timeout_sequence sequence;
+    enum ntasi_agx_event_timeout_probe_result result;
+    struct fixture fixture;
+    uint32_t observed;
+    uint32_t observed_pipe[NTASI_AGX_QUEUE_PIPE_COUNT];
+    uint8_t reached;
+    const uint8_t slot = 9u;
+    const uint32_t target = UINT32_C(0x09000300);
+
+    fixture_init(&fixture);
+    memset(&sequence, 0, sizeof(sequence));
+    sequence.target_stamp[1] = target;
+    sequence.event_slot[1] = slot;
+    sequence.pipe_mask = UINT8_C(1) << 1;
+    sequence.timeout_pipe = 1u;
+    set_timeout(entry(&fixture, 42u), slot);
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR, 42u);
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR, 43u);
+    store_u32le(fixture.stamps + slot * 4u, target);
+    check(ntasi_agx_event_drain_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_interpret(
+                  &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK,
+          "prepare exact held TIMEOUT head");
+    check(ntasi_agx_event_drain_probe_timeout_sequence(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction, &sequence,
+              &result, &observed, &reached, observed_pipe) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              result == NTASI_AGX_EVENT_TIMEOUT_WAIT && observed == 0u &&
+              reached == 0u &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 42u,
+          "reached stamp alone cannot supersede TIMEOUT");
+    check(ntasi_agx_event_drain_abort(&transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK,
+          "first grace poll aborts TIMEOUT snapshot");
+
+    memset(entry(&fixture, 43u), 0, NTASI_AGX_EVENT_MSG_SIZE);
+    store_u32le(entry(&fixture, 43u), NTASI_AGX_EVENT_FLAG);
+    store_u32le(entry(&fixture, 43u) + 4u,
+                UINT32_C(1) << 8u);
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR, 44u);
+    check(ntasi_agx_event_drain_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_interpret(
+                  &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_probe_timeout_sequence(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction, &sequence,
+              &result, &observed, &reached, observed_pipe) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              result == NTASI_AGX_EVENT_TIMEOUT_MISMATCH && observed == 0u,
+          "adjacent Flag for another slot is terminal mismatch");
+    check(ntasi_agx_event_drain_abort(&transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK,
+          "mismatched successor leaves TIMEOUT abortable");
+
+    memset(entry(&fixture, 43u), 0, NTASI_AGX_EVENT_MSG_SIZE);
+    store_u32le(entry(&fixture, 43u), NTASI_AGX_EVENT_FLAG);
+    store_u32le(entry(&fixture, 43u) + 4u,
+                UINT32_C(1) << slot);
+    store_u32le(fixture.stamps + slot * 4u, target - 0x100u);
+    check(ntasi_agx_event_drain_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_interpret(
+                  &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_probe_timeout_sequence(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction, &sequence,
+              &result, &observed, &reached, observed_pipe) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              result == NTASI_AGX_EVENT_TIMEOUT_WAIT &&
+              observed == target - 0x100u,
+          "same-slot Flag below exact target remains deferred");
+    check(ntasi_agx_event_drain_abort(&transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK,
+          "behind-target successor retries from a fresh acquire");
+    store_u32le(fixture.stamps + slot * 4u, target);
+    check(ntasi_agx_event_drain_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_interpret(
+                  &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_probe_timeout_sequence(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction, &sequence,
+              &result, &observed, &reached, observed_pipe) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              result == NTASI_AGX_EVENT_TIMEOUT_SUPERSEDED &&
+              observed == target &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 42u,
+          "only adjacent same-slot reached Flag supersedes read-only");
+    check(ntasi_agx_event_drain_abort(&transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK,
+          "timeout probe leaves original head abortable");
+
+    /* `.304`: one render's sibling pipe Flag can precede the timed-out
+     * pipe's Flag.  Both are accepted only through the exact record shape;
+     * the timeout remains the owned head until its own reached Flag appears. */
+    memset(&sequence, 0, sizeof(sequence));
+    sequence.target_stamp[0] = UINT32_C(0x08000100);
+    sequence.target_stamp[1] = target;
+    sequence.event_slot[0] = 8u;
+    sequence.event_slot[1] = slot;
+    sequence.pipe_mask = (UINT8_C(1) << 0) | (UINT8_C(1) << 1);
+    sequence.timeout_pipe = 1u;
+    memset(entry(&fixture, 43u), 0, NTASI_AGX_EVENT_MSG_SIZE);
+    store_u32le(entry(&fixture, 43u), NTASI_AGX_EVENT_FLAG);
+    store_u32le(entry(&fixture, 43u) + 4u,
+                UINT32_C(1) << 8u);
+    memset(entry(&fixture, 44u), 0, NTASI_AGX_EVENT_MSG_SIZE);
+    store_u32le(entry(&fixture, 44u), NTASI_AGX_EVENT_FLAG);
+    store_u32le(entry(&fixture, 44u) + 4u,
+                UINT32_C(1) << slot);
+    store_u32le(fixture.stamps + 8u * 4u,
+                sequence.target_stamp[0]);
+    store_u32le(fixture.stamps + slot * 4u, target);
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR, 45u);
+    check(ntasi_agx_event_drain_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_interpret(
+                  &ntasi_agx_ver_g14x, &fixture.live, &transaction) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              ntasi_agx_event_drain_probe_timeout_sequence(
+                  &ntasi_agx_ver_g14x, &fixture.live, &transaction,
+                  &sequence, &result, &observed, &reached,
+                  observed_pipe) ==
+                  NTASI_AGX_EVENT_DRAIN_OK &&
+              result == NTASI_AGX_EVENT_TIMEOUT_SUPERSEDED &&
+              observed == target && reached == sequence.pipe_mask,
+          "same-record sibling Flag may precede timed-out pipe Flag");
+    check(ntasi_agx_event_drain_abort(&transaction) ==
+              NTASI_AGX_EVENT_DRAIN_OK,
+          "multi-pipe timeout proof leaves exact head abortable");
+    fixture_free(&fixture);
+}
+
 int main(void)
 {
     test_flag_wrap_progress_rollback_commit();
@@ -507,6 +658,7 @@ int main(void)
     test_decode_and_completion_identity_guards();
     test_backing_bounds_and_state_machine();
     test_overlapping_consumers_reproduce_stale_advance();
+    test_timeout_successor_requires_flag_and_target();
     printf("agx-event-drain: reversible Event RX drain passed\n");
     return 0;
 }

@@ -6,9 +6,23 @@ binds `ACPI\NTAS0053` and consumes the SMC interface published by
 
 ## Status
 
-- Hardware-verified on J414s: Windows published charge and power state.
-- SMC decoding, report publication, stale-report policy, and concurrent query
-  planning are host-tested.
+- NOT working on hardware, and cannot work as currently wired.  Both
+  telemetry records on the J414s carry `success_marker == 0`: no build of
+  this driver has ever published a battery.  Root cause (measured live,
+  0.5.0.0 changelog has the full evidence): GpioClx routes
+  `IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION` to the miniport only for
+  resource-hub connection handles, and completes it with
+  `STATUS_INVALID_DEVICE_REQUEST` on the device-interface handle this driver
+  opens -- AppleSmcGpio never sees the call.  Windows therefore shows the
+  no-battery X; the flyout's "100%, plugged in" is the shell's no-battery
+  placeholder, not a value from this driver.
+- Unblocking requires a change OUTSIDE this driver: AppleSmcGpio must serve
+  the diagnostic surface before GpioClx's queues (WDM IRP preprocess on its
+  devnode), or firmware must publish an SMC-diag devnode GpioClx does not
+  own.  This driver's side of the contract is unchanged and works against
+  either the moment one exists.
+- SMC decoding, report publication, stale-report policy, link-failure
+  classification, and concurrent query planning are host-tested.
 - The driver withdraws the battery when required keys are missing, the SMC
   link closes, or a report is no longer fresh.
 

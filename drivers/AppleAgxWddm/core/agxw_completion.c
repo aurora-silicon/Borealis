@@ -202,41 +202,46 @@ int agxw_completion_event_prepare(
     const struct ntasi_agx_event_channel_live *live,
     const struct ntasi_agx_queue_store *queues,
     const struct agxw_completion_store *store,
-    struct agxw_completion_transaction *transaction)
+    struct agxw_completion_transaction *transaction,
+    struct agxw_completion_transaction *workspace)
 {
-    struct agxw_completion_transaction next;
     int rc;
 
     if (version == NULL || live == NULL || queues == NULL || store == NULL ||
-        transaction == NULL)
+        transaction == NULL || workspace == NULL || workspace == transaction)
         return AGXW_COMPLETION_ERR_ARGUMENT;
     if (transaction->state != AGXW_COMPLETION_TRANSACTION_EMPTY)
         return AGXW_COMPLETION_ERR_STATE;
-    memset(&next, 0, sizeof(next));
-    rc = ntasi_agx_event_drain_prepare(version, live, &next.drain);
+    memset(workspace, 0, sizeof(*workspace));
+    rc = ntasi_agx_event_drain_prepare(version, live, &workspace->drain);
     if (rc == NTASI_AGX_EVENT_DRAIN_ERR_EMPTY)
         return AGXW_COMPLETION_EMPTY;
     if (rc != NTASI_AGX_EVENT_DRAIN_OK)
         return AGXW_COMPLETION_ERR_EVENT;
-    rc = ntasi_agx_event_drain_interpret(version, live, &next.drain);
+    rc = ntasi_agx_event_drain_interpret(version, live, &workspace->drain);
     if (rc != NTASI_AGX_EVENT_DRAIN_OK) {
-        (void)ntasi_agx_event_drain_abort(&next.drain);
+        (void)ntasi_agx_event_drain_abort(&workspace->drain);
+        memset(workspace, 0, sizeof(*workspace));
         return AGXW_COMPLETION_ERR_EVENT;
     }
-    rc = ntasi_agx_event_completion_prepare(
-        &next.drain, queues, &store->owners, &next.completion);
+    rc = ntasi_agx_event_completion_prepare_diagnostic_in_place(
+        &workspace->drain, queues, &store->owners,
+        &workspace->completion, NULL);
     if (rc != NTASI_AGX_EVENT_COMPLETION_OK) {
-        (void)ntasi_agx_event_drain_abort(&next.drain);
+        (void)ntasi_agx_event_drain_abort(&workspace->drain);
+        memset(workspace, 0, sizeof(*workspace));
         return AGXW_COMPLETION_ERR_EVENT;
     }
-    rc = validate_completion_actions(store, &next.completion);
+    rc = validate_completion_actions(store, &workspace->completion);
     if (rc != AGXW_COMPLETION_OK) {
-        (void)ntasi_agx_event_completion_abort(&next.completion);
-        (void)ntasi_agx_event_drain_abort(&next.drain);
+        (void)ntasi_agx_event_completion_abort(&workspace->completion);
+        (void)ntasi_agx_event_drain_abort(&workspace->drain);
+        memset(workspace, 0, sizeof(*workspace));
         return rc;
     }
-    next.state = AGXW_COMPLETION_TRANSACTION_PREPARED;
-    *transaction = next;
+    workspace->state = AGXW_COMPLETION_TRANSACTION_PREPARED;
+    *transaction = *workspace;
+    memset(workspace, 0, sizeof(*workspace));
     return AGXW_COMPLETION_OK;
 }
 
@@ -306,6 +311,281 @@ int agxw_completion_event_abort(
     drain_rc = ntasi_agx_event_drain_abort(&transaction->drain);
     if (completion_rc != NTASI_AGX_EVENT_COMPLETION_OK ||
         drain_rc != NTASI_AGX_EVENT_DRAIN_OK) {
+        transaction->state = AGXW_COMPLETION_TRANSACTION_POISONED;
+        return AGXW_COMPLETION_ERR_POISONED;
+    }
+    memset(transaction, 0, sizeof(*transaction));
+    return AGXW_COMPLETION_OK;
+}
+
+static int timeout_live_target(
+    const struct ntasi_agx_queue_store *queues,
+    const struct agxw_completion_transaction *transaction,
+    struct agxw_completion_timeout_identity *identity)
+{
+    const struct ntasi_agx_queue_slot_state *slot;
+    const struct ntasi_agx_queue_state *queue;
+    const struct ntasi_agx_queue_pipe_state *pipe;
+    uint32_t i;
+    bool record_found = false;
+
+    if (queues == NULL || transaction == NULL || identity == NULL ||
+        transaction->state != AGXW_COMPLETION_TRANSACTION_PREPARED ||
+        transaction->drain.result.kind != NTASI_AGX_EVENT_TIMEOUT ||
+        transaction->completion.event_kind != NTASI_AGX_EVENT_TIMEOUT)
+        return AGXW_COMPLETION_ERR_STATE;
+    if (transaction->drain.result.timeout_slot < 0 ||
+        transaction->drain.result.timeout_slot >=
+            (int32_t)NTASI_AGX_QUEUE_EVENT_SLOTS)
+        return AGXW_COMPLETION_EMPTY;
+    identity->event_slot =
+        (uint8_t)transaction->drain.result.timeout_slot;
+    slot = &queues->slots[identity->event_slot];
+    if (!slot->in_use || slot->queue_id == 0u ||
+        slot->queue_id > NTASI_AGX_QUEUE_MAX_LOGICAL ||
+        slot->queue_generation == 0u ||
+        slot->pipe >= NTASI_AGX_QUEUE_PIPE_COUNT)
+        return AGXW_COMPLETION_EMPTY;
+    queue = &queues->queues[slot->queue_id - 1u];
+    if (!queue->in_use || queue->faulted ||
+        queue->generation != slot->queue_generation)
+        return AGXW_COMPLETION_EMPTY;
+    pipe = &queue->pipes[slot->pipe];
+    if (pipe->event_slot != identity->event_slot ||
+        pipe->submitted_stamp == 0u ||
+        (uint8_t)(pipe->submitted_stamp >> 24) != identity->event_slot)
+        return AGXW_COMPLETION_EMPTY;
+
+    /* Bind the recovery proof to an actual hardware-live record at the
+     * current queue/pipe frontier, not merely the queue's scalar stamp. */
+    for (i = 0u; i < NTASI_AGX_QUEUE_MAX_SUBMISSIONS; i++) {
+        const struct ntasi_agx_queue_record *record = &queues->records[i];
+
+        if ((record->state == NTASI_AGX_QUEUE_RECORD_ARMED ||
+             record->state == NTASI_AGX_QUEUE_RECORD_PUBLISHED) &&
+            record->queue_id == slot->queue_id &&
+            record->queue_generation == slot->queue_generation &&
+            (record->pipe_mask & (uint8_t)(1u << slot->pipe)) != 0u &&
+            record->target_stamp[slot->pipe] == pipe->submitted_stamp) {
+            if (record_found)
+                return AGXW_COMPLETION_ERR_QUEUE;
+            record_found = true;
+            identity->token = record->token;
+            identity->pipe_mask = record->pipe_mask;
+            for (uint32_t record_pipe = 0u;
+                 record_pipe < NTASI_AGX_QUEUE_PIPE_COUNT;
+                 record_pipe++) {
+                const struct ntasi_agx_queue_pipe_state *record_pipe_state;
+
+                if ((record->pipe_mask &
+                     (uint8_t)(UINT8_C(1) << record_pipe)) == 0u)
+                    continue;
+                record_pipe_state = &queue->pipes[record_pipe];
+                if (record_pipe_state->event_slot >=
+                        NTASI_AGX_QUEUE_EVENT_SLOTS ||
+                    record->target_stamp[record_pipe] == 0u ||
+                    record_pipe_state->submitted_stamp !=
+                        record->target_stamp[record_pipe] ||
+                    (uint8_t)(record->target_stamp[record_pipe] >> 24) !=
+                        record_pipe_state->event_slot)
+                    return AGXW_COMPLETION_EMPTY;
+                identity->pipe_event_slot[record_pipe] =
+                    record_pipe_state->event_slot;
+                identity->pipe_target_stamp[record_pipe] =
+                    record->target_stamp[record_pipe];
+            }
+        }
+    }
+    if (!record_found)
+        return AGXW_COMPLETION_EMPTY;
+    identity->queue_id = slot->queue_id;
+    identity->queue_generation = slot->queue_generation;
+    identity->pipe = slot->pipe;
+    identity->target_stamp = pipe->submitted_stamp;
+    return AGXW_COMPLETION_OK;
+}
+
+void agxw_completion_timeout_grace_init(
+    struct agxw_completion_timeout_grace *grace,
+    const struct agxw_completion_timeout_identity *identity)
+{
+    if (grace == NULL)
+        return;
+    memset(grace, 0, sizeof(*grace));
+    if (identity == NULL)
+        return;
+    memcpy(grace->observed_stamp, identity->pipe_observed_stamp,
+           sizeof(grace->observed_stamp));
+    grace->reached_pipe_mask = identity->reached_pipe_mask;
+}
+
+void agxw_completion_timeout_grace_recovered(
+    struct agxw_completion_timeout_grace *grace, uint64_t now_100ns)
+{
+    if (grace == NULL)
+        return;
+    grace->recovery_start_100ns = now_100ns;
+    grace->last_progress_100ns = now_100ns;
+    grace->poll_count = 0u;
+    grace->idle_poll_count = 0u;
+}
+
+enum agxw_completion_timeout_grace_result
+agxw_completion_timeout_grace_update(
+    struct agxw_completion_timeout_grace *grace,
+    const struct agxw_completion_timeout_identity *identity,
+    uint64_t now_100ns, uint64_t inactivity_100ns,
+    uint64_t absolute_100ns,
+    bool *made_progress)
+{
+    bool progress = false;
+
+    if (made_progress != NULL)
+        *made_progress = false;
+    if (grace == NULL || identity == NULL || made_progress == NULL ||
+        identity->pipe_mask == 0u || inactivity_100ns == 0u ||
+        absolute_100ns == 0u ||
+        grace->recovery_start_100ns == 0u ||
+        grace->last_progress_100ns < grace->recovery_start_100ns ||
+        now_100ns < grace->last_progress_100ns)
+        return AGXW_COMPLETION_TIMEOUT_GRACE_MISMATCH;
+    if ((identity->reached_pipe_mask &
+         (uint8_t)~grace->reached_pipe_mask) != 0u)
+        progress = true;
+    for (uint32_t pipe = 0u; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
+        uint32_t before;
+        uint32_t after;
+        int32_t delta;
+
+        if ((identity->pipe_mask &
+             (uint8_t)(UINT8_C(1) << pipe)) == 0u)
+            continue;
+        before = grace->observed_stamp[pipe];
+        after = identity->pipe_observed_stamp[pipe];
+        if (before == after)
+            continue;
+        delta = ntasi_agx_stamp_delta(after, before);
+        if (delta < 0)
+            return AGXW_COMPLETION_TIMEOUT_GRACE_MISMATCH;
+        if (delta == 0)
+            continue;
+        grace->observed_stamp[pipe] = after;
+        progress = true;
+    }
+    grace->reached_pipe_mask |= identity->reached_pipe_mask;
+    if (progress) {
+        grace->last_progress_100ns = now_100ns;
+        grace->idle_poll_count = 0u;
+    }
+    if (now_100ns - grace->recovery_start_100ns >= absolute_100ns ||
+        now_100ns - grace->last_progress_100ns >= inactivity_100ns)
+        return AGXW_COMPLETION_TIMEOUT_GRACE_EXPIRED;
+    if (grace->poll_count != UINT32_MAX)
+        grace->poll_count++;
+    if (grace->idle_poll_count != UINT32_MAX)
+        grace->idle_poll_count++;
+    *made_progress = progress;
+    return AGXW_COMPLETION_TIMEOUT_GRACE_WAIT;
+}
+
+int agxw_completion_event_timeout_probe(
+    const struct ntasi_agx_ver *version,
+    const struct ntasi_agx_event_channel_live *live,
+    const struct ntasi_agx_queue_store *queues,
+    const struct agxw_completion_transaction *transaction,
+    enum agxw_completion_timeout_decision *decision,
+    struct agxw_completion_timeout_identity *identity)
+{
+    enum ntasi_agx_event_timeout_probe_result probe;
+    struct ntasi_agx_event_timeout_sequence sequence;
+    struct agxw_completion_timeout_identity next;
+    uint8_t reached_pipe_mask;
+    uint32_t observed;
+    int rc;
+
+    if (version == NULL || live == NULL || decision == NULL ||
+        identity == NULL)
+        return AGXW_COMPLETION_ERR_ARGUMENT;
+    memset(&next, 0, sizeof(next));
+    rc = timeout_live_target(queues, transaction, &next);
+    if (rc == AGXW_COMPLETION_EMPTY) {
+        *decision = AGXW_COMPLETION_TIMEOUT_MISMATCH;
+        *identity = next;
+        return AGXW_COMPLETION_OK;
+    }
+    if (rc != AGXW_COMPLETION_OK)
+        return rc;
+    memset(&sequence, 0, sizeof(sequence));
+    memcpy(sequence.target_stamp, next.pipe_target_stamp,
+           sizeof(sequence.target_stamp));
+    memcpy(sequence.event_slot, next.pipe_event_slot,
+           sizeof(sequence.event_slot));
+    sequence.pipe_mask = next.pipe_mask;
+    sequence.timeout_pipe = next.pipe;
+    reached_pipe_mask = 0u;
+    rc = ntasi_agx_event_drain_probe_timeout_sequence(
+        version, live, &transaction->drain, &sequence, &probe, &observed,
+        &reached_pipe_mask, next.pipe_observed_stamp);
+    if (rc != NTASI_AGX_EVENT_DRAIN_OK)
+        return AGXW_COMPLETION_ERR_EVENT;
+    switch (probe) {
+    case NTASI_AGX_EVENT_TIMEOUT_WAIT:
+        *decision = AGXW_COMPLETION_TIMEOUT_WAIT;
+        break;
+    case NTASI_AGX_EVENT_TIMEOUT_SUPERSEDED:
+        *decision = AGXW_COMPLETION_TIMEOUT_SUPERSEDED;
+        break;
+    case NTASI_AGX_EVENT_TIMEOUT_MISMATCH:
+        *decision = AGXW_COMPLETION_TIMEOUT_MISMATCH;
+        break;
+    default:
+        return AGXW_COMPLETION_ERR_EVENT;
+    }
+    next.observed_stamp = observed;
+    next.reached_pipe_mask = reached_pipe_mask;
+    *identity = next;
+    return AGXW_COMPLETION_OK;
+}
+
+int agxw_completion_event_timeout_discard(
+    const struct ntasi_agx_ver *version,
+    struct ntasi_agx_event_channel_live *live,
+    const struct ntasi_agx_queue_store *queues,
+    struct agxw_completion_transaction *transaction)
+{
+    enum agxw_completion_timeout_decision decision;
+    struct agxw_completion_timeout_identity identity;
+    int rc;
+
+    memset(&identity, 0, sizeof(identity));
+    rc = agxw_completion_event_timeout_probe(
+        version, live, queues, transaction, &decision, &identity);
+    if (rc != AGXW_COMPLETION_OK)
+        return rc;
+    if (decision != AGXW_COMPLETION_TIMEOUT_SUPERSEDED ||
+        !ntasi_agx_stamp_reached(identity.observed_stamp,
+                                 identity.target_stamp))
+        return AGXW_COMPLETION_ERR_STATE;
+
+    /* This plan contains only fatal queue/owner outcomes.  Abort it before
+     * publishing rptr so no TIMEOUT terminal can escape after the exact
+     * same-record Flag-sequence proof. Drain advance remains reversible until
+     * its local commit. */
+    if (ntasi_agx_event_completion_abort(&transaction->completion) !=
+        NTASI_AGX_EVENT_COMPLETION_OK)
+        return AGXW_COMPLETION_ERR_EVENT;
+    if (ntasi_agx_event_drain_advance(
+            version, live, &transaction->drain) !=
+        NTASI_AGX_EVENT_DRAIN_OK) {
+        (void)ntasi_agx_event_drain_abort(&transaction->drain);
+        /* The owner/queue plan was aborted before any apply.  Keep that
+         * mutation-free guarantee, but make a failed strict discard terminal:
+         * replaying this partly dismantled transaction is forbidden. */
+        transaction->state = AGXW_COMPLETION_TRANSACTION_POISONED;
+        return AGXW_COMPLETION_ERR_POISONED;
+    }
+    if (ntasi_agx_event_drain_commit(&transaction->drain) !=
+        NTASI_AGX_EVENT_DRAIN_OK) {
         transaction->state = AGXW_COMPLETION_TRANSACTION_POISONED;
         return AGXW_COMPLETION_ERR_POISONED;
     }

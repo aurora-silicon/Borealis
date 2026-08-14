@@ -238,10 +238,24 @@ int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
                        : ASI_DISP_J414S_FALLBACK_FPS_16_16;
     if (selected_fps_16_16 != expected_fps)
         return ASI_DISP_ERR_RANGE;
-    *refresh_hz = expected_fps == ASI_DISP_J414S_NATIVE_FPS_16_16
-                      ? ASI_DISP_J414S_REFRESH_HZ
-                      : ASI_DISP_J414S_FALLBACK_REFRESH_HZ;
-    return ASI_DISP_OK;
+    return asi_disp_j414s_refresh_from_selected_fps(expected_fps,
+                                                     refresh_hz);
+}
+
+int asi_disp_j414s_refresh_from_selected_fps(
+    uint32_t selected_fps_16_16, uint32_t *refresh_hz)
+{
+    if (refresh_hz == NULL)
+        return ASI_DISP_ERR_ARGUMENT;
+    if (selected_fps_16_16 == ASI_DISP_J414S_FALLBACK_FPS_16_16) {
+        *refresh_hz = ASI_DISP_J414S_FALLBACK_REFRESH_HZ;
+        return ASI_DISP_OK;
+    }
+    if (selected_fps_16_16 == ASI_DISP_J414S_NATIVE_FPS_16_16) {
+        *refresh_hz = ASI_DISP_J414S_REFRESH_HZ;
+        return ASI_DISP_OK;
+    }
+    return ASI_DISP_ERR_RANGE;
 }
 
 int asi_disp_fb_validate(uint32_t width, uint32_t height, uint32_t stride,

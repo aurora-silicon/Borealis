@@ -474,11 +474,18 @@ class BootManager:
         if self.config.usb4_bootkc is not None:
             env["AURORADBG_USB4_BOOTKC"] = str(self.config.usb4_bootkc)
         env["WINDOWS_DEBUG_MODULE"] = str(Path(__file__).with_name("m1n1_plugin.py"))
-        # The resident proxy is healthy, while a RAM-refresh jump currently
-        # loses its USB CDC endpoint before the replacement proxy enumerates.
-        # Keep boot progress deterministic until that transport regression is
-        # repaired; the selected m1n1 artifact is still fully validated.
-        env["AURORADBG_REUSE_RESIDENT_M1N1"] = "1"
+        # MEASURED 2026-08-14: reusing the resident makes m1n1 deploys
+        # impossible. The launcher's [1/3] reboot resurrects the disk m1n1,
+        # so "reuse the resident" boots that stale build no matter what was
+        # built, selected, validated, or even chainloaded beforehand -- three
+        # consecutive boots ran v1.5.0-311 while a v1.5.0-314 artifact was
+        # "Selected". The RAM-refresh USB CDC drop this pin worked around is
+        # now handled inside the launcher itself: [2/3] waits for confirmed
+        # re-enumeration with bounded protocol acquisition and retries the
+        # pinned image once, and chainload transport failures feed
+        # on_chainload_transport_failure recovery. Chainload the selected
+        # artifact again so what boots is what was validated.
+        env["AURORADBG_REUSE_RESIDENT_M1N1"] = "0"
         # These Mu profiles publish DRT0 and the BCM4388 functions. Their
         # required post-hv.init PCIe + SID-1 setup lives in the compact ABG
         # preload; a non-wireless profile must leave those rails untouched.

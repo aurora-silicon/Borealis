@@ -74,8 +74,13 @@ require(
     restart.index("agxw_tdr_restart_disposition_make")
     < restart.index("AgxwTryInPlaceTdrRecovery")
     < restart.index("AgxwRestartInPlaceGpuEpoch")
-    < restart.index("AgxwRestartRetainedGpuEpoch"),
-    "RestartFromTimeout does not select retry/publish before retained ASC restart",
+    < restart.rindex("AgxwFinalizeTdrFailStop"),
+    "RestartFromTimeout does not select halt/resume before terminal fail-stop",
+)
+require(
+    "AgxwRestartRetainedGpuEpoch" not in restart
+    and "AgxwRestartAscCpuRetained" not in restart,
+    "RestartFromTimeout can still fabricate an epoch after physical STOP",
 )
 
 prepare = function(DRIVER, "AgxwPrepareInPlaceTdrBoundary")
@@ -222,8 +227,8 @@ require(
 )
 
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 33u" in CONTRACT
-    and "sizeof(struct agxw_paging_diagnostics) == 6768" in CONTRACT
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u" in CONTRACT
+    and "sizeof(struct agxw_paging_diagnostics) == 7744" in CONTRACT
     and CONTRACT.index("render_barrier_destination_barrier_stamp")
         < CONTRACT.index("tdr_recovery_attempts")
         < CONTRACT.index("tdr_recovery_restart_status")

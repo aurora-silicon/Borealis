@@ -43,6 +43,57 @@ enum agxw_completion_transaction_state {
     AGXW_COMPLETION_TRANSACTION_POISONED = 2
 };
 
+enum agxw_completion_timeout_decision {
+    AGXW_COMPLETION_TIMEOUT_WAIT = 0,
+    AGXW_COMPLETION_TIMEOUT_SUPERSEDED = 1,
+    AGXW_COMPLETION_TIMEOUT_MISMATCH = 2,
+};
+
+struct agxw_completion_timeout_identity {
+    uint64_t token;
+    uint32_t queue_id;
+    uint32_t queue_generation;
+    uint32_t target_stamp;
+    uint32_t observed_stamp;
+    uint32_t pipe_target_stamp[NTASI_AGX_QUEUE_PIPE_COUNT];
+    uint32_t pipe_observed_stamp[NTASI_AGX_QUEUE_PIPE_COUNT];
+    uint8_t event_slot;
+    uint8_t pipe;
+    uint8_t pipe_mask;
+    uint8_t reached_pipe_mask;
+    uint8_t pipe_event_slot[NTASI_AGX_QUEUE_PIPE_COUNT];
+    uint8_t reserved;
+};
+
+enum agxw_completion_timeout_grace_result {
+    AGXW_COMPLETION_TIMEOUT_GRACE_WAIT = 0,
+    AGXW_COMPLETION_TIMEOUT_GRACE_EXPIRED = 1,
+    AGXW_COMPLETION_TIMEOUT_GRACE_MISMATCH = 2,
+};
+
+struct agxw_completion_timeout_grace {
+    uint64_t recovery_start_100ns;
+    uint64_t last_progress_100ns;
+    uint32_t poll_count;
+    uint32_t idle_poll_count;
+    uint32_t observed_stamp[NTASI_AGX_QUEUE_PIPE_COUNT];
+    uint8_t reached_pipe_mask;
+    uint8_t reserved[3];
+};
+
+void agxw_completion_timeout_grace_init(
+    struct agxw_completion_timeout_grace *grace,
+    const struct agxw_completion_timeout_identity *identity);
+void agxw_completion_timeout_grace_recovered(
+    struct agxw_completion_timeout_grace *grace, uint64_t now_100ns);
+enum agxw_completion_timeout_grace_result
+agxw_completion_timeout_grace_update(
+    struct agxw_completion_timeout_grace *grace,
+    const struct agxw_completion_timeout_identity *identity,
+    uint64_t now_100ns, uint64_t inactivity_100ns,
+    uint64_t absolute_100ns,
+    bool *made_progress);
+
 struct agxw_completion_fence_owner {
     uint64_t token;
     uint32_t queue_id;
@@ -112,7 +163,8 @@ int agxw_completion_event_prepare(
     const struct ntasi_agx_event_channel_live *live,
     const struct ntasi_agx_queue_store *queues,
     const struct agxw_completion_store *store,
-    struct agxw_completion_transaction *transaction);
+    struct agxw_completion_transaction *transaction,
+    struct agxw_completion_transaction *workspace);
 
 /* Apply queue/owner outcomes, then advance and commit the Event rptr.  Any
  * error after mutation poisons the transaction; replay is forbidden. */
@@ -123,6 +175,27 @@ int agxw_completion_event_apply(
     struct agxw_completion_store *store,
     struct agxw_completion_transaction *transaction);
 int agxw_completion_event_abort(
+    struct agxw_completion_transaction *transaction);
+
+/* Validate the complete queue/slot/record identity behind an interpreted
+ * TIMEOUT and probe the acquired contiguous same-record Flag sequence.  A
+ * reached stamp without the exact timed-pipe Flag remains WAIT, never
+ * success. */
+int agxw_completion_event_timeout_probe(
+    const struct ntasi_agx_ver *version,
+    const struct ntasi_agx_event_channel_live *live,
+    const struct ntasi_agx_queue_store *queues,
+    const struct agxw_completion_transaction *transaction,
+    enum agxw_completion_timeout_decision *decision,
+    struct agxw_completion_timeout_identity *identity);
+
+/* Consume only a superseded TIMEOUT head.  Queue and owner ledgers are not
+ * mutated; every following Flag remains pending for the ordinary completion
+ * transaction and scheduler-notification path. */
+int agxw_completion_event_timeout_discard(
+    const struct ntasi_agx_ver *version,
+    struct ntasi_agx_event_channel_live *live,
+    const struct ntasi_agx_queue_store *queues,
     struct agxw_completion_transaction *transaction);
 
 /* Begin returns the globally oldest terminal outcome and pins it for one

@@ -83,6 +83,73 @@ static void test_report_decode(void)
           "a NULL output is refused");
 }
 
+/*
+ * The single hardware-unresolved constant, pinned as a named contract so it is
+ * visible in the suite output alongside the fully-resolved wire path.
+ *
+ * Provenance verified against Asahi linux-asahi
+ * 030248d39b401c94695c9f7df2fed630d35120cd:
+ *   drivers/soc/apple/aop.rs handle_ipc() splits exactly sizeof(EPICHeader) ==
+ *   0x28 bytes off the queue message and hands the remainder ("data") to
+ *   process_fakehid_report(); rust/kernel/iio/common/aop_sensors.rs forwards
+ *   that slice UNCHANGED to MessageProcessor::process(); aop_las.rs's processor
+ *   is `message[1] as u32`.  No sub-header is stripped between the EPIC header
+ *   and the angle byte -- so the driver must read EPIC-payload[1] directly and
+ *   must never skip an inner header.  aop_las.rs registers IIO_ANGL with
+ *   IIO_CHAN_INFO_RAW and no scale, so the byte's UNIT is the only thing the
+ *   source leaves open; the default map below is the "degrees" hypothesis.
+ */
+static void test_needs_hardware_contract(void)
+{
+    struct ntasi_las_report report;
+    struct ntasi_las_scale scale;
+    struct ntasi_las_scale full_scale;
+    int32_t centi = 0;
+    int32_t full_centi = 0;
+    bool clamped = true;
+    /* A fakehid EPIC payload exactly as it arrives after the 0x28 header: a
+     * kind byte, the angle at offset 1, then trailing bytes the decode must
+     * ignore rather than treat as an inner header to skip. */
+    const uint8_t payload[] = { 0xec, 130, 0xde, 0xad, 0xbe, 0xef };
+
+    memset(&report, 0xcd, sizeof(report));
+    check(ntasi_las_report_decode(payload, sizeof(payload), &report) == NTASI_LAS_OK,
+          "a realistic fakehid payload decodes");
+    check(report.raw_angle == 130,
+          "the angle is EPIC-payload[1] with NO sub-header stripped");
+    check(report.kind == 0xec, "payload[0] is the kind byte, never consumed upstream");
+    check(NTASI_LAS_MIN_PAYLOAD_LEN == 2u,
+          "two bytes is the minimum an angle needs: [0] kind, [1] angle");
+
+    /* The shipped NEEDS-HARDWARE default: 100/1 + 0 == "the byte is degrees". */
+    ntasi_las_scale_default(&scale);
+    check(scale.numerator == 100 && scale.denominator == 1 &&
+              scale.offset_centidegrees == 0,
+          "the unresolved default is the 100/1+0 degrees hypothesis");
+    check(ntasi_las_scale_is_identity(&scale), "and it is the identity map");
+
+    /* Under the degrees hypothesis a plausible ~130-degree hinge stop reads
+     * 13000 centidegrees, unclamped and well inside the 360-degree ceiling. */
+    check(ntasi_las_raw_to_centidegrees(&scale, 130, &centi, &clamped) == NTASI_LAS_OK,
+          "raw 130 converts under the default");
+    check(centi == 13000 && !clamped, "raw 130 is 130.00 degrees, unclamped");
+
+    /* The alternative the telemetry exists to test -- byte as a fraction of a
+     * 180-degree full scale -- maps the SAME raw byte to a DIFFERENT angle.
+     * That divergence is exactly what one lid sweep resolves; both are valid
+     * affine maps the registry can select without a rebuild. */
+    full_scale.numerator = 18000;
+    full_scale.denominator = 255;
+    full_scale.offset_centidegrees = 0;
+    check(ntasi_las_scale_validate(&full_scale) == NTASI_LAS_OK,
+          "the full-scale alternative validates");
+    check(ntasi_las_raw_to_centidegrees(&full_scale, 130, &full_centi, &clamped) ==
+              NTASI_LAS_OK,
+          "raw 130 converts under the full-scale alternative");
+    check(full_centi != centi,
+          "the two hypotheses disagree on the same byte -- the hardware ambiguity");
+}
+
 /* -- scale --------------------------------------------------------------- */
 
 static void test_scale_default(void)
@@ -600,6 +667,7 @@ int main(void)
     test_service_name();
     test_report_classification();
     test_report_decode();
+    test_needs_hardware_contract();
     test_scale_default();
     test_scale_override();
     test_scale_guards();

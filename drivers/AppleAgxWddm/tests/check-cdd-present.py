@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Pin the bounded CDD shared-primary Present contract."""
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RENDER = (ROOT / "km/AppleAgxWddmRender.c").read_text()
+MEMORY = (ROOT / "km/AppleAgxWddmMemory.c").read_text()
+HEADER = (ROOT / "km/AppleAgxWddm.h").read_text()
+CONTRACT = (ROOT / "core/agxw_contract.h").read_text()
+CAPS = (ROOT / "km/AppleAgxWddmCaps.c").read_text()
+PROBE = (ROOT / "tools/agxw-memory-probe.c").read_text()
+CONTEXT = (ROOT / "km/AppleAgxWddmContext.c").read_text()
+COMPLETION = (ROOT / "km/AppleAgxWddmCompletion.c").read_text()
+SUBMIT = (ROOT / "km/AppleAgxWddmSubmit.c").read_text()
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise SystemExit(f"cdd-present: FAIL: {message}")
+
+
+gdi = RENDER[RENDER.index("if (context->InternalContext && context->GdiContext)") :]
+ordinary = gdi.index("if (context->SystemContext || context->InternalContext")
+require("AGXW_CDD_DMA_PRIVATE private_record;" in gdi[:ordinary] and
+        "AGXW_CDD_DMA_MARKER marker;" in gdi[:ordinary],
+        "internal GDI Present does not build a scheduler-owned packet")
+require("pPresent->Flags.Value != UINT32_C(0x00000001)" in gdi and
+        "pPresent->Flags.Value != UINT32_C(0x00000002)" in gdi,
+        "CDD path admits flags beyond exact BLT or ColorFill")
+require("#define AGXW_CDD_PRESENT_MAX_RECTS 64u" in HEADER and
+        "pPresent->MultipassOffset = first_rect + rect_count;" in gdi and
+        "STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER" in gdi,
+        "CDD dirty-rectangle processing is not bounded/multipass")
+require("DXGK_PRESENTALLOCATIONINFO *source_entry" in gdi and
+        "pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]" in gdi and
+        "pPresent->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX]" in gdi,
+        "CDD path does not use the WDDM 2 Present allocation-info stride")
+require("pPresent->pAllocationList[DXGK_PRESENT_SOURCE_INDEX]" not in gdi,
+        "Present still indexes WDDM 2 allocation info with the legacy stride")
+require("pPresent->pPatchLocationListOut += patch_count;" not in gdi and
+        "D3DDDI_PATCHLOCATIONLIST patch_entries" not in gdi and
+        "DXGK_PRESENT_SOURCE_INDEX" in gdi and
+        "DXGK_PRESENT_DESTINATION_INDEX" in gdi and
+        "pPresent->pDmaBufferPrivateData =" in gdi,
+        "CDD Present does not publish the virtual no-patching packet")
+require("AgxwExecuteCddPresent(" not in gdi[:ordinary],
+        "CDD copy still executes before VidMm Patch residency")
+for token in (
+    "AGXW_CDD_REJECT_DMA_BUFFER",
+    "AGXW_CDD_REJECT_PRIVATE_BUFFER",
+):
+    require(token in gdi[:ordinary],
+            f"CDD resource shortage is not distinguished: {token}")
+
+gdi_context = CONTEXT[
+    CONTEXT.index("if (pCreateContext->Flags.GdiContext) {") :
+    CONTEXT.index("pCreateContext->hContext = context;",
+                  CONTEXT.index("if (pCreateContext->Flags.GdiContext) {"))
+]
+for token in (
+    "PatchLocationListSize = 0u",
+    "DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT",
+    "sizeof(AGXW_CDD_DMA_PRIVATE)",
+    "ContextInfo.Caps.NoPatchingRequired = 1u",
+):
+    require(token in gdi_context,
+            f"GDI context does not request virtual residency: {token}")
+
+execute = MEMORY[MEMORY.index("static NTSTATUS AgxwExecuteCddPresentInternal(") :]
+resident_execute = MEMORY[
+    MEMORY.index("NTSTATUS AgxwExecuteCddPresentResident(") :]
+require("RequirePrimary && !Allocation->Plan.primary" in MEMORY,
+        "CDD destination is not restricted to the selected primary")
+require("AgxwCddFormatsByteCompatible(" in execute and
+        "SourceFormat == D3DDDIFMT_A8R8G8B8" in MEMORY and
+        "SourceFormat == D3DDDIFMT_X8R8G8B8" in MEMORY and
+        "DestinationFormat == D3DDDIFMT_A8R8G8B8" in MEMORY and
+        "DestinationFormat == D3DDDIFMT_X8R8G8B8" in MEMORY and
+        "SourceRect->right - SourceRect->left !=" in execute and
+        "SourceRect->bottom - SourceRect->top !=" in execute,
+        "CDD BLT does not restrict byte-compatible BGRA/no-stretch copies")
+require("source->Format != destination->Format" not in execute,
+        "CDD still rejects the byte-identical A8/X8 standard-surface pair")
+require("source == destination" in execute,
+        "unimplemented screen-to-screen overlap is not rejected")
+require("AgxwResolveDisplayApertureOffsetLocked(" in MEMORY and
+        "AGXW_CDD_ALIAS_PAGE_CAPACITY" in MEMORY and
+        "MmMapLockedPagesSpecifyCache(" in MEMORY,
+        "CDD copy bypasses the canonical allocation/PFN ledger")
+require("AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE" in MEMORY,
+        "CDD CPU aliases are not bounded to one WDDM large page")
+require("KeFlushIoBuffers(source_span.Mdl, FALSE, TRUE);" in MEMORY and
+        "KeFlushIoBuffers(destination_span.Mdl, FALSE, TRUE);" in MEMORY,
+        "CDD BLT lacks source/destination cache ownership boundaries")
+require("AgxwCddAllocationReadyAtOffsetLocked(" in MEMORY and
+        "Adapter->AperturePagePfns[first_page + page]" in MEMORY and
+        "UseResidentOffsets" in MEMORY,
+        "CDD Patch executor does not preflight the exact resident PFN range")
+require("AgxwExecuteCddPresentInternal(" in resident_execute and
+        "DestinationApertureOffset, TRUE" in resident_execute,
+        "resident CDD API does not select the explicit-offset executor")
+require("AgxwMemoryCompleteFallbackReadyLocked(" in execute and
+        "expected_pages != Allocation->ShadowPageCount" in MEMORY and
+        "record->Allocation != Allocation" in MEMORY and
+        "record->PageIndex != page_index" in MEMORY and
+        "record->Page.gpu_dirty != 0u" in MEMORY and
+        "record->Alias.Mdl == NULL" in MEMORY and
+        "AgxwMemorySourceAliasMatches(" in MEMORY and
+        "lookup_allocation != Allocation" in MEMORY and
+        "lookup_page != page_index" in MEMORY,
+        "virtual CDD does not preflight the complete canonical fallback ledger")
+require("AgxwCddCopyFallbackRowLocked(" in execute and
+        "destination_mapping = AgxwMemorySourceAliasMapLocked(" in MEMORY and
+        "AgxwMemorySourceAliasUnmapLocked(" in MEMORY and
+        "destination_record->Backing.CpuAddress" in MEMORY and
+        "KeFlushIoBuffers(destination_record->Backing.Mdl, FALSE, TRUE);"
+        in MEMORY,
+        "virtual CDD does not mirror the primary into VidMm and scanout views")
+require(execute.index("Validate every rectangle before changing") <
+        execute.index("AgxwCddCopyFallbackRowLocked("),
+        "CDD fallback can partially mutate the primary before full validation")
+display_reference = MEMORY[
+    MEMORY.index("NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(") :
+    MEMORY.index("VOID AgxwDereferenceDisplayPhysicalPagesLocked(")
+]
+require("supplied_offset == 0u" in display_reference and
+        "AgxwMemoryCompleteFallbackReadyLocked(" in display_reference and
+        "complete_fallback" in display_reference and
+        "record->Backing.CpuAddress, source_mapping" in display_reference and
+        "AgxwMemorySourceAliasUnmapLocked(" in display_reference and
+        "goto retain;" in display_reference,
+        "direct scanout cannot synchronize/pin a complete fallback primary")
+require(display_reference.index("native_count > ReferenceCapacity") <
+        display_reference.index(
+            "record->Backing.CpuAddress, source_mapping") <
+        display_reference.index("goto retain;"),
+        "fallback primary can be mutated before the full scanout preflight")
+
+patch = COMPLETION[
+    COMPLETION.index("NTSTATUS AgxwPatch(") :
+    COMPLETION.index("static BOOLEAN AgxwCddLegacySubmitValid(")
+]
+execute_call = patch.index("status = AgxwExecuteCddPresentResident(")
+refresh_call = patch.index("status = AgxwCopyDisplayAllocationToFrameBuffer(")
+require(execute_call < refresh_call and
+        "AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU" in patch[:execute_call],
+        "diagnostic scanout is not refreshed after the primary update")
+require("record->DestinationApertureOffset" in patch[execute_call:refresh_call],
+        "diagnostic refresh does not use the patched primary offset")
+for token in (
+    "PatchLocationListSubmissionStart",
+    "PatchLocationListSubmissionLength",
+    "AGXW_SEGMENT_APERTURE",
+    "AGXW_CDD_DMA_STATE_PATCHED",
+    "return STATUS_SUCCESS;",
+):
+    require(token in patch, f"CDD Patch contract omits {token}")
+
+legacy = COMPLETION[
+    COMPLETION.index("static BOOLEAN AgxwCddLegacySubmitValid(") :
+    COMPLETION.index("NTSTATUS AgxwQueryCurrentFence(")
+]
+require("AGXW_CDD_DMA_STATE_PATCHED" in legacy and
+        "AgxwCddLegacySubmitValid(adapter, pSubmitCommand)" in legacy and
+        "!valid_present" in legacy,
+        "legacy submit can retire an unpatched CDD packet normally")
+
+virtual_cdd = SUBMIT[
+    SUBMIT.index("static NTSTATUS AgxwSubmitCddPresentPacket(") :
+    SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
+]
+virtual_context = SUBMIT[
+    SUBMIT.index("static BOOLEAN AgxwSubmitCddContextValid(") :
+    SUBMIT.index("static NTSTATUS AgxwSubmitCddPresentPacket(")
+]
+virtual_submit = SUBMIT[SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(") :]
+for token in (
+    "Submit->Flags.Value == UINT32_C(0x2)",
+    "Submit->DmaBufferSize == 0u",
+    "Submit->DmaBufferUmdPrivateDataSize == 0u",
+    "Submit->DmaBufferUmdPrivateDataSize ==\n                    sizeof(AGXW_CDD_DMA_PRIVATE)",
+    "sizeof(AGXW_CDD_DMA_PRIVATE)",
+    "Submit->DmaBufferSize == sizeof(AGXW_CDD_DMA_MARKER)",
+    "AgxwSubmitCddPrivateRecordValid(record)",
+    "AgxwExecuteCddPresent(",
+    "AGXW_CDD_DMA_STATE_BUILT",
+    "AGXW_CDD_DMA_STATE_FAILED",
+    "AgxwCompletionEnqueueImmediateFence(",
+):
+    require(token in virtual_cdd,
+            f"virtual CDD scheduler terminal omits {token}")
+require("Context->InternalContext" in virtual_context and
+        "Context->GdiContext" in virtual_context and
+        "Context->Device->GdiDevice" in virtual_context and
+        virtual_cdd.count("AgxwSubmitCddContextValid(Adapter, context)") == 2,
+        "CDD context identity is not revalidated under DeviceLock")
+require("!Submit->Flags.Present" in virtual_cdd and
+        virtual_cdd.index("*Handled = FALSE;") <
+        virtual_cdd.index("!Submit->Flags.Present") <
+        virtual_cdd.index("*Handled = TRUE;"),
+        "non-Present packets can be intercepted by the CDD path")
+require("MmMapLockedPages" not in virtual_cdd and
+        "ExAllocatePool" not in virtual_cdd and
+        virtual_cdd.index("AgxwExecuteCddPresent(") <
+        virtual_cdd.index("AgxwCompletionEnqueueImmediateFence("),
+        "virtual CDD allocates/maps or executes after scheduler retirement")
+require("AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU" in virtual_cdd and
+        "AgxwCopyDisplayAllocationToFrameBuffer(" in virtual_cdd and
+        "primary_address.QuadPart = 0;" in virtual_cdd,
+        "virtual CDD does not refresh diagnostic scanout from primary zero")
+require("AgxwCompletionEnqueueImmediateFence(\n        Adapter, Submit->SubmissionFenceId, FALSE)" in virtual_cdd and
+        "dropped frame, not evidence of a GPU MMU/engine fault" in virtual_cdd,
+        "CPU-only CDD failure can still manufacture a GPU page-fault terminal")
+require(virtual_submit.index("AgxwSubmitCddPresentPacket(") <
+        virtual_submit.index("AgxwSubmitSchedulerPacket(") <
+        virtual_submit.index("AgxwSubmitArgumentsValidate("),
+        "CDD Present reaches the generic GPUVA validator")
+cdd_dispatch = virtual_submit[
+    virtual_submit.index("status = AgxwSubmitCddPresentPacket(") :
+    virtual_submit.index("status = AgxwSubmitSchedulerPacket(")
+]
+require("return STATUS_SUCCESS;" in cdd_dispatch and
+        "return STATUS_INVALID_PARAMETER;" not in cdd_dispatch and
+        "if (!NT_SUCCESS(status) && adapter != NULL)" in cdd_dispatch and
+        "&adapter->CompletionPoisoned" in cdd_dispatch and
+        "&adapter->MailboxPoisoned" in cdd_dispatch,
+        "handled CDD Present can escape with bugcheck-fatal status")
+
+
+def virtual_cdd_outcome(flags: int, node: int, engine: int, dma_size: int,
+                        umd_private: int, private_size: int,
+                        executable_record: bool) -> tuple[bool, bool, bool]:
+    """Return (executes, records_failure, scheduler_fault)."""
+    exact_zero = (flags == 0x2 and node == 0 and engine == 0 and
+                  dma_size == 0 and umd_private in (0, 1136) and
+                  private_size == 1136)
+    exact_record = ((flags & ~(0x2 | 0x80)) == 0 and node == 0 and
+                    engine == 0 and dma_size == 32 and
+                    umd_private in (0, 1136) and
+                    private_size == 1136 and executable_record)
+    return exact_record, not (exact_zero or exact_record), False
+
+
+require(virtual_cdd_outcome(0x2, 0, 0, 0, 0, 1136, False) ==
+        (False, False, False),
+        "zero-length GDI rollover does not retire normally")
+require(virtual_cdd_outcome(0x2, 0, 0, 0, 1136, 1136, False) ==
+        (False, False, False),
+        "full/full-private zero-length GDI rollover does not retire normally")
+require(virtual_cdd_outcome(0x2, 0, 0, 32, 0, 1136, True) ==
+        (True, False, False),
+        "built/executable CDD packet does not retire normally")
+require(virtual_cdd_outcome(0x2, 0, 0, 32, 1136, 1136, True) ==
+        (True, False, False),
+        ".304 exact 0x460/0x460 GDI private record is rejected")
+require(virtual_cdd_outcome(0x82, 0, 0, 32, 0, 1136, True) ==
+        (True, False, False),
+        "patched CDD resubmission does not retire normally")
+for malformed in (
+    (0x2, 0, 0, 32, 0, 1136, False),
+    (0x2, 0, 0, 16, 0, 1136, True),
+    (0x2, 0, 0, 32, 1, 1136, True),
+    (0x2, 1, 0, 32, 0, 1136, True),
+):
+    executes, records_failure, scheduler_fault = virtual_cdd_outcome(*malformed)
+    require(not executes and records_failure and not scheduler_fault,
+            f"malformed CDD packet is not a nonfault dropped frame: {malformed}")
+
+
+def complete_fallback(records: list[dict], expected_pages: int) -> bool:
+    """Executable fail-closed model of the source/primary ledger gate."""
+    if expected_pages <= 0 or len(records) != expected_pages:
+        return False
+    for index, record in enumerate(records):
+        if not (record.get("live") and record.get("bound") and
+                record.get("owner") == "allocation" and
+                record.get("index") == index and not record.get("dirty") and
+                record.get("writers") == 0 and record.get("alias") and
+                record.get("backing") and record.get("lookup_owner") ==
+                "allocation" and record.get("lookup_index") == index and
+                record.get("physical", 0) > 0):
+            return False
+    return True
+
+
+full = [dict(live=True, bound=True, owner="allocation", index=i,
+             dirty=False, writers=0, alias=True, backing=True,
+             lookup_owner="allocation", lookup_index=i,
+             physical=0x10000 + i * 0x4000) for i in range(4)]
+require(complete_fallback(full, 4), "complete fallback ledger is refused")
+require(not complete_fallback(full[:-1], 4), "partial fallback ledger is accepted")
+missing = [dict(item) for item in full]
+missing[2]["bound"] = False
+require(not complete_fallback(missing, 4), "missing fallback page is accepted")
+foreign = [dict(item) for item in full]
+foreign[1]["lookup_owner"] = "foreign"
+require(not complete_fallback(foreign, 4), "foreign fallback page is accepted")
+overflow = [dict(item) for item in full]
+overflow[3]["physical"] = 0
+require(not complete_fallback(overflow, 4), "invalid/overflow physical page is accepted")
+
+counters = [
+    "CddPresentEntryCount", "CddPresentBltCount",
+    "CddPresentColorFillCount", "CddPresentPacketAcceptedCount",
+    "CddPresentPacketExecutedCount", "CddPresentFailureCount",
+    "CddPresentLastStatus", "CddPresentDiagnosticRefreshCount",
+    "CddPresentDiagnosticRefreshStatus", "CddPresentLastRejectReason",
+    "CddPresentLastFlags", "CddPresentLastContextFlags",
+    "CddPresentLastSourceShape", "CddPresentLastDestinationShape",
+    "CddPresentLastNumSrcAllocations", "CddPresentLastNumDstAllocations",
+    "CddPresentLastSubRectCount", "CddPresentLastMultipassOffset",
+    "CddPresentExecuteStage", "CddPresentExecuteRawStatus",
+    "CddPresentExecuteSourceState", "CddPresentExecuteDestinationState",
+    "CddPresentExecuteSourceFormat", "CddPresentExecuteDestinationFormat",
+    "CddPresentExecuteSourceWidth", "CddPresentExecuteSourceHeight",
+    "CddPresentExecuteDestinationWidth",
+    "CddPresentExecuteDestinationHeight",
+    "CddPresentExecuteSourceRectWidth",
+    "CddPresentExecuteSourceRectHeight",
+    "CddPresentExecuteDestinationRectWidth",
+    "CddPresentExecuteDestinationRectHeight",
+    "CddPresentExecuteSourceResolveStatus",
+    "CddPresentExecuteDestinationResolveStatus",
+]
+tail = HEADER[HEADER.index("struct agxw_lifecycle_state Lifecycle;") :
+              HEADER.index("} AGXW_ADAPTER, *PAGXW_ADAPTER;")]
+for counter in counters:
+    require(f"volatile LONG {counter};" in tail,
+            f"{counter} is absent from the append-only adapter tail")
+require("sizeof(AGXW_ADAPTER) == 0x552c8u" in HEADER,
+        "adapter size gate was not updated for append-only diagnostics")
+
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 7744" in CONTRACT,
+        "CDD execution telemetry did not advance the append-only contract")
+require(CONTRACT.index("cdd_present_last_multipass_offset") <
+        CONTRACT.index("reserved_v39_tail") <
+        CONTRACT.index("cdd_present_execute_stage") <
+        CONTRACT.index("cdd_present_execute_destination_resolve_status"),
+        "CDD v40 execution telemetry is not appended after the v39 tail")
+for token in (
+    "AGXW_CDD_EXECUTE_STAGE_DESTINATION_METADATA",
+    "AGXW_CDD_EXECUTE_STAGE_DESTINATION_RESOLVE",
+    "AGXW_CDD_EXECUTE_STAGE_SOURCE_METADATA",
+    "AGXW_CDD_EXECUTE_STAGE_SOURCE_RESOLVE",
+    "AGXW_CDD_EXECUTE_STAGE_SOURCE_IDENTITY",
+    "AGXW_CDD_EXECUTE_STAGE_FORMAT",
+    "AGXW_CDD_EXECUTE_STAGE_EXTENTS",
+    "AGXW_CDD_EXECUTE_STAGE_SOURCE_RECT",
+    "AGXW_CDD_EXECUTE_STAGE_DESTINATION_RECT",
+    "AGXW_CDD_EXECUTE_STAGE_TRANSLATED_SOURCE_RECT",
+    "AGXW_CDD_EXECUTE_STAGE_COPY",
+    "AGXW_CDD_EXECUTE_STAGE_COMPLETE",
+    "AGXW_CDD_ALLOCATION_STATE_LAYOUT_FITS",
+):
+    require(token in CONTRACT and token in MEMORY,
+            f"CDD executor does not publish the {token} decision")
+for field in (
+    "cdd_present_execute_stage",
+    "cdd_present_execute_raw_status",
+    "cdd_present_execute_source_state",
+    "cdd_present_execute_destination_state",
+    "cdd_present_execute_source_format",
+    "cdd_present_execute_destination_format",
+    "cdd_present_execute_source_width",
+    "cdd_present_execute_destination_height",
+    "cdd_present_execute_source_rect_width",
+    "cdd_present_execute_destination_rect_height",
+    "cdd_present_execute_source_resolve_status",
+    "cdd_present_execute_destination_resolve_status",
+):
+    require(f"diagnostics.{field}" in CAPS,
+            f"Caps omits the v40 {field} field")
+    require(f"diagnostics.{field}" in PROBE or
+            f"diagnostics\n                       .{field}" in PROBE,
+            f"memory probe does not decode the v40 {field} field")
+require('printf("CDD_EXECUTE stage=%"' in PROBE and
+        "if (diagnostics.version >= 40u)" in PROBE,
+        "memory probe lacks the version-gated CDD execution record")
+
+print("cdd-present: OK (virtual resident BLT/fill + direct/diagnostic refresh)")

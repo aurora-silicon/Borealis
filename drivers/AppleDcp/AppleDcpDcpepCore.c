@@ -43,7 +43,9 @@ uint64_t asi_dcpep_msg_set_shmem(uint64_t dva)
 {
     uint64_t v = 0;
     v |= (dva << ASI_DCPEP_SETSHMEM_DVA_SHIFT) & ASI_DCPEP_SETSHMEM_DVA_MASK;
-    /* FLAG left 0 -- dcpep.py:164 never sets it. */
+    v |= ((uint64_t)ASI_DCPEP_SETSHMEM_FLAG_SET <<
+          ASI_DCPEP_SETSHMEM_FLAG_SHIFT) &
+         ASI_DCPEP_SETSHMEM_FLAG_MASK;
     v |= (uint64_t)ASI_DCPEP_TYPE_SET_SHMEM;
     return v;
 }
@@ -397,11 +399,21 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define IOSURFACE_HEIGHT_OFFSET 37u
 #define IOSURFACE_BUF_SIZE_OFFSET 41u
 #define IOSURFACE_SURFACE_ID_OFFSET 53u
-#define IOSURFACE_HAS_COMP_OFFSET 57u
-#define IOSURFACE_HAS_PLANES_OFFSET 65u
-#define IOSURFACE_HAS_COMPR_INFO_OFFSET 73u
-#define IOSURFACE_UNK_1F5_OFFSET 81u
-#define IOSURFACE_UNK_1F9_OFFSET 85u
+#define IOSURFACE_COMPONENT_TYPES_OFFSET 57u
+#define IOSURFACE_COMPONENT_TYPES_SIZE (3u * 8u)
+#define IOSURFACE_HAS_COMP_OFFSET \
+    (IOSURFACE_COMPONENT_TYPES_OFFSET + IOSURFACE_COMPONENT_TYPES_SIZE)
+#define IOSURFACE_PLANES_OFFSET (IOSURFACE_HAS_COMP_OFFSET + 8u)
+#define IOSURFACE_PLANES_SIZE (3u * 0x50u)
+#define IOSURFACE_HAS_PLANES_OFFSET \
+    (IOSURFACE_PLANES_OFFSET + IOSURFACE_PLANES_SIZE)
+#define IOSURFACE_COMPRESSION_INFO_OFFSET (IOSURFACE_HAS_PLANES_OFFSET + 8u)
+#define IOSURFACE_COMPRESSION_INFO_SIZE (3u * 0x34u)
+#define IOSURFACE_HAS_COMPR_INFO_OFFSET \
+    (IOSURFACE_COMPRESSION_INFO_OFFSET + \
+     IOSURFACE_COMPRESSION_INFO_SIZE)
+#define IOSURFACE_UNK_1F5_OFFSET (IOSURFACE_HAS_COMPR_INFO_OFFSET + 8u)
+#define IOSURFACE_UNK_1F9_OFFSET (IOSURFACE_UNK_1F5_OFFSET + 4u)
 
 static void put_rect(uint8_t *record, uint32_t offset, uint32_t width,
                      uint32_t height)
@@ -430,11 +442,13 @@ static void pack_linear_surface(uint8_t *surface, uint32_t surface_id,
     put_u32le(surface + IOSURFACE_HEIGHT_OFFSET, height);
     put_u32le(surface + IOSURFACE_BUF_SIZE_OFFSET, buffer_size);
     put_u32le(surface + IOSURFACE_SURFACE_ID_OFFSET, surface_id);
-    /* plane_cnt is zero for a linear packed surface, so the three dynamic
-     * component/plane/compression arrays are omitted; their presence flags
-     * remain zero as in m1n1's working J414s experiment. */
-    put_u64le(surface + IOSURFACE_HAS_COMP_OFFSET, 0);
-    put_u64le(surface + IOSURFACE_HAS_PLANES_OFFSET, 0);
+    /* V13.5 serializes the three fixed-capacity arrays even when plane_cnt is
+     * zero.  m1n1's working J414s linear surface leaves those padded array
+     * bytes zero but marks the component and plane pointers present.  The
+     * old 0x88-byte shorthand omitted both regions, moved every later field,
+     * and made DCP reject A408 with Ret=4 before any D589 could exist. */
+    put_u64le(surface + IOSURFACE_HAS_COMP_OFFSET, 1);
+    put_u64le(surface + IOSURFACE_HAS_PLANES_OFFSET, 1);
     put_u64le(surface + IOSURFACE_HAS_COMPR_INFO_OFFSET, 0);
     put_u32le(surface + IOSURFACE_UNK_1F5_OFFSET, 0);
     put_u32le(surface + IOSURFACE_UNK_1F9_OFFSET, 0);
@@ -473,7 +487,7 @@ int asi_dcpep_swap_start_v13_5_response_parse(
 bool asi_dcpep_j414s_uses_timestamps(uint32_t width, uint32_t height,
                                        uint32_t refresh_hz)
 {
-    return width == 3024u && height == 1964u && refresh_hz >= 120u;
+    return width == 3024u && height == 1964u && refresh_hz == 120u;
 }
 
 int asi_dcpep_swap_rec_set_timestamps(
@@ -487,17 +501,12 @@ int asi_dcpep_swap_rec_set_timestamps(
     return ASI_DCPEP_OK;
 }
 
-int asi_dcpep_swap_submit_v13_5_pack(
-    const struct asi_dcpep_swap_submit_v13_5 *config,
-    uint8_t out[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE])
+int asi_dcpep_swap_submit_v13_5_validate(
+    const struct asi_dcpep_swap_submit_v13_5 *config)
 {
-    uint8_t *swap_record;
-    uint8_t *surface;
     uint64_t buffer_size64;
-    uint32_t index;
-    size_t offset;
 
-    if (config == NULL || out == NULL || config->surface_iova == 0 ||
+    if (config == NULL || config->surface_iova == 0 ||
         config->width == 0 || config->height == 0 || config->stride == 0 ||
         config->width > UINT32_MAX / 4u) {
         return ASI_DCPEP_ERR_ARGUMENT;
@@ -516,6 +525,26 @@ int asi_dcpep_swap_submit_v13_5_pack(
         return config->use_timestamps ? ASI_DCPEP_ERR_ARGUMENT
                                       : ASI_DCPEP_ERR_RANGE;
     }
+    return ASI_DCPEP_OK;
+}
+
+int asi_dcpep_swap_submit_v13_5_pack(
+    const struct asi_dcpep_swap_submit_v13_5 *config,
+    uint8_t out[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE])
+{
+    uint8_t *swap_record;
+    uint8_t *surface;
+    uint64_t buffer_size64;
+    uint32_t index;
+    size_t offset;
+    int validate_status;
+
+    if (out == NULL)
+        return ASI_DCPEP_ERR_ARGUMENT;
+    validate_status = asi_dcpep_swap_submit_v13_5_validate(config);
+    if (validate_status != ASI_DCPEP_OK)
+        return validate_status;
+    buffer_size64 = (uint64_t)config->stride * config->height;
 
     memset(out, 0, ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE);
     swap_record = out;

@@ -186,6 +186,21 @@ static int agxw_queue_vm_view_matches(
            view->instance == spec->instance;
 }
 
+int agxw_queue_firmware_id_reserve(
+    uint64_t *next_id, uint32_t *out_id)
+{
+    uint64_t next;
+
+    if (next_id == NULL || out_id == NULL)
+        return AGXW_QUEUE_ERR_ARGUMENT;
+    next = *next_id;
+    if (next < 2u || next > UINT32_MAX)
+        return AGXW_QUEUE_ERR_ID_EXHAUSTED;
+    *next_id = next + 1u;
+    *out_id = (uint32_t)next;
+    return AGXW_QUEUE_OK;
+}
+
 int agxw_queue_materialize(
     uint32_t queue_id, uint32_t priority,
     const struct agxw_queue_object_view views[AGXW_QUEUE_OBJECT_COUNT],

@@ -459,3 +459,143 @@ int ntasi_agx_event_drain_match_completion(
     *match = next;
     return NTASI_AGX_EVENT_DRAIN_OK;
 }
+
+int ntasi_agx_event_drain_probe_timeout_sequence(
+    const struct ntasi_agx_ver *version,
+    const struct ntasi_agx_event_channel_live *live,
+    const struct ntasi_agx_event_drain_transaction *transaction,
+    const struct ntasi_agx_event_timeout_sequence *sequence,
+    enum ntasi_agx_event_timeout_probe_result *result,
+    uint32_t *observed_stamp, uint8_t *reached_pipe_mask,
+    uint32_t observed_pipe_stamp[NTASI_AGX_QUEUE_PIPE_COUNT])
+{
+    struct ntasi_agx_ring geometry;
+    uint8_t fired[NTASI_AGX_EVENT_SLOT_COUNT];
+    uint32_t observed = 0u;
+    uint8_t reached = 0u;
+    uint32_t successor_rptr;
+    uint32_t pending_index;
+    int rc;
+
+    if (sequence == NULL || result == NULL || observed_stamp == NULL ||
+        reached_pipe_mask == NULL || observed_pipe_stamp == NULL ||
+        sequence->pipe_mask == 0u ||
+        (sequence->pipe_mask &
+         ~((UINT8_C(1) << NTASI_AGX_QUEUE_PIPE_COUNT) - UINT8_C(1))) != 0u ||
+        sequence->timeout_pipe >= NTASI_AGX_QUEUE_PIPE_COUNT ||
+        (sequence->pipe_mask &
+         (uint8_t)(UINT8_C(1) << sequence->timeout_pipe)) == 0u)
+        return NTASI_AGX_EVENT_DRAIN_ERR_ARGUMENT;
+    for (unsigned int pipe = 0u; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
+        if ((sequence->pipe_mask & (uint8_t)(UINT8_C(1) << pipe)) == 0u)
+            continue;
+        if (sequence->event_slot[pipe] >= NTASI_AGX_EVENT_SLOT_COUNT ||
+            sequence->target_stamp[pipe] == 0u ||
+            (uint8_t)(sequence->target_stamp[pipe] >> 24) !=
+                sequence->event_slot[pipe])
+            return NTASI_AGX_EVENT_DRAIN_ERR_ARGUMENT;
+        for (unsigned int prior = 0u; prior < pipe; prior++) {
+            if ((sequence->pipe_mask &
+                 (uint8_t)(UINT8_C(1) << prior)) != 0u &&
+                sequence->event_slot[prior] == sequence->event_slot[pipe])
+                return NTASI_AGX_EVENT_DRAIN_ERR_ARGUMENT;
+        }
+    }
+    rc = validate_identity(version, live, transaction,
+                           NTASI_AGX_EVENT_DRAIN_INTERPRETED, &geometry);
+    if (rc != NTASI_AGX_EVENT_DRAIN_OK)
+        return rc;
+    if (transaction->result.kind != NTASI_AGX_EVENT_TIMEOUT ||
+        transaction->result.timeout_slot !=
+            (int32_t)sequence->event_slot[sequence->timeout_pipe])
+        return NTASI_AGX_EVENT_DRAIN_ERR_STATE;
+    rc = validate_pending_image(live, transaction, &geometry,
+                                transaction->before_rptr, false, NULL);
+    if (rc != NTASI_AGX_EVENT_DRAIN_OK)
+        return rc;
+    memset(observed_pipe_stamp, 0,
+           sizeof(uint32_t) * NTASI_AGX_QUEUE_PIPE_COUNT);
+    for (unsigned int pipe = 0u; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
+        if ((sequence->pipe_mask &
+             (uint8_t)(UINT8_C(1) << pipe)) == 0u)
+            continue;
+        observed_pipe_stamp[pipe] = load_u32le(
+            live->firmware_stamps.data +
+            (size_t)sequence->event_slot[pipe] *
+                NTASI_AGX_EVENT_STAMP_SIZE);
+    }
+    /* The platform cache/acquire barrier precedes prepare.  Require the Flag
+     * to have been inside that exact prepared wptr snapshot; a producer that
+     * appends after prepare is observed only after this transaction is
+     * aborted and rebuilt on the next poll. */
+    if (transaction->pending_count < 2u) {
+        *result = NTASI_AGX_EVENT_TIMEOUT_WAIT;
+        *observed_stamp = 0u;
+        *reached_pipe_mask = 0u;
+        return NTASI_AGX_EVENT_DRAIN_OK;
+    }
+
+    successor_rptr = transaction->after_rptr;
+    for (pending_index = 1u;
+         pending_index < transaction->pending_count;
+         pending_index++) {
+        struct ntasi_agx_event_message successor;
+        unsigned int fired_count;
+        bool timeout_reached = false;
+
+        rc = ntasi_agx_decode_event_message(
+            live->ring.data + (size_t)successor_rptr * geometry.msg_size,
+            geometry.msg_size, &successor);
+        if (rc != NTASI_AGX_OK)
+            return NTASI_AGX_EVENT_DRAIN_ERR_DECODE;
+        if (successor.kind != NTASI_AGX_EVENT_FLAG)
+            goto mismatch;
+        fired_count = ntasi_agx_event_flag_slots(successor.firing, fired);
+        if (fired_count == 0u)
+            goto mismatch;
+        for (unsigned int i = 0u; i < fired_count; i++) {
+            unsigned int pipe;
+            uint32_t pipe_observed;
+
+            for (pipe = 0u; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
+                if ((sequence->pipe_mask &
+                     (uint8_t)(UINT8_C(1) << pipe)) != 0u &&
+                    sequence->event_slot[pipe] == fired[i])
+                    break;
+            }
+            if (pipe == NTASI_AGX_QUEUE_PIPE_COUNT)
+                goto mismatch;
+            pipe_observed = observed_pipe_stamp[pipe];
+            if (!ntasi_agx_stamp_reached(
+                    pipe_observed, sequence->target_stamp[pipe])) {
+                *result = NTASI_AGX_EVENT_TIMEOUT_WAIT;
+                *observed_stamp = pipe == sequence->timeout_pipe ?
+                    pipe_observed : observed;
+                *reached_pipe_mask = reached;
+                return NTASI_AGX_EVENT_DRAIN_OK;
+            }
+            reached |= (uint8_t)(UINT8_C(1) << pipe);
+            if (pipe == sequence->timeout_pipe) {
+                observed = pipe_observed;
+                timeout_reached = true;
+            }
+        }
+        if (timeout_reached) {
+            *result = NTASI_AGX_EVENT_TIMEOUT_SUPERSEDED;
+            *observed_stamp = observed;
+            *reached_pipe_mask = reached;
+            return NTASI_AGX_EVENT_DRAIN_OK;
+        }
+        successor_rptr = (successor_rptr + 1u) % geometry.count;
+    }
+    *result = NTASI_AGX_EVENT_TIMEOUT_WAIT;
+    *observed_stamp = observed;
+    *reached_pipe_mask = reached;
+    return NTASI_AGX_EVENT_DRAIN_OK;
+
+mismatch:
+    *result = NTASI_AGX_EVENT_TIMEOUT_MISMATCH;
+    *observed_stamp = observed;
+    *reached_pipe_mask = reached;
+    return NTASI_AGX_EVENT_DRAIN_OK;
+}

@@ -27,6 +27,31 @@
 #define NTASI_AIC_CSRT_PAYLOAD_SIZE 144u
 #define NTASI_LINE_STATE_ENABLED 0x00000001u
 /*
+ * Bit 0 is INTERRUPT_CONTROLLER_HAS_LOCAL_UNIT (nthalext's ntsoc.h): "this
+ * controller has per-processor state that every processor must initialize".
+ *
+ * It is the gate on the ONLY path an application processor has into
+ * InitializeLocalUnit.  HalpInterruptInitializeLocalUnitForProcessor
+ * (RVA 0x480a60 on the pinned 26200.8037 kernel) does
+ *
+ *     ldr  x19, [HalpInterruptController]
+ *     ldr  w8,  [x19, #0xf4]        ; live record Capabilities
+ *     tbz  w8,  #0, skip            ; no local unit -> nothing to do
+ *     bl   HalpInterruptInitializeLocalUnit
+ *
+ * and HalpInterruptInitializeLocalUnit (0x48a0b8) is what calls
+ * HalpMarkProcessorStarted (0x47f360), which sets the "started" byte at +0xf
+ * of that processor's HAL start block.  HalpStartProcessor polls exactly that
+ * byte 10000 times at 1 ms (0x47f930), so with this bit clear every AP start
+ * burns ten seconds and then fails: KeStartAllProcessors declares a healthy,
+ * barrier-parked AP dead, frees its KPCR, and stops starting processors.
+ *
+ * The boot processor does not need it -- it reaches AppleAicInitializeLocalUnit
+ * through the GIC carrier's own local-unit hook, which is retired at handoff --
+ * which is why a single-processor boot never showed this.
+ */
+#define NTASI_INTERRUPT_CAP_HAS_LOCAL_UNIT 0x00000001u
+/*
  * Windows 26200 copies bit 1 from the selected controller's capability word
  * into the guard consumed by HalBeginSystemInterrupt and the generic dispatch
  * path.  Both the inbox BCM and GIC registrations set it; omitting it makes
@@ -277,6 +302,25 @@ typedef struct _NTASI_AIC_CONTEXT {
      * stable.
      */
     volatile LONG PendingLocalRequestMask[NTASI_AIC_MAX_CPUS];
+    /*
+     * Deferred-handoff bookkeeping. Appended at the tail so every established
+     * live-debug offset above stays where it was.
+     *
+     * HighLinesGrafted is the one-shot for NtasiGraftHighStandardLines(): the
+     * graft moves records off our registration list, so it is not idempotent
+     * and now has two possible callers (the PSCI CPU_ON wrapper on a machine
+     * that starts APs, and the carrier SetLineState hook on one that does
+     * not). HandoffMutated marks the point inside the conversion past which a
+     * refusal can no longer be retried or degraded. HandoffAttemptActive keeps
+     * the SetLineState-driven attempt from re-entering itself, and the two
+     * *Logged fields keep the repeating "not yet" probes from flooding the
+     * 32-entry trace ring.
+     */
+    volatile LONG HighLinesGrafted;
+    volatile LONG HandoffAttemptActive;
+    volatile LONG HandoffEnterLogged;
+    volatile LONG HandoffYoungLogged;
+    BOOLEAN HandoffMutated;
 } NTASI_AIC_CONTEXT, *PNTASI_AIC_CONTEXT;
 
 C_ASSERT(sizeof(INTERRUPT_TARGET) == 24);
@@ -317,6 +361,8 @@ C_ASSERT(FIELD_OFFSET(INTERRUPT_LINE_INITIALIZATION_BLOCK, MsiAddress) == 0x20);
 C_ASSERT(FIELD_OFFSET(INTERRUPT_LINE_INITIALIZATION_BLOCK, MsiData) == 0x28);
 /* KnownType 4 (GicV3) is one of the three the kernel accepts. */
 C_ASSERT(InterruptControllerGicV3 == 4);
+/* Bit 0 is the per-processor local-unit gate; APs need it. */
+C_ASSERT(NTASI_INTERRUPT_CAP_HAS_LOCAL_UNIT == 0x1);
 /* Bit 8 is the remapping opt-in, and must stay clear of our IPI capabilities. */
 C_ASSERT(NTASI_INTERRUPT_CAP_GENERATE_MESSAGE == 0x100);
 C_ASSERT(InterruptLineStandardPin == NTASI_AIC2_HAL_LINE_STANDARD_PIN);

@@ -597,6 +597,37 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
     volatile LONG EventOldestEvicted;
 
     /*
+     * THE v17 CLICK-VISIBILITY BLOCK (0.24.0.0).
+     *
+     * HostOpcodeRing/-Counter: the last 24 HCI command opcodes received from
+     * BthPort over IOCTL_BTHX_WRITE_HCI, raw and in order, with a monotonic
+     * counter -- written in AppleBcmBtNoteHostCommandSent under InterruptLock
+     * (which that function already takes) and copied into the record under
+     * the same lock at persist time, exactly like TraceEntries. This is the
+     * field that decides the standing Add-a-device question: a click that
+     * leaves the counter unchanged issued NOTHING to this driver.
+     *
+     * The four scan-command counters and the last-seen scan shape are
+     * interlocked like every other cross-IRQL counter: the counters and the
+     * request-side shape (last 0x2041 Scanning_PHYs, last enable byte) are
+     * written from the BTHX queue at command receipt; the completion-side
+     * shape (last completed scan opcode + status, biased +1) from the drain.
+     */
+    USHORT HostOpcodeRing[APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH];
+    ULONG HostOpcodeRingCounter;
+    volatile LONG LeExtScanParamCmds;
+    volatile LONG LeExtScanEnableCmds;
+    volatile LONG LeLegacyScanParamCmds;
+    volatile LONG LeLegacyScanEnableCmds;
+    volatile LONG LeScanLastCompletedOpcode;   /* unbiased; 0 = none seen */
+    volatile LONG LeScanLastCompletionStatus;  /* biased +1; 0 = none seen */
+    volatile LONG LeExtScanLastPhys;           /* 0 = no 0x2041 seen */
+    volatile LONG LeScanLastEnable;            /* biased +1; 0 = none seen */
+    /* Replies edited by the LeForceLegacyScan lever (see LeForceLegacyScan
+     * below); stays 0 forever on a default-configured devnode. */
+    volatile LONG LeExtCapabilityStripped;
+
+    /*
      * The rolling event trace, written under InterruptLock in the drain and
      * copied into the record at persist time. It lives here rather than in the
      * record for the same reason every other cross-IRQL counter does: the
@@ -628,6 +659,27 @@ typedef struct _APPLE_BCM_BT_DEVICE_CONTEXT {
      * lock or touching the arena. The evidence that an idle poll is free. */
     volatile LONG DrainSkippedIdle;
     ULONG TelemetryPersistIntervalMs; /* 0 = never re-persist */
+    /*
+     * TRUE when TelemetryPersistIntervalMs was EXPLICITLY present in the
+     * registry. An explicit interval is an operator asking for a cadence, so
+     * the poll timer then re-persists every elapsed interval EVEN WHEN
+     * NOTHING IS DIRTY -- the 0.22.0.0 modal investigation died on exactly
+     * this: PollTicks was frozen across captures, so "the record did not
+     * change after the click" could not be told apart from "the record was
+     * never rewritten after the click". Default (value absent) keeps the
+     * dirty gate, so an idle radio still costs zero registry writes.
+     */
+    BOOLEAN TelemetryPersistExplicit;
+    /*
+     * The LeForceLegacyScan A/B lever (REG_DWORD, default 0, read at device
+     * add like every other knob here). When set, the two capability replies
+     * BthPort learns extended scanning from are masked to a coherent
+     * legacy-scan-only presentation (AppleBcmBtMaskLeExtendedScanClaims) so
+     * the Add-a-device modal falls back to the scan dialect quick-settings
+     * pairing already proves works on this chip. Counted per edited reply in
+     * LeExtCapabilityStripped and echoed into the record.
+     */
+    BOOLEAN LeForceLegacyScan;
     BOOLEAN StrictReplyMatch;
     ULONGLONG LastPersistQpc;
     ULONGLONG PerformanceFrequency;

@@ -102,6 +102,15 @@ AppleSmcHwWriteU32(
     _In_ uint32_t Value
     );
 
+/* WRITE_KEY at the key's own width (1..4 bytes; fan mode ui8 / target flt). */
+NTSTATUS
+AppleSmcHwWriteSmall(
+    _Inout_ PAPPLE_SMC_HW Hw,
+    _In_ uint32_t Key,
+    _In_reads_bytes_(Size) const UCHAR *Data,
+    _In_ UCHAR Size
+    );
+
 NTSTATUS
 AppleSmcHwRead(
     _Inout_ PAPPLE_SMC_HW Hw,

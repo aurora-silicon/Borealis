@@ -11,132 +11,21 @@
 #include "AppleAgxWddm.h"
 
 #define AGXW_FW_ALLOCATION_TAG 'AFWA'
-#define AGXW_FW_PHYSICAL_TAG 'PFWA'
 #define AGXW_FW_IOMAP_TAG 'IFWA'
 #define AGXW_FW_HEAP_TAG 'HFWA'
-#define AGXW_FW_ALLOCATION_RETRIES 16u
 
-static VOID AgxwFirmwarePagesRelease(PAGXW_KERNEL_ALLOCATION Allocation)
+static VOID AgxwFirmwarePagesRelease(
+    PAGXW_ADAPTER Adapter, PAGXW_KERNEL_ALLOCATION Allocation)
 {
-    if (Allocation == NULL) {
-        return;
-    }
-    if (Allocation->CpuAddress != NULL && Allocation->Mdl != NULL) {
-        MmUnmapLockedPages(Allocation->CpuAddress, Allocation->Mdl);
-    }
-    if (Allocation->Mdl != NULL) {
-        MmFreePagesFromMdl(Allocation->Mdl);
-        ExFreePool(Allocation->Mdl);
-    }
-    if (Allocation->PhysicalPages != NULL) {
-        ExFreePoolWithTag(Allocation->PhysicalPages,
-                          AGXW_FW_PHYSICAL_TAG);
-    }
-    RtlZeroMemory(Allocation, sizeof(*Allocation));
+    AgxwBackingPoolReleaseKernel(Adapter, Allocation);
 }
 
 static NTSTATUS AgxwFirmwarePagesAllocate(
-    SIZE_T Size, BOOLEAN Cached, PAGXW_KERNEL_ALLOCATION Allocation)
+    PAGXW_ADAPTER Adapter, SIZE_T Size, BOOLEAN Cached,
+    PAGXW_KERNEL_ALLOCATION Allocation)
 {
-    PHYSICAL_ADDRESS low;
-    PHYSICAL_ADDRESS high;
-    PHYSICAL_ADDRESS skip;
-    MEMORY_CACHING_TYPE cache_type = Cached ? MmCached : MmNonCached;
-    SIZE_T windows_pages_per_uat_page;
-    SIZE_T page_count;
-    uint32_t attempt;
-
-    if (Allocation == NULL || Size == 0u || Size > MAXULONG ||
-        (Size & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
-        PAGE_SIZE > NTASI_AGX_UAT_PAGE_SIZE ||
-        (NTASI_AGX_UAT_PAGE_SIZE % PAGE_SIZE) != 0u) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    RtlZeroMemory(Allocation, sizeof(*Allocation));
-    page_count = Size / NTASI_AGX_UAT_PAGE_SIZE;
-    if (page_count > MAXSIZE_T / sizeof(*Allocation->PhysicalPages)) {
-        return STATUS_INTEGER_OVERFLOW;
-    }
-    Allocation->PhysicalPages = (uint64_t *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED,
-        page_count * sizeof(*Allocation->PhysicalPages),
-        AGXW_FW_PHYSICAL_TAG);
-    if (Allocation->PhysicalPages == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    low.QuadPart = 0;
-    high.QuadPart = 0x0000ffffffffffffull;
-    skip.QuadPart = NTASI_AGX_UAT_PAGE_SIZE;
-    windows_pages_per_uat_page = NTASI_AGX_UAT_PAGE_SIZE / PAGE_SIZE;
-    for (attempt = 0; attempt < AGXW_FW_ALLOCATION_RETRIES; attempt++) {
-        PPFN_NUMBER pfns;
-        SIZE_T page;
-        BOOLEAN all_valid = TRUE;
-
-        Allocation->Mdl = MmAllocatePagesForMdlEx(
-            low, high, skip, Size, cache_type,
-            MM_ALLOCATE_FULLY_REQUIRED |
-                MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS);
-        if (Allocation->Mdl == NULL) {
-            continue;
-        }
-        if (MmGetMdlByteCount(Allocation->Mdl) < Size) {
-            all_valid = FALSE;
-        } else {
-            pfns = MmGetMdlPfnArray(Allocation->Mdl);
-            for (page = 0; page < page_count; page++) {
-                SIZE_T first_index = page * windows_pages_per_uat_page;
-                uint64_t first_physical =
-                    ((uint64_t)pfns[first_index]) << PAGE_SHIFT;
-                SIZE_T subpage;
-                BOOLEAN valid =
-                    (first_physical &
-                     (NTASI_AGX_UAT_PAGE_SIZE - 1u)) == 0u &&
-                    (first_physical >> 48) == 0u;
-
-                for (subpage = 1u;
-                     valid && subpage < windows_pages_per_uat_page;
-                     subpage++) {
-                    uint64_t physical =
-                        ((uint64_t)pfns[first_index + subpage]) << PAGE_SHIFT;
-
-                    if (physical != first_physical +
-                            (uint64_t)subpage * PAGE_SIZE) {
-                        valid = FALSE;
-                    }
-                }
-                if (!valid) {
-                    all_valid = FALSE;
-                    break;
-                }
-                Allocation->PhysicalPages[page] = first_physical;
-            }
-        }
-        if (all_valid) {
-            break;
-        }
-        MmFreePagesFromMdl(Allocation->Mdl);
-        ExFreePool(Allocation->Mdl);
-        Allocation->Mdl = NULL;
-    }
-    if (Allocation->Mdl == NULL) {
-        AgxwFirmwarePagesRelease(Allocation);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    Allocation->CpuAddress = MmMapLockedPagesSpecifyCache(
-        Allocation->Mdl, KernelMode, cache_type, NULL, FALSE,
-        NormalPagePriority | MdlMappingNoExecute);
-    if (Allocation->CpuAddress == NULL) {
-        AgxwFirmwarePagesRelease(Allocation);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    RtlZeroMemory(Allocation->CpuAddress, Size);
-    Allocation->PageCount = page_count;
-    Allocation->Size = Size;
-    Allocation->CacheType = cache_type;
-    return STATUS_SUCCESS;
+    return AgxwBackingPoolAllocateKernel(
+        Adapter, Size, Cached ? MmCached : MmNonCached, Allocation);
 }
 
 static AGXW_KERNEL_PROTECTION AgxwInitdataProtection(
@@ -254,7 +143,7 @@ static NTSTATUS AgxwFirmwareInitdataRelease(PAGXW_ADAPTER Adapter)
         }
         if (!record->PrimaryMapped && !record->SecondaryMapped &&
             record->Backing.Mdl != NULL) {
-            AgxwFirmwarePagesRelease(&record->Backing);
+            AgxwFirmwarePagesRelease(Adapter, &record->Backing);
             RtlZeroMemory(record, sizeof(*record));
         }
         if (record->Backing.Mdl != NULL && index > retained) {
@@ -725,7 +614,7 @@ static int32_t AgxwFirmwareBuildInitdata(
             break;
         }
         status = AgxwFirmwarePagesAllocate(
-            planned->map_size, cached, &record->Backing);
+            adapter, planned->map_size, cached, &record->Backing);
         if (!NT_SUCCESS(status)) {
             break;
         }

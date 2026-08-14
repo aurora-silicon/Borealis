@@ -1311,6 +1311,7 @@ AgxkmdEvtInterruptWorkItem(_In_ WDFINTERRUPT Interrupt,
     PAGXKMD_DEVICE_CONTEXT devCtx = AgxkmdGetDeviceContext(device);
     struct ntasi_agx_event_drain_transaction *event = NULL;
     struct ntasi_agx_event_completion_transaction *completion = NULL;
+    struct ntasi_agx_event_completion_transaction *completionScratch = NULL;
     struct ntasi_agx_event_completion_owner_failure ownerFailureDiagnostic;
     struct apple_agx_gpu_completion_failure_v1 completionFailure;
     struct apple_agx_gpu_completion_apply_failure_v1 applyFailureTelemetry;
@@ -1396,11 +1397,16 @@ drain_owned:
         (struct ntasi_agx_event_completion_transaction *)ExAllocatePool2(
             POOL_FLAG_NON_PAGED, sizeof(*completion),
             AGXKMD_EVENT_DRAIN_POOL_TAG);
-    if (event == NULL || completion == NULL)
+    completionScratch =
+        (struct ntasi_agx_event_completion_transaction *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(*completionScratch),
+            AGXKMD_EVENT_DRAIN_POOL_TAG);
+    if (event == NULL || completion == NULL || completionScratch == NULL)
         AGXKMD_GOTO_POISON(
             APPLE_AGX_GPU_COMPLETION_POISON_ALLOCATION,
             STATUS_INSUFFICIENT_RESOURCES,
-            (event == NULL ? 1 : 0) | (completion == NULL ? 2 : 0));
+            (event == NULL ? 1 : 0) | (completion == NULL ? 2 : 0) |
+                (completionScratch == NULL ? 4 : 0));
 
     for (serviceCount = 0; serviceCount < AGXKMD_MAILBOX_SERVICE_LIMIT;
          serviceCount++) {
@@ -1728,7 +1734,7 @@ drain_owned:
             }
             rc = ntasi_agx_event_completion_prepare_diagnostic(
                 event, &devCtx->SubmissionStore,
-                &devCtx->SubmissionOwners, completion,
+                &devCtx->SubmissionOwners, completion, completionScratch,
                 &ownerFailureDiagnostic);
             if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
                 AgxkmdCompletionCaptureApplyFailure(
@@ -2054,6 +2060,11 @@ drain_mailbox_tail:
                    "AppleAgxGpu: poisoned fail-closed mailbox/Event "
                    "completion path\n");
 done:
+    if (completionScratch != NULL) {
+        RtlSecureZeroMemory(completionScratch, sizeof(*completionScratch));
+        ExFreePoolWithTag(completionScratch, AGXKMD_EVENT_DRAIN_POOL_TAG);
+        completionScratch = NULL;
+    }
     if (completion != NULL) {
         RtlSecureZeroMemory(completion, sizeof(*completion));
         ExFreePoolWithTag(completion, AGXKMD_EVENT_DRAIN_POOL_TAG);

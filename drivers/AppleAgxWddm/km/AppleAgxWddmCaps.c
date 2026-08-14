@@ -124,6 +124,12 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
     caps->MemoryManagementCaps.GpuMmuSupported = 1;
     caps->MemoryManagementCaps.IoMmuSupported = 0;
+    /* The standard shared primary is mapped through our aperture without an
+     * alternate CPU VA.  WDDM recommends a section-backed primary for exactly
+     * this shape; the display handoff resolves the actual scanout pages from
+     * the allocation-owned aperture ledger rather than conflating VidMm's
+     * section backing segment with the hardware aperture segment. */
+    caps->MemoryManagementCaps.SectionBackedPrimary = 1;
     /* Shared resources are used by Vulkan/DXGI interop even though display
      * and render now live on this same physical adapter. */
     caps->MemoryManagementCaps.CrossAdapterResource = 1;
@@ -153,13 +159,20 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
      * structure zero advertised a 2048x2048 ceiling, smaller than the native
      * 3024x1964 panel, and let DWM size its primary around that false limit.
-     * Four-byte pitch alignment is the documented minimum.  Do not claim the
-     * separate CDD/DWM-interop bit until the copy-style Present contract is
-     * implemented; these fields only describe the texture geometry we do
-     * support. */
+     * Four-byte pitch alignment is the documented minimum.  The internal GDI
+     * Present path implements CDD's bounded shadow-to-primary BLT/ColorFill
+     * contract.  It deliberately rejects source==destination operations, so
+     * publish that limitation with the CDD/DWM interop capability. */
     caps->PresentationCaps.AlignmentShift = 2;
     caps->PresentationCaps.MaxTextureWidthShift = 1;
     caps->PresentationCaps.MaxTextureHeightShift = 0;
+    caps->PresentationCaps.NoScreenToScreenBlt = 1;
+    caps->PresentationCaps.DriverSupportsCddDwmInterop = 1;
+    /* AGX user UAT leaves use Asahi's non-snooping AttrIndex-2 memory class.
+     * The CPU and GPU share physical pages, but not a coherent cache domain.
+     * Advertising coherent aperture memory lets VidMm legitimately omit the
+     * cache ownership transition requested by D3DKMTInvalidateCache. */
+    caps->PresentationCaps.NoCacheCoherentApertureMemory = 1;
 
     /*
      * dxgkrnl 26200 requires bit 1 of FlipCaps for every WDDM >= 2.0
@@ -169,6 +182,10 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * DirectFlip, or a VidPN topology.
      */
     caps->FlipCaps.FlipOnVSyncMmIo = TRUE;
+    /* One retained pending surface is latched at the next synthesized VSync.
+     * A zero queue depth contradicts FlipOnVSyncMmIo and tells DWM that no
+     * composition flip can be pending at all. */
+    caps->MaxQueuedFlipOnVSync = 1;
     /* With one source/child dxgkrnl creates a display core and applies the
      * full-WDDM >=1.3 validator.  Independent flip is mandatory there (and
      * is set by Microsoft's full render sample); the former render-only FDO
@@ -239,7 +256,10 @@ static NTSTATUS AgxwQueryGpuMmuCaps(const DXGKARG_QUERYADAPTERINFO *Query)
     /* UAT AP bits give read-only; UXN/PXN give no-execute. */
     mmu->ReadOnlyMemorySupported = 1;
     mmu->NoExecuteMemorySupported = 1;
-    mmu->CacheCoherentMemorySupported = 1;
+    /* User mappings are always encoded with the non-snooping AttrIndex-2
+     * class.  UMDs must publish CPU writes and acquire GPU writes explicitly
+     * through D3DKMTInvalidateCache. */
+    mmu->CacheCoherentMemorySupported = 0;
 
     /* We own TLB invalidation: TLBI ASIDE1OS + DSB SY, per ASID. The existing
      * driver's build gate disassembles uat.obj and fails if those two
@@ -385,7 +405,8 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
      * (ioctl_gem.c:522-609).
      */
     seg->Flags.Aperture = 1;
-    seg->Flags.CacheCoherent = 1;
+    /* Same physical UMA pages does not imply I/O cache coherency. */
+    seg->Flags.CacheCoherent = 0;
     /* VidMm may select its 64 KiB leaf format only when both allocation
      * alignment/size and the resident segment advertise this capability. */
     seg->Flags.Use64KBPages = 1;
@@ -427,9 +448,17 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
 {
     if (Query->OutputDataSize ==
         sizeof(struct agxw_paging_diagnostics)) {
-        struct agxw_paging_diagnostics diagnostics;
+        struct agxw_paging_diagnostics *diagnosticsOutput =
+            (struct agxw_paging_diagnostics *)Query->pOutputData;
 
-        RtlZeroMemory(&diagnostics, sizeof(diagnostics));
+        /* The diagnostics ABI is intentionally large and append-only.  It is
+         * already the caller's validated output buffer, and every operation
+         * below is a non-fallible scalar snapshot.  Populate that buffer in
+         * place so QueryAdapterInfo cannot consume most of the ARM64 kernel
+         * stack merely to copy an identical temporary aggregate. */
+#define diagnostics (*diagnosticsOutput)
+
+        RtlZeroMemory(diagnosticsOutput, sizeof(*diagnosticsOutput));
         diagnostics.magic = AGXW_PAGING_DIAGNOSTICS_MAGIC;
         diagnostics.version = AGXW_PAGING_DIAGNOSTICS_VERSION;
         diagnostics.struct_size = sizeof(diagnostics);
@@ -1549,7 +1578,397 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             &Adapter->SubmitBarrierElisionSourceTokenHigh);
         diagnostics.barrier_elision_source_scheduler_fence = AgxwDiagRead32(
             &Adapter->SubmitBarrierElisionSourceSchedulerFence);
-        RtlCopyMemory(Query->pOutputData, &diagnostics, sizeof(diagnostics));
+        diagnostics.render_tdr_generation = AgxwDiagRead32(
+            &Adapter->SubmitRenderTdrGeneration);
+        diagnostics.render_tdr_fragment_micro_dva_low = AgxwDiagRead32(
+            &Adapter->SubmitRenderTdrFragmentMicroDvaLow);
+        diagnostics.render_tdr_fragment_micro_dva_high = AgxwDiagRead32(
+            &Adapter->SubmitRenderTdrFragmentMicroDvaHigh);
+        diagnostics.render_tdr_progress_status = (int32_t)AgxwDiagRead32(
+            &Adapter->SubmitRenderTdrProgressStatus);
+        diagnostics.render_tdr_fragment_work_copy_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->SubmitRenderTdrFragmentWorkCopyStatus);
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_TDR_FRAGMENT_WORK_TAIL_WORDS; index++) {
+            diagnostics.render_tdr_fragment_work_tail[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderTdrFragmentWorkTail[index]);
+        }
+        diagnostics.render_tdr_fragment_attachment_copy_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->SubmitRenderTdrFragmentAttachmentCopyStatus);
+        for (uint32_t index = 0u;
+             index < AGXW_RENDER_TDR_FRAGMENT_ATTACHMENT_WORDS; index++) {
+            diagnostics.render_tdr_fragment_attachment_word[index] =
+                AgxwDiagRead32(
+                    &Adapter->SubmitRenderTdrFragmentAttachmentWord[index]);
+        }
+        diagnostics.render_tdr_fragment_count_copy_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->SubmitRenderTdrFragmentCountCopyStatus);
+        diagnostics.render_tdr_fragment_count = AgxwDiagRead32(
+            &Adapter->SubmitRenderTdrFragmentCount);
+        diagnostics.render_tdr_fragment_finalize_copy_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->SubmitRenderTdrFragmentFinalizeCopyStatus);
+        diagnostics.render_tdr_fragment_finalize_has_attachments =
+            AgxwDiagRead32(
+                &Adapter->SubmitRenderTdrFragmentFinalizeHasAttachments);
+        diagnostics.pnp_stop_attempts = AgxwDiagRead32(
+            &Adapter->PnpStopAttempts);
+        diagnostics.pnp_stop_successes = AgxwDiagRead32(
+            &Adapter->PnpStopSuccesses);
+        diagnostics.pnp_restart_attempts = AgxwDiagRead32(
+            &Adapter->PnpRestartAttempts);
+        diagnostics.pnp_restart_successes = AgxwDiagRead32(
+            &Adapter->PnpRestartSuccesses);
+        diagnostics.pnp_restart_status = (int32_t)AgxwDiagRead32(
+            &Adapter->PnpRestartStatus);
+        diagnostics.lifecycle_restart_stage = AgxwDiagRead32(
+            &Adapter->LifecycleRestartStage);
+        diagnostics.lifecycle_restart_status = (int32_t)AgxwDiagRead32(
+            &Adapter->LifecycleRestartStatus);
+        diagnostics.lifecycle_owner_mask = AgxwDiagRead32(
+            &Adapter->LifecycleOwnerMask);
+        diagnostics.lifecycle_owner_polls = AgxwDiagRead32(
+            &Adapter->LifecycleOwnerPolls);
+        diagnostics.hardware_completion_poll_work_requests =
+            AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkRequestCount);
+        diagnostics.hardware_completion_poll_work_enqueued =
+            AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkEnqueueCount);
+        diagnostics.hardware_completion_poll_work_coalesced =
+            AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkCoalescedCount);
+        diagnostics.hardware_completion_poll_work_queued =
+            AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkQueued);
+        diagnostics.hardware_completion_poll_work_followup =
+            AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkFollowup);
+        diagnostics.hardware_completion_poll_work_active =
+            AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkActive);
+        diagnostics.hardware_completion_poll_work_active_peak =
+            AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkActivePeak);
+        diagnostics.hardware_completion_poll_work_entries =
+            AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkEntryCount);
+        diagnostics.hardware_completion_poll_work_exits =
+            AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkExitCount);
+        diagnostics.hardware_completion_poll_work_last_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->HardwareCompletionPollWorkLastStatus);
+        diagnostics.application_completion_drain_entries =
+            AgxwDiagRead32(
+                &Adapter->ApplicationCompletionDrainEntryCount);
+        diagnostics.application_completion_drain_owner_busy =
+            AgxwDiagRead32(
+                &Adapter->ApplicationCompletionDrainOwnerBusyCount);
+        diagnostics.application_completion_drain_owned =
+            AgxwDiagRead32(
+                &Adapter->ApplicationCompletionDrainOwnedCount);
+        diagnostics.application_completion_drain_exits =
+            AgxwDiagRead32(
+                &Adapter->ApplicationCompletionDrainExitCount);
+        diagnostics.scheduler_dpc_request_generation =
+            AgxwDiagRead32(&Adapter->SchedulerDpcRequestGeneration);
+        diagnostics.scheduler_dpc_ack_generation =
+            AgxwDiagRead32(&Adapter->SchedulerDpcAckGeneration);
+        diagnostics.scheduler_dpc_active =
+            AgxwDiagRead32(&Adapter->SchedulerDpcActive);
+        diagnostics.scheduler_dpc_requests =
+            AgxwDiagRead32(&Adapter->SchedulerDpcRequestCount);
+        diagnostics.scheduler_dpc_queue_attempts =
+            AgxwDiagRead32(&Adapter->SchedulerDpcQueueAttemptCount);
+        diagnostics.scheduler_dpc_queue_successes =
+            AgxwDiagRead32(&Adapter->SchedulerDpcQueueSuccessCount);
+        diagnostics.scheduler_dpc_queue_false =
+            AgxwDiagRead32(&Adapter->SchedulerDpcQueueFalseCount);
+        diagnostics.scheduler_dpc_coalesced =
+            AgxwDiagRead32(&Adapter->SchedulerDpcCoalescedCount);
+        diagnostics.scheduler_dpc_entries =
+            AgxwDiagRead32(&Adapter->SchedulerDpcEntryCount);
+        diagnostics.scheduler_dpc_exits =
+            AgxwDiagRead32(&Adapter->SchedulerDpcExitCount);
+        diagnostics.scheduler_dpc_notifies =
+            AgxwDiagRead32(&Adapter->SchedulerDpcNotifyCount);
+        diagnostics.scheduler_dpc_reruns =
+            AgxwDiagRead32(&Adapter->SchedulerDpcRerunCount);
+        diagnostics.scheduler_dpc_retry_attempts =
+            AgxwDiagRead32(&Adapter->SchedulerDpcRetryAttemptCount);
+        diagnostics.scheduler_dpc_retry_queued =
+            AgxwDiagRead32(&Adapter->SchedulerDpcRetryQueuedCount);
+        diagnostics.scheduler_dpc_retry_coalesced =
+            AgxwDiagRead32(&Adapter->SchedulerDpcRetryCoalescedCount);
+        diagnostics.scheduler_dpc_retry_fires =
+            AgxwDiagRead32(&Adapter->SchedulerDpcRetryFireCount);
+        diagnostics.cdd_present_entries =
+            AgxwDiagRead32(&Adapter->CddPresentEntryCount);
+        diagnostics.cdd_present_blts =
+            AgxwDiagRead32(&Adapter->CddPresentBltCount);
+        diagnostics.cdd_present_color_fills =
+            AgxwDiagRead32(&Adapter->CddPresentColorFillCount);
+        diagnostics.cdd_present_packets_accepted =
+            AgxwDiagRead32(&Adapter->CddPresentPacketAcceptedCount);
+        diagnostics.cdd_present_packets_executed =
+            AgxwDiagRead32(&Adapter->CddPresentPacketExecutedCount);
+        diagnostics.cdd_present_failures =
+            AgxwDiagRead32(&Adapter->CddPresentFailureCount);
+        diagnostics.cdd_present_last_status =
+            (int32_t)AgxwDiagRead32(&Adapter->CddPresentLastStatus);
+        diagnostics.cdd_present_diagnostic_refreshes =
+            AgxwDiagRead32(&Adapter->CddPresentDiagnosticRefreshCount);
+        diagnostics.cdd_present_diagnostic_refresh_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->CddPresentDiagnosticRefreshStatus);
+        diagnostics.cdd_present_last_reject_reason =
+            AgxwDiagRead32(&Adapter->CddPresentLastRejectReason);
+        diagnostics.cdd_present_last_flags =
+            AgxwDiagRead32(&Adapter->CddPresentLastFlags);
+        diagnostics.cdd_present_last_context_flags =
+            AgxwDiagRead32(&Adapter->CddPresentLastContextFlags);
+        diagnostics.cdd_present_last_source_shape =
+            AgxwDiagRead32(&Adapter->CddPresentLastSourceShape);
+        diagnostics.cdd_present_last_destination_shape =
+            AgxwDiagRead32(&Adapter->CddPresentLastDestinationShape);
+        diagnostics.cdd_present_last_num_src_allocations =
+            AgxwDiagRead32(&Adapter->CddPresentLastNumSrcAllocations);
+        diagnostics.cdd_present_last_num_dst_allocations =
+            AgxwDiagRead32(&Adapter->CddPresentLastNumDstAllocations);
+        diagnostics.cdd_present_last_subrect_count =
+            AgxwDiagRead32(&Adapter->CddPresentLastSubRectCount);
+        diagnostics.cdd_present_last_multipass_offset =
+            AgxwDiagRead32(&Adapter->CddPresentLastMultipassOffset);
+        diagnostics.cdd_present_execute_stage =
+            AgxwDiagRead32(&Adapter->CddPresentExecuteStage);
+        diagnostics.cdd_present_execute_raw_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->CddPresentExecuteRawStatus);
+        diagnostics.cdd_present_execute_source_state =
+            AgxwDiagRead32(&Adapter->CddPresentExecuteSourceState);
+        diagnostics.cdd_present_execute_destination_state =
+            AgxwDiagRead32(&Adapter->CddPresentExecuteDestinationState);
+        diagnostics.cdd_present_execute_source_format =
+            AgxwDiagRead32(&Adapter->CddPresentExecuteSourceFormat);
+        diagnostics.cdd_present_execute_destination_format =
+            AgxwDiagRead32(&Adapter->CddPresentExecuteDestinationFormat);
+        diagnostics.cdd_present_execute_source_width =
+            AgxwDiagRead32(&Adapter->CddPresentExecuteSourceWidth);
+        diagnostics.cdd_present_execute_source_height =
+            AgxwDiagRead32(&Adapter->CddPresentExecuteSourceHeight);
+        diagnostics.cdd_present_execute_destination_width =
+            AgxwDiagRead32(&Adapter->CddPresentExecuteDestinationWidth);
+        diagnostics.cdd_present_execute_destination_height =
+            AgxwDiagRead32(&Adapter->CddPresentExecuteDestinationHeight);
+        diagnostics.cdd_present_execute_source_rect_width =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->CddPresentExecuteSourceRectWidth);
+        diagnostics.cdd_present_execute_source_rect_height =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->CddPresentExecuteSourceRectHeight);
+        diagnostics.cdd_present_execute_destination_rect_width =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->CddPresentExecuteDestinationRectWidth);
+        diagnostics.cdd_present_execute_destination_rect_height =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->CddPresentExecuteDestinationRectHeight);
+        diagnostics.cdd_present_execute_source_resolve_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->CddPresentExecuteSourceResolveStatus);
+        diagnostics.cdd_present_execute_destination_resolve_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->CddPresentExecuteDestinationResolveStatus);
+        {
+            uint64_t generation =
+                (uint64_t)InterlockedCompareExchange64(
+                    &Adapter->DisplayFlipGeneration, 0, 0);
+            uint64_t dequeuedGeneration =
+                (uint64_t)InterlockedCompareExchange64(
+                    &Adapter->DisplayFlipDequeuedGeneration, 0, 0);
+            uint64_t completedGeneration =
+                (uint64_t)InterlockedCompareExchange64(
+                    &Adapter->DisplayFlipCompletedGeneration, 0, 0);
+
+            diagnostics.display_flip_generation_low = (uint32_t)generation;
+            diagnostics.display_flip_generation_high =
+                (uint32_t)(generation >> 32);
+            diagnostics.display_flip_dequeued_generation_low =
+                (uint32_t)dequeuedGeneration;
+            diagnostics.display_flip_dequeued_generation_high =
+                (uint32_t)(dequeuedGeneration >> 32);
+            diagnostics.display_flip_completed_generation_low =
+                (uint32_t)completedGeneration;
+            diagnostics.display_flip_completed_generation_high =
+                (uint32_t)(completedGeneration >> 32);
+        }
+        diagnostics.display_flip_last_status =
+            (int32_t)AgxwDiagRead32(&Adapter->DisplayFlipLastStatus);
+        diagnostics.display_get_or_map_attempts =
+            AgxwDiagRead32(&Adapter->DisplayGetOrMapAttemptCount);
+        diagnostics.display_get_or_map_last_status =
+            (int32_t)AgxwDiagRead32(&Adapter->DisplayGetOrMapLastStatus);
+        diagnostics.display_get_or_map_last_stage =
+            AgxwDiagRead32(&Adapter->DisplayGetOrMapLastStage);
+        diagnostics.display_map_scanout_attempts =
+            AgxwDiagRead32(&Adapter->DisplayMapScanoutAttemptCount);
+        diagnostics.display_map_scanout_last_status =
+            (int32_t)AgxwDiagRead32(&Adapter->DisplayMapScanoutLastStatus);
+        diagnostics.display_map_scanout_last_stage =
+            AgxwDiagRead32(&Adapter->DisplayMapScanoutLastStage);
+        diagnostics.display_compatibility_copy_attempts =
+            AgxwDiagRead32(
+                &Adapter->DisplayCompatibilityCopyAttemptCount);
+        diagnostics.display_compatibility_copy_successes =
+            AgxwDiagRead32(
+                &Adapter->DisplayCompatibilityCopySuccessCount);
+        diagnostics.display_compatibility_copy_last_stage =
+            AgxwDiagRead32(
+                &Adapter->DisplayCompatibilityCopyLastStage);
+        diagnostics.display_compatibility_copy_last_status =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->DisplayCompatibilityCopyLastStatus);
+        diagnostics.display_compatibility_copy_last_page_index =
+            (int32_t)AgxwDiagRead32(
+                &Adapter->DisplayCompatibilityCopyLastPageIndex);
+        diagnostics.display_compatibility_copy_last_page_state =
+            AgxwDiagRead32(
+                &Adapter->DisplayCompatibilityCopyLastPageState);
+        diagnostics.display_compatibility_copy_last_source =
+            AgxwDiagRead32(
+                &Adapter->DisplayCompatibilityCopyLastSource);
+        diagnostics.display_compatibility_copy_last_length =
+            AgxwDiagRead32(
+                &Adapter->DisplayCompatibilityCopyLastLength);
+        diagnostics.set_root_calls =
+            AgxwDiagRead32(&Adapter->SetRootCalls);
+        diagnostics.set_root_successes =
+            AgxwDiagRead32(&Adapter->SetRootSuccesses);
+        diagnostics.set_root_failures =
+            AgxwDiagRead32(&Adapter->SetRootFailures);
+        diagnostics.set_root_last_stage =
+            AgxwDiagRead32(&Adapter->SetRootLastStage);
+        diagnostics.set_root_last_detail =
+            AgxwDiagRead32(&Adapter->SetRootLastDetail);
+        diagnostics.set_root_context_low =
+            AgxwDiagRead32(&Adapter->SetRootContextLow);
+        diagnostics.set_root_context_high =
+            AgxwDiagRead32(&Adapter->SetRootContextHigh);
+        diagnostics.set_root_segment_id =
+            AgxwDiagRead32(&Adapter->SetRootSegmentId);
+        diagnostics.set_root_offset_low =
+            AgxwDiagRead32(&Adapter->SetRootOffsetLow);
+        diagnostics.set_root_offset_high =
+            AgxwDiagRead32(&Adapter->SetRootOffsetHigh);
+        diagnostics.set_root_num_entries =
+            AgxwDiagRead32(&Adapter->SetRootNumEntries);
+        diagnostics.set_root_vm_id =
+            AgxwDiagRead32(&Adapter->SetRootVmId);
+        diagnostics.set_root_process_low =
+            AgxwDiagRead32(&Adapter->SetRootProcessLow);
+        diagnostics.set_root_process_high =
+            AgxwDiagRead32(&Adapter->SetRootProcessHigh);
+        diagnostics.set_root_desired_low =
+            AgxwDiagRead32(&Adapter->SetRootDesiredLow);
+        diagnostics.set_root_desired_high =
+            AgxwDiagRead32(&Adapter->SetRootDesiredHigh);
+        diagnostics.set_root_current_low =
+            AgxwDiagRead32(&Adapter->SetRootCurrentLow);
+        diagnostics.set_root_current_high =
+            AgxwDiagRead32(&Adapter->SetRootCurrentHigh);
+        diagnostics.set_root_resolved_low =
+            AgxwDiagRead32(&Adapter->SetRootResolvedLow);
+        diagnostics.set_root_resolved_high =
+            AgxwDiagRead32(&Adapter->SetRootResolvedHigh);
+        diagnostics.set_root_historical_match =
+            AgxwDiagRead32(&Adapter->SetRootHistoricalMatch);
+        diagnostics.set_root_backend_result =
+            (int32_t)AgxwDiagRead32(&Adapter->SetRootBackendResult);
+        diagnostics.set_root_platform_status =
+            (int32_t)AgxwDiagRead32(&Adapter->SetRootPlatformStatus);
+        diagnostics.set_root_mapper_status =
+            (int32_t)AgxwDiagRead32(&Adapter->SetRootMapperStatus);
+        diagnostics.set_root_context_kind =
+            AgxwDiagRead32(&Adapter->SetRootContextKind);
+        diagnostics.set_root_device_low =
+            AgxwDiagRead32(&Adapter->SetRootDeviceLow);
+        diagnostics.set_root_device_high =
+            AgxwDiagRead32(&Adapter->SetRootDeviceHigh);
+        diagnostics.set_root_device_flags =
+            AgxwDiagRead32(&Adapter->SetRootDeviceFlags);
+        diagnostics.cdd_source_resolve_allocation_pages =
+            AgxwDiagRead32(&Adapter->CddSourceResolveAllocationPages);
+        diagnostics.cdd_source_resolve_mapping_matches =
+            AgxwDiagRead32(&Adapter->CddSourceResolveMappingMatches);
+        diagnostics.cdd_source_resolve_mapped_pages =
+            AgxwDiagRead32(&Adapter->CddSourceResolveMappedPages);
+        diagnostics.cdd_source_resolve_base_found =
+            AgxwDiagRead32(&Adapter->CddSourceResolveBaseFound);
+        diagnostics.cdd_source_resolve_base_offset_pages =
+            AgxwDiagRead32(&Adapter->CddSourceResolveBaseOffsetPages);
+        diagnostics.cdd_source_resolve_base_page_count =
+            AgxwDiagRead32(&Adapter->CddSourceResolveBasePageCount);
+        diagnostics.cdd_source_resolve_contiguous_pages =
+            AgxwDiagRead32(&Adapter->CddSourceResolveContiguousPages);
+        diagnostics.cdd_source_resolve_reject_partial =
+            AgxwDiagRead32(&Adapter->CddSourceResolveRejectPartial);
+        diagnostics.cdd_source_resolve_reject_align =
+            AgxwDiagRead32(&Adapter->CddSourceResolveRejectAlign);
+        diagnostics.cdd_source_resolve_reject_discontiguous =
+            AgxwDiagRead32(&Adapter->CddSourceResolveRejectDiscontiguous);
+        diagnostics.cdd_fallback_fail_page_index =
+            (int32_t)AgxwDiagRead32(&Adapter->CddFallbackFailPageIndex);
+        diagnostics.cdd_fallback_fail_predicate =
+            AgxwDiagRead32(&Adapter->CddFallbackFailPredicate);
+        diagnostics.cdd_fallback_fail_record_state =
+            AgxwDiagRead32(&Adapter->CddFallbackFailRecordState);
+        diagnostics.cdd_patch_call_count =
+            AgxwDiagRead32(&Adapter->CddPatchCallCount);
+        diagnostics.cdd_patch_paging_count =
+            AgxwDiagRead32(&Adapter->CddPatchPagingCount);
+        diagnostics.cdd_patch_record_null_count =
+            AgxwDiagRead32(&Adapter->CddPatchRecordNullCount);
+        diagnostics.cdd_patch_reject_count =
+            AgxwDiagRead32(&Adapter->CddPatchRejectCount);
+        diagnostics.cdd_patch_promoted_count =
+            AgxwDiagRead32(&Adapter->CddPatchPromotedCount);
+        diagnostics.cdd_patch_last_patch_list_length =
+            AgxwDiagRead32(&Adapter->CddPatchLastPatchListLength);
+        diagnostics.cdd_source_va_low =
+            AgxwDiagRead32(&Adapter->CddSourceVaLow);
+        diagnostics.cdd_source_va_high =
+            AgxwDiagRead32(&Adapter->CddSourceVaHigh);
+        diagnostics.cdd_destination_va_low =
+            AgxwDiagRead32(&Adapter->CddDestinationVaLow);
+        diagnostics.cdd_destination_va_high =
+            AgxwDiagRead32(&Adapter->CddDestinationVaHigh);
+        diagnostics.cdd_va_copy_attempts =
+            AgxwDiagRead32(&Adapter->CddVaCopyAttempts);
+        diagnostics.cdd_va_copy_successes =
+            AgxwDiagRead32(&Adapter->CddVaCopySuccesses);
+        diagnostics.cdd_va_copy_last_status =
+            (int32_t)AgxwDiagRead32(&Adapter->CddVaCopyLastStatus);
+        diagnostics.cdd_va_copy_failure_va_low =
+            AgxwDiagRead32(&Adapter->CddVaCopyFailureVaLow);
+        diagnostics.cdd_va_copy_failure_va_high =
+            AgxwDiagRead32(&Adapter->CddVaCopyFailureVaHigh);
+        diagnostics.cdd_va_copy_byte_or =
+            AgxwDiagRead32(&Adapter->CddVaCopyByteOr);
+        diagnostics.cdd_va_copy_nonzero_pages =
+            AgxwDiagRead32(&Adapter->CddVaCopyNonZeroPages);
+        diagnostics.cdd_va_copy_pages_copied =
+            AgxwDiagRead32(&Adapter->CddVaCopyPagesCopied);
+        diagnostics.cdd_va_copy_first_nonzero_offset =
+            AgxwDiagRead32(&Adapter->CddVaCopyFirstNonZeroOffset);
+        diagnostics.cdd_source_pitch =
+            AgxwDiagRead32(&Adapter->CddSourcePitch);
+        diagnostics.cdd_destination_pitch =
+            AgxwDiagRead32(&Adapter->CddDestinationPitch);
+#undef diagnostics
         return STATUS_SUCCESS;
     }
     if (Query->OutputDataSize < sizeof(struct agxw_adapter_identity)) {

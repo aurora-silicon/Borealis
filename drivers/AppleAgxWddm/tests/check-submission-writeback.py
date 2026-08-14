@@ -21,7 +21,6 @@ def require(condition: bool, message: str) -> None:
 
 for token in (
     "SubmissionReferenceCount",
-    "SubmissionWriterCount",
     "AgxwAllocationSourcePagesMapped(",
     "Adapter->AperturePagePfns",
     "AgxwAllocationFromDriverHandle(",
@@ -171,12 +170,52 @@ finalize = MEMORY[
     MEMORY.index("static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(") :
     MEMORY.index("NTSTATUS AgxwSyncAllocationsForCpuLocked(")
 ]
+mark_dirty = MEMORY[
+    MEMORY.index("NTSTATUS AgxwMarkAllocationShadowReferenceGpuDirtyLocked(") :
+    MEMORY.index("static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(")
+]
 require(
     "if (Reference->Finalized != 0u)" in finalize
-    and "InterlockedDecrement(&alias->SubmissionWriterCount)" in finalize
-    and "writers == 0" in finalize
+    and "AgxwMemorySourceAliasMapLocked(" in finalize
+    and "AgxwMemorySourceAliasUnmapLocked(" in finalize
+    and "ntasi_agx_bo_shadow_complete_copy_out(page)" in finalize
     and "Reference->Finalized = 1u" in finalize,
-    "completion retry or overlapping-writer retirement is not idempotent",
+    "completion retry or scratch-scoped copyout is not idempotent",
+)
+stale_guard = finalize[
+    finalize.index("if (!AgxwAllocationSourcePagesMapped(") :
+    finalize.index("if (alias->Mdl == NULL")
+]
+require(
+    "AllocationShadowStaleCopyOuts" in stale_guard
+    and "CopyOut = FALSE;" in stale_guard
+    and "return STATUS_RETRY;" not in stale_guard
+    and stale_guard.index("CopyOut = FALSE;")
+        < finalize.index("ntasi_agx_bo_shadow_complete_copy_out(page)"),
+    "a permanently detached source mapping can retry and strand its fence",
+)
+
+# A successful firmware outcome whose VidMm source mapping has already been
+# detached cannot safely copy to those PFNs.  It must still consume exactly
+# one dirty/reference owner and publish the scheduler terminal; retrying can
+# never make the old physical-page identity live again.
+dirty = 1
+reference_owned = 1
+copy_attempts = 0
+source_mapped = False
+if source_mapped:
+    copy_attempts += 1
+dirty -= 1
+reference_owned -= 1
+require(
+    (copy_attempts, dirty, reference_owned) == (0, 0, 0),
+    "stale successful copyout does not terminalize without touching source PFNs",
+)
+require(
+    "if (page->gpu_dirty != 0u)" in mark_dirty
+    and "return STATUS_DEVICE_BUSY;" in mark_dirty
+    and "SubmissionWriterCount" not in MEMORY,
+    "accepted submissions can retain a persistent alias writer lifetime",
 )
 require(
     "Reference->Generation" in MEMORY

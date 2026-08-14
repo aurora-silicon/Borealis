@@ -397,48 +397,282 @@ TestEscanRequestMaxSize(void)
           "exactly");
 }
 
+/*
+ * ======================================================================
+ * A1. The VERSIONED builder (0.73.0.0, audit W4-3).
+ *
+ * The version is negotiated ("scan_ver" iovar major, feature.c:393-401),
+ * not hardcoded. v1 through the versioned entry must be byte-identical to
+ * the legacy wrapper; v2 is brcmf_scan_params_v2_le (fwil_types.h:441-481)
+ * -- an 8-byte version/length prologue and a __le32 scan_type shift every
+ * field after the escan header 8 bytes down.
+ * ======================================================================
+ */
 static void
-TestEscanAbort(void)
+TestEscanRequestVersionedDispatch(void)
 {
-    uint8_t buffer[APPLE_BCM_WIFI_ESCAN_REQUEST_MAX_BYTES];
+    struct apple_bcm_wifi_scan_request request;
+    uint8_t legacy[APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES];
+    uint8_t versioned[APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES];
+    size_t nLegacy;
+    size_t nVersioned;
+
+    memset(&request, 0, sizeof(request));
+    request.sync_id = 0x1234u;
+    request.active = 1u;
+    request.ssid_count = 1u;
+    request.ssids[0].length = 3u;
+    memcpy(request.ssids[0].ssid, "Net", 3);
+    request.channel_count = 3u;
+    request.channels[0] = 0x1001u;
+    request.channels[1] = 0x1006u;
+    request.channels[2] = 0xd024u;
+
+    nLegacy = AppleBcmWifiBuildEscanRequest(&request, legacy, sizeof(legacy));
+    nVersioned = AppleBcmWifiBuildEscanRequestVersioned(
+        &request, APPLE_BCM_WIFI_ESCAN_VERSION, versioned, sizeof(versioned));
+    CHECK(nLegacy != 0 && nLegacy == nVersioned,
+          "the legacy wrapper and the versioned builder at v1 agree on size");
+    CHECK(memcmp(legacy, versioned, nLegacy) == 0,
+          "the legacy wrapper IS the versioned builder pinned to v1 -- "
+          "byte-identical output");
+
+    CHECK(AppleBcmWifiBuildEscanRequestVersioned(&request, 0u, versioned,
+                                                 sizeof(versioned)) == 0,
+          "scan version 0 (never negotiated) is refused, not defaulted");
+    /*
+     * v3 is byte-identical to v2 in layout, so it builds -- and to the same
+     * size as v2, differing only in the stamped version word. This is the
+     * J414s firmware's reported scan version; refusing it was every scan
+     * refused by name (event_count 0, zero networks) on hardware.
+     */
+    {
+        uint8_t asV2[APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES];
+        uint8_t asV3[APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES];
+        size_t n2 = AppleBcmWifiBuildEscanRequestVersioned(
+            &request, APPLE_BCM_WIFI_ESCAN_VERSION_V2, asV2, sizeof(asV2));
+        size_t n3 = AppleBcmWifiBuildEscanRequestVersioned(
+            &request, APPLE_BCM_WIFI_ESCAN_VERSION_V3, asV3, sizeof(asV3));
+        CHECK(n3 != 0 && n3 == n2,
+              "scan version 3 builds, to the same size as v2");
+        /* The escan header version word (+0, __le32) is 3, not 2. */
+        CHECK(n3 != 0 && asV3[0] == 3u && asV3[1] == 0u,
+              "v3 stamps escan header version 3");
+        /* The params-body version prologue (+8, __le16) is 3, not 2. */
+        CHECK(n3 != 0 && asV3[8] == 3u && asV3[9] == 0u,
+              "v3 stamps params-body version 3");
+        /* Everything after those two version words is identical to v2 -- the
+         * ssid_type byte (v2's PAD) stays 0, so the bodies match from +10 on. */
+        CHECK(n3 == n2 && memcmp(asV3 + 10, asV2 + 10, n3 - 10) == 0,
+              "v3 body is v2's body verbatim apart from the version words");
+    }
+    CHECK(AppleBcmWifiBuildEscanRequestVersioned(&request, 4u, versioned,
+                                                 sizeof(versioned)) == 0,
+          "scan version 4 is still refused -- it adds scan_type_ext");
+}
+
+static void
+TestEscanRequestV2ByteExact(void)
+{
+    struct apple_bcm_wifi_scan_request request;
+    uint8_t buffer[APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES];
+    size_t n;
+
+    memset(&request, 0, sizeof(request));
+    request.sync_id = 0x1234u;
+    request.active = 1u;
+    request.ssid_count = 1u;
+    request.ssids[0].length = 3u;
+    memcpy(request.ssids[0].ssid, "Net", 3);
+    request.channel_count = 3u;
+    request.channels[0] = 0x1001u;
+    request.channels[1] = 0x1006u;
+    request.channels[2] = 0xd024u;
+
+    memset(buffer, 0xa5, sizeof(buffer));
+    n = AppleBcmWifiBuildEscanRequestVersioned(
+        &request, APPLE_BCM_WIFI_ESCAN_VERSION_V2, buffer, sizeof(buffer));
+
+    /* 8 header + 72 fixed + 6 channels + 2 pad + 36 ssid = 124. */
+    CHECK(n == 124u,
+          "1 SSID + 3 channels under v2 is 80 fixed + 8 padded channel "
+          "bytes + 36 SSID bytes = 124");
+    if (n != 124u) {
+        return;
+    }
+
+    /* The escan header: version echoes the NEGOTIATED version
+     * (cfg80211.c:1135), not a hardcoded 1. */
+    CHECK(ReadLe32(buffer + 0) == 2u, "+0 escan header version = 2");
+    CHECK(ReadLe16(buffer + 4) == APPLE_BCM_WIFI_ESCAN_ACTION_START,
+          "+4 action = WL_ESCAN_ACTION_START");
+    CHECK(ReadLe16(buffer + 6) == 0x1234u, "+6 sync_id echoed verbatim");
+
+    /* The v2 params body, offsets relative to the whole payload (+8). */
+    CHECK(ReadLe16(buffer + 8) == 2u,
+          "+8 params version = BRCMF_SCAN_PARAMS_VERSION_V2");
+    CHECK(ReadLe16(buffer + 10) == 116u,
+          "+10 params length = the whole 116-byte body, escan header "
+          "excluded (scan_param.c:246)");
+    CHECK(ReadLe32(buffer + 12) == 0u && AllZero(buffer + 16, 32),
+          "+12 fixed ssid_le stays zero");
+    CHECK(memcmp(buffer + 48, "\xff\xff\xff\xff\xff\xff", 6) == 0,
+          "+48 bssid defaults to broadcast");
+    CHECK(buffer[54] == APPLE_BCM_WIFI_DOT11_BSSTYPE_ANY,
+          "+54 bss_type = DOT11_BSSTYPE_ANY");
+    CHECK(buffer[55] == 0u, "+55 is the v2 PAD byte, zero");
+    CHECK(ReadLe32(buffer + 56) == APPLE_BCM_WIFI_SCANTYPE_ACTIVE,
+          "+56 scan_type is a __le32 in v2 (fwil_types.h:451), not the v1 "
+          "u8 at +51");
+    CHECK(ReadLe32(buffer + 60) == 0xffffffffu, "+60 nprobes = -1");
+    CHECK(ReadLe32(buffer + 64) == 0xffffffffu, "+64 active_time = -1");
+    CHECK(ReadLe32(buffer + 68) == 0xffffffffu, "+68 passive_time = -1");
+    CHECK(ReadLe32(buffer + 72) == 0xffffffffu, "+72 home_time = -1");
+    CHECK(ReadLe32(buffer + 76) == 0x00010003u,
+          "+76 channel_num packs nssid=1 high, nchannels=3 low");
+    CHECK(ReadLe16(buffer + 80) == 0x1001u, "+80 channel_list[0]");
+    CHECK(ReadLe16(buffer + 82) == 0x1006u, "+82 channel_list[1]");
+    CHECK(ReadLe16(buffer + 84) == 0xd024u, "+84 channel_list[2]");
+    CHECK(ReadLe16(buffer + 86) == 0u, "+86 the odd-count pad is zero");
+    CHECK(ReadLe32(buffer + 88) == 3u, "+88 ssid[0].SSID_len = 3");
+    CHECK(memcmp(buffer + 92, "Net", 3) == 0, "+92 ssid[0].SSID");
+    CHECK(buffer[n] == 0xa5u, "the builder writes exactly its return value");
+
+    /* The v2 passive form flips the wide scan_type. */
+    request.active = 0u;
+    n = AppleBcmWifiBuildEscanRequestVersioned(
+        &request, APPLE_BCM_WIFI_ESCAN_VERSION_V2, buffer, sizeof(buffer));
+    CHECK(n == 124u && ReadLe32(buffer + 56) == APPLE_BCM_WIFI_SCANTYPE_PASSIVE,
+          "passive under v2 writes SCANTYPE_PASSIVE into the __le32 slot");
+}
+
+static void
+TestEscanRequestV2Wildcard(void)
+{
+    struct apple_bcm_wifi_scan_request request;
+    uint8_t buffer[APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES];
+    size_t n;
+
+    memset(&request, 0, sizeof(request));
+    request.sync_id = 0x0001u;
+    request.active = 1u;
+
+    memset(buffer, 0xa5, sizeof(buffer));
+    n = AppleBcmWifiBuildEscanRequestVersioned(
+        &request, APPLE_BCM_WIFI_ESCAN_VERSION_V2, buffer, sizeof(buffer));
+
+    CHECK(n == APPLE_BCM_WIFI_ESCAN_V2_CHANNEL_LIST_OFFSET,
+          "a v2 wildcard scan is exactly the 80 fixed bytes");
+    CHECK(ReadLe16(buffer + 10) ==
+              APPLE_BCM_WIFI_SCAN_PARAMS_V2_FIXED_BYTES,
+          "the wildcard's length field is the 72-byte fixed body");
+    CHECK(ReadLe32(buffer + 76) == 0u,
+          "channel_num == 0 means firmware-default channels");
+    CHECK(buffer[n] == 0xa5u, "nothing written past the 80th byte");
+}
+
+/*
+ * ======================================================================
+ * A2. The scan abort (rewritten 0.73.0.0, audit W4-6).
+ *
+ * The abort is NOT an escan iovar: brcmf_notify_escan_complete's fw_abort
+ * arm (cfg80211.c:869-878) sends the version's request==NULL scan-params
+ * body -- default parameters, channel_num 1, channel_list[0] == -1, no
+ * escan header -- as the direct BRCMF_C_SCAN command. The pre-0.73 builder
+ * emitted escan framing with WL_ESCAN_ACTION_ABORT, an action the
+ * reference defines (cfg80211.h:54) and never sends.
+ * ======================================================================
+ */
+static void
+TestScanAbortV1(void)
+{
+    uint8_t buffer[APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES];
     size_t n;
 
     memset(buffer, 0xa5, sizeof(buffer));
-    n = AppleBcmWifiBuildEscanAbort(0x1234u, buffer, sizeof(buffer));
+    n = AppleBcmWifiBuildScanAbort(APPLE_BCM_WIFI_ESCAN_VERSION, buffer,
+                                   sizeof(buffer));
 
-    CHECK(n == APPLE_BCM_WIFI_ESCAN_ABORT_BYTES,
-          "the abort payload is 72 fixed bytes plus the 2-byte sentinel");
-    CHECK(ReadLe32(buffer + 0) == APPLE_BCM_WIFI_ESCAN_VERSION,
-          "abort carries the same escan version");
-    CHECK(ReadLe16(buffer + 4) == APPLE_BCM_WIFI_ESCAN_ACTION_ABORT,
-          "abort action = WL_ESCAN_ACTION_ABORT (cfg80211.h:54)");
-    CHECK(ReadLe16(buffer + 6) == 0x1234u, "abort echoes the sync_id");
-    CHECK(memcmp(buffer + 44, "\xff\xff\xff\xff\xff\xff", 6) == 0,
-          "abort uses the broadcast BSSID default");
-    CHECK(buffer[50] == APPLE_BCM_WIFI_DOT11_BSSTYPE_ANY,
+    CHECK(n == APPLE_BCM_WIFI_SCAN_ABORT_V1_BYTES,
+          "the v1 abort payload is the 64 fixed params bytes plus the "
+          "2-byte sentinel -- NO 8-byte escan header");
+    /* The v1 params body has NO version field: +0 is the wildcard ssid_le,
+     * all zero. An escan header here (version le32 == 1) would put 0x01 at
+     * +0, which is exactly the regression this pins against. */
+    CHECK(ReadLe32(buffer + 0) == 0u && AllZero(buffer + 4, 32),
+          "the body starts with the zero ssid_le -- no escan header, no "
+          "action, no sync_id");
+    CHECK(memcmp(buffer + 36, "\xff\xff\xff\xff\xff\xff", 6) == 0,
+          "abort uses the broadcast BSSID default (scan_param.c:19)");
+    CHECK(buffer[42] == APPLE_BCM_WIFI_DOT11_BSSTYPE_ANY,
           "abort keeps bss_type = DOT11_BSSTYPE_ANY");
+    CHECK(buffer[43] == 0u,
+          "scan_type stays 0 -- the abort arm never assigns it");
+    CHECK(ReadLe32(buffer + 44) == 0xffffffffu &&
+              ReadLe32(buffer + 48) == 0xffffffffu &&
+              ReadLe32(buffer + 52) == 0xffffffffu &&
+              ReadLe32(buffer + 56) == 0xffffffffu,
+          "abort keeps the -1 dwell-time defaults (scan_param.c:22-25)");
+    CHECK(ReadLe32(buffer + 60) == 1u,
+          "abort sets channel_num = 1 (scan_param.c:128)");
+    CHECK(ReadLe16(buffer + 64) == 0xffffu,
+          "abort sets channel_list[0] = -1, the stop sentinel "
+          "(scan_param.c:129)");
+    CHECK(buffer[n] == 0xa5u,
+          "the sentinel is INSIDE the reported length (v2 arithmetic on "
+          "purpose, scan_param.c:203 -- v1's own under-report at :126-131 "
+          "would truncate the whole point of the message)");
+
+    CHECK(AppleBcmWifiBuildScanAbort(APPLE_BCM_WIFI_ESCAN_VERSION, buffer,
+                                     APPLE_BCM_WIFI_SCAN_ABORT_V1_BYTES -
+                                         1u) == 0,
+          "a buffer one byte short of the abort payload is refused");
+    CHECK(AppleBcmWifiBuildScanAbort(APPLE_BCM_WIFI_ESCAN_VERSION, NULL,
+                                     sizeof(buffer)) == 0,
+          "a NULL abort buffer is refused");
+    CHECK(AppleBcmWifiBuildScanAbort(0u, buffer, sizeof(buffer)) == 0,
+          "scan version 0 (never negotiated) is refused");
+    CHECK(AppleBcmWifiBuildScanAbort(APPLE_BCM_WIFI_ESCAN_VERSION_V3, buffer,
+                                     sizeof(buffer)) ==
+              AppleBcmWifiBuildScanAbort(APPLE_BCM_WIFI_ESCAN_VERSION_V2, buffer,
+                                         sizeof(buffer)),
+          "scan version 3 aborts like v2 (same geometry)");
+    CHECK(AppleBcmWifiBuildScanAbort(4u, buffer, sizeof(buffer)) == 0,
+          "scan version 4 (not implemented) is refused");
+}
+
+static void
+TestScanAbortV2(void)
+{
+    uint8_t buffer[APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES];
+    size_t n;
+
+    memset(buffer, 0xa5, sizeof(buffer));
+    n = AppleBcmWifiBuildScanAbort(APPLE_BCM_WIFI_ESCAN_VERSION_V2, buffer,
+                                   sizeof(buffer));
+
+    CHECK(n == APPLE_BCM_WIFI_SCAN_ABORT_V2_BYTES,
+          "the v2 abort payload is the 72 fixed params bytes plus the "
+          "sentinel");
+    CHECK(ReadLe16(buffer + 0) == 2u,
+          "v2 params version at +0 (fwil_types.h:442)");
+    CHECK(ReadLe16(buffer + 2) == APPLE_BCM_WIFI_SCAN_ABORT_V2_BYTES,
+          "the v2 length field counts the whole body INCLUDING the "
+          "sentinel (scan_param.c:203-206)");
+    CHECK(memcmp(buffer + 40, "\xff\xff\xff\xff\xff\xff", 6) == 0,
+          "v2 bssid at +40 is broadcast");
+    CHECK(buffer[46] == APPLE_BCM_WIFI_DOT11_BSSTYPE_ANY,
+          "v2 bss_type at +46");
+    CHECK(ReadLe32(buffer + 48) == 0u,
+          "v2 scan_type (now a __le32 at +48) stays 0");
     CHECK(ReadLe32(buffer + 52) == 0xffffffffu &&
               ReadLe32(buffer + 56) == 0xffffffffu &&
               ReadLe32(buffer + 60) == 0xffffffffu &&
               ReadLe32(buffer + 64) == 0xffffffffu,
-          "abort keeps the -1 dwell-time defaults (scan_param.c:22-25)");
-    CHECK(ReadLe32(buffer + 68) == 1u,
-          "abort sets channel_num = 1 (scan_param.c:128)");
-    CHECK(ReadLe16(buffer + 72) == 0xffffu,
-          "abort sets channel_list[0] = -1, the stop sentinel "
-          "(scan_param.c:129)");
-    CHECK(buffer[n] == 0xa5u,
-          "the sentinel is INSIDE the reported length (v2 arithmetic, "
-          "scan_param.c:202 -- v1 omits it, scan_param.c:126-131)");
-
-    CHECK(AppleBcmWifiBuildEscanAbort(0x1234u, buffer,
-                                      APPLE_BCM_WIFI_ESCAN_ABORT_BYTES - 1u) ==
-              0,
-          "a buffer one byte short of the abort payload is refused");
-    CHECK(AppleBcmWifiBuildEscanAbort(0x1234u, NULL, sizeof(buffer)) == 0,
-          "a NULL abort buffer is refused");
-    CHECK(AppleBcmWifiBuildEscanAbort(0x10000u, buffer, sizeof(buffer)) == 0,
-          "an out-of-range abort sync_id is refused");
+          "v2 keeps the -1 dwell-time defaults at +52..+67");
+    CHECK(ReadLe32(buffer + 68) == 1u, "v2 channel_num = 1 at +68");
+    CHECK(ReadLe16(buffer + 72) == 0xffffu, "v2 sentinel at +72");
+    CHECK(buffer[n] == 0xa5u, "nothing written past the reported length");
 }
 
 /*
@@ -1040,6 +1274,53 @@ TestBeaconFrame(void)
           "a BSS with no IEs still yields the 36-byte fixed frame");
     CHECK(AppleBcmWifiBuildBeaconFrame(&bss, frame, 35u) == 0,
           "35 bytes cannot hold even an IE-less beacon");
+
+    /*
+     * SSID synthesis: a named BSS (fixed SSID field populated) emits its own
+     * SSID element from that field and drops the blob's leading SSID element,
+     * so Windows reads the name even when the firmware's blob SSID is empty.
+     */
+    {
+        static const uint8_t namedIes[] = {
+            0x00, 0x03, 'X', 'Y', 'Z',  /* blob SSID element -> dropped */
+            0x01, 0x02, 0xaa, 0xbb,     /* a rates element     -> kept  */
+        };
+        struct apple_bcm_wifi_bss named;
+        uint8_t nf[64];
+        size_t m;
+
+        memset(&named, 0, sizeof(named));
+        memcpy(named.bssid, bssid, 6);
+        named.beacon_interval = 100u;
+        named.capability = 0x0411u;
+        named.ssid_length = 3u;
+        memcpy(named.ssid, "Net", 3);
+        named.ies = namedIes;
+        named.ie_length = (uint16_t)sizeof(namedIes);
+
+        memset(nf, 0xa5, sizeof(nf));
+        m = AppleBcmWifiBuildBeaconFrame(&named, nf, sizeof(nf));
+        CHECK(m == 36u + 5u + 4u,
+              "named beacon: fixed + synthesized SSID IE + blob minus its "
+              "leading SSID IE");
+        CHECK(nf[36] == 0x00u && nf[37] == 0x03u &&
+                  memcmp(nf + 38, "Net", 3) == 0,
+              "the synthesized SSID element carries the fixed-field name");
+        CHECK(nf[41] == 0x01u && nf[42] == 0x02u && nf[43] == 0xaau &&
+                  nf[44] == 0xbbu,
+              "the blob's non-SSID IEs follow, its leading SSID IE dropped");
+
+        /* A named BSS with no IE blob still gets its SSID element. */
+        named.ies = NULL;
+        named.ie_length = 0u;
+        memset(nf, 0xa5, sizeof(nf));
+        m = AppleBcmWifiBuildBeaconFrame(&named, nf, sizeof(nf));
+        CHECK(m == 36u + 5u,
+              "named beacon with no blob is fixed + the synthesized SSID IE");
+        CHECK(nf[36] == 0x00u && nf[37] == 0x03u &&
+                  memcmp(nf + 38, "Net", 3) == 0,
+              "the SSID element is still synthesized with no blob present");
+    }
 }
 
 /*
@@ -1286,7 +1567,11 @@ main(void)
     TestChannelNumPackingAndSsidPlacement();
     TestEscanRequestRejections();
     TestEscanRequestMaxSize();
-    TestEscanAbort();
+    TestEscanRequestVersionedDispatch();
+    TestEscanRequestV2ByteExact();
+    TestEscanRequestV2Wildcard();
+    TestScanAbortV1();
+    TestScanAbortV2();
 
     TestChanspecRoundTrip();
     TestChanspecEncodeRejections();

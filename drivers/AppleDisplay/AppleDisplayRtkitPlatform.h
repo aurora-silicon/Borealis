@@ -119,9 +119,10 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
     _In_ SIZE_T RegisterLength,
     _Inout_ PAPPLE_DISPLAY_DART_PLATFORM Dart);
 
-/* PASSIVE_LEVEL only. Performs bounded wake/HELLO/EPMAP, endpoint-0x23 AFK
- * service discovery, HPD polling, mode discovery/selection, SET_MODE, and
- * SET_SURFACE. The caller must quiesce after every failed boot attempt. */
+/* PASSIVE_LEVEL normally, or APC_LEVEL while the caller owns its serialization
+ * fast mutex. Performs bounded wake/HELLO/EPMAP, endpoint-0x23 AFK service
+ * discovery, HPD polling, mode discovery/selection, SET_MODE, and SET_SURFACE.
+ * The caller must quiesce after every failed boot attempt. */
 NTSTATUS AppleDisplayRtkitPlatformBoot(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
 
@@ -130,10 +131,11 @@ NTSTATUS AppleDisplayRtkitPlatformConfigureSurface(
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
     _In_ uint32_t Width, _In_ uint32_t Height);
 
-/* PASSIVE_LEVEL only. Synchronously submits SET_SURFACE for an already
- * paired-DART-mapped linear BGRA surface. Success is command acceptance,
- * not scanout completion. The boot/inherited surface configuration is not
- * changed, so resume and explicit restore remain fail-safe. */
+/* PASSIVE_LEVEL normally, or APC_LEVEL while the caller owns its serialization
+ * fast mutex. Synchronously submits SET_SURFACE for an already paired-DART-
+ * mapped linear BGRA surface. Success is command acceptance, not scanout
+ * completion. The boot/inherited surface configuration is not changed, so
+ * resume and explicit restore remain fail-safe. */
 NTSTATUS AppleDisplayRtkitPlatformPublishSurface(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint64_t DeviceAddress, _In_ uint32_t Stride,
@@ -150,8 +152,9 @@ NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceV3(
     _In_ uint32_t Width, _In_ uint32_t Height,
     _In_ uint64_t SurfaceToken, _Out_ uint32_t *OutSwapId);
 
-/* PASSIVE_LEVEL only.  Brightness is part of A408, so this republishes the
- * currently selected surface rather than inventing a second transport. */
+/* PASSIVE_LEVEL normally, or APC_LEVEL under the caller's serialization fast
+ * mutex. Brightness is part of A408, so this republishes the currently
+ * selected surface rather than inventing a second transport. */
 NTSTATUS AppleDisplayRtkitPlatformApplyBrightness(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ uint32_t BrightnessDac);
@@ -184,7 +187,8 @@ VOID AppleDisplayRtkitPlatformIsrReceive(
 BOOLEAN AppleDisplayRtkitPlatformHasCrashed(
     _In_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
 
-/* PASSIVE_LEVEL only; valid after a successful Boot. */
+/* PASSIVE_LEVEL normally, or APC_LEVEL under the caller's serialization fast
+ * mutex; valid after a successful Boot. */
 NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform,
     _In_ BOOLEAN Power);

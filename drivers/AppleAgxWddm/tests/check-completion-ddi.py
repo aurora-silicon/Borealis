@@ -12,6 +12,14 @@ COMPLETION = (ROOT / "km" / "AppleAgxWddmCompletion.c").read_text(
 )
 PAGING = (ROOT / "km" / "AppleAgxWddmPaging.c").read_text(encoding="utf-8")
 QUEUE = (ROOT / "km" / "AppleAgxWddmQueue.c").read_text(encoding="utf-8")
+DISPLAY = (ROOT / "km" / "AppleAgxWddmDisplay.c").read_text(encoding="utf-8")
+CORE_COMPLETION = (ROOT / "core" / "agxw_completion.c").read_text(
+    encoding="utf-8"
+)
+EVENT_DRAIN = (
+    ROOT.parent / "AppleAgxGpu" / "cores" / "agx-cmdstream-core" /
+    "agx_event_drain.c"
+).read_text(encoding="utf-8")
 
 
 def require(condition: bool, message: str) -> None:
@@ -96,6 +104,192 @@ require(
     and "Adapter, NULL" in event_drain,
     "retained owner no longer samples the live queue while Event is empty",
 )
+timeout_recovery = event_drain[
+    event_drain.index("AgxwCompletionTimeoutRecover") :
+    event_drain.index("AgxwCompletionTimeoutDefer")
+]
+require(
+    timeout_recovery.index("AgxwRecoveryHaltResume(")
+        < timeout_recovery.rindex("agxw_completion_event_abort("),
+    "TIMEOUT grace begins before the firmware halt/resume proof",
+)
+require(
+    "NT_SUCCESS(recovery_status) &&" in timeout_recovery
+    and "recovery_report.Succeeded != FALSE" in timeout_recovery
+    and "timeout_deferred" in timeout_recovery,
+    "successful TIMEOUT recovery does not force a fresh acquired snapshot",
+)
+for token in (
+    "KeGetCurrentIrql() == PASSIVE_LEVEL",
+    "Adapter->Started",
+    "Adapter->FirmwareBooted",
+    "Adapter->AscCpuStarted",
+    "!Adapter->Stopping",
+    "!Adapter->PnpRetainedStop",
+    "Adapter->MailboxQuiescing",
+    "Adapter->CompletionPoisoned",
+    "Adapter->MailboxPoisoned",
+):
+    require(
+        token in COMPLETION[
+            COMPLETION.index(
+                "AgxwCompletionTimeoutRecoveryAllowedLocked") :
+            COMPLETION.index("AgxwCompletionDrainEventChannelOwned")
+        ],
+        f"TIMEOUT recovery admission misses {token}",
+    )
+require(
+    timeout_recovery.count("AgxwCompletionTimeoutRecoveryAllowedLocked(")
+        >= 2
+    and "timeout_recovery_raced" in timeout_recovery
+    and "agxw_completion_event_abort(" in timeout_recovery,
+    "TDR/Stop can race TIMEOUT recovery into a false success terminal",
+)
+require(
+    timeout_recovery.index("AgxwQueueCompletionTimeoutResetLocked(Adapter)")
+        < timeout_recovery.rindex("AgxwQueueCompletionEventApplyLocked(")
+    and "Preserve the original fatal TIMEOUT" in timeout_recovery,
+    "failed firmware recovery no longer applies the original fatal TIMEOUT",
+)
+timeout_discard_path = event_drain[
+    event_drain.index("AgxwCompletionTimeoutDiscard") :
+    event_drain.index("} else if (result == AGXW_COMPLETION_OK) {")
+]
+require(
+    "AgxwRecoveryHaltResume(" not in timeout_discard_path
+    and "AgxwQueueCompletionTimeoutDiscardLocked(" in timeout_discard_path,
+    "proved late success performs a second recovery before discard",
+)
+require(
+    "AgxwCompletionArmHardwarePoll(Adapter)" in event_drain
+    and "return STATUS_RETRY;" in event_drain,
+    "deferred doorbell TIMEOUT lacks an explicit bounded retry pump",
+)
+queue_timeout = QUEUE[
+    QUEUE.index("int AgxwQueueCompletionTimeoutActionLocked(") :
+    QUEUE.index("int AgxwQueueCompletionTimeoutDiscardLocked(")
+]
+for token in (
+    "AGXW_QUEUE_TIMEOUT_INACTIVITY_100NS UINT64_C(2000000)",
+    "AGXW_QUEUE_TIMEOUT_ABSOLUTE_100NS UINT64_C(10000000)",
+    "DeferredTimeoutQueueId",
+    "DeferredTimeoutQueueGeneration",
+    "DeferredTimeoutTargetStamp",
+    "DeferredTimeoutEventSlot",
+    "DeferredTimeoutPipe",
+    "DeferredTimeoutToken",
+    "DeferredTimeoutPipeMask",
+    "DeferredTimeoutPipeTargetStamp",
+    "DeferredTimeoutPipeEventSlot",
+    "DeferredTimeoutRecoveryStart100ns",
+    "DeferredTimeoutLastProgress100ns",
+    "DeferredTimeoutRecoveryComplete",
+    "state->DeferredTimeoutQueueId != identity.queue_id",
+    "state->DeferredTimeoutQueueGeneration !=",
+    "state->DeferredTimeoutTargetStamp !=",
+    "state->DeferredTimeoutEventSlot != identity.event_slot",
+    "state->DeferredTimeoutPipe != identity.pipe",
+    "state->DeferredTimeoutToken != identity.token",
+    "state->DeferredTimeoutPipeMask != identity.pipe_mask",
+):
+    require(token in QUEUE if token.startswith("AGXW_") else token in queue_timeout,
+            f"deferred TIMEOUT identity/grace misses {token}")
+require(
+    queue_timeout.index("!state->DeferredTimeoutRecoveryComplete")
+        < queue_timeout.index("AgxwCompletionTimeoutRecover")
+    and queue_timeout.rindex("!state->DeferredTimeoutRecoveryComplete")
+        < queue_timeout.rindex("AgxwCompletionTimeoutRecover")
+        < queue_timeout.index("agxw_completion_timeout_grace_update"),
+    "eligible TIMEOUT can wait for Flag before its one recovery",
+)
+same_head_wait = queue_timeout[
+    queue_timeout.rindex("if (!state->DeferredTimeoutRecoveryComplete)") :
+    queue_timeout.index("*Action = AgxwCompletionTimeoutDefer")
+]
+require(
+    "DeferredTimeoutRecoveryComplete =" not in same_head_wait
+    and "DeferredTimeoutRecoveryAttemptCount" not in same_head_wait,
+    "same-head grace poll resets or repeats the completed recovery",
+)
+require(
+    queue_timeout.index("decision == AGXW_COMPLETION_TIMEOUT_SUPERSEDED")
+        < queue_timeout.index("agxw_completion_timeout_grace_update")
+    and "A definitive, identity-pinned Flag" in queue_timeout,
+    "an exact timed Flag can lose to grace expiry on the boundary poll",
+)
+for token in (
+    "KeQueryInterruptTime()",
+    "AGXW_QUEUE_TIMEOUT_INACTIVITY_100NS",
+    "AGXW_QUEUE_TIMEOUT_ABSOLUTE_100NS",
+    "grace.last_progress_100ns",
+):
+    require(token in queue_timeout,
+            f"TIMEOUT grace lacks monotonic policy token {token}")
+grace_update = CORE_COMPLETION[
+    CORE_COMPLETION.index("agxw_completion_timeout_grace_update(") :
+    CORE_COMPLETION.index("int agxw_completion_event_timeout_probe(")
+]
+require(
+    "now_100ns - grace->recovery_start_100ns >= absolute_100ns" in
+        grace_update
+    and "now_100ns - grace->last_progress_100ns >= inactivity_100ns" in
+        grace_update
+    and "poll_count >=" not in grace_update
+    and "idle_poll_count >=" not in grace_update
+    and "ntasi_agx_stamp_delta(after, before)" in grace_update
+    and "if (delta == 0)" in grace_update
+    and "grace->last_progress_100ns = now_100ns" in grace_update,
+    "drain-call counts can expire TIMEOUT grace or progress cannot refresh it",
+)
+recovery_result = QUEUE[
+    QUEUE.index("VOID AgxwQueueCompletionTimeoutRecoveryResultLocked(") :
+    QUEUE.index("static uint32_t AgxwQueueDiagReadU32")
+]
+require(
+    "state->DeferredTimeoutRecoveryComplete = TRUE" in recovery_result
+    and "NT_SUCCESS(Status) && Report->Succeeded != FALSE" in recovery_result,
+    "one-shot recovery truth is not retained only from complete success",
+)
+require(
+    timeout_recovery.count("AgxwQueueCompletionEventApplyLocked(") == 1
+    and timeout_recovery.index("AgxwQueueCompletionTimeoutResetLocked(Adapter)")
+        < timeout_recovery.index("AgxwQueueCompletionEventApplyLocked("),
+    "recovery failure cannot apply the prepared fatal TIMEOUT exactly once",
+)
+for token in (
+    "DeferredTimeoutRecoveryAttemptCount",
+    "DeferredTimeoutRecoverySuccessCount",
+    "DeferredTimeoutRecoveryLastStatus",
+    "DeferredTimeoutRecoveryLastSucceeded",
+    "DeferredTimeoutRecoveryLastHaltedAtEntry",
+    "DeferredTimeoutRecoveryLastPollCount",
+    "DeferredTimeoutRecoveryLastHaltCountAtEntry",
+    "DeferredTimeoutRecoveryLastHaltCountAtExit",
+):
+    require(token in QUEUE, f"private TIMEOUT recovery telemetry misses {token}")
+timeout_discard = QUEUE[
+    QUEUE.index("int AgxwQueueCompletionTimeoutDiscardLocked(") :
+    QUEUE.index("VOID AgxwQueueCompletionTimeoutRecoveryResultLocked(")
+]
+require(
+    timeout_discard.index("result == AGXW_COMPLETION_OK")
+        < timeout_discard.index("DeferredTimeoutSupersedeCount++"),
+    "supersede telemetry advances before strict discard commits",
+)
+require(
+    "transaction->pending_count < 2u" in EVENT_DRAIN,
+    "TIMEOUT lookahead can consume a successor outside the acquired snapshot",
+)
+timeout_probe = CORE_COMPLETION[
+    CORE_COMPLETION.index("static int timeout_live_target(") :
+    CORE_COMPLETION.index("int agxw_completion_event_timeout_discard(")
+]
+require(
+    "queue_generation" in timeout_probe
+    and "target_stamp" in timeout_probe
+    and "AGXW_COMPLETION_TIMEOUT_MISMATCH" in timeout_probe,
+    "portable TIMEOUT proof no longer binds queue generation/frontier identity",
+)
 require(
     drain.index("AgxwCompletionDrainEventChannelOwned(Adapter)")
     < drain.index("AgxwApplicationRingCommit("),
@@ -127,6 +321,52 @@ require(
     and "AcceptedSubmissionCount" in hardware_poll
     and "KeSetTimer(" in hardware_poll,
     "hardware completion does not own an independent bounded timer",
+)
+poll_worker = COMPLETION[
+    COMPLETION.index("static BOOLEAN AgxwCompletionPollWorkOutstanding") :
+    COMPLETION.index("VOID AgxwCompletionNotePagingActivity(")
+]
+poll_timer_end = COMPLETION.index("VOID AgxwCompletionInitializeDeferred(")
+poll_timer = COMPLETION[
+    COMPLETION.rindex(
+        "static VOID AgxwCompletionHardwarePollTimer(", 0, poll_timer_end
+    ) : poll_timer_end
+]
+require(
+    "HardwareCompletionPollWorkQueued, 1, 0" in poll_worker
+    and "HardwareCompletionPollWorkFollowup, 1" in poll_worker
+    and "CriticalWorkQueue" in poll_worker
+    and "AgxwCompletionDrainApplicationRing(adapter)" in poll_worker,
+    "Event/stamp polling still depends on the shared dxgkrnl/mailbox pump",
+)
+require(
+    "AgxwVaDiagFlushIfDirty" not in poll_worker,
+    "synchronous registry diagnostics can own the Critical completion worker",
+)
+require(
+    poll_timer.index("AgxwCompletionQueueHardwarePollWorker(adapter)")
+        < poll_timer.index("AgxwCompletionArmHardwarePoll(adapter)")
+    and "AgxwCompletionQueueDpc(adapter)" not in poll_timer,
+    "hardware timer does not directly queue and retain the independent worker",
+)
+require(
+    poll_worker.index("HardwareCompletionPollWorkFollowup, 0")
+        < poll_worker.index("HardwareCompletionPollWorkQueued, 0")
+    and "ExQueueWorkItem(\n            &adapter->HardwareCompletionPollWorkItem"
+        in poll_worker,
+    "poll worker can lose a coalesced request or clear ownership before handoff",
+)
+completion_entry = COMPLETION[
+    COMPLETION.index("NTSTATUS AgxwCompletionDrainApplicationRing(") :
+    COMPLETION.index("static uint64_t AgxwLegacyNotificationPack")
+]
+require(
+    "AgxwVaDiagFlushIfDirty" not in completion_entry
+    and "ApplicationCompletionDrainEntryCount" in completion_entry
+    and "ApplicationCompletionDrainOwnerBusyCount" in completion_entry
+    and "ApplicationCompletionDrainOwnedCount" in completion_entry
+    and "ApplicationCompletionDrainExitCount" in completion_entry,
+    "completion owner remains unobservable or performs registry I/O in hot path",
 )
 require(
     "ApplicationCompletionDrainOwner" in HEADER
@@ -201,6 +441,111 @@ require(
     "LastCompletedFence" not in notify,
     "terminal high-water escaped the serialized notification callback",
 )
+queue_dpc = COMPLETION[
+    COMPLETION.index("static BOOLEAN AgxwCompletionQueueDpcInternal(") :
+    COMPLETION.index("static VOID AgxwCompletionDeferredTimer(")
+]
+require(
+    queue_dpc.index("SchedulerDpcRequestGeneration")
+        < queue_dpc.index("SchedulerDpcActive")
+        < queue_dpc.index("DxgkCbQueueDpc(")
+    and "SchedulerDpcQueueFalseCount" in queue_dpc
+    and "KeGetCurrentIrql() <= DISPATCH_LEVEL" in queue_dpc
+    and "AgxwCompletionArmDeferredInternal(Adapter, TRUE)" in queue_dpc,
+    "scheduler DPC FALSE fallback is missing or can call KeSetTimer at DIRQL",
+)
+require(
+    "KeInsertQueueDpc(" in queue_dpc
+    and "SchedulerDpcRetryDpc" in queue_dpc
+    and "SchedulerDpcRetryQueuedCount" in queue_dpc
+    and "SchedulerDpcRetryCoalescedCount" in queue_dpc
+    and queue_dpc.index("KeGetCurrentIrql() <= DISPATCH_LEVEL")
+        < queue_dpc.index("KeInsertQueueDpc("),
+    "DIRQL QueueDpc(FALSE) has no ISR-safe retry handoff",
+)
+retry_dpc = COMPLETION[
+    COMPLETION.index("static VOID AgxwCompletionSchedulerDpcRetry(",
+                     COMPLETION.index("static VOID AgxwCompletionSchedulerDpcRetry(") + 1) :
+    COMPLETION.index("static VOID AgxwCompletionDeferredTimer(")
+]
+require(
+    "SchedulerDpcRetryFireCount" in retry_dpc
+    and "SchedulerDpcRequestGeneration" in retry_dpc
+    and "SchedulerDpcAckGeneration" in retry_dpc
+    and retry_dpc.index("SchedulerDpcAckGeneration")
+        < retry_dpc.index("AgxwCompletionRetryDpc(adapter)")
+    and "AgxwCompletionRetryDpc(adapter)" in retry_dpc
+    and "AgxwCompletionQueueDpc(adapter)" not in retry_dpc
+    and "KeSetTimer" not in retry_dpc,
+    "private scheduler retry KDPC is not a bounded common-helper handoff",
+)
+dpc = DRIVER[
+    DRIVER.index("static VOID AgxwDpcRoutine(") :
+    DRIVER.index("static NTSTATUS AgxwQueryChildRelations(")
+]
+require(
+    "#define AGXW_SCHEDULER_DPC_MAX_PASSES 2u" in DRIVER
+    and dpc.index("SchedulerDpcActive, 1")
+        < dpc.index("AgxwCompletionRetryLegacyNotification(adapter)")
+        < dpc.index("SchedulerDpcRequestGeneration")
+        < dpc.index("DxgkCbNotifyDpc(")
+        < dpc.index("SchedulerDpcAckGeneration, request_generation")
+        < dpc.index("SchedulerDpcActive, 0")
+    and "pass < AGXW_SCHEDULER_DPC_MAX_PASSES" in dpc
+    and "goto dpc_again" not in dpc
+    and dpc.index("SchedulerDpcActive, 0")
+        < dpc.rindex("AgxwCompletionRetryDpc(adapter)")
+    and "SchedulerDpcRerunCount" in dpc,
+    "scheduler DPC is unbounded or snapshots before local terminal retries",
+)
+require(
+    "adapter->Stopping || adapter->PnpRetainedStop ||" in dpc
+    and "!adapter->Started" in dpc
+    and dpc.index("if (!stopping)")
+        < dpc.index("AgxwCompletionRetryPreemptNotification(adapter)")
+        < dpc.index("AppleDisplayLibraryDpcRoutine(&adapter->Display)"),
+    "a queued DPC can touch scheduler/display producers after StopDevice",
+)
+require(
+    "if (residual_generation)" in dpc
+    and "AgxwCompletionRetryDpc(adapter)" in dpc
+    and dpc.index("if (residual_generation)")
+        < dpc.index("else if (!stopping")
+    and dpc.index("AgxwCompletionRetryDpc(adapter)")
+        < dpc.index("else if (!stopping"),
+    "stopping can suppress an already-published residual DPC generation",
+)
+
+# Model a worst-case producer that publishes once between every snapshot and
+# NotifyDpc return. The DPC must leave after two passes with residual work for
+# the ordinary QueueDpc/timer handoff, never spin at DISPATCH_LEVEL.
+request_generation = 1
+ack_generation = 0
+passes = 0
+for passes in range(1, 2 + 1):
+    snapshot = request_generation
+    request_generation += 1
+    ack_generation = snapshot
+    if request_generation == snapshot:
+        break
+require(
+    passes == 2 and request_generation != ack_generation,
+    "sustained scheduler generation churn escaped the bounded-pass model",
+)
+interrupt = DRIVER[
+    DRIVER.index("static BOOLEAN AgxwInterruptRoutine(") :
+    DRIVER.index("static VOID AgxwDpcRoutine(")
+]
+require(
+    "AgxwCompletionQueueDpc(adapter)" in interrupt
+    and "DxgkCbQueueDpc(" not in interrupt,
+    "the hardware ISR bypasses the common scheduler DPC handshake",
+)
+require(
+    DISPLAY.count("AgxwCompletionQueueDpc(") == 3
+    and ".DxgkCbQueueDpc(" not in DISPLAY,
+    "a display notification bypasses the common scheduler DPC handshake",
+)
 immediate = COMPLETION[
     COMPLETION.index("BOOLEAN AgxwCompletionEnqueueImmediateFence(") :
     COMPLETION.index("BOOLEAN AgxwCompletionEnqueuePagingFence(")
@@ -254,7 +599,7 @@ require(
     "later CPU paging operations do not extend the retained terminal quiet interval",
 )
 timer_callback = deferred[
-    deferred.index("static VOID AgxwCompletionDeferredTimer(", 1) :
+    deferred.rindex("static VOID AgxwCompletionDeferredTimer(") :
     deferred.index("VOID AgxwCompletionInitializeDeferred(")
 ]
 require(
@@ -266,10 +611,34 @@ require(
     "AgxwCompletionInitializeDeferred(adapter);" in DRIVER
     and DRIVER.index("AgxwCompletionInitializeDeferred(adapter);")
     < DRIVER.index("agxw_completion_store_init(&adapter->CompletionStore);")
-    and "AgxwCompletionCancelDeferred(adapter);" in DRIVER
-    and DRIVER.index("AgxwCompletionCancelDeferred(adapter);")
+    and "!AgxwCompletionCancelDeferred(adapter)" in DRIVER
+    and DRIVER.index("!AgxwCompletionCancelDeferred(adapter)")
     < DRIVER.index("AgxwDestroyQueueBackend(adapter);"),
     "adapter lifetime does not initialize/cancel deferred completion safely",
+)
+cancel_start = COMPLETION.index("BOOLEAN AgxwCompletionCancelDeferred(")
+cancel_end = COMPLETION.index("static BOOLEAN AgxwApplicationRingPeek(")
+cancel = COMPLETION[cancel_start:cancel_end]
+require(
+    cancel.index("AgxwCompletionCancelTimerProducers(Adapter)")
+        < cancel.index("KeFlushQueuedDpcs()")
+        < cancel.index("AgxwCompletionWaitHardwarePollWorker(Adapter)")
+    and "AgxwCompletionWaitSchedulerDpc(Adapter)" in cancel
+    and "return FALSE" in cancel,
+    "final removal can free the adapter behind a late timer DPC/work item",
+)
+quiesce_deferred = COMPLETION[
+    COMPLETION.index("static BOOLEAN AgxwCompletionWaitSchedulerDpc(") :
+    COMPLETION.index("static BOOLEAN AgxwApplicationRingPeek(")
+]
+require(
+    "SchedulerDpcActive" in quiesce_deferred
+    and "SchedulerDpcRequestGeneration" in quiesce_deferred
+    and "SchedulerDpcAckGeneration" in quiesce_deferred
+    and "AgxwCompletionWaitHardwarePollWorker(Adapter) &&" in
+        quiesce_deferred
+    and "AgxwCompletionWaitSchedulerDpc(Adapter)" in quiesce_deferred,
+    "StopDevice can cross a queued/active scheduler DPC generation",
 )
 require(
     "AcceptedSubmissionCount" in COMPLETION
@@ -284,16 +653,45 @@ abandon = COMPLETION[
 abandon_order = (
     "AgxwQueueCompletionFailAllLocked(",
     "AgxwQueueCompletionNotificationBeginLocked(",
-    "AgxwQueueCompletionNotificationCommitLocked(",
     "AgxwQueueSubmitBackingRetireTokenLocked(",
+    "AgxwQueueCompletionNotificationCommitLocked(",
+    "InterlockedDecrement(\n            &Adapter->AcceptedSubmissionCount)",
     "agxw_completion_store_init(",
 )
 positions = [abandon.index(token) for token in abandon_order]
 require(
     positions == sorted(positions)
+    and abandon.count("agxw_completion_notification_cancel(") == 2
+    and abandon.index("AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(")
+        < abandon.index("agxw_completion_notification_cancel(")
+        < abandon.index("AgxwQueueSubmitBackingRetireTokenLocked(")
+        < abandon.rindex("agxw_completion_notification_cancel(")
+        < abandon.index("AgxwQueueCompletionNotificationCommitLocked(")
     and "AgxwCompletionSynchronize(" not in abandon
     and "AgxwCompletionNotifyScheduler(" not in abandon,
-    "post-ASC-STOP abandonment notifies or releases ledgers out of order",
+    "post-ASC-STOP abandonment can tear retryable backing from its owner",
+)
+require(
+    "notification.succeeded ? TRUE : FALSE" in abandon
+    and "notification.token, FALSE" not in abandon,
+    "TDR abandonment can rewrite an already-terminal success as failed backing",
+)
+
+# Fail-all changes only hardware-live outcomes.  A success already retired by
+# firmware remains the ordered head and must retain success polarity while a
+# later live token becomes RESET-failed; otherwise idempotent completion retry
+# observes a success/finalized-failure mismatch forever.
+outcomes = [(6, True), (7, None)]
+after_fail_all = [
+    (token, succeeded if succeeded is not None else False)
+    for token, succeeded in outcomes
+]
+finalized = [
+    (token, succeeded) for token, succeeded in after_fail_all
+]
+require(
+    finalized == [(6, True), (7, False)],
+    "reset polarity model rewrote the pre-existing terminal success",
 )
 require(
     "AgxwLegacyNotificationRetainPagingOwned(" in abandon
@@ -330,7 +728,7 @@ require(
     "QueryCurrentFence snapshots before retrying retained completions",
 )
 legacy_retry = COMPLETION[
-    COMPLETION.index("VOID AgxwCompletionRetryLegacyNotification(") :
+    COMPLETION.index("BOOLEAN AgxwCompletionRetryLegacyNotification(") :
     COMPLETION.index("static BOOLEAN AgxwPreemptNotificationEnqueue(")
 ]
 require(
@@ -340,6 +738,36 @@ require(
     and legacy_retry.index("AgxwLegacyNotificationRetainPagingOwned(")
         < legacy_retry.index("AgxwLegacyNotificationTry("),
     "post-TDR retry can leak old nonpaging state or discard paging terminals",
+)
+preempt_retry = COMPLETION[
+    COMPLETION.index("BOOLEAN AgxwCompletionRetryPreemptNotification(") :
+    COMPLETION.index("NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(")
+]
+for retry, label in ((legacy_retry, "legacy"),
+                     (preempt_retry, "preempt")):
+    require(
+        "completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET" in retry
+        and "completed++" in retry
+        and retry.index("DrainOwner, 0")
+            < retry.index("completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET",
+                          retry.index("DrainOwner, 0"))
+            < retry.index("goto drain_owned;")
+        and "return pending;" in retry,
+        f"{label} scheduler drain can run unbounded at DISPATCH_LEVEL",
+    )
+
+# Continuous refill cannot extend one retry invocation past the fixed budget;
+# the residual FIFO is explicitly handed to the next bounded DPC.
+budget = 64
+queued = 256
+completed = 0
+while completed < budget and queued:
+    queued -= 1
+    queued += 1  # adversarial producer refills every consumed entry
+    completed += 1
+require(
+    completed == budget and queued != 0,
+    "continuous-refill model did not stop at the notification budget",
 )
 require(
     "MailboxQuiescing" not in timer_callback and "Stopping" in timer_callback,
@@ -352,8 +780,8 @@ require(
     "Event completion is not reading the driver-owned firmware stamps",
 )
 require(
-    "AgxwCompletionRetryLegacyNotification(adapter);" in DRIVER
-    and "AgxwCompletionRetryPreemptNotification(adapter);" in DRIVER
+    "AgxwCompletionRetryLegacyNotification(adapter)" in DRIVER
+    and "AgxwCompletionRetryPreemptNotification(adapter)" in DRIVER
     and "DxgkCbNotifyDpc(" in DRIVER,
     "DPC does not retry notifications before NotifyDpc",
 )

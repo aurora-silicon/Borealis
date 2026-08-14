@@ -101,6 +101,25 @@ static void test_fixed_refresh_selection(void)
               true, true, true, ASI_DISP_J414S_NATIVE_FPS_16_16,
               NULL) == ASI_DISP_ERR_ARGUMENT,
           "fixed selection rejects NULL output");
+    check(asi_disp_j414s_refresh_from_selected_fps(
+              ASI_DISP_J414S_FALLBACK_FPS_16_16, &refresh) == ASI_DISP_OK &&
+              refresh == ASI_DISP_J414S_FALLBACK_REFRESH_HZ,
+          "selected 60.0 16.16 decodes to effective 60 Hz");
+    check(ASI_DISP_J414S_FALLBACK_FPS_16_16 == UINT32_C(0x003c0000),
+          "selected 60.0 wire timing is exact 0x003c0000");
+    check(asi_disp_j414s_refresh_from_selected_fps(
+              ASI_DISP_J414S_NATIVE_FPS_16_16, &refresh) == ASI_DISP_OK &&
+              refresh == ASI_DISP_J414S_REFRESH_HZ,
+          "selected 120.0 16.16 decodes to effective 120 Hz");
+    check(ASI_DISP_J414S_NATIVE_FPS_16_16 == UINT32_C(0x00780000),
+          "selected 120.0 wire timing is exact 0x00780000");
+    check(asi_disp_j414s_refresh_from_selected_fps(
+              90u << 16, &refresh) == ASI_DISP_ERR_RANGE,
+          "non-fixed selected rate fails closed");
+    check(asi_disp_j414s_refresh_from_selected_fps(
+              ASI_DISP_J414S_FALLBACK_FPS_16_16, NULL) ==
+              ASI_DISP_ERR_ARGUMENT,
+          "selected-rate decoder rejects NULL output");
 
     check(asi_disp_timing_j414s_fixed(
               ASI_DISP_J414S_FALLBACK_REFRESH_HZ, &t) == ASI_DISP_OK,

@@ -45,7 +45,7 @@
     {"name": "class_register_status", "offset": 40, "size": 4, "type": "ntstatus", "doc": "BatteryClassInitializeDevice's own result, before KMDF reported the D0Entry failure."},
     {"name": "poll_thread_status", "offset": 44, "size": 4, "type": "ntstatus", "doc": "PsCreateSystemThread/ObReferenceObjectByHandle result for the poll thread."},
     {"name": "link_open_status", "offset": 48, "size": 4, "type": "ntstatus", "doc": "AppleSmcBatteryLinkOpen. STATUS_DEVICE_DOES_NOT_EXIST means AppleSmcGpio.sys never published GUID_DEVINTERFACE_APPLE_SMC: the transport owner is missing, not this driver."},
-    {"name": "link_query_status", "offset": 52, "size": 4, "type": "ntstatus", "doc": "The last GET_STATUS round trip. STATUS_REVISION_MISMATCH means the installed AppleSmcGpio.sys predates this driver's diagnostic surface."},
+    {"name": "link_query_status", "offset": 52, "size": 4, "type": "ntstatus", "doc": "The last GET_STATUS round trip. STATUS_REVISION_MISMATCH (0xC0000059) means the installed AppleSmcGpio.sys predates this driver's diagnostic surface. STATUS_INVALID_DEVICE_REQUEST (0xC0000010) means GpioClx refused to route the IOCTL and AppleSmcGpio never saw it -- the transport is unreachable by construction on an interface handle, and no battery-side change clears it; see the TRANSPORT_UNROUTABLE flag."},
     {"name": "last_key_info_status", "offset": 56, "size": 4, "type": "ntstatus", "doc": "The last GET_KEY_INFO round trip."},
     {"name": "last_read_key_status", "offset": 60, "size": 4, "type": "ntstatus", "doc": "The last READ_KEY round trip."},
     {"name": "gate_warnings", "offset": 64, "size": 4, "type": "u32", "bitfield": "warnings", "doc": "report->warnings from ntasi_smc_battery_derive()."},
@@ -132,7 +132,8 @@
       "512": "REMAINING_SWAPPED",
       "1024": "TEMPERATURE_VALID",
       "2048": "UNEXPECTED_CRS",
-      "4096": "STALE"
+      "4096": "STALE",
+      "8192": "TRANSPORT_UNROUTABLE"
     },
     "warnings": {
       "1": "NO_CELL_COUNT (fatal)",

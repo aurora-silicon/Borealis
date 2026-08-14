@@ -81,12 +81,12 @@ restart_entry = restart.index("AGXW_TDR_RECOVERY_STAGE_RESTART_ENTRY")
 restart_pending = restart.index("TdrRecoveryRestartStatus")
 restart_first_persist = restart.index("AgxwPersistTdrPagingDiagnostics")
 restart_in_place = restart.index("AgxwRestartInPlaceGpuEpoch")
-restart_retained = restart.index("AgxwRestartRetainedGpuEpoch")
+restart_failstop = restart.rindex("AgxwFinalizeTdrFailStop")
 restart_final_status = restart.rindex("TdrRecoveryRestartStatus")
 restart_final_persist = restart.rindex("AgxwPersistTdrPagingDiagnostics")
 require(
     restart_entry < restart_pending < restart_first_persist < restart_in_place
-    < restart_retained < restart_final_status < restart_final_persist
+    < restart_failstop < restart_final_status < restart_final_persist
     < restart.index("return status;"),
     "RestartFromTimeout does not persist entry and final evidence around helpers",
 )

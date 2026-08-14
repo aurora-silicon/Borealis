@@ -41,6 +41,71 @@
  *   v3 = 256 bytes  (the sys_mem RAM-derivation block, appended 2026-08-01
  *                    after a live boot returned backplane_detail 23 with no
  *                    way to tell WHICH half of the check rejected the size)
+ *  v50 = 2264 bytes (the WiFiCx exposure block, appended 2026-08-14 with
+ *                    0.74.0.0: the negotiated firmware interface versions
+ *                    ("join_ver"/"wlc_ver"/"scan_ver" + the "event_msgs_ext"
+ *                    probe, feature.c:340-408 in the Asahi reference),
+ *                    whether the SET_SSID fallback join was ever taken and
+ *                    with what status, WHICH event-mask framing was written,
+ *                    the adapter-exposure verdict (WiFiCx asked / refused /
+ *                    created, with the NTSTATUS), the chanspecs/nmode/
+ *                    vhtmode/he/rxchain/txchain capability-probe receipts,
+ *                    the per-band decoded 20 MHz channel counts, and the
+ *                    return status of EVERY WifiDeviceSet*Capabilities
+ *                    call -- because "Windows shows no Wi-Fi interface" was
+ *                    unattributable without knowing which of these six
+ *                    steps was the one that never happened)
+ *  v49 = 2176 bytes (the download-route and start-disposition receipts,
+ *                    appended 2026-08-13 with 0.72.0.0: WHICH route carried
+ *                    the firmware download's posted writes (direct BAR2 bulk
+ *                    vs the windowed BAR0 backplane fallback), why the
+ *                    direct route was or was not taken (the per-boot
+ *                    one-word BAR2 decode proof included), how many bytes
+ *                    went out and how long the writes took -- the boot-time
+ *                    stall this version removes was ~750k windowed
+ *                    per-word stores taking many seconds -- plus the
+ *                    hardware layer's own verdict on how the start ended
+ *                    (download failed / firmware up / GET_VERSION timeout /
+ *                    transport alive) and the honest-failure action taken
+ *                    on a GET_VERSION timeout, so a devnode can never again
+ *                    read as OK over a transport that never answered)
+ *  v48 = 2144 bytes (the DMA-index receipts, appended 2026-08-13 with
+ *                    0.71.0.0: the v47 record -- every start gen 209-216 --
+ *                    proved the firmware advertises SHARED_DMA_INDEX
+ *                    (flags 0x78010007 bit16) and consumed NOTHING from a
+ *                    control ring whose indices lived in TCM. 0.71 runs the
+ *                    reference's host-memory indices (pcie.c:1412-1470);
+ *                    this block records the mode decision, the four
+ *                    ringinfo hostaddr IOVAs programmed, and the control
+ *                    ring index triple at GET_VERSION submit and at
+ *                    timeout, so the next boot shows whether the firmware
+ *                    moved them)
+ *  v47 = 2080 bytes (the GET_VERSION control-path receipts, appended
+ *                    2026-08-13 with 0.70.0.0: gen 196 stopped at stage 13
+ *                    STATUS_IO_TIMEOUT with the deepest record ever taken
+ *                    and FOUR live explanations. The response-pool receipt,
+ *                    both mailbox-data directions, every IOCTL_CMPLT's
+ *                    trans id, the control ring's own drain count and the
+ *                    two bare device indices at expiry make the next such
+ *                    record name its cause instead of its candidates)
+ *  v46 = 2000 bytes (the warm-restart receipt, appended 2026-08-08 with
+ *                    0.69.0.0: whether THIS start was the device object's
+ *                    first attach or a re-attach after ReleaseHardware, how
+ *                    many attach-slot SSRESETs have completed on this
+ *                    instance, and the full receipt of the NEW release-time
+ *                    F0-scoped quiesce reset -- the brcmf_pcie_remove()
+ *                    discipline (pcie.c:2977 calls the same
+ *                    brcmf_pcie_reset_device() the attach path uses), so
+ *                    teardown no longer hands the DART mappings back while
+ *                    the firmware can still master DMA into them)
+ *  v45 = 1960 bytes (the attach watchdog-reset receipt, the DAR-selected
+ *                    doorbell registers and the host_cap write, appended
+ *                    2026-08-08 with the 0.68.0.0 fixes: the rev>=65 scoped
+ *                    SSRESET (pcie.c:767-788) replaces a bare watchdog=4
+ *                    that reset NOTHING on this rev-75 ChipCommon, and each
+ *                    of the three corrected decisions now records what was
+ *                    actually programmed, so "not taken" is a value, never
+ *                    an absence)
  *  v44 = 1920 bytes (the random seed, recorded in full, appended 2026-08-06
  *                    after the five-boot diff left the 0x100-byte seed as the
  *                    ONLY host-side input that varies per boot and is absent
@@ -238,7 +303,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 44u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 55u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -777,6 +842,16 @@ enum apple_bcm_wifi_teardown_stage {
     APPLE_BCM_WIFI_TEARDOWN_RELEASE_BUS_RELEASED = 8,
     APPLE_BCM_WIFI_TEARDOWN_RELEASE_UNMAPPED = 9,
     APPLE_BCM_WIFI_TEARDOWN_RELEASE_COMPLETE = 10,
+    /*
+     * APPENDED in v46, so the VALUE is out of sequence ON PURPOSE: it
+     * executes between RELEASE_HW_STOPPED (6) and RELEASE_DART_RELEASED (7).
+     * Renumbering the existing values would silently re-teach every decoder
+     * that already learned 7 = DART_RELEASED, which is the exact bug class
+     * the append-only rule exists to prevent. Stamped after the release-time
+     * F0-scoped quiesce reset has returned (ran, failed, or refused --
+     * release_quiesce_state says which).
+     */
+    APPLE_BCM_WIFI_TEARDOWN_RELEASE_QUIESCED = 11,
 };
 
 /*
@@ -2812,7 +2887,528 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t firmware_seed_state;
     uint32_t reserved44;
     uint32_t firmware_seed_words[64];
+
+    /* ---- Appended in version 45 (2026-08-08). ----
+     *
+     * RECEIPTS FOR THE 0.68.0.0 FIXES. Three corrected decisions -- the
+     * attach watchdog reset, the DAR-selected H2D doorbell registers, and
+     * the host_cap/host_cap2 write -- each get a companion *_state word so
+     * a record can say which branch actually ran and how far it got. Zero
+     * in a *_state field is "control flow never reached the decision",
+     * which is distinct from every bit below; the raw-value fields
+     * (watchdog_ssreset_mask, watchdog_intstatus_pre/post,
+     * watchdog_mailboxint, mailbox_h2d_mb0/1, host_cap_value) are only
+     * meaningful when their companion state bit says they were stamped --
+     * the "not taken" rule that the v39 five-boot diff paid for.
+     *
+     * watchdog_reset_state: the FIX1 receipt
+     * (AppleBcmWifiHwWatchdogReset). The old code took the rev<65 branch
+     * -- a bare watchdog=4 that clears the CC_WD_ENABLE_MASK nibble and
+     * so resets NOTHING on this rev-75 ChipCommon -- and the record could
+     * not say so. Now the branch, the programmed scope mask, both
+     * intstatus samples around the W1C ack, and the post-reset MAILBOXINT
+     * read/ack are all stamped in program order.
+     *
+     * mailbox_select_state: the FIX3/FIX4 receipt. Which H2D doorbell
+     * pair the DAR flag selected (the registers themselves are in
+     * mailbox_h2d_mb0/1) and which mailbox-data transport the firmware
+     * negotiated (control ring 0x23/0x24 vs TCM words + SBMBX).
+     *
+     * host_cap_state: the FIX2 receipt. For shared version >= 6 the value
+     * written is in host_cap_value; SKIPPED_VERSION records the v5 "the
+     * reference never writes it" path as a decision, not a gap.
+     */
+    uint32_t watchdog_reset_state;
+    uint32_t watchdog_ssreset_mask;
+    uint32_t watchdog_intstatus_pre;
+    uint32_t watchdog_intstatus_post;
+    uint32_t watchdog_mailboxint;
+    uint32_t mailbox_select_state;
+    uint32_t mailbox_h2d_mb0;
+    uint32_t mailbox_h2d_mb1;
+    uint32_t host_cap_state;
+    uint32_t host_cap_value;
+
+    /* ---- Appended in version 46 (2026-08-08). ----
+     *
+     * THE WARM-RESTART RECEIPT. A warm devnode restart (pnputil
+     * /restart-device; KMDF ReleaseHardware -> PrepareHardware with no
+     * power cycle) must land the next start on a device the attach SSRESET
+     * can reset from a KNOWN state. Two halves, both of which were
+     * previously invisible:
+     *
+     * ATTACH SIDE. attach_kind says whether THIS start is the device
+     * object's first attach or a re-attach after a prior ReleaseHardware /
+     * PnP retry on the SAME device object. It deliberately claims nothing
+     * about machine warmth across a devnode remove -- the context dies with
+     * the device object; cross-instance warmth is what start_uptime_100ns
+     * (the v31 cold-vs-warm receipt) already answers.
+     * attach_ssreset_count counts attach-slot watchdog resets that ran to
+     * completion on this instance, so "the warm re-attach re-ran the
+     * SSRESET" is a value (>= 2 after one restart cycle), never an
+     * inference from logs.
+     *
+     * RELEASE SIDE. 0.68's teardown left the WLAN firmware RUNNING -- CA7
+     * released, rings armed -- and then handed the DART arena back, so a
+     * still-mastering function 0 could fault against retracted SID-1
+     * mappings until the next attach reset. brcmf_pcie_remove()
+     * (pcie.c:2947-2989) and the .reset bus op brcmf_pcie_reset()
+     * (pcie.c:1704-1736) both end teardown with brcmf_pcie_reset_device()
+     * -- the SAME rev>=65 F0-scoped SSRESET the attach path runs -- so the
+     * device is left quiesced, not merely abandoned. 0.69 does the same,
+     * BEFORE the DART handback, and these fields receipt it. The release
+     * run stamps its OWN receipt words (release_watchdog_*) so it can never
+     * overwrite the attach-time record a post-mortem reads first.
+     * release_quiesce_status is the NTSTATUS of the release-slot reset;
+     * only meaningful when release_quiesce_state carries RESET_RAN or
+     * RESET_FAILED.
+     */
+    uint32_t attach_kind;
+    uint32_t attach_ssreset_count;
+    uint32_t release_quiesce_state;
+    int32_t release_quiesce_status;
+    uint32_t release_watchdog_state;
+    uint32_t release_watchdog_ssreset_mask;
+    uint32_t release_watchdog_intstatus_pre;
+    uint32_t release_watchdog_intstatus_post;
+    uint32_t release_watchdog_mailboxint;
+    /* Explicit tail padding, same rule as reserved42/43: the 8-byte size
+     * multiple is by construction, not compiler charity. */
+    uint32_t reserved46;
+
+    /* ---- Appended in version 47 (2026-08-13). ----
+     *
+     * THE GET_VERSION CONTROL-PATH RECEIPTS. Gen 196 (0.68) reached the
+     * deepest state ever measured -- firmware up, shared v7 parsed, host_cap
+     * 0x1407 written, legacy doorbells selected, host-ready 0xf, datapath
+     * COMPLETE -- and stopped at stage 13 with STATUS_IO_TIMEOUT, a record
+     * that could not separate its four candidate causes. Every question that
+     * timeout raises is now a FIELD:
+     *
+     * RESPONSE BUFFERS. ioctlresp_posted is how many of the 8-deep
+     * IOCTL-response pool (msgbuf.c:85) actually landed on the control ring
+     * at datapath start; ioctlresp_reposted counts post-completion refills
+     * (msgbuf.c:909-911). 0.68 posted ONE response buffer and it aliased
+     * the request buffer; 8/0 on a failing boot now means "the pool was
+     * armed and nothing ever consumed it".
+     *
+     * COMPLETION MATCHING. ioctl_trans_id_sent vs ioctl_cmplt_last_trans_id
+     * (stamped for EVERY IOCTL_CMPLT drained, matched or not), with
+     * ioctl_cmplt_seen / ioctl_cmplt_mismatches counting them, so "the
+     * firmware answered under a different id" stops being invisible.
+     * ioctl_cmplt_last_status is the firmware's own status word from that
+     * last completion.
+     *
+     * THE CONTROL-COMPLETE RING ITSELF. d2h_ctl_msgs_drained counts every
+     * message the drain consumed from that ring, whatever its type;
+     * d2h_ctl_last_msgtype names the newest one. Zero drained with
+     * d2h_ctl_dev_widx_at_timeout moved = host drain fault; both zero =
+     * the firmware produced nothing.
+     *
+     * DEEP SLEEP (mb_via_ctl, the negotiated transport). d2h_mbdata_seen /
+     * d2h_mbdata_last record every D2H mailbox word (0x24 messages or the
+     * TCM dtoh word); h2d_mbdata_sent / h2d_mbdata_last / h2d_mbdata_refused
+     * record our side (DS_ACK 0x2 travels here as a 0x23 message,
+     * pcie.c:925-935, msgbuf.c:1522-1550). All zero = no DS traffic at all,
+     * which retires the "slept through the doorbell after an unacked DS
+     * request" variant.
+     *
+     * THE CONTROL DOORBELL. ctl_doorbell_address / ctl_doorbell_value,
+     * stamped only on the control-submit tail -- the v34 doorbell pair is
+     * overwritten by all 256+ RX-post doorbells and so describes the LAST
+     * bell, not the one GET_VERSION depended on.
+     *
+     * THE TIMEOUT SNAPSHOT. getver_timeout_state receipts the two bare
+     * device-owned indices read back at expiry:
+     * h2d_ctl_dev_ridx_at_timeout (did the firmware CONSUME the submits?)
+     * and d2h_ctl_dev_widx_at_timeout (did it PRODUCE anything?). 0/0 with
+     * both _OK bits and 10+ submits outstanding indicts the submit-side
+     * transport -- and the one submit-side divergence left after the 0.70
+     * audit is TCM ring indices on a firmware that advertises
+     * BRCMF_PCIE_SHARED_DMA_INDEX (flags bit16, measured 0x78010007): the
+     * reference on this firmware runs host-memory indices and takes TCM
+     * only as a malloc-failure fallback (pcie.c:1412-1430).
+     */
+    uint32_t ioctlresp_posted;
+    uint32_t ioctlresp_reposted;
+    uint32_t ioctl_trans_id_sent;
+    uint32_t ioctl_cmplt_seen;
+    uint32_t ioctl_cmplt_last_trans_id;
+    uint32_t ioctl_cmplt_last_status;
+    uint32_t ioctl_cmplt_mismatches;
+    uint32_t d2h_ctl_msgs_drained;
+    uint32_t d2h_ctl_last_msgtype;
+    uint32_t d2h_mbdata_seen;
+    uint32_t d2h_mbdata_last;
+    uint32_t h2d_mbdata_sent;
+    uint32_t h2d_mbdata_last;
+    uint32_t h2d_mbdata_refused;
+    uint32_t ctl_doorbell_address;
+    uint32_t ctl_doorbell_value;
+    uint32_t getver_timeout_state;
+    uint32_t d2h_ctl_dev_widx_at_timeout;
+    uint32_t h2d_ctl_dev_ridx_at_timeout;
+    /* Explicit tail padding, same rule as reserved46. */
+    uint32_t reserved47;
+
+    /* ---- Appended in version 48 (2026-08-13). ----
+     *
+     * THE DMA-INDEX RECEIPTS. The v47 record (every start gen 209-216)
+     * closed the stage-13 case: firmware up, flags 0x78010007 -- bit16
+     * BRCMF_PCIE_SHARED_DMA_INDEX SET, bit20 SHARED_DMA_2B_IDX clear --
+     * GET_VERSION submitted, doorbell 0x140 rung, and the firmware consumed
+     * NOTHING (h2d_ctl_dev_ridx 0 WITH its _OK receipt). On that flag the
+     * reference runs HOST-MEMORY ring indices, TCM only as a malloc-failure
+     * fallback (pcie.c:1412-1470, 1802-1807); this driver ran TCM
+     * unconditionally, so the firmware fetched its indices from host
+     * addresses nobody had programmed. 0.71 implements the DMA-index mode;
+     * this block makes the mode, the programming and both ends of the
+     * GET_VERSION window measurable:
+     *
+     * dma_idx_state    which mode ran and why (MODE_TCM / MODE_DMA, the two
+     *                  fallback causes), whether the four ringinfo hostaddr
+     *                  fields were programmed, and one receipt per sampled
+     *                  index below. Zero = a pre-v48 record or a start that
+     *                  never reached AppleBcmWifiHwInitRings().
+     * dma_idx_sz       the EFFECTIVE per-slot size: 0 in TCM mode, else 2/4
+     *                  (this firmware: 4).
+     * dma_idx_*_iova_lo/hi  the four array addresses programmed into the
+     *                  ringinfo hostaddr fields (h2d_w/h2d_r/d2h_w/d2h_r,
+     *                  ringinfo bytes 20/28/36/44) -- what the firmware was
+     *                  TOLD, so a DART fault log can be matched against it.
+     * dma_idx_*_submit the control-ring triple LATCHED at the first IOCTL
+     *                  submit (GET_VERSION): the H2D write index this host
+     *                  published, the D2H read index it published, and the
+     *                  device-owned D2H write index.
+     * dma_idx_*_timeout the same triple at IOCTL-timeout expiry. submit
+     *                  h2d_w=1 with timeout d2h_w moved = the firmware SAW
+     *                  the submit -- the exact question v47 could only
+     *                  answer for the mode that was wrong.
+     */
+    uint32_t dma_idx_state;
+    uint32_t dma_idx_sz;
+    uint32_t dma_idx_h2d_w_iova_lo;
+    uint32_t dma_idx_h2d_w_iova_hi;
+    uint32_t dma_idx_h2d_r_iova_lo;
+    uint32_t dma_idx_h2d_r_iova_hi;
+    uint32_t dma_idx_d2h_w_iova_lo;
+    uint32_t dma_idx_d2h_w_iova_hi;
+    uint32_t dma_idx_d2h_r_iova_lo;
+    uint32_t dma_idx_d2h_r_iova_hi;
+    uint32_t dma_idx_h2d_ctl_widx_submit;
+    uint32_t dma_idx_d2h_ctl_ridx_submit;
+    uint32_t dma_idx_d2h_ctl_widx_submit;
+    uint32_t dma_idx_h2d_ctl_widx_timeout;
+    uint32_t dma_idx_d2h_ctl_ridx_timeout;
+    uint32_t dma_idx_d2h_ctl_widx_timeout;
+
+    /* ---- Appended in version 49 (2026-08-13). ----
+     *
+     * THE DOWNLOAD ROUTE AND THE START'S OWN VERDICT.
+     *
+     * The boot-time stall: the ~2.27 MB image plus the trailer and the
+     * ~700 KiB clear went to TCM as ~750k individual 32-bit stores through
+     * the 4 KiB BAR0 backplane window -- each store a WRITE_REGISTER_ULONG
+     * with its own barrier, plus a config-space window move (a KMDF
+     * SetBusData/GetBusData round trip) every 4 KiB. Many seconds, all of it
+     * inside the PnP start path. 0.72 replaces the copy-IN with a direct
+     * BAR2 bulk posted-write copy (brcmfmac's own shape: memcpy_toio()
+     * straight over the ioremapped BAR2 at rambase, pcie.c:2064-2065),
+     * bounded by the same pure planner as every other TCM access and taken
+     * only when this boot has proven it safe. Writes are POSTED: an
+     * undecoded target drops them and latches PCI Status, it cannot fault
+     * the CPU -- so the copy needs no read gate; every READ keeps the
+     * two-ended decode gate exactly as before.
+     *
+     * download_route         which mechanism carried the download's writes
+     *                        (enum below). Zero = pre-v49 record or a start
+     *                        that never reached the route decision.
+     * download_route_detail  WHY, bit by bit: the knob, the mapped BAR2, the
+     *                        sys_mem edge, the two-ended gate verdict, and
+     *                        the one-word BAR2 decode probe's receipts
+     *                        (posted write -> config Status -> read-back
+     *                        through the ALREADY-LICENSED window: no
+     *                        faultable step anywhere).
+     * download_bytes         bytes pushed to TCM during the download,
+     *                        whichever route carried them.
+     * download_direct_bytes  the subset that went through the direct BAR2
+     *                        bulk path; download_bytes minus this is what
+     *                        fell back to the windowed route.
+     * download_duration_ms   wall time spent inside the TCM write
+     *                        primitives during the download
+     *                        (KeQueryPerformanceCounter around each bulk
+     *                        write, summed). The before/after comparison
+     *                        this field exists for: windowed ~seconds,
+     *                        direct ~tens of milliseconds.
+     * start_disposition      the HARDWARE layer's verdict on how far this
+     *                        start got (enum below) -- stamped at the
+     *                        decisive exits so the record names the stage
+     *                        the devnode actually ended on even if a layer
+     *                        above misreports it as OK.
+     * start_disposition_status  the NTSTATUS of that verdict.
+     * getver_fail_action     receipt for the honest-failure action on a
+     *                        GET_VERSION verdict: RECORDED is stamped on
+     *                        every failure, MARKED_FAILED only after
+     *                        WdfDeviceSetFailed() was actually called, so
+     *                        "the devnode should not read OK" is a measured
+     *                        claim, never an assumed one.
+     */
+    uint32_t download_route;
+    uint32_t download_route_detail;
+    uint32_t download_bytes;
+    uint32_t download_direct_bytes;
+    uint32_t download_duration_ms;
+    uint32_t start_disposition;
+    int32_t start_disposition_status;
+    uint32_t getver_fail_action;
+
+    /* ---- Appended in version 50 (2026-08-14). ----
+     *
+     * THE WiFiCx EXPOSURE BLOCK. 0.71 proved the transport answers and 0.73
+     * built the versioned fwil builders, and the driver STILL presented no
+     * Wi-Fi interface -- and nothing in the record could say which of the
+     * steps between "transport alive" and "WlanSvc shows a network list"
+     * was the one that never ran. This block makes each one a receipt.
+     *
+     * proto_negotiate_state  APPLE_BCM_WIFI_PROTO_NEG_* flags: which of the
+     *                        one-time interface-version queries
+     *                        (feature.c:340-408 in the Asahi brcmfmac
+     *                        reference) ran, answered, and what rule picked
+     *                        the stored value. Zero = pre-v50 record or a
+     *                        start that never reached negotiation
+     *                        (synthetic transport included).
+     * proto_join_version     the stored "join" struct version. Valid only
+     *                        with ATTEMPTED set; the builders refuse > 1 at
+     *                        use rather than guessing a layout
+     *                        (join_param.c:264-288 refuses the same way).
+     * proto_scan_version     the stored scan-params version (1 or 2 usable;
+     *                        scan_param.c:421-444 also names 3/4, which
+     *                        ScanCore deliberately refuses).
+     * proto_wlc_version      "wlc_ver" reply: major << 16 | minor. Valid
+     *                        only with WLC_VER_OK set.
+     * join_fallback_taken    how many times the version-rejected "join"
+     *                        iovar fell back to direct BRCMF_C_SET_SSID
+     *                        (cfg80211.c:2320-2360 falls back on ANY join
+     *                        error).
+     * join_fallback_status   NTSTATUS of the most recent fallback SET_SSID.
+     * event_mask_form        which "event_msgs" framing was written (enum
+     *                        below): the probe's answer made real.
+     * event_mask_status      NTSTATUS of that write.
+     * adapter_state          how far adapter exposure got (enum below):
+     *                        WiFiCx never asked / refused not-ready / MAC
+     *                        query failed / NetAdapter create-start failed /
+     *                        created. "Never asked" with everything else
+     *                        healthy points at WiFiCx itself -- most
+     *                        plausibly missing capability publication.
+     * adapter_exposure_status  NTSTATUS of the adapter path's failing (or
+     *                        final) step. (adapter_status, the v1 field the
+     *                        ADAPTER_CREATED stage stamps, keeps its name
+     *                        and its meaning.)
+     * chanspecs_status       NTSTATUS of the "chanspecs" iovar GET
+     *                        (cfg80211.c:6985-6987) -- the measured channel
+     *                        list every published band entry derives from.
+     * chanspec_total         the count the firmware's reply claimed.
+     * chanspec_2g/5g/6g      distinct 20 MHz control channels DECODED per
+     *                        band under the GET_VERSION io type; what the
+     *                        band capabilities actually published.
+     * phy_probe_state        APPLE_BCM_WIFI_PHY_PROBE_* flags for the
+     *                        nmode/vhtmode/he/rxchain/txchain queries
+     *                        (cfg80211.c:7494-7523) -- OK bit = the iovar
+     *                        answered; ON bit = it answered non-zero.
+     * bands_published        WIFI_BAND_INFO entries handed to
+     *                        WifiDeviceSetBandCapabilities (0 = nothing
+     *                        published -- the fail-closed outcome).
+     * phys_published         WIFI_PHY_INFO entries handed to
+     *                        WifiDeviceSetPhyCapabilities.
+     * band_caps_status       NTSTATUS of WifiDeviceSetBandCapabilities;
+     *                        STATUS_DEVICE_NOT_READY sentinel = never
+     *                        called.
+     * phy_caps_status        NTSTATUS of WifiDeviceSetPhyCapabilities;
+     *                        same sentinel convention.
+     * device_caps_status     NTSTATUS of WifiDeviceSetDeviceCapabilities at
+     *                        WDI init.
+     * station_caps_status    NTSTATUS of WifiDeviceSetStationCapabilities
+     *                        at WDI init.
+     */
+    uint32_t proto_negotiate_state;
+    uint32_t proto_join_version;
+    uint32_t proto_scan_version;
+    uint32_t proto_wlc_version;
+    uint32_t join_fallback_taken;
+    int32_t join_fallback_status;
+    uint32_t event_mask_form;
+    int32_t event_mask_status;
+    uint32_t adapter_state;
+    int32_t adapter_exposure_status;
+    int32_t chanspecs_status;
+    uint32_t chanspec_total;
+    uint32_t chanspec_2g;
+    uint32_t chanspec_5g;
+    uint32_t chanspec_6g;
+    uint32_t phy_probe_state;
+    uint32_t bands_published;
+    uint32_t phys_published;
+    int32_t band_caps_status;
+    int32_t phy_caps_status;
+    int32_t device_caps_status;
+    int32_t station_caps_status;
+    /*
+     * Version 51 (2026-08-14): CLM regulatory-blob download receipts. The
+     * BCM4388 firmware carries NO built-in regulatory table -- tokara.clmb IS
+     * the regulatory database -- so until it is pushed to the chip via the
+     * "clmload" iovar the "chanspecs" list comes back empty (SUCCESS, count 0)
+     * and WlanSvc surfaces no Wi-Fi interface. These record whether that
+     * download ran and how the firmware received it.
+     */
+    int32_t clm_status;     /* NTSTATUS of AppleBcmWifiHwDownloadClm; sentinel
+                             * STATUS_DEVICE_NOT_READY = never attempted */
+    uint32_t clm_bytes;     /* CLM bytes pushed; valid iff clm_status != sentinel */
+    uint32_t clm_fw_status; /* firmware "clmload_status" read-back; valid iff
+                             * clm_status != sentinel */
+    /*
+     * Version 52 (2026-08-14): WDI command trace. WiFiCx drives the adapter's
+     * post-NetAdapterStart bring-up as a serialized WDI command sequence; a
+     * required command refused with STATUS_NOT_SUPPORTED stalls it, so the
+     * interface never becomes operational and WlanSvc never enumerates it.
+     * These record how far that sequence got and what (if anything) was refused.
+     */
+    uint32_t wdi_commands_seen;
+    uint32_t wdi_commands_refused;
+    uint32_t wdi_last_refused_message_id;
+    uint32_t wdi_indications_sent;
+    uint16_t wdi_ledger[16]; /* first 16 WDI message ids WiFiCx sent, in order */
+    /*
+     * Version 53 (2026-08-14): datapath-queue discriminator. WiFiCx creates the
+     * TX/RX packet queues while bringing the adapter operational after
+     * SET_ADAPTER_CONFIGURATION; whether that step fires distinguishes an
+     * adapter-init failure (queues never created) from a later state-machine
+     * wedge (queues created). Counts the create-callback invocations;
+     * adapter_start_status is the NetAdapterStart NTSTATUS.
+     */
+    uint32_t tx_queue_created;
+    uint32_t rx_queue_created;
+    int32_t adapter_start_status;
+    /*
+     * Version 54 (2026-08-14): event-mask activation receipts. A fixed-length
+     * event_msgs SET was rejected (0xC000009C) in both framings; the driver now
+     * GETs the firmware's own mask, ORs its events in, and writes it back at the
+     * firmware's reported length (read-modify-write, as brcmfmac does).
+     */
+    uint32_t event_mask_get_len;   /* firmware's event_msgs mask length, bytes */
+    int32_t event_mask_get_status; /* NTSTATUS of that GET */
+    /*
+     * Version 55 (2026-08-14): the RAW firmware bcmerror (hw->IoctlStatus) for
+     * each event-activation ioctl, and which framing finally took. 0.84/0.85
+     * saw NTSTATUS 0xC000009C (STATUS_DEVICE_DATA_ERROR) collapse every distinct
+     * firmware rejection -- BADLEN vs BADARG vs UNSUPPORTED -- into one code, and
+     * 0.85 additionally passed the WRONG mask length (64, not the wcc
+     * DIV_ROUND_UP(BRCMF_WCC_E_LAST=213,8)=27). These name the firmware's own
+     * complaint so a persisting failure is attributable in one boot instead of
+     * guessed. event_path: 0=neither took, 1=plain event_msgs, 2=event_msgs_ext.
+     */
+    uint32_t event_get_fw_status;  /* firmware bcmerror of the plain GET */
+    uint32_t event_set_fw_status;  /* firmware bcmerror of the plain SET */
+    uint32_t event_ext_fw_status;  /* firmware bcmerror of the ext SET fallback */
+    uint32_t event_path;           /* which framing succeeded (see above) */
 };
+
+/*
+ * proto_negotiate_state (v50). Flags, not an enum: several hold at once.
+ * The negotiation itself is AppleBcmWifiHwNegotiateProtocolVersions(),
+ * ported from brcmf_feat_attach()'s version block (feature.c:340-408).
+ */
+#define APPLE_BCM_WIFI_PROTO_NEG_ATTEMPTED 0x0001u
+/* "join_ver" answered; proto_join_version is its major (feature.c:363-366). */
+#define APPLE_BCM_WIFI_PROTO_NEG_JOIN_VER_OK 0x0002u
+/* "wlc_ver" answered; proto_wlc_version holds major/minor. */
+#define APPLE_BCM_WIFI_PROTO_NEG_WLC_VER_OK 0x0004u
+/* join version came from the wlc_ver branch rule (14.2/14.4, 16.1+, >= 17
+ * => v1; feature.c:26-35,368-386), not from "join_ver" itself. */
+#define APPLE_BCM_WIFI_PROTO_NEG_JOIN_FROM_WLC 0x0008u
+/* "scan_ver" answered; proto_scan_version is its major (feature.c:393-398). */
+#define APPLE_BCM_WIFI_PROTO_NEG_SCAN_VER_OK 0x0010u
+/* The "event_msgs_ext" int-GET probe succeeded (feature.c:353). */
+#define APPLE_BCM_WIFI_PROTO_NEG_EVENT_MSGS_EXT 0x0020u
+/* The firmware reported a join version the builders refuse (> 1): connects
+ * will be refused by name until a builder for it exists. */
+#define APPLE_BCM_WIFI_PROTO_NEG_JOIN_UNSUPPORTED 0x0040u
+/* The firmware reported a scan version ScanCore refuses (> 2): scans will
+ * be refused by name rather than sent in a guessed layout. */
+#define APPLE_BCM_WIFI_PROTO_NEG_SCAN_UNSUPPORTED 0x0080u
+
+/* event_mask_form (v50): which framing carried the 27-byte event mask. */
+#define APPLE_BCM_WIFI_EVENT_MASK_NOT_SET 0u
+#define APPLE_BCM_WIFI_EVENT_MASK_PLAIN 1u /* "event_msgs" */
+#define APPLE_BCM_WIFI_EVENT_MASK_EXT 2u   /* "event_msgs_ext" (fweh.c:526) */
+
+/* adapter_state (v50): how far EvtWifiDeviceCreateAdapter got. */
+#define APPLE_BCM_WIFI_ADAPTER_NEVER_ASKED 0u
+#define APPLE_BCM_WIFI_ADAPTER_REFUSED_NOT_READY 1u
+#define APPLE_BCM_WIFI_ADAPTER_MAC_QUERY_FAILED 2u
+#define APPLE_BCM_WIFI_ADAPTER_CREATE_FAILED 3u
+#define APPLE_BCM_WIFI_ADAPTER_CREATED 4u
+
+/* phy_probe_state (v50). OK = the iovar answered; ON = non-zero answer. */
+#define APPLE_BCM_WIFI_PHY_PROBE_NMODE_OK 0x0001u
+#define APPLE_BCM_WIFI_PHY_PROBE_NMODE_ON 0x0002u
+#define APPLE_BCM_WIFI_PHY_PROBE_VHTMODE_OK 0x0004u
+#define APPLE_BCM_WIFI_PHY_PROBE_VHTMODE_ON 0x0008u
+#define APPLE_BCM_WIFI_PHY_PROBE_HE_OK 0x0010u
+#define APPLE_BCM_WIFI_PHY_PROBE_HE_ON 0x0020u
+#define APPLE_BCM_WIFI_PHY_PROBE_RXCHAIN_OK 0x0040u
+#define APPLE_BCM_WIFI_PHY_PROBE_TXCHAIN_OK 0x0080u
+#define APPLE_BCM_WIFI_PHY_PROBE_CHANSPECS_OK 0x0100u
+
+/* download_route: which mechanism carried the firmware download's posted
+ * writes. NOT a preference order -- the route is decided once per start, at
+ * download entry, from measured preconditions, and recorded here. */
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_NOT_REACHED 0u
+/* Direct BAR2 bulk posted writes (memcpy_toio-equivalent, pcie.c:2064-2065). */
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DIRECT_BAR2 1u
+/* The windowed BAR0 backplane route -- the pre-0.72 mechanism, kept as the
+ * fallback; download_route_detail says why it was the one used. */
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_BACKPLANE 2u
+/* The TcmBackplaneRoute=0 operator experiment: the BAR2 backend proper,
+ * through TcmInRange()'s own gates, unchanged by 0.72. */
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_BAR2_BACKEND 3u
+
+/* download_route_detail: why the direct route was or was not taken. The
+ * companion-bit rule applies: EVALUATED distinguishes "all clear" from a
+ * pre-v49 record's zero. */
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_EVALUATED 0x1u
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_KNOB_DISABLED 0x2u
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_BAR2_UNMAPPED 0x4u
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_EDGE_MISSING 0x8u
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_GATE_UNPROVEN 0x10u
+/* The one-word BAR2 decode probe's ladder (see TcmDirectProveBar2Decode):
+ * each is set once its step COMPLETED. */
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_PLAN_REFUSED 0x20u
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_STATUS_UNREADABLE 0x40u
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_WRITTEN 0x80u
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_ABORT_LATCHED 0x100u
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_READBACK_MISMATCH 0x200u
+/* THE VERDICT: BAR2 stored a posted word and the licensed window read it
+ * back. Only this arms the direct bulk route. */
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_PROVEN 0x400u
+/* A write issued while the direct route was armed failed the per-access
+ * planner re-check and fell back to the windowed route (e.g. the unsigned
+ * reset vector at TCM+0, which sits below RamBase by design). */
+#define APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PLAN_REFUSED_FALLBACK 0x800u
+
+/* start_disposition: the hardware layer's own record of the stage the start
+ * ended on. Stamped at the decisive exits in AppleBcmWifiHardware.c, so it
+ * survives even if a layer above turns the failure into a started devnode. */
+#define APPLE_BCM_WIFI_START_DISPOSITION_NONE 0u
+#define APPLE_BCM_WIFI_START_DISPOSITION_DOWNLOAD_FAILED 1u
+#define APPLE_BCM_WIFI_START_DISPOSITION_FIRMWARE_UP 2u
+#define APPLE_BCM_WIFI_START_DISPOSITION_GETVER_TIMEOUT 3u
+#define APPLE_BCM_WIFI_START_DISPOSITION_GETVER_FAILED 4u
+#define APPLE_BCM_WIFI_START_DISPOSITION_TRANSPORT_ALIVE 5u
+
+/* getver_fail_action: what the driver DID about a failed GET_VERSION. */
+#define APPLE_BCM_WIFI_GETVER_FAIL_RECORDED 0x1u
+#define APPLE_BCM_WIFI_GETVER_FAIL_MARKED_FAILED 0x2u
+#define APPLE_BCM_WIFI_GETVER_FAIL_NO_DEVICE_HANDLE 0x4u
 
 /* Both ends of the probed range succeeded. PROVEN is set only with both. */
 #define APPLE_BCM_WIFI_TCM_GATE_LOW_PROVEN 0x0200u
@@ -2886,6 +3482,149 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 /* Reached, not advertised, not forced -- so no doorbell was written and the
  * firmware was never told the host is ready. THE SIGNATURE TO LOOK FOR. */
 #define APPLE_BCM_WIFI_HOST_READY_SKIPPED 0x8000u
+
+/*
+ * The attach watchdog reset, receipted (watchdog_reset_state, v45). Zero is
+ * "AppleBcmWifiHwWatchdogReset() never ran". Bits are set in program order,
+ * so the record names the last step that succeeded.
+ */
+#define APPLE_BCM_WIFI_WATCHDOG_ATTEMPTED 0x0001u
+/* The rev>=65 scoped SSRESET branch (pcie.c:767-788) was taken... */
+#define APPLE_BCM_WIFI_WATCHDOG_SSRESET_BRANCH 0x0002u
+/* ...and the scope mask included ALL_FN (PCIe2 rev < 66 only; on this
+ * rev-74 part it is F0-only and this bit stays clear by construction). */
+#define APPLE_BCM_WIFI_WATCHDOG_SSRESET_ALL_FN 0x0004u
+/* The pre-ack CC intstatus sample was taken; watchdog_intstatus_pre is
+ * real, not a zero that was never stamped. */
+#define APPLE_BCM_WIFI_WATCHDOG_INTSTATUS_PRE_READ 0x0008u
+/* The W1C ack of the SSRESET-done bit was written (pcie.c:784-787). */
+#define APPLE_BCM_WIFI_WATCHDOG_SSRESET_ACKED 0x0010u
+/* The post-ack read-only intstatus sample was taken; additive over the
+ * reference, so the record can say whether the W1C took. */
+#define APPLE_BCM_WIFI_WATCHDOG_INTSTATUS_POST_READ 0x0020u
+/* The legacy rev<65 bare watchdog=4 branch was taken instead. */
+#define APPLE_BCM_WIFI_WATCHDOG_LEGACY_BRANCH 0x0040u
+/* The post-reset MAILBOXINT read (pcie.c:2238-2246) completed;
+ * watchdog_mailboxint carries the value. */
+#define APPLE_BCM_WIFI_WATCHDOG_MAILBOXINT_READ 0x0080u
+/* ...and a non-0xffffffff value was written back as the ack. */
+#define APPLE_BCM_WIFI_WATCHDOG_MAILBOXINT_ACKED 0x0100u
+
+/*
+ * attach_kind (v46). Which kind of start THIS record describes, for the
+ * device object it belongs to. Zero is "a pre-0.69 record, or PrepareHardware
+ * never ran". FIRST vs REATTACH is decided from prepare_hardware_count /
+ * release_hardware_count, both per device object -- so REATTACH means "a
+ * KMDF warm restart on this same instance", and a devnode REMOVE between
+ * starts resets it to FIRST by construction (the v31 start_uptime_100ns
+ * receipt is the cross-instance signal).
+ */
+#define APPLE_BCM_WIFI_ATTACH_KIND_FIRST 1u
+#define APPLE_BCM_WIFI_ATTACH_KIND_REATTACH 2u
+
+/*
+ * The release-time F0-scoped quiesce reset, receipted (release_quiesce_state,
+ * v46). Zero is "EvtDeviceReleaseHardware never reached the quiesce" -- a
+ * pre-0.69 record, or a synthetic device. The SKIPPED_* bits are refusals,
+ * each keyed to a precondition the reset's own bus accesses depend on; any of
+ * them means NO device access was issued, which is the fail-closed outcome.
+ * The reset itself is AppleBcmWifiHwWatchdogReset() in its RELEASE slot: the
+ * identical rev>=65 PCIe-F0 SSRESET the attach path runs (pcie.c:767-788,
+ * F0-only scope on this PCIe2 rev-74 part), so Bluetooth's function 1 is
+ * untouched by construction; its program-order receipt goes to
+ * release_watchdog_state so the attach record survives verbatim.
+ */
+#define APPLE_BCM_WIFI_RELEASE_QUIESCE_ATTEMPTED 0x0001u
+/* ChipIdentified was FALSE: identify never completed this start, so the
+ * ChipCommon/PCIe2 addresses the reset writes through were never proven. */
+#define APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_CHIP 0x0002u
+/* BAR0 was already unmapped (PrepareHardware's own unwind ran first; the
+ * framework calls ReleaseHardware a second time after a failed prepare). */
+#define APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BAR0 0x0004u
+/* The BUS_INTERFACE_STANDARD was already released; the windowed backplane
+ * route needs config-space access and must not be re-acquired mid-teardown. */
+#define APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BUS 0x0008u
+/* The release-slot watchdog reset ran to completion... */
+#define APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_RAN 0x0010u
+/* ...or returned a failure; release_quiesce_status says which one, and
+ * release_watchdog_state says how far it got. Teardown continues either way
+ * -- the next attach's own SSRESET is the recovery, exactly as it is for a
+ * state inherited from iBoot on a cold boot. */
+#define APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_FAILED 0x0020u
+
+/*
+ * The H2D doorbell / mailbox-data selection, receipted
+ * (mailbox_select_state, v45). Zero is "shared-info parsing never reached
+ * the selection". The register pair chosen lands in mailbox_h2d_mb0/1.
+ */
+#define APPLE_BCM_WIFI_MB_SELECT_SAMPLED 0x0001u
+/* The firmware's shared flags carried BRCMF_PCIE_SHARED_DAR. */
+#define APPLE_BCM_WIFI_MB_SELECT_DAR 0x0002u
+/* The DAR register pair (0xA20/0xA24) was selected... */
+#define APPLE_BCM_WIFI_MB_SELECT_DAR_REGS 0x0004u
+/* ...or the legacy pair (0x140/0x144) was. Exactly one of these is set
+ * whenever SAMPLED is. */
+#define APPLE_BCM_WIFI_MB_SELECT_LEGACY_REGS 0x0008u
+/* Mailbox data travels as 0x23/0x24 messages on the control rings
+ * (pcie.c:1841-1843: shared v6+ without USE_MAILBOX)... */
+#define APPLE_BCM_WIFI_MB_SELECT_VIA_CTL 0x0010u
+/* ...or as TCM words rung via the SBMBX config write (pcie.c:914-915). */
+#define APPLE_BCM_WIFI_MB_SELECT_TCM_MAILBOX 0x0020u
+
+/*
+ * The host_cap/host_cap2 write into the shared block, receipted
+ * (host_cap_state, v45). Zero is "shared-info parsing never got there".
+ */
+#define APPLE_BCM_WIFI_HOSTCAP_STATE_REACHED 0x0001u
+/* Shared version >= 6, so the reference writes host_cap (pcie.c:1846-1861);
+ * host_cap_value carries what was written. */
+#define APPLE_BCM_WIFI_HOSTCAP_STATE_VERSION_GE6 0x0002u
+/* The host_cap TCM write was accepted... */
+#define APPLE_BCM_WIFI_HOSTCAP_STATE_WRITTEN 0x0004u
+/* ...and so was the host_cap2 = 0 write. */
+#define APPLE_BCM_WIFI_HOSTCAP_STATE_CAP2_WRITTEN 0x0008u
+/* Shared version 5: the reference returns before the v6 features and never
+ * writes host_cap (pcie.c:1834-1836) -- a decision, not a gap. */
+#define APPLE_BCM_WIFI_HOSTCAP_STATE_SKIPPED_VERSION 0x0010u
+/* DS_INBAND_DW (0x2000) was ORed into host_cap by the HostCapDsInbandDw
+ * knob (v47). The reference NEVER sets it (pcie.c:1856 writes DS_NO_OOB_DW
+ * alone), so a record carrying this bit describes an experiment, not
+ * parity. */
+#define APPLE_BCM_WIFI_HOSTCAP_STATE_DS_INBAND_FORCED 0x0020u
+
+/*
+ * The stage-13 timeout's raw control-ring indices (v47), receipted so a
+ * zero index can never be mistaken for a refused TCM read. SAMPLED is set
+ * whenever the timeout block ran; each _OK bit licenses its bare field.
+ */
+#define APPLE_BCM_WIFI_GETVER_TIMEOUT_SAMPLED 0x0001u
+#define APPLE_BCM_WIFI_GETVER_TIMEOUT_D2H_WIDX_OK 0x0002u
+#define APPLE_BCM_WIFI_GETVER_TIMEOUT_H2D_RIDX_OK 0x0004u
+
+/*
+ * dma_idx_state (v48). Zero is "nothing recorded". Exactly one MODE_* bit is
+ * set once AppleBcmWifiHwInitRings() has decided; the FALLBACK_* bits name
+ * WHY a decision on an advertising firmware still landed on TCM (the
+ * reference's own fallback is the alloc one, pcie.c:1418-1419; GEOMETRY is
+ * this driver's refusal of ring counts no layout can be computed from).
+ * HOSTADDR_PROGRAMMED means all eight ringinfo hostaddr words were accepted
+ * by TCM -- MODE_DMA without it never runs (the start fails instead).
+ * The *_SAMPLED bits receipt the two sampling sites; each *_OK bit licenses
+ * its bare index field, companion-bit rule as everywhere else.
+ */
+#define APPLE_BCM_WIFI_DMA_IDX_MODE_TCM 0x00000001u
+#define APPLE_BCM_WIFI_DMA_IDX_MODE_DMA 0x00000002u
+#define APPLE_BCM_WIFI_DMA_IDX_FALLBACK_ALLOC 0x00000004u
+#define APPLE_BCM_WIFI_DMA_IDX_FALLBACK_GEOMETRY 0x00000008u
+#define APPLE_BCM_WIFI_DMA_IDX_HOSTADDR_PROGRAMMED 0x00000010u
+#define APPLE_BCM_WIFI_DMA_IDX_SUBMIT_SAMPLED 0x00000020u
+#define APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_SAMPLED 0x00000040u
+#define APPLE_BCM_WIFI_DMA_IDX_SUBMIT_H2D_W_OK 0x00000100u
+#define APPLE_BCM_WIFI_DMA_IDX_SUBMIT_D2H_R_OK 0x00000200u
+#define APPLE_BCM_WIFI_DMA_IDX_SUBMIT_D2H_W_OK 0x00000400u
+#define APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_H2D_W_OK 0x00000800u
+#define APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_D2H_R_OK 0x00001000u
+#define APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_D2H_W_OK 0x00002000u
 
 /* How many publish sites the record remembers, newest LAST. The history is
  * split across two appended arrays that are read as one sequence; see the
@@ -2969,6 +3708,10 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_ENTRY 16u
 /* A download-entry ladder rung (v43): download_entry_step names the rung. */
 #define APPLE_BCM_WIFI_PUBLISH_SITE_DOWNLOAD_ENTRY_STEP 17u
+/* The GET_VERSION verdict (v49): flushed BEFORE WdfDeviceSetFailed() so the
+ * record survives whatever PnP teardown the failure report triggers. */
+#define APPLE_BCM_WIFI_PUBLISH_SITE_GETVER_VERDICT 18u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_WDI_DISPATCH 19u
 
 /* Ordered. Each is stamped once its step has COMPLETED, so the record names
  * the last thing that finished and the fault is in whatever comes next. */
@@ -3156,8 +3899,179 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1920u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 2360u,
                "ABWT ABI size changed without a version bump");
+/* Version 50 must APPEND at 2176, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        proto_negotiate_state) == 2176u,
+               "version 50 must APPEND at 2176, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        join_fallback_taken) == 2192u,
+               "join_fallback_taken is at 2192");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        adapter_state) == 2208u,
+               "adapter_state is at 2208");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        chanspecs_status) == 2216u,
+               "chanspecs_status is at 2216");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        phy_probe_state) == 2236u,
+               "phy_probe_state is at 2236");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        station_caps_status) == 2260u,
+               "station_caps_status closes the v50 record at 2264");
+/* Version 51 must APPEND at 2264, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        clm_status) == 2264u,
+               "version 51 must APPEND at 2264, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        clm_fw_status) == 2272u,
+               "clm_fw_status closes the v51 fields at 2272");
+/* Version 52 must APPEND at 2276, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        wdi_commands_seen) == 2276u,
+               "version 52 must APPEND at 2276, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        wdi_ledger) == 2292u,
+               "wdi_ledger[16] is at 2292 (v52 fields end at 2324)");
+/* Version 53 must APPEND at 2324, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        tx_queue_created) == 2324u,
+               "version 53 must APPEND at 2324, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        adapter_start_status) == 2332u,
+               "adapter_start_status closes the v53 record at 2336");
+/* Version 54 must APPEND at 2336, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        event_mask_get_len) == 2336u,
+               "version 54 must APPEND at 2336, never insert");
+/* Version 55 must APPEND at 2344, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        event_get_fw_status) == 2344u,
+               "version 55 must APPEND at 2344, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        event_path) == 2356u,
+               "event_path closes the v55 record at 2360");
+/* Version 49 must APPEND at 2144, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        download_route) == 2144u,
+               "version 49 must APPEND at 2144, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        download_route_detail) == 2148u,
+               "download_route_detail is at 2148");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        download_bytes) == 2152u,
+               "download_bytes is at 2152");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        download_direct_bytes) == 2156u,
+               "download_direct_bytes is at 2156");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        download_duration_ms) == 2160u,
+               "download_duration_ms is at 2160");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        start_disposition) == 2164u,
+               "start_disposition is at 2164");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        start_disposition_status) == 2168u,
+               "start_disposition_status is at 2168");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        getver_fail_action) == 2172u,
+               "getver_fail_action closes the v49 record at 2176");
+/* Version 48 must APPEND at 2080, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        dma_idx_state) == 2080u,
+               "version 48 must APPEND at 2080, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        dma_idx_sz) == 2084u,
+               "dma_idx_sz is at 2084");
+/* The four programmed hostaddrs are read as lo/hi pairs by offset. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        dma_idx_h2d_w_iova_lo) == 2088u,
+               "dma_idx_h2d_w_iova_lo is at 2088");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        dma_idx_d2h_r_iova_hi) == 2116u,
+               "dma_idx_d2h_r_iova_hi is at 2116");
+/* The submit/timeout triples are the decision pair; pin both heads. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        dma_idx_h2d_ctl_widx_submit) == 2120u,
+               "dma_idx_h2d_ctl_widx_submit is at 2120");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        dma_idx_h2d_ctl_widx_timeout) == 2132u,
+               "dma_idx_h2d_ctl_widx_timeout is at 2132");
+/* Version 47 must APPEND at 2000, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        ioctlresp_posted) == 2000u,
+               "version 47 must APPEND at 2000, never insert");
+/* The timeout snapshot is the decisive triple; pin it so the decoder's
+ * by-offset read can never drift. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        getver_timeout_state) == 2064u,
+               "getver_timeout_state must sit at 2064");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        d2h_ctl_dev_widx_at_timeout) == 2068u,
+               "d2h_ctl_dev_widx_at_timeout must sit at 2068");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        h2d_ctl_dev_ridx_at_timeout) == 2072u,
+               "h2d_ctl_dev_ridx_at_timeout must sit at 2072");
+/* Version 46 must APPEND at 1960, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        attach_kind) == 1960u,
+               "version 46 must APPEND at 1960, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        attach_ssreset_count) == 1964u,
+               "attach_ssreset_count is at 1964");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        release_quiesce_state) == 1968u,
+               "release_quiesce_state is at 1968");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        release_quiesce_status) == 1972u,
+               "release_quiesce_status is at 1972");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        release_watchdog_state) == 1976u,
+               "release_watchdog_state is at 1976");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        release_watchdog_ssreset_mask) == 1980u,
+               "release_watchdog_ssreset_mask is at 1980");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        release_watchdog_intstatus_pre) == 1984u,
+               "release_watchdog_intstatus_pre is at 1984");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        release_watchdog_intstatus_post) == 1988u,
+               "release_watchdog_intstatus_post is at 1988");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        release_watchdog_mailboxint) == 1992u,
+               "release_watchdog_mailboxint is at 1992");
+/* Version 45 must APPEND at 1920, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        watchdog_reset_state) == 1920u,
+               "version 45 must APPEND at 1920, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        watchdog_ssreset_mask) == 1924u,
+               "watchdog_ssreset_mask is at 1924");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        watchdog_intstatus_pre) == 1928u,
+               "watchdog_intstatus_pre is at 1928");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        watchdog_intstatus_post) == 1932u,
+               "watchdog_intstatus_post is at 1932");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        watchdog_mailboxint) == 1936u,
+               "watchdog_mailboxint is at 1936");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        mailbox_select_state) == 1940u,
+               "mailbox_select_state is at 1940");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        mailbox_h2d_mb0) == 1944u,
+               "mailbox_h2d_mb0 is at 1944");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        mailbox_h2d_mb1) == 1948u,
+               "mailbox_h2d_mb1 is at 1948");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        host_cap_state) == 1952u,
+               "host_cap_state is at 1952");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        host_cap_value) == 1956u,
+               "host_cap_value is at 1956");
 /* Version 44 must APPEND at 1656, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         firmware_seed_state) == 1656u,

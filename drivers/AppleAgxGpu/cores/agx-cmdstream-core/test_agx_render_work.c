@@ -219,7 +219,7 @@ static void setup(struct ntasi_agx_g14x_vertex_config *config,
     config->microsequence_dva = UINT64_C(0x1500001000);
     config->notifier_dva = UINT64_C(0x1500002000);
     config->queue_info_dva = UINT64_C(0x1500003000);
-    config->stats_dva = UINT64_C(0x1500004000);
+    config->stats_dva = UINT64_C(0x1500004004);
     config->timestamps_dva = UINT64_C(0x1500009000);
     config->stamp_dva = UINT64_C(0x150000a000);
     config->fw_stamp_dva = UINT64_C(0x150000a004);
@@ -320,9 +320,11 @@ static void test_vertex_without_timestamps(void)
     check(get_u32le(micro) == 0x22 &&
               get_u64le(micro + 0x14) ==
                   config.work_command_dva + NTASI_AGX_G14X_VTX_REGISTERS &&
+              get_u64le(micro + 0x2c) == config.stats_dva &&
               get_u64le(micro + 0x188) == config.notifier_dva + 0xa8 &&
               get_u32le(micro + 0x194) == 0x02 &&
               get_u32le(micro + 0x198) == 0x23 &&
+              get_u64le(micro + 0x198 + 0x14) == config.stats_dva &&
               get_u32le(micro + 0x198 + 0x6c) ==
                   (uint32_t)(int32_t)-0x198 &&
               get_u32le(micro + 0x21c) == 0x40000018,
@@ -504,7 +506,7 @@ static void setup_fragment(
     config->microsequence_dva = UINT64_C(0x1530001000);
     config->notifier_dva = UINT64_C(0x1530002000);
     config->queue_info_dva = UINT64_C(0x1530003000);
-    config->stats_dva = UINT64_C(0x1530004000);
+    config->stats_dva = UINT64_C(0x1530004008);
     config->timestamps_dva = UINT64_C(0x1530009000);
     config->stamp_dva = UINT64_C(0x153000a000);
     config->fw_stamp_dva = UINT64_C(0x153000a004);
@@ -604,10 +606,12 @@ static void test_fragment_without_timestamps(void)
     check(get_u32le(micro) == 0x24 &&
               get_u64le(micro + 0x14) ==
                   config.work_command_dva + NTASI_AGX_G14X_FRG_REGISTERS &&
+              get_u64le(micro + 0x24) == config.stats_dva &&
               get_u64le(micro + 0x4c) == config.work_command_dva &&
               get_u64le(micro + 0x1ac) == config.notifier_dva + 0xa8 &&
               get_u32le(micro + 0x1b4) == 0x02 &&
               get_u32le(micro + 0x1b8) == 0x25 &&
+              get_u64le(micro + 0x1b8 + 0x34) == config.stats_dva &&
               get_u32le(micro + 0x1b8 + 0x9c) ==
                   (uint32_t)(int32_t)-0x1b8 &&
               get_u32le(micro + 0x26c) == 0x40000018,

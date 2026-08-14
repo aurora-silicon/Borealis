@@ -195,19 +195,19 @@ recovery_relative=${recovery_source#$project_dir/}
 recovery_object=$out/${recovery_relative//\//_}
 recovery_object=${recovery_object%.c}.obj
 recovery_disassembly=$("$objdump" -d --no-show-raw-insn "$recovery_object")
-recovery_clear_offset=$(print -r -- "$recovery_disassembly" |
-    grep -nE 'str[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x20\]' | head -1 |
-    cut -d: -f1)
-recovery_resume_offset=$(print -r -- "$recovery_disassembly" |
-    grep -nE 'str[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x30\]' | head -1 |
-    cut -d: -f1)
-print -r -- "$recovery_disassembly" |
-    grep -qE 'ldr[[:space:]]+x[0-9]+, \[x[0-9]+, #0x10\]' || {
+recovery_clear_offset=$(grep -nE \
+    'str[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x20\]' \
+    <<< "$recovery_disassembly" | sed -n '1s/:.*//p')
+recovery_resume_offset=$(grep -nE \
+    'str[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x30\]' \
+    <<< "$recovery_disassembly" | sed -n '1s/:.*//p')
+grep -E 'ldr[[:space:]]+x[0-9]+, \[x[0-9]+, #0x10\]' \
+    <<< "$recovery_disassembly" >/dev/null || {
     print -u2 "recovery.obj never reads fw_status.halt_count at +0x10"
     exit 3
 }
-print -r -- "$recovery_disassembly" |
-    grep -qE 'ldr[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x20\]' || {
+grep -E 'ldr[[:space:]]+w[0-9a-z]+, \[x[0-9]+, #0x20\]' \
+    <<< "$recovery_disassembly" >/dev/null || {
     print -u2 "recovery.obj never reads fw_status.halted at +0x20"
     exit 3
 }

@@ -46,7 +46,7 @@ static void test_success(void)
     check(header->reserved == 0u, "DMA reserved field is zero");
     check(memcmp(dma + sizeof(*header), command, sizeof(command)) == 0,
           "command bytes are preserved");
-    check(submit->version == AGXW_SUBMIT_PRIVATE_VERSION,
+    check(submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V2,
           "submit ABI version");
     check(submit->struct_size == sizeof(*submit), "submit struct size");
     check(submit->in_sync_count == 0u && submit->out_sync_count == 0u,

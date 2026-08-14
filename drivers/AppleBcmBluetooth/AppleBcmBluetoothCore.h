@@ -42,6 +42,15 @@
 #define APPLE_BCM_BT_CONTROL_MESSAGE_SIZE     0x34u
 #define APPLE_BCM_BT_CONTROL_CREATE_TRANSFER  1u
 #define APPLE_BCM_BT_CONTROL_CREATE_COMPLETION 2u
+/*
+ * BCM4377_CONTROL_MSG_DESTROY_XFER_RING / _DESTROY_COMPLETION_RING,
+ * hci_bcm4377.c:190-191. bcm4377_hci_close() destroys every transfer and
+ * completion ring with these on an orderly stop (:1377-1396); until 0.23.0.0
+ * this driver never sent either, so a warm restart's controller kept twelve
+ * live rings the next instance could neither reuse nor tear down.
+ */
+#define APPLE_BCM_BT_CONTROL_DESTROY_TRANSFER   3u
+#define APPLE_BCM_BT_CONTROL_DESTROY_COMPLETION 4u
 #define APPLE_BCM_BT_TRANSFER_VIRTUAL         (1u << 7)
 /*
  * BCM4377_XFER_RING_FLAG_SYNC, hci_bcm4377.c:273. Set on exactly the two SCO
@@ -187,6 +196,19 @@ typedef struct _APPLE_BCM_BT_CREATE_TRANSFER {
     uint8_t Reserved2[20];
 } APPLE_BCM_BT_CREATE_TRANSFER;
 
+/*
+ * One shape serves both destroy messages: bcm4377_destroy_transfer_ring_msg
+ * (hci_bcm4377.c:286-293) and bcm4377_destroy_completion_ring_msg (:234-241)
+ * are byte-identical apart from msg_type -- msg_type u8, one pad byte, ring_id
+ * LE16, then 48 bytes of padding to the fixed 0x34-byte control message.
+ */
+typedef struct _APPLE_BCM_BT_DESTROY_RING {
+    uint8_t MessageType;
+    uint8_t Reserved0;
+    uint16_t RingId;
+    uint8_t Reserved1[48];
+} APPLE_BCM_BT_DESTROY_RING;
+
 typedef struct _APPLE_BCM_BT_CONTEXT {
     uint16_t Version;
     uint16_t Size;
@@ -263,6 +285,13 @@ void AppleBcmBtBuildCreateTransfer(APPLE_BCM_BT_CREATE_TRANSFER *Message,
                                    uint16_t CompletionRingId,
                                    uint16_t Doorbell, uint16_t FooterBytes,
                                    int VirtualRing, int SyncRing);
+/* bcm4377_destroy_transfer_ring (hci_bcm4377.c:1110-1112) and
+ * bcm4377_destroy_completion_ring (:1020-1022): msg_type plus the ring id,
+ * everything else zero. */
+void AppleBcmBtBuildDestroyTransfer(APPLE_BCM_BT_DESTROY_RING *Message,
+                                    uint16_t RingId);
+void AppleBcmBtBuildDestroyCompletion(APPLE_BCM_BT_DESTROY_RING *Message,
+                                      uint16_t RingId);
 
 /*
  * Physical PCI resource classification. Unlike the synthetic (QEMU) path,
@@ -501,6 +530,22 @@ enum APPLE_BCM_BT_START_PATH {
      * restarted a healthy radio" are different histories.
      */
     AppleBcmBtStartPathWarmUnconfirmed = 3,
+    /*
+     * Windows ours, firmware ALIVE (bootstage 2) and RTI back at 0 -- the one
+     * state only this driver's own orderly teardown produces: 0.23.0.0's
+     * ReleaseHardware destroys every ring by control message (the
+     * bcm4377_hci_close sequence, hci_bcm4377.c:1377-1396) and then writes
+     * RTI_CONTROL = 0. A fresh firmware boot is still impossible
+     * (bcm4377_boot refuses bootstage != 0, :1838-1842) and no
+     * function-scoped reset exists on this part, but the RTI handshake and
+     * ring creation address a firmware that is running with its transport
+     * down -- so the warm start ATTEMPTS them against a fresh context, and
+     * fails closed into the existing refusal if the firmware does not
+     * answer. The reference never re-enters RTI (its probe-time FLR makes
+     * that unnecessary), so this path is an explicitly flagged,
+     * hardware-measured attempt, not reference behaviour.
+     */
+    AppleBcmBtStartPathWarmRtiIdle = 4,
 };
 
 /*
@@ -905,6 +950,89 @@ int AppleBcmBtMaskLeCodedPhyClaim(uint8_t *Data, size_t Length,
                                   uint32_t *RepliesSeen);
 int AppleBcmBtMaskMwsTransportConfigClaim(uint8_t *Data, size_t Length,
                                           uint32_t *RepliesSeen);
+
+/*
+ * THE FOUR LE SCAN CONTROL COMMANDS, NAMED SO THE RECORD CAN SAY WHETHER THE
+ * ADD-A-DEVICE MODAL EVER TRIED TO SCAN AND IN WHICH DIALECT (0.24.0.0).
+ *
+ * The 0.22.0.0 record proved a paradox: the modal fails while the transport is
+ * flawless (commands written == completed, zero timeouts/drops/malformed) and
+ * LeExtAdvReports stays 0 for the whole session. Reports are only produced by
+ * extended scanning, so either BthPort never STARTED a scan when the modal was
+ * clicked -- which moves the fault above this driver -- or it started one and
+ * something about the exchange was wrong in a way no existing counter can see.
+ * The throttled persist could not separate those histories per click. These
+ * opcodes, counted individually and traced through the host-opcode ring,
+ * separate them in ONE capture.
+ *
+ * Linux gates the choice of dialect at hci_core.h:2013-2015 (use_ext_scan:
+ * Supported_Commands octet 37 bits 0x20 AND 0x40) and issues either
+ * HCI_OP_LE_SET_EXT_SCAN_PARAMS/ENABLE (hci_sync.c:3018) or the legacy pair
+ * (hci_sync.c:3013-3037). Windows' equivalent selection has no public source,
+ * which is exactly why it has to be measured.
+ */
+#define APPLE_BCM_BT_HCI_OP_LE_SET_SCAN_PARAM          0x200bu
+#define APPLE_BCM_BT_HCI_OP_LE_SET_SCAN_ENABLE         0x200cu
+#define APPLE_BCM_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS     0x2041u
+#define APPLE_BCM_BT_HCI_OP_LE_SET_EXT_SCAN_ENABLE     0x2042u
+
+/* Mirrored value-for-value by the offline reader; 0 deliberately means "not a
+ * scan command" so a zeroed field can never impersonate one. */
+enum APPLE_BCM_BT_LE_SCAN_OPCODE {
+    AppleBcmBtLeScanOpcodeNone = 0,
+    AppleBcmBtLeScanOpcodeExtParams = 1,   /* 0x2041 */
+    AppleBcmBtLeScanOpcodeExtEnable = 2,   /* 0x2042 */
+    AppleBcmBtLeScanOpcodeLegacyParams = 3,/* 0x200b */
+    AppleBcmBtLeScanOpcodeLegacyEnable = 4,/* 0x200c */
+};
+
+int AppleBcmBtClassifyLeScanOpcode(uint16_t Opcode);
+
+/*
+ * Parse a Command Complete (0x0e) or Command Status (0x0f) for BOTH the
+ * answered opcode and the status byte. AppleBcmBtHciEventCompletedOpcode
+ * deliberately reports only the opcode; the status is what decides whether the
+ * chip ACCEPTED a scan command -- a completion counter alone cannot tell
+ * "completed" from "refused with Unsupported Feature (0x11) / Invalid
+ * Parameters (0x12)", and that distinction is the whole difference between
+ * "the modal's scan ran" and "the chip refused the modal's scan".
+ * Returns nonzero only when both fields were present and parsed.
+ */
+int AppleBcmBtHciCommandCompleteStatus(const uint8_t *Event, size_t Length,
+                                       uint16_t *Opcode, uint8_t *Status);
+
+/*
+ * OPT-IN A/B LEVER: PRESENT THE CONTROLLER AS LEGACY-SCAN-ONLY (0.24.0.0,
+ * default OFF, armed by the LeForceLegacyScan registry DWORD).
+ *
+ * Rationale: quick-settings pairing (legacy LE scanning + classic inquiry)
+ * works on this machine; the Add-a-device modal (the only extended-scanning
+ * surface) does not. If the next capture shows the modal DOES issue
+ * 0x2041/0x2042 and still dies, the decisive follow-up is to take extended
+ * scanning off the table and watch BthPort fall back to the dialect that is
+ * proven working. Every bit cleared here is pinned by the reference, not
+ * guessed from the spec table:
+ *
+ *   - LE_Read_Local_Supported_Features (0x2003) reply, LE_Features byte 1:
+ *     bit 0x10 LE Extended Advertising (HCI_LE_EXT_ADV, hci.h:644, gates
+ *     ext_adv_capable at hci_core.h:2021) and bit 0x20 LE Periodic Advertising
+ *     (HCI_LE_PERIODIC_ADV, hci.h:645; periodic cannot exist without extended,
+ *     so leaving it would be exactly the inconsistent claim this knob exists
+ *     to avoid).
+ *   - Read_Local_Supported_Commands (0x1002) reply, octet 37: bits 0x20/0x40,
+ *     LE Set Extended Scan Parameters/Enable -- the exact two bits
+ *     use_ext_scan() tests (hci_core.h:2013-2015).
+ *
+ * Nothing else is touched: 2M PHY, legacy scan/adv commands and every classic
+ * capability pass through, so the masked controller is a coherent BT5-era
+ * legacy-scanning device rather than a contradiction. Returns nonzero when a
+ * claim was actually cleared; operates on a caller-owned COPY.
+ */
+#define APPLE_BCM_BT_LE_FEATURE_EXT_ADV_BYTE           1u  /* spec bits 12/13 */
+#define APPLE_BCM_BT_LE_FEATURE_EXT_ADV_MASK           0x30u
+#define APPLE_BCM_BT_SUPPORTED_COMMANDS_EXT_SCAN_OCTET 37u
+#define APPLE_BCM_BT_SUPPORTED_COMMANDS_EXT_SCAN_MASK  0x60u
+int AppleBcmBtMaskLeExtendedScanClaims(uint8_t *Data, size_t Length);
 
 /*
  * THE HOST-COMMAND LATENCY HISTOGRAM: eight log2 buckets in milliseconds.

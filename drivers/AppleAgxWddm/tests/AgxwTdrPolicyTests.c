@@ -19,6 +19,14 @@ static void check(bool condition, const char *message)
 int main(void)
 {
     const uint32_t deferred = 13u;
+    const uint32_t all_owners =
+        AGXW_TDR_OWNER_MAILBOX_WORK |
+        AGXW_TDR_OWNER_SUBMISSION_PUBLICATION |
+        AGXW_TDR_OWNER_COMPLETION_NOTIFICATION |
+        AGXW_TDR_OWNER_APPLICATION_COMPLETION |
+        AGXW_TDR_OWNER_LEGACY_SCHEDULER |
+        AGXW_TDR_OWNER_PREEMPT_NOTIFICATION |
+        AGXW_TDR_OWNER_COMPLETION_POLL_WORK;
 
     check(agxw_tdr_reset_disposition_make(1u, 0u, 6u, deferred) ==
               AGXW_TDR_RESET_CONTINUE_READY,
@@ -42,11 +50,36 @@ int main(void)
               AGXW_TDR_RESTART_PUBLISH_READY,
           "Restart does not repeat an already-published halt handshake");
     check(agxw_tdr_restart_disposition_make(0u, 1u) ==
-              AGXW_TDR_RESTART_RETAINED_STOPPED,
-          "Restart skips firmware-halt polling after physical ASC stop");
+              AGXW_TDR_RESTART_FAIL_STOPPED,
+          "Restart fails closed after physical ASC stop");
     check(agxw_tdr_restart_disposition_make(1u, 1u) ==
-              AGXW_TDR_RESTART_PUBLISH_READY,
-          "ready halt/resume proof takes priority over stale stop telemetry");
+              AGXW_TDR_RESTART_FAIL_STOPPED,
+          "physical stop takes priority over stale halt/resume telemetry");
+    check(agxw_tdr_transient_owner_mask_make(
+              0u, 0u, 0u, 0u, 0u, 0u, 0u) == 0u,
+          "an owner-free boundary has an empty mask");
+    check(agxw_tdr_transient_owner_mask_make(
+              1u, 2u, 3u, 4u, 5u, 6u, 7u) == all_owners,
+          "every nonzero owner is represented in the drain mask");
+    check(agxw_tdr_transient_owner_mask_make(
+              1u, 0u, 0u, 0u, 0u, 0u, 0u) ==
+              AGXW_TDR_OWNER_MAILBOX_WORK,
+          "mailbox worker ownership cannot disappear from the mask");
+    check(agxw_tdr_transient_owner_mask_make(
+              0u, 0u, 1u, 0u, 0u, 0u, 0u) ==
+              AGXW_TDR_OWNER_SUBMISSION_PUBLICATION,
+          "submission publication ownership cannot disappear from the mask");
+    check(agxw_tdr_transient_owner_mask_make(
+              0u, 0u, 0u, 1u, 1u, 1u, 1u) ==
+              (AGXW_TDR_OWNER_COMPLETION_NOTIFICATION |
+               AGXW_TDR_OWNER_APPLICATION_COMPLETION |
+               AGXW_TDR_OWNER_LEGACY_SCHEDULER |
+               AGXW_TDR_OWNER_PREEMPT_NOTIFICATION),
+          "all scheduler notification owners share the drain boundary");
+    check(agxw_tdr_transient_owner_mask_make(
+              0u, 1u, 0u, 0u, 0u, 0u, 0u) ==
+              AGXW_TDR_OWNER_COMPLETION_POLL_WORK,
+          "independent completion-poll worker cannot escape TDR drain proof");
 
     if (failures != 0u) {
         fprintf(stderr, "AgxwTdrPolicyTests: %u/%u failed\n",

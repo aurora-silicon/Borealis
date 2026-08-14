@@ -5,9 +5,9 @@
   "header": "drivers/AppleBcmBluetooth/AppleBcmBluetoothTelemetry.h",
   "struct": "APPLE_BCM_BT_TELEMETRY_RECORD",
   "byte_order": "little",
-  "size": 604,
-  "version": 14,
-  "purpose": "The BCM4388 Bluetooth transport's record, written by the driver and read offline from the SSD because the machine this matters on has no usable debugger. Bytes 0-291 describe the START and never change after it. Bytes 292-503 are the v12 RUNTIME block and are re-persisted on a throttled cadence while Bluetooth is in use -- added because on 2026-08-02 the blob was read before and after a pairing attempt and was byte-identical, so a session that stalled for seconds and then succeeded left no evidence at all. Read Stage, then FailPhase, then StartPath; then, for anything about a live session, RuntimePersistCount (must be > 1), InterruptCount, AclFromMappedPoolCount and the EventTrace ring. v14 appends bytes 516-539, the INBOUND-SOURCE block: added on 2026-08-05 because a record could read HciCommandsWritten == HciCommandsCompleted == 143 with zero timeouts, zero drops, zero malformed completions and zero truncations -- a transport with nothing wrong with it -- while the Settings \"Add a device\" modal was the one surface that did not work. Read ExtendedInquiryResults and LeMetaEvents first: those two event codes exist only while that modal is scanning, so both reading 0 after it was opened moves the fault upstream of this driver, and either one rising says the inbound path carried exactly the traffic the modal depends on. v14 also appends bytes 540-595, the HOST-COMMAND LATENCY block, because MaxCommandLatencyUs (336) times only this driver's own bring-up commands and nothing had ever timed the Bluetooth stack's.",
+  "size": 724,
+  "version": 17,
+  "purpose": "The BCM4388 Bluetooth transport's record, written by the driver and read offline from the SSD because the machine this matters on has no usable debugger. Bytes 0-291 describe the START and never change after it. Bytes 292-503 are the v12 RUNTIME block and are re-persisted on a throttled cadence while Bluetooth is in use -- added because on 2026-08-02 the blob was read before and after a pairing attempt and was byte-identical, so a session that stalled for seconds and then succeeded left no evidence at all. Read Stage, then FailPhase, then StartPath; then, for anything about a live session, RuntimePersistCount (must be > 1), InterruptCount, AclFromMappedPoolCount and the EventTrace ring. v14 appends bytes 516-539, the INBOUND-SOURCE block: added on 2026-08-05 because a record could read HciCommandsWritten == HciCommandsCompleted == 143 with zero timeouts, zero drops, zero malformed completions and zero truncations -- a transport with nothing wrong with it -- while the Settings \"Add a device\" modal was the one surface that did not work. Read ExtendedInquiryResults and LeMetaEvents first: those two event codes exist only while that modal is scanning, so both reading 0 after it was opened moves the fault upstream of this driver, and either one rising says the inbound path carried exactly the traffic the modal depends on. v14 also appends bytes 540-595, the HOST-COMMAND LATENCY block, because MaxCommandLatencyUs (336) times only this driver's own bring-up commands and nothing had ever timed the Bluetooth stack's. v15 appends bytes 604-623: the two remaining BCM4388 quirk counters (LE Coded PHY, MWS transport config) and the event-queue eviction counter. v16 appends bytes 624-639, the WARM-RESTART block, added on 2026-08-08 because every warm restart has failed while every cold boot works and the record could not say why: the orderly stop now destroys every negotiated ring by control message (the bcm4377_hci_close sequence) and reads RTI_STATUS back after RTI_CONTROL=0, and the start attempts an RTI-recovery against a running firmware when that readback proved the transport idles. Read the ENDING session's TeardownRtiStatus first (0 = the firmware idles its transport and warm recovery is possible; 2 = it never leaves state 2 without a reset this part does not survive), then the STARTING session's WarmRecoveryOutcome (rti-ready = the running firmware accepted a fresh RTI handshake, the unproven step of the whole path). v17 appends bytes 640-723, the CLICK-VISIBILITY block, added on 2026-08-13 because the 0.22.0.0 Add-a-device captures were undecidable: the modal failed with a flawless transport and LeExtAdvReports=0, and the throttled dirty-gated persist froze PollTicks across captures, so 'the click issued nothing' could not be told apart from 'the record was never rewritten'. Read it in this order after ONE post-click capture: (1) HostOpcodeRingCounter vs the pre-click capture -- unchanged means BthPort issued NOTHING for the click and the failure is upstream of this driver, PROVED (RuntimePersistCount/PollTicks advancing between the two captures is the freshness proof; set TelemetryPersistIntervalMs explicitly, e.g. 250, to arm fast-persist first). (2) HostOpcodeRing, newest at (Counter-1)%24: the exact ordered command tail the click produced. (3) LeExtScanParamCmds/LeExtScanEnableCmds vs LeLegacyScanParamCmds/LeLegacyScanEnableCmds: which scan dialect Windows chose -- the modal is the only extended-scan surface and quick-settings pairing is the proven-working legacy one. (4) LeScanLastCompletionStatus (biased +1): 1 means the chip accepted the scan command, 0x12/0x13 mean it refused with Unsupported Feature/Invalid Parameters -- invisible to the completion counters. (5) LeExtScanLastPhys: Scanning_PHYs of the last 0x2041; bit 0x04 set would prove BthPort asked for Coded PHY despite the 0.22.0.0 strip. LeForceLegacyScanMode/LeExtCapabilityStripped carry the provenance of the opt-in LeForceLegacyScan A/B lever (present the controller as legacy-scan-only so the modal falls back to the proven dialect); both read 0 on a default boot.",
   "registry": {
     "root": "HKLM\\SYSTEM\\CurrentControlSet",
     "key": "Control\\Class\\{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\\<index>",
@@ -1124,6 +1124,209 @@
       "size": 4,
       "type": "u32",
       "doc": "Of those reports, how many actually carried reserved bits (5-7) in Primary_PHY/Secondary_PHY, which 0.21.0.0 discards in place. hci_bcm4377.c:2521 declares .broken_le_ext_adv_report_phy for BCM4388 and :502-505 describes the erratum; Linux discards the bits in its HCI core via HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY (net/bluetooth/hci_event.c:6524-6528), which Windows has no mechanism for. Reports > 0 with Fixups == 0 means the erratum does not fire on this part; Fixups tracking Reports means it fires on every report, which is what the upstream quirk implies -- and in that case every LE advertising report BthPort saw before 0.21.0.0 carried out-of-spec PHY values."
+    },
+    {
+      "name": "LeFeaturesReplies",
+      "offset": 604,
+      "size": 4,
+      "type": "u32",
+      "doc": "LE_Read_Local_Supported_Features (0x2003) Command Completes walked on their way to BthPort. 0 after a radio restart means the stack never re-read the features and the LE-Coded strip below cannot have taken effect yet."
+    },
+    {
+      "name": "LeCodedPhyStripped",
+      "offset": 608,
+      "size": 4,
+      "type": "u32",
+      "doc": "Of those replies, how many actually carried the false LE Coded PHY claim (LE_Features byte 1 bit 0x08) that 0.22.0.0 clears before BthPort reads it -- the HCI_QUIRK_BROKEN_LE_CODED analogue (hci_bcm4377.c:2395-2396; upstream measured pairing 'completely broken' with it honoured on this silicon)."
+    },
+    {
+      "name": "LocalCommandsReplies",
+      "offset": 612,
+      "size": 4,
+      "type": "u32",
+      "doc": "Read_Local_Supported_Commands (0x1002) Command Completes walked on their way to BthPort."
+    },
+    {
+      "name": "MwsSupportStripped",
+      "offset": 616,
+      "size": 4,
+      "type": "u32",
+      "doc": "Of those replies, how many carried the Get_MWS_Transport_Layer_Configuration support claim (octet 30 bit 0x08) that 0.22.0.0 strips -- the HCI_QUIRK_BROKEN_MWS_TRANSPORT_CONFIG analogue (hci_bcm4377.c:2391-2392)."
+    },
+    {
+      "name": "EventOldestEvicted",
+      "offset": 620,
+      "size": 4,
+      "type": "u32",
+      "doc": "Event-queue overflows resolved by evicting the stalest refreshable queued frame instead of refusing the arrival (v15 policy). Every overflow still raises HciEventDropCount; this says which policy resolved it."
+    },
+    {
+      "name": "TeardownRingsAttempted",
+      "offset": 624,
+      "size": 1,
+      "type": "u8",
+      "doc": "DESTROY_XFER_RING/DESTROY_COMPLETION_RING control messages the orderly stop sent (the bcm4377_hci_close teardown, hci_bcm4377.c:1377-1396; added 0.23.0.0). 0 on a session that failed before the transport was up, or on a non-orderly stop: those keep the 0.21.0.0 revoke-only teardown."
+    },
+    {
+      "name": "TeardownRingsDestroyed",
+      "offset": 625,
+      "size": 1,
+      "type": "u8",
+      "doc": "Of those, how many the controller acknowledged. Equal to Attempted with DestroyStatus 0 is a complete hci_close-equivalent teardown; the sequence stops early on a timeout rather than paying it per ring."
+    },
+    {
+      "name": "WarmRecoveryAttempted",
+      "offset": 626,
+      "size": 1,
+      "type": "u8",
+      "doc": "1 when this start classified warm-rti-idle (StartPath 4) and took the RTI-recovery path: no reset, no firmware download, RTI handshake against a fresh context. Set alongside any WarmRecoveryOutcome so 'attempted and got nowhere' can never read as 'never attempted'."
+    },
+    {
+      "name": "WarmRecoveryOutcome",
+      "offset": 627,
+      "size": 1,
+      "type": "u8",
+      "doc": "How far the RTI-recovery attempt got (WarmRecoveryOutcome enum; progress-ordered, furthest wins). rti-ready means a RUNNING firmware re-entered the RTI handshake from idle and acknowledged state 2 on a fresh context -- the step with no reference precedent, measured here. On any earlier value, Stage/LastStatus carry the failure."
+    },
+    {
+      "name": "TeardownDestroyStatus",
+      "offset": 628,
+      "size": 4,
+      "type": "u32",
+      "doc": "NTSTATUS of the first ring-destroy failure, 0 when every destroy was acknowledged. 0xC00000B5 (STATUS_IO_TIMEOUT) is the value that also cut the sequence short."
+    },
+    {
+      "name": "TeardownRtiStatus",
+      "offset": 632,
+      "size": 4,
+      "type": "u32",
+      "doc": "BAR2 RTI_STATUS read back after the teardown wrote RTI_CONTROL = 0 and settled; 0xffffffff = never read. THE decisive observable for warm restarts: 0 means the firmware takes its transport back to idle (the next start can classify warm-rti-idle); 2 means RTI never leaves state 2 without a reset -- and on this part a function reset removes BOTH radios from the bus until PERST, so the warm refusal would be the permanent answer."
+    },
+    {
+      "name": "ResetCapFlrAdvertised",
+      "offset": 636,
+      "size": 1,
+      "type": "u8",
+      "doc": "PCIe Device Capabilities bit 28 (Function Level Reset Capability) from the config snapshot; 0xff = unreadable. Recorded, never acted on. If 0, the measured raw-FLR wedge was a write to a RESERVED bit and Linux's pci_reset_function_locked() never used FLR on this part (pcie_reset_flr probes the bit, pci.c:4402-4415)."
+    },
+    {
+      "name": "ResetCapPmNoSoftReset",
+      "offset": 637,
+      "size": 1,
+      "type": "u8",
+      "doc": "PM capability PMCSR bit 3 (NO_SOFT_RESET); 0xff = no PM capability found/unreadable. 0 is the device's own declaration that D3hot->D0 resets the function internally -- Linux's next reset method after FLR (pci_pm_reset, pci.c:4487-4497) and per-function by construction. Recorded, deliberately NOT implemented: this die already violated one spec scoping guarantee."
+    },
+    {
+      "name": "ReservedV16",
+      "offset": 638,
+      "size": 2,
+      "type": "u16",
+      "doc": "Zero. Pads the v16 block to the 640-byte record size."
+    },
+    {
+      "name": "HostOpcodeRingCounter",
+      "offset": 640,
+      "size": 4,
+      "type": "u32",
+      "doc": "Total HCI commands ever received from BthPort (monotonic, saturating at 0xffffffff). 0 = none. Compare across two captures to decide whether a UI action issued ANY command; pairs with HostOpcodeRing for WHICH. HciHostCommandsWritten can lag this by the commands the transport refused."
+    },
+    {
+      "name": "HostOpcodeRing",
+      "offset": 644,
+      "size": 2,
+      "type": "u16",
+      "doc": "ARRAY of 24 u16 (stride 2, entry i at 644 + i*2): the last 24 HCI command opcodes received from BthPort over IOCTL_BTHX_WRITE_HCI, raw and unbiased, captured at receipt (before transport acceptance, so a refused command is still visible). Order with HostOpcodeRingCounter: newest at (Counter - 1) % 24; slots at and beyond Counter are unwritten zeros while Counter < 24. THE add-a-device decision field: a click that leaves Counter unchanged issued nothing to this driver."
+    },
+    {
+      "name": "LeExtScanParamCmds",
+      "offset": 692,
+      "size": 4,
+      "type": "u32",
+      "doc": "LE_Set_Extended_Scan_Parameters (0x2041) commands received from BthPort. The extended-scan dialect is used by the Add-a-device modal alone; rising here proves the modal reached this driver."
+    },
+    {
+      "name": "LeExtScanEnableCmds",
+      "offset": 696,
+      "size": 4,
+      "type": "u32",
+      "doc": "LE_Set_Extended_Scan_Enable (0x2042) commands received from BthPort."
+    },
+    {
+      "name": "LeLegacyScanParamCmds",
+      "offset": 700,
+      "size": 4,
+      "type": "u32",
+      "doc": "LE_Set_Scan_Parameters (0x200b) commands received from BthPort -- the legacy dialect quick-settings pairing uses and this chip demonstrably serves."
+    },
+    {
+      "name": "LeLegacyScanEnableCmds",
+      "offset": 704,
+      "size": 4,
+      "type": "u32",
+      "doc": "LE_Set_Scan_Enable (0x200c) commands received from BthPort."
+    },
+    {
+      "name": "LeScanLastCompletedOpcode",
+      "offset": 708,
+      "size": 2,
+      "type": "u16",
+      "doc": "Unbiased opcode of the last scan-control command (0x2041/0x2042/0x200b/0x200c) the chip answered; 0 = no scan reply seen this session. Pairs with LeScanLastCompletionStatus."
+    },
+    {
+      "name": "LeScanLastCompletionStatus",
+      "offset": 710,
+      "size": 1,
+      "type": "u8",
+      "doc": "HCI status of that reply, BIASED +1 (0 = no scan reply seen; 1 = spec status 0x00 success; 0x12 = spec 0x11 Unsupported Feature; 0x13 = spec 0x12 Invalid Parameters). The field completion counters cannot supply: a refused scan command still counts as completed everywhere else."
+    },
+    {
+      "name": "LeExtScanLastPhys",
+      "offset": 711,
+      "size": 1,
+      "type": "u8",
+      "doc": "Scanning_PHYs byte of the last 0x2041 received (0 = none seen; a real request always has a bit set). 0x01 = 1M only, the coherent post-strip request. Bit 0x04 set would prove BthPort asked for Coded PHY DESPITE the 0.22.0.0 LE-features strip and reopen the capability audit."
+    },
+    {
+      "name": "LeScanLastEnable",
+      "offset": 712,
+      "size": 1,
+      "type": "u8",
+      "doc": "Enable byte of the last 0x2042/0x200c received, BIASED +1 (0 = none seen; 1 = disable(0); 2 = enable(1)). Distinguishes 'the modal started a scan' from 'something turned scanning off'."
+    },
+    {
+      "name": "PersistFastMode",
+      "offset": 713,
+      "size": 1,
+      "type": "u8",
+      "doc": "1 = TelemetryPersistIntervalMs was EXPLICITLY set on the devnode, so the dirty gate is bypassed and the record is rewritten every elapsed interval -- PollTicks and RuntimePersistCount then advance between ANY two captures, proving freshness. 0 = default dirty-gated behaviour (a frozen record may merely mean nothing was dirty)."
+    },
+    {
+      "name": "PersistIntervalMsEcho",
+      "offset": 714,
+      "size": 2,
+      "type": "u16",
+      "doc": "The persist interval in force, saturating at 0xffff. With PersistFastMode=1 the effective floor is the poll cadence (PollIntervalMs, default 32 ms), because the gate runs once per tick."
+    },
+    {
+      "name": "LeExtCapabilityStripped",
+      "offset": 716,
+      "size": 4,
+      "type": "u32",
+      "doc": "Capability replies actually edited by the LeForceLegacyScan lever (0x2003 features and/or 0x1002 octet 37). Always 0 on a default-configured devnode; nonzero proves the legacy-only presentation reached BthPort on an armed boot."
+    },
+    {
+      "name": "LeForceLegacyScanMode",
+      "offset": 720,
+      "size": 1,
+      "type": "u8",
+      "doc": "Echo of the LeForceLegacyScan REG_DWORD (default 0). 1 = this session presented the controller as legacy-scan-only (extended/periodic advertising masked from LE features, ext-scan command bits masked from octet 37) -- the A/B lever that routes the Add-a-device modal onto the scan dialect quick-settings pairing already proves works."
+    },
+    {
+      "name": "ReservedV17",
+      "offset": 721,
+      "size": 3,
+      "type": "u8",
+      "doc": "Explicit pad; the record is pack(1). Always 0."
     }
   ],
   "enums": {
@@ -1261,7 +1464,8 @@
       "0": "AppleBcmBtTelemetryStartPathNotProbed",
       "1": "AppleBcmBtTelemetryStartPathCold",
       "2": "AppleBcmBtTelemetryStartPathWarmQuiesced",
-      "3": "AppleBcmBtTelemetryStartPathWarmUnconfirmed"
+      "3": "AppleBcmBtTelemetryStartPathWarmUnconfirmed",
+      "4": "AppleBcmBtTelemetryStartPathWarmRtiIdle"
     },
     "StartPathPrecondition": {
       "0": "AppleBcmBtPreconditionNone",
@@ -1298,6 +1502,13 @@
       "1": "AppleBcmBtFrameKindEvent",
       "2": "AppleBcmBtFrameKindAcl",
       "3": "AppleBcmBtFrameKindMalformed"
+    },
+    "WarmRecoveryOutcome": {
+      "0": "AppleBcmBtWarmRecoveryNone",
+      "1": "AppleBcmBtWarmRecoveryAttempted",
+      "2": "AppleBcmBtWarmRecoveryStateChanged",
+      "3": "AppleBcmBtWarmRecoveryHostWindowProgrammed",
+      "4": "AppleBcmBtWarmRecoveryRtiReady"
     }
   },
   "bitfields": {

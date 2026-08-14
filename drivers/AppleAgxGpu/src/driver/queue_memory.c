@@ -570,6 +570,7 @@ AgxkmdQueueMemorySubmissionResources(
     struct ntasi_agx_submission_queue_resources *Out)
 {
     struct ntasi_agx_heap_transaction_allocation *allocation;
+    uint64_t work_stats[NTASI_AGX_QUEUE_PIPE_COUNT];
     PVOID cpu;
     NTSTATUS status;
 
@@ -580,14 +581,20 @@ AgxkmdQueueMemorySubmissionResources(
         !Dev->InitdataGraphReady)
         return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(Out, sizeof(*Out));
+    if (ntasi_agx_initdata_g14x_v13_5_work_stats_addresses(
+            &Dev->InitdataAddresses, work_stats) !=
+        NTASI_AGX_INITDATA_G14X_V13_5_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
     Out->queue_id = Runtime->QueueId;
+    /* AppleAgxGpu's legacy runtime already uses QueueId as its firmware
+     * identity.  WDDM supplies a distinct monotonic ID through the same core
+     * field because its logical ContextId is recyclable. */
+    Out->firmware_queue_id = Runtime->QueueId;
     Out->vm_slot = Runtime->VmId;
     Out->counter_base = Runtime->Counter;
     Out->usc_exec_base = Runtime->UscExecBase;
     Out->tvb_block_count = Runtime->BufferGrowth.current_blocks;
-    Out->stats_dva[0] = Dev->InitdataAddresses.stats_vtx;
-    Out->stats_dva[1] = Dev->InitdataAddresses.stats_frag;
-    Out->stats_dva[2] = Dev->InitdataAddresses.stats_comp;
+    RtlCopyMemory(Out->stats_dva, work_stats, sizeof(work_stats));
 #define GET_DVA(role, pipe, field)                                               \
     do {                                                                          \
         status = AgxkmdQueueMemoryGlobal(                                         \

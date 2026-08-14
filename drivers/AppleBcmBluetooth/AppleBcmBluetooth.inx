@@ -1084,7 +1084,289 @@ Provider = %ProviderName%
 ;
 ; Both the .sys and the record layout changed; the version must move or dism
 ; keeps the old image.
-DriverVer = 08/05/2026,0.21.0.0
+;
+; 0.22.0.0 (2026-08-08): THE ADD-A-DEVICE MODAL, FIXED AT THE SOURCE -- THE TWO
+; UN-PORTED BCM4388 QUIRKS. 0.21.0.0 audited hci_bcm4377.c, proved the LE
+; ext-adv PHY report frames arrive clean, and the modal STILL died. The
+; reference's BCM4388 entry declares THREE host-behaviour quirks
+; (hci_bcm4377.c:2520-2522); 0.21.0.0 ported only broken_le_ext_adv_report_phy.
+; This ports the other two.
+;
+; broken_le_coded (THE MODAL). The chip FALSELY claims LE Coded PHY in
+; LE_Read_Local_Supported_Features (0x2003) -- LE_Features byte 1 bit 0x08.
+; Linux's HCI_QUIRK_BROKEN_LE_CODED makes le_coded_capable() false
+; (hci_core.h:1984-1986, hci.h:642-643) so the host never scans on Coded PHY;
+; upstream commit 41e9cdea9c4a measured that config as "pairing appears to be
+; completely broken" on this silicon. The Add-a-device modal is the ONLY
+; Windows surface that starts LE EXTENDED scanning, so it drives exactly that
+; broken configuration -- which is why it alone failed while Control-Center
+; pairing (classic ACL + plain events, never Coded PHY) always worked. Windows
+; has no quirk mechanism, so AppleBcmBtMaskLeCodedPhyClaim clears the bit in the
+; reply itself, on our own copy, matching both opcode bytes so no other Command
+; Complete is touched, before BthPort reads it. Counted:
+; LeFeaturesReplies (the reply reached the shim) / LeCodedPhyStripped (the chip
+; actually made the claim).
+;
+; broken_mws_transport_config (PARITY). The Get_MWS_Transport_Layer_
+; Configuration support claim in Read_Local_Supported_Commands (0x1002),
+; octet 30 bit 0x08 (hci_core.h:2080, hci_sync.c:4810-4817), is stripped the
+; same way. Init demonstrably survives without it, so this is parity not a
+; blocker; counted LocalCommandsReplies / MwsSupportStripped.
+;
+; EVENT-QUEUE OVERFLOW POLICY. Under an LE-scan flood the arriving frame is
+; preferentially the Command Complete the stack is timing. The event ring now
+; evicts the STALEST refreshable queued frame instead of refusing the arrival;
+; a Command Complete/Status at the queue head is still protected (only then is
+; the arrival refused). Every overflow still loses exactly one frame and still
+; raises HciEventDropCount; EventOldestEvicted records which policy resolved it.
+;
+; TELEMETRY v15, 624 bytes (was v14 / 604): appended strictly after the frozen
+; 604-byte v14 prefix -- LeFeaturesReplies, LeCodedPhyStripped,
+; LocalCommandsReplies, MwsSupportStripped, EventOldestEvicted; every prior
+; offset is frozen and _Static_asserted, host tests updated to the new size.
+;
+; NOT MEASURED: that clearing the LE Coded PHY bit makes BthPort omit Coded PHY
+; from LE extended scan and lets the modal live. It is the exact upstream
+; analogue, cannot harm a conforming consumer, and the counters make the next
+; Add-a-device capture decisive.
+;
+; Both the .sys and the record layout changed; the version must move or dism
+; keeps the old image.
+;
+; 0.23.0.0 (2026-08-08): THE WARM RESTART. TEARDOWN COMPLETED TO THE
+; REFERENCE'S hci_close, AND A MEASURED RTI-RECOVERY PATH IN PLACE OF THE
+; RESET THIS PART DOES NOT SURVIVE.
+;
+; THE STANDING FACTS. Every warm `pnputil /restart-device` has failed
+; (0.11.0.0 0xC000009E, 0.13.0.0 0xC00000A3) and since 0.15.0.0 is refused
+; outright, because the mechanism the reference uses does not exist here:
+; a fresh firmware boot REQUIRES bootstage==0 && RTI_STATUS==0
+; (bcm4377_boot, hci_bcm4377.c:1835-1848 -- both checked, hard -EINVAL), the
+; reference reaches that state ONLY by resetting the function at probe
+; (pci_reset_function_locked, :2316-2321, warn-and-continue), and on this
+; part that reset removes BOTH radios from the bus until PERST (measured
+; from EL2 through physical ECAM; tests/test_apple_bcm_bluetooth_reset_policy
+; .py pins the ban structurally). The reference's teardown, meanwhile, never
+; needs to produce a bootable state at all: bcm4377_hci_close (:1377-1396)
+; only destroys the rings, firmware stays booted, and the next probe's FLR
+; makes it cold. So "complete the teardown" alone can never re-enable
+; bcm4377_boot -- the audit's central finding -- and the two halves below
+; are what remains that is BOTH reference-shaped AND function-scoped.
+;
+; 1. THE STOP PATH NOW RUNS THE hci_close TEARDOWN. On an orderly physical
+;    ReleaseHardware, with the transport still whole, every negotiated ring
+;    is destroyed by control message in the reference's exact order
+;    (DESTROY_XFER_RING=3 / DESTROY_COMPLETION_RING=4, :190-191; senders
+;    :1104-1122 and :1014-1033; order :1383-1393): ACL, SCO and HCI transfer
+;    rings, then completion rings 4,3,2,1. The control rings stay, as
+;    upstream's do -- they came from the RTI context and they carry these
+;    very messages. Failure policy follows :1027-1029 ("warns and continues")
+;    for a refusal but STOPS on a timeout, because a controller that has
+;    stopped answering will not answer nine more times and an orderly stop
+;    must not stall ten seconds proving it. 0.21.0.0's revoke-only teardown
+;    is UNCHANGED on every failure path, and the revoke still runs after the
+;    destroys either way. New record fields: TeardownRingsAttempted/
+;    Destroyed/DestroyStatus.
+;
+; 2. THE ONE UNREAD OBSERVABLE IS NOW READ. The 0.21.0.0 teardown writes
+;    RTI_CONTROL = 0 and nothing had ever measured what that does to
+;    RTI_STATUS. One gated BAR2 read after the settle now records it
+;    (TeardownRtiStatus, 0xffffffff = unread), persisted with the ending
+;    session's record. This is the decisive bit for the whole feature: 0
+;    means the firmware takes its transport back to idle; 2 means RTI never
+;    leaves state 2 without the reset this part does not survive, and the
+;    warm refusal is the permanent answer.
+;
+; 3. WARM-RTI-IDLE, THE MEASURED RECOVERY ATTEMPT. A new start-path class
+;    (StartPath=4): vendor windows ours, bootstage 2, RTI_STATUS 0 -- the
+;    state only the completed teardown of item 1 produces. On it the start
+;    proceeds WITHOUT any reset and WITHOUT a firmware download: phase 2
+;    re-verifies 2/0 at the controller, reopens the host DMA window exactly
+;    as bcm4377_boot does (:1865-1868), skips FW_LO/HI/SIZE and the
+;    FW_DOORBELL entirely (ringing a boot doorbell into executing firmware
+;    has no reference precedent and bcm4377_boot's own gate forbids the
+;    state), and then runs the ordinary RTI 0->1->2 handshake and ring
+;    creation against a FRESH converged-IPC context whose every address is
+;    in THIS instance's DART arena -- no retracted IOVA is ever handed to
+;    the bus master, which is what made adoption unacceptable in 0.14.0.0.
+;    STATED PLAINLY AS THE FLAG IT IS: the reference never re-enters RTI
+;    from idle (its probe FLR makes that unnecessary), so whether Broadcom's
+;    firmware re-latches a new context at the next handshake is a HYPOTHESIS
+;    THIS PATH MEASURES. Every step is bounded by the existing timeouts,
+;    every write is to fn1's own BAR0/BAR2 transport registers (nothing here
+;    can address fn0/Wi-Fi), and a firmware that does not answer fails the
+;    start exactly where the pre-0.23 refusal did, with the radio no more
+;    dead than the teardown already left it. WarmRecoveryAttempted/Outcome
+;    (none/attempted/state-changed/host-window-programmed/rti-ready) record
+;    how far it got. Every 0.15.0.0 refusal is untouched: warm-quiesced and
+;    warm-unconfirmed still refuse without AllowFunctionLevelReset=1, the
+;    FLR ban and its default-deny gate stand, and warm-rti-idle itself
+;    destroys nothing before the point of no return because it has no
+;    destructive step at all.
+;
+; 4. THE RESET-CAPABILITY FACTS ARE ON THE RECORD. From the config snapshot
+;    the reset path already takes (zero new bus traffic, nothing issued):
+;    ResetCapFlrAdvertised = PCIe DevCap bit 28 -- if 0, the measured FLR
+;    wedge was a write to a RESERVED bit and Linux never used FLR on this
+;    part (pcie_reset_flr probes the bit, pci.c:4402-4415); and
+;    ResetCapPmNoSoftReset = PM PMCSR bit 3 -- 0 is the device's own
+;    declaration that D3hot->D0 resets the function internally, Linux's
+;    next method after FLR (pci_pm_reset, pci.c:4487-4497, order at
+;    :5091-5098). DELIBERATELY NOT IMPLEMENTED: a PM reset is per-function
+;    by construction, but this die has already violated one spec scoping
+;    guarantee, so the record carries the facts and the decision waits for
+;    the RTI-recovery measurement.
+;
+; 5. TELEMETRY v16, 640 bytes (was v15 / 624): appended strictly after the
+;    frozen 624-byte v15 prefix -- TeardownRingsAttempted(624)/Destroyed(625),
+;    WarmRecoveryAttempted(626)/Outcome(627), TeardownDestroyStatus(628),
+;    TeardownRtiStatus(632), ResetCapFlrAdvertised(636)/PmNoSoftReset(637),
+;    reserved pad to 640. Unread sentinels are 0xffffffff/0xff, set at Init,
+;    so a zeroed field can never impersonate the load-bearing real values
+;    (RTI 0, capability-bit 0). Every prior offset is frozen and
+;    _Static_asserted; host tests and the layout sidecar updated -- the
+;    sidecar had silently stayed at v14/604 through 0.22.0.0 and now carries
+;    the v15 fields it was missing as well.
+;
+; HOW TO READ THE NEXT WARM RESTART, IN ONE LINE: the ENDING session's
+; record answers item 2 (TeardownRtiStatus 0 or 2), and the STARTING
+; session's answers item 3 (StartPath 4? WarmRecoveryOutcome rti-ready, or
+; where it stopped) -- one restart decides the hypothesis either way.
+;
+; Both the .sys and the record layout changed; the version must move or dism
+; keeps the old image.
+;
+; 0.24.0.0 (2026-08-13): THE ADD-A-DEVICE MODAL, ROUND THREE. THE CAPABILITY
+; AUDIT CLOSES THREE HYPOTHESES ON THE REFERENCE'S EVIDENCE, THE CLICK BECOMES
+; VISIBLE IN ONE CAPTURE, AND THE ONE REMAINING IN-DRIVER LEVER IS ARMED
+; BEHIND A KNOB.
+;
+; THE STANDING FACTS, from the 0.22.0.0 hardware session: the modal still
+; fails with all three quirk strips FIRED (LeCodedPhyStripped=1,
+; MwsSupportStripped=1) and the transport FLAWLESS -- Stage 21,
+; Written==Completed (171, then 202 after Settings home), zero timeouts,
+; drops, malformed, truncated, mismatched. LeExtAdvReports=0 for every
+; session: no extended-adv report has EVER reached this driver, so extended
+; scanning has never verifiably STARTED. Settings HOME issues ~15 commands,
+; all complete; the Add-a-device CLICK produced no observable driver activity
+; -- but that observation was NOT provable, because the runtime block
+; re-persists only when dirty and on a throttle, and PollTicks was frozen
+; across the captures. The click could not be resolved into "BthPort issued
+; scan commands that went wrong" versus "BthPort issued nothing and the modal
+; died above this driver". That undecidability, not any new defect, is what
+; this version removes.
+;
+; 1. THE CAPABILITY AUDIT, AGAINST THE LINUX CORE'S OWN GATES. The suspicion
+;    was that 0.22.0.0's Coded strip created an INCONSISTENT capability set
+;    -- Coded gone from le_features[1] while Coded-dependent claims survive
+;    elsewhere -- and BthPort chokes on the contradiction. The reference says
+;    otherwise, in three findings:
+;
+;    (a) THE 0.22.0.0 STRIP IS EXACTLY THE UPSTREAM-EFFECTIVE CONFIGURATION.
+;    HCI_QUIRK_BROKEN_LE_CODED touches NOTHING but le_coded_capable()
+;    (hci_core.h:1984-1986): the quirked host still runs EXTENDED scanning --
+;    use_ext_scan() gates only on Supported_Commands octet 37 bits 0x20/0x40
+;    (hci_core.h:2013-2015) -- and simply omits LE_SCAN_PHY_CODED from the
+;    scanning PHYs (hci_sync.c:2988-3001) and from the default PHYs
+;    (hci_sync.c:4926-4936). The chip's supported-commands, supported-states
+;    and every other Coded-adjacent claim pass through UNTOUCHED upstream, on
+;    silicon where this demonstrably works. A host that cannot tolerate
+;    "feature masked, dependent commands still advertised" could not run the
+;    reference stack either; the strip is Windows-consistent as shipped, and
+;    no additional always-on strip is defensible from the evidence.
+;
+;    (b) THE BTHX DDI HAS NO CAPABILITY OR INDICATION SURFACE TO GET WRONG.
+;    bthxddi.h (WDK 26100) is five IOCTLs; BTHX_CAPABILITIES is
+;    MaxAclTransferInSize/ScoSupport/MaxScoChannels/Idle/Wake -- no LE
+;    fields, no event-indication contract, nothing BthPort could be waiting
+;    on that this driver never raises. Every LE capability BthPort knows, it
+;    learned over HCI through WRITE/READ_HCI, and the record proves those
+;    flow perfectly. Hypothesis 2 is closed on the header's evidence.
+;
+;    (c) THE VENDOR SETUP IS AT PARITY. bcm4377_hci_setup (hci_bcm4377.c:
+;    1444-1467) is send_calibration + send_ptb + check_bdaddr, nothing else;
+;    hci_bcm4377.c never touches btbcm.c (that file serves the UART/USB
+;    parts), so there is no patchram or vendor LE configuration a healthy
+;    controller gets that this driver skips. Calibration and PTB are pushed
+;    on every boot (before HCI_Reset, the documented deliberate divergence);
+;    the BD_ADDR placeholder check is ported. Hypothesis 4 is closed.
+;
+;    WHAT THE AUDIT CANNOT CLOSE: what BthPort DOES with a correct
+;    presentation. Windows' gate for choosing extended vs legacy scanning has
+;    no public source. That is a measurement, not an argument -- item 2.
+;
+; 2. TELEMETRY v17, 724 bytes (was v16 / 640): THE CLICK-VISIBILITY BLOCK,
+;    appended strictly after the frozen 640-byte v16 prefix, every prior
+;    offset _Static_asserted, host tests and the layout sidecar updated.
+;
+;    * THE HOST-OPCODE RING: the last 24 command opcodes BthPort issued over
+;      IOCTL_BTHX_WRITE_HCI, raw and in order, with a monotonic counter --
+;      captured at RECEIPT, before transport acceptance, under the
+;      InterruptLock the send-note path already takes. One capture after a
+;      click answers "did it issue ANYTHING, and what exactly" -- the
+;      question three versions of counters could not.
+;    * THE SCAN DIALECT, BY NAME: dedicated counters for 0x2041/0x2042
+;      (extended) and 0x200b/0x200c (legacy), plus the last 0x2041's
+;      Scanning_PHYs byte (0x04 set would prove BthPort selects Coded PHY
+;      from something other than the stripped features reply), the last
+;      enable byte, and -- the field completions cannot supply -- the STATUS
+;      of the last scan-command reply, biased +1, because a chip that
+;      REFUSES a scan command still counts as "completed" everywhere else.
+;    * FAST-PERSIST, PROVEN IN THE RECORD: TelemetryPersistIntervalMs was
+;      already registry-read (default 1000) but the re-persist was gated on
+;      RuntimeDirty, which nothing on the WRITE path ever raised -- so a
+;      session where the click wrote nothing (or wrote a command that was
+;      never answered) never refreshed the record, which is precisely why
+;      PollTicks froze. Now: an EXPLICITLY configured interval bypasses the
+;      dirty gate outright (every elapsed interval persists, effective floor
+;      = the 32 ms poll tick), host commands raise the dirty flag at receipt,
+;      and the record echoes PersistFastMode + the interval in force so a
+;      capture proves its own freshness. HOW TO ARM IT: set
+;      TelemetryPersistIntervalMs=250 (REG_DWORD, PLUGPLAY_REGKEY_DRIVER --
+;      the devnode's Device Parameters key) before the diagnostic cold boot;
+;      RuntimePersistCount and PollTicks then advance between any two
+;      captures, and a post-click capture is at most ~0.3 s stale. Default
+;      (value absent) behaviour is byte-identical to 0.23.0.0.
+;
+;    HOW TO READ THE NEXT CLICK, IN ONE LINE: HostOpcodeRingCounter unchanged
+;    across the click = BthPort issued NOTHING and the failure is PROVED to
+;    live above this driver (SystemSettings / DeviceAssociationService /
+;    BthPort policy -- consistent with the 0.21.0.0 WER evidence: XAML hangs
+;    with not one Bluetooth module loaded); counter advanced = the ring names
+;    the commands, the dialect counters name the scan type, and the status
+;    field says whether the chip accepted it.
+;
+; 3. LeForceLegacyScan (REG_DWORD, DEFAULT 0): THE ONE REMAINING IN-DRIVER
+;    LEVER, SHIPPED DISARMED. Quick-settings pairing -- legacy scanning --
+;    works; the modal -- extended scanning -- fails. If the next capture
+;    shows the modal DOES scan extended and still dies, the decisive A/B is
+;    to take extended scanning off the table. When armed, the capability
+;    replies are masked to a COHERENT legacy-only presentation, every bit
+;    pinned by the reference, not the spec table: LE features byte 1 bits
+;    0x10/0x20 (HCI_LE_EXT_ADV / HCI_LE_PERIODIC_ADV, hci.h:644-645 --
+;    periodic cannot outlive extended) cleared from the 0x2003 reply, and
+;    octet 37 bits 0x20/0x40 (the exact pair use_ext_scan() tests) cleared
+;    from the 0x1002 reply. Nothing else moves: 2M PHY, legacy scan/adv and
+;    every classic claim pass through, so the masked controller is a coherent
+;    BT5 legacy-scanning device, not a new contradiction. Counted
+;    (LeExtCapabilityStripped) and echoed (LeForceLegacyScanMode) so an armed
+;    capture carries its own provenance. NOT default because the measured
+;    evidence leans ABOVE-DRIVER: arming it by default would degrade a
+;    working presentation to chase a fault the record has not yet located.
+;
+; STILL UNPROVEN: the root cause. The honest reading of the existing evidence
+; -- zero extended-adv reports ever, a clean transport, ~15 completed
+; commands for Settings home vs nothing observable for the click, and two
+; MoAppHang WER reports for SystemSettings with no Bluetooth module in the
+; faulting process -- is that the modal most likely dies ABOVE this driver
+; before BthPort is ever asked to scan. v17 makes that a one-capture proof
+; instead of a lean; the ring buffer makes the opposite outcome equally
+; provable; and the knob is staged for the only in-driver follow-up either
+; outcome could still demand.
+;
+; Both the .sys and the record layout changed; the version must move or dism
+; keeps the old image.
+DriverVer = 08/13/2026,0.24.0.0
 CatalogFile = AppleBcmBluetooth.cat
 PnpLockdown = 1
 

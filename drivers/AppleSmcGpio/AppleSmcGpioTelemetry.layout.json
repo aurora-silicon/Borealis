@@ -63,7 +63,7 @@
     {"name": "pin_writes", "offset": 132, "size": 4, "type": "u32", "doc": "Reset-line writes actually performed for AppleMtpHid."},
     {"name": "first_key_read", "offset": 136, "size": 4, "type": "char4", "doc": "The 4CC of the first key ever read successfully, not NUL-terminated. All zero means no key has ever been read."},
     {"name": "first_key_bytes", "offset": 140, "size": 4, "type": "u32", "doc": "The first four payload bytes of that read, in the order the SMC returned them."},
-    {"name": "reserved0", "offset": 144, "size": 4, "type": "u32", "doc": "Explicit tail padding, so no decoder has to guess at implicit padding."},
+    {"name": "diag_preprocess_served", "offset": 144, "size": 4, "type": "u32", "doc": "Diagnostic calls serviced by the WDM DEVICE_CONTROL preprocess (the battery transport's delivery path) rather than GpioClx's connection-handle dispatch. Claimed from the reserved0 tail-padding slot; a build without the preprocess reports zero here, which is byte-identical to the old guaranteed-zero padding."},
     {"name": "reserved1", "offset": 148, "size": 4, "type": "u32", "doc": "Explicit tail padding."}
   ],
   "enums": {
@@ -91,7 +91,8 @@
       "128": "KEY_READ_OBSERVED",
       "256": "PINS_CONNECTED",
       "512": "PIN_WRITTEN",
-      "1024": "PIN_REFUSED"
+      "1024": "PIN_REFUSED",
+      "2048": "DIAG_PREPROCESS"
     }
   }
 }

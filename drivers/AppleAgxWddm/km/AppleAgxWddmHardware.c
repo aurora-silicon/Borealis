@@ -49,7 +49,11 @@ static int32_t AgxwAcquireResourceContract(void *Context)
     DXGK_DEVICE_INFO device_info;
     struct agxw_resource_inventory inventory;
     PCM_PARTIAL_RESOURCE_DESCRIPTOR interrupt_resource = NULL;
+    uint32_t display_interrupts[ASI_DISP_DCP_INTERRUPT_COUNT] = { 0 };
+    size_t display_interrupt_count = 0;
     PCM_RESOURCE_LIST translated;
+    struct ntasi_agx_resource_range backing_pool;
+    BOOLEAN backing_pool_present = FALSE;
     uint32_t ordinal = 0;
     ULONG full_index;
     NTSTATUS status;
@@ -64,6 +68,7 @@ static int32_t AgxwAcquireResourceContract(void *Context)
     }
 
     RtlZeroMemory(&device_info, sizeof(device_info));
+    RtlZeroMemory(&backing_pool, sizeof(backing_pool));
     agxw_resource_inventory_init(&inventory);
     status = adapter->DxgkInterface.DxgkCbGetDeviceInformation(
         adapter->DxgkInterface.DeviceHandle, &device_info);
@@ -99,14 +104,29 @@ static int32_t AgxwAcquireResourceContract(void *Context)
                 kind = AGXW_RESOURCE_DESCRIPTOR_MEMORY;
                 start = (uint64_t)descriptor->u.Memory.Start.QuadPart;
                 length = descriptor->u.Memory.Length;
+                if (inventory.memory_count ==
+                    AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX) {
+                    backing_pool.start = start;
+                    backing_pool.length = length;
+                    backing_pool_present = TRUE;
+                }
             } else if (descriptor->Type == CmResourceTypeInterrupt) {
                 kind = AGXW_RESOURCE_DESCRIPTOR_INTERRUPT;
                 if (interrupt_resource == NULL) {
+                    /* First vector is the AGX mailbox doorbell. */
                     interrupt_resource = descriptor;
+                } else if (display_interrupt_count <
+                           ARRAYSIZE(display_interrupts)) {
+                    /* Everything after it is the candidate DCP set. */
+                    display_interrupts[display_interrupt_count++] =
+                        (uint32_t)descriptor->u.Interrupt.Vector;
+                } else {
+                    return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
                 }
             }
             result = agxw_resource_inventory_add(
-                &inventory, kind, ordinal, start, length);
+                &inventory, kind, ordinal, start, length,
+                descriptor->Flags);
             if (result != AGXW_RESOURCES_OK) {
                 return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
             }
@@ -114,8 +134,12 @@ static int32_t AgxwAcquireResourceContract(void *Context)
         }
     }
 
-    result = agxw_resource_inventory_finalize(&inventory);
-    if (result != AGXW_RESOURCES_OK || interrupt_resource == NULL) {
+    result = agxw_resource_inventory_finalize(
+        &inventory, display_interrupts, display_interrupt_count);
+    if (result != AGXW_RESOURCES_OK || interrupt_resource == NULL ||
+        !backing_pool_present ||
+        backing_pool.length !=
+            AGXW_BACKING_POOL_V1_RESERVATION_SIZE) {
         return (int32_t)STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     for (full_index = 0; full_index < NTASI_AGX_RESOURCE_COUNT;
@@ -127,6 +151,7 @@ static int32_t AgxwAcquireResourceContract(void *Context)
 
     adapter->DeviceInfo = device_info;
     adapter->ResourceInventory = inventory;
+    adapter->BackingPoolResource = backing_pool;
     adapter->InterruptResource = interrupt_resource;
     adapter->ResourceContract = &adapter->ResourceInventory;
     adapter->ResourceContractValid = TRUE;
@@ -239,6 +264,35 @@ static int32_t AgxwAcquireCarveoutContract(void *Context)
             (unsigned long long)conflict.start,
             (unsigned long long)conflict.length);
     }
+    if (NT_SUCCESS(status)) {
+        const struct ntasi_agx_resource_range *range =
+            &adapter->BackingPoolResource;
+        struct ntasi_agx_carveout_range carveout;
+        struct ntasi_agx_carveout_conflict conflict;
+        enum ntasi_agx_carveout_verdict verdict;
+        int result;
+
+        carveout.start = range->start;
+        carveout.length = range->length;
+        RtlZeroMemory(&conflict, sizeof(conflict));
+        result = ntasi_agx_carveout_classify(
+            &carveout, os_list, os_count, &verdict, &conflict);
+        if (result != NTASI_AGX_CARVEOUT_OK) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        } else if (!ntasi_agx_carveout_verdict_is_safe(verdict)) {
+            unsafe_count++;
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                "AppleAgxWddm: carveout gpu-backing-pool "
+                "[0x%llx +0x%llx] is %s; conflict "
+                "[0x%llx +0x%llx]\n",
+                (unsigned long long)carveout.start,
+                (unsigned long long)carveout.length,
+                ntasi_agx_carveout_verdict_name(verdict),
+                (unsigned long long)conflict.start,
+                (unsigned long long)conflict.length);
+        }
+    }
     if (NT_SUCCESS(status) && unsafe_count != 0u) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -248,6 +302,10 @@ done:
     if (!NT_SUCCESS(status)) {
         return (int32_t)status;
     }
+    status = AgxwAcquireBackingPool(
+        adapter, &adapter->BackingPoolResource);
+    if (!NT_SUCCESS(status))
+        return (int32_t)status;
     adapter->CarveoutsValidated = TRUE;
     return 0;
 }

@@ -13,7 +13,7 @@
 #                     J414s hardware ("Apple M2 Pro (G14S B1)", 2026-08-05),
 #                     and it needs only AppleAgxGpu.sys started.
 #
-#   d3dkmt            patches 0004-0016 and 0017-0060 as selected below.  The ICD goes through dxgkrnl
+#   d3dkmt            patches 0004-0016 and 0017-0068 as selected below.  The ICD goes through dxgkrnl
 #                     (D3DKMTEnumAdapters2 / CreateAllocation2 /
 #                     SubmitCommand), so Vulkan and D3D would share one
 #                     allocator, one GPU VA regime and one handle namespace.
@@ -38,6 +38,19 @@ toolchains=${TOOLCHAINS:?set TOOLCHAINS}
 build_root=${BUILD_ROOT:-$project_dir/build}
 target=${1:-arm64}
 winsys=${2:-${HONEYKRISP_WINSYS:-agxkmd}}
+render_ab=${HONEYKRISP_RENDER_AB:-current}
+
+case $render_ab in
+    current|legacy-core) ;;
+    *)
+        print -u2 "HONEYKRISP_RENDER_AB must be current or legacy-core"
+        exit 2
+        ;;
+esac
+[[ $winsys == d3dkmt || $render_ab == current ]] || {
+    print -u2 "HONEYKRISP_RENDER_AB is supported only by the D3DKMT build"
+    exit 2
+}
 
 case $target in
     arm64)
@@ -70,9 +83,15 @@ case $winsys in
         build_kind="Honeykrisp production ICD (private \\\\.\\AGXKMD ioctl node; no shim)"
         ;;
     d3dkmt)
-        out_component=honeykrisp-d3dkmt-windows
-        patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0060"
-        build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
+        if [[ $render_ab == legacy-core ]]; then
+            out_component=honeykrisp-d3dkmt-legacy-render-ab-windows
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0046, 0050, 0053 through 0056, 0059 through 0068"
+            build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
+        else
+            out_component=honeykrisp-d3dkmt-windows
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0068"
+            build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
+        fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
             print -u2 "missing AppleAgxWddm contract core: $wddm_core"
             exit 2
@@ -135,6 +154,7 @@ done
 # never the wrong thing to do.  It is independent of 0014 (disjoint files), so
 # applying it first keeps the conditional below simple.
 (cd "$scratch" && git apply "$port/patches/0015-shader-upload-alloc-diagnostics.patch")
+(cd "$scratch" && git apply "$port/patches/0065-bound-AGX-disassembler-input.patch")
 (cd "$scratch" && git apply "$port/patches/0016-bo-and-submit-identity-logging.patch")
 # 0017 retires 0016's aliasing detector (a false positive -- serial map/unmap
 # recycles the user VA) and adds the post-VM_BIND check that GPU VAs actually
@@ -263,15 +283,19 @@ fi
 # render-to-compute cache transition used by image-to-buffer copies. The patch
 # also keeps synthetic records with their following hardware command when the
 # default one-hardware-command submit splitter is active.
-(cd "$scratch" && git apply \
-    "$port/patches/0047-hk-fragment-attachment-hints.patch")
+if [[ $winsys != d3dkmt || $render_ab == current ]]; then
+    (cd "$scratch" && git apply \
+        "$port/patches/0047-hk-fragment-attachment-hints.patch")
+fi
 # Make AGX_MESA_DEBUG=nopreamble truthful for Honeykrisp's internal meta
 # shaders as a bounded render-to-texture diagnostic. The production default is
 # unchanged; only the explicit debug option selects this path.
-(cd "$scratch" && git apply \
-    "$port/patches/0048-honor-nopreamble-for-internal-shaders.patch")
-(cd "$scratch" && git apply \
-    "$port/patches/0049-log-fragment-attachment-debug.patch")
+if [[ $winsys != d3dkmt || $render_ab == current ]]; then
+    (cd "$scratch" && git apply \
+        "$port/patches/0048-honor-nopreamble-for-internal-shaders.patch")
+    (cd "$scratch" && git apply \
+        "$port/patches/0049-log-fragment-attachment-debug.patch")
+fi
 if [[ $winsys == d3dkmt ]]; then
     (cd "$scratch" && git apply \
         "$port/patches/0050-import-borrowed-local-D3DKMT-allocation.patch")
@@ -279,13 +303,17 @@ fi
 # The AGX immediate iadd/imad shift is limited to 0..4. Keep the domain fast
 # path, but lower every other shift to the already-supported general BFI path
 # so malformed backend-specific NIR cannot abort shader compilation.
-(cd "$scratch" && git apply \
-    "$port/patches/0051-lower-out-of-domain-imadshl.patch")
+if [[ $winsys != d3dkmt || $render_ab == current ]]; then
+    (cd "$scratch" && git apply \
+        "$port/patches/0051-lower-out-of-domain-imadshl.patch")
+fi
 # ST_VARY stores a 32-bit UVS component. NIR may retain a 16-bit mediump
 # producer behind a logically 32-bit output, so perform the type-correct
 # upconversion before creating the native store instruction.
-(cd "$scratch" && git apply \
-    "$port/patches/0052-upconvert-16bit-uvs-outputs.patch")
+if [[ $winsys != d3dkmt || $render_ab == current ]]; then
+    (cd "$scratch" && git apply \
+        "$port/patches/0052-upconvert-16bit-uvs-outputs.patch")
+fi
 # Descriptor-pool BO allocation happens before the VMA heap is initialized.
 # Its failure path must free the bare Vulkan object instead of invoking the
 # normal destructor on an uninitialized heap (captured as a LogonUI crash).
@@ -299,8 +327,10 @@ fi
 # ISP occlusion results and firmware timestamps are GPU outputs too. Publish
 # their exact userspace-owned ranges beside each hardware command so the KMD
 # can bind completion writeback to the submission without guessing a size.
-(cd "$scratch" && git apply \
-    "$port/patches/0057-publish-nonshader-write-sets.patch")
+if [[ $winsys != d3dkmt || $render_ab == current ]]; then
+    (cd "$scratch" && git apply \
+        "$port/patches/0057-publish-nonshader-write-sets.patch")
+fi
 
 # VidMm enforces W^X. Generic RW BO capabilities must become RX once the BO
 # is placed in Honeykrisp's dedicated USC executable VA window.
@@ -316,8 +346,10 @@ if [[ $winsys == d3dkmt ]]; then
     # sets at queue submit, and publish exact per-pipe attachment sets. The
     # versioned WDDM private-submit bit is emitted only when that enumeration
     # is complete; unsupported fragmented-write cases remain fail-closed.
-    (cd "$scratch" && git apply \
-        "$port/patches/0058-publish-general-shader-write-sets.patch")
+    if [[ $render_ab == current ]]; then
+        (cd "$scratch" && git apply \
+            "$port/patches/0058-publish-general-shader-write-sets.patch")
+    fi
     # The direct DCP path requires packed BGRA rows. Consume the matching
     # renamed-DXVK private record and override AIL's default cacheline stride
     # only for that strictly validated one-image scanout contract.
@@ -329,6 +361,41 @@ if [[ $winsys == d3dkmt ]]; then
     # ever disagree.
     (cd "$scratch" && git apply \
         "$port/patches/0060-guard-D3DKMT-USC-policy.patch")
+    # Persistent Lock2 mappings do not imply a CPU-write -> GPU-read cache
+    # ownership transfer.  Cache executable storage and publish each exact
+    # upload range through D3DKMTInvalidateCache before it can be submitted.
+    (cd "$scratch" && git apply \
+        "$port/patches/0061-publish-CPU-written-executables.patch")
+    # The compiler may place a dynamic BG/EOT main function after a prefix.
+    # Point the USC shader record at the declared entry, matching Gallium and
+    # the shared precompiled-program path rather than executing the BO base.
+    (cd "$scratch" && git apply \
+        "$port/patches/0062-use-main-offset-for-BG-EOT-shaders.patch")
+    # Bounded userspace-only proof of the compiler bytes versus the exact
+    # executable pool mapping after upload and cache publication.
+    (cd "$scratch" && git apply \
+        "$port/patches/0063-log-BG-EOT-upload-identity.patch")
+    # Publish a versioned, bounded, canonical superset of every live
+    # CPU-writable BO together with the late-written DMA header itself. The
+    # KMD can then clean/gather exact pages and retain fragmented backing
+    # through completion instead of guessing reads from command payloads.
+    (cd "$scratch" && git apply \
+        "$port/patches/0064-publish-complete-CPU-read-set.patch")
+    # Contract-v3 read ranges describe native 16 KiB envelopes. Publish the
+    # complete staging allocation rather than the smaller byte-exact DMA
+    # payload, which the shared validator correctly rejects as unaligned.
+    (cd "$scratch" && git apply \
+        "$port/patches/0066-publish-native-staging-read-range.patch")
+    # agx_va::addr is absolute for both main and USC heaps. Do not add the
+    # USC base a second time when publishing or diagnosing a low-VA BO.
+    (cd "$scratch" && git apply \
+        "$port/patches/0067-keep-absolute-USC-read-addresses.patch")
+    # D3DKMT does not document cancellation of an asynchronous CPU wait.
+    # Infinite waits therefore block synchronously per call, while finite
+    # waits poll the required CPU-visible fence mappings. This removes the
+    # shared manual-reset event and its cross-thread/stale-signal aliasing.
+    (cd "$scratch" && git apply \
+        "$port/patches/0068-fix-D3DKMT-CPU-wait-aliasing.patch")
 fi
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {

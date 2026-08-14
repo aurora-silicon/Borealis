@@ -168,6 +168,32 @@ bool ntasi_smc_battery_report_is_stale(uint64_t last_good_ms, uint64_t now_ms,
     return (now_ms - last_good_ms) > (uint64_t)limit_ms;
 }
 
+enum ntasi_smc_battery_link_verdict
+ntasi_smc_battery_link_classify(uint32_t open_count, int32_t open_status,
+                                int32_t query_status)
+{
+    /*
+     * The query-derived verdicts win over the open-derived ones: a query
+     * status can only have been produced through an open that succeeded, so
+     * it is the later and more specific observation.  UNROUTABLE is checked
+     * first because it is the verdict with no battery-side fix -- see the
+     * header for the measured GpioClx routing behaviour behind it.
+     */
+    if (query_status == NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_REQUEST)
+        return NTASI_SMC_BATTERY_LINK_UNROUTABLE;
+    if (query_status == NTASI_SMC_BATTERY_STATUS_REVISION_MISMATCH)
+        return NTASI_SMC_BATTERY_LINK_CONTRACT_SKEW;
+    if (open_status == NTASI_SMC_BATTERY_STATUS_DEVICE_DOES_NOT_EXIST)
+        return NTASI_SMC_BATTERY_LINK_OWNER_ABSENT;
+    if (open_status != 0)
+        return NTASI_SMC_BATTERY_LINK_FAILING;
+    if (open_count == 0u)
+        return NTASI_SMC_BATTERY_LINK_UNTRIED;
+    if (query_status != 0)
+        return NTASI_SMC_BATTERY_LINK_FAILING;
+    return NTASI_SMC_BATTERY_LINK_ANSWERING;
+}
+
 void ntasi_smc_battery_poll_stats_init(
     struct ntasi_smc_battery_poll_stats *stats)
 {

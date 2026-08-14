@@ -165,6 +165,12 @@ int asi_disp_j414s_select_fixed_refresh(bool takeover_active,
                                          uint32_t selected_fps_16_16,
                                          uint32_t *refresh_hz);
 
+/* Decode the effective rate that DCP actually accepted. Only the two fixed
+ * J414s rates are valid; policy intent must never substitute for this
+ * post-selection fact when building an A408 or reporting its cadence. */
+int asi_disp_j414s_refresh_from_selected_fps(
+    uint32_t selected_fps_16_16, uint32_t *refresh_hz);
+
 /* ---- Inherited framebuffer geometry validation ---- */
 
 /*

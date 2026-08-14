@@ -382,6 +382,67 @@ static void test_boot_and_commands(void)
               NTASI_SMC_SESSION_ERR_COMMAND,
           "nonzero result code fails the command");
     check(session.last_result_code == 0x84, "result code preserved");
+
+    /* -- write_small: fan mode (ui8) and target (flt) shapes, ids 8/9 ----- */
+    {
+        static const uint8_t mode_forced = 0x01;
+        /* 2000.0f RPM as IEEE-754 little-endian: 0x44FA0000. */
+        static const uint8_t rpm_bytes[4] = {0x00, 0x00, 0xFA, 0x44};
+        uint32_t md_key = ntasi_smc_key_encode("F0Md");
+        uint32_t tg_key = ntasi_smc_key_encode("F0Tg");
+        size_t before = fake.outgoing_count;
+
+        enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 8, 0, 0));
+        check(ntasi_smc_session_write_small(&session, md_key, &mode_forced,
+                                            1) == NTASI_SMC_SESSION_OK,
+              "write_small(F0Md, 1 byte) succeeds");
+        check(fake.outgoing[before].endpoint == NTASI_SMC_ENDPOINT &&
+                  fake.outgoing[before].payload ==
+                      ntasi_smc_msg_set_id(
+                          ntasi_smc_build_write_key(md_key, 1), 8),
+              "write_small 1-byte wire message carries size 1");
+        check(fake.sram[0x4000] == 0x01,
+              "mode byte lands at shared-memory offset 0");
+
+        enqueue(&fake, NTASI_SMC_ENDPOINT, ntasi_smc_build_result(0, 9, 0, 0));
+        check(ntasi_smc_session_write_small(&session, tg_key, rpm_bytes, 4) ==
+                  NTASI_SMC_SESSION_OK,
+              "write_small(F0Tg, 4 bytes) succeeds");
+        check(fake.outgoing[before + 1].payload ==
+                  ntasi_smc_msg_set_id(
+                      ntasi_smc_build_write_key(tg_key, 4), 9),
+              "write_small 4-byte wire message carries size 4");
+        check(fake.sram[0x4000] == 0x00 && fake.sram[0x4001] == 0x00 &&
+                  fake.sram[0x4002] == 0xFA && fake.sram[0x4003] == 0x44,
+              "float32 target bytes little-endian in shared memory");
+
+        /* CHLS-shaped 2-byte (u16) write: the battery charge-limit path
+         * writes 0x100 | percent little-endian; 0x0150 = force-discharge | 80,
+         * id 10. */
+        {
+            static const uint8_t chls_bytes[2] = {0x50, 0x01};
+            uint32_t chls_key = ntasi_smc_key_encode("CHLS");
+
+            enqueue(&fake, NTASI_SMC_ENDPOINT,
+                    ntasi_smc_build_result(0, 10, 0, 0));
+            check(ntasi_smc_session_write_small(&session, chls_key, chls_bytes,
+                                                2) == NTASI_SMC_SESSION_OK,
+                  "write_small(CHLS, 2 bytes) succeeds");
+            check(fake.outgoing[before + 2].payload ==
+                      ntasi_smc_msg_set_id(
+                          ntasi_smc_build_write_key(chls_key, 2), 10),
+                  "write_small 2-byte wire message carries size 2");
+            check(fake.sram[0x4000] == 0x50 && fake.sram[0x4001] == 0x01,
+                  "u16 charge-limit bytes little-endian in shared memory");
+        }
+
+        check(ntasi_smc_session_write_small(&session, tg_key, rpm_bytes, 0) ==
+                  NTASI_SMC_SESSION_ERR_ARGUMENT,
+              "write_small refuses size 0");
+        check(ntasi_smc_session_write_small(&session, tg_key, rpm_bytes, 5) ==
+                  NTASI_SMC_SESSION_ERR_ARGUMENT,
+              "write_small refuses size > 4");
+    }
 }
 
 static void test_fail_closed_paths(void)

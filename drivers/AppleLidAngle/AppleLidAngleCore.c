@@ -44,6 +44,12 @@ void ntasi_las_scale_default(struct ntasi_las_scale *out)
 {
     if (out == NULL)
         return;
+    /*
+     * NEEDS-HARDWARE: the "byte is whole degrees" hypothesis (see
+     * AppleLidAngleCore.h, ntasi_las_scale).  The map is fully implemented and
+     * registry-overridable; only these three constants await one lid-sweep to
+     * confirm, via the observed_raw_min/observed_raw_max telemetry.
+     */
     out->numerator = NTASI_LAS_CENTIDEGREES_PER_DEGREE;
     out->denominator = 1;
     out->offset_centidegrees = 0;

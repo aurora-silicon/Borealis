@@ -168,6 +168,23 @@ bool ntasi_las_is_fakehid_report(uint8_t category, uint16_t subtype);
  * "the byte is whole degrees".  ntasi_las_scale_default() sets it and
  * ntasi_las_scale_is_identity() recognises it, so telemetry can state whether
  * the operator overrode the assumption.
+ *
+ * NEEDS-HARDWARE: this affine map is the driver's ONE unresolved constant.
+ * The whole wire path above and below it is resolved from Asahi's source
+ * (linux-asahi 030248d39b401c94695c9f7df2fed630d35120cd: the angle is the u8 at
+ * EPIC-payload offset 1, decoded by aop_las.rs's `message[1]` with NO sub-header
+ * stripped -- see aop.rs handle_ipc + rust/kernel/iio/common/aop_sensors.rs
+ * process_fakehid_report).  What the source does NOT resolve is the byte's
+ * UNIT: aop_las.rs registers IIO_ANGL with IIO_CHAN_INFO_RAW and publishes no
+ * scale, so upstream states only that the byte tracks the hinge, not that it is
+ * degrees.  The full conversion path is implemented (not stubbed); only the
+ * numerator/denominator/offset are a hypothesis.  One hardware session settles
+ * it without a rebuild: open the lid to its stop and close it, then read
+ * apple_lid_angle_start_telemetry_v1.observed_raw_min / observed_raw_max.  A
+ * span of roughly 0..130 confirms the shipped "degrees" default; a span of
+ * 0..255 means the byte is a fraction of full scale and 18000/255 is the
+ * correction, applied through the ScaleNumerator/ScaleDenominator registry
+ * values with no code change.
  */
 struct ntasi_las_scale {
     int32_t numerator;

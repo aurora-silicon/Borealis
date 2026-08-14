@@ -48,6 +48,34 @@ enum agxw_context_slot_state {
     AGXW_CONTEXT_SLOT_DESTROYING
 };
 
+enum agxw_set_root_system_context_class {
+    AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN = 0,
+    AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION,
+    AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL
+};
+
+/* Portable classification of the WDDM wrapper families that can receive
+ * SetRootPageTable. Kernel lifetime/registry validation supplies this exact
+ * snapshot while DeviceLock is held; VM/process identity is checked after the
+ * shape is admitted. */
+struct agxw_set_root_context_shape {
+    uint32_t context_id;
+    uint32_t generation;
+    uint32_t system_context_count;
+    uint32_t internal_context_count;
+    uint32_t vm_id;
+    uint8_t system_context;
+    uint8_t internal_context;
+    uint8_t gdi_context;
+    uint8_t system_device;
+    uint8_t gdi_device;
+    uint8_t gdi_identity_matches;
+    uint8_t system_registry_class;
+};
+
+uint32_t agxw_set_root_context_kind_classify(
+    const struct agxw_set_root_context_shape *shape);
+
 struct agxw_context_description {
     uint64_t runtime_context_cookie;
     uint64_t usc_exec_base;

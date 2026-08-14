@@ -145,6 +145,36 @@ static void test_plan_and_materialize(void)
     free_views(views, AGXW_QUEUE_OBJECT_COUNT);
 }
 
+static void test_firmware_queue_identity(void)
+{
+    uint64_t next = 2u;
+    uint32_t first = 0u;
+    uint32_t second = 0u;
+    uint32_t unchanged = 0xfeedu;
+
+    check(agxw_queue_firmware_id_reserve(&next, &first) ==
+              AGXW_QUEUE_OK &&
+              first == 2u && next == 3u &&
+              agxw_queue_firmware_id_reserve(&next, &second) ==
+              AGXW_QUEUE_OK &&
+              second == 3u && next == 4u,
+          "firmware queue identities are global and monotonic");
+    next = UINT32_MAX;
+    check(agxw_queue_firmware_id_reserve(&next, &first) ==
+              AGXW_QUEUE_OK &&
+              first == UINT32_MAX && next == (UINT64_C(1) << 32),
+          "last 32-bit firmware identity is issued exactly once");
+    check(agxw_queue_firmware_id_reserve(&next, &unchanged) ==
+              AGXW_QUEUE_ERR_ID_EXHAUSTED &&
+              next == (UINT64_C(1) << 32) && unchanged == 0xfeedu,
+          "firmware queue identity exhaustion never wraps or mutates output");
+    next = 1u;
+    check(agxw_queue_firmware_id_reserve(&next, &unchanged) ==
+              AGXW_QUEUE_ERR_ID_EXHAUSTED &&
+              next == 1u && unchanged == 0xfeedu,
+          "reserved firmware identities fail closed");
+}
+
 static void test_events(void)
 {
     struct agxw_queue_object_spec specs[AGXW_QUEUE_EVENT_OBJECT_COUNT];
@@ -369,6 +399,7 @@ out:
 
 int main(void)
 {
+    test_firmware_queue_identity();
     test_plan_and_materialize();
     test_events();
     test_persistent_buffer();

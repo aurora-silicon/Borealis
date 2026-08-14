@@ -522,6 +522,28 @@ int ntasi_smc_session_write_u32(struct ntasi_smc_session *session,
                        &result);
 }
 
+int ntasi_smc_session_write_small(struct ntasi_smc_session *session,
+                                  uint32_t key, const uint8_t *data,
+                                  uint8_t size)
+{
+    uint64_t result;
+
+    if (session == NULL || data == NULL || size == 0 || size > 4)
+        return NTASI_SMC_SESSION_ERR_ARGUMENT;
+    if (session->crashed)
+        return NTASI_SMC_SESSION_ERR_CRASHED;
+    if (!session->booted || !session->shmem_valid)
+        return NTASI_SMC_SESSION_ERR_NOT_BOOTED;
+
+    /* Same shape as write_u32: payload through shared memory at offset 0,
+     * message carries the exact size. */
+    session->shmem_ops.write(session->opaque, session->shmem_address, 0,
+                             data, size);
+
+    return smc_command(session, ntasi_smc_build_write_key(key, size),
+                       &result);
+}
+
 int ntasi_smc_session_read(struct ntasi_smc_session *session,
                            uint32_t key, uint8_t size, uint8_t *out)
 {

@@ -117,6 +117,15 @@ enum apple_smc_gpio_stage {
 #define APPLE_SMC_GPIO_TELEMETRY_FLAG_PIN_WRITTEN      UINT32_C(0x00000200)
 /* Something other than the two MTP reset lines asked to be connected. */
 #define APPLE_SMC_GPIO_TELEMETRY_FLAG_PIN_REFUSED      UINT32_C(0x00000400)
+/*
+ * The WDM DEVICE_CONTROL preprocess registered, so the diagnostic surface
+ * is servable on the GUID_DEVINTERFACE_APPLE_SMC handle.  Absent, the
+ * battery transport is back to unreachable-by-construction: GpioClx routes
+ * the diagnostic IOCTL to the miniport only for resource-hub connection
+ * handles and refuses it on the interface handle (measured, msgpioclx
+ * 26100 ARM64), and BAT0 can only ever hold an interface handle.
+ */
+#define APPLE_SMC_GPIO_TELEMETRY_FLAG_DIAG_PREPROCESS  UINT32_C(0x00000800)
 
 /*
  * Fixed-width REG_BINARY record.
@@ -183,9 +192,18 @@ struct apple_smc_gpio_start_telemetry_v1 {
     char first_key_read[4];
     uint32_t first_key_bytes;
 
+    /*
+     * Diagnostic calls serviced by the WDM DEVICE_CONTROL preprocess --
+     * the battery transport's actual delivery path -- as opposed to
+     * GpioClx's connection-handle dispatch, which key_reads_* alone cannot
+     * distinguish.  Claimed from the reserved0 tail-padding slot: same
+     * offset, same size, and every existing field is untouched, so an old
+     * decoder still reads every value it knew (it saw a guaranteed zero
+     * here, which is exactly what a build without the preprocess reports).
+     */
+    uint32_t diag_preprocess_served;
     /* Explicit, so the struct's 8-byte alignment inserts no IMPLICIT tail
      * padding that a decoder would have to guess at. */
-    uint32_t reserved0;
     uint32_t reserved1;
 };
 
@@ -238,7 +256,7 @@ APPLE_SMC_GPIO_TELEMETRY_ASSERT_OFFSET(key_reads_succeeded, 128u);
 APPLE_SMC_GPIO_TELEMETRY_ASSERT_OFFSET(pin_writes, 132u);
 APPLE_SMC_GPIO_TELEMETRY_ASSERT_OFFSET(first_key_read, 136u);
 APPLE_SMC_GPIO_TELEMETRY_ASSERT_OFFSET(first_key_bytes, 140u);
-APPLE_SMC_GPIO_TELEMETRY_ASSERT_OFFSET(reserved0, 144u);
+APPLE_SMC_GPIO_TELEMETRY_ASSERT_OFFSET(diag_preprocess_served, 144u);
 APPLE_SMC_GPIO_TELEMETRY_ASSERT_OFFSET(reserved1, 148u);
 #endif
 

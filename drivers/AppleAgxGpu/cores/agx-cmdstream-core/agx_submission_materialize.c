@@ -27,18 +27,36 @@ static void diag_note(struct ntasi_agx_submission_materialize_diag *diag,
     diag->actual = actual;
 }
 
-static void put_u32le(uint8_t *p, uint32_t value)
-{
-    p[0] = (uint8_t)value;
-    p[1] = (uint8_t)(value >> 8);
-    p[2] = (uint8_t)(value >> 16);
-    p[3] = (uint8_t)(value >> 24);
-}
-
 static void put_u64le(uint8_t *p, uint64_t value)
 {
-    put_u32le(p, (uint32_t)value);
-    put_u32le(p + 4, (uint32_t)(value >> 32));
+    volatile uint8_t *bytes = p;
+
+    /* The command structures are packed and several u64 fields intentionally
+     * start at a four-byte boundary (for example scene.stats at 0x3c).  A
+     * plain pair of put_u32le calls is legal for the optimizer to merge into
+     * one ARM64 `str xN`, which Windows faults with
+     * STATUS_DATATYPE_MISALIGNMENT when alignment checking is enabled.  Keep
+     * the accesses volatile and byte-sized so the generated KMD never relies
+     * on the host CPU's unaligned-access policy. */
+    bytes[0] = (uint8_t)value;
+    bytes[1] = (uint8_t)(value >> 8);
+    bytes[2] = (uint8_t)(value >> 16);
+    bytes[3] = (uint8_t)(value >> 24);
+    bytes[4] = (uint8_t)(value >> 32);
+    bytes[5] = (uint8_t)(value >> 40);
+    bytes[6] = (uint8_t)(value >> 48);
+    bytes[7] = (uint8_t)(value >> 56);
+}
+
+static void zero_packed_bytes(volatile uint8_t *bytes, size_t size)
+{
+    /* A packed firmware record is only byte-aligned.  A normal memset is
+     * legal for Clang to fold together with the following field writes; the
+     * .293 ARM64 build did exactly that and emitted STUR q0 at raw+0x11,
+     * which Windows rejected with STATUS_DATATYPE_MISALIGNMENT.  Volatile
+     * byte stores make the alignment contract part of the generated KMD. */
+    while (size-- != 0)
+        *bytes++ = 0;
 }
 
 static uint32_t stamp_advance(uint32_t stamp, uint32_t count)
@@ -51,6 +69,14 @@ static uint32_t stamp_advance(uint32_t stamp, uint32_t count)
 static bool aligned_nonzero(uint64_t value, uint64_t alignment)
 {
     return value != 0 && (value & (alignment - 1u)) == 0;
+}
+
+static bool stats_dva_valid(uint32_t pipe, uint64_t dva)
+{
+    /* GpuGlobalStatsVtx.stats is at outer+4; fragment is outer+8 and
+     * compute has no wrapper. */
+    return pipe < NTASI_AGX_QUEUE_PIPE_COUNT &&
+        aligned_nonzero(dva, pipe == NTASI_AGX_PIPE_VERTEX ? 4u : 8u);
 }
 
 static int find_binding(
@@ -262,7 +288,7 @@ static int scene_build(
     if (!write)
         return NTASI_AGX_SUBMISSION_MATERIALIZE_OK;
     raw = (uint8_t *)scene_binding->cpu_address;
-    memset(raw, 0, NTASI_AGX_G14X_SCENE_SIZE);
+    zero_packed_bytes(raw, NTASI_AGX_G14X_SCENE_SIZE);
     put_u64le(raw + 0x00, control.dva);
     put_u64le(raw + 0x08, control.dva);
     put_u64le(raw + 0x28, user.dva);
@@ -392,7 +418,7 @@ static int process_compute(
     config.timestamps_dva = internal_ts.dva;
     config.stamp_dva = event.driver_stamp_dva;
     config.fw_stamp_dva = event.firmware_stamp_dva;
-    config.queue_id = resources->queue_id;
+    config.queue_id = resources->firmware_queue_id;
     config.vm_slot = resources->vm_slot;
     config.counter = state->counter++;
     config.event_seq = event_seq;
@@ -534,7 +560,7 @@ static int process_render(
     vertex.timestamps_dva = internal_ts.dva;
     vertex.stamp_dva = vertex_event.driver_stamp_dva;
     vertex.fw_stamp_dva = vertex_event.firmware_stamp_dva;
-    vertex.queue_id = resources->queue_id;
+    vertex.queue_id = resources->firmware_queue_id;
     vertex.vm_slot = resources->vm_slot;
     vertex.counter = state->counter + 1u;
     vertex.event_seq = vertex_seq;
@@ -563,7 +589,7 @@ static int process_render(
     fragment.timestamps_dva = internal_ts.dva;
     fragment.stamp_dva = fragment_event.driver_stamp_dva;
     fragment.fw_stamp_dva = fragment_event.firmware_stamp_dva;
-    fragment.queue_id = resources->queue_id;
+    fragment.queue_id = resources->firmware_queue_id;
     fragment.vm_slot = resources->vm_slot;
     fragment.counter = state->counter;
     fragment.event_seq = fragment_seq;
@@ -659,7 +685,8 @@ static int validate_topology(
         submit->hardware_command_count != memory->command_count ||
         bindings->command_count != memory->command_count ||
         reservation->token == 0 || reservation->queue_id != resources->queue_id ||
-        resources->queue_id == 0 || resources->vm_slot == 0 ||
+        resources->queue_id == 0 || resources->firmware_queue_id < 2u ||
+        resources->vm_slot == 0 ||
         resources->vm_slot >= 64 || resources->tvb_block_count == 0 ||
         resources->tvb_block_count > NTASI_AGX_QUEUE_MEMORY_TVB_MAX_BLOCKS ||
         !aligned_nonzero(resources->notifier_dva, 8) ||
@@ -671,7 +698,7 @@ static int validate_topology(
             pipe_mask |= (uint8_t)(1u << pipe);
         if (submit->command_count[pipe] != 0 &&
             (!aligned_nonzero(resources->queue_info_dva[pipe], 8) ||
-             !aligned_nonzero(resources->stats_dva[pipe], 8)))
+             !stats_dva_valid(pipe, resources->stats_dva[pipe])))
             return NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESOURCE;
     }
     for (uint32_t i = 0; i < memory->command_count; i++) {
@@ -747,6 +774,7 @@ static int run_pass(
     struct ntasi_agx_submission_materialize_diag *diag)
 {
     struct pass_state state;
+    uint32_t render_count = 0u;
     int rc;
 
     memset(&state, 0, sizeof(state));
@@ -756,11 +784,13 @@ static int run_pass(
             rc = process_compute(&submit->commands[i], bindings, reservation,
                                  resources, &timestamps[i], &state, i,
                                  write, out);
-        else
+        else {
+            render_count++;
             rc = process_render(&submit->commands[i], &memory->commands[i],
                                 bindings, reservation, resources,
                                 &timestamps[i], scene_slot[i], &state, i,
                                 write, out);
+        }
         if (rc != NTASI_AGX_SUBMISSION_MATERIALIZE_OK)
             return rc;
     }
@@ -785,6 +815,7 @@ static int run_pass(
          * compute), and deriving it a second time here would be a second
          * chance to get it wrong. */
         out->notification_count = submit->notification_count;
+        out->render_count = render_count;
     }
     return NTASI_AGX_SUBMISSION_MATERIALIZE_OK;
 }

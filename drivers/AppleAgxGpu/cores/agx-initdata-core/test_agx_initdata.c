@@ -821,6 +821,8 @@ static void test_g14x_v13_5_builder(void)
         calloc(1, NTASI_AGX_INITDATA_G14X_V13_5_GLOBALS_SIZE);
     int32_t value = 0;
     uint32_t *pending_submissions = NULL;
+    uint64_t work_stats[3] = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
+    struct ntasi_agx_initdata_g14x_v13_5_addresses invalid_addresses;
 
     check(runtime != NULL, "allocate G14X/V13.5 runtime pointers");
     check(frag != NULL, "allocate G14X/V13.5 fragment stats");
@@ -886,6 +888,25 @@ static void test_g14x_v13_5_builder(void)
               runtime->stats_3d_addr == addresses.stats_frag &&
               runtime->stats_cp_addr == addresses.stats_comp,
           "G14X/V13.5 statistics pointers");
+    check(ntasi_agx_initdata_g14x_v13_5_work_stats_addresses(
+              &addresses, work_stats) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_OK &&
+              work_stats[0] == addresses.stats_vtx + 4u &&
+              work_stats[1] == addresses.stats_frag + 8u &&
+              work_stats[2] == addresses.stats_comp,
+          "work microsequences use embedded per-pipe statistics payloads");
+    invalid_addresses = addresses;
+    invalid_addresses.stats_frag += 4u;
+    work_stats[0] = UINT64_C(0x1111111111111111);
+    work_stats[1] = UINT64_C(0x2222222222222222);
+    work_stats[2] = UINT64_C(0x3333333333333333);
+    check(ntasi_agx_initdata_g14x_v13_5_work_stats_addresses(
+              &invalid_addresses, work_stats) ==
+              NTASI_AGX_INITDATA_G14X_V13_5_ERR_ADDRESS &&
+              work_stats[0] == UINT64_C(0x1111111111111111) &&
+              work_stats[1] == UINT64_C(0x2222222222222222) &&
+              work_stats[2] == UINT64_C(0x3333333333333333),
+          "work statistics derivation rejects a misaligned outer base atomically");
     check(runtime->hwdata_a_addr == addresses.hwdata_a &&
               runtime->hwdata_b_addr == addresses.hwdata_b &&
               runtime->hwdata_b_addr2 == addresses.hwdata_b,

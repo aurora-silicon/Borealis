@@ -18,8 +18,16 @@ static void put_u32le(uint8_t *p, uint32_t value)
 
 static void put_u64le(uint8_t *p, uint64_t value)
 {
-    put_u32le(p, (uint32_t)value);
-    put_u32le(p + 4, (uint32_t)(value >> 32));
+    volatile uint8_t *bytes = p;
+
+    bytes[0] = (uint8_t)value;
+    bytes[1] = (uint8_t)(value >> 8);
+    bytes[2] = (uint8_t)(value >> 16);
+    bytes[3] = (uint8_t)(value >> 24);
+    bytes[4] = (uint8_t)(value >> 32);
+    bytes[5] = (uint8_t)(value >> 40);
+    bytes[6] = (uint8_t)(value >> 48);
+    bytes[7] = (uint8_t)(value >> 56);
 }
 
 static bool blob_valid(const struct ntasi_agx_g14x_blob *blob, size_t required)

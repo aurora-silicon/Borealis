@@ -195,6 +195,9 @@ AppleBcmWifiInitTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     Context->StartTelemetry.size = (uint32_t)sizeof(Context->StartTelemetry);
     Context->StartTelemetry.stage = APPLE_BCM_WIFI_STAGE_DEVICE_ADD;
     Context->StartTelemetry.terminal_status = (int32_t)STATUS_PENDING;
+    /* Sentinel: "clmload was never attempted" must be distinguishable from a
+     * download that ran and returned STATUS_SUCCESS (0). */
+    Context->StartTelemetry.clm_status = (int32_t)STATUS_DEVICE_NOT_READY;
 }
 
 /*
@@ -1574,6 +1577,17 @@ AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
     (VOID)AppleBcmWifiHwPollService(context);
 
     /*
+     * Persist the WDI command trace (v52) at PASSIVE. EvtWifiDeviceSendCommand
+     * runs up to DISPATCH_LEVEL, so the dispatch only updates the in-memory
+     * counters/ledger and sets WdiTraceDirty; this passive timer is where they
+     * reach the registry, so a stalled WiFiCx bring-up names the offending
+     * command on the next telemetry read.
+     */
+    if (InterlockedExchange(&context->WdiTraceDirty, 0) != 0)
+        AppleBcmWifiPublishTelemetry(context, TRUE,
+                                     APPLE_BCM_WIFI_PUBLISH_SITE_WDI_DISPATCH);
+
+    /*
      * BACK OFF THE MOMENT MSI PROVES ITSELF -- Bluetooth's demotion,
      * verbatim. The timer is not stopped outright: an interrupt path that
      * works for command replies and drops one unsolicited message would
@@ -1776,6 +1790,22 @@ AppleBcmWifiEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw,
     context->StartTelemetry.teardown_stage =
         (uint32_t)APPLE_BCM_WIFI_TEARDOWN_NONE;
     context->StartTelemetry.teardown_flags = 0;
+    /*
+     * FIRST attach or a WARM re-attach, decided before anything can fail
+     * (0.69.0.0). Either signal -- a prior ReleaseHardware or a PnP
+     * PrepareHardware retry -- means hardware state survives from a previous
+     * start of this same device object, which is exactly the case the attach
+     * SSRESET in D0Entry exists to erase. This deliberately says nothing
+     * about machine warmth across a devnode REMOVE: the context dies with
+     * the device object, and start_uptime_100ns (the v31 receipt) is the
+     * cross-instance answer. Stamped on the synthetic path too, where it is
+     * honest and harmless.
+     */
+    context->StartTelemetry.attach_kind =
+        (context->StartTelemetry.release_hardware_count != 0 ||
+         context->StartTelemetry.prepare_hardware_count > 1)
+            ? APPLE_BCM_WIFI_ATTACH_KIND_REATTACH
+            : APPLE_BCM_WIFI_ATTACH_KIND_FIRST;
 
     AppleBcmWifiSetStage(context, APPLE_BCM_WIFI_STAGE_TRANSPORT_GATE,
                          STATUS_SUCCESS);
@@ -2407,6 +2437,63 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     }
 
     /*
+     * NEGOTIATE THE FIRMWARE INTERFACE VERSIONS (0.74.0.0, wiring the 0.73
+     * builders): "join_ver"/"wlc_ver"/"scan_ver" plus the "event_msgs_ext"
+     * probe, one time, on the transport GET_VERSION just proved -- the same
+     * position brcmf_feat_attach() holds in the reference's bring-up
+     * (feature.c:340-408, before fweh activation). Never fatal: every
+     * absent iovar has the reference's own default.
+     */
+    AppleBcmWifiHwNegotiateProtocolVersions(Context);
+
+    /*
+     * DOWNLOAD THE CLM REGULATORY BLOB BEFORE THE EVENT MASK AND BRCMF_C_UP
+     * (0.77.0.0). The BCM4388 firmware has NO built-in regulatory table, so
+     * until tokara.clmb is pushed via "clmload" the "chanspecs" iovar returns
+     * an EMPTY channel list and WlanSvc surfaces no Wi-Fi interface -- the exact
+     * measured failure (chanspecs_status SUCCESS, chanspec_total 0). This is the
+     * preinit position brcmf_c_process_clm_blob holds in the reference
+     * (common.c:178-199, called at :342, before event activation and UP), and a
+     * CLM-less wl subsystem is also the most likely reason the event-mask SET
+     * below has been failing. Logged and recorded in telemetry, NOT fatal: a
+     * radio with no channels is still a diagnosable radio, and letting the
+     * adapter come up keeps the failure observable rather than silent.
+     */
+    {
+        const struct apple_bcm_wifi_manifest_file *clmFile =
+            AppleBcmWifiManifestGetFile(&Context->Manifest,
+                                        APPLE_BCM_WIFI_ROLE_WIFI_CLM);
+        PUCHAR clm = NULL;
+        ULONG clmLength = 0;
+        NTSTATUS clmStatus =
+            AppleBcmWifiLoadVerifiedBlob(clmFile, &clm, &clmLength);
+
+        if (NT_SUCCESS(clmStatus)) {
+            uint32_t pushed = 0;
+
+            clmStatus = AppleBcmWifiHwDownloadClm(Context, clm,
+                                                  (uint32_t)clmLength, &pushed);
+            Context->StartTelemetry.clm_bytes = pushed;
+            ExFreePoolWithTag(clm, APPLE_BCM_WIFI_POOL_TAG);
+        }
+        Context->StartTelemetry.clm_status = (int32_t)clmStatus;
+        if (!NT_SUCCESS(clmStatus)) {
+            WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                    "CLM regulatory blob not loaded (0x%08lx): the firmware has "
+                    "no regulatory table, so \"chanspecs\" will be empty and no "
+                    "Wi-Fi interface will surface. This is the make-or-break "
+                    "step for a usable radio\n",
+                    clmStatus);
+        } else {
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                    "CLM regulatory blob downloaded: %lu bytes, firmware "
+                    "clmload_status 0x%08lx\n",
+                    (ULONG)Context->StartTelemetry.clm_bytes,
+                    (ULONG)Context->StartTelemetry.clm_fw_status);
+        }
+    }
+
+    /*
      * SET THE EVENT MASK BEFORE THE RADIO COMES UP (0.32.0.0).
      *
      * This driver never set "event_msgs" at all, so whatever the firmware
@@ -2416,6 +2503,12 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * command after which firmware starts generating events -- setting the
      * mask afterwards would leave a window in which the default applies.
      *
+     * THE FRAMING FOLLOWS THE PROBE (0.74.0.0): when the firmware
+     * advertises "event_msgs_ext", the mask goes out in the ext framing --
+     * exactly the reference's arbitration (fweh.c:524-533) -- else in the
+     * plain form. The bits are identical either way (test-enforced in
+     * AppleBcmWifiProtocolTests.c).
+     *
      * It also disarms BRCMF_E_PSK_SUP by construction; see
      * AppleBcmWifiBuildEventMaskOp() for why that matters to a host
      * supplicant. A failure here is logged and NOT fatal: the firmware
@@ -2423,25 +2516,28 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
      * is a return to the status quo rather than a new failure mode.
      */
     {
-        struct apple_bcm_wifi_iovar_op eventOp;
-
-        RtlZeroMemory(&eventOp, sizeof(eventOp));
-        if (AppleBcmWifiBuildEventMaskOp(&eventOp)) {
-            NTSTATUS eventStatus = AppleBcmWifiHwIoctl(
-                Context, eventOp.command, eventOp.payload,
-                eventOp.payload_length, NULL, 0, NULL);
-
-            if (!NT_SUCCESS(eventStatus))
-                WIFI_LOG(DPFLTR_WARNING_LEVEL,
-                        "event_msgs failed (0x%08lx); firmware keeps its "
-                        "default event mask, which is what every previous "
-                        "version of this driver ran with\n",
-                        eventStatus);
-            else
-                WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
-                        "firmware event mask set: SET_SSID, DEAUTH_IND, "
-                        "DISASSOC_IND, LINK, IF, ESCAN_RESULT; PSK_SUP "
-                        "deliberately excluded\n");
+        /*
+         * READ-MODIFY-WRITE the firmware's own event mask at its reported length
+         * (0.84.0.0). The old from-scratch fixed-27-byte SET was rejected by this
+         * Apple firmware (0xC000009C) in both the plain and ext framings -- it
+         * mismatched the firmware's event count AND cleared every default bit.
+         * AppleBcmWifiHwActivateEvents GETs the current mask, ORs SET_SSID/DEAUTH/
+         * LINK/ESCAN_RESULT/... in, and writes it back at the same length, exactly
+         * as brcmf_fweh_activate_events does. NOT fatal: on failure the firmware
+         * keeps its default mask (the status quo), but scans/link events may then
+         * not arrive.
+         */
+        NTSTATUS eventStatus = AppleBcmWifiHwActivateEvents(Context);
+        if (NT_SUCCESS(eventStatus)) {
+            WIFI_LOG(DPFLTR_INFO_LEVEL, "%s",
+                    "firmware events activated (read-modify-write at the "
+                    "firmware's mask length): SET_SSID, DEAUTH, DEAUTH_IND, "
+                    "DISASSOC_IND, LINK, MIC_ERROR, ROAM, IF, ESCAN_RESULT\n");
+        } else {
+            WIFI_LOG(DPFLTR_WARNING_LEVEL,
+                    "event mask activation failed (0x%08lx); firmware keeps its "
+                    "default mask -- scan/link events may not arrive\n",
+                    eventStatus);
         }
     }
 
@@ -2458,6 +2554,22 @@ AppleBcmWifiStartInterruptDependentPhase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         return status;
     }
     WIFI_LOG(DPFLTR_INFO_LEVEL, "%s", "radio is up\n");
+
+    /*
+     * PUBLISH THE MEASURED BAND/PHY CAPABILITIES BEFORE DECLARING THE
+     * FIRMWARE READY (0.74.0.0). WlanSvc needs the band list before it
+     * will surface a Wi-Fi interface, and this is the first moment the
+     * radio can be ASKED for its regulatory channel table ("chanspecs"
+     * answers for the locale the CLM load established). Publishing before
+     * FirmwareReady keeps the ordering invariant: an adapter can only be
+     * created (EvtCreateAdapter gates on FirmwareReady) AFTER whatever
+     * capabilities exist have been published. A failed publication logs
+     * and records itself but does not fail the start -- the transport is
+     * proven, and a devnode with no published bands is diagnosable from
+     * the v50 record where a failed start is not.
+     */
+    AppleBcmWifiWdiPublishRadioCapabilities(Context);
+
     Context->FirmwareReady = TRUE;
     return STATUS_SUCCESS;
 }
@@ -2577,6 +2689,23 @@ AppleBcmWifiEvtReleaseHardware(WDFDEVICE Device,
         AppleBcmWifiHwStop(context);
         AppleBcmWifiSetTeardownStage(
             context, APPLE_BCM_WIFI_TEARDOWN_RELEASE_HW_STOPPED);
+        /*
+         * Leave function 0 RESET before its IOVAs vanish (0.69.0.0).
+         * HwStop() masked the mailbox but the firmware itself is still
+         * RUNNING -- the CA7 was released and nothing above ever takes that
+         * back -- and the very next call retracts the DART arena it masters
+         * DMA into. The reference ends teardown with the same scoped SSRESET
+         * attach uses (brcmf_pcie_remove(), pcie.c:2977; brcmf_pcie_reset(),
+         * pcie.c:1721) so the interval between driver lives is spent in
+         * reset, not mid-master against a shared-domain DART. F0-scoped by
+         * the same construction as the attach reset; refuses fail-closed
+         * (recorded, zero device accesses) when its preconditions are gone
+         * -- including the second ReleaseHardware call after a failed
+         * PrepareHardware, where BAR0 is already unmapped.
+         */
+        AppleBcmWifiHwQuiesceForRelease(context);
+        AppleBcmWifiSetTeardownStage(
+            context, APPLE_BCM_WIFI_TEARDOWN_RELEASE_QUIESCED);
         AppleBcmWifiReleaseDartClient(context);
         AppleBcmWifiSetTeardownStage(
             context, APPLE_BCM_WIFI_TEARDOWN_RELEASE_DART_RELEASED);
@@ -2648,6 +2777,22 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
     NTSTATUS status;
 
     if (!context->FirmwareReady) {
+        /*
+         * THE ADAPTER-EXPOSURE GATE (audited 0.74.0.0). FirmwareReady is
+         * TRUE only after firmware download, shared-info, rings, datapath,
+         * GET_VERSION, version negotiation, the event mask, BRCMF_C_UP and
+         * the capability publication have ALL succeeded in
+         * AppleBcmWifiStartInterruptDependentPhase -- i.e. this gate is
+         * "the transport is genuinely up", which is exactly what adapter
+         * exposure must be conditioned on. The 0.70-era "devnode OK,
+         * no adapter" shape was the OTHER side of this gate: GET_VERSION
+         * timed out, FirmwareReady stayed FALSE, and whether WiFiCx ever
+         * even called here was unrecorded. Now it is recorded either way.
+         */
+        context->StartTelemetry.adapter_state =
+            APPLE_BCM_WIFI_ADAPTER_REFUSED_NOT_READY;
+        context->StartTelemetry.adapter_exposure_status =
+            (int32_t)STATUS_DEVICE_NOT_READY;
         WIFI_LOG(DPFLTR_ERROR_LEVEL, "%s",
                 "create-adapter refused: FirmwareReady is FALSE\n");
         return STATUS_DEVICE_NOT_READY;
@@ -2660,6 +2805,9 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                                             APPLE_BCM_WIFI_OBJECT_CONTEXT);
     status = NetAdapterCreate(AdapterInit, &adapterAttributes, &adapter);
     if (!NT_SUCCESS(status)) {
+        context->StartTelemetry.adapter_state =
+            APPLE_BCM_WIFI_ADAPTER_CREATE_FAILED;
+        context->StartTelemetry.adapter_exposure_status = (int32_t)status;
         WIFI_LOG(DPFLTR_ERROR_LEVEL, "NetAdapterCreate failed 0x%08lx\n",
                 status);
         return status;
@@ -2699,6 +2847,11 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                                      (uint16_t)sizeof(address),
                                      &responseLength);
         if (!NT_SUCCESS(status) || responseLength < sizeof(address)) {
+            context->StartTelemetry.adapter_state =
+                APPLE_BCM_WIFI_ADAPTER_MAC_QUERY_FAILED;
+            context->StartTelemetry.adapter_exposure_status =
+                NT_SUCCESS(status) ? (int32_t)STATUS_DEVICE_DATA_ERROR
+                                   : (int32_t)status;
             WIFI_LOG(DPFLTR_ERROR_LEVEL,
                     "cannot read the radio's own MAC address via the "
                     "cur_etheraddr iovar (0x%08lx, %u byte(s)); refusing to "
@@ -2748,12 +2901,19 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
     }
     status = WifiAdapterInitialize(adapter);
     if (!NT_SUCCESS(status)) {
+        context->StartTelemetry.adapter_state =
+            APPLE_BCM_WIFI_ADAPTER_CREATE_FAILED;
+        context->StartTelemetry.adapter_exposure_status = (int32_t)status;
         WIFI_LOG(DPFLTR_ERROR_LEVEL, "WifiAdapterInitialize failed 0x%08lx\n",
                 status);
         return status;
     }
     status = NetAdapterStart(adapter);
+    context->StartTelemetry.adapter_start_status = (int32_t)status; /* v53 */
     if (!NT_SUCCESS(status)) {
+        context->StartTelemetry.adapter_state =
+            APPLE_BCM_WIFI_ADAPTER_CREATE_FAILED;
+        context->StartTelemetry.adapter_exposure_status = (int32_t)status;
         WIFI_LOG(DPFLTR_ERROR_LEVEL, "NetAdapterStart failed 0x%08lx\n",
                 status);
         return status;
@@ -2788,6 +2948,8 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
         }
     }
 
+    context->StartTelemetry.adapter_state = APPLE_BCM_WIFI_ADAPTER_CREATED;
+    context->StartTelemetry.adapter_exposure_status = (int32_t)STATUS_SUCCESS;
     AppleBcmWifiSetStage(context, APPLE_BCM_WIFI_STAGE_ADAPTER_CREATED,
                          STATUS_SUCCESS);
     WIFI_LOG(DPFLTR_INFO_LEVEL, "%s", "adapter created\n");
@@ -2855,10 +3017,13 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     /*
      * Ask NetAdapterCx to run the RX advance callback. Only meaningful once
-     * the queue exists; before that the frames simply queue up in the FIFO and
-     * are delivered on the first advance.
+     * the queue exists AND the framework has enabled notifications: the
+     * EvtSetNotificationEnabled contract is edge-triggered, so waking it while
+     * notifications are disabled is a violation. Frames staged while disabled
+     * are not lost -- they stay in the FIFO and are flushed by the notify that
+     * AppleBcmWifiEvtSetRxQueueNotification issues when the framework re-enables.
      */
-    if (Context->RxQueue != NULL)
+    if (Context->RxQueue != NULL && Context->RxNotificationEnabled != 0)
         NetRxQueueNotifyMoreReceivedPacketsAvailable(Context->RxQueue);
 }
 
@@ -2891,18 +3056,79 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         break;
     case APPLE_BCM_WIFI_EVENT_DISASSOC_IND:
     case APPLE_BCM_WIFI_EVENT_DEAUTH_IND:
+    case APPLE_BCM_WIFI_EVENT_DEAUTH:
+        /*
+         * DEAUTH(5) joined DEAUTH_IND(6)/DISASSOC_IND(12) in 0.74.0.0: the
+         * 0.73 event mask enables it (audit W4-4) and brcmfmac's
+         * brcmf_notify_connect_status treats all three as the same
+         * link-loss (brcmf_is_linkdown includes DEAUTH), so an event that
+         * now arrives must not fall into the default arm and change
+         * nothing.
+         */
         up = FALSE;
         WIFI_LOG(DPFLTR_INFO_LEVEL,
                 "firmware %s event; link down (reason=%lu)\n",
                 Event->event_code == APPLE_BCM_WIFI_EVENT_DISASSOC_IND
                     ? "DISASSOC_IND"
-                    : "DEAUTH_IND",
+                    : (Event->event_code == APPLE_BCM_WIFI_EVENT_DEAUTH_IND
+                           ? "DEAUTH_IND"
+                           : "DEAUTH"),
                 Event->reason);
         /* If a connect was in flight this is how it failed; otherwise this is
          * the tail of a disconnect the host asked for. */
         AppleBcmWifiWdiCompleteConnect(Context, FALSE);
         AppleBcmWifiWdiCompleteDisconnect(Context);
         break;
+    case APPLE_BCM_WIFI_EVENT_ROAM:
+        /*
+         * ROAM(19), newly enabled by the 0.73 mask. brcmfmac's handler
+         * (brcmf_notify_roaming_status) treats a SUCCESS-status roam on a
+         * connected interface as "the BSSID moved underneath you" and
+         * refreshes its notion of the BSS. The full WiFiCx roam flow (a
+         * fresh ASSOCIATION_RESULT with ReAssociation=TRUE and the new
+         * BSS's detail) is NOT implemented yet -- fabricating one without
+         * querying the new BSS would hand the stack an association result
+         * with invented cipher state. What IS correct and cheap: track the
+         * new BSSID (the event's addr) so later disconnects/associations
+         * name the right peer, keep the link up, and say what happened.
+         * FLAGGED as a partial handler by construction.
+         */
+        WIFI_LOG(DPFLTR_INFO_LEVEL,
+                "firmware ROAM event: status=%lu new bssid "
+                "%02x:%02x:%02x:%02x:%02x:%02x; link state unchanged, WDI "
+                "roam indication not yet implemented\n",
+                Event->status, Event->address[0], Event->address[1],
+                Event->address[2], Event->address[3], Event->address[4],
+                Event->address[5]);
+        if (Event->status == APPLE_BCM_WIFI_E_STATUS_SUCCESS &&
+            Context->LinkUp) {
+            KIRQL irql;
+
+            KeAcquireSpinLock(&Context->WdiLock, &irql);
+            RtlCopyMemory(Context->Wdi.ConnectBssid, Event->address,
+                          sizeof(Context->Wdi.ConnectBssid));
+            KeReleaseSpinLock(&Context->WdiLock, irql);
+        }
+        return;
+    case APPLE_BCM_WIFI_EVENT_MIC_ERROR:
+        /*
+         * MIC_ERROR(17), newly enabled. brcmfmac forwards this to
+         * cfg80211_michael_mic_failure -- TKIP countermeasures. This driver
+         * refuses TKIP outright at both the connect and the key-programming
+         * boundary, so a MIC error against a CCMP-only configuration is a
+         * firmware-level anomaly worth shouting about, not a state change
+         * to fabricate. BRCMF_EVENT_MSG_GROUP (0x04) in flags names the
+         * key kind, exactly as brcmf_notify_mic_status reads it.
+         */
+        WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                "firmware MIC_ERROR event (%s key, flags=0x%04x, "
+                "peer %02x:%02x:%02x:%02x:%02x:%02x): this driver programs "
+                "CCMP only, so a MIC failure should be impossible -- "
+                "investigate before trusting this link\n",
+                (Event->flags & 0x0004u) ? "group" : "pairwise", Event->flags,
+                Event->address[0], Event->address[1], Event->address[2],
+                Event->address[3], Event->address[4], Event->address[5]);
+        return;
     case APPLE_BCM_WIFI_EVENT_SET_SSID:
         WIFI_LOG(DPFLTR_INFO_LEVEL,
                 "firmware SET_SSID event: status=%lu (%s)\n", Event->status,
@@ -2981,8 +3207,9 @@ AppleBcmWifiEvtCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *TxQueueInit)
     NETPACKETQUEUE queue;
     NTSTATUS status;
 
-    NET_PACKET_QUEUE_CONFIG_INIT(&config, AppleBcmWifiEvtAdvanceTxQueue, NULL,
-                                 AppleBcmWifiEvtCancelQueue);
+    NET_PACKET_QUEUE_CONFIG_INIT(&config, AppleBcmWifiEvtAdvanceTxQueue,
+                                 AppleBcmWifiEvtSetTxQueueNotification,
+                                 AppleBcmWifiEvtCancelTxQueue);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
                                             APPLE_BCM_WIFI_OBJECT_CONTEXT);
     status = NetTxQueueCreate(TxQueueInit, &attributes, &config, &queue);
@@ -3002,6 +3229,10 @@ AppleBcmWifiEvtCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *TxQueueInit)
     }
     AppleBcmWifiGetObjectContext(queue)->DeviceContext = context;
     context->TxQueue = queue;
+    /* v53 discriminator: WiFiCx created the TX datapath queue -> it got past
+     * adapter config into the operational datapath. Persisted by the poll timer. */
+    context->StartTelemetry.tx_queue_created++;
+    (VOID)InterlockedExchange(&context->WdiTraceDirty, 1);
     return STATUS_SUCCESS;
 }
 
@@ -3015,8 +3246,9 @@ AppleBcmWifiEvtCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT *RxQueueInit)
     NETPACKETQUEUE queue;
     NTSTATUS status;
 
-    NET_PACKET_QUEUE_CONFIG_INIT(&config, AppleBcmWifiEvtAdvanceRxQueue, NULL,
-                                 AppleBcmWifiEvtCancelQueue);
+    NET_PACKET_QUEUE_CONFIG_INIT(&config, AppleBcmWifiEvtAdvanceRxQueue,
+                                 AppleBcmWifiEvtSetRxQueueNotification,
+                                 AppleBcmWifiEvtCancelRxQueue);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
                                             APPLE_BCM_WIFI_OBJECT_CONTEXT);
     status = NetRxQueueCreate(RxQueueInit, &attributes, &config, &queue);
@@ -3034,7 +3266,64 @@ AppleBcmWifiEvtCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT *RxQueueInit)
     }
     AppleBcmWifiGetObjectContext(queue)->DeviceContext = context;
     context->RxQueue = queue;
+    context->StartTelemetry.rx_queue_created++; /* v53 discriminator */
+    (VOID)InterlockedExchange(&context->WdiTraceDirty, 1);
     return STATUS_SUCCESS;
+}
+
+/*
+ * RX notification gate. MANDATORY: NET_PACKET_QUEUE_CONFIG_INIT annotates
+ * EvtSetNotificationEnabled _In_ (required), and passing NULL made
+ * NetRxQueueCreate/NetTxQueueCreate bugcheck 0x19E (BUGCODE_NETADAPTER_DRIVER)
+ * the instant the datapath started. Runs at PASSIVE_LEVEL.
+ *
+ * The producer (AppleBcmWifiIndicateReceive, completion DPC/poll) wakes the
+ * framework per staged frame, but only while notifications are enabled. When
+ * the framework re-enables, any frame that arrived during the disabled window
+ * is still in the staging FIFO, so wake it once here if the FIFO is non-empty.
+ * The flag is published (InterlockedExchange) BEFORE the backlog check so the
+ * producer either observes "enabled" and wakes, or is caught by this check --
+ * no wake is ever lost. An empty FIFO issues no wake, so the framework is never
+ * re-entered with nothing to do (no busy loop).
+ */
+VOID NTAPI
+AppleBcmWifiEvtSetRxQueueNotification(NETPACKETQUEUE PacketQueue,
+                                     BOOLEAN NotificationEnabled)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetObjectContext(PacketQueue)->DeviceContext;
+    KIRQL irql;
+    BOOLEAN backlog;
+
+    InterlockedExchange(&context->RxNotificationEnabled,
+                        NotificationEnabled ? 1 : 0);
+    if (!NotificationEnabled)
+        return;
+
+    KeAcquireSpinLock(&context->RxStageLock, &irql);
+    backlog = (BOOLEAN)(context->RxStageHead != context->RxStageTail);
+    KeReleaseSpinLock(&context->RxStageLock, irql);
+    if (backlog)
+        NetRxQueueNotifyMoreReceivedPacketsAvailable(PacketQueue);
+}
+
+/*
+ * TX notification gate. MANDATORY for the same reason as the RX gate.
+ * AppleBcmWifiEvtAdvanceTxQueue transmits AND releases every packet in the same
+ * pass -- there is no deferred TX-status completion in this driver, so there is
+ * never asynchronous "more completed packets" work to announce and no
+ * NetTxQueueNotifyMoreCompletedPacketsAvailable call is warranted. The callback
+ * still must exist; it only records the state. Runs at PASSIVE_LEVEL.
+ */
+VOID NTAPI
+AppleBcmWifiEvtSetTxQueueNotification(NETPACKETQUEUE PacketQueue,
+                                     BOOLEAN NotificationEnabled)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetObjectContext(PacketQueue)->DeviceContext;
+
+    InterlockedExchange(&context->TxNotificationEnabled,
+                        NotificationEnabled ? 1 : 0);
 }
 
 /*
@@ -3192,15 +3481,34 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
     fragmentRing->NextIndex = fragmentIndex;
 }
 
+/*
+ * Cancellation must return everything the driver owns: drive Begin/Next to End
+ * so the framework sees no driver-held packets. This MUST be split TX/RX exactly
+ * like the advance callbacks above -- NetTxQueueGetRingCollection (table index
+ * 66) and NetRxQueueGetRingCollection (index 61) are DISTINCT, type-checked
+ * functions, and calling the TX accessor on the RX queue is a NetAdapterCx
+ * contract violation that bugchecks 0x19E BUGCODE_NETADAPTER_DRIVER when the RX
+ * queue is cancelled -- i.e. at datapath-stop / shutdown. A single shared cancel
+ * callback (which called the TX accessor for both) was that bug; see the note at
+ * the top of the datapath section for why one handle type cannot serve both.
+ */
 VOID NTAPI
-AppleBcmWifiEvtCancelQueue(NETPACKETQUEUE PacketQueue)
+AppleBcmWifiEvtCancelTxQueue(NETPACKETQUEUE PacketQueue)
 {
-    /*
-     * Cancellation must return everything the driver owns. For TX that means
-     * releasing every outstanding packet; for RX it means publishing the
-     * indices unchanged. Both are expressed by driving Begin/Next to End.
-     */
     NET_RING_COLLECTION const *rings = NetTxQueueGetRingCollection(PacketQueue);
+    NET_RING *packetRing = NetRingCollectionGetPacketRing(rings);
+    NET_RING *fragmentRing = NetRingCollectionGetFragmentRing(rings);
+
+    packetRing->BeginIndex = packetRing->EndIndex;
+    packetRing->NextIndex = packetRing->EndIndex;
+    fragmentRing->BeginIndex = fragmentRing->EndIndex;
+    fragmentRing->NextIndex = fragmentRing->EndIndex;
+}
+
+VOID NTAPI
+AppleBcmWifiEvtCancelRxQueue(NETPACKETQUEUE PacketQueue)
+{
+    NET_RING_COLLECTION const *rings = NetRxQueueGetRingCollection(PacketQueue);
     NET_RING *packetRing = NetRingCollectionGetPacketRing(rings);
     NET_RING *fragmentRing = NetRingCollectionGetFragmentRing(rings);
 

@@ -107,6 +107,8 @@ int agxw_create_allocation_plan(
         (allocation->flags & AGXW_ALLOC_VM_PRIVATE) != 0u ? 1u : 0u;
     plan.shareable =
         (allocation->flags & AGXW_ALLOC_SHAREABLE) != 0u ? 1u : 0u;
+    plan.primary =
+        (allocation->flags & AGXW_ALLOC_PRIMARY) != 0u ? 1u : 0u;
 
     *out_plan = plan;
     return AGXW_MEMORY_OK;

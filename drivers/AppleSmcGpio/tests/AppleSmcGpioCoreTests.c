@@ -159,6 +159,137 @@ static void test_mask_planning(void)
           "insufficient capacity rejected");
 }
 
+/*
+ * The DEVICE_CONTROL preprocess ownership decision.  What is pinned here is
+ * the measured GpioClx routing seam (msgpioclx 26100 ARM64): the class
+ * extension serves the diagnostic IOCTL only for resource-hub connection
+ * files -- whose file name is the 16-hex-digit connection id, so 34 bytes
+ * with the leading backslash -- and refuses it on a device-interface open,
+ * whose remaining file name is empty.  The preprocess must own exactly the
+ * refused case and nothing else, or it either steals GpioClx's working
+ * connection dispatch or leaves the battery transport dead.
+ */
+static void test_diag_preprocess_ownership(void)
+{
+    /* CTL_CODE(FILE_DEVICE_GPIO=0x48, 0x2, METHOD_BUFFERED, FILE_ANY_ACCESS);
+     * AppleSmcGpio.c C_ASSERTs this against <gpio.h>. */
+    check(NTASI_SMCGPIO_DIAG_IOCTL == 0x480008u, "diag IOCTL literal");
+    /* The v2 wire ABI the battery marshals (AppleSmcBatteryLink.c). */
+    check(NTASI_SMCGPIO_DIAG_IN_SIZE == 24u, "diag IN wire size (v3 fan fields)");
+    check(NTASI_SMCGPIO_DIAG_OUT_SIZE == 80u, "diag OUT wire size");
+
+    check(ntasi_smcgpio_diag_preprocess_owns(0x480008u, true, 0),
+          "diag IOCTL on an interface handle is ours");
+    check(!ntasi_smcgpio_diag_preprocess_owns(0x480008u, true, 34),
+          "diag IOCTL on a resource-hub connection handle stays GpioClx's");
+    check(!ntasi_smcgpio_diag_preprocess_owns(0x480008u, false, 0),
+          "a file-less kernel IRP is never ours");
+    /* GpioClx's own IOCTLs and unknown codes pass down on ANY handle. */
+    check(!ntasi_smcgpio_diag_preprocess_owns(0x480000u, true, 0),
+          "READ_PINS passes down");
+    check(!ntasi_smcgpio_diag_preprocess_owns(0x480004u, true, 0),
+          "WRITE_PINS passes down");
+    check(!ntasi_smcgpio_diag_preprocess_owns(0x48000Cu, true, 0),
+          "0x48000C passes down");
+    check(!ntasi_smcgpio_diag_preprocess_owns(0x480010u, true, 0),
+          "COMMIT_FUNCTION_CONFIG_PINS passes down");
+    check(!ntasi_smcgpio_diag_preprocess_owns(0x480014u, true, 0),
+          "an unknown code passes down");
+}
+
+/*
+ * Battery charge-limit percent -> SMC key/value mapping, mirroring the
+ * fan write-small clamp doctrine.  Provenance for every constant and rule is
+ * Linux macsmc-power.c (see AppleSmcGpioCore.h): CHWA is the modern one-byte
+ * flag (fixed 80% cap, enabled when the requested end threshold <= 95), CHLS
+ * the legacy two-byte u16 (0x100 force-discharge bit | clamp(percent,[10,99]),
+ * or 0 for no limit).  A present key of an unexpected width is refused.
+ */
+static void test_charge_limit_mapping(void)
+{
+    struct ntasi_smc_charge_plan plan;
+
+    /* Neither key present -> fail closed (the SoC may expose neither). */
+    check(ntasi_smc_plan_charge_limit(80, false, 0, false, 0, &plan) ==
+              NTASI_SMC_CHARGE_ERR_UNSUPPORTED,
+          "no charge-limit key -> unsupported");
+    /* Argument guards. */
+    check(ntasi_smc_plan_charge_limit(101, true, 1, false, 0, &plan) ==
+              NTASI_SMC_CHARGE_ERR_ARGUMENT,
+          "percent > 100 refused");
+    check(ntasi_smc_plan_charge_limit(80, true, 1, false, 0, NULL) ==
+              NTASI_SMC_CHARGE_ERR_ARGUMENT,
+          "null plan refused");
+
+    /* -- CHWA (modern flag): width doctrine + enable window --------------- */
+    check(ntasi_smc_plan_charge_limit(80, true, 2, false, 0, &plan) ==
+              NTASI_SMC_CHARGE_ERR_WIDTH,
+          "CHWA of a surprise width refused, not written");
+
+    check(ntasi_smc_plan_charge_limit(80, true, 1, false, 0, &plan) ==
+              NTASI_SMC_CHARGE_OK,
+          "CHWA 80% plan ok");
+    check(plan.method == NTASI_SMC_CHARGE_METHOD_CHWA && plan.chwa_value == 1 &&
+              plan.write_size == 1 && plan.applied_percent == 80,
+          "CHWA 80 -> flag=1, effective 80%");
+    check(ntasi_smc_plan_charge_limit(1, true, 1, false, 0, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chwa_value == 1,
+          "CHWA 1 -> enable (bottom of window)");
+    check(ntasi_smc_plan_charge_limit(95, true, 1, false, 0, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chwa_value == 1,
+          "CHWA 95 (write threshold) -> enable");
+
+    /* 0 and 96..100 are "no limit" -> disable, effective 100. */
+    check(ntasi_smc_plan_charge_limit(0, true, 1, false, 0, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chwa_value == 0 &&
+              plan.applied_percent == 100,
+          "CHWA 0 -> disable, effective 100%");
+    check(ntasi_smc_plan_charge_limit(96, true, 1, false, 0, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chwa_value == 0,
+          "CHWA 96 (> write threshold) -> disable");
+    check(ntasi_smc_plan_charge_limit(100, true, 1, false, 0, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chwa_value == 0 &&
+              plan.applied_percent == 100,
+          "CHWA 100 -> disable, effective 100%");
+
+    /* CHWA is preferred over CHLS when both exist (macsmc detection order). */
+    check(ntasi_smc_plan_charge_limit(80, true, 1, true, 2, &plan) ==
+              NTASI_SMC_CHARGE_OK &&
+              plan.method == NTASI_SMC_CHARGE_METHOD_CHWA,
+          "CHWA preferred over CHLS");
+
+    /* -- CHLS (legacy u16): width doctrine + encoding + clamp ------------- */
+    check(ntasi_smc_plan_charge_limit(80, false, 0, true, 1, &plan) ==
+              NTASI_SMC_CHARGE_ERR_WIDTH,
+          "CHLS of a surprise width refused, not written");
+
+    check(ntasi_smc_plan_charge_limit(80, false, 0, true, 2, &plan) ==
+              NTASI_SMC_CHARGE_OK,
+          "CHLS 80% plan ok");
+    check(plan.method == NTASI_SMC_CHARGE_METHOD_CHLS &&
+              plan.chls_value == (0x100u | 80u) && plan.write_size == 2 &&
+              plan.applied_percent == 80,
+          "CHLS 80 -> 0x150 (force-discharge | 80), effective 80%");
+    check(ntasi_smc_plan_charge_limit(99, false, 0, true, 2, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chls_value == (0x100u | 99u) &&
+              plan.applied_percent == 99,
+          "CHLS 99 -> 0x163");
+    /* 1..9 clamps up to the firmware minimum of 10. */
+    check(ntasi_smc_plan_charge_limit(5, false, 0, true, 2, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chls_value == (0x100u | 10u) &&
+              plan.applied_percent == 10,
+          "CHLS 5 -> clamped up to 10");
+    /* 0 and 100 mean no limit -> value 0, effective 100. */
+    check(ntasi_smc_plan_charge_limit(0, false, 0, true, 2, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chls_value == 0 &&
+              plan.applied_percent == 100,
+          "CHLS 0 -> no limit");
+    check(ntasi_smc_plan_charge_limit(100, false, 0, true, 2, &plan) ==
+              NTASI_SMC_CHARGE_OK && plan.chls_value == 0 &&
+              plan.applied_percent == 100,
+          "CHLS 100 -> no limit");
+}
+
 int main(void)
 {
     test_key_map();
@@ -166,6 +297,8 @@ int main(void)
     test_allow_list();
     test_crosscheck();
     test_mask_planning();
+    test_diag_preprocess_ownership();
+    test_charge_limit_mapping();
     printf("AppleSmcGpioCore: pin/key policy contract passed\n");
     return 0;
 }

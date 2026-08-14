@@ -240,6 +240,22 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN LinkUp;
 
     /*
+     * NetAdapterCx notification gates. The framework calls
+     * EvtSetNotificationEnabled(queue, TRUE) when it wants to be woken by
+     * NetRx/TxQueueNotifyMore...Available, and (FALSE) around running the
+     * advance callback. The producer side (AppleBcmWifiIndicateReceive) must
+     * wake the framework only while RX notifications are enabled, or it breaks
+     * the edge-triggered contract. TX completes synchronously inside the
+     * advance callback (no deferred completion), so its flag is informational.
+     */
+    volatile LONG TxNotificationEnabled;
+    volatile LONG RxNotificationEnabled;
+
+    /* Set by the WDI dispatch (any IRQL) when the v52 WDI trace fields change;
+     * the passive poll timer persists them to the registry and clears this. */
+    volatile LONG WdiTraceDirty;
+
+    /*
      * The fragment virtual-address extension. NetAdapterCx does not put buffer
      * pointers in NET_FRAGMENT itself; the VA is carried in a named extension
      * that each queue must query once and then index per fragment. Cached per
@@ -265,6 +281,24 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      */
     APPLE_BCM_WIFI_WDI_STATE Wdi;
     KSPIN_LOCK WdiLock;
+
+    /*
+     * Backing store for the band/PHY capability publication
+     * (AppleBcmWifiWdiPublishRadioCapabilities, 0.74.0.0). WiFiCx's
+     * WifiDeviceSet*Capabilities calls STORE the embedded pointers rather
+     * than deep-copying the lists -- the same property the station
+     * capabilities' static algorithm arrays already work around -- so these
+     * arrays must live exactly as long as the device does: here, not on a
+     * stack and not in a pool block anyone frees. Indices 0/1/2 are the
+     * 2.4/5/6 GHz bands. Sixty-four channel slots cover the largest real
+     * band list (6 GHz defines 59 20-MHz channels); entries beyond the
+     * measured count are simply never referenced.
+     */
+    WDI_CHANNEL_MAPPING_ENTRY BandChannels[3][64];
+    UINT32 BandChannelWidths[3][8];
+    WDI_PHY_TYPE BandPhyTypes[3][8];
+    WIFI_BAND_INFO BandInfo[3];
+    WIFI_PHY_INFO PhyInfo[8];
 } APPLE_BCM_WIFI_DEVICE_CONTEXT, *PAPPLE_BCM_WIFI_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_DEVICE_CONTEXT,
@@ -302,7 +336,10 @@ EVT_NET_ADAPTER_CREATE_TXQUEUE AppleBcmWifiEvtCreateTxQueue;
 EVT_NET_ADAPTER_CREATE_RXQUEUE AppleBcmWifiEvtCreateRxQueue;
 EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceTxQueue;
 EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceRxQueue;
-EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelQueue;
+EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED AppleBcmWifiEvtSetTxQueueNotification;
+EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED AppleBcmWifiEvtSetRxQueueNotification;
+EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelTxQueue;
+EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelRxQueue;
 EVT_WDF_INTERRUPT_ISR AppleBcmWifiEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleBcmWifiEvtInterruptDpc;
 EVT_WDF_TIMER AppleBcmWifiEvtPollTimer;

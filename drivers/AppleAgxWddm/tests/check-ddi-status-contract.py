@@ -5,8 +5,8 @@
 These callbacks are not ordinary NTSTATUS APIs.  dxgkrnl bugchecks on an
 error from the paging SubmitCommand/Patch path or ResetFromTimeout;
 SetPowerState and QueryEngineStatus are likewise required to succeed.
-RestartFromTimeout is different: it must return the exact retained-epoch
-restart result, because SUCCESS permits VidMm to restore purged allocations
+RestartFromTimeout is different: it must return the exact halt/resume or
+fail-stop result, because SUCCESS permits VidMm to restore purged allocations
 and issue paging work immediately. CreateContext accepts only SUCCESS,
 NO_MEMORY, or GRAPHICS_DRIVER_MISMATCH. Keep those boundaries explicit.
 """
@@ -72,11 +72,15 @@ require("return STATUS_SUCCESS;" in reset and
         "ResetFromTimeout can return a fatal status")
 
 restart = function(DRIVER, "AgxwRestartFromTimeout")
-require("AgxwRestartRetainedGpuEpoch" in restart and
+require("AgxwRestartInPlaceGpuEpoch" in restart and
+        "AgxwFinalizeTdrFailStop" in restart and
         "return status;" in restart and
         "return STATUS_SUCCESS;" not in restart and
         "STATUS_NOT_IMPLEMENTED" not in restart,
-        "RestartFromTimeout masks or refuses the retained restart result")
+        "RestartFromTimeout masks the halt/resume or terminal-stop result")
+require("AgxwRestartRetainedGpuEpoch" not in restart and
+        "AgxwRestartAscCpuRetained" not in restart,
+        "RestartFromTimeout still treats raw ASC STOP/START as recovery")
 
 fence = function(COMPLETION, "AgxwQueryCurrentFence")
 require("CurrentFence" in fence and "return STATUS_SUCCESS;" in fence and
@@ -107,10 +111,16 @@ require(render_statuses <= render_allowed,
 
 present = function(RENDER, "AgxwPresent")
 present_statuses = set(re.findall(r"\bSTATUS_[A-Z0-9_]+\b", present))
+# STATUS_PENDING is written only into the scheduler-owned CDD private record;
+# it is never returned from Present. Keep the lexical gate aware of that one
+# internal packet state while still pinning every public return status below.
 require(present_statuses <= {
             "STATUS_SUCCESS",
+            "STATUS_PENDING",
             "STATUS_INVALID_PARAMETER",
+            "STATUS_INVALID_HANDLE",
             "STATUS_GRAPHICS_CANNOTCOLORCONVERT",
+            "STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER",
         },
         f"Present uses undocumented statuses: {sorted(present_statuses)}")
 

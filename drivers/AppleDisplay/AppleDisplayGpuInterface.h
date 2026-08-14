@@ -318,9 +318,9 @@ struct apple_display_scanout_caps_v3 {
      */
     uint32_t completion_max_irql;
     uint32_t max_outstanding_presents; /* at least 1 */
-    /* Nominal frame period of the current mode in nanoseconds (8 333 333 at
-     * the J414s native 120 Hz). Informational: the mode's period, NOT a
-     * promise that completions arrive at that rate. */
+    /* Nominal frame period of the current mode in nanoseconds (16 666 667 at
+     * fixed 60 Hz, 8 333 333 at native 120 Hz). Informational: the mode's
+     * period, NOT a promise that completions arrive at that rate. */
     uint64_t frame_period_ns;
     uint64_t dva_window_base;
     uint64_t dva_window_size;

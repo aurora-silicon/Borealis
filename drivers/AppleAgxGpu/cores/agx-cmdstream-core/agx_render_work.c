@@ -46,8 +46,16 @@ static void put_u32le(uint8_t *p, uint32_t value)
 
 static void put_u64le(uint8_t *p, uint64_t value)
 {
-    put_u32le(p, (uint32_t)value);
-    put_u32le(p + 4, (uint32_t)(value >> 32));
+    volatile uint8_t *bytes = p;
+
+    bytes[0] = (uint8_t)value;
+    bytes[1] = (uint8_t)(value >> 8);
+    bytes[2] = (uint8_t)(value >> 16);
+    bytes[3] = (uint8_t)(value >> 24);
+    bytes[4] = (uint8_t)(value >> 32);
+    bytes[5] = (uint8_t)(value >> 40);
+    bytes[6] = (uint8_t)(value >> 48);
+    bytes[7] = (uint8_t)(value >> 56);
 }
 
 static uint32_t div_round_up_u32(uint32_t value, uint32_t divisor)
@@ -338,7 +346,7 @@ static int validate_vertex(
         !range_init(&dvas[1], config->microsequence_dva, micro_size, 4) ||
         !range_init(&dvas[2], config->notifier_dva, 0xb0, 8) ||
         !range_init(&dvas[3], config->queue_info_dva, 0xb0, 8) ||
-        !range_init(&dvas[4], config->stats_dva, 0x100, 8) ||
+        !range_init(&dvas[4], config->stats_dva, 0x100, 4) ||
         !range_init(&dvas[5], config->scene->preempt_dva,
                     config->scene->preempt_size, 8) ||
         !range_init(&dvas[6], config->timestamps_dva, 32, 8) ||
@@ -1129,6 +1137,9 @@ int ntasi_agx_g14x_init_buffer_init(
     const struct ntasi_agx_g14x_init_buffer_config *config,
     struct ntasi_agx_g14x_render_blob output)
 {
+    volatile uint8_t *bytes;
+    size_t i;
+
     if (config == NULL || output.data == NULL ||
         output.size < NTASI_AGX_G14X_INIT_BUFFER_SIZE ||
         config->vm_slot == 0 || config->vm_slot >= 64 ||
@@ -1137,7 +1148,13 @@ int ntasi_agx_g14x_init_buffer_init(
         (config->buffer_info_dva & 7u) != 0)
         return NTASI_AGX_RENDER_WORK_ERR_ARGUMENT;
 
-    memset(output.data, 0, NTASI_AGX_G14X_INIT_BUFFER_SIZE);
+    /* This packed blob contains a u64 at 0x14.  Clang can lower a constant
+     * memset to overlapping x-register stores at 0x04/0x0c/0x14; Windows'
+     * kernel alignment checking faults those stores before the serializer can
+     * overwrite them bytewise. */
+    bytes = output.data;
+    for (i = 0; i < NTASI_AGX_G14X_INIT_BUFFER_SIZE; i++)
+        bytes[i] = 0;
     put_u32le(output.data, 6);
     put_u32le(output.data + 0x04, config->vm_slot);
     put_u32le(output.data + 0x08, config->buffer_slot);

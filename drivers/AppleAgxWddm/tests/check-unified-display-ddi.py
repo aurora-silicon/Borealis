@@ -46,8 +46,9 @@ for token in (
 ):
     require(token in CAPS, f"native presentation caps omit {token}")
     checks += 1
-require("DriverSupportsCddDwmInterop" not in CAPS,
-        "driver claims the unimplemented CDD/DWM copy-present contract")
+require("caps->PresentationCaps.DriverSupportsCddDwmInterop = 1;" in CAPS and
+        "caps->PresentationCaps.NoScreenToScreenBlt = 1;" in CAPS,
+        "implemented CDD/DWM copy-present contract is not advertised with its same-allocation limit")
 checks += 1
 
 for token in (
@@ -144,10 +145,11 @@ require("NTASI_AGX_RESOURCE_COUNT +" in RESOURCES and
         "combined _CRS is not normalized by the shared DCP validator")
 checks += 1
 
-# The BasicDisplay/KMDOD NOTSPECIFIED target was useful to the old standalone
-# WDDM1.2 device, but live full-WDDM2 dxgkrnl rejects it even as the only mode
-# with INVALID_FREQUENCY. Keep the single explicit timing accepted by WDDM2;
-# the monitor set carries the identical signal.
+# Full-WDDM2 rejects a driver-created NOTSPECIFIED target at pfnAddMode, so the
+# driver publishes only the explicit timing.  DMM may nevertheless own the
+# timing-unspecified fixed-active-size constraint already; validation must
+# accept that inherited representation so cofunctional enumeration can leave a
+# compatible nonempty set unchanged.
 signal_fill = DISPLAY_LIBRARY[
     DISPLAY_LIBRARY.index("static VOID AppleDisplayFillSignalInfo"):
     DISPLAY_LIBRARY.index("static BOOLEAN AppleDisplaySourceModeMatches")
@@ -166,12 +168,14 @@ target_match = DISPLAY_LIBRARY[
 ]
 target_add = DISPLAY_LIBRARY[
     DISPLAY_LIBRARY.rindex("static NTSTATUS AppleDisplayAddSingleTargetMode"):
-    DISPLAY_LIBRARY.rindex("static BOOLEAN AppleDisplaySourceModeSetWasConsumed")
+    DISPLAY_LIBRARY.rindex("static NTSTATUS AppleDisplaySourceModeSetNeedsRebuild")
 ]
 require("AppleDisplayFillNotSpecifiedSignalInfo" in DISPLAY_LIBRARY and
         "AppleDisplayFillSignalInfo" in target_match and
-        target_match.count("AppleDisplaySignalInfosEqual") == 2,
-        "target-mode support does not accept both proven timing shapes")
+        "AppleDisplayFillNotSpecifiedSignalInfo" in target_match and
+        target_match.count("AppleDisplaySignalInfosEqual") == 2 and
+        "AppleDisplayFillNotSpecifiedSignalInfo" not in target_add,
+        "target validation/publication do not distinguish inherited DMM constraint")
 checks += 1
 require("target_native_add_status" in target_add and
         "target_fallback_add_status" in target_add and
@@ -184,13 +188,16 @@ cofunc = DISPLAY_LIBRARY[
     DISPLAY_LIBRARY.index("static NTSTATUS AppleDisplayEnumVidPnCofuncModalityInner"):
     DISPLAY_LIBRARY.index("static NTSTATUS AppleDisplayCommitVidPnInner")
 ]
-require("BOOLEAN SupportFieldsDetermined = FALSE;" in cofunc and
-        cofunc.count("SupportFieldsDetermined = TRUE;") == 2 and
+require("BOOLEAN SupportFieldsChanged = FALSE;" in cofunc and
+        cofunc.count("SupportFieldsChanged = TRUE;") == 2 and
+        "Diagnostics->LastScalingSupportAfter !=" in cofunc and
+        "Diagnostics->LastRotationSupportAfter !=" in cofunc and
+        "if (SupportFieldsChanged)" in cofunc and
         "RotationSupport.Offset0 = 1;" in cofunc and
         "pfnUpdatePathSupportInfo" in cofunc and
         "Diagnostics->PathUpdates++;" in cofunc and
-        "PathModified" not in cofunc,
-        "cofunc does not complete the non-pivot support-determination handshake")
+        "SupportFieldsDetermined" not in cofunc,
+        "cofunc does not preserve the stable support fixed point")
 checks += 1
 
 for field, callback in (
@@ -284,7 +291,8 @@ require("asi_disp_j414s_select_fixed_refresh" in DISPLAY_LIBRARY and
 checks += 1
 require("Platform->DcpepReady &&" in DISPLAY_RTKIT and
         "Platform->Fixed120Enabled" in DISPLAY_RTKIT and
-        "SelectedTimingFps16_16 ==" in DISPLAY_RTKIT and
+        "asi_disp_j414s_refresh_from_selected_fps" in DISPLAY_RTKIT and
+        "EffectiveRefreshHz == ASI_DISP_J414S_REFRESH_HZ" in DISPLAY_RTKIT and
         "ASI_DISP_SWAP_FRAME_NS_60HZ" in DISPLAY_RTKIT and
         "ASI_DISP_SWAP_FRAME_NS_120HZ" in DISPLAY_RTKIT,
         "DCP timing and swap epoch do not share the default-off fixed-rate gate")
@@ -293,17 +301,18 @@ rtkit_boot = DISPLAY_RTKIT[
     DISPLAY_RTKIT.index("NTSTATUS AppleDisplayRtkitPlatformBoot"):
     DISPLAY_RTKIT.index("NTSTATUS AppleDisplayRtkitPlatformQuiesce")
 ]
-afk_ready = rtkit_boot.index("NTASI_AFK_STATE_STARTED")
+dcpep_start = rtkit_boot.index("ASI_DCPEP_ENDPOINT")
+iboot_endpoint = rtkit_boot.index("ASI_DCP_IB_ENDPOINT", dcpep_start)
+afk_ready = rtkit_boot.index("NTASI_AFK_STATE_STARTED", iboot_endpoint)
 iboot_discover = rtkit_boot.index("asi_dcp_iboot_runtime_discover", afk_ready)
 panel_power = rtkit_boot.index("AppleDisplayIbootSetPower", iboot_discover)
 hpd_ready = rtkit_boot.index(
     "if (!Hpd || Platform->TimingCount == 0", panel_power
 )
-dcpep_start = rtkit_boot.index("ASI_DCPEP_ENDPOINT", hpd_ready)
-timing_select = rtkit_boot.index("APPLE_DISPLAY_DCP_BOOT_TIMING", dcpep_start)
-require(afk_ready < iboot_discover < panel_power < hpd_ready <
-        dcpep_start < timing_select,
-        "async dcpep startup races AFK/iBoot panel readiness or misses timing")
+timing_select = rtkit_boot.index("APPLE_DISPLAY_DCP_BOOT_TIMING", hpd_ready)
+require(dcpep_start < iboot_endpoint < afk_ready < iboot_discover <
+        panel_power < hpd_ready < timing_select,
+        "dcpep does not follow the reference RTKit-before-iBoot ordering")
 checks += 1
 dcpep_pump = DISPLAY_RTKIT[
     DISPLAY_RTKIT.index("static int AppleDisplayDcpepPump"):

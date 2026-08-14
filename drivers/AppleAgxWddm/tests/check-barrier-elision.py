@@ -19,10 +19,43 @@ def require(condition: bool, message: str) -> None:
         raise SystemExit(f"barrier-elision: FAIL: {message}")
 
 
-call = SUBMIT.index("AgxwQueueElideRedundantPriorBarriersLocked(")
-memory = SUBMIT.index("ntasi_agx_submission_memory_plan_build(", call)
+wait_helper = SUBMIT.index(
+    "static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(")
+wait_end = SUBMIT.index("\nstatic ", wait_helper + 1)
+wait_body = SUBMIT[wait_helper:wait_end]
+call = SUBMIT.index(
+    "status = AgxwSubmitWaitForPriorEventsRetirementLocked(", wait_end)
+preflight = SUBMIT.index("result = agxw_submit_preflight_build(", call)
+memory = SUBMIT.index("ntasi_agx_submission_memory_plan_build(", preflight)
 reserve = SUBMIT.index("AgxwQueueSubmitTransactionReserveLocked(", call)
-require(call < memory < reserve, "policy must precede memory plan and reservation")
+require(
+    call < preflight < memory < reserve,
+    "prior-event wait must precede immutable preflight, memory plan and reservation",
+)
+require(
+    wait_body.index("AgxwQueueQueryPriorEventsLocked(")
+    < wait_body.index("ExReleasePushLockExclusive(&Adapter->DeviceLock)")
+    < wait_body.index("KeDelayExecutionThread(")
+    < wait_body.index("ExAcquirePushLockExclusive(&Adapter->DeviceLock)")
+    < wait_body.index("AgxwResolveSubmitContextLocked("),
+    "pending prior event must yield DeviceLock, wait boundedly, reacquire and revalidate",
+)
+require(
+    "(!PriorEvents[0] && !PriorEvents[1])" in wait_body,
+    "retired source must be observed before immutable preflight",
+)
+for identity in (
+    "refreshed.ContextId != context_id",
+    "refreshed.ContextGeneration != context_generation",
+    "refreshed.QueueGeneration != queue_generation",
+    "refreshed.VmId != vm_id",
+):
+    require(identity in wait_body, f"post-wait context proof missing {identity}")
+require(
+    "AgxwSubmitWaitForPriorBarrierRetirementLocked" not in SUBMIT
+    and "AgxwSubmitPlanHasPriorBarrier" not in SUBMIT,
+    "post-plan waiting must not survive and strand a freed source Event slot",
+)
 require(
     "command->explicit_barrier_index[kind] == 0u" in QUEUE,
     "kernel collector must sample only prior-submission barriers",
@@ -93,8 +126,8 @@ for field in (
 ):
     require(field in HEADER and field in QUEUE, f"missing sticky diagnostic {field}")
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 33u" in PUBLIC
-    and "sizeof(struct agxw_paging_diagnostics) == 6768" in PUBLIC
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u" in PUBLIC
+    and "sizeof(struct agxw_paging_diagnostics) == 7744" in PUBLIC
     and PUBLIC.index("tdr_recovery_restart_status")
         < PUBLIC.index("barrier_elision_attempt_count")
         < PUBLIC.index("barrier_elision_source_firmware_stamp")

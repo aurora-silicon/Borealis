@@ -61,6 +61,19 @@ class MuTests(unittest.TestCase):
         self.assertIn("unified Mu GPU ACPI HID/build-define mismatch", launcher)
         self.assertIn("Selected Mu GPU ACPI HID", launcher)
 
+    def test_ntas0024_launcher_mandates_backing_pool(self):
+        launcher = (
+            Path(__file__).resolve().parents[2]
+            / "targets" / "j414s" / "launch-windows.sh"
+        ).read_text(encoding="utf-8")
+        gate = launcher.index('if [[ "$MU_GPU_ACPI_HID" == "NTAS0024" ]]')
+        enable = launcher.index("export AURORADBG_GPU_BACKING_POOL=1", gate)
+        disable = launcher.index("unset AURORADBG_GPU_BACKING_POOL", enable)
+        launch = launcher.index('proxyclient/tools/run_guest.py', disable)
+        self.assertLess(gate, enable)
+        self.assertLess(enable, disable)
+        self.assertLess(disable, launch)
+
     def test_gpu_noacpi_profile_keeps_gpu_reservation_but_hides_devnode(self):
         builder = MuBuilder(Config.defaults())
         self.assertEqual(builder.require_safe_profile("gpu-noacpi"), "gpu-noacpi")

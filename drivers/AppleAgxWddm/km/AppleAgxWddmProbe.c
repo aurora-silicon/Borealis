@@ -194,6 +194,12 @@ VOID AgxwInitializeDisplayAllocationTrace(PAGXW_ADAPTER Adapter)
         AGXW_DISPLAY_ALLOCATION_TRACE_VERSION;
     Adapter->DisplayAllocationTrace.StructSize =
         (UINT32)sizeof(Adapter->DisplayAllocationTrace);
+    RtlZeroMemory(&Adapter->SetAddressTrace,
+                  sizeof(Adapter->SetAddressTrace));
+    Adapter->SetAddressTrace.Magic = AGXW_SET_ADDRESS_TRACE_MAGIC;
+    Adapter->SetAddressTrace.Version = AGXW_SET_ADDRESS_TRACE_VERSION;
+    Adapter->SetAddressTrace.StructSize =
+        (UINT32)sizeof(Adapter->SetAddressTrace);
 }
 
 _Use_decl_annotations_
@@ -221,6 +227,35 @@ VOID AgxwWriteDisplayAllocationTrace(PAGXW_ADAPTER Adapter)
         return;
     RtlInitUnicodeString(&value_name,
                          AGXW_DISPLAY_ALLOCATION_TRACE_VALUE_NAME);
+    (VOID)ZwSetValueKey(key, &value_name, 0, REG_BINARY,
+                        &snapshot, (ULONG)sizeof(snapshot));
+    ZwClose(key);
+}
+
+_Use_decl_annotations_
+VOID AgxwWriteSetAddressTrace(PAGXW_ADAPTER Adapter)
+{
+    struct agxw_set_address_trace snapshot;
+    HANDLE key = NULL;
+    NTSTATUS status;
+    UNICODE_STRING value_name;
+
+    if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    RtlCopyMemory(&snapshot, &Adapter->SetAddressTrace,
+                  sizeof(snapshot));
+    if (snapshot.Magic != AGXW_SET_ADDRESS_TRACE_MAGIC ||
+        snapshot.Version != AGXW_SET_ADDRESS_TRACE_VERSION ||
+        snapshot.StructSize != sizeof(snapshot))
+        return;
+
+    status = IoOpenDeviceRegistryKey(
+        Adapter->PhysicalDeviceObject, PLUGPLAY_REGKEY_DRIVER,
+        KEY_SET_VALUE, &key);
+    if (!NT_SUCCESS(status))
+        return;
+    RtlInitUnicodeString(&value_name, AGXW_SET_ADDRESS_TRACE_VALUE_NAME);
     (VOID)ZwSetValueKey(key, &value_name, 0, REG_BINARY,
                         &snapshot, (ULONG)sizeof(snapshot));
     ZwClose(key);

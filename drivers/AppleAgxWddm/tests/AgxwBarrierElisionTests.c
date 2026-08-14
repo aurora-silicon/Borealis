@@ -381,6 +381,7 @@ static void check_materialized_order(
         ntasi_agx_stamp_next(reservation.start_stamp[2]);
     memset(&resources, 0, sizeof(resources));
     resources.queue_id = 7u;
+    resources.firmware_queue_id = 0x1234u;
     resources.vm_slot = 6u;
     resources.counter_base = 100u;
     resources.notifier_dva = UINT64_C(0x500000000);

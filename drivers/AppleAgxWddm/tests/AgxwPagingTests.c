@@ -104,6 +104,9 @@ static void test_root_address_validation(void)
           "16 KiB-aligned hardware root is valid in either address class");
     check(agxw_root_page_table_address_validate(0u, 0u) == -1,
           "zero root is rejected");
+    check(agxw_root_page_table_address_validate(
+              AGXW_SEGMENT_APERTURE, 0u) == 0,
+          "aperture page zero is a valid non-null segment identity");
     check(agxw_root_page_table_address_validate(0u, UINT64_C(0x1001)) == -1,
           "sub-page Segment0 alignment is rejected");
     check(agxw_root_page_table_address_validate(
@@ -121,46 +124,106 @@ static void test_root_update_action(void)
     const uint32_t entries = 8u;
 
     check(agxw_page_table_root_update_action(
-              0u, 0u, new_root, entries, entries) ==
+              0u, 0u, new_root, entries, entries, 1u) ==
               AGXW_ROOT_UPDATE_PUBLISH,
           "the first valid level-2 update publishes the process root");
     check(agxw_page_table_root_update_action(
-              old_root, entries, old_root, entries, entries) ==
+              old_root, entries, old_root, entries, entries, 0u) ==
               AGXW_ROOT_UPDATE_PUBLISH,
           "an idempotent update of the published root remains publishable");
     check(agxw_page_table_root_update_action(
-              old_root, entries, new_root, entries, entries) ==
+              old_root, entries, new_root, entries, entries, 1u) ==
+              AGXW_ROOT_UPDATE_PUBLISH,
+          "a replacement root publishes desired state without moving contexts");
+    check(agxw_page_table_root_update_action(
+              new_root, entries, old_root, entries, entries, 0u) ==
               AGXW_ROOT_UPDATE_KEEP,
-          "a replacement root update commits without moving the live root");
+          "an ordinary late old-root update cannot oscillate desired state");
 
     check(agxw_page_table_root_update_action(
-              0u, entries, new_root, entries, entries) ==
+              0u, entries, new_root, entries, entries, 1u) ==
               AGXW_ROOT_UPDATE_REFUSE,
           "an empty root with retained entry metadata is refused");
     check(agxw_page_table_root_update_action(
               old_root + AGXW_WDDM_PAGE_SIZE, entries,
-              new_root, entries, entries) == AGXW_ROOT_UPDATE_REFUSE,
+              new_root, entries, entries, 1u) == AGXW_ROOT_UPDATE_REFUSE,
           "a malformed existing root is refused");
     check(agxw_page_table_root_update_action(
-              old_root, entries - 1u, new_root, entries, entries) ==
+              old_root, entries - 1u, new_root, entries, entries, 1u) ==
               AGXW_ROOT_UPDATE_REFUSE,
           "malformed existing root geometry is refused");
     check(agxw_page_table_root_update_action(
               old_root, entries, new_root + AGXW_WDDM_PAGE_SIZE,
-              entries, entries) == AGXW_ROOT_UPDATE_REFUSE,
+              entries, entries, 1u) == AGXW_ROOT_UPDATE_REFUSE,
           "an unaligned update root is refused");
     check(agxw_page_table_root_update_action(
               old_root, entries, UINT64_C(1) << 48,
-              entries, entries) == AGXW_ROOT_UPDATE_REFUSE,
+              entries, entries, 1u) == AGXW_ROOT_UPDATE_REFUSE,
           "an update root outside the physical aperture is refused");
     check(agxw_page_table_root_update_action(
-              old_root, entries, new_root, entries - 1u, entries) ==
+              old_root, entries, new_root, entries - 1u, entries, 1u) ==
               AGXW_ROOT_UPDATE_REFUSE,
           "an update with the wrong root geometry is refused");
     check(agxw_page_table_root_update_action(
-              old_root, entries, new_root, entries, 0u) ==
+              old_root, entries, new_root, entries, 0u, 1u) ==
               AGXW_ROOT_UPDATE_REFUSE,
           "a missing expected root geometry is refused");
+}
+
+static void test_historical_root_match(void)
+{
+    const uint64_t desired = UINT64_C(0x800000);
+    const uint64_t page = 20u;
+    const uint64_t offset = page * AGXW_WDDM_PAGE_SIZE;
+
+    check(agxw_page_table_historical_root_match(
+              AGXW_SEGMENT_APERTURE, offset, 0u, 1u, 0u, 0u,
+              page, 9u, 1u, desired, desired) != 0,
+          "exact unbound owner-qualified historical root matches");
+    check(agxw_page_table_historical_root_match(
+              AGXW_SEGMENT_APERTURE, 0u, 0u, 1u, 0u, 0u,
+              0u, 1u, 1u, desired, desired) != 0,
+          "aperture page zero is retained by its nonzero generation");
+    check(agxw_page_table_historical_root_match(
+              AGXW_SEGMENT_APERTURE, offset, 1u, 1u, 0u, 0u,
+              page, 9u, 1u, desired, desired) == 0,
+          "a live mapping overlap forbids historical reuse");
+    check(agxw_page_table_historical_root_match(
+              AGXW_SEGMENT_APERTURE, offset, 0u, 0u, 0u, 0u,
+              page, 9u, 1u, desired, desired) == 0 &&
+              agxw_page_table_historical_root_match(
+                  AGXW_SEGMENT_APERTURE, offset, 0u, 1u, 1u, 0u,
+                  page, 9u, 1u, desired, desired) == 0 &&
+              agxw_page_table_historical_root_match(
+                  AGXW_SEGMENT_APERTURE, offset, 0u, 1u, 0u, 1u,
+                  page, 9u, 1u, desired, desired) == 0,
+          "free prepared and rebound shadows cannot match history");
+    check(agxw_page_table_historical_root_match(
+              AGXW_SEGMENT_APERTURE, offset, 0u, 1u, 0u, 0u,
+              page, 0u, 1u, desired, desired) == 0 &&
+              agxw_page_table_historical_root_match(
+                  AGXW_SEGMENT_APERTURE, offset, 0u, 1u, 0u, 0u,
+                  page + 1u, 9u, 1u, desired, desired) == 0,
+          "missing generation and foreign aperture page are rejected");
+    check(agxw_page_table_historical_root_match(
+              AGXW_SEGMENT_APERTURE, offset, 0u, 1u, 0u, 0u,
+              page, 9u, 0u, desired, desired) == 0 &&
+              agxw_page_table_historical_root_match(
+                  AGXW_SEGMENT_APERTURE, offset, 0u, 1u, 0u, 0u,
+                  page, 9u, 1u, desired + AGXW_PAGE_SIZE,
+                  desired) == 0,
+          "foreign owner and wrong hardware root are rejected");
+    check(agxw_page_table_historical_root_match(
+              0u, offset, 0u, 1u, 0u, 0u,
+              page, 9u, 1u, desired, desired) == 0 &&
+              agxw_page_table_historical_root_match(
+                  2u, offset, 0u, 1u, 0u, 0u,
+                  page, 9u, 1u, desired, desired) == 0,
+          "only Segment-1 historical identities are eligible");
+    check(agxw_page_table_historical_root_match(
+              AGXW_SEGMENT_APERTURE, UINT64_MAX, 0u, 1u, 0u, 0u,
+              page, 9u, 1u, desired, desired) == 0,
+          "overflowing historical offsets fail closed");
 }
 
 static void test_flush_tlb_slot_action(void)
@@ -851,6 +914,7 @@ int main(void)
     test_dxgk_address_reconstruction();
     test_root_address_validation();
     test_root_update_action();
+    test_historical_root_match();
     test_flush_tlb_slot_action();
     test_prot_mapping();
     test_update_protection_canonicalization();

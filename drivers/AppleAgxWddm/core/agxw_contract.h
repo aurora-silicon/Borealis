@@ -126,7 +126,148 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 33u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u
+
+/* v43 SetRootPageTable decision boundary. The stage is the terminal boundary;
+ * detail records its exact first failed predicate. ENTRY_NOT_READY is a
+ * benign teardown/lifecycle observation and does not increment failures. */
+enum agxw_set_root_stage {
+    AGXW_SET_ROOT_STAGE_NONE = 0u,
+    AGXW_SET_ROOT_STAGE_ENTRY = 1u,
+    AGXW_SET_ROOT_STAGE_ENTRY_NOT_READY = 2u,
+    AGXW_SET_ROOT_STAGE_ARGUMENT = 3u,
+    AGXW_SET_ROOT_STAGE_CONTEXT = 4u,
+    AGXW_SET_ROOT_STAGE_VM = 5u,
+    AGXW_SET_ROOT_STAGE_PROCESS = 6u,
+    AGXW_SET_ROOT_STAGE_RESOLVE_LIVE = 7u,
+    AGXW_SET_ROOT_STAGE_RESOLVE_HISTORY = 8u,
+    AGXW_SET_ROOT_STAGE_DESIRED_MATCH = 9u,
+    AGXW_SET_ROOT_STAGE_BACKEND = 10u,
+    AGXW_SET_ROOT_STAGE_MAPPER = 11u,
+    AGXW_SET_ROOT_STAGE_SUCCESS = 12u,
+};
+
+enum agxw_set_root_detail {
+    AGXW_SET_ROOT_DETAIL_NONE = 0u,
+    AGXW_SET_ROOT_DETAIL_NULL_ARGUMENT = 1u,
+    AGXW_SET_ROOT_DETAIL_IRQL = 2u,
+    AGXW_SET_ROOT_DETAIL_NULL_CONTEXT = 3u,
+    AGXW_SET_ROOT_DETAIL_ENTRY_COUNT = 4u,
+    AGXW_SET_ROOT_DETAIL_ADDRESS = 5u,
+    AGXW_SET_ROOT_DETAIL_ADAPTER_NOT_READY = 6u,
+    AGXW_SET_ROOT_DETAIL_CONTEXT_RESOLVE = 7u,
+    AGXW_SET_ROOT_DETAIL_VM_LOOKUP = 8u,
+    AGXW_SET_ROOT_DETAIL_PROCESS_LOOKUP = 9u,
+    AGXW_SET_ROOT_DETAIL_PROCESS_IDENTITY = 10u,
+    AGXW_SET_ROOT_DETAIL_BACKEND_LOOKUP = 11u,
+    AGXW_SET_ROOT_DETAIL_DESIRED_EMPTY = 12u,
+    AGXW_SET_ROOT_DETAIL_DESIRED_GEOMETRY = 13u,
+    AGXW_SET_ROOT_DETAIL_LIVE_RESOLVED = 14u,
+    AGXW_SET_ROOT_DETAIL_HISTORY_LIVE_OVERLAP = 15u,
+    AGXW_SET_ROOT_DETAIL_HISTORY_LEDGER = 16u,
+    AGXW_SET_ROOT_DETAIL_HISTORY_ABSENT = 17u,
+    AGXW_SET_ROOT_DETAIL_HISTORY_STATE = 18u,
+    AGXW_SET_ROOT_DETAIL_HISTORY_OWNER = 19u,
+    AGXW_SET_ROOT_DETAIL_HISTORY_ROOT = 20u,
+    AGXW_SET_ROOT_DETAIL_HISTORY_AMBIGUOUS = 21u,
+    AGXW_SET_ROOT_DETAIL_RESOLVED_INVALID = 22u,
+    AGXW_SET_ROOT_DETAIL_RESOLVED_MISMATCH = 23u,
+    AGXW_SET_ROOT_DETAIL_BACKEND_SET = 24u,
+    AGXW_SET_ROOT_DETAIL_MAPPER_CONFIGURE = 25u,
+    AGXW_SET_ROOT_DETAIL_SUCCESS_LIVE = 26u,
+    AGXW_SET_ROOT_DETAIL_SUCCESS_HISTORY = 27u,
+    AGXW_SET_ROOT_DETAIL_CONTEXT_WRAPPER = 28u,
+    AGXW_SET_ROOT_DETAIL_CONTEXT_DEVICE = 29u,
+    AGXW_SET_ROOT_DETAIL_CONTEXT_SHAPE = 30u,
+    AGXW_SET_ROOT_DETAIL_CONTEXT_COUNTER = 31u,
+    AGXW_SET_ROOT_DETAIL_CONTEXT_GDI_IDENTITY = 32u,
+    AGXW_SET_ROOT_DETAIL_CONTEXT_VM = 33u,
+    AGXW_SET_ROOT_DETAIL_CONTEXT_VM_IDENTITY = 34u,
+    AGXW_SET_ROOT_DETAIL_SUCCESS_ROOTLESS_SYSTEM = 35u,
+    AGXW_SET_ROOT_DETAIL_CONTEXT_REGISTRY = 36u,
+};
+
+enum agxw_set_root_context_kind {
+    AGXW_SET_ROOT_CONTEXT_NONE = 0u,
+    AGXW_SET_ROOT_CONTEXT_USER = 1u,
+    AGXW_SET_ROOT_CONTEXT_INTERNAL = 2u,
+    AGXW_SET_ROOT_CONTEXT_GDI_INTERNAL = 3u,
+    AGXW_SET_ROOT_CONTEXT_SYSTEM_COMPANION = 4u,
+    AGXW_SET_ROOT_CONTEXT_SYSTEM_ROOTLESS = 5u,
+};
+
+#define AGXW_SET_ROOT_DEVICE_FLAG_SYSTEM_DEVICE UINT32_C(0x00000001)
+#define AGXW_SET_ROOT_DEVICE_FLAG_GDI_DEVICE UINT32_C(0x00000002)
+#define AGXW_SET_ROOT_DEVICE_FLAG_SYSTEM_CONTEXT UINT32_C(0x00000004)
+#define AGXW_SET_ROOT_DEVICE_FLAG_INTERNAL_CONTEXT UINT32_C(0x00000008)
+#define AGXW_SET_ROOT_DEVICE_FLAG_GDI_CONTEXT UINT32_C(0x00000010)
+
+/* v41 direct-scanout bridge stages.  The first failed stage plus its raw
+ * NTSTATUS separates an unconsumed SetAddress FIFO from allocation-ledger,
+ * physical-page, and AppleDisplay MapScanout failures. */
+enum agxw_display_get_or_map_stage {
+    AGXW_DISPLAY_GET_OR_MAP_STAGE_NONE = 0u,
+    AGXW_DISPLAY_GET_OR_MAP_STAGE_ENTRY = 1u,
+    AGXW_DISPLAY_GET_OR_MAP_STAGE_VALIDATE_VIEW = 2u,
+    AGXW_DISPLAY_GET_OR_MAP_STAGE_CACHE_HIT = 3u,
+    AGXW_DISPLAY_GET_OR_MAP_STAGE_EVICT = 4u,
+    AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES = 5u,
+    AGXW_DISPLAY_GET_OR_MAP_STAGE_MAP_SCANOUT = 6u,
+    AGXW_DISPLAY_GET_OR_MAP_STAGE_COMPLETE = 7u,
+};
+
+enum agxw_display_map_scanout_stage {
+    AGXW_DISPLAY_MAP_SCANOUT_STAGE_NONE = 0u,
+    AGXW_DISPLAY_MAP_SCANOUT_STAGE_CALL = 1u,
+    AGXW_DISPLAY_MAP_SCANOUT_STAGE_RETURNED = 2u,
+    AGXW_DISPLAY_MAP_SCANOUT_STAGE_COMPLETE = 3u,
+    AGXW_DISPLAY_MAP_SCANOUT_STAGE_CLEANUP_ONLY = 4u,
+};
+
+enum agxw_display_compatibility_copy_stage {
+    AGXW_DISPLAY_COMPAT_COPY_STAGE_NONE = 0u,
+    AGXW_DISPLAY_COMPAT_COPY_STAGE_ENTRY = 1u,
+    AGXW_DISPLAY_COMPAT_COPY_STAGE_RESOLVE = 2u,
+    AGXW_DISPLAY_COMPAT_COPY_STAGE_FALLBACK_VALIDATE = 3u,
+    AGXW_DISPLAY_COMPAT_COPY_STAGE_FALLBACK_COPY = 4u,
+    AGXW_DISPLAY_COMPAT_COPY_STAGE_APERTURE_PREFLIGHT = 5u,
+    AGXW_DISPLAY_COMPAT_COPY_STAGE_APERTURE_COPY = 6u,
+    AGXW_DISPLAY_COMPAT_COPY_STAGE_COMPLETE = 7u,
+};
+
+enum agxw_display_compatibility_copy_source {
+    AGXW_DISPLAY_COMPAT_COPY_SOURCE_NONE = 0u,
+    AGXW_DISPLAY_COMPAT_COPY_SOURCE_FALLBACK_BACKING = 1u,
+    AGXW_DISPLAY_COMPAT_COPY_SOURCE_APERTURE = 2u,
+};
+#define AGXW_CDD_EXECUTE_STAGE_NONE 0u
+#define AGXW_CDD_EXECUTE_STAGE_ENTRY 1u
+#define AGXW_CDD_EXECUTE_STAGE_LIFECYCLE 2u
+#define AGXW_CDD_EXECUTE_STAGE_DESTINATION_HANDLE 3u
+#define AGXW_CDD_EXECUTE_STAGE_DESTINATION_METADATA 4u
+#define AGXW_CDD_EXECUTE_STAGE_DESTINATION_RESOLVE 5u
+#define AGXW_CDD_EXECUTE_STAGE_SOURCE_HANDLE 6u
+#define AGXW_CDD_EXECUTE_STAGE_SOURCE_METADATA 7u
+#define AGXW_CDD_EXECUTE_STAGE_SOURCE_RESOLVE 8u
+#define AGXW_CDD_EXECUTE_STAGE_SOURCE_IDENTITY 9u
+#define AGXW_CDD_EXECUTE_STAGE_FORMAT 10u
+#define AGXW_CDD_EXECUTE_STAGE_EXTENTS 11u
+#define AGXW_CDD_EXECUTE_STAGE_SOURCE_RECT 12u
+#define AGXW_CDD_EXECUTE_STAGE_DESTINATION_RECT 13u
+#define AGXW_CDD_EXECUTE_STAGE_TRANSLATED_SOURCE_RECT 14u
+#define AGXW_CDD_EXECUTE_STAGE_COPY 15u
+#define AGXW_CDD_EXECUTE_STAGE_COMPLETE 16u
+
+#define AGXW_CDD_ALLOCATION_STATE_VALID UINT32_C(0x00000001)
+#define AGXW_CDD_ALLOCATION_STATE_DESCRIBABLE UINT32_C(0x00000002)
+#define AGXW_CDD_ALLOCATION_STATE_CPU_VISIBLE UINT32_C(0x00000004)
+#define AGXW_CDD_ALLOCATION_STATE_VM_PRIVATE UINT32_C(0x00000008)
+#define AGXW_CDD_ALLOCATION_STATE_SHAREABLE UINT32_C(0x00000010)
+#define AGXW_CDD_ALLOCATION_STATE_PRIMARY UINT32_C(0x00000020)
+#define AGXW_CDD_ALLOCATION_STATE_FORMAT_A8 UINT32_C(0x00000040)
+#define AGXW_CDD_ALLOCATION_STATE_FORMAT_X8 UINT32_C(0x00000080)
+#define AGXW_CDD_ALLOCATION_STATE_GEOMETRY UINT32_C(0x00000100)
+#define AGXW_CDD_ALLOCATION_STATE_LAYOUT_FITS UINT32_C(0x00000200)
 #define AGXW_COMPUTE_DIAG_POINTER_COUNT 12u
 #define AGXW_COMPUTE_DIAG_WORK_HEAD_WORDS 16u
 #define AGXW_COMPUTE_DIAG_WORK_TAIL_WORDS 20u
@@ -145,6 +286,9 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
 #define AGXW_RENDER_DIAG_ATTACHMENT_WORDS 32u
 #define AGXW_RENDER_DIAG_BARRIER_KIND_COUNT 2u
 #define AGXW_RENDER_DIAG_VERTEX_RING_HEAD_COUNT 3u
+#define AGXW_RENDER_TDR_FRAGMENT_WORK_TAIL_OFFSET 0xb40u
+#define AGXW_RENDER_TDR_FRAGMENT_WORK_TAIL_WORDS 65u
+#define AGXW_RENDER_TDR_FRAGMENT_ATTACHMENT_WORDS 6u
 
 enum agxw_tdr_recovery_stage {
     AGXW_TDR_RECOVERY_STAGE_NONE = 0,
@@ -170,6 +314,20 @@ enum agxw_tdr_recovery_stage {
     AGXW_TDR_RECOVERY_STAGE_ASC_WAIT_UAT = 20,
     AGXW_TDR_RECOVERY_STAGE_ASC_RESTART_FIRMWARE = 21,
     AGXW_TDR_RECOVERY_STAGE_ASC_FAIL_STOP = 22,
+};
+
+enum agxw_lifecycle_restart_stage {
+    AGXW_LIFECYCLE_RESTART_NONE = 0,
+    AGXW_LIFECYCLE_RESTART_STOP_ENTRY = 1,
+    AGXW_LIFECYCLE_RESTART_DISPLAY_QUIESCED = 2,
+    AGXW_LIFECYCLE_RESTART_ASC_STOPPED = 3,
+    AGXW_LIFECYCLE_RESTART_OWNERS_DRAINED = 4,
+    AGXW_LIFECYCLE_RESTART_FENCES_TERMINAL = 5,
+    AGXW_LIFECYCLE_RESTART_RETAINED = 6,
+    AGXW_LIFECYCLE_RESTART_FINALIZE = 7,
+    AGXW_LIFECYCLE_RESTART_FRESH_FIRMWARE = 8,
+    AGXW_LIFECYCLE_RESTART_FRESH_QUEUE = 9,
+    AGXW_LIFECYCLE_RESTART_LIVE = 10,
 };
 
 struct agxw_paging_diagnostics {
@@ -396,9 +554,10 @@ struct agxw_paging_diagnostics {
     uint32_t queue_destroy_last_context_id;
     uint32_t queue_destroy_last_stage;
     int32_t queue_destroy_last_status;
-    /* Sticky first-render evidence. A Vulkan render is normally followed by
+    /* Rolling latest-render evidence. A Vulkan render is normally followed by
      * a compute image copy, so ordinary submit diagnostics are immediately
-     * overwritten. This record updates only for a RENDER command and captures
+     * overwritten. This record is replaced only by a RENDER command; its
+     * generation is zero during replacement and published last. It captures
      * the exact UAPI payload, user-UAT walks, serialized work heads and the
      * zero-initialized TVB inputs before firmware can mutate them. Pointer
      * order is VDM, vertex shader, fragment shader, bg, eot, partial-bg,
@@ -722,9 +881,241 @@ struct agxw_paging_diagnostics {
      * this structure give it 8-byte alignment, so v33 ends on the next
      * 8-byte boundary. */
     uint32_t reserved_v33_tail;
+    /* v34: the deep render record is now rolling instead of first-only.  At
+     * ResetFromTimeout entry, before queue rebuild, the KMD also freezes the
+     * exact queue progress plus firmware-mutated fragment tail and the two
+     * microsequence fields that decide attachment-cache maintenance. */
+    uint32_t render_tdr_generation;
+    uint32_t render_tdr_fragment_micro_dva_low;
+    uint32_t render_tdr_fragment_micro_dva_high;
+    int32_t render_tdr_progress_status;
+    int32_t render_tdr_fragment_work_copy_status;
+    uint32_t render_tdr_fragment_work_tail[
+        AGXW_RENDER_TDR_FRAGMENT_WORK_TAIL_WORDS];
+    int32_t render_tdr_fragment_attachment_copy_status;
+    uint32_t render_tdr_fragment_attachment_word[
+        AGXW_RENDER_TDR_FRAGMENT_ATTACHMENT_WORDS];
+    int32_t render_tdr_fragment_count_copy_status;
+    uint32_t render_tdr_fragment_count;
+    int32_t render_tdr_fragment_finalize_copy_status;
+    uint32_t render_tdr_fragment_finalize_has_attachments;
+    /* v35: sticky PnP stop/start evidence. owner_mask uses
+     * enum agxw_tdr_transient_owner; status values are raw NTSTATUS.  The
+     * success counter advances only after fresh firmware, queue, display and
+     * every producer gate are live together. */
+    uint32_t pnp_stop_attempts;
+    uint32_t pnp_stop_successes;
+    uint32_t pnp_restart_attempts;
+    uint32_t pnp_restart_successes;
+    int32_t pnp_restart_status;
+    uint32_t lifecycle_restart_stage;
+    int32_t lifecycle_restart_status;
+    uint32_t lifecycle_owner_mask;
+    uint32_t lifecycle_owner_polls;
+    uint32_t reserved_v35_tail;
+    /* v35 ended at 7136 through four bytes of implicit structure padding.
+     * Materialize them so v36 appends without consuming the frozen ABI tail. */
+    uint32_t reserved_v35_alignment_tail;
+    /* v36: independent PASSIVE Event/stamp poll proof.  queued is a
+     * queued-or-running coalescing owner; active_peak greater than one records
+     * legal callback-tail overlap during a same-item handoff.  The
+     * drain census distinguishes a worker that never entered from one that
+     * reached the completion owner and either won or collided. */
+    uint32_t hardware_completion_poll_work_requests;
+    uint32_t hardware_completion_poll_work_enqueued;
+    uint32_t hardware_completion_poll_work_coalesced;
+    uint32_t hardware_completion_poll_work_queued;
+    uint32_t hardware_completion_poll_work_followup;
+    uint32_t hardware_completion_poll_work_active;
+    uint32_t hardware_completion_poll_work_active_peak;
+    uint32_t hardware_completion_poll_work_entries;
+    uint32_t hardware_completion_poll_work_exits;
+    int32_t hardware_completion_poll_work_last_status;
+    uint32_t application_completion_drain_entries;
+    uint32_t application_completion_drain_owner_busy;
+    uint32_t application_completion_drain_owned;
+    uint32_t application_completion_drain_exits;
+    /* v37: lossless scheduler DPC publication.  Every request generation is
+     * acknowledged only after DxgkCbNotifyDpc returns.  Active coalesces
+     * requests into the running callback; reruns prove it observed a request
+     * published after that pass's snapshot. */
+    uint32_t scheduler_dpc_request_generation;
+    uint32_t scheduler_dpc_ack_generation;
+    uint32_t scheduler_dpc_active;
+    uint32_t scheduler_dpc_requests;
+    uint32_t scheduler_dpc_queue_attempts;
+    uint32_t scheduler_dpc_queue_successes;
+    uint32_t scheduler_dpc_queue_false;
+    uint32_t scheduler_dpc_coalesced;
+    uint32_t scheduler_dpc_entries;
+    uint32_t scheduler_dpc_exits;
+    uint32_t scheduler_dpc_notifies;
+    uint32_t scheduler_dpc_reruns;
+    uint32_t scheduler_dpc_retry_attempts;
+    uint32_t scheduler_dpc_retry_queued;
+    uint32_t scheduler_dpc_retry_coalesced;
+    uint32_t scheduler_dpc_retry_fires;
+    /* v38: full-WDDM CDD/GDI primary update proof.  SetAddress ordinarily
+     * selects one long-lived section-backed primary, so these counters are
+     * the only truthful distinction between a desktop that never submitted a
+     * copy and a copy/fill/diagnostic-refresh failure after admission. */
+    uint32_t cdd_present_entries;
+    uint32_t cdd_present_blts;
+    uint32_t cdd_present_color_fills;
+    uint32_t cdd_present_packets_accepted;
+    uint32_t cdd_present_packets_executed;
+    uint32_t cdd_present_failures;
+    int32_t cdd_present_last_status;
+    uint32_t cdd_present_diagnostic_refreshes;
+    int32_t cdd_present_diagnostic_refresh_status;
+    uint32_t reserved_v38_tail;
+    /* v39: raw CDD admission shape. The WDDM 2 Present union is decoded as
+     * DXGK_PRESENTALLOCATIONINFO, whose 32-byte stride differs from legacy
+     * DXGK_ALLOCATIONLIST. VidMm's handle plus the KMD's exact primary ledger
+     * are the authoritative writable destination. */
+    uint32_t cdd_present_last_reject_reason;
+    uint32_t cdd_present_last_flags;
+    uint32_t cdd_present_last_context_flags;
+    uint32_t cdd_present_last_source_shape;
+    uint32_t cdd_present_last_destination_shape;
+    uint32_t cdd_present_last_num_src_allocations;
+    uint32_t cdd_present_last_num_dst_allocations;
+    uint32_t cdd_present_last_subrect_count;
+    uint32_t cdd_present_last_multipass_offset;
+    /* Make v39's implicit 8-byte-alignment tail explicit so v40 begins at
+     * the old sizeof boundary rather than consuming prefix padding. */
+    uint32_t reserved_v39_tail;
+    /* v40: last CDD executor decision before Present maps internal failures
+     * to STATUS_GRAPHICS_CANNOTCOLORCONVERT.  State masks retain each raw
+     * allocation property, while the resolver statuses distinguish metadata
+     * rejection from absence or ambiguity in the complete aperture ledger. */
+    uint32_t cdd_present_execute_stage;
+    int32_t cdd_present_execute_raw_status;
+    uint32_t cdd_present_execute_source_state;
+    uint32_t cdd_present_execute_destination_state;
+    uint32_t cdd_present_execute_source_format;
+    uint32_t cdd_present_execute_destination_format;
+    uint32_t cdd_present_execute_source_width;
+    uint32_t cdd_present_execute_source_height;
+    uint32_t cdd_present_execute_destination_width;
+    uint32_t cdd_present_execute_destination_height;
+    int32_t cdd_present_execute_source_rect_width;
+    int32_t cdd_present_execute_source_rect_height;
+    int32_t cdd_present_execute_destination_rect_width;
+    int32_t cdd_present_execute_destination_rect_height;
+    int32_t cdd_present_execute_source_resolve_status;
+    int32_t cdd_present_execute_destination_resolve_status;
+    /* v41: SetVidPnSourceAddress -> PASSIVE direct-scanout bridge.  The three
+     * generations prove publication, FIFO consumption, and exact completion
+     * independently.  GetOrMap and MapScanout each retain their own attempt,
+     * last raw status, and last stage so a pre-call allocation-ledger failure
+     * cannot be mistaken for a DCP/DART map failure. */
+    uint32_t display_flip_generation_low;
+    uint32_t display_flip_generation_high;
+    uint32_t display_flip_dequeued_generation_low;
+    uint32_t display_flip_dequeued_generation_high;
+    uint32_t display_flip_completed_generation_low;
+    uint32_t display_flip_completed_generation_high;
+    int32_t display_flip_last_status;
+    uint32_t display_get_or_map_attempts;
+    int32_t display_get_or_map_last_status;
+    uint32_t display_get_or_map_last_stage;
+    uint32_t display_map_scanout_attempts;
+    int32_t display_map_scanout_last_status;
+    uint32_t display_map_scanout_last_stage;
+    uint32_t reserved_v41_tail;
+    /* v42: exact terminal compatibility-copy source and failure boundary.
+     * This fallback completes an accepted display generation when DCP rejects
+     * A408; page/state identify a broken stable-backing invariant without
+     * requiring another held-kernel structure walk. */
+    uint32_t display_compatibility_copy_attempts;
+    uint32_t display_compatibility_copy_successes;
+    uint32_t display_compatibility_copy_last_stage;
+    int32_t display_compatibility_copy_last_status;
+    int32_t display_compatibility_copy_last_page_index;
+    uint32_t display_compatibility_copy_last_page_state;
+    uint32_t display_compatibility_copy_last_source;
+    uint32_t display_compatibility_copy_last_length;
+    /* v43: complete per-context SetRootPageTable resolver/adoption result. */
+    uint32_t set_root_calls;
+    uint32_t set_root_successes;
+    uint32_t set_root_failures;
+    uint32_t set_root_last_stage;
+    uint32_t set_root_last_detail;
+    uint32_t set_root_context_low;
+    uint32_t set_root_context_high;
+    uint32_t set_root_segment_id;
+    uint32_t set_root_offset_low;
+    uint32_t set_root_offset_high;
+    uint32_t set_root_num_entries;
+    uint32_t set_root_vm_id;
+    uint32_t set_root_process_low;
+    uint32_t set_root_process_high;
+    uint32_t set_root_desired_low;
+    uint32_t set_root_desired_high;
+    uint32_t set_root_current_low;
+    uint32_t set_root_current_high;
+    uint32_t set_root_resolved_low;
+    uint32_t set_root_resolved_high;
+    uint32_t set_root_historical_match;
+    int32_t set_root_backend_result;
+    int32_t set_root_platform_status;
+    int32_t set_root_mapper_status;
+    /* v44: wrapper family and exact owning device identity. */
+    uint32_t set_root_context_kind;
+    uint32_t set_root_device_low;
+    uint32_t set_root_device_high;
+    uint32_t set_root_device_flags;
+    /* v45: the display-aperture ledger's shape for the CDD blit source, the
+     * exact per-page predicate that refused its shadow fallback, and whether
+     * DxgkDdiPatch is reached at all.  Between them these separate "VidMm
+     * never mapped it", "it is mapped in chunks we refused", "its shadow
+     * backing is incomplete" and "the resident executor is unreachable" --
+     * four states a bare STATUS_NOT_FOUND cannot tell apart. */
+    uint32_t cdd_source_resolve_allocation_pages;
+    uint32_t cdd_source_resolve_mapping_matches;
+    uint32_t cdd_source_resolve_mapped_pages;
+    uint32_t cdd_source_resolve_base_found;
+    uint32_t cdd_source_resolve_base_offset_pages;
+    uint32_t cdd_source_resolve_base_page_count;
+    uint32_t cdd_source_resolve_contiguous_pages;
+    uint32_t cdd_source_resolve_reject_partial;
+    uint32_t cdd_source_resolve_reject_align;
+    uint32_t cdd_source_resolve_reject_discontiguous;
+    int32_t cdd_fallback_fail_page_index;
+    uint32_t cdd_fallback_fail_predicate;
+    uint32_t cdd_fallback_fail_record_state;
+    uint32_t cdd_patch_call_count;
+    uint32_t cdd_patch_paging_count;
+    uint32_t cdd_patch_record_null_count;
+    uint32_t cdd_patch_reject_count;
+    uint32_t cdd_patch_promoted_count;
+    uint32_t cdd_patch_last_patch_list_length;
+    uint32_t reserved_v45_tail;
+    /* v46: the GPU-VA source route.  A CDD blit source under a
+     * NoPatchingRequired context is in no segment at all, so
+     * AllocationVirtualAddress is the only handle on it; a zero here means
+     * dxgkrnl gave us nothing and no copy is possible by any route. */
+    uint32_t cdd_source_va_low;
+    uint32_t cdd_source_va_high;
+    uint32_t cdd_destination_va_low;
+    uint32_t cdd_destination_va_high;
+    uint32_t cdd_va_copy_attempts;
+    uint32_t cdd_va_copy_successes;
+    int32_t cdd_va_copy_last_status;
+    uint32_t cdd_va_copy_failure_va_low;
+    uint32_t cdd_va_copy_failure_va_high;
+    uint32_t reserved_v46_tail;
+    uint32_t cdd_source_pitch;
+    uint32_t cdd_destination_pitch;
+    /* v47: what the copied source bytes actually contained. */
+    uint32_t cdd_va_copy_byte_or;
+    uint32_t cdd_va_copy_nonzero_pages;
+    uint32_t cdd_va_copy_pages_copied;
+    uint32_t cdd_va_copy_first_nonzero_offset;
 };
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 6768,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 7744,
                "sizeof paging_diagnostics");
 
 /* J414s / M2 Pro pinned identity values. These are what the miniport reports
@@ -769,14 +1160,41 @@ enum agxw_alloc_flags {
      * reuse this bit: a stale version 1 caller that sets it must fail
      * validation, not silently acquire some new meaning. */
     /* Refuse D3DKMTLock2 on this allocation; GPU-only. */
-    AGXW_ALLOC_NO_CPU_MAP = (1u << 4)
+    AGXW_ALLOC_NO_CPU_MAP = (1u << 4),
+    /* This allocation is a desktop primary.  WDDM forbids a primary from
+     * being Cached, PermanentSysMem, Protected, ExistingSysMem, or
+     * ExistingKernelSysMem.  Carry the identity explicitly so both UMD
+     * primaries and dxgkrnl-created standard shared primaries reach the same
+     * fail-closed KMD policy instead of trying to infer it from geometry. */
+    AGXW_ALLOC_PRIMARY = (1u << 5),
+    /* The KMD chose a 128-byte-aligned pitch for this standard surface rather
+     * than the plain width*4 (AgxwStandardAllocationGeometry does this for
+     * cross-adapter GDI textures). The row stride is therefore NOT width*4,
+     * and any copy that assumes it is will shear the image by
+     * (align128(width*4) - width*4) bytes per row -- measured as visible
+     * diagonal tearing on the CDD blit path.
+     *
+     * Carried as a flag bit because struct agxw_alloc_private is a pinned
+     * UMD/KMD blob that must not grow, and the choice is binary: the pitch is
+     * either width*4 or its 128-byte round-up. */
+    AGXW_ALLOC_PITCH_ALIGN128 = (1u << 6)
 };
 
 #define AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP (1u << 3)
 
 #define AGXW_ALLOC_FLAGS_ALL                                                  \
     (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE |    \
-     AGXW_ALLOC_NO_CPU_MAP)
+     AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY | AGXW_ALLOC_PITCH_ALIGN128)
+
+/* Row stride in bytes for a linear standard surface of this width. */
+static inline uint32_t agxw_alloc_pitch(uint32_t width, uint32_t flags)
+{
+    const uint32_t pitch = width * 4u;
+
+    return (flags & AGXW_ALLOC_PITCH_ALIGN128) != 0u
+               ? ((pitch + 127u) & ~127u)
+               : pitch;
+}
 
 _Static_assert((AGXW_ALLOC_FLAGS_ALL & AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP) == 0,
                "the retired timestamp bit must never be accepted again");
@@ -1145,13 +1563,34 @@ _Static_assert(offsetof(struct agxw_sync, timeline_value) == 8, "sync.timeline_v
 _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 
 #define AGXW_SUBMIT_PRIVATE_VERSION_V1 1u
-#define AGXW_SUBMIT_PRIVATE_VERSION 2u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V2 2u
+#define AGXW_SUBMIT_PRIVATE_VERSION 3u
 
 /* Version 2 turns the old MBZ word into a bounded capability declaration.
  * The UMD sets this bit only after enumerating every shader/fixed-function GPU
  * output into the command stream's attachment records. */
 #define AGXW_SUBMIT_WRITE_SET_COMPLETE 0x00000001u
-#define AGXW_SUBMIT_FLAGS_ALL AGXW_SUBMIT_WRITE_SET_COMPLETE
+#define AGXW_SUBMIT_READ_SET_COMPLETE  0x00000002u
+#define AGXW_SUBMIT_FLAGS_ALL \
+    (AGXW_SUBMIT_WRITE_SET_COMPLETE | AGXW_SUBMIT_READ_SET_COMPLETE)
+
+/* A version-3 submit names a bounded, canonical superset of every CPU-writable
+ * GPU range which firmware may read.  Publishing mapped BOs whole is legal and
+ * deliberately preserves native 64-KiB allocation efficiency; omitting a
+ * potentially CPU-dirty read is not. */
+#define AGXW_MAX_READ_RANGES_PER_SUBMIT 256u
+
+struct agxw_submit_read_range {
+    uint64_t gpu_va;
+    uint64_t length;
+};
+
+_Static_assert(offsetof(struct agxw_submit_read_range, gpu_va) == 0,
+               "read_range.gpu_va");
+_Static_assert(offsetof(struct agxw_submit_read_range, length) == 8,
+               "read_range.length");
+_Static_assert(sizeof(struct agxw_submit_read_range) == 16,
+               "sizeof submit_read_range");
 
 /* D3DKMT_SUBMITCOMMAND::pPrivateDriverData. The sync array follows inline:
  * in_sync_count input syncs first, then out_sync_count output syncs.
@@ -1173,6 +1612,18 @@ struct agxw_submit_private {
     /* struct agxw_sync syncs[in_sync_count + out_sync_count]; */
 };
 
+/* Version 3 extends the fixed header.  read ranges immediately follow this
+ * header; any agxw_sync records follow the read-range vector.  Keeping the v2
+ * prefix byte-for-byte stable permits an old direct-only UMD to fail closed
+ * only when fallback-shadow coherency actually requires the new declaration. */
+struct agxw_submit_private_v3 {
+    struct agxw_submit_private base;
+    uint32_t read_range_count;
+    uint32_t reserved;
+    /* struct agxw_submit_read_range read_ranges[read_range_count]; */
+    /* struct agxw_sync syncs[base.in_sync_count + base.out_sync_count]; */
+};
+
 _Static_assert(offsetof(struct agxw_submit_private, version) == 0, "submit.version");
 _Static_assert(offsetof(struct agxw_submit_private, struct_size) == 4, "submit.struct_size");
 _Static_assert(offsetof(struct agxw_submit_private, in_sync_count) == 8, "submit.in_sync_count");
@@ -1180,6 +1631,12 @@ _Static_assert(offsetof(struct agxw_submit_private, out_sync_count) == 12, "subm
 _Static_assert(offsetof(struct agxw_submit_private, result_allocation) == 16, "submit.result_allocation");
 _Static_assert(offsetof(struct agxw_submit_private, flags) == 20, "submit.flags");
 _Static_assert(sizeof(struct agxw_submit_private) == 24, "sizeof submit_private");
+_Static_assert(offsetof(struct agxw_submit_private_v3, read_range_count) == 24,
+               "submit_v3.read_range_count");
+_Static_assert(offsetof(struct agxw_submit_private_v3, reserved) == 28,
+               "submit_v3.reserved");
+_Static_assert(sizeof(struct agxw_submit_private_v3) == 32,
+               "sizeof submit_private_v3");
 
 /* -------------------------------------------------------------------------
  * Escapes -- D3DKMT_ESCAPE::pPrivateDriverData.
@@ -1283,6 +1740,16 @@ int agxw_context_private_validate(const struct agxw_context_private *ctx,
  * `blob_size` covers the header and the syncs together. */
 int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                                  uint32_t blob_size);
+
+static inline const struct agxw_submit_read_range *
+agxw_submit_private_read_ranges(const struct agxw_submit_private *submit)
+{
+    if (submit == NULL || submit->version != AGXW_SUBMIT_PRIVATE_VERSION ||
+        submit->struct_size < sizeof(struct agxw_submit_private_v3))
+        return NULL;
+    return (const struct agxw_submit_read_range *)
+        ((const uint8_t *)submit + submit->struct_size);
+}
 
 /* Validate an escape header and report the payload size the op requires.
  * Writes *out_required_payload on success. Returns 0 or -1. */

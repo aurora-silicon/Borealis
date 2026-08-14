@@ -7,6 +7,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 QUEUE = (ROOT / "km" / "AppleAgxWddmQueue.c").read_text()
 QUEUE_HEADER = (ROOT / "core" / "agxw_queue.h").read_text()
+QUEUE_CORE = (ROOT / "core" / "agxw_queue.c").read_text()
+MATERIALIZER = (
+    ROOT.parent
+    / "AppleAgxGpu"
+    / "cores"
+    / "agx-cmdstream-core"
+    / "agx_submission_materialize.c"
+).read_text()
 SUBMIT = (ROOT / "km" / "AppleAgxWddmSubmit.c").read_text()
 BUILD = (ROOT / "build-macos.sh").read_text()
 
@@ -23,8 +31,40 @@ for field in (
     "struct ntasi_agx_buffer_slot_allocator BufferSlots;",
     "struct ntasi_agx_devctrl_destroy_transaction HeapFlushTransaction;",
     "struct ntasi_agx_heap_garbage_snapshot HeapFlushGarbage;",
+    "uint32_t FirmwareQueueId;",
+    "uint64_t NextFirmwareQueueId;",
 ):
     require(field)
+
+# Firmware queue identity is not the recyclable WDDM ContextId.  Linux Asahi
+# allocates one global Queue ID and carries it through QueueInfo/notifier,
+# Start* event_generation, and the work client sequence.  Pin that split so a
+# later logical queue lifetime cannot inherit firmware state from an old one.
+for token in (
+    "state->NextFirmwareQueueId = 2u;",
+    "AgxwQueueReserveFirmwareIdLocked(",
+    "runtime->FirmwareQueueId = firmware_queue_id;",
+    "firmware_queue_id, Description->priority, workspace->Views,",
+    "runtime->Materialized.config.queue_id != runtime->FirmwareQueueId",
+    "View->FirmwareQueueId = runtime->FirmwareQueueId;",
+    "resources.firmware_queue_id = View->FirmwareQueueId;",
+):
+    require(token, "firmware queue identity")
+for token in (
+    "int agxw_queue_firmware_id_reserve(",
+    "if (next < 2u || next > UINT32_MAX)",
+    "*next_id = next + 1u;",
+):
+    if token not in QUEUE_CORE:
+        raise SystemExit(
+            f"queue-buffer-lifetime: missing monotonic ID core: {token}"
+        )
+if MATERIALIZER.count("config.queue_id = resources->firmware_queue_id;") != 1:
+    raise SystemExit("queue-buffer-lifetime: compute event generation is not firmware-global")
+if MATERIALIZER.count("queue_id = resources->firmware_queue_id;") != 3:
+    raise SystemExit("queue-buffer-lifetime: render/compute firmware identities drifted")
+if "reservation->queue_id != resources->queue_id" not in MATERIALIZER:
+    raise SystemExit("queue-buffer-lifetime: logical ledger identity was conflated")
 
 for private_role, shared_role in (
     ("AGXW_QUEUE_ROLE_NOTIFIER_LIST", "NTASI_AGX_QUEUE_MEMORY_NOTIFIER_LIST"),
@@ -224,6 +264,61 @@ for token in (
     "AgxwQueueSubmitScenesReleaseLocked(",
 ):
     require(token, "render completion ownership")
+
+# A successful InitBuffer establishes the queue Buffer's sticky firmware-slot
+# token.  Upstream drops the active Guard when the last Scene completes but
+# retains last_token, so the next Scene can reacquire the same slot without a
+# new InitBuffer.  Only a rebind that never became a successful submission may
+# invalidate that token.  Pin the WDDM success/fault split at the backing
+# retirement boundary; unconditionally invalidating here caused a 127-slot
+# rotation and one InitBuffer on every frame.
+release_start = QUEUE.index(
+    "static NTSTATUS AgxwQueueSubmitScenesReleaseLocked("
+)
+release_end = QUEUE.index(
+    "static NTSTATUS AgxwQueueSubmitTpcDisposeLocked(", release_start
+)
+release = QUEUE[release_start:release_end]
+if "BOOLEAN InvalidateRebind" not in release:
+    raise SystemExit(
+        "queue-buffer-lifetime: scene release lost explicit rebind outcome"
+    )
+if "Backing->RebindMask != 0u && InvalidateRebind" not in release:
+    raise SystemExit(
+        "queue-buffer-lifetime: successful scene still invalidates sticky slot"
+    )
+
+abort_start = QUEUE.index("NTSTATUS AgxwQueueSubmitBackingAbortLocked(")
+abort_end = QUEUE.index(
+    "static NTSTATUS AgxwQueueSubmitBackingOperationReleaseLocked(",
+    abort_start,
+)
+abort = QUEUE[abort_start:abort_end]
+if "Adapter, Backing, TRUE" not in abort:
+    raise SystemExit(
+        "queue-buffer-lifetime: unpublished rebind no longer invalidates"
+    )
+
+retire_start = QUEUE.index("NTSTATUS AgxwQueueSubmitBackingRetireLocked(")
+retire_end = QUEUE.index(
+    "NTSTATUS AgxwQueueSubmitBackingAttachTokenLocked(", retire_start
+)
+retire = QUEUE[retire_start:retire_end]
+if "Backing->CompletionSucceeded ? FALSE : TRUE" not in retire:
+    raise SystemExit(
+        "queue-buffer-lifetime: completed/faulted rebind outcome is conflated"
+    )
+finalize_start = QUEUE.index(
+    "NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked("
+)
+finalize_end = QUEUE.index(
+    "static NTSTATUS AgxwQueueSubmitScenesReleaseLocked(", finalize_start
+)
+finalize = QUEUE[finalize_start:finalize_end]
+if "backing->CompletionSucceeded = Succeeded ? TRUE : FALSE;" not in finalize:
+    raise SystemExit(
+        "queue-buffer-lifetime: terminal success is not frozen before retire"
+    )
 
 reserve = SUBMIT.index("AgxwQueueSubmitTransactionReserveLocked(")
 grow = SUBMIT.index("AgxwQueueEnsureTvbForRenderLocked(", reserve)

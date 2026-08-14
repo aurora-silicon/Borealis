@@ -71,7 +71,7 @@ static const struct field fields[] = {
     FIELD(pin_writes),
     FIELD(first_key_read),
     FIELD(first_key_bytes),
-    FIELD(reserved0),
+    FIELD(diag_preprocess_served),
     FIELD(reserved1),
 };
 
@@ -153,6 +153,23 @@ static void test_byte_level_round_trip(void)
     assert(read_le(image, offsetof(record_t, first_key_bytes), 4) == 0x1234u);
     assert((read_le(image, offsetof(record_t, flags), 4) &
             APPLE_SMC_GPIO_TELEMETRY_FLAG_KEY_READ_OBSERVED) != 0u);
+
+    /*
+     * The preprocess evidence pair: registration is a flag, delivery is a
+     * counter.  The counter claimed the reserved0 padding slot at offset
+     * 144, so a build without the preprocess is byte-identical to the old
+     * guaranteed-zero padding there -- both statements must stay legible
+     * and the flag value itself is ABI.
+     */
+    assert(APPLE_SMC_GPIO_TELEMETRY_FLAG_DIAG_PREPROCESS == 0x800u);
+    assert(offsetof(record_t, diag_preprocess_served) == 144u);
+    record.flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_DIAG_PREPROCESS;
+    record.diag_preprocess_served = 22u; /* one battery poll pass */
+    memcpy(image, &record, sizeof(image));
+    assert((read_le(image, offsetof(record_t, flags), 4) &
+            APPLE_SMC_GPIO_TELEMETRY_FLAG_DIAG_PREPROCESS) != 0u);
+    assert(read_le(image, offsetof(record_t, diag_preprocess_served), 4) ==
+           22u);
 }
 
 static void test_constants_decode_to_their_documented_ascii(void)

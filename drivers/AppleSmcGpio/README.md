@@ -30,6 +30,18 @@ controller-specific diagnostic surface supports status and key reads only; it
 contains no write verb. `GUID_DEVINTERFACE_APPLE_SMC` lets other devnodes read
 keys without claiming the SMC resources a second time.
 
+On interface handles the diagnostic surface is served by a WDM
+`IRP_MJ_DEVICE_CONTROL` preprocess on the miniport's own FDO, not by
+GpioClx: the class extension (measured, msgpioclx 26100 ARM64) routes the
+diagnostic IOCTL to `CLIENT_ControllerSpecificFunction` only for
+resource-hub connection handles and refuses it on device-interface handles
+with `STATUS_INVALID_DEVICE_REQUEST` -- and a connection handle is exactly
+what `BAT0` (empty `_CRS` by design) can never obtain. The preprocess owns
+only that one refused shape of request; connection-handle dispatch and all
+GPIO I/O pass down to GpioClx unchanged. Telemetry records both the
+registration (flag 0x800) and every call served this way
+(`diag_preprocess_served`).
+
 Versioned telemetry records the actual session result, shared-memory address,
 key-read counters, first successful key, and success marker. A started devnode
 alone does not prove the SMC handshake succeeded.

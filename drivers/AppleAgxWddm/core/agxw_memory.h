@@ -41,7 +41,8 @@ struct agxw_allocation_plan {
     uint8_t disable_large_page_mapping;
     uint8_t vm_private;
     uint8_t shareable;
-    uint8_t reserved[3];
+    uint8_t primary;
+    uint8_t reserved[2];
 };
 
 /*

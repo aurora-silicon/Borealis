@@ -98,6 +98,24 @@ require("AgxwFindPageTableApertureBackingLocked" in PAGING and
         "shadow->HardwarePhysicalAddress.QuadPart" in PAGING and
         "shadow->HardwareCpuAddress" in PAGING,
         "durable PFN/aperture identity cannot identify the hardware twin")
+require("LastBackingAperturePage" in HEADER and
+        "LastBackingGeneration" in HEADER and
+        "shadow->LastBackingAperturePage = aperture_page;" in PAGING and
+        "shadow->LastBackingGeneration = generation;" in PAGING and
+        "Preserve LastBacking*" in PAGING,
+        "unmap loses the exact historical aperture root identity")
+historical_root = PAGING[
+    PAGING.index("BOOLEAN AgxwResolveHistoricalPageTableRootLocked"):
+    PAGING.index("BOOLEAN AgxwResolveGpuCpuPageLocked")
+]
+require("AGXW_SET_ROOT_DETAIL_HISTORY_LIVE_OVERLAP" in historical_root and
+        "active_mappings != Adapter->ApertureMappingCount" in historical_root and
+        "active_shadows != Adapter->PageTableShadowCount" in historical_root and
+        "shadow->OwnerProcess != OwnerProcess" in historical_root and
+        "shadow->LastBackingGeneration == 0u" in historical_root and
+        "AGXW_SET_ROOT_DETAIL_HISTORY_AMBIGUOUS" in historical_root and
+        "agxw_page_table_historical_root_match(" in historical_root,
+        "historical SetRoot fallback is not unique owner/root/range qualified")
 shadow_physical_lookup = PAGING[
     PAGING.rindex("static BOOLEAN AgxwFindPageTableShadowByCanonicalPhysicalLocked"):
     PAGING.index("static VOID AgxwReleasePageTableShadowLocked")]
@@ -352,6 +370,11 @@ require(root_preflight < table_commit < descriptor_commit < root_commit and
         "AgxwProcessRootPublishFromPagingLocked(" not in
             PAGING[transaction_begin:root_commit],
         "root relocation or publication can still reject after table commit")
+require("BOOLEAN InitialUpdate" in PAGING and
+        "InitialUpdate ? 1u : 0u" in PAGING and
+        "(flags & 0x2u) != 0u ? TRUE : FALSE" in PAGING and
+        "AGXW_ROOT_UPDATE_KEEP" in CORE,
+        "ordinary old-root updates can oscillate the desired migration root")
 allocationless_dma = PAGING[
     PAGING.index("static BOOLEAN AgxwAllocationlessDmaRunMappedLocked"):
     PAGING.index("static NTSTATUS AgxwValidateAllocationRange")
@@ -433,9 +456,9 @@ require("return InternalStatus;" in fail_closed and
         "emit_token = pBuildPagingBuffer->pDmaBuffer != NULL" in live_paging and
         "pBuildPagingBuffer->Operation != DXGK_OPERATION_UPDATE_PAGE_TABLE" in live_paging and
         "if (!emit_token || !packet_token_required)" in live_paging and
-        "pctx = AgxwPagingClassifyContextLocked(" in live_paging and
+        "pctx = AgxwPagingClassifySystemContextLocked(" in live_paging and
         "pBuildPagingBuffer->hSystemContext);" in live_paging and
-        "(pctx == AGXW_PCTX_COMPANION) ? TRUE : aligned;" in live_paging and
+        "(pctx == AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION) ? TRUE : aligned;" in live_paging and
         "AgxwPagingPacketNeedsTokenLocked(" not in live_paging and
         "AgxwPagingTrackCommitLocked(" not in PAGING and
         "pBuildPagingBuffer->pDmaBufferPrivateData" not in live_paging and
@@ -446,7 +469,7 @@ require("return InternalStatus;" in fail_closed and
         "pBuildPagingBuffer->DmaSize -= (UINT)sizeof(token);" not in live_paging and
         "DmaSize is the input capacity" in live_paging and
         live_paging.index("AgxwPagingLock(adapter);") <
-            live_paging.index("pctx = AgxwPagingClassifyContextLocked(") <
+            live_paging.index("pctx = AgxwPagingClassifySystemContextLocked(") <
             live_paging.index("pBuildPagingBuffer->DmaSize <") <
             live_paging.index("RtlCopyMemory(pBuildPagingBuffer->pDmaBuffer, &token"),
         "CPU-virtual paging error/token boundary or stream classification drifted; "
@@ -467,10 +490,10 @@ require("AGXW_PAGING_CTX_REG_CAP" in HEADER and
         "ULONG PagingCtxRegCount;" in HEADER,
         "the live SystemContext registry is absent from the adapter")
 classifier = PAGING[
-    PAGING.index("static AGXW_PCTX_CLASS AgxwPagingClassifyContextLocked"):
+    PAGING.index("UINT AgxwPagingClassifySystemContextLocked"):
     PAGING.index("static NTSTATUS AgxwPagingFailClosed")]
-require("AGXW_PCTX_COMPANION" in classifier and
-        "AGXW_PCTX_GLOBAL" in classifier and
+require("AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION" in classifier and
+        "AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL" in classifier and
         ".IsCompanion" in classifier and
         ".Context == Context" in classifier and
         "ExAllocatePool" not in classifier,
@@ -486,7 +509,7 @@ require("AgxwPagingRegisterSystemContextLocked(" in CONTEXT and
 # the 0.1.162 NtGdiDdDDICreateSynchronizationObject hang.  A companion or an
 # aligned start instead asks for a larger buffer (never strands a fence).
 require("            packet_token_required = FALSE;" in live_paging and
-        "pctx == AGXW_PCTX_COMPANION || aligned" in live_paging and
+        "pctx == AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION || aligned" in live_paging and
         live_paging.index("return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;") <
         live_paging.index("            packet_token_required = FALSE;"),
         "an unaligned non-companion token-required op with insufficient room "

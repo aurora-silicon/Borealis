@@ -1,0 +1,586 @@
+diff --git a/src/asahi/lib/agx_d3dkmt_core.c b/src/asahi/lib/agx_d3dkmt_core.c
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -636,6 +636,38 @@ agx_d3dkmt_first_signaled(const uint64_t *current, const uint64_t *wanted,
+    return UINT32_MAX;
+ }
+ 
++enum agx_d3dkmt_cpu_wait_state
++agx_d3dkmt_cpu_wait_probe(const volatile uint64_t *const *current,
++                          const uint64_t *wanted, uint32_t count,
++                          bool wait_any, uint32_t *first_signaled)
++{
++   if (current == NULL || wanted == NULL || count == 0)
++      return AGX_D3DKMT_CPU_WAIT_INVALID;
++
++   for (uint32_t i = 0; i < count; ++i) {
++      if (current[i] == NULL)
++         return AGX_D3DKMT_CPU_WAIT_INVALID;
++   }
++
++   uint32_t first = UINT32_MAX;
++   for (uint32_t i = 0; i < count; ++i) {
++      if (*current[i] >= wanted[i]) {
++         if (first == UINT32_MAX)
++            first = i;
++      } else if (!wait_any) {
++         return AGX_D3DKMT_CPU_WAIT_PENDING;
++      }
++   }
++
++   if (first == UINT32_MAX)
++      return AGX_D3DKMT_CPU_WAIT_PENDING;
++
++   if (first_signaled != NULL)
++      *first_signaled = wait_any ? first : 0;
++
++   return AGX_D3DKMT_CPU_WAIT_SATISFIED;
++}
++
+ /* -------------------------------------------------------------------------
+  * Contract blob helpers.
+  * ------------------------------------------------------------------------- */
+diff --git a/src/asahi/lib/agx_d3dkmt_core.h b/src/asahi/lib/agx_d3dkmt_core.h
+--- a/src/asahi/lib/agx_d3dkmt_core.h
++++ b/src/asahi/lib/agx_d3dkmt_core.h
+@@ -441,6 +441,23 @@ uint32_t agx_d3dkmt_timeout_to_ms(int64_t abs_timeout_nsec, int64_t now_nsec);
+ uint32_t agx_d3dkmt_first_signaled(const uint64_t *current,
+                                    const uint64_t *wanted, uint32_t count);
+ 
++enum agx_d3dkmt_cpu_wait_state {
++   AGX_D3DKMT_CPU_WAIT_INVALID = -1,
++   AGX_D3DKMT_CPU_WAIT_PENDING = 0,
++   AGX_D3DKMT_CPU_WAIT_SATISFIED = 1,
++};
++
++/*
++ * Probe the actual CPU-visible monitored-fence storage for a wait condition.
++ * This is deliberately stateless: a D3DKMT async wait has no cancellation
++ * API, so finite waits poll the mappings instead of sharing/reusing an event
++ * that dxgkrnl may still signal after a timeout.  `first_signaled` is written
++ * only for a satisfied wait and may be NULL.
++ */
++enum agx_d3dkmt_cpu_wait_state agx_d3dkmt_cpu_wait_probe(
++   const volatile uint64_t *const *current, const uint64_t *wanted,
++   uint32_t count, bool wait_any, uint32_t *first_signaled);
++
+ /* -------------------------------------------------------------------------
+  * Contract blob helpers.
+  * ------------------------------------------------------------------------- */
+diff --git a/src/asahi/lib/agx_d3dkmt_core_tests.c b/src/asahi/lib/agx_d3dkmt_core_tests.c
+--- a/src/asahi/lib/agx_d3dkmt_core_tests.c
++++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
+@@ -18,6 +18,9 @@
+ #include "agx_d3dkmt_core.h"
+ 
+ #include <inttypes.h>
++#include <pthread.h>
++#include <sched.h>
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <string.h>
+ 
+@@ -796,6 +799,122 @@ test_first_signaled(void)
+    CHECK_EQ(agx_d3dkmt_first_signaled(all_short, all_want, 2), UINT32_MAX);
+ }
+ 
++static void
++test_cpu_wait_probe(void)
++{
++   volatile uint64_t fence[3] = {4, 9, 2};
++   const volatile uint64_t *current[3] = {&fence[0], &fence[1], &fence[2]};
++   const uint64_t wanted[3] = {5, 9, 3};
++   uint32_t first = UINT32_MAX;
++
++   CHECK_EQ(agx_d3dkmt_cpu_wait_probe(current, wanted, 3, true, &first),
++            AGX_D3DKMT_CPU_WAIT_SATISFIED);
++   CHECK_EQ(first, 1);
++   CHECK_EQ(agx_d3dkmt_cpu_wait_probe(current, wanted, 3, false, &first),
++            AGX_D3DKMT_CPU_WAIT_PENDING);
++
++   fence[0] = 5;
++   fence[2] = 3;
++   first = UINT32_MAX;
++   CHECK_EQ(agx_d3dkmt_cpu_wait_probe(current, wanted, 3, false, &first),
++            AGX_D3DKMT_CPU_WAIT_SATISFIED);
++   CHECK_EQ(first, 0);
++
++   const volatile uint64_t *missing[1] = {NULL};
++   const volatile uint64_t *missing_after_pending[2] = {&fence[0], NULL};
++   const uint64_t one[1] = {1};
++   const uint64_t two[2] = {UINT64_MAX, 1};
++   CHECK_EQ(agx_d3dkmt_cpu_wait_probe(NULL, one, 1, true, NULL),
++            AGX_D3DKMT_CPU_WAIT_INVALID);
++   CHECK_EQ(agx_d3dkmt_cpu_wait_probe(missing, one, 1, true, NULL),
++            AGX_D3DKMT_CPU_WAIT_INVALID);
++   CHECK_EQ(agx_d3dkmt_cpu_wait_probe(missing_after_pending, two, 2, false,
++                                      NULL),
++            AGX_D3DKMT_CPU_WAIT_INVALID);
++   CHECK_EQ(agx_d3dkmt_cpu_wait_probe(current, NULL, 1, true, NULL),
++            AGX_D3DKMT_CPU_WAIT_INVALID);
++   CHECK_EQ(agx_d3dkmt_cpu_wait_probe(current, wanted, 0, true, NULL),
++            AGX_D3DKMT_CPU_WAIT_INVALID);
++}
++
++struct cpu_wait_worker {
++   atomic_bool *start;
++   bool failed;
++   unsigned seed;
++};
++
++static void *
++cpu_wait_worker(void *data)
++{
++   struct cpu_wait_worker *worker = data;
++   while (!atomic_load_explicit(worker->start, memory_order_acquire))
++      sched_yield();
++
++   for (unsigned iteration = 0; iteration < 20000; ++iteration) {
++      volatile uint64_t fence[3] = {
++         worker->seed + iteration,
++         worker->seed + iteration + 2,
++         worker->seed + iteration + 1,
++      };
++      const volatile uint64_t *current[3] = {
++         &fence[0], &fence[1], &fence[2],
++      };
++      const uint64_t wanted[3] = {
++         worker->seed + iteration + 1,
++         worker->seed + iteration + 2,
++         worker->seed + iteration + 2,
++      };
++      uint32_t first = UINT32_MAX;
++
++      if (agx_d3dkmt_cpu_wait_probe(current, wanted, 3, true, &first) !=
++             AGX_D3DKMT_CPU_WAIT_SATISFIED ||
++          first != 1 ||
++          agx_d3dkmt_cpu_wait_probe(current, wanted, 3, false, NULL) !=
++             AGX_D3DKMT_CPU_WAIT_PENDING) {
++         worker->failed = true;
++         return NULL;
++      }
++
++      fence[0] = wanted[0];
++      fence[2] = wanted[2];
++      if (agx_d3dkmt_cpu_wait_probe(current, wanted, 3, false, &first) !=
++             AGX_D3DKMT_CPU_WAIT_SATISFIED ||
++          first != 0) {
++         worker->failed = true;
++         return NULL;
++      }
++   }
++
++   return NULL;
++}
++
++static void
++test_cpu_wait_probe_is_reentrant(void)
++{
++   enum { THREAD_COUNT = 8 };
++   pthread_t threads[THREAD_COUNT];
++   struct cpu_wait_worker workers[THREAD_COUNT];
++   atomic_bool start = ATOMIC_VAR_INIT(false);
++   unsigned created = 0;
++
++   for (unsigned i = 0; i < THREAD_COUNT; ++i) {
++      workers[i] = (struct cpu_wait_worker){
++         .start = &start,
++         .seed = i * 100000,
++      };
++      if (pthread_create(&threads[i], NULL, cpu_wait_worker, &workers[i]) != 0)
++         break;
++      created++;
++   }
++
++   CHECK_EQ(created, THREAD_COUNT);
++   atomic_store_explicit(&start, true, memory_order_release);
++   for (unsigned i = 0; i < created; ++i) {
++      CHECK_EQ(pthread_join(threads[i], NULL), 0);
++      CHECK(!workers[i].failed);
++   }
++}
++
+ /* ------------------------------------------------------------------------ */
+ static void
+ test_identity_parsing(void)
+@@ -1067,6 +1186,8 @@ main(void)
+    test_sync_current_takes_the_max();
+    test_timeout_conversion();
+    test_first_signaled();
++   test_cpu_wait_probe();
++   test_cpu_wait_probe_is_reentrant();
+    test_identity_parsing();
+    test_alloc_flags();
+    test_read_range_canonicalization();
+diff --git a/src/asahi/lib/agx_d3dkmt_priv.h b/src/asahi/lib/agx_d3dkmt_priv.h
+--- a/src/asahi/lib/agx_d3dkmt_priv.h
++++ b/src/asahi/lib/agx_d3dkmt_priv.h
+@@ -74,11 +74,6 @@ struct agx_d3dkmt_winsys {
+    const volatile uint64_t *va_fence_cpu;
+    uint64_t va_fence_next;
+ 
+-   /* Reusable event for CPU-side waits. D3DKMT's CPU wait has no timeout
+-    * parameter; a timeout is expressed by handing it an event and waiting on
+-    * the event instead. */
+-   HANDLE wait_event;
+-
+    simple_mtx_t lock; /* guards pool, syncs, ctxs and the staging rings */
+    struct agx_d3dkmt_handle_pool pool;
+    struct agx_d3dkmt_sync_table syncs;
+@@ -132,12 +127,19 @@ agx_d3dkmt_ws(struct agx_device *dev)
+ }
+ 
+ /*
+- * Block until `fence` reaches `value`, or `timeout_ms` elapses. Returns 0 on
+- * success, -ETIME on timeout, -EIO on failure. Uses ws->wait_event, so the
+- * caller must hold no lock that a concurrent waiter needs.
++ * Block until `fence_cpu` reaches `value`, or `timeout_ms` elapses. Infinite
++ * waits use D3DKMT's synchronous form. Finite waits poll the required
++ * CPU-visible monitored-fence mapping because D3DKMT documents no way to
++ * cancel an outstanding asynchronous event wait.
+  */
+ int agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
+-                          uint64_t value, uint32_t timeout_ms);
++                          const volatile uint64_t *fence_cpu, uint64_t value,
++                          uint32_t timeout_ms);
++
++int agx_d3dkmt_poll_cpu_fences(
++   const volatile uint64_t *const *current, const uint64_t *wanted,
++   uint32_t count, bool wait_any, uint32_t timeout_ms,
++   uint32_t *first_signaled);
+ 
+ /* Wait for a paging-queue operation identified by `value` to complete. */
+ int agx_d3dkmt_wait_paging(struct agx_d3dkmt_winsys *ws, uint64_t value);
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -137,45 +137,86 @@ agx_d3dkmt_fail(agx_kmt_status st)
+    return -1;
+ }
+ 
++int
++agx_d3dkmt_poll_cpu_fences(const volatile uint64_t *const *current,
++                           const uint64_t *wanted, uint32_t count,
++                           bool wait_any, uint32_t timeout_ms,
++                           uint32_t *first_signaled)
++{
++   if (timeout_ms == AGX_D3DKMT_INFINITE) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   ULONGLONG start = GetTickCount64();
++   for (;;) {
++      enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
++         current, wanted, count, wait_any, first_signaled);
++      if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
++         MemoryBarrier();
++         return 0;
++      }
++      if (state == AGX_D3DKMT_CPU_WAIT_INVALID) {
++         errno = EIO;
++         return -1;
++      }
++
++      if (GetTickCount64() - start >= timeout_ms) {
++         errno = ETIME;
++         return -1;
++      }
++
++      if (!SwitchToThread())
++         Sleep(1);
++   }
++}
++
+ int
+ agx_d3dkmt_wait_fence(struct agx_d3dkmt_winsys *ws, agx_kmt_handle fence,
+-                      uint64_t value, uint32_t timeout_ms)
++                      const volatile uint64_t *fence_cpu, uint64_t value,
++                      uint32_t timeout_ms)
+ {
+    const agx_kmt_handle handles[1] = {fence};
+    const uint64_t values[1] = {value};
++   const volatile uint64_t *current[1] = {fence_cpu};
++
++   enum agx_d3dkmt_cpu_wait_state state =
++      agx_d3dkmt_cpu_wait_probe(current, values, 1, true, NULL);
++   if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
++      MemoryBarrier();
++      return 0;
++   }
++   if (state == AGX_D3DKMT_CPU_WAIT_INVALID) {
++      errno = EIO;
++      return -1;
++   }
++
++   if (timeout_ms != AGX_D3DKMT_INFINITE)
++      return agx_d3dkmt_poll_cpu_fences(current, values, 1, true, timeout_ms,
++                                        NULL);
+ 
+    struct agx_kmt_waitsyncfromcpu wait = {
+       .hDevice = ws->device,
+       .ObjectCount = 1,
+       .ObjectHandleArray = handles,
+       .FenceValueArray = values,
+-      .hAsyncEvent = timeout_ms == AGX_D3DKMT_INFINITE ? NULL : ws->wait_event,
++      .hAsyncEvent = NULL,
+    };
+ 
+    /*
+     * D3DKMTWaitForSynchronizationObjectFromCpu has no timeout parameter at
+-    * all: with hAsyncEvent NULL it blocks until satisfied, and with an event
+-    * it returns immediately and signals the event later. DRM's absolute
+-    * deadline therefore becomes "arm the event, then wait on the event",
+-    * which is why the winsys keeps one around.
++    * all. Its NULL-event form is a synchronous, per-call wait. The event form
++    * is intentionally unused: there is no documented cancellation API, so an
++    * event cannot safely be closed or reused after a caller-side timeout.
+     */
+-   if (wait.hAsyncEvent != NULL)
+-      ResetEvent(ws->wait_event);
+-
+    agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromCpu(&wait);
+    if (!AGX_KMT_SUCCESS(st))
+       return agx_d3dkmt_fail(st);
+ 
+-   if (wait.hAsyncEvent == NULL)
+-      return 0;
+-
+-   DWORD r = WaitForSingleObject(ws->wait_event, timeout_ms);
+-   if (r == WAIT_OBJECT_0)
++   MemoryBarrier();
++   if (agx_d3dkmt_cpu_wait_probe(current, values, 1, true, NULL) ==
++       AGX_D3DKMT_CPU_WAIT_SATISFIED)
+       return 0;
+-   if (r == WAIT_TIMEOUT) {
+-      errno = ETIME;
+-      return -1;
+-   }
+ 
+    errno = EIO;
+    return -1;
+@@ -192,7 +233,8 @@ agx_d3dkmt_wait_paging(struct agx_d3dkmt_winsys *ws, uint64_t value)
+    if (ws->paging_fence_cpu != NULL && *ws->paging_fence_cpu >= value)
+       return 0;
+ 
+-   return agx_d3dkmt_wait_fence(ws, ws->paging_fence, value,
++   return agx_d3dkmt_wait_fence(ws, ws->paging_fence, ws->paging_fence_cpu,
++                                value,
+                                 AGX_D3DKMT_INFINITE);
+ }
+ 
+@@ -1051,8 +1093,8 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+    }
+ 
+    if (ws->va_fence_cpu == NULL || *ws->va_fence_cpu < completion_value)
+-      ret = agx_d3dkmt_wait_fence(ws, ws->va_fence, completion_value,
+-                                  10000u);
++      ret = agx_d3dkmt_wait_fence(ws, ws->va_fence, ws->va_fence_cpu,
++                                  completion_value, 10000u);
+    else
+       ret = 0;
+    if (ret != 0)
+@@ -1339,7 +1381,8 @@ staging_for(struct agx_device *dev, struct agx_d3dkmt_ctx *ctx, uint32_t size)
+ 
+    if (bo != NULL && bo->size < size) {
+       /* Wait for the slot to retire before recycling its memory. */
+-      if (agx_d3dkmt_wait_fence(ws, ctx->fence, ctx->staging_retire[slot],
++      if (agx_d3dkmt_wait_fence(ws, ctx->fence, ctx->fence_cpu,
++                                ctx->staging_retire[slot],
+                                 AGX_D3DKMT_INFINITE))
+          return NULL;
+       agx_bo_unreference(dev, bo);
+@@ -1355,7 +1398,8 @@ staging_for(struct agx_device *dev, struct agx_d3dkmt_ctx *ctx, uint32_t size)
+       ctx->staging[slot] = bo;
+       ctx->staging_retire[slot] = 0;
+    } else if (ctx->staging_retire[slot] != 0) {
+-      if (agx_d3dkmt_wait_fence(ws, ctx->fence, ctx->staging_retire[slot],
++      if (agx_d3dkmt_wait_fence(ws, ctx->fence, ctx->fence_cpu,
++                                ctx->staging_retire[slot],
+                                 AGX_D3DKMT_INFINITE))
+          return NULL;
+    }
+@@ -2396,14 +2440,6 @@ agx_d3dkmt_open_device(struct agx_device *dev, const struct agx_kmt_luid *luid)
+    ws->paging_fence_cpu =
+       (const volatile uint64_t *)pq.FenceValueCPUVirtualAddress;
+ 
+-   ws->wait_event = CreateEventW(NULL, TRUE /* manual reset */, FALSE, NULL);
+-   if (ws->wait_event == NULL) {
+-      if (enum_log_enabled())
+-         fprintf(stderr, "NTAGX_ENUM wait_event error=%lu\n",
+-                 (unsigned long)GetLastError());
+-      goto fail_paging;
+-   }
+-
+    simple_mtx_init(&ws->lock, mtx_plain);
+    agx_d3dkmt_pool_init(&ws->pool);
+    agx_d3dkmt_sync_table_init(&ws->syncs);
+@@ -2417,9 +2453,6 @@ agx_d3dkmt_open_device(struct agx_device *dev, const struct agx_kmt_luid *luid)
+       fprintf(stderr, "NTAGX_ENUM open_device=ready\n");
+    return true; /* caller then runs agx_open_device() */
+ 
+-fail_paging:;
+-   struct agx_kmt_destroypagingqueue dpq = {.hPagingQueue = ws->paging_queue};
+-   ws->fns.DestroyPagingQueue(&dpq);
+ fail_device:;
+    d3dkmt_device_lease_release(ws);
+ fail_params:
+@@ -2493,9 +2526,6 @@ agx_d3dkmt_close_device(struct agx_device *dev)
+    struct agx_kmt_closeadapter ca = {.hAdapter = ws->adapter};
+    ws->fns.CloseAdapter(&ca);
+ 
+-   if (ws->wait_event != NULL)
+-      CloseHandle(ws->wait_event);
+-
+    agx_d3dkmt_pool_finish(&ws->pool);
+    agx_d3dkmt_sync_table_finish(&ws->syncs);
+    simple_mtx_destroy(&ws->lock);
+diff --git a/src/asahi/lib/agx_sync_d3dkmt.c b/src/asahi/lib/agx_sync_d3dkmt.c
+--- a/src/asahi/lib/agx_sync_d3dkmt.c
++++ b/src/asahi/lib/agx_sync_d3dkmt.c
+@@ -18,9 +18,10 @@
+  *     no kernel support.
+  *
+  *  2. TIMEOUTS. drmSyncobjWait takes an absolute CLOCK_MONOTONIC deadline;
+- *     D3DKMTWaitForSynchronizationObjectFromCpu takes no timeout at all. The
+- *     conversion is agx_d3dkmt_timeout_to_ms() and the wait is expressed as
+- *     "arm an event, wait on the event".
++ *     D3DKMTWaitForSynchronizationObjectFromCpu takes no timeout and exposes
++ *     no cancellation for its asynchronous event form. Infinite waits use
++ *     the synchronous NULL-event form. Finite waits poll the contractually
++ *     CPU-visible fence storage, so no event can outlive or alias a caller.
+  *
+  *  3. TRANSFER. drmSyncobjTransfer makes dst[dst_point] depend on
+  *     src[src_point]. WDDM has no CPU-side equivalent, but it has an exact
+@@ -211,6 +212,7 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
+    struct agx_d3dkmt_winsys *ws = ws_of(p);
+    agx_kmt_handle *kmt = NULL;
+    uint64_t *values = NULL;
++   const volatile uint64_t **current = NULL;
+    int ret = -1;
+ 
+    if (num_handles == 0)
+@@ -218,7 +220,8 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
+ 
+    kmt = malloc((size_t)num_handles * sizeof(*kmt));
+    values = malloc((size_t)num_handles * sizeof(*values));
+-   if (kmt == NULL || values == NULL) {
++   current = malloc((size_t)num_handles * sizeof(*current));
++   if (kmt == NULL || values == NULL || current == NULL) {
+       errno = ENOMEM;
+       goto out;
+    }
+@@ -239,6 +242,7 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
+       }
+       kmt[i] = s->kmt;
+       values[i] = points ? points[i] : agx_d3dkmt_binary_wait_value(s);
++      current[i] = s->cpu_va;
+    }
+    simple_mtx_unlock(&ws->lock);
+ 
+@@ -248,77 +252,56 @@ d3dkmt_wait_common(struct util_sync_provider *p, uint32_t *handles,
+     * or has not been reached. DRM's flag exists because a syncobj can hold a
+     * NULL fence; a monitored fence cannot.
+     */
++   const bool wait_any = !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL);
++   uint32_t ms = agx_d3dkmt_timeout_to_ms(timeout_nsec, now_nsec());
++
++   enum agx_d3dkmt_cpu_wait_state state = agx_d3dkmt_cpu_wait_probe(
++      current, values, num_handles, wait_any, first_signaled);
++   if (state == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
++      MemoryBarrier();
++      ret = 0;
++      goto out;
++   }
++   if (state == AGX_D3DKMT_CPU_WAIT_INVALID) {
++      errno = EIO;
++      goto out;
++   }
++
++   if (ms != AGX_D3DKMT_INFINITE) {
++      ret = agx_d3dkmt_poll_cpu_fences(current, values, num_handles, wait_any,
++                                        ms, first_signaled);
++      goto out;
++   }
++
+    struct agx_kmt_waitsyncfromcpu wait = {
+       .hDevice = ws->device,
+       .ObjectCount = num_handles,
+       .ObjectHandleArray = kmt,
+       .FenceValueArray = values,
+-      .hAsyncEvent = ws->wait_event,
+-      .Flags = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)
+-                  ? 0
+-                  : AGX_KMT_WAITCPU_WAITANY,
++      .hAsyncEvent = NULL,
++      .Flags = wait_any ? AGX_KMT_WAITCPU_WAITANY : 0,
+    };
+ 
+-   uint32_t ms = agx_d3dkmt_timeout_to_ms(timeout_nsec, now_nsec());
+-
+-   ResetEvent(ws->wait_event);
+    agx_kmt_status st = ws->fns.WaitForSynchronizationObjectFromCpu(&wait);
+    if (!AGX_KMT_SUCCESS(st)) {
+       ret = agx_d3dkmt_fail(st);
+       goto out;
+    }
+ 
+-   DWORD r = WaitForSingleObject(ws->wait_event, ms);
+-   if (r == WAIT_TIMEOUT) {
+-      errno = ETIME;
+-      ret = -1;
+-      goto out;
+-   }
+-   if (r != WAIT_OBJECT_0) {
++   MemoryBarrier();
++   state = agx_d3dkmt_cpu_wait_probe(current, values, num_handles, wait_any,
++                                      first_signaled);
++   if (state != AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+       errno = EIO;
+-      ret = -1;
+       goto out;
+    }
+ 
+-   /*
+-    * D3DKMT reports only that the wait was satisfied, never by which object.
+-    * Recover DRM's first_signaled by re-reading the fence values, which is
+-    * free when the miniport provides CPU-visible fence storage (Q5).
+-    */
+-   if (first_signaled != NULL) {
+-      simple_mtx_lock(&ws->lock);
+-      for (unsigned i = 0; i < num_handles; ++i) {
+-         struct agx_d3dkmt_sync *s =
+-            agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+-         values[i] = s ? agx_d3dkmt_sync_current(s) : 0;
+-      }
+-      simple_mtx_unlock(&ws->lock);
+-
+-      uint64_t *wanted = malloc((size_t)num_handles * sizeof(*wanted));
+-      if (wanted != NULL) {
+-         simple_mtx_lock(&ws->lock);
+-         for (unsigned i = 0; i < num_handles; ++i) {
+-            struct agx_d3dkmt_sync *s =
+-               agx_d3dkmt_sync_table_get(&ws->syncs, handles[i]);
+-            wanted[i] = points ? points[i]
+-                               : (s ? agx_d3dkmt_binary_wait_value(s) : 0);
+-         }
+-         simple_mtx_unlock(&ws->lock);
+-
+-         uint32_t idx =
+-            agx_d3dkmt_first_signaled(values, wanted, num_handles);
+-         *first_signaled = idx == UINT32_MAX ? 0 : idx;
+-         free(wanted);
+-      } else {
+-         *first_signaled = 0;
+-      }
+-   }
+-
+    ret = 0;
+ 
+ out:
+    free(kmt);
+    free(values);
++   free(current);
+    return ret;
+ }
+ 

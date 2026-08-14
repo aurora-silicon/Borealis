@@ -174,7 +174,10 @@ static struct ntasi_aop_boot_probe sane_probe(void)
     probe.i2a_control = AOP_MBOX_EMPTY;
     probe.a2i_control = AOP_MBOX_EMPTY;
     probe.bootargs_offset = 0xaffd8;
-    probe.bootargs_size = 0x2ac;
+    /* The real AOP bootargs total is odd: m1n1's reference dump reads 0x2ae
+     * from SRAM+0x230, and J414s reads 0x281.  The "sane" probe uses an odd
+     * size so the default path exercises the non-4-aligned case. */
+    probe.bootargs_size = 0x2ae;
     probe.sram_length = NTASI_AOP_SRAM_WINDOW;
     return probe;
 }
@@ -224,11 +227,16 @@ static void test_boot_plan(void)
     check(plan.mode == NTASI_AOP_BOOT_REFUSE);
     check(!plan.bootargs_plausible);
 
-    /* A blob length that is not a whole number of words. */
+    /*
+     * A blob length that is not a whole number of words is NORMAL for the AOP
+     * (record values may be odd-width), so it must NOT block a cold boot -- it
+     * stays plausible, exactly as m1n1's parser treats it.
+     */
     probe = sane_probe();
     probe.bootargs_size = 0x2ad;
     check(ntasi_aop_boot_plan(&probe, NTASI_AOP_BOOT_POLICY_AUTO, &plan) == NTASI_AOP_OK);
-    check(plan.mode == NTASI_AOP_BOOT_REFUSE);
+    check(plan.mode == NTASI_AOP_BOOT_COLD);
+    check(plan.bootargs_plausible);
 
     /* A window that cannot even contain the two pointer words. */
     probe = sane_probe();

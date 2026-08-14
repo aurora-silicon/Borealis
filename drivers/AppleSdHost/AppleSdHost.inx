@@ -33,6 +33,15 @@
 ;
 ; VERSION HISTORY
 ;
+; 0.2.0.0 (08/14/2026): SET MSISupported=1 (+ MessageNumberLimit=1) in the .HW
+; AddReg.  0.1.0.0 left it unset on the theory that a poll-timer driver needs no
+; interrupt -- but the live devnode was measured (2026-08-14) stuck at code 12
+; CM_PROB_NORMAL_CONFLICT / STATUS_CONFLICTING_ADDRESSES: it never reached
+; start-device at all, because the conflict is in PnP resource ARBITRATION,
+; which does not care whether the driver later uses the interrupt.  Without an
+; MSI declaration pci.sys demands a line interrupt Apple Silicon cannot route.
+; Same one-line repair AppleSdhc.inx took at 0.5.0.0.
+;
 ; 0.1.0.0 (08/06/2026): first revision.  Replaces inbox sdbus.sys because
 ; sdbus cannot drive this part on this platform, for two independent reasons:
 ;
@@ -57,7 +66,7 @@ Signature = "$WINDOWS NT$"
 Class = SDHost
 ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
 Provider = %ProviderName%
-DriverVer = 08/06/2026,0.1.0.0
+DriverVer = 08/14/2026,0.2.0.0
 CatalogFile = AppleSdHost.cat
 PnpLockdown = 1
 
@@ -99,9 +108,19 @@ HKR,,"UINumberDescFormat",,%SDHostSlot%
 ; (affinity 0x200 of an active 0x3ff).  Asking for anything here has only ever
 ; made it worse.  See drivers/AppleSdhc/AppleSdhc.inx 0.4.0.0.
 ;
-; MSISupported is left alone for the same reason it stopped mattering: this
-; driver never waits on an interrupt.  Whatever PnP grants, the poll timer is
-; the completion path.
+; MSISupported=1 IS load-bearing here, even though this driver never waits on an
+; interrupt.  Code 12 (CM_PROB_NORMAL_CONFLICT / STATUS_CONFLICTING_ADDRESSES,
+; measured live 2026-08-14) is a RESOURCE-ARBITRATION failure that happens before
+; start-device: with MSISupported unset, pci.sys emits a line-based interrupt
+; REQUIREMENT that no _PRT can satisfy on Apple Silicon (there is no legacy INTx
+; the AIC HAL routes), so the devnode never gets resources and never starts --
+; regardless of whether the function driver ever uses the interrupt.  Declaring
+; MSI makes the requirement satisfiable from the shared MSI pool.  This is the
+; same repair, and the same "one load-bearing line", proven in
+; drivers/AppleSdhc/AppleSdhc.inx 0.5.0.0.  MessageNumberLimit=1 matches
+; AppleBcmWifi/AppleBcmBluetooth.
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MSISupported",0x00010001,1
+HKR,"Interrupt Management\MessageSignaledInterruptProperties","MessageNumberLimit",0x00010001,1
 
 [AppleSdHost_Install.NT.Services]
 AddService = AppleSdHost, 2, AppleSdHost_Service

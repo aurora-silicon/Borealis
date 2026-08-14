@@ -1,0 +1,500 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:AuroraFanControl.ViewModels"
+        xmlns:svc="using:AuroraFanControl.Services"
+        xmlns:local="using:AuroraFanControl"
+        x:Class="AuroraFanControl.Views.MainWindow"
+        x:DataType="vm:MainViewModel"
+        Title="Aurora Control"
+        Width="1040" Height="720"
+        MinWidth="900" MinHeight="560"
+        SizeToContent="Manual"
+        TransparencyLevelHint="Mica"
+        Background="{StaticResource Bg}"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaChromeHints="PreferSystemChrome"
+        ExtendClientAreaTitleBarHeightHint="-1">
+
+  <Window.Styles>
+    <!-- Cards & tiles -->
+    <Style Selector="Border.card">
+      <Setter Property="Background" Value="{StaticResource Card}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource CardBorder}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="18"/>
+    </Style>
+    <Style Selector="Border.tile">
+      <Setter Property="Background" Value="{StaticResource Card}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource CardBorder}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="14"/>
+    </Style>
+
+    <!-- Type ramp -->
+    <Style Selector="TextBlock.pageTitle">
+      <Setter Property="FontSize" Value="28"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+    </Style>
+    <Style Selector="TextBlock.section">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+    </Style>
+    <Style Selector="TextBlock.cardTitle">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+    </Style>
+    <Style Selector="TextBlock.caption">
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+    </Style>
+    <Style Selector="TextBlock.tertiary">
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Foreground" Value="{StaticResource TextTertiary}"/>
+    </Style>
+    <Style Selector="TextBlock.metric">
+      <Setter Property="FontSize" Value="24"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+    </Style>
+    <Style Selector="TextBlock.metricBig">
+      <Setter Property="FontSize" Value="44"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+    </Style>
+
+    <!-- Key badge -->
+    <Style Selector="Border.badge">
+      <Setter Property="Background" Value="{StaticResource SelBg}"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Padding" Value="6,2"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <!-- Progress bars: thin, accent -->
+    <Style Selector="ProgressBar.thin">
+      <Setter Property="Height" Value="4"/>
+      <Setter Property="CornerRadius" Value="2"/>
+      <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+      <Setter Property="Background" Value="{StaticResource Track}"/>
+      <Setter Property="MinWidth" Value="0"/>
+    </Style>
+
+    <!-- Preset buttons -->
+    <Style Selector="Button.preset">
+      <Setter Property="Background" Value="{StaticResource Card}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource CardBorder}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="14,9"/>
+      <Setter Property="Margin" Value="0,0,8,8"/>
+      <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.preset:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CardHover}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}"/>
+    </Style>
+
+    <!-- Nav list -->
+    <Style Selector="ListBox.nav">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Padding" Value="0"/>
+    </Style>
+    <Style Selector="ListBox.nav ListBoxItem">
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="Margin" Value="8,1"/>
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Name="root" CornerRadius="5" Background="Transparent" Padding="10,9">
+            <Grid ColumnDefinitions="3,*">
+              <Border Name="bar" Grid.Column="0" Width="3" CornerRadius="2" Height="18"
+                      Background="{StaticResource Accent}" IsVisible="False"
+                      HorizontalAlignment="Left" VerticalAlignment="Center"/>
+              <ContentPresenter Grid.Column="1" Margin="12,0,0,0"
+                                Content="{TemplateBinding Content}"
+                                VerticalAlignment="Center"/>
+            </Grid>
+          </Border>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="ListBox.nav ListBoxItem:pointerover /template/ Border#root">
+      <Setter Property="Background" Value="{StaticResource CardHover}"/>
+    </Style>
+    <Style Selector="ListBox.nav ListBoxItem:selected /template/ Border#root">
+      <Setter Property="Background" Value="{StaticResource SelBg}"/>
+    </Style>
+    <Style Selector="ListBox.nav ListBoxItem:selected /template/ Border#bar">
+      <Setter Property="IsVisible" Value="True"/>
+    </Style>
+    <Style Selector="ListBox.nav TextBlock">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <!-- Rounded, discrete expander for the raw sensor dump -->
+    <Style Selector="Expander">
+      <Setter Property="Background" Value="{StaticResource Card}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource CardBorder}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="0"/>
+    </Style>
+    <Style Selector="Expander /template/ ToggleButton">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="MinHeight" Value="40"/>
+    </Style>
+    <Style Selector="Expander /template/ ToggleButton:checked">
+      <Setter Property="Background" Value="Transparent"/>
+    </Style>
+    <Style Selector="Expander /template/ ToggleButton:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{StaticResource CardHover}"/>
+    </Style>
+  </Window.Styles>
+
+  <Grid ColumnDefinitions="240,*">
+
+    <!-- ================= NAV RAIL ================= -->
+    <Border Grid.Column="0" Background="{StaticResource NavBg}" PointerPressed="OnTitleDrag">
+      <Grid RowDefinitions="Auto,*">
+
+        <!-- top padding leaves room for the macOS traffic lights (unified chrome) -->
+        <StackPanel Grid.Row="0" Margin="18,44,18,14" Spacing="2">
+          <TextBlock Text="Aurora Control" FontSize="15" FontWeight="SemiBold"
+                     Foreground="{StaticResource TextPrimary}"/>
+        </StackPanel>
+
+        <ListBox Grid.Row="1" Classes="nav" SelectedIndex="{Binding SelectedPage, Mode=TwoWay}">
+          <ListBoxItem><TextBlock Text="Thermals"/></ListBoxItem>
+          <ListBoxItem><TextBlock Text="Battery"/></ListBoxItem>
+          <ListBoxItem><TextBlock Text="Power"/></ListBoxItem>
+        </ListBox>
+      </Grid>
+    </Border>
+
+    <!-- ================= CONTENT ================= -->
+    <ScrollViewer Grid.Column="1" Name="Scroller" Background="{StaticResource ContentBg}"
+                  VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled">
+      <Panel Margin="34,44,34,48">
+
+        <!-- PAGE 0 · SENSORS -->
+        <StackPanel Name="ThermalsPage" Spacing="18"
+                    IsVisible="{Binding SelectedPage, Converter={x:Static local:IndexToBool.Instance}, ConverterParameter=0}">
+          <StackPanel Spacing="4">
+            <TextBlock Classes="pageTitle" Text="Thermals"/>
+            <TextBlock Classes="caption" Text="{Binding StatusText}"/>
+          </StackPanel>
+
+          <!-- hero cards: CPU / GPU with a live per-core bar chart -->
+          <ItemsControl ItemsSource="{Binding HeroCategories}" Margin="0,2,0,0">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate><UniformGrid Columns="2"/></ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:CategoryTempViewModel">
+                <Border Classes="card" Margin="0,0,12,12" Padding="20">
+                  <StackPanel Spacing="18">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10"
+                                  VerticalAlignment="Center">
+                        <TextBlock Classes="cardTitle" FontSize="15" Text="{Binding Name}"/>
+                        <Border Classes="badge" VerticalAlignment="Center">
+                          <TextBlock FontSize="11" Foreground="{StaticResource TextTertiary}"
+                                     Text="{Binding Count}"/>
+                        </Border>
+                      </StackPanel>
+                      <TextBlock Grid.Column="1" FontSize="34" FontWeight="SemiBold"
+                                 Foreground="{Binding HeatBrush}" Text="{Binding Display}"/>
+                    </Grid>
+
+                    <ItemsControl ItemsSource="{Binding Cores}" Height="60">
+                      <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate><UniformGrid Rows="1"/></ItemsPanelTemplate>
+                      </ItemsControl.ItemsPanel>
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:SensorViewModel">
+                          <Border Margin="2,0" Height="56" CornerRadius="3"
+                                  Background="{StaticResource Track}" VerticalAlignment="Bottom"
+                                  HorizontalAlignment="Stretch" ToolTip.Tip="{Binding Key}">
+                            <Border VerticalAlignment="Bottom" HorizontalAlignment="Stretch"
+                                    CornerRadius="3" Background="{Binding HeatBrush}"
+                                    Height="{Binding CoreBar, Converter={x:Static local:FracToPx.Instance}, ConverterParameter=56}"/>
+                          </Border>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <TextBlock Classes="tertiary" Text="{Binding Subtitle}"/>
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <!-- mini subsystem cards: battery, ssd, wi-fi, ambient, charger -->
+          <ItemsControl ItemsSource="{Binding MiniCategories}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate><UniformGrid Columns="5"/></ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:CategoryTempViewModel">
+                <Border Classes="card" Margin="0,0,12,12" Padding="16">
+                  <StackPanel Spacing="12">
+                    <TextBlock Classes="cardTitle" Text="{Binding Name}"/>
+                    <TextBlock FontSize="30" FontWeight="SemiBold"
+                               Foreground="{Binding HeatBrush}" Text="{Binding Display}"/>
+                    <ProgressBar Height="4" CornerRadius="2" MinWidth="0" Minimum="0" Maximum="1"
+                                 Value="{Binding HeatFraction}" Foreground="{Binding HeatBrush}"
+                                 Background="{StaticResource Track}"/>
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <!-- Fans section (merged into Thermals) -->
+          <TextBlock Classes="section" Text="Fans" Margin="0,8,0,0"/>
+          <ItemsControl ItemsSource="{Binding Presets}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="svc:FanPreset">
+                <Button Classes="preset" Click="OnPresetClick" Tag="{Binding}"
+                        Content="{Binding Name}"/>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <ItemsControl ItemsSource="{Binding Fans}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate><UniformGrid Columns="2"/></ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:FanViewModel">
+                <Border Classes="card" Margin="0,0,12,12">
+                  <StackPanel Spacing="14">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Classes="cardTitle" Text="{Binding Name}"/>
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                          <Border Classes="badge" Background="{StaticResource AccentSoft}" VerticalAlignment="Center">
+                            <TextBlock FontSize="11" Foreground="{StaticResource Accent}"
+                                       Text="{Binding SelectedPreset.Name}"/>
+                          </Border>
+                          <TextBlock Classes="tertiary" VerticalAlignment="Center"
+                                     Text="{Binding MinRpm, StringFormat='min {0:F0}'}"/>
+                          <TextBlock Classes="tertiary" VerticalAlignment="Center"
+                                     Text="{Binding MaxRpm, StringFormat='· max {0:F0}'}"/>
+                        </StackPanel>
+                      </StackPanel>
+                      <StackPanel Grid.Column="1" HorizontalAlignment="Right">
+                        <TextBlock FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Right"
+                                   Foreground="{StaticResource TextPrimary}"
+                                   Text="{Binding Rpm, StringFormat='{}{0:F0}'}"/>
+                        <TextBlock Classes="tertiary" HorizontalAlignment="Right" Text="RPM"/>
+                      </StackPanel>
+                    </Grid>
+                    <Slider Minimum="{Binding MinRpm}" Maximum="{Binding MaxRpm}"
+                            Value="{Binding CustomRpm, Mode=TwoWay}"
+                            PointerReleased="OnFanSliderReleased" Tag="{Binding}"/>
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <!-- full raw sensor directory, collapsed by default -->
+          <Expander Margin="0,8,0,0" HorizontalAlignment="Left" IsExpanded="False">
+            <Expander.Header>
+              <TextBlock Classes="tertiary" Text="All sensors"/>
+            </Expander.Header>
+            <ItemsControl ItemsSource="{Binding SensorGroups}" Margin="0,8,0,0">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:SensorGroup">
+                  <StackPanel Spacing="8" Margin="0,0,0,14">
+                    <StackPanel Orientation="Horizontal" Spacing="8" Margin="2,0,0,0">
+                      <TextBlock Classes="section" Text="{Binding Name}"/>
+                      <Border Classes="badge" VerticalAlignment="Center">
+                        <TextBlock FontSize="11" Foreground="{StaticResource TextTertiary}"
+                                   Text="{Binding CountText}"/>
+                      </Border>
+                    </StackPanel>
+                    <Border Classes="card" Padding="8">
+                      <ItemsControl ItemsSource="{Binding Items}">
+                        <ItemsControl.ItemsPanel>
+                          <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="vm:SensorViewModel">
+                            <Grid Width="150" Margin="6,3" ColumnDefinitions="*,Auto">
+                              <TextBlock Grid.Column="0" VerticalAlignment="Center" FontSize="12"
+                                         FontFamily="Cascadia Mono,Consolas,monospace"
+                                         Foreground="{StaticResource TextSecondary}" Text="{Binding Key}"/>
+                              <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="13" FontWeight="SemiBold"
+                                         Foreground="{StaticResource TextPrimary}" Text="{Binding Display}"/>
+                            </Grid>
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                    </Border>
+                  </StackPanel>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Expander>
+        </StackPanel>
+
+        <!-- PAGE 1 · BATTERY -->
+        <StackPanel Spacing="18"
+                    IsVisible="{Binding SelectedPage, Converter={x:Static local:IndexToBool.Instance}, ConverterParameter=1}">
+          <StackPanel Spacing="4">
+            <TextBlock Classes="pageTitle" Text="Battery"/>
+            <TextBlock Classes="caption" Text="{Binding Battery.ModelName}"/>
+          </StackPanel>
+
+          <!-- charge summary -->
+          <Border Classes="card" IsVisible="{Binding Battery.Available}">
+            <StackPanel Spacing="18">
+              <Grid ColumnDefinitions="Auto,*" ColumnSpacing="18">
+                <TextBlock Grid.Column="0" Classes="metricBig" VerticalAlignment="Center"
+                           Text="{Binding Battery.ChargePercent, StringFormat='{}{0:F0}%'}"/>
+                <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Center">
+                  <ProgressBar Classes="thin" Height="6" Minimum="0" Maximum="1"
+                               Value="{Binding Battery.ChargeFillFraction}"/>
+                  <StackPanel Orientation="Horizontal" Spacing="14">
+                    <TextBlock Classes="cardTitle" Text="{Binding Battery.StatusText}"/>
+                    <TextBlock Classes="tertiary" VerticalAlignment="Center" Text="{Binding Battery.TimeRemaining}"/>
+                  </StackPanel>
+                  <TextBlock Classes="tertiary" Text="{Binding Battery.AdapterText}"/>
+                </StackPanel>
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <!-- aligned stat grid -->
+          <UniformGrid Columns="4" IsVisible="{Binding Battery.Available}">
+            <Border Classes="tile" Margin="0,0,12,12">
+              <StackPanel Spacing="4">
+                <TextBlock Classes="tertiary" Text="Health"/>
+                <TextBlock Classes="metric" FontSize="21"
+                           Text="{Binding Battery.HealthPercent, StringFormat='{}{0:F0}%'}"/>
+              </StackPanel>
+            </Border>
+            <Border Classes="tile" Margin="0,0,12,12">
+              <StackPanel Spacing="4">
+                <TextBlock Classes="tertiary" Text="Cycles"/>
+                <TextBlock Classes="metric" FontSize="19" TextTrimming="CharacterEllipsis" Text="{Binding Battery.CyclesDisplay}"/>
+              </StackPanel>
+            </Border>
+            <Border Classes="tile" Margin="0,0,12,12">
+              <StackPanel Spacing="4">
+                <TextBlock Classes="tertiary" Text="Temperature"/>
+                <TextBlock Classes="metric" FontSize="19" TextTrimming="CharacterEllipsis" Text="{Binding Battery.TempDisplay}"/>
+              </StackPanel>
+            </Border>
+            <Border Classes="tile" Margin="0,0,12,12">
+              <StackPanel Spacing="4">
+                <TextBlock Classes="tertiary" Text="Voltage"/>
+                <TextBlock Classes="metric" FontSize="19" TextTrimming="CharacterEllipsis" Text="{Binding Battery.VoltageDisplay}"/>
+              </StackPanel>
+            </Border>
+            <Border Classes="tile" Margin="0,0,12,12">
+              <StackPanel Spacing="4">
+                <TextBlock Classes="tertiary" Text="Current"/>
+                <TextBlock Classes="metric" FontSize="19" TextTrimming="CharacterEllipsis" Text="{Binding Battery.CurrentDisplay}"/>
+              </StackPanel>
+            </Border>
+            <Border Classes="tile" Margin="0,0,12,12">
+              <StackPanel Spacing="4">
+                <TextBlock Classes="tertiary" Text="Power"/>
+                <TextBlock Classes="metric" FontSize="19" TextTrimming="CharacterEllipsis" Text="{Binding Battery.PowerDisplay}"/>
+              </StackPanel>
+            </Border>
+            <Border Classes="tile" Margin="0,0,12,12">
+              <StackPanel Spacing="4">
+                <TextBlock Classes="tertiary" Text="Capacity"/>
+                <TextBlock Classes="metric" FontSize="19" TextTrimming="CharacterEllipsis" Text="{Binding Battery.CapacityDisplay}"/>
+              </StackPanel>
+            </Border>
+          </UniformGrid>
+
+          <!-- charge limit -->
+          <Border Classes="card" IsVisible="{Binding Battery.ChargeLimitSupported}"
+                  ToolTip.Tip="{Binding Battery.ChargeLimitTooltip}">
+            <StackPanel Spacing="14">
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
+                  <TextBlock Classes="cardTitle" Text="Charge limit"/>
+                  <TextBlock Classes="tertiary" Text="{Binding Battery.ChargeLimitStatus}"/>
+                </StackPanel>
+                <ToggleSwitch Grid.Column="1" VerticalAlignment="Center"
+                              IsChecked="{Binding Battery.ChargeLimitEnabled, Mode=TwoWay}"/>
+              </Grid>
+              <Grid ColumnDefinitions="*,Auto,Auto" IsEnabled="{Binding Battery.ChargeLimitEnabled}">
+                <Slider Grid.Column="0" Minimum="50" Maximum="100" TickFrequency="5"
+                        IsSnapToTickEnabled="True" VerticalAlignment="Center"
+                        Value="{Binding Battery.ChargeLimitPercent, Mode=TwoWay}"/>
+                <TextBlock Grid.Column="1" VerticalAlignment="Center" Margin="14,0" Classes="cardTitle"
+                           Text="{Binding Battery.ChargeLimitPercent, StringFormat='{}{0}%'}"/>
+                <Button Grid.Column="2" Classes="preset" Margin="0" Content="Apply"
+                        Click="OnApplyChargeLimit"/>
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <Border Classes="card" IsVisible="{Binding !Battery.Available}">
+            <TextBlock Classes="caption" Text="No battery telemetry from the SMC on this machine."/>
+          </Border>
+        </StackPanel>
+
+        <!-- PAGE 2 · POWER -->
+        <StackPanel Spacing="18"
+                    IsVisible="{Binding SelectedPage, Converter={x:Static local:IndexToBool.Instance}, ConverterParameter=2}">
+          <StackPanel Spacing="4">
+            <TextBlock Classes="pageTitle" Text="Power"/>
+            <TextBlock Classes="caption" Text="Live rails reported by the SMC."/>
+          </StackPanel>
+
+          <ItemsControl ItemsSource="{Binding Power.Rails}" IsVisible="{Binding Power.Available}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:PowerRailViewModel">
+                <Border Classes="tile" Width="210" Margin="0,0,10,10">
+                  <StackPanel Spacing="8">
+                    <TextBlock Classes="caption" Text="{Binding Label}"/>
+                    <TextBlock Classes="metric" Text="{Binding Display}"/>
+                    <ProgressBar Classes="thin" Minimum="0" Maximum="1" Value="{Binding FillFraction}"/>
+                    <TextBlock Classes="tertiary" Text="{Binding Detail}"/>
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <Border Classes="card" IsVisible="{Binding !Power.Available}">
+            <TextBlock Classes="caption" Text="No power-rail telemetry from the SMC on this machine."/>
+          </Border>
+        </StackPanel>
+
+      </Panel>
+    </ScrollViewer>
+
+    <!-- title-bar drag band over the content column (traffic lights live over
+         the nav, so they stay clickable) -->
+    <Border Grid.Column="1" VerticalAlignment="Top" Height="30"
+            Background="Transparent" PointerPressed="OnTitleDrag"/>
+  </Grid>
+</Window>

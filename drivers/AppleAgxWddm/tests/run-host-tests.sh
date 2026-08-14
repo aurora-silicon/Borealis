@@ -30,6 +30,14 @@ build_and_run agxw-contract \
     "$root/core/agxw_contract.c" \
     "$root/tests/AgxwContractTests.c"
 
+build_and_run agxw-backing-pool \
+    "$root/core/agxw_backing_pool.c" \
+    "$root/tests/AgxwBackingPoolTests.c"
+
+build_and_run agxw-backing-pool-parity \
+    -I "$root/../../../m1n1/src" \
+    "$root/tests/AgxwBackingPoolParityTests.c"
+
 # The WDDM GET_PARAMS/GET_TIME implementation deliberately reuses the exact
 # AppleAgxGpu portable producers. Build their J414s values in this driver's
 # gate too, so integration cannot silently fall back to a zero-cluster record.
@@ -40,6 +48,19 @@ build_and_run agxw-properties \
     "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
     "$root/../AppleAgxGpu/src/portable/agxkmd_t6020_params.c" \
     "$root/tests/AgxwPropertiesTests.c"
+
+# The WDDM calibration DDI must correlate the exact nanosecond command-time
+# domain used by AGX with a bracketing CPU QPC sample.  Keep the arithmetic and
+# all fail-closed boundaries portable and exhaustively host-tested.
+build_and_run agxw-clock \
+    -I "$root/../AppleAgxGpu/cores/agx-time-core" \
+    "$root/core/agxw_clock.c" \
+    "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
+    "$root/tests/AgxwClockTests.c"
+
+build_and_run agxw-history \
+    "$root/core/agxw_history.c" \
+    "$root/tests/AgxwHistoryTests.c"
 
 # Page-table translation. -I into AppleAgxGpu's UAT core on purpose: this layer
 # translates for that core rather than reimplementing it, and building against
@@ -91,6 +112,10 @@ build_and_run agxw-resources \
 build_and_run agxw-hardware \
     "$root/core/agxw_hardware.c" \
     "$root/tests/AgxwHardwareTests.c"
+
+build_and_run agxw-lifecycle \
+    "$root/core/agxw_lifecycle.c" \
+    "$root/tests/AgxwLifecycleTests.c"
 
 build_and_run agxw-firmware \
     "$root/core/agxw_firmware.c" \
@@ -225,10 +250,16 @@ python3 "$root/tests/check-inf-umd-registration.py"
 python3 "$root/tests/check-render-package.py"
 python3 "$root/tests/check-interface-version.py"
 python3 "$root/tests/check-render-ddi-contract.py"
+python3 "$root/tests/check-cdd-present.py"
+python3 "$root/tests/check-optional-timing-ddi.py"
 python3 "$root/tests/check-allocation-shadow.py"
+python3 "$root/tests/check-backing-pool-contract.py"
 python3 "$root/tests/check-submission-writeback.py"
+python3 "$root/tests/check-cmdstream-packed-writes.py"
+python3 "$root/tests/check-stack-workspaces.py"
 python3 "$root/tests/check-utm-render-parity.py"
 python3 "$root/tests/check-unified-display-ddi.py"
+python3 "$root/tests/check-display-caps-contract.py"
 python3 "$root/tests/check-direct-scanout-v3.py"
 python3 "$root/tests/check-appleagx-shared-core-parity.py"
 python3 "$root/tests/check-hardware-backend.py"
@@ -236,9 +267,13 @@ python3 "$root/tests/check-paging-ddi.py"
 python3 "$root/tests/check-process-root-ddi.py"
 python3 "$root/tests/check-memory-stage2.py"
 python3 "$root/tests/check-internal-context-ddi.py"
+python3 "$root/tests/check-context-info-contract.py"
 python3 "$root/tests/check-va-interlock-context.py"
 python3 "$root/tests/check-submit-ddi.py"
+python3 "$root/tests/check-prior-event-drain.py"
+python3 "$root/tests/check-submit-readset.py"
 python3 "$root/tests/check-render-barrier-diagnostics.py"
+python3 "$root/tests/check-render-tdr-snapshot.py"
 python3 "$root/tests/check-barrier-elision.py"
 python3 "$root/tests/check-queue-buffer-lifetime.py"
 python3 "$root/tests/check-completion-ddi.py"
@@ -268,6 +303,14 @@ if command -v clang >/dev/null 2>&1; then
 
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        "$root/core/agxw_backing_pool.c" \
+        "$root/tests/AgxwBackingPoolTests.c" \
+        -o "$out/agxw-backing-pool-sanitize"
+    "$out/agxw-backing-pool-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
         -I "$root/../AppleAgxGpu/cores/kmd-uapi-core" \
         -I "$root/../AppleAgxGpu/cores/agx-time-core" \
         -I "$root/../AppleAgxGpu/src/portable" \
@@ -276,6 +319,24 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwPropertiesTests.c" \
         -o "$out/agxw-properties-sanitize"
     "$out/agxw-properties-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        -I "$root/../AppleAgxGpu/cores/agx-time-core" \
+        "$root/core/agxw_clock.c" \
+        "$root/../AppleAgxGpu/cores/agx-time-core/agx_time.c" \
+        "$root/tests/AgxwClockTests.c" \
+        -o "$out/agxw-clock-sanitize"
+    "$out/agxw-clock-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        "$root/core/agxw_history.c" \
+        "$root/tests/AgxwHistoryTests.c" \
+        -o "$out/agxw-history-sanitize"
+    "$out/agxw-history-sanitize"
 
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -341,6 +402,14 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwHardwareTests.c" \
         -o "$out/agxw-hardware-sanitize"
     "$out/agxw-hardware-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion \
+        -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I "$root/core" \
+        "$root/core/agxw_lifecycle.c" \
+        "$root/tests/AgxwLifecycleTests.c" \
+        -o "$out/agxw-lifecycle-sanitize"
+    "$out/agxw-lifecycle-sanitize"
 
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer \

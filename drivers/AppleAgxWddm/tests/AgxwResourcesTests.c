@@ -51,7 +51,8 @@ static void add_inventory_ranges(
     for (i = 0; i < NTASI_AGX_RESOURCE_COUNT; i++) {
         check(agxw_resource_inventory_add(
                   inventory, AGXW_RESOURCE_DESCRIPTOR_MEMORY, i,
-                  ranges[i].start, ranges[i].length) == AGXW_RESOURCES_OK,
+                  ranges[i].start, ranges[i].length, 0u) ==
+                  AGXW_RESOURCES_OK,
               "memory descriptor adds");
     }
 }
@@ -74,10 +75,21 @@ static void add_unified_display_ranges(
         check(agxw_resource_inventory_add(
                   inventory, AGXW_RESOURCE_DESCRIPTOR_MEMORY,
                   NTASI_AGX_RESOURCE_COUNT + i,
-                  display[i].start, display[i].length) ==
+                  display[i].start, display[i].length, 0u) ==
                   AGXW_RESOURCES_OK,
               "unified display descriptor adds");
     }
+}
+
+static void add_backing_pool_range(
+    struct agxw_resource_inventory *inventory, uint32_t flags)
+{
+    check(agxw_resource_inventory_add(
+              inventory, AGXW_RESOURCE_DESCRIPTOR_MEMORY,
+              AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX,
+              UINT64_C(0x1039f794000), UINT64_C(0x40004000), flags) ==
+              AGXW_RESOURCES_OK,
+          "backing-pool descriptor adds at memory index 15");
 }
 
 static void test_inventory(void)
@@ -90,19 +102,21 @@ static void test_inventory(void)
     check(inventory.first_interrupt_ordinal == UINT32_MAX,
           "inventory starts with no interrupt");
     check(agxw_resource_inventory_add(
-              &inventory, AGXW_RESOURCE_DESCRIPTOR_OTHER, 0u, 99u, 99u) ==
+              &inventory, AGXW_RESOURCE_DESCRIPTOR_OTHER, 0u, 99u, 99u,
+              0u) ==
               AGXW_RESOURCES_OK,
           "unrelated translated resource is ignored");
     add_inventory_ranges(&inventory, ranges);
     check(agxw_resource_inventory_add(
-              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 19u, 0u, 0u) ==
+              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 19u, 0u, 0u,
+              0u) ==
               AGXW_RESOURCES_OK,
           "interrupt descriptor adds");
     check(inventory.memory_count == NTASI_AGX_RESOURCE_COUNT &&
               inventory.interrupt_count == 1u &&
               inventory.first_interrupt_ordinal == 19u,
           "inventory records exact memory and interrupt counts");
-    check(agxw_resource_inventory_finalize(&inventory) == AGXW_RESOURCES_OK,
+    check(agxw_resource_inventory_finalize(&inventory, NULL, 0) == AGXW_RESOURCES_OK,
           "valid translated inventory satisfies T6020 contract");
     check(!inventory.unified_display_present,
           "legacy GPU-only inventory remains explicitly headless");
@@ -111,10 +125,11 @@ static void test_inventory(void)
     add_inventory_ranges(&inventory, ranges);
     add_unified_display_ranges(&inventory);
     check(agxw_resource_inventory_add(
-              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 15u, 0u, 0u) ==
+              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 15u, 0u, 0u,
+              0u) ==
               AGXW_RESOURCES_OK,
           "unified GPU interrupt adds");
-    check(agxw_resource_inventory_finalize(&inventory) == AGXW_RESOURCES_OK,
+    check(agxw_resource_inventory_finalize(&inventory, NULL, 0) == AGXW_RESOURCES_OK,
           "exact GPU plus DCP plus framebuffer inventory accepted");
     check(inventory.unified_display_present &&
               inventory.display.boot_framebuffer_present &&
@@ -122,23 +137,50 @@ static void test_inventory(void)
                   ASI_DISP_DCP_REG3_BASE,
           "unified display inventory normalized by hardware role");
 
+    agxw_resource_inventory_init(&inventory);
+    add_inventory_ranges(&inventory, ranges);
+    add_unified_display_ranges(&inventory);
+    add_backing_pool_range(
+        &inventory, AGXW_RESOURCE_MEMORY_CACHEABLE_FLAG);
+    check(agxw_resource_inventory_add(
+              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 16u, 0u, 0u,
+              0u) == AGXW_RESOURCES_OK,
+          "interrupt follows all sixteen memory descriptors");
+    check(agxw_resource_inventory_finalize(&inventory, NULL, 0) ==
+              AGXW_RESOURCES_OK &&
+              inventory.unified_display_present &&
+              inventory.memory_count ==
+                  AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX + 1u,
+          "exact cacheable resource 15 completes the inventory");
+
     inventory.display_memory[0].start++;
-    check(agxw_resource_inventory_finalize(&inventory) ==
+    check(agxw_resource_inventory_finalize(&inventory, NULL, 0) ==
               AGXW_RESOURCES_ERR_CONTRACT,
           "one malformed unified display window rejects the adapter");
 
     agxw_resource_inventory_init(&inventory);
     add_inventory_ranges(&inventory, ranges);
-    check(agxw_resource_inventory_finalize(&inventory) ==
+    add_unified_display_ranges(&inventory);
+    check(agxw_resource_inventory_add(
+              &inventory, AGXW_RESOURCE_DESCRIPTOR_MEMORY,
+              AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX,
+              UINT64_C(0x1039f794000), UINT64_C(0x40004000), 0u) ==
+              AGXW_RESOURCES_ERR_CONTRACT,
+          "non-cacheable resource 15 fails closed at collection");
+
+    agxw_resource_inventory_init(&inventory);
+    add_inventory_ranges(&inventory, ranges);
+    check(agxw_resource_inventory_finalize(&inventory, NULL, 0) ==
               AGXW_RESOURCES_ERR_COUNT,
           "missing interrupt fails closed");
     check(agxw_resource_inventory_add(
-              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 8u, 0u, 0u) ==
+              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 8u, 0u, 0u,
+              0u) ==
               AGXW_RESOURCES_OK &&
               agxw_resource_inventory_add(
                   &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 9u, 0u,
-                  0u) == AGXW_RESOURCES_OK &&
-              agxw_resource_inventory_finalize(&inventory) ==
+                  0u, 0u) == AGXW_RESOURCES_OK &&
+              agxw_resource_inventory_finalize(&inventory, NULL, 0) ==
                   AGXW_RESOURCES_ERR_COUNT,
           "multiple interrupts fail closed");
 
@@ -146,12 +188,14 @@ static void test_inventory(void)
     add_inventory_ranges(&inventory, ranges);
     check(agxw_resource_inventory_add(
               &inventory, AGXW_RESOURCE_DESCRIPTOR_MEMORY, 8u,
-              UINT64_C(0x200000000), UINT64_C(0x4000)) == AGXW_RESOURCES_OK,
+              UINT64_C(0x200000000), UINT64_C(0x4000), 0u) ==
+              AGXW_RESOURCES_OK,
           "extra memory descriptor is counted");
     check(agxw_resource_inventory_add(
-              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 9u, 0u, 0u) ==
+              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 9u, 0u, 0u,
+              0u) ==
               AGXW_RESOURCES_OK &&
-              agxw_resource_inventory_finalize(&inventory) ==
+              agxw_resource_inventory_finalize(&inventory, NULL, 0) ==
                   AGXW_RESOURCES_ERR_COUNT,
           "ninth memory descriptor fails closed");
 
@@ -159,18 +203,19 @@ static void test_inventory(void)
     ranges[NTASI_AGX_RESOURCE_ASC].start++;
     add_inventory_ranges(&inventory, ranges);
     check(agxw_resource_inventory_add(
-              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 8u, 0u, 0u) ==
+              &inventory, AGXW_RESOURCE_DESCRIPTOR_INTERRUPT, 8u, 0u, 0u,
+              0u) ==
               AGXW_RESOURCES_OK &&
-              agxw_resource_inventory_finalize(&inventory) ==
+              agxw_resource_inventory_finalize(&inventory, NULL, 0) ==
                   AGXW_RESOURCES_ERR_CONTRACT,
           "wrong fixed ASC range fails the hardware contract");
     check(agxw_resource_inventory_add(
-              NULL, AGXW_RESOURCE_DESCRIPTOR_MEMORY, 0u, 0u, 0u) ==
+              NULL, AGXW_RESOURCE_DESCRIPTOR_MEMORY, 0u, 0u, 0u, 0u) ==
               AGXW_RESOURCES_ERR_ARGUMENT,
           "NULL inventory rejected");
     check(agxw_resource_inventory_add(
               &inventory, (enum agxw_resource_descriptor_kind)99, 0u, 0u,
-              0u) == AGXW_RESOURCES_ERR_ARGUMENT,
+              0u, 0u) == AGXW_RESOURCES_ERR_ARGUMENT,
           "unknown descriptor kind rejected");
 }
 

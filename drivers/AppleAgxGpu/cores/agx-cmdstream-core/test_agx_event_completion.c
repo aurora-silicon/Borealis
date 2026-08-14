@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+static struct ntasi_agx_event_completion_transaction
+    completion_workspace;
+#define ntasi_agx_event_completion_prepare(...) \
+    ntasi_agx_event_completion_prepare(__VA_ARGS__, &completion_workspace)
+#define ntasi_agx_event_completion_prepare_diagnostic(event, queues, owners, transaction, failure) \
+    ntasi_agx_event_completion_prepare_diagnostic(                                         \
+        event, queues, owners, transaction, &completion_workspace, failure)
+
 struct submitted {
     struct ntasi_agx_queue_reservation reservation;
     uint32_t owner_slot;

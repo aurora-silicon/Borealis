@@ -8,6 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+static struct ntasi_agx_publication_coordinator_transaction
+    publication_workspace;
+#define ntasi_agx_publication_coordinator_prepare(...) \
+    ntasi_agx_publication_coordinator_prepare(          \
+        __VA_ARGS__, &publication_workspace)
+#define ntasi_agx_publication_coordinator_consume_irreversible(...) \
+    ntasi_agx_publication_coordinator_consume_irreversible(          \
+        __VA_ARGS__, &publication_workspace)
+
 struct fixture {
     struct ntasi_agx_submission_shadow_ring shadow;
     struct ntasi_agx_submission_ring_live rings;

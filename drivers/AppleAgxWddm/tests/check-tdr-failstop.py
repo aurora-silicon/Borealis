@@ -81,19 +81,27 @@ require(stop.index("ntasi_asc_cpu_running") <
 require("ntasi_asc_cpu_status" not in stop and
         "NTASI_ASC_CPU_STATUS_STOPPED" not in stop,
         "TDR incorrectly gates on diagnostic-only CPU_STATUS encoding")
+owner_start = stop.index("ownerMask = AgxwTdrTransientOwnerMask")
 deferred = stop[
-    stop.index("SubmissionPublicationInFlight") :
-    stop.index("KeEnterCriticalRegion();", stop.index("CompletionNotificationDrainOwner"))
+    owner_start : stop.index("KeEnterCriticalRegion();", owner_start)
 ]
 require(
-    "SubmissionPublicationInFlight" in deferred
-    and "ApplicationCompletionDrainOwner" in deferred
-    and "LegacySchedulerDrainOwner" in deferred
-    and "PreemptNotificationDrainOwner" in deferred
+    "AgxwTdrTransientOwnerMask" in deferred
+    and "LifecycleOwnerMask" in deferred
     and "TdrDeferredAbandon, 1" in deferred
     and "return TRUE;" in deferred,
     "reentrant dxgkrnl reset cannot defer completion abandonment",
 )
+owner_mask = function("AgxwTdrTransientOwnerMask")
+for token in (
+    "MailboxWorkQueued",
+    "SubmissionPublicationInFlight",
+    "CompletionNotificationDrainOwner",
+    "ApplicationCompletionDrainOwner",
+    "LegacySchedulerDrainOwner",
+    "PreemptNotificationDrainOwner",
+):
+    require(token in owner_mask, f"transient owner proof omits {token}")
 abandon_failure = stop[
     stop.index("if (!NT_SUCCESS(abandonStatus))") :
     stop.index("}", stop.index("if (!NT_SUCCESS(abandonStatus))")) + 1
@@ -124,18 +132,23 @@ require(reset.index("AgxwQuiesceGpuDmaFailStop") <
         "ResetFromTimeout lacks final diagnostics after reaching no-DMA state")
 
 restart = function("AgxwRestartFromTimeout")
-require("AgxwRestartRetainedGpuEpoch" in restart and
-        restart.index("AgxwRestartRetainedGpuEpoch") <
+require("AgxwFinalizeTdrFailStop" in restart and
+        restart.rindex("AgxwFinalizeTdrFailStop") <
         restart.rindex("AgxwPersistTdrPagingDiagnostics") <
         restart.index("return status;"),
-        "RestartFromTimeout does not durably report the retained restart result")
+        "RestartFromTimeout does not durably report terminal fail-stop")
 require("return STATUS_SUCCESS;" not in restart and
         "STATUS_NOT_IMPLEMENTED" not in restart,
         "RestartFromTimeout still masks failure or refuses restart")
 
-restart_epoch = function("AgxwRestartRetainedGpuEpoch")
-require("AgxwQuiesceGpuDmaFailStop" in restart_epoch,
-        "retained restart bypasses the verified DMA stop")
+restart_failstop = function("AgxwFinalizeTdrFailStop")
+require("AgxwQuiesceGpuDmaFailStop" in restart_failstop and
+        "return STATUS_DEVICE_HARDWARE_ERROR;" in restart_failstop,
+        "terminal restart result bypasses the verified DMA stop")
+for forbidden in ("AgxwRestartAscCpuRetained", "ntasi_asc_cpu_start",
+                  "magic_fw", "CompletionPoisoned, 0"):
+    require(forbidden not in restart_failstop,
+            f"terminal fail-stop can reopen firmware through {forbidden}")
 
 persist = function("AgxwPersistTdrPagingDiagnostics")
 for token in (

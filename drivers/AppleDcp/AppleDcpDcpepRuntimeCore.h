@@ -128,12 +128,34 @@ struct asi_dcp_dcpep_runtime {
      * that the governing rule above was exercised. */
     uint32_t foreign_messages;
     uint8_t first_foreign_endpoint;
+    uint32_t unrecognised_messages;
+    uint64_t first_unrecognised_payload;
     /* InitComplete handshake observability.  These remain available after a
      * failed initialize so the caller can distinguish a quick protocol error
      * from a healthy but late endpoint. */
     uint32_t init_poll_count;
     uint64_t init_elapsed_us;
+    /* Exact SetShmem handshake transcript.  These fields deliberately
+     * survive asi_dcp_dcpep_runtime_stop() so a failed optional bring-up can
+     * be copied into durable start telemetry after the runtime has released
+     * its shared-memory ownership.  first/last are endpoint-0x37 payloads,
+     * not shared-memory contents. */
+    int32_t init_core_status;
+    uint32_t init_message_count;
+    uint32_t init_ignored_messages;
+    uint64_t init_shmem_dva;
+    uint64_t init_set_shmem_payload;
+    uint64_t init_first_payload;
+    uint64_t init_last_payload;
 };
+
+/* Builds a command input directly in the runtime's serialized command
+ * channel.  Large fixed-layout methods such as V13.5 A408 are 0x1884 bytes;
+ * constructing them here avoids both an oversized kernel stack frame and a
+ * second copy.  The runtime zeroes the complete input/output region before
+ * invoking the builder.  Return zero from the builder on success. */
+typedef int (*asi_dcp_dcpep_runtime_input_builder)(
+    void *opaque, uint8_t *input, uint32_t input_len);
 
 /* The caller owns the 1 MiB DART-mapped allocation.  This layer only writes
  * the dcpep shared memory and sends endpoint 0x37 RTKit messages. */
@@ -171,6 +193,24 @@ int asi_dcp_dcpep_runtime_call(
     struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
     const void *input, uint32_t input_len, uint32_t output_len,
     uint8_t *output, size_t output_capacity);
+
+int asi_dcp_dcpep_runtime_call_build(
+    struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
+    uint32_t input_len, uint32_t output_len, uint8_t *output,
+    size_t output_capacity, asi_dcp_dcpep_runtime_input_builder builder,
+    void *builder_opaque);
+
+/*
+ * Service at most one message while no AP call is outstanding.  D589/D592
+ * are asynchronous callbacks: on a polling-only platform they may arrive
+ * after A408's ACK, when dcpep_runtime_call_common() is no longer pumping the
+ * mailbox.  The PASSIVE display owner calls this entry until its exact swap
+ * reaches a terminal state.  It never waits and never consumes an ACK as a
+ * callback; stale/unmodelled messages follow the governing ignore-and-log
+ * rule above.
+ */
+int asi_dcp_dcpep_runtime_poll(
+    struct asi_dcp_dcpep_runtime *runtime);
 
 void asi_dcp_dcpep_runtime_stop(
     struct asi_dcp_dcpep_runtime *runtime);

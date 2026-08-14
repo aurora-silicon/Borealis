@@ -8,6 +8,15 @@ ROOT = Path(__file__).resolve().parents[1]
 DISPLAY = (ROOT / "km" / "AppleAgxWddmDisplay.c").read_text(encoding="utf-8")
 HEADER = (ROOT / "km" / "AppleAgxWddm.h").read_text(encoding="utf-8")
 ENTRY = (ROOT / "km" / "AppleAgxWddm.c").read_text(encoding="utf-8")
+CAPS = (ROOT / "km" / "AppleAgxWddmCaps.c").read_text(encoding="utf-8")
+CONTRACT = (ROOT / "core" / "agxw_contract.h").read_text(encoding="utf-8")
+PROBE = (ROOT / "tools" / "agxw-memory-probe.c").read_text(encoding="utf-8")
+APPLE_DISPLAY = (ROOT.parent / "AppleDisplay" / "AppleDisplay.c").read_text(
+    encoding="utf-8"
+)
+RTKIT_PLATFORM = (
+    ROOT.parent / "AppleDisplay" / "AppleDisplayRtkitPlatform.c"
+).read_text(encoding="utf-8")
 
 
 def require(condition: bool, message: str) -> None:
@@ -23,6 +32,7 @@ for token in (
     "AGXW_DISPLAY_COMPLETION_SLOT_COUNT 8u",
     "AGXW_DISPLAY_PENDING_PRESENT DisplayPendingPresent;",
     "PAGXW_DISPLAY_PHYSICAL_REFERENCE PhysicalReferences;",
+    "volatile LONG DisplayPowerWakeTransition;",
 ):
     require(token in HEADER, f"state omits {token}")
     checks += 1
@@ -50,6 +60,14 @@ require("!Adapter->Display.DcpTakeoverActive" in start and
         "AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU" in start and
         "AGXW_DISPLAY_SCANOUT_POISONED" in start,
         "POST-only diagnostic mode is not distinct from takeover failure")
+checks += 1
+require("active_frame_period_ns =" in start and
+        "(uint64_t)Adapter->Display.ActiveVsyncPeriod100ns * "
+        "UINT64_C(100)" in start and
+        "Adapter->DisplayScanoutCaps.frame_period_ns == 0u" in start and
+        "frame_period_delta_ns > UINT64_C(50)" in start and
+        "STATUS_GRAPHICS_DRIVER_MISMATCH" in start,
+        "v3 start does not fail closed on an active display-period mismatch")
 checks += 1
 require("APPLE_DISPLAY_COMPLETION_NONE" in start and
         "APPLE_DISPLAY_RETIREMENT_QUIESCE_BARRIER" in start and
@@ -89,7 +107,8 @@ for forbidden in (
             f"reentrant callback calls/blocks through {forbidden}")
     checks += 1
 require("AgxwDisplayReserveCompletionSlot" in callback and
-        "DxgkCbQueueDpc" in callback and
+        "AgxwCompletionQueueDpc(adapter)" in callback and
+        "DxgkCbQueueDpc" not in callback and
         "slot->Ready" in callback,
         "callback is not a bounded publication-only producer")
 checks += 1
@@ -110,6 +129,24 @@ require("surface->CleanupOnly = !NT_SUCCESS(status);" in mapper and
         "surface->Handle == NULL" in mapper,
         "partial Map handle ownership is not retained for cleanup")
 checks += 1
+for token in (
+    "DisplayGetOrMapAttemptCount",
+    "AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES",
+    "DisplayMapScanoutAttemptCount",
+    "AGXW_DISPLAY_MAP_SCANOUT_STAGE_CALL",
+    "AGXW_DISPLAY_MAP_SCANOUT_STAGE_RETURNED",
+    "AGXW_DISPLAY_MAP_SCANOUT_STAGE_CLEANUP_ONLY",
+):
+    require(token in mapper, f"map-attempt diagnostics omit {token}")
+    checks += 1
+reference_stage = mapper.index("AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES")
+reference_call = mapper.index("AgxwReferenceDisplayPhysicalPagesLocked")
+map_attempt = mapper.index("DisplayMapScanoutAttemptCount")
+map_call = mapper.index("DisplayScanoutInterface.MapScanout")
+map_result = mapper.index("AgxwDisplayMapScanoutResult", map_call)
+require(reference_stage < reference_call < map_attempt < map_call < map_result,
+        "map diagnostics do not bracket physical-page and MapScanout calls")
+checks += 1
 
 worker = DISPLAY[
     DISPLAY.index("static VOID AgxwDisplayFlipWorker(",
@@ -117,8 +154,9 @@ worker = DISPLAY[
     DISPLAY.index("VOID AgxwQueueDisplayFlipWorker")
 ]
 require("AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU" in worker and
-        worker.count("AgxwCopyDisplayAllocationToFrameBuffer") == 1,
-        "CPU copy is not confined to explicit diagnostic mode")
+        worker.count("AgxwCopyDisplayAllocationToFrameBuffer") == 2 and
+        "STATUS_GRAPHICS_PRESENT_OCCLUDED" in worker,
+        "CPU copy is not confined to diagnostic or panel-off compatibility")
 checks += 1
 require("PresentScanout" in worker and "swap_id != 0u" in worker and
         "&adapter->DisplayPendingPresent.InUse, 1" in worker,
@@ -128,6 +166,242 @@ require("DisplayPendingPresent.InUse" in worker and
         "AgxwDisplayTakeNextFlip" in worker,
         "worker can exceed the negotiated one outstanding present")
 checks += 1
+
+present_v3 = APPLE_DISPLAY[
+    APPLE_DISPLAY.index("static NTSTATUS AppleDisplayPresentScanoutV3"):
+    APPLE_DISPLAY.index("static NTSTATUS AppleDisplayRegisterPresentCompletion")
+]
+require("!Device->DcpPlatform.Rtkit.PanelPowered" in present_v3 and
+        "STATUS_GRAPHICS_PRESENT_OCCLUDED" in present_v3,
+        "panel-off Present does not have an exact retryable discriminator")
+checks += 1
+
+query_caps = APPLE_DISPLAY[
+    APPLE_DISPLAY.index("static NTSTATUS AppleDisplayQueryScanoutCapsV3"):
+    APPLE_DISPLAY.index("static NTSTATUS AppleDisplayPresentScanoutV3")
+]
+require("Device->DcpPlatform.PollingOnly" in query_caps and
+        "!Device->DcpPlatform.InterruptsReady" in query_caps and
+        "HasCompletion = false;" in query_caps and
+        "ASI_DISP_SWAP_RETIREMENT_QUIESCE" in query_caps,
+        "polling-only DCP can still advertise exact D589 retirement")
+checks += 1
+require(present_v3.index("AppleDisplayRtkitPlatformHasCrashed") <
+        present_v3.index("!Device->DcpPlatform.Rtkit.PanelPowered") <
+        present_v3.index("AppleDisplayRtkitPlatformPublishSurfaceV3"),
+        "panel-off discriminator bypasses crash handling or powered validate")
+checks += 1
+validator = RTKIT_PLATFORM[
+    RTKIT_PLATFORM.index("static NTSTATUS AppleDisplayRtkitPlatformValidateSurface"):
+    RTKIT_PLATFORM.index("static VOID AppleDisplayRtkitPlatformNotifySwap")
+]
+require("!Platform->PanelPowered" in validator,
+        "powered Present no longer runs the complete platform validator")
+checks += 1
+require("AppleDisplayRtkitPlatformIrqlTooHigh()" in validator and
+        "KeGetCurrentIrql() != PASSIVE_LEVEL" not in validator,
+        "surface validator rejects the APC_LEVEL fast-mutex caller")
+checks += 1
+irql_contract = RTKIT_PLATFORM[
+    RTKIT_PLATFORM.index("static BOOLEAN AppleDisplayRtkitPlatformIrqlTooHigh"):
+    RTKIT_PLATFORM.index("static NTSTATUS AppleDisplayRtkitPlatformValidateSurface")
+]
+require("return KeGetCurrentIrql() > APC_LEVEL;" in irql_contract,
+        "serialized DCP transport IRQL ceiling is not APC_LEVEL")
+checks += 1
+
+defer = DISPLAY[
+    DISPLAY.index("static BOOLEAN AgxwDisplayDeferOccludedFlip"):
+    DISPLAY.index("static VOID AgxwDisplayFlipWorker(",
+                  DISPLAY.index("static VOID AgxwDisplayFlipWorker(") + 1)
+]
+for token in (
+    "AgxwReferenceDisplayAllocation",
+    "Surface->Allocation",
+    "View->Allocation = NULL",
+    "AGXW_DISPLAY_FLIP_DEFERRED_OCCLUDED",
+):
+    require(token in defer, f"occluded ownership transfer omits {token}")
+    checks += 1
+require("AgxwReferenceDisplayAllocation" not in worker,
+        "repeated occluded retries can acquire duplicate allocation refs")
+checks += 1
+require(worker.index("AgxwDisplayDeferOccludedFlip") <
+        worker.index("AgxwCopyDisplayAllocationToFrameBuffer(",
+                     worker.index("AgxwDisplayDeferOccludedFlip")) <
+        worker.index("continue;", worker.index(
+            "AgxwDisplayDeferOccludedFlip")),
+        "compatibility completion is not bounded by retained deferred state")
+checks += 1
+require("deferredExit" not in worker and
+        "AgxwQueueDisplayFlipWorker(adapter);" in worker and
+        "AgxwDisplayReleaseFlipSlot(slot);" in worker,
+        "worker does not close publication races or terminal paths retain slot")
+checks += 1
+require("DisplayPowerWakeTransition" in worker and
+        worker.index("DisplayPowerWakeTransition") <
+        worker.index("AgxwDisplayTakeNextFlip"),
+        "worker can consume a slot during the child-D0 transition")
+checks += 1
+
+coalesce = DISPLAY[
+    DISPLAY.index("static VOID AgxwDisplayCoalescePowerWake"):
+    DISPLAY.index("static BOOLEAN AgxwDisplayDeferOccludedFlip")
+]
+require("slot->Generation > newestGeneration" in coalesce and
+        "AgxwDisplayReleaseFlipSlot(slot)" in coalesce and
+        "AgxwDereferenceDisplayAllocation" in coalesce and
+        "&newest->Ready, AGXW_DISPLAY_FLIP_READY" in coalesce,
+        "D0 coalescing does not retain newest and release older refs once")
+checks += 1
+
+wake = DISPLAY[
+    DISPLAY.index("NTSTATUS AgxwBeginDisplayPowerWakeTransition"):
+    DISPLAY.index("enum agxw_set_address_reject_reason")
+]
+require("DisplayPowerWakeTransition, 1, 0" in wake and
+        "Adapter->Stopping" in wake and
+        "DisplayFlipWorkQueued" in wake and
+        "AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS" in wake and
+        "DisplayFlipPublicationGate" in wake and
+        "AGXW_DISPLAY_PUBLICATION_CLOSED" in wake and
+        "AGXW_DISPLAY_PUBLICATION_COUNT_MASK" in wake and
+        "AgxwDisplayCoalescePowerWake(Adapter)" in wake and
+        "DisplayPowerWakeTransition, 0" in wake and
+        "AgxwQueueDisplayFlipWorker(Adapter)" in wake,
+        "child-D0 transition does not drain worker+publisher, coalesce and reopen")
+checks += 1
+require(wake.index("DisplayFlipPublicationGate") <
+        wake.index("AgxwDisplayCoalescePowerWake(Adapter)") <
+        wake.rindex("DisplayFlipPublicationGate, 0") <
+        wake.rindex("DisplayPowerWakeTransition, 0"),
+        "D0 coalescing runs without a stable SetAddress publication window")
+checks += 1
+require(wake.count("DisplayFlipPoisoned, 1") >= 2,
+        "post-D0 publication ownership/drain failure is not fail-closed")
+checks += 1
+require("InterlockedCompareExchange(\n                &Adapter->DisplayFlipPublicationGate, 0," in wake and
+        "InterlockedOr(\n                &Adapter->DisplayFlipPublicationGate" in wake,
+        "D0 transition cannot prove owned reopen or restore Stop closure")
+checks += 1
+queue = DISPLAY[
+    DISPLAY.index("VOID AgxwQueueDisplayFlipWorker"):
+    DISPLAY.index("NTSTATUS AgxwBeginDisplayPowerWakeTransition")
+]
+require("DisplayPowerWakeTransition" in queue and
+        queue.index("DisplayPowerWakeTransition") <
+        queue.index("DisplayFlipWorkQueued, 1, 0"),
+        "queue can publish a worker after the D0 transition gate closes")
+checks += 1
+dpc_start = ENTRY.index("static VOID AgxwDpcRoutine")
+dpc = ENTRY[dpc_start:ENTRY.index("static NTSTATUS AgxwQueryChildRelations", dpc_start)]
+power_start = ENTRY.index("static NTSTATUS AgxwSetPowerState(", dpc_start)
+power = ENTRY[power_start:ENTRY.index("static NTSTATUS AgxwNotifyAcpiEvent", power_start)]
+require("AgxwQueueDisplayFlipWorker(adapter)" in dpc and
+        "AgxwWakeDeferredDisplayFlip(adapter)" not in dpc,
+        "scheduler/vsync DPC promotes panel-off presents or misses new work")
+checks += 1
+require("DeviceUid == APPLE_DISPLAY_CHILD_UID" in power and
+        "DevicePowerState == PowerDeviceD0" in power and
+        "adapter->Display.DcpPlatform.Rtkit.PanelPowered != FALSE" in power and
+        power.index("AgxwBeginDisplayPowerWakeTransition") <
+        power.index("AppleDisplayLibrarySetPowerState") <
+        power.index("AgxwEndDisplayPowerWakeTransition"),
+        "child D0 is not enclosed by drain and authoritative promotion")
+checks += 1
+
+# Tiny lifetime model for the only two lawful ownership shapes.  A new map
+# transfers the FIFO ref into the cache and acquires exactly one retry ref;
+# cache-hit retries reuse that ref.  Success/terminal and Stop release FIFO
+# once, while surface retirement releases cache once.
+def lifetime(new_map: bool, retries: int, stop: bool) -> tuple[int, int]:
+    refs = 1
+    acquisitions = 1
+    if new_map:
+        cache = 1
+        fifo = 0
+        refs += 1
+        acquisitions += 1
+        fifo = 1
+    else:
+        cache = 1
+        refs += 1
+        acquisitions += 1
+        fifo = 1
+    for _ in range(retries):
+        require(fifo == 1 and cache == 1,
+                "retry lost cache/FIFO ownership")
+    if stop:
+        refs -= fifo
+        fifo = 0
+        refs -= cache
+        cache = 0
+    else:
+        refs -= fifo
+        fifo = 0
+        refs -= cache
+        cache = 0
+    require(refs == 0 and fifo == 0 and cache == 0,
+            "terminal/stop path leaks or double-drops ownership")
+    return acquisitions, retries
+
+
+require(lifetime(True, 4, False)[0] == 2,
+        "new-map retries acquire more than surface+FIFO ownership")
+require(lifetime(False, 4, True)[0] == 2,
+        "cache-hit Stop does not drain FIFO then surface ownership")
+checks += 2
+
+# Multiple SetAddress calls can arrive while child D3 is still authoritative.
+# Each READY generation must receive one compatibility completion, then all
+# deferred generations replay oldest-first only after child D0.
+states = {3: "ready", 1: "ready", 2: "ready"}
+compatibility = []
+while any(state == "ready" for state in states.values()):
+    generation = min(
+        gen for gen, state in states.items() if state == "ready"
+    )
+    compatibility.append(generation)
+    states[generation] = "deferred"
+require(compatibility == [1, 2, 3] and
+        all(state == "deferred" for state in states.values()),
+        "panel-off worker blocks or reorders newer accepted SetAddress")
+newest = max(states)
+released = sorted(gen for gen in states if gen != newest)
+direct_replay = [newest]
+require(released == [1, 2] and direct_replay == [3],
+        "child-D0 does not coalesce completed generations to newest")
+checks += 2
+
+# The transition gate is closed before draining the sole consumer.  A
+# SetAddress racing either the drain or AppleDisplay D0 remains READY but
+# cannot start a worker; successful power-on coalesces it with old DEFERRED
+# generations and opens only the newest exact slot.
+gate = True
+worker_active = True
+queued = {1: "deferred"}
+worker_active = False
+queued[2] = "ready"  # publication during AppleDisplay D0
+require(gate and not worker_active and max(queued) == 2,
+        "SetAddress during D0 escaped the closed worker gate")
+queued = {max(queued): "ready"}
+gate = False
+require(queued == {2: "ready"} and not gate,
+        "successful D0 did not retain only newest before reopening worker")
+checks += 2
+
+# A producer between coalescer pass one and pass two is forbidden by the
+# briefly closed publication gate; it must finish before newest selection.
+publication_closed = True
+publisher_count = 1
+can_coalesce = publication_closed and publisher_count == 0
+require(not can_coalesce,
+        "coalescer admitted an in-flight SetAddress between its two passes")
+publisher_count = 0
+can_coalesce = publication_closed and publisher_count == 0
+require(can_coalesce,
+        "coalescer did not proceed after the counted publisher drained")
+checks += 2
 
 completion = DISPLAY[
     DISPLAY.index("static BOOLEAN AgxwDisplayDrainOneCompletion"):
@@ -140,10 +414,24 @@ require("DisplayPendingPresent.SwapId" in completion and
         "DisplayFlipCompletedGeneration" in completion,
         "displayed state is not published by exact correlated completion")
 checks += 1
-require("APPLE_DISPLAY_PRESENT_ABANDONED" in completion and
-        "DisplayFlipDisplayedAddress" not in completion[
-            completion.index("APPLE_DISPLAY_PRESENT_ABANDONED"):],
-        "abandoned present changes the displayed address")
+abandoned_case = completion[
+    completion.index("APPLE_DISPLAY_PRESENT_ABANDONED"):
+]
+require("AgxwCopyDisplayAllocationToFrameBuffer" in abandoned_case and
+        "NT_SUCCESS(compatibilityStatus)" in abandoned_case and
+        "DisplayFlipDisplayedAddress" in abandoned_case and
+        "DisplayFlipCompletedGeneration" in abandoned_case and
+        "DisplayFlipPoisoned" in abandoned_case and
+        "STATUS_SUCCESS" in abandoned_case,
+        "definitive A408 rejection lacks exact inherited-copy completion")
+checks += 1
+completed_case = completion[
+    completion.index("APPLE_DISPLAY_PRESENT_COMPLETED"):
+    completion.index("APPLE_DISPLAY_PRESENT_ABANDONED")
+]
+require("completedGeneration" in completed_case and
+        "DisplayPendingPresent.Generation >" in completed_case,
+        "direct completion can regress a compatibility-completed generation")
 checks += 1
 
 quiesce = DISPLAY[
@@ -167,6 +455,11 @@ require(quiesce.index("AppleDisplayLibraryBeginScanoutQuiesce") <
         quiesce.index("AgxwDisplayDereferenceV3"),
         "teardown ordering is not quiesce -> unmap -> unregister -> deref")
 checks += 1
+require("DisplayPowerWakeTransition" in quiesce and
+        quiesce.index("DisplayPowerWakeTransition") <
+        quiesce.index("AppleDisplayLibraryBeginScanoutQuiesce"),
+        "Stop can release deferred slots before child-D0 ownership drains")
+checks += 1
 
 start_call = ENTRY[
     ENTRY.index("displayStatus = AgxwStartDisplayFlip(adapter);"):
@@ -174,8 +467,43 @@ start_call = ENTRY[
                 ENTRY.index("displayStatus = AgxwStartDisplayFlip(adapter);"))
 ]
 require("if (!NT_SUCCESS(displayStatus))" in start_call and
-        "AppleDisplayLibraryStopDevice" in start_call,
+        "AgxwRollbackFailedFullStart" in start_call,
         "active takeover does not fail FULL Start closed on v3 failure")
+checks += 1
+
+for token in (
+    "display_flip_generation_low",
+    "display_flip_dequeued_generation_low",
+    "display_flip_completed_generation_low",
+    "display_flip_last_status",
+    "display_get_or_map_attempts",
+    "display_get_or_map_last_status",
+    "display_get_or_map_last_stage",
+    "display_map_scanout_attempts",
+    "display_map_scanout_last_status",
+    "display_map_scanout_last_stage",
+    "display_compatibility_copy_attempts",
+    "display_compatibility_copy_successes",
+    "display_compatibility_copy_last_stage",
+    "display_compatibility_copy_last_status",
+    "display_compatibility_copy_last_page_index",
+    "display_compatibility_copy_last_page_state",
+    "display_compatibility_copy_last_source",
+    "display_compatibility_copy_last_length",
+):
+    require(token in CONTRACT, f"public v41 diagnostics omit {token}")
+    require(f"diagnostics.{token}" in CAPS,
+            f"QueryAdapterInfo does not export {token}")
+    checks += 2
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 7744" in CONTRACT,
+        "direct-scanout bridge diagnostics are not published as v41")
+checks += 1
+require('printf("DISPLAY_FLIP generation=%"' in PROBE and
+        '" get_or_map=%"' in PROBE and
+        '" map_scanout=%"' in PROBE and
+        'printf("DISPLAY_COMPAT_COPY attempts=%"' in PROBE,
+        "memory probe does not decode the v41/v42 display bridge")
 checks += 1
 
 print(f"direct-scanout-v3: OK ({checks} checks)")

@@ -13,8 +13,16 @@ static uint64_t get_u64le(const uint8_t *p)
 
 static void put_u64le(uint8_t *p, uint64_t value)
 {
-    for (unsigned i = 0; i < 8u; i++)
-        p[i] = (uint8_t)(value >> (8u * i));
+    volatile uint8_t *bytes = p;
+
+    bytes[0] = (uint8_t)value;
+    bytes[1] = (uint8_t)(value >> 8);
+    bytes[2] = (uint8_t)(value >> 16);
+    bytes[3] = (uint8_t)(value >> 24);
+    bytes[4] = (uint8_t)(value >> 32);
+    bytes[5] = (uint8_t)(value >> 40);
+    bytes[6] = (uint8_t)(value >> 48);
+    bytes[7] = (uint8_t)(value >> 56);
 }
 
 void ntasi_agx_notifier_threshold_txn_init(

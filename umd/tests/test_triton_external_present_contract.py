@@ -53,6 +53,7 @@ class ExternalPresentContract(unittest.TestCase):
             'GetProcAddress(loader, "vkGetDeviceProcAddr")',
             "vkGetImageMemoryRequirements",
             "primary ? 0u : AGXW_ALLOC_WRITEBACK",
+            "primary ? AGXW_ALLOC_PRIMARY : 0u",
             "agxw_standard_desc_pack(",
         ):
             self.assertIn(token, RESOURCE)
@@ -126,6 +127,11 @@ class ExternalPresentContract(unittest.TestCase):
         self.assertIn("hr = DXGI_ERROR_UNSUPPORTED;", create)
         self.assertIn("SetDisplayModeCb begin allocation=", DXGI)
         self.assertIn("SetDisplayModeCb end allocation=", DXGI)
+        self.assertIn(
+            "AGXW_ALLOC_SHAREABLE |\n"
+            "        (primary ? AGXW_ALLOC_PRIMARY : 0u) |",
+            create,
+        )
 
     def test_direct_scanout_fails_closed_without_gpu_completion(self) -> None:
         for token in (
@@ -257,7 +263,12 @@ class ExternalPresentContract(unittest.TestCase):
             COMPLETION.index("NTSTATUS AgxwSubmitCommand(") :
             COMPLETION.index("NTSTATUS AgxwQueryCurrentFence(")
         ]
-        self.assertIn("valid_paging || valid_present", submit)
+        self.assertIn("pSubmitCommand->Flags.Paging\n"
+                      "              ? AgxwCompletionEnqueuePagingFence(",
+                      submit)
+        self.assertIn(": AgxwCompletionEnqueueImmediateFence(", submit)
+        self.assertIn("!valid_paging", submit)
+        self.assertIn("!valid_present", submit)
         self.assertIn("pSubmitCommand->Flags.RedirectedPresent", submit)
         self.assertNotIn("DXGK_INTERRUPT_DMA_FAULTED", COMPLETION)
 

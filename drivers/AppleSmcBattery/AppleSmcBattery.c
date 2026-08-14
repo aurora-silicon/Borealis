@@ -135,6 +135,19 @@ AppleSmcBatteryRefreshTelemetry(
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_REMAINING_SWAPPED;
     if (Context->Report.temperature_valid)
         flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_TEMPERATURE_VALID;
+    /*
+     * Recomputed from the recorded statuses rather than latched, so a
+     * transport that starts answering (a fixed AppleSmcGpio deployed under a
+     * running system) clears it on the next pass.  The verdict logic is
+     * host-tested; see AppleSmcBatteryPlan.h for why this one status can
+     * only mean GpioClx refused to route the call.
+     */
+    if (ntasi_smc_battery_link_classify(
+            Context->Link.OpenCount,
+            (int32_t)Context->Link.LastOpenStatus,
+            (int32_t)Context->Link.LastQueryStatus) ==
+        NTASI_SMC_BATTERY_LINK_UNROUTABLE)
+        flags |= APPLE_SMC_BATTERY_TELEMETRY_FLAG_TRANSPORT_UNROUTABLE;
     record->flags = flags;
 
     /* Transport, all four statuses as the link itself produced them. */

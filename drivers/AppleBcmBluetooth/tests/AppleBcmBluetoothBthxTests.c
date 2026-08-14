@@ -943,6 +943,159 @@ TestBarRefusalMirrorMatches(void)
  * num_allowed byte. Getting that one byte wrong would put a plausible,
  * wrong opcode in the record -- worse than an empty field.
  */
+/*
+ * The v17 scan-opcode classifier and the status-carrying reply parser.
+ *
+ * The classifier must name exactly the four scan-control opcodes and nothing
+ * else -- the neighbours matter: 0x2040 is not a command, 0x2043 (LE Extended
+ * Create Connection) and 0x200d (LE Create Connection) sit one code away and
+ * must classify None or the record would count connections as scans.
+ *
+ * The status parser exists because a completion counter cannot tell "the chip
+ * ran the modal's scan" from "the chip refused it": both are one Command
+ * Complete. Its offsets diverge between the two reply shapes exactly as
+ * AppleBcmBtHciEventCompletedOpcode's do, and both are pinned here.
+ */
+static void
+TestLeScanOpcodeClassificationAndStatus(void)
+{
+    uint16_t opcode = 0;
+    uint8_t status = 0xaau;
+
+    assert(AppleBcmBtClassifyLeScanOpcode(0x2041u) ==
+           (int)AppleBcmBtLeScanOpcodeExtParams);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x2042u) ==
+           (int)AppleBcmBtLeScanOpcodeExtEnable);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x200bu) ==
+           (int)AppleBcmBtLeScanOpcodeLegacyParams);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x200cu) ==
+           (int)AppleBcmBtLeScanOpcodeLegacyEnable);
+    /* The neighbours: connection commands and the codes one off each end. */
+    assert(AppleBcmBtClassifyLeScanOpcode(0x2040u) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x2043u) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x200au) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x200du) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+    assert(AppleBcmBtClassifyLeScanOpcode(0x0000u) ==
+           (int)AppleBcmBtLeScanOpcodeNone);
+
+    /* Command Complete for 0x2042, status 0x11 (Unsupported Feature): the
+     * exact frame that is invisible to a completion counter. */
+    {
+        const uint8_t refused[] = { 0x0e, 0x04, 0x01, 0x42, 0x20, 0x11 };
+        assert(AppleBcmBtHciCommandCompleteStatus(refused, sizeof(refused),
+                                                  &opcode, &status));
+        assert(opcode == 0x2042u);
+        assert(status == 0x11u);
+    }
+
+    /* Command Status carries its status at [2] and opcode at [4..5]. */
+    {
+        const uint8_t pending[] = { 0x0f, 0x04, 0x0cu, 0x01, 0x41, 0x20 };
+        assert(AppleBcmBtHciCommandCompleteStatus(pending, sizeof(pending),
+                                                  &opcode, &status));
+        assert(opcode == 0x2041u);
+        assert(status == 0x0cu); /* Command Disallowed */
+    }
+
+    /* Truncated, wrong event code, or NULL: parse nothing, fabricate
+     * nothing. */
+    {
+        const uint8_t tooShort[] = { 0x0e, 0x04, 0x01, 0x42, 0x20 };
+        const uint8_t notReply[] = { 0x3e, 0x04, 0x01, 0x42, 0x20, 0x00 };
+        assert(!AppleBcmBtHciCommandCompleteStatus(tooShort, sizeof(tooShort),
+                                                   &opcode, &status));
+        assert(!AppleBcmBtHciCommandCompleteStatus(notReply, sizeof(notReply),
+                                                   &opcode, &status));
+        assert(!AppleBcmBtHciCommandCompleteStatus(NULL, 6u, &opcode,
+                                                   &status));
+        assert(!AppleBcmBtHciCommandCompleteStatus(tooShort, sizeof(tooShort),
+                                                   NULL, &status));
+        assert(!AppleBcmBtHciCommandCompleteStatus(tooShort, sizeof(tooShort),
+                                                   &opcode, NULL));
+    }
+}
+
+/*
+ * The legacy-scan-force mask must edit exactly the reference-pinned bits --
+ * features byte 1 bits 0x10/0x20 in the 0x2003 reply, octet 37 bits 0x20/0x40
+ * in the 0x1002 reply -- and NOTHING else: not the Coded PHY bit (that is the
+ * always-on 0.22.0.0 strip's job), not 2M PHY, not the neighbouring command
+ * octets, not a failed reply, not any other opcode's Command Complete.
+ */
+static void
+TestLegacyScanForceMaskEditsOnlyThePinnedBits(void)
+{
+    /* 0x2003 reply: LE_Features[1] = 0x3f -- 2M(0x01), Coded(0x08),
+     * ExtAdv(0x10), Periodic(0x20) plus two neighbours. */
+    {
+        uint8_t features[] = { 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
+                               0xffu, 0x3fu, 0x00, 0x00,
+                               0x00, 0x00, 0x00, 0x00 };
+        assert(AppleBcmBtMaskLeExtendedScanClaims(features,
+                                                  sizeof(features)) == 1);
+        /* ExtAdv and Periodic gone; 2M, Coded and the low bits untouched. */
+        assert(features[7] == 0x0fu);
+        assert(features[6] == 0xffu);
+        /* Idempotent: with the claims gone there is nothing left to edit. */
+        assert(AppleBcmBtMaskLeExtendedScanClaims(features,
+                                                  sizeof(features)) == 0);
+    }
+
+    /* A FAILED 0x2003 reply must pass through untouched. */
+    {
+        uint8_t failed[] = { 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x0c,
+                             0xffu, 0x3fu, 0x00, 0x00,
+                             0x00, 0x00, 0x00, 0x00 };
+        assert(AppleBcmBtMaskLeExtendedScanClaims(failed,
+                                                  sizeof(failed)) == 0);
+        assert(failed[7] == 0x3fu);
+    }
+
+    /* 0x1002 reply: 64 command octets after the status; octet 37 carries the
+     * two ext-scan bits among six neighbours that must survive. */
+    {
+        uint8_t commands[6 + 64];
+        memset(commands, 0, sizeof(commands));
+        commands[0] = 0x0e;
+        commands[1] = (uint8_t)(sizeof(commands) - 2u); /* plen = 68 */
+        commands[2] = 0x01;
+        commands[3] = 0x02; /* opcode 0x1002 LE16 */
+        commands[4] = 0x10;
+        commands[5] = 0x00; /* status: success */
+        commands[6 + 37] = 0xffu;
+        commands[6 + 36] = 0xffu; /* neighbour octets must not be edited */
+        commands[6 + 38] = 0xffu;
+        assert(AppleBcmBtMaskLeExtendedScanClaims(commands,
+                                                  sizeof(commands)) == 1);
+        assert(commands[6 + 37] == 0x9fu); /* 0xff & ~0x60 */
+        assert(commands[6 + 36] == 0xffu);
+        assert(commands[6 + 38] == 0xffu);
+        assert(AppleBcmBtMaskLeExtendedScanClaims(commands,
+                                                  sizeof(commands)) == 0);
+    }
+
+    /* Any other opcode's Command Complete is not this mask's business. */
+    {
+        uint8_t other[] = { 0x0e, 0x0c, 0x01, 0x02, 0x20, 0x00,
+                            0xffu, 0x3fu, 0x00, 0x00,
+                            0x00, 0x00, 0x00, 0x00 };
+        assert(AppleBcmBtMaskLeExtendedScanClaims(other, sizeof(other)) == 0);
+        assert(other[7] == 0x3fu);
+    }
+
+    /* NULL and truncation: no parse, no edit, no fault. */
+    assert(AppleBcmBtMaskLeExtendedScanClaims(NULL, 64u) == 0);
+    {
+        uint8_t tooShort[] = { 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00 };
+        assert(AppleBcmBtMaskLeExtendedScanClaims(tooShort,
+                                                  sizeof(tooShort)) == 0);
+    }
+}
+
 static void
 TestHciOpcodeExtraction(void)
 {
@@ -1101,6 +1254,21 @@ TestStartPathClassification(void)
     assert(AppleBcmBtClassifyStartPath(all, 0xffffffffu, 0xffffffffu) ==
            AppleBcmBtStartPathWarmUnconfirmed);
 
+    /*
+     * All five ours, firmware ALIVE, RTI at 0: warm-rti-idle, the state only
+     * an orderly teardown (rings destroyed, RTI_CONTROL = 0) produces and
+     * the only warm state the RTI-recovery attempt may address. EXACTLY
+     * bootstage 2 with RTI 0 -- bootstage 0 with RTI 0 is an interrupted
+     * start (above), RTI 1 is a handshake caught mid-transition, and both
+     * stay warm-unconfirmed.
+     */
+    assert(AppleBcmBtClassifyStartPath(all, 2u, 0u) ==
+           AppleBcmBtStartPathWarmRtiIdle);
+    assert(AppleBcmBtClassifyStartPath(all, 2u, 0xffffffffu) ==
+           AppleBcmBtStartPathWarmUnconfirmed);
+    assert(AppleBcmBtClassifyStartPath(all & ~1u, 2u, 0u) ==
+           AppleBcmBtStartPathCold);
+
     /* NotProbed is never a classifier output -- it only ever means the probe
      * did not run, which a failure record must not confuse with "cold". */
     assert(AppleBcmBtClassifyStartPath(0u, 0u, 0u) !=
@@ -1110,6 +1278,8 @@ TestStartPathClassification(void)
            0);
     assert(strcmp(AppleBcmBtStartPathName(AppleBcmBtStartPathWarmQuiesced),
                   "warm-quiesced") == 0);
+    assert(strcmp(AppleBcmBtStartPathName(AppleBcmBtStartPathWarmRtiIdle),
+                  "warm-rti-idle") == 0);
     assert(AppleBcmBtStartPathName(200u) != NULL);
 }
 
@@ -1250,6 +1420,8 @@ main(void)
     TestBthMiniCapabilityGate();
     TestBarRefusalMirrorMatches();
     TestHciOpcodeExtraction();
+    TestLeScanOpcodeClassificationAndStatus();
+    TestLegacyScanForceMaskEditsOnlyThePinnedBits();
     TestScoDeclarationAddsNoPacketType();
     TestStartPathClassification();
     TestCommandReplyMustMatchThePendingOpcode();

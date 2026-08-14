@@ -48,9 +48,15 @@ done
 grep -Fq 'Winsys backend: d3dkmt' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
     print -u2 'Honeykrisp package input is not the D3DKMT winsys build'; exit 2
 }
-grep -Fq '0030 through 0060' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
-    print -u2 'Honeykrisp package input does not include the D3DKMT identity/write-set/tight-scanout/USC-guard path through 0060'; exit 2
-}
+python3 "$project_dir/gpu/honeykrisp-port/tests/check-readset-package.py" \
+    --manifest "$honeykrisp_build/BUILD-MANIFEST.txt" \
+    --contract "$driver_dir/core/agxw_contract.h"
+if ! grep -Fq '0030 through 0068' "$honeykrisp_build/BUILD-MANIFEST.txt"; then
+    [[ ${HONEYKRISP_RENDER_AB_PACKAGE:-0} == 1 ]] &&
+        grep -Fq 'diagnostic legacy-render A/B' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
+        print -u2 'Honeykrisp package input is neither the production path through 0068 nor an explicitly authorized diagnostic legacy-render A/B'; exit 2
+    }
+fi
 python3 - "$driver_dir/asahi_d3dkmt_icd.json" \
     "$honeykrisp_build/icd/asahi_icd.json" <<'PYEOF'
 import json, pathlib, sys
@@ -159,7 +165,10 @@ attach_output=$(hdiutil attach -nobrowse "$stage_image")
 device=$(print -r -- "$attach_output" | awk 'NR == 1 { print $1 }')
 mount=$(print -r -- "$attach_output" | awk -F '\t' \
     'NF >= 3 && $NF ~ /^\/Volumes\// { result = $NF } END { print result }')
-[[ -n $device && -d $mount ]] || { print -u2 'failed to mount AppleAgxWddm catalog stage'; exit 3; }
+if [[ -z $device || ! -d $mount ]]; then
+    print -u2 'failed to mount AppleAgxWddm catalog stage'
+    exit 3
+fi
 cleanup() {
     if [[ -n ${device:-} ]]; then
         hdiutil detach "$device" -force >/dev/null 2>&1 || true

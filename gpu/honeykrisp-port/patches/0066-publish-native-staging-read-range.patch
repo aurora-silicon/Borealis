@@ -1,0 +1,45 @@
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -1156,7 +1156,6 @@ d3dkmt_sync_for_device(struct agx_device *dev, struct agx_bo *bo,
+  * device addresses. */
+ static int
+ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
+-                      uint32_t dma_bytes,
+                       struct agxw_submit_read_range *ranges,
+                       uint32_t *range_count)
+ {
+@@ -1167,7 +1166,7 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
+       staging_va += dev->shader_base;
+    if (agx_d3dkmt_read_range_add(
+           ranges, &count, AGXW_MAX_READ_RANGES_PER_SUBMIT,
+-          staging_va, dma_bytes) != AGX_D3DKMT_OK)
++          staging_va, staging->size) != AGX_D3DKMT_OK)
+       return -1;
+ 
+    simple_mtx_lock(&dev->bo_map_lock);
+@@ -1495,7 +1494,6 @@ d3dkmt_submit(struct agx_device *dev, uint32_t queue_id,
+       (struct agxw_submit_read_range *)(priv + 1);
+    if (d3dkmt_build_read_set(
+           dev, staging,
+-          (uint32_t)sizeof(struct agxw_dma_header) + submit->cmdbuf_size,
+           read_ranges, &priv->read_range_count) != 0)
+       goto out;
+    priv->base.version = AGXW_SUBMIT_PRIVATE_VERSION;
+diff --git a/src/asahi/lib/agx_d3dkmt_core_tests.c b/src/asahi/lib/agx_d3dkmt_core_tests.c
+--- a/src/asahi/lib/agx_d3dkmt_core_tests.c
++++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
+@@ -937,6 +937,13 @@ test_read_range_canonicalization(void)
+    struct agxw_submit_read_range ranges[4] = {0};
+    uint32_t count = 0;
+ 
++   /* The submit ABI describes native-page ranges. A byte-exact DMA payload
++    * must therefore be represented by its containing staging allocation. */
++   CHECK_EQ(agx_d3dkmt_read_range_add(
++               ranges, &count, 4, 0x1500000000ull, 0x100),
++            AGX_D3DKMT_ERR_INVAL);
++   CHECK_EQ(count, 0);
++
+    CHECK_EQ(agx_d3dkmt_read_range_add(
+                ranges, &count, 4, 0x1500040000ull, 0x4000),
+             AGX_D3DKMT_OK);

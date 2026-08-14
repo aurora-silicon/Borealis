@@ -151,6 +151,18 @@ int ntasi_smc_session_service(struct ntasi_smc_session *session);
 int ntasi_smc_session_write_u32(struct ntasi_smc_session *session,
                                 uint32_t key, uint32_t value);
 
+/*
+ * WRITE_KEY with the key's own width, 1..4 bytes -- the same shared-memory
+ * shape as write_u32 but sized to the firmware's declared key width (fan
+ * mode keys are ui8, fan targets flt).  The caller must pass exactly the
+ * width GET_KEY_INFO reports for the key; the SMC rejects mis-sized writes,
+ * and this seam refuses sizes outside 1..4 so it can never grow into a
+ * general bulk-write primitive.
+ */
+int ntasi_smc_session_write_small(struct ntasi_smc_session *session,
+                                  uint32_t key, const uint8_t *data,
+                                  uint8_t size);
+
 /* READ_KEY. size 1..NTASI_SMC_MAX_XFER; <= 4 returns inline result VALUE
  * bytes (little-endian, macsmc.c:164-165), larger reads come from shared
  * memory (macsmc.c:166-167). */

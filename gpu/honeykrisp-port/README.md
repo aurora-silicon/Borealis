@@ -147,6 +147,67 @@ dxgkrnl. The first invariant failure in a process is also emitted to stderr and
 the debugger and is best-effort appended to
 `C:\ProgramData\AuroraSilicon\honeykrisp-gpuva-guard.log`.
 
+Patch 0061 closes the WDDM CPU-write ownership transition for native AGX
+executables. D3DKMT executable BOs are created write-back, then each exact
+pool, preamble, linked-shader, and command-staging upload range is published
+with `D3DKMTInvalidateCache` before its GPU VA is consumed. Linux, virtio, and
+the legacy private Windows winsys keep no-op backend hooks, so their existing
+coherency models and binary behavior are unchanged.
+
+Patch 0062 points Honeykrisp's dynamic BG/EOT USC shader record at the
+compiler-declared `main_offset`, matching the Gallium and precompiled-program
+paths. This prevents an aligned zero prefix in the executable allocation from
+being mistaken for the main meta-shader entry.
+
+Patch 0063 adds the `NTAGX_BG_EOT_LOG=1` discriminator for that dynamic
+compiler path. It reports compiler metadata and hashes/nonzero counts for both
+the source binary and its own executable-pool mapping after the WDDM cache
+handoff, without mapping physical memory or changing normal behavior.
+
+Patch 0064 replaces timing-sensitive per-upload publication as the submission
+authority with contract v3's bounded CPU-read set. Each D3DKMT submit includes
+the just-written DMA header/command buffer and a sorted, coalesced whole-BO
+range for every live CPU mapping or shareable allocation. This uniformly
+covers shaders, pools, descriptors, ordinary and device-address buffer reads,
+textures, indirect inputs, and events; overflow fails before the first KMT
+call. The KMD resolves the exact current UAT backing, cleans direct cached
+pages, gathers fragmented shadow pages, and retains their allocation generation
+through completion. Existing `D3DKMTInvalidateCache` calls remain an eager
+optimization, not the correctness boundary.
+
+Patch 0065 makes the AGX debug-build disassembler honor the exact shader byte
+count its public wrapper already receives. Its generated instruction decoder
+previously copied a full sixteen-byte lookahead from every instruction pointer,
+including a shorter final span at a mapping boundary; this was captured as a
+repeatable LogonUI access violation at the vector load in
+`_disassemble_instr`. The decoder now zero-pads only a private lookahead,
+rejects encodings longer than the real remaining bytes, and handles a final
+one-byte fragment without reading past it. Complete instruction streams and
+release rendering stay byte-identical.
+
+Patch 0066 fixes the contract-v3 staging declaration itself. The DMA header
+and command payload occupy only part of a native page, but v3 read ranges are
+16 KiB bindable envelopes. Publishing the byte-exact payload made Honeykrisp
+reject every small submit before `D3DKMTSubmitCommand`. The D3DKMT winsys now
+publishes the staging BO's complete aligned allocation while keeping the exact
+payload length for the copy and eager cache handoff.
+
+Patch 0067 keeps USC-heap addresses absolute when building the declared CPU
+read set. `agx_va::addr` already includes `shader_base` for both the main and
+USC heaps; adding the base again made every CPU-mapped executable range name
+an unmapped VA, which the KMD correctly rejected with
+`STATUS_CONFLICTING_ADDRESSES` before AGX transport. The same correction is
+applied to fault-address BO lookup so diagnostics report the real executable.
+
+Patch 0068 removes the shared manual-reset event from D3DKMT CPU waits.
+Microsoft documents asynchronous event signaling but no cancellation API, so
+an event can remain armed after a caller-side timeout and a later completion
+can wake an unrelated waiter. Infinite waits now use D3DKMT's synchronous
+NULL-event form, while finite waits poll the contract-required CPU-visible
+monitored-fence mappings with the original bounded deadline. Missing mappings
+and inconsistent successful waits fail closed. The portable wait predicate is
+covered by strict and sanitizer-enabled eight-thread host tests.
+
 Patch 0051 keeps AGX shader compilation fail-safe when backend-specific NIR
 violates the iadd/imad immediate-shift domain.  Valid shifts 0 through 4 keep
 the single-instruction fast path; larger or nonconstant shifts use the general

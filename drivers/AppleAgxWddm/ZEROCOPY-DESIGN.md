@@ -1,7 +1,21 @@
 # Zero-copy UMA memory backing — implementation plan (AppleAgxWddm)
 
-STATUS: designed (Fable-5), confirmed against source. Replaces the shadow-copy
-memory model. Root cause it supersedes: the compute-execution hang was the
+STATUS: the direct-only design below was disproven by live WDDM 2.0 paging
+evidence. Direct native leaves remain zero-copy, but Microsoft permits VidMm to
+return fragmented 4-KiB PTEs. The production fallback now maps the authenticated
+AGBP v1 resource-15 reservation at StartDevice. Its data extent is divided
+into fixed, disjoint cached and noncached physical halves, each mapped once
+with its matching CPU attribute; no PFN exists in both aliases. Every VidMm,
+firmware, RTKit and context/queue backing request keeps its original cache
+class and takes one native-16K bitmap range lease from the matching half.
+Records retain PFN/MDL identity only; two adapter scratch windows are mapped
+and unmapped under DeviceLock for individual VidMm-source copies. Stop retains
+the pool, and Remove refuses to unmap until allocations, internal GPU objects,
+submissions, display owners, leases and scratch slots are all drained. Runtime
+paging and queue creation perform no physical-page or mapping-address
+allocation.
+
+Original design context: the compute-execution hang was the
 working set not reaching the GPU-visible shadow (0.1.157 narrowed the sync);
 the full-coverage sync (0.1.167) proved it (submits complete) but copies the
 GLOBAL allocation list every submit (~55-75k pages/run) — unusable. The right
@@ -9,8 +23,7 @@ fix is zero-copy: no shadow at all.
 
 ## Headline
 The driver ALREADY requires 64K-aligned, physically-contiguous VidMm pages for
-every allocation: `info->MinimumPageSize = RecommendedPageSize =
-AGXW_DXGK_PAGESIZE_64KB` (AppleAgxWddmMemory.c:1473-1474), segment
+every allocation: `info->Alignment = AGXW_WDDM_LARGE_PAGE_SIZE`, segment
 `Flags.Use64KBPages=1` (AppleAgxWddmCaps.c:374-378), sizes 64K-rounded
 (core/agxw_memory.c:92-94). So every 16K UAT leaf already sits inside a
 contiguous 64K run of the SOURCE pages. The shadow solves a 4x4K-discontiguity

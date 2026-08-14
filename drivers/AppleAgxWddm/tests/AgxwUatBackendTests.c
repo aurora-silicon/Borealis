@@ -273,6 +273,78 @@ static void test_vidmm_root_rebinding(void)
           "destroy invalidates but never frees the external VidMm root");
 }
 
+static void test_per_context_root_migration(void)
+{
+    struct agxw_uat_backend backend;
+    struct agxw_uat_platform_ops ops;
+    struct agxw_uat_context first;
+    struct agxw_uat_context second;
+    struct agxw_uat_context newest;
+    struct fake_platform platform;
+    const uint64_t root_a = UINT64_C(0x4400000);
+    const uint64_t root_b = UINT64_C(0x4800000);
+    int32_t platform_status;
+
+    init_backend(&backend, &platform, &ops);
+    check(agxw_uat_backend_configure_kernel_root(&backend, 0x8000000u) ==
+              AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_create(
+                  &backend, 9u, &platform_status) == AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_create(
+                  &backend, 10u, &platform_status) == AGXW_UAT_BACKEND_OK,
+          "two contexts exist before root migration");
+    check(agxw_uat_backend_context_set_root(
+              &backend, 9u, root_a, &platform_status) ==
+              AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_set_root(
+                  &backend, 10u, root_a, &platform_status) ==
+                  AGXW_UAT_BACKEND_OK,
+          "both contexts initially adopt root A");
+
+    /* An InitialUpdate publishes desired B in the process layer. Only the
+     * targeted idle context is changed by each SetRoot callback. */
+    check(agxw_uat_backend_context_set_root(
+              &backend, 9u, root_b, &platform_status) ==
+              AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_lookup(&backend, 9u, &first) ==
+                  AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_lookup(&backend, 10u, &second) ==
+                  AGXW_UAT_BACKEND_OK &&
+              first.root.physical_address == root_b &&
+              second.root.physical_address == root_a,
+          "first SetRoot migrates only its targeted context A to B");
+    check(agxw_uat_backend_context_set_root(
+              &backend, 10u, root_b, &platform_status) ==
+              AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_lookup(&backend, 9u, &first) ==
+                  AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_lookup(&backend, 10u, &second) ==
+                  AGXW_UAT_BACKEND_OK &&
+              first.root.physical_address == root_b &&
+              second.root.physical_address == root_b,
+          "second SetRoot completes migration without regressing first");
+
+    /* A device created while B is desired snapshots B rather than an older
+     * context's temporarily retained A root. */
+    check(agxw_uat_backend_context_create(
+              &backend, 11u, &platform_status) == AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_set_root(
+                  &backend, 11u, root_b, &platform_status) ==
+                  AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_lookup(&backend, 11u, &newest) ==
+                  AGXW_UAT_BACKEND_OK &&
+              newest.root.physical_address == root_b,
+          "new context during migration adopts latest desired B");
+
+    check(agxw_uat_backend_context_destroy(
+              &backend, 11u, &platform_status) == AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_destroy(
+                  &backend, 10u, &platform_status) == AGXW_UAT_BACKEND_OK &&
+              agxw_uat_backend_context_destroy(
+                  &backend, 9u, &platform_status) == AGXW_UAT_BACKEND_OK,
+          "migrated contexts destroy independently");
+}
+
 static void test_failure_transactions(void)
 {
     struct agxw_uat_backend backend;
@@ -436,6 +508,7 @@ int main(void)
     test_create_publish_destroy_order();
     test_failure_transactions();
     test_vidmm_root_rebinding();
+    test_per_context_root_migration();
     test_all_asids_and_arguments();
     test_retained_sparse_replay();
     printf("agxw-uat-backend: OK (%d checks)\n", g_checks);

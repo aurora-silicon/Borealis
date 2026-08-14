@@ -60,6 +60,7 @@
 #include "AppleDisplayDiagnostics.h"
 #include "AppleDisplayStartTelemetry.h"
 #include "AppleDisplayRuntimeTelemetry.h"
+#include "AppleDisplayModeSetCensus.h"
 #include "AppleDisplayDcpPlatform.h"
 
 #define APPLE_DISPLAY_POOL_TAG 'psiD' /* 'Disp' */

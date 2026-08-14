@@ -242,6 +242,9 @@ enum agxw_alloc_flags {
      * stale v1 caller that sets it must fail validation, not silently acquire
      * a new meaning. */
     AGXW_ALLOC_NO_CPU_MAP  = (1u << 4),  /* refuse D3DKMTLock2; GPU-only. */
+    AGXW_ALLOC_PRIMARY     = (1u << 5),  /* desktop primary; requires
+                                          * SHAREABLE and excludes WRITEBACK,
+                                          * VM_PRIVATE, and NO_CPU_MAP. */
 };
 
 typedef struct _AGXW_ALLOC_PRIVATE {
@@ -254,11 +257,16 @@ typedef struct _AGXW_ALLOC_PRIVATE {
 } AGXW_ALLOC_PRIVATE;      /* 32 bytes */
 ```
 
-**Rounding is not optional.** The KMD rounds `size` up to 16 KiB and backs it
-with `MmAllocatePagesForMdlEx(..., SkipBytes = 0x4000, MM_ALLOCATE_FULLY_REQUIRED
-| MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS)` (MEASURED, `ioctl_gem.c:166-317`).
-That flag combination is what guarantees every 16 KiB group of host 4 KiB pages
-is physically contiguous and 16 KiB-aligned — which is load-bearing for §4.6.
+**Rounding is not optional.** The KMD rounds `size` up to 16 KiB and admits the
+complete allocation with one contiguous bitmap range lease from the
+authenticated AGBP v1 resource-15 pool. The pool header fixes a 16-KiB native
+page size, 1-GiB data extent and identity/CRC; its base and every allocation
+lease are 16-KiB aligned. The lower and upper 512-MiB halves are disjoint
+cached and noncached lease zones, respectively, and StartDevice maps each
+physical half exactly once with that attribute. Allocation, firmware, RTKit
+and queue backing all select the zone matching their existing cache contract;
+no PFN has a mismatched CPU alias. No runtime allocation asks the Windows
+memory manager to synthesize native leaves, which is load-bearing for §4.6.
 
 ### 3.3 `LOW_VA` and `EXEC` are **not** allocation flags — please re-read
 
@@ -654,11 +662,11 @@ lets the miniport take either escape route:
   descriptors), the leaf PTE is a real UAT PTE and there is nothing to do.
 - **If VidMm insists on 4 KiB granularity**, the miniport coalesces each group
   of four consecutive `DXGK_PTE`s into one UAT PTE. This is only sound if the
-  four host pages are physically contiguous — **and they are**, because
-  `MmAllocatePagesForMdlEx` is called with `SkipBytes = 0x4000` and
-  `MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS` (MEASURED `ioctl_gem.c:166-317`), and
-  `ntasi_agx_bo_pfns_to_uat_pages()` already validates exactly that grouping
-  (`cores/agx-bo-backing-core/`).
+  four host pages are physically contiguous. Direct VidMm groups must prove
+  exactly that through `ntasi_agx_bo_pfns_to_uat_pages()`. Fragmented groups
+  use the allocation's already-admitted native-16K AGBP lease; the paging
+  callback only binds PFN identity and copies through two bounded adapter
+  scratch windows, and performs no physical or mapping-reservation allocation.
 
 **Neither outcome changes a line of your code.** That is the point of rule G1.
 It is also why §3.6 refuses `ExistingSysMem`: arbitrary user pages would break
@@ -1041,8 +1049,11 @@ typedef struct _AGXW_DMA_HEADER {
 } AGXW_DMA_HEADER;
 
 #define AGXW_SUBMIT_PRIVATE_VERSION_V1 1u
-#define AGXW_SUBMIT_PRIVATE_VERSION 2u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V2 2u
+#define AGXW_SUBMIT_PRIVATE_VERSION 3u
 #define AGXW_SUBMIT_WRITE_SET_COMPLETE 0x00000001u
+#define AGXW_SUBMIT_READ_SET_COMPLETE  0x00000002u
+#define AGXW_MAX_READ_RANGES_PER_SUBMIT 256u
 
 /* D3DKMT_SUBMITCOMMAND::pPrivateDriverData */
 typedef struct _AGXW_SUBMIT_PRIVATE {
@@ -1064,6 +1075,19 @@ typedef struct _AGXW_SUBMIT_PRIVATE {
     uint32_t flags;              /* AGXW_SUBMIT_*; MBZ in version 1 */
     /* AGXW_SYNC syncs[in_sync_count + out_sync_count]; */
 } AGXW_SUBMIT_PRIVATE;
+
+typedef struct _AGXW_SUBMIT_PRIVATE_V3 {
+    AGXW_SUBMIT_PRIVATE base;    /* byte-exact v1/v2 prefix */
+    uint32_t read_range_count;
+    uint32_t reserved;           /* MBZ */
+    /* AGXW_SUBMIT_READ_RANGE read_ranges[read_range_count];
+     * AGXW_SYNC syncs[base.in_sync_count + base.out_sync_count]; */
+} AGXW_SUBMIT_PRIVATE_V3;
+
+typedef struct _AGXW_SUBMIT_READ_RANGE {
+    uint64_t gpu_va;
+    uint64_t length;
+} AGXW_SUBMIT_READ_RANGE;
 ```
 
 Version 2 keeps the 24-byte layout unchanged and turns the former MBZ tail
@@ -1075,6 +1099,20 @@ leaves are directly GPU-backed. If any fallback-shadow leaf is live, it faults
 the scheduler packet before firmware publication rather than guessing which
 bytes require copyout. Version 1 remains accepted for direct-only operation and
 must keep the word zero.
+
+Version 3 adds a bounded, sorted, overlap-free range vector and requires
+`AGXW_SUBMIT_READ_SET_COMPLETE`. Each range is a CPU-writable GPU allocation
+which the submitted work may read; a conservative whole-allocation superset is
+valid. Honeykrisp publishes the late-written DMA staging allocation plus every
+live Lock2-mapped or shareable BO, covering command/control streams,
+executables, internal pools, descriptors, vertex/index/uniform/texture and
+indirect inputs, events, and buffer-device-address storage without inferring
+shader behavior. The KMD cleans or gathers each live UAT range before
+publication and retains fragmented allocation/generation references until the
+submission retires. More than 256 canonical ranges, malformed/overlapping
+ranges, an unmapped page, or a missing completeness bit fails before firmware
+visibility. v1/v2 remain direct-only compatibility formats when no fragmented
+shadow page exists.
 
 > **WARNING — `in_sync_count` must be 0 in v0.1.**
 > MEASURED: the existing submit path rejects `in_sync_count != 0` with

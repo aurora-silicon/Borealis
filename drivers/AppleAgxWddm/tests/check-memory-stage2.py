@@ -63,8 +63,10 @@ root_case = CAPS[CAPS.index("case 2:"):CAPS.index("default:",
 require("PageTableSizeInBytes = (UINT)AGXW_PAGE_SIZE" in root_case,
         "root page-table allocation is not a physical 16 KiB UAT page")
 require("AgxwResolveGpuPhysicalAddressLocked(" in PROCESS and
+        "AgxwResolveHistoricalPageTableRootLocked(" in PROCESS and
         "&pSetPageTable->Address" in PROCESS and
-        "root_physical" in PROCESS,
+        "resolved_root" in PROCESS and
+        "resolved_root != desired_root" in PROCESS,
         "SetRootPageTable publishes an unresolved aperture offset")
 require("ApertureMappings" in HEADER and
         "AGXW_APERTURE_MAPPING_CAPACITY" in HEADER,

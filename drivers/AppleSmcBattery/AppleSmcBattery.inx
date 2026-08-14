@@ -5,6 +5,36 @@ Signature = "$WINDOWS NT$"
 Class = Battery
 ClassGuid = {72631E54-78A4-11D0-BCF7-00AA00B7B32A}
 Provider = %ProviderName%
+; 0.5.0.0 (08/13/2026): names the real reason no battery has ever appeared.
+; Root cause, measured on the live J414s: GpioClx (msgpioclx 26100 ARM64)
+; routes IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION to the miniport's
+; CLIENT_ControllerSpecificFunction ONLY for resource-hub connection handles;
+; on a handle opened through GUID_DEVINTERFACE_APPLE_SMC -- the only handle
+; this driver can obtain, BAT0's _CRS being empty by design -- every
+; GET_STATUS/GET_KEY_INFO/READ_KEY completes with
+; STATUS_INVALID_DEVICE_REQUEST (0xC0000010) inside the class extension and
+; AppleSmcGpio never runs (its ControllerSpecificFunction telemetry does not
+; move; a user-mode probe of the same interface reproduces the refusal; the
+; installed AppleSmcGpio.sys was pulled and disassembled and its handler
+; accepts exactly the version-2 call being sent).  So the report is never
+; publishable, QueryTag refuses forever, and Windows renders "no battery"
+; (the lock-screen X; the flyout's 100%/plugged rendering is the shell's
+; no-battery placeholder, not a value this driver produced).  The SMC
+; decoding itself was audited against macsmc-power.c and is correct and
+; already host-tested; it has simply never been fed a byte on hardware.  No
+; battery-side transport exists: the only routable path is a GpioIo
+; connection file, and the sole GpioIo descriptors for SMCG are the MTP
+; reset lines, which this driver must never hold.  The fix belongs in
+; AppleSmcGpio (serve the diagnostic surface before GpioClx's queues, e.g. a
+; WDM IRP preprocess on its own devnode) or in firmware (an SMC-diag devnode
+; GpioClx does not own); this driver's contract is unchanged and will work
+; against either the moment one exists.  What 0.5.0.0 changes: the link
+; layer now classifies the refusal (ntasi_smc_battery_link_classify,
+; host-tested), logs it as GpioClx's and not AppleSmcGpio's, and records it
+; as telemetry flag TRANSPORT_UNROUTABLE (0x2000) so one registry read now
+; distinguishes "owner missing" / "owner too old" / "owner unreachable by
+; construction".  Changed .sys bytes, so the stamp moves.
+;
 ; 0.4.0.0 (08/01/2026): a poll pass that cannot reach the SMC now DEGRADES the
 ; report instead of leaving the previous one in place, and the class callbacks
 ; refuse a report that no pass has refreshed inside
@@ -27,7 +57,7 @@ Provider = %ProviderName%
 ; DriverVer with changed bytes is a live trap here -- AppleDart shipped
 ; 0.4.0.0 twice with different .sys and dism kept the old image -- so the
 ; stamp moves whenever the payload does.
-DriverVer = 08/01/2026,0.4.0.0
+DriverVer = 08/13/2026,0.5.0.0
 CatalogFile = AppleSmcBattery.cat
 PnpLockdown = 1
 

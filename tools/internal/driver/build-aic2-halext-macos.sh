@@ -95,6 +95,7 @@ done
 "$linker" \
     /dll /machine:arm64 /subsystem:native /nodefaultlib \
     /entry:HalExtensionInit /debug:full /timestamp:0 \
+    /release \
     "/pdb:$out/HalExtAppleInterruptController.pdb" \
     "/map:$out/HalExtAppleInterruptController.map" \
     /pdbaltpath:HalExtAppleInterruptController.pdb \

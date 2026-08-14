@@ -28,6 +28,10 @@ enum ntasi_agx_submission_materialize_status {
 
 struct ntasi_agx_submission_queue_resources {
     uint32_t queue_id;
+    /* Globally monotonic firmware queue identity.  queue_id above is the
+     * bounded logical/KMD ledger slot and may be reused after DestroyContext;
+     * firmware_queue_id must not be reused within one firmware epoch. */
+    uint32_t firmware_queue_id;
     uint32_t vm_slot;
     uint64_t counter_base;
     uint64_t notifier_dva;
@@ -79,7 +83,8 @@ struct ntasi_agx_submission_materialized {
      * why the arithmetic is not done inline.
      */
     uint32_t notification_count;
-    uint32_t reserved_notification;
+    /* Linux Asahi advances the persistent TVB Buffer once per render. */
+    uint32_t render_count;
     struct ntasi_agx_submission_command_result
         commands[NTASI_AGX_SUBMIT_MAX_HW_COMMANDS];
 };

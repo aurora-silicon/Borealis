@@ -18,7 +18,7 @@
 #include <stdint.h>
 
 #define APPLE_BCM_BT_TELEMETRY_MAGIC   0x54424241u /* "ABBT" little-endian */
-#define APPLE_BCM_BT_TELEMETRY_VERSION 15u
+#define APPLE_BCM_BT_TELEMETRY_VERSION 17u
 
 /*
  * v1 was 56 bytes, v2 64, v3 68, v4 124. All four prefixes are FROZEN: every
@@ -41,6 +41,17 @@
 #define APPLE_BCM_BT_TELEMETRY_V12_SIZE 504u
 #define APPLE_BCM_BT_TELEMETRY_V13_SIZE 516u
 #define APPLE_BCM_BT_TELEMETRY_V14_SIZE 604u
+#define APPLE_BCM_BT_TELEMETRY_V15_SIZE 624u
+#define APPLE_BCM_BT_TELEMETRY_V16_SIZE 640u
+/*
+ * The v17 host-opcode ring's depth. 24 slots covers the deepest burst ever
+ * measured through this transport (Settings home: ~15 commands) with headroom,
+ * so one capture taken after an Add-a-device click contains the click's whole
+ * command tail. Mirrored into the record as a uint16 array; the newest entry
+ * is at (HostOpcodeRingCounter - 1) % 24, the same orderability rule the
+ * EventTrace ring documents.
+ */
+#define APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH 24u
 /*
  * The host-command latency histogram's depth. This header is deliberately
  * standalone (it does not include AppleBcmBluetoothCore.h), so the bucket
@@ -63,6 +74,34 @@ enum APPLE_BCM_BT_TELEMETRY_START_PATH {
     AppleBcmBtTelemetryStartPathCold = 1,
     AppleBcmBtTelemetryStartPathWarmQuiesced = 2,
     AppleBcmBtTelemetryStartPathWarmUnconfirmed = 3,
+    /* Firmware alive (bootstage 2) with RTI back at 0: the state an orderly
+     * 0.23.0.0 teardown leaves. The warm start attempts the RTI handshake
+     * against a fresh context instead of refusing outright. */
+    AppleBcmBtTelemetryStartPathWarmRtiIdle = 4,
+};
+
+/*
+ * HOW FAR THE WARM RTI-RECOVERY ATTEMPT GOT. Values are ordered by progress
+ * and each is written over the previous, so the record carries the furthest
+ * point reached; Stage/LastStatus carry the failure if one ended it.
+ *
+ * The attempt itself is NOT reference behaviour -- hci_bcm4377.c re-boots a
+ * warm controller only through the probe-time pci_reset_function_locked()
+ * (:2316), which on this part removes BOTH radios from the bus until PERST
+ * (measured; see AppleBcmBtResetFunction) -- so every transition here is a
+ * hardware measurement of whether Broadcom's converged-IPC layer re-enters
+ * its RTI handshake from idle. RtiReady means it does.
+ */
+enum APPLE_BCM_BT_TELEMETRY_WARM_RECOVERY {
+    AppleBcmBtWarmRecoveryNone = 0,
+    /* The probe classified warm-rti-idle and the start proceeded. */
+    AppleBcmBtWarmRecoveryAttempted = 1,
+    /* Phase 2 re-read bootstage/RTI and they no longer read 2/0. */
+    AppleBcmBtWarmRecoveryStateChanged = 2,
+    /* The host DMA window was reopened; the RTI handshake was entered. */
+    AppleBcmBtWarmRecoveryHostWindowProgrammed = 3,
+    /* The running firmware acknowledged RTI state 2 on the fresh context. */
+    AppleBcmBtWarmRecoveryRtiReady = 4,
 };
 
 /*
@@ -1365,6 +1404,132 @@ typedef struct _APPLE_BCM_BT_TELEMETRY_RECORD {
      * queue head was itself a protected Command Complete/Status.
      */
     uint32_t EventOldestEvicted;
+    /* ---- end of the frozen 624-byte v15 prefix; v16 appends only ---- */
+    /*
+     * THE WARM-RESTART BLOCK (v16). Warm restarts have never once worked on
+     * this machine (0.14.0.0: 0xC00000A3) and since 0.15.0.0 they are refused
+     * outright, because a fresh bcm4377_boot requires bootstage==0 && RTI==0
+     * (hci_bcm4377.c:1838-1848), the reference reaches that state only via a
+     * probe-time function reset (:2316), and on this part that reset removes
+     * BOTH radios from the bus until PERST (measured). 0.23.0.0 adds the two
+     * halves that ARE function-scoped -- the reference's hci_close ring
+     * teardown on the stop path, and a measured RTI-recovery attempt on the
+     * start path -- and this block is their evidence.
+     *
+     * TeardownRingsAttempted/Destroyed/DestroyStatus: the orderly stop's
+     * DESTROY_XFER_RING/DESTROY_COMPLETION_RING control messages
+     * (hci_bcm4377.c:1377-1396). Attempted == Destroyed with status 0 is a
+     * complete hci_close-equivalent teardown; DestroyStatus holds the first
+     * failure and the sequence stops on a timeout rather than paying it up to
+     * ten times against a dead controller.
+     *
+     * TeardownRtiStatus: BAR2 RTI_STATUS read back AFTER the teardown wrote
+     * RTI_CONTROL = 0 and settled (0xffffffff = never read). THE decisive
+     * bit for the whole warm-restart question: 0 here means the firmware
+     * drops its transport to idle and the next start's warm-rti-idle path can
+     * exist; 2 means RTI never leaves state 2 without a reset this part does
+     * not survive, and the refusal is the permanent answer.
+     *
+     * WarmRecoveryAttempted/Outcome: whether THIS start took the
+     * warm-rti-idle path and how far it got
+     * (APPLE_BCM_BT_TELEMETRY_WARM_RECOVERY).
+     *
+     * ResetCapFlrAdvertised: PCIe DevCap bit 28 from the config snapshot
+     * (0xff = not read). Records whether the FLR this part wedges on is even
+     * ARCHITECTURALLY advertised -- if 0, the measured wedge was a write to a
+     * reserved bit and Linux's pci_reset_function_locked() never used FLR
+     * here at all (pcie_reset_flr probes the bit, pci.c:4402-4415).
+     * ResetCapPmNoSoftReset: PM capability PMCSR NO_SOFT_RESET bit (0xff = no
+     * PM capability found). 0 is the device's own declaration that a
+     * D3hot->D0 cycle resets the function internally -- the next method in
+     * Linux's reset order (pci_pm_reset, pci.c:4487-4497) and the flagged,
+     * deliberately UNIMPLEMENTED candidate if RTI recovery measures dead.
+     */
+    uint8_t TeardownRingsAttempted;
+    uint8_t TeardownRingsDestroyed;
+    uint8_t WarmRecoveryAttempted;
+    uint8_t WarmRecoveryOutcome;   /* APPLE_BCM_BT_TELEMETRY_WARM_RECOVERY */
+    uint32_t TeardownDestroyStatus;
+    uint32_t TeardownRtiStatus;
+    uint8_t ResetCapFlrAdvertised;
+    uint8_t ResetCapPmNoSoftReset;
+    uint16_t ReservedV16;
+    /* ---- end of the frozen 640-byte v16 prefix; v17 appends only ---- */
+    /*
+     * THE ADD-A-DEVICE CLICK, MADE VISIBLE IN ONE CAPTURE (v17).
+     *
+     * WHY. The 0.22.0.0 session ended in a stalemate the record itself
+     * created: the modal still failed, the transport was flawless
+     * (Written == Completed, zero everything), LeExtAdvReports stayed 0 --
+     * and the click could not be resolved into "BthPort issued scan commands
+     * that went wrong" versus "BthPort issued NOTHING and the modal died
+     * above this driver", because the runtime block re-persists only when
+     * dirty and on a throttle, so per-click deltas were unreadable
+     * (PollTicks was frozen across captures). Every field below exists to
+     * make the NEXT click a decision procedure.
+     *
+     * HOW TO READ IT, IN ORDER, ONE CAPTURE AFTER A CLICK:
+     *
+     *   1. HostOpcodeRingCounter vs the pre-click capture. Unchanged =>
+     *      BthPort issued NOTHING for the click: the failure is upstream of
+     *      this driver (SystemSettings / DeviceAssociationService / BthPort
+     *      policy), proved rather than suspected.
+     *   2. HostOpcodeRing, newest at (Counter-1) % 24: the exact command
+     *      tail the click produced, in order, raw opcodes.
+     *   3. LeExtScanParamCmds/LeExtScanEnableCmds vs the Legacy pair: which
+     *      scan dialect Windows chose. The modal is the only extended-scan
+     *      surface, quick-settings pairing is the proven-working legacy one.
+     *   4. LeScanLastCompletionStatus (biased +1): did the chip ACCEPT the
+     *      scan command? 1 (= spec status 0) says yes; 0x12 (= spec 0x11,
+     *      Unsupported Feature) or 0x13 (= spec 0x12, Invalid Parameters)
+     *      says the chip refused the exact command the record names in
+     *      LeScanLastCompletedOpcode -- invisible before v17 because a
+     *      refusal still counts as "completed".
+     *   5. LeExtScanLastPhys: the Scanning_PHYs byte of the last 0x2041.
+     *      0x01 = 1M only (the coherent post-strip request); 0x04 set = the
+     *      host asked for Coded PHY DESPITE the 0.22.0.0 feature strip, which
+     *      would prove BthPort derives scan PHYs from something other than
+     *      LE_Read_Local_Supported_Features and reopen the capability audit.
+     *
+     * The ring and counters are captured at IOCTL_BTHX_WRITE_HCI receipt
+     * (before transport acceptance), so a command the transport then refused
+     * is still visible -- HciHostCommandsWritten counts only parseable
+     * accepted-path commands and can lag the ring counter by the refusals.
+     */
+    uint32_t HostOpcodeRingCounter; /* total host commands ever; 0 = none */
+    uint16_t HostOpcodeRing[APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH];
+    uint32_t LeExtScanParamCmds;    /* 0x2041 received from BthPort */
+    uint32_t LeExtScanEnableCmds;   /* 0x2042 */
+    uint32_t LeLegacyScanParamCmds; /* 0x200b */
+    uint32_t LeLegacyScanEnableCmds;/* 0x200c */
+    uint16_t LeScanLastCompletedOpcode; /* unbiased; 0 = no scan reply seen */
+    uint8_t LeScanLastCompletionStatus; /* biased +1; 0 = no scan reply seen */
+    uint8_t LeExtScanLastPhys;      /* Scanning_PHYs of last 0x2041; 0 = none */
+    uint8_t LeScanLastEnable;       /* biased +1; last 0x2042/0x200c enable */
+    /*
+     * THE FAST-PERSIST DEBUG MODE, ECHOED SO A CAPTURE PROVES ITS OWN
+     * FRESHNESS. PersistFastMode = 1 means TelemetryPersistIntervalMs was
+     * EXPLICITLY set on the devnode and the poll timer now re-persists every
+     * elapsed interval even when nothing is dirty -- so PollTicks and
+     * RuntimePersistCount advance between any two captures and "the record
+     * did not change" can never again be mistaken for "nothing happened".
+     * With the default (absent) knob the dirty gate stands and this reads 0.
+     */
+    uint8_t PersistFastMode;
+    uint16_t PersistIntervalMsEcho; /* interval in force, clamped to 0xffff */
+    /*
+     * THE LEGACY-SCAN-FORCE A/B LEVER (LeForceLegacyScan REG_DWORD, default
+     * 0). When armed, AppleBcmBtMaskLeExtendedScanClaims presents the
+     * controller as legacy-scan-only -- extended advertising/periodic
+     * advertising cleared from the 0x2003 features reply, the two extended-
+     * scan command bits cleared from 0x1002 octet 37 -- so BthPort falls back
+     * to the scan dialect quick-settings pairing already proves works.
+     * LeExtCapabilityStripped counts the replies actually edited; Mode echoes
+     * the knob so a capture from an armed boot can never be read as default.
+     */
+    uint32_t LeExtCapabilityStripped;
+    uint8_t LeForceLegacyScanMode;
+    uint8_t ReservedV17[3];
 } APPLE_BCM_BT_TELEMETRY_RECORD;
 #pragma pack(pop)
 
@@ -1638,6 +1803,56 @@ void AppleBcmBtTelemetrySetFailPhase(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
                                      uint8_t Phase);
 void AppleBcmBtTelemetrySetResetAllowed(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
                                         int Allowed);
+/*
+ * The v16 warm-restart block. SetTeardownRings records the orderly stop's
+ * ring-destroy outcome in one call; SetTeardownRtiStatus the RTI_STATUS
+ * readback after RTI_CONTROL = 0. SetWarmRecovery marks the attempt AND its
+ * furthest outcome (progress-ordered; each call overwrites). SetResetCaps
+ * records the two capability facts (0xff = unread/absent) that decide what a
+ * reference reset would even be on this part.
+ */
+void AppleBcmBtTelemetrySetTeardownRings(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                         uint8_t Attempted, uint8_t Destroyed,
+                                         uint32_t Status);
+void AppleBcmBtTelemetrySetTeardownRtiStatus(
+    APPLE_BCM_BT_TELEMETRY_RECORD *Record, uint32_t RtiStatus);
+void AppleBcmBtTelemetrySetWarmRecovery(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                        uint8_t Outcome);
+void AppleBcmBtTelemetrySetResetCaps(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                     uint8_t FlrAdvertised,
+                                     uint8_t PmNoSoftReset);
+/*
+ * The v17 click-visibility block.
+ *
+ * SetHostOpcodeRing copies the caller's ring verbatim (Ring must hold DEPTH
+ * entries) and the monotonic counter; ordering follows the documented
+ * (Counter - 1) % DEPTH rule, so the caller must pass the ring EXACTLY as its
+ * own writer left it -- the same verbatim-copy discipline SetEventTrace uses.
+ * SetLeScanCommands carries the four per-opcode counters and the last-seen
+ * scan shape (last completed scan opcode + biased status, last 0x2041
+ * Scanning_PHYs, biased last enable byte). SetPersistConfig echoes the
+ * persist cadence actually in force and whether the explicit-knob fast mode
+ * bypassed the dirty gate. SetLegacyScanForce echoes the A/B knob and how
+ * many capability replies it edited.
+ */
+void AppleBcmBtTelemetrySetHostOpcodeRing(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                          const uint16_t *Ring,
+                                          uint32_t Counter);
+void AppleBcmBtTelemetrySetLeScanCommands(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                          uint32_t ExtParams,
+                                          uint32_t ExtEnable,
+                                          uint32_t LegacyParams,
+                                          uint32_t LegacyEnable,
+                                          uint16_t LastCompletedOpcode,
+                                          uint8_t LastStatusBiased,
+                                          uint8_t LastExtPhys,
+                                          uint8_t LastEnableBiased);
+void AppleBcmBtTelemetrySetPersistConfig(APPLE_BCM_BT_TELEMETRY_RECORD *Record,
+                                         int FastMode,
+                                         uint32_t IntervalMs);
+void AppleBcmBtTelemetrySetLegacyScanForce(
+    APPLE_BCM_BT_TELEMETRY_RECORD *Record, int Armed, uint32_t Stripped);
+const char *AppleBcmBtTelemetryWarmRecoveryName(uint8_t Outcome);
 const char *AppleBcmBtTelemetryFailPhaseName(uint8_t Phase);
 /* Names for offline decoding; never returns NULL. */
 const char *AppleBcmBtTelemetryCapsGateFieldName(uint8_t Field);

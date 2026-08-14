@@ -32,6 +32,12 @@ static uint32_t test_get_u32le(const uint8_t *bytes)
            ((uint32_t)bytes[3] << 24);
 }
 
+static uint64_t test_get_u64le(const uint8_t *bytes)
+{
+    return (uint64_t)test_get_u32le(bytes) |
+           ((uint64_t)test_get_u32le(bytes + 4u) << 32);
+}
+
 /* ---- Constants ---- */
 
 static void test_constants(void)
@@ -69,8 +75,11 @@ static void test_msg_type(void)
 
 static void test_set_shmem(void)
 {
-    /* dcp-display-contract.md SS5.4: (0xF00000000 << 16) | 0. */
-    uint64_t want = ((uint64_t)0xF00000000ull << 16);
+    /* m1n1 commit 39f933ec: FLAG=4 installs the DVA; FLAG=0 only queries
+     * the current shared-memory IOVA. */
+    uint64_t want = ((uint64_t)0xF00000000ull << 16) |
+                    ((uint64_t)ASI_DCPEP_SETSHMEM_FLAG_SET <<
+                     ASI_DCPEP_SETSHMEM_FLAG_SHIFT);
     check(asi_dcpep_msg_set_shmem(0xF00000000ull) == want, "set_shmem worked vector");
 
     uint64_t msg = asi_dcpep_msg_set_shmem(0x1234ull);
@@ -80,7 +89,14 @@ static void test_set_shmem(void)
     uint8_t flag = 0xff;
     check(asi_dcpep_msg_set_shmem_parse(msg, &dva, &flag) == ASI_DCPEP_OK, "set_shmem_parse ok");
     check(dva == 0x1234ull, "set_shmem_parse dva round trip");
-    check(flag == 0, "set_shmem_parse flag defaults 0 (dcpep.py:164 never sets it)");
+    check(flag == ASI_DCPEP_SETSHMEM_FLAG_SET,
+          "set_shmem_parse identifies the DVA-install operation");
+
+    /* Exact .280 hardware regression vector: FLAG=0 sent a query and IOMFB
+     * answered 0x140 instead of publishing InitComplete. */
+    check(asi_dcpep_msg_set_shmem(UINT64_C(0x10010008000)) ==
+              UINT64_C(0x0100100080000040),
+          "J414s SetShmem installs .280's exact DVA with FLAG=4");
 
     /* Wrong TYPE is rejected. */
     check(asi_dcpep_msg_set_shmem_parse(asi_dcpep_msg_init_complete(), &dva, &flag) ==
@@ -637,7 +653,7 @@ static void test_j414s_swap_payload(void)
     uint8_t call[ASI_DCPEP_CALL_HDR_SIZE +
                  ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
     uint8_t response[ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE] = {
-        1, 0x78, 0x56, 0x34, 0x12, 0x09, 0x00, 0x00, 0x00,
+        1, 0x78, 0x56, 0x34, 0x12, 0x04, 0x00, 0x00, 0x00,
         0, 0, 0,
     };
     struct asi_dcpep_swap_submit_v13_5 config = {
@@ -651,21 +667,26 @@ static void test_j414s_swap_payload(void)
         .timestamp = 120u,
     };
     uint8_t timestamp[8] = {120, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t no_timestamp[8] = {0};
     uint32_t data_size = 0;
     uint8_t out_bool = 0;
     uint32_t opaque = 0;
     uint32_t ret = 0;
+    uint64_t fnv = UINT64_C(14695981039346656037);
+    size_t byte_index;
 
     check(ASI_DCPEP_SWAP_REC_V13_5_SIZE == 0x468u,
           "V13_5 swap record size");
-    check(ASI_DCPEP_IOSURFACE_V13_5_SIZE == 0x88u,
+    check(ASI_DCPEP_IOSURFACE_V13_5_SIZE == 0x22Cu,
           "V13_5 IOSurface size");
-    check(ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE == 0x9C0u,
+    check(ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE == 0x1884u,
           "V13_5 A408 input size");
     check(asi_dcpep_j414s_uses_timestamps(3024, 1964, 120),
           "J414s 120 Hz timestamp policy");
     check(!asi_dcpep_j414s_uses_timestamps(3024, 1964, 60),
           "J414s 60 Hz leaves timestamps clear");
+    check(!asi_dcpep_j414s_uses_timestamps(3024, 1964, 121),
+          "J414s non-fixed rate cannot enable timestamps");
     check(!asi_dcpep_j414s_uses_timestamps(3456, 2234, 120),
           "non-J414s geometry leaves timestamps clear");
 
@@ -686,6 +707,10 @@ static void test_j414s_swap_payload(void)
           "A408 unset brightness preserves the historical 99-nit default");
     check(memcmp(payload + 0x468u + 11u, "ARGB", 4) == 0,
           "A408 BGRA fourcc wire bytes");
+    check(test_get_u64le(payload + 0x468u + 0x51u) == 1u &&
+              test_get_u64le(payload + 0x468u + 0x149u) == 1u &&
+              test_get_u64le(payload + 0x468u + 0x1EDu) == 0u,
+          "A408 linear IOSurface pointer-presence fields match m1n1 V13_5");
     check(asi_dcpep_call_pack(
               "A408", payload, ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE,
               ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE, call, sizeof(call),
@@ -700,11 +725,38 @@ static void test_j414s_swap_payload(void)
               response, sizeof(response), &out_bool, &opaque, &ret) ==
               ASI_DCPEP_OK,
           "A408 response parse");
-    check(out_bool == 1 && opaque == 0x12345678u && ret == 9u,
-          "A408 response fields");
+    check(out_bool == 1 && opaque == 0x12345678u && ret == 4u,
+          "A408 Ret=4 rejection response fields");
     check(asi_dcpep_swap_rec_set_timestamps(payload, 0) ==
               ASI_DCPEP_ERR_ARGUMENT,
           "A408 rejects zero timestamp");
+
+    config.use_timestamps = false;
+    config.timestamp = 0;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
+          "60 Hz A408 packs without timestamp fields");
+    check_bytes(payload + ASI_DCPEP_SWAP_TS1_OFFSET, no_timestamp,
+                sizeof(no_timestamp), "60 Hz A408 ts1 clear");
+    check_bytes(payload + ASI_DCPEP_SWAP_TS2_OFFSET, no_timestamp,
+                sizeof(no_timestamp), "60 Hz A408 ts2 clear");
+    check_bytes(payload + ASI_DCPEP_SWAP_TS3_OFFSET, no_timestamp,
+                sizeof(no_timestamp), "60 Hz A408 ts3 clear");
+
+    /* Byte-exact oracle generated by m1n1's V13_5
+     * IOMobileFramebufferAP.A408.in_struct for the captured J414s geometry,
+     * swap/surface ids and DVA.  This pins all fixed-capacity array padding,
+     * scalar ordering and pointer-null markers, not just the visible fields. */
+    config.swap_id = 13u;
+    config.surface_iova = UINT64_C(0x10010118000);
+    config.use_backlight = false;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
+          "captured J414s V13_5 A408 pack");
+    for (byte_index = 0; byte_index < sizeof(payload); byte_index++) {
+        fnv ^= payload[byte_index];
+        fnv *= UINT64_C(1099511628211);
+    }
+    check(fnv == UINT64_C(0xE74486A7F171AA8B),
+          "A408 payload byte-exact m1n1 V13_5 oracle");
 
     config.use_backlight = true;
     config.backlight_dac = UINT32_C(0x12345670);

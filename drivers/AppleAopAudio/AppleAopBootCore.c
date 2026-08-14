@@ -29,7 +29,17 @@ int ntasi_aop_bootargs_index(const uint8_t *blob, size_t length,
 
     if (blob == NULL || out_count == NULL)
         return NTASI_AOP_ERR_ARGUMENT;
-    if (length == 0 || (length % 4u) != 0)
+    /*
+     * The AOP bootargs blob is NOT 4-aligned in general: a record value may be
+     * an odd width (a one-byte flag), so the tiled total is frequently odd.
+     * m1n1's own reference parser (proxyclient/m1n1/fw/aop/base.py) imposes no
+     * %4 constraint and reads sizes like 0x2ae straight from SRAM+0x230; the
+     * real t6020 blob measured on J414s is 0x281.  Requiring 4-alignment here
+     * rejected every genuine blob and left the coprocessor parked.  The record
+     * bounds checks below keep every read inside `length`, so an unaligned
+     * length is safe.
+     */
+    if (length == 0)
         return NTASI_AOP_ERR_MALFORMED;
 
     while (offset < length) {
@@ -203,10 +213,16 @@ int ntasi_aop_boot_plan(const struct ntasi_aop_boot_probe *probe,
     out->cpu_running = ntasi_aop_cpu_running(probe->cpu_control);
     out->mailbox_dirty = (probe->i2a_control & AOP_MBOX_CONTROL_EMPTY) == 0;
 
+    /*
+     * "Plausible" means the pointer/size read from SRAM name a span that lies
+     * wholly inside the mapped SRAM window.  It does NOT require 4-alignment:
+     * the AOP bootargs total is routinely odd (0x281 on J414s, 0x2ae in m1n1's
+     * reference dump), because record values can be odd-width.  A too-strict
+     * %4 gate here made AUTO refuse to cold-boot a parked-but-valid AOP.
+     */
     plausible = probe->bootargs_offset != 0 && probe->bootargs_size != 0 &&
                 probe->sram_length != 0 && probe->bootargs_offset < probe->sram_length &&
-                probe->bootargs_size <= probe->sram_length - probe->bootargs_offset &&
-                (probe->bootargs_size % 4u) == 0;
+                probe->bootargs_size <= probe->sram_length - probe->bootargs_offset;
     out->bootargs_plausible = plausible;
 
     if (policy == NTASI_AOP_BOOT_POLICY_PROBE_ONLY) {

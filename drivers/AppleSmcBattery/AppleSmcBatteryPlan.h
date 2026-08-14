@@ -130,6 +130,67 @@ bool ntasi_smc_battery_report_is_stale(uint64_t last_good_ms, uint64_t now_ms,
                                        uint32_t limit_ms);
 
 /*
+ * What the transport's own status codes say about WHY every poll fails.
+ *
+ * The battery's whole visible behaviour is binary -- an icon or an X -- so
+ * the difference between "the owner is not there", "the owner is too old"
+ * and "the owner can never be reached this way" exists ONLY in these codes,
+ * and each of the three has a different owner and a different fix.
+ *
+ * UNROUTABLE is the one this enum exists for, and it was measured, not
+ * guessed: on J414s (Windows 26100 ARM64) msgpioclx.sys dispatches
+ * IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION to the miniport's
+ * CLIENT_ControllerSpecificFunction ONLY for handles that carry a
+ * resource-hub connection context (a _CRS GpioIo/GpioInt connection file).
+ * A handle opened through the device interface -- which is the only handle
+ * this driver can obtain, BAT0's _CRS being empty by design -- is served by
+ * the class extension's non-connection dispatch, which completes
+ * GET_STATUS/GET_KEY_INFO/READ_KEY with STATUS_INVALID_DEVICE_REQUEST
+ * without ever invoking AppleSmcGpio (its ControllerSpecificFunction
+ * telemetry does not move, and a user-mode probe of the same interface
+ * reproduces the same refusal).  AppleSmcGpio's own handler never returns
+ * that status for a well-formed version-2 call, so the code is unambiguous.
+ * No battery-side change can clear it; the diagnostic surface has to be
+ * served before GpioClx's queues (an AppleSmcGpio-side change) or from a
+ * devnode GpioClx does not own.
+ */
+enum ntasi_smc_battery_link_verdict {
+    /* No open has ever succeeded and no status says why: nothing ran yet. */
+    NTASI_SMC_BATTERY_LINK_UNTRIED = 0,
+    /* The last GET_STATUS round trip was answered. */
+    NTASI_SMC_BATTERY_LINK_ANSWERING,
+    /* GUID_DEVINTERFACE_APPLE_SMC is not published: AppleSmcGpio.sys is
+     * missing or has not started.  Normal early in boot. */
+    NTASI_SMC_BATTERY_LINK_OWNER_ABSENT,
+    /* STATUS_REVISION_MISMATCH: the installed AppleSmcGpio.sys speaks a
+     * different APPLE_SMCGPIO_DIAG_VERSION than this driver. */
+    NTASI_SMC_BATTERY_LINK_CONTRACT_SKEW,
+    /* STATUS_INVALID_DEVICE_REQUEST from GET_STATUS: GpioClx refused to
+     * route the call, and AppleSmcGpio never saw it.  See above. */
+    NTASI_SMC_BATTERY_LINK_UNROUTABLE,
+    /* Some other failure; the raw statuses carry the detail. */
+    NTASI_SMC_BATTERY_LINK_FAILING,
+};
+
+/*
+ * The three NTSTATUS values the classifier gives a name to, spelled as
+ * int32 constants because this module builds with no WDK headers.  Pinned
+ * against ntstatus.h by a host test.
+ */
+#define NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_REQUEST ((int32_t)0xC0000010)
+#define NTASI_SMC_BATTERY_STATUS_REVISION_MISMATCH      ((int32_t)0xC0000059)
+#define NTASI_SMC_BATTERY_STATUS_DEVICE_DOES_NOT_EXIST  ((int32_t)0xC00000C0)
+
+/*
+ * Classify the link's recorded statuses.  `open_count` is how many opens have
+ * ever succeeded, `open_status` / `query_status` are the last open and
+ * GET_STATUS results, exactly as APPLE_SMC_BATTERY_LINK keeps them.
+ */
+enum ntasi_smc_battery_link_verdict
+ntasi_smc_battery_link_classify(uint32_t open_count, int32_t open_status,
+                                int32_t query_status);
+
+/*
  * Per-key read outcome, recorded so the driver can report *why* it refused to
  * publish a battery instead of just failing quietly.  Every field is a count
  * over one poll pass.

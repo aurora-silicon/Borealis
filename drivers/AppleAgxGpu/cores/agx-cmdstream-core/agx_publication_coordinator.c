@@ -75,23 +75,24 @@ int ntasi_agx_publication_coordinator_prepare(
     const struct ntasi_agx_pipe_channel_live
         channels[NTASI_AGX_QUEUE_PIPE_COUNT],
     const struct ntasi_agx_publication_owner_live *owner,
-    struct ntasi_agx_publication_coordinator_transaction *transaction)
+    struct ntasi_agx_publication_coordinator_transaction *transaction,
+    struct ntasi_agx_publication_coordinator_transaction *workspace)
 {
-    struct ntasi_agx_publication_coordinator_transaction next;
     uint32_t pipe;
     int rc;
 
     if (version == NULL || shadow == NULL || rings == NULL ||
         publications == NULL || channels == NULL || transaction == NULL ||
+        workspace == NULL || workspace == transaction ||
         shadow->pipe_mask == 0)
         return NTASI_AGX_PUBLICATION_COORDINATOR_ERR_ARGUMENT;
     rc = validate_owner(owner, shadow->token, shadow->queue_id,
                         shadow->queue_generation);
     if (rc != NTASI_AGX_PUBLICATION_COORDINATOR_OK)
         return rc;
-    memset(&next, 0, sizeof(next));
+    memset(workspace, 0, sizeof(*workspace));
     rc = ntasi_agx_submission_ring_publish_prepare(
-        shadow, rings, &next.ring);
+        shadow, rings, &workspace->ring);
     if (rc != NTASI_AGX_RING_PUBLISH_OK)
         return NTASI_AGX_PUBLICATION_COORDINATOR_ERR_RING;
     for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
@@ -110,19 +111,21 @@ int ntasi_agx_publication_coordinator_prepare(
             publication->head != shadow->end_wptr[pipe])
             return NTASI_AGX_PUBLICATION_COORDINATOR_ERR_CHANNEL;
         rc = ntasi_agx_channel_publish_prepare(
-            version, publication, &channels[pipe], &next.channels[pipe]);
+            version, publication, &channels[pipe],
+            &workspace->channels[pipe]);
         if (rc != NTASI_AGX_CHANNEL_PUBLISH_OK)
             return NTASI_AGX_PUBLICATION_COORDINATOR_ERR_CHANNEL;
     }
-    next.owner_store = (uintptr_t)owner->store;
-    next.completion_identity = owner->completion_identity;
-    next.token = shadow->token;
-    next.queue_id = shadow->queue_id;
-    next.queue_generation = shadow->queue_generation;
-    next.owner_slot = owner->slot;
-    next.pipe_mask = shadow->pipe_mask;
-    next.state = NTASI_AGX_COORDINATOR_PREPARED;
-    *transaction = next;
+    workspace->owner_store = (uintptr_t)owner->store;
+    workspace->completion_identity = owner->completion_identity;
+    workspace->token = shadow->token;
+    workspace->queue_id = shadow->queue_id;
+    workspace->queue_generation = shadow->queue_generation;
+    workspace->owner_slot = owner->slot;
+    workspace->pipe_mask = shadow->pipe_mask;
+    workspace->state = NTASI_AGX_COORDINATOR_PREPARED;
+    *transaction = *workspace;
+    memset(workspace, 0, sizeof(*workspace));
     return NTASI_AGX_PUBLICATION_COORDINATOR_OK;
 }
 
@@ -350,13 +353,14 @@ int ntasi_agx_publication_coordinator_consume_irreversible(
     const struct ntasi_agx_publication_owner_live *owner,
     const struct ntasi_agx_transport_identity *transport_identity,
     const struct ntasi_agx_transport_transaction *transport,
-    struct ntasi_agx_publication_coordinator_transaction *transaction)
+    struct ntasi_agx_publication_coordinator_transaction *transaction,
+    struct ntasi_agx_publication_coordinator_transaction *workspace)
 {
-    struct ntasi_agx_publication_coordinator_transaction next;
     uint32_t pipe;
     int rc;
 
-    if (transaction == NULL || transport_identity == NULL ||
+    if (transaction == NULL || workspace == NULL ||
+        workspace == transaction || transport_identity == NULL ||
         transport == NULL ||
         transaction->state != NTASI_AGX_COORDINATOR_READY)
         return NTASI_AGX_PUBLICATION_COORDINATOR_ERR_STATE;
@@ -397,19 +401,20 @@ int ntasi_agx_publication_coordinator_consume_irreversible(
     /* Child commit operations only validate their state and clear transaction
      * metadata. Prove every child on a copy first so a corrupt late channel
      * cannot partially consume the caller's rollback record. */
-    next = *transaction;
-    if (ntasi_agx_submission_ring_publish_commit(&next.ring) !=
+    *workspace = *transaction;
+    if (ntasi_agx_submission_ring_publish_commit(&workspace->ring) !=
         NTASI_AGX_RING_PUBLISH_OK)
         return NTASI_AGX_PUBLICATION_COORDINATOR_ERR_RING;
     for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
         if ((transaction->pipe_mask & (1u << pipe)) == 0)
             continue;
         if (ntasi_agx_channel_publish_commit(
-                &next.channels[pipe]) !=
+                &workspace->channels[pipe]) !=
             NTASI_AGX_CHANNEL_PUBLISH_OK)
             return NTASI_AGX_PUBLICATION_COORDINATOR_ERR_CHANNEL;
     }
     memset(transaction, 0, sizeof(*transaction));
+    memset(workspace, 0, sizeof(*workspace));
     return NTASI_AGX_PUBLICATION_COORDINATOR_OK;
 }
 

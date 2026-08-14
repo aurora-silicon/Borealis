@@ -1,0 +1,74 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="AuroraFanControl.App"
+             RequestedThemeVariant="Default">
+  <Application.Styles>
+    <FluentTheme />
+  </Application.Styles>
+
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+
+        <!-- ===================== LIGHT ===================== -->
+        <ResourceDictionary x:Key="Light">
+          <Color x:Key="BgColor">#EDEDED</Color>
+          <Color x:Key="ContentBgColor">#F7F7F7</Color>
+          <Color x:Key="NavBgColor">#00000000</Color>
+          <Color x:Key="CardColor">#FBFBFB</Color>
+          <Color x:Key="CardHoverColor">#F5F5F5</Color>
+          <Color x:Key="CardBorderColor">#E5E5E5</Color>
+          <Color x:Key="DividerColor">#ECECEC</Color>
+          <Color x:Key="TextPrimaryColor">#1B1B1B</Color>
+          <Color x:Key="TextSecondaryColor">#5F5F5F</Color>
+          <Color x:Key="TextTertiaryColor">#8C8C8C</Color>
+          <Color x:Key="AccentColor">#005FB8</Color>
+          <Color x:Key="AccentSoftColor">#E8F1FB</Color>
+          <Color x:Key="TrackColor">#E4E4E4</Color>
+          <Color x:Key="SelBgColor">#EDEDED</Color>
+          <Color x:Key="OkColor">#0F7B0F</Color>
+          <Color x:Key="WarnColor">#C42B1C</Color>
+        </ResourceDictionary>
+
+        <!-- ===================== DARK ====================== -->
+        <ResourceDictionary x:Key="Dark">
+          <Color x:Key="BgColor">#1C1C1C</Color>
+          <Color x:Key="ContentBgColor">#262626</Color>
+          <Color x:Key="NavBgColor">#00000000</Color>
+          <Color x:Key="CardColor">#2B2B2B</Color>
+          <Color x:Key="CardHoverColor">#323232</Color>
+          <Color x:Key="CardBorderColor">#393939</Color>
+          <Color x:Key="DividerColor">#333333</Color>
+          <Color x:Key="TextPrimaryColor">#F4F4F4</Color>
+          <Color x:Key="TextSecondaryColor">#C4C4C4</Color>
+          <Color x:Key="TextTertiaryColor">#8B8B8B</Color>
+          <Color x:Key="AccentColor">#4CC2FF</Color>
+          <Color x:Key="AccentSoftColor">#1E2A33</Color>
+          <Color x:Key="TrackColor">#3A3A3A</Color>
+          <Color x:Key="SelBgColor">#2F2F2F</Color>
+          <Color x:Key="OkColor">#6CCB5F</Color>
+          <Color x:Key="WarnColor">#FF99A4</Color>
+        </ResourceDictionary>
+
+      </ResourceDictionary.ThemeDictionaries>
+
+      <!-- Brushes resolve against whichever theme dictionary is active. -->
+      <SolidColorBrush x:Key="Bg" Color="{DynamicResource BgColor}" />
+      <SolidColorBrush x:Key="ContentBg" Color="{DynamicResource ContentBgColor}" />
+      <SolidColorBrush x:Key="NavBg" Color="{DynamicResource NavBgColor}" />
+      <SolidColorBrush x:Key="Card" Color="{DynamicResource CardColor}" />
+      <SolidColorBrush x:Key="CardHover" Color="{DynamicResource CardHoverColor}" />
+      <SolidColorBrush x:Key="CardBorder" Color="{DynamicResource CardBorderColor}" />
+      <SolidColorBrush x:Key="Divider" Color="{DynamicResource DividerColor}" />
+      <SolidColorBrush x:Key="TextPrimary" Color="{DynamicResource TextPrimaryColor}" />
+      <SolidColorBrush x:Key="TextSecondary" Color="{DynamicResource TextSecondaryColor}" />
+      <SolidColorBrush x:Key="TextTertiary" Color="{DynamicResource TextTertiaryColor}" />
+      <SolidColorBrush x:Key="Accent" Color="{DynamicResource AccentColor}" />
+      <SolidColorBrush x:Key="AccentSoft" Color="{DynamicResource AccentSoftColor}" />
+      <SolidColorBrush x:Key="Track" Color="{DynamicResource TrackColor}" />
+      <SolidColorBrush x:Key="SelBg" Color="{DynamicResource SelBgColor}" />
+      <SolidColorBrush x:Key="Ok" Color="{DynamicResource OkColor}" />
+      <SolidColorBrush x:Key="Warn" Color="{DynamicResource WarnColor}" />
+    </ResourceDictionary>
+  </Application.Resources>
+</Application>

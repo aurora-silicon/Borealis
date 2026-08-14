@@ -81,7 +81,8 @@ int ntasi_agx_publication_coordinator_prepare(
     const struct ntasi_agx_pipe_channel_live
         channels[NTASI_AGX_QUEUE_PIPE_COUNT],
     const struct ntasi_agx_publication_owner_live *owner,
-    struct ntasi_agx_publication_coordinator_transaction *transaction);
+    struct ntasi_agx_publication_coordinator_transaction *transaction,
+    struct ntasi_agx_publication_coordinator_transaction *workspace);
 int ntasi_agx_publication_coordinator_stage(
     const struct ntasi_agx_ver *version,
     const struct ntasi_agx_submission_shadow_ring *shadow,
@@ -112,7 +113,8 @@ int ntasi_agx_publication_coordinator_consume_irreversible(
     const struct ntasi_agx_publication_owner_live *owner,
     const struct ntasi_agx_transport_identity *transport_identity,
     const struct ntasi_agx_transport_transaction *transport,
-    struct ntasi_agx_publication_coordinator_transaction *transaction);
+    struct ntasi_agx_publication_coordinator_transaction *transaction,
+    struct ntasi_agx_publication_coordinator_transaction *workspace);
 int ntasi_agx_publication_coordinator_abort(
     const struct ntasi_agx_publication_owner_live *owner,
     struct ntasi_agx_publication_coordinator_transaction *transaction);

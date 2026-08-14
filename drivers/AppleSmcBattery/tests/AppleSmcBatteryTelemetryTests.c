@@ -160,11 +160,19 @@ static void test_version_two_only_appended(void)
     assert(wcscmp(APPLE_SMC_BATTERY_TELEMETRY_VALUE,
                   L"AppleSmcBatteryStartTelemetryV1") == 0);
 
-    /* DriverVer 0.4.0.0, packed. Version 1 records carry no such field, so a
+    /* DriverVer 0.5.0.0, packed. Version 1 records carry no such field, so a
      * zero here (or an absent one) means "older than 0.4.0.0". */
-    assert(APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION == 0x00040000u);
+    assert(APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION == 0x00050000u);
     assert(((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION >> 24) & 0xFFu) == 0u);
-    assert(((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION >> 16) & 0xFFu) == 4u);
+    assert(((APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION >> 16) & 0xFFu) == 5u);
+
+    /* 0.5.0.0 added only a flag BIT, which is why the record version stays 2:
+     * no field moved, nothing was appended.  The bit itself is part of the
+     * decoder ABI, so its value is pinned like an offset. */
+    assert(APPLE_SMC_BATTERY_TELEMETRY_FLAG_TRANSPORT_UNROUTABLE == 0x2000u);
+    assert((APPLE_SMC_BATTERY_TELEMETRY_FLAG_TRANSPORT_UNROUTABLE &
+            (APPLE_SMC_BATTERY_TELEMETRY_FLAG_STALE |
+             APPLE_SMC_BATTERY_TELEMETRY_FLAG_UNEXPECTED_CRS)) == 0u);
 }
 
 /* Read `size` little-endian bytes out of the raw record image. */

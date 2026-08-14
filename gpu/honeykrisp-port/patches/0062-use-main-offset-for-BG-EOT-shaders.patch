@@ -1,0 +1,33 @@
+From 7fce0e3bf724a000be49574814883c4cb4e7d782 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <drivers@aurorasilicon.invalid>
+Date: Thu, 13 Aug 2026 13:00:00 -0400
+Subject: [PATCH] asahi/hk: execute BG/EOT shaders at the compiled main entry
+
+agx_compile_shader_nir records the main program at info.main_offset.  The
+Gallium and precompiled-program paths already add that offset, but Honeykrisp
+used the allocation base for dynamic BG/EOT programs.  A nonzero compiler
+prefix can therefore be padding or another function rather than executable
+main code; on Windows this was measured as 128 all-zero bytes and the KMD
+correctly rejected the render before firmware publication.
+
+Point the USC SHADER record at the compiler-declared main entry.  Preshader
+addressing already uses preamble_offset and is unchanged.
+---
+ src/asahi/vulkan/hk_cmd_draw.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/asahi/vulkan/hk_cmd_draw.c b/src/asahi/vulkan/hk_cmd_draw.c
+index f6372324d47..6b85ea45840 100644
+--- a/src/asahi/vulkan/hk_cmd_draw.c
++++ b/src/asahi/vulkan/hk_cmd_draw.c
+@@ -435,7 +435,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+    struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&dev->bg_eot, &key);
+ 
+    agx_usc_pack(&b, SHADER, cfg) {
+-      cfg.code = agx_usc_addr(&dev->dev, shader->ptr);
++      cfg.code = agx_usc_addr(&dev->dev, shader->ptr + shader->info.main_offset);
+       cfg.unk_2 = 0;
+    }
+ 
+-- 
+2.50.1

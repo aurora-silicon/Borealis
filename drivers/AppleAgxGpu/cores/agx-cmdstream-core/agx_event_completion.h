@@ -145,7 +145,8 @@ int ntasi_agx_event_completion_prepare(
     const struct ntasi_agx_event_drain_transaction *event,
     const struct ntasi_agx_queue_store *queues,
     const struct ntasi_agx_submission_owner_store *owners,
-    struct ntasi_agx_event_completion_transaction *transaction);
+    struct ntasi_agx_event_completion_transaction *transaction,
+    struct ntasi_agx_event_completion_transaction *workspace);
 
 /* Same atomic prepare contract, with an additional scalar-only diagnosis when
  * the return value is ERR_OWNER. `transaction` remains untouched on every
@@ -155,6 +156,17 @@ int ntasi_agx_event_completion_prepare_diagnostic(
     const struct ntasi_agx_queue_store *queues,
     const struct ntasi_agx_submission_owner_store *owners,
     struct ntasi_agx_event_completion_transaction *transaction,
+    struct ntasi_agx_event_completion_transaction *workspace,
+    struct ntasi_agx_event_completion_owner_failure *owner_failure);
+
+/* Build into disposable caller-owned storage without the atomic-output
+ * guarantee.  This is for an outer transaction that already supplies its own
+ * atomic workspace; ordinary callers use the two functions above. */
+int ntasi_agx_event_completion_prepare_diagnostic_in_place(
+    const struct ntasi_agx_event_drain_transaction *event,
+    const struct ntasi_agx_queue_store *queues,
+    const struct ntasi_agx_submission_owner_store *owners,
+    struct ntasi_agx_event_completion_transaction *workspace,
     struct ntasi_agx_event_completion_owner_failure *owner_failure);
 
 /* Applies the prepared plan once. Any unexpected cross-ledger failure after

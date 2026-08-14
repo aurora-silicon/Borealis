@@ -140,6 +140,11 @@ WdiRecordRefusal(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 MessageId,
     wdi->LastRefusal = (uint32_t)Refusal;
     wdi->LastRefusedMessageId = MessageId;
     wdi->CommandsRefused++;
+    /* v52 trace: mirror into the persisted record + wake the poll timer to
+     * write it, so the exact refused command survives to the next read. */
+    Context->StartTelemetry.wdi_commands_refused = wdi->CommandsRefused;
+    Context->StartTelemetry.wdi_last_refused_message_id = wdi->LastRefusedMessageId;
+    (VOID)InterlockedExchange(&Context->WdiTraceDirty, 1);
     WDI_LOG(DPFLTR_WARNING_LEVEL,
             "refusing %s (id=%u): %s\n", name != NULL ? name : "unknown-message",
             MessageId, AppleBcmWifiWdiRefusalName((uint32_t)Refusal));
@@ -456,6 +461,21 @@ WdiBuildScanRequest(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     Request->channel_count = 0;
 }
 
+/*
+ * The scan-params version a builder call may use: the negotiated
+ * Hardware.ScanVersion, with 0 -- "never negotiated", which is the synthetic
+ * transport and any start that died before negotiation -- mapping to the v1
+ * layout every pre-0.74 build always sent. The negotiated value is passed
+ * RAW otherwise: a firmware reporting v3+ gets a by-name refusal from
+ * ScanCore, never a guessed layout.
+ */
+static uint32_t
+WdiScanVersion(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    return Context->Hardware.ScanVersion != 0 ? Context->Hardware.ScanVersion
+                                              : 1u;
+}
+
 /* PASSIVE_LEVEL half of a scan: push the escan request at the firmware. */
 static NTSTATUS
 WdiScanSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
@@ -465,6 +485,7 @@ WdiScanSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     static const char escanIovarName[] = "escan";
     UINT8 *payload;
     size_t length;
+    uint32_t scanVersion = WdiScanVersion(Context);
     NTSTATUS status;
 
     NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
@@ -477,23 +498,28 @@ WdiScanSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 
     /*
-     * AppleBcmWifiBuildEscanRequest emits the brcmf_escan_params_le ONLY; the
+     * The versioned builder emits the brcmf_escan_params_le ONLY; the
      * iovar name is the caller's job (see its contract in
      * AppleBcmWifiScanCore.h). A BRCMF_C_SET_VAR payload is the NUL-terminated
      * iovar name followed immediately by the value, so the name goes down
      * first and the parameters are built directly after it -- getting this
      * wrong would hand the firmware a parameter block interpreted as an iovar
      * name, which fails in a way that looks like a scan that never starts.
+     *
+     * The scan-params layout is the NEGOTIATED one (0.74.0.0, wiring the
+     * 0.73 builder): "scan_ver" answered 2 on modern Apple firmware, and a
+     * v1 body sent to a v2 firmware is a scan that never starts.
      */
     RtlCopyMemory(payload, escanIovarName, sizeof(escanIovarName));
-    length = AppleBcmWifiBuildEscanRequest(
-        Request, payload + sizeof(escanIovarName),
+    length = AppleBcmWifiBuildEscanRequestVersioned(
+        Request, scanVersion, payload + sizeof(escanIovarName),
         APPLE_BCM_WIFI_WDI_ESCAN_BUFFER - sizeof(escanIovarName));
     if (length == 0) {
         ExFreePool(payload);
-        WDI_LOG(DPFLTR_ERROR_LEVEL, "%s",
-                "escan request builder refused the parameters; the scan is "
-                "not being sent to firmware\n");
+        WDI_LOG(DPFLTR_ERROR_LEVEL,
+                "escan request builder refused the parameters (scan version "
+                "%lu); the scan is not being sent to firmware\n",
+                scanVersion);
         return STATUS_INVALID_PARAMETER;
     }
     length += sizeof(escanIovarName);
@@ -518,6 +544,26 @@ WdiScanSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
  * reposted to firmware the moment we return, so everything needed is consumed
  * synchronously here.
  * ========================================================================== */
+
+/*
+ * Map an RSSI in dBm to the 0..100 link-quality WDI/Windows shows as the Wi-Fi
+ * "Signal" percentage and weighs for network selection. RSSI alone is not
+ * enough: WlanSvc surfaces LinkQuality, and a hardcoded 0 renders every BSS at
+ * 0% -- which the UI treats as unreachable and refuses to connect to. This is
+ * the exact curve Windows' own WlanSignalQuality and the NDIS reference
+ * miniports use: <= -100 dBm => 0, >= -50 dBm => 100, linear 2*(rssi+100)
+ * between. The result is clamped to [0,100] so a stray out-of-range RSSI can
+ * never produce an invalid quality.
+ */
+static UINT32
+WdiRssiToLinkQuality(int32_t RssiDbm)
+{
+    if (RssiDbm <= -100)
+        return 0;
+    if (RssiDbm >= -50)
+        return 100;
+    return (UINT32)(2 * (RssiDbm + 100));
+}
 
 /*
  * One escan result -> one WDI_INDICATION_BSS_ENTRY_LIST.
@@ -599,7 +645,7 @@ AppleBcmWifiWdiIndicateScanResult(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     entry.BeaconFrame.pElements = frame;
     entry.BeaconFrame.MemoryInternallyAllocated = FALSE;
     entry.SignalInfo.RSSI = bss.rssi_dbm;
-    entry.SignalInfo.LinkQuality = 0;
+    entry.SignalInfo.LinkQuality = WdiRssiToLinkQuality(bss.rssi_dbm);
     entry.ChannelInfo.ChannelNumber = (WDI_CHANNEL_NUMBER)bss.channel_number;
     entry.ChannelInfo.BandId = (bss.band_ghz == 2)
                                    ? WDI_BAND_ID_2400
@@ -844,6 +890,16 @@ typedef struct _APPLE_BCM_WIFI_WDI_WORK_CONTEXT {
     struct apple_bcm_wifi_scan_request ScanRequest;
     struct apple_bcm_wifi_iovar_op Ops[APPLE_BCM_WIFI_CONNECT_MAX_OPS];
     size_t OpCount;
+    /*
+     * CONNECT only (0.74.0.0): the direct BRCMF_C_SET_SSID join for the
+     * same target, built at dispatch time alongside the sequence. Issued
+     * when -- and only when -- the trailing "join" iovar op fails:
+     * brcmf_cfg80211_connect() falls back to SET_SSID on ANY error from the
+     * join iovar (cfg80211.c:2320-2360), which is how firmware without the
+     * iovar (or rejecting the negotiated struct version) still associates.
+     */
+    struct apple_bcm_wifi_iovar_op JoinFallbackOp;
+    BOOLEAN HasJoinFallback;
 } APPLE_BCM_WIFI_WDI_WORK_CONTEXT, *PAPPLE_BCM_WIFI_WDI_WORK_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_WDI_WORK_CONTEXT,
@@ -867,7 +923,51 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
         }
         break;
 
-    case WDI_TASK_CONNECT:
+    case WDI_TASK_CONNECT: {
+        /*
+         * Op by op rather than through AppleBcmWifiHwRunIovarOps, because
+         * exactly one op has a defined recovery: the LAST one is always the
+         * "join" iovar (AppleBcmWifiBuildConnectSequenceEx emits it last),
+         * and a failed join falls back to the direct BRCMF_C_SET_SSID form
+         * exactly as the reference does (cfg80211.c:2320-2360). A failure
+         * anywhere earlier aborts the sequence unchanged -- firmware
+         * half-configured for a join it will not be asked to make.
+         */
+        size_t index;
+
+        status = STATUS_SUCCESS;
+        for (index = 0; index < work->OpCount; index++) {
+            status = AppleBcmWifiHwIoctl(context, work->Ops[index].command,
+                                         work->Ops[index].payload,
+                                         work->Ops[index].payload_length,
+                                         NULL, 0, NULL);
+            if (NT_SUCCESS(status))
+                continue;
+            if (index == work->OpCount - 1u && work->HasJoinFallback) {
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "the join iovar failed (0x%08lx); retrying as direct "
+                        "BRCMF_C_SET_SSID, the reference's own fallback for "
+                        "a firmware that rejects the negotiated join struct "
+                        "(cfg80211.c:2320-2360)\n",
+                        status);
+                context->StartTelemetry.join_fallback_taken++;
+                status = AppleBcmWifiHwIoctl(
+                    context, work->JoinFallbackOp.command,
+                    work->JoinFallbackOp.payload,
+                    work->JoinFallbackOp.payload_length, NULL, 0, NULL);
+                context->StartTelemetry.join_fallback_status = (int32_t)status;
+            }
+            break;
+        }
+        if (!NT_SUCCESS(status)) {
+            WDI_LOG(DPFLTR_ERROR_LEVEL,
+                    "firmware command sequence for WDI_TASK_CONNECT failed "
+                    "0x%08lx\n", status);
+            AppleBcmWifiWdiCompleteConnect(context, FALSE);
+        }
+        break;
+    }
+
     case WDI_TASK_DISCONNECT:
     case WDI_TASK_DOT11_RESET:
         status = AppleBcmWifiHwRunIovarOps(context, work->Ops, work->OpCount);
@@ -875,9 +975,7 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
             WDI_LOG(DPFLTR_ERROR_LEVEL,
                     "firmware command sequence for %s failed 0x%08lx\n",
                     AppleBcmWifiWdiMessageName(work->MessageId), status);
-            if (work->MessageId == WDI_TASK_CONNECT) {
-                AppleBcmWifiWdiCompleteConnect(context, FALSE);
-            } else if (work->MessageId == WDI_TASK_DISCONNECT) {
+            if (work->MessageId == WDI_TASK_DISCONNECT) {
                 AppleBcmWifiWdiCompleteDisconnect(context);
             }
             if (work->MessageId == WDI_TASK_DOT11_RESET) {
@@ -892,6 +990,47 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
         }
         break;
 
+    case WDI_SET_ADD_CIPHER_KEYS:
+        /*
+         * FOUND AND FIXED IN 0.74.0.0: this case did not exist. The key
+         * handler queued its wsec_key ops with this message id and the
+         * switch fell through `default: break` -- the keys were parsed,
+         * validated, encoded, M3-acknowledged, and then NEVER SENT to the
+         * firmware. A WPA2 association would have completed its handshake
+         * on the host and passed no traffic ever after.
+         */
+        status = AppleBcmWifiHwRunIovarOps(context, work->Ops, work->OpCount);
+        if (!NT_SUCCESS(status)) {
+            WDI_LOG(DPFLTR_ERROR_LEVEL,
+                    "cipher key programming failed 0x%08lx; the port stays "
+                    "closed and the association will pass no data\n", status);
+        }
+        break;
+
+    case WDI_ABORT_TASK:
+        /*
+         * The scan abort (0.74.0.0, wiring audit W4-6): Ops[0] is the
+         * request==NULL scan-params body sent as direct BRCMF_C_SCAN --
+         * brcmf_notify_escan_complete's fw_abort arm (cfg80211.c:869-878).
+         * On success the firmware terminates the escan with an ABORT-status
+         * ESCAN_RESULT event, and THAT event -- through the existing
+         * indication path -- sends the SCAN_COMPLETE M4. If the abort
+         * command itself failed, no such event may ever come, so the task
+         * is closed here rather than left waiting on it.
+         */
+        status = AppleBcmWifiHwIoctl(context, work->Ops[0].command,
+                                     work->Ops[0].payload,
+                                     work->Ops[0].payload_length, NULL, 0,
+                                     NULL);
+        if (!NT_SUCCESS(status)) {
+            WDI_LOG(DPFLTR_ERROR_LEVEL,
+                    "BRCMF_C_SCAN abort failed 0x%08lx; closing the scan "
+                    "task without waiting for an ABORT event that cannot "
+                    "come\n", status);
+            AppleBcmWifiWdiCompleteScan(context, FALSE);
+        }
+        break;
+
     default:
         break;
     }
@@ -902,7 +1041,8 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
 static NTSTATUS
 WdiQueueWork(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 MessageId,
              const struct apple_bcm_wifi_scan_request *ScanRequest,
-             const struct apple_bcm_wifi_iovar_op *Ops, size_t OpCount)
+             const struct apple_bcm_wifi_iovar_op *Ops, size_t OpCount,
+             const struct apple_bcm_wifi_iovar_op *JoinFallbackOp)
 {
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_WORKITEM_CONFIG config;
@@ -935,6 +1075,10 @@ WdiQueueWork(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 MessageId,
         RtlCopyMemory(work->Ops, Ops, OpCount * sizeof(Ops[0]));
         work->OpCount = OpCount;
     }
+    if (JoinFallbackOp != NULL) {
+        work->JoinFallbackOp = *JoinFallbackOp;
+        work->HasJoinFallback = TRUE;
+    }
 
     WdfWorkItemEnqueue(workItem);
     return STATUS_SUCCESS;
@@ -943,6 +1087,60 @@ WdiQueueWork(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 MessageId,
 /* ==========================================================================
  * Per-message handlers
  * ========================================================================== */
+
+/*
+ * Find the association security IE inside the connect request's
+ * AssociationRequestVendorIE blob (0.74.0.0, wiring audit W4-5).
+ *
+ * The blob is a run of raw 802.11 IEs the host wants in the association
+ * request. What the firmware's "wpaie" iovar takes is specifically the
+ * security IE -- the RSNE (id 48) or, failing that, the WPA1 vendor IE
+ * (id 221, OUI 00:50:f2 type 1) -- exactly the elements
+ * brcmf_configure_wpaie() forwards. The RSNE additionally drives the "mfp"
+ * derivation inside AppleBcmWifiBuildConnectSequenceEx. Anything else in
+ * the blob is NOT forwarded: wpaie carrying a non-security IE would put
+ * garbage in the firmware's assoc-request RSNE slot.
+ *
+ * A malformed run (an element overrunning the blob) yields nothing at all:
+ * forwarding a truncated RSNE verbatim would hand the AP a corrupt
+ * security negotiation.
+ */
+static VOID
+WdiFindSecurityIe(const UINT8 *Blob, size_t Length, const UINT8 **Ie,
+                  size_t *IeLength)
+{
+    const UINT8 *wpa = NULL;
+    size_t wpaLength = 0;
+    size_t offset = 0;
+
+    *Ie = NULL;
+    *IeLength = 0;
+    if (Blob == NULL) {
+        return;
+    }
+    while (offset + 2u <= Length) {
+        UINT8 id = Blob[offset];
+        UINT8 length = Blob[offset + 1u];
+
+        if (offset + 2u + length > Length) {
+            return; /* malformed run: trust none of it */
+        }
+        if (id == 48u) {
+            *Ie = Blob + offset;
+            *IeLength = (size_t)length + 2u;
+            return; /* the RSNE wins outright */
+        }
+        if (id == 221u && length >= 4u && wpa == NULL &&
+            Blob[offset + 2u] == 0x00u && Blob[offset + 3u] == 0x50u &&
+            Blob[offset + 4u] == 0xf2u && Blob[offset + 5u] == 0x01u) {
+            wpa = Blob + offset;
+            wpaLength = (size_t)length + 2u;
+        }
+        offset += 2u + length;
+    }
+    *Ie = wpa;
+    *IeLength = wpaLength;
+}
 
 static VOID
 WdiHandleScan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
@@ -983,7 +1181,8 @@ WdiHandleScan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         return;
     }
 
-    status = WdiQueueWork(Context, WDI_TASK_SCAN, &scanRequest, NULL, 0);
+    status = WdiQueueWork(Context, WDI_TASK_SCAN, &scanRequest, NULL, 0,
+                          NULL);
     if (!NT_SUCCESS(status)) {
         (VOID)WdiTaskRelease(Context, &Context->Wdi.ScanTask, WDI_TASK_SCAN);
         WdiRefuse(Context, Request, WDI_TASK_SCAN, Buffer, OutputLength, PortId,
@@ -1110,39 +1309,88 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     RtlCopyMemory(wdi->ConnectBssid, bssid, sizeof(wdi->ConnectBssid));
     wdi->ConnectSecurity = (uint8_t)security;
 
-    opCount = AppleBcmWifiBuildConnectSequence(
-        wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid, security,
-        NULL, 0, ops, APPLE_BCM_WIFI_CONNECT_MAX_OPS);
-    CleanupParsedWdiTaskConnect(&parsed);
+    /*
+     * THE Ex PATH IS THE RUNTIME PATH (0.74.0.0, wiring audit W4-1/W4-5):
+     * the join struct version negotiated at init, and the host's own
+     * RSNE/WPA IE out of the connect request -- forwarded as "wpaie" and
+     * mined for the "mfp" value -- go into the sequence. The legacy
+     * wrapper survives only for callers that have neither.
+     */
+    {
+        struct apple_bcm_wifi_connect_options options;
+        struct apple_bcm_wifi_iovar_op fallbackOp;
+        const UINT8 *ie = NULL;
+        size_t ieLength = 0;
+        int haveFallback;
+        uint32_t joinVersion = Context->Hardware.JoinVersion;
 
-    if (opCount == 0) {
-        WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
-                  PortId, TransactionId,
-                  APPLE_BCM_WIFI_WDI_UNSUPPORTED_PARAMETERS,
-                  STATUS_INVALID_PARAMETER);
-        return;
+        if (parsed.ConnectParameters.Optional
+                .AssociationRequestVendorIE_IsPresent) {
+            WdiFindSecurityIe(
+                parsed.ConnectParameters.AssociationRequestVendorIE.pElements,
+                parsed.ConnectParameters.AssociationRequestVendorIE
+                    .ElementCount,
+                &ie, &ieLength);
+        }
+
+        RtlZeroMemory(&options, sizeof(options));
+        options.join_version =
+            joinVersion <= 0xffu ? (uint8_t)joinVersion : 0xffu;
+        options.vendor = (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC;
+        options.ie = ie;
+        options.ie_length = ieLength;
+
+        opCount = AppleBcmWifiBuildConnectSequenceEx(
+            wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid,
+            security, NULL, 0, &options, ops,
+            APPLE_BCM_WIFI_CONNECT_MAX_OPS);
+
+        /* The SET_SSID fallback for a firmware that rejects the join iovar
+         * (cfg80211.c:2320-2360), built now so the work item holds both. */
+        RtlZeroMemory(&fallbackOp, sizeof(fallbackOp));
+        haveFallback = AppleBcmWifiBuildJoinFallbackOp(
+            wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid,
+            options.join_version, &fallbackOp);
+
+        CleanupParsedWdiTaskConnect(&parsed);
+
+        if (opCount == 0) {
+            WDI_LOG(DPFLTR_ERROR_LEVEL,
+                    "connect sequence builder refused the parameters (join "
+                    "version %lu, %Iu-byte security IE)\n",
+                    joinVersion, ieLength);
+            WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
+                      PortId, TransactionId,
+                      APPLE_BCM_WIFI_WDI_UNSUPPORTED_PARAMETERS,
+                      STATUS_INVALID_PARAMETER);
+            return;
+        }
+
+        if (!WdiTaskClaim(Context, &wdi->ConnectTask, WDI_TASK_CONNECT, PortId,
+                          TransactionId)) {
+            WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
+                      PortId, TransactionId,
+                      APPLE_BCM_WIFI_WDI_TASK_ALREADY_ACTIVE,
+                      STATUS_DEVICE_BUSY);
+            return;
+        }
+
+        status = WdiQueueWork(Context, WDI_TASK_CONNECT, NULL, ops, opCount,
+                              haveFallback ? &fallbackOp : NULL);
+        if (!NT_SUCCESS(status)) {
+            (VOID)WdiTaskRelease(Context, &wdi->ConnectTask, 0);
+            WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
+                      PortId, TransactionId,
+                      APPLE_BCM_WIFI_WDI_FIRMWARE_COMMAND_FAILED, status);
+            return;
+        }
+
+        WDI_LOG(DPFLTR_INFO_LEVEL,
+                "connect started: %u-byte SSID, bssid-specified=%d, %Iu "
+                "firmware ops, join v%lu, %Iu-byte security IE, fallback "
+                "%s\n", wdi->ConnectSsidLength, haveBssid, opCount,
+                joinVersion, ieLength, haveFallback ? "armed" : "absent");
     }
-
-    if (!WdiTaskClaim(Context, &wdi->ConnectTask, WDI_TASK_CONNECT, PortId,
-                      TransactionId)) {
-        WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
-                  PortId, TransactionId,
-                  APPLE_BCM_WIFI_WDI_TASK_ALREADY_ACTIVE, STATUS_DEVICE_BUSY);
-        return;
-    }
-
-    status = WdiQueueWork(Context, WDI_TASK_CONNECT, NULL, ops, opCount);
-    if (!NT_SUCCESS(status)) {
-        (VOID)WdiTaskRelease(Context, &wdi->ConnectTask, 0);
-        WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
-                  PortId, TransactionId,
-                  APPLE_BCM_WIFI_WDI_FIRMWARE_COMMAND_FAILED, status);
-        return;
-    }
-
-    WDI_LOG(DPFLTR_INFO_LEVEL,
-            "connect started: %u-byte SSID, bssid-specified=%d, %zu firmware "
-            "ops\n", wdi->ConnectSsidLength, haveBssid, opCount);
     WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
                           TransactionId, NDIS_STATUS_SUCCESS);
 }
@@ -1289,7 +1537,7 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 
     status = WdiQueueWork(Context, WDI_SET_ADD_CIPHER_KEYS, NULL, ops,
-                          opCount);
+                          opCount, NULL);
     if (!NT_SUCCESS(status)) {
         WdiRefuse(Context, Request, WDI_SET_ADD_CIPHER_KEYS, Buffer,
                   OutputLength, PortId, TransactionId,
@@ -1305,14 +1553,48 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
 static VOID
 WdiHandleDisconnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
-                    PVOID Buffer, UINT OutputLength, UINT16 PortId,
-                    UINT32 TransactionId)
+                    PVOID Buffer, UINT InputLength, UINT OutputLength,
+                    UINT16 PortId, UINT32 TransactionId)
 {
     struct apple_bcm_wifi_iovar_op op;
+    WDI_TASK_DISCONNECT_PARAMETERS parsed;
+    TLV_CONTEXT tlv;
+    NDIS_STATUS ndisStatus;
     NTSTATUS status;
+    const uint8_t *bssid = Context->Wdi.ConnectBssid;
+    uint16_t reason = APPLE_BCM_WIFI_REASON_DEAUTH_LEAVING;
+
+    /*
+     * The REAL peer and reason (0.74.0.0, wiring audit W4-6):
+     * WDI_TASK_DISCONNECT carries both (WDI_DISCONNECT_PARAMETERS:
+     * MacAddress + Disassociation80211Reason, TlvGenerated_.hpp:1647-1657),
+     * and brcmf_cfg80211_disconnect() sends exactly those in the
+     * brcmf_scb_val_le (cfg80211.c:2386-2390). A parse failure falls back
+     * to the cached connect BSSID and reason 3 (DEAUTH_LEAVING) rather than
+     * refusing: a refused disconnect strands the stack associated, which is
+     * strictly worse than a deauth with a default reason.
+     */
+    RtlZeroMemory(&parsed, sizeof(parsed));
+    WdiMakeTlvContext(Context, &tlv);
+    ndisStatus = ParseWdiTaskDisconnect(
+        (ULONG)(InputLength - sizeof(WDI_MESSAGE_HEADER)),
+        (UINT8 const *)Buffer + sizeof(WDI_MESSAGE_HEADER), &tlv, &parsed);
+    if (ndisStatus == NDIS_STATUS_SUCCESS) {
+        bssid = parsed.DisconnectParameters.MacAddress.Address;
+        reason = parsed.DisconnectParameters.Disassociation80211Reason;
+        if (reason == 0)
+            reason = APPLE_BCM_WIFI_REASON_DEAUTH_LEAVING;
+    } else {
+        WDI_LOG(DPFLTR_WARNING_LEVEL,
+                "ParseWdiTaskDisconnect failed 0x%08lx; disconnecting the "
+                "cached connect target with reason 3 instead of refusing\n",
+                (ULONG)ndisStatus);
+    }
 
     RtlZeroMemory(&op, sizeof(op));
-    AppleBcmWifiBuildDisconnectOp(&op);
+    AppleBcmWifiBuildDisconnectOpEx(&op, bssid, reason);
+    if (ndisStatus == NDIS_STATUS_SUCCESS)
+        CleanupParsedWdiTaskDisconnect(&parsed);
 
     if (!WdiTaskClaim(Context, &Context->Wdi.ConnectTask, WDI_TASK_DISCONNECT,
                       PortId, TransactionId)) {
@@ -1322,7 +1604,7 @@ WdiHandleDisconnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         return;
     }
 
-    status = WdiQueueWork(Context, WDI_TASK_DISCONNECT, NULL, &op, 1);
+    status = WdiQueueWork(Context, WDI_TASK_DISCONNECT, NULL, &op, 1, NULL);
     if (!NT_SUCCESS(status)) {
         (VOID)WdiTaskRelease(Context, &Context->Wdi.ConnectTask, 0);
         WdiRefuse(Context, Request, WDI_TASK_DISCONNECT, Buffer, OutputLength,
@@ -1349,8 +1631,13 @@ WdiHandleDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     struct apple_bcm_wifi_iovar_op op;
     NTSTATUS status;
 
+    /* The reset's disassoc names the peer we actually hold (the cached
+     * connect BSSID -- all-zero when there was never a connect, which is
+     * the legacy wildcard form) with the DEAUTH_LEAVING reason, per
+     * brcmf_scb_val_le (cfg80211.c:2386-2390). */
     RtlZeroMemory(&op, sizeof(op));
-    AppleBcmWifiBuildDisconnectOp(&op);
+    AppleBcmWifiBuildDisconnectOpEx(&op, Context->Wdi.ConnectBssid,
+                                    APPLE_BCM_WIFI_REASON_DEAUTH_LEAVING);
 
     /*
      * Abandon any outstanding connect or disconnect first: after a reset
@@ -1369,7 +1656,8 @@ WdiHandleDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         return;
     }
 
-    status = WdiQueueWork(Context, WDI_TASK_DOT11_RESET, NULL, &op, 1);
+    status = WdiQueueWork(Context, WDI_TASK_DOT11_RESET, NULL, &op, 1,
+                          NULL);
     if (!NT_SUCCESS(status)) {
         (VOID)WdiTaskRelease(Context, &Context->Wdi.ConnectTask,
                              WDI_TASK_DOT11_RESET);
@@ -1384,9 +1672,109 @@ WdiHandleDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
 }
 
 /*
+ * WDI_ABORT_TASK (0.74.0.0, wiring audit W4-6): the stack cancelling an
+ * outstanding task -- in this driver's command surface, that can only
+ * usefully be the scan. The real firmware abort is the request==NULL
+ * scan-params body sent as direct BRCMF_C_SCAN (brcmf_notify_escan_complete's
+ * fw_abort arm, cfg80211.c:869-878), built by AppleBcmWifiBuildScanAbort()
+ * in the NEGOTIATED scan version; there was no abort caller at all before
+ * this. The aborted scan's own SCAN_COMPLETE M4 arrives via the ABORT-status
+ * ESCAN_RESULT event (or is forced by the work item if the command fails);
+ * this message's OWN completion is just its M3.
+ */
+static VOID
+WdiHandleAbortTask(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
+                   PVOID Buffer, UINT InputLength, UINT OutputLength,
+                   UINT16 PortId, UINT32 TransactionId)
+{
+    WDI_TASK_ABORT_PARAMETERS parsed;
+    struct apple_bcm_wifi_iovar_op op;
+    TLV_CONTEXT tlv;
+    NDIS_STATUS ndisStatus;
+    NTSTATUS status;
+    uint32_t scanVersion = WdiScanVersion(Context);
+    UINT32 originalTransaction = 0;
+    size_t abortLength;
+    BOOLEAN scanOutstanding;
+    KIRQL irql;
+
+    RtlZeroMemory(&parsed, sizeof(parsed));
+    WdiMakeTlvContext(Context, &tlv);
+    ndisStatus = ParseWdiAbortTask(
+        (ULONG)(InputLength - sizeof(WDI_MESSAGE_HEADER)),
+        (UINT8 const *)Buffer + sizeof(WDI_MESSAGE_HEADER), &tlv, &parsed);
+    if (ndisStatus != NDIS_STATUS_SUCCESS) {
+        WdiRefuse(Context, Request, WDI_ABORT_TASK, Buffer, OutputLength,
+                  PortId, TransactionId, APPLE_BCM_WIFI_WDI_TLV_PARSE_FAILED,
+                  STATUS_INVALID_PARAMETER);
+        return;
+    }
+    originalTransaction = parsed.CancelParameters.OriginalTransactionId;
+    CleanupParsedWdiAbortTask(&parsed);
+
+    KeAcquireSpinLock(&Context->WdiLock, &irql);
+    scanOutstanding =
+        (BOOLEAN)(Context->Wdi.ScanTask.MessageId == WDI_TASK_SCAN &&
+                  Context->Wdi.ScanTask.TransactionId == originalTransaction);
+    KeReleaseSpinLock(&Context->WdiLock, irql);
+
+    if (!scanOutstanding) {
+        /*
+         * Nothing matching is outstanding: the task already completed (its
+         * M4 is on the wire or long gone), or it is the connect family,
+         * whose firmware sequence has no cancel short of a disassoc the
+         * stack did not ask for. Either way a header-only success is the
+         * honest answer -- cancellation of a finished task is a no-op --
+         * and the log names what was declined.
+         */
+        WDI_LOG(DPFLTR_INFO_LEVEL,
+                "abort for transaction %lu matches no outstanding scan task; "
+                "completing as a no-op\n", originalTransaction);
+        WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
+                              TransactionId, NDIS_STATUS_SUCCESS);
+        return;
+    }
+
+    RtlZeroMemory(&op, sizeof(op));
+    abortLength = AppleBcmWifiBuildScanAbort(scanVersion, op.payload,
+                                             sizeof(op.payload));
+    if (abortLength == 0) {
+        WdiRefuse(Context, Request, WDI_ABORT_TASK, Buffer, OutputLength,
+                  PortId, TransactionId,
+                  APPLE_BCM_WIFI_WDI_UNSUPPORTED_PARAMETERS,
+                  STATUS_INVALID_PARAMETER);
+        return;
+    }
+    op.command = APPLE_BCM_WIFI_C_SCAN;
+    op.payload_length = (uint16_t)abortLength;
+
+    status = WdiQueueWork(Context, WDI_ABORT_TASK, NULL, &op, 1, NULL);
+    if (!NT_SUCCESS(status)) {
+        WdiRefuse(Context, Request, WDI_ABORT_TASK, Buffer, OutputLength,
+                  PortId, TransactionId,
+                  APPLE_BCM_WIFI_WDI_FIRMWARE_COMMAND_FAILED, status);
+        return;
+    }
+
+    WDI_LOG(DPFLTR_INFO_LEVEL,
+            "scan abort queued (scan version %lu, %Iu-byte params body) for "
+            "transaction %lu\n", scanVersion, abortLength,
+            originalTransaction);
+    WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
+                          TransactionId, NDIS_STATUS_SUCCESS);
+}
+
+/*
  * SET_RADIO_STATE carries the software radio state only; the hardware kill
  * switch is reported through capabilities. There is no firmware contact here,
- * so it completes inline.
+ * so it completes inline -- with BOTH the M3 request completion AND the M4
+ * completion INDICATION. WiFiCx runs SET_RADIO_STATE as the first TASK of its
+ * post-adapter init sequence and serializes on it: a task's M3 alone does not
+ * finish it, WiFiCx pends adapter bring-up until it receives
+ * WDI_INDICATION_SET_RADIO_STATE_COMPLETE carrying the task's (M1) transaction
+ * id (Microsoft WiFiCx sample, TransitionTraits<WDI_TASK_SET_RADIO_STATE>).
+ * Omitting the M4 is why the adapter registered (NetCfgInstanceId / "Wi-Fi")
+ * but never went operational and WlanSvc never enumerated the interface.
  */
 static VOID
 WdiHandleSetRadioState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
@@ -1416,6 +1804,11 @@ WdiHandleSetRadioState(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
                           TransactionId, NDIS_STATUS_SUCCESS);
+    /* M4: the task-completion indication WiFiCx blocks the init sequence on.
+     * Header-only, carrying the M1 transaction id (see the note above). */
+    (VOID)WdiIndicateHeaderOnly(Context, WDI_INDICATION_SET_RADIO_STATE_COMPLETE,
+                                PortId, TransactionId, NDIS_STATUS_SUCCESS);
+    /* The unsolicited radio-status update reflects the new software state. */
     (VOID)WdiIndicateHeaderOnly(Context, WDI_INDICATION_RADIO_STATUS, PortId,
                                 WDI_TRANSACTION_ID_UNSOLICIT,
                                 NDIS_STATUS_SUCCESS);
@@ -1480,6 +1873,7 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     deviceCapabilities.SAEAuthenticationSupported = FALSE;
     status = WifiDeviceSetDeviceCapabilities(Context->Device,
                                              &deviceCapabilities);
+    Context->StartTelemetry.device_caps_status = (int32_t)status;
     if (!NT_SUCCESS(status)) {
         WDI_LOG(DPFLTR_ERROR_LEVEL,
                 "WifiDeviceSetDeviceCapabilities failed 0x%08lx\n", status);
@@ -1509,14 +1903,362 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     stationCapabilities.MulticastDataAlgorithmsList = multicastAlgorithms;
     status = WifiDeviceSetStationCapabilities(Context->Device,
                                               &stationCapabilities);
+    Context->StartTelemetry.station_caps_status = (int32_t)status;
     if (!NT_SUCCESS(status)) {
         WDI_LOG(DPFLTR_ERROR_LEVEL,
                 "WifiDeviceSetStationCapabilities failed 0x%08lx\n", status);
     }
 
-    WDI_LOG(DPFLTR_WARNING_LEVEL, "%s",
-            "band and PHY capabilities are NOT published; if the stack "
-            "declines to scan, that omission is the first thing to check\n");
+    WDI_LOG(DPFLTR_INFO_LEVEL, "%s",
+            "device and station capabilities published; band and PHY "
+            "capabilities follow once the firmware is up and can be ASKED "
+            "for them (AppleBcmWifiWdiPublishRadioCapabilities)\n");
+}
+
+/* ==========================================================================
+ * Band and PHY capability publication -- the measured half (0.74.0.0).
+ *
+ * WHY THIS EXISTS NOW. Through 0.73 this driver deliberately published no
+ * band or PHY capabilities, on the sound principle that a fabricated channel
+ * table is worse than an absent one -- and its own warning log named the
+ * consequence: "if the stack declines to scan, that omission is the first
+ * thing to check". 0.71 fixed the transport, the devnode completes bring-up,
+ * and Windows surfaces no Wi-Fi interface: the omission is now the leading
+ * suspect, and the fix is NOT to invent the tables -- it is to ask the chip.
+ * Everything published here is measured by AppleBcmWifiHwQueryRadioCapabilities
+ * the way brcmf_setup_wiphybands() measures it; zero measured channels
+ * publishes nothing at all.
+ * ========================================================================== */
+
+/* IEEE 802.11 Annex E channel-to-center-frequency arithmetic, per band.
+ * These are the standard's own defining equations, not a per-chip table:
+ * 2.4 GHz ch N = 2407 + 5N MHz (ch 14 = 2484), 5 GHz = 5000 + 5N,
+ * 6 GHz = 5950 + 5N (ch 2 = 5935). */
+static UINT32
+WdiChannelCenterMhz(uint8_t Band, uint8_t Channel)
+{
+    switch (Band) {
+    case APPLE_BCM_WIFI_BAND_2GHZ:
+        return Channel == 14u ? 2484u : 2407u + 5u * (UINT32)Channel;
+    case APPLE_BCM_WIFI_BAND_5GHZ:
+        return 5000u + 5u * (UINT32)Channel;
+    case APPLE_BCM_WIFI_BAND_6GHZ:
+        return Channel == 2u ? 5935u : 5950u + 5u * (UINT32)Channel;
+    default:
+        return 0;
+    }
+}
+
+/* Band index 0/1/2 = 2.4/5/6 GHz in the context's backing arrays. */
+static int
+WdiBandIndex(uint8_t Band)
+{
+    switch (Band) {
+    case APPLE_BCM_WIFI_BAND_2GHZ:
+        return 0;
+    case APPLE_BCM_WIFI_BAND_5GHZ:
+        return 1;
+    case APPLE_BCM_WIFI_BAND_6GHZ:
+        return 2;
+    default:
+        return -1;
+    }
+}
+
+/* One WIFI_PHY_INFO with the standard legacy rate table for that PHY.
+ * Values are in the 0.5 Mb/s units WDI_DATA_RATE_ENTRY carries; the sets
+ * are 802.11's own mandatory tables, the same __wl_rates split the
+ * reference installs per band (cfg80211.c __wl_rates / __wl_rates_a). */
+static VOID
+WdiFillPhyInfo(WIFI_PHY_INFO *Phy, WDI_PHY_TYPE PhyType)
+{
+    /* 1, 2, 5.5, 11 Mb/s. */
+    static const UINT16 kRatesB[] = { 2, 4, 11, 22 };
+    /* 6, 9, 12, 18, 24, 36, 48, 54 Mb/s. */
+    static const UINT16 kRatesOfdm[] = { 12, 18, 24, 36, 48, 72, 96, 108 };
+    const UINT16 *rates = NULL;
+    SIZE_T count = 0;
+    SIZE_T i;
+
+    RtlZeroMemory(Phy, sizeof(*Phy));
+    Phy->PhyType = PhyType;
+    switch (PhyType) {
+    case WDI_PHY_TYPE_HRDSSS:
+        rates = kRatesB;
+        count = RTL_NUMBER_OF(kRatesB);
+        break;
+    case WDI_PHY_TYPE_ERP:
+    case WDI_PHY_TYPE_OFDM:
+        rates = kRatesOfdm;
+        count = RTL_NUMBER_OF(kRatesOfdm);
+        break;
+    default:
+        /*
+         * HT/VHT/HE (0.80.0.0). The flag came true: an EMPTY per-PHY rate list
+         * is what wedged WlanSvc enumeration. WiFiCx builds the mandatory
+         * native-802.11 dot11 adapter attributes from each WIFI_PHY_INFO's rate
+         * list, and NDIS rejects the adapter at MiniportInitialize when a
+         * published PHY has zero rates -- a SILENT failure that consumes the
+         * first WDI command (SET_ADAPTER_CONFIGURATION) and then goes quiet, so
+         * no interface ever surfaces. Deriving the real per-MCS rates from the
+         * chip is still not done; publish the 802.11 OFDM mandatory set, which
+         * every HT/VHT/HE radio genuinely tx/rx's. The Microsoft WiFiCx sample
+         * does exactly this -- placeholder legacy rates even for HE/EHT -- for
+         * the same reason. NOT an invention: 6..54 Mb/s are real supported rates.
+         */
+        rates = kRatesOfdm;
+        count = RTL_NUMBER_OF(kRatesOfdm);
+        break;
+    }
+    Phy->NumberDataRateEntries = count;
+    for (i = 0; i < count && i < WDI_MAX_DATA_RATE_ENTRIES; i++) {
+        Phy->DataRateList[i].DataRateFlag =
+            (UINT8)(WDI_DATA_RATE_RX_RATE | WDI_DATA_RATE_TX_RATE);
+        Phy->DataRateList[i].DataRateValue = rates[i];
+    }
+}
+
+VOID
+AppleBcmWifiWdiPublishRadioCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    static const WDI_BAND_ID kBandIds[3] = { WDI_BAND_ID_2400,
+                                             WDI_BAND_ID_5000,
+                                             WDI_BAND_ID_6000 };
+    struct apple_bcm_wifi_radio_caps *caps;
+    ULONG channelCounts[3] = { 0, 0, 0 };
+    ULONG widthCounts[3] = { 0, 0, 0 };
+    ULONG phyTypeCounts[3] = { 0, 0, 0 };
+    WIFI_BAND_CAPABILITIES bandCapabilities;
+    WIFI_PHY_CAPABILITIES phyCapabilities;
+    ULONG bandCount = 0;
+    ULONG phyCount = 0;
+    BOOLEAN haveHt;
+    BOOLEAN haveVht;
+    BOOLEAN haveHe;
+    uint32_t i;
+    int bandIndex;
+    NTSTATUS status;
+
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    /* Sentinels: "never called / never published" must be distinguishable
+     * from a published zero-status record. */
+    Context->StartTelemetry.band_caps_status =
+        (int32_t)STATUS_DEVICE_NOT_READY;
+    Context->StartTelemetry.phy_caps_status = (int32_t)STATUS_DEVICE_NOT_READY;
+
+    caps = (struct apple_bcm_wifi_radio_caps *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*caps), APPLE_BCM_WIFI_POOL_TAG);
+    if (caps == NULL) {
+        WDI_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                "no pool for the radio-capability query; band/PHY "
+                "capabilities are NOT published\n");
+        return;
+    }
+
+    status = AppleBcmWifiHwQueryRadioCapabilities(Context, caps);
+    if (!NT_SUCCESS(status) || caps->ChanspecCount == 0) {
+        WDI_LOG(DPFLTR_ERROR_LEVEL,
+                "radio-capability query yielded no usable channel list "
+                "(0x%08lx, %lu decoded); band/PHY capabilities are NOT "
+                "published -- fail-closed, nothing invented. WlanSvc may "
+                "decline to surface the interface over this\n",
+                status, caps->ChanspecCount);
+        ExFreePoolWithTag(caps, APPLE_BCM_WIFI_POOL_TAG);
+        return;
+    }
+
+    haveHt = (BOOLEAN)((caps->ProbeState & APPLE_BCM_WIFI_PHY_PROBE_NMODE_ON)
+                       != 0);
+    haveVht =
+        (BOOLEAN)((caps->ProbeState & APPLE_BCM_WIFI_PHY_PROBE_VHTMODE_ON)
+                  != 0);
+    haveHe = (BOOLEAN)((caps->ProbeState & APPLE_BCM_WIFI_PHY_PROBE_HE_ON)
+                       != 0);
+
+    RtlZeroMemory(Context->BandChannels, sizeof(Context->BandChannels));
+    RtlZeroMemory(Context->BandChannelWidths,
+                  sizeof(Context->BandChannelWidths));
+    RtlZeroMemory(Context->BandPhyTypes, sizeof(Context->BandPhyTypes));
+    RtlZeroMemory(Context->BandInfo, sizeof(Context->BandInfo));
+    RtlZeroMemory(Context->PhyInfo, sizeof(Context->PhyInfo));
+
+    /*
+     * Walk the measured chanspec list once: 20 MHz entries name the valid
+     * control channels (the mapping entries WiFiCx wants); every decoded
+     * width joins that band's channel-width list. This is precisely the
+     * derivation brcmf_construct_chaninfo() performs onto wiphy channels
+     * (cfg80211.c:7028-7112), minus nothing and plus nothing.
+     */
+    for (i = 0; i < caps->ChanspecCount; i++) {
+        const struct apple_bcm_wifi_chanspec *entry = &caps->Chanspecs[i];
+        ULONG j;
+
+        bandIndex = WdiBandIndex(entry->band);
+        if (bandIndex < 0)
+            continue;
+        if (entry->width_mhz != 0) {
+            for (j = 0; j < widthCounts[bandIndex]; j++) {
+                if (Context->BandChannelWidths[bandIndex][j] ==
+                    entry->width_mhz)
+                    break;
+            }
+            if (j == widthCounts[bandIndex] &&
+                widthCounts[bandIndex] <
+                    RTL_NUMBER_OF(Context->BandChannelWidths[0]))
+                Context->BandChannelWidths[bandIndex][widthCounts[bandIndex]++] =
+                    entry->width_mhz;
+        }
+        if (entry->width_mhz != 20u)
+            continue;
+        for (j = 0; j < channelCounts[bandIndex]; j++) {
+            if (Context->BandChannels[bandIndex][j].ChannelNumber ==
+                entry->channel)
+                break;
+        }
+        if (j < channelCounts[bandIndex] ||
+            channelCounts[bandIndex] >=
+                RTL_NUMBER_OF(Context->BandChannels[0]))
+            continue;
+        Context->BandChannels[bandIndex][channelCounts[bandIndex]]
+            .ChannelNumber = entry->channel;
+        Context->BandChannels[bandIndex][channelCounts[bandIndex]]
+            .ChannelCenterFrequency =
+            WdiChannelCenterMhz(entry->band, entry->channel);
+        channelCounts[bandIndex]++;
+    }
+
+    Context->StartTelemetry.chanspec_2g = channelCounts[0];
+    Context->StartTelemetry.chanspec_5g = channelCounts[1];
+    Context->StartTelemetry.chanspec_6g = channelCounts[2];
+
+    /* Per-band PHY types, from what the firmware itself claimed. The legacy
+     * types are definitional (2.4 GHz radios do 11b/11g; 5 GHz radios do
+     * 11a); HT/VHT/HE appear only when their probes answered non-zero. A
+     * 6 GHz band without a confirmed HE probe is DROPPED outright -- 6 GHz
+     * operation below 11ax does not exist, so publishing the band without
+     * the PHY would be a claim about neither. */
+    for (bandIndex = 0; bandIndex < 3; bandIndex++) {
+        WDI_PHY_TYPE *types = Context->BandPhyTypes[bandIndex];
+        ULONG n = 0;
+
+        if (channelCounts[bandIndex] == 0)
+            continue;
+        if (bandIndex == 0) {
+            types[n++] = WDI_PHY_TYPE_HRDSSS;
+            types[n++] = WDI_PHY_TYPE_ERP;
+        } else {
+            types[n++] = WDI_PHY_TYPE_OFDM;
+        }
+        if (bandIndex != 2 && haveHt)
+            types[n++] = WDI_PHY_TYPE_HT;
+        if (bandIndex == 1 && haveVht)
+            types[n++] = WDI_PHY_TYPE_VHT;
+        if (haveHe)
+            types[n++] = WDI_PHY_TYPE_HE;
+        if (bandIndex == 2) {
+            if (!haveHe) {
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "firmware reports %lu 6 GHz channels but the he "
+                        "probe did not confirm 11ax; dropping the 6 GHz "
+                        "band rather than publishing it without a PHY\n",
+                        channelCounts[2]);
+                channelCounts[2] = 0;
+                continue;
+            }
+            /* 6 GHz is HE-only: the legacy OFDM entry added above does not
+             * apply there. */
+            types[0] = WDI_PHY_TYPE_HE;
+            n = 1;
+        }
+        phyTypeCounts[bandIndex] = n;
+    }
+
+    for (bandIndex = 0; bandIndex < 3; bandIndex++) {
+        WIFI_BAND_INFO *info;
+
+        if (channelCounts[bandIndex] == 0)
+            continue;
+        info = &Context->BandInfo[bandCount];
+        info->BandID = kBandIds[bandIndex];
+        info->BandState = TRUE;
+        info->NumValidPhyTypes = phyTypeCounts[bandIndex];
+        info->ValidPhyTypeList = Context->BandPhyTypes[bandIndex];
+        info->NumValidChannelTypes = channelCounts[bandIndex];
+        info->ValidChannelTypes = Context->BandChannels[bandIndex];
+        info->NumChannelWidths = widthCounts[bandIndex];
+        info->ChannelWidthList = Context->BandChannelWidths[bandIndex];
+        bandCount++;
+    }
+
+    /* The PHY list is the union of every band's published types, one
+     * WIFI_PHY_INFO each. */
+    {
+        WDI_PHY_TYPE published[8];
+        ULONG publishedCount = 0;
+        ULONG b, t, k;
+
+        for (b = 0; b < 3; b++) {
+            if (channelCounts[b] == 0)
+                continue;
+            for (t = 0; t < phyTypeCounts[b]; t++) {
+                for (k = 0; k < publishedCount; k++) {
+                    if (published[k] == Context->BandPhyTypes[b][t])
+                        break;
+                }
+                if (k == publishedCount &&
+                    publishedCount < RTL_NUMBER_OF(published))
+                    published[publishedCount++] = Context->BandPhyTypes[b][t];
+            }
+        }
+        for (k = 0; k < publishedCount &&
+                    phyCount < RTL_NUMBER_OF(Context->PhyInfo);
+             k++) {
+            WdiFillPhyInfo(&Context->PhyInfo[phyCount], published[k]);
+            phyCount++;
+        }
+    }
+
+    if (bandCount == 0 || phyCount == 0) {
+        WDI_LOG(DPFLTR_ERROR_LEVEL, "%s",
+                "no publishable band survived the honesty filters; band/PHY "
+                "capabilities are NOT published\n");
+        ExFreePoolWithTag(caps, APPLE_BCM_WIFI_POOL_TAG);
+        return;
+    }
+
+    WIFI_BAND_CAPABILITIES_INIT(&bandCapabilities);
+    bandCapabilities.NumBands = bandCount;
+    bandCapabilities.BandInfoList = Context->BandInfo;
+    status = WifiDeviceSetBandCapabilities(Context->Device, &bandCapabilities);
+    Context->StartTelemetry.band_caps_status = (int32_t)status;
+    Context->StartTelemetry.bands_published =
+        NT_SUCCESS(status) ? bandCount : 0;
+    if (!NT_SUCCESS(status)) {
+        WDI_LOG(DPFLTR_ERROR_LEVEL,
+                "WifiDeviceSetBandCapabilities failed 0x%08lx\n", status);
+    }
+
+    WIFI_PHY_CAPABILITIES_INIT(&phyCapabilities);
+    phyCapabilities.NumPhyTypes = phyCount;
+    phyCapabilities.PhyInfoList = Context->PhyInfo;
+    status = WifiDeviceSetPhyCapabilities(Context->Device, &phyCapabilities);
+    Context->StartTelemetry.phy_caps_status = (int32_t)status;
+    Context->StartTelemetry.phys_published = NT_SUCCESS(status) ? phyCount : 0;
+    if (!NT_SUCCESS(status)) {
+        WDI_LOG(DPFLTR_ERROR_LEVEL,
+                "WifiDeviceSetPhyCapabilities failed 0x%08lx\n", status);
+    }
+
+    WDI_LOG(DPFLTR_INFO_LEVEL,
+            "band/PHY capabilities published from the chip: %lu band(s) "
+            "(2.4 GHz %lu ch, 5 GHz %lu ch, 6 GHz %lu ch), %lu PHY type(s); "
+            "HT/VHT/HE rate tables deliberately empty (not yet derived from "
+            "the chip)\n",
+            bandCount, channelCounts[0], channelCounts[1], channelCounts[2],
+            phyCount);
+
+    ExFreePoolWithTag(caps, APPLE_BCM_WIFI_POOL_TAG);
 }
 
 NTSTATUS
@@ -1577,6 +2319,19 @@ AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request)
     name = AppleBcmWifiWdiMessageName(messageId);
     wdi->CommandsSeen++;
 
+    /*
+     * WDI trace (v52): record the command sequence WiFiCx drives so a stalled
+     * post-adapter bring-up names the offending command. In-memory only here --
+     * this can run at DISPATCH_LEVEL -- the passive poll timer persists it when
+     * WdiTraceDirty is set. IndicationsSent/CommandsRefused are the running
+     * totals; the ledger keeps the first message ids in order.
+     */
+    if (wdi->CommandsSeen <= RTL_NUMBER_OF(context->StartTelemetry.wdi_ledger))
+        context->StartTelemetry.wdi_ledger[wdi->CommandsSeen - 1] = messageId;
+    context->StartTelemetry.wdi_commands_seen = wdi->CommandsSeen;
+    context->StartTelemetry.wdi_indications_sent = wdi->IndicationsSent;
+    (VOID)InterlockedExchange(&context->WdiTraceDirty, 1);
+
     WDI_LOG(DPFLTR_INFO_LEVEL,
             "command %s (id=%u) in=%u out=%u firmware-ready=%d\n",
             name != NULL ? name : "unrecognized", messageId, inputLength,
@@ -1616,6 +2371,7 @@ AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request)
     case WDI_TASK_CONNECT:
     case WDI_TASK_DISCONNECT:
     case WDI_TASK_DOT11_RESET:
+    case WDI_ABORT_TASK:
         if (!context->FirmwareReady) {
             WdiRefuse(context, Request, messageId, buffer, outputLength, portId,
                       transactionId, APPLE_BCM_WIFI_WDI_FIRMWARE_NOT_READY,
@@ -1644,13 +2400,18 @@ AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request)
         return;
 
     case WDI_TASK_DISCONNECT:
-        WdiHandleDisconnect(context, Request, buffer, outputLength, portId,
-                            transactionId);
+        WdiHandleDisconnect(context, Request, buffer, inputLength,
+                            outputLength, portId, transactionId);
         return;
 
     case WDI_TASK_DOT11_RESET:
         WdiHandleDot11Reset(context, Request, buffer, outputLength, portId,
                             transactionId);
+        return;
+
+    case WDI_ABORT_TASK:
+        WdiHandleAbortTask(context, Request, buffer, inputLength,
+                           outputLength, portId, transactionId);
         return;
 
     case WDI_TASK_SET_RADIO_STATE:
@@ -1664,6 +2425,18 @@ AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request)
          * advisory for this device (link-quality bar map, PLDR support,
          * optional configured MAC). Accepting it with a success header is what
          * lets initialization proceed; there is nothing to program.
+         */
+        WdiCompleteHeaderOnly(context, Request, buffer, outputLength, portId,
+                              transactionId, NDIS_STATUS_SUCCESS);
+        return;
+
+    case WDI_SET_LOCATION_PRIVACY:
+        /*
+         * Location-privacy state (0.83.0.0). WlanSvc sends this during init and
+         * before scanning; there is nothing to program in this firmware, so
+         * accept it with a success header. Refusing it (the old default) was
+         * benign -- WiFiCx tolerated it -- but a clean acknowledgement keeps the
+         * init/scan path free of avoidable refusals.
          */
         WdiCompleteHeaderOnly(context, Request, buffer, outputLength, portId,
                               transactionId, NDIS_STATUS_SUCCESS);

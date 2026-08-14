@@ -28,7 +28,32 @@ enum ntasi_agx_buffer_backing_status {
     NTASI_AGX_BUFFER_BACKING_ERR_ARGUMENT = -1,
     NTASI_AGX_BUFFER_BACKING_ERR_RANGE = -2,
     NTASI_AGX_BUFFER_BACKING_ERR_OVERLAP = -3,
+    NTASI_AGX_BUFFER_BACKING_ERR_STATE = -4,
 };
+
+/* Transactional form of Linux Asahi's once-per-render Buffer::increment(). */
+enum ntasi_agx_buffer_counter_txn_state {
+    NTASI_AGX_BUFFER_COUNTER_EMPTY = 0,
+    NTASI_AGX_BUFFER_COUNTER_STAGED = 1,
+    NTASI_AGX_BUFFER_COUNTER_COMMITTED = 2,
+};
+
+struct ntasi_agx_buffer_counter_txn {
+    uint32_t state;
+    uint32_t amount;
+};
+
+void ntasi_agx_buffer_counter_txn_init(
+    struct ntasi_agx_buffer_counter_txn *txn);
+uint32_t ntasi_agx_buffer_counter_read(const uint8_t *counter);
+int ntasi_agx_buffer_counter_stage(
+    uint8_t *counter, size_t size, uint32_t render_count,
+    struct ntasi_agx_buffer_counter_txn *txn);
+int ntasi_agx_buffer_counter_rollback(
+    uint8_t *counter, size_t size,
+    struct ntasi_agx_buffer_counter_txn *txn);
+int ntasi_agx_buffer_counter_commit(
+    struct ntasi_agx_buffer_counter_txn *txn);
 
 struct ntasi_agx_g14x_buffer_backing_config {
     uint64_t page_list;

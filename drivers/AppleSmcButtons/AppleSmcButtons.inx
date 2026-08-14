@@ -1,0 +1,103 @@
+; SPDX-License-Identifier: GPL-2.0-only OR MIT
+
+[Version]
+Signature = "$WINDOWS NT$"
+Class = System
+ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider = %ProviderName%
+; 0.1.0.0 (2026-08-14): first package.  THE HARDWARE-FACING PATH HAS NEVER RUN.
+;
+; What IS established, entirely from host-side sources:
+;   - The J414s power button is the Touch ID key, and the SMC reports it to the
+;     AP as an RTKit NOTIFICATION on its command endpoint -- not as an ACPI
+;     fixed-feature button (the platform is ACPI hardware-reduced: mu FADT sets
+;     EFI_ACPI_6_4_HW_REDUCED_ACPI) and not as a wired GPIO ACPI can see.
+;     Reference: linux-asahi drivers/input/misc/macsmc-input.c --
+;       SMC_EV_BTN 0x7201, BTN_TOUCHID 0x06, state in bit 0; and
+;     drivers/mfd/macsmc.c -- notifications are gated behind writing the "NTAP"
+;     flag key, and the power button is detected by the presence of key "bHLD"
+;     (u32, bit 0 = held).  The 32-bit event word is the SMC notification VALUE
+;     field (SMC_RESULT_VALUE, bits 63:32) that the transport owner already
+;     exposes as last_notification (drivers/AppleSmc).
+;   - The Windows side is the OS's own contract: a HID Generic Desktop System
+;     Control collection (usage 0x80) reporting System Power Down (0x81) is
+;     consumed by the power manager, which then applies the user's power-button
+;     policy.  Published through VHF, this tree's only HID mechanism
+;     (drivers/AppleMtpHid, drivers/AppleLidAngle).
+;   - The decode (AppleSmcButtonsCore) and the collection (AppleSmcButtonsHidCore)
+;     are host-tested (tests/run-host-tests.sh).
+;
+; What is NOT established, and what this package exists to find out:
+;   - That the transport owner delivers button notifications at all.  Today this
+;     driver reads the "bHLD" key each poll via IOCTL_APPLE_SMC_READ_KEY on the
+;     AppleSmc (NTAS0032) diagnostic surface; that read is authoritative for the
+;     pressed state AND drains the mailbox.  Two owner-side prerequisites are
+;     described in README.md: enabling notifications (write NTAP=1) is required
+;     only for the event-driven path, and the shipping AppleSmcGpio (NTAS0052)
+;     transport must serve its diagnostic surface ahead of GpioClx (the same
+;     blocker AppleSmcBattery documents) before this driver can reach it there.
+;
+; ACPI\NTAS0054 is \_SB.PBTN, a resource-less companion devnode with an EMPTY
+; _CRS: the SMC ASC and SRAM windows belong exclusively to \_SB.SMCG
+; (NTAS0052).  This driver reaches the SMC through that devnode's
+; GUID_DEVINTERFACE_APPLE_SMC interface instead of mapping anything itself.
+; The devnode is published by AcpiPlatformDxe only when the Mu build carries
+; NTASI_ENABLE_POWER_BUTTON=1; see README.md for the exact DSDT stanza.
+DriverVer = 08/14/2026,0.1.0.0
+CatalogFile = AppleSmcButtons.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleSmcButtons.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Models,NT$ARCH$.10.0...26100
+
+[Models.NT$ARCH$.10.0...26100]
+%AppleSmcButtons.DeviceDesc% = AppleSmcButtons_Install, ACPI\NTAS0054
+
+[AppleSmcButtons_Install.NT]
+CopyFiles = DriverCopyFiles
+
+[AppleSmcButtons_Install.NT.HW]
+AddReg = AppleSmcButtons_VhfLowerFilter
+
+; The button is published as a HID collection through the Virtual HID
+; Framework, which is this repository's only HID exposure mechanism.
+[AppleSmcButtons_VhfLowerFilter]
+HKR,,"LowerFilters",0x00010000,"vhf"
+
+[DriverCopyFiles]
+AppleSmcButtons.sys
+
+[AppleSmcButtons_Install.NT.Services]
+AddService = AppleSmcButtons, %SPSVCINST_ASSOCSERVICE%, AppleSmcButtons_Service
+
+; Demand start, ErrorControl=NORMAL.  Not on any boot path: a devnode that
+; fails to start costs the power button and nothing else.
+[AppleSmcButtons_Service]
+DisplayName = %AppleSmcButtons.ServiceDesc%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\AppleSmcButtons.sys
+
+[AppleSmcButtons_Install.NT.Wdf]
+KmdfService = AppleSmcButtons, AppleSmcButtons_Wdf
+
+[AppleSmcButtons_Wdf]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName = "Aurora Silicon"
+ManufacturerName = "Aurora Silicon"
+DiskName = "Aurora Silicon Apple SMC power button driver"
+AppleSmcButtons.DeviceDesc = "Apple SMC power button"
+AppleSmcButtons.ServiceDesc = "Apple SMC power/lid button driver"

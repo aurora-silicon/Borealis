@@ -269,14 +269,27 @@ int agxw_page_table_shadow_owner_action(uint64_t existing_owner,
                                         uint32_t vm_references);
 
 /* Decide whether a level-2 UPDATE may publish its hardware twin as the
- * process root.  Rebuilding a different valid root is not an error: the table
- * transaction commits, while SetRootPageTable remains the sole operation
- * which moves a live process/ASID to that replacement. */
+ * process's latest desired root. Rebuilding a different valid root publishes
+ * that new desired identity, while SetRootPageTable remains the sole operation
+ * which moves each targeted live context/ASID to it. */
 int agxw_page_table_root_update_action(uint64_t existing_root,
                                        uint32_t existing_entries,
                                        uint64_t update_root,
                                        uint32_t update_entries,
-                                       uint32_t expected_entries);
+                                       uint32_t expected_entries,
+                                       uint8_t initial_update);
+
+/* Classify one retained, unbound table twin as an exact historical Segment-1
+ * SetRootPageTable identity. A formerly bound aperture page is accepted only
+ * when no live mapping overlaps the requested 16-KiB range and owner, page,
+ * generation and desired hardware root all still agree. */
+int agxw_page_table_historical_root_match(
+    uint32_t segment_id, uint64_t segment_offset,
+    uint8_t live_mapping_overlap, uint8_t shadow_in_use,
+    uint8_t shadow_prepared, uint8_t backing_bound,
+    uint64_t last_backing_page, uint64_t last_backing_generation,
+    uint8_t owner_matches, uint64_t hardware_root,
+    uint64_t desired_root);
 
 /* Classify one VM slot for a root-scoped FLUSH_TLB.  Any identity/backend
  * inconsistency escalates the complete request to an all-ASID invalidation;

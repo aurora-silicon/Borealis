@@ -39,6 +39,28 @@ enum ntasi_agx_event_drain_status {
     NTASI_AGX_EVENT_DRAIN_ERR_DECODE = -8,
 };
 
+/* A firmware TIMEOUT remains fatal unless a contiguous acquired sequence of
+ * reached Flags from the same exact live record ends in the timed-out pipe's
+ * Flag. WAIT covers an incomplete same-record sequence; MISMATCH is terminal
+ * evidence and must not receive a grace retry. */
+enum ntasi_agx_event_timeout_probe_result {
+    NTASI_AGX_EVENT_TIMEOUT_WAIT = 0,
+    NTASI_AGX_EVENT_TIMEOUT_SUPERSEDED = 1,
+    NTASI_AGX_EVENT_TIMEOUT_MISMATCH = 2,
+};
+
+/* Exact live-record identity used to interpret the entries following one
+ * TIMEOUT.  A render submission can arm more than one firmware pipe, and the
+ * corresponding Flag messages are allowed to arrive in either pipe order.
+ * The caller derives this shape from the current queue frontier; the Event
+ * decoder only accepts reached Flags from this immutable record. */
+struct ntasi_agx_event_timeout_sequence {
+    uint32_t target_stamp[NTASI_AGX_QUEUE_PIPE_COUNT];
+    uint8_t event_slot[NTASI_AGX_QUEUE_PIPE_COUNT];
+    uint8_t pipe_mask;
+    uint8_t timeout_pipe;
+};
+
 struct ntasi_agx_event_drain_buffer {
     uint8_t *data;
     size_t size;
@@ -145,5 +167,18 @@ int ntasi_agx_event_drain_match_completion(
     const struct ntasi_agx_event_drain_transaction *transaction,
     const struct ntasi_agx_event_completion_expectation *expectation,
     struct ntasi_agx_event_completion_match *match);
+
+/* Read-only proof for the narrow late-completion race.  `transaction` must
+ * own the current interpreted TIMEOUT head.  This never advances rptr and
+ * never treats a stamp alone as completion: a contiguous acquired sequence
+ * of same-record Flags must include the timed-out `event_slot`. */
+int ntasi_agx_event_drain_probe_timeout_sequence(
+    const struct ntasi_agx_ver *version,
+    const struct ntasi_agx_event_channel_live *live,
+    const struct ntasi_agx_event_drain_transaction *transaction,
+    const struct ntasi_agx_event_timeout_sequence *sequence,
+    enum ntasi_agx_event_timeout_probe_result *result,
+    uint32_t *observed_stamp, uint8_t *reached_pipe_mask,
+    uint32_t observed_pipe_stamp[NTASI_AGX_QUEUE_PIPE_COUNT]);
 
 #endif /* NTASI_AGX_EVENT_DRAIN_H */

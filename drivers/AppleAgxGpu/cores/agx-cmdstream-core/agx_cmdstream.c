@@ -20,8 +20,16 @@ static void put_u32le(uint8_t *p, uint32_t v)
 
 static void put_u64le(uint8_t *p, uint64_t v)
 {
-    put_u32le(p, (uint32_t)v);
-    put_u32le(p + 4, (uint32_t)(v >> 32));
+    volatile uint8_t *bytes = p;
+
+    bytes[0] = (uint8_t)v;
+    bytes[1] = (uint8_t)(v >> 8);
+    bytes[2] = (uint8_t)(v >> 16);
+    bytes[3] = (uint8_t)(v >> 24);
+    bytes[4] = (uint8_t)(v >> 32);
+    bytes[5] = (uint8_t)(v >> 40);
+    bytes[6] = (uint8_t)(v >> 48);
+    bytes[7] = (uint8_t)(v >> 56);
 }
 
 static uint32_t get_u32le(const uint8_t *p)

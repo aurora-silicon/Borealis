@@ -189,6 +189,29 @@ AppleBcmBtBuildCreateTransfer(APPLE_BCM_BT_CREATE_TRANSFER *Message,
                    (SyncRing ? APPLE_BCM_BT_TRANSFER_SYNC : 0u));
 }
 
+/*
+ * The two destroy messages, exactly as bcm4377_destroy_transfer_ring
+ * (hci_bcm4377.c:1110-1112) and bcm4377_destroy_completion_ring (:1020-1022)
+ * compose them: memset to zero, msg_type, ring_id, nothing else.
+ */
+void
+AppleBcmBtBuildDestroyTransfer(APPLE_BCM_BT_DESTROY_RING *Message,
+                               uint16_t RingId)
+{
+    memset(Message, 0, sizeof(*Message));
+    Message->MessageType = APPLE_BCM_BT_CONTROL_DESTROY_TRANSFER;
+    Message->RingId = RingId;
+}
+
+void
+AppleBcmBtBuildDestroyCompletion(APPLE_BCM_BT_DESTROY_RING *Message,
+                                 uint16_t RingId)
+{
+    memset(Message, 0, sizeof(*Message));
+    Message->MessageType = APPLE_BCM_BT_CONTROL_DESTROY_COMPLETION;
+    Message->RingId = RingId;
+}
+
 int
 AppleBcmBtClassifyPhysicalBars(size_t Count, size_t *Bar0Index,
                                size_t *Bar2Index)
@@ -891,6 +914,93 @@ AppleBcmBtMaskMwsTransportConfigClaim(uint8_t *Data, size_t Length,
     return 1;
 }
 
+int
+AppleBcmBtClassifyLeScanOpcode(uint16_t Opcode)
+{
+    switch (Opcode) {
+    case APPLE_BCM_BT_HCI_OP_LE_SET_EXT_SCAN_PARAMS:
+        return (int)AppleBcmBtLeScanOpcodeExtParams;
+    case APPLE_BCM_BT_HCI_OP_LE_SET_EXT_SCAN_ENABLE:
+        return (int)AppleBcmBtLeScanOpcodeExtEnable;
+    case APPLE_BCM_BT_HCI_OP_LE_SET_SCAN_PARAM:
+        return (int)AppleBcmBtLeScanOpcodeLegacyParams;
+    case APPLE_BCM_BT_HCI_OP_LE_SET_SCAN_ENABLE:
+        return (int)AppleBcmBtLeScanOpcodeLegacyEnable;
+    default:
+        return (int)AppleBcmBtLeScanOpcodeNone;
+    }
+}
+
+/*
+ * Opcode AND status, from either reply shape. The layouts diverge after the
+ * event header and both are pinned by the same spec section every other
+ * validator here cites:
+ *
+ *   Command Complete: [0]=0x0e [1]=plen [2]=num_pkts [3..4]=opcode [5]=status
+ *   Command Status:   [0]=0x0f [1]=plen [2]=status [3]=num_pkts [4..5]=opcode
+ *
+ * Six bytes are required either way, which is also what
+ * AppleBcmBtHciEventCompletedOpcode requires for a Command Status -- a
+ * five-byte Command Complete would let that helper name an opcode this one
+ * cannot supply a status for, so the two disagree only on a frame the
+ * publishable-event rule already rejects (embedded length never matches).
+ */
+int
+AppleBcmBtHciCommandCompleteStatus(const uint8_t *Event, size_t Length,
+                                   uint16_t *Opcode, uint8_t *Status)
+{
+    if (Event == NULL || Opcode == NULL || Status == NULL || Length < 6u)
+        return 0;
+    if (Event[0] == APPLE_BCM_BT_HCI_EVT_COMMAND_COMPLETE) {
+        *Opcode = (uint16_t)((uint16_t)Event[3] | ((uint16_t)Event[4] << 8));
+        *Status = Event[5];
+        return 1;
+    }
+    if (Event[0] == APPLE_BCM_BT_HCI_EVT_COMMAND_STATUS) {
+        *Opcode = (uint16_t)((uint16_t)Event[4] | ((uint16_t)Event[5] << 8));
+        *Status = Event[2];
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * The legacy-scan-force mask. See the header for the reference pinning of
+ * every bit. One entry point for both replies so the call site cannot apply
+ * half of the presentation: a controller claiming extended advertising in its
+ * features while its extended-scan commands are masked (or the reverse) is
+ * precisely the incoherent capability set this knob must never create.
+ */
+int
+AppleBcmBtMaskLeExtendedScanClaims(uint8_t *Data, size_t Length)
+{
+    if (AppleBcmBtIsSuccessfulCommandComplete(
+            Data, Length, APPLE_BCM_BT_HCI_OP_LE_READ_LOCAL_FEATURES,
+            8u /* LE_Features */)) {
+        size_t extByte = APPLE_BCM_BT_LE_FEATURES_OFFSET +
+                         APPLE_BCM_BT_LE_FEATURE_EXT_ADV_BYTE;
+
+        if ((Data[extByte] & APPLE_BCM_BT_LE_FEATURE_EXT_ADV_MASK) == 0)
+            return 0;
+        Data[extByte] &= (uint8_t)~APPLE_BCM_BT_LE_FEATURE_EXT_ADV_MASK;
+        return 1;
+    }
+    if (AppleBcmBtIsSuccessfulCommandComplete(
+            Data, Length, APPLE_BCM_BT_HCI_OP_READ_LOCAL_COMMANDS,
+            APPLE_BCM_BT_SUPPORTED_COMMANDS_OCTETS)) {
+        size_t scanByte = APPLE_BCM_BT_LE_FEATURES_OFFSET +
+                          APPLE_BCM_BT_SUPPORTED_COMMANDS_EXT_SCAN_OCTET;
+
+        if ((Data[scanByte] & APPLE_BCM_BT_SUPPORTED_COMMANDS_EXT_SCAN_MASK) ==
+            0)
+            return 0;
+        Data[scanByte] &=
+            (uint8_t)~APPLE_BCM_BT_SUPPORTED_COMMANDS_EXT_SCAN_MASK;
+        return 1;
+    }
+    return 0;
+}
+
 uint8_t
 AppleBcmBtLatencyBucket(uint32_t Microseconds)
 {
@@ -1111,6 +1221,15 @@ AppleBcmBtClassifyStartPath(uint32_t WindowMask, uint32_t Bootstage,
     if (Bootstage == APPLE_BCM_BT_CORE_BOOTSTAGE_BOOTED &&
         RtiStatus == APPLE_BCM_BT_CORE_RTI_STATE_TWO)
         return (uint8_t)AppleBcmBtStartPathWarmQuiesced;
+    /*
+     * EXACTLY bootstage 2 with RTI 0, nothing looser. Firmware alive with its
+     * transport down is what an orderly 0.23.0.0 teardown leaves behind
+     * (rings destroyed, RTI_CONTROL written 0) and is the only warm state the
+     * RTI-recovery attempt may address. RTI 1 (a handshake interrupted
+     * mid-transition) and any unreadable value stay warm-unconfirmed.
+     */
+    if (Bootstage == APPLE_BCM_BT_CORE_BOOTSTAGE_BOOTED && RtiStatus == 0u)
+        return (uint8_t)AppleBcmBtStartPathWarmRtiIdle;
     return (uint8_t)AppleBcmBtStartPathWarmUnconfirmed;
 }
 
@@ -1126,6 +1245,8 @@ AppleBcmBtStartPathName(uint8_t Path)
         return "warm-quiesced";
     case AppleBcmBtStartPathWarmUnconfirmed:
         return "warm-unconfirmed";
+    case AppleBcmBtStartPathWarmRtiIdle:
+        return "warm-rti-idle";
     default:
         return "unknown";
     }
@@ -1276,6 +1397,10 @@ _Static_assert(sizeof(APPLE_BCM_BT_CREATE_COMPLETION) == 0x34,
                "Broadcom Bluetooth create-completion ABI changed");
 _Static_assert(sizeof(APPLE_BCM_BT_CREATE_TRANSFER) == 0x34,
                "Broadcom Bluetooth create-transfer ABI changed");
+_Static_assert(sizeof(APPLE_BCM_BT_DESTROY_RING) == 0x34,
+               "Broadcom Bluetooth destroy-ring ABI changed "
+               "(hci_bcm4377.c:240-241, :292-293 pin both to "
+               "BCM4377_CONTROL_MSG_SIZE)");
 _Static_assert(sizeof(APPLE_BCM_BT_CONTEXT) == 0x68,
                "Broadcom Bluetooth context ABI changed");
 _Static_assert(sizeof(APPLE_BCM_BT_RING_STATE) == 0x3c,

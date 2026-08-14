@@ -1,0 +1,127 @@
+/* SPDX-License-Identifier: MIT */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "agxw_backing_pool.h"
+
+static int g_checks;
+
+static void check(int condition, const char *what)
+{
+    g_checks++;
+    if (!condition) {
+        printf("agxw-backing-pool: FAIL: %s\n", what);
+        exit(1);
+    }
+}
+
+static void seal(struct agxw_backing_pool_v1 *header)
+{
+    header->header_crc32 = 0u;
+    header->header_crc32 = agxw_backing_pool_crc32(header, sizeof(*header));
+}
+
+static void make_valid(uint8_t page[0x4000])
+{
+    struct agxw_backing_pool_v1 *header =
+        (struct agxw_backing_pool_v1 *)page;
+
+    memset(page, 0, 0x4000);
+    header->signature = AGXW_BACKING_POOL_V1_SIGNATURE;
+    header->version = AGXW_BACKING_POOL_V1_VERSION;
+    header->structure_size = AGXW_BACKING_POOL_V1_STRUCT_SIZE;
+    header->flags = AGXW_BACKING_POOL_V1_REQUIRED_FLAGS |
+                    AGXW_BACKING_POOL_V1_FLAG_GPU_INITDATA_PRESENT |
+                    AGXW_BACKING_POOL_V1_FLAG_WIRELESS_PRESENT;
+    header->reservation_base = UINT64_C(0x1039f794000);
+    header->reservation_size = AGXW_BACKING_POOL_V1_RESERVATION_SIZE;
+    header->data_base = header->reservation_base +
+                        AGXW_BACKING_POOL_V1_HEADER_SIZE;
+    header->data_size = AGXW_BACKING_POOL_V1_DATA_SIZE;
+    header->guest_memory_base = UINT64_C(0x10000000000);
+    header->original_guest_top = header->reservation_base +
+                                 header->reservation_size;
+    header->physical_memory_top = UINT64_C(0x10400000000);
+    header->page_shift = AGXW_BACKING_POOL_V1_PAGE_SHIFT;
+    header->page_count = AGXW_BACKING_POOL_V1_PAGE_COUNT;
+    header->chip_id = UINT32_C(0x6020);
+    header->gpu_generation = 14u;
+    header->gpu_variant = (uint8_t)'S';
+    header->gpu_initdata_base = UINT64_C(0x103df800000);
+    header->gpu_initdata_size = UINT64_C(0x800000);
+    header->wireless_base = UINT64_C(0x103e0000000);
+    header->wireless_size = UINT64_C(0x40000);
+    seal(header);
+}
+
+int main(void)
+{
+    uint8_t page[0x4000];
+    struct agxw_backing_pool_v1 output;
+    struct agxw_backing_pool_v1 *header;
+    int result;
+
+    make_valid(page);
+    header = (struct agxw_backing_pool_v1 *)page;
+    result = agxw_backing_pool_v1_validate(
+        page, sizeof(page), header->reservation_base,
+        header->reservation_size, &output);
+    check(result == AGXW_BACKING_POOL_OK,
+          "exact sealed v1 handoff accepted");
+    check(output.data_base == header->data_base &&
+              output.page_count == 65536u,
+          "validated output preserves native geometry");
+
+    page[sizeof(*header)] = 1u;
+    check(agxw_backing_pool_v1_validate(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) ==
+              AGXW_BACKING_POOL_ERR_TRAILING,
+          "non-zero trailing header page fails closed");
+    make_valid(page);
+    header->header_crc32 ^= 1u;
+    check(agxw_backing_pool_v1_validate(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) ==
+              AGXW_BACKING_POOL_ERR_CRC,
+          "CRC corruption rejected");
+    make_valid(page);
+    header->chip_id++;
+    seal(header);
+    check(agxw_backing_pool_v1_validate(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) ==
+              AGXW_BACKING_POOL_ERR_IDENTITY,
+          "wrong SoC identity rejected");
+    make_valid(page);
+    check(agxw_backing_pool_v1_validate(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size - 0x4000u, &output) ==
+              AGXW_BACKING_POOL_ERR_RESOURCE,
+          "wrong resource size rejected");
+    make_valid(page);
+    header->flags &= ~AGXW_BACKING_POOL_V1_FLAG_ZERO_ON_LEASE;
+    seal(header);
+    check(agxw_backing_pool_v1_validate(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) ==
+              AGXW_BACKING_POOL_ERR_FLAGS,
+          "missing zero-on-lease contract rejected");
+    make_valid(page);
+    header->wireless_base = header->gpu_initdata_base;
+    seal(header);
+    check(agxw_backing_pool_v1_validate(
+              page, sizeof(page), header->reservation_base,
+              header->reservation_size, &output) ==
+              AGXW_BACKING_POOL_ERR_HANDOFF_RANGE,
+          "overlapping fixed handoffs rejected");
+    check(agxw_backing_pool_v1_validate(
+              NULL, sizeof(page), 0u, 0u, &output) ==
+              AGXW_BACKING_POOL_ERR_ARGUMENT,
+          "NULL header rejected");
+
+    printf("agxw-backing-pool: PASS (%d checks)\n", g_checks);
+    return 0;
+}

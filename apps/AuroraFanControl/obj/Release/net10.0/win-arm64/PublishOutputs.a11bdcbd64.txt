@@ -1,0 +1,2 @@
+/Users/dj/Developer/AuroraSilicon/AuroraSilicon/apps/AuroraFanControl/out/AuroraFanControl.pdb
+/Users/dj/Developer/AuroraSilicon/AuroraSilicon/apps/AuroraFanControl/out/AuroraFanControl.exe

@@ -18,6 +18,108 @@ static void check(int condition, const char *what)
     }
 }
 
+static struct agxw_set_root_context_shape make_set_root_shape(void)
+{
+    struct agxw_set_root_context_shape shape;
+
+    memset(&shape, 0, sizeof(shape));
+    shape.context_id = 7u;
+    shape.generation = 11u;
+    shape.vm_id = 3u;
+    return shape;
+}
+
+static void test_set_root_wrapper_shapes(void)
+{
+    struct agxw_set_root_context_shape shape = make_set_root_shape();
+
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_USER,
+          "ordinary generation-safe context owns a SetRoot VM");
+
+    shape = make_set_root_shape();
+    shape.context_id = 0u;
+    shape.generation = 0u;
+    shape.internal_context = 1u;
+    shape.internal_context_count = 1u;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_INTERNAL,
+          "zero-private internal companion owns its device VM");
+    shape.gdi_context = 1u;
+    shape.gdi_device = 1u;
+    shape.gdi_identity_matches = 1u;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_GDI_INTERNAL,
+          "exact live GDI internal wrapper owns its device VM");
+    shape.gdi_identity_matches = 0u;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_NONE,
+          "foreign GDI process identity is rejected");
+    shape.gdi_identity_matches = 1u;
+    shape.gdi_device = 0u;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_NONE,
+          "GDI wrapper on a non-GDI device is rejected");
+
+    shape = make_set_root_shape();
+    shape.context_id = 0u;
+    shape.generation = 0u;
+    shape.system_context = 1u;
+    shape.system_context_count = 1u;
+    shape.system_registry_class =
+        AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_SYSTEM_COMPANION,
+          "registered UpdateGpuVA SystemContext owns its device VM");
+    shape.system_registry_class = AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_NONE,
+          "unregistered companion pointer is rejected");
+    shape.system_registry_class = AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_NONE,
+          "global registry identity cannot authenticate a companion");
+
+    shape = make_set_root_shape();
+    shape.context_id = 0u;
+    shape.generation = 0u;
+    shape.vm_id = 0u;
+    shape.system_context = 1u;
+    shape.system_context_count = 1u;
+    shape.system_device = 1u;
+    shape.system_registry_class = AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_SYSTEM_ROOTLESS,
+          "registered adapter-global SystemContext is explicitly rootless");
+    shape.vm_id = 3u;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_NONE,
+          "rootless system wrapper cannot guess a user VM");
+    shape.vm_id = 0u;
+    shape.system_registry_class =
+        AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_NONE,
+          "companion registry identity cannot authenticate global context");
+
+    shape = make_set_root_shape();
+    shape.context_id = 0u;
+    shape.generation = 0u;
+    shape.internal_context = 1u;
+    shape.internal_context_count = 0u;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_NONE,
+          "destroyed internal wrapper count is rejected");
+    shape.internal_context_count = 1u;
+    shape.system_context = 1u;
+    check(agxw_set_root_context_kind_classify(&shape) ==
+              AGXW_SET_ROOT_CONTEXT_NONE,
+          "mixed System/Internal wrapper flags are rejected");
+    check(agxw_set_root_context_kind_classify(NULL) ==
+              AGXW_SET_ROOT_CONTEXT_NONE,
+          "null wrapper shape is rejected");
+}
+
 struct fixture {
     struct agxw_vm_table vms;
     struct agxw_vm_backend vm_backend;
@@ -428,6 +530,7 @@ static void test_validation_and_capacity(void)
 
 int main(void)
 {
+    test_set_root_wrapper_shapes();
     test_fail_closed_preflight();
     test_success_destroy_and_generation();
     test_create_and_destroy_failures();

@@ -52,10 +52,432 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 1920u,
-          "the v44 record is 1920 bytes");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 44u,
-          "the record version is 44");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 2360u,
+          "the v55 record is 2360 bytes (2344 through the v54 event-mask GET "
+          "receipts + 4 v55 firmware-bcmerror/path words)");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 55u,
+          "the record version is 55");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   wdi_commands_seen) == 2276u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       wdi_ledger) == 2292u,
+          "the v52 WDI trace appends at 2276, ledger at 2292");
+    /* Version 50: the WiFiCx exposure block appends at 2176, where version
+     * 49 ended. */
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   proto_negotiate_state) == 2176u,
+          "version 50 appends at 2176, where version 49 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   proto_join_version) == 2180u,
+          "proto_join_version sits at 2180");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   proto_scan_version) == 2184u,
+          "proto_scan_version sits at 2184");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   proto_wlc_version) == 2188u,
+          "proto_wlc_version sits at 2188");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   join_fallback_taken) == 2192u,
+          "join_fallback_taken sits at 2192");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   join_fallback_status) == 2196u,
+          "join_fallback_status sits at 2196");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   event_mask_form) == 2200u,
+          "event_mask_form sits at 2200");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   event_mask_status) == 2204u,
+          "event_mask_status sits at 2204");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   adapter_state) == 2208u,
+          "adapter_state sits at 2208");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   adapter_exposure_status) == 2212u,
+          "adapter_exposure_status sits at 2212");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   chanspecs_status) == 2216u,
+          "chanspecs_status sits at 2216");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   chanspec_total) == 2220u,
+          "chanspec_total sits at 2220");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   chanspec_2g) == 2224u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       chanspec_5g) == 2228u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       chanspec_6g) == 2232u,
+          "the per-band channel counts sit at 2224/2228/2232");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   phy_probe_state) == 2236u,
+          "phy_probe_state sits at 2236");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   bands_published) == 2240u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       phys_published) == 2244u,
+          "the published counts sit at 2240/2244");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   band_caps_status) == 2248u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       phy_caps_status) == 2252u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       device_caps_status) == 2256u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       station_caps_status) == 2260u,
+          "the four WifiDeviceSet* statuses close the v50 record at 2264");
+    /* Version 51: the CLM regulatory-download receipts append at 2264, where
+     * version 50 ended. */
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   clm_status) == 2264u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       clm_bytes) == 2268u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       clm_fw_status) == 2272u,
+          "the CLM receipts append at 2264/2268/2272 (v51)");
+    /* The negotiation receipts are pairwise-disjoint non-zero bits, and the
+     * adapter/event-mask enums keep zero = "pre-v50 record / never ran". */
+    CHECK((APPLE_BCM_WIFI_PROTO_NEG_ATTEMPTED |
+           APPLE_BCM_WIFI_PROTO_NEG_JOIN_VER_OK |
+           APPLE_BCM_WIFI_PROTO_NEG_WLC_VER_OK |
+           APPLE_BCM_WIFI_PROTO_NEG_JOIN_FROM_WLC |
+           APPLE_BCM_WIFI_PROTO_NEG_SCAN_VER_OK |
+           APPLE_BCM_WIFI_PROTO_NEG_EVENT_MSGS_EXT |
+           APPLE_BCM_WIFI_PROTO_NEG_JOIN_UNSUPPORTED |
+           APPLE_BCM_WIFI_PROTO_NEG_SCAN_UNSUPPORTED) ==
+              (APPLE_BCM_WIFI_PROTO_NEG_ATTEMPTED +
+               APPLE_BCM_WIFI_PROTO_NEG_JOIN_VER_OK +
+               APPLE_BCM_WIFI_PROTO_NEG_WLC_VER_OK +
+               APPLE_BCM_WIFI_PROTO_NEG_JOIN_FROM_WLC +
+               APPLE_BCM_WIFI_PROTO_NEG_SCAN_VER_OK +
+               APPLE_BCM_WIFI_PROTO_NEG_EVENT_MSGS_EXT +
+               APPLE_BCM_WIFI_PROTO_NEG_JOIN_UNSUPPORTED +
+               APPLE_BCM_WIFI_PROTO_NEG_SCAN_UNSUPPORTED),
+          "the proto-negotiation receipts are disjoint non-zero bits");
+    CHECK(APPLE_BCM_WIFI_EVENT_MASK_NOT_SET == 0u &&
+              APPLE_BCM_WIFI_EVENT_MASK_PLAIN != 0u &&
+              APPLE_BCM_WIFI_EVENT_MASK_EXT != 0u &&
+              APPLE_BCM_WIFI_EVENT_MASK_PLAIN != APPLE_BCM_WIFI_EVENT_MASK_EXT,
+          "the event-mask forms are distinct with zero = never set");
+    CHECK(APPLE_BCM_WIFI_ADAPTER_NEVER_ASKED == 0u &&
+              APPLE_BCM_WIFI_ADAPTER_REFUSED_NOT_READY != 0u &&
+              APPLE_BCM_WIFI_ADAPTER_MAC_QUERY_FAILED != 0u &&
+              APPLE_BCM_WIFI_ADAPTER_CREATE_FAILED != 0u &&
+              APPLE_BCM_WIFI_ADAPTER_CREATED != 0u,
+          "the adapter states keep zero = WiFiCx never asked");
+    CHECK((APPLE_BCM_WIFI_PHY_PROBE_NMODE_OK |
+           APPLE_BCM_WIFI_PHY_PROBE_NMODE_ON |
+           APPLE_BCM_WIFI_PHY_PROBE_VHTMODE_OK |
+           APPLE_BCM_WIFI_PHY_PROBE_VHTMODE_ON |
+           APPLE_BCM_WIFI_PHY_PROBE_HE_OK |
+           APPLE_BCM_WIFI_PHY_PROBE_HE_ON |
+           APPLE_BCM_WIFI_PHY_PROBE_RXCHAIN_OK |
+           APPLE_BCM_WIFI_PHY_PROBE_TXCHAIN_OK |
+           APPLE_BCM_WIFI_PHY_PROBE_CHANSPECS_OK) ==
+              (APPLE_BCM_WIFI_PHY_PROBE_NMODE_OK +
+               APPLE_BCM_WIFI_PHY_PROBE_NMODE_ON +
+               APPLE_BCM_WIFI_PHY_PROBE_VHTMODE_OK +
+               APPLE_BCM_WIFI_PHY_PROBE_VHTMODE_ON +
+               APPLE_BCM_WIFI_PHY_PROBE_HE_OK +
+               APPLE_BCM_WIFI_PHY_PROBE_HE_ON +
+               APPLE_BCM_WIFI_PHY_PROBE_RXCHAIN_OK +
+               APPLE_BCM_WIFI_PHY_PROBE_TXCHAIN_OK +
+               APPLE_BCM_WIFI_PHY_PROBE_CHANSPECS_OK),
+          "the PHY-probe receipts are disjoint non-zero bits");
+    /* Version 49: the download-route and start-disposition receipts append
+     * at 2144, where version 48 ended. */
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   download_route) == 2144u,
+          "version 49 appends at 2144, where version 48 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   download_route_detail) == 2148u,
+          "download_route_detail sits at 2148");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   download_bytes) == 2152u,
+          "download_bytes sits at 2152");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   download_direct_bytes) == 2156u,
+          "download_direct_bytes sits at 2156");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   download_duration_ms) == 2160u,
+          "download_duration_ms sits at 2160");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   start_disposition) == 2164u,
+          "start_disposition sits at 2164");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   start_disposition_status) == 2168u,
+          "start_disposition_status sits at 2168");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   getver_fail_action) == 2172u,
+          "getver_fail_action closes the v49 record at 2176");
+    /* The download_route values are distinct, and NOT_REACHED is the zero a
+     * pre-v49 record reads as. */
+    CHECK(APPLE_BCM_WIFI_DOWNLOAD_ROUTE_NOT_REACHED == 0u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DIRECT_BAR2 != 0u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ROUTE_BACKPLANE != 0u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ROUTE_BAR2_BACKEND != 0u &&
+              APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DIRECT_BAR2 !=
+                  APPLE_BCM_WIFI_DOWNLOAD_ROUTE_BACKPLANE &&
+              APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DIRECT_BAR2 !=
+                  APPLE_BCM_WIFI_DOWNLOAD_ROUTE_BAR2_BACKEND &&
+              APPLE_BCM_WIFI_DOWNLOAD_ROUTE_BACKPLANE !=
+                  APPLE_BCM_WIFI_DOWNLOAD_ROUTE_BAR2_BACKEND,
+          "the download_route values are distinct with zero = not reached");
+    /* The route-detail receipts are pairwise-disjoint non-zero bits
+     * (OR == sum), so no refusal shape can collide with another or with a
+     * pre-v49 record's zero. */
+    CHECK((APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_EVALUATED |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_KNOB_DISABLED |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_BAR2_UNMAPPED |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_EDGE_MISSING |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_GATE_UNPROVEN |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_PLAN_REFUSED |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_STATUS_UNREADABLE |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_WRITTEN |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_ABORT_LATCHED |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_READBACK_MISMATCH |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_PROVEN |
+           APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PLAN_REFUSED_FALLBACK) ==
+              (APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_EVALUATED +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_KNOB_DISABLED +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_BAR2_UNMAPPED +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_EDGE_MISSING +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_GATE_UNPROVEN +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_PLAN_REFUSED +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_STATUS_UNREADABLE +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_WRITTEN +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_ABORT_LATCHED +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_READBACK_MISMATCH +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_PROVEN +
+               APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PLAN_REFUSED_FALLBACK) &&
+              APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_EVALUATED != 0u,
+          "the download_route_detail receipts are disjoint non-zero bits");
+    /* The disposition values are distinct; zero is "never stamped". */
+    CHECK(APPLE_BCM_WIFI_START_DISPOSITION_NONE == 0u &&
+              APPLE_BCM_WIFI_START_DISPOSITION_DOWNLOAD_FAILED == 1u &&
+              APPLE_BCM_WIFI_START_DISPOSITION_FIRMWARE_UP == 2u &&
+              APPLE_BCM_WIFI_START_DISPOSITION_GETVER_TIMEOUT == 3u &&
+              APPLE_BCM_WIFI_START_DISPOSITION_GETVER_FAILED == 4u &&
+              APPLE_BCM_WIFI_START_DISPOSITION_TRANSPORT_ALIVE == 5u,
+          "the start_disposition ladder is the documented enumeration");
+    /* The honest-failure action receipts are disjoint non-zero bits. */
+    CHECK((APPLE_BCM_WIFI_GETVER_FAIL_RECORDED |
+           APPLE_BCM_WIFI_GETVER_FAIL_MARKED_FAILED |
+           APPLE_BCM_WIFI_GETVER_FAIL_NO_DEVICE_HANDLE) ==
+              (APPLE_BCM_WIFI_GETVER_FAIL_RECORDED +
+               APPLE_BCM_WIFI_GETVER_FAIL_MARKED_FAILED +
+               APPLE_BCM_WIFI_GETVER_FAIL_NO_DEVICE_HANDLE) &&
+              APPLE_BCM_WIFI_GETVER_FAIL_RECORDED != 0u,
+          "the getver_fail_action receipts are disjoint non-zero bits");
+    /* Version 48: the DMA-index receipts append at 2080, where version 47
+     * ended. */
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_state) == 2080u,
+          "version 48 appends at 2080, where version 47 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1, dma_idx_sz) ==
+              2084u,
+          "dma_idx_sz sits at 2084");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_h2d_w_iova_lo) == 2088u,
+          "dma_idx_h2d_w_iova_lo sits at 2088");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_h2d_w_iova_hi) == 2092u,
+          "dma_idx_h2d_w_iova_hi sits at 2092");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_h2d_r_iova_lo) == 2096u,
+          "dma_idx_h2d_r_iova_lo sits at 2096");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_d2h_w_iova_lo) == 2104u,
+          "dma_idx_d2h_w_iova_lo sits at 2104");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_d2h_r_iova_lo) == 2112u,
+          "dma_idx_d2h_r_iova_lo sits at 2112");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_h2d_ctl_widx_submit) == 2120u,
+          "dma_idx_h2d_ctl_widx_submit sits at 2120");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_d2h_ctl_ridx_submit) == 2124u,
+          "dma_idx_d2h_ctl_ridx_submit sits at 2124");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_d2h_ctl_widx_submit) == 2128u,
+          "dma_idx_d2h_ctl_widx_submit sits at 2128");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_h2d_ctl_widx_timeout) == 2132u,
+          "dma_idx_h2d_ctl_widx_timeout sits at 2132");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_d2h_ctl_ridx_timeout) == 2136u,
+          "dma_idx_d2h_ctl_ridx_timeout sits at 2136");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   dma_idx_d2h_ctl_widx_timeout) == 2140u,
+          "dma_idx_d2h_ctl_widx_timeout closes the v48 record at 2144");
+    /* The dma_idx_state bits are pairwise disjoint and non-zero, so no
+     * sampled shape can collide with "not recorded" (0) or with another
+     * receipt. OR-of-all == sum-of-all proves pairwise disjointness. */
+    CHECK((APPLE_BCM_WIFI_DMA_IDX_MODE_TCM |
+           APPLE_BCM_WIFI_DMA_IDX_MODE_DMA |
+           APPLE_BCM_WIFI_DMA_IDX_FALLBACK_ALLOC |
+           APPLE_BCM_WIFI_DMA_IDX_FALLBACK_GEOMETRY |
+           APPLE_BCM_WIFI_DMA_IDX_HOSTADDR_PROGRAMMED |
+           APPLE_BCM_WIFI_DMA_IDX_SUBMIT_SAMPLED |
+           APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_SAMPLED |
+           APPLE_BCM_WIFI_DMA_IDX_SUBMIT_H2D_W_OK |
+           APPLE_BCM_WIFI_DMA_IDX_SUBMIT_D2H_R_OK |
+           APPLE_BCM_WIFI_DMA_IDX_SUBMIT_D2H_W_OK |
+           APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_H2D_W_OK |
+           APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_D2H_R_OK |
+           APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_D2H_W_OK) ==
+              (APPLE_BCM_WIFI_DMA_IDX_MODE_TCM +
+               APPLE_BCM_WIFI_DMA_IDX_MODE_DMA +
+               APPLE_BCM_WIFI_DMA_IDX_FALLBACK_ALLOC +
+               APPLE_BCM_WIFI_DMA_IDX_FALLBACK_GEOMETRY +
+               APPLE_BCM_WIFI_DMA_IDX_HOSTADDR_PROGRAMMED +
+               APPLE_BCM_WIFI_DMA_IDX_SUBMIT_SAMPLED +
+               APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_SAMPLED +
+               APPLE_BCM_WIFI_DMA_IDX_SUBMIT_H2D_W_OK +
+               APPLE_BCM_WIFI_DMA_IDX_SUBMIT_D2H_R_OK +
+               APPLE_BCM_WIFI_DMA_IDX_SUBMIT_D2H_W_OK +
+               APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_H2D_W_OK +
+               APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_D2H_R_OK +
+               APPLE_BCM_WIFI_DMA_IDX_TIMEOUT_D2H_W_OK) &&
+              APPLE_BCM_WIFI_DMA_IDX_MODE_TCM != 0u,
+          "the dma_idx_state receipts are disjoint non-zero bits");
+    /* Version 47: the GET_VERSION control-path receipts append at 2000,
+     * where version 46 ended. */
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   ioctlresp_posted) == 2000u,
+          "version 47 appends at 2000, where version 46 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   ioctlresp_reposted) == 2004u,
+          "ioctlresp_reposted sits at 2004");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   ioctl_trans_id_sent) == 2008u,
+          "ioctl_trans_id_sent sits at 2008");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   ioctl_cmplt_seen) == 2012u,
+          "ioctl_cmplt_seen sits at 2012");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   ioctl_cmplt_last_trans_id) == 2016u,
+          "ioctl_cmplt_last_trans_id sits at 2016");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   ioctl_cmplt_last_status) == 2020u,
+          "ioctl_cmplt_last_status sits at 2020");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   ioctl_cmplt_mismatches) == 2024u,
+          "ioctl_cmplt_mismatches sits at 2024");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d2h_ctl_msgs_drained) == 2028u,
+          "d2h_ctl_msgs_drained sits at 2028");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d2h_ctl_last_msgtype) == 2032u,
+          "d2h_ctl_last_msgtype sits at 2032");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d2h_mbdata_seen) == 2036u,
+          "d2h_mbdata_seen sits at 2036");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d2h_mbdata_last) == 2040u,
+          "d2h_mbdata_last sits at 2040");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   h2d_mbdata_sent) == 2044u,
+          "h2d_mbdata_sent sits at 2044");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   h2d_mbdata_last) == 2048u,
+          "h2d_mbdata_last sits at 2048");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   h2d_mbdata_refused) == 2052u,
+          "h2d_mbdata_refused sits at 2052");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   ctl_doorbell_address) == 2056u,
+          "ctl_doorbell_address sits at 2056");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   ctl_doorbell_value) == 2060u,
+          "ctl_doorbell_value sits at 2060");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   getver_timeout_state) == 2064u,
+          "getver_timeout_state sits at 2064");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   d2h_ctl_dev_widx_at_timeout) == 2068u,
+          "d2h_ctl_dev_widx_at_timeout sits at 2068");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   h2d_ctl_dev_ridx_at_timeout) == 2072u,
+          "h2d_ctl_dev_ridx_at_timeout sits at 2072");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   reserved47) == 2076u,
+          "reserved47 pads the v47 record to 2080");
+    /* The three getver_timeout_state receipts are distinct and non-zero, so
+     * "not sampled" (0) can never collide with any sampled shape. */
+    CHECK(APPLE_BCM_WIFI_GETVER_TIMEOUT_SAMPLED != 0u &&
+              APPLE_BCM_WIFI_GETVER_TIMEOUT_D2H_WIDX_OK != 0u &&
+              APPLE_BCM_WIFI_GETVER_TIMEOUT_H2D_RIDX_OK != 0u &&
+              (APPLE_BCM_WIFI_GETVER_TIMEOUT_SAMPLED &
+               APPLE_BCM_WIFI_GETVER_TIMEOUT_D2H_WIDX_OK) == 0u &&
+              (APPLE_BCM_WIFI_GETVER_TIMEOUT_SAMPLED &
+               APPLE_BCM_WIFI_GETVER_TIMEOUT_H2D_RIDX_OK) == 0u &&
+              (APPLE_BCM_WIFI_GETVER_TIMEOUT_D2H_WIDX_OK &
+               APPLE_BCM_WIFI_GETVER_TIMEOUT_H2D_RIDX_OK) == 0u,
+          "the timeout receipts are disjoint non-zero bits");
+    /* The forced-DS host_cap receipt must not collide with the v45 bits. */
+    CHECK((APPLE_BCM_WIFI_HOSTCAP_STATE_DS_INBAND_FORCED &
+           (APPLE_BCM_WIFI_HOSTCAP_STATE_REACHED |
+            APPLE_BCM_WIFI_HOSTCAP_STATE_VERSION_GE6 |
+            APPLE_BCM_WIFI_HOSTCAP_STATE_WRITTEN |
+            APPLE_BCM_WIFI_HOSTCAP_STATE_CAP2_WRITTEN |
+            APPLE_BCM_WIFI_HOSTCAP_STATE_SKIPPED_VERSION)) == 0u,
+          "DS_INBAND_FORCED is its own host_cap_state bit");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   attach_kind) == 1960u,
+          "version 46 appends at 1960, where version 45 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   attach_ssreset_count) == 1964u,
+          "attach_ssreset_count sits at 1964");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   release_quiesce_state) == 1968u,
+          "release_quiesce_state sits at 1968");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   release_quiesce_status) == 1972u,
+          "release_quiesce_status sits at 1972");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   release_watchdog_state) == 1976u,
+          "release_watchdog_state sits at 1976");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   release_watchdog_ssreset_mask) == 1980u,
+          "release_watchdog_ssreset_mask sits at 1980");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   release_watchdog_intstatus_pre) == 1984u,
+          "release_watchdog_intstatus_pre sits at 1984");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   release_watchdog_intstatus_post) == 1988u,
+          "release_watchdog_intstatus_post sits at 1988");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   release_watchdog_mailboxint) == 1992u,
+          "release_watchdog_mailboxint sits at 1992");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   watchdog_reset_state) == 1920u,
+          "version 45 appends at 1920, where version 44 ended");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   watchdog_ssreset_mask) == 1924u,
+          "watchdog_ssreset_mask sits at 1924");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   watchdog_intstatus_pre) == 1928u,
+          "watchdog_intstatus_pre sits at 1928");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   watchdog_intstatus_post) == 1932u,
+          "watchdog_intstatus_post sits at 1932");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   watchdog_mailboxint) == 1936u,
+          "watchdog_mailboxint sits at 1936");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   mailbox_select_state) == 1940u,
+          "mailbox_select_state sits at 1940");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   mailbox_h2d_mb0) == 1944u,
+          "mailbox_h2d_mb0 sits at 1944");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   mailbox_h2d_mb1) == 1948u,
+          "mailbox_h2d_mb1 sits at 1948");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   host_cap_state) == 1952u,
+          "host_cap_state sits at 1952");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   host_cap_value) == 1956u,
+          "host_cap_value sits at 1956");
     CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                    firmware_seed_state) == 1656u,
           "version 44 appends at 1656, where version 43 ended");
@@ -655,6 +1077,20 @@ TestTeardownStagesAreOrdered(void)
     CHECK(APPLE_BCM_WIFI_TEARDOWN_RELEASE_COMPLETE >
               APPLE_BCM_WIFI_TEARDOWN_RELEASE_UNMAPPED,
           "\"did the unwind finish\" must be one comparison");
+    /*
+     * v46 appends RELEASE_QUIESCED with a value OUT of execution order --
+     * it runs between HW_STOPPED (6) and DART_RELEASED (7) but must take
+     * the next free value, because renumbering the stages every shipped
+     * decoder learned is the exact bug the append-only rule prevents. The
+     * price: "did the unwind finish" is equality against RELEASE_COMPLETE,
+     * never an ordering comparison across the whole enum -- QUIESCED > 10
+     * would read as "finished" to a >= reader.
+     */
+    CHECK(APPLE_BCM_WIFI_TEARDOWN_RELEASE_QUIESCED == 11,
+          "RELEASE_QUIESCED keeps its appended value");
+    CHECK(APPLE_BCM_WIFI_TEARDOWN_RELEASE_QUIESCED !=
+              APPLE_BCM_WIFI_TEARDOWN_RELEASE_COMPLETE,
+          "a teardown that died mid-quiesce must not read as finished");
     /* The held-resource bits must be distinct powers of two: they are OR'd
      * into one word and read back bit by bit. */
     CHECK((APPLE_BCM_WIFI_TEARDOWN_HELD_BAR0 |
@@ -706,6 +1142,93 @@ TestCleanUnwindRecordShape(void)
           "the cross-removal start generation decodes at +728");
     CHECK(record.prepare_hardware_failures == record.prepare_hardware_count,
           "every attempt refused, which is the designed outcome");
+}
+
+/*
+ * THE WARM-RESTART RECEIPT (v46). Three properties, each of which was a
+ * judgement call before it was a value:
+ *
+ *   1. A zeroed record claims NOTHING -- attach_kind 0 is a pre-0.69 record,
+ *      not a first attach; release_quiesce_state 0 is "the quiesce was never
+ *      reached", not a refusal.
+ *   2. The refusal bits and the verdict bits are disjoint powers of two, so
+ *      "refused before touching the device" can never be misread as "the
+ *      reset ran and failed".
+ *   3. The shape a healthy warm restart must produce: REATTACH, TWO
+ *      completed attach SSRESETs, and a release quiesce whose receipt ends
+ *      in RESET_RAN -- pinned at the exact offsets a decoder reads.
+ */
+static void
+TestWarmRestartReceiptShape(void)
+{
+    struct apple_bcm_wifi_start_telemetry_v1 record;
+    unsigned char bytes[sizeof(record)];
+
+    CHECK(APPLE_BCM_WIFI_ATTACH_KIND_FIRST != 0u &&
+              APPLE_BCM_WIFI_ATTACH_KIND_REATTACH != 0u,
+          "zero must remain \"a pre-0.69 record\", so neither kind may be 0");
+    CHECK(APPLE_BCM_WIFI_ATTACH_KIND_FIRST !=
+              APPLE_BCM_WIFI_ATTACH_KIND_REATTACH,
+          "the two attach kinds are distinct");
+    CHECK((APPLE_BCM_WIFI_RELEASE_QUIESCE_ATTEMPTED |
+           APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_CHIP |
+           APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BAR0 |
+           APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BUS |
+           APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_RAN |
+           APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_FAILED) == 0x3fu,
+          "the six release-quiesce bits are distinct and contiguous");
+    CHECK((APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_RAN &
+           (APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_CHIP |
+            APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BAR0 |
+            APPLE_BCM_WIFI_RELEASE_QUIESCE_SKIPPED_NO_BUS)) == 0u,
+          "a refusal can never be misread as a completed reset");
+
+    memset(&record, 0, sizeof(record));
+    CHECK(record.attach_kind == 0u && record.release_quiesce_state == 0u,
+          "a zeroed record says pre-0.69, not FIRST, not refused");
+
+    /* The healthy warm cycle: one prior release, this start a re-attach,
+     * both the first attach's SSRESET and this one's on the counter, and
+     * the release quiesce ran its reset to completion on the way here. */
+    record.release_hardware_count = 1u;
+    record.attach_kind = APPLE_BCM_WIFI_ATTACH_KIND_REATTACH;
+    record.attach_ssreset_count = 2u;
+    record.release_quiesce_state = APPLE_BCM_WIFI_RELEASE_QUIESCE_ATTEMPTED |
+                                   APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_RAN;
+    record.release_quiesce_status = 0; /* STATUS_SUCCESS */
+    record.release_watchdog_state =
+        APPLE_BCM_WIFI_WATCHDOG_ATTEMPTED |
+        APPLE_BCM_WIFI_WATCHDOG_SSRESET_BRANCH |
+        APPLE_BCM_WIFI_WATCHDOG_INTSTATUS_PRE_READ |
+        APPLE_BCM_WIFI_WATCHDOG_SSRESET_ACKED |
+        APPLE_BCM_WIFI_WATCHDOG_INTSTATUS_POST_READ |
+        APPLE_BCM_WIFI_WATCHDOG_MAILBOXINT_READ;
+    /* APPLE_BCM_WIFI_CC_WD_SSRESET_PCIE_F0_EN (CC_WD_SSRESET_PCIE_F0_EN,
+     * pcie.c:770): the F0-only scope nibble, as a literal because
+     * AppleBcmWifiHardware.h is kernel-mode and not on this test's include
+     * chain. */
+    record.release_watchdog_ssreset_mask = 0x10000000u;
+
+    memcpy(bytes, &record, sizeof(record));
+
+    CHECK(LoadLe32(&bytes[1960]) == APPLE_BCM_WIFI_ATTACH_KIND_REATTACH,
+          "attach_kind decodes at +1960 as REATTACH");
+    CHECK(LoadLe32(&bytes[1964]) == 2u,
+          "attach_ssreset_count decodes at +1964 as 2 -- the warm re-attach "
+          "genuinely re-ran the SSRESET");
+    CHECK((LoadLe32(&bytes[1968]) &
+           APPLE_BCM_WIFI_RELEASE_QUIESCE_RESET_RAN) != 0u,
+          "the release quiesce's verdict decodes at +1968");
+    CHECK((LoadLe32(&bytes[1976]) &
+           APPLE_BCM_WIFI_WATCHDOG_SSRESET_BRANCH) != 0u,
+          "the release-slot receipt decodes at +1976 without touching the "
+          "attach-slot words at +1920");
+    CHECK(LoadLe32(&bytes[1920]) == 0u,
+          "the release run left the attach record untouched");
+    CHECK((LoadLe32(&bytes[1976]) &
+           APPLE_BCM_WIFI_WATCHDOG_SSRESET_ALL_FN) == 0u,
+          "F0-only: an ALL_FN release reset would be the cross-function "
+          "reset this driver is forbidden to issue");
 }
 
 /*
@@ -873,11 +1396,51 @@ TestRecordRoundTripsThroughBytes(void)
     record.sys_mem_first_bank_index = 8u;
     record.sys_mem_bankinfo7 = 0x0000000fu;
 
+    /* The v49 shape a healthy 0.72 boot should produce: the direct route,
+     * every byte direct, the copy in tens of milliseconds, the transport
+     * proven alive. */
+    record.download_route = APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DIRECT_BAR2;
+    record.download_route_detail =
+        APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_EVALUATED |
+        APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_WRITTEN |
+        APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DETAIL_PROBE_PROVEN;
+    record.download_bytes = 2270871u + 4u;
+    record.download_direct_bytes = 2270871u + 4u;
+    record.download_duration_ms = 37u;
+    record.start_disposition = APPLE_BCM_WIFI_START_DISPOSITION_TRANSPORT_ALIVE;
+    record.start_disposition_status = 0;
+    record.getver_fail_action = 0u;
+
+    /* The v50 shape a healthy 0.74 boot on this firmware should produce:
+     * join_ver answered 1, scan_ver answered 2, the ext mask form went out,
+     * chanspecs decoded into two published bands + HE, and every
+     * WifiDeviceSet* returned success. */
+    record.proto_negotiate_state = APPLE_BCM_WIFI_PROTO_NEG_ATTEMPTED |
+                                   APPLE_BCM_WIFI_PROTO_NEG_JOIN_VER_OK |
+                                   APPLE_BCM_WIFI_PROTO_NEG_SCAN_VER_OK |
+                                   APPLE_BCM_WIFI_PROTO_NEG_EVENT_MSGS_EXT;
+    record.proto_join_version = 1u;
+    record.proto_scan_version = 2u;
+    record.event_mask_form = APPLE_BCM_WIFI_EVENT_MASK_EXT;
+    record.adapter_state = APPLE_BCM_WIFI_ADAPTER_CREATED;
+    record.chanspec_total = 116u;
+    record.chanspec_2g = 13u;
+    record.chanspec_5g = 25u;
+    record.phy_probe_state = APPLE_BCM_WIFI_PHY_PROBE_CHANSPECS_OK |
+                             APPLE_BCM_WIFI_PHY_PROBE_NMODE_OK |
+                             APPLE_BCM_WIFI_PHY_PROBE_NMODE_ON |
+                             APPLE_BCM_WIFI_PHY_PROBE_VHTMODE_OK |
+                             APPLE_BCM_WIFI_PHY_PROBE_VHTMODE_ON |
+                             APPLE_BCM_WIFI_PHY_PROBE_HE_OK |
+                             APPLE_BCM_WIFI_PHY_PROBE_HE_ON;
+    record.bands_published = 2u;
+    record.phys_published = 6u;
+
     memcpy(bytes, &record, sizeof(record));
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 1920u, "size decodes at +24 as 1920");
+    CHECK(LoadLe32(&bytes[24]) == 2360u, "size decodes at +24 as 2360");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");
@@ -902,6 +1465,41 @@ TestRecordRoundTripsThroughBytes(void)
           "sys_mem_bankinfo0 decodes at +236");
     CHECK(LoadLe32(&bytes[248]) == 0xffffffffu,
           "sys_mem_bankinfo3 decodes at +248");
+
+    /* The v49 block decodes by offset, exactly as the registry reader will
+     * read it. */
+    CHECK(LoadLe32(&bytes[2144]) == APPLE_BCM_WIFI_DOWNLOAD_ROUTE_DIRECT_BAR2,
+          "download_route decodes at +2144");
+    CHECK(LoadLe32(&bytes[2152]) == 2270875u,
+          "download_bytes decodes at +2152");
+    CHECK(LoadLe32(&bytes[2156]) == 2270875u,
+          "download_direct_bytes decodes at +2156");
+    CHECK(LoadLe32(&bytes[2160]) == 37u,
+          "download_duration_ms decodes at +2160");
+    CHECK(LoadLe32(&bytes[2164]) ==
+              APPLE_BCM_WIFI_START_DISPOSITION_TRANSPORT_ALIVE,
+          "start_disposition decodes at +2164");
+
+    /* The v50 block decodes by offset the same way. */
+    CHECK(LoadLe32(&bytes[2176]) ==
+              (APPLE_BCM_WIFI_PROTO_NEG_ATTEMPTED |
+               APPLE_BCM_WIFI_PROTO_NEG_JOIN_VER_OK |
+               APPLE_BCM_WIFI_PROTO_NEG_SCAN_VER_OK |
+               APPLE_BCM_WIFI_PROTO_NEG_EVENT_MSGS_EXT),
+          "proto_negotiate_state decodes at +2176");
+    CHECK(LoadLe32(&bytes[2180]) == 1u,
+          "proto_join_version decodes at +2180");
+    CHECK(LoadLe32(&bytes[2184]) == 2u,
+          "proto_scan_version decodes at +2184");
+    CHECK(LoadLe32(&bytes[2200]) == APPLE_BCM_WIFI_EVENT_MASK_EXT,
+          "event_mask_form decodes at +2200");
+    CHECK(LoadLe32(&bytes[2208]) == APPLE_BCM_WIFI_ADAPTER_CREATED,
+          "adapter_state decodes at +2208");
+    CHECK(LoadLe32(&bytes[2224]) == 13u && LoadLe32(&bytes[2228]) == 25u &&
+              LoadLe32(&bytes[2232]) == 0u,
+          "the per-band channel counts decode at +2224/+2228/+2232");
+    CHECK(LoadLe32(&bytes[2240]) == 2u && LoadLe32(&bytes[2244]) == 6u,
+          "the published counts decode at +2240/+2244");
 
     /* A v1 decoder reading this record must still get every v1 field right;
      * that is the whole point of appending. */
@@ -2177,6 +2775,7 @@ main(void)
     TestBackplaneRouteDefaultReadsAsUntaken();
     TestTeardownStagesAreOrdered();
     TestCleanUnwindRecordShape();
+    TestWarmRestartReceiptShape();
     TestTcmGateEnumIsStable();
     TestPostedProbeIsRefuted();
     TestApertureRecordAnswersWithoutWriting();

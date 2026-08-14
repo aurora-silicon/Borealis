@@ -362,6 +362,15 @@ if profile not in (
     "internal-storage",
     # Exact internal-storage handoff with only NTAS0023 publication omitted.
     "internal-storage-gpu-noacpi",
+    # internal-storage-gpu-noacpi with wireless additionally off (no DRT0,
+    # no wireless SID-1 rails). Added 2026-08-14 for driver bring-up boots.
+    "internal-storage-gpu-noacpi-no-wireless",
+    # internal-storage plus the five DCP mailbox/DART vectors {911,932,933,
+    # 934,935} on NTAS0024, so DCP can deliver the D589 swap-complete callback
+    # and AppleAgxWddm can select DIRECT_V3 scanout (a present becomes a flip)
+    # instead of CPU-copying the whole surface every frame. Requires
+    # AppleAgxWddm >= 0.1.314. Added 2026-08-14.
+    "internal-storage-dcpirq",
 ):
     raise SystemExit("unified Mu manifest has an unsupported profile")
 record = manifest.get("firmware", {})
@@ -400,7 +409,9 @@ ANS_PROFILES = ("ans", "ans-gpu", "ans-gpu-wireless",
                 "ans-gpu-wireless-no-xhc2", "ans-wireless", "ans-live",
                 "ans-gpu-wireless-media", "ans-gpu-usb3-dual",
                 "ans-gpu-wireless-usb3-dual", "internal-storage",
-                "internal-storage-gpu-noacpi")
+                "internal-storage-gpu-noacpi",
+                "internal-storage-gpu-noacpi-no-wireless",
+                "internal-storage-dcpirq")
 GPU_PROFILES = (
     "gpu", "ans-gpu", "gpu-wireless", "ans-gpu-wireless",
     "ans-gpu-wireless-no-xhc2", "ans-live", "media-gpu",
@@ -411,17 +422,23 @@ GPU_PROFILES = (
     "gpu-usb3-dual", "gpu-wireless-usb3-dual", "ans-gpu-usb3-dual",
     "ans-gpu-wireless-usb3-dual", "internal-storage",
     "internal-storage-gpu-noacpi",
+    "internal-storage-gpu-noacpi-no-wireless",
+    # internal-storage plus the DCP mailbox/DART vectors. Same carveout and
+    # NTAS0024 publication posture; only the interrupt grant differs.
+    "internal-storage-dcpirq",
 )
 WIRELESS_PROFILES = ("wireless", "gpu-wireless", "ans-gpu-wireless",
                      "ans-gpu-wireless-no-xhc2", "ans-live",
                      "ans-wireless", "ans-gpu-wireless-media",
                      "ans-noacpi-gpu-wireless", "gpu-wireless-usb3-dual",
                      "ans-gpu-wireless-usb3-dual", "internal-storage",
-                     "internal-storage-gpu-noacpi")
+                     "internal-storage-gpu-noacpi",
+                     "internal-storage-dcpirq")
 MEDIA_PROFILES = ("media", "media-gpu", "ans-gpu-wireless-media")
 if bool(features.get("ans_publication")) != (profile in ANS_PROFILES):
     print("warning: unified Mu ANS feature/profile mismatch", file=sys.stderr)
-if profile in ("internal-storage", "internal-storage-gpu-noacpi") and not all(
+if profile in ("internal-storage", "internal-storage-gpu-noacpi",
+               "internal-storage-gpu-noacpi-no-wireless") and not all(
     features.get(name) is True
     for name in ("ans_dxe_bringup", "ans_block_io", "ans_live_os_handoff")
 ):
@@ -441,7 +458,8 @@ if bool(features.get("gpu_carveout_reservation")) != (profile in GPU_PROFILES):
 # that silently stopped -- can never be booted under the wrong label.
 GPU_ACPI_PROFILES = tuple(
     p for p in GPU_PROFILES
-    if p not in ("gpu-noacpi", "internal-storage-gpu-noacpi")
+    if p not in ("gpu-noacpi", "internal-storage-gpu-noacpi",
+                 "internal-storage-gpu-noacpi-no-wireless")
 )
 # A manifest sealed BEFORE the NTAS0023 work has no gpu_published_gsivs key at
 # all. Such firmware legitimately reports publication False even for a gpu
@@ -487,9 +505,20 @@ elif profile in GPU_ACPI_PROFILES:
 # regression to 40 would silently hand the audio DMA controller's interrupt to
 # the GPU on any FD carrying both. Refuse it here as well as at compile time.
 GPU_PUBLISHED_GSIVS = [46]
-expected_gpu_gsivs = GPU_PUBLISHED_GSIVS if profile in GPU_ACPI_PROFILES else []
+# internal-storage-dcpirq additionally grants the DCP DART fault (911) and the
+# DCP ASC mailbox quad (932-935) to the same unified node, so its published set
+# is the AGX doorbell plus those five. Named explicitly for the same reason 46
+# is: a silent change either way must be visible.
+DCP_PUBLISHED_GSIVS = [911, 932, 933, 934, 935]
+if profile in GPU_ACPI_PROFILES:
+    expected_gpu_gsivs = list(GPU_PUBLISHED_GSIVS)
+    if profile == "internal-storage-dcpirq":
+        expected_gpu_gsivs = sorted(expected_gpu_gsivs + DCP_PUBLISHED_GSIVS)
+else:
+    expected_gpu_gsivs = []
+gpu_gsivs_seen = sorted(features.get("gpu_published_gsivs") or [])
 gpu_gsivs = features.get("gpu_published_gsivs") or []
-if gpu_contract_present and gpu_gsivs != expected_gpu_gsivs:
+if gpu_contract_present and gpu_gsivs_seen != sorted(expected_gpu_gsivs):
     print("warning: unified Mu GPU published-GSIV set mismatch", file=sys.stderr)
 if 40 in gpu_gsivs:
     raise SystemExit("unified Mu GPU profile republishes GSIV 40 (collides with media admac-sio)")
@@ -920,6 +949,18 @@ fi
 
 printf '[3/3] Launching Mu firmware; primary trace log: %s\n' "$MU_LOG"
 cd "$M1N1_DIR"
+
+# NTAS0024's KMD consumes the authenticated AGBP resource as a required
+# physical-ownership contract.  Tie reservation to the exact sealed Mu HID we
+# just verified instead of inheriting an operator shell toggle: a WDDM boot
+# must never enumerate NTAS0024 without resource 15, while recovery/legacy
+# profiles must not silently hide 1 GiB of guest RAM that no driver can own.
+if [[ "$MU_GPU_ACPI_HID" == "NTAS0024" ]]; then
+    export AURORADBG_GPU_BACKING_POOL=1
+else
+    unset AURORADBG_GPU_BACKING_POOL
+fi
+
 RUN_GUEST_ARGS=(-r -E 0 -l "$MU_LOG" --abort-on-script-error)
 if [[ -n "$RAMDISK_IMAGE" ]]; then
     RUN_GUEST_ARGS+=(--proxy-heap-size "$PROXY_HEAP_SIZE")

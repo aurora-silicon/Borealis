@@ -29,6 +29,13 @@ enum agxw_resources_status {
     AGXW_RESOURCES_ERR_OBSERVE = -5
 };
 
+#define AGXW_RESOURCE_BACKING_POOL_MEMORY_INDEX \
+    (NTASI_AGX_RESOURCE_COUNT + ASI_DISP_DCP_MEMORY_RESOURCE_COUNT)
+#define AGXW_RESOURCE_MEMORY_CACHEABLE_FLAG UINT32_C(0x20)
+
+/* One AGX doorbell plus the optional five-vector DCP set. */
+#define AGXW_RESOURCE_MAX_INTERRUPTS (1u + ASI_DISP_DCP_INTERRUPT_COUNT)
+
 struct agxw_resource_inventory {
     struct ntasi_agx_resource_range ranges[NTASI_AGX_RESOURCE_COUNT];
     struct asi_disp_dcp_memory_resource
@@ -46,9 +53,16 @@ int agxw_resource_inventory_add(
     enum agxw_resource_descriptor_kind kind,
     uint32_t descriptor_ordinal,
     uint64_t start,
-    uint64_t length);
+    uint64_t length,
+    uint32_t flags);
+/* DisplayInterrupts are the vectors published AFTER the AGX doorbell, i.e. the
+ * candidate DCP set. Pass NULL/0 to keep the display on bounded polling. They
+ * are parameters rather than inventory fields because every crash-forensics
+ * offset after this structure is frozen ABI. */
 int agxw_resource_inventory_finalize(
-    struct agxw_resource_inventory *inventory);
+    struct agxw_resource_inventory *inventory,
+    const uint32_t *display_interrupts,
+    size_t display_interrupt_count);
 
 typedef int (*agxw_observe_physical_fn)(
     void *context,

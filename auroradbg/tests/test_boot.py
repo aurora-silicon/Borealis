@@ -162,6 +162,27 @@ class BootTests(unittest.TestCase):
             source.index("install_usb_handoff(hv)"),
         )
 
+    def test_gpu_backing_pool_is_explicitly_opt_in(self):
+        source = (Path(__file__).resolve().parents[1] / "src" / "auroradbg" /
+                  "m1n1_plugin.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        self.assertIn('os.environ.get("AURORADBG_GPU_BACKING_POOL") == "1"',
+                      source)
+        reserve_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "reserve_gpu_backing_pool"
+        ]
+        finalize_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "finalize_gpu_backing_pool"
+        ]
+        self.assertEqual(len(reserve_calls), 1)
+        self.assertEqual(len(finalize_calls), 1)
+
     def test_windows_storage_patches_are_quarantined(self):
         source = (Path(__file__).resolve().parents[1] / "src" / "auroradbg" /
                   "m1n1_plugin.py").read_text(encoding="utf-8")

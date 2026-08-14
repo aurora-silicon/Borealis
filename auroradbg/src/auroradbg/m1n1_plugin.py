@@ -9,6 +9,21 @@ import os  # noqa: E402
 
 from auroradbg.wireless_handoff import install as install_wireless_handoff
 
+auroradbg_gpu_pool = None
+auroradbg_gpu_pool_enabled = (
+    os.environ.get("AURORADBG_GPU_BACKING_POOL") == "1"
+)
+if auroradbg_gpu_pool_enabled:
+    from auroradbg.gpu_backing_pool import reserve as reserve_gpu_backing_pool
+
+    # This is the only operation allowed to lower the guest top. It runs
+    # before wireless and GPU initdata derive their fixed physical ranges;
+    # m1n1 locks the generic top allocator as soon as the authenticated
+    # reservation is installed. Keep the unfinished cross-repo ABI opt-in
+    # until the matching KMD resource consumer is integrated.
+    auroradbg_gpu_pool = reserve_gpu_backing_pool(hv)
+    hv.shell_locals["auroradbg_gpu_pool"] = auroradbg_gpu_pool
+
 # hv.init() has already relinquished m1n1-owned PCIe. Wireless PCIe must be
 # trained and its SID-1 deny-all domain published before any other handoff and
 # before Mu authenticates the descriptor.
@@ -25,6 +40,14 @@ from auroradbg.gpu_handoff import install as install_gpu_handoff
 # for. Gated by AURORADBG_GPU_INITDATA.
 auroradbg_gpu = install_gpu_handoff(hv)
 hv.shell_locals["auroradbg_gpu"] = auroradbg_gpu
+
+if auroradbg_gpu_pool_enabled:
+    from auroradbg.gpu_backing_pool import finalize as finalize_gpu_backing_pool
+
+    auroradbg_gpu_pool = finalize_gpu_backing_pool(
+        hv, auroradbg_gpu_pool, auroradbg_gpu, auroradbg_wireless
+    )
+    hv.shell_locals["auroradbg_gpu_pool"] = auroradbg_gpu_pool
 
 # GPU MMIO tracing is a separate, debug-only opt-in.  Normal GPU boots must not
 # trap the hot ASC mailbox path: doing so logs every RTKit message and prevents

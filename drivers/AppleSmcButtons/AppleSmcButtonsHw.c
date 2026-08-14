@@ -1,0 +1,404 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+/*
+ * AppleSmcButtons hardware-facing layer: the VHF HID child, the report
+ * submit path, and the PASSIVE_LEVEL poll thread that reads the SMC through
+ * the transport owner's interface and edge-detects the power button.
+ *
+ * Every wire format used here lives in a host-tested core (AppleSmcButtonsCore
+ * for the decode, AppleSmcButtonsHidCore for the collection).  This file is the
+ * part that cannot be host-tested: VHF, thread lifecycle and blocking IOCTLs.
+ *
+ * NOTHING IN THIS FILE HAS EVER EXECUTED ON HARDWARE.
+ */
+
+#include "AppleSmcButtons.h"
+
+#ifndef APPLE_SMC_BUTTONS_ENABLE_DIAGNOSTICS
+#define APPLE_SMC_BUTTONS_ENABLE_DIAGNOSTICS 1
+#endif
+
+#if APPLE_SMC_BUTTONS_ENABLE_DIAGNOSTICS
+#define BTN_LOG(_level, _format, ...)                                       \
+    KdPrintEx((DPFLTR_IHVDRIVER_ID, (_level),                               \
+               "AppleSmcButtons: " _format, __VA_ARGS__))
+#else
+#define BTN_LOG(_level, _format, ...) do { } while (0)
+#endif
+
+/* --------------------------------------------------------------- VHF ----- */
+
+static NTSTATUS
+AppleSmcButtonsSubmitChord(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context,
+    UCHAR Modifier,
+    UCHAR Keycode
+    )
+{
+    HID_XFER_PACKET transfer;
+    UCHAR report[NTASI_SMCBTN_HID_INPUT_REPORT_LEN];
+    size_t length = 0;
+    NTSTATUS status;
+
+    if (Context->Vhf == NULL)
+        return STATUS_DEVICE_NOT_READY;
+
+    if (ntasi_smcbtn_hid_pack_chord(Modifier, Keycode, report, sizeof(report),
+                                    &length) != NTASI_SMCBTN_HID_OK)
+        return STATUS_INTERNAL_ERROR;
+
+    /*
+     * VHF wants the WHOLE report including its leading report-id byte in
+     * reportBuffer, and the id repeated in reportId (AppleLidAngleHw.c,
+     * AppleMtpHidDriver.c do the same).
+     */
+    RtlZeroMemory(&transfer, sizeof(transfer));
+    transfer.reportId = report[0];
+    transfer.reportBuffer = report;
+    transfer.reportBufferLen = (ULONG)length;
+    status = VhfReadReportSubmit(Context->Vhf, &transfer);
+    if (NT_SUCCESS(status))
+        Context->KeysAsserted = (Modifier != 0 || Keycode != 0);
+    else
+        BTN_LOG(DPFLTR_ERROR_LEVEL, "VhfReadReportSubmit failed (%08lX)\n",
+                (ULONG)status);
+    return status;
+}
+
+/*
+ * Begin a chord "tap": send the key-DOWN now and DEFER the key-UP to the next
+ * poll (~60 ms later, via ReleasePending).  Deferring the release is what makes
+ * a stuck modifier impossible: the release is driven unconditionally at the top
+ * of every ProcessButton, so no chord can stay held for more than one poll --
+ * even if a report is dropped, or the Ctrl+Alt+Del secure-attention sequence
+ * switches desktops between the down and the up.  A stuck modifier is exactly
+ * what freezes all keyboard/trackpad input, so this invariant is the point.
+ * The ~60 ms gap also reads as a clean, human-scale keystroke to the OS.
+ */
+static VOID
+AppleSmcButtonsBeginTap(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context,
+    UCHAR Modifier,
+    UCHAR Keycode
+    )
+{
+    if (NT_SUCCESS(AppleSmcButtonsSubmitChord(Context, Modifier, Keycode))) {
+        Context->ReleasePending = TRUE;
+        Context->PressCount++;
+    }
+}
+
+VOID
+AppleSmcButtonsReleaseKeys(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    Context->ReleasePending = FALSE;
+    if (Context->KeysAsserted)
+        (VOID)AppleSmcButtonsSubmitChord(Context, 0u, 0u);
+}
+
+/*
+ * One debounced bHLD sample.  Policy:
+ *   - The lock chord (Win+L) fires on RELEASE of a short press, never on the
+ *     press edge -- so a keydown does not lock the instant it is seen, and a
+ *     brief contact bounce (< DEBOUNCE_MS) is ignored.
+ *   - A press held past LONGPRESS_MS raises Ctrl+Alt+Del once, BUT only when
+ *     LongPressEnabled (registry EnableLongPress=1) -- it is OFF by default
+ *     because the secure-attention desktop switch is easy to get wrong.
+ * Every key-down is released on the very next poll (see AppleSmcButtonsBeginTap)
+ * so a chord can never stick.  KeQueryInterruptTime is a monotonic 100 ns clock
+ * valid at PASSIVE_LEVEL.
+ */
+VOID
+AppleSmcButtonsProcessButton(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context,
+    BOOLEAN Down
+    )
+{
+    ULONGLONG now;
+
+    /*
+     * Deliver any deferred key-up FIRST -- this is the anti-stuck invariant.
+     * The defensive second branch drops a chord that is somehow still asserted
+     * with no release queued (a prior release submit that failed).
+     */
+    if (Context->ReleasePending) {
+        (VOID)AppleSmcButtonsSubmitChord(Context, 0u, 0u);
+        Context->ReleasePending = FALSE;
+    } else if (Context->KeysAsserted) {
+        (VOID)AppleSmcButtonsSubmitChord(Context, 0u, 0u);
+    }
+
+    now = (ULONGLONG)KeQueryInterruptTime();
+
+    if (Down) {
+        if (!Context->PressActive) {
+            Context->PressActive = TRUE;
+            Context->LongFired = FALSE;
+            Context->PressStart = now;
+            return;
+        }
+        if (Context->LongPressEnabled && !Context->LongFired) {
+            ULONGLONG heldMs = (now - Context->PressStart) / 10000ULL;
+
+            if (heldMs >= APPLE_SMC_BUTTONS_LONGPRESS_MS) {
+                /* Ctrl+Alt+Del -> secure attention screen (opt-in only). */
+                AppleSmcButtonsBeginTap(Context,
+                                        (UCHAR)(NTASI_SMCBTN_HID_MOD_LCTRL |
+                                                NTASI_SMCBTN_HID_MOD_LALT),
+                                        (UCHAR)NTASI_SMCBTN_HID_KEY_DELETE);
+                Context->LongFired = TRUE;
+            }
+        }
+        return;
+    }
+
+    /* Released. */
+    if (Context->PressActive) {
+        ULONGLONG heldMs = (now - Context->PressStart) / 10000ULL;
+
+        if (!Context->LongFired && heldMs >= APPLE_SMC_BUTTONS_DEBOUNCE_MS) {
+            /* Win+L -> lock the session. */
+            AppleSmcButtonsBeginTap(Context, (UCHAR)NTASI_SMCBTN_HID_MOD_LGUI,
+                                    (UCHAR)NTASI_SMCBTN_HID_KEY_L);
+        }
+        Context->PressActive = FALSE;
+    }
+}
+
+/*
+ * The System Control collection has no feature and no output reports.  Refuse
+ * both rather than silently succeeding, so a host that probes gets an error it
+ * can see instead of a phantom success.
+ */
+static VOID
+AppleSmcButtonsEvtVhfGetFeature(PVOID VhfClientContext,
+                                VHFOPERATIONHANDLE VhfOperationHandle,
+                                PVOID VhfOperationContext,
+                                PHID_XFER_PACKET HidTransferPacket)
+{
+    UNREFERENCED_PARAMETER(VhfClientContext);
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+    UNREFERENCED_PARAMETER(HidTransferPacket);
+    VhfAsyncOperationComplete(VhfOperationHandle, STATUS_NOT_SUPPORTED);
+}
+
+static VOID
+AppleSmcButtonsEvtVhfSetFeature(PVOID VhfClientContext,
+                                VHFOPERATIONHANDLE VhfOperationHandle,
+                                PVOID VhfOperationContext,
+                                PHID_XFER_PACKET HidTransferPacket)
+{
+    UNREFERENCED_PARAMETER(VhfClientContext);
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+    UNREFERENCED_PARAMETER(HidTransferPacket);
+    VhfAsyncOperationComplete(VhfOperationHandle, STATUS_NOT_SUPPORTED);
+}
+
+static VOID
+AppleSmcButtonsEvtVhfWriteReport(PVOID VhfClientContext,
+                                 VHFOPERATIONHANDLE VhfOperationHandle,
+                                 PVOID VhfOperationContext,
+                                 PHID_XFER_PACKET HidTransferPacket)
+{
+    UNREFERENCED_PARAMETER(VhfClientContext);
+    UNREFERENCED_PARAMETER(VhfOperationContext);
+    UNREFERENCED_PARAMETER(HidTransferPacket);
+    VhfAsyncOperationComplete(VhfOperationHandle, STATUS_NOT_SUPPORTED);
+}
+
+NTSTATUS
+AppleSmcButtonsCreateVhf(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    VHF_CONFIG config;
+    const UCHAR *descriptor;
+    size_t descriptorLength = 0;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    /*
+     * VhfCreate reports its PDO asynchronously; retrying a half-created PDO
+     * with the same instance ID bugchecks PnP (0xCA/1).  One attempt per
+     * prepare/release cycle, ever.
+     */
+    if (InterlockedCompareExchange(&Context->VhfCreateStarted, 1, 0) != 0)
+        return STATUS_SUCCESS;
+
+    descriptor = ntasi_smcbtn_hid_descriptor_bytes(&descriptorLength);
+    if (descriptor == NULL || descriptorLength == 0)
+        return STATUS_INTERNAL_ERROR;
+
+    RtlStringCchCopyW(Context->VhfInstanceId,
+                      RTL_NUMBER_OF(Context->VhfInstanceId), L"SMCPWR-0");
+
+    VHF_CONFIG_INIT(&config, WdfDeviceWdmGetDeviceObject(Context->Device),
+                    (USHORT)descriptorLength, (PUCHAR)descriptor);
+    config.VhfClientContext = Context;
+    /* VHF's byte count includes the terminating UTF-16 NUL. */
+    config.InstanceIDLength = (USHORT)sizeof(Context->VhfInstanceId);
+    config.InstanceID = Context->VhfInstanceId;
+    config.EvtVhfAsyncOperationGetFeature = AppleSmcButtonsEvtVhfGetFeature;
+    config.EvtVhfAsyncOperationSetFeature = AppleSmcButtonsEvtVhfSetFeature;
+    config.EvtVhfAsyncOperationWriteReport = AppleSmcButtonsEvtVhfWriteReport;
+
+    status = VhfCreate(&config, &Context->Vhf);
+    if (NT_SUCCESS(status))
+        status = VhfStart(Context->Vhf);
+
+    if (!NT_SUCCESS(status)) {
+        if (Context->Vhf != NULL) {
+            VhfDelete(Context->Vhf, TRUE);
+            Context->Vhf = NULL;
+        }
+        BTN_LOG(DPFLTR_ERROR_LEVEL, "VHF child creation failed (%08lX)\n",
+                (ULONG)status);
+        return status;
+    }
+
+    BTN_LOG(DPFLTR_INFO_LEVEL, "VHF keyboard (Win+L lock) child started\n");
+    return STATUS_SUCCESS;
+}
+
+VOID
+AppleSmcButtonsDeleteVhf(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    if (Context->Vhf != NULL) {
+        VhfDelete(Context->Vhf, TRUE);
+        Context->Vhf = NULL;
+    }
+    Context->KeysAsserted = FALSE;
+    Context->PressActive = FALSE;
+    Context->LongFired = FALSE;
+}
+
+/* --------------------------------------------------------- poll thread --- */
+
+static VOID
+AppleSmcButtonsPollOnce(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    NTSTATUS status;
+    BOOLEAN down = FALSE;
+
+    if (!Context->Link.Open) {
+        status = AppleSmcButtonsLinkOpen(&Context->Link);
+        if (!NT_SUCCESS(status))
+            return; /* transport not up yet; retry next tick */
+    }
+
+    /*
+     * Reading bHLD is authoritative for the current pressed state AND forces an
+     * SMC command round-trip, which drains any button/lid NOTIFICATION the SMC
+     * queued on the mailbox.  A GET_STATUS refresh then records what those
+     * notifications were for diagnostics.
+     */
+    status = AppleSmcButtonsLinkReadPowerHeld(&Context->Link, &down);
+    if (!NT_SUCCESS(status)) {
+        /* Interface likely vanished (owner stopped): drop it and re-find. */
+        AppleSmcButtonsLinkClose(&Context->Link);
+        return;
+    }
+
+    (VOID)AppleSmcButtonsLinkQueryStatus(&Context->Link);
+    Context->NotificationCountSeen = Context->Link.NotificationCount;
+    Context->LastNotificationSeen = Context->Link.LastNotification;
+
+    AppleSmcButtonsProcessButton(Context, down);
+}
+
+static KSTART_ROUTINE AppleSmcButtonsPollRoutine;
+static VOID
+AppleSmcButtonsPollRoutine(
+    PVOID StartContext
+    )
+{
+    PAPPLE_SMC_BUTTONS_CONTEXT context = (PAPPLE_SMC_BUTTONS_CONTEXT)StartContext;
+    LARGE_INTEGER interval;
+
+    /* Negative == relative, in 100 ns units. */
+    interval.QuadPart = -((LONGLONG)APPLE_SMC_BUTTONS_POLL_INTERVAL_MS * 10000);
+
+    for (;;) {
+        NTSTATUS wait = KeWaitForSingleObject(&context->PollStop, Executive,
+                                              KernelMode, FALSE, &interval);
+        if (wait == STATUS_SUCCESS)
+            break; /* stop event signalled */
+        AppleSmcButtonsPollOnce(context);
+    }
+
+    /* Leave the keyboard released on the way out. */
+    AppleSmcButtonsReleaseKeys(context);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+NTSTATUS
+AppleSmcButtonsStartPolling(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    HANDLE thread = NULL;
+    OBJECT_ATTRIBUTES attributes;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (Context->PollRunning)
+        return STATUS_SUCCESS;
+
+    KeClearEvent(&Context->PollStop);
+    Context->PressActive = FALSE;
+    Context->LongFired = FALSE;
+
+    InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, &attributes, NULL,
+                                  NULL, AppleSmcButtonsPollRoutine, Context);
+    if (!NT_SUCCESS(status)) {
+        BTN_LOG(DPFLTR_ERROR_LEVEL, "PsCreateSystemThread failed (%08lX)\n",
+                (ULONG)status);
+        return status;
+    }
+
+    status = ObReferenceObjectByHandle(thread, THREAD_ALL_ACCESS,
+                                       *PsThreadType, KernelMode,
+                                       (PVOID *)&Context->PollThread, NULL);
+    ZwClose(thread);
+    if (!NT_SUCCESS(status)) {
+        /* The thread is running detached; signal it to exit and give up the
+         * reference-based join.  It will terminate on the stop event. */
+        KeSetEvent(&Context->PollStop, IO_NO_INCREMENT, FALSE);
+        Context->PollThread = NULL;
+        return status;
+    }
+
+    Context->PollRunning = TRUE;
+    return STATUS_SUCCESS;
+}
+
+VOID
+AppleSmcButtonsStopPolling(
+    PAPPLE_SMC_BUTTONS_CONTEXT Context
+    )
+{
+    PAGED_CODE();
+
+    if (!Context->PollRunning)
+        return;
+
+    KeSetEvent(&Context->PollStop, IO_NO_INCREMENT, FALSE);
+    if (Context->PollThread != NULL) {
+        KeWaitForSingleObject(Context->PollThread, Executive, KernelMode, FALSE,
+                              NULL);
+        ObDereferenceObject(Context->PollThread);
+        Context->PollThread = NULL;
+    }
+    Context->PollRunning = FALSE;
+
+    /* The link is owned by the poll thread alone; safe to close now. */
+    AppleSmcButtonsLinkClose(&Context->Link);
+}

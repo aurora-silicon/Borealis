@@ -48,12 +48,17 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
                "AppleAgxWddm DDI table must be WDDM 2.0");
 
 #include "agxw_contract.h"
+#include "agxw_dma_copy.h"
 #include "agxw_barrier_elision.h"
+#include "agxw_backing_pool.h"
 #include "agxw_completion.h"
+#include "agxw_clock.h"
 #include "agxw_context.h"
 #include "agxw_context0.h"
 #include "agxw_firmware.h"
 #include "agxw_hardware.h"
+#include "agxw_history.h"
+#include "agxw_lifecycle.h"
 #include "agxw_kernel_uat.h"
 #include "agxw_kernel_policy.h"
 #include "agxw_memory.h"
@@ -80,12 +85,14 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "AppleDisplayLibrary.h"
 
 #define AGXW_POOL_TAG 'WXGA' /* "AGXW" */
+#define AGXW_SOURCE_ALIAS_SCRATCH_COUNT 2u
 
 #define AGXW_CHIP_ID_T6020 0x6020u
 #define AGXW_MAILBOX_DRAIN_LIMIT 1024u
 #define AGXW_MAILBOX_RING_CAPACITY 8193u
 #define AGXW_APPLICATION_RING_CAPACITY 1025u
 #define AGXW_LEGACY_NOTIFICATION_CAPACITY 256u
+#define AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET 64u
 
 typedef struct _AGXW_QUEUE_BACKEND_STATE AGXW_QUEUE_BACKEND_STATE,
     *PAGXW_QUEUE_BACKEND_STATE;
@@ -146,6 +153,25 @@ typedef struct _AGXW_KERNEL_ALLOCATION {
     MEMORY_CACHING_TYPE CacheType;
 } AGXW_KERNEL_ALLOCATION, *PAGXW_KERNEL_ALLOCATION;
 
+/* AGBP v1 has one 1-GiB data extent but AGX uses two architecturally distinct
+ * memory-attribute classes.  The lower half has one permanent Normal-cached
+ * CPU mapping and the upper half has one permanent noncached CPU mapping.
+ * No physical byte is present in both aliases. */
+#define AGXW_BACKING_POOL_CACHED_PAGE_COUNT \
+    (AGXW_BACKING_POOL_V1_PAGE_COUNT / 2u)
+#define AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE \
+    AGXW_BACKING_POOL_CACHED_PAGE_COUNT
+#define AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT \
+    (AGXW_BACKING_POOL_V1_PAGE_COUNT - \
+     AGXW_BACKING_POOL_CACHED_PAGE_COUNT)
+_Static_assert(
+    AGXW_BACKING_POOL_CACHED_PAGE_COUNT != 0u &&
+        AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT != 0u &&
+        AGXW_BACKING_POOL_CACHED_PAGE_COUNT +
+                AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT ==
+            AGXW_BACKING_POOL_V1_PAGE_COUNT,
+    "AGBP cache-class partition geometry");
+
 typedef struct _AGXW_INITDATA_ALLOCATION {
     AGXW_KERNEL_ALLOCATION Backing;
     uint64_t PrimaryDva;
@@ -165,6 +191,13 @@ typedef struct _AGXW_RECOVERY_REPORT {
     NTSTATUS BoundaryStatus;
     BOOLEAN Succeeded;
 } AGXW_RECOVERY_REPORT, *PAGXW_RECOVERY_REPORT;
+
+typedef enum _AGXW_COMPLETION_TIMEOUT_ACTION {
+    AgxwCompletionTimeoutApply = 0,
+    AgxwCompletionTimeoutRecover,
+    AgxwCompletionTimeoutDefer,
+    AgxwCompletionTimeoutDiscard,
+} AGXW_COMPLETION_TIMEOUT_ACTION;
 
 struct _AGXW_ADAPTER;
 typedef NTSTATUS (*AGXW_RECOVERY_HALTED_CALLBACK)(
@@ -298,6 +331,14 @@ _Static_assert(sizeof(struct agxw_asc_boot_trace) == 112u,
 typedef struct _AGXW_APERTURE_MAPPING {
     SIZE_T OffsetInPages;
     SIZE_T NumberOfPages;
+    /* Page offset of this mapping's first page WITHIN the allocation, taken
+     * verbatim from the MapApertureSegment MdlOffset argument.  This is an
+     * index, never a retained MDL pointer -- the PFN snapshot stays the only
+     * lifetime-safe view of the pages.  Without this index the ledger cannot
+     * say which part of an allocation a mapping covers, so a multi-call
+     * (64-KiB-chunked) mapping is indistinguishable from a partial alias and
+     * has to fail closed. */
+    SIZE_T AllocationPageOffset;
     uint64_t Generation;
     PHYSICAL_ADDRESS DummyPage;
     HANDLE Device;
@@ -325,6 +366,10 @@ typedef struct _AGXW_APERTURE_MAPPING {
 typedef struct _AGXW_PAGE_TABLE_SHADOW {
     SIZE_T BackingAperturePage;
     uint64_t BackingGeneration;
+    /* Retained exact live identity for a later per-context SetRoot callback
+     * after VidMm has already unmapped the aperture range. */
+    SIZE_T LastBackingAperturePage;
+    uint64_t LastBackingGeneration;
     uint64_t Generation;
     PVOID HardwareCpuAddress;
     PHYSICAL_ADDRESS HardwarePhysicalAddress;
@@ -479,6 +524,42 @@ struct agxw_display_allocation_trace {
 
 _Static_assert(sizeof(struct agxw_display_allocation_trace) == 104u,
                "display-allocation telemetry ABI drift");
+
+#define AGXW_SET_ADDRESS_TRACE_MAGIC 0x54415341u /* 'ASAT', LE */
+#define AGXW_SET_ADDRESS_TRACE_VERSION 1u
+#define AGXW_SET_ADDRESS_TRACE_VALUE_NAME L"AgxwSetAddressTrace"
+
+/* Append-only SetVidPnSourceAddress handoff evidence.  Keeping this separate
+ * from DisplayAllocationTrace preserves every frozen crash-forensics offset
+ * in AGXW_ADAPTER. */
+struct agxw_set_address_trace {
+    UINT32 Magic;
+    UINT32 Version;
+    UINT32 StructSize;
+    volatile LONG SetAddressCalls;
+    volatile LONG SetAddressStatus;
+    volatile LONG SetAddressRejectReason;
+    volatile LONG SetAddressIrql;
+    volatile LONG SetAddressSourceId;
+    volatile LONG SetAddressAllocationNull;
+    volatile LONG SetAddressAllocationLow;
+    volatile LONG SetAddressAllocationHigh;
+    volatile LONG SetAddressPrimarySegment;
+    volatile LONG SetAddressPrimaryAddressLow;
+    volatile LONG SetAddressPrimaryAddressHigh;
+    volatile LONG SetAddressContextCount;
+    volatile LONG SetAddressFlags;
+    volatile LONG SetAddressPrivateSize;
+    volatile LONG SetAddressPrivateNull;
+    volatile LONG SetAddressDisplayStarted;
+    volatile LONG SetAddressQueueDpcPresent;
+    volatile LONG SetAddressPublicationEntered;
+    volatile LONG SetAddressPoisoned;
+    volatile LONG SetAddressAllocationReferenced;
+};
+
+_Static_assert(sizeof(struct agxw_set_address_trace) == 92u,
+               "SetAddress telemetry ABI drift");
 
 /*
  * Adapter context. One per physical adapter, allocated by DxgkDdiAddDevice and
@@ -807,7 +888,7 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG AllocationDestroyDeferrals;
     /* Zero-copy UMA census: valid allocation leaves encoded directly from the
      * source PA.  ZcLeaf4KValidCount is expected to stay 0 (everything is 64K
-     * under the MinimumPageSize=64K contract); nonzero proves an allocation
+     * under the byte Alignment=64K contract); nonzero proves an allocation
      * slipped through 4K-granular and needs the group-coalesce contiguity. */
     volatile LONG ZcLeaf64KValidCount;
     volatile LONG ZcLeaf4KValidCount;
@@ -1101,9 +1182,10 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG SubmitComputeCodeCopyStatus;
     volatile LONG SubmitComputeCodeNonzeroWords;
     volatile LONG SubmitComputeCodeWord[AGXW_COMPUTE_DIAG_CODE_WORDS];
-    /* Sticky first-render snapshot. Unlike the generic/compute record this is
-     * not cleared by the image-copy submit which Honeykrisp emits immediately
-     * after rendering. Generation is published last. */
+    /* Rolling latest-render snapshot. Unlike the generic/compute record this
+     * is not cleared by the image-copy submit Honeykrisp emits immediately
+     * after rendering. Generation is cleared during replacement and published
+     * last so a TDR preserves an exact complete render record. */
     volatile LONG SubmitRenderGeneration;
     volatile LONG SubmitRenderVmId;
     volatile LONG SubmitRenderQueueId;
@@ -1203,8 +1285,8 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG SubmitRenderFragmentAttachmentCopyStatus;
     volatile LONG SubmitRenderFragmentAttachmentWord[
         AGXW_RENDER_DIAG_ATTACHMENT_WORDS];
-    /* v30 sticky first-render topology. Generation is still published last,
-     * after this complete observation-only tail has been recorded. */
+    /* v30 render topology, now rolling with the parent record. Generation is
+     * still published last after this observation-only tail is recorded. */
     volatile LONG SubmitRenderPlanCommandIndex;
     volatile LONG SubmitRenderPlanExplicitBarrierMask;
     volatile LONG SubmitRenderPlanExplicitBarrierIndex[
@@ -1272,6 +1354,24 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG SubmitBarrierElisionSourceTokenLow;
     volatile LONG SubmitBarrierElisionSourceTokenHigh;
     volatile LONG SubmitBarrierElisionSourceSchedulerFence;
+
+    /* Rolling render/TDR evidence.  SubmitRender* is published with the exact
+     * latest submit generation; ResetFromTimeout freezes these firmware-
+     * mutated fields before any queue ledger or retained epoch is rebuilt. */
+    volatile LONG SubmitRenderTdrGeneration;
+    volatile LONG SubmitRenderTdrFragmentMicroDvaLow;
+    volatile LONG SubmitRenderTdrFragmentMicroDvaHigh;
+    volatile LONG SubmitRenderTdrProgressStatus;
+    volatile LONG SubmitRenderTdrFragmentWorkCopyStatus;
+    volatile LONG SubmitRenderTdrFragmentWorkTail[
+        AGXW_RENDER_TDR_FRAGMENT_WORK_TAIL_WORDS];
+    volatile LONG SubmitRenderTdrFragmentAttachmentCopyStatus;
+    volatile LONG SubmitRenderTdrFragmentAttachmentWord[
+        AGXW_RENDER_TDR_FRAGMENT_ATTACHMENT_WORDS];
+    volatile LONG SubmitRenderTdrFragmentCountCopyStatus;
+    volatile LONG SubmitRenderTdrFragmentCount;
+    volatile LONG SubmitRenderTdrFragmentFinalizeCopyStatus;
+    volatile LONG SubmitRenderTdrFragmentFinalizeHasAttachments;
     /* Per logical queue/pipe receipt published only after dxgkrnl accepted a
      * successful scheduler terminal and the live terminal ledgers committed
      * their release. DeviceLock serializes receipt readers/writers. */
@@ -1408,7 +1508,293 @@ typedef struct _AGXW_ADAPTER {
 
     /* --- interrupt --- */
     ULONG InterruptMessageNumber;
+
+    /* Keep transaction-only fallback bytes after the crash-forensics fields
+     * so the frozen diagnostic offsets do not move. This is ordinary
+     * nonpaged CPU scratch: it never supplies a GPU PA and has no physical
+     * contiguity requirement. */
+    PVOID AllocationLeafTransactionStaging;
+    SIZE_T AllocationLeafTransactionStagingSize;
+    /* Debugger-controlled kth-record preparation failure. It validates that
+     * request abort releases every earlier alias and never modifies an
+     * allocation-owned backing before final commit. */
+    volatile LONG AllocationLeafTransactionFaultAfter;
+    volatile LONG AllocationLeafTransactionPrepareOrdinal;
+    /* Appended after every frozen crash field: adding this trace and later
+     * lifecycle telemetry must not move the TDR/render/completion offsets
+     * above. */
+    struct agxw_set_address_trace SetAddressTrace;
+    volatile LONG PnpStopAttempts;
+    volatile LONG PnpStopSuccesses;
+    volatile LONG PnpRestartAttempts;
+    volatile LONG PnpRestartSuccesses;
+    volatile LONG PnpRestartStatus;
+    volatile LONG LifecycleRestartStage;
+    volatile LONG LifecycleRestartStatus;
+    volatile LONG LifecycleOwnerMask;
+    volatile LONG LifecycleOwnerPolls;
+    /* A timer DPC cannot itself take DeviceLock or read firmware-owned Event
+     * memory at PASSIVE_LEVEL.  Do not route its poll through dxgkrnl's shared
+     * DPC/mailbox worker: a delayed mailbox item can otherwise suppress every
+     * later poll.  Appended after all frozen crash fields, this dedicated
+     * CriticalWorkQueue item coalesces while queued or running and retains its
+     * own lifetime/forward-progress census. */
+    WORK_QUEUE_ITEM HardwareCompletionPollWorkItem;
+    volatile LONG HardwareCompletionPollWorkQueued;
+    volatile LONG HardwareCompletionPollWorkFollowup;
+    volatile LONG HardwareCompletionPollWorkActive;
+    volatile LONG HardwareCompletionPollWorkActivePeak;
+    volatile LONG HardwareCompletionPollWorkRequestCount;
+    volatile LONG HardwareCompletionPollWorkEnqueueCount;
+    volatile LONG HardwareCompletionPollWorkCoalescedCount;
+    volatile LONG HardwareCompletionPollWorkEntryCount;
+    volatile LONG HardwareCompletionPollWorkExitCount;
+    volatile LONG HardwareCompletionPollWorkLastStatus;
+    volatile LONG ApplicationCompletionDrainEntryCount;
+    volatile LONG ApplicationCompletionDrainOwnerBusyCount;
+    volatile LONG ApplicationCompletionDrainOwnedCount;
+    volatile LONG ApplicationCompletionDrainExitCount;
+    /* DxgkCbNotifyInterrupt only publishes a scheduler terminal; dxgkrnl
+     * consumes it after DxgkCbNotifyDpc.  Keep an append-only request/ack
+     * handshake around the one per-adapter DPC so a QueueDpc(FALSE) race with
+     * an already-running callback cannot strand DMA_COMPLETED/PREEMPTED. */
+    volatile LONG SchedulerDpcRequestGeneration;
+    volatile LONG SchedulerDpcAckGeneration;
+    volatile LONG SchedulerDpcActive;
+    volatile LONG SchedulerDpcRequestCount;
+    volatile LONG SchedulerDpcQueueAttemptCount;
+    volatile LONG SchedulerDpcQueueSuccessCount;
+    volatile LONG SchedulerDpcQueueFalseCount;
+    volatile LONG SchedulerDpcCoalescedCount;
+    volatile LONG SchedulerDpcEntryCount;
+    volatile LONG SchedulerDpcExitCount;
+    volatile LONG SchedulerDpcNotifyCount;
+    volatile LONG SchedulerDpcRerunCount;
+    /* Dedicated ISR-safe retry.  This KDPC is independent of both completion
+     * timers, so a DIRQL QueueDpc(FALSE) can hand off to DISPATCH_LEVEL and
+     * legally arm the bounded timer if dxgkrnl still rejects the retry. */
+    KDPC SchedulerDpcRetryDpc;
+    volatile LONG SchedulerDpcRetryAttemptCount;
+    volatile LONG SchedulerDpcRetryQueuedCount;
+    volatile LONG SchedulerDpcRetryCoalescedCount;
+    volatile LONG SchedulerDpcRetryFireCount;
+    /* Appended transactional PnP truth.  The portable state machine is
+     * mutated only by PASSIVE lifecycle callbacks under DeviceLock. */
+    struct agxw_lifecycle_state Lifecycle;
+    /* CDD/basic-display source-to-primary Present path.  Append-only after
+     * every frozen crash-forensics field so a live probe can distinguish
+     * "CDD never called us" from validation, copy, or inherited-framebuffer
+     * refresh failure without moving any established offset. */
+    volatile LONG CddPresentEntryCount;
+    volatile LONG CddPresentBltCount;
+    volatile LONG CddPresentColorFillCount;
+    volatile LONG CddPresentPacketAcceptedCount;
+    volatile LONG CddPresentPacketExecutedCount;
+    volatile LONG CddPresentFailureCount;
+    volatile LONG CddPresentLastStatus;
+    volatile LONG CddPresentDiagnosticRefreshCount;
+    volatile LONG CddPresentDiagnosticRefreshStatus;
+    volatile LONG CddPresentLastRejectReason;
+    volatile LONG CddPresentLastFlags;
+    volatile LONG CddPresentLastContextFlags;
+    volatile LONG CddPresentLastSourceShape;
+    volatile LONG CddPresentLastDestinationShape;
+    volatile LONG CddPresentLastNumSrcAllocations;
+    volatile LONG CddPresentLastNumDstAllocations;
+    volatile LONG CddPresentLastSubRectCount;
+    volatile LONG CddPresentLastMultipassOffset;
+    /* v40 executor decision matrix.  Append-only: v39 and every frozen
+     * crash-forensics offset above remain unchanged. */
+    volatile LONG CddPresentExecuteStage;
+    volatile LONG CddPresentExecuteRawStatus;
+    volatile LONG CddPresentExecuteSourceState;
+    volatile LONG CddPresentExecuteDestinationState;
+    volatile LONG CddPresentExecuteSourceFormat;
+    volatile LONG CddPresentExecuteDestinationFormat;
+    volatile LONG CddPresentExecuteSourceWidth;
+    volatile LONG CddPresentExecuteSourceHeight;
+    volatile LONG CddPresentExecuteDestinationWidth;
+    volatile LONG CddPresentExecuteDestinationHeight;
+    volatile LONG CddPresentExecuteSourceRectWidth;
+    volatile LONG CddPresentExecuteSourceRectHeight;
+    volatile LONG CddPresentExecuteDestinationRectWidth;
+    volatile LONG CddPresentExecuteDestinationRectHeight;
+    volatile LONG CddPresentExecuteSourceResolveStatus;
+    volatile LONG CddPresentExecuteDestinationResolveStatus;
+    /* v41 direct-scanout bridge truth.  These are append-only after every
+     * frozen crash-forensics field. */
+    volatile LONG DisplayGetOrMapAttemptCount;
+    volatile LONG DisplayGetOrMapLastStatus;
+    volatile LONG DisplayGetOrMapLastStage;
+    volatile LONG DisplayMapScanoutAttemptCount;
+    volatile LONG DisplayMapScanoutLastStatus;
+    volatile LONG DisplayMapScanoutLastStage;
+    /* Compatibility telemetry for primary admission. Keep this tail
+     * append-only: every v41 crash-forensics offset above is frozen. The
+     * pointer aliases the authenticated AGBP mapping; individual primaries
+     * own ordinary bitmap leases rather than a separate physical arena. */
+    PVOID AllocationPrimaryArena;
+    volatile LONG AllocationPrimaryArenaFaultMode;
+    volatile LONG AllocationPrimaryArenaReserveCount;
+    volatile LONG AllocationPrimaryArenaReleaseCount;
+    volatile LONG AllocationPrimaryArenaFailureCount;
+    volatile LONG AllocationPrimaryArenaLastStatus;
+    /* Child-D0 ordering gate.  Append-only after the v41 and primary-arena
+     * tails: it closes the PASSIVE display worker before panel power changes,
+     * so deferred SetAddress slots can be coalesced without a stale replay. */
+    volatile LONG DisplayPowerWakeTransition;
+    /* Authenticated resource-15 GPU backing.  This tail remains mapped across
+     * PnP Stop and firmware restart epochs; Remove releases it only after the
+     * allocation/display/submission drain gate.  Bitmap operations are made
+     * under DeviceLock and reserve one contiguous native-16K range per
+     * allocation rather than one OS memory-manager request per leaf. */
+    struct ntasi_agx_resource_range BackingPoolResource;
+    struct agxw_backing_pool_v1 BackingPoolHeader;
+    PVOID BackingPoolMapping;
+    PUCHAR BackingPoolData;
+    SIZE_T BackingPoolMappingLength;
+    RTL_BITMAP BackingPoolBitmap;
+    PULONG BackingPoolBitmapBuffer;
+    ULONG BackingPoolPageCount;
+    volatile LONG BackingPoolReady;
+    volatile LONG BackingPoolLeaseCount;
+    volatile LONG BackingPoolLeasedPages;
+    volatile LONG BackingPoolHighWaterPages;
+    volatile LONG BackingPoolLeaseFailures;
+    /* Two adapter-lifetime mapping reservations replace thousands of
+     * per-record reservations. Source aliases retain PFN identity only; a
+     * Locked copy maps into one scratch slot and unmaps before publication or
+     * DeviceLock release. CDD source/destination copies use both slots. */
+    PVOID AllocationSourceAliasScratch[
+        AGXW_SOURCE_ALIAS_SCRATCH_COUNT];
+    ULONG AllocationSourceAliasScratchMask;
+    /* Disjoint aliases for the fixed AGBP cache-class partition.  The legacy
+     * BackingPoolMapping is header-only and BackingPoolData is the cached
+     * lower half; this append-only tail preserves every frozen diagnostic
+     * field and makes the noncached upper half explicit. */
+    PUCHAR BackingPoolNonCachedData;
+    SIZE_T BackingPoolCachedDataLength;
+    SIZE_T BackingPoolNonCachedDataLength;
+    /* v42: exact inherited-framebuffer compatibility-copy result.  This is
+     * append-only after every frozen crash field and records the page/stage
+     * that prevented an A408-rejection fallback from terminalizing the
+     * accepted SetAddress generation. */
+    volatile LONG DisplayCompatibilityCopyAttemptCount;
+    volatile LONG DisplayCompatibilityCopySuccessCount;
+    volatile LONG DisplayCompatibilityCopyLastStage;
+    volatile LONG DisplayCompatibilityCopyLastStatus;
+    volatile LONG DisplayCompatibilityCopyLastPageIndex;
+    volatile LONG DisplayCompatibilityCopyLastPageState;
+    volatile LONG DisplayCompatibilityCopyLastSource;
+    volatile LONG DisplayCompatibilityCopyLastLength;
+    /* v43: append-only SetRootPageTable resolver/backend/mapper boundary. */
+    volatile LONG SetRootCalls;
+    volatile LONG SetRootSuccesses;
+    volatile LONG SetRootFailures;
+    volatile LONG SetRootLastStage;
+    volatile LONG SetRootLastDetail;
+    volatile LONG SetRootContextLow;
+    volatile LONG SetRootContextHigh;
+    volatile LONG SetRootSegmentId;
+    volatile LONG SetRootOffsetLow;
+    volatile LONG SetRootOffsetHigh;
+    volatile LONG SetRootNumEntries;
+    volatile LONG SetRootVmId;
+    volatile LONG SetRootProcessLow;
+    volatile LONG SetRootProcessHigh;
+    volatile LONG SetRootDesiredLow;
+    volatile LONG SetRootDesiredHigh;
+    volatile LONG SetRootCurrentLow;
+    volatile LONG SetRootCurrentHigh;
+    volatile LONG SetRootResolvedLow;
+    volatile LONG SetRootResolvedHigh;
+    volatile LONG SetRootHistoricalMatch;
+    volatile LONG SetRootBackendResult;
+    volatile LONG SetRootPlatformStatus;
+    volatile LONG SetRootMapperStatus;
+    /* v44: exact SetRoot wrapper family and owning device identity. */
+    volatile LONG SetRootContextKind;
+    volatile LONG SetRootDeviceLow;
+    volatile LONG SetRootDeviceHigh;
+    volatile LONG SetRootDeviceFlags;
+    /* v45: why the display aperture resolver answered as it did for the CDD
+     * blit source.  STATUS_NOT_FOUND alone cannot distinguish "VidMm never
+     * mapped this allocation" from "it is mapped, in chunks the resolver
+     * refused", and those two have completely different fixes. */
+    volatile LONG CddSourceResolveAllocationPages;
+    volatile LONG CddSourceResolveMappingMatches;
+    volatile LONG CddSourceResolveMappedPages;
+    volatile LONG CddSourceResolveBaseFound;
+    volatile LONG CddSourceResolveBaseOffsetPages;
+    volatile LONG CddSourceResolveBasePageCount;
+    volatile LONG CddSourceResolveContiguousPages;
+    volatile LONG CddSourceResolveRejectPartial;
+    volatile LONG CddSourceResolveRejectAlign;
+    volatile LONG CddSourceResolveRejectDiscontiguous;
+    /* v45: the fallback validator collapses ~20 per-page predicates into one
+     * STATUS_INVALID_DEVICE_STATE.  Name the page and the predicate. */
+    volatile LONG CddFallbackFailPageIndex;
+    volatile LONG CddFallbackFailPredicate;
+    volatile LONG CddFallbackFailRecordState;
+    /* v45: DxgkDdiPatch entry accounting.  Under GpuMmu there is no patch
+     * list, so the resident CDD executor may never be reachable at all --
+     * but nothing measured that, which left it looking like a live path. */
+    volatile LONG CddPatchCallCount;
+    volatile LONG CddPatchPagingCount;
+    volatile LONG CddPatchRecordNullCount;
+    volatile LONG CddPatchRejectCount;
+    volatile LONG CddPatchPromotedCount;
+    volatile LONG CddPatchLastPatchListLength;
+    /* v46: the GPU-VA source route -- the only way to reach a CDD blit source
+     * that dxgkrnl never put in a segment. */
+    volatile LONG CddSourceVaLow;
+    volatile LONG CddSourceVaHigh;
+    volatile LONG CddDestinationVaLow;
+    volatile LONG CddDestinationVaHigh;
+    volatile LONG CddVaCopyAttempts;
+    volatile LONG CddVaCopySuccesses;
+    volatile LONG CddVaCopyLastStatus;
+    volatile LONG CddVaCopyLastResult;
+    volatile LONG CddVaCopyFailureVaLow;
+    volatile LONG CddVaCopyFailureVaHigh;
+    volatile LONG CddVaCopyRowsCopied;
+    volatile LONG CddVaCopyBytesLow;
+    /* v47: what the source actually CONTAINED.  The copy can succeed across the
+     * whole surface and still deliver a black frame, and status alone cannot
+     * say whether the source was empty or we read the wrong memory.  OR-ing
+     * every byte we copy answers it: zero means the source really is blank. */
+    volatile LONG CddVaCopyByteOr;
+    volatile LONG CddVaCopyNonZeroPages;
+    volatile LONG CddVaCopyPagesCopied;
+    volatile LONG CddVaCopyFirstNonZeroOffset;
+    /* v48: the stride actually used for each surface. width*4 and the
+     * 128-byte-aligned variant differ by 64 bytes at 3024 wide, which is a
+     * one-row-per-189-rows shear -- visible tearing, not a subtle artifact. */
+    volatile LONG CddSourcePitch;
+    volatile LONG CddDestinationPitch;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
+
+/* These offsets are a deliberate crash-forensics ABI for the exact production
+ * ARM64 miniport.  A held VIDEO_TDR_FAILURE has no guest agent, so the bounded
+ * BigPool reader validates Identity and reads only this one allocation.  Fail
+ * the strict build if a source edit would silently invalidate that decoder. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x552c8u,
+               "AGXW_ADAPTER crash snapshot size");
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x32c8u,
+               "AGXW_ADAPTER TDR offset");
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x3628u,
+               "AGXW_ADAPTER identity offset");
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x46130u,
+               "AGXW_ADAPTER submit offset");
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x4666cu,
+               "AGXW_ADAPTER render offset");
+_Static_assert(
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x47904u,
+    "AGXW_ADAPTER barrier offset");
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x47948u,
+               "AGXW_ADAPTER render TDR offset");
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x53c50u,
+               "AGXW_ADAPTER completion offset");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
 #define AGXW_CONTEXT_MAGIC 0x54584347u /* 'GCXT' */
@@ -1494,6 +1880,64 @@ typedef struct _AGXW_CONTEXT {
     BOOLEAN GdiContext;
 } AGXW_CONTEXT, *PAGXW_CONTEXT;
 
+/*
+ * DxgkDdiPresent builds this fixed scheduler-owned record for the privileged
+ * GDI context.  The allocation handles remain live through Patch because the
+ * matching Present allocation-list references own the packet.  Patch is the
+ * first boundary at which VidMm supplies resident aperture addresses; it
+ * executes the CPU fallback there and records a terminal consumed by the
+ * no-fail legacy SubmitCommand callback.
+ */
+#define AGXW_CDD_PRESENT_MAX_RECTS 64u
+#define AGXW_CDD_DMA_MAGIC UINT32_C(0x50444443) /* 'CDDP' */
+#define AGXW_CDD_DMA_VERSION 2u
+#define AGXW_CDD_DMA_FLAG_BLT UINT32_C(0x1)
+#define AGXW_CDD_DMA_FLAG_COLOR_FILL UINT32_C(0x2)
+#define AGXW_CDD_DMA_STATE_BUILT 1u
+#define AGXW_CDD_DMA_STATE_PATCHED 2u
+#define AGXW_CDD_DMA_STATE_FAILED 3u
+
+typedef struct _AGXW_CDD_DMA_MARKER {
+    ULONG Magic;
+    ULONG Version;
+    ULONG StructSize;
+    ULONG Flags;
+    uint64_t SourceApertureOffset;
+    uint64_t DestinationApertureOffset;
+} AGXW_CDD_DMA_MARKER, *PAGXW_CDD_DMA_MARKER;
+
+typedef struct _AGXW_CDD_DMA_PRIVATE {
+    ULONG Magic;
+    ULONG Version;
+    ULONG StructSize;
+    ULONG Flags;
+    HANDLE SourceAllocation;
+    HANDLE DestinationAllocation;
+    UINT RectCount;
+    UINT Color;
+    RECT SourceRect;
+    RECT DestinationRect;
+    RECT DestinationRects[AGXW_CDD_PRESENT_MAX_RECTS];
+    volatile LONG State;
+    volatile LONG Status;
+    uint64_t SourceApertureOffset;
+    uint64_t DestinationApertureOffset;
+    /* v2.  The GDI context declares Caps.NoPatchingRequired, so dxgkrnl never
+     * calls DxgkDdiPatch and never places these allocations in the aperture
+     * segment -- it addresses them by GPU virtual address instead.  The CDD
+     * blit source is therefore invisible to the aperture ledger no matter how
+     * the ledger is searched, and DXGK_PRESENTALLOCATIONINFO's
+     * AllocationVirtualAddress is the only handle we are given on it.  Zero
+     * means dxgkrnl supplied no VA for that surface. */
+    uint64_t SourceVirtualAddress;
+    uint64_t DestinationVirtualAddress;
+} AGXW_CDD_DMA_PRIVATE, *PAGXW_CDD_DMA_PRIVATE;
+
+_Static_assert(sizeof(AGXW_CDD_DMA_MARKER) == 32u,
+               "CDD DMA marker ABI drift");
+_Static_assert(sizeof(AGXW_CDD_DMA_PRIVATE) == 1136u,
+               "CDD DMA private ABI drift");
+
 /* Immutable submit snapshot. The CPU aliases in Rings remain valid only
  * while DeviceLock is held; no caller may cache them past that boundary. */
 typedef struct _AGXW_SUBMIT_CONTEXT_VIEW {
@@ -1502,7 +1946,7 @@ typedef struct _AGXW_SUBMIT_CONTEXT_VIEW {
     uint32_t QueueGeneration;
     uint32_t VmId;
     uint32_t Priority;
-    uint32_t Reserved;
+    uint32_t FirmwareQueueId;
     uint64_t UscExecBase;
     struct ntasi_agx_g14x_queue_backing_config Queue;
     struct agxw_queue_buffer_materialized Buffer;
@@ -1543,6 +1987,7 @@ VOID AgxwWriteAdmissionTrace(
 VOID AgxwInitializeDisplayAllocationTrace(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwWriteDisplayAllocationTrace(
     _In_ PAGXW_ADAPTER Adapter);
+VOID AgxwWriteSetAddressTrace(_In_ PAGXW_ADAPTER Adapter);
 
 NTSTATUS AgxwRecoveryHaltResume(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -1599,12 +2044,54 @@ NTSTATUS AgxwInitializeAllocationFallbackPool(
     _Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwDestroyAllocationFallbackPool(
     _Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwAcquireBackingPool(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct ntasi_agx_resource_range *Range);
+NTSTATUS AgxwDestroyBackingPool(
+    _Inout_ PAGXW_ADAPTER Adapter);
+/* Adapter-owned native-16K backing for firmware/RTKit/queue objects.  Locked
+ * variants require PASSIVE_LEVEL with DeviceLock held; unlocked variants
+ * acquire it.  CpuAddress is a permanent cache-class-correct pool alias and
+ * Mdl/PhysicalPages retain the exact physical identity until Release. */
+NTSTATUS AgxwBackingPoolAllocateKernelLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    SIZE_T Size,
+    MEMORY_CACHING_TYPE CacheType,
+    _Out_ PAGXW_KERNEL_ALLOCATION Allocation);
+VOID AgxwBackingPoolReleaseKernelLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_KERNEL_ALLOCATION Allocation);
+NTSTATUS AgxwBackingPoolAllocateKernel(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    SIZE_T Size,
+    MEMORY_CACHING_TYPE CacheType,
+    _Out_ PAGXW_KERNEL_ALLOCATION Allocation);
+VOID AgxwBackingPoolReleaseKernel(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_KERNEL_ALLOCATION Allocation);
+/* DeviceLock is held.  Remove may release adapter-owned primary backing only
+ * after every allocation and submission/display reference is gone. */
+NTSTATUS AgxwValidateAllocationRemoveReadyLocked(
+    _In_ PAGXW_ADAPTER Adapter);
 /* Resolve one physical AGX leaf back to the allocation shadow that owns it.
  * Submit obtains this address from the live per-VM UAT walk, so these helpers
  * never scan/copy unrelated processes or allocations. DeviceLock is held. */
 NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t PhysicalAddress);
+/* Diagnostic-only comparison of the exact VidMm source bytes and the native
+ * fallback backing bytes for one live fragmented leaf. DeviceLock is held. */
+NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _Out_writes_bytes_(ByteCount) PVOID SourceBytes,
+    _Out_writes_bytes_(ByteCount) PVOID ShadowBytes,
+    _In_ SIZE_T ByteCount,
+    _Out_ uint64_t *SourcePhysicalAddress);
+NTSTATUS AgxwFlushDirectPhysicalForDeviceLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ uint64_t PhysicalAddress,
+    _In_ BOOLEAN DeviceWritesMemory);
 NTSTATUS AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t PhysicalAddress);
@@ -1650,6 +2137,34 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
     _In_ uint64_t ApertureOffset,
     _Out_writes_bytes_(Length) PVOID Destination,
     _In_ SIZE_T Length);
+/* SourceVirtualAddress/CopySource are the GpuMmu route: used only when the
+ * source is describable by neither the aperture ledger nor its shadow records,
+ * which is the normal state for a CDD blit source under a NoPatchingRequired
+ * context.  Pass 0/NULL to keep the aperture-only behaviour. */
+NTSTATUS AgxwExecuteCddPresent(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE SourceAllocation,
+    _In_ HANDLE DestinationAllocation,
+    _In_reads_(RectCount) const RECT *DestinationRects,
+    _In_ UINT RectCount,
+    _In_ const RECT *SourceRect,
+    _In_ const RECT *DestinationRect,
+    _In_ UINT Color,
+    _In_ BOOLEAN ColorFill,
+    _In_ uint64_t SourceVirtualAddress,
+    _In_opt_ const struct agxw_dma_copy_source *CopySource);
+NTSTATUS AgxwExecuteCddPresentResident(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_opt_ HANDLE SourceAllocation,
+    _In_ uint64_t SourceApertureOffset,
+    _In_ HANDLE DestinationAllocation,
+    _In_ uint64_t DestinationApertureOffset,
+    _In_reads_(RectCount) const RECT *DestinationRects,
+    _In_ UINT RectCount,
+    _In_opt_ const RECT *SourceRect,
+    _In_ const RECT *DestinationRect,
+    _In_ UINT Color,
+    _In_ BOOLEAN ColorFill);
 BOOLEAN AgxwReferenceDisplayAllocation(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle,
@@ -1680,6 +2195,10 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwBeginDisplayPowerWakeTransition(
+    _Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwEndDisplayPowerWakeTransition(
+    _Inout_ PAGXW_ADAPTER Adapter, BOOLEAN PromoteNewest);
 NTSTATUS AgxwControlDisplayVsync(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ DXGK_INTERRUPT_TYPE InterruptType,
@@ -1713,6 +2232,8 @@ VOID AgxwPagingRegisterSystemContextLocked(
     _In_ BOOLEAN IsCompanion);
 VOID AgxwPagingUnregisterSystemContextLocked(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ PVOID Context);
+UINT AgxwPagingClassifySystemContextLocked(
+    _In_ PAGXW_ADAPTER Adapter, _In_ PVOID Context);
 /* DeviceLock must be held after all devices/VMs for ProcessHandle are gone. */
 VOID AgxwReleasePageTableShadowsForProcessLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
@@ -1725,6 +2246,15 @@ BOOLEAN AgxwResolveGpuPhysicalAddressLocked(
     SIZE_T Length,
     _In_opt_ HANDLE OwnerProcess,
     _Out_ uint64_t *PhysicalAddress);
+/* DeviceLock must be held. Exact historical Segment-1 SetRoot identity only;
+ * arbitrary unresolved aperture offsets are never accepted. */
+BOOLEAN AgxwResolveHistoricalPageTableRootLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ CONST D3DGPU_PHYSICAL_ADDRESS *Address,
+    _In_ HANDLE OwnerProcess,
+    uint64_t DesiredRoot,
+    _Out_ uint64_t *PhysicalAddress,
+    _Out_ UINT *Detail);
 BOOLEAN AgxwResolveGpuCpuPageLocked(
     _In_ PAGXW_ADAPTER Adapter,
     uint64_t PhysicalAddress,
@@ -1766,12 +2296,6 @@ BOOLEAN AgxwProcessRootSnapshotLocked(
     ULONG Pasid,
     _Out_ uint64_t *RootPhysicalAddress,
     _Out_ UINT *RootEntries);
-BOOLEAN AgxwProcessRootPublishFromPagingLocked(
-    _In_ PAGXW_ADAPTER Adapter,
-    _In_ HANDLE ProcessHandle,
-    uint64_t RootPhysicalAddress,
-    UINT RootEntries);
-
 /* AppleAgxWddmProcess.c -- WDDM process handles and VidMm root publication. */
 NTSTATUS AgxwCreateProcess(
     _In_ CONST HANDLE hAdapter,
@@ -1794,6 +2318,16 @@ NTSTATUS AgxwDestroyContext(_In_ HANDLE hContext);
 BOOLEAN AgxwResolveContextVmId(_In_ HANDLE hContext,
                                _In_ PAGXW_ADAPTER Adapter,
                                _Out_ uint32_t *VmId);
+/* DeviceLock must be held. SetRootPageTable additionally admits exact
+ * lightweight wrappers that own an ordinary device VM; a SystemDevice
+ * SystemContext is returned as the explicit rootless kind with VmId zero. */
+BOOLEAN AgxwResolveSetRootContextLocked(
+    _In_ HANDLE hContext,
+    _In_ PAGXW_ADAPTER Adapter,
+    _Out_ uint32_t *VmId,
+    _Out_ UINT *ContextKind,
+    _Outptr_ PAGXW_DEVICE *Device,
+    _Out_ UINT *Detail);
 /* DeviceLock is the sole queue-lifetime/ledger lock today: there is no
  * independent QueueLock. SubmitCommandVirtual acquires DeviceLock exclusive,
  * resolves this view, and retains the lock through ledger reservation, ring
@@ -1806,10 +2340,14 @@ NTSTATUS AgxwResolveSubmitContextLocked(
 
 /* AppleAgxWddmQueue.c -- persistent context queue/UAT backing. */
 NTSTATUS AgxwInitializeQueueBackend(_Inout_ PAGXW_ADAPTER Adapter);
-VOID AgxwEnableQueueBackend(_Inout_ PAGXW_ADAPTER Adapter);
+NTSTATUS AgxwEnableQueueBackend(_Inout_ PAGXW_ADAPTER Adapter);
 /* PASSIVE_LEVEL + DeviceLock. Rebuild every firmware-visible retained queue
  * byte after a verified TDR ASC stop; no backing or DVA changes ownership. */
 NTSTATUS AgxwQueueRebuildRetainedFirmwareEpochLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
+/* PASSIVE_LEVEL + DeviceLock. Reopen the rebuilt queue only after retained
+ * ASC/RTKit/initdata freshness has been proved by the lifecycle owner. */
+NTSTATUS AgxwQueuePublishRetainedFirmwareEpochLocked(
     _Inout_ PAGXW_ADAPTER Adapter);
 /* PASSIVE_LEVEL + DeviceLock. The prepare half runs only while fw_status says
  * halted and leaves the backend globally poisoned. The publish half runs from
@@ -1947,6 +2485,16 @@ NTSTATUS AgxwQueueSubmitBackingValidateWritebackLocked(
 NTSTATUS AgxwQueueSubmitBackingResetWritebackLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing);
+NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    _In_ uint64_t PhysicalAddress);
+NTSTATUS AgxwQueueSubmitBackingValidateReadsLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_SUBMIT_BACKING *Backing);
+NTSTATUS AgxwQueueSubmitBackingResetReadsLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing);
 NTSTATUS AgxwQueueSubmitBackingClaimWritebackGateLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMIT_BACKING Backing);
@@ -2003,6 +2551,14 @@ NTSTATUS AgxwQueuePublicationThresholdLocked(
     _In_ const struct agxw_submit_transaction *Transaction,
     _Outptr_result_bytebuffer_(*Size) uint8_t **Data,
     _Out_ SIZE_T *Size);
+NTSTATUS AgxwQueuePublicationBufferCounterLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_submit_transaction *Transaction,
+    _Outptr_result_bytebuffer_(*Size) uint8_t **Data,
+    _Out_ SIZE_T *Size);
+NTSTATUS AgxwQueuePublicationBufferCounterFlushLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_submit_transaction *Transaction);
 NTSTATUS AgxwQueuePublicationBoundaryLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_submit_transaction *Transaction,
@@ -2016,11 +2572,34 @@ int AgxwQueueCompletionEventPrepareLocked(
 NTSTATUS AgxwQueueCaptureCompletionProgressLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_opt_ const struct agxw_completion_transaction *Transaction);
+/* TDR-only reader for exact fragment work/microsequence subranges still
+ * owned by a published PendingBacking.  This never accepts UMD memory or an
+ * arbitrary context-0 DVA and requires a proven firmware/DMA stop. */
+int AgxwQueueCopyRetainedSubmissionRangeLocked(
+    _In_ PAGXW_ADAPTER Adapter, uint16_t Role, uint64_t Dva,
+    _Out_writes_bytes_(Size) PVOID Destination, SIZE_T Size);
+NTSTATUS AgxwSubmitCaptureLastRenderTdrLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
 int AgxwQueueCompletionEventApplyLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ struct ntasi_agx_event_channel_live *Live,
     _Inout_ struct agxw_completion_store *CompletionStore,
     _Inout_ struct agxw_completion_transaction *Transaction);
+int AgxwQueueCompletionTimeoutActionLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct ntasi_agx_event_channel_live *Live,
+    _In_ const struct agxw_completion_transaction *Transaction,
+    _Out_ AGXW_COMPLETION_TIMEOUT_ACTION *Action);
+int AgxwQueueCompletionTimeoutDiscardLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ struct ntasi_agx_event_channel_live *Live,
+    _Inout_ struct agxw_completion_transaction *Transaction);
+VOID AgxwQueueCompletionTimeoutRecoveryResultLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ NTSTATUS Status,
+    _In_ const AGXW_RECOVERY_REPORT *Report);
+VOID AgxwQueueCompletionTimeoutResetLocked(
+    _Inout_ PAGXW_ADAPTER Adapter);
 int AgxwQueueCompletionNotificationBeginLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ struct agxw_completion_store *CompletionStore,
@@ -2077,11 +2656,18 @@ NTSTATUS AgxwCompletionNotifyScheduler(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_completion_notification *Notification);
 BOOLEAN AgxwCompletionQueueDpc(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionRetryDpc(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionInitializeDeferred(_Inout_ PAGXW_ADAPTER Adapter);
-VOID AgxwCompletionCancelDeferred(_Inout_ PAGXW_ADAPTER Adapter);
+/* PnP stop cancels both timer producers without globally flushing unrelated
+ * DPCs while dxgkrnl owns its synchronization boundary. */
+BOOLEAN AgxwCompletionQuiesceDeferred(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionCancelDeferred(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionResumeDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionNotePagingActivity(_Inout_ PAGXW_ADAPTER Adapter);
-VOID AgxwCompletionRetryLegacyNotification(_Inout_ PAGXW_ADAPTER Adapter);
-VOID AgxwCompletionRetryPreemptNotification(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionRetryLegacyNotification(
+    _Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionRetryPreemptNotification(
+    _Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionEnqueueImmediateFence(
     _Inout_ PAGXW_ADAPTER Adapter,
     UINT SubmissionFenceId,
@@ -2094,9 +2680,12 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
     BOOLEAN Fault);
 /* PASSIVE_LEVEL, DeviceLock held. Legal only after either verified ASC STOP or
  * a fresh fw_status.halted observation, plus mailbox quiescence. TDR/dxgkrnl
- * owns and discards the old scheduler fence state. */
+ * owns and discards the old scheduler fence state.  A PnP stop passes FALSE
+ * because no scheduler terminal from the stopped adapter may cross into the
+ * next StartDevice epoch; TDR passes TRUE for CPU-completed cleanup paging. */
 NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
-    _Inout_ PAGXW_ADAPTER Adapter);
+    _Inout_ PAGXW_ADAPTER Adapter,
+    BOOLEAN RetainPagingTerminals);
 NTSTATUS AgxwCompletionDiscardEventTailAfterFirmwareHaltLocked(
     _Inout_ PAGXW_ADAPTER Adapter);
 NTSTATUS AgxwCompletionDrainApplicationRing(

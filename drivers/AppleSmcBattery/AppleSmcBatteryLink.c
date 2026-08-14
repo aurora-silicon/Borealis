@@ -191,6 +191,28 @@ AppleSmcBatteryLinkCall(
                      "installed AppleSmcGpio.sys is older than this driver\n",
                      APPLE_SMCGPIO_DIAG_VERSION);
         }
+        /*
+         * STATUS_INVALID_DEVICE_REQUEST here is NOT AppleSmcGpio refusing:
+         * its handler never returns that status for a well-formed
+         * version-%u call.  It is GpioClx declining to route the IOCTL at
+         * all.  Measured on J414s (msgpioclx 26100 ARM64): the class
+         * extension dispatches controller-specific functions to the
+         * miniport only for resource-hub CONNECTION handles; on a handle
+         * opened through the device interface -- the only handle this
+         * driver can obtain -- it completes every function with this status
+         * and the miniport never runs.  No retry, reopen or battery-side
+         * change can clear it; the diagnostic surface has to be served
+         * before GpioClx's queues, which is an AppleSmcGpio-side change.
+         * See ntasi_smc_battery_link_classify() for the full argument.
+         */
+        if (status == STATUS_INVALID_DEVICE_REQUEST) {
+            LINK_LOG(DPFLTR_ERROR_LEVEL,
+                     "SMC diagnostic surface unroutable: GpioClx refused "
+                     "IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION on the "
+                     "interface handle (v%u call never reached "
+                     "AppleSmcGpio)\n",
+                     APPLE_SMCGPIO_DIAG_VERSION);
+        }
     }
     return status;
 }

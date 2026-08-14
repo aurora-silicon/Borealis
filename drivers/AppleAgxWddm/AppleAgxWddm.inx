@@ -1359,7 +1359,227 @@ Provider    = %ProviderString%
 ; 0.1.240.0 isolates the fragment hang observed after successful desktop
 ; startup by selecting the existing non-clustered T6020 render path while
 ; retaining measured topology, paging, command streams, and display policy.
-DriverVer   = 08/12/2026,0.1.240.0
+; 0.1.241.0 keeps that KMD path and isolates Honeykrisp's render semantics:
+; current D3DKMT transport, 64-KiB allocation, W^X and scanout contracts are
+; retained while fragment/write-set and shader transform patches are omitted.
+; 0.1.242.0 restores the complete current Honeykrisp renderer and measured
+; clustered T6020 work shape. Diagnostics v34 roll with every render and freeze
+; the last fragment work/microsequence state at TDR entry before queue rebuild.
+; 0.1.243.0 yields DeviceLock for an already-finishing prior-pipe scheduler
+; terminal, then removes its redundant firmware barrier only after the exact
+; queue/slot/stamp/receipt proof commits. TDR heap reads use context 0.
+; 0.1.244.0 waits before immutable submit preflight, then builds barriers from
+; one lock-consistent prior-event snapshot. A source that retires during the
+; wait can no longer leave a firmware barrier referring to its freed slot.
+; 0.1.245.0 suppresses the first-render InitBuffer consistently in reservation
+; prediction and materialization after .244 proved no vertex timestamp/stamp
+; was written from the consumed {InitBuffer, RunVertex} ring.
+; 0.1.246.0 restores the required InitBuffer and separates the recyclable
+; logical ContextId from a globally monotonic firmware queue identity. QueueInfo,
+; notifier generation, Start* event generation, and client sequence now follow
+; upstream Asahi's non-reused identity across queue lifetimes.
+; 0.1.247.0 preserves a successfully established TVB firmware-slot token after
+; the final Scene releases its active guard. Pre-publication aborts and faulted
+; terminals still invalidate it. This matches upstream Asahi and eliminates the
+; per-frame InitBuffer/127-slot churn that ended at the captured slot-121 TDR.
+; 0.1.248.0 adds exact direct-leaf DMA cache maintenance at the submit
+; publication boundary. Late CPU-generated BG/EOT shader bytes and GPU output
+; can no longer remain hidden behind the false assumption that shared physical
+; UMA pages are automatically CPU/device cache coherent.
+; 0.1.249.0 makes legal VidMm 64K-to-4K paging conversion no-fail: every
+; allocation admits inactive native 16K fallback leaves at CreateAllocation,
+; while one adapter transaction arena stages whole-request replacements.
+; Direct physically coalescible leaves remain zero-copy.
+; 0.1.250.0 describes every admitted fallback slice with an explicit PFN MDL.
+; The mapped arena VA is not incorrectly passed to IoBuildPartialMdl against
+; MmAllocatePagesForMdlEx's unrelated source virtual range.
+; 0.1.251.0 follows each render BG/EOT USC control stream to its linked shader
+; and descriptor pages and synchronizes those exact leaves before firmware
+; publication. Valid mappings can no longer expose zero stale meta-shader code.
+; 0.1.252.0 honors the USC texture record's explicit descriptor count and
+; synchronizes exactly count*24 bytes. A valid zero-count partial program no
+; longer fails merely because its ignored buffer field names zero storage.
+; 0.1.253.0 gathers fragmented CPU-authored pages through their exact cached
+; source alias after cache clean. Late BG/EOT shader writes can no longer be
+; lost by a stale physical-memory read before the native 16-KiB shadow copy.
+; 0.1.254.0 additionally drains remote CPU write-combine buffers once per
+; fragmented submit before gathering through the cache-compatible alias.
+; 0.1.255.0 preserves the exact BG/EOT USC control stream and linked-code
+; page in the existing pre-publication diagnostic slots even when validation
+; rejects the render before materialization.
+; 0.1.256.0 compares the exact failing BG code bytes in VidMm's original
+; source PFNs with the native fallback backing after the submit-time gather.
+; 0.1.259.0 also parses authenticated VidMm payload PFNs through a transient
+; cache-compatible alias instead of a stale physical MmCopyMemory view.
+; 0.1.261.0 executes Honeykrisp BG/EOT programs at compiler main_offset.
+; Cached CPU mappings now require the explicit D3DKMTInvalidateCache ownership
+; transitions already emitted by Honeykrisp instead of being falsely treated
+; as hardware coherent.
+; 0.1.262.0 distinguishes desktop primaries in the private allocation contract.
+; Shared primaries are CPU-visible write-combined allocations; unlike cached
+; shadow/staging/GDI allocations they never return DXGK Cached, which WDDM
+; explicitly forbids together with D3DDDI_ALLOCATIONINFO2::Primary.
+; 0.1.263.0 bounds Honeykrisp's generated AGX disassembler by the exact
+; remaining shader byte count. LogonUI can no longer crash when a valid short
+; shader tail has fewer than the decoder's 16 lookahead bytes before a heap
+; boundary; the decoder zero-pads only its private lookahead copy.
+; 0.1.264.0 completes the WDDM 2.0 primary/flip capability contract. The
+; section-backed primary implemented by the standard-allocation path is now
+; advertised to VidMm, and the claimed MMIO VSync flip path reports its one
+; retained pending-flip slot instead of a contradictory queue depth of zero.
+; 0.1.265.0 fixes the exact CCD activation failure captured by DxgKrnl ETW:
+; WDDM 2.0 consumes DXGK_ALLOCATIONINFO's union as byte Alignment, while the
+; compressed page-size writes produced 0x41000 and failed the power-of-two
+; GPUVA gate before CommitVidPn. Allocations now publish exact 64-KiB byte
+; alignment, and shared primaries publish their linear pitch on OpenAllocation.
+; Triton also advertises D3D11.1 before 11.0 and fails a short version buffer
+; with its required count, removing the post-admission device retry loop.
+; 0.1.266.0 removes the aggregate 32-MiB fully-required contiguous-chunk
+; shadow transaction arena from AddDevice. That allocation forced VidMm's
+; physical-memory compactor into a cross-CPU rendezvous and exposed a 0x101
+; clock watchdog before StartDevice. Transaction replacement bytes now use
+; bounded preallocated CPU staging while live native shadow identities remain
+; stable; allocation-owned fallback admission is fail-fast and rolls back.
+; 0.1.267.0 completes the section-backed shared-primary handoff. SetAddress no
+; longer mistakes VidMm's backing-segment identity for the AGX aperture; both
+; direct scanout and the diagnostic CPU path resolve one exact allocation-owned
+; aperture mapping under DeviceLock. Primary fallback admission is batched into
+; bounded 64-leaf NO_WAIT slabs instead of 1,452 per-leaf MM operations, and a
+; separate append-only trace records every SetAddress field and reject reason.
+; 0.1.268.0 fixes the exact 0xDA/0x107 reserved-mapping violation exposed by
+; .267. Each simultaneously live 16-KiB source alias now owns the exact mapping
+; address returned by its own MmAllocateMappingAddress call; no two aliases
+; reuse one reservation. The bounded 64-leaf physical admission slabs remain.
+; 0.1.269.0 closes the post-activation CCD/DMM basic-mode-list livelock. Live
+; .268 telemetry proved CommitVidPn, visibility-on and SetAddress succeeded,
+; but 718 successful cofunctional enumerations issued 572 path-support updates
+; whose scaling/rotation masks were already byte-identical (0x1/0x11). Treat a
+; stable VidPN as read-only: publish path support only when a mask truly changes,
+; while preserving initial determination and the realizable Offset0 pairing.
+; 0.1.270.0 removes the second measured BML ambiguity after .269 proved path
+; updates were not the sole loop trigger. At 60 Hz monitor.sys already supplies
+; the exact EDID mode; RecommendMonitorModes no longer adds a byte-identical
+; DRIVER/PREFERRED duplicate. The opt-in 120-Hz mode remains driver-origin.
+; 0.1.273.0 preserves the bounded DMM-owned source/color cross-products and
+; fixed-panel timing-unspecified target constraint so cofunctional enumeration
+; reaches a stable mode-set identity instead of rebuilding on every pivot.
+; 0.1.274.0 bounds every fallback physical-memory request to one native 16-KiB
+; leaf after .273 proved a 64-leaf vector could drive MiTradePage into a 0x133
+; watchdog. It also records the first rejected DMM-owned source/target mode and
+; field mismatch masks without changing pinned-mode or Commit acceptance.
+; 0.1.275.0 publishes Honeykrisp's complete contract-v3 staging allocation in
+; the CPU-read set instead of its short command payload, then preserves the
+; already-absolute USC GPU virtual addresses instead of adding shader_base a
+; second time. Native DXVK raster submission now reaches the KMD and returns
+; the exact expected GPU-rendered pixels without device loss.
+; 0.1.276.0 restores Linux Asahi's once-per-render TVB Buffer counter update
+; as a retry-safe WDDM publication transaction: stage before firmware
+; visibility, undo only while transport is reversible, and commit at the
+; first irreversible send. TDR abandonment also keeps completion ownership
+; cancelable until fallible backing retirement succeeds, preventing an
+; orphan AcceptedSubmissionCount from blocking retained restart. Finally,
+; crash capture reads only exact retained KMD-owned render ranges after a
+; proven firmware halt or physical ASC stop.
+; 0.1.277.0 fixes the .276 scheduler-fence starvation after firmware completed
+; both vertex and fragment work. A dedicated coalesced CriticalWorkQueue item
+; now drains Event/stamp completions independently of the shared mailbox DPC,
+; and prior-event waits perform the same authoritative drain while DeviceLock
+; is released. Completion workers perform no registry I/O. PnP/TDR ownership
+; closes every DPC/work-item lifetime race. If firmware never enters its
+; supported HALT state, recovery now remains physically stopped and fails
+; honestly instead of resuming a wedged ASC as a fictitious cold epoch.
+; Lightweight WDDM 2 contexts also use a real 64-KiB aperture DMA pool.
+; 0.1.278.0 closes the per-adapter scheduler-DPC callback-tail race with a
+; bounded request/ack generation handshake, a DIRQL-safe private retry DPC,
+; and StopDevice/RemoveDevice lifetime proofs. All display, completion and
+; preemption terminals use that one handoff. Honeykrisp also removes its
+; shared asynchronous CPU-wait event: infinite waits are synchronous per call
+; and finite waits poll their own CPU-visible monitored-fence storage.
+; 0.1.279.0 restores the native DCP direct-scanout initialization order used
+; by m1n1: endpoint 0x37 and its SetShmem/InitComplete handshake now run
+; immediately after RTKit boot, before AFK/iBoot service discovery. The old
+; early path's few-millisecond poll budget is replaced by the existing bounded
+; 500-ms elapsed-time contract, so asynchronous readiness no longer requires
+; delaying dcpep until after panel power/HPD. This is the admission fix for
+; MapScanout -> A408 -> D589 exact surface retirement.
+; 0.1.280.0 fixes the endpoint-0x37 pre-init dispatcher that treated every
+; non-InitComplete wire word as a callback. Stale ACKs, unrecognised message
+; types and unmodelled contexts are now ignored and counted as the protocol
+; requires, while recognised malformed callback frames remain fail-closed.
+; Append-only ADST v5 preserves the exact SetShmem DVA/payload, first and last
+; endpoint words, core failure class, poll count and elapsed time.
+; 0.1.281.0 corrects the dcpep SetShmem operation flag: flag zero is a query
+; for the current shared-memory IOVA, while flag four installs the supplied
+; IOVA and starts InitComplete/D589 delivery. It also implements the bounded
+; internal-GDI CDD BLT/ColorFill presentation path so the section-backed
+; desktop primary is updated after its initial SetVidPnSourceAddress handoff.
+; 0.1.282.0 uses the VidMm allocation handle plus the KMD's exact primary
+; ledger as CDD destination authority instead of the legacy WriteOperation
+; hint.
+; 0.1.283.0 decodes WDDM 2 Present allocation entries with the required
+; DXGK_PRESENTALLOCATIONINFO stride. Using legacy DXGK_ALLOCATIONLIST strides
+; made both CDD allocation handles appear NULL and rejected every desktop BLT.
+; 0.1.284.0 copies between the byte-compatible packed BGRA32 A8R8G8B8 and
+; X8R8G8B8 standard-allocation formats used by CDD's shadow and primary.
+; 0.1.285.0 adds an append-only CDD execution-stage record so the remaining
+; shadow-to-primary copy rejection is identified without weakening PFN safety.
+; 0.1.286.0 moves internal-GDI BLT/ColorFill execution to DxgkDdiPatch, after
+; VidMm has made the referenced source and primary allocations resident.
+; 0.1.287.0 handles WDDM2's empty internal-GDI Present rollover in
+; SubmitCommandVirtual before generic GPUVA validation. Valid patched CDD
+; packets retire normally; malformed packets retire as scheduler faults, and
+; the public submit DDI never leaks a bugcheck-fatal error status.
+; 0.1.288.0 makes that CDD scheduler terminal total for rollover, valid and
+; malformed Present packets, while append-only v41 diagnostics distinguish
+; SetAddress publication/dequeue/completion from GetOrMap and MapScanout.
+; 0.1.289.0 forces section-backed shared primaries through their pre-admitted,
+; allocation-owned 4K-to-16K fallback ledger even when source PFNs coalesce,
+; giving SetAddress and scanout one stable physical identity. Ordinary
+; allocations retain their zero-copy direct encoding.
+; 0.1.290.0 provisions one bounded adapter-owned primary arena before
+; allocation traffic, eliminating synchronous per-allocation native-backing
+; allocation on the CDD primary path while retaining the 0.1.289.0 ledger fix.
+; 0.1.291.0 completes the panel-off inherited-framebuffer first-flip path,
+; retries D0 direct presentation after inherited scanout compatibility, and
+; closes Stop/transition lifecycle ownership without a stale presentation.
+; 0.1.292.0 consumes the authenticated resource-15 native-16K backing pool
+; through disjoint cached/noncached leases for VidMm, queue, RTKit and
+; firmware objects, preserves those owners across retained Stop, and fixes
+; scanout validation under the display mutex's APC_LEVEL execution context.
+; 0.1.293.0 emits every packed cmdstream u64 through compiler-proof volatile
+; byte stores and gates the complete ARM64 cmdstream object set against
+; alignment-faulting wide-store code generation.
+; 0.1.294.0 enforces strict ARM64 alignment for the complete miniport and
+; byte-zeros packed scene records, preventing Clang from folding scene
+; initialization into alignment-faulting unscaled 128-bit stores.
+; 0.1.295.0 carries accepted J414s fixed refresh through A408, the swap epoch
+; and WDDM allocation metadata, and moves publication/completion diagnostics
+; into bounded nonpaged workspaces guarded by linked ARM64 stack gates.
+; 0.1.296.0 serializes the complete V13.5 A408/IOSurface wire ABI and makes
+; rejected-present compatibility completion use the coherent AGBP backing.
+; 0.1.299.0 permits the serialized inherited-framebuffer copy at APC_LEVEL;
+; ExAcquireFastMutex raises the PASSIVE worker before the nonpageable memory
+; helper, so the old exact-PASSIVE check rejected every diagnostic scanout.
+; 0.1.298.0 reports no exact D589 retirement source when the DCP inventory is
+; polling-only and has no interrupt resource, selecting the bounded inherited-
+; framebuffer copy path instead of stranding a SetAddress generation.
+; 0.1.297.0 makes polling-only DCPEP service D589/D592 after the A408 ACK via
+; a bounded PASSIVE await, including delayed ACK-before-D589 completions.
+; 0.1.314.0 accepts the unified node publishing the five DCP mailbox/DART
+; vectors after the AGX doorbell and forwards them to the display resource
+; validator, so a firmware built with NTASI_ENABLE_DISPLAY_INTERRUPTS can reach
+; interrupt-driven D589 completion instead of bounded polling. With today's
+; single-interrupt firmware the behaviour is unchanged.
+; 0.1.308.0 records MdlOffset in the aperture ledger so a chunked mapping is
+; no longer indistinguishable from a partial alias, and resolves the CDD blit
+; source from the tiled mappings instead of demanding a single one that spans
+; the whole allocation.  Without it every DWM blit failed at SOURCE_RESOLVE and
+; nothing was ever written to the primary.
+; 0.1.307.0 resolves SetRoot under DeviceLock for user, GDI, internal and
+; ordinary System-companion contexts; a rootless SystemDevice is a benign
+; no-op, with append-only v44 wrapper-identity diagnostics.
+; vertex outer + 4, fragment outer + 8, and compute unchanged.
+DriverVer   = 08/14/2026,0.1.315.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

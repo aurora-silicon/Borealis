@@ -283,7 +283,7 @@ def main() -> int:
     parser.add_argument("--post-paging", type=Path, required=True)
     parser.add_argument("--d3d11", type=Path, required=True)
     parser.add_argument("--vulkan", type=Path, required=True)
-    parser.add_argument("--expected-version", default="0.1.240.0")
+    parser.add_argument("--expected-version", default="0.1.315.0")
     args = parser.parse_args()
 
     summary: dict[str, object] = {

@@ -1,0 +1,133 @@
+From 7d8e5f45e543dfb0f3c054648ea6e99e8bc184fd Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Thu, 13 Aug 2026 05:05:00 -0400
+Subject: [PATCH] asahi: bound instruction-disassembler reads by shader length
+
+The AGX disassembler copied sixteen bytes from every instruction pointer even
+though its public wrapper accepts an exact byte count.  Near the end of a
+shader, fewer than sixteen bytes may remain.  If that tail ends at a mapping
+boundary, the debug-build compiler self-test faults in _disassemble_instr's
+initial vector load instead of compiling the shader.
+
+Thread the remaining length into the generated one-instruction entry point.
+Zero-pad only the decoder's private lookahead buffer, reject encodings whose
+declared length exceeds the real input, and handle a final one-byte fragment
+without reading byte one.  Complete instructions retain the existing fast
+path and byte-exact output.
+---
+ src/asahi/isa/disasm-internal.h        | 15 ++++++++++++---
+ src/asahi/isa/disasm.h                 | 15 +++++++++++----
+ src/asahi/isa/gen-disasm.py            |  6 +++---
+ src/asahi/isa/test/test-disassembler.c |  3 ++-
+ 4 files changed, 28 insertions(+), 11 deletions(-)
+
+diff --git a/src/asahi/isa/disasm-internal.h b/src/asahi/isa/disasm-internal.h
+index 17ec746..184e91e 100644
+--- a/src/asahi/isa/disasm-internal.h
++++ b/src/asahi/isa/disasm-internal.h
+@@ -181,10 +181,13 @@ print_modifier(struct disasm_ctx *ctx, const char *display, unsigned value)
+ 
+ static signed
+ _disassemble_instr(BITSET_WORD *code, FILE *fp, struct disasm_spec *specs,
+-                   unsigned nr_specs, unsigned offset, bool verbose)
++                   unsigned nr_specs, size_t available, unsigned offset,
++                   bool verbose)
+ {
+-   BITSET_WORD tmp[4];
+-   memcpy(tmp, code, sizeof(tmp));
++   BITSET_WORD tmp[4] = {0};
++   size_t copy_size = MIN2(available, sizeof(tmp));
++
++   memcpy(tmp, code, copy_size);
+    struct disasm_spec *spec = NULL;
+    unsigned n = 0;
+    bool match = false;
+@@ -198,6 +201,12 @@ _disassemble_instr(BITSET_WORD *code, FILE *fp, struct disasm_spec *specs,
+          n = spec->length_long;
+       }
+ 
++      /* A zero-padded lookahead makes decoding memory-safe, but padding is
++       * not part of the instruction.  Never accept an encoding whose real
++       * bytes end before its declared length. */
++      if (n > available)
++         continue;
++
+       match = true;
+       for (unsigned i = 0; i < ARRAY_SIZE(tmp); ++i) {
+          masked[i] = tmp[i];
+diff --git a/src/asahi/isa/disasm.h b/src/asahi/isa/disasm.h
+index 454da61..e7913f4 100644
+--- a/src/asahi/isa/disasm.h
++++ b/src/asahi/isa/disasm.h
+@@ -6,7 +6,7 @@
+ #include "util/bitset.h"
+ 
+ signed agx2_disassemble_instr(BITSET_WORD *code, FILE *fp, unsigned offset,
+-                              bool verbose);
++                              size_t available, bool verbose);
+ 
+ static inline bool
+ agx2_disassemble(uint8_t *code, size_t max_len, FILE *fp)
+@@ -16,17 +16,27 @@ agx2_disassemble(uint8_t *code, size_t max_len, FILE *fp)
+    bool errors = false;
+ 
+    while (i < max_len) {
++      size_t available = max_len - i;
++
++      if (available < 2) {
++         fprintf(fp, "XXX truncated instruction\n");
++         return true;
++      }
++
+       /* Break on trap */
+       if (code[i + 0] == 0x08 && code[i + 1] == 0x00)
+          break;
+ 
+-      signed ret =
+-         agx2_disassemble_instr((BITSET_WORD *)(code + i), fp, i, true);
++      signed ret = agx2_disassemble_instr((BITSET_WORD *)(code + i), fp, i,
++                                          available, true);
+       if (ret < 0)
+          fprintf(fp, "XXX error here\n");
+ 
+       errors |= ret < 0;
+-      i += abs(ret);
++      unsigned length = abs(ret);
++      if (length == 0 || length > available)
++         return true;
++      i += length;
+    }
+ 
+    return errors;
+diff --git a/src/asahi/isa/gen-disasm.py b/src/asahi/isa/gen-disasm.py
+index 5303bf6..bff95f7 100644
+--- a/src/asahi/isa/gen-disasm.py
++++ b/src/asahi/isa/gen-disasm.py
+@@ -157,9 +157,9 @@ struct disasm_spec decodings[] = {
+ };
+ 
+ signed
+-agx2_disassemble_instr(BITSET_WORD *code, FILE *fp, unsigned offset, bool verbose)
++agx2_disassemble_instr(BITSET_WORD *code, FILE *fp, unsigned offset, size_t available, bool verbose)
+ {
+-  return _disassemble_instr(code, fp, decodings, ARRAY_SIZE(decodings), offset, verbose);
++  return _disassemble_instr(code, fp, decodings, ARRAY_SIZE(decodings), available, offset, verbose);
+ }"""
+ 
+ try:
+diff --git a/src/asahi/isa/test/test-disassembler.c b/src/asahi/isa/test/test-disassembler.c
+index a848ea5..f96b2c2 100644
+--- a/src/asahi/isa/test/test-disassembler.c
++++ b/src/asahi/isa/test/test-disassembler.c
+@@ -78,7 +78,8 @@ main(int argc, char **argv)
+          ++cursor;
+ 
+       FILE *outputp = open_memstream(&output, &sz);
+-      signed ret = agx2_disassemble_instr((void *)code, outputp, 0, false);
++      signed ret =
++         agx2_disassemble_instr((void *)code, outputp, 0, i, false);
+       unsigned instr_len = abs(ret);
+       fclose(outputp);
+ 
+-- 
+2.50.1

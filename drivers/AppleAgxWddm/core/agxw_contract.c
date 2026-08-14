@@ -87,6 +87,15 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
         (alloc->flags & AGXW_ALLOC_SHAREABLE) != 0) {
         return -1;
     }
+    /* A desktop primary is a CPU-accessible, resource-owned shared object.
+     * Reject every private-policy combination that would make the KMD return
+     * a WDDM-forbidden primary allocation flag or make Lock2 impossible. */
+    if ((alloc->flags & AGXW_ALLOC_PRIMARY) != 0 &&
+        ((alloc->flags & AGXW_ALLOC_SHAREABLE) == 0 ||
+         (alloc->flags & (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE |
+                          AGXW_ALLOC_NO_CPU_MAP)) != 0)) {
+        return -1;
+    }
     if (alloc->align_log2 != 0 && alloc->align_log2 < AGXW_PAGE_BITS) {
         return -1;
     }
@@ -290,8 +299,10 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                                  uint32_t blob_size)
 {
     uint64_t total_syncs;
+    uint64_t read_range_bytes = 0;
     uint64_t sync_bytes;
     uint64_t needed;
+    uint32_t read_range_count = 0;
 
     if (submit == NULL) {
         return -1;
@@ -300,6 +311,7 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
         return -1;
     }
     if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V1 &&
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V2 &&
         submit->version != AGXW_SUBMIT_PRIVATE_VERSION) {
         return -1;
     }
@@ -309,9 +321,46 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
     }
     if ((submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V1 &&
          submit->flags != 0) ||
+        (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V2 &&
+         (submit->flags & ~AGXW_SUBMIT_WRITE_SET_COMPLETE) != 0) ||
         (submit->version == AGXW_SUBMIT_PRIVATE_VERSION &&
-         (submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) != 0)) {
+         ((submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) != 0 ||
+          (submit->flags & AGXW_SUBMIT_READ_SET_COMPLETE) == 0))) {
         return -1;
+    }
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION) {
+        const struct agxw_submit_private_v3 *v3;
+        const struct agxw_submit_read_range *ranges;
+        uint64_t previous_end = 0;
+        uint32_t index;
+
+        if (submit->struct_size != sizeof(struct agxw_submit_private_v3))
+            return -1;
+        v3 = (const struct agxw_submit_private_v3 *)submit;
+        if (v3->reserved != 0u ||
+            v3->read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT)
+            return -1;
+        read_range_count = v3->read_range_count;
+        read_range_bytes =
+            (uint64_t)read_range_count * sizeof(struct agxw_submit_read_range);
+        if ((uint64_t)submit->struct_size + read_range_bytes > blob_size)
+            return -1;
+        ranges = agxw_submit_private_read_ranges(submit);
+        if (read_range_count != 0u && ranges == NULL)
+            return -1;
+        for (index = 0u; index < read_range_count; index++) {
+            uint64_t end;
+
+            if (ranges[index].length == 0u ||
+                ranges[index].gpu_va > UINT64_MAX - ranges[index].length)
+                return -1;
+            end = ranges[index].gpu_va + ranges[index].length;
+            if (!agxw_va_range_is_user(
+                    ranges[index].gpu_va, ranges[index].length) ||
+                (index != 0u && ranges[index].gpu_va < previous_end))
+                return -1;
+            previous_end = end;
+        }
     }
     /* Contract version 1 inherits AppleAgxGpu's gap: input dependency barriers
      * are not wired (submit.c:629-630). Refuse rather than silently ignore --
@@ -324,7 +373,7 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
         return -1;
     }
     sync_bytes = total_syncs * sizeof(struct agxw_sync);
-    needed = (uint64_t)submit->struct_size + sync_bytes;
+    needed = (uint64_t)submit->struct_size + read_range_bytes + sync_bytes;
     if (needed > (uint64_t)blob_size) {
         return -1;
     }

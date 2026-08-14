@@ -88,6 +88,7 @@
     <ClInclude Include="AppleDisplayDiagnostics.h" />
     <ClInclude Include="AppleDisplayStartTelemetry.h" />
     <ClInclude Include="AppleDisplayRuntimeTelemetry.h" />
+    <ClInclude Include="AppleDisplayModeSetCensus.h" />
     <ClInclude Include="AppleDisplayDartPlatform.h" />
     <ClInclude Include="AppleDisplayDcpPlatform.h" />
     <ClInclude Include="AppleDisplayDcpResourceCore.h" />

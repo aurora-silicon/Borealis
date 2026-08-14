@@ -11,151 +11,36 @@
 #include "AppleAgxWddm.h"
 
 #define AGXW_RTKIT_ALLOCATION_TAG 'ARKW'
-#define AGXW_RTKIT_PHYSICAL_TAG 'PRKW'
-#define AGXW_RTKIT_ALLOCATION_RETRIES 16u
 #define AGXW_RTKIT_POLL_LIMIT 200000u
 
-typedef struct _AGXW_RTKIT_ALLOCATION {
-    PMDL Mdl;
-    PVOID CpuAddress;
-    uint64_t *PhysicalPages;
-    SIZE_T PageCount;
-    SIZE_T Size;
-    MEMORY_CACHING_TYPE CacheType;
-} AGXW_RTKIT_ALLOCATION, *PAGXW_RTKIT_ALLOCATION;
+typedef AGXW_KERNEL_ALLOCATION AGXW_RTKIT_ALLOCATION;
+typedef PAGXW_KERNEL_ALLOCATION PAGXW_RTKIT_ALLOCATION;
 
-static VOID AgxwRtkitPagesRelease(PAGXW_RTKIT_ALLOCATION Allocation)
+static VOID AgxwRtkitPagesRelease(
+    PAGXW_ADAPTER Adapter, PAGXW_RTKIT_ALLOCATION Allocation)
 {
-    if (Allocation == NULL) {
-        return;
-    }
-    if (Allocation->CpuAddress != NULL && Allocation->Mdl != NULL) {
-        MmUnmapLockedPages(Allocation->CpuAddress, Allocation->Mdl);
-    }
-    if (Allocation->Mdl != NULL) {
-        MmFreePagesFromMdl(Allocation->Mdl);
-        ExFreePool(Allocation->Mdl);
-    }
-    if (Allocation->PhysicalPages != NULL) {
-        ExFreePoolWithTag(Allocation->PhysicalPages,
-                          AGXW_RTKIT_PHYSICAL_TAG);
-    }
-    RtlZeroMemory(Allocation, sizeof(*Allocation));
+    AgxwBackingPoolReleaseKernel(Adapter, Allocation);
 }
 
 static NTSTATUS AgxwRtkitPagesAllocate(
-    SIZE_T Size, PAGXW_RTKIT_ALLOCATION Allocation)
+    PAGXW_ADAPTER Adapter, SIZE_T Size,
+    PAGXW_RTKIT_ALLOCATION Allocation)
 {
-    PHYSICAL_ADDRESS low;
-    PHYSICAL_ADDRESS high;
-    PHYSICAL_ADDRESS skip;
-    SIZE_T windows_pages_per_uat_page;
-    SIZE_T page_count;
-    uint32_t attempt;
-
-    if (Allocation == NULL || Size == 0u || Size > MAXULONG ||
-        (Size & (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
-        PAGE_SIZE > NTASI_AGX_UAT_PAGE_SIZE ||
-        (NTASI_AGX_UAT_PAGE_SIZE % PAGE_SIZE) != 0u) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    RtlZeroMemory(Allocation, sizeof(*Allocation));
-    page_count = Size / NTASI_AGX_UAT_PAGE_SIZE;
-    if (page_count > MAXSIZE_T / sizeof(*Allocation->PhysicalPages)) {
-        return STATUS_INTEGER_OVERFLOW;
-    }
-    Allocation->PhysicalPages = (uint64_t *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED,
-        page_count * sizeof(*Allocation->PhysicalPages),
-        AGXW_RTKIT_PHYSICAL_TAG);
-    if (Allocation->PhysicalPages == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    low.QuadPart = 0;
-    high.QuadPart = 0x0000ffffffffffffull;
-    skip.QuadPart = NTASI_AGX_UAT_PAGE_SIZE;
-    windows_pages_per_uat_page = NTASI_AGX_UAT_PAGE_SIZE / PAGE_SIZE;
-    for (attempt = 0; attempt < AGXW_RTKIT_ALLOCATION_RETRIES; attempt++) {
-        PPFN_NUMBER pfns;
-        SIZE_T page;
-        BOOLEAN all_valid = TRUE;
-
-        Allocation->Mdl = MmAllocatePagesForMdlEx(
-            low, high, skip, Size, MmNonCached,
-            MM_ALLOCATE_FULLY_REQUIRED |
-                MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS);
-        if (Allocation->Mdl == NULL) {
-            continue;
-        }
-        if (MmGetMdlByteCount(Allocation->Mdl) < Size) {
-            all_valid = FALSE;
-        } else {
-            pfns = MmGetMdlPfnArray(Allocation->Mdl);
-            for (page = 0; page < page_count; page++) {
-                SIZE_T first_index = page * windows_pages_per_uat_page;
-                uint64_t first_physical =
-                    ((uint64_t)pfns[first_index]) << PAGE_SHIFT;
-                SIZE_T subpage;
-                BOOLEAN valid =
-                    (first_physical &
-                     (NTASI_AGX_UAT_PAGE_SIZE - 1u)) == 0u &&
-                    (first_physical >> 48) == 0u;
-
-                for (subpage = 1u;
-                     valid && subpage < windows_pages_per_uat_page;
-                     subpage++) {
-                    uint64_t physical =
-                        ((uint64_t)pfns[first_index + subpage]) << PAGE_SHIFT;
-
-                    if (physical != first_physical +
-                            (uint64_t)subpage * PAGE_SIZE) {
-                        valid = FALSE;
-                    }
-                }
-                if (!valid) {
-                    all_valid = FALSE;
-                    break;
-                }
-                Allocation->PhysicalPages[page] = first_physical;
-            }
-        }
-        if (all_valid) {
-            break;
-        }
-        MmFreePagesFromMdl(Allocation->Mdl);
-        ExFreePool(Allocation->Mdl);
-        Allocation->Mdl = NULL;
-    }
-    if (Allocation->Mdl == NULL) {
-        AgxwRtkitPagesRelease(Allocation);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    Allocation->CpuAddress = MmMapLockedPagesSpecifyCache(
-        Allocation->Mdl, KernelMode, MmNonCached, NULL, FALSE,
-        NormalPagePriority | MdlMappingNoExecute);
-    if (Allocation->CpuAddress == NULL) {
-        AgxwRtkitPagesRelease(Allocation);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    RtlZeroMemory(Allocation->CpuAddress, Size);
-    Allocation->PageCount = page_count;
-    Allocation->Size = Size;
-    Allocation->CacheType = MmNonCached;
-    return STATUS_SUCCESS;
+    return AgxwBackingPoolAllocateKernel(
+        Adapter, Size, MmNonCached, Allocation);
 }
 
 static int AgxwRtkitAllocatePages(
     void *Context, uint8_t Endpoint, size_t Size, size_t Alignment,
     struct ntasi_agx_rtkit_page_allocation *Allocation)
 {
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     PAGXW_RTKIT_ALLOCATION record;
     NTSTATUS status;
 
-    AGXW_UNUSED(Context);
     AGXW_UNUSED(Endpoint);
-    if (Allocation == NULL || Alignment != NTASI_AGX_UAT_PAGE_SIZE) {
+    if (adapter == NULL || Allocation == NULL ||
+        Alignment != NTASI_AGX_UAT_PAGE_SIZE) {
         return -1;
     }
     RtlZeroMemory(Allocation, sizeof(*Allocation));
@@ -166,7 +51,7 @@ static int AgxwRtkitAllocatePages(
         return -1;
     }
     RtlZeroMemory(record, sizeof(*record));
-    status = AgxwRtkitPagesAllocate((SIZE_T)Size, record);
+    status = AgxwRtkitPagesAllocate(adapter, (SIZE_T)Size, record);
     if (!NT_SUCCESS(status)) {
         ExFreePoolWithTag(record, AGXW_RTKIT_ALLOCATION_TAG);
         return -1;
@@ -183,15 +68,16 @@ static void AgxwRtkitReleasePages(
     void *Context, uint8_t Endpoint,
     struct ntasi_agx_rtkit_page_allocation *Allocation)
 {
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     PAGXW_RTKIT_ALLOCATION record;
 
-    AGXW_UNUSED(Context);
     AGXW_UNUSED(Endpoint);
-    if (Allocation == NULL || Allocation->cookie == NULL) {
+    if (adapter == NULL || Allocation == NULL ||
+        Allocation->cookie == NULL) {
         return;
     }
     record = (PAGXW_RTKIT_ALLOCATION)Allocation->cookie;
-    AgxwRtkitPagesRelease(record);
+    AgxwRtkitPagesRelease(adapter, record);
     ExFreePoolWithTag(record, AGXW_RTKIT_ALLOCATION_TAG);
     RtlZeroMemory(Allocation, sizeof(*Allocation));
 }

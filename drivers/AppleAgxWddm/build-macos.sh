@@ -58,6 +58,11 @@ cflags=(
     # thousands of logical PTEs in one VidMm callback; clang-cl's implicit
     # /Od turns the bounded ledger walks into multi-minute kernel stalls.
     /c /std:c11 /O2 /W4 /WX /kernel /GS /guard:cf /Zl
+    # Windows may enable strict alignment checking in kernel threads.  The
+    # portable AGX serializers intentionally operate on packed firmware ABI
+    # records, so prohibit Clang from widening byte/word accesses into an
+    # unaligned X/D/Q load or store anywhere in the miniport.
+    /clang:-mstrict-align
     /I "$out/shim"
     /I "$wdk_include/km/crt"
     /I "$wdk_include/km"
@@ -130,13 +135,17 @@ sources=(
     "$driver_dir/km/AppleAgxWddmSubmit.c"
     "$driver_dir/km/AppleAgxWddmUat.c"
     "$driver_dir/core/agxw_barrier_elision.c"
+    "$driver_dir/core/agxw_backing_pool.c"
     "$driver_dir/core/agxw_contract.c"
     "$driver_dir/core/agxw_completion.c"
+    "$driver_dir/core/agxw_clock.c"
     "$driver_dir/core/agxw_dma_copy.c"
     "$driver_dir/core/agxw_context.c"
     "$driver_dir/core/agxw_context0.c"
     "$driver_dir/core/agxw_firmware.c"
     "$driver_dir/core/agxw_hardware.c"
+    "$driver_dir/core/agxw_history.c"
+    "$driver_dir/core/agxw_lifecycle.c"
     "$driver_dir/core/agxw_kernel_uat.c"
     "$driver_dir/core/agxw_kernel_policy.c"
     "$driver_dir/core/agxw_memory.c"
@@ -234,6 +243,72 @@ for src in $sources; do
     "$CLANG_CL" $cflags $extra_flags /Fo"$obj" -- "$src"
     objs+=("$obj")
 done
+
+# Cmdstream firmware records are packed, and their u64 fields legitimately
+# begin at offsets such as 0x04, 0x3c, and 0x6d.  Windows enables alignment
+# checking for kernel code: a compiler-folded STR/STUR xN at one of those
+# offsets raises STATUS_DATATYPE_MISALIGNMENT even though Apple ARM64 hardware
+# itself supports unaligned accesses.  Inspect every object that owns the
+# bytewise LE writer and reject any 64-bit store whose encoded displacement is
+# not naturally aligned.  Also pin the exact scene builder that faulted in
+# .293: packed-scene zeroing must not contain any compiler-generated SIMD
+# store, regardless of displacement.
+python3 - "$LLVM_OBJDUMP" "$out" <<'PY'
+import re
+import subprocess
+import sys
+
+objdump, out = sys.argv[1:]
+objects = (
+    "agx_cmdstream.obj",
+    "agx_compute_work.obj",
+    "agx_render_work.obj",
+    "agx_buffer_backing.obj",
+    "agx_queue_backing.obj",
+    "agx_notifier_threshold.obj",
+    "agx_submission_materialize.obj",
+)
+single = re.compile(
+    r"\b(?:str|stur)\s+(?:x(?:[0-9]+|zr)|d[0-9]+),\s*"
+    r"\[[^\]]+?,\s*#(-?(?:0x[0-9a-fA-F]+|[0-9]+))\]"
+)
+pair = re.compile(
+    r"\bstp\s+(?:x(?:[0-9]+|zr)|d[0-9]+),\s*"
+    r"(?:x(?:[0-9]+|zr)|d[0-9]+),\s*"
+    r"\[[^\]]+?,\s*#(-?(?:0x[0-9a-fA-F]+|[0-9]+))\]"
+)
+unaligned_simd = re.compile(r"\bstur\s+q[0-9]+")
+violations = []
+for obj in objects:
+    text = subprocess.check_output(
+        [objdump, "-d", f"{out}/{obj}"], text=True
+    )
+    for line in text.splitlines():
+        match = single.search(line) or pair.search(line)
+        if match is not None and int(match.group(1), 0) % 8 != 0:
+            violations.append(f"{obj}: {line.strip()}")
+        if unaligned_simd.search(line) is not None:
+            violations.append(f"{obj}: {line.strip()}")
+    if obj == "agx_submission_materialize.obj":
+        in_scene = False
+        for line in text.splitlines():
+            symbol = re.search(r"<([^>]+)>:$", line)
+            if symbol is not None:
+                in_scene = symbol.group(1) == "scene_build"
+                continue
+            if (in_scene and "[sp" not in line and
+                    re.search(r"\b(?:str|stur|stp)\s+q[0-9]+", line)):
+                violations.append(f"{obj}: scene_build: {line.strip()}")
+if violations:
+    sys.exit(
+        "error: cmdstream ARM64 object contains alignment-faulting packed "
+        "wide store:\n" + "\n".join(violations)
+    )
+print(
+    "packed-u64-store-codegen: OK "
+    f"({len(objects)} ARM64 cmdstream objects)"
+)
+PY
 
 # DxgkDdiCreateContext enters the queue backend through a deep dxgkrnl stack.
 # Pin the compiled user-queue frame, not merely its source spelling: an
@@ -349,6 +424,18 @@ print "  LD  AppleAgxWddm.sys"
     /map:"$out/AppleAgxWddm.map" \
     $objs \
     displib.lib ntoskrnl.lib hal.lib libcntpr.lib bufferoverflowfastfailk.lib
+
+# Gate the final linked image, including LTO/codegen effects and direct calls
+# across object boundaries. Windows ARM64 kernel stacks are finite and dxgkrnl
+# enters several DDIs through deep system call chains; keep every KMD frame to
+# 4 KiB and every statically resolvable in-driver chain to 8 KiB.
+python3 "$driver_dir/tests/check-linked-kernel-stack.py" \
+    --sys "$out/AppleAgxWddm.sys" \
+    --map "$out/AppleAgxWddm.map" \
+    --readobj "$LLVM_READOBJ" \
+    --objdump "$LLVM_OBJDUMP" \
+    --frame-limit 0x1000 --chain-limit 0x2000 \
+    --bounded-self-recursion skip_value=16
 
 # Acceptance gates, in the house style: assert the properties that matter
 # rather than trusting the link succeeded.

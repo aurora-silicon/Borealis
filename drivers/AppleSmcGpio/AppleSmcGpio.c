@@ -69,6 +69,42 @@
  */
 static NTSTATUS AppleSmcGpioInterfaceStatus = STATUS_UNSUCCESSFUL;
 
+/* Same parked-static pattern, same reason: the preprocess callback is
+ * assigned in EvtDeviceAdd, before the controller context exists. */
+static NTSTATUS AppleSmcGpioPreprocessStatus = STATUS_UNSUCCESSFUL;
+
+/*
+ * The controller context, published for the DEVICE_CONTROL preprocess path
+ * (which GpioClx hands no context) between PrepareController and
+ * ReleaseController.  NULL means "let GpioClx answer", which is the
+ * pre-preprocess status quo.  Only ever read or written under
+ * AppleSmcGpioHwLock.
+ */
+static PAPPLE_SMCGPIO_CONTEXT AppleSmcGpioDiagContext;
+
+/*
+ * Serializes every SMC mailbox transaction (and the telemetry it records).
+ * GpioClx serializes its own client callbacks against each other, but the
+ * diagnostic preprocess below runs entirely outside GpioClx, so without
+ * this lock a battery key read could interleave with an MTP reset-line
+ * write inside one RTKit mailbox exchange and corrupt both.  A wait lock,
+ * not a fast mutex, because the paths under it publish the telemetry
+ * registry value, which requires PASSIVE_LEVEL.  Never held across a call
+ * into GpioClx, so no ordering cycle with its internal locks can form.
+ */
+static WDFWAITLOCK AppleSmcGpioHwLock;
+
+/*
+ * The preprocess decision and the wire ABI are pinned in the host-tested
+ * policy core as plain numbers; these ties make drift a build break.
+ */
+C_ASSERT(NTASI_SMCGPIO_DIAG_IOCTL == IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION);
+C_ASSERT(sizeof(APPLE_SMCGPIO_DIAG_IN) == NTASI_SMCGPIO_DIAG_IN_SIZE);
+/* The version-2 input struct ends exactly at the v3 fan fields. */
+C_ASSERT(FIELD_OFFSET(APPLE_SMCGPIO_DIAG_IN, FanIndex) ==
+         APPLE_SMCGPIO_DIAG_IN_V2_SIZE);
+C_ASSERT(sizeof(APPLE_SMCGPIO_DIAG_OUT) == NTASI_SMCGPIO_DIAG_OUT_SIZE);
+
 /* Stage is monotonic: it records the furthest point ever reached, so a session
  * that boots and then drops still says the handshake once worked. */
 static VOID
@@ -105,6 +141,8 @@ AppleSmcGpioRefreshTelemetry(
         flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_RESOURCES_MAPPED;
     if (NT_SUCCESS(AppleSmcGpioInterfaceStatus))
         flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_INTERFACE_PUBLISHED;
+    if (NT_SUCCESS(AppleSmcGpioPreprocessStatus))
+        flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_DIAG_PREPROCESS;
     if (AppleSmcHwIsUp(&Context->Hw)) {
         flags |= APPLE_SMC_GPIO_TELEMETRY_FLAG_SESSION_UP |
                  APPLE_SMC_GPIO_TELEMETRY_FLAG_EVER_SESSION_UP;
@@ -140,6 +178,7 @@ AppleSmcGpioRefreshTelemetry(
     record->key_reads_attempted = Context->KeyReadsAttempted;
     record->key_reads_succeeded = Context->KeyReadsSucceeded;
     record->pin_writes = Context->PinWrites;
+    record->diag_preprocess_served = Context->DiagPreprocessServed;
 
     /*
      * The success marker is written once and never cleared: its ABSENCE is
@@ -258,6 +297,7 @@ DriverEntry(
     )
 {
     GPIO_CLIENT_REGISTRATION_PACKET packet;
+    WDF_OBJECT_ATTRIBUTES lockAttributes;
     WDF_DRIVER_CONFIG config;
     WDFDRIVER driver;
     NTSTATUS status;
@@ -266,6 +306,14 @@ DriverEntry(
     config.EvtDriverUnload = AppleSmcGpioEvtDriverUnload;
     status = WdfDriverCreate(DriverObject, RegistryPath,
                              WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    /* See the lock's definition for why it exists.  Created here, before
+     * any device can, so every path below may assume it. */
+    WDF_OBJECT_ATTRIBUTES_INIT(&lockAttributes);
+    lockAttributes.ParentObject = driver;
+    status = WdfWaitLockCreate(&lockAttributes, &AppleSmcGpioHwLock);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -318,6 +366,42 @@ AppleSmcGpioEvtDeviceAdd(
                                                       &fdoAttributes);
     if (!NT_SUCCESS(status))
         return status;
+
+    /*
+     * Serve the diagnostic surface AHEAD of GpioClx's queues.  Measured on
+     * the live J414s (msgpioclx 26100 ARM64): the class extension routes
+     * IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION to
+     * CLIENT_ControllerSpecificFunction only for resource-hub CONNECTION
+     * handles, and completes it with STATUS_INVALID_DEVICE_REQUEST on a
+     * device-interface handle -- the only handle AppleSmcBattery can open,
+     * because BAT0's _CRS is empty by design.  So the interface published
+     * below was a door to a wall: no battery key was ever readable.
+     *
+     * A WDM preprocess on our own DeviceInit runs before anything GpioClx
+     * owns: the framework dispatches client-registered preprocess entries
+     * before class-extension entries and before any queue, and this
+     * msgpioclx claims the client preprocess slots only for IRP_MJ_POWER
+     * and IRP_MJ_PNP (verified in its registration path), so
+     * IRP_MJ_DEVICE_CONTROL is free.  The callback owns exactly the
+     * diagnostic IOCTL on an interface handle -- the case GpioClx refuses
+     * by construction -- and passes every other request down unchanged.
+     *
+     * Failure is NOT fatal, for the same reason the interface publication
+     * below is not: the MTP reset lines must keep working even if nothing
+     * else can.  Losing the preprocess costs the battery icon.
+     */
+    status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
+        DeviceInit, AppleSmcGpioEvtWdmIoctlPreprocess, IRP_MJ_DEVICE_CONTROL,
+        NULL, 0);
+    /* Kept for the telemetry record; PrepareController folds it in. */
+    AppleSmcGpioPreprocessStatus = status;
+    if (!NT_SUCCESS(status)) {
+        SMCGPIO_LOG(DPFLTR_ERROR_LEVEL,
+                    "diag IOCTL preprocess not registered (%08lX); pins "
+                    "still work, battery reporting will not\n",
+                    (ULONG)status);
+    }
+
     status = WdfDeviceCreate(&DeviceInit, &fdoAttributes, &device);
     if (!NT_SUCCESS(status))
         return status;
@@ -382,6 +466,14 @@ AppleSmcGpioPrepareController(
                 context->Hw.Sram.Physical);
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_RESOURCES_MAPPED);
     AppleSmcGpioPublishTelemetry(context, TRUE);
+    /*
+     * Publish the context to the preprocess path LAST: from this point the
+     * diagnostic surface may run concurrently with GpioClx's callbacks,
+     * excluded only by AppleSmcGpioHwLock.
+     */
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioDiagContext = context;
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
 }
 
@@ -395,8 +487,16 @@ AppleSmcGpioReleaseController(
 
     UNREFERENCED_PARAMETER(Device);
 
+    /*
+     * Unpublish first, under the lock: an in-flight preprocess diag call
+     * holds the lock until it completes, so after this acquire none can be
+     * running and none can start -- the context may then be torn down.
+     */
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    AppleSmcGpioDiagContext = NULL;
     context->ConnectedMask = 0;
     AppleSmcHwRelease(&context->Hw);
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
 }
 
@@ -419,6 +519,7 @@ AppleSmcGpioStartController(
      * not to a dead controller that poisons NTAS0050's resource binding.
      * ConnectIoPins retries the bounded boot before serving a pin.
      */
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
     status = AppleSmcGpioBootSession(context);
     /*
      * THE reason this record exists.  The status is discarded two lines
@@ -440,6 +541,7 @@ AppleSmcGpioStartController(
     }
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
     AppleSmcGpioPublishTelemetry(context, TRUE);
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
 }
 
@@ -456,7 +558,9 @@ AppleSmcGpioStopController(
     UNREFERENCED_PARAMETER(TargetState);
 
     /* Detach only; the SMC keeps running (system PMU). */
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
     AppleSmcHwStop(&context->Hw);
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
 }
 
@@ -603,6 +707,7 @@ AppleSmcGpioConnectIoPins(
     if (ConnectParameters->PinCount == 0)
         return STATUS_INVALID_PARAMETER;
 
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
     for (index = 0; index < ConnectParameters->PinCount; index++) {
         PIN_NUMBER pin = ConnectParameters->PinNumberTable[index];
 
@@ -617,6 +722,7 @@ AppleSmcGpioConnectIoPins(
             context->StartTelemetry.terminal_status =
                 (int32_t)STATUS_INVALID_PARAMETER;
             AppleSmcGpioPublishTelemetry(context, TRUE);
+            WdfWaitLockRelease(AppleSmcGpioHwLock);
             return STATUS_INVALID_PARAMETER;
         }
         requestMask |= UINT64_C(1) << pin;
@@ -633,6 +739,7 @@ AppleSmcGpioConnectIoPins(
         context->StartTelemetry.terminal_status =
             (int32_t)STATUS_DEVICE_NOT_READY;
         AppleSmcGpioPublishTelemetry(context, TRUE);
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -643,6 +750,7 @@ AppleSmcGpioConnectIoPins(
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_PINS_CONNECTED);
     AppleSmcGpioPublishTelemetry(context, TRUE);
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
 }
 
@@ -657,12 +765,14 @@ AppleSmcGpioDisconnectIoPins(
 
     if (DisconnectParameters->BankId != 0)
         return STATUS_INVALID_PARAMETER;
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
     for (index = 0; index < DisconnectParameters->PinCount; index++) {
         PIN_NUMBER pin = DisconnectParameters->PinNumberTable[index];
 
         if (ntasi_smcgpio_pin_valid(pin))
             context->ConnectedMask &= ~(UINT64_C(1) << pin);
     }
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
 }
 
@@ -694,6 +804,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
     if (WriteParameters->BankId != 0)
         return STATUS_INVALID_PARAMETER;
 
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
     /* The host-tested policy core refuses the whole request before any
      * pin is driven if it names an overlapping, unconnected, or
      * unpublished pin. */
@@ -713,12 +824,14 @@ AppleSmcGpioWriteGpioPinsUsingMask(
         context->StartTelemetry.terminal_status =
             (int32_t)STATUS_ACCESS_DENIED;
         AppleSmcGpioPublishTelemetry(context, TRUE);
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
         return STATUS_ACCESS_DENIED;
     }
     if (plan != NTASI_SMCGPIO_OK) {
         context->StartTelemetry.last_write_status =
             (int32_t)STATUS_INVALID_PARAMETER;
         AppleSmcGpioPublishTelemetry(context, TRUE);
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -728,6 +841,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
         context->StartTelemetry.terminal_status =
             (int32_t)STATUS_DEVICE_NOT_READY;
         AppleSmcGpioPublishTelemetry(context, TRUE);
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
         return STATUS_DEVICE_NOT_READY;
     }
 
@@ -740,6 +854,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
             context->StartTelemetry.last_write_status =
                 (int32_t)STATUS_INVALID_PARAMETER;
             AppleSmcGpioPublishTelemetry(context, TRUE);
+            WdfWaitLockRelease(AppleSmcGpioHwLock);
             return STATUS_INVALID_PARAMETER;
         }
         command = ntasi_smcgpio_output_command(ops[index].level);
@@ -753,6 +868,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
             context->StartTelemetry.last_write_status = (int32_t)status;
             context->StartTelemetry.terminal_status = (int32_t)status;
             AppleSmcGpioPublishTelemetry(context, TRUE);
+            WdfWaitLockRelease(AppleSmcGpioHwLock);
             return status;
         }
         if (context->PinWrites != MAXULONG)
@@ -767,6 +883,7 @@ AppleSmcGpioWriteGpioPinsUsingMask(
     context->StartTelemetry.terminal_status = (int32_t)STATUS_SUCCESS;
     AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_PIN_WRITTEN);
     AppleSmcGpioPublishTelemetry(context, TRUE);
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
     return STATUS_SUCCESS;
 }
 
@@ -792,6 +909,363 @@ AppleSmcGpioDiagResult(
     return Status;
 }
 
+/*
+ * Resolve one firmware-enumerated fan key ("F<n>" + two-char suffix) and
+ * fail closed unless the firmware's own declared width for it matches
+ * expectations -- a fan key whose width changed is a key whose meaning we
+ * no longer know (the same doctrine the battery decoder pins).
+ */
+static NTSTATUS
+AppleSmcGpioFanKey(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    ULONG FanIndex,
+    const char *Suffix,
+    UCHAR ExpectedSize,
+    uint32_t *KeyOut
+    )
+{
+    char name[5];
+    struct ntasi_smc_key_info info;
+    NTSTATUS status;
+
+    if (FanIndex > 9u)
+        return STATUS_INVALID_PARAMETER;
+    name[0] = 'F';
+    name[1] = (char)('0' + FanIndex);
+    name[2] = Suffix[0];
+    name[3] = Suffix[1];
+    name[4] = '\0';
+    *KeyOut = ntasi_smc_key_encode(name);
+    status = AppleSmcHwGetKeyInfo(&Context->Hw, *KeyOut, &info);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (info.size != ExpectedSize)
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * The one diagnostic engine, shared verbatim by both delivery paths: the
+ * DEVICE_CONTROL preprocess (interface handles -- AppleSmcBattery's only
+ * possible transport) and GpioClx's CLIENT_ControllerSpecificFunction
+ * (resource-hub connection handles).  Caller holds AppleSmcGpioHwLock.
+ *
+ * The request is snapshotted before anything is written to the output:
+ * METHOD_BUFFERED I/O hands both directions ONE system buffer, so on the
+ * preprocess path `InputBuffer` and `OutputBuffer` alias each other and
+ * writing the reply first would destroy the request it answers.
+ */
+static NTSTATUS
+AppleSmcGpioDiagIo(
+    PAPPLE_SMCGPIO_CONTEXT Context,
+    const VOID *InputBuffer,
+    SIZE_T InputBufferLength,
+    PVOID OutputBuffer,
+    SIZE_T OutputBufferLength,
+    ULONG *BytesWritten
+    )
+{
+    APPLE_SMCGPIO_DIAG_IN in;
+    APPLE_SMCGPIO_DIAG_OUT out;
+    NTSTATUS status;
+
+    *BytesWritten = 0;
+    if (InputBuffer == NULL ||
+        InputBufferLength < APPLE_SMCGPIO_DIAG_IN_V2_SIZE ||
+        OutputBuffer == NULL || OutputBufferLength < sizeof(out))
+        return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                      FALSE);
+
+    RtlZeroMemory(&in, sizeof(in));
+    RtlCopyMemory(&in, InputBuffer,
+                  InputBufferLength < sizeof(in) ? InputBufferLength
+                                                 : sizeof(in));
+    if (in.Version < APPLE_SMCGPIO_DIAG_VERSION_MIN ||
+        in.Version > APPLE_SMCGPIO_DIAG_VERSION)
+        return AppleSmcGpioDiagResult(Context, STATUS_REVISION_MISMATCH, TRUE);
+
+    RtlZeroMemory(&out, sizeof(out));
+    out.SessionUp = AppleSmcHwIsUp(&Context->Hw) ? 1u : 0u;
+    out.Crashed = Context->Hw.Session.crashed ? 1u : 0u;
+    out.ShmemAddress = Context->Hw.Session.shmem_address;
+    out.NotificationCount = Context->Hw.Session.notification_count;
+    out.LastResultCode = Context->Hw.Session.last_result_code;
+    out.ConnectedMask = Context->ConnectedMask;
+
+    switch (in.Function) {
+    case APPLE_SMCGPIO_DIAG_GET_STATUS:
+        RtlCopyMemory(OutputBuffer, &out, sizeof(out));
+        *BytesWritten = (ULONG)sizeof(out);
+        /* Rare and deliberate -- AppleSmcBattery issues it once per link
+         * open -- so this is the cheap place to refresh the counters. */
+        return AppleSmcGpioDiagResult(Context, STATUS_SUCCESS, TRUE);
+
+    case APPLE_SMCGPIO_DIAG_READ_KEY:
+        if (in.Size == 0 || in.Size > APPLE_SMCGPIO_DIAG_MAX_READ)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+        if (Context->KeyReadsAttempted != MAXULONG)
+            Context->KeyReadsAttempted++;
+        status = AppleSmcHwRead(&Context->Hw,
+                                ntasi_smc_key_encode((const char *)in.Key),
+                                (UCHAR)in.Size, out.Data);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        /*
+         * The observation this driver exists to make.  No SMC key has ever
+         * been read from Windows on this machine, so the FIRST success is
+         * recorded verbatim -- key name and payload -- and never overwritten.
+         */
+        if (Context->KeyReadsSucceeded == 0) {
+            RtlCopyMemory(Context->StartTelemetry.first_key_read, in.Key,
+                          sizeof(Context->StartTelemetry.first_key_read));
+            RtlCopyMemory(&Context->StartTelemetry.first_key_bytes, out.Data,
+                          in.Size < 4u ? (SIZE_T)in.Size : (SIZE_T)4u);
+        }
+        if (Context->KeyReadsSucceeded != MAXULONG)
+            Context->KeyReadsSucceeded++;
+        AppleSmcGpioStageReached(Context, APPLE_SMC_GPIO_STAGE_KEY_READ);
+        out.Size = in.Size;
+        break;
+
+    case APPLE_SMCGPIO_DIAG_GET_KEY_INFO: {
+        struct ntasi_smc_key_info info;
+
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+        status = AppleSmcHwGetKeyInfo(
+            &Context->Hw, ntasi_smc_key_encode((const char *)in.Key), &info);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        out.KeySize = info.size;
+        ntasi_smc_key_decode(info.type_code, (char *)out.KeyTypeCode);
+        out.KeyFlags = info.flags;
+        break;
+    }
+
+    case APPLE_SMCGPIO_DIAG_GET_KEY_BY_INDEX: {
+        uint32_t key;
+
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+        /* Reuse the Size field as the directory index (READ_KEY's meaning
+         * does not apply to this function). */
+        status = AppleSmcHwGetKeyByIndex(&Context->Hw, in.Size, &key);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        /* The four-character key name, MSB-first, in the read-data field. */
+        ntasi_smc_key_decode(key, (char *)out.Data);
+        out.Size = 4u;
+        break;
+    }
+
+    case APPLE_SMCGPIO_DIAG_SET_FAN_TARGET:
+    case APPLE_SMCGPIO_DIAG_SET_FAN_AUTO: {
+        uint32_t mdKey;
+        uint32_t tgKey;
+        uint32_t mnKey;
+        uint32_t mxKey;
+        UCHAR fanCount = 0;
+        UCHAR mode;
+        UCHAR bytes[4];
+        UINT32 mnBits;
+        UINT32 mxBits;
+        UINT32 clamped;
+
+        /* Fan functions are version-3 shapes; a v2-sized request cannot
+         * carry FanIndex/TargetRpmBits. */
+        if (in.Version < 3u || InputBufferLength < sizeof(in))
+            return AppleSmcGpioDiagResult(Context, STATUS_REVISION_MISMATCH,
+                                          FALSE);
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+        /* Only fans the firmware itself enumerates. */
+        status = AppleSmcHwRead(&Context->Hw, ntasi_smc_key_encode("FNum"),
+                                1u, &fanCount);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        if (in.FanIndex >= fanCount)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+
+        status = AppleSmcGpioFanKey(Context, in.FanIndex, "Md", 1u, &mdKey);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+
+        if (in.Function == APPLE_SMCGPIO_DIAG_SET_FAN_AUTO) {
+            mode = 0u;
+            status = AppleSmcHwWriteSmall(&Context->Hw, mdKey, &mode, 1u);
+            if (!NT_SUCCESS(status))
+                return AppleSmcGpioDiagResult(Context, status, FALSE);
+            break;
+        }
+
+        /* Negative RPM is meaningless; refusing it also makes the positive
+         * IEEE-754 bit patterns below totally ordered as plain integers,
+         * which is what lets a /kernel build clamp without float math. */
+        if ((in.TargetRpmBits & 0x80000000u) != 0u)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+
+        status = AppleSmcGpioFanKey(Context, in.FanIndex, "Tg", 4u, &tgKey);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        status = AppleSmcGpioFanKey(Context, in.FanIndex, "Mn", 4u, &mnKey);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        status = AppleSmcGpioFanKey(Context, in.FanIndex, "Mx", 4u, &mxKey);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+
+        /* Clamp into the firmware's own envelope, read live per call. */
+        status = AppleSmcHwRead(&Context->Hw, mnKey, 4u, bytes);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        mnBits = (UINT32)bytes[0] | ((UINT32)bytes[1] << 8) |
+                 ((UINT32)bytes[2] << 16) | ((UINT32)bytes[3] << 24);
+        status = AppleSmcHwRead(&Context->Hw, mxKey, 4u, bytes);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        mxBits = (UINT32)bytes[0] | ((UINT32)bytes[1] << 8) |
+                 ((UINT32)bytes[2] << 16) | ((UINT32)bytes[3] << 24);
+
+        clamped = in.TargetRpmBits;
+        if (clamped < mnBits)
+            clamped = mnBits;
+        if (clamped > mxBits)
+            clamped = mxBits;
+
+        mode = 1u;
+        status = AppleSmcHwWriteSmall(&Context->Hw, mdKey, &mode, 1u);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        bytes[0] = (UCHAR)(clamped & 0xFFu);
+        bytes[1] = (UCHAR)((clamped >> 8) & 0xFFu);
+        bytes[2] = (UCHAR)((clamped >> 16) & 0xFFu);
+        bytes[3] = (UCHAR)((clamped >> 24) & 0xFFu);
+        status = AppleSmcHwWriteSmall(&Context->Hw, tgKey, bytes, 4u);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+
+        /* Echo the applied (possibly clamped) target back to the caller. */
+        out.Size = 4u;
+        RtlCopyMemory(out.Data, bytes, 4u);
+        break;
+    }
+
+    case APPLE_SMCGPIO_DIAG_SET_CHARGE_LIMIT: {
+        struct ntasi_smc_key_info info;
+        struct ntasi_smc_charge_plan plan;
+        uint32_t chwaKey = ntasi_smc_key_encode("CHWA");
+        uint32_t chlsKey = ntasi_smc_key_encode("CHLS");
+        BOOLEAN chwaPresent = FALSE;
+        BOOLEAN chlsPresent = FALSE;
+        UCHAR chwaSize = 0;
+        UCHAR chlsSize = 0;
+        int planResult;
+
+        /*
+         * Battery charge limit is a version-3 function.  The requested percent
+         * rides in the Size field (0..100; 0 or 100 == no limit / charge to
+         * full).  The v2 input struct is wide enough to carry it, but only v3
+         * callers speak this function.
+         */
+        if (in.Version < 3u)
+            return AppleSmcGpioDiagResult(Context, STATUS_REVISION_MISMATCH,
+                                          FALSE);
+        if (in.Size > 100u)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+        status = AppleSmcGpioEnsureSession(Context);
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, TRUE);
+
+        /*
+         * Enumerate the charge-limit keys the firmware actually exposes and
+         * learn each one's declared width -- the same fail-closed discipline
+         * the fan path uses.  This SoC may expose neither key, in which case
+         * the write is refused with STATUS_NOT_SUPPORTED rather than assumed.
+         * A missing key surfaces from GET_KEY_INFO as STATUS_UNSUCCESSFUL (the
+         * SMC returns a nonzero result code -> session ERR_COMMAND, the sole
+         * mapping to that status); any OTHER failure is a live transport error
+         * and is surfaced immediately rather than misread as "key absent".
+         * CHWA is the modern one-byte flag; CHLS the legacy two-byte u16
+         * (percent->value mapping + provenance in AppleSmcGpioCore.h).
+         */
+        status = AppleSmcHwGetKeyInfo(&Context->Hw, chwaKey, &info);
+        if (NT_SUCCESS(status)) {
+            chwaPresent = TRUE;
+            chwaSize = info.size;
+        } else if (status != STATUS_UNSUCCESSFUL) {
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        }
+        status = AppleSmcHwGetKeyInfo(&Context->Hw, chlsKey, &info);
+        if (NT_SUCCESS(status)) {
+            chlsPresent = TRUE;
+            chlsSize = info.size;
+        } else if (status != STATUS_UNSUCCESSFUL) {
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+        }
+
+        planResult = ntasi_smc_plan_charge_limit(
+            in.Size, chwaPresent != FALSE, chwaSize, chlsPresent != FALSE,
+            chlsSize, &plan);
+        if (planResult == NTASI_SMC_CHARGE_ERR_UNSUPPORTED)
+            return AppleSmcGpioDiagResult(Context, STATUS_NOT_SUPPORTED,
+                                          FALSE);
+        if (planResult == NTASI_SMC_CHARGE_ERR_WIDTH)
+            return AppleSmcGpioDiagResult(Context, STATUS_OBJECT_TYPE_MISMATCH,
+                                          FALSE);
+        if (planResult != NTASI_SMC_CHARGE_OK)
+            return AppleSmcGpioDiagResult(Context, STATUS_INVALID_PARAMETER,
+                                          FALSE);
+
+        /*
+         * A single bounded write of the value the host-tested core computed.
+         * This is battery-affecting, so it happens only on this explicit
+         * command and is one WRITE_KEY at the key's own firmware width -- no
+         * loop, no retry beyond the session's own bounded transport.
+         */
+        if (plan.method == NTASI_SMC_CHARGE_METHOD_CHWA) {
+            status = AppleSmcHwWriteSmall(&Context->Hw, chwaKey,
+                                          &plan.chwa_value, plan.write_size);
+        } else {
+            UCHAR chls[2];
+
+            chls[0] = (UCHAR)(plan.chls_value & 0xFFu);
+            chls[1] = (UCHAR)((plan.chls_value >> 8) & 0xFFu);
+            status = AppleSmcHwWriteSmall(&Context->Hw, chlsKey, chls,
+                                          plan.write_size);
+        }
+        if (!NT_SUCCESS(status))
+            return AppleSmcGpioDiagResult(Context, status, FALSE);
+
+        /* Echo the applied (effective) end threshold back to the caller. */
+        out.Size = 4u;
+        RtlCopyMemory(out.Data, &plan.applied_percent, sizeof(uint32_t));
+        break;
+    }
+
+    default:
+        /* No other function exists, and no function will ever be added that
+         * can drive a pin from this path; the only writable objects are the
+         * firmware-enumerated fan target/mode keys above. */
+        return AppleSmcGpioDiagResult(Context, STATUS_INVALID_DEVICE_REQUEST,
+                                      TRUE);
+    }
+
+    RtlCopyMemory(OutputBuffer, &out, sizeof(out));
+    *BytesWritten = (ULONG)sizeof(out);
+    return AppleSmcGpioDiagResult(Context, status, FALSE);
+}
+
 NTSTATUS
 AppleSmcGpioControllerSpecificFunction(
     PVOID Context,
@@ -799,93 +1273,73 @@ AppleSmcGpioControllerSpecificFunction(
     )
 {
     PAPPLE_SMCGPIO_CONTEXT context = Context;
-    PAPPLE_SMCGPIO_DIAG_IN in;
-    PAPPLE_SMCGPIO_DIAG_OUT out;
+    ULONG bytesWritten = 0;
     NTSTATUS status;
 
-    Parameters->BytesWritten = 0;
-    if (Parameters->InputBuffer == NULL ||
-        Parameters->InputBufferLength < sizeof(*in) ||
-        Parameters->OutputBuffer == NULL ||
-        Parameters->OutputBufferLength < sizeof(*out))
-        return AppleSmcGpioDiagResult(context, STATUS_INVALID_PARAMETER,
-                                      FALSE);
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    status = AppleSmcGpioDiagIo(context, Parameters->InputBuffer,
+                                Parameters->InputBufferLength,
+                                Parameters->OutputBuffer,
+                                Parameters->OutputBufferLength,
+                                &bytesWritten);
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
+    Parameters->BytesWritten = bytesWritten;
+    return status;
+}
 
-    in = Parameters->InputBuffer;
-    out = Parameters->OutputBuffer;
-    if (in->Version != APPLE_SMCGPIO_DIAG_VERSION)
-        return AppleSmcGpioDiagResult(context, STATUS_REVISION_MISMATCH, TRUE);
+/*
+ * WDM preprocess for IRP_MJ_DEVICE_CONTROL, registered in EvtDeviceAdd (the
+ * evidence for why it must exist and why it runs first lives there).  It
+ * owns exactly one shape of request -- the diagnostic IOCTL on a
+ * device-interface handle, the case GpioClx completes unseen with
+ * STATUS_INVALID_DEVICE_REQUEST -- and forwards everything else to the
+ * framework untouched, so connection-handle dispatch, GpioClx's own IOCTLs
+ * and unknown codes behave exactly as before this callback existed.
+ *
+ * METHOD_BUFFERED (the IOCTL's own transfer type): the request arrives
+ * captured in Irp->AssociatedIrp.SystemBuffer and the I/O manager copies
+ * Information bytes back on completion, so no user pointer is ever touched
+ * here.  Non-PASSIVE callers are forwarded rather than served because the
+ * SMC transport and the telemetry write both require PASSIVE_LEVEL.
+ */
+NTSTATUS
+AppleSmcGpioEvtWdmIoctlPreprocess(
+    WDFDEVICE Device,
+    PIRP Irp
+    )
+{
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    PAPPLE_SMCGPIO_CONTEXT context;
+    ULONG bytesWritten = 0;
+    NTSTATUS status;
 
-    RtlZeroMemory(out, sizeof(*out));
-    out->SessionUp = AppleSmcHwIsUp(&context->Hw) ? 1u : 0u;
-    out->Crashed = context->Hw.Session.crashed ? 1u : 0u;
-    out->ShmemAddress = context->Hw.Session.shmem_address;
-    out->NotificationCount = context->Hw.Session.notification_count;
-    out->LastResultCode = context->Hw.Session.last_result_code;
-    out->ConnectedMask = context->ConnectedMask;
+    if (!ntasi_smcgpio_diag_preprocess_owns(
+            stack->Parameters.DeviceIoControl.IoControlCode,
+            stack->FileObject != NULL,
+            stack->FileObject != NULL ? stack->FileObject->FileName.Length
+                                      : 0u) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
 
-    switch (in->Function) {
-    case APPLE_SMCGPIO_DIAG_GET_STATUS:
-        status = STATUS_SUCCESS;
-        Parameters->BytesWritten = sizeof(*out);
-        /* Rare and deliberate -- AppleSmcBattery issues it once per link
-         * open -- so this is the cheap place to refresh the counters. */
-        return AppleSmcGpioDiagResult(context, status, TRUE);
-
-    case APPLE_SMCGPIO_DIAG_READ_KEY:
-        if (in->Size == 0 || in->Size > APPLE_SMCGPIO_DIAG_MAX_READ)
-            return AppleSmcGpioDiagResult(context, STATUS_INVALID_PARAMETER,
-                                          FALSE);
-        status = AppleSmcGpioEnsureSession(context);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(context, status, TRUE);
-        if (context->KeyReadsAttempted != MAXULONG)
-            context->KeyReadsAttempted++;
-        status = AppleSmcHwRead(&context->Hw,
-                                ntasi_smc_key_encode((const char *)in->Key),
-                                (UCHAR)in->Size, out->Data);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(context, status, FALSE);
-        /*
-         * The observation this driver exists to make.  No SMC key has ever
-         * been read from Windows on this machine, so the FIRST success is
-         * recorded verbatim -- key name and payload -- and never overwritten.
-         */
-        if (context->KeyReadsSucceeded == 0) {
-            RtlCopyMemory(context->StartTelemetry.first_key_read, in->Key,
-                          sizeof(context->StartTelemetry.first_key_read));
-            RtlCopyMemory(&context->StartTelemetry.first_key_bytes, out->Data,
-                          in->Size < 4u ? (SIZE_T)in->Size : (SIZE_T)4u);
-        }
-        if (context->KeyReadsSucceeded != MAXULONG)
-            context->KeyReadsSucceeded++;
-        AppleSmcGpioStageReached(context, APPLE_SMC_GPIO_STAGE_KEY_READ);
-        out->Size = in->Size;
-        break;
-
-    case APPLE_SMCGPIO_DIAG_GET_KEY_INFO: {
-        struct ntasi_smc_key_info info;
-
-        status = AppleSmcGpioEnsureSession(context);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(context, status, TRUE);
-        status = AppleSmcHwGetKeyInfo(
-            &context->Hw, ntasi_smc_key_encode((const char *)in->Key), &info);
-        if (!NT_SUCCESS(status))
-            return AppleSmcGpioDiagResult(context, status, FALSE);
-        out->KeySize = info.size;
-        ntasi_smc_key_decode(info.type_code, (char *)out->KeyTypeCode);
-        out->KeyFlags = info.flags;
-        break;
+    WdfWaitLockAcquire(AppleSmcGpioHwLock, NULL);
+    context = AppleSmcGpioDiagContext;
+    if (context == NULL) {
+        /* No controller yet, or teardown already unpublished it.  GpioClx's
+         * refusal is the status-quo answer and must come from GpioClx. */
+        WdfWaitLockRelease(AppleSmcGpioHwLock);
+        return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
     }
+    if (context->DiagPreprocessServed != MAXULONG)
+        context->DiagPreprocessServed++;
+    status = AppleSmcGpioDiagIo(
+        context, Irp->AssociatedIrp.SystemBuffer,
+        stack->Parameters.DeviceIoControl.InputBufferLength,
+        Irp->AssociatedIrp.SystemBuffer,
+        stack->Parameters.DeviceIoControl.OutputBufferLength, &bytesWritten);
+    WdfWaitLockRelease(AppleSmcGpioHwLock);
 
-    default:
-        /* Strictly read-only: no other function exists, and no function
-         * will ever be added that can drive a pin from this path. */
-        return AppleSmcGpioDiagResult(context, STATUS_INVALID_DEVICE_REQUEST,
-                                      TRUE);
-    }
-
-    Parameters->BytesWritten = sizeof(*out);
-    return AppleSmcGpioDiagResult(context, status, FALSE);
+    Irp->IoStatus.Status = status;
+    Irp->IoStatus.Information = bytesWritten;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
 }

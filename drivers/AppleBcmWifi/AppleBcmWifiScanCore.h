@@ -24,19 +24,47 @@
  * brcmf_scan_param_get_prepped_struct_v1() (scan_param.c:102-172) wrapped in
  * the escan header written by brcmf_run_escan() (cfg80211.c:1098-1150).
  *
- * WHY VERSION 1. brcmf_escan_params_le carries a UNION of four scan-parameter
- * layouts (fwil_types.h:566-576) and the firmware picks which one it wants;
- * the driver announces its choice in escan_params_le.version, which
- * brcmf_run_escan takes from drvr->scan_param_handler.version (cfg80211.c:1135
- * -- and the handler is installed from the firmware's advertised scan version,
- * scan_param.c:421-451). This module implements version 1 only:
- * BRCMF_ESCAN_REQ_VERSION (fwil_types.h:81) with struct brcmf_scan_params_le
- * (fwil_types.h:405-439). v1 is the universally-supported baseline -- it is
- * the only layout with no `version` field of its own, i.e. the one the
- * firmware falls back to -- and BCM4388's advertised scan version has NOT been
- * read off the live part yet. When it is, and if it is 2/3/4, this module
- * needs a sibling builder rather than an edit: the v2+ layouts insert
- * version/length at the front and are NOT supersets of v1.
+ * WHICH VERSION (revised 0.73.0.0, audit W4-3). brcmf_escan_params_le
+ * carries a UNION of four scan-parameter layouts (fwil_types.h:566-576) and
+ * the firmware picks which one it wants; the driver announces its choice in
+ * escan_params_le.version, which brcmf_run_escan takes from
+ * drvr->scan_param_handler.version (cfg80211.c:1135) -- and the handler is
+ * installed from the firmware's OWN advertised version: the "scan_ver"
+ * iovar's major, defaulting to 1 only when that iovar does not exist
+ * (feature.c:393-401, scan_param.c:421-451).
+ *
+ * This module therefore takes the negotiated version as an INPUT
+ * (AppleBcmWifiBuildEscanRequestVersioned) and implements:
+ *   v1  BRCMF_ESCAN_REQ_VERSION (fwil_types.h:81), struct
+ *       brcmf_scan_params_le (fwil_types.h:405-439) -- the no-version-field
+ *       baseline, and what an absent "scan_ver" iovar means;
+ *   v2  BRCMF_SCAN_PARAMS_VERSION_V2 (fwil_types.h:51), struct
+ *       brcmf_scan_params_v2_le (fwil_types.h:441-481), which prepends
+ *       __le16 version + __le16 length and WIDENS scan_type to __le32 --
+ *       it is NOT a superset of v1, every field from bssid on sits 8 bytes
+ *       later.
+ *   v3  BRCMF_SCAN_PARAMS_VERSION_V3 (fwil_types.h:52), struct
+ *       brcmf_scan_params_v3_le (fwil_types.h:480-518) -- BYTE-IDENTICAL to v2
+ *       in layout and size; the one changed field is v2's PAD byte, which v3
+ *       names "ssid_type" (short-vs-regular SSID). Its default is 0, exactly
+ *       the value a zeroed v2 body already carries there, so v3 reuses the v2
+ *       geometry verbatim and only stamps version=3. THIS IS THE J414s
+ *       FIRMWARE: it reports scan_ver 3, so v1/v2-only was every scan refused
+ *       by name (the escan builder returned 0 and WdiScanSubmit never sent it),
+ *       which read on hardware as event_count 0 / zero networks. The RNR flag
+ *       (BRCMF_SCANSSID_INC_RNR, a 6 GHz-discovery optimisation the reference
+ *       ORs into ssid_type, scan_param.c:331) is deliberately NOT set here:
+ *       basic 2.4/5/6 GHz discovery does not require it.
+ * v4 is still refused rather than half-built: nothing this driver runs has
+ * advertised it, and the hardcoded-version mistake an earlier revision removed
+ * is not one to reintroduce with a bigger number.
+ *
+ * WIRING FLAG (W4-3): AppleBcmWifiHardware.c has to query "scan_ver" once at
+ * init (a GET of struct brcmf_scan_version_le, taking scan_ver_major) and
+ * AppleBcmWifiWdi.c's WdiScanSubmit has to pass it through; until that
+ * lands, the legacy AppleBcmWifiBuildEscanRequest wrapper pins version 1 --
+ * the same bytes 0.72 sent, now labeled as the default rather than the
+ * answer.
  * ---------------------------------------------------------------------
  */
 
@@ -48,8 +76,14 @@
 
 /* fwil_types.h:81, BRCMF_ESCAN_REQ_VERSION. */
 #define APPLE_BCM_WIFI_ESCAN_VERSION 1u
+/* fwil_types.h:51, BRCMF_SCAN_PARAMS_VERSION_V2. */
+#define APPLE_BCM_WIFI_ESCAN_VERSION_V2 2u
+/* fwil_types.h:52, BRCMF_SCAN_PARAMS_VERSION_V3 -- same layout as v2. */
+#define APPLE_BCM_WIFI_ESCAN_VERSION_V3 3u
 
-/* cfg80211.h:52-54, WL_ESCAN_ACTION_{START,CONTINUE,ABORT}. */
+/* cfg80211.h:52-54, WL_ESCAN_ACTION_{START,CONTINUE,ABORT}. ABORT is
+ * defined by the reference and never sent by it -- see
+ * AppleBcmWifiBuildScanAbort for what a real abort is. */
 #define APPLE_BCM_WIFI_ESCAN_ACTION_START 1u
 #define APPLE_BCM_WIFI_ESCAN_ACTION_CONTINUE 2u
 #define APPLE_BCM_WIFI_ESCAN_ACTION_ABORT 3u
@@ -104,23 +138,60 @@
 #define APPLE_BCM_WIFI_SCAN_PARAMS_FIXED_BYTES 64u
 #define APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET \
     (APPLE_BCM_WIFI_ESCAN_HEADER_BYTES + APPLE_BCM_WIFI_SCAN_PARAMS_FIXED_BYTES)
+
+/*
+ * The v2 body, struct brcmf_scan_params_v2_le (fwil_types.h:441-481). It is
+ * the v1 body with an 8-byte prologue and a WIDER scan_type; nothing about
+ * it can be derived from the v1 table by adding a constant, which is why
+ * both tables are written out:
+ *
+ *   +0   __le16 version = 2                    fwil_types.h:442
+ *   +2   __le16 length  (whole params body)    fwil_types.h:443
+ *   +4   ssid_le { __le32 SSID_len; u8 SSID[32]; }
+ *   +40  bssid[6]
+ *   +46  s8 bss_type
+ *   +47  u8 PAD                                fwil_types.h:450
+ *   +48  __le32 scan_type   (u8 in v1!)        fwil_types.h:451
+ *   +52  __le32 nprobes
+ *   +56  __le32 active_time
+ *   +60  __le32 passive_time
+ *   +64  __le32 home_time
+ *   +68  __le32 channel_num
+ *   +72  __le16 channel_list[]
+ *
+ * With the 8-byte escan header in front, the v2 channel list begins at 80.
+ */
+#define APPLE_BCM_WIFI_SCAN_PARAMS_V2_FIXED_BYTES 72u
+#define APPLE_BCM_WIFI_ESCAN_V2_CHANNEL_LIST_OFFSET  \
+    (APPLE_BCM_WIFI_ESCAN_HEADER_BYTES +             \
+     APPLE_BCM_WIFI_SCAN_PARAMS_V2_FIXED_BYTES)
+
 /* sizeof(struct brcmf_ssid_le), fwil_types.h:394-397: __le32 + 32 bytes. */
 #define APPLE_BCM_WIFI_SSID_LE_BYTES 36u
 
 #define APPLE_BCM_WIFI_SCAN_MAX_SSIDS 4u
 #define APPLE_BCM_WIFI_SCAN_MAX_CHANNELS 64u
 
-/* Largest payload AppleBcmWifiBuildEscanRequest can produce: the fixed 72
- * bytes, a full 64-entry channel list (already 4-aligned), and four SSID
- * entries. Callers size their staging buffer with this. */
+/* Largest payload the v1 form can produce: the fixed 72 bytes, a full
+ * 64-entry channel list (already 4-aligned), and four SSID entries. */
 #define APPLE_BCM_WIFI_ESCAN_REQUEST_MAX_BYTES                     \
     (APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET +                    \
      (2u * APPLE_BCM_WIFI_SCAN_MAX_CHANNELS) +                     \
      (APPLE_BCM_WIFI_SSID_LE_BYTES * APPLE_BCM_WIFI_SCAN_MAX_SSIDS))
 
-/* The abort payload is the fixed portion plus a single sentinel chanspec. */
-#define APPLE_BCM_WIFI_ESCAN_ABORT_BYTES \
-    (APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET + 2u)
+/* Largest payload ANY supported version can produce (v2's, 8 bytes more).
+ * Callers size their staging buffer with this. */
+#define APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES                 \
+    (APPLE_BCM_WIFI_ESCAN_V2_CHANNEL_LIST_OFFSET +                 \
+     (2u * APPLE_BCM_WIFI_SCAN_MAX_CHANNELS) +                     \
+     (APPLE_BCM_WIFI_SSID_LE_BYTES * APPLE_BCM_WIFI_SCAN_MAX_SSIDS))
+
+/* The scan-abort payloads: the fixed scan-params body (NO escan header --
+ * see AppleBcmWifiBuildScanAbort) plus the single sentinel chanspec. */
+#define APPLE_BCM_WIFI_SCAN_ABORT_V1_BYTES \
+    (APPLE_BCM_WIFI_SCAN_PARAMS_FIXED_BYTES + 2u)
+#define APPLE_BCM_WIFI_SCAN_ABORT_V2_BYTES \
+    (APPLE_BCM_WIFI_SCAN_PARAMS_V2_FIXED_BYTES + 2u)
 
 struct apple_bcm_wifi_scan_request {
     uint32_t sync_id;           /* echoed back in escan results */
@@ -135,16 +206,22 @@ struct apple_bcm_wifi_scan_request {
 
 /*
  * Builds the payload for the "escan" iovar (BRCMF_C_SET_VAR, name "escan"),
- * i.e. the brcmf_escan_params_le the firmware expects. Returns the number of
- * bytes written into Buffer, or 0 if the request is invalid or does not fit.
+ * i.e. the brcmf_escan_params_le the firmware expects, with the scan
+ * parameters in the NEGOTIATED version's layout (1 or 2; anything else --
+ * including 0, "never negotiated" -- is refused, and the caller maps an
+ * absent "scan_ver" iovar to 1 exactly as feature.c:398-401 does). The
+ * escan header's own version field carries ScanVersion, which is what
+ * brcmf_run_escan writes there (cfg80211.c:1135). Returns the number of
+ * bytes written into Buffer, or 0 if the request is invalid or does not
+ * fit.
  *
  * This deliberately does NOT return an apple_bcm_wifi_iovar_op: an escan
- * payload for even one channel is 72 bytes of parameters plus the iovar name,
- * and a four-SSID/64-channel request is 344 -- well past
- * APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD (160). The caller frames it as
+ * payload for even one channel is 72+ bytes of parameters plus the iovar
+ * name, and a four-SSID/64-channel v2 request is 352 -- past
+ * APPLE_BCM_WIFI_IOVAR_MAX_PAYLOAD. The caller frames it as
  * "escan\0" + this buffer into its own DMA staging area.
  *
- * TWO DELIBERATE DIVERGENCES FROM scan_param.c:102-172, both because this
+ * TWO DELIBERATE DIVERGENCES FROM scan_param.c, both because this
  * driver's caller knows things cfg80211 expresses differently:
  *
  * (1) scan_type comes from Request->active, not from the SSID count.
@@ -153,7 +230,7 @@ struct apple_bcm_wifi_scan_request {
  *     does, and conflating the two would make every wildcard scan passive,
  *     which is a several-second regression in scan latency on a quiet band.
  *
- * (2) The fixed ssid_le at +8 is always left zero, exactly as upstream leaves
+ * (2) The fixed ssid_le is always left zero, exactly as upstream leaves
  *     it (brcmf_scan_param_set_defaults never touches it, scan_param.c:14-26,
  *     and the kzalloc at scan_param.c:116 is what makes it zero). Per
  *     fwil_types.h:434-436 the firmware ignores it whenever the SSID count is
@@ -161,35 +238,47 @@ struct apple_bcm_wifi_scan_request {
  *     zero there is precisely "wildcard", which is what a zero ssid_count
  *     means here.
  */
+size_t AppleBcmWifiBuildEscanRequestVersioned(
+    const struct apple_bcm_wifi_scan_request *Request, uint32_t ScanVersion,
+    uint8_t *Buffer, size_t BufferCapacity);
+
+/* The pre-0.73 signature, kept because AppleBcmWifiWdi.c calls it: the
+ * versioned builder pinned to v1 -- the correct default for a firmware
+ * whose "scan_ver" has not been read. See the WIRING FLAG in the module
+ * header. */
 size_t AppleBcmWifiBuildEscanRequest(
     const struct apple_bcm_wifi_scan_request *Request,
     uint8_t *Buffer, size_t BufferCapacity);
 
 /*
- * Builds the abort form: the same escan framing with action
- * WL_ESCAN_ACTION_ABORT, default scan parameters, channel_num == 1 and a
- * single channel_list[0] == 0xffff sentinel. Returns bytes written, or 0.
+ * Builds the SCAN ABORT: the version's scan-parameter block with default
+ * parameters, channel_num == 1 and a single channel_list[0] == 0xffff
+ * sentinel, to be sent as the direct BRCMF_C_SCAN command
+ * (APPLE_BCM_WIFI_C_SCAN) -- NOT as the "escan" iovar, and with NO escan
+ * header. Returns bytes written, or 0.
  *
- * CAVEAT, RECORDED RATHER THAN HIDDEN. WL_ESCAN_ACTION_ABORT is defined at
- * cfg80211.h:54 and is not used anywhere in this reference tree. What
- * brcmfmac actually issues to stop a scan is the SAME parameter block sent as
- * a direct BRCMF_C_SCAN command rather than as the "escan" iovar
- * (brcmf_notify_escan_complete's fw_abort path, cfg80211.c:868-881, feeding it
- * the request==NULL output of scan_param.c:126-131). The bytes after the
- * 8-byte escan header are identical between the two, so a caller that finds
- * the iovar form rejected can resend Buffer + 8 as BRCMF_C_SCAN without
- * rebuilding anything.
+ * CORRECTED 0.73.0.0 (audit W4-6). The previous shape was the same
+ * parameter block wrapped in escan framing with action
+ * WL_ESCAN_ACTION_ABORT -- a constant cfg80211.h:54 defines and the
+ * reference never sends. What brcmfmac actually issues to stop a scan is
+ * brcmf_notify_escan_complete's fw_abort arm (cfg80211.c:869-878): the
+ * request==NULL output of the version's scan_param builder
+ * (scan_param.c:126-131 for v1, :203-209 for v2), as BRCMF_C_SCAN. An
+ * ABORT-action escan iovar is at best rejected and at worst a second scan
+ * request; either way the running scan it was meant to stop keeps the
+ * firmware's scan engine busy and the NEXT scan returns BUSY.
  *
- * One arithmetic detail is taken from v2 rather than v1 on purpose: the v1
- * abort path writes channel_list[0] but reports `*struct_size = length` with
- * length still at offsetof(channel_list) (scan_param.c:126-131 vs :114), so
- * the sentinel it just wrote falls outside the length it hands to
+ * One arithmetic detail is taken from v2 for BOTH versions, on purpose: the
+ * v1 abort path writes channel_list[0] but reports `*struct_size = length`
+ * with length still at offsetof(channel_list) (scan_param.c:126-131 vs
+ * :114), so the sentinel it just wrote falls outside the length it hands to
  * brcmf_fil_cmd_data_set. Every later version adds `length += sizeof(u16)`
- * first (e.g. scan_param.c:202). A truncated sentinel is the whole abort, so
- * this follows v2: the returned length includes the sentinel.
+ * first (scan_param.c:203). A truncated sentinel is the whole abort, so the
+ * returned length includes it: 66 bytes for v1, 74 for v2 (where the v2
+ * length FIELD also says 74, matching scan_param.c:206-209).
  */
-size_t AppleBcmWifiBuildEscanAbort(uint32_t SyncId, uint8_t *Buffer,
-                                   size_t BufferCapacity);
+size_t AppleBcmWifiBuildScanAbort(uint32_t ScanVersion, uint8_t *Buffer,
+                                  size_t BufferCapacity);
 
 /*
  * ---------------------------------------------------------------------

@@ -161,8 +161,14 @@ static VOID AgxwFillLightweightContextInfo(
     _Out_ DXGK_CONTEXTINFO *ContextInfo)
 {
     RtlZeroMemory(ContextInfo, sizeof(*ContextInfo));
-    ContextInfo->DmaBufferSize = (UINT)AGXW_PAGE_SIZE;
-    ContextInfo->DmaBufferSegmentSet = 0u;
+    /* Current WDDM 2 VidMm paths expect every context DMA pool to own a real
+     * segment allocation, including kernel-created system and ordinary
+     * contexts.  Segment zero selects the legacy contiguous system-memory
+     * pool, whose missing VidMm allocation can later fault the CDD/system
+     * context pool.  Use the same aperture-backed, 64-KiB-page-compatible
+     * shape already required by the GDI context. */
+    ContextInfo->DmaBufferSize = (UINT)AGXW_WDDM_LARGE_PAGE_SIZE;
+    ContextInfo->DmaBufferSegmentSet = AGXW_APERTURE_SEGMENT_SET;
     /* BuildPagingBuffer recognizes a fresh paging packet from the WDDM-
      * guaranteed 4-KiB alignment of its first available DMA byte.  Paging
      * therefore needs no private packet state. */
@@ -348,8 +354,8 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
 
         /* CPU-virtual paging writes every descriptor synchronously. The
          * system context therefore needs no UMD queue, allocation list, patch
-         * list, or private submit record. A small system-memory DMA buffer is
-         * retained for dxgkrnl's paging-context bookkeeping. */
+         * list, or private submit record. A minimal aperture-backed DMA pool
+         * is retained for dxgkrnl's WDDM 2 context bookkeeping. */
         AgxwFillLightweightContextInfo(&pCreateContext->ContextInfo);
         pCreateContext->hContext = context;
         AgxwTraceCreateContext(adapter, 0x80000001u, STATUS_SUCCESS,
@@ -429,6 +435,7 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
              * segment, independent of the VirtualAddressing flag. */
             pCreateContext->ContextInfo.AllocationListSize =
                 DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT;
+            pCreateContext->ContextInfo.PatchLocationListSize = 0u;
             pCreateContext->ContextInfo.DmaBufferSegmentSet =
                 AGXW_APERTURE_SEGMENT_SET;
             /* The aperture advertises Use64KBPages. dxgmms2 passes this size
@@ -437,6 +444,17 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
              * that no AGX 16-KiB leaf can represent. */
             pCreateContext->ContextInfo.DmaBufferSize =
                 (UINT)AGXW_WDDM_LARGE_PAGE_SIZE;
+            /* WDDM 2 virtual GDI Present retains its allocation-info array
+             * for parameter and primary synchronization, but it does not
+             * provide a patch-location list.  Execute the bounded CDD record
+             * at SubmitCommandVirtual, after VidMm has made the Present
+             * allocations resident.  Keep the allocation-list capacity for
+             * dxgkrnl's 16 source slots plus destination slot. */
+            pCreateContext->ContextInfo.DmaBufferPrivateDataSize =
+                (UINT)sizeof(AGXW_CDD_DMA_PRIVATE);
+            pCreateContext->ContextInfo.Caps.NoPatchingRequired = 1u;
+            pCreateContext->ContextInfo.PagingCompanionNodeId =
+                AGXW_NODE_3D;
         }
         pCreateContext->hContext = context;
         AgxwTraceCreateContext(adapter, 0x80000002u, STATUS_SUCCESS,
@@ -713,6 +731,122 @@ BOOLEAN AgxwResolveContextVmId(HANDLE hContext, PAGXW_ADAPTER Adapter,
     }
     AgxwContextUnlock(Adapter);
     return valid;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwResolveSetRootContextLocked(
+    HANDLE hContext, PAGXW_ADAPTER Adapter, uint32_t *VmId,
+    UINT *ContextKind, PAGXW_DEVICE *Device, UINT *Detail)
+{
+    PAGXW_CONTEXT context = (PAGXW_CONTEXT)hContext;
+    PAGXW_DEVICE device;
+    struct agxw_context_slot context_slot;
+    struct agxw_set_root_context_shape shape;
+    struct agxw_vm_slot vm_slot;
+    UINT paging_context_class;
+    UINT kind;
+    UINT observed_kind;
+
+    if (VmId != NULL)
+        *VmId = 0u;
+    if (ContextKind != NULL)
+        *ContextKind = AGXW_SET_ROOT_CONTEXT_NONE;
+    if (Device != NULL)
+        *Device = NULL;
+    if (Detail != NULL)
+        *Detail = AGXW_SET_ROOT_DETAIL_CONTEXT_WRAPPER;
+    if (context == NULL || Adapter == NULL || VmId == NULL ||
+        ContextKind == NULL || Device == NULL || Detail == NULL ||
+        context->Magic != AGXW_CONTEXT_MAGIC ||
+        context->Adapter != Adapter || context->Device == NULL) {
+        return FALSE;
+    }
+    device = context->Device;
+    if (device->Magic != AGXW_DEVICE_MAGIC ||
+        device->Adapter != Adapter) {
+        *Detail = AGXW_SET_ROOT_DETAIL_CONTEXT_DEVICE;
+        return FALSE;
+    }
+    *Device = device;
+    paging_context_class = AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN;
+    if (context->SystemContext)
+        paging_context_class =
+            AgxwPagingClassifySystemContextLocked(Adapter, context);
+    RtlZeroMemory(&shape, sizeof(shape));
+    shape.context_id = context->ContextId;
+    shape.generation = context->Generation;
+    shape.system_context_count = device->SystemContextCount;
+    shape.internal_context_count = device->InternalContextCount;
+    shape.vm_id = device->VmId;
+    shape.system_context = context->SystemContext ? 1u : 0u;
+    shape.internal_context = context->InternalContext ? 1u : 0u;
+    shape.gdi_context = context->GdiContext ? 1u : 0u;
+    shape.system_device = device->SystemDevice ? 1u : 0u;
+    shape.gdi_device = device->GdiDevice ? 1u : 0u;
+    shape.gdi_identity_matches =
+        device->KmdProcess != NULL &&
+        Adapter->GdiInternalContextCount != 0u &&
+        Adapter->GdiKmdProcess == device->KmdProcess ? 1u : 0u;
+    shape.system_registry_class = (uint8_t)paging_context_class;
+    observed_kind = context->SystemContext
+                        ? (device->SystemDevice
+                               ? AGXW_SET_ROOT_CONTEXT_SYSTEM_ROOTLESS
+                               : AGXW_SET_ROOT_CONTEXT_SYSTEM_COMPANION)
+                        : (context->InternalContext
+                               ? (context->GdiContext
+                                      ? AGXW_SET_ROOT_CONTEXT_GDI_INTERNAL
+                                      : AGXW_SET_ROOT_CONTEXT_INTERNAL)
+                               : AGXW_SET_ROOT_CONTEXT_USER);
+    *ContextKind = observed_kind;
+    kind = agxw_set_root_context_kind_classify(&shape);
+    if (kind == AGXW_SET_ROOT_CONTEXT_NONE) {
+        if (context->SystemContext &&
+            (paging_context_class ==
+                 AGXW_SET_ROOT_SYSTEM_CONTEXT_UNKNOWN ||
+             (device->SystemDevice && paging_context_class !=
+                 AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL) ||
+             (!device->SystemDevice && paging_context_class !=
+                 AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION))) {
+            *Detail = AGXW_SET_ROOT_DETAIL_CONTEXT_REGISTRY;
+        } else if (context->GdiContext && context->InternalContext) {
+            *Detail = AGXW_SET_ROOT_DETAIL_CONTEXT_GDI_IDENTITY;
+        } else {
+            *Detail = AGXW_SET_ROOT_DETAIL_CONTEXT_SHAPE;
+        }
+        return FALSE;
+    }
+    *ContextKind = kind;
+    if (kind == AGXW_SET_ROOT_CONTEXT_SYSTEM_ROOTLESS) {
+        return TRUE;
+    }
+    if (kind == AGXW_SET_ROOT_CONTEXT_USER &&
+        (agxw_context_lookup(
+             &Adapter->ContextTable, context->ContextId,
+             context->Generation, &context_slot) != AGXW_CONTEXT_OK ||
+         context_slot.description.vm_id != device->VmId)) {
+        *Detail = AGXW_SET_ROOT_DETAIL_CONTEXT_SHAPE;
+        return FALSE;
+    }
+
+    if (device->VmId == 0u ||
+        device->VmId >= AGXW_VM_CONTEXT_COUNT ||
+        Adapter->UserDevices[device->VmId] != device ||
+        agxw_vm_lookup(&Adapter->VmTable, device->VmId, &vm_slot) !=
+            AGXW_VM_OK) {
+        *Detail = AGXW_SET_ROOT_DETAIL_CONTEXT_VM;
+        return FALSE;
+    }
+    if (device->KmdProcess == NULL ||
+        vm_slot.description.process_cookie !=
+            (uint64_t)(ULONG_PTR)device->KmdProcess ||
+        vm_slot.description.pasid != device->Pasid) {
+        *Detail = AGXW_SET_ROOT_DETAIL_CONTEXT_VM_IDENTITY;
+        return FALSE;
+    }
+    *VmId = device->VmId;
+    *ContextKind = kind;
+    *Detail = AGXW_SET_ROOT_DETAIL_NONE;
+    return TRUE;
 }
 
 _Use_decl_annotations_

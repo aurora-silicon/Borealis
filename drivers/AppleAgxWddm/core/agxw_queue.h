@@ -39,7 +39,8 @@ enum agxw_queue_status {
     AGXW_QUEUE_OK = 0,
     AGXW_QUEUE_ERR_ARGUMENT = -1,
     AGXW_QUEUE_ERR_LAYOUT = -2,
-    AGXW_QUEUE_ERR_BACKING = -3
+    AGXW_QUEUE_ERR_BACKING = -3,
+    AGXW_QUEUE_ERR_ID_EXHAUSTED = -4
 };
 
 #define AGXW_QUEUE_ROLE_NOTIFIER_LIST NTASI_AGX_QUEUE_MEMORY_NOTIFIER_LIST
@@ -124,6 +125,12 @@ void agxw_queue_buffer_plan_build(
 void agxw_queue_buffer_vm_plan_build(
     struct agxw_queue_vm_object_spec
         out[AGXW_QUEUE_BUFFER_VM_OBJECT_COUNT]);
+
+/* Reserve one firmware-global Queue identity. IDs 0 and 1 are reserved by
+ * Asahi; the counter is intentionally 64-bit so 32-bit exhaustion cannot
+ * wrap into an older live identity. */
+int agxw_queue_firmware_id_reserve(
+    uint64_t *next_id, uint32_t *out_id);
 
 int agxw_queue_materialize(
     uint32_t queue_id,

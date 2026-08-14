@@ -1,0 +1,34 @@
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -1160,8 +1160,6 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
+    uint32_t count = 0;
+    uint64_t staging_va = staging->va->addr;
+ 
+-   if (staging->flags & AGX_BO_LOW_VA)
+-      staging_va += dev->shader_base;
+    if (agx_d3dkmt_read_range_add(
+           ranges, &count, AGXW_MAX_READ_RANGES_PER_SUBMIT,
+           staging_va, staging->size) != AGX_D3DKMT_OK)
+@@ -1176,8 +1174,6 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
+            (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0))
+          continue;
+       gpu_va = bo->va->addr;
+-      if (bo->flags & AGX_BO_LOW_VA)
+-         gpu_va += dev->shader_base;
+       if (agx_d3dkmt_read_range_add(
+              ranges, &count, AGXW_MAX_READ_RANGES_PER_SUBMIT,
+              gpu_va, bo->size) != AGX_D3DKMT_OK) {
+diff --git a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
+--- a/src/asahi/lib/agx_device.c
++++ b/src/asahi/lib/agx_device.c
+@@ -1003,9 +1003,7 @@ agx_debug_fault(struct agx_device *dev, uint64_t addr)
+       if (!bo->va)
+          continue;
+ 
+       uint64_t bo_addr = bo->va->addr;
+-      if (bo->flags & AGX_BO_LOW_VA)
+-         bo_addr += dev->shader_base;
+ 
+       if (!bo->size || bo_addr > addr)
+          continue;

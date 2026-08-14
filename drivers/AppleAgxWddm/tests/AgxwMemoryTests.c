@@ -142,6 +142,23 @@ static void test_resource_ownership(void)
     check(p.cached == 1,
           "standard-allocation WRITEBACK policy is retained");
 
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK,
+          "shareable primary allocation is accepted");
+    check(p.primary == 1 && p.shareable == 1 && p.cpu_visible == 1,
+          "primary identity and CPU-visible ownership are retained");
+    check(p.cached == 0,
+          "primary allocation is never returned cached");
+
+    allocation.flags |= AGXW_ALLOC_WRITEBACK;
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_INVALID,
+          "cached primary fails before the WDDM allocation boundary");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE);
     check(plan(NULL, 0, 1, &allocation, &p) == AGXW_MEMORY_OK,
           "a shareable Vulkan resource needs no resource-private blob");
     check(p.shareable == 1,

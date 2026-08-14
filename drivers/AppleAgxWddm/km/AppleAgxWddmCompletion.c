@@ -15,6 +15,8 @@
 
 #define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (5000ll * 1000ll)
 #define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (100ll * 1000ll)
+#define AGXW_COMPLETION_WORK_QUIESCE_POLL_LIMIT 2000u
+#define AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS (-10000ll)
 
 /* The pinned kernel WDK defines the documented DXGK unknown sentinels through
  * user-CRT limit names that /kernel intentionally does not expose. Supply the
@@ -37,6 +39,25 @@ typedef struct _AGXW_SCHEDULER_NOTIFY_CONTEXT {
 } AGXW_SCHEDULER_NOTIFY_CONTEXT, *PAGXW_SCHEDULER_NOTIFY_CONTEXT;
 
 static BOOLEAN AgxwCompletionArmHardwarePoll(PAGXW_ADAPTER Adapter);
+static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
+    PAGXW_ADAPTER Adapter);
+
+static VOID AgxwCompletionUpdateActivePeak(
+    volatile LONG *Peak, LONG Active)
+{
+    LONG observed;
+
+    if (Peak == NULL || Active <= 0)
+        return;
+    observed = InterlockedCompareExchange(Peak, 0, 0);
+    while (observed < Active) {
+        LONG prior = InterlockedCompareExchange(Peak, Active, observed);
+
+        if (prior == observed)
+            break;
+        observed = prior;
+    }
+}
 
 static BOOLEAN AgxwFenceIdIsNewer(UINT Candidate, UINT Completed)
 {
@@ -327,17 +348,113 @@ NTSTATUS AgxwCompletionNotifyScheduler(
     }
 }
 
-_Use_decl_annotations_
-BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter)
+static BOOLEAN AgxwCompletionArmDeferredInternal(
+    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping);
+static BOOLEAN AgxwCompletionArmDeferred(PAGXW_ADAPTER Adapter);
+
+static VOID AgxwCompletionSchedulerDpcRetry(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2);
+
+static BOOLEAN AgxwCompletionQueueDpcInternal(
+    PAGXW_ADAPTER Adapter, BOOLEAN PublishRequest)
 {
+    BOOLEAN queued;
+
     if (Adapter == NULL ||
         Adapter->DxgkInterfaceSize < RTL_SIZEOF_THROUGH_FIELD(
             DXGKRNL_INTERFACE, DxgkCbQueueDpc) ||
         Adapter->DxgkInterface.DxgkCbQueueDpc == NULL ||
+        Adapter->DxgkInterfaceSize < RTL_SIZEOF_THROUGH_FIELD(
+            DXGKRNL_INTERFACE, DxgkCbNotifyDpc) ||
+        Adapter->DxgkInterface.DxgkCbNotifyDpc == NULL ||
         Adapter->DxgkInterface.DeviceHandle == NULL)
         return FALSE;
-    return Adapter->DxgkInterface.DxgkCbQueueDpc(
+
+    /* Publish the request before looking at the active owner.  A producer
+     * that races the callback's final handoff therefore has exactly two safe
+     * outcomes: the active callback observes a newer generation and reruns,
+     * or the producer queues the next callback after Active becomes zero. */
+    if (PublishRequest) {
+        (void)InterlockedIncrement(&Adapter->SchedulerDpcRequestCount);
+        (void)InterlockedIncrement(&Adapter->SchedulerDpcRequestGeneration);
+        KeMemoryBarrier();
+    }
+    if (InterlockedCompareExchange(
+            &Adapter->SchedulerDpcActive, 0, 0) != 0) {
+        if (PublishRequest)
+            (void)InterlockedIncrement(
+                &Adapter->SchedulerDpcCoalescedCount);
+        return TRUE;
+    }
+
+    (void)InterlockedIncrement(&Adapter->SchedulerDpcQueueAttemptCount);
+    queued = Adapter->DxgkInterface.DxgkCbQueueDpc(
         Adapter->DxgkInterface.DeviceHandle);
+    if (queued) {
+        (void)InterlockedIncrement(&Adapter->SchedulerDpcQueueSuccessCount);
+    } else {
+        (void)InterlockedIncrement(&Adapter->SchedulerDpcQueueFalseCount);
+        /* FALSE normally means the per-adapter DPC was already queued.  The
+         * generation loop consumes that case.  Also arm the scheduler timer
+         * as a bounded fallback for the callback-tail window where dxgkrnl
+         * still rejects a requeue after Active was released. */
+        if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+            /* Residual scheduler generations must remain retryable while a
+             * pre-retained StopDevice is waiting for req==ack. */
+            (void)AgxwCompletionArmDeferredInternal(Adapter, TRUE);
+        } else {
+            (void)InterlockedIncrement(
+                &Adapter->SchedulerDpcRetryAttemptCount);
+            if (KeInsertQueueDpc(
+                    &Adapter->SchedulerDpcRetryDpc, NULL, NULL)) {
+                (void)InterlockedIncrement(
+                    &Adapter->SchedulerDpcRetryQueuedCount);
+            } else {
+                (void)InterlockedIncrement(
+                    &Adapter->SchedulerDpcRetryCoalescedCount);
+            }
+        }
+    }
+    return queued;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionQueueDpc(PAGXW_ADAPTER Adapter)
+{
+    return AgxwCompletionQueueDpcInternal(Adapter, TRUE);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionRetryDpc(PAGXW_ADAPTER Adapter)
+{
+    return AgxwCompletionQueueDpcInternal(Adapter, FALSE);
+}
+
+static VOID AgxwCompletionSchedulerDpcRetry(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)DeferredContext;
+
+    AGXW_UNUSED(Dpc);
+    AGXW_UNUSED(SystemArgument1);
+    AGXW_UNUSED(SystemArgument2);
+    if (adapter == NULL)
+        return;
+    (void)InterlockedIncrement(&adapter->SchedulerDpcRetryFireCount);
+    if (InterlockedCompareExchange(
+            &adapter->SchedulerDpcRequestGeneration, 0, 0) ==
+        InterlockedCompareExchange(
+            &adapter->SchedulerDpcAckGeneration, 0, 0))
+        return;
+    /* The ISR already published the generation.  Retrying the raw queue must
+     * not create another request which no NotifyInterrupt corresponds to. */
+    (void)AgxwCompletionRetryDpc(adapter);
 }
 
 static VOID AgxwCompletionDeferredTimer(
@@ -352,7 +469,8 @@ static VOID AgxwCompletionHardwarePollTimer(
     _In_opt_ PVOID SystemArgument1,
     _In_opt_ PVOID SystemArgument2);
 
-static BOOLEAN AgxwCompletionArmDeferred(PAGXW_ADAPTER Adapter)
+static BOOLEAN AgxwCompletionArmDeferredInternal(
+    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping)
 {
     LARGE_INTEGER due;
 
@@ -360,7 +478,9 @@ static BOOLEAN AgxwCompletionArmDeferred(PAGXW_ADAPTER Adapter)
      * remain legal after a verified TDR stop, when firmware I/O is quiesced and
      * the ASC is physically stopped.  StopDevice, not mailbox state, is the
      * lifetime boundary for this scheduler-only timer. */
-    if (Adapter == NULL || Adapter->Stopping)
+    if (Adapter == NULL || (Adapter->Stopping && !AllowStopping) ||
+        Adapter->PnpRetainedStop ||
+        !Adapter->Started)
         return FALSE;
     if (InterlockedCompareExchange(
             &Adapter->SchedulerCompletionTimerArmed, 1, 0) != 0)
@@ -372,11 +492,19 @@ static BOOLEAN AgxwCompletionArmDeferred(PAGXW_ADAPTER Adapter)
     return TRUE;
 }
 
-static BOOLEAN AgxwCompletionArmHardwarePoll(PAGXW_ADAPTER Adapter)
+static BOOLEAN AgxwCompletionArmDeferred(PAGXW_ADAPTER Adapter)
+{
+    return AgxwCompletionArmDeferredInternal(Adapter, FALSE);
+}
+
+static BOOLEAN AgxwCompletionArmHardwarePollInternal(
+    PAGXW_ADAPTER Adapter, BOOLEAN AllowStopping)
 {
     LARGE_INTEGER due;
 
-    if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
+    if (Adapter == NULL || (Adapter->Stopping && !AllowStopping) ||
+        Adapter->PnpRetainedStop ||
+        !Adapter->Started ||
         InterlockedCompareExchange(
             &Adapter->AcceptedSubmissionCount, 0, 0) <= 0)
         return FALSE;
@@ -391,6 +519,130 @@ static BOOLEAN AgxwCompletionArmHardwarePoll(PAGXW_ADAPTER Adapter)
     return TRUE;
 }
 
+static BOOLEAN AgxwCompletionArmHardwarePoll(PAGXW_ADAPTER Adapter)
+{
+    return AgxwCompletionArmHardwarePollInternal(Adapter, FALSE);
+}
+
+static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL && !Adapter->Stopping &&
+           !Adapter->PnpRetainedStop && Adapter->Started &&
+           InterlockedCompareExchange(
+               &Adapter->MailboxQuiescing, 0, 0) == 0 &&
+           (InterlockedCompareExchange(
+                &Adapter->AcceptedSubmissionCount, 0, 0) > 0 ||
+            Adapter->ApplicationRingHead != Adapter->ApplicationRingTail);
+}
+
+static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
+    PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return FALSE;
+    (void)InterlockedIncrement(
+        &Adapter->HardwareCompletionPollWorkRequestCount);
+    if (!AgxwCompletionPollWorkOutstanding(Adapter))
+        return FALSE;
+    if (InterlockedCompareExchange(
+            &Adapter->HardwareCompletionPollWorkQueued, 1, 0) != 0) {
+        /* Queued means queued-or-running.  A timer that fires while the worker
+         * is blocked therefore asks for exactly one follow-up instead of
+         * creating an unbounded set of CriticalWorkQueue callbacks all waiting
+         * for the same DeviceLock. */
+        (void)InterlockedExchange(
+            &Adapter->HardwareCompletionPollWorkFollowup, 1);
+        (void)InterlockedIncrement(
+            &Adapter->HardwareCompletionPollWorkCoalescedCount);
+        return TRUE;
+    }
+    (void)InterlockedIncrement(
+        &Adapter->HardwareCompletionPollWorkEnqueueCount);
+    ExQueueWorkItem(
+        &Adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
+    return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionResumeDeferred(PAGXW_ADAPTER Adapter)
+{
+    BOOLEAN legacy_pending;
+    BOOLEAN hardware_pending;
+    KIRQL old_irql;
+
+    if (Adapter == NULL || Adapter->PnpRetainedStop ||
+        !Adapter->Started || InterlockedCompareExchange(
+            &Adapter->MailboxQuiescing, 0, 0) != 0)
+        return FALSE;
+
+    KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
+    legacy_pending = Adapter->LegacySchedulerCount != 0u;
+    KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
+    hardware_pending = InterlockedCompareExchange(
+        &Adapter->AcceptedSubmissionCount, 0, 0) > 0;
+    /* StopDevice may cancel both timers and then discover that a different
+     * pre-physical-stop owner cannot quiesce.  Reopen every completion source
+     * before that rollback makes the adapter callable again.  New submissions
+     * racing after these snapshots arm their own poll in OwnerPublish. */
+    if (legacy_pending &&
+        !AgxwCompletionArmDeferredInternal(Adapter, TRUE))
+        return FALSE;
+    if (hardware_pending &&
+        !AgxwCompletionArmHardwarePollInternal(Adapter, TRUE))
+        return FALSE;
+    return TRUE;
+}
+
+static VOID AgxwCompletionHardwarePollWorker(PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    LONG active;
+    LONG followup;
+
+    if (adapter == NULL)
+        return;
+    active = InterlockedIncrement(
+        &adapter->HardwareCompletionPollWorkActive);
+    AgxwCompletionUpdateActivePeak(
+        &adapter->HardwareCompletionPollWorkActivePeak, active);
+    (void)InterlockedIncrement(
+        &adapter->HardwareCompletionPollWorkEntryCount);
+
+    if (AgxwCompletionPollWorkOutstanding(adapter) &&
+        InterlockedCompareExchange(
+            &adapter->CompletionPoisoned, 0, 0) == 0) {
+        status = AgxwCompletionDrainApplicationRing(adapter);
+    }
+
+    (void)InterlockedExchange(
+        &adapter->HardwareCompletionPollWorkLastStatus, (LONG)status);
+    (void)InterlockedIncrement(
+        &adapter->HardwareCompletionPollWorkExitCount);
+
+    /* A WORK_QUEUE_ITEM is removed from the system queue before this callback
+     * starts, so requeueing it from the callback is legal.  Keep queued set
+     * across a requested handoff so a timer cannot create another concurrent
+     * drain.  In the idle handoff, queued is the callback's final adapter
+     * access: RemoveDevice cannot observe queued==active==0 and free the
+     * adapter while this invocation still plans to dereference it. */
+    followup = InterlockedExchange(
+        &adapter->HardwareCompletionPollWorkFollowup, 0);
+    if (followup != 0 && AgxwCompletionPollWorkOutstanding(adapter)) {
+        (void)InterlockedIncrement(
+            &adapter->HardwareCompletionPollWorkEnqueueCount);
+        ExQueueWorkItem(
+            &adapter->HardwareCompletionPollWorkItem, CriticalWorkQueue);
+        (void)InterlockedDecrement(
+            &adapter->HardwareCompletionPollWorkActive);
+        return;
+    }
+    (void)InterlockedDecrement(
+        &adapter->HardwareCompletionPollWorkActive);
+    (void)InterlockedExchange(
+        &adapter->HardwareCompletionPollWorkQueued, 0);
+}
+
 _Use_decl_annotations_
 VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter)
 {
@@ -403,7 +655,8 @@ VOID AgxwCompletionNotePagingActivity(PAGXW_ADAPTER Adapter)
      * successful operation.  Otherwise the synthetic DMA_COMPLETED can beat
      * UpdateGpuVirtualAddress's monitored-fence attachment and strand DMM
      * even though every page-table store has completed. */
-    if (Adapter == NULL || Adapter->Stopping ||
+    if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
+        !Adapter->Started ||
         InterlockedCompareExchange(
             &Adapter->SchedulerCompletionTimerArmed, 0, 0) == 0)
         return;
@@ -428,8 +681,16 @@ static VOID AgxwCompletionDeferredTimer(
         return;
     (void)InterlockedExchange(
         &adapter->SchedulerCompletionTimerArmed, 0);
-    if (adapter->Stopping)
+    if (adapter->PnpRetainedStop || !adapter->Started)
         return;
+    if (adapter->Stopping) {
+        if (InterlockedCompareExchange(
+                &adapter->SchedulerDpcRequestGeneration, 0, 0) !=
+            InterlockedCompareExchange(
+                &adapter->SchedulerDpcAckGeneration, 0, 0))
+            (void)AgxwCompletionRetryDpc(adapter);
+        return;
+    }
     if (!AgxwCompletionQueueDpc(adapter))
         (void)AgxwCompletionArmDeferred(adapter);
 }
@@ -450,16 +711,17 @@ static VOID AgxwCompletionHardwarePollTimer(
     (void)InterlockedExchange(
         &adapter->HardwareCompletionPollTimerArmed, 0);
     (void)InterlockedIncrement(&adapter->HardwareCompletionPollFireCount);
-    if (adapter->Stopping || adapter->PnpRetainedStop ||
+    if (adapter->Stopping || adapter->PnpRetainedStop || !adapter->Started ||
         InterlockedCompareExchange(
             &adapter->AcceptedSubmissionCount, 0, 0) <= 0)
         return;
-    (void)AgxwCompletionQueueDpc(adapter);
-    /* Re-arm unconditionally while work is outstanding: the drain the queued
-     * DPC runs can return early (either STATUS_RETRY path, or drain-owner
-     * contention) without re-arming, and this timer is the SOLE completion
-     * drain when firmware advances an Event stamp with no RX doorbell.  The CAS
-     * guard in ArmHardwarePoll dedupes concurrent arms, and the
+    (void)AgxwCompletionQueueHardwarePollWorker(adapter);
+    /* Re-arm unconditionally while work is outstanding: the independent
+     * PASSIVE worker can return early (either STATUS_RETRY or drain-owner
+     * contention), and this timer is the sole completion pump when firmware
+     * advances an Event stamp with no RX doorbell.  The work-item queued bit
+     * coalesces timer firings while a drain runs, the timer CAS dedupes arms, and
+     * the
      * AcceptedSubmissionCount<=0 check above stops the poll at idle, so this is
      * a bounded 10 ms poll while work is outstanding -- never a path that can
      * strand an outstanding completion and wedge the serialized node. */
@@ -483,12 +745,17 @@ VOID AgxwCompletionInitializeDeferred(PAGXW_ADAPTER Adapter)
     KeInitializeDpc(
         &Adapter->HardwareCompletionPollTimerDpc,
         AgxwCompletionHardwarePollTimer, Adapter);
+    KeInitializeDpc(
+        &Adapter->SchedulerDpcRetryDpc,
+        AgxwCompletionSchedulerDpcRetry, Adapter);
+    ExInitializeWorkItem(
+        &Adapter->HardwareCompletionPollWorkItem,
+        AgxwCompletionHardwarePollWorker, Adapter);
     (void)InterlockedExchange(
         &Adapter->HardwareCompletionPollTimerArmed, 0);
 }
 
-_Use_decl_annotations_
-VOID AgxwCompletionCancelDeferred(PAGXW_ADAPTER Adapter)
+static VOID AgxwCompletionCancelTimerProducers(PAGXW_ADAPTER Adapter)
 {
     if (Adapter == NULL)
         return;
@@ -498,7 +765,101 @@ VOID AgxwCompletionCancelDeferred(PAGXW_ADAPTER Adapter)
         &Adapter->SchedulerCompletionTimerArmed, 0);
     (void)InterlockedExchange(
         &Adapter->HardwareCompletionPollTimerArmed, 0);
+    KeMemoryBarrier();
+}
+
+static BOOLEAN AgxwCompletionWaitHardwarePollWorker(PAGXW_ADAPTER Adapter)
+{
+    uint32_t attempt;
+
+    if (Adapter == NULL)
+        return FALSE;
+    for (attempt = 0u;
+         attempt < AGXW_COMPLETION_WORK_QUIESCE_POLL_LIMIT; attempt++) {
+        LARGE_INTEGER delay;
+
+        if (InterlockedCompareExchange(
+                &Adapter->HardwareCompletionPollWorkQueued, 0, 0) == 0 &&
+            InterlockedCompareExchange(
+                &Adapter->HardwareCompletionPollWorkActive, 0, 0) == 0)
+        {
+            (void)InterlockedExchange(
+                &Adapter->HardwareCompletionPollWorkFollowup, 0);
+            return TRUE;
+        }
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+            break;
+        delay.QuadPart = AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    if (InterlockedCompareExchange(
+            &Adapter->HardwareCompletionPollWorkQueued, 0, 0) == 0 &&
+        InterlockedCompareExchange(
+            &Adapter->HardwareCompletionPollWorkActive, 0, 0) == 0) {
+        (void)InterlockedExchange(
+            &Adapter->HardwareCompletionPollWorkFollowup, 0);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN AgxwCompletionWaitSchedulerDpc(PAGXW_ADAPTER Adapter)
+{
+    uint32_t attempt;
+
+    if (Adapter == NULL)
+        return FALSE;
+    for (attempt = 0u;
+         attempt < AGXW_COMPLETION_WORK_QUIESCE_POLL_LIMIT; attempt++) {
+        LARGE_INTEGER delay;
+
+        /* Generation equality detects a QueueDpc request which has been
+         * published but whose callback has not entered yet.  The callback's
+         * stopping path skips all device/display producers but still performs
+         * the required NotifyDpc and ack. */
+        if (InterlockedCompareExchange(
+                &Adapter->SchedulerDpcActive, 0, 0) == 0 &&
+            InterlockedCompareExchange(
+                &Adapter->SchedulerDpcRequestGeneration, 0, 0) ==
+            InterlockedCompareExchange(
+                &Adapter->SchedulerDpcAckGeneration, 0, 0))
+            return TRUE;
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+            break;
+        delay.QuadPart = AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS;
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    return InterlockedCompareExchange(
+               &Adapter->SchedulerDpcActive, 0, 0) == 0 &&
+           InterlockedCompareExchange(
+               &Adapter->SchedulerDpcRequestGeneration, 0, 0) ==
+           InterlockedCompareExchange(
+               &Adapter->SchedulerDpcAckGeneration, 0, 0);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionQuiesceDeferred(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return FALSE;
+    AgxwCompletionCancelTimerProducers(Adapter);
+    return AgxwCompletionWaitHardwarePollWorker(Adapter) &&
+           AgxwCompletionWaitSchedulerDpc(Adapter);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionCancelDeferred(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    /* Final removal closes timer producers first, waits for every already
+     * queued/running timer DPC, and only then proves the PASSIVE work item has
+     * left the executive queue and returned.  Reversing the last two steps
+     * permits a late poll DPC to enqueue work after the apparent quiescence. */
+    AgxwCompletionCancelTimerProducers(Adapter);
     KeFlushQueuedDpcs();
+    return AgxwCompletionWaitHardwarePollWorker(Adapter) &&
+           AgxwCompletionWaitSchedulerDpc(Adapter);
 }
 
 static BOOLEAN AgxwApplicationRingPeek(
@@ -660,6 +1021,7 @@ NTSTATUS AgxwCompletionDiscardEventTailAfterFirmwareHaltLocked(
     KeMemoryBarrier();
     if (shared->Backing.CacheType == MmCached)
         KeFlushIoBuffers(shared->Backing.Mdl, FALSE, TRUE);
+    AgxwQueueCompletionTimeoutResetLocked(Adapter);
     return STATUS_SUCCESS;
 }
 
@@ -813,6 +1175,25 @@ static NTSTATUS AgxwCompletionPoisonAcceptedWork(
                                         STATUS_DEVICE_HARDWARE_ERROR;
 }
 
+/* The Event TIMEOUT recovery handshake runs only in the PASSIVE completion
+ * owner while DeviceLock excludes queue teardown.  TDR/lifecycle poison is
+ * published atomically without that lock, so revalidate both before and
+ * after the bounded firmware halt/resume transaction. */
+static BOOLEAN AgxwCompletionTimeoutRecoveryAllowedLocked(
+    PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        Adapter->Started && Adapter->FirmwareBooted &&
+        Adapter->AscCpuStarted && !Adapter->Stopping &&
+        !Adapter->PnpRetainedStop &&
+        InterlockedCompareExchange(
+            &Adapter->MailboxQuiescing, 0, 0) == 0 &&
+        InterlockedCompareExchange(
+            &Adapter->CompletionPoisoned, 0, 0) == 0 &&
+        InterlockedCompareExchange(
+            &Adapter->MailboxPoisoned, 0, 0) == 0;
+}
+
 static NTSTATUS AgxwCompletionDrainEventChannelOwned(
     PAGXW_ADAPTER Adapter)
 {
@@ -820,6 +1201,11 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
 
     for (;;) {
         struct ntasi_agx_event_channel_live live;
+        AGXW_COMPLETION_TIMEOUT_ACTION timeout_action =
+            AgxwCompletionTimeoutApply;
+        BOOLEAN timeout_deferred = FALSE;
+        BOOLEAN timeout_discarded = FALSE;
+        BOOLEAN timeout_recovery_raced = FALSE;
         int result;
 
         KeEnterCriticalRegion();
@@ -832,13 +1218,92 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
             (void)InterlockedExchange(
                 &Adapter->CompletionEventPrepareResult, (LONG)result);
             if (result == AGXW_COMPLETION_OK) {
-                /* Capture before apply clears the transaction and before
-                 * fault dispatch can stop firmware or retire backing. */
-                (void)AgxwQueueCaptureCompletionProgressLocked(
-                    Adapter, &Adapter->CompletionTransaction);
-                result = AgxwQueueCompletionEventApplyLocked(
-                    Adapter, &live, &Adapter->CompletionStore,
-                    &Adapter->CompletionTransaction);
+                result = AgxwQueueCompletionTimeoutActionLocked(
+                    Adapter, &live, &Adapter->CompletionTransaction,
+                    &timeout_action);
+                if (result == AGXW_COMPLETION_OK &&
+                    timeout_action == AgxwCompletionTimeoutRecover) {
+                    AGXW_RECOVERY_REPORT recovery_report;
+                    NTSTATUS recovery_status;
+
+                    RtlZeroMemory(
+                        &recovery_report, sizeof(recovery_report));
+                    if (!AgxwCompletionTimeoutRecoveryAllowedLocked(
+                            Adapter)) {
+                        /* TDR or PnP owns this firmware epoch.  Leave the
+                         * TIMEOUT at the head and every owner live. */
+                        result = agxw_completion_event_abort(
+                            &Adapter->CompletionTransaction);
+                        timeout_recovery_raced =
+                            result == AGXW_COMPLETION_OK ? TRUE : FALSE;
+                    } else {
+                        /* A firmware TIMEOUT halts the affected engine.  The
+                         * late success Flag cannot be published until this
+                         * ordered halted=0,resume=1 handshake completes. */
+                        recovery_status = AgxwRecoveryHaltResume(
+                            Adapter, NULL, NULL, &recovery_report);
+                        AgxwQueueCompletionTimeoutRecoveryResultLocked(
+                            Adapter, recovery_status, &recovery_report);
+                        if (!AgxwCompletionTimeoutRecoveryAllowedLocked(
+                                Adapter)) {
+                            result = agxw_completion_event_abort(
+                                &Adapter->CompletionTransaction);
+                            timeout_recovery_raced =
+                                result == AGXW_COMPLETION_OK ? TRUE : FALSE;
+                        } else if (NT_SUCCESS(recovery_status) &&
+                                   recovery_report.Succeeded != FALSE) {
+                            /* Rebuild from a fresh platform-acquired Event
+                             * snapshot after resume.  The pinned timeout
+                             * identity makes every later grace decision
+                             * exact and prevents a second recovery. */
+                            result = agxw_completion_event_abort(
+                                &Adapter->CompletionTransaction);
+                            timeout_deferred =
+                                result == AGXW_COMPLETION_OK ? TRUE : FALSE;
+                        } else {
+                            /* Recovery failed while this epoch was still
+                             * ours.  Preserve the original fatal TIMEOUT. */
+                            AgxwQueueCompletionTimeoutResetLocked(Adapter);
+                            (void)AgxwQueueCaptureCompletionProgressLocked(
+                                Adapter,
+                                &Adapter->CompletionTransaction);
+                            result = AgxwQueueCompletionEventApplyLocked(
+                                Adapter, &live,
+                                &Adapter->CompletionStore,
+                                &Adapter->CompletionTransaction);
+                        }
+                    }
+                } else if (result == AGXW_COMPLETION_OK &&
+                           timeout_action == AgxwCompletionTimeoutDefer) {
+                    /* Keep rptr and every queue/owner record untouched.  The
+                     * private backend pins the recovered timeout identity and
+                     * bounded poll count; aborting the plan makes the next
+                     * retry rebuild against then-current immutable ledgers. */
+                    result = agxw_completion_event_abort(
+                        &Adapter->CompletionTransaction);
+                    timeout_deferred =
+                        result == AGXW_COMPLETION_OK ? TRUE : FALSE;
+                } else if (result == AGXW_COMPLETION_OK &&
+                           timeout_action ==
+                               AgxwCompletionTimeoutDiscard) {
+                    /* ActionLocked returns Discard only after this exact
+                     * timeout identity has completed its one halt/resume and
+                     * a fresh acquired snapshot proves a contiguous sequence
+                     * of reached same-record Flags ending in the timed pipe. */
+                    result = AgxwQueueCompletionTimeoutDiscardLocked(
+                        Adapter, &live,
+                        &Adapter->CompletionTransaction);
+                    timeout_discarded =
+                        result == AGXW_COMPLETION_OK ? TRUE : FALSE;
+                } else if (result == AGXW_COMPLETION_OK) {
+                    /* Capture before apply clears the transaction and before
+                     * fault dispatch can stop firmware or retire backing. */
+                    (void)AgxwQueueCaptureCompletionProgressLocked(
+                        Adapter, &Adapter->CompletionTransaction);
+                    result = AgxwQueueCompletionEventApplyLocked(
+                        Adapter, &live, &Adapter->CompletionStore,
+                        &Adapter->CompletionTransaction);
+                }
             } else if (result == AGXW_COMPLETION_EMPTY &&
                        InterlockedCompareExchange(
                            &Adapter->AcceptedSubmissionCount, 0, 0) > 0) {
@@ -853,6 +1318,25 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
         }
         ExReleasePushLockExclusive(&Adapter->DeviceLock);
         KeLeaveCriticalRegion();
+        if (timeout_recovery_raced)
+            return STATUS_RETRY;
+        if (timeout_deferred) {
+            /* Owner publication arms this same independent 10-ms poll, but
+             * re-arm explicitly so a doorbell-driven first observation can
+             * never depend on a concurrently expiring timer. */
+            if (!AgxwCompletionArmHardwarePoll(Adapter) &&
+                !Adapter->Stopping && !Adapter->PnpRetainedStop &&
+                Adapter->Started &&
+                InterlockedCompareExchange(
+                    &Adapter->AcceptedSubmissionCount, 0, 0) > 0)
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            return STATUS_RETRY;
+        }
+        if (timeout_discarded)
+            /* The exact same-record Flag sequence remains at the new head.
+             * Process it through the ordinary queue/owner/scheduler path; no
+             * synthetic terminal or notification is created here. */
+            continue;
         if (result == AGXW_COMPLETION_EMPTY)
             break;
         if (result != AGXW_COMPLETION_OK)
@@ -936,16 +1420,21 @@ NTSTATUS AgxwCompletionDrainApplicationRing(PAGXW_ADAPTER Adapter)
 
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
-    /* PASSIVE choke point on every completion pump: flush the VA-interlock
-     * triage census so DISPATCH-side increments become registry-visible
-     * within one worker pass. */
-    AgxwVaDiagFlushIfDirty(Adapter);
+    (void)InterlockedIncrement(
+        &Adapter->ApplicationCompletionDrainEntryCount);
     if (InterlockedCompareExchange(
-            &Adapter->ApplicationCompletionDrainOwner, 1, 0) != 0)
+            &Adapter->ApplicationCompletionDrainOwner, 1, 0) != 0) {
+        (void)InterlockedIncrement(
+            &Adapter->ApplicationCompletionDrainOwnerBusyCount);
         return STATUS_RETRY;
+    }
+    (void)InterlockedIncrement(
+        &Adapter->ApplicationCompletionDrainOwnedCount);
     status = AgxwCompletionDrainApplicationRingOwned(Adapter);
     (void)InterlockedExchange(
         &Adapter->ApplicationCompletionDrainOwner, 0);
+    (void)InterlockedIncrement(
+        &Adapter->ApplicationCompletionDrainExitCount);
     return status;
 }
 
@@ -1067,7 +1556,8 @@ BOOLEAN AgxwCompletionEnqueueImmediateFence(
 {
     uint64_t packed;
 
-    if (Adapter == NULL ||
+    if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
+        !Adapter->Started ||
         InterlockedCompareExchange(
             &Adapter->MailboxQuiescing, 0, 0) != 0)
         return FALSE;
@@ -1091,7 +1581,8 @@ BOOLEAN AgxwCompletionEnqueuePagingFence(
      * mailbox traffic quiesced: RestoreFromPurge cannot finish (and therefore
      * cannot reach RestartFromTimeout) until this exact fence is reported.
      * StopDevice remains the lifetime boundary. */
-    if (Adapter == NULL || Adapter->Stopping)
+    if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
+        !Adapter->Started)
         return FALSE;
     packed = AgxwLegacyNotificationPack(
         SubmissionFenceId, Fault, TRUE);
@@ -1125,21 +1616,24 @@ static NTSTATUS AgxwLegacyNotificationTry(
 }
 
 _Use_decl_annotations_
-VOID AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter)
+BOOLEAN AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter)
 {
     uint64_t packed;
     BOOLEAN notified = FALSE;
+    BOOLEAN pending;
     BOOLEAN retained_paging;
+    ULONG completed = 0u;
 
     /* The legacy FIFO is a dxgkrnl scheduler channel, not an ASC mailbox.
      * TDR abandonment drains the old epoch before firmware quiescence becomes
      * steady state; subsequent entries are CPU-completed VidMm paging work and
      * must be acknowledged so reset cleanup cannot spin forever. */
-    if (Adapter == NULL || Adapter->Stopping)
-        return;
+    if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
+        !Adapter->Started)
+        return FALSE;
     if (InterlockedCompareExchange(
             &Adapter->LegacySchedulerDrainOwner, 1, 0) != 0)
-        return;
+        return FALSE;
     /* Reset owns every queued nonpaging fence in the old hardware epoch.
      * Remove those before the first post-quiesce callback, while retaining
      * CPU-completed paging terminals even when abandonment was deferred by a
@@ -1151,10 +1645,11 @@ VOID AgxwCompletionRetryLegacyNotification(PAGXW_ADAPTER Adapter)
         (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
         (void)InterlockedExchange(
             &Adapter->LegacySchedulerDrainOwner, 0);
-        return;
+        return FALSE;
     }
 drain_owned:
-    while (AgxwLegacyNotificationPeek(Adapter, &packed)) {
+    while (completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET &&
+           AgxwLegacyNotificationPeek(Adapter, &packed)) {
         if (!NT_SUCCESS(AgxwLegacyNotificationTry(Adapter, packed)))
             break;
         if (!AgxwLegacyNotificationPopExact(Adapter, packed)) {
@@ -1170,15 +1665,19 @@ drain_owned:
             (void)InterlockedExchange(&Adapter->VaDiagDirty, 1);
         }
         notified = TRUE;
+        completed++;
     }
     (void)InterlockedExchange(&Adapter->LegacySchedulerDrainOwner, 0);
     KeMemoryBarrier();
-    if (AgxwLegacyNotificationPeek(Adapter, &packed) &&
+    pending = AgxwLegacyNotificationPeek(Adapter, &packed);
+    if (completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET && pending &&
         InterlockedCompareExchange(
             &Adapter->LegacySchedulerDrainOwner, 1, 0) == 0)
         goto drain_owned;
-    if (notified || AgxwLegacyNotificationPeek(Adapter, &packed))
+    pending = AgxwLegacyNotificationPeek(Adapter, &packed);
+    if (notified || pending)
         (void)AgxwCompletionQueueDpc(Adapter);
+    return pending;
 }
 
 static BOOLEAN AgxwPreemptNotificationEnqueue(
@@ -1290,21 +1789,25 @@ static BOOLEAN AgxwPreemptCanAcknowledge(PAGXW_ADAPTER Adapter)
 }
 
 _Use_decl_annotations_
-VOID AgxwCompletionRetryPreemptNotification(PAGXW_ADAPTER Adapter)
+BOOLEAN AgxwCompletionRetryPreemptNotification(PAGXW_ADAPTER Adapter)
 {
     UINT fence_id;
     BOOLEAN notified = FALSE;
+    BOOLEAN pending;
+    ULONG completed = 0u;
 
-    if (Adapter == NULL ||
+    if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
+        !Adapter->Started ||
         InterlockedCompareExchange(
             &Adapter->MailboxQuiescing, 0, 0) != 0 ||
         !AgxwPreemptCanAcknowledge(Adapter))
-        return;
+        return FALSE;
     if (InterlockedCompareExchange(
             &Adapter->PreemptNotificationDrainOwner, 1, 0) != 0)
-        return;
+        return FALSE;
 drain_owned:
-    while (AgxwPreemptCanAcknowledge(Adapter) &&
+    while (completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET &&
+           AgxwPreemptCanAcknowledge(Adapter) &&
            AgxwPreemptNotificationPeek(Adapter, &fence_id)) {
         if (!NT_SUCCESS(AgxwPreemptNotificationTry(Adapter, fence_id)))
             break;
@@ -1313,21 +1816,27 @@ drain_owned:
             break;
         }
         notified = TRUE;
+        completed++;
     }
     (void)InterlockedExchange(&Adapter->PreemptNotificationDrainOwner, 0);
     KeMemoryBarrier();
-    if (AgxwPreemptCanAcknowledge(Adapter) &&
-        AgxwPreemptNotificationPeek(Adapter, &fence_id) &&
+    pending = AgxwPreemptCanAcknowledge(Adapter) &&
+              AgxwPreemptNotificationPeek(Adapter, &fence_id);
+    if (completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET && pending &&
         InterlockedCompareExchange(
             &Adapter->PreemptNotificationDrainOwner, 1, 0) == 0)
         goto drain_owned;
-    if (notified || AgxwPreemptNotificationPeek(Adapter, &fence_id))
+    pending = AgxwPreemptCanAcknowledge(Adapter) &&
+              AgxwPreemptNotificationPeek(Adapter, &fence_id);
+    if (notified || pending)
         (void)AgxwCompletionQueueDpc(Adapter);
+    return pending;
 }
 
 _Use_decl_annotations_
 NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
-    PAGXW_ADAPTER Adapter)
+    PAGXW_ADAPTER Adapter,
+    BOOLEAN RetainPagingTerminals)
 {
     BOOLEAN firmware_halted;
     BOOLEAN physical_stop;
@@ -1361,6 +1870,8 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
         (!physical_stop && !firmware_halted) ||
         !Adapter->InitdataPublished ||
         InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0) != 0 ||
+        InterlockedCompareExchange(
             &Adapter->SubmissionPublicationInFlight, 0, 0) != 0 ||
         InterlockedCompareExchange(
             &Adapter->CompletionNotificationDrainOwner, 0, 0) != 0 ||
@@ -1379,6 +1890,7 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
     for (;;) {
         struct agxw_completion_notification notification;
         NTSTATUS status;
+        int cancel_result;
 
         RtlZeroMemory(&notification, sizeof(notification));
         result = AgxwQueueCompletionNotificationBeginLocked(
@@ -1388,17 +1900,34 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
         if (result != AGXW_COMPLETION_OK)
             return STATUS_DEVICE_HARDWARE_ERROR;
         status = AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
-            Adapter, notification.token, FALSE);
-        if (!NT_SUCCESS(status))
-            return status;
+            Adapter, notification.token,
+            notification.succeeded ? TRUE : FALSE);
+        if (!NT_SUCCESS(status)) {
+            cancel_result = agxw_completion_notification_cancel(
+                &Adapter->CompletionStore, &notification);
+            return cancel_result == AGXW_COMPLETION_OK ?
+                       status : STATUS_DEVICE_HARDWARE_ERROR;
+        }
+        /* Backing retirement is deliberately before the ledger commit. It is
+         * the final fallible operation and is retryable in-place: operation,
+         * scene and heap ownership each retain their remaining state after a
+         * partial failure. Keeping the queue outcome and completion owner
+         * cancelable until this succeeds prevents a torn TDR epoch where the
+         * queue records are FREE but AcceptedSubmissionCount can never fall.
+         * The following notification commit is deterministic under the same
+         * DeviceLock because backing retirement does not mutate either store. */
+        status = AgxwQueueSubmitBackingRetireTokenLocked(
+            Adapter, notification.token);
+        if (!NT_SUCCESS(status)) {
+            cancel_result = agxw_completion_notification_cancel(
+                &Adapter->CompletionStore, &notification);
+            return cancel_result == AGXW_COMPLETION_OK ?
+                       status : STATUS_DEVICE_HARDWARE_ERROR;
+        }
         result = AgxwQueueCompletionNotificationCommitLocked(
             Adapter, &Adapter->CompletionStore, &notification);
         if (result != AGXW_COMPLETION_OK)
             return STATUS_DEVICE_HARDWARE_ERROR;
-        status = AgxwQueueSubmitBackingRetireTokenLocked(
-            Adapter, notification.token);
-        if (!NT_SUCCESS(status))
-            return status;
         accepted = InterlockedDecrement(
             &Adapter->AcceptedSubmissionCount);
         if (accepted < 0) {
@@ -1411,13 +1940,10 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
             &Adapter->AcceptedSubmissionCount, 0, 0) != 0)
         return STATUS_DEVICE_HARDWARE_ERROR;
 
-    /* A reset discards old hardware/present/preempt fence state, but not a
-     * CPU-completed VidMm paging terminal. RestoreFromPurge is allowed to
-     * submit those while firmware remains quiesced and cannot reach
-     * RestartFromTimeout until they complete. Claim the drain owner across
-     * compaction so a synchronized callback cannot peek the old head while
-     * this code moves it. The ring lock serializes a concurrent enqueue on
-     * either side of the filter. */
+    /* TDR retains CPU-completed cleanup paging. PnP stop discards the entire
+     * old scheduler epoch: no delayed terminal may be delivered after the
+     * next StartDevice. Claim the drain owner across either operation so a
+     * synchronized callback cannot peek the old head while it changes. */
     {
         KIRQL old_irql;
         BOOLEAN retained_paging;
@@ -1426,11 +1952,23 @@ NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(
                 &Adapter->LegacySchedulerDrainOwner, 1, 0) != 0)
             return STATUS_DEVICE_BUSY;
 
-        if (!AgxwLegacyNotificationRetainPagingOwned(
-                Adapter, &retained_paging)) {
-            (void)InterlockedExchange(
-                &Adapter->LegacySchedulerDrainOwner, 0);
-            return STATUS_DEVICE_HARDWARE_ERROR;
+        retained_paging = FALSE;
+        if (RetainPagingTerminals) {
+            if (!AgxwLegacyNotificationRetainPagingOwned(
+                    Adapter, &retained_paging)) {
+                (void)InterlockedExchange(
+                    &Adapter->LegacySchedulerDrainOwner, 0);
+                return STATUS_DEVICE_HARDWARE_ERROR;
+            }
+        } else {
+            KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
+            RtlZeroMemory(
+                Adapter->LegacySchedulerNotifications,
+                sizeof(Adapter->LegacySchedulerNotifications));
+            Adapter->LegacySchedulerHead = 0u;
+            Adapter->LegacySchedulerTail = 0u;
+            Adapter->LegacySchedulerCount = 0u;
+            KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
         }
         KeAcquireSpinLock(&Adapter->LegacySchedulerLock, &old_irql);
         RtlZeroMemory(
@@ -1475,16 +2013,283 @@ NTSTATUS AgxwPreemptCommand(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AgxwCddPatchPublicStatus(NTSTATUS Status)
+{
+    if (NT_SUCCESS(Status) || Status == STATUS_INSUFFICIENT_RESOURCES ||
+        Status == STATUS_NO_MEMORY)
+        return Status;
+    return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
+}
+
+static PAGXW_CDD_DMA_PRIVATE AgxwCddPatchPrivateRecord(
+    const DXGKARG_PATCH *Patch)
+{
+    UINT start;
+    UINT end;
+    PAGXW_CDD_DMA_PRIVATE record;
+
+    if (Patch == NULL || Patch->pDmaBufferPrivateData == NULL)
+        return NULL;
+    start = Patch->DmaBufferPrivateDataSubmissionStartOffset;
+    end = Patch->DmaBufferPrivateDataSubmissionEndOffset;
+    if (start > end || end > Patch->DmaBufferPrivateDataSize ||
+        end - start != sizeof(*record))
+        return NULL;
+    record = (PAGXW_CDD_DMA_PRIVATE)(
+        (PUCHAR)Patch->pDmaBufferPrivateData + start);
+    if (record->Magic != AGXW_CDD_DMA_MAGIC ||
+        record->Version != AGXW_CDD_DMA_VERSION ||
+        record->StructSize != sizeof(*record) ||
+        (record->Flags != AGXW_CDD_DMA_FLAG_BLT &&
+         record->Flags != AGXW_CDD_DMA_FLAG_COLOR_FILL) ||
+        record->DestinationAllocation == NULL ||
+        (record->Flags == AGXW_CDD_DMA_FLAG_BLT &&
+         record->SourceAllocation == NULL) ||
+        (record->Flags == AGXW_CDD_DMA_FLAG_COLOR_FILL &&
+         record->SourceAllocation != NULL) ||
+        record->RectCount == 0u ||
+        record->RectCount > AGXW_CDD_PRESENT_MAX_RECTS ||
+        (record->State != AGXW_CDD_DMA_STATE_BUILT &&
+         record->State != AGXW_CDD_DMA_STATE_PATCHED &&
+         record->State != AGXW_CDD_DMA_STATE_FAILED))
+        return NULL;
+    return record;
+}
+
+static BOOLEAN AgxwCddPatchEntryValid(
+    const D3DDDI_PATCHLOCATIONLIST *Entry, UINT AllocationIndex,
+    UINT ExpectedPatchOffset)
+{
+    return Entry != NULL && Entry->AllocationIndex == AllocationIndex &&
+           Entry->SlotId == AllocationIndex &&
+           Entry->DriverId == AllocationIndex &&
+           Entry->AllocationOffset == 0u &&
+           Entry->PatchOffset == ExpectedPatchOffset &&
+           Entry->SplitOffset == 0u;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwPatch(CONST HANDLE hAdapter, CONST DXGKARG_PATCH *pPatch)
 {
-    AGXW_UNUSED(hAdapter);
-    AGXW_UNUSED(pPatch);
-    /* CPU-virtual BuildPagingBuffer emits only a fixed no-op scheduler token
-     * and therefore has no patch locations. This DDI may not fail a valid
-     * paging packet; dxgkrnl treats an error as a scheduler-fatal driver
-     * contract violation. */
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    PAGXW_CONTEXT context;
+    PAGXW_CDD_DMA_PRIVATE record;
+    PAGXW_CDD_DMA_MARKER marker;
+    const D3DDDI_PATCHLOCATIONLIST *entries;
+    const DXGK_ALLOCATIONLIST *source_entry = NULL;
+    const DXGK_ALLOCATIONLIST *destination_entry;
+    AGXW_DISPLAY_ALLOCATION_VIEW destination_view;
+    PHYSICAL_ADDRESS primary_address;
+    UINT expected_patch_count;
+    UINT dma_start;
+    UINT dma_end;
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    BOOLEAN referenced = FALSE;
+    BOOLEAN color_fill;
+
+    /* Paging tokens contain no patch list and remain the existing no-op.
+     * Every malformed Present is marked failed when its private record can
+     * be identified, then retired as a fault by SubmitCommand. Patch itself
+     * must never expose an internal error across the scheduler boundary. */
+    if (adapter != NULL)
+        (VOID)InterlockedIncrement(&adapter->CddPatchCallCount);
+    if (adapter == NULL || pPatch == NULL || pPatch->Flags.Paging) {
+        if (adapter != NULL && pPatch != NULL && pPatch->Flags.Paging)
+            (VOID)InterlockedIncrement(&adapter->CddPatchPagingCount);
+        return STATUS_SUCCESS;
+    }
+    (VOID)InterlockedExchange(
+        &adapter->CddPatchLastPatchListLength,
+        (LONG)pPatch->PatchLocationListSubmissionLength);
+    record = AgxwCddPatchPrivateRecord(pPatch);
+    if (record == NULL)
+        (VOID)InterlockedIncrement(&adapter->CddPatchRecordNullCount);
+    if (record == NULL)
+        return STATUS_SUCCESS;
+    (VOID)InterlockedExchange(&record->State, AGXW_CDD_DMA_STATE_FAILED);
+    (VOID)InterlockedExchange(&record->Status, (LONG)status);
+
+    context = (PAGXW_CONTEXT)pPatch->hContext;
+    color_fill = record->Flags == AGXW_CDD_DMA_FLAG_COLOR_FILL;
+    expected_patch_count = color_fill ? 1u : 2u;
+    dma_start = pPatch->DmaBufferSubmissionStartOffset;
+    dma_end = pPatch->DmaBufferSubmissionEndOffset;
+    if (pPatch->Flags.Value != UINT32_C(0x2) ||
+        context == NULL || context->Magic != AGXW_CONTEXT_MAGIC ||
+        context->Adapter != adapter || !context->InternalContext ||
+        !context->GdiContext || context->Device == NULL ||
+        context->Device->Magic != AGXW_DEVICE_MAGIC ||
+        context->Device->Adapter != adapter ||
+        !context->Device->GdiDevice ||
+        pPatch->DmaBufferSegmentId != AGXW_SEGMENT_APERTURE ||
+        pPatch->pDmaBuffer == NULL || dma_start > dma_end ||
+        dma_end > pPatch->DmaBufferSize ||
+        dma_end - dma_start != sizeof(*marker) ||
+        pPatch->pAllocationList == NULL ||
+        pPatch->AllocationListSize <= DXGK_PRESENT_DESTINATION_INDEX ||
+        pPatch->pPatchLocationList == NULL ||
+        pPatch->PatchLocationListSubmissionStart >
+            pPatch->PatchLocationListSize ||
+        pPatch->PatchLocationListSubmissionLength !=
+            expected_patch_count ||
+        expected_patch_count >
+            pPatch->PatchLocationListSize -
+                pPatch->PatchLocationListSubmissionStart) {
+        goto finish;
+    }
+    marker = (PAGXW_CDD_DMA_MARKER)(
+        (PUCHAR)pPatch->pDmaBuffer + dma_start);
+    if (marker->Magic != AGXW_CDD_DMA_MAGIC ||
+        marker->Version != AGXW_CDD_DMA_VERSION ||
+        marker->StructSize != sizeof(*marker) ||
+        marker->Flags != record->Flags) {
+        goto finish;
+    }
+    entries = &pPatch->pPatchLocationList[
+        pPatch->PatchLocationListSubmissionStart];
+    if ((!color_fill && !AgxwCddPatchEntryValid(
+                            &entries[0], DXGK_PRESENT_SOURCE_INDEX,
+                            FIELD_OFFSET(
+                                AGXW_CDD_DMA_MARKER,
+                                SourceApertureOffset))) ||
+        !AgxwCddPatchEntryValid(
+            &entries[expected_patch_count - 1u],
+            DXGK_PRESENT_DESTINATION_INDEX,
+            FIELD_OFFSET(
+                AGXW_CDD_DMA_MARKER,
+                DestinationApertureOffset))) {
+        goto finish;
+    }
+    destination_entry =
+        &pPatch->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX];
+    if (!color_fill)
+        source_entry =
+            &pPatch->pAllocationList[DXGK_PRESENT_SOURCE_INDEX];
+    if (destination_entry->hDeviceSpecificAllocation !=
+            record->DestinationAllocation ||
+        destination_entry->SegmentId != AGXW_SEGMENT_APERTURE ||
+        destination_entry->PhysicalAddress.QuadPart < 0 ||
+        (!color_fill &&
+         (source_entry->hDeviceSpecificAllocation !=
+              record->SourceAllocation ||
+          source_entry->SegmentId != AGXW_SEGMENT_APERTURE ||
+          source_entry->PhysicalAddress.QuadPart < 0))) {
+        goto finish;
+    }
+
+    record->SourceApertureOffset =
+        color_fill ? 0u :
+            (uint64_t)source_entry->PhysicalAddress.QuadPart;
+    record->DestinationApertureOffset =
+        (uint64_t)destination_entry->PhysicalAddress.QuadPart;
+    marker->SourceApertureOffset = record->SourceApertureOffset;
+    marker->DestinationApertureOffset =
+        record->DestinationApertureOffset;
+    RtlZeroMemory(&destination_view, sizeof(destination_view));
+    if (InterlockedCompareExchange(
+            &adapter->DisplayScanoutMode, 0, 0) ==
+        AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU) {
+        referenced = AgxwReferenceDisplayAllocation(
+            adapter, record->DestinationAllocation,
+            &destination_view);
+        if (!referenced) {
+            status = STATUS_INVALID_HANDLE;
+            goto finish;
+        }
+    }
+    status = AgxwExecuteCddPresentResident(
+        adapter, color_fill ? NULL : record->SourceAllocation,
+        record->SourceApertureOffset, record->DestinationAllocation,
+        record->DestinationApertureOffset, record->DestinationRects,
+        record->RectCount, &record->SourceRect,
+        &record->DestinationRect, record->Color, color_fill);
+    if (NT_SUCCESS(status) && referenced) {
+        primary_address.QuadPart =
+            (LONGLONG)record->DestinationApertureOffset;
+        (VOID)InterlockedIncrement(
+            &adapter->CddPresentDiagnosticRefreshCount);
+        status = AgxwCopyDisplayAllocationToFrameBuffer(
+            adapter, &destination_view, primary_address);
+        (VOID)InterlockedExchange(
+            &adapter->CddPresentDiagnosticRefreshStatus,
+            (LONG)AgxwCddPatchPublicStatus(status));
+    }
+    status = AgxwCddPatchPublicStatus(status);
+
+finish:
+    if (referenced) {
+        AgxwDereferenceDisplayAllocation(
+            adapter, destination_view.Allocation);
+    }
+    if (NT_SUCCESS(status)) {
+        (VOID)InterlockedIncrement(
+            &adapter->CddPresentPacketExecutedCount);
+        (VOID)InterlockedIncrement(&adapter->CddPatchPromotedCount);
+        (VOID)InterlockedExchange(
+            &record->State, AGXW_CDD_DMA_STATE_PATCHED);
+    } else {
+        (VOID)InterlockedIncrement(&adapter->CddPresentFailureCount);
+        (VOID)InterlockedIncrement(&adapter->CddPatchRejectCount);
+        status = AgxwCddPatchPublicStatus(status);
+        (VOID)InterlockedExchange(
+            &record->State, AGXW_CDD_DMA_STATE_FAILED);
+    }
+    (VOID)InterlockedExchange(&record->Status, (LONG)status);
+    (VOID)InterlockedExchange(
+        &adapter->CddPresentLastStatus, (LONG)status);
     return STATUS_SUCCESS;
+}
+
+static BOOLEAN AgxwCddLegacySubmitValid(
+    PAGXW_ADAPTER Adapter,
+    const DXGKARG_SUBMITCOMMAND *Submit)
+{
+    PAGXW_CONTEXT context;
+    PAGXW_CDD_DMA_PRIVATE record;
+    UINT private_start;
+    UINT private_end;
+    UINT dma_start;
+    UINT dma_end;
+
+    if (Adapter == NULL || Submit == NULL ||
+        Submit->pDmaBufferPrivateData == NULL ||
+        Submit->DmaBufferSegmentId != AGXW_SEGMENT_APERTURE ||
+        !Submit->Flags.Present ||
+        (Submit->Flags.Value & ~(UINT32_C(0x2) | UINT32_C(0x80))) != 0u ||
+        Submit->NodeOrdinal != AGXW_NODE_3D ||
+        Submit->EngineOrdinal != 0u)
+        return FALSE;
+    context = (PAGXW_CONTEXT)Submit->hContext;
+    if (context == NULL || context->Magic != AGXW_CONTEXT_MAGIC ||
+        context->Adapter != Adapter || !context->InternalContext ||
+        !context->GdiContext || context->Device == NULL ||
+        context->Device->Magic != AGXW_DEVICE_MAGIC ||
+        context->Device->Adapter != Adapter ||
+        !context->Device->GdiDevice)
+        return FALSE;
+    dma_start = Submit->DmaBufferSubmissionStartOffset;
+    dma_end = Submit->DmaBufferSubmissionEndOffset;
+    if (dma_start > dma_end || dma_end > Submit->DmaBufferSize ||
+        dma_end - dma_start != sizeof(AGXW_CDD_DMA_MARKER))
+        return FALSE;
+    private_start =
+        Submit->DmaBufferPrivateDataSubmissionStartOffset;
+    private_end = Submit->DmaBufferPrivateDataSubmissionEndOffset;
+    if (private_start > private_end ||
+        private_end > Submit->DmaBufferPrivateDataSize ||
+        private_end - private_start != sizeof(*record))
+        return FALSE;
+    record = (PAGXW_CDD_DMA_PRIVATE)(
+        (PUCHAR)Submit->pDmaBufferPrivateData + private_start);
+    return record->Magic == AGXW_CDD_DMA_MAGIC &&
+           record->Version == AGXW_CDD_DMA_VERSION &&
+           record->StructSize == sizeof(*record) &&
+           (record->Flags == AGXW_CDD_DMA_FLAG_BLT ||
+            record->Flags == AGXW_CDD_DMA_FLAG_COLOR_FILL) &&
+           InterlockedCompareExchange(&record->State, 0, 0) ==
+               AGXW_CDD_DMA_STATE_PATCHED &&
+           NT_SUCCESS((NTSTATUS)InterlockedCompareExchange(
+               &record->Status, 0, 0));
 }
 
 _Use_decl_annotations_
@@ -1562,16 +2367,18 @@ NTSTATUS AgxwSubmitCommand(
     valid_paging = pSubmitCommand->Flags.Paging &&
                    pSubmitCommand->NodeOrdinal == 0u &&
                    pSubmitCommand->EngineOrdinal == 0u;
-    valid_present = !pSubmitCommand->Flags.Paging &&
-                    (pSubmitCommand->Flags.Present ||
-                     pSubmitCommand->Flags.RedirectedPresent ||
-                     pSubmitCommand->Flags.Flip) &&
-                    !pSubmitCommand->Flags.ContextSwitch &&
-                    !pSubmitCommand->Flags.Resubmission &&
-                    pSubmitCommand->NodeOrdinal == 0u &&
-                    pSubmitCommand->EngineOrdinal == 0u &&
-                    pSubmitCommand->DmaBufferSubmissionStartOffset ==
-                        pSubmitCommand->DmaBufferSubmissionEndOffset;
+    valid_present =
+        pSubmitCommand->Flags.Present
+            ? AgxwCddLegacySubmitValid(adapter, pSubmitCommand)
+            : (!pSubmitCommand->Flags.Paging &&
+               (pSubmitCommand->Flags.RedirectedPresent ||
+                pSubmitCommand->Flags.Flip) &&
+               !pSubmitCommand->Flags.ContextSwitch &&
+               !pSubmitCommand->Flags.Resubmission &&
+               pSubmitCommand->NodeOrdinal == 0u &&
+               pSubmitCommand->EngineOrdinal == 0u &&
+               pSubmitCommand->DmaBufferSubmissionStartOffset ==
+                   pSubmitCommand->DmaBufferSubmissionEndOffset);
     if (!(pSubmitCommand->Flags.Paging
               ? AgxwCompletionEnqueuePagingFence(
                     adapter, pSubmitCommand->SubmissionFenceId,

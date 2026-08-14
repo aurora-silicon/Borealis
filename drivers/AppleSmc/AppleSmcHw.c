@@ -377,6 +377,22 @@ AppleSmcHwWriteU32(
 }
 
 NTSTATUS
+AppleSmcHwWriteSmall(
+    _Inout_ PAPPLE_SMC_HW Hw,
+    _In_ uint32_t Key,
+    _In_reads_bytes_(Size) const UCHAR *Data,
+    _In_ UCHAR Size
+    )
+{
+    NTSTATUS status = HwRequireUp(Hw);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    return AppleSmcHwStatusFromSession(
+        ntasi_smc_session_write_small(&Hw->Session, Key, Data, Size));
+}
+
+NTSTATUS
 AppleSmcHwRead(
     _Inout_ PAPPLE_SMC_HW Hw,
     _In_ uint32_t Key,

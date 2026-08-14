@@ -8,11 +8,17 @@
  * fails the build rather than the firmware.
  */
 _Static_assert(APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET == 72u,
-               "escan channel_list no longer starts at +72");
+               "escan v1 channel_list no longer starts at +72");
+_Static_assert(APPLE_BCM_WIFI_ESCAN_V2_CHANNEL_LIST_OFFSET == 80u,
+               "escan v2 channel_list no longer starts at +80");
 _Static_assert(APPLE_BCM_WIFI_ESCAN_REQUEST_MAX_BYTES == 344u,
-               "escan request worst case changed");
-_Static_assert(APPLE_BCM_WIFI_ESCAN_ABORT_BYTES == 74u,
-               "escan abort payload size changed");
+               "escan v1 request worst case changed");
+_Static_assert(APPLE_BCM_WIFI_ESCAN_REQUEST_ANY_MAX_BYTES == 352u,
+               "escan any-version request worst case changed");
+_Static_assert(APPLE_BCM_WIFI_SCAN_ABORT_V1_BYTES == 66u,
+               "v1 scan abort payload size changed");
+_Static_assert(APPLE_BCM_WIFI_SCAN_ABORT_V2_BYTES == 74u,
+               "v2 scan abort payload size changed");
 _Static_assert(APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES == 36u,
                "802.11 beacon header + fixed body is 24 + 12 bytes");
 
@@ -55,9 +61,57 @@ AppleBcmScanWriteLe32(uint8_t *Bytes, uint32_t Value)
 /* ------------------------------------------------------------------ */
 
 /*
+ * The per-version geometry of a scan-parameter body. Offsets are within the
+ * PARAMS body (i.e. after the 8-byte escan header when one is present):
+ *
+ *   v1  struct brcmf_scan_params_le     (fwil_types.h:405-439)
+ *   v2  struct brcmf_scan_params_v2_le  (fwil_types.h:441-481) -- an 8-byte
+ *       version/length prologue shifts everything, and scan_type widens
+ *       from u8 to __le32 (its own former slot at v1's +43 becoming the
+ *       PAD's neighbour).
+ */
+struct apple_bcm_wifi_scan_geometry {
+    size_t fixed_bytes;    /* offsetof(channel_list)             */
+    size_t ssid_le_off;    /* the fixed wildcard ssid_le         */
+    size_t bssid_off;
+    size_t bss_type_off;
+    size_t scan_type_off;
+    size_t scan_type_bytes; /* 1 (u8, v1) or 4 (__le32, v2)      */
+    size_t nprobes_off;    /* nprobes/active/passive/home run consecutively */
+    size_t channel_num_off;
+};
+
+static const struct apple_bcm_wifi_scan_geometry *
+AppleBcmWifiScanGeometry(uint32_t ScanVersion)
+{
+    static const struct apple_bcm_wifi_scan_geometry v1 = {
+        APPLE_BCM_WIFI_SCAN_PARAMS_FIXED_BYTES, /* 64 */
+        0u, 36u, 42u, 43u, 1u, 44u, 60u,
+    };
+    static const struct apple_bcm_wifi_scan_geometry v2 = {
+        APPLE_BCM_WIFI_SCAN_PARAMS_V2_FIXED_BYTES, /* 72 */
+        4u, 40u, 46u, 48u, 4u, 52u, 68u,
+    };
+
+    if (ScanVersion == APPLE_BCM_WIFI_ESCAN_VERSION)
+        return &v1;
+    if (ScanVersion == APPLE_BCM_WIFI_ESCAN_VERSION_V2)
+        return &v2;
+    /* v3 (brcmf_scan_params_v3_le) is byte-identical to v2 -- the only changed
+     * field is v2's PAD, renamed "ssid_type" and defaulting to 0, which a
+     * zeroed v2 body already carries. So v3 reuses the v2 geometry verbatim;
+     * only the stamped version differs (handled by every "!= v1" gate below).
+     * This is the J414s firmware's reported scan version. */
+    if (ScanVersion == APPLE_BCM_WIFI_ESCAN_VERSION_V3)
+        return &v2;
+    /* 0 is "scan_ver was never read" and 4 is a layout this module does not
+     * implement; both are refused rather than guessed at. */
+    return NULL;
+}
+
+/*
  * The default parameter block brcmf_scan_param_set_defaults() writes
- * (scan_param.c:14-26), laid into an already-zeroed buffer whose scan
- * parameters start at ParamsBase:
+ * (scan_param.c:14-26), laid into an already-zeroed params body:
  *
  *     eth_broadcast_addr(bssid);          scan_param.c:19
  *     bss_type    = DOT11_BSSTYPE_ANY;    scan_param.c:20
@@ -67,35 +121,59 @@ AppleBcmScanWriteLe32(uint8_t *Bytes, uint32_t Value)
  *
  * scan_type is deliberately not touched here: upstream leaves it at the
  * kzalloc zero and only assigns it later (scan_param.c:165), and zero is
- * BRCMF_SCANTYPE_ACTIVE (fwil_types.h:61) anyway.
+ * BRCMF_SCANTYPE_ACTIVE (fwil_types.h:61) anyway. For v2 this also writes
+ * the version prologue (scan_param.c:196); the length field is the
+ * builder's to fill once it knows the total.
  */
 static void
-AppleBcmWifiWriteScanDefaults(uint8_t *ParamsBase)
+AppleBcmWifiWriteScanDefaults(uint8_t *ParamsBase,
+                              const struct apple_bcm_wifi_scan_geometry *Geo,
+                              uint32_t ScanVersion)
 {
-    memset(ParamsBase + 0, 0, 36);   /* ssid_le: len 0, SSID all zero */
-    memset(ParamsBase + 36, 0xff, 6); /* bssid: broadcast */
-    ParamsBase[42] = (uint8_t)APPLE_BCM_WIFI_DOT11_BSSTYPE_ANY;
-    ParamsBase[43] = (uint8_t)APPLE_BCM_WIFI_SCANTYPE_ACTIVE;
-    AppleBcmScanWriteLe32(ParamsBase + 44, 0xffffffffu); /* nprobes      */
-    AppleBcmScanWriteLe32(ParamsBase + 48, 0xffffffffu); /* active_time  */
-    AppleBcmScanWriteLe32(ParamsBase + 52, 0xffffffffu); /* passive_time */
-    AppleBcmScanWriteLe32(ParamsBase + 56, 0xffffffffu); /* home_time    */
-    AppleBcmScanWriteLe32(ParamsBase + 60, 0u);          /* channel_num  */
+    if (ScanVersion != APPLE_BCM_WIFI_ESCAN_VERSION) {
+        AppleBcmScanWriteLe16(ParamsBase + 0, (uint16_t)ScanVersion);
+        /* +2 length: filled by the caller. */
+    }
+    /* ssid_le already zero: len 0, SSID all zero. */
+    memset(ParamsBase + Geo->bssid_off, 0xff, 6); /* bssid: broadcast */
+    ParamsBase[Geo->bss_type_off] = (uint8_t)APPLE_BCM_WIFI_DOT11_BSSTYPE_ANY;
+    AppleBcmScanWriteLe32(ParamsBase + Geo->nprobes_off + 0, 0xffffffffu);
+    AppleBcmScanWriteLe32(ParamsBase + Geo->nprobes_off + 4, 0xffffffffu);
+    AppleBcmScanWriteLe32(ParamsBase + Geo->nprobes_off + 8, 0xffffffffu);
+    AppleBcmScanWriteLe32(ParamsBase + Geo->nprobes_off + 12, 0xffffffffu);
+    AppleBcmScanWriteLe32(ParamsBase + Geo->channel_num_off, 0u);
 }
 
 static void
-AppleBcmWifiWriteEscanHeader(uint8_t *Buffer, uint16_t Action, uint16_t SyncId)
+AppleBcmWifiWriteScanType(uint8_t *ParamsBase,
+                          const struct apple_bcm_wifi_scan_geometry *Geo,
+                          uint32_t ScanType)
 {
-    AppleBcmScanWriteLe32(Buffer + 0, APPLE_BCM_WIFI_ESCAN_VERSION);
+    if (Geo->scan_type_bytes == 4u)
+        AppleBcmScanWriteLe32(ParamsBase + Geo->scan_type_off, ScanType);
+    else
+        ParamsBase[Geo->scan_type_off] = (uint8_t)ScanType;
+}
+
+static void
+AppleBcmWifiWriteEscanHeader(uint8_t *Buffer, uint32_t Version,
+                             uint16_t Action, uint16_t SyncId)
+{
+    /* brcmf_run_escan (cfg80211.c:1135-1137): the header's version is the
+     * NEGOTIATED scan version, not a constant 1. */
+    AppleBcmScanWriteLe32(Buffer + 0, Version);
     AppleBcmScanWriteLe16(Buffer + 4, Action);
     AppleBcmScanWriteLe16(Buffer + 6, SyncId);
 }
 
 size_t
-AppleBcmWifiBuildEscanRequest(const struct apple_bcm_wifi_scan_request *Request,
-                              uint8_t *Buffer, size_t BufferCapacity)
+AppleBcmWifiBuildEscanRequestVersioned(
+    const struct apple_bcm_wifi_scan_request *Request, uint32_t ScanVersion,
+    uint8_t *Buffer, size_t BufferCapacity)
 {
+    const struct apple_bcm_wifi_scan_geometry *geo;
     size_t channelBytes;
+    size_t channelListOffset;
     size_t ssidOffset;
     size_t total;
     size_t i;
@@ -103,6 +181,10 @@ AppleBcmWifiBuildEscanRequest(const struct apple_bcm_wifi_scan_request *Request,
     int bssidIsZero;
 
     if (Request == NULL || Buffer == NULL) {
+        return 0;
+    }
+    geo = AppleBcmWifiScanGeometry(ScanVersion);
+    if (geo == NULL) {
         return 0;
     }
     /* sync_id is __le16 on the wire (fwil_types.h:569); anything wider would
@@ -131,11 +213,12 @@ AppleBcmWifiBuildEscanRequest(const struct apple_bcm_wifi_scan_request *Request,
     }
 
     channelBytes = (size_t)Request->channel_count * 2u;
+    channelListOffset = APPLE_BCM_WIFI_ESCAN_HEADER_BYTES + geo->fixed_bytes;
     /* roundup(offsetof(channel_list) + 2 * n_channels, sizeof(u32)),
-     * scan_param.c:140 and :153-156. The offset itself is already 4-aligned,
-     * so rounding the channel bytes up is the same arithmetic. */
-    ssidOffset = APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET +
-                 ((channelBytes + 3u) & ~(size_t)3u);
+     * scan_param.c:140 and :153-156 (identically :218-224 for v2). The
+     * offset itself is 4-aligned in every version, so rounding the channel
+     * bytes up is the same arithmetic. */
+    ssidOffset = channelListOffset + ((channelBytes + 3u) & ~(size_t)3u);
     total = ssidOffset +
             ((size_t)Request->ssid_count * APPLE_BCM_WIFI_SSID_LE_BYTES);
     if (total > BufferCapacity) {
@@ -144,11 +227,11 @@ AppleBcmWifiBuildEscanRequest(const struct apple_bcm_wifi_scan_request *Request,
 
     memset(Buffer, 0, total);
     AppleBcmWifiWriteEscanHeader(
-        Buffer, (uint16_t)APPLE_BCM_WIFI_ESCAN_ACTION_START,
+        Buffer, ScanVersion, (uint16_t)APPLE_BCM_WIFI_ESCAN_ACTION_START,
         (uint16_t)Request->sync_id);
 
     params = Buffer + APPLE_BCM_WIFI_ESCAN_HEADER_BYTES;
-    AppleBcmWifiWriteScanDefaults(params);
+    AppleBcmWifiWriteScanDefaults(params, geo, ScanVersion);
 
     bssidIsZero = 1;
     for (i = 0; i < 6u; i++) {
@@ -157,13 +240,15 @@ AppleBcmWifiBuildEscanRequest(const struct apple_bcm_wifi_scan_request *Request,
         }
     }
     if (!bssidIsZero) {
-        memcpy(params + 36, Request->bssid, 6);
+        memcpy(params + geo->bssid_off, Request->bssid, 6);
     }
 
     /* scan_type: from the caller, not inferred from the SSID count. See the
      * header for why this diverges from scan_param.c:161-163. */
-    params[43] = Request->active ? (uint8_t)APPLE_BCM_WIFI_SCANTYPE_ACTIVE
-                                 : (uint8_t)APPLE_BCM_WIFI_SCANTYPE_PASSIVE;
+    AppleBcmWifiWriteScanType(
+        params, geo,
+        Request->active ? APPLE_BCM_WIFI_SCANTYPE_ACTIVE
+                        : APPLE_BCM_WIFI_SCANTYPE_PASSIVE);
 
     /* channel_num: SSID count in the high 16 bits, channel count in the low
      * 16 (scan_param.c:167-169, fwil_types.h:56-57). */
@@ -174,13 +259,12 @@ AppleBcmWifiBuildEscanRequest(const struct apple_bcm_wifi_scan_request *Request,
 
         channelNum |= (uint32_t)Request->channel_count &
                       APPLE_BCM_WIFI_SCAN_COUNT_MASK;
-        AppleBcmScanWriteLe32(params + 60, channelNum);
+        AppleBcmScanWriteLe32(params + geo->channel_num_off, channelNum);
     }
 
     for (i = 0; i < Request->channel_count; i++) {
-        AppleBcmScanWriteLe16(
-            Buffer + APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET + (i * 2u),
-            Request->channels[i]);
+        AppleBcmScanWriteLe16(Buffer + channelListOffset + (i * 2u),
+                              Request->channels[i]);
     }
 
     /* The SSID array follows the (padded) channel list, one 36-byte
@@ -192,37 +276,70 @@ AppleBcmWifiBuildEscanRequest(const struct apple_bcm_wifi_scan_request *Request,
         memcpy(entry + 4, Request->ssids[i].ssid, Request->ssids[i].length);
     }
 
+    /* v2+: the params body carries its own length -- the whole body
+     * including channel list, pad and SSID array, escan header excluded
+     * (scan_param.c:246, `params_le->length = cpu_to_le16(length)` with
+     * length accumulated from offsetof(channel_list)). */
+    if (ScanVersion != APPLE_BCM_WIFI_ESCAN_VERSION) {
+        AppleBcmScanWriteLe16(params + 2,
+                              (uint16_t)(total -
+                                         APPLE_BCM_WIFI_ESCAN_HEADER_BYTES));
+    }
+
     return total;
 }
 
 size_t
-AppleBcmWifiBuildEscanAbort(uint32_t SyncId, uint8_t *Buffer,
-                            size_t BufferCapacity)
+AppleBcmWifiBuildEscanRequest(const struct apple_bcm_wifi_scan_request *Request,
+                              uint8_t *Buffer, size_t BufferCapacity)
 {
-    uint8_t *params;
+    /* v1 pinned: the negotiated-version default when "scan_ver" has not
+     * been read (feature.c:398-401). See the WIRING FLAG in the header. */
+    return AppleBcmWifiBuildEscanRequestVersioned(
+        Request, APPLE_BCM_WIFI_ESCAN_VERSION, Buffer, BufferCapacity);
+}
 
-    if (Buffer == NULL || SyncId > 0xffffu) {
+size_t
+AppleBcmWifiBuildScanAbort(uint32_t ScanVersion, uint8_t *Buffer,
+                           size_t BufferCapacity)
+{
+    const struct apple_bcm_wifi_scan_geometry *geo;
+    size_t total;
+
+    if (Buffer == NULL) {
         return 0;
     }
-    if (BufferCapacity < APPLE_BCM_WIFI_ESCAN_ABORT_BYTES) {
+    geo = AppleBcmWifiScanGeometry(ScanVersion);
+    if (geo == NULL) {
+        return 0;
+    }
+    total = geo->fixed_bytes + 2u;
+    if (BufferCapacity < total) {
         return 0;
     }
 
-    memset(Buffer, 0, APPLE_BCM_WIFI_ESCAN_ABORT_BYTES);
-    AppleBcmWifiWriteEscanHeader(Buffer,
-                                 (uint16_t)APPLE_BCM_WIFI_ESCAN_ACTION_ABORT,
-                                 (uint16_t)SyncId);
+    /*
+     * The request==NULL arm of the version's scan_param builder
+     * (scan_param.c:126-131 v1, :203-209 v2): default parameters, NO escan
+     * header, sent by the caller as the direct BRCMF_C_SCAN command
+     * (cfg80211.c:869-878). scan_type stays at the kzalloc zero -- the
+     * abort arm never assigns it.
+     */
+    memset(Buffer, 0, total);
+    AppleBcmWifiWriteScanDefaults(Buffer, geo, ScanVersion);
 
-    params = Buffer + APPLE_BCM_WIFI_ESCAN_HEADER_BYTES;
-    AppleBcmWifiWriteScanDefaults(params);
+    /* channel_num = 1 and a single channel_list[0] of -1 is what tells the
+     * firmware to stop rather than to scan (scan_param.c:128-129). */
+    AppleBcmScanWriteLe32(Buffer + geo->channel_num_off, 1u);
+    AppleBcmScanWriteLe16(Buffer + geo->fixed_bytes, 0xffffu);
 
-    /* scan_param.c:128-130: channel_num = 1 and a single channel_list[0] of
-     * -1 is what tells the firmware to stop rather than to scan. */
-    AppleBcmScanWriteLe32(params + 60, 1u);
-    AppleBcmScanWriteLe16(Buffer + APPLE_BCM_WIFI_ESCAN_CHANNEL_LIST_OFFSET,
-                          0xffffu);
+    /* v2+: the body's own length field, sentinel included
+     * (scan_param.c:203-206). */
+    if (ScanVersion != APPLE_BCM_WIFI_ESCAN_VERSION) {
+        AppleBcmScanWriteLe16(Buffer + 2, (uint16_t)total);
+    }
 
-    return APPLE_BCM_WIFI_ESCAN_ABORT_BYTES;
+    return total;
 }
 
 /* ------------------------------------------------------------------ */
@@ -624,6 +741,11 @@ AppleBcmWifiBuildBeaconFrame(const struct apple_bcm_wifi_bss *Bss,
                              uint8_t *Buffer, size_t BufferCapacity)
 {
     size_t total;
+    size_t ssidIeBytes;
+    const uint8_t *ies;
+    size_t ieLength;
+    uint8_t *cursor;
+    int haveFixedSsid;
 
     if (Bss == NULL || Buffer == NULL) {
         return 0;
@@ -631,8 +753,37 @@ AppleBcmWifiBuildBeaconFrame(const struct apple_bcm_wifi_bss *Bss,
     if (Bss->ie_length != 0u && Bss->ies == NULL) {
         return 0;
     }
+    if (Bss->ssid_length > 32u) {
+        return 0;
+    }
 
-    total = APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES + (size_t)Bss->ie_length;
+    ies = Bss->ies;
+    ieLength = (size_t)Bss->ie_length;
+
+    /*
+     * SSID SYNTHESIS. Windows reads the network name only from the beacon's
+     * first SSID element (id 0). The firmware carries the SSID in the fixed
+     * bss_info field (reliably decoded into Bss->ssid) AND, in principle, as
+     * element 0 at the head of the IE blob -- but on this firmware that blob
+     * copy is absent/empty, which rendered EVERY scanned network nameless and
+     * unconnectable. So when the fixed field has a name we emit the SSID
+     * element ourselves from it, and drop a leading SSID element from the blob
+     * so the frame carries exactly one (a duplicate element 0 is malformed).
+     * When the fixed field is empty we change nothing: the blob is relayed
+     * verbatim, preserving the pre-existing behaviour for a genuinely hidden
+     * SSID.
+     */
+    haveFixedSsid = (Bss->ssid_length != 0u);
+    if (haveFixedSsid && ieLength >= 2u && ies != NULL && ies[0] == 0u) {
+        size_t skip = 2u + (size_t)ies[1];
+        if (skip <= ieLength) {
+            ies += skip;
+            ieLength -= skip;
+        }
+    }
+    ssidIeBytes = haveFixedSsid ? (2u + (size_t)Bss->ssid_length) : 0u;
+
+    total = APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES + ssidIeBytes + ieLength;
     if (total > BufferCapacity) {
         return 0;
     }
@@ -653,9 +804,19 @@ AppleBcmWifiBuildBeaconFrame(const struct apple_bcm_wifi_bss *Bss,
     AppleBcmScanWriteLe16(Buffer + 32, Bss->beacon_interval);
     AppleBcmScanWriteLe16(Buffer + 34, Bss->capability);
 
-    if (Bss->ie_length != 0u) {
-        memcpy(Buffer + APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES, Bss->ies,
-               Bss->ie_length);
+    cursor = Buffer + APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES;
+
+    /* Synthesized SSID element (id 0) from the fixed field, when present. */
+    if (haveFixedSsid) {
+        cursor[0] = 0u;                       /* element id: SSID */
+        cursor[1] = Bss->ssid_length;         /* length          */
+        memcpy(cursor + 2, Bss->ssid, Bss->ssid_length);
+        cursor += ssidIeBytes;
+    }
+
+    /* Remaining firmware IEs, verbatim. */
+    if (ieLength != 0u) {
+        memcpy(cursor, ies, ieLength);
     }
 
     return total;

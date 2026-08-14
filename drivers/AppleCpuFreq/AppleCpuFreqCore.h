@@ -219,6 +219,121 @@ bool ntasi_cpufreq_pstate_busy(uint64_t reg);
  * (cpufreq.c's feat_t entries for "cpu-apsc"). */
 bool ntasi_cpufreq_apsc_busy(uint64_t reg);
 
+/*
+ * ---------------------------------------------------------------------------
+ * t6020 (M2 Pro, J414s) instantiation + frequency tables.
+ *
+ * The scaffold above deliberately left chip specifics unresolved for T6050;
+ * t6020 however IS a named cpufreq.c case (GEN_SINGLE, t6020_clusters[]:
+ * ECPU0 0x210e00000 / PCPU0 0x211e00000 / PCPU1 0x212e00000), and its
+ * p-state -> MHz tables are pinned by three agreeing sources:
+ *   - live Mac ADT /arm-io/pmgr voltage-states1 (E) / voltage-states5 (P),
+ *     decoded as MHz = 65536e9 / value / 1e6 (read 2026-08-14);
+ *   - Linux t602x-common.dtsi blizzard_opp (levels 2..7) and avalanche_opp
+ *     (levels 1..17);
+ *   - live hardware: ECPU0 STATUS cur_ps=5 with PLL 2004 MHz, PCPU
+ *     cur_ps=1 with PLL 702 MHz (i.e. E p-states start at 2, P at 1).
+ *
+ * Frequency readback, M2-generation register layout (same offsets Linux
+ * apple-soc-cpufreq.c uses, rebased onto m1n1's cluster base convention):
+ *   STATUS      = base + 0x20050, current p-state in bits 9:5 (t8112 shape)
+ *   PLL_FACTOR  = base + 0x200c8, MHz = 12 * mult(31:16) / (div(15:0) + 1)
+ * Verified against the live values quoted above.
+ *
+ * Cluster init, transcribed from cpufreq_init_cluster()'s T6020 arm
+ * (cpufreq.c: write64(base + 0x440f8, 1); set64(base + 0x200f8, BIT(40))):
+ * idempotent, m1n1 applies it on every Linux boot; the Windows path never
+ * ran it, so the driver re-applies it at start.
+ * ---------------------------------------------------------------------------
+ */
+
+#define NTASI_CPUFREQ_STATUS_OFF          0x20050ull
+#define NTASI_CPUFREQ_PLL_FACTOR_OFF      0x200c8ull
+#define NTASI_CPUFREQ_INIT_PMGR_OFF       0x440f8ull
+#define NTASI_CPUFREQ_INIT_APSC_OFF       0x200f8ull
+#define NTASI_CPUFREQ_INIT_APSC_BIT       (1ull << 40)
+
+/* STATUS bits 9:5 = current p-state (t8112/M2-generation shape). */
+uint32_t ntasi_cpufreq_status_cur_pstate(uint64_t status_reg);
+
+/* PLL_FACTOR -> kHz: 12000 * mult / (div + 1); 0 for div-field pathologies. */
+uint32_t ntasi_cpufreq_pll_khz(uint64_t pll_factor_reg);
+
+struct ntasi_cpufreq_opp {
+    uint32_t pstate;
+    uint32_t mhz;
+};
+
+struct ntasi_cpufreq_cluster_desc {
+    const char *name;
+    uint32_t cpu_first;   /* first MADT logical UID in this cluster */
+    uint32_t cpu_count;
+    uint32_t pstate_min;  /* == opps[0].pstate */
+    uint32_t pstate_max;  /* == opps[opp_count-1].pstate */
+    const struct ntasi_cpufreq_opp *opps;
+    uint32_t opp_count;
+};
+
+struct ntasi_cpufreq_chip_desc {
+    const char *name;
+    const struct ntasi_cpufreq_pstate_params *params;
+    const struct ntasi_cpufreq_cluster_desc *clusters;
+    uint32_t cluster_count;
+};
+
+extern const struct ntasi_cpufreq_chip_desc ntasi_cpufreq_chip_t6020;
+
+/* MHz for a p-state (0 if the index is not in the table). */
+uint32_t ntasi_cpufreq_mhz_for_pstate(const struct ntasi_cpufreq_cluster_desc *desc,
+                                      uint32_t pstate);
+
+/* Lowest p-state whose MHz >= target_mhz, clamped into the table. */
+uint32_t ntasi_cpufreq_pstate_for_mhz(const struct ntasi_cpufreq_cluster_desc *desc,
+                                      uint32_t target_mhz);
+
+/*
+ * Governor. Pure decision logic: the caller samples per-cluster busy%
+ * (max over member CPUs) and the current p-state; this returns the p-state
+ * to program. Scaling shape:
+ *   - busy >= saturation_pct: jump to max (a pegged core gets the ceiling
+ *     immediately -- proportional scaling alone under-ramps from low clocks);
+ *   - otherwise schedutil-style proportional: target_mhz =
+ *     cur_mhz * busy * headroom / 10000, snapped up to the next p-state;
+ *   - downshifts wait for down_hysteresis consecutive lower verdicts
+ *     (state->down_ticks) so momentary idle dips don't thrash.
+ */
+enum ntasi_cpufreq_governor {
+    NTASI_CPUFREQ_GOV_ONDEMAND = 0,
+    NTASI_CPUFREQ_GOV_PERFORMANCE = 1,
+    NTASI_CPUFREQ_GOV_POWERSAVE = 2,
+    NTASI_CPUFREQ_GOV_USERSPACE = 3,
+};
+
+struct ntasi_cpufreq_gov_config {
+    enum ntasi_cpufreq_governor governor;
+    uint32_t headroom_pct;    /* proportional headroom, percent (default 125) */
+    uint32_t saturation_pct;  /* busy% that means "give it everything" (default 90) */
+    uint32_t down_hysteresis; /* consecutive samples before a downshift (default 3) */
+    uint32_t pstate_min;      /* clamps, within the cluster desc's table */
+    uint32_t pstate_max;
+};
+
+struct ntasi_cpufreq_gov_state {
+    uint32_t down_ticks;
+    uint32_t pending_down_pstate;
+};
+
+/* Clamp helper: cfg min/max intersected with the cluster's table range. */
+uint32_t ntasi_cpufreq_gov_clamp(const struct ntasi_cpufreq_cluster_desc *desc,
+                                 const struct ntasi_cpufreq_gov_config *cfg,
+                                 uint32_t pstate);
+
+uint32_t ntasi_cpufreq_governor_target(const struct ntasi_cpufreq_cluster_desc *desc,
+                                       const struct ntasi_cpufreq_gov_config *cfg,
+                                       struct ntasi_cpufreq_gov_state *state,
+                                       uint32_t cur_pstate,
+                                       uint32_t busy_pct);
+
 /* Key masks, pinned at compile time against cpufreq.c's literal values. */
 _Static_assert(NTASI_CPUFREQ_CLUSTER_PSTATE_OFF == 0x20020ull, "CLUSTER_PSTATE, cpufreq.c:10");
 _Static_assert(NTASI_CPUFREQ_PSTATE_BUSY == 0x0000000080000000ull, "CLUSTER_PSTATE_BUSY = BIT(31), cpufreq.c:13");

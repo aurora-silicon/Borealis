@@ -1,0 +1,328 @@
+diff --git a/src/asahi/lib/agx_d3dkmt_core.c b/src/asahi/lib/agx_d3dkmt_core.c
+index b47bba5..e31e29f 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -13,6 +13,62 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++int
++agx_d3dkmt_read_range_add(struct agxw_submit_read_range *ranges,
++                          uint32_t *count, uint32_t capacity,
++                          uint64_t gpu_va, uint64_t length)
++{
++   uint64_t new_end;
++   uint32_t first = 0;
++
++   if (ranges == NULL || count == NULL || *count > capacity || length == 0 ||
++       gpu_va > UINT64_MAX - length ||
++       !agxw_va_range_is_user(gpu_va, length))
++      return AGX_D3DKMT_ERR_INVAL;
++   new_end = gpu_va + length;
++
++   while (first < *count) {
++      uint64_t end = ranges[first].gpu_va + ranges[first].length;
++      if (end >= gpu_va)
++         break;
++      first++;
++   }
++
++   if (first == *count || new_end < ranges[first].gpu_va) {
++      if (*count == capacity)
++         return AGX_D3DKMT_ERR_NOSPACE;
++      memmove(&ranges[first + 1], &ranges[first],
++              (size_t)(*count - first) * sizeof(*ranges));
++      ranges[first] = (struct agxw_submit_read_range){gpu_va, length};
++      (*count)++;
++      return AGX_D3DKMT_OK;
++   }
++
++   uint64_t merged_start = gpu_va < ranges[first].gpu_va
++                              ? gpu_va
++                              : ranges[first].gpu_va;
++   uint64_t merged_end = new_end;
++   uint64_t first_end = ranges[first].gpu_va + ranges[first].length;
++   if (first_end > merged_end)
++      merged_end = first_end;
++
++   uint32_t last = first + 1;
++   while (last < *count && ranges[last].gpu_va <= merged_end) {
++      uint64_t end = ranges[last].gpu_va + ranges[last].length;
++      if (end > merged_end)
++         merged_end = end;
++      last++;
++   }
++   ranges[first].gpu_va = merged_start;
++   ranges[first].length = merged_end - merged_start;
++   if (last > first + 1) {
++      memmove(&ranges[first + 1], &ranges[last],
++              (size_t)(*count - last) * sizeof(*ranges));
++      *count -= last - (first + 1);
++   }
++   return AGX_D3DKMT_OK;
++}
++
+ /* -------------------------------------------------------------------------
+  * Handle pool.
+  * ------------------------------------------------------------------------- */
+diff --git a/src/asahi/lib/agx_d3dkmt_core.h b/src/asahi/lib/agx_d3dkmt_core.h
+index dc4a4f1..568ddf5 100644
+--- a/src/asahi/lib/agx_d3dkmt_core.h
++++ b/src/asahi/lib/agx_d3dkmt_core.h
+@@ -483,6 +483,13 @@ uint32_t agx_d3dkmt_create_flags_external(
+    uint32_t agx_bo_flags,
+    enum agx_d3dkmt_external_memory_type external_type);
+ 
++/* Insert one GPU range into a sorted, overlap-free vector, coalescing
++ * overlap and adjacency.  This is shared by the Windows winsys and host ABI
++ * tests so a range-count overflow fails before SubmitCommand. */
++int agx_d3dkmt_read_range_add(struct agxw_submit_read_range *ranges,
++                              uint32_t *count, uint32_t capacity,
++                              uint64_t gpu_va, uint64_t length);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/asahi/lib/agx_d3dkmt_core_tests.c b/src/asahi/lib/agx_d3dkmt_core_tests.c
+index 5e2105a..b77fc1e 100644
+--- a/src/asahi/lib/agx_d3dkmt_core_tests.c
++++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
+@@ -933,6 +933,42 @@ test_alloc_flags(void)
+            AGX_KMT_CREATEALLOC_EXISTINGSYSMEM));
+ }
+ 
++static void
++test_read_range_canonicalization(void)
++{
++   struct agxw_submit_read_range ranges[4] = {0};
++   uint32_t count = 0;
++
++   CHECK_EQ(agx_d3dkmt_read_range_add(
++               ranges, &count, 4, 0x1500040000ull, 0x4000),
++            AGX_D3DKMT_OK);
++   CHECK_EQ(agx_d3dkmt_read_range_add(
++               ranges, &count, 4, 0x1500000000ull, 0x4000),
++            AGX_D3DKMT_OK);
++   CHECK_EQ(count, 2);
++   CHECK_EQ(ranges[0].gpu_va, 0x1500000000ull);
++
++   /* Adjacent executable-pool slices coalesce into one native range. */
++   CHECK_EQ(agx_d3dkmt_read_range_add(
++               ranges, &count, 4, 0x1500004000ull, 0x3c000),
++            AGX_D3DKMT_OK);
++   CHECK_EQ(count, 1);
++   CHECK_EQ(ranges[0].length, 0x44000);
++
++   CHECK(agx_d3dkmt_read_range_add(
++            ranges, &count, 4, UINT64_MAX - 1, 4) != AGX_D3DKMT_OK);
++
++   count = 0;
++   for (uint32_t i = 0; i < 4; i++)
++      CHECK_EQ(agx_d3dkmt_read_range_add(
++                  ranges, &count, 4,
++                  0x1600000000ull + (uint64_t)i * 0x8000, 0x4000),
++               AGX_D3DKMT_OK);
++   CHECK_EQ(agx_d3dkmt_read_range_add(
++               ranges, &count, 4, 0x1700000000ull, 0x4000),
++            AGX_D3DKMT_ERR_NOSPACE);
++}
++
+ static void
+ test_contract_blobs_we_emit(void)
+ {
+@@ -950,21 +986,29 @@ test_contract_blobs_we_emit(void)
+                                           0x100000000ull),
+             0);
+ 
+-   struct agxw_submit_private submit = {
+-      .version = AGXW_SUBMIT_PRIVATE_VERSION,
+-      .struct_size = sizeof(struct agxw_submit_private),
+-      /* D3DKMT handles belong to dxgkrnl's namespace. They are never
+-       * embedded in KMD private data; GPU signals are separate KMT packets. */
+-      .in_sync_count = 0,
+-      .out_sync_count = 0,
++   struct {
++      struct agxw_submit_private_v3 header;
++      struct agxw_submit_read_range ranges[1];
++   } submit = {
++      .header = {
++         .base = {
++            .version = AGXW_SUBMIT_PRIVATE_VERSION,
++            .struct_size = sizeof(struct agxw_submit_private_v3),
++            .flags = AGXW_SUBMIT_READ_SET_COMPLETE,
++         },
++         .read_range_count = 1,
++      },
++      .ranges = {{0x1500000000ull, 0x4000}},
+    };
+-   CHECK_EQ(agxw_submit_private_validate(&submit, sizeof(submit)), 0);
++   CHECK_EQ(agxw_submit_private_validate(&submit.header.base,
++                                          sizeof(submit)), 0);
+ 
+    /* A non-zero in_sync_count is rejected: AppleAgxGpu's submit path refuses
+     * it (submit.c:629-630) and this front end inherits the gap, so input
+     * dependencies go through WaitForSynchronizationObjectFromGpu instead. */
+-   submit.in_sync_count = 1;
+-   CHECK(agxw_submit_private_validate(&submit, sizeof(submit)) != 0);
++   submit.header.base.in_sync_count = 1;
++   CHECK(agxw_submit_private_validate(&submit.header.base,
++                                      sizeof(submit)) != 0);
+ 
+    struct {
+       struct agxw_escape_header hdr;
+@@ -1018,6 +1062,7 @@ main(void)
+    test_first_signaled();
+    test_identity_parsing();
+    test_alloc_flags();
++   test_read_range_canonicalization();
+    test_contract_blobs_we_emit();
+ 
+    if (failures) {
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+index 0ca1f40..e9871de 100644
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -1144,6 +1144,55 @@ d3dkmt_bo_sync_for_device(struct agx_device *dev, struct agx_bo *bo,
+    return 0;
+ }
+ 
++/* Build the coherency declaration from the complete set of live CPU-writable
++ * mappings, not from one shader or one command type.  A CPU cannot modify an
++ * ordinary BO without Lock2 mapping it; imported/shareable BOs are included
++ * even when this winsys did not create the CPU mapping because another API or
++ * process may own it.  Whole-BO ranges deliberately trade a bounded amount of
++ * cache maintenance for completeness across executable pools, command pools,
++ * descriptors, vertex/index/uniform/texture/indirect data, events and buffer
++ * device addresses. */
++static int
++d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
++                      uint32_t dma_bytes,
++                      struct agxw_submit_read_range *ranges,
++                      uint32_t *range_count)
++{
++   uint32_t count = 0;
++   uint64_t staging_va = staging->va->addr;
++
++   if (staging->flags & AGX_BO_LOW_VA)
++      staging_va += dev->shader_base;
++   if (agx_d3dkmt_read_range_add(
++          ranges, &count, AGXW_MAX_READ_RANGES_PER_SUBMIT,
++          staging_va, dma_bytes) != AGX_D3DKMT_OK)
++      return -1;
++
++   simple_mtx_lock(&dev->bo_map_lock);
++   for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
++      struct agx_bo *bo = agx_lookup_bo(dev, handle);
++      uint64_t gpu_va;
++
++      if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
++          (bo->_map == NULL &&
++           (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0))
++         continue;
++      gpu_va = bo->va->addr;
++      if (bo->flags & AGX_BO_LOW_VA)
++         gpu_va += dev->shader_base;
++      if (agx_d3dkmt_read_range_add(
++             ranges, &count, AGXW_MAX_READ_RANGES_PER_SUBMIT,
++             gpu_va, bo->size) != AGX_D3DKMT_OK) {
++         simple_mtx_unlock(&dev->bo_map_lock);
++         errno = ENOSPC;
++         return -1;
++      }
++   }
++   simple_mtx_unlock(&dev->bo_map_lock);
++   *range_count = count;
++   return 0;
++}
++
+ /* -------------------------------------------------------------------------
+  * GET_PARAMS.
+  *
+@@ -1356,6 +1405,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+    uint64_t *wait_values = NULL;
+    agx_kmt_handle *signals = NULL;
+    uint64_t *signal_values = NULL;
++   struct agxw_submit_private_v3 *priv = NULL;
++   uint32_t priv_size = 0;
+    int ret = -1;
+ 
+    (void)virt; /* no vdrm concept here, same as the Linux drm backend */
+@@ -1370,23 +1421,10 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+       return -1;
+    }
+ 
+-   struct agxw_submit_private priv = {
+-      .version = AGXW_SUBMIT_PRIVATE_VERSION,
+-      .struct_size = sizeof(priv),
+-      .in_sync_count = 0,
+-      .out_sync_count = 0,
+-      .flags = (submit->flags & AGX_SUBMIT_WRITE_SET_COMPLETE)
+-                  ? AGXW_SUBMIT_WRITE_SET_COMPLETE
+-                  : 0,
+-   };
+    if (submit->flags & ~AGX_SUBMIT_WRITE_SET_COMPLETE) {
+       errno = EINVAL;
+       return -1;
+    }
+-   if (agxw_submit_private_validate(&priv, sizeof(priv)) != 0) {
+-      errno = EINVAL;
+-      return -1;
+-   }
+ 
+    simple_mtx_lock(&ws->lock);
+    struct agx_d3dkmt_ctx *ctx = ctx_get(ws, submit->queue_id);
+@@ -1442,6 +1480,35 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+    memcpy(map, &dma, sizeof(dma));
+    memcpy(map + sizeof(dma), (const void *)(uintptr_t)submit->cmdbuf,
+           submit->cmdbuf_size);
++
++   const size_t priv_capacity = sizeof(*priv) +
++      AGXW_MAX_READ_RANGES_PER_SUBMIT *
++         sizeof(struct agxw_submit_read_range);
++   priv = calloc(1, priv_capacity);
++   if (priv == NULL) {
++      errno = ENOMEM;
++      goto out;
++   }
++   struct agxw_submit_read_range *read_ranges =
++      (struct agxw_submit_read_range *)(priv + 1);
++   if (d3dkmt_build_read_set(
++          dev, staging,
++          (uint32_t)sizeof(struct agxw_dma_header) + submit->cmdbuf_size,
++          read_ranges, &priv->read_range_count) != 0)
++      goto out;
++   priv->base.version = AGXW_SUBMIT_PRIVATE_VERSION;
++   priv->base.struct_size = sizeof(*priv);
++   priv->base.in_sync_count = 0;
++   priv->base.out_sync_count = 0;
++   priv->base.flags = AGXW_SUBMIT_READ_SET_COMPLETE |
++      ((submit->flags & AGX_SUBMIT_WRITE_SET_COMPLETE)
++          ? AGXW_SUBMIT_WRITE_SET_COMPLETE : 0);
++   priv_size = (uint32_t)sizeof(*priv) +
++      priv->read_range_count * sizeof(*read_ranges);
++   if (agxw_submit_private_validate(&priv->base, priv_size) != 0) {
++      errno = EINVAL;
++      goto out;
++   }
+    if (agx_bo_sync_for_device(
+           staging, 0,
+           (size_t)sizeof(struct agxw_dma_header) + submit->cmdbuf_size))
+@@ -1512,8 +1579,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+       .Commands = staging->va->addr,
+       .CommandLength =
+          (uint32_t)sizeof(struct agxw_dma_header) + submit->cmdbuf_size,
+-      .pPrivateDriverData = &priv,
+-      .PrivateDriverDataSize = sizeof(priv),
++      .pPrivateDriverData = priv,
++      .PrivateDriverDataSize = priv_size,
+       .BroadcastContextCount = 1,
+       .BroadcastContext = {ctx->hContext},
+    };
+@@ -1556,6 +1623,7 @@ out:
+    free(wait_values);
+    free(signals);
+    free(signal_values);
++   free(priv);
+    return ret;
+ }
+ 

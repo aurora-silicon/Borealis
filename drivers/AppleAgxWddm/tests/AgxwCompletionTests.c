@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+static struct agxw_completion_transaction completion_workspace;
+#define agxw_completion_event_prepare(...) \
+    agxw_completion_event_prepare(__VA_ARGS__, &completion_workspace)
+
 struct fixture {
     struct ntasi_agx_queue_store queues;
     struct agxw_completion_store completions;
@@ -115,6 +119,42 @@ static struct ntasi_agx_queue_reservation submit(
     return reservation;
 }
 
+static struct ntasi_agx_queue_reservation submit_multi_pipe(
+    struct fixture *fixture, uint32_t queue_id, uint32_t fence_id,
+    uint32_t *owner_slot)
+{
+    struct ntasi_agx_queue_reservation reservation;
+    const uint32_t counts[NTASI_AGX_QUEUE_PIPE_COUNT] = {1u, 1u, 0u};
+    uint32_t generation;
+
+    memset(&reservation, 0, sizeof(reservation));
+    check(ntasi_agx_queue_create(
+              &fixture->queues, queue_id, 32u, &generation) ==
+              NTASI_AGX_QUEUE_OK,
+          "create multi-pipe logical queue");
+    check(ntasi_agx_queue_prepare(
+              &fixture->queues, queue_id, counts, counts, NULL, 0u,
+              &reservation) == NTASI_AGX_QUEUE_OK,
+          "reserve multi-pipe queue submission");
+    check(agxw_completion_owner_register(
+              &fixture->completions, &reservation, fence_id, owner_slot) ==
+              AGXW_COMPLETION_OK &&
+              agxw_completion_owner_arm(
+                  &fixture->completions, *owner_slot, &reservation) ==
+              AGXW_COMPLETION_OK &&
+              ntasi_agx_queue_arm(
+                  &fixture->queues, reservation.token) ==
+              NTASI_AGX_QUEUE_OK &&
+              ntasi_agx_queue_publish(
+                  &fixture->queues, reservation.token) ==
+              NTASI_AGX_QUEUE_OK &&
+              agxw_completion_owner_publish(
+                  &fixture->completions, *owner_slot,
+                  reservation.token) == AGXW_COMPLETION_OK,
+          "publish multi-pipe queue and scheduler ownership");
+    return reservation;
+}
+
 static void post_flag(struct fixture *fixture, uint32_t entry_index,
                       uint8_t slot, uint32_t stamp)
 {
@@ -131,6 +171,33 @@ static void post_flag(struct fixture *fixture, uint32_t entry_index,
     store_u32le(fixture->state + NTASI_AGX_CHANSTATE_RPTR, entry_index);
     store_u32le(fixture->state + NTASI_AGX_CHANSTATE_WPTR,
                 (entry_index + 1u) % NTASI_AGX_EVENT_DRAIN_RING_COUNT);
+}
+
+static void post_timeout(struct fixture *fixture, uint32_t entry_index,
+                         int32_t slot, uint32_t pending_count)
+{
+    uint8_t *message = fixture->ring +
+                       (size_t)entry_index * NTASI_AGX_EVENT_MSG_SIZE;
+
+    memset(message, 0, NTASI_AGX_EVENT_MSG_SIZE);
+    store_u32le(message, NTASI_AGX_EVENT_TIMEOUT);
+    store_u32le(message + 0x0cu, (uint32_t)slot);
+    store_u32le(fixture->state + NTASI_AGX_CHANSTATE_RPTR, entry_index);
+    store_u32le(fixture->state + NTASI_AGX_CHANSTATE_WPTR,
+                (entry_index + pending_count) %
+                    NTASI_AGX_EVENT_DRAIN_RING_COUNT);
+}
+
+static void post_flag_message(struct fixture *fixture,
+                              uint32_t entry_index, uint8_t slot)
+{
+    uint8_t *message = fixture->ring +
+                       (size_t)entry_index * NTASI_AGX_EVENT_MSG_SIZE;
+
+    memset(message, 0, NTASI_AGX_EVENT_MSG_SIZE);
+    store_u32le(message, NTASI_AGX_EVENT_FLAG);
+    store_u32le(message + 4u + (size_t)(slot / 32u) * 4u,
+                UINT32_C(1) << (slot % 32u));
 }
 
 static void test_success_retry_and_exact_retirement(void)
@@ -257,6 +324,77 @@ static void test_host_failure_uses_same_fence_route(void)
     fixture_fini(&fixture);
 }
 
+static void test_failstop_backing_failure_retains_accepted_owner(void)
+{
+    struct agxw_completion_notification notification;
+    struct ntasi_agx_queue_reservation reservation;
+    struct fixture fixture;
+    uint32_t accepted_submission_count = 1u;
+    uint32_t owner_slot;
+    uint32_t index;
+
+    fixture_init(&fixture);
+    reservation = submit(&fixture, 12u, 14u, &owner_slot, true);
+    ntasi_agx_queue_fail_all(
+        &fixture.queues, NTASI_AGX_QUEUE_FAULT_RESET);
+
+    /* Inject a writeback-finalization failure. The kernel must cancel the
+     * begun notification before returning so the exact failed outcome and
+     * owner remain available to the next physical-abandon pass. */
+    memset(&notification, 0, sizeof(notification));
+    check(agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              agxw_completion_notification_cancel(
+                  &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              accepted_submission_count == 1u &&
+              fixture.completions.fences[owner_slot].published &&
+              !fixture.completions.fences[owner_slot]
+                   .notification_in_progress,
+          "writeback failure retains retryable accepted owner");
+
+    /* Inject the second fallible point: backing retirement. This must have
+     * the same cancellation semantics and still must not consume the count. */
+    memset(&notification, 0, sizeof(notification));
+    check(agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              notification.token == reservation.token &&
+              agxw_completion_notification_cancel(
+                  &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              accepted_submission_count == 1u,
+          "backing-retire failure retains outcome and accepted count");
+
+    /* Once backing cleanup succeeds, the same-lock commit is the first point
+     * allowed to consume the outcome/owner; only that commit owns the count
+     * decrement. This models the kernel's fixed abandon ordering. */
+    memset(&notification, 0, sizeof(notification));
+    check(agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              agxw_completion_notification_commit(
+                  &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK,
+          "successful retry commits retained fail-stop outcome");
+    accepted_submission_count--;
+    check(accepted_submission_count == 0u &&
+              fixture.completions.owners.records[owner_slot].state ==
+                  NTASI_AGX_SUBMISSION_OWNER_FREE &&
+              fixture.completions.fences[owner_slot].token == 0u &&
+              agxw_completion_notification_begin(
+                  &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_EMPTY,
+          "successful fail-stop retry reaches zero accepted owners");
+    for (index = 0u; index < NTASI_AGX_QUEUE_MAX_SUBMISSIONS; index++) {
+        check(fixture.queues.records[index].state ==
+                  NTASI_AGX_QUEUE_RECORD_FREE,
+              "successful fail-stop retry leaves no orphan queue record");
+    }
+    fixture_fini(&fixture);
+}
+
 static void test_reversible_owner_and_poison_boundary(void)
 {
     struct agxw_completion_transaction transaction;
@@ -307,6 +445,447 @@ static void test_reversible_owner_and_poison_boundary(void)
     fixture_fini(&fixture);
 }
 
+static void test_timeout_recovery_precedes_late_flag_grace(void)
+{
+    struct agxw_completion_timeout_identity identity;
+    enum agxw_completion_timeout_decision decision;
+    struct agxw_completion_transaction transaction;
+    struct agxw_completion_notification notification;
+    struct ntasi_agx_queue_reservation reservation;
+    struct fixture fixture;
+    uint32_t owner_slot;
+    uint32_t recovery_attempts = 0u;
+    bool firmware_halted = true;
+    uint8_t slot;
+
+    fixture_init(&fixture);
+    reservation = submit(&fixture, 12u, 35u, &owner_slot, true);
+    slot = reservation.event_slot[1];
+    post_timeout(&fixture, 0u, slot, 1u);
+    memset(&transaction, 0, sizeof(transaction));
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK,
+          "prepare held-shape TIMEOUT before adjacent Flag arrives");
+    memset(&identity, 0, sizeof(identity));
+    check(agxw_completion_event_timeout_probe(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &transaction, &decision, &identity) ==
+                  AGXW_COMPLETION_OK &&
+              decision == AGXW_COMPLETION_TIMEOUT_WAIT &&
+              identity.queue_id == reservation.queue_id &&
+              identity.queue_generation == reservation.queue_generation &&
+              identity.event_slot == slot && identity.pipe == 1u &&
+              identity.target_stamp == reservation.target_stamp[1] &&
+              identity.observed_stamp == 0u &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 0u,
+          "stamp alone retains exact timeout owner and rptr");
+    check(agxw_completion_event_abort(&transaction) ==
+              AGXW_COMPLETION_OK &&
+              fixture.completions.owners.records[owner_slot].state ==
+                  NTASI_AGX_SUBMISSION_OWNER_ARMED,
+          "defer abort leaves queue/owner terminalization untouched");
+
+    /* `.302` regression: firmware publishes neither the success stamp nor
+     * its Flag while halted.  The KMD must perform exactly one recovery
+     * before beginning its acquired-snapshot grace window. */
+    recovery_attempts++;
+    firmware_halted = false;
+    store_u32le(fixture.stamps + (size_t)slot * 4u,
+                reservation.target_stamp[1]);
+    post_flag_message(&fixture, 1u, slot);
+    store_u32le(fixture.state + NTASI_AGX_CHANSTATE_WPTR, 2u);
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_timeout_probe(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &transaction, &decision, &identity) ==
+                  AGXW_COMPLETION_OK &&
+              decision == AGXW_COMPLETION_TIMEOUT_SUPERSEDED &&
+              identity.observed_stamp == reservation.target_stamp[1] &&
+              !firmware_halted && recovery_attempts == 1u,
+          "one recovery releases the adjacent same-slot success Flag");
+    check(agxw_completion_event_timeout_discard(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &transaction) == AGXW_COMPLETION_OK &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 1u &&
+              fixture.completions.owners.records[owner_slot].state ==
+                  NTASI_AGX_SUBMISSION_OWNER_ARMED,
+          "discard advances only TIMEOUT and preserves exact owner");
+    memset(&notification, 0, sizeof(notification));
+    check(agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+              AGXW_COMPLETION_EMPTY,
+          "discard fabricates no scheduler terminal");
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_apply(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &fixture.completions, &transaction) ==
+                  AGXW_COMPLETION_OK &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 2u,
+          "ordinary adjacent Flag path performs sole completion apply");
+    check(agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              notification.token == reservation.token &&
+              notification.submission_fence_id == 35u &&
+              notification.succeeded &&
+              notification.fault == NTASI_AGX_QUEUE_FAULT_NONE,
+          "late Flag emits exact normal scheduler success once");
+    fixture_fini(&fixture);
+}
+
+static void test_timeout_grace_ineligible_and_expiry_stay_fatal(void)
+{
+    struct agxw_completion_timeout_identity identity;
+    enum agxw_completion_timeout_decision decision;
+    struct agxw_completion_transaction transaction;
+    struct agxw_completion_notification notification;
+    struct ntasi_agx_queue_reservation reservation;
+    struct fixture fixture;
+    uint32_t owner_slot;
+    uint32_t record_index;
+    uint8_t slot;
+
+    fixture_init(&fixture);
+    reservation = submit(&fixture, 13u, 41u, &owner_slot, true);
+    slot = reservation.event_slot[1];
+    post_timeout(&fixture, 0u, slot, 2u);
+    post_flag_message(&fixture, 1u, slot);
+    store_u32le(fixture.stamps + (size_t)slot * 4u,
+                reservation.target_stamp[1] - 0x100u);
+    memset(&transaction, 0, sizeof(transaction));
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_timeout_probe(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &transaction, &decision, &identity) ==
+                  AGXW_COMPLETION_OK &&
+              decision == AGXW_COMPLETION_TIMEOUT_WAIT,
+          "same-slot Flag behind target remains grace-only");
+    check(agxw_completion_event_apply(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK,
+          "bounded grace expiry preserves original TIMEOUT apply");
+    memset(&notification, 0, sizeof(notification));
+    check(agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              !notification.succeeded &&
+              notification.fault == NTASI_AGX_QUEUE_FAULT_TIMEOUT,
+          "expired TIMEOUT emits original scheduler fault");
+    fixture_fini(&fixture);
+
+    fixture_init(&fixture);
+    reservation = submit(&fixture, 14u, 42u, &owner_slot, true);
+    slot = reservation.event_slot[1];
+    post_timeout(&fixture, 0u, slot, 2u);
+    post_flag_message(
+        &fixture, 1u,
+        (uint8_t)((slot + 1u) % NTASI_AGX_EVENT_SLOT_COUNT));
+    memset(&transaction, 0, sizeof(transaction));
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_timeout_probe(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &transaction, &decision, &identity) ==
+                  AGXW_COMPLETION_OK &&
+              decision == AGXW_COMPLETION_TIMEOUT_MISMATCH &&
+              agxw_completion_event_apply(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &fixture.completions, &transaction) ==
+                  AGXW_COMPLETION_OK,
+          "wrong-slot adjacent Flag applies TIMEOUT immediately");
+    fixture_fini(&fixture);
+
+    fixture_init(&fixture);
+    post_timeout(&fixture, 7u, 9, 1u);
+    memset(&transaction, 0, sizeof(transaction));
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_timeout_probe(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &transaction, &decision, &identity) ==
+                  AGXW_COMPLETION_OK &&
+              decision == AGXW_COMPLETION_TIMEOUT_MISMATCH &&
+              agxw_completion_event_apply(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &fixture.completions, &transaction) ==
+                  AGXW_COMPLETION_OK &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 8u,
+          "no-live TIMEOUT keeps legacy consume/apply semantics");
+    fixture_fini(&fixture);
+
+    fixture_init(&fixture);
+    reservation = submit(&fixture, 15u, 43u, &owner_slot, true);
+    post_timeout(&fixture, 0u, -1, 1u);
+    memset(&transaction, 0, sizeof(transaction));
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_timeout_probe(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &transaction, &decision, &identity) ==
+                  AGXW_COMPLETION_OK &&
+              decision == AGXW_COMPLETION_TIMEOUT_MISMATCH &&
+              agxw_completion_event_apply(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &fixture.completions, &transaction) ==
+                  AGXW_COMPLETION_OK,
+          "negative-slot TIMEOUT keeps legacy fatal apply semantics");
+    fixture_fini(&fixture);
+
+    fixture_init(&fixture);
+    reservation = submit(&fixture, 16u, 44u, &owner_slot, true);
+    slot = reservation.event_slot[1];
+    post_timeout(&fixture, 0u, slot, 2u);
+    post_flag_message(&fixture, 1u, slot);
+    store_u32le(fixture.stamps + (size_t)slot * 4u,
+                reservation.target_stamp[1]);
+    fixture.queues.slots[slot].queue_generation++;
+    memset(&transaction, 0, sizeof(transaction));
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_timeout_probe(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &transaction, &decision, &identity) ==
+                  AGXW_COMPLETION_OK &&
+              decision == AGXW_COMPLETION_TIMEOUT_MISMATCH &&
+              agxw_completion_event_apply(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &fixture.completions, &transaction) ==
+                  AGXW_COMPLETION_OK,
+          "stale slot generation cannot discharge an older TIMEOUT");
+    fixture_fini(&fixture);
+
+    fixture_init(&fixture);
+    reservation = submit(&fixture, 17u, 45u, &owner_slot, true);
+    slot = reservation.event_slot[1];
+    post_timeout(&fixture, 0u, slot, 2u);
+    post_flag_message(&fixture, 1u, slot);
+    store_u32le(fixture.stamps + (size_t)slot * 4u,
+                reservation.target_stamp[1]);
+    memset(&transaction, 0, sizeof(transaction));
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK,
+          "prepare TIMEOUT before frontier record disappears");
+    for (record_index = 0u;
+         record_index < NTASI_AGX_QUEUE_MAX_SUBMISSIONS;
+         record_index++) {
+        if (fixture.queues.records[record_index].token ==
+            reservation.token) {
+            fixture.queues.records[record_index].state =
+                NTASI_AGX_QUEUE_RECORD_FREE;
+            break;
+        }
+    }
+    check(record_index < NTASI_AGX_QUEUE_MAX_SUBMISSIONS &&
+              agxw_completion_event_timeout_probe(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &transaction, &decision, &identity) ==
+                  AGXW_COMPLETION_OK &&
+              decision == AGXW_COMPLETION_TIMEOUT_MISMATCH &&
+              agxw_completion_event_abort(&transaction) ==
+                  AGXW_COMPLETION_OK,
+          "record-not-frontier TIMEOUT cannot enter grace or supersede");
+    fixture_fini(&fixture);
+}
+
+static void test_timeout_progress_grace_uses_monotonic_time(void)
+{
+    struct agxw_completion_timeout_identity identity;
+    struct agxw_completion_timeout_grace grace;
+    enum agxw_completion_timeout_grace_result result;
+    bool made_progress;
+
+    memset(&identity, 0, sizeof(identity));
+    identity.pipe_mask = UINT8_C(0x3);
+    identity.pipe_observed_stamp[0] = UINT32_C(0x03000100);
+    identity.pipe_observed_stamp[1] = UINT32_C(0x04000100);
+    agxw_completion_timeout_grace_init(&grace, &identity);
+    agxw_completion_timeout_grace_recovered(&grace, UINT64_C(1000));
+
+    for (unsigned int invocation = 0u; invocation < 256u; invocation++) {
+        made_progress = true;
+        result = agxw_completion_timeout_grace_update(
+            &grace, &identity, UINT64_C(1050), UINT64_C(100),
+            UINT64_C(1000), &made_progress);
+        check(result == AGXW_COMPLETION_TIMEOUT_GRACE_WAIT &&
+                  !made_progress,
+              "rapid drain invocations cannot consume a time window");
+    }
+    made_progress = true;
+    check(agxw_completion_timeout_grace_update(
+              &grace, &identity, UINT64_C(1099), UINT64_C(100),
+              UINT64_C(1000), &made_progress) ==
+                  AGXW_COMPLETION_TIMEOUT_GRACE_WAIT &&
+              !made_progress,
+          "no-progress grace remains live before monotonic inactivity");
+    check(agxw_completion_timeout_grace_update(
+              &grace, &identity, UINT64_C(1100), UINT64_C(100),
+              UINT64_C(1000), &made_progress) ==
+                  AGXW_COMPLETION_TIMEOUT_GRACE_EXPIRED,
+          "no-progress grace expires at monotonic inactivity boundary");
+
+    agxw_completion_timeout_grace_init(&grace, &identity);
+    agxw_completion_timeout_grace_recovered(&grace, UINT64_C(1200));
+    identity.pipe_observed_stamp[0] |= UINT32_C(0x5a);
+    check(agxw_completion_timeout_grace_update(
+              &grace, &identity, UINT64_C(1250), UINT64_C(100),
+              UINT64_C(1000), &made_progress) ==
+                  AGXW_COMPLETION_TIMEOUT_GRACE_WAIT &&
+              !made_progress && grace.last_progress_100ns == UINT64_C(1200),
+          "low-byte stamp status churn cannot refresh inactivity");
+    identity.pipe_observed_stamp[0] ^= UINT32_C(0x5a);
+
+    agxw_completion_timeout_grace_init(&grace, &identity);
+    agxw_completion_timeout_grace_recovered(&grace, UINT64_C(2000));
+    identity.pipe_observed_stamp[1] = UINT32_C(0x04000200);
+    check(agxw_completion_timeout_grace_update(
+              &grace, &identity, UINT64_C(2090), UINT64_C(100),
+              UINT64_C(1000), &made_progress) ==
+                  AGXW_COMPLETION_TIMEOUT_GRACE_WAIT &&
+              made_progress && grace.last_progress_100ns == UINT64_C(2090),
+          "exact same-record stamp progress refreshes inactivity");
+    made_progress = true;
+    check(agxw_completion_timeout_grace_update(
+              &grace, &identity, UINT64_C(2189), UINT64_C(100),
+              UINT64_C(1000), &made_progress) ==
+                  AGXW_COMPLETION_TIMEOUT_GRACE_WAIT &&
+              !made_progress,
+          "refreshed inactivity remains bounded by progress time");
+    identity.reached_pipe_mask = UINT8_C(0x2);
+    check(agxw_completion_timeout_grace_update(
+              &grace, &identity, UINT64_C(2190), UINT64_C(100),
+              UINT64_C(1000), &made_progress) ==
+                  AGXW_COMPLETION_TIMEOUT_GRACE_WAIT &&
+              made_progress && grace.last_progress_100ns == UINT64_C(2190),
+          "new exact sibling Flag progress refreshes inactivity only");
+
+    for (uint64_t now = UINT64_C(2280); now < UINT64_C(3000);
+         now += UINT64_C(90)) {
+        identity.pipe_observed_stamp[1] =
+            ntasi_agx_stamp_next(identity.pipe_observed_stamp[1]);
+        check(agxw_completion_timeout_grace_update(
+                  &grace, &identity, now, UINT64_C(100),
+                  UINT64_C(1000), &made_progress) ==
+                      AGXW_COMPLETION_TIMEOUT_GRACE_WAIT &&
+                  made_progress,
+              "exact progress may extend inactivity before absolute cap");
+    }
+    identity.pipe_observed_stamp[1] =
+        ntasi_agx_stamp_next(identity.pipe_observed_stamp[1]);
+    check(agxw_completion_timeout_grace_update(
+              &grace, &identity, UINT64_C(3000), UINT64_C(100),
+              UINT64_C(1000), &made_progress) ==
+                  AGXW_COMPLETION_TIMEOUT_GRACE_EXPIRED,
+          "repeated progress cannot cross absolute monotonic deadline");
+
+    identity.pipe_mask = UINT8_C(0x1);
+    identity.reached_pipe_mask = 0u;
+    identity.pipe_observed_stamp[0] = UINT32_C(0xffffff00);
+    identity.pipe_observed_stamp[1] = 0u;
+    agxw_completion_timeout_grace_init(&grace, &identity);
+    agxw_completion_timeout_grace_recovered(&grace, UINT64_C(4000));
+    identity.pipe_observed_stamp[0] = UINT32_C(0x00000000);
+    check(agxw_completion_timeout_grace_update(
+              &grace, &identity, UINT64_C(4010), UINT64_C(100),
+              UINT64_C(1000), &made_progress) ==
+                  AGXW_COMPLETION_TIMEOUT_GRACE_WAIT &&
+              made_progress,
+          "stamp wrap is monotonic progress, never synthetic completion");
+    identity.pipe_observed_stamp[0] = UINT32_C(0xfffffe00);
+    check(agxw_completion_timeout_grace_update(
+              &grace, &identity, UINT64_C(4020), UINT64_C(100),
+              UINT64_C(1000), &made_progress) ==
+                  AGXW_COMPLETION_TIMEOUT_GRACE_MISMATCH,
+          "stamp regression fails closed instead of inheriting grace");
+}
+
+static void test_timeout_multi_pipe_flag_reordering(void)
+{
+    struct agxw_completion_timeout_identity identity;
+    enum agxw_completion_timeout_decision decision;
+    struct agxw_completion_transaction transaction;
+    struct agxw_completion_notification notification;
+    struct ntasi_agx_queue_reservation reservation;
+    struct fixture fixture;
+    uint32_t owner_slot;
+
+    fixture_init(&fixture);
+    reservation = submit_multi_pipe(&fixture, 18u, 46u, &owner_slot);
+    post_timeout(&fixture, 0u, reservation.event_slot[0], 3u);
+    post_flag_message(&fixture, 1u, reservation.event_slot[1]);
+    post_flag_message(&fixture, 2u, reservation.event_slot[0]);
+    store_u32le(
+        fixture.stamps + (size_t)reservation.event_slot[0] * 4u,
+        reservation.target_stamp[0]);
+    store_u32le(
+        fixture.stamps + (size_t)reservation.event_slot[1] * 4u,
+        reservation.target_stamp[1]);
+    memset(&transaction, 0, sizeof(transaction));
+    memset(&identity, 0, sizeof(identity));
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_timeout_probe(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &transaction, &decision, &identity) ==
+                  AGXW_COMPLETION_OK &&
+              decision == AGXW_COMPLETION_TIMEOUT_SUPERSEDED &&
+              identity.token == reservation.token &&
+              identity.pipe_mask == UINT8_C(0x3) &&
+              identity.reached_pipe_mask == UINT8_C(0x3) &&
+              identity.event_slot == reservation.event_slot[0] &&
+              identity.target_stamp == reservation.target_stamp[0],
+          ".305 exact sibling-pipe Flag precedes timed-out pipe Flag");
+    check(agxw_completion_event_timeout_discard(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &transaction) == AGXW_COMPLETION_OK &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 1u &&
+              fixture.completions.owners.records[owner_slot].state ==
+                  NTASI_AGX_SUBMISSION_OWNER_ARMED,
+          "multi-pipe proof discards only TIMEOUT");
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_apply(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &fixture.completions, &transaction) ==
+                  AGXW_COMPLETION_OK &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 2u,
+          "ordinary sibling Flag retires only its pipe");
+    memset(&notification, 0, sizeof(notification));
+    check(agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_EMPTY,
+          "sibling Flag cannot terminalize multi-pipe owner early");
+    check(agxw_completion_event_prepare(
+              &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+              &fixture.completions, &transaction) == AGXW_COMPLETION_OK &&
+              agxw_completion_event_apply(
+                  &ntasi_agx_ver_g14x, &fixture.live, &fixture.queues,
+                  &fixture.completions, &transaction) ==
+                  AGXW_COMPLETION_OK &&
+              load_u32le(fixture.state + NTASI_AGX_CHANSTATE_RPTR) == 3u &&
+              agxw_completion_notification_begin(
+                  &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              notification.token == reservation.token &&
+              notification.submission_fence_id == 46u &&
+              notification.succeeded,
+          "timed-out pipe Flag emits one normal multi-pipe success");
+    fixture_fini(&fixture);
+}
+
 static void test_reset_retains_only_paging_scheduler_terminals(void)
 {
     uint64_t ring[8] = {0u};
@@ -348,7 +927,12 @@ int main(void)
     test_success_retry_and_exact_retirement();
     test_unpublished_event_is_retained();
     test_host_failure_uses_same_fence_route();
+    test_failstop_backing_failure_retains_accepted_owner();
     test_reversible_owner_and_poison_boundary();
+    test_timeout_recovery_precedes_late_flag_grace();
+    test_timeout_grace_ineligible_and_expiry_stay_fatal();
+    test_timeout_multi_pipe_flag_reordering();
+    test_timeout_progress_grace_uses_monotonic_time();
     test_reset_retains_only_paging_scheduler_terminals();
     printf("AgxwCompletionTests: PASS (%u checks)\n", checks);
     return 0;

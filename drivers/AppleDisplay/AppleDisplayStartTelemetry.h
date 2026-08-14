@@ -5,8 +5,9 @@
 #include <stdint.h>
 
 #define APPLE_DISPLAY_START_TELEMETRY_SIGNATURE UINT32_C(0x54534441) /* ADST */
-#define APPLE_DISPLAY_START_TELEMETRY_VERSION 4u
+#define APPLE_DISPLAY_START_TELEMETRY_VERSION 5u
 #define APPLE_DISPLAY_START_TELEMETRY_VALUE L"AppleDisplayStartTelemetryV1"
+#define APPLE_DISPLAY_DCPEP_CORE_NOT_ATTEMPTED INT32_C(0x7fffffff)
 
 enum apple_display_start_stage {
     APPLE_DISPLAY_START_STAGE_NONE = 0,
@@ -99,10 +100,27 @@ struct apple_display_start_telemetry_v1 {
      * STATUS_NOT_SUPPORTED means it was never attempted. */
     uint32_t dcpep_ready;
     int32_t dcpep_init_status;
+
+    /* v5: exact endpoint-0x37 SetShmem transcript.  v4 collapsed the three
+     * distinct runtime failures (protocol/range/firmware) into one NTSTATUS
+     * and did not preserve the offending wire word, so hardware could prove
+     * only "failed before callback accounting".  The raw 64-bit words keep
+     * this append-only record useful across future protocol discoveries;
+     * message type/context/ACK/offset/length are decoded offline rather than
+     * being irreversibly pre-interpreted here. */
+    int32_t dcpep_core_status;
+    uint32_t dcpep_init_poll_count;
+    uint64_t dcpep_init_elapsed_us;
+    uint64_t dcpep_shmem_dva;
+    uint64_t dcpep_set_shmem_payload;
+    uint64_t dcpep_first_payload;
+    uint64_t dcpep_last_payload;
+    uint32_t dcpep_init_message_count;
+    uint32_t dcpep_init_ignored_count;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_display_start_telemetry_v1) == 176u,
+_Static_assert(sizeof(struct apple_display_start_telemetry_v1) == 232u,
                "ADST ABI size changed without a version bump");
 #endif
 

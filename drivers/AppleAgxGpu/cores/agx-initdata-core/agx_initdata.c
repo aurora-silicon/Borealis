@@ -174,6 +174,36 @@ int ntasi_agx_initdata_g14x_v13_5_stats_frag_init(void *buffer,
     return NTASI_AGX_INITDATA_G14X_V13_5_OK;
 }
 
+int ntasi_agx_initdata_g14x_v13_5_work_stats_addresses(
+    const struct ntasi_agx_initdata_g14x_v13_5_addresses *addresses,
+    uint64_t work_stats[3])
+{
+    uint64_t next[3];
+
+    if (addresses == NULL || work_stats == NULL ||
+        addresses->stats_vtx == 0u || addresses->stats_frag == 0u ||
+        addresses->stats_comp == 0u ||
+        (addresses->stats_vtx & 7u) != 0u ||
+        (addresses->stats_frag & 7u) != 0u ||
+        (addresses->stats_comp & 7u) != 0u ||
+        addresses->stats_vtx >
+            UINT64_MAX -
+                NTASI_AGX_INITDATA_G14X_V13_5_WORK_STATS_VTX_OFFSET ||
+        addresses->stats_frag >
+            UINT64_MAX -
+                NTASI_AGX_INITDATA_G14X_V13_5_WORK_STATS_FRAG_OFFSET)
+        return NTASI_AGX_INITDATA_G14X_V13_5_ERR_ADDRESS;
+
+    next[0] = addresses->stats_vtx +
+        NTASI_AGX_INITDATA_G14X_V13_5_WORK_STATS_VTX_OFFSET;
+    next[1] = addresses->stats_frag +
+        NTASI_AGX_INITDATA_G14X_V13_5_WORK_STATS_FRAG_OFFSET;
+    next[2] = addresses->stats_comp +
+        NTASI_AGX_INITDATA_G14X_V13_5_WORK_STATS_COMP_OFFSET;
+    memcpy(work_stats, next, sizeof(next));
+    return NTASI_AGX_INITDATA_G14X_V13_5_OK;
+}
+
 int ntasi_agx_initdata_g14x_v13_5_calibration_sizes_validate(
     size_t hwdata_a_size, size_t hwdata_b_size, size_t globals_size)
 {

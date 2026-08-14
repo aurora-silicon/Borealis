@@ -68,11 +68,15 @@
 struct _APPLE_BCM_WIFI_DEVICE_CONTEXT;
 
 /*
- * Capacity handed to AppleBcmWifiBuildConnectSequence. That builder refuses
- * outright if given fewer than 8 slots, and its longest sequence (WPA2-PSK)
- * is 7 ops, so 8 is both the floor and the ceiling.
+ * Capacity handed to AppleBcmWifiBuildConnectSequenceEx. 0.73 grew the
+ * longest sequence to 8 ops (wpaie joined the WPA2 path; an SAE sequence
+ * with an RSNE reaches 9: wpaie, infra, auth, wsec, mfp, wpa_auth, sup_wpa,
+ * wpaie-clear, password, join = 10) -- the old comment here claiming "7 ops,
+ * so 8 is both the floor and the ceiling" was stale the day the Ex builder
+ * landed (audit W4 item 4). Sized to the Core layer's own worst-case bound
+ * so the two can never drift apart again.
  */
-#define APPLE_BCM_WIFI_CONNECT_MAX_OPS 8u
+#define APPLE_BCM_WIFI_CONNECT_MAX_OPS APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS
 /* WDI_SET_ADD_CIPHER_KEYS can carry several keys in one message. Four covers
  * the PTK plus a GTK plus an IGTK with room to spare; anything beyond that is
  * dropped rather than overrunning, and logged. */
@@ -177,6 +181,20 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
  * WifiDeviceInitialize, because WifiDeviceGetOsWdiVersion needs the class
  * extension to be attached. */
 NTSTATUS AppleBcmWifiWdiInitialize(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/*
+ * Publish the MEASURED band and PHY capabilities (0.74.0.0): queries the
+ * firmware via AppleBcmWifiHwQueryRadioCapabilities() and hands WiFiCx only
+ * what came back -- WifiDeviceSetBandCapabilities gets the decoded chanspec
+ * channel list per band, WifiDeviceSetPhyCapabilities the PHY generations
+ * the nmode/vhtmode/he probes confirmed. Zero decoded chanspecs publishes
+ * NOTHING (fail-closed). Call once per start, at PASSIVE_LEVEL, on a proven
+ * transport, BEFORE FirmwareReady is set -- WlanSvc needs these before it
+ * will surface a Wi-Fi interface, so they must exist before the adapter
+ * does. All outcomes land in the v50 telemetry receipts.
+ */
+VOID AppleBcmWifiWdiPublishRadioCapabilities(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* The whole of EvtWifiDeviceSendCommand. */

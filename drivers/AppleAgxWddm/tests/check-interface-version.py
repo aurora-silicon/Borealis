@@ -50,14 +50,13 @@ require(
     "disproven zero WDDM model report returned",
 )
 require(
-    "#define AGXW_DXGK_PAGESIZE_64KB ((UINT16)4u)" in MEMORY and
-    "info->MinimumPageSize = AGXW_DXGK_PAGESIZE_64KB;" in MEMORY and
-    "info->RecommendedPageSize = AGXW_DXGK_PAGESIZE_64KB;" in MEMORY,
-    "WDDM 2.0 allocation page-size contract is not 64 KiB",
+    "info->Alignment = (UINT)AGXW_WDDM_LARGE_PAGE_SIZE;" in MEMORY,
+    "WDDM 2.0 allocation byte-alignment contract is not 64 KiB",
 )
 require(
-    "info->Alignment =" not in MEMORY,
-    "legacy byte Alignment corrupts the WDDM 2.0 page-size union",
+    "info->MinimumPageSize" not in MEMORY and
+    "info->RecommendedPageSize" not in MEMORY,
+    "newer page-size view corrupts the WDDM 2.0 byte Alignment union",
 )
 
 print("interface-version: OK (WDDM 2.0 DDI 0x5023; caps model 0x2000)")

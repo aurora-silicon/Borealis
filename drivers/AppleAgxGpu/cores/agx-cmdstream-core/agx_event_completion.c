@@ -669,14 +669,13 @@ static int plan_actions(
     return NTASI_AGX_EVENT_COMPLETION_OK;
 }
 
-int ntasi_agx_event_completion_prepare_diagnostic(
+int ntasi_agx_event_completion_prepare_diagnostic_in_place(
     const struct ntasi_agx_event_drain_transaction *event,
     const struct ntasi_agx_queue_store *queues,
     const struct ntasi_agx_submission_owner_store *owners,
-    struct ntasi_agx_event_completion_transaction *transaction,
+    struct ntasi_agx_event_completion_transaction *workspace,
     struct ntasi_agx_event_completion_owner_failure *owner_failure)
 {
-    struct ntasi_agx_event_completion_transaction next;
     struct ntasi_agx_event_completion_owner_failure failure;
     struct ntasi_agx_event_message decoded;
     int rc;
@@ -684,42 +683,65 @@ int ntasi_agx_event_completion_prepare_diagnostic(
     if (owner_failure != NULL)
         memset(owner_failure, 0, sizeof(*owner_failure));
     if (event == NULL || queues == NULL || owners == NULL ||
-        transaction == NULL)
+        workspace == NULL)
         return NTASI_AGX_EVENT_COMPLETION_ERR_ARGUMENT;
     rc = validate_event(event, &decoded);
     if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
         return rc;
-    memset(&next, 0, sizeof(next));
-    next.event_kind = decoded.kind;
+    memset(workspace, 0, sizeof(*workspace));
+    workspace->event_kind = decoded.kind;
     if (decoded.kind == NTASI_AGX_EVENT_FLAG)
-        rc = classify_flag_slots(event, queues, &next);
+        rc = classify_flag_slots(event, queues, workspace);
     else
-        rc = classify_terminal_event(event, queues, &next);
+        rc = classify_terminal_event(event, queues, workspace);
     if (rc != NTASI_AGX_EVENT_COMPLETION_OK)
         return rc;
     memset(&failure, 0, sizeof(failure));
-    rc = plan_actions(queues, owners, &next, &failure);
+    rc = plan_actions(queues, owners, workspace, &failure);
     if (rc != NTASI_AGX_EVENT_COMPLETION_OK) {
         if (rc == NTASI_AGX_EVENT_COMPLETION_ERR_OWNER &&
             owner_failure != NULL)
             *owner_failure = failure;
         return rc;
     }
-    next.ledger_digest = ledger_digest(event, queues, owners);
-    next.state = NTASI_AGX_EVENT_COMPLETION_PREPARED;
-    next.plan_digest = plan_digest(&next);
-    *transaction = next;
+    workspace->ledger_digest = ledger_digest(event, queues, owners);
+    workspace->state = NTASI_AGX_EVENT_COMPLETION_PREPARED;
+    workspace->plan_digest = plan_digest(workspace);
     return NTASI_AGX_EVENT_COMPLETION_OK;
+}
+
+int ntasi_agx_event_completion_prepare_diagnostic(
+    const struct ntasi_agx_event_drain_transaction *event,
+    const struct ntasi_agx_queue_store *queues,
+    const struct ntasi_agx_submission_owner_store *owners,
+    struct ntasi_agx_event_completion_transaction *transaction,
+    struct ntasi_agx_event_completion_transaction *workspace,
+    struct ntasi_agx_event_completion_owner_failure *owner_failure)
+{
+    int rc;
+
+    if (owner_failure != NULL)
+        memset(owner_failure, 0, sizeof(*owner_failure));
+    if (transaction == NULL || workspace == NULL ||
+        transaction == workspace)
+        return NTASI_AGX_EVENT_COMPLETION_ERR_ARGUMENT;
+    rc = ntasi_agx_event_completion_prepare_diagnostic_in_place(
+        event, queues, owners, workspace, owner_failure);
+    if (rc == NTASI_AGX_EVENT_COMPLETION_OK)
+        *transaction = *workspace;
+    memset(workspace, 0, sizeof(*workspace));
+    return rc;
 }
 
 int ntasi_agx_event_completion_prepare(
     const struct ntasi_agx_event_drain_transaction *event,
     const struct ntasi_agx_queue_store *queues,
     const struct ntasi_agx_submission_owner_store *owners,
-    struct ntasi_agx_event_completion_transaction *transaction)
+    struct ntasi_agx_event_completion_transaction *transaction,
+    struct ntasi_agx_event_completion_transaction *workspace)
 {
     return ntasi_agx_event_completion_prepare_diagnostic(
-        event, queues, owners, transaction, NULL);
+        event, queues, owners, transaction, workspace, NULL);
 }
 
 static int poison(struct ntasi_agx_event_completion_transaction *transaction)

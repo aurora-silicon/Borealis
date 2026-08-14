@@ -20,6 +20,20 @@
 #include "agxw_submit.h"
 
 #define AGXW_RENDER_PREFLIGHT_TAG 'PRGA'
+#define AGXW_CDD_REJECT_NONE 0u
+#define AGXW_CDD_REJECT_SYSTEM_CONTEXT 1u
+#define AGXW_CDD_REJECT_DEVICE 2u
+#define AGXW_CDD_REJECT_GDI_DEVICE 3u
+#define AGXW_CDD_REJECT_ALLOCATION_LIST 4u
+#define AGXW_CDD_REJECT_FLAGS 5u
+#define AGXW_CDD_REJECT_DESTINATION 6u
+#define AGXW_CDD_REJECT_SOURCE 7u
+#define AGXW_CDD_REJECT_DMA_BUFFER 8u
+#define AGXW_CDD_REJECT_PRIVATE_BUFFER 9u
+#define AGXW_CDD_REJECT_PATCH_LIST 10u
+
+#define AGXW_CDD_ALLOCATION_PRESENT UINT32_C(0x80000000)
+#define AGXW_CDD_ALLOCATION_SEGMENT_MASK UINT32_C(0x0000ffff)
 
 static NTSTATUS AgxwRenderContextReady(_In_ HANDLE hContext)
 {
@@ -77,7 +91,7 @@ NTSTATUS AgxwRender(HANDLE hContext, DXGKARG_RENDER *pRender)
     if (preflight == NULL)
         return STATUS_NO_MEMORY;
     RtlZeroMemory(&private_record, sizeof(private_record));
-    private_record.version = AGXW_SUBMIT_PRIVATE_VERSION;
+    private_record.version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
     private_record.struct_size = (uint32_t)sizeof(private_record);
 
     __try {
@@ -115,6 +129,22 @@ NTSTATUS AgxwRender(HANDLE hContext, DXGKARG_RENDER *pRender)
     return status;
 }
 
+static VOID AgxwCddPublishPresentVirtualAddresses(
+    PAGXW_ADAPTER Adapter, uint64_t SourceVa, uint64_t DestinationVa)
+{
+    if (Adapter == NULL)
+        return;
+    (VOID)InterlockedExchange(
+        &Adapter->CddSourceVaLow, (LONG)(uint32_t)SourceVa);
+    (VOID)InterlockedExchange(
+        &Adapter->CddSourceVaHigh, (LONG)(uint32_t)(SourceVa >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->CddDestinationVaLow, (LONG)(uint32_t)DestinationVa);
+    (VOID)InterlockedExchange(
+        &Adapter->CddDestinationVaHigh,
+        (LONG)(uint32_t)(DestinationVa >> 32));
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
 {
@@ -126,15 +156,233 @@ NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
     BOOLEAN ready = FALSE;
 
     if (context == NULL || context->Magic != AGXW_CONTEXT_MAGIC ||
-        context->Adapter == NULL || context->SystemContext ||
-        context->InternalContext ||
-        pPresent == NULL || pPresent->pAllocationList == NULL ||
+        context->Adapter == NULL || pPresent == NULL)
+        return STATUS_INVALID_PARAMETER;
+    adapter = context->Adapter;
+
+    /* dxgkrnl's dedicated GDI context carries CDD's shadow-to-primary BLTs
+     * and fills.  SetVidPnSourceAddress selects the section-backed primary
+     * only at topology/flip transitions; rejecting these ongoing Present
+     * packets leaves that correctly selected primary permanently black. */
+    if (context->InternalContext && context->GdiContext) {
+        RECT destination_rects[AGXW_CDD_PRESENT_MAX_RECTS];
+        AGXW_CDD_DMA_PRIVATE private_record;
+        AGXW_CDD_DMA_MARKER marker;
+        HANDLE source_allocation = NULL;
+        HANDLE destination_allocation = NULL;
+        UINT total_rects;
+        UINT first_rect;
+        UINT rect_count;
+        BOOLEAN color_fill;
+        ULONG context_shape;
+        ULONG source_shape = 0u;
+        ULONG destination_shape = 0u;
+        ULONG reject_reason = AGXW_CDD_REJECT_NONE;
+        NTSTATUS status;
+
+        (VOID)InterlockedIncrement(&adapter->CddPresentEntryCount);
+        color_fill = pPresent->Flags.ColorFill ? TRUE : FALSE;
+        if (pPresent->Flags.Blt)
+            (VOID)InterlockedIncrement(&adapter->CddPresentBltCount);
+        if (color_fill)
+            (VOID)InterlockedIncrement(
+                &adapter->CddPresentColorFillCount);
+        context_shape = context->SystemContext ? UINT32_C(0x1) : 0u;
+        if (context->Device != NULL) {
+            context_shape |= UINT32_C(0x2);
+            if (context->Device->Magic == AGXW_DEVICE_MAGIC)
+                context_shape |= UINT32_C(0x4);
+            if (context->Device->Adapter == adapter)
+                context_shape |= UINT32_C(0x8);
+            if (context->Device->GdiDevice)
+                context_shape |= UINT32_C(0x10);
+        }
+        if (pPresent->pAllocationInfo != NULL) {
+            DXGK_PRESENTALLOCATIONINFO *source_entry =
+                &pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX];
+            DXGK_PRESENTALLOCATIONINFO *destination_entry =
+                &pPresent->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX];
+
+            if (source_entry->hDeviceSpecificAllocation != NULL)
+                source_shape |= AGXW_CDD_ALLOCATION_PRESENT;
+            source_shape |= source_entry->SegmentId &
+                            AGXW_CDD_ALLOCATION_SEGMENT_MASK;
+            if (destination_entry->hDeviceSpecificAllocation != NULL)
+                destination_shape |= AGXW_CDD_ALLOCATION_PRESENT;
+            destination_shape |= destination_entry->SegmentId &
+                                 AGXW_CDD_ALLOCATION_SEGMENT_MASK;
+        }
+        (VOID)InterlockedExchange(&adapter->CddPresentLastFlags,
+                                  (LONG)pPresent->Flags.Value);
+        (VOID)InterlockedExchange(&adapter->CddPresentLastContextFlags,
+                                  (LONG)context_shape);
+        (VOID)InterlockedExchange(&adapter->CddPresentLastSourceShape,
+                                  (LONG)source_shape);
+        (VOID)InterlockedExchange(&adapter->CddPresentLastDestinationShape,
+                                  (LONG)destination_shape);
+        (VOID)InterlockedExchange(&adapter->CddPresentLastNumSrcAllocations,
+                                  (LONG)pPresent->NumSrcAllocations);
+        (VOID)InterlockedExchange(&adapter->CddPresentLastNumDstAllocations,
+                                  (LONG)pPresent->NumDstAllocations);
+        (VOID)InterlockedExchange(&adapter->CddPresentLastSubRectCount,
+                                  (LONG)pPresent->SubRectCnt);
+        (VOID)InterlockedExchange(&adapter->CddPresentLastMultipassOffset,
+                                  (LONG)pPresent->MultipassOffset);
+
+        if (context->SystemContext) {
+            reject_reason = AGXW_CDD_REJECT_SYSTEM_CONTEXT;
+        } else if (context->Device == NULL ||
+                   context->Device->Magic != AGXW_DEVICE_MAGIC ||
+                   context->Device->Adapter != adapter) {
+            reject_reason = AGXW_CDD_REJECT_DEVICE;
+        } else if (!context->Device->GdiDevice) {
+            reject_reason = AGXW_CDD_REJECT_GDI_DEVICE;
+        } else if (pPresent->pAllocationInfo == NULL) {
+            reject_reason = AGXW_CDD_REJECT_ALLOCATION_LIST;
+        } else if (pPresent->Flags.Value != UINT32_C(0x00000001) &&
+                   pPresent->Flags.Value != UINT32_C(0x00000002)) {
+            reject_reason = AGXW_CDD_REJECT_FLAGS;
+        } else if ((destination_shape & AGXW_CDD_ALLOCATION_PRESENT) == 0u) {
+            reject_reason = AGXW_CDD_REJECT_DESTINATION;
+        } else if (!color_fill &&
+                   (source_shape & AGXW_CDD_ALLOCATION_PRESENT) == 0u) {
+            reject_reason = AGXW_CDD_REJECT_SOURCE;
+        }
+        (VOID)InterlockedExchange(&adapter->CddPresentLastRejectReason,
+                                  (LONG)reject_reason);
+        if (reject_reason != AGXW_CDD_REJECT_NONE) {
+            status = STATUS_INVALID_PARAMETER;
+            goto cdd_fail;
+        }
+        source_allocation =
+            pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
+                .hDeviceSpecificAllocation;
+        destination_allocation =
+            pPresent->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX]
+                .hDeviceSpecificAllocation;
+        total_rects = pPresent->SubRectCnt != 0u
+                          ? pPresent->SubRectCnt : 1u;
+        first_rect = pPresent->MultipassOffset;
+        if (first_rect >= total_rects ||
+            (pPresent->SubRectCnt != 0u &&
+             pPresent->pDstSubRects == NULL) ||
+            (pPresent->SubRectCnt == 0u && first_rect != 0u)) {
+            status = STATUS_INVALID_PARAMETER;
+            goto cdd_fail;
+        }
+        rect_count = total_rects - first_rect;
+        if (rect_count > AGXW_CDD_PRESENT_MAX_RECTS)
+            rect_count = AGXW_CDD_PRESENT_MAX_RECTS;
+        __try {
+            if (pPresent->SubRectCnt != 0u) {
+                RtlCopyMemory(
+                    destination_rects,
+                    &pPresent->pDstSubRects[first_rect],
+                    (SIZE_T)rect_count * sizeof(destination_rects[0]));
+            } else {
+                destination_rects[0] = pPresent->DstRect;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            status = STATUS_INVALID_PARAMETER;
+            goto cdd_fail;
+        }
+        if (pPresent->pDmaBuffer == NULL ||
+            pPresent->DmaSize < sizeof(marker)) {
+            reject_reason = AGXW_CDD_REJECT_DMA_BUFFER;
+        } else if (pPresent->pDmaBufferPrivateData == NULL ||
+                   pPresent->DmaBufferPrivateDataSize <
+                       sizeof(private_record)) {
+            reject_reason = AGXW_CDD_REJECT_PRIVATE_BUFFER;
+        }
+        (VOID)InterlockedExchange(&adapter->CddPresentLastRejectReason,
+                                  (LONG)reject_reason);
+        if (reject_reason != AGXW_CDD_REJECT_NONE) {
+            pPresent->MultipassOffset = first_rect;
+            status = STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+            goto cdd_fail;
+        }
+
+        /* Build first, publish last. A short output buffer therefore cannot
+         * leave a half-formed scheduler packet or allocation reference. */
+        RtlZeroMemory(&private_record, sizeof(private_record));
+        private_record.Magic = AGXW_CDD_DMA_MAGIC;
+        private_record.Version = AGXW_CDD_DMA_VERSION;
+        private_record.StructSize = (ULONG)sizeof(private_record);
+        private_record.Flags = color_fill
+                                   ? AGXW_CDD_DMA_FLAG_COLOR_FILL
+                                   : AGXW_CDD_DMA_FLAG_BLT;
+        private_record.SourceAllocation =
+            color_fill ? NULL : source_allocation;
+        private_record.DestinationAllocation = destination_allocation;
+        private_record.RectCount = rect_count;
+        private_record.Color = pPresent->Color;
+        private_record.SourceRect = pPresent->SrcRect;
+        private_record.DestinationRect = pPresent->DstRect;
+        /* GpuMmu addresses: the only handle dxgkrnl gives us on surfaces it
+         * never placed in a segment.  Carried per packet rather than read at
+         * execute time, because the allocation info array belongs to this
+         * Present call. */
+        private_record.SourceVirtualAddress =
+            color_fill
+                ? 0u
+                : (uint64_t)pPresent
+                      ->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
+                      .AllocationVirtualAddress;
+        private_record.DestinationVirtualAddress =
+            (uint64_t)pPresent
+                ->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX]
+                .AllocationVirtualAddress;
+        AgxwCddPublishPresentVirtualAddresses(
+            adapter, private_record.SourceVirtualAddress,
+            private_record.DestinationVirtualAddress);
+        RtlCopyMemory(
+            private_record.DestinationRects, destination_rects,
+            (SIZE_T)rect_count * sizeof(destination_rects[0]));
+        private_record.State = AGXW_CDD_DMA_STATE_BUILT;
+        private_record.Status = STATUS_PENDING;
+
+        RtlZeroMemory(&marker, sizeof(marker));
+        marker.Magic = AGXW_CDD_DMA_MAGIC;
+        marker.Version = AGXW_CDD_DMA_VERSION;
+        marker.StructSize = (ULONG)sizeof(marker);
+        marker.Flags = private_record.Flags;
+
+        RtlCopyMemory(pPresent->pDmaBuffer, &marker, sizeof(marker));
+        RtlCopyMemory(
+            pPresent->pDmaBufferPrivateData, &private_record,
+            sizeof(private_record));
+        pPresent->pDmaBuffer =
+            (PUCHAR)pPresent->pDmaBuffer + sizeof(marker);
+        pPresent->pDmaBufferPrivateData =
+            (PUCHAR)pPresent->pDmaBufferPrivateData +
+            sizeof(private_record);
+        (VOID)InterlockedIncrement(
+            &adapter->CddPresentPacketAcceptedCount);
+        if (rect_count < total_rects - first_rect) {
+            pPresent->MultipassOffset = first_rect + rect_count;
+            (VOID)InterlockedExchange(
+                &adapter->CddPresentLastStatus,
+                (LONG)STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        }
+        (VOID)InterlockedExchange(
+            &adapter->CddPresentLastStatus, (LONG)STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+
+cdd_fail:
+        (VOID)InterlockedIncrement(&adapter->CddPresentFailureCount);
+        (VOID)InterlockedExchange(
+            &adapter->CddPresentLastStatus, (LONG)status);
+        return status;
+    }
+
+    if (context->SystemContext || context->InternalContext ||
+        pPresent->pAllocationInfo == NULL ||
         (!pPresent->Flags.Flip && !pPresent->Flags.RedirectedFlip) ||
         (pPresent->Flags.Value & ~(UINT32_C(0x0000200c))) != 0u)
         return STATUS_INVALID_PARAMETER;
-    adapter = context->Adapter;
     source_allocation =
-        pPresent->pAllocationList[DXGK_PRESENT_SOURCE_INDEX]
+        pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
             .hDeviceSpecificAllocation;
     if (source_allocation == NULL)
         return STATUS_INVALID_PARAMETER;

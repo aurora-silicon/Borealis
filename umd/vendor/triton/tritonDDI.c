@@ -927,8 +927,8 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
 {
     (void)hAdapter;
     static const UINT64 kSupportedVersions[] = {
-        D3D11_0_DDI_SUPPORTED,
         D3D11_1_DDI_SUPPORTED,
+        D3D11_0_DDI_SUPPORTED,
         /* Top out at the D3D11.1 device DDI.  At the WDDM2.x device interface
          * the D3D11 runtime enforces, during device finalization, a depth-
          * stencil-family MSAA consistency rule that this COM-forwarding driver
@@ -954,10 +954,17 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
         return S_OK;
     }
 
-    const UINT32 toCopy = (*puEntries < kCount) ? *puEntries : kCount;
-    for (UINT32 i = 0; i < toCopy; ++i)
+    /* The runtime chooses the first interface it understands, so the array
+     * above is newest-first.  Never turn a short caller buffer into a
+     * successful, silently downgraded list: report the required count and
+     * let the runtime retry with enough storage. */
+    if (*puEntries < kCount) {
+        *puEntries = kCount;
+        return E_OUTOFMEMORY;
+    }
+    for (UINT32 i = 0; i < kCount; ++i)
         pSupportedDDIInterfaceVersions[i] = kSupportedVersions[i];
-    *puEntries = toCopy;
+    *puEntries = kCount;
     return S_OK;
 }
 

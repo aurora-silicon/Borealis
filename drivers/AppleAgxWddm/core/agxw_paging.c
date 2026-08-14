@@ -37,7 +37,7 @@ int agxw_root_page_table_address_validate(uint32_t segment_id,
     } else {
         return -1;
     }
-    if (segment_offset == 0u ||
+    if ((segment_id == 0u && segment_offset == 0u) ||
         segment_offset >= (UINT64_C(1) << 48) ||
         (segment_offset & (alignment - 1u)) != 0u) {
         return -1;
@@ -108,7 +108,8 @@ int agxw_page_table_root_update_action(uint64_t existing_root,
                                        uint32_t existing_entries,
                                        uint64_t update_root,
                                        uint32_t update_entries,
-                                       uint32_t expected_entries)
+                                       uint32_t expected_entries,
+                                       uint8_t initial_update)
 {
     if (update_root == 0u || (update_root >> 48) != 0u ||
         (update_root & (AGXW_PAGE_SIZE - 1u)) != 0u ||
@@ -124,8 +125,37 @@ int agxw_page_table_root_update_action(uint64_t existing_root,
         existing_entries != expected_entries) {
         return AGXW_ROOT_UPDATE_REFUSE;
     }
-    return existing_root == update_root ? AGXW_ROOT_UPDATE_PUBLISH
-                                        : AGXW_ROOT_UPDATE_KEEP;
+    if (existing_root == update_root)
+        return AGXW_ROOT_UPDATE_PUBLISH;
+    /* A different level-2 table becomes the desired root only at VidMm's
+     * InitialUpdate boundary. Ordinary updates to the old root may continue
+     * while SetRootPageTable migrates multiple contexts one at a time and
+     * must not oscillate desired identity back from B to A. */
+    return initial_update != 0u ? AGXW_ROOT_UPDATE_PUBLISH
+                                : AGXW_ROOT_UPDATE_KEEP;
+}
+
+int agxw_page_table_historical_root_match(
+    uint32_t segment_id, uint64_t segment_offset,
+    uint8_t live_mapping_overlap, uint8_t shadow_in_use,
+    uint8_t shadow_prepared, uint8_t backing_bound,
+    uint64_t last_backing_page, uint64_t last_backing_generation,
+    uint8_t owner_matches, uint64_t hardware_root,
+    uint64_t desired_root)
+{
+    if (segment_id != AGXW_SEGMENT_APERTURE ||
+        segment_offset >= (UINT64_C(1) << 48) ||
+        (segment_offset & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+        live_mapping_overlap != 0u || shadow_in_use == 0u ||
+        shadow_prepared != 0u || backing_bound != 0u ||
+        last_backing_generation == 0u || owner_matches == 0u ||
+        hardware_root == 0u || hardware_root != desired_root ||
+        (hardware_root & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+        (hardware_root >> 48) != 0u) {
+        return 0;
+    }
+    return last_backing_page ==
+           segment_offset / (uint64_t)AGXW_WDDM_PAGE_SIZE;
 }
 
 int agxw_flush_tlb_slot_action(uint8_t slot_free,

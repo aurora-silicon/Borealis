@@ -137,10 +137,74 @@ static void test_validation_is_atomic(void)
     free(storage);
 }
 
+static void test_render_counter_transaction(void)
+{
+    uint8_t counter[NTASI_AGX_G14X_BUFFER_COUNTER_SIZE];
+    struct ntasi_agx_buffer_counter_txn txn;
+
+    memset(counter, 0, sizeof(counter));
+    ntasi_agx_buffer_counter_txn_init(&txn);
+    check(ntasi_agx_buffer_counter_stage(
+              counter, sizeof(counter), 3u, &txn) ==
+              NTASI_AGX_BUFFER_BACKING_OK &&
+              ntasi_agx_buffer_counter_read(counter) == 3u,
+          "multi-render submit advances once per render");
+    for (unsigned retry = 0u; retry < 64u; retry++) {
+        check(ntasi_agx_buffer_counter_stage(
+                  counter, sizeof(counter), 3u, &txn) ==
+                  NTASI_AGX_BUFFER_BACKING_OK,
+              "publication retry accepts an already-staged transaction");
+    }
+    check(ntasi_agx_buffer_counter_read(counter) == 3u,
+          "publication retries never double-increment");
+    check(ntasi_agx_buffer_counter_rollback(
+              counter, sizeof(counter), &txn) ==
+              NTASI_AGX_BUFFER_BACKING_OK &&
+              ntasi_agx_buffer_counter_read(counter) == 0u,
+          "invisible rollback restores the exact prior generation");
+    check(ntasi_agx_buffer_counter_rollback(NULL, 0u, &txn) ==
+              NTASI_AGX_BUFFER_BACKING_OK,
+          "rollback before staging is a no-op");
+
+    check(ntasi_agx_buffer_counter_stage(
+              counter, sizeof(counter), 2u, &txn) ==
+              NTASI_AGX_BUFFER_BACKING_OK &&
+              ntasi_agx_buffer_counter_commit(&txn) ==
+              NTASI_AGX_BUFFER_BACKING_OK &&
+              ntasi_agx_buffer_counter_rollback(
+                  counter, sizeof(counter), &txn) ==
+              NTASI_AGX_BUFFER_BACKING_ERR_STATE &&
+              ntasi_agx_buffer_counter_read(counter) == 2u,
+          "irreversible publication can never subtract its generations");
+
+    ntasi_agx_buffer_counter_txn_init(&txn);
+    check(ntasi_agx_buffer_counter_read(counter) == 2u &&
+              txn.state == NTASI_AGX_BUFFER_COUNTER_EMPTY,
+          "no-render submission leaves the counter untouched");
+
+    memset(counter, 0xff, sizeof(uint32_t));
+    check(ntasi_agx_buffer_counter_stage(
+              counter, sizeof(counter), 1u, &txn) ==
+              NTASI_AGX_BUFFER_BACKING_ERR_STATE &&
+              ntasi_agx_buffer_counter_read(counter) == UINT32_MAX &&
+              txn.state == NTASI_AGX_BUFFER_COUNTER_EMPTY,
+          "overflow fails closed before visibility");
+    memset(counter, 0, sizeof(counter));
+    check(ntasi_agx_buffer_counter_stage(
+              counter, sizeof(counter), 1u, &txn) ==
+              NTASI_AGX_BUFFER_BACKING_OK &&
+              ntasi_agx_buffer_counter_stage(
+                  counter, sizeof(counter), 2u, &txn) ==
+              NTASI_AGX_BUFFER_BACKING_ERR_STATE &&
+              ntasi_agx_buffer_counter_read(counter) == 1u,
+          "retry cannot change its claimed render count");
+}
+
 int main(void)
 {
     test_exact_initialization();
     test_validation_is_atomic();
+    test_render_counter_transaction();
     printf("agx-buffer-backing: exact persistent TVB Buffer layout passed\n");
     return 0;
 }

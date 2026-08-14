@@ -5,7 +5,15 @@ Signature = "$WINDOWS NT$"
 Class = System
 ClassGuid = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 07/24/2026,0.1.0.0
+; 0.2.0.0: full DVFS implementation -- three-cluster t6020 mapping (CPUF.asl
+;          _CRS order ECPU0/PCPU0/PCPU1), ondemand/performance/powersave/
+;          userspace governors, utilization sampler, registry config, status
+;          and control IOCTLs. Firmware boots P-clusters at their 702 MHz
+;          floor; this driver is what unlocks 3504 MHz.
+; 0.2.1.0: sampler timer is a self-re-arming one-shot -- KMDF refuses
+;          PERIODIC + WdfExecutionLevelPassive, which failed AddDevice
+;          (CM_PROB_FAILED_ADD) on hardware.
+DriverVer = 08/14/2026,0.2.1.0
 CatalogFile = AppleCpuFreq.cat
 PnpLockdown = 1
 
@@ -39,6 +47,25 @@ ServiceType = 1
 StartType = 3
 ErrorControl = 1
 ServiceBinary = %13%\AppleCpuFreq.sys
+AddReg = AppleCpuFreq_Parameters
+
+[AppleCpuFreq_Parameters]
+; Governor: 0 = ondemand (default), 1 = performance, 2 = powersave,
+; 3 = userspace (p-states driven via IOCTL only).
+HKR,Parameters,"Governor",0x00010001,0
+HKR,Parameters,"SampleIntervalMs",0x00010001,50
+HKR,Parameters,"HeadroomPct",0x00010001,125
+HKR,Parameters,"SaturationPct",0x00010001,90
+HKR,Parameters,"DownHysteresis",0x00010001,3
+; Re-apply m1n1 cpufreq_init_cluster()'s t6020 register writes at start
+; (the Windows boot path never runs them).
+HKR,Parameters,"ClusterInit",0x00010001,1
+
+[AppleCpuFreq_Install.NT.Wdf]
+KmdfService = AppleCpuFreq, AppleCpuFreq_Wdf
+
+[AppleCpuFreq_Wdf]
+KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002

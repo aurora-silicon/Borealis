@@ -313,6 +313,10 @@ static void fixture_prepare(struct fixture *f, int install_callback)
 
 static void fixture_start(struct fixture *f, int install_callback)
 {
+    uint64_t sent;
+    uint64_t dva;
+    uint8_t flag;
+
     fixture_prepare(f, install_callback);
 
     enqueue(&f->fake, ASI_DCPEP_ENDPOINT, asi_dcpep_msg_init_complete());
@@ -320,6 +324,11 @@ static void fixture_start(struct fixture *f, int install_callback)
               ASI_DCP_DCPEP_RUNTIME_OK,
           "dcpep SetShmem/InitComplete handshake");
     check(f->dcpep.initialized == 1, "dcpep initialized");
+    sent = f->fake.outgoing[f->outgoing_after_boot].payload;
+    check(asi_dcpep_msg_set_shmem_parse(sent, &dva, &flag) == ASI_DCPEP_OK &&
+              dva == UINT64_C(0x8000000) &&
+              flag == ASI_DCPEP_SETSHMEM_FLAG_SET,
+          "runtime installs the shared-memory DVA instead of querying it");
 }
 
 static void fixture_stop(struct fixture *f)
@@ -327,6 +336,58 @@ static void fixture_stop(struct fixture *f)
     asi_dcp_dcpep_runtime_stop(&f->dcpep);
     free(f->shmem);
     f->shmem = NULL;
+}
+
+struct input_builder_fixture {
+    uint32_t calls;
+    uint32_t observed_length;
+};
+
+static int build_pattern(void *opaque, uint8_t *input, uint32_t input_len)
+{
+    struct input_builder_fixture *builder = opaque;
+    uint32_t index;
+
+    builder->calls++;
+    builder->observed_length = input_len;
+    for (index = 0; index < input_len; index++)
+        input[index] = (uint8_t)(index ^ 0x5Au);
+    return 0;
+}
+
+static void test_inplace_input_builder(void)
+{
+    struct fixture f;
+    struct input_builder_fixture builder = {0};
+    uint8_t response[4];
+    char tag[4];
+    uint32_t in_len;
+    uint32_t out_len;
+    uint32_t index;
+    uint8_t *channel;
+
+    fixture_start(&f, 1);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    check(asi_dcp_dcpep_runtime_call_build(
+              &f.dcpep, "A408", 0x1884u, sizeof(response), response,
+              sizeof(response), build_pattern, &builder) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "large input is built directly in the command channel");
+    channel = f.shmem + ASI_DCPEP_CH_CMD_BASE;
+    asi_dcpep_call_hdr_parse(channel, tag, &in_len, &out_len);
+    check(memcmp(tag, "A408", 4) == 0 && in_len == 0x1884u &&
+              out_len == sizeof(response),
+          "in-place call publishes the exact header lengths");
+    check(builder.calls == 1u && builder.observed_length == 0x1884u,
+          "input builder runs exactly once with the full V13.5 size");
+    for (index = 0; index < in_len; index++) {
+        if (channel[ASI_DCPEP_CALL_HDR_SIZE + index] !=
+            (uint8_t)(index ^ 0x5Au)) {
+            check(0, "in-place builder bytes survive until command publish");
+        }
+    }
+    fixture_stop(&f);
 }
 
 /* Write a DCP->AP callback into a channel and return the Msg word that
@@ -404,6 +465,59 @@ static void test_swap_complete_interleaved_with_call(void)
     check(f.fake.outgoing[base + 1].payload ==
               asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0),
           "callback acknowledged with dcpep_msg(CB,0,0)|ACK");
+    fixture_stop(&f);
+}
+
+/*
+ * J414s currently exposes dcpep without a usable interrupt resource.  The
+ * hardware trace that motivated the polling entry had A408's ACK arrive
+ * first and D589 only later, after the synchronous call stopped servicing
+ * endpoint 0x37.  Reproduce that ordering exactly: completing the AP call
+ * must not be mistaken for completing the swap, and a later single-message
+ * poll must dispatch and acknowledge the terminal callback.
+ */
+static void test_swap_complete_after_call_is_polled(void)
+{
+    struct fixture f;
+    uint8_t payload[ASI_DCPEP_SWAP_COMPLETE_ASAHI_V13_3_INPUT_SIZE];
+    uint8_t response[ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE];
+    uint8_t request[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
+    unsigned int base;
+
+    fixture_start(&f, 1);
+    memset(request, 0, sizeof(request));
+    memset(payload, 0, sizeof(payload));
+    payload[0] = 0x0D; /* swap_id = 13, matching the held .296 trace. */
+
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A408", request,
+                                     sizeof(request), sizeof(response),
+                                     response, sizeof(response)) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "A408 ACK can precede its asynchronous D589");
+    check(f.observer.calls == 0 && f.dcpep.callbacks_seen == 0,
+          "A408 ACK alone does not fabricate swap completion");
+
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            place_callback(&f, ASI_DCPEP_CTX_CB, ASI_DCPEP_CH_CB_BASE,
+                           0x100, ASI_DCPEP_CB_SWAP_COMPLETE_TAG, payload,
+                           sizeof(payload), 0));
+    base = f.fake.outgoing_count;
+    check(asi_dcp_dcpep_runtime_poll(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "poll dispatches D589 that arrived after A408 returned");
+    check(f.observer.calls == 1 && f.observer.swap_id == 13u,
+          "late D589 retains its exact swap id");
+    check(f.dcpep.callbacks_seen == 1 && f.dcpep.callbacks_declined == 0,
+          "late D589 is counted as one handled callback");
+    check(f.fake.outgoing_count == base + 1 &&
+              f.fake.outgoing[base].payload ==
+                  asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0),
+          "late D589 is acknowledged on its exact callback context");
+    check(asi_dcp_dcpep_runtime_poll(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE,
+          "empty polling pass is nonblocking");
     fixture_stop(&f);
 }
 
@@ -607,6 +721,105 @@ static void test_init_complete_timeout_is_bounded(void)
     fixture_stop(&f);
 }
 
+/* START_ENDPOINT is asynchronous.  A non-Msg word before the fresh
+ * InitComplete belongs to no callback channel and must exercise the governing
+ * ignore-and-log rule rather than being misparsed as a callback. */
+static void test_unrecognised_init_word_is_ignored_and_recorded(void)
+{
+    struct fixture f;
+    uint64_t stale_set_shmem = asi_dcpep_msg_set_shmem(UINT64_C(0x12340000));
+
+    fixture_prepare(&f, 0);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, stale_set_shmem);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, asi_dcpep_msg_init_complete());
+
+    check(asi_dcp_dcpep_runtime_initialize(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "unrecognised pre-init word does not abort InitComplete");
+    check(f.dcpep.init_core_status == ASI_DCP_DCPEP_RUNTIME_OK,
+          "successful init records exact core status");
+    check(f.dcpep.init_message_count == 2 &&
+              f.dcpep.init_ignored_messages == 1,
+          "pre-init transcript counts one ignored word and InitComplete");
+    check(f.dcpep.init_first_payload == stale_set_shmem &&
+              f.dcpep.init_last_payload == asi_dcpep_msg_init_complete(),
+          "pre-init transcript retains exact first and last payloads");
+    check(f.dcpep.init_shmem_dva == UINT64_C(0x8000000) &&
+              f.dcpep.init_set_shmem_payload ==
+                  asi_dcpep_msg_set_shmem(UINT64_C(0x8000000)),
+          "transcript retains the exact DVA and outgoing SetShmem word");
+    fixture_stop(&f);
+}
+
+/* A stale ACK cannot answer any AP call before initialization because no call
+ * exists yet.  Ignore it visibly and keep waiting for the fresh epoch. */
+static void test_stale_ack_before_init_is_ignored(void)
+{
+    struct fixture f;
+    uint64_t stale_ack = asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0);
+
+    fixture_prepare(&f, 0);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, stale_ack);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, asi_dcpep_msg_init_complete());
+
+    check(asi_dcp_dcpep_runtime_initialize(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "stale pre-init ACK does not abort InitComplete");
+    check(f.dcpep.init_ignored_messages == 1 &&
+              f.dcpep.init_first_payload == stale_ack,
+          "stale ACK is counted and captured exactly");
+    fixture_stop(&f);
+}
+
+/* An unmodelled non-ACK context names no callback channel.  Match dcpep.py's
+ * warn-and-ignore behavior instead of converting it into a protocol failure. */
+static void test_unmodelled_context_before_init_is_ignored(void)
+{
+    struct fixture f;
+    uint64_t unknown = asi_dcpep_msg(ASI_DCPEP_CTX_CMD, false, 0, 0);
+
+    fixture_prepare(&f, 0);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, unknown);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, asi_dcpep_msg_init_complete());
+
+    check(asi_dcp_dcpep_runtime_initialize(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "unmodelled pre-init context does not abort InitComplete");
+    check(f.dcpep.init_ignored_messages == 1 &&
+              f.dcpep.init_first_payload == unknown,
+          "unmodelled context is counted and captured exactly");
+    fixture_stop(&f);
+}
+
+/* A recognised Msg that contradicts its callback frame remains fatal.  Its
+ * exact wire word and core failure survive stop for durable telemetry. */
+static void test_malformed_callback_before_init_is_fatal_and_recorded(void)
+{
+    struct fixture f;
+    uint64_t malformed =
+        asi_dcpep_msg(ASI_DCPEP_CTX_CB, false, 0, 4);
+
+    fixture_prepare(&f, 1);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, malformed);
+
+    check(asi_dcp_dcpep_runtime_initialize(&f.dcpep) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_RANGE,
+          "recognised malformed pre-init callback remains fatal");
+    check(f.dcpep.init_core_status == ASI_DCP_DCPEP_RUNTIME_ERR_RANGE &&
+              f.dcpep.init_message_count == 1 &&
+              f.dcpep.init_ignored_messages == 0,
+          "malformed callback records its exact failure class");
+    check(f.dcpep.init_first_payload == malformed &&
+              f.dcpep.init_last_payload == malformed,
+          "malformed callback wire word is retained");
+    asi_dcp_dcpep_runtime_stop(&f.dcpep);
+    check(f.dcpep.init_first_payload == malformed &&
+              f.dcpep.init_core_status == ASI_DCP_DCPEP_RUNTIME_ERR_RANGE,
+          "failed transcript survives runtime stop");
+    free(f.shmem);
+    f.shmem = NULL;
+}
+
 /* A malformed callback frame is a protocol error, not something to ack. */
 static void test_malformed_callback_fails_the_call(void)
 {
@@ -657,12 +870,44 @@ static void test_foreign_endpoint_is_ignored_not_fatal(void)
     fixture_stop(&f);
 }
 
+/* Same governing rule on an established call: an unmodelled context is not a
+ * channel we may read, but it also must not poison the outstanding command. */
+static void test_unmodelled_context_during_call_is_ignored(void)
+{
+    struct fixture f;
+    uint8_t response[4];
+    uint8_t request[4] = {0};
+    uint64_t unknown = asi_dcpep_msg(ASI_DCPEP_CTX_CMD, false, 0, 0);
+
+    fixture_start(&f, 1);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, unknown);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A000", request, sizeof(request),
+                                     sizeof(response), response,
+                                     sizeof(response)) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "unmodelled context does not poison the outstanding call");
+    check(f.dcpep.unrecognised_messages == 1 &&
+              f.dcpep.first_unrecognised_payload == unknown,
+          "unmodelled context is counted with its exact payload");
+    fixture_stop(&f);
+}
+
 int main(void)
 {
     test_delayed_init_complete_uses_elapsed_deadline();
     test_init_complete_timeout_is_bounded();
+    test_unrecognised_init_word_is_ignored_and_recorded();
+    test_stale_ack_before_init_is_ignored();
+    test_unmodelled_context_before_init_is_ignored();
+    test_malformed_callback_before_init_is_fatal_and_recorded();
     test_swap_complete_interleaved_with_call();
+    test_swap_complete_after_call_is_polled();
+    test_inplace_input_builder();
     test_foreign_endpoint_is_ignored_not_fatal();
+    test_unmodelled_context_during_call_is_ignored();
     test_unmodelled_callback_is_still_acknowledged();
     test_no_handler_still_acknowledges();
     test_oob_callback_routing();

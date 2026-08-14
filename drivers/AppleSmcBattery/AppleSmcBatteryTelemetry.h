@@ -109,7 +109,7 @@
  * without anyone having to correlate timestamps.  Must track
  * AppleSmcBattery.inx; tests/test_ntasi_driver_telemetry.py asserts it does.
  */
-#define APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION UINT32_C(0x00040000)
+#define APPLE_SMC_BATTERY_TELEMETRY_DRIVER_VERSION UINT32_C(0x00050000)
 
 /*
  * Written into success_marker at the moment the report first passes
@@ -172,6 +172,21 @@ enum apple_smc_battery_stage {
  * being declined anyway, because it is no longer an observation.
  */
 #define APPLE_SMC_BATTERY_TELEMETRY_FLAG_STALE            UINT32_C(0x00001000)
+/*
+ * GET_STATUS came back STATUS_INVALID_DEVICE_REQUEST: GpioClx refused to
+ * route the diagnostic IOCTL and AppleSmcGpio never saw it.  This is the one
+ * flag that says the transport can NEVER come up as currently wired --
+ * msgpioclx dispatches controller-specific functions only for resource-hub
+ * connection handles, and a device-interface handle is not one -- so no
+ * amount of polling, reopening or reinstalling this driver changes it.  The
+ * fix lives on the AppleSmcGpio side (serve the surface before GpioClx's
+ * queues) or in firmware (a devnode GpioClx does not own).  Distinguishes
+ * "the owner is missing" (link_open_status) and "the owner is too old"
+ * (STATUS_REVISION_MISMATCH in link_query_status) from "the owner is fine
+ * and unreachable by construction", which are three different fixes.
+ */
+#define APPLE_SMC_BATTERY_TELEMETRY_FLAG_TRANSPORT_UNROUTABLE \
+    UINT32_C(0x00002000)
 
 /*
  * Fixed-width REG_BINARY record.

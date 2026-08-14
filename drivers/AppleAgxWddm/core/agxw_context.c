@@ -39,6 +39,56 @@ static int agxw_context_description_valid(
     return 1;
 }
 
+uint32_t agxw_set_root_context_kind_classify(
+    const struct agxw_set_root_context_shape *shape)
+{
+    if (shape == NULL) {
+        return AGXW_SET_ROOT_CONTEXT_NONE;
+    }
+    if (shape->system_context != 0u) {
+        if (shape->internal_context != 0u || shape->gdi_context != 0u ||
+            shape->context_id != 0u || shape->generation != 0u ||
+            shape->system_context_count == 0u) {
+            return AGXW_SET_ROOT_CONTEXT_NONE;
+        }
+        if (shape->system_device != 0u) {
+            if (shape->vm_id != 0u || shape->gdi_device != 0u ||
+                shape->system_registry_class !=
+                    AGXW_SET_ROOT_SYSTEM_CONTEXT_GLOBAL) {
+                return AGXW_SET_ROOT_CONTEXT_NONE;
+            }
+            return AGXW_SET_ROOT_CONTEXT_SYSTEM_ROOTLESS;
+        }
+        if (shape->vm_id == 0u ||
+            shape->system_registry_class !=
+                AGXW_SET_ROOT_SYSTEM_CONTEXT_COMPANION) {
+            return AGXW_SET_ROOT_CONTEXT_NONE;
+        }
+        return AGXW_SET_ROOT_CONTEXT_SYSTEM_COMPANION;
+    }
+    if (shape->internal_context != 0u) {
+        if (shape->context_id != 0u || shape->generation != 0u ||
+            shape->system_device != 0u ||
+            shape->internal_context_count == 0u || shape->vm_id == 0u) {
+            return AGXW_SET_ROOT_CONTEXT_NONE;
+        }
+        if (shape->gdi_context != 0u) {
+            if (shape->gdi_device == 0u ||
+                shape->gdi_identity_matches == 0u) {
+                return AGXW_SET_ROOT_CONTEXT_NONE;
+            }
+            return AGXW_SET_ROOT_CONTEXT_GDI_INTERNAL;
+        }
+        return AGXW_SET_ROOT_CONTEXT_INTERNAL;
+    }
+    if (shape->gdi_context != 0u || shape->system_device != 0u ||
+        shape->context_id == 0u || shape->generation == 0u ||
+        shape->vm_id == 0u) {
+        return AGXW_SET_ROOT_CONTEXT_NONE;
+    }
+    return AGXW_SET_ROOT_CONTEXT_USER;
+}
+
 int agxw_context_backend_is_ready(const struct agxw_context_backend *backend)
 {
     return backend != NULL && backend->context != NULL &&

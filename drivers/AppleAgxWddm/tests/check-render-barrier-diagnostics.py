@@ -25,9 +25,9 @@ def function_body(text: str, signature: str, next_signature: str) -> str:
 
 
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 33u" in CONTRACT
-    and "sizeof(struct agxw_paging_diagnostics) == 6768" in CONTRACT,
-    "v33 ABI version/size is not pinned",
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u" in CONTRACT
+    and "sizeof(struct agxw_paging_diagnostics) == 7744" in CONTRACT,
+    "v34 ABI version/size is not pinned",
 )
 require(
     CONTRACT.index("reserved_v29_tail")

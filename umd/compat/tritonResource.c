@@ -658,6 +658,7 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
      * WRITEBACK request for scanout primaries; the resulting write-combined
      * aperture is still CPU-visible for the bounded staging copy below. */
     allocation_private.flags = AGXW_ALLOC_SHAREABLE |
+        (primary ? AGXW_ALLOC_PRIMARY : 0u) |
         (primary ? 0u : AGXW_ALLOC_WRITEBACK);
     allocation_private.align_log2 = AGXW_WDDM_LARGE_PAGE_BITS;
     if (agxw_standard_desc_pack(desc.Width, desc.Height, d3d_format,

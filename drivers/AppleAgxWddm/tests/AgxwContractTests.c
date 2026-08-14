@@ -39,10 +39,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 6768,
-          "paging diagnostics v33 is 6768 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 33,
-          "paging diagnostics version 33");
+    check(sizeof(struct agxw_paging_diagnostics) == 7744,
+          "paging diagnostics v48 is 7744 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 48,
+          "paging diagnostics version 48");
     check(offsetof(struct agxw_paging_diagnostics,
                    update_driver_protection_low) == 6040,
           "UPDATE classification diagnostics append at +6040");
@@ -121,6 +121,143 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    reserved_v33_tail) == 6764,
           "barrier terminal identity terminates v33 at +6764");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   render_tdr_generation) == 6768 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   render_tdr_fragment_work_tail) == 6788 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   render_tdr_fragment_attachment_word) == 7052 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   render_tdr_fragment_finalize_has_attachments) == 7088,
+          "rolling render/TDR v34 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   pnp_stop_attempts) == 7092 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   pnp_restart_status) == 7108 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   lifecycle_owner_polls) == 7124 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   reserved_v35_tail) == 7128 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   reserved_v35_alignment_tail) == 7132,
+          "PnP restart v35 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   hardware_completion_poll_work_requests) == 7136 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   hardware_completion_poll_work_followup) == 7152 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   hardware_completion_poll_work_last_status) == 7172 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   application_completion_drain_exits) == 7188,
+          "independent completion-poll v36 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   scheduler_dpc_request_generation) == 7192 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   scheduler_dpc_queue_false) == 7216 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   scheduler_dpc_reruns) == 7236,
+          "scheduler DPC request/ack v37 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   scheduler_dpc_retry_attempts) == 7240 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   scheduler_dpc_retry_fires) == 7252,
+          "scheduler DPC DIRQL retry v37 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   cdd_present_entries) == 7256 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   cdd_present_last_status) == 7280 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   cdd_present_diagnostic_refresh_status) == 7288 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   reserved_v38_tail) == 7292,
+          "CDD present v38 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   cdd_present_last_reject_reason) == 7296 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   cdd_present_last_multipass_offset) == 7328 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   reserved_v39_tail) == 7332,
+          "CDD admission v39 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   cdd_present_execute_stage) == 7336 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   cdd_present_execute_destination_state) == 7348 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   cdd_present_execute_destination_height) == 7372 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   cdd_present_execute_destination_resolve_status) == 7396,
+          "CDD execution v40 tail offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_flip_generation_low) == 7400 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   display_flip_dequeued_generation_low) == 7408 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   display_flip_completed_generation_low) == 7416 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   display_flip_last_status) == 7424,
+          "display flip generation/status v41 offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_get_or_map_attempts) == 7428 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   display_get_or_map_last_stage) == 7436 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   display_map_scanout_attempts) == 7440 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   display_map_scanout_last_stage) == 7448 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   reserved_v41_tail) == 7452,
+          "display map bridge v41 offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_compatibility_copy_attempts) == 7456 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   display_compatibility_copy_last_status) == 7468 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   display_compatibility_copy_last_page_index) == 7472 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   display_compatibility_copy_last_length) == 7484,
+          "display compatibility-copy v42 offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   set_root_calls) == 7488 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   set_root_last_stage) == 7500 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   set_root_context_low) == 7508 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   set_root_desired_low) == 7544 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   set_root_historical_match) == 7568 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   set_root_mapper_status) == 7580,
+          "SetRoot decision v43 offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   set_root_context_kind) == 7584 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   set_root_device_low) == 7588 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   set_root_device_high) == 7592 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   set_root_device_flags) == 7596,
+          "SetRoot wrapper identity v44 offsets");
+    check(AGXW_SET_ROOT_STAGE_ENTRY_NOT_READY == 2u &&
+              AGXW_SET_ROOT_STAGE_SUCCESS == 12u &&
+              AGXW_SET_ROOT_DETAIL_HISTORY_AMBIGUOUS == 21u &&
+              AGXW_SET_ROOT_DETAIL_SUCCESS_HISTORY == 27u,
+          "SetRoot stage/detail v43 ABI");
+    check(AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES == 5u &&
+              AGXW_DISPLAY_GET_OR_MAP_STAGE_MAP_SCANOUT == 6u &&
+              AGXW_DISPLAY_GET_OR_MAP_STAGE_COMPLETE == 7u,
+          "display GetOrMap stage ABI");
+    check(AGXW_DISPLAY_MAP_SCANOUT_STAGE_CALL == 1u &&
+              AGXW_DISPLAY_MAP_SCANOUT_STAGE_RETURNED == 2u &&
+              AGXW_DISPLAY_MAP_SCANOUT_STAGE_COMPLETE == 3u &&
+              AGXW_DISPLAY_MAP_SCANOUT_STAGE_CLEANUP_ONLY == 4u,
+          "display MapScanout stage ABI");
+    check(AGXW_DISPLAY_COMPAT_COPY_STAGE_FALLBACK_VALIDATE == 3u &&
+              AGXW_DISPLAY_COMPAT_COPY_STAGE_FALLBACK_COPY == 4u &&
+              AGXW_DISPLAY_COMPAT_COPY_STAGE_COMPLETE == 7u &&
+              AGXW_DISPLAY_COMPAT_COPY_SOURCE_FALLBACK_BACKING == 1u &&
+              AGXW_DISPLAY_COMPAT_COPY_SOURCE_APERTURE == 2u,
+          "display compatibility-copy v42 stage/source ABI");
     check(offsetof(struct agxw_paging_diagnostics,
                    hardware_completion_poll_armed) == 5792,
           "hardware completion poll diagnostics append at +5792");
@@ -263,6 +400,20 @@ static void test_standard_allocation_descriptor(void)
           "shareable standard descriptor prepared");
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == 0,
           "shareable standard descriptor accepted");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == 0,
+          "uncached shareable primary descriptor accepted");
+    allocation.flags |= AGXW_ALLOC_WRITEBACK;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "cached primary descriptor rejected");
+    allocation.flags = AGXW_ALLOC_PRIMARY;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "unowned primary descriptor rejected");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                       AGXW_ALLOC_NO_CPU_MAP;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "GPU-only primary descriptor rejected");
+    allocation.flags = AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE;
     allocation.flags &= ~(uint32_t)AGXW_ALLOC_SHAREABLE;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "non-shareable standard descriptor rejected");
@@ -642,9 +793,13 @@ static void test_submit_private(void)
     unsigned char blob[sizeof(struct agxw_submit_private) +
                        AGXW_MAX_SYNCS_PER_SUBMIT * sizeof(struct agxw_sync)];
     struct agxw_submit_private *p = (struct agxw_submit_private *)blob;
+    struct {
+        struct agxw_submit_private_v3 header;
+        struct agxw_submit_read_range ranges[2];
+    } v3;
 
     memset(&s, 0, sizeof(s));
-    s.version = AGXW_SUBMIT_PRIVATE_VERSION;
+    s.version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
     s.struct_size = (uint32_t)sizeof(s);
 
     check(agxw_submit_private_validate(&s, sizeof(s)) == 0,
@@ -664,7 +819,7 @@ static void test_submit_private(void)
     s.flags = 0;
     check(agxw_submit_private_validate(&s, sizeof(s)) == 0,
           "version 1 zero flags remain backward compatible");
-    s.version = AGXW_SUBMIT_PRIVATE_VERSION;
+    s.version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
 
     /* Contract version 1 must refuse input syncs rather than drop them. */
     s.in_sync_count = 1;
@@ -691,6 +846,37 @@ static void test_submit_private(void)
     p->out_sync_count = 0xFFFFFFFFu;
     check(agxw_submit_private_validate(p, (uint32_t)sizeof(blob)) == -1,
           "a sync count that would overflow 32-bit arithmetic is rejected");
+
+    memset(&v3, 0, sizeof(v3));
+    v3.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION;
+    v3.header.base.struct_size = (uint32_t)sizeof(v3.header);
+    v3.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE;
+    v3.header.read_range_count = 2u;
+    v3.ranges[0].gpu_va = UINT64_C(0x1500000000);
+    v3.ranges[0].length = UINT64_C(0x4000);
+    v3.ranges[1].gpu_va = UINT64_C(0x1500010000);
+    v3.ranges[1].length = UINT64_C(0x10000);
+    check(agxw_submit_private_validate(
+              &v3.header.base, (uint32_t)sizeof(v3)) == 0,
+          "version 3 canonical complete CPU read set accepted");
+    v3.header.base.flags = 0u;
+    check(agxw_submit_private_validate(
+              &v3.header.base, (uint32_t)sizeof(v3)) == -1,
+          "version 3 missing read-set completeness fails closed");
+    v3.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE;
+    v3.ranges[1].gpu_va = v3.ranges[0].gpu_va + 0x2000u;
+    check(agxw_submit_private_validate(
+              &v3.header.base, (uint32_t)sizeof(v3)) == -1,
+          "version 3 overlapping ranges rejected");
+    v3.ranges[1].gpu_va = UINT64_C(0x1500010000);
+    v3.header.read_range_count = AGXW_MAX_READ_RANGES_PER_SUBMIT + 1u;
+    check(agxw_submit_private_validate(
+              &v3.header.base, (uint32_t)sizeof(v3)) == -1,
+          "version 3 range count is bounded");
+    v3.header.read_range_count = 2u;
+    check(agxw_submit_private_validate(
+              &v3.header.base, (uint32_t)sizeof(v3) - 1u) == -1,
+          "version 3 truncated range vector rejected");
 }
 
 static void test_escape(void)

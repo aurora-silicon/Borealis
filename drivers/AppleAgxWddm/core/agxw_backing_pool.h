@@ -1,0 +1,105 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef AGXW_BACKING_POOL_H
+#define AGXW_BACKING_POOL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+/* Authenticated GPU backing-pool handoff ("AGBP"), ABI v1.  These values
+ * intentionally match m1n1/src/gpu_backing_pool_abi.h and Project Mu's
+ * IndustryStandard/GpuBackingPool.h. */
+#define AGXW_BACKING_POOL_V1_SIGNATURE UINT32_C(0x50424741)
+#define AGXW_BACKING_POOL_V1_VERSION 1u
+#define AGXW_BACKING_POOL_V1_STRUCT_SIZE 128u
+#define AGXW_BACKING_POOL_V1_PAGE_SHIFT 14u
+#define AGXW_BACKING_POOL_V1_PAGE_SIZE UINT64_C(0x4000)
+#define AGXW_BACKING_POOL_V1_HEADER_SIZE AGXW_BACKING_POOL_V1_PAGE_SIZE
+#define AGXW_BACKING_POOL_V1_DATA_SIZE UINT64_C(0x40000000)
+#define AGXW_BACKING_POOL_V1_RESERVATION_SIZE \
+    (AGXW_BACKING_POOL_V1_HEADER_SIZE + AGXW_BACKING_POOL_V1_DATA_SIZE)
+#define AGXW_BACKING_POOL_V1_PAGE_COUNT 65536u
+
+#define AGXW_BACKING_POOL_V1_FLAG_RESERVED (UINT32_C(1) << 0)
+#define AGXW_BACKING_POOL_V1_FLAG_INSTALLED (UINT32_C(1) << 1)
+#define AGXW_BACKING_POOL_V1_FLAG_HEADER_SEALED (UINT32_C(1) << 2)
+#define AGXW_BACKING_POOL_V1_FLAG_ZERO_ON_LEASE (UINT32_C(1) << 3)
+#define AGXW_BACKING_POOL_V1_FLAG_TAIL_SHRUNK (UINT32_C(1) << 4)
+#define AGXW_BACKING_POOL_V1_FLAG_GPU_INITDATA_PRESENT (UINT32_C(1) << 5)
+#define AGXW_BACKING_POOL_V1_FLAG_WIRELESS_PRESENT (UINT32_C(1) << 6)
+#define AGXW_BACKING_POOL_V1_KNOWN_FLAGS ((UINT32_C(1) << 7) - 1u)
+#define AGXW_BACKING_POOL_V1_REQUIRED_FLAGS \
+    (AGXW_BACKING_POOL_V1_FLAG_RESERVED | \
+     AGXW_BACKING_POOL_V1_FLAG_INSTALLED | \
+     AGXW_BACKING_POOL_V1_FLAG_HEADER_SEALED | \
+     AGXW_BACKING_POOL_V1_FLAG_ZERO_ON_LEASE | \
+     AGXW_BACKING_POOL_V1_FLAG_TAIL_SHRUNK)
+
+#pragma pack(push, 1)
+struct agxw_backing_pool_v1 {
+    uint32_t signature;
+    uint16_t version;
+    uint16_t structure_size;
+    uint32_t flags;
+    uint32_t header_crc32;
+    uint64_t reservation_base;
+    uint64_t reservation_size;
+    uint64_t data_base;
+    uint64_t data_size;
+    uint64_t guest_memory_base;
+    uint64_t original_guest_top;
+    uint64_t physical_memory_top;
+    uint32_t page_shift;
+    uint32_t page_count;
+    uint32_t chip_id;
+    uint16_t gpu_generation;
+    uint8_t gpu_variant;
+    uint8_t reserved0;
+    uint64_t gpu_initdata_base;
+    uint64_t gpu_initdata_size;
+    uint64_t wireless_base;
+    uint64_t wireless_size;
+    uint64_t reserved1;
+};
+#pragma pack(pop)
+
+_Static_assert(sizeof(struct agxw_backing_pool_v1) ==
+                   AGXW_BACKING_POOL_V1_STRUCT_SIZE,
+               "AGBP v1 ABI size");
+_Static_assert(AGXW_BACKING_POOL_V1_DATA_SIZE ==
+                   ((uint64_t)AGXW_BACKING_POOL_V1_PAGE_COUNT <<
+                    AGXW_BACKING_POOL_V1_PAGE_SHIFT),
+               "AGBP v1 native-page geometry");
+
+enum agxw_backing_pool_status {
+    AGXW_BACKING_POOL_OK = 0,
+    AGXW_BACKING_POOL_ERR_ARGUMENT = -1,
+    AGXW_BACKING_POOL_ERR_RESOURCE = -2,
+    AGXW_BACKING_POOL_ERR_HEADER = -3,
+    AGXW_BACKING_POOL_ERR_FLAGS = -4,
+    AGXW_BACKING_POOL_ERR_IDENTITY = -5,
+    AGXW_BACKING_POOL_ERR_GEOMETRY = -6,
+    AGXW_BACKING_POOL_ERR_HANDOFF_RANGE = -7,
+    AGXW_BACKING_POOL_ERR_CRC = -8,
+    AGXW_BACKING_POOL_ERR_TRAILING = -9,
+};
+
+uint32_t agxw_backing_pool_crc32(const void *data, size_t length);
+
+/* Validate the complete 16-KiB header page, not merely its first 128 bytes.
+ * The output is written only on success. */
+int agxw_backing_pool_v1_validate(
+    const void *header_page,
+    size_t header_page_size,
+    uint64_t resource_base,
+    uint64_t resource_size,
+    struct agxw_backing_pool_v1 *out_header);
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif /* AGXW_BACKING_POOL_H */

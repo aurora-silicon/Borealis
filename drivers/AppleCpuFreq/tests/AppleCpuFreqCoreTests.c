@@ -323,6 +323,177 @@ static void test_t600x_pstate_encode_and_cluster_consistency(void)
     }
 }
 
+/*
+ * t6020 tables, frequency readback, and governor. The register fixtures are
+ * LIVE values captured from a J414s on 2026-08-14 over the m1n1 HV proxy:
+ *   ECPU0 CLUSTER_PSTATE 0x400105, STATUS 0xa5, PLL_FACTOR 0x014e0001
+ *   PCPU0 CLUSTER_PSTATE 0x400101, STATUS 0x21, PLL_FACTOR 0x00ea0003
+ * with independently measured clocks of 2004 MHz (E) and 702 MHz (P).
+ */
+
+static void test_t6020_status_and_pll_decode(void)
+{
+    check(ntasi_cpufreq_status_cur_pstate(0xa5ull) == 5, "live E STATUS -> p-state 5");
+    check(ntasi_cpufreq_status_cur_pstate(0x21ull) == 1, "live P STATUS -> p-state 1");
+    check(ntasi_cpufreq_pll_khz(0x014e0001ull) == 2004000u, "live E PLL -> 2004 MHz");
+    check(ntasi_cpufreq_pll_khz(0x00ea0003ull) == 702000u, "live P PLL -> 702 MHz");
+    check(ntasi_cpufreq_pll_khz(0x0000ffffull) == 0u, "saturated div refused");
+}
+
+static void test_t6020_tables(void)
+{
+    const struct ntasi_cpufreq_chip_desc *chip = &ntasi_cpufreq_chip_t6020;
+    const struct ntasi_cpufreq_cluster_desc *e;
+    const struct ntasi_cpufreq_cluster_desc *p0;
+    const struct ntasi_cpufreq_cluster_desc *p1;
+
+    check(chip->cluster_count == 3, "t6020 has three clusters");
+    check(chip->params == &ntasi_cpufreq_params_single, "t6020 is GEN_SINGLE");
+    e = &chip->clusters[0];
+    p0 = &chip->clusters[1];
+    p1 = &chip->clusters[2];
+
+    /* MADT logical UIDs: CPU0-3 Blizzard, CPU4-6 Avalanche0, CPU7-9
+     * Avalanche1 (T6020J414sTopology.h). */
+    check(e->cpu_first == 0 && e->cpu_count == 4, "E cluster CPUs 0-3");
+    check(p0->cpu_first == 4 && p0->cpu_count == 3, "P0 cluster CPUs 4-6");
+    check(p1->cpu_first == 7 && p1->cpu_count == 3, "P1 cluster CPUs 7-9");
+
+    /* Blizzard: DT blizzard_opp levels 2..7; the live cur_ps=5 <-> 2004 MHz
+     * pair pins the level offset. */
+    check(e->opp_count == 6 && e->pstate_min == 2 && e->pstate_max == 7,
+          "E table levels 2..7");
+    check(ntasi_cpufreq_mhz_for_pstate(e, 2) == 912, "E p2 = 912");
+    check(ntasi_cpufreq_mhz_for_pstate(e, 5) == 2004, "E p5 = 2004 (live)");
+    check(ntasi_cpufreq_mhz_for_pstate(e, 7) == 2424, "E p7 = 2424");
+    check(ntasi_cpufreq_mhz_for_pstate(e, 1) == 0, "E p1 not in table");
+
+    /* Avalanche: DT avalanche_opp levels 1..17. */
+    check(p0->opp_count == 17 && p0->pstate_min == 1 && p0->pstate_max == 17,
+          "P table levels 1..17");
+    check(ntasi_cpufreq_mhz_for_pstate(p0, 1) == 702, "P p1 = 702 (live)");
+    check(ntasi_cpufreq_mhz_for_pstate(p0, 17) == 3504, "P p17 = 3504");
+    check(p0->opps == p1->opps, "both P clusters share one table");
+
+    check(ntasi_cpufreq_pstate_for_mhz(p0, 702) == 1, "702 -> p1");
+    check(ntasi_cpufreq_pstate_for_mhz(p0, 703) == 2, "703 -> p2");
+    check(ntasi_cpufreq_pstate_for_mhz(p0, 3504) == 17, "3504 -> p17");
+    check(ntasi_cpufreq_pstate_for_mhz(p0, 9999) == 17, "over-ask clamps to max");
+    check(ntasi_cpufreq_pstate_for_mhz(p0, 0) == 1, "zero-ask floors to min");
+}
+
+static void test_t6020_live_encode(void)
+{
+    uint64_t out = 0;
+
+    /* Live P-cluster register 0x400101 (UNK_M2 | bit8 | p-state 1) moved to
+     * p-state 17: everything but DESIRED1 preserved, SET forced on. */
+    check(ntasi_cpufreq_pstate_encode(&ntasi_cpufreq_params_single, 0x400101ull,
+                                      17, 18, &out) == NTASI_CPUFREQ_OK,
+          "encode live P reg");
+    check(out == 0x02400111ull, "live P reg -> SET | preserved | p17");
+
+    /* Live E register already at p-state 5: no switch needed. */
+    check(!ntasi_cpufreq_pstate_needs_switch(&ntasi_cpufreq_params_single,
+                                             0x400105ull, 5),
+          "live E reg needs no switch at p5");
+    check(ntasi_cpufreq_pstate_needs_switch(&ntasi_cpufreq_params_single,
+                                            0x400105ull, 7),
+          "live E reg needs switch to p7");
+}
+
+static void test_governor_static_modes(void)
+{
+    const struct ntasi_cpufreq_cluster_desc *p =
+        &ntasi_cpufreq_chip_t6020.clusters[1];
+    struct ntasi_cpufreq_gov_config cfg = {
+        .governor = NTASI_CPUFREQ_GOV_PERFORMANCE,
+        .headroom_pct = 125,
+        .saturation_pct = 90,
+        .down_hysteresis = 3,
+        .pstate_min = 1,
+        .pstate_max = 17,
+    };
+    struct ntasi_cpufreq_gov_state state = {0, 0};
+
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 1, 0) == 17,
+          "performance pins max");
+    cfg.governor = NTASI_CPUFREQ_GOV_POWERSAVE;
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 17, 100) == 1,
+          "powersave pins min");
+    cfg.governor = NTASI_CPUFREQ_GOV_USERSPACE;
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 9, 100) == 9,
+          "userspace holds the set p-state");
+
+    /* Clamps intersect the table range. */
+    cfg.governor = NTASI_CPUFREQ_GOV_PERFORMANCE;
+    cfg.pstate_max = 12;
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 1, 0) == 12,
+          "performance respects max clamp");
+    cfg.pstate_max = 17;
+    cfg.pstate_min = 4;
+    cfg.governor = NTASI_CPUFREQ_GOV_POWERSAVE;
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 17, 0) == 4,
+          "powersave respects min clamp");
+}
+
+static void test_governor_ondemand(void)
+{
+    const struct ntasi_cpufreq_cluster_desc *p =
+        &ntasi_cpufreq_chip_t6020.clusters[1];
+    struct ntasi_cpufreq_gov_config cfg = {
+        .governor = NTASI_CPUFREQ_GOV_ONDEMAND,
+        .headroom_pct = 125,
+        .saturation_pct = 90,
+        .down_hysteresis = 3,
+        .pstate_min = 1,
+        .pstate_max = 17,
+    };
+    struct ntasi_cpufreq_gov_state state = {0, 0};
+
+    /* Saturated at the floor: jump straight to the ceiling, immediately --
+     * the exact "pegged P-core at 702 MHz" case this driver exists for. */
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 1, 100) == 17,
+          "pegged at floor -> ceiling in one tick");
+
+    /* Proportional region: p17 (3504 MHz) at 50% busy with 1.25 headroom
+     * wants 2190 MHz -> p7 (2208), but only after down_hysteresis
+     * consecutive lower verdicts. */
+    state.down_ticks = 0;
+    state.pending_down_pstate = 0;
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 17, 50) == 17,
+          "downshift tick 1 held");
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 17, 50) == 17,
+          "downshift tick 2 held");
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 17, 50) == 7,
+          "downshift lands on tick 3");
+
+    /* A busier sample inside the hysteresis window raises the pending
+     * downshift target (highest-of-window rule). */
+    state.down_ticks = 0;
+    state.pending_down_pstate = 0;
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 17, 20) == 17,
+          "deep downshift tick 1 held");
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 17, 70) == 17,
+          "busier tick 2 held");
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 17, 70) == 13,
+          "window downshift takes the busier verdict (3066 MHz -> p13)");
+
+    /* Upshift is immediate and clears pending downshift state. */
+    state.down_ticks = 0;
+    state.pending_down_pstate = 0;
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 1, 50) == 1,
+          "50% at floor holds (439 MHz ask floors to p1)");
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 1, 85) == 2,
+          "85% at floor steps up immediately");
+    check(state.down_ticks == 0, "upshift resets hysteresis");
+
+    /* Unknown current p-state (firmware state outside the table) recovers by
+     * scaling from the table floor instead of misbehaving. */
+    check(ntasi_cpufreq_governor_target(p, &cfg, &state, 0, 50) == 1,
+          "untabled current p-state recovers to floor");
+}
+
 int main(void)
 {
     test_register_constants();
@@ -337,6 +508,11 @@ int main(void)
     test_busy_predicates();
     test_bounds_rejection();
     test_t600x_pstate_encode_and_cluster_consistency();
+    test_t6020_status_and_pll_decode();
+    test_t6020_tables();
+    test_t6020_live_encode();
+    test_governor_static_modes();
+    test_governor_ondemand();
     printf("apple-cpufreq: cluster P-state register contract passed\n");
     return 0;
 }

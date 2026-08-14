@@ -52,7 +52,7 @@ tokens = (
     "InterlockedCompareExchange(&adapter->PagingPoisoned",
     "AgxwResolveSubmitContextLocked(",
     "NTASI_AGX_RESOURCE_TTBS",
-    "AgxwQueueQueryPriorEventsLocked(",
+    "AgxwSubmitWaitForPriorEventsRetirementLocked(",
     "agxw_dma_fetch_command(",
     "agxw_submit_preflight_build(",
     "ntasi_agx_submission_memory_plan_build(",
@@ -64,13 +64,20 @@ ddi = SUBMIT[SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(") :]
 ordered = (
     "ExAcquirePushLockExclusive(&adapter->DeviceLock)",
     "AgxwResolveSubmitContextLocked(",
-    "AgxwQueueQueryPriorEventsLocked(",
+    "AgxwSubmitWaitForPriorEventsRetirementLocked(",
     "agxw_dma_fetch_command(",
     "agxw_submit_preflight_build(",
     "ntasi_agx_submission_memory_plan_build(",
 )
 positions = [ddi.index(token) for token in ordered]
 require(positions == sorted(positions), "submit operations escape DeviceLock order")
+require(
+    "AgxwQueueQueryPriorEventsLocked(" in SUBMIT[
+        SUBMIT.index("static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(") :
+        SUBMIT.index("\nstatic ", SUBMIT.index("static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(") + 1)
+    ],
+    "bounded preflight wait must refresh the prior-event snapshot",
+)
 require(
     "AgxwQueueMarkFirmwareObserved(" in SUBMIT
     and "ntasi_agx_queue_prepare(" not in SUBMIT,
@@ -80,11 +87,54 @@ ddi_returns = re.findall(r"\breturn\s+([^;]+);", ddi)
 require(
     ddi_returns == [
         "STATUS_SUCCESS",
+        "STATUS_SUCCESS",
         "STATUS_INVALID_PARAMETER",
         "STATUS_SUCCESS",
         "STATUS_INVALID_PARAMETER",
     ],
     f"SubmitCommandVirtual exposes forbidden returns: {ddi_returns}",
+)
+require(
+    ddi.index("AgxwSubmitCddPresentPacket(")
+        < ddi.index("AgxwSubmitSchedulerPacket(")
+        < ddi.index("AgxwSubmitArgumentsValidate("),
+    "GDI Present reaches the ordinary GPUVA validator",
+)
+cdd_dispatch = ddi[
+    ddi.index("status = AgxwSubmitCddPresentPacket(") :
+    ddi.index("status = AgxwSubmitSchedulerPacket(")
+]
+require(
+    "AgxwCompletionEnqueueImmediateFence(" in SUBMIT[
+        SUBMIT.index("static NTSTATUS AgxwSubmitCddPresentPacket(") :
+        SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
+    ]
+    and "return STATUS_SUCCESS;" in cdd_dispatch
+    and "return STATUS_INVALID_PARAMETER;" not in cdd_dispatch,
+    "handled GDI Present can leak a 0x119/arg1=2 submit error",
+)
+require(
+    "if (!NT_SUCCESS(status) && adapter != NULL)" in cdd_dispatch
+    and "&adapter->CompletionPoisoned" in cdd_dispatch
+    and "&adapter->MailboxPoisoned" in cdd_dispatch,
+    "CDD terminal queue failure neither poisons nor returns safely",
+)
+cdd_helper = SUBMIT[
+    SUBMIT.index("static NTSTATUS AgxwSubmitCddPresentPacket(") :
+    SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
+]
+require(
+    "Submit->DmaBufferUmdPrivateDataSize ==\n                    sizeof(AGXW_CDD_DMA_PRIVATE)" in cdd_helper
+    and "Adapter, Submit->SubmissionFenceId, FALSE" in cdd_helper
+    and "dropped frame, not evidence of a GPU MMU/engine fault" in cdd_helper,
+    ".304 GDI private shape or CPU-only nonfault terminal regressed",
+)
+require(
+    "!Submit->Flags.Present" in cdd_helper
+    and cdd_helper.index("*Handled = FALSE;")
+        < cdd_helper.index("!Submit->Flags.Present")
+        < cdd_helper.index("*Handled = TRUE;"),
+    "CDD routing intercepts a non-Present submission",
 )
 require(
     "Submit->Flags.ContextSwitch" in SUBMIT
@@ -137,8 +187,8 @@ require(
     "compute-only work can inherit render TPC backing and fail before copy",
 )
 require(
-    "memory_options.debug_disable_clustering = true;" in ddi,
-    "J414s desktop bring-up must use the bounded non-clustered render path",
+    "memory_options.debug_disable_clustering = true;" not in ddi,
+    "disproven non-clustered render override remains forced in production",
 )
 for token in (
     "AgxwQueueSubmitBackingPrepareLocked(",
@@ -190,6 +240,13 @@ require(
     "render InitBuffer/reservation/Scene/materialization order drifted",
 )
 require(
+    "#define AGXW_DEBUG_SUPPRESS_INIT_BUFFER 0" in SUBMIT
+    and ddi.count("#if AGXW_DEBUG_SUPPRESS_INIT_BUFFER") == 2
+    and "need_init_buffer = FALSE;" in ddi
+    and "actual_init_mask = 0u;" in ddi,
+    ".246 production InitBuffer restore is not applied to both reservation and materialization",
+)
+require(
     "AGXW_SUBMIT_TRANSACTION_RESERVED" in ddi
     and "AgxwSubmitScenesRollbackLocked(" in ddi,
     "pre-publication render failure cannot release reservation and Scenes",
@@ -200,9 +257,25 @@ require(
     and "ntasi_agx_publication_coordinator_rollback(" in SUBMIT
     and "ntasi_agx_publication_coordinator_consume_irreversible(" in SUBMIT
     and "ntasi_agx_transport_commit(" in SUBMIT
+    and "ntasi_agx_buffer_counter_stage(" in SUBMIT
+    and "ntasi_agx_buffer_counter_rollback(" in SUBMIT
+    and "ntasi_agx_buffer_counter_commit(" in SUBMIT
     and "ntasi_agx_notifier_threshold_raise(" in SUBMIT
     and "ntasi_agx_notifier_threshold_restore(" in SUBMIT,
     "submit does not use the proven reversible publication coordinator",
+)
+require(
+    SUBMIT.index("ntasi_agx_buffer_counter_stage(")
+        < SUBMIT.index("ntasi_agx_transport_commit(")
+    and SUBMIT.index("ntasi_agx_buffer_counter_commit(")
+        > SUBMIT.index("*Irreversible = ntasi_agx_transport_is_irreversible(")
+    and "Transaction->materialized.render_count != 0u" in SUBMIT
+    and "AgxwQueuePublicationBufferCounterFlushLocked(" in SUBMIT
+    and "current > UINT32_MAX - render_count" in (
+        ROOT.parent / "AppleAgxGpu" / "cores" / "agx-cmdstream-core" /
+        "agx_buffer_backing.c"
+    ).read_text(encoding="utf-8"),
+    "persistent TVB generation is not staged exactly once before visibility",
 )
 require(
     "AGXW_SUBMIT_ASC_RETRY_BUDGET_100NS" in SUBMIT
@@ -246,10 +319,12 @@ require(
     and "AgxwResolveGpuReadbackCpuSpanLocked(" in retained_read
     and "MmCopyMemory(" not in retained_read
     and "AgxwSubmitResolveRetainedPhysical(" in payload_read
-    and "MmCopyMemory(" in payload_read
-    and "MM_COPY_MEMORY_PHYSICAL" in payload_read
+    and "MmCopyMemory(" not in payload_read
+    and "MmMapLockedPagesSpecifyCache(" in payload_read
+    and "KeFlushIoBuffers(mdl, FALSE, TRUE)" in payload_read
+    and "MmUnmapLockedPages(mapped_address, mdl)" in payload_read
     and payload_read.index("AgxwSubmitResolveRetainedPhysical(")
-        < payload_read.index("MmCopyMemory(")
+        < payload_read.index("MmMapLockedPagesSpecifyCache(")
     and "AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT" in payload_read
     and "KeGetCurrentIrql() > APC_LEVEL" in payload_read
     and "return AgxwSubmitResolveRetainedPhysical(" in table_read
@@ -258,7 +333,7 @@ require(
 )
 require(
     "POOL_FLAG_NON_PAGED, cmdbuf_capacity, AGXW_SUBMIT_CMDBUF_TAG" in ddi,
-    "MmCopyMemory DMA destination is not guaranteed nonpaged",
+    "DMA destination scratch is not guaranteed nonpaged",
 )
 require(
     "AgxwQueueSubmitTransactionFailIrreversibleLocked(" in QUEUE
@@ -306,16 +381,15 @@ require(
     "device teardown does not release its per-VM submission heap",
 )
 
-# The first hardware A/B after the fragment hang intentionally restores the
-# proven 0.13.0.83 firmware microsequence shape without weakening WDDM memory
-# ownership.  Pin both halves: plan attachments still drive UAT validation and
-# exact shadow writeback, while only the fragment work serializer receives an
-# immutable empty attachment set.  A global plan mutation would make a passing
-# render corrupt fragmented outputs and is therefore forbidden.
+# The serializer retains an isolated diagnostic attachment-suppression seam,
+# but production WDDM must pass the exact current Honeykrisp attachment set.
+# Both suppression and non-clustered A/Bs consumed the full fragment ring and
+# failed to terminalize, so forcing either would confound the scene/lifetime
+# evidence collected by v34.
 require(
     "uint8_t suppress_fragment_attachments;" in MATERIALIZE_HEADER
-    and "resources.suppress_fragment_attachments = 1u;" in QUEUE,
-    "WDDM does not explicitly select the fragment-attachment compatibility A/B",
+    and "resources.suppress_fragment_attachments = 1u;" not in QUEUE,
+    "WDDM still forces the disproven fragment-attachment compatibility A/B",
 )
 fragment_materialize = MATERIALIZE[
     MATERIALIZE.index("static int process_render(") :
@@ -332,13 +406,9 @@ require(
     "compatibility A/B is not isolated to the serialized fragment attachment table",
 )
 require(
-    "preflight->plan.commands" not in QUEUE[
-        QUEUE.index("resources.suppress_fragment_attachments = 1u;") :
-        QUEUE.index("agxw_submit_transaction_materialize(")
-    ]
-    and ddi.index("AgxwSubmitRetainAttachmentsWritebackLocked(") <
+    ddi.index("AgxwSubmitRetainAttachmentsWritebackLocked(") <
         ddi.index("AgxwQueueSubmitTransactionMaterializeLocked("),
-    "fragment attachment suppression mutates or bypasses the retained write set",
+    "fragment attachments do not retain their exact completion write set",
 )
 require(
     "SubmitRenderFragmentAttachmentCount" in SUBMIT
@@ -403,7 +473,15 @@ for label in (
     '"eot_code"',
     '"eot_pbe"',
     '"eot_pbe_target"',
+    '"bg_source_shadow"',
 ):
     require(label in PROBE, f"memory probe omits render block role {label}")
+
+for token in (
+    "AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(",
+    "Adapter, physical, words, &words[16],",
+    "16u * sizeof(uint32_t), &source_physical",
+):
+    require(token in SUBMIT, f"missing exact source/shadow discriminator: {token}")
 
 print("check-submit-ddi: PASS")

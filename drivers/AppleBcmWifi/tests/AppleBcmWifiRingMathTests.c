@@ -109,6 +109,63 @@ TestDegenerateInputsDoNotCrash(void)
     AppleBcmWifiRingCompleteRead(NULL, 1);
 }
 
+/*
+ * The host-memory (DMA) index buffer layout must reproduce
+ * brcmf_pcie_init_ringbuffers()'s accumulation exactly (pcie.c:1437-1466):
+ * h2d_w at 0, h2d_r at S*sz, d2h_w at 2*S*sz, d2h_r at 2*S*sz + C*sz,
+ * total (S + C) * sz * 2 == the bufsz of pcie.c:1413-1414.
+ */
+static void
+TestDmaIndexLayoutMatchesReference(void)
+{
+    struct apple_bcm_wifi_dma_index_layout layout;
+
+    /* The measured geometry class: BCM4388-scale ring counts with the
+     * 4-byte indices the live firmware advertises (flags 0x78010007:
+     * bit16 SET, bit20 SHARED_DMA_2B_IDX clear). */
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(40, 5, 4, &layout) == 1,
+          "the 40/5/4 layout computes");
+    CHECK(layout.h2d_write_offset == 0u, "h2d_w array starts the buffer");
+    CHECK(layout.h2d_read_offset == 160u, "h2d_r at S*sz == 40*4");
+    CHECK(layout.d2h_write_offset == 320u, "d2h_w at 2*S*sz");
+    CHECK(layout.d2h_read_offset == 340u, "d2h_r at 2*S*sz + C*sz");
+    CHECK(layout.total_size == 360u,
+          "total == (S + C) * sz * 2, the reference bufsz");
+    CHECK(layout.index_size == 4u, "index size carried through");
+
+    /* The 2-byte variant (SHARED_DMA_2B_IDX set). */
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(3, 3, 2, &layout) == 1,
+          "the minimal 3/3/2 layout computes");
+    CHECK(layout.h2d_read_offset == 6u && layout.d2h_write_offset == 12u &&
+              layout.d2h_read_offset == 18u && layout.total_size == 24u,
+          "2-byte stride accumulates per the reference");
+
+    /* The common-ring slots (class index * sz within each array) and the
+     * first flow ring's slot (class index == H2D common count) must all
+     * land inside the buffer -- the accessor's bounds check depends on it. */
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(40, 5, 4, &layout) == 1,
+          "recompute for the slot-bounds check");
+    CHECK(layout.h2d_write_offset + 2u * 4u + 2u <= layout.total_size &&
+              layout.d2h_read_offset + 2u * 4u + 2u <= layout.total_size,
+          "every common-ring slot and the flow-ring slot fit the buffer");
+
+    /* Refusals: bad index size, zero counts, and counts beyond the bound. */
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(40, 5, 0, &layout) == 0,
+          "index size 0 (TCM mode) is not a DMA layout");
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(40, 5, 3, &layout) == 0,
+          "index size 3 refused");
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(0, 5, 4, &layout) == 0,
+          "zero submission rings refused");
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(40, 0, 4, &layout) == 0,
+          "zero completion rings refused");
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(1025, 5, 4, &layout) == 0,
+          "submission count beyond 1024 refused");
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(40, 1025, 4, &layout) == 0,
+          "completion count beyond 1024 refused");
+    CHECK(AppleBcmWifiComputeDmaIndexLayout(40, 5, 4, NULL) == 0,
+          "NULL out refused");
+}
+
 int
 main(void)
 {
@@ -116,6 +173,7 @@ main(void)
     TestReadSideAndCompleteRead();
     TestCompleteReadWraps();
     TestDegenerateInputsDoNotCrash();
+    TestDmaIndexLayoutMatchesReference();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

@@ -18,12 +18,17 @@
 #define AGXW_PAGING_DIAGNOSTICS_TAG 'DPWA'
 #define AGXW_DMA_STOP_POLL_LIMIT 2000u
 #define AGXW_DMA_STOP_POLL_STALL_US 50u
+#define AGXW_SCHEDULER_DPC_MAX_PASSES 2u
+#define AGXW_ARM64_CNTPCT_EL0 ARM64_SYSREG(3, 3, 14, 0, 1)
 
 _Static_assert(AGXW_HW_STAGE_COUNT == AGXW_FULL_START_STAGE_COUNT,
                "FULL-start telemetry stage table drift");
 
-static BOOLEAN AgxwQuiesceGpuDmaFailStop(PAGXW_ADAPTER Adapter);
+static BOOLEAN AgxwQuiesceGpuDmaFailStop(
+    PAGXW_ADAPTER Adapter, BOOLEAN RetainPagingTerminals);
+static uint32_t AgxwTdrTransientOwnerMask(PAGXW_ADAPTER Adapter);
 static NTSTATUS AgxwTryInPlaceTdrRecovery(PAGXW_ADAPTER Adapter);
+static VOID AgxwPersistTdrPagingDiagnostics(PAGXW_ADAPTER Adapter);
 
 static BOOLEAN AgxwMailboxRingPush(PAGXW_ADAPTER Adapter,
                                    const struct ntasi_asc_message *Message)
@@ -276,6 +281,7 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     AgxwCompletionInitializeDeferred(adapter);
     agxw_completion_store_init(&adapter->CompletionStore);
     agxw_hardware_state_init(&adapter->HardwareState);
+    agxw_lifecycle_init(&adapter->Lifecycle);
     agxw_vm_table_init(&adapter->VmTable);
     agxw_context_table_init(&adapter->ContextTable);
     status = AgxwInitializePagingState(adapter);
@@ -347,6 +353,409 @@ static NTSTATUS AgxwHardwareStatusToNtStatus(
     }
 }
 
+static BOOLEAN AgxwLifecycleHasRetainedOwnership(
+    const PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return FALSE;
+    return Adapter->HardwareState.acquired_mask != 0u ||
+           Adapter->DisplayStarted || Adapter->Display.Started ||
+           Adapter->Display.DcpTakeoverActive ||
+           Adapter->Display.PostDisplayOwned ||
+           Adapter->Display.InheritedFallbackActive ||
+           Adapter->Display.DcpPlatform.Present;
+}
+
+static BOOLEAN AgxwDisplayHasRetainedOwnership(
+    const PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL &&
+           (Adapter->Display.Started ||
+            Adapter->Display.DcpTakeoverActive ||
+            Adapter->Display.PostDisplayOwned ||
+            Adapter->Display.InheritedFallbackActive ||
+            Adapter->Display.DcpPlatform.Present);
+}
+
+static VOID AgxwLifecycleRecordStartFailure(
+    PAGXW_ADAPTER Adapter, NTSTATUS Status)
+{
+    uint32_t retained;
+
+    if (Adapter == NULL)
+        return;
+    retained = AgxwLifecycleHasRetainedOwnership(Adapter) ? 1u : 0u;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    (VOID)agxw_lifecycle_start_failed(
+        &Adapter->Lifecycle, (int32_t)Status, retained);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus, (LONG)Status);
+}
+
+/* Undo a FULL StartDevice attempt without lying about retained ownership.
+ * AppleDisplay and agxw_hardware_stop both retain the exact failing release
+ * stage for a later RemoveDevice retry.  The public adapter stays closed
+ * whenever either half still owns hardware. */
+static NTSTATUS AgxwRollbackFailedFullStart(
+    PAGXW_ADAPTER Adapter, NTSTATUS PrimaryStatus,
+    BOOLEAN DisplayStartAttempted)
+{
+    NTSTATUS displayStatus = STATUS_SUCCESS;
+    NTSTATUS hardwareStatus = STATUS_SUCCESS;
+    int stopResult = AGXW_HW_OK;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Adapter->Started = FALSE;
+    Adapter->Stopping = TRUE;
+    (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
+    KeMemoryBarrier();
+
+    if (DisplayStartAttempted) {
+        DXGK_DISPLAY_INFORMATION displayInfo;
+
+        RtlZeroMemory(&displayInfo, sizeof(displayInfo));
+        displayStatus =
+            AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
+                &Adapter->Display, APPLE_DISPLAY_VIDPN_TARGET_ID,
+                &displayInfo);
+    }
+    if (Adapter->HardwareState.acquired_mask != 0u) {
+        stopResult = agxw_hardware_stop(&Adapter->HardwareState,
+                                        &Adapter->HardwareOps);
+        if (stopResult != AGXW_HW_OK) {
+            hardwareStatus = AgxwHardwareStatusToNtStatus(
+                stopResult, &Adapter->HardwareState);
+        }
+    }
+
+    Adapter->DisplayStarted =
+        AgxwDisplayHasRetainedOwnership(Adapter);
+    Adapter->HardwarePrepared =
+        Adapter->HardwareState.acquired_mask != 0u;
+    Adapter->FirmwareBooted = FALSE;
+    Adapter->Stopping = FALSE;
+    if (!NT_SUCCESS(displayStatus))
+        PrimaryStatus = displayStatus;
+    if (!NT_SUCCESS(hardwareStatus))
+        PrimaryStatus = hardwareStatus;
+    AgxwLifecycleRecordStartFailure(Adapter, PrimaryStatus);
+    return PrimaryStatus;
+}
+
+static NTSTATUS AgxwPnpRtkitStatus(int Result)
+{
+    switch (Result) {
+    case NTASI_RTKIT_RUNTIME_OK:
+        return STATUS_SUCCESS;
+    case NTASI_RTKIT_RUNTIME_ERR_TIMEOUT:
+        return STATUS_IO_TIMEOUT;
+    case NTASI_RTKIT_RUNTIME_ERR_VERSION:
+        return STATUS_REVISION_MISMATCH;
+    case NTASI_RTKIT_RUNTIME_ERR_BUFFER:
+        return STATUS_INSUFFICIENT_RESOURCES;
+    case NTASI_RTKIT_RUNTIME_ERR_PROTOCOL:
+    case NTASI_RTKIT_RUNTIME_ERR_CRASHED:
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    default:
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+}
+
+/* Stop the PnP firmware lifetime at RTKit's documented sleep boundary.
+ *
+ * This is deliberately separate from AgxwQuiesceGpuDmaFailStop().  RTKit
+ * first receives and acknowledges AP=QUIESCED and IOP=SLEEP; only then does
+ * ntasi_rtkit_runtime_sleep() clear ASC CPU_CONTROL.START.  The embedded ASC
+ * transport, RTKit system buffers, initdata, queue graph and every firmware-
+ * owned word remain byte-for-byte retained.  A later PnP wake can therefore
+ * resume the exact firmware PC/state.  TDR's raw fail-stop is not such a
+ * contract and must never be upgraded into this state after the fact. */
+static NTSTATUS AgxwSleepPnpRetainedFirmware(PAGXW_ADAPTER Adapter)
+{
+    uint32_t attempt;
+    uint32_t ownerMask;
+    NTSTATUS status;
+    int result;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->PowerDomainsAcquired || !Adapter->GpuPower.active ||
+        !Adapter->GpuPower.committed || !Adapter->GpuPower.auto_enabled ||
+        Adapter->GpuPower.recovery_required ||
+        !Adapter->AscCpuStarted || !Adapter->FirmwareBooted ||
+        !Adapter->RtkitInitialized ||
+        !Adapter->RtkitTransportState.rtkit.booted ||
+        !Adapter->InitdataPublished ||
+        Adapter->FirmwareState.started == 0u ||
+        Adapter->FirmwareState.recovery_required != 0u)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
+    KeMemoryBarrier();
+
+    /* Stopping and MailboxQuiescing close every producer/consumer before the
+     * synchronous power handshake owns I2A.  Do not sleep while an accepted
+     * submission publication or notification drain can still cross it. */
+    for (attempt = 0u; attempt < AGXW_DMA_STOP_POLL_LIMIT; attempt++) {
+        ownerMask = AgxwTdrTransientOwnerMask(Adapter);
+        if (ownerMask == 0u)
+            break;
+        KeStallExecutionProcessor(AGXW_DMA_STOP_POLL_STALL_US);
+    }
+    ownerMask = AgxwTdrTransientOwnerMask(Adapter);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleOwnerMask, (LONG)ownerMask);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleOwnerPolls, (LONG)attempt);
+    if (ownerMask != 0u ||
+        Adapter->MailboxRingHead != Adapter->MailboxRingTail ||
+        Adapter->ApplicationRingHead != Adapter->ApplicationRingTail ||
+        Adapter->MailboxReplayActive)
+        return STATUS_DEVICE_BUSY;
+
+    result = ntasi_rtkit_runtime_sleep(
+        &Adapter->RtkitTransportState.rtkit);
+    if (result != NTASI_RTKIT_RUNTIME_OK) {
+        /* A partially acknowledged power transition has no retryable wake
+         * contract.  Establish no-DMA, poison the retained state, and make a
+         * later Start fail closed instead of guessing at a fresh HELLO. */
+        ntasi_asc_cpu_stop(&Adapter->AscTransport);
+        Adapter->AscCpuStarted = FALSE;
+        Adapter->FirmwareBooted = FALSE;
+        Adapter->FirmwareState.recovery_required = 1u;
+        (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
+        return AgxwPnpRtkitStatus(result);
+    }
+    if (ntasi_asc_cpu_running(&Adapter->AscTransport)) {
+        Adapter->FirmwareState.recovery_required = 1u;
+        return STATUS_DEVICE_HARDWARE_ERROR;
+    }
+
+    Adapter->AscCpuStarted = FALSE;
+    Adapter->FirmwareBooted = FALSE;
+    (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
+    (VOID)InterlockedExchange(&Adapter->TdrDeferredAbandon, 0);
+    KeMemoryBarrier();
+
+    /* Firmware can no longer DMA, so retire the old scheduler epoch without
+     * touching the retained firmware queue graph.  QueueCompletionFailAll
+     * only poisons the host submission ledger; the byte-for-byte firmware
+     * WQ/ring state remains owned by the sleeping firmware. */
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    status = AgxwCompletionAbandonAfterDmaStopLocked(Adapter, FALSE);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (!NT_SUCCESS(status)) {
+        Adapter->FirmwareState.recovery_required = 1u;
+        return status;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* Resume only an RTKit sleep produced by AgxwSleepPnpRetainedFirmware().
+ * m1n1's matching wake is ASC START followed by IOP INIT.  Keep the embedded
+ * ASC transport and its FIFO state intact, select the runtime WAKE shape, and
+ * restart only the two application endpoints advertised by the resumed
+ * RTKit handshake.  In particular this path never drains a mailbox, rewrites
+ * queue objects, clears firmware locks/magic, or republishes GPU initdata. */
+static NTSTATUS AgxwRestartPnpRetainedHardware(
+    PAGXW_ADAPTER Adapter)
+{
+    NTSTATUS status;
+    int result;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Adapter->PnpRetainedStop || !Adapter->HardwarePrepared ||
+        Adapter->HardwareState.acquired_mask == 0u ||
+        Adapter->Started || Adapter->FirmwareBooted ||
+        Adapter->AscCpuStarted ||
+        Adapter->RtkitTransportState.rtkit.booted ||
+        !Adapter->InitdataPublished ||
+        Adapter->FirmwareState.started == 0u ||
+        Adapter->FirmwareState.rtkit_booted == 0u ||
+        Adapter->FirmwareState.init_published == 0u ||
+        Adapter->FirmwareState.firmware_endpoint_started == 0u ||
+        Adapter->FirmwareState.doorbell_endpoint_started == 0u ||
+        Adapter->FirmwareState.recovery_required != 0u ||
+        InterlockedCompareExchange(
+            &Adapter->TdrDmaQuiesced, 0, 0) == 0 ||
+        InterlockedCompareExchange(
+            &Adapter->TdrDeferredAbandon, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &Adapter->AcceptedSubmissionCount, 0, 0) != 0 ||
+        InterlockedCompareExchange(
+            &Adapter->SubmissionPublicationInFlight, 0, 0) != 0) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStage,
+        AGXW_LIFECYCLE_RESTART_RETAINED);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus, (LONG)STATUS_PENDING);
+    KeMemoryBarrier();
+
+    /* The sleep ACK precedes ASC STOP, so asserting START resumes the exact
+     * retained firmware PC.  Do not reinitialize AscTransport: RTKit keeps a
+     * stable pointer to it and FIFO/mapping ownership crosses this boundary. */
+    ntasi_asc_cpu_start(&Adapter->AscTransport);
+    if (!ntasi_asc_cpu_running(&Adapter->AscTransport)) {
+        status = STATUS_DEVICE_HARDWARE_ERROR;
+        goto fail_closed;
+    }
+    Adapter->AscCpuStarted = TRUE;
+    Adapter->RtkitTransportState.rtkit.boot_mode =
+        NTASI_RTKIT_BOOT_MODE_WAKE;
+    (VOID)InterlockedExchange(&Adapter->MailboxBootPolling, 1);
+    result = ntasi_agx_rtkit_transport_boot(
+        &Adapter->RtkitTransportState);
+    (VOID)InterlockedExchange(&Adapter->MailboxBootPolling, 0);
+    status = AgxwPnpRtkitStatus(result);
+    if (!NT_SUCCESS(status))
+        goto fail_closed;
+    result = ntasi_agx_rtkit_transport_start_endpoint(
+        &Adapter->RtkitTransportState, NTASI_AGX_EP_FIRMWARE);
+    status = AgxwPnpRtkitStatus(result);
+    if (!NT_SUCCESS(status))
+        goto fail_closed;
+    result = ntasi_agx_rtkit_transport_start_endpoint(
+        &Adapter->RtkitTransportState, NTASI_AGX_EP_DOORBELL);
+    status = AgxwPnpRtkitStatus(result);
+    if (!NT_SUCCESS(status))
+        goto fail_closed;
+    Adapter->FirmwareBooted = TRUE;
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    status = AgxwQueuePublishRetainedFirmwareEpochLocked(Adapter);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (!NT_SUCCESS(status))
+        goto fail_closed;
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+
+fail_closed:
+    /* A partial wake is neither the old sleep state nor a cold firmware
+     * epoch.  Stop ASC, preserve all backing for RemoveDevice, and make every
+     * later Start refuse this poisoned contract.  Never fall through to the
+     * TDR stage-20 fresh-epoch path. */
+    if (Adapter->AscCpuStarted &&
+        Adapter->RtkitTransportState.rtkit.booted) {
+        result = ntasi_rtkit_runtime_sleep(
+            &Adapter->RtkitTransportState.rtkit);
+        if (result == NTASI_RTKIT_RUNTIME_OK) {
+            Adapter->AscCpuStarted = FALSE;
+        } else if (!NT_SUCCESS(AgxwStopRestartedAscCpu(Adapter))) {
+            status = STATUS_DEVICE_HARDWARE_ERROR;
+        }
+    } else if (!NT_SUCCESS(AgxwStopRestartedAscCpu(Adapter))) {
+        status = STATUS_DEVICE_HARDWARE_ERROR;
+    }
+    Adapter->FirmwareBooted = FALSE;
+    Adapter->FirmwareState.recovery_required = 1u;
+    (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
+    (VOID)InterlockedExchange(
+        &Adapter->PnpRestartStatus, (LONG)status);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus, (LONG)status);
+    AgxwPersistTdrPagingDiagnostics(Adapter);
+    return status;
+}
+
+/* A retained restart can fail after ASC/firmware came back but before the
+ * composite adapter was published.  Never run the normal hardware reverse
+ * transaction here: live dxgkrnl objects still own its persistent backing.
+ * Return to the same physical-stop/retained state so another PnP Start can
+ * retry the exact epoch without a reboot. */
+static NTSTATUS AgxwRollbackFailedRetainedStart(
+    PAGXW_ADAPTER Adapter, NTSTATUS PrimaryStatus,
+    BOOLEAN DisplayStartAttempted)
+{
+    NTSTATUS displayStatus = STATUS_SUCCESS;
+    BOOLEAN stopped;
+    int lifecycleResult;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Adapter->Started = FALSE;
+    Adapter->Stopping = TRUE;
+    (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
+    KeMemoryBarrier();
+
+    if (DisplayStartAttempted) {
+        DXGK_DISPLAY_INFORMATION displayInfo;
+
+        RtlZeroMemory(&displayInfo, sizeof(displayInfo));
+        displayStatus =
+            AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
+                &Adapter->Display, APPLE_DISPLAY_VIDPN_TARGET_ID,
+                &displayInfo);
+    }
+    if (Adapter->HardwareState.acquired_mask == 0u) {
+        stopped = TRUE;
+    } else if (Adapter->FirmwareBooted && Adapter->AscCpuStarted &&
+               Adapter->RtkitTransportState.rtkit.booted) {
+        stopped = NT_SUCCESS(AgxwSleepPnpRetainedFirmware(Adapter));
+    } else if (!Adapter->FirmwareBooted && !Adapter->AscCpuStarted &&
+               InterlockedCompareExchange(
+                   &Adapter->TdrDmaQuiesced, 0, 0) != 0) {
+        stopped = TRUE;
+    } else {
+        /* A partially completed wake cannot be restored to the acknowledged
+         * sleep contract.  Fail closed at a raw no-DMA boundary, retain every
+         * allocation for RemoveDevice, and poison future warm-wake attempts. */
+        stopped = NT_SUCCESS(AgxwStopRestartedAscCpu(Adapter));
+        Adapter->FirmwareBooted = FALSE;
+        Adapter->FirmwareState.recovery_required = 1u;
+        if (stopped)
+            (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
+    }
+    Adapter->DisplayStarted =
+        AgxwDisplayHasRetainedOwnership(Adapter);
+    Adapter->HardwarePrepared =
+        Adapter->HardwareState.acquired_mask != 0u;
+    Adapter->FirmwareBooted = FALSE;
+    Adapter->PnpRetainedStop = stopped && Adapter->HardwarePrepared;
+    if (!NT_SUCCESS(displayStatus))
+        PrimaryStatus = displayStatus;
+    if (!stopped)
+        PrimaryStatus = STATUS_DEVICE_HARDWARE_ERROR;
+
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    lifecycleResult = stopped
+        ? agxw_lifecycle_retained_start_failed(
+              &Adapter->Lifecycle, (int32_t)PrimaryStatus)
+        : agxw_lifecycle_start_failed(
+              &Adapter->Lifecycle, (int32_t)PrimaryStatus, 1u);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (lifecycleResult != AGXW_LIFECYCLE_OK)
+        PrimaryStatus = STATUS_DRIVER_INTERNAL_ERROR;
+    (VOID)InterlockedExchange(
+        &Adapter->PnpRestartStatus, (LONG)PrimaryStatus);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus, (LONG)PrimaryStatus);
+    Adapter->Stopping = FALSE;
+    KeMemoryBarrier();
+    AgxwPersistTdrPagingDiagnostics(Adapter);
+    return PrimaryStatus;
+}
+
 /*
  * Finish the hardware half of a prior PnP stop.
  *
@@ -361,37 +770,72 @@ static NTSTATUS AgxwHardwareStatusToNtStatus(
 static NTSTATUS AgxwFinalizePnpRetainedStop(PAGXW_ADAPTER Adapter)
 {
     int result;
+    int lifecycleResult;
     BOOLEAN busy;
 
     if (Adapter == NULL)
         return STATUS_INVALID_PARAMETER;
     if (!Adapter->PnpRetainedStop)
         return STATUS_SUCCESS;
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStage,
+        AGXW_LIFECYCLE_RESTART_FINALIZE);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus, (LONG)STATUS_PENDING);
+    KeMemoryBarrier();
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         InterlockedCompareExchange(&Adapter->TdrDmaQuiesced, 0, 0) == 0 ||
-        InterlockedCompareExchange(&Adapter->TdrDeferredAbandon, 0, 0) != 0)
+        InterlockedCompareExchange(&Adapter->TdrDeferredAbandon, 0, 0) != 0) {
+        (VOID)InterlockedExchange(
+            &Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
         return STATUS_DEVICE_BUSY;
+    }
 
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-    busy = Adapter->VmTable.live_count != 0u ||
+    busy = Adapter->DisplayStarted || Adapter->Display.Started ||
+           Adapter->VmTable.live_count != 0u ||
            Adapter->ContextTable.live_count != 0u ||
            Adapter->UserUat.live_count != 0u;
+    lifecycleResult = busy ? AGXW_LIFECYCLE_ERR_STATE
+                           : agxw_lifecycle_begin_finalize(
+                                 &Adapter->Lifecycle);
     ExReleasePushLockExclusive(&Adapter->DeviceLock);
     KeLeaveCriticalRegion();
-    if (busy)
+    if (busy || lifecycleResult != AGXW_LIFECYCLE_OK) {
+        (VOID)InterlockedExchange(
+            &Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
         return STATUS_DEVICE_BUSY;
+    }
 
     result = agxw_hardware_stop(&Adapter->HardwareState,
                                 &Adapter->HardwareOps);
-    if (result != AGXW_HW_OK)
-        return AgxwHardwareStatusToNtStatus(
+    if (result != AGXW_HW_OK) {
+        NTSTATUS status = AgxwHardwareStatusToNtStatus(
             result, &Adapter->HardwareState);
+
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+        (VOID)agxw_lifecycle_finalize_failed(
+            &Adapter->Lifecycle, (int32_t)status);
+        ExReleasePushLockExclusive(&Adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        (VOID)InterlockedExchange(
+            &Adapter->LifecycleRestartStatus, (LONG)status);
+        return status;
+    }
 
     Adapter->HardwarePrepared = FALSE;
     Adapter->FirmwareBooted = FALSE;
     Adapter->PnpRetainedStop = FALSE;
     (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 0);
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    (VOID)agxw_lifecycle_finalize_succeeded(&Adapter->Lifecycle);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus, (LONG)STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -403,13 +847,15 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                                 PULONG NumberOfChildren)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
+    BOOLEAN pnpRestart;
+    BOOLEAN retainedRestart;
+    ULONG interfaceCopy;
+    int lifecycleResult;
 
     if (adapter == NULL || DxgkStartInfo == NULL || DxgkInterface == NULL ||
         NumberOfVideoPresentSources == NULL || NumberOfChildren == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-
-    adapter->DxgkStartInfo = *DxgkStartInfo;
 
     /*
      * COPY ONLY `Size` BYTES OF DXGKRNL_INTERFACE -- never sizeof().
@@ -429,20 +875,15 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
      * anyway. Everything we do use must be null-checked before use rather
      * than assumed present.
      */
-    RtlZeroMemory(&adapter->DxgkInterface, sizeof(adapter->DxgkInterface));
-    {
-        ULONG copy = DxgkInterface->Size;
-
-        if (copy > sizeof(adapter->DxgkInterface)) {
-            copy = sizeof(adapter->DxgkInterface);
-        }
-        if (copy < RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DeviceHandle)) {
-            /* Too small to contain even the adapter handle: we cannot call
-             * anything back, so there is no safe way to continue. */
-            return STATUS_REVISION_MISMATCH;
-        }
-        RtlCopyMemory(&adapter->DxgkInterface, DxgkInterface, copy);
-        adapter->DxgkInterfaceSize = copy;
+    interfaceCopy = DxgkInterface->Size;
+    if (interfaceCopy > sizeof(adapter->DxgkInterface)) {
+        interfaceCopy = sizeof(adapter->DxgkInterface);
+    }
+    if (interfaceCopy <
+        RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DeviceHandle)) {
+        /* Too small to contain even the adapter handle: we cannot call
+         * anything back, so there is no safe way to continue. */
+        return STATUS_REVISION_MISMATCH;
     }
 
     /*
@@ -469,16 +910,55 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         return STATUS_INVALID_DEVICE_STATE;
     }
     agxw_probe_init(&adapter->Probe, adapter->StartMode);
+    pnpRestart = adapter->PnpRetainedStop;
+    retainedRestart = pnpRestart && adapter->StartPolicy.touch_hardware;
+    if (pnpRestart) {
+        (VOID)InterlockedIncrement(&adapter->PnpRestartAttempts);
+        (VOID)InterlockedExchange(
+            &adapter->PnpRestartStatus, (LONG)STATUS_PENDING);
+    }
 
-    /* A PnP restart reaches StartDevice on the same adapter object.  Retire
-     * the physically stopped old firmware lifetime before any new policy can
-     * publish an adapter or touch hardware. */
-    {
+    /* A policy change away from FULL still needs the ordinary reverse
+     * transaction.  FULL->FULL keeps the persistent hardware graph and uses
+     * the retained restart below; live WDDM objects are expressly allowed to
+     * survive that Stop/Start boundary. */
+    if (!retainedRestart) {
         NTSTATUS retainedStatus =
             AgxwFinalizePnpRetainedStop(adapter);
 
-        if (!NT_SUCCESS(retainedStatus))
+        if (!NT_SUCCESS(retainedStatus)) {
+            if (pnpRestart)
+                (VOID)InterlockedExchange(
+                    &adapter->PnpRestartStatus, (LONG)retainedStatus);
             return retainedStatus;
+        }
+    }
+
+    /* Do not replace the old dxgkrnl callback table until either every old
+     * release callback completed or the retained transaction proved it needs
+     * no dxgkrnl callback to rebuild ASC/firmware/queues. */
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    lifecycleResult = retainedRestart
+        ? agxw_lifecycle_begin_retained_start(&adapter->Lifecycle)
+        : agxw_lifecycle_begin_start(&adapter->Lifecycle);
+    if (lifecycleResult == AGXW_LIFECYCLE_OK) {
+        adapter->DxgkStartInfo = *DxgkStartInfo;
+        RtlZeroMemory(&adapter->DxgkInterface,
+                      sizeof(adapter->DxgkInterface));
+        RtlCopyMemory(&adapter->DxgkInterface, DxgkInterface,
+                      interfaceCopy);
+        adapter->DxgkInterfaceSize = interfaceCopy;
+    }
+    ExReleasePushLockExclusive(&adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (lifecycleResult != AGXW_LIFECYCLE_OK) {
+        if (pnpRestart) {
+            (VOID)InterlockedExchange(
+                &adapter->PnpRestartStatus,
+                (LONG)STATUS_INVALID_DEVICE_STATE);
+        }
+        return STATUS_INVALID_DEVICE_STATE;
     }
 
     if (adapter->StartPolicy.touch_hardware) {
@@ -501,10 +981,16 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
          */
         RtlZeroMemory(&adapter->AscBootTrace,
                       sizeof(adapter->AscBootTrace));
-        result = agxw_hardware_start(&adapter->HardwareState,
-                                     &adapter->HardwareOps);
-        startStatus = AgxwHardwareStatusToNtStatus(
-            result, &adapter->HardwareState);
+        if (retainedRestart) {
+            startStatus = AgxwRestartPnpRetainedHardware(adapter);
+            result = NT_SUCCESS(startStatus)
+                         ? AGXW_HW_OK : AGXW_HW_ERR_START;
+        } else {
+            result = agxw_hardware_start(&adapter->HardwareState,
+                                         &adapter->HardwareOps);
+            startStatus = AgxwHardwareStatusToNtStatus(
+                result, &adapter->HardwareState);
+        }
         if (adapter->FirmwareBootTrace.valid != 0u) {
             const struct agxw_firmware_state *firmware =
                 &adapter->FirmwareState;
@@ -566,6 +1052,15 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                 (int32_t)startStatus);
             AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
                                           &fullStartResult);
+            if (pnpRestart)
+                (VOID)InterlockedExchange(
+                    &adapter->PnpRestartStatus, (LONG)startStatus);
+            if (retainedRestart) {
+                startStatus = AgxwRollbackFailedRetainedStart(
+                    adapter, startStatus, FALSE);
+            } else {
+                AgxwLifecycleRecordStartFailure(adapter, startStatus);
+            }
             return startStatus;
         }
 
@@ -617,24 +1112,16 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
             displayStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         if (!NT_SUCCESS(displayStatus)) {
-            DXGK_DISPLAY_INFORMATION displayInfo;
             int stopResult;
 
-            RtlZeroMemory(&displayInfo, sizeof(displayInfo));
-            (VOID)AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
-                &adapter->Display, APPLE_DISPLAY_VIDPN_TARGET_ID,
-                &displayInfo);
-            stopResult = agxw_hardware_stop(&adapter->HardwareState,
-                                            &adapter->HardwareOps);
-            if (stopResult != AGXW_HW_OK) {
-                startStatus = AgxwHardwareStatusToNtStatus(
-                    stopResult, &adapter->HardwareState);
-            } else {
-                startStatus = displayStatus;
-            }
-            adapter->DisplayStarted = FALSE;
-            adapter->FirmwareBooted = FALSE;
-            adapter->HardwarePrepared = FALSE;
+            startStatus = retainedRestart
+                ? AgxwRollbackFailedRetainedStart(
+                      adapter, displayStatus, TRUE)
+                : AgxwRollbackFailedFullStart(
+                      adapter, displayStatus, TRUE);
+            stopResult = adapter->HardwareState.acquired_mask == 0u
+                             ? AGXW_HW_OK
+                             : AGXW_HW_ERR_STOP;
             agxw_full_start_result_capture(
                 &fullStartResult, (int32_t)stopResult,
                 adapter->HardwareState.failed_stage,
@@ -644,32 +1131,42 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                 (int32_t)startStatus);
             AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
                                           &fullStartResult);
+            if (pnpRestart)
+                (VOID)InterlockedExchange(
+                    &adapter->PnpRestartStatus, (LONG)startStatus);
             return startStatus;
         }
 
         adapter->HardwarePrepared = TRUE;
         adapter->FirmwareBooted = TRUE;
         adapter->DisplayStarted = TRUE;
-        (VOID)InterlockedExchange(&adapter->PagingPoisoned, 0);
-        (VOID)InterlockedExchange(&adapter->CompletionPoisoned, 0);
-        (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 0);
-        (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 0);
-        (VOID)InterlockedExchange(&adapter->TdrDeferredAbandon, 0);
-        (VOID)InterlockedExchange(&adapter->TdrDmaQuiesced, 0);
-        displayStatus = AgxwStartDisplayFlip(adapter);
+        adapter->Started = TRUE;
+        if (!retainedRestart) {
+            (VOID)InterlockedExchange(
+                &adapter->LifecycleRestartStage,
+                AGXW_LIFECYCLE_RESTART_FRESH_FIRMWARE);
+        }
+        displayStatus = retainedRestart
+                            ? STATUS_SUCCESS
+                            : AgxwEnableQueueBackend(adapter);
+        if (NT_SUCCESS(displayStatus) && !retainedRestart) {
+            (VOID)InterlockedExchange(
+                &adapter->LifecycleRestartStage,
+                AGXW_LIFECYCLE_RESTART_FRESH_QUEUE);
+        }
+        if (NT_SUCCESS(displayStatus))
+            displayStatus = AgxwStartDisplayFlip(adapter);
         if (!NT_SUCCESS(displayStatus)) {
             int stopResult;
 
-            (VOID)AppleDisplayLibraryStopDevice(&adapter->Display);
-            stopResult = agxw_hardware_stop(&adapter->HardwareState,
-                                            &adapter->HardwareOps);
-            adapter->DisplayStarted = FALSE;
-            adapter->FirmwareBooted = FALSE;
-            adapter->HardwarePrepared = FALSE;
-            startStatus = stopResult == AGXW_HW_OK
-                              ? displayStatus
-                              : AgxwHardwareStatusToNtStatus(
-                                    stopResult, &adapter->HardwareState);
+            startStatus = retainedRestart
+                ? AgxwRollbackFailedRetainedStart(
+                      adapter, displayStatus, TRUE)
+                : AgxwRollbackFailedFullStart(
+                      adapter, displayStatus, TRUE);
+            stopResult = adapter->HardwareState.acquired_mask == 0u
+                             ? AGXW_HW_OK
+                             : AGXW_HW_ERR_STOP;
             agxw_full_start_result_capture(
                 &fullStartResult, (int32_t)stopResult,
                 adapter->HardwareState.failed_stage,
@@ -679,12 +1176,49 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                 (int32_t)startStatus);
             AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
                                           &fullStartResult);
+            (VOID)InterlockedExchange(
+                &adapter->LifecycleRestartStatus, (LONG)startStatus);
+            if (pnpRestart)
+                (VOID)InterlockedExchange(
+                    &adapter->PnpRestartStatus, (LONG)startStatus);
             return startStatus;
         }
-        adapter->Started = TRUE;
+        /* Either fresh firmware or the exact acknowledged RTKit sleep/wake
+         * contract, plus queue/context and display publication, is proven
+         * before any host-to-firmware producer is reopened. */
+        (VOID)InterlockedExchange(&adapter->TdrDeferredAbandon, 0);
+        (VOID)InterlockedExchange(&adapter->TdrDmaQuiesced, 0);
+        (VOID)InterlockedExchange(&adapter->CompletionPoisoned, 0);
+        (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 0);
+        (VOID)InterlockedExchange(&adapter->PagingPoisoned, 0);
+        (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 0);
+        (VOID)InterlockedExchange(
+            &adapter->LifecycleRestartStage,
+            AGXW_LIFECYCLE_RESTART_LIVE);
+        (VOID)InterlockedExchange(
+            &adapter->LifecycleRestartStatus, (LONG)STATUS_SUCCESS);
+        KeMemoryBarrier();
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        lifecycleResult =
+            agxw_lifecycle_start_succeeded(&adapter->Lifecycle);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        if (lifecycleResult != AGXW_LIFECYCLE_OK) {
+            return retainedRestart
+                ? AgxwRollbackFailedRetainedStart(
+                      adapter, STATUS_DRIVER_INTERNAL_ERROR, TRUE)
+                : AgxwRollbackFailedFullStart(
+                      adapter, STATUS_DRIVER_INTERNAL_ERROR, TRUE);
+        }
+        adapter->PnpRetainedStop = FALSE;
+        if (pnpRestart) {
+            (VOID)InterlockedExchange(
+                &adapter->PnpRestartStatus, (LONG)STATUS_SUCCESS);
+            (VOID)InterlockedIncrement(&adapter->PnpRestartSuccesses);
+        }
         *NumberOfVideoPresentSources = displaySources;
         *NumberOfChildren = displayChildren;
-        AgxwEnableQueueBackend(adapter);
         adapter->Probe.start_completed = 1;
         agxw_full_start_result_capture(
             &fullStartResult, (int32_t)AGXW_HW_OK,
@@ -701,6 +1235,7 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
 
     if (!adapter->StartPolicy.publish_adapter) {
         /* Disabled and unknown modes remain the default fail-closed path. */
+        AgxwLifecycleRecordStartFailure(adapter, STATUS_NOT_IMPLEMENTED);
         return STATUS_NOT_IMPLEMENTED;
     }
 
@@ -711,14 +1246,92 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
      * we want measured (core/agxw_startmode.h explains why).
      */
     adapter->Started = TRUE;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    lifecycleResult = agxw_lifecycle_start_succeeded(&adapter->Lifecycle);
+    ExReleasePushLockExclusive(&adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (lifecycleResult != AGXW_LIFECYCLE_OK) {
+        adapter->Started = FALSE;
+        return STATUS_DRIVER_INTERNAL_ERROR;
+    }
     adapter->Probe.start_completed = 1;
     AgxwWriteProbeResult(adapter->PhysicalDeviceObject, &adapter->Probe);
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AgxwRollbackPrePhysicalStop(
+    PAGXW_ADAPTER Adapter, NTSTATUS FailureStatus)
+{
+    BOOLEAN reversible;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    reversible = Adapter->Lifecycle.stop_boundary <
+                 AGXW_LIFECYCLE_BOUNDARY_DISPLAY_ENTERED;
+    if (!reversible) {
+        (VOID)agxw_lifecycle_stop_fail_closed(
+            &Adapter->Lifecycle, (int32_t)FailureStatus);
+    }
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (!reversible) {
+        /* BeginScanoutQuiesce can power off the panel and quiesce DCP RTKit.
+         * There is no proven inverse operation inside StopDevice. Keep all
+         * producers closed and let a repeated Stop/Remove finish teardown. */
+        Adapter->Started = FALSE;
+        (VOID)InterlockedExchange(
+            &Adapter->LifecycleRestartStatus, (LONG)FailureStatus);
+        KeMemoryBarrier();
+        Adapter->Stopping = FALSE;
+        return FailureStatus;
+    }
+    /* Completion timers were canceled before display/no-DMA quiescence.  If
+     * that later preflight refuses the stop, re-arm every retained scheduler
+     * owner before reopening public DDIs.  A resume failure cannot safely
+     * expose an adapter with accepted work and no completion pump. */
+    if (AgxwCompletionResumeDeferred(Adapter)) {
+        /* Timer state is visible before public DDIs can admit another fence.
+         * Then repeat the idempotent arm after opening the gate: if the 10-ms
+         * timer fired inside this narrow transition, its DPC observed Stopping
+         * and cleared TimerArmed without polling.  The second arm closes that
+         * exact lost-poll race while the first guarantees there was never an
+         * exposed adapter with no pump at all. */
+        KeMemoryBarrier();
+        Adapter->Stopping = FALSE;
+        KeMemoryBarrier();
+        if (AgxwCompletionResumeDeferred(Adapter)) {
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+            (VOID)agxw_lifecycle_stop_failed(
+                &Adapter->Lifecycle, (int32_t)FailureStatus);
+            ExReleasePushLockExclusive(&Adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+            return FailureStatus;
+        }
+        Adapter->Stopping = TRUE;
+        KeMemoryBarrier();
+    }
+    Adapter->Started = FALSE;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    (VOID)agxw_lifecycle_stop_fail_closed(
+        &Adapter->Lifecycle, (int32_t)STATUS_DEVICE_HARDWARE_ERROR);
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus,
+        (LONG)STATUS_DEVICE_HARDWARE_ERROR);
+    KeMemoryBarrier();
+    Adapter->Stopping = FALSE;
+    return STATUS_DEVICE_HARDWARE_ERROR;
+}
+
 static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
 {
-    uint32_t attempt;
+    int lifecycleResult;
 
     if (adapter == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -736,53 +1349,143 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
         KeLeaveCriticalRegion();
         return STATUS_DEVICE_BUSY;
     }
+    lifecycleResult = agxw_lifecycle_begin_stop(&adapter->Lifecycle);
+    if (lifecycleResult == AGXW_LIFECYCLE_ALREADY) {
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        return STATUS_SUCCESS;
+    }
+    if (lifecycleResult != AGXW_LIFECYCLE_OK) {
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     adapter->Stopping = TRUE;
+    (VOID)InterlockedIncrement(&adapter->PnpStopAttempts);
+    (VOID)InterlockedExchange(
+        &adapter->LifecycleRestartStage,
+        AGXW_LIFECYCLE_RESTART_STOP_ENTRY);
+    (VOID)InterlockedExchange(
+        &adapter->LifecycleRestartStatus, (LONG)STATUS_PENDING);
+    ExReleasePushLockExclusive(&adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+
+    /* Stop the two scheduler timer producers before draining their owners.
+     * This deliberately does not KeFlushQueuedDpcs while dxgkrnl owns its PnP
+     * synchronization boundary. Any DPC already queued sees Stopping now and
+     * PnpRetainedStop after the retained boundary is published. */
+    if (!AgxwCompletionQuiesceDeferred(adapter)) {
+        (VOID)InterlockedExchange(
+            &adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
+        return AgxwRollbackPrePhysicalStop(
+            adapter, STATUS_DEVICE_BUSY);
+    }
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    (VOID)agxw_lifecycle_advance_stop(
+        &adapter->Lifecycle,
+        AGXW_LIFECYCLE_BOUNDARY_COMPLETION_CLOSED);
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
 
     {
-        NTSTATUS displayFlipStatus =
-            AgxwQuiesceDisplayFlip(adapter);
+        NTSTATUS displayFlipStatus;
+
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        (VOID)agxw_lifecycle_advance_stop(
+            &adapter->Lifecycle,
+            AGXW_LIFECYCLE_BOUNDARY_DISPLAY_ENTERED);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        displayFlipStatus = AgxwQuiesceDisplayFlip(adapter);
 
         if (!NT_SUCCESS(displayFlipStatus)) {
-            adapter->Stopping = FALSE;
-            return displayFlipStatus;
+            (VOID)InterlockedExchange(
+                &adapter->LifecycleRestartStatus,
+                (LONG)displayFlipStatus);
+            return AgxwRollbackPrePhysicalStop(
+                adapter, displayFlipStatus);
         }
+        (VOID)InterlockedExchange(
+            &adapter->LifecycleRestartStage,
+            AGXW_LIFECYCLE_RESTART_DISPLAY_QUIESCED);
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        (VOID)agxw_lifecycle_advance_stop(
+            &adapter->Lifecycle,
+            AGXW_LIFECYCLE_BOUNDARY_DISPLAY_QUIESCED);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+    }
+
+    /* Display quiesce closes the last producer which can publish a
+     * synchronized VSYNC/flip request after the first completion quiesce.
+     * Prove that final request generation acknowledged before crossing into
+     * the retained firmware epoch. */
+    if (!AgxwCompletionQuiesceDeferred(adapter)) {
+        (VOID)InterlockedExchange(
+            &adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
+        return AgxwRollbackPrePhysicalStop(
+            adapter, STATUS_DEVICE_BUSY);
     }
 
     if (adapter->HardwareState.acquired_mask != 0u) {
-        /* Do not free a single persistent allocation here.  Windows invokes
-         * StopDevice before it destroys system contexts/VMs; the former
-         * live-count refusal deadlocked pnputil, devcon and even shutdown.
-         * Establish the same verified physical STOP used by TDR, retrying
-         * once only when a synchronized notification owner was unwinding. */
-        for (attempt = 0u; attempt < 2u; attempt++) {
-            if (!AgxwQuiesceGpuDmaFailStop(adapter)) {
-                adapter->Stopping = FALSE;
-                return STATUS_DEVICE_HARDWARE_ERROR;
-            }
-            if (InterlockedCompareExchange(
-                    &adapter->TdrDeferredAbandon, 0, 0) == 0)
-                break;
-            if (attempt == 0u) {
-                LARGE_INTEGER delay;
+        NTSTATUS sleepStatus;
 
-                delay.QuadPart = -10000ll; /* one millisecond */
-                (VOID)KeDelayExecutionThread(
-                    KernelMode, FALSE, &delay);
-            }
-        }
-        if (InterlockedCompareExchange(
-                &adapter->TdrDeferredAbandon, 0, 0) != 0) {
+        /* Windows invokes StopDevice before destroying its contexts/VMs, so
+         * retain every persistent allocation.  Unlike TDR, cross the exact
+         * acknowledged RTKit SLEEP boundary before ASC STOP; this is the only
+         * state which a later live PnP Start is allowed to wake. */
+        sleepStatus = AgxwSleepPnpRetainedFirmware(adapter);
+        if (!NT_SUCCESS(sleepStatus)) {
+            (VOID)InterlockedExchange(
+                &adapter->LifecycleRestartStatus, (LONG)sleepStatus);
+            adapter->Started = FALSE;
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&adapter->DeviceLock);
+            (VOID)agxw_lifecycle_stop_fail_closed(
+                &adapter->Lifecycle, (int32_t)sleepStatus);
+            ExReleasePushLockExclusive(&adapter->DeviceLock);
+            KeLeaveCriticalRegion();
             adapter->Stopping = FALSE;
-            return STATUS_DEVICE_BUSY;
+            AgxwPersistTdrPagingDiagnostics(adapter);
+            return sleepStatus;
         }
+        adapter->Started = FALSE;
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        (VOID)agxw_lifecycle_advance_stop(
+            &adapter->Lifecycle,
+            AGXW_LIFECYCLE_BOUNDARY_DMA_STOPPED);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
         adapter->PnpRetainedStop = TRUE;
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        (VOID)agxw_lifecycle_stop_retained(&adapter->Lifecycle);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        (VOID)InterlockedExchange(
+            &adapter->LifecycleRestartStage,
+            AGXW_LIFECYCLE_RESTART_RETAINED);
+    }
+
+    if (adapter->HardwareState.acquired_mask == 0u) {
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        (VOID)agxw_lifecycle_stop_succeeded_cold(
+            &adapter->Lifecycle);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
     }
 
     adapter->FirmwareBooted = FALSE;
     adapter->Started = FALSE;
     (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 1);
+    (VOID)InterlockedExchange(
+        &adapter->LifecycleRestartStatus, (LONG)STATUS_SUCCESS);
+    (VOID)InterlockedIncrement(&adapter->PnpStopSuccesses);
     adapter->Stopping = FALSE;
     return STATUS_SUCCESS;
 }
@@ -800,9 +1503,18 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
     if (adapter != NULL && adapter->DisplayStarted) {
         status = AppleDisplayLibraryStopDevice(&adapter->Display);
         if (!NT_SUCCESS(status)) {
+            (VOID)InterlockedExchange(
+                &adapter->LifecycleRestartStatus, (LONG)status);
             return status;
         }
         adapter->DisplayStarted = FALSE;
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        (VOID)agxw_lifecycle_advance_stop(
+            &adapter->Lifecycle,
+            AGXW_LIFECYCLE_BOUNDARY_DISPLAY_RELEASED);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
     }
     return STATUS_SUCCESS;
 }
@@ -811,6 +1523,8 @@ _Use_decl_annotations_
 static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
+    int lifecycleResult;
+    NTSTATUS allocationStatus = STATUS_SUCCESS;
 
     if (adapter == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -828,19 +1542,73 @@ static NTSTATUS AgxwRemoveDevice(const PVOID MiniportDeviceContext)
         if (!NT_SUCCESS(status))
             return status;
     }
-    AgxwCompletionCancelDeferred(adapter);
-    AgxwDestroyQueueBackend(adapter);
-    AgxwDestroyPagingState(adapter);
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    lifecycleResult = agxw_lifecycle_begin_remove(&adapter->Lifecycle);
+    if (lifecycleResult == AGXW_LIFECYCLE_OK) {
+        allocationStatus =
+            AgxwValidateAllocationRemoveReadyLocked(adapter);
+        if (!NT_SUCCESS(allocationStatus)) {
+            (VOID)agxw_lifecycle_remove_failed(
+                &adapter->Lifecycle, (int32_t)allocationStatus);
+        }
+    }
+    ExReleasePushLockExclusive(&adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (lifecycleResult != AGXW_LIFECYCLE_OK)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (!NT_SUCCESS(allocationStatus))
+        return allocationStatus;
+    if (!AgxwCompletionCancelDeferred(adapter))
+    {
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        (VOID)agxw_lifecycle_remove_failed(
+            &adapter->Lifecycle, (int32_t)STATUS_DEVICE_BUSY);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        return STATUS_DEVICE_BUSY;
+    }
     AgxwFinalizeDisplayFlip(adapter);
     {
         NTSTATUS displayStatus =
             AppleDisplayLibraryRemoveEmbedded(&adapter->Display);
 
         if (!NT_SUCCESS(displayStatus)) {
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&adapter->DeviceLock);
+            (VOID)agxw_lifecycle_remove_failed(
+                &adapter->Lifecycle, (int32_t)displayStatus);
+            ExReleasePushLockExclusive(&adapter->DeviceLock);
+            KeLeaveCriticalRegion();
             return displayStatus;
         }
         adapter->DisplayInitialized = FALSE;
     }
+    /* The translated AGBP resource is adapter-owned across every ordinary
+     * Stop/Start epoch.  Remove is the sole unmap boundary, after allocation,
+     * submission, display-publication and worker drains have all completed. */
+    AgxwDestroyAllocationFallbackPool(adapter);
+    {
+        NTSTATUS poolStatus = AgxwDestroyBackingPool(adapter);
+
+        if (!NT_SUCCESS(poolStatus)) {
+            KeEnterCriticalRegion();
+            ExAcquirePushLockExclusive(&adapter->DeviceLock);
+            (VOID)agxw_lifecycle_remove_failed(
+                &adapter->Lifecycle, (int32_t)poolStatus);
+            ExReleasePushLockExclusive(&adapter->DeviceLock);
+            KeLeaveCriticalRegion();
+            return poolStatus;
+        }
+    }
+    AgxwDestroyQueueBackend(adapter);
+    AgxwDestroyPagingState(adapter);
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&adapter->DeviceLock);
+    (VOID)agxw_lifecycle_remove_succeeded(&adapter->Lifecycle);
+    ExReleasePushLockExclusive(&adapter->DeviceLock);
+    KeLeaveCriticalRegion();
     ExFreePoolWithTag(adapter->ApplicationRing, AGXW_APPLICATION_RING_TAG);
     ExFreePoolWithTag(adapter->MailboxRing, AGXW_MAILBOX_RING_TAG);
     ExFreePoolWithTag(adapter, AGXW_POOL_TAG);
@@ -911,12 +1679,8 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
             break;
         }
     }
-    if (claimed && adapter->DxgkInterfaceSize >=
-            RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DxgkCbQueueDpc) &&
-        adapter->DxgkInterface.DxgkCbQueueDpc != NULL) {
-        adapter->DxgkInterface.DxgkCbQueueDpc(
-            adapter->DxgkInterface.DeviceHandle);
-    }
+    if (claimed)
+        (void)AgxwCompletionQueueDpc(adapter);
     return claimed;
 }
 
@@ -924,23 +1688,94 @@ _Use_decl_annotations_
 static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
+    BOOLEAN notify_available;
+    BOOLEAN legacy_pending = FALSE;
+    BOOLEAN preempt_pending = FALSE;
+    LONG request_generation;
+    ULONG pass;
+    BOOLEAN stopping;
 
     if (adapter == NULL) {
         return;
     }
-    AgxwCompletionRetryLegacyNotification(adapter);
-    AgxwCompletionRetryPreemptNotification(adapter);
-    AgxwMailboxQueueWorker(adapter);
-    if (adapter->DisplayStarted) {
-        AppleDisplayLibraryDpcRoutine(&adapter->Display);
-        AgxwQueueDisplayFlipWorker(adapter);
+
+    (void)InterlockedExchange(&adapter->SchedulerDpcActive, 1);
+    (void)InterlockedIncrement(&adapter->SchedulerDpcEntryCount);
+    notify_available =
+        adapter->DxgkInterfaceSize >= RTL_SIZEOF_THROUGH_FIELD(
+            DXGKRNL_INTERFACE, DxgkCbNotifyDpc) &&
+        adapter->DxgkInterface.DxgkCbNotifyDpc != NULL &&
+        adapter->DxgkInterface.DeviceHandle != NULL;
+    stopping = adapter->Stopping || adapter->PnpRetainedStop ||
+               !adapter->Started;
+
+    for (pass = 0u; pass < AGXW_SCHEDULER_DPC_MAX_PASSES; pass++) {
+        stopping = adapter->Stopping || adapter->PnpRetainedStop ||
+                   !adapter->Started;
+        if (!stopping) {
+            legacy_pending =
+                AgxwCompletionRetryLegacyNotification(adapter);
+            preempt_pending =
+                AgxwCompletionRetryPreemptNotification(adapter);
+            AgxwMailboxQueueWorker(adapter);
+            if (adapter->DisplayStarted) {
+                AppleDisplayLibraryDpcRoutine(&adapter->Display);
+                /* Queue newly published flips and exact completions without
+                 * promoting panel-off deferred slots.  Only successful child
+                 * D0 is authoritative permission to retry those presents. */
+                AgxwQueueDisplayFlipWorker(adapter);
+            }
+        }
+        if (!notify_available)
+            break;
+        {
+            /* Snapshot after every local retry producer.  A terminal those
+             * routines just published is therefore covered by this one
+             * canonical NotifyDpc rather than deterministically forcing a
+             * redundant pass. */
+            KeMemoryBarrier();
+            request_generation = InterlockedCompareExchange(
+                &adapter->SchedulerDpcRequestGeneration, 0, 0);
+            adapter->DxgkInterface.DxgkCbNotifyDpc(
+                adapter->DxgkInterface.DeviceHandle);
+            (void)InterlockedIncrement(&adapter->SchedulerDpcNotifyCount);
+            (void)InterlockedExchange(
+                &adapter->SchedulerDpcAckGeneration, request_generation);
+            KeMemoryBarrier();
+            if (InterlockedCompareExchange(
+                    &adapter->SchedulerDpcRequestGeneration, 0, 0) ==
+                    request_generation &&
+                !legacy_pending && !preempt_pending)
+                break;
+            (void)InterlockedIncrement(&adapter->SchedulerDpcRerunCount);
+        }
     }
-    if (adapter->DxgkInterfaceSize >=
-            RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DxgkCbNotifyDpc) &&
-        adapter->DxgkInterface.DxgkCbNotifyDpc != NULL) {
-        adapter->DxgkInterface.DxgkCbNotifyDpc(
-            adapter->DxgkInterface.DeviceHandle);
+
+    /* Never spin at DISPATCH_LEVEL under a sustained producer.  Clear before
+     * the final generation check: a request coalesced while Active was one is
+     * requeued below, while a later producer observes zero and queues its own
+     * callback.  QueueDpc(FALSE) retains the existing bounded timer fallback. */
+    (void)InterlockedExchange(&adapter->SchedulerDpcActive, 0);
+    KeMemoryBarrier();
+    stopping = adapter->Stopping || adapter->PnpRetainedStop ||
+               !adapter->Started;
+    if (notify_available) {
+        BOOLEAN residual_generation =
+            InterlockedCompareExchange(
+                &adapter->SchedulerDpcRequestGeneration, 0, 0) !=
+            InterlockedCompareExchange(
+                &adapter->SchedulerDpcAckGeneration, 0, 0);
+
+        if (residual_generation) {
+            /* This request was already published.  The scheduler-only retry
+             * is required even while Stopping so quiesce can reach req==ack;
+             * do not manufacture a second request generation. */
+            (void)AgxwCompletionRetryDpc(adapter);
+        } else if (!stopping && (legacy_pending || preempt_pending)) {
+            (void)AgxwCompletionQueueDpc(adapter);
+        }
     }
+    (void)InterlockedIncrement(&adapter->SchedulerDpcExitCount);
 }
 
 _Use_decl_annotations_
@@ -1140,21 +1975,34 @@ static VOID AgxwSystemDisplayWrite(
     }
 }
 
+static uint32_t AgxwTdrTransientOwnerMask(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return UINT32_MAX;
+    return agxw_tdr_transient_owner_mask_make(
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->MailboxWorkQueued, 0, 0),
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->HardwareCompletionPollWorkQueued, 0, 0) |
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->HardwareCompletionPollWorkActive, 0, 0) |
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->SchedulerDpcActive, 0, 0),
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->SubmissionPublicationInFlight, 0, 0),
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CompletionNotificationDrainOwner, 0, 0),
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->ApplicationCompletionDrainOwner, 0, 0),
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->LegacySchedulerDrainOwner, 0, 0),
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->PreemptNotificationDrainOwner, 0, 0));
+}
+
 static BOOLEAN AgxwTdrTransientOwnersIdle(PAGXW_ADAPTER Adapter)
 {
-    return Adapter != NULL &&
-           InterlockedCompareExchange(
-               &Adapter->MailboxWorkQueued, 0, 0) == 0 &&
-           InterlockedCompareExchange(
-               &Adapter->SubmissionPublicationInFlight, 0, 0) == 0 &&
-           InterlockedCompareExchange(
-               &Adapter->CompletionNotificationDrainOwner, 0, 0) == 0 &&
-           InterlockedCompareExchange(
-               &Adapter->ApplicationCompletionDrainOwner, 0, 0) == 0 &&
-           InterlockedCompareExchange(
-               &Adapter->LegacySchedulerDrainOwner, 0, 0) == 0 &&
-           InterlockedCompareExchange(
-               &Adapter->PreemptNotificationDrainOwner, 0, 0) == 0;
+    return AgxwTdrTransientOwnerMask(Adapter) == 0u;
 }
 
 static NTSTATUS AgxwPrepareInPlaceTdrBoundary(PAGXW_ADAPTER Adapter)
@@ -1249,7 +2097,11 @@ static NTSTATUS AgxwInPlaceTdrHaltedBoundary(
 
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-    status = AgxwCompletionAbandonAfterDmaStopLocked(Adapter);
+    /* Recovery has cache-invalidated and observed firmware halted.  Freeze
+     * the exact retained KMD-owned work objects before abandonment retires
+     * their submission backing. */
+    (void)AgxwSubmitCaptureLastRenderTdrLocked(Adapter);
+    status = AgxwCompletionAbandonAfterDmaStopLocked(Adapter, TRUE);
     (void)InterlockedExchange(
         &Adapter->TdrInPlaceRecoveryAbandonStatus, (LONG)status);
     if (NT_SUCCESS(status)) {
@@ -1424,9 +2276,11 @@ static NTSTATUS AgxwRestartInPlaceGpuEpoch(PAGXW_ADAPTER Adapter)
  * and reading the independent CPU-status register back. The caller must not
  * return STATUS_SUCCESS if this helper returns FALSE.
  */
-static BOOLEAN AgxwQuiesceGpuDmaFailStop(PAGXW_ADAPTER Adapter)
+static BOOLEAN AgxwQuiesceGpuDmaFailStop(
+    PAGXW_ADAPTER Adapter, BOOLEAN RetainPagingTerminals)
 {
     uint32_t attempt;
+    uint32_t ownerMask;
     BOOLEAN workerIdle;
     BOOLEAN ascInitialized;
     BOOLEAN pmgrPhysicallyOff;
@@ -1444,6 +2298,13 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
     (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStage,
+        AGXW_LIFECYCLE_RESTART_STOP_ENTRY);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus, (LONG)STATUS_PENDING);
+    (VOID)InterlockedExchange(&Adapter->LifecycleOwnerMask, 0);
+    (VOID)InterlockedExchange(&Adapter->LifecycleOwnerPolls, 0);
     KeMemoryBarrier();
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -1472,7 +2333,7 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(PAGXW_ADAPTER Adapter)
     workerIdle = InterlockedCompareExchange(
         &Adapter->MailboxWorkQueued, 0, 0) == 0;
 
-    /* A failed retained restart can already have established the stronger
+    /* A prior lifecycle failure can already have established the stronger
      * PMGR-off no-DMA state. In that state the ASC registers are not a legal
      * observation merely because retained RTKit software ownership remains.
      * Normalize bookkeeping without touching dead SGX MMIO. */
@@ -1510,6 +2371,9 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(PAGXW_ADAPTER Adapter)
         Adapter->AscCpuStarted = FALSE;
     }
     (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStage,
+        AGXW_LIFECYCLE_RESTART_ASC_STOPPED);
 
     if (Adapter->RtkitInitialized) {
         /* CPU STOP is the proof that firmware has relinquished every shared
@@ -1528,42 +2392,43 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(PAGXW_ADAPTER Adapter)
      * FAILURE: retain all completion/backing ledgers, leave every producer
      * poisoned, and defer logical abandonment until those owners unwind. */
     for (attempt = 0u; attempt < AGXW_DMA_STOP_POLL_LIMIT; attempt++) {
-        if (InterlockedCompareExchange(
-                &Adapter->SubmissionPublicationInFlight, 0, 0) == 0) {
+        ownerMask = AgxwTdrTransientOwnerMask(Adapter);
+        if (ownerMask == 0u) {
             break;
         }
         KeStallExecutionProcessor(AGXW_DMA_STOP_POLL_STALL_US);
     }
-    if (InterlockedCompareExchange(
-            &Adapter->SubmissionPublicationInFlight, 0, 0) != 0) {
+    ownerMask = AgxwTdrTransientOwnerMask(Adapter);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleOwnerMask, (LONG)ownerMask);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleOwnerPolls, (LONG)attempt);
+    if (ownerMask != 0u) {
         (VOID)InterlockedExchange(&Adapter->TdrDeferredAbandon, 1);
-        KeMemoryBarrier();
-        return TRUE;
-    }
-
-    if (InterlockedCompareExchange(
-            &Adapter->CompletionNotificationDrainOwner, 0, 0) != 0 ||
-        InterlockedCompareExchange(
-            &Adapter->ApplicationCompletionDrainOwner, 0, 0) != 0 ||
-        InterlockedCompareExchange(
-            &Adapter->LegacySchedulerDrainOwner, 0, 0) != 0 ||
-        InterlockedCompareExchange(
-            &Adapter->PreemptNotificationDrainOwner, 0, 0) != 0) {
-        (VOID)InterlockedExchange(&Adapter->TdrDeferredAbandon, 1);
+        (VOID)InterlockedExchange(
+            &Adapter->LifecycleRestartStatus, (LONG)STATUS_DEVICE_BUSY);
         KeMemoryBarrier();
         return TRUE;
     }
     (VOID)InterlockedExchange(&Adapter->TdrDeferredAbandon, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStage,
+        AGXW_LIFECYCLE_RESTART_OWNERS_DRAINED);
 
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    /* ASC STOP is the stronger no-DMA proof.  Snapshot before logical
+     * abandonment removes the PendingBacking ownership record used by the
+     * trusted diagnostic reader. */
+    (void)AgxwSubmitCaptureLastRenderTdrLocked(Adapter);
     if (Adapter->InitdataPublished) {
         /* No scheduler notification occurs here: TDR owns and discards the
          * old fence epoch. The completion layer consumes failed outcomes,
          * releases pending_submissions, and retires only per-submit backing.
          * Persistent VidMm/UAT/queue/context/VM allocations remain live. */
         abandonStatus =
-            AgxwCompletionAbandonAfterDmaStopLocked(Adapter);
+            AgxwCompletionAbandonAfterDmaStopLocked(
+                Adapter, RetainPagingTerminals);
     } else if (InterlockedCompareExchange(
                    &Adapter->AcceptedSubmissionCount, 0, 0) != 0) {
         abandonStatus = STATUS_DEVICE_HARDWARE_ERROR;
@@ -1583,9 +2448,16 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(PAGXW_ADAPTER Adapter)
          * that retained state, so fail-stop remains established even when
          * bookkeeping cannot be retired in this callback. */
         (VOID)InterlockedExchange(&Adapter->TdrDeferredAbandon, 1);
+        (VOID)InterlockedExchange(
+            &Adapter->LifecycleRestartStatus, (LONG)abandonStatus);
         KeMemoryBarrier();
         return TRUE;
     }
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStage,
+        AGXW_LIFECYCLE_RESTART_FENCES_TERMINAL);
+    (VOID)InterlockedExchange(
+        &Adapter->LifecycleRestartStatus, (LONG)STATUS_SUCCESS);
     KeMemoryBarrier();
     return TRUE;
 }
@@ -1610,137 +2482,51 @@ static VOID AgxwPersistTdrPagingDiagnostics(PAGXW_ADAPTER Adapter)
     ExFreePoolWithTag(diagnostics, AGXW_PAGING_DIAGNOSTICS_TAG);
 }
 
-static NTSTATUS AgxwRestartRetainedGpuEpoch(PAGXW_ADAPTER Adapter)
+/* Finish the logical half of an already established physical fail-stop.
+ *
+ * CPU_CONTROL.RUN is only a run request.  Clearing and setting it does not
+ * reset the ASC PC, reload GPU firmware, recreate the UAT firmware handoff or
+ * establish a fresh RTKit epoch.  Consequently this helper may retry the
+ * idempotent no-DMA/abandon transaction after a host owner unwinds, but it
+ * must never turn the stopped retained state back into a live adapter.
+ */
+static NTSTATUS AgxwFinalizeTdrFailStop(PAGXW_ADAPTER Adapter)
 {
-    NTSTATUS status;
-
     if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
-    /* Idempotently finish the ResetFromTimeout no-DMA transaction. A
-     * synchronized scheduler callback may have forced the first pass to defer
-     * logical abandonment; Restart is the first callback after that owner has
-     * unwound, and no fresh epoch may reuse its completion/queue ledgers. */
-    if (!AgxwQuiesceGpuDmaFailStop(Adapter))
+
+    /* A synchronized scheduler callback can make ResetFromTimeout defer the
+     * logical abandonment while still proving physical no-DMA.  Restart is
+     * allowed to finish that exact retirement once the owner unwinds. */
+    if (!AgxwQuiesceGpuDmaFailStop(Adapter, TRUE))
         return STATUS_DEVICE_HARDWARE_ERROR;
     if (InterlockedCompareExchange(
+            &Adapter->TdrDmaQuiesced, 0, 0) == 0 ||
+        InterlockedCompareExchange(
             &Adapter->TdrDeferredAbandon, 0, 0) != 0 ||
         InterlockedCompareExchange(
             &Adapter->AcceptedSubmissionCount, 0, 0) != 0 ||
         InterlockedCompareExchange(
-            &Adapter->SubmissionPublicationInFlight, 0, 0) != 0)
-        return STATUS_DEVICE_BUSY;
-
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_PREPARE_RTKIT);
-    (void)InterlockedExchange(
-        &Adapter->TdrRecoveryFallbackStatus, (LONG)STATUS_PENDING);
-    KeMemoryBarrier();
-    status = AgxwPrepareRtkitRetainedRestart(Adapter);
-    if (!NT_SUCCESS(status))
-        return status;
-    /* Rebuilding fixed initdata can allocate a temporary iomap page vector.
-     * Producers are already globally poisoned and ASC is physically stopped,
-     * so do this at PASSIVE without holding DeviceLock or disabling APCs. */
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_REBUILD_GRAPH);
-    status = AgxwFirmwareRebuildRetainedGraph(Adapter);
-    if (!NT_SUCCESS(status))
-        return status;
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_REBUILD_QUEUE);
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-    status = AgxwQueueRebuildRetainedFirmwareEpochLocked(Adapter);
-    ExReleasePushLockExclusive(&Adapter->DeviceLock);
-    KeLeaveCriticalRegion();
-    if (!NT_SUCCESS(status))
-        return status;
-
-    /* ASC STOP is the no-DMA boundary.  Keep the already committed GPX/AFR/
-     * GFX ownership intact: cycling those domains invalidates undocumented
-     * coprocessor state and is not a proven WDDM recovery primitive.  Replay
-     * the retained translation identity before restarting ASC, then require
-     * new firmware-produced magic and a fresh RTKit HELLO. */
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_REPLAY_UAT);
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-    status = AgxwReplayRetainedUatEpochLocked(Adapter);
-    ExReleasePushLockExclusive(&Adapter->DeviceLock);
-    KeLeaveCriticalRegion();
-    if (!NT_SUCCESS(status))
-        goto fail_stopped;
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_MAILBOX_PROOF);
-    status = AgxwRestartAscCpuRetained(Adapter);
-    if (!NT_SUCCESS(status))
-        goto fail_stopped;
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_WAIT_UAT);
-    status = AgxwWaitForFreshUatFirmwareMagic(Adapter);
-    if (!NT_SUCCESS(status))
-        goto fail_stopped;
-    (void)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_ASC_RESTART_FIRMWARE);
-    status = AgxwRestartFirmwareRetained(Adapter);
-    if (!NT_SUCCESS(status))
-        goto fail_stopped;
-    if (!Adapter->AscCpuStarted || !Adapter->FirmwareBooted ||
-        !Adapter->InitdataPublished ||
-        Adapter->FirmwareState.started == 0u ||
-        !Adapter->RtkitTransportState.rtkit.booted) {
-        status = STATUS_DEVICE_HARDWARE_ERROR;
-        goto fail_stopped;
-    }
-
-    /* Publish the epoch as one final boundary. Every producer stayed poisoned
-     * until ASC, RTKit, endpoints, INIT/DevCtrl/Kick, initdata channels and all
-     * retained queue/event bytes were live together. */
-    (VOID)InterlockedExchange(&Adapter->MailboxOverflow, 0);
-    (VOID)InterlockedExchange(&Adapter->CompletionPoisoned, 0);
-    (VOID)InterlockedExchange(&Adapter->MailboxPoisoned, 0);
-    (VOID)InterlockedExchange(&Adapter->PagingPoisoned, 0);
-    (VOID)InterlockedExchange(&Adapter->MailboxQuiescing, 0);
-    (VOID)InterlockedExchange(&Adapter->TdrDeferredAbandon, 0);
-    (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 0);
-    (VOID)InterlockedExchange(
-        &Adapter->TdrInPlaceRecoveryStage,
-        AGXW_TDR_RECOVERY_STAGE_LIVE);
-    KeMemoryBarrier();
-    AgxwMailboxQueueWorker(Adapter);
-    return STATUS_SUCCESS;
-
-fail_stopped:
-    (void)InterlockedExchange(
-        &Adapter->TdrRecoveryFallbackStatus, (LONG)status);
-    KeMemoryBarrier();
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-    (VOID)AgxwQueueCompletionFailAllLocked(
-        Adapter, NTASI_AGX_QUEUE_FAULT_RESET);
-    ExReleasePushLockExclusive(&Adapter->DeviceLock);
-    KeLeaveCriticalRegion();
-    /* The retained restart never changed PMGR ownership.  Stop a partially
-     * restarted ASC and leave every producer poisoned; do not destroy GFX/AFR
-     * state merely because fresh HELLO/UAT proof failed. */
-    if (!NT_SUCCESS(AgxwStopRestartedAscCpu(Adapter))) {
+            &Adapter->SubmissionPublicationInFlight, 0, 0) != 0) {
+        /* The sticky owner/ledger fields retain the precise reason.  This
+         * callback is not a retry API: BUSY could imply that the stopped ASC
+         * might later become restartable, which is exactly the false promise
+         * this policy removes. */
         (void)InterlockedExchange(
             &Adapter->TdrInPlaceRecoveryStage,
             AGXW_TDR_RECOVERY_STAGE_ASC_FAIL_STOP);
-        (void)InterlockedExchange(
-            &Adapter->TdrRecoveryFallbackStatus,
-            (LONG)STATUS_DEVICE_HARDWARE_ERROR);
         KeMemoryBarrier();
         return STATUS_DEVICE_HARDWARE_ERROR;
     }
-    return status;
+
+    /* Exact abandonment is complete and all producers remain poisoned.  This
+     * is the strongest truthful outcome available without a platform-owned
+     * GPU firmware reload/reset contract, so tell dxgkrnl recovery failed. */
+    (void)InterlockedExchange(
+        &Adapter->TdrInPlaceRecoveryStage,
+        AGXW_TDR_RECOVERY_STAGE_ASC_FAIL_STOP);
+    KeMemoryBarrier();
+    return STATUS_DEVICE_HARDWARE_ERROR;
 }
 
 _Use_decl_annotations_
@@ -1749,26 +2535,56 @@ static NTSTATUS AgxwSetPowerState(const PVOID MiniportDeviceContext,
                                   POWER_ACTION ActionType)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
+    BOOLEAN displayPowerWakeTransition = FALSE;
     NTSTATUS displayStatus;
+    NTSTATUS transitionEndStatus;
 
-    /* This render-only adapter publishes no child power devices. D0 is
-     * therefore bookkeeping only while the adapter is live. A lower adapter
-     * D-state is different: firmware must not be left able to DMA while the
+    /* A lower adapter D-state is different from the embedded display child's
+     * panel power policy: firmware must not be left able to DMA while the
      * platform gates GPX/AFR/GFX. Until retained-state wake is implemented,
-     * use the same permanent fail-stop as TDR. The adapter stays allocated and
-     * a later StopDevice owns ordinary reverse-order teardown. */
+     * use the same permanent fail-stop as TDR. The child D0 path below only
+     * orders retained display work; it never powers the panel itself. */
     if (adapter != NULL && DeviceUid == DISPLAY_ADAPTER_HW_ID &&
         DevicePowerState != PowerDeviceD0) {
-        if (!AgxwQuiesceGpuDmaFailStop(adapter)) {
+        if (!AgxwQuiesceGpuDmaFailStop(adapter, FALSE)) {
             KeBugCheckEx(VIDEO_TDR_FAILURE, (ULONG_PTR)adapter,
                          (ULONG_PTR)DevicePowerState, 0u, 0u);
         }
     }
     if (adapter != NULL && adapter->DisplayStarted) {
+        if (DeviceUid == APPLE_DISPLAY_CHILD_UID &&
+            DevicePowerState == PowerDeviceD0) {
+            displayStatus =
+                AgxwBeginDisplayPowerWakeTransition(adapter);
+            if (!NT_SUCCESS(displayStatus)) {
+                return displayStatus;
+            }
+            displayPowerWakeTransition = TRUE;
+        }
         displayStatus = AppleDisplayLibrarySetPowerState(
             &adapter->Display, DeviceUid, DevicePowerState, ActionType);
         if (!NT_SUCCESS(displayStatus)) {
+            if (displayPowerWakeTransition) {
+                transitionEndStatus =
+                    AgxwEndDisplayPowerWakeTransition(adapter, FALSE);
+                if (!NT_SUCCESS(transitionEndStatus)) {
+                    return transitionEndStatus;
+                }
+            }
             return displayStatus;
+        }
+        if (displayPowerWakeTransition) {
+            /* AppleDisplay has returned after releasing DcpRuntimeLock and a
+             * successful, actual child D0 has restored inherited scanout.
+             * Coalesce every slot published while the worker was gated, then
+             * retry only the newest exact direct present.  A successful no-op
+             * with PanelPowered false must not promote deferred ownership. */
+            transitionEndStatus = AgxwEndDisplayPowerWakeTransition(
+                adapter,
+                adapter->Display.DcpPlatform.Rtkit.PanelPowered != FALSE);
+            if (!NT_SUCCESS(transitionEndStatus)) {
+                return transitionEndStatus;
+            }
         }
     }
     return STATUS_SUCCESS;
@@ -1844,7 +2660,8 @@ static NTSTATUS AgxwStandardAllocationGeometry(
     uint64_t *AllocationSize,
     UINT *Width,
     UINT *Height,
-    D3DDDIFORMAT *Format)
+    D3DDDIFORMAT *Format,
+    BOOLEAN *PitchAligned128)
 {
     UINT width;
     UINT height;
@@ -1901,6 +2718,9 @@ static NTSTATUS AgxwStandardAllocationGeometry(
             }
             *pitchOut = width;
             *AllocationSize = (uint64_t)width;
+            if (PitchAligned128 != NULL) {
+                *PitchAligned128 = FALSE;
+            }
             *Width = width;
             *Height = 1u;
             return STATUS_SUCCESS;
@@ -1919,6 +2739,9 @@ static NTSTATUS AgxwStandardAllocationGeometry(
      * conversion. */
     pitch = (uint64_t)width * UINT64_C(4);
     rows = (uint64_t)height;
+    if (PitchAligned128 != NULL) {
+        *PitchAligned128 = crossAdapter ? TRUE : FALSE;
+    }
     if (crossAdapter) {
         /* Cross-adapter textures use the runtime-defined 128-byte pitch and
          * four-row height alignment. */
@@ -1952,6 +2775,7 @@ static NTSTATUS AgxwGetStandardAllocationDriverDataImpl(
     UINT width;
     UINT height;
     D3DDDIFORMAT format;
+    BOOLEAN pitchAligned128 = FALSE;
     NTSTATUS status;
 
     if (hAdapter == NULL || pGetStandardAllocationDriverData == NULL ||
@@ -1985,7 +2809,7 @@ static NTSTATUS AgxwGetStandardAllocationDriverDataImpl(
 
     status = AgxwStandardAllocationGeometry(
         pGetStandardAllocationDriverData, &allocationSize, &width, &height,
-        &format);
+        &format, &pitchAligned128);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -2011,8 +2835,16 @@ static NTSTATUS AgxwGetStandardAllocationDriverDataImpl(
         allocationPrivate->struct_size =
             (uint32_t)sizeof(*allocationPrivate);
         allocationPrivate->size = allocationSize;
-        allocationPrivate->flags =
-            AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE;
+        allocationPrivate->flags = AGXW_ALLOC_SHAREABLE |
+            (pGetStandardAllocationDriverData->StandardAllocationType ==
+                     D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE
+                 ? AGXW_ALLOC_PRIMARY
+                 : AGXW_ALLOC_WRITEBACK);
+        /* Record the stride we just told Windows to use. Without this the KMD
+         * later assumes width*4 and shears every copy of this surface. */
+        if (pitchAligned128) {
+            allocationPrivate->flags |= AGXW_ALLOC_PITCH_ALIGN128;
+        }
         allocationPrivate->align_log2 = AGXW_PAGE_BITS;
         allocationPrivate->reserved = standardDescriptor;
     }
@@ -2110,13 +2942,45 @@ static NTSTATUS AgxwCalibrateGpuClock(
     UINT32 EngineOrdinal,
     DXGKARG_CALIBRATEGPUCLOCK *pClockCalibration)
 {
-    AGXW_UNUSED(hAdapter);
-    AGXW_UNUSED(NodeOrdinal);
-    AGXW_UNUSED(EngineOrdinal);
-    AGXW_UNUSED(pClockCalibration);
-    /* Firmware does not yet export an AGX timestamp counter.  Substituting QPC
-     * would claim a clock domain the history buffer does not actually use. */
-    return STATUS_NOT_IMPLEMENTED;
+    struct agxw_clock_calibration calibration;
+    LARGE_INTEGER qpcBefore;
+    LARGE_INTEGER qpcAfter;
+    uint64_t counterFrequency;
+    uint64_t physicalCounter;
+    int status;
+
+    if (hAdapter == NULL || pClockCalibration == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* AGX user/command timestamps use the architectural physical counter
+     * converted into nanoseconds (the same contract as Linux Asahi GET_TIME),
+     * while WDDM requires the corresponding CPU QPC value.  Bracket the one
+     * CNTPCT read so the portable core can associate it with the closest
+     * overflow-safe QPC midpoint.  No GPU submission or MMIO access is needed
+     * and every operation is legal at this DDI's DISPATCH_LEVEL IRQL. */
+    counterFrequency = (uint64_t)_ReadStatusReg(ARM64_CNTFRQ_EL0);
+    qpcBefore = KeQueryPerformanceCounter(NULL);
+    physicalCounter = (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0);
+    qpcAfter = KeQueryPerformanceCounter(NULL);
+
+    status = agxw_clock_calibrate_t6020(
+        NodeOrdinal, EngineOrdinal, counterFrequency, physicalCounter,
+        (uint64_t)qpcBefore.QuadPart, (uint64_t)qpcAfter.QuadPart,
+        &calibration);
+    switch (status) {
+    case AGXW_CLOCK_OK:
+        pClockCalibration->GpuFrequency = calibration.gpu_frequency_hz;
+        pClockCalibration->GpuClockCounter = calibration.gpu_clock_counter;
+        pClockCalibration->CpuClockCounter = calibration.cpu_clock_counter;
+        return STATUS_SUCCESS;
+    case AGXW_CLOCK_ERR_FREQUENCY:
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    case AGXW_CLOCK_ERR_OVERFLOW:
+        return STATUS_INTEGER_OVERFLOW;
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
 }
 
 _Use_decl_annotations_
@@ -2124,12 +2988,36 @@ static NTSTATUS AgxwFormatHistoryBuffer(
     const HANDLE hContext,
     DXGKARG_FORMATHISTORYBUFFER *pFormatData)
 {
-    AGXW_UNUSED(hContext);
-    AGXW_UNUSED(pFormatData);
-    /* No unformatted AGX timestamp payload is emitted yet.  The non-NULL DDI
-     * is required by the render table; failure is explicit and matches the
-     * official compute sample until hardware timestamps are implemented. */
-    return STATUS_NOT_IMPLEMENTED;
+    struct agxw_history_format_result result;
+    int status;
+
+    if (hContext == NULL || pFormatData == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Current allocations never set DXGK_ALLOCATIONINFOFLAGS::HistoryBuffer,
+     * so this is an admission-complete path rather than steady-state work.
+     * Keep it truthful nonetheless: should dxgkrnl supply a native 64-bit AGX
+     * history buffer, copy only its timestamp array, honor multipass Offset,
+     * and bound every source and destination byte in the portable core. */
+    status = agxw_history_format_64(
+        pFormatData->pHistoryBuffer,
+        pFormatData->HistoryBufferSize,
+        pFormatData->pFormattedBuffer,
+        pFormatData->FormattedBufferSize,
+        pFormatData->Offset,
+        &result);
+    if (status == AGXW_HISTORY_ERR_OUTPUT) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    if (status != AGXW_HISTORY_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    pFormatData->NumTimestamps = result.num_timestamps;
+    pFormatData->Precision.PrecisionBits = result.precision_bits;
+    pFormatData->Offset = result.next_offset;
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -2265,6 +3153,14 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
             AGXW_TDR_RECOVERY_STAGE_RESET_ENTRY);
         (void)InterlockedExchange(
             &adapter->TdrInPlaceRecoveryLastStatus, (LONG)STATUS_PENDING);
+        /* One callback epoch owns one frozen render record.  This also makes
+         * a later TDR recapture the current rolling submission even if the
+         * recovered workload has not materialized another render yet. */
+        (void)InterlockedExchange(
+            &adapter->SubmitRenderTdrGeneration, 0);
+        /* The rolling record is frozen only at a proven firmware halt or
+         * physical ASC STOP.  Both paths snapshot under DeviceLock before
+         * they retire the retained submission backing. */
         KeMemoryBarrier();
         AgxwPersistTdrPagingDiagnostics(adapter);
         status = AgxwTryInPlaceTdrRecovery(adapter);
@@ -2283,7 +3179,7 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
         (void)InterlockedExchange(
             &adapter->TdrInPlaceRecoveryStage,
             AGXW_TDR_RECOVERY_STAGE_PHYSICAL_STOP);
-        stopped = AgxwQuiesceGpuDmaFailStop(adapter);
+        stopped = AgxwQuiesceGpuDmaFailStop(adapter, TRUE);
         (void)InterlockedExchange(
             &adapter->TdrRecoveryFallbackStatus,
             stopped ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR);
@@ -2321,8 +3217,8 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
     }
     /* A ResetFromTimeout synchronized inside a notification drain closes all
      * producers but cannot abandon that owner's ledger on the same stack.
-     * Restart runs after the owner unwinds: finish the original firmware halt
-     * handshake here before considering the stronger ASC STOP/START path. */
+     * Restart runs after the owner unwinds: finish a still-live firmware halt
+     * handshake, or finalize an already physical-stopped terminal epoch. */
     if (adapter != NULL) {
         disposition = agxw_tdr_restart_disposition_make(
             (uint32_t)InterlockedCompareExchange(
@@ -2335,24 +3231,18 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
     } else if (disposition == AGXW_TDR_RESTART_PUBLISH_READY) {
         status = STATUS_SUCCESS;
     } else {
-        status = STATUS_DEVICE_NOT_READY;
+        status = AgxwFinalizeTdrFailStop(adapter);
     }
     if (NT_SUCCESS(status))
         status = AgxwRestartInPlaceGpuEpoch(adapter);
-    if (!NT_SUCCESS(status)) {
+    if (!NT_SUCCESS(status) &&
+        disposition != AGXW_TDR_RESTART_FAIL_STOPPED) {
         if (adapter != NULL) {
             (void)InterlockedExchange(
                 &adapter->TdrInPlaceRecoveryStage,
-                AGXW_TDR_RECOVERY_STAGE_PHYSICAL_RESTART);
+                AGXW_TDR_RECOVERY_STAGE_PHYSICAL_STOP);
         }
-        status = AgxwRestartRetainedGpuEpoch(adapter);
-        if (adapter != NULL) {
-            (void)InterlockedExchange(
-                &adapter->TdrRecoveryFallbackStatus, (LONG)status);
-            if (NT_SUCCESS(status))
-                (void)InterlockedIncrement(
-                    &adapter->TdrRecoveryFallbackSuccesses);
-        }
+        status = AgxwFinalizeTdrFailStop(adapter);
     }
     if (adapter != NULL)
         (void)InterlockedExchange(

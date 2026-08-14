@@ -304,6 +304,17 @@ NTSTATUS AppleLidAngleDartInspect(PNTASI_LAS_ADAPTER Adapter)
                                            NTASI_AOP_DART_STREAM_AOP *
                                                NTASI_DART_T8110_TCR_STRIDE);
 
+    /*
+     * Diagnostic: record the raw DART state so a failed bypass check is legible
+     * over the telemetry snapshot (reserved fields, no struct growth).  tcrAop
+     * carries the translate/bypass bits; page size and stream count are the
+     * other two gates.
+     */
+    Adapter->StartTelemetry.reserved0 = tcrAop;
+    Adapter->StartTelemetry.reserved1 = params1;
+    Adapter->StartTelemetry.reserved2 = (uint8_t)(streams > 0xffu ? 0xffu : streams);
+    Adapter->StartTelemetry.reserved3 = (uint8_t)log2PageSize;
+
     if (log2PageSize != NTASI_DART_T8110_PAGE_SHIFT ||
         streams <= NTASI_AOP_DART_STREAM_AOP) {
         Adapter->DataPath = NtasiLasDataPathBlockedParams;

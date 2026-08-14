@@ -96,6 +96,13 @@ enum asi_dcpep_msg_type {
 #define ASI_DCPEP_SETSHMEM_DVA_SHIFT 16u
 #define ASI_DCPEP_SETSHMEM_FLAG_MASK ASI_DCPEP_GENMASK(7, 4)
 #define ASI_DCPEP_SETSHMEM_FLAG_SHIFT 4u
+/* m1n1 commit 39f933ec documents the two operations carried by FLAG:
+ * zero queries IOMFB's current shared-memory IOVA, while four installs the
+ * DVA and begins the InitComplete handshake.  The endpoint initializer must
+ * use SET; sending QUERY merely returns the current value and can never make
+ * a fresh allocation ready. */
+#define ASI_DCPEP_SETSHMEM_FLAG_QUERY 0u
+#define ASI_DCPEP_SETSHMEM_FLAG_SET 4u
 
 /* ---- Msg fields (TYPE=2, dcpep.py:30-35) ---- */
 
@@ -211,10 +218,8 @@ enum asi_dcpep_status {
 /* TYPE field, bits[3:0]. Always defined for any 64-bit value. */
 uint8_t asi_dcpep_msg_type(uint64_t msg);
 
-/* AP->DCP once at init: SetShmem(DVA=dva, FLAG=0) -- FLAG is a real wire
- * field (dcpep.py:16) but is never set to anything but its zero default
- * anywhere in the source tree; asi_dcpep_msg_set_shmem_parse below still
- * decodes it in case a future capture shows otherwise. */
+/* AP->DCP once at init: SetShmem(DVA=dva, FLAG=4).  FLAG=0 is the distinct
+ * query operation and provably does not install the supplied DVA. */
 uint64_t asi_dcpep_msg_set_shmem(uint64_t dva);
 
 /* Parse a SetShmem message. Rejects (ASI_DCPEP_ERR_TYPE) anything whose
@@ -382,10 +387,10 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define ASI_DCPEP_SWAP_SURFACE_COUNT 4u
 #define ASI_DCPEP_SWAP_SURFACE2_COUNT 5u
 #define ASI_DCPEP_SWAP_REC_V13_5_SIZE 0x468u
-#define ASI_DCPEP_IOSURFACE_V13_5_SIZE 0x88u
+#define ASI_DCPEP_IOSURFACE_V13_5_SIZE 0x22Cu
 #define ASI_DCPEP_SWAP_START_V13_5_INPUT_SIZE 24u
 #define ASI_DCPEP_SWAP_START_V13_5_OUTPUT_SIZE 24u
-#define ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE 0x9C0u
+#define ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE 0x1884u
 #define ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE 12u
 #define ASI_DCPEP_SWAP_TS1_OFFSET 0x00u
 #define ASI_DCPEP_SWAP_TS2_OFFSET 0x08u
@@ -412,6 +417,12 @@ struct asi_dcpep_swap_submit_v13_5 {
     uint8_t backlight_power;
 };
 
+/* Validate all geometry/timestamp/backlight invariants without writing the
+ * fixed-size payload.  Present uses this before reserving a swap id so a
+ * local argument error cannot be misclassified as an uncertain transport. */
+int asi_dcpep_swap_submit_v13_5_validate(
+    const struct asi_dcpep_swap_submit_v13_5 *config);
+
 /* A407's inline InOutPtr(uint) + InOutPtr(IOUserClient) payload. */
 int asi_dcpep_swap_start_v13_5_pack(
     uint32_t requested_swap_id,
@@ -420,8 +431,8 @@ int asi_dcpep_swap_start_v13_5_response_parse(
     const uint8_t *response, size_t response_size, uint32_t *swap_id,
     uint32_t *ret);
 
-/* True only for the native J414s geometry and a requested 120 Hz-or-higher
- * mode.  This is the policy gate used by Display before setting A408 fields. */
+/* True only for the native J414s geometry at the exact selected 120 Hz mode.
+ * This is the policy gate used by Display before setting A408 fields. */
 bool asi_dcpep_j414s_uses_timestamps(uint32_t width, uint32_t height,
                                        uint32_t refresh_hz);
 

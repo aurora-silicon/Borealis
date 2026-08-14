@@ -258,14 +258,15 @@ static struct fixture *fixture_new_internal(bool parsed_attachments)
     }
 
     f->resources.queue_id = 7;
+    f->resources.firmware_queue_id = 0x1234u;
     f->resources.vm_slot = 6;
     f->resources.counter_base = 100;
     f->resources.notifier_dva = UINT64_C(0x500000000);
     f->resources.queue_info_dva[0] = UINT64_C(0x500010000);
     f->resources.queue_info_dva[1] = UINT64_C(0x500020000);
     f->resources.queue_info_dva[2] = UINT64_C(0x500030000);
-    f->resources.stats_dva[0] = UINT64_C(0x500040000);
-    f->resources.stats_dva[1] = UINT64_C(0x500050000);
+    f->resources.stats_dva[0] = UINT64_C(0x500040004);
+    f->resources.stats_dva[1] = UINT64_C(0x500050008);
     f->resources.stats_dva[2] = UINT64_C(0x500060000);
     f->resources.buffer_info_dva = UINT64_C(0x500070000);
     f->resources.buffer_kernel_dva = UINT64_C(0x500080000);
@@ -328,8 +329,12 @@ static void test_mixed_materialization(void)
         binding(f, 0, NTASI_AGX_MEMORY_INIT_BUFFER);
     struct ntasi_agx_submission_binding vertex =
         binding(f, 0, NTASI_AGX_MEMORY_VERTEX_WORK);
+    struct ntasi_agx_submission_binding vertex_micro =
+        binding(f, 0, NTASI_AGX_MEMORY_VERTEX_MICROSEQ);
     struct ntasi_agx_submission_binding fragment =
         binding(f, 0, NTASI_AGX_MEMORY_FRAGMENT_WORK);
+    struct ntasi_agx_submission_binding fragment_micro =
+        binding(f, 0, NTASI_AGX_MEMORY_FRAGMENT_MICROSEQ);
     struct ntasi_agx_submission_binding compute =
         binding(f, 1, NTASI_AGX_MEMORY_COMPUTE_WORK);
     const uint8_t *scene_raw;
@@ -360,6 +365,29 @@ static void test_mixed_materialization(void)
                   ntasi_agx_stamp_next(ntasi_agx_stamp_init(4)) &&
               f->result->commands[1].event_seq[0] == 12,
           "source-pinned counters, stamps, and event sequences");
+    check(f->result->render_count == 1u,
+          "materializer carries exactly one TVB increment per render");
+    check(get_u32le((const uint8_t *)vertex_micro.cpu_address + 0x44u) ==
+                  f->resources.firmware_queue_id &&
+              get_u32le((const uint8_t *)fragment_micro.cpu_address + 0x5cu) ==
+                  f->resources.firmware_queue_id &&
+              ((const uint8_t *)vertex.cpu_address)
+                      [NTASI_AGX_G14X_VTX_CLIENT_SEQUENCE] ==
+                  (uint8_t)f->resources.firmware_queue_id &&
+              ((const uint8_t *)fragment.cpu_address)
+                      [NTASI_AGX_G14X_FRG_CLIENT_SEQUENCE] ==
+                  (uint8_t)f->resources.firmware_queue_id &&
+              f->reservation.queue_id != f->resources.firmware_queue_id,
+          "firmware queue identity is distinct from recyclable logical id");
+    check(get_u64le((const uint8_t *)vertex_micro.cpu_address + 0x2cu) ==
+                  f->resources.stats_dva[0] &&
+              get_u64le((const uint8_t *)vertex_micro.cpu_address + 0x1acu) ==
+                  f->resources.stats_dva[0] &&
+              get_u64le((const uint8_t *)fragment_micro.cpu_address + 0x24u) ==
+                  f->resources.stats_dva[1] &&
+              get_u64le((const uint8_t *)fragment_micro.cpu_address + 0x1ecu) ==
+                  f->resources.stats_dva[1],
+          "Start/Finalize use embedded vertex+4 and fragment+8 statistics payloads");
 
     scene_raw = (const uint8_t *)scene.cpu_address;
     check(get_u64le(scene_raw + 0x00) == control.dva &&
@@ -504,6 +532,17 @@ static void test_preflight_atomicity(void)
     check(first[0] == 0xa5 &&
               memcmp(snapshot, f->result, sizeof(snapshot)) == 0,
           "failed second-command preflight mutates no binding or output");
+    f->submit.commands[1].payload.compute.cdm_ctrl_stream_end =
+        f->submit.commands[1].payload.compute.cdm_ctrl_stream_base + 0x100u;
+    f->resources.firmware_queue_id = 0u;
+    check(ntasi_agx_submission_materialize(
+              &f->submit, &f->memory, f->bindings, &f->reservation,
+              &f->resources, f->timestamps, f->scene_slot, f->result) ==
+              NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_ARGUMENT,
+          "reserved firmware queue identity fails before serialization");
+    check(first[0] == 0xa5 &&
+              memcmp(snapshot, f->result, sizeof(snapshot)) == 0,
+          "firmware identity rejection mutates no binding or output");
     fixture_free(f);
 }
 
@@ -546,12 +585,33 @@ static void test_tvb_growth_is_fail_closed(void)
     fixture_free(f);
 }
 
+static void test_stats_payload_alignment(void)
+{
+    struct fixture *f = fixture_new();
+
+    f->resources.stats_dva[0] += 2u;
+    check(ntasi_agx_submission_materialize(
+              &f->submit, &f->memory, f->bindings, &f->reservation,
+              &f->resources, f->timestamps, f->scene_slot, f->result) ==
+              NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESOURCE,
+          "reject vertex statistics payload not aligned to four bytes");
+    f->resources.stats_dva[0] -= 2u;
+    f->resources.stats_dva[1] += 4u;
+    check(ntasi_agx_submission_materialize(
+              &f->submit, &f->memory, f->bindings, &f->reservation,
+              &f->resources, f->timestamps, f->scene_slot, f->result) ==
+              NTASI_AGX_SUBMISSION_MATERIALIZE_ERR_RESOURCE,
+          "reject fragment statistics payload not aligned to eight bytes");
+    fixture_free(f);
+}
+
 int main(void)
 {
     test_mixed_materialization();
     test_fragment_attachment_suppression();
     test_index_zero_prior_event();
     test_tvb_growth_is_fail_closed();
+    test_stats_payload_alignment();
     test_preflight_atomicity();
     printf("agx-submission-materialize: exact composite serializer passed\n");
     return 0;

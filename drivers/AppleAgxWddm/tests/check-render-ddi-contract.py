@@ -22,8 +22,6 @@ for field, callback in {
     "DxgkDdiGetStandardAllocationDriverData":
         "AgxwGetStandardAllocationDriverData",
     "DxgkDdiQueryDependentEngineGroup": "AgxwQueryDependentEngineGroup",
-    "DxgkDdiCalibrateGpuClock": "AgxwCalibrateGpuClock",
-    "DxgkDdiFormatHistoryBuffer": "AgxwFormatHistoryBuffer",
     "DxgkDdiSetStablePowerState": "AgxwSetStablePowerState",
     "DxgkDdiControlInterrupt": "AgxwControlInterrupt",
 }.items():
@@ -45,8 +43,10 @@ require(count_branch < stride_read,
 require("suppliedStride < sizeof(DXGK_SEGMENTDESCRIPTOR4)" in CAPS,
         "QUERYSEGMENT4 does not validate the OS stride")
 require("seg->Flags.Aperture = 1;" in CAPS, "aperture segment is absent")
-require("seg->Flags.CacheCoherent = 1;" in CAPS,
-        "aperture is not cache coherent")
+require("seg->Flags.CacheCoherent = 0;" in CAPS
+        and "mmu->CacheCoherentMemorySupported = 0;" in CAPS
+        and "caps->PresentationCaps.NoCacheCoherentApertureMemory = 1;" in CAPS,
+        "non-snooping AGX memory is advertised as cache coherent")
 require("seg->Flags.CpuVisible" not in CAPS,
         "CpuVisible is meaningless on an aperture segment")
 require("seg->Flags.PopulatedFromSystemMemory" not in CAPS,
@@ -159,8 +159,12 @@ require("DxgkDdiCancelCommand" not in ENTRY,
 require("InternalGpuVirtualAddressRangeStart = 0u" in CAPS and
         "InternalGpuVirtualAddressRangeEnd = 0u" in CAPS,
         "driver-private UAT carveout leaks into the OS internal-VA range")
-require("AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE" in ENTRY,
-        "standard allocation does not emit the tested shareable cached policy")
+require("D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE" in ENTRY and
+        "? AGXW_ALLOC_PRIMARY" in ENTRY and
+        ": AGXW_ALLOC_WRITEBACK" in ENTRY,
+        "standard primary is not separated from cached non-primary policy")
+require("info->FlagsWddm2.Cached = plan.primary ? 0u : plan.cached;" in MEMORY,
+        "KMD output does not explicitly suppress Cached for a primary")
 require("AGXW_RESOURCE_PRIVATE_VERSION" in ENTRY and
         "AGXW_ALLOC_PRIVATE_VERSION" in ENTRY,
         "standard allocation blobs do not use the current private ABI")

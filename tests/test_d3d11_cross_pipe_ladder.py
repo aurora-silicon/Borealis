@@ -17,7 +17,24 @@ class D3D11CrossPipeLadderTests(unittest.TestCase):
         self.assertLess(delay, graphics)
         self.assertIn("--compute-only", source)
         self.assertIn("--graphics-only", source)
+        self.assertIn("--create-only", source)
+        self.assertIn("J414S_D3D11_CREATE_ONLY_PASS", source)
+        self.assertLess(source.index("J414S_D3D11_CREATE_ONLY_PASS"),
+                        source.index("ID3D11Device_QueryInterface"))
+        self.assertIn("--setup-only", source)
+        self.assertIn("--direct-dxvk", source)
+        self.assertIn("--preload-icd", source)
+        self.assertIn("LoadLibraryExA(g_preload_icd_path", source)
+        self.assertLess(source.index("LoadLibraryExA(g_preload_icd_path"),
+                        source.index("load_from_dir(g_direct_dxvk_dir"))
+        self.assertIn("DIRECT renamed DXVK + Honeykrisp on AGX (no Triton)", source)
+        self.assertLess(source.index("J414S_D3D11_COMPUTE_SETUP_ONLY_PASS"),
+                        source.index("ID3D11DeviceContext_Dispatch"))
+        self.assertLess(source.index("J414S_D3D11_GRAPHICS_SETUP_ONLY_PASS"),
+                        source.index("ID3D11DeviceContext_Draw"))
         self.assertIn("J414S_D3D11_INTER_RUNG_DELAY_COMPLETE", source)
+        self.assertIn("GetDeviceRemovedReason(compute)", source)
+        self.assertIn("GetDeviceRemovedReason(graphics)", source)
         self.assertIn("value > 60000ul", source)
 
     def test_ladder_is_fail_closed_and_orders_fresh_device_abis(self):

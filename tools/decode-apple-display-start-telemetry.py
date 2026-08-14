@@ -93,9 +93,9 @@ SIGNATURE = _parse_define(
 )
 VERSION = _parse_define(r"APPLE_DISPLAY_START_TELEMETRY_VERSION\s+(\d+)u")
 
-# v2 and v3 are exact prefixes of v4.  The compiler-generated current layout
+# v2, v3, and v4 are exact prefixes of v5.  The compiler-generated current layout
 # can decode every physically present legacy field without inventing suffixes.
-KNOWN_LEGACY_LAYOUTS = frozenset({(2, 160), (3, 168)})
+KNOWN_LEGACY_LAYOUTS = frozenset({(2, 160), (3, 168), (4, 176)})
 
 
 def _parse_struct_fields() -> list[tuple[str, str]]:
@@ -184,6 +184,41 @@ STATUS_NAMES = {
     0xC0000186: "STATUS_DEVICE_PROTOCOL_ERROR",
     0xC0000469: "STATUS_DEVICE_HARDWARE_ERROR",
 }
+
+DCPEP_CORE_STATUS_NAMES = {
+    0: "ASI_DCP_DCPEP_RUNTIME_OK",
+    -180: "ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT",
+    -181: "ASI_DCP_DCPEP_RUNTIME_ERR_STATE",
+    -182: "ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT",
+    -183: "ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT",
+    -184: "ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL",
+    -185: "ASI_DCP_DCPEP_RUNTIME_ERR_RANGE",
+    -186: "ASI_DCP_DCPEP_RUNTIME_ERR_FIRMWARE",
+}
+
+
+def dcpep_core_status_text(value: int) -> str:
+    if value == 0x7FFFFFFF:
+        return "NOT ATTEMPTED"
+    return f"{value} {DCPEP_CORE_STATUS_NAMES.get(value, 'UNKNOWN')}"
+
+
+def dcpep_payload_text(value: int) -> str:
+    msg_type = value & 0xF
+    if msg_type == 0:
+        return (
+            f"0x{value:016X} type=SetShmem "
+            f"dva=0x{value >> 16:X} flag={(value >> 4) & 0xF}"
+        )
+    if msg_type == 1:
+        return f"0x{value:016X} type=InitComplete"
+    if msg_type == 2:
+        return (
+            f"0x{value:016X} type=Msg ctx={(value >> 8) & 0xF} "
+            f"ack={(value >> 6) & 1} off=0x{(value >> 16) & 0xFFFF:X} "
+            f"len=0x{value >> 32:X}"
+        )
+    return f"0x{value:016X} type={msg_type} (unrecognised)"
 
 # The initializer writes STATUS_NOT_SUPPORTED into every per-stage status as
 # a "never recorded" sentinel (AppleDisplayInitializeStartTelemetry).  These
@@ -488,6 +523,27 @@ def report(record: dict[str, int], provenance: str = "") -> int:
                   f"{('NOT PRESENT' if dcpep_ready is None else dcpep_ready)}"
                   + ("   init status: NOT PRESENT" if dcpep_status is None
                      else f"   init status: {status_text(dcpep_status, 'dcpep_init_status')}"))
+            core_status = record.get("dcpep_core_status")
+            if core_status is not None:
+                print(f"  dcpep core status    : {dcpep_core_status_text(core_status)}")
+                print(f"  init polls/elapsed   : "
+                      f"{record.get('dcpep_init_poll_count')} / "
+                      f"{record.get('dcpep_init_elapsed_us')} us")
+                print(f"  shmem DVA            : "
+                      f"0x{record.get('dcpep_shmem_dva', 0):016X}")
+                print(f"  SetShmem tx          : "
+                      f"{dcpep_payload_text(record.get('dcpep_set_shmem_payload', 0))}")
+                print(f"  endpoint messages    : "
+                      f"{record.get('dcpep_init_message_count')} "
+                      f"ignored {record.get('dcpep_init_ignored_count')}")
+                if record.get("dcpep_init_message_count", 0):
+                    print(f"  first endpoint word  : "
+                          f"{dcpep_payload_text(record.get('dcpep_first_payload', 0))}")
+                    print(f"  last endpoint word   : "
+                          f"{dcpep_payload_text(record.get('dcpep_last_payload', 0))}")
+                else:
+                    print("  first endpoint word  : NOT OBSERVED")
+                    print("  last endpoint word   : NOT OBSERVED")
             print(f"  dcpep callbacks      : seen "
                   f"{record.get('dcpep_callbacks_seen')} declined "
                   f"{record.get('dcpep_callbacks_declined')} last tag "

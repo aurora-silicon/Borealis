@@ -5,6 +5,650 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+;  0.89.0.0 (2026-08-14): FIX empty SSID names (blocked connecting by name). Every
+; scanned network showed a blank name because the synthesized beacon relied on the
+; firmware IE blob carrying the SSID element, which this firmware leaves empty;
+; BSSID/channel came through (set directly on the WDI entry) but the name did not,
+; so WlanSvc could not match a profile SSID and "connect" reported the network
+; unavailable. AppleBcmWifiBuildBeaconFrame now synthesizes the SSID element (id 0)
+; from the reliably-parsed fixed bss_info SSID field and drops a duplicate leading
+; SSID element from the blob. Falls back to the blob verbatim when the fixed field
+; is empty (genuine hidden SSID).
+;
+;  0.88.0.0 (2026-08-14): FIX Wi-Fi "Signal" 0% (blocked connecting). 0.87 made
+; scans list networks, but every BSS showed 0% signal because the BSS_ENTRY_LIST
+; indication hardcoded SignalInfo.LinkQuality = 0. Windows derives the signal
+; percentage and network-selection weight from LinkQuality (0..100), not RSSI, so
+; 0 rendered every network unreachable. RSSI (dBm at bss_info +78) was already
+; parsed correctly; now LinkQuality is mapped from it with the standard
+; WlanSignalQuality curve (<=-100 dBm=>0, >=-50 dBm=>100, 2*(rssi+100) between).
+;
+;  0.87.0.0 (2026-08-14): THE SCAN FIX -- implement escan scan-params v3. With
+; 0.86 events finally activated, but scans still returned 0 networks and
+; telemetry showed event_count 0: the firmware NEVER emitted a scan event. Root
+; cause: this firmware reports scan interface version 3 (proto_scan_version=3),
+; and ScanCore built only v1/v2, so AppleBcmWifiBuildEscanRequestVersioned
+; refused every scan by name and WdiScanSubmit never sent the escan to firmware.
+; brcmf_scan_params_v3_le is byte-identical to v2 (its one changed field, v2's
+; PAD, is "ssid_type", default 0), so v3 reuses the v2 geometry and stamps
+; version=3. Negotiate now flags only v4+ unsupported.
+;
+;  0.86.0.0 (2026-08-14): FIX the event_msgs mask LENGTH. 0.85 uncapped the GET
+; buffer, so the ioctl finally reached firmware -- which then rejected it
+; (bcmerror -> STATUS_DEVICE_DATA_ERROR) because the driver asked for a 64-byte
+; mask. This part is "wcc" (BRCMF_WCC_E_LAST=213), so its event mask is
+; DIV_ROUND_UP(213,8)=27 bytes -- APPLE_BCM_WIFI_EVENT_MASK_BYTES, exactly what
+; mainline brcmfmac programs on this chip. AppleBcmWifiHwActivateEvents now GETs/
+; ORs/SETs at 27, falls back to the event_msgs_ext struct framing if plain is
+; refused, and telemetry v55 records the RAW firmware bcmerror of each ioctl (the
+; NTSTATUS collapsed BADLEN/BADARG/UNSUPPORTED into one code).
+;
+;  0.85.0.0 (2026-08-14): FIX the event_msgs GET buffer cap. 0.84's read-modify-
+; write event activation was correct, but AppleBcmWifiHwIovarGet framed its request
+; in a 48-byte scratch buffer, and name("event_msgs\0")=11 + a 64-byte mask = 75
+; overflowed it -- so the GET returned STATUS_INVALID_PARAMETER (0xC000000D) without
+; ever issuing the ioctl (event_mask_get_len read back 0). Enlarged the scratch
+; frame to 128. Only event_msgs used an output larger than 16 bytes, which is why
+; nothing tripped this before.
+;
+;  0.84.0.0 (2026-08-14): FIX event_msgs -> scan results. With 0.82/0.83 WiFi
+; enumerated in Settings and WlanSvc issued WDI_TASK_SCAN, but scans returned 0
+; networks: event_msgs failed (0xC000009C) in BOTH plain and ext framings, so the
+; chip emitted no ESCAN_RESULT events. Root cause: the driver sent a from-scratch
+; fixed 27-byte mask -- mismatching the firmware's event count and clearing every
+; bit the firmware defaults on. Replaced with AppleBcmWifiHwActivateEvents: GET
+; the firmware's own event mask, OR our events (SET_SSID/DEAUTH/LINK/ESCAN_RESULT/
+; ...) into it, and SET it back at the firmware's reported length -- exactly
+; brcmf_fweh_activate_events. Telemetry v54 records the firmware mask length.
+;
+; 0.83.0.0 (2026-08-14): accept WDI_SET_LOCATION_PRIVACY (138). With 0.82 the
+; interface finally enumerated in Settings (radio on) and WiFiCx drove the full
+; init (8 WDI commands, M4s flowing); the trace showed WlanSvc's SET_LOCATION_
+; PRIVACY was being refused. Handle it like SET_ADAPTER_CONFIGURATION -- header
+; success, nothing to program -- so the init/scan path carries no avoidable
+; refusals. (The network-list gate itself is Windows per-user Location consent,
+; not the driver.)
+;
+; 0.82.0.0 (2026-08-14): THE ENUMERATION FIX -- add the native-802.11 Ndi
+; bind-media (LowerRange="wlan") to the install sections. v53 proved the whole
+; driver stack works (adapter operational, TX+RX queues created) yet WlanSvc
+; still showed no interface; live-registry analysis found the miniport advertised
+; NO bind-media, so NDIS's bind engine computed ZERO nwifi (Native WiFi LWF)
+; bindings -> the mandatory filter never attached -> the adapter never reached
+; WlanSvc (WiFiCx sends one config command then silence, empty WLAN log). The INF
+; was simply missing the Ndi\Interfaces AddReg every native-802.11 miniport ships.
+; Added [NativeWifiNdiReg] (HKR Ndi Service + Interfaces Upper/LowerRange) to both
+; Physical_Install.NT and Synthetic_Install.NT. Requires a clean (re)install so
+; the wlan bind-media is stamped into NetworkSetup2.
+;
+; 0.81.0.0 (2026-08-14): DATAPATH-QUEUE DISCRIMINATOR (diagnostic). 0.80's
+; rate-list fill did NOT enumerate (trace still commands_seen=1) -- and since
+; WiFiCx DOES send SET_ADAPTER_CONFIGURATION, the adapter init actually
+; succeeded, so the empty-rate-list/NDIS-reject theory was wrong and the wedge
+; is after config. Telemetry v53 adds tx_queue_created/rx_queue_created (from the
+; EvtCreateTx/RxQueue callbacks, persisted by the poll timer) + adapter_start_status,
+; to answer the decisive question: did WiFiCx create the operational datapath
+; after config (queues created -> wedge is later in the port/state machine) or
+; not (queues absent -> it never got that far). No behaviour change.
+;
+; 0.80.0.0 (2026-08-14): FILL HT/VHT/HE RATE LISTS -> WlanSvc ENUMERATION.
+; The 0.79 WDI trace proved WiFiCx sends exactly ONE command
+; (WDI_SET_ADAPTER_CONFIGURATION), we M3-complete it correctly, and WiFiCx goes
+; silent -- it fails autonomously INSIDE its adapter-init consumption step, not
+; waiting on our WDI surface. Root cause: WdiFillPhyInfo published HT/VHT/HE PHYs
+; (and the HE-only 6 GHz band) with EMPTY data-rate lists. WiFiCx builds the
+; mandatory native-802.11 dot11 adapter attributes from each PHY's rate list and
+; NDIS rejects the adapter at MiniportInitialize when a published PHY has zero
+; rates -- a silent failure that exactly matches the trace. Fix: publish the
+; 802.11 OFDM mandatory rate set (6..54 Mb/s, real supported rates) for HT/VHT/HE,
+; as the Microsoft WiFiCx sample does (placeholder legacy rates even for HE/EHT).
+; The v52 WDI trace stays in so the next read confirms WiFiCx now advances past
+; command #1. Real per-MCS rate derivation from the chip is still a later lever.
+;
+; 0.79.0.0 (2026-08-14): WDI COMMAND TRACE (diagnostic). 0.78's M4 fix was
+; necessary but did NOT make WlanSvc enumerate the interface (verified on
+; hardware: adapter created, caps published, but still "no wireless interface"),
+; and event_msgs fails in BOTH ext and plain forms -- so a further WDI init
+; command is being refused. The driver logs via DbgPrintEx (no debugger attached
+; = invisible), so telemetry v52 now records the WDI command sequence
+; (wdi_commands_seen / _refused / _last_refused_message_id / _indications_sent +
+; a 16-entry message-id ledger). The dispatch runs up to DISPATCH_LEVEL so it
+; only updates memory + sets WdiTraceDirty; the passive poll timer persists it.
+; Next hot-restart's v52 record names the command WiFiCx sends that we refuse.
+;
+; 0.78.0.0 (2026-08-14): SURFACE THE INTERFACE TO WlanSvc + FIX event_msgs.
+; With 0.77 the adapter registered as a native-802.11 "Wi-Fi" interface (all
+; caps published, 331 channels) but WlanSvc never enumerated it. Root cause:
+; WiFiCx runs WDI_TASK_SET_RADIO_STATE as the first task of its post-adapter
+; init and serializes on the TASK COMPLETION INDICATION (M4); WdiHandleSetRadioState
+; sent only the M3 request-completion plus an unsolicited RADIO_STATUS, never
+; WDI_INDICATION_SET_RADIO_STATE_COMPLETE with the M1 transaction id -- so WiFiCx
+; pended bring-up forever. Added the M4 (matches the Microsoft WiFiCx sample).
+; Also: event_msgs was sent in the Cypress "event_msgs_ext" framing, which this
+; Apple (wcc) firmware rejects (0xC000009C); on that failure we now retry the
+; plain "event_msgs" form (what upstream wcc always sends), so ESCAN_RESULT/LINK
+; events arm and the WDI scan/connect completions can fire.
+;
+; 0.77.0.0 (2026-08-14): DOWNLOAD THE CLM REGULATORY BLOB (make WiFi actually
+; usable). With 0.76 the adapter boots, GET_VERSION works and the adapter is
+; created, but WlanSvc showed NO wireless interface. Fresh v50 telemetry pinned
+; it: "chanspecs" returns SUCCESS with count 0 -> no band/PHY caps published ->
+; no interface. Root cause: the BCM4388 firmware has NO built-in regulatory
+; table (tokara.clmb IS the Country-Locale Matrix), and this driver verified the
+; blob at manifest load but NEVER pushed it to the chip -- there was no clmload
+; path at all. Added AppleBcmWifiHwDownloadClm (chunked "clmload", a direct port
+; of brcmf_c_download_blob) and call it in the bring-up right after version
+; negotiation, before the event mask and BRCMF_C_UP -- the reference's preinit
+; position. Telemetry v51 appends clm_status / clm_bytes / clm_fw_status so the
+; next boot proves whether the regulatory table was accepted. Expected to make
+; chanspecs non-empty (and likely fix the event_msgs DEVICE_DATA_ERROR too).
+;
+; 0.76.0.0 (2026-08-14): FIX A SECOND 0x19E, THIS ONE ON TEARDOWN/SHUTDOWN.
+; 0.75 let the adapter live long enough to be torn down for the first time on
+; hardware, and shutdown bugchecked BUGCODE_NETADAPTER_DRIVER again. Root cause:
+; a single shared EvtCancel callback called NetTxQueueGetRingCollection (function
+; table index 66) unconditionally, but it was registered for BOTH queues, so
+; cancelling the RX queue called the TX accessor on an RX handle -- a
+; type-checked NetAdapterCx contract violation. Split into
+; AppleBcmWifiEvtCancelTxQueue / ...RxQueue (NetTx/RxQueueGetRingCollection
+; respectively), exactly as the advance callbacks are already split. Confirmed
+; from the live v50 telemetry that firmware boot + GET_VERSION + adapter-create
+; all work now; the remaining functional gap (empty chanspecs -> no band/PHY
+; caps -> WlanSvc shows no interface) is tracked separately.
+;
+; 0.75.0.0 (2026-08-14): FIX THE 0x19E ADAPTER-START BUGCHECK. 0.74 enabled
+; on hardware and bugchecked BUGCODE_NETADAPTER_DRIVER (0x19E, subcode 0x16).
+; Root-caused from the crash minidump: ARM64 fp-chain WifiCx -> netadaptercx ->
+; AppleBcmWifi+0x55f8 -> netadaptercx -> KeBugCheckEx; the +0x55f8 call is
+; NetFunctions[63] = NetTxQueueCreate, and NET_PACKET_QUEUE_CONFIG_INIT was
+; passed NULL for its _In_ (REQUIRED) EvtSetNotificationEnabled callback in both
+; AppleBcmWifiEvtCreateTxQueue and ...RxQueue. Implemented real per-queue
+; EvtSetNotificationEnabled gates (RX flushes staged FIFO backlog on re-enable;
+; TX records state, completes synchronously) and gated the RX producer wake on
+; the enable flag to honour the edge-triggered contract. No datapath behaviour
+; change beyond making the queues creatable.
+;
+; 0.74.0.0 (2026-08-14): WIRE THE 0.73 BUILDERS + PUBLISH REAL WiFiCx
+; CAPABILITIES. 0.71 proved the transport, 0.73 built the versioned fwil
+; builders, and the driver still presented no Wi-Fi interface: nothing
+; CALLED the new entry points, and no band/PHY capabilities were ever
+; published for WlanSvc to surface an interface from. Both halves land
+; here; every step leaves a v50 telemetry receipt.
+;
+; WIRING (completes 0.73's flagged list). Hardware.c negotiates the
+; firmware interface versions once, right after GET_VERSION, exactly as
+; brcmf_feat_attach() does (Asahi reference feature.c:340-408): "join_ver"
+; major, else the "wlc_ver" branch rule (14.2/14.4, 16.1+, >= 17 => v1;
+; feature.c:26-35); "scan_ver" major, absent => 1; the "event_msgs_ext"
+; int-GET probe (feature.c:353). Wdi.c now routes connect through
+; AppleBcmWifiBuildConnectSequenceEx with the negotiated join version AND
+; the RSNE/WPA IE mined from the connect request's
+; AssociationRequestVendorIE blob (which also yields the "mfp" iovar);
+; arms the direct BRCMF_C_SET_SSID fallback and issues it when the join
+; iovar fails, the reference's own recovery (cfg80211.c:2320-2360); scans
+; go out via AppleBcmWifiBuildEscanRequestVersioned in the negotiated
+; layout; disconnect/reset feed the REAL peer + 802.11 reason from
+; WDI_TASK_DISCONNECT into AppleBcmWifiBuildDisconnectOpEx; and
+; WDI_ABORT_TASK gains a handler that sends AppleBcmWifiBuildScanAbort's
+; params body as direct BRCMF_C_SCAN (cfg80211.c:869-878) -- there was no
+; abort caller at all. The event mask goes out in the ext framing when the
+; probe lands (fweh.c:524-533). AppleBcmWifi.c handles the three newly
+; enabled events: DEAUTH(5) joins the link-down family (as in
+; brcmf_notify_connect_status), ROAM(19) retargets the cached BSSID on
+; success (full WiFiCx roam indication deliberately not fabricated),
+; MIC_ERROR(17) logs loudly (CCMP-only driver; TKIP countermeasures
+; cannot apply). ALSO FOUND: the WDI work item had no
+; WDI_SET_ADD_CIPHER_KEYS case -- parsed, validated, M3-acknowledged keys
+; were never sent to firmware; fixed.
+;
+; CAPABILITIES (what WlanSvc needs to surface Wi-Fi). Band and PHY
+; capabilities are now published -- MEASURED, never fabricated: the
+; "chanspecs" iovar (BRCMF_DCMD_MEDLEN buffer, cfg80211.c:6962-7135)
+; decoded under the GET_VERSION io type yields the per-band 20 MHz channel
+; lists and channel widths; nmode/vhtmode/"he" ENABLE (xtlv,
+; cfg80211.c:7494-7517) yield the PHY types; rxchain/txchain popcounts are
+; recorded. WifiDeviceSetBandCapabilities/WifiDeviceSetPhyCapabilities
+; (pinned WDK wificx/1.2) are called after BRCMF_C_UP and BEFORE
+; FirmwareReady, so the adapter (still gated on a genuinely-ready
+; transport in EvtCreateAdapter) can only exist after publication. Zero
+; decoded chanspecs publishes NOTHING -- fail-closed. HONEST GAPS,
+; FLAGGED: HT/VHT/HE rate tables are published EMPTY (per-MCS derivation
+; from the chip not implemented); legacy PHYs carry the standard 802.11
+; rate tables (the reference's own __wl_rates split); 6 GHz is dropped
+; unless the he probe confirms 11ax. CORRECTED EN ROUTE: the chanspec-list
+; parser read __le16 entries where the wire struct is __le32 count +
+; __le32 elements with the chanspec in the low half (fwil_types.h:933-936,
+; cfg80211.c:7029) -- a real reply would have decoded as garbage.
+; Telemetry v49 -> v50 (2176 -> 2264 bytes, append-only): negotiated
+; versions, fallback receipts, event-mask form, adapter-exposure verdict,
+; capability-probe receipts, per-band channel counts, and every
+; WifiDeviceSet* return status.
+; 0.73.0.0 (2026-08-14): FWIL ASSOCIATION + SCAN CORRECTNESS (audit findings
+; W4-1..W4-6). Pure command-builder fixes against the Asahi brcmfmac
+; reference -- the tree that actually drives Apple firmware and does RUNTIME
+; VERSION NEGOTIATION plus wcc/cyw vendor dispatch, where our builders
+; matched older mainline shapes. All host-tested byte-for-byte; everything
+; the audit verified correct (command IDs, iovar framing, connect op order,
+; ext-join v0 layout, 72-byte BE event framing, escan v1 req/result,
+; chanspec encodings, 164-byte wsec_key) is unchanged.
+;
+; W4-1 (HIGH) -- THE JOIN STRUCT IS VERSIONED AND THE VERSION IS THE
+; FIRMWARE'S. brcmfmac picks the ext-join shape from the "join_ver" iovar's
+; major (or wlc_ver major >= 17 => v1) at feature.c:363-392; v1
+; (fwil_types.h:728-735) prepends version+pad and a versioned assoc header,
+; BOTH version fields written 1 (join_param.c:186-218). BuildJoinOp now
+; takes the negotiated version (v0 70-byte body unchanged; v1 78 bytes),
+; and AppleBcmWifiBuildJoinFallbackOp() adds the path a version-rejected
+; "join" iovar falls back to: ssid_le + assoc params as direct
+; BRCMF_C_SET_SSID (cfg80211.c:2341-2356; 48 bytes v0, 52 v1).
+; W4-2 (HIGH) -- SAE THE WCC (APPLE) WAY. The SAE password reaches Apple
+; firmware as BRCMF_C_SET_WSEC_PMK carrying the 262-byte brcmf_wsec_pmk_le
+; (key_len+flags+key[256]+opt_len, fwil_types.h:795-801; brcmf_set_wsec
+; always sends sizeof == 262, cfg80211.c:1376-1377) with
+; flags=BRCMF_WSEC_PASSPHRASE (wcc/core.c:16-21), plus auth=3
+; (cfg80211.c:1641-1644) and sup_wpa=1 (cfg80211.c:2284-2289). The old
+; sequence sent the "sae_password" iovar -- the CYW vendor's delivery
+; (cyw/core.c), which Apple firmware does not implement -- with auth=0 and
+; no supplicant armed. BuildSetPmkOp corrected 132 -> 262 bytes (the PSK
+; offload path now sends flags=0 raw-PMK in the right struct too);
+; "sae_password" survives only behind the new vendor selector, at its real
+; 258-byte size. Legacy entry points keep their signatures for Wdi.c;
+; AppleBcmWifiBuildConnectSequenceEx() carries the negotiated
+; join-version/vendor/RSNE options.
+; W4-3 (HIGH) -- ESCAN VERSION IS NEGOTIATED, NOT 1. The firmware announces
+; its scan-params layout in the "scan_ver" iovar (feature.c:393-401) and
+; brcmf_run_escan writes THAT into the escan header (cfg80211.c:1135).
+; AppleBcmWifiBuildEscanRequestVersioned() takes the negotiated version and
+; adds the v2 body (brcmf_scan_params_v2_le, fwil_types.h:441-481: 8-byte
+; version/length prologue, __le32 scan_type); v3/v4 refused. The legacy
+; builder pins v1 -- the correct default for an unread scan_ver.
+; W4-4 (MED) -- THE EVENT MASK WAS SIZED FOR THE WRONG VENDOR AND MISSING
+; THREE EVENTS. "event_msgs" length is DIV_ROUND_UP(num_event_codes, 8)
+; (fweh.c:358) and the wcc branch declares 213 codes (wcc/core.c:14): 27
+; bytes, not 16 -- a 16-byte set left bytes 16..26 of the firmware default
+; mask standing. DEAUTH(5), MIC_ERROR(17) and ROAM(19) are now enabled
+; (AP-initiated deauth arrived only as a reasonless LINK-down; a firmware
+; roam moved the BSSID silently; TKIP countermeasures had no trigger).
+; PSK_SUP(46) stays off. AppleBcmWifiBuildEventMaskExtOp() adds the
+; "event_msgs_ext" framing (ver 1, SET_MASK 3; fweh.c:524-533) for when the
+; feature probe lands.
+; W4-5 (MED) -- WPAIE + MFP ON THE CONNECT PATH. The connect sequence now
+; forwards the supplicant's RSNE verbatim as "wpaie" (cfg80211.c:2199-2217;
+; clear form when there is none, and before the SAE password per :2302) and
+; derives the "mfp" iovar from the RSNE's RSN-capability bits
+; (MFPR->2/MFPC->1, cfg80211.c:1965-2010, set after wsec and before the
+; final wpa_auth) -- without these, RSNE-matched WPA2/3 and MFP-required
+; APs refuse the association.
+; W4-6 (LOW) -- ABORT/DISCONNECT/EVENT HYGIENE. The scan abort is the
+; version's request==NULL params body sent as direct BRCMF_C_SCAN
+; (cfg80211.c:869-878), NOT the escan iovar with the never-sent
+; WL_ESCAN_ACTION_ABORT; AppleBcmWifiBuildScanAbort() replaces the old
+; builder (66 bytes v1 / 74 v2, sentinel included). Disconnect regained its
+; brcmf_scb_val_le payload -- reason + peer BSSID, 12 bytes
+; (cfg80211.c:2386-2390). ParseEvent now checks EtherType 0x886C at bytes
+; 12..13 first, exactly as brcmf_fweh_process_skb does (fweh.h:373-375).
+;
+; WIRING STILL OWNED BY OTHER FILES (flagged, not silently absent):
+; Hardware.c queries "join_ver"/"wlc_ver"/"scan_ver" (+ the
+; "event_msgs_ext" feature probe) once at init; Wdi.c passes the negotiated
+; versions + connect RSNE through the new Ex/Versioned entry points, issues
+; the SET_SSID fallback on a version-rejected join, and feeds real
+; reason/BSSID into BuildDisconnectOpEx. Until then the legacy wrappers
+; preserve 0.72 behavior with v0/v1 defaults. AppleBcmWifi.c's event
+; indication map wants handlers for the three newly enabled events.
+;
+; The .sys changed; the version must move or dism keeps the old image.
+;
+; 0.72.0.0 (2026-08-13): THE BOOT-TIME STALL. THE DOWNLOAD BECOMES A DIRECT
+; BAR2 BULK COPY, AND A DEAD TRANSPORT ENDS THE START HONESTLY.
+;
+; FIX1 -- THE DIRECT BAR2 BULK DOWNLOAD. The whole TCM population -- the
+; 2 270 871-byte image, the signed trailer and the ~700 KiB clear -- has
+; gone out through the 4 KiB BAR0 backplane window: one config-space window
+; move (a KMDF SetBusData + read-back round trip) per 4 KiB page and one
+; WRITE_REGISTER_ULONG, each with its own barrier, per 32-bit word. That is
+; ~750k serialized uncached stores inside the PnP start path: MANY SECONDS
+; of boot stall. The reference does the same copy as ONE
+; memcpy_toio(devinfo->tcm + rambase, fw->data, fw->size) over the
+; ioremapped BAR2 (pcie.c:2064-2065). The copy-IN now takes that shape:
+; plain posted stores over the mapped BAR2 aperture, byte/word/byte
+; three-phase (the 0.12.0.0 alignment discipline), ONE trailing barrier.
+;
+; WHY THAT IS SAFE ON THE MACHINE-BRICKING PLATFORM. A PCIe memory WRITE is
+; POSTED: an unbacked or undecoded target cannot fault the CPU -- the worst
+; case is a dropped write and a latched PCI Status error. Only READS
+; (non-posted) become the synchronous external abort that has taken this
+; machine down, and NO READ GATE CHANGES: the image read-back verification,
+; the shared-word poll and every other copy-OUT keep the two-ended decode
+; gate exactly as 0.65 built it. Against the 2026-08-01 lesson that a
+; posted write can still WEDGE a cold aperture ("cannot fault" is not
+; "cannot make no progress"), the direct route arms only after a ladder of
+; per-boot measurements: the sys_mem reset->up edge completed (what makes
+; BAR2 decode on this part at all -- the state the 0.68 SSRESET boot path
+; establishes), the two-ended posted-write gate PROVED both ends of the RAM
+; window store data, and a NEW one-word probe pushed a single posted word
+; through BAR2 itself, read PCI Status back through config space (root-
+; complex terminated, cannot fault) and read the word back through the
+; ALREADY-LICENSED backplane window -- BAR2 decode and storage proven with
+; zero faultable steps, since both apertures reach the same SRAM (measured
+; 2026-08-06 in m1n1, both directions). Every write still re-runs the pure
+; planner per access (granted BAR2 length, [RamBase, RamBase+RamSize),
+; window proven). The NVRAM/trailer/footer writes go to the same BAR2
+; target through the same choke points; the windowed backplane copy
+; survives untouched as the receipted fallback (knob TcmDirectDownload=0
+; forces it), and the route decision is made ONCE, at download entry,
+; never as a silent per-failure retry.
+;
+; FIX2 -- HONEST FAILURE ON A DEAD TRANSPORT. MEASURED on 0.70's runtime
+; enable: devnode CM_PROB_NONE ("working properly") with
+; get_version_status 0xC00000B5 in the same record. The return path was
+; audited: the GET_VERSION failure DOES propagate out of
+; EvtDeviceD0EntryPostInterruptsEnabled, and WDF's
+; PowerD0StartingConnectInterrupt checks that status and fails the
+; power-up -- yet the field record shows an OK devnode. So the verdict is
+; now ALSO reported through the channel PnP cannot reinterpret: on a
+; GET_VERSION IOCTL timeout the driver stamps the verdict, FLUSHES the
+; record, and calls WdfDeviceSetFailed(WdfDeviceFailedNoRestart). The
+; devnode ends with a problem code, not a phantom adapter. Scoped to the
+; timeout verdict: a firmware that ANSWERED with an error status has a
+; working transport and keeps the plain propagation path.
+;
+; TELEMETRY v49, 2176 BYTES, APPENDED AT 2144:
+;   2144  download_route          direct BAR2 / windowed backplane / BAR2
+;                                 backend (route decided once, receipted)
+;   2148  download_route_detail   why, bit by bit: knob, BAR2 mapping, edge,
+;                                 gate verdict, one-word probe ladder rungs,
+;                                 per-access planner fallback
+;   2152  download_bytes          bytes pushed to TCM this download
+;   2156  download_direct_bytes   the subset that went direct BAR2
+;   2160  download_duration_ms    QPC time inside the write primitives --
+;                                 the stall, measured: windowed ~seconds,
+;                                 direct ~tens of ms
+;   2164  start_disposition       the hardware layer's own verdict on where
+;                                 the start ended (download failed /
+;                                 firmware up / GET_VERSION timeout /
+;                                 transport alive)
+;   2168  start_disposition_status  its NTSTATUS
+;   2172  getver_fail_action      receipt for the honest-failure action
+;                                 (RECORDED / MARKED_FAILED)
+;
+; 0.71.0.0 (2026-08-13): DMA (HOST-MEMORY) RING INDICES -- THE 0.70 FLAG
+; CASHED IN. THE FIRMWARE WAS NEVER LOOKING AT OUR INDICES.
+;
+; MEASURED, EVERY START gen 209-216 (0.70, decoded v47): firmware UP,
+; shared flags 0x78010007 -- bit16 BRCMF_PCIE_SHARED_DMA_INDEX SET, bit20
+; SHARED_DMA_2B_IDX CLEAR (=> 4-byte indices) -- host_cap 0x1407 written,
+; datapath COMPLETE (8 ioctlresp + 8 event + 256 RX posted), GET_VERSION
+; submitted (ioctl_trans_id_sent=1), doorbell 0x140 rung with 1, and the
+; firmware CONSUMED NOTHING: h2d_ctl_dev_ridx_at_timeout == 0 WITH its OK
+; receipt, d2h_ctl_dev_widx_at_timeout == 0, getver_timeout_state == 7.
+;
+; THE CAUSE, exactly as 0.70's "FLAGGED, NOT CHANGED" block predicted: when
+; a firmware advertises SHARED_DMA_INDEX, the reference does NOT serve ring
+; indices from TCM -- brcmf_pcie_init_share_ram_info() sets dma_idx_sz
+; (pcie.c:1802-1807) and brcmf_pcie_init_ringbuffers() allocates ONE host
+; DMA buffer for all four index arrays, programs their addresses into the
+; ringinfo hostaddr fields (struct brcmf_pcie_dhi_ringinfo pcie.c:462-476;
+; the writes pcie.c:1437-1467), and reads/writes every index in HOST memory
+; (brcmf_pcie_read/write_idx, pcie.c:601-617), with TCM only as the
+; alloc-failure fallback (pcie.c:1412-1430). Ours wrote TCM indices
+; unconditionally, so the firmware fetched its ring pointers from host
+; addresses nobody had ever programmed and the control submit was invisible
+; by construction.
+;
+; FIX -- THE REFERENCE'S INDEX MODE, FALLBACK INCLUDED. dma_idx_sz from the
+; shared flags exactly as pcie.c:1802-1807; one DART-arena block (same
+; arena, cache attribute and barrier discipline as the scratch/ringupd
+; buffers) sized (S+C)*sz*2 and laid out by pcie.c:1437-1466 (h2d_w at 0,
+; h2d_r at S*sz, d2h_w at 2*S*sz, d2h_r at 2*S*sz+C*sz -- pure math in
+; AppleBcmWifiComputeDmaIndexLayout(), host-tested); the four ringinfo
+; hostaddr fields programmed at ringinfo bytes 20/28/36/44; every ring
+; index access routed through one accessor pair that dispatches TCM vs
+; host memory on the mode, u16 access at sz stride as the reference's
+; read/write_idx do. Arena-alloc failure falls back to TCM indices WITH a
+; receipt (the reference's own fallback); a refused hostaddr write fails
+; the start rather than run half-programmed. Poll-based servicing, MSI
+; posture, F0 scoping and every fail-closed gate unchanged.
+;
+; TELEMETRY v48, 2144 BYTES, APPENDED AT 2080:
+;   2080  dma_idx_state              (MODE_TCM/MODE_DMA, fallback cause,
+;                                     HOSTADDR_PROGRAMMED, sample receipts)
+;   2084  dma_idx_sz                 (effective: 0 TCM, else 2/4; want 4)
+;   2088  dma_idx_h2d_w_iova_lo/hi   (the four array addresses programmed
+;   2096  dma_idx_h2d_r_iova_lo/hi    into the ringinfo hostaddr fields --
+;   2104  dma_idx_d2h_w_iova_lo/hi    what the firmware was TOLD to DMA)
+;   2112  dma_idx_d2h_r_iova_lo/hi
+;   2120  dma_idx_h2d_ctl_widx_submit  (latched at the GET_VERSION submit:
+;   2124  dma_idx_d2h_ctl_ridx_submit   host-published w/r + device widx)
+;   2128  dma_idx_d2h_ctl_widx_submit
+;   2132  dma_idx_h2d_ctl_widx_timeout (same triple at expiry; submit w=1
+;   2136  dma_idx_d2h_ctl_ridx_timeout  with timeout ridx/widx moved means
+;   2140  dma_idx_d2h_ctl_widx_timeout  the firmware finally SAW us)
+;
+; 0.70.0.0 (2026-08-13): THE GET_VERSION FRONTIER. THE CONTROL PATH MADE
+; BYTE-IDENTICAL TO THE REFERENCE, AND THE STAGE-13 TIMEOUT MADE DECISIVE.
+; (0.69 is the teardown build already in flight; 0.70 avoids the collision.)
+;
+; MEASURED gen 196 (0.68): firmware UP (shared 0x422800, flags 0x78010007,
+; v7, CA7 released), host_cap 0x1407 written, DAR clear -> legacy doorbells
+; 0x140/0x144 selected, mb_via_ctl negotiated, host-ready 0xf, datapath
+; COMPLETE (1 ioctlresp + 8 event + 256 RX posted), poll draining -- and the
+; FIRST control command, GET_VERSION, timed out (stage 13, 0xC00000B5) with
+; no D2H control-complete ever seen. Deepest bring-up state ever reached.
+;
+; AUDIT AGAINST THE REFERENCE (Asahi brcmfmac), ALL FOUR PRIME SUSPECTS:
+;   (a) ioctlresp posting -- ours WAS posted, but ONE buffer where the
+;       reference posts a POOL of 8 (BRCMF_MSGBUF_MAX_IOCTLRESPBUF_POST,
+;       msgbuf.c:85; brcmf_msgbuf_rxbuf_ioctlresp_post msgbuf.c:1122-1128),
+;       and ours ALIASED the request buffer (hw->IoctlIova posted as the
+;       response buffer AND named as req_buf_addr) -- a shape the reference
+;       never creates (dedicated ioctbuf msgbuf.c:1727-1732 vs per-post
+;       response buffers msgbuf.c:1049-1119).  DIVERGED -> FIXED.
+;   (b) deep sleep -- host_cap DS_NO_OOB_DW-only matches pcie.c:1856
+;       exactly; DS_ENTER_REQ -> DS_ACK via 0x23 on the control ring matches
+;       pcie.c:925-935 + msgbuf.c:1522-1550.  PARITY; observability added
+;       (the firmware DOES advertise INBAND_DS bit30 + NO_OOB_DW bit29,
+;       which the reference ignores -- see the knob below).
+;   (c) control doorbell -- legacy H2D_MAILBOX_0 0x140, value 1, selected by
+;       the DAR flag: byte-identical to brcmf_pcie_ring_mb_ring_bell
+;       (pcie.c:1211-1227).  RULED OUT.
+;   (d) request struct / trans-id / drain -- msgbuf_ioctl_req_hdr,
+;       msgbuf_ioctl_resp_hdr, msgbuf_rx_ioctl_resp_or_event and the
+;       commonring reserve/available math verified field-for-field.
+;       RULED OUT.
+;
+; FIX1 -- THE IOCTL-RESPONSE POOL. 8 dedicated 4096-byte response buffers
+; (arena, +32 KiB), posted with RequestId == pool index at datapath start;
+; the completion's request_id (the consumed buffer's id, msgbuf.c:905)
+; selects the copy-out slot, and only THAT buffer is reposted afterwards
+; (the refill discipline of msgbuf.c:909-911). The request buffer is never
+; posted as a response buffer again. Partial posts tolerated as the
+; reference tolerates them; ZERO posted refuses datapath start by name.
+;
+; FIX2 -- WIRE-FAITHFUL IOCTL LENGTHS. brcmf_msgbuf_tx_ioctl() sends ONE
+; length both ways: output_buf_len = len, input_buf_len = min(len, 1518)
+; (msgbuf.c:496-501, BRCMF_TX_IOCTL_MAX_MSG_SIZE core.h:37) -- set and query
+; are the same path (msgbuf.c:568-573), so input_buf_len == 0 never appears
+; on the reference's wire. Ours sent the caller's split lengths verbatim
+; (GET_VERSION went out input 0 / output 128). Now len = max(in, out),
+; clamped input, and GET_VERSION itself is issued as the reference's exact
+; 4-byte int-get (brcmf_fil_cmd_int_get, cfg80211.c:8587-8592).
+;
+; KNOB -- HostCapDsInbandDw (REG_DWORD, default 0): ORs DS_INBAND_DW
+; (0x2000, pcie.c:264) into host_cap for ONE boot. The reference never sets
+; it; host_cap_state records DS_INBAND_FORCED so the experiment can never
+; read as parity. Exists because this firmware advertises INBAND_DS and the
+; next record may show it consuming nothing.
+;
+; FLAGGED, NOT CHANGED -- TCM RING INDICES. The firmware advertises
+; BRCMF_PCIE_SHARED_DMA_INDEX (flags bit16); the reference on this firmware
+; runs HOST-MEMORY indices and takes TCM only as an allocation-failure
+; fallback (pcie.c:1412-1430). Ours runs TCM indices by design. If v47
+; shows h2d_ctl_dev_ridx_at_timeout == 0 (RIDX_OK set) with the doorbell and
+; submits proven, this is the prime remaining suspect and the next build
+; implements DMA indices per pcie.c:1432-1466. One experiment per boot.
+;
+; TELEMETRY v47, 2080 BYTES, APPENDED AT 2000:
+;   2000  ioctlresp_posted           (pool buffers actually posted; want 8)
+;   2004  ioctlresp_reposted         (post-completion refills)
+;   2008  ioctl_trans_id_sent        (what went out)
+;   2012  ioctl_cmplt_seen           (EVERY IOCTL_CMPLT drained, any id)
+;   2016  ioctl_cmplt_last_trans_id  (vs 2008: mis-id'd answers now visible)
+;   2020  ioctl_cmplt_last_status
+;   2024  ioctl_cmplt_mismatches     (dropped-by-id count)
+;   2028  d2h_ctl_msgs_drained       (control-complete ring, ANY type)
+;   2032  d2h_ctl_last_msgtype
+;   2036  d2h_mbdata_seen            (0x24 / dtoh words in)
+;   2040  d2h_mbdata_last
+;   2044  h2d_mbdata_sent            (0x23 / htod words out, DS_ACK here)
+;   2048  h2d_mbdata_last
+;   2052  h2d_mbdata_refused
+;   2056  ctl_doorbell_address       (the CONTROL submit's bell; the v34
+;   2060  ctl_doorbell_value          pair is overwritten by RX posts)
+;   2064  getver_timeout_state       (SAMPLED / D2H_WIDX_OK / H2D_RIDX_OK)
+;   2068  d2h_ctl_dev_widx_at_timeout (did the firmware PRODUCE anything?)
+;   2072  h2d_ctl_dev_ridx_at_timeout (did the firmware CONSUME anything?)
+;   2076  reserved47                 (explicit tail padding)
+;
+; 0.69.0.0 (2026-08-08): TEARDOWN ENDS IN RESET, NOT ABANDONMENT. THE WARM
+; RESTART BECOMES A FIRST-CLASS, RECEIPTED PATH.
+;
+; THE AUDIT ANSWER FIRST: the attach SSRESET ALREADY covered warm re-attach.
+; EvtDeviceReleaseHardware clears InterruptPhaseEligible/Complete, the next
+; PrepareHardware re-runs identify from a zeroed hardware block
+; (AppleBcmWifiHwIdentify RtlZeroMemory's it on every run), and D0Entry's
+; passive -> watchdog -> passive -> RAM-discovery sequence is gated only on
+; those two flags -- so a pnputil /restart-device re-runs the F0-scoped
+; SSRESET on the re-attach with nothing to wire in. What was MISSING was the
+; other half of the reference's discipline, and a receipt for either half.
+;
+; FIX -- RELEASE LEAVES FUNCTION 0 QUIESCED. 0.68's teardown stopped at
+; AppleBcmWifiHwStop(): mailbox masked, host-side ring state marked dead --
+; and the WLAN firmware left RUNNING, CA7 released, with the very next call
+; handing its DART arena back. A still-mastering function 0 then faults
+; against retracted SID-1 mappings -- a domain SHARED with Bluetooth's
+; function 1 -- until the next attach reset, or forever if the devnode is
+; disabled instead of restarted. The reference never does this:
+; brcmf_pcie_remove() ends with brcmf_pcie_reset_device() (pcie.c:2977), and
+; the .reset bus op brcmf_pcie_reset() does the same (pcie.c:1721), so
+; teardown's last device access leaves the device in reset.
+; AppleBcmWifiHwQuiesceForRelease() now runs between HwStop() and the DART
+; handback: the IDENTICAL rev>=65 PCIe-F0 scoped SSRESET the attach path
+; runs (pcie.c:767-788; F0-only mask on this PCIe2 rev-74 part,
+; pcie.c:770-772, Bluetooth untouched by construction), differing ONLY in
+; which telemetry words take the receipt. Stricter ordering than the
+; reference (reset BEFORE the DMA buffers go, not after, pcie.c:1719-1721)
+; because on this platform the buffers live in the shared DART domain.
+; FAIL-CLOSED: config-space + proven windowed-BAR0 accesses only, no
+; BAR2/TCM; refuses outright -- recorded, zero device accesses -- if
+; identify, BAR0, or the bus interface is already gone (including the
+; framework's second ReleaseHardware call after a failed prepare).
+;
+; NO OTHER BUS TRANSACTION CHANGES. The attach sequence is byte-identical;
+; the release quiesce is the attach reset relocated, not a new primitive.
+;
+; TELEMETRY v46, 2000 BYTES, APPENDED AT 1960:
+;
+;   1960  attach_kind               (1 FIRST / 2 REATTACH -- was THIS start
+;                                    the device object's first attach or a
+;                                    warm re-attach; cross-instance warmth
+;                                    stays with start_uptime_100ns, v31)
+;   1964  attach_ssreset_count      (completed attach-slot SSRESETs this
+;                                    instance; >= 2 after one restart cycle
+;                                    PROVES the re-attach re-ran it)
+;   1968  release_quiesce_state     (ATTEMPTED/SKIPPED_NO_CHIP/
+;                                    SKIPPED_NO_BAR0/SKIPPED_NO_BUS/
+;                                    RESET_RAN/RESET_FAILED)
+;   1972  release_quiesce_status    (NTSTATUS of the release-slot reset)
+;   1976  release_watchdog_state    (the release run's own program-order
+;                                    receipt -- the attach words at 1920
+;                                    are never overwritten)
+;   1980  release_watchdog_ssreset_mask
+;   1984  release_watchdog_intstatus_pre
+;   1988  release_watchdog_intstatus_post
+;   1992  release_watchdog_mailboxint
+;   1996  reserved46                (explicit tail padding)
+;
+; Teardown stage 11 RELEASE_QUIESCED is APPENDED (executes between 6
+; HW_STOPPED and 7 DART_RELEASED; renumbering shipped stages would re-teach
+; every decoder). "Unwind finished" remains equality against 10.
+;
+; 0.68.0.0 (2026-08-08): THE RESET THAT NEVER HAPPENED. FOUR UPSTREAM
+; DIVERGENCES CLOSED, LED BY THE ATTACH WATCHDOG.
+;
+; FIX1 -- THE BLOCKER CANDIDATE. AppleBcmWifiHwWatchdogReset() ported only
+; the ChipCommon rev < 65 branch of brcmf_pcie_reset_device() -- the bare
+; watchdog=4 write -- onto a die whose ChipCommon is rev 75. On a rev >= 65
+; part the reference instead programs a SCOPED subsystem reset
+; (pcie.c:767-788): the watchdog register's top nibble (CC_WD_ENABLE_MASK)
+; selects WHAT the expiring counter resets, so a bare 4 clears the enable
+; nibble and arms a counter that resets NOTHING. "watchdog=4 preserves both
+; PCI BAR programming and a live BAR2 TCM decode" -- long read as
+; reassurance -- is what a reset that never happened looks like, and it
+; left every later stage running on state inherited from iBoot/pci.sys:
+; the leading explanation (audits W1/W2) for the signed firmware coming up
+; on only ~2 of 7 boots. Now: scope mask programmed first (F0-only -- PCIe2
+; rev 74 >= 66 drops ALL_FN, pcie.c:770-772, so Bluetooth's function 1 is
+; untouched by construction), counter armed at 4, 10 ms, W1C ack of the
+; SSRESET-done intstatus bit (pcie.c:784-787), then the post-reset
+; MAILBOXINT read/ack exactly where brcmf_pcie_buscore_reset() does it
+; (pcie.c:2238-2246). Every step is receipted in watchdog_reset_state.
+;
+; FIX2 -- host_cap WAS NEVER WRITTEN. For shared version >= 6,
+; brcmf_pcie_init_share_ram_info() writes host_cap/host_cap2 into the
+; shared block immediately after parsing it (pcie.c:1846-1861). This driver
+; never did, so a v7 firmware read host_cap == 0 -- "the host speaks
+; PCIEAPI version 0, no DAR ack, no host-ready, deep sleep permitted" -- a
+; legitimate reason to consume nothing (audit W3-#1, the leading suspect
+; for gen 109). Now written before any ring is initialised: version |
+; HOSTRDY (if advertised) | DAR (if advertised) | DS_NO_OOB_DW (always,
+; pcie.c:1857-1858), host_cap2 = 0. The v5 skip is recorded as a decision.
+;
+; FIX3 -- THE H2D DOORBELL IS THE FIRMWARE'S CHOICE, NOT THE CORE REV'S.
+; brcmf_pcie_hostready() (pcie.c:1065-1073) and
+; brcmf_pcie_ring_mb_ring_bell() (pcie.c:1211-1227) select
+; H2D_MAILBOX_0/1 by shared.flags & BRCMF_PCIE_SHARED_DAR: set ->
+; 0xA20/0xA24, clear -> 0x140/0x144. This driver selected by core revision,
+; which rings the WRONG register whenever the two disagree -- a doorbell
+; the firmware never hears, on the register pair every submission depends
+; on. The rev-selected MailboxInt/Mask/IntMask stay as identify chose them;
+; that part matches brcmf_reginfo_64's actual scope.
+;
+; FIX4 -- MAILBOX DATA RIDES THE NEGOTIATED TRANSPORT.
+; brcmf_pcie_send_mb_data() (pcie.c:876-922): with mb_via_ctl (shared v6+
+; without USE_MAILBOX, pcie.c:1841-1843) the word travels as a
+; MSGBUF_TYPE_H2D_MAILBOX_DATA (0x23) message on the control submit ring
+; (msgbuf.c:1522-1550), and D2H words arrive as 0x24 messages on the
+; complete ring (msgbuf.c:1327-1334) -- previously dropped as "unhandled".
+; In TCM-mailbox mode the word goes to htod_mb_data_addr and the ring is a
+; CONFIG-space write of 1 to SBMBX 0x98 (pcie.c:914-915) -- NOT
+; H2DMailbox1, which is the host-ready doorbell this driver used to ring.
+; DELIBERATE divergence: reachable at DISPATCH_LEVEL, so a pending htod
+; word is logged and the send REFUSED rather than slept on (the reference
+; polls up to 1 s, pcie.c:899-911).
+;
+; NO OTHER BUS TRANSACTION CHANGES. Each fix is a port of the cited
+; reference lines plus its receipt; the receipts are stamps on writes that
+; already happen.
+;
+; TELEMETRY v45, 1960 BYTES, APPENDED AT 1920:
+;
+;   1920  watchdog_reset_state      (ATTEMPTED/SSRESET_BRANCH/ALL_FN/
+;                                    INTSTATUS_PRE_READ/SSRESET_ACKED/
+;                                    INTSTATUS_POST_READ/LEGACY_BRANCH/
+;                                    MAILBOXINT_READ/MAILBOXINT_ACKED)
+;   1924  watchdog_ssreset_mask     (the scope nibble actually programmed)
+;   1928  watchdog_intstatus_pre    (CC intstatus before the W1C ack)
+;   1932  watchdog_intstatus_post   (and after -- did the W1C take?)
+;   1936  watchdog_mailboxint       (what latched across the reset)
+;   1940  mailbox_select_state      (SAMPLED/DAR/DAR_REGS/LEGACY_REGS/
+;                                    VIA_CTL/TCM_MAILBOX)
+;   1944  mailbox_h2d_mb0           (the doorbell register selected)
+;   1948  mailbox_h2d_mb1           (the host-ready register selected)
+;   1952  host_cap_state            (REACHED/VERSION_GE6/WRITTEN/
+;                                    CAP2_WRITTEN/SKIPPED_VERSION)
+;   1956  host_cap_value            (the word the firmware will read)
+;
 ; 0.67.0.0 (2026-08-06): THE SEED GOES ON THE RECORD, WITH A REPLAY KNOB.
 ; THE DOWNLOAD IS SOLVED; THE SIGNED HANDSHAKE IS THE QUESTION AGAIN.
 ;
@@ -2031,7 +2675,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/06/2026,0.67.0.0
+DriverVer = 08/14/2026,0.89.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 
@@ -2089,6 +2733,7 @@ AppleBcmWifi.sys = 1,,
 Include = netvwifibus.inf
 Needs = VWiFiBus.CopyFiles
 CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
 Characteristics = 0x84
 BusType = 5
 *IfType = 71
@@ -2108,6 +2753,7 @@ AddReg = PhysicalTransportPolicy, Device_InterruptPolicy, Device_FirmwarePolicy
 Include = netvwifibus.inf
 Needs = VWiFiBus.CopyFiles
 CopyFiles = DriverCopyFiles
+AddReg = NativeWifiNdiReg
 Characteristics = 0x84
 BusType = 5
 *IfType = 71
@@ -2122,6 +2768,23 @@ NumberOfNetworkInterfaces = 1
 
 [Synthetic_Install.NT.HW]
 AddReg = SyntheticTransportPolicy, Device_InterruptPolicy
+
+; The native-802.11 Ndi bind-media declaration -- the load-bearing line for
+; WlanSvc visibility. WITHOUT it the interface advertises NO bind-media, so the
+; NDIS bind engine (NetSetupSvc) computes ZERO nwifi (Native WiFi LWF) bindings:
+; the mandatory filter never attaches, the operational WiFiCx adapter never
+; reaches WlanSvc, and "netsh wlan show interfaces" reports no wireless interface
+; even though every driver layer is up (firmware, CLM, caps, queues). LowerRange
+; "wlan" is exactly what nwifi's FilterMediaTypes matches (netnwifi.inf). Every
+; native-802.11 miniport and the Microsoft WiFiCx sample ship this verbatim; it
+; must live in the MAIN install section (HKR -> the class/software key), not .HW.
+; The bind-media is stamped into NetworkSetup2 at INSTALL time, so a fresh
+; (re)install of the package is required for it to take -- a runtime registry
+; add to Ndi does not re-trigger the stamp.
+[NativeWifiNdiReg]
+HKR, Ndi,            Service,    0, "AppleBcmWifi"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet"
 
 [PhysicalTransportPolicy]
 HKR,,"SyntheticTransport",0x00010001,0

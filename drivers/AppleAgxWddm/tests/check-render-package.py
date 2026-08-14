@@ -77,10 +77,12 @@ def main() -> None:
                 line.endswith(",%REG_DWORD%,0") for line in active),
             "machine-wide enabled Vulkan ICD registration is absent")
     checks += 1
-    require("0030 through 0060" in BUILDER and
-            "D3DKMT identity/write-set/tight-scanout/USC-guard path through 0060"
-            in BUILDER,
-            "package builder does not require the current D3DKMT/AGX patch set")
+    require("0030 through 0068" in BUILDER and
+            "HONEYKRISP_RENDER_AB_PACKAGE" in BUILDER and
+            "diagnostic legacy-render A/B" in BUILDER and
+            "if ! grep -Fq '0030 through 0068'" in BUILDER,
+            "package builder neither requires production through-0068 nor "
+            "isolates the explicit diagnostic render A/B")
     checks += 1
 
     sync_additions = "\n".join(

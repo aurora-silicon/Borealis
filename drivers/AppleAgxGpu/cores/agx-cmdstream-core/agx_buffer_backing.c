@@ -10,6 +10,12 @@ struct ntasi_agx_buffer_range {
     uint64_t end;
 };
 
+static uint32_t get_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 static void put_u32le(uint8_t *p, uint32_t value)
 {
     p[0] = (uint8_t)value;
@@ -18,10 +24,91 @@ static void put_u32le(uint8_t *p, uint32_t value)
     p[3] = (uint8_t)(value >> 24);
 }
 
+void ntasi_agx_buffer_counter_txn_init(
+    struct ntasi_agx_buffer_counter_txn *txn)
+{
+    if (txn != NULL)
+        memset(txn, 0, sizeof(*txn));
+}
+
+uint32_t ntasi_agx_buffer_counter_read(const uint8_t *counter)
+{
+    return counter == NULL ? 0u : get_u32le(counter);
+}
+
+int ntasi_agx_buffer_counter_stage(
+    uint8_t *counter, size_t size, uint32_t render_count,
+    struct ntasi_agx_buffer_counter_txn *txn)
+{
+    uint32_t current;
+
+    if (counter == NULL || txn == NULL ||
+        size < NTASI_AGX_G14X_BUFFER_COUNTER_SIZE)
+        return NTASI_AGX_BUFFER_BACKING_ERR_ARGUMENT;
+    if (txn->state == NTASI_AGX_BUFFER_COUNTER_STAGED)
+        return txn->amount == render_count ?
+            NTASI_AGX_BUFFER_BACKING_OK :
+            NTASI_AGX_BUFFER_BACKING_ERR_STATE;
+    if (txn->state != NTASI_AGX_BUFFER_COUNTER_EMPTY)
+        return NTASI_AGX_BUFFER_BACKING_ERR_STATE;
+
+    current = get_u32le(counter);
+    if (current > UINT32_MAX - render_count)
+        return NTASI_AGX_BUFFER_BACKING_ERR_STATE;
+    put_u32le(counter, current + render_count);
+    txn->state = NTASI_AGX_BUFFER_COUNTER_STAGED;
+    txn->amount = render_count;
+    return NTASI_AGX_BUFFER_BACKING_OK;
+}
+
+int ntasi_agx_buffer_counter_rollback(
+    uint8_t *counter, size_t size,
+    struct ntasi_agx_buffer_counter_txn *txn)
+{
+    uint32_t current;
+
+    if (txn == NULL)
+        return NTASI_AGX_BUFFER_BACKING_ERR_ARGUMENT;
+    if (txn->state == NTASI_AGX_BUFFER_COUNTER_EMPTY)
+        return NTASI_AGX_BUFFER_BACKING_OK;
+    if (txn->state != NTASI_AGX_BUFFER_COUNTER_STAGED)
+        return NTASI_AGX_BUFFER_BACKING_ERR_STATE;
+    if (counter == NULL || size < NTASI_AGX_G14X_BUFFER_COUNTER_SIZE)
+        return NTASI_AGX_BUFFER_BACKING_ERR_ARGUMENT;
+
+    current = get_u32le(counter);
+    if (current < txn->amount)
+        return NTASI_AGX_BUFFER_BACKING_ERR_STATE;
+    put_u32le(counter, current - txn->amount);
+    ntasi_agx_buffer_counter_txn_init(txn);
+    return NTASI_AGX_BUFFER_BACKING_OK;
+}
+
+int ntasi_agx_buffer_counter_commit(
+    struct ntasi_agx_buffer_counter_txn *txn)
+{
+    if (txn == NULL)
+        return NTASI_AGX_BUFFER_BACKING_ERR_ARGUMENT;
+    if (txn->state == NTASI_AGX_BUFFER_COUNTER_COMMITTED)
+        return NTASI_AGX_BUFFER_BACKING_OK;
+    if (txn->state != NTASI_AGX_BUFFER_COUNTER_STAGED)
+        return NTASI_AGX_BUFFER_BACKING_ERR_STATE;
+    txn->state = NTASI_AGX_BUFFER_COUNTER_COMMITTED;
+    return NTASI_AGX_BUFFER_BACKING_OK;
+}
+
 static void put_u64le(uint8_t *p, uint64_t value)
 {
-    put_u32le(p, (uint32_t)value);
-    put_u32le(p + 4, (uint32_t)(value >> 32));
+    volatile uint8_t *bytes = p;
+
+    bytes[0] = (uint8_t)value;
+    bytes[1] = (uint8_t)(value >> 8);
+    bytes[2] = (uint8_t)(value >> 16);
+    bytes[3] = (uint8_t)(value >> 24);
+    bytes[4] = (uint8_t)(value >> 32);
+    bytes[5] = (uint8_t)(value >> 40);
+    bytes[6] = (uint8_t)(value >> 48);
+    bytes[7] = (uint8_t)(value >> 56);
 }
 
 static bool blob_valid(const struct ntasi_agx_g14x_blob *blob, size_t required)

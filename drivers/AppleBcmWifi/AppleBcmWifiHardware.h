@@ -332,6 +332,10 @@
 #define APPLE_BCM_WIFI_SHARED_HOST_CAP2_OFFSET 112u
 #define APPLE_BCM_WIFI_HOSTCAP_H2D_ENABLE_HOSTRDY 0x00000400u
 #define APPLE_BCM_WIFI_HOSTCAP_DS_NO_OOB_DW 0x00001000u
+/* BRCMF_HOSTCAP_DS_INBAND_DW (pcie.c:264). NEVER set by the reference; only
+ * reachable here through the HostCapDsInbandDw knob, and always recorded as
+ * FORCED when it is. */
+#define APPLE_BCM_WIFI_HOSTCAP_DS_INBAND_DW 0x00002000u
 #define APPLE_BCM_WIFI_HOSTCAP_H2D_DAR 0x00010000u
 
 /*
@@ -364,6 +368,22 @@
 #define APPLE_BCM_WIFI_RING_LEN_ITEMS_OFFSET 6u
 #define APPLE_BCM_WIFI_RING_MEM_SZ 16u
 #define APPLE_BCM_WIFI_RING_STATE_SZ 8u
+
+/*
+ * [ARCH] struct brcmf_pcie_dhi_ringinfo (pcie.c:462-476), byte offsets of
+ * the four hostaddr fields inside the TCM ring-info block: ringmem(4) +
+ * four u32 idx ptrs(16) put h2d_w_idx_hostaddr at 20, then one 8-byte
+ * msgbuf_buf_addr {low,high} each. Cross-checked against
+ * AppleBcmWifiParseRingInfo()'s decode of the same block (Core.c) and the
+ * 58-byte _Static_assert on APPLE_BCM_WIFI_RING_INFO. In DMA-index mode
+ * brcmf_pcie_init_ringbuffers() writes the whole struct back with the
+ * hostaddrs filled in (pcie.c:1440-1467); this driver writes exactly the
+ * eight hostaddr words, which is the only part that changed.
+ */
+#define APPLE_BCM_WIFI_RINGINFO_H2D_W_HOSTADDR_OFFSET 20u
+#define APPLE_BCM_WIFI_RINGINFO_H2D_R_HOSTADDR_OFFSET 28u
+#define APPLE_BCM_WIFI_RINGINFO_D2H_W_HOSTADDR_OFFSET 36u
+#define APPLE_BCM_WIFI_RINGINFO_D2H_R_HOSTADDR_OFFSET 44u
 
 /* [ARCH] pcie.c:252,262-263. */
 #define APPLE_BCM_WIFI_DEF_MAX_RXBUFPOST 255u
@@ -826,6 +846,34 @@ _Static_assert(sizeof(APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG) == 24u,
 
 /*
  * ==========================================================================
+ * THE DIRECT BULK-DOWNLOAD OPT-OUT. DEFAULT 1. (0.72.0.0)
+ * ==========================================================================
+ *
+ * Selects whether the firmware download's TCM WRITES may take the direct
+ * BAR2 bulk path (brcmfmac's memcpy_toio over the ioremapped BAR2 at
+ * rambase, pcie.c:2064-2065) instead of ~750k individual stores through the
+ * 4 KiB BAR0 backplane window -- the many-second boot stall 0.72 removes.
+ *
+ * Why it may default ON where TcmDirectArmed's history says BAR2 is lethal:
+ * this knob governs WRITES ONLY, and it does not bypass a single proof --
+ * the route arms only after (1) the sys_mem reset->up edge completed this
+ * boot, (2) the two-ended posted-write gate PROVED both ends of the RAM
+ * window store data, and (3) a one-word BAR2 posted write was confirmed via
+ * PCI Status (config space, root-complex terminated, cannot fault) and read
+ * back through the already-licensed backplane window. A PCIe memory write
+ * is POSTED: an undecoded target drops it and latches Status; only a READ
+ * can abort, and no read gate is relaxed anywhere. The 2026-08-01 lesson
+ * ("cannot fault" is not "cannot wedge") is answered by the same
+ * preconditions the 0.68 SSRESET boot path established -- and by this
+ * being one registry write to turn off.
+ *
+ * Set to 0 to force the windowed backplane copy for a boot;
+ * download_route/download_route_detail record whichever way it went.
+ */
+#define APPLE_BCM_WIFI_REG_TCM_DIRECT_DOWNLOAD L"TcmDirectDownload"
+
+/*
+ * ==========================================================================
  * THE BISECTION PROBE'S OWN KNOB. DEFAULT 0. (0.46.0.0)
  * ==========================================================================
  *
@@ -875,6 +923,26 @@ _Static_assert(sizeof(APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG) == 24u,
  * for. That distinction is the whole reason this is a knob and not a change.
  */
 #define APPLE_BCM_WIFI_REG_HOST_READY_FORCE L"HostReadyForce"
+
+/*
+ * OR APPLE_BCM_WIFI_HOSTCAP_DS_INBAND_DW (0x2000) into the host_cap word.
+ * REG_DWORD, DEFAULT 0 -- the reference writes DS_NO_OOB_DW ONLY
+ * (pcie.c:1856, "Disable DS: this is not currently properly supported"),
+ * with the SAME firmware flags this part publishes, so parity with the
+ * reference is the default and stays the default.
+ *
+ * WHY THE KNOB EXISTS. MEASURED gen 196 (0.68): firmware_shared_flags
+ * 0x78010007 -- the firmware ADVERTISES INBAND_DS (bit30, 0x40000000,
+ * BRCMF_PCIE_SHARED_INBAND_DS pcie.c:230) and NO_OOB_DW (bit29) -- and the
+ * first control command timed out with the transport byte-identical to the
+ * reference. If the next record shows the firmware consumed nothing while
+ * doorbell+submit are proven, an in-band deep-sleep wake contract the
+ * reference never exercises is one of two remaining candidates, and this
+ * knob tests it in one boot without a rebuild (the HostReadyForce pattern).
+ * host_cap_state records DS_INBAND_FORCED so a forced bit can never read as
+ * an organic measurement.
+ */
+#define APPLE_BCM_WIFI_REG_HOST_CAP_DS_INBAND L"HostCapDsInbandDw"
 
 /*
  * The word written and expected back by the round-trip probe, and its
@@ -1063,6 +1131,36 @@ _Static_assert(sizeof(APPLE_BCM_WIFI_D2H_MAILBOX_DATA_MSG) == 24u,
 #define APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE 4096u
 #define APPLE_BCM_WIFI_EVENT_BUFFER_SIZE 2048u
 #define APPLE_BCM_WIFI_EVENT_BUFFER_COUNT 8u
+/*
+ * The IOCTL-RESPONSE pool (0.70.0.0).
+ *
+ * brcmfmac keeps the ioctl REQUEST buffer (msgbuf->ioctbuf, msgbuf.c:289,
+ * allocated at msgbuf.c:1727-1732) SEPARATE from the ioctl RESPONSE buffers,
+ * and posts a POOL of BRCMF_MSGBUF_MAX_IOCTLRESPBUF_POST == 8 response
+ * buffers (msgbuf.c:85) on the control submit ring at attach
+ * (brcmf_msgbuf_rxbuf_ioctlresp_post, msgbuf.c:1122-1128, via
+ * brcmf_msgbuf_rxbuf_ctrl_post, msgbuf.c:1049-1119). This driver used to
+ * post exactly ONE response buffer -- and it was the SAME DMA buffer the
+ * IOCTL request names as its input (hw->IoctlIova), an aliasing the
+ * reference never creates. The pool below removes both divergences: the
+ * request keeps hw->IoctlIova to itself, responses land in their own
+ * buffers, identified by the completion's request_id (the posted buffer's
+ * id, msgbuf.c:905).
+ *
+ * Each pool buffer reuses APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE (4096). The
+ * reference posts 8192-byte control packets (BRCMF_MSGBUF_MAX_CTL_PKT_SIZE,
+ * msgbuf.c:83); 4096 still bounds every response this driver can request,
+ * because output_buf_len <= APPLE_BCM_WIFI_IOCTL_BUFFER_SIZE by the
+ * AppleBcmWifiHwIoctl() parameter check. FLAGGED as a size divergence, not
+ * a behavioural one.
+ */
+#define APPLE_BCM_WIFI_IOCTLRESP_BUFFER_COUNT 8u
+/*
+ * BRCMF_TX_IOCTL_MAX_MSG_SIZE == ETH_FRAME_LEN + ETH_FCS_LEN == 1518
+ * (core.h:37): the bound the reference applies to the wire input_buf_len
+ * (msgbuf.c:500).
+ */
+#define APPLE_BCM_WIFI_TX_IOCTL_MAX_MSG_SIZE 1518u
 
 /* Bounded waits. Every one of these exists so that a missing interrupt or a
  * dead firmware produces a specific, logged timeout rather than a hang. */
@@ -1074,8 +1172,19 @@ typedef struct _APPLE_BCM_WIFI_RING {
     struct apple_bcm_wifi_ring_state State;
     PUCHAR Virtual;   /* arena VA of the ring buffer */
     uint64_t Iova;    /* device-visible address of the ring buffer */
-    uint32_t WriteIndexTcm; /* TCM address of the write index */
-    uint32_t ReadIndexTcm;  /* TCM address of the read index */
+    /*
+     * Where this ring's write/read index slots live. The MEANING depends on
+     * hw->DmaIndexMode (0.71.0.0):
+     *   TCM mode  -- a TCM address, accessed with TcmRead16/TcmWrite16 at a
+     *                sizeof(u32) stride (pcie.c:1422-1430).
+     *   DMA mode  -- a byte offset into hw->IndexBufferVirtual, the
+     *                host-memory index block the firmware DMAs, at a
+     *                dma_idx_sz stride (pcie.c:1432-1470).
+     * Only AppleBcmWifiRingIndexRead16/Write16 may dereference these; they
+     * dispatch on the mode exactly as devinfo->read_ptr/write_ptr do.
+     */
+    uint32_t WriteIndexSlot;
+    uint32_t ReadIndexSlot;
     uint16_t Id;
     BOOLEAN HostToDevice;
     BOOLEAN Live;
@@ -1169,6 +1278,29 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     /* TRUE only after a two-pattern write/read round trip at BOTH ends of the
      * RAM window came back correct through the BAR0 window. */
     BOOLEAN TcmBackplaneProven;
+    /*
+     * THE DOWNLOAD'S DIRECT-WRITE ARM (0.72.0.0). TRUE only for the span of
+     * AppleBcmWifiHwDownloadFirmware(), and only once THIS boot has proven,
+     * with no faultable step, that BAR2 stores a posted word at RamBase and
+     * the licensed backplane window reads it back
+     * (TcmDirectProveBar2Decode()). While set, TCM WRITES on the backplane
+     * backend take the direct BAR2 bulk path -- posted stores, planner-
+     * bounded per access -- instead of ~750k windowed per-word stores.
+     * READS are untouched: every read keeps its two-ended decode gate.
+     * Cleared unconditionally on every exit from the download, so
+     * steady-state writes (host_cap, ring descriptors) keep the exact route
+     * they have always used.
+     */
+    BOOLEAN TcmDirectWriteArmed;
+    /* TRUE while the download's write primitives are being timed; cleared
+     * with TcmDirectWriteArmed. Keeps KeQueryPerformanceCounter out of the
+     * steady-state accessors. */
+    BOOLEAN DownloadMeasureArmed;
+    /* Accumulated QPC ticks / bytes across the download's TCM writes, and
+     * the frequency they are converted with at finalize. */
+    ULONG64 DownloadWriteTicks;
+    ULONG64 DownloadWriteBytes;
+    ULONG64 PerfFrequency;
     /* Broadcom vendor config windows, snapshotted while the device is
      * provably healthy (immediately before the CA7 release) so a lost BAR2
      * aperture can be restored to a MEASURED value rather than a guessed
@@ -1266,10 +1398,46 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
     /* Arena sub-allocations. */
     PUCHAR IoctlVirtual;
     uint64_t IoctlIova;
+    /*
+     * The IOCTL-RESPONSE pool (0.70.0.0): IOCTLRESP_BUFFER_COUNT buffers of
+     * IOCTL_BUFFER_SIZE each, posted on the control submit ring at datapath
+     * start, DISTINCT from the request buffer above -- see the pool comment
+     * at APPLE_BCM_WIFI_IOCTLRESP_BUFFER_COUNT. IoctlRespLastBufferId is the
+     * pool index the LAST IOCTL completion named in its request_id
+     * (msgbuf.c:905 semantics); reset to the out-of-range sentinel
+     * IOCTLRESP_BUFFER_COUNT before every submit so a stale id from a
+     * previous command can never alias the next one's copy-out.
+     */
+    PUCHAR IoctlRespPoolVirtual;
+    uint64_t IoctlRespPoolIova;
+    ULONG IoctlRespLastBufferId;
     PUCHAR ScratchVirtual;
     uint64_t ScratchIova;
     PUCHAR RingUpdVirtual;
     uint64_t RingUpdIova;
+    /*
+     * HOST-MEMORY (DMA) RING INDICES (0.71.0.0). The firmware on this unit
+     * advertises BRCMF_PCIE_SHARED_DMA_INDEX (shared flags bit16, measured
+     * 0x78010007 every start gen 209-216), which means it reads its ring
+     * indices out of HOST memory via DMA -- and the reference runs that mode
+     * whenever advertised, dropping to TCM indices only when the coherent
+     * alloc fails (pcie.c:1412-1430). 0.70 and earlier wrote TCM indices
+     * unconditionally, so the firmware never saw the control-ring write
+     * index move and GET_VERSION could never be answered.
+     *
+     * One arena block holds all four index arrays, laid out by
+     * AppleBcmWifiComputeDmaIndexLayout() (== pcie.c:1437-1466); the four
+     * hostaddr fields of the TCM ringinfo are programmed with its IOVAs.
+     * DmaIndexMode selects the accessor backend; DmaIndexSize is the
+     * EFFECTIVE per-slot size (0 in TCM mode; 2 or 4 in DMA mode -- this
+     * firmware: 4, bit20 SHARED_DMA_2B_IDX clear).
+     */
+    PUCHAR IndexBufferVirtual;
+    uint64_t IndexBufferIova;
+    uint32_t IndexBufferSize;
+    struct apple_bcm_wifi_dma_index_layout DmaIndexLayout;
+    uint8_t DmaIndexSize;
+    BOOLEAN DmaIndexMode;
     PUCHAR RxPoolVirtual;
     uint64_t RxPoolIova;
     PUCHAR TxPoolVirtual;
@@ -1361,6 +1529,36 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
      * anything while this is 0 rather than defaulting.
      */
     ULONG IoType;
+
+    /*
+     * NEGOTIATED FIRMWARE INTERFACE VERSIONS (0.74.0.0). One-time GETs
+     * issued right after GET_VERSION proves the transport, ported from
+     * brcmf_feat_attach()'s version block (Asahi reference,
+     * feature.c:340-408):
+     *
+     *   JoinVersion   the "join" ext-join struct version: "join_ver"'s
+     *                 major when the iovar exists (feature.c:363-366),
+     *                 else the wlc_ver branch rule (14.2/14.4, 16.1+,
+     *                 >= 17 => 1; feature.c:26-35,368-386), else 0. The
+     *                 RAW major is stored -- the builders refuse > 1 at
+     *                 use exactly as join_param.c:264-288 refuses it --
+     *                 so a future firmware fails by name, not by layout.
+     *   ScanVersion   "scan_ver"'s major, absent => 1 (feature.c:393-398).
+     *                 Raw; ScanCore refuses > 2. 0 = never negotiated
+     *                 (synthetic transport, or a start that died first):
+     *                 consumers map 0 to the v1 default the legacy
+     *                 builders always used.
+     *   WlcVersion*   the "wlc_ver" majors, for the record and the rule.
+     *   EventMsgsExtSupported  the "event_msgs_ext" int-GET probe
+     *                 succeeded (feature.c:353): the 27-byte mask goes out
+     *                 in the ext framing (fweh.c:526-533).
+     */
+    uint32_t JoinVersion;
+    uint32_t ScanVersion;
+    uint16_t WlcVersionMajor;
+    uint16_t WlcVersionMinor;
+    BOOLEAN EventMsgsExtSupported;
+    BOOLEAN VersionsNegotiated;
 
     BOOLEAN ChipIdentified;
     BOOLEAN FirmwareRunning;
@@ -1512,6 +1710,64 @@ NTSTATUS AppleBcmWifiHwQueryFirmwareVersion(
     ULONG VersionSize);
 
 /*
+ * Stage 7b (0.74.0.0): negotiate the firmware interface versions the 0.73
+ * builders are parameterized on -- "join_ver" / "wlc_ver" / "scan_ver" plus
+ * the "event_msgs_ext" feature probe, ported from brcmf_feat_attach()'s
+ * version block (feature.c:340-408). Fills the Hardware fields above and the
+ * v50 telemetry receipts. Never fails the start: an absent iovar has a
+ * defined default exactly as it does in the reference, so this returns
+ * nothing -- the receipts are the result.
+ *
+ * PASSIVE_LEVEL, working transport required (call only after GET_VERSION
+ * succeeded).
+ */
+VOID AppleBcmWifiHwNegotiateProtocolVersions(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/*
+ * The measured radio capability set (0.74.0.0) -- everything the WiFiCx
+ * band/PHY publication is allowed to say, each item read from the firmware
+ * the way brcmf_setup_wiphybands() reads it (cfg80211.c:7474-7560), never
+ * invented:
+ *
+ *   Chanspecs[]   the decoded "chanspecs" reply (cfg80211.c:6985, struct
+ *                 brcmf_chanspec_list) under the GET_VERSION io type. Zero
+ *                 entries = publish nothing; that is the fail-closed path.
+ *   Nmode/Vhtmode/HeEnabled  the "nmode"/"vhtmode" int GETs and the "he"
+ *                 xtlv ENABLE GET (cfg80211.c:7494-7517): which PHY
+ *                 generations the firmware itself claims.
+ *   RxStreams/TxStreams  popcount of "rxchain"/"txchain" (cfg80211.c:
+ *                 7526-7550); 0 = the query failed, i.e. unmeasured.
+ *   ProbeState    APPLE_BCM_WIFI_PHY_PROBE_* receipts for all of the above.
+ */
+#define APPLE_BCM_WIFI_MAX_CHANSPECS 256u
+
+struct apple_bcm_wifi_radio_caps {
+    NTSTATUS ChanspecsStatus;
+    uint32_t ChanspecTotal; /* the count the firmware's reply claimed */
+    uint32_t ChanspecCount; /* entries decoded into Chanspecs[] */
+    struct apple_bcm_wifi_chanspec Chanspecs[APPLE_BCM_WIFI_MAX_CHANSPECS];
+    uint32_t ProbeState;
+    uint32_t Nmode;
+    uint32_t Vhtmode;
+    uint8_t HeEnabled;
+    uint32_t RxStreams;
+    uint32_t TxStreams;
+};
+
+/*
+ * Fill *Caps from the firmware. PASSIVE_LEVEL; requires the transport up
+ * (HostReady/FirmwareRunning) AND a read io type -- decoding chanspecs
+ * under a guessed encoding is refused by construction. Individual probe
+ * failures are recorded in ProbeState/ChanspecsStatus rather than failing
+ * the call; the only error returns are "transport not up" and "io type
+ * never read".
+ */
+NTSTATUS AppleBcmWifiHwQueryRadioCapabilities(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
+    struct apple_bcm_wifi_radio_caps *Caps);
+
+/*
  * Submit one IOCTL and wait for its completion. Bounded by
  * APPLE_BCM_WIFI_IOCTL_TIMEOUT_MS. If no interrupt has ever been observed the
  * wait additionally polls the completion ring, and says in the log that it is
@@ -1522,6 +1778,17 @@ NTSTATUS AppleBcmWifiHwIoctl(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
                              uint32_t Command, const void *Input,
                              uint16_t InputLength, void *Output,
                              uint16_t OutputLength, uint16_t *ResponseLength);
+
+/* Chunked CLM regulatory-blob download ("clmload"); without it the firmware has
+ * no regulatory table and "chanspecs" is empty. BytesPushed may be NULL. */
+NTSTATUS AppleBcmWifiHwDownloadClm(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const UCHAR *Data,
+    uint32_t Length, uint32_t *BytesPushed);
+
+/* Activate firmware events (read-modify-write "event_msgs" at the firmware's own
+ * mask length). Without it the chip emits no ESCAN_RESULT/LINK events. */
+NTSTATUS AppleBcmWifiHwActivateEvents(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* Runs one iovar op sequence (from AppleBcmWifiBuildConnectSequence etc.). */
 NTSTATUS AppleBcmWifiHwRunIovarOps(
@@ -1566,6 +1833,22 @@ NTSTATUS AppleBcmWifiHwCreateTxFlowRing(
 
 /* Quiesce: mask interrupts, mark the rings dead. Safe at any stage. */
 VOID AppleBcmWifiHwStop(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/*
+ * The release-time F0-scoped quiesce reset (0.69.0.0): leave function 0 in
+ * post-SSRESET reset on the way out, the brcmf_pcie_remove() /
+ * brcmf_pcie_reset() discipline (pcie.c:2977, 1721) -- so the DART handback
+ * never retracts mappings from under a still-mastering firmware and a warm
+ * re-attach starts from a known state. Runs the IDENTICAL rev>=65 PCIe-F0
+ * scoped SSRESET the attach path runs (Bluetooth's function 1 untouched by
+ * construction); refuses fail-closed, with a recorded reason and zero device
+ * accesses, when identify/BAR0/bus-interface preconditions are gone. Call
+ * strictly AFTER AppleBcmWifiHwStop() and BEFORE the DART client release.
+ * VOID: teardown must proceed whatever the outcome; the receipt is
+ * release_quiesce_state / release_watchdog_state.
+ */
+VOID AppleBcmWifiHwQuiesceForRelease(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
 /* ==========================================================================
  * Shared low-level accessors (config space, dynamic backplane window, TCM)

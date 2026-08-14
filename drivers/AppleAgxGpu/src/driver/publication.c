@@ -19,6 +19,7 @@ struct _AGXKMD_SUBMISSION_PUBLICATION_RUNTIME {
     uint8_t *ThresholdData;
     SIZE_T ThresholdSize;
     struct ntasi_agx_publication_coordinator_transaction Transaction;
+    struct ntasi_agx_publication_coordinator_transaction TransactionScratch;
     struct ntasi_agx_transport_identity TransportIdentity;
     struct ntasi_agx_transport_transaction Transport;
     struct ntasi_agx_submission_owner_store OwnerSnapshot;
@@ -425,7 +426,7 @@ AgxkmdSubmissionPublicationStagePreDoorbellLocked(
     rc = ntasi_agx_publication_coordinator_prepare(
         &ntasi_agx_ver_g14x, shadow, &runtime->Rings,
         runtime->Publications, runtime->Channels, &runtime->Owner,
-        &runtime->Transaction);
+        &runtime->Transaction, &runtime->TransactionScratch);
     if (rc != NTASI_AGX_PUBLICATION_COORDINATOR_OK) {
         status = AgxkmdPublicationStatus(rc);
         goto fail;
@@ -661,7 +662,8 @@ AgxkmdSubmissionPublicationCommitTransportLocked(
     if (!Runtime->BackingConsumed) {
         consumeRc = ntasi_agx_publication_coordinator_consume_irreversible(
             &Runtime->Owner, &Runtime->TransportIdentity,
-            &Runtime->Transport, &Runtime->Transaction);
+            &Runtime->Transport, &Runtime->Transaction,
+            &Runtime->TransactionScratch);
         if (consumeRc != NTASI_AGX_PUBLICATION_COORDINATOR_OK)
             return AgxkmdPublicationStatus(consumeRc);
         Runtime->Prepared = FALSE;

@@ -193,70 +193,6 @@ BOOLEAN AgxwProcessRootSnapshotLocked(
     return TRUE;
 }
 
-/* DeviceLock must be held. VidMm's CPU_VIRTUAL level-2 update identifies the
- * exact root table before it necessarily calls the optional SetRootPageTable
- * notification. The root's AGX hardware twin is the address the firmware can
- * walk, so capture it at this allocation-free paging boundary and require a
- * later notification, if any, to agree exactly. */
-_Use_decl_annotations_
-BOOLEAN AgxwProcessRootPublishFromPagingLocked(
-    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
-    uint64_t RootPhysicalAddress, UINT RootEntries)
-{
-    PAGXW_PROCESS process =
-        AgxwProcessFindLocked(Adapter, ProcessHandle);
-    UINT expected_entries = agxw_page_table_entry_count(2u);
-    uint32_t matching_vms = 0u;
-    uint32_t index;
-
-    (VOID)InterlockedExchange(
-        &Adapter->RootPublishNewRootLow,
-        (LONG)(uint32_t)RootPhysicalAddress);
-    (VOID)InterlockedExchange(
-        &Adapter->RootPublishNewRootHigh,
-        (LONG)(uint32_t)(RootPhysicalAddress >> 32));
-    (VOID)InterlockedExchange(
-        &Adapter->RootPublishOldRootLow,
-        process != NULL ? (LONG)(uint32_t)process->RootPhysicalAddress : 0);
-    (VOID)InterlockedExchange(
-        &Adapter->RootPublishOldRootHigh,
-        process != NULL
-            ? (LONG)(uint32_t)(process->RootPhysicalAddress >> 32)
-            : 0);
-    (VOID)InterlockedExchange(
-        &Adapter->RootPublishDeviceReferences,
-        process != NULL ? (LONG)process->DeviceReferences : 0);
-    for (index = 0u; index < AGXW_VM_MAX_USER_CONTEXTS; index++) {
-        const struct agxw_vm_slot *slot = &Adapter->VmTable.slots[index];
-
-        if (slot->state != AGXW_VM_SLOT_FREE &&
-            slot->description.process_cookie ==
-                (uint64_t)(ULONG_PTR)ProcessHandle)
-            matching_vms++;
-    }
-    (VOID)InterlockedExchange(
-        &Adapter->RootPublishMatchingVmCount, (LONG)matching_vms);
-
-    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
-        process->Adapter != Adapter || process->NumPasid != 1u ||
-        RootPhysicalAddress == 0u ||
-        (RootPhysicalAddress & (AGXW_PAGE_SIZE - 1u)) != 0u ||
-        expected_entries == 0u || RootEntries != expected_entries) {
-        (VOID)InterlockedExchange(&Adapter->RootPublishFailureReason, 1);
-        return FALSE;
-    }
-    if (process->RootPhysicalAddress != 0u &&
-        (process->RootPhysicalAddress != RootPhysicalAddress ||
-         process->RootEntries != RootEntries)) {
-        (VOID)InterlockedExchange(&Adapter->RootPublishFailureReason, 2);
-        return FALSE;
-    }
-    process->RootPhysicalAddress = RootPhysicalAddress;
-    process->RootEntries = RootEntries;
-    (VOID)InterlockedExchange(&Adapter->RootPublishFailureReason, 0);
-    return TRUE;
-}
-
 _Use_decl_annotations_
 NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
                            DXGKARG_CREATEPROCESS *pArgs)
@@ -442,77 +378,343 @@ static VOID AgxwPoisonPaging(PAGXW_ADAPTER Adapter)
     }
 }
 
+static VOID AgxwSetRootTrace64(
+    volatile LONG *Low, volatile LONG *High, uint64_t Value)
+{
+    (VOID)InterlockedExchange(Low, (LONG)(uint32_t)Value);
+    (VOID)InterlockedExchange(High, (LONG)(uint32_t)(Value >> 32));
+}
+
+static VOID AgxwSetRootTraceEntry(
+    PAGXW_ADAPTER Adapter,
+    const DXGKARG_SETROOTPAGETABLE *Args)
+{
+    uint64_t context = Args != NULL
+                           ? (uint64_t)(ULONG_PTR)Args->hContext : 0u;
+    uint64_t offset = Args != NULL
+                          ? Args->Address.SegmentOffset : 0u;
+
+    if (Adapter == NULL)
+        return;
+    (VOID)InterlockedIncrement(&Adapter->SetRootCalls);
+    AgxwSetRootTrace64(
+        &Adapter->SetRootContextLow, &Adapter->SetRootContextHigh,
+        context);
+    (VOID)InterlockedExchange(
+        &Adapter->SetRootSegmentId,
+        Args != NULL ? (LONG)Args->Address.SegmentId : -1);
+    AgxwSetRootTrace64(
+        &Adapter->SetRootOffsetLow, &Adapter->SetRootOffsetHigh,
+        offset);
+    (VOID)InterlockedExchange(
+        &Adapter->SetRootNumEntries,
+        Args != NULL ? (LONG)Args->NumEntries : -1);
+    (VOID)InterlockedExchange(&Adapter->SetRootVmId, 0);
+    AgxwSetRootTrace64(
+        &Adapter->SetRootProcessLow, &Adapter->SetRootProcessHigh, 0u);
+    AgxwSetRootTrace64(
+        &Adapter->SetRootDesiredLow, &Adapter->SetRootDesiredHigh, 0u);
+    AgxwSetRootTrace64(
+        &Adapter->SetRootCurrentLow, &Adapter->SetRootCurrentHigh, 0u);
+    AgxwSetRootTrace64(
+        &Adapter->SetRootResolvedLow, &Adapter->SetRootResolvedHigh, 0u);
+    (VOID)InterlockedExchange(&Adapter->SetRootHistoricalMatch, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->SetRootBackendResult, AGXW_UAT_BACKEND_ERR_NOT_FOUND);
+    (VOID)InterlockedExchange(
+        &Adapter->SetRootPlatformStatus, (LONG)STATUS_PENDING);
+    (VOID)InterlockedExchange(
+        &Adapter->SetRootMapperStatus, (LONG)STATUS_PENDING);
+    (VOID)InterlockedExchange(
+        &Adapter->SetRootContextKind, AGXW_SET_ROOT_CONTEXT_NONE);
+    AgxwSetRootTrace64(
+        &Adapter->SetRootDeviceLow, &Adapter->SetRootDeviceHigh, 0u);
+    (VOID)InterlockedExchange(&Adapter->SetRootDeviceFlags, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->SetRootLastDetail, AGXW_SET_ROOT_DETAIL_NONE);
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(
+        &Adapter->SetRootLastStage, AGXW_SET_ROOT_STAGE_ENTRY);
+}
+
+static VOID AgxwSetRootTraceTerminal(
+    PAGXW_ADAPTER Adapter, UINT Stage, UINT Detail,
+    BOOLEAN Success, BOOLEAN CausalFailure)
+{
+    if (Adapter == NULL)
+        return;
+    if (Success)
+        (VOID)InterlockedIncrement(&Adapter->SetRootSuccesses);
+    else if (CausalFailure)
+        (VOID)InterlockedIncrement(&Adapter->SetRootFailures);
+    (VOID)InterlockedExchange(&Adapter->SetRootLastDetail, (LONG)Detail);
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&Adapter->SetRootLastStage, (LONG)Stage);
+}
+
+static VOID AgxwSetRootFail(
+    PAGXW_ADAPTER Adapter, UINT Stage, UINT Detail)
+{
+    AgxwSetRootTraceTerminal(
+        Adapter, Stage, Detail, FALSE, TRUE);
+    AgxwPoisonPaging(Adapter);
+}
+
 _Use_decl_annotations_
 VOID AgxwSetRootPageTable(
     CONST HANDLE hAdapter,
     CONST DXGKARG_SETROOTPAGETABLE *pSetPageTable)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    PAGXW_DEVICE device = NULL;
     PAGXW_PROCESS process;
     struct agxw_vm_slot slot;
+    struct agxw_uat_context context;
     uint32_t vm_id;
-    uint64_t root_physical;
+    uint64_t desired_root;
+    uint64_t current_root;
+    uint64_t resolved_root = 0u;
+    UINT history_detail = AGXW_SET_ROOT_DETAIL_HISTORY_ABSENT;
+    UINT context_detail = AGXW_SET_ROOT_DETAIL_CONTEXT_RESOLVE;
+    UINT context_kind = AGXW_SET_ROOT_CONTEXT_NONE;
+    UINT device_flags = 0u;
+    BOOLEAN context_valid;
+    BOOLEAN historical = FALSE;
     NTSTATUS mapper_status = STATUS_SUCCESS;
     UINT root_entries = agxw_page_table_entry_count(2u);
-    int32_t platform_status;
+    int32_t platform_status = 0;
     int result;
 
-    if (adapter == NULL || pSetPageTable == NULL ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        pSetPageTable->hContext == NULL || root_entries == 0u ||
-        pSetPageTable->NumEntries != root_entries ||
-        !AgxwRootAddressValid(&pSetPageTable->Address) ||
-        !AgxwProcessAdapterReady(adapter)) {
-        AgxwPoisonPaging(adapter);
+    if (adapter == NULL)
+        return;
+    AgxwSetRootTraceEntry(adapter, pSetPageTable);
+    if (!AgxwProcessAdapterReady(adapter)) {
+        AgxwSetRootTraceTerminal(
+            adapter, AGXW_SET_ROOT_STAGE_ENTRY_NOT_READY,
+            AGXW_SET_ROOT_DETAIL_ADAPTER_NOT_READY, FALSE, FALSE);
         return;
     }
-
-    /* The context wrapper performs generation-safe resolution under the
-     * DeviceLock. Call it before taking our own non-recursive push lock. */
-    if (!AgxwResolveContextVmId(
-            pSetPageTable->hContext, adapter, &vm_id)) {
-        AgxwPoisonPaging(adapter);
+    if (pSetPageTable == NULL) {
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_ARGUMENT,
+            AGXW_SET_ROOT_DETAIL_NULL_ARGUMENT);
         return;
     }
-
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_ARGUMENT,
+            AGXW_SET_ROOT_DETAIL_IRQL);
+        return;
+    }
+    if (pSetPageTable->hContext == NULL) {
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_ARGUMENT,
+            AGXW_SET_ROOT_DETAIL_NULL_CONTEXT);
+        return;
+    }
     AgxwProcessLock(adapter);
-    if (!AgxwProcessAdapterReady(adapter) ||
-        agxw_vm_lookup(&adapter->VmTable, vm_id, &slot) != AGXW_VM_OK) {
+    if (!AgxwProcessAdapterReady(adapter)) {
         AgxwProcessUnlock(adapter);
-        AgxwPoisonPaging(adapter);
+        AgxwSetRootTraceTerminal(
+            adapter, AGXW_SET_ROOT_STAGE_ENTRY_NOT_READY,
+            AGXW_SET_ROOT_DETAIL_ADAPTER_NOT_READY, FALSE, FALSE);
+        return;
+    }
+    /* SetRootPageTable is issued for ordinary user contexts and for the
+     * lightweight GDI/System companions that do not own a ContextTable slot.
+     * Resolve the complete wrapper family while DeviceLock excludes context
+     * teardown.  The lightweight shapes inherit only their owning device VM;
+     * the resolver still proves the live VM/process/PASID identity. */
+    context_valid = AgxwResolveSetRootContextLocked(
+        pSetPageTable->hContext, adapter, &vm_id, &context_kind,
+        &device, &context_detail);
+    if (device != NULL) {
+        device_flags =
+            (device->SystemDevice
+                 ? AGXW_SET_ROOT_DEVICE_FLAG_SYSTEM_DEVICE : 0u) |
+            (device->GdiDevice
+                 ? AGXW_SET_ROOT_DEVICE_FLAG_GDI_DEVICE : 0u);
+    }
+    if (context_kind == AGXW_SET_ROOT_CONTEXT_SYSTEM_COMPANION ||
+        context_kind == AGXW_SET_ROOT_CONTEXT_SYSTEM_ROOTLESS)
+        device_flags |= AGXW_SET_ROOT_DEVICE_FLAG_SYSTEM_CONTEXT;
+    if (context_kind == AGXW_SET_ROOT_CONTEXT_INTERNAL ||
+        context_kind == AGXW_SET_ROOT_CONTEXT_GDI_INTERNAL)
+        device_flags |= AGXW_SET_ROOT_DEVICE_FLAG_INTERNAL_CONTEXT;
+    if (context_kind == AGXW_SET_ROOT_CONTEXT_GDI_INTERNAL)
+        device_flags |= AGXW_SET_ROOT_DEVICE_FLAG_GDI_CONTEXT;
+    (VOID)InterlockedExchange(
+        &adapter->SetRootContextKind, (LONG)context_kind);
+    AgxwSetRootTrace64(
+        &adapter->SetRootDeviceLow, &adapter->SetRootDeviceHigh,
+        (uint64_t)(ULONG_PTR)device);
+    (VOID)InterlockedExchange(
+        &adapter->SetRootDeviceFlags, (LONG)device_flags);
+    if (!context_valid) {
+        AgxwProcessUnlock(adapter);
+        if (!AgxwProcessAdapterReady(adapter)) {
+            AgxwSetRootTraceTerminal(
+                adapter, AGXW_SET_ROOT_STAGE_ENTRY_NOT_READY,
+                AGXW_SET_ROOT_DETAIL_ADAPTER_NOT_READY, FALSE, FALSE);
+        } else {
+            AgxwSetRootFail(
+                adapter, AGXW_SET_ROOT_STAGE_CONTEXT, context_detail);
+        }
+        return;
+    }
+
+    /* The adapter-global SystemDevice has no user VM/UAT root.  A defensive
+     * SetRoot callback for its SystemContext is therefore a lawful no-op, not
+     * evidence of paging corruption and never a reason to guess a user VM. */
+    if (context_kind == AGXW_SET_ROOT_CONTEXT_SYSTEM_ROOTLESS) {
+        AgxwProcessUnlock(adapter);
+        AgxwSetRootTraceTerminal(
+            adapter, AGXW_SET_ROOT_STAGE_SUCCESS,
+            AGXW_SET_ROOT_DETAIL_SUCCESS_ROOTLESS_SYSTEM, TRUE, FALSE);
+        return;
+    }
+    if (root_entries == 0u ||
+        pSetPageTable->NumEntries != root_entries) {
+        AgxwProcessUnlock(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_ARGUMENT,
+            AGXW_SET_ROOT_DETAIL_ENTRY_COUNT);
+        return;
+    }
+    if (!AgxwRootAddressValid(&pSetPageTable->Address)) {
+        AgxwProcessUnlock(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_ARGUMENT,
+            AGXW_SET_ROOT_DETAIL_ADDRESS);
+        return;
+    }
+    (VOID)InterlockedExchange(&adapter->SetRootVmId, (LONG)vm_id);
+    if (agxw_vm_lookup(&adapter->VmTable, vm_id, &slot) != AGXW_VM_OK) {
+        AgxwProcessUnlock(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_VM,
+            AGXW_SET_ROOT_DETAIL_VM_LOOKUP);
         return;
     }
     process = AgxwProcessFindLocked(
         adapter, (HANDLE)(ULONG_PTR)slot.description.process_cookie);
-    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
-        process->Adapter != adapter ||
+    if (process == NULL) {
+        AgxwProcessUnlock(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_PROCESS,
+            AGXW_SET_ROOT_DETAIL_PROCESS_LOOKUP);
+        return;
+    }
+    AgxwSetRootTrace64(
+        &adapter->SetRootProcessLow, &adapter->SetRootProcessHigh,
+        (uint64_t)(ULONG_PTR)process);
+    if (process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != adapter || process->NumPasid != 1u ||
         process->Pasid != slot.description.pasid) {
         AgxwProcessUnlock(adapter);
-        AgxwPoisonPaging(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_PROCESS,
+            AGXW_SET_ROOT_DETAIL_PROCESS_IDENTITY);
+        return;
+    }
+    if (agxw_uat_backend_context_lookup(
+            &adapter->UserUat, vm_id, &context) !=
+            AGXW_UAT_BACKEND_OK) {
+        AgxwProcessUnlock(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_VM,
+            AGXW_SET_ROOT_DETAIL_BACKEND_LOOKUP);
+        return;
+    }
+    desired_root = process->RootPhysicalAddress;
+    current_root = context.root.physical_address;
+    AgxwSetRootTrace64(
+        &adapter->SetRootDesiredLow, &adapter->SetRootDesiredHigh,
+        desired_root);
+    AgxwSetRootTrace64(
+        &adapter->SetRootCurrentLow, &adapter->SetRootCurrentHigh,
+        current_root);
+    if (desired_root == 0u) {
+        AgxwProcessUnlock(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_DESIRED_MATCH,
+            AGXW_SET_ROOT_DETAIL_DESIRED_EMPTY);
+        return;
+    }
+    if ((desired_root & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+        (desired_root >> 48) != 0u ||
+        process->RootEntries != root_entries) {
+        AgxwProcessUnlock(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_DESIRED_MATCH,
+            AGXW_SET_ROOT_DETAIL_DESIRED_GEOMETRY);
         return;
     }
     if (!AgxwResolveGpuPhysicalAddressLocked(
             adapter, &pSetPageTable->Address, (SIZE_T)AGXW_PAGE_SIZE,
-            (HANDLE)process, &root_physical) ||
-        root_physical == 0u ||
-        (root_physical & (AGXW_PAGE_SIZE - 1u)) != 0u) {
+            (HANDLE)process, &resolved_root)) {
+        if (!AgxwResolveHistoricalPageTableRootLocked(
+                adapter, &pSetPageTable->Address, (HANDLE)process,
+                desired_root, &resolved_root, &history_detail)) {
+            AgxwProcessUnlock(adapter);
+            AgxwSetRootFail(
+                adapter, AGXW_SET_ROOT_STAGE_RESOLVE_HISTORY,
+                history_detail);
+            return;
+        }
+        historical = TRUE;
+        (VOID)InterlockedExchange(
+            &adapter->SetRootHistoricalMatch, 1);
+    }
+    AgxwSetRootTrace64(
+        &adapter->SetRootResolvedLow, &adapter->SetRootResolvedHigh,
+        resolved_root);
+    if (resolved_root == 0u ||
+        (resolved_root & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+        (resolved_root >> 48) != 0u) {
         AgxwProcessUnlock(adapter);
-        AgxwPoisonPaging(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_DESIRED_MATCH,
+            AGXW_SET_ROOT_DETAIL_RESOLVED_INVALID);
+        return;
+    }
+    if (resolved_root != desired_root) {
+        AgxwProcessUnlock(adapter);
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_DESIRED_MATCH,
+            AGXW_SET_ROOT_DETAIL_RESOLVED_MISMATCH);
         return;
     }
 
     result = agxw_uat_backend_context_set_root(
-        &adapter->UserUat, vm_id, root_physical,
+        &adapter->UserUat, vm_id, desired_root,
         &platform_status);
+    (VOID)InterlockedExchange(
+        &adapter->SetRootBackendResult, (LONG)result);
+    (VOID)InterlockedExchange(
+        &adapter->SetRootPlatformStatus, (LONG)platform_status);
     if (result == AGXW_UAT_BACKEND_OK) {
-        process->RootPhysicalAddress = root_physical;
-        process->RootEntries = pSetPageTable->NumEntries;
         mapper_status = AgxwConfigureUserUatVmLocked(adapter, vm_id);
     }
+    (VOID)InterlockedExchange(
+        &adapter->SetRootMapperStatus, (LONG)mapper_status);
     AgxwProcessUnlock(adapter);
 
-    if (result != AGXW_UAT_BACKEND_OK || !NT_SUCCESS(mapper_status)) {
-        AGXW_UNUSED(platform_status);
-        AgxwPoisonPaging(adapter);
+    if (result != AGXW_UAT_BACKEND_OK) {
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_BACKEND,
+            AGXW_SET_ROOT_DETAIL_BACKEND_SET);
+        return;
     }
+    if (!NT_SUCCESS(mapper_status)) {
+        AgxwSetRootFail(
+            adapter, AGXW_SET_ROOT_STAGE_MAPPER,
+            AGXW_SET_ROOT_DETAIL_MAPPER_CONFIGURE);
+        return;
+    }
+    AgxwSetRootTraceTerminal(
+        adapter, AGXW_SET_ROOT_STAGE_SUCCESS,
+        historical ? AGXW_SET_ROOT_DETAIL_SUCCESS_HISTORY
+                   : AGXW_SET_ROOT_DETAIL_SUCCESS_LIVE,
+        TRUE, FALSE);
 }

@@ -488,8 +488,8 @@ TestVersionSixOnlyAppends(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 604);
-    assert(APPLE_BCM_BT_TELEMETRY_VERSION == 14u);
+    assert(sizeof(record) == 724);
+    assert(APPLE_BCM_BT_TELEMETRY_VERSION == 17u);
     assert(APPLE_BCM_BT_TELEMETRY_V5_SIZE == 164u);
     assert(APPLE_BCM_BT_TELEMETRY_V6_SIZE == 208u);
     assert(APPLE_BCM_BT_TELEMETRY_V7_SIZE == 216u);
@@ -524,7 +524,7 @@ TestVersionSixOnlyAppends(void)
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, DeclaredFlags) == 199);
 
     AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
-    assert(record.Size == 604);
+    assert(record.Size == 724);
     assert(record.TransportDdiUnknownCount == 0);
     assert(record.ChildD0EntryCount == 0);
     assert(record.ChildLifecycleMask == 0);
@@ -547,7 +547,7 @@ TestVersionSevenRecordsTheInboxVerdict(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 604);
+    assert(sizeof(record) == 724);
 
     /* The v6 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
@@ -620,7 +620,7 @@ TestVersionEightDescribesTheRefusedAccess(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 604);
+    assert(sizeof(record) == 724);
 
     /* The v7 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD,
@@ -705,7 +705,7 @@ TestVersionNineNamesTheUnansweredCommand(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 604);
+    assert(sizeof(record) == 724);
 
     /* The v8 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, BarRefusedReason) == 237);
@@ -785,7 +785,7 @@ TestVersionTenRecordsWhichStartRan(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 604);
+    assert(sizeof(record) == 724);
 
     /* The v9 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HciInboundQueueDepth) == 268);
@@ -878,7 +878,7 @@ TestVersionElevenNamesTheFailingCallback(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 604);
+    assert(sizeof(record) == 724);
 
     /* The v10 prefix ends where it always did. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, StartPathRtiStatus) == 284);
@@ -1455,7 +1455,7 @@ TestRuntimeBlockKeepsCommandCountsComparable(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 604);
+    assert(sizeof(record) == 724);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, InterruptCount) ==
            APPLE_BCM_BT_TELEMETRY_V11_SIZE);
 
@@ -1665,7 +1665,7 @@ TestPollCostBlockProvesAnIdleTickIsFree(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 604);
+    assert(sizeof(record) == 724);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PollTicks) ==
            APPLE_BCM_BT_TELEMETRY_V12_SIZE);
 
@@ -1708,8 +1708,8 @@ TestInboundSourceBlockSeparatesTheModalHistories(void)
 {
     APPLE_BCM_BT_TELEMETRY_RECORD record;
 
-    assert(sizeof(record) == 604);
-    assert(APPLE_BCM_BT_TELEMETRY_VERSION == 14u);
+    assert(sizeof(record) == 724);
+    assert(APPLE_BCM_BT_TELEMETRY_VERSION == 17u);
     /* Append-only: the whole v13 record must still decode at its old offsets. */
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ScoInboundFrames) ==
            APPLE_BCM_BT_TELEMETRY_V13_SIZE);
@@ -1797,7 +1797,7 @@ TestHostCommandLatencyIsADistributionNotAMaximum(void)
     uint32_t buckets[APPLE_BCM_BT_TELEMETRY_LATENCY_BUCKETS] = { 0 };
     size_t index;
 
-    assert(sizeof(record) == 604);
+    assert(sizeof(record) == 724);
     assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostCommandLatencySamples) ==
            540);
 
@@ -1878,6 +1878,202 @@ TestVersionTwelveNullSafety(void)
     AppleBcmBtTelemetrySetEventTrace(NULL, NULL, 1u);
 }
 
+/*
+ * v16: the warm-restart block. The v15 prefix is frozen and the new fields
+ * sit strictly after it. Three sub-contracts matter enough to pin:
+ *
+ *  - the "never read" sentinels: TeardownRtiStatus 0xffffffff and both
+ *    reset-capability bytes 0xff must survive Init, because RTI_STATUS 0 and
+ *    capability-bit 0 are the two most load-bearing real values in the block
+ *    and a zeroed record must not fabricate either;
+ *  - SetWarmRecovery marks the attempt as a side effect of ANY outcome, so
+ *    "attempted and got nowhere" can never read as "never attempted";
+ *  - every warm-recovery outcome and the new start path decode to distinct
+ *    names, the discipline every other enum here follows.
+ */
+static void
+TestVersionSixteenRecordsTheWarmRestart(void)
+{
+    APPLE_BCM_BT_TELEMETRY_RECORD record;
+
+    assert(sizeof(record) == 724);
+    assert(APPLE_BCM_BT_TELEMETRY_V15_SIZE == 624u);
+
+    /* The v15 prefix ends where it always did. */
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeFeaturesReplies) == 604);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, EventOldestEvicted) == 620);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, TeardownRingsAttempted) ==
+           APPLE_BCM_BT_TELEMETRY_V15_SIZE);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, TeardownDestroyStatus) ==
+           628);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, TeardownRtiStatus) == 632);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ResetCapFlrAdvertised) ==
+           636);
+
+    AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
+    /* The sentinels: unread must not decode as a real measurement. */
+    assert(record.TeardownRtiStatus == 0xffffffffu);
+    assert(record.ResetCapFlrAdvertised == 0xffu);
+    assert(record.ResetCapPmNoSoftReset == 0xffu);
+    assert(record.TeardownRingsAttempted == 0);
+    assert(record.TeardownRingsDestroyed == 0);
+    assert(record.WarmRecoveryAttempted == 0);
+    assert(record.WarmRecoveryOutcome == AppleBcmBtWarmRecoveryNone);
+
+    /* The orderly stop: ten destroys sent, one refused. */
+    AppleBcmBtTelemetrySetTeardownRings(&record, 10u, 9u, 0xc0000185u);
+    assert(record.TeardownRingsAttempted == 10u);
+    assert(record.TeardownRingsDestroyed == 9u);
+    assert(record.TeardownDestroyStatus == 0xc0000185u);
+    AppleBcmBtTelemetrySetTeardownRtiStatus(&record, 0u);
+    assert(record.TeardownRtiStatus == 0u);
+
+    /* Any outcome marks the attempt; the furthest outcome wins. */
+    AppleBcmBtTelemetrySetWarmRecovery(
+        &record, (uint8_t)AppleBcmBtWarmRecoveryAttempted);
+    assert(record.WarmRecoveryAttempted == 1u);
+    AppleBcmBtTelemetrySetWarmRecovery(
+        &record, (uint8_t)AppleBcmBtWarmRecoveryHostWindowProgrammed);
+    AppleBcmBtTelemetrySetWarmRecovery(
+        &record, (uint8_t)AppleBcmBtWarmRecoveryRtiReady);
+    assert(record.WarmRecoveryAttempted == 1u);
+    assert(record.WarmRecoveryOutcome == AppleBcmBtWarmRecoveryRtiReady);
+
+    AppleBcmBtTelemetrySetResetCaps(&record, 0u, 1u);
+    assert(record.ResetCapFlrAdvertised == 0u);
+    assert(record.ResetCapPmNoSoftReset == 1u);
+
+    /* Every outcome and the new start path decode to distinct names. */
+    assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(
+                      AppleBcmBtWarmRecoveryNone), "none") == 0);
+    assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(
+                      AppleBcmBtWarmRecoveryAttempted), "attempted") == 0);
+    assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(
+                      AppleBcmBtWarmRecoveryStateChanged),
+                  "state-changed") == 0);
+    assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(
+                      AppleBcmBtWarmRecoveryHostWindowProgrammed),
+                  "host-window-programmed") == 0);
+    assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(
+                      AppleBcmBtWarmRecoveryRtiReady), "rti-ready") == 0);
+    assert(strcmp(AppleBcmBtTelemetryWarmRecoveryName(200u), "unknown") == 0);
+    assert(strcmp(AppleBcmBtTelemetryStartPathName(
+                      AppleBcmBtTelemetryStartPathWarmRtiIdle),
+                  "warm-rti-idle") == 0);
+
+    /* Nothing in the block may fault on a NULL record. */
+    AppleBcmBtTelemetrySetTeardownRings(NULL, 1u, 1u, 1u);
+    AppleBcmBtTelemetrySetTeardownRtiStatus(NULL, 1u);
+    AppleBcmBtTelemetrySetWarmRecovery(NULL, 1u);
+    AppleBcmBtTelemetrySetResetCaps(NULL, 1u, 1u);
+}
+
+/*
+ * v17: the Add-a-device CLICK must be decidable from ONE capture. What this
+ * pins:
+ *  - the frozen v16 prefix ends where it always did and every v17 field sits
+ *    at its published offset (the offline reader hard-codes them);
+ *  - the opcode ring is copied VERBATIM with its counter, so the documented
+ *    "newest at (Counter - 1) % 24" rule is the writer's rule and not a
+ *    setter transformation;
+ *  - the biased fields bias exactly +1 and a zeroed record decodes as "never
+ *    seen", never as "spec status 0 / enable 0 / scan ran";
+ *  - the persist echo saturates rather than wrapping to the value that means
+ *    "re-persist disabled";
+ *  - nothing faults on NULL.
+ */
+static void
+TestVersionSeventeenMakesTheModalClickVisible(void)
+{
+    APPLE_BCM_BT_TELEMETRY_RECORD record;
+    uint16_t ring[APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH];
+    size_t index;
+
+    assert(sizeof(record) == 724);
+    assert(APPLE_BCM_BT_TELEMETRY_V16_SIZE == 640u);
+    assert(APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH == 24u);
+
+    /* The v16 prefix ends where it always did; v17 appends only. */
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, ReservedV16) == 638);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostOpcodeRingCounter) ==
+           APPLE_BCM_BT_TELEMETRY_V16_SIZE);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, HostOpcodeRing) == 644);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeExtScanParamCmds) == 692);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeScanLastCompletedOpcode)
+           == 708);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeScanLastCompletionStatus)
+           == 710);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeExtScanLastPhys) == 711);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeScanLastEnable) == 712);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PersistFastMode) == 713);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, PersistIntervalMsEcho) ==
+           714);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeExtCapabilityStripped) ==
+           716);
+    assert(offsetof(APPLE_BCM_BT_TELEMETRY_RECORD, LeForceLegacyScanMode) ==
+           720);
+
+    AppleBcmBtTelemetryInit(&record, AppleBcmBtTelemetryTransportPhysical);
+    /* A fresh record must read "never seen" everywhere in this block. */
+    assert(record.HostOpcodeRingCounter == 0);
+    assert(record.LeScanLastCompletedOpcode == 0);
+    assert(record.LeScanLastCompletionStatus == 0);
+    assert(record.LeExtScanLastPhys == 0);
+    assert(record.LeScanLastEnable == 0);
+    assert(record.PersistFastMode == 0);
+    assert(record.LeForceLegacyScanMode == 0);
+    assert(record.LeExtCapabilityStripped == 0);
+
+    /* The ring is a verbatim copy plus the counter: the newest-at
+     * (Counter - 1) % DEPTH rule must survive the setter untouched. */
+    for (index = 0; index < APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH; index++)
+        ring[index] = (uint16_t)(0x2000u + index);
+    AppleBcmBtTelemetrySetHostOpcodeRing(&record, ring, 27u);
+    assert(record.HostOpcodeRingCounter == 27u);
+    for (index = 0; index < APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH; index++)
+        assert(record.HostOpcodeRing[index] == (uint16_t)(0x2000u + index));
+    /* 27 commands ever: the newest is slot (27-1) % 24 == 2. */
+    assert(record.HostOpcodeRing[(record.HostOpcodeRingCounter - 1u) %
+                                 APPLE_BCM_BT_TELEMETRY_OPCODE_RING_DEPTH] ==
+           0x2002u);
+
+    /* The scan counters and the last-seen shape, biased exactly +1: a chip
+     * that answered status 0 (success) must read 1, and a chip that refused
+     * with Unsupported Feature (0x11) must read 0x12. */
+    AppleBcmBtTelemetrySetLeScanCommands(&record, 3u, 2u, 1u, 1u, 0x2042u,
+                                         (uint8_t)(0x11u + 1u), 0x01u,
+                                         (uint8_t)(0x01u + 1u));
+    assert(record.LeExtScanParamCmds == 3u);
+    assert(record.LeExtScanEnableCmds == 2u);
+    assert(record.LeLegacyScanParamCmds == 1u);
+    assert(record.LeLegacyScanEnableCmds == 1u);
+    assert(record.LeScanLastCompletedOpcode == 0x2042u);
+    assert(record.LeScanLastCompletionStatus == 0x12u);
+    assert(record.LeExtScanLastPhys == 0x01u);
+    assert(record.LeScanLastEnable == 0x02u);
+
+    /* The persist echo: in force, saturating, never wrapping to "disabled". */
+    AppleBcmBtTelemetrySetPersistConfig(&record, 1, 250u);
+    assert(record.PersistFastMode == 1u);
+    assert(record.PersistIntervalMsEcho == 250u);
+    AppleBcmBtTelemetrySetPersistConfig(&record, 0, 0x12345u);
+    assert(record.PersistFastMode == 0u);
+    assert(record.PersistIntervalMsEcho == 0xffffu);
+
+    /* The A/B lever's provenance. */
+    AppleBcmBtTelemetrySetLegacyScanForce(&record, 1, 2u);
+    assert(record.LeForceLegacyScanMode == 1u);
+    assert(record.LeExtCapabilityStripped == 2u);
+
+    /* Nothing in the block may fault on a NULL record (or NULL ring). */
+    AppleBcmBtTelemetrySetHostOpcodeRing(NULL, ring, 1u);
+    AppleBcmBtTelemetrySetHostOpcodeRing(&record, NULL, 1u);
+    assert(record.HostOpcodeRingCounter == 27u); /* NULL ring changed nothing */
+    AppleBcmBtTelemetrySetLeScanCommands(NULL, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u);
+    AppleBcmBtTelemetrySetPersistConfig(NULL, 1, 1u);
+    AppleBcmBtTelemetrySetLegacyScanForce(NULL, 1, 1u);
+}
+
 int
 main(void)
 {
@@ -1918,5 +2114,7 @@ main(void)
     TestPollCostBlockProvesAnIdleTickIsFree();
     TestInboundSourceBlockSeparatesTheModalHistories();
     TestHostCommandLatencyIsADistributionNotAMaximum();
+    TestVersionSixteenRecordsTheWarmRestart();
+    TestVersionSeventeenMakesTheModalClickVisible();
     return 0;
 }

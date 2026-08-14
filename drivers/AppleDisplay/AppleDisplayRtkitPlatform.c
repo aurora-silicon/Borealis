@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "AppleDisplayRtkitPlatform.h"
 #include "AppleDisplayDcpResourceCore.h"
+#include "AppleDisplayModeCore.h"
 
 #define APPLE_DISPLAY_RTKIT_POOL_TAG 'ktRD'
 
@@ -462,6 +463,76 @@ static uint64_t AppleDisplayNowNs(void)
     return (uint64_t)KeQueryInterruptTimePrecise(&Qpc) * 100u;
 }
 
+#define APPLE_DISPLAY_POLLING_SWAP_DEADLINE_FRAMES 8u
+
+static NTSTATUS AppleDisplayDcpepRuntimeStatus(int CoreStatus);
+
+/*
+ * Shipping J414s firmware currently has no published DCP interrupt
+ * resources, so D589 can arrive after A408's synchronous ACK with nobody to
+ * drain endpoint 0x37.  Wait here, on the existing PASSIVE display worker and
+ * under its DcpRuntimeLock serialization, until this exact swap is terminal.
+ * Eight frames is long enough to cover normal presentation jitter while
+ * remaining far below dxgkrnl's watchdog.  A missing completion becomes an
+ * explicit uncertain transaction instead of silently occupying the one
+ * outstanding-present slot forever.
+ */
+static NTSTATUS AppleDisplayAwaitPollingSwap(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint32_t SwapId)
+{
+    enum asi_disp_swap_outcome Outcome;
+    enum asi_disp_swap_abandon_reason Reason;
+    uint64_t DeadlineNs;
+    uint64_t StartNs;
+    uint64_t NowNs;
+    int CoreStatus;
+
+    if (Platform == NULL || SwapId == 0 ||
+        Platform->Swap.frame_period_ns == 0 ||
+        Platform->Swap.frame_period_ns >
+            UINT64_MAX / APPLE_DISPLAY_POLLING_SWAP_DEADLINE_FRAMES) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    DeadlineNs = Platform->Swap.frame_period_ns *
+                 APPLE_DISPLAY_POLLING_SWAP_DEADLINE_FRAMES;
+    StartNs = AppleDisplayNowNs();
+    for (;;) {
+        if (asi_disp_swap_outcome(&Platform->Swap, SwapId, &Outcome,
+                                  &Reason) != ASI_DISP_SWAP_OK) {
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_COMPLETED)
+            return STATUS_SUCCESS;
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_ABANDONED)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_UNCERTAIN)
+            return STATUS_IO_TIMEOUT;
+
+        CoreStatus = asi_dcp_dcpep_runtime_poll(&Platform->Dcpep);
+        if (CoreStatus < 0)
+            return AppleDisplayDcpepRuntimeStatus(CoreStatus);
+
+        if (asi_disp_swap_outcome(&Platform->Swap, SwapId, &Outcome,
+                                  &Reason) != ASI_DISP_SWAP_OK) {
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+        }
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_COMPLETED)
+            return STATUS_SUCCESS;
+        if (Outcome == ASI_DISP_SWAP_OUTCOME_ABANDONED)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
+
+        NowNs = AppleDisplayNowNs();
+        if (NowNs < StartNs || NowNs - StartNs >= DeadlineNs) {
+            (void)asi_disp_swap_expire(&Platform->Swap, NowNs, DeadlineNs);
+            return STATUS_IO_TIMEOUT;
+        }
+        if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE &&
+            AppleDisplayDcpepPump(Platform) != 0) {
+            return STATUS_IO_DEVICE_ERROR;
+        }
+    }
+}
+
 /*
  * The present-completion path. DCP raises these callbacks on endpoint 0x37
  * while the AP's own call is still outstanding, so this runs on the thread
@@ -617,7 +688,7 @@ NTSTATUS AppleDisplayRtkitPlatformPrepare(
     }
     RtlZeroMemory(Platform, sizeof(*Platform));
     if (asi_disp_swap_tracker_init(&Platform->Swap,
-                                     ASI_DISP_SWAP_FRAME_NS_120HZ) !=
+                                     ASI_DISP_SWAP_FRAME_NS_60HZ) !=
         ASI_DISP_SWAP_OK) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -756,6 +827,18 @@ static NTSTATUS AppleDisplayIbootSetSurface(
         Platform, ASI_DCP_IB_OP_SET_SURFACE, Request, sizeof(Request));
 }
 
+/*
+ * AppleDisplay's public callbacks enter at PASSIVE_LEVEL, then serialize the
+ * DCP runtime through DcpRuntimeLock.  ExAcquireFastMutex raises the caller to
+ * APC_LEVEL while that lock is owned.  Helpers used on both sides of that
+ * boundary must therefore accept PASSIVE_LEVEL and APC_LEVEL, but never a DPC
+ * or interrupt caller: the transport may synchronously poll and wait.
+ */
+static BOOLEAN AppleDisplayRtkitPlatformIrqlTooHigh(VOID)
+{
+    return KeGetCurrentIrql() > APC_LEVEL;
+}
+
 static NTSTATUS AppleDisplayRtkitPlatformValidateSurface(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint64_t DeviceAddress,
     uint32_t Stride, uint32_t Width, uint32_t Height)
@@ -764,7 +847,7 @@ static NTSTATUS AppleDisplayRtkitPlatformValidateSurface(
 
     if (Platform == NULL || !Platform->Initialized || !Platform->Booted ||
         !Platform->IbootReady || !Platform->PanelPowered ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL || DeviceAddress == 0 ||
+        AppleDisplayRtkitPlatformIrqlTooHigh() || DeviceAddress == 0 ||
         (DeviceAddress & (NTASI_DART_PAGE_SIZE - 1u)) != 0 ||
         Width == 0 || Height == 0 ||
         Width != Platform->SurfaceWidth ||
@@ -813,6 +896,19 @@ static VOID AppleDisplayRtkitPlatformAcceptSurface(
     Platform->BrightnessUpdatePending = FALSE;
 }
 
+static int AppleDisplayRtkitPlatformBuildSwapSubmit(
+    void *Opaque, uint8_t *Input, uint32_t InputLength)
+{
+    const struct asi_dcpep_swap_submit_v13_5 *config =
+        (const struct asi_dcpep_swap_submit_v13_5 *)Opaque;
+
+    if (config == NULL || Input == NULL ||
+        InputLength != ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE) {
+        return ASI_DCPEP_ERR_ARGUMENT;
+    }
+    return asi_dcpep_swap_submit_v13_5_pack(config, Input);
+}
+
 static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
     PAPPLE_DISPLAY_RTKIT_PLATFORM Platform, uint64_t DeviceAddress,
     uint32_t Stride, uint32_t Width, uint32_t Height,
@@ -833,15 +929,20 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         return STATUS_DEVICE_BUSY;
 
     if (Platform->DcpepReady) {
-        uint8_t Request[ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE];
         uint8_t Response[ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE];
         struct asi_dcpep_swap_submit_v13_5 Config;
         struct asi_disp_swap_event Event;
         uint8_t OutBool;
+        uint32_t EffectiveRefreshHz;
         uint32_t OpaqueOut;
         uint32_t Ret;
         int CoreStatus;
 
+        if (asi_disp_j414s_refresh_from_selected_fps(
+                Platform->SelectedTimingFps16_16,
+                &EffectiveRefreshHz) != ASI_DISP_OK) {
+            return STATUS_GRAPHICS_INVALID_FREQUENCY;
+        }
         /* A407 is per present.  Reusing the boot-time id makes a late verdict
          * indistinguishable from a new transaction. */
         Status = AppleDisplayDcpepSwapStart(Platform, &SwapId);
@@ -855,12 +956,14 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         Config.height = Height;
         Config.stride = Stride;
         Config.use_timestamps = asi_dcpep_j414s_uses_timestamps(
-            Width, Height, 120u);
-        Config.timestamp = 120u;
+            Width, Height, EffectiveRefreshHz);
+        Config.timestamp = Config.use_timestamps
+                               ? (uint64_t)EffectiveRefreshHz
+                               : 0u;
         Config.use_backlight = true;
         Config.backlight_dac = Platform->BrightnessDac;
         Config.backlight_power = ASI_DCPEP_BACKLIGHT_POWER_ON;
-        if (asi_dcpep_swap_submit_v13_5_pack(&Config, Request) !=
+        if (asi_dcpep_swap_submit_v13_5_validate(&Config) !=
             ASI_DCPEP_OK) {
             return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
         }
@@ -873,9 +976,11 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         /* This store is deliberately before A408.  The runtime may dispatch
          * D589 reentrantly from the call below. */
         *OutSwapId = SwapId;
-        CoreStatus = asi_dcp_dcpep_runtime_call(
-            &Platform->Dcpep, "A408", Request, sizeof(Request),
-            sizeof(Response), Response, sizeof(Response));
+        CoreStatus = asi_dcp_dcpep_runtime_call_build(
+            &Platform->Dcpep, "A408",
+            ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE, sizeof(Response),
+            Response, sizeof(Response),
+            AppleDisplayRtkitPlatformBuildSwapSubmit, &Config);
         if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT) {
             SwapStatus = asi_disp_swap_uncertain(
                 &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
@@ -944,7 +1049,7 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         }
         AppleDisplayRtkitPlatformAcceptSurface(
             Platform, SurfaceToken, DeviceAddress, Stride, Width, Height);
-        return STATUS_SUCCESS;
+        return AppleDisplayAwaitPollingSwap(Platform, SwapId);
     }
 
     /* Preserve v2's iboot behavior: it has no completion contract and may
@@ -1009,7 +1114,7 @@ NTSTATUS AppleDisplayRtkitPlatformApplyBrightness(
 
     if (Platform == NULL || !Platform->Initialized || !Platform->Booted ||
         !Platform->IbootReady || !Platform->DcpepReady ||
-        !Platform->PanelPowered || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        !Platform->PanelPowered || AppleDisplayRtkitPlatformIrqlTooHigh()) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     Platform->BrightnessDac = BrightnessDac;
@@ -1148,7 +1253,7 @@ NTSTATUS AppleDisplayRtkitPlatformSetPanelPower(
     NTSTATUS Status;
 
     if (Platform == NULL || !Platform->Initialized || !Platform->Booted ||
-        !Platform->IbootReady || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        !Platform->IbootReady || AppleDisplayRtkitPlatformIrqlTooHigh()) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     if (AppleDisplayRtkitPlatformHasCrashed(Platform)) {
@@ -1199,6 +1304,7 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     size_t ResponseSize;
     uint32_t ReplyOp;
     uint32_t ReplyLength;
+    uint32_t EffectiveRefreshHz;
     ULONG Attempt;
     bool Hpd;
     int CoreStatus;
@@ -1206,7 +1312,7 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
 
     if (Platform == NULL || !Platform->Initialized || Platform->Booted ||
         !Platform->SurfaceConfigured ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        AppleDisplayRtkitPlatformIrqlTooHigh()) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     (void)InterlockedExchange(&Platform->Crashed, 0);
@@ -1220,6 +1326,62 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
         return STATUS_IO_TIMEOUT;
     }
     Platform->Booted = TRUE;
+
+    /*
+     * Start dcpep at the same protocol boundary as the reference client:
+     * immediately after RTKit boot and before AFK/iBoot service discovery.
+     * m1n1's DCPClient starts endpoint 0x37 and completes SetShmem before it
+     * waits for the system service (proxyclient/experiments/dcp.py:113-116).
+     *
+     * The earlier Windows implementation used this ordering with RTKit's
+     * generic 4096-poll budget, which amounted to only a few milliseconds and
+     * made a healthy asynchronous endpoint look racy.  The dcpep runtime now
+     * has a real 500-ms elapsed-time budget and services interleaved callbacks,
+     * so delaying endpoint startup until after power/HPD is both unnecessary
+     * and observably wrong on J414s: the late-started endpoint's first message
+     * was not a valid fresh InitComplete and direct scanout stayed disabled.
+     *
+     * Keep dcpep optional during bring-up.  Failure retains its exact status
+     * and the proven fixed-60-Hz iBoot path still completes.
+     */
+    CoreStatus = ntasi_rtkit_runtime_start_endpoint(
+        &Platform->Transport.rtkit, ASI_DCPEP_ENDPOINT);
+    if (CoreStatus != NTASI_RTKIT_RUNTIME_OK) {
+        Platform->DcpepInitStatus = STATUS_NOT_FOUND;
+    } else {
+        CoreStatus = asi_dcp_rtkit_transport_allocate_application(
+            &Platform->Transport, ASI_DCPEP_ENDPOINT,
+            ASI_DCPEP_SHMEM_SIZE, &Platform->DcpepShared);
+        if (CoreStatus != ASI_DCP_RTKIT_TRANSPORT_OK) {
+            Platform->DcpepInitStatus = STATUS_INSUFFICIENT_RESOURCES;
+        } else {
+            Platform->DcpepAllocated = TRUE;
+            CoreStatus = asi_dcp_dcpep_runtime_init(
+                &Platform->Dcpep, &Platform->Transport.rtkit,
+                (uint8_t *)Platform->DcpepShared.cpu_address,
+                Platform->DcpepShared.size,
+                Platform->DcpepShared.device_address,
+                &AppleDisplayDcpepOps, Platform);
+            if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
+                CoreStatus =
+                    asi_dcp_dcpep_runtime_initialize(&Platform->Dcpep);
+            }
+            Platform->DcpepInitStatus =
+                AppleDisplayDcpepRuntimeStatus(CoreStatus);
+            if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
+                Platform->DcpepReady = TRUE;
+            } else {
+                asi_dcp_dcpep_runtime_stop(&Platform->Dcpep);
+            }
+        }
+    }
+    if (!Platform->DcpepReady) {
+        DbgPrintEx(
+            DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
+            "AppleDisplay: dcpep unavailable ntstatus=%08x core=%d; "
+            "using 60 Hz iBoot path\n",
+            (ULONG)Platform->DcpepInitStatus, CoreStatus);
+    }
 
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_ENDPOINT;
     CoreStatus = ntasi_rtkit_runtime_start_endpoint(
@@ -1292,61 +1454,20 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
-    /* Bring endpoint 0x37 up only after the AFK/iBoot service is live and the
-     * panel has answered HPD.  START_ENDPOINT is asynchronous; issuing
-     * SetShmem immediately after RTKit boot raced firmware initialization on
-     * hardware.  This ordering follows the reference client and gives the
-     * endpoint a real elapsed-time InitComplete budget.  dcpep remains
-     * optional: any failure records its exact terminal NTSTATUS and leaves the
-     * proven 60 Hz iBoot path active. */
-    CoreStatus = ntasi_rtkit_runtime_start_endpoint(
-        &Platform->Transport.rtkit, ASI_DCPEP_ENDPOINT);
-    if (CoreStatus != NTASI_RTKIT_RUNTIME_OK) {
-        Platform->DcpepInitStatus = STATUS_NOT_FOUND;
-    } else {
-        CoreStatus = asi_dcp_rtkit_transport_allocate_application(
-            &Platform->Transport, ASI_DCPEP_ENDPOINT,
-            ASI_DCPEP_SHMEM_SIZE, &Platform->DcpepShared);
-        if (CoreStatus != ASI_DCP_RTKIT_TRANSPORT_OK) {
-            Platform->DcpepInitStatus = STATUS_INSUFFICIENT_RESOURCES;
-        } else {
-            Platform->DcpepAllocated = TRUE;
-            CoreStatus = asi_dcp_dcpep_runtime_init(
-                &Platform->Dcpep, &Platform->Transport.rtkit,
-                (uint8_t *)Platform->DcpepShared.cpu_address,
-                Platform->DcpepShared.size,
-                Platform->DcpepShared.device_address,
-                &AppleDisplayDcpepOps, Platform);
-            if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
-                CoreStatus =
-                    asi_dcp_dcpep_runtime_initialize(&Platform->Dcpep);
-            }
-            Platform->DcpepInitStatus =
-                AppleDisplayDcpepRuntimeStatus(CoreStatus);
-            if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_OK) {
-                Platform->DcpepReady = TRUE;
-            } else {
-                asi_dcp_dcpep_runtime_stop(&Platform->Dcpep);
-            }
-        }
-    }
-    if (!Platform->DcpepReady) {
-        DbgPrintEx(
-            DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
-            "AppleDisplay: dcpep unavailable ntstatus=%08x core=%d; "
-            "using 60 Hz iBoot path\n",
-            (ULONG)Platform->DcpepInitStatus, CoreStatus);
-    }
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_TIMING;
     Status = AppleDisplayIbootGetSelectedMode(
         Platform, TRUE, Platform->TimingCount, Timing, sizeof(Timing));
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
+    if (asi_disp_j414s_refresh_from_selected_fps(
+            Platform->SelectedTimingFps16_16,
+            &EffectiveRefreshHz) != ASI_DISP_OK) {
+        return STATUS_GRAPHICS_INVALID_FREQUENCY;
+    }
     CoreStatus = asi_disp_swap_begin_epoch(
         &Platform->Swap,
-        Platform->SelectedTimingFps16_16 ==
-                ASI_DCP_J414S_TARGET_FPS
+        EffectiveRefreshHz == ASI_DISP_J414S_REFRESH_HZ
             ? ASI_DISP_SWAP_FRAME_NS_120HZ
             : ASI_DISP_SWAP_FRAME_NS_60HZ);
     if (CoreStatus != ASI_DISP_SWAP_OK) {

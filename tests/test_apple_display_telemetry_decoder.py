@@ -199,7 +199,8 @@ class TelemetryDecoder(unittest.TestCase):
         self.assertIn("cleanup_status", text)
         self.assertIn("0x80000011", text)
 
-    def test_v4_prints_dcpep_readiness_and_terminal_status(self) -> None:
+    def test_v5_prints_dcpep_readiness_and_exact_transcript(self) -> None:
+        first = (4 << 32) | 2  # Msg, CB context, truncated four-byte frame.
         blob = packed_record(
             stage=11,
             source=2,
@@ -207,13 +208,37 @@ class TelemetryDecoder(unittest.TestCase):
             dcp_boot_stage=12,
             dcp_takeover_active=1,
             dcpep_ready=0,
-            dcpep_init_status=-1073741643,  # 0xC00000B5 STATUS_IO_TIMEOUT
+            dcpep_init_status=-1073741434,  # 0xC0000186 protocol error
+            dcpep_core_status=-185,
+            dcpep_init_poll_count=3,
+            dcpep_init_elapsed_us=200,
+            dcpep_shmem_dva=0x10012340000,
+            dcpep_set_shmem_payload=0x100123400000000,
+            dcpep_first_payload=first,
+            dcpep_last_payload=first,
+            dcpep_init_message_count=1,
         )
         record = decoder.decode(blob)
         code, text = run_report(record)
         self.assertEqual(code, 0)
         self.assertIn("dcpep ready          : 0", text)
-        self.assertIn("STATUS_IO_TIMEOUT", text)
+        self.assertIn("STATUS_DEVICE_PROTOCOL_ERROR", text)
+        self.assertIn("ASI_DCP_DCPEP_RUNTIME_ERR_RANGE", text)
+        self.assertIn("type=Msg ctx=0", text)
+        self.assertIn("len=0x4", text)
+
+    def test_known_repo_v4_prefix_remains_decodable(self) -> None:
+        blob = bytearray(packed_record(stage=11, source=2)[:176])
+        struct.pack_into("<I", blob, 4, 4)
+        struct.pack_into("<I", blob, 8, 176)
+        record = decoder.decode(bytes(blob))
+        self.assertIn("dcpep_ready", record)
+        self.assertIn("dcpep_init_status", record)
+        self.assertNotIn("dcpep_core_status", record)
+        code, text = run_report(record)
+        self.assertEqual(code, 0)
+        self.assertIn("known repo legacy record v4/176", text)
+        self.assertNotIn("dcpep core status", text)
 
     def test_known_repo_v3_prefix_remains_decodable(self) -> None:
         blob = bytearray(packed_record(stage=11, source=2)[:168])

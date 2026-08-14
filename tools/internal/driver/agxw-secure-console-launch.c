@@ -42,14 +42,12 @@ static BOOL image_name_equal(const wchar_t *left, const wchar_t *right)
     return *left == *right;
 }
 
-static BOOL enable_privilege(const wchar_t *name)
+static BOOL enable_token_privilege(HANDLE token, const wchar_t *name)
 {
     TOKEN_PRIVILEGES privileges;
-    HANDLE token = NULL;
     BOOL ok = FALSE;
 
-    if (!OpenProcessToken(GetCurrentProcess(),
-                          TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+    if (token == NULL)
         return FALSE;
     zero_bytes(&privileges, sizeof(privileges));
     privileges.PrivilegeCount = 1;
@@ -60,6 +58,18 @@ static BOOL enable_privilege(const wchar_t *name)
         ok = AdjustTokenPrivileges(token, FALSE, &privileges, 0, NULL, NULL) &&
              GetLastError() == ERROR_SUCCESS;
     }
+    return ok;
+}
+
+static BOOL enable_privilege(const wchar_t *name)
+{
+    HANDLE token = NULL;
+    BOOL ok;
+
+    if (!OpenProcessToken(GetCurrentProcess(),
+                          TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+        return FALSE;
+    ok = enable_token_privilege(token, name);
     CloseHandle(token);
     return ok;
 }
@@ -124,8 +134,10 @@ int wmain(void)
     HANDLE process = NULL;
     HANDLE token = NULL;
     HANDLE primary = NULL;
+    HANDLE impersonation = NULL;
     DWORD token_session = 0xffffffffu;
     DWORD token_session_size = sizeof(token_session);
+    DWORD create_error = ERROR_SUCCESS;
     BOOL created = FALSE;
     int result = 1;
 
@@ -137,15 +149,16 @@ int wmain(void)
     write_stage(L"debug_priv", enable_privilege(SE_DEBUG_NAME));
     write_stage(L"assign_priv", enable_privilege(SE_ASSIGNPRIMARYTOKEN_NAME));
     write_stage(L"quota_priv", enable_privilege(SE_INCREASE_QUOTA_NAME));
+    write_stage(L"impersonate_priv", enable_privilege(SE_IMPERSONATE_NAME));
 
-    /* Winlogon owns the secure console desktop and its source-owner policy.
-     * Prefer its unrestricted SYSTEM token; LogonUI's token can be restricted
-     * even though that process renders the visible credential surface. */
-    winlogon_pid = find_console_process(console_session, L"winlogon.exe");
-    write_stage(L"winlogon", winlogon_pid);
+    /* LogonUI owns the active secure desktop before sign-in.  The LocalSystem
+     * task context supplies CreateProcessAsUser's privileges; this exact token
+     * and desktop pair lets CCD recognize the physical console source owner. */
+    winlogon_pid = find_console_process(console_session, L"LogonUI.exe");
+    write_stage(L"logonui", winlogon_pid);
     if (winlogon_pid == 0)
         winlogon_pid = find_console_process(
-            console_session, L"LogonUI.exe");
+            console_session, L"winlogon.exe");
     write_stage(L"token_process", winlogon_pid);
     if (winlogon_pid == 0)
         return 3;
@@ -165,6 +178,18 @@ int wmain(void)
         write_stage(L"duplicate_token_fail", GetLastError());
         goto cleanup;
     }
+    if (!DuplicateTokenEx(token, MAXIMUM_ALLOWED, NULL,
+                          SecurityImpersonation, TokenImpersonation,
+                          &impersonation)) {
+        write_stage(L"duplicate_impersonation_fail", GetLastError());
+        goto cleanup;
+    }
+    write_stage(
+        L"token_assign_priv",
+        enable_token_privilege(impersonation, SE_ASSIGNPRIMARYTOKEN_NAME));
+    write_stage(
+        L"token_quota_priv",
+        enable_token_privilege(impersonation, SE_INCREASE_QUOTA_NAME));
     if (!GetTokenInformation(primary, TokenSessionId, &token_session,
                              sizeof(token_session),
                              &token_session_size)) {
@@ -190,8 +215,30 @@ int wmain(void)
     created = CreateProcessAsUserW(primary, NULL, command_line, NULL, NULL,
                                    FALSE, CREATE_NO_WINDOW, NULL,
                                    L"C:\\NTASI", &startup, &process_info);
+    create_error = created ? ERROR_SUCCESS : GetLastError();
+    if (!created && create_error == ERROR_PRIVILEGE_NOT_HELD) {
+        /* The serial/SSH recovery service can run as a restricted SYSTEM
+         * token without SeAssignPrimaryTokenPrivilege.  Temporarily use the
+         * already-authenticated console winlogon token for the privilege
+         * check, then retry the same fixed CreateProcessAsUser request.  This
+         * preserves session 1; CreateProcessWithTokenW would force the child
+         * back into the caller's session 0. */
+        write_stage(L"create_as_user_privilege", create_error);
+        if (ImpersonateLoggedOnUser(impersonation)) {
+            created = CreateProcessAsUserW(
+                primary, NULL, command_line, NULL, NULL, FALSE,
+                CREATE_NO_WINDOW, NULL, L"C:\\NTASI", &startup,
+                &process_info);
+            create_error = created ? ERROR_SUCCESS : GetLastError();
+            write_stage(L"impersonated_create_error", create_error);
+            (void)RevertToSelf();
+        } else {
+            create_error = GetLastError();
+            write_stage(L"impersonate_fail", create_error);
+        }
+    }
     if (!created) {
-        write_stage(L"create_process_fail", GetLastError());
+        write_stage(L"create_process_fail", create_error);
         goto cleanup;
     }
     write_stage(L"created", process_info.dwProcessId);
@@ -220,6 +267,8 @@ cleanup_process:
     CloseHandle(process_info.hThread);
     CloseHandle(process_info.hProcess);
 cleanup:
+    if (impersonation != NULL)
+        CloseHandle(impersonation);
     if (primary != NULL)
         CloseHandle(primary);
     if (token != NULL)

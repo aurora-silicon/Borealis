@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-only contracts for the .238 read-only post-boot harness."""
+"""Host-only contracts for the current read-only post-boot harness."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ STATE = f"""\
 STATE_DEVICE_COUNT=1
 STATE_DEVICE_STATUS=OK
 STATE_DEVICE_PROBLEM=0
-STATE_DEVICE_VERSION=0.1.238.0
+STATE_DEVICE_VERSION=0.1.307.0
 STATE_DEVICE_SERVICE=AppleAgxWddm
 STATE_SERVICE_STATUS=Running
 STATE_SYSTEM_DRIVER_STATUS=Running
@@ -125,7 +125,7 @@ class PostbootHarnessTests(unittest.TestCase):
         completed, summary = self.run_parser()
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertTrue(summary["passed"])
-        self.assertEqual(summary["state"]["driver_version"], "0.1.238.0")
+        self.assertEqual(summary["state"]["driver_version"], "0.1.307.0")
         self.assertEqual(summary["paging"]["canonicalized"], 1)
         self.assertEqual(summary["qdc"]["active_paths"], 1)
 

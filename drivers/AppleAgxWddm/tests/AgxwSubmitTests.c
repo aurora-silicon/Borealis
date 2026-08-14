@@ -55,7 +55,7 @@ static void test_preflight(void)
     if (preflight == NULL)
         return;
     memset(private_blob, 0, sizeof(private_blob));
-    private_data->version = AGXW_SUBMIT_PRIVATE_VERSION;
+    private_data->version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
     private_data->struct_size = sizeof(*private_data);
     cmdbuf_size = build_compute(cmdbuf, sizeof(cmdbuf), 0u);
 
@@ -209,7 +209,7 @@ static struct transaction_fixture *transaction_fixture_new(void)
     }
 
     memset(&private_data, 0, sizeof(private_data));
-    private_data.version = AGXW_SUBMIT_PRIVATE_VERSION;
+    private_data.version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
     private_data.struct_size = sizeof(private_data);
     cmdbuf_size = build_compute(cmdbuf, sizeof(cmdbuf), 0u);
     if (agxw_submit_preflight_build(
@@ -275,6 +275,7 @@ static struct transaction_fixture *transaction_fixture_new(void)
         return NULL;
     }
     fixture->resources.queue_id = 7u;
+    fixture->resources.firmware_queue_id = 0x1234u;
     fixture->resources.vm_slot = 6u;
     fixture->resources.counter_base = 100u;
     fixture->resources.notifier_dva = UINT64_C(0x500000000);

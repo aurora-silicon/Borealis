@@ -57,6 +57,14 @@ write_set_patch=$port/patches/0057-publish-nonshader-write-sets.patch
 shader_write_set_patch=$port/patches/0058-publish-general-shader-write-sets.patch
 scanout_stride_patch=$port/patches/0059-honor-exact-Aurora-scanout-stride.patch
 usc_guard_patch=$port/patches/0060-guard-D3DKMT-USC-policy.patch
+cpu_publish_patch=$port/patches/0061-publish-CPU-written-executables.patch
+bg_eot_entry_patch=$port/patches/0062-use-main-offset-for-BG-EOT-shaders.patch
+bg_eot_log_patch=$port/patches/0063-log-BG-EOT-upload-identity.patch
+read_set_patch=$port/patches/0064-publish-complete-CPU-read-set.patch
+bounded_disasm_patch=$port/patches/0065-bound-AGX-disassembler-input.patch
+native_staging_patch=$port/patches/0066-publish-native-staging-read-range.patch
+absolute_usc_patch=$port/patches/0067-keep-absolute-USC-read-addresses.patch
+wait_alias_patch=$port/patches/0068-fix-D3DKMT-CPU-wait-aliasing.patch
 
 [ -f "$patch" ] || { echo "missing $patch" >&2; exit 2; }
 [ -f "$external_patch" ] || { echo "missing $external_patch" >&2; exit 2; }
@@ -85,6 +93,30 @@ usc_guard_patch=$port/patches/0060-guard-D3DKMT-USC-policy.patch
     echo "missing $usc_guard_patch" >&2
     exit 2
 }
+[ -f "$cpu_publish_patch" ] || {
+    echo "missing $cpu_publish_patch" >&2
+    exit 2
+}
+[ -f "$read_set_patch" ] || {
+    echo "missing $read_set_patch" >&2
+    exit 2
+}
+[ -f "$native_staging_patch" ] || {
+    echo "missing $native_staging_patch" >&2
+    exit 2
+}
+[ -f "$absolute_usc_patch" ] || {
+    echo "missing $absolute_usc_patch" >&2
+    exit 2
+}
+[ -f "$wait_alias_patch" ] || {
+    echo "missing $wait_alias_patch" >&2
+    exit 2
+}
+[ -f "$bounded_disasm_patch" ] || {
+    echo "missing $bounded_disasm_patch" >&2
+    exit 2
+}
 [ -f "$wddm_core/agxw_contract.c" ] || {
     echo "missing AppleAgxWddm contract core at $wddm_core" >&2
     exit 2
@@ -107,6 +139,19 @@ git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$reservation_patch"
 git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$local_allocation_patch"
 git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$usc_wx_patch"
 git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' "$usc_guard_patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' \
+    "$cpu_publish_patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' \
+    "$read_set_patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' \
+    "$native_staging_patch"
+git -C "$out" apply --include='src/asahi/lib/agx_d3dkmt*' \
+    "$absolute_usc_patch"
+git -C "$out" apply \
+    --include='src/asahi/lib/agx_d3dkmt_core.c' \
+    --include='src/asahi/lib/agx_d3dkmt_core.h' \
+    --include='src/asahi/lib/agx_d3dkmt_core_tests.c' \
+    "$wait_alias_patch"
 git -C "$out" apply --include='src/asahi/vulkan/hk_aurora_scanout.h' \
     "$scanout_stride_patch"
 src=$out/src/asahi/lib
@@ -284,6 +329,89 @@ grep -Fq 'd3dkmt_gpuva_guard_report("pre-submit"' "$usc_guard_patch"
 grep -Fq 'honeykrisp-gpuva-guard.log' "$usc_guard_patch"
 grep -Fq '0060-guard-D3DKMT-USC-policy.patch' "$port/build-windows.sh"
 
+# A persistent Lock2 mapping is not a cache handoff. Executable allocations
+# must be cacheable, and every CPU upload plus the submit staging copy must be
+# published through the exact WDDM 2.0 cache-invalidation thunk before GPU use.
+grep -Fq 'agx_d3dkmt_cpu_visible_flags' "$cpu_publish_patch"
+grep -Fq 'D3DKMTInvalidateCache' "$cpu_publish_patch"
+grep -Fq 'agx_bo_sync_for_device(*out_bo' "$cpu_publish_patch"
+grep -Fq 'agx_bo_sync_for_device(shader->bo, 0, size)' "$cpu_publish_patch"
+grep -Fq 'agx_bo_sync_for_device(linked->bo, 0, size)' "$cpu_publish_patch"
+grep -Fq 'staging, 0,' "$cpu_publish_patch"
+grep -Fq '0061-publish-CPU-written-executables.patch' \
+    "$port/build-windows.sh"
+
+# Dynamic BG/EOT shaders carry a compiler-declared main entry just like the
+# Gallium and precompiled-program paths.  Executing the allocation base can
+# select an all-zero aligned prefix instead of main code.
+grep -Fq 'shader->ptr + shader->info.main_offset' "$bg_eot_entry_patch"
+grep -Fq '0062-use-main-offset-for-BG-EOT-shaders.patch' \
+    "$port/build-windows.sh"
+grep -Fq 'NTAGX_BG_EOT_LOG' "$bg_eot_log_patch"
+grep -Fq 'source_main=%zu/%08x mapped_main=%zu/%08x' "$bg_eot_log_patch"
+grep -Fq '0063-log-BG-EOT-upload-identity.patch' "$port/build-windows.sh"
+
+# Version 3 publishes the DMA header itself plus the complete set of live
+# CPU-writable BO ranges. The core helper keeps the vector canonical and
+# bounded, and overflow fails before the first D3DKMT operation.
+grep -Fq 'd3dkmt_build_read_set' "$read_set_patch"
+grep -Fq 'bo->_map == NULL' "$read_set_patch"
+grep -Fq 'AGXW_SUBMIT_READ_SET_COMPLETE' "$read_set_patch"
+grep -Fq 'test_read_range_canonicalization' "$read_set_patch"
+grep -Fq '0064-publish-complete-CPU-read-set.patch' "$port/build-windows.sh"
+
+# The byte-exact DMA payload is normally smaller than one native page and is
+# deliberately rejected by the shared range validator. The submit declaration
+# must therefore use the staging allocation's aligned size.
+grep -Fq '+          staging_va, staging->size' "$native_staging_patch"
+grep -Fq -- '-          staging_va, dma_bytes' "$native_staging_patch"
+grep -Fq '0x1500000000ull, 0x100' "$native_staging_patch"
+grep -Fq 'AGX_D3DKMT_ERR_INVAL' "$native_staging_patch"
+grep -Fq '0066-publish-native-staging-read-range.patch' \
+    "$port/build-windows.sh"
+
+# agx_va::addr is already absolute even for the USC heap. Re-biasing a
+# low-VA BO by shader_base publishes an unmapped address and makes KMD reject
+# the submit at its declared-read-set UAT walk.
+grep -Fq -- '-         gpu_va += dev->shader_base;' "$absolute_usc_patch"
+grep -Fq -- '-      staging_va += dev->shader_base;' "$absolute_usc_patch"
+if grep -Eq '^\+[[:space:]]*(gpu_va|staging_va) \+= dev->shader_base;' \
+    "$absolute_usc_patch"; then
+    echo "absolute USC read-set address is still double-biased" >&2
+    exit 3
+fi
+grep -Fq '0067-keep-absolute-USC-read-addresses.patch' \
+    "$port/build-windows.sh"
+
+# D3DKMT exposes no documented cancellation for an async CPU wait. Never
+# leave an event armed past a timeout or alias concurrent callers onto one
+# manual-reset event: finite waits use the CPU-visible fence mapping and
+# infinite waits use the synchronous NULL-event form. The core suite below
+# stress-tests the stateless wait predicate from eight concurrent threads.
+grep -Fq 'agx_d3dkmt_cpu_wait_probe' "$wait_alias_patch"
+grep -Fq '.hAsyncEvent = NULL' "$wait_alias_patch"
+grep -Fq 'test_cpu_wait_probe_is_reentrant' "$wait_alias_patch"
+if grep -Eq '^\+[[:space:]]*(ResetEvent|WaitForSingleObject|CreateEventW)' \
+    "$wait_alias_patch"; then
+    echo "D3DKMT wait patch still arms a caller-owned async event" >&2
+    exit 3
+fi
+grep -Fq '0068-fix-D3DKMT-CPU-wait-aliasing.patch' \
+    "$port/build-windows.sh"
+
+# The generated decoder looks ahead by sixteen bytes, while callers supply an
+# exact shader length.  Every entry point must carry that remaining length;
+# the private decoder pads only its own local buffer and rejects a declared
+# instruction that crosses the real end.  This is the exact LogonUI
+# vulkan_asahi+0x38703c access-violation seam.
+grep -Fq 'size_t available, bool verbose' "$bounded_disasm_patch"
+grep -Fq 'BITSET_WORD tmp[4] = {0};' "$bounded_disasm_patch"
+grep -Fq 'MIN2(available, sizeof(tmp))' "$bounded_disasm_patch"
+grep -Fq 'if (n > available)' "$bounded_disasm_patch"
+grep -Fq 'if (available < 2)' "$bounded_disasm_patch"
+grep -Fq 'if (length == 0 || length > available)' "$bounded_disasm_patch"
+grep -Fq '0065-bound-AGX-disassembler-input.patch' "$port/build-windows.sh"
+
 # Windows can demote one leaf-table span from 64 KiB to 4 KiB PTEs.  The
 # fixed zero/scratch table must therefore be disjoint from both render heaps,
 # or a harmless bookkeeping mapping can silently disable the native fast path.
@@ -300,7 +428,7 @@ sanitizer=${SANITIZER_CC:-clang}
 build_and_run() {
     name=$1
     shift
-    "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Werror \
+    "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Werror -pthread \
         -I"$src" -I"$wddm_core" "$@" -o "$out/$name"
     "$out/$name"
 }
@@ -309,6 +437,7 @@ build_and_run_sanitized() {
     name=$1
     shift
     "$sanitizer" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -pthread \
         -fsanitize=address,undefined -fno-omit-frame-pointer \
         -I"$src" -I"$wddm_core" "$@" -o "$out/$name-san"
     "$out/$name-san"

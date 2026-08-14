@@ -38,7 +38,10 @@ int agxw_render_build(
     header.cmdbuf_size = command_size;
 
     memset(&submit, 0, sizeof(submit));
-    submit.version = AGXW_SUBMIT_PRIVATE_VERSION;
+    /* DxgkDdiRender has no UMD read-set sideband.  Keep this legacy producer
+     * explicitly on v2; SubmitCommandVirtual from the Honeykrisp winsys is the
+     * coherency-complete v3 path. */
+    submit.version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
     submit.struct_size = (uint32_t)sizeof(submit);
 
     memcpy(dma, &header, sizeof(header));

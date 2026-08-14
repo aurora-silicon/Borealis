@@ -187,6 +187,35 @@ static void NtasiRecord(ULONG Step)
  * the last thing the machine does, so it must be visible in gNtasiProgress.
  */
 #define NTASI_STEP_LINE_STATE_REJECT 40
+/*
+ * Deferred-handoff visibility. Neither NtasiTryFinishDeferredGicHandoff nor
+ * NtasiFinishDeferredGicHandoff recorded anything, so a boot that stopped
+ * between NTASI_STEP_LINES_EARLY_OK and NTASI_STEP_IOUNIT_ENTER could only say
+ * "somewhere inside the handoff" -- and the 0x5c bugcheck parameter carries a
+ * HAL-internal status, not ours. One code per structurally distinct refusal.
+ */
+#define NTASI_STEP_BSP_HANDOFF_DONE     19
+#define NTASI_STEP_TRYFIN_ENTER         41
+#define NTASI_STEP_TRYFIN_BADARG        42
+#define NTASI_STEP_TRYFIN_NOTPENDING    43
+#define NTASI_STEP_TRYFIN_CARRIER_YOUNG 44
+#define NTASI_STEP_TRYFIN_RACE          45
+#define NTASI_STEP_GRAFT_FAIL           46
+#define NTASI_STEP_GRAFT_OK             47
+#define NTASI_STEP_FINISH_FAIL          48
+#define NTASI_STEP_FINISH_OK            49
+#define NTASI_STEP_UNHOOK_FAIL          50
+#define NTASI_STEP_UNHOOK_OK            51
+#define NTASI_STEP_HANDOFF_DEGRADED     52
+#define NTASI_STEP_FIN_PRECOND          53
+#define NTASI_STEP_FIN_DYNSLOT          54
+#define NTASI_STEP_FIN_SLOTRVA          55
+#define NTASI_STEP_FIN_TOPOLOGY         56
+#define NTASI_STEP_FIN_CARRIER_LINE     57
+#define NTASI_STEP_FIN_HWLINES          58
+#define NTASI_STEP_FIN_IPILINES         59
+#define NTASI_STEP_FIN_MOVE             60
+#define NTASI_STEP_FIN_VERIFY           61
 #define NTASI_QEMU_IPI_DOORBELL     UINT32_C(0x104)
 #define NTASI_GIC_GTDT_VIRTUAL_LINE UINT32_C(27)
 #define NTASI_TIMER_REFLECT_CALL_MAGIC UINT64_C(0x4e54414943)
@@ -194,6 +223,52 @@ static void NtasiRecord(ULONG Step)
 #define NTASI_TIMER_REFLECT_REPOST_STALE UINT64_C(0)
 #define NTASI_TIMER_REFLECT_REPOSTED UINT64_C(1)
 #define NTASI_TIMER_REFLECT_REPOST_ALREADY_UNREAD UINT64_C(2)
+
+/*
+ * Native FIQ-HAL (ENABLE_TIMER_FIQ_PASSTHROUGH in m1n1).  Three SMCs to m1n1:
+ *   INSTALL (x1 = callback VA): m1n1 writes the KiFIQException dispatch slot,
+ *     which it owns.  Global, once.  Returns 0 on success.
+ *   READY (arming): m1n1 clears this CPU's HCR.FMO and releases the raw Apple
+ *     FIQ to EL1.  Per CPU.  Returns 0 iff FIQ is now native on this CPU.
+ *   SERVICE: issued by the callback in raw-FIQ context at EL1; m1n1 suppresses
+ *     the level FIQ source, posts the synthetic AIC timer/IPI event, and drives
+ *     the HCR.VI doorbell so the guest's clock ISR / IPI dispatch runs.
+ */
+#define NTASI_FIQ_HAL_INSTALL_MAGIC UINT64_C(0x46514943) /* "FIQC" */
+#define NTASI_FIQ_HAL_READY_MAGIC   UINT64_C(0x46514948) /* "FIQH" */
+#define NTASI_FIQ_HAL_SERVICE_MAGIC UINT64_C(0x46514953) /* "FIQS" */
+
+/*
+ * Staged rollout.  Boot F1 proved the plumbing (install + arm + FMO clear all
+ * succeed) but armed CPU 0 during early kernel/AP bring-up, where Windows runs
+ * with FIQ masked and m1n1's AP-start rendezvous still needs the BSP: the raw
+ * FIQ was never taken (SERVICE count 0) and the BSP froze at ~4 processes.
+ *
+ * So arm ONE application processor (not the BSP) and only after the system has
+ * been running in stable userland for a while.  The gate is TIME-based (elapsed
+ * CNTVCT since this CPU's first virtual-timer bridge), which is robust to the
+ * unknown Windows clock rate, unlike a raw tick count.  A non-BSP target means a
+ * failed native FIQ stalls only that AP's threads while the BSP keeps the system
+ * alive and dumpable; the SERVICE count then isolates "FIQ never taken at EL1"
+ * from "FIQ taken and serviced".
+ */
+/*
+ * MASTER ENABLE for the native FIQ-HAL experiment.  Default OFF: boot F5 proved
+ * that clearing HCR.FMO on the boot CPU freezes the guest clock -- the raw Apple
+ * timer FIQ reaches EL1 but Windows never takes it (PSTATE.F masked), so the
+ * callback never runs and the clock stops.  Left OFF, this whole block is inert
+ * and the driver reflects exactly as before (boots to full userland).  Set to 1
+ * (and pick NTASI_FIQ_ARM_CPU) only to reproduce the experiment.
+ */
+#ifndef NTASI_FIQ_PASSTHROUGH_ENABLE
+#define NTASI_FIQ_PASSTHROUGH_ENABLE 0
+#endif
+#ifndef NTASI_FIQ_ARM_CPU
+#define NTASI_FIQ_ARM_CPU 0u
+#endif
+#ifndef NTASI_FIQ_ARM_DELAY_SECONDS
+#define NTASI_FIQ_ARM_DELAY_SECONDS 150u
+#endif
 #define NTASI_MPIDR_AFFINITY_MASK   UINT64_C(0x000000ff00ffffff)
 #define NTASI_AIC_NO_TARGET_CPU     UINT32_C(0xff)
 #define NTASI_AP_START_TIMEOUT_SECONDS UINT64_C(5)
@@ -278,8 +353,8 @@ static NTSTATUS NtasiGraftHighStandardLines(PNTASI_AIC_CONTEXT Context,
 static NTSTATUS NtasiParkAicController(PNTASI_AIC_CONTEXT Context,
                                       PVOID CarrierInternalData);
 static NTSTATUS NtasiRingFastIpi(PNTASI_AIC_CONTEXT Context, ULONG TargetCpu);
-static NTSTATUS NtasiWaitForProcessorLocalReady(
-    PNTASI_AIC_CONTEXT Context, ULONG ProcessorNumber);
+static BOOLEAN NtasiProcessorLocalReady(PNTASI_AIC_CONTEXT Context,
+                                        ULONG ProcessorNumber);
 static NTSTATUS NtasiWaitForBspHandoff(PNTASI_AIC_CONTEXT Context);
 static BOOLEAN NtasiBeginFastIpiTransport(ULONG Cpu, ULONG RawEvent);
 static BOOLEAN NtasiCommitFastIpiTransport(ULONG Cpu, ULONG RawEvent);
@@ -1917,6 +1992,113 @@ NtasiTryRepostTimerBridge(PNTASI_AIC_CONTEXT Context, ULONG Cpu)
 }
 
 /*
+ * ===================================================================
+ * Native FIQ-HAL: own the raw Apple FIQ (timer + Fast-IPI + PMU) at EL1.
+ * ===================================================================
+ *
+ * m1n1 has patched KiFIQException to dispatch, on every FIQ, through a callback
+ * pointer it stores in a slot it owns.  We install NtasiFiqCallback into that
+ * slot (via the INSTALL SMC) and then, per CPU, ask m1n1 to clear HCR.FMO (the
+ * READY SMC).  From then on the Apple FIQ enters EL1 natively and lands in
+ * NtasiFiqCallback, which asks m1n1 to service it (the SERVICE SMC): m1n1
+ * suppresses the level source, posts the synthetic AIC timer/IPI EVENT and
+ * raises the HCR.VI doorbell exactly as the old EL2 FIQ reflection did.  The
+ * clock and IPI therefore reach Windows through the identical, proven
+ * AcceptAndGetSource path; only the FIQ *entry* moved from an EL2 trap to a
+ * native EL1 handler.
+ */
+static volatile LONG gNtasiFiqCallbackState;                 /* 0 none,1 installing,2 done */
+static volatile LONG gNtasiFiqArmed[NTASI_AIC_MAX_CPUS];
+static volatile LONGLONG gNtasiFiqFirstBridgeTsc[NTASI_AIC_MAX_CPUS];
+static volatile LONG gNtasiFiqArmResult[NTASI_AIC_MAX_CPUS];
+static volatile LONGLONG gNtasiFiqServiced;                  /* total callback invocations */
+
+/*
+ * The raw-FIQ callback.  Runs in KiFIQException's raw-FIQ context at EL1 (FIQ
+ * masked), invoked by the m1n1 patch via `blr`; the patch saved/restored LR
+ * around the call, so this is an ordinary AAPCS leaf.  It must fully service the
+ * Apple FIQ.  It does so by a single SERVICE SMC to m1n1 (the one agent that can
+ * touch the EL2-only VM-timer/PMU/HCR state), then returns.  Deliberately tiny
+ * and lock-free: no paged code, no dispatcher calls, safe at any IRQL.
+ */
+static VOID NtasiFiqCallback(VOID)
+{
+    register ULONGLONG X0 __asm("x0") = NTASI_FIQ_HAL_SERVICE_MAGIC;
+
+    __asm__ __volatile__("smc #0" : "+r"(X0) : : "x1", "memory", "cc");
+    InterlockedIncrement64(&gNtasiFiqServiced);
+}
+
+static ULONGLONG NtasiFiqInstallCallbackCall(PVOID CallbackVa)
+{
+    register ULONGLONG X0 __asm("x0") = NTASI_FIQ_HAL_INSTALL_MAGIC;
+    register ULONGLONG X1 __asm("x1") = (ULONGLONG)(ULONG_PTR)CallbackVa;
+
+    __asm__ __volatile__("smc #0" : "+r"(X0), "+r"(X1) : : "memory");
+    return X0;
+}
+
+static ULONGLONG NtasiFiqArmCall(VOID)
+{
+    register ULONGLONG X0 __asm("x0") = NTASI_FIQ_HAL_READY_MAGIC;
+
+    __asm__ __volatile__("smc #0" : "+r"(X0) : : "memory");
+    return X0;
+}
+
+/*
+ * Called from AppleAicAcceptAndGetSource each time this CPU's virtual timer is
+ * successfully bridged to Windows.  After a warmup of proven ticks it installs
+ * the callback (once, globally) and arms this CPU for native FIQ.  Idempotent:
+ * the arm SMC may be re-issued harmlessly, and post-arm the same bridge path is
+ * still driven by the SERVICE-posted synthetic event.
+ */
+static VOID NtasiMaybeArmFiqPassthrough(ULONG Cpu)
+{
+    LONG state;
+    ULONGLONG result;
+    ULONGLONG now;
+    ULONGLONG freq;
+    LONGLONG first;
+
+    if (!NTASI_FIQ_PASSTHROUGH_ENABLE)
+        return;
+    if (Cpu != NTASI_FIQ_ARM_CPU)
+        return;
+    if (InterlockedCompareExchange(&gNtasiFiqArmed[Cpu], 0, 0) != 0)
+        return;
+
+    /* Time-based warmup: arm only after this CPU has been bridging its clock for
+     * NTASI_FIQ_ARM_DELAY_SECONDS -- i.e. the system is in stable userland, not
+     * mid AP-bring-up.  CNTVCT/CNTFRQ make this independent of the clock rate. */
+    now = _ReadStatusReg(ARM64_CNTVCT_EL0);
+    freq = _ReadStatusReg(ARM64_CNTFRQ_EL0);
+    first = InterlockedCompareExchange64(&gNtasiFiqFirstBridgeTsc[Cpu],
+                                         (LONGLONG)now, 0);
+    if (first == 0)
+        first = (LONGLONG)now;
+    if (freq == 0 ||
+        (now - (ULONGLONG)first) < freq * (ULONGLONG)NTASI_FIQ_ARM_DELAY_SECONDS)
+        return;
+
+    /* Install the callback exactly once; only the winner performs the SMC. */
+    state = InterlockedCompareExchange(&gNtasiFiqCallbackState, 1, 0);
+    if (state == 0) {
+        result = NtasiFiqInstallCallbackCall((PVOID)(ULONG_PTR)&NtasiFiqCallback);
+        InterlockedExchange(&gNtasiFiqCallbackState, (result == 0) ? 2 : 0);
+        if (result != 0)
+            return; /* patch not applied; leave FMO set, stay on reflection */
+    } else if (state != 2) {
+        return; /* another CPU is mid-install (or it failed); retry next tick */
+    }
+
+    result = NtasiFiqArmCall();
+    gNtasiFiqArmResult[Cpu] = (LONG)result;
+    if (result == 0)
+        InterlockedExchange(&gNtasiFiqArmed[Cpu], 1);
+}
+
+/*
  * Fast-IPI transport ownership is separate from the Windows IPI class mask.
  * m1n1 puts a seven-bit generation (and the carrier-origin bit) in the AIC2
  * EVENT die field. Keep that exact raw token until the matching EOI. This
@@ -2670,6 +2852,14 @@ AppleAicInitializeLocalUnit(PVOID InternalData, ULONG ProcessorNumber,
          */
         *LocalUnitId = ntasi_aic_compact_mpidr(Mpidr);
     }
+    /*
+     * Once the BSP has completed the handoff the GIC local hook is gone, so
+     * APs enter through this callback instead of the wrapper that used to
+     * publish their bit.  This is the only place an AP's bit is published
+     * once the BSP handoff has retired the GIC local hook.
+     */
+    InterlockedOr(&Context->InitializedProcessorMask,
+                  (LONG)(UINT32_C(1) << ProcessorNumber));
     NTASI_LOG(NTASI_STEP_LOCALUNIT_OK);
     NTASI_MARK(NTASI_STEP_LOCAL_UNIT_READY);
     return STATUS_SUCCESS;
@@ -2726,6 +2916,29 @@ AppleAicDelayedGicInitializeLocalUnit(PVOID InternalData,
                 return Status;
             }
         }
+        /*
+         * Phase ordering: nothing else reaches the handoff this early.  The
+         * PSCI CPU_ON wrapper is the only other caller and it cannot run
+         * until Windows starts an AP, which is well past the point where the
+         * HAL demands a live controller (0x5c HAL_INITIALIZATION_FAILED).
+         * The BSP's local unit is fully published above, so finish here.
+         */
+        Status = NtasiTryFinishDeferredGicHandoff(Context);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+        /*
+         * If the boot processor is the one that brought AIC up, nothing later
+         * publishes BspHandoffComplete. On a machine whose MADT enables a
+         * single processor the BSP is also the last processor, and the wait
+         * below would burn the whole AP timeout and return STATUS_IO_TIMEOUT
+         * into HAL initialization.
+         */
+        if (Context->Initialized) {
+            InterlockedExchange(&Context->BspHandoffComplete, 1);
+            KeMemoryBarrier();
+            NTASI_MARK(NTASI_STEP_BSP_HANDOFF_DONE);
+        }
     }
     Initialized = (ULONG)InterlockedOr(
                       &Context->InitializedProcessorMask,
@@ -2750,40 +2963,40 @@ AppleAicDelayedGicInitializeLocalUnit(PVOID InternalData,
     return Status;
 }
 
-static NTSTATUS
-NtasiWaitForProcessorLocalReady(PNTASI_AIC_CONTEXT Context,
-                                ULONG ProcessorNumber)
+/*
+ * Has this AP already published its local unit?
+ *
+ * This used to be a spin that waited NTASI_AP_START_TIMEOUT_SECONDS for the
+ * bit and returned STATUS_IO_TIMEOUT when it did not appear.  That was wrong,
+ * and it was measured, not assumed: on 26100 an AP does NOT run
+ * HalpInterruptInitializeLocalUnit before KiInitializeKernel parks it on the
+ * processor start barrier, and the BSP only releases that barrier once every
+ * processor has been started.  So the bit can never appear while the BSP is
+ * still inside HalStartNextProcessor: the wait always expired, the wrapper
+ * returned STATUS_IO_TIMEOUT into KeStartAllProcessors, and NT declared a
+ * perfectly healthy, barrier-parked AP failed -- it freed that processor's
+ * KPCR (the mapping went valid -> software PTE while the AP was live), stopped
+ * starting further processors, and left the AP taking an endless stream of
+ * stage-1 translation faults on its own KPCR.  The exception prologue spills
+ * x19-x22 to KPCR+0x50/+0x60 on every one of those, which lands in whatever
+ * physical page NT has since handed to something else -- in practice a page of
+ * the live WinPE ramdisk, which then fails to page in and bugchecks
+ * 0xC0000145 STATUS_APP_INIT_FAILURE (p1 = STATUS_IN_PAGE_ERROR) in smss.exe.
+ *
+ * Sample the bit instead and never block: an AP that did publish early still
+ * takes the completion tail below, and one that has not simply defers it.
+ */
+static BOOLEAN
+NtasiProcessorLocalReady(PNTASI_AIC_CONTEXT Context, ULONG ProcessorNumber)
 {
-    ULONGLONG Frequency;
-    ULONGLONG Start;
-    ULONG ProcessorBit;
-
     if (ProcessorNumber >= Context->ProcessorCount || ProcessorNumber >= 32) {
-        return STATUS_INVALID_PARAMETER;
+        return FALSE;
     }
-    ProcessorBit = UINT32_C(1) << ProcessorNumber;
-    if (((ULONG)Context->InitializedProcessorMask & ProcessorBit) != 0) {
-        return STATUS_SUCCESS;
-    }
-
-    Frequency = _ReadStatusReg(ARM64_CNTFRQ_EL0);
-    if (Frequency == 0) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
-    }
-    Start = _ReadStatusReg(ARM64_CNTVCT_EL0);
-    NTASI_QEMU_TRACE(UINT32_C(0xdc000000) | ProcessorNumber);
-    do {
-        YieldProcessor();
-        KeMemoryBarrier();
-        if (((ULONG)Context->InitializedProcessorMask & ProcessorBit) != 0) {
-            NTASI_QEMU_TRACE(UINT32_C(0xdb000000) | ProcessorNumber);
-            return STATUS_SUCCESS;
-        }
-    } while (_ReadStatusReg(ARM64_CNTVCT_EL0) - Start <
-             Frequency * NTASI_AP_START_TIMEOUT_SECONDS);
-
-    NTASI_QEMU_TRACE(UINT32_C(0xda000000) | ProcessorNumber);
-    return STATUS_IO_TIMEOUT;
+    KeMemoryBarrier();
+    return (((ULONG)Context->InitializedProcessorMask &
+             (UINT32_C(1) << ProcessorNumber)) != 0)
+               ? TRUE
+               : FALSE;
 }
 
 static NTSTATUS
@@ -2882,11 +3095,14 @@ AppleAicDelayedPsciStartProcessor(ULONG ProcessorNumber, PVOID StartContext)
          * CPU_ON boundary: late enough for the carrier range to exist, and
          * still before PnP constructs its interrupt-resource arbiters.
          */
-        Status = NtasiGraftHighStandardLines(
-            Context, (PLIST_ENTRY)Context->DeferredOurs,
-            (PLIST_ENTRY)Context->DeferredCarrier);
-        if (!NT_SUCCESS(Status)) {
-            return Status;
+        if (InterlockedCompareExchange(&Context->HighLinesGrafted,
+                                       1, 0) == 0) {
+            Status = NtasiGraftHighStandardLines(
+                Context, (PLIST_ENTRY)Context->DeferredOurs,
+                (PLIST_ENTRY)Context->DeferredCarrier);
+            if (!NT_SUCCESS(Status)) {
+                return Status;
+            }
         }
     }
     Status = StartProcessor(ProcessorNumber, StartContext);
@@ -2897,25 +3113,52 @@ AppleAicDelayedPsciStartProcessor(ULONG ProcessorNumber, PVOID StartContext)
     }
     /*
      * HalpInterruptStartProcessorPsci can return before the new processor has
-     * run its GIC local-unit callback.  Merely sampling the aggregate mask
-     * here therefore loses a race on the final AP: every wrapper can return
-     * before the last bit appears, leaving the carrier installed forever.
-     * Wait only for this invocation's AP callback.  The callback runs before
-     * KiInitializeKernel's release barrier, so it does not depend on the BSP
-     * completing the controller handoff.  Once this bit is visible, the last
-     * BSP wrapper can execute the deferred handoff without doing so on an AP
-     * whose KPCR/startup state is still changing.
+     * run its GIC local-unit callback -- and on this kernel it ALWAYS does,
+     * because that callback runs only after the start barrier is released.
+     * See NtasiProcessorLocalReady(): blocking here cannot succeed and killed
+     * every AP.  Sample the bit, and when it is not there yet just let
+     * KeStartAllProcessors carry on to the next processor; the AP publishes
+     * itself through AppleAicInitializeLocalUnit once the barrier drops.
      */
-    Status = NtasiWaitForProcessorLocalReady(Context, ProcessorNumber);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
+    if (!NtasiProcessorLocalReady(Context, ProcessorNumber)) {
+        NTASI_QEMU_TRACE(UINT32_C(0xda000000) | ProcessorNumber);
+        return STATUS_SUCCESS;
     }
+    NTASI_QEMU_TRACE(UINT32_C(0xdb000000) | ProcessorNumber);
     Expected = Context->ProcessorCount == 32
         ? MAXULONG
         : (UINT32_C(1) << Context->ProcessorCount) - 1;
     if ((ULONG)Context->InitializedProcessorMask != Expected) {
         return STATUS_SUCCESS;
     }
+    /*
+     * Everything below this point runs on the boot processor while it is still
+     * inside HalStartNextProcessor, and at that moment every other processor is
+     * parked on the kernel's processor-start barrier with interrupts disabled --
+     * the barrier only drops once KeStartAllProcessors has started them all.
+     *
+     * NtasiSetPsciStartHook() and NtasiTryFinishDeferredGicHandoff() both take a
+     * HalMapIoSpace alias and release it again, and MmUnmapIoSpace broadcasts a
+     * TLB flush and then spins until every processor acknowledges it.  No parked
+     * AP can acknowledge anything, so with IRQ/FIQ masked below that wait can
+     * never complete.  Measured, not assumed: with the local-unit capability bit
+     * published (so this tail is reached for the first time) CPU 0 spun forever
+     * in the kernel's IPI-completion wait at ntoskrnl+0x2770c8 with all nine APs
+     * still spinning on the start barrier.
+     *
+     * When the carrier handoff already completed on the boot processor there is
+     * nothing left for this tail to do except publish the flag, which is a plain
+     * store.  Take that path; it is also exactly the control flow every booting
+     * configuration has taken until now, because NtasiProcessorLocalReady() only
+     * began reporting APs ready once the local-unit capability was published.
+     */
+    if (Context->CarrierRemoved && Context->Initialized) {
+        InterlockedExchange(&Context->BspHandoffComplete, 1);
+        KeMemoryBarrier();
+        NTASI_QEMU_TRACE(UINT32_C(0xdc000000) | ProcessorNumber);
+        return STATUS_SUCCESS;
+    }
+
     /*
      * The final AP is held in its local-unit callback, so Windows cannot
      * mutate the cached timer mapping between observing the complete mask and
@@ -3337,6 +3580,35 @@ AppleAicCarrierSetLineState(PVOID InternalData, INTERRUPT_LINE *Line,
     Status = SetLineState(InternalData, Line, State);
     if (NT_SUCCESS(Status)) {
         NtasiCaptureCarrierLineState(Context, Line, State);
+        /*
+         * First moment at which the parked carrier can actually be converted.
+         * Windows only calls a carrier line into a state after the GICv3
+         * owner's InitializeIoUnit has published its ranges, which is exactly
+         * what the boot processor's local-unit callback was missing. The
+         * PSCI CPU_ON wrapper cannot be relied on to get here: the HAL wants
+         * a live controller long before Windows starts a second processor,
+         * and a machine that starts none never runs that wrapper at all.
+         *
+         * Attempt it here with IRQ/FIQ masked, exactly as the PSCI wrapper
+         * does, and swallow a refusal: the carrier's own line state was
+         * applied successfully and must be reported that way. HandoffStarted
+         * makes this attempt terminal, so a refusal is not retried on every
+         * subsequent line.
+         */
+        if (Context->DeferredCarrierHandoff &&
+            Context->HandoffStarted == 0 &&
+            InterlockedCompareExchange(&Context->HandoffAttemptActive,
+                                       1, 0) == 0) {
+            ULONGLONG SavedDaif = _ReadStatusReg(NTASI_ARM64_DAIF);
+
+            _WriteStatusReg(NTASI_ARM64_DAIF,
+                            SavedDaif | NTASI_DAIF_IRQ_FIQ_MASK);
+            _InstructionSynchronizationBarrier();
+            (void)NtasiTryFinishDeferredGicHandoff(Context);
+            _WriteStatusReg(NTASI_ARM64_DAIF, SavedDaif);
+            _InstructionSynchronizationBarrier();
+            InterlockedExchange(&Context->HandoffAttemptActive, 0);
+        }
     }
     return Status;
 }
@@ -3739,6 +4011,70 @@ NtasiParkAicController(PNTASI_AIC_CONTEXT Context, PVOID CarrierInternalData)
     return STATUS_SUCCESS;
 }
 
+/*
+ * Read-only maturity test for the parked GIC carrier.
+ *
+ * The carrier owns no standard-pin line range while the boot processor's
+ * local-unit callback is running: the GICv3 owner publishes that range from
+ * its own InitializeIoUnit, which the HAL calls only after every
+ * InitializeLocalUnit has returned. Both NtasiGraftHighStandardLines() and
+ * NtasiFinishDeferredGicHandoff() require it, so a conversion attempted before
+ * it exists can only be refused -- and that refusal is fatal to HAL
+ * initialization. Testing for it first turns "too early" into a retry rather
+ * than a bugcheck, and this predicate mutates nothing.
+ */
+static ULONG NtasiRegisteredU32(PVOID Record, ULONG Offset);
+
+static BOOLEAN NtasiCarrierHandoffReady(PNTASI_AIC_CONTEXT Context)
+{
+    PLIST_ENTRY Carrier;
+    PLIST_ENTRY LineHead;
+    PLIST_ENTRY Line;
+    PLIST_ENTRY Standard = NULL;
+    ULONG Walked = 0;
+    ULONG Max;
+
+    if (Context == NULL || !Context->DeferredCarrierHandoff ||
+        Context->DeferredCarrier == NULL || Context->DeferredOurs == NULL) {
+        return FALSE;
+    }
+    Carrier = (PLIST_ENTRY)Context->DeferredCarrier;
+    LineHead = (PLIST_ENTRY)((UCHAR *)Carrier +
+                             NTASI_REGISTERED_LINE_LIST_OFFSET);
+    for (Line = LineHead->Flink; Line != LineHead; Line = Line->Flink) {
+        if (Line == NULL || Line->Flink == NULL || Line->Blink == NULL ||
+            Line->Flink->Blink != Line || Line->Blink->Flink != Line ||
+            ++Walked > NTASI_AIC_MAX_FLAT_IRQS) {
+            return FALSE;
+        }
+        if (NtasiRegisteredU32(Line, NTASI_REGISTERED_LINE_TYPE_OFFSET) ==
+                InterruptLineStandardPin &&
+            NtasiRegisteredU32(Line, NTASI_REGISTERED_LINE_MIN_OFFSET) ==
+                NTASI_NT_26200_CARRIER_STANDARD_MIN) {
+            if (Standard != NULL) {
+                return FALSE;
+            }
+            Standard = Line;
+        }
+    }
+    if (Standard == NULL ||
+        NtasiRegisteredU32(
+            Standard, NTASI_REGISTERED_LINE_CONTROLLER_ID_OFFSET) !=
+            NTASI_AIC_UNIT_ID ||
+        NtasiRegisteredU32(
+            Standard, NTASI_REGISTERED_LINE_GSI_BASE_OFFSET) !=
+            NTASI_NT_26200_CARRIER_STANDARD_MIN) {
+        return FALSE;
+    }
+    Max = NtasiRegisteredU32(Standard, NTASI_REGISTERED_LINE_MAX_OFFSET);
+    if ((Max != NTASI_NT_26200_QEMU_STANDARD_MAX &&
+         Max != NTASI_NT_26200_HARDWARE_STANDARD_MAX) ||
+        Max >= Context->Layout.nr_irq) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
 {
     const NTASI_KERNEL_IDENTITY *Identity = gPinnedKernelIdentity;
@@ -3772,6 +4108,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
      */
     if (Identity == NULL || !Context->DeferredCarrierHandoff ||
         Carrier == NULL) {
+        NTASI_MARK(NTASI_STEP_FIN_PRECOND);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if (gDynamicKernelResolved) {
@@ -3779,11 +4116,13 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
             NtasiResolveDynamicSlotsFromCarrier(Context, Carrier);
 
         if (!NT_SUCCESS(SlotStatus)) {
+            NTASI_MARK(NTASI_STEP_FIN_DYNSLOT);
             return SlotStatus;
         }
     }
     if (Identity->InterruptControllerRva == 0u ||
         Identity->InterruptIpiLinesRva == 0u) {
+        NTASI_MARK(NTASI_STEP_FIN_SLOTRVA);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     SelectedController = (PVOID volatile *)(Context->KernelBase +
@@ -3808,6 +4147,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
             AppleAicCarrierSetLineState ||
         *SelectedController != Carrier ||
         *Context->ControllerCount != 1) {
+        NTASI_MARK(NTASI_STEP_FIN_TOPOLOGY);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     CarrierLineHead = (PLIST_ENTRY)((UCHAR *)Carrier +
@@ -3817,6 +4157,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
          Line = Line->Flink) {
         if (Line == NULL || Line->Flink == NULL || Line->Blink == NULL ||
             Line->Flink->Blink != Line || Line->Blink->Flink != Line) {
+            NTASI_MARK(NTASI_STEP_FIN_CARRIER_LINE);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         if (NtasiRegisteredU32(Line, NTASI_REGISTERED_LINE_TYPE_OFFSET) ==
@@ -3824,6 +4165,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
             NtasiRegisteredU32(Line, NTASI_REGISTERED_LINE_MIN_OFFSET) ==
                 NTASI_NT_26200_CARRIER_STANDARD_MIN) {
             if (CarrierStandardLines != NULL) {
+                NTASI_MARK(NTASI_STEP_FIN_CARRIER_LINE);
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
             CarrierStandardLines = Line;
@@ -3836,6 +4178,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
         NtasiRegisteredU32(
             CarrierStandardLines, NTASI_REGISTERED_LINE_GSI_BASE_OFFSET) !=
             NTASI_NT_26200_CARRIER_STANDARD_MIN) {
+        NTASI_MARK(NTASI_STEP_FIN_CARRIER_LINE);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     HighMin = NtasiRegisteredU32(
@@ -3844,6 +4187,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
          HighMin != NTASI_NT_26200_HARDWARE_STANDARD_MAX) ||
         HighMin >= Context->Layout.nr_irq ||
         (HasMsi && HighMin != NTASI_AIC2_T6020_CARRIER_MAX)) {
+        NTASI_MARK(NTASI_STEP_FIN_CARRIER_LINE);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     if (HasMsi) {
@@ -3853,6 +4197,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
             ntasi_aic2_t6020_graft_line_partition(
                 ExpectedHardware, NTASI_AIC2_T6020_LINE_RANGE_COUNT,
                 HighMin, NTASI_AIC_UNIT_ID) != 0) {
+            NTASI_MARK(NTASI_STEP_FIN_HWLINES);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         HardwareCount = NTASI_AIC2_T6020_LINE_RANGE_COUNT;
@@ -3893,6 +4238,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
                     Line, NTASI_REGISTERED_LINE_CONTROLLER_ID_OFFSET) ==
                     NTASI_AIC_UNIT_ID) {
                 if (AicHardwareLines[Index] != NULL) {
+                    NTASI_MARK(NTASI_STEP_FIN_HWLINES);
                     return STATUS_DEVICE_CONFIGURATION_ERROR;
                 }
                 AicHardwareLines[Index] = Line;
@@ -3901,11 +4247,13 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
             }
         }
         if (!Matched) {
+            NTASI_MARK(NTASI_STEP_FIN_HWLINES);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
     }
     for (Index = 0; Index < HardwareCount; ++Index) {
         if (AicHardwareLines[Index] == NULL) {
+            NTASI_MARK(NTASI_STEP_FIN_HWLINES);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
     }
@@ -3920,12 +4268,14 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
                 Line, NTASI_REGISTERED_LINE_CONTROLLER_ID_OFFSET) !=
                 NTASI_AIC_REGISTRATION_UNIT_ID ||
             ++LineCount > 8) {
+            NTASI_MARK(NTASI_STEP_FIN_IPILINES);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         if (NtasiRegisteredU32(
                 Line, NTASI_REGISTERED_LINE_TYPE_OFFSET) ==
                    InterruptLineSoftwareOnlyProcessorLocal) {
             if (AicIpiLines != NULL) {
+                NTASI_MARK(NTASI_STEP_FIN_IPILINES);
                 return STATUS_DEVICE_CONFIGURATION_ERROR;
             }
             AicIpiLines = Line;
@@ -3951,6 +4301,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
             NTASI_AIC_LINE_FAST_IPI ||
         NtasiRegisteredU32(AicIpiLines, NTASI_REGISTERED_LINE_MAX_OFFSET) !=
             NTASI_AIC_LINE_FAST_IPI + NTASI_AIC_IPI_LINE_COUNT) {
+        NTASI_MARK(NTASI_STEP_FIN_IPILINES);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     /*
@@ -3966,6 +4317,13 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
      * T6020 that includes both standard tails and the independent MSI bank.
      * Move only the processor-local and IPI descriptors here.
      */
+    /*
+     * Past this point the registered lists are edited in place, so a later
+     * refusal can no longer be retried or degraded. Record that boundary for
+     * NtasiTryFinishDeferredGicHandoff().
+     */
+    Context->HandoffMutated = TRUE;
+    KeMemoryBarrier();
     for (Line = LineHead->Flink; Line != LineHead; Line = NextLine) {
         ULONG Type = NtasiRegisteredU32(
             Line, NTASI_REGISTERED_LINE_TYPE_OFFSET);
@@ -3987,6 +4345,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
         MovedLineCount += 1;
     }
     if (MovedLineCount != 2) {
+        NTASI_MARK(NTASI_STEP_FIN_MOVE);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     for (Index = 0; Index < HardwareCount; ++Index) {
@@ -3994,6 +4353,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
                 AicHardwareLines[Index],
                 NTASI_REGISTERED_LINE_CONTROLLER_ID_OFFSET) !=
             NTASI_AIC_UNIT_ID) {
+            NTASI_MARK(NTASI_STEP_FIN_MOVE);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
         }
     }
@@ -4005,7 +4365,8 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
     *(volatile ULONG *)((UCHAR *)Carrier +
                         NTASI_REGISTERED_CAPABILITIES_OFFSET) =
         NtasiRegisteredU32(Ours, NTASI_REGISTERED_CAPABILITIES_OFFSET) |
-        NTASI_INTERRUPT_CAP_LINE_DISPATCH;
+        NTASI_INTERRUPT_CAP_LINE_DISPATCH |
+        NTASI_INTERRUPT_CAP_HAS_LOCAL_UNIT;
     *SelectedIpiLines = AicIpiLines;
     Context->CarrierRemoved = TRUE;
     Context->DeferredCarrierHandoff = FALSE;
@@ -4021,6 +4382,7 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
          NTASI_INTERRUPT_CAP_GENERATE_MESSAGE) != 0 ||
         *SelectedIpiLines != AicIpiLines ||
         Context->LookupController(NTASI_AIC_REGISTRATION_UNIT_ID) != NULL) {
+        NTASI_MARK(NTASI_STEP_FIN_VERIFY);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     NTASI_MARK(NTASI_STEP_CARRIER_REMOVED);
@@ -4030,21 +4392,50 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
 static NTSTATUS
 NtasiTryFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
 {
-    ULONG Expected;
     NTSTATUS Status;
 
     if (Context == NULL || Context->ProcessorCount == 0 ||
         Context->ProcessorCount > NTASI_AIC_MAX_CPUS) {
+        NTASI_MARK(NTASI_STEP_TRYFIN_BADARG);
         return STATUS_INVALID_PARAMETER;
     }
-    Expected = Context->ProcessorCount == 32
-        ? MAXULONG
-        : (UINT32_C(1) << Context->ProcessorCount) - 1;
-    if ((ULONG)Context->InitializedProcessorMask != Expected ||
+    if (InterlockedCompareExchange(&Context->HandoffEnterLogged, 1, 0) == 0) {
+        NTASI_MARK(NTASI_STEP_TRYFIN_ENTER);
+    }
+    /*
+     * Requiring every MADT processor here was unsatisfiable by construction:
+     * HAL Phase 0 runs before Windows starts a single AP, so a mask of all
+     * ProcessorCount bits can only appear long after InitializeIo was due.
+     * The boot processor is the only CPU that can perform the handoff at the
+     * moment Windows needs the controller, so gate on its bit alone; the
+     * HandoffStarted exchange below is still the one-shot guard.
+     */
+    if (((ULONG)Context->InitializedProcessorMask & 1u) == 0 ||
         !Context->DeferredCarrierHandoff) {
+        if (InterlockedCompareExchange(&Context->HandoffYoungLogged,
+                                       1, 0) == 0) {
+            NTASI_MARK(NTASI_STEP_TRYFIN_NOTPENDING);
+        }
+        return STATUS_SUCCESS;
+    }
+    /*
+     * Being called too early is the normal case, not an error. The boot
+     * processor's local-unit callback runs before the GICv3 owner has
+     * published the carrier's standard-pin range, and every later step of the
+     * conversion is written against that range: attempting it now can only be
+     * refused, and this callback's status is HAL initialization's status.
+     * Refuse cheaply instead, leaving the park, the local hook and the
+     * one-shot exactly as they were so the next caller can retry.
+     */
+    if (!NtasiCarrierHandoffReady(Context)) {
+        if (InterlockedCompareExchange(&Context->HandoffYoungLogged,
+                                       1, 0) == 0) {
+            NTASI_MARK(NTASI_STEP_TRYFIN_CARRIER_YOUNG);
+        }
         return STATUS_SUCCESS;
     }
     if (InterlockedCompareExchange(&Context->HandoffStarted, 1, 0) != 0) {
+        NTASI_MARK(NTASI_STEP_TRYFIN_RACE);
         return STATUS_SUCCESS;
     }
 
@@ -4052,14 +4443,64 @@ NtasiTryFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
                      (NtasiCurrentProcessor(Context) & UINT32_C(0xff)));
     NTASI_QEMU_TRACE(UINT32_C(0xd8000000) |
                      ((ULONG)*Context->ControllerCount & UINT32_C(0xffff)));
-    Status = NtasiSetGicLocalHook(Context, FALSE);
-    if (!NT_SUCCESS(Status)) {
-        return Status;
+    /*
+     * The graft publishes AIC's non-overlapping high GSIV tail on the carrier
+     * and is a precondition of the conversion below. It used to run only from
+     * the first PSCI CPU_ON; a machine whose MADT enables processors Windows
+     * never actually starts -- or one that needs the controller before it
+     * starts any -- never reached it. Run it from whichever trigger arrives
+     * first; HighLinesGrafted keeps it exactly once.
+     */
+    if (InterlockedCompareExchange(&Context->HighLinesGrafted, 1, 0) == 0) {
+        Status = NtasiGraftHighStandardLines(
+            Context, (PLIST_ENTRY)Context->DeferredOurs,
+            (PLIST_ENTRY)Context->DeferredCarrier);
+        if (!NT_SUCCESS(Status)) {
+            NTASI_MARK(NTASI_STEP_GRAFT_FAIL);
+            goto Degrade;
+        }
+        NTASI_MARK(NTASI_STEP_GRAFT_OK);
     }
     Status = NtasiFinishDeferredGicHandoff(Context);
     if (!NT_SUCCESS(Status)) {
+        NTASI_MARK(NTASI_STEP_FINISH_FAIL);
+        if (Context->HandoffMutated) {
+            /*
+             * The registered lists were already being edited when the refusal
+             * came. Half a conversion is not a state anything else can run
+             * on, so this one really is fatal.
+             */
+            return Status;
+        }
+        goto Degrade;
+    }
+    NTASI_MARK(NTASI_STEP_FINISH_OK);
+    /*
+     * Remove the GICv3 local-unit hook only now. The conversion has just
+     * replaced the carrier's whole function table with ours, so nothing can
+     * reach the wrapper any more -- whereas unhooking first (as this did)
+     * left AppleAicDelayedGicInitializeLocalUnit refusing every later
+     * processor if the conversion was then refused.
+     */
+    Status = NtasiSetGicLocalHook(Context, FALSE);
+    if (!NT_SUCCESS(Status)) {
+        NTASI_MARK(NTASI_STEP_UNHOOK_FAIL);
         return Status;
     }
+    NTASI_MARK(NTASI_STEP_UNHOOK_OK);
+    return AppleAicInitializeIoUnit(Context);
+
+Degrade:
+    /*
+     * The carrier looked mature but the conversion did not fit, and nothing
+     * was changed. Windows keeps the GICv3-shaped Unit 0 record it already
+     * has -- which is the state it was in a moment ago, so it stays bootable
+     * -- but AIC itself is still brought up here rather than failing HAL
+     * initialization outright. That is strictly more useful than a bugcheck:
+     * the hardware is initialized and observable, and the recorded step says
+     * which structural expectation was wrong.
+     */
+    NTASI_MARK(NTASI_STEP_HANDOFF_DEGRADED);
     return AppleAicInitializeIoUnit(Context);
 }
 
@@ -4077,6 +4518,16 @@ NtasiRemoveSocEntryCarrier(PNTASI_AIC_CONTEXT Context)
     LONG NewCount;
 
     if (Context->CarrierRemoved) {
+        return STATUS_SUCCESS;
+    }
+    if (Context->DeferredCarrierHandoff) {
+        /*
+         * NtasiParkAicController() already unlinked our registration record,
+         * so the two-entry SocEntry topology this function removes no longer
+         * exists. Reaching here means the deferred conversion was refused and
+         * AIC is being initialized as hardware only; re-running the
+         * non-deferred removal would refuse a list that is already correct.
+         */
         return STATUS_SUCCESS;
     }
     if (Context->LookupController == NULL ||
@@ -4142,7 +4593,8 @@ NtasiRemoveSocEntryCarrier(PNTASI_AIC_CONTEXT Context)
     *(volatile ULONG *)((UCHAR *)Ours +
                         NTASI_REGISTERED_CAPABILITIES_OFFSET) =
         NtasiRegisteredU32(Ours, NTASI_REGISTERED_CAPABILITIES_OFFSET) |
-        NTASI_INTERRUPT_CAP_LINE_DISPATCH;
+        NTASI_INTERRUPT_CAP_LINE_DISPATCH |
+        NTASI_INTERRUPT_CAP_HAS_LOCAL_UNIT;
     *(volatile ULONG *)((UCHAR *)Ours + NTASI_REGISTERED_UNIT_ID_OFFSET) =
         NTASI_AIC_UNIT_ID;
     KeMemoryBarrier();
@@ -4695,6 +5147,11 @@ AppleAicAcceptAndGetSource(PVOID InternalData, PLONG Line, PULONG Flags)
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastLine, (ULONG)*Line);
         NTASI_AIC_DIAG_SET(gNtasiAicAcceptLastResult,
                            InterruptBeginLine);
+        /*
+         * This CPU just delivered a virtual-timer tick to Windows through the
+         * proven reflection bridge -- the safe moment to flip it to native FIQ.
+         */
+        NtasiMaybeArmFiqPassthrough(Cpu);
         return InterruptBeginLine;
     }
     /*

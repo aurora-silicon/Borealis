@@ -10,7 +10,41 @@ Provider = %ProviderName%
 ; DriverVer with changed bytes is a live trap here -- AppleDart shipped
 ; 0.4.0.0 twice with different .sys and dism kept the old image -- so the
 ; stamp moves whenever the payload does.
-DriverVer = 08/01/2026,0.2.0.0
+; 0.3.0.0 (08/13/2026): the diagnostic surface is now served from a WDM
+; IRP_MJ_DEVICE_CONTROL preprocess ahead of GpioClx's queues.  Measured on
+; the live J414s (msgpioclx 26100 ARM64): the class extension routes
+; IOCTL_GPIO_CONTROLLER_SPECIFIC_FUNCTION to the miniport only for
+; resource-hub CONNECTION handles and completes it with
+; STATUS_INVALID_DEVICE_REQUEST on a GUID_DEVINTERFACE_APPLE_SMC
+; device-interface handle -- the only handle AppleSmcBattery can open,
+; since BAT0's _CRS is empty by design -- so no battery key was ever
+; readable (the lock-screen battery-X).  The preprocess services
+; GET_STATUS / GET_KEY_INFO / READ_KEY directly over the same SMC session
+; on interface handles and passes every other request down to GpioClx
+; unchanged; a wait lock now excludes the two entry points from
+; interleaving mailbox transactions.  Telemetry: flags bit 0x800
+; (DIAG_PREPROCESS registered) and the diag_preprocess_served counter
+; (claimed from the reserved0 padding slot; record stays v1/152 bytes).
+; 0.4.0.0: diag surface v3 -- firmware-enumerated fan control
+;          (SET_FAN_TARGET clamped to the SMC's own [Mn,Mx] envelope,
+;          SET_FAN_AUTO restores the autonomous curve). v2 callers
+;          (AppleSmcBattery) remain accepted unchanged.
+; 0.5.0.0: diag v3 adds GET_KEY_BY_INDEX so a monitor can walk the full
+;          SMC key directory (all temperature sensors), not a fixed probe list.
+; 0.6.0.0: diag v3 adds SET_CHARGE_LIMIT (function 7) -- battery charge
+;          limiting.  The requested percent (0..100; 0 or 100 == no limit)
+;          rides in the existing Size field, so the wire structs are
+;          unchanged (IN 24 / OUT 80).  The driver maps the percent onto the
+;          firmware's real Apple SMC charge-control keys -- CHWA (modern
+;          one-byte flag, fixed 80% cap) or CHLS (legacy two-byte u16,
+;          0x100 force-discharge | clamp(percent,[10,99])), provenance Linux
+;          macsmc-power.c -- enumerating and width-checking them via
+;          GET_KEY_INFO first and issuing a single bounded WRITE_KEY only on
+;          the explicit command (never on start, never in a loop); a SoC that
+;          exposes neither key is refused with STATUS_NOT_SUPPORTED.  The
+;          applied effective end threshold is echoed in out.Data (Size=4).
+;          v2 callers (AppleSmcBattery) remain accepted unchanged.
+DriverVer = 08/14/2026,0.6.0.0
 CatalogFile = AppleSmcGpio.cat
 PnpLockdown = 1
 

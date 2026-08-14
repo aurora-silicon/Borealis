@@ -420,6 +420,65 @@ static void test_poll_stats(void)
     CHECK(stats.attempted == 3);
 }
 
+/* -- link verdicts --------------------------------------------------------- *
+ *
+ * The three named statuses are three different owners and three different
+ * fixes, and the J414s outage this classifier was written for -- GpioClx
+ * refusing to route the diagnostic IOCTL on an interface handle, measured as
+ * 0xC0000010 from GET_STATUS with AppleSmcGpio's own telemetry untouched --
+ * was misread for a while precisely because the driver had no name for it.
+ */
+static void test_link_verdicts(void)
+{
+    /* The status constants are transcribed from ntstatus.h; pin the bytes. */
+    CHECK(NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_REQUEST ==
+          (int32_t)0xC0000010);
+    CHECK(NTASI_SMC_BATTERY_STATUS_REVISION_MISMATCH == (int32_t)0xC0000059);
+    CHECK(NTASI_SMC_BATTERY_STATUS_DEVICE_DOES_NOT_EXIST ==
+          (int32_t)0xC00000C0);
+
+    /* Nothing has run: no open ever succeeded and no status was recorded. */
+    CHECK(ntasi_smc_battery_link_classify(0, 0, 0) ==
+          NTASI_SMC_BATTERY_LINK_UNTRIED);
+
+    /* The normal early-boot state: AppleSmcGpio has not published yet. */
+    CHECK(ntasi_smc_battery_link_classify(
+              0, NTASI_SMC_BATTERY_STATUS_DEVICE_DOES_NOT_EXIST, 0) ==
+          NTASI_SMC_BATTERY_LINK_OWNER_ABSENT);
+
+    /* A healthy link: opened at least once, last GET_STATUS answered. */
+    CHECK(ntasi_smc_battery_link_classify(1, 0, 0) ==
+          NTASI_SMC_BATTERY_LINK_ANSWERING);
+
+    /* Deployment skew: the installed owner speaks another DIAG_VERSION. */
+    CHECK(ntasi_smc_battery_link_classify(
+              1, 0, NTASI_SMC_BATTERY_STATUS_REVISION_MISMATCH) ==
+          NTASI_SMC_BATTERY_LINK_CONTRACT_SKEW);
+
+    /* The J414s outage: GpioClx refused to route; the owner never ran. */
+    CHECK(ntasi_smc_battery_link_classify(
+              1, 0, NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_REQUEST) ==
+          NTASI_SMC_BATTERY_LINK_UNROUTABLE);
+
+    /*
+     * The query verdicts outrank the open verdicts: a query status can only
+     * exist because an open succeeded, so it is the later observation.  A
+     * link that got UNROUTABLE and was then torn down and found the owner
+     * gone must still say UNROUTABLE -- the recorded query status is the
+     * fact that explains the outage.
+     */
+    CHECK(ntasi_smc_battery_link_classify(
+              1, NTASI_SMC_BATTERY_STATUS_DEVICE_DOES_NOT_EXIST,
+              NTASI_SMC_BATTERY_STATUS_INVALID_DEVICE_REQUEST) ==
+          NTASI_SMC_BATTERY_LINK_UNROUTABLE);
+
+    /* Anything else is a plain failure; the raw statuses carry the rest. */
+    CHECK(ntasi_smc_battery_link_classify(1, 0, (int32_t)0xC0000001) ==
+          NTASI_SMC_BATTERY_LINK_FAILING);
+    CHECK(ntasi_smc_battery_link_classify(0, (int32_t)0xC0000022, 0) ==
+          NTASI_SMC_BATTERY_LINK_FAILING);
+}
+
 int main(void)
 {
     test_every_catalogue_width_is_the_decoder_width();
@@ -430,6 +489,7 @@ int main(void)
     test_status_change_policy();
     test_staleness_policy();
     test_poll_stats();
+    test_link_verdicts();
 
     if (failures != 0) {
         printf("AppleSmcBatteryPlan: %d check(s) failed\n", failures);
