@@ -1056,10 +1056,21 @@ def _aic_line_state(lines, base=None):
         hardware = _phys32(base + _AIC2_HW_STATE_OFFSET + word)
         result['lines'][line] = {'masked': None if mask is None else bool(mask & bit), 'asserted': None if hardware is None else bool(hardware & bit), 'mask_word': mask, 'hw_word': hardware}
     return result
-_ANS_ASC_BASE = 14080278528
+# J414s/T602x, kept ONLY as the fallback when the ADT cannot be read.
+#
+# These were the unconditional values, which made this probe silently wrong on
+# every other machine: on J813/T8142 the real apertures are ASC 0x481600000 and
+# SART 0x485C50000, so both reads landed on addresses this SoC does not have.
+# A guarded read of a nonexistent address faults, and the verdict below reads a
+# fault as "ANS was not a live DMA master" -- i.e. the wrong-SoC case produced a
+# confident, wrong, plausible answer rather than an error.
+#
+# Resolve from the live ADT instead (_ans_apertures); the node's own reg tuple
+# is correct on every target by construction.
+_ANS_ASC_BASE_T602X = 14080278528
+_ANS_SART_BASE_T602X = 14156103680
 _ANS_ASC_CPU_CONTROL = 68
 _ANS_ASC_CPU_CONTROL_START = 16
-_ANS_SART_BASE = 14156103680
 _ANS_SART_ENTRIES = 16
 _ANS_SART_CONFIG_OFFSET = 0
 _ANS_SART_PADDR_OFFSET = 64
@@ -1097,6 +1108,34 @@ def _guarded_read32(address):
         return (None, 'faulted (%d exception(s)) -- domain off or unmapped' % faults)
     return (value, None)
 
+def _ans_apertures():
+    """(asc_base, sart_base, source) for THIS machine, from the live ADT.
+
+    The reg tuples on /arm-io/ans and /arm-io/sart-ans are correct on every
+    target by construction, and get_reg() applies the parent `ranges`
+    translation -- so this needs no per-SoC table and cannot drift.  Measured:
+    J414s/T602x gives 0x347400000 / 0x34BC50000, J813/T8142 gives 0x481600000 /
+    0x485C50000.
+
+    Falls back to the T602x constants only if the ADT is unreachable, and says
+    so, because a probe that quietly reads another machine's addresses is worse
+    than one that admits it is guessing.
+    """
+    try:
+        asc = int(u.adt['/arm-io/ans'].get_reg(0)[0])
+    except Exception:
+        return (_ANS_ASC_BASE_T602X, _ANS_SART_BASE_T602X, 'T602x fallback (ADT unreachable)')
+    sart = None
+    for path in ('/arm-io/sart-ans', '/arm-io/sart'):
+        try:
+            sart = int(u.adt[path].get_reg(0)[0])
+            break
+        except Exception:
+            continue
+    if sart is None:
+        return (asc, _ANS_SART_BASE_T602X, 'ans from ADT, sart from T602x fallback')
+    return (asc, sart, 'live ADT')
+
 def _ans_liveness():
     """Is the ANS coprocessor running, and what is still armed in its SART?
 
@@ -1105,11 +1144,12 @@ def _ans_liveness():
     the SART block is not touched at all -- there is no information in 48 more
     faulting reads, only risk.
     """
-    state = {'asc_base': _ANS_ASC_BASE, 'sart_base': _ANS_SART_BASE, 'cpu_control': None, 'running': None, 'error': None, 'sart': [], 'sart_error': None, 'verdicts': []}
-    value, error = _guarded_read32(_ANS_ASC_BASE + _ANS_ASC_CPU_CONTROL)
+    asc_base, sart_base, aperture_source = _ans_apertures()
+    state = {'asc_base': asc_base, 'sart_base': sart_base, 'aperture_source': aperture_source, 'cpu_control': None, 'running': None, 'error': None, 'sart': [], 'sart_error': None, 'verdicts': []}
+    value, error = _guarded_read32(asc_base + _ANS_ASC_CPU_CONTROL)
     if error is not None:
         state['error'] = error
-        state['verdicts'].append('ANS ASC CPU_CONTROL @%#x did not answer (%s).  Either this profile never carried ANS, or the block is powered down / held in reset.  Either way ANS was not a live DMA master at the moment of the bugcheck.' % (_ANS_ASC_BASE + _ANS_ASC_CPU_CONTROL, error))
+        state['verdicts'].append('ANS ASC CPU_CONTROL @%#x did not answer (%s).  Either this profile never carried ANS, or the block is powered down / held in reset.  Either way ANS was not a live DMA master at the moment of the bugcheck.  (aperture source: %s)' % (asc_base + _ANS_ASC_CPU_CONTROL, error, aperture_source))
         return state
     state['cpu_control'] = value
     state['running'] = bool(value & _ANS_ASC_CPU_CONTROL_START)
@@ -1125,7 +1165,7 @@ def _ans_liveness():
     raw = []
     try:
         for index in range(_ANS_SART_ENTRIES):
-            raw.append((int(p.read32(_ANS_SART_BASE + _ANS_SART_CONFIG_OFFSET + 4 * index)), int(p.read32(_ANS_SART_BASE + _ANS_SART_PADDR_OFFSET + 4 * index)), int(p.read32(_ANS_SART_BASE + _ANS_SART_SIZE_OFFSET + 4 * index))))
+            raw.append((int(p.read32(sart_base + _ANS_SART_CONFIG_OFFSET + 4 * index)), int(p.read32(sart_base + _ANS_SART_PADDR_OFFSET + 4 * index)), int(p.read32(sart_base + _ANS_SART_SIZE_OFFSET + 4 * index))))
         faults = int(p.get_exc_count())
     except Exception as error:
         state['sart_error'] = 'proxy read failed (%r)' % (error,)
@@ -1136,7 +1176,7 @@ def _ans_liveness():
         except Exception:
             pass
     if faults:
-        state['sart_error'] = 'SART @%#x did not answer (%d exception(s)); values discarded' % (_ANS_SART_BASE, faults)
+        state['sart_error'] = 'SART @%#x did not answer (%d exception(s)); values discarded' % (sart_base, faults)
         return state
     armed = 0
     for index, (config, paddr, size) in enumerate(raw):
@@ -1289,6 +1329,11 @@ def win_ans_liveness(save=False, label='ans-liveness'):
     """Standalone ANS liveness + SART inventory, printed and optionally saved."""
     state = _ans_liveness()
     print('=== ANS LIVENESS ===')
+    # Print WHICH apertures were probed, always.  These used to be J414s
+    # constants on every target; seeing the addresses is what makes a
+    # wrong-machine reading obvious instead of convincing.
+    print('  apertures       : ASC %#x SART %#x (%s)' % (
+        state['asc_base'], state['sart_base'], state.get('aperture_source', 'unknown')))
     if state.get('error'):
         print('  ASC @%#x       : %s' % (state['asc_base'], state['error']))
     else:
