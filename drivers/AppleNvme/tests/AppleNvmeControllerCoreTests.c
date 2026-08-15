@@ -40,6 +40,12 @@ struct fixture {
     uint32_t admin_cq_doorbells;
     uint32_t io_cq_doorbells;
     uint32_t interrupt_count;
+    /*
+     * When set, touching a register T8142 deleted is a test failure rather
+     * than a silent success.  On hardware it is a fabric abort, so the model
+     * must not be more forgiving than the silicon.
+     */
+    bool forbid_ans2_controls;
     uint16_t completion_code;
     uint16_t completion_tag;
     uint32_t tcb_status;
@@ -74,6 +80,10 @@ static uint32_t fake_read32(void *opaque, uint32_t offset)
 
     check((offset & 3u) == 0 && offset < FAKE_MMIO_SIZE,
           "aligned in-range MMIO read");
+    check(!fixture->forbid_ans2_controls ||
+              (offset != NTASI_ANS_REG_LINEAR_SQ_CTRL &&
+               offset != NTASI_ANS_REG_UNKNOWN_CTRL),
+          "T8142 start never READS a deleted ANS2 control register");
     if ((offset == NTASI_ANS_REG_CAP ||
          offset == NTASI_ANS_REG_CAP + 4u) &&
         fixture->enable_trace_count < ENABLE_TRACE_CAPACITY) {
@@ -117,6 +127,10 @@ static void fake_write32(void *opaque, uint32_t offset, uint32_t value)
 
     check((offset & 3u) == 0 && offset < FAKE_MMIO_SIZE,
           "aligned in-range MMIO write");
+    check(!fixture->forbid_ans2_controls ||
+              (offset != NTASI_ANS_REG_LINEAR_SQ_CTRL &&
+               offset != NTASI_ANS_REG_UNKNOWN_CTRL),
+          "T8142 start never WRITES a deleted ANS2 control register");
     fixture->mmio[offset / sizeof(uint32_t)] = value;
 
     if (offset == NTASI_ANS_REG_CC) {
@@ -775,11 +789,64 @@ static void test_clean_stop(void)
           "CSTS.RDY clear at handoff");
 }
 
+/*
+ * T8142 start: none of the deleted ANS2 controls, and the secure I/O queue
+ * window programmed in the SPTM order m1n1 uses.
+ *
+ * The failure this pins is not theoretical.  Reading +0x24908/+0x24008/
+ * +0x1210 on J813 produced ESR 0x92000410 (DABORT_LOWER) at FAR 0x485cc1210
+ * plus an SError and killed the boot on 2026-08-14.
+ */
+static void test_t8142_secure_io_queue_registration(void)
+{
+    struct fixture *fixture = &g_fixture;
+    int status;
+
+    fixture_reset(fixture);
+    fixture->forbid_ans2_controls = true;
+    status = ntasi_ans_controller_start_variant(
+        &fixture->controller, &g_ops, &ntasi_ans_hw_t8142, fixture,
+        NTASI_ANS_QUEUE_SLOTS, 16, &fixture->admin, &fixture->io);
+    check(status == NTASI_ANS_CONTROLLER_OK, "T8142 controller start succeeds");
+
+    /* +0x1210 is IOQA here, NOT MAX_PEND_CMDS: same offset, different
+     * register, and the value is what tells them apart. */
+    check(fixture->mmio[NTASI_ANS_REG_T8142_IOQA / 4u] ==
+              ntasi_ans_aqa(NTASI_ANS_QUEUE_SLOTS),
+          "IOQA carries the queue geometry, not a pending-command count");
+    check(read_mmio64(fixture, NTASI_ANS_REG_T8142_IOCQ_ADDR) ==
+              fixture->io.completions_dma,
+          "secure IOCQ base programmed low/high");
+    check(read_mmio64(fixture, NTASI_ANS_REG_T8142_IOSQ_ADDR) ==
+              fixture->io.commands_dma,
+          "secure IOSQ base programmed low/high");
+
+    /* The NVMMU block did NOT move to the secure BAR and must still run. */
+    check(fixture->mmio[NTASI_ANS_REG_NVMMU_NUM / 4u] == UINT32_C(0x3f),
+          "NVMMU slot count still programmed on T8142");
+    check(read_mmio64(fixture, NTASI_ANS_REG_NVMMU_IOSQ_BASE) ==
+              fixture->io.tcbs_dma, "I/O TCB base still programmed on T8142");
+
+    /* Same fixture, ANS2 generation: the controls ARE touched.  Without this
+     * the test above would also pass against a driver that skipped them
+     * everywhere and broke every earlier Mac. */
+    fixture_reset(fixture);
+    check(start_fixture(fixture) == NTASI_ANS_CONTROLLER_OK,
+          "T8103 controller start still succeeds");
+    check((fixture->mmio[NTASI_ANS_REG_LINEAR_SQ_CTRL / 4u] &
+           NTASI_ANS_LINEAR_SQ_EN) != 0,
+          "T8103 still enables linear SQ");
+    check(fixture->mmio[NTASI_ANS_REG_MAX_PEND_CMDS / 4u] ==
+              UINT32_C(0x00400040),
+          "T8103 still programs MAX_PEND_CMDS at the same offset");
+}
+
 int main(void)
 {
     test_start_sequence();
     test_passive_start_defers_interrupt_synchronization();
     test_t8015_conventional_queues();
+    test_t8142_secure_io_queue_registration();
     test_read_command();
     test_completion_acquire_ordering();
     test_interrupt_delayed_claim();

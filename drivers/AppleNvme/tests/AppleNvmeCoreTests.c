@@ -282,6 +282,41 @@ static void test_tcb_fill(void)
     check(tcb.length == 0xabcdu, "TCB length is the wire-format u16");
 }
 
+/*
+ * A no-data command must declare no DMA direction.  m1n1 nvme.c:409 does
+ * `if (!queue_cmd->prp1) tcb->dma_flags = 0;` and its nvme_flush() succeeds on
+ * J813; this driver set dma_flags unconditionally, so FLUSH -- the only command
+ * with no buffer -- was the only one the controller refused.  That refusal
+ * surfaced as SYNCHRONIZE CACHE failing and Windows Setup dying at 45% with
+ * ERROR_IO_DEVICE.
+ */
+static void test_tcb_fill_no_data_command_has_no_direction(void)
+{
+    struct ntasi_ans_sqe c;
+    struct ntasi_ans_tcb tcb;
+
+    ntasi_ans_cmd_flush(&c, 1);
+    c.tag = 3;
+    check(c.prp1 == 0, "flush carries no data pointer");
+
+    ntasi_ans_tcb_fill(&tcb, &c, NTASI_ANS_DMA_FROM_DEVICE);
+    check(tcb.opcode == NTASI_ANS_CMD_FLUSH, "flush TCB carries the opcode");
+    check(tcb.dma_flags == 0,
+          "PRP1 == 0 means dma_flags 0, whatever direction the caller passed");
+    check(tcb.length == 0, "flush TCB transfers nothing");
+    check(tcb.command_id == 3u, "flush TCB keeps the tag");
+
+    /* The same must hold for a host-to-device caller. */
+    ntasi_ans_tcb_fill(&tcb, &c, NTASI_ANS_DMA_TO_DEVICE);
+    check(tcb.dma_flags == 0, "no-data TCB ignores TO_DEVICE too");
+
+    /* ...and a command that DOES carry a buffer keeps its direction. */
+    ntasi_ans_cmd_rw(&c, NTASI_ANS_CMD_WRITE, 1, 0, 0, 0x3000ull, 0);
+    ntasi_ans_tcb_fill(&tcb, &c, NTASI_ANS_DMA_TO_DEVICE);
+    check(tcb.dma_flags == NTASI_ANS_TCB_DMA_TO_DEVICE,
+          "a real transfer still declares its direction");
+}
+
 /* ------------------------------------------------------------------ */
 /* CQ head/phase consumer state machine (nvme.c:153-154, 242-268, 282)  */
 /* ------------------------------------------------------------------ */
@@ -1073,6 +1108,185 @@ static void test_pmgr_sequence_skips_absent_and_advisory(void)
               "every domain reported the status its policy implies");
 }
 
+/*
+ * The pre-flight predicate, against the exact word J813 presents.
+ *
+ * A bare PS_ACTUAL compare called APCIE_SYS_ST dead and ACPI\NTAS2003 came up
+ * CM_PROB_FAILED_START.  Linux's apple_pmgr_ps_is_active() is the reference.
+ */
+static void test_pmgr_domain_is_active_matches_linux(void)
+{
+    /* MEASURED on J813 2026-08-14: PMGR "APCIE_SYS_ST" @0x380700520. */
+    check(ntasi_ans_pmgr_domain_is_active(0x1000030Fu),
+          "auto-PM domain with PS_TARGET ACTIVE counts as active");
+    /* The two domains that arrive genuinely on, same boot. */
+    check(ntasi_ans_pmgr_domain_is_active(0x0F0020FFu), "ANS reads active");
+    check(ntasi_ans_pmgr_domain_is_active(0x000002FFu),
+          "APCIE_ST reads active");
+
+    /* ...and it must still be fail-closed.  Each of these is one bit away
+     * from the auto-PM case above and none of them is usable. */
+    check(!ntasi_ans_pmgr_domain_is_active(0x0000030Fu),
+          "PS_TARGET ACTIVE without AUTO_ENABLE is NOT active");
+    check(!ntasi_ans_pmgr_domain_is_active(0x10000300u),
+          "AUTO_ENABLE without PS_TARGET ACTIVE is NOT active");
+    check(!ntasi_ans_pmgr_domain_is_active(0x10000305u),
+          "AUTO_ENABLE with a partial PS_TARGET is NOT active");
+    check(!ntasi_ans_pmgr_domain_is_active(0u), "a zero word is NOT active");
+}
+
+/*
+ * T8142 deleted three ANS2 control registers.  These flags are what stops the
+ * driver reading them; a wrong default here is a fabric abort on hardware,
+ * not a failed assertion, so pin every generation's row.
+ */
+static void test_ans_hw_register_generations(void)
+{
+    check(ntasi_ans_hw_t8142.submission_mode ==
+              NTASI_ANS_SUBMISSION_LINEAR_NVMMU,
+          "T8142 is linear-NVMMU");
+    check(!ntasi_ans_hw_t8142.linear_sq_ctrl_present,
+          "T8142 has no LINEAR_SQ_CTRL (+0x24908 aborts)");
+    check(!ntasi_ans_hw_t8142.prp_null_check_ctrl_present,
+          "T8142 has no PRP-null-check control (+0x24008)");
+    check(!ntasi_ans_hw_t8142.max_pend_cmds_ctrl_present,
+          "T8142 has no legacy MAX_PEND_CMDS (+0x1210 is IOQA)");
+    check(ntasi_ans_hw_t8142.secure_io_queue_registers,
+          "T8142 admits I/O queues through the secure BAR");
+
+    /* The generation that DOES have them must not have been changed. */
+    check(ntasi_ans_hw_t8103.linear_sq_ctrl_present &&
+              ntasi_ans_hw_t8103.prp_null_check_ctrl_present &&
+              ntasi_ans_hw_t8103.max_pend_cmds_ctrl_present &&
+              !ntasi_ans_hw_t8103.secure_io_queue_registers,
+          "T8103 keeps the full ANS2 register contract");
+    check(!ntasi_ans_hw_t8015.secure_io_queue_registers,
+          "T8015 has no secure I/O queue window");
+
+    /* IOQA shares an offset with the register it replaced.  They are never
+     * both present, and that is the only thing making the reuse safe. */
+    check(NTASI_ANS_REG_T8142_IOQA == NTASI_ANS_REG_MAX_PEND_CMDS,
+          "IOQA reuses the MAX_PEND_CMDS offset");
+    check(NTASI_ANS_REG_T8142_IOSQ_ADDR == 0x1200u &&
+              NTASI_ANS_REG_T8142_IOCQ_ADDR == 0x1208u,
+          "T8142 secure I/O queue window is +0x1200/+0x1208");
+}
+
+/*
+ * J813's REAL layout, transcribed from diskpart on the target 2026-08-14.
+ * Sizes/offsets are diskpart's rounded display values converted to 4096-byte
+ * LBAs, so they are approximate -- what matters is the SHAPE: four partitions,
+ * the fourth ending at the last block, and all the free space in a gap in the
+ * middle.  A tail-only search finds nothing usable on this disk, which is the
+ * bug this test exists to prevent from coming back.
+ */
+#define J813_BLOCKS_PER_GB (1024ull * 1024ull * 1024ull / 4096ull)
+#define J813_BLOCKS_PER_MB (1024ull * 1024ull / 4096ull)
+
+static void test_largest_free_run_on_the_real_j813_layout(void)
+{
+    const uint64_t first_usable = 6;
+    const uint64_t last_usable = 122138133ull - 34ull;
+    struct ntasi_ans_lba_extent extents[4];
+    uint64_t start = 0, end = 0, gap_start, gap_end;
+
+    /* P1  550 MB at 24 KB */
+    extents[0].start = 6;
+    extents[0].end = extents[0].start + 550ull * J813_BLOCKS_PER_MB - 1u;
+    /* P2  230 GB at 550 MB */
+    extents[1].start = 550ull * J813_BLOCKS_PER_MB;
+    extents[1].end = extents[1].start + 230ull * J813_BLOCKS_PER_GB - 1u;
+    /* P3  3814 MB at 230 GB */
+    extents[2].start = 230ull * J813_BLOCKS_PER_GB;
+    extents[2].end = extents[2].start + 3814ull * J813_BLOCKS_PER_MB - 1u;
+    /* P4  5119 MB at 460 GB, reaching the end of the disk */
+    extents[3].start = 460ull * J813_BLOCKS_PER_GB;
+    extents[3].end = last_usable;
+
+    check(ntasi_ans_largest_free_run(extents, 4, first_usable, last_usable,
+                                     &start, &end),
+          "J813: a free run exists");
+    gap_start = extents[2].end + 1u;
+    gap_end = extents[3].start - 1u;
+    check(start == gap_start, "J813: free run starts after partition 3");
+    check(end == gap_end, "J813: free run ends before partition 4");
+    /* ~226 GB, which is what diskpart reported as free. */
+    check((end - start + 1u) / J813_BLOCKS_PER_GB >= 225ull &&
+              (end - start + 1u) / J813_BLOCKS_PER_GB <= 227ull,
+          "J813: free run is ~226 GB, matching diskpart");
+
+    /* The block the write test would pick must belong to nobody. */
+    check(!ntasi_ans_extent_intersects(extents, 4, start + 65536ull, 1),
+          "J813: write-test target intersects no partition");
+    /* ...and the partitions themselves must still read as occupied. */
+    check(ntasi_ans_extent_intersects(extents, 4, extents[1].start, 1),
+          "J813: partition 2 start reads as occupied");
+    check(ntasi_ans_extent_intersects(extents, 4, extents[3].end, 1),
+          "J813: partition 4 end reads as occupied");
+}
+
+static void test_largest_free_run_edge_cases(void)
+{
+    struct ntasi_ans_lba_extent extents[3];
+    uint64_t start = 0, end = 0;
+
+    /* Fully occupied: no run at all. */
+    extents[0].start = 10;
+    extents[0].end = 1000;
+    check(!ntasi_ans_largest_free_run(extents, 1, 10, 1000, &start, &end),
+          "fully occupied disk yields no free run");
+
+    /* Unordered and overlapping extents must not confuse the sweep. */
+    extents[0].start = 500;
+    extents[0].end = 600;
+    extents[1].start = 100;
+    extents[1].end = 200;
+    extents[2].start = 150; /* overlaps [1] */
+    extents[2].end = 250;
+    check(ntasi_ans_largest_free_run(extents, 3, 0, 2000, &start, &end),
+          "unordered overlapping extents still yield a run");
+    check(start == 601 && end == 2000,
+          "unordered overlapping extents: tail is the largest run");
+
+    /* The largest run is a middle gap, not the tail. */
+    extents[0].start = 0;
+    extents[0].end = 99;
+    extents[1].start = 1000;
+    extents[1].end = 1009;
+    extents[2].start = 1010;
+    extents[2].end = 1100;
+    check(ntasi_ans_largest_free_run(extents, 3, 0, 1200, &start, &end),
+          "middle-gap layout yields a run");
+    check(start == 100 && end == 999,
+          "middle gap is preferred over a smaller tail");
+
+    /* No extents at all: refuse, rather than claim the disk is empty. */
+    check(!ntasi_ans_largest_free_run(extents, 0, 0, 1000, &start, &end),
+          "zero extents refuses instead of claiming the disk is free");
+}
+
+static void test_extent_intersects(void)
+{
+    struct ntasi_ans_lba_extent extents[1];
+
+    extents[0].start = 100;
+    extents[0].end = 199;
+    check(!ntasi_ans_extent_intersects(extents, 1, 99, 1),
+          "block just below an extent does not intersect");
+    check(ntasi_ans_extent_intersects(extents, 1, 100, 1),
+          "first block of an extent intersects");
+    check(ntasi_ans_extent_intersects(extents, 1, 199, 1),
+          "last block of an extent intersects (end is inclusive)");
+    check(!ntasi_ans_extent_intersects(extents, 1, 200, 1),
+          "block just above an extent does not intersect");
+    /* A multi-block range that straddles the lower edge still intersects. */
+    check(ntasi_ans_extent_intersects(extents, 1, 98, 4),
+          "range straddling the lower edge intersects");
+    /* Zero blocks is unanswerable and must refuse. */
+    check(ntasi_ans_extent_intersects(extents, 1, 0, 0),
+          "zero-length range refuses rather than reporting no overlap");
+}
+
 int main(void)
 {
     test_sqe_layout();
@@ -1087,6 +1301,7 @@ int main(void)
     test_cmd_flush();
     test_cmd_rw();
     test_tcb_fill();
+    test_tcb_fill_no_data_command_has_no_direction();
     test_cqe_ready_and_code();
     test_cq_state_init();
     test_cq_advance();
@@ -1104,6 +1319,11 @@ int main(void)
     test_pmgr_layout_validation();
     test_pmgr_soc_layouts();
     test_pmgr_sequence_skips_absent_and_advisory();
+    test_pmgr_domain_is_active_matches_linux();
+    test_ans_hw_register_generations();
+    test_largest_free_run_on_the_real_j813_layout();
+    test_largest_free_run_edge_cases();
+    test_extent_intersects();
 
     printf("apple-nvme: ANS2 SQE/CQE/TCB + linear-SQ + NVMMU contract passed\n");
     return 0;

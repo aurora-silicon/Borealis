@@ -742,25 +742,41 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         next nvme_init() releases has always been reset since it stopped.
 
         The word is not in _CRS on this firmware (Mu publishes it as _DSD), so
-        the driver derives it from the compiled-in, hardware-confirmed T602x
-        pmgr_east address rather than going without."""
-        self.assertIn("NTASI_ANS_PMGR_T602X_EAST_BASE + "
-                      "NTASI_ANS_PMGR_OFFSET_ANS2", self.source)
+        the driver derives it from a compiled-in, hardware-confirmed pmgr block
+        address rather than going without.
+
+        UPDATED for the per-SoC layout table.  This asserted the T602x
+        constants inline, which was the design before T8142 arrived: the base
+        and the ANS2 offset are now looked up in
+        ntasi_ans_pmgr_soc_layouts[] via the ASC-aperture fingerprint, so the
+        same guards are checked against the table lookup instead.  The
+        guarantees are unchanged -- derived, never assumed; only on a
+        recognised SoC; only when _CRS gave nothing."""
+        self.assertIn("Adapter->PmgrSoc->block_base +\n"
+                      "            Adapter->PmgrSoc->offset"
+                      "[NTASI_ANS_PMGR_DOMAIN_ANS2]", self.source)
         # Only ever the ANS2 word, and only when _CRS gave nothing. The gate
         # chain is a single if/else-if ladder, so scoping to it is exact.
         chain = self.source[
             self.source.index("Adapter->Ans2DerivedPhysical =\n"):
             self.source.index("Adapter->PmgrAns2Derived = TRUE;")]
         self.assertIn("Adapter->PmgrResourcesPresent) {", chain)
-        # The pmgr_east base is T602x-specific and a DERIVED address has no
+        # A pmgr block base is SoC-specific and a DERIVED address has no
         # firmware value to validate against, so the ANS aperture firmware did
         # publish is used as the SoC fingerprint. Without this the driver would
-        # write 0x2902801a8 on a T600x, whose ANS lives at 0x38F400000.
-        self.assertIn("Adapter->AscAperturePhysical != NTASI_ANS_T602X_ASC_BASE",
-                      chain)
+        # write 0x2902801a8 on a T600x, whose ANS lives at 0x38F400000.  The
+        # fingerprint is now a table lookup that returns NULL for an unknown
+        # SoC, which is the same refusal expressed as data.
+        self.assertIn("ntasi_ans_pmgr_soc_for_asc_base("
+                      "Adapter->AscAperturePhysical)", self.source)
+        self.assertIn("Adapter->PmgrSoc == NULL", chain)
         core = (SOURCE.parent / "AppleNvmeCore.h").read_text(encoding="utf-8")
         self.assertIn("#define NTASI_ANS_T602X_ASC_BASE            "
                       "UINT64_C(0x347400000)", core)
+        # The second measured SoC must be reachable by the same lookup, or
+        # J813 silently falls back to "wrong-soc" and refuses to start.
+        self.assertIn("#define NTASI_ANS_T8142_ASC_BASE                  "
+                      "UINT64_C(0x481600000)", core)
         # Deriving it opens the PMGR-word gate, which is what makes the reset
         # reachable at all.
         derive = self.source.index("Adapter->PmgrAns2Derived = TRUE;")
@@ -795,14 +811,18 @@ class AppleNvmeBootContractTests(unittest.TestCase):
                        "ConfigInfo->AdapterInterfaceType",
                        "MmMapIoSpace(fallbackPhysical"):
             index = self.code.index(mapper, self.code.index(
-                "Adapter->PmgrPagePhysical = NTASI_ANS_PMGR_T602X_EAST_BASE;"))
+                "Adapter->PmgrPagePhysical = Adapter->PmgrSoc->block_base;"))
             self.assertIn("APPLE_NVME_PMGR_PAGE_SIZE",
                           self.code[index:index + 320], mapper)
-        # The offsets come from the domain table, not from a second copy.
-        self.assertIn("Adapter->PmgrPageBase + step->block_offset", self.code)
-        # And the resulting offset is verified rather than assumed.
-        self.assertIn("Adapter->PmgrAns2VaOffset == NTASI_ANS_PMGR_OFFSET_ANS2",
-                      self.code)
+        # The offsets come from the SELECTED SoC's row, not from a second copy.
+        self.assertIn("ULONGLONG offset = Adapter->PmgrSoc->offset"
+                      "[step->domain];", self.code)
+        self.assertIn("Adapter->PmgrPageBase + offset;", self.code)
+        # And the resulting offset is verified rather than assumed, against
+        # that same row -- 0x1a8 on T602x, 0x300 on T8142.
+        self.assertIn("Adapter->PmgrAns2VaOffset ==\n"
+                      "                Adapter->PmgrSoc->offset"
+                      "[NTASI_ANS_PMGR_DOMAIN_ANS2]", self.code)
         self.assertIn("APPLE_NVME_PMGR_DERIVE_VA_OFFSET_OK", self.code)
         # One mapping backs all four pointers, so it is released exactly once.
         unmap = self.code[self.code.index("UnmapResources("):]
@@ -1055,6 +1075,40 @@ class AppleNvmeBootContractTests(unittest.TestCase):
                 re.DOTALL,
             ),
         )
+
+    def test_pmgr_preflight_gate_is_not_relaxed_by_the_soc_policy(self):
+        """The MMIO gate must keep demanding that every domain that EXISTS
+        reads ACTIVE, including ones the power-on sequence skipped as ADVISORY.
+
+        Making this gate agree with the power-on sequence -- which skips
+        everything that is not REQUIRED -- is the obvious-looking fix, and it
+        was MEASURED wrong on J813 2026-08-14: the start continued into ESR
+        0x92000410 (EC=0x24 DABORT_LOWER) at FAR 0x485cc1210 and then an
+        SError, and killed the boot.
+
+        (What that abort actually was is now known, and it is not an unpowered
+        domain: T8142 deleted the ANS2 registers SampleAnsProbe reads.  The
+        gate was coincidentally stopping the driver short of them.  That does
+        not license widening it -- an ADVISORY domain still has a real
+        register and must still satisfy the predicate.)
+
+        ABSENT is the one legitimate exception and is covered separately by
+        T8142SecureNvmeBarContractTests: a domain the SoC does not have has no
+        register at all, so requiring it to read ACTIVE is unsatisfiable
+        rather than safe.
+        """
+        marker = self.source.index("PMGR pre-flight REFUSES the MMIO gate")
+        gate = self.source[marker - 3500:marker]
+        # The gate may consult the policy ONLY to recognise a nonexistent
+        # domain.  Any comparison against REQUIRED or ADVISORY is the
+        # disproven change coming back.
+        self.assertNotIn("!= NTASI_ANS_PMGR_POLICY_REQUIRED", gate)
+        self.assertNotIn("NTASI_ANS_PMGR_POLICY_ADVISORY", gate)
+        for use in re.findall(r"PmgrSoc->policy\[index\]\s*[!=]=\s*(\w+)", gate):
+            self.assertEqual(
+                use, "NTASI_ANS_PMGR_POLICY_ABSENT",
+                "the gate may only skip ABSENT domains",
+            )
 
     def test_bringup_diagnostics_use_error_level_dbgprintex(self):
         """Component masks read 0 on this hardware and Kd_WIN2000_Mask
@@ -1368,6 +1422,117 @@ class AppleNvmeBootContractTests(unittest.TestCase):
         core = (SOURCE.parents[1] /
                 "AppleRtkit/AppleRtkitRuntimeCore.c").read_text(encoding="utf-8")
         self.assertNotIn("NTASI_ASC_CPU_STATUS", core)
+
+
+class T8142SecureNvmeBarContractTests(unittest.TestCase):
+    """The T8142 aperture split must agree in all three places that encode it.
+
+    T8142 moved the standard NVMe register file out of the ANS aperture into a
+    separate secure BAR (ADT /arm-io/ans reg[9], flagged by the zero-length
+    property `nvme-secure-bar`).  Three independent files have to agree about
+    that or the driver reads plausible rubbish instead of registers:
+
+      * m1n1            -- nvme_ctrl_base, the working reference
+      * Mu AcpiPlatform -- publishes it as _CRS range 3
+      * AppleNvme       -- maps range 3 and routes the standard offsets to it
+
+    Disagreement is silent on hardware, which is exactly why it is pinned here.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.source = SOURCE.read_text(encoding="utf-8")
+        cls.header = (REPO / "drivers" / "AppleNvme" / "AppleNvme.h").read_text(
+            encoding="utf-8")
+        mu = (
+            REPO.parent / "mu" / "Silicon" / "Apple" / "AppleSiliconPkg"
+            / "Drivers" / "AcpiPlatformDxe" / "AcpiPlatform.c"
+        )
+        cls.mu_available = mu.is_file()
+        cls.mu = mu.read_text(encoding="utf-8") if cls.mu_available else ""
+
+    def test_firmware_publishes_the_secure_bar_from_adt_reg_9(self):
+        if not self.mu_available:
+            self.skipTest("Mu tree is not checked out next to AuroraSilicon")
+        # Gated on the marker property, sourced from reg[9] -- the same index
+        # m1n1 (src/nvme.c) and AppleNANDStorageDxe already use.
+        self.assertIn('dt_node_prop (AnsNode, "nvme-secure-bar"', self.mu)
+        self.assertIn(
+            "dt_node_reg (AnsNode, 9, &NvmeStandardBase, &NvmeStandardSize)",
+            self.mu,
+        )
+        # Published only where the SoC has one, so pre-T8142 _CRS is unchanged.
+        self.assertIn("if (NvmeStandardSize != 0) {", self.mu)
+        # It must be EMITTED after the SART resource, or range 3 is not range
+        # 3.  Anchor on the emission guard, not on the first mention of the
+        # variable -- it is also read (from reg[9]) earlier in the function.
+        self.assertLess(
+            self.mu.index("AppleAnsAddMemoryResource (CrsNode, SartBase"),
+            self.mu.index("if (NvmeStandardSize != 0) {"),
+            "the secure BAR must be emitted after SART to land at index 3",
+        )
+
+    def test_driver_maps_range_three_and_requires_it_on_t8142(self):
+        self.assertIn("Adapter->NvmeCtrlBase = StorPortGetDeviceBase(", self.source)
+        self.assertIn("ranges[3].RangeStart", self.source)
+        # A T8142 that did not get the range must refuse, not fall back: the
+        # ANS aperture answers those offsets with other registers rather than
+        # faulting, so a fallback would look like success.
+        refusal = self.source.index("FATAL T8142 without the secure NVMe BAR")
+        binding = self.source.index("Adapter->NvmeHw = &ntasi_ans_hw_t8142;")
+        self.assertLess(binding, refusal)
+        self.assertIn("return FALSE;", self.source[refusal:refusal + 900])
+
+    def test_aperture_routing_matches_mu(self):
+        # Standard file at or below the last doorbell, plus the T8142 secure
+        # I/O queue window -- byte-for-byte the rule in Mu's NvmeRead32.
+        routing = self.source[
+            self.source.index("NvmeApertureFor("):
+            self.source.index("NvmeRead32(void *Opaque")
+        ]
+        self.assertIn("Offset <= NTASI_ANS_REG_DB_IOCQ", routing)
+        self.assertIn("secure_io_queue_registers", routing)
+        self.assertIn("NTASI_ANS_REG_T8142_IOSQ_ADDR", routing)
+        self.assertIn("NTASI_ANS_REG_T8142_IOQA", routing)
+        # BOOT_STATUS and the NVMMU block did NOT move; they must not be
+        # routed to the secure BAR by a too-wide range test.
+        self.assertNotIn("NTASI_ANS_REG_BOOT_STATUS", routing)
+        self.assertNotIn("NTASI_ANS_REG_NVMMU", routing)
+
+    def test_preflight_gate_skips_absent_domains_but_nothing_else(self):
+        """ABSENT is skipped; ADVISORY is NOT.  The difference is the bug.
+
+        Fixing the auto-PM predicate moved the J813 refusal from domain 2
+        (APCIE_ST_SYS, ADVISORY) to domain 3 (APCIE_ST1_SYS, which T8142 does
+        not have) -- a register that does not exist cannot read ACTIVE.  But
+        skipping every non-REQUIRED domain was measured wrong the same day, so
+        the gate must distinguish the two.
+        """
+        source = SOURCE.read_text(encoding="utf-8")
+        marker = source.index("PMGR pre-flight REFUSES the MMIO gate")
+        gate = source[marker - 3500:marker]
+        self.assertIn("NTASI_ANS_PMGR_POLICY_ABSENT", gate)
+        # The disproven form must not come back in any spelling.
+        self.assertNotIn("!= NTASI_ANS_PMGR_POLICY_REQUIRED", gate)
+        self.assertNotIn("NTASI_ANS_PMGR_POLICY_ADVISORY", gate)
+
+    def test_probe_never_reads_registers_this_soc_deleted(self):
+        """Guards the exact read that took the boot down on 2026-08-14."""
+        probe = self.source[
+            self.source.index("SampleAnsProbe("):
+            self.source.index("AnsProbeEffectMask(")
+        ]
+        for register, flag in (
+            ("NTASI_ANS_REG_LINEAR_SQ_CTRL", "linear_sq_ctrl_present"),
+            ("NTASI_ANS_REG_UNKNOWN_CTRL", "prp_null_check_ctrl_present"),
+            ("NTASI_ANS_REG_MAX_PEND_CMDS", "max_pend_cmds_ctrl_present"),
+        ):
+            self.assertIn(register, probe)
+            guard = probe.index("Adapter->NvmeHw->" + flag)
+            self.assertLess(
+                guard, probe.index(register),
+                f"{register} must be read only behind {flag}",
+            )
 
 
 if __name__ == "__main__":

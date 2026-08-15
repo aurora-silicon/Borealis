@@ -16,6 +16,14 @@
 #define APPLE_NVME_MAILBOX_OFFSET       0x8000u
 #define APPLE_NVME_MAILBOX_REQUIRED     0x8840u
 #define APPLE_NVME_NVME_REQUIRED        0x28124u
+/*
+ * T8142 secure NVMe BAR: the standard register file plus the +0x1200..+0x1213
+ * I/O queue admission window.  The ADT publishes 0x10000; require only what
+ * is actually addressed, so a firmware that trims the range still binds.
+ */
+#define APPLE_NVME_NVME_CTRL_REQUIRED   0x1214u
+/* A GPT declares 128 entries in practice; the walk is bounded to that. */
+#define APPLE_NVME_GPT_MAX_TRACKED_PARTITIONS 128u
 #define APPLE_NVME_SART_V02_REQUIRED    0x80u
 #define APPLE_NVME_SART_V3_REQUIRED     0xc0u
 #define APPLE_NVME_PMGR_RESET_REQUIRED  0x4u
@@ -108,12 +116,21 @@ typedef struct _APPLE_NVME_ADAPTER {
     PUCHAR CpuBase;
     PUCHAR MailboxBase;
     PUCHAR NvmeBase;
+    /*
+     * T8142's separate secure BAR for the standard NVMe register file.  NULL
+     * on every SoC that does not publish one, and on those NvmeApertureFor()
+     * falls back to NvmeBase -- which is the same aliasing m1n1 does with
+     * `nvme_ctrl_base = nvme_base` when `nvme-secure-bar` is absent.
+     */
+    PUCHAR NvmeCtrlBase;
     PUCHAR SartBase;
     PUCHAR PmgrPowerBase[APPLE_NVME_PMGR_DOMAIN_COUNT];
     /* Physical addresses, retained so bring-up can validate them pre-write. */
     ULONGLONG PmgrPowerPhysical[APPLE_NVME_PMGR_DOMAIN_COUNT];
+    ULONGLONG NvmeCtrlAperturePhysical;
     ULONG CpuLength;
     ULONG NvmeLength;
+    ULONG NvmeCtrlLength;
     ULONG SartLength;
     ULONG PmgrPowerLength[APPLE_NVME_PMGR_DOMAIN_COUNT];
     enum apple_nvme_profile Profile;
@@ -152,6 +169,33 @@ typedef struct _APPLE_NVME_ADAPTER {
     BOOLEAN HardwareReady;
     BOOLEAN Fatal;
     BOOLEAN Stopping;
+    /*
+     * Diagnostics.  ScsiTraceCount bounds the per-request telemetry emitted
+     * from the completion path; ReadProbeBuffer is the landing area for the
+     * LBA 0/1 read that proves the I/O queue moves data (see ProbeMediaRead).
+     * One logical block, sized for the 4096-byte namespace this SoC reports.
+     */
+    ULONG ScsiTraceCount;
+    /*
+     * Every partition extent read out of the GPT, kept so the write test can
+     * (a) find the largest free RUN rather than assuming free space is at the
+     * end -- measured 2026-08-14, J813's 226 GB of free space is a gap in the
+     * middle, between partition 3 and a partition 4 that reaches the last
+     * block -- and (b) re-assert, right before writing, that the chosen block
+     * intersects none of them.  Storing them avoids re-reading the entry array
+     * into a buffer the test has already reused.
+     */
+    struct ntasi_ans_lba_extent
+        GptExtents[APPLE_NVME_GPT_MAX_TRACKED_PARTITIONS];
+    ULONG GptExtentCount;
+    UCHAR ReadProbeBuffer[4096];
+    /*
+     * Holds the target block's ORIGINAL contents across the bounded write test
+     * so they can be put back.  Separate from ReadProbeBuffer on purpose: the
+     * verify step zeroes and reuses that one, and sharing would destroy the
+     * only copy of what was on the disk.
+     */
+    UCHAR WriteProbeBuffer[4096];
     /*
      * MMIO-safety gates.  On this SoC a load from a power-gated block does not
      * return a value -- it stalls the fabric with no bugcheck and no further

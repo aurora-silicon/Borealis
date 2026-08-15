@@ -138,6 +138,38 @@
 #define NTASI_ANS_PMGR_TARGET_MASK  0xfu
 #define NTASI_ANS_PMGR_TARGET_ACTIVE 0xfu
 
+/*
+ * "Is this domain usable?", the way the hardware's own OS answers it.
+ *
+ * PS_ACTUAL == ACTIVE is NOT the whole predicate.  A domain under hardware
+ * auto power management sits at whatever PS_AUTO says while idle and is
+ * raised on demand, so it can read PS_ACTUAL=0 while being perfectly alive.
+ * Linux states this outright in
+ * drivers/pmdomain/apple/pmgr-pwrstate.c:apple_pmgr_ps_is_active():
+ *
+ *   "We consider domains as active if they are actually on, or if they have
+ *    auto-PM enabled and the intended target is on."
+ *
+ * MEASURED on J813 2026-08-14: APCIE_SYS_ST @0x380700520 reads 0x1000030F --
+ * AUTO_ENABLE=1, PS_AUTO=0, PS_TARGET=0xF, PS_ACTUAL=0.  Under the narrow
+ * predicate the pre-flight called that domain dead and ACPI\NTAS2003 came up
+ * CM_PROB_FAILED_START; under this one it is active, which is also what Mu's
+ * own ANS DXE proves by completing NVMe bring-up with the word in that state.
+ *
+ * This stays FAIL-CLOSED for a genuinely powered-off domain: PS_TARGET=0xF
+ * alone is not enough, AUTO_ENABLE must be set with it.  It is deliberately
+ * NOT the same thing as skipping non-REQUIRED domains, which was tried on
+ * 2026-08-14 and measured wrong.
+ */
+static inline bool ntasi_ans_pmgr_domain_is_active(uint32_t word)
+{
+    if ((word & NTASI_ANS_PMGR_ACTUAL_MASK) == NTASI_ANS_PMGR_ACTUAL_ACTIVE)
+        return true;
+    return (word & NTASI_ANS_PMGR_TARGET_MASK) ==
+               NTASI_ANS_PMGR_TARGET_ACTIVE &&
+           (word & NTASI_ANS_PMGR_AUTO_ENABLE) != 0;
+}
+
 enum ntasi_ans_pmgr_reset_status {
     NTASI_ANS_PMGR_RESET_OK = 0,
     NTASI_ANS_PMGR_RESET_ERR_ARGUMENT = -1,
@@ -270,9 +302,19 @@ enum ntasi_ans_pmgr_domain_id {
  * only three of the four ANS domain names here (the "ANS2"/"APCIE_ST_SYS"
  * spellings do not exist; "ANS"/"APCIE_SYS_ST" do).
  *
- * APCIE_SYS_ST IS DELIBERATELY NOT REQUIRED.  It reads PS_ACTUAL 0 with
- * PS_TARGET already 0xF, so a power-on write would set the target it already
- * has and then poll to a timeout.  It is not a missing bring-up step: Mu's
+ * APCIE_SYS_ST IS DELIBERATELY NOT REQUIRED -- and the reason first written
+ * here was wrong, so it is corrected rather than propagated.  It said "a
+ * power-on write would set the target it already has and then poll to a
+ * timeout".  It would not: ntasi_ans_pmgr_power_on_value() also CLEARS
+ * AUTO_ENABLE, exactly as m1n1's pmgr_set_mode() and Linux's
+ * apple_pmgr_ps_set() do, and bit 28 is the bit that is set in 0x1000030F.
+ * The write is not a no-op; it would take a domain the hardware is managing
+ * automatically and pin it under software control for no reason.
+ *
+ * The correct reason to leave it alone: 0x1000030F is AUTO_ENABLE=1 with
+ * PS_TARGET=0xF, which Linux's apple_pmgr_ps_is_active() counts as ACTIVE.
+ * The domain is alive, under hardware auto power management, and wants no
+ * bring-up at all.  It is not a missing bring-up step: Mu's
  * own AppleANS DXE completes every stage and reports "namespace 1 ready:
  * 122138133 blocks x 4096 bytes" with this domain in exactly that state, on
  * the same boot the values above were captured.  So it is ADVISORY -- read,
@@ -442,10 +484,42 @@ struct ntasi_ans_hw {
     uint32_t max_queue_depth;
     uint32_t admin_queue_depth;
     uint32_t io_command_stride;
+    /*
+     * WHICH ANS2-ERA REGISTERS THIS GENERATION STILL HAS.
+     *
+     * These are not tuning knobs -- touching an absent one is a fabric error,
+     * not a no-op.  T8142 deleted three of them, and reading them is what
+     * produced "ESR 0x92000410 EC=0x24 DABORT_LOWER, FAR 0x485cc1210" plus an
+     * SError on J813 2026-08-14.  m1n1 src/nvme.c:714-722 records the same
+     * for +0x24908 ("raises an asynchronous external abort ... L2C error
+     * address ...e4908").  Mirrors the flags Mu's AppleNANDStorageDxe copy of
+     * this core already carries.
+     */
+    /* +0x24908 LINEAR_SQ_CTRL.  Absent on T8142; reads AND writes abort. */
+    bool linear_sq_ctrl_present;
+    /* +0x24008 PRP-null-check control.  Absent on T8142. */
+    bool prp_null_check_ctrl_present;
+    /* +0x1210 as the legacy MAX_PEND_CMDS pending-count control. */
+    bool max_pend_cmds_ctrl_present;
+    /*
+     * T8142 instead admits its linear I/O queues through the secure NVMe BAR
+     * at +0x1200..+0x1210 (IOQA +0x1210, IOCQ +0x1208/+0x120c, IOSQ
+     * +0x1200/+0x1204, in that order, each followed by dsb sy).
+     */
+    bool secure_io_queue_registers;
 };
+
+/* T8142 secure I/O queue registration window (SPTM order, m1n1
+ * nvme_t8142_register_io_queues()).  IOQA shares +0x1210 with the register
+ * the older generations called MAX_PEND_CMDS; they are not the same thing and
+ * they are never both present. */
+#define NTASI_ANS_REG_T8142_IOSQ_ADDR 0x1200u
+#define NTASI_ANS_REG_T8142_IOCQ_ADDR 0x1208u
+#define NTASI_ANS_REG_T8142_IOQA      0x1210u
 
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8015;
 extern const struct ntasi_ans_hw ntasi_ans_hw_t8103;
+extern const struct ntasi_ans_hw ntasi_ans_hw_t8142;
 
 /* ------------------------------------------------------------------ */
 /* Queue entry layouts (nvme.c:68-106, 119-121)                        */
@@ -689,5 +763,38 @@ uint16_t ntasi_ans_cqe_code(uint16_t cqe_status);
  * flip phase (nvme.c:264-268).
  */
 void ntasi_ans_cq_advance(struct ntasi_ans_cq_state *st, uint32_t slots);
+
+/* ------------------------------------------------------------------ */
+/* Free-space arithmetic for the bounded write test                     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * These live in the host-testable core precisely because of what depends on
+ * them: they choose which block of a real, in-use disk a write test is allowed
+ * to touch.  That decision must be verifiable on the host against a recorded
+ * partition layout, not only observable after the fact on hardware.
+ */
+struct ntasi_ans_lba_extent {
+    uint64_t start;
+    uint64_t end; /* inclusive, as GPT records it */
+};
+
+/*
+ * Largest run of blocks in [first_usable, last_usable] covered by no extent.
+ * Returns false when there is no such run.  Extents may be unordered and may
+ * overlap; nothing about their ordering is trusted.
+ */
+bool ntasi_ans_largest_free_run(const struct ntasi_ans_lba_extent *extents,
+                                uint32_t count,
+                                uint64_t first_usable,
+                                uint64_t last_usable,
+                                uint64_t *run_start,
+                                uint64_t *run_end);
+
+/* True when [lba, lba + blocks) touches any extent.  blocks must be >= 1. */
+bool ntasi_ans_extent_intersects(const struct ntasi_ans_lba_extent *extents,
+                                 uint32_t count,
+                                 uint64_t lba,
+                                 uint64_t blocks);
 
 #endif /* NTASI_APPLE_NVME_H */

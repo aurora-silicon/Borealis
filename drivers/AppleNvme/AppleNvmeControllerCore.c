@@ -474,14 +474,25 @@ int ntasi_ans_controller_start_variant(
         if (fault_injected(controller, NTASI_ANS_OPERATION_MMIO_WRITE,
                            NTASI_ANS_REG_LINEAR_SQ_CTRL))
             return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
-        value = read32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL);
-        write32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL,
-                value | NTASI_ANS_LINEAR_SQ_EN);
-        value = read32(controller, NTASI_ANS_REG_UNKNOWN_CTRL);
-        write32(controller, NTASI_ANS_REG_UNKNOWN_CTRL,
-                value & ~NTASI_ANS_UNKCTRL_PRP_NULL_CHECK);
-        write32(controller, NTASI_ANS_REG_MAX_PEND_CMDS,
-                ntasi_ans_max_pend_cmds(slots));
+        /*
+         * "linear" no longer implies "has the ANS2 control registers".
+         * T8142 is linear-NVMMU only and has none of the three below; they
+         * are fabric errors there, not writes that get ignored.  See the
+         * flags on struct ntasi_ans_hw.
+         */
+        if (hw->linear_sq_ctrl_present) {
+            value = read32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL);
+            write32(controller, NTASI_ANS_REG_LINEAR_SQ_CTRL,
+                    value | NTASI_ANS_LINEAR_SQ_EN);
+        }
+        if (hw->prp_null_check_ctrl_present) {
+            value = read32(controller, NTASI_ANS_REG_UNKNOWN_CTRL);
+            write32(controller, NTASI_ANS_REG_UNKNOWN_CTRL,
+                    value & ~NTASI_ANS_UNKCTRL_PRP_NULL_CHECK);
+        }
+        if (hw->max_pend_cmds_ctrl_present)
+            write32(controller, NTASI_ANS_REG_MAX_PEND_CMDS,
+                    ntasi_ans_max_pend_cmds(slots));
         write32(controller, NTASI_ANS_REG_NVMMU_NUM,
                 ntasi_ans_nvmmu_num(slots));
     }
@@ -517,6 +528,41 @@ int ntasi_ans_controller_start_variant(
                       admin->tcbs_dma);
         write64_lo_hi(controller, NTASI_ANS_REG_NVMMU_IOSQ_BASE,
                       io->tcbs_dma);
+        if (hw->secure_io_queue_registers) {
+            /*
+             * T8142 admits the linear I/O queues through the secure NVMe BAR
+             * instead of the ANS2 LINEAR_SQ controls, in this exact order:
+             * geometry, then completion queue, then submission queue.
+             *
+             * The controller WILL accept the standard Create CQ/SQ admin
+             * commands without these, and then fail its first host I/O SQ
+             * fetch with a DECERR -- so a missing write here does not show up
+             * until data actually moves.  m1n1's
+             * nvme_t8142_register_io_queues() is the working reference;
+             * preserve its low-dword / barrier / high-dword ordering, because
+             * a single 64-bit store is not equivalent at this aperture.
+             */
+            controller->last_substage =
+                NTASI_ANS_SUBSTAGE_SECURE_IO_QUEUE_PROGRAM;
+            if (fault_injected(controller, NTASI_ANS_OPERATION_MMIO_WRITE,
+                               NTASI_ANS_REG_T8142_IOQA))
+                return NTASI_ANS_CONTROLLER_ERR_FAULT_INJECTED;
+            write32(controller, NTASI_ANS_REG_T8142_IOQA,
+                    ntasi_ans_aqa(slots));
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_T8142_IOCQ_ADDR,
+                    (uint32_t)io->completions_dma);
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_T8142_IOCQ_ADDR + 4u,
+                    (uint32_t)(io->completions_dma >> 32));
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_T8142_IOSQ_ADDR,
+                    (uint32_t)io->commands_dma);
+            dma_write_barrier(controller);
+            write32(controller, NTASI_ANS_REG_T8142_IOSQ_ADDR + 4u,
+                    (uint32_t)(io->commands_dma >> 32));
+            dma_write_barrier(controller);
+        }
     }
 
     /*

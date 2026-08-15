@@ -13,6 +13,13 @@ readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 out=${OUT_DIR:-$project_dir/build/apple-nvme}
 readonly_validation=${NTASI_APPLE_NVME_READONLY_VALIDATION:-0}
 internal_boot=${NTASI_APPLE_NVME_INTERNAL_BOOT:-0}
+# The one-shot bounded write test.  OFF unless asked for explicitly, and
+# deliberately independent of the SCSI read-only lock so the two can be combined:
+# READONLY_VALIDATION=1 keeps Windows and Setup unable to write ANYTHING, while
+# WRITE_PROBE=1 lets the driver's own self-test write a few blocks that it has
+# proven, from the live GPT, to lie outside every partition.  That pairing is
+# the most contained way to exercise the write path on a disk holding real data.
+write_probe=${NTASI_APPLE_NVME_WRITE_PROBE:-0}
 driver=$project_dir/drivers/AppleNvme
 dart=$project_dir/drivers/AppleDart
 rtkit=$project_dir/drivers/AppleRtkit
@@ -34,6 +41,10 @@ done
 }
 [[ $internal_boot == 0 || $internal_boot == 1 ]] || {
     print -u2 'NTASI_APPLE_NVME_INTERNAL_BOOT must be 0 or 1'
+    exit 2
+}
+[[ $write_probe == 0 || $write_probe == 1 ]] || {
+    print -u2 'NTASI_APPLE_NVME_WRITE_PROBE must be 0 or 1'
     exit 2
 }
 if (( readonly_validation && internal_boot )); then
@@ -89,6 +100,10 @@ else
     build_mode=standard
     sart3_start_type=3
 fi
+if (( write_probe )); then
+    flags+=(/DNTASI_APPLE_NVME_WRITE_PROBE=1)
+    build_mode="$build_mode+write-probe"
+fi
 sources=(
     "$driver/AppleNvme.c"
     "$driver/AppleNvmeCore.c"
@@ -137,6 +152,7 @@ fi
     print "mode=$build_mode"
     print "require_read_only=$readonly_validation"
     print "binary_marker=NTASI_APPLE_NVME_READONLY_REQUIRED=$readonly_validation"
+    print "write_probe=$write_probe"
     if (( internal_boot )); then
         print 'internal_boot=1'
         print 'sart3_start_type=0'

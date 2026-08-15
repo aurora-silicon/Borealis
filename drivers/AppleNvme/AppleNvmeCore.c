@@ -6,6 +6,10 @@ const struct ntasi_ans_hw ntasi_ans_hw_t8015 = {
     .max_queue_depth = 16,
     .admin_queue_depth = 16,
     .io_command_stride = 128,
+    .linear_sq_ctrl_present = false,
+    .prp_null_check_ctrl_present = false,
+    .max_pend_cmds_ctrl_present = false,
+    .secure_io_queue_registers = false,
 };
 
 const struct ntasi_ans_hw ntasi_ans_hw_t8103 = {
@@ -13,6 +17,27 @@ const struct ntasi_ans_hw ntasi_ans_hw_t8103 = {
     .max_queue_depth = 64,
     .admin_queue_depth = 2,
     .io_command_stride = NTASI_ANS_SQE_SIZE,
+    .linear_sq_ctrl_present = true,
+    .prp_null_check_ctrl_present = true,
+    .max_pend_cmds_ctrl_present = true,
+    .secure_io_queue_registers = false,
+};
+
+/*
+ * T8142 (M5).  Same submission model as T8103 -- linear NVMMU is the only
+ * contract this generation has -- but the ANS2-era control registers are
+ * gone.  Byte-for-byte the flags Mu's AppleNANDStorageDxe uses, which is the
+ * code that demonstrably reads this SSD on J813.
+ */
+const struct ntasi_ans_hw ntasi_ans_hw_t8142 = {
+    .submission_mode = NTASI_ANS_SUBMISSION_LINEAR_NVMMU,
+    .max_queue_depth = 64,
+    .admin_queue_depth = 2,
+    .io_command_stride = NTASI_ANS_SQE_SIZE,
+    .linear_sq_ctrl_present = false,
+    .prp_null_check_ctrl_present = false,
+    .max_pend_cmds_ctrl_present = false,
+    .secure_io_queue_registers = true,
 };
 
 uint32_t ntasi_ans_pmgr_power_on_value(uint32_t current)
@@ -486,10 +511,27 @@ void ntasi_ans_tcb_fill(struct ntasi_ans_tcb *tcb,
                         const struct ntasi_ans_sqe *sqe,
                         enum ntasi_ans_dma_direction direction)
 {
-    /* Linux apple.c:826-837. */
+    /* Linux apple.c:826-837, and m1n1 nvme.c:406-418. */
     *tcb = (struct ntasi_ans_tcb){0};
     tcb->opcode = sqe->opcode;
-    tcb->dma_flags = (uint8_t)direction;
+    /*
+     * A COMMAND THAT MOVES NO DATA MUST DECLARE NO DIRECTION.
+     *
+     * MEASURED 2026-08-14 on J813: with dma_flags set unconditionally from
+     * `direction`, every command carrying a buffer worked -- 47 READ10, plus
+     * READ_CAPACITY, INQUIRY, SERVICE_ACTION16 -- and FLUSH, the only command
+     * with no buffer, came back an error.  ProcessScsi turned that into sense
+     * HARDWARE_ERROR/0x44 on SYNCHRONIZE CACHE and Windows Setup died at 45%
+     * with 0x8007045D ERROR_IO_DEVICE out of FileStream::Flush.  Every FUA
+     * write flushes too, so this was not confined to explicit flushes.
+     *
+     * The NVMMU was being handed a transfer descriptor that claimed a DMA
+     * direction while pointing at PRP 0.  m1n1 gets this right and its
+     * nvme_flush() succeeds on this exact controller -- verified live over the
+     * proxy before this was written, which is also what ruled out the
+     * hypothesis that Apple's ANS simply does not implement FLUSH.
+     */
+    tcb->dma_flags = sqe->prp1 != 0 ? (uint8_t)direction : 0u;
     tcb->command_id = sqe->tag;
     tcb->length = (uint16_t)sqe->cdw12;
     tcb->prp1 = sqe->prp1;
@@ -569,4 +611,92 @@ void ntasi_ans_cq_advance(struct ntasi_ans_cq_state *st, uint32_t slots)
         st->head = 0;
         st->phase ^= 1u;
     }
+}
+
+bool ntasi_ans_extent_intersects(const struct ntasi_ans_lba_extent *extents,
+                                 uint32_t count,
+                                 uint64_t lba,
+                                 uint64_t blocks)
+{
+    uint32_t index;
+
+    if (extents == NULL || blocks == 0u)
+        return true; /* Unanswerable, so refuse rather than allow. */
+    for (index = 0; index < count; ++index) {
+        if (lba + blocks - 1u >= extents[index].start &&
+            lba <= extents[index].end)
+            return true;
+    }
+    return false;
+}
+
+bool ntasi_ans_largest_free_run(const struct ntasi_ans_lba_extent *extents,
+                                uint32_t count,
+                                uint64_t first_usable,
+                                uint64_t last_usable,
+                                uint64_t *run_start,
+                                uint64_t *run_end)
+{
+    uint64_t cursor = first_usable;
+    uint64_t best_start = 0;
+    uint64_t best_len = 0;
+    uint32_t step;
+
+    if (run_start == NULL || run_end == NULL)
+        return false;
+    *run_start = 0;
+    *run_end = 0;
+    /*
+     * count == 0 refuses rather than reporting the whole range free.  Read
+     * literally, "no partitions" does mean "all free" -- but the only caller
+     * uses this to pick a block to WRITE on a disk holding a live OS, and a
+     * partition walk that produced nothing is far more likely to be a failed
+     * walk than an empty disk.  Refusing is the answer that cannot destroy
+     * anything.
+     */
+    if (extents == NULL || count == 0u || last_usable <= first_usable)
+        return false;
+
+    /*
+     * Sweep a cursor forward, each round jumping to the next extent that could
+     * still block it.  Bounded by count + 1 rounds and the cursor only ever
+     * increases, so an unordered or self-overlapping table cannot spin here.
+     */
+    for (step = 0; step <= count; ++step) {
+        uint64_t next_start = last_usable + 1u;
+        uint64_t next_end = 0;
+        uint32_t index;
+        bool found = false;
+
+        for (index = 0; index < count; ++index) {
+            if (extents[index].end < cursor)
+                continue;
+            if (!found || extents[index].start < next_start) {
+                next_start = extents[index].start;
+                next_end = extents[index].end;
+                found = true;
+            }
+        }
+        if (!found)
+            next_start = last_usable + 1u;
+        if (next_start > cursor) {
+            uint64_t stop = next_start - 1u > last_usable ? last_usable :
+                                                            next_start - 1u;
+
+            if (stop >= cursor && (stop - cursor + 1u) > best_len) {
+                best_len = stop - cursor + 1u;
+                best_start = cursor;
+            }
+        }
+        if (!found || next_start > last_usable)
+            break;
+        cursor = next_end >= cursor ? next_end + 1u : cursor + 1u;
+        if (cursor > last_usable)
+            break;
+    }
+    if (best_len == 0u)
+        return false;
+    *run_start = best_start;
+    *run_end = best_start + best_len - 1u;
+    return true;
 }

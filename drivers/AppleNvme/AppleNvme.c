@@ -48,6 +48,211 @@
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,                     \
                "AppleNvme: " _format, __VA_ARGS__)
 
+/*
+ * Progress channel to the hypervisor, for boots where ANS_LOG cannot be read.
+ *
+ * MEASURED on J813 2026-08-14: ANS_LOG produced nothing at all even with
+ * "Debug Print Filter\IHVDRIVER=1" seeded and Kd_IHVDRIVER_Mask confirmed 1 on
+ * the live guest, because that WinPE boots with KdDebuggerEnabled=0 and
+ * KdPitchDebugger=1 -- DbgPrintEx short-circuits before the filter is ever
+ * consulted, so nt!KdPrintCircularBuffer stays empty.  The filter mask is
+ * necessary but NOT sufficient; the BCD must also enable the debugger, and
+ * doing that here would point KDCOM at a UART m1n1 owns.
+ *
+ * The other readouts fail for structural reasons, not fixable ones: the
+ * StartTelemetry record is published to the registry and nothing on the host
+ * can read a guest hive, and a physical-page drop like AppleMtpHid's would
+ * need its own firmware carveout (that page is the tail of MTP's).
+ *
+ * So reuse the channel that already works and needs neither: m1n1's leaf-SMC
+ * handler (hv_exc.c, HV_TIMER_REFLECT_CALL_PROGRESS) prints x2 straight into
+ * the boot log.  It needs no symbols, no debugger, no module list and no
+ * registry, and it is the SAME handler and magic the AIC HAL extension uses,
+ * so no m1n1 change is required -- which keeps the WinPE image the only
+ * variable that changes between boots.
+ *
+ * Unrecognised leaf SMCs are ignored by the hypervisor, and every boot of this
+ * driver runs under m1n1.  Compile it out with -DNTASI_ANS_HV_PROGRESS=0.
+ */
+#ifndef NTASI_ANS_HV_PROGRESS
+#define NTASI_ANS_HV_PROGRESS 1
+#endif
+
+#define ANS_HV_CALL_MAGIC    UINT64_C(0x4e54414943) /* "NTAIC" */
+#define ANS_HV_CALL_PROGRESS UINT64_C(0x103)
+/* Tags our records so AIC HAL steps (small integers) can never be confused
+ * with them, and keeps the packed value positive in m1n1's signed %ld. */
+#define ANS_HV_TAG           UINT64_C(0x5A5A)
+#define ANS_HV_KIND_ENTRY    1u /* DriverEntry ran */
+#define ANS_HV_KIND_FIND     2u /* HwFindAdapter entry; status = range count */
+#define ANS_HV_KIND_STAGE    3u /* CaptureStartTelemetry: stage + status */
+#define ANS_HV_KIND_RESULT   4u /* HwFindAdapter return code */
+#define ANS_HV_KIND_SOC      5u /* stage=matched?, status=ASC base low 32 */
+#define ANS_HV_KIND_POLICY   6u /* status = policy byte per domain */
+#define ANS_HV_KIND_PREFLGHT 7u /* status = active mask | parent-off mask<<16 */
+/*
+ * WHO CALLED, AND WHICH REFUSAL.
+ *
+ * These were added chasing an apparent contradiction -- a boot that seemed to
+ * report both an SP_RETURN failure and `stage 15 IdentifyNamespace OK`.  There
+ * was no contradiction: the offline decoder had the SP_RETURN_* table off by
+ * one.  Per storport.h, NOT_FOUND=0 FOUND=1 ERROR=2 BAD_CONFIG=3, so the
+ * status=1 it printed as "SP_RETURN_ERROR" was FOUND all along.  Keep the
+ * records anyway -- they are what proved it, and they name the two distinct
+ * refusal sites (a NULL uncached extension vs a non-contiguous DMA pool) that
+ * the single ANS_HV_KIND_RESULT value cannot tell apart.
+ */
+#define ANS_HV_KIND_ENTRYPOINT 8u /* stage = enum apple_nvme_entrypoint */
+#define ANS_HV_KIND_MEDIA      9u /* stage = block-size log2, status = blocks */
+/*
+ * DOES A DATA READ ACTUALLY WORK, AND DOES STORPORT EVER ASK?
+ *
+ * Identify Namespace returning the right geometry proves the admin queue and
+ * DMA path work; it does not prove an I/O-queue data read works, and it says
+ * nothing about why Setup still shows no disk.  READ_PROBE answers the first
+ * by reading LBA 0/1 and publishing what came back.  SCSI traces the first
+ * APPLE_NVME_SCSI_TRACE_LIMIT requests through the single completion choke
+ * point, which is the only way to see requests refused before the switch --
+ * notably SRB_STATUS_NO_HBA while HardwareReady is still FALSE.
+ */
+#define ANS_HV_KIND_READ_PROBE 10u /* stage = enum apple_nvme_read_probe */
+#define ANS_HV_KIND_SCSI       11u /* stage = CDB opcode, status = see below */
+#define ANS_HV_KIND_WRITE_PROBE 12u /* stage = enum apple_nvme_write_probe */
+
+enum apple_nvme_entrypoint {
+    AppleNvmeEntryHwFindAdapter = 1,
+    AppleNvmeEntryHwInitialize = 2,
+    AppleNvmeEntryHwPassiveInitialize = 3,
+    AppleNvmeEntryFindAdapterNoUncachedExtension = 4,
+    AppleNvmeEntryFindAdapterPoolNotContiguous = 5,
+    AppleNvmeEntryFindAdapterFound = 6,
+};
+
+enum apple_nvme_read_probe {
+    AppleNvmeReadProbeLba0Status = 1,    /* status = ntasi_ans_block_read() */
+    AppleNvmeReadProbeLba0Signature = 2, /* status = bytes 510..511 LE */
+    AppleNvmeReadProbeLba0Nonzero = 3,   /* status = nonzero bytes in the block */
+    AppleNvmeReadProbeLba1Status = 4,
+    AppleNvmeReadProbeLba1MagicLo = 5,   /* status = bytes 0..3 LE ("EFI ") */
+    AppleNvmeReadProbeLba1MagicHi = 6,   /* status = bytes 4..7 LE ("PART") */
+    /*
+     * The GPT walk.  Read-only, and the reason it exists is to answer "where
+     * could a write test go" with measured numbers instead of an assumption:
+     * the only NVMe device on this machine holds the user's macOS install, so
+     * any future write needs a range proven to be outside every partition.
+     */
+    AppleNvmeReadProbeGptFirstUsable = 7,
+    AppleNvmeReadProbeGptLastUsable = 8,
+    AppleNvmeReadProbeGptEntryLba = 9,
+    AppleNvmeReadProbeGptEntryCount = 10,  /* declared entries x size<<16 */
+    AppleNvmeReadProbeGptUsedEntries = 11, /* entries with a nonzero type GUID */
+    AppleNvmeReadProbeGptMaxEndLba = 12,
+    AppleNvmeReadProbeGptTailFree = 13,    /* LastUsable - highest EndingLBA */
+};
+
+/*
+ * THE BOUNDED WRITE TEST.  Read this before changing anything below it.
+ *
+ * The target machine has exactly one NVMe device and it holds the user's macOS
+ * install, so "prove writes work" has no risk-free form.  What makes this
+ * acceptable is that the write target is DERIVED, never chosen:
+ *
+ *   1. The GPT is read and validated ("EFI PART" at LBA 1).
+ *   2. Every partition entry is walked; the highest EndingLBA is recorded.
+ *   3. The target sits inside (highest EndingLBA, LastUsableLBA) with a wide
+ *      guard band at both ends, so it cannot be in, adjacent to, or one
+ *      off-by-one away from any partition.
+ *   4. Every one of those conditions is re-checked immediately before the
+ *      write; any failure abandons the test rather than falling back.
+ *
+ * The test then read-saves the block, writes a pattern, reads it back, and
+ * RESTORES the original bytes -- even though the region is unallocated, so
+ * that a mistaken region calculation still leaves the disk as it was found.
+ *
+ * Gated behind an explicit build flag that defaults off.  It is intended to be
+ * built WITH the SCSI read-only lock still on, so this remains the only code
+ * on the machine capable of writing to the disk.
+ */
+#ifndef NTASI_APPLE_NVME_WRITE_PROBE
+#define NTASI_APPLE_NVME_WRITE_PROBE 0
+#endif
+
+/* Blocks of clearance kept between any partition edge and the test target. */
+#define APPLE_NVME_WRITE_PROBE_GUARD_BLOCKS 65536u /* 256 MiB at 4096 */
+/* The test needs a region far larger than the guard bands to run at all. */
+#define APPLE_NVME_WRITE_PROBE_MIN_TAIL_BLOCKS (4u * \
+    APPLE_NVME_WRITE_PROBE_GUARD_BLOCKS)
+
+enum apple_nvme_write_probe {
+    AppleNvmeWriteProbeRefused = 1,    /* status = enum apple_nvme_write_refusal */
+    AppleNvmeWriteProbeTargetLba = 2,
+    AppleNvmeWriteProbeSaveStatus = 3, /* read of the original contents */
+    AppleNvmeWriteProbeWriteStatus = 4,
+    AppleNvmeWriteProbeVerifyStatus = 5,
+    AppleNvmeWriteProbeVerifyMatch = 6, /* bytes matching the pattern */
+    AppleNvmeWriteProbeRestoreStatus = 7,
+    AppleNvmeWriteProbeRestoreMatch = 8, /* bytes matching the saved original */
+    AppleNvmeWriteProbeFreeRunStart = 9,
+    AppleNvmeWriteProbeFreeRunBlocks = 10,
+};
+
+enum apple_nvme_write_refusal {
+    AppleNvmeWriteRefusalNoGpt = 1,
+    AppleNvmeWriteRefusalTailTooSmall = 2,
+    AppleNvmeWriteRefusalTargetOutOfRange = 3,
+    AppleNvmeWriteRefusalBlockSize = 4,
+};
+
+/* GPT header field offsets, UEFI 2.10 table 5.5.  Little-endian on disk. */
+#define APPLE_NVME_GPT_FIRST_USABLE_LBA 0x28u
+#define APPLE_NVME_GPT_LAST_USABLE_LBA  0x30u
+#define APPLE_NVME_GPT_ENTRY_LBA        0x48u
+#define APPLE_NVME_GPT_ENTRY_COUNT      0x50u
+#define APPLE_NVME_GPT_ENTRY_SIZE       0x54u
+/* Entry: type GUID at +0x00 (all-zero means unused), Start +0x20, End +0x28. */
+#define APPLE_NVME_GPT_ENTRY_START_LBA  0x20u
+#define APPLE_NVME_GPT_ENTRY_END_LBA    0x28u
+/* 128 entries x 128 bytes = 16 KiB = 4 blocks at 4096. Bounded, never trusted. */
+#define APPLE_NVME_GPT_MAX_ENTRY_BLOCKS 4u
+
+/*
+ * Bounded so a device that answers every request cannot flood the UART.  Raised
+ * from 24 once 24 proved too few: the scan (REPORT_LUNS/INQUIRY/READ_CAPACITY)
+ * filled the whole budget, so whether the storage stack went on to READ the
+ * partition table -- the thing that proves a disk object exists -- fell off the
+ * end.
+ */
+#define APPLE_NVME_SCSI_TRACE_LIMIT 96u
+
+#if NTASI_ANS_HV_PROGRESS
+/*
+ * Leaf SMC: x18/KPCR is neither an operand nor a clobber, so this is callable
+ * from any point in start, including before StorPort has a device extension.
+ */
+static void
+AppleNvmeHvProgress(
+    _In_ ULONG Kind,
+    _In_ ULONG Stage,
+    _In_ int Status
+    )
+{
+    ULONGLONG packed = (ANS_HV_TAG << 48) |
+                       ((ULONGLONG)(Kind & 0xffu) << 40) |
+                       ((ULONGLONG)(Stage & 0xffu) << 32) |
+                       (ULONGLONG)(ULONG)Status;
+    register ULONGLONG x0 __asm("x0") = ANS_HV_CALL_MAGIC;
+    register ULONGLONG x1 __asm("x1") = ANS_HV_CALL_PROGRESS;
+    register ULONGLONG x2 __asm("x2") = packed;
+
+    __asm__ __volatile__("smc #0"
+                         : "+r"(x0), "+r"(x1), "+r"(x2)
+                         :
+                         : "memory");
+}
+#else
+#define AppleNvmeHvProgress(_kind, _stage, _status) ((void)0)
+#endif
+
 C_ASSERT(sizeof(struct apple_nvme_telemetry_tcb) <= 150);
 C_ASSERT(sizeof(struct apple_nvme_telemetry_common) <= 150);
 C_ASSERT(sizeof(struct apple_nvme_telemetry_registers) <= 150);
@@ -303,13 +508,45 @@ MailboxWrite64(void *Opaque, uint32_t Offset, uint64_t Value)
                            Value);
 }
 
+/*
+ * WHICH APERTURE DOES AN "NVMe" OFFSET BELONG TO?
+ *
+ * Up to T8132 there is one answer, because the standard NVMe register file
+ * and Apple's ANS registers share the ANS aperture.  T8142 splits them: the
+ * standard file (CAP/CC/CSTS/AQA/ASQ/ACQ and the four doorbells, everything
+ * at or below +0x100c) plus the secure I/O queue window +0x1200..+0x1214
+ * moved to a separate BAR marked by the zero-length ADT property
+ * `nvme-secure-bar` (/arm-io/ans reg[9]).  BOOT_STATUS +0x1300 and the NVMMU
+ * block at +0x28xxx stayed behind in the ANS aperture.
+ *
+ * Keeping the split here rather than in the shared core is deliberate and
+ * follows Mu's AppleNANDStorageDxe, which routes in exactly this shape: the
+ * core stays a single flat offset space and the accessor knows the machine.
+ * NvmeCtrlBase aliases NvmeBase on every pre-T8142 part, so this is a no-op
+ * there.
+ */
+static PUCHAR
+NvmeApertureFor(PAPPLE_NVME_ADAPTER Adapter, uint32_t Offset)
+{
+    BOOLEAN standard = Offset <= NTASI_ANS_REG_DB_IOCQ;
+
+    if (!standard && Adapter->NvmeHw != NULL &&
+        Adapter->NvmeHw->secure_io_queue_registers)
+        standard = Offset >= NTASI_ANS_REG_T8142_IOSQ_ADDR &&
+                   Offset <= NTASI_ANS_REG_T8142_IOQA + sizeof(uint32_t);
+    if (standard && Adapter->NvmeCtrlBase != NULL)
+        return Adapter->NvmeCtrlBase;
+    return Adapter->NvmeBase;
+}
+
 static uint32_t
 NvmeRead32(void *Opaque, uint32_t Offset)
 {
     PAPPLE_NVME_ADAPTER adapter = Opaque;
     if (!AnsMmioPermitted(adapter, APPLE_NVME_MMIO_BLOCK_NVME, Offset))
         return 0;
-    return READ_REGISTER_ULONG((volatile ULONG *)(adapter->NvmeBase + Offset));
+    return READ_REGISTER_ULONG(
+        (volatile ULONG *)(NvmeApertureFor(adapter, Offset) + Offset));
 }
 
 static void
@@ -318,7 +555,8 @@ NvmeWrite32(void *Opaque, uint32_t Offset, uint32_t Value)
     PAPPLE_NVME_ADAPTER adapter = Opaque;
     if (!AnsMmioPermitted(adapter, APPLE_NVME_MMIO_BLOCK_NVME, Offset))
         return;
-    WRITE_REGISTER_ULONG((volatile ULONG *)(adapter->NvmeBase + Offset), Value);
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)(NvmeApertureFor(adapter, Offset) + Offset), Value);
 }
 
 static uint32_t
@@ -378,8 +616,10 @@ PmgrPreflight(
             word = READ_REGISTER_ULONG(
                 (volatile ULONG *)Adapter->PmgrPowerBase[index]);
         Words[index] = word;
-        if ((word & NTASI_ANS_PMGR_ACTUAL_MASK) ==
-            NTASI_ANS_PMGR_ACTUAL_ACTIVE)
+        /* Linux's apple_pmgr_ps_is_active(), not a bare PS_ACTUAL compare --
+         * see ntasi_ans_pmgr_domain_is_active() for why an auto-PM domain
+         * reads PS_ACTUAL=0 and is still alive. */
+        if (ntasi_ans_pmgr_domain_is_active((uint32_t)word))
             activeMask |= 1u << index;
         if ((word & NTASI_ANS_PMGR_PARENT_OFF) != 0)
             parentOff |= 1u << index;
@@ -425,10 +665,27 @@ SampleAnsProbe(
     Probe->NvmeBootStatus = NvmeRead32(Adapter, NTASI_ANS_REG_BOOT_STATUS);
     Probe->NvmeCc = NvmeRead32(Adapter, NTASI_ANS_REG_CC);
     Probe->NvmeCsts = NvmeRead32(Adapter, NTASI_ANS_REG_CSTS);
-    Probe->NvmeLinearSqCtrl =
-        NvmeRead32(Adapter, NTASI_ANS_REG_LINEAR_SQ_CTRL);
-    Probe->NvmeUnknownCtrl = NvmeRead32(Adapter, NTASI_ANS_REG_UNKNOWN_CTRL);
-    Probe->NvmeMaxPendCmds = NvmeRead32(Adapter, NTASI_ANS_REG_MAX_PEND_CMDS);
+    /*
+     * THE NEXT THREE ARE NOT UNCONDITIONAL, AND A "HARMLESS DIAGNOSTIC READ"
+     * IS EXACTLY HOW THAT WAS MISSED.
+     *
+     * T8142 deleted all three.  Reading them on J813 produced
+     * "ESR 0x92000410 EC=0x24 DABORT_LOWER, FAR 0x485cc1210" and an SError,
+     * and killed the boot -- from this function, on a read (ESR WnR=0), with
+     * BOOT_STATUS above having answered normally a few instructions earlier.
+     * A probe must never be able to do that: sample what the generation has.
+     */
+    if (Adapter->NvmeHw == NULL)
+        return;
+    if (Adapter->NvmeHw->linear_sq_ctrl_present)
+        Probe->NvmeLinearSqCtrl =
+            NvmeRead32(Adapter, NTASI_ANS_REG_LINEAR_SQ_CTRL);
+    if (Adapter->NvmeHw->prp_null_check_ctrl_present)
+        Probe->NvmeUnknownCtrl =
+            NvmeRead32(Adapter, NTASI_ANS_REG_UNKNOWN_CTRL);
+    if (Adapter->NvmeHw->max_pend_cmds_ctrl_present)
+        Probe->NvmeMaxPendCmds =
+            NvmeRead32(Adapter, NTASI_ANS_REG_MAX_PEND_CMDS);
 }
 
 /*
@@ -1056,8 +1313,10 @@ InitStartTelemetry(
     Adapter->StartTelemetry.version = APPLE_NVME_START_TELEMETRY_VERSION;
     Adapter->StartTelemetry.size = (uint32_t)sizeof(Adapter->StartTelemetry);
     /*
-     * -1, not 0: SP_RETURN_FOUND is 0, so a zeroed field would claim
-     * HwFindAdapter succeeded before it had run at all.
+     * -1, not 0: 0 is SP_RETURN_NOT_FOUND (storport.h: NOT_FOUND=0 FOUND=1
+     * ERROR=2 BAD_CONFIG=3), so a zeroed field would be indistinguishable from
+     * a real verdict.  -1 is outside the enum and means "HwFindAdapter has not
+     * returned yet".
      */
     Adapter->StartTelemetry.find_adapter_result = -1;
     Adapter->StartTelemetry.publish_target =
@@ -1206,6 +1465,12 @@ CaptureStartTelemetry(
 {
     ULONG index;
 
+    /*
+     * Every stage AND every HwFindAdapter result funnels through here, so this
+     * one call reports the whole start sequence to the hypervisor log without
+     * touching a single call site.
+     */
+    AppleNvmeHvProgress(ANS_HV_KIND_STAGE, (ULONG)Stage, Status);
     Adapter->StartTelemetry.stage = (uint32_t)Stage;
     Adapter->StartTelemetry.start_status = (int32_t)Status;
     Adapter->StartTelemetry.profile = (uint32_t)Adapter->Profile;
@@ -1528,6 +1793,8 @@ RecordFindAdapterResult(
     _In_ ULONG Result
     )
 {
+    AppleNvmeHvProgress(ANS_HV_KIND_RESULT, Adapter->StartTelemetry.stage,
+                        (int)Result);
     Adapter->StartTelemetry.find_adapter_result = (int32_t)Result;
     CaptureStartTelemetry(Adapter, (enum apple_nvme_start_stage)
                                        Adapter->StartTelemetry.stage,
@@ -2006,6 +2273,396 @@ AllocateControllerMemory(
     return TRUE;
 }
 
+/*
+ * PROVE A DATA READ, NOT JUST AN ADMIN COMMAND.
+ *
+ * Identify Namespace rides the ADMIN queue.  A data read rides the I/O queue,
+ * which on T8142 is the one programmed through the secure BAR (IOQA/IOCQ/IOSQ)
+ * and is exactly the path a wrong admission order breaks -- and it breaks at
+ * the first host SQ fetch, i.e. right here, not at Identify.  So this is the
+ * cheapest honest answer to "can we read from it".
+ *
+ * Read-only by construction: LBA 0 and LBA 1 only, no write of any kind, and
+ * a failure is reported, never repaired.  Both blocks are public partitioning
+ * metadata (protective MBR, GPT header) -- no user data is sampled or logged.
+ *
+ * The values are published raw rather than as a verdict.  A boolean "looks
+ * like a GPT" would hide the difference between a read that failed, a read
+ * that returned zeroes, and a read that returned something real but
+ * unexpected, and those need different fixes.
+ */
+static ULONG
+ProbeLe32(_In_reads_bytes_(Offset + 4) const UCHAR *Buffer, _In_ ULONG Offset)
+{
+    return (ULONG)Buffer[Offset] | ((ULONG)Buffer[Offset + 1u] << 8) |
+           ((ULONG)Buffer[Offset + 2u] << 16) |
+           ((ULONG)Buffer[Offset + 3u] << 24);
+}
+
+static ULONGLONG
+ProbeLe64(_In_reads_bytes_(Offset + 8) const UCHAR *Buffer, _In_ ULONG Offset)
+{
+    return (ULONGLONG)ProbeLe32(Buffer, Offset) |
+           ((ULONGLONG)ProbeLe32(Buffer, Offset + 4u) << 32);
+}
+
+#if NTASI_APPLE_NVME_WRITE_PROBE
+/*
+ * Deterministic, target-dependent fill.  Not a constant: the read-back buffer
+ * is compared against this, and a comparison against a constant would still
+ * pass if the controller never transferred anything and the buffer happened to
+ * hold the right bytes.  Mixing the LBA in means only a real round trip from
+ * THIS block can produce it.
+ */
+static UCHAR
+ProbeWritePattern(_In_ ULONGLONG Lba, _In_ ULONG Index)
+{
+    return (UCHAR)(0xA5u ^ (Index & 0xffu) ^ ((ULONG)Lba & 0xffu) ^
+                   (UCHAR)((Index >> 8) & 0xffu));
+}
+
+#endif /* NTASI_APPLE_NVME_WRITE_PROBE */
+
+
+/*
+ * Choose the block the write test may use -- and publish the reasoning.
+ *
+ * Compiled unconditionally, INCLUDING in read-only builds, on purpose.  The
+ * host tests can prove this arithmetic against a transcribed layout, but they
+ * cannot prove that the GPT was parsed correctly off real bytes; if the parse
+ * were wrong, the intersection check would only be validating garbage against
+ * itself.  Running the whole selection in a read-only build lets its output be
+ * checked against a known-good partition listing BEFORE any build is allowed
+ * to write, so the write build differs by exactly one thing: the writing.
+ */
+static BOOLEAN
+ProbeSelectWriteTarget(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _In_ ULONG BlockSize,
+    _In_ ULONGLONG FirstUsableLba,
+    _In_ ULONGLONG LastUsableLba,
+    _Out_ PULONGLONG Target
+    )
+{
+    ULONGLONG runStart;
+    ULONGLONG runEnd;
+    ULONGLONG target;
+
+    *Target = 0;
+    if (BlockSize == 0u || BlockSize > sizeof(Adapter->ReadProbeBuffer) ||
+        BlockSize > sizeof(Adapter->WriteProbeBuffer)) {
+        AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE, AppleNvmeWriteProbeRefused,
+                            AppleNvmeWriteRefusalBlockSize);
+        return FALSE;
+    }
+    /*
+     * No extents means the walk found no partition at all.  That is not "the
+     * whole disk is free", it is "the walk did not work", and writing on the
+     * strength of it is exactly the mistake this test must not make.
+     */
+    if (Adapter->GptExtentCount == 0u ||
+        !ntasi_ans_largest_free_run(Adapter->GptExtents,
+                                    Adapter->GptExtentCount, FirstUsableLba,
+                                    LastUsableLba, &runStart, &runEnd)) {
+        AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE, AppleNvmeWriteProbeRefused,
+                            AppleNvmeWriteRefusalNoGpt);
+        return FALSE;
+    }
+    AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE,
+                        AppleNvmeWriteProbeFreeRunStart, (int)(ULONG)runStart);
+    AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE,
+                        AppleNvmeWriteProbeFreeRunBlocks,
+                        (int)(ULONG)(runEnd - runStart + 1u));
+    if (runEnd - runStart < APPLE_NVME_WRITE_PROBE_MIN_TAIL_BLOCKS) {
+        AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE, AppleNvmeWriteProbeRefused,
+                            AppleNvmeWriteRefusalTailTooSmall);
+        return FALSE;
+    }
+    target = runStart + APPLE_NVME_WRITE_PROBE_GUARD_BLOCKS;
+    if (target <= runStart ||
+        target + APPLE_NVME_WRITE_PROBE_GUARD_BLOCKS > runEnd ||
+        target >= Adapter->BlockDevice.media.block_count ||
+        /*
+         * The gate that does not depend on any of the arithmetic above being
+         * right.  Everything else computes where to write; this one asks the
+         * partition table directly whether that block belongs to anybody.
+         */
+        ntasi_ans_extent_intersects(Adapter->GptExtents,
+                                    Adapter->GptExtentCount, target, 1)) {
+        AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE, AppleNvmeWriteProbeRefused,
+                            AppleNvmeWriteRefusalTargetOutOfRange);
+        return FALSE;
+    }
+    AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE, AppleNvmeWriteProbeTargetLba,
+                        (int)(ULONG)target);
+    *Target = target;
+    return TRUE;
+}
+
+#if NTASI_APPLE_NVME_WRITE_PROBE
+static void
+ProbeMediaWrite(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _In_ ULONG BlockSize,
+    _In_ ULONGLONG FirstUsableLba,
+    _In_ ULONGLONG LastUsableLba
+    )
+{
+    ULONGLONG target;
+    ULONG match;
+    ULONG index;
+    int status;
+
+    if (!ProbeSelectWriteTarget(Adapter, BlockSize, FirstUsableLba,
+                                LastUsableLba, &target))
+        return;
+
+    /* 1. Save the block as found.  No write happens unless this succeeds. */
+    status = ntasi_ans_block_read(&Adapter->BlockDevice, target, 1,
+                                  Adapter->WriteProbeBuffer, BlockSize);
+    AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE, AppleNvmeWriteProbeSaveStatus,
+                        status);
+    if (status != NTASI_ANS_BLOCK_OK)
+        return;
+
+    /* 2. Write the pattern. */
+    for (index = 0; index < BlockSize; ++index)
+        Adapter->ReadProbeBuffer[index] = ProbeWritePattern(target, index);
+    status = ntasi_ans_block_write(&Adapter->BlockDevice, target, 1,
+                                   Adapter->ReadProbeBuffer, BlockSize);
+    AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE, AppleNvmeWriteProbeWriteStatus,
+                        status);
+    if (status != NTASI_ANS_BLOCK_OK)
+        return;
+
+    /*
+     * 3. Verify.  The buffer is zeroed first: the pattern was just written FROM
+     * this buffer, so a read that transfers nothing would leave the pattern
+     * sitting there and verify perfectly against itself.
+     */
+    RtlZeroMemory(Adapter->ReadProbeBuffer, BlockSize);
+    status = ntasi_ans_block_read(&Adapter->BlockDevice, target, 1,
+                                  Adapter->ReadProbeBuffer, BlockSize);
+    AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE, AppleNvmeWriteProbeVerifyStatus,
+                        status);
+    if (status == NTASI_ANS_BLOCK_OK) {
+        match = 0;
+        for (index = 0; index < BlockSize; ++index) {
+            if (Adapter->ReadProbeBuffer[index] ==
+                ProbeWritePattern(target, index))
+                ++match;
+        }
+        AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE,
+                            AppleNvmeWriteProbeVerifyMatch, (int)match);
+    }
+
+    /*
+     * 4. Put the block back exactly as it was found.  The region is
+     * unallocated, so this should be restoring zeroes over zeroes -- it exists
+     * so that a mistaken region calculation still leaves the disk unchanged.
+     */
+    status = ntasi_ans_block_write(&Adapter->BlockDevice, target, 1,
+                                   Adapter->WriteProbeBuffer, BlockSize);
+    AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE,
+                        AppleNvmeWriteProbeRestoreStatus, status);
+    if (status != NTASI_ANS_BLOCK_OK)
+        return;
+    RtlZeroMemory(Adapter->ReadProbeBuffer, BlockSize);
+    status = ntasi_ans_block_read(&Adapter->BlockDevice, target, 1,
+                                  Adapter->ReadProbeBuffer, BlockSize);
+    if (status != NTASI_ANS_BLOCK_OK)
+        return;
+    match = 0;
+    for (index = 0; index < BlockSize; ++index) {
+        if (Adapter->ReadProbeBuffer[index] == Adapter->WriteProbeBuffer[index])
+            ++match;
+    }
+    AppleNvmeHvProgress(ANS_HV_KIND_WRITE_PROBE,
+                        AppleNvmeWriteProbeRestoreMatch, (int)match);
+}
+#endif /* NTASI_APPLE_NVME_WRITE_PROBE */
+
+/*
+ * Walk the GPT partition entry array and report the tail free space.
+ *
+ * Every field is bounds-checked against the block size before it is used as an
+ * index or a count: this parses attacker-irrelevant but corruption-relevant
+ * on-disk data during driver start, where a bad length is a bugcheck.
+ */
+static void
+ProbeGptLayout(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter,
+    _In_ ULONG BlockSize,
+    _In_ ULONGLONG EntryLba,
+    _In_ ULONG EntryCount,
+    _In_ ULONG EntrySize,
+    _In_ ULONGLONG FirstUsable,
+    _In_ ULONGLONG LastUsable
+    )
+{
+    ULONGLONG maxEnd = 0;
+    ULONG used = 0;
+    ULONG perBlock;
+    ULONG seen = 0;
+    ULONG block;
+
+    if (EntrySize < 128u || EntrySize > BlockSize || EntryCount == 0u ||
+        EntryCount > 512u)
+        return;
+    perBlock = BlockSize / EntrySize;
+    if (perBlock == 0u)
+        return;
+
+    for (block = 0; block < APPLE_NVME_GPT_MAX_ENTRY_BLOCKS &&
+                    seen < EntryCount; ++block) {
+        ULONG index;
+
+        if (ntasi_ans_block_read(&Adapter->BlockDevice, EntryLba + block, 1,
+                                 Adapter->ReadProbeBuffer, BlockSize) !=
+            NTASI_ANS_BLOCK_OK)
+            break;
+        for (index = 0; index < perBlock && seen < EntryCount; ++index, ++seen) {
+            const UCHAR *entry = Adapter->ReadProbeBuffer + index * EntrySize;
+            ULONGLONG end;
+            ULONG guidWord;
+
+            /* An all-zero type GUID means the slot is unused. */
+            guidWord = ProbeLe32(entry, 0) | ProbeLe32(entry, 4) |
+                       ProbeLe32(entry, 8) | ProbeLe32(entry, 12);
+            if (guidWord == 0u)
+                continue;
+            ++used;
+            end = ProbeLe64(entry, APPLE_NVME_GPT_ENTRY_END_LBA);
+            if (end > maxEnd)
+                maxEnd = end;
+            if (Adapter->GptExtentCount <
+                APPLE_NVME_GPT_MAX_TRACKED_PARTITIONS) {
+                ULONG slot = Adapter->GptExtentCount++;
+
+                Adapter->GptExtents[slot].start =
+                    ProbeLe64(entry, APPLE_NVME_GPT_ENTRY_START_LBA);
+                Adapter->GptExtents[slot].end = end;
+            }
+        }
+    }
+
+    AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE,
+                        AppleNvmeReadProbeGptUsedEntries, (int)used);
+    AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE,
+                        AppleNvmeReadProbeGptMaxEndLba,
+                        (int)(ULONG)maxEnd);
+    AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE,
+                        AppleNvmeReadProbeGptTailFree,
+                        (int)(ULONG)(LastUsable > maxEnd ?
+                                     LastUsable - maxEnd : 0));
+
+    /*
+     * Requires a fully completed walk with at least one partition found.  A
+     * walk that broke early on a read error would have a short extent list,
+     * and a short list makes free space look LARGER than it is -- the one
+     * direction that could put the target inside a partition.
+     */
+    if (used != 0u && seen == EntryCount) {
+#if NTASI_APPLE_NVME_WRITE_PROBE
+        ProbeMediaWrite(Adapter, BlockSize, FirstUsable, LastUsable);
+#else
+        /*
+         * Read-only build: run the selection anyway and publish where it WOULD
+         * write, so the choice can be checked against a known partition
+         * listing before any build is permitted to write.
+         */
+        ULONGLONG target;
+
+        (void)ProbeSelectWriteTarget(Adapter, BlockSize, FirstUsable,
+                                     LastUsable, &target);
+#endif
+    }
+}
+
+static void
+ProbeMediaRead(
+    _Inout_ PAPPLE_NVME_ADAPTER Adapter
+    )
+{
+    ULONG blockSize = Adapter->BlockDevice.media.block_size;
+    ULONG nonzero = 0;
+    ULONG magicLo;
+    ULONG magicHi;
+    ULONG index;
+    int status;
+
+    if (blockSize == 0 || blockSize > sizeof(Adapter->ReadProbeBuffer))
+        return;
+
+    status = ntasi_ans_block_read(&Adapter->BlockDevice, 0, 1,
+                                  Adapter->ReadProbeBuffer, blockSize);
+    AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE, AppleNvmeReadProbeLba0Status,
+                        status);
+    if (status == NTASI_ANS_BLOCK_OK) {
+        for (index = 0; index < blockSize; ++index) {
+            if (Adapter->ReadProbeBuffer[index] != 0)
+                ++nonzero;
+        }
+        /* 0xAA55 at 510 on any GPT-partitioned disk (protective MBR). */
+        AppleNvmeHvProgress(
+            ANS_HV_KIND_READ_PROBE, AppleNvmeReadProbeLba0Signature,
+            (int)((ULONG)Adapter->ReadProbeBuffer[510] |
+                  ((ULONG)Adapter->ReadProbeBuffer[511] << 8)));
+        AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE,
+                            AppleNvmeReadProbeLba0Nonzero, (int)nonzero);
+    }
+
+    /*
+     * LBA 1, not byte 512: the GPT header lives one LOGICAL block in, and this
+     * namespace reports 4096-byte blocks.
+     */
+    status = ntasi_ans_block_read(&Adapter->BlockDevice, 1, 1,
+                                  Adapter->ReadProbeBuffer, blockSize);
+    AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE, AppleNvmeReadProbeLba1Status,
+                        status);
+    if (status != NTASI_ANS_BLOCK_OK)
+        return;
+    magicLo = ProbeLe32(Adapter->ReadProbeBuffer, 0);
+    magicHi = ProbeLe32(Adapter->ReadProbeBuffer, 4);
+    AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE, AppleNvmeReadProbeLba1MagicLo,
+                        (int)magicLo);
+    AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE, AppleNvmeReadProbeLba1MagicHi,
+                        (int)magicHi);
+    /* "EFI PART" little-endian.  Anything else is not a GPT; do not parse it. */
+    if (magicLo != 0x20494645u || magicHi != 0x54524150u)
+        return;
+
+    {
+        ULONGLONG firstUsable =
+            ProbeLe64(Adapter->ReadProbeBuffer, APPLE_NVME_GPT_FIRST_USABLE_LBA);
+        ULONGLONG lastUsable =
+            ProbeLe64(Adapter->ReadProbeBuffer, APPLE_NVME_GPT_LAST_USABLE_LBA);
+        ULONGLONG entryLba =
+            ProbeLe64(Adapter->ReadProbeBuffer, APPLE_NVME_GPT_ENTRY_LBA);
+        ULONG entryCount =
+            ProbeLe32(Adapter->ReadProbeBuffer, APPLE_NVME_GPT_ENTRY_COUNT);
+        ULONG entrySize =
+            ProbeLe32(Adapter->ReadProbeBuffer, APPLE_NVME_GPT_ENTRY_SIZE);
+
+        AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE,
+                            AppleNvmeReadProbeGptFirstUsable,
+                            (int)(ULONG)firstUsable);
+        AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE,
+                            AppleNvmeReadProbeGptLastUsable,
+                            (int)(ULONG)lastUsable);
+        AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE,
+                            AppleNvmeReadProbeGptEntryLba,
+                            (int)(ULONG)entryLba);
+        AppleNvmeHvProgress(ANS_HV_KIND_READ_PROBE,
+                            AppleNvmeReadProbeGptEntryCount,
+                            (int)((entryCount & 0xffffu) |
+                                  ((entrySize & 0xffffu) << 16)));
+        /* Overwrites ReadProbeBuffer -- every header field is already copied. */
+        ProbeGptLayout(Adapter, blockSize, entryLba, entryCount, entrySize,
+                       firstUsable, lastUsable);
+    }
+}
+
 static BOOLEAN
 StartHardware(
     _Inout_ PAPPLE_NVME_ADAPTER Adapter
@@ -2340,6 +2997,13 @@ StartHardware(
         Adapter->PmgrPreflightBeforeMask =
             PmgrPreflight(Adapter, Adapter->PmgrPreflightBefore,
                           &Adapter->PmgrPreflightParentOffMask);
+        /* Which domains firmware left ACTIVE, and which have a parent off.
+         * The per-domain ANS_LOG below says the same thing but is unreadable
+         * on this platform (KdDebuggerEnabled=0). */
+        AppleNvmeHvProgress(ANS_HV_KIND_PREFLGHT, 0,
+                            (int)(ULONG)(Adapter->PmgrPreflightBeforeMask |
+                                         (Adapter->PmgrPreflightParentOffMask
+                                          << 16)));
         for (index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT; ++index)
             ANS_LOG("PMGR pre-flight %s: word=%08lx PS_ACTUAL=%lx "
                     "PS_TARGET=%lx bit11=%u (%s)\n",
@@ -2407,6 +3071,58 @@ StartHardware(
         for (index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT; ++index) {
             if ((Adapter->PmgrPreflightAfterMask & (1u << index)) != 0)
                 continue;
+            /*
+             * A domain the SoC does not HAVE cannot read ACTIVE.
+             *
+             * ABSENT means there is no such power domain on this silicon:
+             * ntasi_ans_pmgr_validate_layout() requires its address to be 0,
+             * PmgrPowerBase[] is therefore NULL, and PmgrPreflight() samples
+             * it as the literal word 0.  Demanding that a register which does
+             * not exist reads ACTIVE is not a safety property, it is an
+             * unsatisfiable one -- MEASURED on J813 2026-08-14, where fixing
+             * the auto-PM predicate simply moved the refusal from
+             * APCIE_ST_SYS (domain 2) to APCIE_ST1_SYS (domain 3, which T8142
+             * does not have) with status -21.
+             *
+             * This is NOT the "skip everything that is not REQUIRED" change
+             * that was measured wrong on the same day.  ADVISORY domains
+             * still exist, are still read, and must still satisfy the
+             * predicate below -- only nonexistent ones are skipped, and only
+             * because the layout validator has already proven they are
+             * nonexistent.
+             */
+            if (Adapter->PmgrSoc != NULL &&
+                Adapter->PmgrSoc->policy[index] ==
+                    NTASI_ANS_PMGR_POLICY_ABSENT) {
+                ANS_LOG("PMGR pre-flight: domain %lu is ABSENT on %s -- no "
+                        "such register, not required to read ACTIVE\n",
+                        index, Adapter->PmgrSoc->name);
+                continue;
+            }
+            /*
+             * DO NOT relax this gate to skip non-REQUIRED domains.  That was
+             * tried and MEASURED on J813 2026-08-14: the start proceeded
+             * straight into "Exception taken from EL1t / ESR 0x92000410
+             * EC=0x24 DABORT_LOWER, FAR 0x485cc1210" plus an SError, and it
+             * killed the boot.
+             *
+             * What that abort actually was, established offline afterwards:
+             * NOT an unpowered domain.  T8142 DELETED the ANS2-era registers
+             * at +0x1210 (MAX_PEND_CMDS, now IOQA in a separate secure BAR),
+             * +0x24908 (LINEAR_SQ_CTRL) and +0x24008, and SampleAnsProbe()
+             * reads all three.  m1n1 src/nvme.c:714-722 documents the same
+             * fabric abort.  The ESR says WnR=0 -- a probe READ, not a
+             * bring-up write -- and BOOT_STATUS at +0x1300 answered first,
+             * which a power-gated aperture would not have done.
+             *
+             * So the gate was stopping the driver short of a probe that reads
+             * registers this SoC does not have.  The domain that tripped it
+             * (APCIE_SYS_ST, 0x1000030F) is auto-PM and IS active by Linux's
+             * own definition -- see ntasi_ans_pmgr_domain_is_active(), which
+             * is what the mask above is now built from.  Keep this loop
+             * fail-closed on the corrected predicate; port the register
+             * contract instead.
+             */
             Adapter->PmgrPreflightStatus = AppleNvmePmgrPreflightNotActive;
             Adapter->PmgrPreflightFailedDomain = index;
             status = NTASI_ANS_PMGR_POWER_ERR_TIMEOUT;
@@ -2430,9 +3146,9 @@ StartHardware(
         Adapter->PmgrPreflightFailedDomain = APPLE_NVME_PMGR_DOMAIN_COUNT;
         /* Every domain is ACTIVE, by measurement: device MMIO is now safe. */
         Adapter->PmgrDomainsActive = TRUE;
-        ANS_LOG("PMGR sequence complete: all %u ANS domains read PS_ACTUAL "
-                "ACTIVE (mask %08lx, was %08lx on arrival); ASC/SART/NVMe "
-                "MMIO is now permitted\n",
+        ANS_LOG("PMGR sequence complete: every REQUIRED ANS domain of %u reads "
+                "PS_ACTUAL ACTIVE (mask %08lx, was %08lx on arrival); "
+                "ASC/SART/NVMe MMIO is now permitted\n",
                 (ULONG)APPLE_NVME_PMGR_DOMAIN_COUNT,
                 Adapter->PmgrPreflightAfterMask,
                 Adapter->PmgrPreflightBeforeMask);
@@ -2941,6 +3657,27 @@ AdoptedLiveSession:
             Adapter->BlockDevice.media.block_count,
             Adapter->BlockDevice.media.block_size,
             (int)Adapter->Profile);
+    /*
+     * THE GEOMETRY, NOT JUST "OK".
+     *
+     * Identify Namespace is a real admin command answered by the controller
+     * over DMA, so a plausible block count is positive evidence that the
+     * queues, NVMMU, SART mapping and completion path all work end to end --
+     * which "stage 15 status=0" alone is not.  Block size is published as its
+     * log2 so both halves fit one record.
+     */
+    {
+        ULONG log2 = 0;
+        ULONG size = Adapter->BlockDevice.media.block_size;
+
+        while (size > 1u) {
+            size >>= 1;
+            ++log2;
+        }
+        AppleNvmeHvProgress(ANS_HV_KIND_MEDIA, log2,
+                            (int)(ULONG)Adapter->BlockDevice.media.block_count);
+    }
+    ProbeMediaRead(Adapter);
     return TRUE;
 
 Fail:
@@ -3360,6 +4097,38 @@ MapResources(
         Adapter, ConfigInfo->AdapterInterfaceType,
         ConfigInfo->SystemIoBusNumber, ranges[2].RangeStart,
         ranges[2].RangeLength, FALSE);
+    /*
+     * THE OPTIONAL FOURTH RANGE: T8142's secure NVMe BAR.
+     *
+     * Absent on every earlier SoC, and absent on firmware that predates its
+     * publication -- in which case NvmeCtrlBase stays NULL and every standard
+     * register access falls back to the ANS aperture, exactly as before.
+     *
+     * Index 3 is safe to reuse even though the retired _CRS layout put a PMGR
+     * word there: a PMGR word is a 4-byte range and this is 0x10000, so the
+     * length test below and PmgrResourcesPresent's `RangeLength != 4` test
+     * cannot both accept the same descriptor.  The two layouts are mutually
+     * exclusive anyway -- PMGR-in-_CRS was removed from Mu on 2026-07-30
+     * because those addresses sit inside KBL0's claimed page.
+     */
+    if (ConfigInfo->NumberOfAccessRanges > 3 && ranges[3].RangeInMemory &&
+        ranges[3].RangeLength >= APPLE_NVME_NVME_CTRL_REQUIRED) {
+        Adapter->NvmeCtrlAperturePhysical =
+            (ULONGLONG)ranges[3].RangeStart.QuadPart;
+        Adapter->NvmeCtrlLength = ranges[3].RangeLength;
+        Adapter->NvmeCtrlBase = StorPortGetDeviceBase(
+            Adapter, ConfigInfo->AdapterInterfaceType,
+            ConfigInfo->SystemIoBusNumber, ranges[3].RangeStart,
+            ranges[3].RangeLength, FALSE);
+        ANS_LOG("_CRS: secure NVMe BAR r3=%08llx%08llx/+%lx mapped=%u -- "
+                "standard controller registers and the +%x..+%x I/O queue "
+                "window route here, not to the ANS aperture\n",
+                (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical >> 32),
+                (ULONGLONG)(Adapter->NvmeCtrlAperturePhysical & 0xffffffffu),
+                Adapter->NvmeCtrlLength,
+                Adapter->NvmeCtrlBase != NULL ? 1u : 0u,
+                NTASI_ANS_REG_T8142_IOSQ_ADDR, NTASI_ANS_REG_T8142_IOQA);
+    }
     if (Adapter->PmgrResourcesPresent) {
         for (ULONG index = 0; index < APPLE_NVME_PMGR_DOMAIN_COUNT; ++index) {
             const struct ntasi_ans_pmgr_domain_step *step =
@@ -3438,6 +4207,65 @@ MapResources(
      */
     Adapter->PmgrSoc =
         ntasi_ans_pmgr_soc_for_asc_base(Adapter->AscAperturePhysical);
+    /*
+     * WHICH row matched, and what was matched against.  Measured 2026-08-14:
+     * the power sequence timed out on APCIE_ST_SYS, which the T8142 row marks
+     * ADVISORY and therefore skips -- so either this match picked the T602x
+     * row or the ASC base is not what Mu logged.  Report both rather than
+     * infer, since the two cases need opposite fixes.
+     */
+    AppleNvmeHvProgress(ANS_HV_KIND_SOC, Adapter->PmgrSoc != NULL ? 1u : 0u,
+                        (int)(ULONG)(Adapter->AscAperturePhysical &
+                                     0xffffffffu));
+    if (Adapter->PmgrSoc != NULL)
+        AppleNvmeHvProgress(
+            ANS_HV_KIND_POLICY, 0,
+            (int)(ULONG)((ULONG)Adapter->PmgrSoc->policy[0] |
+                         ((ULONG)Adapter->PmgrSoc->policy[1] << 8) |
+                         ((ULONG)Adapter->PmgrSoc->policy[2] << 16) |
+                         ((ULONG)Adapter->PmgrSoc->policy[3] << 24)));
+    /*
+     * THE REGISTER CONTRACT IS PER-SoC, AND THE PROFILE CANNOT SELECT IT.
+     *
+     * SelectProfile() runs off the driver argument string, which knows the
+     * SART version and nothing else -- and SART v3 does not imply T602x.
+     * Both T602x and T8142 are "modern;sart=3", so the profile bound
+     * ntasi_ans_hw_t8103 (the ANS2 register contract) on M5 and the driver
+     * went on to read three registers this SoC deleted.  The ASC aperture is
+     * the SoC identity, it is already what selects the PMGR layout, and it is
+     * known here -- so bind the register contract from the same fact.
+     *
+     * Mu's AppleNANDStorageDxe does the same thing one line at a time:
+     *   Device->NvmeHw = T8142 ? &ntasi_ans_hw_t8142 : &ntasi_ans_hw_t8103;
+     */
+    if (Adapter->AscAperturePhysical == NTASI_ANS_T8142_ASC_BASE) {
+        Adapter->NvmeHw = &ntasi_ans_hw_t8142;
+        ANS_LOG("SoC: T8142 (ASC %08llx%08llx) -- ANS2 register contract "
+                "disabled: no LINEAR_SQ_CTRL +%x, no PRP-null-check +%x, "
+                "+%x is IOQA not MAX_PEND_CMDS\n",
+                (ULONGLONG)(Adapter->AscAperturePhysical >> 32),
+                (ULONGLONG)(Adapter->AscAperturePhysical & 0xffffffffu),
+                NTASI_ANS_REG_LINEAR_SQ_CTRL, NTASI_ANS_REG_UNKNOWN_CTRL,
+                NTASI_ANS_REG_T8142_IOQA);
+        /*
+         * FAIL LOUDLY RATHER THAN READ THE WRONG APERTURE.  Without the
+         * secure BAR the standard register file is simply not where this
+         * driver would look: CC/CSTS/AQA/ASQ/ACQ reads land on whatever the
+         * ANS aperture has at those offsets and return plausible-looking
+         * rubbish instead of faulting, which is far worse than refusing.
+         * Firmware that does not publish range 3 cannot drive T8142.
+         */
+        if (Adapter->NvmeCtrlBase == NULL) {
+            ANS_LOG("FATAL T8142 without the secure NVMe BAR: _CRS published "
+                    "%lu ranges and none of them is a >= 0x%x memory range at "
+                    "index 3.  Rebuild Mu with the fourth NTAS2003 resource; "
+                    "refusing to read CC/CSTS from the ANS aperture, where "
+                    "they do not live on this SoC\n",
+                    ConfigInfo->NumberOfAccessRanges,
+                    (ULONG)APPLE_NVME_NVME_CTRL_REQUIRED);
+            return FALSE;
+        }
+    }
     if (Adapter->PmgrSoc != NULL)
         Adapter->Ans2DerivedPhysical =
             Adapter->PmgrSoc->block_base +
@@ -3812,6 +4640,14 @@ AppleNvmeHwFindAdapter(
     ANS_LOG("HwFindAdapter: entry DriverParameter=\"%s\" ranges=%lu\n",
             ArgumentString != NULL ? ArgumentString : "(null)",
             ConfigInfo != NULL ? ConfigInfo->NumberOfAccessRanges : 0);
+    /*
+     * Range count is the first thing to check on an SP_RETURN_BAD_CONFIG, and
+     * it is the one input here that firmware controls (see the comment above
+     * access_range_count), so report it before any gate can refuse.
+     */
+    AppleNvmeHvProgress(ANS_HV_KIND_FIND, 0,
+                        ConfigInfo != NULL ?
+                            (int)ConfigInfo->NumberOfAccessRanges : -1);
     policyStatus = ntasi_apple_nvme_scsi_policy_init(
         &adapter->ScsiPolicy, ArgumentString,
         NTASI_APPLE_NVME_REQUIRE_READ_ONLY != 0);
@@ -3865,6 +4701,9 @@ AppleNvmeHwFindAdapter(
         UnmapResources(adapter);
         ANS_LOG("FATAL StorPortGetUncachedExtension(%lu) returned NULL\n",
                 (ULONG)APPLE_NVME_DMA_POOL_SIZE);
+        AppleNvmeHvProgress(ANS_HV_KIND_ENTRYPOINT,
+                            AppleNvmeEntryFindAdapterNoUncachedExtension,
+                            (int)APPLE_NVME_DMA_POOL_SIZE);
         return RecordFindAdapterResult(adapter, SP_RETURN_ERROR);
     }
     contiguousLength = 0;
@@ -3877,6 +4716,9 @@ AppleNvmeHwFindAdapter(
                 (ULONGLONG)(physical.QuadPart >> 32),
                 (ULONGLONG)(physical.QuadPart & 0xffffffffu),
                 contiguousLength, (ULONG)APPLE_NVME_DMA_POOL_SIZE);
+        AppleNvmeHvProgress(ANS_HV_KIND_ENTRYPOINT,
+                            AppleNvmeEntryFindAdapterPoolNotContiguous,
+                            (int)contiguousLength);
         return RecordFindAdapterResult(adapter, SP_RETURN_ERROR);
     }
     adapter->Pool.PhysicalBase = (ULONGLONG)physical.QuadPart;
@@ -3888,6 +4730,8 @@ AppleNvmeHwFindAdapter(
             (ULONGLONG)(adapter->Pool.PhysicalBase >> 32),
             (ULONGLONG)(adapter->Pool.PhysicalBase & 0xffffffffu),
             adapter->Pool.Size);
+    AppleNvmeHvProgress(ANS_HV_KIND_ENTRYPOINT, AppleNvmeEntryFindAdapterFound,
+                        (int)adapter->Pool.Size);
     return RecordFindAdapterResult(adapter, SP_RETURN_FOUND);
 }
 
@@ -3906,6 +4750,8 @@ AppleNvmeHwInitialize(PVOID DeviceExtension)
     ANS_LOG("HwInitialize: interrupt connected; "
             "StorPortEnablePassiveInitialization=%u\n",
             enabled ? 1u : 0u);
+    AppleNvmeHvProgress(ANS_HV_KIND_ENTRYPOINT, AppleNvmeEntryHwInitialize,
+                        enabled ? 1 : 0);
     return enabled;
 }
 
@@ -3917,6 +4763,9 @@ AppleNvmeHwPassiveInitialize(PVOID DeviceExtension)
 
     ANS_LOG("HwPassiveInitialize: starting ANS bring-up (profile=%d)\n",
             (int)adapter->Profile);
+    AppleNvmeHvProgress(ANS_HV_KIND_ENTRYPOINT,
+                        AppleNvmeEntryHwPassiveInitialize,
+                        (int)adapter->Profile);
     /*
      * Distinguishes "StorPort never got this far" from "bring-up ran and
      * failed". Those look identical from the devnode, and 0xC0000001 is
@@ -4385,6 +5234,26 @@ CompleteRequest(
     _Inout_ PSCSI_REQUEST_BLOCK Srb
     )
 {
+    /*
+     * Every completion passes here, including the ones refused before the
+     * function switch, so this sees the requests that decide whether a LUN
+     * appears at all.  Emitted BEFORE RequestComplete: once StorPort owns the
+     * SRB again it may be freed or reused, and reading SrbStatus back off it
+     * afterwards would be a use-after-free.
+     */
+    if (Adapter != NULL &&
+        Adapter->ScsiTraceCount < APPLE_NVME_SCSI_TRACE_LIMIT) {
+        ULONG opcode = Srb->Function == SRB_FUNCTION_EXECUTE_SCSI ?
+                       Srb->Cdb[0] : 0x100u | Srb->Function;
+
+        ++Adapter->ScsiTraceCount;
+        AppleNvmeHvProgress(
+            ANS_HV_KIND_SCSI, opcode & 0xffu,
+            (int)(((ULONG)Adapter->ScsiTraceCount << 16) |
+                  ((ULONG)Srb->SrbStatus << 8) |
+                  (opcode > 0xffu ? 0x2u : 0u) |
+                  (Adapter->HardwareReady ? 0x1u : 0u)));
+    }
     StorPortNotification(RequestComplete, Adapter, Srb);
     StorPortNotification(NextRequest, Adapter);
 }
@@ -4554,6 +5423,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      */
     ANS_LOG("DriverEntry: build-policy=%s DriverVer=0.23.0.0\n",
             APPLE_NVME_BUILD_POLICY);
+    AppleNvmeHvProgress(ANS_HV_KIND_ENTRY, 0, NTASI_APPLE_NVME_REQUIRE_READ_ONLY);
     /*
      * Keep the service key path for the telemetry publisher's fallback. One
      * binary backs three services (AppleNvmeT8015/Sart2/Sart3), so this cannot
