@@ -120,7 +120,14 @@ struct ntasi_aic3_csrt_v1 ntasi_aic3_t8142_fixture(void)
  * 249 of them inside [32, 1024), and neither 995 nor 996 among them. That has
  * to be checked rather than assumed: translation is otherwise the identity, so
  * publishing a number that is ALSO a live physical line would silently deliver
- * some other device's interrupts under this device's INTID.
+ * some other device's interrupts under this device's INTID. 997 was added for
+ * usb-drd0 on 2026-08-15 by re-running the same walk: of 980..999 only 984 is
+ * claimed, so 997 is free.
+ *
+ * usb-drd0's ADT `interrupts` is <1511 1512 1513 1514 1489> and 1511, index 0,
+ * is the DWC3/xHCI controller line -- the same index T8103 published as its
+ * lone 777. Only the left port is aliased: usb-drd1 carries the debug proxy's
+ * own cable and m1n1 removes it from the guest device tree entirely.
  *
  * J414s publishes 37..46 for its own aliases. Those are not portable here --
  * 37 is a real line on T8142.
@@ -128,6 +135,7 @@ struct ntasi_aic3_csrt_v1 ntasi_aic3_t8142_fixture(void)
 static const struct ntasi_csrt_alias_entry_v1 t8142_aliases[] = {
     {995, 1277}, /* dockchannel-mtp: built-in keyboard + trackpad */
     {996, 1155}, /* ans: internal NVMe storage */
+    {997, 1511}, /* usb-drd0: left Type-C port, xHCI host */
 };
 
 _Static_assert(sizeof(t8142_aliases) / sizeof(t8142_aliases[0]) ==

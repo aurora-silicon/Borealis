@@ -31,7 +31,7 @@ struct ntasi_aic3_csrt_v1 ntasi_aic3_t8142_fixture(void);
  * deliver one device's interrupts under another's INTID, which presents as a
  * wedged machine rather than as an error.
  */
-#define NTASI_AIC3_T8142_ALIAS_COUNT 2u
+#define NTASI_AIC3_T8142_ALIAS_COUNT 3u
 
 const struct ntasi_csrt_alias_entry_v1 *ntasi_aic3_t8142_aliases(size_t *count);
 
