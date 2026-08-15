@@ -777,6 +777,12 @@ paging_diagnostics:
                (uint32_t)diagnostics.display_resume_last_status,
                diagnostics.display_resume_selected_fps_16_16,
                diagnostics.display_fixed_120_enabled);
+        /* v50: knob vs achievement.  mode=1 open=0 = IOMFB requested but the
+         * first_client_open chain failed and the iboot path is carrying the
+         * panel (check the display start telemetry for the failing step). */
+        printf("DCP_CLIENT mode=%" PRIu32 " iomfb_open=%" PRIu32 "\n",
+               diagnostics.display_dcp_client_mode,
+               diagnostics.display_iomfb_client_open);
         printf("QUEUE_CREATE step=%" PRIu32 " status=0x%08" PRIx32 "\n",
                diagnostics.queue_create_failure_step,
                (uint32_t)diagnostics.queue_create_failure_status);
@@ -1521,6 +1527,44 @@ paging_diagnostics:
         printf("CDD_PITCH source=%" PRIu32 " destination=%" PRIu32 "\n",
                diagnostics.cdd_source_pitch,
                diagnostics.cdd_destination_pitch);
+        printf("ISR entries=%" PRIu32 " claims=%" PRIu32
+               " display_claims=%" PRIu32 " mailbox_messages=%" PRIu32 "\n",
+               diagnostics.isr_entries, diagnostics.isr_claims,
+               diagnostics.isr_display_claims,
+               diagnostics.isr_mailbox_messages);
+        /* v51 scanout-donor adoption.  ONE-BOOT VERDICT:
+         *   ADOPT success>=1 failure=0 active>=1
+         *   SCANOUT_CONTENT adopted=1 byte_or!=0x00
+         * means DWM's Honeykrisp rendering IS the panel-source memory.
+         * ADOPT latch=0 means the deployed ICD does not mark donors (stale
+         * Honeykrisp build); failure_reason decodes per enum
+         * agxw_adopt_failure_reason in agxw_contract.h. */
+        printf("ADOPT latch=%" PRIu32 " overwrites=%" PRIu32
+               " success=%" PRIu32 " failure=%" PRIu32
+               " failure_reason=%" PRIu32 " active=%" PRIu32
+               " severed=%" PRIu32 "\n",
+               diagnostics.adopt_donor_latch_count,
+               diagnostics.adopt_donor_latch_overwrites,
+               diagnostics.adopt_success_count,
+               diagnostics.adopt_failure_count,
+               diagnostics.adopt_last_failure_reason,
+               diagnostics.adopt_active_count,
+               diagnostics.adopt_severed_count);
+        printf("ADOPT_DISPLAY references=%" PRIu32 " failures=%" PRIu32
+               " cdd_touches=%" PRIu32 "\n",
+               diagnostics.adopt_display_references,
+               diagnostics.adopt_display_reference_failures,
+               diagnostics.adopt_cdd_touch_count);
+        printf("SCANOUT_CONTENT status=0x%08" PRIx32
+               " adopted=%" PRIu32 " generation=%" PRIu32
+               " byte_or=0x%02" PRIx32 " nonzero_pages=%" PRIu32
+               "/%" PRIu32 "\n",
+               (uint32_t)diagnostics.scanout_sample_status,
+               diagnostics.scanout_sample_adopted,
+               diagnostics.scanout_sample_generation,
+               diagnostics.scanout_sample_byte_or,
+               diagnostics.scanout_sample_nonzero_pages,
+               diagnostics.scanout_sample_pages);
         printf("AGXW_PAGING_DIAGNOSTICS_PASS\n");
         goto cleanup;
     }

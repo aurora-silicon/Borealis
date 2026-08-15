@@ -1220,14 +1220,6 @@ TestBeaconFrame(void)
 {
     static const uint8_t bssid[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
     static const uint8_t ies[] = {0x00, 0x03, 'A', 'B', 'C'};
-    static const uint8_t expectedHeader[24] = {
-        0x80, 0x00,                         /* frame control: beacon      */
-        0x00, 0x00,                         /* duration                   */
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, /* addr1: DA, broadcast       */
-        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, /* addr2: SA == BSSID         */
-        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, /* addr3: BSSID               */
-        0x00, 0x00,                         /* sequence control           */
-    };
     struct apple_bcm_wifi_bss bss;
     uint8_t frame[64];
     size_t n;
@@ -1236,24 +1228,29 @@ TestBeaconFrame(void)
     memcpy(bss.bssid, bssid, 6);
     bss.beacon_interval = 100u;
     bss.capability = 0x0411u;
-    bss.ies = ies;
+    bss.ies = ies; /* {00 03 ABC} -- a leading (bogus) SSID element */
     bss.ie_length = (uint16_t)sizeof(ies);
 
     memset(frame, 0xa5, sizeof(frame));
     n = AppleBcmWifiBuildBeaconFrame(&bss, frame, sizeof(frame));
 
-    CHECK(n == 24u + 12u + sizeof(ies),
-          "a beacon is 24 header + 12 fixed body + the IEs");
-    CHECK(memcmp(frame, expectedHeader, sizeof(expectedHeader)) == 0,
-          "the 24-byte MAC header is byte-exact");
-    CHECK(AllZero(frame + 24, 8),
-          "the timestamp is a synthetic zero (the escan path has no TSF)");
-    CHECK(ReadLe16(frame + 32) == 100u,
-          "beacon interval is little-endian at +32");
-    CHECK(ReadLe16(frame + 34) == 0x0411u,
-          "capability information is little-endian at +34");
-    CHECK(memcmp(frame + 36, ies, sizeof(ies)) == 0,
-          "the IEs are copied verbatim starting at +36");
+    /*
+     * Body-only blob (NO MAC header): WiFiCx reads capability at body+0xa and
+     * IEs at body+0xc. ssid_length is 0: emit ONE empty SSID element from the
+     * fixed field and STRIP the blob's own leading SSID element -- 12 fixed +
+     * 2 (empty SSID) + 0 (the blob's 5-byte SSID element dropped) = 14.
+     */
+    CHECK(n == 12u + 2u,
+          "ssid_length 0: 12-byte fixed body + a 2-byte empty SSID element");
+    CHECK(AllZero(frame + 0, 8),
+          "the timestamp is a synthetic zero at +0 (the escan path has no TSF)");
+    CHECK(ReadLe16(frame + 8) == 100u,
+          "beacon interval is little-endian at body+8");
+    CHECK(ReadLe16(frame + 10) == 0x0411u,
+          "capability information is little-endian at body+0xa, where WiFiCx reads it");
+    CHECK(frame[12] == 0x00u && frame[13] == 0x00u,
+          "the SSID element begins at body+0xc, where WiFiCx begins IE parsing; "
+          "one empty SSID element is emitted, the blob's SSID element is dropped");
     CHECK(frame[n] == 0xa5u, "nothing is written past the returned length");
 
     /* Refusals. */
@@ -1270,10 +1267,10 @@ TestBeaconFrame(void)
     CHECK(AppleBcmWifiBuildBeaconFrame(&bss, frame, sizeof(frame)) == 0,
           "a non-zero ie_length with a NULL blob is refused");
     bss.ie_length = 0u;
-    CHECK(AppleBcmWifiBuildBeaconFrame(&bss, frame, sizeof(frame)) == 36u,
-          "a BSS with no IEs still yields the 36-byte fixed frame");
-    CHECK(AppleBcmWifiBuildBeaconFrame(&bss, frame, 35u) == 0,
-          "35 bytes cannot hold even an IE-less beacon");
+    CHECK(AppleBcmWifiBuildBeaconFrame(&bss, frame, sizeof(frame)) == 14u,
+          "no IEs still yields 12 fixed + the 2-byte empty SSID element");
+    CHECK(AppleBcmWifiBuildBeaconFrame(&bss, frame, 13u) == 0,
+          "13 bytes cannot hold the fixed body plus the empty SSID element");
 
     /*
      * SSID synthesis: a named BSS (fixed SSID field populated) emits its own
@@ -1300,14 +1297,14 @@ TestBeaconFrame(void)
 
         memset(nf, 0xa5, sizeof(nf));
         m = AppleBcmWifiBuildBeaconFrame(&named, nf, sizeof(nf));
-        CHECK(m == 36u + 5u + 4u,
-              "named beacon: fixed + synthesized SSID IE + blob minus its "
-              "leading SSID IE");
-        CHECK(nf[36] == 0x00u && nf[37] == 0x03u &&
-                  memcmp(nf + 38, "Net", 3) == 0,
-              "the synthesized SSID element carries the fixed-field name");
-        CHECK(nf[41] == 0x01u && nf[42] == 0x02u && nf[43] == 0xaau &&
-                  nf[44] == 0xbbu,
+        CHECK(m == 12u + 5u + 4u,
+              "named beacon: 12 fixed body + synthesized SSID IE + blob minus "
+              "its leading SSID IE");
+        CHECK(nf[12] == 0x00u && nf[13] == 0x03u &&
+                  memcmp(nf + 14, "Net", 3) == 0,
+              "the synthesized SSID element carries the fixed-field name at body+0xc");
+        CHECK(nf[17] == 0x01u && nf[18] == 0x02u && nf[19] == 0xaau &&
+                  nf[20] == 0xbbu,
               "the blob's non-SSID IEs follow, its leading SSID IE dropped");
 
         /* A named BSS with no IE blob still gets its SSID element. */
@@ -1315,10 +1312,10 @@ TestBeaconFrame(void)
         named.ie_length = 0u;
         memset(nf, 0xa5, sizeof(nf));
         m = AppleBcmWifiBuildBeaconFrame(&named, nf, sizeof(nf));
-        CHECK(m == 36u + 5u,
-              "named beacon with no blob is fixed + the synthesized SSID IE");
-        CHECK(nf[36] == 0x00u && nf[37] == 0x03u &&
-                  memcmp(nf + 38, "Net", 3) == 0,
+        CHECK(m == 12u + 5u,
+              "named beacon with no blob is 12 fixed body + the synthesized SSID IE");
+        CHECK(nf[12] == 0x00u && nf[13] == 0x03u &&
+                  memcmp(nf + 14, "Net", 3) == 0,
               "the SSID element is still synthesized with no blob present");
     }
 }
@@ -1546,15 +1543,20 @@ TestSecurityFromParsedResult(void)
           "the parsed BSS classifies straight out of its own IE blob");
 
     frameLength = AppleBcmWifiBuildBeaconFrame(&bss, frame, sizeof(frame));
-    CHECK(frameLength == 36u + sizeof(g_sampleIes),
-          "the parsed BSS synthesizes a beacon of the expected length");
-    CHECK(memcmp(frame + 10, bssid, 6) == 0 &&
-              memcmp(frame + 16, bssid, 6) == 0,
-          "the synthesized beacon carries the parsed BSSID twice");
-    CHECK(ReadLe16(frame + 32) == 100u && ReadLe16(frame + 34) == 0x0431u,
-          "the synthesized beacon carries the parsed interval and capability");
-    CHECK(memcmp(frame + 36, g_sampleIes, sizeof(g_sampleIes)) == 0,
-          "the synthesized beacon carries the IEs verbatim");
+    /*
+     * Body-only blob: 12-byte fixed body then the IEs. g_sampleIes begins with
+     * its own {00 04 "Home"} SSID element, which the builder strips and re-emits
+     * byte-identically from the fixed field, so the length nets out to
+     * 12 + sizeof(g_sampleIes) and the IEs appear verbatim at body+0xc.
+     * The BSSID is carried by the WDI_TLV_BSSID container, not the frame body.
+     */
+    CHECK(frameLength == 12u + sizeof(g_sampleIes),
+          "the parsed BSS synthesizes a beacon body of the expected length");
+    CHECK(ReadLe16(frame + 8) == 100u && ReadLe16(frame + 10) == 0x0431u,
+          "the synthesized body carries the parsed interval at +8 and "
+          "capability at +0xa (where WiFiCx reads it)");
+    CHECK(memcmp(frame + 12, g_sampleIes, sizeof(g_sampleIes)) == 0,
+          "the IEs begin at body+0xc verbatim (synth SSID == stripped SSID)");
 }
 
 int

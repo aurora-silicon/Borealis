@@ -245,6 +245,34 @@ enum agxw_alloc_flags {
     AGXW_ALLOC_PRIMARY     = (1u << 5),  /* desktop primary; requires
                                           * SHAREABLE and excludes WRITEBACK,
                                           * VM_PRIVATE, and NO_CPU_MAP. */
+    AGXW_ALLOC_PITCH_ALIGN128 = (1u << 6), /* linear standard surface uses the
+                                          * 128-byte-aligned pitch, not
+                                          * width*4 (see agxw_contract.h). */
+    AGXW_ALLOC_SCANOUT_DONOR  = (1u << 7), /* Honeykrisp-only: latch this BO as
+                                          * the calling process's pending
+                                          * scanout-content donor.  Requires
+                                          * SHAREABLE; excludes WRITEBACK,
+                                          * VM_PRIVATE, NO_CPU_MAP, PRIMARY,
+                                          * PITCH_ALIGN128, ADOPT_EXISTING. */
+    AGXW_ALLOC_ADOPT_EXISTING = (1u << 8), /* D3D-UMD-only: this primary's
+                                          * DISPLAYED content is the donor the
+                                          * same process latched immediately
+                                          * before.  Requires PRIMARY; excludes
+                                          * PITCH_ALIGN128.  The KMD validates
+                                          * process identity, donor liveness
+                                          * (create-generation stamped) and
+                                          * exact rounded byte size, and FAILS
+                                          * THE CREATE on any mismatch.
+                                          * Motivation: dxgkrnl refuses every
+                                          * cross-device import of a bare
+                                          * allocation (tagged local import
+                                          * 242/242 E_INVALIDARG; ShareObjects
+                                          * on an allocation handle
+                                          * 0xc000000d), so DWM's Honeykrisp
+                                          * image and the runtime primary can
+                                          * only be the same bytes if the KMD
+                                          * itself scans the donor's pages out
+                                          * for the adopting primary. */
 };
 
 typedef struct _AGXW_ALLOC_PRIVATE {

@@ -13,6 +13,7 @@
 
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +22,38 @@ extern "C" {
 static inline void triton_log_raw(const char *line)
 {
     OutputDebugStringA(line);
+
+    /*
+     * Also append to a file when AURORA_TRITON_LOG names one.
+     *
+     * OutputDebugString alone is unreadable in this bring-up: dwm.exe and
+     * LogonUI.exe run in session 1 while the only way in is an ssh shell in
+     * session 0, and the DBWIN_BUFFER shared section is per-session -- a
+     * listener on the far side captures nothing. That cost a diagnostic cycle.
+     *
+     * Opened and closed per line on purpose: this runs inside the compositor,
+     * the process can be killed at any moment, and a held handle would both
+     * lose buffered lines and keep the file locked against the host tooling.
+     * Failure is silent by design; a diagnostic must never change behaviour.
+     */
+    {
+        char path[MAX_PATH];
+        DWORD n = GetEnvironmentVariableA("AURORA_TRITON_LOG", path,
+                                          (DWORD)sizeof(path));
+        if (n != 0u && n < (DWORD)sizeof(path)) {
+            HANDLE h = CreateFileA(path, FILE_APPEND_DATA,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                       FILE_SHARE_DELETE,
+                                   NULL, OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                DWORD len = (DWORD)strlen(line);
+                (void)WriteFile(h, line, len, &written, NULL);
+                CloseHandle(h);
+            }
+        }
+    }
 }
 
 #define TR_LOG(fmt, ...) do {                                         \

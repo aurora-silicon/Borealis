@@ -378,6 +378,7 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define SWAP_REC_FLAGS2_OFFSET 0x48u
 #define SWAP_REC_SWAP_ID_OFFSET 0x50u
 #define SWAP_REC_SURF_IDS_OFFSET 0x54u
+#define SWAP_REC_RECT_SIZE 0x10u
 #define SWAP_REC_SRC_RECTS_OFFSET 0x64u
 #define SWAP_REC_SURF_FLAGS_OFFSET 0xA4u
 #define SWAP_REC_DST_RECTS_OFFSET 0xC4u
@@ -514,6 +515,12 @@ int asi_dcpep_swap_submit_v13_5_validate(
     if (config->stride != config->width * 4u) {
         return ASI_DCPEP_ERR_RANGE;
     }
+    /* Slot 0 is the inherited boot framebuffer and is documented unusable on
+     * some machines; the blend range is 1..MAX_BLEND_SURFACES. */
+    if (config->surface_slot == 0u ||
+        config->surface_slot > ASI_DCPEP_SWAP_MAX_BLEND_SURFACES) {
+        return ASI_DCPEP_ERR_ARGUMENT;
+    }
     if (config->use_backlight &&
         config->backlight_power != 0u &&
         config->backlight_power != ASI_DCPEP_BACKLIGHT_POWER_ON) {
@@ -536,6 +543,8 @@ int asi_dcpep_swap_submit_v13_5_pack(
     uint8_t *surface;
     uint64_t buffer_size64;
     uint32_t index;
+    uint32_t slot;
+    uint32_t swap_enabled;
     size_t offset;
     int validate_status;
 
@@ -551,15 +560,26 @@ int asi_dcpep_swap_submit_v13_5_pack(
     put_u64le(swap_record + SWAP_REC_FLAGS1_OFFSET, UINT64_C(0x861202));
     put_u64le(swap_record + SWAP_REC_FLAGS2_OFFSET, UINT64_C(0x04));
     put_u32le(swap_record + SWAP_REC_SWAP_ID_OFFSET, config->swap_id);
-    put_u32le(swap_record + SWAP_REC_SURF_IDS_OFFSET, config->surface_id);
-    put_rect(swap_record, SWAP_REC_SRC_RECTS_OFFSET, config->width,
-             config->height);
-    put_u32le(swap_record + SWAP_REC_SURF_FLAGS_OFFSET, 1u);
-    put_rect(swap_record, SWAP_REC_DST_RECTS_OFFSET, config->width,
-             config->height);
-    put_u32le(swap_record + SWAP_REC_SWAP_ENABLED_OFFSET, UINT32_C(0x80000007));
-    put_u32le(swap_record + SWAP_REC_SWAP_COMPLETED_OFFSET, UINT32_C(0x80000007));
-    put_u32le(swap_record + SWAP_REC_BG_COLOR_OFFSET, 0);
+    /* Every per-surface array in the swap record is slot-indexed: surf_ids
+     * and surf_flags are u32[4], src_rect and dst_rect are dcp_rect[4].
+     * Describe the surface in the same slot swap_enabled names. */
+    slot = config->surface_slot;
+    put_u32le(swap_record + SWAP_REC_SURF_IDS_OFFSET + slot * 4u,
+              config->surface_id);
+    put_rect(swap_record, SWAP_REC_SRC_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
+             config->width, config->height);
+    put_u32le(swap_record + SWAP_REC_SURF_FLAGS_OFFSET + slot * 4u, 1u);
+    put_rect(swap_record, SWAP_REC_DST_RECTS_OFFSET + slot * SWAP_REC_RECT_SIZE,
+             config->width, config->height);
+    swap_enabled = UINT32_C(1) << slot;
+    if (config->clear_surfaces)
+        swap_enabled |= ASI_DCPEP_SWAP_SET_BACKGROUND |
+                        ASI_DCPEP_SWAP_STARTUP_CLEAR_MASK;
+    put_u32le(swap_record + SWAP_REC_SWAP_ENABLED_OFFSET, swap_enabled);
+    /* "These fields should be set together." */
+    put_u32le(swap_record + SWAP_REC_SWAP_COMPLETED_OFFSET, swap_enabled);
+    put_u32le(swap_record + SWAP_REC_BG_COLOR_OFFSET,
+              config->clear_surfaces ? UINT32_C(0xFF000000) : 0u);
     put_u64le(swap_record + SWAP_REC_BL_UNK_OFFSET, 1u);
     put_u32le(swap_record + SWAP_REC_BL_VALUE_OFFSET,
               config->use_backlight ? config->backlight_dac
@@ -577,7 +597,7 @@ int asi_dcpep_swap_submit_v13_5_pack(
     offset = ASI_DCPEP_SWAP_REC_V13_5_SIZE;
     for (index = 0; index < ASI_DCPEP_SWAP_SURFACE_COUNT; index++) {
         surface = out + offset;
-        if (index == 0) {
+        if (index == slot) {
             pack_linear_surface(surface, config->surface_id, config->width,
                                 config->height, config->stride,
                                 (uint32_t)buffer_size64);
@@ -587,7 +607,7 @@ int asi_dcpep_swap_submit_v13_5_pack(
         offset += ASI_DCPEP_IOSURFACE_V13_5_SIZE;
     }
     for (index = 0; index < ASI_DCPEP_SWAP_SURFACE_COUNT; index++) {
-        put_u64le(out + offset, index == 0 ? config->surface_iova : 0);
+        put_u64le(out + offset, index == slot ? config->surface_iova : 0);
         offset += sizeof(uint64_t);
     }
     /* V13.5's four opaque surface-address companions are zero for linear
@@ -620,9 +640,9 @@ int asi_dcpep_swap_submit_v13_5_pack(
 
     /* Pointer null markers are appended in method-argument order. */
     out[offset++] = 0; /* swap_rec */
-    out[offset++] = 0; /* surfaces[0] */
-    for (index = 1; index < ASI_DCPEP_SWAP_SURFACE_COUNT; index++)
-        out[offset++] = 1;
+    /* surf_null[]: false for the live slot, true for the rest. */
+    for (index = 0; index < ASI_DCPEP_SWAP_SURFACE_COUNT; index++)
+        out[offset++] = index == slot ? 0 : 1;
     for (index = 0; index < ASI_DCPEP_SWAP_SURFACE2_COUNT; index++)
         out[offset++] = 1;
     out[offset++] = 0; /* unkOutBool is an output reference */

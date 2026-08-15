@@ -376,12 +376,18 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
             AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU);
         goto OpenPublication;
     }
-    if (Adapter->DisplayScanoutCaps.completion_source !=
-            APPLE_DISPLAY_COMPLETION_DCPEP_D589 ||
+    if ((Adapter->DisplayScanoutCaps.completion_source !=
+             APPLE_DISPLAY_COMPLETION_DCPEP_D589 &&
+         Adapter->DisplayScanoutCaps.completion_source !=
+             APPLE_DISPLAY_COMPLETION_DCPEP_POLLED &&
+         Adapter->DisplayScanoutCaps.completion_source !=
+             APPLE_DISPLAY_COMPLETION_IBOOT_SYNC) ||
         Adapter->DisplayScanoutCaps.retirement_model !=
             APPLE_DISPLAY_RETIREMENT_EXACT_SWAP) {
         /* Never accept a capability pair that promises retirement without a
-         * completion source (or vice versa). */
+         * completion source (or vice versa).  Either D589 carrier is a valid
+         * source: the message and the retirement it proves are identical, and
+         * the display side only reports POLLED after observing one. */
         status = STATUS_GRAPHICS_DRIVER_MISMATCH;
         goto DirectFailure;
     }
@@ -1077,6 +1083,24 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
             surface->Allocation == View->Allocation &&
             surface->PrimaryAddress.QuadPart == PrimaryAddress.QuadPart) {
             surface->LastUseGeneration = Generation;
+            /* A cache hit skips MapScanout, which is the point -- but a
+             * fallback-backed surface is scanned out of driver-owned pages
+             * that only got the primary's contents at map time.  Without this
+             * the panel would keep showing the frame that was current when the
+             * surface was first mapped. */
+            if (surface->FallbackBacked) {
+                NTSTATUS resync = AgxwResyncDisplayFallbackBacking(
+                    Adapter, surface->Allocation);
+                (VOID)InterlockedIncrement(
+                    &Adapter->DisplayFallbackResyncCount);
+                if (!NT_SUCCESS(resync)) {
+                    (VOID)InterlockedIncrement(
+                        &Adapter->DisplayFallbackResyncFailures);
+                    return AgxwDisplayGetOrMapResult(
+                        Adapter, resync,
+                        AGXW_DISPLAY_GET_OR_MAP_STAGE_CACHE_HIT);
+                }
+            }
             *SurfaceOut = surface;
             return AgxwDisplayGetOrMapResult(
                 Adapter, STATUS_SUCCESS,
@@ -1107,9 +1131,12 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
             AGXW_DISPLAY_GET_OR_MAP_STAGE_REFERENCE_PAGES);
     }
     surface->PhysicalReferenceCount = reference_count;
+    surface->FallbackBacked = FALSE;
     for (index = 0u; index < reference_count; index++) {
         surface->PhysicalPages[index] =
             surface->PhysicalReferences[index].PhysicalAddress;
+        if (surface->PhysicalReferences[index].Fallback != 0u)
+            surface->FallbackBacked = TRUE;
     }
     (VOID)AgxwDisplayGetOrMapResult(
         Adapter, STATUS_PENDING,
@@ -1441,6 +1468,39 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                     KeMemoryBarrier();
                     (VOID)InterlockedExchange(
                         &adapter->DisplayPendingPresent.InUse, 1);
+                    /*
+                     * IBOOT_SYNC has no asynchronous completion to wait for.
+                     * PresentScanout returned only after DCP acknowledged the
+                     * surface change over a blocking EPIC command, so the
+                     * present is already complete and must be retired here --
+                     * the same thing the DIAGNOSTIC_CPU branch above does on a
+                     * successful copy.
+                     *
+                     * Without this the CRTC stream never advances: the first
+                     * flip is dequeued and never completed, dxgkrnl never
+                     * retires it, no second SetVidPnSourceAddress is ever
+                     * issued, and the panel holds whatever that one flip left.
+                     * That is exactly the presents=1/1 completions=0 signature
+                     * measured on 0.1.318.
+                     */
+                    if (NT_SUCCESS(status) &&
+                        adapter->DisplayScanoutCaps.completion_source ==
+                            APPLE_DISPLAY_COMPLETION_IBOOT_SYNC) {
+                        (VOID)InterlockedIncrement(
+                            &adapter->DisplayScanoutCompletionCount);
+                        (VOID)InterlockedIncrement(
+                            &adapter->DisplayScanoutCompletionCompletedCount);
+                        (VOID)InterlockedExchange64(
+                            &adapter->DisplayFlipCompletedGeneration,
+                            (LONG64)generation);
+                        (VOID)InterlockedExchange64(
+                            &adapter->DisplayFlipDisplayedAddress,
+                            address.QuadPart);
+                        (VOID)InterlockedExchange(
+                            &adapter->DisplayPendingPresent.InUse, 0);
+                        RtlZeroMemory(&adapter->DisplayPendingPresent,
+                                      sizeof(adapter->DisplayPendingPresent));
+                    }
                 } else if (NT_SUCCESS(status)) {
                     status = STATUS_DEVICE_PROTOCOL_ERROR;
                     (VOID)InterlockedExchange(

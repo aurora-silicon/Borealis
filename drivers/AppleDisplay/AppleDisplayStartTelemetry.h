@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define APPLE_DISPLAY_START_TELEMETRY_SIGNATURE UINT32_C(0x54534441) /* ADST */
-#define APPLE_DISPLAY_START_TELEMETRY_VERSION 5u
+#define APPLE_DISPLAY_START_TELEMETRY_VERSION 6u
 #define APPLE_DISPLAY_START_TELEMETRY_VALUE L"AppleDisplayStartTelemetryV1"
 #define APPLE_DISPLAY_DCPEP_CORE_NOT_ATTEMPTED INT32_C(0x7fffffff)
 
@@ -117,10 +117,30 @@ struct apple_display_start_telemetry_v1 {
     uint64_t dcpep_last_payload;
     uint32_t dcpep_init_message_count;
     uint32_t dcpep_init_ignored_count;
+
+    /* v6: IOMFB AP-client bring-up evidence.  dcp_client_mode is the knob as
+     * READ at this start (0 iboot / 1 iomfb) -- distinct from
+     * iomfb_client_open, which is the mode ACHIEVED.  iomfb_open_status is
+     * the core chain status (0 OK; ASI_DCP_IOMFB_* negatives; the
+     * NOT_ATTEMPTED sentinel when the mode was iboot or dcpep never
+     * initialized) and iomfb_open_step names the A401..A411 step reached.
+     * The storm counters answer the first hardware question outright: did
+     * the boot storm arrive, was every callback modeled, and if not, which
+     * id was the first stranger. */
+    uint32_t dcp_client_mode;
+    uint32_t iomfb_client_open;
+    int32_t iomfb_open_status;
+    uint32_t iomfb_open_step;
+    int32_t iomfb_boot1_status;
+    uint32_t iomfb_storm_handled;
+    uint32_t iomfb_storm_unknown;
+    uint32_t iomfb_last_unknown_id;
 };
 
+#define APPLE_DISPLAY_IOMFB_OPEN_NOT_ATTEMPTED INT32_C(0x7fffffff)
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_display_start_telemetry_v1) == 232u,
+_Static_assert(sizeof(struct apple_display_start_telemetry_v1) == 264u,
                "ADST ABI size changed without a version bump");
 #endif
 

@@ -34,8 +34,11 @@ build_and_run agxw-backing-pool \
     "$root/core/agxw_backing_pool.c" \
     "$root/tests/AgxwBackingPoolTests.c"
 
+# The m1n1 checkout is a sibling of the repository root.  AURORA_M1N1_ROOT
+# overrides the relative default so the suite also runs from a git worktree
+# nested inside the repo (where ../../.. is not the repo's parent).
 build_and_run agxw-backing-pool-parity \
-    -I "$root/../../../m1n1/src" \
+    -I "${AURORA_M1N1_ROOT:-$root/../../../m1n1}/src" \
     "$root/tests/AgxwBackingPoolParityTests.c"
 
 # The WDDM GET_PARAMS/GET_TIME implementation deliberately reuses the exact

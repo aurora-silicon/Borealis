@@ -27,6 +27,9 @@ def block(source: str, start: str, end: str) -> str:
 
 checks = 0
 
+# The poll..stop span covers both the nonblocking poll and the dispatch
+# entry it delegates to (asi_dcp_dcpep_runtime_dispatch also serves the
+# platform's shared iboot pump, so the classification logic lives once).
 poll = block(
     RUNTIME,
     "int asi_dcp_dcpep_runtime_poll(",
@@ -35,9 +38,10 @@ poll = block(
 for token in (
     "runtime->call_pending != 0",
     "status = service_once(runtime, &message);",
+    "asi_dcp_dcpep_runtime_dispatch(runtime, message.payload)",
     "ack ||",
     "runtime->unrecognised_messages++",
-    "status = dispatch_callback(runtime, message.payload);",
+    "status = dispatch_callback(runtime, payload);",
 ):
     require(token in poll, f"nonblocking runtime poll omits {token}")
     checks += 1
@@ -80,16 +84,44 @@ caps = block(
     "static NTSTATUS AppleDisplayQueryScanoutCapsV3(",
     "static NTSTATUS AppleDisplayPresentScanoutV3(",
 )
-require("Device->DcpPlatform.PollingOnly" in caps and
-        "!Device->DcpPlatform.InterruptsReady" in caps and
+# asi_disp_swap_caps derives HasCompletion from DcpepReady alone, which is an
+# assumption rather than evidence. The published pair must be re-gated on a
+# completion this driver actually observed, and the interrupt-backed D589
+# source may never be claimed by polling-only hardware.
+require("Device->DcpPlatform.InterruptsReady" in caps and
+        "Device->DcpPlatform.PollingOnly" in caps and
+        "Device->PolledSwapCompletionProven" in caps and
         "HasCompletion = false;" in caps and
         "Retirement = ASI_DISP_SWAP_RETIREMENT_QUIESCE;" in caps,
-        "polling-only hardware still advertises an unproven D589 source")
+        "polling-only hardware still advertises an unproven completion source")
+checks += 1
+d589 = caps.index("APPLE_DISPLAY_COMPLETION_DCPEP_D589")
+polled = caps.index("APPLE_DISPLAY_COMPLETION_DCPEP_POLLED")
+require(caps.index("Device->DcpPlatform.InterruptsReady") < d589 < polled,
+        "the interrupt-backed D589 source is not gated on InterruptsReady")
+checks += 1
+require(caps.index("Device->PolledSwapCompletionProven") < polled,
+        "the polled source is not gated on an observed completion")
 checks += 1
 require(caps.index("asi_disp_swap_caps") <
-        caps.index("Device->DcpPlatform.PollingOnly") <
+        caps.index("Device->DcpPlatform.InterruptsReady") <
         caps.index("OutCaps->completion_source"),
-        "polling-only downgrade does not govern the published capability pair")
+        "the evidence gate does not govern the published capability pair")
+checks += 1
+
+# The proof flag is a measurement. It may only be set where a real completion
+# was counted, and nowhere else in the driver.
+probe = block(
+    DISPLAY,
+    "static VOID AppleDisplayProbeSwapCompletion(\n    _Inout_ PAPPLE_DISPLAY_DEVICE Device)",
+    "static NTSTATUS AppleDisplayQueryScanoutCapsV3(",
+)
+require("Swap.completed_count != 0u" in probe and
+        "Device->PolledSwapCompletionProven = TRUE;" in probe,
+        "the swap probe does not require an observed completion")
+checks += 1
+require(DISPLAY.count("PolledSwapCompletionProven = TRUE") == 1,
+        "the polled-completion proof is set outside the swap probe")
 checks += 1
 
 delayed = block(

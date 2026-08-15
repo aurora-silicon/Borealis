@@ -21,10 +21,14 @@
  * outer D3D runtime creates it through pfnAllocateCb, then Aurora's private
  * renamed-DXVK interop method tries to import that same process-local
  * allocation into Honeykrisp as borrowed OPAQUE_WIN32_KMT storage. dxgkrnl
- * can scope the allocation to the outer D3D device, however, while DXVK owns
- * a separate D3DKMT device. Presentable resources therefore have a bounded
- * CPU-copy fallback: GPU rendering stays in Honeykrisp, and Present copies
- * the completed pixels through a staging texture into the runtime allocation.
+ * DOES scope the allocation to the outer D3D device (measured: 45/45 tagged
+ * imports refused) while DXVK owns a separate D3DKMT device, so that route
+ * only remains as a zero-cost A/B probe. Presentable resources therefore
+ * have a bounded CPU-copy fallback: GPU rendering stays in Honeykrisp, and
+ * Present copies the completed pixels through a staging texture into the
+ * runtime allocation. OpenResource consumers instead alias the producer's
+ * pixels through a real dxgkrnl share: D3DKMTShareObjects on the delivered
+ * hKMResource, opened into Honeykrisp's own device (tritonOpenNtShareTexture).
  */
 
 #include "triton.h"
@@ -102,6 +106,9 @@ typedef struct TRITON_VK_INTEROP_DEVICE1_VTBL {
         TRITON_VK_IMAGE, ID3D11Texture2D **);
     HRESULT (STDMETHODCALLTYPE *CreateTexture2DFromD3DKMTAllocation)(
         TRITON_VK_INTEROP_DEVICE1 *, const D3D11_TEXTURE2D_DESC1 *, UINT,
+        ID3D11Texture2D **);
+    HRESULT (STDMETHODCALLTYPE *CreateTexture2DFromNtShareHandle)(
+        TRITON_VK_INTEROP_DEVICE1 *, const D3D11_TEXTURE2D_DESC1 *, HANDLE,
         ID3D11Texture2D **);
 } TRITON_VK_INTEROP_DEVICE1_VTBL;
 
@@ -320,12 +327,11 @@ tritonShareKmObject(D3DKMT_HANDLE object, HANDLE *out_handle)
 }
 
 static BOOL
-tritonMeasureExternalTexture(PTRITON_DEVICE pD,
-                             const D3D11_TEXTURE2D_DESC *desc,
-                             uint64_t *out_size,
-                             TRITON_VK_SUBRESOURCE_LAYOUT *out_layout)
+tritonMeasureTextureObject(PTRITON_DEVICE pD,
+                           ID3D11Texture2D *texture,
+                           uint64_t *out_size,
+                           TRITON_VK_SUBRESOURCE_LAYOUT *out_layout)
 {
-    ID3D11Texture2D *probe = NULL;
     TRITON_VK_INTEROP_SURFACE *surface = NULL;
     TRITON_VK_INTEROP_DEVICE *device = NULL;
     HMODULE loader;
@@ -352,19 +358,14 @@ tritonMeasureExternalTexture(PTRITON_DEVICE pD,
         PFN_TRITON_VK_GET_IMAGE_SUBRESOURCE_LAYOUT target;
     } layout_cast;
 
-    if (pD == NULL || pD->pDev1 == NULL || desc == NULL || out_size == NULL)
+    if (pD == NULL || pD->pDev1 == NULL || texture == NULL ||
+        out_size == NULL)
         return FALSE;
     *out_size = 0;
     if (out_layout != NULL)
         memset(out_layout, 0, sizeof(*out_layout));
-    hr = ID3D11Device1_CreateTexture2D(pD->pDev1, desc, NULL, &probe);
-    if (FAILED(hr) || probe == NULL) {
-        TR_LOG("external: measure CreateTexture2D failed hr=0x%08lx texture=%p",
-               (unsigned long)hr, probe);
-        goto done;
-    }
     hr = ID3D11Texture2D_QueryInterface(
-        probe, &TRITON_IID_IDXGIVkInteropSurface, (void **)&surface);
+        texture, &TRITON_IID_IDXGIVkInteropSurface, (void **)&surface);
     if (FAILED(hr) || surface == NULL) {
         TR_LOG("external: measure interop surface failed hr=0x%08lx surface=%p",
                (unsigned long)hr, surface);
@@ -458,8 +459,32 @@ done:
         device->lpVtbl->Release(device);
     if (surface != NULL)
         surface->lpVtbl->Release(surface);
-    if (probe != NULL)
-        ID3D11Texture2D_Release(probe);
+    return ok;
+}
+
+static BOOL
+tritonMeasureExternalTexture(PTRITON_DEVICE pD,
+                             const D3D11_TEXTURE2D_DESC *desc,
+                             uint64_t *out_size,
+                             TRITON_VK_SUBRESOURCE_LAYOUT *out_layout)
+{
+    ID3D11Texture2D *probe = NULL;
+    HRESULT hr;
+    BOOL ok;
+
+    if (pD == NULL || pD->pDev1 == NULL || desc == NULL || out_size == NULL)
+        return FALSE;
+    *out_size = 0;
+    if (out_layout != NULL)
+        memset(out_layout, 0, sizeof(*out_layout));
+    hr = ID3D11Device1_CreateTexture2D(pD->pDev1, desc, NULL, &probe);
+    if (FAILED(hr) || probe == NULL) {
+        TR_LOG("external: measure CreateTexture2D failed hr=0x%08lx texture=%p",
+               (unsigned long)hr, probe);
+        return FALSE;
+    }
+    ok = tritonMeasureTextureObject(pD, probe, out_size, out_layout);
+    ID3D11Texture2D_Release(probe);
     return ok;
 }
 
@@ -505,6 +530,77 @@ tritonOpenLocalAllocationTexture(PTRITON_DEVICE pD,
     TR_LOG("external: local allocation import=%u hr=0x%08lx texture=%p",
            (unsigned)allocation, (unsigned long)hr, texture);
     interop->lpVtbl->Release(interop);
+    if (SUCCEEDED(hr) && texture != NULL)
+        *out_resource = (ID3D11Resource *)texture;
+    return FAILED(hr) ? hr :
+           (*out_resource != NULL ? S_OK : E_OUTOFMEMORY);
+}
+
+/*
+ * Open a SHARED kernel resource into the renamed-DXVK/Honeykrisp device
+ * through the one cross-device aliasing dxgkrnl permits.
+ *
+ * The tagged local-allocation import above cannot work for this: the
+ * hAllocation delivered by the runtime is scoped to the D3DKMT device that
+ * created it, so every MakeResident/UpdateGpuVirtualAddress Honeykrisp
+ * issues through its own device is refused by dxgkrnl before the KMD is
+ * consulted (measured 45/45 on hardware). A resource share is different:
+ * D3DKMTShareObjects mints an NT handle from the hKMResource this DDI
+ * already receives, and Honeykrisp opens that handle into its own device
+ * with QueryResourceInfoFromNtHandle/OpenResourceFromNtHandle, gaining its
+ * own device-scoped handle to the same pixel store. No second copy, and
+ * lifetime is refcounted by dxgkrnl: the runtime keeps its reference, the
+ * DXVK texture owns only the reference its open created.
+ */
+static HRESULT
+tritonOpenNtShareTexture(PTRITON_DEVICE pD, const D3D11_TEXTURE2D_DESC *desc,
+                         D3DKMT_HANDLE hKMResource,
+                         ID3D11Resource **out_resource)
+{
+    TRITON_VK_INTEROP_DEVICE1 *interop = NULL;
+    ID3D11Texture2D *texture = NULL;
+    HANDLE nt_handle = NULL;
+    D3D11_TEXTURE2D_DESC1 desc1;
+    HRESULT hr;
+
+    if (pD == NULL || pD->pDev1 == NULL || desc == NULL || hKMResource == 0u ||
+        out_resource == NULL)
+        return E_INVALIDARG;
+    *out_resource = NULL;
+    if (!tritonShareKmObject(hKMResource, &nt_handle))
+        return HRESULT_FROM_WIN32(GetLastError());
+
+    hr = ID3D11Device1_QueryInterface(
+        pD->pDev1, &TRITON_IID_IDXGIVkInteropDevice1, (void **)&interop);
+    if (FAILED(hr) || interop == NULL) {
+        TR_LOG("external: NT share interop QI failed hr=0x%08lx",
+               (unsigned long)hr);
+        CloseHandle(nt_handle);
+        return FAILED(hr) ? hr : E_NOINTERFACE;
+    }
+
+    memset(&desc1, 0, sizeof(desc1));
+    desc1.Width = desc->Width;
+    desc1.Height = desc->Height;
+    desc1.MipLevels = desc->MipLevels;
+    desc1.ArraySize = desc->ArraySize;
+    desc1.Format = desc->Format;
+    desc1.SampleDesc = desc->SampleDesc;
+    desc1.Usage = desc->Usage;
+    desc1.BindFlags = desc->BindFlags;
+    desc1.CPUAccessFlags = desc->CPUAccessFlags;
+    desc1.MiscFlags = (desc->MiscFlags | D3D11_RESOURCE_MISC_SHARED |
+                       D3D11_RESOURCE_MISC_SHARED_NTHANDLE) &
+                      ~D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    desc1.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+    hr = interop->lpVtbl->CreateTexture2DFromNtShareHandle(
+        interop, &desc1, nt_handle, &texture);
+    TR_LOG("external: NT share import resource=%u hr=0x%08lx texture=%p",
+           (unsigned)hKMResource, (unsigned long)hr, texture);
+    interop->lpVtbl->Release(interop);
+    /* The Vulkan import consumes the handle synchronously and does not take
+     * ownership; the opened kernel reference lives in the texture. */
+    CloseHandle(nt_handle);
     if (SUCCEEDED(hr) && texture != NULL)
         *out_resource = (ID3D11Resource *)texture;
     return FAILED(hr) ? hr :
@@ -572,6 +668,7 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     D3DDDI_ALLOCATIONINFO2 info;
     D3DDDICB_ALLOCATE allocate;
     TRITON_VK_SUBRESOURCE_LAYOUT linear_layout;
+    ID3D11Texture2D *scanout_texture = NULL;
     uint64_t allocation_size = 0;
     uint64_t scanout_row_bytes = 0;
     uint64_t scanout_used_bytes = 0;
@@ -614,10 +711,20 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         return DXGI_ERROR_UNSUPPORTED;
 
     /* Only the exact packed BGRA primary can become a direct scanout image.
-     * Ask Aurora's renamed DXVK for a Vulkan linear shared image, then verify
-     * the actual subresource layout rather than inferring pitch from width.
-     * If the format/driver cannot provide tight rows, remeasure an ordinary
-     * image and retain the correctness-first staging/Lock2 fallback. */
+     *
+     * SCANOUT-DONOR ADOPTION: create the REAL Honeykrisp-backed image FIRST
+     * and keep it.  The rebuilt ICD marks its BO AGXW_ALLOC_SCANOUT_DONOR, so
+     * the pfnAllocateCb below -- issued with AGXW_ALLOC_ADOPT_EXISTING by this
+     * same thread immediately afterwards -- makes the KMD scan that BO's
+     * physical pages out whenever this primary is the VidPn source.  No
+     * cross-device import is involved anywhere: the tagged local import is
+     * refused 242/242 (allocation handles are device-scoped) and dxgkrnl
+     * refuses to mint an NT share from a bare allocation handle
+     * (0xc000000d), so the KMD-side join is the only route by which DWM's
+     * rendering and the scanned-out memory can be the same bytes.  The Vulkan
+     * subresource layout is still verified rather than inferred from width;
+     * a format/layout miss releases the image and retains the
+     * correctness-first staging/Lock2 fallback. */
     linear_candidate = primary &&
         (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
          desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
@@ -630,18 +737,50 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         scanout_used_bytes = scanout_row_bytes * (uint64_t)desc.Height;
         desc.MiscFlags |= TRITON_D3D11_MISC_LINEAR_EXPORT;
         memset(&linear_layout, 0, sizeof(linear_layout));
-        if (tritonMeasureExternalTexture(
-                pD, &desc, &allocation_size, &linear_layout) &&
+        import_hr = ID3D11Device1_CreateTexture2D(
+            pD->pDev1, &desc, NULL, &scanout_texture);
+        if (FAILED(import_hr) || scanout_texture == NULL) {
+            TR_LOG("external: scanout texture create failed hr=0x%08lx",
+                   (unsigned long)import_hr);
+            scanout_texture = NULL;
+        }
+        if (scanout_texture != NULL &&
+            tritonMeasureTextureObject(
+                pD, scanout_texture, &allocation_size, &linear_layout) &&
             linear_layout.offset == 0u &&
             linear_layout.rowPitch == scanout_row_bytes &&
             linear_layout.size >= scanout_used_bytes &&
             allocation_size >= scanout_used_bytes &&
             linear_layout.size <= allocation_size) {
             linear_scanout = TRUE;
+            TR_LOG("external: linear probe HIT %ux%u pitch=%llu size=%llu alloc=%llu",
+                   (unsigned)desc.Width, (unsigned)desc.Height,
+                   (unsigned long long)linear_layout.rowPitch,
+                   (unsigned long long)linear_layout.size,
+                   (unsigned long long)allocation_size);
         } else {
+            /* Log the measured numbers, not just the verdict. Which of the
+             * five conditions failed decides whether this is a pitch padding
+             * problem, an offset problem or a sizing problem -- and a bare
+             * "unavailable" sent me guessing once already. */
+            TR_LOG("external: linear probe MISS %ux%u fmt=%u want_pitch=%llu "
+                   "got_pitch=%llu offset=%llu layout_size=%llu alloc_size=%llu "
+                   "used=%llu",
+                   (unsigned)desc.Width, (unsigned)desc.Height,
+                   (unsigned)desc.Format,
+                   (unsigned long long)scanout_row_bytes,
+                   (unsigned long long)linear_layout.rowPitch,
+                   (unsigned long long)linear_layout.offset,
+                   (unsigned long long)linear_layout.size,
+                   (unsigned long long)allocation_size,
+                   (unsigned long long)scanout_used_bytes);
             TR_LOG("external: tight linear scanout unavailable %ux%u fmt=%u; retaining CPU fallback",
                    (unsigned)desc.Width, (unsigned)desc.Height,
                    (unsigned)desc.Format);
+            if (scanout_texture != NULL) {
+                ID3D11Texture2D_Release(scanout_texture);
+                scanout_texture = NULL;
+            }
             desc.MiscFlags &= ~TRITON_D3D11_MISC_LINEAR_EXPORT;
             allocation_size = 0u;
         }
@@ -659,7 +798,8 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
      * aperture is still CPU-visible for the bounded staging copy below. */
     allocation_private.flags = AGXW_ALLOC_SHAREABLE |
         (primary ? AGXW_ALLOC_PRIMARY : 0u) |
-        (primary ? 0u : AGXW_ALLOC_WRITEBACK);
+        (primary ? 0u : AGXW_ALLOC_WRITEBACK) |
+        (linear_scanout ? AGXW_ALLOC_ADOPT_EXISTING : 0u);
     allocation_private.align_log2 = AGXW_WDDM_LARGE_PAGE_BITS;
     if (agxw_standard_desc_pack(desc.Width, desc.Height, d3d_format,
                                 &allocation_private.reserved) != 0)
@@ -693,11 +833,40 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
            (unsigned long long)allocation_size, (unsigned long)hr,
            hRTResource.handle,
            (unsigned)allocate.hKMResource, (unsigned)info.hAllocation);
-    if (FAILED(hr) || allocate.hKMResource == 0u ||
-        info.hAllocation == 0u) {
+    /*
+     * hKMResource being zero is NOT a failure.
+     *
+     * Measured on hardware: every external texture creation logged
+     * "hr=0x00000000 ... resource=0 allocation=<valid>" -- pfnAllocateCb
+     * succeeded and returned a good allocation handle while the runtime minted
+     * no KM *resource* handle. Treating that as fatal aborted every shared
+     * texture DWM and LogonUI ever created, before a single import was even
+     * attempted, which is why "create flags" and "local allocation import"
+     * never appeared once in 56k lines of UMD log. The compositor then had
+     * nowhere to put its output and our scanout surface stayed all-zero
+     * (byte_or=0x00) while the display path itself measured perfect.
+     *
+     * Nothing on the import path needs hKMResource: it aliases info.hAllocation
+     * directly. The field is only meaningful to the cross-process share route,
+     * which cannot work on Windows anyway, so carry the zero forward.
+     */
+    if (FAILED(hr) || info.hAllocation == 0u) {
         if (SUCCEEDED(hr))
             tritonDeallocateRuntimeResource(
                 pD, hRTResource.handle, info.hAllocation);
+        /* FAIL CLOSED for the adopted scanout path: the KMD refused to pair
+         * this primary with the donor image (see enum
+         * agxw_adopt_failure_reason in the KMD diagnostics).  Retrying
+         * without adoption would recreate the architecturally dead
+         * CPU-copy-at-Present primary -- a surface dxgkrnl scans out
+         * directly with no Present call to hook -- so the create fails
+         * instead and the compositor retries visibly. */
+        if (scanout_texture != NULL) {
+            TR_LOG("external: adopt scanout REFUSED hr=0x%08lx allocation=%u",
+                   (unsigned long)hr, (unsigned)info.hAllocation);
+            ID3D11Texture2D_Release(scanout_texture);
+            scanout_texture = NULL;
+        }
         return FAILED(hr) ? hr : E_FAIL;
     }
 
@@ -705,12 +874,41 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
            (unsigned)args->BindFlags, (unsigned)args->MiscFlags,
            args->pPrimaryDesc != NULL ? 1u : 0u,
            presentable ? 1u : 0u);
+    /* An adopted primary needs no import at all: the DXVK texture created
+     * above IS the render target, and the KMD already joined its physical
+     * pages to the runtime allocation this create just made. */
+    if (linear_scanout) {
+        resource->pResource = (ID3D11Resource *)scanout_texture;
+        scanout_texture = NULL;
+        hr = S_OK;
+    } else
     /* Non-primary shared resources retain their ordinary optimal local
-     * import. A primary imports directly only after the measured Vulkan
-     * linear layout proved the exact packed scanout contract above. */
-    if (!primary || linear_scanout) {
+     * import attempt and its NT-share/staging fallbacks. */
+    if (!primary) {
         hr = tritonOpenLocalAllocationTexture(
             pD, &desc, info.hAllocation, &resource->pResource);
+        /*
+         * The tagged local import is refused for every create: a D3DKMT
+         * allocation handle is scoped to the device that made it, and this one
+         * belongs to the outer runtime's device while honeykrisp issues
+         * MakeResident/UpdateGpuVirtualAddress against its own. Measured
+         * 242/242 hr=0x80070057.
+         *
+         * The NT share route does work -- it is how the open path was fixed,
+         * 26/26 hr=0. It needs a shareable kernel object, and pfnAllocateCb
+         * hands back hKMResource=0 here, so try the ALLOCATION handle itself.
+         * If D3DKMTShareObjects refuses a bare allocation the log says so and
+         * we are exactly where we were; if it accepts one, the create path
+         * gets the same zero-copy aliasing the open path already has.
+         */
+        if (FAILED(hr) || resource->pResource == NULL) {
+            HRESULT nt_hr = tritonOpenNtShareTexture(
+                pD, &desc, info.hAllocation, &resource->pResource);
+            TR_LOG("external: create via NT share allocation=%u hr=0x%08lx",
+                   (unsigned)info.hAllocation, (unsigned long)nt_hr);
+            if (SUCCEEDED(nt_hr) && resource->pResource != NULL)
+                hr = nt_hr;
+        }
     } else {
         resource->pResource = NULL;
         hr = DXGI_ERROR_UNSUPPORTED;
@@ -755,8 +953,9 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
         resource->PresentAllocationSize = (SIZE_T)allocation_size;
         resource->ScanoutRowPitch = (SIZE_T)scanout_row_bytes;
         resource->IsLinearScanout = TRUE;
+        resource->UsesAdoptedScanout = TRUE;
         resource->UsesCpuPresentCopy = FALSE;
-        TR_LOG("external: direct linear scanout allocation=%u bytes=%llu row=%llu",
+        TR_LOG("external: ADOPTED scanout allocation=%u bytes=%llu row=%llu",
                (unsigned)info.hAllocation,
                (unsigned long long)allocation_size,
                (unsigned long long)scanout_row_bytes);
@@ -948,6 +1147,20 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
 {
     PTRITON_DEVICE pD = (PTRITON_DEVICE)hDevice.pDrvPrivate;
     PTRITON_RESOURCE r = (PTRITON_RESOURCE)hResource.pDrvPrivate;
+    /* ADOPTED scanout order is inverted on purpose: the runtime allocation
+     * (the adopter) must be deallocated BEFORE the DXVK texture (the donor)
+     * is released.  The KMD refuses to free donor pages while its adopter is
+     * live, and destroying the donor first would sever the pairing and
+     * permanently blank this primary.  Ordinary resources keep the original
+     * texture-first order because a borrowed local import's DXVK texture
+     * references the runtime allocation it wraps. */
+    if (r != NULL && r->UsesAdoptedScanout && r->OwnsKmResource) {
+        tritonDeallocateRuntimeResource(
+            pD, r->hRTResource.handle, r->hKMAllocation);
+        r->OwnsKmResource = FALSE;
+        r->hKMResource = 0;
+        r->hKMAllocation = 0;
+    }
     if (r != NULL && r->pPresentStaging != NULL) {
         ID3D11Texture2D_Release(r->pPresentStaging);
         r->pPresentStaging = NULL;
@@ -1018,14 +1231,50 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice,
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED |
                      D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    /*
+     * Alias the producer's pixels through a REAL dxgkrnl share.
+     *
+     * The process-local allocation route was measured dead on hardware:
+     * `hAllocation` is scoped to the D3DKMT device the runtime opened it
+     * into, and Honeykrisp owns a different device, so its MakeResident /
+     * UpdateGpuVirtualAddress calls are refused by dxgkrnl with
+     * STATUS_INVALID_PARAMETER before the KMD is consulted (45/45 imports,
+     * hr=0x80070057 at this log line). The one cross-device aliasing
+     * dxgkrnl does permit is opening a shared kernel RESOURCE into a second
+     * device, and this DDI receives exactly that resource in hKMResource:
+     * D3DKMTShareObjects mints an NT handle from it and Honeykrisp opens
+     * that handle into its own device. The 32-byte agxw_alloc_private
+     * validated above still supplies the exact geometry, so DXVK's
+     * Wine-only \\.\SharedGpuResource metadata device is never involved.
+     *
+     * Order: NT share first (correct by construction), then the local
+     * tagged import (kept as a zero-cost A/B: if dxgkrnl semantics were
+     * ever misjudged it would start succeeding and the log would say so),
+     * then the legacy OpenSharedResource1 path strictly last.
+     */
     tritonBuildSharedMetadata(&desc, &metadata);
-    if (!tritonShareKmObject(pArgs->hKMResource.handle, &shared_handle)) {
-        tritonSetError(pD, HRESULT_FROM_WIN32(GetLastError()));
-        return;
-    }
-    hr = tritonOpenAliasedTexture(pD, shared_handle, &metadata,
+    hr = tritonOpenNtShareTexture(pD, &desc, pArgs->hKMResource.handle,
                                   &r->pResource);
-    CloseHandle(shared_handle);
+    TR_LOG("external: open via NT share resource=%u hr=0x%08lx",
+           (unsigned)pArgs->hKMResource.handle, (unsigned long)hr);
+    if (FAILED(hr) || r->pResource == NULL) {
+        r->pResource = NULL;
+        hr = tritonOpenLocalAllocationTexture(pD, &desc,
+                                              open_info->hAllocation,
+                                              &r->pResource);
+        TR_LOG("external: open via local allocation=%u hr=0x%08lx",
+               (unsigned)open_info->hAllocation, (unsigned long)hr);
+    }
+    if (FAILED(hr) || r->pResource == NULL) {
+        r->pResource = NULL;
+        if (!tritonShareKmObject(pArgs->hKMResource.handle, &shared_handle)) {
+            tritonSetError(pD, HRESULT_FROM_WIN32(GetLastError()));
+            return;
+        }
+        hr = tritonOpenAliasedTexture(pD, shared_handle, &metadata,
+                                      &r->pResource);
+        CloseHandle(shared_handle);
+    }
     if (FAILED(hr) || r->pResource == NULL) {
         r->pResource = NULL;
         tritonSetError(pD, FAILED(hr) ? hr : E_FAIL);

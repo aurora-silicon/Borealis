@@ -589,6 +589,33 @@ TestAddCipherKeyOp(void)
     CHECK(ReadLe32(&key[140]) == 0x06050403u, "rxiv.hi packs seq[5..2]");
     CHECK(ReadLe16(&key[144]) == 0x0201u, "rxiv.lo packs seq[1..0]");
 
+    /* ---- IGTK (802.11w, 0.99.0.0) ---- */
+    /* The BIP-CMAC-128 integrity group key is an ordinary group-convention
+     * wsec_key at index 4 or 5 with algo CRYPTO_ALGO_AES_CCM -- exactly
+     * what brcmf_cfg80211_add_key()'s WLAN_CIPHER_SUITE_AES_CMAC arm
+     * produces (key->algo = CRYPTO_ALGO_AES_CCM, mac_addr NULL so ea stays
+     * zero and BRCMF_PRIMARY_KEY is set). The 6-byte IPN rides the same
+     * rxiv fields as a GTK's RSC. This is why BRCMF_MAX_DEFAULT_KEYS is 6,
+     * not 4 (cfg80211.h:90). */
+    memset(&op, 0, sizeof(op));
+    CHECK(AppleBcmWifiBuildAddCipherKeyOp(
+              4, ptk, sizeof(ptk), APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM,
+              APPLE_BCM_WIFI_KEY_GROUP, NULL, rsc, sizeof(rsc), &op) == 1,
+          "the IGTK builds at index 4 as a group AES_CCM key");
+    key = op.payload + 9;
+    CHECK(ReadLe32(&key[0]) == 4u, "the IGTK keeps index 4");
+    CHECK(ReadLe32(&key[112]) == APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM,
+          "the IGTK's algo is CRYPTO_ALGO_AES_CCM, the reference's own "
+          "mapping for WLAN_CIPHER_SUITE_AES_CMAC");
+    CHECK(ReadLe32(&key[116]) == APPLE_BCM_WIFI_PRIMARY_KEY,
+          "the IGTK carries BRCMF_PRIMARY_KEY like any group key");
+    CHECK(ReadLe32(&key[132]) == 1u, "the IPN sets iv_initialized");
+    memset(&op, 0, sizeof(op));
+    CHECK(AppleBcmWifiBuildAddCipherKeyOp(
+              5, ptk, sizeof(ptk), APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM,
+              APPLE_BCM_WIFI_KEY_GROUP, NULL, NULL, 0, &op) == 1,
+          "index 5, the IGTK's other slot, is inside the table too");
+
     /* ---- refusals ---- */
     CHECK(AppleBcmWifiBuildAddCipherKeyOp(
               0, ptk, sizeof(ptk), APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM,
@@ -990,6 +1017,218 @@ TestConnectSequenceRsnIeAndMfp(void)
 
 /*
  * ==========================================================================
+ * THE TRANSITION-MODE RSNE: MFP + "bip" + the hint (0.99.0.0).
+ * ==========================================================================
+ *
+ * The RSNE below is the byte-for-byte beacon element of the user's own
+ * WPA2/WPA3-transition AP ("Welcome 89", captured live): group CCMP, one
+ * pairwise CCMP, TWO AKMs (PSK + SAE), RSN caps 0x0080 (MFPC only), an
+ * empty PMKID list, and the BIP-CMAC-128 group management cipher suite
+ * 00-0F-AC:6. The reference behavior being pinned is cfg80211.c:2011-2022:
+ * once mfp is on, the group-mgmt suite bytes go to firmware verbatim as the
+ * "bip" iovar.
+ */
+static void
+TestConnectSequenceTransitionRsneBip(void)
+{
+    static const uint8_t ssid[] = { 'W', '8', '9' };
+    static const uint8_t rsne[] = {
+        48, 30,                             /* id, len */
+        0x01, 0x00,                         /* version 1 */
+        0x00, 0x0f, 0xac, 0x04,             /* group: CCMP-128 */
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, /* 1 pairwise: CCMP-128 */
+        0x02, 0x00,                         /* 2 AKMs */
+        0x00, 0x0f, 0xac, 0x02,             /*   PSK */
+        0x00, 0x0f, 0xac, 0x08,             /*   SAE */
+        0x80, 0x00,                         /* RSN caps: MFPC */
+        0x00, 0x00,                         /* PMKID count 0 */
+        0x00, 0x0f, 0xac, 0x06,             /* group mgmt: BIP-CMAC-128 */
+    };
+    struct apple_bcm_wifi_connect_options options;
+    struct apple_bcm_wifi_iovar_op ops[APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS];
+    size_t count;
+    size_t i;
+    int mfpIndex = -1;
+    int bipIndex = -1;
+    int wpaAuthIndex = -1;
+
+    memset(&options, 0, sizeof(options));
+    options.ie = rsne;
+    options.ie_length = sizeof(rsne);
+    memset(ops, 0, sizeof(ops));
+    count = AppleBcmWifiBuildConnectSequenceEx(
+        ssid, sizeof(ssid), NULL, 0, APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST,
+        NULL, 0, &options, ops, APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
+    CHECK(count != 0, "a transition-RSNE connect sequence builds");
+
+    for (i = 0; i < count; i++) {
+        if (ops[i].command != APPLE_BCM_WIFI_C_SET_VAR)
+            continue;
+        if (strcmp((const char *)ops[i].payload, "mfp") == 0)
+            mfpIndex = (int)i;
+        if (strcmp((const char *)ops[i].payload, "bip") == 0)
+            bipIndex = (int)i;
+        if (strcmp((const char *)ops[i].payload, "wpa_auth") == 0)
+            wpaAuthIndex = (int)i;
+    }
+
+    CHECK(mfpIndex >= 0, "the transition RSNE yields an mfp op");
+    if (mfpIndex >= 0)
+        CHECK(ReadLe32(ops[mfpIndex].payload + 4) ==
+                  APPLE_BCM_WIFI_MFP_CAPABLE,
+              "MFPC without MFPR maps to BRCMF_MFP_CAPABLE (1)");
+    CHECK(bipIndex >= 0,
+          "an MFP-on RSNE naming a group mgmt suite yields a bip op "
+          "(cfg80211.c:2018)");
+    if (bipIndex >= 0) {
+        CHECK(ops[bipIndex].payload_length == 4u + 4u,
+              "bip carries the name (with NUL) plus the 4-byte suite");
+        CHECK(memcmp(ops[bipIndex].payload + 4, "\x00\x0f\xac\x06", 4) == 0,
+              "the suite bytes are 00-0F-AC:6 verbatim, not re-encoded");
+        CHECK(mfpIndex >= 0 && bipIndex > mfpIndex,
+              "bip follows mfp, the reference's own order "
+              "(cfg80211.c:2010,2018)");
+        CHECK(wpaAuthIndex > bipIndex,
+              "wpa_auth's final write follows bip (cfg80211.c:2025-2030)");
+    }
+
+    /* An RSNE that never reaches the group-mgmt suite (the 20-byte MFPR one
+     * used above) must NOT invent a bip op. */
+    {
+        static const uint8_t shortRsne[] = {
+            48, 20,
+            0x01, 0x00,
+            0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+            0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
+            0x40, 0x00,                     /* MFPR, but the IE ends here */
+        };
+        int sawBip = 0;
+
+        options.ie = shortRsne;
+        options.ie_length = sizeof(shortRsne);
+        count = AppleBcmWifiBuildConnectSequenceEx(
+            ssid, sizeof(ssid), NULL, 0,
+            APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST, NULL, 0, &options, ops,
+            APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
+        CHECK(count != 0, "the suite-less RSNE still builds");
+        for (i = 0; i < count; i++)
+            if (ops[i].command == APPLE_BCM_WIFI_C_SET_VAR &&
+                strcmp((const char *)ops[i].payload, "bip") == 0)
+                sawBip = 1;
+        CHECK(sawBip == 0,
+              "no group-mgmt suite in the RSNE means no bip op");
+    }
+
+    /* mfp stays NONE (and bip stays absent) when the RSN caps carry neither
+     * MFP bit, even though the element names a group-mgmt suite -- firmware
+     * must not be told to protect an association the RSNE does not. */
+    {
+        uint8_t noMfpRsne[sizeof(rsne)];
+        int sawBip = 0;
+        int sawMfpNone = 0;
+
+        memcpy(noMfpRsne, rsne, sizeof(rsne));
+        noMfpRsne[24] = 0x00; /* RSN caps low byte (tlv+24): clear MFPC */
+        options.ie = noMfpRsne;
+        options.ie_length = sizeof(noMfpRsne);
+        count = AppleBcmWifiBuildConnectSequenceEx(
+            ssid, sizeof(ssid), NULL, 0,
+            APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST, NULL, 0, &options, ops,
+            APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
+        CHECK(count != 0, "the MFP-less variant builds");
+        for (i = 0; i < count; i++) {
+            if (ops[i].command != APPLE_BCM_WIFI_C_SET_VAR)
+                continue;
+            if (strcmp((const char *)ops[i].payload, "mfp") == 0 &&
+                ReadLe32(ops[i].payload + 4) == APPLE_BCM_WIFI_MFP_NONE)
+                sawMfpNone = 1;
+            if (strcmp((const char *)ops[i].payload, "bip") == 0)
+                sawBip = 1;
+        }
+        CHECK(sawMfpNone == 1, "mfp = NONE is still written");
+        CHECK(sawBip == 0, "mfp = NONE suppresses the bip write");
+
+        /* ... unless the OS asked out-of-band: the hint raises NONE to
+         * CAPABLE (WDI_CONNECTION_SETTINGS.MFPEnabled) and the suite write
+         * comes back with it. */
+        options.mfp_hint = 1;
+        sawBip = 0;
+        count = AppleBcmWifiBuildConnectSequenceEx(
+            ssid, sizeof(ssid), NULL, 0,
+            APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST, NULL, 0, &options, ops,
+            APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
+        CHECK(count != 0, "the hinted variant builds");
+        for (i = 0; i < count; i++) {
+            if (ops[i].command != APPLE_BCM_WIFI_C_SET_VAR)
+                continue;
+            if (strcmp((const char *)ops[i].payload, "mfp") == 0)
+                CHECK(ReadLe32(ops[i].payload + 4) ==
+                          APPLE_BCM_WIFI_MFP_CAPABLE,
+                      "the hint raises mfp NONE to CAPABLE");
+            if (strcmp((const char *)ops[i].payload, "bip") == 0)
+                sawBip = 1;
+        }
+        CHECK(sawBip == 1, "the hinted mfp brings the bip write back");
+    }
+
+    /* The hint alone (no IE at all) still writes mfp = CAPABLE: the OS
+     * asked for 802.11w and silence would drop the request. */
+    {
+        int sawMfpCapable = 0;
+
+        memset(&options, 0, sizeof(options));
+        options.mfp_hint = 1;
+        count = AppleBcmWifiBuildConnectSequenceEx(
+            ssid, sizeof(ssid), NULL, 0,
+            APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST, NULL, 0, &options, ops,
+            APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
+        CHECK(count != 0, "the IE-less hinted variant builds");
+        for (i = 0; i < count; i++)
+            if (ops[i].command == APPLE_BCM_WIFI_C_SET_VAR &&
+                strcmp((const char *)ops[i].payload, "mfp") == 0 &&
+                ReadLe32(ops[i].payload + 4) == APPLE_BCM_WIFI_MFP_CAPABLE)
+                sawMfpCapable = 1;
+        CHECK(sawMfpCapable == 1,
+              "mfp_hint with no IE still writes mfp = CAPABLE");
+    }
+
+    /* The hint never LOWERS: MFPR in the RSNE stays REQUIRED. */
+    {
+        uint8_t mfprRsne[sizeof(rsne)];
+        int sawMfpRequired = 0;
+
+        memcpy(mfprRsne, rsne, sizeof(rsne));
+        mfprRsne[24] = 0xc0; /* RSN caps low byte (tlv+24): MFPR | MFPC */
+        memset(&options, 0, sizeof(options));
+        options.ie = mfprRsne;
+        options.ie_length = sizeof(mfprRsne);
+        options.mfp_hint = 1;
+        count = AppleBcmWifiBuildConnectSequenceEx(
+            ssid, sizeof(ssid), NULL, 0,
+            APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST, NULL, 0, &options, ops,
+            APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS);
+        CHECK(count != 0, "the MFPR hinted variant builds");
+        for (i = 0; i < count; i++)
+            if (ops[i].command == APPLE_BCM_WIFI_C_SET_VAR &&
+                strcmp((const char *)ops[i].payload, "mfp") == 0 &&
+                ReadLe32(ops[i].payload + 4) == APPLE_BCM_WIFI_MFP_REQUIRED)
+                sawMfpRequired = 1;
+        CHECK(sawMfpRequired == 1,
+              "the hint does not lower REQUIRED to CAPABLE");
+    }
+
+    /* And the exported derivation the WDI layer records for the
+     * association result agrees with what the builder programs. */
+    CHECK(AppleBcmWifiDeriveMfpFromIe(rsne, sizeof(rsne)) ==
+              (int)APPLE_BCM_WIFI_MFP_CAPABLE,
+          "AppleBcmWifiDeriveMfpFromIe sees CAPABLE in the transition RSNE");
+    CHECK(AppleBcmWifiDeriveMfpFromIe(NULL, 0) == -1,
+          "AppleBcmWifiDeriveMfpFromIe refuses a missing IE");
+}
+
+/*
+ * ==========================================================================
  * CHANSPEC DECODING -- BOTH ENCODINGS. (0.32.0.0, corrected second pass.)
  * ==========================================================================
  *
@@ -1301,6 +1540,7 @@ main(void)
     TestExtendedJoinLayoutV1();
     TestJoinFallbackOp();
     TestConnectSequenceRsnIeAndMfp();
+    TestConnectSequenceTransitionRsneBip();
     TestChanspecDecodeD11ac();
     TestChanspecDecodeD11n();
     TestChanspecListParse();

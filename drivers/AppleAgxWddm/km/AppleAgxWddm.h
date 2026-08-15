@@ -457,6 +457,13 @@ typedef struct _AGXW_DISPLAY_COMPLETION_SLOT {
 typedef struct _AGXW_DISPLAY_SCANOUT_SURFACE {
     BOOLEAN InUse;
     BOOLEAN CleanupOnly;
+    /* This surface is not scanned out from the application's pages.  Its
+     * primary was not natively 16KiB-contiguous, so driver-owned backing was
+     * substituted and the primary copied into it at map time.  The copy is
+     * therefore stale the moment the application draws again, and a cache hit
+     * re-presents without remapping -- so the copy has to be redone per
+     * present.  Sits in the existing padding before Allocation: no ABI growth. */
+    BOOLEAN FallbackBacked;
     HANDLE Allocation;
     PHYSICAL_ADDRESS PrimaryAddress;
     uint64_t Size;
@@ -480,6 +487,34 @@ typedef struct _AGXW_DISPLAY_PENDING_PRESENT {
     PHYSICAL_ADDRESS PrimaryAddress;
     ULONG64 Generation;
 } AGXW_DISPLAY_PENDING_PRESENT, *PAGXW_DISPLAY_PENDING_PRESENT;
+
+/* One pending scanout-content donor for one process (AGXW_ALLOC_SCANOUT_DONOR
+ * / AGXW_ALLOC_ADOPT_EXISTING; see agxw_contract.h).  Allocation is the
+ * driver allocation object, stored opaquely because AGXW_ALLOCATION is
+ * private to AppleAgxWddmMemory.c; DonorGeneration is the allocation's
+ * create-generation stamp, revalidated at adoption so a freed-and-reused
+ * allocation address can never be adopted.  Mutated only under DeviceLock.
+ *
+ * The process identity is PsGetCurrentProcessId(), NOT PsGetCurrentProcess():
+ * the latter is a wdm.h macro for IoGetCurrentProcess, an import this kernel
+ * does not export -- one such import makes the whole driver image fail to
+ * load (measured: 0xC000026C, exactly like KeQuerySystemTimePrecise). */
+typedef struct _AGXW_ADOPT_DONOR_LATCH {
+    HANDLE ProcessId;      /* PsGetCurrentProcessId() at donor create */
+    PVOID Allocation;      /* AGXW_ALLOCATION*, opaque here */
+    ULONG64 DonorGeneration;
+    uint64_t Size;         /* donor plan.allocation_size */
+} AGXW_ADOPT_DONOR_LATCH, *PAGXW_ADOPT_DONOR_LATCH;
+
+/* DWM plus one transient compositor is the realistic population; a fifth
+ * process wanting adoption evicts the oldest latch and is counted. */
+#define AGXW_ADOPT_LATCH_SLOTS 4u
+
+/* Native 16 KiB pages sampled from the latched scanout page vector.  64 pages
+ * spread across a 1,452-page 3024x1964 surface is one page every ~23 --
+ * abundant for the "is the panel source still all zero" verdict while keeping
+ * the diagnostics query bounded. */
+#define AGXW_DIAG_SCANOUT_SAMPLE_MAX 64u
 
 #define AGXW_DISPLAY_ALLOCATION_TRACE_MAGIC 0x54414441u /* 'ADAT', LE */
 #define AGXW_DISPLAY_ALLOCATION_TRACE_VERSION 1u
@@ -1772,28 +1807,75 @@ typedef struct _AGXW_ADAPTER {
      * one-row-per-189-rows shear -- visible tearing, not a subtle artifact. */
     volatile LONG CddSourcePitch;
     volatile LONG CddDestinationPitch;
+    /* v49: unconditional ISR accounting.
+     *
+     * Counted as the FIRST statement of AgxwInterruptRoutine, before every
+     * guard, because the question these answer is "does an AIC line reach a
+     * Windows driver on this machine AT ALL" -- and any guard in front of the
+     * counter makes a zero unfalsifiable. AppleAgxGpu records isr_entries=0 on
+     * AIC 1146 and AppleIsp has never seen 569 fire; the unified adapter had no
+     * counter whatsoever, so it could not even join that evidence.
+     *
+     * IsrEntries == 0 after a boot with interrupts published proves the line is
+     * not delivered. IsrEntries > 0 with IsrClaims == 0 proves it is delivered
+     * but nothing recognises it. */
+    volatile LONG IsrEntries;
+    volatile LONG IsrClaims;
+    volatile LONG IsrDisplayClaims;
+    volatile LONG IsrMailboxMessages;
+    /* How often a present had to re-copy the whole primary because the surface
+     * is fallback-backed.  Zero means every scanout surface was natively
+     * contiguous and the flip path is genuinely zero-copy; non-zero means it
+     * is not, and says exactly how much. */
+    volatile LONG DisplayFallbackResyncCount;
+    volatile LONG DisplayFallbackResyncFailures;
+    /* v51: scanout-donor adoption (appended at the tail so every pinned
+     * crash-forensics offset above is unchanged; only the total size assert
+     * moves).  Latch slots and generations are mutated only under DeviceLock
+     * (AgxwMemoryLock); counters are interlocked. */
+    AGXW_ADOPT_DONOR_LATCH AdoptDonorLatch[AGXW_ADOPT_LATCH_SLOTS];
+    ULONG64 AllocationCreateGeneration; /* under DeviceLock */
+    volatile LONG AdoptDonorLatchCount;
+    volatile LONG AdoptDonorLatchOverwrites;
+    volatile LONG AdoptSuccessCount;
+    volatile LONG AdoptFailureCount;
+    volatile LONG AdoptLastFailureReason;
+    volatile LONG AdoptActiveCount;
+    volatile LONG AdoptSeveredCount;
+    volatile LONG AdoptDisplayReferences;
+    volatile LONG AdoptDisplayReferenceFailures;
+    volatile LONG AdoptCddTouchCount;
+    /* Bounded latch of the physical pages most recently handed to the display
+     * transport, refreshed by every successful display page-reference under
+     * DeviceLock.  The diagnostics query maps and ORs these bytes on demand,
+     * so the panel-source content check needs no per-frame work. */
+    uint64_t DiagScanoutSamplePhysical[AGXW_DIAG_SCANOUT_SAMPLE_MAX];
+    volatile LONG DiagScanoutSampleCount;
+    volatile LONG DiagScanoutSampleCached;
+    volatile LONG DiagScanoutSampleAdopted;
+    volatile LONG DiagScanoutSampleGeneration;
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* These offsets are a deliberate crash-forensics ABI for the exact production
  * ARM64 miniport.  A held VIDEO_TDR_FAILURE has no guest agent, so the bounded
  * BigPool reader validates Identity and reads only this one allocation.  Fail
  * the strict build if a source edit would silently invalidate that decoder. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x552c8u,
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x56818u,
                "AGXW_ADAPTER crash snapshot size");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x32c8u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, TdrInPlaceRecoveryStage) == 0x4540u,
                "AGXW_ADAPTER TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x3628u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, Identity) == 0x48a0u,
                "AGXW_ADAPTER identity offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x46130u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitDiagGeneration) == 0x473a8u,
                "AGXW_ADAPTER submit offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x4666cu,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderGeneration) == 0x478e4u,
                "AGXW_ADAPTER render offset");
 _Static_assert(
-    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x47904u,
+    FIELD_OFFSET(AGXW_ADAPTER, SubmitBarrierElisionAttemptCount) == 0x48b7cu,
     "AGXW_ADAPTER barrier offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x47948u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, SubmitRenderTdrGeneration) == 0x48bc0u,
                "AGXW_ADAPTER render TDR offset");
-_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x53c50u,
+_Static_assert(FIELD_OFFSET(AGXW_ADAPTER, CompletionPoisoned) == 0x54ec8u,
                "AGXW_ADAPTER completion offset");
 
 #define AGXW_DEVICE_MAGIC 0x44565847u /* 'GXVD' */
@@ -2172,6 +2254,9 @@ BOOLEAN AgxwReferenceDisplayAllocation(
 VOID AgxwDereferenceDisplayAllocation(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
+NTSTATUS AgxwResyncDisplayFallbackBacking(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle);
+
 NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle,
@@ -2186,6 +2271,12 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(
     _Inout_updates_(ReferenceCount)
         PAGXW_DISPLAY_PHYSICAL_REFERENCE References,
     _In_ SIZE_T ReferenceCount);
+/* v51 diagnostics: adoption counters plus the on-demand bounded read of the
+ * latched scanout page vector.  PASSIVE only; takes DeviceLock briefly. */
+struct agxw_paging_diagnostics;
+VOID AgxwFillAdoptionDiagnostics(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ struct agxw_paging_diagnostics *Diagnostics);
 NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const AGXW_DISPLAY_ALLOCATION_VIEW *View,

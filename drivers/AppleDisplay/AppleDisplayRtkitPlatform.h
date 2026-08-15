@@ -7,10 +7,24 @@
 #include "AppleDisplayDartPlatform.h"
 #include "AppleDisplaySwapCore.h"
 #include "../AppleDcp/AppleDcpDcpepRuntimeCore.h"
+#include "../AppleDcp/AppleDcpIomfbCore.h"
 #include "../AppleDcp/AppleDcpAfkTransportCore.h"
 #include "../AppleDcp/AppleDcpIbootRuntimeCore.h"
 #include "../AppleDcp/AppleDcpIbootPolicyCore.h"
 #include "../AppleDcp/AppleDcpRtkitTransportCore.h"
+
+/*
+ * IOMFB AP-client mode selector, read from the device driver key at
+ * StartDevice (never cached across boots).  Default is IBOOT: the current,
+ * proven endpoint-0x23 SET_SURFACE path with IBOOT_SYNC completion.  IOMFB
+ * runs the full first_client_open bring-up so dcpep D589 swap_complete can be
+ * delivered.  Any read failure, wrong type/length, or unknown value resolves
+ * to IBOOT -- a driver that cannot read its own configuration must not guess
+ * (the AgxwReadStartMode principle, km/AppleAgxWddmProbe.c:25). */
+enum apple_display_dcp_client_mode {
+    APPLE_DISPLAY_DCP_CLIENT_IBOOT = 0,
+    APPLE_DISPLAY_DCP_CLIENT_IOMFB = 1,
+};
 
 #define APPLE_DISPLAY_ASC_POLL_LIMIT 4096u
 #define APPLE_DISPLAY_RTKIT_POLL_LIMIT 4096u
@@ -36,6 +50,14 @@ typedef VOID (*PAPPLE_DISPLAY_RTKIT_SWAP_EVENT_CALLBACK)(
     _In_opt_ PVOID Context,
     _In_ const struct asi_disp_swap_event *Event);
 
+/* IOMFB bring-up breadcrumb sink, installed by the device layer (which owns
+ * the PDO and therefore the registry key).  Called immediately BEFORE each
+ * chain step; the implementation must persist and flush durably so a step
+ * that never returns is still readable on the next boot.  Chain/step values
+ * are ASI_DCP_IOMFB_NOTE_* / enum asi_dcp_iomfb_open_step. */
+typedef VOID (*PAPPLE_DISPLAY_IOMFB_BREADCRUMB)(
+    _In_opt_ PVOID Context, _In_ uint32_t Chain, _In_ uint32_t Step);
+
 typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     PUCHAR CpuRegisters;
     SIZE_T CpuRegisterLength;
@@ -48,6 +70,35 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     struct asi_dcp_iboot_runtime Iboot;
     struct asi_dcp_dcpep_runtime Dcpep;
     struct ntasi_rtkit_shared_buffer DcpepShared;
+    /*
+     * The IOMFB AP client.  Populated only when DcpClientMode == IOMFB and
+     * the dcpep transport initialized; otherwise entirely dormant, so a
+     * default (IBOOT) boot never runs a line of it.  IomfbClientActive gates
+     * whether an inbound non-swap dcpep callback is routed to the client
+     * (during the A401 boot storm and afterwards).
+     */
+    enum apple_display_dcp_client_mode DcpClientMode;
+    struct asi_dcp_iomfb_client Iomfb;
+    /* On-demand DART allocations the storm's memory callbacks own.  Released
+     * only after firmware quiesce; DCP may reference them until then. */
+    struct _APPLE_DISPLAY_IOMFB_MAPPING *IomfbMappings;
+    uint32_t IomfbMappingCount;
+    uint32_t IomfbMappingCapacity;
+    BOOLEAN IomfbClientActive;
+    /*
+     * TRUE once an attempted IOMFB bring-up failed (deadline or protocol) in
+     * this boot.  The dcpep transport stays alive so inbound callbacks keep
+     * being answered (the runtime refuses new CALLS on its own via
+     * channel_dirty when the failure was a deadline abandonment), but every
+     * optional dcpep call the boot would otherwise make -- the boot-time
+     * A407 above all -- is skipped, and the panel is carried entirely by the
+     * proven iboot endpoint.  Never set in IBOOT mode.
+     */
+    BOOLEAN IomfbBringUpFailed;
+    /* Wall-clock cost of the A401..A411 chain, for the driver-key diag. */
+    uint32_t IomfbOpenElapsedMs;
+    PAPPLE_DISPLAY_IOMFB_BREADCRUMB IomfbBreadcrumb;
+    PVOID IomfbBreadcrumbContext;
     /*
      * Swap lifetime and retirement state, fed by the dcpep callbacks D589
      * (complete) and D592 (abort). While the mailbox is polled these are
@@ -99,6 +150,36 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     BOOLEAN IbootReady;
     BOOLEAN DcpepAllocated;
     BOOLEAN DcpepReady;
+    /* The startup surface clear is a one-shot.  Asahi's dcp->surfaces_cleared:
+     * the inherited boot framebuffer in surface 0 sticks around until one swap
+     * carries IOMFB_SET_BACKGROUND|0x7, and repeating it on every present is
+     * what makes DCP ack a swap it never completes. */
+    BOOLEAN SurfacesCleared;
+    /* The iBoot SET_SURFACE pipeline, one deep.
+     *
+     * SET_SURFACE is a synchronous EPIC command -- afk_epic_command loops until
+     * a matching CAT_REPLY arrives (m1n1 src/afk.c:533-570) -- so its return is
+     * a hard acknowledgement from DCP, not a post. That makes it a real
+     * completion source, which is what the dcpep D589 path was supposed to
+     * provide and never will without a full IOMFB client bring-up.
+     *
+     * Retirement lags by exactly one swap on purpose. A reply proves DCP
+     * processed the command; it does not prove the scanout hardware has
+     * latched the new address, which can wait for the next vblank. Declaring
+     * swap N-1 retired when SET_SURFACE(N) returns puts a whole command
+     * round-trip between "stopped being the target" and "safe to reuse",
+     * at a cost of one extra buffer in a rotation that already has 2-3. */
+    /*
+     * Set only once the IOMFB AP client session exists (A401 start_signal ->
+     * boot callback storm -> A456 first_client_open).  Until then dcpep can
+     * accept A407/A408 and will never emit D589, because swap_complete is
+     * delivered to a client session that was never created -- so presenting
+     * over dcpep strands every SetAddress generation.  Gate the dcpep present
+     * path on this, not on DcpepReady, which only proves the transport works.
+     */
+    BOOLEAN IomfbClientOpen;
+    BOOLEAN IbootSwapPipelined;
+    uint32_t IbootPreviousSwapId;
     /* STATUS_SUCCESS only after endpoint 0x37 acknowledged SetShmem with
      * InitComplete.  Optional-path failures are retained even though iBoot
      * takeover continues at 60 Hz. */

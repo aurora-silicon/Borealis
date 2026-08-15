@@ -399,8 +399,32 @@ static int AppleDisplayPumpOne(void *Opaque)
         Status == NTASI_RTKIT_RUNTIME_OK) {
         return 0;
     }
-    if (Status != NTASI_RTKIT_RUNTIME_APP_MESSAGE ||
-        Message.endpoint != ASI_DCP_IB_ENDPOINT ||
+    if (Status != NTASI_RTKIT_RUNTIME_APP_MESSAGE) {
+        return -1;
+    }
+    /*
+     * IOMFB mode shares the one mailbox FIFO between two live endpoints, so
+     * a dcpep word can surface while an iboot command is being pumped: a
+     * steady-state client callback (D209 get_time, D576 hotplug) after a
+     * successful open, or the tail of an abandoned storm after a failed
+     * one.  Failing the iboot command over it would let the optional
+     * endpoint poison the proven one; dropping it would leave DCP waiting
+     * on an un-ACKed callback.  Dispatch it to the client instead.  In the
+     * default IBOOT mode IomfbClientActive is never set and this path is
+     * byte-for-byte the old behavior.
+     */
+#if AGXW_ENABLE_IOMFB_CLIENT
+    if (Message.endpoint == ASI_DCPEP_ENDPOINT &&
+        Platform->IomfbClientActive &&
+        Platform->Dcpep.initialized != 0 &&
+        Platform->Dcpep.call_pending == 0) {
+        return asi_dcp_dcpep_runtime_dispatch(&Platform->Dcpep,
+                                              Message.payload) < 0
+                   ? -1
+                   : 0;
+    }
+#endif
+    if (Message.endpoint != ASI_DCP_IB_ENDPOINT ||
         asi_dcp_afk_transport_handle(&Platform->IbootAfk,
                                        Message.payload) < 0) {
         return -1;
@@ -533,6 +557,479 @@ static NTSTATUS AppleDisplayAwaitPollingSwap(
     }
 }
 
+/* ---- IOMFB AP-client platform glue ----
+ *
+ * Only reached when Platform->DcpClientMode == IOMFB.  The default IBOOT path
+ * never constructs the client, never registers these ops, and never sets
+ * IomfbClientActive, so a default boot is byte-for-byte the proven endpoint
+ * 0x23 path.
+ */
+
+/* One on-demand DART mapping the boot storm's memory callbacks own.  Released
+ * only after firmware quiesce (DCP may reference the buffer until then). */
+typedef struct _APPLE_DISPLAY_IOMFB_MAPPING {
+    BOOLEAN Used;
+    BOOLEAN IsAllocation; /* TRUE: alloc_map (owns physical); FALSE: map_physical */
+    struct asi_dcp_rtkit_page_allocation Allocation;
+    uint64_t Iova;
+    uint64_t MappedLength;
+} APPLE_DISPLAY_IOMFB_MAPPING, *PAPPLE_DISPLAY_IOMFB_MAPPING;
+
+/* 128 memdescs (ASI_DCP_IOMFB_MAX_MEMDESC) + up to 8 register mappings. */
+#define APPLE_DISPLAY_IOMFB_MAPPING_CAPACITY \
+    (ASI_DCP_IOMFB_MAX_MEMDESC + ASI_DCP_IOMFB_MAX_DISP_REGISTERS)
+
+/*
+ * The pmgr bandwidth-scratch window (t602x-die0.dtsi:220-224 pmgr_dcp
+ * `reg = <0x2 0x8e3d0000 0x0 0x4000>`).  It is NOT one of the DCP MMIO
+ * resources this driver owns; it is only ever named as the physical address
+ * DCP's D3 rt_bandwidth reply carries (Asahi dcp.c:794-818), so its base is a
+ * constant here.  The scratch offset 0x1208 comes from the dcp node's
+ * `apple,bw-scratch = <&pmgr_dcp 0 4 0x1208>` (t602x-die0.dtsi:627).
+ *
+ * UNVERIFIED against a live J414s dcpep trace: neither m1n1's t600x nor
+ * Asahi's generic parse pins these exact numbers for t6020.  If wrong, D3
+ * hands DCP a bad scratch address; the effect at bring-up is unknown, so
+ * this is flagged as a guess.
+ */
+#define APPLE_DISPLAY_IOMFB_PMGR_DCP_BASE UINT64_C(0x28e3d0000)
+#define APPLE_DISPLAY_IOMFB_PMGR_DCP_LENGTH UINT64_C(0x4000)
+#define APPLE_DISPLAY_IOMFB_BW_SCRATCH_OFFSET 0x1208u
+
+/*
+ * Silence tolerance during the A401 boot storm, in CONSECUTIVE quiet polls.
+ *
+ * This is a progress watchdog, NOT a time bound.  Each quiet poll's "100 us"
+ * KeDelayExecutionThread sleep cannot expire before the next system clock
+ * interrupt, so its real length is one clock tick -- 1 to 15.625 ms
+ * depending on the active timer resolution.  20000 quiet polls is therefore
+ * anywhere from ~20 s to ~5 minutes of tolerated silence, and the runtime's
+ * 50x absolute ceiling on top of that reaches HOURS per call.  That
+ * miscounting is exactly what hung boot on the first IOMFB hardware attempt
+ * (all 10 CPUs idle in KiIdleLoop, StartDevice never returning).  The
+ * wall-clock authority over the whole chain is
+ * APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US below; the quiet budget only exists
+ * to fail a silent call FASTER than the chain deadline would.
+ */
+#define APPLE_DISPLAY_IOMFB_OPEN_QUIET_POLLS 20000u
+
+/*
+ * HARD WALL-CLOCK DEADLINE for the entire A401..A411 bring-up chain,
+ * including the nested D120 boot chain and every callback serviced along the
+ * way.  One timestamp is taken before A401 and the ABSOLUTE deadline is
+ * armed in the dcpep runtime, which tests it on every wait iteration of
+ * every (nested) call, so per-call and per-nesting budgets cannot compound.
+ *
+ * 4 seconds: Asahi's full iomfb_start with the boot storm completes in
+ * hundreds of milliseconds on this hardware class, and 4 s is 8x the dcpep
+ * InitComplete ceiling (500 ms) -- a chain that has not finished by then is
+ * not going to.  Together with the 500 ms settle drain below, a failed
+ * IOMFB bring-up can add at most ~4.5 s to boot, whatever DCP does or does
+ * not send, and the default IBOOT mode never arms any of this.
+ */
+#define APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US (4u * 1000u * 1000u)
+
+/* After a failed open, keep answering whatever DCP is still sending for at
+ * most this long (or until it goes quiet), so the firmware is not left
+ * mid-transaction while the iboot endpoint takes over the panel. */
+#define APPLE_DISPLAY_IOMFB_SETTLE_BUDGET_US (500u * 1000u)
+/* Back-to-back empty polls that count as "DCP has gone quiet". */
+#define APPLE_DISPLAY_IOMFB_SETTLE_QUIET_POLLS 10u
+
+static PAPPLE_DISPLAY_IOMFB_MAPPING AppleDisplayIomfbMappingSlot(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    uint32_t i;
+
+    if (Platform->IomfbMappings == NULL)
+        return NULL;
+    for (i = 0; i < Platform->IomfbMappingCapacity; i++) {
+        if (!Platform->IomfbMappings[i].Used)
+            return &Platform->IomfbMappings[i];
+    }
+    return NULL;
+}
+
+static int AppleDisplayIomfbOpsCall(void *Opaque, const char Tag[4],
+                                    const void *Input, uint32_t InputLength,
+                                    uint32_t OutputLength, uint8_t *Output,
+                                    size_t OutputCapacity)
+{
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
+
+    return asi_dcp_dcpep_runtime_call(&Platform->Dcpep, Tag, Input,
+                                        InputLength, OutputLength, Output,
+                                        OutputCapacity) ==
+                   ASI_DCP_DCPEP_RUNTIME_OK
+               ? 0
+               : -1;
+}
+
+static int AppleDisplayIomfbOpsAllocMap(void *Opaque, uint64_t Size,
+                                        uint64_t *Dva, void **Cookie)
+{
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
+    PAPPLE_DISPLAY_IOMFB_MAPPING Slot;
+    uint64_t Iova = 0;
+    size_t Aligned;
+
+    if (Dva == NULL || Cookie == NULL || Size == 0 ||
+        Size > SIZE_MAX - (NTASI_DART_PAGE_SIZE - 1u)) {
+        return -1;
+    }
+    Slot = AppleDisplayIomfbMappingSlot(Platform);
+    if (Slot == NULL)
+        return -1;
+    Aligned = (size_t)((Size + (NTASI_DART_PAGE_SIZE - 1u)) &
+                       ~((uint64_t)NTASI_DART_PAGE_SIZE - 1u));
+    RtlZeroMemory(&Slot->Allocation, sizeof(Slot->Allocation));
+    if (AppleDisplayRtkitAllocatePages(Platform, ASI_DCPEP_ENDPOINT, Aligned,
+                                       NTASI_DART_PAGE_SIZE,
+                                       &Slot->Allocation) != 0) {
+        return -1;
+    }
+    if (ntasi_dart_handoff_map_pages(&Platform->Dart->Runtime,
+                                     Slot->Allocation.physical_pages,
+                                     Slot->Allocation.page_count, &Iova) != 0) {
+        AppleDisplayRtkitReleasePages(Platform, ASI_DCPEP_ENDPOINT,
+                                      &Slot->Allocation);
+        return -1;
+    }
+    Slot->Used = TRUE;
+    Slot->IsAllocation = TRUE;
+    Slot->Iova = Iova;
+    Slot->MappedLength = Aligned;
+    Platform->IomfbMappingCount++;
+    *Dva = Iova;
+    *Cookie = Slot;
+    return 0;
+}
+
+static int AppleDisplayIomfbOpsMapPhysical(void *Opaque, uint64_t Physical,
+                                           uint64_t Size, uint64_t *Dva,
+                                           void **Cookie)
+{
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
+    PAPPLE_DISPLAY_IOMFB_MAPPING Slot;
+    uint64_t *Pages = NULL;
+    uint64_t Iova = 0;
+    uint64_t Aligned;
+    uint64_t PageCount;
+    uint64_t Index;
+
+    if (Dva == NULL || Cookie == NULL || Size == 0 ||
+        (Physical & (NTASI_DART_PAGE_SIZE - 1u)) != 0) {
+        return -1;
+    }
+    Slot = AppleDisplayIomfbMappingSlot(Platform);
+    if (Slot == NULL)
+        return -1;
+    Aligned = (Size + (NTASI_DART_PAGE_SIZE - 1u)) &
+              ~((uint64_t)NTASI_DART_PAGE_SIZE - 1u);
+    PageCount = Aligned / NTASI_DART_PAGE_SIZE;
+    if (PageCount == 0 || PageCount > SIZE_MAX / sizeof(uint64_t))
+        return -1;
+    Pages = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                            (SIZE_T)(PageCount * sizeof(uint64_t)),
+                            APPLE_DISPLAY_RTKIT_POOL_TAG);
+    if (Pages == NULL)
+        return -1;
+    for (Index = 0; Index < PageCount; Index++)
+        Pages[Index] = Physical + Index * NTASI_DART_PAGE_SIZE;
+    if (ntasi_dart_handoff_map_pages(&Platform->Dart->Runtime, Pages,
+                                     (size_t)PageCount, &Iova) != 0) {
+        ExFreePoolWithTag(Pages, APPLE_DISPLAY_RTKIT_POOL_TAG);
+        return -1;
+    }
+    ExFreePoolWithTag(Pages, APPLE_DISPLAY_RTKIT_POOL_TAG);
+    Slot->Used = TRUE;
+    Slot->IsAllocation = FALSE;
+    RtlZeroMemory(&Slot->Allocation, sizeof(Slot->Allocation));
+    Slot->Iova = Iova;
+    Slot->MappedLength = Aligned;
+    Platform->IomfbMappingCount++;
+    *Dva = Iova;
+    *Cookie = Slot;
+    return 0;
+}
+
+static void AppleDisplayIomfbOpsReleaseMapping(void *Opaque, void *Cookie)
+{
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
+    PAPPLE_DISPLAY_IOMFB_MAPPING Slot = Cookie;
+
+    if (Slot == NULL || !Slot->Used)
+        return;
+    (void)ntasi_dart_handoff_unmap(&Platform->Dart->Runtime, Slot->Iova,
+                                    Slot->MappedLength);
+    if (Slot->IsAllocation) {
+        AppleDisplayRtkitReleasePages(Platform, ASI_DCPEP_ENDPOINT,
+                                      &Slot->Allocation);
+    }
+    RtlZeroMemory(Slot, sizeof(*Slot));
+    if (Platform->IomfbMappingCount != 0)
+        Platform->IomfbMappingCount--;
+}
+
+static uint64_t AppleDisplayIomfbOpsWallClockMs(void *Opaque)
+{
+    ULONG64 Now = 0;
+
+    UNREFERENCED_PARAMETER(Opaque);
+    /* Milliseconds since the UNIX epoch.  100-ns ticks since 1601-01-01; the
+     * constant converts that epoch to 1970-01-01 (11644473600 s).  Asahi uses
+     * ktime_get_real (iomfb_template.c:706-710).
+     *
+     * KeQuerySystemTime, not KeQuerySystemTimePrecise: the latter is a real
+     * ntoskrnl import that this kernel does not resolve, and an unresolvable
+     * import fails the WHOLE driver image at load time -- measured as
+     * CM_PROB_DRIVER_FAILED_LOAD with Kernel-PnP status 0xC000026C
+     * (STATUS_DRIVER_UNABLE_TO_LOAD), which takes the GPU out entirely.
+     * KeQuerySystemTime reads KUSER_SHARED_DATA inline and imports nothing.
+     * Its ~15.6 ms granularity is irrelevant here: DCP's get_time callback
+     * wants a wall clock, not a scheduling-grade timestamp. */
+    KeQuerySystemTime((PLARGE_INTEGER)&Now);
+    return (uint64_t)Now / 10000u - UINT64_C(11644473600000);
+}
+
+static int AppleDisplayIomfbOpsChunkAlloc(void *Opaque, size_t Size,
+                                          void **Buffer)
+{
+    UNREFERENCED_PARAMETER(Opaque);
+    if (Buffer == NULL || Size == 0)
+        return -1;
+    *Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, Size,
+                              APPLE_DISPLAY_RTKIT_POOL_TAG);
+    return *Buffer != NULL ? 0 : -1;
+}
+
+static void AppleDisplayIomfbOpsChunkFree(void *Opaque, void *Buffer)
+{
+    UNREFERENCED_PARAMETER(Opaque);
+    if (Buffer != NULL)
+        ExFreePoolWithTag(Buffer, APPLE_DISPLAY_RTKIT_POOL_TAG);
+}
+
+/* Bring-up breadcrumb: forwarded to the device layer, which persists it to
+ * the driver key and flushes BEFORE the named call is issued.  A hung
+ * bring-up therefore leaves the dying step readable on the next boot. */
+static void AppleDisplayIomfbOpsNote(void *Opaque, uint32_t Chain,
+                                     uint32_t Step)
+{
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform = Opaque;
+
+    if (Platform != NULL && Platform->IomfbBreadcrumb != NULL) {
+        Platform->IomfbBreadcrumb(Platform->IomfbBreadcrumbContext, Chain,
+                                  Step);
+    }
+}
+
+static const struct asi_dcp_iomfb_ops AppleDisplayIomfbOps = {
+    AppleDisplayIomfbOpsCall,
+    AppleDisplayIomfbOpsAllocMap,
+    AppleDisplayIomfbOpsMapPhysical,
+    AppleDisplayIomfbOpsReleaseMapping,
+    NULL, /* map_piodma: disp0 stream 4 is not owned; D201 is rejected.
+           * See summary -- flagged as a known gap, safe (open fails closed). */
+    NULL, /* unmap_piodma */
+    AppleDisplayIomfbOpsWallClockMs,
+    AppleDisplayIomfbOpsChunkAlloc,
+    AppleDisplayIomfbOpsChunkFree,
+    AppleDisplayIomfbOpsNote,
+};
+
+/*
+ * After a FAILED open, DCP may still be mid-storm: callbacks it has already
+ * queued deserve answers, and the words it keeps sending must not later
+ * surface in the shared mailbox FIFO to poison an iboot command.  Service
+ * and acknowledge whatever arrives until DCP goes quiet, under an absolute
+ * budget so this drain cannot itself extend boot meaningfully.  New AP
+ * calls are impossible throughout: the runtime refuses them once the
+ * deadline marked the channel dirty, and nothing here issues any.
+ */
+#if AGXW_ENABLE_IOMFB_CLIENT
+static VOID AppleDisplayIomfbSettleAfterFailedOpen(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    uint64_t DeadlineUs = AppleDisplayDcpepNowUs(Platform) +
+                          APPLE_DISPLAY_IOMFB_SETTLE_BUDGET_US;
+    uint32_t QuietPolls = 0;
+
+    while (QuietPolls < APPLE_DISPLAY_IOMFB_SETTLE_QUIET_POLLS) {
+        int CoreStatus;
+
+        if (AppleDisplayDcpepNowUs(Platform) >= DeadlineUs)
+            break;
+        CoreStatus = asi_dcp_dcpep_runtime_poll(&Platform->Dcpep);
+        if (CoreStatus == ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE) {
+            QuietPolls++;
+            if (AppleDisplayDcpepPump(Platform) != 0)
+                break;
+            continue;
+        }
+        if (CoreStatus < 0)
+            break;
+        QuietPolls = 0;
+    }
+}
+#endif /* AGXW_ENABLE_IOMFB_CLIENT */
+
+/*
+ * Bring up the IOMFB AP client: allocate the mapping table, init the client
+ * with the display-register inventory, then run the A401..A411 open chain.
+ * On success the caller may set IomfbClientOpen (the dcpep present path is
+ * gated on it).  On ANY failure this reverts every side effect and returns
+ * an error so the caller keeps the proven iboot path fully intact.
+ */
+static NTSTATUS AppleDisplayIomfbClientBringUp(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    struct asi_dcp_iomfb_reg Regs[ASI_DCP_IOMFB_MAX_DISP_REGISTERS];
+    uint32_t SavedQuiet;
+#if AGXW_ENABLE_IOMFB_CLIENT
+    uint64_t StartUs;
+    uint64_t EndUs;
+#endif
+    int CoreStatus;
+
+    if (Platform == NULL || !Platform->DcpepReady)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    /*
+     * Display-register index space DCP uses in D411 map_reg / D452
+     * map_physical (Asahi dcp.c:870-899 dcp_get_disp_regs + t602x-die0.dtsi
+     * reg-names "disp-0".."disp-3"):
+     *   index 0 -> disp-0  (REG0, 0x388000000)
+     *   index 1 -> disp-1  (REG1, 0x389320000)
+     *   index 2 -> disp-2  (REG2, 0x389344000)
+     *   index 3 -> disp-3  (REG3, 0x389800000)
+     *   index 4 -> pmgr bandwidth scratch (not a DCP MMIO resource we own)
+     * The DCP/DISP0 DART windows are deliberately NOT in this list: they are
+     * IOMMU control, not display registers DCP maps for itself.
+     */
+    RtlZeroMemory(Regs, sizeof(Regs));
+    Regs[0].base = ASI_DISP_DCP_REG0_BASE;
+    Regs[0].length = ASI_DISP_DCP_REG0_LENGTH;
+    Regs[1].base = ASI_DISP_DCP_REG1_BASE;
+    Regs[1].length = ASI_DISP_DCP_REG1_LENGTH;
+    Regs[2].base = ASI_DISP_DCP_REG2_BASE;
+    Regs[2].length = ASI_DISP_DCP_REG2_LENGTH;
+    Regs[3].base = ASI_DISP_DCP_REG3_BASE;
+    Regs[3].length = ASI_DISP_DCP_REG3_LENGTH;
+    Regs[4].base = APPLE_DISPLAY_IOMFB_PMGR_DCP_BASE;
+    Regs[4].length = APPLE_DISPLAY_IOMFB_PMGR_DCP_LENGTH;
+
+    Platform->IomfbMappings = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)APPLE_DISPLAY_IOMFB_MAPPING_CAPACITY *
+            sizeof(APPLE_DISPLAY_IOMFB_MAPPING),
+        APPLE_DISPLAY_RTKIT_POOL_TAG);
+    if (Platform->IomfbMappings == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Platform->IomfbMappingCapacity = APPLE_DISPLAY_IOMFB_MAPPING_CAPACITY;
+    Platform->IomfbMappingCount = 0;
+
+    CoreStatus = asi_dcp_iomfb_client_init(
+        &Platform->Iomfb, ASI_DCP_IOMFB_FW_V13_5, &AppleDisplayIomfbOps,
+        Platform, Regs, 5u, 4u, APPLE_DISPLAY_IOMFB_BW_SCRATCH_OFFSET, true);
+    if (CoreStatus != ASI_DCP_IOMFB_OK) {
+        ExFreePoolWithTag(Platform->IomfbMappings,
+                          APPLE_DISPLAY_RTKIT_POOL_TAG);
+        Platform->IomfbMappings = NULL;
+        Platform->IomfbMappingCapacity = 0;
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    /* Route the storm to the client, and give the outstanding A401 call a
+     * generous silence budget while the storm plays out.  The silence budget
+     * is a progress watchdog only; the wall-clock bound on the WHOLE chain
+     * is the absolute deadline armed below, which every call -- outer or
+     * nested -- tests on every wait iteration.  StartDevice runs this
+     * synchronously on the PnP thread, so this deadline is precisely the
+     * upper bound the feature can add to boot. */
+    SavedQuiet = Platform->Dcpep.call_quiet_poll_limit;
+    Platform->Dcpep.call_quiet_poll_limit = APPLE_DISPLAY_IOMFB_OPEN_QUIET_POLLS;
+#if AGXW_ENABLE_IOMFB_CLIENT
+    StartUs = AppleDisplayDcpepNowUs(Platform);
+    Platform->Dcpep.call_deadline_us =
+        StartUs + APPLE_DISPLAY_IOMFB_OPEN_DEADLINE_US;
+#endif
+    Platform->IomfbClientActive = TRUE;
+    CoreStatus = asi_dcp_iomfb_client_open(&Platform->Iomfb);
+#if AGXW_ENABLE_IOMFB_CLIENT
+    Platform->Dcpep.call_deadline_us = 0;
+#endif
+    Platform->Dcpep.call_quiet_poll_limit = SavedQuiet;
+#if AGXW_ENABLE_IOMFB_CLIENT
+    EndUs = AppleDisplayDcpepNowUs(Platform);
+    Platform->IomfbOpenElapsedMs =
+        EndUs > StartUs ? (uint32_t)((EndUs - StartUs) / 1000u) : 0u;
+#endif
+
+    if (CoreStatus != ASI_DCP_IOMFB_OK) {
+        /*
+         * Fail SAFE -- which here means fail INERT, not fail-clean.  A401
+         * was sent, so DCP may already scan out of or later touch the
+         * buffers the boot storm mapped (the default framebuffer above
+         * all); unmapping them under live firmware is exactly the kind of
+         * half-teardown that faults the coprocessor and takes the working
+         * panel with it.  So: keep every mapping, keep servicing callbacks
+         * through the client (it answers the memory callbacks correctly
+         * even after a failed chain), and simply never publish
+         * IomfbClientOpen -- the dcpep present path stays closed and the
+         * iboot path carries the panel.  Resources are reclaimed in
+         * Quiesce, after the firmware-stop barrier proves DCP can no longer
+         * reference them.
+         *
+         * Two additions close the gaps the first hardware attempt exposed:
+         *
+         *   1. Settle: answer whatever DCP is still sending (bounded) so
+         *      the firmware is not abandoned mid-transaction and its late
+         *      words cannot poison the iboot boot that follows.
+         *   2. IomfbBringUpFailed: the boot-time A407 and every other
+         *      optional dcpep call this boot would make are skipped.  If
+         *      the failure was a deadline abandonment the runtime is
+         *      already refusing calls on its own (channel_dirty): a late
+         *      ACK of the abandoned packet must never complete a newer
+         *      call with the wrong output.
+         */
+#if AGXW_ENABLE_IOMFB_CLIENT
+        AppleDisplayIomfbSettleAfterFailedOpen(Platform);
+        Platform->IomfbBringUpFailed = TRUE;
+        return Platform->Dcpep.channel_dirty != 0
+                   ? STATUS_IO_TIMEOUT
+                   : STATUS_DEVICE_PROTOCOL_ERROR;
+#else
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+#endif
+    }
+    /* The client session now exists; D589 can be delivered to it.  Keep the
+     * client active so ongoing callbacks (get_time, hotplug) still reach it. */
+    Platform->IomfbClientOpen = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleDisplayIomfbClientTeardown(
+    PAPPLE_DISPLAY_RTKIT_PLATFORM Platform)
+{
+    if (Platform == NULL)
+        return;
+    Platform->IomfbClientActive = FALSE;
+    Platform->IomfbClientOpen = FALSE;
+#if AGXW_ENABLE_IOMFB_CLIENT
+    Platform->IomfbBringUpFailed = FALSE;
+#endif
+    if (Platform->IomfbMappings != NULL) {
+        /* Only safe after firmware quiesce; callers arrange that ordering. */
+        asi_dcp_iomfb_client_reset(&Platform->Iomfb);
+        ExFreePoolWithTag(Platform->IomfbMappings,
+                          APPLE_DISPLAY_RTKIT_POOL_TAG);
+        Platform->IomfbMappings = NULL;
+    }
+    Platform->IomfbMappingCapacity = 0;
+    Platform->IomfbMappingCount = 0;
+}
+
 /*
  * The present-completion path. DCP raises these callbacks on endpoint 0x37
  * while the AP's own call is still outstanding, so this runs on the thread
@@ -541,6 +1038,12 @@ static NTSTATUS AppleDisplayAwaitPollingSwap(
  *
  * Returning non-zero declines a callback; the runtime acknowledges it anyway
  * with a zeroed reply so DCP is never left waiting on this driver.
+ *
+ * Routing: D589 (complete) and D592 (abort) are the swap tracker's, handled
+ * here first.  Everything else, when the IOMFB client is active, is the
+ * client's (the boot storm and its steady-state callbacks).  In the default
+ * IBOOT mode the client is never active and only the two swap callbacks are
+ * recognised, exactly as before this feature existed.
  */
 static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
                                      const uint8_t *Input,
@@ -552,12 +1055,6 @@ static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
     struct asi_disp_swap_event Event;
     uint32_t SwapId;
     int SwapStatus;
-
-    /* Neither callback returns a value; both are `Callback(void, ...)`
-     * (m1n1 ipc.py:860, :863), so the reply region stays as the runtime
-     * zeroed it. */
-    UNREFERENCED_PARAMETER(Output);
-    UNREFERENCED_PARAMETER(OutputLength);
 
     if (Platform == NULL || Tag == NULL || Input == NULL) {
         return -1;
@@ -592,6 +1089,32 @@ static int AppleDisplayDcpepCallback(void *Opaque, const char Tag[4],
         }
         return 0;
     }
+    /*
+     * Everything else belongs to the IOMFB client when it is active: the
+     * boot storm and its steady-state callbacks.  The client returns
+     * ASI_DCP_IOMFB_OK when it handled the callback (write its reply into
+     * the pre-zeroed Output), and ASI_DCP_IOMFB_UNHANDLED for a tag it does
+     * not model -- which we decline, so the runtime still acks with zeros.
+     */
+    if (Platform->IomfbClientActive) {
+        /* D593 enable_backlight_message_ap_gated: DCP's brightness state
+         * desynchronizes across power changes; Asahi answers by marking
+         * brightness dirty so the next swap re-carries it
+         * (iomfb_template.c:497-510).  A408 is this driver's brightness
+         * transport, so the same mark makes the next present republish the
+         * cached DAC.  The client still counts and void-acks the callback. */
+        if (RtlCompareMemory(Tag, "D593", 4) == 4) {
+            Platform->BrightnessUpdatePending = TRUE;
+        }
+        return asi_dcp_iomfb_client_callback(&Platform->Iomfb, Tag, Input,
+                                             InputLength, Output,
+                                             OutputLength) ==
+                       ASI_DCP_IOMFB_OK
+                   ? 0
+                   : -1;
+    }
+    UNREFERENCED_PARAMETER(Output);
+    UNREFERENCED_PARAMETER(OutputLength);
     return -1;
 }
 
@@ -928,7 +1451,10 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
     if (asi_disp_swap_presents_closed(&Platform->Swap))
         return STATUS_DEVICE_BUSY;
 
-    if (Platform->DcpepReady) {
+    /* DcpepReady proves the transport; IomfbClientOpen proves there is a
+     * client for DCP to complete the swap to.  Presenting over dcpep without
+     * the latter is what produced submitted=N completed=0 on every build. */
+    if (Platform->DcpepReady && Platform->IomfbClientOpen) {
         uint8_t Response[ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE];
         struct asi_dcpep_swap_submit_v13_5 Config;
         struct asi_disp_swap_event Event;
@@ -951,6 +1477,8 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         RtlZeroMemory(&Config, sizeof(Config));
         Config.swap_id = SwapId;
         Config.surface_id = 3u;
+        Config.surface_slot = ASI_DCPEP_SWAP_PRIMARY_SLOT;
+        Config.clear_surfaces = !Platform->SurfacesCleared;
         Config.surface_iova = DeviceAddress;
         Config.width = Width;
         Config.height = Height;
@@ -1005,6 +1533,8 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
             }
             return STATUS_DEVICE_PROTOCOL_ERROR;
         }
+        /* The clear rode on a swap the firmware accepted; do not repeat it. */
+        Platform->SurfacesCleared = TRUE;
         if (asi_dcpep_swap_submit_v13_5_response_parse(
                 Response, sizeof(Response), &OutBool, &OpaqueOut, &Ret) !=
             ASI_DCPEP_OK) {
@@ -1060,8 +1590,18 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
         return AppleDisplayIbootSetSurface(
             Platform, DeviceAddress, Stride, Width, Height);
     }
-    /* The v3 iboot fallback has no D589. It still receives a local
-     * correlation id, but retirement remains quiesce-only as advertised. */
+    /*
+     * The v3 iboot path retires by pipelined SET_SURFACE acknowledgement.
+     *
+     * This used to advertise quiesce-only retirement on the grounds that it
+     * "has no D589". That conflated the completion with one particular
+     * carrier: SET_SURFACE is a synchronous EPIC command whose reply is DCP
+     * telling us it processed the surface change, which is precisely the fact
+     * D589 would have conveyed. The dcpep D589 never arrives at all -- it is
+     * delivered to the AP client session that first_client_open creates, and
+     * we never bring up the IOMFB client (we drive the panel entirely through
+     * the iboot endpoint 0x23), so DCP has no client to notify.
+     */
     SwapStatus = asi_disp_swap_reserve(
         &Platform->Swap, SwapId, SurfaceToken, AppleDisplayNowNs());
     if (SwapStatus != ASI_DISP_SWAP_OK)
@@ -1074,10 +1614,21 @@ static NTSTATUS AppleDisplayRtkitPlatformPublishSurfaceTransaction(
             &Platform->Swap, SwapId, ASI_DISP_SWAP_ABANDON_DEADLINE);
         return Status;
     }
-    return asi_disp_swap_accept(&Platform->Swap, SwapId) ==
-                   ASI_DISP_SWAP_OK
-               ? STATUS_SUCCESS
-               : STATUS_DEVICE_PROTOCOL_ERROR;
+    if (asi_disp_swap_accept(&Platform->Swap, SwapId) != ASI_DISP_SWAP_OK)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    AppleDisplayRtkitPlatformAcceptSurface(
+        Platform, SurfaceToken, DeviceAddress, Stride, Width, Height);
+    /* DCP has acknowledged the switch to this surface, so the one before it is
+     * definitively no longer the scanout target.  Retire that one, never this
+     * one -- see IbootSwapPipelined. */
+    if (Platform->IbootSwapPipelined) {
+        (void)asi_disp_swap_completed(
+            &Platform->Swap, Platform->IbootPreviousSwapId,
+            AppleDisplayNowNs(), NULL);
+    }
+    Platform->IbootPreviousSwapId = SwapId;
+    Platform->IbootSwapPipelined = TRUE;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS AppleDisplayRtkitPlatformPublishSurface(
@@ -1319,6 +1870,14 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     Platform->SelectedTimingFps16_16 = 0;
     Platform->DcpepReady = FALSE;
     Platform->DcpepInitStatus = STATUS_NOT_SUPPORTED;
+    /* A retried boot must not inherit a prior attempt's client state; the
+     * dcpep present path keys on IomfbClientOpen. */
+    Platform->IomfbClientActive = FALSE;
+    Platform->IomfbClientOpen = FALSE;
+#if AGXW_ENABLE_IOMFB_CLIENT
+    Platform->IomfbBringUpFailed = FALSE;
+    Platform->IomfbOpenElapsedMs = 0;
+#endif
     Platform->BootAttempted = TRUE;
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_RTKIT;
     CoreStatus = asi_dcp_rtkit_transport_boot(&Platform->Transport);
@@ -1373,6 +1932,33 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
             } else {
                 asi_dcp_dcpep_runtime_stop(&Platform->Dcpep);
             }
+        }
+    }
+    /*
+     * IOMFB AP-client bring-up.  Asahi runs iomfb_start (the A401 chain)
+     * immediately after InitComplete, before any modeset (iomfb.c:490-521);
+     * we do the same, right after the dcpep transport is up and before the
+     * iboot endpoint even starts.  It runs ONLY in IOMFB mode; the default
+     * IBOOT boot skips it entirely.  Failure is non-fatal: DcpepReady stays
+     * TRUE (the transport works), IomfbClientOpen stays FALSE, and the
+     * present path falls back to the proven iboot SET_SURFACE route.
+     */
+    if (Platform->DcpepReady &&
+        Platform->DcpClientMode == APPLE_DISPLAY_DCP_CLIENT_IOMFB) {
+        NTSTATUS IomfbStatus = AppleDisplayIomfbClientBringUp(Platform);
+
+        if (NT_SUCCESS(IomfbStatus)) {
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
+                       "AppleDisplay: IOMFB client open (first_client_open "
+                       "ok, main_display=%u); dcpep D589 path armed\n",
+                       Platform->Iomfb.is_main_display);
+        } else {
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
+                       "AppleDisplay: IOMFB client bring-up failed "
+                       "ntstatus=%08x step=%u open_status=%d boot1_step=%u; "
+                       "keeping iboot completion path\n",
+                       (ULONG)IomfbStatus, Platform->Iomfb.open_step,
+                       Platform->Iomfb.open_status, Platform->Iomfb.boot1_step);
         }
     }
     if (!Platform->DcpepReady) {
@@ -1475,8 +2061,11 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
                    ? STATUS_DEVICE_BUSY
                    : STATUS_DEVICE_CONFIGURATION_ERROR;
     }
-    asi_disp_swap_set_completion_source(
-        &Platform->Swap, Platform->DcpepReady != FALSE);
+    /* Both present routes yield a completion now: dcpep D589 once the IOMFB
+     * client exists, and otherwise the synchronous SET_SURFACE acknowledgement
+     * on the iboot endpoint, which is available whenever takeover is active.
+     * Which one is advertised is decided in QueryScanoutCapsV3. */
+    asi_disp_swap_set_completion_source(&Platform->Swap, true);
     Platform->BootStage = APPLE_DISPLAY_DCP_BOOT_COLOR;
     Status = AppleDisplayIbootGetSelectedMode(
         Platform, FALSE, Platform->ColorCount, Color, sizeof(Color));
@@ -1488,7 +2077,15 @@ NTSTATUS AppleDisplayRtkitPlatformBoot(
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
+    /* The boot-time A407 is skipped after a failed IOMFB bring-up: the
+     * runtime may be refusing calls (channel_dirty) and failing THIS boot
+     * over an optional dcpep transaction would demote the machine from a
+     * working iboot panel to POST-only scanout. */
+#if AGXW_ENABLE_IOMFB_CLIENT
+    if (Platform->DcpepReady && !Platform->IomfbBringUpFailed) {
+#else
     if (Platform->DcpepReady) {
+#endif
         Status = AppleDisplayDcpepSwapStart(Platform, &Platform->SwapId);
         if (!NT_SUCCESS(Status)) {
             return Status;
@@ -1564,6 +2161,14 @@ NTSTATUS AppleDisplayRtkitPlatformQuiesce(
     if (CoreStatus != ASI_DCP_RTKIT_TRANSPORT_OK) {
         return STATUS_DEVICE_BUSY;
     }
+    /*
+     * Firmware is now proven stopped, so the DCP can no longer reference the
+     * buffers the IOMFB boot storm mapped.  Unmap and free them while the DCP
+     * DART is still attached (it is released later, in the DCP platform
+     * release).  Teardown is a no-op unless IOMFB mode actually opened a
+     * client, so a default IBOOT quiesce is unchanged.
+     */
+    AppleDisplayIomfbClientTeardown(Platform);
     if (Platform->IbootAfkInitialized) {
         (void)asi_dcp_iboot_runtime_mark_firmware_quiesced(
             &Platform->Iboot);

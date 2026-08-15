@@ -505,38 +505,41 @@ int AppleBcmWifiParseEscanResultAt(const uint8_t *Payload, size_t Length,
  * ---------------------------------------------------------------------
  * D. Beacon synthesis.
  *
- * WDI wants a whole 802.11 management frame per BSS (WDI_BYTE_BLOB
- * BeaconFrame in WDI_TLV_BSS_ENTRY). Broadcom never gives us one: the escan
+ * WDI/WiFiCx wants the 802.11 management-frame BODY per BSS (WDI_BYTE_BLOB
+ * BeaconFrame/ProbeResponseFrame in WDI_TLV_BSS_ENTRY) -- the fixed body
+ * (timestamp, beacon interval, capability) followed by the IEs, with NO
+ * 24-byte MAC header. Broadcom never gives us a frame at all: the escan
  * result carries the parsed fixed fields plus the IE blob, and the original
  * frame is gone. cfg80211 has the same input and solves it by taking the
  * fields separately (cfg80211_inform_bss_data at cfg80211.c:3290-3297), which
- * is not an option here -- so the frame is reconstructed from those fields.
+ * is not an option here -- so the body is reconstructed from those fields.
  *
- * The reconstruction is faithful for everything a supplicant reads (BSSID,
- * capability, beacon interval, and every IE verbatim) and synthetic for
- * everything else: the timestamp is zero because the firmware does not report
- * the TSF in the escan path, the sequence number is zero, and the frame is
- * always typed as a Beacon even when the firmware learned the BSS from a
- * Probe Response. Nothing downstream of WDI can tell the difference from
- * these fields alone, and inventing a TSF would be worse than a zero.
+ * The reconstruction is faithful for everything a supplicant reads (capability,
+ * beacon interval, and every IE verbatim) and synthetic for everything else:
+ * the timestamp is zero because the firmware does not report the TSF in the
+ * escan path. WiFiCx takes the beacon-vs-probe-response frame type as a separate
+ * argument, so the body alone (no per-frame MAC header/subtype) is sufficient
+ * and inventing a TSF would be worse than a zero.
  * ---------------------------------------------------------------------
  */
 
-/* 24-byte 802.11 MAC header + 12-byte fixed beacon body. */
-#define APPLE_BCM_WIFI_MAC_HEADER_BYTES 24u
+/*
+ * WDI/WiFiCx BeaconFrame/ProbeResponseFrame byte blob is the 802.11 management
+ * frame BODY only -- NO 24-byte MAC header. WiFiCx.sys
+ * CBSSEntry::SetBeaconOrProbeResponse reads the capability at blob offset 0xa
+ * and begins IE parsing at blob offset 0xc (== timestamp[8] + interval[2] +
+ * capability[2]); it never skips a MAC header. So the fixed overhead is exactly
+ * the 12-byte fixed body: 8-byte timestamp + 2-byte beacon interval + 2-byte
+ * capability, then the IEs.
+ */
 #define APPLE_BCM_WIFI_BEACON_FIXED_BYTES 12u
-#define APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES \
-    (APPLE_BCM_WIFI_MAC_HEADER_BYTES + APPLE_BCM_WIFI_BEACON_FIXED_BYTES)
-
-/* Frame Control for a Beacon: protocol version 0, type 0 (management),
- * subtype 8. Little-endian on the wire, so the first two bytes are 80 00. */
-#define APPLE_BCM_WIFI_FC_BEACON 0x0080u
+#define APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES APPLE_BCM_WIFI_BEACON_FIXED_BYTES
 
 /*
- * Builds an 802.11 beacon frame: 24-byte MAC header (FC=0x0080 beacon,
- * duration 0, DA=broadcast, SA=BSSID, BSSID, seq 0), then the 12-byte fixed
- * body (timestamp 0, beacon interval, capability), then the IEs verbatim.
- * Returns bytes written, or 0 if it does not fit.
+ * Builds an 802.11 management-frame BODY: the 12-byte fixed body (timestamp 0,
+ * beacon interval, capability), then the IEs verbatim. WiFiCx consumes this as
+ * the BeaconFrame/ProbeResponseFrame blob (no MAC header). Returns bytes
+ * written, or 0 if it does not fit.
  */
 size_t AppleBcmWifiBuildBeaconFrame(const struct apple_bcm_wifi_bss *Bss,
                                     uint8_t *Buffer, size_t BufferCapacity);

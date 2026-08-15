@@ -168,6 +168,12 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
     uint8_t ConnectSsid[32];
     uint8_t ConnectSsidLength;
     uint8_t ConnectSecurity; /* enum apple_bcm_wifi_security */
+    /* The "mfp" value the connect sequence programmed
+     * (APPLE_BCM_WIFI_MFP_*), recorded so the association result can
+     * report the ACTUAL management-frame-protection negotiation
+     * (MulticastMgmtCipherAlgorithm = BIP when nonzero) instead of
+     * hard-coding NONE while firmware protects the association. */
+    uint8_t ConnectMfp;
 } APPLE_BCM_WIFI_WDI_STATE, *PAPPLE_BCM_WIFI_WDI_STATE;
 
 /*

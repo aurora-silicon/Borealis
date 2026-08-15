@@ -61,6 +61,10 @@ static int dispatch_callback(struct asi_dcp_dcpep_runtime *runtime,
         memset(output, 0, plan.out_len);
     }
     runtime->callbacks_seen++;
+    /* The handler may issue nested calls back into this runtime (D120
+     * boot_1's A373..A463 chain).  in_callback is what admits those calls
+     * and selects CTX=CB for them -- the m1n1 rule (manager.py:55-59). */
+    runtime->in_callback++;
     if (runtime->ops.callback == NULL ||
         runtime->ops.callback(runtime->opaque, plan.tag,
                               runtime->shmem + plan.in_offset, plan.in_len,
@@ -69,6 +73,7 @@ static int dispatch_callback(struct asi_dcp_dcpep_runtime *runtime,
             memcpy(runtime->last_declined_tag, plan.tag, sizeof(plan.tag));
         runtime->callbacks_declined++;
     }
+    runtime->in_callback--;
     if (ntasi_rtkit_runtime_send_application(
             runtime->rtkit, ASI_DCPEP_ENDPOINT, plan.ack_message) !=
         NTASI_RTKIT_RUNTIME_OK) {
@@ -246,28 +251,56 @@ static int dcpep_runtime_call_common(
     uint8_t *channel;
     uint32_t data_size;
     uint32_t output_offset;
+    uint32_t call_offset;
+    uint32_t quiet_limit;
+    uint8_t call_ctx;
     uint8_t ctx;
     bool ack;
     uint16_t message_offset;
     uint32_t message_length;
     uint32_t attempt;
+#if AGXW_ENABLE_IOMFB_CLIENT
+    uint64_t total;
+    bool progress_watchdog;
+#endif
     enum asi_dcpep_rx_route route;
     int status;
 
+#if AGXW_ENABLE_IOMFB_CLIENT
+    /*
+     * A previous call abandoned its wait at the wall-clock deadline with its
+     * packet still un-ACKed (channel_dirty).  A late ACK for that packet
+     * would complete THIS call with the wrong output, so the channel refuses
+     * new transactions for the rest of the epoch.  Checked before argument
+     * validation so the refusal is unmistakably a state, not a usage error.
+     */
+    if (runtime != NULL && runtime->channel_dirty != 0)
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+#endif
+    /*
+     * Admission: depth zero, or a NESTED call issued from inside a callback
+     * handler (in_callback != 0) -- the m1n1 rule (manager.py:55-59).  A
+     * second depth-zero call while one is outstanding is a concurrency bug
+     * in the caller, not a protocol feature, and stays rejected.
+     */
     if (runtime == NULL || tag == NULL || output == NULL ||
         output_capacity < output_len || runtime->initialized == 0 ||
-        runtime->call_pending != 0 ||
+        (runtime->call_pending != 0 && runtime->in_callback == 0) ||
+        runtime->call_pending >= ASI_DCP_DCPEP_MAX_CALL_DEPTH ||
         (input_len != 0 && input == NULL && builder == NULL) ||
         (input != NULL && builder != NULL)) {
         return ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT;
     }
     data_size = asi_dcpep_call_data_size(input_len, output_len);
-    if (!asi_dcpep_channel_offset_valid(runtime->command_offset,
-                                          data_size)) {
+    /* Stack this packet behind every outstanding call's packet, exactly as
+     * m1n1's channel cursor does (dcpep.py:66 `assert (self.off + data_size)
+     * <= self.bufsize`, :73 `self.off += align_up(data_size, 0x40)`). */
+    call_offset = runtime->command_offset;
+    if (call_offset > UINT16_MAX ||
+        !asi_dcpep_channel_offset_valid(call_offset, data_size)) {
         return ASI_DCP_DCPEP_RUNTIME_ERR_RANGE;
     }
-    channel = runtime->shmem + ASI_DCPEP_CH_CMD_BASE +
-              runtime->command_offset;
+    channel = runtime->shmem + ASI_DCPEP_CH_CMD_BASE + call_offset;
     memset(channel, 0, data_size);
     asi_dcpep_call_hdr_pack(tag, input_len, output_len, channel);
     if (builder != NULL) {
@@ -278,25 +311,97 @@ static int dcpep_runtime_call_common(
     } else if (input_len != 0) {
         memcpy(channel + ASI_DCPEP_CALL_HDR_SIZE, input, input_len);
     }
-    runtime->call_pending = 1;
+    /* A call made while servicing a callback goes out on the CB context;
+     * a top-level call goes out on CMD.  m1n1 manager.py:55-59 keys this on
+     * in_callback; Asahi keys the same decision on channel depth
+     * (iomfb.c:96-107).  The two agree in every situation this runtime can
+     * produce, because nested calls only ever originate in callback
+     * handlers. */
+    call_ctx = runtime->in_callback != 0 ? (uint8_t)ASI_DCPEP_CTX_CB
+                                         : (uint8_t)ASI_DCPEP_CTX_CMD;
+    runtime->call_pending++;
+    runtime->command_offset =
+        call_offset + asi_dcpep_call_stride(input_len, output_len);
     if (ntasi_rtkit_runtime_send_application(
             runtime->rtkit, ASI_DCPEP_ENDPOINT,
-            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, false,
-                            (uint16_t)runtime->command_offset, data_size)) !=
+            asi_dcpep_msg(call_ctx, false, (uint16_t)call_offset,
+                            data_size)) !=
         NTASI_RTKIT_RUNTIME_OK) {
-        runtime->call_pending = 0;
-        return ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
+        status = ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
+        goto out;
     }
-    for (attempt = 0; attempt < runtime->rtkit->poll_limit; attempt++) {
+    /*
+     * Wait semantics are selected by the override -- see the header note on
+     * call_quiet_poll_limit.
+     *
+     * Override set (IOMFB client-open only): the attempt counter bounds
+     * consecutive polls WITHOUT an endpoint-0x37 message; consuming one
+     * resets it, so a boot-callback storm cannot exhaust the budget while
+     * making progress -- only sustained silence times the call out.  Because
+     * that makes the quiet counter a PROGRESS watchdog, a peer that never
+     * stops talking could starve it forever; the 50x absolute ceiling
+     * guarantees termination against that pathology.
+     *
+     * Override zero (every other caller, i.e. the proven IBOOT-mode
+     * A407/A408 path): the attempt counter advances on EVERY iteration,
+     * message or silence, and there is no ceiling and no reset -- the exact
+     * pre-IOMFB behavior, preserved so this rework cannot change the timing
+     * of the only working display path.
+     *
+     * Neither counter is a time bound.  The wall-clock authority is
+     * call_deadline_us, tested at the TOP of every iteration (so every
+     * `continue` path re-evaluates it): no combination of counter resets,
+     * nested calls, or pump tick-rounding can extend a bring-up past it.
+     */
+    quiet_limit = runtime->call_quiet_poll_limit != 0
+                      ? runtime->call_quiet_poll_limit
+                      : runtime->rtkit->poll_limit;
+#if AGXW_ENABLE_IOMFB_CLIENT
+    progress_watchdog = runtime->call_quiet_poll_limit != 0;
+    total = 0;
+#endif
+    for (attempt = 0; attempt < quiet_limit;) {
         struct ntasi_asc_message message;
 
+#if AGXW_ENABLE_IOMFB_CLIENT
+        /* Wall-clock deadline: bounds the whole (possibly nested) bring-up
+         * chain regardless of what the peer sends. */
+        if (runtime->call_deadline_us != 0 &&
+            runtime->ops.now_us(runtime->opaque) >=
+                runtime->call_deadline_us) {
+            runtime->deadline_abandoned_calls++;
+            runtime->channel_dirty = 1;
+            status = ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT;
+            goto out;
+        }
+        /* Progress-watchdog ceiling: only when the IOMFB open armed the
+         * quiet-poll override; guarantees termination against a peer that
+         * never goes silent. */
+        if (progress_watchdog && ++total >= (uint64_t)quiet_limit * 50u) {
+            status = ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT;
+            goto out;
+        }
+#endif
         status = service_once(runtime, &message);
         if (status == ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE) {
+#if AGXW_ENABLE_IOMFB_CLIENT
+            /* Progress watchdog resets on any message; the plain caller
+             * counts every iteration toward the absolute budget. */
+            if (progress_watchdog)
+                attempt = 0;
+            else
+                attempt++;
+#else
+            /* 0.1.321 semantics: one attempt consumed per loop iteration,
+             * message or not, bounded absolutely by poll_limit -- no reset,
+             * no ceiling. */
+            attempt++;
+#endif
             if (asi_dcpep_msg_parse(message.payload, &ctx, &ack,
                                       &message_offset, &message_length) !=
                 ASI_DCPEP_OK) {
-                runtime->call_pending = 0;
-                return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+                status = ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+                goto out;
             }
             if (!ack) {
                 if (asi_dcpep_rx_classify(ctx, false, &route) !=
@@ -311,39 +416,42 @@ static int dcpep_runtime_call_common(
                  * (Asahi iomfb.c:330-344 does the same from its RTKit
                  * thread). */
                 status = dispatch_callback(runtime, message.payload);
-                if (status != ASI_DCP_DCPEP_RUNTIME_OK) {
-                    runtime->call_pending = 0;
-                    return status;
-                }
+                if (status != ASI_DCP_DCPEP_RUNTIME_OK)
+                    goto out;
                 continue;
             }
+            /* An ACK completes the INNERMOST outstanding call -- this one.
+             * Both CMD and CB ACK contexts land here (m1n1 dcpep.py:135-137
+             * folds them into one channel stack). */
             if (asi_dcpep_rx_classify(ctx, true, &route) != ASI_DCPEP_OK ||
                 route != ASI_DCPEP_RX_ACK_CMD || message_offset != 0 ||
                 message_length != 0) {
-                runtime->call_pending = 0;
-                return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+                status = ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+                goto out;
             }
             output_offset = asi_dcpep_call_out_off(
-                ASI_DCPEP_CH_CMD_BASE + runtime->command_offset, input_len);
+                ASI_DCPEP_CH_CMD_BASE + call_offset, input_len);
             if ((uint64_t)output_offset + output_len > runtime->shmem_size) {
-                runtime->call_pending = 0;
-                return ASI_DCP_DCPEP_RUNTIME_ERR_RANGE;
+                status = ASI_DCP_DCPEP_RUNTIME_ERR_RANGE;
+                goto out;
             }
             memcpy(output, runtime->shmem + output_offset, output_len);
-            runtime->call_pending = 0;
-            return ASI_DCP_DCPEP_RUNTIME_OK;
+            status = ASI_DCP_DCPEP_RUNTIME_OK;
+            goto out;
         }
-        if (status < 0) {
-            runtime->call_pending = 0;
-            return status;
-        }
+        if (status < 0)
+            goto out;
+        attempt++;
         if (wait_pump(runtime) != ASI_DCP_DCPEP_RUNTIME_OK) {
-            runtime->call_pending = 0;
-            return ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
+            status = ASI_DCP_DCPEP_RUNTIME_ERR_TRANSPORT;
+            goto out;
         }
     }
-    runtime->call_pending = 0;
-    return ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT;
+    status = ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT;
+out:
+    runtime->command_offset = call_offset;
+    runtime->call_pending--;
+    return status;
 }
 
 int asi_dcp_dcpep_runtime_call(
@@ -373,12 +481,14 @@ int asi_dcp_dcpep_runtime_poll(
     struct asi_dcp_dcpep_runtime *runtime)
 {
     struct ntasi_asc_message message;
+    int status;
+#if !AGXW_ENABLE_IOMFB_CLIENT
     enum asi_dcpep_rx_route route;
     uint16_t offset;
     uint32_t length;
     uint8_t ctx;
     bool ack;
-    int status;
+#endif
 
     if (runtime == NULL || runtime->rtkit == NULL ||
         runtime->shmem == NULL || runtime->initialized == 0 ||
@@ -391,7 +501,10 @@ int asi_dcp_dcpep_runtime_poll(
     if (status != ASI_DCP_DCPEP_RUNTIME_APP_MESSAGE) {
         return status;
     }
-
+#if AGXW_ENABLE_IOMFB_CLIENT
+    return asi_dcp_dcpep_runtime_dispatch(runtime, message.payload);
+#else
+    /* Bisect configuration: the exact 0.1.321 inline classification. */
     if (asi_dcpep_msg_type(message.payload) != ASI_DCPEP_TYPE_MSG) {
         if (runtime->unrecognised_messages == 0)
             runtime->first_unrecognised_payload = message.payload;
@@ -412,7 +525,50 @@ int asi_dcp_dcpep_runtime_poll(
     (void)length;
     status = dispatch_callback(runtime, message.payload);
     return status;
+#endif
 }
+
+#if AGXW_ENABLE_IOMFB_CLIENT
+int asi_dcp_dcpep_runtime_dispatch(
+    struct asi_dcp_dcpep_runtime *runtime, uint64_t payload)
+{
+    enum asi_dcpep_rx_route route;
+    uint16_t offset;
+    uint32_t length;
+    uint8_t ctx;
+    bool ack;
+    int status;
+
+    if (runtime == NULL || runtime->rtkit == NULL ||
+        runtime->shmem == NULL || runtime->initialized == 0 ||
+        runtime->call_pending != 0) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_STATE;
+    }
+    if (asi_dcpep_msg_type(payload) != ASI_DCPEP_TYPE_MSG) {
+        if (runtime->unrecognised_messages == 0)
+            runtime->first_unrecognised_payload = payload;
+        runtime->unrecognised_messages++;
+        return ASI_DCP_DCPEP_RUNTIME_OK;
+    }
+    if (asi_dcpep_msg_parse(payload, &ctx, &ack, &offset,
+                            &length) != ASI_DCPEP_OK) {
+        return ASI_DCP_DCPEP_RUNTIME_ERR_PROTOCOL;
+    }
+    /* An ACK with no call outstanding is either stale traffic from a prior
+     * owner or the late ACK of a deadline-abandoned call.  Either way there
+     * is no packet it may legally complete; ignore-and-log. */
+    if (ack || asi_dcpep_rx_classify(ctx, false, &route) != ASI_DCPEP_OK) {
+        if (runtime->unrecognised_messages == 0)
+            runtime->first_unrecognised_payload = payload;
+        runtime->unrecognised_messages++;
+        return ASI_DCP_DCPEP_RUNTIME_OK;
+    }
+    (void)offset;
+    (void)length;
+    status = dispatch_callback(runtime, payload);
+    return status;
+}
+#endif /* AGXW_ENABLE_IOMFB_CLIENT */
 
 void asi_dcp_dcpep_runtime_stop(
     struct asi_dcp_dcpep_runtime *runtime)
@@ -420,6 +576,13 @@ void asi_dcp_dcpep_runtime_stop(
     if (runtime != NULL) {
         runtime->initialized = 0;
         runtime->call_pending = 0;
+        runtime->in_callback = 0;
+        runtime->command_offset = 0;
+        runtime->call_quiet_poll_limit = 0;
+#if AGXW_ENABLE_IOMFB_CLIENT
+        runtime->call_deadline_us = 0;
+        runtime->channel_dirty = 0;
+#endif
         runtime->rtkit = NULL;
         runtime->shmem = NULL;
         runtime->shmem_dva = 0;

@@ -93,5 +93,12 @@ foreach (\$b in \$left) {
 Write-Output ('  COUNT=' + @(\$left).Count)
 "
 echo
+# Installing into a new DriverStore directory and purging the old ones leaves
+# the service ImagePath, the Vulkan ICD registration and UserModeDriverName all
+# pointing at deleted directories -- see repoint-registrations.sh for what each
+# one breaks. Never skip this: two of the three fail SILENTLY by running the
+# previous build.
+"$HERE/repoint-registrations.sh" || true
+
 echo "Deployed. The devnode was NOT restarted -- cold boot to bind:"
 echo "  abg boot run --profile internal-storage --gpu-initdata"

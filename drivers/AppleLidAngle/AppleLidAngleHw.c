@@ -305,13 +305,20 @@ NTSTATUS AppleLidAngleDartInspect(PNTASI_LAS_ADAPTER Adapter)
                                                NTASI_DART_T8110_TCR_STRIDE);
 
     /*
-     * Diagnostic: record the raw DART state so a failed bypass check is legible
+     * Diagnostic: record the raw DART state so the translation path is legible
      * over the telemetry snapshot (reserved fields, no struct growth).  tcrAop
-     * carries the translate/bypass bits; page size and stream count are the
-     * other two gates.
+     * carries the translate/bypass bits; the AOP stream's TTBR decides the whole
+     * mapping strategy: VALID (bit 0) set => iBoot installed an L1 table at
+     * (ttbr & 0x3ffffffc) << 12, so we reuse it and add PTEs; VALID clear =>
+     * translate is armed with no table, so we must install an L1 + program TTBR.
+     * (params1 is redundant here -- page size and stream count are already
+     * decoded into reserved3/reserved2 -- so reserved1 carries the TTBR.)
      */
+    uint32_t ttbrAop = AppleLidAngleRead32(dart,
+        NTASI_DART_T8110_TTBR_BASE_OFFSET +
+        NTASI_AOP_DART_STREAM_AOP * NTASI_DART_T8110_TTBR_STRIDE);
     Adapter->StartTelemetry.reserved0 = tcrAop;
-    Adapter->StartTelemetry.reserved1 = params1;
+    Adapter->StartTelemetry.reserved1 = ttbrAop;
     Adapter->StartTelemetry.reserved2 = (uint8_t)(streams > 0xffu ? 0xffu : streams);
     Adapter->StartTelemetry.reserved3 = (uint8_t)log2PageSize;
 
@@ -320,17 +327,25 @@ NTSTATUS AppleLidAngleDartInspect(PNTASI_LAS_ADAPTER Adapter)
         Adapter->DataPath = NtasiLasDataPathBlockedParams;
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+
+    /*
+     * Two legitimate paths on J414s the AOP is translating (TCR bit 0), with
+     * iBoot leaving the TTBR invalid -- so we install page tables and hand the
+     * AOP DVAs (NtasiLasDataPathTranslate, see AppleLidAngleDartInstall).  A
+     * bypass DART (rare) keeps the physical-as-DVA fast path.  Only a stream
+     * that is neither translating nor bypassing is genuinely unusable.
+     */
     if ((tcrAop & NTASI_DART_T8110_TCR_TRANSLATE_ENABLE) != 0) {
-        Adapter->DataPath = NtasiLasDataPathBlockedTranslate;
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        Adapter->DataPath = NtasiLasDataPathTranslate;
+        return STATUS_SUCCESS;
     }
-    if ((tcrAop & NTASI_LAS_DART_TCR_BYPASS) == 0) {
-        Adapter->DataPath = NtasiLasDataPathBlockedStreamOff;
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if ((tcrAop & NTASI_LAS_DART_TCR_BYPASS) != 0) {
+        Adapter->DataPath = NtasiLasDataPathBypass;
+        return STATUS_SUCCESS;
     }
 
-    Adapter->DataPath = NtasiLasDataPathBypass;
-    return STATUS_SUCCESS;
+    Adapter->DataPath = NtasiLasDataPathBlockedStreamOff;
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
 /* ----------------------------------------------------- RTKit handshake --- */
@@ -542,42 +557,394 @@ static NTSTATUS AppleLidAngleRtkitBoot(PNTASI_LAS_ADAPTER Adapter)
 
 #define NTASI_LAS_DMA_ADDRESS_LIMIT 0x40000000000ull /* 1 << 42, aop.rs's mask */
 
-static VOID AppleLidAngleFreeShared(PNTASI_LAS_SHARED_BUFFER Buffer)
-{
-    if (Buffer->Virtual != NULL) {
-        MmFreeContiguousMemorySpecifyCache(Buffer->Virtual, Buffer->Length, MmCached);
-        Buffer->Virtual = NULL;
-    }
-    Buffer->Length = 0;
-    Buffer->DeviceAddress = 0;
-    Buffer->Physical.QuadPart = 0;
-}
+/* The AFK buffers are allocated dynamically inside one 32-MiB window at 32 MiB
+ * -- well inside the AOP's 0..4 GiB aperture, 32-MiB aligned (L1 index 1). The
+ * firmware's nub region is mapped separately, at its own (high) L1 index. */
+#define NTASI_LAS_AOP_DVA_BASE     0x02000000ull
+#define NTASI_LAS_AOP_AFK_L1_INDEX ((uint32_t)(NTASI_LAS_AOP_DVA_BASE >> 25)) /* 1 */
 
 /*
- * Allocate a coprocessor-visible buffer.  The device address IS the physical
- * address, which is correct only when aop_dart stream 0 is in bypass; the
- * caller checks Adapter->DataPath first.
+ * How much of the firmware's nub/bootargs region to map at DVA=va.
+ *
+ * The bootargs descriptor exposes va and phys but NOT the region's length, so
+ * this span is an ASSUMPTION: a conservative window that covers the bootargs
+ * blob and the firmware scratch immediately after it.  It is hardware-
+ * refinable -- if the post-boot DART fault DVA (telemetry reserved1) lands just
+ * past va + this span, raise it.  256 KiB = 16 DART pages.
  */
-static NTSTATUS AppleLidAngleAllocateShared(ULONG Length, PNTASI_LAS_SHARED_BUFFER Buffer)
-{
-    PHYSICAL_ADDRESS low;
-    PHYSICAL_ADDRESS high;
-    PHYSICAL_ADDRESS boundary;
+#define NTASI_LAS_AOP_NUB_MAP_SPAN 0x40000ull
+#define NTASI_LAS_AOP_NUB_MAP_MAX  (16ull * 1024ull * 1024ull)
 
-    RtlZeroMemory(Buffer, sizeof(*Buffer));
+/*
+ * 16-KiB-aligned contiguous DMA allocation.  MmAllocateContiguousMemory only
+ * guarantees page (4 KiB) alignment on ARM64, but the T8110 DART page size --
+ * for its own tables and for the buffers it maps -- is 16 KiB.  Over-allocate
+ * by one DART page and hand back the aligned view plus the original pointer.
+ */
+static NTSTATUS AppleLidAngleAllocAligned(
+    ULONG payload, MEMORY_CACHING_TYPE cache,
+    PVOID *outAligned, PHYSICAL_ADDRESS *outAlignedPhys,
+    PVOID *outAllocBase, PULONG outAllocLen)
+{
+    PHYSICAL_ADDRESS low, high, boundary, phys;
+    ULONG allocLen = payload + (ULONG)NTASI_DART_PAGE_SIZE;
+    PVOID base;
+    ULONGLONG pad;
+
+    *outAligned = NULL;
+    *outAllocBase = NULL;
+    *outAllocLen = 0;
+    outAlignedPhys->QuadPart = 0;
+
     low.QuadPart = 0;
     high.QuadPart = (LONGLONG)(NTASI_LAS_DMA_ADDRESS_LIMIT - 1ull);
     boundary.QuadPart = 0;
-
-    Buffer->Virtual =
-        MmAllocateContiguousMemorySpecifyCache(Length, low, high, boundary, MmCached);
-    if (Buffer->Virtual == NULL)
+    base = MmAllocateContiguousMemorySpecifyCache(allocLen, low, high, boundary, cache);
+    if (base == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(base, allocLen);
 
-    RtlZeroMemory(Buffer->Virtual, Length);
-    Buffer->Physical = MmGetPhysicalAddress(Buffer->Virtual);
-    Buffer->DeviceAddress = (ULONGLONG)Buffer->Physical.QuadPart;
-    Buffer->Length = Length;
+    /* Contiguous allocation: padding the physical to the next DART page pads the
+     * virtual by the same amount. */
+    phys = MmGetPhysicalAddress(base);
+    pad = (NTASI_DART_PAGE_SIZE -
+           ((ULONGLONG)phys.QuadPart & (NTASI_DART_PAGE_SIZE - 1ull))) &
+          (NTASI_DART_PAGE_SIZE - 1ull);
+    *outAligned = (PVOID)((PUCHAR)base + pad);
+    outAlignedPhys->QuadPart = phys.QuadPart + (LONGLONG)pad;
+    *outAllocBase = base;
+    *outAllocLen = allocLen;
+    return STATUS_SUCCESS;
+}
+
+/* Flush the AOP stream's DART TLB and wait for the command to retire. */
+static NTSTATUS AppleLidAngleDartFlush(PNTASI_LAS_ADAPTER Adapter)
+{
+    PVOID dart = Adapter->Mapped[NTASI_LAS_RES_DART];
+    ULONG guard;
+
+    if (dart == NULL)
+        return STATUS_DEVICE_NOT_READY;
+    KeMemoryBarrier();
+    AppleLidAngleWrite32(dart, NTASI_DART_T8110_TLB_COMMAND_OFFSET,
+                         (1u << 8) | NTASI_AOP_DART_STREAM_AOP);
+    for (guard = 0; guard < NTASI_DART_T8110_MAX_POLL_ATTEMPTS; guard++) {
+        if ((AppleLidAngleRead32(dart, NTASI_DART_T8110_TLB_COMMAND_OFFSET) &
+             NTASI_DART_T8110_TLB_COMMAND_BUSY) == 0)
+            return STATUS_SUCCESS;
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+/* Free every 16-KiB table the AOP domain owns and forget the domain. Does not
+ * touch DART registers -- the caller clears the TTBR first if the stream is
+ * live. */
+static VOID AppleLidAngleDartFreeTables(PNTASI_LAS_ADAPTER Adapter)
+{
+    ULONG i;
+
+    for (i = 0; i < Adapter->AopDartAllocCount; i++) {
+        if (Adapter->AopDartAlloc[i] != NULL)
+            MmFreeContiguousMemorySpecifyCache(Adapter->AopDartAlloc[i],
+                                               Adapter->AopDartAllocLen[i],
+                                               MmNonCached);
+        Adapter->AopDartAlloc[i] = NULL;
+        Adapter->AopDartAllocLen[i] = 0;
+    }
+    Adapter->AopDartAllocCount = 0;
+    RtlZeroMemory(&Adapter->AopDart, sizeof(Adapter->AopDart));
+}
+
+/* Record a table allocation so teardown can free it. The array is sized 1 + the
+ * multi mapper's window cap (L1 + one L2 per window), so it never overflows. */
+static NTSTATUS AppleLidAngleRecordAlloc(PNTASI_LAS_ADAPTER Adapter,
+                                         PVOID base, ULONG len)
+{
+    if (Adapter->AopDartAllocCount >= RTL_NUMBER_OF(Adapter->AopDartAlloc))
+        return STATUS_INSUFFICIENT_RESOURCES;
+    Adapter->AopDartAlloc[Adapter->AopDartAllocCount] = base;
+    Adapter->AopDartAllocLen[Adapter->AopDartAllocCount] = len;
+    Adapter->AopDartAllocCount++;
+    return STATUS_SUCCESS;
+}
+
+/* Ensure the AOP domain has an L2 window for `l1_index`; allocate + register a
+ * fresh MmNonCached L2 page if it does not. Idempotent per index. On success
+ * the L2 is recorded for teardown even if registration then fails. */
+static NTSTATUS AppleLidAngleEnsureDartWindow(PNTASI_LAS_ADAPTER Adapter,
+                                              uint32_t l1_index)
+{
+    PVOID l2, l2base;
+    PHYSICAL_ADDRESS l2phys;
+    ULONG l2len, i;
+    NTSTATUS status;
+    int rc;
+
+    for (i = 0; i < Adapter->AopDart.window_count; i++) {
+        if (Adapter->AopDart.windows[i].present &&
+            Adapter->AopDart.windows[i].l1_index == l1_index)
+            return STATUS_SUCCESS;
+    }
+
+    status = AppleLidAngleAllocAligned((ULONG)NTASI_DART_PAGE_SIZE, MmNonCached,
+                                       &l2, &l2phys, &l2base, &l2len);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = AppleLidAngleRecordAlloc(Adapter, l2base, l2len);
+    if (!NT_SUCCESS(status)) {
+        MmFreeContiguousMemorySpecifyCache(l2base, l2len, MmNonCached);
+        return status;
+    }
+    rc = ntasi_dart_multi_add_window(&Adapter->AopDart, l1_index,
+                                     (uint64_t *)l2,
+                                     (uint64_t)l2phys.QuadPart);
+    if (rc != NTASI_DART_RUNTIME_OK)
+        return STATUS_DEVICE_CONFIGURATION_ERROR; /* recorded; teardown frees */
+    return STATUS_SUCCESS;
+}
+
+/* Read the firmware's nub/bootargs region DVA descriptor from SRAM and pin it
+ * in the AOP DART at DVA=va -> phys. iBoot leaves the cold AOP expecting this
+ * mapping (m1n1 aop/base.py); without it the firmware faults reading its own
+ * bootargs before it ever posts an RTKit message. Best-effort: an implausible
+ * descriptor is logged and skipped rather than aborting the install, so the
+ * cold boot still runs and the DART fault registers still get captured. */
+static VOID AppleLidAngleMapNub(PNTASI_LAS_ADAPTER Adapter)
+{
+    PVOID sram = Adapter->Mapped[NTASI_LAS_RES_SRAM];
+    uint64_t va, phys, vaPage, physPage, span, cur, end;
+    ULONG bootargsSize;
+    NTSTATUS status;
+    int rc;
+
+    Adapter->AopNubVa = 0;
+    if (sram == NULL)
+        return;
+
+    va = (uint64_t)AppleLidAngleRead32(sram, NTASI_AOP_BOOTARGS_REGION_VA_LO) |
+         ((uint64_t)AppleLidAngleRead32(sram, NTASI_AOP_BOOTARGS_REGION_VA_HI)
+          << 32);
+    phys = (uint64_t)AppleLidAngleRead32(sram, NTASI_AOP_BOOTARGS_REGION_PA_LO) |
+           ((uint64_t)AppleLidAngleRead32(sram, NTASI_AOP_BOOTARGS_REGION_PA_HI)
+            << 32);
+    bootargsSize = AppleLidAngleRead32(sram, NTASI_AOP_BOOTARGS_PTR_SIZE);
+
+    vaPage = va & ~(NTASI_DART_PAGE_SIZE - 1ull);
+    physPage = phys & ~(NTASI_DART_PAGE_SIZE - 1ull);
+    /* Cover at least the blob (rounded up, including va's page offset), floored
+     * at the conservative default span. */
+    span = ((uint64_t)bootargsSize + (va - vaPage) + NTASI_DART_PAGE_SIZE - 1ull) &
+           ~(NTASI_DART_PAGE_SIZE - 1ull);
+    if (span < NTASI_LAS_AOP_NUB_MAP_SPAN)
+        span = NTASI_LAS_AOP_NUB_MAP_SPAN;
+
+    if (va == 0 || phys == 0 || vaPage >= (1ull << 36) || span == 0 ||
+        span > NTASI_LAS_AOP_NUB_MAP_MAX ||
+        (physPage + span) > NTASI_LAS_DMA_ADDRESS_LIMIT) {
+        LAS_LOG(DPFLTR_ERROR_LEVEL,
+                "aop nub descriptor implausible (va=%llx phys=%llx size=%x); "
+                "skipping nub map -- firmware will fault, telemetry shows where\n",
+                (unsigned long long)va, (unsigned long long)phys,
+                (unsigned)bootargsSize);
+        return;
+    }
+
+    /* Register a window for every L1 index the span crosses. */
+    end = vaPage + span;
+    for (cur = vaPage; cur < end; cur = ((cur >> 25) + 1ull) << 25) {
+        status = AppleLidAngleEnsureDartWindow(Adapter, (uint32_t)(cur >> 25));
+        if (!NT_SUCCESS(status)) {
+            LAS_LOG(DPFLTR_ERROR_LEVEL,
+                    "aop nub window alloc failed (L1 idx %llu, %08x)\n",
+                    (unsigned long long)(cur >> 25), status);
+            return;
+        }
+    }
+    rc = ntasi_dart_multi_map_fixed(&Adapter->AopDart, vaPage, physPage, span);
+    if (rc != NTASI_DART_RUNTIME_OK) {
+        LAS_LOG(DPFLTR_ERROR_LEVEL,
+                "aop nub fixed-map failed rc=%d (dva=%llx phys=%llx span=%llx)\n",
+                rc, (unsigned long long)vaPage, (unsigned long long)physPage,
+                (unsigned long long)span);
+        return;
+    }
+    Adapter->AopNubVa = (uint32_t)vaPage;
+    LAS_LOG(DPFLTR_INFO_LEVEL,
+            "aop nub mapped: dva=%llx -> phys=%llx span=%llx (L1 idx %llu)\n",
+            (unsigned long long)vaPage, (unsigned long long)physPage,
+            (unsigned long long)span, (unsigned long long)(vaPage >> 25));
+}
+
+/*
+ * Install a fresh L1 page table for AOP stream 0, register the L2 windows the
+ * firmware needs -- the AFK aperture (dynamic) AND the fixed nub region iBoot
+ * handed it at a high DVA -- then point the stream's TTBR at the L1. Runs once,
+ * only for NtasiLasDataPathTranslate (translate armed, TTBR was invalid).
+ * Thereafter AppleLidAngleAllocateShared maps each AFK buffer into this domain
+ * and hands the AOP the DVA -- the Asahi aop.rs contract.
+ */
+static NTSTATUS AppleLidAngleDartInstall(PNTASI_LAS_ADAPTER Adapter)
+{
+    PVOID dart = Adapter->Mapped[NTASI_LAS_RES_DART];
+    PVOID l1, l1base;
+    PHYSICAL_ADDRESS l1phys;
+    ULONG l1len;
+    uint32_t ttbrVal;
+    NTSTATUS status;
+    int rc;
+
+    PAGED_CODE();
+
+    Adapter->StartTelemetry.reserved3 = 1; /* DIAG: DartInstall entered */
+    if (Adapter->AopDartInstalled)
+        return STATUS_SUCCESS;
+    if (dart == NULL)
+        return STATUS_DEVICE_NOT_READY;
+
+    /* DIAG: expose the raw PROTECT register so a lock is legible in telemetry. */
+    Adapter->StartTelemetry.reserved1 =
+        AppleLidAngleRead32(dart, NTASI_DART_T8110_PROTECT_OFFSET);
+
+    /* The TTBR/TCR pair must be writable (not locked by iBoot). */
+    if ((AppleLidAngleRead32(dart, NTASI_DART_T8110_PROTECT_OFFSET) &
+         NTASI_DART_T8110_PROTECT_TCR_TTBR) != 0) {
+        Adapter->StartTelemetry.reserved3 = 2; /* DIAG: protected/locked */
+        LAS_LOG(DPFLTR_ERROR_LEVEL,
+                "aop_dart TTBR/TCR is protected; cannot install a table\n");
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    /* Allocate + adopt the L1 (recorded as table slot 0 for teardown). */
+    Adapter->AopDartAllocCount = 0;
+    status = AppleLidAngleAllocAligned((ULONG)NTASI_DART_PAGE_SIZE, MmNonCached,
+                                       &l1, &l1phys, &l1base, &l1len);
+    if (!NT_SUCCESS(status))
+        return status;
+    rc = ntasi_dart_multi_init(&Adapter->AopDart, (uint64_t *)l1,
+                               (uint64_t)l1phys.QuadPart);
+    if (rc != NTASI_DART_RUNTIME_OK ||
+        ntasi_dart_t8110_domain_encode_ttbr((uint64_t)l1phys.QuadPart,
+                                            &ttbrVal) !=
+            NTASI_DART_T8110_DOMAIN_OK) {
+        MmFreeContiguousMemorySpecifyCache(l1base, l1len, MmNonCached);
+        RtlZeroMemory(&Adapter->AopDart, sizeof(Adapter->AopDart));
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    (VOID)AppleLidAngleRecordAlloc(Adapter, l1base, l1len);
+
+    /* The AFK aperture (dynamic DVAs) and the fixed nub region. */
+    status = AppleLidAngleEnsureDartWindow(Adapter, NTASI_LAS_AOP_AFK_L1_INDEX);
+    if (!NT_SUCCESS(status)) {
+        AppleLidAngleDartFreeTables(Adapter);
+        return status;
+    }
+    AppleLidAngleMapNub(Adapter);
+
+    /* Publish the tables, then point the stream's TTBR at the L1 and enable it.
+     * TCR already carries TRANSLATE_ENABLE, so it is left untouched. */
+    KeMemoryBarrier();
+    AppleLidAngleWrite32(dart, NTASI_DART_T8110_TTBR_BASE_OFFSET +
+                                   NTASI_AOP_DART_STREAM_AOP *
+                                       NTASI_DART_T8110_TTBR_STRIDE,
+                         ttbrVal);
+    AppleLidAngleWrite32(dart, NTASI_DART_T8110_STREAM_ENABLE_OFFSET,
+                         1u << NTASI_AOP_DART_STREAM_AOP);
+    KeMemoryBarrier();
+    (VOID)AppleLidAngleDartFlush(Adapter);
+
+    Adapter->AopDartInstalled = TRUE;
+    Adapter->StartTelemetry.reserved3 = 6; /* DIAG: install complete */
+    LAS_LOG(DPFLTR_INFO_LEVEL,
+            "aop_dart installed: L1=%llx TTBR=%08x windows=%u nub_dva=%llx\n",
+            (unsigned long long)l1phys.QuadPart, ttbrVal,
+            Adapter->AopDart.window_count,
+            (unsigned long long)Adapter->AopNubVa);
+    return STATUS_SUCCESS;
+}
+
+static VOID AppleLidAngleDartTeardown(PNTASI_LAS_ADAPTER Adapter)
+{
+    PVOID dart = Adapter->Mapped[NTASI_LAS_RES_DART];
+
+    if (!Adapter->AopDartInstalled)
+        return;
+    /* Drop the TTBR so a still-running AOP stops walking our tables, flush, then
+     * free every backing page (L1 + every L2 window). */
+    if (dart != NULL) {
+        AppleLidAngleWrite32(dart, NTASI_DART_T8110_TTBR_BASE_OFFSET +
+                                       NTASI_AOP_DART_STREAM_AOP *
+                                           NTASI_DART_T8110_TTBR_STRIDE,
+                             0u);
+        (VOID)AppleLidAngleDartFlush(Adapter);
+    }
+    AppleLidAngleDartFreeTables(Adapter);
+    Adapter->AopNubVa = 0;
+    Adapter->AopDartInstalled = FALSE;
+}
+
+static VOID AppleLidAngleFreeShared(PNTASI_LAS_ADAPTER Adapter,
+                                    PNTASI_LAS_SHARED_BUFFER Buffer)
+{
+    /* Invalidate the DART mapping BEFORE the DRAM is returned, so a still-
+     * running AOP can never DMA into reclaimed memory. */
+    if (Adapter->AopDartInstalled && Buffer->DeviceAddress != 0 &&
+        Buffer->Length != 0) {
+        (VOID)ntasi_dart_multi_unmap(&Adapter->AopDart, Buffer->DeviceAddress,
+                                     Buffer->Length);
+        (VOID)AppleLidAngleDartFlush(Adapter);
+    }
+    if (Buffer->AllocBase != NULL)
+        MmFreeContiguousMemorySpecifyCache(Buffer->AllocBase, Buffer->AllocLength,
+                                           MmCached);
+    RtlZeroMemory(Buffer, sizeof(*Buffer));
+}
+
+/*
+ * Allocate a coprocessor-visible buffer.  In bypass mode the device address IS
+ * the physical address; in translate mode the 16-KiB-aligned buffer is mapped
+ * through the driver-installed DART and the device address is the DVA -- what
+ * Asahi's aop.rs hands the AOP from dma_alloc_coherent.
+ */
+static NTSTATUS AppleLidAngleAllocateShared(PNTASI_LAS_ADAPTER Adapter,
+                                            ULONG Length,
+                                            PNTASI_LAS_SHARED_BUFFER Buffer)
+{
+    ULONG rounded = (Length + (ULONG)NTASI_DART_PAGE_SIZE - 1u) &
+                    ~((ULONG)NTASI_DART_PAGE_SIZE - 1u);
+    PVOID aligned, base;
+    PHYSICAL_ADDRESS alignedPhys;
+    ULONG allocLen;
+    NTSTATUS status;
+
+    RtlZeroMemory(Buffer, sizeof(*Buffer));
+
+    status = AppleLidAngleAllocAligned(rounded, MmCached, &aligned, &alignedPhys,
+                                       &base, &allocLen);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    Buffer->Virtual = aligned;
+    Buffer->AllocBase = base;
+    Buffer->AllocLength = allocLen;
+    Buffer->Physical = alignedPhys;
+    Buffer->Length = rounded;
+
+    if (Adapter->DataPath == NtasiLasDataPathTranslate) {
+        uint64_t dva = 0;
+        int rc = ntasi_dart_multi_map_dynamic(&Adapter->AopDart,
+                                              NTASI_LAS_AOP_AFK_L1_INDEX,
+                                              (uint64_t)alignedPhys.QuadPart,
+                                              (uint64_t)rounded, &dva);
+        if (rc != NTASI_DART_RUNTIME_OK) {
+            MmFreeContiguousMemorySpecifyCache(base, allocLen, MmCached);
+            RtlZeroMemory(Buffer, sizeof(*Buffer));
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        (VOID)AppleLidAngleDartFlush(Adapter);
+        Buffer->DeviceAddress = dva;
+    } else {
+        Buffer->DeviceAddress = (ULONGLONG)alignedPhys.QuadPart;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -654,7 +1021,7 @@ static NTSTATUS AppleLidAngleAfkStartEndpoint(PNTASI_LAS_ADAPTER Adapter, ULONG 
 
             if (length == 0 || length > NTASI_LAS_AFK_BUFFER_MAX)
                 return STATUS_DEVICE_PROTOCOL_ERROR;
-            status = AppleLidAngleAllocateShared(length, &state->Shared);
+            status = AppleLidAngleAllocateShared(Adapter, length, &state->Shared);
             if (!NT_SUCCESS(status))
                 return status;
             if (ntasi_aop_afk_msg_getbuf_ack(state->Shared.DeviceAddress, &doorbell) !=
@@ -1157,16 +1524,36 @@ NTSTATUS AppleLidAngleBringUp(PNTASI_LAS_ADAPTER Adapter)
 
     /*
      * The shared AFK buffer is DMA'd by the coprocessor through aop_dart
-     * stream 0.  If that stream is translating, the physical address handed to
-     * GETBUF_ACK is not what the AOP will dereference, and the failure mode is
-     * silent corruption of somebody else's memory.  Refuse instead.
+     * stream 0.  DartInspect classifies the stream: bypass (DVA==PA) is used
+     * as-is; translate means we must install page tables and map every buffer,
+     * handing the AOP the DVA (the Asahi aop.rs contract); anything else is
+     * genuinely unusable and refused.
      */
     status = AppleLidAngleDartInspect(Adapter);
+    Adapter->StartTelemetry.reserved2 = (uint8_t)Adapter->DataPath; /* DIAG */
     if (!NT_SUCCESS(status)) {
         LAS_LOG(DPFLTR_ERROR_LEVEL,
-                "aop_dart is not in bypass (state %u); no buffer is published\n",
+                "aop_dart unusable (state %u); no buffer is published\n",
                 (ULONG)Adapter->DataPath);
         return status;
+    }
+    if (Adapter->DataPath == NtasiLasDataPathTranslate) {
+        /*
+         * Cold-booting the AOP through a translate-mode DART disrupts the AOP,
+         * a SHARED coprocessor (keyboard/trackpad input rides on it), so it is
+         * gated OFF by default and must never run unbidden on a live desktop.
+         * Bail non-fatally (devnode stays up, no sensor) unless deliberately
+         * enabled via EnableAopBringup=1.
+         */
+        if (!Adapter->AopBringupEnabled) {
+            LAS_LOG(DPFLTR_WARNING_LEVEL,
+                    "aop_dart is in translate mode; AOP bring-up is gated off "
+                    "(EnableAopBringup=0). The shared AOP is left untouched.\n");
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        status = AppleLidAngleDartInstall(Adapter);
+        if (!NT_SUCCESS(status))
+            return status;
     }
 
     if (ntasi_asc_init(&Adapter->Asc, &AppleLidAngleAscOps, Adapter,
@@ -1177,6 +1564,12 @@ NTSTATUS AppleLidAngleBringUp(PNTASI_LAS_ADAPTER Adapter)
     if (Adapter->BootPlan.mode == NTASI_AOP_BOOT_COLD) {
         status = AppleLidAnglePatchBootargsAndStart(Adapter);
         Adapter->StartTelemetry.boot_status = (int32_t)status;
+        /* DIAG: read CPU_CONTROL right after release -- run bit set proves the
+         * core was actually started (so a subsequent RTKit timeout is a firmware
+         * boot failure, e.g. an unmapped nub region), rather than the release
+         * itself failing. (reserved0 was the now-redundant tcr snapshot.) */
+        Adapter->StartTelemetry.reserved0 = AppleLidAngleRead32(
+            Adapter->Mapped[NTASI_LAS_RES_ASC], NTASI_AOP_CPU_CONTROL);
         if (!NT_SUCCESS(status))
             return status;
     } else {
@@ -1186,6 +1579,32 @@ NTSTATUS AppleLidAngleBringUp(PNTASI_LAS_ADAPTER Adapter)
 
     status = AppleLidAngleRtkitBoot(Adapter);
     Adapter->StartTelemetry.rtkit_status = (int32_t)status;
+    /*
+     * DIAG: after the RTKit wait, snapshot the DART fault registers. If the
+     * cold-booted firmware faulted on an unmapped DVA, T8110 ERROR (0x100)
+     * bit31 is set with the fault code and ERROR_ADDR_LO (0x170) is the
+     * faulting DVA -- which tells us exactly what to map next. After adding the
+     * nub mapping, this is the signal that says whether the 0x9E240000 fault
+     * cleared or MOVED to a new region.
+     *   reserved0 <- DART ERROR
+     *   reserved1 <- DART ERROR_ADDR_LO
+     *   reserved2 <- windows registered (confirms the multi-window install ran)
+     *   reserved3 <- nub-map L1 index (0x4F=79 if va matched the fault DVA)
+     */
+    {
+        PVOID dartDiag = Adapter->Mapped[NTASI_LAS_RES_DART];
+        if (dartDiag != NULL) {
+            Adapter->StartTelemetry.reserved0 =
+                AppleLidAngleRead32(dartDiag, NTASI_DART_T8110_ERROR_OFFSET);
+            Adapter->StartTelemetry.reserved1 = AppleLidAngleRead32(
+                dartDiag, NTASI_DART_T8110_ERROR_ADDR_LO_OFFSET);
+        }
+        Adapter->StartTelemetry.reserved2 =
+            (uint8_t)(Adapter->AopDart.window_count > 0xffu ?
+                          0xffu : Adapter->AopDart.window_count);
+        Adapter->StartTelemetry.reserved3 =
+            (uint8_t)((Adapter->AopNubVa >> 25) & 0xffu);
+    }
     if (!NT_SUCCESS(status))
         return status;
 
@@ -1279,8 +1698,11 @@ VOID AppleLidAngleTearDown(PNTASI_LAS_ADAPTER Adapter)
          * one stale ring in AOP SRAM until the next INIT resets it.
          */
         state->Running = FALSE;
-        AppleLidAngleFreeShared(&state->Shared);
+        AppleLidAngleFreeShared(Adapter, &state->Shared);
     }
+
+    /* Drop the AOP DART table after every buffer it mapped is invalidated. */
+    AppleLidAngleDartTeardown(Adapter);
 
     Adapter->HardwareReady = FALSE;
     Adapter->LasServiceFound = FALSE;

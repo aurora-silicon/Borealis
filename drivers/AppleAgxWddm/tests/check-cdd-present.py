@@ -124,16 +124,32 @@ display_reference = MEMORY[
     MEMORY.index("NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(") :
     MEMORY.index("VOID AgxwDereferenceDisplayPhysicalPagesLocked(")
 ]
+# The primary-into-backing copy moved into AgxwMemoryCopyPrimaryIntoFallbackBackingLocked
+# so a cache-hit re-present can redo it -- the backing is what DCP scans out, so
+# a copy made only at map time goes stale as soon as the application draws again.
+# The invariant is unchanged: the complete-fallback branch must still validate,
+# then copy, then reach the shared retention commit.
+fallback_copy = MEMORY[
+    MEMORY.index(
+        "static NTSTATUS AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(") :
+    MEMORY.index("NTSTATUS AgxwResyncDisplayFallbackBacking(")
+]
 require("supplied_offset == 0u" in display_reference and
         "AgxwMemoryCompleteFallbackReadyLocked(" in display_reference and
         "complete_fallback" in display_reference and
-        "record->Backing.CpuAddress, source_mapping" in display_reference and
-        "AgxwMemorySourceAliasUnmapLocked(" in display_reference and
-        "goto retain;" in display_reference,
+        "AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(" in display_reference and
+        "goto retain;" in display_reference and
+        "record->Backing.CpuAddress, source_mapping" in fallback_copy and
+        "AgxwMemorySourceAliasUnmapLocked(" in fallback_copy,
         "direct scanout cannot synchronize/pin a complete fallback primary")
+require(display_reference.index("AgxwMemoryCompleteFallbackReadyLocked(") <
+        display_reference.index(
+            "AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(") <
+        display_reference.index("goto retain;"),
+        "complete fallback copies the primary before validating or after retaining")
 require(display_reference.index("native_count > ReferenceCapacity") <
         display_reference.index(
-            "record->Backing.CpuAddress, source_mapping") <
+            "AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(") <
         display_reference.index("goto retain;"),
         "fallback primary can be mutated before the full scanout preflight")
 
@@ -328,11 +344,11 @@ tail = HEADER[HEADER.index("struct agxw_lifecycle_state Lifecycle;") :
 for counter in counters:
     require(f"volatile LONG {counter};" in tail,
             f"{counter} is absent from the append-only adapter tail")
-require("sizeof(AGXW_ADAPTER) == 0x552c8u" in HEADER,
+require("sizeof(AGXW_ADAPTER) == 0x56818u" in HEADER,
         "adapter size gate was not updated for append-only diagnostics")
 
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 7744" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 51u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 7832" in CONTRACT,
         "CDD execution telemetry did not advance the append-only contract")
 require(CONTRACT.index("cdd_present_last_multipass_offset") <
         CONTRACT.index("reserved_v39_tail") <

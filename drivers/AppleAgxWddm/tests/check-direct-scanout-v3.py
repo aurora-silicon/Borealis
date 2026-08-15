@@ -78,7 +78,7 @@ require("APPLE_DISPLAY_COMPLETION_NONE" in start and
 checks += 1
 fallback = start[
     start.index("if (Adapter->DisplayScanoutCaps.completion_source =="):
-    start.index("if (Adapter->DisplayScanoutCaps.completion_source !=")
+    start.index("if ((Adapter->DisplayScanoutCaps.completion_source !=")
 ]
 require(fallback.index("AgxwDisplayDereferenceV3(Adapter)") <
         fallback.index("AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU") <
@@ -92,6 +92,18 @@ require(start.count("APPLE_DISPLAY_COMPLETION_DCPEP_D589") >= 1 and
         start.count("APPLE_DISPLAY_RETIREMENT_EXACT_SWAP") >= 1 and
         "status = STATUS_GRAPHICS_DRIVER_MISMATCH" in start,
         "contradictory v3 completion/retirement pairs do not fail closed")
+checks += 1
+# Either D589 carrier is a valid source: the message and the retirement it
+# proves are identical, and the display side reports POLLED only after
+# observing one. Exact-swap retirement is still mandatory for both.
+accept = start[
+    start.index("if ((Adapter->DisplayScanoutCaps.completion_source !="):
+    start.index("surface_bytes = (uint64_t)Adapter->DisplayScanoutCaps.stride")
+]
+require("APPLE_DISPLAY_COMPLETION_DCPEP_D589" in accept and
+        "APPLE_DISPLAY_COMPLETION_DCPEP_POLLED" in accept and
+        "APPLE_DISPLAY_RETIREMENT_EXACT_SWAP" in accept,
+        "direct scanout does not accept both D589 carriers under exact swap")
 checks += 1
 
 callback = DISPLAY[
@@ -180,10 +192,18 @@ query_caps = APPLE_DISPLAY[
     APPLE_DISPLAY.index("static NTSTATUS AppleDisplayQueryScanoutCapsV3"):
     APPLE_DISPLAY.index("static NTSTATUS AppleDisplayPresentScanoutV3")
 ]
+# Polling-only DCP may never claim the interrupt-backed D589 source, and no
+# source at all may be claimed without an observed completion.
 require("Device->DcpPlatform.PollingOnly" in query_caps and
-        "!Device->DcpPlatform.InterruptsReady" in query_caps and
+        "Device->DcpPlatform.InterruptsReady" in query_caps and
+        "Device->PolledSwapCompletionProven" in query_caps and
         "HasCompletion = false;" in query_caps and
         "ASI_DISP_SWAP_RETIREMENT_QUIESCE" in query_caps,
+        "polling-only DCP can still advertise exact D589 retirement")
+checks += 1
+require(query_caps.index("Device->DcpPlatform.InterruptsReady") <
+        query_caps.index("APPLE_DISPLAY_COMPLETION_DCPEP_D589") <
+        query_caps.index("APPLE_DISPLAY_COMPLETION_DCPEP_POLLED"),
         "polling-only DCP can still advertise exact D589 retirement")
 checks += 1
 require(present_v3.index("AppleDisplayRtkitPlatformHasCrashed") <
@@ -495,8 +515,8 @@ for token in (
     require(f"diagnostics.{token}" in CAPS,
             f"QueryAdapterInfo does not export {token}")
     checks += 2
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 7744" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 51u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 7832" in CONTRACT,
         "direct-scanout bridge diagnostics are not published as v41")
 checks += 1
 require('printf("DISPLAY_FLIP generation=%"' in PROBE and

@@ -1923,18 +1923,41 @@ int AppleBcmWifiBuildJoinFallbackOp(const uint8_t *Ssid, size_t SsidLength,
  *                  bits also yield the "mfp" iovar (cfg80211.c:1965-2010),
  *                  without which an MFP-REQUIRED AP is unjoinable.
  *   ie_length      bytes at ie, 0..257.
+ *   mfp_hint       0, or nonzero when the OS asked for 802.11w on this
+ *                  connection (WDI_CONNECTION_SETTINGS.MFPEnabled,
+ *                  TlvGenerated_.hpp:1799: "802.11w capabilities must be
+ *                  advertised only if this is TRUE"). A nonzero hint RAISES
+ *                  the RSNE-derived mfp value to at least
+ *                  APPLE_BCM_WIFI_MFP_CAPABLE -- including when the IE is
+ *                  absent or carries no RSN-capability field -- and never
+ *                  lowers REQUIRED. brcmfmac has no such input because
+ *                  cfg80211 encodes the request purely in the RSNE; WDI
+ *                  carries it out-of-band as well, and honoring only the
+ *                  IE would ignore an explicit OS instruction.
  */
 struct apple_bcm_wifi_connect_options {
     uint8_t join_version;
     uint8_t vendor;
+    uint8_t mfp_hint;
     const uint8_t *ie;
     size_t ie_length;
 };
 
 /* Worst case the versioned builder can emit: wpaie, infra, auth, wsec, mfp,
- * wpa_auth, sup_wpa, wpaie-clear (SAE), password/PMK, join = 10; 12 leaves
- * slack for the next audit finding rather than none. */
+ * bip, wpa_auth, sup_wpa, wpaie-clear (SAE), password/PMK, join = 11; 12
+ * leaves slack for the next audit finding rather than none. */
 #define APPLE_BCM_WIFI_CONNECT_SEQUENCE_MAX_OPS 12u
+
+/*
+ * The "mfp" value AppleBcmWifiBuildConnectSequenceEx will program for a
+ * given association security IE, exposed so the WDI layer can RECORD what
+ * the firmware was told and report the same negotiation back in the
+ * association result (MulticastMgmtCipherAlgorithm) instead of guessing.
+ * Returns APPLE_BCM_WIFI_MFP_{NONE,CAPABLE,REQUIRED}, or -1 when the IE is
+ * not an RSNE or ends before the RSN capabilities (the reference's
+ * skip_mfp_config, cfg80211.c:1962-1985 -- "emit no mfp op", not an error).
+ */
+int AppleBcmWifiDeriveMfpFromIe(const uint8_t *Ie, size_t IeLength);
 
 /*
  * Fills a sequence of IOVAR ops implementing the real brcmfmac connect
@@ -2049,13 +2072,30 @@ void AppleBcmWifiBuildDisconnectOp(struct apple_bcm_wifi_iovar_op *Op);
 #define APPLE_BCM_WIFI_MAX_DEFAULT_KEYS 6u
 #define APPLE_BCM_WIFI_PRIMARY_KEY 0x2u /* BRCMF_PRIMARY_KEY, fwil_types.h:79 */
 
-/* brcmu_wifi.h:210-223. Only the two this driver can honestly claim are
- * named; the rest exist so an unexpected value is not silently coerced. */
+/* brcmu_wifi.h:210-223. Only the ones this driver can honestly claim are
+ * named; the rest exist so an unexpected value is not silently coerced.
+ *
+ * THE IGTK HAS NO ALGO OF ITS OWN (0.99.0.0). brcmfmac programs the
+ * 802.11w BIP-CMAC-128 integrity group key as a plain wsec_key with
+ * algo CRYPTO_ALGO_AES_CCM -- cfg80211.c's WLAN_CIPHER_SUITE_AES_CMAC arm
+ * (case WLAN_CIPHER_SUITE_AES_CMAC: key->algo = CRYPTO_ALGO_AES_CCM;
+ * val = AES_ENABLED) -- at key index 4 or 5, with the group-key
+ * conventions (ea zero, BRCMF_PRIMARY_KEY). The GCM/CMAC-256 constants
+ * below are transcribed for completeness (brcmu_wifi.h:218-223) but the
+ * builder still refuses them: the reference gates them behind
+ * BRCMF_FEAT_GCMP and this driver has never proven that feature on Apple
+ * firmware. */
 #define APPLE_BCM_WIFI_CRYPTO_ALGO_OFF 0u
 #define APPLE_BCM_WIFI_CRYPTO_ALGO_WEP1 1u
 #define APPLE_BCM_WIFI_CRYPTO_ALGO_TKIP 2u
 #define APPLE_BCM_WIFI_CRYPTO_ALGO_WEP128 3u
 #define APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM 4u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_AES_GCM 14u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_AES_CCM256 15u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_AES_GCM256 16u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_BIP_CMAC256 17u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_BIP_GMAC 18u
+#define APPLE_BCM_WIFI_CRYPTO_ALGO_BIP_GMAC256 19u
 
 enum apple_bcm_wifi_key_kind {
     APPLE_BCM_WIFI_KEY_PAIRWISE = 0,

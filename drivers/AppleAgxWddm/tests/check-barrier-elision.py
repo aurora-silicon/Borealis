@@ -126,8 +126,8 @@ for field in (
 ):
     require(field in HEADER and field in QUEUE, f"missing sticky diagnostic {field}")
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u" in PUBLIC
-    and "sizeof(struct agxw_paging_diagnostics) == 7744" in PUBLIC
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 51u" in PUBLIC
+    and "sizeof(struct agxw_paging_diagnostics) == 7832" in PUBLIC
     and PUBLIC.index("tdr_recovery_restart_status")
         < PUBLIC.index("barrier_elision_attempt_count")
         < PUBLIC.index("barrier_elision_source_firmware_stamp")

@@ -1643,10 +1643,14 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     if (adapter == NULL) {
         return FALSE;
     }
+    /* FIRST, before every guard. A zero here is only evidence that the line is
+     * undelivered if nothing could have skipped the count. */
+    (VOID)InterlockedIncrement(&adapter->IsrEntries);
     if (adapter->DisplayStarted &&
         AppleDisplayLibraryInterruptRoutine(
             &adapter->Display, MessageNumber)) {
         claimed = TRUE;
+        (VOID)InterlockedIncrement(&adapter->IsrDisplayClaims);
     }
     if (MessageNumber != 0u ||
         adapter->MailboxRing == NULL || !adapter->FirmwareBooted ||
@@ -1669,6 +1673,7 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
             break;
         }
         claimed = TRUE;
+        (VOID)InterlockedIncrement(&adapter->IsrMailboxMessages);
         if (InterlockedCompareExchange(
                 &adapter->MailboxPoisoned, 0, 0) != 0) {
             continue;
@@ -1681,6 +1686,8 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     }
     if (claimed)
         (void)AgxwCompletionQueueDpc(adapter);
+    if (claimed)
+        (VOID)InterlockedIncrement(&adapter->IsrClaims);
     return claimed;
 }
 
@@ -3282,6 +3289,45 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
  * DriverEntry
  * ------------------------------------------------------------------------- */
 
+
+/*
+ * Record how far DriverEntry got, into the service key we were handed.
+ *
+ * PnP reports a failed load as STATUS_DRIVER_UNABLE_TO_LOAD (0xC000026C)
+ * whether the image never mapped at all or DriverEntry ran and returned an
+ * error -- those are completely different bugs and the event log cannot tell
+ * them apart. Every static difference between a loading and a non-loading
+ * build was identical (imports, sections, entry point, checksum, CFG config,
+ * signature), so the only way to separate them is to have DriverEntry say so
+ * itself. No stage value at all after a failed boot means the image never ran.
+ *
+ * Flushed immediately: this box is ended with an m1n1-level reset and Windows
+ * never writes the hive on a hard reset. Uses only APIs the driver already
+ * imports, so it cannot itself change what the loader has to resolve.
+ */
+static VOID AgxwDriverEntryBreadcrumb(
+    _In_ PUNICODE_STRING RegistryPath, ULONG Stage, NTSTATUS Status)
+{
+    OBJECT_ATTRIBUTES attributes;
+    UNICODE_STRING name;
+    HANDLE key = NULL;
+    ULONG payload[2];
+
+    if (RegistryPath == NULL)
+        return;
+    payload[0] = Stage;
+    payload[1] = (ULONG)Status;
+    InitializeObjectAttributes(&attributes, RegistryPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_SET_VALUE, &attributes)))
+        return;
+    RtlInitUnicodeString(&name, L"AgxwDriverEntryStage");
+    (VOID)ZwSetValueKey(key, &name, 0, REG_BINARY, payload, sizeof(payload));
+    (VOID)ZwFlushKey(key);
+    (VOID)ZwClose(key);
+}
+
 _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
@@ -3290,6 +3336,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (DriverObject == NULL || RegistryPath == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    AgxwDriverEntryBreadcrumb(RegistryPath, 1u, STATUS_SUCCESS);
 
     /*
      * NX POOL -- this call is what makes /DPOOL_NX_OPTIN mean anything.
@@ -3312,6 +3359,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * covered.
      */
     ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+    AgxwDriverEntryBreadcrumb(RegistryPath, 2u, STATUS_SUCCESS);
 
     RtlZeroMemory(&init, sizeof(init));
 
@@ -3423,5 +3471,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      *    families. We report WDDM 2.0.
      */
 
-    return DxgkInitialize(DriverObject, RegistryPath, &init);
+    AgxwDriverEntryBreadcrumb(RegistryPath, 3u, STATUS_SUCCESS);
+    {
+        NTSTATUS dxgkStatus =
+            DxgkInitialize(DriverObject, RegistryPath, &init);
+
+        AgxwDriverEntryBreadcrumb(RegistryPath, 4u, dxgkStatus);
+        return dxgkStatus;
+    }
 }

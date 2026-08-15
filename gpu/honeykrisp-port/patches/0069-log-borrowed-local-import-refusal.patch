@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 14 Aug 2026 12:00:00 -0400
+Subject: [PATCH] asahi: name the kernel refusal on borrowed local imports
+
+The 45/45 tagged local-allocation import failures surfaced only as DXVK's
+generic "Memory allocation failed": agx_d3dkmt_fail() maps the NTSTATUS to
+errno and says nothing, so the refusing call was invisible from the logs.
+
+Make the two candidate refusal sites name themselves. D3DKMTMakeResident is
+the first kernel call issued against a borrowed runtime allocation and gains
+the same loud stderr diagnostic UpdateGpuVirtualAddress already has; the
+borrowed-import wrapper additionally distinguishes "MakeResident refused"
+from "adopt/bind failed" so one boot pins the failing stage and its NTSTATUS.
+
+A status of 0xC000000D (STATUS_INVALID_PARAMETER) against an allocation this
+winsys did not create is dxgkrnl's per-device allocation-handle scoping: the
+runtime allocation belongs to the outer D3D runtime's D3DKMT device and can
+never be referenced through this winsys's paging queue or GPU VA updates.
+---
+ src/asahi/lib/agx_device_d3dkmt.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -297,6 +297,16 @@ d3dkmt_make_resident(struct agx_d3dkmt_winsys *ws,
+ 
+    agx_kmt_status st = ws->fns.MakeResident(&mr);
+    if (!AGX_KMT_SUCCESS(st)) {
++      /* Loud on purpose, matching the UpdateGpuVirtualAddress diagnostic
++       * below: MakeResident was the only kernel refusal on this path that
++       * failed without naming itself, which cost a hardware cycle. A
++       * 0xC000000D here for an allocation this winsys did not create is
++       * dxgkrnl's per-device handle scoping, not a KMD or VidMm failure. */
++      fprintf(stderr,
++              "D3DKMTMakeResident failed status=0x%08x paging_queue=0x%08x "
++              "allocation=0x%08x\n",
++              (unsigned)st, (unsigned)ws->paging_queue,
++              (unsigned)allocation);
+       agx_d3dkmt_fail(st);
+       return false;
+    }
+@@ -730,12 +740,23 @@ agx_d3dkmt_bo_import_local(struct agx_device *dev,
+       .borrowed = true,
+    };
+ 
+-   if (!d3dkmt_make_resident(ws, allocation))
++   if (!d3dkmt_make_resident(ws, allocation)) {
++      fprintf(stderr,
++              "borrowed local import: MakeResident refused foreign "
++              "allocation=0x%08x errno=%d\n",
++              (unsigned)allocation, errno);
+       return NULL;
++   }
+ 
+    const enum agx_bo_flags flags = AGX_BO_SHARED | AGX_BO_SHAREABLE;
+    struct agx_bo *bo = d3dkmt_adopt_allocation(
+       dev, size, AIL_PAGESIZE, flags, &record);
++   if (bo == NULL) {
++      fprintf(stderr,
++              "borrowed local import: adopt/bind failed for foreign "
++              "allocation=0x%08x errno=%d\n",
++              (unsigned)allocation, errno);
++   }
+    if (bo != NULL) {
+       bo->label = label;
+       p_atomic_set(&bo->refcnt, 1);
+-- 
+2.50.1

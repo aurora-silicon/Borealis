@@ -5,6 +5,47 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+;  0.95.0.0 (2026-08-14): ROBUST SSID -- always emit the fixed-field name, strip the
+; blob SSID element. 0.93's ProbeResponseFrame made names appear, but some records
+; (ssid_length 0 with a mis-offset IE blob) showed GARBAGE names -- the blob's
+; leading "SSID element" was actually later IE bytes. The fixed bss_info SSID field
+; is the only reliable source (named => len>0, hidden => 0), so the beacon now emits
+; exactly one SSID element from it (len 0 = proper hidden) and always drops the
+; blob's leading SSID element. Named -> the name; hidden/mis-offset -> empty, never
+; garbage.
+;
+;  0.93.0.0 (2026-08-14): FIX blank SSID names -- add the ProbeResponseFrame. The
+; v57 capture PROVED the built beacon is flawless (BELL715 = SSID element at +36,
+; correct MAC/fixed body), yet Windows still showed blank names while signal/
+; channel (direct entry fields) appeared. WlanSvc surfaces the scan-result SSID
+; from the BSS entry's ProbeResponseFrame, which the driver never set -- only
+; BeaconFrame. Now also emit the frame as a ProbeResponseFrame (same body, FC
+; subtype flipped 0x80->0x50). This is the missing WDI TLV, not a frame-format bug.
+;
+;  0.92.0.0 (2026-08-14): DIAGNOSTIC. On a clean cold boot (no-GPU profile) names
+; were STILL blank -- so the blanks are not stale cache. The parse is proven right
+; (named record reads ssid_len>0, clean IEs), so v57 now captures the BUILT beacon
+; frame for a named record to prove whether the synthesized SSID element lands at
+; +36 and the frame is well-formed -- i.e. whether WlanSvc is being handed a good
+; frame at all.
+;
+;  0.91.0.0 (2026-08-14): SSID fix confirmed correct; diagnostic retargeted. The
+; v56 raw bss_info capture from 0.90 PROVED the parser is right: a live "BELL715"
+; record read ssid_len=7, ie_offset=172, with clean IEs -- so 0.89's synth emits a
+; valid SSID element. The blank-name BSSes seen earlier had ie_offset pointing into
+; the fixed fields, which this parser's guard REJECTS, so they could not have come
+; from a 0.90 parse -- they were stale Windows BSS-cache entries from the pre-synth
+; 0.87/0.88 beacons. A cold boot (or cache age-out) clears them. The v56 diagnostic
+; now captures only a NAMELESS (ssid_length==0) record, so if any genuinely
+; nameless network exists its true layout is captured for a definitive fix.
+;
+;  0.90.0.0 (2026-08-14): DIAGNOSTIC. 0.89's SSID synthesis did not populate names
+; -- on hardware the fixed bss_info SSID field read 0 and the IE blob led with an
+; empty SSID element, so neither source gave Windows a name. Telemetry v56 captures
+; the raw first 192 bytes of the parsed bss_info plus the parser's derived
+; ssid_len/ie_offset/ie_length, to pin this firmware's true bss_info layout rather
+; than guess at it again.
+;
 ;  0.89.0.0 (2026-08-14): FIX empty SSID names (blocked connecting by name). Every
 ; scanned network showed a blank name because the synthesized beacon relied on the
 ; firmware IE blob carrying the SSID element, which this firmware leaves empty;
@@ -2675,7 +2716,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/14/2026,0.89.0.0
+DriverVer = 08/14/2026,0.101.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

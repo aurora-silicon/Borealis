@@ -465,6 +465,7 @@ tritonDxgiRotateResourceIdentities(
     BOOL shared, presentable, ownsKmResource;
     BOOL usesCpuPresentCopy;
     BOOL linearScanout;
+    BOOL adoptedScanout;
 
     if (args == NULL)
         return E_INVALIDARG;
@@ -491,6 +492,7 @@ tritonDxgiRotateResourceIdentities(
     ownsKmResource = first->OwnsKmResource;
     usesCpuPresentCopy = first->UsesCpuPresentCopy;
     linearScanout = first->IsLinearScanout;
+    adoptedScanout = first->UsesAdoptedScanout;
     for (UINT i = 0; i + 1 < args->Resources; ++i) {
         PTRITON_RESOURCE a = (PTRITON_RESOURCE)(uintptr_t)args->pResources[i];
         PTRITON_RESOURCE b = (PTRITON_RESOURCE)(uintptr_t)args->pResources[i + 1];
@@ -507,6 +509,7 @@ tritonDxgiRotateResourceIdentities(
         a->OwnsKmResource = b->OwnsKmResource;
         a->UsesCpuPresentCopy = b->UsesCpuPresentCopy;
         a->IsLinearScanout = b->IsLinearScanout;
+        a->UsesAdoptedScanout = b->UsesAdoptedScanout;
     }
     {
         PTRITON_RESOURCE last =
@@ -524,6 +527,7 @@ tritonDxgiRotateResourceIdentities(
         last->OwnsKmResource = ownsKmResource;
         last->UsesCpuPresentCopy = usesCpuPresentCopy;
         last->IsLinearScanout = linearScanout;
+        last->UsesAdoptedScanout = adoptedScanout;
     }
     for (UINT i = 0; i < args->Resources; ++i) {
         HRESULT hr = tritonResourceRecreateViews(

@@ -42,7 +42,12 @@ struct agxw_allocation_plan {
     uint8_t vm_private;
     uint8_t shareable;
     uint8_t primary;
-    uint8_t reserved[2];
+    /* AGXW_ALLOC_SCANOUT_DONOR: latch this allocation as the calling
+     * process's pending scanout-content donor. */
+    uint8_t scanout_donor;
+    /* AGXW_ALLOC_ADOPT_EXISTING: this primary must consume the calling
+     * process's donor latch or fail creation entirely. */
+    uint8_t adopt_content;
 };
 
 /*

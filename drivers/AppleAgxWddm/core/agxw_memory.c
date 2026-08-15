@@ -109,6 +109,12 @@ int agxw_create_allocation_plan(
         (allocation->flags & AGXW_ALLOC_SHAREABLE) != 0u ? 1u : 0u;
     plan.primary =
         (allocation->flags & AGXW_ALLOC_PRIMARY) != 0u ? 1u : 0u;
+#if AGXW_ENABLE_SCANOUT_ADOPTION
+    plan.scanout_donor =
+        (allocation->flags & AGXW_ALLOC_SCANOUT_DONOR) != 0u ? 1u : 0u;
+    plan.adopt_content =
+        (allocation->flags & AGXW_ALLOC_ADOPT_EXISTING) != 0u ? 1u : 0u;
+#endif
 
     *out_plan = plan;
     return AGXW_MEMORY_OK;

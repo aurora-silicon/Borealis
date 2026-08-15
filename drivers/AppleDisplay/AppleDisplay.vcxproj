@@ -78,6 +78,7 @@
     <ClCompile Include="..\AppleDcp\AppleDcpServiceCore.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpDcpepCore.c" />
     <ClCompile Include="..\AppleDcp\AppleDcpDcpepRuntimeCore.c" />
+    <ClCompile Include="..\AppleDcp\AppleDcpIomfbCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAfkCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAfkRuntimeCore.c" />
     <ClCompile Include="..\AppleRtkit\AppleAscCore.c" />
@@ -114,6 +115,7 @@
     <ClInclude Include="..\AppleDcp\AppleDcpServiceCore.h" />
     <ClInclude Include="..\AppleDcp\AppleDcpDcpepCore.h" />
     <ClInclude Include="..\AppleDcp\AppleDcpDcpepRuntimeCore.h" />
+    <ClInclude Include="..\AppleDcp\AppleDcpIomfbCore.h" />
     <ClInclude Include="..\AppleRtkit\AppleAfkCore.h" />
     <ClInclude Include="..\AppleRtkit\AppleAfkRuntimeCore.h" />
     <ClInclude Include="..\AppleRtkit\AppleAscCore.h" />

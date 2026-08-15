@@ -65,7 +65,10 @@ class ExternalPresentContract(unittest.TestCase):
             RESOURCE.index("tritonCreateAliasedTexture2D(") :
             RESOURCE.index("tritonBuildInitData(")
         ]
-        self.assertNotIn("D3DKMTShareObjects", create)
+        # The create path never minted an NT share from the runtime RESOURCE
+        # handle (hKMResource is 0 on create); the measured-dead bare
+        # allocation-handle probe survives only in the non-primary branch.
+        self.assertNotIn("tritonShareKmObject(allocate.hKMResource", create)
         self.assertNotIn("OpenSharedResource", create)
 
     def test_present_fallback_copies_completed_pixels(self) -> None:
@@ -123,7 +126,23 @@ class ExternalPresentContract(unittest.TestCase):
         self.assertGreater(
             create.index("resource->IsLinearScanout = TRUE;"), allocate
         )
-        self.assertIn("if (!primary || linear_scanout)", create)
+        # Scanout-donor adoption: the REAL DXVK texture is created and
+        # measured BEFORE pfnAllocateCb, the allocation carries
+        # AGXW_ALLOC_ADOPT_EXISTING, and a refused adoption fails the create
+        # rather than falling back to the dead CPU-copy primary.
+        for token in (
+            "tritonMeasureTextureObject(",
+            "pD, scanout_texture, &allocation_size, &linear_layout",
+            "(linear_scanout ? AGXW_ALLOC_ADOPT_EXISTING : 0u)",
+        ):
+            self.assertIn(token, create)
+            self.assertLess(create.index(token), allocate)
+        self.assertGreater(
+            create.index("resource->UsesAdoptedScanout = TRUE;"), allocate
+        )
+        self.assertIn("adopt scanout REFUSED", create)
+        self.assertIn("if (linear_scanout) {", create)
+        self.assertIn("if (!primary) {", create)
         self.assertIn("hr = DXGI_ERROR_UNSUPPORTED;", create)
         self.assertIn("SetDisplayModeCb begin allocation=", DXGI)
         self.assertIn("SetDisplayModeCb end allocation=", DXGI)
@@ -193,13 +212,27 @@ class ExternalPresentContract(unittest.TestCase):
             RESOURCE.index("tritonDestroyResource(") :
             RESOURCE.index("tritonOpenResource(")
         ]
+        # ADOPTED scanout resources deallocate the runtime allocation (the
+        # adopter) BEFORE releasing the DXVK donor texture: the KMD severs the
+        # pairing if the donor dies first.  Every other resource keeps the
+        # original texture-first order because a borrowed local import's DXVK
+        # texture references the runtime allocation it wraps.
+        self.assertIn("r->UsesAdoptedScanout && r->OwnsKmResource", destroy)
+        self.assertLess(
+            destroy.index("r->UsesAdoptedScanout && r->OwnsKmResource"),
+            destroy.index("tritonDeallocateRuntimeResource"),
+        )
+        self.assertLess(
+            destroy.index("tritonDeallocateRuntimeResource"),
+            destroy.index("ID3D11Texture2D_Release"),
+        )
         self.assertLess(
             destroy.index("ID3D11Texture2D_Release"),
             destroy.index("ID3D11Resource_Release"),
         )
         self.assertLess(
             destroy.index("ID3D11Resource_Release"),
-            destroy.index("tritonDeallocateRuntimeResource"),
+            destroy.rindex("tritonDeallocateRuntimeResource"),
         )
 
     def test_resource_and_allocation_handle_domains_do_not_mix(self) -> None:

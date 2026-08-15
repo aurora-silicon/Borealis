@@ -19,8 +19,9 @@ _Static_assert(APPLE_BCM_WIFI_SCAN_ABORT_V1_BYTES == 66u,
                "v1 scan abort payload size changed");
 _Static_assert(APPLE_BCM_WIFI_SCAN_ABORT_V2_BYTES == 74u,
                "v2 scan abort payload size changed");
-_Static_assert(APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES == 36u,
-               "802.11 beacon header + fixed body is 24 + 12 bytes");
+_Static_assert(APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES == 12u,
+               "WiFiCx beacon/probe-response blob is the frame BODY only: "
+               "8-byte timestamp + 2-byte interval + 2-byte capability, no MAC");
 
 /* ------------------------------------------------------------------ */
 /* Little-endian primitives. Everything on this wire is little-endian, */
@@ -745,7 +746,6 @@ AppleBcmWifiBuildBeaconFrame(const struct apple_bcm_wifi_bss *Bss,
     const uint8_t *ies;
     size_t ieLength;
     uint8_t *cursor;
-    int haveFixedSsid;
 
     if (Bss == NULL || Buffer == NULL) {
         return 0;
@@ -761,27 +761,28 @@ AppleBcmWifiBuildBeaconFrame(const struct apple_bcm_wifi_bss *Bss,
     ieLength = (size_t)Bss->ie_length;
 
     /*
-     * SSID SYNTHESIS. Windows reads the network name only from the beacon's
-     * first SSID element (id 0). The firmware carries the SSID in the fixed
-     * bss_info field (reliably decoded into Bss->ssid) AND, in principle, as
-     * element 0 at the head of the IE blob -- but on this firmware that blob
-     * copy is absent/empty, which rendered EVERY scanned network nameless and
-     * unconnectable. So when the fixed field has a name we emit the SSID
-     * element ourselves from it, and drop a leading SSID element from the blob
-     * so the frame carries exactly one (a duplicate element 0 is malformed).
-     * When the fixed field is empty we change nothing: the blob is relayed
-     * verbatim, preserving the pre-existing behaviour for a genuinely hidden
-     * SSID.
+     * SSID SYNTHESIS. Windows reads the network name from the first SSID element
+     * (id 0) of the frame it parses -- and it surfaces the scan-result name from
+     * the ProbeResponseFrame the caller also builds from this frame. The ONLY
+     * trustworthy SSID source is the fixed bss_info SSID field (Bss->ssid): a
+     * named network reports it there (ssid_length > 0); a hidden one reports
+     * length 0. The IE blob's own leading SSID element is unreliable -- empty on
+     * a hidden BSS, and on some records the blob is mis-offset so that element
+     * (and its "name") is garbage IE bytes, which surfaced as garbled names.
+     *
+     * So ALWAYS emit exactly one SSID element from the fixed field (length 0 =
+     * a proper hidden SSID) and ALWAYS drop the blob's leading SSID element,
+     * whatever it holds. Named -> the name; hidden -> empty; mis-offset -> empty
+     * (never garbage). The remaining blob IEs follow unchanged.
      */
-    haveFixedSsid = (Bss->ssid_length != 0u);
-    if (haveFixedSsid && ieLength >= 2u && ies != NULL && ies[0] == 0u) {
+    if (ieLength >= 2u && ies != NULL && ies[0] == 0u) {
         size_t skip = 2u + (size_t)ies[1];
         if (skip <= ieLength) {
             ies += skip;
             ieLength -= skip;
         }
     }
-    ssidIeBytes = haveFixedSsid ? (2u + (size_t)Bss->ssid_length) : 0u;
+    ssidIeBytes = 2u + (size_t)Bss->ssid_length;
 
     total = APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES + ssidIeBytes + ieLength;
     if (total > BufferCapacity) {
@@ -790,31 +791,28 @@ AppleBcmWifiBuildBeaconFrame(const struct apple_bcm_wifi_bss *Bss,
 
     memset(Buffer, 0, total);
 
-    /* 24-byte MAC header. */
-    AppleBcmScanWriteLe16(Buffer + 0, APPLE_BCM_WIFI_FC_BEACON);
-    /* +2 duration stays 0 */
-    memset(Buffer + 4, 0xff, 6);          /* addr1: DA, broadcast */
-    memcpy(Buffer + 10, Bss->bssid, 6);   /* addr2: SA == BSSID       */
-    memcpy(Buffer + 16, Bss->bssid, 6);   /* addr3: BSSID             */
-    /* +22 sequence control stays 0 */
-
-    /* 12-byte fixed beacon body: timestamp (synthetic zero), beacon
-     * interval, capability information -- all little-endian. */
-    /* +24 .. +31 timestamp stays 0 */
-    AppleBcmScanWriteLe16(Buffer + 32, Bss->beacon_interval);
-    AppleBcmScanWriteLe16(Buffer + 34, Bss->capability);
+    /*
+     * 12-byte fixed management-frame body: timestamp (synthetic zero),
+     * beacon interval, capability information -- all little-endian. NO MAC
+     * header: WiFiCx reads capability at body+0xa and IEs at body+0xc.
+     */
+    /* +0 .. +7 timestamp stays 0 */
+    AppleBcmScanWriteLe16(Buffer + 8, Bss->beacon_interval);
+    AppleBcmScanWriteLe16(Buffer + 10, Bss->capability);
 
     cursor = Buffer + APPLE_BCM_WIFI_BEACON_OVERHEAD_BYTES;
 
-    /* Synthesized SSID element (id 0) from the fixed field, when present. */
-    if (haveFixedSsid) {
-        cursor[0] = 0u;                       /* element id: SSID */
-        cursor[1] = Bss->ssid_length;         /* length          */
+    /* Exactly one SSID element (id 0) from the fixed field -- length 0 emits a
+     * proper hidden-SSID element. */
+    cursor[0] = 0u;                       /* element id: SSID */
+    cursor[1] = Bss->ssid_length;         /* length (0 = hidden) */
+    if (Bss->ssid_length != 0u) {
         memcpy(cursor + 2, Bss->ssid, Bss->ssid_length);
-        cursor += ssidIeBytes;
     }
+    cursor += ssidIeBytes;
 
-    /* Remaining firmware IEs, verbatim. */
+    /* Remaining firmware IEs (the blob's own leading SSID element already
+     * stripped above), verbatim. */
     if (ieLength != 0u) {
         memcpy(cursor, ies, ieLength);
     }

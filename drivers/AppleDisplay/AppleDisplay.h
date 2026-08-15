@@ -236,6 +236,10 @@ typedef struct _APPLE_DISPLAY_DEVICE {
     /* True only after an opt-in, fully successful RTKit/iboot takeover. */
     BOOLEAN DcpTakeoverActive;
     BOOLEAN Started;
+    /* Set only by AppleDisplayProbeSwapCompletion, and only after a real D589
+     * was observed for a swap this driver submitted.  Gates the polled
+     * completion capability so it is reported as evidence, not as hope. */
+    BOOLEAN PolledSwapCompletionProven;
 } APPLE_DISPLAY_DEVICE, *PAPPLE_DISPLAY_DEVICE;
 
 #if !defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)

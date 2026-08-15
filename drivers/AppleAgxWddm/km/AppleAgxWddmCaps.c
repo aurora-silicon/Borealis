@@ -695,6 +695,10 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
                 &Adapter->Display.RefreshResumeSelectedFps16_16, 0, 0);
         diagnostics.display_fixed_120_enabled =
             Adapter->Display.ActiveFixed120Enabled ? 1u : 0u;
+        diagnostics.display_dcp_client_mode =
+            (uint32_t)Adapter->Display.DcpPlatform.Rtkit.DcpClientMode;
+        diagnostics.display_iomfb_client_open =
+            Adapter->Display.DcpPlatform.Rtkit.IomfbClientOpen ? 1u : 0u;
         diagnostics.queue_create_failure_step =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->QueueCreateFailureStep, 0, 0);
@@ -1968,6 +1972,19 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             AgxwDiagRead32(&Adapter->CddSourcePitch);
         diagnostics.cdd_destination_pitch =
             AgxwDiagRead32(&Adapter->CddDestinationPitch);
+        diagnostics.isr_entries = AgxwDiagRead32(&Adapter->IsrEntries);
+        diagnostics.isr_claims = AgxwDiagRead32(&Adapter->IsrClaims);
+        diagnostics.isr_display_claims =
+            AgxwDiagRead32(&Adapter->IsrDisplayClaims);
+        diagnostics.isr_mailbox_messages =
+            AgxwDiagRead32(&Adapter->IsrMailboxMessages);
+        /* v51: adoption counters + the on-demand read of the latched
+         * panel-source pages (see AgxwFillAdoptionDiagnostics).  In the
+         * bisect configuration the call compiles out and the adoption
+         * fields of the (pre-zeroed) diagnostics stay zero. */
+#if AGXW_ENABLE_SCANOUT_ADOPTION
+        AgxwFillAdoptionDiagnostics(Adapter, diagnosticsOutput);
+#endif
 #undef diagnostics
         return STATUS_SUCCESS;
     }

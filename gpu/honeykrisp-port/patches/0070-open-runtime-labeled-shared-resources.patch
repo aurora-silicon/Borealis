@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 14 Aug 2026 12:05:00 -0400
+Subject: [PATCH] asahi: open runtime-labeled shared resources
+
+d3dkmt_external_query() refused any shared resource carrying a private
+runtime blob or a resource-level driver blob. That shape only ever described
+resources this winsys created itself: a resource created by the outer D3D
+runtime (pfnAllocateCb with an hResource) carries the runtime's own metadata
+blob, and both runtime- and standard-allocation resources may carry a
+resource-level driver blob. Those are exactly the resources Aurora's UMD now
+shares into Honeykrisp with D3DKMTShareObjects, because a same-process
+D3DKMT allocation handle is scoped to the device that created it and a real
+share is the only cross-device aliasing dxgkrnl permits.
+
+Accept both blobs within a hard bound and drop them unread; dxgkrnl requires
+the open call's receive buffers to match the queried sizes exactly. The
+load-bearing validation is unchanged: exactly one allocation, exactly one
+pinned 32-byte AGXW allocation blob, which must still validate as SHAREABLE
+and not VM_PRIVATE before the BO is adopted.
+---
+ src/asahi/lib/agx_device_d3dkmt.c | 88 ++++++++++++++++++++++++-------
+ 1 file changed, 70 insertions(+), 18 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -498,9 +498,25 @@ d3dkmt_bo_free(struct agx_device *dev, uint32_t handle)
+    d3dkmt_destroy_record(ws, &record);
+ }
+ 
++/* A shared resource opened here may have been created by the outer D3D
++ * runtime (pfnAllocateCb with an hResource) or by the OS as a standard
++ * allocation. Both attach blobs Honeykrisp never consumes: the runtime's
++ * resource metadata and the UMD/KMD resource-level driver blob. They must be
++ * received (dxgkrnl requires the open buffers to match the queried sizes
++ * exactly) but carry no meaning here, so they are size-bounded and dropped.
++ * The load-bearing validation stays the KMD's pinned 32-byte AGXW allocation
++ * blob, checked in d3dkmt_external_open(). */
++#define AGX_D3DKMT_FOREIGN_BLOB_MAX 4096u
++
++struct agx_d3dkmt_external_sizes {
++   uint32_t runtime_size;
++   uint32_t resource_driver_size;
++};
++
+ static bool
+ d3dkmt_external_query(struct agx_d3dkmt_winsys *ws, uintptr_t handle,
+-                      enum agx_d3dkmt_external_memory_type external_type)
++                      enum agx_d3dkmt_external_memory_type external_type,
++                      struct agx_d3dkmt_external_sizes *sizes)
+ {
+    uint32_t runtime_size = 0;
+    uint32_t total_driver_size = 0;
+@@ -543,17 +559,22 @@ d3dkmt_external_query(struct agx_d3dkmt_winsys *ws, uintptr_t handle,
+       return false;
+    }
+ 
+-   /* This miniport's source-pinned contract is one allocation per resource,
+-    * no runtime/resource blob, and exactly one AGXW allocation blob. Refuse a
+-    * foreign D3DKMT object before supplying any output buffers to OpenResource.
+-    */
++   /* This miniport's source-pinned contract is one allocation per resource
++    * carrying exactly one AGXW allocation blob. Runtime and resource-level
++    * blobs are tolerated within a hard bound so that D3D-runtime-created and
++    * standard-allocation shared resources can be adopted; their content is
++    * never interpreted. Refuse anything else before supplying output buffers
++    * to OpenResource. */
+    if (allocation_count != AGXW_MAX_ALLOCATIONS_PER_RESOURCE ||
+-       runtime_size != 0 || resource_driver_size != 0 ||
++       runtime_size > AGX_D3DKMT_FOREIGN_BLOB_MAX ||
++       resource_driver_size > AGX_D3DKMT_FOREIGN_BLOB_MAX ||
+        total_driver_size != AGXW_ALLOC_PRIVATE_SIZE) {
+       errno = EINVAL;
+       return false;
+    }
+ 
++   sizes->runtime_size = runtime_size;
++   sizes->resource_driver_size = resource_driver_size;
+    return true;
+ }
+ 
+@@ -564,7 +585,8 @@ d3dkmt_external_open(
+    struct agx_d3dkmt_allocation_record *record,
+    struct agxw_alloc_private *private_data)
+ {
+-   if (!d3dkmt_external_query(ws, handle, external_type))
++   struct agx_d3dkmt_external_sizes sizes = {0};
++   if (!d3dkmt_external_query(ws, handle, external_type, &sizes))
+       return false;
+ 
+    uint8_t total_driver_data[AGXW_ALLOC_PRIVATE_SIZE] = {0};
+@@ -572,12 +594,35 @@ d3dkmt_external_open(
+    agx_kmt_handle resource = 0;
+    agx_kmt_status st;
+ 
++   /* dxgkrnl refuses an open whose receive buffers do not match the queried
++    * blob sizes, so the foreign blobs are received into bounded scratch and
++    * then discarded unread. Heap, not stack: this runs inside
++    * vkAllocateMemory, and DWM is known to call in on threads whose stacks
++    * cannot take multi-KiB frames (see 0054-heap-agx-parallel-copy-context).
++    */
++   uint8_t *foreign_blobs = NULL;
++   if (sizes.runtime_size > 0 || sizes.resource_driver_size > 0) {
++      foreign_blobs = calloc(
++         1, (size_t)sizes.runtime_size + sizes.resource_driver_size);
++      if (foreign_blobs == NULL) {
++         errno = ENOMEM;
++         return false;
++      }
++   }
++   void *runtime_buf = sizes.runtime_size ? foreign_blobs : NULL;
++   void *resource_buf =
++      sizes.resource_driver_size ? foreign_blobs + sizes.runtime_size : NULL;
++
+    if (external_type == AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32) {
+       struct agx_kmt_openresourcefromnthandle open = {
+          .hDevice = ws->device,
+          .hNtHandle = (void *)handle,
+          .NumAllocations = AGXW_MAX_ALLOCATIONS_PER_RESOURCE,
+          .pOpenAllocationInfo2 = &info,
++         .PrivateRuntimeDataSize = sizes.runtime_size,
++         .pPrivateRuntimeData = runtime_buf,
++         .ResourcePrivateDriverDataSize = sizes.resource_driver_size,
++         .pResourcePrivateDriverData = resource_buf,
+          .TotalPrivateDriverDataBufferSize = sizeof(total_driver_data),
+          .pTotalPrivateDriverDataBuffer = total_driver_data,
+       };
+@@ -594,6 +639,10 @@ d3dkmt_external_open(
+          .hGlobalShare = (agx_kmt_handle)handle,
+          .NumAllocations = AGXW_MAX_ALLOCATIONS_PER_RESOURCE,
+          .pOpenAllocationInfo2 = &info,
++         .pPrivateRuntimeData = runtime_buf,
++         .PrivateRuntimeDataSize = sizes.runtime_size,
++         .pResourcePrivateDriverData = resource_buf,
++         .ResourcePrivateDriverDataSize = sizes.resource_driver_size,
+          .pTotalPrivateDriverDataBuffer = total_driver_data,
+          .TotalPrivateDriverDataBufferSize = sizeof(total_driver_data),
+       };
+@@ -601,7 +650,14 @@ d3dkmt_external_open(
+       resource = open.hResource;
+    }
+ 
++   free(foreign_blobs);
++
+    if (!AGX_KMT_SUCCESS(st)) {
++      fprintf(stderr,
++              "D3DKMT external open failed status=0x%08x type=%d "
++              "runtime_size=%u resource_driver_size=%u\n",
++              (unsigned)st, (int)external_type, sizes.runtime_size,
++              sizes.resource_driver_size);
+       if (resource != 0) {
+          const struct agx_d3dkmt_allocation_record opened = {
+             .allocation = info.hAllocation,
+-- 
+2.50.1

@@ -32,6 +32,10 @@ build_and_run "$compiler" sart AppleSartCore.c AppleSartCoreTests.c
     "$root/tests/AppleDartRuntimeCoreTests.c" -o "$out/dart-runtime"
 "$out/dart-runtime"
 "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+    "$root/AppleDartCore.c" "$root/AppleDartMultiCore.c" \
+    "$root/tests/AppleDartMultiCoreTests.c" -o "$out/dart-multi"
+"$out/dart-multi"
+"$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
     "$root/AppleDartWirelessCore.c" \
     "$root/tests/AppleDartWirelessCoreTests.c" -o "$out/dart-wireless"
 "$out/dart-wireless"
@@ -84,6 +88,12 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AppleDartRuntimeCoreTests.c" \
         -o "$out/dart-runtime-sanitize"
     "$out/dart-runtime-sanitize"
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined \
+        "$root/AppleDartCore.c" "$root/AppleDartMultiCore.c" \
+        "$root/tests/AppleDartMultiCoreTests.c" \
+        -o "$out/dart-multi-sanitize"
+    "$out/dart-multi-sanitize"
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined \
         "$root/AppleDartWirelessCore.c" \

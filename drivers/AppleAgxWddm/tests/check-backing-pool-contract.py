@@ -178,7 +178,9 @@ scratch_consumers = (
     "AgxwFinalizeAllocationShadowReferenceLocked",
     "AgxwCddCopyFallbackRowLocked",
     "AgxwCddFillFallbackRowLocked",
-    "AgxwReferenceDisplayPhysicalPagesLocked",
+    # The display-reference path's scratch mapping moved into this helper so a
+    # cache-hit re-present can redo the copy; the pairing invariant follows it.
+    "AgxwMemoryCopyPrimaryIntoFallbackBackingLocked",
 )
 for name in scratch_consumers:
     body = function_body(MEMORY, name)

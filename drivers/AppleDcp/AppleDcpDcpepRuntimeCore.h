@@ -55,6 +55,22 @@
  * than silent.
  */
 
+/*
+ * Compile-time bisect switch (build with /DAGXW_ENABLE_IOMFB_CLIENT=0 to turn
+ * off).  When 0, every line of the IOMFB load-regression-suspect DELTA -- the
+ * wall-clock call deadline, the dirty-channel refusal, the dispatch entry,
+ * the progress-watchdog gating, the platform bring-up hardening and the
+ * breadcrumbs -- compiles OUT of the image, leaving this runtime's CODE
+ * byte-equivalent to driver 0.1.321 (which loads on hardware).  Struct
+ * FIELDS deliberately stay in both configurations: this runtime lives inside
+ * the pool-allocated adapter, so fields contribute zero bytes to the PE
+ * image a loader could object to, and keeping them pins AGXW_ADAPTER's
+ * crash-forensics offsets across every bisect combination.
+ */
+#ifndef AGXW_ENABLE_IOMFB_CLIENT
+#define AGXW_ENABLE_IOMFB_CLIENT 1
+#endif
+
 enum asi_dcp_dcpep_runtime_status {
     ASI_DCP_DCPEP_RUNTIME_OK = 0,
     ASI_DCP_DCPEP_RUNTIME_NO_MESSAGE = 1,
@@ -76,6 +92,30 @@ enum asi_dcp_dcpep_runtime_status {
  * interval; the monotonic clock, not the number of polls, is authoritative. */
 #define ASI_DCP_DCPEP_INIT_TIMEOUT_US UINT64_C(500000)
 #define ASI_DCP_DCPEP_WAIT_INTERVAL_US 100u
+
+/*
+ * Maximum depth of NESTED synchronous calls.
+ *
+ * dcpep is a strict call STACK, not a request/response pair: while an AP call
+ * is outstanding, DCP interleaves callbacks, and some of those callbacks
+ * (D120 boot_1 above all) require the AP to issue further A-calls BEFORE the
+ * callback is acknowledged.  Both references implement this the same way:
+ *
+ *   - m1n1 stacks nested calls in the CMD channel buffer behind the
+ *     outstanding call's packet and sends them with CTX=CB whenever it is
+ *     inside a callback handler (manager.py:55-59 `if self.in_callback:
+ *     ctx = CallContext.CB`, dcpep.py:62-75 `self.off += align_up(...)`).
+ *   - Asahi does the same via its per-channel depth stack
+ *     (iomfb.c:96-107 dcp_call_context: "callback contexts are used when
+ *     replying to the DCP", iomfb.c:159-197 dcp_push), with
+ *     DCP_MAX_CALL_DEPTH 8 (dcp-internal.h:67), which this constant mirrors.
+ *
+ * ACK completion is LIFO on one stack: an inbound ACK with CTX of either CMD
+ * or CB completes the INNERMOST outstanding call, exactly as m1n1's
+ * `self.ch_cmd.ack()` completes `pending[-1]` for both CTX values
+ * (dcpep.py:56-60, 135-141).
+ */
+#define ASI_DCP_DCPEP_MAX_CALL_DEPTH 8u
 
 struct asi_dcp_dcpep_runtime_ops {
     /* Called after an empty mailbox poll.  It must return within a bounded
@@ -114,9 +154,71 @@ struct asi_dcp_dcpep_runtime {
     uint8_t *shmem;
     uint64_t shmem_dva;
     size_t shmem_size;
+    /* Stacking cursor for the CMD/CB transmit buffer (base 0x0): the byte
+     * offset the NEXT call packet will occupy.  Advances by
+     * asi_dcpep_call_stride() while a call is outstanding and is restored
+     * when that call completes, mirroring m1n1's DCPCallChannel.off
+     * (dcpep.py:66-87). */
     uint32_t command_offset;
     uint8_t initialized;
+    /* Number of outstanding synchronous calls (the call stack depth), NOT a
+     * boolean; zero still means "no call outstanding" everywhere it is
+     * tested.  Bounded by ASI_DCP_DCPEP_MAX_CALL_DEPTH. */
     uint8_t call_pending;
+    /* Depth of DCP-initiated callback handlers currently executing.  A new
+     * call is admitted either at depth zero or from inside a callback
+     * handler (the m1n1 `in_callback` rule, manager.py:55-59); the latter is
+     * sent with CTX=CB instead of CTX=CMD. */
+    uint8_t in_callback;
+    /*
+     * Optional override for how many consecutive EMPTY mailbox polls a call
+     * tolerates before ERR_TIMEOUT; zero selects rtkit->poll_limit.
+     *
+     * The override also selects the PROGRESS-WATCHDOG wait semantics: the
+     * quiet counter resets every time an endpoint-0x37 message is consumed,
+     * so a busy boot-callback storm cannot exhaust the budget while making
+     * progress -- only sustained silence can -- and a 50x absolute poll
+     * ceiling guarantees termination against a peer that never stops
+     * talking.  With the override at zero (every caller except the IOMFB
+     * client-open chain) the wait keeps the original absolute-count
+     * semantics: rtkit->poll_limit loop iterations TOTAL, messages included,
+     * exactly as the proven IBOOT-mode A407/A408 path has always behaved.
+     *
+     * Poll counts are NOT time bounds (the platform pump's "100 us" sleep
+     * really lasts one scheduler clock tick, 1-15.6 ms).  Anything that must
+     * finish by a wall-clock time uses call_deadline_us, not this.
+     */
+    uint32_t call_quiet_poll_limit;
+    /*
+     * HARD WALL-CLOCK DEADLINE for calls, in the ops.now_us timebase;
+     * absolute, not relative; zero disables it (the default -- the IBOOT
+     * path never arms it, so its timing is untouched).
+     *
+     * The IOMFB bring-up chain arms this ONCE for the WHOLE A401..A411 chain
+     * before its first call and clears it after.  Every call -- outer or
+     * nested -- checks it on every wait iteration, message or silence, so no
+     * combination of quiet-counter resets, nested-call stacking, or pump
+     * tick-rounding can extend the chain past the deadline.  Nested calls
+     * deliberately share the same absolute value: absolute deadlines compose
+     * across nesting, per-call relative budgets multiply.
+     *
+     * Expiry returns ERR_TIMEOUT, counts into deadline_abandoned_calls, and
+     * sets channel_dirty (below).
+     */
+    uint64_t call_deadline_us;
+    /*
+     * Set when a call abandoned its wait at the deadline with its command
+     * packet still un-ACKed.  The CMD channel cursor can no longer be
+     * trusted: DCP may ACK the abandoned packet later, and that stale ACK
+     * would complete whatever call happened to be innermost by then, handing
+     * the caller output bytes from the wrong transaction.  While set, every
+     * new call is refused with ERR_STATE for the rest of this endpoint
+     * epoch; asi_dcp_dcpep_runtime_poll / _dispatch still run, so inbound
+     * callbacks keep being answered and acknowledged and DCP is never left
+     * waiting on this driver.
+     */
+    uint8_t channel_dirty;
+    uint32_t deadline_abandoned_calls;
     /* Diagnostics. `callbacks_declined` counting up while `callbacks_seen`
      * grows is the signature of a firmware revision whose callback set this
      * driver does not model; `last_declined_tag` names the first one. */
@@ -188,6 +290,14 @@ int asi_dcp_dcpep_runtime_initialize(
  * whatever it was asking for rather than proceed on a value this driver
  * never supplied -- and the decline is counted so the failure is visible
  * rather than silent.
+ *
+ * REENTRANCY: this function may be called AGAIN from inside the ops.callback
+ * handler it invokes (a nested call, see ASI_DCP_DCPEP_MAX_CALL_DEPTH above).
+ * The nested call is stacked behind the outstanding one in the CMD buffer and
+ * sent with CTX=CB; its ACK is consumed by the nested wait loop before the
+ * outer loop resumes, preserving the LIFO discipline both references use.
+ * A second call at depth zero while one is outstanding (i.e. from a second
+ * thread rather than from a callback handler) remains ERR_ARGUMENT.
  */
 int asi_dcp_dcpep_runtime_call(
     struct asi_dcp_dcpep_runtime *runtime, const char tag[4],
@@ -211,6 +321,22 @@ int asi_dcp_dcpep_runtime_call_build(
  */
 int asi_dcp_dcpep_runtime_poll(
     struct asi_dcp_dcpep_runtime *runtime);
+
+/*
+ * Dispatch one ALREADY-RECEIVED endpoint-0x37 payload while no AP call is
+ * outstanding: callbacks are serviced and acknowledged, stale ACKs and
+ * unmodelled words follow the governing ignore-and-log rule.
+ *
+ * This exists for the platform's shared mailbox pumps.  While the iboot
+ * endpoint is being pumped, a dcpep word can surface in the same FIFO --
+ * steady-state client callbacks (D209 get_time, D576 hotplug) after a
+ * successful open, or the tail of an abandoned boot storm after a failed
+ * one.  Before this entry existed the pump's only options were to drop the
+ * word (stranding DCP mid-callback) or fail the iboot command (poisoning the
+ * one working display path because an unrelated endpoint spoke).
+ */
+int asi_dcp_dcpep_runtime_dispatch(
+    struct asi_dcp_dcpep_runtime *runtime, uint64_t payload);
 
 void asi_dcp_dcpep_runtime_stop(
     struct asi_dcp_dcpep_runtime *runtime);

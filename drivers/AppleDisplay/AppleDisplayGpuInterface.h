@@ -233,8 +233,40 @@ enum apple_display_completion_source {
     /* No completion at all. The iboot (endpoint 0x23) fallback path, or DCP
      * takeover disabled. Behaves exactly like v2. */
     APPLE_DISPLAY_COMPLETION_NONE = 0,
-    /* dcpep endpoint 0x37 callback D589 swap_complete_ap_gated. */
+    /* dcpep endpoint 0x37 callback D589 swap_complete_ap_gated, delivered by
+     * an AIC-backed mailbox interrupt. */
     APPLE_DISPLAY_COMPLETION_DCPEP_D589 = 1,
+    /*
+     * The same D589 callback, observed by the bounded polling pump instead of
+     * an interrupt.  The message is identical and so is the retirement it
+     * proves -- only the delivery differs, and the pump has a hard deadline,
+     * so a firmware that stops completing degrades to a timeout rather than a
+     * hang.  This exists because no AIC line has ever been observed to fire in
+     * any Windows driver on this machine, and waiting for that to be solved
+     * would gate the entire flip path on an unrelated interrupt-controller
+     * problem.
+     *
+     * ONLY report this after a completion has actually been observed.  It is a
+     * measurement, never an assumption: a caps reply that promises exact
+     * retirement without a delivered completion is what strands a SetAddress
+     * generation until VIDEO_TDR_FAILURE.
+     */
+    APPLE_DISPLAY_COMPLETION_DCPEP_POLLED = 2,
+    /*
+     * The iboot endpoint's synchronous SET_SURFACE acknowledgement.
+     *
+     * Not a weaker substitute for D589 -- for retirement purposes it is the
+     * same fact from a transport that actually delivers it. SET_SURFACE is an
+     * EPIC command and afk_epic_command blocks until a matching CAT_REPLY
+     * arrives (m1n1 src/afk.c:533-570), so the call returns only once DCP has
+     * processed the surface change. Retirement still lags one swap, because a
+     * processed command is not a latched scanout address.
+     *
+     * This is the only completion source available until the IOMFB AP client
+     * exists: dcpep delivers swap_complete to the session first_client_open
+     * creates, and we never create one.
+     */
+    APPLE_DISPLAY_COMPLETION_IBOOT_SYNC = 3,
 };
 
 /* How the display side proves a surface is no longer being scanned out. */

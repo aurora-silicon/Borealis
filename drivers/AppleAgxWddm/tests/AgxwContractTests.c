@@ -39,10 +39,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 7744,
-          "paging diagnostics v48 is 7744 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 48,
-          "paging diagnostics version 48");
+    check(sizeof(struct agxw_paging_diagnostics) == 7832,
+          "paging diagnostics v51 is 7832 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 51,
+          "paging diagnostics version 51");
     check(offsetof(struct agxw_paging_diagnostics,
                    update_driver_protection_low) == 6040,
           "UPDATE classification diagnostics append at +6040");
@@ -413,6 +413,47 @@ static void test_standard_allocation_descriptor(void)
                        AGXW_ALLOC_NO_CPU_MAP;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "GPU-only primary descriptor rejected");
+
+    /* Scanout-donor adoption (bits 7/8). The donor is exactly the proven
+     * write-combined shareable display class and never itself a primary;
+     * adoption is a primary-only property with the exact width*4 pitch. */
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == 0,
+          "shareable write-combined scanout donor accepted");
+    allocation.flags |= AGXW_ALLOC_WRITEBACK;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "cached scanout donor rejected");
+    allocation.flags = AGXW_ALLOC_SCANOUT_DONOR;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "non-shareable scanout donor rejected");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR |
+                       AGXW_ALLOC_PRIMARY;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "primary scanout donor rejected");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR |
+                       AGXW_ALLOC_NO_CPU_MAP;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "GPU-only scanout donor rejected");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR |
+                       AGXW_ALLOC_PITCH_ALIGN128;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "padded-pitch scanout donor rejected");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                       AGXW_ALLOC_ADOPT_EXISTING;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == 0,
+          "adopting primary accepted");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_ADOPT_EXISTING;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "non-primary adopter rejected");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                       AGXW_ALLOC_ADOPT_EXISTING | AGXW_ALLOC_PITCH_ALIGN128;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "padded-pitch adopter rejected");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR |
+                       AGXW_ALLOC_ADOPT_EXISTING | AGXW_ALLOC_PRIMARY;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "simultaneous donor and adopter rejected");
+
     allocation.flags = AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE;
     allocation.flags &= ~(uint32_t)AGXW_ALLOC_SHAREABLE;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,

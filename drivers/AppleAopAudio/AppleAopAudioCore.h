@@ -65,6 +65,18 @@
 #define NTASI_AOP_ASC_WINDOW           0x6c000u  /* live ADT reg[0] length  */
 #define NTASI_AOP_BOOTARGS_PTR_OFFSET  0x22cu    /* u32: blob offset in SRAM */
 #define NTASI_AOP_BOOTARGS_PTR_SIZE    0x230u    /* u32: blob length         */
+/*
+ * The firmware's own view of its bootargs/nub region -- what it reaches through
+ * the AOP DART, not the host MMIO window.  m1n1 proxyclient aop/base.py logs
+ * these four dwords right before it writes the bootargs blob: va (the DVA the
+ * coprocessor uses) and phys (the backing physical).  On a cold boot the driver
+ * must install a DART mapping DVA=va -> phys or the firmware faults reading its
+ * own bootargs before it ever posts an RTKit message.
+ */
+#define NTASI_AOP_BOOTARGS_REGION_VA_LO 0x234u   /* u32: firmware DVA, low   */
+#define NTASI_AOP_BOOTARGS_REGION_VA_HI 0x238u   /* u32: firmware DVA, high  */
+#define NTASI_AOP_BOOTARGS_REGION_PA_LO 0x23cu   /* u32: backing phys, low   */
+#define NTASI_AOP_BOOTARGS_REGION_PA_HI 0x240u   /* u32: backing phys, high  */
 #define NTASI_AOP_CPU_CONTROL          0x44u
 #define NTASI_AOP_CPU_RUN              (1u << 4)
 

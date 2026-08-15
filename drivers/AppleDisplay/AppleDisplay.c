@@ -98,6 +98,8 @@ static VOID AppleDisplayRtkitSwapEvent(
     _In_ const struct asi_disp_swap_event *Event);
 static VOID AppleDisplayDrainPresentCallbacks(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device);
+static VOID AppleDisplayProbeSwapCompletion(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device);
 static NTSTATUS AppleDisplayGetPossibleBrightness(
     _In_ PVOID Context, _In_ ULONG BufferSize, _Out_ PUCHAR LevelCount,
     _Out_writes_bytes_to_(BufferSize, *LevelCount) PUCHAR BrightnessLevels);
@@ -418,6 +420,58 @@ static BOOLEAN AppleDisplayBrightnessV1Enabled(
     return AppleDisplayParameterEnabled(Device, L"EnableBrightnessV1");
 }
 
+/*
+ * DCP client-mode selector: 0 = IBOOT (default, the proven endpoint-0x23
+ * path), 1 = IOMFB (the full first_client_open bring-up so dcpep D589 can be
+ * delivered).  Read fresh from the device driver key at StartDevice, never
+ * cached across boots, so the two modes are selectable per boot without
+ * reinstalling the driver.
+ *
+ * This reads the ROOT of the driver software key via PLUGPLAY_REGKEY_DRIVER,
+ * exactly where the INF's `HKR,, AppleDisplayDcpClientMode` AddReg writes it
+ * and exactly the idiom AgxwReadStartMode uses (km/AppleAgxWddmProbe.c:25),
+ * NOT the Parameters subkey the release gates above use.  Any read failure,
+ * wrong type, wrong length, or any value other than 1 resolves to IBOOT: a
+ * driver that cannot read its own configuration must not guess into a bring-up
+ * that could brick the only working display.
+ */
+static enum apple_display_dcp_client_mode AppleDisplayDcpClientMode(
+    _In_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    UCHAR Buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) +
+                 sizeof(ULONG)];
+    PKEY_VALUE_PARTIAL_INFORMATION Value =
+        (PKEY_VALUE_PARTIAL_INFORMATION)Buffer;
+    UNICODE_STRING ValueName;
+    HANDLE Key = NULL;
+    ULONG ResultLength = 0;
+    ULONG Raw = 0;
+    NTSTATUS Status;
+
+    if (Device == NULL || Device->PhysicalDeviceObject == NULL) {
+        return APPLE_DISPLAY_DCP_CLIENT_IBOOT;
+    }
+    Status = IoOpenDeviceRegistryKey(Device->PhysicalDeviceObject,
+                                     PLUGPLAY_REGKEY_DRIVER, KEY_READ, &Key);
+    if (!NT_SUCCESS(Status)) {
+        return APPLE_DISPLAY_DCP_CLIENT_IBOOT;
+    }
+    RtlInitUnicodeString(&ValueName, L"AppleDisplayDcpClientMode");
+    RtlZeroMemory(Buffer, sizeof(Buffer));
+    Status = ZwQueryValueKey(Key, &ValueName, KeyValuePartialInformation,
+                             Buffer, sizeof(Buffer), &ResultLength);
+    ZwClose(Key);
+    if (!NT_SUCCESS(Status) || Value->Type != REG_DWORD ||
+        Value->DataLength != sizeof(Raw) || ResultLength > sizeof(Buffer)) {
+        /* A REG_SZ "1" is not a mode selection; reading it as a DWORD would
+         * be reading whatever followed it. */
+        return APPLE_DISPLAY_DCP_CLIENT_IBOOT;
+    }
+    RtlCopyMemory(&Raw, Value->Data, sizeof(Raw));
+    return Raw == 1u ? APPLE_DISPLAY_DCP_CLIENT_IOMFB
+                     : APPLE_DISPLAY_DCP_CLIENT_IBOOT;
+}
+
 static VOID AppleDisplayPublishStartTelemetry(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device,
     _In_ enum apple_display_start_stage Stage, _In_ NTSTATUS TerminalStatus,
@@ -480,6 +534,27 @@ static VOID AppleDisplayPublishStartTelemetry(
         Device->DcpPlatform.Rtkit.SwapCompleteLayout;
     Device->StartTelemetry.dcpep_ready =
         Device->DcpPlatform.Rtkit.DcpepReady ? 1u : 0u;
+    /* v6: IOMFB client-mode evidence, refreshed on every publish. */
+    Device->StartTelemetry.dcp_client_mode =
+        (uint32_t)Device->DcpPlatform.Rtkit.DcpClientMode;
+    Device->StartTelemetry.iomfb_client_open =
+        Device->DcpPlatform.Rtkit.IomfbClientOpen ? 1u : 0u;
+    Device->StartTelemetry.iomfb_open_status =
+        Device->DcpPlatform.Rtkit.Iomfb.open_attempted
+            ? Device->DcpPlatform.Rtkit.Iomfb.open_status
+            : APPLE_DISPLAY_IOMFB_OPEN_NOT_ATTEMPTED;
+    Device->StartTelemetry.iomfb_open_step =
+        Device->DcpPlatform.Rtkit.Iomfb.open_step;
+    Device->StartTelemetry.iomfb_boot1_status =
+        Device->DcpPlatform.Rtkit.Iomfb.boot1_seen
+            ? Device->DcpPlatform.Rtkit.Iomfb.boot1_status
+            : APPLE_DISPLAY_IOMFB_OPEN_NOT_ATTEMPTED;
+    Device->StartTelemetry.iomfb_storm_handled =
+        Device->DcpPlatform.Rtkit.Iomfb.callbacks_handled;
+    Device->StartTelemetry.iomfb_storm_unknown =
+        Device->DcpPlatform.Rtkit.Iomfb.callbacks_unknown;
+    Device->StartTelemetry.iomfb_last_unknown_id =
+        Device->DcpPlatform.Rtkit.Iomfb.last_unknown_id;
     if (Device->DcpPlatform.Present) {
         Device->StartTelemetry.dcpep_init_status =
             (int32_t)Device->DcpPlatform.Rtkit.DcpepInitStatus;
@@ -776,6 +851,42 @@ static VOID AppleDisplayWriteDiagValue(
     ZwClose(Key);
 }
 
+/*
+ * IOMFB bring-up breadcrumb sink.  Written and FLUSHED immediately BEFORE
+ * each chain step is issued, so a bring-up that never returns still names
+ * the dying call on the next boot:
+ *
+ *   AgxDiagIomfbOpenStep : 1 A401 start_signal (the boot-callback storm),
+ *                          2 A426, 3 A449, 4 A456 first_client_open,
+ *                          5 A411, 6 chain completed.
+ *   AgxDiagIomfbBoot1Step: nested D120 chain inside step 1 -- 1 A373,
+ *                          2 A445, 3 A029, 4 A466, 5 A000, 6 A463,
+ *                          7 nested chain completed.
+ *
+ * Both are reset to 0 at every StartDevice before the knob decides, so a
+ * stale record from an earlier boot can never masquerade as this boot's
+ * (the dump-telemetry stale-record trap).  IRQL guard: the writer skips
+ * silently above PASSIVE_LEVEL, which sacrifices breadcrumbs only on the
+ * rare APC-level handoff-restore reboot, never correctness.
+ */
+#if AGXW_ENABLE_IOMFB_CLIENT
+static VOID AppleDisplayIomfbBreadcrumbSink(_In_opt_ PVOID Context,
+                                            _In_ uint32_t Chain,
+                                            _In_ uint32_t Step)
+{
+    PAPPLE_DISPLAY_DEVICE Device = Context;
+
+    if (Device == NULL) {
+        return;
+    }
+    AppleDisplayWriteDiagValue(
+        Device,
+        Chain == ASI_DCP_IOMFB_NOTE_BOOT1 ? L"AgxDiagIomfbBoot1Step"
+                                          : L"AgxDiagIomfbOpenStep",
+        Step, TRUE);
+}
+#endif /* AGXW_ENABLE_IOMFB_CLIENT */
+
 static VOID AppleDisplayInitializeStartTelemetry(
     _Inout_ PAPPLE_DISPLAY_DEVICE Device)
 {
@@ -837,6 +948,18 @@ static NTSTATUS AppleDisplayRestoreInheritedForHandoffLocked(
         }
     }
     if (!Device->DcpPlatform.Rtkit.IbootReady || Crashed) {
+        /* Re-read the knob for this recovery re-boot too, so the mode is
+         * never cached across a boot boundary.  The breadcrumb sink is
+         * installed as well, though at APC_LEVEL (this path holds the fast
+         * mutex) its writes skip silently -- the deadline still bounds the
+         * bring-up. */
+        Device->DcpPlatform.Rtkit.DcpClientMode =
+            AppleDisplayDcpClientMode(Device);
+#if AGXW_ENABLE_IOMFB_CLIENT
+        Device->DcpPlatform.Rtkit.IomfbBreadcrumb =
+            AppleDisplayIomfbBreadcrumbSink;
+        Device->DcpPlatform.Rtkit.IomfbBreadcrumbContext = Device;
+#endif
         Status = AppleDisplayRtkitPlatformBoot(&Device->DcpPlatform.Rtkit);
     } else if (!Device->DcpPlatform.Rtkit.PanelPowered) {
         Status = AppleDisplayRtkitPlatformSetPanelPower(
@@ -1381,7 +1504,43 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
     if (Device->DcpPlatform.InheritedFramebufferReady &&
         AppleDisplayDcpTakeoverEnabled(Device)) {
         Device->DcpPlatform.Rtkit.Fixed120Enabled = Fixed120Enabled;
+        /* Read the client-mode knob fresh every StartDevice so IBOOT/IOMFB is
+         * selectable per boot without reinstalling.  Default IBOOT keeps the
+         * proven completion path; the boot below never touches IOMFB code
+         * unless this resolves to IOMFB. */
+        Device->DcpPlatform.Rtkit.DcpClientMode =
+            AppleDisplayDcpClientMode(Device);
+#if AGXW_ENABLE_IOMFB_CLIENT
+        Device->DcpPlatform.Rtkit.IomfbBreadcrumb =
+            AppleDisplayIomfbBreadcrumbSink;
+        Device->DcpPlatform.Rtkit.IomfbBreadcrumbContext = Device;
+        /* Reset the per-boot breadcrumbs BEFORE the boot so a step read
+         * later is provably from THIS boot, then flush the pair. */
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagIomfbOpenStep", 0,
+                                   FALSE);
+        AppleDisplayWriteDiagValue(Device, L"AgxDiagIomfbBoot1Step", 0,
+                                   TRUE);
+#endif
         Status = AppleDisplayRtkitPlatformBoot(&Device->DcpPlatform.Rtkit);
+        /* Bring-up outcome, durable even when a later start stage fails:
+         * with the breadcrumbs above, one boot distinguishes "died at step
+         * N" (BringUpFailed absent/0 and OpenStep short of 6) from "failed
+         * at step N and fell back" (BringUpFailed 1) from "completed"
+         * (OpenStep 6, ClientOpen 1). */
+#if AGXW_ENABLE_IOMFB_CLIENT
+        AppleDisplayWriteDiagValue(
+            Device, L"AgxDiagIomfbBringUpFailed",
+            Device->DcpPlatform.Rtkit.IomfbBringUpFailed ? 1u : 0u, FALSE);
+        AppleDisplayWriteDiagValue(
+            Device, L"AgxDiagIomfbOpenStatus",
+            (ULONG)Device->DcpPlatform.Rtkit.Iomfb.open_status, FALSE);
+        AppleDisplayWriteDiagValue(
+            Device, L"AgxDiagIomfbOpenElapsedMs",
+            Device->DcpPlatform.Rtkit.IomfbOpenElapsedMs, FALSE);
+        AppleDisplayWriteDiagValue(
+            Device, L"AgxDiagIomfbDeadlineHits",
+            Device->DcpPlatform.Rtkit.Dcpep.deadline_abandoned_calls, TRUE);
+#endif
         Device->StartTelemetry.dcp_takeover_status = (int32_t)Status;
         if (NT_SUCCESS(Status)) {
             TakeoverActive = TRUE;
@@ -1493,6 +1652,12 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
             : 0u;
     Device->ActiveFixed120Enabled =
         RefreshHz == ASI_DISP_J414S_REFRESH_HZ;
+    AppleDisplayWriteDiagValue(Device, L"AgxDiagDcpClientMode",
+                               (ULONG)Device->DcpPlatform.Rtkit.DcpClientMode,
+                               FALSE);
+    AppleDisplayWriteDiagValue(
+        Device, L"AgxDiagIomfbClientOpen",
+        Device->DcpPlatform.Rtkit.IomfbClientOpen ? 1u : 0u, FALSE);
     AppleDisplayWriteDiagValue(Device, L"AgxDiagFixed120Enabled",
                                Device->ActiveFixed120Enabled ? 1u : 0u,
                                FALSE);
@@ -1520,6 +1685,7 @@ static NTSTATUS AppleDisplayStartDevice(_In_ const PVOID MiniportDeviceContext,
         AppleDisplayBrightnessMarkPendingLocked(Device);
     Device->Started = TRUE;
     ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    AppleDisplayProbeSwapCompletion(Device);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_INFO_LEVEL,
                "AppleDisplay: started POST framebuffer pa=%llx "
                "%lux%lu pitch=%lu format=%u\n",
@@ -4864,6 +5030,9 @@ static NTSTATUS AppleDisplaySetPowerState(_In_ const PVOID MiniportDeviceContext
                 APPLE_DISPLAY_RUNTIME_SAMPLED_BRIGHTNESS;
             PublishBrightness = TRUE;
         }
+        /* Re-read the knob on resume so it is never cached across a boot. */
+        Device->DcpPlatform.Rtkit.DcpClientMode =
+            AppleDisplayDcpClientMode(Device);
         Status = AppleDisplayRtkitPlatformBoot(&Device->DcpPlatform.Rtkit);
         if (!NT_SUCCESS(Status)) {
             DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
@@ -5548,12 +5717,81 @@ PresentExit:
     return Status;
 }
 
+/*
+ * One-shot probe: does this firmware ever emit a D589 swap-complete?
+ *
+ * The whole display architecture hangs on that one fact, and until now it was
+ * unanswerable by construction: QueryScanoutCaps refuses to advertise a
+ * completion source without one, so the miniport never selects DIRECT_V3, so
+ * PresentScanout is never called, so no A408 is ever submitted, so no D589 can
+ * arrive. The counters then read "swaps submitted 0 completed 0", which looks
+ * like a delivery failure but is really "nobody ever asked".
+ *
+ * Break the circle here. A NULL handle republishes the inherited framebuffer
+ * that is ALREADY being scanned out, so nothing on screen changes and no DWM
+ * allocation is involved; the call then awaits the completion through the
+ * existing bounded polling pump. Afterwards swaps_submitted/swaps_completed in
+ * the start record answer it outright:
+ *
+ *   submitted 0            -> the A408 submit itself failed; read the status.
+ *   submitted 1 completed 0 -> A408 works, D589 never arrives. Exact-swap
+ *                             retirement is unavailable and the flip path must
+ *                             retire by vblank cadence and buffer count.
+ *   submitted 1 completed 1 -> exact-swap retirement is real; advertise it.
+ *
+ * Failure is deliberately non-fatal: the driver keeps whatever scanout mode it
+ * already had, so a firmware that cannot complete a swap still boots exactly as
+ * it does today.
+ */
+static VOID AppleDisplayProbeSwapCompletion(
+    _Inout_ PAPPLE_DISPLAY_DEVICE Device)
+{
+    uint32_t swapId = 0;
+    NTSTATUS status;
+
+    if (Device == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    ExAcquireFastMutex(&Device->DcpRuntimeLock);
+    if (!Device->Started || Device->ScanoutQuiescing ||
+        !Device->DcpTakeoverActive ||
+        !Device->DcpPlatform.Rtkit.IbootReady ||
+        !Device->DcpPlatform.Rtkit.PanelPowered ||
+        !Device->DcpPlatform.InheritedFramebufferReady ||
+        AppleDisplayRtkitPlatformHasCrashed(&Device->DcpPlatform.Rtkit)) {
+        ExReleaseFastMutex(&Device->DcpRuntimeLock);
+        return;
+    }
+    status = AppleDisplayRtkitPlatformPublishSurfaceV3(
+        &Device->DcpPlatform.Rtkit,
+        Device->DcpPlatform.InheritedFramebufferDva,
+        Device->FrameBuffer.stride, Device->FrameBuffer.width,
+        Device->FrameBuffer.height, 0u, &swapId);
+    ExReleaseFastMutex(&Device->DcpRuntimeLock);
+    AppleDisplayDrainPresentCallbacks(Device);
+    /* The whole point of the probe: a completed swap is the only thing that
+     * licenses advertising exact retirement over the polling pump. */
+    if (NT_SUCCESS(status) &&
+        Device->DcpPlatform.Rtkit.Swap.completed_count != 0u) {
+        Device->PolledSwapCompletionProven = TRUE;
+    }
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_WARNING_LEVEL,
+               "AppleDisplay: swap-completion probe swap_id=%u status=%x "
+               "submitted=%u completed=%u proven=%u\n",
+               swapId, (unsigned)status,
+               Device->DcpPlatform.Rtkit.Swap.submitted_count,
+               Device->DcpPlatform.Rtkit.Swap.completed_count,
+               Device->PolledSwapCompletionProven ? 1u : 0u);
+    AppleDisplayPublishStartTelemetry(
+        Device, APPLE_DISPLAY_START_STAGE_COMPLETE, STATUS_SUCCESS, TRUE);
+}
+
 static NTSTATUS AppleDisplayQueryScanoutCapsV3(
     _In_ PVOID Context, _Out_ struct apple_display_scanout_caps_v3 *OutCaps)
 {
     PAPPLE_DISPLAY_DEVICE Device = AppleDisplayFromContext(Context);
     bool HasCompletion;
     enum asi_disp_swap_retirement Retirement;
+    uint32_t CompletionSource;
 
     if (Device == NULL || OutCaps == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL) {
@@ -5569,24 +5807,51 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
                        &Retirement);
     /*
      * DCPEP readiness proves that synchronous A407/A408 calls work; it does
-     * not prove that the asynchronous D589 completion source is deliverable.
-     * J414s currently enumerates no DCP interrupt and the resource contract
-     * therefore marks this epoch PollingOnly/InterruptsReady=FALSE.  Hardware
-     * runs through .296/.297 proved that A408 can switch the physical surface
-     * while no D589 is ever observed, leaving dxgkrnl waiting on an exact
-     * retirement promise until VIDEO_TDR_FAILURE.
+     * not prove that D589 is deliverable, and asi_disp_swap_caps derives
+     * HasCompletion from DcpepReady alone.  So the tracker's answer is an
+     * assumption and must be re-gated here on evidence.
      *
-     * Do not advertise that promise without an interrupt-backed delivery
-     * source.  The unified render owner already implements the coherent
-     * NONE+QUIESCE_BARRIER contract as single-buffer inherited-framebuffer
-     * copy: GPU rendering remains native, while final scanout cannot strand a
-     * SetAddress generation.  The bounded polling pump remains available for
-     * diagnostics and for calls made before caps negotiation, but polling
-     * alone is not promoted into a production completion capability.
+     * What changed: this gate used to require an interrupt-backed source,
+     * because .296/.297 measured A408 switching the physical surface while no
+     * D589 was ever observed -- and promising exact retirement without a
+     * delivered completion strands a SetAddress generation until
+     * VIDEO_TDR_FAILURE.  That reasoning is still exactly right.  But it
+     * conflated the promise with its delivery mechanism, and made the flip
+     * path unreachable in a way that could not be falsified: the driver would
+     * not submit a swap without proven completion, and could not prove
+     * completion without submitting one.  0.1.316 broke that circle by
+     * probing once at start, and measured submitted=1 completed=0 -- which
+     * turned out to be a malformed A408 (the startup-clear surface mask on
+     * every swap, primary in the documented-unusable slot 0), not an
+     * undeliverable D589.
+     *
+     * So gate on the measurement instead of the mechanism.  An interrupt is
+     * the better carrier and stays preferred; a polled D589 proves precisely
+     * the same retirement, with a bounded deadline so a firmware that stops
+     * completing degrades to a timeout rather than a hang.  With neither, the
+     * coherent NONE+QUIESCE_BARRIER contract is unchanged: GPU rendering stays
+     * native and only the final display transfer is a CPU copy.
      */
-    if (Device->DcpPlatform.PollingOnly ||
-        !Device->DcpPlatform.InterruptsReady) {
+    if (Device->DcpPlatform.Rtkit.IomfbClientOpen &&
+        Device->DcpPlatform.InterruptsReady &&
+        !Device->DcpPlatform.PollingOnly) {
+        CompletionSource = APPLE_DISPLAY_COMPLETION_DCPEP_D589;
+    } else if (Device->DcpPlatform.Rtkit.IomfbClientOpen &&
+               Device->PolledSwapCompletionProven) {
+        CompletionSource = APPLE_DISPLAY_COMPLETION_DCPEP_POLLED;
+    } else if (Device->DcpTakeoverActive && !Device->ScanoutQuiescing) {
+        /* The iboot present route, which is what actually runs today. Its
+         * SET_SURFACE acknowledgement is synchronous, so unlike the dcpep
+         * route it cannot strand a SetAddress generation. */
+        CompletionSource = APPLE_DISPLAY_COMPLETION_IBOOT_SYNC;
+    } else {
+        CompletionSource = APPLE_DISPLAY_COMPLETION_NONE;
         HasCompletion = false;
+        Retirement = ASI_DISP_SWAP_RETIREMENT_QUIESCE;
+    }
+    if (!HasCompletion) {
+        /* The pair is derived together and may never drift apart. */
+        CompletionSource = APPLE_DISPLAY_COMPLETION_NONE;
         Retirement = ASI_DISP_SWAP_RETIREMENT_QUIESCE;
     }
     OutCaps->version = APPLE_DISPLAY_GPU_INTERFACE_VERSION_3;
@@ -5603,9 +5868,7 @@ static NTSTATUS AppleDisplayQueryScanoutCapsV3(
         !AppleDisplayRtkitPlatformHasCrashed(&Device->DcpPlatform.Rtkit)
             ? 1u
             : 0u;
-    OutCaps->completion_source =
-        HasCompletion ? APPLE_DISPLAY_COMPLETION_DCPEP_D589
-                      : APPLE_DISPLAY_COMPLETION_NONE;
+    OutCaps->completion_source = CompletionSource;
     OutCaps->retirement_model =
         Retirement == ASI_DISP_SWAP_RETIREMENT_EXACT
             ? APPLE_DISPLAY_RETIREMENT_EXACT_SWAP

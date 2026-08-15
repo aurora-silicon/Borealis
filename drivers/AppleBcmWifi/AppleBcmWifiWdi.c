@@ -25,21 +25,22 @@
  * WHAT IS AND IS NOT IMPLEMENTED
  * ------------------------------
  * Implemented end to end: WDI_TASK_SCAN, WDI_TASK_DISCONNECT,
- * WDI_TASK_DOT11_RESET, WDI_TASK_SET_RADIO_STATE, WDI_SET_ADAPTER_CONFIGURATION,
- * and WDI_TASK_CONNECT for OPEN networks.
+ * WDI_TASK_DOT11_RESET, WDI_TASK_SET_RADIO_STATE,
+ * WDI_SET_ADAPTER_CONFIGURATION, and WDI_TASK_CONNECT for OPEN networks and
+ * for WPA2-PSK/CCMP under the HOST-SUPPLICANT model (0.32.0.0): the connect
+ * request carries selectors only, Windows runs the 4-way handshake itself,
+ * and the derived keys arrive afterwards via WDI_SET_ADD_CIPHER_KEYS (29) --
+ * the PTK and GTK as CCMP blobs and, on an 802.11w association, the IGTK as
+ * a BIP blob (0.99.0.0). MFP is negotiated (station MFPCapable=1 with the
+ * {RSNA_PSK, BIP} multicast-mgmt pair), so WPA2/WPA3-transition APs --
+ * PSK+SAE AKMs, MFPC, BIP group-mgmt cipher -- are associable on their WPA2
+ * half; without that advertisement WlanSvc's connection manager never
+ * offered such a BSS to WDI_TASK_CONNECT at all ("the specific network is
+ * not available", RSSI 255).
  *
- * WDI_TASK_CONNECT for WPA2-PSK / WPA3-SAE is refused with
- * APPLE_BCM_WIFI_WDI_SECURITY_NOT_SUPPORTED, deliberately and visibly, for a
- * structural reason worth stating plainly: WDI_TASK_CONNECT carries no key
- * material. Windows runs the supplicant itself and delivers the derived keys
- * afterwards via WDI_SET_ADD_CIPHER_KEYS (29), with the EAPOL exchange going
- * over the normal data path. The connect sequence already in
- * AppleBcmWifiCore.c takes the opposite approach -- it sets sup_wpa=1 and
- * hands the PSK to the firmware's own offloaded supplicant, which is how
- * brcmfmac drives this part. Those two models cannot both be right on one
- * association, and picking one requires a live bring-up to see which key
- * indications the stack actually issues. Refusing loudly is the honest state;
- * silently starting a join that will never complete its handshake is not.
+ * WPA3-SAE and GCMP remain refused by name: SAE needs the WDI SAE-auth
+ * exchange this driver does not implement (and device capabilities say so),
+ * and GCMP-128 has no arm in the brcmfmac reference's cipher map.
  */
 
 #include "AppleBcmWifi.h"
@@ -587,6 +588,7 @@ AppleBcmWifiWdiIndicateScanResult(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     UINT8 *generated = NULL;
     ULONG generatedLength = 0;
     UINT8 *frame = NULL;
+    UINT8 *probe = NULL;
     size_t frameLength;
     uint32_t syncId = 0;
     uint16_t bssCount = 0;
@@ -610,6 +612,42 @@ AppleBcmWifiWdiIndicateScanResult(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 "escan result payload rejected by the parser (%zu bytes); "
                 "not indicating it\n", Length);
         return;
+    }
+
+    /*
+     * v56/v57 DIAGNOSTIC: snapshot the raw bss_info of a GARBLED record -- the
+     * fixed SSID field is empty (ssid_length == 0) yet the IE blob at ie_offset
+     * leads with a NON-empty SSID element (ies[0]==0, ies[1]>0). Those show a
+     * garbage name in Windows, meaning ie_offset mislocates the IEs for this
+     * bss_info layout. Capturing exactly that record (and its built beacon
+     * below) pins the true layout so ie_offset can be corrected.
+     */
+    if (1) { /* capture EVERY record (overwrite) to correlate by BSSID */
+        const uint8_t *rawBss =
+            Payload + APPLE_BCM_WIFI_ESCAN_RESULT_FIXED_BYTES;
+        size_t rawAvail =
+            (Length > APPLE_BCM_WIFI_ESCAN_RESULT_FIXED_BYTES)
+                ? Length - APPLE_BCM_WIFI_ESCAN_RESULT_FIXED_BYTES
+                : 0;
+        size_t copy =
+            rawAvail < sizeof(Context->StartTelemetry.scan_bss_raw)
+                ? rawAvail
+                : sizeof(Context->StartTelemetry.scan_bss_raw);
+
+        RtlZeroMemory(Context->StartTelemetry.scan_bss_raw,
+                      sizeof(Context->StartTelemetry.scan_bss_raw));
+        if (copy != 0) {
+            RtlCopyMemory(Context->StartTelemetry.scan_bss_raw, rawBss, copy);
+        }
+        Context->StartTelemetry.scan_bss_ssid_len = bss.ssid_length;
+        Context->StartTelemetry.scan_bss_ie_offset = bss.ie_offset;
+        Context->StartTelemetry.scan_bss_ie_length = bss.ie_length;
+        Context->StartTelemetry.scan_bss_record_length =
+            (rawAvail >= 8u)
+                ? ((uint32_t)rawBss[4] | ((uint32_t)rawBss[5] << 8) |
+                   ((uint32_t)rawBss[6] << 16) | ((uint32_t)rawBss[7] << 24))
+                : 0u;
+        InterlockedExchange(&Context->WdiTraceDirty, 1);
     }
     if (syncId != wdi->ScanSyncId) {
         WDI_LOG(DPFLTR_INFO_LEVEL,
@@ -635,6 +673,20 @@ AppleBcmWifiWdiIndicateScanResult(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return;
     }
 
+    /* v57 DIAGNOSTIC: capture the built beacon for the GARBLED record (same
+     * condition as the bss_info capture above), so scan_bss_raw and
+     * built_beacon_raw describe the same misaligned BSS. */
+    if (1) { /* capture EVERY built frame (overwrite) alongside its bss_info */
+        size_t copy = frameLength < sizeof(Context->StartTelemetry.built_beacon_raw)
+                          ? frameLength
+                          : sizeof(Context->StartTelemetry.built_beacon_raw);
+        Context->StartTelemetry.built_beacon_len = (uint32_t)frameLength;
+        RtlZeroMemory(Context->StartTelemetry.built_beacon_raw,
+                      sizeof(Context->StartTelemetry.built_beacon_raw));
+        RtlCopyMemory(Context->StartTelemetry.built_beacon_raw, frame, copy);
+        InterlockedExchange(&Context->WdiTraceDirty, 1);
+    }
+
     RtlZeroMemory(&params, sizeof(params));
     RtlZeroMemory(&entry, sizeof(entry));
     RtlZeroMemory(&entryArray, sizeof(entryArray));
@@ -644,6 +696,28 @@ AppleBcmWifiWdiIndicateScanResult(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     entry.BeaconFrame.ElementCount = (UINT32)frameLength;
     entry.BeaconFrame.pElements = frame;
     entry.BeaconFrame.MemoryInternallyAllocated = FALSE;
+
+    /*
+     * ALSO provide the frame as a probe response. WlanSvc surfaces the
+     * scan-result SSID from the ProbeResponseFrame (active-scan results are
+     * probe responses); with only a BeaconFrame present the entry appeared with
+     * signal/channel but a blank name. The blob is the frame BODY only
+     * (timestamp/interval/capability/IEs) with NO MAC header -- WiFiCx takes the
+     * beacon-vs-probe-response frame type as a separate TLV -- so the probe
+     * response body is byte-identical to the beacon body. Provide an exact copy;
+     * there is no frame-control byte in a body-only blob to flip (byte 0 is the
+     * timestamp, not FC; flipping it would corrupt the timestamp).
+     */
+    probe = (UINT8 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, frameLength,
+                                     APPLE_BCM_WIFI_POOL_TAG);
+    if (probe != NULL) {
+        RtlCopyMemory(probe, frame, frameLength);
+        entry.Optional.ProbeResponseFrame_IsPresent = 1;
+        entry.ProbeResponseFrame.ElementCount = (UINT32)frameLength;
+        entry.ProbeResponseFrame.pElements = probe;
+        entry.ProbeResponseFrame.MemoryInternallyAllocated = FALSE;
+    }
+
     entry.SignalInfo.RSSI = bss.rssi_dbm;
     entry.SignalInfo.LinkQuality = WdiRssiToLinkQuality(bss.rssi_dbm);
     entry.ChannelInfo.ChannelNumber = (WDI_CHANNEL_NUMBER)bss.channel_number;
@@ -651,6 +725,26 @@ AppleBcmWifiWdiIndicateScanResult(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                    ? WDI_BAND_ID_2400
                                    : ((bss.band_ghz == 6) ? WDI_BAND_ID_6000
                                                           : WDI_BAND_ID_5000);
+
+    /*
+     * EntryAgeInfo (WDI_TLV_BSS_ENTRY_AGE_INFO, 0.101.0.0). WDI_TLV_BSS_ENTRY
+     * marks this TLV mandatory ONLY when the IHV component owns the BSS list;
+     * this station sets BSSListCachemanagement=FALSE, so WiFiCx owns the list
+     * and stamps its own CSystem::get_CurrentTime receive time -- the connect
+     * matcher's freshness leg reads THAT, not this field, so its absence never
+     * gated the connect (verified in wificx.sys). It is populated anyway for
+     * contract-completeness and to give the host a live-vs-cached signal: the
+     * WDK specifies KeQuerySystemTime (100 ns since 1601, the same
+     * system-time base WiFiCx compares against), and CachedInformation=FALSE
+     * because every escan result forwarded here is live, never replayed from a
+     * driver cache this driver does not keep. */
+    {
+        LARGE_INTEGER systemTime;
+        KeQuerySystemTime(&systemTime);
+        entry.EntryAgeInfo.HostTimeStamp = (UINT64)systemTime.QuadPart;
+        entry.EntryAgeInfo.CachedInformation = FALSE;
+        entry.Optional.EntryAgeInfo_IsPresent = 1;
+    }
 
     entryArray.ElementCount = 1;
     entryArray.pElements = &entry;
@@ -664,6 +758,9 @@ AppleBcmWifiWdiIndicateScanResult(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         &generated);
     if (ndisStatus != NDIS_STATUS_SUCCESS) {
         ExFreePool(frame);
+        if (probe != NULL) {
+            ExFreePool(probe);
+        }
         WdiRecordRefusal(Context, WDI_INDICATION_BSS_ENTRY_LIST,
                          APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
         WDI_LOG(DPFLTR_ERROR_LEVEL,
@@ -682,6 +779,9 @@ AppleBcmWifiWdiIndicateScanResult(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     FreeGenerated(generated);
     ExFreePool(frame);
+    if (probe != NULL) {
+        ExFreePool(probe);
+    }
 }
 
 /* Firmware says the escan finished (or aborted): close the scan task. */
@@ -769,8 +869,20 @@ AppleBcmWifiWdiCompleteConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             WDI_CIPHER_ALGO_CCMP;
         assoc.AssociationResultParameters.MulticastDataCipherAlgorithm =
             WDI_CIPHER_ALGO_CCMP;
+        /*
+         * 802.11w (0.99.0.0): when the connect programmed mfp (CAPABLE or
+         * REQUIRED), broadcast management frames on this association are
+         * BIP-protected and the OS will deliver an IGTK -- reporting NONE
+         * here while the connect sequence negotiated MFP would tell the
+         * supplicant not to send the very key the firmware then needs.
+         * BIP here is BIP-CMAC-128 (WDI_CIPHER_ALGO_BIP,
+         * dot11wificxtypes.hpp:500), the one flavor this station
+         * advertises.
+         */
         assoc.AssociationResultParameters.MulticastMgmtCipherAlgorithm =
-            WDI_CIPHER_ALGO_NONE;
+            (wdi->ConnectMfp != (uint8_t)APPLE_BCM_WIFI_MFP_NONE)
+                ? WDI_CIPHER_ALGO_BIP
+                : WDI_CIPHER_ALGO_NONE;
         assoc.AssociationResultParameters.PortAuthorized = FALSE;
     } else {
         assoc.AssociationResultParameters.AuthAlgorithm =
@@ -1275,10 +1387,18 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
      * arrive later in WDI_SET_ADD_CIPHER_KEYS and are programmed by
      * WdiHandleAddCipherKeys() below.
      *
-     * Only CCMP is accepted. TKIP, WEP and the GCMP/BIP family are refused by
-     * name: this driver has a wire encoding for them (the algo constants are
-     * real) but no way to have tested any of it, and TKIP additionally needs
-     * the MIC-key swap at cfg80211.c:2624-2634 which is not implemented here.
+     * Only CCMP is accepted as the DATA cipher. TKIP, WEP and the GCMP
+     * family are refused by name: this driver has a wire encoding for them
+     * (the algo constants are real) but no way to have tested any of it,
+     * TKIP additionally needs the MIC-key swap at cfg80211.c:2624-2634
+     * which is not implemented here, and GCMP-128 has no arm at all in the
+     * reference's add_key cipher map. BIP (0.99.0.0) is the 802.11w
+     * MANAGEMENT cipher, not a data cipher: it rides the same association
+     * (this station now advertises {RSNA_PSK, BIP} in the multicast-mgmt
+     * list), so its appearance in either cipher list is acknowledged
+     * rather than refused -- the real MFP work happens via the "mfp"/"bip"
+     * iovars in the connect sequence and the IGTK in
+     * WdiHandleAddCipherKeys(), not here.
      */
     for (i = 0;
          i < parsed.ConnectParameters.UnicastCipherAlgorithms.ElementCount;
@@ -1286,7 +1406,8 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         WDI_CIPHER_ALGORITHM algorithm =
             parsed.ConnectParameters.UnicastCipherAlgorithms.pElements[i];
 
-        if (algorithm == WDI_CIPHER_ALGO_NONE)
+        if (algorithm == WDI_CIPHER_ALGO_NONE ||
+            algorithm == WDI_CIPHER_ALGO_BIP)
             continue;
         if (algorithm == WDI_CIPHER_ALGO_CCMP) {
             security = APPLE_BCM_WIFI_SECURITY_WPA2_PSK_HOST;
@@ -1322,6 +1443,7 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         const UINT8 *ie = NULL;
         size_t ieLength = 0;
         int haveFallback;
+        int mfp;
         uint32_t joinVersion = Context->Hardware.JoinVersion;
 
         if (parsed.ConnectParameters.Optional
@@ -1339,6 +1461,22 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         options.vendor = (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC;
         options.ie = ie;
         options.ie_length = ieLength;
+        /*
+         * 802.11w (0.99.0.0): ConnectionSettings.MFPEnabled is the OS's
+         * out-of-band "advertise 802.11w on this association"
+         * (TlvGenerated_.hpp:1799). The builder derives mfp from the host
+         * RSNE exactly as brcmf_set_key_mgmt() does and this hint only
+         * RAISES that to CAPABLE, never lowers REQUIRED. The same value is
+         * recorded so the association result can report the mgmt cipher
+         * that was actually negotiated (BIP) instead of NONE.
+         */
+        options.mfp_hint =
+            parsed.ConnectParameters.ConnectionSettings.MFPEnabled ? 1u : 0u;
+        mfp = AppleBcmWifiDeriveMfpFromIe(ie, ieLength);
+        if (options.mfp_hint != 0u && mfp < (int)APPLE_BCM_WIFI_MFP_CAPABLE)
+            mfp = (int)APPLE_BCM_WIFI_MFP_CAPABLE;
+        wdi->ConnectMfp = (mfp > 0) ? (uint8_t)mfp
+                                    : (uint8_t)APPLE_BCM_WIFI_MFP_NONE;
 
         opCount = AppleBcmWifiBuildConnectSequenceEx(
             wdi->ConnectSsid, wdi->ConnectSsidLength, bssid, haveBssid,
@@ -1470,23 +1608,64 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             break;
 
         /*
-         * Only CCMP. The container can carry TKIP/WEP/GCMP/BIP blobs and this
-         * driver refuses them for the same reason the connect path does: it
-         * has no way to have tested any of them, and TKIP additionally needs
-         * a MIC-key swap that is not implemented.
+         * CCMP and BIP-CMAC-128 (0.99.0.0). The container can also carry
+         * TKIP/WEP/GCMP blobs and this driver refuses those for the same
+         * reason the connect path does: it has no way to have tested any of
+         * them, TKIP additionally needs a MIC-key swap that is not
+         * implemented, and GCMP-128 has no arm in the reference's add_key
+         * cipher map at all.
+         *
+         * The BIP blob is the 802.11w IGTK the host supplicant derives from
+         * the 4-way handshake's GTK KDE. brcmfmac programs it as an
+         * ordinary wsec_key with algo CRYPTO_ALGO_AES_CCM -- the
+         * WLAN_CIPHER_SUITE_AES_CMAC arm of brcmf_cfg80211_add_key()
+         * (key->algo = CRYPTO_ALGO_AES_CCM; val = AES_ENABLED) -- at key
+         * index 4 or 5 with the group-key conventions (mac_addr NULL means
+         * ext_key false: ea zero, BRCMF_PRIMARY_KEY), and the 6-byte IPN
+         * rides the same rxiv fields the GTK's RSC does. WHICH BIP flavor
+         * the index-4/5 key belongs to was already named to firmware by the
+         * connect sequence's "bip" iovar (cfg80211.c:2011-2022).
          */
-        if (!entry->Optional.CCMPKey_IsPresent) {
+        if (entry->Optional.CCMPKey_IsPresent) {
+            keyData = (const uint8_t *)entry->CCMPKey.pElements;
+            keyLength = (size_t)entry->CCMPKey.ElementCount;
+        } else if (entry->Optional.BIPKey_IsPresent) {
+            if (entry->CipherKeyTypeInfo.KeyType ==
+                WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY) {
+                /* A "pairwise" BIP key is structurally meaningless -- BIP
+                 * only ever protects group-addressed management frames. */
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "cipher key %lu is a BIP blob marked pairwise; "
+                        "skipped\n", (ULONG)i);
+                continue;
+            }
+            if (!entry->Optional.CipherKeyID_IsPresent) {
+                /* The IGTK lives at index 4 or 5 (802.11-2020 12.7.2, and
+                 * BRCMF_MAX_DEFAULT_KEYS is 6 exactly to hold it). With no
+                 * delivered key id the fallback below would be 0 -- the
+                 * PTK's slot -- and installing it there would tear down the
+                 * data path to protect nothing. */
+                WDI_LOG(DPFLTR_WARNING_LEVEL,
+                        "cipher key %lu is a BIP blob with no key id; "
+                        "skipped rather than clobbering index 0\n", (ULONG)i);
+                continue;
+            }
+            keyData = (const uint8_t *)entry->BIPKey.pElements;
+            keyLength = (size_t)entry->BIPKey.ElementCount;
+        } else {
             WDI_LOG(DPFLTR_WARNING_LEVEL,
-                    "cipher key %lu carries no CCMP blob; only CCMP keys are "
-                    "programmed by this driver\n", (ULONG)i);
+                    "cipher key %lu carries no CCMP or BIP blob; only CCMP "
+                    "data keys and the BIP-CMAC-128 IGTK are programmed by "
+                    "this driver\n", (ULONG)i);
             continue;
         }
-        keyData = (const uint8_t *)entry->CCMPKey.pElements;
-        keyLength = (size_t)entry->CCMPKey.ElementCount;
 
         /* WDI_CIPHER_KEY_TYPE_INFO_CONTAINER is a typedef of
          * WDI_CIPHER_KEY_TYPE_STRUCT (TlvGenerated_.hpp:4150), whose member
-         * is KeyType (:1749). */
+         * is KeyType (:1749). PAIRWISE maps to the peer-addressed key
+         * convention; GROUP, IGTK (3) and BIGTK (4) all take the group
+         * convention (ea zero, BRCMF_PRIMARY_KEY) -- for the IGTK that is
+         * exactly what the reference's mac_addr==NULL add_key produces. */
         kind = (entry->CipherKeyTypeInfo.KeyType ==
                 WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY)
                    ? APPLE_BCM_WIFI_KEY_PAIRWISE
@@ -1850,6 +2029,69 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         { DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE },
         { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP },
     };
+    /*
+     * 802.11w (0.99.0.0; RE-ENABLED 0.101.0.0) -- THE TRANSITION-AP GATE.
+     *
+     * ROOT CAUSE, proven from the shipping wificx.sys (26100.4202) itself,
+     * not inferred: the connect candidate is chosen INSIDE WiFiCx by
+     * CBSSListManager::FindMatchingBSSEntriesForConnect ->
+     * CBSSEntry::IsMatchingBssEntryForConnect. That is the function whose
+     * empty result makes the connect job (CConnectJob::PickCandidates ->
+     * CheckAndUpdateCandidates) issue a couple of directed WDI_TASK_SCANs,
+     * then WDI_ABORT_TASK, and NEVER generate WDI_TASK_CONNECT -- exactly the
+     * ledger we see. Its cipher leg is CBSSEntry::IsMatchingCipherAlgorithms-
+     * ForConnect, and it enforces (disassembly @ wificx+0x7835b):
+     *
+     *     grpMgmt = bssEntry->GroupMgmtCipher;   // CBSSEntry+0xB0
+     *     if (grpMgmt != 0 && grpMgmt not in criteria.CipherList) return NO_MATCH;
+     *
+     * CBSSEntry::SetRsnAkmsAndCiphers (@ wificx+0x7B404) writes +0xB0 =
+     * Dot11ConvertCipherSuite(RSNE group-mgmt suite) UNCONDITIONALLY whenever
+     * the beacon RSNE carries a group-management cipher -- i.e. for every
+     * MFP-capable AP, adapter MFP support notwithstanding. "Welcome 89" is
+     * MFPC with BIP group-mgmt, so its entry always has +0xB0 = BIP. The
+     * connect criteria's cipher list only gains BIP when the profile is
+     * MFP-aware, and the profile is MFP-aware only when THIS station
+     * advertises MFP. With MFPCapable=0 / no multicast-mgmt pair (the 0.100
+     * revert), BIP is never in the criteria, the group-mgmt leg fails for
+     * *every* PMF-capable AP, and the BSS is judged un-associable -> "the
+     * specific network is not available" (event 8002, RSSI 255). This is why
+     * a modern Intel/Qualcomm adapter -- which all advertise MFP+BIP --
+     * connects to this same AP and this driver did not. (The freshness leg of
+     * the same matcher compares the host's own CSystem::get_CurrentTime
+     * receive-stamp, NOT the driver's WDI_TLV_BSS_ENTRY_AGE_INFO, because the
+     * host owns the BSS list; a missing age TLV therefore does not gate the
+     * connect. The GCMP-128 shown in event 11000 is the profile's nominal top
+     * cipher and is cosmetic: the matcher only requires the BSS's OWN ciphers
+     * to be a subset of the criteria, so an extra unsupported GCMP in the
+     * criteria never rejects a CCMP BSS.)
+     *
+     * The truth to tell: brcmfmac has driven 802.11w on this firmware family
+     * for years (BRCMF_FEAT_MFP; the "mfp" iovar + "bip" suite write in
+     * brcmf_set_key_mgmt, cfg80211.c:1965-2022; the IGTK as a wsec_key at
+     * index 4/5, cfg80211.c WLAN_CIPHER_SUITE_AES_CMAC -> CRYPTO_ALGO_AES_CCM),
+     * and every piece is wired here: the connect path derives mfp/bip and
+     * WdiHandleAddCipherKeys() programs the BIP IGTK. The pair {RSNA_PSK, BIP}
+     * mirrors the legacy native-802.11 pInfraSupportedMcastMgmtAlgoPairs
+     * contract (windot11.h:1934), which is what
+     * WDI_TLV_MULTICAST_MGMT_ALGORITHM_LIST (0x15) carries for a station
+     * (WiFiCxModel.xml StationAttributesContainer). The AP makes MFP OPTIONAL
+     * (RSN cap 0x0080 = MFPC, not MFPR), so advertising MFP-capable keeps a
+     * plain WPA2-PSK/CCMP association -- MFP negotiates to CAPABLE, exactly as
+     * macOS/brcmfmac do -- while satisfying the group-mgmt-cipher match.
+     */
+    static DOT11_AUTH_CIPHER_PAIR multicastMgmtAlgorithms[] = {
+        { DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_BIP },
+    };
+    /* The AKM selectors this station actually implements, in the RSNE's own
+     * 00-0F-AC:type encoding (windot11.h:100-134 AKM_FROM_TYPE). Only PSK:
+     * SAE would need the WDI SAE exchange this driver does not implement,
+     * and 802.1X needs an authenticator port it does not have. Published so
+     * a 26100-era WlanSvc that matches on AKMs sees the same truth the
+     * auth/cipher pairs state. */
+    static RSNA_AKM_SUITE akmSuites[] = {
+        rsna_akm_psk,
+    };
     WIFI_DEVICE_CAPABILITIES deviceCapabilities;
     WIFI_STATION_CAPABILITIES stationCapabilities;
     NTSTATUS status;
@@ -1886,9 +2128,20 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     stationCapabilities.DesiredSSIDListSize = 1;
     stationCapabilities.PrivacyExemptionListSize = 0;
     stationCapabilities.KeyMappingTableSize = 4;
-    stationCapabilities.DefaultKeyTableSize = 4;
+    /* 6, not 4: the wsec_key table really has six slots
+     * (BRCMF_MAX_DEFAULT_KEYS, cfg80211.h:90) and 802.11w parks the IGTK at
+     * index 4 or 5. Declaring 4 invites the stack to believe the IGTK has
+     * nowhere to live. */
+    stationCapabilities.DefaultKeyTableSize = APPLE_BCM_WIFI_MAX_DEFAULT_KEYS;
     stationCapabilities.WEPKeyValueMaxLength = 0;
-    stationCapabilities.MFPCapable = 0;
+    /* 1 (RE-ENABLED 0.101.0.0, reverting the 0.100 MFPCapable=0). See the
+     * transition-AP-gate note above: WiFiCx's own connect matcher requires the
+     * AP's BIP group-management cipher to be in the connect criteria, and that
+     * only happens when this station advertises MFP. MFPCapable=0 made the
+     * group-mgmt leg fail for every PMF-capable AP, which is the "not
+     * available" no-CONNECT symptom. The earlier "GCMP prepend" theory that
+     * motivated the revert is disproved by the matcher's subset semantics. */
+    stationCapabilities.MFPCapable = 1;
     stationCapabilities.AutoPowerSaveMode = FALSE;
     /* FALSE: the host keeps the BSS list, because this driver forwards every
      * escan result straight through and caches nothing. */
@@ -1901,6 +2154,16 @@ WdiPublishCapabilities(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     stationCapabilities.NumSupportedMulticastDataAlgorithms =
         RTL_NUMBER_OF(multicastAlgorithms);
     stationCapabilities.MulticastDataAlgorithmsList = multicastAlgorithms;
+    /* Advertise the {RSNA_PSK, BIP} multicast-management pair (RE-ENABLED
+     * 0.101.0.0). This is the half that puts BIP into WiFiCx's connect
+     * criteria cipher list so IsMatchingCipherAlgorithmsForConnect's mandatory
+     * group-mgmt-cipher leg is satisfied for a PMF-capable AP. Without it the
+     * candidate is rejected before any WDI_TASK_CONNECT is generated. */
+    stationCapabilities.NumSupportedMulticastMgmtAlgorithms =
+        RTL_NUMBER_OF(multicastMgmtAlgorithms);
+    stationCapabilities.MulticastMgmtAlgorithmsList = multicastMgmtAlgorithms;
+    stationCapabilities.NumAkmsSupported = RTL_NUMBER_OF(akmSuites);
+    stationCapabilities.AkmsList = akmSuites;
     status = WifiDeviceSetStationCapabilities(Context->Device,
                                               &stationCapabilities);
     Context->StartTelemetry.station_caps_status = (int32_t)status;

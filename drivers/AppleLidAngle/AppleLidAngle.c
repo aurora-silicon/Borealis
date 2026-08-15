@@ -226,6 +226,16 @@ static VOID AppleLidAngleReadSettings(PNTASI_LAS_ADAPTER Adapter)
                                         (ULONG)NTASI_AOP_BOOT_POLICY_AUTO, 0u, 3u);
     Adapter->BootPolicy = (enum ntasi_aop_boot_policy)policy;
 
+    /*
+     * DANGER GATE.  Programming the aop_dart and cold-booting the AOP disrupts
+     * the AOP -- a SHARED coprocessor that also backs keyboard/trackpad input --
+     * so it must NEVER run unbidden on a live desktop.  Off by default; a
+     * deliberate test sets EnableAopBringup=1 (and expects input to drop until
+     * the next reboot).
+     */
+    Adapter->AopBringupEnabled =
+        AppleLidAngleReadParameter(device, L"EnableAopBringup", 0u, 0u, 1u) != 0;
+
     ntasi_las_scale_default(&scale);
     scale.numerator = (int32_t)AppleLidAngleReadParameter(
         device, L"ScaleNumerator", (ULONG)scale.numerator, 0u, 1000000u);

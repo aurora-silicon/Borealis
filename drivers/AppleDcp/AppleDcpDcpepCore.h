@@ -400,9 +400,36 @@ int asi_dcpep_cb_parse(const uint8_t *chan_buf, size_t chan_buf_len, uint32_t of
 #define ASI_DCPEP_BACKLIGHT_DEFAULT_DAC UINT32_C(0x58F058D0)
 #define ASI_DCPEP_BACKLIGHT_POWER_ON 0x40u
 
+/* swap_enabled/swap_completed are a per-slot bitmask, not a magic constant.
+ *
+ * Asahi (iomfb_template.c:1302-1333) uses IOMFB_SET_BACKGROUND|0x7 with
+ * bg_color 0xFF000000 EXACTLY ONCE, as the startup clear of all four surfaces
+ * ("The boot framebuffer in surface 0 sticks around").  A steady-state flip
+ * instead sets BIT(slot) for the one live slot.  Sending the startup-clear
+ * pattern on every present names slots 0/1/2 as enabled while supplying only
+ * one surface and marking the other two null -- DCP acks the A408 and then
+ * never completes the swap, which is exactly the submitted=1 completed=0
+ * signature we measured on 0.1.316.
+ *
+ * The slot is not free either.  Asahi computes l = MAX_BLEND_SURFACES - zpos
+ * with MAX_BLEND_SURFACES == 2, so a single unblended plane lands in slot 2,
+ * and the comment above it is explicit: "Despite having 4 surfaces, we can
+ * only blend two. Surface 0 is also unusable on some machines, so ignore it." */
+#define ASI_DCPEP_SWAP_SET_BACKGROUND UINT32_C(0x80000000)
+#define ASI_DCPEP_SWAP_STARTUP_CLEAR_MASK UINT32_C(0x7)
+#define ASI_DCPEP_SWAP_MAX_BLEND_SURFACES 2u
+/* zpos 0 -> MAX_BLEND_SURFACES - 0. */
+#define ASI_DCPEP_SWAP_PRIMARY_SLOT ASI_DCPEP_SWAP_MAX_BLEND_SURFACES
+
 struct asi_dcpep_swap_submit_v13_5 {
     uint32_t swap_id;
     uint32_t surface_id;
+    /* Which of the four surface slots carries the scanout.  Slot 0 is
+     * unusable on some machines; use ASI_DCPEP_SWAP_PRIMARY_SLOT. */
+    uint32_t surface_slot;
+    /* Set on the first swap after takeover only.  Adds the background clear
+     * to swap_enabled so the inherited surface 0 framebuffer stops sticking. */
+    bool clear_surfaces;
     uint64_t surface_iova;
     uint32_t width;
     uint32_t height;

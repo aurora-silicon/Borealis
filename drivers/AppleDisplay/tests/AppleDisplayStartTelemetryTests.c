@@ -15,9 +15,9 @@ static void check(int condition, const char *what)
 
 int main(void)
 {
-    check(APPLE_DISPLAY_START_TELEMETRY_VERSION == 5u,
-          "v5 identity accompanies the appended dcpep transcript");
-    check(sizeof(struct apple_display_start_telemetry_v1) == 232u,
+    check(APPLE_DISPLAY_START_TELEMETRY_VERSION == 6u,
+          "v6 identity accompanies the appended IOMFB client record");
+    check(sizeof(struct apple_display_start_telemetry_v1) == 264u,
           "fixed record size");
     check(offsetof(struct apple_display_start_telemetry_v1, terminal_status) ==
               24u,
@@ -55,9 +55,23 @@ int main(void)
           "v5 first endpoint word follows SetShmem");
     check(offsetof(struct apple_display_start_telemetry_v1,
                    dcpep_init_ignored_count) == 228u,
-          "v5 ignored-message count closes the record");
+          "v5 ignored-message count keeps its position");
     check(APPLE_DISPLAY_DCPEP_CORE_NOT_ATTEMPTED == INT32_C(0x7fffffff),
           "not-attempted core status has an unambiguous sentinel");
+    check(offsetof(struct apple_display_start_telemetry_v1,
+                   dcp_client_mode) == 232u,
+          "v6 client mode appended after the v5 prefix");
+    check(offsetof(struct apple_display_start_telemetry_v1,
+                   iomfb_client_open) == 236u,
+          "v6 achieved-mode flag follows the selected mode");
+    check(offsetof(struct apple_display_start_telemetry_v1,
+                   iomfb_open_status) == 240u,
+          "v6 open status follows the flags");
+    check(offsetof(struct apple_display_start_telemetry_v1,
+                   iomfb_last_unknown_id) == 260u,
+          "v6 first-stranger id closes the record");
+    check(APPLE_DISPLAY_IOMFB_OPEN_NOT_ATTEMPTED == INT32_C(0x7fffffff),
+          "not-attempted IOMFB open has an unambiguous sentinel");
     check(APPLE_DISPLAY_START_SOURCE_RETAINED_DART == 2,
           "source numbering");
     puts("apple-display-start-telemetry: fixed registry ABI passed");

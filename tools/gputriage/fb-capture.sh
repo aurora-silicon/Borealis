@@ -41,7 +41,15 @@ else:
     c = collections.Counter()
     for off in range(0, len(data)-4, 4*997):
         c[data[off:off+4]] += 1
-    print("verdict : buffer HAS content -- the present path is delivering.")
+    print("verdict : buffer HAS content.")
+    print("          !! THIS IS THE INHERITED FRAMEBUFFER, NOT NECESSARILY THE PANEL.")
+    print("          Under AGXW_DISPLAY_SCANOUT_DIRECT_V3 (mode=2) DCP scans out the")
+    print("          WDDM primary instead, so this buffer holds stale pre-takeover")
+    print("          content and proves NOTHING about what is on screen. It is ground")
+    print("          truth ONLY on the DIAGNOSTIC_CPU path (mode=1).")
+    print("          Check first:  tools/gputriage/agx-probe.sh | grep DISPLAY_SCANOUT")
+    print("          For the flip path use CDD_VA_CONTENT byte_or / nonzero_pages,")
+    print("          which measures the surface the compositor actually wrote.")
     print("          A black panel now implicates DCP scanout/geometry or backlight.")
     print("top pixels (BGRA):")
     for px,n in c.most_common(5):

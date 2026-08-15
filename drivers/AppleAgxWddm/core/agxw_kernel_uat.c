@@ -191,17 +191,35 @@ int agxw_kernel_uat_resolve_cpu_span(
     size_t size, uint64_t *cpu_cookie)
 {
     uint32_t index;
+    uint32_t seen = 0u;
 
     if (cpu_cookie != NULL)
         *cpu_cookie = 0u;
     if (mapper == NULL || cpu_cookie == NULL || size == 0u ||
         (uint64_t)size > UINT64_MAX - physical_address)
         return AGXW_KERNEL_UAT_ERR_ARGUMENT;
-    for (index = 0u; index < AGXW_KERNEL_UAT_MAX_TABLES; index++) {
+    /* Bounded by populated entries, not by the array capacity.
+     *
+     * This is on the display copy's per-page path, where the payload lookups
+     * are guaranteed to MISS -- a DMA data page is in no kernel table -- so
+     * every one of them used to walk all 256 slots to prove a negative. At
+     * 1450 pages a frame that is ~370k iterations of pure waste per present,
+     * on the same thread that holds the adapter-wide DeviceLock.
+     *
+     * Counting entries rather than breaking at table_count is deliberate:
+     * agxw_kernel_uat_release_table decrements table_count while clearing
+     * in_use in place, so live entries can sit above the count and a plain
+     * break would silently stop finding them. */
+    for (index = 0u;
+         index < AGXW_KERNEL_UAT_MAX_TABLES && seen < mapper->table_count;
+         index++) {
         const struct agxw_kernel_uat_table *table = &mapper->tables[index];
         uint64_t offset;
 
-        if (table->in_use == 0u || table->page.cpu_cookie == 0u ||
+        if (table->in_use == 0u)
+            continue;
+        seen++;
+        if (table->page.cpu_cookie == 0u ||
             physical_address < table->page.physical_address)
             continue;
         offset = physical_address - table->page.physical_address;

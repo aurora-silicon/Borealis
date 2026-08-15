@@ -177,6 +177,44 @@ static void test_resource_ownership(void)
           "resource allocation-count mismatch is rejected");
 }
 
+static void test_scanout_donor_adoption(void)
+{
+    struct agxw_resource_private resource = make_resource();
+    struct agxw_alloc_private allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR);
+    struct agxw_allocation_plan p;
+
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK,
+          "scanout donor allocation is accepted");
+    check(p.scanout_donor == 1 && p.adopt_content == 0,
+          "donor identity is carried into the plan");
+    check(p.cached == 0 && p.shareable == 1 && p.primary == 0,
+          "donor stays the write-combined shareable non-primary class");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                            AGXW_ALLOC_ADOPT_EXISTING);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK,
+          "adopting primary allocation is accepted");
+    check(p.adopt_content == 1 && p.scanout_donor == 0 && p.primary == 1,
+          "adoption identity is carried into the plan");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_ADOPT_EXISTING);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_INVALID,
+          "a non-primary adopter fails before the WDDM boundary");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE |
+                            AGXW_ALLOC_SCANOUT_DONOR);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_INVALID,
+          "a cached scanout donor fails before the WDDM boundary");
+}
+
 static void test_malformed_requests(void)
 {
     struct agxw_alloc_private allocation = make_allocation(AGXW_PAGE_SIZE, 0);
@@ -219,6 +257,7 @@ int main(void)
     test_vulkan_bo();
     test_allocation_policy();
     test_resource_ownership();
+    test_scanout_donor_adoption();
     test_malformed_requests();
 
     printf("agxw-memory: OK (%d checks)\n", g_checks);

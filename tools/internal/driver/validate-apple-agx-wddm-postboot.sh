@@ -7,7 +7,7 @@ script_dir=${0:A:h}
 project_dir=${script_dir:h:h:h}
 program=${0:t}
 parser=$script_dir/parse-apple-agx-wddm-postboot.py
-expected_version=0.1.315.0
+expected_version=0.1.325.0
 timeout_seconds=60
 out_dir=
 memory_probe=
@@ -18,7 +18,7 @@ vulkan_probe=
 usage() {
     print -u2 "usage: $program --memory-probe TARGET.exe --qdc-probe TARGET.exe"
     print -u2 "          --d3d11-probe TARGET.exe --vulkan-probe TARGET.exe"
-    print -u2 "          [--expected-version 0.1.315.0] [--timeout-seconds 60]"
+    print -u2 "          [--expected-version 0.1.325.0] [--timeout-seconds 60]"
     print -u2 "          [--out-dir HOST_DIRECTORY]"
     print -u2 ""
     print -u2 "All executable paths are existing absolute paths on Windows."

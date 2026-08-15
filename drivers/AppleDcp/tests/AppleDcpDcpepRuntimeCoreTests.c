@@ -46,6 +46,12 @@ struct fake_mailbox {
 static void enqueue(struct fake_mailbox *fake, uint8_t endpoint,
                     uint64_t payload)
 {
+    /* The queue is an append log; recycle it once fully drained so a
+     * long-running chatty-peer test cannot exhaust the fixed capacity. */
+    if (fake->incoming_head == fake->incoming_count) {
+        fake->incoming_head = 0;
+        fake->incoming_count = 0;
+    }
     check(fake->incoming_count < MESSAGE_CAPACITY, "incoming queue capacity");
     fake->incoming[fake->incoming_count++] = (struct ntasi_asc_message){
         .payload = payload,
@@ -219,6 +225,16 @@ struct observer {
     uint64_t now_us;
     uint32_t pump_count;
     uint32_t init_after_pumps;
+    /* Chatty-peer simulation: every Nth pump enqueues an ignorable
+     * endpoint-0x37 word (unmodelled context, non-ack), the traffic shape
+     * that resets a progress-watchdog quiet counter forever. */
+    uint32_t chatter_every_pumps;
+    /* Nested-call exercise: when set, a D120 callback issues this runtime a
+     * synchronous call from inside the handler (the boot_1 shape). */
+    struct asi_dcp_dcpep_runtime *nested_runtime;
+    uint32_t nested_calls;
+    int nested_status;
+    uint8_t nested_reply[4];
 };
 
 static int observe(void *opaque, const char tag[4], const uint8_t *input,
@@ -229,6 +245,21 @@ static int observe(void *opaque, const char tag[4], const uint8_t *input,
     o->calls++;
     memcpy(o->tag, tag, 4);
     o->in_len = input_len;
+    if (o->nested_runtime != NULL && memcmp(tag, "D120", 4) == 0) {
+        /* boot_1: issue a nested AP call before this callback is
+         * acknowledged, exactly as Asahi's dcpep_cb_boot_1 does
+         * (iomfb_template.c:651-656) and m1n1's start_hardware_boot
+         * (manager.py). */
+        o->nested_calls++;
+        o->nested_status = asi_dcp_dcpep_runtime_call(
+            o->nested_runtime, "A373", NULL, 0, sizeof(o->nested_reply),
+            o->nested_reply, sizeof(o->nested_reply));
+        if (output != NULL && output_len != 0 &&
+            o->nested_status == ASI_DCP_DCPEP_RUNTIME_OK) {
+            output[0] = 1; /* boot_1 replies true after the chain */
+        }
+        return o->nested_status == ASI_DCP_DCPEP_RUNTIME_OK ? 0 : -1;
+    }
     if (memcmp(tag, ASI_DCPEP_CB_SWAP_COMPLETE_TAG, 4) == 0) {
         struct asi_dcpep_swap_complete sc;
 
@@ -271,6 +302,11 @@ static int fixture_pump(void *opaque)
         observer->pump_count == observer->init_after_pumps) {
         enqueue(observer->fake, ASI_DCPEP_ENDPOINT,
                 asi_dcpep_msg_init_complete());
+    }
+    if (observer->chatter_every_pumps != 0 &&
+        observer->pump_count % observer->chatter_every_pumps == 0) {
+        enqueue(observer->fake, ASI_DCPEP_ENDPOINT,
+                asi_dcpep_msg(ASI_DCPEP_CTX_CMD, false, 0, 0));
     }
     return 0;
 }
@@ -390,6 +426,17 @@ static void test_inplace_input_builder(void)
     fixture_stop(&f);
 }
 
+/*
+ * Nested synchronous call from inside a callback handler: the D120 boot_1
+ * shape.  While A401 is outstanding, DCP raises D120; the handler issues
+ * A373 as a NESTED call, which must go out on the CB context, stacked in the
+ * CMD buffer directly behind A401's packet (m1n1 manager.py:55-59 +
+ * dcpep.py:62-75; Asahi iomfb.c:96-107, 159-197).  The nested ACK completes
+ * the inner call first, then D120 is acknowledged, then A401's own ACK
+ * completes the outer call, and the stacking cursor returns to zero.
+ */
+static void test_nested_call_from_callback(void);
+
 /* Write a DCP->AP callback into a channel and return the Msg word that
  * announces it. */
 static uint64_t place_callback(struct fixture *f, uint8_t ctx,
@@ -414,6 +461,75 @@ static uint64_t place_callback(struct fixture *f, uint8_t ctx,
 }
 
 /* ---- Tests ---- */
+
+static void test_nested_call_from_callback(void)
+{
+    struct fixture f;
+    uint8_t response[4];
+    uint64_t cb_message;
+    unsigned int base;
+    char tag[4];
+    uint32_t in_len;
+    uint32_t out_len;
+    uint8_t ctx;
+    bool ack;
+    uint16_t msg_off;
+    uint32_t msg_len;
+
+    fixture_start(&f, 1);
+    f.observer.nested_runtime = &f.dcpep;
+
+    /* D120 boot_1: no input, a 4-byte (padded bool) reply region.  The
+     * nested A373's ACK arrives before the outer A401's ACK -- the strict
+     * LIFO order DCP produces because A401's processing blocks on D120. */
+    cb_message = place_callback(&f, ASI_DCPEP_CTX_CB, ASI_DCPEP_CH_CB_BASE,
+                                0x40, "D120", NULL, 0, 4);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, cb_message);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0));
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+
+    base = f.fake.outgoing_count;
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A401", NULL, 0,
+                                     sizeof(response), response,
+                                     sizeof(response)) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "outer call completes across a nested-call callback");
+    check(f.observer.nested_calls == 1 &&
+              f.observer.nested_status == ASI_DCP_DCPEP_RUNTIME_OK,
+          "nested call ran once and succeeded");
+    check(f.dcpep.call_pending == 0 && f.dcpep.in_callback == 0,
+          "depth counters return to zero");
+    check(f.dcpep.command_offset == 0,
+          "stacking cursor restored after the outer call retires");
+
+    /* Outgoing order: A401 Msg, nested A373 Msg, D120 ACK. */
+    check(f.fake.outgoing_count == base + 3,
+          "three mailbox messages: outer call, nested call, callback ack");
+    check(asi_dcpep_msg_parse(f.fake.outgoing[base].payload, &ctx, &ack,
+                              &msg_off, &msg_len) == ASI_DCPEP_OK &&
+              ctx == ASI_DCPEP_CTX_CMD && !ack && msg_off == 0,
+          "outer call uses CTX_CMD at offset 0");
+    check(asi_dcpep_msg_parse(f.fake.outgoing[base + 1].payload, &ctx, &ack,
+                              &msg_off, &msg_len) == ASI_DCPEP_OK &&
+              ctx == ASI_DCPEP_CTX_CB && !ack && msg_off == 0x40,
+          "nested call uses CTX_CB, stacked one stride behind the outer");
+    check(f.fake.outgoing[base + 2].payload ==
+              asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0),
+          "D120 acknowledged only after the nested call completed");
+
+    /* The nested packet really is in the CMD buffer at the stacked offset. */
+    check(asi_dcpep_call_hdr_parse(f.shmem + ASI_DCPEP_CH_CMD_BASE + 0x40,
+                                   tag, &in_len, &out_len) == ASI_DCPEP_OK &&
+              memcmp(tag, "A373", 4) == 0 && in_len == 0 && out_len == 4,
+          "nested A373 header written behind A401's packet");
+    /* boot_1's reply region carries the true the handler wrote. */
+    check(f.shmem[ASI_DCPEP_CH_CB_BASE + 0x40 + ASI_DCPEP_CALL_HDR_SIZE] ==
+              1,
+          "D120 reply is true after the nested chain");
+    fixture_stop(&f);
+}
 
 /*
  * The headline case: a D589 swap-complete lands on the CB channel while an
@@ -895,6 +1011,153 @@ static void test_unmodelled_context_during_call_is_ignored(void)
     fixture_stop(&f);
 }
 
+#if AGXW_ENABLE_IOMFB_CLIENT
+/*
+ * THE BOOT-HANG REGRESSION.  A peer that never quite goes silent resets the
+ * IOMFB progress-watchdog quiet counter forever, and each poll's "100 us"
+ * pump really lasts a full scheduler tick on Windows, so the poll-count
+ * budgets compounded into hours of PnP-blocking sleep on hardware (driver
+ * 0.1.321: knob=1 never finished booting, all CPUs idle).  The absolute
+ * wall-clock deadline is the fix: armed once for the whole bring-up, checked
+ * on every wait iteration, message or silence, so NOTHING the peer sends or
+ * withholds can extend the chain past it.
+ */
+static void test_call_deadline_walls_off_chatty_peer(void)
+{
+    struct fixture f;
+    uint8_t response[4];
+    uint64_t armed_deadline;
+
+    fixture_start(&f, 1);
+    f.observer.chatter_every_pumps = 1; /* never a quiet stretch */
+    f.dcpep.call_quiet_poll_limit = 100; /* IOMFB-style progress watchdog */
+    armed_deadline = f.observer.now_us + 1500u;
+    f.dcpep.call_deadline_us = armed_deadline;
+
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A401", NULL, 0,
+                                     sizeof(response), response,
+                                     sizeof(response)) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT,
+          "deadline expires a call the chatty peer would keep alive");
+    check(f.observer.now_us <= armed_deadline + ASI_DCP_DCPEP_WAIT_INTERVAL_US,
+          "the wall clock, not any poll count, ended the wait");
+    check(f.dcpep.deadline_abandoned_calls == 1,
+          "deadline abandonment is counted");
+    check(f.dcpep.channel_dirty == 1 && f.dcpep.call_pending == 0,
+          "abandoned un-ACKed packet marks the channel dirty");
+
+    /* A late ACK of the abandoned packet must never complete a NEWER call
+     * with the wrong output: the dirty channel refuses new calls... */
+    f.dcpep.call_deadline_us = 0;
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A407", NULL, 0,
+                                     sizeof(response), response,
+                                     sizeof(response)) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_STATE,
+          "dirty channel refuses new calls for the rest of the epoch");
+    /* ...while inbound servicing continues, so DCP is never left waiting on
+     * an un-ACKed callback (the fail-inert contract). */
+    {
+        unsigned int base = f.fake.outgoing_count;
+        uint64_t cb_word = place_callback(&f, ASI_DCPEP_CTX_CB,
+                                          ASI_DCPEP_CH_CB_BASE, 0, "D209",
+                                          NULL, 0, 8);
+
+        check(asi_dcp_dcpep_runtime_dispatch(&f.dcpep, cb_word) ==
+                  ASI_DCP_DCPEP_RUNTIME_OK,
+              "callbacks are still serviced after the deadline abandonment");
+        check(f.fake.outgoing_count == base + 1 &&
+                  f.fake.outgoing[base].payload ==
+                      asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0),
+              "the serviced callback is acknowledged");
+    }
+    fixture_stop(&f);
+}
+
+/*
+ * Knob=0 (IBOOT) semantics pin: without the quiet-poll override, the wait
+ * keeps its original ABSOLUTE budget -- rtkit->poll_limit loop iterations
+ * total, messages included, no reset, no 50x ceiling.  The proven A407/A408
+ * path must not get slower or flakier because IOMFB grew a progress
+ * watchdog: before this pin, the chatty peer below stretched the 256-poll
+ * budget to 12800 iterations.
+ */
+static void test_default_budget_is_not_extended_by_traffic(void)
+{
+    struct fixture f;
+    uint8_t response[4];
+
+    fixture_start(&f, 1);
+    f.observer.chatter_every_pumps = 1;
+
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A407", NULL, 0,
+                                     sizeof(response), response,
+                                     sizeof(response)) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT,
+          "an unanswered default call still times out under traffic");
+    check(f.observer.pump_count <= 256,
+          "traffic does not extend the absolute default budget");
+    check(f.dcpep.channel_dirty == 0 && f.dcpep.deadline_abandoned_calls == 0,
+          "a plain poll-budget timeout does not poison the channel");
+    check(f.dcpep.call_pending == 0, "failed call retires its slot");
+    fixture_stop(&f);
+}
+
+/* With the override armed but no deadline, the 50x absolute ceiling is what
+ * guarantees termination against a peer that never stops talking. */
+static void test_override_ceiling_terminates_chatty_call(void)
+{
+    struct fixture f;
+    uint8_t response[4];
+
+    fixture_start(&f, 1);
+    f.observer.chatter_every_pumps = 1;
+    f.dcpep.call_quiet_poll_limit = 4; /* ceiling = 4 * 50 iterations */
+
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A401", NULL, 0,
+                                     sizeof(response), response,
+                                     sizeof(response)) ==
+              ASI_DCP_DCPEP_RUNTIME_ERR_TIMEOUT,
+          "ceiling times out a call the quiet counter never would");
+    check(f.observer.pump_count <= 101,
+          "ceiling bounds total iterations at quiet_limit * 50");
+    check(f.dcpep.channel_dirty == 0,
+          "the ceiling is not a deadline abandonment");
+    fixture_stop(&f);
+}
+
+/* The dispatch entry: one already-received word, serviced while no call is
+ * outstanding -- what the platform's shared iboot pump feeds it. */
+static void test_dispatch_services_word_without_call(void)
+{
+    struct fixture f;
+    uint64_t cb_word;
+    unsigned int base;
+
+    fixture_start(&f, 1);
+    cb_word = place_callback(&f, ASI_DCPEP_CTX_CB, ASI_DCPEP_CH_CB_BASE,
+                             0x40, "D576", NULL, 0, 0);
+    base = f.fake.outgoing_count;
+    check(asi_dcp_dcpep_runtime_dispatch(&f.dcpep, cb_word) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "dispatch services a hotplug-class callback");
+    check(f.observer.calls == 1 && memcmp(f.observer.tag, "D576", 4) == 0,
+          "dispatch delivered the callback to the handler");
+    check(f.fake.outgoing_count == base + 1 &&
+              f.fake.outgoing[base].payload ==
+                  asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0),
+          "dispatch acknowledged on the arrival context");
+    /* A stale ACK names no outstanding packet: ignore-and-log, never
+     * complete anything with it. */
+    check(asi_dcp_dcpep_runtime_dispatch(
+              &f.dcpep, asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0)) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "a stale ACK through dispatch is ignorable");
+    check(f.dcpep.unrecognised_messages == 1,
+          "the ignored stale ACK is counted");
+    fixture_stop(&f);
+}
+#endif /* AGXW_ENABLE_IOMFB_CLIENT */
+
 int main(void)
 {
     test_delayed_init_complete_uses_elapsed_deadline();
@@ -906,6 +1169,7 @@ int main(void)
     test_swap_complete_interleaved_with_call();
     test_swap_complete_after_call_is_polled();
     test_inplace_input_builder();
+    test_nested_call_from_callback();
     test_foreign_endpoint_is_ignored_not_fatal();
     test_unmodelled_context_during_call_is_ignored();
     test_unmodelled_callback_is_still_acknowledged();
@@ -913,6 +1177,12 @@ int main(void)
     test_oob_callback_routing();
     test_callback_before_init_complete();
     test_malformed_callback_fails_the_call();
+#if AGXW_ENABLE_IOMFB_CLIENT
+    test_call_deadline_walls_off_chatty_peer();
+    test_default_budget_is_not_extended_by_traffic();
+    test_override_ceiling_terminates_chatty_call();
+    test_dispatch_services_word_without_call();
+#endif
 
     printf("apple-dcp-dcpep-runtime: interleaved callback dispatch passed\n");
     return 0;

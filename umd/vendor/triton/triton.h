@@ -306,6 +306,14 @@ typedef struct TRITON_RESOURCE {
     BOOL                   IsLinearScanout;
     SIZE_T                 ScanoutRowPitch;
 
+    /* TRUE when hKMAllocation was created with AGXW_ALLOC_ADOPT_EXISTING:
+     * pResource is the Honeykrisp donor image whose physical pages the KMD
+     * scans out for this primary (agxw_contract.h bits 7/8).  The runtime
+     * allocation must be deallocated BEFORE pResource is released, so the
+     * adopter always dies before its donor; the reverse order would hit the
+     * KMD's fail-closed sever path and permanently blank this primary. */
+    BOOL                   UsesAdoptedScanout;
+
     /* Head of the intrusive list of live views wrapping this resource. */
     TRITON_VIEWLINK       *pViewList;
 } TRITON_RESOURCE, *PTRITON_RESOURCE;

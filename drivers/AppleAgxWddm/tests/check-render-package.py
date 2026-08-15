@@ -77,10 +77,14 @@ def main() -> None:
                 line.endswith(",%REG_DWORD%,0") for line in active),
             "machine-wide enabled Vulkan ICD registration is absent")
     checks += 1
-    require("0030 through 0068" in BUILDER and
+    # The production floor is REACHING 0068; a manifest whose range extends
+    # beyond it (0069+) is a superset and must not fail the package.  The
+    # builder therefore extracts the range end and compares numerically.
+    require("0030 through [0-9]{4}" in BUILDER and
+            "honeykrisp_patch_end" in BUILDER and
+            "-lt 68" in BUILDER and
             "HONEYKRISP_RENDER_AB_PACKAGE" in BUILDER and
-            "diagnostic legacy-render A/B" in BUILDER and
-            "if ! grep -Fq '0030 through 0068'" in BUILDER,
+            "diagnostic legacy-render A/B" in BUILDER,
             "package builder neither requires production through-0068 nor "
             "isolates the explicit diagnostic render A/B")
     checks += 1

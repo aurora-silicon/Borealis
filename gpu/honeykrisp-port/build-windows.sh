@@ -85,11 +85,11 @@ case $winsys in
     d3dkmt)
         if [[ $render_ab == legacy-core ]]; then
             out_component=honeykrisp-d3dkmt-legacy-render-ab-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0046, 0050, 0053 through 0056, 0059 through 0068"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0046, 0050, 0053 through 0056, 0059 through 0072"
             build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
         else
             out_component=honeykrisp-d3dkmt-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0068"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0072"
             build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
@@ -396,6 +396,32 @@ if [[ $winsys == d3dkmt ]]; then
     # shared manual-reset event and its cross-thread/stale-signal aliasing.
     (cd "$scratch" && git apply \
         "$port/patches/0068-fix-D3DKMT-CPU-wait-aliasing.patch")
+    # The borrowed local-allocation import (0050) failed 45/45 on hardware
+    # with no driver-side breadcrumb: agx_d3dkmt_fail() is silent. Name the
+    # refusing kernel call and its NTSTATUS -- MakeResident against a
+    # foreign-device allocation is dxgkrnl handle scoping, not a KMD fault.
+    (cd "$scratch" && git apply \
+        "$port/patches/0069-log-borrowed-local-import-refusal.patch")
+    # Shared resources created by the outer D3D runtime or as OS standard
+    # allocations carry runtime/resource blobs this winsys never consumes.
+    # Receive them bounded and unread so D3DKMTShareObjects-minted NT handles
+    # from Aurora's UMD can be opened into Honeykrisp's own device -- the one
+    # cross-device aliasing dxgkrnl permits. The pinned 32-byte AGXW
+    # allocation blob remains the load-bearing validation.
+    (cd "$scratch" && git apply \
+        "$port/patches/0070-open-runtime-labeled-shared-resources.patch")
+    # An opened KM allocation reports its 64 KiB-rounded size while the
+    # importing image's allocationSize is a 16 KiB requirement; Vulkan
+    # ignores allocationSize on imports, so only a SMALLER BO is refused.
+    (cd "$scratch" && git apply \
+        "$port/patches/0071-accept-larger-opened-allocations.patch")
+    # No cross-device import of a bare dxgkrnl allocation exists (tagged
+    # local import refused 242/242; ShareObjects rejects bare allocation
+    # handles).  Mark the Aurora tight-linear scanout image's BO as the KMD
+    # scanout-content donor so the desktop primary created next by the same
+    # process adopts its physical pages inside AppleAgxWddm.
+    (cd "$scratch" && git apply \
+        "$port/patches/0072-mark-Aurora-scanout-donor-BO.patch")
 fi
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {

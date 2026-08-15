@@ -52,6 +52,24 @@
  * tests/AgxwContractTests.c.
  */
 
+/*
+ * Compile-time bisect switch (build with /DAGXW_ENABLE_SCANOUT_ADOPTION=0 to
+ * turn off).  When 0, every INSTRUCTION of the v51 scanout-donor adoption
+ * feature -- the donor-latch helpers, the create/destroy/display-reference
+ * branches, the contract validator clauses, the plan-bit mapping and the
+ * adoption diagnostics -- compiles OUT of the KMD image for the
+ * load-regression bisect.  Data stays: the v51 diagnostics/contract structs,
+ * the AGXW_ALLOC_* flag values and the AGXW_ADAPTER tail fields are
+ * unchanged in both configurations (they are heap/ABI data, contribute no
+ * image bytes a loader could object to, and keeping them pins every
+ * crash-forensics offset and the v51 UMD ABI across all bisect
+ * combinations).  With the switch off, adopt/donor flags are accepted and
+ * IGNORED: creates succeed unlinked, which is the pre-v51 behaviour.
+ */
+#ifndef AGXW_ENABLE_SCANOUT_ADOPTION
+#define AGXW_ENABLE_SCANOUT_ADOPTION 1
+#endif
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -126,7 +144,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 48u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 51u
 
 /* v43 SetRootPageTable decision boundary. The stage is the terminal boundary;
  * detail records its exact first failed predicate. ENTRY_NOT_READY is a
@@ -1108,15 +1126,69 @@ struct agxw_paging_diagnostics {
     uint32_t reserved_v46_tail;
     uint32_t cdd_source_pitch;
     uint32_t cdd_destination_pitch;
+    /* v49: does an AIC line reach this driver at all? Counted before every
+     * guard, so a zero is proof of non-delivery rather than of a filter. */
+    uint32_t isr_entries;
+    uint32_t isr_claims;
+    uint32_t isr_display_claims;
+    uint32_t isr_mailbox_messages;
     /* v47: what the copied source bytes actually contained. */
     uint32_t cdd_va_copy_byte_or;
     uint32_t cdd_va_copy_nonzero_pages;
     uint32_t cdd_va_copy_pages_copied;
     uint32_t cdd_va_copy_first_nonzero_offset;
+    /* v50: DCP client mode.  display_dcp_client_mode is the registry knob as
+     * read at StartDevice (0 iboot / 1 iomfb -- AppleDisplayDcpClientMode);
+     * display_iomfb_client_open reports whether the A401 -> first_client_open
+     * -> is_main_display chain fully succeeded, i.e. whether dcpep D589
+     * delivery is even possible.  mode=1 open=0 alongside an IBOOT_SYNC
+     * completion source is the fail-safe fallback signature. */
+    uint32_t display_dcp_client_mode;
+    uint32_t display_iomfb_client_open;
+    /* v51: scanout-donor adoption (AGXW_ALLOC_SCANOUT_DONOR /
+     * AGXW_ALLOC_ADOPT_EXISTING) plus a bounded sample of the bytes the
+     * display transport is actually scanning out.  The sample is taken at
+     * QUERY time from the physical pages latched by the most recent
+     * successful display page-reference, so `scanout_sample_byte_or != 0`
+     * is direct evidence that the panel's source memory holds pixels --
+     * measured at the exact pages DCP maps, not at any allocation's own
+     * backing.  adopt_last_failure_reason is enum agxw_adopt_failure_reason. */
+    uint32_t adopt_donor_latch_count;
+    uint32_t adopt_donor_latch_overwrites;
+    uint32_t adopt_success_count;
+    uint32_t adopt_failure_count;
+    uint32_t adopt_last_failure_reason;
+    uint32_t adopt_active_count;
+    uint32_t adopt_severed_count;
+    uint32_t adopt_display_references;
+    uint32_t adopt_display_reference_failures;
+    uint32_t adopt_cdd_touch_count;
+    int32_t scanout_sample_status;
+    uint32_t scanout_sample_pages;
+    uint32_t scanout_sample_nonzero_pages;
+    uint32_t scanout_sample_byte_or;
+    uint32_t scanout_sample_adopted;
+    uint32_t scanout_sample_generation;
 };
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 7744,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 7832,
                "sizeof paging_diagnostics");
+
+/* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
+ * diagnostics adopt_last_failure_reason). */
+enum agxw_adopt_failure_reason {
+    AGXW_ADOPT_FAIL_NONE = 0,
+    /* No donor latched for the calling process. */
+    AGXW_ADOPT_FAIL_NO_LATCH = 1,
+    /* A latch existed but its donor allocation is no longer live. */
+    AGXW_ADOPT_FAIL_DONOR_GONE = 2,
+    /* Donor byte size does not equal the adopter's rounded plan size. */
+    AGXW_ADOPT_FAIL_SIZE_MISMATCH = 3,
+    /* Donor already adopted by another primary. */
+    AGXW_ADOPT_FAIL_DONOR_BUSY = 4,
+    /* Donor failed the donor-policy re-check at adopt time. */
+    AGXW_ADOPT_FAIL_DONOR_POLICY = 5
+};
 
 /* J414s / M2 Pro pinned identity values. These are what the miniport reports
  * on this target; they are NOT a filter userspace should hard-code, which is
@@ -1177,14 +1249,54 @@ enum agxw_alloc_flags {
      * Carried as a flag bit because struct agxw_alloc_private is a pinned
      * UMD/KMD blob that must not grow, and the choice is binary: the pitch is
      * either width*4 or its 128-byte round-up. */
-    AGXW_ALLOC_PITCH_ALIGN128 = (1u << 6)
+    AGXW_ALLOC_PITCH_ALIGN128 = (1u << 6),
+    /*
+     * SCANOUT-DONOR ADOPTION (bits 7 and 8).
+     *
+     * Why this exists: a desktop primary must be created through the D3D
+     * runtime's own device (pfnAllocateCb with Flags.Primary), while the only
+     * memory DWM can render into is a Honeykrisp BO owned by DXVK's separate
+     * D3DKMT device.  Every cross-device import of one into the other is
+     * refused by dxgkrnl before the KMD is consulted (MEASURED: tagged local
+     * import 242/242 E_INVALIDARG; D3DKMTShareObjects on a bare allocation
+     * handle 0xc000000d).  So the two allocations are joined INSIDE the KMD
+     * instead: the Honeykrisp BO declares itself a scanout-content donor at
+     * create, the primary created immediately afterwards by the SAME PROCESS
+     * adopts it, and the display path scans the donor's physical pages out
+     * whenever that primary is the VidPn source.  No handle ever crosses a
+     * device boundary.
+     *
+     * AGXW_ALLOC_SCANOUT_DONOR: this allocation offers itself as the content
+     * donor for the next AGXW_ALLOC_ADOPT_EXISTING primary created by the
+     * same process.  The KMD latches (process, allocation, size); the latch
+     * holds ONE pending donor per process and is consumed by exactly one
+     * adoption.  Requires SHAREABLE; WRITEBACK, VM_PRIVATE, NO_CPU_MAP,
+     * PRIMARY, PITCH_ALIGN128 and ADOPT_EXISTING are all refused, keeping the
+     * donor in the exact write-combined, CPU-visible class the display path
+     * has proven.  Only the rebuilt Honeykrisp ICD emits this bit, and only
+     * for the strictly validated Aurora tight-linear scanout image.
+     */
+    AGXW_ALLOC_SCANOUT_DONOR = (1u << 7),
+    /*
+     * AGXW_ALLOC_ADOPT_EXISTING: this primary's DISPLAYED CONTENT is the
+     * donor latched by the current process.  The KMD validates the latch
+     * (same process, donor still live, donor byte size equal to this plan's
+     * 64 KiB-rounded size, donor not already adopted) and links the two; on
+     * ANY mismatch the whole CreateAllocation fails -- a primary backed by
+     * the wrong memory must never exist.  Requires PRIMARY (which already
+     * enforces SHAREABLE and forbids WRITEBACK/VM_PRIVATE/NO_CPU_MAP);
+     * PITCH_ALIGN128 is refused because the adopted scanout contract is the
+     * exact width*4 pitch.  Only the Aurora D3D UMD emits this bit.
+     */
+    AGXW_ALLOC_ADOPT_EXISTING = (1u << 8)
 };
 
 #define AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP (1u << 3)
 
 #define AGXW_ALLOC_FLAGS_ALL                                                  \
     (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE |    \
-     AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY | AGXW_ALLOC_PITCH_ALIGN128)
+     AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY | AGXW_ALLOC_PITCH_ALIGN128 | \
+     AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING)
 
 /* Row stride in bytes for a linear standard surface of this width. */
 static inline uint32_t agxw_alloc_pitch(uint32_t width, uint32_t flags)

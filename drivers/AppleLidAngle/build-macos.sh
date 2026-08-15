@@ -68,6 +68,10 @@ sources=(
     "$driver/../AppleAopAudio/AppleAopBootCore.c"
     "$driver/../AppleRtkit/AppleAscCore.c"
     "$driver/../AppleRtkit/AppleRtkitCore.c"
+    "$driver/../AppleDart/AppleDartCore.c"
+    "$driver/../AppleDart/AppleDartRuntimeCore.c"
+    "$driver/../AppleDart/AppleDartMultiCore.c"
+    "$driver/../AppleDart/AppleDartT8110DomainCore.c"
 )
 objects=()
 for source in $sources; do

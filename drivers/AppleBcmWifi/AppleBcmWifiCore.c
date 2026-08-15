@@ -3278,6 +3278,85 @@ DeriveMfpFromRsnIe(const uint8_t *Ie, size_t IeLength)
     return (int)APPLE_BCM_WIFI_MFP_NONE;
 }
 
+int
+AppleBcmWifiDeriveMfpFromIe(const uint8_t *Ie, size_t IeLength)
+{
+    return DeriveMfpFromRsnIe(Ie, IeLength);
+}
+
+/*
+ * Extracts the RSNE's group management cipher suite -- the 4-byte selector
+ * after the (optional) PMKID list, e.g. 00-0F-AC:6 for BIP-CMAC-128 --
+ * exactly the walk brcmf_set_key_mgmt() performs once mfp is known
+ * (cfg80211.c:2011-2022): skip RSN_CAP_LEN, read the PMKID count, skip
+ * count * 16, and take the next 4 bytes IF they carry the 802.11 RSN OUI
+ * (00-0F-AC). The reference then hands those verbatim bytes to firmware as
+ * the "bip" iovar (brcmf_fil_bsscfg_data_set(ifp, "bip", group_mgmt_cs, 4)),
+ * which is how the chip learns WHICH BIP flavor protects broadcast
+ * management frames. Returns 1 and fills OutSuite, or 0 when the element
+ * ends first or the OUI is foreign (both of which the reference treats as
+ * "no bip write", not an error).
+ */
+static int
+DeriveBipSuiteFromRsnIe(const uint8_t *Ie, size_t IeLength,
+                        uint8_t OutSuite[4])
+{
+    size_t offset;
+    uint16_t count;
+
+    if (Ie == NULL || IeLength < 2u || Ie[0] != 48u /* WLAN_EID_RSN */)
+        return 0;
+    if ((size_t)Ie[1] + 2u > IeLength)
+        return 0;
+    IeLength = (size_t)Ie[1] + 2u;
+
+    /* Header + version + group cipher, then the two counted suite lists --
+     * the same offsets DeriveMfpFromRsnIe() above just validated. */
+    offset = 2u + 2u + 4u;
+    if (offset + 2u > IeLength)
+        return 0;
+    count = (uint16_t)((uint16_t)Ie[offset] |
+                       (uint16_t)((uint16_t)Ie[offset + 1u] << 8));
+    offset += 2u;
+    if ((size_t)count > (IeLength - offset) / 4u)
+        return 0;
+    offset += (size_t)count * 4u;
+    if (offset + 2u > IeLength)
+        return 0;
+    count = (uint16_t)((uint16_t)Ie[offset] |
+                       (uint16_t)((uint16_t)Ie[offset + 1u] << 8));
+    offset += 2u;
+    if ((size_t)count > (IeLength - offset) / 4u)
+        return 0;
+    offset += (size_t)count * 4u;
+
+    /* RSN capabilities (RSN_CAP_LEN, cfg80211.c:2011). */
+    if (offset + 2u > IeLength)
+        return 0;
+    offset += 2u;
+
+    /* PMKID count + PMKIDs (RSN_PMKID_COUNT_LEN + count * WLAN_PMKID_LEN,
+     * cfg80211.c:2012-2014). */
+    if (IeLength - offset < 2u)
+        return 0;
+    count = (uint16_t)((uint16_t)Ie[offset] |
+                       (uint16_t)((uint16_t)Ie[offset + 1u] << 8));
+    offset += 2u;
+    if ((size_t)count > (IeLength - offset) / 16u)
+        return 0;
+    offset += (size_t)count * 16u;
+
+    /* Group management cipher suite (WPA_IE_MIN_OUI_LEN,
+     * cfg80211.c:2015-2021): 00-0F-AC (RSN_OUI) or nothing. */
+    if (IeLength - offset < 4u)
+        return 0;
+    if (Ie[offset] != 0x00u || Ie[offset + 1u] != 0x0fu ||
+        Ie[offset + 2u] != 0xacu)
+        return 0;
+    memcpy(OutSuite, Ie + offset, 4u);
+    return 1;
+}
+
 /*
  * The join scan+assoc halves shared by the ext-join iovar and the SET_SSID
  * fallback. Every offset is against fwil_types.h:
@@ -3484,7 +3563,7 @@ AppleBcmWifiBuildConnectSequenceEx(
     struct apple_bcm_wifi_iovar_op *Ops, size_t MaxOps)
 {
     static const struct apple_bcm_wifi_connect_options kDefaults = {
-        0u, (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC, NULL, 0u,
+        0u, (uint8_t)APPLE_BCM_WIFI_FW_VENDOR_WCC, 0u, NULL, 0u,
     };
     size_t n = 0;
     uint32_t wsec;
@@ -3586,15 +3665,53 @@ AppleBcmWifiBuildConnectSequenceEx(
      * too-short RSNE yields no op, which is the reference's own
      * skip_mfp_config. Without this an MFP-REQUIRED AP (every WPA3-only
      * network) rejects the association with reason ROBUST_MGMT_POLICY.
+     *
+     * The OS override (0.99.0.0): a nonzero mfp_hint means the host stack
+     * asked for 802.11w on this connection out-of-band
+     * (WDI_CONNECTION_SETTINGS.MFPEnabled), so the value is raised to at
+     * least CAPABLE -- and the op is emitted even when the IE walk alone
+     * would have been silent. REQUIRED is never lowered.
+     *
+     * "bip" follows mfp when mfp is on and the RSNE names a 00-0F-AC group
+     * management cipher suite, byte-for-byte the reference's
+     * brcmf_fil_bsscfg_data_set(ifp, "bip", group_mgmt_cs, 4)
+     * (cfg80211.c:2011-2022): 802.11w protects broadcast deauth/disassoc
+     * with an IGTK, and without this write the chip does not know which
+     * BIP flavor (CMAC-128 for suite 6) the IGTK delivered later through
+     * wsec_key index 4/5 belongs to.
      */
-    if (Options->ie_length != 0u) {
-        int mfp = DeriveMfpFromRsnIe(Options->ie, Options->ie_length);
+    {
+        int mfp = -1;
+
+        if (Options->ie_length != 0u)
+            mfp = DeriveMfpFromRsnIe(Options->ie, Options->ie_length);
+        if (Options->mfp_hint != 0u &&
+            mfp < (int)APPLE_BCM_WIFI_MFP_CAPABLE)
+            mfp = (int)APPLE_BCM_WIFI_MFP_CAPABLE;
 
         if (mfp >= 0) {
             if (n >= MaxOps)
                 return 0;
             IovarBuildLe32(&Ops[n], "mfp", (uint32_t)mfp);
             n++;
+        }
+        if (mfp > (int)APPLE_BCM_WIFI_MFP_NONE && Options->ie_length != 0u) {
+            uint8_t suite[4];
+
+            if (DeriveBipSuiteFromRsnIe(Options->ie, Options->ie_length,
+                                        suite)) {
+                static const char kBipName[] = "bip";
+
+                if (n >= MaxOps)
+                    return 0;
+                memcpy(Ops[n].payload, kBipName, sizeof(kBipName));
+                memcpy(Ops[n].payload + sizeof(kBipName), suite,
+                       sizeof(suite));
+                Ops[n].command = APPLE_BCM_WIFI_C_SET_VAR;
+                Ops[n].payload_length =
+                    (uint16_t)(sizeof(kBipName) + sizeof(suite));
+                n++;
+            }
         }
     }
 

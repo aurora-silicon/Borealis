@@ -1579,7 +1579,7 @@ Provider    = %ProviderString%
 ; ordinary System-companion contexts; a rootless SystemDevice is a benign
 ; no-op, with append-only v44 wrapper-identity diagnostics.
 ; vertex outer + 4, fragment outer + 8, and compute unchanged.
-DriverVer   = 08/14/2026,0.1.315.0
+DriverVer   = 08/14/2026,0.1.325.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -1754,6 +1754,18 @@ HKR, Parameters, EnableDcpTakeover, %REG_DWORD%, 1
 ; transport and sustained GPU desktop are qualified independently. Set to 1
 ; only for an explicit 120 Hz A/B; missing and zero both fail closed to 60.
 HKR, Parameters, EnableFixed120Hz, %REG_DWORD%, 0
+; DCP client mode. 0 = IBOOT (default): drive the panel entirely through the
+; DCP "iboot" EPIC endpoint 0x23 (SET_SURFACE/SET_MODE/SET_POWER), completion by
+; the synchronous SET_SURFACE ack (APPLE_DISPLAY_COMPLETION_IBOOT_SYNC). This is
+; the proven path and the ONLY guaranteed-working display. 1 = IOMFB: also run
+; the full first_client_open bring-up on dcpep (endpoint 0x37) so DCP's D589
+; swap_complete callback can be delivered to the AP client session -- the
+; prerequisite for real 120 Hz timestamps, VRR, HDR and the real brightness
+; protocol. Read fresh at StartDevice (never cached across boots); any read
+; failure, wrong type, or value other than 1 fails closed to IBOOT. Ships as 0
+; so it is explicit on every install rather than relying on absence-means-default.
+; Read from the driver key ROOT (HKR,,), the same location AgxwStartMode uses.
+HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 0
 ; UserModeDriverNameWow deliberately absent: no x86 UMD binary exists yet.
 ; See the correction block above; check-inf-umd-registration.py fails the
 ; build if this value names a file the package does not ship.

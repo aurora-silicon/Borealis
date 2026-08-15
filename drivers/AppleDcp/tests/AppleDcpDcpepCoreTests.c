@@ -665,6 +665,7 @@ static void test_j414s_swap_payload(void)
         .stride = 12096u,
         .use_timestamps = true,
         .timestamp = 120u,
+        .surface_slot = ASI_DCPEP_SWAP_PRIMARY_SLOT,
     };
     uint8_t timestamp[8] = {120, 0, 0, 0, 0, 0, 0, 0};
     uint8_t no_timestamp[8] = {0};
@@ -698,19 +699,76 @@ static void test_j414s_swap_payload(void)
                 "A408 ts2 = 120");
     check_bytes(payload + ASI_DCPEP_SWAP_TS3_OFFSET, timestamp, sizeof(timestamp),
                 "A408 ts3 = 120");
-    check(payload[0x50] == 0x21 && payload[0x54] == 3,
-          "A408 swap/surface IDs");
+    check(payload[0x50] == 0x21, "A408 swap ID");
+    /*
+     * Everything describing the surface must land in the slot swap_enabled
+     * names, and that slot must not be 0.
+     *
+     * Asahi computes l = MAX_BLEND_SURFACES - normalized_zpos (== 2 for a
+     * single unblended plane) and says why: "Despite having 4 surfaces, we can
+     * only blend two. Surface 0 is also unusable on some machines, so ignore
+     * it." (iomfb_template.c:1325-1333)
+     *
+     * The record's per-surface arrays are u32 surf_ids[4] @0x54,
+     * dcp_rect src_rect[4] @0x64, u32 surf_flags[4] @0xA4, u32 surf_unk[4]
+     * @0xB4, dcp_rect dst_rect[4] @0xC4.
+     */
+    check(test_get_u32le(payload + 0x54u + 4u * ASI_DCPEP_SWAP_PRIMARY_SLOT) ==
+              3u,
+          "A408 surface ID lands in the primary slot");
+    check(test_get_u32le(payload + 0x54u) == 0u,
+          "A408 leaves the unusable slot 0 surface ID clear");
+    check(test_get_u32le(payload + 0x64u +
+                         0x10u * ASI_DCPEP_SWAP_PRIMARY_SLOT + 8u) == 3024u &&
+              test_get_u32le(payload + 0xC4u +
+                             0x10u * ASI_DCPEP_SWAP_PRIMARY_SLOT + 8u) == 3024u,
+          "A408 src/dst rects land in the primary slot");
+    check(test_get_u32le(payload + 0xA4u + 4u * ASI_DCPEP_SWAP_PRIMARY_SLOT) ==
+              1u,
+          "A408 surface flags land in the primary slot");
+    /*
+     * The regression this pins: swap_enabled is a per-slot bitmask, and
+     * IOMFB_SET_BACKGROUND|0x7 is Asahi's ONE-TIME startup clear, not a flip.
+     * Sending it on every present enables slots 0/1/2 while supplying one
+     * surface and marking the rest null -- DCP acks the A408 and never
+     * completes the swap, which is the submitted=1 completed=0 signature
+     * measured on 0.1.316.
+     */
+    check(test_get_u32le(payload + 0x104u) ==
+              (UINT32_C(1) << ASI_DCPEP_SWAP_PRIMARY_SLOT),
+          "steady-state A408 enables only the primary slot");
+    check(test_get_u32le(payload + 0x108u) == test_get_u32le(payload + 0x104u),
+          "A408 swap_enabled and swap_completed are set together");
+    check(test_get_u32le(payload + 0x10Cu) == 0u,
+          "steady-state A408 carries no background clear");
+    check(test_get_u64le(payload + 0x468u +
+                         4u * ASI_DCPEP_IOSURFACE_V13_5_SIZE +
+                         8u * ASI_DCPEP_SWAP_PRIMARY_SLOT) ==
+              UINT64_C(0x12345000),
+          "A408 surf_iova lands in the primary slot");
     check(test_get_u32le(payload + ASI_DCPEP_SWAP_BL_VALUE_OFFSET) ==
               ASI_DCPEP_BACKLIGHT_DEFAULT_DAC &&
               payload[ASI_DCPEP_SWAP_BL_POWER_OFFSET] ==
                   ASI_DCPEP_BACKLIGHT_POWER_ON,
           "A408 unset brightness preserves the historical 99-nit default");
-    check(memcmp(payload + 0x468u + 11u, "ARGB", 4) == 0,
+    /* The IOSurface descriptor moves with the slot too. */
+    check(memcmp(payload + 0x468u +
+                     ASI_DCPEP_IOSURFACE_V13_5_SIZE *
+                         ASI_DCPEP_SWAP_PRIMARY_SLOT + 11u,
+                 "ARGB", 4) == 0,
           "A408 BGRA fourcc wire bytes");
-    check(test_get_u64le(payload + 0x468u + 0x51u) == 1u &&
-              test_get_u64le(payload + 0x468u + 0x149u) == 1u &&
-              test_get_u64le(payload + 0x468u + 0x1EDu) == 0u,
+    check(test_get_u64le(payload + 0x468u +
+                         ASI_DCPEP_IOSURFACE_V13_5_SIZE *
+                             ASI_DCPEP_SWAP_PRIMARY_SLOT + 0x51u) == 1u &&
+              test_get_u64le(payload + 0x468u +
+                             ASI_DCPEP_IOSURFACE_V13_5_SIZE *
+                                 ASI_DCPEP_SWAP_PRIMARY_SLOT + 0x149u) == 1u &&
+              test_get_u64le(payload + 0x468u +
+                             ASI_DCPEP_IOSURFACE_V13_5_SIZE *
+                                 ASI_DCPEP_SWAP_PRIMARY_SLOT + 0x1EDu) == 0u,
           "A408 linear IOSurface pointer-presence fields match m1n1 V13_5");
+    check(asi_dcpep_swap_submit_v13_5_validate(&config) == ASI_DCPEP_OK,
+          "primary slot validates");
     check(asi_dcpep_call_pack(
               "A408", payload, ASI_DCPEP_SWAP_SUBMIT_V13_5_INPUT_SIZE,
               ASI_DCPEP_SWAP_SUBMIT_V13_5_OUTPUT_SIZE, call, sizeof(call),
@@ -742,21 +800,63 @@ static void test_j414s_swap_payload(void)
     check_bytes(payload + ASI_DCPEP_SWAP_TS3_OFFSET, no_timestamp,
                 sizeof(no_timestamp), "60 Hz A408 ts3 clear");
 
-    /* Byte-exact oracle generated by m1n1's V13_5
-     * IOMobileFramebufferAP.A408.in_struct for the captured J414s geometry,
-     * swap/surface ids and DVA.  This pins all fixed-capacity array padding,
-     * scalar ordering and pointer-null markers, not just the visible fields. */
+    /* Slot 0 is the inherited boot framebuffer and is rejected outright. */
+    config.surface_slot = 0u;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "A408 rejects the unusable surface slot 0");
+    config.surface_slot = ASI_DCPEP_SWAP_MAX_BLEND_SURFACES + 1u;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) ==
+              ASI_DCPEP_ERR_ARGUMENT,
+          "A408 rejects a slot beyond the blend range");
+    config.surface_slot = ASI_DCPEP_SWAP_PRIMARY_SLOT;
+
+    /*
+     * The startup clear is additive and one-shot: Asahi ORs
+     * IOMFB_SET_BACKGROUND|0x7 with bg_color 0xFF000000 into the first swap
+     * only, then flips normally forever after (iomfb_template.c:1302-1310,
+     * dcp->surfaces_cleared).  0x7 already covers the primary slot, so the
+     * enabled mask is unchanged by the OR -- what distinguishes the two is the
+     * background bit and the colour.
+     */
+    config.clear_surfaces = true;
+    check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
+          "startup-clear A408 packs");
+    check(test_get_u32le(payload + 0x104u) ==
+              (ASI_DCPEP_SWAP_SET_BACKGROUND |
+               ASI_DCPEP_SWAP_STARTUP_CLEAR_MASK |
+               (UINT32_C(1) << ASI_DCPEP_SWAP_PRIMARY_SLOT)),
+          "startup-clear A408 adds the background clear to the primary slot");
+    check(test_get_u32le(payload + 0x108u) == test_get_u32le(payload + 0x104u),
+          "startup-clear A408 keeps the enabled/completed pair together");
+    check(test_get_u32le(payload + 0x10Cu) == UINT32_C(0xFF000000),
+          "startup-clear A408 carries opaque black");
+    config.clear_surfaces = false;
+
+    /*
+     * Regression pin over the whole payload.
+     *
+     * This replaces a byte-exact oracle taken from m1n1's V13_5
+     * IOMobileFramebufferAP.A408.in_struct.  That oracle was a faithful
+     * capture of m1n1's *boot* swap -- one swap, surface in slot 0, the
+     * startup-clear mask -- and the driver had cloned it as its steady-state
+     * flip, which is the defect fixed here.  It is no longer the right
+     * expectation, so it is retired rather than quietly re-hashed: the field
+     * placement it used to pin is now pinned explicitly by the slot assertions
+     * above, and this hash covers the remaining fixed-capacity array padding,
+     * scalar ordering and pointer-null markers.
+     */
     config.swap_id = 13u;
     config.surface_iova = UINT64_C(0x10010118000);
     config.use_backlight = false;
     check(asi_dcpep_swap_submit_v13_5_pack(&config, payload) == ASI_DCPEP_OK,
-          "captured J414s V13_5 A408 pack");
+          "captured J414s V13_5 geometry packs");
     for (byte_index = 0; byte_index < sizeof(payload); byte_index++) {
         fnv ^= payload[byte_index];
         fnv *= UINT64_C(1099511628211);
     }
-    check(fnv == UINT64_C(0xE74486A7F171AA8B),
-          "A408 payload byte-exact m1n1 V13_5 oracle");
+    check(fnv == UINT64_C(0x1007A0065048078F),
+          "A408 steady-state payload regression pin");
 
     config.use_backlight = true;
     config.backlight_dac = UINT32_C(0x12345670);

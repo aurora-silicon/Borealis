@@ -42,6 +42,18 @@
 #define NTASI_DART_T8110_TLB_COMMAND_BUSY 0x80000000u
 #define NTASI_DART_T8110_TLB_COMMAND_FLUSH_SID1 0x00000101u
 
+/*
+ * Fault status.  On a translation miss the DART latches the offending stream
+ * and fault code in ERROR (bit31 = a fault is present) and the faulting DVA in
+ * ERROR_ADDR_LO/HI.  These are read-only diagnostics; the fault code low bits
+ * mirror the L-level that missed (bit0 NO_TTBR, bit1 NO_PGD/L1, bit2 NO_PMD/L2,
+ * bit3 NO_PTE, bit4 WRITE_PROT, bit5 READ_PROT).
+ */
+#define NTASI_DART_T8110_ERROR_OFFSET         0x0100u
+#define NTASI_DART_T8110_ERROR_FLAG           0x80000000u
+#define NTASI_DART_T8110_ERROR_ADDR_LO_OFFSET 0x0170u
+#define NTASI_DART_T8110_ERROR_ADDR_HI_OFFSET 0x0174u
+
 #define NTASI_DART_T8110_PAGE_SHIFT 14u
 #define NTASI_DART_T8110_PAGE_SIZE (UINT64_C(1) << NTASI_DART_T8110_PAGE_SHIFT)
 #define NTASI_DART_T8110_SID 1u

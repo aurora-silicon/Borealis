@@ -93,6 +93,8 @@
  * none of that driver's code is compiled in.
  */
 #include "../AppleDart/AppleDartT8110DomainCore.h"
+#include "../AppleDart/AppleDartRuntimeCore.h"
+#include "../AppleDart/AppleDartMultiCore.h"
 
 #define NTASI_LAS_POOL_TAG 'dLPA' /* "APLd" */
 
@@ -148,13 +150,17 @@ typedef enum _NTASI_LAS_DATA_PATH {
     NtasiLasDataPathBlockedStreamOff = 3,   /* neither translate nor bypass    */
     NtasiLasDataPathBlockedParams = 4,      /* page size / stream count wrong  */
     NtasiLasDataPathBlockedNoDart = 5,      /* no DART window was published    */
+    NtasiLasDataPathTranslate = 6,          /* driver-installed page tables;
+                                             * DVA != PA, buffers are mapped   */
 } NTASI_LAS_DATA_PATH;
 
 typedef struct _NTASI_LAS_SHARED_BUFFER {
-    PVOID            Virtual;
-    PHYSICAL_ADDRESS Physical;
-    ULONGLONG        DeviceAddress; /* what the coprocessor is told */
-    ULONG            Length;
+    PVOID            Virtual;       /* 16-KiB-aligned coprocessor-visible base  */
+    PVOID            AllocBase;     /* original MmAllocateContiguous pointer    */
+    ULONG            AllocLength;   /* original allocation length (for free)    */
+    PHYSICAL_ADDRESS Physical;      /* physical of Virtual (16-KiB aligned)     */
+    ULONGLONG        DeviceAddress; /* what the coprocessor is told (DVA or PA) */
+    ULONG            Length;        /* payload length rounded to a DART page    */
 } NTASI_LAS_SHARED_BUFFER, *PNTASI_LAS_SHARED_BUFFER;
 
 typedef struct _NTASI_LAS_AFK_ENDPOINT_STATE {
@@ -178,6 +184,7 @@ typedef struct _NTASI_LAS_ADAPTER {
 
     /* Boot decision */
     enum ntasi_aop_boot_policy  BootPolicy;
+    BOOLEAN                     AopBringupEnabled; /* gate: cold-boot the shared AOP? default FALSE */
     struct ntasi_aop_boot_probe BootProbe;
     struct ntasi_aop_boot_plan  BootPlan;
 
@@ -191,6 +198,26 @@ typedef struct _NTASI_LAS_ADAPTER {
     ULONG   EndpointsStarted;
 
     NTASI_LAS_DATA_PATH DataPath;
+
+    /*
+     * AOP DART page table, installed by the driver when stream 0 is translating
+     * but iBoot left the TTBR invalid (no table).  We own an L1 + one L2 window
+     * and map every AFK buffer into it, handing the AOP the DVA -- the same
+     * thing Linux's aop.rs gets from dma_alloc_coherent.
+     */
+    /*
+     * A multi-L1-window domain, not a single 32-MiB aperture: the AFK buffers
+     * live around DVA 0x0200_0000 (L1 index 1) but the firmware's nub/bootargs
+     * region sits at a high DVA in a different L1 window, so both must be
+     * described at once (see AppleDartMultiCore.h).
+     */
+    struct ntasi_dart_multi AopDart;
+    BOOLEAN  AopDartInstalled;
+    /* Every 16-KiB table this domain owns, for teardown: [0]=L1, [1..]=L2s. */
+    PVOID    AopDartAlloc[1u + NTASI_DART_MULTI_MAX_WINDOWS];
+    ULONG    AopDartAllocLen[1u + NTASI_DART_MULTI_MAX_WINDOWS];
+    ULONG    AopDartAllocCount;
+    uint32_t AopNubVa;   /* DIAG: firmware DVA the nub was mapped at (0=none) */
 
     /* The sensor itself */
     struct ntasi_las_sensor Sensor;

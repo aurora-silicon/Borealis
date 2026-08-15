@@ -96,6 +96,26 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
                           AGXW_ALLOC_NO_CPU_MAP)) != 0)) {
         return -1;
     }
+#if AGXW_ENABLE_SCANOUT_ADOPTION
+    /* A scanout donor must be exactly the proven display class: shareable,
+     * write-combined, CPU-visible, tight-pitch, and not itself a primary.
+     * It also cannot simultaneously be an adopter. */
+    if ((alloc->flags & AGXW_ALLOC_SCANOUT_DONOR) != 0 &&
+        ((alloc->flags & AGXW_ALLOC_SHAREABLE) == 0 ||
+         (alloc->flags &
+          (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE |
+           AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY |
+           AGXW_ALLOC_PITCH_ALIGN128 | AGXW_ALLOC_ADOPT_EXISTING)) != 0)) {
+        return -1;
+    }
+    /* Adoption is a primary-only property, and the adopted scanout contract
+     * is the exact width*4 pitch. */
+    if ((alloc->flags & AGXW_ALLOC_ADOPT_EXISTING) != 0 &&
+        ((alloc->flags & AGXW_ALLOC_PRIMARY) == 0 ||
+         (alloc->flags & AGXW_ALLOC_PITCH_ALIGN128) != 0)) {
+        return -1;
+    }
+#endif /* AGXW_ENABLE_SCANOUT_ADOPTION */
     if (alloc->align_log2 != 0 && alloc->align_log2 < AGXW_PAGE_BITS) {
         return -1;
     }

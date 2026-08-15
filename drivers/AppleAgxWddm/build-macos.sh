@@ -111,8 +111,14 @@ cflags=(
     /clang:-Wno-deprecated-declarations /clang:-Wno-microsoft-anon-tag
     /clang:-Wno-unused-but-set-variable /clang:-Wno-switch
     /clang:-Wno-extra-tokens /clang:-Wno-static-in-inline
-    /clang:-Wno-unused-command-line-argument
-)
+    /clang:-Wno-unused-command-line-argument)
+# Load-regression bisect switches (see agxw_contract.h / the dcpep runtime
+# header).  Example: AGXW_EXTRA_DEFINES="/DAGXW_ENABLE_IOMFB_CLIENT=0" builds
+# the image without the IOMFB hang-fix delta.  Empty by default.
+if [[ -n ${AGXW_EXTRA_DEFINES:-} ]]; then
+    cflags+=(${=AGXW_EXTRA_DEFINES})
+fi
+
 
 sources=(
     "$driver_dir/km/AppleAgxWddm.c"
@@ -208,6 +214,7 @@ sources=(
     "$project_dir/drivers/AppleDcp/AppleDcpServiceCore.c"
     "$project_dir/drivers/AppleDcp/AppleDcpDcpepCore.c"
     "$project_dir/drivers/AppleDcp/AppleDcpDcpepRuntimeCore.c"
+    "$project_dir/drivers/AppleDcp/AppleDcpIomfbCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayDartPlatform.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayDcpPlatform.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayDcpResourceCore.c"

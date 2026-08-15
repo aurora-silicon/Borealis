@@ -51,7 +51,14 @@ grep -Fq 'Winsys backend: d3dkmt' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
 python3 "$project_dir/gpu/honeykrisp-port/tests/check-readset-package.py" \
     --manifest "$honeykrisp_build/BUILD-MANIFEST.txt" \
     --contract "$driver_dir/core/agxw_contract.h"
-if ! grep -Fq '0030 through 0068' "$honeykrisp_build/BUILD-MANIFEST.txt"; then
+# Same intent as check-readset-package.py: require the range to REACH 0068, not
+# to equal it, so later patches (0069+) do not fail a build that is a superset.
+# grep -oE + arithmetic rather than awk's 3-arg match(), which is a GNU
+# extension the macOS awk does not have (it silently fails the whole test).
+honeykrisp_patch_end=$(grep -oE '0030 through [0-9]{4}' \
+    "$honeykrisp_build/BUILD-MANIFEST.txt" 2>/dev/null | grep -oE '[0-9]{4}$' |
+    tail -1)
+if [[ -z ${honeykrisp_patch_end:-} || ${honeykrisp_patch_end#0} -lt 68 ]]; then
     [[ ${HONEYKRISP_RENDER_AB_PACKAGE:-0} == 1 ]] &&
         grep -Fq 'diagnostic legacy-render A/B' "$honeykrisp_build/BUILD-MANIFEST.txt" || {
         print -u2 'Honeykrisp package input is neither the production path through 0068 nor an explicitly authorized diagnostic legacy-render A/B'; exit 2

@@ -303,7 +303,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 55u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 57u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -3310,6 +3310,33 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t event_set_fw_status;  /* firmware bcmerror of the plain SET */
     uint32_t event_ext_fw_status;  /* firmware bcmerror of the ext SET fallback */
     uint32_t event_path;           /* which framing succeeded (see above) */
+    /*
+     * Version 56 (2026-08-14): raw scan BSS capture -- DIAGNOSTIC. Scans list
+     * networks but every name is blank: the fixed bss_info SSID field read 0 and
+     * the IE blob led with an EMPTY SSID element followed by ~10 bytes before a
+     * real SSID element, so neither the fixed-field synthesis nor the blob gives
+     * Windows a name. This captures the first 192 bytes of the most recently
+     * parsed bss_info verbatim, plus the three values the parser derived from it,
+     * so the true on-wire layout (bss_info version, real ie_offset) can be read
+     * off one boot instead of guessed. May be retired once the layout is pinned.
+     */
+    uint32_t scan_bss_ssid_len;      /* parser's Bss[18] SSID_len         */
+    uint32_t scan_bss_ie_offset;     /* parser's ie_offset (Bss+116)      */
+    uint32_t scan_bss_ie_length;     /* parser's ie_length (Bss+120)      */
+    uint32_t scan_bss_record_length; /* parser's length field (Bss+4)     */
+    uint8_t  scan_bss_raw[192];      /* first 192 bytes of the bss_info    */
+    /*
+     * Version 57 (2026-08-14): the BUILT beacon frame for a NAMED record
+     * (ssid_length > 0), captured right after AppleBcmWifiBuildBeaconFrame.
+     * The parse is proven correct (a named record reads ssid_len>0 with clean
+     * IEs), yet Windows still shows blank names -- so this shows exactly what
+     * frame the driver hands WlanSvc: whether the synthesized SSID element is
+     * at +36 and the frame is well-formed. scan_bss_raw/ssid_len above now also
+     * hold that same NAMED record (capture switched from nameless to named), so
+     * the two correspond.
+     */
+    uint32_t built_beacon_len;       /* AppleBcmWifiBuildBeaconFrame return */
+    uint8_t  built_beacon_raw[68];   /* first 68 bytes of the built frame   */
 };
 
 /*
@@ -3899,7 +3926,7 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 2360u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 2640u,
                "ABWT ABI size changed without a version bump");
 /* Version 50 must APPEND at 2176, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
@@ -3952,6 +3979,20 @@ _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         event_path) == 2356u,
                "event_path closes the v55 record at 2360");
+/* Version 56 must APPEND at 2360, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        scan_bss_ssid_len) == 2360u,
+               "version 56 must APPEND at 2360, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        scan_bss_raw) == 2376u,
+               "scan_bss_raw at 2376; v56 record closes at 2568");
+/* Version 57 must APPEND at 2568, never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        built_beacon_len) == 2568u,
+               "version 57 must APPEND at 2568, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        built_beacon_raw) == 2572u,
+               "built_beacon_raw at 2572; v57 record closes at 2640");
 /* Version 49 must APPEND at 2144, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         download_route) == 2144u,

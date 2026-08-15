@@ -13,8 +13,20 @@
 #include "agx_publication_coordinator.h"
 #include "agxw_scheduler_notification.h"
 
-#define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (5000ll * 1000ll)
-#define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (100ll * 1000ll)
+/* KeSetTimer's relative DueTime unit is 100ns, so one millisecond is 10000.
+ * Spell the conversion out: the previous (5000ll * 1000ll) was 500ms, not the
+ * "short timer" its call site claims, and it is the sole retirement path for a
+ * CDD present's DMA_COMPLETED -- a present submits no GPU work, so the hardware
+ * poll below is never armed for it and no firmware interrupt fires.  Every
+ * desktop frame was therefore held 250-500ms before its copy cost even
+ * counted, inside a 2s TDR window. */
+#define AGXW_100NS_PER_MS 10000ll
+/* 500us: off the caller's stack without gating the frame. */
+#define AGXW_SCHEDULER_COMPLETION_DELAY_100NS (AGXW_100NS_PER_MS / 2ll)
+/* 2ms.  Armed only while submissions are outstanding.  At 10ms this pump added
+ * 5ms mean / 10ms worst-case to every GPU completion -- 30% of a 60Hz frame,
+ * and more than a whole frame at 120Hz. */
+#define AGXW_HARDWARE_COMPLETION_POLL_DELAY_100NS (2ll * AGXW_100NS_PER_MS)
 #define AGXW_COMPLETION_WORK_QUIESCE_POLL_LIMIT 2000u
 #define AGXW_COMPLETION_WORK_QUIESCE_DELAY_100NS (-10000ll)
 

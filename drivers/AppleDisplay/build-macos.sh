@@ -56,6 +56,11 @@ flags=(
     /DPOOL_NX_OPTIN=1
     /DNTDDI_VERSION=0x0A000010 /D_WIN32_WINNT=0x0A00
 )
+# Load-regression bisect switches (see the dcpep runtime header).  Example:
+# AGXW_EXTRA_DEFINES="/DAGXW_ENABLE_IOMFB_CLIENT=0".  Empty by default.
+if [[ -n ${AGXW_EXTRA_DEFINES:-} ]]; then
+    flags+=(${=AGXW_EXTRA_DEFINES})
+fi
 sources=(
     "$driver/../AppleDart/AppleDartCore.c"
     "$driver/../AppleDart/AppleDartHandoffCore.c"
@@ -69,6 +74,7 @@ sources=(
     "$driver/../AppleDcp/AppleDcpServiceCore.c"
     "$driver/../AppleDcp/AppleDcpDcpepCore.c"
     "$driver/../AppleDcp/AppleDcpDcpepRuntimeCore.c"
+    "$driver/../AppleDcp/AppleDcpIomfbCore.c"
     "$driver/../AppleRtkit/AppleAfkCore.c"
     "$driver/../AppleRtkit/AppleAfkRuntimeCore.c"
     "$driver/../AppleRtkit/AppleAscCore.c"

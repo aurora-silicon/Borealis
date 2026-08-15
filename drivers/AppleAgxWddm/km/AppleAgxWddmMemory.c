@@ -85,6 +85,20 @@ struct _AGXW_ALLOCATION {
     D3DDDIFORMAT Format;
     BOOLEAN Describable;
     BOOLEAN PrimaryArenaReserved;
+    /* Scanout-donor adoption (agxw_contract.h bits 7/8).  ContentDonor is set
+     * on an ADOPT_EXISTING primary and makes every display/content read of
+     * this allocation resolve the donor's physical pages instead of its own;
+     * ContentAdopter is the reverse link on the donor (at most one adopter).
+     * Both links, CreateGeneration and AdoptSevered are mutated only under
+     * DeviceLock.  AdoptSevered records that the donor was destroyed first
+     * (out-of-order teardown): the adopter then refuses display references
+     * rather than ever scanning out its own never-rendered pages as if they
+     * were content. */
+    struct _AGXW_ALLOCATION *ContentDonor;
+    struct _AGXW_ALLOCATION *ContentAdopter;
+    ULONG64 CreateGeneration;
+    BOOLEAN ScanoutDonor;
+    BOOLEAN AdoptSevered;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -280,6 +294,222 @@ static PAGXW_ALLOCATION_FALLBACK_RECORD AgxwMemoryFallbackAtLocked(
                ? record
                : NULL;
 }
+
+/* -------------------------------------------------------------------------
+ * Scanout-donor adoption (AGXW_ALLOC_SCANOUT_DONOR / AGXW_ALLOC_ADOPT_EXISTING,
+ * agxw_contract.h).  Every helper below requires DeviceLock; the latch pairs a
+ * Honeykrisp donor BO with the runtime primary the same process creates
+ * immediately afterwards, because dxgkrnl refuses every cross-device import of
+ * one into the other (measured: tagged local import 242/242 E_INVALIDARG,
+ * ShareObjects on a bare allocation 0xc000000d).
+ * ------------------------------------------------------------------------- */
+
+#if AGXW_ENABLE_SCANOUT_ADOPTION
+static PAGXW_ADOPT_DONOR_LATCH AgxwAdoptLatchFindLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessId)
+{
+    ULONG index;
+
+    for (index = 0u; index < AGXW_ADOPT_LATCH_SLOTS; index++) {
+        if (Adapter->AdoptDonorLatch[index].ProcessId == ProcessId)
+            return &Adapter->AdoptDonorLatch[index];
+    }
+    return NULL;
+}
+
+static VOID AgxwAdoptLatchDonorLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Donor)
+{
+    /* PsGetCurrentProcessId, NOT PsGetCurrentProcess: the latter is a
+     * wdm.h macro for IoGetCurrentProcess, an import this kernel does not
+     * export, and one unresolvable import fails the whole driver load
+     * (measured 0xC000026C; same class as KeQuerySystemTimePrecise). */
+    HANDLE process_id = PsGetCurrentProcessId();
+    PAGXW_ADOPT_DONOR_LATCH slot =
+        AgxwAdoptLatchFindLocked(Adapter, process_id);
+    ULONG index;
+
+    if (slot == NULL)
+        slot = AgxwAdoptLatchFindLocked(Adapter, NULL);
+    if (slot == NULL) {
+        /* Every slot belongs to another process: evict the stalest pending
+         * donor.  Counted; the evicted process's adoption then fails closed
+         * with AGXW_ADOPT_FAIL_NO_LATCH rather than pairing wrongly. */
+        slot = &Adapter->AdoptDonorLatch[0];
+        for (index = 1u; index < AGXW_ADOPT_LATCH_SLOTS; index++) {
+            if (Adapter->AdoptDonorLatch[index].DonorGeneration <
+                slot->DonorGeneration)
+                slot = &Adapter->AdoptDonorLatch[index];
+        }
+        (VOID)InterlockedIncrement(&Adapter->AdoptDonorLatchOverwrites);
+    } else if (slot->Allocation != NULL) {
+        /* A pending donor this process never adopted: DWM abandoning a
+         * swapchain buffer mid-create.  Replace it and say so. */
+        (VOID)InterlockedIncrement(&Adapter->AdoptDonorLatchOverwrites);
+    }
+    slot->ProcessId = process_id;
+    slot->Allocation = Donor;
+    slot->DonorGeneration = Donor->CreateGeneration;
+    slot->Size = Donor->Plan.allocation_size;
+    (VOID)InterlockedIncrement(&Adapter->AdoptDonorLatchCount);
+}
+
+static AGXW_ALLOCATION *AgxwAdoptConsumeLatchLocked(
+    PAGXW_ADAPTER Adapter, uint64_t AdopterSize, ULONG *FailureReason)
+{
+    PAGXW_ADOPT_DONOR_LATCH slot = AgxwAdoptLatchFindLocked(
+        Adapter, PsGetCurrentProcessId());
+    AGXW_ALLOCATION *donor;
+    ULONG64 latched_generation;
+    uint64_t latched_size;
+
+    *FailureReason = AGXW_ADOPT_FAIL_NONE;
+    if (slot == NULL || slot->Allocation == NULL) {
+        *FailureReason = AGXW_ADOPT_FAIL_NO_LATCH;
+        return NULL;
+    }
+    donor = (AGXW_ALLOCATION *)slot->Allocation;
+    latched_generation = slot->DonorGeneration;
+    latched_size = slot->Size;
+    /* One-shot: every outcome retires the latch, so a failed adoption can
+     * never silently pair a LATER primary with a stale donor. */
+    slot->ProcessId = NULL;
+    slot->Allocation = NULL;
+    slot->DonorGeneration = 0u;
+    slot->Size = 0u;
+    if (!AgxwAllocationValid(donor, Adapter) ||
+        donor->CreateGeneration != latched_generation ||
+        !donor->ScanoutDonor) {
+        *FailureReason = AGXW_ADOPT_FAIL_DONOR_GONE;
+        return NULL;
+    }
+    if (donor->Plan.allocation_size != AdopterSize ||
+        latched_size != AdopterSize) {
+        *FailureReason = AGXW_ADOPT_FAIL_SIZE_MISMATCH;
+        return NULL;
+    }
+    if (donor->ContentAdopter != NULL || donor->AdoptSevered) {
+        *FailureReason = AGXW_ADOPT_FAIL_DONOR_BUSY;
+        return NULL;
+    }
+    /* Re-prove the donor policy the contract validator admitted at its own
+     * create; a plan that drifted is a bug, not a fallback. */
+    if (donor->Plan.primary != 0u || donor->Plan.vm_private != 0u ||
+        donor->Plan.shareable == 0u || donor->Plan.cached != 0u ||
+        donor->Plan.cpu_visible == 0u || donor->ContentDonor != NULL) {
+        *FailureReason = AGXW_ADOPT_FAIL_DONOR_POLICY;
+        return NULL;
+    }
+    return donor;
+}
+
+static VOID AgxwAdoptLatchDropAllocationLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation)
+{
+    ULONG index;
+
+    for (index = 0u; index < AGXW_ADOPT_LATCH_SLOTS; index++) {
+        PAGXW_ADOPT_DONOR_LATCH slot = &Adapter->AdoptDonorLatch[index];
+
+        if (slot->Allocation == (PVOID)Allocation) {
+            slot->ProcessId = NULL;
+            slot->Allocation = NULL;
+            slot->DonorGeneration = 0u;
+            slot->Size = 0u;
+        }
+    }
+}
+
+/* Called at the point of no return in DestroyAllocation, after every busy
+ * check has passed.  A donor dying before its adopter (out-of-order process
+ * teardown) severs the link so the adopter's later display references fail
+ * closed; the common order (adopter first, enforced by the UMD's destroy
+ * sequence) simply unlinks. */
+static VOID AgxwAdoptUnlinkForDestroyLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation)
+{
+    if (Allocation->ContentAdopter != NULL) {
+        AGXW_ALLOCATION *adopter = Allocation->ContentAdopter;
+
+        if (AgxwAllocationValid(adopter, Adapter) &&
+            adopter->ContentDonor == Allocation) {
+            adopter->ContentDonor = NULL;
+            adopter->AdoptSevered = TRUE;
+        }
+        Allocation->ContentAdopter = NULL;
+        (VOID)InterlockedIncrement(&Adapter->AdoptSeveredCount);
+        (VOID)InterlockedDecrement(&Adapter->AdoptActiveCount);
+    }
+    if (Allocation->ContentDonor != NULL) {
+        AGXW_ALLOCATION *donor = Allocation->ContentDonor;
+
+        if (AgxwAllocationValid(donor, Adapter) &&
+            donor->ContentAdopter == Allocation) {
+            donor->ContentAdopter = NULL;
+        }
+        Allocation->ContentDonor = NULL;
+        (VOID)InterlockedDecrement(&Adapter->AdoptActiveCount);
+    }
+    AgxwAdoptLatchDropAllocationLocked(Adapter, Allocation);
+}
+
+/* A CDD present naming an adopted primary reads or writes that primary's OWN
+ * pages, which adoption made invisible to the panel.  Nothing in the DWM
+ * composition path does this (DWM flips adopted primaries and renders through
+ * Honeykrisp), so the count exists to make any future misrender diagnosable
+ * in one boot rather than to change behaviour. */
+static VOID AgxwAdoptNoteCddTouchLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation)
+{
+    if (Allocation != NULL &&
+        (Allocation->ContentDonor != NULL || Allocation->AdoptSevered))
+        (VOID)InterlockedIncrement(&Adapter->AdoptCddTouchCount);
+}
+
+/* Latch the physical pages just handed to the display transport so the
+ * diagnostics query can read the panel-source bytes on demand.  Up to
+ * AGXW_DIAG_SCANOUT_SAMPLE_MAX native pages, spread evenly. */
+static VOID AgxwDiagLatchScanoutSampleLocked(
+    PAGXW_ADAPTER Adapter,
+    const AGXW_DISPLAY_PHYSICAL_REFERENCE *References,
+    SIZE_T ReferenceCount, uint8_t Cached, BOOLEAN Adopted)
+{
+    SIZE_T step;
+    SIZE_T taken = 0u;
+    SIZE_T index;
+
+    if (References == NULL || ReferenceCount == 0u)
+        return;
+    step = (ReferenceCount + AGXW_DIAG_SCANOUT_SAMPLE_MAX - 1u) /
+           AGXW_DIAG_SCANOUT_SAMPLE_MAX;
+    if (step == 0u)
+        step = 1u;
+    for (index = 0u;
+         index < ReferenceCount && taken < AGXW_DIAG_SCANOUT_SAMPLE_MAX;
+         index += step) {
+        Adapter->DiagScanoutSamplePhysical[taken++] =
+            References[index].PhysicalAddress;
+    }
+    (VOID)InterlockedExchange(
+        &Adapter->DiagScanoutSampleCount, (LONG)taken);
+    (VOID)InterlockedExchange(
+        &Adapter->DiagScanoutSampleCached, Cached != 0u ? 1 : 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DiagScanoutSampleAdopted, Adopted ? 1 : 0);
+    (VOID)InterlockedIncrement(&Adapter->DiagScanoutSampleGeneration);
+}
+#else /* !AGXW_ENABLE_SCANOUT_ADOPTION */
+/* Bisect configuration: the adoption helpers emit no code.  The argument
+ * casts keep every call site's locals "used" under /W4 /WX. */
+#define AgxwAdoptUnlinkForDestroyLocked(Adapter, Allocation) \
+    ((void)(Adapter), (void)(Allocation))
+#define AgxwAdoptNoteCddTouchLocked(Adapter, Allocation) \
+    ((void)(Adapter), (void)(Allocation))
+#define AgxwDiagLatchScanoutSampleLocked(Adapter, Refs, Count, Cached, \
+                                         Adopted)                      \
+    ((void)(Adapter), (void)(Refs), (void)(Count), (void)(Cached),     \
+     (void)(Adopted))
+#endif /* AGXW_ENABLE_SCANOUT_ADOPTION */
 
 static ULONG AgxwMemoryShadowLookupBucket(
     const AGXW_ADAPTER *Adapter, uint64_t PhysicalAddress)
@@ -5542,6 +5772,7 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
     }
     destination = AgxwAllocationFromDriverHandle(
         DestinationAllocation, Adapter);
+    AgxwAdoptNoteCddTouchLocked(Adapter, destination);
     destination_state =
         AgxwCddAllocationStateLocked(Adapter, destination);
     AgxwCddTraceAllocation(
@@ -5583,6 +5814,7 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
     source = NULL;
     if (!ColorFill) {
         source = AgxwAllocationFromDriverHandle(SourceAllocation, Adapter);
+        AgxwAdoptNoteCddTouchLocked(Adapter, source);
         source_state = AgxwCddAllocationStateLocked(Adapter, source);
         AgxwCddTraceAllocation(
             Adapter, source, source_state, TRUE);
@@ -5915,6 +6147,70 @@ NTSTATUS AgxwExecuteCddPresentResident(
  * Phase 1 validates the complete range. Phase 2 performs only bounded counter
  * increments, so a refused request cannot leave a partial pin. */
 _Use_decl_annotations_
+/* Copy the application's primary into the driver-owned backing pages that were
+ * substituted for it.
+ *
+ * Only reachable for a primary that is not natively 16KiB-contiguous.  The
+ * backing is what DCP actually scans out, so this copy is not an optimisation
+ * detail -- it is the only thing that makes the panel show the current frame.
+ * It must therefore run on every present of such a surface, not just at map
+ * time, which is why it is factored out of the map path. */
+static NTSTATUS AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation)
+{
+    SIZE_T page_index;
+
+    if (Adapter == NULL || Allocation == NULL ||
+        Allocation->FallbackRecords == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (page_index = 0u; page_index < Allocation->ShadowPageCount;
+         page_index++) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record =
+            &Allocation->FallbackRecords[page_index];
+        PVOID source_mapping;
+
+        source_mapping = AgxwMemorySourceAliasMapLocked(
+            Adapter, &record->Alias, 0u);
+        if (source_mapping == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
+        KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
+        KeMemoryBarrier();
+        RtlCopyMemory(
+            record->Backing.CpuAddress, source_mapping,
+            NTASI_AGX_BO_UAT_PAGE_SIZE);
+        KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
+        KeMemoryBarrier();
+        AgxwMemorySourceAliasUnmapLocked(
+            Adapter, &record->Alias, source_mapping, 0u);
+        (VOID)InterlockedExchangeAdd64(
+            &Adapter->AllocationShadowCopyInBytes,
+            (LONG64)NTASI_AGX_BO_UAT_PAGE_SIZE);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* Per-present refresh of a fallback-backed scanout surface.  Takes the memory
+ * lock; the map path already holds it and calls the Locked helper directly. */
+NTSTATUS AgxwResyncDisplayFallbackBacking(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+    NTSTATUS status;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    AgxwMemoryLock(Adapter);
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    status = allocation == NULL
+                 ? STATUS_INVALID_HANDLE
+                 : AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(
+                       Adapter, allocation);
+    AgxwMemoryUnlock(Adapter);
+    return status;
+}
+
 NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
     uint64_t ApertureOffset, SIZE_T Length,
@@ -5927,6 +6223,7 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
     SIZE_T native_count;
     SIZE_T native_index;
     BOOLEAN complete_fallback = FALSE;
+    BOOLEAN adopted = FALSE;
     NTSTATUS status;
 
     if (ReferenceCount != NULL)
@@ -5938,6 +6235,38 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
         Adapter->AperturePagePfns == NULL ||
         KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_PARAMETER;
+    /* Scanout-donor adoption: this primary's displayed content IS its donor.
+     * Resolve every physical page from the donor, whose pages are exactly
+     * what Honeykrisp's UAT mapping lets DWM render into.  The retention and
+     * release machinery below then pins the DONOR's records/mappings, because
+     * every reference carries the resolved allocation.  The adopter's own
+     * PrimaryAddress says nothing about the donor's aperture placement, so
+     * the donor is resolved from its own ledger (supplied offset zero). */
+#if AGXW_ENABLE_SCANOUT_ADOPTION
+    if (allocation->AdoptSevered) {
+        (VOID)InterlockedIncrement(
+            &Adapter->AdoptDisplayReferenceFailures);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (allocation->ContentDonor != NULL) {
+        AGXW_ALLOCATION *donor = allocation->ContentDonor;
+
+        if (!AgxwAllocationValid(donor, Adapter) ||
+            donor->ContentAdopter != allocation ||
+            donor->Plan.allocation_size !=
+                allocation->Plan.allocation_size ||
+            Length > donor->Plan.allocation_size) {
+            (VOID)InterlockedIncrement(
+                &Adapter->AdoptDisplayReferenceFailures);
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        allocation = donor;
+        adopted = TRUE;
+        supplied_offset = 0u;
+        ApertureOffset = 0u;
+        (VOID)InterlockedIncrement(&Adapter->AdoptDisplayReferences);
+    }
+#endif
     status = AgxwResolveDisplayApertureOffsetLocked(
         Adapter, allocation, Length, &ApertureOffset, NULL);
     if (status == STATUS_NOT_FOUND && supplied_offset == 0u) {
@@ -5993,33 +6322,13 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
          * maps it, so first scanout does not depend on a later dirty rect.
          * All fallible validation and capacity checks have completed; this
          * commit has no partial-failure exit. */
-        for (native_index = 0u;
-             native_index < allocation->ShadowPageCount; native_index++) {
-            PAGXW_ALLOCATION_FALLBACK_RECORD record =
-                &allocation->FallbackRecords[native_index];
-            PVOID source_mapping;
-
-            source_mapping = AgxwMemorySourceAliasMapLocked(
-                Adapter, &record->Alias, 0u);
-            if (source_mapping == NULL) {
-                RtlSecureZeroMemory(
-                    References,
-                    native_count * sizeof(*References));
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            KeFlushIoBuffers(record->Alias.Mdl, FALSE, TRUE);
-            KeFlushIoBuffers(record->Backing.Mdl, TRUE, TRUE);
-            KeMemoryBarrier();
-            RtlCopyMemory(
-                record->Backing.CpuAddress, source_mapping,
-                NTASI_AGX_BO_UAT_PAGE_SIZE);
-            KeFlushIoBuffers(record->Backing.Mdl, FALSE, TRUE);
-            KeMemoryBarrier();
-            AgxwMemorySourceAliasUnmapLocked(
-                Adapter, &record->Alias, source_mapping, 0u);
-            (VOID)InterlockedExchangeAdd64(
-                &Adapter->AllocationShadowCopyInBytes,
-                (LONG64)NTASI_AGX_BO_UAT_PAGE_SIZE);
+        status = AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(
+            Adapter, allocation);
+        if (!NT_SUCCESS(status)) {
+            RtlSecureZeroMemory(
+                References,
+                native_count * sizeof(*References));
+            return status;
         }
         goto retain;
     }
@@ -6162,6 +6471,9 @@ retain:
         }
         reference->Retained = 1u;
     }
+    AgxwDiagLatchScanoutSampleLocked(
+        Adapter, References, native_count,
+        allocation->Plan.cached, adopted);
     *ReferenceCount = native_count;
     return STATUS_SUCCESS;
 }
@@ -6634,11 +6946,47 @@ static NTSTATUS AgxwCreateAllocationImpl(
         ExFreePoolWithTag(allocation, AGXW_ALLOCATION_POOL_TAG);
         return STATUS_NO_MEMORY;
     }
+#if AGXW_ENABLE_SCANOUT_ADOPTION
+    adapter->AllocationCreateGeneration++;
+    allocation->CreateGeneration = adapter->AllocationCreateGeneration;
+    allocation->ScanoutDonor = plan.scanout_donor != 0u ? TRUE : FALSE;
+    if (plan.adopt_content != 0u) {
+        ULONG failure_reason = AGXW_ADOPT_FAIL_NONE;
+        AGXW_ALLOCATION *donor = AgxwAdoptConsumeLatchLocked(
+            adapter, plan.allocation_size, &failure_reason);
+
+        if (donor == NULL) {
+            /* Fail the whole create: a primary whose displayed content is
+             * not the donor DWM rendered into must never exist. */
+            (VOID)InterlockedIncrement(&adapter->AdoptFailureCount);
+            (VOID)InterlockedExchange(
+                &adapter->AdoptLastFailureReason, (LONG)failure_reason);
+            AgxwMemoryUnlock(adapter);
+            if (resource != NULL) {
+                ExFreePoolWithTag(resource, AGXW_RESOURCE_POOL_TAG);
+            }
+            AgxwMemoryDestroyAllocationFallbackAdmission(
+                adapter, allocation);
+            allocation->Adapter = NULL;
+            ExFreePoolWithTag(allocation, AGXW_ALLOCATION_POOL_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
+        allocation->ContentDonor = donor;
+        donor->ContentAdopter = allocation;
+        (VOID)InterlockedIncrement(&adapter->AdoptSuccessCount);
+        (VOID)InterlockedIncrement(&adapter->AdoptActiveCount);
+    }
+#endif /* AGXW_ENABLE_SCANOUT_ADOPTION */
     allocation->Next = adapter->AllocationList;
     adapter->AllocationList = allocation;
     adapter->AllocationCount++;
     (VOID)InterlockedExchangeAdd(
         &adapter->AllocationFallbackCapacity, (LONG)shadow_pages);
+#if AGXW_ENABLE_SCANOUT_ADOPTION
+    if (allocation->ScanoutDonor) {
+        AgxwAdoptLatchDonorLocked(adapter, allocation);
+    }
+#endif
     AgxwMemoryUnlock(adapter);
 
     /* This miniport registers the WDDM 2.0 (0x5023) DDI.  At that boundary
@@ -6948,6 +7296,7 @@ NTSTATUS AgxwDestroyAllocation(
                 AgxwMemoryFallbackReleaseCommittedLocked(adapter, record);
             }
         }
+        AgxwAdoptUnlinkForDestroyLocked(adapter, allocation);
         *link = allocation->Next;
         adapter->AllocationCount--;
         (VOID)InterlockedExchangeAdd(
@@ -6973,3 +7322,150 @@ NTSTATUS AgxwDestroyAllocation(
     }
     return STATUS_SUCCESS;
 }
+
+/* -------------------------------------------------------------------------
+ * v51 diagnostics: adoption counters plus the on-demand panel-source read.
+ *
+ * The sampler maps the physical pages latched by the most recent successful
+ * display page-reference (the exact pages the display transport was given)
+ * and ORs their bytes.  scanout_sample_byte_or != 0 is therefore direct
+ * evidence that the memory the panel scans out contains pixels -- the
+ * one-boot verdict for scanout-donor adoption.  Bounded: at most
+ * AGXW_DIAG_SCANOUT_SAMPLE_MAX native pages, first 4 KiB of each, mapped
+ * read-only once per query.  Runs only from the PASSIVE QueryAdapterInfo
+ * path; a benign race against surface eviction can at worst sample stale
+ * pixels, never write anything.
+ * ------------------------------------------------------------------------- */
+
+#if AGXW_ENABLE_SCANOUT_ADOPTION
+typedef struct _AGXW_DIAG_SAMPLE_MDL {
+    MDL Mdl;
+    PFN_NUMBER Pfns[AGXW_DIAG_SCANOUT_SAMPLE_MAX];
+} AGXW_DIAG_SAMPLE_MDL;
+
+_Use_decl_annotations_
+VOID AgxwFillAdoptionDiagnostics(
+    PAGXW_ADAPTER Adapter, struct agxw_paging_diagnostics *Diagnostics)
+{
+    uint64_t sample[AGXW_DIAG_SCANOUT_SAMPLE_MAX];
+    AGXW_DIAG_SAMPLE_MDL mdl_storage;
+    PPFN_NUMBER pfns;
+    PVOID mapping;
+    LONG count;
+    LONG cached;
+    LONG adopted;
+    LONG generation;
+    LONG index;
+    uint32_t byte_or = 0u;
+    uint32_t nonzero_pages = 0u;
+
+    if (Adapter == NULL || Diagnostics == NULL)
+        return;
+    Diagnostics->adopt_donor_latch_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptDonorLatchCount, 0, 0);
+    Diagnostics->adopt_donor_latch_overwrites =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptDonorLatchOverwrites, 0, 0);
+    Diagnostics->adopt_success_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptSuccessCount, 0, 0);
+    Diagnostics->adopt_failure_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptFailureCount, 0, 0);
+    Diagnostics->adopt_last_failure_reason =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptLastFailureReason, 0, 0);
+    Diagnostics->adopt_active_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptActiveCount, 0, 0);
+    Diagnostics->adopt_severed_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptSeveredCount, 0, 0);
+    Diagnostics->adopt_display_references =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptDisplayReferences, 0, 0);
+    Diagnostics->adopt_display_reference_failures =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptDisplayReferenceFailures, 0, 0);
+    Diagnostics->adopt_cdd_touch_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AdoptCddTouchCount, 0, 0);
+    Diagnostics->scanout_sample_status = (int32_t)STATUS_NOT_FOUND;
+    Diagnostics->scanout_sample_pages = 0u;
+    Diagnostics->scanout_sample_nonzero_pages = 0u;
+    Diagnostics->scanout_sample_byte_or = 0u;
+    Diagnostics->scanout_sample_adopted = 0u;
+    Diagnostics->scanout_sample_generation = 0u;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        Diagnostics->scanout_sample_status =
+            (int32_t)STATUS_INVALID_DEVICE_STATE;
+        return;
+    }
+    AgxwMemoryLock(Adapter);
+    count = InterlockedCompareExchange(
+        &Adapter->DiagScanoutSampleCount, 0, 0);
+    cached = InterlockedCompareExchange(
+        &Adapter->DiagScanoutSampleCached, 0, 0);
+    adopted = InterlockedCompareExchange(
+        &Adapter->DiagScanoutSampleAdopted, 0, 0);
+    generation = InterlockedCompareExchange(
+        &Adapter->DiagScanoutSampleGeneration, 0, 0);
+    if (count > 0 && count <= (LONG)AGXW_DIAG_SCANOUT_SAMPLE_MAX) {
+        RtlCopyMemory(sample, (const VOID *)Adapter->DiagScanoutSamplePhysical,
+                      (SIZE_T)count * sizeof(sample[0]));
+    }
+    AgxwMemoryUnlock(Adapter);
+
+    Diagnostics->scanout_sample_adopted = adopted != 0 ? 1u : 0u;
+    Diagnostics->scanout_sample_generation = (uint32_t)generation;
+    if (count <= 0 || count > (LONG)AGXW_DIAG_SCANOUT_SAMPLE_MAX) {
+        return; /* nothing referenced for display yet: NOT_FOUND stands */
+    }
+    for (index = 0; index < count; index++) {
+        if (sample[index] == 0u ||
+            sample[index] >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+            (sample[index] & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u) {
+            Diagnostics->scanout_sample_status =
+                (int32_t)STATUS_INVALID_ADDRESS;
+            return;
+        }
+    }
+    RtlZeroMemory(&mdl_storage, sizeof(mdl_storage));
+    MmInitializeMdl(&mdl_storage.Mdl, NULL,
+                    (SIZE_T)count * PAGE_SIZE);
+    mdl_storage.Mdl.MdlFlags |= MDL_PAGES_LOCKED;
+    pfns = MmGetMdlPfnArray(&mdl_storage.Mdl);
+    for (index = 0; index < count; index++) {
+        pfns[index] = (PFN_NUMBER)(sample[index] >> PAGE_SHIFT);
+    }
+    mapping = MmMapLockedPagesSpecifyCache(
+        &mdl_storage.Mdl, KernelMode,
+        cached != 0 ? MmCached : MmWriteCombined, NULL, FALSE,
+        NormalPagePriority | MdlMappingNoExecute | MdlMappingNoWrite);
+    if (mapping == NULL) {
+        Diagnostics->scanout_sample_status =
+            (int32_t)STATUS_INSUFFICIENT_RESOURCES;
+        return;
+    }
+    for (index = 0; index < count; index++) {
+        const UCHAR *page = (const UCHAR *)mapping +
+                            (SIZE_T)index * PAGE_SIZE;
+        uint32_t page_or = 0u;
+        SIZE_T offset;
+
+        for (offset = 0u; offset < PAGE_SIZE; offset++) {
+            page_or |= page[offset];
+        }
+        byte_or |= page_or;
+        if (page_or != 0u)
+            nonzero_pages++;
+    }
+    MmUnmapLockedPages(mapping, &mdl_storage.Mdl);
+    Diagnostics->scanout_sample_status = (int32_t)STATUS_SUCCESS;
+    Diagnostics->scanout_sample_pages = (uint32_t)count;
+    Diagnostics->scanout_sample_nonzero_pages = nonzero_pages;
+    Diagnostics->scanout_sample_byte_or = byte_or;
+}
+#endif /* AGXW_ENABLE_SCANOUT_ADOPTION */

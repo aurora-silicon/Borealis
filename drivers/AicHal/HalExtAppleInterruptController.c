@@ -261,13 +261,21 @@ static void NtasiRecord(ULONG Step)
  * (and pick NTASI_FIQ_ARM_CPU) only to reproduce the experiment.
  */
 #ifndef NTASI_FIQ_PASSTHROUGH_ENABLE
-#define NTASI_FIQ_PASSTHROUGH_ENABLE 0
+#define NTASI_FIQ_PASSTHROUGH_ENABLE 1
 #endif
 #ifndef NTASI_FIQ_ARM_CPU
-#define NTASI_FIQ_ARM_CPU 0u
+#define NTASI_FIQ_ARM_CPU 2u
+#endif
+#ifndef NTASI_FIQ_ARM_ALL
+#define NTASI_FIQ_ARM_ALL 1u
+#endif
+/* Nonzero: when ARM_ALL is 0, arm exactly the CPUs in this bit mask instead of
+ * the single NTASI_FIQ_ARM_CPU.  Experiment knob for intermediate core counts. */
+#ifndef NTASI_FIQ_ARM_MASK
+#define NTASI_FIQ_ARM_MASK 0u
 #endif
 #ifndef NTASI_FIQ_ARM_DELAY_SECONDS
-#define NTASI_FIQ_ARM_DELAY_SECONDS 150u
+#define NTASI_FIQ_ARM_DELAY_SECONDS 15u
 #endif
 #define NTASI_MPIDR_AFFINITY_MASK   UINT64_C(0x000000ff00ffffff)
 #define NTASI_AIC_NO_TARGET_CPU     UINT32_C(0xff)
@@ -2014,6 +2022,75 @@ static volatile LONG gNtasiFiqArmResult[NTASI_AIC_MAX_CPUS];
 static volatile LONGLONG gNtasiFiqServiced;                  /* total callback invocations */
 
 /*
+ * PSTATE.F ownership -- the missing half of the zero-trap FIQ path.
+ *
+ * Boot F5 proved (and the SPSR_EL2 probe in m1n1's reflected FIQ path now
+ * measures directly) that Windows runs at EL1 with PSTATE.F set (FIQ masked) in
+ * 100% of steady-state samples on every CPU, even when PSTATE.I is clear.  With
+ * HCR.FMO cleared on a passthrough CPU the raw Apple timer FIQ reaches EL1 but,
+ * with F masked, is never taken: the callback never runs and that CPU's clock
+ * freezes.
+ *
+ * Windows' GIC-derived HAL gates IRQL through the controller-priority callback
+ * (our AppleAicSetPriority -> per-source AIC masks / ICC_PMR on GIC), NOT
+ * through PSTATE.F -- F is simply never used, so it is left permanently masked.
+ * Nothing in the stock HAL owns F.  So the AIC HAL extension takes ownership of
+ * it here: on an armed CPU, every IRQL transition unconditionally unmasks F
+ * (see NtasiFiqOwnPstateF for why masking by IRQL was wrong).  The Apple timer
+ * FIQ is level-triggered, so once it is asserted
+ * the first DAIFClr edge takes it immediately -- before any subsequent Windows
+ * instruction (including an exception-return that would restore F=1) can run.
+ * Delivery downstream is unchanged: the SERVICE SMC still posts the synthetic
+ * AIC EVENT + HCR.VI doorbell, so Windows' clock ISR / IPI dispatch run exactly
+ * as under reflection.
+ *
+ * Gated strictly on gNtasiFiqArmed[Cpu]: a reflection CPU (FMO=1) never has its
+ * guest F touched, so the experiment is isolated to the armed CPU.
+ */
+static FORCEINLINE VOID NtasiFiqUnmaskPstateF(VOID)
+{
+    __asm__ __volatile__("msr DAIFClr, #1" ::: "memory");
+}
+
+/*
+ * The IRQL-management owner of PSTATE.F.  Called from AppleAicSetPriority on
+ * every transition (and once at arm time).  No-op unless this CPU is armed for
+ * FIQ passthrough.
+ */
+static VOID
+NtasiFiqOwnPstateF(PNTASI_AIC_CONTEXT Context, ULONG Cpu, ULONG NewPriority)
+{
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(NewPriority);
+
+    if (Cpu >= NTASI_AIC_MAX_CPUS ||
+        InterlockedCompareExchange(&gNtasiFiqArmed[Cpu], 0, 0) == 0) {
+        return;
+    }
+    /*
+     * ALWAYS unmask on an armed CPU; never mask by IRQL.  The earlier
+     * IRQL-conditional policy (mask F whenever the reflected timer line was
+     * inadmissible) made every raised-IRQL spin a window in which this CPU was
+     * deaf to the raw Apple FIQ -- and on a passthrough CPU that FIQ is the
+     * ONLY transport for both the timer and the Fast-IPI.  A CPU parked at
+     * IPI/SYNCH level with no EL2 traps then never sees a cross-CPU IPI, which
+     * deadlocked all-10 rendezvous (initiator waiting, one target deaf), and
+     * the mask/unmask edges raced the level FIQ into IRQL-bookkeeping
+     * inconsistencies (bugcheck 0xC8 observed).
+     *
+     * Unconditional unmask restores the reflection-era delivery contract: the
+     * FIQ is taken at any IRQL, the SERVICE SMC merely posts the synthetic AIC
+     * EVENT + HCR.VI doorbell (always safe -- see NtasiFiqCallback), and
+     * admissibility is enforced where it always was: in the accept path, with
+     * the m1n1 REPOST handshake deferring inadmissible ticks until IRQL drops.
+     * The FIQ handler itself still runs with F architecturally masked by
+     * exception entry, and m1n1's exit backstop no longer unmasks I-masked
+     * (fully-masked exception) contexts, so there is no re-entry storm.
+     */
+    NtasiFiqUnmaskPstateF();
+}
+
+/*
  * The raw-FIQ callback.  Runs in KiFIQException's raw-FIQ context at EL1 (FIQ
  * masked), invoked by the m1n1 patch via `blr`; the patch saved/restored LR
  * around the call, so this is an ordinary AAPCS leaf.  It must fully service the
@@ -2063,7 +2140,10 @@ static VOID NtasiMaybeArmFiqPassthrough(ULONG Cpu)
 
     if (!NTASI_FIQ_PASSTHROUGH_ENABLE)
         return;
-    if (Cpu != NTASI_FIQ_ARM_CPU)
+    if (!NTASI_FIQ_ARM_ALL &&
+        ((NTASI_FIQ_ARM_MASK != 0u)
+             ? (((1u << Cpu) & NTASI_FIQ_ARM_MASK) == 0u)
+             : (Cpu != NTASI_FIQ_ARM_CPU)))
         return;
     if (InterlockedCompareExchange(&gNtasiFiqArmed[Cpu], 0, 0) != 0)
         return;
@@ -2094,8 +2174,18 @@ static VOID NtasiMaybeArmFiqPassthrough(ULONG Cpu)
 
     result = NtasiFiqArmCall();
     gNtasiFiqArmResult[Cpu] = (LONG)result;
-    if (result == 0)
+    if (result == 0) {
         InterlockedExchange(&gNtasiFiqArmed[Cpu], 1);
+        /*
+         * Do NOT unmask F here: NtasiMaybeArmFiqPassthrough runs inside
+         * AppleAicAcceptAndGetSource (an interrupt handler at elevated IRQL).
+         * Clearing F here fires the pending raw timer FIQ *nested* inside that
+         * ISR, which perturbs CPU 0's IRQL/interrupt-nesting state and leaves it
+         * spinning at I-masked waiting for a clock tick it can no longer receive.
+         * Let the first F-clear come from the next SetPriority IRQL edge (clean,
+         * low-IRQL) and the m1n1 exit-time backstop instead.
+         */
+    }
 }
 
 /*
@@ -5635,6 +5725,14 @@ static VOID AppleAicSetPriority(PVOID InternalData, ULONG Priority)
         &Context->CurrentPriority[Cpu], (LONG)NewPriority);
     NTASI_QEMU_TRACE(UINT32_C(0xeb000000) | ((Cpu & 0xff) << 8) |
                      (NewPriority & 0xff));
+    /*
+     * Own PSTATE.F on every IRQL transition (even a same-priority one -- an
+     * intervening exception-return may have restored F=1).  Unmask F exactly
+     * when the reflected AIC timer line is admissible; the level Apple FIQ is
+     * taken on the DAIFClr edge whenever it is already asserted.  No-op unless
+     * this CPU is armed for FIQ passthrough.
+     */
+    NtasiFiqOwnPstateF(Context, Cpu, NewPriority);
     if (OldPriority == NewPriority) {
         return;
     }

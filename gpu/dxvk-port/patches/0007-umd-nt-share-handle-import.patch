@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 14 Aug 2026 12:10:00 -0400
+Subject: [PATCH] d3d11: import a shared KM resource by NT share handle
+
+The tagged local-allocation import (0002) borrows a same-process D3DKMT
+allocation handle. Hardware showed dxgkrnl scoping that handle to the D3DKMT
+device that created it, so the renamed DXVK/Honeykrisp device can never
+reference it: every MakeResident/MapGpuVirtualAddress issued through
+Honeykrisp's own device is refused before the KMD is consulted.
+
+The aliasing dxgkrnl does permit is opening a SHARED kernel resource into a
+second device. Aurora's UMD receives hKMResource in its OpenResource DDI and
+can mint an NT share handle for it with D3DKMTShareObjects. Add the matching
+private interop entry: construct a normal DXVK texture over that NT handle
+via the OPAQUE_WIN32 external-memory path, bypassing OpenSharedResource1's
+Wine-only \\.\SharedGpuResource metadata device entirely -- the caller
+already knows the exact texture description from the KMD's pinned 32-byte
+allocation blob.
+
+Appended after CreateTexture2DFromD3DKMTAllocation, so every existing interop
+vtable slot keeps its position. Handle ownership stays with the caller; the
+texture owns only the opened resource reference.
+---
+ src/d3d11/d3d11_interop.cpp | 55 ++++++++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_interop.h   |  7 ++++-
+ src/dxgi/dxgi_interfaces.h  | 26 +++++++++++++++++
+ 3 files changed, 87 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_interop.cpp b/src/d3d11/d3d11_interop.cpp
+--- a/src/d3d11/d3d11_interop.cpp
++++ b/src/d3d11/d3d11_interop.cpp
+@@ -215,4 +215,58 @@ namespace dxvk {
+       return E_INVALIDARG;
+     }
+   }
++
++  HRESULT STDMETHODCALLTYPE D3D11VkInterop::CreateTexture2DFromNtShareHandle(
++          const D3D11_TEXTURE2D_DESC1 *pDesc,
++          HANDLE hNtHandle,
++          ID3D11Texture2D **ppTexture2D) {
++
++    InitReturnPtr(ppTexture2D);
++
++    if (!pDesc || !hNtHandle || hNtHandle == INVALID_HANDLE_VALUE)
++      return E_INVALIDARG;
++
++    D3D11_COMMON_TEXTURE_DESC desc;
++    desc.Width          = pDesc->Width;
++    desc.Height         = pDesc->Height;
++    desc.Depth          = 1;
++    desc.MipLevels      = pDesc->MipLevels;
++    desc.ArraySize      = pDesc->ArraySize;
++    desc.Format         = pDesc->Format;
++    desc.SampleDesc     = pDesc->SampleDesc;
++    desc.Usage          = pDesc->Usage;
++    desc.BindFlags      = pDesc->BindFlags;
++    desc.CPUAccessFlags = pDesc->CPUAccessFlags;
++    desc.MiscFlags      = pDesc->MiscFlags;
++    desc.TextureLayout  = pDesc->TextureLayout;
++
++    // An NT share handle minted by D3DKMTShareObjects names a shared KM
++    // resource, so the OPAQUE_WIN32 external-memory path applies: the driver
++    // opens the resource into its own D3DKMT device, which is the only
++    // cross-device aliasing dxgkrnl permits. Keyed-mutex semantics are the
++    // caller's business and are not implied by the import.
++    desc.MiscFlags &= ~D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++    desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED
++                    | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
++
++    HRESULT hr = D3D11CommonTexture::NormalizeTextureProperties(&desc);
++
++    if (FAILED(hr))
++      return hr;
++
++    if (!ppTexture2D)
++      return S_FALSE;
++
++    // The Vulkan import does not take ownership of the NT handle; the
++    // caller may close it as soon as this method returns.
++    try {
++      Com<D3D11Texture2D> texture = new D3D11Texture2D(
++        m_device, &desc, nullptr, hNtHandle);
++      *ppTexture2D = texture.ref();
++      return S_OK;
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      return E_INVALIDARG;
++    }
++  }
+ }
+diff --git a/src/d3d11/d3d11_interop.h b/src/d3d11/d3d11_interop.h
+--- a/src/d3d11/d3d11_interop.h
++++ b/src/d3d11/d3d11_interop.h
+@@ -61,7 +61,12 @@ namespace dxvk {
+             const D3D11_TEXTURE2D_DESC1* pDesc,
+             UINT                         hAllocation,
+             ID3D11Texture2D**            ppTexture2D);
+-    
++
++    HRESULT STDMETHODCALLTYPE CreateTexture2DFromNtShareHandle(
++            const D3D11_TEXTURE2D_DESC1* pDesc,
++            HANDLE                       hNtHandle,
++            ID3D11Texture2D**            ppTexture2D);
++
+   private:
+     
+     IDXGIObject* m_container;
+diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
+--- a/src/dxgi/dxgi_interfaces.h
++++ b/src/dxgi/dxgi_interfaces.h
+@@ -431,6 +431,27 @@ IDXGIVkInteropDevice1 : public IDXGIVkInteropDevice {
+     const D3D11_TEXTURE2D_DESC1* pDesc,
+           UINT                  hAllocation,
+           ID3D11Texture2D**     ppTexture2D) = 0;
++
++  /**
++   * \brief Creates a texture over an NT share handle to a KM resource
++   *
++   * The counterpart of CreateTexture2DFromD3DKMTAllocation for the one
++   * cross-device aliasing dxgkrnl actually permits: a shared kernel
++   * resource. Aurora's D3D UMD mints the handle with D3DKMTShareObjects
++   * from the hKMResource its OpenResource DDI receives, and the Vulkan
++   * driver opens it into its own D3DKMT device via the standard
++   * OPAQUE_WIN32 external-memory path. No Wine-style shared-resource
++   * metadata is consulted; the caller supplies the exact texture
++   * description.
++   *
++   * Handle ownership stays with the caller, which may close it as soon
++   * as this method returns. The opened resource reference is owned by
++   * the returned texture and released with it.
++   */
++  virtual HRESULT STDMETHODCALLTYPE CreateTexture2DFromNtShareHandle(
++    const D3D11_TEXTURE2D_DESC1* pDesc,
++          HANDLE                hNtHandle,
++          ID3D11Texture2D**     ppTexture2D) = 0;
+ };
+ 
+ /**
+-- 
+2.50.1

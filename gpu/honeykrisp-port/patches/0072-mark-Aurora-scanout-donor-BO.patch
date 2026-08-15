@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 14 Aug 2026 12:00:00 -0400
+Subject: [PATCH] hk: mark the Aurora tight-linear scanout image's BO as the
+ KMD scanout-content donor
+
+dxgkrnl permits no cross-device aliasing of a bare allocation: the tagged
+local import is refused 242/242 (allocation handles are scoped to their
+creating device) and D3DKMTShareObjects rejects bare allocation handles
+with STATUS_INVALID_PARAMETER.  A desktop primary therefore cannot import
+this image, and this image cannot import the primary.  AppleAgxWddm joins
+the two inside the KMD instead: the BO backing a validated Aurora
+tight-linear scanout image (patch 0059's private pNext contract) declares
+itself AGXW_ALLOC_SCANOUT_DONOR at D3DKMTCreateAllocation, and the
+AGXW_ALLOC_ADOPT_EXISTING primary created immediately afterwards by the
+same process scans this BO's physical pages out.
+
+The donor is recognized at vkAllocateMemory through the dedicated-image
+chain (DXVK always allocates shared images dedicated) and forced into the
+write-combined class regardless of the Vulkan memory type, because the
+KMD's donor contract refuses cached scanout memory.  Every other
+allocation is unchanged, and the flag is D3DKMT-winsys-only.
+---
+ src/asahi/lib/agx_bo.h                 | 10 ++++++++++
+ src/asahi/lib/agx_d3dkmt_core.c        |  8 ++++++++
+ src/asahi/lib/agx_d3dkmt_core.h        |  1 +
+ src/asahi/lib/agx_d3dkmt_core_tests.c  |  5 +++++
+ src/asahi/vulkan/hk_device_memory.c    | 24 ++++++++++++++++++++++++
+ src/asahi/vulkan/hk_image.c            |  1 +
+ src/asahi/vulkan/hk_image.h            |  6 ++++++
+ 7 files changed, 55 insertions(+)
+
+--- a/src/asahi/lib/agx_bo.h
++++ b/src/asahi/lib/agx_bo.h
+@@ -37,6 +37,14 @@
+    /* BO is read-only from the GPU side
+     */
+    AGX_BO_READONLY = 1 << 5,
++
++   /* Windows D3DKMT only: this BO is Aurora's tight-linear scanout image and
++    * offers itself to the KMD as the content DONOR for the desktop primary
++    * the same process creates immediately afterwards (AppleAgxWddm
++    * agxw_contract.h AGXW_ALLOC_SCANOUT_DONOR).  Ignored by every other
++    * winsys.
++    */
++   AGX_BO_SCANOUT_DONOR = 1 << 6,
+ };
+ 
+ enum agx_va_flags {
+--- a/src/asahi/lib/agx_d3dkmt_core.c
++++ b/src/asahi/lib/agx_d3dkmt_core.c
+@@ -723,6 +723,13 @@
+    else
+       flags |= AGXW_ALLOC_VM_PRIVATE;
+ 
++   /* Aurora scanout donor: latches this allocation in the KMD as the pending
++    * content donor for the next ADOPT_EXISTING primary of this process.  The
++    * contract validator refuses a cached or VM-private donor, so the caller
++    * must have kept the BO shareable and write-combined. */
++   if (agx_bo_flags & AGX_D3DKMT_BO_SCANOUT_DONOR)
++      flags |= AGXW_ALLOC_SCANOUT_DONOR;
++
+    return flags;
+ }
+ 
+--- a/src/asahi/lib/agx_d3dkmt_core.h
++++ b/src/asahi/lib/agx_d3dkmt_core.h
+@@ -236,6 +236,7 @@
+ #define AGX_D3DKMT_BO_WRITEBACK (1u << 3)
+ #define AGX_D3DKMT_BO_SHAREABLE (1u << 4)
+ #define AGX_D3DKMT_BO_READONLY  (1u << 5)
++#define AGX_D3DKMT_BO_SCANOUT_DONOR (1u << 6)
+ 
+ /* A drm_asahi_gem_bind_op with the GEM handle already resolved to D3DKMT. */
+ struct agx_d3dkmt_bind {
+--- a/src/asahi/lib/agx_d3dkmt_core_tests.c
++++ b/src/asahi/lib/agx_d3dkmt_core_tests.c
+@@ -998,6 +998,11 @@
+    CHECK(agx_d3dkmt_agxw_alloc_flags(AGX_D3DKMT_BO_WRITEBACK) &
+          AGXW_ALLOC_WRITEBACK);
+    CHECK(!(agx_d3dkmt_agxw_alloc_flags(0) & AGXW_ALLOC_WRITEBACK));
++   CHECK(agx_d3dkmt_agxw_alloc_flags(AGX_D3DKMT_BO_SHAREABLE |
++                                     AGX_D3DKMT_BO_SCANOUT_DONOR) ==
++         (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR));
++   CHECK(!(agx_d3dkmt_agxw_alloc_flags(AGX_D3DKMT_BO_SHAREABLE) &
++           AGXW_ALLOC_SCANOUT_DONOR));
+ 
+    /* Shareable and VM-private are mutually exclusive by contract. */
+    uint32_t shared = agx_d3dkmt_agxw_alloc_flags(AGX_D3DKMT_BO_SHARED);
+--- a/src/asahi/vulkan/hk_device_memory.c
++++ b/src/asahi/vulkan/hk_device_memory.c
+@@ -273,6 +273,9 @@
+ 
+    const VkImportMemoryFdInfoKHR *fd_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
++   const VkMemoryDedicatedAllocateInfo *dedicated_info =
++      vk_find_struct_const(pAllocateInfo->pNext,
++                           MEMORY_DEDICATED_ALLOCATE_INFO);
+    const VkExportMemoryAllocateInfo *export_info =
+       vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
+ #ifdef _WIN32
+@@ -375,6 +378,25 @@
+          bo_flags |= AGX_BO_WRITEBACK;
+ 
+ #ifdef _WIN32
++      /* Aurora scanout donor: a fresh exportable dedicated allocation for a
++       * validated tight-linear scanout image declares itself to the KMD so
++       * the desktop primary created next by this process can adopt its
++       * physical pages (there is no working cross-device import on dxgkrnl).
++       * Forced write-combined regardless of the Vulkan memory type: the KMD
++       * scans these exact pages out and its donor contract refuses the
++       * cached class.  GPU coherency is unaffected; only the rare CPU map of
++       * this one image pays the write-combined read cost. */
++      if (dedicated_info != NULL &&
++          dedicated_info->image != VK_NULL_HANDLE &&
++          win32_type != AGX_D3DKMT_EXTERNAL_MEMORY_NONE) {
++         VK_FROM_HANDLE(hk_image, dedicated_image, dedicated_info->image);
++
++         if (dedicated_image->aurora_tight_linear) {
++            bo_flags = (enum agx_bo_flags)(
++               ((uint32_t)bo_flags | AGX_BO_SCANOUT_DONOR) &
++               ~(uint32_t)AGX_BO_WRITEBACK);
++         }
++      }
+       if (win32_type != AGX_D3DKMT_EXTERNAL_MEMORY_NONE) {
+          mem->bo = agx_d3dkmt_bo_create_external(
+             &dev->dev, aligned_size, 0, bo_flags, win32_type, "App memory");
+--- a/src/asahi/vulkan/hk_image.c
++++ b/src/asahi/vulkan/hk_image.c
+@@ -882,6 +882,7 @@
+    }
+ 
+    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
++   image->aurora_tight_linear = aurora != NULL;
+ 
+    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+--- a/src/asahi/vulkan/hk_image.h
++++ b/src/asahi/vulkan/hk_image.h
+@@ -75,6 +75,11 @@
+ 
+    uint8_t plane_count;
+    struct hk_image_plane planes[3];
++
++   /* This image passed the Aurora tight-linear scanout validation
++    * (hk_aurora_scanout.h).  Its dedicated device memory is created as the
++    * KMD's scanout-content donor. */
++   bool aurora_tight_linear;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+-- 
+2.50.1
