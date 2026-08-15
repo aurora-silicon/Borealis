@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Keep every J813 AIC alias carrier holding the SAME {published, physical} pair.
 
-J813 publishes two devices whose real AIC lines are illegal Windows GSIVs
-(1024..4095 is GIC's reserved INTID gap): dockchannel-mtp on 1277 and ans on
-1155.  Each is published to Windows under a legal alias, and the renumbering is
+J813 publishes three devices whose real AIC lines are illegal Windows GSIVs
+(1024..4095 is GIC's reserved INTID gap): dockchannel-mtp on 1277, ans on 1155,
+and usb-drd0 on 1511.  Each is published to Windows under a legal alias, and
+the renumbering is
 performed by whichever carrier is live for that boot -- m1n1's emulated GICv3
 for the storage and input images, or HalExtAppleInterruptController reading the
 CSRT's ALI2 tail for the AIC-HAL image.
@@ -39,6 +40,13 @@ J813_FDF = (
 # The pairs this SoC ships, as {published GSIV: physical AIC line}.
 MTP = (995, 1277)
 ANS = (996, 1155)
+# usb-drd0 = the LEFT Type-C port. 1511 is interrupts[0] of /arm-io/usb-drd0,
+# the DWC3/xHCI controller line. usb-drd1 (the right port) is deliberately NOT
+# aliased: it carries the debug proxy's own cable, and m1n1 removes its ADT
+# node from the guest device tree so nothing downstream can claim it.
+USB = (997, 1511)
+
+ALIASES = [MTP, ANS, USB]
 
 
 def csrt_alias_pairs():
@@ -84,8 +92,8 @@ class J813AicAliasAgreementTests(unittest.TestCase):
             J813_DSC,
         )
 
-    def test_m1n1_renumbers_both_devices(self):
-        self.assertEqual(m1n1_alias_pairs(), [MTP, ANS])
+    def test_m1n1_renumbers_every_aliased_device(self):
+        self.assertEqual(m1n1_alias_pairs(), ALIASES)
 
     def test_csrt_ali2_tail_matches_m1n1(self):
         # Byte-for-byte the same mapping, so a boot that hands the AIC to the
