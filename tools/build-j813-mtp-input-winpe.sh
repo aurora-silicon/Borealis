@@ -148,6 +148,39 @@ serial_enabled=${AURORA_WINPE_SERIAL:-0}
 # starts).  Set this to 1 only when the goal is an interactive WinPE shell and
 # Setup is expendable -- see the comment where aurora-serial.cmd is generated.
 serial_shell=${AURORA_WINPE_SERIAL_SHELL:-0}
+# AURORA_WINPE_SETUP_FROM_MEDIA=1 -- boot straight into the Setup that lives on
+# the STAGED media rather than the one Setup's own boot.wim starts.
+#
+# This RAM disk carries sources/boot.wim and nothing else: there is no
+# install.wim on it and there is no room for one (the image is a FAT RAM disk
+# and install.wim is ~7 GB).  So the Setup that autostarts here reaches the
+# apply step and fails for want of an image.  The real media is an SSD
+# partition written from macOS, whose drive letter Windows assigns at runtime
+# and which therefore cannot be baked into a path.
+#
+# aurora-setup.cmd finds it by looking for sources\install.wim across the
+# drive letters and launches THAT setup.exe, inside this same WinPE -- so the
+# drivers seeded above are already loaded and serving when it starts.
+setup_from_media=${AURORA_WINPE_SETUP_FROM_MEDIA:-0}
+# AURORA_WINPE_FIX_INPUT=1 repairs an ALREADY-INSTALLED Windows in place.
+#
+# build-j813-windows-install-wim.sh shipped the MTP devnode without
+# LowerFilters=vhf, which this script has always written.  The driver links
+# vhfkm.lib, and VHF only works when vhf.sys is attached beneath the device, so
+# on the installed system every endpoint failed VhfCreate with 0xc00000bb
+# STATUS_NOT_SUPPORTED and no keyboard or trackpad appeared -- measured
+# 2026-08-14 with the whole MTP bootstrap otherwise clean (Enable, Firmware,
+# ResetAssert/Release Will+Has, all status=0, both descriptors complete).
+#
+# The injector is fixed for future installs.  This mode exists so an existing
+# install does not have to be redone: WinPE is the only context that can write
+# that hive, because macOS mounts the NTFS volume read-only and the value has to
+# be set while the system is offline.
+fix_input=${AURORA_WINPE_FIX_INPUT:-0}
+if [[ $fix_input == 1 && $setup_from_media == 1 ]]; then
+    print -u2 'AURORA_WINPE_FIX_INPUT=1 and AURORA_WINPE_SETUP_FROM_MEDIA=1 both own winpeshl.ini; pick one'
+    exit 2
+fi
 serial_driver_dir=${APPLE_SERIAL_PACKAGE:-$project_dir/build/apple-serial}
 serial_sys=$serial_driver_dir/AppleSerial.sys
 serial_service_name='AppleSerial'
@@ -172,7 +205,29 @@ ans_service_name='AppleNvmeSart3'
 # resolves to ';readonly=1' only for a readonly-validation build. A mismatch
 # here is not cosmetic -- the driver parses this string for its profile AND its
 # write policy, and refuses to start on anything it does not recognise.
+#
+# READ IT OUT OF THE INF RATHER THAN RESTATING IT.  This was the standard-mode
+# string only, which made a readonly-validation package UNBUILDABLE: the
+# readback check below correctly rejected the disagreement, so the one image
+# that physically cannot damage the internal SSD was the one this script
+# refused to produce.  That is backwards on a machine whose only NVMe device
+# holds the operator's macOS install -- the safe image must be the easy one.
+# The profile prefix is still asserted, so a wrong or truncated INF cannot
+# quietly redirect the driver onto another SART generation.
 ans_driver_parameter='profile=modern;sart=3'
+if [[ -f $ans_driver_dir/AppleNvme.inf ]]; then
+    ans_inf_driver_parameter=$(sed -n \
+        's/^HKR,"Parameters\\Device","DriverParameter",[^,]*,"\(.*\)"$/\1/p' \
+        "$ans_driver_dir/AppleNvme.inf" | tail -1)
+    if [[ -n $ans_inf_driver_parameter ]]; then
+        [[ $ans_inf_driver_parameter == 'profile=modern;sart=3'* ]] || {
+            print -u2 'built AppleNvme.inf does not carry a sart=3 DriverParameter:'
+            print -u2 "  $ans_inf_driver_parameter"
+            exit 3
+        }
+        ans_driver_parameter=$ans_inf_driver_parameter
+    fi
+fi
 ans_device_desc='Apple ANS NVMe storage controller'
 # SCSIAdapter.  AppleNvme is a StorPort miniport, not a KMDF driver, so it
 # needs no Parameters\Wdf binding and no lower filter.
@@ -409,6 +464,28 @@ hive_commands=$work_dir/hives/mtp-input.hivex
     print -r -- "string:$service_name"
     print -r -- 'ClassGUID'
     print -r -- "string:$class_guid"
+    # The storage adapter gets one too, when it is being injected.
+    #
+    # Written HERE rather than in the ANS section below because the whole file
+    # is a single hivexsh command stream: the key was created (or found) just
+    # above, so this can cd straight into it.  Probing again from the ANS
+    # section would test the on-disk hive, which still lacks the key that this
+    # very script is about to add, and would emit a second `add
+    # CriticalDeviceDatabase` -- which hivexsh fails on.
+    #
+    # Boot start alone is not enough: it loads the driver image, but PnP still
+    # has to bind the enumerated ACPI\NTAS2003 device to a service, and in a
+    # Setup boot.wim there is no driver store to consult.  This is the binding.
+    if [[ $ans_enabled == 1 ]]; then
+        print -r -- 'cd \ControlSet001\Control\CriticalDeviceDatabase'
+        print -r -- "add ${acpi_enumerator}#${ans_acpi_hid}"
+        print -r -- "cd ${acpi_enumerator}#${ans_acpi_hid}"
+        print -r -- 'setval 2'
+        print -r -- 'Service'
+        print -r -- "string:$ans_service_name"
+        print -r -- 'ClassGUID'
+        print -r -- "string:$ans_class_guid"
+    fi
     # No CriticalDeviceDatabase entry is written for the VHF children this
     # driver creates (compatible id HID_DEVICE_SYSTEM_VHF).  One was built and
     # measured in QEMU against this image and it changed nothing -- the child
@@ -576,8 +653,31 @@ hive_commands=$work_dir/hives/mtp-input.hivex
         print -r -- 'setval 5'
         print -r -- 'Type'
         print -r -- 'dword:00000001'
+        # BOOT START (0), unlike AppleMtpHid above -- and the reason they differ
+        # matters, because the MTP comment says boot start "is wrong" and that
+        # must not be read as a rule for this driver.
+        #
+        # AppleMtpHid is a KMDF HID function driver: boot start orders it ahead
+        # of Wdf01000 and ahead of the ACPI enumeration it needs.  AppleNvme is
+        # a StorPort miniport in the "SCSI Miniport" group, which is precisely
+        # the class of driver Windows expects to load at boot -- it is how any
+        # storage adapter is present before anything enumerates disks.
+        #
+        # MEASURED 2026-08-14, why this changed from demand start (3): the
+        # driver DID start and the disk WAS built (diskpart in Setup showed
+        # `Disk 0  465 GB  226 GB free  Gpt *`, and the SRB trace showed
+        # READ10 -> SUCCESS), yet Setup still displayed "a media driver your
+        # computer needs is missing" because it had already taken its device
+        # inventory and never re-queried.  Clicking Next re-enumerated and the
+        # disk appeared.  Loading at boot is the fix for the timing, and it is
+        # also required verbatim by the INSTALLED image later, so proving it
+        # here de-risks that too.
+        #
+        # ErrorControl stays 1 (Normal): if this driver fails at boot the
+        # failure is logged and boot continues, so a boot-start miniport cannot
+        # brick the WinPE image.
         print -r -- 'Start'
-        print -r -- 'dword:00000003'
+        print -r -- 'dword:00000000'
         print -r -- 'ErrorControl'
         print -r -- 'dword:00000001'
         print -r -- 'ImagePath'
@@ -662,6 +762,46 @@ hive_commands=$work_dir/hives/mtp-input.hivex
         print -r -- 'ConfigFlags'
         print -r -- 'dword:00000000'
         print -r -- "cd \\ControlSet001\\Enum\\$acpi_enumerator\\$acpi_hid\\$acpi_instance"
+        # LET THE DRIVER'S OWN REFUSAL REACH THE HOST.
+        #
+        # AppleNvme's ANS_LOG is DbgPrintEx(DPFLTR_IHVDRIVER_ID,
+        # DPFLTR_ERROR_LEVEL, ...) and every FATAL gate in HwFindAdapter names
+        # itself through it -- but Kd_IHVDRIVER_Mask is 0 by default, so all of
+        # it is discarded before it is written anywhere.  MEASURED on the
+        # 2026-08-14 boot: ACPI\NTAS2003\0 came up state=Removed problem=10
+        # (CM_PROB_FAILED_START) with status 0xC0000001, and the driver's
+        # explanation of WHY existed only in filtered-away strings.
+        #
+        # Setting the mask routes those lines into nt!KdPrintCircularBuffer,
+        # which the host reads straight out of guest memory with one
+        # `abg hv eval` -- no debugger, no serial port, no shell, nothing the
+        # guest has to cooperate with.  Verified live: the symbol resolves, the
+        # buffer is allocated (4096 bytes) and it is otherwise empty.
+        #
+        # BIT 0 ONLY (DPFLTR_ERROR_LEVEL), not 0xFFFFFFFF.  AppleMtpHid and
+        # AppleSerial log under the SAME component id, and the buffer is a
+        # single 4 KiB ring: opening every level lets ordinary input chatter
+        # overwrite the one start failure this exists to capture.
+        print -r -- 'cd \ControlSet001\Control'
+        if ! printf 'cd \\ControlSet001\\Control\\Session Manager\nquit\n' | \
+            hivexsh "$system_hive" >/dev/null 2>&1; then
+            print -r -- 'add Session Manager'
+        fi
+        print -r -- 'cd Session Manager'
+        if ! printf \
+            'cd \\ControlSet001\\Control\\Session Manager\\Debug Print Filter\nquit\n' | \
+            hivexsh "$system_hive" >/dev/null 2>&1; then
+            print -r -- 'add Debug Print Filter'
+        fi
+        print -r -- 'cd Debug Print Filter'
+        print -r -- 'setval 1'
+        print -r -- 'IHVDRIVER'
+        print -r -- 'dword:00000001'
+        # BACK TO THE MTP DEVNODE.  hivexsh `cd` is stateful and the
+        # Interrupt Management subtree below belongs to ACPI\NTAS0050\0; without
+        # this it would be created under Debug Print Filter instead, silently
+        # dropping the affinity policy from the device that needs it.
+        print -r -- "cd \\ControlSet001\\Enum\\$acpi_enumerator\\$acpi_hid\\$acpi_instance"
     fi
     print -r -- 'add Interrupt Management'
     print -r -- 'cd Interrupt Management'
@@ -670,10 +810,46 @@ hive_commands=$work_dir/hives/mtp-input.hivex
     print -r -- 'setval 1'
     print -r -- 'DevicePolicy'
     print -r -- 'dword:00000003'
+    # WINDOWS 11 HARDWARE GATE.  MEASURED 2026-08-14: Setup stops at "This PC
+    # doesn't currently meet Windows 11 system requirements" naming TPM 2.0 and
+    # Secure Boot.  Both complaints are accurate -- J813 exposes no TPM to the
+    # guest and Mu implements no Secure Boot -- so the check can only be
+    # bypassed, never satisfied.
+    #
+    # LabConfig is the switch Setup itself reads at launch.  In an OFFLINE
+    # SYSTEM hive it lives at \Setup\LabConfig, NOT under ControlSet001: the
+    # live path is HKLM\SYSTEM\Setup, and HKLM\SYSTEM *is* this hive's root.
+    #
+    # Probing the on-disk hive is correct here because nothing earlier in this
+    # generated stream creates either key.
+    print -r -- 'cd \'
+    if ! printf 'cd \\Setup\nquit\n' | hivexsh "$system_hive" >/dev/null 2>&1; then
+        print -r -- 'add Setup'
+    fi
+    print -r -- 'cd Setup'
+    if ! printf 'cd \\Setup\\LabConfig\nquit\n' | \
+        hivexsh "$system_hive" >/dev/null 2>&1; then
+        print -r -- 'add LabConfig'
+    fi
+    print -r -- 'cd LabConfig'
+    print -r -- 'setval 2'
+    print -r -- 'BypassTPMCheck'
+    print -r -- 'dword:00000001'
+    print -r -- 'BypassSecureBootCheck'
+    print -r -- 'dword:00000001'
     print -r -- 'commit'
     print -r -- 'quit'
 } >"$hive_commands"
 hivexsh -w -f "$hive_commands" "$system_hive"
+
+for labconfig_value in BypassTPMCheck BypassSecureBootCheck; do
+    labconfig_readback=$(printf 'cd \\Setup\\LabConfig\nlsval %s\nquit\n' \
+        "$labconfig_value" | hivexsh "$system_hive")
+    [[ $labconfig_readback == 1 ]] || {
+        print -u2 "LabConfig $labconfig_value readback mismatch: $labconfig_readback"
+        exit 3
+    }
+done
 
 service_readback=$(printf 'cd \\ControlSet001\\Services\\%s\nlsval ImagePath\nquit\n' \
     "$service_name" | hivexsh "$system_hive")
@@ -724,17 +900,50 @@ if [[ $ans_enabled == 1 ]]; then
         print -u2 "ANS UncachedExtAlignment readback is not 14: $ans_align_readback"
         exit 3
     }
-    if [[ -f $ans_driver_dir/AppleNvme.inf ]]; then
-        ans_inf_parameter=$(sed -n \
-            's/^HKR,"Parameters\\Device","DriverParameter",[^,]*,"\(.*\)"$/\1/p' \
-            "$ans_driver_dir/AppleNvme.inf" | tail -1)
-        [[ -z $ans_inf_parameter || $ans_inf_parameter == "$ans_driver_parameter" ]] || {
-            print -u2 "ANS DriverParameter disagrees with the built INF:"
-            print -u2 "  seeded: $ans_driver_parameter"
-            print -u2 "  INF:    $ans_inf_parameter"
+    # The seeded string now COMES FROM the INF, so re-comparing them proves
+    # nothing.  Cross-check the other pairing instead, which a derived value
+    # cannot catch and which is the one that actually silently misbehaves: the
+    # .sys and the .inf must be halves of the SAME build.  BUILD-MODE.txt
+    # records the policy the binary was compiled with, and the driver rejects
+    # a DriverParameter that disagrees with its own compiled-in policy
+    # ("FATAL read-only policy rejected DriverParameter") -- which on hardware
+    # looks like a device that simply refuses to start.
+    if [[ -f $ans_driver_dir/BUILD-MODE.txt ]]; then
+        ans_build_readonly=$(sed -n 's/^require_read_only=//p' \
+            "$ans_driver_dir/BUILD-MODE.txt" | tail -1)
+        ans_parameter_readonly=0
+        [[ $ans_driver_parameter == *';readonly=1'* ]] && ans_parameter_readonly=1
+        [[ $ans_build_readonly == "$ans_parameter_readonly" ]] || {
+            print -u2 'AppleNvme package is internally inconsistent:'
+            print -u2 "  BUILD-MODE.txt require_read_only=$ans_build_readonly"
+            print -u2 "  DriverParameter=$ans_driver_parameter"
+            print -u2 'the .sys and .inf are from different builds'
             exit 3
         }
+        if [[ $ans_parameter_readonly == 1 ]]; then
+            print 'ANS package is a READ-ONLY validation build: the miniport'
+            print 'fails every write with SCSI ASC 0x27 (WRITE PROTECTED)'
+        fi
     fi
+    # The debug-print filter, and the thing it is easiest to break.
+    ans_filter_readback=$(printf \
+        'cd \\ControlSet001\\Control\\Session Manager\\Debug Print Filter\nlsval IHVDRIVER\nquit\n' | \
+        hivexsh "$system_hive")
+    [[ $ans_filter_readback == 1 || $ans_filter_readback == 0x1 ]] || {
+        print -u2 "IHVDRIVER debug print filter readback is not 1: $ans_filter_readback"
+        exit 3
+    }
+    # hivexsh's `cd` is stateful, so writing the filter key mid-script can
+    # silently re-parent everything after it.  Assert the MTP devnode still
+    # owns its affinity policy rather than trusting the ordering.
+    ans_affinity_readback=$(printf \
+        'cd \\ControlSet001\\Enum\\%s\\%s\\%s\\Interrupt Management\\Affinity Policy\nlsval DevicePolicy\nquit\n' \
+        "$acpi_enumerator" "$acpi_hid" "$acpi_instance" | hivexsh "$system_hive")
+    [[ $ans_affinity_readback == 3 || $ans_affinity_readback == 0x3 ]] || {
+        print -u2 "MTP DevicePolicy readback is not 3: $ans_affinity_readback"
+        print -u2 'the Debug Print Filter block re-parented the hive cursor'
+        exit 3
+    }
 fi
 if [[ $serial_enabled == 1 ]]; then
     # PortName is the value the whole channel hangs on: without it the devnode
@@ -760,6 +969,23 @@ cddb_readback=$(printf 'cd \\ControlSet001\\Control\\CriticalDeviceDatabase\\%s\
 [[ $cddb_readback == "$service_name" ]] || {
     print -u2 "CDDB service readback mismatch: $cddb_readback"; exit 3
 }
+# Same proof for the storage adapter: a CDDB entry that silently failed to be
+# written looks exactly like one that was, until Setup shows no disk.
+if [[ $ans_enabled == 1 ]]; then
+    ans_cddb_readback=$(printf 'cd \\ControlSet001\\Control\\CriticalDeviceDatabase\\%s\nlsval Service\nquit\n' \
+        "${acpi_enumerator}#${ans_acpi_hid}" | hivexsh "$system_hive")
+    [[ $ans_cddb_readback == "$ans_service_name" ]] || {
+        print -u2 "ANS CDDB service readback mismatch: $ans_cddb_readback"
+        exit 3
+    }
+    ans_start_readback=$(printf 'cd \\ControlSet001\\Services\\%s\nlsval Start\nquit\n' \
+        "$ans_service_name" | hivexsh "$system_hive")
+    # hivexsh prints dwords as 0x-prefixed hex; boot start is 0.
+    [[ $ans_start_readback == "0x0" || $ans_start_readback == "0" ]] || {
+        print -u2 "ANS service Start is not boot start (0): $ans_start_readback"
+        exit 3
+    }
+fi
 enum_instance_path="\\ControlSet001\\Enum\\$acpi_enumerator\\$acpi_hid\\$acpi_instance"
 enum_readback=$(printf 'cd %s\nlsval Service\nquit\n' "$enum_instance_path" | hivexsh "$system_hive")
 [[ $enum_readback == "$service_name" ]] || {
@@ -904,6 +1130,114 @@ if [[ ${AURORA_WINPE_DIAG:-0} == 1 ]]; then
         print -r -- '%SYSTEMDRIVE%\setup.exe'
     } >"$diag_ini"
 fi
+
+setup_cmd=$work_dir/aurora-setup.cmd
+if [[ $setup_from_media == 1 ]]; then
+    {
+        print -r -- '@echo off'
+        print -r -- 'echo Aurora: looking for the staged Windows media...'
+        # RETRY, do not assume the volume is there on the first pass.
+        # AppleNvme is boot start so the adapter is present early, but the
+        # volume still has to be enumerated and assigned a letter, and that
+        # races wpeinit.  Ten passes at ~2s is far longer than it has ever
+        # taken and costs nothing when the disk is already up.
+        print -r -- 'for /L %%i in (1,1,10) do ('
+        print -r -- '  for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do ('
+        print -r -- '    if exist %%d:\sources\install.wim ('
+        print -r -- '      echo Aurora: found staged media on %%d:'
+        print -r -- '      start "" /wait %%d:\setup.exe'
+        print -r -- '      goto :aurora_done'
+        print -r -- '    )'
+        print -r -- '  )'
+        # ping, not timeout: timeout needs a console input handle and fails
+        # under winpeshl with "ERROR: Input redirection is not supported".
+        print -r -- '  ping -n 3 127.0.0.1 >nul 2>&1'
+        print -r -- ')'
+        print -r -- 'echo Aurora: staged media NOT found on any drive letter.'
+        print -r -- 'echo Aurora: dropping to a shell so the boot is not wasted.'
+        # FALL BACK TO A SHELL rather than exiting.  winpeshl runs LaunchApps
+        # in order and the boot ends when the list does, so an exit here would
+        # reboot the machine and destroy the evidence of why the media was
+        # missing.
+        print -r -- 'cmd.exe'
+        print -r -- ':aurora_done'
+    } >"$setup_cmd"
+    {
+        print -r -- '[LaunchApps]'
+        print -r -- '%SYSTEMROOT%\system32\wpeinit.exe'
+        if [[ ${AURORA_WINPE_DIAG:-0} == 1 ]]; then
+            print -r -- '%SYSTEMROOT%\system32\cmd.exe /c X:\aurora-diag.cmd'
+        fi
+        if [[ $serial_enabled == 1 ]]; then
+            print -r -- '%SYSTEMROOT%\system32\cmd.exe /c X:\aurora-serial.cmd'
+        fi
+        # Replaces the stock `%SYSTEMDRIVE%\setup.exe` entry: that one is the
+        # RAM disk's own Setup, which is exactly the one with no install.wim.
+        print -r -- '%SYSTEMROOT%\system32\cmd.exe /c X:\aurora-setup.cmd'
+    } >"$diag_ini"
+fi
+
+fixinput_cmd=$work_dir/aurora-fixinput.cmd
+if [[ $fix_input == 1 ]]; then
+    {
+        print -r -- '@echo off'
+        print -r -- 'echo Aurora: repairing MTP LowerFilters on the installed Windows...'
+        # Same retry shape as aurora-setup.cmd: AppleNvme is boot start, but the
+        # volume still has to be enumerated and lettered, and that races wpeinit.
+        print -r -- 'for /L %%i in (1,1,10) do ('
+        # X is deliberately absent: X: is WinPE's own RAM disk and it has a
+        # \Windows\System32\config\SYSTEM too, so leaving it in risks loading
+        # and "patching" the running PE's hive instead of the installed one.
+        print -r -- '  for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do ('
+        print -r -- '    if exist %%d:\Windows\System32\config\SYSTEM ('
+        print -r -- '      echo Aurora: found installed Windows on %%d:'
+        print -r -- '      call :aurora_fix %%d'
+        print -r -- '      goto :aurora_done'
+        print -r -- '    )'
+        print -r -- '  )'
+        print -r -- '  ping -n 3 127.0.0.1 >nul 2>&1'
+        print -r -- ')'
+        print -r -- 'echo Aurora: installed Windows NOT found on any drive letter.'
+        print -r -- 'cmd.exe'
+        print -r -- 'goto :aurora_end'
+        print -r -- ''
+        print -r -- ':aurora_fix'
+        print -r -- 'reg load HKLM\AuroraSys %1:\Windows\System32\config\SYSTEM'
+        print -r -- 'if errorlevel 1 goto :aurora_loadfail'
+        print -r -- 'echo Aurora: SYSTEM hive loaded. ACPI devnodes present:'
+        # Listed unconditionally: if NTAS0050 is absent or carries a different
+        # instance id, that listing is the whole diagnosis and it is on screen.
+        print -r -- 'reg query "HKLM\AuroraSys\ControlSet001\Enum\ACPI"'
+        print -r -- 'call :aurora_patch ControlSet001'
+        print -r -- 'call :aurora_patch ControlSet002'
+        print -r -- 'reg unload HKLM\AuroraSys'
+        print -r -- 'goto :eof'
+        print -r -- ''
+        print -r -- ':aurora_patch'
+        print -r -- 'reg query "HKLM\AuroraSys\%1\Enum\ACPI\NTAS0050\0" >nul 2>&1'
+        print -r -- 'if errorlevel 1 goto :eof'
+        print -r -- 'echo Aurora: patching %1'
+        print -r -- 'reg add "HKLM\AuroraSys\%1\Enum\ACPI\NTAS0050\0" /v LowerFilters /t REG_MULTI_SZ /d "vhf" /f'
+        print -r -- 'reg query "HKLM\AuroraSys\%1\Enum\ACPI\NTAS0050\0" /v LowerFilters'
+        print -r -- 'goto :eof'
+        print -r -- ''
+        print -r -- ':aurora_loadfail'
+        print -r -- 'echo Aurora: reg load FAILED -- hive busy or path wrong.'
+        print -r -- 'goto :eof'
+        print -r -- ''
+        print -r -- ':aurora_done'
+        # Hold the screen. winpeshl ends the boot when LaunchApps ends, and a
+        # reboot here would destroy the readback that says whether it worked.
+        print -r -- 'echo Aurora: done. Leaving a shell open so the result stays readable.'
+        print -r -- 'cmd.exe'
+        print -r -- ':aurora_end'
+    } >"$fixinput_cmd"
+    {
+        print -r -- '[LaunchApps]'
+        print -r -- '%SYSTEMROOT%\system32\wpeinit.exe'
+        print -r -- '%SYSTEMROOT%\system32\cmd.exe /c X:\aurora-fixinput.cmd'
+    } >"$diag_ini"
+fi
 serial_cmd=$work_dir/aurora-serial.cmd
 if [[ $serial_enabled == 1 ]]; then
     {
@@ -950,7 +1284,16 @@ fi
 
 wim_commands=$work_dir/wim-update.txt
 {
-    if [[ ${AURORA_WINPE_DIAG:-0} == 1 ]]; then
+    if [[ $setup_from_media == 1 ]]; then
+        print -r -- "add '$setup_cmd' '\\aurora-setup.cmd'"
+        print -r -- "add '$diag_ini' '\\Windows\\System32\\winpeshl.ini'"
+        if [[ ${AURORA_WINPE_DIAG:-0} == 1 ]]; then
+            print -r -- "add '$diag_cmd' '\\aurora-diag.cmd'"
+        fi
+    elif [[ $fix_input == 1 ]]; then
+        print -r -- "add '$fixinput_cmd' '\\aurora-fixinput.cmd'"
+        print -r -- "add '$diag_ini' '\\Windows\\System32\\winpeshl.ini'"
+    elif [[ ${AURORA_WINPE_DIAG:-0} == 1 ]]; then
         print -r -- "add '$diag_cmd' '\\aurora-diag.cmd'"
         print -r -- "add '$diag_ini' '\\Windows\\System32\\winpeshl.ini'"
     fi
@@ -991,6 +1334,25 @@ fw_sha=$(shasum -a 256 "$firmware_bin" | awk '{print $1}')
 [[ $fw_readback_sha == $fw_sha ]] || {
     print -u2 'firmware readback from WIM does not match the input'; exit 3
 }
+
+# AppleNvme gets the same readback proof as AppleMtpHid.  It did not have one,
+# and the summary below prints only the MTP driver's hash -- so an image that
+# silently shipped a stale AppleNvme.sys would look identical to a good one in
+# the build output.  Shipping a stale driver has cost a boot on this project
+# before; the check is two lines and removes the whole class.
+if [[ $ans_enabled == 1 ]]; then
+    wimlib-imagex extract "$boot_wim" "$wim_image" \
+        'Windows/System32/drivers/AppleNvme.sys' \
+        --preserve-dir-structure --dest-dir="$work_dir/readback" >/dev/null
+    ans_readback_sha=$(shasum -a 256 \
+        "$work_dir/readback/Windows/System32/drivers/AppleNvme.sys" |
+        awk '{print $1}')
+    ans_signed_sha=$(shasum -a 256 "$signed_ans_sys" | awk '{print $1}')
+    [[ $ans_readback_sha == $ans_signed_sha ]] || {
+        print -u2 'AppleNvme readback from WIM does not match the signed input'
+        exit 3
+    }
+fi
 
 cp "$boot_wim" "$mount_point/sources/boot.wim"
 
@@ -1046,5 +1408,10 @@ device=
 
 output_sha=$(shasum -a 256 "$output_image" | awk '{print $1}')
 print "J813 MTP input WinPE built: $output_image"
-print "  driver sha256 (signed): $signed_sha"
-print "  image  sha256:          $output_sha"
+# Name the driver each hash belongs to.  Unlabelled, "driver sha256" reads as
+# "the driver under test", and an unchanged AppleMtpHid hash across two builds
+# looks exactly like a stale image.
+print "  AppleMtpHid.sys sha256 (signed): $signed_sha"
+[[ $ans_enabled == 1 ]] &&
+    print "  AppleNvme.sys   sha256 (signed): $ans_signed_sha"
+print "  image           sha256:          $output_sha"
