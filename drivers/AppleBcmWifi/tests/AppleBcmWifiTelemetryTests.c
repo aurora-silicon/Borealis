@@ -52,11 +52,46 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 2640u,
-          "the v56 record adds a 208-byte raw scan-BSS capture to the v55 "
-          "2360-byte record");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 57u,
-          "the record version is 57");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3048u,
+          "the v66 record appends the refused-command ring at 3028 (reusing "
+          "the v65 tail pad) to the v65 3032-byte record");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 66u,
+          "the record version is 66");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   wdi_refused_head) == 3028u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       wdi_refused_ring) == 3032u,
+          "the v66 refused-command ring appends at 3028");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   link_state_gen_len) == 2856u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       link_state_raw) == 2860u,
+          "the v64 link-state raw capture appends at 2856");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   get_statistics_served) == 3020u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       get_statistics_gen_status) == 3024u,
+          "the v65 GET_STATISTICS trace appends at 3020");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   assoc_result_gen_status) == 2832u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       assoc_resp_frame_len) == 2852u,
+          "the v63 association-result trace appends at 2832");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   link_state_ind_sent) == 2800u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       dp_rx_delivered) == 2820u,
+          "the v61 link-state/datapath trace appends at 2800");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   link_info_channel) == 2824u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       link_info_band) == 2828u,
+          "the v62 link-info trace appends at 2824");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   peer_add_calls) == 2792u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       peer_remove_calls) == 2796u,
+          "the v60 peer-registration trace appends at 2792");
     CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                    wdi_commands_seen) == 2276u &&
               offsetof(struct apple_bcm_wifi_start_telemetry_v1,
@@ -1440,7 +1475,7 @@ TestRecordRoundTripsThroughBytes(void)
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 2640u, "size decodes at +24 as 2640");
+    CHECK(LoadLe32(&bytes[24]) == 3048u, "size decodes at +24 as 3048");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");

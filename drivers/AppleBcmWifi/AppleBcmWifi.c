@@ -57,10 +57,21 @@ static NTSTATUS AppleBcmWifiEvtPrepareHardwarePhysical(
     WDFCMRESLIST ResourcesTranslated);
 static VOID AppleBcmWifiPublishTelemetry(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                          BOOLEAN Flush, uint32_t Site);
+static VOID AppleBcmWifiServicePendingPeer(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
 static NTSTATUS AppleBcmWifiStartInterruptDependentPhase(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
 static VOID AppleBcmWifiReleaseDartClient(
     PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+
+/*
+ * Live-diagnostics root (0.115.0.0). Read by the m1n1 hypervisor at a fixed
+ * .data VA to root a pointer walk into WiFiCx's per-port state. See the
+ * APPLE_BCM_WIFI_DIAG comment in AppleBcmWifi.h. Left in .data so the reader
+ * can locate it by the magic tag; written once at adapter-create and updated
+ * whenever a LINK_STATE_CHANGE is sent.
+ */
+APPLE_BCM_WIFI_DIAG g_AppleBcmWifiDiag;
 
 /* ==========================================================================
  * Registry configuration
@@ -1577,6 +1588,14 @@ AppleBcmWifiEvtPollTimer(WDFTIMER Timer)
     (VOID)AppleBcmWifiHwPollService(context);
 
     /*
+     * Apply any peer add/remove the link-state edge recorded. Done here because
+     * this callback runs at PASSIVE_LEVEL (WdfExecutionLevelPassive) -- the only
+     * level WifiAdapterAddPeer/RemovePeer permit -- and because a LINK event
+     * drained by AppleBcmWifiHwPollService above lands the op in the same tick.
+     */
+    AppleBcmWifiServicePendingPeer(context);
+
+    /*
      * Persist the WDI command trace (v52) at PASSIVE. EvtWifiDeviceSendCommand
      * runs up to DISPATCH_LEVEL, so the dispatch only updates the in-memory
      * counters/ledger and sets WdiTraceDirty; this passive timer is where they
@@ -2801,6 +2820,26 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                                         AppleBcmWifiEvtCreateTxQueue,
                                         AppleBcmWifiEvtCreateRxQueue);
     NetAdapterInitSetDatapathCallbacks(AdapterInit, &callbacks);
+
+    /*
+     * REGISTER THE PEER-ADDRESS TX DEMUX (0.105.0.0). This is the precondition
+     * WifiAdapterAddPeer requires: it allocates the adapter's per-peer TX-demux
+     * infrastructure (the peer collection + per-peer TX-handler slots) that
+     * AddPeer inserts into. WITHOUT IT, WifiAdapterAddPeer dereferences
+     * uninitialised state and bugchecks 0x7E (SYSTEM_THREAD_EXCEPTION_NOT_HANDLED)
+     * -- which is exactly what 0.104 did on the first connect. The WiFiCx sample
+     * (device.cpp EvtWifiDeviceCreateAdapter) does this same call on the
+     * NETADAPTER_INIT before NetAdapterCreate, with Range = MaxNumOfPeers = 1 for
+     * an extensible-station adapter (one peer: the associated AP). Range is the
+     * max simultaneous peers; a station needs exactly one.
+     */
+    {
+        WIFI_ADAPTER_TX_DEMUX peerDemux;
+
+        WIFI_ADAPTER_TX_PEER_ADDRESS_DEMUX_INIT(&peerDemux, 1);
+        WifiAdapterInitAddTxDemux(AdapterInit, &peerDemux);
+    }
+
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&adapterAttributes,
                                             APPLE_BCM_WIFI_OBJECT_CONTEXT);
     status = NetAdapterCreate(AdapterInit, &adapterAttributes, &adapter);
@@ -2908,6 +2947,55 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                 status);
         return status;
     }
+
+    /*
+     * 0.117 DIAG: capture the WiFiCx-assigned adapter TYPE and the port id.
+     * The station-class indication subscriber (msgids 51-62 -> WifiCx+0x75e0)
+     * is registered by WifiAdapterInitialize with a portid derived from the
+     * port TYPE (STA type 1 -> portid 0). Our LINK_STATE_CHANGE carries an
+     * all-zero WDI header (PortId 0), so it only matches a subscriber whose
+     * portid filter is 0. If this adapter's type is not station, the
+     * subscriber registers with portid != 0 and id-53 is dropped before the
+     * media-connect handler -- the exact 0.116 symptom. Read live via the
+     * diag block to confirm.
+     */
+    g_AppleBcmWifiDiag.WifiCxAdapterType = (ULONG)WifiAdapterGetType(adapter);
+    g_AppleBcmWifiDiag.WifiCxPortId = WifiAdapterGetPortId(adapter);
+    /* Cache for the LINK_STATE_CHANGE send path (0.118): the station-class
+     * indication subscriber is keyed on this port id, not the connect task's
+     * PortId 0. Captured here at PASSIVE_LEVEL; WifiAdapterGetPortId is not
+     * callable from the (possibly DISPATCH) indication path. */
+    context->Wdi.WifiCxPortId = (uint16_t)g_AppleBcmWifiDiag.WifiCxPortId;
+    WIFI_LOG(DPFLTR_INFO_LEVEL,
+             "WiFiCx adapter type=%lu portId=%lu\n",
+             g_AppleBcmWifiDiag.WifiCxAdapterType,
+             g_AppleBcmWifiDiag.WifiCxPortId);
+
+    /*
+     * Declare media-change and WiFiCx wake capabilities before starting the
+     * adapter -- the reference IHV driver's AdapterStart (WiFiCx sample
+     * adapter.cpp) does exactly this, between WifiAdapterInitialize and
+     * NetAdapterStart, and we were the only one skipping it. MediaConnect/
+     * MediaDisconnect declare that this adapter reports media connect/
+     * disconnect transitions; without the declaration NetAdapterCx/WiFiCx may
+     * decline to surface the WDI-driven media-connect at all (a candidate for
+     * why the medium never latched despite a well-formed LINK_STATE_CHANGE).
+     * Both structures are zero-initialized by their _INIT macros, so this is
+     * additive and cannot regress the paths that already work.
+     */
+    {
+        NET_ADAPTER_WAKE_MEDIA_CHANGE_CAPABILITIES wakeMediaCaps;
+        WIFI_ADAPTER_WAKE_CAPABILITIES wakeCaps;
+
+        NET_ADAPTER_WAKE_MEDIA_CHANGE_CAPABILITIES_INIT(&wakeMediaCaps);
+        wakeMediaCaps.MediaConnect = TRUE;
+        wakeMediaCaps.MediaDisconnect = TRUE;
+        NetAdapterWakeSetMediaChangeCapabilities(adapter, &wakeMediaCaps);
+
+        WIFI_ADAPTER_WAKE_CAPABILITIES_INIT(&wakeCaps);
+        WifiAdapterSetWakeCapabilities(adapter, &wakeCaps);
+    }
+
     status = NetAdapterStart(adapter);
     context->StartTelemetry.adapter_start_status = (int32_t)status; /* v53 */
     if (!NT_SUCCESS(status)) {
@@ -2922,6 +3010,22 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
     NetAdapterSetLinkState(adapter, &linkState);
     context->Adapter = adapter;
     context->LinkUp = FALSE;
+
+    /*
+     * Publish the live-diagnostics root now that the NETADAPTER exists. The
+     * hypervisor reads g_AppleBcmWifiDiag to root a walk into WiFiCx's port
+     * state (see APPLE_BCM_WIFI_DIAG). NetAdapterObjCtx is a real kernel
+     * pointer inside the NETADAPTER object -- the neighbourhood the WiFiCx
+     * port context is allocated in.
+     */
+    g_AppleBcmWifiDiag.DeviceContext = context;
+    g_AppleBcmWifiDiag.NetAdapter = (PVOID)adapter;
+    g_AppleBcmWifiDiag.NetAdapterObjCtx =
+        (PVOID)AppleBcmWifiGetObjectContext(adapter);
+    g_AppleBcmWifiDiag.WdfDevice = (PVOID)context->Device;
+    RtlCopyMemory(g_AppleBcmWifiDiag.LocalMac, context->MacAddress,
+                  sizeof(g_AppleBcmWifiDiag.LocalMac));
+    g_AppleBcmWifiDiag.Magic = APPLE_BCM_WIFI_DIAG_MAGIC;
 
     /*
      * Create the single TX flow ring for the primary interface. brcmfmac keeps
@@ -2999,6 +3103,18 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         FrameLength > APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE)
         return;
 
+    /* v59 EAPOL datapath trace: the mirror of the TX trace. If the AP's M1/M3
+     * reach the host, they surface here as ethertype 0x888E with SA = the AP. */
+    if (FrameLength >= 14) {
+        struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
+        uint32_t et = ((uint32_t)Frame[12] << 8) | (uint32_t)Frame[13];
+        t->dp_rx_total++;
+        t->dp_rx_last_ethertype = et;
+        RtlCopyMemory(t->dp_rx_last_sa, Frame + 6, 6);
+        if (et == 0x888Eu)
+            t->dp_rx_eapol++;
+    }
+
     KeAcquireSpinLock(&Context->RxStageLock, &irql);
     head = Context->RxStageHead;
     next = (head + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
@@ -3028,6 +3144,88 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 }
 
 /*
+ * Record a deferred WiFiCx peer add/remove. Callable at any IRQL: publishes the
+ * peer MAC under WdiLock and the op with an interlocked store, so the passive
+ * poll timer (AppleBcmWifiServicePendingPeer) applies it at PASSIVE_LEVEL, which
+ * is the only level WifiAdapterAddPeer/RemovePeer permit. A newer op simply
+ * overwrites an unconsumed older one -- the link edge is the source of truth.
+ */
+static VOID
+AppleBcmWifiRequestPeerOp(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, LONG Op,
+                          const UCHAR *Address)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Context->WdiLock, &irql);
+    RtlCopyMemory(Context->PendingPeerAddr, Address,
+                  sizeof(Context->PendingPeerAddr));
+    KeReleaseSpinLock(&Context->WdiLock, irql);
+    (VOID)InterlockedExchange(&Context->PendingPeerOp, Op);
+}
+
+/*
+ * Apply a pending peer op at PASSIVE_LEVEL (the poll timer). WifiAdapterAddPeer
+ * is the WiFiCx datapath-activation contract for a station port: until the
+ * associated AP is registered as a peer, WiFiCx keeps the port's TX/RX NET
+ * queues stopped (it installs a no-op per-peer TX handler and never signals the
+ * port-status monitor to start them), so pre-authorization EAPOL cannot flow and
+ * the 4-way handshake never runs. PeerActive makes add/remove idempotent; this
+ * runs on the single passive poll timer, so no lock guards it.
+ */
+static VOID
+AppleBcmWifiServicePendingPeer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    LONG op;
+    NET_EUI48_ADDRESS address;
+    KIRQL irql;
+
+    op = InterlockedExchange(&Context->PendingPeerOp,
+                             APPLE_BCM_WIFI_PEER_OP_NONE);
+    if (op == APPLE_BCM_WIFI_PEER_OP_NONE || Context->Adapter == NULL)
+        return;
+
+    RtlZeroMemory(&address, sizeof(address));
+    KeAcquireSpinLock(&Context->WdiLock, &irql);
+    RtlCopyMemory(address.Value, Context->PendingPeerAddr,
+                  sizeof(Context->PendingPeerAddr));
+    KeReleaseSpinLock(&Context->WdiLock, irql);
+
+    if (op == APPLE_BCM_WIFI_PEER_OP_ADD) {
+        if (!Context->PeerActive) {
+            WifiAdapterAddPeer(Context->Adapter, &address);
+            Context->PeerActive = TRUE;
+            Context->StartTelemetry.peer_add_calls++;
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                    "WifiAdapterAddPeer(%02x:%02x:%02x:%02x:%02x:%02x): "
+                    "station datapath activated; the OS can now post RX "
+                    "buffers and poll TX for pre-auth EAPOL\n",
+                    address.Value[0], address.Value[1], address.Value[2],
+                    address.Value[3], address.Value[4], address.Value[5]);
+        }
+        /*
+         * NOW complete the connect (0.106.0.0). The association-complete
+         * indication MUST reach WiFiCx only AFTER the peer exists, or WiFiCx
+         * starts a peerless datapath that never creates the per-peer TX queue
+         * (see the link-up handler). Issued unconditionally on the ADD op --
+         * even if PeerActive was already set -- so a re-add still completes the
+         * connect; CompleteConnect no-ops when no connect task is outstanding.
+         */
+        AppleBcmWifiWdiCompleteConnect(Context, TRUE);
+    } else if (op == APPLE_BCM_WIFI_PEER_OP_REMOVE) {
+        if (Context->PeerActive) {
+            WifiAdapterRemovePeer(Context->Adapter, &address);
+            Context->PeerActive = FALSE;
+            Context->StartTelemetry.peer_remove_calls++;
+            WIFI_LOG(DPFLTR_INFO_LEVEL,
+                    "WifiAdapterRemovePeer(%02x:%02x:%02x:%02x:%02x:%02x): "
+                    "station datapath torn down\n",
+                    address.Value[0], address.Value[1], address.Value[2],
+                    address.Value[3], address.Value[4], address.Value[5]);
+        }
+    }
+}
+
+/*
  * Firmware events drive link state. The codes and the big-endian wire layout
  * are parsed by AppleBcmWifiParseEvent() (cited from fweh.h); this only maps
  * the decoded result onto NetAdapterCx's link state.
@@ -3039,6 +3237,26 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     NET_ADAPTER_LINK_STATE linkState;
     BOOLEAN up = Context->LinkUp;
 
+    /*
+     * v58 connect-event trace: record every firmware event (code/status/
+     * reason/flags) into a 6-deep ring so a failed connect ("network not
+     * available") can be traced to the exact firmware event that drove
+     * AppleBcmWifiWdiCompleteConnect(FALSE). Cheap, lock-free, single-writer
+     * (all events arrive on the same completion DPC).
+     */
+    {
+        struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
+        uint32_t slot = t->conn_evt_head % 6u;
+        t->conn_evt_ring[slot][0] = Event->event_code;
+        t->conn_evt_ring[slot][1] = Event->status;
+        t->conn_evt_ring[slot][2] = Event->reason;
+        t->conn_evt_ring[slot][3] = Event->flags;
+        t->conn_evt_head = (t->conn_evt_head + 1u) % 6u;
+        t->conn_evt_count++;
+        t->conn_last_security = Context->Wdi.ConnectSecurity;
+        t->conn_last_mfp = Context->Wdi.ConnectMfp;
+    }
+
     switch (Event->event_code) {
     case APPLE_BCM_WIFI_EVENT_LINK:
         /* BRCMF_E_LINK carries the up/down sense in the flags' LINK bit; a
@@ -3047,11 +3265,25 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         WIFI_LOG(DPFLTR_INFO_LEVEL,
                 "firmware LINK event: %s (status=%lu reason=%lu)\n",
                 up ? "up" : "down", Event->status, Event->reason);
-        /* A link-up closes an outstanding connect task; a link-down closes an
-         * outstanding disconnect. Both are no-ops when no task is waiting. */
-        if (up)
-            AppleBcmWifiWdiCompleteConnect(Context, TRUE);
-        else
+        /*
+         * A link-DOWN closes an outstanding disconnect synchronously -- no
+         * peer-ordering constraint on teardown.
+         *
+         * A link-UP does NOT complete the connect here (0.106.0.0). WiFiCx only
+         * starts the station datapath -- creates the per-peer TX queue, posts RX
+         * buffers -- if WifiAdapterAddPeer has ALREADY run when it processes the
+         * association-complete indication. The reference IHV driver
+         * (WifiIhvPerformAssociation) calls AddPeer BEFORE indicating
+         * association-complete for exactly this reason; doing it after (0.104/
+         * 0.105) left the peer registered but the datapath never started
+         * (tx_queue_created stayed 0, the staged EAPOL M1 was never delivered).
+         * So on link-up we only request the peer add (below); the matching
+         * AppleBcmWifiWdiCompleteConnect(TRUE) is issued by
+         * AppleBcmWifiServicePendingPeer right AFTER WifiAdapterAddPeer, in this
+         * same passive poll tick (the ring drain that delivered this event and
+         * ServicePendingPeer run back-to-back in AppleBcmWifiEvtPollTimer).
+         */
+        if (!up)
             AppleBcmWifiWdiCompleteDisconnect(Context);
         break;
     case APPLE_BCM_WIFI_EVENT_DISASSOC_IND:
@@ -3191,8 +3423,21 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             &linkState, 2400ULL * 1000 * 1000, MediaConnectStateConnected,
             MediaDuplexStateFull, NetAdapterPauseFunctionTypeUnsupported,
             NetAdapterAutoNegotiationFlagNone);
+        /*
+         * Register the associated AP as a WiFiCx peer so the station data path
+         * starts. Without this the port's TX/RX queues stay stopped and the
+         * pre-authorization EAPOL M1 already staged in the RX FIFO is never
+         * delivered to the OS, so the WPA2 4-way handshake cannot begin. The
+         * add is deferred to the passive poll timer because this event path can
+         * run at DISPATCH_LEVEL and WifiAdapterAddPeer is PASSIVE_LEVEL-only.
+         */
+        AppleBcmWifiRequestPeerOp(Context, APPLE_BCM_WIFI_PEER_OP_ADD,
+                                  Context->Wdi.ConnectBssid);
     } else {
         NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&linkState);
+        /* Symmetric teardown: drop the peer so WiFiCx stops the data path. */
+        AppleBcmWifiRequestPeerOp(Context, APPLE_BCM_WIFI_PEER_OP_REMOVE,
+                                  Context->Wdi.ConnectBssid);
     }
     NetAdapterSetLinkState(Context->Adapter, &linkState);
 }
@@ -3350,6 +3595,9 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     UCHAR frame[APPLE_BCM_WIFI_TX_BUFFER_SIZE];
     ULONG index;
 
+    /* v61: proof the OS is polling this queue at all. */
+    context->StartTelemetry.dp_tx_advance_calls++;
+
     for (index = packetRing->BeginIndex; index != packetRing->EndIndex;
          index = NetRingIncrementIndex(packetRing, index)) {
         NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
@@ -3421,6 +3669,11 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
     ULONG packetIndex = packetRing->NextIndex;
     ULONG fragmentIndex = fragmentRing->NextIndex;
 
+    /* v61: proof the OS is servicing RX -- calls happen only when the
+     * framework runs the queue, and NextIndex != EndIndex only when it has
+     * actually posted receive buffers. */
+    context->StartTelemetry.dp_rx_advance_calls++;
+
     while (packetIndex != packetRing->EndIndex &&
            fragmentIndex != fragmentRing->EndIndex) {
         NET_PACKET *packet;
@@ -3466,6 +3719,8 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
         RtlZeroMemory(packet, sizeof(*packet));
         packet->FragmentIndex = fragmentIndex;
         packet->FragmentCount = 1;
+        /* v61: frames actually handed into OS receive buffers. */
+        context->StartTelemetry.dp_rx_delivered++;
 
         /* Consume the FIFO entry only after its bytes are safely copied. */
         KeAcquireSpinLock(&context->RxStageLock, &irql);

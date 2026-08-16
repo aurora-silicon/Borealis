@@ -39,6 +39,17 @@
 #define APPLE_BCM_WIFI_POLL_INTERVAL_CAP_MS 1000u
 
 /*
+ * Deferred WiFiCx peer-registration op codes (0.104.0.0). WifiAdapterAddPeer /
+ * WifiAdapterRemovePeer are PASSIVE_LEVEL-only, but the link-state edge that
+ * decides which to apply is taken on the firmware-event path that can run at
+ * DISPATCH_LEVEL, so the edge records one of these and the passive poll timer
+ * applies it. See PendingPeerOp in the device context.
+ */
+#define APPLE_BCM_WIFI_PEER_OP_NONE 0
+#define APPLE_BCM_WIFI_PEER_OP_ADD 1
+#define APPLE_BCM_WIFI_PEER_OP_REMOVE 2
+
+/*
  * Staging FIFO between the completion DPC and the NetAdapterCx RX queue.
  *
  * The DPC cannot write into a NET_RING directly: NetAdapterCx owns the ring's
@@ -240,6 +251,24 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN LinkUp;
 
     /*
+     * Deferred WiFiCx peer registration (0.104.0.0). The WiFiCx station data
+     * path stays STOPPED -- no RX buffers posted, no TX polling -- until the
+     * driver registers the associated AP as a peer via WifiAdapterAddPeer; that
+     * call is what installs the active per-peer TX handler and signals the port
+     * monitor to start the NET queues. WifiAdapterRemovePeer tears it down on
+     * link loss. Both are PASSIVE_LEVEL-only, but the link-state edge that
+     * decides add/remove is taken on the firmware-event/completion path, which
+     * can run at DISPATCH_LEVEL. The edge records the desired op here and the
+     * passive poll timer applies it. PeerActive is touched only by that timer
+     * (single consumer), so add/remove are idempotent without a lock; the
+     * 6-byte address is published under WdiLock. PendingPeerOp is one of
+     * APPLE_BCM_WIFI_PEER_OP_*.
+     */
+    volatile LONG PendingPeerOp;
+    UCHAR PendingPeerAddr[6];
+    BOOLEAN PeerActive;
+
+    /*
      * NetAdapterCx notification gates. The framework calls
      * EvtSetNotificationEnabled(queue, TRUE) when it wants to be woken by
      * NetRx/TxQueueNotifyMore...Available, and (FALSE) around running the
@@ -303,6 +332,41 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_DEVICE_CONTEXT,
                                    AppleBcmWifiGetContext)
+
+/*
+ * Live-diagnostics root (0.115.0.0). The m1n1 hypervisor can read arbitrary
+ * guest kernel VAs but cannot trap EL1 breakpoints, so to SEE inside WiFiCx's
+ * per-port state we hand the reader a rooted pointer chain from a fixed
+ * AppleBcmWifi.sys .data location. Magic marks the block once populated (scan
+ * AppleBcmWifi's .data for it, or resolve g_AppleBcmWifiDiag from the PDB).
+ * NetAdapter is our NETADAPTER handle; NetAdapterObjCtx is a real kernel
+ * pointer INTO that adapter object (our WDF typed context), which the WiFiCx
+ * port context neighbours. LastLinkSpeed is the exact, distinctive value we
+ * last placed in WDI_INDICATION_LINK_STATE_CHANGE (2400000 + nonce) -- finding
+ * it in the WiFiCx port's speed cache PROVES the LSC handler ran; not finding
+ * it proves the indication was never routed to the handler. PeerBssid is the
+ * AP MAC we AddPeer'd (also stored in WiFiCx's peer collection at PORT+0x420).
+ */
+typedef struct _APPLE_BCM_WIFI_DIAG {
+    volatile ULONG64 Magic;          /* APPLE_BCM_WIFI_DIAG_MAGIC when valid    */
+    PVOID   DeviceContext;           /* PAPPLE_BCM_WIFI_DEVICE_CONTEXT          */
+    PVOID   NetAdapter;              /* Context->Adapter (WDFOBJECT handle)     */
+    PVOID   NetAdapterObjCtx;        /* AppleBcmWifiGetObjectContext(Adapter)   */
+    PVOID   WdfDevice;               /* Context->Device                         */
+    volatile ULONG LastLinkSpeed;    /* exact Tx/RxLinkSpeed last put in LSC    */
+    volatile ULONG LinkStateIndSent; /* LSC indications generated + sent        */
+    UCHAR   LocalMac[6];             /* our adapter MAC                         */
+    UCHAR   PeerBssid[6];            /* AP BSSID last AddPeer'd / reported       */
+    volatile ULONG ConnectPortId;    /* task.PortId used for the connect LSC     */
+    volatile ULONG LastLinkSpeedPort0; /* speed of the PortId-0 probe LSC (0.116) */
+    volatile ULONG WifiCxAdapterType;  /* WifiAdapterGetType() (0.117 diag)        */
+    volatile ULONG WifiCxPortId;       /* WifiAdapterGetPortId() (0.117 diag)      */
+} APPLE_BCM_WIFI_DIAG, *PAPPLE_BCM_WIFI_DIAG;
+
+/* "ABWDIAG1" as a little-endian 64-bit tag. */
+#define APPLE_BCM_WIFI_DIAG_MAGIC 0x3147414944574241ULL
+
+extern APPLE_BCM_WIFI_DIAG g_AppleBcmWifiDiag;
 
 /*
  * This WDK's NetAdapterCx exposes no NetAdapterGetDevice() and no

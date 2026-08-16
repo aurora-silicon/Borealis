@@ -174,6 +174,68 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
      * (MulticastMgmtCipherAlgorithm = BIP when nonzero) instead of
      * hard-coding NONE while firmware protects the association. */
     uint8_t ConnectMfp;
+    /*
+     * The associated channel/band, taken from the connect task's chosen BSS
+     * entry (WDI_CONNECT_BSS_ENTRY_CONTAINER::ChannelInfo). Reported back in
+     * the post-association WDI_INDICATION_LINK_STATE_CHANGE's per-link info so
+     * WiFiCx and WlanSvc see the REAL radio the station is on (e.g. 5 GHz
+     * channel 36) instead of a placeholder. ConnectBandId is a WDI_BAND_ID
+     * (1=2.4, 2=5, 5=6 GHz); 0 means the connect carried no channel info. */
+    uint32_t ConnectChannelNumber;
+    uint32_t ConnectBandId;
+
+    /*
+     * Link-speed nonce (0.113.0.0). WiFiCx's LINK_STATE_CHANGE handler raises
+     * the media-connect (NDIS_STATUS_LINK_STATE, MediaConnectState=Connected)
+     * ONLY when the reported Tx/RxLinkSpeed DIFFERS from the value it cached on
+     * the previous LINK_STATE_CHANGE for this port (RVA 0x69b70: the media call
+     * at 0x6fd20 is gated on w24, set only by a speed change), and WiFiCx does
+     * NOT clear that cache on disconnect. Reporting a constant speed therefore
+     * connects the medium at most once per adapter session -- every later
+     * connect sees "speed unchanged" and the medium never re-connects. This
+     * nonce is folded into the reported speed so every LINK_STATE_CHANGE
+     * carries a distinct value and the speed-change gate always fires. */
+    uint32_t LinkStateSpeedNonce;
+
+    /*
+     * The WiFiCx-assigned port id for this adapter (0.118.0.0), cached from
+     * WifiAdapterGetPortId() at adapter-create (PASSIVE_LEVEL; the DDI is not
+     * callable from the possibly-DISPATCH indication path). This is the id the
+     * station-class indication SUBSCRIBER is registered under inside WiFiCx --
+     * the demux at WifiCx+0x39f0 delivers WDI_INDICATION_LINK_STATE_CHANGE to
+     * the station dispatcher (0x75e0 -> media-connect) ONLY when the
+     * indication's WDI_MESSAGE_HEADER.PortId equals this value. The WDI connect
+     * TASK carries PortId 0 (its own port context), so ASSOCIATION_RESULT /
+     * CONNECT_COMPLETE correctly use 0; but the unsolicited LINK_STATE_CHANGE
+     * must target THIS port id or it is silently dropped before media-connect.
+     */
+    uint16_t WifiCxPortId;
+
+    /*
+     * Association frame reporting (0.109.0.0). WifiCx's 26100 association
+     * handler refuses to process a SUCCESSFUL association result whose
+     * AssociationRequestFrame is absent or holds nothing beyond the 802.11
+     * fixed fields (> 4 bytes for an association, > 10 for a reassociation)
+     * -- the feature-gated check at the top of the assoc-success path (RVA
+     * 0x9a7e0). Without that frame no NDIS_STATUS_DOT11_ASSOCIATION_
+     * COMPLETION is ever raised and WlanSvc never leaves "associating".
+     *
+     * ConnectReqIes caches the AssociationRequestVendorIE run the OS itself
+     * put in the connect task (the IEs it wants in the association request,
+     * RSNE included) -- the fallback body when firmware cannot report the
+     * real frames. AssocReq/RespFrame hold the frame BODIES handed to the
+     * association result: 802.11 fixed fields + IEs, IEs preferably from the
+     * firmware's own assoc_req_ies/assoc_resp_ies iovars (the exact frames
+     * on the air, brcmfmac brcmf_get_assoc_ies()). Single-writer: written on
+     * the connect path (handler) and consumed by the same connect's
+     * completion; 512 matches brcmfmac's WL_ASSOC_INFO_MAX.
+     */
+    uint16_t ConnectReqIesLength;
+    uint16_t AssocReqFrameLength;
+    uint16_t AssocRespFrameLength;
+    uint8_t ConnectReqIes[256];
+    uint8_t AssocReqFrame[4u + 512u];
+    uint8_t AssocRespFrame[6u + 512u];
 } APPLE_BCM_WIFI_WDI_STATE, *PAPPLE_BCM_WIFI_WDI_STATE;
 
 /*

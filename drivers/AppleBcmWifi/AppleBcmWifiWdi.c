@@ -122,6 +122,16 @@ AppleBcmWifiWdiMessageName(uint16_t MessageId)
         return "WDI_GET_BSS_ENTRY_LIST";
     case WDI_SET_ADD_CIPHER_KEYS:
         return "WDI_SET_ADD_CIPHER_KEYS";
+    case WDI_GET_STATISTICS:
+        return "WDI_GET_STATISTICS";
+    case WDI_SET_RECEIVE_PACKET_FILTER:
+        return "WDI_SET_RECEIVE_PACKET_FILTER";
+    case WDI_SET_CONNECTION_QUALITY:
+        return "WDI_SET_CONNECTION_QUALITY";
+    case WDI_SET_PRIVACY_EXEMPTION_LIST:
+        return "WDI_SET_PRIVACY_EXEMPTION_LIST";
+    case WDI_SET_LOCATION_PRIVACY:
+        return "WDI_SET_LOCATION_PRIVACY";
     case WDI_TASK_OPEN:
         return "WDI_TASK_OPEN";
     case WDI_TASK_CLOSE:
@@ -145,6 +155,19 @@ WdiRecordRefusal(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 MessageId,
      * write it, so the exact refused command survives to the next read. */
     Context->StartTelemetry.wdi_commands_refused = wdi->CommandsRefused;
     Context->StartTelemetry.wdi_last_refused_message_id = wdi->LastRefusedMessageId;
+    /*
+     * v66 refusal ring: the single last-refused id hides WHICH commands
+     * WiFiCx asked for and we denied during a connect -- the exact question
+     * for the media/RX gate. Record every refused id into an 8-deep ring so
+     * the post-association command WiFiCx needs (and we don't serve) is named
+     * in the next telemetry read rather than inferred.
+     */
+    {
+        struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
+        uint32_t slot = t->wdi_refused_head % 8u;
+        t->wdi_refused_ring[slot] = MessageId;
+        t->wdi_refused_head = (t->wdi_refused_head + 1u) % 8u;
+    }
     (VOID)InterlockedExchange(&Context->WdiTraceDirty, 1);
     WDI_LOG(DPFLTR_WARNING_LEVEL,
             "refusing %s (id=%u): %s\n", name != NULL ? name : "unknown-message",
@@ -332,6 +355,36 @@ WdiCompleteHeaderOnly(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                   WifiStatus);
     WifiRequestComplete(Request, STATUS_SUCCESS,
                         (UINT)sizeof(WDI_MESSAGE_HEADER));
+}
+
+/*
+ * Complete a property GET whose response payload was produced by the TLV
+ * generator (0.110.0.0). The generator reserves header space exactly as the
+ * indication path does; the stamped header + TLVs are copied into the
+ * request's in/out buffer and the request completes with the full length.
+ */
+static VOID
+WdiCompleteGenerated(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                     WIFIREQUEST Request, PVOID Buffer, UINT OutputLength,
+                     UINT16 PortId, UINT32 TransactionId,
+                     UINT8 *GeneratedBuffer, ULONG GeneratedLength)
+{
+    if (GeneratedBuffer == NULL ||
+        GeneratedLength < sizeof(WDI_MESSAGE_HEADER)) {
+        WdiRecordRefusal(Context, 0, APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
+        WifiRequestComplete(Request, STATUS_UNSUCCESSFUL, 0);
+        return;
+    }
+    if (Buffer == NULL || OutputLength < GeneratedLength) {
+        WifiRequestSetBytesNeeded(Request, (UINT)GeneratedLength);
+        WdiRecordRefusal(Context, 0, APPLE_BCM_WIFI_WDI_OUTPUT_TOO_SHORT);
+        WifiRequestComplete(Request, STATUS_BUFFER_OVERFLOW, 0);
+        return;
+    }
+    WdiFillHeader((WDI_MESSAGE_HEADER *)GeneratedBuffer, PortId,
+                  TransactionId, NDIS_STATUS_SUCCESS);
+    RtlCopyMemory(Buffer, GeneratedBuffer, GeneratedLength);
+    WifiRequestComplete(Request, STATUS_SUCCESS, (UINT)GeneratedLength);
 }
 
 /* Refuse a command, but still give the caller a well-formed response header so
@@ -809,6 +862,455 @@ AppleBcmWifiWdiCompleteScan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
  * CONNECT / DISCONNECT event bridge
  * ========================================================================== */
 
+/*
+ * Build the association request/response frame BODIES for the association
+ * result (0.109.0.0). WifiCx (26100) refuses to process a successful
+ * association result without an AssociationRequestFrame longer than the
+ * 802.11 fixed fields -- see the header comment on the AssocReqFrame state.
+ *
+ * The IEs come from the firmware's own record of the frames on the air, the
+ * same three iovars brcmfmac's brcmf_get_assoc_ies() reads after a connect:
+ * "assoc_info" ({req_len, resp_len} LE32 pair), then "assoc_req_ies" /
+ * "assoc_resp_ies". The 802.11 fixed fields precede the IEs in each body:
+ * request = capability(2) + listen interval(2); response = capability(2) +
+ * status(2) + AID(2). The fixed values are synthesized (ESS|Privacy, listen
+ * 10, status 0, AID 0xC001) -- nothing above parses them for security state;
+ * the IEs are what WlanSvc reads (the RSNE must match EAPOL M2's) and those
+ * are real. If firmware cannot answer (or this runs above PASSIVE, where the
+ * IOCTL path is off-limits), the request body falls back to the IE run the
+ * OS itself supplied in the connect task -- by construction the RSNE the
+ * supplicant expects.
+ */
+static VOID
+WdiFetchAssocFrames(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
+    static const char kAssocInfo[] = "assoc_info";
+    static const char kAssocReqIes[] = "assoc_req_ies";
+    static const char kAssocRespIes[] = "assoc_resp_ies";
+    /* brcmfmac's WL_ASSOC_INFO_MAX; matches the state buffer sizing. */
+    const uint32_t kIesMax = 512u;
+    UCHAR *scratch = NULL;
+    const size_t scratchSize = 16u + 512u;
+    uint32_t reqLen = 0;
+    uint32_t respLen = 0;
+    uint16_t got = 0;
+    NTSTATUS status;
+
+    wdi->AssocReqFrameLength = 0;
+    wdi->AssocRespFrameLength = 0;
+    Context->StartTelemetry.assoc_ies_source = 0;
+
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        scratch = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, scratchSize,
+                                           APPLE_BCM_WIFI_POOL_TAG);
+    }
+    if (scratch != NULL) {
+        /* "assoc_info": {req_len, resp_len} as LE32. Newer firmwares append
+         * flags and more; a 64-byte value buffer accommodates any observed
+         * layout (only the first 8 bytes are consumed). */
+        RtlZeroMemory(scratch, scratchSize);
+        RtlCopyMemory(scratch, kAssocInfo, sizeof(kAssocInfo));
+        status = AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_GET_VAR,
+                                     scratch,
+                                     (uint16_t)(sizeof(kAssocInfo) + 64u),
+                                     scratch, 64u, &got);
+        Context->StartTelemetry.assoc_ies_fw_status = (int32_t)status;
+        if (NT_SUCCESS(status) && got >= 8u) {
+            reqLen = (uint32_t)scratch[0] | ((uint32_t)scratch[1] << 8) |
+                     ((uint32_t)scratch[2] << 16) |
+                     ((uint32_t)scratch[3] << 24);
+            respLen = (uint32_t)scratch[4] | ((uint32_t)scratch[5] << 8) |
+                      ((uint32_t)scratch[6] << 16) |
+                      ((uint32_t)scratch[7] << 24);
+        }
+
+        if (reqLen > 0u && reqLen <= kIesMax) {
+            RtlZeroMemory(scratch, scratchSize);
+            RtlCopyMemory(scratch, kAssocReqIes, sizeof(kAssocReqIes));
+            got = 0;
+            status = AppleBcmWifiHwIoctl(
+                Context, APPLE_BCM_WIFI_C_GET_VAR, scratch,
+                (uint16_t)(sizeof(kAssocReqIes) + reqLen), scratch,
+                (uint16_t)reqLen, &got);
+            if (NT_SUCCESS(status) && got > 0u && got <= kIesMax) {
+                /* capability: ESS | Privacy; listen interval 10. */
+                wdi->AssocReqFrame[0] = 0x11;
+                wdi->AssocReqFrame[1] = 0x00;
+                wdi->AssocReqFrame[2] = 0x0a;
+                wdi->AssocReqFrame[3] = 0x00;
+                RtlCopyMemory(&wdi->AssocReqFrame[4], scratch, got);
+                wdi->AssocReqFrameLength = (uint16_t)(4u + got);
+                Context->StartTelemetry.assoc_ies_source = 1; /* firmware */
+            }
+        }
+
+        if (respLen > 0u && respLen <= kIesMax) {
+            RtlZeroMemory(scratch, scratchSize);
+            RtlCopyMemory(scratch, kAssocRespIes, sizeof(kAssocRespIes));
+            got = 0;
+            status = AppleBcmWifiHwIoctl(
+                Context, APPLE_BCM_WIFI_C_GET_VAR, scratch,
+                (uint16_t)(sizeof(kAssocRespIes) + respLen), scratch,
+                (uint16_t)respLen, &got);
+            if (NT_SUCCESS(status) && got > 0u && got <= kIesMax) {
+                /* capability, status 0 (success), AID 0xC001. */
+                wdi->AssocRespFrame[0] = 0x11;
+                wdi->AssocRespFrame[1] = 0x00;
+                wdi->AssocRespFrame[2] = 0x00;
+                wdi->AssocRespFrame[3] = 0x00;
+                wdi->AssocRespFrame[4] = 0x01;
+                wdi->AssocRespFrame[5] = 0xc0;
+                RtlCopyMemory(&wdi->AssocRespFrame[6], scratch, got);
+                wdi->AssocRespFrameLength = (uint16_t)(6u + got);
+            }
+        }
+        ExFreePoolWithTag(scratch, APPLE_BCM_WIFI_POOL_TAG);
+    }
+
+    if (wdi->AssocReqFrameLength == 0 && wdi->ConnectReqIesLength != 0) {
+        wdi->AssocReqFrame[0] = 0x11;
+        wdi->AssocReqFrame[1] = 0x00;
+        wdi->AssocReqFrame[2] = 0x0a;
+        wdi->AssocReqFrame[3] = 0x00;
+        RtlCopyMemory(&wdi->AssocReqFrame[4], wdi->ConnectReqIes,
+                      wdi->ConnectReqIesLength);
+        wdi->AssocReqFrameLength = (uint16_t)(4u + wdi->ConnectReqIesLength);
+        Context->StartTelemetry.assoc_ies_source = 2; /* connect-task IEs */
+    }
+
+    Context->StartTelemetry.assoc_req_frame_len = wdi->AssocReqFrameLength;
+    Context->StartTelemetry.assoc_resp_frame_len = wdi->AssocRespFrameLength;
+}
+
+/*
+ * Send WDI_INDICATION_LINK_STATE_CHANGE for the current association
+ * (0.107.0.0, factored out in 0.110.0.0 so it can be sent both before and
+ * after the CONNECT_COMPLETE M4). Disassembly of the shipping WifiCx.sys
+ * (26100 ARM64): the only function that raises NDIS_STATUS_LINK_STATE
+ * (0x40010017, MediaConnectState=Connected, Xmit/RcvLinkSpeed = the WDI kbps
+ * values x1000) is at RVA 0x6fd20, and its only caller in the entire binary
+ * is the WDI_INDICATION_LINK_STATE_CHANGE handler (RVA 0x69b70, reached from
+ * the station indication jump table for ids 51..62 at RVA 0x7bb8). The same
+ * handler is also the only source of NDIS_STATUS_DOT11_LINK_QUALITY
+ * (0x4003000C). Neither the association result nor CONNECT_COMPLETE touches
+ * the NDIS link state, and the client's own NetAdapterSetLinkState is
+ * overridden by WiFiCx's model -- hardware-verified: without this indication
+ * the interface stayed oper-Down/media-Disconnected after a successful
+ * association, so the OS never transmitted and never accepted RX.
+ *
+ * The handler looks up the peer by PeerMACAddress for the quality leg, so
+ * this must run AFTER WifiAdapterAddPeer -- guaranteed because the connect
+ * success leg is invoked by AppleBcmWifiServicePendingPeer immediately after
+ * the AddPeer call.
+ */
+static VOID
+WdiSendLinkStateChangeBase(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 PortId,
+                           ULONG SpeedBase)
+{
+    PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
+    WDI_INDICATION_LINK_STATE_CHANGE_PARAMETERS linkChange;
+    WDI_LINK_INFO_CONTAINER linkInfo;
+    TLV_CONTEXT tlv;
+    UINT8 *linkGenerated = NULL;
+    ULONG linkGeneratedLength = 0;
+    NDIS_STATUS ndisStatus;
+
+    RtlZeroMemory(&linkChange, sizeof(linkChange));
+    RtlZeroMemory(&linkInfo, sizeof(linkInfo));
+    RtlCopyMemory(linkChange.LinkStateChangeParameters.PeerMACAddress.Address,
+                  wdi->ConnectBssid,
+                  sizeof(linkChange.LinkStateChangeParameters.PeerMACAddress
+                             .Address));
+    /*
+     * Units are kbps (WifiCx multiplies by 1000 into the NDIS bits-per-second
+     * fields -- RVA 0x6fe44: umull with 0x3e8). 2.4 Gb/s is the PHY-rate
+     * ceiling this driver reports everywhere else; a real per-association rate
+     * needs a firmware rate query this driver does not yet make.
+     *
+     * THE MEDIA-CONNECT GATE (0.113.0.0): WiFiCx's handler raises media-connect
+     * only when this speed differs from what it cached on the previous
+     * LINK_STATE_CHANGE, and never clears that cache on disconnect (see the
+     * LinkStateSpeedNonce note). A constant speed connects the medium once per
+     * session and never again. Fold a per-call nonce into the low kbps so
+     * every indication reports a distinct speed and the change-gate always
+     * fires -- +/- a few kbps against 2.4 Gb/s is invisible to every consumer
+     * and both the pre-M4 and post-M4 sends now carry different values, so at
+     * least one always differs from any cached value.
+     */
+    {
+        ULONG speed = SpeedBase + (wdi->LinkStateSpeedNonce++ % 64u);
+        linkChange.LinkStateChangeParameters.TxLinkSpeed = speed;
+        linkChange.LinkStateChangeParameters.RxLinkSpeed = speed;
+        /*
+         * Publish the exact distinctive speed to the live-diagnostics root so
+         * the hypervisor can scan WiFiCx's port speed cache for it: its
+         * presence there PROVES the LSC handler ran; its absence proves the
+         * indication was never routed to the handler.
+         *
+         * 0.116 ROUTING PROBE: the handler provably never runs (port speed
+         * cache stays pristine 0xffffffff), so id-53 is not routed to the
+         * station port's dispatcher. task.PortId is the connect task's port;
+         * the auto-created default port is PortId 0. We now ALSO send this
+         * indication to PortId 0 with a DISTINCT speed base (2500000) so that,
+         * if the medium connects, the value that lands in WiFiCx's speed cache
+         * names which PortId actually routed: ~2400xxx = task.PortId,
+         * ~2500xxx = default port 0. ConnectPortId records the task's port.
+         */
+        if (SpeedBase >= 2500000u) {
+            g_AppleBcmWifiDiag.LastLinkSpeedPort0 = speed;
+        } else {
+            g_AppleBcmWifiDiag.LastLinkSpeed = speed;
+            /* Record only the REAL connect port, not the PortId-0 probe. */
+            g_AppleBcmWifiDiag.ConnectPortId = PortId;
+        }
+        RtlCopyMemory(g_AppleBcmWifiDiag.PeerBssid, wdi->ConnectBssid,
+                      sizeof(g_AppleBcmWifiDiag.PeerBssid));
+    }
+    /*
+     * 0..100 percent; forwarded verbatim by WifiCx as
+     * NDIS_STATUS_DOT11_LINK_QUALITY. A fixed mid-high figure until an RSSI
+     * query exists -- the value gates nothing, but 0 would render the
+     * connection as "no signal" in the UI.
+     */
+    linkChange.LinkStateChangeParameters.LinkQuality = 70;
+    /*
+     * The per-link element is NOT optional: the 2.0 model marks
+     * WDI_TLV_LINK_INFO optional="false" multiContainer="true" from
+     * WDI_VERSION_2_0_3 on (WiFiCxModel.xml:261-262), so a message without at
+     * least one link would fail WiFiCx's parse and the indication would be
+     * discarded before it could connect the medium. One link, id 0, is the
+     * non-MLO shape the reference driver sends (wifihal.cpp
+     * WifiIhvSendLinkStateIndication, numLinks=1). The radio numbers are
+     * diagnostics, not gates; the channel/band are the REAL associated ones
+     * (cached in WdiHandleConnect from the connect task's BSS entry), the
+     * rest are honest placeholders until a firmware RSSI/rate query exists.
+     */
+    linkInfo.LinkID = 0;
+    RtlCopyMemory(linkInfo.LocalLinkMACAddress.Address, Context->MacAddress,
+                  sizeof(linkInfo.LocalLinkMACAddress.Address));
+    RtlCopyMemory(linkInfo.PeerLinkMACAddress.Address, wdi->ConnectBssid,
+                  sizeof(linkInfo.PeerLinkMACAddress.Address));
+    if (wdi->ConnectBandId != 0) {
+        linkInfo.ChannelNumber = (WDI_CHANNEL_NUMBER)wdi->ConnectChannelNumber;
+        linkInfo.BandId = (WDI_BAND_ID)wdi->ConnectBandId;
+        linkInfo.Bandwidth =
+            (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_2400) ? 20 : 80;
+    } else {
+        linkInfo.ChannelNumber = 6;
+        linkInfo.BandId = WDI_BAND_ID_2400;
+        linkInfo.Bandwidth = 20;
+    }
+    linkInfo.RSSI = -55;
+    linkInfo.TxMCS = 7;
+    linkInfo.RxMCS = 7;
+    Context->StartTelemetry.link_info_channel = wdi->ConnectChannelNumber;
+    Context->StartTelemetry.link_info_band = wdi->ConnectBandId;
+    linkChange.LinkInfo.ElementCount = 1;
+    linkChange.LinkInfo.pElements = &linkInfo;
+    linkChange.LinkInfo.MemoryInternallyAllocated = FALSE;
+
+    WdiMakeTlvContext(Context, &tlv);
+    ndisStatus = GenerateWdiIndicationLinkStateChange(
+        &linkChange, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv,
+        &linkGeneratedLength, &linkGenerated);
+    Context->StartTelemetry.link_state_ind_status = (int32_t)ndisStatus;
+    if (ndisStatus == NDIS_STATUS_SUCCESS) {
+        /*
+         * v64: capture the exact generated wire bytes so the shape can be
+         * diffed against WiFiCxModel.xml -- the generate succeeds but WiFiCx
+         * never flips the medium, so its parse is the suspect.
+         */
+        {
+            ULONG cap = linkGeneratedLength;
+            if (cap > sizeof(Context->StartTelemetry.link_state_raw))
+                cap = sizeof(Context->StartTelemetry.link_state_raw);
+            Context->StartTelemetry.link_state_gen_len = linkGeneratedLength;
+            if (linkGenerated != NULL && cap != 0)
+                RtlCopyMemory(Context->StartTelemetry.link_state_raw,
+                              linkGenerated, cap);
+        }
+        (VOID)WdiIndicateGenerated(Context, WDI_INDICATION_LINK_STATE_CHANGE,
+                                   PortId, WDI_TRANSACTION_ID_UNSOLICIT,
+                                   NDIS_STATUS_SUCCESS, linkGenerated,
+                                   linkGeneratedLength);
+        FreeGenerated(linkGenerated);
+        Context->StartTelemetry.link_state_ind_sent++;
+        g_AppleBcmWifiDiag.LinkStateIndSent =
+            Context->StartTelemetry.link_state_ind_sent;
+    } else {
+        WdiRecordRefusal(Context, WDI_INDICATION_LINK_STATE_CHANGE,
+                         APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
+        WDI_LOG(DPFLTR_ERROR_LEVEL,
+                "GenerateWdiIndicationLinkStateChange failed 0x%08lx; "
+                "WiFiCx will keep the medium disconnected and the data "
+                "path will not start\n", (ULONG)ndisStatus);
+    }
+}
+
+/* The connect flow's canonical send: task port, real 2.4 Gb/s base. */
+static VOID
+WdiSendLinkStateChange(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 PortId)
+{
+    WdiSendLinkStateChangeBase(Context, PortId, 2400000u);
+}
+
+/*
+ * WDI_INDICATION_AP_ASSOCIATION_REQUEST_RECEIVED (id 55, 0.119.0.0) -- the
+ * MISSING PIECE that makes the medium latch.
+ *
+ * Root cause (static RE of the shipping WifiCx.sys 26100.8972): the
+ * LINK_STATE_CHANGE handler (WifiCx+0x69ca0) takes the media-CONNECT branch
+ * only after it finds the associated AP in the station port's per-link peer
+ * collection at [SD+0x1d8] == [PORT+0x360] (the memcmp search at
+ * WifiCx+0x85340). If the parsed BSSID is not in that collection the handler
+ * BAILS (WifiCx+0x69f40 cbz) and never raises NDIS media-connect -- which is
+ * exactly the "authenticating -> disconnected, medium never connects" symptom.
+ *
+ * That collection is populated by EXACTLY ONE code path: the station-class
+ * indication id 55 (WifiCx+0x75e0 jump slot 4 -> 0x68e78), whose handler
+ * allocates a fresh element and inserts the parsed PeerMacAddress. It is NOT
+ * populated by WifiAdapterAddPeer -- that fills a DIFFERENT, embedded
+ * collection at PORT+0x420 (the TX-demux peer table) which nothing on the
+ * LINK_STATE_CHANGE path reads. So a pure-station driver must ALSO announce
+ * its one peer (the AP) to WifiCx via id 55, with the AP BSSID as
+ * PeerMacAddress, BEFORE the LINK_STATE_CHANGE, or the medium never connects.
+ * The nominal "AP association request" name is a misnomer here: id 55's
+ * handler is simply WifiCx's per-link peer-create, and the station's single
+ * peer is the AP it associated to.
+ */
+static VOID
+WdiSendApAssociationRequest(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                            UINT16 PortId)
+{
+    PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
+    WDI_INDICATION_AP_ASSOCIATION_REQUEST_PARAMETERS apReq;
+    TLV_CONTEXT tlv;
+    UINT8 *generated = NULL;
+    ULONG generatedLength = 0;
+    NDIS_STATUS ndisStatus;
+
+    RtlZeroMemory(&apReq, sizeof(apReq));
+    RtlCopyMemory(apReq.IncomingRequestInfo.AssocRequestParams.PeerMacAddress
+                      .Address,
+                  wdi->ConnectBssid,
+                  sizeof(apReq.IncomingRequestInfo.AssocRequestParams
+                             .PeerMacAddress.Address));
+    apReq.IncomingRequestInfo.AssocRequestParams.IsReassociationRequest = FALSE;
+    /*
+     * AssocRequestFrame is a non-optional byte blob in this container. Reuse
+     * the same on-air association-request frame we already fetched for the
+     * ASSOCIATION_RESULT (fixed fields + IEs); id 55's parser wants a frame
+     * present just like id 76 does.
+     */
+    apReq.IncomingRequestInfo.AssocRequestFrame.ElementCount =
+        wdi->AssocReqFrameLength;
+    apReq.IncomingRequestInfo.AssocRequestFrame.pElements = wdi->AssocReqFrame;
+    apReq.IncomingRequestInfo.AssocRequestFrame.MemoryInternallyAllocated =
+        FALSE;
+
+    WdiMakeTlvContext(Context, &tlv);
+    ndisStatus = GenerateWdiIndicationApAssociationRequestReceived(
+        &apReq, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv, &generatedLength,
+        &generated);
+    if (ndisStatus == NDIS_STATUS_SUCCESS) {
+        (VOID)WdiIndicateGenerated(
+            Context, WDI_INDICATION_AP_ASSOCIATION_REQUEST_RECEIVED, PortId,
+            WDI_TRANSACTION_ID_UNSOLICIT, NDIS_STATUS_SUCCESS, generated,
+            generatedLength);
+        FreeGenerated(generated);
+        g_AppleBcmWifiDiag.LinkStateIndSent |= 0x10000u; /* id-55 sent marker */
+    } else {
+        WdiRecordRefusal(Context,
+                         WDI_INDICATION_AP_ASSOCIATION_REQUEST_RECEIVED,
+                         APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
+        WDI_LOG(DPFLTR_ERROR_LEVEL,
+                "GenerateWdiIndicationApAssociationRequestReceived failed "
+                "0x%08lx; the LINK_STATE_CHANGE peer lookup will miss and the "
+                "medium will stay disconnected\n",
+                (ULONG)ndisStatus);
+    }
+}
+
+/*
+ * WDI_GET_STATISTICS (0.110.0.0). This is OID_DOT11_STATISTICS (0x0E020183 --
+ * a MANDATORY ExtSTA statistics OID: NWF_DEFINE_OID(0x83, NWF_STATISTICS_OID,
+ * NWF_MANDATORY_OID)) translated by WiFiCx. The 0.109 NWiFi ETW trace shows
+ * NWiFi's QueryAdapterSync issuing it repeatedly -- including four times in
+ * the post-association security window -- and our default-arm refusal
+ * (STATUS_NOT_SUPPORTED, 14 refusals per connect, last-refused id 34) is why
+ * every OS-side counter surface (Get-NetAdapterStatistics, NWiFi event 10077)
+ * rendered ZEROS and repeatedly mimicked an RX drop during this debugging.
+ *
+ * The response model requires at least one WDI_TLV_MAC_STATISTICS and one
+ * WDI_TLV_PHY_STATISTICS (WiFiCxModel.xml:198-199, optional=false). The
+ * counters reported are the ones this driver actually measures (the datapath
+ * frame totals); everything not measured is honestly zero. The peer entry
+ * names the associated AP while the link is up, else the broadcast address as
+ * the model prescribes for non-peer counts.
+ */
+static VOID
+WdiHandleGetStatistics(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                       WIFIREQUEST Request, PVOID Buffer, UINT OutputLength,
+                       UINT16 PortId, UINT32 TransactionId)
+{
+    PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
+    WDI_GET_STATISTICS_PARAMETERS stats;
+    WDI_MAC_STATISTICS_CONTAINER mac;
+    WDI_PHY_STATISTICS_CONTAINER phy;
+    TLV_CONTEXT tlv;
+    UINT8 *generated = NULL;
+    ULONG generatedLength = 0;
+    NDIS_STATUS ndisStatus;
+
+    RtlZeroMemory(&stats, sizeof(stats));
+    RtlZeroMemory(&mac, sizeof(mac));
+    RtlZeroMemory(&phy, sizeof(phy));
+
+    if (Context->LinkUp) {
+        RtlCopyMemory(mac.MACAddress.Address, wdi->ConnectBssid,
+                      sizeof(mac.MACAddress.Address));
+    } else {
+        RtlFillMemory(mac.MACAddress.Address,
+                      sizeof(mac.MACAddress.Address), 0xff);
+    }
+    mac.TransmittedFrameCount = Context->StartTelemetry.dp_tx_total;
+    mac.ReceivedFrameCount = Context->StartTelemetry.dp_rx_total;
+
+    phy.PhyType =
+        (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_5000)
+            ? WDI_PHY_TYPE_VHT
+            : ((wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_6000)
+                   ? WDI_PHY_TYPE_HE
+                   : WDI_PHY_TYPE_HT);
+    phy.TransmittedFrameCount = Context->StartTelemetry.dp_tx_total;
+    phy.ReceivedFrameCount = Context->StartTelemetry.dp_rx_total;
+
+    stats.PeerMACStatistics.ElementCount = 1;
+    stats.PeerMACStatistics.pElements = &mac;
+    stats.PeerMACStatistics.MemoryInternallyAllocated = FALSE;
+    stats.PhyStatistics.ElementCount = 1;
+    stats.PhyStatistics.pElements = &phy;
+    stats.PhyStatistics.MemoryInternallyAllocated = FALSE;
+
+    WdiMakeTlvContext(Context, &tlv);
+    ndisStatus = GenerateWdiGetStatisticsFromIhv(
+        &stats, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv, &generatedLength,
+        &generated);
+    Context->StartTelemetry.get_statistics_gen_status = (int32_t)ndisStatus;
+    if (ndisStatus != NDIS_STATUS_SUCCESS) {
+        WdiRefuse(Context, Request, WDI_GET_STATISTICS, Buffer, OutputLength,
+                  PortId, TransactionId,
+                  APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED,
+                  STATUS_UNSUCCESSFUL);
+        return;
+    }
+    WdiCompleteGenerated(Context, Request, Buffer, OutputLength, PortId,
+                         TransactionId, generated, generatedLength);
+    FreeGenerated(generated);
+    Context->StartTelemetry.get_statistics_served++;
+}
+
 VOID
 AppleBcmWifiWdiCompleteConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                BOOLEAN Success)
@@ -822,11 +1324,25 @@ AppleBcmWifiWdiCompleteConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     UINT8 *generated = NULL;
     ULONG generatedLength = 0;
     NDIS_STATUS ndisStatus;
+    WDI_PHY_TYPE activePhyType;
 
     task = WdiTaskRelease(Context, &wdi->ConnectTask, WDI_TASK_CONNECT);
     if (task.MessageId == 0) {
         return; /* no connect outstanding; this event belongs to something else */
     }
+
+    /*
+     * Collect the association request/response frame bodies BEFORE building
+     * the result: on success, WifiCx's association-success handler refuses
+     * the whole result -- no NDIS_STATUS_DOT11_ASSOCIATION_COMPLETION, so
+     * WlanSvc never leaves "associating" -- when AssociationRequestFrame is
+     * absent or fixed-fields-only (WifiCx 26100, feature-gated check at the
+     * top of the success path, RVA 0x9a7e0: bails unless the blob at
+     * container+0x40 has pElements != NULL and length > 4 for an
+     * association / > 10 for a reassociation).
+     */
+    if (Success)
+        WdiFetchAssocFrames(Context);
 
     /*
      * The model requires the per-BSS association result BEFORE the
@@ -844,6 +1360,14 @@ AppleBcmWifiWdiCompleteConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         Success ? WDI_ASSOC_STATUS_SUCCESS : WDI_ASSOC_STATUS_FAILURE;
     assoc.AssociationResultParameters.StatusCode = Success ? 0u : 1u;
     assoc.AssociationResultParameters.ReAssociation = FALSE;
+    /*
+     * Report the REAL band the association is on (from the connect task's BSS
+     * entry). Left 0 (unspecified) this reads as an invalid band to WlanSvc,
+     * which -- together with a mismatched link-info band -- can make it treat
+     * the associated network as "not available". WDI_BAND_ID (1=2.4, 2=5,
+     * 5=6 GHz); 0 only when the connect carried no channel info.
+     */
+    assoc.AssociationResultParameters.BandID = (WDI_BAND_ID)wdi->ConnectBandId;
     /*
      * REPORT WHAT WAS ACTUALLY NEGOTIATED, AND GATE THE PORT (0.32.0.0).
      *
@@ -897,6 +1421,47 @@ AppleBcmWifiWdiCompleteConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
             Success ? TRUE : FALSE;
     }
 
+    /*
+     * The association request/response frame bodies (0.109.0.0). The request
+     * frame is what unlocks WifiCx's association-success processing (see the
+     * WdiFetchAssocFrames header); the response frame is best-effort, real
+     * when firmware reports it. Both point into per-device state that
+     * outlives the synchronous generate below.
+     */
+    if (Success && wdi->AssocReqFrameLength > 0) {
+        assoc.Optional.AssociationRequestFrame_IsPresent = 1;
+        assoc.AssociationRequestFrame.ElementCount = wdi->AssocReqFrameLength;
+        assoc.AssociationRequestFrame.pElements = wdi->AssocReqFrame;
+        assoc.AssociationRequestFrame.MemoryInternallyAllocated = FALSE;
+    }
+    if (Success && wdi->AssocRespFrameLength > 0) {
+        assoc.Optional.AssociationResponseFrame_IsPresent = 1;
+        assoc.AssociationResponseFrame.ElementCount =
+            wdi->AssocRespFrameLength;
+        assoc.AssociationResponseFrame.pElements = wdi->AssocRespFrame;
+        assoc.AssociationResponseFrame.MemoryInternallyAllocated = FALSE;
+    }
+
+    /*
+     * ActivePhyTypeList is NOT optional: the model requires WDI_TLV_PHY_TYPE_
+     * LIST in every association result container since WDI 1.1.4
+     * (WiFiCxModel.xml:1786, no optional attribute). Left empty it can fail
+     * TLV generation or WifiCx's parse outright -- either way no association
+     * completion reaches WlanSvc. One entry, derived from the associated
+     * band (5 GHz VHT / 6 GHz HE / 2.4 GHz HT): the honest PHY for this AP;
+     * a finer answer needs a firmware rate/phy query this driver doesn't
+     * make yet.
+     */
+    activePhyType =
+        (wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_5000)
+            ? WDI_PHY_TYPE_VHT
+            : ((wdi->ConnectBandId == (uint32_t)WDI_BAND_ID_6000)
+                   ? WDI_PHY_TYPE_HE
+                   : WDI_PHY_TYPE_HT);
+    assoc.ActivePhyTypeList.ElementCount = 1;
+    assoc.ActivePhyTypeList.pElements = &activePhyType;
+    assoc.ActivePhyTypeList.MemoryInternallyAllocated = FALSE;
+
     assocArray.ElementCount = 1;
     assocArray.pElements = &assoc;
     assocArray.MemoryInternallyAllocated = FALSE;
@@ -906,12 +1471,14 @@ AppleBcmWifiWdiCompleteConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     ndisStatus = GenerateWdiIndicationAssociationResult(
         &assocList, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv, &generatedLength,
         &generated);
+    Context->StartTelemetry.assoc_result_gen_status = (int32_t)ndisStatus;
     if (ndisStatus == NDIS_STATUS_SUCCESS) {
         (VOID)WdiIndicateGenerated(Context, WDI_INDICATION_ASSOCIATION_RESULT,
                                    task.PortId, WDI_TRANSACTION_ID_UNSOLICIT,
                                    NDIS_STATUS_SUCCESS, generated,
                                    generatedLength);
         FreeGenerated(generated);
+        Context->StartTelemetry.assoc_result_sent++;
     } else {
         WdiRecordRefusal(Context, WDI_INDICATION_ASSOCIATION_RESULT,
                          APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
@@ -921,10 +1488,53 @@ AppleBcmWifiWdiCompleteConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                 "detail\n", (ULONG)ndisStatus);
     }
 
+    /*
+     * DATAPATH ACTIVATION (0.107.0.0): WDI_INDICATION_LINK_STATE_CHANGE is
+     * the ONE message that makes WiFiCx mark the medium connected and let the
+     * station data path run -- see WdiSendLinkStateChange. Sent here in the
+     * reference driver's position (after ASSOCIATION_RESULT, before the
+     * CONNECT_COMPLETE M4)...
+     *
+     * 0.118: target the WiFiCx-assigned PORT ID (Wdi.WifiCxPortId).
+     *
+     * 0.119: FIRST announce the AP as this station's one peer via id 55 so it
+     * lands in the [PORT+0x360] per-link collection that the LINK_STATE_CHANGE
+     * handler searches -- without it the id-53 handler bails and the medium
+     * never connects (see WdiSendApAssociationRequest). Ordering matters: id 55
+     * must be QUEUED before id 53 so WifiCx processes the peer-create first
+     * (the indication queue is FIFO).
+     */
+    if (Success) {
+        WdiSendApAssociationRequest(Context, Context->Wdi.WifiCxPortId);
+        WdiSendLinkStateChange(Context, Context->Wdi.WifiCxPortId);
+    }
+
     (VOID)WdiIndicateHeaderOnly(Context, WDI_INDICATION_CONNECT_COMPLETE,
                                 task.PortId, task.TransactionId,
                                 Success ? NDIS_STATUS_SUCCESS
                                         : NDIS_STATUS_FAILURE);
+
+    /*
+     * ...and AGAIN after the M4 (0.110.0.0). On 0.109 hardware the medium
+     * stayed Disconnected through the whole attempt although the indication
+     * was generated and sent cleanly (link_state_ind_sent=2, status=0), and
+     * WifiCx's handler (RVA 0x69b70) has exactly two ways to not reach its
+     * NDIS_STATUS_LINK_STATE call: a TLV parse failure, or never being
+     * dispatched. The TLV is shape-identical to the reference driver's, which
+     * leaves dispatch: WifiCx's indication router (RVA 0x33d8) walks
+     * per-object registration nodes, and if the object consuming id 53
+     * registers as part of connect-task COMPLETION, an indication sent before
+     * the M4 is dropped unrouted. The indication queue is FIFO, so this
+     * post-M4 copy is processed after the port's connect-completion work.
+     * Sending twice is safe by design -- link-state-change is a repeatable
+     * quality report; the handler only re-raises NDIS_STATUS_LINK_STATE when
+     * the reported speed differs from its cache, and the cache is only
+     * written when the handler actually RAN. So if the pre-M4 copy was
+     * routed, this one is a no-op; if it was dropped, this one still carries
+     * the speed change that triggers media-Connected.
+     */
+    if (Success)
+        WdiSendLinkStateChange(Context, Context->Wdi.WifiCxPortId);
 }
 
 VOID
@@ -1368,6 +1978,21 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                       parsed.PreferredBSSEntryList.pElements[0].BSSID.Address,
                       sizeof(bssid));
         haveBssid = 1;
+        /*
+         * Capture the associated channel/band from the chosen BSS entry so the
+         * post-association LINK_STATE_CHANGE reports the true radio. Without
+         * this the indication carried placeholder 2.4 GHz/channel 6 for a
+         * connection that is really on (e.g.) 5 GHz channel 36 -- an
+         * inconsistency the OS's connection state can reject.
+         */
+        wdi->ConnectChannelNumber =
+            parsed.PreferredBSSEntryList.pElements[0].ChannelInfo.ChannelNumber;
+        wdi->ConnectBandId =
+            (uint32_t)parsed.PreferredBSSEntryList.pElements[0]
+                .ChannelInfo.BandId;
+    } else {
+        wdi->ConnectChannelNumber = 0;
+        wdi->ConnectBandId = 0;
     }
 
     /*
@@ -1453,6 +2078,34 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                 parsed.ConnectParameters.AssociationRequestVendorIE
                     .ElementCount,
                 &ie, &ieLength);
+        }
+
+        /*
+         * Cache the OS's association-request IE run (0.109.0.0). This is the
+         * fallback body for the AssociationRequestFrame the association
+         * result must carry (see AppleBcmWifiWdi.h): the RSNE in it is
+         * byte-identical to the one the supplicant will place in EAPOL M2,
+         * because the OS wrote both. Cached before CleanupParsedWdiTaskConnect
+         * frees the parse. The frame buffers are reset here so a stale
+         * previous association can never leak into this connect's result.
+         */
+        wdi->ConnectReqIesLength = 0;
+        wdi->AssocReqFrameLength = 0;
+        wdi->AssocRespFrameLength = 0;
+        if (parsed.ConnectParameters.Optional
+                .AssociationRequestVendorIE_IsPresent &&
+            parsed.ConnectParameters.AssociationRequestVendorIE.pElements !=
+                NULL) {
+            uint32_t n = parsed.ConnectParameters.AssociationRequestVendorIE
+                             .ElementCount;
+
+            if (n > sizeof(wdi->ConnectReqIes))
+                n = sizeof(wdi->ConnectReqIes);
+            RtlCopyMemory(
+                wdi->ConnectReqIes,
+                parsed.ConnectParameters.AssociationRequestVendorIE.pElements,
+                n);
+            wdi->ConnectReqIesLength = (uint16_t)n;
         }
 
         RtlZeroMemory(&options, sizeof(options));
@@ -2693,6 +3346,33 @@ AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request)
                               transactionId, NDIS_STATUS_SUCCESS);
         return;
 
+    case WDI_GET_STATISTICS:
+        /*
+         * OID_DOT11_STATISTICS, a MANDATORY ExtSTA OID NWiFi queries
+         * repeatedly (0.110.0.0) -- refused here since forever, which is why
+         * every OS statistics surface showed zeros. See
+         * WdiHandleGetStatistics.
+         */
+        WdiHandleGetStatistics(context, Request, buffer, outputLength, portId,
+                               transactionId);
+        return;
+
+    case WDI_SET_PRIVACY_EXEMPTION_LIST:
+        /*
+         * The connect preamble's EAPOL exemption (0.107.0.0): the OS exempts
+         * ethertype 0x888E from privacy so unencrypted pre-authorization
+         * EAPOL may pass while the port is unauthorized. This driver already
+         * delivers every received frame up unmodified and encrypts nothing in
+         * host software, so the exemption is inherently honoured; what
+         * matters is not refusing the OID in the middle of the connect flow.
+         * Accept it with a success header, exactly like
+         * SET_ADAPTER_CONFIGURATION below.
+         */
+        context->StartTelemetry.privacy_exemption_seen++;
+        WdiCompleteHeaderOnly(context, Request, buffer, outputLength, portId,
+                              transactionId, NDIS_STATUS_SUCCESS);
+        return;
+
     case WDI_SET_LOCATION_PRIVACY:
         /*
          * Location-privacy state (0.83.0.0). WlanSvc sends this during init and
@@ -2700,6 +3380,33 @@ AppleBcmWifiWdiDispatch(WDFDEVICE Device, WIFIREQUEST Request)
          * accept it with a success header. Refusing it (the old default) was
          * benign -- WiFiCx tolerated it -- but a clean acknowledgement keeps the
          * init/scan path free of avoidable refusals.
+         */
+        WdiCompleteHeaderOnly(context, Request, buffer, outputLength, portId,
+                              transactionId, NDIS_STATUS_SUCCESS);
+        return;
+
+    case WDI_SET_RECEIVE_PACKET_FILTER:
+        /*
+         * The port's data-plane receive filter (0.112.0.0). WiFiCx sends this
+         * per virtualized port to say which data packets the port should
+         * indicate up. Refusing it (the old default) is a prime suspect for
+         * the post-association RX being dropped/not-forwarded: a port whose
+         * receive filter was never accepted may keep its data path shut. This
+         * driver indicates every received frame unmodified and does no
+         * hardware-side filtering, so the filter is inherently satisfied;
+         * accept it with a success header rather than leaving it refused.
+         */
+        WdiCompleteHeaderOnly(context, Request, buffer, outputLength, portId,
+                              transactionId, NDIS_STATUS_SUCCESS);
+        return;
+
+    case WDI_SET_CONNECTION_QUALITY:
+        /*
+         * Connection-quality / roaming-threshold hints for the associated
+         * port (0.112.0.0). Advisory for this firmware -- there is nothing to
+         * program -- but WiFiCx sends it in the post-association window and a
+         * refusal there is exactly the kind of denied port command that can
+         * stall the connected-port transition. Accept it.
          */
         WdiCompleteHeaderOnly(context, Request, buffer, outputLength, portId,
                               transactionId, NDIS_STATUS_SUCCESS);

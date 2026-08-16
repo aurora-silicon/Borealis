@@ -11124,6 +11124,20 @@ AppleBcmWifiHwTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     PUCHAR bounce;
     uint64_t bounceIova;
 
+    /* v59 EAPOL datapath trace: record every frame the OS hands us, its DA and
+     * ethertype, and whether it is EAPOL (0x888E) -- BEFORE the flow-ring/length
+     * gates below, so a frame dropped by those gates is still counted. This is
+     * how we learn whether the 4-way handshake's M2/M4 ever leave the host. */
+    if (FrameLength >= 14) {
+        struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
+        uint32_t et = ((uint32_t)Frame[12] << 8) | (uint32_t)Frame[13];
+        t->dp_tx_total++;
+        t->dp_tx_last_ethertype = et;
+        RtlCopyMemory(t->dp_tx_last_da, Frame, 6);
+        if (et == 0x888Eu)
+            t->dp_tx_eapol++;
+    }
+
     if (!hw->TxFlowRing.Live || !hw->FirmwareRunning)
         return FALSE;
     /* An 802.3 frame must at least carry its own 14-byte header, which the

@@ -303,7 +303,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 57u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 66u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -3337,6 +3337,147 @@ struct apple_bcm_wifi_start_telemetry_v1 {
      */
     uint32_t built_beacon_len;       /* AppleBcmWifiBuildBeaconFrame return */
     uint8_t  built_beacon_raw[68];   /* first 68 bytes of the built frame   */
+    /*
+     * Version 58 (2026-08-14): connect-path firmware-event trace. With MFP+BIP
+     * advertised, WlanSvc's candidate matcher now passes and WDI_TASK_CONNECT
+     * reaches the driver, but the connect completes with failure ("network not
+     * available", RSSI 255). AppleBcmWifiWdiCompleteConnect(Success) is driven
+     * purely by firmware events (LINK-up => TRUE; SET_SSID-fail / DEAUTH /
+     * DISASSOC => FALSE). This ring captures the most recent firmware events so
+     * we can see EXACTLY which event and status/reason ended the association.
+     * conn_evt_head is the next write slot (mod 6); each slot is
+     * [event_code, status, reason, flags].
+     */
+    uint32_t conn_evt_head;          /* next write slot into conn_evt_ring   */
+    uint32_t conn_evt_count;         /* total firmware events since start    */
+    uint32_t conn_evt_ring[6][4];    /* [code,status,reason,flags] per event */
+    uint32_t conn_last_security;     /* wdi->ConnectSecurity at last connect */
+    uint32_t conn_last_mfp;          /* wdi->ConnectMfp at last connect      */
+    /*
+     * Version 59 (2026-08-14): EAPOL datapath trace. Association to Welcome 89
+     * now succeeds (LINK up), but no WDI_SET_ADD_CIPHER_KEYS ever arrives -- the
+     * WPA2 4-way handshake never completes. The prime suspect is the TX flow
+     * ring, which is bound to the BROADCAST destination at adapter-create and
+     * never rebound to the associated AP, so unicast EAPOL M2/M4 (ethertype
+     * 0x888E, DA = AP BSSID) may not reach the AP. This trace answers, without
+     * a risky flow-ring change: does the OS hand us EAPOL at all (dp_tx_eapol),
+     * to what DA (dp_tx_last_da), and does the AP's M1/M3 come back up the RX
+     * path (dp_rx_eapol, dp_rx_last_sa)? ethertype is host-order (0x888E EAPOL).
+     */
+    uint32_t dp_tx_total;            /* frames handed to AppleBcmWifiHwTransmit */
+    uint32_t dp_tx_eapol;            /* of those, ethertype 0x888E              */
+    uint32_t dp_tx_last_ethertype;   /* ethertype of the most recent TX frame   */
+    uint8_t  dp_tx_last_da[6];       /* DA of the most recent TX frame          */
+    uint8_t  dp_tx_pad[2];
+    uint32_t dp_rx_total;            /* frames indicated by IndicateReceive     */
+    uint32_t dp_rx_eapol;            /* of those, ethertype 0x888E              */
+    uint32_t dp_rx_last_ethertype;   /* ethertype of the most recent RX frame   */
+    uint8_t  dp_rx_last_sa[6];       /* SA of the most recent RX frame          */
+    uint8_t  dp_rx_pad[2];
+    /*
+     * Version 60 (2026-08-15): WiFiCx peer-registration trace. The EAPOL data
+     * path never started after association because the driver never called
+     * WifiAdapterAddPeer -- the WiFiCx contract that activates a station port's
+     * TX/RX NET queues. The link-up edge now requests an add (deferred to the
+     * passive poll timer, since AddPeer is PASSIVE_LEVEL-only) and link-down a
+     * remove. A non-zero peer_add_calls after a connect confirms the datapath
+     * was activated; if dp_rx counters then advance, staged EAPOL M1 reached the
+     * OS. Applied under the same idempotent PeerActive guard the driver uses.
+     */
+    uint32_t peer_add_calls;         /* WifiAdapterAddPeer calls made            */
+    uint32_t peer_remove_calls;      /* WifiAdapterRemovePeer calls made         */
+    /*
+     * Version 61 (2026-08-15): the link-state / datapath-start trace. WifiCx
+     * (26100 ARM64, disassembled) raises NDIS_STATUS_LINK_STATE with
+     * MediaConnectStateConnected from exactly one place -- the
+     * WDI_INDICATION_LINK_STATE_CHANGE handler (RVA 0x69b70 -> 0x6fd20) --
+     * so a station stays oper-Down/media-Disconnected, transmits nothing and
+     * has its RX queue left unserviced until the miniport sends that
+     * indication after a successful association. link_state_ind_sent proves
+     * we sent it (and link_state_ind_status carries the TLV-generate result
+     * when we could not); privacy_exemption_seen counts the accepted
+     * WDI_SET_PRIVACY_EXEMPTION_LIST (the connect preamble's EAPOL 0x888E
+     * exemption, previously refused in the default arm); the dp_*_advance
+     * counters prove the OS actually started polling the NET queues, and
+     * dp_rx_delivered counts frames really handed into posted OS buffers --
+     * the number that must go non-zero for EAPOL M1 to reach the supplicant.
+     */
+    uint32_t link_state_ind_sent;    /* LINK_STATE_CHANGE indications sent      */
+    int32_t  link_state_ind_status;  /* last generate status (0 = success)      */
+    uint32_t privacy_exemption_seen; /* SET_PRIVACY_EXEMPTION_LIST accepted     */
+    uint32_t dp_tx_advance_calls;    /* EvtAdvanceTxQueue invocations           */
+    uint32_t dp_rx_advance_calls;    /* EvtAdvanceRxQueue invocations           */
+    uint32_t dp_rx_delivered;        /* frames copied into OS RX buffers        */
+    /*
+     * Version 62 (2026-08-15): the real associated channel/band reported in
+     * the post-association LINK_STATE_CHANGE per-link info. 0.107 sent
+     * placeholder 2.4 GHz/channel 6; these carry the true values taken from
+     * the connect task's chosen BSS entry (ChannelInfo). link_info_band is a
+     * WDI_BAND_ID (1=2.4, 2=5, 5=6 GHz). A connect to a 5 GHz AP must now
+     * read link_info_band=2 with the real channel (e.g. 36); a mismatch
+     * against the AP's actual band was a candidate reason the OS abandoned
+     * the connection despite a clean association.
+     */
+    uint32_t link_info_channel;      /* WDI_CHANNEL_NUMBER put in LINK_INFO     */
+    uint32_t link_info_band;         /* WDI_BAND_ID put in LINK_INFO            */
+    /*
+     * Version 63 (2026-08-15): the association-result acceptance trace.
+     * WlanSvc was stuck at "associating" (never "authenticating") because
+     * WifiCx's 26100 association-success handler (RVA 0x9a7e0) refuses a
+     * result whose AssociationRequestFrame is absent/fixed-fields-only, and
+     * the model additionally requires WDI_TLV_PHY_TYPE_LIST in every result
+     * container (WiFiCxModel.xml:1786). The result now carries a real
+     * request-frame body (firmware assoc_req_ies, else the connect task's
+     * own IE run), a best-effort response frame, and one active PHY type.
+     * assoc_result_gen_status answers "did the TLV generate at all"
+     * (previous versions never recorded it -- an empty required PHY list may
+     * have failed generation silently); assoc_ies_source: 0 none,
+     * 1 firmware iovars, 2 connect-task IEs.
+     */
+    int32_t  assoc_result_gen_status; /* Generate...AssociationResult status    */
+    uint32_t assoc_result_sent;       /* ASSOCIATION_RESULT indications sent    */
+    uint32_t assoc_ies_source;        /* 0 none / 1 firmware / 2 connect IEs    */
+    int32_t  assoc_ies_fw_status;     /* "assoc_info" iovar NTSTATUS            */
+    uint32_t assoc_req_frame_len;     /* request frame body bytes reported      */
+    uint32_t assoc_resp_frame_len;    /* response frame body bytes reported     */
+    /*
+     * Version 64 (2026-08-15): the RAW generated bytes of the
+     * WDI_INDICATION_LINK_STATE_CHANGE indication (id 53). The generate SUCCEEDS
+     * (link_state_ind_status=0) yet WiFiCx never flips the medium to Connected,
+     * even with the indication sent twice (before + after CONNECT_COMPLETE). The
+     * prime suspect is WiFiCx's OWN parse of our TLV being stricter than our
+     * generator -- so capture the exact wire bytes (WDI_MESSAGE_HEADER + the
+     * LINK_STATE_CHANGE params + the one WDI_LINK_INFO container) to diff them
+     * field-for-field against WiFiCxModel.xml. link_state_gen_len is the full
+     * generated length; link_state_raw holds the first bytes.
+     */
+    uint32_t link_state_gen_len;      /* GenerateWdiIndicationLinkStateChange len */
+    uint8_t  link_state_raw[160];     /* first 160 bytes of the generated TLV     */
+    /*
+     * Version 65 (2026-08-15): WDI_GET_STATISTICS service trace. The 0.109
+     * NWiFi ETW showed QueryAdapterSync repeatedly issuing
+     * OID_DOT11_STATISTICS (0x0E020183 -- MANDATORY ExtSTA OID,
+     * NWF_DEFINE_OID(0x83, STATISTICS, MANDATORY)), which WiFiCx forwards as
+     * WDI_GET_STATISTICS (34); the default-arm refusal (14 per connect, last
+     * refused id 34) is why every OS counter surface (Get-NetAdapterStatistics,
+     * NWiFi event 10077) rendered zeros and repeatedly faked an "RX dropped"
+     * signal during this debugging. Now served with the real datapath
+     * counters. Appends at 3020, reclaiming the v64 tail padding.
+     */
+    uint32_t get_statistics_served;     /* WDI_GET_STATISTICS answered         */
+    int32_t  get_statistics_gen_status; /* last stats TLV generate status      */
+    /*
+     * Version 66 (2026-08-15): the refused-command ring. wdi_last_refused_
+     * message_id keeps only the single most recent denial, which hides WHICH
+     * commands WiFiCx asked for and we refused across a connect -- the exact
+     * question for the media/RX gate (the station never leaves media-
+     * Disconnected, and a refused post-association port command is a leading
+     * suspect). This 8-deep ring names every refused id so the command WiFiCx
+     * needs and we deny is read out directly. wdi_refused_head is the next
+     * write slot (mod 8).
+     */
+    uint32_t wdi_refused_head;          /* next write slot into the ring       */
+    uint16_t wdi_refused_ring[8];       /* last 8 refused WDI message ids       */
 };
 
 /*
@@ -3926,8 +4067,59 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 2640u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3048u,
                "ABWT ABI size changed without a version bump");
+/* Version 66 appends at 3028 -- the v65 record's data ended there and the
+ * 8-byte struct alignment left a 4-byte tail pad that wdi_refused_head now
+ * occupies (the record is 8-aligned because it carries uint64 members). */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        wdi_refused_head) == 3028u,
+               "version 66 must APPEND at 3028, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        wdi_refused_ring) == 3032u,
+               "wdi_refused_ring[8] sits at 3032; the v66 record ends at 3048");
+/* Version 64 must APPEND at 2856 (end of the v63 association trace). */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        link_state_gen_len) == 2856u,
+               "version 64 must APPEND at 2856, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        link_state_raw) == 2860u,
+               "link_state_raw sits at 2860; its 160 bytes end at 3020");
+/* Version 65 must APPEND at 3020, reclaiming the v64 tail padding. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        get_statistics_served) == 3020u,
+               "version 65 must APPEND at 3020, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        get_statistics_gen_status) == 3024u,
+               "get_statistics_gen_status sits at 3024; v65 data ends 3028");
+/* Version 63 must APPEND at 2832 (end of the v62 link-info trace). */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        assoc_result_gen_status) == 2832u,
+               "version 63 must APPEND at 2832, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        assoc_resp_frame_len) == 2852u,
+               "assoc_resp_frame_len closes the v63 record at 2856");
+/* Version 61 must APPEND at 2800 (end of the v60 peer trace), never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        link_state_ind_sent) == 2800u,
+               "version 61 must APPEND at 2800, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        dp_rx_delivered) == 2820u,
+               "dp_rx_delivered closes the v61 record at 2824");
+/* Version 62 must APPEND at 2824 (end of the v61 datapath trace). */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        link_info_channel) == 2824u,
+               "version 62 must APPEND at 2824, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        link_info_band) == 2828u,
+               "link_info_band closes the v62 record at 2832");
+/* Version 60 must APPEND at 2792 (end of the v59 EAPOL trace), never insert. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        peer_add_calls) == 2792u,
+               "version 60 must APPEND at 2792, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        peer_remove_calls) == 2796u,
+               "peer_remove_calls closes the v60 record at 2800");
 /* Version 50 must APPEND at 2176, never insert. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         proto_negotiate_state) == 2176u,
