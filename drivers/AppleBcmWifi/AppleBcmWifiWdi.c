@@ -1214,6 +1214,17 @@ WdiSendApAssociationRequest(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         &apReq, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv, &generatedLength,
         &generated);
     if (ndisStatus == NDIS_STATUS_SUCCESS) {
+        /* 0.120: capture the generated id-55 wire bytes so the HV can decode the
+         * TLV shape and compare it to the guest's feature-OFF descriptor 0xe0ab0
+         * (expects a type-0x8f TLV with the peer MAC at payload+4). */
+        {
+            ULONG cap = generatedLength;
+            if (cap > sizeof(g_AppleBcmWifiDiag.ApReqRaw))
+                cap = sizeof(g_AppleBcmWifiDiag.ApReqRaw);
+            g_AppleBcmWifiDiag.ApReqLen = generatedLength;
+            if (generated != NULL && cap != 0)
+                RtlCopyMemory((PVOID)g_AppleBcmWifiDiag.ApReqRaw, generated, cap);
+        }
         (VOID)WdiIndicateGenerated(
             Context, WDI_INDICATION_AP_ASSOCIATION_REQUEST_RECEIVED, PortId,
             WDI_TRANSACTION_ID_UNSOLICIT, NDIS_STATUS_SUCCESS, generated,

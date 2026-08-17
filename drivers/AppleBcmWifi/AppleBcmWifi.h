@@ -361,6 +361,8 @@ typedef struct _APPLE_BCM_WIFI_DIAG {
     volatile ULONG LastLinkSpeedPort0; /* speed of the PortId-0 probe LSC (0.116) */
     volatile ULONG WifiCxAdapterType;  /* WifiAdapterGetType() (0.117 diag)        */
     volatile ULONG WifiCxPortId;       /* WifiAdapterGetPortId() (0.117 diag)      */
+    volatile ULONG ApReqLen;           /* generated id-55 wire length (0.120 diag)  */
+    UCHAR   ApReqRaw[80];              /* generated id-55 wire bytes (0.120 diag)   */
 } APPLE_BCM_WIFI_DIAG, *PAPPLE_BCM_WIFI_DIAG;
 
 /* "ABWDIAG1" as a little-endian 64-bit tag. */
