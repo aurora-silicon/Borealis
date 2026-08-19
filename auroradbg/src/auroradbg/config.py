@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any
 
 
-_LOCAL_ENV_KEYS = frozenset({"AURORADBG_TARGET", "AURORADBG_SSH_HOST"})
+_LOCAL_ENV_KEYS = frozenset({
+    "AURORADBG_TARGET", "AURORADBG_SSH_HOST", "AURORADBG_SERIAL_AGENT",
+})
 
 
 def _workspace_from_source(source: Path | None = None) -> Path:
@@ -121,6 +123,19 @@ class Config:
     ssh_host: str = ""
     ssh_enabled: bool = True
     ssh_connect_timeout: int = 5
+    # The Windows serial agent can be absent by design: disabling the guest's
+    # serial driver (it interferes with other work) leaves the vUART with
+    # nothing answering REQ frames. When false, ABG never sends a request to
+    # the agent and never waits on one -- `windows` calls fail immediately
+    # with a clear reason instead of burning the per-request idle timeout --
+    # and boot readiness comes from the SSH poll below rather than from the
+    # agent's "AGENT READY" banner, which can never arrive. The vUART is still
+    # read, so the Mu/Windows console log is unaffected.
+    serial_agent_enabled: bool = True
+    # Seconds between guest SSH reachability probes used to declare Windows
+    # ready. This is the only readiness signal that survives a disabled serial
+    # agent, so it is a steady poll rather than a one-shot check.
+    ssh_ready_poll_seconds: float = 2.0
 
     def refresh_unresolved_serial_pair(self) -> bool:
         """Adopt a newly enumerated CDC pair after daemon startup.
@@ -201,6 +216,10 @@ class Config:
                 "AURORADBG_SSH_HOST", local_env.get("AURORADBG_SSH_HOST", target)
             ),
             ssh_enabled=os.environ.get("AURORADBG_SSH", "1") not in ("0", "false", "no"),
+            serial_agent_enabled=os.environ.get(
+                "AURORADBG_SERIAL_AGENT",
+                local_env.get("AURORADBG_SERIAL_AGENT", "1"),
+            ) not in ("0", "false", "no"),
         )
 
     @classmethod

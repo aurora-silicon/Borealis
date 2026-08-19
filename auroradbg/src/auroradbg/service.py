@@ -366,6 +366,7 @@ class AuroraService:
         self._hv_call_lock = threading.Lock()
         self._hv_monitor_stop = threading.Event()
         self._hv_monitor_thread: threading.Thread | None = None
+        self._ssh_ready_thread: threading.Thread | None = None
         self._hv_monitor_lock = threading.Lock()
         self._hv_monitor_fingerprint: tuple | None = None
         self._hv_monitor_liveness_failures = 0
@@ -388,15 +389,21 @@ class AuroraService:
             daemon=True,
         )
         self._hv_monitor_thread.start()
+        self._ssh_ready_thread = threading.Thread(
+            target=self._monitor_guest_ssh_ready,
+            name="auroradbg-ssh-ready-monitor",
+            daemon=True,
+        )
+        self._ssh_ready_thread.start()
 
     def stop(self):
         self.events.publish("service.stopping", {"pid": os.getpid()})
         if getattr(self, "windbg", None) is not None:
             self.windbg.stop()
         self._hv_monitor_stop.set()
-        monitor = self._hv_monitor_thread
-        if monitor is not None and monitor is not threading.current_thread():
-            monitor.join(timeout=2)
+        for monitor in (self._hv_monitor_thread, self._ssh_ready_thread):
+            if monitor is not None and monitor is not threading.current_thread():
+                monitor.join(timeout=2)
         self.m1n1.stop()
         self.serial.stop()
 
@@ -501,12 +508,33 @@ class AuroraService:
                 and boot.get("detail", {}).get("requested") == "SYSTEM_OFF"
             )
             if not clean_system_off:
-                raise BusyError(
-                    "auroradbg source changed while a managed guest is live; "
-                    f"refusing to reload for {method} (state={boot.get('state')}, "
-                    f"pid={boot.get('pid')}). Finish the clean shutdown/recovery "
-                    "boundary first"
+                # Editing this tool must not break somebody's running boot.
+                #
+                # This used to raise BusyError, which meant a one-character
+                # change to any file in the package locked out `boot.validate`,
+                # `mu.build`, `m1n1.build` and `windbg.start` until the guest
+                # was shut down -- and none of those launch a guest. The case
+                # the refusal actually protects against, launching a guest on
+                # stale source, cannot arise here: `boot.start`/`boot.run`
+                # already fail with "boot already active" while a guest is
+                # live, so they never reach this point with one running.
+                #
+                # So defer the reload to the next idle boundary and serve this
+                # call on the loaded revision. `abg status` keeps reporting
+                # service.reload_pending, and the reload still happens -- just
+                # at a boundary where retiring the daemon does not drop the
+                # proxy/vUART ownership out from under a live guest.
+                self.events.publish(
+                    "service.reload.deferred",
+                    {
+                        "method": method,
+                        "loaded_source": self.source_revision,
+                        "current_source": current,
+                        "boot_state": boot.get("state"),
+                    },
+                    level="info",
                 )
+                return
             # SYSTEM_OFF is already the requested lifecycle boundary. Finish
             # the normal HV-to-resident-m1n1 recovery under the loaded daemon,
             # then retire it before the requested boot is retried. No stale
@@ -552,8 +580,11 @@ class AuroraService:
             )
             if active is not None:
                 return active
+        # boot.validate is deliberately absent: it only reads artifacts and
+        # reports, so making it trigger a daemon reload cost hardware ownership
+        # for a query that changes nothing.
         if method in {
-            "boot.validate", "boot.prepare", "boot.start", "boot.run",
+            "boot.prepare", "boot.start", "boot.run",
             "mu.build", "m1n1.build", "windbg.start",
         }:
             self._require_current_source(method)
@@ -871,6 +902,48 @@ class AuroraService:
                 return True, None
         except OSError as exc:
             return False, f"{type(exc).__name__}: {exc}"
+
+    def _monitor_guest_ssh_ready(self) -> None:
+        """Declare Windows ready when the guest answers on SSH.
+
+        The only other readiness signal is the serial agent's "AGENT READY"
+        banner, and that never arrives when the guest's serial driver is
+        disabled -- which made every `abg boot windows` run to its full
+        timeout and exit non-zero even though Windows had been up for minutes.
+        A TCP connect to the guest's SSH port is cheap, needs nothing running
+        inside the guest beyond sshd, and is exactly the thing a caller means
+        by "the guest is usable".
+
+        This is a steady poll rather than a one-shot: readiness can arrive at
+        any point during a boot, and the reachable moment must not be missed.
+        """
+        interval = max(0.5, float(getattr(self.config, "ssh_ready_poll_seconds", 2.0)))
+        while not self._hv_monitor_stop.is_set():
+            try:
+                boot = self.boot.status()
+                if (
+                    boot.get("state") in ("booting", "running")
+                    and boot.get("outcome") is None
+                ):
+                    reachable, _ = self._guest_ssh_port_reachable()
+                    if reachable:
+                        endpoint = self._hv_monitor_endpoint
+                        self.events.publish(
+                            "boot.ready.ssh",
+                            {
+                                "host": endpoint.get("host"),
+                                "port": endpoint.get("port"),
+                                "profile": boot.get("profile"),
+                            },
+                            level="info",
+                        )
+                        self.boot.mark_windows(
+                            f"SSH READY {endpoint.get('host')}:{endpoint.get('port')}"
+                        )
+            except Exception:
+                # A readiness probe must never take the daemon down.
+                pass
+            self._hv_monitor_stop.wait(interval)
 
     def _check_hv_bugcheck_once(self) -> dict | None:
         """Take one HV-only CPU sample and publish a deduplicated detection."""

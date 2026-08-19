@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import uuid
+import zlib
 from pathlib import Path
 
 from .client import Client
@@ -167,7 +168,14 @@ def _request_with_progress(
             after = max(after, event["id"])
             data = event["data"]
             if data.get("operation") == operation:
-                print(f'[{data.get("component", "build")}] {data.get("message", "")}', file=sys.stderr, flush=True)
+                # Same elapsed stamp as the boot event lines, so the prepare
+                # phase and the launcher phase read on one timeline. This is
+                # how "boot start is slow" becomes an answerable question.
+                print(
+                    f'[{time.monotonic() - _STARTED:6.1f}s] '
+                    f'[{data.get("component", "build")}] {data.get("message", "")}',
+                    file=sys.stderr, flush=True,
+                )
         if not worker.is_alive():
             break
     worker.join()
@@ -212,9 +220,312 @@ def _request_with_lifecycle_progress(
     return result["value"]
 
 
+_SCALARS = (str, int, float, bool, type(None))
+
+#: Floats in this range are wall-clock epochs, not measurements: no duration,
+#: size or count this tool reports lands between 2017 and 2096.  The useful
+#: question about a timestamp is always "how long ago", not "which epoch
+#: second", and raw epoch floats made every status dump unreadable.
+_EPOCH_MIN = 1_500_000_000.0
+_EPOCH_MAX = 4_000_000_000.0
+
+
+def _scalar(value, key: str | None = None) -> str:
+    if value is None:
+        return "-"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, float):
+        if _EPOCH_MIN < value < _EPOCH_MAX:
+            stamp = time.strftime("%H:%M:%S", time.localtime(value))
+            age = time.time() - value
+            return f"{stamp} ({age:.0f}s ago)" if age >= 0 else stamp
+        return f"{value:.3f}".rstrip("0").rstrip(".")
+    return str(value)
+
+
+def _render_plain(value, indent: int = 0) -> list[str]:
+    """Render a JSON-ish value as compact, aligned, greppable plaintext.
+
+    Scalars are printed on the key's own line and aligned per block so a
+    status dump reads as a table.  Nested containers become indented blocks.
+    Multi-line strings keep their newlines instead of being escaped, which is
+    the single biggest readability win over json.dumps.
+    """
+    pad = "  " * indent
+    lines: list[str] = []
+    if isinstance(value, dict):
+        if not value:
+            return [pad + "(empty)"]
+
+        def inline(key, item) -> str | None:
+            if isinstance(item, _SCALARS) and "\n" not in str(item):
+                return _scalar(item, key)
+            if isinstance(item, (list, tuple)) and all(
+                isinstance(entry, _SCALARS) for entry in item
+            ):
+                if not item:
+                    return "(none)"
+                joined = ", ".join(_scalar(entry) for entry in item)
+                if len(joined) <= 100:
+                    return joined
+            return None
+
+        rendered = {key: inline(key, item) for key, item in value.items()}
+        width = max(
+            (len(str(key)) for key, text in rendered.items() if text is not None),
+            default=0,
+        )
+        for key, item in value.items():
+            label = str(key)
+            text = rendered[label] if label in rendered else rendered[key]
+            if text is not None:
+                lines.append(f"{pad}{label.ljust(width)}  {text}")
+            elif isinstance(item, str):
+                lines.append(f"{pad}{label}:")
+                lines.extend(
+                    "  " * (indent + 1) + line
+                    for line in item.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                )
+            else:
+                lines.append(f"{pad}{label}:")
+                lines.extend(_render_plain(item, indent + 1))
+        return lines
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return [pad + "(none)"]
+        if all(isinstance(item, _SCALARS) for item in value):
+            joined = ", ".join(_scalar(item) for item in value)
+            return [pad + joined] if len(joined) <= 100 else [
+                f"{pad}- {_scalar(item)}" for item in value
+            ]
+        for index, item in enumerate(value):
+            lines.append(f"{pad}[{index}]")
+            lines.extend(_render_plain(item, indent + 1))
+        return lines
+    if isinstance(value, str) and "\n" in value:
+        return [pad + line for line in value.split("\n")]
+    return [pad + _scalar(value)]
+
+
+#: Every resolved Windows symbol carries this honesty tag inline.  It is the
+#: same warning on every line of a 10-CPU capture, so hoist it to one header
+#: line and print the symbols themselves clean.
+_SYMBOL_TAG = "[PUBLIC-CORROBORATION]"
+
+
+def _clean_symbol(symbol) -> str:
+    text = str(symbol or "")
+    return text.replace(_SYMBOL_TAG, "") or "-"
+
+
+def _daif(flags) -> str:
+    if not isinstance(flags, dict):
+        return "-"
+    return "".join(
+        name if flags.get(name) else "." for name in ("D", "A", "I", "F")
+    )
+
+
+def _stack_signature(cpu: dict) -> tuple:
+    return (
+        cpu.get("state"),
+        _clean_symbol(cpu.get("pc_symbol")),
+        tuple(
+            _clean_symbol(frame.get("symbol"))
+            for frame in cpu.get("backtrace", [])
+            if isinstance(frame, dict)
+        ),
+    )
+
+
+def _render_hv_state(value: dict) -> str:
+    """Render an hv CPU capture as a table plus deduplicated stacks.
+
+    A 10-CPU capture is ~2000 lines of JSON dominated by register dumps and by
+    the same idle backtrace repeated for every parked core.  The parts anyone
+    reads are: which CPU is where, and the distinct stacks.  Registers stay
+    available under --json.
+    """
+    cpus = [cpu for cpu in value.get("cpus", []) if isinstance(cpu, dict)]
+    if not cpus:
+        return "no CPU state captured"
+    lines: list[str] = []
+    if value.get("symbols"):
+        lines.append(
+            "symbols: Windows public symbols, corroboration only "
+            "(RVAs are not proven exact)"
+        )
+    if value.get("symbol_error"):
+        lines.append(f"symbol_error: {value['symbol_error']}")
+    base = value.get("kernel_base")
+    if isinstance(base, int):
+        lines.append(f"kernel_base: {base:#x}   original_cpu: {value.get('original_cpu')}")
+    lines.append("")
+    lines.append(f"{'CPU':>3}  {'STATE':<10} {'MODE':<5} {'PC':<20} SYMBOL")
+    for cpu in cpus:
+        pc = cpu.get("pc")
+        pc_text = f"{pc:#018x}" if isinstance(pc, int) else "-"
+        lines.append(
+            f"{cpu.get('cpu'):>3}  {str(cpu.get('state') or '-'):<10} "
+            f"{str(cpu.get('mode') or '-'):<5} {pc_text:<20} "
+            f"{_clean_symbol(cpu.get('pc_symbol'))}"
+        )
+
+    groups: dict[tuple, list[dict]] = {}
+    for cpu in cpus:
+        groups.setdefault(_stack_signature(cpu), []).append(cpu)
+    for signature, members in groups.items():
+        ids = ",".join(str(cpu.get("cpu")) for cpu in members)
+        head = members[0]
+        lines.append("")
+        detail = (
+            f"cpu {ids}  {head.get('state')}  daif={_daif(head.get('daif'))}"
+            f"  capture={head.get('capture_code')}"
+        )
+        if head.get("is_fault"):
+            esr = head.get("esr")
+            far = head.get("far")
+            detail += (
+                f"  FAULT esr={esr:#x}" if isinstance(esr, int) else "  FAULT"
+            )
+            if isinstance(far, int):
+                detail += f" far={far:#x}"
+        if len(members) > 1:
+            detail += f"  ({len(members)} CPUs, identical stack)"
+        lines.append(detail)
+        frames = [f for f in head.get("backtrace", []) if isinstance(f, dict)]
+        if not frames:
+            lines.append("  (no frames)")
+        for index, frame in enumerate(frames):
+            address = frame.get("address")
+            address_text = f"{address:#018x}" if isinstance(address, int) else "-"
+            lines.append(
+                f"  {index:>2}  {address_text}  {_clean_symbol(frame.get('symbol'))}"
+            )
+    return "\n".join(lines)
+
+
+def _png_from_ppm(ppm: bytes) -> bytes:
+    """Encode a binary P6 PPM as a PNG using only the standard library.
+
+    Pillow is not a dependency of this tool and must not become one for a
+    screenshot.  zlib plus four chunks is the whole format.
+    """
+    if not ppm.startswith(b"P6"):
+        raise ValueError("framebuffer capture is not a binary P6 PPM")
+    fields: list[bytes] = []
+    offset = 2
+    while len(fields) < 3:
+        while offset < len(ppm) and ppm[offset:offset + 1].isspace():
+            offset += 1
+        if ppm[offset:offset + 1] == b"#":
+            while offset < len(ppm) and ppm[offset:offset + 1] not in (b"\n", b"\r"):
+                offset += 1
+            continue
+        start = offset
+        while offset < len(ppm) and not ppm[offset:offset + 1].isspace():
+            offset += 1
+        fields.append(ppm[start:offset])
+    width, height, maxval = (int(field) for field in fields)
+    if maxval != 255:
+        raise ValueError(f"unsupported PPM maxval {maxval}")
+    offset += 1
+    pixels = ppm[offset:offset + width * height * 3]
+    if len(pixels) != width * height * 3:
+        raise ValueError("truncated PPM pixel data")
+
+    raw = bytearray()
+    for row in range(height):
+        raw.append(0)  # filter type 0 (None)
+        raw += pixels[row * width * 3:(row + 1) * width * 3]
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            len(payload).to_bytes(4, "big") + tag + payload
+            + (zlib.crc32(tag + payload) & 0xFFFFFFFF).to_bytes(4, "big")
+        )
+
+    header = (
+        width.to_bytes(4, "big") + height.to_bytes(4, "big")
+        + bytes((8, 2, 0, 0, 0))  # 8-bit, truecolour RGB
+    )
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _capture_framebuffer(args, client: Client) -> dict:
+    """Capture the guest scanout through the hypervisor and write one PNG."""
+    kwargs = {"label": args.label}
+    for name in ("base", "width", "height", "stride"):
+        value = getattr(args, name, None)
+        if value is not None:
+            kwargs[name] = value
+    result = client.request("hv.call", {
+        "scope": "debug", "method": "win_capture_framebuffer",
+        "args": [], "kwargs": kwargs, "timeout": args.timeout,
+    }, timeout=args.timeout + 15)
+    metadata = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(metadata, dict) or not metadata.get("ppm_path"):
+        raise AuroraDbgError(
+            "framebuffer capture returned no image; the hypervisor must be "
+            "attached to a running guest"
+        )
+    source = Path(metadata["ppm_path"])
+    output = Path(args.output).expanduser()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(_png_from_ppm(source.read_bytes()))
+    return {
+        "png": str(output),
+        "bytes": output.stat().st_size,
+        "width": metadata.get("width"),
+        "height": metadata.get("height"),
+        "raw": metadata.get("raw_path"),
+    }
+
+
+def _render_error(exc) -> str:
+    """One readable block instead of a JSON-encoded Python traceback.
+
+    RpcError carries the daemon-side traceback in ``data``.  Printing it as a
+    JSON string escaped every newline and buried the one line that says what
+    actually failed, so surface that line and keep the rest behind --json.
+    """
+    lines = [f"error: {type(exc).__name__}", f"message: {exc}"]
+    data = getattr(exc, "data", None)
+    if isinstance(data, dict):
+        traceback_text = data.get("traceback")
+        if isinstance(traceback_text, str) and traceback_text.strip():
+            frames = [line for line in traceback_text.strip().splitlines() if line.strip()]
+            lines.append(f"cause: {frames[-1].strip()}")
+        for key, item in data.items():
+            if key == "traceback":
+                continue
+            if isinstance(item, _SCALARS):
+                lines.append(f"{key}: {_scalar(item)}")
+        if "traceback" in data:
+            lines.append("(re-run with --json for the full daemon traceback)")
+    return "\n".join(lines)
+
+
 def _plain_command_output(args, result) -> str | None:
     if (
-        not args.compact
+        not args.json_out
+        and args.command == "hv"
+        and getattr(args, "hv_command", None) in ("state", "stack")
+        and isinstance(result, dict)
+        and isinstance(result.get("value"), dict)
+        and result["value"].get("cpus")
+    ):
+        return _render_hv_state(result["value"])
+    if (
+        not args.json_out
         and args.command == "windows"
         and args.windows_command in ("run", "ps")
         and isinstance(result, dict)
@@ -222,7 +533,7 @@ def _plain_command_output(args, result) -> str | None:
     ):
         return result["output"].replace("\r\n", "\n").replace("\r", "\n")
     if (
-        not args.compact
+        not args.json_out
         and args.command == "windows"
         and args.windows_command in (
             "recovery-run", "recovery-ps", "recovery-ping", "recovery-info",
@@ -303,10 +614,17 @@ def _log_line(event: dict, *, detailed=True) -> str | None:
     return None
 
 
+#: Wall clock for progress stamps, set when the process starts so every
+#: `[boot]`/`[mu]`/`[m1n1]` line says how long the run has taken.  Without this
+#: the only way to answer "where does boot time actually go" was to correlate
+#: events.jsonl by hand.
+_STARTED = time.monotonic()
+
+
 def _print_events(events: list[dict], *, detailed: bool) -> None:
     for event in events:
         if line := _log_line(event, detailed=detailed):
-            print(line, flush=True)
+            print(f"[{time.monotonic() - _STARTED:6.1f}s] {line}", flush=True)
 
 
 def _logs(client: Client, *, lines: int, stream: bool) -> None:
@@ -383,7 +701,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", type=Path)
     parser.add_argument("--no-autostart", action="store_true")
-    parser.add_argument("--compact", action="store_true", help="emit compact JSON")
+    # Structured plaintext is the default. Every command used to answer with
+    # pretty-printed JSON, which is unreadable at a glance and enormous in a
+    # terminal or an agent transcript -- an RpcError alone printed a full
+    # embedded Python traceback as a JSON string. JSON is still available
+    # verbatim for scripting.
+    parser.add_argument(
+        "--json", action="store_true", dest="json_out",
+        help="emit JSON instead of structured plaintext",
+    )
+    parser.add_argument(
+        "--compact", action="store_true",
+        help="emit compact single-line JSON (implies --json)",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
     logs = commands.add_parser("logs", help="tail or follow combined m1n1, Mu, and Windows logs")
@@ -440,6 +770,17 @@ def build_parser() -> argparse.ArgumentParser:
     gdb_sub = gdb.add_subparsers(dest="gdb_command", required=True)
     gdb_start = gdb_sub.add_parser("start"); gdb_start.add_argument("--socket", default="/tmp/auroradbg-gdb.sock")
     gdb_sub.add_parser("stop")
+
+    fb = commands.add_parser(
+        "fb", help="capture the guest framebuffer to a PNG (default /tmp/abgfb.png)",
+    )
+    fb.add_argument("output", nargs="?", type=Path, default=Path("/tmp/abgfb.png"))
+    fb.add_argument("--label", default="abg")
+    fb.add_argument("--base", type=_value, default=None)
+    fb.add_argument("--width", type=int, default=None)
+    fb.add_argument("--height", type=int, default=None)
+    fb.add_argument("--stride", type=int, default=None)
+    fb.add_argument("--timeout", type=float, default=300)
 
     windows = commands.add_parser("windows")
     w = windows.add_subparsers(dest="windows_command", required=True)
@@ -614,6 +955,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def execute(args, client: Client):
     if args.command == "status": return client.request("system.status", timeout=3)
+    if args.command == "fb": return _capture_framebuffer(args, client)
     if args.command == "logs":
         _logs(client, lines=args.lines, stream=args.stream)
         return None
@@ -868,10 +1210,15 @@ def main(argv=None) -> int:
                 return 0
             result = execute(args, client)
         plain = _plain_command_output(args, result)
-        if plain is None:
-            print(json.dumps(result, indent=None if args.compact else 2, sort_keys=not args.compact, ensure_ascii=False))
-        else:
+        if plain is not None:
             print(plain, end="" if plain.endswith("\n") else "\n")
+        elif args.json_out or args.compact:
+            print(json.dumps(
+                result, indent=None if args.compact else 2,
+                sort_keys=bool(args.compact), ensure_ascii=False,
+            ))
+        elif result is not None:
+            print("\n".join(_render_plain(result)))
         if args.command == "boot" and args.boot_command in ("wait", "windows"):
             return _boot_exit_code(result)
         return 0
@@ -881,8 +1228,11 @@ def main(argv=None) -> int:
         # Python traceback that can be mistaken for a target-side fault.
         return 130
     except (AuroraDbgError, OSError, EOFError, ValueError, KeyError, RuntimeError) as exc:
-        detail = {"error": type(exc).__name__, "message": str(exc)}
-        if isinstance(exc, RpcError) and exc.data:
-            detail["data"] = exc.data
-        print(json.dumps(detail, indent=2, ensure_ascii=False), file=sys.stderr)
+        if args.json_out or args.compact:
+            detail = {"error": type(exc).__name__, "message": str(exc)}
+            if isinstance(exc, RpcError) and exc.data:
+                detail["data"] = exc.data
+            print(json.dumps(detail, indent=2, ensure_ascii=False), file=sys.stderr)
+        else:
+            print(_render_error(exc), file=sys.stderr)
         return 1

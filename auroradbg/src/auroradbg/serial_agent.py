@@ -385,6 +385,18 @@ class SerialAgentManager:
         self, verb: str, payload: str = "", *, wait=60.0, idle=15.0,
         attempts=4, acquire_timeout=1.0, recovery=False,
     ) -> str:
+        if not self.config.serial_agent_enabled:
+            # The guest's serial driver is deliberately disabled, so nothing
+            # will ever answer a REQ frame.  Waiting out `wait`/`idle` and then
+            # retrying `attempts` times turns that into tens of seconds of
+            # dead time per call, repeated for every probe the daemon makes.
+            # Say so immediately instead.
+            raise NotConnectedError(
+                "the Windows serial agent is disabled (AURORADBG_SERIAL_AGENT=0): "
+                "the guest's serial driver is off, so no request can be answered. "
+                "Use ssh for guest commands and `abg hv call debug ...` for guest "
+                "state."
+            )
         if not recovery:
             with self._active_request_lock:
                 blocked = self._blocked_request
@@ -914,7 +926,10 @@ class SerialAgentManager:
         owners = external_vuart_owners()
         return {
             "state": "connected" if self.port is not None else ("external-owner" if owners else "disconnected"),
-            "agent_state": "ready" if self.agent_ready else "waiting",
+            "agent_state": (
+                "ready" if self.agent_ready
+                else ("disabled" if not self.config.serial_agent_enabled else "waiting")
+            ),
             "mode": self.mode,
             "device": self.config.vuart_device,
             "device_present": Path(self.config.vuart_device).exists(),
