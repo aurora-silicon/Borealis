@@ -12,6 +12,9 @@ HARDWARE = (ROOT / "km/AppleAgxWddmHardware.c").read_text()
 PAGING = (ROOT / "km/AppleAgxWddmPaging.c").read_text()
 PNP = (ROOT / "km/AppleAgxWddm.c").read_text()
 HEADER = (ROOT / "km/AppleAgxWddm.h").read_text()
+CAPS = (ROOT / "km/AppleAgxWddmCaps.c").read_text()
+CONTRACT = (ROOT / "core/agxw_contract.h").read_text()
+PROBE = (ROOT / "tools/agxw-memory-probe.c").read_text()
 RESOURCES = (ROOT / "core/agxw_resources.c").read_text()
 RESOURCE_HEADER = (ROOT / "core/agxw_resources.h").read_text()
 KERNEL_SOURCES = "\n".join(
@@ -65,6 +68,50 @@ require(
     and "AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE" in HEADER
     and "BackingPoolNonCachedData" in HEADER,
     "AGBP must expose disjoint cached/noncached cache-class zones",
+)
+require(
+    "agxw_backing_pool_zone_stats(" in MEMORY
+    and "AgxwMemoryLock(Adapter)" in function_body(
+        MEMORY, "AgxwFillMemoryDiagnostics"
+    )
+    and "AgxwMemoryUnlock(Adapter)" in function_body(
+        MEMORY, "AgxwFillMemoryDiagnostics"
+    ),
+    "backing-pool bitmap diagnostics must be computed under DeviceLock",
+)
+require(
+    all(
+        field in CONTRACT
+        for field in (
+            "backing_pool_lease_count",
+            "backing_pool_leased_pages",
+            "backing_pool_high_water_pages",
+            "backing_pool_lease_failures",
+            "backing_pool_cached_largest_free_run",
+            "backing_pool_noncached_largest_free_run",
+            "create_allocation_failure_stage",
+            "create_allocation_failure_status",
+            "create_allocation_failure_requested_size_low",
+            "create_allocation_failure_cache_class",
+        )
+    )
+    and "AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);" in CAPS,
+    "v52 paging ABI must export pool pressure and allocation failure state",
+)
+require(
+    'if (diagnostics.version >= 52u)' in PROBE
+    and 'printf("BACKING_POOL leases=%"' in PROBE
+    and 'printf("CREATE_ALLOCATION_FAILURE count=%"' in PROBE,
+    "memory probe must print the v52 backing/admission diagnostics",
+)
+create = function_body(MEMORY, "AgxwCreateAllocationImpl")
+record_create = function_body(MEMORY, "AgxwRecordCreateAllocationFailure")
+require(
+    "AGXW_CREATE_ALLOCATION_FAILURE_FALLBACK_PROVISION" in create
+    and "AGXW_CREATE_ALLOCATION_FAILURE_ADMISSION_LIMIT" in create
+    and "CreateAllocationFailureRequestedSizeLow" in record_create
+    and "CreateAllocationFailureCacheClass" in record_create,
+    "CreateAllocation failures must retain exact stage/size/cache-class data",
 )
 require(
     re.search(

@@ -235,6 +235,7 @@ NTSTATUS AgxwDestroyDevice(HANDLE hDevice)
 {
     PAGXW_DEVICE device = (PAGXW_DEVICE)hDevice;
     PAGXW_ADAPTER adapter;
+    struct agxw_vm_slot vm_slot;
     NTSTATUS status;
     int32_t backend_status;
     int result;
@@ -258,6 +259,45 @@ NTSTATUS AgxwDestroyDevice(HANDLE hDevice)
         return STATUS_DEVICE_BUSY;
     }
     if (!device->SystemDevice) {
+        /* Preflight the portable VM before detaching this device's alias from
+         * the shared process heap/mapper. agxw_vm_destroy rejects a slot with
+         * live child references; discovering that only after heap detach and
+         * UserUAT dereference would strand the still-live context with neither
+         * mapping owner. DeviceLock keeps the snapshot stable through the
+         * eventual destroy. */
+        result = agxw_vm_lookup(
+            &adapter->VmTable, device->VmId, &vm_slot);
+        if (result != AGXW_VM_OK ||
+            vm_slot.description.runtime_device_cookie !=
+                (uint64_t)(ULONG_PTR)device->RuntimeHandle ||
+            vm_slot.description.process_cookie !=
+                (uint64_t)(ULONG_PTR)device->KmdProcess ||
+            vm_slot.description.pasid != device->Pasid) {
+            AgxwDeviceUnlock(adapter);
+            AgxwTraceDestroyDeviceResult(
+                adapter, 8u, result, STATUS_SUCCESS,
+                STATUS_INVALID_DEVICE_STATE);
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        if (vm_slot.live_references != 0u) {
+            AgxwDeviceUnlock(adapter);
+            AgxwTraceDestroyDeviceResult(
+                adapter, 9u, AGXW_VM_ERR_BUSY, STATUS_SUCCESS,
+                STATUS_DEVICE_BUSY);
+            return STATUS_DEVICE_BUSY;
+        }
+        /* Preflight the mapper before mutating the shared process heap.  The
+         * final UAT generation may still own a transaction or require
+         * recovery; discovering that after QueueVmHeapDestroy has detached
+         * this alias (and possibly released its backing) would make a BUSY
+         * return irreversible. */
+        if (!AgxwUserUatDeviceCanDestroyLocked(device)) {
+            AgxwDeviceUnlock(adapter);
+            AgxwTraceDestroyDeviceResult(
+                adapter, 3u, AGXW_VM_ERR_BUSY, STATUS_SUCCESS,
+                STATUS_DEVICE_BUSY);
+            return STATUS_DEVICE_BUSY;
+        }
         /* Submission backing lives in this device's VidMm TTBR0. Tear it down
          * while the ASID/root and UserUAT mapper are still live; only then may
          * vm_destroy withdraw the root from the TTBAT. A busy heap is a real
@@ -269,13 +309,6 @@ NTSTATUS AgxwDestroyDevice(HANDLE hDevice)
             AgxwTraceDestroyDeviceResult(
                 adapter, 2u, AGXW_VM_ERR_BUSY, queue_status, queue_status);
             return queue_status;
-        }
-        if (!AgxwUserUatDeviceCanDestroyLocked(device)) {
-            AgxwDeviceUnlock(adapter);
-            AgxwTraceDestroyDeviceResult(
-                adapter, 3u, AGXW_VM_ERR_BUSY, STATUS_SUCCESS,
-                STATUS_DEVICE_BUSY);
-            return STATUS_DEVICE_BUSY;
         }
     }
     if (device->SystemDevice) {

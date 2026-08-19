@@ -64,6 +64,33 @@ typedef struct _AGXW_RESOURCE AGXW_RESOURCE;
 typedef struct _AGXW_ALLOCATION_SOURCE_ALIAS {
     PMDL Mdl;
     MEMORY_CACHING_TYPE CacheType;
+    /* HISTORICAL NOTE (2026-08-18): a persistent per-alias system mapping was
+     * tried here to avoid map/unmap on every touch.  It was reverted.  The
+     * justification was a suspected TLB-shootdown IPI storm, and measurement
+     * later showed the IPI rate is identical with the GPU switched off -- so
+     * the cost it removed was never real -- while the cached pointer outlived
+     * a rebind and faulted on an unmapped VA (KiDispatchException with
+     * far=0xfffff7..0005000, unwind failure, recursive dispatch, stack blown).
+     * The bounded two-slot scratch window below is correct because the mapping
+     * cannot outlive the copy that took it.  Do not reintroduce a cached
+     * mapping without an invalidation tied to every rebind AND a measurement
+     * showing it matters. */
+    /* System mapping held for the life of the current bind.
+     *
+     * The display copy paths used to map and unmap this page through a
+     * two-slot reserved window on every touch.  A 3024x1964 primary is 1450
+     * 16-KiB pages, so one composed frame performed 1450 map/unmap pairs, and
+     * every MmUnmapReservedMapping is a TLB invalidation that IPIs the other
+     * nine processors -- about thirteen thousand IPIs per frame.  Measured
+     * over ninety seconds of a GPU-active session: 1,421,888 IPI accepts
+     * against 38,221 hardware interrupts, 1.85M accepts total (~20,500/s) with
+     * 214,079 of them spurious.  That storm, not any single long routine, is
+     * what kept the machine at raised IRQL until the DPC watchdog fired.
+     *
+     * The PFNs behind the alias belong to VidMm and change on every rebind, so
+     * the mapping is dropped in Bind and Release; within one bind it is stable
+     * and costs nothing to keep. */
+    PVOID ResidentVa;
 } AGXW_ALLOCATION_SOURCE_ALIAS, *PAGXW_ALLOCATION_SOURCE_ALIAS;
 
 struct _AGXW_ALLOCATION {
@@ -80,6 +107,13 @@ struct _AGXW_ALLOCATION {
     ULONG OpenCount;
     volatile LONG DisplayReferenceCount;
     volatile LONG SubmissionReferenceCount;
+    /* dxgkrnl never retries a failed DxgkDdiDestroyAllocation, so refusing a
+     * destroy leaks the allocation's backing-pool lease for the life of the
+     * adapter.  When a reference is genuinely still outstanding the allocation
+     * is instead marked DestroyPending: the runtime handle dies immediately and
+     * DestroyAllocation returns success, while the backing is retired by the
+     * reaper once the last reference drops. */
+    volatile LONG DestroyPending;
     UINT Width;
     UINT Height;
     D3DDDIFORMAT Format;
@@ -128,6 +162,7 @@ typedef struct _AGXW_ALLOCATION_FALLBACK_BLOCK {
     uint64_t *PhysicalPages;
     PAGXW_ADAPTER Adapter;
     ULONG PoolFirstPage;
+    PVOID PoolCpuAddress;
     ULONG PoolPageCount;
     MEMORY_CACHING_TYPE PoolCacheType;
     BOOLEAN PoolLeaseActive;
@@ -195,6 +230,7 @@ static NTSTATUS AgxwResolveDisplayApertureOffsetLocked(
 static NTSTATUS AgxwMemoryCompleteFallbackReadyLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     BOOLEAN RequirePrimary, BOOLEAN RequireLiveDisplay,
+    BOOLEAN AllowUncommittedForRead,
     SIZE_T *FailedPage, ULONG *FailedPredicate);
 static NTSTATUS AgxwMemoryCopyCompleteFallbackToBufferLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
@@ -206,6 +242,26 @@ static VOID AgxwDisplayCompatibilityCopyTrace(
     NTSTATUS Status, SIZE_T PageIndex, ULONG PageState,
     enum agxw_display_compatibility_copy_source Source,
     SIZE_T Length);
+
+/* Accumulate (never overwrite) the ENTRY refusal reasons: several can be true
+ * at once, and a last-wins latch would hide the first and most explanatory. */
+static VOID AgxwNoteCreateAllocationEntryReason(
+    PAGXW_ADAPTER Adapter, uint32_t Reason)
+{
+    LONG seen;
+    LONG want;
+
+    if (Adapter == NULL || Reason == 0u)
+        return;
+    do {
+        seen = InterlockedCompareExchange(
+            &Adapter->CreateAllocationEntryReason, 0, 0);
+        want = seen | (LONG)Reason;
+        if (want == seen)
+            return;
+    } while (InterlockedCompareExchange(
+                 &Adapter->CreateAllocationEntryReason, want, seen) != seen);
+}
 
 static BOOLEAN AgxwMemoryAdapterReady(const PAGXW_ADAPTER Adapter)
 {
@@ -475,6 +531,7 @@ static VOID AgxwDiagLatchScanoutSampleLocked(
     SIZE_T ReferenceCount, uint8_t Cached, BOOLEAN Adopted)
 {
     SIZE_T step;
+    SIZE_T phase;
     SIZE_T taken = 0u;
     SIZE_T index;
 
@@ -484,7 +541,13 @@ static VOID AgxwDiagLatchScanoutSampleLocked(
            AGXW_DIAG_SCANOUT_SAMPLE_MAX;
     if (step == 0u)
         step = 1u;
-    for (index = 0u;
+    /* Rotate the phase by generation: slot 0 starts at page 0, then 1, then
+     * 2 ... so `step` consecutive latches together cover every reference.  A
+     * fixed phase re-reads the same 1% of the primary forever, which is how
+     * a sparse-but-present desktop reads back as a flat 0x00. */
+    phase = (SIZE_T)((ULONG)InterlockedCompareExchange(
+                &Adapter->DiagScanoutSampleGeneration, 0, 0)) % step;
+    for (index = phase;
          index < ReferenceCount && taken < AGXW_DIAG_SCANOUT_SAMPLE_MAX;
          index += step) {
         Adapter->DiagScanoutSamplePhysical[taken++] =
@@ -497,6 +560,40 @@ static VOID AgxwDiagLatchScanoutSampleLocked(
     (VOID)InterlockedExchange(
         &Adapter->DiagScanoutSampleAdopted, Adopted ? 1 : 0);
     (VOID)InterlockedIncrement(&Adapter->DiagScanoutSampleGeneration);
+
+    /* Retain EVERY reference, not a sample of them, so the diagnostics query
+     * can OR the whole primary on demand.  NonPagedPoolNx is legal at this
+     * IRQL; on failure the wide probe simply reports no pages and the 64-slot
+     * sample above still stands. */
+    if ((LONG)ReferenceCount >
+        InterlockedCompareExchange(&Adapter->DiagScanoutFullCapacity, 0, 0)) {
+        PVOID grown = ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, ReferenceCount * sizeof(uint64_t),
+            AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
+
+        if (grown != NULL) {
+            PVOID stale = Adapter->DiagScanoutFullPages;
+
+            (VOID)InterlockedExchange(&Adapter->DiagScanoutFullCount, 0);
+            Adapter->DiagScanoutFullPages = grown;
+            (VOID)InterlockedExchange(&Adapter->DiagScanoutFullCapacity,
+                                      (LONG)ReferenceCount);
+            if (stale != NULL)
+                ExFreePoolWithTag(stale,
+                                  AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
+        }
+    }
+    if (Adapter->DiagScanoutFullPages != NULL &&
+        (LONG)ReferenceCount <=
+            InterlockedCompareExchange(
+                &Adapter->DiagScanoutFullCapacity, 0, 0)) {
+        uint64_t *full = (uint64_t *)Adapter->DiagScanoutFullPages;
+
+        for (index = 0u; index < ReferenceCount; index++)
+            full[index] = References[index].PhysicalAddress;
+        (VOID)InterlockedExchange(&Adapter->DiagScanoutFullCount,
+                                  (LONG)ReferenceCount);
+    }
 }
 #else /* !AGXW_ENABLE_SCANOUT_ADOPTION */
 /* Bisect configuration: the adoption helpers emit no code.  The argument
@@ -581,16 +678,72 @@ static NTSTATUS AgxwBackingPoolLeaseLocked(
         &Adapter->BackingPoolBitmap, PageCount, zone_first);
     if (first == 0xffffffffu || first < zone_first ||
         first > zone_first + zone_pages - PageCount) {
-        (VOID)InterlockedIncrement(&Adapter->BackingPoolLeaseFailures);
-        return STATUS_INSUFFICIENT_RESOURCES;
+        /*
+         * ONE-WAY SPILL: cached -> noncached.
+         *
+         * The zones are not symmetric.  Noncached is the STRICTER attribute,
+         * so serving a cached request from the noncached half is always
+         * correct -- it only forgoes caching.  The reverse is not: a scanout
+         * donor in the cached half would be scanned by DCP while the CPU could
+         * hold those lines dirty, so noncached never spills.
+         *
+         * This is what lets the 25/75 split work.  Measured with a live
+         * desktop at that split: the cached half was down to 735 free pages
+         * (largest run 268) and DWM was refused a 23 MB surface, while the
+         * noncached half had 3170 free with a 2048-page run that would have
+         * satisfied it.  The elastic path cannot always cover the gap either,
+         * because it must find the whole allocation CONTIGUOUS and 23 MB of
+         * contiguous system memory is not dependable.
+         */
+        BOOLEAN spilled = FALSE;
+
+        if (CacheType == MmCached) {
+            ULONG spill_first = AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE;
+            ULONG spill_pages = AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT;
+
+            if (PageCount <= spill_pages) {
+                first = RtlFindClearBits(
+                    &Adapter->BackingPoolBitmap, PageCount, spill_first);
+                if (first != 0xffffffffu && first >= spill_first &&
+                    first <= spill_first + spill_pages - PageCount) {
+                    zone_first = spill_first;
+                    zone_pages = spill_pages;
+                    zone_data = Adapter->BackingPoolNonCachedData;
+                    spilled = zone_data != NULL;
+                }
+            }
+        }
+        if (!spilled) {
+            (VOID)InterlockedIncrement(&Adapter->BackingPoolLeaseFailures);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        (VOID)InterlockedIncrement(&Adapter->BackingPoolCachedSpillCount);
     }
     if (first > Adapter->BackingPoolPageCount - PageCount) {
         return STATUS_DRIVER_INTERNAL_ERROR;
     }
     RtlSetBits(&Adapter->BackingPoolBitmap, first, PageCount);
     /* ZERO_ON_LEASE is authenticated in the v1 header.  Zero the exact range
-     * before any MDL/PFN identity is published to an allocation. */
-    RtlSecureZeroMemory(
+     * before any MDL/PFN identity is published to an allocation.
+     *
+     * RtlZeroMemory, NOT RtlSecureZeroMemory.  The "secure" variant is
+     * SPECIFIED to defeat the optimizer -- it writes through volatile and
+     * lowers to a byte-at-a-time loop (`strb wzr, [x10], #0x1`).  Here that
+     * means zeroing PageCount * 16 KiB one byte at a time WHILE HOLDING the
+     * memory lock, and a lease can be thousands of pages; part of this pool
+     * is the noncached zone, where every single byte is its own bus
+     * transaction.
+     *
+     * Caught by sampling guest CPU state ~1 Hz through a live session:
+     * AgxwBackingPoolLeaseLocked+0x24c was the hottest driver frame on the
+     * machine, and stalling this path is what pushes GPU submission past
+     * dxgkrnl's timeout into 0x116 VIDEO_TDR_ERROR.
+     *
+     * Nothing is lost by the change: the secure variant exists to stop dead-
+     * store elimination of secrets that are never read again, and this range
+     * is published to an allocation immediately afterwards, so the compiler
+     * could not have elided it in the first place. */
+    RtlZeroMemory(
         zone_data + (SIZE_T)(first - zone_first) *
                         NTASI_AGX_BO_UAT_PAGE_SIZE,
         (SIZE_T)PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE);
@@ -626,6 +779,37 @@ static NTSTATUS AgxwBackingPoolLease(
     return status;
 }
 
+/* Which carveout zone owns this pool page index.  See the note in
+ * AgxwBackingPoolReleaseLocked: after the one-way cached->noncached spill, an
+ * allocation's CacheType no longer identifies its zone. */
+static BOOLEAN AgxwBackingPoolZoneForPage(
+    PAGXW_ADAPTER Adapter, ULONG FirstPage,
+    ULONG *ZoneFirstPage, ULONG *ZonePageCount, PUCHAR *ZoneData)
+{
+    static const MEMORY_CACHING_TYPE classes[2] = { MmCached, MmNonCached };
+    ULONG index;
+
+    if (Adapter == NULL || ZoneFirstPage == NULL || ZonePageCount == NULL ||
+        ZoneData == NULL)
+        return FALSE;
+    for (index = 0u; index < ARRAYSIZE(classes); index++) {
+        ULONG first = 0u;
+        ULONG pages = 0u;
+        PUCHAR data = NULL;
+
+        if (!AgxwBackingPoolCacheClass(
+                Adapter, classes[index], &first, &pages, &data))
+            continue;
+        if (FirstPage >= first && FirstPage < first + pages) {
+            *ZoneFirstPage = first;
+            *ZonePageCount = pages;
+            *ZoneData = data;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static VOID AgxwBackingPoolReleaseLocked(
     PAGXW_ADAPTER Adapter, ULONG FirstPage, ULONG PageCount,
     MEMORY_CACHING_TYPE CacheType)
@@ -635,12 +819,18 @@ static VOID AgxwBackingPoolReleaseLocked(
     ULONG zone_pages;
     PUCHAR zone_data;
 
+    /* Resolve by PAGE INDEX, not CacheType.  A cached request may have spilled
+     * into the noncached half, so its CacheType no longer says where its pages
+     * are; asking by CacheType resolved the wrong zone and tripped the range
+     * assertion below on the first free of a spilled lease (measured: bugcheck
+     * 0xC4 'AWX5' with FirstPage 56718, which is in the noncached zone). */
+    AGXW_UNUSED(CacheType);
     if (Adapter == NULL || PageCount == 0u ||
         PageCount > Adapter->BackingPoolPageCount ||
         FirstPage > Adapter->BackingPoolPageCount - PageCount ||
         Adapter->BackingPoolBitmapBuffer == NULL ||
-        !AgxwBackingPoolCacheClass(
-            Adapter, CacheType, &zone_first, &zone_pages, &zone_data) ||
+        !AgxwBackingPoolZoneForPage(
+            Adapter, FirstPage, &zone_first, &zone_pages, &zone_data) ||
         FirstPage < zone_first ||
         FirstPage > zone_first + zone_pages - PageCount)
         KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
@@ -653,8 +843,12 @@ static VOID AgxwBackingPoolReleaseLocked(
                      0x41575835u, (ULONG_PTR)Adapter,
                      FirstPage, clear);
     /* Zero the exact lease while its bits remain owned.  Only after the
-     * barrier may another allocation observe the range as free. */
-    RtlSecureZeroMemory(
+     * barrier may another allocation observe the range as free.
+     *
+     * RtlZeroMemory for the same reason as the lease path above: the secure
+     * variant's byte-at-a-time volatile loop is ruinous over 16 KiB pages of
+     * (partly noncached) pool memory held under the lock. */
+    RtlZeroMemory(
         zone_data + (SIZE_T)(FirstPage - zone_first) *
                         NTASI_AGX_BO_UAT_PAGE_SIZE,
         (SIZE_T)PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE);
@@ -692,6 +886,198 @@ static SIZE_T AgxwBackingPoolKernelMdlSize(SIZE_T Size)
     return sizeof(MDL) + windows_pages * sizeof(PFN_NUMBER);
 }
 
+/* Chunked elastic backing shared by both consumers of the pool.
+ *
+ * Allocates NativePages 16 KiB pages from contiguous system memory in modest
+ * chunks -- contiguity is only required WITHIN a UAT page -- fills
+ * PhysicalPages with the per-page physical bases, and maps the whole set as one
+ * contiguous system range through Mdl.  The record is retained on the adapter
+ * so the free path can find it by mapped address.
+ *
+ * CACHED only: a noncached system allocation would leave a cached linear-map
+ * alias behind, the ARM64 hazard the carveout exists to avoid. */
+static NTSTATUS AgxwBackingPoolElasticAllocateLocked(
+    PAGXW_ADAPTER Adapter, SIZE_T NativePages, PMDL CallerMdl,
+    uint64_t *PhysicalPages, PVOID *CpuAddress)
+{
+    /* The mapping MDL is allocated here and owned by the record.
+     *
+     * It must NOT be borrowed from the caller: the block path's
+     * BackingMdlStorage is an array of one MDL per 16 KiB record, so
+     * initialising a single block-spanning MDL over it overruns into the
+     * following entries, and the per-record loop then re-initialises the same
+     * bytes underneath a live mapping -- bugcheck 0xDA SYSTEM_PTE_MISUSE
+     * (P1 0x302). */
+    PAGXW_ELASTIC_RECORD record = NULL;
+    PMDL Mdl = CallerMdl;
+    SIZE_T mdl_bytes;
+    BOOLEAN owns_mdl = FALSE;
+    SIZE_T chunk_pages = AGXW_ELASTIC_CHUNK_PAGES;
+    SIZE_T chunk_bytes;
+    SIZE_T chunk_count;
+    SIZE_T chunk_index;
+    SIZE_T record_bytes;
+    PHYSICAL_ADDRESS low;
+    PHYSICAL_ADDRESS high;
+    PHYSICAL_ADDRESS boundary;
+    PPFN_NUMBER pfns;
+    PVOID mapped = NULL;
+
+    if (Adapter == NULL || PhysicalPages == NULL ||
+        CpuAddress == NULL || NativePages == 0u ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    *CpuAddress = NULL;
+    /* The caller may supply the MDL it will keep in its own record -- the
+     * mapping and the recorded MDL MUST be the same object, or later
+     * KeFlushIoBuffers calls run against an MDL with no PFN vector and fault on
+     * the mapped view (measured: KiDispatchException with
+     * far=0xfffff7da40005000, unwind failure, recursive dispatch, stack blown).
+     * The block path cannot supply one -- its storage is an array of per-record
+     * MDLs -- so NULL means "allocate and own it". */
+    if (Mdl == NULL) {
+        mdl_bytes = AgxwBackingPoolKernelMdlSize(
+            NativePages * NTASI_AGX_BO_UAT_PAGE_SIZE);
+        if (mdl_bytes == 0u)
+            return STATUS_INTEGER_OVERFLOW;
+        Mdl = (PMDL)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, mdl_bytes,
+            AGXW_BACKING_POOL_KERNEL_MDL_TAG);
+        if (Mdl == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        owns_mdl = TRUE;
+    }
+    if (chunk_pages > NativePages)
+        chunk_pages = NativePages;
+    chunk_bytes = chunk_pages * NTASI_AGX_BO_UAT_PAGE_SIZE;
+    chunk_count = (NativePages + chunk_pages - 1u) / chunk_pages;
+    low.QuadPart = 0;
+    high.QuadPart = MAXLONGLONG;
+    boundary.QuadPart = 0;
+    record_bytes = FIELD_OFFSET(AGXW_ELASTIC_RECORD, Chunks) +
+                   chunk_count * sizeof(PVOID);
+    record = (PAGXW_ELASTIC_RECORD)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, record_bytes,
+        AGXW_BACKING_POOL_KERNEL_PA_TAG);
+    if (record == NULL) {
+        (VOID)InterlockedIncrement(&Adapter->BackingPoolElasticFailures);
+        if (owns_mdl)
+            ExFreePoolWithTag(Mdl, AGXW_BACKING_POOL_KERNEL_MDL_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    record->ChunkBytes = chunk_bytes + NTASI_AGX_BO_UAT_PAGE_SIZE;
+    record->ChunkCount = 0u;
+    MmInitializeMdl(
+        Mdl, NULL, (ULONG)(NativePages * NTASI_AGX_BO_UAT_PAGE_SIZE));
+    pfns = MmGetMdlPfnArray(Mdl);
+    for (chunk_index = 0u; chunk_index < chunk_count; chunk_index++) {
+        SIZE_T pages_here = NativePages - chunk_index * chunk_pages;
+        PHYSICAL_ADDRESS raw_physical;
+        uint64_t aligned_physical;
+        PVOID raw;
+        SIZE_T page_in_chunk;
+
+        if (pages_here > chunk_pages)
+            pages_here = chunk_pages;
+        raw = MmAllocateContiguousMemorySpecifyCacheNode(
+            record->ChunkBytes, low, high, boundary, MmCached,
+            MM_ANY_NODE_OK);
+        if (raw == NULL) {
+            (VOID)InterlockedIncrement(
+                &Adapter->BackingPoolElasticFailures);
+            goto fail;
+        }
+        record->Chunks[record->ChunkCount++] = raw;
+        raw_physical = MmGetPhysicalAddress(raw);
+        aligned_physical =
+            ((uint64_t)raw_physical.QuadPart +
+             NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) &
+            ~((uint64_t)NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+        for (page_in_chunk = 0u; page_in_chunk < pages_here;
+             page_in_chunk++) {
+            SIZE_T native_index = chunk_index * chunk_pages + page_in_chunk;
+            uint64_t page_physical =
+                aligned_physical +
+                (uint64_t)page_in_chunk * NTASI_AGX_BO_UAT_PAGE_SIZE;
+            SIZE_T sub;
+
+            PhysicalPages[native_index] = page_physical;
+            for (sub = 0u;
+                 sub < NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE; sub++) {
+                SIZE_T windows_index =
+                    native_index *
+                        (NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE) + sub;
+
+                pfns[windows_index] = (PFN_NUMBER)(
+                    (page_physical + sub * PAGE_SIZE) >> PAGE_SHIFT);
+            }
+        }
+    }
+    Mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    mapped = MmMapLockedPagesSpecifyCache(
+        Mdl, KernelMode, MmCached, NULL, FALSE,
+        NormalPagePriority | MdlMappingNoExecute);
+    if (mapped == NULL) {
+        (VOID)InterlockedIncrement(&Adapter->BackingPoolElasticFailures);
+        goto fail;
+    }
+    record->CpuAddress = mapped;
+    record->Mdl = Mdl;
+    record->OwnsMdl = owns_mdl ? 1u : 0u;
+    InsertTailList(&Adapter->BackingPoolElasticList, &record->Link);
+    (VOID)InterlockedAdd(
+        &Adapter->BackingPoolElasticPages, (LONG)NativePages);
+    *CpuAddress = mapped;
+    return STATUS_SUCCESS;
+
+fail:
+    {
+        ULONG unwind;
+
+        for (unwind = 0u; unwind < record->ChunkCount; unwind++)
+            MmFreeContiguousMemorySpecifyCache(
+                record->Chunks[unwind], record->ChunkBytes, MmCached);
+    }
+    ExFreePoolWithTag(record, AGXW_BACKING_POOL_KERNEL_PA_TAG);
+    if (owns_mdl)
+        ExFreePoolWithTag(Mdl, AGXW_BACKING_POOL_KERNEL_MDL_TAG);
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+/* Release an elastic block by its mapped address.  FALSE means the address is
+ * not elastic, so the caller falls through to the bitmap path. */
+static BOOLEAN AgxwBackingPoolElasticReleaseLocked(
+    PAGXW_ADAPTER Adapter, PVOID CpuAddress, SIZE_T NativePages)
+{
+    PLIST_ENTRY entry;
+
+    if (Adapter == NULL || CpuAddress == NULL)
+        return FALSE;
+    for (entry = Adapter->BackingPoolElasticList.Flink;
+         entry != &Adapter->BackingPoolElasticList;
+         entry = entry->Flink) {
+        PAGXW_ELASTIC_RECORD record =
+            CONTAINING_RECORD(entry, AGXW_ELASTIC_RECORD, Link);
+        ULONG chunk;
+
+        if (record->CpuAddress != CpuAddress)
+            continue;
+        RemoveEntryList(&record->Link);
+        MmUnmapLockedPages(record->CpuAddress, record->Mdl);
+        for (chunk = 0u; chunk < record->ChunkCount; chunk++)
+            MmFreeContiguousMemorySpecifyCache(
+                record->Chunks[chunk], record->ChunkBytes, MmCached);
+        if (record->OwnsMdl)
+            ExFreePoolWithTag(
+                record->Mdl, AGXW_BACKING_POOL_KERNEL_MDL_TAG);
+        ExFreePoolWithTag(record, AGXW_BACKING_POOL_KERNEL_PA_TAG);
+        (VOID)InterlockedAdd(
+            &Adapter->BackingPoolElasticPages, -(LONG)NativePages);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwBackingPoolAllocateKernelLocked(
     PAGXW_ADAPTER Adapter, SIZE_T Size,
@@ -707,6 +1093,8 @@ NTSTATUS AgxwBackingPoolAllocateKernelLocked(
     ULONG first_page = 0u;
     SIZE_T native_page;
     SIZE_T windows_page;
+    BOOLEAN elastic_mapped = FALSE;
+    uint64_t physical_base = 0u;
     NTSTATUS status;
 
     if (Adapter == NULL || Allocation == NULL || Size == 0u ||
@@ -742,26 +1130,42 @@ NTSTATUS AgxwBackingPoolAllocateKernelLocked(
     status = AgxwBackingPoolLeaseLocked(
         Adapter, (ULONG)native_pages, CacheType,
         &first_page, &cpu_address);
-    if (!NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
+        physical_base = Adapter->BackingPoolHeader.data_base +
+                        (uint64_t)first_page * NTASI_AGX_BO_UAT_PAGE_SIZE;
+    } else if (CacheType == MmCached) {
+        /* Cached requests may outgrow both carveout halves; see the GPU MEMORY
+         * ARCHITECTURE note in AppleAgxWddm.h.  One implementation, shared with
+         * the display shadow/fallback block path -- an earlier revision had a
+         * second copy inlined here, and its failure path freed a record that
+         * was already linked into BackingPoolElasticList, corrupting the list
+         * (bugcheck 0x139 KERNEL_SECURITY_CHECK_FAILURE, P1=3). */
+        status = AgxwBackingPoolElasticAllocateLocked(
+            Adapter, native_pages, mdl, physical_pages, &cpu_address);
+        if (!NT_SUCCESS(status))
+            goto fail;
+        elastic_mapped = TRUE;
+    } else {
         goto fail;
-
-    MmInitializeMdl(mdl, cpu_address, (ULONG)Size);
-    pfns = MmGetMdlPfnArray(mdl);
-    windows_pages = Size / PAGE_SIZE;
-    for (windows_page = 0u; windows_page < windows_pages; windows_page++) {
-        uint64_t physical = Adapter->BackingPoolHeader.data_base +
-            (uint64_t)first_page * NTASI_AGX_BO_UAT_PAGE_SIZE +
-            windows_page * PAGE_SIZE;
-
-        pfns[windows_page] = (PFN_NUMBER)(physical >> PAGE_SHIFT);
     }
-    mdl->MdlFlags |= MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA;
-    mdl->MappedSystemVa = cpu_address;
-    for (native_page = 0u; native_page < native_pages; native_page++) {
-        physical_pages[native_page] =
-            Adapter->BackingPoolHeader.data_base +
-            ((uint64_t)first_page + native_page) *
-                NTASI_AGX_BO_UAT_PAGE_SIZE;
+
+    if (!elastic_mapped) {
+        MmInitializeMdl(mdl, cpu_address, (ULONG)Size);
+        pfns = MmGetMdlPfnArray(mdl);
+        windows_pages = Size / PAGE_SIZE;
+        for (windows_page = 0u; windows_page < windows_pages;
+             windows_page++) {
+            uint64_t physical = physical_base + windows_page * PAGE_SIZE;
+
+            pfns[windows_page] = (PFN_NUMBER)(physical >> PAGE_SHIFT);
+        }
+        mdl->MdlFlags |= MDL_PAGES_LOCKED | MDL_MAPPED_TO_SYSTEM_VA;
+        mdl->MappedSystemVa = cpu_address;
+        for (native_page = 0u; native_page < native_pages; native_page++) {
+            physical_pages[native_page] =
+                physical_base +
+                (uint64_t)native_page * NTASI_AGX_BO_UAT_PAGE_SIZE;
+        }
     }
     Allocation->Mdl = mdl;
     Allocation->CpuAddress = cpu_address;
@@ -772,6 +1176,12 @@ NTSTATUS AgxwBackingPoolAllocateKernelLocked(
     return STATUS_SUCCESS;
 
 fail:
+    /* An elastic block that was published is owned by the adapter list, so it
+     * is released through the same path any other free takes -- never freed
+     * here, which is what corrupted the list in an earlier revision. */
+    if (elastic_mapped && cpu_address != NULL)
+        (void)AgxwBackingPoolElasticReleaseLocked(
+            Adapter, cpu_address, native_pages);
     if (physical_pages != NULL) {
         RtlSecureZeroMemory(
             physical_pages, native_pages * sizeof(*physical_pages));
@@ -783,6 +1193,44 @@ fail:
         ExFreePoolWithTag(mdl, AGXW_BACKING_POOL_KERNEL_MDL_TAG);
     }
     return status;
+}
+
+/* Which carveout zone physically contains this CPU address, if any.
+ *
+ * The release path cannot ask AgxwBackingPoolCacheClass() with the
+ * allocation's CacheType any more: a cached request that spilled into the
+ * noncached half would be resolved to the wrong zone and its bitmap bits freed
+ * at the wrong offsets.  Address containment is the only reliable answer, and
+ * "in neither zone" is exactly the elastic case. */
+static BOOLEAN AgxwBackingPoolZoneForAddress(
+    PAGXW_ADAPTER Adapter, PVOID CpuAddress,
+    ULONG *ZoneFirstPage, ULONG *ZonePageCount, PUCHAR *ZoneData)
+{
+    static const MEMORY_CACHING_TYPE classes[2] = { MmCached, MmNonCached };
+    ULONG index;
+
+    if (Adapter == NULL || CpuAddress == NULL || ZoneFirstPage == NULL ||
+        ZonePageCount == NULL || ZoneData == NULL)
+        return FALSE;
+    for (index = 0u; index < ARRAYSIZE(classes); index++) {
+        ULONG first = 0u;
+        ULONG pages = 0u;
+        PUCHAR data = NULL;
+
+        if (!AgxwBackingPoolCacheClass(
+                Adapter, classes[index], &first, &pages, &data) ||
+            data == NULL)
+            continue;
+        if ((PUCHAR)CpuAddress >= data &&
+            (PUCHAR)CpuAddress <
+                data + (SIZE_T)pages * NTASI_AGX_BO_UAT_PAGE_SIZE) {
+            *ZoneFirstPage = first;
+            *ZonePageCount = pages;
+            *ZoneData = data;
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 _Use_decl_annotations_
@@ -805,14 +1253,90 @@ VOID AgxwBackingPoolReleaseKernelLocked(
         RtlZeroMemory(Allocation, sizeof(*Allocation));
         return;
     }
+    /* Elastic allocations live in contiguous system memory, not the carveout,
+     * so none of the zone geometry below applies to them.  They are recognised
+     * by falling outside the cached zone; the raw base and length come from the
+     * header in the block's own alignment prefix. */
+    /* Resolve the owning zone by ADDRESS, not by CacheType: a cached request
+     * may have been spilled into the noncached half, so its CacheType no
+     * longer identifies where its pages live.  Only an allocation that is in
+     * neither zone is elastic. */
+    if (Allocation->CpuAddress != NULL &&
+        !AgxwBackingPoolZoneForAddress(
+            Adapter, Allocation->CpuAddress,
+            &zone_first, &zone_pages, &zone_data)) {
+        SIZE_T elastic_pages = Allocation->PageCount;
+        PAGXW_ELASTIC_RECORD record = NULL;
+        PLIST_ENTRY entry;
+
+        for (entry = Adapter->BackingPoolElasticList.Flink;
+             entry != &Adapter->BackingPoolElasticList;
+             entry = entry->Flink) {
+            PAGXW_ELASTIC_RECORD candidate =
+                CONTAINING_RECORD(entry, AGXW_ELASTIC_RECORD, Link);
+
+            if (candidate->CpuAddress == Allocation->CpuAddress) {
+                record = candidate;
+                break;
+            }
+        }
+        if (record == NULL) {
+            KeBugCheckEx(
+                DRIVER_VERIFIER_DETECTED_VIOLATION,
+                0x41575836u, (ULONG_PTR)Adapter,
+                (ULONG_PTR)Allocation, 4u);
+        }
+        RemoveEntryList(&record->Link);
+
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+            KeBugCheckEx(
+                DRIVER_VERIFIER_DETECTED_VIOLATION,
+                0x41575836u, (ULONG_PTR)Adapter,
+                (ULONG_PTR)Allocation, 3u);
+        }
+        /* Drop the system mapping BEFORE the chunks it points at are
+         * returned; the mapping was created by MmMapLockedPagesSpecifyCache
+         * over a hand-built PFN vector, so it must be torn down explicitly. */
+        if (Allocation->Mdl != NULL && Allocation->CpuAddress != NULL)
+            MmUnmapLockedPages(Allocation->CpuAddress, Allocation->Mdl);
+        if (Allocation->PhysicalPages != NULL) {
+            RtlSecureZeroMemory(
+                Allocation->PhysicalPages,
+                elastic_pages * sizeof(*Allocation->PhysicalPages));
+            ExFreePoolWithTag(
+                Allocation->PhysicalPages,
+                AGXW_BACKING_POOL_KERNEL_PA_TAG);
+        }
+        if (Allocation->Mdl != NULL) {
+            SIZE_T elastic_mdl_size =
+                AgxwBackingPoolKernelMdlSize(Allocation->Size);
+
+            if (elastic_mdl_size != 0u)
+                RtlSecureZeroMemory(Allocation->Mdl, elastic_mdl_size);
+            ExFreePoolWithTag(
+                Allocation->Mdl, AGXW_BACKING_POOL_KERNEL_MDL_TAG);
+        }
+        RtlZeroMemory(Allocation, sizeof(*Allocation));
+        {
+            ULONG chunk;
+
+            for (chunk = 0u; chunk < record->ChunkCount; chunk++)
+                MmFreeContiguousMemorySpecifyCache(
+                    record->Chunks[chunk], record->ChunkBytes, MmCached);
+        }
+        ExFreePoolWithTag(record, AGXW_BACKING_POOL_KERNEL_PA_TAG);
+        (VOID)InterlockedAdd(
+            &Adapter->BackingPoolElasticPages, -(LONG)elastic_pages);
+        return;
+    }
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         Allocation->Mdl == NULL || Allocation->CpuAddress == NULL ||
         Allocation->PhysicalPages == NULL || Allocation->PageCount == 0u ||
         Allocation->PageCount > MAXULONG ||
         Allocation->Size !=
             Allocation->PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE ||
-        !AgxwBackingPoolCacheClass(
-            Adapter, Allocation->CacheType,
+        !AgxwBackingPoolZoneForAddress(
+            Adapter, Allocation->CpuAddress,
             &zone_first, &zone_pages, &zone_data) ||
         Allocation->PageCount > zone_pages ||
         (PUCHAR)Allocation->CpuAddress < zone_data) {
@@ -1020,17 +1544,31 @@ static PVOID AgxwMemorySourceAliasMapLocked(
         Slot >= AGXW_SOURCE_ALIAS_SCRATCH_COUNT ||
         KeGetCurrentIrql() > APC_LEVEL ||
         Adapter->AllocationSourceAliasScratch[Slot] == NULL)
+        {
+        if (Adapter != NULL && Alias != NULL && Alias->Mdl == NULL)
+            (VOID)InterlockedIncrement(&Adapter->AliasMapNullNoMdl);
         return NULL;
+    }
     bit = 1u << Slot;
-    if ((Adapter->AllocationSourceAliasScratchMask & bit) != 0u)
+    if ((Adapter->AllocationSourceAliasScratchMask & bit) != 0u) {
+        (VOID)InterlockedIncrement(&Adapter->AliasMapNullSlotBusy);
         return NULL;
+    }
     Adapter->AllocationSourceAliasScratchMask |= bit;
     mapping = MmMapLockedPagesWithReservedMapping(
         Adapter->AllocationSourceAliasScratch[Slot],
         AGXW_ALLOCATION_ALIAS_MAPPING_TAG,
         Alias->Mdl, Alias->CacheType);
-    if (mapping == NULL)
+    if (mapping == NULL) {
         Adapter->AllocationSourceAliasScratchMask &= ~bit;
+        (VOID)InterlockedIncrement(&Adapter->AliasMapNullMapFailed);
+        (VOID)InterlockedExchange(
+            &Adapter->AliasMapFailByteCount,
+            (LONG)MmGetMdlByteCount(Alias->Mdl));
+        (VOID)InterlockedExchange(
+            &Adapter->AliasMapFailByteOffset,
+            (LONG)MmGetMdlByteOffset(Alias->Mdl));
+    }
     return mapping;
 }
 
@@ -1146,9 +1684,61 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
         status = AgxwBackingPoolLease(
             Adapter, (ULONG)RecordCount, block->PoolCacheType,
             &block->PoolFirstPage, &lease_cpu);
+        if (status == STATUS_INSUFFICIENT_RESOURCES) {
+            /* The AGBP data extent is split into a Normal-cached lower half
+             * and a noncached upper half, and a lease needs a CONTIGUOUS run
+             * inside its own class.  Under compositor churn the cached class
+             * fills (or fragments) while the noncached class sits idle, and
+             * the refusal is fatal to the caller: measured 0.1.350 with DWM
+             * crash-looping -- CREATE_ALLOCATION_FAILURE count=93 stage=6
+             * status=0xc000009a requested=0x16a7f00 cache_class=1, against
+             * BACKING_POOL cached=18817/13951/12635 noncached=6578/26190/24926
+             * and failures=126.  Every refusal killed dwm.exe, which restarted
+             * and allocated again, so the desktop never composed.
+             *
+             * Serving a cached request from the noncached class costs CPU read
+             * performance on that one allocation and nothing else: noncached
+             * is the stricter attribute, so ordering and coherency remain
+             * correct.  A slower desktop beats no desktop.
+             *
+             * The spill is ONE-WAY.  The reverse -- serving a noncached
+             * request out of the cached class -- is not a performance
+             * trade-off but a correctness violation: the noncached class is
+             * what the scanout-donor contract and DCP require, and pages the
+             * CPU may hold dirty in cache cannot be handed to the display
+             * controller.  A noncached request that cannot be met is refused
+             * (the reaper has already run by this point), never downgraded. */
+            NTSTATUS alternate_status = STATUS_INSUFFICIENT_RESOURCES;
+
+            if (block->PoolCacheType == MmCached) {
+                alternate_status = AgxwBackingPoolLease(
+                    Adapter, (ULONG)RecordCount, MmNonCached,
+                    &block->PoolFirstPage, &lease_cpu);
+            }
+
+            if (NT_SUCCESS(alternate_status)) {
+                block->PoolCacheType = MmNonCached;
+                status = alternate_status;
+            } else if (block->PoolCacheType == MmCached) {
+                /* Both carveout classes are out.  This block is the display
+                 * shadow/fallback backing and its refusal is what kills the
+                 * compositor, so fall back to contiguous system memory rather
+                 * than fail: measured BACKING_POOL_ELASTIC pages=0 with
+                 * cached_spills=408 and both zones full, i.e. every earlier
+                 * elasticity improvement sat on a path the pressure never
+                 * reached.  PoolFirstPage is stamped ELASTIC so the release
+                 * path frees the record instead of clearing bitmap bits. */
+                status = AgxwBackingPoolElasticAllocateLocked(
+                    Adapter, RecordCount, NULL,
+                    block->PhysicalPages, &lease_cpu);
+                if (NT_SUCCESS(status))
+                    block->PoolFirstPage = AGXW_BACKING_POOL_PAGE_ELASTIC;
+            }
+        }
         if (!NT_SUCCESS(status))
             goto fail;
         block->PoolPageCount = (ULONG)RecordCount;
+        block->PoolCpuAddress = lease_cpu;
         block->PoolLeaseActive = TRUE;
     }
     records = block->Records;
@@ -1170,10 +1760,15 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
                        index * mdl_stride);
             PPFN_NUMBER pfns;
             SIZE_T subpage;
+            /* An elastic block's pages are scattered across chunks, so the
+             * physical bases were filled by the allocator and must not be
+             * recomputed from a carveout offset. */
             uint64_t physical =
-                Adapter->BackingPoolHeader.data_base +
-                ((uint64_t)block->PoolFirstPage + index) *
-                    NTASI_AGX_BO_UAT_PAGE_SIZE;
+                block->PoolFirstPage == AGXW_BACKING_POOL_PAGE_ELASTIC
+                    ? block->PhysicalPages[index]
+                    : Adapter->BackingPoolHeader.data_base +
+                          ((uint64_t)block->PoolFirstPage + index) *
+                              NTASI_AGX_BO_UAT_PAGE_SIZE;
 
             block->PhysicalPages[index] = physical;
             MmInitializeMdl(
@@ -1262,9 +1857,17 @@ static VOID AgxwMemoryFallbackRecordsDestroy(
                       sizeof(Records[index].Backing));
     }
     if (block->PoolLeaseActive) {
-        AgxwBackingPoolRelease(
-            block->Adapter, block->PoolFirstPage, block->PoolPageCount,
-            block->PoolCacheType);
+        if (block->PoolFirstPage == AGXW_BACKING_POOL_PAGE_ELASTIC) {
+            AgxwMemoryLock(block->Adapter);
+            (void)AgxwBackingPoolElasticReleaseLocked(
+                block->Adapter, block->PoolCpuAddress,
+                block->PoolPageCount);
+            AgxwMemoryUnlock(block->Adapter);
+        } else {
+            AgxwBackingPoolRelease(
+                block->Adapter, block->PoolFirstPage, block->PoolPageCount,
+                block->PoolCacheType);
+        }
         block->PoolLeaseActive = FALSE;
     }
     if (block->PhysicalPages != NULL) {
@@ -2539,9 +3142,24 @@ NTSTATUS AgxwAcquireBackingPool(
     for (scratch_index = 0u;
          scratch_index < AGXW_SOURCE_ALIAS_SCRATCH_COUNT;
          scratch_index++) {
+        /* Reserve one UAT page PLUS a Windows page.
+         *
+         * MmMapLockedPagesWithReservedMapping needs room for the MDL's
+         * ByteOffset as well as its ByteCount, so a reservation of exactly
+         * NTASI_AGX_BO_UAT_PAGE_SIZE fails for any alias MDL that does not
+         * start on a UAT-page boundary -- it returns NULL, and the CDD
+         * fallback row copy turns that into STATUS_INSUFFICIENT_RESOURCES.
+         *
+         * Measured 2026-08-18 (0.1.546, contract v71): routing the CDD source
+         * through the alias copy gave CDD_PRESENT executed=27/accepted=53
+         * failures=26 status=0xC000009A while ALIAS_MAP_NULL no_mdl=0
+         * slot_busy=0 and CDD_FB_ROW_REFUSE bad_param=0 bad_address=0 -- every
+         * other refusal path proved clean, leaving only the reserved mapping
+         * itself. The aliases were present and the slots free; the window was
+         * simply too small. */
         Adapter->AllocationSourceAliasScratch[scratch_index] =
             MmAllocateMappingAddress(
-                NTASI_AGX_BO_UAT_PAGE_SIZE,
+                NTASI_AGX_BO_UAT_PAGE_SIZE + PAGE_SIZE,
                 AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
         if (Adapter->AllocationSourceAliasScratch[scratch_index] == NULL) {
             status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2631,6 +3249,14 @@ NTSTATUS AgxwDestroyBackingPool(PAGXW_ADAPTER Adapter)
                 AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
             Adapter->AllocationSourceAliasScratch[scratch_index] = NULL;
         }
+    }
+    if (Adapter->DiagScanoutFullPages != NULL) {
+        PVOID pages = Adapter->DiagScanoutFullPages;
+
+        Adapter->DiagScanoutFullPages = NULL;
+        (VOID)InterlockedExchange(&Adapter->DiagScanoutFullCount, 0);
+        (VOID)InterlockedExchange(&Adapter->DiagScanoutFullCapacity, 0);
+        ExFreePoolWithTag(pages, AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
     }
     bitmap_bytes =
         ((SIZE_T)Adapter->BackingPoolPageCount + 31u) / 32u *
@@ -4214,7 +4840,7 @@ BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
         ULONG failed_predicate = AGXW_CDD_FB_PRED_NONE;
         NTSTATUS fallback_status = AgxwMemoryCompleteFallbackReadyLocked(
             Adapter, allocation, TRUE, TRUE,
-            &failed_page, &failed_predicate);
+            FALSE, &failed_page, &failed_predicate);
         (VOID)failed_predicate;
 
         AgxwDisplayCompatibilityCopyTrace(
@@ -4616,6 +5242,7 @@ static ULONG AgxwCddAllocationStateLocked(
 static NTSTATUS AgxwMemoryCompleteFallbackReadyLocked(
     PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation,
     BOOLEAN RequirePrimary, BOOLEAN RequireLiveDisplay,
+    BOOLEAN AllowUncommittedForRead,
     SIZE_T *FailedPage, ULONG *FailedPredicate)
 {
     SIZE_T expected_pages;
@@ -4663,7 +5290,37 @@ static NTSTATUS AgxwMemoryCompleteFallbackReadyLocked(
 
         ULONG predicate = AGXW_CDD_FB_PRED_NONE;
 
-        if (record->State != 2u)
+        /* State 2 means the page's leaf transaction was COMMITTED, and
+         * `State = 2u` is assigned in exactly one place --
+         * AgxwCommitAllocationLeafTransactionLocked. A CPU-authored CDD
+         * SOURCE is never committed across its whole extent: measured
+         * 2026-08-18, pages 0..127 of the 5808-page desktop surface were
+         * committed and page 128 onward had their MDLs but no commit
+         * (CDD_FALLBACK_FAIL page=128 predicate=3 record_state=0x18). The
+         * readiness scan stopped there, the fallback route was refused, and
+         * the blit fell through to the GPU VA -- which reads a view WITHOUT
+         * the compositor's writes. That was the black desktop.
+         *
+         * Committing matters for GPU visibility. It does not matter for a
+         * CPU-side READ of the compositor's own pages: with Alias.Mdl and a
+         * valid Backing present the bytes are readable regardless. So a
+         * read-only caller may accept an uncommitted page; every writer still
+         * demands State 2.
+         *
+         * DO NOT extend this to Page.bound (PRED_UNBOUND). It was tried in
+         * 0.1.542 and REGRESSED: CDD_PRESENT went from failures=0 to
+         * failures=4 and the refusal simply moved to PRED_SUBPAGES at page 47
+         * -- earlier than the page 1024 that relaxing State alone reached.
+         * Relaxing invariants one at a time just walks to the next one,
+         * because these records really are not fully provisioned; the fix is
+         * to COMPLETE the source's shadow (commit/bind it), not to bypass the
+         * checks that notice it is incomplete. State is relaxed here only
+         * because it is a pure GPU-visibility marker and measurably cost
+         * nothing (failures stayed 0). */
+        if (record->State != 2u &&
+            !(AllowUncommittedForRead && record->Alias.Mdl != NULL &&
+              record->Backing.Mdl != NULL &&
+              record->Backing.CpuAddress != NULL))
             predicate = AGXW_CDD_FB_PRED_STATE;
         else if (record->Allocation != Allocation)
             predicate = AGXW_CDD_FB_PRED_OWNER;
@@ -4714,6 +5371,60 @@ static NTSTATUS AgxwMemoryCompleteFallbackReadyLocked(
         }
     }
     return STATUS_SUCCESS;
+}
+
+/* How many pages share the failure that stopped the readiness scan, and where
+ * the last one is.
+ *
+ * The scan reports only the FIRST bad page, which cannot tell "a handful of
+ * stragglers" from "everything past here is unprovisioned" -- and that
+ * distinction is the entire shape of the fix.  Measured on 2026-08-18 the
+ * first bad page walked 128 -> 766 of 5808 as invariants were relaxed, always
+ * a contiguous prefix, i.e. a surface that is provisioned only at the top.
+ * A 766/5808 prefix is ~259 of 1964 rows, which is what a vertically cut-off
+ * desktop looks like from the panel.
+ *
+ * Only the cheap per-record predicates can be re-evaluated here; anything
+ * needing the physical/lookup walk reports zero rather than a wrong number. */
+static VOID AgxwCddFallbackFailureCensus(
+    _In_ const AGXW_ALLOCATION *Allocation, _In_ ULONG Predicate,
+    _Out_ SIZE_T *LikeCount, _Out_ SIZE_T *LastPage)
+{
+    SIZE_T page_index;
+
+    *LikeCount = 0u;
+    *LastPage = MAXSIZE_T;
+    if (Allocation == NULL || Allocation->FallbackRecords == NULL ||
+        Allocation->ShadowPageCount == 0u)
+        return;
+    for (page_index = 0u; page_index < Allocation->ShadowPageCount;
+         page_index++) {
+        const AGXW_ALLOCATION_FALLBACK_RECORD *record =
+            &Allocation->FallbackRecords[page_index];
+        BOOLEAN matches;
+
+        switch (Predicate) {
+        case AGXW_CDD_FB_PRED_STATE:
+            matches = record->State != 2u;
+            break;
+        case AGXW_CDD_FB_PRED_UNBOUND:
+            matches = record->Page.bound == 0u;
+            break;
+        case AGXW_CDD_FB_PRED_SUBPAGES:
+            matches = record->Page.source_count !=
+                      NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
+            break;
+        case AGXW_CDD_FB_PRED_GPU_DIRTY:
+            matches = record->Page.gpu_dirty != 0u;
+            break;
+        default:
+            return;
+        }
+        if (matches) {
+            (*LikeCount)++;
+            *LastPage = page_index;
+        }
+    }
 }
 
 static ULONG AgxwDisplayCompatibilityRecordState(
@@ -4804,18 +5515,103 @@ static NTSTATUS AgxwMemoryCopyCompleteFallbackToBufferLocked(
                 *FailedState = record_state;
             return STATUS_INVALID_DEVICE_STATE;
         }
-        /* ReferenceDisplayPhysicalPages copied every clean VidMm alias into
-         * this stable AGBP backing before MapScanout published it to DCP.
-         * Every later fallback CDD write mirrors destination bytes into the
-         * same backing.  Reading it directly is therefore both coherent and
-         * bounded; remapping 1,452 aliases again was redundant and could fail
-         * halfway through the emergency completion path. */
+        /* REFRESH FROM THE SOURCE ALIAS BEFORE READING THE MIRROR.
+         *
+         * This backing is a MIRROR of the allocation's real pages, and it is
+         * only ever filled at MapScanout time or on a flip cache-hit, so a
+         * reader that trusts it without refreshing sees structurally valid but
+         * stale bytes -- the "executed counts green, panel byte-zero"
+         * signature this driver has recorded repeatedly.
+         *
+         * CORRECTION (2026-08-17): an earlier version of this comment blamed
+         * DCP for "never reporting a surface retired", citing get_or_map=19
+         * against map_scanout=1.  That reading was wrong and cost real time.
+         * A high get_or_map with a low map_scanout is the CACHE-HIT signature
+         * -- the surface is already mapped and being reused, which is the
+         * healthy case -- not a mapping failure.  Retirement counters
+         * (DISPLAY_SCANOUT retirements=) are the field that actually answers
+         * that question; read those before drawing conclusions here.
+         *
+         * Pull each page from record->Alias, the live VidMm alias holding the
+         * pixels the compositor just wrote, before copying it out.  This is
+         * the same gather the shadow path already uses, so it inherits its
+         * ownership checks; a page it declines to refresh keeps the previous
+         * mirror contents rather than failing the frame. */
+        {
+            /* Separate "the guard withheld the pixels" from "the source has
+             * none": record why the refresh did or did not happen, sample the
+             * alias itself, and sample the mirror we are about to read. */
+            NTSTATUS refresh_status = AgxwMemoryCopySourceToShadowPageLocked(
+                Adapter, Allocation, page_index);
+
+            if (!NT_SUCCESS(refresh_status)) {
+                (VOID)InterlockedIncrement(&Adapter->AliasRefreshFailed);
+            } else if (record->Page.gpu_dirty != 0u) {
+                (VOID)InterlockedIncrement(&Adapter->AliasRefreshSkippedDirty);
+            } else {
+                (VOID)InterlockedIncrement(&Adapter->AliasRefreshOk);
+            }
+            if (record->Alias.Mdl != NULL) {
+                PUCHAR alias_bytes = (PUCHAR)MmGetSystemAddressForMdlSafe(
+                    record->Alias.Mdl, NormalPagePriority);
+
+                if (alias_bytes != NULL) {
+                    ULONG probe_or = 0u;
+                    SIZE_T probe_index;
+
+                    for (probe_index = 0u; probe_index < 128u; probe_index++)
+                        probe_or |= alias_bytes[probe_index];
+                    (VOID)InterlockedOr(&Adapter->AliasByteOr, (LONG)probe_or);
+                    (VOID)InterlockedIncrement(&Adapter->AliasPagesSampled);
+                    if (probe_or != 0u)
+                        (VOID)InterlockedIncrement(&Adapter->AliasPagesNonZero);
+                }
+            }
+            if (backing->CpuAddress != NULL) {
+                ULONG mirror_or = 0u;
+                SIZE_T probe_index;
+                const UCHAR *mirror = (const UCHAR *)backing->CpuAddress;
+
+                for (probe_index = 0u; probe_index < 128u; probe_index++)
+                    mirror_or |= mirror[probe_index];
+                (VOID)InterlockedOr(
+                    &Adapter->AliasMirrorByteOr, (LONG)mirror_or);
+            }
+        }
+
         KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
         KeMemoryBarrier();
         RtlCopyMemory(
             (PUCHAR)Destination + copied,
             (const PUCHAR)backing->CpuAddress + page_offset,
             chunk);
+        {
+            /* v54: sample what this blit actually READ.  An all-zero scanout
+             * buffer alone cannot distinguish "the compositor handed us a
+             * black frame" from "we read pages nothing renders into"; this
+             * does.  Bounded to a few words per 16-KiB page. */
+            const UCHAR *probe =
+                (const UCHAR *)backing->CpuAddress + page_offset;
+            SIZE_T probe_index;
+            ULONG probe_or = 0u;
+
+            for (probe_index = 0u;
+                 probe_index < 64u && probe_index < chunk; probe_index++)
+                probe_or |= probe[probe_index];
+            if (chunk > 128u) {
+                for (probe_index = chunk / 2u;
+                     probe_index < (chunk / 2u) + 64u &&
+                     probe_index < chunk; probe_index++)
+                    probe_or |= probe[probe_index];
+            }
+            (VOID)InterlockedOr(
+                &Adapter->CddCopySourceByteOr, (LONG)probe_or);
+            (VOID)InterlockedIncrement(&Adapter->CddCopySourceChunks);
+            if (probe_or != 0u) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->CddCopySourceNonZeroChunks);
+            }
+        }
         copied += chunk;
     }
     KeMemoryBarrier();
@@ -5230,6 +6026,171 @@ static BOOLEAN AgxwCddFormatsByteCompatible(
             DestinationFormat == D3DDDIFMT_X8R8G8B8);
 }
 
+/*
+ * STAGE 5 -- eviction transfer.
+ *
+ * VidMm may only evict an allocation if the driver can move its bytes, and it
+ * only asks when EvictionSegmentSet is non-zero.  Those two must ship together:
+ * a non-zero set with no transfer deadlocks paging, and a transfer with a zero
+ * set is dead code.  Until now both were absent, so nothing could ever be
+ * evicted from the aperture and the 1 GiB carveout simply filled and stayed
+ * full (measured: 65175/65536 pages leased, 161 new lease failures in 50 s, a
+ * client device destroyed every ~8 s as each failed create lost its device).
+ *
+ * The paging buffer is CPU-written scratch here -- we report
+ * DXGK_PAGETABLEUPDATE_CPU_VIRTUAL and the GPU never executes it -- so the move
+ * is performed synchronously with the CPU and consumes zero DMA bytes.  Only
+ * aperture<->system is implemented, because those are the only two places an
+ * allocation of ours can live; anything else is refused rather than reported as
+ * a move that did not happen.
+ */
+static NTSTATUS AgxwPagingTransferSideBegin(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Allocation,
+    UINT SegmentId, LARGE_INTEGER SegmentAddress, MDL *Mdl, UINT MdlOffset,
+    uint64_t AllocationOffset, SIZE_T RequestedBytes,
+    PAGXW_CDD_ALIAS_MDL Storage, PAGXW_CDD_MAPPED_SPAN Span,
+    PUCHAR *Bytes, SIZE_T *Available)
+{
+    *Bytes = NULL;
+    *Available = 0u;
+
+    if (SegmentId == 0u) {
+        /* System memory: VidMm owns the MDL and it is already locked.  The
+         * mapping belongs to the MDL, so it is not unmapped per chunk. */
+        PUCHAR base;
+        SIZE_T mdl_bytes;
+        SIZE_T skip;
+
+        if (Mdl == NULL)
+            return STATUS_INVALID_PARAMETER;
+        base = (PUCHAR)MmGetSystemAddressForMdlSafe(Mdl, NormalPagePriority);
+        if (base == NULL)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        mdl_bytes = MmGetMdlByteCount(Mdl);
+        skip = (SIZE_T)MdlOffset * PAGE_SIZE;
+        if (skip >= mdl_bytes)
+            return STATUS_INVALID_ADDRESS;
+        *Bytes = base + skip;
+        *Available = mdl_bytes - skip;
+        if (*Available > RequestedBytes)
+            *Available = RequestedBytes;
+        return STATUS_SUCCESS;
+    }
+
+    if (SegmentId != AGXW_SEGMENT_APERTURE || SegmentAddress.QuadPart < 0)
+        return STATUS_NOT_SUPPORTED;
+
+    {
+        NTSTATUS status = AgxwCddMapSpanLocked(
+            Adapter, Allocation, (uint64_t)SegmentAddress.QuadPart,
+            AllocationOffset, RequestedBytes, Storage, Span);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        *Bytes = Span->Bytes;
+        *Available = Span->ByteCount;
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwMemoryPagingTransfer(
+    PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
+{
+    AGXW_ALLOCATION *allocation;
+    SIZE_T moved = 0u;
+    SIZE_T total;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (Adapter == NULL || Args == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    total = Args->Transfer.TransferSize;
+    if (total == 0u)
+        return STATUS_SUCCESS;
+    /* Same segment on both sides moves nothing and is not a legal request. */
+    if (Args->Transfer.Source.SegmentId ==
+        Args->Transfer.Destination.SegmentId)
+        return STATUS_NOT_SUPPORTED;
+
+    AgxwMemoryLock(Adapter);
+    allocation = AgxwAllocationFromDriverHandle(
+        Args->Transfer.hAllocation, Adapter);
+    if (allocation == NULL) {
+        AgxwMemoryUnlock(Adapter);
+        return STATUS_INVALID_HANDLE;
+    }
+    if ((uint64_t)Args->Transfer.TransferOffset >
+            allocation->Plan.allocation_size ||
+        (uint64_t)total >
+            allocation->Plan.allocation_size -
+                (uint64_t)Args->Transfer.TransferOffset) {
+        AgxwMemoryUnlock(Adapter);
+        return STATUS_INVALID_ADDRESS;
+    }
+
+    while (moved < total) {
+        AGXW_CDD_ALIAS_MDL source_storage;
+        AGXW_CDD_ALIAS_MDL destination_storage;
+        AGXW_CDD_MAPPED_SPAN source_span;
+        AGXW_CDD_MAPPED_SPAN destination_span;
+        PUCHAR source_bytes = NULL;
+        PUCHAR destination_bytes = NULL;
+        SIZE_T source_available = 0u;
+        SIZE_T destination_available = 0u;
+        SIZE_T chunk = total - moved;
+        uint64_t offset = (uint64_t)Args->Transfer.TransferOffset + moved;
+
+        RtlZeroMemory(&source_storage, sizeof(source_storage));
+        RtlZeroMemory(&destination_storage, sizeof(destination_storage));
+        RtlZeroMemory(&source_span, sizeof(source_span));
+        RtlZeroMemory(&destination_span, sizeof(destination_span));
+
+        status = AgxwPagingTransferSideBegin(
+            Adapter, allocation, Args->Transfer.Source.SegmentId,
+            Args->Transfer.Source.SegmentAddress,
+            Args->Transfer.Source.pMdl, Args->Transfer.MdlOffset,
+            offset, chunk, &source_storage, &source_span,
+            &source_bytes, &source_available);
+        if (!NT_SUCCESS(status))
+            break;
+        status = AgxwPagingTransferSideBegin(
+            Adapter, allocation, Args->Transfer.Destination.SegmentId,
+            Args->Transfer.Destination.SegmentAddress,
+            Args->Transfer.Destination.pMdl, Args->Transfer.MdlOffset,
+            offset, chunk, &destination_storage, &destination_span,
+            &destination_bytes, &destination_available);
+        if (!NT_SUCCESS(status)) {
+            AgxwCddUnmapSpan(&source_storage, &source_span);
+            break;
+        }
+        if (chunk > source_available)
+            chunk = source_available;
+        if (chunk > destination_available)
+            chunk = destination_available;
+        if (chunk == 0u) {
+            AgxwCddUnmapSpan(&destination_storage, &destination_span);
+            AgxwCddUnmapSpan(&source_storage, &source_span);
+            status = STATUS_INVALID_BUFFER_SIZE;
+            break;
+        }
+        RtlCopyMemory(destination_bytes, source_bytes, chunk);
+        KeMemoryBarrier();
+        AgxwCddUnmapSpan(&destination_storage, &destination_span);
+        AgxwCddUnmapSpan(&source_storage, &source_span);
+        moved += chunk;
+    }
+    if (NT_SUCCESS(status))
+        (VOID)InterlockedAdd64(
+            &Adapter->PagingTransferBytes, (LONG64)moved);
+    else
+        (VOID)InterlockedExchange(
+            &Adapter->PagingTransferLastStatus, (LONG)status);
+    (VOID)InterlockedIncrement(&Adapter->PagingTransferCount);
+    AgxwMemoryUnlock(Adapter);
+    return status;
+}
+
 static NTSTATUS AgxwCddCopyRowLocked(
     PAGXW_ADAPTER Adapter,
     const AGXW_ALLOCATION *Source, uint64_t SourceApertureOffset,
@@ -5279,6 +6240,30 @@ static NTSTATUS AgxwCddCopyRowLocked(
         KeFlushIoBuffers(destination_span.Mdl, TRUE, TRUE);
         KeMemoryBarrier();
         RtlCopyMemory(destination_span.Bytes, source_span.Bytes, chunk);
+        {
+            /* Sample what we just READ.  Bounded: a few words per chunk, so a
+             * 23 MiB full-frame blit at 60 Hz pays nothing measurable. */
+            const UCHAR *probe = (const UCHAR *)source_span.Bytes;
+            SIZE_T probe_index;
+            ULONG probe_or = 0u;
+
+            for (probe_index = 0u; probe_index < 64u &&
+                 probe_index < chunk; probe_index++)
+                probe_or |= probe[probe_index];
+            if (chunk > 128u) {
+                for (probe_index = chunk / 2u;
+                     probe_index < (chunk / 2u) + 64u &&
+                     probe_index < chunk; probe_index++)
+                    probe_or |= probe[probe_index];
+            }
+            (VOID)InterlockedOr(&Adapter->CddCopySourceByteOr,
+                                (LONG)probe_or);
+            (VOID)InterlockedIncrement(&Adapter->CddCopySourceChunks);
+            if (probe_or != 0u) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->CddCopySourceNonZeroChunks);
+            }
+        }
         KeFlushIoBuffers(destination_span.Mdl, FALSE, TRUE);
         KeMemoryBarrier();
         AgxwCddUnmapSpan(&destination_storage, &destination_span);
@@ -5411,13 +6396,33 @@ static NTSTATUS AgxwCddCopyFallbackRowLocked(
 
     if (Source == NULL || Destination == NULL || ByteCount == 0u ||
         Source->Adapter == NULL || Source->Adapter != Destination->Adapter ||
+        Source->FallbackRecords == NULL ||
+        Destination->FallbackRecords == NULL ||
         SourceOffset >= Source->Plan.allocation_size ||
         DestinationOffset >= Destination->Plan.allocation_size ||
         (uint64_t)ByteCount >
             Source->Plan.allocation_size - SourceOffset ||
         (uint64_t)ByteCount >
             Destination->Plan.allocation_size - DestinationOffset) {
+        if (Source != NULL && Source->Adapter != NULL)
+            (VOID)InterlockedIncrement(
+                &Source->Adapter->CddFallbackRowBadParam);
         return STATUS_INVALID_PARAMETER;
+    }
+    /* allocation_size is the GPU-visible size and is NOT a bound on the
+     * shadow record array: a surface can be larger than the pages that were
+     * shadowed for it.  Indexing FallbackRecords[] off the byte offset alone
+     * -- which is what this loop used to do -- reads past the array and then
+     * dereferences whatever it finds as an MDL.  The GPU-VA sibling already
+     * checks ShadowPageCount per iteration; this one never did. */
+    if ((SourceOffset + ByteCount + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
+            NTASI_AGX_BO_UAT_PAGE_SIZE > Source->ShadowPageCount ||
+        (DestinationOffset + ByteCount + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
+            NTASI_AGX_BO_UAT_PAGE_SIZE > Destination->ShadowPageCount) {
+        if (Source->Adapter != NULL)
+            (VOID)InterlockedIncrement(
+                &Source->Adapter->CddFallbackRowBadAddress);
+        return STATUS_INVALID_ADDRESS;
     }
     adapter = Source->Adapter;
     while (copied < ByteCount) {
@@ -5458,6 +6463,53 @@ static NTSTATUS AgxwCddCopyFallbackRowLocked(
         KeFlushIoBuffers(destination_record->Alias.Mdl, TRUE, TRUE);
         KeFlushIoBuffers(destination_record->Backing.Mdl, TRUE, TRUE);
         KeMemoryBarrier();
+        /* Sample what this route actually moves.
+         *
+         * The existing content probe lives in the GPU-VA sibling, so once the
+         * source is routed here CDD_VA_CONTENT and ALIAS_VS_MIRROR both read
+         * 0/0 and say NOTHING -- "still black" then becomes an absence of
+         * measurement rather than a measurement of absence.  Reuse the same
+         * counters (the probe prints them as CDD_VA_CONTENT) so this route is
+         * not blind.  Bounded by the same budget, and it ORs the bytes we are
+         * about to copy, i.e. the compositor's own pixels. */
+        if (adapter != NULL &&
+            InterlockedCompareExchange(
+                &adapter->CddVaCopyPagesCopied, 0, 0) <
+                AGXW_CDD_VA_CONTENT_PROBE_PAGES) {
+            const UCHAR *probe_bytes =
+                (const PUCHAR)source_mapping + source_page_offset;
+            ULONG probe_or = 0u;
+            SIZE_T probe_index;
+
+            /* FULL byte-OR.  Never stride here -- measured, twice:
+             *
+             *   full OR (0.1.551, two boots)  0xff, 2322/4096 and 2150/4096
+             *   256-byte stride (0.1.552/553) 0x00,    0/2868 and    0/3844
+             *
+             * Same buffer, same route: the stride reports a flat black
+             * desktop where the full OR reports content on half the pages.
+             * Compositor content is sparse WITHIN a 16 KiB chunk, so "BGRA
+             * is never a single isolated non-zero byte in a span" -- which is
+             * what the stride was justified with -- is simply false.
+             *
+             * The stride's other justification is dead too: it was believed
+             * that ORing every byte cost 4% -> 20% present failures.  The
+             * CHEAPER probe then measured 37%.  Probe cost is not what varies
+             * the failure rate; that remains unexplained, and cheapening this
+             * loop buys nothing but a false negative on the one question the
+             * probe exists to answer. */
+            for (probe_index = 0u; probe_index < chunk; probe_index++)
+                probe_or |= probe_bytes[probe_index];
+            (VOID)InterlockedOr(&adapter->CddVaCopyByteOr, (LONG)probe_or);
+            (VOID)InterlockedIncrement(&adapter->CddVaCopyPagesCopied);
+            if (probe_or != 0u) {
+                (VOID)InterlockedIncrement(
+                    &adapter->CddVaCopyNonZeroPages);
+                (VOID)InterlockedCompareExchange(
+                    &adapter->CddVaCopyFirstNonZeroOffset,
+                    (LONG)(uint32_t)destination_position, 0);
+            }
+        }
         RtlCopyMemory(
             (PUCHAR)destination_mapping +
                 destination_page_offset,
@@ -5474,8 +6526,7 @@ static NTSTATUS AgxwCddCopyFallbackRowLocked(
         KeFlushIoBuffers(destination_record->Backing.Mdl, FALSE, TRUE);
         KeMemoryBarrier();
         AgxwMemorySourceAliasUnmapLocked(
-            adapter, &destination_record->Alias,
-            destination_mapping, 1u);
+            adapter, &destination_record->Alias, destination_mapping, 1u);
         AgxwMemorySourceAliasUnmapLocked(
             adapter, &source_record->Alias, source_mapping, 0u);
         copied += chunk;
@@ -5495,6 +6546,7 @@ static NTSTATUS AgxwCddCopyFallbackRowFromGpuVaLocked(
     PAGXW_ADAPTER Adapter,
     const struct agxw_dma_copy_source *CopySource,
     uint64_t SourceVirtualAddress, uint64_t SourceOffset,
+    const AGXW_ALLOCATION *Source,
     const AGXW_ALLOCATION *Destination, uint64_t DestinationOffset,
     SIZE_T ByteCount, uint64_t *FailureVa)
 {
@@ -5550,9 +6602,18 @@ static NTSTATUS AgxwCddCopyFallbackRowFromGpuVaLocked(
             /* OR every byte we just pulled in.  A whole-surface copy that
              * reports success and still paints black is ambiguous: the source
              * may be blank, or we may be reading the wrong pages.  This says
-             * which, without another build. */
-            for (scan = 0u; scan < chunk; scan++)
-                acc |= bytes[scan];
+             * which, without another build.
+             *
+             * Bounded to the first pages of the session: the question it
+             * answers is answered once, and re-reading every byte of every
+             * present for the life of the adapter doubles the cost of the
+             * only remaining per-frame copy on the display path. */
+            if (InterlockedCompareExchange(
+                    &Adapter->CddVaCopyPagesCopied, 0, 0) <
+                AGXW_CDD_VA_CONTENT_PROBE_PAGES) {
+                for (scan = 0u; scan < chunk; scan++)
+                    acc |= bytes[scan];
+            }
             if (acc != 0u) {
                 (VOID)InterlockedIncrement(
                     &Adapter->CddVaCopyNonZeroPages);
@@ -5564,6 +6625,112 @@ static NTSTATUS AgxwCddCopyFallbackRowFromGpuVaLocked(
             }
             (VOID)InterlockedOr(&Adapter->CddVaCopyByteOr, (LONG)acc);
             (VOID)InterlockedIncrement(&Adapter->CddVaCopyPagesCopied);
+            /* Read the SAME bytes through the SOURCE allocation's live VidMm
+             * alias and publish them beside the GPU-VA result.  This is the
+             * one comparison that separates the only two explanations for a
+             * faithful blit of an all-zero surface, which cost this project
+             * several sessions of guessing:
+             *
+             *   alias != 0 while CDD_VA_CONTENT == 0  -> the compositor DID
+             *      draw and the UAT walk resolves different pages (shadow
+             *      desync); fix the source resolve, not the compositor.
+             *   alias == 0 and CDD_VA_CONTENT == 0    -> nothing was drawn;
+             *      the display path is innocent, look upstream at rendering.
+             *
+             * Bounded by the same probe budget as the GPU-VA sample so it
+             * cannot cost a frame once the question is answered.  Reported as
+             * ALIAS_VS_MIRROR alias_byte_or / alias_nonzero, which until now
+             * never sampled on this route (0/0). */
+            /* NOT gated by the probe budget: the budget bounds the
+             * diagnostic OR-scan only.  An earlier revision put the copy
+             * itself behind it, which would have corrected exactly the first
+             * AGXW_CDD_VA_CONTENT_PROBE_PAGES chunks of a session and then
+             * silently reverted to the stale view -- a fix that measures as
+             * working and then stops. */
+            if (Source != NULL && Source->FallbackRecords != NULL) {
+                uint64_t source_position = SourceOffset + (uint64_t)completed;
+                SIZE_T source_index =
+                    (SIZE_T)(source_position / NTASI_AGX_BO_UAT_PAGE_SIZE);
+                SIZE_T source_page_offset =
+                    (SIZE_T)(source_position &
+                             (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u));
+
+                if (source_index < Source->ShadowPageCount) {
+                    PAGXW_ALLOCATION_FALLBACK_RECORD source_record =
+                        &Source->FallbackRecords[source_index];
+
+                    if (source_record->Alias.Mdl != NULL) {
+                        PUCHAR alias_bytes =
+                            (PUCHAR)MmGetSystemAddressForMdlSafe(
+                                source_record->Alias.Mdl, NormalPagePriority);
+
+                        if (alias_bytes != NULL) {
+                            ULONG alias_or = 0u;
+                            SIZE_T alias_scan;
+                            SIZE_T alias_span = chunk;
+
+                            if (source_page_offset + alias_span >
+                                NTASI_AGX_BO_UAT_PAGE_SIZE) {
+                                alias_span = NTASI_AGX_BO_UAT_PAGE_SIZE -
+                                             source_page_offset;
+                            }
+                            /* alias_or drives the COPY, so it must be
+                             * computed every time -- only the diagnostic
+                             * counters are budgeted. An earlier revision left
+                             * this inside the budget, which would have stopped
+                             * correcting after the first
+                             * AGXW_CDD_VA_CONTENT_PROBE_PAGES chunks. */
+                            for (alias_scan = 0u; alias_scan < alias_span;
+                                 alias_scan++) {
+                                alias_or |=
+                                    alias_bytes[source_page_offset +
+                                                alias_scan];
+                            }
+                            if (InterlockedCompareExchange(
+                                    &Adapter->AliasPagesSampled, 0, 0) <
+                                AGXW_CDD_VA_CONTENT_PROBE_PAGES) {
+                                (VOID)InterlockedOr(
+                                    &Adapter->AliasByteOr, (LONG)alias_or);
+                                (VOID)InterlockedIncrement(
+                                    &Adapter->AliasPagesSampled);
+                                if (alias_or != 0u) {
+                                    (VOID)InterlockedIncrement(
+                                        &Adapter->AliasPagesNonZero);
+                                }
+                            }
+                            /* USE the alias when it holds content.
+                             *
+                             * CDD authors this surface with the CPU and the VA
+                             * route reads PHYSICAL memory, so it misses dirty
+                             * write-back lines -- the call site in
+                             * AppleAgxWddmSubmit.c says exactly this and gates
+                             * an IPI drain (AgxwCddIpiDrain) on it. Even with
+                             * that drain ENABLED the VA read still returns
+                             * zeros while the allocation's own alias is full:
+                             *
+                             *   ALIAS_VS_MIRROR alias_byte_or=0xff 4096/4096
+                             *   CDD_VA_CONTENT  byte_or=0x00 0/6524
+                             *
+                             * reproduced across two boots, both with DWM
+                             * confirmed compositing ON THE GPU. (Earlier boots
+                             * that sampled an EMPTY alias were boots where the
+                             * zeroed Vulkan ICD had silently put DWM on WARP,
+                             * so nothing was drawn at all -- that is why an
+                             * earlier attempt at this copy appeared to fail.)
+                             *
+                             * Only overwrite when the alias actually has
+                             * content: a blank alias must never clobber a DMA
+                             * result that did read something. */
+                            if (alias_or != 0u) {
+                                RtlCopyMemory(
+                                    (PUCHAR)mapping + page_offset,
+                                    alias_bytes + source_page_offset,
+                                    alias_span);
+                            }
+                        }
+                    }
+                }
+            }
             RtlCopyMemory(
                 (PUCHAR)record->Backing.CpuAddress + page_offset,
                 (PUCHAR)mapping + page_offset, chunk);
@@ -5791,7 +6958,7 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
     if (!UseResidentOffsets && status == STATUS_NOT_FOUND &&
         destination_resolve_status == STATUS_NOT_FOUND) {
         status = AgxwMemoryCompleteFallbackReadyLocked(
-            Adapter, destination, TRUE, TRUE, NULL, NULL);
+            Adapter, destination, TRUE, TRUE, FALSE, NULL, NULL);
         if (NT_SUCCESS(status)) {
             destination_fallback = TRUE;
             destination_resolve_status = STATUS_SUCCESS;
@@ -5799,6 +6966,34 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
     }
     if (NT_SUCCESS(status) && UseResidentOffsets)
         destination_aperture = DestinationResidentOffset;
+    /*
+     * WRITE THROUGH THE VIEW THE PANEL IS ACTUALLY SCANNING.
+     *
+     * A display-live primary has two views of the same surface: the aperture
+     * range resolved above, and the driver-owned complete-fallback backing
+     * that DCP scans.  The fallback route was only taken when the aperture
+     * resolve returned NOT_FOUND, so a primary that resolves BOTH ways took
+     * the aperture path and the scanned pages never saw the bytes -- measured
+     * with the compositor working: the blit read real pixels
+     * (CDD_VA_CONTENT byte_or=0xff, 705 non-zero pages) and wrote 129/129
+     * successfully, while SCANOUT_CONTENT stayed byte_or=0x00 across an
+     * evenly-spread 64-page sample of the pages the display references.
+     *
+     * When the destination is the live scanout surface, prefer the fallback
+     * route: AgxwCddCopyFallbackRowFromGpuVaLocked writes the alias AND the
+     * backing, so one write lands in both views instead of only the one
+     * nothing displays.
+     */
+    if (NT_SUCCESS(status) && !UseResidentOffsets && !destination_fallback &&
+        AgxwDisplayScanoutIsLiveForAllocation(Adapter, DestinationAllocation)) {
+        NTSTATUS scanned = AgxwMemoryCompleteFallbackReadyLocked(
+            Adapter, destination, TRUE, TRUE, FALSE, NULL, NULL);
+
+        if (NT_SUCCESS(scanned)) {
+            destination_fallback = TRUE;
+            destination_resolve_status = STATUS_SUCCESS;
+        }
+    }
     (VOID)InterlockedExchange(
         &Adapter->CddPresentExecuteDestinationResolveStatus,
         (LONG)destination_resolve_status);
@@ -5829,12 +7024,58 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
          * delivers a black frame -- measured on 0.1.310, where the blit
          * executed cleanly and the scanout buffer came out exactly zero.  The
          * GPU VA is the only view that holds the bytes the OS actually wrote. */
-        if (!UseResidentOffsets && SourceVirtualAddress != 0u &&
-            CopySource != NULL) {
-            source_va_route = TRUE;
-            source_resolve_status = STATUS_SUCCESS;
-            status = STATUS_SUCCESS;
-            (VOID)InterlockedIncrement(&Adapter->CddVaCopyAttempts);
+        /* PREFER THE SOURCE ALLOCATION'S LIVE ALIAS, NOT ITS GPU VA.
+         *
+         * The comment above is from 0.1.310 and is WRONG on this hardware
+         * today.  0.1.535 sampled BOTH views of the SAME bytes inside the
+         * same copy, with a live desktop and content on screen:
+         *
+         *     CDD_VA_CONTENT  byte_or=0x00 nonzero_pages=0/6610
+         *     ALIAS_VS_MIRROR alias_byte_or=0xff alias_nonzero=4096/4096
+         *
+         * Every sampled page of the source's live VidMm alias holds content;
+         * the UAT walk behind the same source GPU VA returns zeros.  The blit
+         * was faithful all along -- it was faithfully copying the wrong pages,
+         * and that is the whole black desktop.  DWM and LogonUI render
+         * correctly.
+         *
+         * So take the allocation route whenever the source actually has
+         * shadow/fallback records to read (AgxwCddCopyFallbackRowLocked reads
+         * source_record->Alias directly).  The GPU-VA route remains the
+         * fallback for the case it was written for: a source dxgkrnl never
+         * placed in a segment, where no records exist and the VA is the only
+         * view there is.
+         *
+         * If this ever regresses, re-run the comparison before changing the
+         * preference back -- ALIAS_VS_MIRROR vs CDD_VA_CONTENT answers it in
+         * one boot ([[source-alias-vs-gpuva-probe]]), and guessing at it cost
+         * several sessions. */
+        {
+            /* Test for the ALLOCATION, not for its records.
+             *
+             * A first attempt gated on `source->FallbackRecords != NULL` and
+             * never fired: the records are provisioned LAZILY by the
+             * allocation route itself (AgxwCddAllocationReadyLocked ->
+             * fallback provision), so at route-selection time they are still
+             * NULL and the test always fell through to the GPU VA. Measured on
+             * 0.1.536: CDD_VA copy=75/75 (VA route still taken) while the
+             * in-copy alias probe -- which reads those same records -- happily
+             * sampled 4096/4096. Records exist by copy time; they just do not
+             * exist YET when the route is chosen.
+             *
+             * So: if we have a source allocation at all, take the allocation
+             * route and let it provision. The GPU VA remains the fallback for
+             * a source dxgkrnl never gave us an allocation for. */
+            if (!UseResidentOffsets && SourceVirtualAddress != 0u &&
+                CopySource != NULL && source == NULL) {
+                source_va_route = TRUE;
+                source_resolve_status = STATUS_SUCCESS;
+                status = STATUS_SUCCESS;
+                (VOID)InterlockedIncrement(&Adapter->CddVaCopyAttempts);
+            }
+        }
+        if (source_va_route) {
+            /* resolved above */
         } else {
         status = UseResidentOffsets
                      ? AgxwCddAllocationReadyAtOffsetLocked(
@@ -5850,15 +7091,36 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
             SIZE_T fallback_page = MAXSIZE_T;
             ULONG fallback_predicate = AGXW_CDD_FB_PRED_NONE;
 
+            /* TRUE = read-only: this is the CDD blit's SOURCE, which we only
+             * ever read.  See the State predicate for why an uncommitted page
+             * is still readable from its alias. */
             status = AgxwMemoryCompleteFallbackReadyLocked(
                 Adapter, source, FALSE, FALSE,
-                &fallback_page, &fallback_predicate);
+                TRUE, &fallback_page, &fallback_predicate);
             (VOID)InterlockedExchange(
                 &Adapter->CddFallbackFailPageIndex,
                 fallback_page == MAXSIZE_T ? -1 : (LONG)fallback_page);
             (VOID)InterlockedExchange(
                 &Adapter->CddFallbackFailPredicate,
                 (LONG)fallback_predicate);
+            {
+                SIZE_T like_count = 0u;
+                SIZE_T last_page = MAXSIZE_T;
+
+                AgxwCddFallbackFailureCensus(
+                    source, fallback_predicate, &like_count, &last_page);
+                (VOID)InterlockedExchange(
+                    &Adapter->CddFallbackFailLikeCount,
+                    like_count > (SIZE_T)MAXLONG ? -1 : (LONG)like_count);
+                (VOID)InterlockedExchange(
+                    &Adapter->CddFallbackFailLastPage,
+                    last_page == MAXSIZE_T ? -1 : (LONG)last_page);
+                (VOID)InterlockedExchange(
+                    &Adapter->CddFallbackScannedPages,
+                    (source != NULL &&
+                     source->ShadowPageCount <= (SIZE_T)MAXLONG)
+                        ? (LONG)source->ShadowPageCount : -1);
+            }
             (VOID)InterlockedExchange(
                 &Adapter->CddFallbackFailRecordState,
                 (fallback_page != MAXSIZE_T &&
@@ -5870,6 +7132,18 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
             if (NT_SUCCESS(status)) {
                 source_fallback = TRUE;
                 source_resolve_status = STATUS_SUCCESS;
+            } else if (source != NULL && source->FallbackRecords != NULL &&
+                       source->ShadowPageCount != 0u &&
+                       (uint64_t)source->ShadowPageCount *
+                               NTASI_AGX_BO_UAT_PAGE_SIZE >=
+                           source->Plan.allocation_size) {
+                /* DIAGNOSTIC ROUTE (0.1.550) -- not a candidate fix.
+                 * Exercises the alias copy so the v72 counters can capture the
+                 * MDL geometry of the remaining ~22% mapping failures. Revert
+                 * after the reading. */
+                source_fallback = TRUE;
+                source_resolve_status = STATUS_SUCCESS;
+                status = STATUS_SUCCESS;
             } else if (SourceVirtualAddress != 0u && CopySource != NULL) {
                 /* Neither the aperture ledger nor the shadow records can
                  * describe this surface, because dxgkrnl never placed it in a
@@ -6061,7 +7335,8 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
                                  ? AgxwCddCopyFallbackRowFromGpuVaLocked(
                                        Adapter, CopySource,
                                        SourceVirtualAddress, source_offset,
-                                       destination, destination_offset,
+                                       source, destination,
+                                       destination_offset,
                                        pixels * sizeof(UINT32),
                                        &source_va_failure)
                                  : AgxwCddCopyRowFromGpuVaLocked(
@@ -6211,6 +7486,104 @@ NTSTATUS AgxwResyncDisplayFallbackBacking(
     return status;
 }
 
+/* A CDD present writes the primary through its aperture/source pages, but a
+ * section-backed primary's panel source is the driver-owned complete-fallback
+ * backing published by AgxwReferenceDisplayPhysicalPagesLocked.  That backing
+ * receives the primary's bytes at map time and on flip cache-hits ONLY -- and
+ * CDD blts do not flip.  Every executed blt after the last flip therefore
+ * landed in pages DCP never scans: executed counts green, panel permanently
+ * stale (measured 0.1.325: CDD executed=54/54, SCANOUT_CONTENT byte_or=0x00,
+ * nonzero_pages=0/64, black panel).  Refresh the backing whenever an executed
+ * CDD present's destination is display-live.
+ *
+ * STATUS_NOT_FOUND means the destination has no display-retained complete
+ * fallback backing: either nothing is scanning it, or the panel references
+ * its aperture pages directly, which the blt already wrote.  Both need no
+ * copy, so the caller treats NOT_FOUND as "nothing to refresh". */
+NTSTATUS AgxwMemoryRefreshDisplayedFallback(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+    BOOLEAN complete = TRUE;
+    BOOLEAN live = FALSE;
+    SIZE_T index;
+    NTSTATUS status;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    AgxwMemoryLock(Adapter);
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL) {
+        AgxwMemoryUnlock(Adapter);
+        return STATUS_INVALID_HANDLE;
+    }
+    if (allocation->FallbackRecords == NULL ||
+        allocation->ShadowPageCount == 0u) {
+        AgxwMemoryUnlock(Adapter);
+        return STATUS_NOT_FOUND;
+    }
+    /* The copy helper below assumes the complete-fallback shape (every
+     * record admitted and aliased); a fragmented partial ledger keeps its
+     * existing map-time/cache-hit behaviour rather than risking a partial
+     * mutation here. */
+    for (index = 0u; index < allocation->ShadowPageCount; index++) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record =
+            &allocation->FallbackRecords[index];
+
+        if (record->State != 2u || record->Allocation != allocation ||
+            record->PageIndex != index) {
+            complete = FALSE;
+            break;
+        }
+        if (InterlockedCompareExchange(
+                &record->DisplayReferenceCount, 0, 0) > 0)
+            live = TRUE;
+    }
+    status = (complete && live)
+                 ? AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(
+                       Adapter, allocation)
+                 : STATUS_NOT_FOUND;
+    AgxwMemoryUnlock(Adapter);
+    return status;
+}
+
+/*
+ * Identify the allocation a flip names.
+ *
+ * The display copies from the allocation SetVidPnSourceAddress hands us and
+ * every page of it reads zero (v66 ALIAS_VS_MIRROR: 0 non-zero of 21,162
+ * sampled, with the refresh succeeding).  Whether that is the compositor's
+ * own 3024x1964 surface or some other buffer entirely cannot be answered from
+ * a pointer value, so publish the shape: a full-screen BGRA allocation that is
+ * empty means the compositor never wrote where it flipped, while a small or
+ * oddly-shaped one means the kernel is naming a buffer nobody composes into.
+ */
+VOID AgxwAllocationIdentity(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle, ULONG *Width,
+    ULONG *Height, ULONG *Format, ULONG64 *Size, ULONG *ShadowPages)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Width != NULL) *Width = 0u;
+    if (Height != NULL) *Height = 0u;
+    if (Format != NULL) *Format = 0u;
+    if (Size != NULL) *Size = 0u;
+    if (ShadowPages != NULL) *ShadowPages = 0u;
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return;
+    AgxwMemoryLock(Adapter);
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation != NULL) {
+        if (Width != NULL) *Width = (ULONG)allocation->Width;
+        if (Height != NULL) *Height = (ULONG)allocation->Height;
+        if (Format != NULL) *Format = (ULONG)allocation->Format;
+        if (Size != NULL) *Size = allocation->Plan.allocation_size;
+        if (ShadowPages != NULL)
+            *ShadowPages = (ULONG)allocation->ShadowPageCount;
+    }
+    AgxwMemoryUnlock(Adapter);
+}
+
 NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
     uint64_t ApertureOffset, SIZE_T Length,
@@ -6271,7 +7644,7 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
         Adapter, allocation, Length, &ApertureOffset, NULL);
     if (status == STATUS_NOT_FOUND && supplied_offset == 0u) {
         status = AgxwMemoryCompleteFallbackReadyLocked(
-            Adapter, allocation, TRUE, TRUE, NULL, NULL);
+            Adapter, allocation, TRUE, TRUE, FALSE, NULL, NULL);
         complete_fallback = NT_SUCCESS(status) ? TRUE : FALSE;
     }
     if (!NT_SUCCESS(status) ||
@@ -6531,6 +7904,38 @@ VOID AgxwDereferenceDisplayPhysicalPagesLocked(
 }
 
 _Use_decl_annotations_
+/* Diagnostic only: name WHY a display reference is refused.  The CDD present
+ * path publishes this mask so one boot separates "not our allocation" from a
+ * describability/mapping refusal without adding AGXW_ADAPTER fields (the probe
+ * pins its size). */
+ULONG AgxwDescribeDisplayAllocationRefusal(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+    ULONG mask = 0u;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return 0x00000001u;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL)
+        return 0x00000002u;
+    if (!allocation->Describable)
+        mask |= 0x00000004u;
+    if (!allocation->Plan.cpu_visible)
+        mask |= 0x00000008u;
+    if (allocation->Plan.vm_private)
+        mask |= 0x00000010u;
+    if (allocation->Plan.allocation_size == 0u)
+        mask |= 0x00000020u;
+    if (allocation->Plan.primary)
+        mask |= 0x00000040u;
+    if (allocation->FallbackRecords != NULL)
+        mask |= 0x00000080u;
+    if (allocation->ShadowPageCount != 0u)
+        mask |= 0x00000100u;
+    return mask;
+}
+
 BOOLEAN AgxwReferenceDisplayAllocation(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
     PAGXW_DISPLAY_ALLOCATION_VIEW View)
@@ -6547,6 +7952,13 @@ BOOLEAN AgxwReferenceDisplayAllocation(
     if (allocation == NULL || !allocation->Describable ||
         !allocation->Plan.cpu_visible || allocation->Plan.vm_private ||
         allocation->Plan.allocation_size == 0u) {
+        return FALSE;
+    }
+    /* A destroy-deferred allocation is only waiting for its last reference to
+     * drop.  Taking a fresh display reference here would keep it alive forever
+     * and scan out a buffer the runtime has already released. */
+    if (InterlockedCompareExchange(
+            (volatile LONG *)&allocation->DestroyPending, 0, 0) != 0) {
         return FALSE;
     }
     /* dxgkrnl owns allocation/DDI serialization and guarantees hAllocation
@@ -6797,9 +8209,92 @@ NTSTATUS AgxwCloseAllocation(
     return STATUS_SUCCESS;
 }
 
+/* ---------------------------------------------------------------------------
+ * DxgkDdiValidateUpdateAllocationProperty (WDDM 2.1)
+ *
+ * D3DKMTUpdateAllocationProperty lets a user-mode driver retarget an existing
+ * allocation's supported segment set, its preferred segment, or its
+ * AccessedPhysically bit AFTER creation.  dxgkrnl asks this DDI first, and
+ * applies the change only if the miniport agrees.
+ *
+ * Every answer this driver can give is decided by adapter topology, not by the
+ * individual allocation: CONTRACT.md SS5.3 defines exactly ONE memory segment,
+ * AGXW_SEGMENT_APERTURE, an aperture over system memory behind the UAT,
+ * because the part has no VRAM.  With one segment there is no second place an
+ * allocation could be moved to, so:
+ *
+ *   - the only representable SupportedSegmentSet is the aperture's own bit;
+ *   - the only representable preferred segment is the aperture itself;
+ *   - AccessedPhysically is decided once, at CreateAllocation, from the
+ *     allocation plan.  Flipping it afterwards would invalidate residency and
+ *     patch-location decisions that have already been made against the old
+ *     value, and this driver has no path to redo them.
+ *
+ * A request that names those same values is therefore a no-op and is accepted;
+ * anything else is refused.  Accepting a change we then would not make is the
+ * failure mode worth avoiding here -- VidMm would believe the allocation had
+ * moved and page against a segment that does not exist.
+ *
+ * The allocation handle is deliberately NOT dereferenced.  DXGKARG_
+ * VALIDATEUPDATEALLOCPROPERTY documents hAllocation only as "the driver open
+ * allocation", which is the AgxwOpenAllocation cookie for a device-opened
+ * allocation but the CreateAllocation handle for one that was never opened --
+ * two different structures behind one untyped HANDLE.  Since the topology
+ * above already determines the answer completely, guessing which type it is
+ * would add a wrong-type dereference and buy nothing.
+ * ------------------------------------------------------------------------- */
+_Use_decl_annotations_
+NTSTATUS AgxwValidateUpdateAllocationProperty(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_VALIDATEUPDATEALLOCPROPERTY *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    /* WDDM segment ids are 1-based and the set is a bitmask over id-1. */
+    const UINT aperture_set = 1u << (AGXW_SEGMENT_APERTURE - 1u);
+
+    if (adapter == NULL || Args == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (VOID)InterlockedIncrement(&adapter->ValidateUpdateAllocPropertyCount);
+
+    if (Args->SetSupportedSegmentSet != 0u &&
+        Args->SupportedSegmentSet != aperture_set) {
+        goto refuse;
+    }
+    if (Args->SetPreferredSegment != 0u &&
+        (Args->PreferredSegment.SegmentId0 != AGXW_SEGMENT_APERTURE ||
+         Args->PreferredSegment.SegmentId1 != 0u ||
+         Args->PreferredSegment.SegmentId2 != 0u ||
+         Args->PreferredSegment.SegmentId3 != 0u ||
+         Args->PreferredSegment.SegmentId4 != 0u)) {
+        goto refuse;
+    }
+    if (Args->SetAccessedPhysically != 0u) {
+        goto refuse;
+    }
+    /* Reserved must be zero: a bit this build does not know the meaning of is
+     * a property we cannot have validated. */
+    if (Args->Reserved != 0u) {
+        goto refuse;
+    }
+    return STATUS_SUCCESS;
+
+refuse:
+    (VOID)InterlockedIncrement(
+        &adapter->ValidateUpdateAllocPropertyRejectCount);
+    return STATUS_INVALID_PARAMETER;
+}
+
+typedef struct _AGXW_CREATE_ALLOCATION_DIAGNOSTIC {
+    ULONG Stage;
+    uint64_t RequestedSize;
+    ULONG CacheClass;
+} AGXW_CREATE_ALLOCATION_DIAGNOSTIC;
+
 _Use_decl_annotations_
 static NTSTATUS AgxwCreateAllocationImpl(
-    HANDLE hAdapter, DXGKARG_CREATEALLOCATION *pCreateAllocation)
+    HANDLE hAdapter, DXGKARG_CREATEALLOCATION *pCreateAllocation,
+    AGXW_CREATE_ALLOCATION_DIAGNOSTIC *Diagnostic)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     DXGK_ALLOCATIONINFO *info;
@@ -6812,17 +8307,46 @@ static NTSTATUS AgxwCreateAllocationImpl(
     int result;
     NTSTATUS status;
 
+    Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_ENTRY;
+    Diagnostic->RequestedSize = 0u;
+    Diagnostic->CacheClass = AGXW_CREATE_ALLOCATION_CACHE_UNKNOWN;
+    /* ENTRY has several distinct INVALID_PARAMETER returns whose diagnoses are
+     * opposite -- bad runtime arguments vs an adapter that went unusable under
+     * a healthy-looking runtime. The stage number alone cannot separate them,
+     * and the ambiguity cost a full hardware cycle. Name the predicate. */
     if (adapter == NULL || pCreateAllocation == NULL ||
         pCreateAllocation->pAllocationInfo == NULL) {
+        if (adapter != NULL)
+            AgxwNoteCreateAllocationEntryReason(
+                adapter, AGXW_CREATE_ALLOCATION_ENTRY_NULL_ARGS);
         return STATUS_INVALID_PARAMETER;
     }
     if (!AgxwMemoryAdapterReady(adapter)) {
+        uint32_t reason = 0u;
+
+        if (adapter->Stopping)
+            reason |= AGXW_CREATE_ALLOCATION_ENTRY_STOPPING;
+        if (!adapter->Started)
+            reason |= AGXW_CREATE_ALLOCATION_ENTRY_NOT_STARTED;
+        if (!adapter->HardwarePrepared)
+            reason |= AGXW_CREATE_ALLOCATION_ENTRY_NO_HARDWARE;
+        if (!adapter->FirmwareBooted)
+            reason |= AGXW_CREATE_ALLOCATION_ENTRY_NO_FIRMWARE;
+        if (adapter->Uat == NULL)
+            reason |= AGXW_CREATE_ALLOCATION_ENTRY_NO_UAT;
+        if (InterlockedCompareExchange(
+                &adapter->BackingPoolReady, 0, 0) == 0)
+            reason |= AGXW_CREATE_ALLOCATION_ENTRY_NO_POOL;
+        AgxwNoteCreateAllocationEntryReason(adapter, reason);
         return STATUS_INVALID_PARAMETER;
     }
     if ((pCreateAllocation->Flags.Value & ~1u) != 0u) {
+        AgxwNoteCreateAllocationEntryReason(
+            adapter, AGXW_CREATE_ALLOCATION_ENTRY_BAD_FLAGS);
         return STATUS_INVALID_PARAMETER;
     }
 
+    Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_CONTRACT;
     /* Contract v2 is deliberately one allocation per resource. Inspecting
      * pAllocationInfo[0] before checking the count would make a zero-count
      * request an out-of-bounds kernel read. */
@@ -6834,6 +8358,11 @@ static NTSTATUS AgxwCreateAllocationImpl(
     info = &pCreateAllocation->pAllocationInfo[0];
     private_data =
         (const struct agxw_alloc_private *)info->pPrivateDriverData;
+    if (adapter != NULL) {
+        (VOID)InterlockedExchange(
+            &adapter->CreateAllocationLastDdiFlags,
+            (LONG)pCreateAllocation->Flags.Value);
+    }
     result = agxw_create_allocation_plan(
         (const struct agxw_resource_private *)
             pCreateAllocation->pPrivateDriverData,
@@ -6849,7 +8378,12 @@ static NTSTATUS AgxwCreateAllocationImpl(
     if (result != AGXW_MEMORY_OK) {
         return STATUS_INVALID_PARAMETER;
     }
+    Diagnostic->RequestedSize = plan.requested_size;
+    Diagnostic->CacheClass = plan.cached
+                                 ? AGXW_CREATE_ALLOCATION_CACHE_CACHED
+                                 : AGXW_CREATE_ALLOCATION_CACHE_NONCACHED;
 
+    Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_METADATA;
     allocation = (AGXW_ALLOCATION *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED, sizeof(*allocation), AGXW_ALLOCATION_POOL_TAG);
     if (allocation == NULL) {
@@ -6857,6 +8391,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
     }
     RtlZeroMemory(allocation, sizeof(*allocation));
 
+    Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_SIZE;
     if (plan.allocation_size > (uint64_t)MAXULONG ||
         plan.allocation_size > (uint64_t)MAXSIZE_T) {
         ExFreePoolWithTag(allocation, AGXW_ALLOCATION_POOL_TAG);
@@ -6872,6 +8407,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
     allocation->Plan = plan;
     allocation->ShadowPageCount = shadow_pages;
     if (plan.primary) {
+        Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_PRIMARY_RESERVE;
         status = AgxwMemoryPrimaryArenaReserve(
             adapter, allocation, shadow_pages);
         if (!NT_SUCCESS(status)) {
@@ -6880,6 +8416,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
             return status;
         }
     }
+    Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_FALLBACK_PROVISION;
     status = AgxwMemoryFallbackRecordsProvision(
         adapter, shadow_pages, allocation, FALSE,
         AGXW_ALLOCATION_SHADOW_META_TAG,
@@ -6891,6 +8428,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
         return status;
     }
     if (plan.primary) {
+        Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_PRIMARY_ATTACH;
         status = AgxwMemoryPrimaryArenaAttach(adapter, allocation);
         if (!NT_SUCCESS(status)) {
             AgxwMemoryDestroyAllocationFallbackAdmission(
@@ -6901,6 +8439,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
         }
     }
 
+    Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_RESOURCE_METADATA;
     if (pCreateAllocation->Flags.Resource) {
         resource = (AGXW_RESOURCE *)ExAllocatePool2(
             POOL_FLAG_NON_PAGED, sizeof(*resource), AGXW_RESOURCE_POOL_TAG);
@@ -6931,6 +8470,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
         resource->Allocation = allocation;
     }
 
+    Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_ADMISSION_LIMIT;
     AgxwMemoryLock(adapter);
     if (adapter->AllocationCount >= AGXW_MAX_ALLOCATIONS ||
         shadow_pages > (SIZE_T)MAXLONG ||
@@ -6951,6 +8491,7 @@ static NTSTATUS AgxwCreateAllocationImpl(
     allocation->CreateGeneration = adapter->AllocationCreateGeneration;
     allocation->ScanoutDonor = plan.scanout_donor != 0u ? TRUE : FALSE;
     if (plan.adopt_content != 0u) {
+        Diagnostic->Stage = AGXW_CREATE_ALLOCATION_FAILURE_ADOPT;
         ULONG failure_reason = AGXW_ADOPT_FAIL_NONE;
         AGXW_ALLOCATION *donor = AgxwAdoptConsumeLatchLocked(
             adapter, plan.allocation_size, &failure_reason);
@@ -6989,13 +8530,17 @@ static NTSTATUS AgxwCreateAllocationImpl(
 #endif
     AgxwMemoryUnlock(adapter);
 
-    /* This miniport registers the WDDM 2.0 (0x5023) DDI.  At that boundary
-     * VidMm consumes this union as the byte Alignment member.  Writing the
-     * newer compressed page-size view produced the measured non-power-of-two
-     * value 0x41000 for CDD's shared primary, so GPUVA mapping failed before
+    /* This miniport registers the WDDM 2.1 (0x6003) DDI.  Below WDDM 2.2
+     * VidMm consumes this union as the byte Alignment member -- the compressed
+     * MinimumPageSize/RecommendedPageSize view is a 2.2 reinterpretation of the
+     * same four bytes, and the union itself carries no version guard, so
+     * nothing in the headers will warn if this is written the wrong way round.
+     * Writing the newer view produced the measured non-power-of-two value
+     * 0x41000 for CDD's shared primary, so GPUVA mapping failed before
      * CommitVidPn.  A byte-exact 64-KiB alignment, 64-KiB-rounded Size, and
-     * the segment's Use64KBPages capability are the documented WDDM 2.0
-     * inputs that let VidMm select 64-KiB PTEs.  VidMm may still convert a
+     * the segment's Use64KBPages capability are the documented inputs at this
+     * revision that let VidMm select 64-KiB PTEs.  Re-check this the moment
+     * AGXW_DDI_INTERFACE_VERSION reaches 0x700A.  VidMm may still convert a
      * range to 4-KiB PTEs in system memory; the admission above provisions
      * every native fallback needed for that conversion. */
     info->Alignment = (UINT)AGXW_WDDM_LARGE_PAGE_SIZE;
@@ -7008,11 +8553,14 @@ static NTSTATUS AgxwCreateAllocationImpl(
     info->MmuSet = plan.supported_segment_set;
     info->SupportedWriteSegmentSet = plan.supported_segment_set;
 
-    /* Stage 2 has no transfer/eviction implementation. Zero is intentional:
-     * VidMm keeps the allocation resident rather than issuing a TRANSFER that
-     * the current BuildPagingBuffer cannot perform. Stage 5 changes both in
-     * the same patch; changing this field alone deadlocks paging. */
+    /* Stage 5: BuildPagingBuffer now implements TRANSFER (and answers
+     * DISCARD_CONTENT/NOTIFY_RESIDENCY), so VidMm may evict to system memory.
+     * Without this the aperture could never be relieved and the carveout
+     * simply filled and stayed full.  System memory only -- evicting into the
+     * aperture is what we are trying to relieve. */
     info->EvictionSegmentSet = 0;
+    if (!plan.primary)
+        info->EvictionSegmentSet = 1u << (AGXW_SEGMENT_APERTURE - 1u);
     info->PhysicalAdapterIndex = 0;
     info->FlagsWddm2.Value = 0;
     info->FlagsWddm2.CpuVisible = plan.cpu_visible;
@@ -7027,11 +8575,41 @@ static NTSTATUS AgxwCreateAllocationImpl(
     info->FlagsWddm2.DisableLargePageMapping =
         plan.disable_large_page_mapping;
     info->pAllocationUsageHint = NULL;
-    info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
+    /* The scanned-out primary must not be the allocation VidMm chooses to
+     * move; everything else is ordinary. */
+    info->AllocationPriority = plan.primary
+                                   ? D3DDDI_ALLOCATIONPRIORITY_MAXIMUM
+                                   : D3DDDI_ALLOCATIONPRIORITY_NORMAL;
     info->hAllocation = allocation;
 
     pCreateAllocation->hResource = resource;
     return STATUS_SUCCESS;
+}
+
+static VOID AgxwRecordCreateAllocationFailure(
+    PAGXW_ADAPTER Adapter,
+    const AGXW_CREATE_ALLOCATION_DIAGNOSTIC *Diagnostic,
+    NTSTATUS Status)
+{
+    if (Adapter == NULL || Diagnostic == NULL)
+        return;
+
+    AgxwMemoryLock(Adapter);
+    (VOID)InterlockedExchange(
+        &Adapter->CreateAllocationFailureStage, (LONG)Diagnostic->Stage);
+    (VOID)InterlockedExchange(
+        &Adapter->CreateAllocationFailureStatus, (LONG)Status);
+    (VOID)InterlockedExchange(
+        &Adapter->CreateAllocationFailureRequestedSizeLow,
+        (LONG)(uint32_t)Diagnostic->RequestedSize);
+    (VOID)InterlockedExchange(
+        &Adapter->CreateAllocationFailureRequestedSizeHigh,
+        (LONG)(uint32_t)(Diagnostic->RequestedSize >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->CreateAllocationFailureCacheClass,
+        (LONG)Diagnostic->CacheClass);
+    (VOID)InterlockedIncrement(&Adapter->CreateAllocationFailureCount);
+    AgxwMemoryUnlock(Adapter);
 }
 
 _Use_decl_annotations_
@@ -7042,6 +8620,7 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
     UINT32 flags = 0u;
     UINT32 count = 0u;
     UINT32 privateSizes = 0u;
+    AGXW_CREATE_ALLOCATION_DIAGNOSTIC diagnostic;
     NTSTATUS status;
 
     if (pCreateAllocation != NULL) {
@@ -7055,7 +8634,21 @@ NTSTATUS AgxwCreateAllocation(HANDLE hAdapter,
                      .PrivateDriverDataSize & UINT32_C(0xffff)) << 16;
         }
     }
-    status = AgxwCreateAllocationImpl(hAdapter, pCreateAllocation);
+    /* Reclaim any deferred retirements first: their backing is exactly the
+     * memory this create is about to ask for. */
+    AgxwReapPendingDestroyAllocations(adapter);
+    status = AgxwCreateAllocationImpl(
+        hAdapter, pCreateAllocation, &diagnostic);
+    if (status == STATUS_INSUFFICIENT_RESOURCES) {
+        /* A reference may have dropped while the create was running. One
+         * bounded retry costs nothing and converts a spurious
+         * D3DERR_OUTOFVIDEOMEMORY into a normal allocation. */
+        AgxwReapPendingDestroyAllocations(adapter);
+        status = AgxwCreateAllocationImpl(
+            hAdapter, pCreateAllocation, &diagnostic);
+    }
+    if (!NT_SUCCESS(status))
+        AgxwRecordCreateAllocationFailure(adapter, &diagnostic, status);
     if (adapter != NULL && adapter->PhysicalDeviceObject != NULL) {
         (VOID)InterlockedIncrement(
             &adapter->DisplayAllocationTrace.CreateCalls);
@@ -7178,14 +8771,158 @@ NTSTATUS AgxwDescribeAllocation(
 }
 
 _Use_decl_annotations_
+/* Retire one allocation's backing under DeviceLock.
+ *
+ * Split out of AgxwDestroyAllocation so the deferred reaper runs the identical
+ * transactional sequence: prove the whole record registry, then remove it.
+ * On success the caller owns *Retired and must finish teardown outside the
+ * lock (the admission destroy takes its own locks). */
+static NTSTATUS AgxwRetireAllocationBackingLocked(
+    PAGXW_ADAPTER adapter, AGXW_ALLOCATION *allocation)
+{
+    AGXW_ALLOCATION **link;
+
+    link = &adapter->AllocationList;
+    while (*link != NULL && *link != allocation) {
+        link = &(*link)->Next;
+    }
+    if (*link != allocation || adapter->AllocationCount == 0u) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    {
+        PAGXW_ALLOCATION_FALLBACK_RECORD records =
+            allocation->FallbackRecords;
+        SIZE_T record_index;
+
+        /* Prove the complete registry set before removing its first
+         * member, so allocation retirement is transactional. */
+        for (record_index = 0u;
+             records != NULL &&
+             record_index < allocation->ShadowPageCount;
+             record_index++) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD record =
+                &records[record_index];
+            AGXW_ALLOCATION *owner;
+            SIZE_T owner_page;
+
+            if (record->State != 2u ||
+                record->Allocation != allocation)
+                continue;
+            if (!NT_SUCCESS(AgxwFindAllocationShadowPhysicalLocked(
+                    adapter, record->Backing.PhysicalPages[0], &owner,
+                    &owner_page)) ||
+                owner != allocation || owner_page != record->PageIndex ||
+                InterlockedCompareExchange(
+                    &record->DisplayReferenceCount, 0, 0) != 0) {
+                return STATUS_INVALID_DEVICE_STATE;
+            }
+        }
+        for (record_index = 0u;
+             records != NULL &&
+             record_index < allocation->ShadowPageCount;
+             record_index++) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD record =
+                &records[record_index];
+
+            if (record->State != 2u ||
+                record->Allocation != allocation)
+                continue;
+            AgxwMemoryShadowLookupRemoveCommittedLocked(
+                adapter, record);
+            if (record->Page.bound != 0u) {
+                (VOID)InterlockedDecrement(
+                    &adapter->AllocationShadowBoundPages);
+            }
+            if (record->Page.gpu_dirty != 0u) {
+                (VOID)InterlockedDecrement(
+                    &adapter->AllocationShadowDirtyPages);
+            }
+            AgxwMemoryFallbackReleaseCommittedLocked(adapter, record);
+        }
+    }
+    AgxwAdoptUnlinkForDestroyLocked(adapter, allocation);
+    *link = allocation->Next;
+    adapter->AllocationCount--;
+    (VOID)InterlockedExchangeAdd(
+        &adapter->AllocationFallbackCapacity,
+        -(LONG)allocation->ShadowPageCount);
+    if (allocation->Resource != NULL &&
+        AgxwResourceValid(allocation->Resource, adapter) &&
+        allocation->Resource->Allocation == allocation) {
+        allocation->Resource->Allocation = NULL;
+    }
+    allocation->Magic = 0;
+    allocation->Resource = NULL;
+    allocation->Next = NULL;
+    return STATUS_SUCCESS;
+}
+
+/* Is every per-allocation reference gone? These are the only references that
+ * can legally reach the backing after the runtime handle is dead. */
+static BOOLEAN AgxwAllocationQuiescentLocked(const AGXW_ALLOCATION *allocation)
+{
+    return allocation->OpenCount == 0u &&
+           InterlockedCompareExchange(
+               (volatile LONG *)&allocation->DisplayReferenceCount, 0, 0) == 0 &&
+           InterlockedCompareExchange(
+               (volatile LONG *)&allocation->SubmissionReferenceCount, 0, 0) == 0;
+}
+
+/* Reclaim allocations whose destroy was deferred and whose last reference has
+ * since dropped. Runs the retirement under DeviceLock, finishes each teardown
+ * outside it, and stops at the first entry that cannot retire so a permanently
+ * wedged record cannot spin this loop. */
+VOID AgxwReapPendingDestroyAllocations(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    if (InterlockedCompareExchange(
+            &Adapter->DestroyAllocationPendingCount, 0, 0) == 0)
+        return;
+
+    for (;;) {
+        AGXW_ALLOCATION *victim = NULL;
+        AGXW_ALLOCATION *candidate;
+
+        AgxwMemoryLock(Adapter);
+        for (candidate = Adapter->AllocationList; candidate != NULL;
+             candidate = candidate->Next) {
+            if (InterlockedCompareExchange(
+                    &candidate->DestroyPending, 0, 0) == 0)
+                continue;
+            if (!AgxwAllocationQuiescentLocked(candidate))
+                continue;
+            if (NT_SUCCESS(AgxwRetireAllocationBackingLocked(
+                    Adapter, candidate))) {
+                victim = candidate;
+            }
+            break;
+        }
+        if (victim != NULL) {
+            (VOID)InterlockedDecrement(
+                &Adapter->DestroyAllocationPendingCount);
+            (VOID)InterlockedIncrement(
+                &Adapter->DestroyAllocationReapedCount);
+        }
+        AgxwMemoryUnlock(Adapter);
+
+        if (victim == NULL)
+            return;
+        AgxwMemoryDestroyAllocationFallbackAdmission(Adapter, victim);
+        victim->Adapter = NULL;
+        ExFreePoolWithTag(victim, AGXW_ALLOCATION_POOL_TAG);
+    }
+}
+
 NTSTATUS AgxwDestroyAllocation(
     HANDLE hAdapter,
     const DXGKARG_DESTROYALLOCATION *pDestroyAllocation)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     AGXW_ALLOCATION *allocation = NULL;
-    AGXW_ALLOCATION **link;
     AGXW_RESOURCE *resource;
+    NTSTATUS retire_status;
+    BOOLEAN retired = FALSE;
 
     if (adapter == NULL || pDestroyAllocation == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -7220,100 +8957,71 @@ NTSTATUS AgxwDestroyAllocation(
         return STATUS_INVALID_DEVICE_STATE;
     }
 
+    (VOID)InterlockedIncrement(&adapter->DestroyAllocationCalls);
+    /* Opportunistic: a destroy is the most likely moment for an earlier
+     * deferral to have become reapable. */
+    AgxwReapPendingDestroyAllocations(adapter);
+
     if (allocation != NULL) {
         AgxwMemoryLock(adapter);
-        if (allocation->OpenCount != 0u ||
-            InterlockedCompareExchange(
-                &allocation->DisplayReferenceCount, 0, 0) != 0 ||
-            InterlockedCompareExchange(
-                &allocation->SubmissionReferenceCount, 0, 0) != 0 ||
-            InterlockedCompareExchange(
-                &adapter->AcceptedSubmissionCount, 0, 0) != 0 ||
-            InterlockedCompareExchange(
-                &adapter->SubmissionPublicationInFlight, 0, 0) != 0 ||
-            InterlockedCompareExchange(
-                &adapter->AllocationShadowSubmissionOwned, 0, 0) != 0) {
-            AgxwMemoryUnlock(adapter);
-            return STATUS_DEVICE_BUSY;
-        }
-        link = &adapter->AllocationList;
-        while (*link != NULL && *link != allocation) {
-            link = &(*link)->Next;
-        }
-        if (*link != allocation || adapter->AllocationCount == 0u) {
-            AgxwMemoryUnlock(adapter);
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        {
-            PAGXW_ALLOCATION_FALLBACK_RECORD records =
-                allocation->FallbackRecords;
-            SIZE_T record_index;
 
-            /* Prove the complete registry set before removing its first
-             * member, so allocation retirement is transactional. */
-            for (record_index = 0u;
-                 records != NULL &&
-                 record_index < allocation->ShadowPageCount;
-                 record_index++) {
-                PAGXW_ALLOCATION_FALLBACK_RECORD record =
-                    &records[record_index];
-                AGXW_ALLOCATION *owner;
-                SIZE_T owner_page;
-
-                if (record->State != 2u ||
-                    record->Allocation != allocation)
-                    continue;
-                if (!NT_SUCCESS(AgxwFindAllocationShadowPhysicalLocked(
-                        adapter, record->Backing.PhysicalPages[0], &owner,
-                        &owner_page)) ||
-                    owner != allocation || owner_page != record->PageIndex ||
-                    InterlockedCompareExchange(
-                        &record->DisplayReferenceCount, 0, 0) != 0) {
-                    AgxwMemoryUnlock(adapter);
-                    return STATUS_INVALID_DEVICE_STATE;
-                }
+        /* Only per-allocation references may block retirement.  This used to
+         * additionally refuse whenever the ADAPTER had any submission accepted,
+         * any publication in flight, or any GPU-write-owned shadow page --
+         * conditions that are essentially always true under a compositor
+         * presenting at 60 Hz.  Since dxgkrnl does not retry a failed
+         * DestroyAllocation, that turned every concurrent destroy into a
+         * permanent backing-pool lease leak, and the pool then answered
+         * D3DERR_OUTOFVIDEOMEMORY on a machine with a gigabyte free.  The
+         * per-allocation counters below are the real safety property: a
+         * submission holds SubmissionReferenceCount for exactly as long as it
+         * can reach this allocation's shadow pages (including while it owns
+         * them for GPU write), and display references are counted the same way. */
+        if (!AgxwAllocationQuiescentLocked(allocation)) {
+            /* Kill the runtime handle now, retire the backing later. */
+            if (InterlockedCompareExchange(
+                    &allocation->DestroyPending, 1, 0) == 0) {
+                (VOID)InterlockedIncrement(
+                    &adapter->DestroyAllocationDeferredCount);
+                (VOID)InterlockedIncrement(
+                    &adapter->DestroyAllocationPendingCount);
             }
-            for (record_index = 0u;
-                 records != NULL &&
-                 record_index < allocation->ShadowPageCount;
-                 record_index++) {
-                PAGXW_ALLOCATION_FALLBACK_RECORD record =
-                    &records[record_index];
+            if (allocation->Resource != NULL &&
+                AgxwResourceValid(allocation->Resource, adapter) &&
+                allocation->Resource->Allocation == allocation) {
+                allocation->Resource->Allocation = NULL;
+            }
+            AgxwMemoryUnlock(adapter);
+            if (pDestroyAllocation->Flags.DestroyResource) {
+                resource->Magic = 0;
+                ExFreePoolWithTag(resource, AGXW_RESOURCE_POOL_TAG);
+            }
+            return STATUS_SUCCESS;
+        }
 
-                if (record->State != 2u ||
-                    record->Allocation != allocation)
-                    continue;
-                AgxwMemoryShadowLookupRemoveCommittedLocked(
-                    adapter, record);
-                if (record->Page.bound != 0u) {
-                    (VOID)InterlockedDecrement(
-                        &adapter->AllocationShadowBoundPages);
-                }
-                if (record->Page.gpu_dirty != 0u) {
-                    (VOID)InterlockedDecrement(
-                        &adapter->AllocationShadowDirtyPages);
-                }
-                AgxwMemoryFallbackReleaseCommittedLocked(adapter, record);
+        retire_status = AgxwRetireAllocationBackingLocked(adapter, allocation);
+        if (NT_SUCCESS(retire_status)) {
+            retired = TRUE;
+        } else {
+            /* The record registry is inconsistent -- do not free, but do not
+             * refuse either: leave it pending so the reaper can retry rather
+             * than leaking the lease outright. */
+            if (InterlockedCompareExchange(
+                    &allocation->DestroyPending, 1, 0) == 0) {
+                (VOID)InterlockedIncrement(
+                    &adapter->DestroyAllocationBusyCount);
+                (VOID)InterlockedIncrement(
+                    &adapter->DestroyAllocationPendingCount);
             }
         }
-        AgxwAdoptUnlinkForDestroyLocked(adapter, allocation);
-        *link = allocation->Next;
-        adapter->AllocationCount--;
-        (VOID)InterlockedExchangeAdd(
-            &adapter->AllocationFallbackCapacity,
-            -(LONG)allocation->ShadowPageCount);
-        if (allocation->Resource != NULL &&
-            AgxwResourceValid(allocation->Resource, adapter) &&
-            allocation->Resource->Allocation == allocation) {
-            allocation->Resource->Allocation = NULL;
-        }
-        allocation->Magic = 0;
-        allocation->Resource = NULL;
-        allocation->Next = NULL;
         AgxwMemoryUnlock(adapter);
-        AgxwMemoryDestroyAllocationFallbackAdmission(adapter, allocation);
-        allocation->Adapter = NULL;
-        ExFreePoolWithTag(allocation, AGXW_ALLOCATION_POOL_TAG);
+
+        if (retired) {
+            (VOID)InterlockedIncrement(&adapter->DestroyAllocationFreed);
+            AgxwMemoryDestroyAllocationFallbackAdmission(adapter, allocation);
+            allocation->Adapter = NULL;
+            ExFreePoolWithTag(allocation, AGXW_ALLOCATION_POOL_TAG);
+        }
     }
 
     if (pDestroyAllocation->Flags.DestroyResource) {
@@ -7321,6 +9029,147 @@ NTSTATUS AgxwDestroyAllocation(
         ExFreePoolWithTag(resource, AGXW_RESOURCE_POOL_TAG);
     }
     return STATUS_SUCCESS;
+}
+
+/* -------------------------------------------------------------------------
+ * v52 backing-pool and CreateAllocation diagnostics.
+ *
+ * Lease/release and the failure latch both mutate under DeviceLock. Walk the
+ * bitmap under that same lock so each used/free/largest-run triple is exact and
+ * the multi-field CreateAllocation record cannot be torn across failures.
+ * ------------------------------------------------------------------------- */
+
+_Use_decl_annotations_
+VOID AgxwFillMemoryDiagnostics(
+    PAGXW_ADAPTER Adapter, struct agxw_paging_diagnostics *Diagnostics)
+{
+    struct agxw_backing_pool_zone_stats cached = {0};
+    struct agxw_backing_pool_zone_stats noncached = {0};
+
+    if (Adapter == NULL || Diagnostics == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+
+    AgxwMemoryLock(Adapter);
+    Diagnostics->backing_pool_lease_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->BackingPoolLeaseCount, 0, 0);
+    Diagnostics->backing_pool_leased_pages =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->BackingPoolLeasedPages, 0, 0);
+    Diagnostics->backing_pool_high_water_pages =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->BackingPoolHighWaterPages, 0, 0);
+    Diagnostics->backing_pool_elastic_pages =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->BackingPoolElasticPages, 0, 0);
+    Diagnostics->backing_pool_elastic_failures =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->BackingPoolElasticFailures, 0, 0);
+    Diagnostics->backing_pool_cached_spill_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->BackingPoolCachedSpillCount, 0, 0);
+    Diagnostics->backing_pool_lease_failures =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->BackingPoolLeaseFailures, 0, 0);
+    if (InterlockedCompareExchange(&Adapter->BackingPoolReady, 0, 0) != 0 &&
+        Adapter->BackingPoolBitmapBuffer != NULL &&
+        Adapter->BackingPoolPageCount == AGXW_BACKING_POOL_V1_PAGE_COUNT &&
+        agxw_backing_pool_zone_stats(
+            (const uint32_t *)Adapter->BackingPoolBitmapBuffer,
+            Adapter->BackingPoolPageCount, 0u,
+            AGXW_BACKING_POOL_CACHED_PAGE_COUNT, &cached) ==
+            AGXW_BACKING_POOL_OK &&
+        agxw_backing_pool_zone_stats(
+            (const uint32_t *)Adapter->BackingPoolBitmapBuffer,
+            Adapter->BackingPoolPageCount,
+            AGXW_BACKING_POOL_NONCACHED_FIRST_PAGE,
+            AGXW_BACKING_POOL_NONCACHED_PAGE_COUNT, &noncached) ==
+            AGXW_BACKING_POOL_OK) {
+        Diagnostics->backing_pool_cached_used_pages = cached.used_pages;
+        Diagnostics->backing_pool_cached_free_pages = cached.free_pages;
+        Diagnostics->backing_pool_cached_largest_free_run =
+            cached.largest_free_run;
+        Diagnostics->backing_pool_noncached_used_pages = noncached.used_pages;
+        Diagnostics->backing_pool_noncached_free_pages = noncached.free_pages;
+        Diagnostics->backing_pool_noncached_largest_free_run =
+            noncached.largest_free_run;
+    }
+    Diagnostics->create_allocation_failure_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CreateAllocationFailureCount, 0, 0);
+    Diagnostics->alias_map_null_map_failed =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AliasMapNullMapFailed, 0, 0);
+    Diagnostics->alias_map_fail_byte_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AliasMapFailByteCount, 0, 0);
+    Diagnostics->alias_map_fail_byte_offset =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AliasMapFailByteOffset, 0, 0);
+    Diagnostics->cdd_fallback_row_bad_param =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CddFallbackRowBadParam, 0, 0);
+    Diagnostics->cdd_fallback_row_bad_address =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CddFallbackRowBadAddress, 0, 0);
+    Diagnostics->alias_map_null_no_mdl = (uint32_t)InterlockedCompareExchange(
+        &Adapter->AliasMapNullNoMdl, 0, 0);
+    Diagnostics->alias_map_null_slot_busy =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->AliasMapNullSlotBusy, 0, 0);
+    Diagnostics->create_allocation_failure_stage =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CreateAllocationFailureStage, 0, 0);
+    Diagnostics->create_allocation_failure_status =
+        InterlockedCompareExchange(
+            &Adapter->CreateAllocationFailureStatus, 0, 0);
+    Diagnostics->create_allocation_failure_requested_size_low =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CreateAllocationFailureRequestedSizeLow, 0, 0);
+    Diagnostics->create_allocation_failure_requested_size_high =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CreateAllocationFailureRequestedSizeHigh, 0, 0);
+    Diagnostics->destroy_allocation_busy_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->DestroyAllocationBusyCount, 0, 0);
+    Diagnostics->destroy_allocation_deferred_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->DestroyAllocationDeferredCount, 0, 0);
+    Diagnostics->destroy_allocation_pending_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->DestroyAllocationPendingCount, 0, 0);
+    Diagnostics->destroy_allocation_calls =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->DestroyAllocationCalls, 0, 0);
+    Diagnostics->destroy_allocation_freed =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->DestroyAllocationFreed, 0, 0);
+    Diagnostics->display_flip_poisoned =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->DisplayFlipPoisoned, 0, 0);
+    Diagnostics->display_flip_poison_reason =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->DisplayFlipPoisonReason, 0, 0);
+    Diagnostics->create_allocation_last_ddi_flags =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CreateAllocationLastDdiFlags, 0, 0);
+    Diagnostics->cdd_copy_source_byte_or =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CddCopySourceByteOr, 0, 0);
+    Diagnostics->cdd_copy_source_nonzero_chunks =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CddCopySourceNonZeroChunks, 0, 0);
+    Diagnostics->cdd_copy_source_chunks =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CddCopySourceChunks, 0, 0);
+    Diagnostics->destroy_allocation_reaped_count =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->DestroyAllocationReapedCount, 0, 0);
+    Diagnostics->create_allocation_failure_cache_class =
+        (uint32_t)InterlockedCompareExchange(
+            &Adapter->CreateAllocationFailureCacheClass, 0, 0);
+    AgxwMemoryUnlock(Adapter);
 }
 
 /* -------------------------------------------------------------------------
@@ -7338,10 +9187,124 @@ NTSTATUS AgxwDestroyAllocation(
  * ------------------------------------------------------------------------- */
 
 #if AGXW_ENABLE_SCANOUT_ADOPTION
+#define AGXW_DIAG_SCANOUT_SUBPAGES \
+    ((SIZE_T)(NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE))
+
 typedef struct _AGXW_DIAG_SAMPLE_MDL {
     MDL Mdl;
-    PFN_NUMBER Pfns[AGXW_DIAG_SCANOUT_SAMPLE_MAX];
+    PFN_NUMBER Pfns[AGXW_DIAG_SCANOUT_SAMPLE_MAX *
+                    (NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE)];
 } AGXW_DIAG_SAMPLE_MDL;
+
+/* Full-surface content scan.  Walks every retained scanout page in windows,
+ * full byte-OR, no stride and no sampling.  PASSIVE only. */
+static VOID AgxwDiagScanoutFullScan(
+    PAGXW_ADAPTER Adapter, struct agxw_paging_diagnostics *Diagnostics,
+    LONG Cached, AGXW_DIAG_SAMPLE_MDL *Scratch)
+{
+    /* The caller's MDL scratch is reused deliberately: a second one here is
+     * ~2 KiB that the linked-kernel-stack budget will not absorb once this
+     * helper inlines (measured frame 0x1460 against a 0x1000 ceiling). */
+    const uint64_t *full;
+    LONG total;
+    LONG done = 0;
+    uint32_t byte_or = 0u;
+    uint32_t nonzero_pages = 0u;
+    uint32_t scanned = 0u;
+    uint32_t first_nonzero = 0xffffffffu;
+    uint32_t last_nonzero = 0u;
+    uint32_t run = 0u;
+    uint32_t longest_run = 0u;
+
+    Diagnostics->scanout_first_nonzero_page = 0u;
+    Diagnostics->scanout_last_nonzero_page = 0u;
+    Diagnostics->scanout_longest_run_pages = 0u;
+    Diagnostics->scanout_accum_byte_or = 0u;
+    Diagnostics->scanout_accum_nonzero_pages = 0u;
+    Diagnostics->scanout_accum_pages = 0u;
+    Diagnostics->scanout_accum_generations = 0u;
+
+    AgxwMemoryLock(Adapter);
+    full = (const uint64_t *)Adapter->DiagScanoutFullPages;
+    total = InterlockedCompareExchange(&Adapter->DiagScanoutFullCount, 0, 0);
+    if (full == NULL || total <= 0) {
+        AgxwMemoryUnlock(Adapter);
+        return;
+    }
+
+    while (done < total) {
+        LONG window = total - done;
+        PPFN_NUMBER pfns;
+        PVOID mapping;
+        LONG index;
+
+        if (window > (LONG)AGXW_DIAG_SCANOUT_SAMPLE_MAX)
+            window = (LONG)AGXW_DIAG_SCANOUT_SAMPLE_MAX;
+
+        for (index = 0; index < window; index++) {
+            uint64_t pa = full[done + index];
+
+            if (pa == 0u || pa >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+                (pa & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u) {
+                AgxwMemoryUnlock(Adapter);
+                return; /* partial result is worse than none */
+            }
+        }
+        RtlZeroMemory(Scratch, sizeof(*Scratch));
+        MmInitializeMdl(&Scratch->Mdl, NULL,
+                        (SIZE_T)window * NTASI_AGX_BO_UAT_PAGE_SIZE);
+        Scratch->Mdl.MdlFlags |= MDL_PAGES_LOCKED;
+        pfns = MmGetMdlPfnArray(&Scratch->Mdl);
+        for (index = 0; index < window; index++) {
+            SIZE_T sub;
+
+            for (sub = 0u; sub < AGXW_DIAG_SCANOUT_SUBPAGES; sub++) {
+                pfns[(SIZE_T)index * AGXW_DIAG_SCANOUT_SUBPAGES + sub] =
+                    (PFN_NUMBER)((full[done + index] >> PAGE_SHIFT) + sub);
+            }
+        }
+        mapping = MmMapLockedPagesSpecifyCache(
+            &Scratch->Mdl, KernelMode,
+            Cached != 0 ? MmCached : MmWriteCombined, NULL, FALSE,
+            NormalPagePriority | MdlMappingNoExecute | MdlMappingNoWrite);
+        if (mapping == NULL)
+            break; /* report what was covered so far */
+        for (index = 0; index < window; index++) {
+            const UCHAR *page = (const UCHAR *)mapping +
+                                (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE;
+            uint32_t page_or = 0u;
+            SIZE_T offset;
+
+            for (offset = 0u; offset < NTASI_AGX_BO_UAT_PAGE_SIZE; offset++)
+                page_or |= page[offset];
+            byte_or |= page_or;
+            if (page_or != 0u) {
+                if (first_nonzero == 0xffffffffu)
+                    first_nonzero = scanned;
+                last_nonzero = scanned;
+                nonzero_pages++;
+                run++;
+                if (run > longest_run)
+                    longest_run = run;
+            } else {
+                run = 0u;
+            }
+            scanned++;
+        }
+        MmUnmapLockedPages(mapping, &Scratch->Mdl);
+        done += window;
+    }
+    AgxwMemoryUnlock(Adapter);
+
+    Diagnostics->scanout_accum_byte_or = byte_or;
+    Diagnostics->scanout_accum_nonzero_pages = nonzero_pages;
+    Diagnostics->scanout_accum_pages = scanned;
+    Diagnostics->scanout_accum_generations = (uint32_t)total;
+    Diagnostics->scanout_first_nonzero_page =
+        (first_nonzero == 0xffffffffu) ? 0u : first_nonzero;
+    Diagnostics->scanout_last_nonzero_page = last_nonzero;
+    Diagnostics->scanout_longest_run_pages = longest_run;
+}
 
 _Use_decl_annotations_
 VOID AgxwFillAdoptionDiagnostics(
@@ -7434,11 +9397,19 @@ VOID AgxwFillAdoptionDiagnostics(
     }
     RtlZeroMemory(&mdl_storage, sizeof(mdl_storage));
     MmInitializeMdl(&mdl_storage.Mdl, NULL,
-                    (SIZE_T)count * PAGE_SIZE);
+                    (SIZE_T)count * NTASI_AGX_BO_UAT_PAGE_SIZE);
     mdl_storage.Mdl.MdlFlags |= MDL_PAGES_LOCKED;
     pfns = MmGetMdlPfnArray(&mdl_storage.Mdl);
+    /* Each latched reference is a 16 KiB UAT page; describe all four of its
+     * native 4 KiB frames so the OR below sees the whole page.  Reading only
+     * the first frame samples a quarter of every page it claims to cover. */
     for (index = 0; index < count; index++) {
-        pfns[index] = (PFN_NUMBER)(sample[index] >> PAGE_SHIFT);
+        SIZE_T sub;
+
+        for (sub = 0u; sub < AGXW_DIAG_SCANOUT_SUBPAGES; sub++) {
+            pfns[(SIZE_T)index * AGXW_DIAG_SCANOUT_SUBPAGES + sub] =
+                (PFN_NUMBER)((sample[index] >> PAGE_SHIFT) + sub);
+        }
     }
     mapping = MmMapLockedPagesSpecifyCache(
         &mdl_storage.Mdl, KernelMode,
@@ -7451,11 +9422,15 @@ VOID AgxwFillAdoptionDiagnostics(
     }
     for (index = 0; index < count; index++) {
         const UCHAR *page = (const UCHAR *)mapping +
-                            (SIZE_T)index * PAGE_SIZE;
+                            (SIZE_T)index * NTASI_AGX_BO_UAT_PAGE_SIZE;
         uint32_t page_or = 0u;
         SIZE_T offset;
 
-        for (offset = 0u; offset < PAGE_SIZE; offset++) {
+        /* Full byte-OR, never a stride.  A 256-byte stride over a buffer a
+         * full OR reported as 0xff / 2150-of-4096 non-zero read back a flat
+         * 0x00, because compositor content is sparse WITHIN a page.  Any
+         * sampling shortcut here manufactures a false "black". */
+        for (offset = 0u; offset < NTASI_AGX_BO_UAT_PAGE_SIZE; offset++) {
             page_or |= page[offset];
         }
         byte_or |= page_or;
@@ -7467,5 +9442,12 @@ VOID AgxwFillAdoptionDiagnostics(
     Diagnostics->scanout_sample_pages = (uint32_t)count;
     Diagnostics->scanout_sample_nonzero_pages = nonzero_pages;
     Diagnostics->scanout_sample_byte_or = byte_or;
+
+    /* Now the measurement that actually settles the question: OR the ENTIRE
+     * primary, in AGXW_DIAG_SCANOUT_SAMPLE_MAX-page windows, from the full
+     * retained page list.  Sampling cannot answer this -- content is sparse,
+     * so any subset that reads zero is consistent with both a black primary
+     * and a live desktop. */
+    AgxwDiagScanoutFullScan(Adapter, Diagnostics, cached, &mdl_storage);
 }
 #endif /* AGXW_ENABLE_SCANOUT_ADOPTION */

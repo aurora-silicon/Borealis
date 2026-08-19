@@ -162,7 +162,7 @@ static void AgxwRtkitCrashed(
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
 
     if (adapter != NULL) {
-        adapter->FirmwareBooted = FALSE;
+        AgxwNoteFirmwareDown(adapter);
     }
     DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
                "AppleAgxWddm: GPU RTKit firmware crash "

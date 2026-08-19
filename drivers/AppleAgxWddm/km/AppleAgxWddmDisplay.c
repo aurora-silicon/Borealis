@@ -24,7 +24,34 @@
 
 #include "AppleAgxWddm.h"
 
-#define AGXW_DISPLAY_FLIP_FLAG_MASK UINT32_C(0x00000067)
+/* Why the display flip path was poisoned.  Once poisoned, every flip and the
+ * vsync control refuse, the VidPn source is never shown again and the
+ * compositor never presents -- a black desktop with no other error anywhere.
+ * RESET is the initializer's deliberate "not ready yet"; a LATER value means a
+ * real failure overwrote it (last write wins). */
+#define AGXW_FLIP_POISON_RESET          1u
+#define AGXW_FLIP_POISON_STOP           2u
+#define AGXW_FLIP_POISON_NO_SLOT        3u
+#define AGXW_FLIP_POISON_UNCORRELATED   4u
+#define AGXW_FLIP_POISON_INCOMPAT       5u
+#define AGXW_FLIP_POISON_NOT_COMPLETED  6u
+#define AGXW_FLIP_POISON_OTHER          9u
+
+
+/* DXGK_SETVIDPNSOURCEADDRESS_FLAGS this driver will act on: ModeChange,
+ * FlipImmediate, FlipOnNextVSync, SharedPrimaryTransition,
+ * IndependentFlipExclusive -- and, from WDDM 2.1, MoveFlip (0x80).
+ *
+ * MoveFlip had no bit at all below 2.1, so raising the pin made a flag the OS
+ * may now set arrive at a path that refuses every unrecognised bit.  Leaving
+ * it out would fail those presents with AGXW_SET_ADDRESS_FLAGS, and a failed
+ * present here is a black desktop with no other error -- the exact regression
+ * shape this file already documents.  Acting on it is also correct rather than
+ * merely safe: MoveFlip says the content is unchanged and only its address or
+ * position moved, and the only thing this driver's flip does is re-point DCP
+ * at the supplied PrimaryAddress.  There is a single full-screen plane whose
+ * position cannot vary, so "move" and "flip" are the same operation here. */
+#define AGXW_DISPLAY_FLIP_FLAG_MASK UINT32_C(0x000000e7)
 #define AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS 200u
 #define AGXW_DISPLAY_FLIP_DRAIN_MS 1
 #define AGXW_DISPLAY_PUBLICATION_CLOSED ((LONG)0x80000000u)
@@ -230,6 +257,8 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange64(
         &Adapter->DisplayFlipCompletedGeneration, 0);
     (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
+                              (LONG)AGXW_FLIP_POISON_RESET);
     (VOID)InterlockedExchange(&Adapter->DisplayFlipLastStatus,
                               (LONG)STATUS_DEVICE_NOT_READY);
     (VOID)InterlockedExchange(&Adapter->DisplayGetOrMapAttemptCount, 0);
@@ -293,7 +322,7 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
          * failure to negotiate exact v3 retirement is fatal. */
         (VOID)InterlockedExchange(
             &Adapter->DisplayScanoutMode,
-            AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU);
+            AGXW_DISPLAY_SCANOUT_UNAVAILABLE);
         goto OpenPublication;
     }
 
@@ -373,7 +402,7 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         Adapter->DisplayScanoutCaps = observed_caps;
         (VOID)InterlockedExchange(
             &Adapter->DisplayScanoutMode,
-            AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU);
+            AGXW_DISPLAY_SCANOUT_UNAVAILABLE);
         goto OpenPublication;
     }
     if ((Adapter->DisplayScanoutCaps.completion_source !=
@@ -483,6 +512,8 @@ NTSTATUS AgxwQuiesceDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
         &Adapter->DisplayFlipPublicationGate,
         AGXW_DISPLAY_PUBLICATION_CLOSED);
     (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
+    (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
+                              (LONG)AGXW_FLIP_POISON_STOP);
     for (attempt = 0u; attempt < AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS;
          attempt++) {
         if ((InterlockedCompareExchange(
@@ -656,59 +687,56 @@ VOID AgxwFinalizeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 }
 
 _Use_decl_annotations_
-NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer(
-    PAGXW_ADAPTER Adapter,
-    const AGXW_DISPLAY_ALLOCATION_VIEW *View,
-    PHYSICAL_ADDRESS PrimaryAddress)
+/*
+ * Is DCP currently scanning THIS allocation's own pages?
+ *
+ * When it is, the full-frame copy into Adapter->Display.FrameBuffer.base is
+ * pure waste: that framebuffer is the inherited boot buffer, and
+ * AppleDisplayPresentScanoutV3 re-pointed DCP at the mapped surface's IOVA the
+ * moment the first MapScanout succeeded.  Measured: one MapScanout followed by
+ * 56 cache hits (get_or_map stage CACHE_HIT / STATUS_SUCCESS), while
+ * DISPLAY_COMPAT_COPY still ran 71 times at 23,756,544 bytes each -- 1.7 GB of
+ * memcpy per twenty seconds painting a buffer nothing displays.  It also tears
+ * by construction, because it writes with no vblank fence.
+ *
+ * Answering TRUE requires positive evidence, not the absence of failure: the
+ * scanout mode must be DIRECT_V3, the flip path must not be poisoned, and some
+ * live surface must name this exact allocation.  Anything else -- a poisoned
+ * flip, a mode set, a power transition, an allocation we never mapped --
+ * answers FALSE and the copy runs, so the fallback is automatic and no stale
+ * frame can outlive one present.
+ */
+BOOLEAN AgxwDisplayScanoutIsLiveForAllocation(
+    PAGXW_ADAPTER Adapter, HANDLE Allocation)
 {
-    uint64_t required;
-    NTSTATUS status = STATUS_SUCCESS;
+    ULONG index;
+    ULONG disable = 0;
 
-    if (Adapter == NULL || View == NULL || View->Allocation == NULL ||
-        PrimaryAddress.QuadPart < 0 ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    KeEnterCriticalRegion();
-    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-    ExAcquireFastMutex(&Adapter->Display.DcpRuntimeLock);
-    if (Adapter->Stopping || !Adapter->DisplayStarted ||
-        !Adapter->Display.Started || Adapter->Display.FrameBuffer.base == NULL ||
-        Adapter->Display.FrameBuffer.width != View->Width ||
-        Adapter->Display.FrameBuffer.height != View->Height ||
-        (View->Format != D3DDDIFMT_A8R8G8B8 &&
-         View->Format != D3DDDIFMT_X8R8G8B8)) {
-        /* X8R8G8B8 and A8R8G8B8 are byte-identical BGRA for a scanout blit;
-         * accept both so a DMM-canonicalized X8R8G8B8 primary (see the widened
-         * AppleDisplaySourceModeMatches) is copied instead of freezing the
-         * display. */
-        status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
-        goto Exit;
-    }
-    required = (uint64_t)Adapter->Display.FrameBuffer.stride *
-               Adapter->Display.FrameBuffer.height;
-    if (required == 0u || required > View->Size ||
-        required > (uint64_t)MAXULONG_PTR) {
-        status = STATUS_INVALID_BUFFER_SIZE;
-        goto Exit;
-    }
-    if (!AgxwCopyApertureAllocationToBufferLocked(
-            Adapter, View->Allocation,
-            (uint64_t)PrimaryAddress.QuadPart,
-            Adapter->Display.FrameBuffer.base, (SIZE_T)required)) {
-        status = (NTSTATUS)InterlockedCompareExchange(
-            &Adapter->DisplayCompatibilityCopyLastStatus, 0, 0);
-        if (NT_SUCCESS(status) || status == STATUS_PENDING)
-            status = STATUS_DEVICE_NOT_READY;
-        goto Exit;
-    }
+    if (Adapter == NULL || Allocation == NULL)
+        return FALSE;
+    if (InterlockedCompareExchange(&Adapter->DisplayScanoutMode, 0, 0) !=
+        AGXW_DISPLAY_SCANOUT_DIRECT_V3)
+        return FALSE;
+    if (InterlockedCompareExchange(&Adapter->DisplayFlipPoisoned, 0, 0) != 0)
+        return FALSE;
+    /* Hard kill switch, same shape as AgxwSuppressVsync: set to 1 to restore
+     * the unconditional copy without redeploying a driver.  Read from the
+     * PASSIVE_LEVEL snapshot -- this path runs per present. */
+    disable = (ULONG)InterlockedCompareExchange(
+        &Adapter->TunableDisableCopyElision, 0, 0);
+    if (disable != 0u)
+        return FALSE;
+    for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
+        const AGXW_DISPLAY_SCANOUT_SURFACE *surface =
+            &Adapter->DisplayScanoutSurfaces[index];
 
-Exit:
-    ExReleaseFastMutex(&Adapter->Display.DcpRuntimeLock);
-    ExReleasePushLockExclusive(&Adapter->DeviceLock);
-    KeLeaveCriticalRegion();
-    return status;
+        if (surface->InUse && !surface->CleanupOnly &&
+            surface->Allocation == Allocation)
+            return TRUE;
+    }
+    return FALSE;
 }
+
 
 typedef struct _AGXW_DISPLAY_VSYNC_NOTIFY {
     PAGXW_ADAPTER Adapter;
@@ -733,6 +761,56 @@ static BOOLEAN AgxwDisplayNotifyVsyncSynchronized(_In_ PVOID Context)
     return TRUE;
 }
 
+/* Refresh a fallback-backed scanout surface from the primary, on vsync.
+ *
+ * A section-backed primary cannot be scanned out directly, so the driver
+ * substitutes its own 16 KiB-contiguous pages and copies the primary into them
+ * at map time.  That copy is refreshed only on a flip cache-hit, and the
+ * design assumed blts would drive those flips (AgxwDisplayQueueFlipForBlt).
+ *
+ * Measured 2026-08-19 on a live desktop: no blt ever arrives.  CDD_PRESENT
+ * entry=0 and FLIP_PRESENT entry=0, so DxgkDdiPresent is never entered at all,
+ * while SCANOUT_BACKING reports fallback_backed=1 resync=0.  The panel is
+ * frozen on whatever the primary held at map time, which is black, and stays
+ * there no matter what the desktop draws.  DWM, explorer and ordinary GUI apps
+ * all run, the source is visible, and vsync ticks at 60 Hz.
+ *
+ * Driving the same re-present from vsync closes it without inventing a new
+ * scanout path: the flip worker calls AgxwDisplayGetOrMapSurface, hits the
+ * surface cache, and the cache-hit branch already performs exactly this
+ * refresh before re-presenting.
+ *
+ * The copy is 23.7 MB, so doing it every vsync would cost about 1.4 GB/s of
+ * memcpy.  Divide it down instead.  This is a correctness floor, not the final
+ * design: a primary the panel can scan out directly needs no copy at all.
+ */
+#define AGXW_DISPLAY_RESYNC_VSYNC_DIVISOR 6u /* ~10 Hz at 60 Hz vsync */
+
+static VOID AgxwDisplayResyncFallbackScanout(PAGXW_ADAPTER Adapter)
+{
+    HANDLE allocation;
+    PHYSICAL_ADDRESS address;
+    LONG64 count;
+
+    if (InterlockedCompareExchange(
+            &Adapter->DisplayScanoutFallbackBacked, 0, 0) == 0)
+        return;
+    count = InterlockedCompareExchange64(
+        &Adapter->DisplayVsyncCallbackCount, 0, 0);
+    if ((count % (LONG64)AGXW_DISPLAY_RESYNC_VSYNC_DIVISOR) != 0)
+        return;
+    allocation = (HANDLE)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&Adapter->DisplayResyncAllocation, NULL, NULL);
+    if (allocation == NULL)
+        return;
+    address.QuadPart = InterlockedCompareExchange64(
+        &Adapter->DisplayFlipDisplayedAddress, 0, 0);
+    if (address.QuadPart == 0)
+        return;
+    (VOID)InterlockedIncrement(&Adapter->DisplayResyncFlipQueuedCount);
+    (VOID)AgxwDisplayQueueFlipForBlt(Adapter, allocation, address);
+}
+
 static VOID AgxwDisplayVsyncTimerCallback(
     _In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
 {
@@ -746,6 +824,7 @@ static VOID AgxwDisplayVsyncTimerCallback(
         return;
     }
     (VOID)InterlockedIncrement64(&adapter->DisplayVsyncCallbackCount);
+    AgxwDisplayResyncFallbackScanout(adapter);
     if (InterlockedCompareExchange(
             &adapter->DisplayVsyncEnabled, 0, 0) == 0 ||
         InterlockedCompareExchange(
@@ -783,6 +862,47 @@ NTSTATUS AgxwControlDisplayVsync(
     BOOLEAN EnableInterrupt)
 {
     LONG period100ns;
+    ULONG suppress = 0;
+
+    /*
+     * Stability experiment knob: AgxwSuppressVsync=1 refuses to arm the VSync
+     * timer.
+     *
+     * A GPU-active session ends in IRQL_UNEXPECTED_VALUE (0xC8, all parameters
+     * zero) and does so SOONER the more display work runs -- measured 45s with
+     * a compositing desktop against 80-120s without. The only thing on the
+     * display path with a fixed high rate is this timer: 1209 notifications in
+     * roughly twenty seconds (60Hz, period_100ns=166667), each one raising to
+     * DIRQL through DxgkCbSynchronizeExecution to call DxgkCbNotifyInterrupt.
+     * That is the load-bearing candidate, and this knob is how the experiment
+     * gets run without disturbing anything else.
+     *
+     * Suppressing it stalls a compositor that waits on vblank, so it is a
+     * diagnostic, not a fix, and it defaults to off.
+     */
+    /* DxgkDdiControlInterrupt runs at DISPATCH_LEVEL; the snapshot is what
+     * makes this knob legal to consult here at all. */
+    if (Adapter != NULL && EnableInterrupt &&
+        (suppress = (ULONG)InterlockedCompareExchange(
+             &Adapter->TunableSuppressVsync, 0, 0)) != 0u) {
+        (VOID)InterlockedExchange(&Adapter->DisplayVsyncEnabled, 0);
+        /*
+         * CANCEL, do not merely decline to arm.  ExSetTimer below creates a
+         * PERIODIC timer, which keeps firing until ExCancelTimer regardless of
+         * DisplayVsyncEnabled, so refusing a later enable did nothing once
+         * anything had armed it: measured 2026-08-18 with the knob set, the
+         * timer's own callback counter (DisplayVsyncCallbackCount, bumped in
+         * AgxwDisplayVsyncTimerCallback) kept climbing 0x360 -> 0x5e9.
+         *
+         * The knob was therefore a no-op, and every earlier result attributed
+         * to it -- including "45s compositing vs 80-120s idle" -- was measured
+         * with the timer still running and has to be re-taken.
+         */
+        if (Adapter->DisplayVsyncTimer != NULL) {
+            (VOID)ExCancelTimer(Adapter->DisplayVsyncTimer, NULL);
+        }
+        return STATUS_SUCCESS;
+    }
 
     if (Adapter == NULL ||
         InterruptType != DXGK_INTERRUPT_CRTC_VSYNC) {
@@ -930,6 +1050,8 @@ static VOID AgxwDisplayPresentCompletion(
     if (slot == NULL) {
         (VOID)InterlockedExchange(&adapter->DisplayCompletionOverflow, 1);
         (VOID)InterlockedExchange(&adapter->DisplayFlipPoisoned, 1);
+        (VOID)InterlockedExchange(&adapter->DisplayFlipPoisonReason,
+                                  (LONG)AGXW_FLIP_POISON_NO_SLOT);
         return;
     }
     slot->Sequence = (ULONG64)InterlockedIncrement64(
@@ -1135,8 +1257,11 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
     for (index = 0u; index < reference_count; index++) {
         surface->PhysicalPages[index] =
             surface->PhysicalReferences[index].PhysicalAddress;
-        if (surface->PhysicalReferences[index].Fallback != 0u)
+        if (surface->PhysicalReferences[index].Fallback != 0u) {
             surface->FallbackBacked = TRUE;
+            (VOID)InterlockedExchange(
+                &Adapter->DisplayScanoutFallbackBacked, 1);
+        }
     }
     (VOID)AgxwDisplayGetOrMapResult(
         Adapter, STATUS_PENDING,
@@ -1194,11 +1319,23 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             &Adapter->DisplayPendingPresent.InUse, 0, 0) == 0 ||
         Adapter->DisplayPendingPresent.SwapId !=
             slot->Completion.swap_id) {
-        /* An uncorrelated terminal event must never release any surface. */
-        (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
-        (VOID)InterlockedExchange(
-            &Adapter->DisplayFlipLastStatus,
-            (LONG)STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE);
+        /* An uncorrelated terminal event must never release any surface --
+         * but it must not kill the display either.
+         *
+         * DCP delivers completions this driver did not originate: swaps issued
+         * before takeover (the boot spinner), and late or duplicate terminal
+         * events for a present already retired. Poisoning here was fatal and
+         * silent: once poisoned every flip and the vsync control refuse, the
+         * VidPn source is never shown again, and the compositor therefore
+         * never presents at all -- a black desktop with no error reported
+         * anywhere else. Measured: two completions correlated, the third did
+         * not, and the desktop never came back (FLIP_POISON reason=4 with
+         * DISPLAY_FLIP stuck at generation 2).
+         *
+         * Dropping the event is the conservative action: no surface is
+         * released and no state advances, so a genuinely broken stream still
+         * shows up as a stalled flip generation instead of a dead adapter. */
+        (VOID)InterlockedIncrement(&Adapter->DisplayUncorrelatedCompletions);
     } else if (slot->Completion.status ==
                APPLE_DISPLAY_PRESENT_COMPLETED) {
         LONG64 completedGeneration = InterlockedCompareExchange64(
@@ -1223,8 +1360,6 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
                       sizeof(Adapter->DisplayPendingPresent));
     } else if (slot->Completion.status ==
                APPLE_DISPLAY_PRESENT_ABANDONED) {
-        PAGXW_DISPLAY_SCANOUT_SURFACE surface =
-            Adapter->DisplayPendingPresent.Surface;
         AGXW_DISPLAY_ALLOCATION_VIEW compatibilityView;
         NTSTATUS compatibilityStatus;
 
@@ -1239,21 +1374,13 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
          * reference.  Do not synthesize a display-protocol completion; only
          * the successful bounded copy may advance the logical CRTC. */
         RtlZeroMemory(&compatibilityView, sizeof(compatibilityView));
-        if (surface == NULL || !surface->InUse || surface->CleanupOnly ||
-            surface->Allocation == NULL ||
-            surface->PrimaryAddress.QuadPart !=
-                Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart) {
-            compatibilityStatus = STATUS_INVALID_DEVICE_STATE;
-        } else {
-            compatibilityView.Allocation = surface->Allocation;
-            compatibilityView.Size = surface->Size;
-            compatibilityView.Width = surface->Width;
-            compatibilityView.Height = surface->Height;
-            compatibilityView.Format = surface->Format;
-            compatibilityStatus = AgxwCopyDisplayAllocationToFrameBuffer(
-                Adapter, &compatibilityView,
-                Adapter->DisplayPendingPresent.PrimaryAddress);
-        }
+        /* There is no CPU fallback any more.  Finishing a firmware-rejected
+         * swap by hand meant writing a full frame into the inherited
+         * framebuffer while DCP scanned something else, which advanced the
+         * logical CRTC on a frame the panel never showed.  A rejected swap is
+         * a failed swap; report it as one. */
+        compatibilityStatus = STATUS_INVALID_DEVICE_STATE;
+        (VOID)InterlockedIncrement(&Adapter->DisplayCompatCopySkippedCount);
         if (NT_SUCCESS(compatibilityStatus)) {
             LONG64 completedGeneration = InterlockedCompareExchange64(
                 &Adapter->DisplayFlipCompletedGeneration, 0, 0);
@@ -1271,6 +1398,8 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
                 &Adapter->DisplayFlipLastStatus, (LONG)STATUS_SUCCESS);
         } else {
             (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
+            (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
+                                      (LONG)AGXW_FLIP_POISON_INCOMPAT);
             (VOID)InterlockedExchange(
                 &Adapter->DisplayFlipLastStatus,
                 (LONG)compatibilityStatus);
@@ -1281,6 +1410,8 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
                       sizeof(Adapter->DisplayPendingPresent));
     } else {
         (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
+        (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
+                                  (LONG)AGXW_FLIP_POISON_NOT_COMPLETED);
         (VOID)InterlockedExchange(
             &Adapter->DisplayFlipLastStatus,
             (LONG)STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE);
@@ -1431,17 +1562,13 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
 
         if (InterlockedCompareExchange(
                 &adapter->DisplayScanoutMode, 0, 0) ==
-            AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU) {
-            status = AgxwCopyDisplayAllocationToFrameBuffer(
-                adapter, &view, address);
-            if (NT_SUCCESS(status)) {
-                (VOID)InterlockedExchange64(
-                    &adapter->DisplayFlipCompletedGeneration,
-                    (LONG64)generation);
-                (VOID)InterlockedExchange64(
-                    &adapter->DisplayFlipDisplayedAddress,
-                    address.QuadPart);
-            }
+            AGXW_DISPLAY_SCANOUT_UNAVAILABLE) {
+            /* DIAGNOSTIC_CPU was the full-frame CPU copy, and that is gone.
+             * Refuse rather than silently presenting nothing: a mode that
+             * cannot put a pixel on the panel must not report success. */
+            status = STATUS_NOT_SUPPORTED;
+            (VOID)InterlockedIncrement(
+                &adapter->DisplayCompatCopySkippedCount);
         } else {
             PAGXW_DISPLAY_SCANOUT_SURFACE surface = NULL;
             uint32_t swap_id = 0u;
@@ -1496,6 +1623,16 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                         (VOID)InterlockedExchange64(
                             &adapter->DisplayFlipDisplayedAddress,
                             address.QuadPart);
+                        /* Remember what is on the panel so the vsync resync
+                         * can re-present the same allocation without walking
+                         * the surface cache at DISPATCH_LEVEL. */
+                        (VOID)InterlockedExchangePointer(
+                            (PVOID volatile *)
+                                &adapter->DisplayResyncAllocation,
+                            adapter->DisplayPendingPresent.Surface != NULL
+                                ? adapter->DisplayPendingPresent.Surface
+                                      ->Allocation
+                                : NULL);
                         (VOID)InterlockedExchange(
                             &adapter->DisplayPendingPresent.InUse, 0);
                         RtlZeroMemory(&adapter->DisplayPendingPresent,
@@ -1517,26 +1654,14 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                      * intentionally keeps the child in D3, publish this one
                      * generation through the inherited framebuffer so the
                      * synchronized CRTC stream truthfully advances instead
-                     * of timing out.  This is a bounded full-primary copy; it
-                     * does not power the panel or consume the deferred direct
-                     * present.  Child D0 must still retry the same slot so
-                     * later CDD writes are scanned directly even if no new
-                     * SetAddress arrives. */
+                     * of timing out -- but publishing it cost a full-frame CPU
+                     * copy into a buffer the panel was not scanning, so the
+                     * generation is simply left unadvanced now.  Child D0 must
+                     * still retry the same slot so later CDD writes are
+                     * scanned directly even if no new SetAddress arrives. */
                     if (completedGeneration < (LONG64)generation) {
-                        AGXW_DISPLAY_ALLOCATION_VIEW compatibilityView =
-                            slot->View;
-                        NTSTATUS compatibilityStatus =
-                            AgxwCopyDisplayAllocationToFrameBuffer(
-                                adapter, &compatibilityView, address);
-
-                        if (NT_SUCCESS(compatibilityStatus)) {
-                            (VOID)InterlockedExchange64(
-                                &adapter->DisplayFlipCompletedGeneration,
-                                (LONG64)generation);
-                            (VOID)InterlockedExchange64(
-                                &adapter->DisplayFlipDisplayedAddress,
-                                address.QuadPart);
-                        }
+                        (VOID)InterlockedIncrement(
+                            &adapter->DisplayCompatCopySkippedCount);
                     }
                     deferred = TRUE;
                 }
@@ -1544,6 +1669,25 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         }
         (VOID)InterlockedExchange(
             &adapter->DisplayFlipLastStatus, (LONG)status);
+        /* A slot just freed.  If a blt-driven re-present was dropped because
+         * the queue was full, deliver it now -- otherwise an idle desktop
+         * keeps whatever frame happened to win the last slot. */
+        {
+            HANDLE pending = (HANDLE)InterlockedExchangePointer(
+                (PVOID volatile *)&adapter->DisplayBltFlipPendingAllocation,
+                NULL);
+
+            if (pending != NULL) {
+                PHYSICAL_ADDRESS pending_address;
+
+                pending_address.QuadPart = InterlockedCompareExchange64(
+                    &adapter->DisplayBltFlipPendingAddress, 0, 0);
+                (VOID)InterlockedIncrement(
+                    &adapter->DisplayBltFlipRequeueCount);
+                (void)AgxwDisplayQueueFlipForBlt(
+                    adapter, pending, pending_address);
+            }
+        }
         if (deferred) {
             /* DEFERRED_OCCLUDED is invisible to the ordinary queue helper,
              * but a later SetAddress is still runnable and needs its own
@@ -1666,6 +1810,8 @@ NTSTATUS AgxwEndDisplayPowerWakeTransition(
              * not reopen its gate or run against a mutable/tearing-down slot
              * set after physical D0. */
             (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
+            (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
+                                      (LONG)AGXW_FLIP_POISON_OTHER);
             (VOID)InterlockedExchange(
                 &Adapter->DisplayPowerWakeTransition, 0);
             KeMemoryBarrier();
@@ -1693,6 +1839,8 @@ NTSTATUS AgxwEndDisplayPowerWakeTransition(
              * physically powered panel remains fail-closed rather than
              * presenting from an unstable newest-generation snapshot. */
             (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
+            (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
+                                      (LONG)AGXW_FLIP_POISON_OTHER);
             (VOID)InterlockedExchange(
                 &Adapter->DisplayPowerWakeTransition, 0);
             KeMemoryBarrier();
@@ -1725,6 +1873,8 @@ NTSTATUS AgxwEndDisplayPowerWakeTransition(
                 AGXW_DISPLAY_PUBLICATION_CLOSED) !=
             AGXW_DISPLAY_PUBLICATION_CLOSED) {
             (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
+            (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
+                                      (LONG)AGXW_FLIP_POISON_OTHER);
             (VOID)InterlockedExchange(
                 &Adapter->DisplayPowerWakeTransition, 0);
             return STATUS_DEVICE_BUSY;
@@ -1826,6 +1976,29 @@ static VOID AgxwTraceSetAddressEntry(
                                   &Adapter->DisplayFlipPoisoned, 0, 0) != 0 ? 1 : 0);
     (VOID)InterlockedExchange(
         &Adapter->SetAddressTrace.SetAddressAllocationReferenced, 0);
+    {
+        ULONG width = 0u, height = 0u, format = 0u, shadow_pages = 0u;
+        ULONG64 size = 0u;
+
+        AgxwAllocationIdentity(
+            Adapter, Args != NULL ? Args->hAllocation : NULL,
+            &width, &height, &format, &size, &shadow_pages);
+        (VOID)InterlockedExchange(
+            &Adapter->FlipAllocWidth, (LONG)width);
+        (VOID)InterlockedExchange(
+            &Adapter->FlipAllocHeight, (LONG)height);
+        (VOID)InterlockedExchange(
+            &Adapter->FlipAllocFormat, (LONG)format);
+        (VOID)InterlockedExchange(
+            &Adapter->FlipAllocSizeLow,
+            (LONG)(UINT32)size);
+        (VOID)InterlockedExchange(
+            &Adapter->FlipAllocSizeHigh,
+            (LONG)(UINT32)(size >> 32));
+        (VOID)InterlockedExchange(
+            &Adapter->FlipAllocShadowPages,
+            (LONG)shadow_pages);
+    }
 }
 
 static NTSTATUS AgxwTraceSetAddressResult(
@@ -1845,6 +2018,398 @@ static NTSTATUS AgxwTraceSetAddressResult(
 }
 
 _Use_decl_annotations_
+/* -------------------------------------------------------------------------
+ * Multi-plane overlay -- the minimum that makes DWM flip instead of blt.
+ *
+ * DWM builds a BLT-model swapchain on this adapter (measured: three back
+ * buffers created with pPrimaryDesc == NULL plus a separate primary,
+ * pfnRotateResourceIdentities never called once, DXGI DDI SetDisplayMode used,
+ * and every present arriving as DxgkDdiPresent Blt -- CDD_PRESENT blt=69 with
+ * FLIP_PRESENT entry=0).  That happens even though the adapter already reports
+ * SupportDirectFlip, FlipCaps.FlipIndependent and DdiPresentForIFlip, and the
+ * runtime never once calls the UMD's CheckDirectFlipSupport -- so the refusal
+ * is made above the user-mode driver, from adapter capability alone.  The one
+ * capability still missing is multi-plane overlay, which is the path modern
+ * DWM uses to put its composition surface on screen.
+ *
+ * This is deliberately the SMALLEST honest MPO: exactly one RGB plane (DWM's
+ * own primary), no scaling, no rotation, no YUV, no post-composition.  Anything
+ * else is refused, so the runtime can only ever hand us the one configuration
+ * the DCP scanout path already implements -- pointing the panel at a different
+ * allocation, which is precisely what DxgkDdiSetVidPnSourceAddress does today.
+ * The flip itself therefore reuses that exact queue rather than adding a second
+ * scanout mechanism.
+ * ------------------------------------------------------------------------- */
+
+/* MPO3 -- the WDDM 2.1 revision of the pair above.  DRIVER_INITIALIZATION_DATA
+ * only has members to hold these from _WDDM2_1 onwards, which is the whole
+ * reason AGXW_DDI_INTERFACE_VERSION is 0x6003 and not 0x5023. */
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+/* DxgkDdiGetMultiPlaneOverlayCaps is 2.2, not 2.1: at 0x6003 dxgkrnl learns
+ * the same facts from DXGK_DRIVERCAPS::SupportMultiPlaneOverlay plus the
+ * per-configuration answers CheckMultiPlaneOverlaySupport3 gives below. */
+NTSTATUS AgxwGetMultiPlaneOverlayCaps(
+    const HANDLE hAdapter,
+    DXGKARG_GETMULTIPLANEOVERLAYCAPS *Caps)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+
+    if (adapter == NULL || Caps == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (Caps->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
+        return STATUS_INVALID_PARAMETER;
+    (VOID)InterlockedIncrement(&adapter->MpoCapsQueryCount);
+    /* One plane, and that plane IS the DWM primary.  Claiming more would
+     * invite a composition this driver cannot honour: DCP scanout retargets
+     * which allocation the panel reads, it does not blend or scale planes. */
+    Caps->MaxPlanes = 1;
+    Caps->MaxRGBPlanes = 1;
+    Caps->MaxYUVPlanes = 0;
+    Caps->OverlayCaps.Value = 0;
+    /* DxgkDdiSetVidPnSourceAddress programs DCP the moment it is called, which
+     * is exactly an immediate flip. Rotation, mirroring, filtering and stretch
+     * are blender capabilities this path does not provide. */
+    Caps->OverlayCaps.Immediate = 1;
+    Caps->MaxStretchFactor = 1.0f;
+    Caps->MaxShrinkFactor = 1.0f;
+    return STATUS_SUCCESS;
+}
+
+/* Post-composition is rotation/stretch applied to the composed result.  The
+ * DCP scanout path retargets which allocation the panel reads and does nothing
+ * else, so the only honest factors are 1.0 in both directions -- which is what
+ * "no post-composition" is spelled as here, because the DDI has no boolean. */
+NTSTATUS AgxwGetPostCompositionCaps(
+    CONST HANDLE hAdapter,
+    DXGKARG_GETPOSTCOMPOSITIONCAPS *Caps)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+
+    if (adapter == NULL || Caps == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (Caps->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID)
+        return STATUS_INVALID_PARAMETER;
+    Caps->MaxStretchFactor = 1.0f;
+    Caps->MaxShrinkFactor = 1.0f;
+    return STATUS_SUCCESS;
+}
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
+
+NTSTATUS AgxwCheckMultiPlaneOverlaySupport3(
+    const HANDLE hAdapter,
+    DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *Check)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane;
+
+    if (adapter == NULL || Check == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Check->Supported = FALSE;
+    RtlZeroMemory(&Check->ReturnInfo, sizeof(Check->ReturnInfo));
+    (VOID)InterlockedIncrement(&adapter->MpoCheckCount);
+    if (Check->PlaneCount != 1u || Check->ppPlanes == NULL ||
+        Check->ppPlanes[0] == NULL) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 1);
+        return STATUS_SUCCESS;
+    }
+    /* Post-composition is rotation/scaling of the composed result. Refuse it
+     * rather than ignoring it: a wrong answer here reaches the user as a
+     * rotated or stretched desktop, not as an error. */
+    if (Check->PostCompositionCount != 0u) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 2);
+        return STATUS_SUCCESS;
+    }
+    plane = Check->ppPlanes[0];
+    if (plane->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
+        plane->LayerIndex != 0u) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+        return STATUS_SUCCESS;
+    }
+    Check->Supported = TRUE;
+    (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 0);
+    (VOID)InterlockedIncrement(&adapter->MpoCheckSupportedCount);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3(
+    const HANDLE hAdapter,
+    DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    const DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane;
+    const DXGK_PRIMARYCONTEXTDATA *context;
+    DXGKARG_SETVIDPNSOURCEADDRESS legacy;
+
+    if (adapter == NULL || Args == NULL)
+        return STATUS_INVALID_PARAMETER;
+    (VOID)InterlockedIncrement(&adapter->MpoSetAddressCount);
+    /* PrePresentNeeded is an OUT bit that asks dxgkrnl to call back before the
+     * present.  Nothing here needs one, and the caller's structure is not
+     * guaranteed zeroed, so state it rather than inherit it. */
+    Args->OutputFlags.Value = 0u;
+    if (Args->PlaneCount != 1u || Args->ppPlanes == NULL ||
+        Args->ppPlanes[0] == NULL)
+        return STATUS_INVALID_PARAMETER;
+    /* CheckMultiPlaneOverlaySupport3 refuses every configuration that carries
+     * post-composition, so receiving one means the OS is presenting something
+     * it was told this driver cannot do.  Refuse instead of ignoring: post
+     * composition is rotation and stretch of the composed result, and silently
+     * dropping it puts an unrotated, unscaled desktop on the panel -- a wrong
+     * picture the user sees, not an error anyone can find. */
+    if (Args->pPostComposition != NULL)
+        return STATUS_INVALID_PARAMETER;
+    plane = Args->ppPlanes[0];
+    if (plane->ContextCount == 0u || plane->ppContextData == NULL ||
+        plane->ppContextData[0] == NULL)
+        return STATUS_INVALID_PARAMETER;
+    context = plane->ppContextData[0];
+
+    /* Reuse the one scanout mechanism this driver has.  An MPO plane names the
+     * same two things the legacy DDI does -- an allocation and the address the
+     * panel should read -- so translate rather than duplicate: every fix to the
+     * flip queue, the occlusion deferral and the DCP handshake then applies to
+     * both entry points automatically. */
+    RtlZeroMemory(&legacy, sizeof(legacy));
+    legacy.VidPnSourceId = Args->VidPnSourceId;
+    legacy.PrimaryAddress = context->SegmentAddress;
+    legacy.hAllocation = context->hAllocation;
+    legacy.PrimarySegment = context->SegmentId;
+    legacy.Duration = Args->Duration;
+    return AgxwSetVidPnSourceAddress(hAdapter, &legacy);
+}
+
+/* Called once per MPO present after every plane has been programmed, so that a
+ * driver whose planes latch together can perform the single commit that makes
+ * the frame visible.  There is nothing to commit here: this driver programs
+ * exactly one plane and SetVidPnSourceAddressWithMultiPlaneOverlay3 above has
+ * already queued the flip and kicked the completion DPC by the time dxgkrnl
+ * gets here, so a second write would re-arm a flip that is already in flight.
+ *
+ * Answering STATUS_SUCCESS rather than STATUS_NOT_IMPLEMENTED matters: this is
+ * on the present path, and a failure here is reported as a failed present even
+ * though the frame did in fact reach the panel.  The counters exist because
+ * "SetAddress3 entered but PostPresent never did" is the specific signature of
+ * dxgkrnl abandoning a flip after the driver accepted it, which is otherwise
+ * indistinguishable from DWM never presenting at all. */
+NTSTATUS AgxwPostMultiPlaneOverlayPresent(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_POSTMULTIPLANEOVERLAYPRESENT *PostPresent)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+
+    if (adapter == NULL || PostPresent == NULL)
+        return STATUS_INVALID_PARAMETER;
+    (VOID)InterlockedIncrement(&adapter->MpoPostPresentCount);
+    /* One panel, one plane. A present naming any other target or layer did not
+     * come from the configuration CheckMultiPlaneOverlaySupport3 accepted, so
+     * record it instead of silently treating it as ours. */
+    if (PostPresent->VidPnTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID ||
+        PostPresent->LayerIndex != 0u) {
+        (VOID)InterlockedIncrement(&adapter->MpoPostPresentRejectCount);
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ControlModeBehavior lets the OS ask for two mode-enumeration policies:
+ * PrioritizeHDR (rank HDR-capable modes first) and ColorimetricControl (let
+ * the OS drive the wire colorimetry rather than the driver).  This driver
+ * exposes neither: the mode list comes from the panel's fixed timing set and
+ * colorimetry is owned end-to-end by DCP, which we do not reprogram.
+ *
+ * The contract is that Satisfied and NotSatisfied together account for every
+ * requested bit, so the honest answer is Satisfied = 0 and NotSatisfied =
+ * Request.  Reporting a request as satisfied when nothing changed would make
+ * the OS enumerate modes expecting an HDR-first ordering it never gets, and
+ * that surfaces to the user as a display that silently refuses HDR content
+ * rather than as an error.  STATUS_SUCCESS is still correct -- the call was
+ * serviced; the answer is simply "no". */
+NTSTATUS AgxwControlModeBehavior(
+    CONST HANDLE hAdapter,
+    DXGKARG_CONTROLMODEBEHAVIOR *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+
+    if (adapter == NULL || Args == NULL)
+        return STATUS_INVALID_PARAMETER;
+    (VOID)InterlockedIncrement(&adapter->ControlModeBehaviorCount);
+    (VOID)InterlockedExchange(&adapter->ControlModeBehaviorLastRequest,
+                              (LONG)Args->Request.Value);
+    Args->Satisfied.Value = 0u;
+    Args->NotSatisfied.Value = Args->Request.Value;
+    return STATUS_SUCCESS;
+}
+
+/* UpdateMonitorLinkInfo reports STATIC per-monitor link capabilities. The OS
+ * supplies UsageHints (its own overrides, e.g. "this target is a head-mounted
+ * display") as input and the driver fills Capabilities.
+ *
+ * Every bit in DXGK_MONITORLINKINFO_CAPABILITIES is a claim about the wire
+ * between us and the panel -- stereo, wide/high colour space -- and the link
+ * here is an internal eDP owned by DCP. This driver never programs the wire
+ * format, so it cannot honour a mode the OS would only enumerate because we
+ * claimed one of these. Leaving Capabilities exactly as the OS supplied it
+ * (which is zero) is therefore the accurate report, not a placeholder: the
+ * driver adds no capability beyond what the panel's mode list already implies.
+ * UsageHints is an input and is deliberately left untouched.
+ *
+ * The target check is not defensive noise -- with a single fixed panel there
+ * is exactly one legal target, and a call naming another one means the VidPn
+ * topology this driver reported and the one dxgkrnl is acting on have
+ * diverged, which is worth counting rather than answering. */
+NTSTATUS AgxwUpdateMonitorLinkInfo(
+    CONST HANDLE hAdapter,
+    DXGKARG_UPDATEMONITORLINKINFO *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+
+    if (adapter == NULL || Args == NULL)
+        return STATUS_INVALID_PARAMETER;
+    (VOID)InterlockedIncrement(&adapter->UpdateMonitorLinkInfoCount);
+    if (Args->VideoPresentTargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
+        (VOID)InterlockedIncrement(
+            &adapter->UpdateMonitorLinkInfoRejectCount);
+        return STATUS_INVALID_PARAMETER;
+    }
+    Args->MonitorLinkInfo.Capabilities.Value = 0u;
+    return STATUS_SUCCESS;
+}
+
+/* Re-present the primary to DCP after a blt.
+ *
+ * Under AGXW_DISPLAY_SCANOUT_DIRECT_V3 the panel reads the surface handed to
+ * PresentScanout, and for a section-backed primary that surface is
+ * driver-owned pages which only receive the primary's bytes at map time and on
+ * flip cache-hits (see the FallbackBacked branch in
+ * AgxwDisplayGetOrMapSurface).  DWM presents by BLT, which by design never
+ * changes the primary address, so dxgkrnl calls DxgkDdiSetVidPnSourceAddress
+ * exactly twice -- at mode set -- and never again.  Every executed blt after
+ * that lands in memory DCP does not read, and the panel stays frozen on the
+ * frame that was current when the surface was first mapped.  Measured across
+ * many boots: CDD_PRESENT executed=54..69 of 54..69 with DISPLAY_SCANOUT
+ * presents=2/2 and a visibly stale panel.
+ *
+ * Queueing a flip of the SAME allocation is what closes it: the flip worker
+ * calls AgxwDisplayGetOrMapSurface, which hits the surface cache, and the
+ * cache-hit path already performs exactly the refresh this needs before
+ * re-presenting.  No new scanout mechanism, and the occlusion deferral, the
+ * generation bookkeeping and the DCP completion handshake are all the ones
+ * already in use. */
+NTSTATUS AgxwDisplayQueueFlipForBlt(
+    PAGXW_ADAPTER Adapter, HANDLE Allocation,
+    PHYSICAL_ADDRESS PrimaryAddress)
+{
+    PAGXW_DISPLAY_FLIP_SLOT slot;
+    AGXW_DISPLAY_ALLOCATION_VIEW view;
+    LONG64 generation;
+
+    if (Adapter == NULL || Allocation == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (InterlockedCompareExchange(
+            &Adapter->DisplayScanoutMode, 0, 0) !=
+        AGXW_DISPLAY_SCANOUT_DIRECT_V3)
+        return STATUS_NOT_SUPPORTED;
+    if (InterlockedCompareExchange(&Adapter->DisplayFlipPoisoned, 0, 0) != 0)
+        return STATUS_DEVICE_NOT_READY;
+    /* A blt-driven re-present is an optimisation of an already-successful
+     * present: never fail the present because the queue is momentarily full,
+     * the next blt will carry the newer frame anyway. */
+    slot = AgxwDisplayReserveFlipSlot(Adapter);
+    if (slot == NULL) {
+        /*
+         * "The next blt will carry the newer frame" is true only while blts
+         * keep coming.  A desktop goes idle: the LAST blt before it settles is
+         * the one that matters, and dropping that one leaves the panel on the
+         * previous frame forever with every counter green.  Measured 34 of 59
+         * blt-driven flips dropped here.
+         *
+         * Latch the newest request instead (last writer wins -- an older
+         * pending frame is worthless once a newer one exists) and let the flip
+         * worker re-queue it as soon as a slot frees.
+         */
+        (VOID)InterlockedIncrement(&Adapter->DisplayBltFlipNoSlotCount);
+        (VOID)InterlockedExchange64(
+            &Adapter->DisplayBltFlipPendingAddress, PrimaryAddress.QuadPart);
+        (VOID)InterlockedExchangePointer(
+            (PVOID volatile *)&Adapter->DisplayBltFlipPendingAllocation,
+            Allocation);
+        return STATUS_SUCCESS;
+    }
+    RtlZeroMemory(&view, sizeof(view));
+    if (!AgxwReferenceDisplayAllocation(Adapter, Allocation, &view)) {
+        AgxwDisplayReleaseFlipSlot(slot);
+        (VOID)InterlockedIncrement(&Adapter->DisplayBltFlipRefusedCount);
+        return STATUS_SUCCESS;
+    }
+    generation = InterlockedIncrement64(&Adapter->DisplayFlipGeneration);
+    if (generation <= 0) {
+        (VOID)InterlockedExchange64(&Adapter->DisplayFlipGeneration, 1);
+        generation = 1;
+    }
+    slot->View = view;
+    slot->PrimaryAddress = PrimaryAddress;
+    slot->Generation = (ULONG64)generation;
+    KeMemoryBarrier();
+    (VOID)InterlockedExchange(&slot->Ready, 1);
+    (VOID)InterlockedIncrement(&Adapter->DisplayBltFlipQueuedCount);
+    (void)AgxwCompletionQueueDpc(Adapter);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AgxwCheckMultiPlaneOverlaySupport2(
+    const HANDLE hAdapter,
+    DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT2 *Check)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE *plane;
+
+    if (adapter == NULL || Check == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Check->Supported = FALSE;
+    RtlZeroMemory(&Check->ReturnInfo, sizeof(Check->ReturnInfo));
+    (VOID)InterlockedIncrement(&adapter->MpoCheckCount);
+    if (Check->PlaneCount != 1u || Check->pPlanes == NULL) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 1);
+        return STATUS_SUCCESS;
+    }
+    plane = &Check->pPlanes[0];
+    if (plane->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID ||
+        plane->LayerIndex != 0u) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+        return STATUS_SUCCESS;
+    }
+    Check->Supported = TRUE;
+    (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 0);
+    (VOID)InterlockedIncrement(&adapter->MpoCheckSupportedCount);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay2(
+    const HANDLE hAdapter,
+    const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY2 *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    const DXGK_MULTIPLANE_OVERLAY_PLANE2 *plane;
+    DXGKARG_SETVIDPNSOURCEADDRESS legacy;
+
+    if (adapter == NULL || Args == NULL)
+        return STATUS_INVALID_PARAMETER;
+    (VOID)InterlockedIncrement(&adapter->MpoSetAddressCount);
+    if (Args->PlaneCount != 1u || Args->pPlanes == NULL)
+        return STATUS_INVALID_PARAMETER;
+    plane = &Args->pPlanes[0];
+    if (!plane->Enabled || plane->hAllocation == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(&legacy, sizeof(legacy));
+    legacy.VidPnSourceId = Args->VidPnSourceId;
+    legacy.PrimaryAddress = plane->AllocationAddress;
+    legacy.hAllocation = plane->hAllocation;
+    legacy.PrimarySegment = plane->AllocationSegment;
+    legacy.Duration = Args->Duration;
+    legacy.Flags = Args->Flags;
+    return AgxwSetVidPnSourceAddress(hAdapter, &legacy);
+}
+
 NTSTATUS AgxwSetVidPnSourceAddress(
     const HANDLE hAdapter,
     const DXGKARG_SETVIDPNSOURCEADDRESS *Args)

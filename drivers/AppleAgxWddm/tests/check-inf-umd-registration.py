@@ -45,7 +45,7 @@ from pathlib import Path
 NATIVE_DLL = "AuroraD3D11Triton.dll"
 WOW_DLL = "AuroraD3D11_x86.dll"
 D3D12_DLL = "d3d12agx_umd.dll"
-EXPECTED_DRIVER_VER = "08/14/2026,0.1.325.0"
+EXPECTED_DRIVER_VER = "08/19/2026,0.1.584.0"
 RENDER_BUNDLE = (
     NATIVE_DLL,
     "dxvk_d3d11.dll",

@@ -1,6 +1,6 @@
 # Apple AGX WDDM miniport
 
-WDDM 2.0 render miniport for Apple AGX GPUs (`ACPI\NTAS0024`). It compiles the
+WDDM 2.1 display+render miniport for Apple AGX GPUs (`ACPI\NTAS0024`). It compiles the
 portable AGX cores from `AppleAgxGpu` directly and adds dxgkrnl/VidMm/scheduler
 policy, Windows resource bindings, and D3DKMT integration.
 
@@ -29,9 +29,13 @@ two allocators against the same GPU.
 
 ## DDI contract
 
-The miniport pins the WDDM 2.0 interface layout and implements device/context,
-allocation, paging, GPUVA submission, bounded render translation, queue,
-completion, and capability paths. Present fails closed until a rendered shared
+The miniport pins the WDDM 2.1 interface layout (`AGXW_DDI_INTERFACE_VERSION`
+0x6003) and implements device/context, allocation, paging, GPUVA submission,
+bounded render translation, queue, completion, and capability paths. 2.1 rather
+than 2.0 because MPO3 -- the multi-plane-overlay revision modern dxgkrnl calls,
+and the one DWM needs before it will build a flip-model composition target --
+has no member in `DRIVER_INITIALIZATION_DATA` below 2.1. The memory model is
+still WDDM 2.0 GpuMmu; that is a separate axis from the DDI revision. Present fails closed until a rendered shared
 allocation can be handed to `AppleDisplay`; returning success with stale pixels
 would be incorrect.
 

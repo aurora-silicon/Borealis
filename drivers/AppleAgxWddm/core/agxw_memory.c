@@ -95,8 +95,55 @@ int agxw_create_allocation_plan(
     plan.supported_segment_set = AGXW_APERTURE_SEGMENT_SET;
     plan.cpu_visible =
         (allocation->flags & AGXW_ALLOC_NO_CPU_MAP) == 0u ? 1u : 0u;
+    /*
+     * Noncached is the SCARCE attribute, so require a reason for it.
+     *
+     * This used to be "cached if and only if the UMD set WRITEBACK", which
+     * meant every buffer Mesa did not explicitly mark writeback -- i.e. most
+     * GPU-private buffers -- landed in the noncached half.  That half is the
+     * one resource on this device that cannot grow: ARM64 forbids the cached
+     * linear-map alias a noncached system allocation would leave behind, so it
+     * is exactly the carveout and nothing more.  The cached half, by contrast,
+     * may now spill into the noncached half and beyond that into contiguous
+     * system memory.  Measured with a live desktop: noncached 44282/49152 used
+     * with 296 lease failures, while cached had spilled 52 times and the
+     * elastic path had not been needed once.
+     *
+     * Only a scanout donor architecturally REQUIRES noncached -- DCP reads
+     * those pages and the CPU must not hold them dirty, which is what
+     * AgxwMemoryAdoptDonorLocked enforces with Plan.cached != 0.  Everything
+     * else is cached, which is also the faster mapping for CPU access.
+     */
+    /* Only a SCANOUT DONOR needs the noncached carveout.
+     *
+     * AGXW_ALLOC_PRIMARY used to force noncached too, on the assumption DCP
+     * might scan the primary's own pages.  It does not: the display path runs
+     * the mirror (SCANOUT_BACKING fallback_backed=1, ADOPT latch=0), so DCP
+     * scans driver-owned donor pages and the primary is only ever the SOURCE
+     * of a copy -- which the CPU and GPU both do perfectly well cached.
+     *
+     * Charging every primary to the noncached half is what exhausted it.
+     * Measured 2026-08-18 on 0.1.533 with a live desktop: enlarging the
+     * noncached half 49152 -> 57344 pages did NOT help, because demand simply
+     * grew into it -- noncached 57334/57344 leased, TEN pages free, and five
+     * 23,789,568-byte noncached provisions failed
+     * (CREATE_ALLOCATION_FAILURE stage=6 cache_class=2).  Resizing the halves
+     * cannot fix an unbounded demand; only classifying correctly can.
+     *
+     * Cached is the right home for a primary: it is the elastic class, so it
+     * escapes to contiguous system memory when the carveout half is out
+     * (BACKING_POOL_ELASTIC), whereas noncached can never grow (ARM64 forbids
+     * the cached alias -- see WHY THE CARVEOUT EXISTS in AppleAgxWddm.h).
+     *
+     * If direct scanout ever replaces the mirror, the adopted surface must
+     * carry AGXW_ALLOC_SCANOUT_DONOR and will land noncached by this same
+     * rule; watch ADOPT latch / SCANOUT_BACKING fallback_backed before
+     * assuming a bare PRIMARY is ever scanned out. */
     plan.cached =
-        (allocation->flags & AGXW_ALLOC_WRITEBACK) != 0u ? 1u : 0u;
+        ((allocation->flags & AGXW_ALLOC_WRITEBACK) != 0u ||
+         (allocation->flags & AGXW_ALLOC_SCANOUT_DONOR) == 0u)
+            ? 1u
+            : 0u;
     /* The segment advertises Use64KBPages and the WDK-facing allocation
      * descriptor requires/recommends 64 KiB pages. DisableLargePageMapping
      * must therefore remain clear. Setting it inverted the contract and made

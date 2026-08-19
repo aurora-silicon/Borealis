@@ -4479,6 +4479,49 @@ static NTSTATUS NtasiFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
     return STATUS_SUCCESS;
 }
 
+/*
+ * Put every byte of ntoskrnl we rewrote back the way we found it.
+ *
+ * The three code hooks (GIC local, GIC line, PSCI start) exist only to steer
+ * processor bring-up. Once the deferred conversion has been ATTEMPTED --
+ * accepted or refused -- every processor has already run through them and
+ * nothing will call them again. Leaving them installed is what PatchGuard
+ * bugchecks on: modifying a kernel function is exactly the class of
+ * corruption 0x109 CRITICAL_STRUCTURE_CORRUPTION exists to catch, reported
+ * with parameter 4 = 0x108.
+ *
+ * Measured on J414s 2026-08-18: three of the last four kernel minidumps were
+ * 0x109 / p4 = 0x108, killing the session ~1-2 minutes after logon and
+ * truncating every long-running measurement on the machine. The success path
+ * below already removed the local hook; the Degrade path removed nothing, so
+ * a refused conversion left ntoskrnl permanently patched and the machine on a
+ * timer to its own bugcheck.
+ *
+ * `bcdedit /debug on` does NOT paper over this. It is already set here
+ * (with testsigning and nointegritychecks) and PatchGuard still fires -- the
+ * flag only disarms PG when a debugger is genuinely ATTACHED. Restoring the
+ * bytes is the actual fix.
+ *
+ * Each NtasiSet*Hook(FALSE) is a no-op when that hook is not installed, so
+ * this is safe to call repeatedly and safe on paths that never hooked.
+ */
+static VOID
+NtasiRestoreAllCodeHooks(PNTASI_AIC_CONTEXT Context)
+{
+    if (Context == NULL) {
+        return;
+    }
+    if (Context->PsciStartHookInstalled) {
+        (VOID)NtasiSetPsciStartHook(Context, FALSE);
+    }
+    if (Context->GicLineHookInstalled) {
+        (VOID)NtasiSetGicLineHook(Context, FALSE);
+    }
+    if (Context->GicLocalHookInstalled) {
+        (VOID)NtasiSetGicLocalHook(Context, FALSE);
+    }
+}
+
 static NTSTATUS
 NtasiTryFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
 {
@@ -4578,6 +4621,9 @@ NtasiTryFinishDeferredGicHandoff(PNTASI_AIC_CONTEXT Context)
         return Status;
     }
     NTASI_MARK(NTASI_STEP_UNHOOK_OK);
+    /* The local hook is gone; drop the line and PSCI patches too so that no
+     * rewritten ntoskrnl byte outlives processor bring-up. */
+    NtasiRestoreAllCodeHooks(Context);
     return AppleAicInitializeIoUnit(Context);
 
 Degrade:
@@ -4591,6 +4637,13 @@ Degrade:
      * which structural expectation was wrong.
      */
     NTASI_MARK(NTASI_STEP_HANDOFF_DEGRADED);
+    /*
+     * The conversion was refused and nothing was changed, so the hooks have no
+     * remaining consumer -- yet this path used to leave them installed, which
+     * is precisely the state PatchGuard kills the session for. Degrading must
+     * not also mean carrying a kernel patch forever.
+     */
+    NtasiRestoreAllCodeHooks(Context);
     return AppleAicInitializeIoUnit(Context);
 }
 

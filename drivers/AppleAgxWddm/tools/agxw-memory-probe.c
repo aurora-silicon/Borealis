@@ -662,6 +662,76 @@ paging_diagnostics:
                diagnostics.allocation_shadow_lookup_count,
                diagnostics.allocation_shadow_lookup_generation_high,
                diagnostics.allocation_shadow_lookup_generation_low);
+        if (diagnostics.version >= 52u) {
+            printf("BACKING_POOL leases=%" PRIu32 " leased_pages=%" PRIu32
+                   " high_water=%" PRIu32 " failures=%" PRIu32
+                   " cached=%" PRIu32 "/%" PRIu32 "/%" PRIu32
+                   " noncached=%" PRIu32 "/%" PRIu32 "/%" PRIu32 "\n",
+                   diagnostics.backing_pool_lease_count,
+                   diagnostics.backing_pool_leased_pages,
+                   diagnostics.backing_pool_high_water_pages,
+                   diagnostics.backing_pool_lease_failures,
+                   diagnostics.backing_pool_cached_used_pages,
+                   diagnostics.backing_pool_cached_free_pages,
+                   diagnostics.backing_pool_cached_largest_free_run,
+                   diagnostics.backing_pool_noncached_used_pages,
+                   diagnostics.backing_pool_noncached_free_pages,
+                   diagnostics.backing_pool_noncached_largest_free_run);
+        printf("ALIAS_MAP_FAIL count=%" PRIu32 " mdl_bytes=%" PRIu32
+               " mdl_offset=%" PRIu32 "\n",
+               diagnostics.alias_map_null_map_failed,
+               diagnostics.alias_map_fail_byte_count,
+               diagnostics.alias_map_fail_byte_offset);
+        printf("CDD_FB_ROW_REFUSE bad_param=%" PRIu32 " bad_address=%" PRIu32 "\n",
+               diagnostics.cdd_fallback_row_bad_param,
+               diagnostics.cdd_fallback_row_bad_address);
+        printf("ALIAS_MAP_NULL no_mdl=%" PRIu32 " slot_busy=%" PRIu32 "\n",
+               diagnostics.alias_map_null_no_mdl,
+               diagnostics.alias_map_null_slot_busy);
+        printf("BACKING_POOL_ELASTIC pages=%" PRIu32
+               " failures=%" PRIu32 " cached_spills=%" PRIu32 "\n",
+               diagnostics.backing_pool_elastic_pages,
+               diagnostics.backing_pool_elastic_failures,
+               diagnostics.backing_pool_cached_spill_count);
+            printf("CREATE_ALLOCATION_FAILURE count=%" PRIu32
+                   " stage=%" PRIu32 " status=0x%08" PRIx32
+                   " requested=0x%08" PRIx32 "%08" PRIx32
+                   " cache_class=%" PRIu32 "\n",
+                   diagnostics.create_allocation_failure_count,
+                   diagnostics.create_allocation_failure_stage,
+                   (uint32_t)diagnostics.create_allocation_failure_status,
+                   diagnostics.create_allocation_failure_requested_size_high,
+                   diagnostics.create_allocation_failure_requested_size_low,
+                   diagnostics.create_allocation_failure_cache_class);
+            printf("RECLAIM destroy_calls=%" PRIu32 " freed=%" PRIu32
+                   " deferred=%" PRIu32 " pending=%" PRIu32 " reaped=%" PRIu32
+                   "\n",
+                   diagnostics.destroy_allocation_calls,
+                   diagnostics.destroy_allocation_freed,
+                   diagnostics.destroy_allocation_deferred_count,
+                   diagnostics.destroy_allocation_pending_count,
+                   diagnostics.destroy_allocation_reaped_count);
+            printf("FLIP_POISON poisoned=%" PRIu32 " reason=%" PRIu32
+                   " (1=reset 2=stop 3=noslot 4=uncorrelated 5=incompat"
+                   " 6=not_completed)\n",
+                   diagnostics.display_flip_poisoned,
+                   diagnostics.display_flip_poison_reason);
+            printf("CREATE_ALLOC_DDI_FLAGS value=0x%08" PRIx32
+                   " resource=%" PRIu32 "\n",
+                   diagnostics.create_allocation_last_ddi_flags,
+                   diagnostics.create_allocation_last_ddi_flags & 1u);
+            printf("CDD_COPY_SOURCE byte_or=0x%02" PRIx32
+                   " nonzero_chunks=%" PRIu32 " chunks=%" PRIu32 "\n",
+                   diagnostics.cdd_copy_source_byte_or,
+                   diagnostics.cdd_copy_source_nonzero_chunks,
+                   diagnostics.cdd_copy_source_chunks);
+            printf("DESTROY_ALLOCATION busy=%" PRIu32 " deferred=%" PRIu32
+                   " pending=%" PRIu32 " reaped=%" PRIu32 "\n",
+                   diagnostics.destroy_allocation_busy_count,
+                   diagnostics.destroy_allocation_deferred_count,
+                   diagnostics.destroy_allocation_pending_count,
+                   diagnostics.destroy_allocation_reaped_count);
+        }
         printf("DISPLAY_SCANOUT mode=%" PRIu32 " caps=%" PRIu32
                " completion_source=%" PRIu32 " retirement_model=%" PRIu32
                " maps=%" PRIu32 " presents=%" PRIu32 "/%" PRIu32
@@ -1266,6 +1336,14 @@ paging_diagnostics:
                    diagnostics.render_tdr_fragment_finalize_copy_status,
                    diagnostics
                        .render_tdr_fragment_finalize_has_attachments);
+            /* -2 ERR_RANGE, -7 ERR_NOT_RETAINED. retained is how many
+             * published submission backings the capture could search, which
+             * is what separates "wrong address" from "ledger already gone". */
+            printf("SUBMIT_RENDER_TDR_TARGET work_dva=0x%08" PRIx32 "%08" PRIx32
+                   " retained=%" PRIu32 "\n",
+                   diagnostics.render_tdr_fragment_work_dva_high,
+                   diagnostics.render_tdr_fragment_work_dva_low,
+                   diagnostics.render_tdr_retained_backing_count);
             printf("SUBMIT_RENDER_TDR_WORK_TAIL offset=0x%03x",
                    AGXW_RENDER_TDR_FRAGMENT_WORK_TAIL_OFFSET);
             for (uint32_t index = 0u;
@@ -1321,6 +1399,63 @@ paging_diagnostics:
                diagnostics.submit_ddi_va_low,
                diagnostics.submit_ddi_context_high,
                diagnostics.submit_ddi_context_low);
+        printf("SUBMIT_DDI_FAIL failures=%" PRIu32
+               " first_stage=%" PRIu32 " first_status=0x%08" PRIx32
+               " last_success_entry=%" PRIu32 "\n",
+               diagnostics.submit_ddi_failure_count,
+               diagnostics.submit_ddi_first_failure_stage,
+               (uint32_t)diagnostics.submit_ddi_first_failure_status,
+               diagnostics.submit_ddi_last_success_entry);
+        printf("BLT_FLIP queued=%" PRIu32 " no_slot=%" PRIu32
+               " refused=%" PRIu32 "\n",
+               diagnostics.display_blt_flip_queued,
+               diagnostics.display_blt_flip_no_slot,
+               diagnostics.display_blt_flip_refused);
+        printf("VIDPN_VISIBILITY on=%" PRIu32 " off=%" PRIu32
+               " last=%" PRIu32 " source=%" PRIu32 "\n",
+               diagnostics.vidpn_visibility_on_count,
+               diagnostics.vidpn_visibility_off_count,
+               diagnostics.vidpn_visibility_last,
+               diagnostics.vidpn_visibility_last_source);
+        printf("MPO checks=%" PRIu32 " supported=%" PRIu32
+               " last_reject=%" PRIu32 " setaddr=%" PRIu32
+               " (1=plane_count 2=post_comp 3=source/layer)\n",
+               diagnostics.mpo_check_count,
+               diagnostics.mpo_check_supported_count,
+               diagnostics.mpo_check_last_reject,
+               diagnostics.mpo_set_address_count);
+        printf("FIRMWARE_DOWN count=%" PRIu32 " first_site=AppleAgxWddm*.c:%"
+               PRIu32 " mailbox_poisoned=%" PRIu32 " mailbox_overflow=%"
+               PRIu32 "\n",
+               diagnostics.firmware_down_count,
+               diagnostics.firmware_down_first_site,
+               diagnostics.mailbox_poisoned,
+               diagnostics.mailbox_overflow);
+        printf("DRAIN_NOT_READY deferred=%" PRIu32 " streak=%" PRIu32
+               " mailbox_drain_fail_status=0x%08" PRIx32 "\n",
+               diagnostics.completion_drain_not_ready_count,
+               diagnostics.completion_drain_not_ready_streak,
+               (uint32_t)diagnostics.mailbox_drain_fail_status);
+        printf("CREATE_ALLOC_ENTRY_REASON 0x%02" PRIx32
+               " (1=null_args 2=stopping 4=not_started 8=no_hardware"
+               " 16=no_firmware 32=no_uat 64=no_pool 128=bad_flags)\n",
+               diagnostics.create_allocation_entry_reason);
+        printf("SUBMIT_WALK_FAIL site=%" PRIu32
+               " (1=shadow_sync 2=retain_write 3=retain_read)"
+               " vm=%" PRIu32 " va=0x%08" PRIx32 "%08" PRIx32
+               " advisory_unmapped=%" PRIu32 "\n",
+               diagnostics.submit_walk_fail_site,
+               diagnostics.submit_walk_fail_vm,
+               diagnostics.submit_walk_fail_va_high,
+               diagnostics.submit_walk_fail_va_low,
+               diagnostics.submit_advisory_unmapped_count);
+        printf("QUEUE_DESTROY_BLOCK live_records=%" PRIu32
+               " prepared_record=%" PRIu32 " pending_commands=%" PRIu32
+               " pending_events=%" PRIu32 "\n",
+               diagnostics.queue_destroy_live_records,
+               diagnostics.queue_destroy_prepared_record,
+               diagnostics.queue_destroy_pending_commands,
+               diagnostics.queue_destroy_pending_events);
         printf("LEGACY_SUBMIT entries=%" PRIu32 " flags=0x%08" PRIx32
                " node=%" PRIu32 " engine=%" PRIu32 " segment=%" PRIu32
                " dma=%" PRIu32 " range=%" PRIu32 "..%" PRIu32
@@ -1473,6 +1608,38 @@ paging_diagnostics:
                diagnostics.queue_destroy_last_context_id,
                diagnostics.queue_destroy_last_stage,
                (uint32_t)diagnostics.queue_destroy_last_status);
+        printf("ISR_SOURCE last=%" PRIu32 " unclaimed=%" PRIu32
+               " msg0=%" PRIu32 " msg1=%" PRIu32 " msg2=%" PRIu32
+               " msg3=%" PRIu32 " msg4=%" PRIu32 " msg5=%" PRIu32
+               " msg6=%" PRIu32 " msg7+=%" PRIu32 "\n",
+               diagnostics.isr_last_message,
+               diagnostics.isr_unclaimed_entries,
+               diagnostics.isr_message_counts[0],
+               diagnostics.isr_message_counts[1],
+               diagnostics.isr_message_counts[2],
+               diagnostics.isr_message_counts[3],
+               diagnostics.isr_message_counts[4],
+               diagnostics.isr_message_counts[5],
+               diagnostics.isr_message_counts[6],
+               diagnostics.isr_message_counts[7]);
+        printf("POISON_SITE site=%" PRIu32 " status=0x%08" PRIx32
+               " (1=not_doorbell 2=drain_failed 3=commit_failed"
+               " 4=poll_drain)\n",
+               diagnostics.completion_poison_site,
+               diagnostics.completion_poison_status);
+        printf("ISR_GATE mask=0x%02" PRIx32 " gated=%" PRIu32
+               " (1=msg!=0 2=no_ring 4=!fw_booted 8=!rtkit 16=!asc_cpu"
+               " 32=boot_polling 64=transition 128=quiescing)\n",
+               diagnostics.isr_last_gate_mask,
+               diagnostics.isr_gated_entries);
+        printf("FLIP_PRESENT entry=%" PRIu32 " ready=%" PRIu32
+               " reject=%" PRIu32 " reject_reason=%" PRIu32
+               " (1=ctx_kind 2=not_flip 3=flags 4=no_source 5=ctx_state"
+               " 6=adapter_state 7=ctx_table 8=paging_plan 9=not_shareable)\n",
+               diagnostics.flip_present_entry,
+               diagnostics.flip_present_ready,
+               diagnostics.flip_present_reject,
+               diagnostics.flip_present_reject_reason);
         printf("CDD_SRC_RESOLVE alloc_pages=%" PRIu32
                " matches=%" PRIu32 " mapped_pages=%" PRIu32
                " base_found=%" PRIu32 " base_offset=%" PRIu32
@@ -1494,6 +1661,21 @@ paging_diagnostics:
                diagnostics.cdd_fallback_fail_page_index,
                diagnostics.cdd_fallback_fail_predicate,
                diagnostics.cdd_fallback_fail_record_state);
+        /* like_count/last vs scanned says whether the unprovisioned pages are
+         * a contiguous tail or scattered; first alone cannot. */
+        printf("UAT_HANDOFF magic_fw_ok=%" PRIu32 " cur_slot=0x%08" PRIx32
+               " flush_pending=%" PRIu32 " first_index=%" PRId32
+               " first_state=%" PRIu32 "\n",
+               diagnostics.uat_handoff_magic_fw_ok,
+               diagnostics.uat_handoff_cur_slot,
+               diagnostics.uat_handoff_flush_pending_count,
+               (int32_t)diagnostics.uat_handoff_flush_first_index,
+               diagnostics.uat_handoff_flush_first_state);
+        printf("CDD_FALLBACK_SHAPE like_count=%" PRId32 " last_page=%" PRId32
+               " scanned=%" PRId32 "\n",
+               (int32_t)diagnostics.cdd_fallback_fail_like_count,
+               (int32_t)diagnostics.cdd_fallback_fail_last_page,
+               (int32_t)diagnostics.cdd_fallback_scanned_pages);
         printf("CDD_PATCH calls=%" PRIu32 " paging=%" PRIu32
                " record_null=%" PRIu32 " rejected=%" PRIu32
                " promoted=%" PRIu32 " last_patch_list_len=%" PRIu32 "\n",
@@ -1565,6 +1747,54 @@ paging_diagnostics:
                diagnostics.scanout_sample_byte_or,
                diagnostics.scanout_sample_nonzero_pages,
                diagnostics.scanout_sample_pages);
+        printf("SCANOUT_FULL byte_or=0x%02" PRIx32
+               " nonzero_pages=%" PRIu32 "/%" PRIu32
+               " retained=%" PRIu32 "\n",
+               diagnostics.scanout_accum_byte_or,
+               diagnostics.scanout_accum_nonzero_pages,
+               diagnostics.scanout_accum_pages,
+               diagnostics.scanout_accum_generations);
+        printf("KICK attempts=%" PRIu32 " timeouts=%" PRIu32
+               " failures=%" PRIu32 " not_ready=%" PRIu32 "\n",
+               diagnostics.kick_send_attempts,
+               diagnostics.kick_send_timeouts,
+               diagnostics.kick_send_failures,
+               diagnostics.kick_send_not_ready);
+        printf("SCANOUT_WHERE first_page=%" PRIu32 " last_page=%" PRIu32
+               " longest_run=%" PRIu32 "\n",
+               diagnostics.scanout_first_nonzero_page,
+               diagnostics.scanout_last_nonzero_page,
+               diagnostics.scanout_longest_run_pages);
+        printf("ALIAS_VS_MIRROR alias_byte_or=0x%02" PRIx32
+               " alias_nonzero=%" PRIu32 "/%" PRIu32
+               " mirror_byte_or=0x%02" PRIx32
+               " refresh_ok=%" PRIu32 " skipped_dirty=%" PRIu32
+               " failed=%" PRIu32 "\n",
+               diagnostics.alias_byte_or,
+               diagnostics.alias_pages_nonzero,
+               diagnostics.alias_pages_sampled,
+               diagnostics.alias_mirror_byte_or,
+               diagnostics.alias_refresh_ok,
+               diagnostics.alias_refresh_skipped_dirty,
+               diagnostics.alias_refresh_failed);
+        printf("FLIP_ALLOC %" PRIu32 "x%" PRIu32 " format=%" PRIu32
+               " bytes=%" PRIu64 " shadow_pages=%" PRIu32 "\n",
+               diagnostics.flip_alloc_width, diagnostics.flip_alloc_height,
+               diagnostics.flip_alloc_format,
+               ((uint64_t)diagnostics.flip_alloc_size_high << 32) |
+                   diagnostics.flip_alloc_size_low,
+               diagnostics.flip_alloc_shadow_pages);
+        printf("SCANOUT_BACKING fallback_backed=%" PRIu32
+               " resync=%" PRIu32 " resync_failures=%" PRIu32 "\n",
+               diagnostics.display_scanout_fallback_backed,
+               diagnostics.display_fallback_resync_count,
+               diagnostics.display_fallback_resync_failures);
+        printf("CDD_VM_SWEEP used_vm=%" PRIu32 " translate=0x%08" PRIx32
+               " content=0x%08" PRIx32 "\n",
+               diagnostics.cdd_vm_used, diagnostics.cdd_vm_translate_mask,
+               diagnostics.cdd_vm_content_mask);
+        printf("COPY_ELISION skipped=%" PRIu32 "\n",
+               diagnostics.display_compat_copy_skipped);
         printf("AGXW_PAGING_DIAGNOSTICS_PASS\n");
         goto cleanup;
     }

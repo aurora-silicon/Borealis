@@ -29,6 +29,14 @@ enum agxw_dma_copy_status {
     AGXW_DMA_COPY_ERR_PERMISSION = -4,
     AGXW_DMA_COPY_ERR_READ = -5,
     AGXW_DMA_COPY_ERR_HEADER = -6,
+    /* The DVA passed every bounds and quiesce check, but no retained,
+     * published KMD submission binding covers it.  Distinct from ERR_RANGE on
+     * purpose: ERR_RANGE means "this address is not one we may read", while
+     * this means "the address is legal and the ledger no longer holds it",
+     * i.e. the submission already retired.  Conflating the two made all four
+     * TDR render captures report -2 with no way to tell whether the capture
+     * was aimed at the wrong address or simply ran after abandonment. */
+    AGXW_DMA_COPY_ERR_NOT_RETAINED = -7,
 };
 
 typedef int (*agxw_dma_read_physical_fn)(

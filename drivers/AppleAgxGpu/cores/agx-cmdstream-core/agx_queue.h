@@ -195,6 +195,15 @@ int ntasi_agx_queue_destroy(struct ntasi_agx_queue_store *store, uint32_t queue_
 int ntasi_agx_queue_recover(struct ntasi_agx_queue_store *store, uint32_t queue_id,
                             uint32_t *out_generation);
 
+/* Report exactly what ntasi_agx_queue_can_destroy() would refuse on.  A queue
+ * that cannot be destroyed pins its VM, its device and its process, and
+ * dxgkrnl retries none of those teardown DDIs -- so naming the blocker is the
+ * difference between a diagnosable leak and a permanent one. */
+int ntasi_agx_queue_destroy_blockers(
+    const struct ntasi_agx_queue_store *store, uint32_t queue_id,
+    uint32_t *out_live_records, uint32_t *out_prepared_record,
+    uint32_t *out_pending_commands, uint32_t *out_pending_events);
+
 /* Re-open a queue after a whole-GPU firmware halt/resume.  Unlike
  * ntasi_agx_queue_recover(), this preserves the persistent QueueInfo identity,
  * generation, ring wptrs, and event-stamp baselines.  The caller must first

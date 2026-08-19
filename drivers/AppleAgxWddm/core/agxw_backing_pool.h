@@ -18,6 +18,10 @@ extern "C" {
 #define AGXW_BACKING_POOL_V1_PAGE_SHIFT 14u
 #define AGXW_BACKING_POOL_V1_PAGE_SIZE UINT64_C(0x4000)
 #define AGXW_BACKING_POOL_V1_HEADER_SIZE AGXW_BACKING_POOL_V1_PAGE_SIZE
+/* 1 GiB (0x40000000). Must match m1n1 gpu_backing_pool_abi.h and Mu
+ * GpuBackingPool.h.  The comment read "2 GiB" while the value was and is 1 GiB;
+ * that mattered, because this pool is the whole GPU-visible budget and sizing
+ * decisions were being reasoned about against the comment. */
 #define AGXW_BACKING_POOL_V1_DATA_SIZE UINT64_C(0x40000000)
 #define AGXW_BACKING_POOL_V1_RESERVATION_SIZE \
     (AGXW_BACKING_POOL_V1_HEADER_SIZE + AGXW_BACKING_POOL_V1_DATA_SIZE)
@@ -87,6 +91,12 @@ enum agxw_backing_pool_status {
     AGXW_BACKING_POOL_ERR_TRAILING = -9,
 };
 
+struct agxw_backing_pool_zone_stats {
+    uint32_t used_pages;
+    uint32_t free_pages;
+    uint32_t largest_free_run;
+};
+
 uint32_t agxw_backing_pool_crc32(const void *data, size_t length);
 
 /* Validate the complete 16-KiB header page, not merely its first 128 bytes.
@@ -97,6 +107,15 @@ int agxw_backing_pool_v1_validate(
     uint64_t resource_base,
     uint64_t resource_size,
     struct agxw_backing_pool_v1 *out_header);
+
+/* Summarize one page range in the allocation bitmap. Bits set in bitmap_words
+ * are leased pages. The output is written only on success. */
+int agxw_backing_pool_zone_stats(
+    const uint32_t *bitmap_words,
+    uint32_t bitmap_page_count,
+    uint32_t first_page,
+    uint32_t page_count,
+    struct agxw_backing_pool_zone_stats *out_stats);
 
 #if defined(__cplusplus)
 }

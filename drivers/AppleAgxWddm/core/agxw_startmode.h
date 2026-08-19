@@ -113,6 +113,18 @@ int agxw_start_policy_for_mode(enum agxw_start_mode mode,
 #define AGXW_FULL_START_FIRST_VALUE_NAME L"AgxwFullStartFirstResult"
 #define AGXW_FULL_START_FIRST_VALID_VALUE_NAME \
     L"AgxwFullStartFirstResultValid"
+/* The committed-once record above is exactly wrong for diagnosing a PnP
+ * RESTART: by definition the first FULL start already committed, so every
+ * later attempt is discarded and a failed disable/enable leaves no AGX
+ * evidence at all -- measured as CM_PROB_FAILED_POST_START with a perfect
+ * display start record and nothing whatsoever from the render half.  The
+ * LATEST pair is always overwritten, so the two together answer both
+ * questions: how did this adapter first come up, and what did the most recent
+ * attempt do. */
+#define AGXW_FULL_START_LATEST_VALUE_NAME L"AgxwFullStartLatestResult"
+#define AGXW_FULL_START_LATEST_VALID_VALUE_NAME \
+    L"AgxwFullStartLatestResultValid"
+#define AGXW_FULL_START_ATTEMPTS_VALUE_NAME L"AgxwFullStartAttempts"
 #define AGXW_FULL_START_MAGIC UINT32_C(0x46574741) /* 'AGWF', LE */
 #define AGXW_FULL_START_VERSION 1u
 #define AGXW_FULL_START_COMMIT_VALUE UINT32_C(0x56584741) /* 'AGXV', LE */

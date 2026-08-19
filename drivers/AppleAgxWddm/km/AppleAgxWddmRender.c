@@ -1,3 +1,24 @@
+/*
+ * NO SEH ON THE DDI PATHS.
+ *
+ * These buffers are marshalled into kernel memory by dxgkrnl before the DDI is
+ * entered -- the same reasoning this driver already records for escape private
+ * data -- so the __try/__except that used to wrap them guarded against a fault
+ * that cannot arrive through a well-formed DDI call.
+ *
+ * They were not free, though.  A fault anywhere under one of these frames put
+ * the machine into an unrecoverable exception-dispatch recursion:
+ * RtlDispatchException -> __C_specific_handler -> RtlUnwindEx -> RtlRaiseStatus
+ * -> RtlDispatchException, repeating until the kernel stack was exhausted and
+ * KiKernelStackException bugchecked.  Captured on hardware repeatedly on
+ * 2026-08-17, always with the GPU running: the unwind through these frames
+ * fails and re-raises into the very handler it is unwinding to.
+ *
+ * Without the handler, a genuine fault reports itself honestly -- with a
+ * faulting address and a stack that names the code -- instead of destroying
+ * the evidence and the machine.  Validation is unchanged; only the swallow is
+ * gone.
+ */
 /* SPDX-License-Identifier: MIT */
 /*
  * Classic WDDM Render/Present compatibility boundaries.
@@ -94,7 +115,7 @@ NTSTATUS AgxwRender(HANDLE hContext, DXGKARG_RENDER *pRender)
     private_record.version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
     private_record.struct_size = (uint32_t)sizeof(private_record);
 
-    __try {
+    {
         result = agxw_submit_preflight_build(
             (const uint8_t *)pRender->pCommand, pRender->CommandLength,
             &private_record, (uint32_t)sizeof(private_record), false, false,
@@ -121,8 +142,6 @@ NTSTATUS AgxwRender(HANDLE hContext, DXGKARG_RENDER *pRender)
                 status = STATUS_INVALID_PARAMETER;
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        status = STATUS_INVALID_USER_BUFFER;
     }
     RtlSecureZeroMemory(preflight, sizeof(*preflight));
     ExFreePoolWithTag(preflight, AGXW_RENDER_PREFLIGHT_TAG);
@@ -146,6 +165,17 @@ static VOID AgxwCddPublishPresentVirtualAddresses(
 }
 
 _Use_decl_annotations_
+static VOID AgxwFlipPresentReject(PAGXW_ADAPTER Adapter, ULONG Reason)
+{
+    if (Adapter == NULL)
+        return;
+    (VOID)InterlockedIncrement(&Adapter->FlipPresentRejectCount);
+    /* Last-wins: an initializer-style "first reason" latch would pin whichever
+     * gate fired once at startup and hide the one refusing every frame. */
+    (VOID)InterlockedExchange(&Adapter->FlipPresentLastRejectReason,
+                              (LONG)Reason);
+}
+
 NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
 {
     PAGXW_CONTEXT context = (PAGXW_CONTEXT)hContext;
@@ -154,6 +184,7 @@ NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
     struct agxw_allocation_plan source_plan;
     HANDLE source_allocation;
     BOOLEAN ready = FALSE;
+    ULONG reject = AGXW_FLIP_REJECT_NONE;
 
     if (context == NULL || context->Magic != AGXW_CONTEXT_MAGIC ||
         context->Adapter == NULL || pPresent == NULL)
@@ -273,7 +304,7 @@ NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
         rect_count = total_rects - first_rect;
         if (rect_count > AGXW_CDD_PRESENT_MAX_RECTS)
             rect_count = AGXW_CDD_PRESENT_MAX_RECTS;
-        __try {
+        {
             if (pPresent->SubRectCnt != 0u) {
                 RtlCopyMemory(
                     destination_rects,
@@ -282,9 +313,6 @@ NTSTATUS AgxwPresent(HANDLE hContext, DXGKARG_PRESENT *pPresent)
             } else {
                 destination_rects[0] = pPresent->DstRect;
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            status = STATUS_INVALID_PARAMETER;
-            goto cdd_fail;
         }
         if (pPresent->pDmaBuffer == NULL ||
             pPresent->DmaSize < sizeof(marker)) {
@@ -376,43 +404,65 @@ cdd_fail:
         return status;
     }
 
+    (VOID)InterlockedIncrement(&adapter->FlipPresentEntryCount);
     if (context->SystemContext || context->InternalContext ||
-        pPresent->pAllocationInfo == NULL ||
-        (!pPresent->Flags.Flip && !pPresent->Flags.RedirectedFlip) ||
-        (pPresent->Flags.Value & ~(UINT32_C(0x0000200c))) != 0u)
+        pPresent->pAllocationInfo == NULL) {
+        AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_CONTEXT_KIND);
         return STATUS_INVALID_PARAMETER;
+    }
+    if (!pPresent->Flags.Flip && !pPresent->Flags.RedirectedFlip) {
+        AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_NOT_FLIP);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if ((pPresent->Flags.Value & ~(UINT32_C(0x0000200c))) != 0u) {
+        AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_FLAGS);
+        return STATUS_INVALID_PARAMETER;
+    }
     source_allocation =
         pPresent->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX]
             .hDeviceSpecificAllocation;
-    if (source_allocation == NULL)
+    if (source_allocation == NULL) {
+        AgxwFlipPresentReject(adapter, AGXW_FLIP_REJECT_NO_SOURCE);
         return STATUS_INVALID_PARAMETER;
+    }
 
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&adapter->DeviceLock);
-    if (context->Magic == AGXW_CONTEXT_MAGIC &&
-        context->Adapter == adapter && context->Device != NULL &&
-        context->Device->Magic == AGXW_DEVICE_MAGIC &&
-        context->Device->Adapter == adapter &&
-        !context->Device->SystemDevice && context->ContextId != 0u &&
-        context->Generation != 0u && !adapter->Stopping &&
-        adapter->Started && adapter->HardwarePrepared &&
-        adapter->FirmwareBooted &&
-        InterlockedCompareExchange(&adapter->PagingPoisoned, 0, 0) == 0 &&
-        agxw_context_lookup(&adapter->ContextTable, context->ContextId,
-                            context->Generation, &slot) ==
-            AGXW_CONTEXT_OK &&
-        slot.description.vm_id == context->Device->VmId &&
-        slot.description.private_flags ==
-            AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK &&
-        AgxwGetAllocationPagingPlan(
-            adapter, source_allocation, &source_plan) &&
-        source_plan.shareable != 0u) {
+    /* Same predicate, evaluated in stages so the refusal names itself. */
+    if (!(context->Magic == AGXW_CONTEXT_MAGIC &&
+          context->Adapter == adapter && context->Device != NULL &&
+          context->Device->Magic == AGXW_DEVICE_MAGIC &&
+          context->Device->Adapter == adapter &&
+          !context->Device->SystemDevice && context->ContextId != 0u &&
+          context->Generation != 0u)) {
+        reject = AGXW_FLIP_REJECT_CONTEXT_STATE;
+    } else if (!(!adapter->Stopping && adapter->Started &&
+                 adapter->HardwarePrepared && adapter->FirmwareBooted &&
+                 InterlockedCompareExchange(
+                     &adapter->PagingPoisoned, 0, 0) == 0)) {
+        reject = AGXW_FLIP_REJECT_ADAPTER_STATE;
+    } else if (!(agxw_context_lookup(&adapter->ContextTable,
+                                     context->ContextId, context->Generation,
+                                     &slot) == AGXW_CONTEXT_OK &&
+                 slot.description.vm_id == context->Device->VmId &&
+                 slot.description.private_flags ==
+                     AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK)) {
+        reject = AGXW_FLIP_REJECT_CONTEXT_TABLE;
+    } else if (!AgxwGetAllocationPagingPlan(adapter, source_allocation,
+                                            &source_plan)) {
+        reject = AGXW_FLIP_REJECT_PAGING_PLAN;
+    } else if (source_plan.shareable == 0u) {
+        reject = AGXW_FLIP_REJECT_NOT_SHAREABLE;
+    } else {
         ready = TRUE;
     }
     ExReleasePushLockExclusive(&adapter->DeviceLock);
     KeLeaveCriticalRegion();
-    if (!ready)
+    if (!ready) {
+        AgxwFlipPresentReject(adapter, reject);
         return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
+    }
+    (VOID)InterlockedIncrement(&adapter->FlipPresentReadyCount);
 
     /* DMA buffers are recycled. This packet is intentionally empty, so erase
      * its private area instead of letting SubmitCommand observe stale state

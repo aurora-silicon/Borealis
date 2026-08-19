@@ -193,7 +193,7 @@ require(
 for token in (
     "AgxwQueueSubmitBackingPrepareLocked(",
     "ntasi_agx_vm_heap_set_init(",
-    "AgxwUserUatMapPagesLocked(",
+    "AgxwQueueVmHeapBlockMapAllGenerationsLocked(",
     "ntasi_agx_submission_binding_set_build(",
     "AgxwQueueSubmitTransactionReserveLocked(",
     "AgxwQueueSubmitTransactionMaterializeLocked(",

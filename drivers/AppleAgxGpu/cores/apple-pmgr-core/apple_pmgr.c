@@ -607,6 +607,87 @@ int apple_pmgr_gpu_power_abort(const struct apple_pmgr_gpu_io *io,
     return APPLE_PMGR_TRANSITION_OK;
 }
 
+int apple_pmgr_gpu_drive_bounded(const struct apple_pmgr_gpu_io *io,
+                                 enum apple_pmgr_gpu_domain domain,
+                                 uint8_t target_mode,
+                                 uint32_t timeout_us,
+                                 uint32_t interval_us,
+                                 uint32_t *observed)
+{
+    uint32_t snapshot;
+    uint32_t elapsed;
+
+    if (observed != NULL)
+        *observed = 0u;
+    if (!apple_pmgr_gpu_io_valid(io) || interval_us == 0u ||
+        !apple_pmgr_mode_valid(target_mode))
+        return APPLE_PMGR_TRANSITION_INVALID;
+    if (io->read(io->opaque, domain, &snapshot) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    if (observed != NULL)
+        *observed = snapshot;
+    if (snapshot == UINT32_MAX)
+        return APPLE_PMGR_TRANSITION_IO;
+    if (!apple_pmgr_mode_valid(apple_pmgr_ps_target(snapshot)))
+        return APPLE_PMGR_TRANSITION_BLOCKED;
+    if (apple_pmgr_mode_reached(snapshot, target_mode) &&
+        (snapshot & APPLE_PMGR_AUTO_ENABLE) == 0u)
+        return APPLE_PMGR_TRANSITION_OK;
+    if (io->write(io->opaque, domain,
+                  apple_pmgr_linux_set_mode_value(snapshot, target_mode)) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    for (elapsed = 0u; elapsed < timeout_us; elapsed += interval_us) {
+        if (io->read(io->opaque, domain, &snapshot) != 0)
+            return APPLE_PMGR_TRANSITION_IO;
+        if (observed != NULL)
+            *observed = snapshot;
+        if (apple_pmgr_mode_reached(snapshot, target_mode))
+            return APPLE_PMGR_TRANSITION_OK;
+        io->stall_us(io->opaque, interval_us);
+    }
+    return APPLE_PMGR_TRANSITION_TIMEOUT;
+}
+
+int apple_pmgr_gpu_power_adopt_active(const struct apple_pmgr_gpu_io *io,
+                                      struct apple_pmgr_gpu_power *power,
+                                      bool *adopted)
+{
+    uint32_t afr;
+    uint32_t gfx;
+
+    if (adopted != NULL)
+        *adopted = false;
+    if (!apple_pmgr_gpu_io_valid(io) || power == NULL || adopted == NULL ||
+        power->active || power->recovery_required)
+        return APPLE_PMGR_TRANSITION_INVALID;
+    if (io->read(io->opaque, APPLE_PMGR_GPU_AFR, &afr) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    if (io->read(io->opaque, APPLE_PMGR_GPU_GFX, &gfx) != 0)
+        return APPLE_PMGR_TRANSITION_IO;
+    /* All-ones is an unmapped/unclocked aperture decoding as a plausible
+     * ACTIVE, exactly as the GPX_DEAD step guards against. Refuse it rather
+     * than "adopt" a domain that is not there. */
+    if (afr == UINT32_MAX || gfx == UINT32_MAX)
+        return APPLE_PMGR_TRANSITION_IO;
+    if (apple_pmgr_ps_actual(afr) != APPLE_PMGR_PS_ACTIVE ||
+        apple_pmgr_ps_actual(gfx) != APPLE_PMGR_PS_ACTIVE)
+        return APPLE_PMGR_TRANSITION_OK;
+
+    /* Adopt exactly what the ordinary up-path would have recorded: both
+     * domains live and the transaction committed, so power_down() is legal
+     * and will drive GFX then AFR to PWRGATE in the tested order. The
+     * inherited values are what we found, so a later rollback restores the
+     * state this instance actually inherited rather than a fabricated one. */
+    power->inherited_afr = afr;
+    power->inherited_gfx = gfx;
+    power->afr_written = false;
+    power->gfx_written = false;
+    power->active = true;
+    power->committed = true;
+    *adopted = true;
+    return APPLE_PMGR_TRANSITION_OK;
+}
+
 int apple_pmgr_gpu_power_down(const struct apple_pmgr_gpu_io *io,
                               struct apple_pmgr_gpu_power *power)
 {

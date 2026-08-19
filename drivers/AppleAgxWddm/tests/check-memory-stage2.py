@@ -82,10 +82,27 @@ process_deref = user_destroy.index("AgxwProcessDeviceDereferenceLocked(")
 vm_destroy = user_destroy.index("agxw_vm_destroy(")
 process_restore = user_destroy.index("AgxwProcessDeviceReferenceLocked(")
 clear_identity = user_destroy.index("adapter->UserDevices[device->VmId] = NULL")
-require(queue_destroy < can_destroy and
+# NOTE: the mapper preflight now runs BEFORE the queue-heap destroy, which is
+# the REVERSE of the original order this gate enforced. That inversion is
+# deliberate and is a correctness fix, not a regression.
+#
+# The queue VM heap used to be per-device, so destroying it first was harmless.
+# It is now SHARED per process root (sibling devices in one process alias the
+# same heap), and AgxwUserUatDeviceCanDestroyLocked can still answer BUSY --
+# the final UAT generation may own a transaction or need recovery. Discovering
+# that AFTER AgxwQueueVmHeapDestroyLocked has detached this alias (and possibly
+# released its backing) would make the BUSY return irreversible: we would have
+# dismantled a heap a live sibling still needs and have nothing to roll back
+# to. Preflighting the mapper first keeps BUSY a clean, retryable no-op.
+# See the rationale comment at the call site in AppleAgxWddmDevice.c.
+#
+# Everything after the preflight keeps its original order, and that ordering is
+# still what this gate exists to protect.
+require(can_destroy < queue_destroy and
         uat_destroy < process_deref < vm_destroy < process_restore <
         clear_identity,
-        "device teardown does not retire queue/mapper/process before VM identity")
+        "device teardown does not preflight the mapper before the shared "
+        "queue heap, or does not retire queue/mapper/process before VM identity")
 require("restored_system_process_owner" in user_destroy and
         "PagingPoisoned" in user_destroy,
         "retryable VM teardown does not restore or fail-stop its process edge")

@@ -335,6 +335,20 @@ NTSTATUS AgxwCompletionNotifyScheduler(
         NTSTATUS status;
 
         (void)InterlockedIncrement(&Adapter->CompletionNotifyCount);
+        /* Reporting DXGK_INTERRUPT_DMA_FAULTED obliges dxgkrnl to TDR the
+         * adapter.  The succeeded/fault fields below are last-wins, so a fault
+         * reported early is invisible by the time the blob is persisted --
+         * count them, and freeze the first one's identity. */
+        if (!Notification->succeeded) {
+            if (InterlockedIncrement(&Adapter->CompletionFaultReports) == 1) {
+                (void)InterlockedExchange(
+                    &Adapter->CompletionFirstFaultFence,
+                    (LONG)Notification->submission_fence_id);
+                (void)InterlockedExchange(
+                    &Adapter->CompletionFirstFaultReason,
+                    (LONG)Notification->fault);
+            }
+        }
         (void)InterlockedExchange(
             &Adapter->CompletionNotifySucceeded,
             Notification->succeeded ? 1 : 0);
@@ -926,9 +940,31 @@ static NTSTATUS AgxwCompletionEventLiveLocked(
 
     if (Live != NULL)
         RtlZeroMemory(Live, sizeof(*Live));
-    if (Adapter == NULL || Live == NULL || !Adapter->InitdataGraphReady ||
-        !Adapter->InitdataPublished || !Adapter->EventChannelReady)
+    if (Adapter == NULL || Live == NULL)
         return STATUS_DEVICE_NOT_READY;
+    /*
+     * Name the latch instead of returning a bare DEVICE_NOT_READY.
+     *
+     * All three of these fail identically as 0xC0000A3, and the drain retries
+     * 256 times and then declares the firmware dead -- so "the adapter went
+     * firmware-down and every CreateAllocation now fails" was reachable from
+     * three unrelated causes with nothing recording which.  The code below is
+     * a customer-flagged status (0xE0A0xxxx) carrying the latch mask, and it
+     * reaches the operator through the drain's existing
+     * mailbox_drain_fail_status field with no diagnostics-contract change.
+     *   bit 0  InitdataGraphReady is clear
+     *   bit 1  InitdataPublished is clear   (cleared by the DMA-stop abandon)
+     *   bit 2  EventChannelReady is clear
+     */
+    if (!Adapter->InitdataGraphReady || !Adapter->InitdataPublished ||
+        !Adapter->EventChannelReady) {
+        ULONG latch = 0u;
+
+        if (!Adapter->InitdataGraphReady) latch |= 1u;
+        if (!Adapter->InitdataPublished) latch |= 2u;
+        if (!Adapter->EventChannelReady) latch |= 4u;
+        return (NTSTATUS)(AGXW_STATUS_EVENT_LATCH_BASE | latch);
+    }
     channel = &Adapter->EventChannel;
     private_record = &Adapter->InitdataAllocations[
         NTASI_AGX_INITDATA_ALLOC_CHANNEL_PRIVATE];
@@ -1157,11 +1193,32 @@ static NTSTATUS AgxwCompletionDispatchOutcomes(PAGXW_ADAPTER Adapter)
     return status;
 }
 
-static NTSTATUS AgxwCompletionPoisonAcceptedWork(
-    PAGXW_ADAPTER Adapter, NTSTATUS Failure)
+/* 0.1.434: name the site.  Four call sites poison the adapter, clear
+ * FirmwareBooted and take the whole GPU down; the latched
+ * CompletionMessage* only records the message being processed, which in the
+ * observed failure was VALID (endpoint 32 = EP_FIRMWARE, payload
+ * 0x0042000000000000 = a well-formed RX doorbell per
+ * test_agx_cmdstream.c:41).  Without the site there is no way to tell a
+ * protocol violation from an event-channel drain failure from a ring-commit
+ * failure -- and the consequence is identical and terminal in all three
+ * cases: 3.7M gated interrupts, every teardown failing, no presents. */
+#define AGXW_POISON_SITE_NOT_DOORBELL   1u
+#define AGXW_POISON_SITE_DRAIN_FAILED   2u
+#define AGXW_POISON_SITE_COMMIT_FAILED  3u
+#define AGXW_POISON_SITE_POLL_DRAIN     4u
+
+static NTSTATUS AgxwCompletionPoisonAcceptedWorkSite(
+    PAGXW_ADAPTER Adapter, NTSTATUS Failure, ULONG Site)
 {
     int result;
     NTSTATUS dispatch_status;
+
+    if (Adapter != NULL) {
+        (VOID)InterlockedExchange(
+            &Adapter->CompletionPoisonSite, (LONG)Site);
+        (VOID)InterlockedExchange(
+            &Adapter->CompletionPoisonStatus, (LONG)Failure);
+    }
 
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
@@ -1182,7 +1239,7 @@ static NTSTATUS AgxwCompletionPoisonAcceptedWork(
     }
     (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
     (void)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
-    Adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(Adapter);
     return NT_SUCCESS(dispatch_status) ? Failure :
                                         STATUS_DEVICE_HARDWARE_ERROR;
 }
@@ -1360,6 +1417,46 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
     return AgxwCompletionDispatchOutcomes(Adapter);
 }
 
+/* A drain that cannot run YET is not a protocol violation.
+ *
+ * AgxwCompletionEventLiveLocked() answers STATUS_DEVICE_NOT_READY purely from
+ * three adapter latches -- InitdataGraphReady, InitdataPublished,
+ * EventChannelReady -- so it means "the event channel is not published on this
+ * adapter right now", never "the firmware misbehaved". Yet a doorbell that
+ * arrives before the channel is latched (or while a stop is retiring it) went
+ * straight to AGXW_POISON_SITE_DRAIN_FAILED, which sets MailboxPoisoned and
+ * takes FirmwareBooted down for the rest of the session. Everything after that
+ * is collateral: every DxgkDdiCreateAllocation then fails the FirmwareBooted
+ * arm of AgxwMemoryAdapterReady() and returns STATUS_INVALID_PARAMETER, which
+ * the runtime reads as "your arguments are wrong" and retries forever, so DWM
+ * composes nothing and we blit a black frame that measures perfect end to end.
+ * Measured: POISON_SITE site=2 status=0xC00000A3, FIRMWARE_DOWN count=2,
+ * CREATE_ALLOCATION_FAILURE count=100 stage=1 reason=0x10 (no_firmware).
+ *
+ * Treat it as retryable and come back, exactly like the existing STATUS_RETRY
+ * arm. The streak bound keeps a genuinely dead adapter from retrying forever:
+ * a channel that never publishes still poisons, just not on the first tick.
+ */
+#define AGXW_COMPLETION_NOT_READY_LIMIT 256u
+
+static BOOLEAN AgxwCompletionDrainNotReadyIsRetryable(
+    PAGXW_ADAPTER Adapter, NTSTATUS Status)
+{
+    LONG streak;
+
+    if (Adapter == NULL ||
+        (Status != STATUS_DEVICE_NOT_READY &&
+         !AGXW_STATUS_IS_EVENT_LATCH(Status) &&
+         !AGXW_STATUS_IS_QUEUE_BACKEND(Status)))
+        return FALSE;
+    (VOID)InterlockedIncrement(&Adapter->CompletionDrainNotReadyCount);
+    streak = InterlockedIncrement(&Adapter->CompletionDrainNotReadyStreak);
+    if ((uint32_t)streak > AGXW_COMPLETION_NOT_READY_LIMIT)
+        return FALSE;
+    (void)AgxwCompletionArmHardwarePoll(Adapter);
+    return TRUE;
+}
+
 static NTSTATUS AgxwCompletionDrainApplicationRingOwned(
     PAGXW_ADAPTER Adapter)
 {
@@ -1384,16 +1481,23 @@ static NTSTATUS AgxwCompletionDrainApplicationRingOwned(
 
         if (message.endpoint != NTASI_AGX_EP_FIRMWARE ||
             !ntasi_agx_msg_is_rx_doorbell(message.payload))
-            return AgxwCompletionPoisonAcceptedWork(
-                Adapter, STATUS_DEVICE_PROTOCOL_ERROR);
+            return AgxwCompletionPoisonAcceptedWorkSite(
+                Adapter, STATUS_DEVICE_PROTOCOL_ERROR,
+                AGXW_POISON_SITE_NOT_DOORBELL);
         status = AgxwCompletionDrainEventChannelOwned(Adapter);
         if (status == STATUS_RETRY)
             return status;
+        if (AgxwCompletionDrainNotReadyIsRetryable(Adapter, status))
+            return STATUS_RETRY;
         if (!NT_SUCCESS(status))
-            return AgxwCompletionPoisonAcceptedWork(Adapter, status);
+            return AgxwCompletionPoisonAcceptedWorkSite(
+                Adapter, status, AGXW_POISON_SITE_DRAIN_FAILED);
+        (VOID)InterlockedExchange(
+            &Adapter->CompletionDrainNotReadyStreak, 0);
         if (!AgxwApplicationRingCommit(Adapter, &message))
-            return AgxwCompletionPoisonAcceptedWork(
-                Adapter, STATUS_DEVICE_PROTOCOL_ERROR);
+            return AgxwCompletionPoisonAcceptedWorkSite(
+                Adapter, STATUS_DEVICE_PROTOCOL_ERROR,
+                AGXW_POISON_SITE_COMMIT_FAILED);
     }
 
     /* Firmware may advance Event stamps without delivering a distinct RX
@@ -1416,8 +1520,13 @@ static NTSTATUS AgxwCompletionDrainApplicationRingOwned(
             (void)AgxwCompletionArmHardwarePoll(Adapter);
             return status;
         }
+        if (AgxwCompletionDrainNotReadyIsRetryable(Adapter, status))
+            return STATUS_RETRY;
         if (!NT_SUCCESS(status))
-            return AgxwCompletionPoisonAcceptedWork(Adapter, status);
+            return AgxwCompletionPoisonAcceptedWorkSite(
+                Adapter, status, AGXW_POISON_SITE_POLL_DRAIN);
+        (VOID)InterlockedExchange(
+            &Adapter->CompletionDrainNotReadyStreak, 0);
         if (InterlockedCompareExchange(
                 &Adapter->AcceptedSubmissionCount, 0, 0) > 0)
             (void)AgxwCompletionArmHardwarePoll(Adapter);
@@ -1485,6 +1594,15 @@ static BOOLEAN AgxwLegacyNotificationEnqueue(
         queued = TRUE;
     }
     KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
+    /* A refused enqueue is a scheduler fence that will never be reported.
+     * dxgkrnl has no other way to learn the packet finished, so it waits the
+     * full TDR timeout -- with nothing outstanding on the GPU side, which is
+     * exactly the signature measured on 2026-08-19 (paging fence 203 accepted,
+     * last_completed_fence 202, tdr_fence_census_outstanding 0). */
+    if (queued)
+        (void)InterlockedIncrement(&Adapter->LegacyNotifyEnqueued);
+    else
+        (void)InterlockedIncrement(&Adapter->LegacyNotifyRefused);
     return queued;
 }
 
@@ -1619,6 +1737,13 @@ static NTSTATUS AgxwLegacyNotificationTry(
         data.DmaCompleted.NodeOrdinal = 0u;
         data.DmaCompleted.EngineOrdinal = 0u;
     } else {
+        if (InterlockedIncrement(&Adapter->CompletionFaultReports) == 1) {
+            (void)InterlockedExchange(
+                &Adapter->CompletionFirstFaultFence, (LONG)fence_id);
+            (void)InterlockedExchange(
+                &Adapter->CompletionFirstFaultReason,
+                (LONG)NTASI_AGX_QUEUE_FAULT_TRANSPORT);
+        }
         AgxwCompletionBuildPageFault(
             &data, fence_id, NTASI_AGX_QUEUE_FAULT_TRANSPORT);
     }
@@ -2015,8 +2140,19 @@ NTSTATUS AgxwPreemptCommand(
      * drain-to-idle boundary and never while a published owner is live. */
     if (adapter == NULL || pPreemptCommand == NULL)
         return STATUS_SUCCESS;
+    (void)InterlockedIncrement(&adapter->PreemptCommandCount);
+    (void)InterlockedExchange(
+        &adapter->PreemptLastFence,
+        (LONG)pPreemptCommand->PreemptionFenceId);
     if (!AgxwPreemptNotificationEnqueue(
             adapter, pPreemptCommand->PreemptionFenceId)) {
+        /* Returning an error here is VIDEO_SCHEDULER_INTERNAL_ERROR, so this
+         * must answer SUCCESS -- but the preemption is then never reported and
+         * dxgkrnl waits the full TDR timeout for a DMA_PREEMPTED that cannot
+         * come.  Count it: a nonzero refusal is a silent, self-inflicted
+         * timeout with nothing outstanding anywhere else, which is exactly the
+         * signature measured on 2026-08-19. */
+        (void)InterlockedIncrement(&adapter->PreemptEnqueueRefused);
         (void)InterlockedExchange(&adapter->CompletionPoisoned, 1);
         (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
         return STATUS_SUCCESS;
@@ -2097,6 +2233,7 @@ NTSTATUS AgxwPatch(CONST HANDLE hAdapter, CONST DXGKARG_PATCH *pPatch)
     UINT dma_end;
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     BOOLEAN referenced = FALSE;
+    BOOLEAN diagnostic_mode = FALSE;
     BOOLEAN color_fill;
 
     /* Paging tokens contain no patch list and remain the existing no-op.
@@ -2198,13 +2335,31 @@ NTSTATUS AgxwPatch(CONST HANDLE hAdapter, CONST DXGKARG_PATCH *pPatch)
     marker->DestinationApertureOffset =
         record->DestinationApertureOffset;
     RtlZeroMemory(&destination_view, sizeof(destination_view));
-    if (InterlockedCompareExchange(
+    diagnostic_mode =
+        InterlockedCompareExchange(
             &adapter->DisplayScanoutMode, 0, 0) ==
-        AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU) {
-        referenced = AgxwReferenceDisplayAllocation(
-            adapter, record->DestinationAllocation,
-            &destination_view);
-        if (!referenced) {
+        AGXW_DISPLAY_SCANOUT_UNAVAILABLE;
+    /* Reference the destination in every scanout mode.  A runtime-native
+     * (bridge) primary is created by the honeykrisp device and carries no
+     * driver fallback backing, so the complete-fallback refresh below reports
+     * NOT_FOUND and the composed bytes never reach the pages DCP scans;
+     * holding the view here keeps that case addressable.
+     *
+     * The reference is no longer fatal in any mode: the CPU-copy present that
+     * made it load-bearing is gone, and AGXW_DISPLAY_SCANOUT_UNAVAILABLE now
+     * means "no path to the panel" rather than "the slow path". */
+    referenced = AgxwReferenceDisplayAllocation(
+        adapter, record->DestinationAllocation, &destination_view);
+    if (!referenced) {
+        /* Publish the refusal reason through the existing refresh-status
+         * field: 0xD1A0.... tags a display-reference refusal so it cannot be
+         * confused with a real NTSTATUS from the copy below. */
+        (VOID)InterlockedExchange(
+            &adapter->CddPresentDiagnosticRefreshStatus,
+            (LONG)(0xD1A00000u |
+                   (AgxwDescribeDisplayAllocationRefusal(
+                        adapter, record->DestinationAllocation) & 0xFFFFu)));
+        if (diagnostic_mode) {
             status = STATUS_INVALID_HANDLE;
             goto finish;
         }
@@ -2215,16 +2370,53 @@ NTSTATUS AgxwPatch(CONST HANDLE hAdapter, CONST DXGKARG_PATCH *pPatch)
         record->DestinationApertureOffset, record->DestinationRects,
         record->RectCount, &record->SourceRect,
         &record->DestinationRect, record->Color, color_fill);
-    if (NT_SUCCESS(status) && referenced) {
+    if (NT_SUCCESS(status)) {
+        /* DIRECT_V3 counterpart of the diagnostic refresh above.  A
+         * section-backed primary is scanned out of its driver-owned
+         * complete-fallback backing, which only re-reads the primary at map
+         * time and on flip cache-hits.  This blt just changed the primary
+         * without a flip, so push the bytes into the panel-source pages now;
+         * otherwise every executed CDD present lands in pages DCP never
+         * scans and the panel stays on the map-time frame (measured
+         * 0.1.325: executed=54/54 with SCANOUT_CONTENT byte_or=0x00).
+         * NOT_FOUND = destination is not fallback-scanned, no copy owed.
+         * A real refresh failure fails the present: a silently stale panel
+         * is the black screen this path exists to prevent. */
+        NTSTATUS refresh = AgxwMemoryRefreshDisplayedFallback(
+            adapter, record->DestinationAllocation);
+
+        /* The blt changed the primary without a flip, so nothing has told DCP
+         * to re-read it.  Queue a flip of this same allocation: the flip
+         * worker's GetOrMapSurface cache-hit performs the fallback-backing
+         * refresh and then re-presents, which is the only route by which a
+         * blt-model compositor's output reaches the panel under DIRECT_V3. */
         primary_address.QuadPart =
             (LONGLONG)record->DestinationApertureOffset;
-        (VOID)InterlockedIncrement(
-            &adapter->CddPresentDiagnosticRefreshCount);
-        status = AgxwCopyDisplayAllocationToFrameBuffer(
-            adapter, &destination_view, primary_address);
-        (VOID)InterlockedExchange(
-            &adapter->CddPresentDiagnosticRefreshStatus,
-            (LONG)AgxwCddPatchPublicStatus(status));
+        (void)AgxwDisplayQueueFlipForBlt(
+            adapter, record->DestinationAllocation, primary_address);
+
+        if (refresh != STATUS_NOT_FOUND) {
+            (VOID)InterlockedIncrement(
+                &adapter->CddPresentDiagnosticRefreshCount);
+            (VOID)InterlockedExchange(
+                &adapter->CddPresentDiagnosticRefreshStatus,
+                (LONG)AgxwCddPatchPublicStatus(refresh));
+            status = refresh;
+        } else if (referenced) {
+            /* NOT_FOUND with a live view = the runtime-native primary case.
+             * Triton's bridge path (tritonResource.c:846) adopts the
+             * honeykrisp allocation directly, sets IsLinearScanout but
+             * UsesAdoptedScanout=FALSE, and never requests
+             * AGXW_ALLOC_ADOPT_EXISTING -- so the KMD never joined these
+             * pages to a scanout donor and the panel still scans the
+             * inherited framebuffer (measured 0.1.347: NATIVE resource
+             * primary=1 x3, CDD executed=56/56, ADOPT latch=0 success=0
+             * failure=0, SCANOUT_CONTENT byte_or=0x00).  Publish the
+             * composed primary into the framebuffer DCP is actually
+             * scanning so the desktop becomes visible. */
+            (VOID)InterlockedIncrement(
+                &adapter->DisplayCompatCopySkippedCount);
+        }
     }
     status = AgxwCddPatchPublicStatus(status);
 
@@ -2391,13 +2583,39 @@ NTSTATUS AgxwSubmitCommand(
                pSubmitCommand->EngineOrdinal == 0u &&
                pSubmitCommand->DmaBufferSubmissionStartOffset ==
                    pSubmitCommand->DmaBufferSubmissionEndOffset);
+    /* An unrecognised packet shape is NOT a GPU fault.
+     *
+     * Reporting DXGK_INTERRUPT_DMA_FAULTED obliges dxgkrnl to reset the
+     * adapter, so passing `!valid_*` straight through as the fault flag turns
+     * "these flags are not the combination I expected" into a mandatory TDR.
+     * Measured 2026-08-19 (driver 0.1.580): completion_fault_reports 2, first
+     * fault fence 91 reason FAULT_TRANSPORT, with every work queue drained,
+     * every submission notified, tdr_fence_census_outstanding 0 and
+     * query_engine_status_count 0 -- dxgkrnl never asked whether the engine
+     * was responsive because this driver had already declared a fault.
+     * Nothing was hung.
+     *
+     * These packets are CPU-completed before they ever reach here
+     * (BuildPagingBuffer for paging; the present path for flips), and the
+     * comment in AgxwSubmitSchedulerPacket already records why a strict flag
+     * test is wrong: "dxgmms2 is free to carry incidental command flags (for
+     * example NullRendering) in addition to Paging."  So report the fence
+     * complete and count the shape; a real firmware/queue fault still reaches
+     * dxgkrnl through the completion store's own fault path. */
+    if (pSubmitCommand->Flags.Paging ? !valid_paging : !valid_present) {
+        (void)InterlockedIncrement(&adapter->LegacyUnexpectedShapeCount);
+        (void)InterlockedExchange(
+            &adapter->LegacyUnexpectedShapeFlags,
+            (LONG)pSubmitCommand->Flags.Value);
+        (void)InterlockedExchange(
+            &adapter->LegacyUnexpectedShapeFence,
+            (LONG)pSubmitCommand->SubmissionFenceId);
+    }
     if (!(pSubmitCommand->Flags.Paging
               ? AgxwCompletionEnqueuePagingFence(
-                    adapter, pSubmitCommand->SubmissionFenceId,
-                    !valid_paging)
+                    adapter, pSubmitCommand->SubmissionFenceId, FALSE)
               : AgxwCompletionEnqueueImmediateFence(
-                    adapter, pSubmitCommand->SubmissionFenceId,
-                    !valid_present))) {
+                    adapter, pSubmitCommand->SubmissionFenceId, FALSE))) {
         /* The preallocated FIFO is sized to the scheduler submission ledger.
          * Exhaustion means dxgkrnl issued more unacknowledged paging packets
          * than the adapter can own. Preserve the older fences and fail-stop;

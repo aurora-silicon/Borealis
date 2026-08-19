@@ -143,3 +143,36 @@ int agxw_backing_pool_v1_validate(
     *out_header = header;
     return AGXW_BACKING_POOL_OK;
 }
+
+int agxw_backing_pool_zone_stats(
+    const uint32_t *bitmap_words,
+    uint32_t bitmap_page_count,
+    uint32_t first_page,
+    uint32_t page_count,
+    struct agxw_backing_pool_zone_stats *out_stats)
+{
+    struct agxw_backing_pool_zone_stats stats = {0};
+    uint32_t current_free_run = 0u;
+    uint32_t index;
+
+    if (bitmap_words == NULL || out_stats == NULL || page_count == 0u ||
+        first_page > bitmap_page_count ||
+        page_count > bitmap_page_count - first_page)
+        return AGXW_BACKING_POOL_ERR_ARGUMENT;
+
+    for (index = first_page; index < first_page + page_count; index++) {
+        uint32_t mask = UINT32_C(1) << (index & 31u);
+
+        if ((bitmap_words[index >> 5] & mask) != 0u) {
+            stats.used_pages++;
+            current_free_run = 0u;
+        } else {
+            stats.free_pages++;
+            current_free_run++;
+            if (current_free_run > stats.largest_free_run)
+                stats.largest_free_run = current_free_run;
+        }
+    }
+    *out_stats = stats;
+    return AGXW_BACKING_POOL_OK;
+}

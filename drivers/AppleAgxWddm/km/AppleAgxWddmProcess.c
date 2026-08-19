@@ -483,6 +483,8 @@ VOID AgxwSetRootPageTable(
     NTSTATUS mapper_status = STATUS_SUCCESS;
     UINT root_entries = agxw_page_table_entry_count(2u);
     int32_t platform_status = 0;
+    int32_t rollback_platform_status = 0;
+    int rollback_result = AGXW_UAT_BACKEND_OK;
     int result;
 
     if (adapter == NULL)
@@ -695,6 +697,23 @@ VOID AgxwSetRootPageTable(
         &adapter->SetRootPlatformStatus, (LONG)platform_status);
     if (result == AGXW_UAT_BACKEND_OK) {
         mapper_status = AgxwConfigureUserUatVmLocked(adapter, vm_id);
+        /* A replacement process root is migrated one ASID at a time. The
+         * mapper/queue transaction is rollback-safe, so restore this ASID's
+         * previous borrowed root if that transaction fails. Never attempt to
+         * restore the temporary driver-owned root from first publication:
+         * context_set_root has already freed that allocation by contract. */
+        if (!NT_SUCCESS(mapper_status) &&
+            current_root != desired_root && context.root_owned == 0u) {
+            rollback_result = agxw_uat_backend_context_set_root(
+                &adapter->UserUat, vm_id, current_root,
+                &rollback_platform_status);
+            if (rollback_result != AGXW_UAT_BACKEND_OK) {
+                mapper_status = !NT_SUCCESS(
+                                    (NTSTATUS)rollback_platform_status)
+                                    ? (NTSTATUS)rollback_platform_status
+                                    : STATUS_DEVICE_HARDWARE_ERROR;
+            }
+        }
     }
     (VOID)InterlockedExchange(
         &adapter->SetRootMapperStatus, (LONG)mapper_status);

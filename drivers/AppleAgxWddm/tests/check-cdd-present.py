@@ -164,6 +164,30 @@ require(execute_call < refresh_call and
         "diagnostic scanout is not refreshed after the primary update")
 require("record->DestinationApertureOffset" in patch[execute_call:refresh_call],
         "diagnostic refresh does not use the patched primary offset")
+# DIRECT_V3: a section-backed primary is scanned out of driver-owned
+# complete-fallback backing that only re-reads the primary at map time and on
+# flip cache-hits.  A CDD blt changes the primary WITHOUT a flip, so an
+# executed present must push the bytes into the display-live backing or the
+# panel keeps the map-time frame forever (0.1.325: executed=54/54 while
+# SCANOUT_CONTENT byte_or=0x00).  NOT_FOUND (not fallback-scanned) is the
+# only silent outcome; a real refresh failure must fail the present.
+direct_refresh = patch.index("AgxwMemoryRefreshDisplayedFallback(")
+require(refresh_call < direct_refresh and
+        "refresh != STATUS_NOT_FOUND" in patch[direct_refresh:] and
+        "status = refresh;" in patch[direct_refresh:] and
+        patch.index("status = refresh;") <
+        patch.index("status = AgxwCddPatchPublicStatus(status);"),
+        "DIRECT_V3 CDD present does not refresh a fallback-scanned primary")
+refresh_helper = MEMORY[
+    MEMORY.index("NTSTATUS AgxwMemoryRefreshDisplayedFallback(") :
+    MEMORY.index("NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(")
+]
+require("DisplayReferenceCount" in refresh_helper and
+        "AgxwMemoryCopyPrimaryIntoFallbackBackingLocked(" in refresh_helper and
+        "record->State != 2u" in refresh_helper and
+        "STATUS_NOT_FOUND" in refresh_helper,
+        "displayed-fallback refresh does not gate on a display-live "
+        "complete ledger")
 for token in (
     "PatchLocationListSubmissionStart",
     "PatchLocationListSubmissionLength",
@@ -344,11 +368,11 @@ tail = HEADER[HEADER.index("struct agxw_lifecycle_state Lifecycle;") :
 for counter in counters:
     require(f"volatile LONG {counter};" in tail,
             f"{counter} is absent from the append-only adapter tail")
-require("sizeof(AGXW_ADAPTER) == 0x56818u" in HEADER,
+require("sizeof(AGXW_ADAPTER) == 0x57330u" in HEADER,
         "adapter size gate was not updated for append-only diagnostics")
 
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 51u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 7832" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 52u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 7896" in CONTRACT,
         "CDD execution telemetry did not advance the append-only contract")
 require(CONTRACT.index("cdd_present_last_multipass_offset") <
         CONTRACT.index("reserved_v39_tail") <

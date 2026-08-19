@@ -72,11 +72,108 @@ require("AgxwEnsureUserUatConfiguredLocked(Device)" in QUEUE and
         "agxw_uat_backend_context_set_root(" in KM_UAT and
         "AgxwProcessRootSnapshotLocked(" in KM_UAT,
         "queue creation does not bind a later D3DKMT device to the process root")
+require("AgxwFindProcessUserUatStateLocked(" in KM_UAT and
+        "candidate->KmdProcess != Device->KmdProcess" in KM_UAT and
+        "candidate->UserUatState == NULL" in KM_UAT and
+        "device->UserUatState = shared_state;" in KM_UAT and
+        "shared_state->ReferenceCount++;" in KM_UAT,
+        "sibling devices do not share one mapper per process-root generation")
+user_sync = KM_UAT[KM_UAT.index("static VOID AgxwUserUatSync"):
+                   KM_UAT.index("static int32_t AgxwUserUatResolvePage")]
+require("for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++)" in
+        user_sync and
+        "context.root.physical_address == state->RootPhysicalAddress" in
+        user_sync and
+        "asid_mask |= UINT64_C(1) << vm_id;" in user_sync and
+        "AgxwUatTlbiAsidInstruction(vm_id);" in user_sync and
+        user_sync.index("__dsb(_ARM64_BARRIER_SY);") <
+        user_sync.index("AgxwUatTlbiAsidInstruction(vm_id);") <
+        user_sync.rindex("__dsb(_ARM64_BARRIER_SY);") <
+        user_sync.index("__isb(_ARM64_BARRIER_SY);"),
+        "a process-root heap mutation does not invalidate every alias ASID")
+require("candidate->KmdProcess != Device->KmdProcess" in QUEUE and
+        "candidate->Pasid != Device->Pasid" in QUEUE and
+        "candidate->Device->UserUatState != Device->UserUatState" not in
+        QUEUE and
+        "state->VmHeaps[Device->VmId] = candidate;" in QUEUE and
+        "candidate->AliasCount++;" in QUEUE and
+        "runtime->Device = replacement;" in QUEUE,
+        "sibling root generations do not share one process DVA allocator")
+require("AgxwQueueVmHeapBlockMapAllGenerationsLocked(" in QUEUE and
+        "AgxwQueueVmHeapBlockUnmapAllGenerationsLocked(" in QUEUE and
+        "AgxwQueueVmHeapStateSeenBeforeLocked(" in QUEUE,
+        "process-heap block changes are not mirrored once per live root generation")
+provision = QUEUE[QUEUE.index("static NTSTATUS AgxwQueueVmHeapProvisionLocked"):
+                  QUEUE.index("static NTSTATUS AgxwQueueVmHeapResolveLocked")]
+require("AgxwQueueVmHeapBlockMapAllGenerationsLocked(" in provision and
+        "AgxwQueueVmHeapBlockUnmapAllGenerationsLocked(" in provision and
+        "if (Runtime->Poisoned)" in provision and
+        "block->Mapped = TRUE;" in provision,
+        "new process-heap backing lacks transactional generation rollback")
+map_generation = QUEUE[
+    QUEUE.index("NTSTATUS AgxwQueueMapProcessRootGenerationLocked"):
+    QUEUE.index("NTSTATUS AgxwQueueUnmapProcessRootGenerationLocked")
+]
+unmap_generation = QUEUE[
+    QUEUE.index("NTSTATUS AgxwQueueUnmapProcessRootGenerationLocked"):
+    QUEUE.index("static NTSTATUS AgxwQueueVmHeapProvisionLocked")
+]
+require("AgxwUserUatStateMapPagesLocked(" in map_generation and
+        "AgxwUserUatStateUnmapPagesLocked(" in map_generation and
+        "goto rollback;" in map_generation and
+        "AgxwUserUatStateUnmapPagesLocked(" in unmap_generation and
+        "AgxwUserUatStateMapPagesLocked(" in unmap_generation and
+        "goto rollback;" in unmap_generation,
+        "root-generation mirror/withdraw operations are not rollback-safe")
+migrate = KM_UAT[
+    KM_UAT.index("NTSTATUS AgxwConfigureUserUatVmLocked"):
+    KM_UAT.index("BOOLEAN AgxwResolveUserUatCpuSpanLocked")
+]
+require("AgxwConfigureFreshUserUatStateLocked(" in migrate and
+        "shared_state->ReferenceCount++;" in migrate and
+        "AgxwUnconfigureUserUatStateLocked(state)" in migrate and
+        migrate.index("AgxwConfigureFreshUserUatStateLocked(") <
+        migrate.index("state->ReferenceCount--;") <
+        migrate.index("device->UserUatState = target_state;"),
+        "SetRoot does not prepare the new mapper before retiring the old generation")
+unconfigure = KM_UAT[
+    KM_UAT.index("static NTSTATUS AgxwUnconfigureUserUatStateLocked"):
+    KM_UAT.index("static NTSTATUS AgxwConfigureFreshUserUatStateLocked")
+]
+require("AgxwQueueUnmapProcessRootGenerationLocked(" in unconfigure and
+        "AgxwQueueMapProcessRootGenerationLocked(" in unconfigure and
+        unconfigure.index("AgxwQueueUnmapProcessRootGenerationLocked(") <
+        unconfigure.index("agxw_kernel_uat_unconfigure(") <
+        unconfigure.index("State->Configured = FALSE;"),
+        "a retired mapper can outlive or lose its process-heap mirror")
+require("vm_device = Adapter->UserDevices[vm_id];" in QUEUE and
+        "AgxwQueueVmHeapDestroyLocked(vm_device);" in QUEUE,
+        "backend teardown can skip a lower heap alias after detaching a "
+        "higher-VM representative")
+require("if (Adapter != NULL && Step != 0u)" in QUEUE and
+        "QueueCreateFailureStep, 0" not in QUEUE,
+        "a successful sibling queue can erase the last queue-create failure")
 create_device = DEVICE.index("NTSTATUS AgxwCreateDevice")
 require("AgxwProcessDeviceCompatible" in DEVICE and
         DEVICE.index("AgxwDeviceLock(adapter);", create_device) <
         DEVICE.index("AgxwProcessDeviceCompatible", create_device),
         "CreateDevice does not validate process identity at its locked commit")
+destroy_device = DEVICE.index("NTSTATUS AgxwDestroyDevice")
+destroy_heap = DEVICE.index("AgxwQueueVmHeapDestroyLocked(device)",
+                            destroy_device)
+destroy_preflight = DEVICE.index("agxw_vm_lookup(", destroy_device)
+destroy_uat_preflight = DEVICE.index(
+    "AgxwUserUatDeviceCanDestroyLocked(device)", destroy_device)
+destroy_uat = DEVICE.index(
+    "AgxwDestroyUserUatDeviceLocked(device)", destroy_device)
+require(destroy_preflight < destroy_uat_preflight < destroy_heap < destroy_uat and
+        "vm_slot.live_references != 0u" in
+        DEVICE[destroy_preflight:destroy_heap] and
+        "vm_slot.description.runtime_device_cookie" in
+        DEVICE[destroy_preflight:destroy_heap] and
+        "STATUS_DEVICE_BUSY" in DEVICE[destroy_preflight:destroy_heap],
+        "DestroyDevice can irreversibly detach a shared root before its "
+        "VM-live-reference busy check")
 
 set_root = PROCESS[PROCESS.index("VOID AgxwSetRootPageTable"):]
 set_root_lock = set_root.index("AgxwProcessLock(adapter);")
@@ -101,6 +198,12 @@ require("agxw_uat_backend_context_set_root(\n"
         "AgxwConfigureUserUatVmLocked(adapter, vm_id)" in set_root and
         "for (" not in set_root,
         "SetRoot mutates more than the one context VidMm serialized")
+require("current_root != desired_root && context.root_owned == 0u" in
+        set_root and
+        "&adapter->UserUat, vm_id, current_root" in set_root and
+        set_root.index("AgxwConfigureUserUatVmLocked(adapter, vm_id)") <
+        set_root.index("&adapter->UserUat, vm_id, current_root"),
+        "a failed mapper-generation migration does not restore its borrowed root")
 require("AGXW_SET_ROOT_STAGE_ENTRY_NOT_READY" in set_root and
         "AGXW_SET_ROOT_DETAIL_ADAPTER_NOT_READY" in set_root and
         "FALSE, FALSE" in set_root and
@@ -160,9 +263,9 @@ for field in (
 ):
     require(field in HEADER and f"Adapter->{field}" in CAPS,
             f"SetRoot v43 field {field} is not exported append-only")
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 51u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 7832" in CONTRACT and
-        "sizeof(AGXW_ADAPTER) == 0x56818u" in HEADER and
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 52u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 7896" in CONTRACT and
+        "sizeof(AGXW_ADAPTER) == 0x57330u" in HEADER and
         'printf("SET_ROOT calls=%"' in PROBE and
         '" kind=%" PRIu32 " device=%"' in PROBE and
         "diagnostics.set_root_device_flags" in PROBE,
@@ -198,4 +301,4 @@ require("PagingPoisoned" not in paging_ready and
         "PagingPoisoned" not in build_paging,
         "a SetRoot failure can deadlock VidMm by disabling paging DDIs")
 
-print("process-root-ddi: OK (47 checks)")
+print("process-root-ddi: OK (59 checks)")

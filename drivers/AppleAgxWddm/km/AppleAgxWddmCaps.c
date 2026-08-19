@@ -24,8 +24,16 @@ _Static_assert(sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION) == sizeof(UINT32),
 
 /* GetPhysicalAdapterCapsSizeFromInterfaceVersion excludes the C structure's
  * trailing alignment padding.  On ARM64 the fields through Flags occupy 20
- * bytes although sizeof(DXGK_PHYSICALADAPTERCAPS) is 24.  The live 26200
- * WDDM-2.0 query supplies that exact 20-byte wire prefix. */
+ * bytes although sizeof(DXGK_PHYSICALADAPTERCAPS) is larger.  The live 26200
+ * WDDM-2.0 query supplied that exact 20-byte wire prefix.
+ *
+ * WDDM 2.1 appends VPRPagingNode, so a 2.1 OS sends 24 bytes instead.  This
+ * stays the MINIMUM the handler will accept rather than becoming 24: the extra
+ * field is only meaningful to a driver that reports
+ * DXGK_PHYSICALADAPTERFLAGS::VPRPagingContextRequired, which this one does
+ * not, and the handler zero-fills exactly OutputDataSize -- so a shorter
+ * buffer is served correctly and a longer one leaves VPRPagingNode at 0,
+ * naming the single execution node this part has. */
 #define AGXW_PHYSICAL_ADAPTER_CAPS_WDDM20_BYTES                         \
     ((ULONG)(FIELD_OFFSET(DXGK_PHYSICALADAPTERCAPS, Flags) +            \
              sizeof(DXGK_PHYSICALADAPTERFLAGS)))
@@ -102,7 +110,7 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
         return STATUS_BUFFER_TOO_SMALL;
     }
     caps = (DXGK_DRIVERCAPS *)Query->pOutputData;
-    /* The running OS can append fields beyond the WDDM 2.0 prefix this driver
+    /* The running OS can append fields beyond the WDDM 2.1 prefix this driver
      * compiled.  Clear the complete caller-owned output, as the working UTM
      * miniport does, so unknown/reserved tail bits cannot fail AddAdapter
      * validation. */
@@ -114,11 +122,20 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
 
     /*
      * Live 0.1.18/0.1.19 A/B evidence on the target OS settles the otherwise
-     * contradictory documentation: this WDDM 2.0 callback table must report
-     * DXGKDDI_WDDMv2 here.  Zero stopped admission immediately after
-     * DRIVERCAPS; 0x2000 advanced through physical-adapter and 64-bit caps.
+     * contradictory documentation: this field must report the model that
+     * matches the registered callback table, not a lower "safe" one.  Zero
+     * stopped admission immediately after DRIVERCAPS; 0x2000 advanced through
+     * physical-adapter and 64-bit caps while the table was WDDM 2.0.
+     *
+     * The table is now WDDM 2.1 (AGXW_DDI_INTERFACE_VERSION 0x6003, see
+     * AppleAgxWddm.h), so this has to move with it: DXGK_WDDMDEVICECAPS
+     * documents WDDMVersion as "same value as DXGK_DRIVERCAPS::WDDMVersion",
+     * and dxgkrnl cross-checks the model against DRIVER_INITIALIZATION_DATA::
+     * Version.  Reporting 0x2000 from a 0x6003 table is the same class of
+     * mismatch that produced STATUS_REVISION_MISMATCH when the two last
+     * disagreed in the other direction.
      */
-    caps->WDDMVersion = DXGKDDI_WDDMv2;
+    caps->WDDMVersion = DXGKDDI_WDDMv2_1;
 
     /* --- memory management: the load-bearing block --- */
     caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
@@ -149,12 +166,50 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     caps->MaxPointerWidth = 0;
     caps->MaxPointerHeight = 0;
     caps->PointerCaps.Value = 0;
-    caps->MaxOverlays = 0;
-    caps->MaxOverlayPlanes = 0;
+    caps->MaxOverlays = 1;
+    caps->MaxOverlayPlanes = 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */
     caps->SupportSmoothRotation = FALSE;
-    caps->SupportDirectFlip = FALSE;
-    caps->SupportMultiPlaneOverlay = FALSE;
+    /* DirectFlip means DWM's own composition surface may become scanout.
+     * Reporting FALSE while FlipCaps.FlipIndependent is TRUE is
+     * self-contradictory (FlipIndependent is a DirectFlip refinement: "MMIO
+     * flip to redirected surfaces bypassing DWM Present"), and DXGI resolves
+     * the contradiction by refusing a flip-model composition target for this
+     * adapter entirely -- the decision is made from these caps via
+     * D3DKMTQueryAdapterInfo, BEFORE any UMD entry point is called, which is
+     * why nothing in the user-mode driver ever reported an error.  Measured
+     * 0.1.355: DWM built "3 back buffers (pPrimaryDesc==NULL) + 1 separate
+     * primary + SetDisplayMode" -- the legacy blt-model fullscreen shape --
+     * then tore it down ~0.75x/s forever, pfnRotateResourceIdentities was
+     * never called once, and dxgkrnl held the source hidden
+     * (SetVidPnSourceVisibility on x1 / off x176, source_visible=0).
+     * DxgkDdiSetVidPnSourceAddress already flips an arbitrary allocation to
+     * DCP, which is all DirectFlip requires. */
+    caps->SupportDirectFlip = TRUE;
+    /* One plane, and it is DWM's own primary. Without this DWM will not offer
+     * a flip-model composition target at all and every present arrives as a
+     * blt. See the MPO block in AppleAgxWddmDisplay.c for the exact
+     * configuration this driver accepts. */
+    caps->SupportMultiPlaneOverlay = TRUE;
+    /* WDDM 2.1 additions to this structure.  DxgkDdiSetVidPnSourceAddress
+     * programs DCP by MMIO the moment it is called, so an MPO flip really is
+     * immediate -- the same statement FlipCaps.FlipImmediateMmIo already makes
+     * for the legacy path, and the one GetMultiPlaneOverlayCaps repeats as
+     * OverlayCaps.Immediate once the 2.2 uplift makes it reachable.
+     *
+     * MaxQueuedMultiPlaneOverlayFlipVSync must agree with MaxQueuedFlipOnVSync
+     * below: both are answered by the same physical structure, the
+     * AGXW_DISPLAY_FLIP_SLOT_COUNT (8) reservation ring, and MPO flips are
+     * translated into exactly the legacy flips that ring already holds.  A
+     * smaller number here would cap the flip-model swapchain depth DWM is
+     * allowed to build on top of the very path we are trying to make it use.
+     *
+     * CursorScaledWithMultiPlaneOverlayPlane0 stays FALSE: the cursor is drawn
+     * by software into the primary, so no hardware cursor is scaled with the
+     * plane.  HybridAcpiChainingRequired stays FALSE for the same reason
+     * HybridDiscrete/HybridIntegrated do -- there is one adapter. */
+    caps->SupportMultiPlaneOverlayImmediateFlip = TRUE;
+    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 3;
 
     /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
      * structure zero advertised a 2048x2048 ceiling, smaller than the native
@@ -166,7 +221,17 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     caps->PresentationCaps.AlignmentShift = 2;
     caps->PresentationCaps.MaxTextureWidthShift = 1;
     caps->PresentationCaps.MaxTextureHeightShift = 0;
-    caps->PresentationCaps.NoScreenToScreenBlt = 1;
+    /* NoScreenToScreenBlt says "this driver cannot blt primary->primary".
+     * That is true of the internal GDI path, but DXGI reads it as a statement
+     * about the blt PRESENT path as a whole.  DXGI already declines flip-model
+     * for this adapter (measured 0.1.377: DWM's swapchain comes back
+     * bind=0xa8 with pPrimaryDesc on the primary only -- the blt-model shape),
+     * so advertising "no blt" on top of that leaves the compositor with no
+     * present path at all, which is exactly what the counters show:
+     * Present=0, Blt=0, Rotate=0 while DWM rebuilds the swapchain forever.
+     * The offscreen->primary blt a present actually needs is not
+     * screen-to-screen, and AgxwExecuteCddPresent services it. */
+    caps->PresentationCaps.NoScreenToScreenBlt = 0;
     caps->PresentationCaps.DriverSupportsCddDwmInterop = 1;
     /* AGX user UAT leaves use Asahi's non-snooping AttrIndex-2 memory class.
      * The CPU and GPU share physical pages, but not a coherent cache domain.
@@ -182,15 +247,38 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * DirectFlip, or a VidPN topology.
      */
     caps->FlipCaps.FlipOnVSyncMmIo = TRUE;
-    /* One retained pending surface is latched at the next synthesized VSync.
-     * A zero queue depth contradicts FlipOnVSyncMmIo and tells DWM that no
-     * composition flip can be pending at all. */
-    caps->MaxQueuedFlipOnVSync = 1;
+    /* Advertise the depth this driver can actually service.  A retained
+     * pending surface is latched at the next synthesized VSync, and the flip
+     * queue holds AGXW_DISPLAY_FLIP_SLOT_COUNT (8) reservations -- claiming 1
+     * under-reported that by 8x.  A depth of 1 tells the runtime only a single
+     * composition flip may ever be outstanding, which is not enough for DWM's
+     * 3-buffer flip-model swapchain: measured 0.1.353, DWM built a swapchain
+     * (3 back buffers + 1 primary), called SetDisplayMode successfully, then
+     * discarded and rebuilt it ~0.75x/s forever without ever presenting, and
+     * pfnRotateResourceIdentities -- which the runtime calls only for a
+     * flip-model swapchain -- was never called once.  Keep a margin below the
+     * 8 physical slots so a deferred/occluded flip always has room. */
+    caps->MaxQueuedFlipOnVSync = 3;
     /* With one source/child dxgkrnl creates a display core and applies the
      * full-WDDM >=1.3 validator.  Independent flip is mandatory there (and
      * is set by Microsoft's full render sample); the former render-only FDO
      * skipped that branch because it had no display core. */
     caps->FlipCaps.FlipIndependent = TRUE;
+    /* FlipIndependent alone says "this driver CAN flip a redirected surface
+     * without a DWM Present"; DdiPresentForIFlip is what actually makes
+     * dxgkrnl ROUTE that present to DxgkDdiPresent.  Claiming the first
+     * without the second is why the flip DDI has never been entered once --
+     * measured FLIP_PRESENT entry=0 on every boot while DWM built the
+     * blt-model swapchain shape instead (3 back buffers with
+     * pPrimaryDesc==NULL plus a separate primary, and
+     * pfnRotateResourceIdentities never called).  The flip path exists and is
+     * fully instrumented (AGXW_FLIP_REJECT_*); it has simply never been asked.
+     *
+     * FlipImmediateMmIo is the same statement for the non-VSync case:
+     * DxgkDdiSetVidPnSourceAddress already programs DCP by MMIO the moment it
+     * is called, which IS an immediate MMIO flip. */
+    caps->FlipCaps.DdiPresentForIFlip = TRUE;
+    caps->FlipCaps.FlipImmediateMmIo = TRUE;
 
     /* One NTAS0024 FDO owns AGX render/compute and the DCP panel. It is not a
      * hybrid pair and must not trigger dList selection or cross-adapter DWM. */
@@ -407,6 +495,14 @@ static NTSTATUS AgxwQuerySegment4(PAGXW_ADAPTER Adapter,
     seg->Flags.Aperture = 1;
     /* Same physical UMA pages does not imply I/O cache coherency. */
     seg->Flags.CacheCoherent = 0;
+    /* 0.1.431: this segment holds the primary, and DxgkDdiSetVidPnSourceAddress
+     * can point DCP at any allocation resident in it, so it IS directly
+     * flippable.  Leaving DXGK_SEGMENTFLAGS.DirectFlip clear while the adapter
+     * reports SupportDirectFlip = TRUE and FlipCaps.FlipIndependent = TRUE
+     * contradicted both: the adapter offers a flip-model composition target
+     * and the segment backing it then declares it cannot be flipped to, so the
+     * compositor's surface is CPU-copied instead of scanned out. */
+    seg->Flags.DirectFlip = 1;
     /* VidMm may select its 64 KiB leaf format only when both allocation
      * alignment/size and the resident segment advertise this capability. */
     seg->Flags.Use64KBPages = 1;
@@ -633,6 +729,14 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.display_map_count =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->DisplayScanoutMapCount, 0, 0);
+        diagnostics.vidpn_visibility_on_count =
+            AgxwDiagRead32(&Adapter->VidPnVisibilityOnCount);
+        diagnostics.vidpn_visibility_off_count =
+            AgxwDiagRead32(&Adapter->VidPnVisibilityOffCount);
+        diagnostics.vidpn_visibility_last =
+            AgxwDiagRead32(&Adapter->VidPnVisibilityLast);
+        diagnostics.vidpn_visibility_last_source =
+            AgxwDiagRead32(&Adapter->VidPnVisibilityLastSource);
         diagnostics.display_present_attempt_count =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->DisplayScanoutPresentAttemptCount, 0, 0);
@@ -810,6 +914,258 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
                 &Adapter->SubmitDiagDdiStage, 0, 0);
         diagnostics.submit_ddi_status = InterlockedCompareExchange(
             &Adapter->SubmitDiagDdiStatus, 0, 0);
+        diagnostics.submit_ddi_failure_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFailureCount, 0, 0);
+        diagnostics.submit_ddi_first_failure_stage =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureStage, 0, 0);
+        diagnostics.submit_ddi_first_failure_status =
+            InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureStatus, 0, 0);
+        diagnostics.submit_ddi_last_success_entry =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiLastSuccessEntry, 0, 0);
+        diagnostics.queue_destroy_live_records =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->QueueDestroyLiveRecords, 0, 0);
+        diagnostics.queue_destroy_prepared_record =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->QueueDestroyPreparedRecord, 0, 0);
+        diagnostics.queue_destroy_pending_commands =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->QueueDestroyPendingCommands, 0, 0);
+        diagnostics.submit_walk_fail_site =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagWalkFailSite, 0, 0);
+        diagnostics.submit_walk_fail_vm =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagWalkFailVm, 0, 0);
+        diagnostics.submit_walk_fail_va_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagWalkFailVaLow, 0, 0);
+        diagnostics.display_blt_flip_queued =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayBltFlipQueuedCount, 0, 0);
+        diagnostics.display_blt_flip_no_slot =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayBltFlipNoSlotCount, 0, 0);
+        diagnostics.display_blt_flip_refused =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayBltFlipRefusedCount, 0, 0);
+        diagnostics.alias_byte_or =
+            (uint32_t)InterlockedCompareExchange(&Adapter->AliasByteOr, 0, 0);
+        diagnostics.alias_pages_sampled =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AliasPagesSampled, 0, 0);
+        diagnostics.alias_pages_nonzero =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AliasPagesNonZero, 0, 0);
+        diagnostics.alias_refresh_ok =
+            (uint32_t)InterlockedCompareExchange(&Adapter->AliasRefreshOk, 0, 0);
+        diagnostics.alias_refresh_skipped_dirty =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AliasRefreshSkippedDirty, 0, 0);
+        diagnostics.alias_refresh_failed =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AliasRefreshFailed, 0, 0);
+        diagnostics.flip_alloc_width =
+            (uint32_t)InterlockedCompareExchange(&Adapter->FlipAllocWidth, 0, 0);
+        diagnostics.flip_alloc_height =
+            (uint32_t)InterlockedCompareExchange(&Adapter->FlipAllocHeight, 0, 0);
+        diagnostics.flip_alloc_format =
+            (uint32_t)InterlockedCompareExchange(&Adapter->FlipAllocFormat, 0, 0);
+        diagnostics.flip_alloc_size_low =
+            (uint32_t)InterlockedCompareExchange(&Adapter->FlipAllocSizeLow, 0, 0);
+        diagnostics.flip_alloc_size_high =
+            (uint32_t)InterlockedCompareExchange(&Adapter->FlipAllocSizeHigh, 0, 0);
+        diagnostics.display_compat_copy_skipped =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayCompatCopySkippedCount, 0, 0);
+        diagnostics.cdd_vm_translate_mask =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CddVmTranslateMask, 0, 0);
+        diagnostics.cdd_vm_content_mask =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CddVmContentMask, 0, 0);
+        diagnostics.cdd_vm_used =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CddVmSweepUsedVm, 0, 0);
+        diagnostics.display_scanout_fallback_backed =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutFallbackBacked, 0, 0);
+        diagnostics.display_fallback_resync_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayFallbackResyncCount, 0, 0);
+        diagnostics.display_fallback_resync_failures =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayFallbackResyncFailures, 0, 0);
+        diagnostics.flip_alloc_shadow_pages =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FlipAllocShadowPages, 0, 0);
+        diagnostics.alias_mirror_byte_or =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AliasMirrorByteOr, 0, 0);
+        diagnostics.mpo_check_count =
+            (uint32_t)InterlockedCompareExchange(&Adapter->MpoCheckCount, 0, 0);
+        diagnostics.mpo_check_supported_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MpoCheckSupportedCount, 0, 0);
+        diagnostics.mpo_check_last_reject =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MpoCheckLastReject, 0, 0);
+        diagnostics.mpo_set_address_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MpoSetAddressCount, 0, 0);
+        diagnostics.mailbox_drain_fail_status =
+            InterlockedCompareExchange(
+                &Adapter->MailboxDrainFailStatus, 0, 0);
+        diagnostics.completion_drain_not_ready_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CompletionDrainNotReadyCount, 0, 0);
+        diagnostics.completion_drain_not_ready_streak =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CompletionDrainNotReadyStreak, 0, 0);
+        /* Publish where fw_status physically lives so the hypervisor can read
+         * the firmware's own progress state while the adapter is wedged --
+         * at which point this diagnostics path itself can no longer answer.
+         * See the contract comment on firmware_status_physical. */
+        /* Copy the LATCHED address; see AGXW_ADAPTER.FirmwareStatusPhysicalLatched.
+         * Recomputing here fails on the recovery path because InitdataPublished
+         * is already cleared by then. */
+        diagnostics.firmware_status_physical =
+            Adapter->FirmwareStatusPhysicalLatched;
+        diagnostics.firmware_status_physical_reason =
+            (Adapter->FirmwareStatusPhysicalLatched != 0ull) ? 0u : 9u;
+        /* Read-only snapshot of the firmware's half of the UAT PPL handoff.
+         * Never takes the Dekker lock: this runs on the TDR/diagnostics path,
+         * where blocking on a firmware that is already not responding would
+         * turn a diagnostic into a second hang. Torn reads are acceptable for
+         * a census; a stuck slot stays stuck. */
+        diagnostics.uat_handoff_flush_first_index = 0xffffffffu;
+        if (Adapter->UatHandoff != NULL &&
+            Adapter->UatHandoffLength >=
+                sizeof(struct ntasi_agx_uat_handoff)) {
+            volatile struct ntasi_agx_uat_handoff *handoff =
+                Adapter->UatHandoff;
+            uint32_t slot;
+
+            diagnostics.uat_handoff_magic_fw_ok =
+                handoff->magic_fw == NTASI_AGX_UAT_PPL_MAGIC ? 1u : 0u;
+            diagnostics.uat_handoff_cur_slot = handoff->cur_slot;
+            for (slot = 0u; slot <= NTASI_AGX_UAT_NUM_CONTEXTS; slot++) {
+                uint64_t state = handoff->flush[slot].state;
+
+                if (state == 0u)
+                    continue;
+                diagnostics.uat_handoff_flush_pending_count++;
+                if (diagnostics.uat_handoff_flush_first_index == 0xffffffffu) {
+                    diagnostics.uat_handoff_flush_first_index = slot;
+                    diagnostics.uat_handoff_flush_first_state =
+                        (uint32_t)state;
+                }
+            }
+        }
+        diagnostics.tdr_fence_census_outstanding =
+            AgxwDiagRead32(&Adapter->TdrFenceCensusOutstanding);
+        diagnostics.tdr_fence_census_notify_in_progress =
+            AgxwDiagRead32(&Adapter->TdrFenceCensusNotifyInProgress);
+        diagnostics.tdr_fence_census_oldest_slot =
+            AgxwDiagRead32(&Adapter->TdrFenceCensusOldestSlot);
+        diagnostics.tdr_fence_census_oldest_fence =
+            AgxwDiagRead32(&Adapter->TdrFenceCensusOldestFence);
+        diagnostics.tdr_fence_census_oldest_queue =
+            AgxwDiagRead32(&Adapter->TdrFenceCensusOldestQueue);
+        diagnostics.tdr_fence_census_oldest_token_low =
+            AgxwDiagRead32(&Adapter->TdrFenceCensusOldestTokenLow);
+        diagnostics.tdr_fence_census_oldest_token_high =
+            AgxwDiagRead32(&Adapter->TdrFenceCensusOldestTokenHigh);
+        diagnostics.resubmission_completed_count =
+            AgxwDiagRead32(&Adapter->ResubmissionCompletedCount);
+        diagnostics.resubmission_last_fence =
+            AgxwDiagRead32(&Adapter->ResubmissionLastFence);
+        diagnostics.write_set_fault_count =
+            AgxwDiagRead32(&Adapter->WriteSetFaultCount);
+        diagnostics.write_set_fault_last_flags =
+            AgxwDiagRead32(&Adapter->WriteSetFaultLastFlags);
+        diagnostics.gate_fault_count =
+            AgxwDiagRead32(&Adapter->GateFaultCount);
+        diagnostics.paging_unexpected_node_count =
+            AgxwDiagRead32(&Adapter->PagingUnexpectedNodeCount);
+        diagnostics.paging_unexpected_node_last =
+            AgxwDiagRead32(&Adapter->PagingUnexpectedNodeLast);
+        diagnostics.paging_unexpected_engine_last =
+            AgxwDiagRead32(&Adapter->PagingUnexpectedEngineLast);
+        diagnostics.legacy_unexpected_shape_count =
+            AgxwDiagRead32(&Adapter->LegacyUnexpectedShapeCount);
+        diagnostics.legacy_unexpected_shape_flags =
+            AgxwDiagRead32(&Adapter->LegacyUnexpectedShapeFlags);
+        diagnostics.legacy_unexpected_shape_fence =
+            AgxwDiagRead32(&Adapter->LegacyUnexpectedShapeFence);
+        diagnostics.completion_fault_reports =
+            AgxwDiagRead32(&Adapter->CompletionFaultReports);
+        diagnostics.completion_first_fault_fence =
+            AgxwDiagRead32(&Adapter->CompletionFirstFaultFence);
+        diagnostics.completion_first_fault_reason =
+            AgxwDiagRead32(&Adapter->CompletionFirstFaultReason);
+        diagnostics.preempt_command_count =
+            AgxwDiagRead32(&Adapter->PreemptCommandCount);
+        diagnostics.preempt_last_fence =
+            AgxwDiagRead32(&Adapter->PreemptLastFence);
+        diagnostics.preempt_enqueue_refused =
+            AgxwDiagRead32(&Adapter->PreemptEnqueueRefused);
+        diagnostics.tdr_preempt_depth =
+            AgxwDiagRead32(&Adapter->TdrPreemptDepth);
+        diagnostics.tdr_preempt_head_fence =
+            AgxwDiagRead32(&Adapter->TdrPreemptHeadFence);
+        diagnostics.query_engine_status_count =
+            AgxwDiagRead32(&Adapter->QueryEngineStatusCount);
+        diagnostics.query_engine_status_last_responsive =
+            AgxwDiagRead32(&Adapter->QueryEngineStatusLastResponsive);
+        diagnostics.legacy_notify_enqueued =
+            AgxwDiagRead32(&Adapter->LegacyNotifyEnqueued);
+        diagnostics.legacy_notify_refused =
+            AgxwDiagRead32(&Adapter->LegacyNotifyRefused);
+        diagnostics.tdr_legacy_notify_depth =
+            AgxwDiagRead32(&Adapter->TdrLegacyNotifyDepth);
+        diagnostics.tdr_legacy_notify_head_fence =
+            AgxwDiagRead32(&Adapter->TdrLegacyNotifyHeadFence);
+        diagnostics.kick_send_attempts =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->KickSendAttempts, 0, 0);
+        diagnostics.kick_send_timeouts =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->KickSendTimeouts, 0, 0);
+        diagnostics.kick_send_failures =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->KickSendFailures, 0, 0);
+        diagnostics.kick_send_not_ready =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->KickSendNotReady, 0, 0);
+        diagnostics.mailbox_poisoned =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxPoisoned, 0, 0);
+        diagnostics.mailbox_overflow =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MailboxOverflow, 0, 0);
+        diagnostics.firmware_down_first_site =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FirmwareDownFirstSite, 0, 0);
+        diagnostics.firmware_down_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FirmwareDownCount, 0, 0);
+        diagnostics.create_allocation_entry_reason =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CreateAllocationEntryReason, 0, 0);
+        diagnostics.submit_advisory_unmapped_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagAdvisoryUnmappedCount, 0, 0);
+        diagnostics.submit_walk_fail_va_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagWalkFailVaHigh, 0, 0);
+        diagnostics.queue_destroy_pending_events =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->QueueDestroyPendingEvents, 0, 0);
         diagnostics.submit_ddi_flags =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->SubmitDiagDdiFlags, 0, 0);
@@ -1619,6 +1975,12 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.render_tdr_fragment_finalize_has_attachments =
             AgxwDiagRead32(
                 &Adapter->SubmitRenderTdrFragmentFinalizeHasAttachments);
+        diagnostics.render_tdr_fragment_work_dva_low = AgxwDiagRead32(
+            &Adapter->SubmitRenderTdrFragmentWorkDvaLow);
+        diagnostics.render_tdr_fragment_work_dva_high = AgxwDiagRead32(
+            &Adapter->SubmitRenderTdrFragmentWorkDvaHigh);
+        diagnostics.render_tdr_retained_backing_count = AgxwDiagRead32(
+            &Adapter->SubmitRenderTdrRetainedBackingCount);
         diagnostics.pnp_stop_attempts = AgxwDiagRead32(
             &Adapter->PnpStopAttempts);
         diagnostics.pnp_stop_successes = AgxwDiagRead32(
@@ -1928,6 +2290,12 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             (int32_t)AgxwDiagRead32(&Adapter->CddFallbackFailPageIndex);
         diagnostics.cdd_fallback_fail_predicate =
             AgxwDiagRead32(&Adapter->CddFallbackFailPredicate);
+        diagnostics.cdd_fallback_fail_like_count =
+            AgxwDiagRead32(&Adapter->CddFallbackFailLikeCount);
+        diagnostics.cdd_fallback_fail_last_page =
+            AgxwDiagRead32(&Adapter->CddFallbackFailLastPage);
+        diagnostics.cdd_fallback_scanned_pages =
+            AgxwDiagRead32(&Adapter->CddFallbackScannedPages);
         diagnostics.cdd_fallback_fail_record_state =
             AgxwDiagRead32(&Adapter->CddFallbackFailRecordState);
         diagnostics.cdd_patch_call_count =
@@ -1942,6 +2310,29 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             AgxwDiagRead32(&Adapter->CddPatchPromotedCount);
         diagnostics.cdd_patch_last_patch_list_length =
             AgxwDiagRead32(&Adapter->CddPatchLastPatchListLength);
+        diagnostics.flip_present_entry =
+            AgxwDiagRead32(&Adapter->FlipPresentEntryCount);
+        diagnostics.flip_present_ready =
+            AgxwDiagRead32(&Adapter->FlipPresentReadyCount);
+        diagnostics.flip_present_reject =
+            AgxwDiagRead32(&Adapter->FlipPresentRejectCount);
+        diagnostics.flip_present_reject_reason =
+            AgxwDiagRead32(&Adapter->FlipPresentLastRejectReason);
+        for (ULONG isr_i = 0; isr_i < 8u; ++isr_i)
+            diagnostics.isr_message_counts[isr_i] =
+                AgxwDiagRead32(&Adapter->IsrMessageCounts[isr_i]);
+        diagnostics.isr_last_message =
+            AgxwDiagRead32(&Adapter->IsrLastMessage);
+        diagnostics.isr_unclaimed_entries =
+            AgxwDiagRead32(&Adapter->IsrUnclaimedEntries);
+        diagnostics.isr_last_gate_mask =
+            AgxwDiagRead32(&Adapter->IsrLastGateMask);
+        diagnostics.isr_gated_entries =
+            AgxwDiagRead32(&Adapter->IsrGatedEntries);
+        diagnostics.completion_poison_site =
+            AgxwDiagRead32(&Adapter->CompletionPoisonSite);
+        diagnostics.completion_poison_status =
+            AgxwDiagRead32(&Adapter->CompletionPoisonStatus);
         diagnostics.cdd_source_va_low =
             AgxwDiagRead32(&Adapter->CddSourceVaLow);
         diagnostics.cdd_source_va_high =
@@ -1978,6 +2369,8 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             AgxwDiagRead32(&Adapter->IsrDisplayClaims);
         diagnostics.isr_mailbox_messages =
             AgxwDiagRead32(&Adapter->IsrMailboxMessages);
+        /* v52: exact AGBP bitmap census and last CreateAllocation failure. */
+        AgxwFillMemoryDiagnostics(Adapter, diagnosticsOutput);
         /* v51: adoption counters + the on-demand read of the latched
          * panel-source pages (see AgxwFillAdoptionDiagnostics).  In the
          * bisect configuration the call compiles out and the adoption

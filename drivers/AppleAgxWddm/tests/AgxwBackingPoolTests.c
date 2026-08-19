@@ -59,8 +59,10 @@ static void make_valid(uint8_t page[0x4000])
 int main(void)
 {
     uint8_t page[0x4000];
+    uint32_t bitmap[4] = {0};
     struct agxw_backing_pool_v1 output;
     struct agxw_backing_pool_v1 *header;
+    struct agxw_backing_pool_zone_stats stats;
     int result;
 
     make_valid(page);
@@ -121,6 +123,27 @@ int main(void)
               NULL, sizeof(page), 0u, 0u, &output) ==
               AGXW_BACKING_POOL_ERR_ARGUMENT,
           "NULL header rejected");
+
+    bitmap[0] = UINT32_C(0x0000ff0f);
+    bitmap[1] = UINT32_C(0x80000001);
+    check(agxw_backing_pool_zone_stats(
+              bitmap, 128u, 0u, 64u, &stats) == AGXW_BACKING_POOL_OK &&
+              stats.used_pages == 14u && stats.free_pages == 50u &&
+              stats.largest_free_run == 30u,
+          "fragmented zone reports exact used/free/largest-run counts");
+    check(agxw_backing_pool_zone_stats(
+              bitmap, 128u, 64u, 64u, &stats) == AGXW_BACKING_POOL_OK &&
+              stats.used_pages == 0u && stats.free_pages == 64u &&
+              stats.largest_free_run == 64u,
+          "disjoint empty zone reports its complete free run");
+    check(agxw_backing_pool_zone_stats(
+              bitmap, 128u, 96u, 33u, &stats) ==
+              AGXW_BACKING_POOL_ERR_ARGUMENT,
+          "zone past bitmap end rejected");
+    check(agxw_backing_pool_zone_stats(
+              NULL, 128u, 0u, 64u, &stats) ==
+              AGXW_BACKING_POOL_ERR_ARGUMENT,
+          "NULL bitmap rejected");
 
     printf("agxw-backing-pool: PASS (%d checks)\n", g_checks);
     return 0;

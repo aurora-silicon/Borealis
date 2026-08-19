@@ -144,7 +144,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 51u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 86u
 
 /* v43 SetRootPageTable decision boundary. The stage is the terminal boundary;
  * detail records its exact first failed predicate. ENTRY_NOT_READY is a
@@ -346,6 +346,28 @@ enum agxw_lifecycle_restart_stage {
     AGXW_LIFECYCLE_RESTART_FRESH_FIRMWARE = 8,
     AGXW_LIFECYCLE_RESTART_FRESH_QUEUE = 9,
     AGXW_LIFECYCLE_RESTART_LIVE = 10,
+};
+
+/* v52 CreateAllocation failure-stage ABI.  A stage names the operation whose
+ * failure status was returned; cache class describes the validated request. */
+enum agxw_create_allocation_failure_stage {
+    AGXW_CREATE_ALLOCATION_FAILURE_NONE = 0,
+    AGXW_CREATE_ALLOCATION_FAILURE_ENTRY = 1,
+    AGXW_CREATE_ALLOCATION_FAILURE_CONTRACT = 2,
+    AGXW_CREATE_ALLOCATION_FAILURE_METADATA = 3,
+    AGXW_CREATE_ALLOCATION_FAILURE_SIZE = 4,
+    AGXW_CREATE_ALLOCATION_FAILURE_PRIMARY_RESERVE = 5,
+    AGXW_CREATE_ALLOCATION_FAILURE_FALLBACK_PROVISION = 6,
+    AGXW_CREATE_ALLOCATION_FAILURE_PRIMARY_ATTACH = 7,
+    AGXW_CREATE_ALLOCATION_FAILURE_RESOURCE_METADATA = 8,
+    AGXW_CREATE_ALLOCATION_FAILURE_ADMISSION_LIMIT = 9,
+    AGXW_CREATE_ALLOCATION_FAILURE_ADOPT = 10,
+};
+
+enum agxw_create_allocation_cache_class {
+    AGXW_CREATE_ALLOCATION_CACHE_UNKNOWN = 0,
+    AGXW_CREATE_ALLOCATION_CACHE_CACHED = 1,
+    AGXW_CREATE_ALLOCATION_CACHE_NONCACHED = 2,
 };
 
 struct agxw_paging_diagnostics {
@@ -1169,9 +1191,510 @@ struct agxw_paging_diagnostics {
     uint32_t scanout_sample_byte_or;
     uint32_t scanout_sample_adopted;
     uint32_t scanout_sample_generation;
+    /* v52: exact AGBP admission pressure.  Zone triples are used/free/largest
+     * contiguous free run in native 16-KiB pages, sampled under DeviceLock.
+     * The CreateAllocation latch records only failures; requested_size is the
+     * unrounded UMD request and cache_class is the enum above. */
+    uint32_t backing_pool_lease_count;
+    uint32_t backing_pool_leased_pages;
+    uint32_t backing_pool_high_water_pages;
+    uint32_t backing_pool_lease_failures;
+    uint32_t backing_pool_cached_used_pages;
+    uint32_t backing_pool_cached_free_pages;
+    uint32_t backing_pool_cached_largest_free_run;
+    uint32_t backing_pool_noncached_used_pages;
+    uint32_t backing_pool_noncached_free_pages;
+    uint32_t backing_pool_noncached_largest_free_run;
+    uint32_t create_allocation_failure_count;
+    uint32_t create_allocation_failure_stage;
+    int32_t create_allocation_failure_status;
+    uint32_t create_allocation_failure_requested_size_low;
+    uint32_t create_allocation_failure_requested_size_high;
+    uint32_t create_allocation_failure_cache_class;
+    /* v53: DestroyAllocation refusals.  dxgkrnl never retries a failed
+     * DxgkDdiDestroyAllocation, so every refusal here is a permanent backing-
+     * pool lease leak -- the pool then fills and CreateAllocation starts
+     * answering D3DERR_OUTOFVIDEOMEMORY on a machine with free memory.
+     * destroy_allocation_deferred counts allocations that were retired
+     * asynchronously instead of refused. */
+    uint32_t destroy_allocation_busy_count;
+    uint32_t destroy_allocation_deferred_count;
+    uint32_t destroy_allocation_pending_count;
+    uint32_t destroy_allocation_reaped_count;
+    /* v54: what the CDD blit actually READ.  The destination scanout buffer
+     * being all zeros does not say whether dxgkrnl handed us a black frame or
+     * whether we read the wrong pages -- these say which.  byte_or accumulates
+     * sampled source bytes across every copy; nonzero_chunks counts chunks
+     * whose sample was not all zero. */
+    uint32_t cdd_copy_source_byte_or;
+    uint32_t cdd_copy_source_nonzero_chunks;
+    uint32_t cdd_copy_source_chunks;
+    /* DXGKARG_CREATEALLOCATION.Flags.Value as the KMD received it, latched on
+     * the most recent PRIMARY create.  Bit 0 is Resource: dxgkrnl only mints
+     * the KM resource (and with it any shareable identity) when it sets that,
+     * so this says whether a hkmresource=0 came from the runtime or from us. */
+    uint32_t create_allocation_last_ddi_flags;
+    /* v55: display-flip poison. Once poisoned every flip and the vsync control
+     * refuse, so the VidPn source is never shown again and the compositor
+     * never presents -- a black desktop with no other error anywhere. reason
+     * is AGXW_FLIP_POISON_* and names the site that fired. */
+    /* v56: reclamation accounting -- calls received vs allocations actually
+     * retired. Distinguishes "dxgkrnl never asked" from "we did not free". */
+    uint32_t destroy_allocation_calls;
+    uint32_t destroy_allocation_freed;
+    uint32_t display_flip_poisoned;
+    uint32_t display_flip_poison_reason;
+    /* v57: the FLIP present path DWM actually uses. It was entirely
+     * uninstrumented, so "the compositor never presented" and "we refused
+     * every present" were indistinguishable. reject_reason is
+     * AGXW_FLIP_REJECT_* and names the gate. */
+    uint32_t flip_present_entry;
+    uint32_t flip_present_ready;
+    uint32_t flip_present_reject;
+    uint32_t flip_present_reject_reason;
+    /* v58: per-MessageNumber ISR entry counts. An interrupt storm (25k/s,
+     * nothing claimed) is invisible without knowing which source fires. */
+    uint32_t isr_message_counts[8];
+    uint32_t isr_last_message;
+    uint32_t isr_unclaimed_entries;
+    /* v59: which mailbox-drain gate made the ISR abdicate (bitmask). */
+    uint32_t isr_last_gate_mask;
+    uint32_t isr_gated_entries;
+    /* v60: which site poisoned completion / cleared FirmwareBooted. */
+    uint32_t completion_poison_site;
+    uint32_t completion_poison_status;
+    /* v61: submissions the scheduler rejected, and what still pins a queue at
+     * DestroyContext.  Only the LAST submit failure was recorded before, so a
+     * single late failure and a permanently failing submit path looked the
+     * same -- and the desktop being blank while presents are counted is
+     * exactly what a failing submit path produces.  The first failure is
+     * latched separately from the last because the first one explains the
+     * cause and every later one is usually its consequence.
+     *
+     * queue_destroy_* are the three things ntasi_agx_queue_can_destroy() can
+     * refuse on, sampled at the most recent stage-3 refusal.  A queue with
+     * live_records != 0 is one whose outcomes were never taken; pending
+     * commands/events mean firmware work that never retired. */
+    uint32_t submit_ddi_failure_count;
+    uint32_t submit_ddi_first_failure_stage;
+    int32_t submit_ddi_first_failure_status;
+    uint32_t submit_ddi_last_success_entry;
+    uint32_t queue_destroy_live_records;
+    uint32_t queue_destroy_prepared_record;
+    uint32_t queue_destroy_pending_commands;
+    uint32_t queue_destroy_pending_events;
+    /* v62: the GPU VA whose UAT walk failed while validating a submission's
+     * declared read/write set.  STATUS_CONFLICTING_ADDRESSES from those walks
+     * means the packet named a range that is not mapped in this VM -- the
+     * submission is rejected and the frame is silently lost, with nothing
+     * anywhere naming the address.  site is AGXW_SUBMIT_WALK_SITE_*. */
+    uint32_t submit_walk_fail_site;
+    uint32_t submit_walk_fail_vm;
+    uint32_t submit_walk_fail_va_low;
+    uint32_t submit_walk_fail_va_high;
+    uint32_t submit_advisory_unmapped_count;
+    /* v63: WHICH predicate refused a CreateAllocation at stage ENTRY.
+     * ENTRY has several distinct STATUS_INVALID_PARAMETER returns and the
+     * stage alone cannot tell them apart -- yet they have opposite
+     * diagnoses: bad arguments from the runtime vs an adapter that has gone
+     * unusable underneath it. Bitmask of AGXW_CREATE_ALLOCATION_ENTRY_*. */
+    uint32_t create_allocation_entry_reason;
+    /* v63: the firmware retirement itself. mailbox_poisoned was never
+     * exposed, so "poison=0" read as healthy while the mailbox path had
+     * already taken the firmware down. first_site is the __LINE__ of the
+     * first code path that cleared FirmwareBooted. */
+    uint32_t mailbox_poisoned;
+    uint32_t mailbox_overflow;
+    uint32_t firmware_down_first_site;
+    uint32_t firmware_down_count;
+    /* Drains deferred because the event channel was not published yet. */
+    uint32_t completion_drain_not_ready_count;
+    uint32_t completion_drain_not_ready_streak;
+    int32_t mailbox_drain_fail_status;
+    /* v64: multi-plane overlay. mpo_set_address_count > 0 is the proof that
+     * DWM stopped blt-presenting and started flipping. */
+    uint32_t mpo_check_count;
+    uint32_t mpo_check_supported_count;
+    uint32_t mpo_check_last_reject;
+    uint32_t mpo_set_address_count;
+    /* v65: flips queued to re-present the primary after a blt present. */
+    uint32_t display_blt_flip_queued;
+    uint32_t display_blt_flip_no_slot;
+    uint32_t display_blt_flip_refused;
+    uint32_t reserved_v65_tail;
+    /* v66: WHY the display fallback copy delivers stale bytes.
+     *
+     * That copy reads an AGBP mirror of the allocation, and the mirror is
+     * only filled at MapScanout time or on a flip cache-hit -- neither of
+     * which happens for the buffers a compositor rotates through once DCP
+     * stops retiring scanout surfaces.  Refreshing each page from the live
+     * VidMm alias first was measured NOT to change the panel, which leaves
+     * exactly two possibilities, and these fields separate them:
+     *
+     *  - alias_refresh_skipped_dirty > 0 with alias_byte_or != 0: the source
+     *    holds pixels and the gpu_dirty guard is what withholds them.
+     *  - alias_byte_or == 0 across alias_pages_sampled: the allocation the
+     *    display is copying simply never receives the compositor's output,
+     *    and no amount of refreshing it will ever produce a frame.
+     *
+     * The sample is bounded to a few words per page, taken at copy time. */
+    uint32_t alias_byte_or;
+    uint32_t alias_pages_sampled;
+    uint32_t alias_pages_nonzero;
+    uint32_t alias_refresh_ok;
+    uint32_t alias_refresh_skipped_dirty;
+    uint32_t alias_refresh_failed;
+    uint32_t alias_mirror_byte_or;
+    uint32_t reserved_v66_tail;
+    /* Identity of the allocation the last flip named. */
+    uint32_t flip_alloc_width;
+    uint32_t flip_alloc_height;
+    uint32_t flip_alloc_format;
+    uint32_t flip_alloc_size_low;
+    uint32_t flip_alloc_size_high;
+    uint32_t flip_alloc_shadow_pages;
+    /* Which memory the mapped scanout surface is built from, and how often the
+     * fallback backing is resynced.  This decides whether the CDD blit writes
+     * the pages DCP actually scans: an aperture-direct surface is scanned at
+     * the pages the blit already writes, while a fallback-backed surface is
+     * scanned at AGBP backing the per-row blit never touches -- which shows as
+     * a black panel with every counter green. */
+    uint32_t display_scanout_fallback_backed;
+    uint32_t display_fallback_resync_count;
+    uint32_t display_fallback_resync_failures;
+    uint32_t display_compat_copy_skipped;
+    /* Which VMs can translate the CDD blit's source VA and which of those hold
+     * non-zero bytes.  The blit resolves its source purely by GPU VA in the
+     * presenting context's VM (the GDI submission carries no patch list), and
+     * that read succeeds while returning zeros -- the signature of a valid VA
+     * resolved in the wrong address space.  content_mask names the VM that
+     * actually holds the composed pixels, or proves no VM does. */
+    uint32_t cdd_vm_translate_mask;
+    uint32_t cdd_vm_content_mask;
+    uint32_t cdd_vm_used;
+    uint32_t reserved_v68_tail;
+    /* v69: where a backing lease actually came from.  The carveout is no
+     * longer the only source -- a cached request may spill into the noncached
+     * half, or be served from chunked contiguous system memory -- so "leased
+     * pages" alone can no longer explain a refusal.  Without these an
+     * allocator failure and an allocator that never engaged look identical. */
+    uint32_t backing_pool_elastic_pages;
+    uint32_t backing_pool_elastic_failures;
+    uint32_t backing_pool_cached_spill_count;
+    uint32_t reserved_v69_tail;
+    /* AgxwMemorySourceAliasMapLocked returns NULL for two very different
+     * reasons and they demand opposite fixes: the page genuinely has no alias
+     * (shadow incomplete) versus its reserved scratch window is already in use
+     * (slot contention -- a serialisation problem). 0.1.544's copy failures
+     * were attributed to the first without ruling out the second. */
+    uint32_t alias_map_null_no_mdl;
+    uint32_t alias_map_null_slot_busy;
+    /* Which guard in AgxwCddCopyFallbackRowLocked refused. The alias map was
+     * cleared as the cause (both counters above read 0 while the copy still
+     * failed 5 of 12 presents), so the refusal is one of its own two early
+     * returns. Counting them separately avoids a fourth guess. */
+    uint32_t cdd_fallback_row_bad_param;
+    uint32_t cdd_fallback_row_bad_address;
+    /* The reserved-mapping call itself failing was the LAST uninstrumented
+     * NULL path and turned out to be the cause of the 0xC000009A presents.
+     * Widening the reservation by PAGE_SIZE cut those failures 49% -> 22%, so
+     * count what is left AND record the MDL geometry at the failure: if
+     * ByteCount exceeds one UAT page the window is still too small, and by
+     * exactly how much. */
+    uint32_t alias_map_null_map_failed;
+    uint32_t alias_map_fail_byte_count;
+    uint32_t alias_map_fail_byte_offset;
+    uint32_t reserved_v72_tail;
+
+    /* v73: cross-generation scanout coverage.
+     *
+     * The v51 scanout sampler latched 64 physical pages spread evenly across
+     * the display transport's reference list and OR'd the first 4 KiB of
+     * each.  Both halves of that are too narrow to support the conclusion it
+     * was used for.  The references are 16 KiB UAT pages, so reading
+     * PAGE_SIZE covers a QUARTER of each; 64 of ~1500 pages is another 4%.
+     * Net coverage of a 3024x1964 BGRA primary is ~1%.
+     *
+     * That only became visible once the CDD source probe proved the
+     * compositor's content is SPARSE within a chunk: a 256-byte stride over
+     * the same buffer that a full byte-OR reported as 0xff / 2150 of 4096
+     * pages non-zero read back a flat 0x00.  A 1% sample of sparse content
+     * reading zero says nothing about whether the primary carries pixels,
+     * yet "SCANOUT_CONTENT byte_or=0x00" is exactly what every black-desktop
+     * conclusion in this investigation was resting on.
+     *
+     * So: read the FULL UAT page (4x), rotate the latch phase by generation
+     * so successive presents walk different slices, and accumulate here.
+     * `scanout_accum_generations` is how many distinct latches have folded
+     * in -- once it exceeds the stride, the union has covered the whole
+     * surface and only THEN does a zero `scanout_accum_byte_or` mean the
+     * scanned-out primary is genuinely black. */
+    uint32_t scanout_accum_byte_or;
+    uint32_t scanout_accum_nonzero_pages;
+    uint32_t scanout_accum_pages;
+    uint32_t scanout_accum_generations;
+
+    /* v74: WHERE the content is.  63 of 1450 pages non-zero is a steady state,
+     * not a partially written frame -- it holds while presents complete
+     * 56/56 -- so the question is which 63.  A contiguous run at page 0 is the
+     * top ~85 rows; a run at the tail is the taskbar band.  Without this the
+     * page COUNT alone cannot distinguish "one strip composited" from
+     * "content scattered everywhere but mostly black". */
+    /* v75: physical address of the firmware's fw_status page.
+     *
+     * The GPU stall is invisible to every failure detector on both sides --
+     * FAULT_INFO=0, firmware halted=0, and zero driver-side overflows,
+     * refusals or timeouts -- so the only remaining question is whether the
+     * FIRMWARE is still making progress. Answering that means reading
+     * fw_status while the adapter is wedged, and once wedged the diagnostics
+     * probe cannot answer.
+     *
+     * Publishing the physical address lets the m1n1 hypervisor read the page
+     * directly (`abg hv eval` -> p.read*) while Windows is still running,
+     * which is possible now that a wedge no longer bugchecks. 0 when the
+     * initdata graph is not published. */
+    uint64_t firmware_status_physical;
+
+    /* Why firmware_status_physical is 0, so a zero is never ambiguous:
+     *   0 published OK              5 Backing.Mdl NULL
+     *   1 !InitdataGraphReady       6 Backing.CpuAddress NULL
+     *   2 !InitdataPublished        7 Backing.Size too small
+     *   3 alloc count too small     8 MmGetMdlPfnArray returned NULL
+     *   4 !PrimaryMapped
+     * Two blind attempts at this address published 0 with no way to tell
+     * which guard refused; do not repeat that. */
+    uint32_t firmware_status_physical_reason;
+
+    /* v77: KICKFW doorbell telemetry.
+     *
+     * There was NO telemetry on the doorbell path at all, which is how a
+     * dropped kick could hide through an entire investigation. The only
+     * KICKFW send (AgxwQueueSubmissionOperationSend) uses poll_limit = 1, so
+     * a momentarily full ASC inbox drops the kick -- and a firmware that is
+     * never kicked sits idle, unfaulted and unhalted, with no error counter
+     * moving anywhere. That is exactly the observed wedge.
+     *
+     * attempts counts every KICKFW send; timeouts counts the single-poll
+     * exhaustion specifically; failures counts other transport errors; and
+     * not_ready counts refusals by the precondition gate. If a wedge shows
+     * timeouts > 0 with no corresponding submission failure, the kick was
+     * dropped silently and that is the bug. */
+    uint32_t kick_send_attempts;
+    uint32_t kick_send_timeouts;
+    uint32_t kick_send_failures;
+    uint32_t kick_send_not_ready;
+    uint32_t reserved_v77_tail;
+
+    uint32_t scanout_first_nonzero_page;
+    uint32_t scanout_last_nonzero_page;
+    uint32_t scanout_longest_run_pages;
+    uint32_t reserved_v74_tail;
+
+    /* v78: make a failed TDR render capture attributable.
+     *
+     * Every one of the four render_tdr_fragment_*_copy_status values came
+     * back -2 (ERR_RANGE), and that code was returned from two unrelated
+     * places: the bounds/quiesce gate, and "no retained published binding
+     * covers this DVA" after the search.  The second now returns
+     * AGXW_DMA_COPY_ERR_NOT_RETAINED (-7) instead, and these fields say what
+     * the capture aimed at and how much ledger existed to aim into:
+     *
+     *   status -2, count > 0  -> the DVA really is out of bounds
+     *   status -7, count == 0 -> the ledger was abandoned before the capture
+     *   status -7, count > 0  -> live ledger, and this DVA is not in it
+     *
+     * render_fragment_work_dva_* is deliberately NOT the same value: that one
+     * tracks the most recent render and keeps being overwritten after the
+     * capture runs, so it cannot answer what the capture used. */
+    uint32_t render_tdr_fragment_work_dva_low;
+    uint32_t render_tdr_fragment_work_dva_high;
+    uint32_t render_tdr_retained_backing_count;
+
+    /* Shape of the CDD source-shadow provisioning gap.
+     *
+     * cdd_fallback_fail_page_index is only the FIRST page that failed the
+     * readiness scan, and on its own it cannot distinguish a few stragglers
+     * from a surface that is provisioned only at the top.  Measured
+     * 2026-08-18 the first bad page walked 128 -> 766 of 5808 as invariants
+     * were relaxed -- always a contiguous prefix.  766/5808 is ~259 of 1964
+     * rows, which is exactly what a vertically cut-off desktop looks like.
+     *
+     * like_count is how many pages share that same failure and last_page is
+     * the highest one, so a contiguous tail (last == scanned - 1 and
+     * like_count == scanned - first) is distinguishable from scattered
+     * damage.  Zero like_count means the failing predicate needed the
+     * physical/lookup walk and was not re-evaluated rather than that no other
+     * page failed. */
+    uint32_t cdd_fallback_fail_like_count;
+    uint32_t cdd_fallback_fail_last_page;
+    uint32_t cdd_fallback_scanned_pages;
+    uint32_t reserved_v78_tail;
+
+    /* UAT PPL handoff, as the FIRMWARE left it.
+     *
+     * The handoff page is the second AP<->GPU coherency mechanism after TLB
+     * maintenance: a Dekker lock plus 65 flush slots (contexts 0..63 and 0x40
+     * for the ASC itself).  Apple's protocol for safely unmapping GPU memory
+     * is remap-shared -> TLBI -> prepare_cacheflush -> FWCtl request -> wait
+     * -> unmap -> TLBI -> complete_cacheflush.  This driver performs only the
+     * TLBI step; it zeroes the flush slots at init and never uses them, and it
+     * publishes an FWCtl ring to firmware that it never writes to.
+     *
+     * These fields do not fix that.  They answer the prerequisite question --
+     * is the firmware's half of the handoff even live, and has it left a slot
+     * mid-transaction?  magic_fw_ok is the firmware's PPL readiness stamp.  A
+     * flush slot stuck at state 1 means firmware was asked to flush and never
+     * finished; stuck at 2 means it finished and the AP never acknowledged,
+     * which would leave firmware waiting on us. */
+    uint32_t uat_handoff_magic_fw_ok;
+    uint32_t uat_handoff_cur_slot;
+    uint32_t uat_handoff_flush_pending_count;
+    uint32_t uat_handoff_flush_first_index;
+    uint32_t uat_handoff_flush_first_state;
+
+    /* v79: what dxgkrnl was still waiting on when it declared the timeout,
+     * sampled at ResetFromTimeout ENTRY.
+     *
+     * Every other TDR capture in this structure runs after the ledger has
+     * been abandoned, which is why render_tdr_retained_backing_count reads 0
+     * and all four range copies return NOT_RETAINED regardless of what was
+     * pending.  A fence owner counts as outstanding once it is published (so
+     * firmware can reach it) and its completion has not been reported to the
+     * scheduler.  oldest_* names the smallest live token, i.e. the oldest
+     * unretired submission -- the one a 2s timeout is about.
+     *
+     * outstanding == 0 would mean dxgkrnl timed out with nothing published,
+     * which points at the paging/preemption path rather than at a stuck
+     * render. */
+    uint32_t tdr_fence_census_outstanding;
+    uint32_t tdr_fence_census_notify_in_progress;
+    uint32_t tdr_fence_census_oldest_slot;
+    uint32_t tdr_fence_census_oldest_fence;
+    uint32_t tdr_fence_census_oldest_queue;
+    uint32_t tdr_fence_census_oldest_token_low;
+    uint32_t tdr_fence_census_oldest_token_high;
+    uint32_t reserved_v79_tail;
+
+    /* v80: the legacy (paging/present) scheduler-notification ring.
+     *
+     * Paging fences are reported to dxgkrnl through this ring, not through the
+     * completion store, so the v79 fence census cannot see them.  Measured
+     * 2026-08-19 on an untouched boot: 137 submissions all notified, every GPU
+     * work queue drained, tdr_fence_census_outstanding 0 -- and yet dxgkrnl
+     * called ResetFromTimeout.  The registry VA counters named the culprit:
+     * AgxwVaPkVirtLastFence 203 against last_completed_fence 202, i.e. a
+     * paging packet was accepted and its fence never reported.
+     *
+     * refused counts enqueues dropped by the capacity or quiesce gate -- each
+     * one is a fence dxgkrnl will wait the full TDR timeout for.  depth and
+     * head_fence are sampled at ResetFromTimeout entry: a non-zero depth names
+     * the exact fence still sitting unreported. */
+    uint32_t legacy_notify_enqueued;
+    uint32_t legacy_notify_refused;
+    uint32_t tdr_legacy_notify_depth;
+    uint32_t tdr_legacy_notify_head_fence;
+
+    /* v81: the non-DMA completion paths dxgkrnl can wait on.
+     *
+     * By v80 every DMA-side explanation was eliminated on an untouched boot:
+     * 137 submissions all notified, every work queue drained, fence census
+     * outstanding 0, legacy ring depth 0 with 0 refusals -- and dxgkrnl still
+     * called ResetFromTimeout.  What remains is preemption, which is reported
+     * through its own ring, and the query DDIs dxgkrnl uses to decide.
+     *
+     * AgxwPreemptCommand must answer SUCCESS even when it cannot enqueue
+     * (an error return is VIDEO_SCHEDULER_INTERNAL_ERROR), so a refusal is a
+     * silent promise never to report DMA_PREEMPTED.  preempt_enqueue_refused
+     * nonzero is therefore a self-inflicted timeout.  query_engine_status_count
+     * zero would mean dxgkrnl never asked whether the engine was responsive,
+     * i.e. the timeout did not come through the engine-hang path at all. */
+    uint32_t preempt_command_count;
+    uint32_t preempt_last_fence;
+    uint32_t preempt_enqueue_refused;
+    uint32_t tdr_preempt_depth;
+    uint32_t tdr_preempt_head_fence;
+    uint32_t query_engine_status_count;
+    uint32_t query_engine_status_last_responsive;
+    uint32_t reserved_v81_tail;
+
+    /* v82: faults this driver REPORTED to dxgkrnl.
+     *
+     * Reporting DXGK_INTERRUPT_DMA_FAULTED obliges dxgkrnl to TDR the adapter,
+     * so a fault we report is a TDR we caused.  completion_notify_succeeded /
+     * _fault are last-wins and both read "success" by the time the blob is
+     * persisted, which hides exactly this.  A nonzero count here with
+     * query_engine_status_count == 0 (dxgkrnl never asked whether the engine
+     * was responsive) means the timeout was self-inflicted, not a GPU hang. */
+    uint32_t completion_fault_reports;
+    uint32_t completion_first_fault_fence;
+    uint32_t completion_first_fault_reason;
+    uint32_t reserved_v82_tail;
+
+    /* v83: packet shapes this driver did not recognise.
+     *
+     * Each of these used to be reported to dxgkrnl as DXGK_INTERRUPT_DMA_FAULTED
+     * -- a mandatory adapter reset for "these flags are not the combination I
+     * expected".  They are now completed and counted.  A rising count with
+     * completion_fault_reports staying 0 is the fix working: dxgkrnl keeps
+     * sending shapes this driver does not model, and the desktop survives. */
+    uint32_t paging_unexpected_node_count;
+    uint32_t paging_unexpected_node_last;
+    uint32_t paging_unexpected_engine_last;
+    uint32_t legacy_unexpected_shape_count;
+    uint32_t legacy_unexpected_shape_flags;
+    uint32_t legacy_unexpected_shape_fence;
+
+    /* v84: resubmissions, and the two remaining deliberate fault sites.
+     *
+     * dxgkrnl resubmits a preempted DMA buffer with Flags.Resubmission, and
+     * this driver used to answer that with DXGK_INTERRUPT_DMA_FAULTED -- a
+     * mandatory adapter reset for an ordinary scheduler packet.  They are now
+     * completed and counted.  write_set_fault and gate_fault are the two
+     * fail-closed sites that legitimately still report a fault, kept separate
+     * so completion_fault_reports stays attributable. */
+    uint32_t resubmission_completed_count;
+    uint32_t resubmission_last_fence;
+    uint32_t write_set_fault_count;
+    uint32_t gate_fault_count;
+    /* v85: the UMD private flags on the incomplete-write-set packet, so the
+     * UMD-side fix is aimed at the right bit rather than guessed. */
+    uint32_t write_set_fault_last_flags;
+    uint32_t reserved_v85_tail;
+
+    /* v86: DxgkDdiSetVidPnSourceVisibility census.
+     *
+     * A composing desktop that never presents is explained by dxgkrnl holding
+     * the source hidden -- it then never asks the driver to present at all.
+     * Measured 2026-08-19 with a live desktop (DWM, explorer, notepad all
+     * running): presents 1/1, DxgkDdiPresent never entered, MPO never checked,
+     * scanout byte_or 0x00 over all 1450 pages.  last == 0 with off_count
+     * greatly exceeding on_count is the hidden-source signature. */
+    uint32_t vidpn_visibility_on_count;
+    uint32_t vidpn_visibility_off_count;
+    uint32_t vidpn_visibility_last;
+    uint32_t vidpn_visibility_last_source;
 };
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 7832,
+/* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
+ * (diagnostics create_allocation_entry_reason). Accumulated, not last-wins:
+ * several can be true at once and each rules out a different cause. */
+#define AGXW_CREATE_ALLOCATION_ENTRY_NULL_ARGS      0x01u
+#define AGXW_CREATE_ALLOCATION_ENTRY_STOPPING       0x02u
+#define AGXW_CREATE_ALLOCATION_ENTRY_NOT_STARTED    0x04u
+#define AGXW_CREATE_ALLOCATION_ENTRY_NO_HARDWARE    0x08u
+#define AGXW_CREATE_ALLOCATION_ENTRY_NO_FIRMWARE    0x10u
+#define AGXW_CREATE_ALLOCATION_ENTRY_NO_UAT         0x20u
+#define AGXW_CREATE_ALLOCATION_ENTRY_NO_POOL        0x40u
+#define AGXW_CREATE_ALLOCATION_ENTRY_BAD_FLAGS      0x80u
+
+/* Which validation walk rejected a submission (diagnostics
+ * submit_walk_fail_site). */
+#define AGXW_SUBMIT_WALK_SITE_NONE           0u
+#define AGXW_SUBMIT_WALK_SITE_SHADOW_SYNC    1u
+#define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
+#define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
+
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 8544,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
@@ -1753,7 +2276,7 @@ _Static_assert(sizeof(struct agxw_submit_private_v3) == 32,
 /* -------------------------------------------------------------------------
  * Escapes -- D3DKMT_ESCAPE::pPrivateDriverData.
  *
- * Exactly two operations, both pure device-property reads with no WDDM
+ * Three operations, all pure device-property reads with no WDDM
  * equivalent. Nothing that allocates, binds, submits or synchronises goes
  * through an escape; see CONTRACT.md SS1 for why that rule exists.
  * ------------------------------------------------------------------------- */
@@ -1764,8 +2287,34 @@ _Static_assert(sizeof(struct agxw_submit_private_v3) == 32,
 enum agxw_escape_op {
     AGXW_ESC_GET_PARAMS = 0, /* payload: struct ntasi_kmd_uapi_params_global */
     AGXW_ESC_GET_TIME = 1,   /* payload: struct ntasi_kmd_uapi_get_time */
-    AGXW_ESC_OP_COUNT = 2
+    /* Backing-pool availability. A pure device-property read like the other
+     * two -- it allocates nothing, binds nothing and synchronises nothing --
+     * and it exists because the ICD otherwise has NO way to learn how much of
+     * the shared AGBP carveout is actually free. Without it hk can only report
+     * a synthetic per-process heap budget, and every value is wrong: too low
+     * refuses the compositor's scanout primary outright, too high lets DXVK's
+     * chunk cache grow into the pool until the SECOND full-screen primary
+     * cannot be backed (measured: leased 59839/65536, DWM's 2nd 3024x1964
+     * create fails E_INVALIDARG and it tears down its device). */
+    AGXW_ESC_GET_POOL = 2,   /* payload: struct agxw_escape_pool */
+    AGXW_ESC_OP_COUNT = 3
 };
+
+/* Free/total are in pool pages of page_size bytes. cached/noncached are the
+ * two zones; a scanout donor must come from the noncached zone, so the client
+ * needs them separately rather than as one total. */
+struct agxw_escape_pool {
+    uint32_t page_size;
+    uint32_t total_pages;
+    uint32_t leased_pages;
+    uint32_t cached_free_pages;
+    uint32_t noncached_free_pages;
+    uint32_t noncached_largest_free_run;
+    uint32_t reserved0;
+    uint32_t reserved1;
+};
+
+_Static_assert(sizeof(struct agxw_escape_pool) == 32, "sizeof escape_pool");
 
 struct agxw_escape_header {
     uint32_t magic;        /* AGXW_ESCAPE_MAGIC */

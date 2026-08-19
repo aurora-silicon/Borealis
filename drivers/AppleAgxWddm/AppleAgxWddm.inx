@@ -1579,7 +1579,7 @@ Provider    = %ProviderString%
 ; ordinary System-companion contexts; a rootless SystemDevice is a benign
 ; no-op, with append-only v44 wrapper-identity diagnostics.
 ; vertex outer + 4, fragment outer + 8, and compute unchanged.
-DriverVer   = 08/14/2026,0.1.325.0
+DriverVer   = 08/19/2026,0.1.584.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -1750,6 +1750,12 @@ HKR,, VulkanDriverName,      %REG_SZ%,       %13%\asahi_d3dkmt_icd.json
 ; Set this to zero only for an explicit POST/inherited-framebuffer diagnostic
 ; run; v27 diagnostics then report AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU.
 HKR, Parameters, EnableDcpTakeover, %REG_DWORD%, 1
+; Brightness. The DXGK_BRIGHTNESS_INTERFACE (v1/v2/v3) is only armed when this
+; is set, and this INF never set it at all -- so in the GPU profile every
+; SetBrightness was answered STATUS_DEVICE_NOT_READY and the panel stayed at
+; its power-on level even though Windows had accepted the interface and was
+; happily echoing new percentages back through WMI.
+HKR, Parameters, EnableBrightnessV1, %REG_DWORD%, 1
 ; Keep the new fixed-rate path at the stable 60 Hz milestone while the DCP
 ; transport and sustained GPU desktop are qualified independently. Set to 1
 ; only for an explicit 120 Hz A/B; missing and zero both fail closed to 60.
@@ -1765,7 +1771,13 @@ HKR, Parameters, EnableFixed120Hz, %REG_DWORD%, 0
 ; failure, wrong type, or value other than 1 fails closed to IBOOT. Ships as 0
 ; so it is explicit on every install rather than relying on absence-means-default.
 ; Read from the driver key ROOT (HKR,,), the same location AgxwStartMode uses.
-HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 0
+; IOMFB is now the default DCP client. Proven on hardware 2026-08-15: the AP
+; client opens in ~72 ms with BringUpFailed=0 / DeadlineHits=0, the display
+; runs on dcpep with real D589 swap completion (completion_source=2), and any
+; bring-up failure still falls back to the iBoot endpoint with the panel
+; intact. Shipping 0 here meant every package reinstall silently reverted the
+; machine to the iBoot path mid-investigation.
+HKR,, AppleDisplayDcpClientMode, %REG_DWORD%, 1
 ; UserModeDriverNameWow deliberately absent: no x86 UMD binary exists yet.
 ; See the correction block above; check-inf-umd-registration.py fails the
 ; build if this value names a file the package does not ship.

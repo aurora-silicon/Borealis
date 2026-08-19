@@ -97,19 +97,26 @@ require("adapter->Display.StartTelemetry.device_info_status" in ENTRY and
 checks += 1
 
 # APPLE_DISPLAY_DEVICE crosses a translation-unit boundary. AppleAgxWddm is
-# pinned to WDDM 2.0, so the embedded AppleDisplay compilation must pin that
+# pinned to WDDM 2.1, so the embedded AppleDisplay compilation must pin that
 # same interface before dispmprt.h selects DXGKRNL_INTERFACE's layout. A live
 # mismatch shifted Started and made three impossible NULL/state predicates
 # return STATUS_INVALID_PARAMETER during unified StartDevice.
 pin = ("#define DXGKDDI_INTERFACE_VERSION " + "\\" + "\n" +
        "    APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION")
-require("APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x5023" in
+require("APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x6003" in
         DISPLAY_HEADER and pin in DISPLAY_HEADER,
-        "embedded AppleDisplay does not pin the WDDM 2.0 structure layout")
+        "embedded AppleDisplay does not pin the WDDM 2.1 structure layout")
 require(DISPLAY_HEADER.index("APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION") <
         DISPLAY_HEADER.index("#include <dispmprt.h>"),
         "embedded DDI pin occurs after the WDK layout was selected")
-checks += 2
+# Matching the two constants by hand is what let them drift in the first place.
+# The miniport header holds them equal at compile time; require that mechanism
+# to exist, not just that today's two numbers happen to agree.
+require("_Static_assert(APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION ==" in
+        HEADER,
+        "nothing forces the embedded AppleDisplay DDI pin to track the "
+        "miniport's; the two can silently diverge again")
+checks += 3
 for abi_field in ("DeviceSize", "StartedOffset", "InventoryReadyOffset"):
     require(abi_field in DISPLAY_LIBRARY_HEADER and
             abi_field in DISPLAY_LIBRARY,
@@ -323,10 +330,32 @@ require("ASI_DCP_DCPEP_INIT_TIMEOUT_US UINT64_C(500000)" in
         "ASI_DCP_DCPEP_WAIT_INTERVAL_US 100u" in DCPEP_RUNTIME_HEADER and
         "ops->now_us" in DCPEP_RUNTIME and
         "init_elapsed_us >= ASI_DCP_DCPEP_INIT_TIMEOUT_US" in DCPEP_RUNTIME and
-        "KeDelayExecutionThread" in dcpep_pump and
-        "KeStallExecutionProcessor" not in dcpep_pump,
+        "KeDelayExecutionThread" in dcpep_pump,
         "dcpep readiness is not governed by the bounded PASSIVE elapsed-time contract")
 checks += 1
+# A busy-wait in the shared pump is permitted ONLY in its gated bring-up
+# form: the stall must sit behind the DcpepPumpSpin flag (so the present
+# path and IBOOT mode keep the historical tick sleep), and the flag may only
+# be armed inside the wall-clock-deadline bracket of the IOMFB open.  An
+# ungated KeStallExecutionProcessor here is still a contract violation.
+if "KeStallExecutionProcessor" in dcpep_pump:
+    require("if (Platform != NULL && Platform->DcpepPumpSpin)" in dcpep_pump,
+            "dcpep pump busy-wait is not gated behind DcpepPumpSpin")
+    checks += 1
+    bring_up = DISPLAY_RTKIT[
+        DISPLAY_RTKIT.index("static NTSTATUS AppleDisplayIomfbClientBringUp"):
+        DISPLAY_RTKIT.index("static VOID AppleDisplayIomfbClientTeardown")
+    ]
+    require(bring_up.index("call_deadline_us =") <
+            bring_up.index("Platform->DcpepPumpSpin = TRUE") <
+            bring_up.index("Platform->DcpepPumpSpin = FALSE") <
+            bring_up.index("call_deadline_us = 0"),
+            "DcpepPumpSpin is not bracketed inside the armed open deadline")
+    checks += 1
+    require("Platform->DcpepPumpSpin = TRUE" not in
+            DISPLAY_RTKIT.replace(bring_up, ""),
+            "DcpepPumpSpin is armed outside the IOMFB open chain")
+    checks += 1
 require("init.DxgkDdiGetScanLine = AgxwGetScanLine;" in ENTRY and
         "init.DxgkDdiControlInterrupt = AgxwControlInterrupt;" in ENTRY,
         "GetScanLine and ControlInterrupt are not registered as a pair")

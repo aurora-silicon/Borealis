@@ -428,6 +428,9 @@ int agxw_escape_validate(const struct agxw_escape_header *escape,
     case AGXW_ESC_GET_TIME:
         required = AGXW_GET_TIME_SIZE;
         break;
+    case AGXW_ESC_GET_POOL:
+        required = (uint32_t)sizeof(struct agxw_escape_pool);
+        break;
     default:
         return -1;
     }

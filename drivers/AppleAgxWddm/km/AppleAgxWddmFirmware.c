@@ -1034,6 +1034,33 @@ static int32_t AgxwFirmwareSendInit(void *Context, uint64_t RootDeviceAddress)
 
     if (status == 0 && adapter != NULL) {
         adapter->InitdataPublished = TRUE;
+
+        /* Latch where fw_status physically lives while the graph is still
+         * published. Recovery tears the graph down before diagnostics are
+         * persisted, so this is the only point at which the address can be
+         * captured for later hypervisor-side reads. */
+        adapter->FirmwareStatusPhysicalLatched = 0ull;
+        if (adapter->InitdataAllocationCount >
+            NTASI_AGX_INITDATA_ALLOC_FW_STATUS) {
+            const PAGXW_INITDATA_ALLOCATION fwStatusRecord =
+                &adapter->InitdataAllocations[
+                    NTASI_AGX_INITDATA_ALLOC_FW_STATUS];
+
+            if (fwStatusRecord->Backing.Mdl != NULL &&
+                fwStatusRecord->Backing.CpuAddress != NULL &&
+                fwStatusRecord->Backing.Size >=
+                    sizeof(struct ntasi_agx_initdata_fw_status)) {
+                const PPFN_NUMBER pfns =
+                    MmGetMdlPfnArray(fwStatusRecord->Backing.Mdl);
+
+                if (pfns != NULL) {
+                    adapter->FirmwareStatusPhysicalLatched =
+                        ((uint64_t)pfns[0] << PAGE_SHIFT) +
+                        (uint64_t)MmGetMdlByteOffset(
+                            fwStatusRecord->Backing.Mdl);
+                }
+            }
+        }
     }
     return status;
 }
@@ -1164,12 +1191,37 @@ int32_t AgxwReleaseFirmwareHandoff(void *Context)
     if (adapter == NULL) {
         return (int32_t)STATUS_INVALID_PARAMETER;
     }
-    adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(adapter);
     result = agxw_firmware_stop(
         &adapter->FirmwareState, &adapter->FirmwareOps);
     if (result == AGXW_FIRMWARE_OK) {
         adapter->InitData = NULL;
         return 0;
+    }
+    /* Which sub-step of the handoff completed before it failed.  On a restart
+     * this is the difference between "the firmware never booted" and "it
+     * booted but refused our initdata". */
+    {
+        const struct agxw_firmware_state *fw = &adapter->FirmwareState;
+        LONG flags = 0;
+
+        if (fw->initdata_ready)            flags |= 1L << 0;
+        if (fw->heaps_ready)               flags |= 1L << 1;
+        if (fw->rtkit_booted)              flags |= 1L << 2;
+        if (fw->power_auto_enabled)        flags |= 1L << 3;
+        if (fw->firmware_endpoint_started) flags |= 1L << 4;
+        if (fw->doorbell_endpoint_started) flags |= 1L << 5;
+        if (fw->init_published)            flags |= 1L << 6;
+        if (fw->device_control_sent)       flags |= 1L << 7;
+        if (fw->kick_firmware_sent)        flags |= 1L << 8;
+        if (fw->power_committed)           flags |= 1L << 9;
+        if (fw->started)                   flags |= 1L << 10;
+        if (fw->transition_active)         flags |= 1L << 11;
+        if (fw->recovery_required)         flags |= 1L << 12;
+        (VOID)InterlockedExchange(&AgxwFirmwareStartFlags, flags);
+        (VOID)InterlockedExchange(&AgxwFirmwareStartResult, (LONG)result);
+        (VOID)InterlockedExchange(&AgxwFirmwarePlatformStatus,
+                                  (LONG)fw->platform_status);
     }
     return AgxwFirmwareResultStatus(adapter, result);
 }
@@ -1193,7 +1245,7 @@ NTSTATUS AgxwRestartFirmwareRetained(PAGXW_ADAPTER Adapter)
         AgxwMailboxQueueWorker(Adapter);
         return STATUS_SUCCESS;
     }
-    Adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(Adapter);
     status = !NT_SUCCESS((NTSTATUS)Adapter->FirmwareState.platform_status)
                  ? (NTSTATUS)Adapter->FirmwareState.platform_status
                  : !NT_SUCCESS(

@@ -718,32 +718,246 @@ static int32_t AgxwMeasureGpuParams(PAGXW_ADAPTER Adapter)
     return 0;
 }
 
+/* Defined below; the restart quiesce in AgxwAcquirePowerDomains needs the ASC
+ * aperture accessor and ops before the ASC stage's own definitions. */
+static PUCHAR AgxwAscAddress(PAGXW_ADAPTER Adapter, uint64_t Offset,
+                             SIZE_T Width);
+static const struct ntasi_asc_ops AgxwAscOps;
+
+volatile LONG AgxwPowerGateRefuseMask = 0;
+volatile LONG AgxwRestartAdoptedCount = 0;
+volatile LONG AgxwRestartAdoptDownStatus = 0;
+volatile LONG AgxwRestartRecoveryCleared = 0;
+volatile LONG AgxwRestartAscInherited = 0;
+volatile LONG AgxwRestartAscStopStatus = 0;
+volatile LONG AgxwRestartEscalatedCount = 0;
+volatile LONG AgxwRestartDriveAfrStatus = 0;
+volatile LONG AgxwRestartDriveAfrObserved = 0;
+volatile LONG AgxwRestartDriveGfxStatus = 0;
+volatile LONG AgxwRestartDriveGfxObserved = 0;
+volatile LONG AgxwRestartGfxDownStatus = 0;
+volatile LONG AgxwRestartGfxDownObserved = 0;
+volatile LONG AgxwRestartGfxCycleStatus = 0;
+volatile LONG AgxwRestartGfxCycleObserved = 0;
+volatile LONG AgxwPowerAcquireCount = 0;
+volatile LONG AgxwFirstAcquireAfr = 0;
+volatile LONG AgxwFirstAcquireGfx = 0;
+volatile LONG AgxwLastUatResult = 0;
+volatile LONG AgxwFirmwareStartFlags = 0;
+volatile LONG AgxwFirmwareStartResult = 0;
+volatile LONG AgxwFirmwarePlatformStatus = 0;
+volatile LONG AgxwStartIsRestart = 0;
+volatile LONG AgxwRestartKernelRootCleared = 0;
+volatile LONG AgxwPowerAutoSkipped = 0;
+volatile LONG AgxwLiveRestartRefusedCount = 0;
+
 static int32_t AgxwAcquirePowerDomains(void *Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     struct apple_pmgr_gpu_io io;
     int result;
+    bool adopted;
+    BOOLEAN restart;
 
-    if (adapter == NULL || !adapter->AperturesMapped ||
-        !adapter->HandoffValidated || !adapter->InterruptResourceValid ||
-        adapter->PowerDomainsAcquired ||
-        adapter->GpuPower.active || adapter->GpuPower.recovery_required ||
-        adapter->FirmwareBooted || adapter->AscCpuStarted ||
-        adapter->RtkitInitialized ||
-        adapter->Context0State.root_allocated != 0u ||
-        adapter->UserUat.live_count != 0u ||
-        adapter->UserUat.kernel_root_configured != 0u ||
-        AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_GPX) == NULL ||
-        AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_AFR) == NULL ||
-        AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_GFX) == NULL) {
-        return (int32_t)STATUS_INVALID_DEVICE_STATE;
+    /* recovery_required means "a previous transition could not restore a
+     * register it changed".  It is sticky and it survives Stop/Start, because
+     * a PnP disable/enable does not necessarily rebuild this adapter object --
+     * so one failed attempt made every later acquire refuse at the gate below
+     * with STATUS_INVALID_DEVICE_STATE, before power_up was even called
+     * (measured: failed_stage=4 POWER_DOMAINS, backend 0xC0000184, pmgr trace
+     * all zero because it never ran).
+     *
+     * A full power cycle IS the recovery that flag is asking for: the adopt +
+     * power_down + power_up sequence below reads the domains' real state out
+     * of the PS registers and drives them, so nothing here depends on the
+     * stale software belief.  Clear it and let the cycle run; if the hardware
+     * really is wedged the adopt/read path fails honestly on its own. */
+    if (adapter != NULL && adapter->GpuPower.recovery_required) {
+        RtlZeroMemory(&adapter->GpuPower, sizeof(adapter->GpuPower));
+        (VOID)InterlockedIncrement(&AgxwRestartRecoveryCleared);
+    }
+
+    /* One combined refusal told us only "INVALID_DEVICE_STATE", which on a
+     * restart is the whole question: fourteen different leftovers from the
+     * previous instance produce the identical status.  Latch which ones. */
+    {
+        ULONG mask = 0u;
+
+        if (adapter == NULL) {
+            mask |= 1u << 0;
+        } else {
+            if (!adapter->AperturesMapped)            mask |= 1u << 1;
+            if (!adapter->HandoffValidated)           mask |= 1u << 2;
+            if (!adapter->InterruptResourceValid)     mask |= 1u << 3;
+            if (adapter->PowerDomainsAcquired)        mask |= 1u << 4;
+            if (adapter->GpuPower.active)             mask |= 1u << 5;
+            if (adapter->GpuPower.recovery_required)  mask |= 1u << 6;
+            if (adapter->FirmwareBooted)              mask |= 1u << 7;
+            if (adapter->AscCpuStarted)               mask |= 1u << 8;
+            if (adapter->RtkitInitialized)            mask |= 1u << 9;
+            if (adapter->Context0State.root_allocated != 0u)      mask |= 1u << 10;
+            if (adapter->UserUat.live_count != 0u)                mask |= 1u << 11;
+            if (adapter->UserUat.kernel_root_configured != 0u)    mask |= 1u << 12;
+            if (AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_GPX) == NULL) mask |= 1u << 13;
+            if (AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_AFR) == NULL) mask |= 1u << 14;
+            if (AgxwPmgrRegister(adapter, APPLE_PMGR_GPU_GFX) == NULL) mask |= 1u << 15;
+        }
+        (VOID)InterlockedExchange(&AgxwPowerGateRefuseMask, (LONG)mask);
+        if (mask != 0u) {
+            return (int32_t)STATUS_INVALID_DEVICE_STATE;
+        }
     }
 
     RtlZeroMemory(&adapter->GpuPowerTrace,
                   sizeof(adapter->GpuPowerTrace));
     AgxwPmgrInitializeIo(adapter, &io);
+
+    /* Is this a restart, or the first acquire since the image loaded?
+     *
+     * "Are the domains already ACTIVE?" is NOT the test.  m1n1 hands the GPU
+     * off powered, so a cold boot sees ACTIVE too -- and reconciling there
+     * power-cycles a perfectly good GPU into the state this whole path exists
+     * to avoid (measured: AgxwRestartAdopted=1 on a cold boot, which then
+     * failed POWER_DOMAINS).  A PnP stop/start unloads and reloads the image,
+     * so the durable answer is a volatile registry marker that outlives the
+     * image and dies at reboot; the in-load counter still catches repeated
+     * attempts inside one start, where the reconcile is also wanted. */
+    restart = AgxwClaimUptimeStartMarker() ||
+              InterlockedIncrement(&AgxwPowerAcquireCount) > 1;
+    /* Later stages need the same answer, and by then the marker always
+     * reports "already started" -- this start created it. */
+    (VOID)InterlockedExchange(&AgxwStartIsRestart, restart ? 1 : 0);
+    if (!restart) {
+        uint32_t snapshot = 0u;
+
+        if (io.read(io.opaque, APPLE_PMGR_GPU_AFR, &snapshot) == 0)
+            (VOID)InterlockedExchange(&AgxwFirstAcquireAfr, (LONG)snapshot);
+        if (io.read(io.opaque, APPLE_PMGR_GPU_GFX, &snapshot) == 0)
+            (VOID)InterlockedExchange(&AgxwFirstAcquireGfx, (LONG)snapshot);
+    }
+
+    /* A PnP restart arrives here with a FRESH adapter object but domains that
+     * the previous instance left ACTIVE, and power_up() cannot survive that:
+     * it runs its activate sequence against already-active domains and ends in
+     * a rollback it cannot complete (measured trace step 14 ROLLBACK, rc -6
+     * RECOVERY_REQUIRED -> CM_PROB_FAILED_POST_START on every disable/enable,
+     * while the display half restarts perfectly).
+     *
+     * Adopt the live domains, then power-cycle them.  The AGX firmware boots
+     * once per power cycle -- ASC out of reset, RTKit HELLO, initdata publish
+     * -- so a restart must gate GFX and bring it back rather than reuse a
+     * firmware that never saw reset.  This is the same sequence a cold boot
+     * performs, which is the one sequence known to work on this hardware. */
+    /* Halt a coprocessor the previous instance left running BEFORE touching
+     * the domains.  power_down() gates GFX first, and GFX does not gate out
+     * from under a live ASC executing firmware -- so without this the gate
+     * times out, its rollback runs, and the restart dies in POWER_DOMAINS.
+     * The apertures needed for this are stage 2 state, already acquired here;
+     * the transport is a local probe so no adapter ASC state is implied. */
+    if (restart) {
+        struct ntasi_asc_transport probe;
+
+        RtlZeroMemory(&probe, sizeof(probe));
+        if (AgxwAscAddress(adapter, NTASI_ASC_CPU_STATUS,
+                           sizeof(ULONG)) != NULL &&
+            ntasi_asc_init_variant(&probe, &AgxwAscOps, &ntasi_asc_hw_v4,
+                                   adapter, AGXW_ASC_POLL_LIMIT) ==
+                NTASI_ASC_OK &&
+            ntasi_asc_cpu_running(&probe)) {
+            (VOID)InterlockedIncrement(&AgxwRestartAscInherited);
+            (VOID)InterlockedExchange(
+                &AgxwRestartAscStopStatus,
+                (LONG)ntasi_asc_cpu_stop_bounded(&probe,
+                                                 AGXW_ASC_RESET_SETTLE_POLLS));
+        }
+    }
+
+    adopted = FALSE;
+    result = restart ? apple_pmgr_gpu_power_adopt_active(&io,
+                                                         &adapter->GpuPower,
+                                                         &adopted)
+                     : APPLE_PMGR_TRANSITION_OK;
+    if (result != APPLE_PMGR_TRANSITION_OK) {
+        /* A read failure here is a real hardware problem, not the restart
+         * shape; report it rather than proceeding into power_up blind. */
+        return AgxwPmgrStatus(result);
+    }
+    if (adopted) {
+        (VOID)InterlockedIncrement(&AgxwRestartAdoptedCount);
+        result = apple_pmgr_gpu_power_down(&io, &adapter->GpuPower);
+        if (result != APPLE_PMGR_TRANSITION_OK) {
+            (VOID)InterlockedExchange(
+                &AgxwRestartAdoptDownStatus, (LONG)result);
+            adapter->Pmgr = &adapter->GpuPower;
+            adapter->PowerDomainsAcquired = TRUE;
+            return AGXW_HW_BACKEND_ACQUIRE_RETAINED;
+        }
+        (VOID)InterlockedExchange(
+            &AgxwRestartAdoptDownStatus, (LONG)APPLE_PMGR_TRANSITION_OK);
+    }
+
     result = apple_pmgr_gpu_power_up_traced(
         &io, &adapter->GpuPower, &adapter->GpuPowerTrace);
+
+    /* Restart escalation.  A domain the AGX firmware left under auto-PM does
+     * not come back inside the Linux-parity 100us budget, so the activate
+     * times out and takes its own rollback down with it.  Give the domains a
+     * far larger budget once, then retry the parity path -- which now finds
+     * them ACTIVE and simply agrees.  Cold boot never reaches this code. */
+    if (restart && (result == APPLE_PMGR_TRANSITION_RECOVERY_REQUIRED ||
+                    result == APPLE_PMGR_TRANSITION_TIMEOUT)) {
+        uint32_t observed = 0u;
+        int afr_rc;
+        int gfx_rc;
+
+        RtlZeroMemory(&adapter->GpuPower, sizeof(adapter->GpuPower));
+        afr_rc = apple_pmgr_gpu_drive_bounded(
+            &io, APPLE_PMGR_GPU_AFR, APPLE_PMGR_PS_ACTIVE,
+            AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+            &observed);
+        (VOID)InterlockedExchange(&AgxwRestartDriveAfrStatus, (LONG)afr_rc);
+        (VOID)InterlockedExchange(&AgxwRestartDriveAfrObserved, (LONG)observed);
+        gfx_rc = apple_pmgr_gpu_drive_bounded(
+            &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE,
+            AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+            &observed);
+        (VOID)InterlockedExchange(&AgxwRestartDriveGfxStatus, (LONG)gfx_rc);
+        (VOID)InterlockedExchange(&AgxwRestartDriveGfxObserved, (LONG)observed);
+
+        /* GFX will not come UP: the firmware left it under auto-PM at
+         * target=ACTIVE/actual=CLKGATE with BUSY asserted (measured
+         * 0x0f00084f, unchanged across 40ms), because completing an un-gate
+         * handshake needs the coprocessor that this restart has halted.
+         *
+         * Going DOWN needs no such handshake.  Power-gate the domain, which
+         * resets its state machine, and bring it back from PWRGATE -- the
+         * same edge a cold boot takes, and the only one the hardware will
+         * follow with no firmware running. */
+        if (gfx_rc != APPLE_PMGR_TRANSITION_OK) {
+            int down_rc = apple_pmgr_gpu_drive_bounded(
+                &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_PWRGATE,
+                AGXW_PMGR_ESCALATED_DRIVE_US, AGXW_PMGR_ESCALATED_INTERVAL_US,
+                &observed);
+
+            (VOID)InterlockedExchange(&AgxwRestartGfxDownStatus, (LONG)down_rc);
+            (VOID)InterlockedExchange(&AgxwRestartGfxDownObserved,
+                                      (LONG)observed);
+            if (down_rc == APPLE_PMGR_TRANSITION_OK) {
+                gfx_rc = apple_pmgr_gpu_drive_bounded(
+                    &io, APPLE_PMGR_GPU_GFX, APPLE_PMGR_PS_ACTIVE,
+                    AGXW_PMGR_ESCALATED_DRIVE_US,
+                    AGXW_PMGR_ESCALATED_INTERVAL_US, &observed);
+                (VOID)InterlockedExchange(&AgxwRestartGfxCycleStatus,
+                                          (LONG)gfx_rc);
+                (VOID)InterlockedExchange(&AgxwRestartGfxCycleObserved,
+                                          (LONG)observed);
+            }
+        }
+        (VOID)InterlockedIncrement(&AgxwRestartEscalatedCount);
+        result = apple_pmgr_gpu_power_up_traced(
+            &io, &adapter->GpuPower, &adapter->GpuPowerTrace);
+    }
+
     if (result == APPLE_PMGR_TRANSITION_RECOVERY_REQUIRED) {
         /* The core could not restore a register it changed. Tell the hardware
          * orchestrator this failed stage still owns state; its release will
@@ -832,6 +1046,41 @@ int32_t AgxwEnablePowerAuto(void *Context)
         return 0;
     if (adapter->GpuPower.committed || adapter->GpuPower.auto_enabled)
         return (int32_t)STATUS_INVALID_DEVICE_STATE;
+
+    /*
+     * PMGR auto-PM on the GPU domains, made optional.
+     *
+     * This sets APPLE_PMGR_AUTO_ENABLE on AFR/GFX, which lets the hardware
+     * clock/power-gate the GPU by itself once it goes idle.  That bit is
+     * exactly what a wedged GFX domain was measured holding (0x1f00084f:
+     * target ACTIVE, actual CLKGATE, AUTO_ENABLE set) after a restart, and the
+     * timing of this machine's failure matches an idle transition rather than
+     * any workload: in FULL start mode it bugchecks about eighty seconds after
+     * the GPU comes up, with or without a compositor, with or without GPU
+     * work, while a CAPS_PROBE start (which never reaches this stage) and a
+     * stopped devnode both run indefinitely.
+     *
+     * MEASURED, AND IT IS NOT THE CAUSE: with the bit withheld the machine
+     * still died, sooner rather than later (2026-08-17).  So auto-PM stays ON
+     * by default, exactly as before, and this knob exists only to re-run the
+     * experiment: AgxwPowerAuto=0 in the devnode's driver key withholds the
+     * hardware bit, absent or 1 programs it.  The software flag is set either
+     * way when withheld, because later stages -- the power commit and the
+     * retained ASC restart -- require this transaction to have reached the
+     * auto-enabled state; only the hardware bit is withheld.
+     */
+    {
+        ULONG enable = 1;
+
+        if (!AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
+                                    L"AgxwPowerAuto", &enable))
+            enable = 1;
+        if (enable == 0u) {
+            adapter->GpuPower.auto_enabled = true;
+            (VOID)InterlockedIncrement(&AgxwPowerAutoSkipped);
+            return 0;
+        }
+    }
     AgxwPmgrInitializeIo(adapter, &io);
     return AgxwPmgrStatus(
         apple_pmgr_gpu_enable_auto(&io, &adapter->GpuPower));
@@ -1078,6 +1327,18 @@ static BOOLEAN AgxwMailboxSynchronizedReceive(PVOID Context)
 
     if (adapter == NULL || adapter->MailboxReplayActive) {
         return FALSE;
+    }
+    /*
+     * Ring before FIFO.  The ISR drains the FIFO in every state now, so
+     * anything that arrived while this poll was between its own ring check and
+     * this call is already in the ring; reading the FIFO first would hand the
+     * handshake a later message before an earlier one.  dxgkrnl runs this with
+     * the ISR excluded, so the ring cannot grow underneath the check.
+     */
+    if (AgxwMailboxRingPop(adapter, &adapter->MailboxReplayMessage)) {
+        adapter->MailboxReplayConsumed = FALSE;
+        adapter->MailboxReplayActive = TRUE;
+        return TRUE;
     }
     if (!AgxwMailboxReceiveRaw(adapter, &adapter->MailboxReplayMessage)) {
         return FALSE;

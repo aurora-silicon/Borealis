@@ -267,6 +267,34 @@ int ntasi_agx_queue_can_destroy(
     return NTASI_AGX_QUEUE_OK;
 }
 
+int ntasi_agx_queue_destroy_blockers(
+    const struct ntasi_agx_queue_store *store, uint32_t queue_id,
+    uint32_t *out_live_records, uint32_t *out_prepared_record,
+    uint32_t *out_pending_commands, uint32_t *out_pending_events)
+{
+    const struct ntasi_agx_queue_state *queue =
+        get_queue_const(store, queue_id);
+    uint32_t pipe;
+    uint32_t commands = 0;
+    uint32_t events = 0;
+
+    if (queue == NULL)
+        return NTASI_AGX_QUEUE_ERR_NOT_FOUND;
+    for (pipe = 0; pipe < NTASI_AGX_QUEUE_PIPE_COUNT; pipe++) {
+        commands += queue->pipes[pipe].pending_commands;
+        events += queue->pipes[pipe].pending_events;
+    }
+    if (out_live_records != NULL)
+        *out_live_records = queue->live_records;
+    if (out_prepared_record != NULL)
+        *out_prepared_record = queue->prepared_record;
+    if (out_pending_commands != NULL)
+        *out_pending_commands = commands;
+    if (out_pending_events != NULL)
+        *out_pending_events = events;
+    return NTASI_AGX_QUEUE_OK;
+}
+
 int ntasi_agx_queue_recover(struct ntasi_agx_queue_store *store, uint32_t queue_id,
                             uint32_t *out_generation)
 {

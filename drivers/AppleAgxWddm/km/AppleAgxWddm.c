@@ -137,15 +137,46 @@ drain_again:
     }
     if (InterlockedCompareExchange(
             &adapter->MailboxPoisoned, 0, 0) != 0) {
-        adapter->FirmwareBooted = FALSE;
+        AgxwNoteFirmwareDown(adapter);
     } else {
         NTSTATUS completion_status =
             AgxwCompletionDrainApplicationRing(adapter);
 
+        /* A drain that failed ONLY because completion was already poisoned is
+         * not new evidence about the firmware.  AgxwCompletionDrainApplication
+         * RingOwned() opens with
+         *   if (CompletionPoisoned) return STATUS_DEVICE_HARDWARE_ERROR;
+         * so once anything sets that latch every later drain reports a
+         * hardware error, and escalating it here marked the firmware DOWN.
+         * From then on AgxwMemoryAdapterReady() fails its FirmwareBooted arm
+         * and EVERY DxgkDdiCreateAllocation returns STATUS_INVALID_PARAMETER,
+         * so the compositor cannot allocate a single surface and the panel
+         * goes black.  Measured chain: one submit failed at stage 15
+         * (backing prepare, 0xC0000483) under pool pressure, its rollback
+         * poisoned completion, and the next drain took the whole adapter with
+         * it -- CREATE_ALLOCATION_FAILURE count=119 reason=no_firmware.
+         *
+         * The firmware is still running in that state; only completion
+         * delivery is broken.  Losing completions is a TDR-class problem the
+         * recovery paths already own.  Record the status and stop draining,
+         * but do not convert it into "the GPU is gone". */
         if (completion_status != STATUS_SUCCESS &&
+            completion_status != STATUS_RETRY &&
+            InterlockedCompareExchange(
+                &adapter->CompletionPoisoned, 0, 0) != 0) {
+            (void)InterlockedExchange(
+                &adapter->MailboxDrainFailStatus, (LONG)completion_status);
+        } else if (completion_status != STATUS_SUCCESS &&
             completion_status != STATUS_RETRY) {
+            /* This is the ONLY place a drain status retires the firmware
+             * without going through AgxwCompletionPoisonAcceptedWorkSite(),
+             * so POISON_SITE stays 0 and nothing anywhere records WHICH
+             * status did it -- measured FIRMWARE_DOWN first_site=148 with
+             * POISON_SITE site=0, which named the line but not the cause. */
+            (void)InterlockedExchange(
+                &adapter->MailboxDrainFailStatus, (LONG)completion_status);
             (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
-            adapter->FirmwareBooted = FALSE;
+            AgxwNoteFirmwareDown(adapter);
         }
     }
     (VOID)InterlockedExchange(&adapter->MailboxWorkQueued, 0);
@@ -249,6 +280,9 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
      * DRIVERCAPS and QUERYSEGMENT4 to advertise a zero-byte aperture. */
     adapter->ApertureSegmentSize =
         (SIZE_T)AGXW_APERTURE_SEGMENT_SIZE;
+    /* Elastic backing blocks are tracked here; the list must be live before
+     * the first allocation can spill out of the carveout. */
+    InitializeListHead(&adapter->BackingPoolElasticList);
     adapter->MailboxRing = (struct ntasi_asc_message *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
         AGXW_MAILBOX_RING_CAPACITY * sizeof(*adapter->MailboxRing),
@@ -439,7 +473,7 @@ static NTSTATUS AgxwRollbackFailedFullStart(
         AgxwDisplayHasRetainedOwnership(Adapter);
     Adapter->HardwarePrepared =
         Adapter->HardwareState.acquired_mask != 0u;
-    Adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(Adapter);
     Adapter->Stopping = FALSE;
     if (!NT_SUCCESS(displayStatus))
         PrimaryStatus = displayStatus;
@@ -530,7 +564,7 @@ static NTSTATUS AgxwSleepPnpRetainedFirmware(PAGXW_ADAPTER Adapter)
          * later Start fail closed instead of guessing at a fresh HELLO. */
         ntasi_asc_cpu_stop(&Adapter->AscTransport);
         Adapter->AscCpuStarted = FALSE;
-        Adapter->FirmwareBooted = FALSE;
+        AgxwNoteFirmwareDown(Adapter);
         Adapter->FirmwareState.recovery_required = 1u;
         (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
         return AgxwPnpRtkitStatus(result);
@@ -541,7 +575,7 @@ static NTSTATUS AgxwSleepPnpRetainedFirmware(PAGXW_ADAPTER Adapter)
     }
 
     Adapter->AscCpuStarted = FALSE;
-    Adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(Adapter);
     (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
     (VOID)InterlockedExchange(&Adapter->TdrDeferredAbandon, 0);
     KeMemoryBarrier();
@@ -662,7 +696,7 @@ fail_closed:
     } else if (!NT_SUCCESS(AgxwStopRestartedAscCpu(Adapter))) {
         status = STATUS_DEVICE_HARDWARE_ERROR;
     }
-    Adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(Adapter);
     Adapter->FirmwareState.recovery_required = 1u;
     (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
     (VOID)InterlockedExchange(
@@ -719,7 +753,7 @@ static NTSTATUS AgxwRollbackFailedRetainedStart(
          * sleep contract.  Fail closed at a raw no-DMA boundary, retain every
          * allocation for RemoveDevice, and poison future warm-wake attempts. */
         stopped = NT_SUCCESS(AgxwStopRestartedAscCpu(Adapter));
-        Adapter->FirmwareBooted = FALSE;
+        AgxwNoteFirmwareDown(Adapter);
         Adapter->FirmwareState.recovery_required = 1u;
         if (stopped)
             (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 1);
@@ -728,7 +762,7 @@ static NTSTATUS AgxwRollbackFailedRetainedStart(
         AgxwDisplayHasRetainedOwnership(Adapter);
     Adapter->HardwarePrepared =
         Adapter->HardwareState.acquired_mask != 0u;
-    Adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(Adapter);
     Adapter->PnpRetainedStop = stopped && Adapter->HardwarePrepared;
     if (!NT_SUCCESS(displayStatus))
         PrimaryStatus = displayStatus;
@@ -826,7 +860,7 @@ static NTSTATUS AgxwFinalizePnpRetainedStop(PAGXW_ADAPTER Adapter)
     }
 
     Adapter->HardwarePrepared = FALSE;
-    Adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(Adapter);
     Adapter->PnpRetainedStop = FALSE;
     (VOID)InterlockedExchange(&Adapter->TdrDmaQuiesced, 0);
     KeEnterCriticalRegion();
@@ -856,6 +890,48 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
         NumberOfVideoPresentSources == NULL || NumberOfChildren == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+
+    /*
+     * FAIL CLOSED ON A LIVE RESTART.
+     *
+     * Starting this device a second time within one boot hangs the machine.
+     * The display half re-runs a DCP takeover and the render half re-runs the
+     * firmware handoff against hardware the previous instance left owned, and
+     * the result is not a failed start but a wedged system: every live
+     * `pnputil` bind, every disable/enable, every deploy that restarts the
+     * devnode has taken the whole guest down, repeatedly, and the reconcile
+     * work (PMGR adopt, ASC quiesce, kernel-root handling) got as far as
+     * clearing the power domains and still died in the firmware handoff.
+     *
+     * Until a restart can be made to work, refuse it before touching any
+     * hardware.  A refused start leaves the devnode in CM_PROB_FAILED_POST_START
+     * -- recoverable with a cold boot, which is what binds a new driver anyway
+     * -- instead of taking the machine with it.  That turns a live redeploy
+     * from "hang and lose the session" into "device stays down until reboot".
+     *
+     * AgxwAllowLiveRestart=1 in the devnode's driver key re-enables the old
+     * behaviour for anyone working on making restarts real.
+     */
+    {
+        ULONG allow = 0;
+
+        if (AgxwClaimStartDeviceMarker() &&
+            !(AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
+                                     L"AgxwAllowLiveRestart", &allow) &&
+              allow != 0u)) {
+            (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
+            return STATUS_DEVICE_POWER_FAILURE;
+        }
+    }
+
+    /* Snapshot the devnode knobs while we are still at PASSIVE_LEVEL: every
+     * reader below this point may be running at DISPATCH or above. */
+    AgxwLoadTunables(adapter);
+
+    /* Reopen the submit drain gate: this adapter object can survive the stop
+     * that closed it, and a restarted device must accept submits again. */
+    (VOID)InterlockedExchange(&adapter->SubmitStopping, 0);
+    (VOID)InterlockedExchange(&adapter->SubmitInFlight, 0);
 
     /*
      * COPY ONLY `Size` BYTES OF DXGKRNL_INTERFACE -- never sizeof().
@@ -911,7 +987,29 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
     }
     agxw_probe_init(&adapter->Probe, adapter->StartMode);
     pnpRestart = adapter->PnpRetainedStop;
-    retainedRestart = pnpRestart && adapter->StartPolicy.touch_hardware;
+    /* A PnP restart must POWER-CYCLE the GPU, not reuse the retained epoch.
+     *
+     * The AGX firmware is booted once per power cycle: the ASC comes out of
+     * reset, RTKit HELLO is exchanged and initdata is published exactly once
+     * against a freshly powered GFX/GPX/AFR domain. That is why
+     * AgxwAcquirePowerDomains refuses unless FirmwareBooted, AscCpuStarted,
+     * RtkitInitialized and every UAT/context count are already clear, and why
+     * AgxwReleasePowerDomains answers STATUS_DEVICE_BUSY while any of them is
+     * still set -- the two are the same invariant read from both ends. The
+     * retained restart deliberately keeps that graph alive and tries to
+     * rebuild an epoch on top of a firmware that never went through reset,
+     * which is the documented "AGX refuses a second start in the same boot":
+     * measured CM_PROB_FAILED_POST_START on every disable/enable, while the
+     * DISPLAY half restarts perfectly (start telemetry stage 11 COMPLETE, DCP
+     * takeover SUCCESS, boot stage 12 READY, panel powered, pixels written).
+     *
+     * Linux (asahi) does the honest thing instead: tear the graph down, drop
+     * the power domain, and bring the firmware up from scratch -- exactly the
+     * cold-boot sequence that is known to work here. AgxwFinalizePnpRetainedStop
+     * already implements that conversion, and taking it makes the restart
+     * follow the same path a cold boot does. */
+    retainedRestart = FALSE;
+    (void)adapter->StartPolicy.touch_hardware;
     if (pnpRestart) {
         (VOID)InterlockedIncrement(&adapter->PnpRestartAttempts);
         (VOID)InterlockedExchange(
@@ -1050,7 +1148,13 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                 telemetryBackendStatus,
                 telemetryStartBackendStatus,
                 (int32_t)startStatus);
-            AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
+            AgxwWriteLatestFullStartResult(adapter->PhysicalDeviceObject,
+                                          &fullStartResult,
+                                          &adapter->GpuPowerTrace);
+            AgxwWriteLatestFullStartResult(adapter->PhysicalDeviceObject,
+                                      &fullStartResult,
+                                      &adapter->GpuPowerTrace);
+        AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
                                           &fullStartResult);
             if (pnpRestart)
                 (VOID)InterlockedExchange(
@@ -1129,7 +1233,13 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                 (int32_t)displayStatus,
                 telemetryStartBackendStatus,
                 (int32_t)startStatus);
-            AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
+            AgxwWriteLatestFullStartResult(adapter->PhysicalDeviceObject,
+                                          &fullStartResult,
+                                          &adapter->GpuPowerTrace);
+            AgxwWriteLatestFullStartResult(adapter->PhysicalDeviceObject,
+                                      &fullStartResult,
+                                      &adapter->GpuPowerTrace);
+        AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
                                           &fullStartResult);
             if (pnpRestart)
                 (VOID)InterlockedExchange(
@@ -1174,7 +1284,13 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
                 (int32_t)displayStatus,
                 telemetryStartBackendStatus,
                 (int32_t)startStatus);
-            AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
+            AgxwWriteLatestFullStartResult(adapter->PhysicalDeviceObject,
+                                          &fullStartResult,
+                                          &adapter->GpuPowerTrace);
+            AgxwWriteLatestFullStartResult(adapter->PhysicalDeviceObject,
+                                      &fullStartResult,
+                                      &adapter->GpuPowerTrace);
+        AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
                                           &fullStartResult);
             (VOID)InterlockedExchange(
                 &adapter->LifecycleRestartStatus, (LONG)startStatus);
@@ -1227,6 +1343,9 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
             (int32_t)STATUS_SUCCESS,
             (int32_t)STATUS_SUCCESS,
             (int32_t)STATUS_SUCCESS);
+        AgxwWriteLatestFullStartResult(adapter->PhysicalDeviceObject,
+                                      &fullStartResult,
+                                      &adapter->GpuPowerTrace);
         AgxwWriteFirstFullStartResult(adapter->PhysicalDeviceObject,
                                       &fullStartResult);
         AgxwWriteProbeResult(adapter->PhysicalDeviceObject, &adapter->Probe);
@@ -1480,7 +1599,7 @@ static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
         KeLeaveCriticalRegion();
     }
 
-    adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(adapter);
     adapter->Started = FALSE;
     (VOID)InterlockedExchange(&adapter->MailboxQuiescing, 1);
     (VOID)InterlockedExchange(
@@ -1495,6 +1614,31 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     NTSTATUS status;
+
+    /* Close the submit path and let whatever is already inside it finish
+     * before any hardware state is released.  See the gate in
+     * AgxwSubmitCommandVirtual for the measured bugcheck this prevents. */
+    if (adapter != NULL) {
+        LONG polls;
+
+        (VOID)InterlockedExchange(&adapter->SubmitStopping, 1);
+        for (polls = 0;
+             polls < AGXW_SUBMIT_DRAIN_POLLS &&
+                 InterlockedCompareExchange(&adapter->SubmitInFlight, 0, 0) != 0;
+             polls++) {
+            LARGE_INTEGER interval;
+
+            if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
+                KeStallExecutionProcessor(50u);
+                continue;
+            }
+            interval.QuadPart = -10000LL * AGXW_SUBMIT_DRAIN_POLL_MS;
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        }
+        (VOID)InterlockedExchange(
+            &adapter->SubmitDrainRemaining,
+            InterlockedCompareExchange(&adapter->SubmitInFlight, 0, 0));
+    }
 
     status = AgxwStopGpuDevice(adapter);
     if (!NT_SUCCESS(status)) {
@@ -1637,8 +1781,10 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
                                     ULONG MessageNumber)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
-    uint32_t count;
     BOOLEAN claimed = FALSE;
+    BOOLEAN discard = FALSE;
+    uint32_t count;
+    LONG gate = 0;
 
     if (adapter == NULL) {
         return FALSE;
@@ -1646,48 +1792,103 @@ static BOOLEAN AgxwInterruptRoutine(const PVOID MiniportDeviceContext,
     /* FIRST, before every guard. A zero here is only evidence that the line is
      * undelivered if nothing could have skipped the count. */
     (VOID)InterlockedIncrement(&adapter->IsrEntries);
+    (VOID)InterlockedIncrement(
+        &adapter->IsrMessageCounts[MessageNumber < 7u ? MessageNumber : 7u]);
+    (VOID)InterlockedExchange(&adapter->IsrLastMessage, (LONG)MessageNumber);
     if (adapter->DisplayStarted &&
         AppleDisplayLibraryInterruptRoutine(
             &adapter->Display, MessageNumber)) {
         claimed = TRUE;
         (VOID)InterlockedIncrement(&adapter->IsrDisplayClaims);
     }
-    if (MessageNumber != 0u ||
-        adapter->MailboxRing == NULL || !adapter->FirmwareBooted ||
-        !adapter->RtkitInitialized || !adapter->AscCpuStarted ||
-        InterlockedCompareExchange(
-            &adapter->MailboxBootPolling, 0, 0) != 0 ||
-        adapter->FirmwareState.transition_active != 0u ||
-        InterlockedCompareExchange(
-            &adapter->MailboxQuiescing, 0, 0) != 0) {
-        /* Match AppleAgxGpu's ownership boundary: before boot completes the
-         * bounded synchronous poll is the sole I2A consumer.  Draining HELLO
-         * here and replaying it through the ordinary worker loses it because
-         * service() is not the boot handshake state machine. */
-        return claimed;
-    }
-    for (count = 0; count < AGXW_MAILBOX_DRAIN_LIMIT; count++) {
-        struct ntasi_asc_message message;
 
-        if (!AgxwMailboxReceiveRaw(adapter, &message)) {
-            break;
+    /* Which owner, if any, holds the RTKit handshake right now.  Recorded for
+     * diagnosis and used below to decide whether the ring may be serviced --
+     * never to decide whether the FIFO may be drained. */
+    if (MessageNumber != 0u) gate |= 1;
+    if (adapter->MailboxRing == NULL) gate |= 2;
+    if (!adapter->FirmwareBooted) gate |= 4;
+    if (!adapter->RtkitInitialized) gate |= 8;
+    if (!adapter->AscCpuStarted) gate |= 16;
+    if (InterlockedCompareExchange(
+            &adapter->MailboxBootPolling, 0, 0) != 0) gate |= 32;
+    if (adapter->FirmwareState.transition_active != 0u) gate |= 64;
+    if (InterlockedCompareExchange(
+            &adapter->MailboxQuiescing, 0, 0) != 0) gate |= 128;
+    if (gate != 0) {
+        (VOID)InterlockedExchange(&adapter->IsrLastGateMask, gate);
+        (VOID)InterlockedIncrement(&adapter->IsrGatedEntries);
+    }
+
+    /*
+     * THIS ROUTINE IS THE ONLY CONSUMER OF THE HARDWARE I2A FIFO.
+     *
+     * The line is level-sensitive: it stays asserted for exactly as long as
+     * the FIFO is non-empty.  Neither of the two things this routine used to
+     * do about that works.
+     *
+     *   Returning unclaimed leaves the message in the FIFO, so the line
+     *   re-asserts immediately and Windows sees a line no driver owns.
+     *
+     *   Claiming without draining (0.1.494) is worse: it promises we serviced
+     *   the source when we did not.  The line re-asserts, we claim again, and
+     *   the CPU the interrupt targets never leaves DIRQL.  When the thread
+     *   that was supposed to drain the FIFO -- the bounded boot poll, a
+     *   firmware transition, a quiesce -- is the one being preempted, it never
+     *   runs again, the gate never clears, and the storm never ends.  That is
+     *   a livelock, and it is how a GPU-active session ends in
+     *   DPC_WATCHDOG_VIOLATION (0x133) about a minute in, with nine CPUs idle
+     *   in KiIdleLoop and the tenth inside this driver.
+     *
+     * So drain, always, wherever the FIFO is readable, and push what is
+     * drained into the software ring.  Draining is the only thing that
+     * deasserts the source, and the ring -- not the FIFO -- is what every
+     * other consumer already reads: AgxwAscMailboxRead32() pops it before it
+     * touches hardware, and AgxwMailboxWorker() refuses to service it while
+     * boot polling, a transition, or a quiesce owns the handshake.  The
+     * ownership boundary the previous comment defended is preserved by that
+     * refusal, not by leaving messages to rot in a FIFO that keeps screaming.
+     *
+     * AgxwMailboxReceiveRaw() itself refuses to touch a mailbox whose ASC is
+     * stopped or unpowered, so the states with no owner and no hardware to
+     * read simply drain nothing and claim nothing -- and assert nothing.
+     */
+    if (MessageNumber == 0u && adapter->MailboxRing != NULL) {
+        /* A poisoned stream has no consumer left; drain to silence the line
+         * and discard, exactly as the dead-firmware path used to. */
+        discard = InterlockedCompareExchange(
+                      &adapter->MailboxPoisoned, 0, 0) != 0;
+        for (count = 0; count < AGXW_MAILBOX_DRAIN_LIMIT; count++) {
+            struct ntasi_asc_message message;
+
+            if (!AgxwMailboxReceiveRaw(adapter, &message)) {
+                break;
+            }
+            claimed = TRUE;
+            (VOID)InterlockedIncrement(&adapter->IsrMailboxMessages);
+            if (discard) {
+                (VOID)InterlockedIncrement(&adapter->IsrDeadFirmwareDiscards);
+                continue;
+            }
+            if (!AgxwMailboxRingPush(adapter, &message)) {
+                (VOID)InterlockedExchange(&adapter->MailboxOverflow, 1);
+                (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 1);
+                break;
+            }
         }
-        claimed = TRUE;
-        (VOID)InterlockedIncrement(&adapter->IsrMailboxMessages);
-        if (InterlockedCompareExchange(
-                &adapter->MailboxPoisoned, 0, 0) != 0) {
-            continue;
-        }
-        if (!AgxwMailboxRingPush(adapter, &message)) {
-            (VOID)InterlockedExchange(&adapter->MailboxOverflow, 1);
-            (VOID)InterlockedExchange(&adapter->MailboxPoisoned, 1);
-            break;
+        /* Servicing the ring is the worker's job and the worker owns the gate
+         * check.  Queue it only when no gate is up: a DPC that is guaranteed
+         * to bail is DISPATCH time spent at whatever rate the firmware talks. */
+        if (claimed && !discard && gate == 0) {
+            (void)AgxwCompletionQueueDpc(adapter);
         }
     }
-    if (claimed)
-        (void)AgxwCompletionQueueDpc(adapter);
-    if (claimed)
+
+    if (claimed) {
         (VOID)InterlockedIncrement(&adapter->IsrClaims);
+    } else {
+        (VOID)InterlockedIncrement(&adapter->IsrUnclaimedEntries);
+    }
     return claimed;
 }
 
@@ -1900,6 +2101,25 @@ static NTSTATUS AgxwSetVidPnSourceVisibility(
     if (adapter == NULL || !adapter->DisplayStarted) {
         return STATUS_INVALID_PARAMETER;
     }
+    /* Whether dxgkrnl is holding the source hidden is the pivotal unknown for
+     * a composing desktop that never presents.  A previously recorded run saw
+     * "on x1 / off x176, source_visible=0" (see the SupportDirectFlip comment
+     * in AppleAgxWddmCaps.c) and there has been no live signal for it since.
+     * With the source hidden dxgkrnl never asks this driver to present, which
+     * is exactly the measured state: presents 1/1, DxgkDdiPresent never
+     * entered, scanout all black, while DWM, explorer and a GUI app all run. */
+    if (Args != NULL) {
+        if (Args->Visible) {
+            (void)InterlockedIncrement(&adapter->VidPnVisibilityOnCount);
+        } else {
+            (void)InterlockedIncrement(&adapter->VidPnVisibilityOffCount);
+        }
+        (void)InterlockedExchange(
+            &adapter->VidPnVisibilityLast, Args->Visible ? 1 : 0);
+        (void)InterlockedExchange(
+            &adapter->VidPnVisibilityLastSource,
+            (LONG)Args->VidPnSourceId);
+    }
     return AppleDisplayLibrarySetVidPnSourceVisibility(
         &adapter->Display, Args);
 }
@@ -2046,7 +2266,7 @@ static NTSTATUS AgxwPrepareInPlaceTdrBoundary(PAGXW_ADAPTER Adapter)
     (void)InterlockedExchange(&Adapter->MailboxPoisoned, 1);
     (void)InterlockedExchange(&Adapter->MailboxQuiescing, 1);
     (void)InterlockedExchange(&Adapter->TdrDmaQuiesced, 0);
-    Adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(Adapter);
     Adapter->FirmwareState.recovery_required = 1u;
     KeMemoryBarrier();
 
@@ -2320,7 +2540,7 @@ static BOOLEAN AgxwQuiesceGpuDmaFailStop(
 
     KeEnterCriticalRegion();
     ExAcquirePushLockExclusive(&Adapter->DeviceLock);
-    Adapter->FirmwareBooted = FALSE;
+    AgxwNoteFirmwareDown(Adapter);
     Adapter->FirmwareState.recovery_required = 1u;
     (VOID)AgxwQueueCompletionFailAllLocked(
         Adapter, NTASI_AGX_QUEUE_FAULT_RESET);
@@ -3121,6 +3341,13 @@ static NTSTATUS AgxwQueryEngineStatus(const PVOID hAdapter,
     if (pQueryEngineStatus != NULL) {
         pQueryEngineStatus->EngineStatus.Responsive = responsive;
     }
+    /* dxgkrnl asks this before deciding to TDR.  If it is never called, the
+     * timeout did not come through the engine-hang path at all. */
+    if (adapter != NULL) {
+        (void)InterlockedIncrement(&adapter->QueryEngineStatusCount);
+        (void)InterlockedExchange(
+            &adapter->QueryEngineStatusLastResponsive, responsive ? 1 : 0);
+    }
     /* dxgkrnl consumes Responsive as the result. Failing this DDI turns an
      * observed hang into a fatal miniport contract violation. */
     return STATUS_SUCCESS;
@@ -3160,6 +3387,16 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
             AGXW_TDR_RECOVERY_STAGE_RESET_ENTRY);
         (void)InterlockedExchange(
             &adapter->TdrInPlaceRecoveryLastStatus, (LONG)STATUS_PENDING);
+        /* Census the outstanding scheduler fences BEFORE anything is poisoned
+         * or abandoned.  This is the only point at which "what work is timing
+         * out" is still answerable: every later capture runs after
+         * AgxwCompletionAbandonAfterDmaStopLocked has retired the ledger,
+         * which is why render_tdr_retained_backing_count reads 0 and all four
+         * range copies return NOT_RETAINED.  Deliberately lock-free: this runs
+         * on dxgkrnl's timeout callback and must not block behind the very
+         * work that is stuck.  A torn field is acceptable in a census; an
+         * empty census is itself the finding. */
+        AgxwQueueCaptureTimeoutFenceCensusLocked(adapter);
         /* One callback epoch owns one frozen render record.  This also makes
          * a later TDR recapture the current rolling submission even if the
          * recovered workload has not materialized another render yet. */
@@ -3203,6 +3440,77 @@ static NTSTATUS AgxwResetFromTimeout(const HANDLE hAdapter)
 }
 
 _Use_decl_annotations_
+/*
+ * Full GPU restart after a fail-stop: rebuild the initdata graph, restart the
+ * ASC CPU, and re-boot the firmware.
+ *
+ * WHY THIS EXISTS. Recovery here used to end at fail-stop and return
+ * STATUS_DEVICE_HARDWARE_ERROR, and failing DxgkDdiRestartFromTimeout is a
+ * guaranteed 0x116 bugcheck -- so EVERY unrecoverable timeout took the whole
+ * machine down. Measured on J414s: the firmware never reports halted
+ * (halted_at_entry=0 after poll_count=100000), so the halt/resume handshake
+ * that AgxwTryInPlaceTdrRecovery depends on can never start, and the fail-stop
+ * path was therefore reached on every single TDR.
+ *
+ * Asahi Linux does NOT solve this either -- its recovery is the same
+ * halt/resume handshake (gpu.rs `fn recover`), it waits only 100 ms, and when
+ * the firmware will not halt it logs "Cannot recover" and wedges. What saves
+ * Asahi is that Linux survives a dead GPU; Windows does not survive a failed
+ * RestartFromTimeout.
+ *
+ * These three steps do not need the firmware to cooperate: the ASC has already
+ * been physically stopped, so this boots it again from scratch. All three
+ * functions already existed, fully implemented, with ZERO callers -- along
+ * with the stage constants below, which were likewise never emitted. The
+ * ordering is fixed by their own preconditions:
+ *
+ *   RebuildRetainedGraph   requires AscCpuStarted == FALSE  (ASC stopped)
+ *   RestartAscCpuRetained  requires AscCpuStarted == FALSE, TdrDmaQuiesced
+ *   RestartFirmwareRetained requires AscCpuStarted == TRUE  (ASC running)
+ *
+ * Each records its stage first, so a failure is attributable from the
+ * persisted diagnostics rather than needing a live debugger: the last stage
+ * observed in tdr_recovery_stage names the step that refused.
+ *
+ * Every step self-checks its preconditions and returns
+ * STATUS_INVALID_DEVICE_STATE rather than acting on a state it does not own,
+ * so attempting this is safe even when the adapter is too far gone; the caller
+ * falls back to the previous fail-stop error in that case.
+ */
+static NTSTATUS AgxwTryFullGpuRestart(PAGXW_ADAPTER Adapter)
+{
+    NTSTATUS status;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+
+    (void)InterlockedExchange(
+        &Adapter->TdrInPlaceRecoveryStage,
+        AGXW_TDR_RECOVERY_STAGE_ASC_REBUILD_GRAPH);
+    status = AgxwFirmwareRebuildRetainedGraph(Adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    (void)InterlockedExchange(
+        &Adapter->TdrInPlaceRecoveryStage,
+        AGXW_TDR_RECOVERY_STAGE_ASC_START);
+    status = AgxwRestartAscCpuRetained(Adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    (void)InterlockedExchange(
+        &Adapter->TdrInPlaceRecoveryStage,
+        AGXW_TDR_RECOVERY_STAGE_ASC_RESTART_FIRMWARE);
+    status = AgxwRestartFirmwareRetained(Adapter);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    (void)InterlockedExchange(
+        &Adapter->TdrInPlaceRecoveryStage,
+        AGXW_TDR_RECOVERY_STAGE_LIVE);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
@@ -3250,6 +3558,51 @@ static NTSTATUS AgxwRestartFromTimeout(const HANDLE hAdapter)
                 AGXW_TDR_RECOVERY_STAGE_PHYSICAL_STOP);
         }
         status = AgxwFinalizeTdrFailStop(adapter);
+    }
+    /*
+     * Last resort before a guaranteed bugcheck: try a REAL restart.
+     *
+     * Returning a failure from this DDI makes dxgkrnl bugcheck 0x116, so a
+     * fail-stop here is fatal to the machine, not just to the adapter. The
+     * retained-restart path boots the ASC and firmware again from scratch and
+     * does not depend on the firmware honouring a halt, which is precisely
+     * the condition that got us here. If it works the session survives; if it
+     * refuses, we are no worse off and report the original error.
+     */
+    if (!NT_SUCCESS(status) && adapter != NULL) {
+        const NTSTATUS restartStatus = AgxwTryFullGpuRestart(adapter);
+
+        if (NT_SUCCESS(restartStatus)) {
+            status = STATUS_SUCCESS;
+        } else {
+            /*
+             * WEDGE, DO NOT BUGCHECK.
+             *
+             * Failing this DDI is a guaranteed 0x116 VIDEO_TDR_ERROR: dxgkrnl
+             * takes the whole machine down because ONE adapter could not
+             * recover. That is the wrong trade while GPU hot restart is
+             * unsolved -- and it is unsolved everywhere, not just here: Asahi
+             * Linux has no coprocessor restart for the GPU at all, and seven
+             * restart strategies tried at m1n1 level all fail at the firmware
+             * boot handshake (see the agx_restart_cycle experiment).
+             *
+             * Linux's behaviour in exactly this situation is to log
+             * "Cannot recover" and leave the GPU wedged while the OS keeps
+             * running. Report success so dxgkrnl does the same: the adapter
+             * stays dead, work submitted to it fails, Windows eventually stops
+             * using it and the device node reports a problem -- all of which
+             * are recoverable by the user and, critically, leave the session
+             * ALIVE so the wedge can actually be investigated. Bugchecking
+             * destroys the evidence and costs a reboot per occurrence.
+             *
+             * AdapterWedged is sticky and is published in the persisted
+             * diagnostics, so a wedged adapter is never mistaken for a healthy
+             * one in a later measurement.
+             */
+            (void)InterlockedExchange(&adapter->AdapterWedged, 1);
+            AgxwNoteFirmwareDown(adapter);
+            status = STATUS_SUCCESS;
+        }
     }
     if (adapter != NULL)
         (void)InterlockedExchange(
@@ -3365,7 +3718,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     /* AppleAgxWddm.h pins this macro before the WDK headers are included, so
      * both this value and DRIVER_INITIALIZATION_DATA's conditional layout are
-     * the WDDM 2.0 interface we actually implement. */
+     * the WDDM 2.1 interface we actually implement. */
     init.Version = DXGKDDI_INTERFACE_VERSION;
 
     /* --- lifecycle and PnP --- */
@@ -3398,6 +3751,25 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiRecommendFunctionalVidPn = AgxwRecommendFunctionalVidPn;
     init.DxgkDdiEnumVidPnCofuncModality = AgxwEnumVidPnCofuncModality;
     init.DxgkDdiSetVidPnSourceAddress = AgxwSetVidPnSourceAddress;
+    /* Multi-plane overlay. DWM refuses a flip-model composition target for an
+     * adapter without it and falls back to blt presents, which is what every
+     * measurement so far has shown (FLIP_PRESENT entry=0, CDD_PRESENT blt=N).
+     * The implementation accepts exactly one unscaled RGB plane and routes it
+     * to the same scanout flip queue the legacy DDI uses. */
+    init.DxgkDdiCheckMultiPlaneOverlaySupport2 =
+        AgxwCheckMultiPlaneOverlaySupport2;
+    init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 =
+        AgxwSetVidPnSourceAddressWithMultiPlaneOverlay2;
+    /* MPO3 is the revision modern dxgkrnl actually calls, and it exists only
+     * from WDDM 2.1 -- which is the entire reason AGXW_DDI_INTERFACE_VERSION
+     * is 0x6003.  Both revisions stay registered: the 2 pair is what an older
+     * dxgkrnl asks for, and neither costs anything when unused. */
+    init.DxgkDdiCheckMultiPlaneOverlaySupport3 =
+        AgxwCheckMultiPlaneOverlaySupport3;
+    init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 =
+        AgxwSetVidPnSourceAddressWithMultiPlaneOverlay3;
+    init.DxgkDdiPostMultiPlaneOverlayPresent =
+        AgxwPostMultiPlaneOverlayPresent;
     init.DxgkDdiSetVidPnSourceVisibility =
         AgxwSetVidPnSourceVisibility;
     init.DxgkDdiCommitVidPn = AgxwCommitVidPn;
@@ -3405,6 +3777,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AgxwUpdateActiveVidPnPresentPath;
     init.DxgkDdiRecommendMonitorModes = AgxwRecommendMonitorModes;
     init.DxgkDdiQueryVidPnHWCapability = AgxwQueryVidPnHWCapability;
+    /* The remaining two WDDM 2.1 display DDIs.  Both answer "no extra
+     * capability" for the one fixed internal panel; see AppleAgxWddmDisplay.c
+     * for why claiming otherwise would reach the user as a wrong desktop
+     * rather than as an error. */
+    init.DxgkDdiControlModeBehavior = AgxwControlModeBehavior;
+    init.DxgkDdiUpdateMonitorLinkInfo = AgxwUpdateMonitorLinkInfo;
     init.DxgkDdiSystemDisplayEnable = AgxwSystemDisplayEnable;
     init.DxgkDdiSystemDisplayWrite = AgxwSystemDisplayWrite;
 
@@ -3430,6 +3808,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiBuildPagingBuffer = AgxwBuildPagingBuffer;
     init.DxgkDdiOpenAllocation = AgxwOpenAllocation;
     init.DxgkDdiCloseAllocation = AgxwCloseAllocation;
+    /* WDDM 2.1.  One memory segment means a post-creation retarget can only
+     * ever be a no-op or a request for a segment that does not exist. */
+    init.DxgkDdiValidateUpdateAllocationProperty =
+        AgxwValidateUpdateAllocationProperty;
 
     /* --- execution --- */
     init.DxgkDdiPatch = AgxwPatch;
@@ -3452,6 +3834,28 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     init.DxgkDdiFormatHistoryBuffer = AgxwFormatHistoryBuffer;
     init.DxgkDdiSetStablePowerState = AgxwSetStablePowerState;
 
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_2)
+    /* Inert at the 0x6003 pin.  Present so that raising
+     * AGXW_DDI_INTERFACE_VERSION to 0x700A is a one-number change: the last
+     * attempt at 2.2 failed to load precisely because this block was empty.
+     * GetMultiPlaneOverlayCaps is the capability the uplift is FOR; the rest
+     * refuse, which is what a driver without hardware scheduling owes the OS
+     * (see AppleAgxWddmHwSched.c). */
+    init.DxgkDdiGetMultiPlaneOverlayCaps = AgxwGetMultiPlaneOverlayCaps;
+    init.DxgkDdiGetPostCompositionCaps = AgxwGetPostCompositionCaps;
+    init.DxgkDdiCreateHwContext = AgxwCreateHwContext;
+    init.DxgkDdiDestroyHwContext = AgxwDestroyHwContext;
+    init.DxgkDdiCreateHwQueue = AgxwCreateHwQueue;
+    init.DxgkDdiDestroyHwQueue = AgxwDestroyHwQueue;
+    init.DxgkDdiSubmitCommandToHwQueue = AgxwSubmitCommandToHwQueue;
+    init.DxgkDdiSwitchToHwContextList = AgxwSwitchToHwContextList;
+    init.DxgkDdiResetHwEngine = AgxwResetHwEngine;
+    init.DxgkDdiCreatePeriodicFrameNotification =
+        AgxwCreatePeriodicFrameNotification;
+    init.DxgkDdiDestroyPeriodicFrameNotification =
+        AgxwDestroyPeriodicFrameNotification;
+#endif /* DXGKDDI_INTERFACE_VERSION_WDDM2_2 */
+
     /*
      * Deliberately left NULL by the RtlZeroMemory above:
      *
@@ -3461,14 +3865,19 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      *    CRTC_VSYNC with the exact PrimaryAddress. That is slower but keeps
      *    the WDDM flip/retirement contract truthful for first deployment.
      *  - SetPalette -- the only advertised source mode is 32-bpp.
-     *  - The overlay and multi-plane-overlay family -- display-side.
-     *  - CreateHwContext / CreateHwQueue / SubmitCommandToHwQueue (WDDM 2.2
-     *    hardware queues). See CONTRACT.md SS7.2.5: attractive for AGX, whose
-     *    submission really is a ring plus a doorbell, but the current
-     *    submission path is a kernel transaction with rollback semantics that
-     *    cannot be driven from userspace. Stage 5.
+     *  - The legacy overlay family (CreateOverlay/UpdateOverlay/FlipOverlay).
+     *    Multi-plane overlay above supersedes it and is what DWM uses.
+     *  - Everything in the WDDM 2.2 block, which this revision has no members
+     *    for: the hardware-scheduling family and the periodic frame
+     *    notifications are already written as refusals in
+     *    AppleAgxWddmHwSched.c, and DxgkDdiGetMultiPlaneOverlayCaps /
+     *    DxgkDdiGetPostCompositionCaps in AppleAgxWddmDisplay.c, all behind a
+     *    DXGKDDI_INTERFACE_VERSION_WDDM2_2 guard.  DxgkDdiSetTimingsFromVidPn
+     *    is deliberately NOT among them: registering it moves dxgkrnl off
+     *    DxgkDdiCommitVidPn onto a different mode-set contract, and that has
+     *    to be designed against a measured boot rather than guessed.
      *  - The WDDM 3.x native-fence, doorbell, live-migration and dirty-tracking
-     *    families. We report WDDM 2.0.
+     *    families. We report WDDM 2.1.
      */
 
     AgxwDriverEntryBreadcrumb(RegistryPath, 3u, STATUS_SUCCESS);

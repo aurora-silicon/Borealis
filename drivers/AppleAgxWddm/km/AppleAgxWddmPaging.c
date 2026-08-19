@@ -3891,10 +3891,23 @@ NTSTATUS AgxwBuildPagingBuffer(
     case DXGK_OPERATION_FLUSH_TLB:
         status = AgxwFlushTlb(adapter, &pBuildPagingBuffer->FlushTlb);
         break;
+    case DXGK_OPERATION_TRANSFER:
+        /* Stage 5: the CPU performs the move and no DMA bytes are consumed;
+         * see AgxwMemoryPagingTransfer. */
+        status = AgxwMemoryPagingTransfer(adapter, pBuildPagingBuffer);
+        break;
+    case DXGK_OPERATION_DISCARD_CONTENT:
+    case DXGK_OPERATION_NOTIFY_RESIDENCY:
+        /* Nothing is cached outside the allocation's own pages, so there is
+         * no driver state to drop or update.  Reporting success is truthful
+         * here and lets VidMm proceed with eviction; refusing would strand the
+         * allocation resident forever, which is the state Stage 5 exists to
+         * end. */
+        status = STATUS_SUCCESS;
+        break;
     default:
-        /* EvictionSegmentSet remains zero, so VidMm has no reason to issue a
-         * transfer/fill operation. Refusing one is safer than consuming no DMA
-         * bytes and claiming a move completed. */
+        /* Anything still unimplemented is refused rather than reported as a
+         * move that did not happen. */
         status = STATUS_NOT_SUPPORTED;
         break;
     }

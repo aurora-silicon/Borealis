@@ -39,10 +39,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 7832,
-          "paging diagnostics v51 is 7832 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 51,
-          "paging diagnostics version 51");
+    check(sizeof(struct agxw_paging_diagnostics) == 8544,
+          "paging diagnostics v86 is 8544 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 86,
+          "paging diagnostics version 86");
     check(offsetof(struct agxw_paging_diagnostics,
                    update_driver_protection_low) == 6040,
           "UPDATE classification diagnostics append at +6040");
@@ -238,6 +238,25 @@ static void test_layout(void)
               offsetof(struct agxw_paging_diagnostics,
                    set_root_device_flags) == 7596,
           "SetRoot wrapper identity v44 offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   backing_pool_lease_count) == 7832 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   backing_pool_cached_largest_free_run) == 7856 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   backing_pool_noncached_largest_free_run) == 7868,
+          "backing-pool pressure v52 offsets");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   create_allocation_failure_count) == 7872 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   create_allocation_failure_status) == 7880 &&
+              offsetof(struct agxw_paging_diagnostics,
+                   create_allocation_failure_cache_class) == 7892,
+          "CreateAllocation failure v52 offsets");
+    check(AGXW_CREATE_ALLOCATION_FAILURE_FALLBACK_PROVISION == 6u &&
+              AGXW_CREATE_ALLOCATION_FAILURE_ADOPT == 10u &&
+              AGXW_CREATE_ALLOCATION_CACHE_CACHED == 1u &&
+              AGXW_CREATE_ALLOCATION_CACHE_NONCACHED == 2u,
+          "CreateAllocation failure stage/cache-class v52 ABI");
     check(AGXW_SET_ROOT_STAGE_ENTRY_NOT_READY == 2u &&
               AGXW_SET_ROOT_STAGE_SUCCESS == 12u &&
               AGXW_SET_ROOT_DETAIL_HISTORY_AMBIGUOUS == 21u &&
