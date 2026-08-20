@@ -119,6 +119,10 @@
 
 /* HOST_CONTROL2 (0x3E) */
 #define NTASI_SDHOST_CTRL2_V4_MODE            0x1000u
+#define NTASI_SDHOST_CTRL2_PRESET_ENABLE      0x8000u
+
+/* BLOCK_GAP_CONTROL (0x2A) */
+#define NTASI_SDHOST_BLOCK_GAP_INTERRUPT      0x08u
 
 /* POWER_CONTROL (0x29) */
 #define NTASI_SDHOST_POWER_ON                 0x01u
@@ -260,6 +264,14 @@ struct ntasi_sdhost_power_sequence {
 bool ntasi_sdhost_gl9755_power_sequence(
     uint8_t voltage,
     struct ntasi_sdhost_power_sequence *sequence);
+
+/* SDPORT can request either operation even when no high-speed mode or SDIO
+ * interrupt is active.  They are ordinary SDHCI read-modify-write controls;
+ * keeping them here makes the GL9755 dword-only read rule testable. */
+void ntasi_sdhost_set_preset_value(const struct ntasi_sdhost_bus *bus,
+                                   bool enabled);
+void ntasi_sdhost_set_block_gap_interrupt(const struct ntasi_sdhost_bus *bus,
+                                          bool enabled);
 
 /* ------------------------------------------------------------------------ */
 /* Capability decode                                                         */

@@ -282,6 +282,40 @@ static void test_gl9755_power_sequence(void)
           "a missing sequence output is refused");
 }
 
+static void test_sdport_optional_controls(void)
+{
+    struct sim s;
+    struct ntasi_sdhost_bus bus;
+
+    sim_init(&s, &bus);
+    sim_store32(&s, NTASI_SDHOST_REG_AUTO_CMD_ERROR,
+                ((uint32_t)NTASI_SDHOST_CTRL2_V4_MODE << 16));
+    s.bytes[NTASI_SDHOST_REG_BLOCK_GAP_CONTROL] = 0x05u;
+
+    ntasi_sdhost_set_preset_value(&bus, true);
+    check(ntasi_sdhost_read16(&bus, NTASI_SDHOST_REG_HOST_CONTROL2) ==
+              (NTASI_SDHOST_CTRL2_V4_MODE |
+               NTASI_SDHOST_CTRL2_PRESET_ENABLE),
+          "preset enable preserves GL9755 v4 mode");
+    ntasi_sdhost_set_preset_value(&bus, false);
+    check(ntasi_sdhost_read16(&bus, NTASI_SDHOST_REG_HOST_CONTROL2) ==
+              NTASI_SDHOST_CTRL2_V4_MODE,
+          "preset disable preserves GL9755 v4 mode");
+
+    ntasi_sdhost_set_block_gap_interrupt(&bus, true);
+    check(ntasi_sdhost_read8(&bus, NTASI_SDHOST_REG_BLOCK_GAP_CONTROL) ==
+              (0x05u | NTASI_SDHOST_BLOCK_GAP_INTERRUPT),
+          "block-gap enable preserves the other controls");
+    ntasi_sdhost_set_block_gap_interrupt(&bus, false);
+    check(ntasi_sdhost_read8(&bus, NTASI_SDHOST_REG_BLOCK_GAP_CONTROL) == 0x05u,
+          "block-gap disable preserves the other controls");
+
+    check(s.reads_subword == 0u,
+          "optional controls never issue native sub-word reads");
+    check(s.writes16 == 2u && s.writes8 == 2u,
+          "optional controls write each architectural register once");
+}
+
 static void test_reset_completes_through_the_dword_path(void)
 {
     struct sim s;
@@ -781,6 +815,7 @@ int main(void)
     test_reads_are_always_dword_wide();
     test_hostile_device_would_have_been_wrong();
     test_gl9755_power_sequence();
+    test_sdport_optional_controls();
     test_reset_completes_through_the_dword_path();
     test_reset_on_a_dead_aperture_is_not_a_stuck_bit();
     test_every_poll_is_bounded();

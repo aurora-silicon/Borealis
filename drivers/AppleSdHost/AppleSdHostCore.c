@@ -95,6 +95,32 @@ bool ntasi_sdhost_gl9755_power_sequence(
     return true;
 }
 
+void ntasi_sdhost_set_preset_value(const struct ntasi_sdhost_bus *bus,
+                                   bool enabled)
+{
+    uint16_t control = ntasi_sdhost_read16(bus,
+                                           NTASI_SDHOST_REG_HOST_CONTROL2);
+
+    control &= (uint16_t)~NTASI_SDHOST_CTRL2_PRESET_ENABLE;
+    if (enabled) {
+        control |= NTASI_SDHOST_CTRL2_PRESET_ENABLE;
+    }
+    ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_HOST_CONTROL2, control);
+}
+
+void ntasi_sdhost_set_block_gap_interrupt(const struct ntasi_sdhost_bus *bus,
+                                          bool enabled)
+{
+    uint8_t control = ntasi_sdhost_read8(bus,
+                                         NTASI_SDHOST_REG_BLOCK_GAP_CONTROL);
+
+    control &= (uint8_t)~NTASI_SDHOST_BLOCK_GAP_INTERRUPT;
+    if (enabled) {
+        control |= NTASI_SDHOST_BLOCK_GAP_INTERRUPT;
+    }
+    ntasi_sdhost_write8(bus, NTASI_SDHOST_REG_BLOCK_GAP_CONTROL, control);
+}
+
 /* ------------------------------------------------------------------------ */
 /* Capability decode                                                         */
 /* ------------------------------------------------------------------------ */

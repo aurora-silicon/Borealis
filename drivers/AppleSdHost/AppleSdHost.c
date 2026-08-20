@@ -1154,11 +1154,17 @@ static NTSTATUS AppleSdHostIssueBusOperation(PVOID PrivateExtension,
 
     case SdSetDriveStrength:
     case SdSetDriverType:
-    case SdSetPresetValue:
         return STATUS_NOT_SUPPORTED;
 
+    case SdSetPresetValue:
+        ntasi_sdhost_set_preset_value(
+            &slot->Bus, BusOperation->Parameters.PresetValueEnabled != FALSE);
+        return STATUS_SUCCESS;
+
     case SdSetBlockGapInterrupt:
-        return STATUS_NOT_SUPPORTED;
+        ntasi_sdhost_set_block_gap_interrupt(
+            &slot->Bus, BusOperation->Parameters.BlockGapIntEnabled != FALSE);
+        return STATUS_SUCCESS;
 
     case SdExecuteTuning:
         /* Tuning only exists for the UHS-I modes this driver does not offer. */
