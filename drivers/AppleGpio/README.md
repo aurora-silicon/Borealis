@@ -1,11 +1,9 @@
 # Apple GPIO / Pin-Controller Driver
 
-ARM64 KMDF scaffold for Apple Silicon's SoC GPIO/pin-controller block,
-enumerated as `ACPI\NTAS0066`. This directory follows the two-layer shape
-described in `the local driver contract`: a portable, host-tested
-register/control contract (`AppleGpioCore.c/.h`) plus a KMDF integration
-skeleton (`AppleGpio.c/.h`) that would wire it to real MMIO -- **not yet**,
-see below.
+ARM64 KMDF placeholder for Apple Silicon's SoC GPIO/pin-controller block,
+enumerated as `ACPI\NTAS0066`. The portable register model is host-tested,
+but the binding stays inert until ACPI supplies a verified pin count and
+interrupt-group contract.
 
 ## Provenance -- clean-room reimplementation
 
@@ -89,26 +87,14 @@ alternative to build on instead of the quarantined GPL helper.
   sh tests/run-host-tests.sh
   ```
 
-- **Stubbed (hardware-gated):** `AppleGpio.c`'s `EvtDevicePrepareHardware`
-  generically maps the first `CmResourceTypeMemory` resource ACPI hands it
-  (mechanical, not a guessed address) but does not know the per-instance
-  pin count (`apple,npins` ADT-property analogue) or how this instance's
-  interrupt groups route to the platform interrupt controller. Every pin
-  operation (`AppleGpioConfigureOutput`, `AppleGpioConfigureInput`,
-  `AppleGpioGetValue`, `AppleGpioSetValue`, `AppleGpioSetPeripheral`,
-  `AppleGpioSetPull`, `AppleGpioConfigureInterrupt`,
-  `AppleGpioMaskInterrupt`, `AppleGpioAcknowledgeInterrupt`,
-  `AppleGpioIsInterruptPending`) is marked `// NEEDS-HARDWARE:` and
-  unconditionally returns `STATUS_NOT_IMPLEMENTED`. No guessed pin count,
-  base address, or interrupt-group mapping is ever written to real
-  hardware by this driver.
+- **Hardware-gated:** `AppleGpio.c` binds the devnode but does not map MMIO or
+  expose pin operations. The portable model can be wired in once firmware
+  provides the instance pin count and interrupt routing.
 
 ## Building
 
-The `.vcxproj` requires a Windows 11 WDK host (KMDF, ARM64,
-`WindowsKernelModeDriver10.0`) and **cannot be built on this macOS
-development machine** -- that is expected. The acceptance gate here is the
-host test:
+The `.vcxproj` builds the ARM64 KMDF driver with the Windows 11 WDK. The
+portable acceptance test runs on macOS, Linux, or Windows:
 
 ```sh
 sh tests/run-host-tests.sh
