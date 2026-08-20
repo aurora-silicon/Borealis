@@ -33,6 +33,9 @@ static void test_layout(void)
     check(sizeof(struct agxw_adapter_identity) == 48, "identity is 48 bytes");
     check(offsetof(struct agxw_adapter_identity, features) == 32,
           "identity.features at +32");
+    check(offsetof(struct agxw_adapter_identity,
+                   submit_private_max_version) == 44,
+          "identity.submit_private_max_version at +44");
     check(sizeof(struct agxw_alloc_private) == 32, "alloc_private is 32 bytes");
     check(sizeof(struct agxw_context_private) == 24, "context_private is 24 bytes");
     check(sizeof(struct agxw_dma_header) == 16, "dma_header is 16 bytes");
@@ -456,7 +459,8 @@ static void test_pinned_constants(void)
     check(AGXW_MAX_DEVICES == 63, "63 user UAT contexts");
     check(AGXW_MAX_CONTEXTS == 256, "256 queues");
     check(AGXW_NODE_COUNT == 1, "one engine node");
-    check(AGXW_CONTRACT_VERSION == 2, "contract version 2 -- see the header for why");
+    check(AGXW_CONTRACT_VERSION == 3,
+          "contract version 3 publishes submit-private support");
 
     /* The user VA window must be expressible in the 39-bit space, and the
      * end must be a UAT page boundary. */

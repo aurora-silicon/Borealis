@@ -82,6 +82,13 @@ extern "C" {
  * ------------------------------------------------------------------------- */
 
 /*
+ * Version 3 (2026-08-20) assigns adapter_identity's former reserved tail to
+ * submit_private_max_version.  Consumers can now fail adapter discovery when
+ * the installed KMD cannot decode the submit-private record they require,
+ * instead of discovering the mismatch on the first command submission.
+ * The identity remains 48 bytes; changing the field's meaning requires this
+ * contract-version bump.
+ *
  * Version 2 (2026-08-05). Changed from 1 after task #11's D3DKMT port proved
  * version 1's GEM_BIND_OBJECT mapping unimplementable:
  *
@@ -96,7 +103,7 @@ extern "C" {
  * than appending. A version 1 consumer setting the old bit 3 now fails
  * validation loudly instead of silently getting different behaviour.
  */
-#define AGXW_CONTRACT_VERSION 2u
+#define AGXW_CONTRACT_VERSION 3u
 
 /* -------------------------------------------------------------------------
  * Adapter identity -- D3DKMTQueryAdapterInfo(KMTQAITYPE_UMDRIVERPRIVATE).
@@ -122,7 +129,7 @@ struct agxw_adapter_identity {
     uint32_t contract_version; /* AGXW_CONTRACT_VERSION */
     uint64_t features;         /* enum ntasi_kmd_uapi_feature bits, mirrored */
     uint32_t params_blob_size; /* == AGXW_PARAMS_GLOBAL_SIZE */
-    uint32_t reserved;         /* MBZ */
+    uint32_t submit_private_max_version; /* Highest accepted submit version */
 };
 
 _Static_assert(offsetof(struct agxw_adapter_identity, magic) == 0, "identity.magic");
@@ -135,7 +142,9 @@ _Static_assert(offsetof(struct agxw_adapter_identity, gpu_revision) == 24, "iden
 _Static_assert(offsetof(struct agxw_adapter_identity, contract_version) == 28, "identity.contract_version");
 _Static_assert(offsetof(struct agxw_adapter_identity, features) == 32, "identity.features");
 _Static_assert(offsetof(struct agxw_adapter_identity, params_blob_size) == 40, "identity.params_blob_size");
-_Static_assert(offsetof(struct agxw_adapter_identity, reserved) == 44, "identity.reserved");
+_Static_assert(offsetof(struct agxw_adapter_identity,
+                        submit_private_max_version) == 44,
+               "identity.submit_private_max_version");
 _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_identity");
 
 /* Read-only bring-up diagnostics returned by UMDRIVERPRIVATE when the caller

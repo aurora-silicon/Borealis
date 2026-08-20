@@ -126,7 +126,8 @@ identity_is_ours(const struct agxw_adapter_identity *identity)
            identity->struct_size == sizeof(*identity) &&
            identity->contract_version == AGXW_CONTRACT_VERSION &&
            identity->params_blob_size == AGXW_PARAMS_GLOBAL_SIZE &&
-           identity->reserved == 0;
+           identity->submit_private_max_version >=
+               AGXW_SUBMIT_PRIVATE_VERSION_V3;
 }
 
 static int

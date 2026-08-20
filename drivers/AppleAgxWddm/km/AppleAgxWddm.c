@@ -363,6 +363,8 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     adapter->Identity.gpu_revision = AGXW_J414S_GPU_REVISION;
     adapter->Identity.contract_version = AGXW_CONTRACT_VERSION;
     adapter->Identity.params_blob_size = AGXW_PARAMS_GLOBAL_SIZE;
+    adapter->Identity.submit_private_max_version =
+        AGXW_SUBMIT_PRIVATE_VERSION_V4;
 
     *MiniportDeviceContext = adapter;
     return STATUS_SUCCESS;

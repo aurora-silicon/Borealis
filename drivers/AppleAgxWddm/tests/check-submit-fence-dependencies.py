@@ -24,6 +24,7 @@ def before(text: str, first: str, second: str) -> None:
 # The ABI is versioned, bounded, pointer-free, and remains inside the normal
 # SubmitCommandVirtual private blob rather than an escape/IOCTL side channel.
 for token in (
+    "AGXW_CONTRACT_VERSION 3u",
     "AGXW_SUBMIT_PRIVATE_VERSION_V4 4u",
     "AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT 64u",
     "struct agxw_submit_fence_dependency",
@@ -35,6 +36,9 @@ for token in (
     assert token in contract, f"missing v4 contract token: {token}"
 assert "sizeof(struct agxw_submit_fence_dependency) == 32" in contract
 assert "sizeof(struct agxw_submit_private_v4) == 40" in contract
+assert "submit_private_max_version" in contract
+assert "Identity.submit_private_max_version" in adapter
+assert "AGXW_SUBMIT_PRIVATE_VERSION_V4" in adapter
 assert "DxgkDdiEscape" not in contract
 
 # Context creation reserves the complete worst-case v4 vector; no accepted

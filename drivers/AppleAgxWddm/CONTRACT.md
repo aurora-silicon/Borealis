@@ -1,5 +1,14 @@
 <!-- SPDX-License-Identifier: MIT -->
-# AppleAgxWddm — kernel↔userspace contract, **v2** (binding for task #11)
+# AppleAgxWddm — kernel↔userspace contract, **v3** (binding for task #11)
+
+> ## Changes in v3 (2026-08-20)
+>
+> The 48-byte adapter identity now publishes
+> `submit_private_max_version` in its former reserved tail. The KMD reports
+> version 4, allowing D3D12 UMDs to require placement-fence dependencies at
+> adapter discovery while version-3 Honeykrisp consumers remain compatible.
+> This meaning change bumps `AGXW_CONTRACT_VERSION` from 2 to 3 without
+> changing the identity width.
 
 > ## Changes in v2 (2026-08-05) — read these first if you built against v1
 >
@@ -196,7 +205,7 @@ typedef struct _AGXW_ADAPTER_IDENTITY {
     uint32_t contract_version;  /* AGXW_CONTRACT_VERSION, see §9 */
     uint64_t features;          /* drm_asahi_feature bits, mirrored */
     uint32_t params_blob_size;  /* == sizeof(drm_asahi_params_global) == 592 */
-    uint32_t reserved;
+    uint32_t submit_private_max_version; /* highest accepted submit version */
 } AGXW_ADAPTER_IDENTITY;         /* 48 bytes */
 ```
 
@@ -1344,7 +1353,7 @@ that is a signal I got the mapping wrong somewhere — tell me.
 ## 9. Versioning
 
 ```c
-#define AGXW_CONTRACT_VERSION 1u   /* reported in AGXW_ADAPTER_IDENTITY */
+#define AGXW_CONTRACT_VERSION 3u   /* reported in AGXW_ADAPTER_IDENTITY */
 ```
 
 Rules:
