@@ -1809,15 +1809,6 @@ AppleBcmWifiEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         return status;
     }
 
-    /*
-     * MLME controller (0.140.0.0): create its wait lock, read the three runtime
-     * switches from the service Parameters key, and echo them into telemetry.
-     * Best-effort like the poll timer -- a failure here disables the experiment
-     * (0.139 behavior) rather than failing the start, so its status is not
-     * propagated.
-     */
-    (VOID)AppleBcmWifiMlmeInitialize(context);
-
     AppleBcmWifiRecordAddDeviceStep(APPLE_BCM_WIFI_ADD_STEP_COMPLETE,
                                     STATUS_SUCCESS);
     return status;
@@ -2864,25 +2855,6 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                                         AppleBcmWifiEvtCreateRxQueue);
     NetAdapterInitSetDatapathCallbacks(AdapterInit, &callbacks);
 
-    /*
-     * RESTORE THE PEER-ADDRESS TX DEMUX (0.137.0.0). RE of WifiCx.sys shows the
-     * STA port monitor (0x74868) looks up the associated AP in the per-port
-     * peer collection ([port+0x218], populated by WifiAdapterAddPeer via
-     * 0x2c090) as part of the port-operational bring-up. With the telemetry now
-     * proving our connect is otherwise fully correct (all PortIds=0, TxIds
-     * match, full step flow, correct msgids) yet the port never reaches
-     * operational, the missing peer is the leading remaining suspect. Adding the
-     * demux is the precondition WifiAdapterAddPeer requires -- without it AddPeer
-     * dereferences uninitialised state and bugchecks 0x7E. Range=1: a station
-     * has exactly one peer, the associated AP.
-     */
-    if (context->Wdi.TxPeerMode == APPLE_BCM_WIFI_TX_PEER_MODE_DEMUX) {
-        WIFI_ADAPTER_TX_DEMUX peerDemux;
-
-        WIFI_ADAPTER_TX_PEER_ADDRESS_DEMUX_INIT(&peerDemux, 1);
-        WifiAdapterInitAddTxDemux(AdapterInit, &peerDemux);
-    }
-
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&adapterAttributes,
                                             APPLE_BCM_WIFI_OBJECT_CONTEXT);
     status = NetAdapterCreate(AdapterInit, &adapterAttributes, &adapter);
@@ -3184,17 +3156,9 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
         WifiAdapterSetWakeCapabilities(adapter, &wakeCaps);
     }
 
-    /*
-     * 0.142 media experiment: establish an unambiguous initial stored state
-     * before the datapath starts. This is deliberately Disconnected, never
-     * Connected: NetAdapterCx suppresses a pre-start indication, but retains
-     * the stored value, so a later Connected call after association is a real
-     * state change and cannot be swallowed by its equality short-circuit.
-     * Mode 0 does not call NetAdapterSetLinkState and preserves 0.141.
-     */
+    /* The post-association Connected call must be a real state transition. */
     context->Adapter = adapter;
-    if (!context->SyntheticDevice &&
-        context->Wdi.MediaTransitionMode != APPLE_BCM_WIFI_MEDIA_MODE_LEGACY) {
+    if (!context->SyntheticDevice) {
         AppleBcmWifiSetOperationalMedia(
             context, MediaConnectStateDisconnected,
             AppleBcmWifiMediaSetStageAdapterInitialize, FALSE);
@@ -3294,8 +3258,7 @@ AppleBcmWifiSetOperationalMedia(
     ULONG oldState;
     LONG64 sequence;
 
-    if (Context->Wdi.MediaTransitionMode == APPLE_BCM_WIFI_MEDIA_MODE_LEGACY ||
-        Context->Adapter == NULL)
+    if (Context->Adapter == NULL)
         return;
 
     oldState = Context->OperationalMediaState;
@@ -3374,8 +3337,7 @@ AppleBcmWifiBeginEapolBuffering(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     KIRQL irql;
 
-    if (Context->Wdi.MediaTransitionMode == APPLE_BCM_WIFI_MEDIA_MODE_LEGACY ||
-        Context->RxStage == NULL)
+    if (Context->RxStage == NULL)
         return;
 
     KeAcquireSpinLock(&Context->RxStageLock, &irql);
@@ -3395,8 +3357,7 @@ AppleBcmWifiClearBufferedEapol(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 {
     KIRQL irql;
 
-    if (Context->Wdi.MediaTransitionMode == APPLE_BCM_WIFI_MEDIA_MODE_LEGACY ||
-        Context->RxStage == NULL)
+    if (Context->RxStage == NULL)
         return;
 
     KeAcquireSpinLock(&Context->RxStageLock, &irql);
@@ -3417,8 +3378,7 @@ AppleBcmWifiReleaseBufferedEapol(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     KIRQL irql;
     ULONG released = 0;
 
-    if (Context->Wdi.MediaTransitionMode == APPLE_BCM_WIFI_MEDIA_MODE_LEGACY ||
-        Context->RxStage == NULL)
+    if (Context->RxStage == NULL)
         return;
 
     KeAcquireSpinLock(&Context->RxStageLock, &irql);
@@ -3557,73 +3517,22 @@ static VOID
 AppleBcmWifiServicePendingPeer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
 {
     LONG op;
-    NET_EUI48_ADDRESS address;
-    KIRQL irql;
 
     op = InterlockedExchange(&Context->PendingPeerOp,
                              APPLE_BCM_WIFI_PEER_OP_NONE);
     if (op == APPLE_BCM_WIFI_PEER_OP_NONE || Context->Adapter == NULL)
         return;
 
-    RtlZeroMemory(&address, sizeof(address));
-    KeAcquireSpinLock(&Context->WdiLock, &irql);
-    RtlCopyMemory(address.Value, Context->PendingPeerAddr,
-                  sizeof(Context->PendingPeerAddr));
-    KeReleaseSpinLock(&Context->WdiLock, irql);
-
     if (op == APPLE_BCM_WIFI_PEER_OP_ADD) {
         Context->StartTelemetry.connect_step_mask |=
-            APPLE_BCM_WIFI_CSTEP_SERVICE_PEER; /* v67 */
-        /*
-         * ADD THE AP PEER FIRST (0.137.0.0), BEFORE CompleteConnect sends the
-         * ASSOCIATION_RESULT/CONNECT_COMPLETE. RE shows the WiFiCx STA port
-         * monitor looks the AP up in the per-port peer collection during the
-         * port-operational bring-up, so the peer must be present when WiFiCx
-         * processes the connect completion. PeerActive keeps add/remove
-         * idempotent; this runs on the single passive poll timer.
-         */
-        if (Context->Wdi.TxPeerMode ==
-            APPLE_BCM_WIFI_TX_PEER_MODE_SINGLE_QUEUE) {
-            Context->StartTelemetry.peer_add_skipped++;
-            Context->StartTelemetry.single_queue_connects++;
-        } else if (!Context->PeerActive) {
-            WifiAdapterAddPeer(Context->Adapter, &address);
-            Context->PeerActive = TRUE;
-            Context->StartTelemetry.peer_add_calls++;
-        }
-        /*
-         * Complete the connect at PASSIVE_LEVEL on firmware link-up
-         * (0.132.0.0). We NO LONGER call WifiAdapterAddPeer: the reference
-         * WiFiCx driver's shipping (KM) build leaves NETV_SUPPORT_TX_DEMUXING
-         * undefined, so it adds no peer and no per-peer TX demux -- the station
-         * datapath starts from this connect completion (ASSOCIATION_RESULT +
-         * CONNECT_COMPLETE) with a single TX queue. This still defers to the
-         * passive poll timer because WdiFetchAssocFrames (inside CompleteConnect)
-         * issues a firmware iovar and the link event can arrive at DISPATCH.
-         */
+            APPLE_BCM_WIFI_CSTEP_SERVICE_PEER;
+        Context->StartTelemetry.peer_add_skipped++;
+        Context->StartTelemetry.single_queue_connects++;
+        /* Association frame collection requires PASSIVE_LEVEL. */
         AppleBcmWifiWdiCompleteConnect(Context, TRUE);
-
-        /*
-         * NO NetAdapterSetLinkState / flap here (0.137.0.0). RE settled it:
-         * WiFiCx OWNS the operational media and re-asserts Disconnected until
-         * ITS STA port reaches operational, so a driver SetLinkState(Connected)
-         * cannot win. Worse, a flap issued right after CompleteConnect would run
-         * its Disconnected phase and could DROP a port WiFiCx had just brought
-         * up (the "briefly connected then dropped" symptom). The lever is the
-         * port-operational transition, driven by the M3-accepted + unsolicited
-         * CONNECT_COMPLETE sequencing (see WdiHandleConnect 0.137) and the AP
-         * peer added above -- not the NetAdapterCx media field.
-         */
     } else if (op == APPLE_BCM_WIFI_PEER_OP_REMOVE) {
-        if (Context->Wdi.TxPeerMode ==
-            APPLE_BCM_WIFI_TX_PEER_MODE_SINGLE_QUEUE) {
-            Context->StartTelemetry.peer_remove_skipped++;
-            Context->PeerActive = FALSE;
-        } else if (Context->PeerActive) {
-            WifiAdapterRemovePeer(Context->Adapter, &address);
-            Context->PeerActive = FALSE;
-            Context->StartTelemetry.peer_remove_calls++;
-        }
+        Context->StartTelemetry.peer_remove_skipped++;
+        Context->PeerActive = FALSE;
     }
 }
 
@@ -3637,7 +3546,6 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                           const struct apple_bcm_wifi_event *Event)
 {
     BOOLEAN up = Context->LinkUp;
-    APPLE_BCM_MLME_EVENT_DECISION mlmeDecision = { FALSE, FALSE };
 
     /*
      * v58 connect-event trace: record every firmware event (code/status/
@@ -3658,27 +3566,6 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         t->conn_last_security = Context->Wdi.ConnectSecurity;
         t->conn_last_mfp = Context->Wdi.ConnectMfp;
     }
-
-    /*
-     * MLME quarantine (0.140.0.0). Classify this firmware event against the
-     * current MLME operation BEFORE the switch below acts on it. Two verdicts
-     * make the rest of this function stand down:
-     *   Drop        -- the event belongs to an EARLIER operation (a stale
-     *                  cross-op straggler, or a leaked escan result): it must
-     *                  not complete a task, mutate link state, emit a WDI
-     *                  indication, or tear a peer down for the current op.
-     *   SuppressWdi -- the event is the terminal LINK-down of an INTERNAL
-     *                  cleanup we issued (preconnect deauth / in-reset
-     *                  disassoc): consume it silently, no
-     *                  WDI_INDICATION_DISASSOCIATION to WiFiCx.
-     * The classifier also signals a waiting connect worker and completes an
-     * aborted scan exactly once as a side effect. It returns a zeroed decision
-     * (pass-through) whenever all three switches are off, so on the 0.139 path
-     * this is a pure no-op and the switch below runs exactly as before.
-     */
-    AppleBcmWifiMlmeClassifyEvent(Context, Event, &mlmeDecision);
-    if (mlmeDecision.Drop || mlmeDecision.SuppressWdi)
-        return;
 
     switch (Event->event_code) {
     case APPLE_BCM_WIFI_EVENT_LINK:
@@ -4287,8 +4174,6 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
         }
 
         if (assembled != 0 &&
-            context->Wdi.NativeWifiFrameMode ==
-                APPLE_BCM_WIFI_NATIVE_FRAME_MODE_TRANSLATE &&
             !AppleBcmWifiNativeWifiToEthernet(context, frame, &assembled))
             assembled = 0;
 
@@ -4388,8 +4273,7 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
             continue;
         }
 
-        if (context->Wdi.NativeWifiFrameMode ==
-            APPLE_BCM_WIFI_NATIVE_FRAME_MODE_TRANSLATE) {
+        {
             ULONG nativeLength = 0;
 
             if (!AppleBcmWifiEthernetToNativeWifi(
@@ -4408,9 +4292,6 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
             context->StartTelemetry.rx_ethernet_to_dot11++;
             context->StartTelemetry.rx_last_native_length = length;
             context->StartTelemetry.rx_last_frame_control = 0x0208u;
-        } else {
-            RtlCopyMemory(virtualAddress->VirtualAddress,
-                          context->RxStage[tail].Frame, length);
         }
         fragment->Offset = 0;
         fragment->ValidLength = length;
@@ -4421,16 +4302,12 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
         packet->FragmentIndex = fragmentIndex;
         packet->FragmentCount = 1;
         packet->Scratch = 1;
-        if (context->Wdi.NativeWifiFrameMode ==
-            APPLE_BCM_WIFI_NATIVE_FRAME_MODE_TRANSLATE) {
-            /* HeaderLength zero intentionally asks NetAdapterCx to parse the
-             * 24-byte MAC header plus 8-byte LLC/SNAP header we supplied. */
-            packet->Layout.Layer2Type = NetPacketLayer2TypeIeee80211;
-            packet->Layout.Layer2HeaderLength = 0;
-            context->StartTelemetry.rx_last_layout_layer2_type =
-                NetPacketLayer2TypeIeee80211;
-            context->StartTelemetry.rx_last_layout_l2_length = 0;
-        }
+        /* HeaderLength zero asks NetAdapterCx to parse the MAC and SNAP headers. */
+        packet->Layout.Layer2Type = NetPacketLayer2TypeIeee80211;
+        packet->Layout.Layer2HeaderLength = 0;
+        context->StartTelemetry.rx_last_layout_layer2_type =
+            NetPacketLayer2TypeIeee80211;
+        context->StartTelemetry.rx_last_layout_l2_length = 0;
         /* v61: frames actually handed into OS receive buffers. */
         context->StartTelemetry.dp_rx_delivered++;
         context->StartTelemetry.rx_packets_offered++;

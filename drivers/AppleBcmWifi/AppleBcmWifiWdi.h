@@ -67,156 +67,15 @@
  */
 struct _APPLE_BCM_WIFI_DEVICE_CONTEXT;
 
-/* ==========================================================================
- * MLME serialization + firmware-event quarantine (0.140.0.0)
- *
- * A per-port controller that serializes the management-plane operations WiFiCx
- * drives (scan / connect / disconnect / DOT11_RESET) and quarantines firmware
- * events that belong to an EARLIER operation from disturbing the current one.
- * The whole feature is behind three independent runtime switches read from the
- * driver's PLUGPLAY_REGKEY_DRIVER Parameters key; with all three off the
- * controller is inert and the driver behaves exactly as 0.139. See the block
- * comment above AppleBcmWifiMlmeClassifyEvent in AppleBcmWifiWdi.c.
- *
- * These enums are in the portable half of the header (no WDF types) so the
- * host test build and the offline telemetry decoder can share the constants;
- * the controller STRUCT (which needs WDFWAITLOCK/KEVENT) lives in the device
- * context in AppleBcmWifi.h.
- * ========================================================================== */
-typedef enum _APPLE_BCM_MLME_STATE {
-    AppleBcmMlmeIdle = 0,
-    AppleBcmMlmeScanning = 1,
-    AppleBcmMlmeAbortingScan = 2,
-    AppleBcmMlmePreconnectCleanup = 3,
-    AppleBcmMlmeJoining = 4,
-    AppleBcmMlmeAssociated = 5,
-    AppleBcmMlmeDisconnecting = 6,
-    AppleBcmMlmeResetting = 7
-} APPLE_BCM_MLME_STATE;
-
-/* journal-entry "operation" codes -- what the row is recording. APPEND ONLY. */
-#define APPLE_BCM_MLME_JOURNAL_OP_NONE            0u
-#define APPLE_BCM_MLME_JOURNAL_OP_BEGIN_CONNECT   1u
-#define APPLE_BCM_MLME_JOURNAL_OP_SCAN_ABORT      2u
-#define APPLE_BCM_MLME_JOURNAL_OP_SCAN_QUIESCED   3u
-#define APPLE_BCM_MLME_JOURNAL_OP_PRECONNECT_DEAUTH 4u
-#define APPLE_BCM_MLME_JOURNAL_OP_CLEANUP_QUIESCED 5u
-#define APPLE_BCM_MLME_JOURNAL_OP_JOIN            6u
-#define APPLE_BCM_MLME_JOURNAL_OP_EVENT           7u
-#define APPLE_BCM_MLME_JOURNAL_OP_BEGIN_DISCONNECT 8u
-#define APPLE_BCM_MLME_JOURNAL_OP_BEGIN_RESET     9u
-#define APPLE_BCM_MLME_JOURNAL_OP_RETURN_IDLE     10u
-
-/* journal-entry accepted_or_dropped codes. */
-#define APPLE_BCM_MLME_ACCEPTED 0u
-#define APPLE_BCM_MLME_DROPPED  1u
-
-/* journal-entry drop_reason codes (0 when accepted). APPEND ONLY. */
-#define APPLE_BCM_MLME_DROP_NONE          0u
-#define APPLE_BCM_MLME_DROP_STALE_SEQUENCE 1u /* sequence < EpochStartEventSequence */
-#define APPLE_BCM_MLME_DROP_BSSID_MISMATCH 2u /* assoc event for the wrong AP        */
-#define APPLE_BCM_MLME_DROP_NO_SCAN_TASK   3u /* escan result outside a scan's life   */
-#define APPLE_BCM_MLME_DROP_INTERNAL_CLEANUP 4u /* consumed by an internal deauth      */
-#define APPLE_BCM_MLME_DROP_WRONG_STATE    5u /* event illegal for the current state  */
-
 /*
- * The classifier's verdict for one firmware event. Drop means "this event
- * belongs to an earlier operation -- do not let it complete a task, mutate
- * connection state, emit a WDI indication, or tear down a peer for the current
- * op". SuppressWdi means "this event is the terminal of an INTERNAL cleanup we
- * issued -- consume it silently (no WDI_INDICATION_DISASSOCIATION etc.)". Both
- * cause AppleBcmWifiIndicateEvent to stop before its state-change logic; the
- * difference is only in the journal/counters. Zero-initialized == pass-through,
- * which is the value the classifier returns whenever the feature is off.
+ * Production Wi-Fi contract, proven on BCM4388 hardware:
+ * synthesize missing association IEs, transition media after the association
+ * result, use one TX queue, and bridge firmware Ethernet frames to Native Wi-Fi.
  */
-typedef struct _APPLE_BCM_MLME_EVENT_DECISION {
-    BOOLEAN Drop;
-    BOOLEAN SuppressWdi;
-} APPLE_BCM_MLME_EVENT_DECISION, *PAPPLE_BCM_MLME_EVENT_DECISION;
-
-/* Registry value names (PLUGPLAY_REGKEY_DRIVER Parameters), read at start. */
-#define APPLE_BCM_WIFI_REG_MLME_SERIALIZE  L"MlmeSerializeScanJoin"
-#define APPLE_BCM_WIFI_REG_MLME_PRECONNECT L"MlmePreconnectDrain"
-#define APPLE_BCM_WIFI_REG_MLME_DROP_STALE L"MlmeDropStaleEvents"
-
-/* ==========================================================================
- * ASSOCIATION-REQUEST-FRAME EXPERIMENT (0.141.0.0)
- *
- * A one-binary A/B switch (REG_DWORD in the SAME driver software key as the
- * 0.140 MLME switches -- PLUGPLAY_REGKEY_DRIVER Parameters, read at device
- * start) that selects HOW the association result's AssociationRequestFrame body
- * is produced, and WHEN the (unsolicited) ASSOCIATION_RESULT is sent:
- *
- *   0 = legacy (0.140/0.139): the OID-time optimistic path sends an
- *       ASSOCIATION_RESULT immediately, sourcing its request frame ONLY from
- *       the OS's cached connect IEs (empty for plain WPA2-PSK -> a
- *       fixed-fields-only body WifiCx refuses at RVA 0x9a7e0). DEFAULT, so an
- *       un-set registry reduces to today's behavior byte-for-byte.
- *   1 = firmware frame REQUIRED: no ASSOCIATION_RESULT at OID time; on the
- *       firmware association-success event build the body from the firmware's
- *       real assoc_req_ies iovar, and FAIL the connect if that yields no body
- *       with len>4 (never send an empty success).
- *   2 = firmware PREFERRED, synthesized fallback: same as 1, but when the
- *       firmware IEs are absent synthesize a semantically valid request body
- *       from the exact join inputs (SSID + Supported/Extended Rates + the RSNE
- *       -- byte-identical to the wpaie RSNE when the OS supplied one, else a
- *       canonical WPA2-PSK-CCMP RSNE). This is the mode the experiment runs
- *       first.
- *
- * NOTE (preserved caveat): WDI_TLV_ASSOCIATION_REQUEST_FRAME is OPTIONAL in the
- * public WDI schema; the >4 gate is reverse-engineered from THIS WifiCx build
- * (26100, RVA 0x9a7e0). And there is a real evidence conflict: on hardware
- * `netsh` reaches "authenticating" and WLAN event 11001 "association succeeded"
- * fire, which seems inconsistent with "WifiCx refuses the association result".
- * Possible: an older-attempt log, a second association-completion path, or the
- * RVA gate controlling a narrower operation. That is exactly why the v70
- * telemetry carries attempt-level correlation (TransactionId/PortId/source).
- * ========================================================================== */
-#define APPLE_BCM_WIFI_REG_ASSOC_REQ_FRAME_MODE L"AssocRequestFrameMode"
-
-#define APPLE_BCM_WIFI_ASSOC_FRAME_MODE_LEGACY            0u
-#define APPLE_BCM_WIFI_ASSOC_FRAME_MODE_FIRMWARE_REQUIRED 1u
-#define APPLE_BCM_WIFI_ASSOC_FRAME_MODE_SYNTH_FALLBACK    2u
-#define APPLE_BCM_WIFI_ASSOC_FRAME_MODE_MAX               2u
-
-/*
- * NetAdapterCx media-transition experiment (0.142.0.0).
- *
- * Mode 0 preserves 0.141 exactly. Modes 1-3 initialize the adapter's stored
- * media state to Disconnected before NetAdapterStart and buffer early EAPOL
- * until the successful CONNECT_COMPLETE has been sent.
- */
-#define APPLE_BCM_WIFI_REG_MEDIA_TRANSITION_MODE L"MediaTransitionMode"
-
-#define APPLE_BCM_WIFI_MEDIA_MODE_LEGACY                 0u
-#define APPLE_BCM_WIFI_MEDIA_MODE_AFTER_ASSOC_RESULT     1u
-#define APPLE_BCM_WIFI_MEDIA_MODE_BEFORE_ASSOC_RESULT    2u
-#define APPLE_BCM_WIFI_MEDIA_MODE_FORCED_FLAP            3u
-#define APPLE_BCM_WIFI_MEDIA_MODE_MAX                    3u
-
-/*
- * TX topology experiment (0.143.0.0). The Microsoft WiFiCx sample's shipping
- * configuration leaves NETV_SUPPORT_TX_DEMUXING undefined: it registers one
- * adapter TX queue and never calls WifiAdapterAddPeer. Mode 0 preserves the
- * 0.142 peer-address-demux path; mode 1 matches that single-queue topology.
- */
-#define APPLE_BCM_WIFI_REG_TX_PEER_MODE L"TxPeerMode"
-#define APPLE_BCM_WIFI_TX_PEER_MODE_DEMUX        0u
-#define APPLE_BCM_WIFI_TX_PEER_MODE_SINGLE_QUEUE 1u
-#define APPLE_BCM_WIFI_TX_PEER_MODE_MAX          1u
-
-/*
- * Native-Wi-Fi data-format experiment (0.144.0.0). WiFiCx adapters declare
- * NdisMediumNative802_11, whose data path carries 802.11 MSDUs. Broadcom's
- * full-MAC msgbuf interface instead carries Ethernet-II frames. Mode 1 wraps
- * firmware RX in a From-DS 802.11 data header + LLC/SNAP and decapsulates OS
- * TX back to Ethernet before submitting it to firmware. Mode 0 preserves the
- * pre-0.144 byte path for a live A/B comparison.
- */
-#define APPLE_BCM_WIFI_REG_NATIVE_FRAME_MODE L"NativeWifiFrameMode"
-#define APPLE_BCM_WIFI_NATIVE_FRAME_MODE_LEGACY    0u
-#define APPLE_BCM_WIFI_NATIVE_FRAME_MODE_TRANSLATE 1u
-#define APPLE_BCM_WIFI_NATIVE_FRAME_MODE_MAX       1u
+#define APPLE_BCM_WIFI_ASSOC_FRAME_MODE_PRODUCTION 2u
+#define APPLE_BCM_WIFI_MEDIA_MODE_PRODUCTION 1u
+#define APPLE_BCM_WIFI_TX_PEER_MODE_PRODUCTION 1u
+#define APPLE_BCM_WIFI_NATIVE_FRAME_MODE_PRODUCTION 1u
 
 enum apple_bcm_wifi_media_set_stage {
     AppleBcmWifiMediaSetStageNone = 0,
@@ -442,24 +301,6 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
     uint16_t WifiCxPortId;
 
     /*
-     * Optimistic synchronous connect (0.138.0.0). WdiHandleConnect now drives
-     * the full connect completion (AddPeer + ASSOCIATION_RESULT +
-     * LINK_STATE_CHANGE + CONNECT_COMPLETE) at OID-dispatch time, BEFORE the
-     * firmware confirms the association -- the Microsoft WiFiCx reference's
-     * synchronous flow (wifihal.cpp WifiIhvConnect). Because the connect task
-     * is released at that point and CONNECT_COMPLETE was reported SUCCESS, a
-     * later firmware-reported join FAILURE has no task to complete; these two
-     * fields let AppleBcmWifiWdiCompleteConnect(FALSE) recognise that case and
-     * send an unsolicited WDI_INDICATION_DISASSOCIATION (on the same PortId the
-     * optimistic result used) so the OS is not left falsely connected.
-     * OptimisticConnectActive is one-shot: set when the optimistic success is
-     * sent, cleared by the failure disassociation and by any real
-     * disconnect/reset teardown.
-     */
-    uint8_t OptimisticConnectActive;
-    uint16_t OptimisticConnectPortId;
-
-    /*
      * Association frame reporting (0.109.0.0). WifiCx's 26100 association
      * handler refuses to process a SUCCESSFUL association result whose
      * AssociationRequestFrame is absent or holds nothing beyond the 802.11
@@ -485,22 +326,9 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
     uint8_t AssocReqFrame[4u + 512u];
     uint8_t AssocRespFrame[6u + 512u];
 
-    /*
-     * Association-request-frame experiment (0.141.0.0). AssocRequestFrameMode
-     * is the APPLE_BCM_WIFI_ASSOC_FRAME_MODE_* switch read once at start (0 =
-     * legacy 0.140 behavior; see the block comment above). AssocResultState is
-     * the per-connect delivery state machine (APPLE_BCM_WIFI_ASSOC_RESULT_STATE)
-     * -- it reaches Sent ONLY after an ASSOCIATION_RESULT is actually delivered,
-     * which is what keeps AssocResultSendCount <= 1 per connect. Both the state
-     * and the count are reset at each connect (WdiHandleConnect) and consumed by
-     * that connect's completion.
-     */
-    uint8_t AssocRequestFrameMode;
+    /* Per-connect association-result delivery state. */
     uint8_t AssocResultState; /* APPLE_BCM_WIFI_ASSOC_RESULT_STATE */
     uint8_t AssocResultSendCount; /* ASSOCIATION_RESULTs sent THIS connect (<=1) */
-    uint8_t MediaTransitionMode; /* APPLE_BCM_WIFI_MEDIA_MODE_* */
-    uint8_t TxPeerMode; /* APPLE_BCM_WIFI_TX_PEER_MODE_* */
-    uint8_t NativeWifiFrameMode; /* APPLE_BCM_WIFI_NATIVE_FRAME_MODE_* */
 } APPLE_BCM_WIFI_WDI_STATE, *PAPPLE_BCM_WIFI_WDI_STATE;
 
 /*
@@ -553,72 +381,6 @@ VOID AppleBcmWifiWdiCompleteDisconnect(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 VOID AppleBcmWifiWdiCompleteDot11Reset(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, BOOLEAN Success);
-
-/* ==========================================================================
- * MLME controller entry points (0.140.0.0). All PASSIVE_LEVEL except
- * AppleBcmWifiMlmeClassifyEvent, which the firmware-event path calls and which
- * therefore checks its own IRQL. Every one of these is a no-op when none of
- * the three switches is set, so the caller may invoke them unconditionally.
- * ========================================================================== */
-
-/* Create the wait lock + terminal-event, read the three switches, and reset
- * the controller. Idempotent: a second call on an already-initialized
- * controller re-reads the switches but does not re-create the lock. PASSIVE. */
-NTSTATUS AppleBcmWifiMlmeInitialize(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
-
-/* TRUE iff at least one switch is enabled (the feature does anything at all). */
-BOOLEAN AppleBcmWifiMlmeEnabled(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
-
-/* OID-dispatch time (PASSIVE): a new connect became authoritative. Bumps the
- * epoch, records the target BSSID, snapshots the event sequence, and notes
- * whether a scan was active / firmware was associated so the work item can act
- * on it. No firmware contact. */
-VOID AppleBcmWifiMlmeBeginConnect(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const uint8_t *Bssid,
-    BOOLEAN HaveBssid, uint16_t PortId);
-
-/* Work-item time (PASSIVE): abort any in-flight scan and drain any stale
- * association, each with a bounded wait, BEFORE the join is issued. Returns
- * TRUE when firmware is quiesced and the caller may issue SET_SSID; FALSE when
- * a wait timed out (the caller must NOT join into an unknown firmware state). */
-BOOLEAN AppleBcmWifiMlmePrepareForJoin(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
-
-/* Work-item time (PASSIVE): the join is about to be sent. Enters Joining/
- * Associated and guards the "join issued before quiesced" invariants. */
-VOID AppleBcmWifiMlmeNoteJoinIssued(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
-
-/* Scan-submit time (PASSIVE, work item): TRUE if an escan may be sent now;
- * FALSE if a connect-family op owns the MLME and the scan must be completed
- * via its SCAN_COMPLETE(failure) M4 instead of touching firmware. */
-BOOLEAN AppleBcmWifiMlmeScanShouldSubmit(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
-
-/* OID-dispatch time (PASSIVE): a scan became authoritative (records the epoch
- * boundary + Scanning state so its own results are not mistaken for stale). */
-VOID AppleBcmWifiMlmeBeginScan(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, uint16_t PortId);
-
-/* OID-dispatch time (PASSIVE): a disconnect/reset became authoritative. */
-VOID AppleBcmWifiMlmeBeginDisconnect(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, const uint8_t *Bssid);
-VOID AppleBcmWifiMlmeBeginReset(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
-
-/* Completion time (PASSIVE): the current op finished; return to Idle. */
-VOID AppleBcmWifiMlmeReturnToIdle(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
-
-/* Firmware-event path (may be reached at DISPATCH; guards its own IRQL).
- * Classifies one parsed event and fills *Decision. A zeroed Decision (pass
- * through) is the value returned whenever the feature is off. */
-VOID AppleBcmWifiMlmeClassifyEvent(
-    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
-    const struct apple_bcm_wifi_event *Event,
-    PAPPLE_BCM_MLME_EVENT_DECISION Decision);
 
 #endif /* _KERNEL_MODE */
 

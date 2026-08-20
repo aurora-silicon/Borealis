@@ -170,58 +170,6 @@ typedef struct _APPLE_BCM_WIFI_PENDING_EAPOL_FRAME {
 #define APPLE_BCM_WIFI_MANIFEST_MAX_FILE_SIZE (1u * 1024u * 1024u)
 #define APPLE_BCM_WIFI_BLOB_MAX_FILE_SIZE (16u * 1024u * 1024u)
 
-/*
- * Per-port MLME controller state (0.140.0.0). The enums, journal-op / drop
- * codes and the runtime-switch registry names are in AppleBcmWifiWdi.h (the
- * portable half); this struct carries the WDF/kernel objects and so lives
- * here, embedded in the device context. See the MLME block comment in
- * AppleBcmWifiWdi.h and AppleBcmWifiMlmeClassifyEvent in AppleBcmWifiWdi.c.
- *
- * Lock discipline: Lock (a PASSIVE-only WDFWAITLOCK) guards every state
- * transition and is NEVER held across a firmware IOCTL, a ring drain, or a
- * KeWaitForSingleObject -- the firmware-event classifier reacquires it, and it
- * is not recursive. The worker (connect work item) blocks on TerminalEvent
- * with the lock RELEASED; the event path (poll timer / inline ring drain)
- * signals it. FirmwareEventSequence is a 64-bit interlocked counter so it can
- * be bumped without the wait lock if ever reached at DISPATCH.
- */
-typedef struct _APPLE_BCM_MLME_CONTEXT {
-    WDFWAITLOCK Lock;
-    BOOLEAN Initialized;
-
-    /* The three independent runtime switches (0/1). All-zero == inert; the
-     * driver then behaves exactly as 0.139. */
-    BOOLEAN SerializeScanJoin;   /* MlmeSerializeScanJoin */
-    BOOLEAN PreconnectDrain;     /* MlmePreconnectDrain   */
-    BOOLEAN DropStaleEvents;     /* MlmeDropStaleEvents   */
-
-    APPLE_BCM_MLME_STATE State;
-    UINT32 Epoch;
-    UINT32 ScanEpoch;
-    UINT32 JoinEpoch;
-    UINT32 DisconnectEpoch;
-
-    volatile LONG64 FirmwareEventSequence; /* ++ on every firmware event      */
-    UINT64 EpochStartEventSequence;        /* snapshot at the last epoch bump  */
-
-    UCHAR   TargetBssid[6];      /* AP the current op targets                  */
-    BOOLEAN TargetBssidValid;
-    BOOLEAN ScanAbortPending;
-    BOOLEAN InternalCleanup;     /* an internal deauth/abort is draining       */
-
-    /* Snapshot taken at BeginConnect for the work item to act on. */
-    BOOLEAN ScanActiveAtConnect;
-    BOOLEAN FirmwareAssociatedAtConnect;
-    UINT16  ConnectPortId;
-
-    /* Terminal-event wait (auto-reset). The worker clears the relevant
-     * Quiesced flag, arms, then blocks; the event path sets the flag and
-     * signals. */
-    KEVENT TerminalEvent;
-    volatile LONG ScanQuiesced;
-    volatile LONG CleanupQuiesced;
-} APPLE_BCM_MLME_CONTEXT, *PAPPLE_BCM_MLME_CONTEXT;
-
 typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     WDFDEVICE Device;
     PUCHAR Bar0;
@@ -409,7 +357,7 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN EapolBufferingActive;
     BOOLEAN EapolReleaseReady;
 
-    /* Client-owned NetAdapter media state for the 0.142 experiment. */
+    /* Client-owned NetAdapter media state. */
     ULONG OperationalMediaState; /* NET_IF_MEDIA_CONNECT_STATE value */
     volatile LONG64 DatapathEventSequence;
 
@@ -420,13 +368,6 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      */
     APPLE_BCM_WIFI_WDI_STATE Wdi;
     KSPIN_LOCK WdiLock;
-
-    /*
-     * MLME serialization + firmware-event quarantine (0.140.0.0). Governed by
-     * three independent registry switches; inert (and byte-for-byte 0.139) when
-     * all three are 0. See APPLE_BCM_MLME_CONTEXT above.
-     */
-    APPLE_BCM_MLME_CONTEXT Mlme;
 
     /*
      * Backing store for the band/PHY capability publication

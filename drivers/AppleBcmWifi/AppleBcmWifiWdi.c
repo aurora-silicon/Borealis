@@ -888,931 +888,8 @@ AppleBcmWifiWdiCompleteScan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 }
 
 /* ==========================================================================
- * MLME SERIALIZATION + FIRMWARE-EVENT QUARANTINE (0.140.0.0)
- *
- * WHY THIS EXISTS
- * ---------------
- * Live RE this session established two facts. First, the datapath gate: the
- * firmware associates, EAPOL M1 reaches the driver, but WiFiCx never makes the
- * STA port operational, so the supplicant's M2 is never transmitted and the
- * 4-way handshake times out. Second, an intermittent instant-fail under rapid
- * connect testing: a scan aborting an in-flight join surfaces as firmware
- * SET_SSID status=ABORT(4) + LINK reason 2 (prev_auth_invalid), which the
- * driver turns into DOT11_ASSOC_STATUS_UNREACHABLE -- events from operation N
- * corrupting operation N+1.
- *
- * This controller serializes the four management operations WiFiCx drives
- * (scan / connect / disconnect / DOT11_RESET) and quarantines cross-operation
- * ("stale") firmware events. The hypothesis is that (a) serialization kills the
- * instant-fail, and (b) a clean port sub-state lets the already-correct
- * CONNECT_COMPLETE finally advance the WiFiCx port to operational.
- *
- * THREE INDEPENDENT RUNTIME SWITCHES, read once at device start from the
- * driver's PLUGPLAY_REGKEY_DRIVER Parameters key (exactly like PollIntervalMs):
- *   MlmeSerializeScanJoin  abort+drain an in-flight scan before a join; refuse
- *                          to send an escan while a connect-family op owns the
- *                          MLME.
- *   MlmePreconnectDrain    deauth+drain a stale association before re-joining.
- *   MlmeDropStaleEvents    drop firmware events that belong to an earlier op.
- * With ALL THREE at 0 every entry point below returns immediately and the
- * driver behaves byte-for-byte as 0.139 -- the guarantee is by construction:
- * AppleBcmWifiMlmeEnabled() is the first thing each function checks.
- *
- * IRQL / LOCKING
- * --------------
- * Mlme.Lock is a PASSIVE-only WDFWAITLOCK and is NEVER held across a firmware
- * IOCTL, a ring drain, or a wait -- the event classifier reacquires it and it
- * is not recursive. All op-transition entry points run at PASSIVE (WiFiCx's
- * EVT_WIFI_DEVICE_SEND_COMMAND contract, or the connect/scan work item). The
- * one entry point on the firmware-event path (AppleBcmWifiMlmeClassifyEvent)
- * is PASSIVE on this platform (events drain on the passive poll timer, and any
- * inline drain sits inside a PASSIVE IOCTL); it still verifies its own IRQL and
- * degrades to a lock-free sequence bump (== pass-through == 0.139) in the
- * defensive case that a build ever delivers events from the DISPATCH DPC.
- * ========================================================================== */
-
-/* Bounded wait for a terminal firmware event (never a fixed sleep -- the wait
- * returns the instant the classifier signals). 400 ms comfortably covers an
- * escan abort or a disassoc round-trip on this firmware without stalling a
- * connect noticeably when the firmware is wedged. */
-#define APPLE_BCM_MLME_TERMINAL_WAIT_MS 400u
-
-static BOOLEAN
-MlmeBssidIsZero(const uint8_t Bssid[6])
-{
-    static const uint8_t zero[6] = { 0, 0, 0, 0, 0, 0 };
-    return (BOOLEAN)RtlEqualMemory(Bssid, zero, 6);
-}
-
-/*
- * Write one MLME journal row (v69 telemetry). Called with Mlme.Lock held, so
- * the 8-deep ring has a single serialized writer. Sets WdiTraceDirty so the
- * passive poll timer persists the record -- this can be reached from the event
- * path, which must never do registry I/O itself.
- */
-static VOID
-MlmeJournal(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint8_t Operation,
-            APPLE_BCM_MLME_STATE StateBefore, APPLE_BCM_MLME_STATE StateAfter,
-            const struct apple_bcm_wifi_event *Event, uint16_t PortId,
-            uint8_t Accepted, uint8_t DropReason)
-{
-    struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    struct apple_bcm_wifi_mlme_journal_entry *e;
-    uint32_t slot = t->mlme_journal_head % RTL_NUMBER_OF(t->mlme_journal);
-
-    e = &t->mlme_journal[slot];
-    RtlZeroMemory(e, sizeof(*e));
-    e->firmware_event_sequence = (uint32_t)(UINT64)mlme->FirmwareEventSequence;
-    e->mlme_epoch = mlme->Epoch;
-    e->port_id = PortId;
-    e->state_before = (uint8_t)StateBefore;
-    e->state_after = (uint8_t)StateAfter;
-    e->operation = Operation;
-    e->accepted_or_dropped = Accepted;
-    e->drop_reason = DropReason;
-    if (Event != NULL) {
-        e->firmware_event_type = (uint16_t)Event->event_code;
-        e->firmware_status = (int32_t)Event->status;
-        e->firmware_reason = (int32_t)Event->reason;
-        RtlCopyMemory(e->event_bssid, Event->address, 6);
-    } else {
-        e->firmware_event_type = 0xffffu;
-        e->firmware_status = -1;
-        e->firmware_reason = -1;
-    }
-    if (mlme->TargetBssidValid)
-        RtlCopyMemory(e->target_bssid, mlme->TargetBssid, 6);
-
-    t->mlme_journal_head =
-        (t->mlme_journal_head + 1u) % RTL_NUMBER_OF(t->mlme_journal);
-    t->mlme_journal_count++;
-    t->mlme_state_current = (uint32_t)StateAfter;
-    t->mlme_epoch_current = mlme->Epoch;
-    t->firmware_event_sequence = (UINT64)mlme->FirmwareEventSequence;
-    InterlockedExchange(&Context->WdiTraceDirty, 1);
-}
-
-/* Read a 0/1 switch from the service Parameters key (PLUGPLAY_REGKEY_DRIVER),
- * the same place and idiom AppleBcmWifiReadDriverDword uses for PollIntervalMs.
- * An absent or unreadable value is FALSE, which is what keeps the feature off
- * by default. */
-static BOOLEAN
-MlmeReadSwitch(WDFDEVICE Device, PCUNICODE_STRING Name)
-{
-    WDFKEY key;
-    ULONG value = 0;
-
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER,
-                                             KEY_READ, WDF_NO_OBJECT_ATTRIBUTES,
-                                             &key)))
-        return FALSE;
-    if (!NT_SUCCESS(WdfRegistryQueryULong(key, Name, &value)))
-        value = 0;
-    WdfRegistryClose(key);
-    return (BOOLEAN)(value != 0);
-}
-
-BOOLEAN
-AppleBcmWifiMlmeEnabled(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-
-    return (BOOLEAN)(mlme->SerializeScanJoin || mlme->PreconnectDrain ||
-                     mlme->DropStaleEvents);
-}
-
-NTSTATUS
-AppleBcmWifiMlmeInitialize(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    DECLARE_CONST_UNICODE_STRING(serializeName, APPLE_BCM_WIFI_REG_MLME_SERIALIZE);
-    DECLARE_CONST_UNICODE_STRING(preconnectName, APPLE_BCM_WIFI_REG_MLME_PRECONNECT);
-    DECLARE_CONST_UNICODE_STRING(dropName, APPLE_BCM_WIFI_REG_MLME_DROP_STALE);
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
-
-    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-    /* Create the wait lock and terminal-event ONCE per device. A second call
-     * (a D0 exit/entry re-init) re-reads the switches but keeps the objects. */
-    if (mlme->Lock == NULL) {
-        WDF_OBJECT_ATTRIBUTES attributes;
-        NTSTATUS status;
-
-        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-        attributes.ParentObject = Context->Device;
-        status = WdfWaitLockCreate(&attributes, &mlme->Lock);
-        if (!NT_SUCCESS(status)) {
-            /* Best-effort, exactly like the poll timer: a diagnostic feature
-             * must never fail bring-up. With no lock the switches are forced
-             * off so every entry point stays a no-op (0.139 behavior). */
-            mlme->Lock = NULL;
-            mlme->SerializeScanJoin = FALSE;
-            mlme->PreconnectDrain = FALSE;
-            mlme->DropStaleEvents = FALSE;
-            WDI_LOG(DPFLTR_ERROR_LEVEL,
-                    "MLME wait lock creation failed (0x%08lx); the MLME "
-                    "serialization/quarantine experiment is disabled for this "
-                    "start and the driver runs its 0.139 path\n", status);
-            t->mlme_serialize_enabled = 0u;
-            t->mlme_preconnect_drain_enabled = 0u;
-            t->mlme_drop_stale_enabled = 0u;
-            return STATUS_SUCCESS;
-        }
-        KeInitializeEvent(&mlme->TerminalEvent, SynchronizationEvent, FALSE);
-    }
-
-    mlme->State = AppleBcmMlmeIdle;
-    mlme->Epoch = 0;
-    mlme->ScanEpoch = 0;
-    mlme->JoinEpoch = 0;
-    mlme->DisconnectEpoch = 0;
-    mlme->FirmwareEventSequence = 0;
-    mlme->EpochStartEventSequence = 0;
-    RtlZeroMemory(mlme->TargetBssid, sizeof(mlme->TargetBssid));
-    mlme->TargetBssidValid = FALSE;
-    mlme->ScanAbortPending = FALSE;
-    mlme->InternalCleanup = FALSE;
-    mlme->ScanActiveAtConnect = FALSE;
-    mlme->FirmwareAssociatedAtConnect = FALSE;
-    mlme->ConnectPortId = 0;
-    InterlockedExchange(&mlme->ScanQuiesced, 0);
-    InterlockedExchange(&mlme->CleanupQuiesced, 0);
-    KeClearEvent(&mlme->TerminalEvent);
-    mlme->Initialized = TRUE;
-
-    mlme->SerializeScanJoin =
-        MlmeReadSwitch(Context->Device, &serializeName);
-    mlme->PreconnectDrain =
-        MlmeReadSwitch(Context->Device, &preconnectName);
-    mlme->DropStaleEvents =
-        MlmeReadSwitch(Context->Device, &dropName);
-
-    /* Echo the switches into telemetry (v69) so a dump proves which levers were
-     * live -- and, when all three are 0, proves the driver was on its 0.139
-     * path. */
-    t->mlme_serialize_enabled = mlme->SerializeScanJoin ? 1u : 0u;
-    t->mlme_preconnect_drain_enabled = mlme->PreconnectDrain ? 1u : 0u;
-    t->mlme_drop_stale_enabled = mlme->DropStaleEvents ? 1u : 0u;
-    t->mlme_state_current = (uint32_t)mlme->State;
-    t->mlme_epoch_current = mlme->Epoch;
-
-    WDI_LOG(DPFLTR_INFO_LEVEL,
-            "MLME controller ready: serialize-scan/join=%d preconnect-drain=%d "
-            "drop-stale=%d (all 0 => 0.139 behavior)\n",
-            mlme->SerializeScanJoin, mlme->PreconnectDrain,
-            mlme->DropStaleEvents);
-    return STATUS_SUCCESS;
-}
-
-VOID
-AppleBcmWifiMlmeBeginScan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint16_t PortId)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-
-    UNREFERENCED_PARAMETER(PortId);
-    if (!AppleBcmWifiMlmeEnabled(Context))
-        return;
-    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-    WdfWaitLockAcquire(mlme->Lock, NULL);
-    /* A scan may claim the MLME only from a settled state; a connect-family op
-     * in flight owns it and PREEMPTS the scan instead (the work item's
-     * AppleBcmWifiMlmeScanShouldSubmit completes such a scan as failed rather
-     * than sending an escan into a busy firmware). */
-    if (mlme->State == AppleBcmMlmeIdle ||
-        mlme->State == AppleBcmMlmeScanning ||
-        mlme->State == AppleBcmMlmeAssociated) {
-        mlme->Epoch++;
-        mlme->ScanEpoch = mlme->Epoch;
-        mlme->EpochStartEventSequence = (UINT64)mlme->FirmwareEventSequence;
-        mlme->State = AppleBcmMlmeScanning;
-    }
-    WdfWaitLockRelease(mlme->Lock);
-}
-
-VOID
-AppleBcmWifiMlmeBeginConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                             const uint8_t *Bssid, BOOLEAN HaveBssid,
-                             uint16_t PortId)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
-    APPLE_BCM_MLME_STATE before;
-    BOOLEAN scanActive;
-    BOOLEAN fwAssoc;
-
-    if (!AppleBcmWifiMlmeEnabled(Context))
-        return;
-    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-    /* These read the WDI task slot and link state, which are independently
-     * synchronized; snapshot them before taking the MLME lock. */
-    scanActive = (BOOLEAN)(Context->Wdi.ScanTask.MessageId == WDI_TASK_SCAN);
-    fwAssoc = (BOOLEAN)(Context->LinkUp || Context->PeerActive);
-
-    WdfWaitLockAcquire(mlme->Lock, NULL);
-    before = mlme->State;
-    mlme->Epoch++;
-    mlme->JoinEpoch = mlme->Epoch;
-    mlme->EpochStartEventSequence = (UINT64)mlme->FirmwareEventSequence;
-    mlme->ConnectPortId = PortId;
-    mlme->ScanActiveAtConnect = scanActive;
-    mlme->FirmwareAssociatedAtConnect = fwAssoc;
-    mlme->InternalCleanup = FALSE;
-    if (HaveBssid && Bssid != NULL) {
-        RtlCopyMemory(mlme->TargetBssid, Bssid, sizeof(mlme->TargetBssid));
-        mlme->TargetBssidValid = TRUE;
-    } else {
-        RtlZeroMemory(mlme->TargetBssid, sizeof(mlme->TargetBssid));
-        mlme->TargetBssidValid = FALSE;
-    }
-    t->connect_epoch = mlme->Epoch;
-    if (scanActive)
-        t->scan_active_when_connect_arrived++;
-    MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_BEGIN_CONNECT, before,
-                mlme->State, NULL, PortId, APPLE_BCM_MLME_ACCEPTED,
-                APPLE_BCM_MLME_DROP_NONE);
-    WdfWaitLockRelease(mlme->Lock);
-}
-
-/* Bounded wait on the shared terminal-event for one of the *Quiesced flags. */
-static BOOLEAN
-MlmeWaitTerminal(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, volatile LONG *Flag)
-{
-    LARGE_INTEGER timeout;
-    NTSTATUS status;
-
-    /* The terminal may already have been drained inline by the abort/deauth
-     * IOCTL on this very thread (which signals the event); check first. */
-    if (InterlockedCompareExchange(Flag, 0, 0) != 0)
-        return TRUE;
-    timeout.QuadPart =
-        -(LONGLONG)APPLE_BCM_MLME_TERMINAL_WAIT_MS * 10 * 1000;
-    status = KeWaitForSingleObject(&Context->Mlme.TerminalEvent, Executive,
-                                   KernelMode, FALSE, &timeout);
-    return (BOOLEAN)(status == STATUS_SUCCESS &&
-                     InterlockedCompareExchange(Flag, 0, 0) != 0);
-}
-
-/* Best-effort GET of the firmware "bssid" iovar; TRUE only when firmware
- * positively reports it is associated to nobody (a 6-byte all-zero readback).
- * A failed/short GET returns FALSE (unknown), so the verified counter only ever
- * counts a positive confirmation. PASSIVE. */
-static BOOLEAN
-MlmeFirmwareAssocEmpty(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    static const char kBssid[] = "bssid";
-    UCHAR request[sizeof(kBssid) + 6];
-    UCHAR address[6];
-    uint16_t responseLength = 0;
-    NTSTATUS status;
-
-    RtlZeroMemory(request, sizeof(request));
-    RtlCopyMemory(request, kBssid, sizeof(kBssid));
-    status = AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_GET_VAR, request,
-                                 (uint16_t)sizeof(request), address,
-                                 (uint16_t)sizeof(address), &responseLength);
-    if (!NT_SUCCESS(status) || responseLength < sizeof(address))
-        return FALSE;
-    return MlmeBssidIsZero(address);
-}
-
-BOOLEAN
-AppleBcmWifiMlmePrepareForJoin(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
-    APPLE_BCM_MLME_STATE before;
-    BOOLEAN scanActive;
-    BOOLEAN fwAssoc;
-
-    if (!AppleBcmWifiMlmeEnabled(Context))
-        return TRUE;
-    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-    WdfWaitLockAcquire(mlme->Lock, NULL);
-    scanActive = mlme->ScanActiveAtConnect;
-    fwAssoc = mlme->FirmwareAssociatedAtConnect;
-    WdfWaitLockRelease(mlme->Lock);
-
-    /* ---- (1) SERIALIZE: abort an in-flight scan and drain it to terminal. */
-    if (mlme->SerializeScanJoin && scanActive) {
-        struct apple_bcm_wifi_iovar_op op;
-        size_t abortLength;
-
-        WdfWaitLockAcquire(mlme->Lock, NULL);
-        before = mlme->State;
-        mlme->State = AppleBcmMlmeAbortingScan;
-        mlme->ScanAbortPending = TRUE;
-        InterlockedExchange(&mlme->ScanQuiesced, 0);
-        KeClearEvent(&mlme->TerminalEvent);
-        t->scan_abort_issued++;
-        MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_SCAN_ABORT, before,
-                    mlme->State, NULL, mlme->ConnectPortId,
-                    APPLE_BCM_MLME_ACCEPTED, APPLE_BCM_MLME_DROP_NONE);
-        WdfWaitLockRelease(mlme->Lock);
-
-        /* The real firmware escan abort: the request==NULL scan-params body
-         * sent as direct BRCMF_C_SCAN, exactly the fw_abort form
-         * WdiHandleAbortTask uses (AppleBcmWifiBuildScanAbort, negotiated scan
-         * version). Its terminal ESCAN_RESULT (SUCCESS or ABORT) completes the
-         * old scan task once, in the classifier. */
-        RtlZeroMemory(&op, sizeof(op));
-        abortLength = AppleBcmWifiBuildScanAbort(WdiScanVersion(Context),
-                                                 op.payload, sizeof(op.payload));
-        if (abortLength != 0) {
-            (VOID)AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_SCAN, op.payload,
-                                      (uint16_t)abortLength, NULL, 0, NULL);
-        }
-
-        if (!MlmeWaitTerminal(Context, &mlme->ScanQuiesced)) {
-            t->scan_abort_timeout++;
-            WdiRecordRefusal(Context, WDI_TASK_CONNECT,
-                             APPLE_BCM_WIFI_WDI_FIRMWARE_COMMAND_FAILED);
-            WDI_LOG(DPFLTR_ERROR_LEVEL, "%s",
-                    "MLME scan-abort did not reach a terminal event within the "
-                    "bound; refusing to issue SET_SSID into an unknown firmware "
-                    "state\n");
-            AppleBcmWifiMlmeReturnToIdle(Context);
-            return FALSE;
-        }
-        t->scan_abort_terminal_seen++;
-
-        WdfWaitLockAcquire(mlme->Lock, NULL);
-        before = mlme->State;
-        mlme->ScanAbortPending = FALSE;
-        MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_SCAN_QUIESCED, before,
-                    mlme->State, NULL, mlme->ConnectPortId,
-                    APPLE_BCM_MLME_ACCEPTED, APPLE_BCM_MLME_DROP_NONE);
-        WdfWaitLockRelease(mlme->Lock);
-    }
-
-    /* ---- (2) PRECONNECT DRAIN: deauth a stale association and drain it. */
-    if (mlme->PreconnectDrain && fwAssoc) {
-        struct apple_bcm_wifi_iovar_op op;
-        static const uint8_t wildcard[6] = { 0, 0, 0, 0, 0, 0 };
-        BOOLEAN linkDownSeen;
-
-        WdfWaitLockAcquire(mlme->Lock, NULL);
-        before = mlme->State;
-        mlme->State = AppleBcmMlmePreconnectCleanup;
-        mlme->InternalCleanup = TRUE;
-        InterlockedExchange(&mlme->CleanupQuiesced, 0);
-        KeClearEvent(&mlme->TerminalEvent);
-        t->preconnect_cleanup_needed++;
-        MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_PRECONNECT_DEAUTH, before,
-                    mlme->State, NULL, mlme->ConnectPortId,
-                    APPLE_BCM_MLME_ACCEPTED, APPLE_BCM_MLME_DROP_NONE);
-        WdfWaitLockRelease(mlme->Lock);
-
-        /* Deauth the CURRENT association with a wildcard peer -- brcmf's
-         * BRCMF_C_DISASSOC on an all-zero scb_val targets whatever the firmware
-         * is associated to, which is exactly the stale link we want gone. The
-         * matching LINK-down is InternalCleanup, so the classifier consumes it
-         * (no WDI_INDICATION_DISASSOCIATION leaks to WiFiCx). */
-        RtlZeroMemory(&op, sizeof(op));
-        AppleBcmWifiBuildDisconnectOpEx(&op, wildcard,
-                                        APPLE_BCM_WIFI_REASON_DEAUTH_LEAVING);
-        (VOID)AppleBcmWifiHwRunIovarOps(Context, &op, 1);
-        t->preconnect_deauth_issued++;
-
-        linkDownSeen = MlmeWaitTerminal(Context, &mlme->CleanupQuiesced);
-        if (linkDownSeen)
-            t->preconnect_link_down_seen++;
-
-        /* Verify firmware reports no association before we trust the state. */
-        if (MlmeFirmwareAssocEmpty(Context))
-            t->preconnect_assoc_empty_verified++;
-
-        if (!linkDownSeen) {
-            t->preconnect_cleanup_timeout++;
-            WDI_LOG(DPFLTR_ERROR_LEVEL, "%s",
-                    "MLME preconnect cleanup did not observe the deauth's "
-                    "terminal LINK-down within the bound; refusing to join into "
-                    "an unknown firmware state\n");
-            WdfWaitLockAcquire(mlme->Lock, NULL);
-            mlme->InternalCleanup = FALSE;
-            WdfWaitLockRelease(mlme->Lock);
-            AppleBcmWifiMlmeReturnToIdle(Context);
-            return FALSE;
-        }
-
-        WdfWaitLockAcquire(mlme->Lock, NULL);
-        before = mlme->State;
-        mlme->InternalCleanup = FALSE;
-        MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_CLEANUP_QUIESCED, before,
-                    mlme->State, NULL, mlme->ConnectPortId,
-                    APPLE_BCM_MLME_ACCEPTED, APPLE_BCM_MLME_DROP_NONE);
-        WdfWaitLockRelease(mlme->Lock);
-    }
-
-    return TRUE;
-}
-
-VOID
-AppleBcmWifiMlmeNoteJoinIssued(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
-    APPLE_BCM_MLME_STATE before;
-
-    if (!AppleBcmWifiMlmeEnabled(Context))
-        return;
-    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-    WdfWaitLockAcquire(mlme->Lock, NULL);
-    before = mlme->State;
-    /* HARD INVARIANT: the join must NEVER be issued while an abort or cleanup
-     * is still in flight. These two counters MUST read 0 in every telemetry
-     * dump; a non-zero value is a serialization bug, not a tuning signal. */
-    if (before == AppleBcmMlmeAbortingScan)
-        t->join_issued_before_scan_quiesced++;
-    if (before == AppleBcmMlmePreconnectCleanup)
-        t->join_issued_before_cleanup_quiesced++;
-    mlme->State = AppleBcmMlmeJoining;
-    mlme->JoinEpoch = mlme->Epoch;
-    t->connect_complete_epoch = mlme->Epoch;
-    MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_JOIN, before, mlme->State,
-                NULL, mlme->ConnectPortId, APPLE_BCM_MLME_ACCEPTED,
-                APPLE_BCM_MLME_DROP_NONE);
-    WdfWaitLockRelease(mlme->Lock);
-}
-
-BOOLEAN
-AppleBcmWifiMlmeScanShouldSubmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    BOOLEAN ok = TRUE;
-
-    /* Only the serialize switch governs scan legality; the other two do not
-     * change whether an escan is sent. */
-    if (!mlme->SerializeScanJoin)
-        return TRUE;
-    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-    WdfWaitLockAcquire(mlme->Lock, NULL);
-    switch (mlme->State) {
-    case AppleBcmMlmeAbortingScan:
-    case AppleBcmMlmePreconnectCleanup:
-    case AppleBcmMlmeJoining:
-    case AppleBcmMlmeDisconnecting:
-    case AppleBcmMlmeResetting:
-        ok = FALSE;
-        break;
-    default:
-        break;
-    }
-    WdfWaitLockRelease(mlme->Lock);
-    return ok;
-}
-
-VOID
-AppleBcmWifiMlmeBeginDisconnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                                const uint8_t *Bssid)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    APPLE_BCM_MLME_STATE before;
-
-    if (!AppleBcmWifiMlmeEnabled(Context))
-        return;
-    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-    WdfWaitLockAcquire(mlme->Lock, NULL);
-    before = mlme->State;
-    mlme->Epoch++;
-    mlme->DisconnectEpoch = mlme->Epoch;
-    mlme->EpochStartEventSequence = (UINT64)mlme->FirmwareEventSequence;
-    mlme->State = AppleBcmMlmeDisconnecting;
-    /* A HOST disconnect is not internal cleanup: its DISASSOCIATION must reach
-     * WiFiCx, so InternalCleanup stays FALSE. */
-    mlme->InternalCleanup = FALSE;
-    if (Bssid != NULL) {
-        RtlCopyMemory(mlme->TargetBssid, Bssid, sizeof(mlme->TargetBssid));
-        mlme->TargetBssidValid = TRUE;
-    }
-    MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_BEGIN_DISCONNECT, before,
-                mlme->State, NULL, mlme->ConnectPortId, APPLE_BCM_MLME_ACCEPTED,
-                APPLE_BCM_MLME_DROP_NONE);
-    WdfWaitLockRelease(mlme->Lock);
-}
-
-VOID
-AppleBcmWifiMlmeBeginReset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    APPLE_BCM_MLME_STATE before;
-
-    if (!AppleBcmWifiMlmeEnabled(Context))
-        return;
-    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-    WdfWaitLockAcquire(mlme->Lock, NULL);
-    before = mlme->State;
-    mlme->Epoch++;
-    mlme->EpochStartEventSequence = (UINT64)mlme->FirmwareEventSequence;
-    mlme->State = AppleBcmMlmeResetting;
-    /* The reset's own disassoc is INTERNAL: its LINK-down must not be turned
-     * into a redundant WiFiCx DISASSOCIATION (the reset emits DOT11_RESET_
-     * COMPLETE instead). The classifier suppresses it while Resetting. */
-    mlme->InternalCleanup = TRUE;
-    mlme->TargetBssidValid = FALSE;
-    MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_BEGIN_RESET, before,
-                mlme->State, NULL, mlme->ConnectPortId, APPLE_BCM_MLME_ACCEPTED,
-                APPLE_BCM_MLME_DROP_NONE);
-    WdfWaitLockRelease(mlme->Lock);
-}
-
-VOID
-AppleBcmWifiMlmeReturnToIdle(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    APPLE_BCM_MLME_STATE before;
-
-    if (!AppleBcmWifiMlmeEnabled(Context))
-        return;
-    /* Reached only from PASSIVE authoritative completion points (the work item
-     * disconnect/reset completions and the connect prepare-failure recovery).
-     * The wait lock is PASSIVE-only, so a defensive non-PASSIVE caller just
-     * leaves the state for the next Begin* to reset rather than bugchecking. */
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return;
-
-    WdfWaitLockAcquire(mlme->Lock, NULL);
-    before = mlme->State;
-    mlme->State = AppleBcmMlmeIdle;
-    mlme->InternalCleanup = FALSE;
-    mlme->ScanAbortPending = FALSE;
-    mlme->TargetBssidValid = FALSE;
-    RtlZeroMemory(mlme->TargetBssid, sizeof(mlme->TargetBssid));
-    MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_RETURN_IDLE, before,
-                mlme->State, NULL, mlme->ConnectPortId, APPLE_BCM_MLME_ACCEPTED,
-                APPLE_BCM_MLME_DROP_NONE);
-    WdfWaitLockRelease(mlme->Lock);
-}
-
-/*
- * Is this event a cross-operation straggler that must be quarantined? Called
- * with Mlme.Lock held. Three orthogonal tests, in decreasing certainty:
- *   - an association event for a DIFFERENT AP than the current op targets;
- *   - an escan result leaking past its scan's lifetime (a connect-family op now
- *     owns the MLME, or no scan task is outstanding at all);
- *   - an association event whose sequence predates the current epoch boundary.
- */
-static BOOLEAN
-MlmeEventIsStale(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                 const struct apple_bcm_wifi_event *Event, BOOLEAN AssocEvent,
-                 BOOLEAN ScanEvent, uint8_t *DropReason)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    UINT64 seq = (UINT64)mlme->FirmwareEventSequence;
-
-    if (AssocEvent && mlme->TargetBssidValid &&
-        !MlmeBssidIsZero(Event->address) &&
-        !RtlEqualMemory(Event->address, mlme->TargetBssid, 6)) {
-        *DropReason = APPLE_BCM_MLME_DROP_BSSID_MISMATCH;
-        return TRUE;
-    }
-    if (ScanEvent &&
-        (mlme->State == AppleBcmMlmeJoining ||
-         mlme->State == AppleBcmMlmePreconnectCleanup ||
-         mlme->State == AppleBcmMlmeDisconnecting ||
-         mlme->State == AppleBcmMlmeResetting ||
-         Context->Wdi.ScanTask.MessageId == 0)) {
-        *DropReason = APPLE_BCM_MLME_DROP_NO_SCAN_TASK;
-        return TRUE;
-    }
-    if (AssocEvent && seq <= mlme->EpochStartEventSequence &&
-        (mlme->State == AppleBcmMlmeJoining ||
-         mlme->State == AppleBcmMlmeAssociated)) {
-        *DropReason = APPLE_BCM_MLME_DROP_STALE_SEQUENCE;
-        return TRUE;
-    }
-    return FALSE;
-}
-
-/*
- * Classify one firmware event for the current operation. This is THE quarantine
- * integration point (called from AppleBcmWifiIndicateEvent before its own
- * switch). It (a) bumps the per-event sequence, (b) counts the instant-fail
- * signatures (SET_SSID ABORT, LINK reason 2), (c) signals a waiting worker and
- * completes the aborted scan / suppresses internal-cleanup terminals, and
- * (d) drops cross-operation stale events. Decision->Drop / ->SuppressWdi ask
- * the caller to stop before its state-change logic; a zeroed Decision (feature
- * off, or nothing to quarantine) is pass-through == exact 0.139.
- */
-VOID
-AppleBcmWifiMlmeClassifyEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                              const struct apple_bcm_wifi_event *Event,
-                              PAPPLE_BCM_MLME_EVENT_DECISION Decision)
-{
-    PAPPLE_BCM_MLME_CONTEXT mlme = &Context->Mlme;
-    struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
-    APPLE_BCM_MLME_STATE before;
-    BOOLEAN assocEvent = FALSE;
-    BOOLEAN scanEvent = FALSE;
-    BOOLEAN linkDown = FALSE;
-    BOOLEAN completeOldScan = FALSE;
-    BOOLEAN scanSuccess = FALSE;
-    BOOLEAN signalWorker = FALSE;
-    uint8_t dropReason = APPLE_BCM_MLME_DROP_NONE;
-
-    Decision->Drop = FALSE;
-    Decision->SuppressWdi = FALSE;
-
-    /* FEATURE OFF => exact 0.139: touch nothing (not even the sequence). */
-    if (!AppleBcmWifiMlmeEnabled(Context))
-        return;
-
-    /* The wait lock is PASSIVE-only. On this platform the event path is PASSIVE
-     * (poll timer / inline PASSIVE-IOCTL drains). If a build ever reaches here
-     * from the DISPATCH DPC, bump the sequence lock-free and decline the
-     * quarantine (fail open == 0.139) rather than bugcheck. */
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        (VOID)InterlockedIncrement64(&mlme->FirmwareEventSequence);
-        return;
-    }
-
-    switch (Event->event_code) {
-    case APPLE_BCM_WIFI_EVENT_LINK:
-        assocEvent = TRUE;
-        /* BRCMF_E_LINK carries the up/down sense in the flags' LINK bit. */
-        linkDown = (BOOLEAN)((Event->flags & 0x0001u) == 0u);
-        break;
-    case APPLE_BCM_WIFI_EVENT_DEAUTH:
-    case APPLE_BCM_WIFI_EVENT_DEAUTH_IND:
-    case APPLE_BCM_WIFI_EVENT_DISASSOC_IND:
-        assocEvent = TRUE;
-        linkDown = TRUE;
-        break;
-    case APPLE_BCM_WIFI_EVENT_SET_SSID:
-        assocEvent = TRUE;
-        break;
-    case APPLE_BCM_WIFI_EVENT_ESCAN_RESULT:
-        scanEvent = TRUE;
-        break;
-    default:
-        break;
-    }
-
-    WdfWaitLockAcquire(mlme->Lock, NULL);
-    before = mlme->State;
-    (VOID)InterlockedIncrement64(&mlme->FirmwareEventSequence);
-
-    /* Instant-fail signatures, counted whether or not they are dropped. */
-    if (Event->event_code == APPLE_BCM_WIFI_EVENT_SET_SSID &&
-        Event->status == APPLE_BCM_WIFI_E_STATUS_ABORT)
-        t->set_ssid_abort_count++;
-    if (Event->event_code == APPLE_BCM_WIFI_EVENT_LINK && linkDown &&
-        Event->reason == 2u)
-        t->link_reason2_count++;
-    if (assocEvent)
-        t->association_event_epoch = mlme->Epoch;
-
-    if (scanEvent && Event->status != APPLE_BCM_WIFI_E_STATUS_PARTIAL) {
-        /* A terminal scan event. If it terminates an internal ABORT we issued,
-         * complete the old scan once and consume the event; if it terminates a
-         * normal scan, just settle the state and let the existing path run. */
-        if (mlme->State == AppleBcmMlmeAbortingScan) {
-            InterlockedExchange(&mlme->ScanQuiesced, 1);
-            signalWorker = TRUE;
-            completeOldScan = TRUE;
-            scanSuccess = (BOOLEAN)(Event->status ==
-                                    APPLE_BCM_WIFI_E_STATUS_SUCCESS);
-            Decision->Drop = TRUE;
-            dropReason = APPLE_BCM_MLME_DROP_INTERNAL_CLEANUP;
-            mlme->State = AppleBcmMlmeIdle;
-        } else if (mlme->State == AppleBcmMlmeScanning) {
-            mlme->State = AppleBcmMlmeIdle;
-        }
-    } else if (assocEvent && linkDown && mlme->InternalCleanup &&
-               (mlme->State == AppleBcmMlmePreconnectCleanup ||
-                mlme->State == AppleBcmMlmeResetting)) {
-        /* The terminal LINK-down of an internal deauth (preconnect cleanup or
-         * the in-reset disassoc): consume it -- no WDI_INDICATION_DISASSOCIATION
-         * to WiFiCx, and it must not tear a peer down. Only the preconnect path
-         * has a worker waiting to wake. */
-        Decision->SuppressWdi = TRUE;
-        dropReason = APPLE_BCM_MLME_DROP_INTERNAL_CLEANUP;
-        if (mlme->State == AppleBcmMlmePreconnectCleanup) {
-            InterlockedExchange(&mlme->CleanupQuiesced, 1);
-            signalWorker = TRUE;
-        }
-    } else if (mlme->DropStaleEvents &&
-               MlmeEventIsStale(Context, Event, assocEvent, scanEvent,
-                                &dropReason)) {
-        /* ---- quarantine cross-operation stale events (checked BEFORE the
-         * LINK-up polish so a mismatched-BSSID LINK-up is dropped, not
-         * adopted). ---- */
-        Decision->Drop = TRUE;
-        switch (Event->event_code) {
-        case APPLE_BCM_WIFI_EVENT_ESCAN_RESULT:
-            t->stale_scan_events_dropped++;
-            break;
-        case APPLE_BCM_WIFI_EVENT_LINK:
-            t->stale_link_events_dropped++;
-            break;
-        case APPLE_BCM_WIFI_EVENT_SET_SSID:
-            t->stale_set_ssid_events_dropped++;
-            break;
-        case APPLE_BCM_WIFI_EVENT_DEAUTH:
-        case APPLE_BCM_WIFI_EVENT_DEAUTH_IND:
-        case APPLE_BCM_WIFI_EVENT_DISASSOC_IND:
-            t->stale_deauth_events_dropped++;
-            break;
-        default:
-            break;
-        }
-    } else if (assocEvent && !linkDown &&
-               Event->event_code == APPLE_BCM_WIFI_EVENT_LINK &&
-               mlme->State == AppleBcmMlmeJoining) {
-        /* A matching LINK-up settles the join into Associated (state polish; the
-         * existing completion path still drives the WDI indications). */
-        if (!mlme->TargetBssidValid || MlmeBssidIsZero(Event->address) ||
-            RtlEqualMemory(Event->address, mlme->TargetBssid, 6))
-            mlme->State = AppleBcmMlmeAssociated;
-    }
-
-    MlmeJournal(Context, APPLE_BCM_MLME_JOURNAL_OP_EVENT, before, mlme->State,
-                Event, mlme->ConnectPortId,
-                (Decision->Drop || Decision->SuppressWdi) ? APPLE_BCM_MLME_DROPPED
-                                                          : APPLE_BCM_MLME_ACCEPTED,
-                dropReason);
-    WdfWaitLockRelease(mlme->Lock);
-
-    /* Side effects OUTSIDE the lock (neither takes the MLME lock). */
-    if (completeOldScan) {
-        AppleBcmWifiWdiCompleteScan(Context, scanSuccess);
-        t->scan_task_completion_count++;
-    }
-    if (signalWorker)
-        KeSetEvent(&mlme->TerminalEvent, IO_NO_INCREMENT, FALSE);
-}
-
-/* ==========================================================================
  * CONNECT / DISCONNECT event bridge
  * ========================================================================== */
-
-/*
- * Build the association request/response frame BODIES for the association
- * result (0.109.0.0). WifiCx (26100) refuses to process a successful
- * association result without an AssociationRequestFrame longer than the
- * 802.11 fixed fields -- see the header comment on the AssocReqFrame state.
- *
- * The IEs come from the firmware's own record of the frames on the air, the
- * same three iovars brcmfmac's brcmf_get_assoc_ies() reads after a connect:
- * "assoc_info" ({req_len, resp_len} LE32 pair), then "assoc_req_ies" /
- * "assoc_resp_ies". The 802.11 fixed fields precede the IEs in each body:
- * request = capability(2) + listen interval(2); response = capability(2) +
- * status(2) + AID(2). The fixed values are synthesized (ESS|Privacy, listen
- * 10, status 0, AID 0xC001) -- nothing above parses them for security state;
- * the IEs are what WlanSvc reads (the RSNE must match EAPOL M2's) and those
- * are real. If firmware cannot answer (or this runs above PASSIVE, where the
- * IOCTL path is off-limits), the request body falls back to the IE run the
- * OS itself supplied in the connect task -- by construction the RSNE the
- * supplicant expects.
- */
-static VOID
-WdiFetchAssocFrames(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
-    static const char kAssocInfo[] = "assoc_info";
-    static const char kAssocReqIes[] = "assoc_req_ies";
-    static const char kAssocRespIes[] = "assoc_resp_ies";
-    /* brcmfmac's WL_ASSOC_INFO_MAX; matches the state buffer sizing. */
-    const uint32_t kIesMax = 512u;
-    UCHAR *scratch = NULL;
-    const size_t scratchSize = 16u + 512u;
-    uint32_t reqLen = 0;
-    uint32_t respLen = 0;
-    uint16_t got = 0;
-    NTSTATUS status;
-
-    wdi->AssocReqFrameLength = 0;
-    wdi->AssocRespFrameLength = 0;
-    Context->StartTelemetry.assoc_ies_source = 0;
-
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        scratch = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, scratchSize,
-                                           APPLE_BCM_WIFI_POOL_TAG);
-    }
-    if (scratch != NULL) {
-        /* "assoc_info": {req_len, resp_len} as LE32. Newer firmwares append
-         * flags and more; a 64-byte value buffer accommodates any observed
-         * layout (only the first 8 bytes are consumed). */
-        RtlZeroMemory(scratch, scratchSize);
-        RtlCopyMemory(scratch, kAssocInfo, sizeof(kAssocInfo));
-        status = AppleBcmWifiHwIoctl(Context, APPLE_BCM_WIFI_C_GET_VAR,
-                                     scratch,
-                                     (uint16_t)(sizeof(kAssocInfo) + 64u),
-                                     scratch, 64u, &got);
-        Context->StartTelemetry.assoc_ies_fw_status = (int32_t)status;
-        if (NT_SUCCESS(status) && got >= 8u) {
-            reqLen = (uint32_t)scratch[0] | ((uint32_t)scratch[1] << 8) |
-                     ((uint32_t)scratch[2] << 16) |
-                     ((uint32_t)scratch[3] << 24);
-            respLen = (uint32_t)scratch[4] | ((uint32_t)scratch[5] << 8) |
-                      ((uint32_t)scratch[6] << 16) |
-                      ((uint32_t)scratch[7] << 24);
-        }
-
-        if (reqLen > 0u && reqLen <= kIesMax) {
-            RtlZeroMemory(scratch, scratchSize);
-            RtlCopyMemory(scratch, kAssocReqIes, sizeof(kAssocReqIes));
-            got = 0;
-            status = AppleBcmWifiHwIoctl(
-                Context, APPLE_BCM_WIFI_C_GET_VAR, scratch,
-                (uint16_t)(sizeof(kAssocReqIes) + reqLen), scratch,
-                (uint16_t)reqLen, &got);
-            if (NT_SUCCESS(status) && got > 0u && got <= kIesMax) {
-                /* capability: ESS | Privacy; listen interval 10. */
-                wdi->AssocReqFrame[0] = 0x11;
-                wdi->AssocReqFrame[1] = 0x00;
-                wdi->AssocReqFrame[2] = 0x0a;
-                wdi->AssocReqFrame[3] = 0x00;
-                RtlCopyMemory(&wdi->AssocReqFrame[4], scratch, got);
-                wdi->AssocReqFrameLength = (uint16_t)(4u + got);
-                Context->StartTelemetry.assoc_ies_source = 1; /* firmware */
-            }
-        }
-
-        if (respLen > 0u && respLen <= kIesMax) {
-            RtlZeroMemory(scratch, scratchSize);
-            RtlCopyMemory(scratch, kAssocRespIes, sizeof(kAssocRespIes));
-            got = 0;
-            status = AppleBcmWifiHwIoctl(
-                Context, APPLE_BCM_WIFI_C_GET_VAR, scratch,
-                (uint16_t)(sizeof(kAssocRespIes) + respLen), scratch,
-                (uint16_t)respLen, &got);
-            if (NT_SUCCESS(status) && got > 0u && got <= kIesMax) {
-                /* capability, status 0 (success), AID 0xC001. */
-                wdi->AssocRespFrame[0] = 0x11;
-                wdi->AssocRespFrame[1] = 0x00;
-                wdi->AssocRespFrame[2] = 0x00;
-                wdi->AssocRespFrame[3] = 0x00;
-                wdi->AssocRespFrame[4] = 0x01;
-                wdi->AssocRespFrame[5] = 0xc0;
-                RtlCopyMemory(&wdi->AssocRespFrame[6], scratch, got);
-                wdi->AssocRespFrameLength = (uint16_t)(6u + got);
-            }
-        }
-        ExFreePoolWithTag(scratch, APPLE_BCM_WIFI_POOL_TAG);
-    }
-
-    if (wdi->AssocReqFrameLength == 0 && wdi->ConnectReqIesLength != 0) {
-        wdi->AssocReqFrame[0] = 0x11;
-        wdi->AssocReqFrame[1] = 0x00;
-        wdi->AssocReqFrame[2] = 0x0a;
-        wdi->AssocReqFrame[3] = 0x00;
-        RtlCopyMemory(&wdi->AssocReqFrame[4], wdi->ConnectReqIes,
-                      wdi->ConnectReqIesLength);
-        wdi->AssocReqFrameLength = (uint16_t)(4u + wdi->ConnectReqIesLength);
-        Context->StartTelemetry.assoc_ies_source = 2; /* connect-task IEs */
-    }
-
-    Context->StartTelemetry.assoc_req_frame_len = wdi->AssocReqFrameLength;
-    Context->StartTelemetry.assoc_resp_frame_len = wdi->AssocRespFrameLength;
-}
 
 /*
  * Send WDI_INDICATION_LINK_STATE_CHANGE for the current association
@@ -2127,60 +1204,16 @@ WdiHandleGetStatistics(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 }
 
 /*
- * Build the AssociationRequestFrame body from the OS's cached connect IEs,
- * WITHOUT any firmware iovar (0.138.0.0). The optimistic OID-time connect
- * completion runs before the firmware has associated, so assoc_info /
- * assoc_req_ies cannot answer yet, and -- running on the OID dispatch thread
- * concurrently with the async join work item -- it must not touch the firmware
- * channel at all. This produces exactly what WdiFetchAssocFrames' fallback arm
- * does: 802.11 fixed fields (capability ESS|Privacy, listen 10) + the
- * supplicant's own association-request IE run (RSNE included), which is all
- * WiFiCx's association-success gate (RVA 0x9a7e0, AssociationRequestFrame
- * present and length > 4) requires. The response frame is left absent --
- * firmware provides it only post-association and the model tolerates it.
- */
-static VOID
-WdiBuildAssocReqFrameFromCachedIes(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
-
-    wdi->AssocReqFrameLength = 0;
-    wdi->AssocRespFrameLength = 0;
-    Context->StartTelemetry.assoc_ies_source = 0;
-
-    if (wdi->ConnectReqIesLength != 0) {
-        wdi->AssocReqFrame[0] = 0x11;
-        wdi->AssocReqFrame[1] = 0x00;
-        wdi->AssocReqFrame[2] = 0x0a;
-        wdi->AssocReqFrame[3] = 0x00;
-        RtlCopyMemory(&wdi->AssocReqFrame[4], wdi->ConnectReqIes,
-                      wdi->ConnectReqIesLength);
-        wdi->AssocReqFrameLength = (uint16_t)(4u + wdi->ConnectReqIesLength);
-        Context->StartTelemetry.assoc_ies_source = 2; /* connect-task IEs */
-    }
-    Context->StartTelemetry.assoc_req_frame_len = wdi->AssocReqFrameLength;
-    Context->StartTelemetry.assoc_resp_frame_len = wdi->AssocRespFrameLength;
-}
-
-/* ==========================================================================
- * ASSOCIATION-REQUEST-FRAME BUILDER (0.141.0.0)
- *
- * The 0.141 experiment. See the block comment in AppleBcmWifiWdi.h for the
- * AssocRequestFrameMode switch. These helpers build a REAL association-request
- * frame BODY -- WDI wants the body only, no 802.11 MAC header:
+ * Build the association-request body expected by WDI. It contains no 802.11
+ * MAC header:
  *
  *     Capability Information   2 bytes LE
  *     Listen Interval          2 bytes LE
  *     Information Elements      variable
  *
- * (a reassociation would carry a 6-byte Current AP address before the IEs; this
- * station only ever emits association requests, ReAssociation=FALSE, so that
- * form is not produced here.) The IEs come from the firmware's own record of
- * the on-air frame (assoc_req_ies) when available, else a synthesized
- * reconstruction from the exact join inputs -- never a length-only 5th byte,
- * because downstream consumers (and WifiCx's RVA-0x9a7e0 gate is only the first
- * of them) parse the IEs.
- * ========================================================================== */
+ * The firmware's on-air IEs take precedence. If unavailable, reconstruct them
+ * from the join inputs. This station does not issue reassociation requests.
+ */
 
 /*
  * IEEE 802.3 CRC-32 of a buffer, for the v70 telemetry receipt (lets the
@@ -2424,15 +1457,8 @@ WdiSynthesizeAssocReqIes(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, uint8_t *Out,
 }
 
 /*
- * Query the firmware's real association-request IEs (assoc_req_ies) into Out,
- * mode-1/2 authoritative source. Runs the same brcmfmac brcmf_get_assoc_ies()
- * sequence WdiFetchAssocFrames uses -- "assoc_info" ({req_len,resp_len} LE32),
- * then "assoc_req_ies" -- so it inherits that path's finding: this firmware's
- * assoc_req_ies iovar returns the IE run ONLY (no 802.11 fixed fields), which
- * is why the caller prepends Capability + Listen Interval itself. PASSIVE_LEVEL
- * only (it issues firmware IOCTLs); returns 0 at higher IRQL or when firmware
- * has no IEs to report. Also opportunistically captures the response IEs into
- * the AssocRespFrame state (best-effort, same as the legacy path).
+ * Read the firmware's association IEs. The iovar returns IEs without fixed
+ * fields, which the caller prepends. Also cache response IEs when available.
  */
 static size_t
 WdiFetchFirmwareAssocReqIes(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
@@ -2494,8 +1520,7 @@ WdiFetchFirmwareAssocReqIes(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                      (uint16_t)(sizeof(kAssocRespIes) + respLen),
                                      scratch, (uint16_t)respLen, &got);
         if (NT_SUCCESS(status) && got > 0u && got <= kIesMax) {
-            /* capability, status 0 (success), AID 0xC001 -- see the legacy
-             * WdiFetchAssocFrames. Best-effort; the model tolerates absence. */
+            /* Capability, success status, and AID. */
             wdi->AssocRespFrame[0] = 0x11u;
             wdi->AssocRespFrame[1] = 0x00u;
             wdi->AssocRespFrame[2] = 0x00u;
@@ -2512,9 +1537,8 @@ WdiFetchFirmwareAssocReqIes(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 }
 
 /*
- * Build the association-request frame BODY for mode 1/2 (0.141.0.0), populate
- * the v70 telemetry, and leave the result in wdi->AssocReqFrame /
- * AssocReqFrameLength. Firmware IEs are preferred (source=firmware); mode 2
+ * Build the association-request body and populate its telemetry. Firmware IEs
+ * are preferred; otherwise synthesize the body from the join inputs.
  * synthesizes from the join inputs when firmware has none (source=synth). The
  * Capability Information is derived from the negotiated security (ESS, plus the
  * Privacy bit for a secured BSS) rather than hard-coded; Listen Interval is the
@@ -2556,19 +1580,15 @@ WdiBuildAssociationRequestBody(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     if (ieLen > 0u)
         source = APPLE_BCM_WIFI_ASSOC_SRC_FIRMWARE;
 
-    /* 2. Mode-2 synthesized fallback when firmware reported nothing. */
-    if (ieLen == 0u &&
-        wdi->AssocRequestFrameMode ==
-            APPLE_BCM_WIFI_ASSOC_FRAME_MODE_SYNTH_FALLBACK) {
+    /* Synthesize the request IEs when firmware does not retain them. */
+    if (ieLen == 0u) {
         ieLen = WdiSynthesizeAssocReqIes(Context, ie, ieCapacity);
         if (ieLen > 0u)
             source = APPLE_BCM_WIFI_ASSOC_SRC_SYNTH;
     }
 
     if (ieLen == 0u) {
-        /* Mode 1 with empty firmware IEs (or a mode-2 synthesis that could not
-         * land a single IE): no valid body. */
-        t->assoc_req_frame_mode = wdi->AssocRequestFrameMode;
+        t->assoc_req_frame_mode = APPLE_BCM_WIFI_ASSOC_FRAME_MODE_PRODUCTION;
         t->assoc_req_frame_source = APPLE_BCM_WIFI_ASSOC_SRC_NONE;
         t->assoc_req_fixed_length = 0u;
         t->assoc_req_ie_length = 0u;
@@ -2593,7 +1613,7 @@ WdiBuildAssociationRequestBody(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     wdi->AssocReqFrameLength = (uint16_t)(4u + ieLen);
 
     /* v70 receipt. */
-    t->assoc_req_frame_mode = wdi->AssocRequestFrameMode;
+    t->assoc_req_frame_mode = APPLE_BCM_WIFI_ASSOC_FRAME_MODE_PRODUCTION;
     t->assoc_req_frame_source = source;
     t->assoc_req_fixed_length = 4u;
     t->assoc_req_ie_length = (uint32_t)ieLen;
@@ -2612,8 +1632,7 @@ WdiBuildAssociationRequestBody(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
         RtlCopyMemory(t->assoc_req_frame_first_32_bytes, wdi->AssocReqFrame, n);
     }
 
-    /* Keep the shared assoc telemetry (v63) consistent with the legacy path:
-     * source 1 = firmware, 2 = synthesized/connect-IEs. */
+    /* Source 1 is firmware; source 2 is synthesized from connect inputs. */
     Context->StartTelemetry.assoc_ies_source = source;
     Context->StartTelemetry.assoc_req_frame_len = wdi->AssocReqFrameLength;
     Context->StartTelemetry.assoc_resp_frame_len = wdi->AssocRespFrameLength;
@@ -2629,66 +1648,9 @@ WdiBuildAssociationRequestBody(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     return NDIS_STATUS_SUCCESS;
 }
 
-/*
- * Firmware reported the join FAILED after we optimistically told the OS the
- * connect SUCCEEDED (0.138.0.0). No connect task is outstanding -- the
- * optimistic OID-time path already released it and sent CONNECT_COMPLETE
- * success -- so the drop is reported the only way left: an unsolicited
- * WDI_INDICATION_DISASSOCIATION for the peer, the same body
- * AppleBcmWifiWdiCompleteDisconnect sends, on the PortId the optimistic
- * association result used. WiFiCx then tears the (never-really-up) association
- * back down instead of leaving the OS falsely connected. One-shot:
- * OptimisticConnectActive is cleared first so no later event re-sends it.
- */
-static VOID
-WdiIndicateOptimisticConnectFailure(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
-{
-    PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
-    WDI_INDICATION_DISASSOCIATION_PARAMETERS disassoc;
-    TLV_CONTEXT tlv;
-    UINT8 *generated = NULL;
-    ULONG generatedLength = 0;
-    NDIS_STATUS ndisStatus;
-
-    wdi->OptimisticConnectActive = 0;
-
-    RtlZeroMemory(&disassoc, sizeof(disassoc));
-    RtlCopyMemory(disassoc.DisconnectIndicationParameters.MacAddress.Address,
-                  wdi->ConnectBssid,
-                  sizeof(disassoc.DisconnectIndicationParameters.MacAddress
-                             .Address));
-
-    WdiMakeTlvContext(Context, &tlv);
-    ndisStatus = GenerateWdiIndicationDisassociation(
-        &disassoc, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv, &generatedLength,
-        &generated);
-    if (ndisStatus == NDIS_STATUS_SUCCESS) {
-        (VOID)WdiIndicateGenerated(Context, WDI_INDICATION_DISASSOCIATION,
-                                   wdi->OptimisticConnectPortId,
-                                   WDI_TRANSACTION_ID_UNSOLICIT,
-                                   NDIS_STATUS_SUCCESS, generated,
-                                   generatedLength);
-        FreeGenerated(generated);
-        WDI_LOG(DPFLTR_WARNING_LEVEL, "%s",
-                "firmware failed the optimistically-completed connect; sent an "
-                "unsolicited DISASSOCIATION so the OS drops the false link\n");
-    } else {
-        WdiRecordRefusal(Context, WDI_INDICATION_DISASSOCIATION,
-                         APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
-    }
-}
-
-/*
- * The connect completion worker (0.138.0.0). Optimistic == TRUE is the
- * OID-time synchronous path (assoc-request frame from cached IEs, no firmware
- * call; arms the optimistic-failure safety net on success); Optimistic ==
- * FALSE is the firmware-event path reached through AppleBcmWifiWdiComplete
- * Connect() below (real assoc frames from firmware, and the failure-after-
- * optimistic handling when no task is outstanding).
- */
 static VOID
 WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                         BOOLEAN Success, BOOLEAN Optimistic)
+                         BOOLEAN Success)
 {
     PAPPLE_BCM_WIFI_WDI_STATE wdi = &Context->Wdi;
     APPLE_BCM_WIFI_WDI_TASK task;
@@ -2703,88 +1665,15 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     BOOLEAN associationDelivered = FALSE;
 
     task = WdiTaskRelease(Context, &wdi->ConnectTask, WDI_TASK_CONNECT);
-    if (task.MessageId == 0) {
-        /*
-         * No connect task outstanding. If this connect was already completed
-         * OPTIMISTICALLY at OID time (0.138.0.0) and the firmware now reports
-         * the join FAILED -- and no disconnect/reset task is in flight to
-         * report it (wdi->ConnectTask.MessageId still 0) -- send an unsolicited
-         * DISASSOCIATION so the OS does not sit "connected" on a link that
-         * never came up. A SUCCESS event here (the firmware confirming the
-         * association we already reported) needs nothing: the completion was
-         * sent exactly once, at OID time.
-         */
-        if (!Success && wdi->OptimisticConnectActive &&
-            wdi->ConnectTask.MessageId == 0) {
-            WdiIndicateOptimisticConnectFailure(Context);
-        }
-        return; /* no connect outstanding; this event belongs to something else */
-    }
+    if (task.MessageId == 0)
+        return;
 
-    /*
-     * Collect the association request/response frame bodies BEFORE building
-     * the result: on success, WifiCx's association-success handler refuses
-     * the whole result -- no NDIS_STATUS_DOT11_ASSOCIATION_COMPLETION, so
-     * WlanSvc never leaves "associating" -- when AssociationRequestFrame is
-     * absent or fixed-fields-only (WifiCx 26100, feature-gated check at the
-     * top of the success path, RVA 0x9a7e0: bails unless the blob at
-     * container+0x40 has pElements != NULL and length > 4 for an
-     * association / > 10 for a reassociation).
-     *
-     * The OPTIMISTIC OID-time path builds this from the OS's cached connect
-     * IEs (no firmware call -- the join has not run yet); the firmware-event
-     * path queries the real on-air frames via the iovar.
-     *
-     * MODE 1/2 (0.141.0.0 -- the AssociationRequestFrame experiment): the
-     * OID-time optimistic-empty send is skipped entirely in these modes (see
-     * WdiHandleConnect), so this worker is only ever reached from the
-     * firmware-event path with Optimistic == FALSE. Build the body with the new
-     * builder (firmware assoc_req_ies preferred; mode-2 synthesizes when
-     * firmware has none) and, if it cannot produce a real >4-byte frame, FAIL
-     * the completion rather than send an empty success WifiCx would refuse at
-     * RVA 0x9a7e0. Flipping Success to FALSE routes the rest of this worker
-     * through its existing failure legs (a FAILURE association result -- which
-     * carries no request frame and is not subject to the >4 gate -- and a
-     * CONNECT_COMPLETE(FAILURE) M4), so the attempt ends cleanly instead of
-     * hanging "associating".
-     */
-    if (Success) {
-        if (wdi->AssocRequestFrameMode ==
-            APPLE_BCM_WIFI_ASSOC_FRAME_MODE_LEGACY) {
-            /* Legacy 0.140/0.139 path -- byte-for-byte unchanged. */
-            if (Optimistic)
-                WdiBuildAssocReqFrameFromCachedIes(Context);
-            else
-                WdiFetchAssocFrames(Context);
-        } else {
-            /*
-             * Experiment guard: an ASSOCIATION_RESULT must NEVER be emitted
-             * before firmware confirms the association in mode 1/2. The
-             * optimistic path is gated off in WdiHandleConnect, so Optimistic
-             * is FALSE here; if that ever regresses, record it (the v70
-             * assoc_result_sent_before_fw_assoc MUST stay 0) and refuse to send.
-             */
-            if (Optimistic) {
-                Context->StartTelemetry.assoc_result_sent_before_fw_assoc = 1u;
-                wdi->AssocResultState =
-                    (uint8_t)AppleBcmAssocResultStateFailed;
-                Success = FALSE;
-            } else if (WdiBuildAssociationRequestBody(Context) !=
+    if (Success && WdiBuildAssociationRequestBody(Context) !=
                        NDIS_STATUS_SUCCESS) {
-                WDI_LOG(DPFLTR_WARNING_LEVEL,
-                        "AssocRequestFrameMode %u: firmware reported a "
-                        "successful association but no valid (>4-byte) "
-                        "association-request body could be %s; failing the "
-                        "completion instead of sending an empty success WifiCx "
-                        "would refuse (RVA 0x9a7e0)\n",
-                        wdi->AssocRequestFrameMode,
-                        wdi->AssocRequestFrameMode ==
-                                APPLE_BCM_WIFI_ASSOC_FRAME_MODE_SYNTH_FALLBACK
-                            ? "obtained or synthesized"
-                            : "obtained from firmware");
-                Success = FALSE;
-            }
-        }
+        WDI_LOG(DPFLTR_WARNING_LEVEL, "%s",
+                "association succeeded without usable request IEs; failing "
+                "the completion instead of sending an invalid result\n");
+        Success = FALSE;
     }
 
     /*
@@ -2922,25 +1811,10 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         &assocList, (ULONG)sizeof(WDI_MESSAGE_HEADER), &tlv, &generatedLength,
         &generated);
     Context->StartTelemetry.assoc_result_gen_status = (int32_t)ndisStatus;
-    /* v70: record the generate status for the experiment. In mode 1/2 the
-     * builder already stamped SUCCESS for a good body or INVALID_DATA for a
-     * <=4 body (the latter having flipped Success to FALSE so this generates a
-     * FAILURE result that DOES succeed); only overwrite on a genuine generate
-     * FAILURE, so the "no valid body" signal is not lost. */
-    if (wdi->AssocRequestFrameMode != APPLE_BCM_WIFI_ASSOC_FRAME_MODE_LEGACY &&
-        ndisStatus != NDIS_STATUS_SUCCESS)
+    if (ndisStatus != NDIS_STATUS_SUCCESS)
         Context->StartTelemetry.assoc_result_generate_status =
             (int32_t)ndisStatus;
     if (ndisStatus == NDIS_STATUS_SUCCESS) {
-        /* Mode 2: sample-like Connected transition immediately before the
-         * successfully-generated ASSOCIATION_RESULT is delivered. */
-        if (Success &&
-            wdi->MediaTransitionMode ==
-                APPLE_BCM_WIFI_MEDIA_MODE_BEFORE_ASSOC_RESULT) {
-            AppleBcmWifiSetOperationalMedia(
-                Context, MediaConnectStateConnected,
-                AppleBcmWifiMediaSetStageBeforeAssociationResult, FALSE);
-        }
         NTSTATUS sendStatus = WdiIndicateGenerated(
             Context, WDI_INDICATION_ASSOCIATION_RESULT, task.PortId,
             WDI_TRANSACTION_ID_UNSOLICIT, NDIS_STATUS_SUCCESS, generated,
@@ -2970,25 +1844,10 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         Context->StartTelemetry.assoc_result_send_count =
             wdi->AssocResultSendCount;
 
-        /* Mode 1 is the primary experiment: ASSOCIATION_RESULT first, then
-         * the client-owned media transition. Mode 3 forces a diagnostic
-         * Disconnected->Connected edge at the same point. */
-        if (Success && associationDelivered) {
-            if (wdi->MediaTransitionMode ==
-                APPLE_BCM_WIFI_MEDIA_MODE_AFTER_ASSOC_RESULT) {
-                AppleBcmWifiSetOperationalMedia(
-                    Context, MediaConnectStateConnected,
-                    AppleBcmWifiMediaSetStageAfterAssociationResult, FALSE);
-            } else if (wdi->MediaTransitionMode ==
-                       APPLE_BCM_WIFI_MEDIA_MODE_FORCED_FLAP) {
-                AppleBcmWifiSetOperationalMedia(
-                    Context, MediaConnectStateDisconnected,
-                    AppleBcmWifiMediaSetStageAfterAssociationResult, TRUE);
-                AppleBcmWifiSetOperationalMedia(
-                    Context, MediaConnectStateConnected,
-                    AppleBcmWifiMediaSetStageAfterAssociationResult, FALSE);
-            }
-        }
+        if (Success && associationDelivered)
+            AppleBcmWifiSetOperationalMedia(
+                Context, MediaConnectStateConnected,
+                AppleBcmWifiMediaSetStageAfterAssociationResult, FALSE);
     } else {
         WdiRecordRefusal(Context, WDI_INDICATION_ASSOCIATION_RESULT,
                          APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
@@ -3068,20 +1927,6 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         AppleBcmWifiClearBufferedEapol(Context, TRUE);
     }
 
-    /*
-     * Arm the optimistic-failure safety net (0.138.0.0): the OID-time path has
-     * told the OS the connect SUCCEEDED before the firmware confirmed it, so
-     * remember the port a later firmware-reported failure must send its
-     * DISASSOCIATION on. Only the OID-time success path arms this; the
-     * firmware-event path (Optimistic == FALSE) is the real result and leaves
-     * the flag alone.
-     */
-    if (Optimistic && Success) {
-        wdi->OptimisticConnectActive = 1;
-        wdi->OptimisticConnectPortId = task.PortId;
-        Context->StartTelemetry.connect_step_mask |=
-            APPLE_BCM_WIFI_CSTEP_OPTIMISTIC;
-    }
 }
 
 /* ==========================================================================
@@ -3255,22 +2100,17 @@ WdiResetPortStateToInit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     wdi->ConnectReqIesLength = 0;
     wdi->AssocReqFrameLength = 0;
     wdi->AssocRespFrameLength = 0;
-    wdi->OptimisticConnectActive = 0;
-    wdi->OptimisticConnectPortId = 0;
 }
 
 /*
  * The firmware-event connect completion (link-up success, or a firmware-
- * reported join failure). Thin wrapper over the worker: never optimistic, so
- * it queries the real association frames from firmware and, when the connect
- * was already completed optimistically at OID time, routes a failure to the
- * unsolicited-DISASSOCIATION path instead of a second CONNECT_COMPLETE.
+ * reported join failure).
  */
 VOID
 AppleBcmWifiWdiCompleteConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                BOOLEAN Success)
 {
-    WdiCompleteConnectWorker(Context, Success, FALSE);
+    WdiCompleteConnectWorker(Context, Success);
 }
 
 VOID
@@ -3289,13 +2129,6 @@ AppleBcmWifiWdiCompleteDisconnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     if (task.MessageId == 0) {
         return;
     }
-
-    /*
-     * A real disconnect supersedes any optimistic connect: clear the safety-net
-     * flag (0.138.0.0) so the DISASSOCIATION this teardown is about to send is
-     * not duplicated by a later firmware failure event.
-     */
-    wdi->OptimisticConnectActive = 0;
 
     /*
      * The model requires the unsolicited DISASSOCIATION before the
@@ -3364,9 +2197,6 @@ AppleBcmWifiWdiCompleteDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return;
     }
 
-    /* A reset tears any association down; drop the optimistic-connect safety
-     * net (0.138.0.0) so no stale failure DISASSOCIATION follows. */
-    wdi->OptimisticConnectActive = 0;
     AppleBcmWifiSetOperationalMedia(
         Context, MediaConnectStateDisconnected,
         AppleBcmWifiMediaSetStageReset, FALSE);
@@ -3467,21 +2297,6 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
 
     switch (work->MessageId) {
     case WDI_TASK_SCAN:
-        /*
-         * MLME scan legality (0.140.0.0, MlmeSerializeScanJoin): a connect-
-         * family op that owns the MLME must not have an escan fired into
-         * firmware underneath it. Rather than silently drop the firmware op
-         * after M3 already acked the scan as started, complete it through its
-         * own SCAN_COMPLETE(failure) M4. No-op (returns TRUE) when the switch is
-         * off. */
-        if (!AppleBcmWifiMlmeScanShouldSubmit(context)) {
-            WDI_LOG(DPFLTR_INFO_LEVEL, "%s",
-                    "MLME: a connect-family op owns the MLME; completing this "
-                    "scan as failed instead of sending an escan into a busy "
-                    "firmware\n");
-            AppleBcmWifiWdiCompleteScan(context, FALSE);
-            break;
-        }
         status = WdiScanSubmit(context, &work->ScanRequest);
         if (!NT_SUCCESS(status)) {
             /* The M3 already told the stack the scan started, so the only way
@@ -3501,25 +2316,6 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
          * half-configured for a join it will not be asked to make.
          */
         size_t index;
-
-        /*
-         * MLME serialize + preconnect drain (0.140.0.0), BEFORE any join op
-         * touches firmware: abort+drain an in-flight scan, then deauth+drain a
-         * stale association, each with a bounded wait. A wait that times out
-         * returns FALSE and we do NOT issue SET_SSID into an unknown firmware
-         * state -- we recover by failing the connect (an unsolicited
-         * DISASSOCIATION drops the OS's optimistic link). No-op (returns TRUE)
-         * when all three switches are off, so this is the 0.139 path then. */
-        if (!AppleBcmWifiMlmePrepareForJoin(context)) {
-            WDI_LOG(DPFLTR_ERROR_LEVEL, "%s",
-                    "MLME could not quiesce firmware before the join; failing "
-                    "the connect rather than joining into an unknown state\n");
-            AppleBcmWifiWdiCompleteConnect(context, FALSE);
-            break;
-        }
-        /* The join is about to be issued: settle into Joining and assert the
-         * "never join before quiesced" invariants (guard counters). */
-        AppleBcmWifiMlmeNoteJoinIssued(context);
 
         status = STATUS_SUCCESS;
         for (index = 0; index < work->OpCount; index++) {
@@ -3584,10 +2380,6 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
         } else if (work->MessageId == WDI_TASK_DOT11_RESET) {
             AppleBcmWifiWdiCompleteDot11Reset(context, TRUE);
         }
-        /* The op reached its authoritative completion (PASSIVE, here): return
-         * the MLME to Idle so a later scan is not blocked and stale events are
-         * no longer quarantined against a finished op. No-op when disabled. */
-        AppleBcmWifiMlmeReturnToIdle(context);
         break;
 
     case WDI_SET_ADD_CIPHER_KEYS:
@@ -3867,10 +2659,6 @@ WdiHandleScan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         return;
     }
 
-    /* MLME (0.140.0.0): record the scan-result lifetime so live results are not
-     * quarantined and late ones are. No-op when the feature is off. */
-    AppleBcmWifiMlmeBeginScan(Context, PortId);
-
     status = WdiQueueWork(Context, WDI_TASK_SCAN, &scanRequest, NULL, 0,
                           NULL, NULL, 0, 0);
     if (!NT_SUCCESS(status)) {
@@ -3933,7 +2721,8 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
      */
     wdi->AssocResultState = (uint8_t)AppleBcmAssocResultStateNone;
     wdi->AssocResultSendCount = 0;
-    Context->StartTelemetry.assoc_req_frame_mode = wdi->AssocRequestFrameMode;
+    Context->StartTelemetry.assoc_req_frame_mode =
+        APPLE_BCM_WIFI_ASSOC_FRAME_MODE_PRODUCTION;
     Context->StartTelemetry.assoc_req_frame_source = APPLE_BCM_WIFI_ASSOC_SRC_NONE;
     Context->StartTelemetry.assoc_req_fixed_length = 0;
     Context->StartTelemetry.assoc_req_ie_length = 0;
@@ -4066,16 +2855,6 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     RtlCopyMemory(wdi->ConnectSsid, ssid->pElements, wdi->ConnectSsidLength);
     RtlCopyMemory(wdi->ConnectBssid, bssid, sizeof(wdi->ConnectBssid));
     wdi->ConnectSecurity = (uint8_t)security;
-
-    /*
-     * MLME (0.140.0.0): this connect is now authoritative -- bump the epoch,
-     * record the target BSSID (for cross-BSSID event quarantine), snapshot the
-     * event-sequence boundary, and note whether a scan/association was in
-     * flight so the connect work item can abort/drain them before the join.
-     * No-op when all three switches are off, so the connect flow below (the
-     * proven 0.138/0.139 optimistic completion) is byte-for-byte unchanged. */
-    AppleBcmWifiMlmeBeginConnect(Context, bssid, (BOOLEAN)(haveBssid != 0),
-                                 PortId);
 
     /*
      * THE Ex PATH IS THE RUNTIME PATH (0.74.0.0, wiring audit W4-1/W4-5):
@@ -4238,80 +3017,6 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                               TransactionId, NDIS_STATUS_SUCCESS);
         Context->StartTelemetry.connect_step_mask |=
             APPLE_BCM_WIFI_CSTEP_M3_DONE;
-
-        /*
-         * ==============================================================
-         * SYNCHRONOUS OPTIMISTIC CONNECT COMPLETION (0.138.0.0)
-         * ==============================================================
-         *
-         * The whole point of this build. The Microsoft WiFiCx reference
-         * (wifihal.cpp WifiIhvConnect -> WifiIhvPerformAssociation) drives the
-         * ENTIRE connect completion inside the connect OID dispatch, before the
-         * firmware confirms anything: WifiAdapterAddPeer, then
-         * ASSOCIATION_RESULT + LINK_STATE_CHANGE, after which the framework
-         * completes M3 and sends the CONNECT_COMPLETE M4. Our 0.137 flow instead
-         * deferred all of that ~3 s to the firmware LINK-up event; on hardware
-         * the WiFiCx STA port never went operational, WiFiCx held the medium
-         * Disconnected, and the 4-way handshake timed out. Telemetry proved the
-         * 0.137 flow was otherwise correct (consistent PortIds, matching
-         * TransactionIds, full ordered flow), so the ONLY structural difference
-         * left from the working reference is async-vs-synchronous. Do it the
-         * reference way: having accepted the task (M3 above) and queued the
-         * firmware join to run async, emit AddPeer + ASSOCIATION_RESULT +
-         * LINK_STATE_CHANGE + CONNECT_COMPLETE NOW, optimistically.
-         *
-         * PASSIVE_LEVEL: WifiAdapterAddPeer is PASSIVE-only, and
-         * EVT_WIFI_DEVICE_SEND_COMMAND (this dispatch) is guaranteed
-         * PASSIVE_LEVEL by the WiFiCx contract -- asserted, and defensively
-         * re-checked so a hypothetical DISPATCH caller still gets the
-         * (IRQL-agnostic) indications while the AddPeer defers to the existing
-         * firmware-LINK-up poll path.
-         *
-         * EXACTLY-ONCE: WdiCompleteConnectWorker RELEASES the connect task, so
-         * the later firmware LINK-up path (AppleBcmWifiServicePendingPeer ->
-         * AppleBcmWifiWdiCompleteConnect(TRUE)) finds an empty slot and is a
-         * no-op. A firmware-reported FAILURE after this optimistic success is
-         * still handled: AppleBcmWifiWdiCompleteConnect(FALSE) sees the empty
-         * slot + OptimisticConnectActive and sends an unsolicited
-         * DISASSOCIATION so the OS drops the false link.
-         *
-         * 0.141.0.0: this OPTIMISTIC OID-time completion is the LEGACY (mode 0)
-         * path ONLY. In AssocRequestFrameMode 1/2 the connect task is left
-         * claimed here (M3 already completed above), and the ASSOCIATION_RESULT
-         * is deferred to the firmware association-success event
-         * (AppleBcmWifiServicePendingPeer -> AppleBcmWifiWdiCompleteConnect
-         * (TRUE)), which builds a REAL request frame (firmware assoc_req_ies, or
-         * a mode-2 synthesized body) before sending -- and never sends an empty
-         * success. That is the whole change of the experiment; the proven
-         * ASSOCIATION_RESULT -> LINK_STATE_CHANGE -> CONNECT_COMPLETE ordering is
-         * identical, only its trigger (and the frame it carries) moves.
-         */
-        NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
-        if (wdi->AssocRequestFrameMode ==
-                APPLE_BCM_WIFI_ASSOC_FRAME_MODE_LEGACY &&
-            Context->Adapter != NULL &&
-            KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            Context->StartTelemetry.connect_step_mask |=
-                APPLE_BCM_WIFI_CSTEP_SERVICE_PEER;
-            /*
-             * Add the AP peer FIRST -- the WiFiCx STA port monitor looks the
-             * peer up in the per-port collection while it brings the port
-             * operational (0.137 finding), so it must be present before the
-             * connect completion is processed. PeerActive keeps this idempotent
-             * with the firmware-LINK-up poll path.
-             */
-            if (!Context->PeerActive) {
-                NET_EUI48_ADDRESS peer;
-
-                RtlZeroMemory(&peer, sizeof(peer));
-                RtlCopyMemory(peer.Value, wdi->ConnectBssid,
-                              sizeof(wdi->ConnectBssid));
-                WifiAdapterAddPeer(Context->Adapter, &peer);
-                Context->PeerActive = TRUE;
-                Context->StartTelemetry.peer_add_calls++;
-            }
-            WdiCompleteConnectWorker(Context, TRUE, TRUE);
-        }
 
         WDI_LOG(DPFLTR_INFO_LEVEL,
                 "connect started: %u-byte SSID, bssid-specified=%d, %Iu "
@@ -4590,12 +3295,6 @@ WdiHandleDisconnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     RtlZeroMemory(&op, sizeof(op));
     AppleBcmWifiBuildDisconnectOpEx(&op, bssid, reason);
 
-    /* MLME (0.140.0.0): a host disconnect is authoritative -- bump the epoch and
-     * enter Disconnecting so events from the superseded association are
-     * quarantined. InternalCleanup stays FALSE: this disconnect's DISASSOCIATION
-     * must reach WiFiCx. No-op when the feature is off. */
-    AppleBcmWifiMlmeBeginDisconnect(Context, bssid);
-
     if (ndisStatus == NDIS_STATUS_SUCCESS)
         CleanupParsedWdiTaskDisconnect(&parsed);
 
@@ -4721,15 +3420,6 @@ WdiHandleDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
             return;
         }
     }
-
-    /*
-     * MLME (0.140.0.0): a reset is authoritative -- bump the epoch, quiesce the
-     * current op, and enter Resetting with InternalCleanup set so the LINK-down
-     * from the reset's own disassoc is consumed internally (the reset emits
-     * DOT11_RESET_COMPLETE, never a redundant WiFiCx DISASSOCIATION for that
-     * internal cleanup). No-op when the feature is off; the existing 0.139
-     * current-MAC handling below is untouched. */
-    AppleBcmWifiMlmeBeginReset(Context);
 
     /* The firmware reset step: a disassoc naming the peer we actually hold (the
      * cached connect BSSID -- all-zero when there was never a connect, the
@@ -5548,111 +4238,15 @@ AppleBcmWifiWdiInitialize(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     wdi->PeerVersion = (uint32_t)WifiDeviceGetOsWdiVersion(Context->Device);
     wdi->Initialized = 1;
 
-    /*
-     * AssociationRequestFrame experiment switch (0.141.0.0). Read once here from
-     * the driver's PLUGPLAY_REGKEY_DRIVER Parameters key, the SAME place and
-     * idiom the 0.140 MLME switches use (MlmeReadSwitch). RtlZeroMemory above
-     * already defaulted it to 0 (legacy 0.140 behavior), so an absent or
-     * unreadable value -- or an out-of-range one -- leaves the driver on its
-     * proven optimistic-empty path. The value is clamped to
-     * [0, APPLE_BCM_WIFI_ASSOC_FRAME_MODE_MAX]. It is INDEPENDENT of the three
-     * MLME switches, which remain separately toggleable.
-     */
-    {
-        DECLARE_CONST_UNICODE_STRING(modeName,
-                                     APPLE_BCM_WIFI_REG_ASSOC_REQ_FRAME_MODE);
-        WDFKEY key;
-        ULONG value = 0;
-
-        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
-                                                PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-                                                WDF_NO_OBJECT_ATTRIBUTES,
-                                                &key))) {
-            if (!NT_SUCCESS(WdfRegistryQueryULong(key, &modeName, &value)))
-                value = 0;
-            WdfRegistryClose(key);
-        }
-        if (value > APPLE_BCM_WIFI_ASSOC_FRAME_MODE_MAX)
-            value = APPLE_BCM_WIFI_ASSOC_FRAME_MODE_LEGACY;
-        wdi->AssocRequestFrameMode = (uint8_t)value;
-        Context->StartTelemetry.assoc_req_frame_mode = (uint32_t)value;
-        WDI_LOG(DPFLTR_INFO_LEVEL,
-                "AssocRequestFrameMode=%lu (%s)\n", value,
-                value == APPLE_BCM_WIFI_ASSOC_FRAME_MODE_LEGACY
-                    ? "legacy: optimistic empty result, 0.140 behavior"
-                    : (value == APPLE_BCM_WIFI_ASSOC_FRAME_MODE_FIRMWARE_REQUIRED
-                           ? "firmware frame required"
-                           : "firmware preferred, synthesized fallback"));
-    }
-
-    /*
-     * NetAdapter media-transition experiment (0.142.0.0). Mode 0 is exact
-     * 0.141 behavior. The deployment harness explicitly selects mode 1; the
-     * INF leaves 0 as the safe default so one binary carries all probes.
-     */
-    {
-        DECLARE_CONST_UNICODE_STRING(modeName,
-                                     APPLE_BCM_WIFI_REG_MEDIA_TRANSITION_MODE);
-        WDFKEY key;
-        ULONG value = 0;
-
-        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
-                                                PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-                                                WDF_NO_OBJECT_ATTRIBUTES,
-                                                &key))) {
-            if (!NT_SUCCESS(WdfRegistryQueryULong(key, &modeName, &value)))
-                value = 0;
-            WdfRegistryClose(key);
-        }
-        if (value > APPLE_BCM_WIFI_MEDIA_MODE_MAX)
-            value = APPLE_BCM_WIFI_MEDIA_MODE_LEGACY;
-        wdi->MediaTransitionMode = (uint8_t)value;
-        Context->StartTelemetry.media_transition_mode = value;
-        WDI_LOG(DPFLTR_INFO_LEVEL, "MediaTransitionMode=%lu\n", value);
-    }
-
-    /* 0.143: compare peer-address demux against the sample's single queue. */
-    {
-        DECLARE_CONST_UNICODE_STRING(modeName, APPLE_BCM_WIFI_REG_TX_PEER_MODE);
-        WDFKEY key;
-        ULONG value = 0;
-
-        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
-                                                PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-                                                WDF_NO_OBJECT_ATTRIBUTES,
-                                                &key))) {
-            if (!NT_SUCCESS(WdfRegistryQueryULong(key, &modeName, &value)))
-                value = 0;
-            WdfRegistryClose(key);
-        }
-        if (value > APPLE_BCM_WIFI_TX_PEER_MODE_MAX)
-            value = APPLE_BCM_WIFI_TX_PEER_MODE_DEMUX;
-        wdi->TxPeerMode = (uint8_t)value;
-        Context->StartTelemetry.tx_peer_mode = value;
-        WDI_LOG(DPFLTR_INFO_LEVEL, "TxPeerMode=%lu\n", value);
-    }
-
-    /* 0.144: bridge Broadcom Ethernet frames to the Native-Wi-Fi data path. */
-    {
-        DECLARE_CONST_UNICODE_STRING(modeName,
-                                     APPLE_BCM_WIFI_REG_NATIVE_FRAME_MODE);
-        WDFKEY key;
-        ULONG value = 0;
-
-        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
-                                                PLUGPLAY_REGKEY_DRIVER, KEY_READ,
-                                                WDF_NO_OBJECT_ATTRIBUTES,
-                                                &key))) {
-            if (!NT_SUCCESS(WdfRegistryQueryULong(key, &modeName, &value)))
-                value = 0;
-            WdfRegistryClose(key);
-        }
-        if (value > APPLE_BCM_WIFI_NATIVE_FRAME_MODE_MAX)
-            value = APPLE_BCM_WIFI_NATIVE_FRAME_MODE_LEGACY;
-        wdi->NativeWifiFrameMode = (uint8_t)value;
-        Context->StartTelemetry.native_wifi_frame_mode = value;
-        WDI_LOG(DPFLTR_INFO_LEVEL, "NativeWifiFrameMode=%lu\n", value);
-    }
+    Context->StartTelemetry.assoc_req_frame_mode =
+        APPLE_BCM_WIFI_ASSOC_FRAME_MODE_PRODUCTION;
+    Context->StartTelemetry.media_transition_mode =
+        APPLE_BCM_WIFI_MEDIA_MODE_PRODUCTION;
+    Context->StartTelemetry.tx_peer_mode =
+        APPLE_BCM_WIFI_TX_PEER_MODE_PRODUCTION;
+    Context->StartTelemetry.native_wifi_frame_mode =
+        APPLE_BCM_WIFI_NATIVE_FRAME_MODE_PRODUCTION;
+    /* Retired MLME telemetry remains zero for ABI compatibility. */
 
     WDI_LOG(DPFLTR_INFO_LEVEL,
             "WDI surface ready: peer version %lu.%lu.%lu (driver built against "

@@ -3567,24 +3567,10 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint8_t  connect_firmware_cur_etheraddr[6];/* 3166: cur_etheraddr read on the connect   */
     uint32_t connect_mac_generation;     /* 3172: mac_generation stamped on the connect     */
 
-    /*
-     * Version 69 (0.140.0.0): MLME SERIALIZATION + FIRMWARE-EVENT QUARANTINE.
-     * Appended at 3176 (end of v68) so every prior offset is unchanged. This
-     * is the experiment's whole receipt: it proves, without a debugger, that
-     * (a) an in-flight scan was aborted and drained before a join was issued
-     * (join_issued_before_*_quiesced MUST read 0), (b) cross-operation "stale"
-     * firmware events were quarantined instead of failing the current connect
-     * (the stale_*_dropped counters, and the set_ssid_abort/link_reason2
-     * signatures of the instant-fail bug), and (c) which of the three runtime
-     * switches were in force (echoed below). The three switches are read from
-     * the driver's PLUGPLAY_REGKEY_DRIVER Parameters key at device start
-     * (MlmeSerializeScanJoin / MlmePreconnectDrain / MlmeDropStaleEvents); when
-     * all three read 0 the controller is inert and the driver behaves exactly
-     * as 0.139, which the echoed switch values here make checkable.
-     */
-    uint32_t mlme_serialize_enabled;       /* 3176: MlmeSerializeScanJoin (0/1) */
-    uint32_t mlme_preconnect_drain_enabled;/* 3180: MlmePreconnectDrain (0/1)   */
-    uint32_t mlme_drop_stale_enabled;      /* 3184: MlmeDropStaleEvents (0/1)   */
+    /* Version 69 fields are retired and retained only for ABI compatibility. */
+    uint32_t mlme_serialize_enabled;       /* 3176: always zero */
+    uint32_t mlme_preconnect_drain_enabled;/* 3180: always zero */
+    uint32_t mlme_drop_stale_enabled;      /* 3184: always zero */
 
     uint32_t scan_active_when_connect_arrived; /* 3188: connect found a live scan  */
     uint32_t scan_abort_issued;            /* 3192: firmware escan abort sent      */
@@ -3622,32 +3608,8 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     struct apple_bcm_wifi_mlme_journal_entry
         mlme_journal[8];                   /* 3296: 8 x 40 = 320 bytes, ends 3616   */
 
-    /*
-     * Version 70 (0.141.0.0): ASSOCIATION-REQUEST-FRAME EXPERIMENT. Appended at
-     * 3616 (end of v69) so every prior offset is unchanged. This is the whole
-     * receipt for the experiment: it proves, without a debugger, WHICH source
-     * produced the association-request body handed to the
-     * WDI_INDICATION_ASSOCIATION_RESULT (firmware assoc_req_ies vs a synthesized
-     * reconstruction), how long it was, the fixed-field values ACTUALLY used
-     * (Capability / Listen Interval -- reported, not assumed), which IEs it
-     * carried, and whether the result was actually delivered. Two hard
-     * invariants the experiment must never violate are guarded here:
-     *   assoc_result_sent_before_fw_assoc MUST read 0 -- in mode 1/2 no
-     *     ASSOCIATION_RESULT is ever emitted before firmware confirms the
-     *     association (the OID-time optimistic-empty send is skipped), and
-     *   assoc_result_send_count MUST read <= 1 -- exactly-once per connect
-     *     (the AssocResultState machine transitions to Sent only after actual
-     *     successful delivery).
-     * assoc_req_frame_mode echoes the AssocRequestFrameMode switch read from the
-     * driver's PLUGPLAY_REGKEY_DRIVER Parameters key at start (0 legacy = the
-     * 0.140 optimistic-empty path; 1 firmware-required; 2 firmware-preferred with
-     * a synthesized fallback). With mode 0 the 0.140 behavior is byte-for-byte
-     * preserved, which the echoed value makes checkable. The connect-attempt
-     * correlation (TransactionId / PortId) is NOT duplicated here -- it is read
-     * from the v67 connect_task_txid (3060) / connect_task_portid (3048), which
-     * already stamp every connect at OID dispatch.
-     */
-    uint32_t assoc_req_frame_mode;         /* 3616: AssocRequestFrameMode echo (0/1/2)    */
+    /* Version 70: association-request body and delivery receipt. */
+    uint32_t assoc_req_frame_mode;         /* 3616: production value 2                    */
     uint32_t assoc_req_frame_source;       /* 3620: 0 none / 1 firmware / 2 synthesized   */
     uint32_t assoc_req_fixed_length;       /* 3624: fixed-field bytes (cap+listen[+curAP]) */
     uint32_t assoc_req_ie_length;          /* 3628: IE bytes in the request body          */
@@ -3668,13 +3630,7 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     int32_t  assoc_result_send_status;     /* 3688: WdiIndicateGenerated status            */
     uint32_t assoc_result_send_count;      /* 3692: ASSOCIATION_RESULT sends THIS connect  */
 
-    /*
-     * Version 71 (0.142.0.0): client-owned NetAdapter media transition,
-     * queue lifecycle, early-EAPOL buffering, and RX ring acceptance receipt.
-     * Mode 0 preserves 0.141. Modes 1-3 start stored media Disconnected and
-     * move it Connected around the successful ASSOCIATION_RESULT, while M4
-     * remains in its proven pre-key position.
-     */
+    /* Version 71: media, queue, EAPOL, and RX-ring telemetry. */
     uint32_t media_transition_mode;        /* 3696: APPLE_BCM_WIFI_MEDIA_MODE_*       */
     uint32_t initial_link_state;           /* 3700: state set before NetAdapterStart  */
     uint32_t current_media_state;          /* 3704: driver's authoritative state      */
@@ -3713,14 +3669,14 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t rx_fragment_end_after;        /* 3848 */
     uint32_t pending_eapol_peak;           /* 3852: max pending FIFO occupancy        */
 
-    /* Version 72 (0.143.0.0): WiFiCx TX-topology experiment. */
-    uint32_t tx_peer_mode;                 /* 3856: demux or sample-like single queue */
+    /* Version 72: single-queue TX topology. */
+    uint32_t tx_peer_mode;                 /* 3856: production value 1             */
     uint32_t peer_add_skipped;             /* 3860: AddPeer intentionally omitted     */
     uint32_t peer_remove_skipped;          /* 3864: RemovePeer intentionally omitted  */
     uint32_t single_queue_connects;        /* 3868: connects completed in mode 1      */
 
     /* Version 73 (0.144.0.0): Native-Wi-Fi frame-format translation. */
-    uint32_t native_wifi_frame_mode;       /* 3872: legacy Ethernet or 802.11 bridge  */
+    uint32_t native_wifi_frame_mode;       /* 3872: production value 1                */
     uint32_t rx_ethernet_to_dot11;         /* 3876: firmware frames wrapped for NDIS  */
     uint32_t rx_native_translate_failed;   /* 3880: invalid/oversized Ethernet input  */
     uint32_t rx_last_native_length;        /* 3884: latest wrapped RX byte length     */
