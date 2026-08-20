@@ -28,6 +28,7 @@ static void
 TestBootPacket(void)
 {
     uint8_t packet[APPLE_SPI_PACKET_SIZE] = { 0 };
+    APPLE_SPI_PACKET_VIEW empty = { 0 };
     APPLE_SPI_PACKET_VIEW view;
 
     packet[0] = APPLE_SPI_PACKET_READ;
@@ -49,6 +50,7 @@ TestBootPacket(void)
     packet[8] ^= 1;
     assert(AppleSpiValidatePacket(packet, &view) ==
            AppleSpiProtocolInvalidPacketCrc);
+    assert(memcmp(&view, &empty, sizeof(view)) == 0);
 }
 
 static void
@@ -175,6 +177,7 @@ static void
 TestMessageRejection(void)
 {
     uint8_t packet[APPLE_SPI_PACKET_SIZE];
+    APPLE_SPI_MESSAGE_VIEW empty = { 0 };
     APPLE_SPI_PACKET_VIEW packetView;
     APPLE_SPI_MESSAGE_VIEW messageView;
 
@@ -188,6 +191,7 @@ TestMessageRejection(void)
     assert(AppleSpiValidateMessage(packetView.Data, packetView.Length,
                                    &messageView) ==
            AppleSpiProtocolInvalidMessageCrc);
+    assert(memcmp(&messageView, &empty, sizeof(messageView)) == 0);
     packet[8] ^= 1;
     packet[14] = 1;
     assert(AppleSpiValidateMessage(packetView.Data, packetView.Length,
@@ -199,6 +203,7 @@ static void
 TestDeviceInfoParsing(void)
 {
     uint8_t payload[40] = { 0 };
+    APPLE_SPI_DEVICE_INFO_VIEW empty = { 0 };
     APPLE_SPI_DEVICE_INFO_VIEW view;
 
     WriteLe16(payload + 4, 3);
@@ -227,12 +232,14 @@ TestDeviceInfoParsing(void)
     WriteLe16(payload + 22, 4);
     assert(AppleSpiParseDeviceInfo(payload, sizeof(payload), &view) ==
            AppleSpiProtocolInvalidPayload);
+    assert(memcmp(&view, &empty, sizeof(view)) == 0);
 }
 
 static void
 TestInterfaceInfoParsing(void)
 {
     uint8_t payload[24] = { 0 };
+    APPLE_SPI_INTERFACE_INFO_VIEW empty = { 0 };
     APPLE_SPI_INTERFACE_INFO_VIEW view;
 
     payload[1] = APPLE_SPI_DEVICE_KEYBOARD;
@@ -254,8 +261,10 @@ TestInterfaceInfoParsing(void)
     assert(view.Name.Length == 8 &&
            memcmp(view.Name.Data, "Keyboard", 8) == 0);
 
+    memset(&view, 0xa5, sizeof(view));
     assert(AppleSpiParseInterfaceInfo(payload, 15, &view) ==
            AppleSpiProtocolInvalidPayload);
+    assert(memcmp(&view, &empty, sizeof(view)) == 0);
 }
 
 int

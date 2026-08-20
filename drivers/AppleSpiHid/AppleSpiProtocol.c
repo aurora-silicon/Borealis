@@ -68,7 +68,10 @@ AppleSpiValidatePacket(
     uint16_t remaining;
     uint16_t expectedCrc;
 
-    if (Packet == NULL || View == NULL)
+    if (View == NULL)
+        return AppleSpiProtocolInvalidArgument;
+    memset(View, 0, sizeof(*View));
+    if (Packet == NULL)
         return AppleSpiProtocolInvalidArgument;
 
     expectedCrc = AppleSpiReadLe16(Packet + APPLE_SPI_PACKET_CRC_OFFSET);
@@ -194,7 +197,10 @@ AppleSpiValidateMessage(
     size_t requiredLength;
     uint16_t expectedCrc;
 
-    if (Message == NULL || View == NULL)
+    if (View == NULL)
+        return AppleSpiProtocolInvalidArgument;
+    memset(View, 0, sizeof(*View));
+    if (Message == NULL)
         return AppleSpiProtocolInvalidArgument;
 
     if (Length < APPLE_SPI_MESSAGE_HEADER_SIZE + APPLE_SPI_MESSAGE_CRC_SIZE)
@@ -251,26 +257,33 @@ AppleSpiParseDeviceInfo(
     APPLE_SPI_DEVICE_INFO_VIEW *View
     )
 {
+    APPLE_SPI_DEVICE_INFO_VIEW parsed = { 0 };
     APPLE_SPI_PROTOCOL_STATUS status;
 
-    if (Payload == NULL || View == NULL)
+    if (View == NULL)
+        return AppleSpiProtocolInvalidArgument;
+    memset(View, 0, sizeof(*View));
+    if (Payload == NULL)
         return AppleSpiProtocolInvalidArgument;
     if (Length < 24)
         return AppleSpiProtocolInvalidPayload;
 
-    memset(View, 0, sizeof(*View));
-    View->NumberOfDevices = AppleSpiReadLe16(Payload + 4);
-    View->VendorId = AppleSpiReadLe16(Payload + 6);
-    View->ProductId = AppleSpiReadLe16(Payload + 8);
-    View->VersionNumber = AppleSpiReadLe16(Payload + 10);
+    parsed.NumberOfDevices = AppleSpiReadLe16(Payload + 4);
+    parsed.VendorId = AppleSpiReadLe16(Payload + 6);
+    parsed.ProductId = AppleSpiReadLe16(Payload + 8);
+    parsed.VersionNumber = AppleSpiReadLe16(Payload + 10);
 
-    status = AppleSpiReadSlice(Payload, Length, 12, &View->Vendor);
+    status = AppleSpiReadSlice(Payload, Length, 12, &parsed.Vendor);
     if (status != AppleSpiProtocolSuccess)
         return status;
-    status = AppleSpiReadSlice(Payload, Length, 16, &View->Product);
+    status = AppleSpiReadSlice(Payload, Length, 16, &parsed.Product);
     if (status != AppleSpiProtocolSuccess)
         return status;
-    return AppleSpiReadSlice(Payload, Length, 20, &View->Serial);
+    status = AppleSpiReadSlice(Payload, Length, 20, &parsed.Serial);
+    if (status != AppleSpiProtocolSuccess)
+        return status;
+    *View = parsed;
+    return AppleSpiProtocolSuccess;
 }
 
 APPLE_SPI_PROTOCOL_STATUS
@@ -280,18 +293,27 @@ AppleSpiParseInterfaceInfo(
     APPLE_SPI_INTERFACE_INFO_VIEW *View
     )
 {
-    if (Payload == NULL || View == NULL)
+    APPLE_SPI_INTERFACE_INFO_VIEW parsed = { 0 };
+    APPLE_SPI_PROTOCOL_STATUS status;
+
+    if (View == NULL)
+        return AppleSpiProtocolInvalidArgument;
+    memset(View, 0, sizeof(*View));
+    if (Payload == NULL)
         return AppleSpiProtocolInvalidArgument;
     if (Length < 16)
         return AppleSpiProtocolInvalidPayload;
 
-    memset(View, 0, sizeof(*View));
-    View->InterfaceNumber = Payload[1];
-    View->CountryCode = Payload[5];
-    View->MaximumInputReportLength = AppleSpiReadLe16(Payload + 6);
-    View->MaximumOutputReportLength = AppleSpiReadLe16(Payload + 8);
-    View->MaximumControlReportLength = AppleSpiReadLe16(Payload + 10);
-    return AppleSpiReadSlice(Payload, Length, 12, &View->Name);
+    parsed.InterfaceNumber = Payload[1];
+    parsed.CountryCode = Payload[5];
+    parsed.MaximumInputReportLength = AppleSpiReadLe16(Payload + 6);
+    parsed.MaximumOutputReportLength = AppleSpiReadLe16(Payload + 8);
+    parsed.MaximumControlReportLength = AppleSpiReadLe16(Payload + 10);
+    status = AppleSpiReadSlice(Payload, Length, 12, &parsed.Name);
+    if (status != AppleSpiProtocolSuccess)
+        return status;
+    *View = parsed;
+    return AppleSpiProtocolSuccess;
 }
 
 APPLE_SPI_PROTOCOL_STATUS
