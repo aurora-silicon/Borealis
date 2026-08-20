@@ -159,17 +159,15 @@ bool ntasi_sio_key_lookup(const uint32_t *keys, uint32_t nkeys, uint32_t needle,
 
 bool ntasi_sio_keyed_len_valid(uint32_t adt_len, uint32_t blobsize)
 {
-    uint32_t record = blobsize + 4u;
-
-    if (record == 0u) /* blobsize == UINT32_MAX - 3 .. UINT32_MAX: nonsensical, reject */
+    if (blobsize > UINT32_MAX - 4u)
         return false;
-
-    /* sio.c:193-197: `if (len % (rule->blobsize + 4) != 0) { ...error... }`. */
-    return (adt_len % record) == 0u;
+    return (adt_len % (blobsize + 4u)) == 0u;
 }
 
 uint32_t ntasi_sio_keyed_record_count(uint32_t adt_len, uint32_t blobsize)
 {
+    if (!ntasi_sio_keyed_len_valid(adt_len, blobsize))
+        return 0u;
     return adt_len / (blobsize + 4u);
 }
 

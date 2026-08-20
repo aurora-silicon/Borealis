@@ -48,13 +48,9 @@ standalone and depends on nothing else.
   (`alloc_mapped_data()` / `mapping_fixup()`, `sio.c:16-51`), including the
   `MERGE_SIO_FWDATA` slack-reuse heuristic m1n1 builds with by default.
 
-**Hardware-gated stubs** (`AppleSio.c`'s `AppleSioEvtPrepareHardware`, all
-marked `NEEDS-HARDWARE` in the source):
+**Hardware-gated work** (`AppleSio.c`'s `AppleSioEvtPrepareHardware`):
 
-- the SIO/RTKit mailbox MMIO physical base and length — no ADT capture is
-  available to identify which ACPI-supplied memory resource (if more than
-  one) is the right one, so nothing beyond a generic resource-list walk and
-  first-region mapping is implemented;
+- the SIO/RTKit mailbox MMIO physical base and length;
 - the RTKit doorbell/status register offsets and boot handshake
   (`apple-rtkit-core` is a separate seam, not yet integrated here);
 - walking the real Apple Device Tree to read the `copy_rules[]` source
@@ -64,11 +60,8 @@ marked `NEEDS-HARDWARE` in the source):
 - actually driving `ntasi_sio_place_fwdata()` / `ntasi_sio_fwparam_encode()`
   over that real ADT data and handing the result to RTKit.
 
-`AppleSioEvtPrepareHardware` therefore always returns
-`STATUS_NOT_IMPLEMENTED` after logging the resources ACPI handed it and
-unmapping anything it mapped. No physical address, register offset, or ADT
-property value beyond what `AppleSioCore.h` already pins from `sio.c` is
-guessed anywhere in this driver.
+`AppleSioEvtPrepareHardware` therefore counts the resources for diagnostics
+and returns `STATUS_NOT_IMPLEMENTED` without mapping an unidentified range.
 
 ## Left to runtime (carried over from the seam's own README, unresolved)
 

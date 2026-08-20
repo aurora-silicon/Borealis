@@ -160,6 +160,10 @@ static void test_key_lookup_and_validation(void)
     check(!ntasi_sio_keyed_len_valid(21u, 16u), "map-range off-by-one length rejected");
     check(ntasi_sio_keyed_record_count(20u, 16u) == 1u, "one 20-byte record at blobsize 16");
     check(ntasi_sio_keyed_record_count(5u * 36u, 32u) == 5u, "five dmashim records");
+    check(ntasi_sio_keyed_record_count(21u, 16u) == 0u, "invalid length has no records");
+    check(!ntasi_sio_keyed_len_valid(0u, UINT32_MAX), "record-size overflow rejected");
+    check(ntasi_sio_keyed_record_count(0u, UINT32_MAX) == 0u,
+          "record-size overflow has no records");
 
     check(ntasi_sio_keyed_len_valid(8u * (8u + 4u), 8u), "device-type full-table length valid");
     check(!ntasi_sio_keyed_len_valid(8u * (8u + 4u) + 1u, 8u), "device-type off-by-one rejected");
