@@ -35,12 +35,20 @@ require("allocation->OpenCount++;" in MEMORY and
         "device->OpenAllocationCount--" in MEMORY,
         "allocation/device open references are not paired")
 
-destroy = MEMORY[MEMORY.index("NTSTATUS AgxwDestroyAllocation"):]
+retire = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwRetireAllocationBackingLocked(") :
+    MEMORY.index("static BOOLEAN AgxwAllocationQuiescentLocked(")
+]
+destroy = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwDestroyAllocationSingle(") :
+    MEMORY.index("NTSTATUS AgxwDestroyAllocation(")
+]
 lock = destroy.index("AgxwMemoryLock(adapter);")
-poison = destroy.index("allocation->Magic = 0;")
-unlock = destroy.index("AgxwMemoryUnlock(adapter);", poison)
+retire_call = destroy.index("AgxwRetireAllocationBackingLocked(adapter, allocation)")
+unlock = destroy.index("AgxwMemoryUnlock(adapter);", retire_call)
 free = destroy.index("ExFreePoolWithTag(allocation", unlock)
-require(lock < poison < unlock < free,
+require("allocation->Magic = 0;" in retire and
+        lock < retire_call < unlock < free,
         "allocation destruction is not atomic against OpenAllocation")
 
 system_branch = DEVICE.index("if (device->SystemDevice)")

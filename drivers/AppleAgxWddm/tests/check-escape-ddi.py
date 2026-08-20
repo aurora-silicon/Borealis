@@ -13,9 +13,9 @@ checks = {
         "ProbeForWrite(" not in ESCAPE,
     "escape dispatches from the validated header snapshot":
         "switch (local.op)" in ESCAPE,
-    "escape guards the dxgkrnl-buffer copy":
+    "escape copies only the dxgkrnl-marshalled buffer without an unwind handler":
         "RtlCopyMemory(&local, header, sizeof(local));" in ESCAPE and
-        "__except (EXCEPTION_EXECUTE_HANDLER)" in ESCAPE,
+        "__except (EXCEPTION_EXECUTE_HANDLER)" not in ESCAPE,
     "GET_PARAMS reads measured adapter state":
         "&Adapter->MeasuredParams" in ESCAPE,
     "GET_PARAMS refuses unmeasured topology":

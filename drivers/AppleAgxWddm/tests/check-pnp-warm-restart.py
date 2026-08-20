@@ -109,13 +109,19 @@ require(finish.index("VmTable.live_count") <
         "old backing is freed before logical-object preflight")
 
 start = function("AgxwStartDevice")
+require(start.index("AgxwClaimStartDeviceMarker()") <
+        start.index("AgxwLoadTunables(adapter)") and
+        "return STATUS_PNP_REBOOT_REQUIRED" in start and
+        "AgxwAllowLiveRestart" not in start,
+        "live restart does not fail before hardware with an explicit reboot contract")
 require(start.index("AgxwFinalizePnpRetainedStop(adapter)") <
         start.index("agxw_hardware_start(&adapter->HardwareState"),
         "new firmware starts before the old lifetime is retired")
-require("retainedRestart = pnpRestart &&" in start and
+require("retainedRestart = FALSE;" in start and
+        "if (!retainedRestart)" in start and
         "agxw_lifecycle_begin_retained_start" in start and
         "AgxwRestartPnpRetainedHardware(adapter)" in start,
-        "FULL PnP restart still depends on destroying live dxgkrnl objects")
+        "FULL PnP restart does not force a fresh firmware/power epoch")
 require("retainedRestart\n                            ? STATUS_SUCCESS\n"
         "                            : AgxwEnableQueueBackend(adapter)" in start,
         "retained restart incorrectly recreates a live queue backend")
@@ -243,10 +249,62 @@ require(start.index("adapter->PnpRetainedStop = FALSE") >
 resume = function("AgxwCompletionResumeDeferred", COMPLETION)
 for token in (
     "LegacySchedulerCount",
+    "PreemptNotificationCount",
     "AcceptedSubmissionCount",
     "AgxwCompletionArmDeferredInternal(Adapter, TRUE)",
     "AgxwCompletionArmHardwarePollInternal(Adapter, TRUE)",
 ):
     require(token in resume, f"completion rollback resume omits {token}")
+
+# Windows does not call ordinary StopDevice after a successful POST-ownership
+# stop.  Both callbacks therefore need the same admission close and a proven
+# zero in-flight count before either one can touch display/firmware state.
+drain = function("AgxwCloseAndDrainSubmissions")
+for token in (
+    "SubmitStopping, 1",
+    "SubmitInFlight, 0, 0",
+    "SubmitDrainRemaining, remaining",
+    "if (remaining != 0)",
+    "SubmitStopping, 0",
+    "return STATUS_DEVICE_BUSY",
+):
+    require(token in drain, f"submit rundown omits {token}")
+require(drain.index("if (remaining != 0)") <
+        drain.index("SubmitStopping, 0") <
+        drain.index("return STATUS_DEVICE_BUSY"),
+        "timed-out submit rundown continues teardown or stays spuriously closed")
+
+stop_ddi = function("AgxwStopDevice")
+require(stop_ddi.index("AgxwCloseAndDrainSubmissions(adapter)") <
+        stop_ddi.index("AgxwStopGpuDevice(adapter)"),
+        "ordinary StopDevice releases hardware before submit rundown")
+require("AgxwReopenSubmissionsAfterReversibleStopFailure(adapter)" in stop_ddi,
+        "reversible ordinary StopDevice failure leaves submissions closed")
+
+post_stop = function("AgxwStopDeviceAndReleasePostDisplayOwnership")
+require(post_stop.index("TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID") <
+        post_stop.index("AgxwCloseAndDrainSubmissions(adapter)") <
+        post_stop.index("AgxwStopGpuDevice(adapter)") <
+        post_stop.index(
+            "AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership"),
+        "POST-ownership stop validates or tears down in the wrong order")
+for token in (
+    "if (!adapter->DisplayStarted ||",
+    "!adapter->Display.PostDisplayOwned",
+    "!adapter->Display.InheritedFallbackActive",
+    "return STATUS_NOT_SUPPORTED",
+    "AgxwReopenSubmissionsAfterReversibleStopFailure(adapter)",
+    "AGXW_LIFECYCLE_BOUNDARY_DISPLAY_RELEASED",
+):
+    require(token in post_stop, f"POST-ownership stop omits {token}")
+require("RtlZeroMemory(DisplayInfo" not in post_stop,
+        "POST-ownership stop reports success with unusable display state")
+
+legacy_submit = function("AgxwSubmitCommand", COMPLETION)
+require(legacy_submit.count("SubmitStopping") >= 2 and
+        "InterlockedIncrement(&adapter->SubmitInFlight)" in legacy_submit and
+        legacy_submit.count(
+            "InterlockedDecrement(&adapter->SubmitInFlight)") >= 2,
+        "legacy scheduler submits do not participate in PnP rundown")
 
 print("pnp-warm-restart: OK")

@@ -162,10 +162,15 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     /* --- engine topology: one node, 3D and compute (CONTRACT.md SS5.3) --- */
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = AGXW_NODE_COUNT;
 
-    /* --- one integrated panel, software cursor, no overlays --- */
-    caps->MaxPointerWidth = 0;
-    caps->MaxPointerHeight = 0;
-    caps->PointerCaps.Value = 0;
+    /* DCP has no MMIO cursor register, but its atomic A408 transaction has a
+     * second usable blend surface. Advertise the color cursor only after the
+     * IOMFB client (and therefore that transaction) is proven live. The
+     * IBOOT one-surface fallback keeps software cursor caps. */
+    if (AppleDisplayLibraryHardwareCursorReady(&Adapter->Display)) {
+        caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
+        caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
+        caps->PointerCaps.Color = 1;
+    }
     caps->MaxOverlays = 1;
     caps->MaxOverlayPlanes = 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */
@@ -190,6 +195,41 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * a flip-model composition target at all and every present arrives as a
      * blt. See the MPO block in AppleAgxWddmDisplay.c for the exact
      * configuration this driver accepts. */
+    /* MEASURED 0.1.590 -> EXPERIMENT 0.1.591: claimed FALSE for now.
+     *
+     * This driver reports DXGKDDI_INTERFACE_VERSION 0x6003 (WDDM 2.1), so
+     * dxgkrnl only reads DRIVER_INITIALIZATION_DATA up to the 2.1 boundary.
+     * The MPO entry points it can see there are
+     * DxgkDdiCheckMultiPlaneOverlaySupport (dispmprt.h:168) and
+     * DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay (:144) -- and this
+     * driver leaves BOTH null, registering only the ...Support2/...Overlay2
+     * (2.2, :190/:193) and ...Support3/...Overlay3 (2.5+, :204/:205) variants
+     * that a 2.1 dxgkrnl never reads.
+     *
+     * So SupportMultiPlaneOverlay = TRUE was the same kind of self-
+     * contradiction this file already documents for SupportDirectFlip: the cap
+     * claims MPO while every MPO handler reachable at the reported DDI version
+     * is null. Measured on 0.1.590 with a live desktop: mpo_check_count 0 (the
+     * 2.1 CheckMultiPlaneOverlaySupport is never called because it is null),
+     * FLIP_PRESENT entry 0 and CDD_PRESENT entry 0 -- no present of ANY kind
+     * reached the driver, from DWM or from a plain D3D11 flip-model app, while
+     * render submission stayed healthy (397 DDI submissions, 11085 scheduler
+     * DPCs) and the source was visible (on 1 / off 0).
+     *
+     * Claiming FALSE removes the contradiction and should make DWM fall back
+     * to a present path this driver does implement. If presents start
+     * arriving, the real fix is to implement the two 2.1 MPO DDIs (or uplift
+     * the reported DDI version so the *2 handlers become reachable) rather
+     * than to leave this FALSE. */
+    /* REVERTED to TRUE in 0.1.592. Setting this FALSE in 0.1.591 was an
+     * experiment to remove a suspected caps contradiction (we report DDI 2.1
+     * but register only the Support2 and Support3 MPO entry points, leaving
+     * the two 2.1 ones
+     * null). MEASURED: it changed NOTHING -- mpo_check_count, FLIP_PRESENT
+     * entry and CDD_PRESENT entry were byte-identical before and after, so the
+     * cap was not the gate. It also correlated with instability (a 0xC8
+     * IRQL_UNEXPECTED_VALUE and a boot that never reached ssh), where 0.1.590
+     * booted reliably. An unjustified change that buys nothing does not stay. */
     caps->SupportMultiPlaneOverlay = TRUE;
     /* WDDM 2.1 additions to this structure.  DxgkDdiSetVidPnSourceAddress
      * programs DCP by MMIO the moment it is called, so an MPO flip really is
@@ -558,6 +598,12 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.magic = AGXW_PAGING_DIAGNOSTICS_MAGIC;
         diagnostics.version = AGXW_PAGING_DIAGNOSTICS_VERSION;
         diagnostics.struct_size = sizeof(diagnostics);
+        /* v88: publish the gate FIRST, so a dump is self-describing before a
+         * reader gets as far as any capture field.  Anything below
+         * AGXW_DIAG_LEVEL_FULL means the submit/render capture arrays in this
+         * blob read AGXW_DIAG_NOT_CAPTURED and were never measured. */
+        diagnostics.diagnostics_level = AgxwDiagnosticsLevel(Adapter);
+        diagnostics.reserved_v88_tail = 0u;
         diagnostics.failure_count = (uint32_t)InterlockedCompareExchange(
             &Adapter->PagingFailureCount, 0, 0);
         diagnostics.failure_status = InterlockedCompareExchange(
@@ -729,6 +775,10 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.display_map_count =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->DisplayScanoutMapCount, 0, 0);
+        diagnostics.display_resync_flip_queued =
+            AgxwDiagRead32(&Adapter->DisplayResyncFlipQueuedCount);
+        diagnostics.display_resync_bail_reason =
+            AgxwDiagRead32(&Adapter->DisplayResyncBailReason);
         diagnostics.vidpn_visibility_on_count =
             AgxwDiagRead32(&Adapter->VidPnVisibilityOnCount);
         diagnostics.vidpn_visibility_off_count =
@@ -1017,6 +1067,143 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.mpo_set_address_count =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->MpoSetAddressCount, 0, 0);
+        /* v89: base-revision MPO reachability plus the scanned pitch. */
+        diagnostics.mpo_check21_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MpoCheck21Count, 0, 0);
+        diagnostics.mpo_set_address21_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->MpoSetAddress21Count, 0, 0);
+        diagnostics.display_scanout_stride =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutLastStride, 0, 0);
+        diagnostics.reserved_v89_tail = 0u;
+        /* v90: flip policy + interrupt-control evidence. */
+        diagnostics.mpo_flip_policy =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->TunableMpoAllowFlip, 0, 0);
+        diagnostics.control_interrupt_last_type =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->ControlInterruptLastType, 0, 0);
+        diagnostics.control_interrupt_last_enable =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->ControlInterruptLastEnable, 0, 0);
+        diagnostics.control_interrupt_refused_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->ControlInterruptRefusedCount, 0, 0);
+        diagnostics.control_interrupt_vsync_disable_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->ControlInterruptVsyncDisableCount, 0, 0);
+        diagnostics.reserved_v90_tail = 0u;
+        /* v91: CDD alias-map failure locus.  The scanout_base_* fields are
+         * filled by AgxwDiagScanoutFullScan (Memory.c) from the retained
+         * reference list itself, under the same lock that guards it. */
+        diagnostics.cdd_alias_map_fail_page =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CddAliasMapFailPage, 0, 0);
+        diagnostics.cdd_alias_map_fail_site =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CddAliasMapFailSite, 0, 0);
+        /* v92: CreateAllocation scanout-candidate census -- the kmd-side
+         * fingerprint of the user-mode surface-export fix. */
+        diagnostics.create_shareable_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CreateShareableCount, 0, 0);
+        diagnostics.create_scanout_candidate_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CreateScanoutCandidateCount, 0, 0);
+        diagnostics.create_scanout_donor_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CreateScanoutDonorCount, 0, 0);
+        diagnostics.create_adopt_content_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CreateAdoptContentCount, 0, 0);
+        diagnostics.create_primary_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CreatePrimaryCount, 0, 0);
+        diagnostics.reserved_v92_tail = 0u;
+        /* v93: the fourth alias-map NULL cause. */
+        diagnostics.alias_map_null_unbound =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AliasMapNullUnbound, 0, 0);
+        diagnostics.reserved_v93_tail = 0u;
+        /* v94: adoption-chain discriminators. */
+        diagnostics.create_scanout_donor_attempts =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CreateScanoutDonorAttemptCount, 0, 0);
+        diagnostics.create_adopt_attempts =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->CreateAdoptAttemptCount, 0, 0);
+        diagnostics.backing_pool_donor_reserve_pages =
+            (uint32_t)AGXW_BACKING_POOL_DONOR_RESERVE_PAGES;
+        diagnostics.backing_pool_spill_reserve_refusals =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->BackingPoolSpillReserveRefusals, 0, 0);
+        {
+            LONG64 reportedPa = InterlockedCompareExchange64(
+                &Adapter->DisplayFlipReportedScanoutPa, 0, 0);
+            diagnostics.flip_reported_pa_low =
+                (uint32_t)(uint64_t)reportedPa;
+            diagnostics.flip_reported_pa_high =
+                (uint32_t)((uint64_t)reportedPa >> 32);
+        }
+        diagnostics.display_scanout_reference_kind =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayScanoutReferenceKind, 0, 0);
+        diagnostics.fullscreen_render_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FullscreenRenderCount, 0, 0);
+        diagnostics.fullscreen_render_generation =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FullscreenRenderGeneration, 0, 0);
+        diagnostics.fullscreen_render_width =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FullscreenRenderWidth, 0, 0);
+        diagnostics.fullscreen_render_height =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FullscreenRenderHeight, 0, 0);
+        diagnostics.fullscreen_render_target_dva_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FullscreenRenderTargetDvaLow, 0, 0);
+        diagnostics.fullscreen_render_target_dva_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FullscreenRenderTargetDvaHigh, 0, 0);
+        diagnostics.fullscreen_render_target_pa_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FullscreenRenderTargetPaLow, 0, 0);
+        diagnostics.fullscreen_render_target_pa_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FullscreenRenderTargetPaHigh, 0, 0);
+        diagnostics.fullscreen_render_target_walk_status =
+            InterlockedCompareExchange(
+                &Adapter->FullscreenRenderTargetWalkStatus, 0, 0);
+        diagnostics.fullscreen_render_event_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->FullscreenRenderEventCount, 0, 0);
+        diagnostics.reserved_v96_render = 0u;
+        RtlCopyMemory(
+            diagnostics.fullscreen_render_events,
+            Adapter->FullscreenRenderEvents,
+            sizeof(diagnostics.fullscreen_render_events));
+        diagnostics.scanout_event_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->ScanoutEventCount, 0, 0);
+        diagnostics.reserved_v96_scanout = 0u;
+        RtlCopyMemory(
+            diagnostics.scanout_events, Adapter->ScanoutEvents,
+            sizeof(diagnostics.scanout_events));
+        diagnostics.scanout_writeback_sample_pages =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->ScanoutWritebackSamplePages, 0, 0);
+        diagnostics.scanout_writeback_nonzero_pages =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->ScanoutWritebackNonzeroPages, 0, 0);
+        diagnostics.scanout_writeback_byte_or =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->ScanoutWritebackByteOr, 0, 0);
+        diagnostics.scanout_writeback_last_page_or =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->ScanoutWritebackLastPageOr, 0, 0);
         diagnostics.mailbox_drain_fail_status =
             InterlockedCompareExchange(
                 &Adapter->MailboxDrainFailStatus, 0, 0);
@@ -1122,6 +1309,46 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             AgxwDiagRead32(&Adapter->QueryEngineStatusCount);
         diagnostics.query_engine_status_last_responsive =
             AgxwDiagRead32(&Adapter->QueryEngineStatusLastResponsive);
+        diagnostics.preempt_immediate_attempts =
+            AgxwDiagRead32(&Adapter->PreemptImmediateAttempts);
+        diagnostics.preempt_immediate_can_acknowledge =
+            AgxwDiagRead32(&Adapter->PreemptImmediateCanAcknowledge);
+        diagnostics.preempt_immediate_irql =
+            AgxwDiagRead32(&Adapter->PreemptImmediateIrql);
+        diagnostics.preempt_immediate_accepted =
+            AgxwDiagRead32(&Adapter->PreemptImmediateAccepted);
+        diagnostics.preempt_immediate_publishing =
+            AgxwDiagRead32(&Adapter->PreemptImmediatePublishing);
+        diagnostics.preempt_immediate_legacy_depth =
+            AgxwDiagRead32(&Adapter->PreemptImmediateLegacyDepth);
+        diagnostics.preempt_immediate_drain_busy =
+            AgxwDiagRead32(&Adapter->PreemptImmediateDrainBusy);
+        diagnostics.preempt_immediate_sync_attempts =
+            AgxwDiagRead32(&Adapter->PreemptImmediateSyncAttempts);
+        diagnostics.preempt_immediate_sync_status =
+            AgxwDiagRead32(&Adapter->PreemptImmediateSyncStatus);
+        diagnostics.preempt_immediate_callback_result =
+            AgxwDiagRead32(&Adapter->PreemptImmediateCallbackResult);
+        diagnostics.preempt_immediate_notified =
+            AgxwDiagRead32(&Adapter->PreemptImmediateNotified);
+        diagnostics.preempt_immediate_pop_failures =
+            AgxwDiagRead32(&Adapter->PreemptImmediatePopFailures);
+        diagnostics.preempt_deferred_attempts =
+            AgxwDiagRead32(&Adapter->PreemptDeferredAttempts);
+        diagnostics.preempt_deferred_can_acknowledge =
+            AgxwDiagRead32(&Adapter->PreemptDeferredCanAcknowledge);
+        diagnostics.preempt_deferred_sync_status =
+            AgxwDiagRead32(&Adapter->PreemptDeferredSyncStatus);
+        diagnostics.preempt_deferred_successes =
+            AgxwDiagRead32(&Adapter->PreemptDeferredSuccesses);
+        diagnostics.completion_post_notify_marked =
+            AgxwDiagRead32(&Adapter->CompletionPostNotifyMarked);
+        diagnostics.completion_post_notify_resume_attempts =
+            AgxwDiagRead32(&Adapter->CompletionPostNotifyResumeAttempts);
+        diagnostics.completion_post_notify_retire_failures =
+            AgxwDiagRead32(&Adapter->CompletionPostNotifyRetireFailures);
+        diagnostics.completion_post_notify_retire_status =
+            AgxwDiagRead32(&Adapter->CompletionPostNotifyRetireStatus);
         diagnostics.legacy_notify_enqueued =
             AgxwDiagRead32(&Adapter->LegacyNotifyEnqueued);
         diagnostics.legacy_notify_refused =

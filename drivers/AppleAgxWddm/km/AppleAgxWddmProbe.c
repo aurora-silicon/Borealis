@@ -419,6 +419,29 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
                                  L"AgxwFrameBufferTestPattern", &value);
     (VOID)InterlockedExchange(&Adapter->TunableFrameBufferTestPattern,
                               (LONG)value);
+    /* SAFE-BY-DEFAULT: absent knob = 0 = the base-revision MPO Check refuses
+     * every plane, so dxgkrnl can consult the flip gate but can never switch
+     * a source to MPO flips.  See the field comment in AppleAgxWddm.h for
+     * why accepting one is unsafe until MPO-typed vsync reporting exists. */
+    value = 0;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwMpoAllowFlip", &value);
+    (VOID)InterlockedExchange(&Adapter->TunableMpoAllowFlip, (LONG)value);
+    /* v91 alias-map failure locus: -1 = "never", because page 0 is a legal
+     * failing index and adapter memory zero-initializes. */
+    (VOID)InterlockedExchange(&Adapter->CddAliasMapFailPage, -1);
+    (VOID)InterlockedExchange(&Adapter->CddAliasMapFailSite, 0);
+    /* Full capture is forensic and opt-in. Missing, malformed, or out-of-range
+     * values resolve to OFF so a clean install cannot accidentally run page
+     * walks, physical reads, registry writes, or trace capture on hot paths. */
+    value = AGXW_DIAG_LEVEL_OFF;
+    if (!AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                AGXW_DIAGNOSTICS_LEVEL_VALUE_NAME, &value) ||
+        value > AGXW_DIAG_LEVEL_FULL) {
+        value = AGXW_DIAG_LEVEL_OFF;
+    }
+    (VOID)InterlockedExchange(&Adapter->TunableDiagnosticsLevel,
+                              (LONG)value);
     (VOID)InterlockedExchange(&Adapter->TunablesLoaded, 1);
 }
 
@@ -861,7 +884,11 @@ VOID AgxwWriteVaInterlockDiagnostics(
 _Use_decl_annotations_
 VOID AgxwVaDiagFlushIfDirty(PAGXW_ADAPTER Adapter)
 {
+    /* This writes roughly forty REG_DWORD values through ZwSetValueKey on
+     * every context create.  It is pure telemetry, so it is gated with the
+     * rest: AgxwDiagnosticsLevel 0 must not open the registry at all. */
     if (Adapter == NULL || Adapter->PhysicalDeviceObject == NULL ||
+        !AgxwDiagnosticsCountersEnabled(Adapter) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL ||
         InterlockedExchange(&Adapter->VaDiagDirty, 0) == 0) {
         return;

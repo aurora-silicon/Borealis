@@ -25,9 +25,9 @@ def function_body(text: str, signature: str, next_signature: str) -> str:
 
 
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 52u" in CONTRACT
-    and "sizeof(struct agxw_paging_diagnostics) == 7896" in CONTRACT,
-    "v34 ABI version/size is not pinned",
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u" in CONTRACT
+    and "sizeof(struct agxw_paging_diagnostics) == 9472" in CONTRACT,
+    "current diagnostics ABI version/size is not pinned",
 )
 require(
     CONTRACT.index("reserved_v29_tail")
@@ -113,7 +113,10 @@ require(
     < generation_publish,
     "sticky generation is not published after the complete v30 record",
 )
-ddi = SUBMIT[SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(") :]
+ddi = SUBMIT[
+    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
+    SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
+]
 require(
     ddi.index("AgxwQueueSubmitTransactionMaterializeLocked(")
     < ddi.index("AgxwSubmitDiagCaptureRenderMaterializedLocked(")

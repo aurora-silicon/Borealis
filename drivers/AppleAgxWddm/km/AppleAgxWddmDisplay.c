@@ -51,7 +51,18 @@
  * position moved, and the only thing this driver's flip does is re-point DCP
  * at the supplied PrimaryAddress.  There is a single full-screen plane whose
  * position cannot vary, so "move" and "flip" are the same operation here. */
-#define AGXW_DISPLAY_FLIP_FLAG_MASK UINT32_C(0x000000e7)
+/* MEASURED 2026-08-19: this mask was derived from the WDK's INLINE HEX COMMENTS
+ * in d3dkmddi.h, which are stale from FlipStereoPreferRight onward (the header
+ * labels both stereo fields 0x10, so every later bit's comment is off by one).
+ * By DECLARATION ORDER the real bit positions are:
+ *   0 ModeChange, 1 FlipImmediate, 2 FlipOnNextVSync, 3 FlipStereo,
+ *   4 FlipStereoTemporaryMono, 5 FlipStereoPreferRight,
+ *   6 SharedPrimaryTransition, 7 IndependentFlipExclusive, 8 MoveFlip.
+ * So MoveFlip is 0x100 and the old 0xe7 rejected it outright, failing any flip
+ * dxgkrnl tagged as a move. Admitting it is safe for the reason above: there is
+ * one full-screen plane whose position cannot vary, so move and flip are the
+ * same operation here. */
+#define AGXW_DISPLAY_FLIP_FLAG_MASK UINT32_C(0x000001e7)
 #define AGXW_DISPLAY_FLIP_DRAIN_ATTEMPTS 200u
 #define AGXW_DISPLAY_FLIP_DRAIN_MS 1
 #define AGXW_DISPLAY_PUBLICATION_CLOSED ((LONG)0x80000000u)
@@ -65,11 +76,45 @@ static const GUID AgxwDisplayGpuInterfaceV3Guid =
     APPLE_DISPLAY_GPU_INTERFACE_V3_GUID_INITIALIZER;
 
 static VOID AgxwDisplayFlipWorker(_In_ PVOID Context);
+static VOID AgxwDisplayResyncWorker(_In_ PVOID Context);
 static VOID AgxwDisplayPresentCompletion(
     _In_opt_ PVOID Context,
     _In_ const struct apple_display_present_completion *Completion);
 static VOID AgxwDisplayVsyncTimerCallback(
     _In_ PEX_TIMER Timer, _In_opt_ PVOID Context);
+static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context);
+
+static VOID AgxwDisplayRecordScanoutEvent(
+    _Inout_ PAGXW_ADAPTER Adapter, uint32_t Phase, ULONG64 Generation,
+    _In_opt_ HANDLE Allocation, PHYSICAL_ADDRESS PrimaryAddress,
+    uint64_t ScanoutPa, uint32_t ReferenceKind)
+{
+    LONG serial;
+    struct agxw_scanout_event *event;
+    uint64_t allocation = (uint64_t)(ULONG_PTR)Allocation;
+
+    serial = InterlockedIncrement(&Adapter->ScanoutEventCount);
+    if (serial <= 0) {
+        (void)InterlockedExchange(&Adapter->ScanoutEventCount, 1);
+        serial = 1;
+    }
+    event = &Adapter->ScanoutEvents[
+        ((uint32_t)serial - 1u) % AGXW_SCANOUT_EVENT_RING_COUNT];
+    event->serial = 0u;
+    event->phase = Phase;
+    event->flip_generation_low = (uint32_t)Generation;
+    event->flip_generation_high = (uint32_t)(Generation >> 32);
+    event->allocation_low = (uint32_t)allocation;
+    event->allocation_high = (uint32_t)(allocation >> 32);
+    event->primary_address_low = (uint32_t)PrimaryAddress.QuadPart;
+    event->primary_address_high =
+        (uint32_t)((uint64_t)PrimaryAddress.QuadPart >> 32);
+    event->scanout_pa_low = (uint32_t)ScanoutPa;
+    event->scanout_pa_high = (uint32_t)(ScanoutPa >> 32);
+    event->reference_kind = ReferenceKind;
+    KeMemoryBarrier();
+    (void)InterlockedExchange((volatile LONG *)&event->serial, serial);
+}
 
 /* Publication is closed across Stop/Remove. The low bits count DIRQL
  * producers that entered before quiesce atomically raised the closed bit. */
@@ -209,6 +254,12 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
     }
     ExInitializeWorkItem(&Adapter->DisplayFlipWorkItem,
                          AgxwDisplayFlipWorker, Adapter);
+    ExInitializeWorkItem(&Adapter->DisplayResyncWorkItem,
+                         AgxwDisplayResyncWorker, Adapter);
+    ExInitializeWorkItem(&Adapter->DisplayVsyncWorkItem,
+                         AgxwDisplayVsyncWorker, Adapter);
+    (VOID)InterlockedExchange(&Adapter->DisplayResyncWorkQueued, 0);
+    (VOID)InterlockedExchange(&Adapter->DisplayVsyncWorkQueued, 0);
     Adapter->DisplayVsyncTimer = NULL;
     ExInitializeRundownProtection(&Adapter->DisplayVsyncRundown);
     (VOID)InterlockedExchange(
@@ -464,6 +515,12 @@ NTSTATUS AgxwStartDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
 OpenPublication:
     (VOID)InterlockedExchange64(
         &Adapter->DisplayFlipDisplayedAddress,
+        Adapter->Display.PostDisplayInfo.PhysicAddress.QuadPart);
+    /* Before the first managed flip, the inherited POST framebuffer address
+     * is the only displayed address available.  Managed completions replace
+     * this with the exact PrimaryAddress supplied by VidMm. */
+    (VOID)InterlockedExchange64(
+        &Adapter->DisplayFlipReportedScanoutPa,
         Adapter->Display.PostDisplayInfo.PhysicAddress.QuadPart);
     (VOID)InterlockedExchange(
         &Adapter->DisplayPowerWakeTransition, 0);
@@ -756,7 +813,6 @@ static BOOLEAN AgxwDisplayNotifyVsyncSynchronized(_In_ PVOID Context)
     }
     notify->Adapter->DxgkInterface.DxgkCbNotifyInterrupt(
         notify->Adapter->DxgkInterface.DeviceHandle, &notify->Data);
-    (void)AgxwCompletionQueueDpc(notify->Adapter);
     notify->Notified = TRUE;
     return TRUE;
 }
@@ -786,37 +842,179 @@ static BOOLEAN AgxwDisplayNotifyVsyncSynchronized(_In_ PVOID Context)
  */
 #define AGXW_DISPLAY_RESYNC_VSYNC_DIVISOR 6u /* ~10 Hz at 60 Hz vsync */
 
-static VOID AgxwDisplayResyncFallbackScanout(PAGXW_ADAPTER Adapter)
+/* OFF. Enabling this livelocked the guest before it ever reached a desktop.
+ *
+ * MEASURED 0.1.589 (the first build where the resync actually ran -- 0.1.588
+ * bailed at reason 4 because DisplayResyncAddress did not exist yet): the
+ * guest never reached ssh and the clock watchdog eventually halted it. Most
+ * CPUs sat in KiIpiWaitForRequestBarrier under KiSweepDcacheBySetWay, reached
+ * from MiCopyPage and MiWaitForInPageComplete, with the rest spinning in
+ * MiSpinForProtoPoolLock under MmQueryVirtualMemory.
+ *
+ * The cause is the work this queues. AgxwDisplayQueueFlipForBlt lands in
+ * AgxwDisplayGetOrMapSurface's cache-hit branch, which calls
+ * AgxwResyncDisplayFallbackBacking -- and that takes AgxwMemoryLock, the
+ * driver's GLOBAL memory lock, and holds it across a 23.7 MB copy. That is
+ * tolerable on an occasional flip cache-hit. At 10 Hz from a system worker
+ * thread it is ~237 MB/s of memcpy under the device-wide lock, starting the
+ * instant vsync and a source address exist -- which is early boot, when MM is
+ * at its busiest. The whole system livelocks.
+ *
+ * Re-enabling this needs a design that does NOT hold AgxwMemoryLock across the
+ * copy and does not re-copy an unchanged 23.7 MB surface at all. Leave it off
+ * until then: with it off the driver boots in ~32 s as 0.1.588 did. */
+#define AGXW_DISPLAY_RESYNC_ENABLED 0
+
+/* The vsync timer runs at DISPATCH_LEVEL and AgxwDisplayQueueFlipForBlt walks
+ * down to AgxwReferenceDisplayAllocation, which takes DeviceLock as a pushlock
+ * and therefore requires APC_LEVEL or below.  Calling it straight from the
+ * timer bugchecked the guest with 0x1E KMODE_EXCEPTION_NOT_HANDLED on the
+ * first two boots that carried it, reproducibly, even on the no-GPU profile
+ * where the display half still runs.  ExQueueWorkItem is callable at
+ * DISPATCH_LEVEL, so hand the work to a PASSIVE worker and keep the timer
+ * doing nothing but arithmetic. */
+/* The address the vsync resync should re-present.  Prefer the one captured
+ * alongside the allocation in DxgkDdiSetVidPnSourceAddress; fall back to the
+ * last address a present actually put on the panel.  Measured on 0.1.588:
+ * with only the fallback available the resync bailed with reason 4 forever,
+ * because DisplayFlipDisplayedAddress is seeded at publication from
+ * Display.PostDisplayInfo.PhysicAddress and thereafter only moved by a present
+ * completion -- and this desktop never presents. */
+static LONG64 AgxwDisplayResyncAddress(_In_ PAGXW_ADAPTER Adapter)
 {
+    LONG64 address = InterlockedCompareExchange64(
+        &Adapter->DisplayResyncAddress, 0, 0);
+    if (address != 0)
+        return address;
+    return InterlockedCompareExchange64(
+        &Adapter->DisplayFlipDisplayedAddress, 0, 0);
+}
+
+static VOID AgxwDisplayResyncWorker(_In_ PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
     HANDLE allocation;
     PHYSICAL_ADDRESS address;
+
+    if (adapter == NULL)
+        return;
+    allocation = (HANDLE)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&adapter->DisplayResyncAllocation, NULL, NULL);
+    address.QuadPart = AgxwDisplayResyncAddress(adapter);
+    if (allocation != NULL && address.QuadPart != 0) {
+        (VOID)InterlockedExchange(&adapter->DisplayResyncBailReason, 0);
+        (VOID)InterlockedIncrement(&adapter->DisplayResyncFlipQueuedCount);
+        (VOID)AgxwDisplayQueueFlipForBlt(adapter, allocation, address);
+    }
+    (VOID)InterlockedExchange(&adapter->DisplayResyncWorkQueued, 0);
+}
+
+static VOID AgxwDisplayResyncFallbackScanout(PAGXW_ADAPTER Adapter)
+{
     LONG64 count;
 
-    if (InterlockedCompareExchange(
-            &Adapter->DisplayScanoutFallbackBacked, 0, 0) == 0)
+    if (!AGXW_DISPLAY_RESYNC_ENABLED) {
+        (VOID)InterlockedExchange(&Adapter->DisplayResyncBailReason, 6);
         return;
+    }
+    if (InterlockedCompareExchange(
+            &Adapter->DisplayScanoutFallbackBacked, 0, 0) == 0) {
+        (VOID)InterlockedExchange(&Adapter->DisplayResyncBailReason, 1);
+        return;
+    }
     count = InterlockedCompareExchange64(
         &Adapter->DisplayVsyncCallbackCount, 0, 0);
     if ((count % (LONG64)AGXW_DISPLAY_RESYNC_VSYNC_DIVISOR) != 0)
         return;
-    allocation = (HANDLE)InterlockedCompareExchangePointer(
-        (PVOID volatile *)&Adapter->DisplayResyncAllocation, NULL, NULL);
-    if (allocation == NULL)
+    if (InterlockedCompareExchangePointer(
+            (PVOID volatile *)&Adapter->DisplayResyncAllocation,
+            NULL, NULL) == NULL) {
+        (VOID)InterlockedExchange(&Adapter->DisplayResyncBailReason, 3);
         return;
-    address.QuadPart = InterlockedCompareExchange64(
-        &Adapter->DisplayFlipDisplayedAddress, 0, 0);
-    if (address.QuadPart == 0)
+    }
+    if (AgxwDisplayResyncAddress(Adapter) == 0) {
+        (VOID)InterlockedExchange(&Adapter->DisplayResyncBailReason, 4);
         return;
-    (VOID)InterlockedIncrement(&Adapter->DisplayResyncFlipQueuedCount);
-    (VOID)AgxwDisplayQueueFlipForBlt(Adapter, allocation, address);
+    }
+    /* One worker outstanding at a time.  A refresh that is still running has
+     * newer contents than the one this tick would have asked for anyway. */
+    if (InterlockedCompareExchange(
+            &Adapter->DisplayResyncWorkQueued, 1, 0) != 0) {
+        (VOID)InterlockedExchange(&Adapter->DisplayResyncBailReason, 5);
+        return;
+    }
+    ExQueueWorkItem(&Adapter->DisplayResyncWorkItem, DelayedWorkQueue);
+}
+
+static BOOLEAN AgxwDisplayVsyncCanNotify(_In_ PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL &&
+        InterlockedCompareExchange(
+            &Adapter->DisplayVsyncEnabled, 0, 0) != 0 &&
+        InterlockedCompareExchange(
+            &Adapter->DisplayFlipPoisoned, 0, 0) == 0 &&
+        Adapter->DisplayStarted && Adapter->Started &&
+        Adapter->DxgkInterfaceSize >= RTL_SIZEOF_THROUGH_FIELD(
+            DXGKRNL_INTERFACE, DxgkCbSynchronizeExecution) &&
+        Adapter->DxgkInterface.DxgkCbSynchronizeExecution != NULL &&
+        Adapter->DxgkInterface.DxgkCbNotifyInterrupt != NULL &&
+        Adapter->DxgkInterface.DxgkCbQueueDpc != NULL;
+}
+
+static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    AGXW_DISPLAY_VSYNC_NOTIFY notify;
+    BOOLEAN callbackResult = FALSE;
+    NTSTATUS synchronizeStatus = STATUS_UNSUCCESSFUL;
+
+    if (adapter == NULL)
+        return;
+
+    if (AgxwDisplayVsyncCanNotify(adapter)) {
+        RtlZeroMemory(&notify, sizeof(notify));
+        notify.Adapter = adapter;
+        notify.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        notify.Data.CrtcVsync.VidPnTargetId =
+            APPLE_DISPLAY_VIDPN_TARGET_ID;
+        /* This must be the exact effective segment address dxgkrnl supplied
+         * for the displayed primary, not the unrelated CPU physical page DCP
+         * uses underneath it.  Primary allocations are placed from the end
+         * of the segment so that cookie cannot be zero. */
+        notify.Data.CrtcVsync.PhysicalAddress.QuadPart =
+            InterlockedCompareExchange64(
+                &adapter->DisplayFlipDisplayedAddress, 0, 0);
+        synchronizeStatus = AgxwSynchronizeDxgkInterrupt(
+            adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, 0u,
+            &callbackResult);
+        if (NT_SUCCESS(synchronizeStatus) && callbackResult &&
+            notify.Notified) {
+            /* DxgkCbQueueDpc is legal at any IRQL, but do not request it
+             * inside the synchronized DIRQL callback.  Two consecutive
+             * 0.1.627 boots failed with ATTEMPTED_SWITCH_FROM_DPC (0xB8):
+             * the original System worker's saved stack contained this
+             * synchronize callback and the return from DxgkCbQueueDpc.
+             * Publishing the interrupt remains serialized at DIRQL; asking
+             * for its matching DPC after SynchronizeExecution has completely
+             * unwound prevents dxgkrnl from trying to dispatch a thread from
+             * inside that raised-IRQL boundary. */
+            (VOID)AgxwCompletionQueueDpc(adapter);
+            (VOID)InterlockedIncrement64(
+                &adapter->DisplayVsyncNotifyCount);
+        }
+    }
+
+    (VOID)InterlockedExchange(&adapter->DisplayVsyncWorkQueued, 0);
+    /* The timer transferred this rundown reference when it queued us.  This
+     * release is the callback's final adapter access: RemoveDevice may free
+     * the adapter as soon as the rundown count reaches zero. */
+    ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
 }
 
 static VOID AgxwDisplayVsyncTimerCallback(
     _In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
-    AGXW_DISPLAY_VSYNC_NOTIFY notify;
-    BOOLEAN callbackResult = FALSE;
 
     AGXW_UNUSED(Timer);
     if (adapter == NULL ||
@@ -825,35 +1023,17 @@ static VOID AgxwDisplayVsyncTimerCallback(
     }
     (VOID)InterlockedIncrement64(&adapter->DisplayVsyncCallbackCount);
     AgxwDisplayResyncFallbackScanout(adapter);
-    if (InterlockedCompareExchange(
-            &adapter->DisplayVsyncEnabled, 0, 0) == 0 ||
+    if (!AgxwDisplayVsyncCanNotify(adapter) ||
         InterlockedCompareExchange(
-            &adapter->DisplayFlipPoisoned, 0, 0) != 0 ||
-        !adapter->DisplayStarted || !adapter->Started ||
-        adapter->DxgkInterfaceSize < RTL_SIZEOF_THROUGH_FIELD(
-            DXGKRNL_INTERFACE, DxgkCbSynchronizeExecution) ||
-        adapter->DxgkInterface.DxgkCbSynchronizeExecution == NULL ||
-        adapter->DxgkInterface.DxgkCbNotifyInterrupt == NULL ||
-        adapter->DxgkInterface.DxgkCbQueueDpc == NULL) {
+            &adapter->DisplayVsyncWorkQueued, 1, 0) != 0) {
         ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
         return;
     }
-    RtlZeroMemory(&notify, sizeof(notify));
-    notify.Adapter = adapter;
-    notify.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-    notify.Data.CrtcVsync.VidPnTargetId =
-        APPLE_DISPLAY_VIDPN_TARGET_ID;
-    notify.Data.CrtcVsync.PhysicalAddress.QuadPart =
-        InterlockedCompareExchange64(
-            &adapter->DisplayFlipDisplayedAddress, 0, 0);
-    (VOID)adapter->DxgkInterface.DxgkCbSynchronizeExecution(
-        adapter->DxgkInterface.DeviceHandle,
-        AgxwDisplayNotifyVsyncSynchronized, &notify, 0u,
-        &callbackResult);
-    if (notify.Notified) {
-        (VOID)InterlockedIncrement64(&adapter->DisplayVsyncNotifyCount);
-    }
-    ExReleaseRundownProtection(&adapter->DisplayVsyncRundown);
+
+    /* Never enter dxgkrnl's interrupt-synchronization boundary from this
+     * timer DPC.  The PASSIVE worker owns both that operation and the rundown
+     * reference acquired above; coalescing means at most one worker exists. */
+    ExQueueWorkItem(&adapter->DisplayVsyncWorkItem, CriticalWorkQueue);
 }
 
 _Use_decl_annotations_
@@ -863,6 +1043,26 @@ NTSTATUS AgxwControlDisplayVsync(
 {
     LONG period100ns;
     ULONG suppress = 0;
+
+    /* Evidence first, decisions second: the synthesized CRTC_VSYNC timer is
+     * this adapter's ONLY interrupt-shaped display event, so a boot that goes
+     * globally quiet must be able to show, from its dump alone, whether
+     * dxgkrnl disarmed it (VsyncDisableCount) or asked for a type this driver
+     * refuses (RefusedCount + LastType -- CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY
+     * being the expected offender once any MPO plane is accepted).  Cheap
+     * interlocked scalars; DxgkDdiControlInterrupt runs at DISPATCH_LEVEL. */
+    if (Adapter != NULL) {
+        (VOID)InterlockedExchange(
+            &Adapter->ControlInterruptLastType, (LONG)InterruptType);
+        (VOID)InterlockedExchange(
+            &Adapter->ControlInterruptLastEnable,
+            EnableInterrupt ? 1 : 0);
+        if (!EnableInterrupt &&
+            InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+            (VOID)InterlockedIncrement(
+                &Adapter->ControlInterruptVsyncDisableCount);
+        }
+    }
 
     /*
      * Stability experiment knob: AgxwSuppressVsync=1 refuses to arm the VSync
@@ -906,6 +1106,10 @@ NTSTATUS AgxwControlDisplayVsync(
 
     if (Adapter == NULL ||
         InterruptType != DXGK_INTERRUPT_CRTC_VSYNC) {
+        if (Adapter != NULL) {
+            (VOID)InterlockedIncrement(
+                &Adapter->ControlInterruptRefusedCount);
+        }
         return STATUS_NOT_IMPLEMENTED;
     }
     if (EnableInterrupt) {
@@ -1205,6 +1409,14 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
             surface->Allocation == View->Allocation &&
             surface->PrimaryAddress.QuadPart == PrimaryAddress.QuadPart) {
             surface->LastUseGeneration = Generation;
+            (VOID)InterlockedExchange(
+                &Adapter->DisplayScanoutFallbackBacked,
+                surface->FallbackBacked ? 1 : 0);
+            (VOID)InterlockedExchange(
+                &Adapter->DisplayScanoutReferenceKind,
+                surface->PhysicalReferenceCount != 0u
+                    ? surface->PhysicalReferences[0].Fallback
+                    : AGXW_DISPLAY_REFERENCE_APERTURE);
             /* A cache hit skips MapScanout, which is the point -- but a
              * fallback-backed surface is scanned out of driver-owned pages
              * that only got the primary's contents at map time.  Without this
@@ -1224,6 +1436,12 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
                 }
             }
             *SurfaceOut = surface;
+            /* The vsync resync needs an allocation handle it can re-present.
+             * Capture it wherever a surface is actually resolved rather than
+             * only on the flip-completion path, which may not run. */
+            (VOID)InterlockedExchangePointer(
+                (PVOID volatile *)&Adapter->DisplayResyncAllocation,
+                surface->Allocation);
             return AgxwDisplayGetOrMapResult(
                 Adapter, STATUS_SUCCESS,
                 AGXW_DISPLAY_GET_OR_MAP_STAGE_CACHE_HIT);
@@ -1254,14 +1472,24 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
     }
     surface->PhysicalReferenceCount = reference_count;
     surface->FallbackBacked = FALSE;
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayScanoutReferenceKind,
+        reference_count != 0u
+            ? surface->PhysicalReferences[0].Fallback
+            : AGXW_DISPLAY_REFERENCE_APERTURE);
     for (index = 0u; index < reference_count; index++) {
         surface->PhysicalPages[index] =
             surface->PhysicalReferences[index].PhysicalAddress;
-        if (surface->PhysicalReferences[index].Fallback != 0u) {
+        if (surface->PhysicalReferences[index].Fallback ==
+                AGXW_DISPLAY_REFERENCE_FALLBACK) {
             surface->FallbackBacked = TRUE;
             (VOID)InterlockedExchange(
                 &Adapter->DisplayScanoutFallbackBacked, 1);
         }
+    }
+    if (!surface->FallbackBacked) {
+        (VOID)InterlockedExchange(
+            &Adapter->DisplayScanoutFallbackBacked, 0);
     }
     (VOID)AgxwDisplayGetOrMapResult(
         Adapter, STATUS_PENDING,
@@ -1302,6 +1530,14 @@ static NTSTATUS AgxwDisplayGetOrMapSurface(
             Adapter, status, AGXW_DISPLAY_GET_OR_MAP_STAGE_MAP_SCANOUT);
     }
     (VOID)InterlockedIncrement(&Adapter->DisplayScanoutMapCount);
+    /* The pitch DCP is now actually scanning.  Cheap scalar latch so a dump
+     * can compare it against the tight width*4 pitch the adopted-scanout
+     * contract requires without instrumenting the display transport. */
+    if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+        (VOID)InterlockedExchange(
+            &Adapter->DisplayScanoutLastStride,
+            (LONG)Adapter->DisplayScanoutCaps.stride);
+    }
     *SurfaceOut = surface;
     return AgxwDisplayGetOrMapResult(
         Adapter, STATUS_SUCCESS, AGXW_DISPLAY_GET_OR_MAP_STAGE_COMPLETE);
@@ -1353,6 +1589,9 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
             (VOID)InterlockedExchange64(
                 &Adapter->DisplayFlipDisplayedAddress,
                 Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
+            (VOID)InterlockedExchange64(
+                &Adapter->DisplayFlipReportedScanoutPa,
+                Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
         }
         (VOID)InterlockedExchange(
             &Adapter->DisplayPendingPresent.InUse, 0);
@@ -1360,50 +1599,22 @@ static BOOLEAN AgxwDisplayDrainOneCompletion(_Inout_ PAGXW_ADAPTER Adapter)
                       sizeof(Adapter->DisplayPendingPresent));
     } else if (slot->Completion.status ==
                APPLE_DISPLAY_PRESENT_ABANDONED) {
-        AGXW_DISPLAY_ALLOCATION_VIEW compatibilityView;
-        NTSTATUS compatibilityStatus;
-
         (VOID)InterlockedIncrement(
             &Adapter->DisplayScanoutCompletionCount);
         (VOID)InterlockedIncrement(
             &Adapter->DisplayScanoutCompletionAbandonedCount);
-        /* A408 rejection is definitive: firmware will never produce D589 for
-         * this swap.  SetAddress nevertheless already returned SUCCESS, so
-         * finish that exact accepted generation through the inherited
-         * framebuffer while the pending surface still retains the allocation
-         * reference.  Do not synthesize a display-protocol completion; only
-         * the successful bounded copy may advance the logical CRTC. */
-        RtlZeroMemory(&compatibilityView, sizeof(compatibilityView));
         /* There is no CPU fallback any more.  Finishing a firmware-rejected
          * swap by hand meant writing a full frame into the inherited
          * framebuffer while DCP scanned something else, which advanced the
          * logical CRTC on a frame the panel never showed.  A rejected swap is
          * a failed swap; report it as one. */
-        compatibilityStatus = STATUS_INVALID_DEVICE_STATE;
         (VOID)InterlockedIncrement(&Adapter->DisplayCompatCopySkippedCount);
-        if (NT_SUCCESS(compatibilityStatus)) {
-            LONG64 completedGeneration = InterlockedCompareExchange64(
-                &Adapter->DisplayFlipCompletedGeneration, 0, 0);
-
-            if ((LONG64)Adapter->DisplayPendingPresent.Generation >
-                completedGeneration) {
-                (VOID)InterlockedExchange64(
-                    &Adapter->DisplayFlipCompletedGeneration,
-                    (LONG64)Adapter->DisplayPendingPresent.Generation);
-                (VOID)InterlockedExchange64(
-                    &Adapter->DisplayFlipDisplayedAddress,
-                    Adapter->DisplayPendingPresent.PrimaryAddress.QuadPart);
-            }
-            (VOID)InterlockedExchange(
-                &Adapter->DisplayFlipLastStatus, (LONG)STATUS_SUCCESS);
-        } else {
-            (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
-            (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
-                                      (LONG)AGXW_FLIP_POISON_INCOMPAT);
-            (VOID)InterlockedExchange(
-                &Adapter->DisplayFlipLastStatus,
-                (LONG)compatibilityStatus);
-        }
+        (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisoned, 1);
+        (VOID)InterlockedExchange(&Adapter->DisplayFlipPoisonReason,
+                                  (LONG)AGXW_FLIP_POISON_INCOMPAT);
+        (VOID)InterlockedExchange(
+            &Adapter->DisplayFlipLastStatus,
+            (LONG)STATUS_INVALID_DEVICE_STATE);
         (VOID)InterlockedExchange(
             &Adapter->DisplayPendingPresent.InUse, 0);
         RtlZeroMemory(&Adapter->DisplayPendingPresent,
@@ -1525,6 +1736,7 @@ static BOOLEAN AgxwDisplayDeferOccludedFlip(
 static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)Context;
+    HANDLE gpu_write_blocked_allocation = NULL;
 
     if (adapter == NULL) {
         return;
@@ -1557,6 +1769,24 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         view = slot->View;
         address = slot->PrimaryAddress;
         generation = slot->Generation;
+
+        /* Triton renders through a nested Honeykrisp runtime device, while
+         * DXGI queues Present through the outer runtime device. A CPU fence
+         * between those devices is neither required nor reliable: the KMD
+         * already owns the exact backing-page write lifetime. Leave the slot
+         * READY until completion clears gpu_dirty, then let the completion
+         * path wake this worker. */
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        if (AgxwDisplayAllocationGpuWritePendingLocked(
+                adapter, view.Allocation)) {
+            gpu_write_blocked_allocation = view.Allocation;
+        }
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        if (gpu_write_blocked_allocation != NULL)
+            break;
+
         (VOID)InterlockedExchange64(
             &adapter->DisplayFlipDequeuedGeneration, (LONG64)generation);
 
@@ -1576,6 +1806,21 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
             status = AgxwDisplayGetOrMapSurface(
                 adapter, &view, address, generation, &surface);
             if (NT_SUCCESS(status)) {
+                uint64_t scanout_pa =
+                    (surface != NULL && surface->PhysicalPages != NULL &&
+                     surface->PhysicalReferenceCount != 0u)
+                        ? surface->PhysicalPages[0]
+                        : 0u;
+                uint32_t reference_kind =
+                    (surface != NULL &&
+                     surface->PhysicalReferenceCount != 0u)
+                        ? surface->PhysicalReferences[0].Fallback
+                        : AGXW_DISPLAY_REFERENCE_APERTURE;
+
+                AgxwDisplayRecordScanoutEvent(
+                    adapter, AGXW_SCANOUT_EVENT_PRESENTED, generation,
+                    surface != NULL ? surface->Allocation : NULL, address,
+                    scanout_pa, reference_kind);
                 (VOID)InterlockedIncrement(
                     &adapter->DisplayScanoutPresentAttemptCount);
                 status = adapter->DisplayScanoutInterface.PresentScanout(
@@ -1591,6 +1836,15 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                     adapter->DisplayPendingPresent.SwapId = swap_id;
                     adapter->DisplayPendingPresent.Surface = surface;
                     adapter->DisplayPendingPresent.PrimaryAddress = address;
+                    /* The physical base DCP is actually scanning for this
+                     * present -- what dxgkrnl must be handed at vsync to
+                     * retire the flip.  Captured by value here. */
+                    adapter->DisplayPendingScanoutBasePa =
+                        (surface != NULL &&
+                         surface->PhysicalPages != NULL &&
+                         surface->PhysicalReferenceCount != 0u)
+                            ? surface->PhysicalPages[0]
+                            : 0u;
                     adapter->DisplayPendingPresent.Generation = generation;
                     KeMemoryBarrier();
                     (VOID)InterlockedExchange(
@@ -1623,16 +1877,31 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                         (VOID)InterlockedExchange64(
                             &adapter->DisplayFlipDisplayedAddress,
                             address.QuadPart);
+                        (VOID)InterlockedExchange64(
+                            &adapter->DisplayFlipReportedScanoutPa,
+                            address.QuadPart);
                         /* Remember what is on the panel so the vsync resync
                          * can re-present the same allocation without walking
-                         * the surface cache at DISPATCH_LEVEL. */
-                        (VOID)InterlockedExchangePointer(
-                            (PVOID volatile *)
-                                &adapter->DisplayResyncAllocation,
-                            adapter->DisplayPendingPresent.Surface != NULL
-                                ? adapter->DisplayPendingPresent.Surface
-                                      ->Allocation
-                                : NULL);
+                         * the surface cache at DISPATCH_LEVEL.
+                         *
+                         * Never store NULL here.  This used to write the
+                         * pending surface unconditionally, so a completion
+                         * that arrived with no pending surface CLEARED a
+                         * handle the other capture sites had already taken --
+                         * and nothing put it back, because the cache-hit
+                         * capture only runs when a present arrives and the
+                         * resync exists precisely because presents never
+                         * arrive.  Measured on 0.1.587 as DISPLAY_RESYNC
+                         * queued=0 bail=3 (no allocation captured) while
+                         * SCANOUT_BACKING reported fallback_backed=1 and
+                         * FLIP_ALLOC 3024x1964 was captured. */
+                        if (adapter->DisplayPendingPresent.Surface != NULL) {
+                            (VOID)InterlockedExchangePointer(
+                                (PVOID volatile *)
+                                    &adapter->DisplayResyncAllocation,
+                                adapter->DisplayPendingPresent.Surface
+                                    ->Allocation);
+                        }
                         (VOID)InterlockedExchange(
                             &adapter->DisplayPendingPresent.InUse, 0);
                         RtlZeroMemory(&adapter->DisplayPendingPresent,
@@ -1705,7 +1974,24 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
     KeMemoryBarrier();
     /* Close the producer race around WorkQueued: a SetAddress/DPC that
      * published while this worker was active could not queue another item. */
-    AgxwQueueDisplayFlipWorker(adapter);
+    if (gpu_write_blocked_allocation != NULL) {
+        BOOLEAN still_pending;
+
+        /* Completion can race the WorkQueued clear: if it finalized before
+         * the clear, its wake observed this worker as active. Recheck after
+         * publication so either this side or the completion side queues the
+         * now-runnable flip, with no polling loop while the write is live. */
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        still_pending = AgxwDisplayAllocationGpuWritePendingLocked(
+            adapter, gpu_write_blocked_allocation);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
+        if (!still_pending)
+            AgxwQueueDisplayFlipWorker(adapter);
+    } else {
+        AgxwQueueDisplayFlipWorker(adapter);
+    }
 }
 
 VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
@@ -1976,29 +2262,37 @@ static VOID AgxwTraceSetAddressEntry(
                                   &Adapter->DisplayFlipPoisoned, 0, 0) != 0 ? 1 : 0);
     (VOID)InterlockedExchange(
         &Adapter->SetAddressTrace.SetAddressAllocationReferenced, 0);
-    {
-        ULONG width = 0u, height = 0u, format = 0u, shadow_pages = 0u;
-        ULONG64 size = 0u;
+    (VOID)InterlockedExchange(&Adapter->FlipAllocWidth, 0);
+    (VOID)InterlockedExchange(&Adapter->FlipAllocHeight, 0);
+    (VOID)InterlockedExchange(&Adapter->FlipAllocFormat, 0);
+    (VOID)InterlockedExchange(&Adapter->FlipAllocSizeLow, 0);
+    (VOID)InterlockedExchange(&Adapter->FlipAllocSizeHigh, 0);
+    (VOID)InterlockedExchange(&Adapter->FlipAllocShadowPages, 0);
+}
 
-        AgxwAllocationIdentity(
-            Adapter, Args != NULL ? Args->hAllocation : NULL,
-            &width, &height, &format, &size, &shadow_pages);
-        (VOID)InterlockedExchange(
-            &Adapter->FlipAllocWidth, (LONG)width);
-        (VOID)InterlockedExchange(
-            &Adapter->FlipAllocHeight, (LONG)height);
-        (VOID)InterlockedExchange(
-            &Adapter->FlipAllocFormat, (LONG)format);
-        (VOID)InterlockedExchange(
-            &Adapter->FlipAllocSizeLow,
-            (LONG)(UINT32)size);
-        (VOID)InterlockedExchange(
-            &Adapter->FlipAllocSizeHigh,
-            (LONG)(UINT32)(size >> 32));
-        (VOID)InterlockedExchange(
-            &Adapter->FlipAllocShadowPages,
-            (LONG)shadow_pages);
-    }
+/* SetVidPnSourceAddress is callable at DISPATCH_LEVEL.  Its diagnostics must
+ * never acquire DeviceLock: a contended executive pushlock waits and bugchecks
+ * 0xB8 from dxgkrnl's DPC.  AgxwReferenceDisplayAllocation has already taken a
+ * lock-free interlocked lifetime reference and copied this immutable shape, so
+ * publish that same accepted view instead of looking the handle up again. */
+static VOID AgxwTraceSetAddressAllocationView(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_DISPLAY_ALLOCATION_VIEW *View)
+{
+    if (Adapter == NULL || View == NULL)
+        return;
+    (VOID)InterlockedExchange(
+        &Adapter->FlipAllocWidth, (LONG)View->Width);
+    (VOID)InterlockedExchange(
+        &Adapter->FlipAllocHeight, (LONG)View->Height);
+    (VOID)InterlockedExchange(
+        &Adapter->FlipAllocFormat, (LONG)View->Format);
+    (VOID)InterlockedExchange(
+        &Adapter->FlipAllocSizeLow, (LONG)(UINT32)View->Size);
+    (VOID)InterlockedExchange(
+        &Adapter->FlipAllocSizeHigh, (LONG)(UINT32)(View->Size >> 32));
+    (VOID)InterlockedExchange(
+        &Adapter->FlipAllocShadowPages, (LONG)View->ShadowPageCount);
 }
 
 static NTSTATUS AgxwTraceSetAddressResult(
@@ -2410,6 +2704,147 @@ NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay2(
     return AgxwSetVidPnSourceAddress(hAdapter, &legacy);
 }
 
+/* BASE (WDDM 2.1-visible) revision of the MPO pair.
+ *
+ * This driver reports DXGKDDI_INTERFACE_VERSION 0x6003 and
+ * SupportMultiPlaneOverlay = TRUE, but registered only the *2 and *3 DDI
+ * revisions -- and MEASURED (0.1.590, live desktop): mpo_check_count stayed 0,
+ * meaning NO MPO revision was ever consulted, while every DWM present arrived
+ * as a CDD blt (CDD_PRESENT blt=N, FLIP_PRESENT entry=0).  The two slots a
+ * 0x6003 DRIVER_INITIALIZATION_DATA exposes below those revisions --
+ * DxgkDdiCheckMultiPlaneOverlaySupport and
+ * DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay -- were left NULL, so the
+ * adapter claimed MPO while every MPO entry point reachable at the reported
+ * DDI version was absent.  Registering the base pair removes that
+ * contradiction in the direction the cap already points.
+ *
+ * Policy matches the rev-2/rev-3 wrappers: exactly one full-screen, unrotated,
+ * unstretched, opaque RGB plane, translated onto the one scanout mechanism
+ * this driver has (the legacy SetVidPnSourceAddress flip queue).  WDDM 2.1
+ * has no GetMultiPlaneOverlayCaps, so this Check IS the entire policy gate:
+ * anything the DCP retarget path cannot honour is refused here, which
+ * degrades to the blt path DWM uses today rather than to a wrong picture.
+ * MpoCheckLastReject: 1=shape, 3=wrong source/target, 4=flip-or-rotation,
+ * 5=not the full mode / stretched, 6=video-format/stereo/YCbCr/blend. */
+NTSTATUS AgxwCheckMultiPlaneOverlaySupport(
+    const HANDLE hAdapter,
+    DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT *Check)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    const DXGK_CHECK_MULTIPLANE_OVERLAY_SUPPORT_PLANE *plane;
+    const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES *attributes;
+    LONG mode_width;
+    LONG mode_height;
+
+    if (adapter == NULL || Check == NULL)
+        return STATUS_INVALID_PARAMETER;
+    Check->Supported = FALSE;
+    RtlZeroMemory(&Check->ReturnInfo, sizeof(Check->ReturnInfo));
+    (VOID)InterlockedIncrement(&adapter->MpoCheckCount);
+    if (AgxwDiagnosticsCountersEnabled(adapter))
+        (VOID)InterlockedIncrement(&adapter->MpoCheck21Count);
+    /* SAFE-BY-DEFAULT policy gate (AgxwMpoAllowFlip, default 0): refuse every
+     * plane while the knob is off.  MEASURED 0.1.599, the first build where
+     * this gate became reachable: the guest booted, ran, then went globally
+     * idle -- all 10 CPUs in HalProcessorIdle with no bugcheck -- consistent
+     * with dxgkrnl switching the source to MPO flips this driver can never
+     * complete: vsync here is a synthesized timer that reports only plain
+     * CRTC_VSYNC (never ..._WITH_MULTIPLANE_OVERLAY), and ControlInterrupt
+     * refuses the MPO vsync type while ControlInterrupt(CRTC_VSYNC, FALSE)
+     * cancels the only timer.  An accepted plane therefore promises a flip
+     * completion that cannot be delivered.  Refusing keeps DWM on the blt
+     * path (today's behaviour) while mpo_check21_count still measures whether
+     * the gate is consulted at all.  reject=7 means "reachable, policy
+     * closed" -- distinct from every capability refusal below.  Do not set
+     * the knob to 1 before MPO-typed vsync reporting exists. */
+    if (InterlockedCompareExchange(
+            &adapter->TunableMpoAllowFlip, 0, 0) == 0) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 7);
+        return STATUS_SUCCESS;
+    }
+    if (Check->PlaneCount != 1u || Check->pPlanes == NULL) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 1);
+        return STATUS_SUCCESS;
+    }
+    plane = &Check->pPlanes[0];
+    if (plane->VidPnSourceId != APPLE_DISPLAY_VIDPN_SOURCE_ID) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 3);
+        return STATUS_SUCCESS;
+    }
+    attributes = &plane->PlaneAttributes;
+    /* DCP retargets which allocation the panel reads; it does not mirror,
+     * rotate, scale, deinterlace or blend. */
+    if (attributes->Flags.Value != 0u ||
+        attributes->Rotation != D3DDDI_ROTATION_IDENTITY) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 4);
+        return STATUS_SUCCESS;
+    }
+    mode_width = (LONG)adapter->DisplayScanoutCaps.width;
+    mode_height = (LONG)adapter->DisplayScanoutCaps.height;
+    if (mode_width == 0 || mode_height == 0 ||
+        attributes->SrcRect.left != 0 || attributes->SrcRect.top != 0 ||
+        attributes->SrcRect.right != mode_width ||
+        attributes->SrcRect.bottom != mode_height ||
+        attributes->DstRect.left != 0 || attributes->DstRect.top != 0 ||
+        attributes->DstRect.right != mode_width ||
+        attributes->DstRect.bottom != mode_height) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 5);
+        return STATUS_SUCCESS;
+    }
+    if (attributes->VideoFrameFormat !=
+            DXGK_MULTIPLANE_OVERLAY_VIDEO_FRAME_FORMAT_PROGRESSIVE ||
+        attributes->YCbCrFlags.Value != 0u ||
+        attributes->StereoFormat !=
+            DXGK_MULTIPLANE_OVERLAY_STEREO_FORMAT_MONO ||
+        attributes->Blend.Value != 0u) {
+        (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 6);
+        return STATUS_SUCCESS;
+    }
+    Check->Supported = TRUE;
+    (VOID)InterlockedExchange(&adapter->MpoCheckLastReject, 0);
+    (VOID)InterlockedIncrement(&adapter->MpoCheckSupportedCount);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS AgxwSetVidPnSourceAddressWithMultiPlaneOverlay(
+    const HANDLE hAdapter,
+    const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY *Args)
+{
+    PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    const DXGK_MULTIPLANE_OVERLAY_PLANE *plane;
+    DXGKARG_SETVIDPNSOURCEADDRESS legacy;
+
+    if (adapter == NULL || Args == NULL)
+        return STATUS_INVALID_PARAMETER;
+    (VOID)InterlockedIncrement(&adapter->MpoSetAddressCount);
+    if (AgxwDiagnosticsCountersEnabled(adapter))
+        (VOID)InterlockedIncrement(&adapter->MpoSetAddress21Count);
+    if (Args->PlaneCount != 1u || Args->pPlanes == NULL)
+        return STATUS_INVALID_PARAMETER;
+    plane = &Args->pPlanes[0];
+    /* A plane-off request must never fail: this DDI is on the present path
+     * and a refusal here is a failed present dxgkrnl has no recovery for.
+     * There is nothing to program either -- DCP keeps scanning the last
+     * address and SetVidPnSourceVisibility(FALSE) is the blanking contract.
+     * Succeed without touching the flip queue. */
+    if (!plane->Enabled)
+        return STATUS_SUCCESS;
+    if (plane->hAllocation == NULL)
+        return STATUS_INVALID_PARAMETER;
+    /* Same translation as the *2 wrapper: an MPO plane names an allocation
+     * and the address the panel should read, which is exactly the legacy
+     * DDI's contract, so every fix to the flip queue, occlusion deferral and
+     * DCP handshake applies to this entry point automatically. */
+    RtlZeroMemory(&legacy, sizeof(legacy));
+    legacy.VidPnSourceId = Args->VidPnSourceId;
+    legacy.PrimaryAddress = plane->AllocationAddress;
+    legacy.hAllocation = plane->hAllocation;
+    legacy.PrimarySegment = plane->AllocationSegment;
+    legacy.Duration = Args->Duration;
+    legacy.Flags = Args->Flags;
+    return AgxwSetVidPnSourceAddress(hAdapter, &legacy);
+}
+
 NTSTATUS AgxwSetVidPnSourceAddress(
     const HANDLE hAdapter,
     const DXGKARG_SETVIDPNSOURCEADDRESS *Args)
@@ -2478,6 +2913,19 @@ NTSTATUS AgxwSetVidPnSourceAddress(
     }
     (VOID)InterlockedExchange(
         &adapter->SetAddressTrace.SetAddressAllocationReferenced, 1);
+    AgxwTraceSetAddressAllocationView(adapter, &view);
+    /* Capture the primary here too, not only on the present and completion
+     * paths.  dxgkrnl programs the source address even for a desktop that
+     * never presents, so for the case the vsync resync was written to rescue
+     * -- source visible, DxgkDdiPresent never entered -- this is the only
+     * capture that ever runs.  AgxwDisplayQueueFlipForBlt re-references the
+     * handle before use, so a handle that has since been destroyed is
+     * refused rather than dereferenced. */
+    (VOID)InterlockedExchangePointer(
+        (PVOID volatile *)&adapter->DisplayResyncAllocation,
+        Args->hAllocation);
+    (VOID)InterlockedExchange64(
+        &adapter->DisplayResyncAddress, Args->PrimaryAddress.QuadPart);
     generation = InterlockedIncrement64(&adapter->DisplayFlipGeneration);
     if (generation <= 0) {
         (VOID)InterlockedExchange64(
@@ -2487,6 +2935,10 @@ NTSTATUS AgxwSetVidPnSourceAddress(
     slot->View = view;
     slot->PrimaryAddress = Args->PrimaryAddress;
     slot->Generation = (ULONG64)generation;
+    AgxwDisplayRecordScanoutEvent(
+        adapter, AGXW_SCANOUT_EVENT_QUEUED, (ULONG64)generation,
+        view.Allocation, Args->PrimaryAddress, 0u,
+        AGXW_DISPLAY_REFERENCE_APERTURE);
     KeMemoryBarrier();
     (VOID)InterlockedExchange(&slot->Ready, 1);
     AgxwDisplayPublicationLeave(adapter);

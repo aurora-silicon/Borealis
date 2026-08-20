@@ -82,9 +82,20 @@ require("Pte->segment = 0u;" in PAGING and
         "pte->segment != 0u" in CORE,
         "segment offsets can reach the portable encoder without resolution")
 require("MmAllocateContiguousMemorySpecifyCache" in PAGING and
-        "boundary.QuadPart = (LONGLONG)AGXW_PAGE_SIZE;" in PAGING and
+        "alignment_offset" in PAGING and
+        "aligned_physical.QuadPart" in PAGING and
         "MmFreeContiguousMemory" in PAGING,
         "16 KiB page-table twins are not physically aligned and owned")
+require("AGXW_PAGE_TABLE_TWINS_PER_SLAB 256u" in PAGING and
+        "AgxwAllocatePageTableTwinSlab(" in PAGING and
+        "boundary.QuadPart = 0;" in PAGING and
+        "AGXW_PAGE_TABLE_TWIN_RESERVE" in PAGING and
+        "Records[AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY]" in PAGING and
+        "Slabs[AGXW_PAGE_TABLE_TWIN_SLAB_COUNT]" in PAGING and
+        "slabs[index].AllocationCpuAddress" in PAGING and
+        "MmFreeContiguousMemory(records[index].CpuAddress)" not in PAGING,
+        "the fixed table-twin reserve regressed to per-twin contiguous "
+        "allocations and global cache sweeps")
 require("a VidMm table has no allocation handle that can pin" in HEADER and
         "PageTableTwinReserveRecords" in HEADER and
         "DirectMdl" not in HEADER and
@@ -151,14 +162,18 @@ require("AgxwBindProvisionalPageTableShadowsLocked" in PAGING and
         PAGING.index("static NTSTATUS AgxwUnmapApertureSegment"),
         "UPDATE-before-MAP page-table shadows are not rebound to durable PFN identity")
 readback = PAGING[
-    PAGING.index("BOOLEAN AgxwResolveGpuReadbackCpuSpanLocked"):
+    PAGING.index("static BOOLEAN AgxwResolvePageTableTwinSpanLocked"):
     PAGING.index("static VOID AgxwPagingLock")
 ]
-require("Adapter->PageTableShadows" in readback and
+require("Adapter->PageTableTwinReserveRecords" in readback and
+        "AGXW_PAGE_TABLE_TWIN_SLAB_COUNT" in readback and
+        "record->State != AGXW_PAGE_TABLE_TWIN_LIVE" in readback and
+        "Adapter->PageTableShadows" not in readback and
+        "PageTableShadowCapacity" not in readback and
         "Adapter->ApertureMappings" not in readback and
         "MmGetMdlPfnArray" not in readback and
         "mapping->CpuAddress" not in readback,
-        "post-MAP readback retains a callback-scoped aperture MDL/CPU alias")
+        "post-MAP readback does not use the bounded live-twin slab ledger")
 require("canonical_destination" in PAGING and
         "hardware_destination" in PAGING and
         "canonical_destination[index] = (LONG64)staged[index];" in PAGING and

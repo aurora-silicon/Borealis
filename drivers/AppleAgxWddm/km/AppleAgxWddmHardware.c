@@ -1181,9 +1181,9 @@ static uint32_t AgxwAscMailboxRead32(void *Context, uint32_t Offset)
         if (adapter->DxgkInterfaceSize >= RTL_SIZEOF_THROUGH_FIELD(
                 DXGKRNL_INTERFACE, DxgkCbSynchronizeExecution) &&
             adapter->DxgkInterface.DxgkCbSynchronizeExecution != NULL) {
-            status = adapter->DxgkInterface.DxgkCbSynchronizeExecution(
-                adapter->DxgkInterface.DeviceHandle,
-                AgxwMailboxSynchronizedReceive, adapter, 0u, &received);
+            status = AgxwSynchronizeDxgkInterrupt(
+                adapter, AgxwMailboxSynchronizedReceive, adapter, 0u,
+                &received);
             if (InterlockedCompareExchange(
                     &adapter->MailboxBootPolling, 0, 0) != 0) {
                 adapter->FirmwareBootTrace.sync_calls++;

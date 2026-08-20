@@ -47,8 +47,8 @@ for token in (
     require(token in CAPS, f"native presentation caps omit {token}")
     checks += 1
 require("caps->PresentationCaps.DriverSupportsCddDwmInterop = 1;" in CAPS and
-        "caps->PresentationCaps.NoScreenToScreenBlt = 1;" in CAPS,
-        "implemented CDD/DWM copy-present contract is not advertised with its same-allocation limit")
+        "caps->PresentationCaps.NoScreenToScreenBlt = 0;" in CAPS,
+        "implemented CDD/DWM offscreen-to-primary present contract is not advertised")
 checks += 1
 
 for token in (
@@ -199,7 +199,7 @@ require("BOOLEAN SupportFieldsChanged = FALSE;" in cofunc and
         cofunc.count("SupportFieldsChanged = TRUE;") == 2 and
         "Diagnostics->LastScalingSupportAfter !=" in cofunc and
         "Diagnostics->LastRotationSupportAfter !=" in cofunc and
-        "if (SupportFieldsChanged)" in cofunc and
+        "if (SupportFieldsChanged && !Device->PathEverLive)" in cofunc and
         "RotationSupport.Offset0 = 1;" in cofunc and
         "pfnUpdatePathSupportInfo" in cofunc and
         "Diagnostics->PathUpdates++;" in cofunc and
@@ -259,9 +259,44 @@ vsync = DISPLAY[
     worker_start
 ]
 require("DXGK_INTERRUPT_CRTC_VSYNC" in vsync and
-        "DxgkCbSynchronizeExecution" in vsync and
-        "DisplayFlipDisplayedAddress" in vsync,
+        "AgxwSynchronizeDxgkInterrupt" in vsync,
         "periodic CRTC notification is not synchronized to displayed pixels")
+checks += 1
+vsync_sync_callback = DISPLAY[
+    DISPLAY.index("static BOOLEAN AgxwDisplayNotifyVsyncSynchronized"):
+    DISPLAY.index("/* Refresh a fallback-backed scanout surface")
+]
+require("DxgkCbNotifyInterrupt" in vsync_sync_callback and
+        "AgxwCompletionQueueDpc" not in vsync_sync_callback,
+        "synchronized VSync callback still queues a DPC from its DIRQL "
+        "boundary")
+checks += 1
+vsync_timer = DISPLAY[
+    DISPLAY.index("static VOID AgxwDisplayVsyncTimerCallback(",
+                  DISPLAY.index("static VOID AgxwDisplayVsyncWorker(")):
+    DISPLAY.index("NTSTATUS AgxwControlDisplayVsync")
+]
+vsync_worker = DISPLAY[
+    DISPLAY.index("static VOID AgxwDisplayVsyncWorker(",
+                  DISPLAY.index("static BOOLEAN AgxwDisplayVsyncCanNotify")):
+    DISPLAY.index("static VOID AgxwDisplayVsyncTimerCallback(",
+                  DISPLAY.index("static VOID AgxwDisplayVsyncWorker("))
+]
+require("DisplayFlipDisplayedAddress" in vsync_worker and
+        "DisplayFlipReportedScanoutPa" not in vsync_worker,
+        "CRTC VSync does not report the exact completed VidMm primary address")
+checks += 1
+require("DxgkCbSynchronizeExecution" not in vsync_timer and
+        "ExQueueWorkItem" in vsync_timer and
+        "DisplayVsyncWorkQueued" in vsync_timer and
+        "AgxwSynchronizeDxgkInterrupt" in vsync_worker and
+        vsync_worker.index("AgxwSynchronizeDxgkInterrupt") <
+        vsync_worker.index("AgxwCompletionQueueDpc(adapter)") and
+        "NT_SUCCESS(synchronizeStatus)" in vsync_worker and
+        "callbackResult" in vsync_worker and
+        "ExReleaseRundownProtection" in vsync_worker,
+        "60 Hz notification does not synchronize at PASSIVE and request its "
+        "matching DPC only after the DIRQL boundary unwinds")
 checks += 1
 require("DxgkCbIndicateChildStatus" not in vsync,
         "vsync DPC must not synthesize display-connection events")
@@ -271,7 +306,8 @@ query_child_status = DISPLAY_LIBRARY[
     DISPLAY_LIBRARY.index("static NTSTATUS AppleDisplayQueryDeviceDescriptorInner")
 ]
 require("HpdAwarenessAlwaysConnected" in DISPLAY_LIBRARY and
-        "KeSetTimer(" not in query_child_status and
+        "KeSetTimer(&Device->ChildConnectTimer" in query_child_status and
+        "ChildStatus->HotPlug.Connected = TRUE;" in query_child_status and
         "APPLE_DISPLAY_CHILD_CONNECT_CONNECTED" in DISPLAY_LIBRARY and
         "AppleDisplayQuiesceChildConnect(Device);" in DISPLAY_LIBRARY and
         "ChildConnectRundown" in DISPLAY_HEADER and
@@ -376,7 +412,7 @@ quiesce = DISPLAY[
 ]
 final_display = DISPLAY[
     DISPLAY.index("VOID AgxwFinalizeDisplayFlip"):
-    DISPLAY.index("NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer")
+    DISPLAY.index("BOOLEAN AgxwDisplayScanoutIsLiveForAllocation")
 ]
 require("ExCancelTimer" in quiesce and
         "ExWaitForRundownProtectionRelease" not in quiesce and

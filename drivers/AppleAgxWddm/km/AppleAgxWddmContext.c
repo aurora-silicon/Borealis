@@ -553,6 +553,32 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
         if ((private_data->flags &
              AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK) != 0u) {
             AgxwFillLightweightContextInfo(&context_info);
+            /* A PRESENT CONTEXT NEEDS AN ALLOCATION LIST.
+             *
+             * AgxwFillLightweightContextInfo leaves AllocationListSize 0,
+             * which is right for the kernel-owned paging/bookkeeping contexts
+             * it was written for and WRONG here: this is the context the UMD
+             * creates specifically to carry pfnPresentCb
+             * (umd/compat/tritonPresent.c, used as cb.hContext in
+             * umd/compat/tritonDxgi.c), and it is the context AgxwPresent's
+             * flip branch validates and then indexes pAllocationInfo on
+             * (AppleAgxWddmRender.c ~421 and ~444).
+             *
+             * dxgkrnl passes a present's source and destination through
+             * DXGKARG_PRESENT::pAllocationInfo, a union member over THIS list,
+             * at indices DXGK_PRESENT_SOURCE_INDEX (1) and
+             * DXGK_PRESENT_DESTINATION_INDEX (2). A capacity of 0 leaves it
+             * nowhere to put them, so it never forms a present packet on any
+             * UMD context and DxgkDdiPresent is never entered. Measured:
+             * FLIP_PRESENT entry=0 on every boot ever recorded, while the
+             * internal GDI context below -- the only context in this driver
+             * with a real allocation list -- is the only one DxgkDdiPresent
+             * has ever run on (CDD_PRESENT executed 54/54 on 0.1.325).
+             *
+             * This does not change the render path: the UMD submits through
+             * SubmitCommandVirtual with GPU VAs and never populates the list. */
+            context_info.AllocationListSize =
+                AGXW_PRESENT_ALLOCATION_LIST_SIZE;
         } else {
             RtlCopyMemory(&context_info, &adapter->ContextInfoTemplate,
                           sizeof(context_info));

@@ -82,11 +82,11 @@ for needle in (
 notify = COMPLETION.index("AgxwCompletionNotifyScheduler(Adapter, &notification)")
 snapshot = COMPLETION.index("AgxwQueueSnapshotBarrierTerminalLocked(")
 commit = COMPLETION.index("AgxwQueueCompletionNotificationCommitLocked(", snapshot)
-retire = COMPLETION.index("AgxwQueueSubmitBackingRetireTokenLocked(", commit)
-publish = COMPLETION.index("AgxwQueuePublishBarrierTerminalReceiptsLocked(", retire)
+retire = COMPLETION.index("AgxwQueueSubmitBackingRetireTokenLocked(", notify)
+publish = COMPLETION.index("AgxwQueuePublishBarrierTerminalReceiptsLocked(", commit)
 require(
-    snapshot < notify < commit < retire < publish,
-    "receipt must snapshot live terminal, notify scheduler, commit/release ledgers, retire backing, then publish",
+    snapshot < notify < retire < commit < publish,
+    "receipt must snapshot live terminal, notify scheduler, retire backing, commit/release ledgers, then publish",
 )
 require(
     "Notification->succeeded" in QUEUE
@@ -126,8 +126,8 @@ for field in (
 ):
     require(field in HEADER and field in QUEUE, f"missing sticky diagnostic {field}")
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 52u" in PUBLIC
-    and "sizeof(struct agxw_paging_diagnostics) == 7896" in PUBLIC
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u" in PUBLIC
+    and "sizeof(struct agxw_paging_diagnostics) == 9472" in PUBLIC
     and PUBLIC.index("tdr_recovery_restart_status")
         < PUBLIC.index("barrier_elision_attempt_count")
         < PUBLIC.index("barrier_elision_source_firmware_stamp")

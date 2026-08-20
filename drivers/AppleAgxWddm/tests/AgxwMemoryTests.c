@@ -69,7 +69,7 @@ static void test_vulkan_bo(void)
     check(p.supported_segment_set == AGXW_APERTURE_SEGMENT_SET,
           "read/write segment mask names the aperture");
     check(p.cpu_visible == 1, "ordinary BO is CPU-visible");
-    check(p.cached == 0, "ordinary BO defaults to write-combined/uncached");
+    check(p.cached == 1, "ordinary BO defaults to cached backing");
     check(p.disable_large_page_mapping == 0,
           "64 KiB allocation-page mapping remains enabled");
     check(p.vm_private == 0 && p.shareable == 0,
@@ -149,8 +149,8 @@ static void test_resource_ownership(void)
           "shareable primary allocation is accepted");
     check(p.primary == 1 && p.shareable == 1 && p.cpu_visible == 1,
           "primary identity and CPU-visible ownership are retained");
-    check(p.cached == 0,
-          "primary allocation is never returned cached");
+    check(p.cached == 1,
+          "primary uses cached backing (the KMD output still clears Cached)");
 
     allocation.flags |= AGXW_ALLOC_WRITEBACK;
     check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
@@ -191,6 +191,17 @@ static void test_scanout_donor_adoption(void)
           "donor identity is carried into the plan");
     check(p.cached == 0 && p.shareable == 1 && p.primary == 0,
           "donor stays the write-combined shareable non-primary class");
+
+    allocation = make_allocation(
+        AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                            AGXW_ALLOC_DIRECT_SCANOUT);
+    check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
+              AGXW_MEMORY_OK,
+          "one-allocation direct scanout primary is accepted");
+    check(p.direct_scanout == 1 && p.primary == 1 && p.shareable == 1 &&
+              p.cached == 0 && p.scanout_donor == 0 &&
+              p.adopt_content == 0,
+          "direct scanout is noncached and independent of adoption");
 
     allocation = make_allocation(
         AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |

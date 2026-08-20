@@ -101,7 +101,8 @@ struct agxw_completion_fence_owner {
     uint32_t submission_fence_id;
     bool published;
     bool notification_in_progress;
-    uint8_t reserved[2];
+    bool scheduler_notified;
+    uint8_t reserved;
 };
 
 struct agxw_completion_store {
@@ -123,6 +124,7 @@ struct agxw_completion_notification {
     uint32_t submission_fence_id;
     uint32_t owner_slot;
     bool succeeded;
+    bool scheduler_notified;
     enum ntasi_agx_queue_fault fault;
 };
 
@@ -206,6 +208,12 @@ int agxw_completion_notification_begin(
     struct agxw_completion_store *store,
     struct agxw_completion_notification *notification);
 int agxw_completion_notification_cancel(
+    struct agxw_completion_store *store,
+    const struct agxw_completion_notification *notification);
+/* Make an accepted platform notification durable before fallible backing
+ * cleanup.  A later notification_begin resumes that exact transaction with
+ * scheduler_notified set, so the platform callback is never replayed. */
+int agxw_completion_notification_mark_scheduler_notified(
     struct agxw_completion_store *store,
     const struct agxw_completion_notification *notification);
 int agxw_completion_notification_commit(

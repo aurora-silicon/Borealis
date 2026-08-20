@@ -84,7 +84,10 @@ for token in (
 ):
     require(token in HEADER, f"fallback-gate telemetry misses {token}")
 
-ddi = SUBMIT[SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(") :]
+ddi = SUBMIT[
+    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
+    SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
+]
 ordered = (
     "AgxwQueueSubmitBackingPrepareLocked(",
     "AgxwSubmitRetainAttachmentsWritebackLocked(",
@@ -152,8 +155,8 @@ dispatch = COMPLETION[
 require(
     dispatch.index("AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(")
     < dispatch.index("AgxwCompletionNotifyScheduler(")
-    < dispatch.index("AgxwQueueCompletionNotificationCommitLocked(")
-    < dispatch.index("AgxwQueueSubmitBackingRetireTokenLocked("),
+    < dispatch.index("AgxwQueueSubmitBackingRetireTokenLocked(")
+    < dispatch.index("AgxwQueueCompletionNotificationCommitLocked("),
     "successful writeback is not complete before scheduler fence visibility",
 )
 require(
@@ -217,6 +220,16 @@ require(
     and "SubmissionWriterCount" not in MEMORY,
     "accepted submissions can retain a persistent alias writer lifetime",
 )
+sync_for_gpu = MEMORY[
+    MEMORY.index("NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(") :
+    MEMORY.index("NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(")
+]
+require(
+    "if (AgxwAllocationOwnsCanonicalBacking(allocation))" in sync_for_gpu
+    and sync_for_gpu.index("if (AgxwAllocationOwnsCanonicalBacking(allocation))")
+        < sync_for_gpu.index("AgxwMemoryCopySourceToShadowPageLocked("),
+    "direct scanout or legacy donor can be clobbered from its non-authoritative VidMm source",
+)
 require(
     "Reference->Generation" in MEMORY
     and "record->Lookup.Generation != Reference->Generation" in MEMORY
@@ -226,10 +239,16 @@ require(
     "exact token refs are not protected by paging-binding generation",
 )
 
-destroy = MEMORY[MEMORY.index("NTSTATUS AgxwDestroyAllocation(") :]
+destroy = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwDestroyAllocationSingle(") :
+    MEMORY.index("NTSTATUS AgxwDestroyAllocation(")
+]
 require(
-    "SubmissionReferenceCount" in destroy
-    and "AllocationShadowSubmissionOwned" in destroy,
+    "AgxwAllocationQuiescentLocked(allocation)" in destroy
+    and "SubmissionReferenceCount" in MEMORY[
+        MEMORY.index("static BOOLEAN AgxwAllocationQuiescentLocked(") :
+        MEMORY.index("VOID AgxwReapPendingDestroyAllocations(")
+    ],
     "allocation destroy can pass a token reference or active fallback gate",
 )
 

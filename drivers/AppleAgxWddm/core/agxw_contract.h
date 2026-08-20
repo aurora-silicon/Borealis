@@ -144,7 +144,86 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 86u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u
+
+/* v96: small crash-resilient event rings for the first desktop frames.  A
+ * compositor can fill several full-screen buffers before its first flip is
+ * retired, and a single last-value latch cannot distinguish normal rotation
+ * from presenting an unrelated allocation.  Writers publish serial last;
+ * readers ignore a slot whose serial does not match its logical event. */
+#define AGXW_SCANOUT_EVENT_RING_COUNT 8u
+
+struct agxw_fullscreen_render_event {
+    uint32_t serial;
+    uint32_t submit_generation;
+    uint32_t width;
+    uint32_t height;
+    uint32_t target_dva_low;
+    uint32_t target_dva_high;
+    uint32_t target_pa_low;
+    uint32_t target_pa_high;
+    int32_t walk_status;
+};
+
+enum agxw_scanout_event_phase {
+    AGXW_SCANOUT_EVENT_QUEUED = 1,
+    AGXW_SCANOUT_EVENT_PRESENTED = 2,
+};
+
+struct agxw_scanout_event {
+    uint32_t serial;
+    uint32_t phase;
+    uint32_t flip_generation_low;
+    uint32_t flip_generation_high;
+    uint32_t allocation_low;
+    uint32_t allocation_high;
+    uint32_t primary_address_low;
+    uint32_t primary_address_high;
+    uint32_t scanout_pa_low;
+    uint32_t scanout_pa_high;
+    uint32_t reference_kind;
+};
+
+/* Runtime diagnostics gate (v88).
+ *
+ * Every per-submission capture in AppleAgxWddmSubmit.c that walks the UAT,
+ * reads physical memory, or copies a fixed word array is measurably expensive:
+ * one submission captures 124 compute words and ~250 render words, each array
+ * preceded by its own page walk and physical read.  The submit path is the
+ * hot path of a windowed D3D11 app, so the whole family is now gated behind
+ * one REG_DWORD, `AgxwDiagnosticsLevel`, in the devnode's driver key.
+ *
+ *   0 OFF      -- no diagnostics of any kind on the submit/present path.  Not
+ *                 a walk, not a copy, not a single InterlockedIncrement of a
+ *                 counter, not the AgxwVa* registry flush.  Only counters this
+ *                 driver READS to decide what to do (in-flight depth, the
+ *                 poison latches, Started/Stopping) survive, because those are
+ *                 control state, not telemetry.
+ *   1 COUNTERS -- the scalar stores whose values are already in a register:
+ *                 DDI entry/failure counts, plan facts, transport status.  No
+ *                 UAT walk, no physical read, no word-array copy, no byte
+ *                 sampling of copied frames.
+ *   2 FULL     -- explicit forensic capture only. The packaged and missing-
+ *                 value default is OFF so instrumentation cannot perturb the
+ *                 compositor or become part of a performance baseline.
+ *
+ * The level is snapshotted once at StartDevice (ZwQueryValueKey is
+ * PASSIVE_LEVEL-only) and thereafter read as a plain volatile load. */
+#define AGXW_DIAG_LEVEL_OFF      0u
+#define AGXW_DIAG_LEVEL_COUNTERS 1u
+#define AGXW_DIAG_LEVEL_FULL     2u
+
+/* "This field was never measured."
+ *
+ * A capture that is switched off must not leave zeroes behind: this project
+ * has repeatedly mistaken a not-taken measurement for a measured zero (see the
+ * telemetry-fields-must-say-not-taken lesson).  When the level drops below
+ * FULL the adapter's capture-owned diagnostic ranges are filled once with this
+ * byte, so every walk status, physical address and captured word reads as
+ * 0xEEEEEEEE -- not a valid NTSTATUS, not a valid UAT status, not a plausible
+ * address, and not zero. */
+#define AGXW_DIAG_NOT_CAPTURED_BYTE 0xEEu
+#define AGXW_DIAG_NOT_CAPTURED      0xEEEEEEEEu
 
 /* v43 SetRootPageTable decision boundary. The stage is the terminal boundary;
  * detail records its exact first failed predicate. ENTRY_NOT_READY is a
@@ -362,6 +441,13 @@ enum agxw_create_allocation_failure_stage {
     AGXW_CREATE_ALLOCATION_FAILURE_RESOURCE_METADATA = 8,
     AGXW_CREATE_ALLOCATION_FAILURE_ADMISSION_LIMIT = 9,
     AGXW_CREATE_ALLOCATION_FAILURE_ADOPT = 10,
+    AGXW_CREATE_ALLOCATION_FAILURE_ATOMIC_RESOURCE = 11,
+    AGXW_CREATE_ALLOCATION_FAILURE_ATOMIC_DONOR_BLOB = 12,
+    AGXW_CREATE_ALLOCATION_FAILURE_ATOMIC_PRIMARY_BLOB = 13,
+    AGXW_CREATE_ALLOCATION_FAILURE_ATOMIC_DONOR_FLAGS = 14,
+    AGXW_CREATE_ALLOCATION_FAILURE_ATOMIC_PRIMARY_FLAGS = 15,
+    AGXW_CREATE_ALLOCATION_FAILURE_ATOMIC_SIZE_OVERFLOW = 16,
+    AGXW_CREATE_ALLOCATION_FAILURE_ATOMIC_SIZE_MISMATCH = 17,
 };
 
 enum agxw_create_allocation_cache_class {
@@ -1673,6 +1759,271 @@ struct agxw_paging_diagnostics {
     uint32_t vidpn_visibility_off_count;
     uint32_t vidpn_visibility_last;
     uint32_t vidpn_visibility_last_source;
+
+    /* v87: the vsync-driven refresh of a fallback-backed scanout surface.
+     * bail is 0 when it queued, 1 when the surface is not fallback-backed,
+     * 3 when no allocation has been captured, 4 when no address is displayed,
+     * 5 when a refresh is still outstanding, 6 when the resync is compiled off.
+     * 6 is the shipping value: see AGXW_DISPLAY_RESYNC_ENABLED for why running
+     * it livelocked the guest under AgxwMemoryLock. */
+    uint32_t display_resync_flip_queued;
+    uint32_t display_resync_bail_reason;
+
+    /* v88: which diagnostics level this adapter is actually running, so any
+     * dump is self-describing.  AGXW_DIAG_LEVEL_FULL (2) means every capture
+     * field below is a live measurement; anything lower means the expensive
+     * capture family was gated off and its fields read AGXW_DIAG_NOT_CAPTURED
+     * rather than zero.  Never read a submit/render capture field without
+     * reading this one first. */
+    uint32_t diagnostics_level;
+    uint32_t reserved_v88_tail;
+
+    /* v89: WDDM 2.1 BASE-revision MPO reachability.
+     *
+     * The adapter reports DXGKDDI_INTERFACE_VERSION 0x6003 and
+     * SupportMultiPlaneOverlay, but until v89 only the Support2/Overlay2 and
+     * Support3/Overlay3 DDI revisions were registered, and mpo_check_count
+     * stayed 0 on every boot -- no revision was ever consulted, and every DWM
+     * present arrived as a CDD blt.  v89 registers the base revision
+     * (DxgkDdiCheckMultiPlaneOverlaySupport /
+     * DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay), the pair a 0x6003
+     * table exposes to dxgkrnl, and counts it SEPARATELY from the shared v64
+     * counters so one boot answers which revision the OS actually calls:
+     *   mpo_check21_count > 0        -- the 2.1 flip gate is being consulted;
+     *   mpo_set_address21_count > 0  -- DWM is flipping through the 2.1 DDI
+     *                                   (zero-copy scanout of the flipped
+     *                                   allocation's own backing pages);
+     *   both 0 with mpo_check_count 0 -- the OS never asked, the blt decision
+     *                                   is made from caps alone and lives
+     *                                   further up.
+     * display_scanout_stride is the byte pitch most recently handed to
+     * DCP MapScanout for the mapped scanout surface -- the pitch the panel is
+     * actually scanning, as opposed to the 12096 (=width*4) the adopted-
+     * scanout contract would require or the 12160 AIL alignment produces. */
+    uint32_t mpo_check21_count;
+    uint32_t mpo_set_address21_count;
+    uint32_t display_scanout_stride;
+    uint32_t reserved_v89_tail;
+
+    /* v90: MPO flip policy + display interrupt-control evidence.
+     *
+     * mpo_flip_policy mirrors the AgxwMpoAllowFlip devnode knob (default 0).
+     * While 0 the base-revision MPO Check refuses every plane with
+     * mpo_check_last_reject=7, so the flip gate stays measurable
+     * (mpo_check21_count) while dxgkrnl can never switch a source to MPO
+     * flips -- which this driver cannot complete yet: vsync is a synthesized
+     * timer reporting only plain CRTC_VSYNC, never the
+     * ..._WITH_MULTIPLANE_OVERLAY type MPO flip retirement requires.
+     *
+     * The control_interrupt fields record what dxgkrnl last asked of
+     * DxgkDdiControlInterrupt so a boot that goes globally idle shows whether
+     * the one synthesized vsync source was disarmed before the silence:
+     *   control_interrupt_last_type / last_enable -- the most recent request;
+     *   control_interrupt_refused_count -- requests for types this driver
+     *     answers STATUS_NOT_IMPLEMENTED (the MPO vsync type lands here);
+     *   control_interrupt_vsync_disable_count -- CRTC_VSYNC disables, each of
+     *     which cancels the only vsync timer. */
+    uint32_t mpo_flip_policy;
+    uint32_t control_interrupt_last_type;
+    uint32_t control_interrupt_last_enable;
+    uint32_t control_interrupt_refused_count;
+    uint32_t control_interrupt_vsync_disable_count;
+    uint32_t reserved_v90_tail;
+
+    /* v91: the LIVE panel-source identity plus CDD alias-map failure locus.
+     *
+     * scanout_base_low/high is the physical address of retained scanout page
+     * zero -- the first page of the exact reference list the display
+     * transport was given, re-read at every query, NOT the pre-DCP-takeover
+     * boot framebuffer.  scanout_base_pages is the retained page count
+     * (16 KiB pages) and scanout_base_contiguous certifies the whole list is
+     * one physical run, i.e. a linear read of pages*16KiB from base is the
+     * true panel source.  All zero = nothing retained yet (no scanout surface
+     * mapped).  Read display_scanout_stride (v89) for the row pitch.
+     *
+     * cdd_alias_map_fail_page / _site name WHERE the most recent
+     * AgxwMemorySourceAliasMapLocked NULL happened on the CDD present path
+     * (page index, AGXW_CDD_ALIAS_SITE_*; page 0xffffffff = never).  Pair
+     * with the v72 cause counters (RESERVED_MAP / ALIAS_MAP_NULL) which say
+     * WHY. */
+    uint32_t scanout_base_low;
+    uint32_t scanout_base_high;
+    uint32_t scanout_base_pages;
+    uint32_t scanout_base_contiguous;
+    uint32_t cdd_alias_map_fail_page;
+    uint32_t cdd_alias_map_fail_site;
+
+    /* v92: CreateAllocation scanout-candidate census -- the KMD-side
+     * fingerprint of the user-mode composition-surface EXPORT fix.
+     *
+     * DirectFlip of DWM's own composition surface (making that surface the
+     * scanout buffer so the per-frame CPU copy disappears) requires the
+     * surface to be created SHAREABLE: a resource-backed BO the honeykrisp
+     * winsys can export as an NT/Win32 handle.  While the winsys refuses that
+     * export, DWM's full-screen surfaces reach THIS kmd as plain VM-PRIVATE
+     * creates, every count here stays flat, and the blt path is forced ABOVE
+     * the driver where no adapter cap can change it.  When the export fix
+     * lands, shareable full-screen creates start arriving and the census
+     * moves:
+     *   create_shareable_count          -- successful creates with SHAREABLE;
+     *   create_scanout_candidate_count  -- SHAREABLE and full-screen-class
+     *                                      (>= AGXW_SCANOUT_CANDIDATE_MIN_BYTES):
+     *                                      the ONE number that goes 0 ->
+     *                                      nonzero the first boot the export
+     *                                      fix works;
+     *   create_scanout_donor_count      -- SCANOUT_DONOR creates (noncached
+     *                                      direct-scanout donors);
+     *   create_adopt_content_count      -- primaries that consumed a donor
+     *                                      latch (ADOPT_EXISTING);
+     *   create_primary_count            -- PRIMARY creates (steady non-zero
+     *                                      baseline proving the census live).
+     * Read with FLIP_PRESENT and CDD_PRESENT this pins the refusing layer on
+     * ONE boot:
+     *   candidate 0, flip_present_entry 0, cdd_present climbing
+     *       -> DWM's surface never became shareable: UMD export (or the
+     *          runtime never offered flip-model) -- NOT the caps, NOT the kmd;
+     *   candidate > 0, flip_present_entry 0
+     *       -> shareable full-screen surfaces exist but the runtime still
+     *          won't route a flip present -- eligibility above the kmd;
+     *   flip_present_entry > 0
+     *       -> a flip present reached the kmd; flip_present_reject_reason
+     *          names any kmd-side refusal. */
+    uint32_t create_shareable_count;
+    uint32_t create_scanout_candidate_count;
+    uint32_t create_scanout_donor_count;
+    uint32_t create_adopt_content_count;
+    uint32_t create_primary_count;
+    uint32_t reserved_v92_tail;
+
+    /* v93: the fourth AgxwMemorySourceAliasMapLocked NULL cause -- an alias
+     * MDL that exists but was never bound (MDL_PAGES_LOCKED clear).  This was
+     * the one uncounted branch, and 0.1.601 measured it live as THE
+     * 0xC000009A cause (ALIAS_MAP_FAIL_AT page=468 site=4 while no_mdl,
+     * slot_busy and map_failed all read 0): an ordinary allocation's shadow
+     * records are bound only where VidMm's 4-KiB groups were fragmented at
+     * UPDATE_PAGE_TABLE time, so a CDD source is typically bound for a
+     * PREFIX and unbound past it.  With all four causes counted,
+     * ALIAS_MAP_NULL + ALIAS_MAP_FAIL_AT now name every NULL completely. */
+    uint32_t alias_map_null_unbound;
+    uint32_t reserved_v93_tail;
+
+    /* v94: the adoption-chain discriminators, appended at the TAIL.
+     *
+     * With the export fix live (v92 census: candidate > 0) the remaining
+     * DirectFlip chain is: honeykrisp tags DWM's full-screen surface
+     * AGXW_ALLOC_SCANOUT_DONOR -> the KMD latches it -> the Aurora D3D UMD
+     * creates the runtime primary with AGXW_ALLOC_ADOPT_EXISTING -> the KMD
+     * links them -> SetVidPnSourceAddress on the adopted primary scans the
+     * donor's own noncached backing.  Zero copies, no cache sweep.
+     *
+     * The ATTEMPT counters are taken at CreateAllocation ENTRY, before any
+     * validation, so a refused create still counts.  Against the v92 census
+     * (successes) they pin the failing link on one boot:
+     *   donor_attempts 0                      -> the winsys never emits the
+     *                                            bit (UMD side, not KMD);
+     *   donor_attempts > donor successes      -> the KMD refused a tagged
+     *                                            donor; CREATE_ALLOCATION_
+     *                                            FAILURE names stage/status
+     *                                            (stage 6 cache_class 2 =
+     *                                            noncached run unavailable);
+     *   donor > 0, adopt_attempts 0           -> the D3D UMD never emits
+     *                                            ADOPT_EXISTING on the
+     *                                            primary;
+     *   adopt_attempts > adopt successes      -> adoption refused; ADOPT
+     *                                            failure_reason names why;
+     *   adopt > 0, ADOPT_DISPLAY references 0 -> adopted primary exists but
+     *                                            dxgkrnl never flipped to it
+     *                                            (present routing, above the
+     *                                            KMD).
+     *
+     * backing_pool_donor_reserve_pages is the compile-time donor reserve (the
+     * noncached-zone tail the cached spill may not consume, in native 16 KiB
+     * pages); backing_pool_spill_reserve_refusals counts spill requests that
+     * found a run only inside the reserve and were routed to the elastic path
+     * -- the reserve's measured cost, expected small. */
+    uint32_t create_scanout_donor_attempts;
+    uint32_t create_adopt_attempts;
+    uint32_t backing_pool_donor_reserve_pages;
+    uint32_t backing_pool_spill_reserve_refusals;
+
+    /* v94 flip-retirement evidence: the CrtcVsync.PhysicalAddress cookie this
+     * driver reports to dxgkrnl.  It must echo the PrimaryAddress supplied by
+     * SetVidPnSourceAddress.  That value is zero for the GpuMmu primaries on
+     * this adapter.  The DCP system-physical address is published separately
+     * through SCANOUT_BASE and must never be substituted for this cookie. */
+    uint32_t flip_reported_pa_low;
+    uint32_t flip_reported_pa_high;
+
+    /* v95: distinguish "DCP mapped the right BO but it stayed black" from
+     * "the compositor rendered into a different BO".  The render snapshot is
+     * latched only for a target at least as large as the active scanout and
+     * within one 64-pixel alignment quantum, so later icon/glyph jobs cannot
+     * overwrite the evidence.  reference_kind is the CURRENT mapped surface:
+     * 0 aperture, 1 CPU-refreshable mirror, 2 direct allocation backing. */
+    uint32_t display_scanout_reference_kind;
+    uint32_t fullscreen_render_count;
+    uint32_t fullscreen_render_generation;
+    uint32_t fullscreen_render_width;
+    uint32_t fullscreen_render_height;
+    uint32_t fullscreen_render_target_dva_low;
+    uint32_t fullscreen_render_target_dva_high;
+    uint32_t fullscreen_render_target_pa_low;
+    uint32_t fullscreen_render_target_pa_high;
+    int32_t fullscreen_render_target_walk_status;
+
+    /* v96: chronological rings.  Counters are monotonic serials; a slot is
+     * valid only when event.serial equals the logical serial whose modulo-8
+     * index selected it. */
+    uint32_t fullscreen_render_event_count;
+    uint32_t reserved_v96_render;
+    struct agxw_fullscreen_render_event fullscreen_render_events[
+        AGXW_SCANOUT_EVENT_RING_COUNT];
+    uint32_t scanout_event_count;
+    uint32_t reserved_v96_scanout;
+    struct agxw_scanout_event scanout_events[
+        AGXW_SCANOUT_EVENT_RING_COUNT];
+
+    /* v97: sample the allocation-owned noncached backing at the successful
+     * GPU-completion boundary, before stale VidMm source-map authority can
+     * suppress the optional shadow copy-out.  The sample reads 64 bytes
+     * spread across each 16 KiB page.  A nonzero value here followed by a
+     * zero SCANOUT_FULL proves a later clobber; zero here proves the GPU did
+     * not publish visible PBE output into the backing DCP was given. */
+    uint32_t scanout_writeback_sample_pages;
+    uint32_t scanout_writeback_nonzero_pages;
+    uint32_t scanout_writeback_byte_or;
+    uint32_t scanout_writeback_last_page_or;
+
+    /* v98: exact DxgkDdiPreemptCommand retirement decision.  The scheduler
+     * calls this DDI at DISPATCH_LEVEL and requires an already-idle engine to
+     * report DMA_PREEMPTED synchronously.  These count-only fields distinguish
+     * a false idle predicate, drain-token contention, a failed synchronized
+     * callback, and a later PASSIVE fallback without adding file I/O. */
+    uint32_t preempt_immediate_attempts;
+    uint32_t preempt_immediate_can_acknowledge;
+    uint32_t preempt_immediate_irql;
+    uint32_t preempt_immediate_accepted;
+    uint32_t preempt_immediate_publishing;
+    uint32_t preempt_immediate_legacy_depth;
+    uint32_t preempt_immediate_drain_busy;
+    uint32_t preempt_immediate_sync_attempts;
+    uint32_t preempt_immediate_sync_status;
+    uint32_t preempt_immediate_callback_result;
+    uint32_t preempt_immediate_notified;
+    uint32_t preempt_immediate_pop_failures;
+    uint32_t preempt_deferred_attempts;
+    uint32_t preempt_deferred_can_acknowledge;
+    uint32_t preempt_deferred_sync_status;
+    uint32_t preempt_deferred_successes;
+
+    /* v99: post-scheduler-notification cleanup transaction.  Once Windows
+     * accepts a DMA terminal, fallible operation/backing retirement resumes
+     * without replaying DxgkCbNotifyInterrupt and without deleting the
+     * authoritative fence first. */
+    uint32_t completion_post_notify_marked;
+    uint32_t completion_post_notify_resume_attempts;
+    uint32_t completion_post_notify_retire_failures;
+    uint32_t completion_post_notify_retire_status;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -1694,7 +2045,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 8544,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 9472,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
@@ -1811,7 +2162,20 @@ enum agxw_alloc_flags {
      * PITCH_ALIGN128 is refused because the adopted scanout contract is the
      * exact width*4 pitch.  Only the Aurora D3D UMD emits this bit.
      */
-    AGXW_ALLOC_ADOPT_EXISTING = (1u << 8)
+    AGXW_ALLOC_ADOPT_EXISTING = (1u << 8),
+    /*
+     * AGXW_ALLOC_DIRECT_SCANOUT: one allocation is simultaneously the D3D
+     * runtime primary, Honeykrisp render target, and DCP scanout surface.
+     * GPU PTEs and the display page vector must resolve to this allocation's
+     * same driver-owned native backing pages; no donor latch, adopter, hidden
+     * allocation, or present-time copy exists on this path.
+     *
+     * Requires PRIMARY|SHAREABLE and the exact tight-pitch, CPU-visible,
+     * noncached policy.  WRITEBACK, VM_PRIVATE, NO_CPU_MAP, PITCH_ALIGN128,
+     * SCANOUT_DONOR, and ADOPT_EXISTING are refused.  Only the Aurora D3D UMD
+     * emits this bit after validating the resource against the active mode.
+     */
+    AGXW_ALLOC_DIRECT_SCANOUT = (1u << 9)
 };
 
 #define AGXW_ALLOC_FLAG_RETIRED_TIMESTAMP (1u << 3)
@@ -1819,7 +2183,8 @@ enum agxw_alloc_flags {
 #define AGXW_ALLOC_FLAGS_ALL                                                  \
     (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE | AGXW_ALLOC_SHAREABLE |    \
      AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY | AGXW_ALLOC_PITCH_ALIGN128 | \
-     AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING)
+     AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING |                 \
+     AGXW_ALLOC_DIRECT_SCANOUT)
 
 /* Row stride in bytes for a linear standard surface of this width. */
 static inline uint32_t agxw_alloc_pitch(uint32_t width, uint32_t flags)
@@ -1891,7 +2256,7 @@ _Static_assert(sizeof(struct agxw_alloc_private) == 32, "sizeof alloc_private");
 struct agxw_resource_private {
     uint32_t version;          /* AGXW_RESOURCE_PRIVATE_VERSION */
     uint32_t struct_size;      /* sizeof(struct agxw_resource_private) */
-    uint32_t allocation_count; /* allocations in this resource; 1 in v0.1 */
+    uint32_t allocation_count; /* 1 normally; 2 for atomic scanout pair */
     uint32_t flags;            /* MBZ */
 };
 
@@ -1908,6 +2273,9 @@ _Static_assert(sizeof(struct agxw_resource_private) == AGXW_RESOURCE_PRIVATE_SIZ
 
 /* v0.1 supports exactly one allocation per resource (CONTRACT.md SS3.6). */
 #define AGXW_MAX_ALLOCATIONS_PER_RESOURCE 1u
+/* Direct scanout is the one deliberately multi-allocation resource: the
+ * Honeykrisp donor and dxgkrnl primary must enter in one AllocateCb. */
+#define AGXW_ATOMIC_SCANOUT_ALLOCATIONS 2u
 
 /* -------------------------------------------------------------------------
  * GPU virtual address regime (CONTRACT.md SS4).

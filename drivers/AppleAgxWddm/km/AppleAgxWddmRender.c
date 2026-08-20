@@ -91,7 +91,13 @@ NTSTATUS AgxwRender(HANDLE hContext, DXGKARG_RENDER *pRender)
         pRender->CommandLength == 0u ||
         pRender->CommandLength > AGXW_MAX_CMDBUF_BYTES ||
         pRender->MultipassOffset != 0u ||
-        pRender->AllocationListSize != 0u ||
+        /* Was != 0u. Now that present-capable contexts advertise a real
+         * allocation list, a legal DxgkDdiRender on one of them can arrive
+         * with a non-zero size and the old predicate would hard-refuse it.
+         * The UMD submits through SubmitCommandVirtual with GPU VAs and never
+         * populates the list, so anything OVER our advertised capacity is
+         * still a contract violation and still refused. */
+        pRender->AllocationListSize > AGXW_PRESENT_ALLOCATION_LIST_SIZE ||
         pRender->PatchLocationListInSize != 0u ||
         pRender->PatchLocationListOutSize != 0u) {
         return STATUS_INVALID_PARAMETER;

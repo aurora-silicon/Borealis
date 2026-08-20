@@ -623,7 +623,9 @@ int agxw_completion_notification_begin(
     owner = &store->owners.records[slot];
     if (!fence_matches(fence, outcome.token, outcome.queue_id,
                        outcome.queue_generation) ||
-        !fence->published || fence->notification_in_progress ||
+        !fence->published ||
+        (fence->notification_in_progress &&
+         !fence->scheduler_notified) ||
         owner->state != NTASI_AGX_SUBMISSION_OWNER_TERMINAL ||
         owner->succeeded != outcome.succeeded ||
         owner->fault != outcome.fault)
@@ -635,8 +637,10 @@ int agxw_completion_notification_begin(
     next.submission_fence_id = fence->submission_fence_id;
     next.owner_slot = slot;
     next.succeeded = outcome.succeeded;
+    next.scheduler_notified = fence->scheduler_notified;
     next.fault = outcome.fault;
-    fence->notification_in_progress = true;
+    if (!fence->notification_in_progress)
+        fence->notification_in_progress = true;
     *notification = next;
     return AGXW_COMPLETION_OK;
 }
@@ -653,9 +657,28 @@ int agxw_completion_notification_cancel(
         return AGXW_COMPLETION_ERR_ARGUMENT;
     fence = &store->fences[notification->owner_slot];
     if (!notification_matches(fence, notification) ||
-        !fence->published || !fence->notification_in_progress)
+        !fence->published || !fence->notification_in_progress ||
+        fence->scheduler_notified)
         return AGXW_COMPLETION_ERR_STATE;
     fence->notification_in_progress = false;
+    return AGXW_COMPLETION_OK;
+}
+
+int agxw_completion_notification_mark_scheduler_notified(
+    struct agxw_completion_store *store,
+    const struct agxw_completion_notification *notification)
+{
+    struct agxw_completion_fence_owner *fence;
+
+    if (store == NULL || notification == NULL ||
+        notification->owner_slot >= NTASI_AGX_SUBMISSION_OWNER_MAX ||
+        notification->token == 0u)
+        return AGXW_COMPLETION_ERR_ARGUMENT;
+    fence = &store->fences[notification->owner_slot];
+    if (!notification_matches(fence, notification) ||
+        !fence->published || !fence->notification_in_progress)
+        return AGXW_COMPLETION_ERR_STATE;
+    fence->scheduler_notified = true;
     return AGXW_COMPLETION_OK;
 }
 

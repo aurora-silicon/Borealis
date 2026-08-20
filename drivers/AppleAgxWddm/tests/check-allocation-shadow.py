@@ -155,7 +155,9 @@ require(
     and "block->Adapter = Adapter" in fallback_provision
     and "RecordCount > Adapter->BackingPoolPageCount" in fallback_provision
     and "status = AgxwBackingPoolLease(" in fallback_provision
-    and fallback_provision.count("AgxwBackingPoolLease(") == 1
+    and fallback_provision.count("AgxwBackingPoolLease(") == 2
+    and "if (block->PoolCacheType == MmCached)" in fallback_provision
+    and "AgxwBackingPoolElasticAllocateLocked(" in fallback_provision
     and "block->PoolLeaseActive = TRUE" in fallback_provision
     and "block->PoolFirstPage" in fallback_provision
     and "Adapter->BackingPoolHeader.data_base" in fallback_provision
@@ -166,7 +168,7 @@ require(
     and "MmAllocatePagesForMdl" not in fallback_provision
     and "MmAllocateMappingAddress" not in fallback_provision
     and "IoAllocateMdl(" not in fallback_provision,
-    "allocation admission is not one AGBP range lease with synthetic leaf MDLs",
+    "allocation admission lacks one-range AGBP leasing, cached spill, or synthetic leaf MDLs",
 )
 primary_reserve = MEMORY[
     MEMORY.index("static NTSTATUS AgxwMemoryPrimaryArenaReserve(") :
@@ -291,7 +293,10 @@ require(
     and phase3.index("AgxwAllocationLeafTransactionFaultInjected(Adapter)")
     < phase3.index("AgxwMemoryFallbackReserveLocked(")
     and "PreparedRecord->Backing.CpuAddress" not in phase3
-    and "RtlCopyMemory(" not in phase3,
+    and "old_record->Backing.CpuAddress" not in phase3
+    and "canonical->CpuAddress" in phase3
+    and "Adapter->AllocationShadowStaging" in phase3
+    and "AgxwAllocationOwnsCanonicalBacking(allocation)" in phase3,
     "fallible preparation can modify an allocation's live or admitted backing before commit",
 )
 require(
@@ -370,7 +375,10 @@ require(
     "direct UMA leaves lack exact PFN cache maintenance before GPU access",
 )
 
-submit = SUBMIT[SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(") :]
+submit = SUBMIT[
+    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
+    SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
+]
 require(
     "if (!AgxwQueueSubmitBackingHasWritebackLocked(backing))" in submit
     and "AllocationShadowGateBypassCount" in submit
@@ -393,7 +401,8 @@ require(
     "AgxwSubmitDiagUscShaderOffset(pipeline_words)" in render_meta_sync
     and "AgxwSubmitDiagUscTextureRange(" in render_meta_sync
     and "descriptor_count == 0u" in render_meta_sync
-    and render_meta_sync.count("AgxwSubmitApplyShadowRangeLocked(") == 3
+    and render_meta_sync.count("AgxwSubmitApplyUscShadowRangeLocked(") == 2
+    and render_meta_sync.count("AgxwSubmitApplyShadowRangeLocked(") == 1
     and "if (!code_nonzero)" in render_meta_sync
     and "13u + PipelineIndex" in render_meta_sync
     and "15u + PipelineIndex" in render_meta_sync
@@ -424,15 +433,9 @@ require(
     "completion still copies GPU output through the obsolete shadow",
 )
 
-display_copy = DISPLAY[
-    DISPLAY.index("NTSTATUS AgxwCopyDisplayAllocationToFrameBuffer(") :
-    DISPLAY.index("static BOOLEAN AgxwDisplayNotifyVsyncSynchronized(")
-]
 require(
-    "AgxwCopyAllocationShadowToBufferLocked(" not in display_copy
-    and "AgxwCopyApertureAllocationToBufferLocked(" in display_copy
-    and "PrimaryAddress" in display_copy,
-    "display scanout does not forward the exact VidMm aperture address",
+    "AgxwCopyDisplayAllocationToFrameBuffer(" not in DISPLAY,
+    "display still publishes frames by copying into the inherited framebuffer",
 )
 
 aperture_copy = MEMORY[
@@ -458,12 +461,6 @@ require(
     and "KeGetCurrentIrql() != PASSIVE_LEVEL" not in aperture_copy_entry,
     "inherited-framebuffer copy rejects its APC_LEVEL fast-mutex caller",
 )
-require(
-    display_copy.index("ExAcquireFastMutex(&Adapter->Display.DcpRuntimeLock)")
-    < display_copy.index("AgxwCopyApertureAllocationToBufferLocked("),
-    "display compatibility copy no longer exercises the serialized APC path",
-)
-
 map_aperture = PAGING[
     PAGING.index("static NTSTATUS AgxwMapApertureSegment(") :
     PAGING.index("static NTSTATUS AgxwUnmapApertureSegment(")

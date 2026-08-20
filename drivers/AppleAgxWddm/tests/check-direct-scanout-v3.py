@@ -6,6 +6,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DISPLAY = (ROOT / "km" / "AppleAgxWddmDisplay.c").read_text(encoding="utf-8")
+MEMORY = (ROOT / "km" / "AppleAgxWddmMemory.c").read_text(encoding="utf-8")
+COMPLETION = (ROOT / "km" / "AppleAgxWddmCompletion.c").read_text(
+    encoding="utf-8"
+)
 HEADER = (ROOT / "km" / "AppleAgxWddm.h").read_text(encoding="utf-8")
 ENTRY = (ROOT / "km" / "AppleAgxWddm.c").read_text(encoding="utf-8")
 CAPS = (ROOT / "km" / "AppleAgxWddmCaps.c").read_text(encoding="utf-8")
@@ -57,7 +61,7 @@ require("supports_surface_switch" not in start,
         "Start incorrectly requires Commit/SourceVisible surface switching")
 checks += 1
 require("!Adapter->Display.DcpTakeoverActive" in start and
-        "AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU" in start and
+        "AGXW_DISPLAY_SCANOUT_UNAVAILABLE" in start and
         "AGXW_DISPLAY_SCANOUT_POISONED" in start,
         "POST-only diagnostic mode is not distinct from takeover failure")
 checks += 1
@@ -81,7 +85,7 @@ fallback = start[
     start.index("if ((Adapter->DisplayScanoutCaps.completion_source !=")
 ]
 require(fallback.index("AgxwDisplayDereferenceV3(Adapter)") <
-        fallback.index("AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU") <
+        fallback.index("AGXW_DISPLAY_SCANOUT_UNAVAILABLE") <
         fallback.index("goto OpenPublication") and
         "RegisterPresentCompletion" not in fallback and
         "ExAllocatePool2" not in fallback and
@@ -160,19 +164,71 @@ require(reference_stage < reference_call < map_attempt < map_call < map_result,
         "map diagnostics do not bracket physical-page and MapScanout calls")
 checks += 1
 
+reference_pages = MEMORY[
+    MEMORY.index("NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(") :
+    MEMORY.index("VOID AgxwDereferenceDisplayPhysicalPagesLocked(")
+]
+direct_primary = reference_pages[
+    reference_pages.index("if (allocation->DirectScanout)") :
+    reference_pages.index("else if (allocation->ContentDonor != NULL)")
+]
+require("allocation->Plan.direct_scanout == 0u" in direct_primary and
+        "allocation->Plan.primary == 0u" in direct_primary and
+        "allocation->Plan.shareable == 0u" in direct_primary and
+        "allocation->Plan.cached != 0u" in direct_primary and
+        "allocation->Plan.cpu_visible == 0u" in direct_primary and
+        "supplied_offset = 0u;" in direct_primary and
+        "ApertureOffset = 0u;" in direct_primary and
+        "adopted = TRUE;" in direct_primary,
+        "one-handle scanout primary does not resolve and sample its own "
+        "DCP-safe pages")
+checks += 1
+require("direct_backing = TRUE;" in direct_primary and
+        "if (direct_backing) {" in reference_pages and
+        "AGXW_DISPLAY_REFERENCE_DIRECT_BACKING" in reference_pages and
+        "if (!direct_backing) {" in reference_pages,
+        "direct primary can still be resolved or overwritten as a CPU "
+        "fallback mirror")
+checks += 1
+require("AGXW_DISPLAY_REFERENCE_FALLBACK" in mapper and
+        "PhysicalReferences[index].Fallback ==" in mapper,
+        "display cache-hit policy cannot distinguish direct backing from a "
+        "refreshable fallback mirror")
+checks += 1
+
 worker = DISPLAY[
     DISPLAY.index("static VOID AgxwDisplayFlipWorker(",
                   DISPLAY.index("static VOID AgxwDisplayFlipWorker(") + 1):
     DISPLAY.index("VOID AgxwQueueDisplayFlipWorker")
 ]
-require("AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU" in worker and
-        worker.count("AgxwCopyDisplayAllocationToFrameBuffer") == 2 and
+require("AgxwCopyDisplayAllocationToFrameBuffer" not in worker and
         "STATUS_GRAPHICS_PRESENT_OCCLUDED" in worker,
-        "CPU copy is not confined to diagnostic or panel-off compatibility")
+        "flip worker can still publish through an unfenced CPU framebuffer copy")
 checks += 1
 require("PresentScanout" in worker and "swap_id != 0u" in worker and
         "&adapter->DisplayPendingPresent.InUse, 1" in worker,
         "nonzero swap ids are not retained even when Present returns failure")
+checks += 1
+require("AgxwDisplayAllocationGpuWritePendingLocked" in worker and
+        worker.index("AgxwDisplayAllocationGpuWritePendingLocked") <
+        worker.index("PresentScanout") and
+        "gpu_write_blocked_allocation" in worker and
+        "if (!still_pending)" in worker,
+        "direct scanout can publish nested-runtime backing before GPU completion")
+checks += 1
+completion_dispatch = COMPLETION[
+    COMPLETION.index("static NTSTATUS AgxwCompletionDispatchOutcomesOwned"):
+    COMPLETION.index("static NTSTATUS AgxwCompletionDispatchOutcomes(")
+]
+require("AgxwQueueSubmitBackingFinalizeWritebackTokenLocked" in
+        completion_dispatch and
+        "AgxwQueueDisplayFlipWorker(Adapter);" in completion_dispatch and
+        completion_dispatch.index(
+            "AgxwQueueSubmitBackingFinalizeWritebackTokenLocked") <
+        completion_dispatch.index("ExReleasePushLockExclusive") <
+        completion_dispatch.index("AgxwQueueDisplayFlipWorker(Adapter);") <
+        completion_dispatch.index("AgxwCompletionNotifyScheduler"),
+        "GPU-write completion does not wake a deferred direct flip outside DeviceLock")
 checks += 1
 require("DisplayPendingPresent.InUse" in worker and
         "AgxwDisplayTakeNextFlip" in worker,
@@ -246,12 +302,11 @@ for token in (
 require("AgxwReferenceDisplayAllocation" not in worker,
         "repeated occluded retries can acquire duplicate allocation refs")
 checks += 1
-require(worker.index("AgxwDisplayDeferOccludedFlip") <
-        worker.index("AgxwCopyDisplayAllocationToFrameBuffer(",
-                     worker.index("AgxwDisplayDeferOccludedFlip")) <
-        worker.index("continue;", worker.index(
-            "AgxwDisplayDeferOccludedFlip")),
-        "compatibility completion is not bounded by retained deferred state")
+deferred_tail = worker[worker.index("AgxwDisplayDeferOccludedFlip") :]
+require("AgxwCopyDisplayAllocationToFrameBuffer(" not in deferred_tail and
+        "DisplayCompatCopySkippedCount" in deferred_tail and
+        "deferred = TRUE;" in deferred_tail,
+        "occluded retry does not retain deferred state without an unfenced copy")
 checks += 1
 require("deferredExit" not in worker and
         "AgxwQueueDisplayFlipWorker(adapter);" in worker and
@@ -437,13 +492,13 @@ checks += 1
 abandoned_case = completion[
     completion.index("APPLE_DISPLAY_PRESENT_ABANDONED"):
 ]
-require("AgxwCopyDisplayAllocationToFrameBuffer" in abandoned_case and
-        "NT_SUCCESS(compatibilityStatus)" in abandoned_case and
-        "DisplayFlipDisplayedAddress" in abandoned_case and
-        "DisplayFlipCompletedGeneration" in abandoned_case and
+require("AgxwCopyDisplayAllocationToFrameBuffer" not in abandoned_case and
+        "DisplayFlipDisplayedAddress" not in abandoned_case and
+        "DisplayFlipCompletedGeneration" not in abandoned_case and
+        "STATUS_INVALID_DEVICE_STATE" in abandoned_case and
         "DisplayFlipPoisoned" in abandoned_case and
-        "STATUS_SUCCESS" in abandoned_case,
-        "definitive A408 rejection lacks exact inherited-copy completion")
+        "AGXW_FLIP_POISON_INCOMPAT" in abandoned_case,
+        "definitive A408 rejection can advance a frame the panel never showed")
 checks += 1
 completed_case = completion[
     completion.index("APPLE_DISPLAY_PRESENT_COMPLETED"):
@@ -452,6 +507,27 @@ completed_case = completion[
 require("completedGeneration" in completed_case and
         "DisplayPendingPresent.Generation >" in completed_case,
         "direct completion can regress a compatibility-completed generation")
+checks += 1
+reported_update = completed_case[
+    completed_case.index("DisplayFlipReportedScanoutPa"):
+]
+require("DisplayPendingPresent.PrimaryAddress.QuadPart" in reported_update and
+        "DisplayPendingScanoutBasePa" not in reported_update,
+        "correlated completion does not preserve the exact VidMm retirement "
+        "cookie")
+checks += 1
+
+sync_completion = worker[
+    worker.index("APPLE_DISPLAY_COMPLETION_IBOOT_SYNC"):
+    worker.index("Remember what is on the panel")
+]
+sync_reported_update = sync_completion[
+    sync_completion.index("DisplayFlipReportedScanoutPa"):
+]
+require("address.QuadPart" in sync_reported_update and
+        "DisplayPendingScanoutBasePa" not in sync_reported_update,
+        "synchronous DCP completion does not preserve the exact VidMm "
+        "retirement cookie")
 checks += 1
 
 quiesce = DISPLAY[
@@ -515,9 +591,9 @@ for token in (
     require(f"diagnostics.{token}" in CAPS,
             f"QueryAdapterInfo does not export {token}")
     checks += 2
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 52u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 7896" in CONTRACT,
-        "direct-scanout bridge diagnostics are not published as v41")
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 9472" in CONTRACT,
+        "direct-scanout bridge diagnostics do not match the current ABI")
 checks += 1
 require('printf("DISPLAY_FLIP generation=%"' in PROBE and
         '" get_or_map=%"' in PROBE and

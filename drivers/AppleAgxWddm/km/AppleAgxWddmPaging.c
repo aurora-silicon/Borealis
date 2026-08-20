@@ -45,12 +45,46 @@ C_ASSERT(sizeof(struct agxw_paging_dma_token) == AGXW_PAGING_DMA_TOKEN_SIZE);
 #define AGXW_PAGE_TABLE_TWIN_FREE 0u
 #define AGXW_PAGE_TABLE_TWIN_PREPARED 1u
 #define AGXW_PAGE_TABLE_TWIN_LIVE 2u
+/* Allocate the fixed transaction reserve in bounded slabs, not 4,096
+ * individual MmAllocateContiguousMemory calls.  On Windows ARM64 each call
+ * can trade pages and initiate a system-wide cache sweep.  The old loop was
+ * caught twice in that path during AddDevice; one boot accumulated enough
+ * time at DISPATCH_LEVEL to trip 0x133.  A 4-MiB slab retains the exact same
+ * 16-KiB physical-contiguity contract for all 4,096 twins with only 16
+ * allocator/cache-maintenance transactions. */
+#define AGXW_PAGE_TABLE_TWINS_PER_SLAB 256u
+#define AGXW_PAGE_TABLE_TWIN_SLAB_COUNT \
+    ((AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY + \
+      AGXW_PAGE_TABLE_TWINS_PER_SLAB - 1u) / \
+     AGXW_PAGE_TABLE_TWINS_PER_SLAB)
 
 typedef struct _AGXW_PAGE_TABLE_TWIN_RECORD {
     PVOID CpuAddress;
     PHYSICAL_ADDRESS PhysicalAddress;
     ULONG State;
 } AGXW_PAGE_TABLE_TWIN_RECORD, *PAGXW_PAGE_TABLE_TWIN_RECORD;
+
+typedef struct _AGXW_PAGE_TABLE_TWIN_SLAB {
+    PVOID AllocationCpuAddress;
+    SIZE_T AllocationSize;
+    PVOID AlignedCpuAddress;
+    PHYSICAL_ADDRESS AlignedPhysicalAddress;
+    ULONG FirstTwinIndex;
+    ULONG TwinCount;
+} AGXW_PAGE_TABLE_TWIN_SLAB, *PAGXW_PAGE_TABLE_TWIN_SLAB;
+
+/* Records remain the first member so the existing adapter field continues to
+ * point at the same array ABI while also owning the slab teardown metadata.
+ * No AGXW_ADAPTER field or crash-snapshot offset needs to move. */
+typedef struct _AGXW_PAGE_TABLE_TWIN_RESERVE {
+    AGXW_PAGE_TABLE_TWIN_RECORD
+        Records[AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY];
+    AGXW_PAGE_TABLE_TWIN_SLAB
+        Slabs[AGXW_PAGE_TABLE_TWIN_SLAB_COUNT];
+} AGXW_PAGE_TABLE_TWIN_RESERVE, *PAGXW_PAGE_TABLE_TWIN_RESERVE;
+
+_Static_assert(offsetof(AGXW_PAGE_TABLE_TWIN_RESERVE, Records) == 0u,
+               "table-twin reserve record ABI");
 
 typedef struct _AGXW_PAGE_TABLE_TRANSACTION_SHADOW {
     PAGXW_PAGE_TABLE_SHADOW Shadow;
@@ -81,8 +115,91 @@ _Static_assert(sizeof(DXGK_UPDATEPAGETABLEFLAGS) == sizeof(UINT),
 _Static_assert(PAGE_SIZE == AGXW_WDDM_PAGE_SIZE,
                "WDDM aperture pages must be 4 KiB");
 
-static NTSTATUS AgxwAllocatePageTableHardwareTwin(
-    PVOID *HardwareOut, PHYSICAL_ADDRESS *PhysicalOut);
+static NTSTATUS AgxwAllocatePageTableTwinSlab(
+    PAGXW_PAGE_TABLE_TWIN_SLAB Slab, ULONG FirstTwinIndex,
+    ULONG TwinCount, PAGXW_PAGE_TABLE_TWIN_RECORD Records)
+{
+    PHYSICAL_ADDRESS lowest;
+    PHYSICAL_ADDRESS highest;
+    PHYSICAL_ADDRESS boundary;
+    PHYSICAL_ADDRESS raw_physical;
+    PHYSICAL_ADDRESS aligned_physical;
+    SIZE_T twin_bytes;
+    SIZE_T allocation_size;
+    SIZE_T alignment_offset;
+    PVOID raw;
+    PUCHAR aligned;
+    ULONG index;
+
+    if (Slab == NULL || Records == NULL || TwinCount == 0u ||
+        TwinCount > AGXW_PAGE_TABLE_TWINS_PER_SLAB ||
+        FirstTwinIndex >= AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY ||
+        TwinCount > AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY - FirstTwinIndex)
+        return STATUS_INVALID_PARAMETER;
+    twin_bytes = (SIZE_T)TwinCount * (SIZE_T)AGXW_PAGE_SIZE;
+    if (twin_bytes / (SIZE_T)AGXW_PAGE_SIZE != (SIZE_T)TwinCount ||
+        twin_bytes > MAXSIZE_T - ((SIZE_T)AGXW_PAGE_SIZE - PAGE_SIZE))
+        return STATUS_INTEGER_OVERFLOW;
+    /* Windows guarantees a page-aligned contiguous allocation.  Reserve the
+     * maximum additional 12 KiB needed to align that physical run to the
+     * AGX native 16-KiB page boundary, then carve fixed-size twins from it. */
+    allocation_size = twin_bytes + ((SIZE_T)AGXW_PAGE_SIZE - PAGE_SIZE);
+    lowest.QuadPart = (LONGLONG)PAGE_SIZE;
+    highest.QuadPart =
+        (LONGLONG)(AGXW_PHYSICAL_ADDRESS_LIMIT - UINT64_C(1));
+    boundary.QuadPart = 0;
+    raw = MmAllocateContiguousMemorySpecifyCache(
+        allocation_size, lowest, highest, boundary, MmCached);
+    if (raw == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    raw_physical = MmGetPhysicalAddress(raw);
+    if (raw_physical.QuadPart <= 0) {
+        MmFreeContiguousMemory(raw);
+        return STATUS_DATATYPE_MISALIGNMENT;
+    }
+    alignment_offset =
+        ((SIZE_T)AGXW_PAGE_SIZE -
+         ((SIZE_T)raw_physical.QuadPart &
+          ((SIZE_T)AGXW_PAGE_SIZE - 1u))) &
+        ((SIZE_T)AGXW_PAGE_SIZE - 1u);
+    if (alignment_offset > allocation_size ||
+        twin_bytes > allocation_size - alignment_offset) {
+        MmFreeContiguousMemory(raw);
+        return STATUS_INTEGER_OVERFLOW;
+    }
+    aligned = (PUCHAR)raw + alignment_offset;
+    aligned_physical.QuadPart =
+        raw_physical.QuadPart + (LONGLONG)alignment_offset;
+    if (((uint64_t)aligned_physical.QuadPart &
+         (AGXW_PAGE_SIZE - 1u)) != 0u ||
+        (uint64_t)aligned_physical.QuadPart >=
+            AGXW_PHYSICAL_ADDRESS_LIMIT ||
+        twin_bytes > AGXW_PHYSICAL_ADDRESS_LIMIT -
+                         (uint64_t)aligned_physical.QuadPart) {
+        MmFreeContiguousMemory(raw);
+        return STATUS_DATATYPE_MISALIGNMENT;
+    }
+    RtlZeroMemory(aligned, twin_bytes);
+    KeMemoryBarrier();
+    Slab->AllocationCpuAddress = raw;
+    Slab->AllocationSize = allocation_size;
+    Slab->AlignedCpuAddress = aligned;
+    Slab->AlignedPhysicalAddress = aligned_physical;
+    Slab->FirstTwinIndex = FirstTwinIndex;
+    Slab->TwinCount = TwinCount;
+    for (index = 0u; index < TwinCount; index++) {
+        PAGXW_PAGE_TABLE_TWIN_RECORD record =
+            &Records[FirstTwinIndex + index];
+
+        record->CpuAddress =
+            aligned + (SIZE_T)index * (SIZE_T)AGXW_PAGE_SIZE;
+        record->PhysicalAddress.QuadPart =
+            aligned_physical.QuadPart +
+            (LONGLONG)((SIZE_T)index * (SIZE_T)AGXW_PAGE_SIZE);
+        record->State = AGXW_PAGE_TABLE_TWIN_FREE;
+    }
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS AgxwAllocateGdiDmaTwin(
     PVOID *HardwareOut, PHYSICAL_ADDRESS *PhysicalOut)
@@ -153,9 +270,10 @@ static VOID AgxwPageTableShadowDiscardBacking(
 static NTSTATUS AgxwInitializePageTableTransactionState(
     PAGXW_ADAPTER Adapter)
 {
+    PAGXW_PAGE_TABLE_TWIN_RESERVE reserve;
     PAGXW_PAGE_TABLE_TWIN_RECORD records;
-    SIZE_T records_size;
-    ULONG index;
+    PAGXW_PAGE_TABLE_TWIN_SLAB slabs;
+    ULONG slab_index;
     NTSTATUS status = STATUS_SUCCESS;
 
     if (Adapter == NULL || Adapter->PageTableShadows == NULL ||
@@ -163,40 +281,33 @@ static NTSTATUS AgxwInitializePageTableTransactionState(
         Adapter->PageTableTransactionStorage != NULL)
         return STATUS_INVALID_PARAMETER;
 
-    records_size = (SIZE_T)AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY *
-                   sizeof(*records);
-    records = (PAGXW_PAGE_TABLE_TWIN_RECORD)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, records_size,
+    reserve = (PAGXW_PAGE_TABLE_TWIN_RESERVE)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(*reserve),
         AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG);
-    if (records == NULL)
+    if (reserve == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
-    RtlZeroMemory(records, records_size);
+    RtlZeroMemory(reserve, sizeof(*reserve));
+    records = reserve->Records;
+    slabs = reserve->Slabs;
     Adapter->PageTableTwinReserveRecords = records;
     Adapter->PageTableTwinReserveCapacity =
         AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY;
-    for (index = 0u;
-         index < Adapter->PageTableTwinReserveCapacity; index++) {
-        ULONG prior;
+    for (slab_index = 0u;
+         slab_index < AGXW_PAGE_TABLE_TWIN_SLAB_COUNT;
+         slab_index++) {
+        ULONG first =
+            slab_index * AGXW_PAGE_TABLE_TWINS_PER_SLAB;
+        ULONG remaining =
+            Adapter->PageTableTwinReserveCapacity - first;
+        ULONG count = remaining < AGXW_PAGE_TABLE_TWINS_PER_SLAB
+                          ? remaining
+                          : AGXW_PAGE_TABLE_TWINS_PER_SLAB;
 
-        status = AgxwAllocatePageTableHardwareTwin(
-            &records[index].CpuAddress,
-            &records[index].PhysicalAddress);
+        status = AgxwAllocatePageTableTwinSlab(
+            &slabs[slab_index], first, count, records);
         if (!NT_SUCCESS(status))
-            break;
-        RtlZeroMemory(
-            records[index].CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
-        for (prior = 0u; prior < index; prior++) {
-            if (records[prior].PhysicalAddress.QuadPart ==
-                records[index].PhysicalAddress.QuadPart) {
-                status = STATUS_OBJECT_NAME_COLLISION;
-                break;
-            }
-        }
-        if (!NT_SUCCESS(status))
-            break;
+            return status;
     }
-    if (!NT_SUCCESS(status))
-        return status;
 
     Adapter->PageTableTransactionStorageSize =
         sizeof(AGXW_PAGE_TABLE_TRANSACTION);
@@ -222,7 +333,9 @@ static NTSTATUS AgxwInitializePageTableTransactionState(
 
 static VOID AgxwDestroyPageTableTransactionState(PAGXW_ADAPTER Adapter)
 {
+    PAGXW_PAGE_TABLE_TWIN_RESERVE reserve;
     PAGXW_PAGE_TABLE_TWIN_RECORD records;
+    PAGXW_PAGE_TABLE_TWIN_SLAB slabs;
     ULONG index;
 
     if (Adapter == NULL)
@@ -237,22 +350,23 @@ static VOID AgxwDestroyPageTableTransactionState(PAGXW_ADAPTER Adapter)
     }
     records = (PAGXW_PAGE_TABLE_TWIN_RECORD)
         Adapter->PageTableTwinReserveRecords;
+    reserve = (PAGXW_PAGE_TABLE_TWIN_RESERVE)records;
+    slabs = reserve != NULL ? reserve->Slabs : NULL;
     for (index = 0u;
-         records != NULL && index < Adapter->PageTableTwinReserveCapacity;
+         slabs != NULL && index < AGXW_PAGE_TABLE_TWIN_SLAB_COUNT;
          index++) {
-        if (records[index].CpuAddress != NULL) {
+        if (slabs[index].AllocationCpuAddress != NULL) {
             RtlSecureZeroMemory(
-                records[index].CpuAddress, (SIZE_T)AGXW_PAGE_SIZE);
-            MmFreeContiguousMemory(records[index].CpuAddress);
+                slabs[index].AlignedCpuAddress,
+                (SIZE_T)slabs[index].TwinCount *
+                    (SIZE_T)AGXW_PAGE_SIZE);
+            MmFreeContiguousMemory(slabs[index].AllocationCpuAddress);
         }
     }
-    if (records != NULL) {
-        RtlSecureZeroMemory(
-            records,
-            (SIZE_T)Adapter->PageTableTwinReserveCapacity *
-                sizeof(*records));
+    if (reserve != NULL) {
+        RtlSecureZeroMemory(reserve, sizeof(*reserve));
         ExFreePoolWithTag(
-            records, AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG);
+            reserve, AGXW_PAGE_TABLE_TRANSACTION_POOL_TAG);
     }
     if (Adapter->PageTableTransactionStorage != NULL) {
         RtlSecureZeroMemory(
@@ -885,49 +999,6 @@ static VOID AgxwBindProvisionalPageTableShadowsLocked(
             Adapter->PageTableShadowGeneration++;
         shadow->Generation = Adapter->PageTableShadowGeneration;
     }
-}
-
-static NTSTATUS AgxwAllocatePageTableHardwareTwin(
-    PVOID *HardwareOut, PHYSICAL_ADDRESS *PhysicalOut)
-{
-    PHYSICAL_ADDRESS lowest;
-    PHYSICAL_ADDRESS highest;
-    PHYSICAL_ADDRESS boundary;
-    PHYSICAL_ADDRESS physical;
-    PVOID hardware;
-
-    if (HardwareOut != NULL) {
-        *HardwareOut = NULL;
-    }
-    if (PhysicalOut != NULL) {
-        RtlZeroMemory(PhysicalOut, sizeof(*PhysicalOut));
-    }
-    if (HardwareOut == NULL || PhysicalOut == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    lowest.QuadPart = (LONGLONG)AGXW_PAGE_SIZE;
-    highest.QuadPart =
-        (LONGLONG)(AGXW_PHYSICAL_ADDRESS_LIMIT - UINT64_C(1));
-    boundary.QuadPart = (LONGLONG)AGXW_PAGE_SIZE;
-    hardware = MmAllocateContiguousMemorySpecifyCache(
-        (SIZE_T)AGXW_PAGE_SIZE, lowest, highest, boundary, MmCached);
-    if (hardware == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    physical = MmGetPhysicalAddress(hardware);
-    if (physical.QuadPart <= 0 ||
-        ((uint64_t)physical.QuadPart & (AGXW_PAGE_SIZE - 1u)) != 0u ||
-        (uint64_t)physical.QuadPart >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
-        AGXW_PAGE_SIZE > AGXW_PHYSICAL_ADDRESS_LIMIT -
-                             (uint64_t)physical.QuadPart) {
-        MmFreeContiguousMemory(hardware);
-        return STATUS_DATATYPE_MISALIGNMENT;
-    }
-
-    *HardwareOut = hardware;
-    *PhysicalOut = physical;
-    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwPageTableTransactionBeginLocked(
@@ -1682,6 +1753,90 @@ BOOLEAN AgxwResolveHistoricalPageTableRootLocked(
     return TRUE;
 }
 
+/* DeviceLock must be held.  Hardware twins already live in sixteen physically
+ * contiguous slabs.  Resolve through that ownership ledger directly instead
+ * of linearly scanning all 4,096 shadow objects for every command-stream read.
+ * A LIVE reserve record is equivalent to an InUse shadow: transaction commit
+ * publishes both under DeviceLock and shadow release returns the record to
+ * FREE before the lock is dropped. */
+static BOOLEAN AgxwResolvePageTableTwinSpanLocked(
+    PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress, SIZE_T Length,
+    uint64_t *CpuCookie)
+{
+    PAGXW_PAGE_TABLE_TWIN_RESERVE reserve;
+    PAGXW_PAGE_TABLE_TWIN_RECORD records;
+    ULONG slab_index;
+
+    if (CpuCookie != NULL)
+        *CpuCookie = 0u;
+    if (Adapter == NULL || CpuCookie == NULL || Length == 0u ||
+        PhysicalAddress == 0u ||
+        PhysicalAddress >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+        (uint64_t)Length >
+            AGXW_PHYSICAL_ADDRESS_LIMIT - PhysicalAddress ||
+        Adapter->PageTableTwinReserveRecords == NULL ||
+        Adapter->PageTableTwinReserveCapacity !=
+            AGXW_PAGE_TABLE_TWIN_RESERVE_CAPACITY)
+        return FALSE;
+
+    records = (PAGXW_PAGE_TABLE_TWIN_RECORD)
+        Adapter->PageTableTwinReserveRecords;
+    reserve = (PAGXW_PAGE_TABLE_TWIN_RESERVE)records;
+    for (slab_index = 0u;
+         slab_index < AGXW_PAGE_TABLE_TWIN_SLAB_COUNT;
+         slab_index++) {
+        PAGXW_PAGE_TABLE_TWIN_SLAB slab = &reserve->Slabs[slab_index];
+        uint64_t base;
+        uint64_t slab_bytes;
+        uint64_t offset;
+        uint64_t twin_offset;
+        SIZE_T within_twin;
+        ULONG twin_in_slab;
+        ULONG record_index;
+        PAGXW_PAGE_TABLE_TWIN_RECORD record;
+
+        if (slab->AlignedCpuAddress == NULL ||
+            slab->AlignedPhysicalAddress.QuadPart <= 0 ||
+            slab->TwinCount == 0u ||
+            slab->TwinCount > AGXW_PAGE_TABLE_TWINS_PER_SLAB ||
+            slab->FirstTwinIndex >=
+                Adapter->PageTableTwinReserveCapacity ||
+            slab->TwinCount > Adapter->PageTableTwinReserveCapacity -
+                                  slab->FirstTwinIndex)
+            return FALSE;
+        base = (uint64_t)slab->AlignedPhysicalAddress.QuadPart;
+        slab_bytes = (uint64_t)slab->TwinCount * AGXW_PAGE_SIZE;
+        if ((base & (AGXW_PAGE_SIZE - 1u)) != 0u ||
+            base >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+            slab_bytes > AGXW_PHYSICAL_ADDRESS_LIMIT - base)
+            return FALSE;
+        if (PhysicalAddress < base ||
+            PhysicalAddress - base >= slab_bytes)
+            continue;
+
+        offset = PhysicalAddress - base;
+        within_twin = (SIZE_T)(offset & (AGXW_PAGE_SIZE - 1u));
+        if (Length > (SIZE_T)AGXW_PAGE_SIZE - within_twin)
+            return FALSE;
+        twin_in_slab = (ULONG)(offset / AGXW_PAGE_SIZE);
+        record_index = slab->FirstTwinIndex + twin_in_slab;
+        record = &records[record_index];
+        twin_offset = (uint64_t)twin_in_slab * AGXW_PAGE_SIZE;
+        if (record->State != AGXW_PAGE_TABLE_TWIN_LIVE ||
+            record->CpuAddress !=
+                (PVOID)((PUCHAR)slab->AlignedCpuAddress +
+                        (SIZE_T)twin_offset) ||
+            record->PhysicalAddress.QuadPart <= 0 ||
+            (uint64_t)record->PhysicalAddress.QuadPart !=
+                base + twin_offset)
+            return FALSE;
+        *CpuCookie = (uint64_t)(ULONG_PTR)(
+            (PUCHAR)record->CpuAddress + within_twin);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 /* DeviceLock must be held. Imported tables are allocationless VidMm paging
  * allocations; ordinary BO MDLs are deliberately excluded from this reverse
  * lookup so a large render allocation cannot be mistaken for a page table. */
@@ -1689,35 +1844,10 @@ _Use_decl_annotations_
 BOOLEAN AgxwResolveGpuCpuPageLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress, uint64_t *CpuCookie)
 {
-    ULONG shadow_index;
-
-    if (CpuCookie != NULL) {
-        *CpuCookie = 0u;
-    }
-    if (Adapter == NULL || CpuCookie == NULL ||
-        (PhysicalAddress & (AGXW_PAGE_SIZE - 1u)) != 0u ||
-        PhysicalAddress == 0u ||
-        PhysicalAddress >= AGXW_PHYSICAL_ADDRESS_LIMIT) {
+    if ((PhysicalAddress & (AGXW_PAGE_SIZE - 1u)) != 0u)
         return FALSE;
-    }
-    if (Adapter->PageTableShadows != NULL) {
-        for (shadow_index = 0u;
-             shadow_index < Adapter->PageTableShadowCapacity;
-             shadow_index++) {
-            PAGXW_PAGE_TABLE_SHADOW shadow =
-                &Adapter->PageTableShadows[shadow_index];
-
-            if (shadow->InUse && shadow->HardwareCpuAddress != NULL &&
-                shadow->HardwarePhysicalAddress.QuadPart > 0 &&
-                (uint64_t)shadow->HardwarePhysicalAddress.QuadPart ==
-                    PhysicalAddress) {
-                *CpuCookie =
-                    (uint64_t)(ULONG_PTR)shadow->HardwareCpuAddress;
-                return TRUE;
-            }
-        }
-    }
-    return FALSE;
+    return AgxwResolvePageTableTwinSpanLocked(
+        Adapter, PhysicalAddress, (SIZE_T)AGXW_PAGE_SIZE, CpuCookie);
 }
 
 /* DeviceLock must be held. Resolve only memory whose lifetime is represented
@@ -1730,48 +1860,8 @@ BOOLEAN AgxwResolveGpuReadbackCpuSpanLocked(
     PAGXW_ADAPTER Adapter, uint64_t PhysicalAddress, SIZE_T Length,
     uint64_t *CpuCookie)
 {
-    ULONG shadow_index;
-
-    if (CpuCookie != NULL) {
-        *CpuCookie = 0u;
-    }
-    if (Adapter == NULL || CpuCookie == NULL || Length == 0u ||
-        PhysicalAddress == 0u || PhysicalAddress >=
-            AGXW_PHYSICAL_ADDRESS_LIMIT ||
-        (uint64_t)Length >
-            AGXW_PHYSICAL_ADDRESS_LIMIT - PhysicalAddress) {
-        return FALSE;
-    }
-
-    if (Adapter->PageTableShadows != NULL) {
-        for (shadow_index = 0u;
-             shadow_index < Adapter->PageTableShadowCapacity;
-             shadow_index++) {
-            PAGXW_PAGE_TABLE_SHADOW shadow =
-                &Adapter->PageTableShadows[shadow_index];
-            uint64_t base;
-            uint64_t offset;
-
-            if (!shadow->InUse || shadow->HardwareCpuAddress == NULL ||
-                shadow->HardwarePhysicalAddress.QuadPart <= 0) {
-                continue;
-            }
-            base = (uint64_t)shadow->HardwarePhysicalAddress.QuadPart;
-            if (PhysicalAddress < base) {
-                continue;
-            }
-            offset = PhysicalAddress - base;
-            if (offset >= AGXW_PAGE_SIZE ||
-                (uint64_t)Length > AGXW_PAGE_SIZE - offset) {
-                continue;
-            }
-            *CpuCookie = (uint64_t)(ULONG_PTR)(
-                (PUCHAR)shadow->HardwareCpuAddress + (SIZE_T)offset);
-            return TRUE;
-        }
-    }
-
-    return FALSE;
+    return AgxwResolvePageTableTwinSpanLocked(
+        Adapter, PhysicalAddress, Length, CpuCookie);
 }
 
 static VOID AgxwPagingLock(PAGXW_ADAPTER Adapter)

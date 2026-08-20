@@ -196,7 +196,7 @@ for token in (
     "AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK",
     "DXGK_PRESENT_SOURCE_INDEX",
     "AgxwGetAllocationPagingPlan(",
-    "source_plan.shareable != 0u",
+    "source_plan.shareable == 0u",
     "RtlZeroMemory(pPresent->pDmaBufferPrivateData",
     "return STATUS_SUCCESS;",
 ):

@@ -843,10 +843,109 @@ static NTSTATUS AgxwSubmitWaitForPriorEventsRetirementLocked(
  * AppleAgxWddmCompletion.c so the two never collide. */
 static VOID AgxwSubmitNotePoison(PAGXW_ADAPTER Adapter, LONG Site)
 {
-    if (Adapter == NULL)
+    /* The site is forensics only -- CompletionPoisoned is the flag that
+     * actually changes behaviour, and it is set by the caller regardless. */
+    if (Adapter == NULL || !AgxwDiagnosticsCountersEnabled(Adapter))
         return;
     (void)InterlockedCompareExchange(
         &Adapter->CompletionPoisonSite, Site, 0);
+}
+
+/* ---------------------------------------------------------------------------
+ * The runtime diagnostics gate
+ *
+ * Everything below named AgxwSubmitDiagCapture* is per-submission forensics,
+ * and it is not free.  A single submission walks the UAT for the CDM stream,
+ * the USC exec base, up to twenty render blocks and the compute pipeline/code
+ * pages, then copies 124 compute words and roughly 250 render words out of GPU
+ * memory -- every array preceded by its own page walk and physical read.  On
+ * the DWM/D3D11 hot path that dominates DxgkDdiSubmitCommandVirtual.
+ *
+ * AgxwDiagnosticsLevel in the devnode driver key (see AGXW_DIAG_LEVEL_* in
+ * agxw_contract.h) now selects how much of it runs, snapshotted once at
+ * StartDevice and tested here with a plain volatile load. The default is OFF;
+ * a full capture must be requested explicitly for one diagnostic boot.
+ *
+ * NOTHING in this file is unconditional.  AGXW_DIAG_LEVEL_OFF means exactly
+ * that: not a walk, not a copy, not a single InterlockedIncrement of a
+ * counter.  Level 1 keeps only the stores that are already-in-a-register
+ * scalars (entry/failure counts, plan facts, transport status) for a machine
+ * that still wants to know submissions are arriving; level 0 gives that up
+ * too.  Counters that this driver READS to decide what to do -- SubmitInFlight,
+ * SubmissionPublicationInFlight, the poison latches, Started/Stopping,
+ * AllocationFallbackInUse -- are control state, not diagnostics, and are
+ * deliberately untouched by the gate.
+ * ------------------------------------------------------------------------- */
+
+/* Byte spans of the AGXW_ADAPTER ranges owned exclusively by the capture
+ * family.  Pinned: a field inserted into any of them that is NOT capture-owned
+ * would otherwise be silently stamped "not captured" by the seed below. */
+#define AGXW_DIAG_SPAN(First, Limit)                                        \
+    ((SIZE_T)(FIELD_OFFSET(AGXW_ADAPTER, Limit) -                           \
+              FIELD_OFFSET(AGXW_ADAPTER, First)))
+
+_Static_assert(
+    AGXW_DIAG_SPAN(SubmitDiagVmId, SubmitDiagWorkDvaLow) == 108u,
+    "plan capture span");
+_Static_assert(
+    AGXW_DIAG_SPAN(SubmitDiagDmaVmId, SubmitTransportAttempts) == 92u,
+    "dma path capture span");
+_Static_assert(
+    AGXW_DIAG_SPAN(SubmitComputeHelperBinary, SubmitRenderGeneration) == 808u,
+    "compute capture span");
+_Static_assert(
+    AGXW_DIAG_SPAN(SubmitRenderGeneration, SubmitBarrierElisionAttemptCount) ==
+        4760u,
+    "render capture span");
+
+/* Say "never measured", once.
+ *
+ * A gated boot must not leave zeroes where a measurement used to be: a zero
+ * walk status reads as NTASI_AGX_UAT_OK and a zero captured word reads as an
+ * observed zero, and this project has already lost time to exactly that
+ * confusion.  Stamp every capture-owned range with AGXW_DIAG_NOT_CAPTURED_BYTE
+ * the first time a capture is refused, then never again -- so the cost is one
+ * InterlockedCompareExchange per submission, not one memset.
+ *
+ * DeviceLock is held by every caller. */
+static VOID AgxwSubmitDiagSeedNotCapturedLocked(
+    _Inout_opt_ PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    if (InterlockedCompareExchange(
+            &Adapter->SubmitDiagNotCapturedSeeded, 1, 0) != 0)
+        return;
+    RtlFillMemory(
+        (PVOID)(ULONG_PTR)&Adapter->SubmitDiagVmId,
+        AGXW_DIAG_SPAN(SubmitDiagVmId, SubmitDiagWorkDvaLow),
+        AGXW_DIAG_NOT_CAPTURED_BYTE);
+    RtlFillMemory(
+        (PVOID)(ULONG_PTR)&Adapter->SubmitDiagDmaVmId,
+        AGXW_DIAG_SPAN(SubmitDiagDmaVmId, SubmitTransportAttempts),
+        AGXW_DIAG_NOT_CAPTURED_BYTE);
+    RtlFillMemory(
+        (PVOID)(ULONG_PTR)&Adapter->SubmitComputeHelperBinary,
+        AGXW_DIAG_SPAN(SubmitComputeHelperBinary, SubmitRenderGeneration),
+        AGXW_DIAG_NOT_CAPTURED_BYTE);
+    RtlFillMemory(
+        (PVOID)(ULONG_PTR)&Adapter->SubmitRenderGeneration,
+        AGXW_DIAG_SPAN(SubmitRenderGeneration,
+                       SubmitBarrierElisionAttemptCount),
+        AGXW_DIAG_NOT_CAPTURED_BYTE);
+    KeMemoryBarrier();
+}
+
+/* May the expensive capture family run?  On the first refusal this also
+ * stamps the "not captured" sentinel, so a caller never has to remember to. */
+static BOOLEAN AgxwSubmitDiagCaptureAllowed(_Inout_opt_ PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return FALSE;
+    if (AgxwDiagnosticsCaptureEnabled(Adapter))
+        return TRUE;
+    AgxwSubmitDiagSeedNotCapturedLocked(Adapter);
+    return FALSE;
 }
 
 static VOID AgxwSubmitDiagStore64(
@@ -856,6 +955,34 @@ static VOID AgxwSubmitDiagStore64(
     (void)InterlockedExchange(High, (LONG)(uint32_t)(Value >> 32));
 }
 
+static VOID AgxwSubmitDiagRecordFullscreenRender(
+    _Inout_ PAGXW_ADAPTER Adapter, uint32_t SubmitGeneration,
+    uint32_t Width, uint32_t Height, uint64_t TargetDva,
+    uint64_t TargetPa, int WalkStatus)
+{
+    LONG serial;
+    struct agxw_fullscreen_render_event *event;
+
+    serial = InterlockedIncrement(&Adapter->FullscreenRenderEventCount);
+    if (serial <= 0) {
+        (void)InterlockedExchange(&Adapter->FullscreenRenderEventCount, 1);
+        serial = 1;
+    }
+    event = &Adapter->FullscreenRenderEvents[
+        ((uint32_t)serial - 1u) % AGXW_SCANOUT_EVENT_RING_COUNT];
+    event->serial = 0u;
+    event->submit_generation = SubmitGeneration;
+    event->width = Width;
+    event->height = Height;
+    event->target_dva_low = (uint32_t)TargetDva;
+    event->target_dva_high = (uint32_t)(TargetDva >> 32);
+    event->target_pa_low = (uint32_t)TargetPa;
+    event->target_pa_high = (uint32_t)(TargetPa >> 32);
+    event->walk_status = WalkStatus;
+    KeMemoryBarrier();
+    (void)InterlockedExchange((volatile LONG *)&event->serial, serial);
+}
+
 /* Name the GPU VA that failed a submission-validation UAT walk.  Sticky-first:
  * the earliest rejection explains the cause, and later ones are usually the
  * same range re-declared by the next frame. */
@@ -863,7 +990,7 @@ static VOID AgxwSubmitDiagNoteWalkFailure(
     _Inout_opt_ PAGXW_ADAPTER Adapter, uint32_t Site, uint32_t VmId,
     uint64_t GpuVa)
 {
-    if (Adapter == NULL)
+    if (Adapter == NULL || !AgxwDiagnosticsCountersEnabled(Adapter))
         return;
     if (InterlockedCompareExchange(
             &Adapter->SubmitDiagWalkFailSite, (LONG)Site, 0) != 0)
@@ -881,7 +1008,7 @@ static VOID AgxwSubmitDiagDdiEnter(
     uint64_t context = 0u;
     uint64_t dma_va = 0u;
 
-    if (Adapter == NULL ||
+    if (Adapter == NULL || !AgxwDiagnosticsCountersEnabled(Adapter) ||
         (Submit != NULL && Submit->Flags.Paging))
         return;
     (void)InterlockedIncrement(&Adapter->SubmitDiagDdiEntryCount);
@@ -918,8 +1045,9 @@ static VOID AgxwSubmitDiagDdiFinish(
     _Inout_opt_ PAGXW_ADAPTER Adapter, LONG Stage, NTSTATUS Status)
 {
     /* A zero entry count means this callback is completing a paging packet;
-     * leave the sticky user-submit record untouched. */
-    if (Adapter == NULL ||
+     * leave the sticky user-submit record untouched.  It is also what a gated
+     * DdiEnter leaves behind, so the level test below is belt and braces. */
+    if (Adapter == NULL || !AgxwDiagnosticsCountersEnabled(Adapter) ||
         InterlockedCompareExchange(
             &Adapter->SubmitDiagDdiEntryCount, 0, 0) == 0)
         return;
@@ -960,6 +1088,10 @@ static VOID AgxwSubmitDiagCaptureDmaPathLocked(
     uint32_t index;
 
     if (Adapter == NULL || Source == NULL)
+        return;
+    /* Wholly expensive: two TTBAT reads, a full path snapshot and a UAT walk,
+     * for a record nothing but the diagnostics blob consumes. */
+    if (!AgxwSubmitDiagCaptureAllowed(Adapter))
         return;
     RtlZeroMemory(&ops, sizeof(ops));
     RtlZeroMemory(&snapshot, sizeof(snapshot));
@@ -1029,9 +1161,38 @@ static VOID AgxwSubmitDiagCapturePlanLocked(
     uint64_t leaf = 0u;
     uint32_t words[4] = {0u, 0u, 0u, 0u};
     int walk_status = NTASI_AGX_UAT_ERR_ARGUMENT;
+    BOOLEAN capture;
 
     if (Adapter == NULL || Source == NULL || View == NULL || Plan == NULL)
         return;
+    capture = AgxwDiagnosticsCaptureEnabled(Adapter);
+    if (!AgxwDiagnosticsCountersEnabled(Adapter)) {
+        AgxwSubmitDiagSeedNotCapturedLocked(Adapter);
+        return;
+    }
+    /* The per-submission RESET half of the transport/publish record.  Its
+     * other half (the real status, committed and terminal-fault stores near
+     * the end of the DDI) is gated on the same cached level, because reset and
+     * record must never be gated apart: SubmitTerminalFaulted would otherwise
+     * turn from "this submission faulted" into "some submission faulted, once,
+     * at an unknown time". */
+    (void)InterlockedExchange(&Adapter->SubmitDiagWorkDvaLow, 0);
+    (void)InterlockedExchange(&Adapter->SubmitDiagWorkDvaHigh, 0);
+    (void)InterlockedExchange(&Adapter->SubmitDiagComputeRingCount, 0);
+    (void)InterlockedExchange(&Adapter->SubmitDiagTargetStamp, 0);
+    (void)InterlockedExchange(&Adapter->SubmitTransportAttempts, 0);
+    (void)InterlockedExchange(
+        &Adapter->SubmitTransportStatus, (LONG)STATUS_PENDING);
+    (void)InterlockedExchange(&Adapter->SubmitTransportCommitted, 0);
+    (void)InterlockedExchange(&Adapter->SubmitTransportIrreversible, 0);
+    (void)InterlockedExchange(&Adapter->SubmitTerminalFaulted, 0);
+    (void)InterlockedExchange(
+        &Adapter->SubmitPublishStatus, (LONG)STATUS_PENDING);
+    if (!capture) {
+        /* Seed BEFORE the free scalars below, so the one-shot stamp can never
+         * overwrite a value this call is about to publish. */
+        AgxwSubmitDiagSeedNotCapturedLocked(Adapter);
+    }
     (void)InterlockedExchange(&Adapter->SubmitDiagPhase, 0);
     (void)InterlockedExchange(
         &Adapter->SubmitDiagVmId, (LONG)View->VmId);
@@ -1071,6 +1232,14 @@ static VOID AgxwSubmitDiagCapturePlanLocked(
     AgxwSubmitDiagStore64(
         &Adapter->SubmitDiagCdmEndLow,
         &Adapter->SubmitDiagCdmEndHigh, cdm_end);
+    if (!capture) {
+        /* Level 1 stops here.  Everything above was already in a register;
+         * everything below walks the UAT, reads physical memory, or clears a
+         * multi-word capture array that is now stamped "not captured". */
+        (void)InterlockedIncrement(&Adapter->SubmitDiagGeneration);
+        (void)InterlockedExchange(&Adapter->SubmitDiagPhase, 1);
+        return;
+    }
     (void)InterlockedExchange(&Adapter->SubmitDiagCdmPhysicalLow, 0);
     (void)InterlockedExchange(&Adapter->SubmitDiagCdmPhysicalHigh, 0);
     if (cdm_base != 0u) {
@@ -1107,18 +1276,6 @@ static VOID AgxwSubmitDiagCapturePlanLocked(
         &Adapter->SubmitDiagUscPhysicalLow,
         &Adapter->SubmitDiagUscPhysicalHigh,
         walk_status == NTASI_AGX_UAT_OK ? physical : 0u);
-    (void)InterlockedExchange(&Adapter->SubmitDiagWorkDvaLow, 0);
-    (void)InterlockedExchange(&Adapter->SubmitDiagWorkDvaHigh, 0);
-    (void)InterlockedExchange(&Adapter->SubmitDiagComputeRingCount, 0);
-    (void)InterlockedExchange(&Adapter->SubmitDiagTargetStamp, 0);
-    (void)InterlockedExchange(&Adapter->SubmitTransportAttempts, 0);
-    (void)InterlockedExchange(
-        &Adapter->SubmitTransportStatus, (LONG)STATUS_PENDING);
-    (void)InterlockedExchange(&Adapter->SubmitTransportCommitted, 0);
-    (void)InterlockedExchange(&Adapter->SubmitTransportIrreversible, 0);
-    (void)InterlockedExchange(&Adapter->SubmitTerminalFaulted, 0);
-    (void)InterlockedExchange(
-        &Adapter->SubmitPublishStatus, (LONG)STATUS_PENDING);
     (void)InterlockedExchange(&Adapter->SubmitComputeHelperBinary, 0);
     (void)InterlockedExchange(&Adapter->SubmitComputeHelperCfg, 0);
     (void)InterlockedExchange(&Adapter->SubmitComputeSamplerCount, 0);
@@ -1231,6 +1388,10 @@ static VOID AgxwSubmitDiagCaptureComputeMaterializedLocked(
 
     if (Adapter == NULL || Source == NULL || View == NULL || Plan == NULL ||
         Backing == NULL || Transaction == NULL)
+        return;
+    /* 124 words of compute capture, each array preceded by a page walk and a
+     * physical read.  Nothing in the submission path consumes any of it. */
+    if (!AgxwSubmitDiagCaptureAllowed(Adapter))
         return;
     for (index = 0u; index < Plan->hardware_command_count; index++) {
         if (Plan->commands[index].cmd_type == NTASI_KMD_UAPI_CMD_COMPUTE) {
@@ -1489,7 +1650,10 @@ static NTSTATUS AgxwSubmitApplyAdvisoryShadowRangeLocked(
         Adapter, Source, GpuVa, Length, Action);
 
     if (status == STATUS_CONFLICTING_ADDRESSES) {
-        (VOID)InterlockedIncrement(&Adapter->SubmitDiagAdvisoryUnmappedCount);
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedIncrement(
+                &Adapter->SubmitDiagAdvisoryUnmappedCount);
+        }
         return STATUS_SUCCESS;
     }
     return status;
@@ -1531,7 +1695,10 @@ static NTSTATUS AgxwSubmitApplyUscShadowRangeLocked(
     status = AgxwSubmitApplyShadowRangeLocked(
         Adapter, Source, GpuVa, Length, Action);
     if (status == STATUS_CONFLICTING_ADDRESSES) {
-        (VOID)InterlockedIncrement(&Adapter->SubmitDiagAdvisoryUnmappedCount);
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedIncrement(
+                &Adapter->SubmitDiagAdvisoryUnmappedCount);
+        }
         *Skipped = TRUE;
         return STATUS_SUCCESS;
     }
@@ -2181,6 +2348,8 @@ static VOID AgxwSubmitCountAttachmentWriteSet(
             }
         }
     }
+    if (!AgxwDiagnosticsCountersEnabled(Adapter))
+        return;
     (VOID)InterlockedExchangeAdd64(
         &Adapter->AllocationShadowAttachmentCount, count);
     (VOID)InterlockedExchangeAdd64(
@@ -2219,6 +2388,15 @@ static VOID AgxwSubmitDiagCaptureRenderBlock(
     if (Adapter == NULL || Source == NULL ||
         BlockIndex >= AGXW_RENDER_DIAG_BLOCK_COUNT)
         return;
+    /* One UAT walk plus a 32-word GPU read per block, and the render paths ask
+     * for up to twenty of them per submission.  CapturedWords is diagnostics-
+     * only at every call site, so refusing here changes nothing functional --
+     * but zero it anyway rather than hand a caller an uninitialised array. */
+    if (!AgxwSubmitDiagCaptureAllowed(Adapter)) {
+        if (CapturedWords != NULL)
+            RtlZeroMemory(CapturedWords, sizeof(words));
+        return;
+    }
     RtlZeroMemory(words, sizeof(words));
     if (Dva != 0u) {
         walk_status = ntasi_agx_uat_walk(
@@ -2273,6 +2451,9 @@ static VOID AgxwSubmitDiagCaptureShadowCompareLocked(
     NTSTATUS copy_status = STATUS_INVALID_PARAMETER;
 
     if (Adapter == NULL || Source == NULL)
+        return;
+    /* A UAT walk plus two 16-word reads (VidMm alias and native shadow). */
+    if (!AgxwSubmitDiagCaptureAllowed(Adapter))
         return;
     RtlZeroMemory(words, sizeof(words));
     if (Dva != 0u) {
@@ -2767,6 +2948,12 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
     if (Adapter == NULL || Source == NULL || View == NULL || Plan == NULL ||
         Memory == NULL || Backing == NULL || Transaction == NULL)
         return;
+    /* The single most expensive capture in the driver: ~250 words across the
+     * VDM stream, six pipeline/PBE roles and both work/micro heads, plus the
+     * render topology tail.  Gating this also gates every nested
+     * AgxwSubmitDiagCaptureRenderBlock and the topology record. */
+    if (!AgxwSubmitDiagCaptureAllowed(Adapter))
+        return;
     for (index = 0u; index < Plan->hardware_command_count; index++) {
         if (Plan->commands[index].cmd_type == NTASI_KMD_UAPI_CMD_RENDER) {
             command_index = index;
@@ -3157,6 +3344,51 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
         AgxwSubmitDiagCaptureRenderBlock(
             Adapter, Source, 18u, eot_pbe_target,
             AGXW_RENDER_DIAG_BLOCK_WORDS, NULL);
+        if (Adapter->DisplayScanoutCaps.width != 0u &&
+            Adapter->DisplayScanoutCaps.height != 0u &&
+            render->width_px >= Adapter->DisplayScanoutCaps.width &&
+            render->width_px <= Adapter->DisplayScanoutCaps.width + 64u &&
+            render->height_px >= Adapter->DisplayScanoutCaps.height &&
+            render->height_px <= Adapter->DisplayScanoutCaps.height + 64u) {
+            uint64_t target_physical = 0u;
+            uint64_t target_leaf = 0u;
+            int target_walk = NTASI_AGX_UAT_ERR_ARGUMENT;
+
+            if (eot_pbe_target != 0u) {
+                target_walk = ntasi_agx_uat_walk(
+                    &ntasi_agx_uat_params_g13g14, Source->read64,
+                    Source->context, Source->ttbat_physical, Source->vm_id,
+                    eot_pbe_target, &target_physical, &target_leaf);
+            }
+            AGXW_UNUSED(target_leaf);
+            (void)InterlockedIncrement(&Adapter->FullscreenRenderCount);
+            (void)InterlockedExchange(
+                &Adapter->FullscreenRenderGeneration,
+                InterlockedCompareExchange(
+                    &Adapter->SubmitDiagGeneration, 0, 0));
+            (void)InterlockedExchange(
+                &Adapter->FullscreenRenderWidth, (LONG)render->width_px);
+            (void)InterlockedExchange(
+                &Adapter->FullscreenRenderHeight, (LONG)render->height_px);
+            AgxwSubmitDiagStore64(
+                &Adapter->FullscreenRenderTargetDvaLow,
+                &Adapter->FullscreenRenderTargetDvaHigh,
+                eot_pbe_target);
+            AgxwSubmitDiagStore64(
+                &Adapter->FullscreenRenderTargetPaLow,
+                &Adapter->FullscreenRenderTargetPaHigh,
+                target_walk == NTASI_AGX_UAT_OK ? target_physical : 0u);
+            (void)InterlockedExchange(
+                &Adapter->FullscreenRenderTargetWalkStatus,
+                (LONG)target_walk);
+            AgxwSubmitDiagRecordFullscreenRender(
+                Adapter,
+                (uint32_t)InterlockedCompareExchange(
+                    &Adapter->SubmitDiagGeneration, 0, 0),
+                render->width_px, render->height_px, eot_pbe_target,
+                target_walk == NTASI_AGX_UAT_OK ? target_physical : 0u,
+                target_walk);
+        }
     }
     {
         const struct ntasi_agx_submit_attachment_set *fragment_set =
@@ -3302,6 +3534,13 @@ NTSTATUS AgxwSubmitCaptureLastRenderTdrLocked(PAGXW_ADAPTER Adapter)
 
     if (Adapter == NULL)
         return STATUS_INVALID_PARAMETER;
+    /* TDR-time forensics: four physical GPU reads of firmware-owned work
+     * bytes.  Not on the hot path, but it is still diagnostics, and OFF means
+     * off.  It also reads SubmitRender* fields the seed has already stamped
+     * "not captured", so running it below FULL would only record the
+     * sentinel. */
+    if (!AgxwSubmitDiagCaptureAllowed(Adapter))
+        return STATUS_SUCCESS;
     if (InterlockedCompareExchange(
             &Adapter->SubmitRenderTdrGeneration, 0, 0) != 0)
         return STATUS_SUCCESS;
@@ -3517,11 +3756,16 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
         /* VA-interlock triage census: every scheduler paging packet and its
          * fence, so a missing packet after a zero-page UPDATE_PAGE_TABLE is
          * distinguishable from a packet whose completion never delivered. */
-        (void)InterlockedIncrement(&Adapter->VaDiagPagingVirtCount);
-        (void)InterlockedExchange(
-            &Adapter->VaDiagPagingVirtLastFence,
-            (LONG)Submit->SubmissionFenceId);
-        (void)InterlockedExchange(&Adapter->VaDiagDirty, 1);
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (void)InterlockedIncrement(&Adapter->VaDiagPagingVirtCount);
+            (void)InterlockedExchange(
+                &Adapter->VaDiagPagingVirtLastFence,
+                (LONG)Submit->SubmissionFenceId);
+            /* VaDiagDirty is what schedules the registry flush of the whole
+             * AgxwVa* census.  Leaving it set with diagnostics off would keep
+             * paying for ~40 ZwSetValueKey calls per context create. */
+            (void)InterlockedExchange(&Adapter->VaDiagDirty, 1);
+        }
         (void)InterlockedIncrement(&Adapter->SubmissionPublicationInFlight);
         /* An unexpected node/engine on a CPU-completed paging token is NOT a
          * GPU fault.
@@ -3542,8 +3786,9 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
          * and count the shape instead.  The same lesson as the comment above:
          * dxgkrnl owns the packet's exact shape, not this driver. */
         fault = FALSE;
-        if (Submit->NodeOrdinal != AGXW_NODE_3D ||
-            Submit->EngineOrdinal != 0u) {
+        if ((Submit->NodeOrdinal != AGXW_NODE_3D ||
+             Submit->EngineOrdinal != 0u) &&
+            AgxwDiagnosticsCountersEnabled(Adapter)) {
             (void)InterlockedIncrement(
                 &Adapter->PagingUnexpectedNodeCount);
             (void)InterlockedExchange(
@@ -3556,8 +3801,7 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
         status = AgxwCompletionEnqueuePagingFence(
             Adapter, Submit->SubmissionFenceId, fault) ?
                  STATUS_SUCCESS : STATUS_DEVICE_BUSY;
-        if (InterlockedDecrement(
-                &Adapter->SubmissionPublicationInFlight) < 0) {
+        if (AgxwCompletionPublicationRelease(Adapter) < 0) {
             (void)InterlockedExchange(
                 &Adapter->SubmissionPublicationInFlight, 0);
             AgxwSubmitNotePoison(Adapter, 11);
@@ -3603,7 +3847,8 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
      * without also resetting the adapter and killing the desktop.  Count them
      * so a resubmission storm stays visible. */
     fault = FALSE;
-    if (Submit->Flags.Resubmission) {
+    if (Submit->Flags.Resubmission &&
+        AgxwDiagnosticsCountersEnabled(Adapter)) {
         (void)InterlockedIncrement(&Adapter->ResubmissionCompletedCount);
         (void)InterlockedExchange(
             &Adapter->ResubmissionLastFence,
@@ -3612,7 +3857,7 @@ static NTSTATUS AgxwSubmitSchedulerPacket(
     status = AgxwCompletionEnqueueImmediateFence(
         Adapter, Submit->SubmissionFenceId, fault) ?
              STATUS_SUCCESS : STATUS_DEVICE_BUSY;
-    if (InterlockedDecrement(&Adapter->SubmissionPublicationInFlight) < 0) {
+    if (AgxwCompletionPublicationRelease(Adapter) < 0) {
         (void)InterlockedExchange(
             &Adapter->SubmissionPublicationInFlight, 0);
         AgxwSubmitNotePoison(Adapter, 12);
@@ -3664,7 +3909,6 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
     PAGXW_CONTEXT context;
     PAGXW_CDD_DMA_PRIVATE record;
     AGXW_DISPLAY_ALLOCATION_VIEW destination_view;
-    PHYSICAL_ADDRESS primary_address;
     BOOLEAN execute_record = FALSE;
     BOOLEAN rollover_packet = FALSE;
     BOOLEAN record_packet = FALSE;
@@ -3690,22 +3934,35 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
      * with a fresh buffer. It is scheduler-owned work with no GPU access and
      * must retire normally; returning INVALID_PARAMETER here is an immediate
      * VIDEO_SCHEDULER_INTERNAL_ERROR (0x119/arg1=2). */
+    /* CLASSIFY BY THE RECORD, NOT BY THE DMA LENGTH.
+     *
+     * The rollover test used to run FIRST and keyed purely on
+     * DmaBufferSize == 0, before the private record was ever examined -- and
+     * it is the ONLY exit in this function that touches neither the executed
+     * counter nor the failure counter.  A CPU-only CDD present legitimately
+     * carries a zero-length DMA buffer (DXGKARG_SUBMITCOMMANDVIRTUAL has only
+     * DmaBufferVirtualAddress and DmaBufferSize; there are no GPU commands to
+     * describe), so every such present was swallowed in complete silence.
+     *
+     * MEASURED 0.1.596/0.1.597 on a live desktop: CDD_PRESENT entry=8 blt=8
+     * accepted=8 with executed=0 AND failures=0, copy=0/0, and every content
+     * counter still at its RtlZeroMemory value because the samplers live
+     * inside the copy loop that never ran.  LEGACY_SUBMIT entries=0 proved the
+     * packets arrive here on the virtual path rather than the legacy one.  The
+     * user-visible symptom was a desktop that rendered in patches: the blts
+     * that happened to carry a marker-sized buffer executed, the rest -- the
+     * majority -- were dropped.
+     *
+     * A rollover token is DEFINED by carrying no executable record, so test
+     * for that instead.  The State CAS below is already one-shot, so a token
+     * that reuses a stale private buffer cannot re-run a finished blt. */
     if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
-        Submit->Flags.Value == UINT32_C(0x2) &&
-        Submit->NodeOrdinal == AGXW_NODE_3D &&
-        Submit->EngineOrdinal == 0u && Submit->DmaBufferSize == 0u &&
-        (Submit->DmaBufferUmdPrivateDataSize == 0u ||
-         Submit->DmaBufferUmdPrivateDataSize ==
-             sizeof(AGXW_CDD_DMA_PRIVATE)) &&
-        Submit->DmaBufferPrivateDataSize ==
-            sizeof(AGXW_CDD_DMA_PRIVATE)) {
-        rollover_packet = TRUE;
-    } else if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
                (Submit->Flags.Value &
                 ~(UINT32_C(0x2) | UINT32_C(0x80))) == 0u &&
                Submit->NodeOrdinal == AGXW_NODE_3D &&
                Submit->EngineOrdinal == 0u &&
-               Submit->DmaBufferSize == sizeof(AGXW_CDD_DMA_MARKER) &&
+               (Submit->DmaBufferSize == sizeof(AGXW_CDD_DMA_MARKER) ||
+                Submit->DmaBufferSize == 0u) &&
                (Submit->DmaBufferUmdPrivateDataSize == 0u ||
                 Submit->DmaBufferUmdPrivateDataSize ==
                     sizeof(AGXW_CDD_DMA_PRIVATE)) &&
@@ -3733,6 +3990,23 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                 execute_record = TRUE;
             }
         }
+        /* Nothing executable in it: this really is the zero-length rollover
+         * token dxgmms2 emits after a failed Present build.  Retire it exactly
+         * as before -- returning INVALID_PARAMETER here is an immediate
+         * VIDEO_SCHEDULER_INTERNAL_ERROR (0x119/arg1=2). */
+        if (!record_terminal && !execute_record &&
+            Submit->DmaBufferSize == 0u) {
+            record_packet = FALSE;
+            rollover_packet = TRUE;
+        }
+    } else if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+               Submit->Flags.Value == UINT32_C(0x2) &&
+               Submit->NodeOrdinal == AGXW_NODE_3D &&
+               Submit->EngineOrdinal == 0u &&
+               Submit->DmaBufferSize == 0u) {
+        /* Rollover token whose private area is absent or the wrong size, so
+         * the record branch above could not have looked at it. */
+        rollover_packet = TRUE;
     }
 
     RtlZeroMemory(&destination_view, sizeof(destination_view));
@@ -3763,13 +4037,17 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
             Adapter, record->DestinationAllocation, &destination_view);
         if (!referenced) {
             /* 0xD1A0.... tags a display-reference refusal so it can never be
-             * confused with a real NTSTATUS from the copy. */
-            (VOID)InterlockedExchange(
-                &Adapter->CddPresentDiagnosticRefreshStatus,
-                (LONG)(0xD1A00000u |
-                       (AgxwDescribeDisplayAllocationRefusal(
-                            Adapter, record->DestinationAllocation) &
-                        0xFFFFu)));
+             * confused with a real NTSTATUS from the copy.  Describing the
+             * refusal is itself a walk of the display allocation tables, so it
+             * does not run at all with diagnostics off. */
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedExchange(
+                    &Adapter->CddPresentDiagnosticRefreshStatus,
+                    (LONG)(0xD1A00000u |
+                           (AgxwDescribeDisplayAllocationRefusal(
+                                Adapter, record->DestinationAllocation) &
+                            0xFFFFu)));
+            }
             if (diagnostic)
                 execute_status = STATUS_INVALID_HANDLE;
         }
@@ -3812,7 +4090,8 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                  * few blits, and it either names the correct VM or proves the
                  * pixels are in none of them.
                  */
-                if (InterlockedIncrement(&Adapter->CddVmSweepCount) <= 4) {
+                if (AgxwDiagnosticsCaptureEnabled(Adapter) &&
+                    InterlockedIncrement(&Adapter->CddVmSweepCount) <= 4) {
                     struct agxw_dma_copy_source sweep = cdd_source;
                     AGXW_SUBMIT_READ_CONTEXT sweep_context = cdd_read_context;
                     uint32_t vm;
@@ -3886,9 +4165,10 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                     AgxwSubmitDrainCpuWriteBuffersIpi, 0u);
             }
             KeMemoryBarrier();
-            primary_address.QuadPart = 0;
-            (VOID)InterlockedIncrement(
-                &Adapter->CddPresentDiagnosticRefreshCount);
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->CddPresentDiagnosticRefreshCount);
+            }
             /* Full-frame publish.  A dirty-rect publish is NOT possible
              * through this helper: AgxwCopyApertureAllocationToBufferLocked
              * resolves the aperture range itself and its NOT_FOUND fallback
@@ -3906,12 +4186,14 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
              * it wrote underneath an active 60 Hz scanout -- which is why the
              * pre-DWM boot spinner came out in bands with torn rows.  The
              * flip queued below is the publish. */
-            (VOID)InterlockedIncrement(
-                &Adapter->DisplayCompatCopySkippedCount);
             execute_status = STATUS_SUCCESS;
-            (VOID)InterlockedExchange(
-                &Adapter->CddPresentDiagnosticRefreshStatus,
-                (LONG)execute_status);
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->DisplayCompatCopySkippedCount);
+                (VOID)InterlockedExchange(
+                    &Adapter->CddPresentDiagnosticRefreshStatus,
+                    (LONG)execute_status);
+            }
         }
         if (NT_SUCCESS(execute_status)) {
             /* The comment above is right that "the real fix is a real flip",
@@ -3936,22 +4218,30 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                 Adapter, destination_view.Allocation);
         }
         if (NT_SUCCESS(execute_status)) {
-            (VOID)InterlockedIncrement(
-                &Adapter->CddPresentPacketExecutedCount);
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->CddPresentPacketExecutedCount);
+            }
             (VOID)InterlockedExchange(
                 &record->State, AGXW_CDD_DMA_STATE_PATCHED);
             record_terminal = TRUE;
         } else {
-            (VOID)InterlockedIncrement(
-                &Adapter->CddPresentFailureCount);
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->CddPresentFailureCount);
+            }
             (VOID)InterlockedExchange(
                 &record->State, AGXW_CDD_DMA_STATE_FAILED);
             failure_recorded = TRUE;
         }
+        /* record->Status is the shared terminal the runtime reads: functional,
+         * never gated.  CddPresentLastStatus is the adapter's census copy. */
         (VOID)InterlockedExchange(
             &record->Status, (LONG)execute_status);
-        (VOID)InterlockedExchange(
-            &Adapter->CddPresentLastStatus, (LONG)execute_status);
+        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+            (VOID)InterlockedExchange(
+                &Adapter->CddPresentLastStatus, (LONG)execute_status);
+        }
     }
 
     /* This packet is a bounded CPU copy/fill request; no GPU command buffer
@@ -3993,8 +4283,7 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
     status = AgxwCompletionEnqueueImmediateFence(
         Adapter, Submit->SubmissionFenceId, FALSE) ?
              STATUS_SUCCESS : STATUS_DEVICE_BUSY;
-    if (InterlockedDecrement(
-            &Adapter->SubmissionPublicationInFlight) < 0) {
+    if (AgxwCompletionPublicationRelease(Adapter) < 0) {
         (void)InterlockedExchange(
             &Adapter->SubmissionPublicationInFlight, 0);
         AgxwSubmitNotePoison(Adapter, 13);
@@ -4068,6 +4357,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     if (scheduler_packet) {
         if (!NT_SUCCESS(status) && adapter != NULL) {
             AgxwSubmitNotePoison(adapter, 14);
+            (void)InterlockedExchange(&adapter->CompletionPoisoned, 1);
             (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
         }
         AgxwSubmitDiagDdiFinish(adapter, 101, status);
@@ -4205,11 +4495,13 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         &source, (uint64_t)pSubmitCommand->DmaBufferVirtualAddress,
         pSubmitCommand->DmaBufferSize, cmdbuf, cmdbuf_capacity,
         &header, &failure_va);
-    (void)InterlockedExchange(
-        &adapter->SubmitDiagDmaFetchStatus, (LONG)result);
-    AgxwSubmitDiagStore64(
-        &adapter->SubmitDiagDmaFailureVaLow,
-        &adapter->SubmitDiagDmaFailureVaHigh, failure_va);
+    if (AgxwDiagnosticsCountersEnabled(adapter)) {
+        (void)InterlockedExchange(
+            &adapter->SubmitDiagDmaFetchStatus, (LONG)result);
+        AgxwSubmitDiagStore64(
+            &adapter->SubmitDiagDmaFailureVaLow,
+            &adapter->SubmitDiagDmaFailureVaHigh, failure_va);
+    }
     status = AgxwSubmitDmaStatus(result);
     if (!NT_SUCCESS(status))
         goto unlock;
@@ -4264,10 +4556,12 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
               AGXW_SUBMIT_READ_SET_COMPLETE) == 0u) &&
             InterlockedCompareExchange(
                 &adapter->AllocationFallbackInUse, 0, 0) != 0) {
-            (void)InterlockedIncrement(&adapter->WriteSetFaultCount);
-            (void)InterlockedExchange(
-                &adapter->WriteSetFaultLastFlags,
-                (LONG)submit_private->flags);
+            if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                (void)InterlockedIncrement(&adapter->WriteSetFaultCount);
+                (void)InterlockedExchange(
+                    &adapter->WriteSetFaultLastFlags,
+                    (LONG)submit_private->flags);
+            }
             if (!AgxwCompletionEnqueueImmediateFence(
                     adapter, pSubmitCommand->SubmissionFenceId, FALSE)) {
                 AgxwSubmitNotePoison(adapter, 23);
@@ -4468,8 +4762,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     if (!AgxwQueueSubmitBackingHasWritebackLocked(backing)) {
         /* The expected 64-KiB/direct-coalesce path does not touch the
          * fallback serialization event and retains normal queue depth. */
-        (VOID)InterlockedIncrement(
-            &adapter->AllocationShadowGateBypassCount);
+        if (AgxwDiagnosticsCountersEnabled(adapter)) {
+            (VOID)InterlockedIncrement(
+                &adapter->AllocationShadowGateBypassCount);
+        }
     } else {
         /* Only fragmented native-shadow outputs serialize. Completion needs
          * DeviceLock to copy out and signal this event, so never wait while
@@ -4558,8 +4854,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         } else {
             AgxwReleaseAllocationShadowSubmission(adapter);
             fallback_gate_acquired = FALSE;
-            (VOID)InterlockedIncrement(
-                &adapter->AllocationShadowGateBypassCount);
+            if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                (VOID)InterlockedIncrement(
+                    &adapter->AllocationShadowGateBypassCount);
+            }
         }
     }
     diag_stage = 24;
@@ -4576,7 +4874,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         transaction, pSubmitCommand->SubmissionFenceId,
         memory_options.init_buffer_prediction_valid,
         memory_options.init_buffer_predicted, actual_init_mask);
-    {
+    if (AgxwDiagnosticsCountersEnabled(adapter)) {
         uint32_t index;
 
         for (index = 0u;
@@ -4675,17 +4973,20 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         for (;;) {
             BOOLEAN irreversible = FALSE;
 
-            (void)InterlockedIncrement(&adapter->SubmitTransportAttempts);
+            if (AgxwDiagnosticsCountersEnabled(adapter))
+                (void)InterlockedIncrement(&adapter->SubmitTransportAttempts);
             diag_stage = 32;
             status = AgxwSubmitPublicationTransportOnceLocked(
                 publication, &irreversible, &committed);
-            (void)InterlockedExchange(
-                &adapter->SubmitTransportStatus, (LONG)status);
-            (void)InterlockedExchange(
-                &adapter->SubmitTransportCommitted, committed ? 1 : 0);
-            (void)InterlockedExchange(
-                &adapter->SubmitTransportIrreversible,
-                irreversible ? 1 : 0);
+            if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                (void)InterlockedExchange(
+                    &adapter->SubmitTransportStatus, (LONG)status);
+                (void)InterlockedExchange(
+                    &adapter->SubmitTransportCommitted, committed ? 1 : 0);
+                (void)InterlockedExchange(
+                    &adapter->SubmitTransportIrreversible,
+                    irreversible ? 1 : 0);
+            }
             if (irreversible && !visibility_irreversible) {
                 NTSTATUS publish_status;
 
@@ -4718,8 +5019,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                 if (NT_SUCCESS(publish_status))
                     publish_status = AgxwSubmitPublicationConsumeLocked(
                         publication);
-                (void)InterlockedExchange(
-                    &adapter->SubmitPublishStatus, (LONG)publish_status);
+                if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                    (void)InterlockedExchange(
+                        &adapter->SubmitPublishStatus, (LONG)publish_status);
+                }
                 if (!NT_SUCCESS(publish_status)) {
                     NTSTATUS terminal_status = STATUS_SUCCESS;
 
@@ -4752,8 +5055,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
                             adapter, NTASI_AGX_QUEUE_FAULT_TRANSPORT) ==
                             AGXW_COMPLETION_OK) {
                         terminal_faulted = TRUE;
-                        (void)InterlockedExchange(
-                            &adapter->SubmitTerminalFaulted, 1);
+                        if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                            (void)InterlockedExchange(
+                                &adapter->SubmitTerminalFaulted, 1);
+                        }
                         ddi_success = TRUE;
                         status = STATUS_SUCCESS;
                     } else {
@@ -4795,8 +5100,10 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             /* Some pipe send was accepted or could have been accepted. The
              * KMD must own the scheduler packet and complete it faulted; a
              * public INVALID_PARAMETER would orphan firmware-visible work. */
-            (void)InterlockedExchange(
-                &adapter->SubmitTerminalFaulted, 1);
+            if (AgxwDiagnosticsCountersEnabled(adapter)) {
+                (void)InterlockedExchange(
+                    &adapter->SubmitTerminalFaulted, 1);
+            }
             ddi_success = TRUE;
             status = STATUS_SUCCESS;
         } else if (!visibility_irreversible) {
@@ -4804,7 +5111,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         }
     }
 unlock:
-    if (ddi_success && queue_published && owner_published)
+    if (ddi_success && queue_published && owner_published &&
+        AgxwDiagnosticsCountersEnabled(adapter))
         (void)InterlockedExchange(&adapter->SubmitDiagPhase, 3);
     if (!ddi_success && !visibility_irreversible) {
         NTSTATUS cleanup;
@@ -4878,7 +5186,8 @@ unlock:
              * SubmitCommandVirtual permits only SUCCESS or malformed-input
              * INVALID_PARAMETER. Retain an asynchronous legal terminal and
              * let TDR/reset own the prior token if the gate timed out. */
-            (void)InterlockedIncrement(&adapter->GateFaultCount);
+            if (AgxwDiagnosticsCountersEnabled(adapter))
+                (void)InterlockedIncrement(&adapter->GateFaultCount);
             if (!AgxwCompletionEnqueueImmediateFence(
                     adapter, pSubmitCommand->SubmissionFenceId, TRUE)) {
                 AgxwSubmitNotePoison(adapter, 24);
@@ -4892,8 +5201,7 @@ unlock:
          (!visibility_irreversible && backing == NULL &&
           !owner_registered && transaction != NULL &&
           transaction->state == AGXW_SUBMIT_TRANSACTION_EMPTY))) {
-        if (InterlockedDecrement(
-                &adapter->SubmissionPublicationInFlight) < 0) {
+        if (AgxwCompletionPublicationRelease(adapter) < 0) {
             (void)InterlockedExchange(
                 &adapter->SubmissionPublicationInFlight, 0);
             AgxwSubmitNotePoison(adapter, 22);

@@ -280,6 +280,9 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
      * DRIVERCAPS and QUERYSEGMENT4 to advertise a zero-byte aperture. */
     adapter->ApertureSegmentSize =
         (SIZE_T)AGXW_APERTURE_SEGMENT_SIZE;
+    /* Diagnostics are opt-in. Keep the pre-StartDevice window off too: full
+     * capture materially perturbs DWM timing and is not correctness state. */
+    adapter->TunableDiagnosticsLevel = (LONG)AGXW_DIAG_LEVEL_OFF;
     /* Elastic backing blocks are tracked here; the list must be live before
      * the first allocation can spill out of the carveout. */
     InitializeListHead(&adapter->BackingPoolElasticList);
@@ -312,6 +315,8 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     AgxwInitializeDisplayAllocationTrace(adapter);
     ExInitializePushLock(&adapter->DeviceLock);
     KeInitializeSpinLock(&adapter->LegacySchedulerLock);
+    adapter->DxgkInterruptSynchronizeOwner = 0;
+    ExInitializeFastMutex(&adapter->DxgkInterruptSynchronizeMutex);
     AgxwCompletionInitializeDeferred(adapter);
     agxw_completion_store_init(&adapter->CompletionStore);
     agxw_hardware_state_init(&adapter->HardwareState);
@@ -904,24 +909,15 @@ static NTSTATUS AgxwStartDevice(const PVOID MiniportDeviceContext,
      * clearing the power domains and still died in the firmware handoff.
      *
      * Until a restart can be made to work, refuse it before touching any
-     * hardware.  A refused start leaves the devnode in CM_PROB_FAILED_POST_START
-     * -- recoverable with a cold boot, which is what binds a new driver anyway
-     * -- instead of taking the machine with it.  That turns a live redeploy
-     * from "hang and lose the session" into "device stays down until reboot".
-     *
-     * AgxwAllowLiveRestart=1 in the devnode's driver key re-enables the old
-     * behaviour for anyone working on making restarts real.
+     * hardware with STATUS_PNP_REBOOT_REQUIRED.  That status states the real
+     * recovery contract to PnP instead of disguising an intentionally offline
+     * adapter as a power failure.  There is deliberately no registry escape
+     * hatch: a field override that re-enters the unproven path turns a safe
+     * driver update back into a machine hang.
      */
-    {
-        ULONG allow = 0;
-
-        if (AgxwClaimStartDeviceMarker() &&
-            !(AgxwReadDriverKeyDword(adapter->PhysicalDeviceObject,
-                                     L"AgxwAllowLiveRestart", &allow) &&
-              allow != 0u)) {
-            (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
-            return STATUS_DEVICE_POWER_FAILURE;
-        }
+    if (AgxwClaimStartDeviceMarker()) {
+        (VOID)InterlockedIncrement(&AgxwLiveRestartRefusedCount);
+        return STATUS_PNP_REBOOT_REQUIRED;
     }
 
     /* Snapshot the devnode knobs while we are still at PASSIVE_LEVEL: every
@@ -1448,6 +1444,61 @@ static NTSTATUS AgxwRollbackPrePhysicalStop(
     return STATUS_DEVICE_HARDWARE_ERROR;
 }
 
+/* Close every packet-submission entry point and prove that no caller which
+ * entered before the close still owns adapter state.
+ *
+ * This is a shared precondition for BOTH WDDM PnP-stop callbacks.  A
+ * successful DxgkDdiStopDeviceAndReleasePostDisplayOwnership replaces the
+ * ordinary DxgkDdiStopDevice call, so putting this drain only in StopDevice
+ * leaves the POST path free to release firmware/UAT state underneath DWM.
+ *
+ * A timeout is a refusal to stop, never permission to continue teardown.
+ * Reopen the gate before returning because no physical-stop stage has run and
+ * the live adapter still owns all of its completion producers. */
+static NTSTATUS AgxwCloseAndDrainSubmissions(PAGXW_ADAPTER Adapter)
+{
+    LONG polls;
+    LONG remaining;
+
+    if (Adapter == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    (VOID)InterlockedExchange(&Adapter->SubmitStopping, 1);
+    KeMemoryBarrier();
+    for (polls = 0;
+         polls < AGXW_SUBMIT_DRAIN_POLLS &&
+             InterlockedCompareExchange(
+                 &Adapter->SubmitInFlight, 0, 0) != 0;
+         polls++) {
+        LARGE_INTEGER interval;
+
+        interval.QuadPart = -10000LL * AGXW_SUBMIT_DRAIN_POLL_MS;
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+    }
+    remaining = InterlockedCompareExchange(
+        &Adapter->SubmitInFlight, 0, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->SubmitDrainRemaining, remaining);
+    if (remaining != 0) {
+        KeMemoryBarrier();
+        (VOID)InterlockedExchange(&Adapter->SubmitStopping, 0);
+        return STATUS_DEVICE_BUSY;
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID AgxwReopenSubmissionsAfterReversibleStopFailure(
+    PAGXW_ADAPTER Adapter)
+{
+    if (Adapter != NULL && Adapter->Started &&
+        !Adapter->PnpRetainedStop) {
+        KeMemoryBarrier();
+        (VOID)InterlockedExchange(&Adapter->SubmitStopping, 0);
+    }
+}
+
 static NTSTATUS AgxwStopGpuDevice(PAGXW_ADAPTER adapter)
 {
     int lifecycleResult;
@@ -1615,33 +1666,13 @@ static NTSTATUS AgxwStopDevice(const PVOID MiniportDeviceContext)
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     NTSTATUS status;
 
-    /* Close the submit path and let whatever is already inside it finish
-     * before any hardware state is released.  See the gate in
-     * AgxwSubmitCommandVirtual for the measured bugcheck this prevents. */
-    if (adapter != NULL) {
-        LONG polls;
-
-        (VOID)InterlockedExchange(&adapter->SubmitStopping, 1);
-        for (polls = 0;
-             polls < AGXW_SUBMIT_DRAIN_POLLS &&
-                 InterlockedCompareExchange(&adapter->SubmitInFlight, 0, 0) != 0;
-             polls++) {
-            LARGE_INTEGER interval;
-
-            if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
-                KeStallExecutionProcessor(50u);
-                continue;
-            }
-            interval.QuadPart = -10000LL * AGXW_SUBMIT_DRAIN_POLL_MS;
-            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
-        }
-        (VOID)InterlockedExchange(
-            &adapter->SubmitDrainRemaining,
-            InterlockedCompareExchange(&adapter->SubmitInFlight, 0, 0));
-    }
+    status = AgxwCloseAndDrainSubmissions(adapter);
+    if (!NT_SUCCESS(status))
+        return status;
 
     status = AgxwStopGpuDevice(adapter);
     if (!NT_SUCCESS(status)) {
+        AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
         return status;
     }
     if (adapter != NULL && adapter->DisplayStarted) {
@@ -1897,8 +1928,6 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     BOOLEAN notify_available;
-    BOOLEAN legacy_pending = FALSE;
-    BOOLEAN preempt_pending = FALSE;
     LONG request_generation;
     ULONG pass;
     BOOLEAN stopping;
@@ -1921,10 +1950,6 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
         stopping = adapter->Stopping || adapter->PnpRetainedStop ||
                    !adapter->Started;
         if (!stopping) {
-            legacy_pending =
-                AgxwCompletionRetryLegacyNotification(adapter);
-            preempt_pending =
-                AgxwCompletionRetryPreemptNotification(adapter);
             AgxwMailboxQueueWorker(adapter);
             if (adapter->DisplayStarted) {
                 AppleDisplayLibraryDpcRoutine(&adapter->Display);
@@ -1952,8 +1977,7 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
             KeMemoryBarrier();
             if (InterlockedCompareExchange(
                     &adapter->SchedulerDpcRequestGeneration, 0, 0) ==
-                    request_generation &&
-                !legacy_pending && !preempt_pending)
+                    request_generation)
                 break;
             (void)InterlockedIncrement(&adapter->SchedulerDpcRerunCount);
         }
@@ -1979,8 +2003,6 @@ static VOID AgxwDpcRoutine(const PVOID MiniportDeviceContext)
              * is required even while Stopping so quiesce can reach req==ack;
              * do not manufacture a second request generation. */
             (void)AgxwCompletionRetryDpc(adapter);
-        } else if (!stopping && (legacy_pending || preempt_pending)) {
-            (void)AgxwCompletionQueueDpc(adapter);
         }
     }
     (void)InterlockedIncrement(&adapter->SchedulerDpcExitCount);
@@ -3619,21 +3641,36 @@ static NTSTATUS AgxwStopDeviceAndReleasePostDisplayOwnership(
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)MiniportDeviceContext;
     NTSTATUS status;
 
-    if (adapter == NULL || DisplayInfo == NULL) {
+    if (adapter == NULL || DisplayInfo == NULL ||
+        TargetId != APPLE_DISPLAY_VIDPN_TARGET_ID) {
         return STATUS_INVALID_PARAMETER;
     }
+    /* Validate before the first destructive action.  A successful return
+     * must describe a real visible target; zeroing DisplayInfo and claiming
+     * success prevents BasicDisplay from adopting the POST framebuffer. */
+    if (!adapter->DisplayStarted ||
+        (!adapter->Display.PostDisplayOwned &&
+         !adapter->Display.InheritedFallbackActive))
+        return STATUS_NOT_SUPPORTED;
+    status = AgxwCloseAndDrainSubmissions(adapter);
+    if (!NT_SUCCESS(status))
+        return status;
     status = AgxwStopGpuDevice(adapter);
     if (!NT_SUCCESS(status)) {
+        AgxwReopenSubmissionsAfterReversibleStopFailure(adapter);
         return status;
-    }
-    if (!adapter->DisplayStarted) {
-        RtlZeroMemory(DisplayInfo, sizeof(*DisplayInfo));
-        return STATUS_SUCCESS;
     }
     status = AppleDisplayLibraryStopDeviceAndReleasePostDisplayOwnership(
         &adapter->Display, TargetId, DisplayInfo);
     if (NT_SUCCESS(status)) {
         adapter->DisplayStarted = FALSE;
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&adapter->DeviceLock);
+        (VOID)agxw_lifecycle_advance_stop(
+            &adapter->Lifecycle,
+            AGXW_LIFECYCLE_BOUNDARY_DISPLAY_RELEASED);
+        ExReleasePushLockExclusive(&adapter->DeviceLock);
+        KeLeaveCriticalRegion();
     }
     return status;
 }
@@ -3760,6 +3797,17 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AgxwCheckMultiPlaneOverlaySupport2;
     init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 =
         AgxwSetVidPnSourceAddressWithMultiPlaneOverlay2;
+    /* The BASE revision is the pair a 0x6003 table actually exposes to
+     * dxgkrnl below the rev-2/rev-3 revisions, and it was NULL while the caps
+     * claimed SupportMultiPlaneOverlay: measured 0.1.590, mpo_check_count 0
+     * on a live desktop -- no MPO revision was ever consulted and every DWM
+     * present arrived as a blt.  Registering it is what makes the claimed
+     * cap answerable at this DDI version; if the OS still never asks, the
+     * v89 mpo_check21_count stays 0 and the blt gate lives further up. */
+    init.DxgkDdiCheckMultiPlaneOverlaySupport =
+        AgxwCheckMultiPlaneOverlaySupport;
+    init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay =
+        AgxwSetVidPnSourceAddressWithMultiPlaneOverlay;
     /* MPO3 is the revision modern dxgkrnl actually calls, and it exists only
      * from WDDM 2.1 -- which is the entire reason AGXW_DDI_INTERFACE_VERSION
      * is 0x6003.  Both revisions stay registered: the 2 pair is what an older

@@ -6551,7 +6551,15 @@ NTSTATUS AgxwQueueSubmitBackingRetireTokenLocked(
         return STATUS_NOT_FOUND;
     if (backing->WritebackDirty && !backing->WritebackFinalized)
         return STATUS_INVALID_DEVICE_STATE;
-    if (InterlockedCompareExchange(
+    /* One-shot, but not cheap: this scans SEVEN whole bindings word by word
+     * (scene, tilemap, heapmeta, cluster tilemaps, cluster meta, preempt, TPC
+     * -- megabytes between them) to hash them.  It belongs to the same capture
+     * family as the submit diagnostics and is gated with them.  The seed in
+     * AppleAgxWddmSubmit.c also leaves SubmitRenderPostGeneration stamped
+     * "not captured", so the explicit test here is belt and braces rather than
+     * the only guard. */
+    if (AgxwDiagnosticsCaptureEnabled(Adapter) &&
+        InterlockedCompareExchange(
             &Adapter->SubmitRenderPostGeneration, 0, 0) == 0) {
         static const uint16_t post_role[7] = {
             NTASI_AGX_MEMORY_SCENE,

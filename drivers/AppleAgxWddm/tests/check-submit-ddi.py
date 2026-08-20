@@ -60,7 +60,10 @@ tokens = (
 for token in tokens:
     require(token in SUBMIT, f"missing submit boundary token: {token}")
 
-ddi = SUBMIT[SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(") :]
+ddi = SUBMIT[
+    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
+    SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
+]
 ordered = (
     "ExAcquirePushLockExclusive(&adapter->DeviceLock)",
     "AgxwResolveSubmitContextLocked(",

@@ -235,6 +235,7 @@ main(int argc, char **argv)
     int scheduler_stats_only = 0;
     int paging_diagnostics_only = 0;
     int registry_paging_diagnostics_only = 0;
+    int watch_fullscreen = 0;
     int locked = 0;
     int result = 0;
     NTSTATUS status;
@@ -250,6 +251,8 @@ main(int argc, char **argv)
         scheduler_stats_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--paging-diagnostics") == 0) {
         paging_diagnostics_only = 1;
+    } else if (argc == 2 && strcmp(argv[1], "--watch-fullscreen") == 0) {
+        watch_fullscreen = 1;
     } else if (argc == 2 &&
                strcmp(argv[1], "--registry-paging-diagnostics") == 0) {
         registry_paging_diagnostics_only = 1;
@@ -269,7 +272,8 @@ main(int argc, char **argv)
         fprintf(stderr,
                 "usage: agxw-memory-probe "
                 "[--honeykrisp-vm|--get-params|--scheduler-stats|"
-                "--paging-diagnostics|--registry-paging-diagnostics|"
+                "--paging-diagnostics|--watch-fullscreen|"
+                "--registry-paging-diagnostics|"
                 "--reserve-range BASE SIZE]\n");
         return 2;
     }
@@ -408,7 +412,8 @@ main(int argc, char **argv)
     }
 
 paging_diagnostics:
-    if (paging_diagnostics_only || registry_paging_diagnostics_only) {
+    if (paging_diagnostics_only || registry_paging_diagnostics_only ||
+        watch_fullscreen) {
         struct agxw_paging_diagnostics diagnostics = {0};
         D3DKMT_QUERYADAPTERINFO query = {0};
         static const char *const compute_pointer_name[
@@ -460,6 +465,72 @@ paging_diagnostics:
                 result = 3;
                 goto cleanup;
             }
+        }
+        if (watch_fullscreen) {
+            uint32_t last_render = UINT32_MAX;
+            uint32_t last_scanout = UINT32_MAX;
+            unsigned sample;
+
+            for (sample = 0u; sample < 1000u; sample++) {
+                if (sample != 0u) {
+                    memset(&diagnostics, 0, sizeof(diagnostics));
+                    status = D3DKMTQueryAdapterInfo(&query);
+                    if (status < 0) {
+                        status_failed("watch_fullscreen", status);
+                        result = 3;
+                        goto cleanup;
+                    }
+                }
+                if (diagnostics.fullscreen_render_count != last_render ||
+                    diagnostics.scanout_sample_generation != last_scanout) {
+                    printf("FULLSCREEN_WATCH sample=%u render_count=%" PRIu32
+                           " render_generation=%" PRIu32
+                           " size=%" PRIu32 "x%" PRIu32
+                           " target_dva=0x%08" PRIx32 "%08" PRIx32
+                           " target_pa=0x%08" PRIx32 "%08" PRIx32
+                           " walk=%" PRId32
+                           " scanout_generation=%" PRIu32
+                           " scanout_pa=0x%08" PRIx32 "%08" PRIx32
+                           " scanout_nonzero=%" PRIu32
+                           " reference_kind=%" PRIu32 "\n",
+                           sample, diagnostics.fullscreen_render_count,
+                           diagnostics.fullscreen_render_generation,
+                           diagnostics.fullscreen_render_width,
+                           diagnostics.fullscreen_render_height,
+                           diagnostics.fullscreen_render_target_dva_high,
+                           diagnostics.fullscreen_render_target_dva_low,
+                           diagnostics.fullscreen_render_target_pa_high,
+                           diagnostics.fullscreen_render_target_pa_low,
+                           diagnostics.fullscreen_render_target_walk_status,
+                           diagnostics.scanout_sample_generation,
+                           diagnostics.scanout_base_high,
+                           diagnostics.scanout_base_low,
+                           diagnostics.scanout_sample_nonzero_pages,
+                           diagnostics.display_scanout_reference_kind);
+                    last_render = diagnostics.fullscreen_render_count;
+                    last_scanout = diagnostics.scanout_sample_generation;
+                }
+                Sleep(10u);
+            }
+            printf("FULLSCREEN_WATCH_PASS\n");
+            goto cleanup;
+        }
+        /* Print the gate before anything it gates.  A v88+ record whose
+         * diagnostics_level is below 2 was captured with the expensive
+         * submit/render diagnostics switched off: every capture field in it
+         * reads AGXW_DIAG_NOT_CAPTURED (0xeeeeeeee) and none of them is a
+         * measurement.  A pre-v88 record has no field, so say so rather than
+         * printing a zero that would read as "off". */
+        if (diagnostics.version >= 88u) {
+            printf("PAGING_DIAG_LEVEL level=%" PRIu32 " capture=%s\n",
+                   diagnostics.diagnostics_level,
+                   diagnostics.diagnostics_level >= AGXW_DIAG_LEVEL_FULL ?
+                       "full" :
+                       (diagnostics.diagnostics_level ==
+                            AGXW_DIAG_LEVEL_COUNTERS ?
+                            "counters-only" : "off"));
+        } else {
+            printf("PAGING_DIAG_LEVEL level=unknown capture=assumed-full\n");
         }
         printf("PAGING_DIAG magic=0x%08" PRIx32
                " version=%" PRIu32 " size=%" PRIu32
@@ -1362,6 +1433,108 @@ paging_diagnostics:
             }
             printf("\n");
         }
+        if (diagnostics.version >= 79u) {
+            printf("TDR_FENCE_CENSUS outstanding=%" PRIu32
+                   " notifying=%" PRIu32
+                   " oldest_slot=%" PRIu32
+                   " oldest_fence=%" PRIu32
+                   " oldest_queue=%" PRIu32
+                   " oldest_token=0x%08" PRIx32 "%08" PRIx32 "\n",
+                   diagnostics.tdr_fence_census_outstanding,
+                   diagnostics.tdr_fence_census_notify_in_progress,
+                   diagnostics.tdr_fence_census_oldest_slot,
+                   diagnostics.tdr_fence_census_oldest_fence,
+                   diagnostics.tdr_fence_census_oldest_queue,
+                   diagnostics.tdr_fence_census_oldest_token_high,
+                   diagnostics.tdr_fence_census_oldest_token_low);
+        }
+        if (diagnostics.version >= 80u) {
+            printf("TDR_LEGACY_NOTIFY enqueued=%" PRIu32
+                   " refused=%" PRIu32
+                   " depth=%" PRIu32
+                   " head_fence=%" PRIu32 "\n",
+                   diagnostics.legacy_notify_enqueued,
+                   diagnostics.legacy_notify_refused,
+                   diagnostics.tdr_legacy_notify_depth,
+                   diagnostics.tdr_legacy_notify_head_fence);
+        }
+        if (diagnostics.version >= 81u) {
+            printf("TDR_PREEMPT commands=%" PRIu32
+                   " last_fence=%" PRIu32
+                   " refused=%" PRIu32
+                   " depth=%" PRIu32
+                   " head_fence=%" PRIu32
+                   " query_engine=%" PRIu32
+                   " responsive=%" PRIu32 "\n",
+                   diagnostics.preempt_command_count,
+                   diagnostics.preempt_last_fence,
+                   diagnostics.preempt_enqueue_refused,
+                   diagnostics.tdr_preempt_depth,
+                   diagnostics.tdr_preempt_head_fence,
+                   diagnostics.query_engine_status_count,
+                   diagnostics.query_engine_status_last_responsive);
+        }
+        if (diagnostics.version >= 82u) {
+            printf("TDR_FAULT_REPORTS count=%" PRIu32
+                   " first_fence=%" PRIu32
+                   " first_reason=%" PRIu32 "\n",
+                   diagnostics.completion_fault_reports,
+                   diagnostics.completion_first_fault_fence,
+                   diagnostics.completion_first_fault_reason);
+        }
+        if (diagnostics.version >= 85u) {
+            printf("SUBMIT_POLICY resubmissions=%" PRIu32
+                   " write_set_skipped=%" PRIu32
+                   " write_set_flags=0x%08" PRIx32
+                   " gate_faults=%" PRIu32 "\n",
+                   diagnostics.resubmission_completed_count,
+                   diagnostics.write_set_fault_count,
+                   diagnostics.write_set_fault_last_flags,
+                   diagnostics.gate_fault_count);
+        }
+        if (diagnostics.version >= 98u) {
+            printf("PREEMPT_IMMEDIATE attempts=%" PRIu32
+                   " can_ack=%" PRIu32
+                   " irql=%" PRIu32
+                   " accepted=%" PRIu32
+                   " publishing=%" PRIu32
+                   " legacy_depth=%" PRIu32
+                   " drain_busy=%" PRIu32
+                   " sync=%" PRIu32 "/0x%08" PRIx32
+                   " callback=%" PRIu32
+                   " notified=%" PRIu32
+                   " pop_fail=%" PRIu32 "\n",
+                   diagnostics.preempt_immediate_attempts,
+                   diagnostics.preempt_immediate_can_acknowledge,
+                   diagnostics.preempt_immediate_irql,
+                   diagnostics.preempt_immediate_accepted,
+                   diagnostics.preempt_immediate_publishing,
+                   diagnostics.preempt_immediate_legacy_depth,
+                   diagnostics.preempt_immediate_drain_busy,
+                   diagnostics.preempt_immediate_sync_attempts,
+                   diagnostics.preempt_immediate_sync_status,
+                   diagnostics.preempt_immediate_callback_result,
+                   diagnostics.preempt_immediate_notified,
+                   diagnostics.preempt_immediate_pop_failures);
+            printf("PREEMPT_DEFERRED attempts=%" PRIu32
+                   " can_ack=%" PRIu32
+                   " status=0x%08" PRIx32
+                   " successes=%" PRIu32 "\n",
+                   diagnostics.preempt_deferred_attempts,
+                   diagnostics.preempt_deferred_can_acknowledge,
+                   diagnostics.preempt_deferred_sync_status,
+                   diagnostics.preempt_deferred_successes);
+        }
+        if (diagnostics.version >= 99u) {
+            printf("COMPLETION_POST_NOTIFY marked=%" PRIu32
+                   " resumes=%" PRIu32
+                   " retire_failures=%" PRIu32
+                   " retire_status=0x%08" PRIx32 "\n",
+                   diagnostics.completion_post_notify_marked,
+                   diagnostics.completion_post_notify_resume_attempts,
+                   diagnostics.completion_post_notify_retire_failures,
+                   diagnostics.completion_post_notify_retire_status);
+        }
         if (diagnostics.version >= 35u) {
             printf("PNP_RESTART stop=%" PRIu32 "/%" PRIu32
                    " restart=%" PRIu32 "/%" PRIu32
@@ -1411,6 +1584,10 @@ paging_diagnostics:
                diagnostics.display_blt_flip_queued,
                diagnostics.display_blt_flip_no_slot,
                diagnostics.display_blt_flip_refused);
+        printf("DISPLAY_RESYNC queued=%" PRIu32 " bail=%" PRIu32
+               " (1=not_fallback 3=no_alloc 4=no_addr)\n",
+               diagnostics.display_resync_flip_queued,
+               diagnostics.display_resync_bail_reason);
         printf("VIDPN_VISIBILITY on=%" PRIu32 " off=%" PRIu32
                " last=%" PRIu32 " source=%" PRIu32 "\n",
                diagnostics.vidpn_visibility_on_count,
@@ -1699,7 +1876,7 @@ paging_diagnostics:
                (uint32_t)diagnostics.cdd_va_copy_last_status,
                diagnostics.cdd_va_copy_failure_va_high,
                diagnostics.cdd_va_copy_failure_va_low);
-        printf("CDD_VA_CONTENT byte_or=0x%02" PRIx32
+        printf("CDD_VA_CONTENT(first-4096-chunks,latched) byte_or=0x%02" PRIx32
                " nonzero_pages=%" PRIu32 "/%" PRIu32
                " first_nonzero_offset=%" PRIu32 "\n",
                diagnostics.cdd_va_copy_byte_or,
@@ -1754,6 +1931,163 @@ paging_diagnostics:
                diagnostics.scanout_accum_nonzero_pages,
                diagnostics.scanout_accum_pages,
                diagnostics.scanout_accum_generations);
+        if (diagnostics.version >= 89u) {
+            printf("FLIP_GATE21 checks=%" PRIu32 " setaddr=%" PRIu32
+                   " scanout_stride=%" PRIu32 "\n",
+                   diagnostics.mpo_check21_count,
+                   diagnostics.mpo_set_address21_count,
+                   diagnostics.display_scanout_stride);
+        }
+        if (diagnostics.version >= 90u) {
+            printf("MPO_POLICY allow_flip=%" PRIu32
+                   " ctrl_int_last=0x%" PRIx32 "/%" PRIu32
+                   " refused=%" PRIu32 " vsync_disables=%" PRIu32 "\n",
+                   diagnostics.mpo_flip_policy,
+                   diagnostics.control_interrupt_last_type,
+                   diagnostics.control_interrupt_last_enable,
+                   diagnostics.control_interrupt_refused_count,
+                   diagnostics.control_interrupt_vsync_disable_count);
+        }
+        if (diagnostics.version >= 91u) {
+            /* THE live panel source: the exact retained 16 KiB pages the
+             * display transport scans, re-read per query.  contiguous=1
+             * means base..base+pages*16KiB is one physical run and a linear
+             * capture from base is the true screen; contiguous=0 means the
+             * list is scattered and a linear read is invalid past the first
+             * break.  Row pitch is FLIP_GATE21 scanout_stride. */
+            printf("SCANOUT_BASE pa=0x%08" PRIx32 "%08" PRIx32
+                   " pages=%" PRIu32 " contiguous=%" PRIu32 "\n",
+                   diagnostics.scanout_base_high,
+                   diagnostics.scanout_base_low,
+                   diagnostics.scanout_base_pages,
+                   diagnostics.scanout_base_contiguous);
+            printf("ALIAS_MAP_FAIL_AT page=%" PRId32 " site=%" PRIu32
+                   " (site: 1=linear-dest 2=rowva-dest 3=rowva-srcprobe"
+                   " 4=row-src 5=row-dest 6=fill 7=refresh 8=linear-overlay)\n",
+                   (int32_t)diagnostics.cdd_alias_map_fail_page,
+                   diagnostics.cdd_alias_map_fail_site);
+        }
+        if (diagnostics.version >= 92u) {
+            /* CreateAllocation scanout-candidate census -- the kmd-side
+             * fingerprint of the user-mode composition-surface export fix.
+             * candidate>0 first boot the winsys exports DWM's full-screen
+             * surface shareable; while it stays 0 with FLIP_PRESENT entry 0
+             * and CDD_PRESENT climbing, the blt path is forced ABOVE the
+             * driver (UMD export / runtime), not by any cap or the kmd. */
+            printf("CREATE_SCANOUT shareable=%" PRIu32
+                   " candidate=%" PRIu32 " donor=%" PRIu32
+                   " adopt=%" PRIu32 " primary=%" PRIu32 "\n",
+                   diagnostics.create_shareable_count,
+                   diagnostics.create_scanout_candidate_count,
+                   diagnostics.create_scanout_donor_count,
+                   diagnostics.create_adopt_content_count,
+                   diagnostics.create_primary_count);
+        }
+        if (diagnostics.version >= 94u) {
+            /* Adoption attempts and the exact cookie reported at vsync.  A
+             * zero cookie is valid when SetVidPnSourceAddress queued zero. */
+            printf("ADOPT_CHAIN donor_attempts=%" PRIu32
+                   " adopt_attempts=%" PRIu32
+                   " reserve_pages=%" PRIu32
+                   " spill_reserve_refusals=%" PRIu32
+                   " flip_vsync_cookie=0x%08" PRIx32 "%08" PRIx32 "\n",
+                   diagnostics.create_scanout_donor_attempts,
+                   diagnostics.create_adopt_attempts,
+                   diagnostics.backing_pool_donor_reserve_pages,
+                   diagnostics.backing_pool_spill_reserve_refusals,
+                   diagnostics.flip_reported_pa_high,
+                   diagnostics.flip_reported_pa_low);
+            printf("FULLSCREEN_RENDER count=%" PRIu32
+                   " generation=%" PRIu32 " size=%" PRIu32 "x%" PRIu32
+                   " target_dva=0x%08" PRIx32 "%08" PRIx32
+                   " target_pa=0x%08" PRIx32 "%08" PRIx32
+                   " walk=%" PRId32 " scanout_reference_kind=%" PRIu32
+                   "\n",
+                   diagnostics.fullscreen_render_count,
+                   diagnostics.fullscreen_render_generation,
+                   diagnostics.fullscreen_render_width,
+                   diagnostics.fullscreen_render_height,
+                   diagnostics.fullscreen_render_target_dva_high,
+                   diagnostics.fullscreen_render_target_dva_low,
+                   diagnostics.fullscreen_render_target_pa_high,
+                   diagnostics.fullscreen_render_target_pa_low,
+                   diagnostics.fullscreen_render_target_walk_status,
+                   diagnostics.display_scanout_reference_kind);
+            if (diagnostics.version >= 96u) {
+                uint32_t first;
+                uint32_t serial;
+
+                first = diagnostics.fullscreen_render_event_count >
+                                AGXW_SCANOUT_EVENT_RING_COUNT
+                            ? diagnostics.fullscreen_render_event_count -
+                                  AGXW_SCANOUT_EVENT_RING_COUNT + 1u
+                            : 1u;
+                for (serial = first;
+                     serial <= diagnostics.fullscreen_render_event_count;
+                     serial++) {
+                    const struct agxw_fullscreen_render_event *event =
+                        &diagnostics.fullscreen_render_events[
+                            (serial - 1u) % AGXW_SCANOUT_EVENT_RING_COUNT];
+                    if (event->serial != serial)
+                        continue;
+                    printf("FULLSCREEN_EVENT serial=%" PRIu32
+                           " submit=%" PRIu32 " size=%" PRIu32 "x%" PRIu32
+                           " dva=0x%08" PRIx32 "%08" PRIx32
+                           " pa=0x%08" PRIx32 "%08" PRIx32
+                           " walk=%" PRId32 "\n",
+                           event->serial, event->submit_generation,
+                           event->width, event->height,
+                           event->target_dva_high, event->target_dva_low,
+                           event->target_pa_high, event->target_pa_low,
+                           event->walk_status);
+                }
+                first = diagnostics.scanout_event_count >
+                                AGXW_SCANOUT_EVENT_RING_COUNT
+                            ? diagnostics.scanout_event_count -
+                                  AGXW_SCANOUT_EVENT_RING_COUNT + 1u
+                            : 1u;
+                for (serial = first;
+                     serial <= diagnostics.scanout_event_count; serial++) {
+                    const struct agxw_scanout_event *event =
+                        &diagnostics.scanout_events[
+                            (serial - 1u) % AGXW_SCANOUT_EVENT_RING_COUNT];
+                    if (event->serial != serial)
+                        continue;
+                    printf("SCANOUT_EVENT serial=%" PRIu32
+                           " phase=%" PRIu32
+                           " flip=0x%08" PRIx32 "%08" PRIx32
+                           " allocation=0x%08" PRIx32 "%08" PRIx32
+                           " primary=0x%08" PRIx32 "%08" PRIx32
+                           " scanout=0x%08" PRIx32 "%08" PRIx32
+                           " kind=%" PRIu32 "\n",
+                           event->serial, event->phase,
+                           event->flip_generation_high,
+                           event->flip_generation_low,
+                           event->allocation_high, event->allocation_low,
+                           event->primary_address_high,
+                           event->primary_address_low,
+                           event->scanout_pa_high, event->scanout_pa_low,
+                           event->reference_kind);
+                }
+            }
+            if (diagnostics.version >= 97u) {
+                printf("SCANOUT_GPU_WRITEBACK sample_pages=%" PRIu32
+                       " nonzero_pages=%" PRIu32
+                       " byte_or=0x%02" PRIx32
+                       " last_page_or=0x%02" PRIx32 "\n",
+                       diagnostics.scanout_writeback_sample_pages,
+                       diagnostics.scanout_writeback_nonzero_pages,
+                       diagnostics.scanout_writeback_byte_or,
+                       diagnostics.scanout_writeback_last_page_or);
+            }
+        }
+        if (diagnostics.version >= 93u) {
+            /* The fourth alias-map NULL cause: alias exists, never bound.
+             * Nonzero here with ALIAS_MAP_FAIL_AT site=4 is the incomplete
+             * source shadow (bound-prefix) signature, not window contention. */
+            printf("ALIAS_MAP_NULL_UNBOUND count=%" PRIu32 "\n",
+                   diagnostics.alias_map_null_unbound);
+        }
         printf("KICK attempts=%" PRIu32 " timeouts=%" PRIu32
                " failures=%" PRIu32 " not_ready=%" PRIu32 "\n",
                diagnostics.kick_send_attempts,

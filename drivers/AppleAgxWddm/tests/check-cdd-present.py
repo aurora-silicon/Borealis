@@ -158,12 +158,6 @@ patch = COMPLETION[
     COMPLETION.index("static BOOLEAN AgxwCddLegacySubmitValid(")
 ]
 execute_call = patch.index("status = AgxwExecuteCddPresentResident(")
-refresh_call = patch.index("status = AgxwCopyDisplayAllocationToFrameBuffer(")
-require(execute_call < refresh_call and
-        "AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU" in patch[:execute_call],
-        "diagnostic scanout is not refreshed after the primary update")
-require("record->DestinationApertureOffset" in patch[execute_call:refresh_call],
-        "diagnostic refresh does not use the patched primary offset")
 # DIRECT_V3: a section-backed primary is scanned out of driver-owned
 # complete-fallback backing that only re-reads the primary at map time and on
 # flip cache-hits.  A CDD blt changes the primary WITHOUT a flip, so an
@@ -172,7 +166,8 @@ require("record->DestinationApertureOffset" in patch[execute_call:refresh_call],
 # SCANOUT_CONTENT byte_or=0x00).  NOT_FOUND (not fallback-scanned) is the
 # only silent outcome; a real refresh failure must fail the present.
 direct_refresh = patch.index("AgxwMemoryRefreshDisplayedFallback(")
-require(refresh_call < direct_refresh and
+require(execute_call < direct_refresh and
+        "record->DestinationApertureOffset" in patch[:execute_call] and
         "refresh != STATUS_NOT_FOUND" in patch[direct_refresh:] and
         "status = refresh;" in patch[direct_refresh:] and
         patch.index("status = refresh;") <
@@ -208,13 +203,16 @@ require("AGXW_CDD_DMA_STATE_PATCHED" in legacy and
 
 virtual_cdd = SUBMIT[
     SUBMIT.index("static NTSTATUS AgxwSubmitCddPresentPacket(") :
-    SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
+    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(")
 ]
 virtual_context = SUBMIT[
     SUBMIT.index("static BOOLEAN AgxwSubmitCddContextValid(") :
     SUBMIT.index("static NTSTATUS AgxwSubmitCddPresentPacket(")
 ]
-virtual_submit = SUBMIT[SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(") :]
+virtual_submit = SUBMIT[
+    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
+    SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
+]
 for token in (
     "Submit->Flags.Value == UINT32_C(0x2)",
     "Submit->DmaBufferSize == 0u",
@@ -240,15 +238,17 @@ require("!Submit->Flags.Present" in virtual_cdd and
         virtual_cdd.index("!Submit->Flags.Present") <
         virtual_cdd.index("*Handled = TRUE;"),
         "non-Present packets can be intercepted by the CDD path")
+execute_tail = virtual_cdd[virtual_cdd.index(
+    "execute_status = AgxwExecuteCddPresent(") :]
 require("MmMapLockedPages" not in virtual_cdd and
         "ExAllocatePool" not in virtual_cdd and
-        virtual_cdd.index("AgxwExecuteCddPresent(") <
-        virtual_cdd.index("AgxwCompletionEnqueueImmediateFence("),
+        execute_tail.index("execute_status = AgxwExecuteCddPresent(") <
+        execute_tail.index("status = AgxwCompletionEnqueueImmediateFence("),
         "virtual CDD allocates/maps or executes after scheduler retirement")
-require("AGXW_DISPLAY_SCANOUT_DIAGNOSTIC_CPU" in virtual_cdd and
-        "AgxwCopyDisplayAllocationToFrameBuffer(" in virtual_cdd and
-        "primary_address.QuadPart = 0;" in virtual_cdd,
-        "virtual CDD does not refresh diagnostic scanout from primary zero")
+require("AgxwCopyDisplayAllocationToFrameBuffer(" not in virtual_cdd and
+        "AgxwDisplayQueueFlipForBlt(" in virtual_cdd and
+        "No CPU publish, ever." in virtual_cdd,
+        "virtual CDD can still copy into the actively scanned framebuffer")
 require("AgxwCompletionEnqueueImmediateFence(\n        Adapter, Submit->SubmissionFenceId, FALSE)" in virtual_cdd and
         "dropped frame, not evidence of a GPU MMU/engine fault" in virtual_cdd,
         "CPU-only CDD failure can still manufacture a GPU page-fault terminal")
@@ -368,11 +368,11 @@ tail = HEADER[HEADER.index("struct agxw_lifecycle_state Lifecycle;") :
 for counter in counters:
     require(f"volatile LONG {counter};" in tail,
             f"{counter} is absent from the append-only adapter tail")
-require("sizeof(AGXW_ADAPTER) == 0x57330u" in HEADER,
+require("sizeof(AGXW_ADAPTER) == 0x57ad8u" in HEADER,
         "adapter size gate was not updated for append-only diagnostics")
 
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 52u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 7896" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 9472" in CONTRACT,
         "CDD execution telemetry did not advance the append-only contract")
 require(CONTRACT.index("cdd_present_last_multipass_offset") <
         CONTRACT.index("reserved_v39_tail") <

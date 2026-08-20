@@ -114,7 +114,7 @@ int agxw_create_allocation_plan(
      * AgxwMemoryAdoptDonorLocked enforces with Plan.cached != 0.  Everything
      * else is cached, which is also the faster mapping for CPU access.
      */
-    /* Only a SCANOUT DONOR needs the noncached carveout.
+    /* Only canonical DCP backing needs the noncached carveout.
      *
      * AGXW_ALLOC_PRIMARY used to force noncached too, on the assumption DCP
      * might scan the primary's own pages.  It does not: the display path runs
@@ -135,13 +135,13 @@ int agxw_create_allocation_plan(
      * (BACKING_POOL_ELASTIC), whereas noncached can never grow (ARM64 forbids
      * the cached alias -- see WHY THE CARVEOUT EXISTS in AppleAgxWddm.h).
      *
-     * If direct scanout ever replaces the mirror, the adopted surface must
-     * carry AGXW_ALLOC_SCANOUT_DONOR and will land noncached by this same
-     * rule; watch ADOPT latch / SCANOUT_BACKING fallback_backed before
-     * assuming a bare PRIMARY is ever scanned out. */
+     * A direct primary explicitly carries AGXW_ALLOC_DIRECT_SCANOUT and lands
+     * noncached by this same rule. A bare PRIMARY remains cached and cannot be
+     * mistaken for a display-readable allocation. */
     plan.cached =
         ((allocation->flags & AGXW_ALLOC_WRITEBACK) != 0u ||
-         (allocation->flags & AGXW_ALLOC_SCANOUT_DONOR) == 0u)
+         (allocation->flags & (AGXW_ALLOC_SCANOUT_DONOR |
+                               AGXW_ALLOC_DIRECT_SCANOUT)) == 0u)
             ? 1u
             : 0u;
     /* The segment advertises Use64KBPages and the WDK-facing allocation
@@ -156,6 +156,8 @@ int agxw_create_allocation_plan(
         (allocation->flags & AGXW_ALLOC_SHAREABLE) != 0u ? 1u : 0u;
     plan.primary =
         (allocation->flags & AGXW_ALLOC_PRIMARY) != 0u ? 1u : 0u;
+    plan.direct_scanout =
+        (allocation->flags & AGXW_ALLOC_DIRECT_SCANOUT) != 0u ? 1u : 0u;
 #if AGXW_ENABLE_SCANOUT_ADOPTION
     plan.scanout_donor =
         (allocation->flags & AGXW_ALLOC_SCANOUT_DONOR) != 0u ? 1u : 0u;

@@ -42,6 +42,9 @@ struct agxw_allocation_plan {
     uint8_t vm_private;
     uint8_t shareable;
     uint8_t primary;
+    /* AGXW_ALLOC_DIRECT_SCANOUT: this primary's allocation-owned native pages
+     * are the sole GPU/render/display storage domain. */
+    uint8_t direct_scanout;
     /* AGXW_ALLOC_SCANOUT_DONOR: latch this allocation as the calling
      * process's pending scanout-content donor. */
     uint8_t scanout_donor;

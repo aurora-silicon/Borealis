@@ -45,7 +45,7 @@ from pathlib import Path
 NATIVE_DLL = "AuroraD3D11Triton.dll"
 WOW_DLL = "AuroraD3D11_x86.dll"
 D3D12_DLL = "d3d12agx_umd.dll"
-EXPECTED_DRIVER_VER = "08/19/2026,0.1.584.0"
+EXPECTED_DRIVER_VER = "08/20/2026,0.1.653.0"
 RENDER_BUNDLE = (
     NATIVE_DLL,
     "dxvk_d3d11.dll",
@@ -105,7 +105,7 @@ def main() -> None:
     checks += 1
 
     if not re.search(
-        r"(?im)^\s*DelReg\s*=\s*AppleAgxWddm_LegacyHybridSettings\s*$",
+        r"(?im)^\s*DelReg\s*=.*\bAppleAgxWddm_LegacyHybridSettings\b",
         text,
     ):
         fail("DDInstall does not delete obsolete split/hybrid settings")
@@ -298,21 +298,29 @@ def main() -> None:
         fail("DDInstall does not apply AppleAgxWddm_VulkanIcd")
     checks += 1
 
-    # Microsoft and dxgkrnl spell "Deivce" this way. The render-only ACPI
-    # adapter must never be auto-promoted to POST after the exact framebuffer
-    # resource scan; NTAS0070 owns that resource in Mu.
+    # Microsoft and dxgkrnl spell "Deivce" this way. The old render-only
+    # package set this global suppressor, but the unified POST adapter must
+    # allow BasicDisplay to adopt the mode returned by its successful PnP
+    # stop callback. DelReg is required so an ordinary package upgrade fixes
+    # machines that previously installed the stale value.
+    install_delreg = install.group(1)
     if not re.search(
-        r"(?im)^\s*AddReg\s*=.*\bAppleAgxWddm_PostPolicy\b",
-        install_addreg,
+        r"(?im)^\s*DelReg\s*=.*\bAppleAgxWddm_ObsoletePostPolicy\b",
+        install_delreg,
     ):
-        fail("DDInstall does not apply AppleAgxWddm_PostPolicy")
+        fail("DDInstall does not remove the obsolete POST suppressor")
     checks += 1
-    if not re.search(
+    post_policy = re.findall(
         r'(?im)^\s*HKLM\s*,\s*"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers"\s*,'
-        r'\s*"DisableAutoAcpiPostDeivce"\s*,\s*0x00010001\s*,\s*1\s*$',
+        r'\s*"DisableAutoAcpiPostDeivce"\s*(?:,.*)?$',
+        text,
+    )
+    if len(post_policy) != 1 or re.search(
+        r'(?im)^\s*HKLM\s*,\s*"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers"\s*,'
+        r'\s*"DisableAutoAcpiPostDeivce"\s*,',
         text,
     ):
-        fail("render-only POST policy is missing, misspelled, or not DWORD 1")
+        fail("automatic ACPI POST fallback is still suppressed or not deleted")
     checks += 1
 
     # The WOW registration is conditional on the x86 binary existing. Its

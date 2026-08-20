@@ -260,9 +260,11 @@ compat_copy = function_body(
 require(
     "backing->CpuAddress" in compat_copy
     and "KeFlushIoBuffers(backing->Mdl, TRUE, TRUE)" in compat_copy
-    and "AgxwMemorySourceAliasMapLocked(" not in compat_copy
+    and "AgxwMemoryCopySourceToShadowPageLocked(" in compat_copy
+    and "AgxwMemorySourceAliasMapLocked(" in compat_copy
+    and "AgxwMemorySourceAliasUnmapLocked(" in compat_copy
     and "MmMapLockedPagesWithReservedMapping(" not in compat_copy,
-    "display compatibility fallback must read stable AGBP backing directly",
+    "display compatibility fallback must refresh from the alias then read stable AGBP backing",
 )
 
 cdd_execute = function_body(MEMORY, "AgxwExecuteCddPresentInternal")
@@ -287,7 +289,7 @@ require(
 
 release = function_body(MEMORY, "AgxwBackingPoolReleaseLocked")
 require(
-    release.index("RtlSecureZeroMemory(")
+    release.index("RtlZeroMemory(")
     < release.index("RtlClearBits("),
     "the exact allocation lease must be zeroed before its bitmap bits clear",
 )

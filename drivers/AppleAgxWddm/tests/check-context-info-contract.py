@@ -177,19 +177,35 @@ require(
     "allocation policy is no longer paired with the GPUVA/GpuMmu caps",
 )
 require(
-    "pRender->AllocationListSize != 0u" in RENDER
+    "pRender->AllocationListSize > AGXW_PRESENT_ALLOCATION_LIST_SIZE" in RENDER
     and "pRender->PatchLocationListInSize != 0u" in RENDER,
-    "GPUVA render unexpectedly accepts physical allocation/patch lists",
+    "GPUVA render does not bound the advertised present allocation list or reject patches",
 )
 flag_writes = set(re.findall(r"info->FlagsWddm2\.([A-Za-z0-9_]+)\s*=", allocation))
 require(
-    flag_writes == {"Value", "CpuVisible", "Cached", "DisableLargePageMapping"},
+    flag_writes == {
+        "Value", "CpuVisible", "Cached", "FromEndOfSegment",
+        "AccessedPhysically", "DisableLargePageMapping",
+    },
     "allocation flags gained an unreviewed physical-access policy: "
     + ", ".join(sorted(flag_writes)),
 )
 require(
-    "AccessedPhysically" not in MEMORY,
-    "normal GPUVA allocations are incorrectly forced physically resident",
+    "info->FlagsWddm2.FromEndOfSegment = plan.primary ? 1u : 0u;"
+    in allocation,
+    "scanout primary can still receive the unretirable zero segment offset",
+)
+require(
+    "info->PreferredSegment.Direction0 = plan.primary ? 1u : 0u;"
+    in allocation,
+    "preferred-segment direction still overrides the primary's top-down "
+    "placement",
+)
+require(
+    "info->FlagsWddm2.AccessedPhysically = plan.primary ? 1u : 0u;"
+    in allocation
+    and "if (Args->SetAccessedPhysically != 0u)" in MEMORY,
+    "physical scanout residency is not isolated to immutable primaries",
 )
 
-print("context-info-contract: OK (33 checks)")
+print("context-info-contract: OK (35 checks)")

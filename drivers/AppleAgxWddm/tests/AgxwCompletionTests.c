@@ -246,10 +246,23 @@ static void test_success_retry_and_exact_retirement(void)
     check(agxw_completion_notification_begin(
               &fixture.queues, &fixture.completions, &notification) ==
                   AGXW_COMPLETION_OK &&
+              !notification.scheduler_notified &&
+              agxw_completion_notification_mark_scheduler_notified(
+                  &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              agxw_completion_notification_cancel(
+                  &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_ERR_STATE,
+          "accepted scheduler callback becomes a one-way boundary");
+    memset(&notification, 0, sizeof(notification));
+    check(agxw_completion_notification_begin(
+              &fixture.queues, &fixture.completions, &notification) ==
+                  AGXW_COMPLETION_OK &&
+              notification.scheduler_notified &&
               agxw_completion_notification_commit(
                   &fixture.queues, &fixture.completions, &notification) ==
                   AGXW_COMPLETION_OK,
-          "successful scheduler callback consumes outcome exactly once");
+          "post-notify cleanup retry resumes without replaying callback");
     check(agxw_completion_notification_begin(
               &fixture.queues, &fixture.completions, &notification) ==
                   AGXW_COMPLETION_EMPTY &&

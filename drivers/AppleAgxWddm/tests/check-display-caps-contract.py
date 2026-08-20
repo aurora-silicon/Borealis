@@ -24,10 +24,10 @@ driver_caps = CAPS[start:end]
 
 for statement in (
     "caps->MemoryManagementCaps.SectionBackedPrimary = 1;",
-    "caps->PresentationCaps.NoScreenToScreenBlt = 1;",
+    "caps->PresentationCaps.NoScreenToScreenBlt = 0;",
     "caps->PresentationCaps.DriverSupportsCddDwmInterop = 1;",
     "caps->FlipCaps.FlipOnVSyncMmIo = TRUE;",
-    "caps->MaxQueuedFlipOnVSync = 1;",
+    "caps->MaxQueuedFlipOnVSync = 3;",
 ):
     require(driver_caps.count(statement) == 1,
             f"expected exactly one {statement}")
@@ -40,7 +40,7 @@ require(driver_caps.index("caps->MemoryManagementCaps.SectionBackedPrimary = 1;"
         driver_caps.index("caps->FlipCaps.FlipOnVSyncMmIo = TRUE;"),
         "section-backed primary must be declared before flip scheduling")
 require(driver_caps.index("caps->FlipCaps.FlipOnVSyncMmIo = TRUE;") <
-        driver_caps.index("caps->MaxQueuedFlipOnVSync = 1;"),
+        driver_caps.index("caps->MaxQueuedFlipOnVSync = 3;"),
         "queue depth is not paired with the MMIO VSync flip capability")
 require("caps->SupportSmoothRotation = FALSE;" in driver_caps,
         "fixed-panel rotation policy changed unexpectedly")
@@ -62,6 +62,24 @@ require("AgxwTraceSetAddressEntry(adapter, Args);" in DISPLAY and
         "AgxwTraceSetAddressResult(" in DISPLAY and
         "AgxwWriteSetAddressTrace(Adapter);" in DISPLAY,
         "SetAddress admission does not retain exact entry/reject evidence")
+set_address_start = DISPLAY.index("NTSTATUS AgxwSetVidPnSourceAddress(\n")
+set_address = DISPLAY[set_address_start:]
+reference_position = set_address.index("AgxwReferenceDisplayAllocation(")
+trace_view_position = set_address.index(
+    "AgxwTraceSetAddressAllocationView(adapter, &view);")
+require(reference_position < trace_view_position and
+        "AgxwMemoryLock(" not in
+        DISPLAY[DISPLAY.index("static VOID AgxwTraceSetAddressEntry("):
+                DISPLAY.index("static NTSTATUS AgxwTraceSetAddressResult(")],
+        "DISPATCH-level SetAddress diagnostics can wait on DeviceLock")
+require("AgxwAllocationIdentity(" not in DISPLAY and
+        "AgxwAllocationIdentity(" not in MEMORY and
+        "AgxwAllocationIdentity(" not in HEADER and
+        "View->ShadowPageCount = (ULONG)allocation->ShadowPageCount;" in
+        MEMORY and
+        "&Adapter->FlipAllocShadowPages, (LONG)View->ShadowPageCount" in
+        DISPLAY,
+        "SetAddress shape telemetry is not copied through its lock-free view")
 require("AgxwExecuteCddPresent(" in MEMORY and
         "RequirePrimary && !Allocation->Plan.primary" in MEMORY and
         "source == destination" in MEMORY,
@@ -80,4 +98,4 @@ require("Args->PrimarySegment != AGXW_SEGMENT_APERTURE" not in DISPLAY and
         "if (found)" in MEMORY,
         "section-backed primary is not resolved through one full allocation map")
 
-print("display-caps-contract: PASS (13 checks)")
+print("display-caps-contract: PASS (15 checks)")

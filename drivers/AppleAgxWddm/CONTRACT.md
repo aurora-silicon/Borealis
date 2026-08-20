@@ -475,11 +475,98 @@ it is not what the contract says now.
   `STATUS_INVALID_PARAMETER`. **This is a real limitation** — it means no
   zero-copy import of application memory. Revisit when the UAT can map 4 KiB
   scatter (it cannot; `UAT_PGBIT = 14`, MEASURED `pgtable.rs:39`).
-- **`CreateResource`: accepted but degenerate.** `hResource` is tracked so
-  `D3DKMTShareObjects` can share a resource-scoped group, but the miniport
-  attaches no resource-level semantics. One allocation per resource is the
-  supported shape in v0.1.
+- **`CreateResource`: accepted.** Every resource remains exactly one allocation
+  per callback, including the direct-scanout primary in §3.7. The legacy KMD
+  donor/adopter code is not a production multi-allocation exception.
 - **Render-only.** Primaries arrive when the present path does (§10, Stage 4).
+
+### 3.7 One-allocation direct scanout — live contract
+
+The accepted production shape is one genuine Triton `pfnAllocateCb` on the
+real runtime `hRTResource`, containing exactly one allocation record:
+
+1. its private flags are exactly `PRIMARY | SHAREABLE | DIRECT_SCANOUT`;
+2. `Flags.Primary = 1`, its packed descriptor is the active mode-sized BGRA
+   surface, and its allocation size is the exact 64-KiB-rounded tight-linear
+   byte count;
+3. Triton returns that allocation to DXGI and imports the same handle into
+   Honeykrisp through `CreateTexture2DFromD3DKMTAllocation`;
+4. KMD UAT leaves and DCP's page vector both name the allocation-owned
+   noncached 16-KiB backing records; VidMm's PFNs are residency/accounting and
+   CPU-visibility aliases, not a second content authority;
+5. teardown releases the borrowed Honeykrisp texture first, then deallocates
+   the one outer runtime resource.
+
+`DIRECT_SCANOUT` is deliberately a separate policy bit. It is not an alias for
+`SCANOUT_DONOR`, and the validator refuses donor, adopter, writeback, private,
+no-CPU-map, or pitch-aligned combinations. Paging transactions may read the
+canonical backing into private staging during fallible preparation, but only
+the no-fail commit phase may mutate a live backing or publish a new binding.
+Submit synchronization and display reference resolution never copy the VidMm
+alias back over a direct allocation.
+
+#### Why the earlier alternatives are forbidden
+
+- **Do not expand Honeykrisp's nested one-allocation callback into two.** In
+  0.1.622 dxgkrnl delivered both private records to the KMD and adoption
+  succeeded, but only slot 0's UMD `hAllocation` was copied back through the
+  nested caller. Every fullscreen create logged successful callback status,
+  nonzero `halloc0`, and `bad_output=1`. Evidence:
+  `build/gputriage/logs-20260820-062056-622-atomic-adopt-dwm-fault/`.
+- **Do not combine donor and primary roles on one allocation.** 0.1.623 used
+  the illegal overloaded shape `PRIMARY | SHAREABLE | SCANOUT_DONOR`. It did
+  not establish a one-allocation architecture: donor policy still implied a
+  second adopter identity, and paging rebind could gather stale VidMm bytes
+  over the allocation-owned backing. By 0.1.649 it could flip 99/99 times, but
+  physical captures and the panel alternated between correct, stale, and black
+  compositor layers. `DIRECT_SCANOUT` removes both ambiguities. Evidence:
+  `build/gputriage/logs-20260820-064246-623-onehandle-postbugcheck/` and
+  `build/gputriage/logs-20260820-162547-live649-primary-physical/`.
+
+0.1.611 is the earlier boundary: dxgkrnl discarded slot 1's UMD private blob,
+so the KMD must continue deriving and validating the adopter record from the
+donor/resource contract. This does not authorize a nested caller to hide slot
+1's user handle.
+
+The disposable `aurora_allocpair_probe` name is historical. Its current hook
+issues the same one-allocation direct callback, imports that handle without
+rendering or presenting, releases the borrowed texture, and deallocates the
+resource. Production does not depend on the probe or on any process-name gate.
+
+#### 0.1.650 live boundary and 0.1.651 evidence rule
+
+0.1.650 did **not** establish that the two-allocation callback works on the
+target. DWM faulted with `STATUS_FATAL_MEMORY_EXHAUSTION` after preserving an
+`E_OUTOFMEMORY` result in `ddisplayrendertarget.cpp`, despite roughly 10.9 GiB
+of free system memory. The fresh Honeykrisp log reached fullscreen routing but
+never recorded a borrowed donor import. The disposable probe then blocked
+during D3D device creation and never reached its atomic texture request; its
+absence of a verdict is not success. A source comment that claimed otherwise
+was removed.
+
+Normal log absence is not authoritative on this boot because the system volume
+is dirty and Windows reports that a full NTFS repair is required. 0.1.651
+therefore records the atomic callback boundary in an independent fixed-size
+registry value: ENTRY proves that the KMD received the request, RETRY records
+the validated retry shape, and EXIT records the exact status, failure stage,
+output handles, resource handle, and allocation sizes. The probe also disables
+stdio buffering so its last completed user-mode boundary survives a later
+stall.
+
+The resulting 0.1.651 capture is decisive: the KMD returned success with both
+allocation records and output mask 3, while the runtime exposed only slot 0's
+UMD handle and left the primary handle zero. DWM translated the failed primary
+create to `STATUS_FATAL_MEMORY_EXHAUSTION`; system memory was not exhausted.
+That runtime ABI cannot represent the donor/adopter result, so 0.1.652 restores
+the invariant that one callback, one resource, one UMD handle, one KMD
+allocation and one physical backing domain describe the scanout buffer.
+
+The preserved SD-triggered soft-stall snapshot also placed one CPU at
+`AgxwResolveGpuReadbackCpuSpanLocked+0x6c`, inside the old 4096-entry retained
+page-table-shadow scan. 0.1.651 resolves the same retained memory through the
+16 physically contiguous twin slabs and validates the live record and exact
+physical range. This changes neither ownership nor lifetime, introduces no
+pool or copy, and bounds the lookup to 16 candidates.
 
 ---
 

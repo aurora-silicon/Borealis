@@ -13,6 +13,7 @@ COMPLETION = (ROOT / "km" / "AppleAgxWddmCompletion.c").read_text(
 PAGING = (ROOT / "km" / "AppleAgxWddmPaging.c").read_text(encoding="utf-8")
 QUEUE = (ROOT / "km" / "AppleAgxWddmQueue.c").read_text(encoding="utf-8")
 DISPLAY = (ROOT / "km" / "AppleAgxWddmDisplay.c").read_text(encoding="utf-8")
+SUBMIT = (ROOT / "km" / "AppleAgxWddmSubmit.c").read_text(encoding="utf-8")
 CORE_COMPLETION = (ROOT / "core" / "agxw_completion.c").read_text(
     encoding="utf-8"
 )
@@ -44,6 +45,22 @@ require(
     and "AgxwCompletionSynchronizedNotify" in COMPLETION,
     "scheduler notification does not use SynchronizeExecution",
 )
+require(
+    "ExTryToAcquireFastMutex(" in COMPLETION
+    and "&Adapter->DxgkInterruptSynchronizeMutex" in COMPLETION
+    and "ExReleaseFastMutex(&Adapter->DxgkInterruptSynchronizeMutex);" in
+        COMPLETION
+    and "return STATUS_DEVICE_BUSY;" in COMPLETION
+    and "ExAcquireFastMutex(" not in COMPLETION
+    and "ExInitializeFastMutex(&adapter->DxgkInterruptSynchronizeMutex);" in
+        DRIVER
+    and "adapter->DxgkInterruptSynchronizeOwner = 0;" in DRIVER
+    and COMPLETION.count("DxgkCbSynchronizeExecution(") == 2
+    and COMPLETION.count("&Adapter->DxgkInterruptSynchronizeOwner, 1, 0") == 1
+    and COMPLETION.count("&Adapter->DxgkInterruptSynchronizeOwner, 0") == 1
+    and "AgxwSynchronizeDxgkInterrupt(" in DISPLAY,
+    "driver-originated interrupt synchronization can block or overlap",
+)
 for token in (
     "AgxwFenceIdIsNewer",
     "notify->TerminalFenceId",
@@ -66,19 +83,23 @@ dispatch = COMPLETION[
 ]
 dispatch_order = (
     "AgxwCompletionNotifyScheduler(",
-    "AgxwQueueCompletionNotificationCommitLocked(",
+    "agxw_completion_notification_mark_scheduler_notified(",
     "AgxwQueueSubmitBackingRetireTokenLocked(",
+    "AgxwQueueCompletionNotificationCommitLocked(",
     "InterlockedDecrement(",
 )
 positions = [dispatch.index(token) for token in dispatch_order]
 require(
     positions == sorted(positions),
-    "post-notify outcome/operation/backing retirement order changed",
+    "post-notify retry boundary/backing/outcome retirement order changed",
 )
 require(
     "agxw_completion_notification_cancel(" in dispatch
-    and "return STATUS_RETRY;" in dispatch,
-    "a failed synchronized notification is not retained for retry",
+    and "notification.scheduler_notified" in dispatch
+    and "CompletionPostNotifyResumeAttempts" in dispatch
+    and "CompletionPostNotifyRetireFailures" in dispatch
+    and dispatch.count("return STATUS_RETRY;") >= 2,
+    "notification or post-notify backing failure is not retained for exact retry",
 )
 
 drain = COMPLETION[
@@ -333,7 +354,10 @@ poll_timer = COMPLETION[
     ) : poll_timer_end
 ]
 require(
-    "HardwareCompletionPollWorkQueued, 1, 0" in poll_worker
+    "0 = idle, 1 = queued/running, 2 = queued/running plus one rerun" in
+        poll_worker
+    and "HardwareCompletionPollWorkQueued, 1, 0" in poll_worker
+    and "HardwareCompletionPollWorkQueued, 2, 1" in poll_worker
     and "HardwareCompletionPollWorkFollowup, 1" in poll_worker
     and "CriticalWorkQueue" in poll_worker
     and "AgxwCompletionDrainApplicationRing(adapter)" in poll_worker,
@@ -350,10 +374,13 @@ require(
     "hardware timer does not directly queue and retain the independent worker",
 )
 require(
-    poll_worker.index("HardwareCompletionPollWorkFollowup, 0")
-        < poll_worker.index("HardwareCompletionPollWorkQueued, 0")
-    and "ExQueueWorkItem(\n            &adapter->HardwareCompletionPollWorkItem"
-        in poll_worker,
+    poll_worker.count("HardwareCompletionPollWorkQueued, 1, 2") >= 2
+    and "HardwareCompletionPollWorkQueued, 0, 1" in poll_worker
+    and "InterlockedExchange(\n        "
+        "&adapter->HardwareCompletionPollWorkQueued, 0)" not in poll_worker
+    and poll_worker.rindex("HardwareCompletionPollWorkQueued, 1, 2")
+        > poll_worker.index("HardwareCompletionPollWorkQueued, 0, 1")
+    and "diagnostic mirror only" in poll_worker,
     "poll worker can lose a coalesced request or clear ownership before handoff",
 )
 completion_entry = COMPLETION[
@@ -386,7 +413,7 @@ require(
     "a legal scheduler terminal notification is missing",
 )
 require(
-    "DXGK_INTERRUPT_DMA_FAULTED" not in COMPLETION,
+    "InterruptType = DXGK_INTERRUPT_DMA_FAULTED" not in COMPLETION,
     "reserved legacy type-4 fault notification can bugcheck dxgmms2",
 )
 legacy_submit = COMPLETION[
@@ -486,11 +513,12 @@ dpc = DRIVER[
 require(
     "#define AGXW_SCHEDULER_DPC_MAX_PASSES 2u" in DRIVER
     and dpc.index("SchedulerDpcActive, 1")
-        < dpc.index("AgxwCompletionRetryLegacyNotification(adapter)")
         < dpc.index("SchedulerDpcRequestGeneration")
         < dpc.index("DxgkCbNotifyDpc(")
         < dpc.index("SchedulerDpcAckGeneration, request_generation")
         < dpc.index("SchedulerDpcActive, 0")
+    and "AgxwCompletionRetryLegacyNotification(adapter)" not in dpc
+    and "AgxwCompletionRetryPreemptNotification(adapter)" not in dpc
     and "pass < AGXW_SCHEDULER_DPC_MAX_PASSES" in dpc
     and "goto dpc_again" not in dpc
     and dpc.index("SchedulerDpcActive, 0")
@@ -502,17 +530,13 @@ require(
     "adapter->Stopping || adapter->PnpRetainedStop ||" in dpc
     and "!adapter->Started" in dpc
     and dpc.index("if (!stopping)")
-        < dpc.index("AgxwCompletionRetryPreemptNotification(adapter)")
         < dpc.index("AppleDisplayLibraryDpcRoutine(&adapter->Display)"),
     "a queued DPC can touch scheduler/display producers after StopDevice",
 )
 require(
     "if (residual_generation)" in dpc
     and "AgxwCompletionRetryDpc(adapter)" in dpc
-    and dpc.index("if (residual_generation)")
-        < dpc.index("else if (!stopping")
-    and dpc.index("AgxwCompletionRetryDpc(adapter)")
-        < dpc.index("else if (!stopping"),
+    and "else if (!stopping" not in dpc,
     "stopping can suppress an already-published residual DPC generation",
 )
 
@@ -542,7 +566,7 @@ require(
     "the hardware ISR bypasses the common scheduler DPC handshake",
 )
 require(
-    DISPLAY.count("AgxwCompletionQueueDpc(") == 3
+    DISPLAY.count("AgxwCompletionQueueDpc(") == 4
     and ".DxgkCbQueueDpc(" not in DISPLAY,
     "a display notification bypasses the common scheduler DPC handshake",
 )
@@ -604,8 +628,9 @@ timer_callback = deferred[
 ]
 require(
     timer_callback.index("SchedulerCompletionTimerArmed, 0")
-    < timer_callback.index("AgxwCompletionQueueDpc(adapter)"),
-    "the deferred callback queues dxgkrnl before releasing timer ownership",
+    < timer_callback.index("AgxwCompletionQueueHardwarePollWorker(adapter)")
+    and "AgxwCompletionQueueDpc(adapter)" not in timer_callback,
+    "the deferred callback does not hand scheduler terminals to PASSIVE work",
 )
 require(
     "AgxwCompletionInitializeDeferred(adapter);" in DRIVER
@@ -645,6 +670,52 @@ require(
     and "SubmissionPublicationInFlight" in COMPLETION
     and "AgxwImmediateFenceQueueEmpty(Adapter)" in COMPLETION,
     "drain-to-idle preempt ignores live or publishing work",
+)
+dispatch = COMPLETION[
+    COMPLETION.index("static NTSTATUS AgxwCompletionDispatchOutcomesOwned(") :
+    COMPLETION.index("static NTSTATUS AgxwCompletionDispatchOutcomes(")
+]
+require(
+    "accepted == 0" in dispatch
+    and dispatch.index("ExReleasePushLockExclusive(&Adapter->DeviceLock)")
+        < dispatch.rindex("AgxwCompletionWakePreemptIfPending(Adapter)")
+    and dispatch.index("accepted == 0")
+        < dispatch.rindex("AgxwCompletionWakePreemptIfPending(Adapter)"),
+    "the last accepted submission can retire without waking queued preemption",
+)
+preempt_ddi = COMPLETION[
+    COMPLETION.index("static NTSTATUS AgxwPreemptNotificationTryDdi(") :
+    COMPLETION.index("NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(")
+]
+preempt_entry = COMPLETION[
+    COMPLETION.index("NTSTATUS AgxwPreemptCommand(") :
+    COMPLETION.index("static NTSTATUS AgxwCddPatchPublicStatus(")
+]
+require(
+    "KeGetCurrentIrql() > DISPATCH_LEVEL" in preempt_ddi
+    and "DxgkCbSynchronizeExecution(" in preempt_ddi
+    and "AgxwCompletionSynchronizedNotify" in preempt_ddi
+    and "DxgkInterruptSynchronizeMutex" not in preempt_ddi
+    and "DxgkInterruptSynchronizeOwner" not in preempt_ddi
+    and "PreemptImmediateSyncAttempts" in preempt_ddi
+    and "PreemptImmediateSyncStatus" in preempt_ddi
+    and "PreemptImmediateCallbackResult" in preempt_ddi
+    and "PreemptImmediateNotified" in preempt_ddi
+    and "DXGK_INTERRUPT_DMA_PREEMPTED" in preempt_ddi,
+    "idle preemption is not acknowledged through the DISPATCH-safe synchronized path",
+)
+require(
+    preempt_entry.index("AgxwPreemptNotificationEnqueue(")
+        < preempt_entry.index("AgxwPreemptNotificationTryDdi(")
+        < preempt_entry.index("AgxwPreemptNotificationPopExact(")
+    and "PreemptNotificationDrainOwner" in preempt_entry
+    and "AgxwPreemptCanAcknowledge(adapter)" in preempt_entry
+    and "AgxwCompletionQueueDpc(adapter)" in preempt_entry
+    and "AgxwCompletionArmDeferred(adapter)" in preempt_entry
+    and "PreemptImmediateCanAcknowledge" in preempt_entry
+    and "PreemptImmediateDrainBusy" in preempt_entry
+    and "PreemptImmediatePopFailures" in preempt_entry,
+    "preempt DDI can reorder, duplicate, or strand a synchronized terminal",
 )
 abandon = COMPLETION[
     COMPLETION.index("NTSTATUS AgxwCompletionAbandonAfterDmaStopLocked(") :
@@ -732,6 +803,13 @@ legacy_retry = COMPLETION[
     COMPLETION.index("static BOOLEAN AgxwPreemptNotificationEnqueue(")
 ]
 require(
+    "PreemptNotificationWakePending" in COMPLETION
+    and "LONG AgxwCompletionPublicationRelease(" in COMPLETION
+    and "AgxwCompletionWakePreemptIfPending(Adapter)" in legacy_retry
+    and "AgxwCompletionPublicationRelease" in SUBMIT,
+    "a publication or legacy-fence gate can strand queued preemption",
+)
+require(
     "Stopping" in legacy_retry
     and "MailboxQuiescing" in legacy_retry
     and "AgxwLegacyNotificationRetainPagingOwned(" in legacy_retry
@@ -746,18 +824,20 @@ preempt_retry = COMPLETION[
 for retry, label in ((legacy_retry, "legacy"),
                      (preempt_retry, "preempt")):
     require(
-        "completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET" in retry
+        "KeGetCurrentIrql() != PASSIVE_LEVEL" in retry
+        and "completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET" in retry
         and "completed++" in retry
+        and "if (completed != 0u" in retry
         and retry.index("DrainOwner, 0")
             < retry.index("completed < AGXW_SCHEDULER_DPC_NOTIFICATION_BUDGET",
                           retry.index("DrainOwner, 0"))
             < retry.index("goto drain_owned;")
         and "return pending;" in retry,
-        f"{label} scheduler drain can run unbounded at DISPATCH_LEVEL",
+        f"{label} scheduler drain is not PASSIVE-only and progress-bounded",
     )
 
 # Continuous refill cannot extend one retry invocation past the fixed budget;
-# the residual FIFO is explicitly handed to the next bounded DPC.
+# the residual FIFO is explicitly handed to the next PASSIVE worker run.
 budget = 64
 queued = 256
 completed = 0
@@ -780,10 +860,21 @@ require(
     "Event completion is not reading the driver-owned firmware stamps",
 )
 require(
-    "AgxwCompletionRetryLegacyNotification(adapter)" in DRIVER
-    and "AgxwCompletionRetryPreemptNotification(adapter)" in DRIVER
+    "AgxwCompletionRetryLegacyNotification(adapter)" not in DRIVER
+    and "AgxwCompletionRetryPreemptNotification(adapter)" not in DRIVER
     and "DxgkCbNotifyDpc(" in DRIVER,
-    "DPC does not retry notifications before NotifyDpc",
+    "DPC still delivers scheduler notifications instead of only NotifyDpc",
+)
+
+passive_worker = COMPLETION[
+    COMPLETION.index("static VOID AgxwCompletionHardwarePollWorker(PVOID Context)") :
+    COMPLETION.index("VOID AgxwCompletionNotePagingActivity(")
+]
+require(
+    passive_worker.index("AgxwCompletionRetryLegacyNotification(adapter)")
+    < passive_worker.index("AgxwCompletionDrainApplicationRing(adapter)")
+    < passive_worker.index("AgxwCompletionRetryPreemptNotification(adapter)"),
+    "PASSIVE completion worker does not own every scheduler terminal source",
 )
 
 print("check-completion-ddi: PASS")

@@ -1579,7 +1579,97 @@ Provider    = %ProviderString%
 ; ordinary System-companion contexts; a rootless SystemDevice is a benign
 ; no-op, with append-only v44 wrapper-identity diagnostics.
 ; vertex outer + 4, fragment outer + 8, and compute unchanged.
-DriverVer   = 08/19/2026,0.1.584.0
+; 0.1.629.0 preserves the full 4,096-entry hardware page-table-twin reserve
+; while carving it from 16 aligned 4-MiB slabs.  The former 4,096 individual
+; contiguous-memory allocations repeatedly initiated ARM64 global cache
+; sweeps during AddDevice and live-proved a cumulative 0x133 watchdog stop.
+; 0.1.630.0 serializes every driver-initiated DxgkCbSynchronizeExecution call
+; through one PASSIVE fast mutex.  0.1.629 live-proved concurrent VSync and
+; completion workers spinning system-wide in dxgkrnl's interrupt lock.
+; 0.1.631.0 moves every scheduler NotifyInterrupt terminal out of the dxgkrnl
+; DPC and into the quiesced PASSIVE completion worker.  It also makes retry
+; ownership conditional on actual forward progress; 0.1.630 otherwise looped
+; for 20 seconds on one undeliverable fence and hit 0x133/Arg1=0.
+; 0.1.632.0 lets a nested DXVK factory worker acquire the process's sole live
+; Triton runtime-bridge reservation before that reservation is committed.
+; Same-thread DWM creation already worked; ordinary D3D11 factories otherwise
+; failed before device creation because their worker had no TLS publication.
+; 0.1.633.0 replaces the blocking outer mutex around
+; DxgkCbSynchronizeExecution with a nonblocking single-owner gate.  Completion
+; retains and retries a busy terminal, VSync coalesces a tick, and mailbox
+; polling retries EMPTY; no caller can sleep while already holding a dxgkrnl
+; scheduler lock and deadlock the worker that owns the gate.
+; 0.1.635.0 closes the completion-worker rerun publication/release race.
+; This preserves the APC-level envelope live-proven by 0.1.631; the bare
+; interlocked owner in 0.1.633 restored 0xB8 after 32.98 seconds.
+; 0.1.636.0 removes a blocking allocation lookup from diagnostics inside
+; DISPATCH-level SetAddress.  A contended DeviceLock there caused 0xB8 before
+; 0.1.635's completion-worker repair could receive a live desktop test.
+; 0.1.637.0 synchronously reports an already-idle DMA_PREEMPTED from the
+; DISPATCH-level PreemptCommand DDI, as WDDM requires.  Driver-originated
+; interrupt synchronization remains nonblocking and single-owner across the
+; DDI and the existing PASSIVE completion/vsync/mailbox producers.
+; 0.1.638.0 removes the extra driver admission gate from only the mandatory
+; DISPATCH-level idle-preemption callback.  DxgkCbSynchronizeExecution itself
+; serializes that callback with interrupt work; an outer gate must not turn a
+; mandatory synchronous DDI response into deferred work.  Count-only v98
+; telemetry records the exact entry predicate and callback outcome.
+; 0.1.639.0 makes successful scheduler notification a durable one-way
+; boundary.  Fallible operation/backing retirement now precedes authoritative
+; fence commit and resumes in-place without replaying DxgkCbNotifyInterrupt.
+; Count-only v99 telemetry names every cleanup retry and terminal status.
+; 0.1.640.0 closes the preemption drain-to-idle lost-wake race.  The final
+; accepted submission, publication owner, and legacy scheduler fence each
+; republish an idempotent deferred wake when their gate becomes eligible, so
+; a timer that ran before fence retirement cannot strand DMA_PREEMPTED.
+; 0.1.641.0 implements the DXGI shared-resource ownership boundary instead of
+; rejecting it. Triton flushes partially generated DXVK work before DComp/DWM
+; transfers a shared surface to its next owner, preserving the same UMA pixel
+; store without a copy or compositor-specific policy.
+; 0.1.642.0 orders redirected-surface publication after Honeykrisp render
+; completion; direct scanout remains nonblocking under KMD ownership.
+; 0.1.643.0 makes Honeykrisp propagate a retryable geometry-heap OOM instead
+; of dereferencing a failed allocation in DWM.
+; 0.1.644.0 restores single ownership for runtime resources. Honeykrisp drops
+; only its borrowed bridge token during texture release; Triton performs the
+; one authoritative runtime-resource deallocation after consumers are gone.
+; 0.1.645.0 opens shared compositor resources in the runtime-device handle
+; domain that already owns them. Bridge mode imports the D3D runtime's opened
+; allocation directly instead of passing a synthetic bridge sentinel to the
+; raw D3DKMTOpenResourceFromNtHandle thunk; legacy mode retains the NT open.
+; 0.1.649.0 marks only scanout primaries AccessedPhysically, matching DCP's
+; actual page-list access and preventing VidMm from upgrading them to implicit
+; system memory. Top-down aperture placement then yields a nonzero SetAddress
+; cookie for exact CRTC_VSYNC retirement; ordinary render BOs remain GPUVA.
+; 0.1.650.0 restores the standard WDDM 1.2 POST-stop transition. The unified
+; adapter returns its live linear framebuffer to BasicDisplay, so the package
+; must not globally suppress automatic ACPI POST fallback. Upgrade explicitly
+; removes the stale 0.1.29 split-adapter policy; NTAS0070 correctly remains
+; absent because NTAS0024 is the sole DCP hardware owner.
+; 0.1.651.0 adds an independent 80-byte atomic-allocation registry trace.
+; The 0.1.650 DWM failure was E_OUTOFMEMORY before Honeykrisp imported the
+; donor, while NTFS corruption prevented triton.log creation and the full v99
+; query could not finish. ENTRY now proves whether dxgkrnl reached the KMD;
+; RETRY/EXIT preserve the exact validation stage, NTSTATUS, output-handle mask
+; and rounded sizes without adding work to submission or presentation.
+; The same build replaces retained table-readback's linear 4,096-shadow scan
+; with exact LIVE-record lookup through the reserve's 16 physical slabs. The
+; old loop was the sampled AppleAgxWddm+0x40220 hotspot during a multi-minute
+; soft stall; ownership, cache policy and pixel/table bytes are unchanged.
+; 0.1.652.0 replaces the live-refuted two-allocation primary transaction with
+; one explicit PRIMARY|SHAREABLE|DIRECT_SCANOUT allocation. DXGI, Honeykrisp,
+; KMD flip retirement and DCP now name one runtime-visible handle and one set
+; of noncached native pages. Paging rebind stages those canonical bytes and
+; can no longer gather a stale VidMm alias over completed GPU output. The old
+; donor/adopter ABI remains legacy-only and cannot be selected by production
+; Triton. User-mode source readback and Honeykrisp VA file logging are compiled
+; out of the default build so the live gate measures the presentation path.
+; 0.1.653.0 is the first production-timing gate for the one-allocation path.
+; KMD full capture, Triton per-DDI/file logging, its process-wide crash
+; handlers, Honeykrisp VA logging, and the legacy UAT forensic patch stack are
+; all opt-in. Expected DONOTWAIT Map retries are no longer made to look like
+; driver failures by synchronous log traffic.
+DriverVer   = 08/20/2026,0.1.653.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -1617,8 +1707,8 @@ asahi_d3dkmt_icd.json     = 1,,
 [AppleAgxWddm_Device.NT]
 FeatureScore = D6
 CopyFiles    = AppleAgxWddm_Driver, AppleAgxWddm_UMD
-AddReg       = AppleAgxWddm_SoftwareDeviceSettings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_PostPolicy
-DelReg       = AppleAgxWddm_LegacyHybridSettings
+AddReg       = AppleAgxWddm_SoftwareDeviceSettings, AppleAgxWddm_VulkanIcd, AppleAgxWddm_Tunables
+DelReg       = AppleAgxWddm_LegacyHybridSettings, AppleAgxWddm_ObsoletePostPolicy
 
 [AppleAgxWddm_LegacyHybridSettings]
 ; Values left by the abandoned split/hybrid 0.1.115 experiment survive an
@@ -1626,12 +1716,33 @@ DelReg       = AppleAgxWddm_LegacyHybridSettings
 HKR,,RenderOnlyAdapter
 HKR,,UserModeDListDriverName
 
-[AppleAgxWddm_PostPolicy]
-; Official graphics sample ABI; Deivce is Microsoft's literal spelling.
-; This disables only the automatic ACPI fallback, not exact boot-framebuffer
-; containment. Unified NTAS0024 owns that resource and is the one
-; POST+display+render adapter; NTAS0070 is absent in this profile.
-HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers","DisableAutoAcpiPostDeivce",0x00010001,1
+[AppleAgxWddm_Tunables]
+; AgxwDiagnosticsLevel: 0 = off, 1 = counters only, 2 = full capture.
+; AgxwLoadTunables reads this once from the DRIVER key at StartDevice. Missing
+; or malformed values resolve to OFF; a forensic run must opt in explicitly.
+;
+; MEASURED 2026-08-19: with full capture the driver walks page tables and copies
+; 124-192 words PER SUBMISSION, and one windowed triangle managed only 47.8 fps.
+; Full capture made the otherwise-correct triple-buffered desktop visibly
+; cycle stale partial frames at roughly 0.6 presents/sec. Shipping it as the
+; default changes compositor timing and invalidates performance conclusions.
+HKR,,AgxwDiagnosticsLevel,0x00010001,0
+
+[AppleAgxWddm_ObsoletePostPolicy]
+; Remove the abandoned split-adapter policy on both clean install and upgrade.
+; "Deivce" is Microsoft's literal ABI spelling. Setting it to one prevents
+; BasicDisplay from adopting the framebuffer returned by our successful
+; DxgkDdiStopDeviceAndReleasePostDisplayOwnership callback, leaving a WARP DWM
+; with no display owner after NTAS0024 is disabled. The unified adapter is the
+; POST device; standard WDDM handoff is the correct no-reboot fallback.
+;
+; SetupAPI may refuse this declarative deletion on a development machine that
+; has accumulated historical packages, logging that the global value is
+; "still in use by N sources" even after those packages are purged. The Aurora
+; deployment migration therefore also deletes this exact value, flushes the
+; registry hive, and verifies absence. Clean installations need no migration
+; because this package never creates the value.
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers","DisableAutoAcpiPostDeivce"
 
 [AppleAgxWddm_Driver]
 AppleAgxWddm.sys

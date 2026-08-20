@@ -221,6 +221,7 @@ sources=(
     "$project_dir/drivers/AppleDisplay/AppleDisplayDcpResourceCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayRtkitPlatform.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayBrightnessCore.c"
+    "$project_dir/drivers/AppleDisplay/AppleDisplayCursorCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayModeCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayEdidCore.c"
     "$project_dir/drivers/AppleDisplay/AppleDisplayPresentCore.c"

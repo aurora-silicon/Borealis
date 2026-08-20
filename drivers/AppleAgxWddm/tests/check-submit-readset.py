@@ -30,7 +30,10 @@ before(submit, "pSubmitCommand->DmaBufferVirtualAddress,\n        (uint64_t)pSub
 
 # Declared reads are synchronized before plan guesses and retained before the
 # immutable backing is published to firmware.
-main = submit[submit.index("NTSTATUS AgxwSubmitCommandVirtual("):]
+main = submit[
+    submit.index("static NTSTATUS AgxwSubmitCommandVirtualInner("):
+    submit.index("NTSTATUS AgxwSubmitCommandVirtual(")
+]
 before(main, "AgxwSubmitSyncDeclaredReadSetLocked(",
        "AgxwSubmitSyncPlanForGpuLocked(")
 before(main, "AgxwSubmitRetainDeclaredReadSetLocked(",

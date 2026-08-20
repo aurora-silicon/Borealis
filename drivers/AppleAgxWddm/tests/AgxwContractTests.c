@@ -39,10 +39,91 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 8544,
-          "paging diagnostics v86 is 8544 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 86,
-          "paging diagnostics version 86");
+    check(sizeof(struct agxw_paging_diagnostics) == 9472,
+          "paging diagnostics v99 is 9472 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 99,
+          "paging diagnostics version 99");
+    /* v94 appended the adoption-chain discriminators and the flip-retirement
+     * PA after the v93 tail. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   create_scanout_donor_attempts) == 8656,
+          "create_scanout_donor_attempts appends v94 at +8656");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   flip_reported_pa_high) == 8676,
+          "flip_reported_pa_high terminates v94 at +8676");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_scanout_reference_kind) == 8680,
+          "display_scanout_reference_kind appends v95 at +8680");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   fullscreen_render_target_walk_status) == 8716,
+          "fullscreen_render_target_walk_status terminates v95 at +8716");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   fullscreen_render_event_count) == 8720,
+          "fullscreen_render_event_count appends v96 at +8720");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   scanout_event_count) == 9016,
+          "scanout_event_count follows the v96 render ring at +9016");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   scanout_events) == 9024,
+          "scanout event ring terminates v96 from +9024");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   scanout_writeback_sample_pages) == 9376,
+          "scanout writeback samples append v97 at +9376");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   scanout_writeback_last_page_or) == 9388,
+          "scanout writeback last page terminates v97 at +9388");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   preempt_immediate_attempts) == 9392,
+          "preempt immediate census appends v98 at +9392");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   preempt_deferred_successes) == 9452,
+          "preempt deferred successes terminate v98 at +9452");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   completion_post_notify_marked) == 9456,
+          "post-notify cleanup appends v99 at +9456");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   completion_post_notify_retire_status) == 9468,
+          "post-notify cleanup status terminates v99 at +9468");
+    /* v92 appended the CreateAllocation scanout-candidate census after the
+     * v91 tail; v93 appended the unbound-alias NULL counter after that. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   create_shareable_count) == 8624,
+          "create_shareable_count appends v92 at +8624");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   create_primary_count) == 8640,
+          "create_primary_count terminates v92 census at +8640");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   alias_map_null_unbound) == 8648,
+          "alias_map_null_unbound appends v93 at +8648");
+    /* v91 appended the live scanout base and the alias-map failure locus
+     * after the v90 tail. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   scanout_base_low) == 8600,
+          "scanout_base_low appends v91 at +8600");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   cdd_alias_map_fail_site) == 8620,
+          "cdd_alias_map_fail_site terminates v91 at +8620");
+    /* v89 appended the base-revision MPO reachability counters and the
+     * scanned pitch after the v88 gate pair. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   mpo_check21_count) == 8560,
+          "mpo_check21_count appends v89 at +8560");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_scanout_stride) == 8568,
+          "display_scanout_stride appends v89 at +8568");
+    /* v90 appended the flip-policy mirror and the interrupt-control
+     * evidence after the v89 tail. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   mpo_flip_policy) == 8576,
+          "mpo_flip_policy appends v90 at +8576");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   control_interrupt_vsync_disable_count) == 8592,
+          "control_interrupt_vsync_disable_count appends v90 at +8592");
+    /* v88 appended the runtime diagnostics gate.  A dump that does not carry
+     * diagnostics_level cannot say whether its capture fields were measured. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   diagnostics_level) == 8552,
+          "diagnostics_level appends v88 at +8552");
     check(offsetof(struct agxw_paging_diagnostics,
                    update_driver_protection_low) == 6040,
           "UPDATE classification diagnostics append at +6040");
@@ -254,6 +335,8 @@ static void test_layout(void)
           "CreateAllocation failure v52 offsets");
     check(AGXW_CREATE_ALLOCATION_FAILURE_FALLBACK_PROVISION == 6u &&
               AGXW_CREATE_ALLOCATION_FAILURE_ADOPT == 10u &&
+              AGXW_CREATE_ALLOCATION_FAILURE_ATOMIC_RESOURCE == 11u &&
+              AGXW_CREATE_ALLOCATION_FAILURE_ATOMIC_SIZE_MISMATCH == 17u &&
               AGXW_CREATE_ALLOCATION_CACHE_CACHED == 1u &&
               AGXW_CREATE_ALLOCATION_CACHE_NONCACHED == 2u,
           "CreateAllocation failure stage/cache-class v52 ABI");
@@ -433,9 +516,8 @@ static void test_standard_allocation_descriptor(void)
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "GPU-only primary descriptor rejected");
 
-    /* Scanout-donor adoption (bits 7/8). The donor is exactly the proven
-     * write-combined shareable display class and never itself a primary;
-     * adoption is a primary-only property with the exact width*4 pitch. */
+    /* Scanout backing/adoption (bits 7/8) remains the legacy paired contract.
+     * DIRECT_SCANOUT (bit 9) is the distinct one-allocation primary. */
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == 0,
           "shareable write-combined scanout donor accepted");
@@ -448,7 +530,7 @@ static void test_standard_allocation_descriptor(void)
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR |
                        AGXW_ALLOC_PRIMARY;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
-          "primary scanout donor rejected");
+          "donor identity cannot be overloaded onto a primary");
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_SCANOUT_DONOR |
                        AGXW_ALLOC_NO_CPU_MAP;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
@@ -472,6 +554,31 @@ static void test_standard_allocation_descriptor(void)
                        AGXW_ALLOC_ADOPT_EXISTING | AGXW_ALLOC_PRIMARY;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "simultaneous donor and adopter rejected");
+
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                       AGXW_ALLOC_DIRECT_SCANOUT;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == 0,
+          "one-allocation direct scanout primary accepted");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_DIRECT_SCANOUT;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "direct scanout without primary rejected");
+    allocation.flags = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_DIRECT_SCANOUT;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "direct scanout without resource sharing rejected");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_WRITEBACK;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "cached direct scanout rejected");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                       AGXW_ALLOC_DIRECT_SCANOUT |
+                       AGXW_ALLOC_SCANOUT_DONOR;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "direct scanout cannot participate in donor pairing");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                       AGXW_ALLOC_DIRECT_SCANOUT |
+                       AGXW_ALLOC_ADOPT_EXISTING;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "direct scanout cannot adopt another allocation");
 
     allocation.flags = AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_SHAREABLE;
     allocation.flags &= ~(uint32_t)AGXW_ALLOC_SHAREABLE;
@@ -752,9 +859,12 @@ static void test_resource_private(void)
     r.allocation_count = 0;
     check(agxw_resource_private_validate(&r, sizeof(r)) == -1,
           "zero allocation_count rejected");
-    r.allocation_count = AGXW_MAX_ALLOCATIONS_PER_RESOURCE + 1;
+    r.allocation_count = AGXW_ATOMIC_SCANOUT_ALLOCATIONS;
+    check(agxw_resource_private_validate(&r, sizeof(r)) == 0,
+          "atomic donor/adopter resource accepted");
+    r.allocation_count = AGXW_ATOMIC_SCANOUT_ALLOCATIONS + 1;
     check(agxw_resource_private_validate(&r, sizeof(r)) == -1,
-          "more allocations than v0.1 supports rejected");
+          "more allocations than the atomic exception supports rejected");
     r.allocation_count = 1;
 
     r.flags = 1;

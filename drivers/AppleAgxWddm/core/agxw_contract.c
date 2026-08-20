@@ -97,15 +97,16 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
         return -1;
     }
 #if AGXW_ENABLE_SCANOUT_ADOPTION
-    /* A scanout donor must be exactly the proven display class: shareable,
-     * write-combined, CPU-visible, tight-pitch, and not itself a primary.
-     * It also cannot simultaneously be an adopter. */
+    /* A legacy donor is never itself a primary. Keeping that identity
+     * separate from DIRECT_SCANOUT prevents the failed two-allocation
+     * protocol from being reintroduced through an overloaded flag. */
     if ((alloc->flags & AGXW_ALLOC_SCANOUT_DONOR) != 0 &&
         ((alloc->flags & AGXW_ALLOC_SHAREABLE) == 0 ||
          (alloc->flags &
           (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE |
-           AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PRIMARY |
-           AGXW_ALLOC_PITCH_ALIGN128 | AGXW_ALLOC_ADOPT_EXISTING)) != 0)) {
+           AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PITCH_ALIGN128 |
+           AGXW_ALLOC_PRIMARY | AGXW_ALLOC_ADOPT_EXISTING |
+           AGXW_ALLOC_DIRECT_SCANOUT)) != 0)) {
         return -1;
     }
     /* Adoption is a primary-only property, and the adopted scanout contract
@@ -116,6 +117,18 @@ int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
         return -1;
     }
 #endif /* AGXW_ENABLE_SCANOUT_ADOPTION */
+    /* A direct primary owns the one canonical backing domain used by both AGX
+     * and DCP. It is deliberately unrelated to the legacy donor latch. */
+    if ((alloc->flags & AGXW_ALLOC_DIRECT_SCANOUT) != 0 &&
+        ((alloc->flags &
+          (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE)) !=
+             (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE) ||
+         (alloc->flags &
+          (AGXW_ALLOC_WRITEBACK | AGXW_ALLOC_VM_PRIVATE |
+           AGXW_ALLOC_NO_CPU_MAP | AGXW_ALLOC_PITCH_ALIGN128 |
+           AGXW_ALLOC_SCANOUT_DONOR | AGXW_ALLOC_ADOPT_EXISTING)) != 0)) {
+        return -1;
+    }
     if (alloc->align_log2 != 0 && alloc->align_log2 < AGXW_PAGE_BITS) {
         return -1;
     }
@@ -261,8 +274,14 @@ int agxw_resource_private_validate(const struct agxw_resource_private *res,
         res->struct_size > blob_size) {
         return -1;
     }
+    /* Ordinary resources remain one-allocation-only in
+     * agxw_create_allocation_plan().  The atomic direct-scanout envelope is
+     * the sole two-allocation exception and validates the donor/adopter shape
+     * before splitting it into two ordinary creates in the KMD.  Rejecting 2
+     * here made that exception internally impossible: every otherwise-valid
+     * atomic request failed before either allocation was attempted. */
     if (res->allocation_count == 0 ||
-        res->allocation_count > AGXW_MAX_ALLOCATIONS_PER_RESOURCE) {
+        res->allocation_count > AGXW_ATOMIC_SCANOUT_ALLOCATIONS) {
         return -1;
     }
     if (res->flags != 0) {
