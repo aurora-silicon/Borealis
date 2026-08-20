@@ -327,6 +327,8 @@ int ntasi_las_hid_pack_feature(const struct ntasi_las_hid_feature *feature,
 int ntasi_las_hid_parse_feature(const uint8_t *in, size_t length,
                                 struct ntasi_las_hid_feature *out)
 {
+    struct ntasi_las_hid_feature parsed;
+
     if (in == NULL || out == NULL)
         return NTASI_LAS_ERR_ARGUMENT;
     if (length < NTASI_LAS_HID_FEATURE_REPORT_LEN)
@@ -343,20 +345,21 @@ int ntasi_las_hid_parse_feature(const uint8_t *in, size_t length,
     if (in[4] > (uint8_t)NTASI_LAS_STATE_ERROR)
         return NTASI_LAS_ERR_MALFORMED;
 
-    out->connection = (enum ntasi_las_connection_type)in[1];
-    out->reporting = (enum ntasi_las_reporting_state)in[2];
-    out->power = (enum ntasi_las_power_state)in[3];
-    out->status = (enum ntasi_las_sensor_state)in[4];
-    out->report_interval_ms = ntasi_las_get_u32(&in[5]);
-    out->change_sensitivity_centi = ntasi_las_get_u16(&in[9]);
-    out->maximum_centidegrees = ntasi_las_get_u16(&in[11]);
-    out->minimum_centidegrees = ntasi_las_get_u16(&in[13]);
+    parsed.connection = (enum ntasi_las_connection_type)in[1];
+    parsed.reporting = (enum ntasi_las_reporting_state)in[2];
+    parsed.power = (enum ntasi_las_power_state)in[3];
+    parsed.status = (enum ntasi_las_sensor_state)in[4];
+    parsed.report_interval_ms = ntasi_las_get_u32(&in[5]);
+    parsed.change_sensitivity_centi = ntasi_las_get_u16(&in[9]);
+    parsed.maximum_centidegrees = ntasi_las_get_u16(&in[11]);
+    parsed.minimum_centidegrees = ntasi_las_get_u16(&in[13]);
 
-    if (out->report_interval_ms > NTASI_LAS_REPORT_INTERVAL_MAX_MS)
+    if (parsed.report_interval_ms > NTASI_LAS_REPORT_INTERVAL_MAX_MS)
         return NTASI_LAS_ERR_RANGE;
-    if (out->change_sensitivity_centi > NTASI_LAS_SENSITIVITY_MAX_CENTI)
+    if (parsed.change_sensitivity_centi > NTASI_LAS_SENSITIVITY_MAX_CENTI)
         return NTASI_LAS_ERR_RANGE;
 
+    *out = parsed;
     return NTASI_LAS_OK;
 }
 

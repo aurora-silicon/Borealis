@@ -299,6 +299,7 @@ static void test_feature_round_trip(void)
 static void test_feature_parse_guards(void)
 {
     struct ntasi_las_hid_feature parsed;
+    struct ntasi_las_hid_feature before;
     uint8_t buffer[NTASI_LAS_HID_FEATURE_REPORT_LEN];
 
     memset(buffer, 0, sizeof(buffer));
@@ -345,16 +346,23 @@ static void test_feature_parse_guards(void)
     buffer[6] = 0xff;
     buffer[7] = 0xff;
     buffer[8] = 0x7f;
+    memset(&parsed, 0x5a, sizeof(parsed));
+    before = parsed;
     check(ntasi_las_hid_parse_feature(buffer, sizeof(buffer), &parsed) ==
               NTASI_LAS_ERR_RANGE,
           "an interval past the driver's 60-second bound is refused");
+    check(memcmp(&parsed, &before, sizeof(parsed)) == 0,
+          "a rejected interval leaves the caller's feature unchanged");
     buffer[5] = buffer[6] = buffer[7] = buffer[8] = 0;
 
     buffer[9] = 0xff;
     buffer[10] = 0xff; /* sensitivity 65535 > 36000 */
+    before = parsed;
     check(ntasi_las_hid_parse_feature(buffer, sizeof(buffer), &parsed) ==
               NTASI_LAS_ERR_RANGE,
           "a sensitivity past the descriptor's logical maximum is refused");
+    check(memcmp(&parsed, &before, sizeof(parsed)) == 0,
+          "a rejected sensitivity leaves the caller's feature unchanged");
 
     check(ntasi_las_hid_parse_feature(NULL, sizeof(buffer), &parsed) ==
               NTASI_LAS_ERR_ARGUMENT,
