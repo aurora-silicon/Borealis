@@ -420,7 +420,10 @@ AppleTrackpadPrecisionBuildDescriptor(
     uint32_t physicalY;
     size_t index;
 
-    if (State == NULL || Descriptor == NULL || DescriptorLength == NULL)
+    if (DescriptorLength == NULL)
+        return AppleTrackpadPrecisionInvalidArgument;
+    *DescriptorLength = 0U;
+    if (State == NULL || Descriptor == NULL)
         return AppleTrackpadPrecisionInvalidArgument;
     if (DescriptorCapacity < AppleTrackpadPrecisionDescriptorLength)
         return AppleTrackpadPrecisionBufferTooSmall;
@@ -663,14 +666,22 @@ AppleTrackpadPrecisionGetFeature(
 {
     size_t required;
 
-    if (State == NULL || Report == NULL || ReportLength == NULL)
+    if (ReportLength == NULL)
         return AppleTrackpadPrecisionInvalidArgument;
-    if (ReportId == APPLE_TRACKPAD_PRECISION_CERT_REPORT_ID)
+    *ReportLength = 0U;
+    if (State == NULL || Report == NULL)
+        return AppleTrackpadPrecisionInvalidArgument;
+
+    if (ReportId == APPLE_TRACKPAD_PRECISION_CERT_REPORT_ID) {
         required = 257U;
-    else if (ReportId == APPLE_TRACKPAD_PRECISION_CAPS_REPORT_ID)
+    } else if (ReportId == APPLE_TRACKPAD_PRECISION_CAPS_REPORT_ID) {
         required = 3U;
-    else
+    } else if (ReportId == APPLE_TRACKPAD_PRECISION_MODE_REPORT_ID ||
+               ReportId == APPLE_TRACKPAD_PRECISION_SELECT_REPORT_ID) {
         required = 2U;
+    } else {
+        return AppleTrackpadPrecisionUnsupportedReport;
+    }
     if (ReportCapacity < required)
         return AppleTrackpadPrecisionBufferTooSmall;
     memset(Report, 0, required);
@@ -684,11 +695,9 @@ AppleTrackpadPrecisionGetFeature(
     else if (ReportId == APPLE_TRACKPAD_PRECISION_SELECT_REPORT_ID)
         Report[1] = (uint8_t)(State->SurfaceEnabled |
                               (State->ButtonEnabled << 1));
-    else if (ReportId == APPLE_TRACKPAD_PRECISION_CERT_REPORT_ID)
+    else
         memcpy(Report + 1, AppleTrackpadPrecisionDefaultCertification,
                sizeof(AppleTrackpadPrecisionDefaultCertification));
-    else
-        return AppleTrackpadPrecisionUnsupportedReport;
     *ReportLength = required;
     return AppleTrackpadPrecisionSuccess;
 }

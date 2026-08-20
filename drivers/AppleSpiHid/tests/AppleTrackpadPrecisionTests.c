@@ -153,6 +153,13 @@ TestFeatures(void)
     assert(length == 257 && report[0] == 3 && report[1] == 0xfc &&
            report[256] == 0xc2);
 
+    memset(report, 0xa5, sizeof(report));
+    length = 99U;
+    assert(AppleTrackpadPrecisionGetFeature(
+               &state, 0xffU, report, 1U, &length) ==
+           AppleTrackpadPrecisionUnsupportedReport);
+    assert(length == 0U && report[0] == 0xa5U);
+
     report[0] = APPLE_TRACKPAD_PRECISION_MODE_REPORT_ID;
     report[1] = 3;
     assert(AppleTrackpadPrecisionSetFeature(
@@ -356,6 +363,12 @@ TestDimensions(void)
     }
     assert(patchedX == APPLE_TRACKPAD_PRECISION_MAX_CONTACTS);
     assert(patchedY == APPLE_TRACKPAD_PRECISION_MAX_CONTACTS);
+
+    descriptorLength = 99U;
+    assert(AppleTrackpadPrecisionBuildDescriptor(
+               &state, descriptor, 1U, &descriptorLength) ==
+           AppleTrackpadPrecisionBufferTooSmall);
+    assert(descriptorLength == 0U);
 
     /* A corrupt device response must preserve the usable fallback geometry. */
     AppleTrackpadPrecisionReset(&state);
