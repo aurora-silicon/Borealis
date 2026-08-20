@@ -30,7 +30,8 @@ bool ntasi_rtkit_hello_negotiate(uint16_t peer_min, uint16_t peer_max, uint16_t 
     if (want_ver != NULL)
         *want_ver = want;
     /* Supported [MIN,MAX] must overlap the peer's [peer_min,peer_max]. */
-    if (peer_min > NTASI_RTKIT_MAX_VERSION || peer_max < NTASI_RTKIT_MIN_VERSION)
+    if (peer_min > peer_max || peer_min > NTASI_RTKIT_MAX_VERSION ||
+        peer_max < NTASI_RTKIT_MIN_VERSION)
         return false;
     return true;
 }

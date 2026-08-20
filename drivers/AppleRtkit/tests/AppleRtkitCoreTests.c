@@ -44,6 +44,8 @@ static void test_hello(void)
     /* Non-overlapping windows fail. */
     check(!ntasi_rtkit_hello_negotiate(13, 14, &want), "negotiate [13,14] no overlap");
     check(!ntasi_rtkit_hello_negotiate(9, 10, &want), "negotiate [9,10] no overlap");
+    check(!ntasi_rtkit_hello_negotiate(12, 11, &want),
+          "negotiate inverted [12,11] range fails closed");
 
     /* HELLO_ACK carries the chosen version in both min and max. */
     uint64_t ack = ntasi_rtkit_hello_ack(12);
