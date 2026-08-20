@@ -1,26 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
-/*
- * J414s (MacBook Pro 14" M2 Pro) internal keyboard backlight.
- *
- * The backlight is channel 0 of the SoC fixed-PWM block fpwm0; see
- * AppleKbdBacklightCore.h for the full provenance trail.  This driver:
- *
- *  - maps exactly the two memory windows ACPI\NTAS0051 publishes
- *    (fpwm0 registers, pmgr_east PS page);
- *  - on D0 entry brings the pinned PMGR chain ps_sio -> ps_fpwm0 to ACTIVE
- *    with the exact m1n1 read-modify-write-poll sequence (ApplePmgrCore),
- *    failing closed without touching a single FPWM register if the chain
- *    does not settle;
- *  - programs brightness with the exact pwm-apple/leds-pwm arithmetic
- *    (AppleKbdBacklightCore) in the pwm-apple write order ON, OFF, CTRL;
- *  - exposes get/set brightness IOCTLs on a device interface; and
- *  - on D0 exit stops the PWM and restores ps_fpwm0 to its pre-driver
- *    state.  ps_sio is never powered down: the UART and other SIO
- *    functions hang off it.
- *
- * No interrupt, no DART, no firmware, no coprocessor: this path is fully
- * independent of the MTP/DockChannel input bring-up.
- */
+/* J414s keyboard backlight over fpwm0 and the PMGR ps_sio/ps_fpwm0 chain. */
 
 #include "AppleKbdBacklight.h"
 
@@ -79,6 +58,17 @@ AppleKblReadPs(
     )
 {
     return READ_REGISTER_ULONG((PULONG)(Context->Pmgr.Base + Offset));
+}
+
+static
+VOID
+AppleKblWritePwm(
+    _In_ PAPPLE_KBL_DEVICE_CONTEXT Context,
+    _In_ ULONG Offset,
+    _In_ ULONG Value
+    )
+{
+    WRITE_REGISTER_ULONG((PULONG)(Context->Pwm.Base + Offset), Value);
 }
 
 static
@@ -152,10 +142,8 @@ AppleKblApplyBrightness(
         return STATUS_INVALID_PARAMETER;
 
     if (Brightness == 0u) {
-        /* pwm-apple disabled case: CTRL = 0 is a constant-low output. */
-        WRITE_REGISTER_ULONG(
-            (PULONG)(Context->Pwm.Base + APPLE_KBL_FPWM_CTRL),
-            APPLE_KBL_FPWM_CTRL_STOP);
+        AppleKblWritePwm(Context, APPLE_KBL_FPWM_CTRL,
+                         APPLE_KBL_FPWM_CTRL_STOP);
     } else {
         if (!apple_kbl_cycles_for_brightness(
                 APPLE_KBL_CLOCK_HZ, APPLE_KBL_PERIOD_NS, Brightness,
@@ -163,15 +151,12 @@ AppleKblApplyBrightness(
             return STATUS_INVALID_PARAMETER;
         /* Cycle registers are shadowed until the CTRL write; keep the
          * pwm-apple order ON, OFF, CTRL. */
-        WRITE_REGISTER_ULONG(
-            (PULONG)(Context->Pwm.Base + APPLE_KBL_FPWM_ON_CYCLES),
-            cycles.OnCycles);
-        WRITE_REGISTER_ULONG(
-            (PULONG)(Context->Pwm.Base + APPLE_KBL_FPWM_OFF_CYCLES),
-            cycles.OffCycles);
-        WRITE_REGISTER_ULONG(
-            (PULONG)(Context->Pwm.Base + APPLE_KBL_FPWM_CTRL),
-            APPLE_KBL_FPWM_CTRL_RUN);
+        AppleKblWritePwm(Context, APPLE_KBL_FPWM_ON_CYCLES,
+                         cycles.OnCycles);
+        AppleKblWritePwm(Context, APPLE_KBL_FPWM_OFF_CYCLES,
+                         cycles.OffCycles);
+        AppleKblWritePwm(Context, APPLE_KBL_FPWM_CTRL,
+                         APPLE_KBL_FPWM_CTRL_RUN);
     }
 
     Context->Brightness = Brightness;
@@ -242,7 +227,6 @@ AppleKblEvtDeviceAdd(
         return status;
 
     context = AppleKblGetDeviceContext(device);
-    context->Device = device;
     context->Brightness = AppleKblReadDefaultBrightness();
 
     status = WdfDeviceCreateDeviceInterface(
@@ -329,6 +313,7 @@ AppleKblEvtReleaseHardware(
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     context->PoweredOn = FALSE;
+    context->InitialFpwm0PsValid = FALSE;
     AppleKblUnmapResource(&context->Pmgr);
     AppleKblUnmapResource(&context->Pwm);
     return STATUS_SUCCESS;
@@ -361,10 +346,8 @@ AppleKblEvtD0Entry(
     if (!NT_SUCCESS(status))
         return status;
 
-    if (!context->InitialFpwm0PsValid) {
-        context->InitialFpwm0Ps = initialFpwm0;
-        context->InitialFpwm0PsValid = TRUE;
-    }
+    context->InitialFpwm0Ps = initialFpwm0;
+    context->InitialFpwm0PsValid = TRUE;
     context->PoweredOn = TRUE;
 
     /* Best effort: a brightness failure must not fail D0 entry, the device
@@ -384,9 +367,8 @@ AppleKblEvtD0Exit(
     UNREFERENCED_PARAMETER(TargetState);
 
     if (context->PoweredOn) {
-        WRITE_REGISTER_ULONG(
-            (PULONG)(context->Pwm.Base + APPLE_KBL_FPWM_CTRL),
-            APPLE_KBL_FPWM_CTRL_STOP);
+        AppleKblWritePwm(context, APPLE_KBL_FPWM_CTRL,
+                         APPLE_KBL_FPWM_CTRL_STOP);
         /* Put ps_fpwm0 back the way firmware left it (usually power-gated)
          * so sleep does not leak the domain.  Best effort; ps_sio is shared
          * with the UART and is never lowered. */

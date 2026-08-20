@@ -32,7 +32,6 @@ typedef struct _APPLE_KBL_MMIO {
 } APPLE_KBL_MMIO, *PAPPLE_KBL_MMIO;
 
 typedef struct _APPLE_KBL_DEVICE_CONTEXT {
-    WDFDEVICE Device;
     APPLE_KBL_MMIO Pwm;
     APPLE_KBL_MMIO Pmgr;
     /* Current logical brightness, applied on entry to D0. */
