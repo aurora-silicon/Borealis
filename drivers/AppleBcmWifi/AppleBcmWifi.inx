@@ -5,6 +5,42 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+;  0.141.0.0 (2026-08-19): ASSOCIATION-REQUEST-FRAME experiment. Live v69 telemetry
+; showed our WDI ASSOCIATION_RESULT carries an EMPTY AssociationRequestFrame
+; (assoc_req_frame_len=0) on every WPA2-PSK connect, because the optimistic OID-time
+; result sources its request IEs only from the OS's AssociationRequestVendorIE, which
+; is absent for plain WPA2-PSK. WiFiCx 26100 (RVA 0x9a7e0) refuses a successful
+; association result whose AssociationRequestFrame is absent/fixed-fields-only (>4 for
+; assoc, >10 for reassoc), so WlanSvc can stay "associating" and the STA port never
+; goes operational. This build adds AssocRequestFrameMode (REG_DWORD, service
+; Parameters key): 0 legacy = 0.140 optimistic-empty (DEFAULT); 1 firmware frame
+; required; 2 firmware preferred + synthesized fallback (the mode we run first). In
+; mode 1/2 no ASSOCIATION_RESULT is sent at OID time; on firmware association-success
+; the driver builds a REAL request body (Capability+ListenInterval + firmware
+; assoc_req_ies, else a synthesized SSID/Rates/RSNE body) and only then sends the
+; result, continuing the proven LINK_STATE_CHANGE -> CONNECT_COMPLETE flow. CAVEATS
+; (unreconciled): WDI_TLV_ASSOCIATION_REQUEST_FRAME is OPTIONAL in the public schema
+; and the >4 gate is RE'd from THIS WiFiCx build; and there is a real evidence
+; conflict (netsh reaches "authenticating" / WLAN 11001 fires), which is why v70
+; telemetry carries attempt-level (TransactionId/PortId/source) correlation. With
+; AssocRequestFrameMode=0 AND the three MLME switches 0, behavior is byte-for-byte
+; 0.140. Telemetry appends a v70 record (mode/source/lengths/cap/listen/IE-flags/
+; crc32/first-32-bytes/send status + the send_count<=1 and sent-before-fw-assoc==0
+; invariants).
+;
+;  0.140.0.0 (2026-08-19): MLME SERIALIZATION + FIRMWARE-EVENT QUARANTINE experiment.
+; A per-port MLME controller serializes scan/connect/disconnect/DOT11_RESET and
+; quarantines cross-operation ("stale") firmware events, behind three independent
+; registry switches (MlmeSerializeScanJoin / MlmePreconnectDrain /
+; MlmeDropStaleEvents under the service Parameters key). A connect now aborts and
+; drains an in-flight scan, and drains a stale association, BEFORE issuing
+; SET_SSID, each with a bounded wait (never a fixed sleep); stale events (wrong
+; BSSID, leaked escan results, superseded SET_SSID-ABORT/LINK-reason-2) no longer
+; fail the current connect. With all three switches 0 the controller is inert and
+; behavior is byte-for-byte 0.139. Telemetry appends a v69 record (MLME journal +
+; summary counters + the three switch echoes); the proven ASSOCIATION_RESULT ->
+; LINK_STATE_CHANGE -> CONNECT_COMPLETE / M3/M4 path is unchanged.
+;
 ;  0.95.0.0 (2026-08-14): ROBUST SSID -- always emit the fixed-field name, strip the
 ; blob SSID element. 0.93's ProbeResponseFrame made names appear, but some records
 ; (ssid_length 0 with a mis-offset IE blob) showed GARBAGE names -- the blob's
@@ -2716,7 +2752,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/16/2026,0.120.0.0
+DriverVer = 08/19/2026,0.141.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

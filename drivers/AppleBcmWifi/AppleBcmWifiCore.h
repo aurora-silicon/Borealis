@@ -2007,6 +2007,15 @@ size_t AppleBcmWifiBuildConnectSequence(
  * Bssid may be NULL (all-zero ea) when the caller does not know the peer;
  * the reference always knows it (profile->bssid).
  */
+/*
+ * Build a "cur_etheraddr" SET op (name + 6 raw MAC bytes, C_SET_VAR). Used by
+ * the DOT11_RESET / SET_ADAPTER_CONFIGURATION per-port MAC path; the six bytes
+ * are copied verbatim, never integer-converted. Op must be zeroed by the
+ * caller.
+ */
+void BuildSetMacAddressOp(struct apple_bcm_wifi_iovar_op *Op,
+                          const uint8_t mac[6]);
+
 void AppleBcmWifiBuildDisconnectOpEx(struct apple_bcm_wifi_iovar_op *Op,
                                      const uint8_t Bssid[6],
                                      uint16_t ReasonCode);

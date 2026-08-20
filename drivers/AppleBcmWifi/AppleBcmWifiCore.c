@@ -3142,6 +3142,26 @@ _Static_assert(APPLE_BCM_WIFI_WSEC_PMK_LE_SIZE ==
                    2u + 2u + APPLE_BCM_WIFI_SAE_PASSWORD_MAX_LEN + 2u,
                "brcmf_wsec_pmk_le is key_len + flags + key[256] + opt_len");
 
+/*
+ * The "cur_etheraddr" iovar as a raw 6-byte blob write: the NUL-terminated
+ * iovar name followed by the 6 MAC octets, sent with APPLE_BCM_WIFI_C_SET_VAR.
+ * A MAC is a byte blob, NOT a 32-bit scalar -- IovarBuildLe32 would byte-swap
+ * and truncate it -- so this is a distinct generic-byte-payload builder. It
+ * mirrors the read path in AppleBcmWifiEvtCreateAdapter (which GETs the same
+ * iovar into 6 bytes); the readback after this SET compares byte-for-byte.
+ */
+void
+BuildSetMacAddressOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t mac[6])
+{
+    static const char kCurEtherAddr[] = "cur_etheraddr";
+    size_t name_len = sizeof(kCurEtherAddr); /* includes NUL */
+
+    Op->command = APPLE_BCM_WIFI_C_SET_VAR;
+    memcpy(Op->payload, kCurEtherAddr, name_len);
+    memcpy(Op->payload + name_len, mac, 6);
+    Op->payload_length = (uint16_t)(name_len + 6);
+}
+
 static int
 BuildSetPmkOp(struct apple_bcm_wifi_iovar_op *Op, const uint8_t *Key,
               size_t KeyLength, uint16_t Flags)

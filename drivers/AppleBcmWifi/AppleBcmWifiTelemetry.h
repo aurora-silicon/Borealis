@@ -303,7 +303,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 66u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 70u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -874,6 +874,34 @@ enum apple_bcm_wifi_teardown_stage {
 #define APPLE_BCM_WIFI_TELEMETRY_FLAG_MANIFEST_PRESENT UINT32_C(0x00000004)
 #define APPLE_BCM_WIFI_TELEMETRY_FLAG_DART_CLIENT_ACTIVE UINT32_C(0x00000008)
 #define APPLE_BCM_WIFI_TELEMETRY_FLAG_INTERRUPT_CONNECTED UINT32_C(0x00000010)
+
+/*
+ * One entry of the v69 (0.140.0.0) MLME journal -- a chronological record of
+ * every decision the per-port MLME controller made about a firmware event or
+ * an operation transition. Kept deliberately flat and 4-byte-aligned (no
+ * 64-bit member) so its size is a hard 40 bytes on every ABI and the array
+ * offset below is computable by hand. state_before/state_after are
+ * APPLE_BCM_MLME_STATE values; operation is APPLE_BCM_MLME_JOURNAL_OP_*;
+ * accepted_or_dropped is APPLE_BCM_MLME_ACCEPTED / _DROPPED; drop_reason is
+ * APPLE_BCM_MLME_DROP_* (0 when accepted). firmware_event_sequence is the low
+ * 32 bits of the monotonic per-event counter at the moment of the decision.
+ */
+struct apple_bcm_wifi_mlme_journal_entry {
+    uint32_t firmware_event_sequence;   /* +0  low32 of FirmwareEventSequence  */
+    uint32_t mlme_epoch;                /* +4  Epoch in force at the decision  */
+    int32_t  firmware_status;           /* +8  event->status (-1 if none)      */
+    int32_t  firmware_reason;           /* +12 event->reason (-1 if none)      */
+    uint16_t port_id;                   /* +16 port the op/event applies to    */
+    uint16_t firmware_event_type;       /* +18 event->event_code (0xffff none) */
+    uint8_t  state_before;              /* +20 APPLE_BCM_MLME_STATE            */
+    uint8_t  state_after;               /* +21 APPLE_BCM_MLME_STATE            */
+    uint8_t  operation;                 /* +22 APPLE_BCM_MLME_JOURNAL_OP_*     */
+    uint8_t  accepted_or_dropped;       /* +23 APPLE_BCM_MLME_ACCEPTED/_DROPPED*/
+    uint8_t  drop_reason;               /* +24 APPLE_BCM_MLME_DROP_*           */
+    uint8_t  event_bssid[6];            /* +25 BSSID the event carried         */
+    uint8_t  target_bssid[6];           /* +31 current op's TargetBssid        */
+    uint8_t  reserved[3];               /* +37 pad to a 40-byte, 4-aligned row */
+};
 
 /*
  * Fixed-width REG_BINARY record. Every field needed to diagnose a bring-up
@@ -3478,7 +3506,181 @@ struct apple_bcm_wifi_start_telemetry_v1 {
      */
     uint32_t wdi_refused_head;          /* next write slot into the ring       */
     uint16_t wdi_refused_ring[8];       /* last 8 refused WDI message ids       */
+
+    /*
+     * v67 (0.136): CONNECT-MECHANISM DIAGNOSTICS. Appended at 3048 so every
+     * prior offset is unchanged. These exist to pinpoint, without a kernel
+     * debugger, why the WiFiCx STA port never reaches operational: the PortId
+     * carried by each connect indication (they MUST all equal the connect
+     * task's PortId or WiFiCx drops the indication before the port handler),
+     * the TransactionIds, the media-set attempts, and a step bitmask of how far
+     * the connect flow actually got.
+     */
+    uint16_t connect_task_portid;        /* 3048: PortId in the WDI_TASK_CONNECT header */
+    uint16_t wificx_port_id;             /* 3050: WifiAdapterGetPortId(adapter)         */
+    uint16_t assoc_result_portid;        /* 3052: PortId used to send ASSOCIATION_RESULT*/
+    uint16_t lsc_portid;                 /* 3054: PortId used to send LINK_STATE_CHANGE */
+    uint16_t connect_complete_portid;    /* 3056: PortId used to send CONNECT_COMPLETE  */
+    uint16_t wificx_adapter_type;        /* 3058: WifiAdapterGetType(adapter)           */
+    uint32_t connect_task_txid;          /* 3060: TransactionId of the connect task     */
+    uint32_t connect_complete_txid;      /* 3064: TransactionId used in CONNECT_COMPLETE */
+    uint32_t media_set_connected_count;  /* 3068: NetAdapterSetLinkState(Connected) calls */
+    uint32_t media_set_disconnected_count;/* 3072: NetAdapterSetLinkState(Disconnected)  */
+    uint32_t connect_complete_sent;      /* 3076: CONNECT_COMPLETE M4 indications sent   */
+    uint32_t connect_step_mask;          /* 3080: bitmask of connect steps reached       */
+    uint32_t reserved_v67;               /* 3084: 8-byte alignment pad                   */
+
+    /*
+     * Version 68 (0.139.0.0): DOT11_RESET / SET_ADAPTER_CONFIGURATION per-port
+     * MAC handling. One record per DOT11 reset -- overwritten each reset -- so
+     * the tester can confirm, without a debugger, whether WiFiCx requested a
+     * different station MAC and whether firmware accepted it. The MAC-apply
+     * subset (firmware_*_status, firmware_mac_readback, firmware_mac_verified,
+     * netadapter_current_mac_applied, port_current_mac, mac_generation,
+     * reset_mac_source) is written by the shared apply path, so it also reflects
+     * a SET_ADAPTER_CONFIGURATION apply. The connect_* fields stamp the FOLLOWING
+     * connect with the same mac_generation and the exact MACs it used, so the
+     * invariant "requested reset MAC == firmware readback == Port.CurrentMac ==
+     * NetAdapter current == LINK_INFO.LocalLinkMAC" is checkable end to end.
+     */
+    uint32_t reset_transaction_id;       /* 3088: DOT11_RESET TransactionId              */
+    int32_t  reset_parse_status;         /* 3092: NDIS_STATUS of ParseWdiTaskDot11Reset  */
+    int32_t  firmware_set_mac_status;    /* 3096: NTSTATUS of the cur_etheraddr SET       */
+    int32_t  firmware_get_mac_status;    /* 3100: NTSTATUS of the cur_etheraddr readback  */
+    uint32_t mac_generation;             /* 3104: ++ on each successful reset-MAC apply    */
+    int32_t  reset_m3_status;            /* 3108: NDIS_STATUS the DOT11_RESET M3 completed */
+    int32_t  reset_m4_status;            /* 3112: NDIS_STATUS in DOT11_RESET_COMPLETE (M4) */
+    uint16_t reset_port_id;              /* 3116: PortId of the reset                     */
+    uint8_t  reset_set_default_mib;      /* 3118: Dot11ResetParameters.SetDefaultMIB       */
+    uint8_t  reset_mac_present;          /* 3119: ResetMACAddress optional was present     */
+    uint8_t  reset_mac_source;           /* 3120: 0=perm,1=adapter_cfg,2=dot11_reset       */
+    uint8_t  firmware_mac_verified;      /* 3121: readback matched the requested MAC       */
+    uint8_t  netadapter_current_mac_applied; /* 3122: NetAdapterSetCurrentLinkLayerAddress ran */
+    uint8_t  reserved_v68_pad0;          /* 3123: align the trailing MAC byte arrays       */
+    uint8_t  reset_requested_mac[6];     /* 3124: ResetMACAddress WiFiCx asked us to set   */
+    uint8_t  reset_previous_active_mac[6];/* 3130: Port.CurrentMac before this reset        */
+    uint8_t  firmware_mac_before[6];     /* 3136: cur_etheraddr read before the SET        */
+    uint8_t  firmware_mac_readback[6];   /* 3142: cur_etheraddr read after the SET         */
+    uint8_t  port_current_mac[6];        /* 3148: Port.CurrentMac after the apply           */
+    uint8_t  connect_association_local_mac[6]; /* 3154: local MAC in the ASSOCIATION_RESULT */
+    uint8_t  connect_link_info_local_mac[6];   /* 3160: LINK_INFO.LocalLinkMAC of the connect */
+    uint8_t  connect_firmware_cur_etheraddr[6];/* 3166: cur_etheraddr read on the connect   */
+    uint32_t connect_mac_generation;     /* 3172: mac_generation stamped on the connect     */
+
+    /*
+     * Version 69 (0.140.0.0): MLME SERIALIZATION + FIRMWARE-EVENT QUARANTINE.
+     * Appended at 3176 (end of v68) so every prior offset is unchanged. This
+     * is the experiment's whole receipt: it proves, without a debugger, that
+     * (a) an in-flight scan was aborted and drained before a join was issued
+     * (join_issued_before_*_quiesced MUST read 0), (b) cross-operation "stale"
+     * firmware events were quarantined instead of failing the current connect
+     * (the stale_*_dropped counters, and the set_ssid_abort/link_reason2
+     * signatures of the instant-fail bug), and (c) which of the three runtime
+     * switches were in force (echoed below). The three switches are read from
+     * the driver's PLUGPLAY_REGKEY_DRIVER Parameters key at device start
+     * (MlmeSerializeScanJoin / MlmePreconnectDrain / MlmeDropStaleEvents); when
+     * all three read 0 the controller is inert and the driver behaves exactly
+     * as 0.139, which the echoed switch values here make checkable.
+     */
+    uint32_t mlme_serialize_enabled;       /* 3176: MlmeSerializeScanJoin (0/1) */
+    uint32_t mlme_preconnect_drain_enabled;/* 3180: MlmePreconnectDrain (0/1)   */
+    uint32_t mlme_drop_stale_enabled;      /* 3184: MlmeDropStaleEvents (0/1)   */
+
+    uint32_t scan_active_when_connect_arrived; /* 3188: connect found a live scan  */
+    uint32_t scan_abort_issued;            /* 3192: firmware escan abort sent      */
+    uint32_t scan_abort_terminal_seen;     /* 3196: terminal scan event observed   */
+    uint32_t scan_abort_timeout;           /* 3200: waited out the abort bound     */
+    uint32_t scan_task_completion_count;   /* 3204: old scan tasks completed once  */
+
+    uint32_t preconnect_cleanup_needed;    /* 3208: firmware was joining/associated*/
+    uint32_t preconnect_deauth_issued;     /* 3212: internal deauth/disassoc sent  */
+    uint32_t preconnect_link_down_seen;    /* 3216: matching LINK-down observed     */
+    uint32_t preconnect_assoc_empty_verified;/* 3220: firmware reported no BSSID    */
+    uint32_t preconnect_cleanup_timeout;   /* 3224: waited out the cleanup bound   */
+
+    uint32_t stale_scan_events_dropped;    /* 3228: escan results quarantined       */
+    uint32_t stale_link_events_dropped;    /* 3232: LINK events quarantined          */
+    uint32_t stale_set_ssid_events_dropped;/* 3236: SET_SSID events quarantined      */
+    uint32_t stale_deauth_events_dropped;  /* 3240: DEAUTH/DISASSOC quarantined       */
+
+    uint32_t join_issued_before_scan_quiesced;    /* 3244: MUST STAY 0             */
+    uint32_t join_issued_before_cleanup_quiesced; /* 3248: MUST STAY 0             */
+
+    uint32_t connect_epoch;                /* 3252: Epoch stamped on the connect    */
+    uint32_t association_event_epoch;      /* 3256: Epoch of the assoc/LINK event   */
+    uint32_t connect_complete_epoch;       /* 3260: Epoch at CONNECT_COMPLETE       */
+
+    uint32_t set_ssid_abort_count;         /* 3264: SET_SSID status==ABORT(4) seen  */
+    uint32_t link_reason2_count;           /* 3268: LINK-down reason==2 seen        */
+
+    uint32_t mlme_state_current;           /* 3272: last APPLE_BCM_MLME_STATE       */
+    uint32_t mlme_epoch_current;           /* 3276: last Epoch value                */
+
+    uint64_t firmware_event_sequence;      /* 3280: monotonic per-event counter     */
+    uint32_t mlme_journal_head;            /* 3288: next write slot (mod 8)         */
+    uint32_t mlme_journal_count;           /* 3292: total journal writes            */
+    struct apple_bcm_wifi_mlme_journal_entry
+        mlme_journal[8];                   /* 3296: 8 x 40 = 320 bytes, ends 3616   */
+
+    /*
+     * Version 70 (0.141.0.0): ASSOCIATION-REQUEST-FRAME EXPERIMENT. Appended at
+     * 3616 (end of v69) so every prior offset is unchanged. This is the whole
+     * receipt for the experiment: it proves, without a debugger, WHICH source
+     * produced the association-request body handed to the
+     * WDI_INDICATION_ASSOCIATION_RESULT (firmware assoc_req_ies vs a synthesized
+     * reconstruction), how long it was, the fixed-field values ACTUALLY used
+     * (Capability / Listen Interval -- reported, not assumed), which IEs it
+     * carried, and whether the result was actually delivered. Two hard
+     * invariants the experiment must never violate are guarded here:
+     *   assoc_result_sent_before_fw_assoc MUST read 0 -- in mode 1/2 no
+     *     ASSOCIATION_RESULT is ever emitted before firmware confirms the
+     *     association (the OID-time optimistic-empty send is skipped), and
+     *   assoc_result_send_count MUST read <= 1 -- exactly-once per connect
+     *     (the AssocResultState machine transitions to Sent only after actual
+     *     successful delivery).
+     * assoc_req_frame_mode echoes the AssocRequestFrameMode switch read from the
+     * driver's PLUGPLAY_REGKEY_DRIVER Parameters key at start (0 legacy = the
+     * 0.140 optimistic-empty path; 1 firmware-required; 2 firmware-preferred with
+     * a synthesized fallback). With mode 0 the 0.140 behavior is byte-for-byte
+     * preserved, which the echoed value makes checkable. The connect-attempt
+     * correlation (TransactionId / PortId) is NOT duplicated here -- it is read
+     * from the v67 connect_task_txid (3060) / connect_task_portid (3048), which
+     * already stamp every connect at OID dispatch.
+     */
+    uint32_t assoc_req_frame_mode;         /* 3616: AssocRequestFrameMode echo (0/1/2)    */
+    uint32_t assoc_req_frame_source;       /* 3620: 0 none / 1 firmware / 2 synthesized   */
+    uint32_t assoc_req_fixed_length;       /* 3624: fixed-field bytes (cap+listen[+curAP]) */
+    uint32_t assoc_req_ie_length;          /* 3628: IE bytes in the request body          */
+    uint32_t assoc_req_total_length;       /* 3632: total request body bytes              */
+    uint16_t assoc_req_capability;         /* 3636: Capability Information (LE) used       */
+    uint16_t assoc_req_listen_interval;    /* 3638: Listen Interval (LE) used             */
+    uint8_t  assoc_req_has_ssid;           /* 3640: SSID element present                  */
+    uint8_t  assoc_req_has_rates;          /* 3641: Supported Rates element present        */
+    uint8_t  assoc_req_has_ext_rates;      /* 3642: Extended Supported Rates present        */
+    uint8_t  assoc_req_has_rsne;           /* 3643: RSN element present                     */
+    uint8_t  assoc_req_has_wmm;            /* 3644: WMM information element present          */
+    uint8_t  assoc_result_sent_before_fw_assoc; /* 3645: MUST STAY 0                        */
+    uint8_t  reserved_v70_pad0;            /* 3646: alignment pad                          */
+    uint8_t  reserved_v70_pad1;            /* 3647: alignment pad                          */
+    uint32_t assoc_req_frame_crc32;        /* 3648: CRC-32 (IEEE 802.3) of the body       */
+    uint8_t  assoc_req_frame_first_32_bytes[32]; /* 3652: first 32 body bytes, ends 3684  */
+    int32_t  assoc_result_generate_status; /* 3684: Generate...AssociationResult status    */
+    int32_t  assoc_result_send_status;     /* 3688: WdiIndicateGenerated status            */
+    uint32_t assoc_result_send_count;      /* 3692: ASSOCIATION_RESULT sends THIS connect  */
 };
+
+/* connect_step_mask bits (v67) -- OR'd in as each step of a connect is reached. */
+#define APPLE_BCM_WIFI_CSTEP_PARSED       0x00000001u /* WDI_TASK_CONNECT parsed OK      */
+#define APPLE_BCM_WIFI_CSTEP_TASK_CLAIMED 0x00000002u /* connect task slot claimed       */
+#define APPLE_BCM_WIFI_CSTEP_FW_QUEUED    0x00000004u /* firmware join sequence queued   */
+#define APPLE_BCM_WIFI_CSTEP_LINKUP       0x00000008u /* firmware LINK-up event seen     */
+#define APPLE_BCM_WIFI_CSTEP_SERVICE_PEER 0x00000010u /* ServicePendingPeer ran (ADD)    */
+#define APPLE_BCM_WIFI_CSTEP_ASSOC_SENT   0x00000020u /* ASSOCIATION_RESULT sent          */
+#define APPLE_BCM_WIFI_CSTEP_LSC_SENT     0x00000040u /* LINK_STATE_CHANGE sent           */
+#define APPLE_BCM_WIFI_CSTEP_M4_SENT      0x00000080u /* CONNECT_COMPLETE M4 sent         */
+#define APPLE_BCM_WIFI_CSTEP_M3_DONE      0x00000100u /* connect M3 request completed     */
+#define APPLE_BCM_WIFI_CSTEP_MEDIA_SET    0x00000200u /* NetAdapterSetLinkState called    */
+#define APPLE_BCM_WIFI_CSTEP_OPTIMISTIC   0x00000400u /* connect completed at OID time    */
 
 /*
  * proto_negotiate_state (v50). Flags, not an enum: several hold at once.
@@ -4067,8 +4269,59 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3048u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3696u,
                "ABWT ABI size changed without a version bump");
+/* Version 70 appends the association-request-frame experiment record at 3616
+ * (end of v69). assoc_req_frame_mode is the first new field; assoc_req_frame_crc32
+ * lands at 3648 (which pins the u16/u8 packing of the fixed-field + IE-flag block
+ * above it); the record ends at 3696 with assoc_result_send_count, which is
+ * 8-aligned so the struct carries no trailing pad. The record has no 64-bit
+ * member of its own; the struct's 8-byte alignment comes from
+ * firmware_event_sequence (v69). */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        assoc_req_frame_mode) == 3616u,
+               "version 70 must APPEND at 3616, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        assoc_req_frame_crc32) == 3648u,
+               "the v70 fixed-field/IE-flag block must pack to place crc32 at 3648");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        assoc_result_send_count) == 3692u,
+               "assoc_result_send_count sits at 3692; the v70 record ends at 3696");
+/* Version 69 appends the MLME serialization/quarantine record at 3176 (end of
+ * v68). mlme_serialize_enabled is the first new field; firmware_event_sequence
+ * is the record's sole 64-bit member and must land 8-aligned at 3280; the
+ * 8-entry journal (8 x 40 = 320 bytes) starts at 3296 and ends the record at
+ * 3616, which is 8-aligned so the struct carries no trailing pad. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        mlme_serialize_enabled) == 3176u,
+               "version 69 must APPEND at 3176, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        firmware_event_sequence) == 3280u,
+               "the v69 uint64 counter must be 8-aligned at 3280");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        mlme_journal) == 3296u,
+               "the v69 MLME journal must start at 3296");
+_Static_assert(sizeof(struct apple_bcm_wifi_mlme_journal_entry) == 40u,
+               "an MLME journal entry must be exactly 40 bytes");
+_Static_assert(sizeof(((struct apple_bcm_wifi_start_telemetry_v1 *)0)
+                          ->mlme_journal) == 320u,
+               "the v69 MLME journal must be 8 x 40 = 320 bytes");
+/* Version 68 appends the DOT11_RESET/adapter-config MAC record at 3088 (end of
+ * v67). The reset_transaction_id is the first new field; the record ends at
+ * 3176 with connect_mac_generation, which lands 8-aligned so no trailing pad. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        reset_transaction_id) == 3088u,
+               "version 68 must APPEND at 3088, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        connect_mac_generation) == 3172u,
+               "connect_mac_generation sits at 3172; the v68 record ends at 3176");
+/* Version 67 appends the connect-mechanism diagnostics at 3048 (end of v66). */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        connect_task_portid) == 3048u,
+               "version 67 must APPEND at 3048, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        connect_step_mask) == 3080u,
+               "connect_step_mask sits at 3080; the v67 record ends at 3088");
 /* Version 66 appends at 3028 -- the v65 record's data ended there and the
  * 8-byte struct alignment left a 4-byte tail pad that wdi_refused_head now
  * occupies (the record is 8-aligned because it carries uint64 members). */

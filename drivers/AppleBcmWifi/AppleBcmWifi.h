@@ -163,6 +163,58 @@ typedef struct _APPLE_BCM_WIFI_RX_STAGE_ENTRY {
 #define APPLE_BCM_WIFI_MANIFEST_MAX_FILE_SIZE (1u * 1024u * 1024u)
 #define APPLE_BCM_WIFI_BLOB_MAX_FILE_SIZE (16u * 1024u * 1024u)
 
+/*
+ * Per-port MLME controller state (0.140.0.0). The enums, journal-op / drop
+ * codes and the runtime-switch registry names are in AppleBcmWifiWdi.h (the
+ * portable half); this struct carries the WDF/kernel objects and so lives
+ * here, embedded in the device context. See the MLME block comment in
+ * AppleBcmWifiWdi.h and AppleBcmWifiMlmeClassifyEvent in AppleBcmWifiWdi.c.
+ *
+ * Lock discipline: Lock (a PASSIVE-only WDFWAITLOCK) guards every state
+ * transition and is NEVER held across a firmware IOCTL, a ring drain, or a
+ * KeWaitForSingleObject -- the firmware-event classifier reacquires it, and it
+ * is not recursive. The worker (connect work item) blocks on TerminalEvent
+ * with the lock RELEASED; the event path (poll timer / inline ring drain)
+ * signals it. FirmwareEventSequence is a 64-bit interlocked counter so it can
+ * be bumped without the wait lock if ever reached at DISPATCH.
+ */
+typedef struct _APPLE_BCM_MLME_CONTEXT {
+    WDFWAITLOCK Lock;
+    BOOLEAN Initialized;
+
+    /* The three independent runtime switches (0/1). All-zero == inert; the
+     * driver then behaves exactly as 0.139. */
+    BOOLEAN SerializeScanJoin;   /* MlmeSerializeScanJoin */
+    BOOLEAN PreconnectDrain;     /* MlmePreconnectDrain   */
+    BOOLEAN DropStaleEvents;     /* MlmeDropStaleEvents   */
+
+    APPLE_BCM_MLME_STATE State;
+    UINT32 Epoch;
+    UINT32 ScanEpoch;
+    UINT32 JoinEpoch;
+    UINT32 DisconnectEpoch;
+
+    volatile LONG64 FirmwareEventSequence; /* ++ on every firmware event      */
+    UINT64 EpochStartEventSequence;        /* snapshot at the last epoch bump  */
+
+    UCHAR   TargetBssid[6];      /* AP the current op targets                  */
+    BOOLEAN TargetBssidValid;
+    BOOLEAN ScanAbortPending;
+    BOOLEAN InternalCleanup;     /* an internal deauth/abort is draining       */
+
+    /* Snapshot taken at BeginConnect for the work item to act on. */
+    BOOLEAN ScanActiveAtConnect;
+    BOOLEAN FirmwareAssociatedAtConnect;
+    UINT16  ConnectPortId;
+
+    /* Terminal-event wait (auto-reset). The worker clears the relevant
+     * Quiesced flag, arms, then blocks; the event path sets the flag and
+     * signals. */
+    KEVENT TerminalEvent;
+    volatile LONG ScanQuiesced;
+    volatile LONG CleanupQuiesced;
+} APPLE_BCM_MLME_CONTEXT, *PAPPLE_BCM_MLME_CONTEXT;
+
 typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     WDFDEVICE Device;
     PUCHAR Bar0;
@@ -240,14 +292,37 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN PollStopping;
     volatile LONG PollTicks;
 
-    /* Permanent MAC address, from the manifest's captured ADT link address.
-     * Never invented for the physical path. */
+    /*
+     * Three distinct MAC identities (0.139.0.0) -- do NOT collapse them:
+     *
+     *   PermanentMac       the firmware/OTP link address read once at adapter
+     *                      create (cur_etheraddr). It is the NetAdapterCx
+     *                      PERMANENT address and is NEVER rewritten by a reset.
+     *   AdapterConfiguredMac  the optional MAC from SET_ADAPTER_CONFIGURATION.
+     *                      That OID normally arrives before any port exists, so
+     *                      it is cached here and consumed at EvtCreateAdapter.
+     *   MacAddress         Port.CurrentMac -- the authoritative ACTIVE address
+     *                      used for firmware traffic (cur_etheraddr), the
+     *                      NetAdapterCx CURRENT address, and LINK_INFO's
+     *                      LocalLinkMAC. Precedence when choosing it:
+     *                      permanent < SET_ADAPTER_CONFIGURATION < DOT11_RESET.
+     *
+     * Never invented for the physical path.
+     */
     UCHAR MacAddress[6];
     BOOLEAN MacAddressValid;
+    UCHAR PermanentMac[6];
+    BOOLEAN PermanentMacValid;
+    UCHAR AdapterConfiguredMac[6];
+    BOOLEAN AdapterConfiguredMacValid;
 
     /* NDIS datapath. */
     NETPACKETQUEUE RxQueue;
     NETPACKETQUEUE TxQueue;
+    /* Current NDIS receive packet filter (OID_GEN_CURRENT_PACKET_FILTER),
+     * stored from EvtSetReceiveFilter. Declaring the receive-filter capability
+     * is mandatory for RX to flow -- see AppleBcmWifiEvtSetReceiveFilter. */
+    volatile LONG PacketFilter;
     BOOLEAN LinkUp;
 
     /*
@@ -310,6 +385,13 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
      */
     APPLE_BCM_WIFI_WDI_STATE Wdi;
     KSPIN_LOCK WdiLock;
+
+    /*
+     * MLME serialization + firmware-event quarantine (0.140.0.0). Governed by
+     * three independent registry switches; inert (and byte-for-byte 0.139) when
+     * all three are 0. See APPLE_BCM_MLME_CONTEXT above.
+     */
+    APPLE_BCM_MLME_CONTEXT Mlme;
 
     /*
      * Backing store for the band/PHY capability publication
@@ -400,6 +482,7 @@ EVT_WIFI_DEVICE_SEND_COMMAND AppleBcmWifiEvtSendCommand;
 EVT_WIFI_DEVICE_CREATE_ADAPTER AppleBcmWifiEvtCreateAdapter;
 EVT_NET_ADAPTER_CREATE_TXQUEUE AppleBcmWifiEvtCreateTxQueue;
 EVT_NET_ADAPTER_CREATE_RXQUEUE AppleBcmWifiEvtCreateRxQueue;
+EVT_NET_ADAPTER_SET_RECEIVE_FILTER AppleBcmWifiEvtSetReceiveFilter;
 EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceTxQueue;
 EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceRxQueue;
 EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED AppleBcmWifiEvtSetTxQueueNotification;

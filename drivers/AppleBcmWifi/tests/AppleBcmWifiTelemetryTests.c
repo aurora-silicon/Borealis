@@ -52,11 +52,31 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3048u,
-          "the v66 record appends the refused-command ring at 3028 (reusing "
-          "the v65 tail pad) to the v65 3032-byte record");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 66u,
-          "the record version is 66");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3696u,
+          "the v70 record appends the association-request-frame receipt at "
+          "3616 to the v69 3616-byte record");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 70u,
+          "the record version is 70");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   connect_task_portid) == 3048u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       connect_step_mask) == 3080u,
+          "the v67 connect-mechanism record appends at 3048");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   reset_transaction_id) == 3088u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       connect_mac_generation) == 3172u,
+          "the v68 reset/MAC record appends at 3088");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   mlme_serialize_enabled) == 3176u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       mlme_journal) == 3296u,
+          "the v69 MLME record appends at 3176");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   assoc_req_frame_mode) == 3616u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       assoc_result_send_count) == 3692u,
+          "the v70 association-request-frame record appends at 3616");
     CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                    wdi_refused_head) == 3028u &&
               offsetof(struct apple_bcm_wifi_start_telemetry_v1,
@@ -1475,7 +1495,7 @@ TestRecordRoundTripsThroughBytes(void)
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 3048u, "size decodes at +24 as 3048");
+    CHECK(LoadLe32(&bytes[24]) == 3696u, "size decodes at +24 as 3696");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");
