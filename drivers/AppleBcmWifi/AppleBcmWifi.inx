@@ -5,6 +5,16 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+;  0.147.0.0 (2026-08-20): serialize host-supplicant key installation at the
+; WiFiCx command boundary. ADD_CIPHER_KEYS used to queue a PASSIVE work item and
+; complete M3 immediately, allowing a following PTK/GTK request to race it on
+; the firmware's one-outstanding-IOCTL channel; STATUS_DEVICE_BUSY was logged
+; after the request had already been reported successful. The driver now retains
+; that property request, writes every wsec_key at PASSIVE_LEVEL, and only then
+; completes its M3 with the actual result. CONNECT_COMPLETE is deliberately
+; unchanged in its post-association, pre-EAPOL position. Telemetry v75 appends
+; non-secret key type/index/length/direction plus worker and completion receipts.
+;
 ;  0.144.0.0 (2026-08-20): Native-Wi-Fi data-format bridge. The adapter declares
 ; NdisMediumNative802_11, while Broadcom full-MAC msgbuf RX/TX carries Ethernet-II.
 ; NativeWifiFrameMode=1 wraps firmware RX as From-DS 802.11 data + LLC/SNAP and
@@ -2774,7 +2784,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/20/2026,0.146.0.0
+DriverVer = 08/20/2026,0.147.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

@@ -303,7 +303,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 74u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 75u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -3747,6 +3747,30 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t dhcp_tx_last_request_id;       /* 3960: last DHCP post/completion id         */
     uint32_t dhcp_tx_last_completion;       /* 3964: last DHCP completion-header status   */
     uint32_t dhcp_tx_last_status;           /* 3968: last DHCP opaque tx_status value     */
+    uint32_t reserved_v74_pad;              /* 3972: preserve v74's 3976-byte ABI boundary */
+
+    /*
+     * Version 75 (0.147.0.0): non-secret ADD_CIPHER_KEYS sequencing receipt.
+     * Key bytes are deliberately absent. These fields prove which key classes
+     * WiFiCx delivered, whether their PASSIVE_LEVEL firmware writes completed,
+     * and whether M3 was held until that authoritative result.
+     */
+    uint32_t key_requests_seen;             /* 3976: parsed ADD_CIPHER_KEYS requests      */
+    uint32_t key_entries_seen;              /* 3980: key containers delivered             */
+    uint32_t key_pairwise_queued;           /* 3984: encoded PTK-like keys                 */
+    uint32_t key_group_queued;              /* 3988: encoded GTK/IGTK-like keys            */
+    uint32_t key_workers_started;           /* 3992: PASSIVE workers entered               */
+    uint32_t key_workers_completed;         /* 3996: firmware sequences returned           */
+    uint32_t key_fw_success;                /* 4000: successful firmware sequences         */
+    uint32_t key_fw_failure;                /* 4004: failed firmware sequences             */
+    int32_t  key_last_fw_status;            /* 4008: latest sequence NTSTATUS              */
+    uint32_t key_last_type;                 /* 4012: WDI_CIPHER_KEY_TYPE                   */
+    uint32_t key_last_algorithm;            /* 4016: WDI_CIPHER_ALGORITHM                  */
+    uint32_t key_last_direction;            /* 4020: WDI_CIPHER_KEY_DIRECTION              */
+    uint32_t key_last_index;                /* 4024: CipherKeyID, or zero if absent        */
+    uint32_t key_last_length;               /* 4028: key length only; never key material   */
+    uint32_t key_last_rsc_present;          /* 4032: receive sequence count was delivered  */
+    uint32_t key_m3_completed_after_fw;      /* 4036: async M3 completion reached           */
 };
 
 /* connect_step_mask bits (v67) -- OR'd in as each step of a connect is reached. */
@@ -4162,6 +4186,7 @@ struct apple_bcm_wifi_start_telemetry_v1 {
  * record survives whatever PnP teardown the failure report triggers. */
 #define APPLE_BCM_WIFI_PUBLISH_SITE_GETVER_VERDICT 18u
 #define APPLE_BCM_WIFI_PUBLISH_SITE_WDI_DISPATCH 19u
+#define APPLE_BCM_WIFI_PUBLISH_SITE_CIPHER_KEYS 20u
 
 /* Ordered. Each is stamped once its step has COMPLETED, so the record names
  * the last thing that finished and the fault is in whatever comes next. */
@@ -4349,8 +4374,15 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3976u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 4040u,
                "ABWT ABI size changed without a version bump");
+/* Version 75 appends ADD_CIPHER_KEYS sequencing at 3976. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        key_requests_seen) == 3976u,
+               "version 75 must APPEND at 3976, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        key_m3_completed_after_fw) == 4036u,
+               "the v75 receipt must end at 4040");
 /* Version 74 appends TX-status/DHCP correlation at 3920. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         tx_status_total) == 3920u,

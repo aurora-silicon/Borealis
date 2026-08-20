@@ -15,9 +15,11 @@
  * command that must talk to the chip is split:
  *
  *   - at dispatch time we parse, validate, and reserve the task slot, all of
- *     which is pure computation, then complete the M3 ("task started");
- *   - a WDFWORKITEM then runs the firmware half at PASSIVE_LEVEL and, if it
- *     fails, sends the M4 carrying the failure.
+ *     which is pure computation;
+ *   - a WDFWORKITEM then runs the firmware half at PASSIVE_LEVEL. Task
+ *     commands complete M3/M4 according to their lifecycle; property commands
+ *     whose M3 is the only authoritative result (notably ADD_CIPHER_KEYS)
+ *     complete M3 only after the firmware operation has actually finished.
  *
  * That ordering is not a shortcut. It is what the model asks for: the M3
  * answers "did the task start", and the M4 answers "how did it end".
@@ -3439,6 +3441,17 @@ typedef struct _APPLE_BCM_WIFI_WDI_WORK_CONTEXT {
      */
     UINT8 ApplyMac[6];
     UINT8 ApplyMacSource;
+    /*
+     * ADD_CIPHER_KEYS only (0.147.0.0): retain the WiFiCx request until the
+     * PASSIVE_LEVEL wsec_key sequence has actually finished. Completing M3 at
+     * dispatch time let the serialized command stream issue the next key
+     * while the firmware's single-IOCTL channel was still occupied; the
+     * losing work item got STATUS_DEVICE_BUSY and silently left (typically)
+     * the GTK uninstalled. Key material exists only in the encoded Ops[].
+     */
+    WIFIREQUEST CompletionRequest;
+    UINT16 CompletionPortId;
+    UINT32 CompletionTransactionId;
 } APPLE_BCM_WIFI_WDI_WORK_CONTEXT, *PAPPLE_BCM_WIFI_WDI_WORK_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLE_BCM_WIFI_WDI_WORK_CONTEXT,
@@ -3586,11 +3599,43 @@ AppleBcmWifiWdiEvtWorkItem(WDFWORKITEM WorkItem)
          * firmware. A WPA2 association would have completed its handshake
          * on the host and passed no traffic ever after.
          */
+        context->StartTelemetry.key_workers_started++;
         status = AppleBcmWifiHwRunIovarOps(context, work->Ops, work->OpCount);
+        context->StartTelemetry.key_last_fw_status = (int32_t)status;
         if (!NT_SUCCESS(status)) {
+            context->StartTelemetry.key_fw_failure++;
             WDI_LOG(DPFLTR_ERROR_LEVEL,
                     "cipher key programming failed 0x%08lx; the port stays "
                     "closed and the association will pass no data\n", status);
+        } else {
+            context->StartTelemetry.key_fw_success++;
+        }
+        context->StartTelemetry.key_workers_completed++;
+
+        /*
+         * WifiCx explicitly permits asynchronous WifiRequestComplete from the
+         * EvtWifiDeviceSendCommand request. This is the ADD_CIPHER_KEYS M3,
+         * not CONNECT_COMPLETE: association completion remains before EAPOL
+         * and keys, while this property command now truthfully means that the
+         * key write it requested has completed. Keeping M3 outstanding also
+         * preserves WiFiCx's serialized key-command ordering.
+         */
+        if (work->CompletionRequest != NULL) {
+            PVOID buffer;
+            UINT inputLength = 0;
+            UINT outputLength = 0;
+            NDIS_STATUS m3Status = NT_SUCCESS(status)
+                                       ? NDIS_STATUS_SUCCESS
+                                       : NDIS_STATUS_FAILURE;
+
+            buffer = WifiRequestGetInOutBuffer(work->CompletionRequest,
+                                               &inputLength, &outputLength);
+            context->StartTelemetry.key_m3_completed_after_fw++;
+            AppleBcmWifiHwPublishTelemetryAtSite(
+                context, APPLE_BCM_WIFI_PUBLISH_SITE_CIPHER_KEYS, FALSE);
+            WdiCompleteHeaderOnly(context, work->CompletionRequest, buffer,
+                                  outputLength, work->CompletionPortId,
+                                  work->CompletionTransactionId, m3Status);
         }
         break;
 
@@ -3639,7 +3684,9 @@ static NTSTATUS
 WdiQueueWork(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 MessageId,
              const struct apple_bcm_wifi_scan_request *ScanRequest,
              const struct apple_bcm_wifi_iovar_op *Ops, size_t OpCount,
-             const struct apple_bcm_wifi_iovar_op *JoinFallbackOp)
+             const struct apple_bcm_wifi_iovar_op *JoinFallbackOp,
+             WIFIREQUEST CompletionRequest, UINT16 CompletionPortId,
+             UINT32 CompletionTransactionId)
 {
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_WORKITEM_CONFIG config;
@@ -3676,6 +3723,9 @@ WdiQueueWork(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UINT16 MessageId,
         work->JoinFallbackOp = *JoinFallbackOp;
         work->HasJoinFallback = TRUE;
     }
+    work->CompletionRequest = CompletionRequest;
+    work->CompletionPortId = CompletionPortId;
+    work->CompletionTransactionId = CompletionTransactionId;
 
     WdfWorkItemEnqueue(workItem);
     return STATUS_SUCCESS;
@@ -3822,7 +3872,7 @@ WdiHandleScan(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     AppleBcmWifiMlmeBeginScan(Context, PortId);
 
     status = WdiQueueWork(Context, WDI_TASK_SCAN, &scanRequest, NULL, 0,
-                          NULL);
+                          NULL, NULL, 0, 0);
     if (!NT_SUCCESS(status)) {
         (VOID)WdiTaskRelease(Context, &Context->Wdi.ScanTask, WDI_TASK_SCAN);
         WdiRefuse(Context, Request, WDI_TASK_SCAN, Buffer, OutputLength, PortId,
@@ -4166,7 +4216,7 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
             APPLE_BCM_WIFI_CSTEP_PARSED | APPLE_BCM_WIFI_CSTEP_TASK_CLAIMED;
 
         status = WdiQueueWork(Context, WDI_TASK_CONNECT, NULL, ops, opCount,
-                              haveFallback ? &fallbackOp : NULL);
+                              haveFallback ? &fallbackOp : NULL, NULL, 0, 0);
         if (!NT_SUCCESS(status)) {
             (VOID)WdiTaskRelease(Context, &wdi->ConnectTask, 0);
             AppleBcmWifiClearBufferedEapol(Context, TRUE);
@@ -4340,6 +4390,9 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return;
     }
 
+    Context->StartTelemetry.key_requests_seen++;
+    Context->StartTelemetry.key_entries_seen += parsed.SetCipherKey.ElementCount;
+
     for (i = 0; i < parsed.SetCipherKey.ElementCount; i++) {
         const WDI_SET_ADD_CIPHER_KEYS_CONTAINER *entry =
             &parsed.SetCipherKey.pElements[i];
@@ -4349,6 +4402,17 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         const uint8_t *rsc = NULL;
         size_t rscLength = 0;
         uint8_t peer[6];
+
+        Context->StartTelemetry.key_last_type =
+            (uint32_t)entry->CipherKeyTypeInfo.KeyType;
+        Context->StartTelemetry.key_last_algorithm =
+            (uint32_t)entry->CipherKeyTypeInfo.CipherAlgorithm;
+        Context->StartTelemetry.key_last_direction =
+            (uint32_t)entry->CipherKeyTypeInfo.Direction;
+        Context->StartTelemetry.key_last_index =
+            entry->Optional.CipherKeyID_IsPresent
+                ? (uint32_t)entry->CipherKeyID.CipherKeyID
+                : 0u;
 
         if (opCount >= APPLE_BCM_WIFI_KEY_MAX_OPS)
             break;
@@ -4405,6 +4469,7 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                     "this driver\n", (ULONG)i);
             continue;
         }
+        Context->StartTelemetry.key_last_length = (uint32_t)keyLength;
 
         /* WDI_CIPHER_KEY_TYPE_INFO_CONTAINER is a typedef of
          * WDI_CIPHER_KEY_TYPE_STRUCT (TlvGenerated_.hpp:4150), whose member
@@ -4430,6 +4495,8 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                       .ReceiveSequenceCount;
             rscLength = 6u;
         }
+        Context->StartTelemetry.key_last_rsc_present =
+            entry->Optional.ReceiveSequenceCount_IsPresent ? 1u : 0u;
 
         if (!AppleBcmWifiBuildAddCipherKeyOp(
                 entry->Optional.CipherKeyID_IsPresent
@@ -4449,6 +4516,10 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                       STATUS_INVALID_PARAMETER);
             return;
         }
+        if (kind == APPLE_BCM_WIFI_KEY_PAIRWISE)
+            Context->StartTelemetry.key_pairwise_queued++;
+        else
+            Context->StartTelemetry.key_group_queued++;
         opCount++;
     }
     CleanupParsedWdiSetAddCipherKeys(&parsed);
@@ -4462,7 +4533,7 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 
     status = WdiQueueWork(Context, WDI_SET_ADD_CIPHER_KEYS, NULL, ops,
-                          opCount, NULL);
+                          opCount, NULL, Request, PortId, TransactionId);
     if (!NT_SUCCESS(status)) {
         WdiRefuse(Context, Request, WDI_SET_ADD_CIPHER_KEYS, Buffer,
                   OutputLength, PortId, TransactionId,
@@ -4470,10 +4541,10 @@ WdiHandleAddCipherKeys(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         return;
     }
 
-    WDI_LOG(DPFLTR_INFO_LEVEL, "%Iu cipher key(s) queued for firmware\n",
+    WDI_LOG(DPFLTR_INFO_LEVEL,
+            "%Iu cipher key(s) queued for firmware; M3 retained until the "
+            "PASSIVE_LEVEL write completes\n",
             opCount);
-    WdiCompleteHeaderOnly(Context, Request, Buffer, OutputLength, PortId,
-                          TransactionId, NDIS_STATUS_SUCCESS);
 }
 
 static VOID
@@ -4537,7 +4608,8 @@ WdiHandleDisconnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
         return;
     }
 
-    status = WdiQueueWork(Context, WDI_TASK_DISCONNECT, NULL, &op, 1, NULL);
+    status = WdiQueueWork(Context, WDI_TASK_DISCONNECT, NULL, &op, 1, NULL,
+                          NULL, 0, 0);
     if (!NT_SUCCESS(status)) {
         (VOID)WdiTaskRelease(Context, &Context->Wdi.ConnectTask, 0);
         WdiRefuse(Context, Request, WDI_TASK_DISCONNECT, Buffer, OutputLength,
@@ -4695,7 +4767,8 @@ WdiHandleDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     else
         RtlZeroMemory(wdi->ResetRequestedMac, sizeof(wdi->ResetRequestedMac));
 
-    status = WdiQueueWork(Context, WDI_TASK_DOT11_RESET, NULL, &op, 1, NULL);
+    status = WdiQueueWork(Context, WDI_TASK_DOT11_RESET, NULL, &op, 1, NULL,
+                          NULL, 0, 0);
     if (!NT_SUCCESS(status)) {
         wdi->ResetMacPending = 0u;
         (VOID)WdiTaskRelease(Context, &wdi->ConnectTask, WDI_TASK_DOT11_RESET);
@@ -4859,7 +4932,8 @@ WdiHandleAbortTask(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
     op.command = APPLE_BCM_WIFI_C_SCAN;
     op.payload_length = (uint16_t)abortLength;
 
-    status = WdiQueueWork(Context, WDI_ABORT_TASK, NULL, &op, 1, NULL);
+    status = WdiQueueWork(Context, WDI_ABORT_TASK, NULL, &op, 1, NULL, NULL,
+                          0, 0);
     if (!NT_SUCCESS(status)) {
         WdiRefuse(Context, Request, WDI_ABORT_TASK, Buffer, OutputLength,
                   PortId, TransactionId,
