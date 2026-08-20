@@ -78,7 +78,6 @@ AppleSmcButtonsEvtDeviceAdd(
     context->Device = device;
     KeInitializeEvent(&context->PollStop, NotificationEvent, FALSE);
     AppleSmcButtonsLinkInit(&context->Link);
-    ntasi_smcbtn_edge_init(&context->Edge);
 
     BTN_LOG(DPFLTR_INFO_LEVEL, "device added\n");
     return STATUS_SUCCESS;

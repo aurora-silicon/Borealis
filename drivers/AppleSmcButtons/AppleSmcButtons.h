@@ -36,7 +36,6 @@
 #include <initguid.h>
 #include <vhf.h>
 
-#include "AppleSmcButtonsCore.h"
 #include "AppleSmcButtonsHidCore.h"
 /* AppleSmcButtonsLink.h pulls ../AppleSmc/AppleSmcIoctl.h, whose
  * DEFINE_GUID(GUID_DEVINTERFACE_APPLE_SMC) allocates storage here because
@@ -84,9 +83,6 @@ typedef struct _APPLE_SMC_BUTTONS_CONTEXT {
     PKTHREAD PollThread;
     KEVENT PollStop;
     BOOLEAN PollRunning;
-
-    /* Decode state (poll path). */
-    struct ntasi_smcbtn_edge Edge;
 
     /* Diagnostics. */
     UINT32 PressCount;

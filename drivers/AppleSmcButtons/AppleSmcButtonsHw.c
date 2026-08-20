@@ -13,6 +13,13 @@
 
 #include "AppleSmcButtons.h"
 
+/* Exported by ntoskrnl and declared by ntifs.h, but not this WDK's ntddk.h. */
+NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(
+    HANDLE Handle,
+    BOOLEAN Alertable,
+    PLARGE_INTEGER Timeout
+    );
+
 #ifndef APPLE_SMC_BUTTONS_ENABLE_DIAGNOSTICS
 #define APPLE_SMC_BUTTONS_ENABLE_DIAGNOSTICS 1
 #endif
@@ -367,14 +374,16 @@ AppleSmcButtonsStartPolling(
     status = ObReferenceObjectByHandle(thread, THREAD_ALL_ACCESS,
                                        *PsThreadType, KernelMode,
                                        (PVOID *)&Context->PollThread, NULL);
-    ZwClose(thread);
     if (!NT_SUCCESS(status)) {
-        /* The thread is running detached; signal it to exit and give up the
-         * reference-based join.  It will terminate on the stop event. */
+        /* Keep the handle until the unreferenced thread has stopped using the
+         * device context. D0Entry may fail immediately after this returns. */
         KeSetEvent(&Context->PollStop, IO_NO_INCREMENT, FALSE);
+        (VOID)ZwWaitForSingleObject(thread, FALSE, NULL);
+        ZwClose(thread);
         Context->PollThread = NULL;
         return status;
     }
+    ZwClose(thread);
 
     Context->PollRunning = TRUE;
     return STATUS_SUCCESS;
