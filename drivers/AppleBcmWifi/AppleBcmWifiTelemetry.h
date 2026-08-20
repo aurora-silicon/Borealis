@@ -303,7 +303,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 73u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 74u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -3732,6 +3732,21 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     uint32_t tx_last_frame_control;        /* 3908: latest native TX little-endian FC */
     uint32_t rx_last_layout_layer2_type;   /* 3912: NET_PACKET_LAYOUT value returned  */
     uint32_t rx_last_layout_l2_length;     /* 3916: driver-supplied value (zero=parse) */
+
+    /* Version 74 (0.145.0.0): TX-status and DHCP submission correlation. */
+    uint32_t tx_status_total;              /* 3920: firmware TX completions received   */
+    uint32_t tx_status_completion_errors;  /* 3924: completion-header status != zero   */
+    uint32_t tx_status_nonzero;            /* 3928: opaque tx_status field != zero      */
+    uint32_t tx_status_last_request_id;     /* 3932: most recent completion request id   */
+    uint32_t tx_status_last_completion;     /* 3936: completion-header status            */
+    uint32_t tx_status_last_flow_ring;      /* 3940: firmware flow-ring id               */
+    uint32_t tx_status_last_value;          /* 3944: opaque tx_status value              */
+    uint32_t tx_status_last_metadata_len;   /* 3948: completion metadata length          */
+    uint32_t dhcp_tx_submitted;             /* 3952: UDP 68->67 posts accepted by ring   */
+    uint32_t dhcp_tx_completed;             /* 3956: correlated firmware TX completions  */
+    uint32_t dhcp_tx_last_request_id;       /* 3960: last DHCP post/completion id         */
+    uint32_t dhcp_tx_last_completion;       /* 3964: last DHCP completion-header status   */
+    uint32_t dhcp_tx_last_status;           /* 3968: last DHCP opaque tx_status value     */
 };
 
 /* connect_step_mask bits (v67) -- OR'd in as each step of a connect is reached. */
@@ -4334,8 +4349,15 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3920u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3976u,
                "ABWT ABI size changed without a version bump");
+/* Version 74 appends TX-status/DHCP correlation at 3920. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        tx_status_total) == 3920u,
+               "version 74 must APPEND at 3920, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        dhcp_tx_last_status) == 3968u,
+               "the v74 receipt must end at 3972 before tail alignment");
 /* Version 73 appends the Native-Wi-Fi frame-format receipt at 3872. */
 _Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                         native_wifi_frame_mode) == 3872u,

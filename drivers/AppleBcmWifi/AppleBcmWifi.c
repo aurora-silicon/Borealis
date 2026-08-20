@@ -99,6 +99,41 @@ AppleBcmWifiIsSyntheticTransport(WDFDEVICE Device)
     return NT_SUCCESS(status) && value == 1;
 }
 
+/*
+ * Read the exact-machine Wi-Fi address captured from Apple's ADT. Apple board
+ * NVRAM does not contain macaddr=, so cur_etheraddr is merely a fresh random
+ * locally-administered fallback after every firmware load unless the platform
+ * supplies this six-byte value. Keep it in the service Parameters key: it is
+ * machine provisioning data, not a package-wide INF default.
+ */
+static BOOLEAN
+AppleBcmWifiReadProvisionedMac(UCHAR Mac[6])
+{
+    DECLARE_CONST_UNICODE_STRING(valueName, L"ProvisionedMacAddress");
+    WDFKEY key;
+    ULONG actualLength = 0;
+    ULONG valueType = REG_NONE;
+    NTSTATUS status;
+    static const UCHAR zero[6] = {0};
+    static const UCHAR broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+
+    RtlZeroMemory(Mac, 6);
+    status = WdfDriverOpenParametersRegistryKey(
+        WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+    status = WdfRegistryQueryValue(key, &valueName, 6, Mac, &actualLength,
+                                   &valueType);
+    WdfRegistryClose(key);
+    if (!NT_SUCCESS(status) || valueType != REG_BINARY || actualLength != 6 ||
+        (Mac[0] & 1u) != 0 || RtlEqualMemory(Mac, zero, 6) ||
+        RtlEqualMemory(Mac, broadcast, 6)) {
+        RtlZeroMemory(Mac, 6);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* ==========================================================================
  * Low-level BAR0/BAR2 register access
  * ========================================================================== */
@@ -2909,8 +2944,50 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
                     status, responseLength);
             return NT_SUCCESS(status) ? STATUS_DEVICE_DATA_ERROR : status;
         }
-        /* The firmware/OTP address is the PERMANENT identity; never rewritten
-         * by a per-port reset. */
+        /*
+         * Prefer the exact-machine ADT address over firmware's cur_etheraddr.
+         * On Apple hardware the signed board NVRAM has no macaddr= record, so
+         * cur_etheraddr is a new locally-administered fallback on every load.
+         */
+        context->ProvisionedMacValid =
+            AppleBcmWifiReadProvisionedMac(context->ProvisionedMac);
+        if (context->ProvisionedMacValid &&
+            !RtlEqualMemory(address, context->ProvisionedMac, 6)) {
+            struct apple_bcm_wifi_iovar_op setOp;
+            UCHAR readback[6];
+            UCHAR getReq[sizeof(kCurEtherAddr) + 6];
+            uint16_t rlen = 0;
+            NTSTATUS setStatus;
+            NTSTATUS getStatus;
+
+            RtlZeroMemory(&setOp, sizeof(setOp));
+            BuildSetMacAddressOp(&setOp, context->ProvisionedMac);
+            setStatus = AppleBcmWifiHwRunIovarOps(context, &setOp, 1);
+            RtlZeroMemory(getReq, sizeof(getReq));
+            RtlCopyMemory(getReq, kCurEtherAddr, sizeof(kCurEtherAddr));
+            RtlZeroMemory(readback, sizeof(readback));
+            getStatus = AppleBcmWifiHwIoctl(
+                context, APPLE_BCM_WIFI_C_GET_VAR, getReq,
+                (uint16_t)sizeof(getReq), readback, (uint16_t)sizeof(readback),
+                &rlen);
+            if (!NT_SUCCESS(setStatus) || !NT_SUCCESS(getStatus) ||
+                rlen < sizeof(readback) ||
+                !RtlEqualMemory(readback, context->ProvisionedMac, 6)) {
+                WIFI_LOG(DPFLTR_ERROR_LEVEL,
+                         "cannot apply provisioned ADT MAC "
+                         "%02x:%02x:%02x:%02x:%02x:%02x "
+                         "(set=0x%08lx get=0x%08lx len=%u)\n",
+                         context->ProvisionedMac[0], context->ProvisionedMac[1],
+                         context->ProvisionedMac[2], context->ProvisionedMac[3],
+                         context->ProvisionedMac[4], context->ProvisionedMac[5],
+                         (ULONG)setStatus, (ULONG)getStatus, rlen);
+                return STATUS_DEVICE_DATA_ERROR;
+            }
+            RtlCopyMemory(address, readback, sizeof(address));
+        }
+
+        /* The provisioned/firmware address is the PERMANENT identity; never
+         * rewritten by a per-port reset. */
         RtlCopyMemory(context->PermanentMac, address,
                       sizeof(context->PermanentMac));
         context->PermanentMacValid = TRUE;
@@ -2927,7 +3004,8 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
          * later on its own OID. Failure falls back to the permanent MAC.
          */
         RtlCopyMemory(context->MacAddress, address, sizeof(context->MacAddress));
-        if (context->AdapterConfiguredMacValid &&
+        if (!context->ProvisionedMacValid &&
+            context->AdapterConfiguredMacValid &&
             !RtlEqualMemory(context->AdapterConfiguredMac, address, 6)) {
             struct apple_bcm_wifi_iovar_op setOp;
             UCHAR readback[6];

@@ -4752,6 +4752,13 @@ WdiHandleSetAdapterConfiguration(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
 
     if (haveMac && WdiMacIsValidUnicast(mac)) {
+        if (Context->ProvisionedMacValid &&
+            !RtlEqualMemory(mac, Context->ProvisionedMac, 6)) {
+            WDI_LOG(DPFLTR_INFO_LEVEL,
+                    "SET_ADAPTER_CONFIGURATION MAC ignored because the "
+                    "platform provisioned an exact ADT address\n");
+            RtlCopyMemory(mac, Context->ProvisionedMac, 6);
+        }
         RtlCopyMemory(Context->AdapterConfiguredMac, mac, 6);
         Context->AdapterConfiguredMacValid = TRUE;
         WDI_LOG(DPFLTR_INFO_LEVEL,

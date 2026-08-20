@@ -52,10 +52,15 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3920u,
-          "the v73 record appends the Native-Wi-Fi frame receipt at 3872");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 73u,
-          "the record version is 73");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3976u,
+          "the v74 record appends TX-status/DHCP correlation at 3920");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 74u,
+          "the record version is 74");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   tx_status_total) == 3920u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       dhcp_tx_last_status) == 3968u,
+          "the v74 TX-status/DHCP receipt appends at 3920");
     CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                    native_wifi_frame_mode) == 3872u &&
               offsetof(struct apple_bcm_wifi_start_telemetry_v1,
@@ -1513,7 +1518,7 @@ TestRecordRoundTripsThroughBytes(void)
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 3920u, "size decodes at +24 as 3920");
+    CHECK(LoadLe32(&bytes[24]) == 3976u, "size decodes at +24 as 3976");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");

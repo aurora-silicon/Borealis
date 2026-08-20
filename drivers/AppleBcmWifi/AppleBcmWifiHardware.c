@@ -9190,8 +9190,28 @@ AppleBcmWifiHandleTxStatus(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 {
     const APPLE_BCM_WIFI_TX_STATUS *status =
         (const APPLE_BCM_WIFI_TX_STATUS *)Item;
+    struct apple_bcm_wifi_start_telemetry_v1 *telemetry =
+        &Context->StartTelemetry;
+    ULONG requestId = status->Header.RequestId;
 
-    UNREFERENCED_PARAMETER(Context);
+    telemetry->tx_status_total++;
+    telemetry->tx_status_last_request_id = requestId;
+    telemetry->tx_status_last_completion = status->Completion.Status;
+    telemetry->tx_status_last_flow_ring = status->Completion.FlowRingId;
+    telemetry->tx_status_last_value = status->TxStatus;
+    telemetry->tx_status_last_metadata_len = status->MetadataLength;
+    if (status->Completion.Status != 0)
+        telemetry->tx_status_completion_errors++;
+    if (status->TxStatus != 0)
+        telemetry->tx_status_nonzero++;
+    if (requestId < APPLE_BCM_WIFI_TX_BUFFER_COUNT &&
+        Context->Hardware.TxBufferIsDhcp[requestId] != 0) {
+        Context->Hardware.TxBufferIsDhcp[requestId] = 0;
+        telemetry->dhcp_tx_completed++;
+        telemetry->dhcp_tx_last_request_id = requestId;
+        telemetry->dhcp_tx_last_completion = status->Completion.Status;
+        telemetry->dhcp_tx_last_status = status->TxStatus;
+    }
     if (status->Completion.Status != 0) {
         HW_LOG(DPFLTR_INFO_LEVEL,
                "TX status for request %lu reports firmware status %u\n",
@@ -11123,6 +11143,7 @@ AppleBcmWifiHwTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     ULONG bufferIndex;
     PUCHAR bounce;
     uint64_t bounceIova;
+    BOOLEAN isDhcp = FALSE;
 
     /* v59 EAPOL datapath trace: record every frame the OS hands us, its DA and
      * ethertype, and whether it is EAPOL (0x888E) -- BEFORE the flow-ring/length
@@ -11145,7 +11166,24 @@ AppleBcmWifiHwTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     if (FrameLength < 14 || FrameLength > APPLE_BCM_WIFI_TX_BUFFER_SIZE)
         return FALSE;
 
+    /* IPv4/UDP DHCP Discover or Request: correlate the exact msgbuf request
+     * id with its firmware TX_STATUS rather than inferring success from the
+     * host-side ring write. The bounds also cover variable IPv4 IHL. */
+    if (FrameLength >= 14u + 20u + 8u && Frame[12] == 0x08u &&
+        Frame[13] == 0x00u && (Frame[14] >> 4) == 4u) {
+        ULONG ipHeaderLength = (ULONG)(Frame[14] & 0x0fu) * 4u;
+
+        if (ipHeaderLength >= 20u &&
+            FrameLength >= 14u + ipHeaderLength + 8u && Frame[23] == 17u) {
+            const UCHAR *udp = Frame + 14u + ipHeaderLength;
+
+            isDhcp = udp[0] == 0x00u && udp[1] == 0x44u &&
+                     udp[2] == 0x00u && udp[3] == 0x43u;
+        }
+    }
+
     bufferIndex = hw->TxNextBuffer % APPLE_BCM_WIFI_TX_BUFFER_COUNT;
+    hw->TxBufferIsDhcp[bufferIndex] = 0;
     bounce = hw->TxPoolVirtual +
              (SIZE_T)bufferIndex * APPLE_BCM_WIFI_TX_BUFFER_SIZE;
     bounceIova = hw->TxPoolIova +
@@ -11192,6 +11230,11 @@ AppleBcmWifiHwTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                                 sizeof(post)))
         return FALSE;
 
+    if (isDhcp) {
+        hw->TxBufferIsDhcp[bufferIndex] = 1;
+        Context->StartTelemetry.dhcp_tx_submitted++;
+        Context->StartTelemetry.dhcp_tx_last_request_id = bufferIndex;
+    }
     hw->TxNextBuffer++;
     return TRUE;
 }

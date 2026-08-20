@@ -1447,6 +1447,7 @@ typedef struct _APPLE_BCM_WIFI_HARDWARE {
 
     /* Bounce-pool free lists, index-based so no pointer chasing at DISPATCH. */
     ULONG TxNextBuffer;
+    uint8_t TxBufferIsDhcp[APPLE_BCM_WIFI_TX_BUFFER_COUNT];
     ULONG RxPostedCount;
     ULONG EventPostedCount;
 

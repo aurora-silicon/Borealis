@@ -2774,7 +2774,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/20/2026,0.144.0.0
+DriverVer = 08/20/2026,0.146.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

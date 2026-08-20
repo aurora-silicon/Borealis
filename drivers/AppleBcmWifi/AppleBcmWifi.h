@@ -320,6 +320,14 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     BOOLEAN MacAddressValid;
     UCHAR PermanentMac[6];
     BOOLEAN PermanentMacValid;
+    /*
+     * Exact-machine address provisioned from Apple's ADT by the deployment
+     * tooling. The Apple BCM4388 NVRAM board file intentionally carries no
+     * macaddr= record; without this value firmware invents a new locally
+     * administered address on each load.
+     */
+    UCHAR ProvisionedMac[6];
+    BOOLEAN ProvisionedMacValid;
     UCHAR AdapterConfiguredMac[6];
     BOOLEAN AdapterConfiguredMacValid;
 
