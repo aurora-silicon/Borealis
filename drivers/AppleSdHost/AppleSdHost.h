@@ -18,7 +18,7 @@
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x00070000u /* 0.7.0.0 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x000D0000u /* 0.13.0.0 */
 
 /* The service key this driver publishes telemetry under.  A miniport has no
  * PDO handle of its own, so unlike the AppleSdhc filter there is no
@@ -64,6 +64,7 @@ typedef struct _APPLE_SDHOST_SLOT {
      * timer -- not the ISR -- is what finishes every request. */
     KTIMER PollTimer;
     KDPC PollDpc;
+    EX_RUNDOWN_REF DpcRundown;
     ULONG PollIntervalMs;
     BOOLEAN PollArmed;
 

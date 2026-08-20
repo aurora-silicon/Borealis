@@ -52,10 +52,15 @@ struct sim {
     unsigned reset_clears_after;
     unsigned reset_polls;
     int reset_pending;
+    uint8_t reset_mask;
     /* Clock emulation: INTERNAL_STABLE appears after this many polls.  Armed
      * by the write that enables the internal clock. */
     unsigned clock_stable_after;
     unsigned clock_polls;
+    unsigned clock_stable_events;
+    unsigned clock_fail_after_events;
+    uint16_t clock_writes[8];
+    unsigned clock_write_count;
     int clock_pending;
 };
 
@@ -98,14 +103,21 @@ static uint32_t sim_read32(void *context, uint32_t offset)
             s->reset_polls += 1u;
             if (s->reset_polls >= s->reset_clears_after) {
                 s->bytes[NTASI_SDHOST_REG_SOFTWARE_RESET] = 0u;
+                if ((s->reset_mask & NTASI_SDHOST_RESET_ALL) != 0u) {
+                    s->bytes[NTASI_SDHOST_REG_HOST_CONTROL2] = 0u;
+                    s->bytes[NTASI_SDHOST_REG_HOST_CONTROL2 + 1u] = 0u;
+                }
                 s->reset_pending = 0;
             }
         }
         if (s->clock_pending) {
             s->clock_polls += 1u;
-            if (s->clock_polls >= s->clock_stable_after) {
+            if ((s->clock_fail_after_events == 0u ||
+                 s->clock_stable_events < s->clock_fail_after_events) &&
+                s->clock_polls >= s->clock_stable_after) {
                 s->bytes[NTASI_SDHOST_REG_CLOCK_CONTROL] |=
                     NTASI_SDHOST_CLOCK_INTERNAL_STABLE;
+                s->clock_stable_events += 1u;
                 s->clock_pending = 0;
             }
         }
@@ -131,10 +143,19 @@ static void sim_write16(void *context, uint32_t offset, uint16_t value)
     s->writes16 += 1u;
     s->bytes[offset] = (uint8_t)(value & 0xFFu);
     s->bytes[offset + 1u] = (uint8_t)((value >> 8) & 0xFFu);
-    if (offset == NTASI_SDHOST_REG_CLOCK_CONTROL &&
-        (value & NTASI_SDHOST_CLOCK_INTERNAL_ENABLE) != 0u) {
-        s->clock_pending = 1;
-        s->clock_polls = 0u;
+    if (offset == NTASI_SDHOST_REG_CLOCK_CONTROL) {
+        if (s->clock_write_count <
+            (unsigned)(sizeof(s->clock_writes) / sizeof(s->clock_writes[0]))) {
+            s->clock_writes[s->clock_write_count] = value;
+        }
+        s->clock_write_count += 1u;
+        if ((value & NTASI_SDHOST_CLOCK_INTERNAL_ENABLE) != 0u &&
+            (value & NTASI_SDHOST_CLOCK_SD_ENABLE) == 0u) {
+            s->bytes[NTASI_SDHOST_REG_CLOCK_CONTROL] &=
+                (uint8_t)~NTASI_SDHOST_CLOCK_INTERNAL_STABLE;
+            s->clock_pending = 1;
+            s->clock_polls = 0u;
+        }
     }
 }
 
@@ -147,6 +168,7 @@ static void sim_write8(void *context, uint32_t offset, uint8_t value)
     if (offset == NTASI_SDHOST_REG_SOFTWARE_RESET && value != 0u) {
         s->reset_pending = 1;
         s->reset_polls = 0u;
+        s->reset_mask = value;
     }
 }
 
@@ -282,6 +304,29 @@ static void test_gl9755_power_sequence(void)
           "a missing sequence output is refused");
 }
 
+static void test_gl9755_bus_power_event_mask(void)
+{
+    struct sim s;
+    struct ntasi_sdhost_bus bus;
+    const uint32_t initial = 0xA5DAFFFFu;
+
+    sim_init(&s, &bus);
+    sim_store32(&s, NTASI_SDHOST_REG_INT_STATUS_ENABLE, initial);
+
+    ntasi_sdhost_set_bus_power_event(&bus, false);
+    check(sim_load32(&s, NTASI_SDHOST_REG_INT_STATUS_ENABLE) ==
+              (initial & ~NTASI_SDHOST_ERR_CURRENT_LIMIT),
+          "power transition masks only the bus-power event");
+
+    ntasi_sdhost_set_bus_power_event(&bus, true);
+    check(sim_load32(&s, NTASI_SDHOST_REG_INT_STATUS_ENABLE) == initial,
+          "completed power transition restores the bus-power event");
+    check(s.reads32 == 2u && s.writes32 == 2u,
+          "power-event toggles use one dword read and write each");
+    check(s.reads_subword == 0u,
+          "power-event toggles never issue native sub-word reads");
+}
+
 static void test_sdport_optional_controls(void)
 {
     struct sim s;
@@ -333,7 +378,7 @@ static void test_reset_completes_through_the_dword_path(void)
           "reset took the modelled number of polls");
     check(s.writes8 == 1u, "the reset mask was written once, as a byte");
     check(s.writes16 == 2u,
-          "full reset enabled the internal clock and v4 mode first");
+          "full reset started the clock and restored v4 mode");
     check(s.reads_subword == 0u, "reset polled without a sub-word read");
     check((sim_load32(&s, NTASI_SDHOST_REG_CLOCK_CONTROL) & 0xFFFFu) ==
               (NTASI_SDHOST_CLOCK_INTERNAL_ENABLE |
@@ -343,7 +388,7 @@ static void test_reset_completes_through_the_dword_path(void)
               sim_load32(&s, NTASI_SDHOST_REG_AUTO_CMD_ERROR),
               NTASI_SDHOST_REG_HOST_CONTROL2) ==
               NTASI_SDHOST_CTRL2_V4_MODE,
-          "v4 mode was enabled before reset");
+          "v4 mode was restored after reset cleared HOST_CONTROL2");
 }
 
 static void test_reset_on_a_dead_aperture_is_not_a_stuck_bit(void)
@@ -411,6 +456,83 @@ static void test_clock_settles(void)
     check(ntasi_sdhost_wait_clock(&bus, &iterations) == NtasiSdhostPollSettled,
           "clock settles");
     check(iterations >= 5u, "clock settle took the modelled polls");
+}
+
+static void test_v4_clock_waits_for_pll_before_card_clock(void)
+{
+    struct sim s;
+    struct ntasi_sdhost_bus bus;
+    uint32_t iterations = 0u;
+    enum ntasi_sdhost_poll result;
+
+    sim_init(&s, &bus);
+    s.clock_stable_after = 3u;
+
+    result = ntasi_sdhost_start_clock(
+        &bus, (uint16_t)(NTASI_SDHOST_CLOCK_INTERNAL_ENABLE | 0x0100u),
+        true, &iterations);
+
+    check(result == NtasiSdhostPollSettled, "v4 clock settled");
+    check(s.clock_write_count == 3u,
+          "v4 clock used internal, PLL, and card-clock stages");
+    check((s.clock_writes[0] & (NTASI_SDHOST_CLOCK_PLL_ENABLE |
+                                NTASI_SDHOST_CLOCK_SD_ENABLE)) == 0u,
+          "initial stage exposed neither PLL nor card clock");
+    check((s.clock_writes[1] & NTASI_SDHOST_CLOCK_PLL_ENABLE) != 0u &&
+          (s.clock_writes[1] & NTASI_SDHOST_CLOCK_SD_ENABLE) == 0u,
+          "PLL stage preceded card-clock enable");
+    check((s.clock_writes[2] & (NTASI_SDHOST_CLOCK_PLL_ENABLE |
+                                NTASI_SDHOST_CLOCK_SD_ENABLE)) ==
+              (NTASI_SDHOST_CLOCK_PLL_ENABLE |
+               NTASI_SDHOST_CLOCK_SD_ENABLE),
+          "card clock was enabled only with the PLL running");
+    check(s.clock_stable_events == 2u && iterations == 6u,
+          "internal clock and PLL each completed an independent stable wait");
+    check(s.reads_subword == 0u,
+          "v4 clock sequencing used only dword-synthesised reads");
+}
+
+static void test_pre_v4_clock_skips_pll_stage(void)
+{
+    struct sim s;
+    struct ntasi_sdhost_bus bus;
+    uint32_t iterations = 0u;
+
+    sim_init(&s, &bus);
+    s.clock_stable_after = 2u;
+
+    check(ntasi_sdhost_start_clock(&bus, NTASI_SDHOST_CLOCK_INTERNAL_ENABLE,
+                                   false, &iterations) ==
+              NtasiSdhostPollSettled,
+          "pre-v4 clock settled");
+    check(s.clock_write_count == 2u,
+          "pre-v4 clock used only internal and card-clock stages");
+    check((s.clock_writes[1] & NTASI_SDHOST_CLOCK_PLL_ENABLE) == 0u,
+          "pre-v4 clock did not invent a PLL stage");
+    check(s.clock_stable_events == 1u && iterations == 2u,
+          "pre-v4 clock waited for stability once");
+}
+
+static void test_v4_pll_timeout_never_exposes_card_clock(void)
+{
+    struct sim s;
+    struct ntasi_sdhost_bus bus;
+    uint32_t iterations = 0u;
+
+    sim_init(&s, &bus);
+    s.clock_fail_after_events = 1u;
+
+    check(ntasi_sdhost_start_clock(&bus, NTASI_SDHOST_CLOCK_INTERNAL_ENABLE,
+                                   true, &iterations) ==
+              NtasiSdhostPollTimedOut,
+          "a v4 PLL that never stabilises times out");
+    check(s.clock_write_count == 2u,
+          "PLL timeout stopped before the card-clock stage");
+    check((s.clock_writes[0] & NTASI_SDHOST_CLOCK_SD_ENABLE) == 0u &&
+          (s.clock_writes[1] & NTASI_SDHOST_CLOCK_SD_ENABLE) == 0u,
+          "an unstable PLL never reached the card");
+    check(iterations == 1u + NTASI_SDHOST_CLOCK_POLL_LIMIT,
+          "PLL timeout retained both stages' bounded poll count");
 }
 
 /* ------------------------------------------------------------------------ */
@@ -815,11 +937,15 @@ int main(void)
     test_reads_are_always_dword_wide();
     test_hostile_device_would_have_been_wrong();
     test_gl9755_power_sequence();
+    test_gl9755_bus_power_event_mask();
     test_sdport_optional_controls();
     test_reset_completes_through_the_dword_path();
     test_reset_on_a_dead_aperture_is_not_a_stuck_bit();
     test_every_poll_is_bounded();
     test_clock_settles();
+    test_v4_clock_waits_for_pll_before_card_clock();
+    test_pre_v4_clock_skips_pll_stage();
+    test_v4_pll_timeout_never_exposes_card_clock();
     test_capabilities_decode();
     test_all_ones_capabilities_are_refused();
     test_clock_divider_never_exceeds_target();

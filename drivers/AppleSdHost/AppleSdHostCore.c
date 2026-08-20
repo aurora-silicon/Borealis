@@ -95,6 +95,21 @@ bool ntasi_sdhost_gl9755_power_sequence(
     return true;
 }
 
+void ntasi_sdhost_set_bus_power_event(const struct ntasi_sdhost_bus *bus,
+                                      bool enabled)
+{
+    uint32_t status_enable = ntasi_sdhost_read32(
+        bus, NTASI_SDHOST_REG_INT_STATUS_ENABLE);
+
+    if (enabled) {
+        status_enable |= NTASI_SDHOST_ERR_CURRENT_LIMIT;
+    } else {
+        status_enable &= ~NTASI_SDHOST_ERR_CURRENT_LIMIT;
+    }
+    ntasi_sdhost_write32(bus, NTASI_SDHOST_REG_INT_STATUS_ENABLE,
+                         status_enable);
+}
+
 void ntasi_sdhost_set_preset_value(const struct ntasi_sdhost_bus *bus,
                                    bool enabled)
 {
@@ -500,8 +515,6 @@ enum ntasi_sdhost_poll ntasi_sdhost_reset(const struct ntasi_sdhost_bus *bus,
         if (clock != NtasiSdhostPollSettled) {
             return clock;
         }
-        ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_HOST_CONTROL2,
-                             NTASI_SDHOST_CTRL2_V4_MODE);
         if (iterations != NULL) {
             *iterations = 0u;
         }
@@ -535,6 +548,17 @@ enum ntasi_sdhost_poll ntasi_sdhost_reset(const struct ntasi_sdhost_bus *bus,
         }
 
         if ((state & mask) == 0u) {
+            if ((mask & NTASI_SDHOST_RESET_ALL) != 0u) {
+                uint16_t control2 = ntasi_sdhost_read16(
+                    bus, NTASI_SDHOST_REG_HOST_CONTROL2);
+
+                if (control2 == 0xFFFFu) {
+                    return NtasiSdhostPollAllOnes;
+                }
+                ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_HOST_CONTROL2,
+                                     (uint16_t)(control2 |
+                                                NTASI_SDHOST_CTRL2_V4_MODE));
+            }
             return NtasiSdhostPollSettled;
         }
 
@@ -625,6 +649,75 @@ enum ntasi_sdhost_poll ntasi_sdhost_wait_clock(const struct ntasi_sdhost_bus *bu
     }
 
     return saw_real_read ? NtasiSdhostPollTimedOut : NtasiSdhostPollAllOnes;
+}
+
+enum ntasi_sdhost_poll ntasi_sdhost_start_clock(const struct ntasi_sdhost_bus *bus,
+                                                uint16_t control,
+                                                bool v4_mode,
+                                                uint32_t *iterations)
+{
+    enum ntasi_sdhost_poll result;
+    uint32_t stage_iterations = 0u;
+    uint32_t total_iterations = 0u;
+
+    if (iterations != NULL) {
+        *iterations = 0u;
+    }
+    if (bus == NULL) {
+        return NtasiSdhostPollNotAttempted;
+    }
+
+    control &= (uint16_t)~(NTASI_SDHOST_CLOCK_INTERNAL_STABLE |
+                           NTASI_SDHOST_CLOCK_SD_ENABLE |
+                           NTASI_SDHOST_CLOCK_PLL_ENABLE);
+    control |= NTASI_SDHOST_CLOCK_INTERNAL_ENABLE;
+    ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_CLOCK_CONTROL, control);
+
+    result = ntasi_sdhost_wait_clock(bus, &stage_iterations);
+    total_iterations += stage_iterations;
+    if (result != NtasiSdhostPollSettled) {
+        if (iterations != NULL) {
+            *iterations = total_iterations;
+        }
+        return result;
+    }
+
+    if (v4_mode) {
+        control = ntasi_sdhost_read16(bus, NTASI_SDHOST_REG_CLOCK_CONTROL);
+        if (control == 0xFFFFu) {
+            if (iterations != NULL) {
+                *iterations = total_iterations;
+            }
+            return NtasiSdhostPollAllOnes;
+        }
+        control |= NTASI_SDHOST_CLOCK_PLL_ENABLE;
+        control &= (uint16_t)~NTASI_SDHOST_CLOCK_INTERNAL_STABLE;
+        ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_CLOCK_CONTROL, control);
+
+        result = ntasi_sdhost_wait_clock(bus, &stage_iterations);
+        total_iterations += stage_iterations;
+        if (result != NtasiSdhostPollSettled) {
+            if (iterations != NULL) {
+                *iterations = total_iterations;
+            }
+            return result;
+        }
+    }
+
+    control = ntasi_sdhost_read16(bus, NTASI_SDHOST_REG_CLOCK_CONTROL);
+    if (control == 0xFFFFu) {
+        if (iterations != NULL) {
+            *iterations = total_iterations;
+        }
+        return NtasiSdhostPollAllOnes;
+    }
+    control |= NTASI_SDHOST_CLOCK_SD_ENABLE;
+    ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_CLOCK_CONTROL, control);
+
+    if (iterations != NULL) {
+        *iterations = total_iterations;
+    }
+    return NtasiSdhostPollSettled;
 }
 
 /* ------------------------------------------------------------------------ */

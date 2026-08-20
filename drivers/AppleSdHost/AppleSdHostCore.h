@@ -115,6 +115,7 @@
 #define NTASI_SDHOST_CLOCK_INTERNAL_ENABLE    0x0001u
 #define NTASI_SDHOST_CLOCK_INTERNAL_STABLE    0x0002u
 #define NTASI_SDHOST_CLOCK_SD_ENABLE          0x0004u
+#define NTASI_SDHOST_CLOCK_PLL_ENABLE         0x0008u
 #define NTASI_SDHOST_CLOCK_GENERATOR_PROGRAM  0x0020u
 
 /* HOST_CONTROL2 (0x3E) */
@@ -212,6 +213,7 @@
 
 /* The GL9755 reports SDHCI 4.20, whose spec-version field reads 5. */
 #define NTASI_SDHOST_SPEC_VERSION_300         2u
+#define NTASI_SDHOST_SPEC_VERSION_410         4u
 #define NTASI_SDHOST_SPEC_VERSION_420         5u
 
 /* ------------------------------------------------------------------------ */
@@ -265,6 +267,12 @@ bool ntasi_sdhost_gl9755_power_sequence(
     uint8_t voltage,
     struct ntasi_sdhost_power_sequence *sequence);
 
+/* GL9755 raises a transient bus-power fault while its main and VDD2 rails are
+ * sequenced. Linux masks that status source around the transition; do the same
+ * without disturbing any other status-enable bit. */
+void ntasi_sdhost_set_bus_power_event(const struct ntasi_sdhost_bus *bus,
+                                      bool enabled);
+
 /* SDPORT can request either operation even when no high-speed mode or SDIO
  * interrupt is active.  They are ordinary SDHCI read-modify-write controls;
  * keeping them here makes the GL9755 dword-only read rule testable. */
@@ -312,8 +320,8 @@ bool ntasi_sdhost_decode_caps(uint32_t capabilities,
 /* Computes the CLOCK_CONTROL divider field for `target_khz` given a base
  * clock, using the 10-bit divided-clock mode when the controller reports
  * spec version 3.00 or later and the 8-bit mode otherwise.  Returns the
- * CLOCK_CONTROL value with INTERNAL_ENABLE set and SD_ENABLE clear; the
- * caller is expected to poll INTERNAL_STABLE and then set SD_ENABLE.
+ * CLOCK_CONTROL value with INTERNAL_ENABLE set and SD_ENABLE clear; pass it
+ * to ntasi_sdhost_start_clock() to perform the required stability waits.
  * `actual_khz` receives the frequency the divider really produces, which is
  * always <= target. */
 uint16_t ntasi_sdhost_clock_control(uint32_t base_clock_khz,
@@ -418,8 +426,9 @@ enum ntasi_sdhost_poll {
     NtasiSdhostPollAllOnes = 3
 };
 
-/* A full GL9755 reset first starts the internal clock and enables SDHCI v4
- * mode. Then writes `mask` into SOFTWARE_RESET and polls it back to zero.
+/* A full GL9755 reset first starts the internal clock, writes `mask` into
+ * SOFTWARE_RESET, polls it back to zero, then restores SDHCI v4 mode because
+ * RESET_ALL clears HOST_CONTROL2.
  * Returns
  * NtasiSdhostPollAllOnes when every read of the 0x2C dword is 0xFFFFFFFF,
  * which is the signature of an aperture that is not decoding -- distinct from
@@ -438,6 +447,14 @@ enum ntasi_sdhost_poll ntasi_sdhost_wait_state(const struct ntasi_sdhost_bus *bu
 /* Polls CLOCK_CONTROL for INTERNAL_STABLE. */
 enum ntasi_sdhost_poll ntasi_sdhost_wait_clock(const struct ntasi_sdhost_bus *bus,
                                                uint32_t *iterations);
+
+/* Starts a computed SD clock. SDHCI 4.10+ v4 mode requires a second stability
+ * wait after PLL_ENABLE; the card clock is exposed only after both waits pass.
+ * `iterations` receives the total polls across both stages. */
+enum ntasi_sdhost_poll ntasi_sdhost_start_clock(const struct ntasi_sdhost_bus *bus,
+                                                uint16_t control,
+                                                bool v4_mode,
+                                                uint32_t *iterations);
 
 /* ------------------------------------------------------------------------ */
 /* Telemetry                                                                 */

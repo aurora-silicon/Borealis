@@ -31,6 +31,36 @@ else
     echo "apple-sdhost: SKIP sanitizer pass (no clang)"
 fi
 
+# PnP cleanup must wait only for this driver's poll DPC.  A global DPC flush
+# can block an SD restart behind an unrelated high-rate device indefinitely.
+if rg -q 'KeFlushQueuedDpcs[[:space:]]*\(' "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost cleanup globally flushes DPCs" >&2
+    exit 1
+fi
+for api in ExInitializeRundownProtection ExAcquireRundownProtection \
+           ExReleaseRundownProtection ExWaitForRundownProtectionRelease; do
+    if ! rg -q "$api" "$driver_dir/AppleSdHost.c"; then
+        echo "FAIL: AppleSdHost poll rundown is missing $api" >&2
+        exit 1
+    fi
+done
+if [ "$(rg -c 'ExAcquireRundownProtection' "$driver_dir/AppleSdHost.c")" -ne 2 ] ||
+   [ "$(rg -c 'ExReleaseRundownProtection' "$driver_dir/AppleSdHost.c")" -ne 2 ]; then
+    echo "FAIL: AppleSdHost does not protect both miniport DPC paths" >&2
+    exit 1
+fi
+echo "AppleSdHost: both DPC paths use per-slot rundown"
+
+# Driver Type B is advertised and therefore must be accepted. It is the SD
+# default and needs no register write, but refusing it makes sdport's child
+# fail START after card enumeration.
+if ! rg -Uq '(?s)case SdSetDriverType:.*SdDriverTypeB.*STATUS_SUCCESS' \
+    "$driver_dir/AppleSdHost.c"; then
+    echo "FAIL: AppleSdHost advertises Driver Type B but does not accept it" >&2
+    exit 1
+fi
+echo "AppleSdHost: advertised Driver Type B is accepted"
+
 # The access-width contract against the built ARM64 image, when one exists.
 # This is the check that cannot be satisfied by source-level convention alone.
 image="${APPLE_SDHOST_IMAGE:-$(dirname "$driver_dir")/../build/apple-sdhost/AppleSdHost.sys}"

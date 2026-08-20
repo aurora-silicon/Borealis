@@ -17,7 +17,7 @@ Signature = "$WINDOWS NT$"
 Class = SDHost
 ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
 Provider = %ProviderName%
-DriverVer = 08/20/2026,0.7.0.0
+DriverVer = 08/20/2026,0.13.0.0
 CatalogFile = AppleSdHost.cat
 PnpLockdown = 1
 

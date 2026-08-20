@@ -674,6 +674,9 @@ static VOID AppleSdHostPollRoutine(_In_ PKDPC Dpc,
     if (slot == NULL) {
         return;
     }
+    if (!ExAcquireRundownProtection(&slot->DpcRundown)) {
+        return;
+    }
 
     KeAcquireSpinLockAtDpcLevel(&slot->Lock);
     AppleSdHostDrain(slot, &events, &errors, &cardChange);
@@ -683,6 +686,7 @@ static VOID AppleSdHostPollRoutine(_In_ PKDPC Dpc,
     if (completed != NULL) {
         SdPortCompleteRequest(completed, status);
     }
+    ExReleaseRundownProtection(&slot->DpcRundown);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -760,6 +764,7 @@ static NTSTATUS AppleSdHostSlotInitialize(PVOID PrivateExtension,
     KeInitializeSpinLock(&slot->Lock);
     KeInitializeTimerEx(&slot->PollTimer, SynchronizationTimer);
     KeInitializeDpc(&slot->PollDpc, AppleSdHostPollRoutine, slot);
+    ExInitializeRundownProtection(&slot->DpcRundown);
 
     AppleSdHostBindBus(slot);
     ntasi_sdhost_telemetry_init(&slot->Telemetry, APPLE_SDHOST_DRIVER_REVISION);
@@ -876,6 +881,9 @@ static VOID AppleSdHostGetSlotCapabilities(PVOID PrivateExtension,
      * advertise only the ordinary 25 MHz mode until that path exists. */
     Capabilities->Supported.HighSpeed = 0;
     Capabilities->Supported.BusWidth8Bit = 0;
+    /* Type B is the mandatory/default SD drive strength. It has no selector
+     * bit to program, but SDPORT still requires the capability to be stated. */
+    Capabilities->Supported.DriverTypeB = 1;
     Capabilities->Supported.Voltage33V = slot->Caps.voltage_33 ? 1u : 0u;
     Capabilities->Supported.Voltage30V = slot->Caps.voltage_30 ? 1u : 0u;
 
@@ -923,9 +931,10 @@ static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
-    ntasi_sdhost_write16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL, control);
-
-    settled = ntasi_sdhost_wait_clock(&Slot->Bus, &iterations);
+    settled = ntasi_sdhost_start_clock(
+        &Slot->Bus, control,
+        Slot->Caps.spec_version >= NTASI_SDHOST_SPEC_VERSION_410,
+        &iterations);
     ntasi_sdhost_telemetry_set_u32(&Slot->Telemetry, NTASI_SDHOST_SAMPLED_CLOCK_SETTLE,
                                    &Slot->Telemetry.clock_result, (uint32_t)settled);
     Slot->Telemetry.clock_iterations = iterations;
@@ -933,9 +942,6 @@ static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
     if (settled != NtasiSdhostPollSettled) {
         return STATUS_DEVICE_NOT_READY;
     }
-
-    control |= NTASI_SDHOST_CLOCK_SD_ENABLE;
-    ntasi_sdhost_write16(&Slot->Bus, NTASI_SDHOST_REG_CLOCK_CONTROL, control);
 
     Slot->CurrentClockKhz = actual;
     return STATUS_SUCCESS;
@@ -979,10 +985,16 @@ static NTSTATUS AppleSdHostApplyPower(PAPPLE_SDHOST_SLOT Slot,
                                      NTASI_SDHOST_REG_POWER_CONTROL);
         if (current == 0xFFu)
             return STATUS_DEVICE_NOT_CONNECTED;
-        if (current == sequence.both_rails)
+        if (current == sequence.both_rails) {
+            ntasi_sdhost_set_bus_power_event(&Slot->Bus, true);
             return STATUS_SUCCESS;
+        }
     }
 
+    /* GL9755 deliberately transitions through an intermediate single-rail
+     * state. Its bus-power detector must not turn that transition into an SD
+     * request error; this brackets the sequence exactly like Linux gl9755. */
+    ntasi_sdhost_set_bus_power_event(&Slot->Bus, false);
     status = AppleSdHostWritePowerControl(Slot, 0u);
     if (!NT_SUCCESS(status) || !On)
         return status;
@@ -994,8 +1006,10 @@ static NTSTATUS AppleSdHostApplyPower(PAPPLE_SDHOST_SLOT Slot,
     ntasi_sdhost_stall(&Slot->Bus, 5000u);
 
     status = AppleSdHostWritePowerControl(Slot, sequence.both_rails);
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
         ntasi_sdhost_stall(&Slot->Bus, 5000u);
+        ntasi_sdhost_set_bus_power_event(&Slot->Bus, true);
+    }
     return status;
 }
 
@@ -1152,8 +1166,14 @@ static NTSTATUS AppleSdHostIssueBusOperation(PVOID PrivateExtension,
         }
         return STATUS_NOT_SUPPORTED;
 
-    case SdSetDriveStrength:
     case SdSetDriverType:
+        /* Type B is the SD default and has no selector bit. We advertise it,
+         * so selecting it must succeed even though no register write occurs. */
+        return BusOperation->Parameters.DriverType == SdDriverTypeB
+                   ? STATUS_SUCCESS
+                   : STATUS_NOT_SUPPORTED;
+
+    case SdSetDriveStrength:
         return STATUS_NOT_SUPPORTED;
 
     case SdSetPresetValue:
@@ -1414,6 +1434,9 @@ static VOID AppleSdHostRequestDpc(PVOID PrivateExtension,
     if (slot == NULL || Request == NULL) {
         return;
     }
+    if (!ExAcquireRundownProtection(&slot->DpcRundown)) {
+        return;
+    }
 
     KeAcquireSpinLockAtDpcLevel(&slot->Lock);
     if (slot->CurrentRequest == Request) {
@@ -1426,6 +1449,7 @@ static VOID AppleSdHostRequestDpc(PVOID PrivateExtension,
     if (completed != NULL) {
         SdPortCompleteRequest(completed, status);
     }
+    ExReleaseRundownProtection(&slot->DpcRundown);
 }
 
 _Use_decl_annotations_
@@ -1527,16 +1551,17 @@ static VOID AppleSdHostCleanup(PSD_MINIPORT Miniport)
             continue;
         }
 
-        /* Stop the poll timer and make sure its DPC has drained before the
-         * extension goes away.  KeFlushQueuedDpcs must run at PASSIVE_LEVEL. */
+        /* Stop this slot's timer and wait only for this slot's DPC.  A global
+         * KeFlushQueuedDpcs can block behind unrelated high-rate devices and
+         * turn an SD-only PnP restart into a system-wide hang. */
         KeAcquireSpinLock(&slot->Lock, &irql);
         AppleSdHostDisarmPollLocked(slot);
         slot->CurrentRequest = NULL;
         KeReleaseSpinLock(&slot->Lock, irql);
 
-        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-            KeFlushQueuedDpcs();
-        }
+        (VOID)KeRemoveQueueDpc(&slot->PollDpc);
+        NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+        ExWaitForRundownProtectionRelease(&slot->DpcRundown);
     }
 }
 
