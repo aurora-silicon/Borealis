@@ -54,6 +54,16 @@ static BOOLEAN AgxwCompletionArmHardwarePoll(PAGXW_ADAPTER Adapter);
 static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
     PAGXW_ADAPTER Adapter);
 
+static BOOLEAN AgxwCompletionHasHardwareOrFenceWork(
+    PAGXW_ADAPTER Adapter)
+{
+    return Adapter != NULL &&
+           (InterlockedCompareExchange(
+                &Adapter->AcceptedSubmissionCount, 0, 0) > 0 ||
+            InterlockedCompareExchange(
+                &Adapter->FenceDependencyPendingCount, 0, 0) > 0);
+}
+
 static VOID AgxwCompletionUpdateActivePeak(
     volatile LONG *Peak, LONG Active)
 {
@@ -610,8 +620,7 @@ static BOOLEAN AgxwCompletionArmHardwarePollInternal(
     if (Adapter == NULL || (Adapter->Stopping && !AllowStopping) ||
         Adapter->PnpRetainedStop ||
         !Adapter->Started ||
-        InterlockedCompareExchange(
-            &Adapter->AcceptedSubmissionCount, 0, 0) <= 0)
+        !AgxwCompletionHasHardwareOrFenceWork(Adapter))
         return FALSE;
     if (InterlockedCompareExchange(
             &Adapter->HardwareCompletionPollTimerArmed, 1, 0) != 0)
@@ -650,7 +659,9 @@ static BOOLEAN AgxwCompletionPollWorkOutstanding(PAGXW_ADAPTER Adapter)
                &Adapter->MailboxQuiescing, 0, 0) == 0 &&
            (InterlockedCompareExchange(
                 &Adapter->AcceptedSubmissionCount, 0, 0) > 0 ||
-            Adapter->ApplicationRingHead != Adapter->ApplicationRingTail);
+            Adapter->ApplicationRingHead != Adapter->ApplicationRingTail ||
+            InterlockedCompareExchange(
+                &Adapter->FenceDependencyPendingCount, 0, 0) > 0);
 }
 
 static BOOLEAN AgxwCompletionQueueHardwarePollWorker(
@@ -716,8 +727,7 @@ BOOLEAN AgxwCompletionResumeDeferred(PAGXW_ADAPTER Adapter)
     scheduler_pending = Adapter->LegacySchedulerCount != 0u ||
                         Adapter->PreemptNotificationCount != 0u;
     KeReleaseSpinLock(&Adapter->LegacySchedulerLock, old_irql);
-    hardware_pending = InterlockedCompareExchange(
-        &Adapter->AcceptedSubmissionCount, 0, 0) > 0;
+    hardware_pending = AgxwCompletionHasHardwareOrFenceWork(Adapter);
     /* StopDevice may cancel both timers and then discover that a different
      * pre-physical-stop owner cannot quiesce.  Reopen every completion source
      * before that rollback makes the adapter callable again.  New submissions
@@ -753,11 +763,16 @@ static VOID AgxwCompletionHardwarePollWorker(PVOID Context)
      * scheduler DPC does nothing heavier than NotifyDpc and display/mailbox
      * bookkeeping; it never tries to deliver a terminal itself. */
     (void)AgxwCompletionRetryLegacyNotification(adapter);
+    (void)AgxwSubmitFenceDependencyPump(adapter);
     if (AgxwCompletionPollWorkOutstanding(adapter) &&
         InterlockedCompareExchange(
             &adapter->CompletionPoisoned, 0, 0) == 0) {
         status = AgxwCompletionDrainApplicationRing(adapter);
     }
+    /* A just-drained GPU signal can satisfy the head of another context.  The
+     * second pass publishes that work without waiting for the 2-ms fallback
+     * poll; CPU signals are still discovered by that bounded poll. */
+    (void)AgxwSubmitFenceDependencyPump(adapter);
     (void)AgxwCompletionRetryPreemptNotification(adapter);
 
     (void)InterlockedExchange(
@@ -876,20 +891,37 @@ static VOID AgxwCompletionHardwarePollTimer(
         &adapter->HardwareCompletionPollTimerArmed, 0);
     (void)InterlockedIncrement(&adapter->HardwareCompletionPollFireCount);
     if (adapter->Stopping || adapter->PnpRetainedStop || !adapter->Started ||
-        InterlockedCompareExchange(
-            &adapter->AcceptedSubmissionCount, 0, 0) <= 0)
+        !AgxwCompletionHasHardwareOrFenceWork(adapter))
         return;
     (void)AgxwCompletionQueueHardwarePollWorker(adapter);
     /* Re-arm unconditionally while work is outstanding: the independent
      * PASSIVE worker can return early (either STATUS_RETRY or drain-owner
      * contention), and this timer is the sole completion pump when firmware
      * advances an Event stamp with no RX doorbell.  The work-item queued bit
-     * coalesces timer firings while a drain runs, the timer CAS dedupes arms, and
-     * the
-     * AcceptedSubmissionCount<=0 check above stops the poll at idle, so this is
-     * a bounded 10 ms poll while work is outstanding -- never a path that can
-     * strand an outstanding completion and wedge the serialized node. */
+     * coalesces timer firings while a drain runs, the timer CAS dedupes arms,
+     * and the work-count check above stops the poll at idle.  The 2-ms poll is
+     * active only while submissions or placement-fence dependencies remain;
+     * it cannot strand an outstanding completion or wedge the serialized
+     * node. */
     (void)AgxwCompletionArmHardwarePoll(adapter);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwCompletionKickFenceDependencies(PAGXW_ADAPTER Adapter)
+{
+    BOOLEAN queued;
+    BOOLEAN armed;
+
+    if (Adapter == NULL || Adapter->Stopping || Adapter->PnpRetainedStop ||
+        !Adapter->Started || InterlockedCompareExchange(
+            &Adapter->FenceDependencyPendingCount, 0, 0) <= 0)
+        return FALSE;
+    /* Queue once for low-latency progress, then retain the timer as the
+     * external CPU-signal fallback.  The work-item state and timer CAS each
+     * coalesce concurrent producers independently. */
+    queued = AgxwCompletionQueueHardwarePollWorker(Adapter);
+    armed = AgxwCompletionArmHardwarePoll(Adapter);
+    return queued || armed;
 }
 
 _Use_decl_annotations_
@@ -1595,7 +1627,7 @@ static NTSTATUS AgxwCompletionDrainEventChannelOwned(
         if (timeout_recovery_raced)
             return STATUS_RETRY;
         if (timeout_deferred) {
-            /* Owner publication arms this same independent 10-ms poll, but
+            /* Owner publication arms this same independent 2-ms poll, but
              * re-arm explicitly so a doorbell-driven first observation can
              * never depend on a concurrently expiring timer. */
             if (!AgxwCompletionArmHardwarePoll(Adapter) &&

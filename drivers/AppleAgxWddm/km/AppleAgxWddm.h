@@ -2841,6 +2841,23 @@ typedef struct _AGXW_ADAPTER {
      * submission/completion gate transitions off that spin lock. */
     volatile LONG PreemptNotificationWakePending;
 
+    /* --- v100 D3D12 placement-fence dependency queue, at the TAIL -------
+     * D3D12 gives the UMD raw CurrentValue/MonitoredValue GPU placements, not
+     * a D3DKMT synchronization-object handle.  A v4 normal submit can therefore
+     * be accepted by SubmitCommandVirtual while its wait prefix is unsatisfied,
+     * then published from the existing PASSIVE completion pump once every
+     * CurrentValue has reached the requested value.  The per-context links
+     * below AGXW_CONTEXT preserve FIFO order; this adapter list owns record
+     * lifetime and lets stop/remove prove that no deferred DMA remains. */
+    KSPIN_LOCK FenceDependencyLock;
+    LIST_ENTRY FenceDependencyList;
+    volatile LONG FenceDependencyPendingCount;
+    volatile LONG FenceDependencyPumpGeneration;
+    volatile LONG FenceDependencyPumpCount;
+    volatile LONG FenceDependencyReadyCount;
+    volatile LONG FenceDependencyWaitCount;
+    volatile LONG FenceDependencyFaultCount;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -2938,8 +2955,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x57a80 for the try-only interrupt-synchronization fast mutex;
  * -> 0x57ac0 for the v98 idle-preemption decision census;
  * -> 0x57ad0 for the v99 post-notify cleanup transaction;
- * -> 0x57ad8 for the preempt-wake hint plus natural tail alignment. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x57ad8u,
+ * -> 0x57ad8 for the preempt-wake hint plus natural tail alignment;
+ * -> 0x57b08 for the v100 D3D12 placement-fence queue state. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x57b08u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3032,6 +3050,8 @@ typedef struct _AGXW_PROCESS {
     UINT RootEntries;
 } AGXW_PROCESS, *PAGXW_PROCESS;
 
+struct _AGXW_FENCE_DEPENDENCY_SUBMIT;
+
 typedef struct _AGXW_CONTEXT {
     ULONG Magic;
     PAGXW_ADAPTER Adapter;
@@ -3042,6 +3062,12 @@ typedef struct _AGXW_CONTEXT {
     BOOLEAN SystemContext;
     BOOLEAN InternalContext;
     BOOLEAN GdiContext;
+    /* FenceDependencyLock owns these three fields.  They are deliberately on
+     * the runtime context rather than in a global hash: the D3D12 queue's WDDM
+     * context is already the scheduler ordering domain. */
+    struct _AGXW_FENCE_DEPENDENCY_SUBMIT *FenceDependencyHead;
+    struct _AGXW_FENCE_DEPENDENCY_SUBMIT *FenceDependencyTail;
+    BOOLEAN FenceDependencyActive;
 } AGXW_CONTEXT, *PAGXW_CONTEXT;
 
 /*
@@ -4002,6 +4028,12 @@ NTSTATUS AgxwQueueUnmapProcessRootGenerationLocked(
 NTSTATUS AgxwSubmitCommandVirtual(
     _In_ CONST HANDLE hAdapter,
     _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand);
+VOID AgxwSubmitFenceDependencyInitialize(_Inout_ PAGXW_ADAPTER Adapter);
+ULONG AgxwSubmitFenceDependencyPump(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwSubmitFenceDependencyAbort(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwSubmitFenceDependencyContextIdle(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ PAGXW_CONTEXT Context);
 
 /* AppleAgxWddmCompletion.c -- scheduler notification and the legacy paging
  * submission acknowledgement required by CPU-virtual BuildPagingBuffer. */
@@ -4034,6 +4066,8 @@ VOID AgxwCompletionInitializeDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionQuiesceDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionCancelDeferred(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionResumeDeferred(_Inout_ PAGXW_ADAPTER Adapter);
+BOOLEAN AgxwCompletionKickFenceDependencies(
+    _Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwCompletionNotePagingActivity(_Inout_ PAGXW_ADAPTER Adapter);
 LONG AgxwCompletionPublicationRelease(_Inout_ PAGXW_ADAPTER Adapter);
 BOOLEAN AgxwCompletionRetryLegacyNotification(

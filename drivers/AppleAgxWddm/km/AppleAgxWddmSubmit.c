@@ -30,6 +30,7 @@
 #define AGXW_SUBMIT_MEMORY_TAG 'MSGA'
 #define AGXW_SUBMIT_TRANSACTION_TAG 'TSGA'
 #define AGXW_SUBMIT_PUBLICATION_TAG 'LSGA'
+#define AGXW_SUBMIT_FENCE_QUEUE_TAG 'FSGA'
 #define AGXW_SUBMIT_PHYSICAL_ADDRESS_LIMIT (UINT64_C(1) << 48)
 #define AGXW_SUBMIT_ASC_RETRY_BUDGET_100NS (200ull * 10ull * 1000ull)
 #define AGXW_SUBMIT_ASC_RETRY_DELAY_100NS (1ll * 10ll * 1000ll)
@@ -85,6 +86,25 @@ typedef struct _AGXW_SUBMIT_READ_CONTEXT {
     PAGXW_ADAPTER Adapter;
     uint32_t VmId;
 } AGXW_SUBMIT_READ_CONTEXT, *PAGXW_SUBMIT_READ_CONTEXT;
+
+typedef struct _AGXW_FENCE_DEPENDENCY_SUBMIT {
+    LIST_ENTRY AdapterLink;
+    struct _AGXW_FENCE_DEPENDENCY_SUBMIT *ContextNext;
+    PAGXW_CONTEXT Context;
+    DXGKARG_SUBMITCOMMANDVIRTUAL Submit;
+    LONG ProbeGeneration;
+    UCHAR PrivateData[1];
+} AGXW_FENCE_DEPENDENCY_SUBMIT, *PAGXW_FENCE_DEPENDENCY_SUBMIT;
+
+typedef struct _AGXW_SUBMIT_FENCE_READ_CONTEXT {
+    PAGXW_ADAPTER Adapter;
+    AGXW_SUBMIT_READ_CONTEXT Physical;
+    struct agxw_dma_copy_source Source;
+} AGXW_SUBMIT_FENCE_READ_CONTEXT, *PAGXW_SUBMIT_FENCE_READ_CONTEXT;
+
+static NTSTATUS AgxwSubmitCommandVirtualInner(
+    CONST HANDLE hAdapter,
+    CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand);
 
 enum agxw_submit_shadow_action {
     AGXW_SUBMIT_SHADOW_SYNC_TO_GPU = 0,
@@ -2216,21 +2236,22 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     _In_ const struct agxw_dma_copy_source *Source,
     _In_ const struct agxw_submit_private *Private)
 {
-    const struct agxw_submit_private_v3 *v3;
     const struct agxw_submit_read_range *ranges;
+    uint32_t read_range_count;
     uint32_t index;
 
     if (Adapter == NULL || Source == NULL || Private == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION)
+    if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4)
         return STATUS_SUCCESS;
-    v3 = (const struct agxw_submit_private_v3 *)Private;
+    read_range_count = agxw_submit_private_read_range_count(Private);
     ranges = agxw_submit_private_read_ranges(Private);
     if ((Private->flags & AGXW_SUBMIT_READ_SET_COMPLETE) == 0u ||
-        v3->read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
-        (v3->read_range_count != 0u && ranges == NULL))
+        read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+        (read_range_count != 0u && ranges == NULL))
         return STATUS_INVALID_PARAMETER;
-    for (index = 0u; index < v3->read_range_count; index++) {
+    for (index = 0u; index < read_range_count; index++) {
         NTSTATUS status = AgxwSubmitApplyAdvisoryShadowRangeLocked(
             Adapter, Source, ranges[index].gpu_va,
             ranges[index].length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
@@ -2294,18 +2315,19 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     _In_ const struct agxw_submit_private *Private,
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
-    const struct agxw_submit_private_v3 *v3;
     const struct agxw_submit_read_range *ranges;
+    uint32_t read_range_count;
     uint32_t index;
 
     if (Adapter == NULL || Source == NULL || Private == NULL ||
         Backing == NULL)
         return STATUS_INVALID_PARAMETER;
-    if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION)
+    if (Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
+        Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4)
         return STATUS_SUCCESS;
-    v3 = (const struct agxw_submit_private_v3 *)Private;
+    read_range_count = agxw_submit_private_read_range_count(Private);
     ranges = agxw_submit_private_read_ranges(Private);
-    for (index = 0u; index < v3->read_range_count; index++) {
+    for (index = 0u; index < read_range_count; index++) {
         NTSTATUS status = AgxwSubmitRetainReadRangeLocked(
             Adapter, Source, Backing, ranges[index].gpu_va,
             ranges[index].length);
@@ -4295,6 +4317,463 @@ unlock:
     return status;
 }
 
+static BOOLEAN AgxwSubmitDrainGateAcquire(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || InterlockedCompareExchange(
+            &Adapter->SubmitStopping, 0, 0) != 0)
+        return FALSE;
+    (void)InterlockedIncrement(&Adapter->SubmitInFlight);
+    /* Pair the pre-increment test with stop's publish-then-drain sequence. */
+    if (InterlockedCompareExchange(
+            &Adapter->SubmitStopping, 0, 0) != 0) {
+        (void)InterlockedDecrement(&Adapter->SubmitInFlight);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static VOID AgxwSubmitDrainGateRelease(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter != NULL)
+        (void)InterlockedDecrement(&Adapter->SubmitInFlight);
+}
+
+_Use_decl_annotations_
+VOID AgxwSubmitFenceDependencyInitialize(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL)
+        return;
+    KeInitializeSpinLock(&Adapter->FenceDependencyLock);
+    InitializeListHead(&Adapter->FenceDependencyList);
+    (void)InterlockedExchange(&Adapter->FenceDependencyPendingCount, 0);
+    (void)InterlockedExchange(&Adapter->FenceDependencyPumpGeneration, 0);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitFenceDependencyContextIdle(
+    PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context)
+{
+    KIRQL old_irql;
+    BOOLEAN idle;
+
+    if (Adapter == NULL || Context == NULL)
+        return FALSE;
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    idle = Context->FenceDependencyHead == NULL &&
+           Context->FenceDependencyTail == NULL &&
+           !Context->FenceDependencyActive;
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+    return idle;
+}
+
+static BOOLEAN AgxwSubmitIsFenceDependencyPacket(
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
+{
+    const struct agxw_submit_private *private_data;
+
+    if (Submit == NULL || Submit->Flags.Value != 0u ||
+        Submit->pDmaBufferPrivateData == NULL ||
+        Submit->DmaBufferUmdPrivateDataSize <
+            sizeof(struct agxw_submit_private))
+        return FALSE;
+    private_data = (const struct agxw_submit_private *)
+        Submit->pDmaBufferPrivateData;
+    return private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V4;
+}
+
+static NTSTATUS AgxwSubmitFenceDependencyResolveContext(
+    PAGXW_ADAPTER Adapter,
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    PAGXW_CONTEXT *Context)
+{
+    AGXW_SUBMIT_CONTEXT_VIEW view;
+    PAGXW_CONTEXT context;
+    NTSTATUS status;
+
+    if (Context != NULL)
+        *Context = NULL;
+    if (Adapter == NULL || Submit == NULL || Context == NULL)
+        return STATUS_INVALID_PARAMETER;
+    status = AgxwSubmitArgumentsValidate(Adapter, Submit);
+    if (!NT_SUCCESS(status) || agxw_submit_private_validate(
+            (const struct agxw_submit_private *)
+                Submit->pDmaBufferPrivateData,
+            Submit->DmaBufferUmdPrivateDataSize) != 0)
+        return STATUS_INVALID_PARAMETER;
+    context = (PAGXW_CONTEXT)Submit->hContext;
+    RtlZeroMemory(&view, sizeof(view));
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    status = AgxwResolveSubmitContextLocked(
+        Submit->hContext, Adapter, &view);
+    if (NT_SUCCESS(status) &&
+        (context->Magic != AGXW_CONTEXT_MAGIC ||
+         context->Adapter != Adapter || context->SystemContext ||
+         context->InternalContext))
+        status = STATUS_INVALID_HANDLE;
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    if (NT_SUCCESS(status))
+        *Context = context;
+    return status;
+}
+
+static int AgxwSubmitFenceDependencyRead(
+    void *Context, uint64_t GpuVa, uint64_t *Value)
+{
+    PAGXW_SUBMIT_FENCE_READ_CONTEXT context =
+        (PAGXW_SUBMIT_FENCE_READ_CONTEXT)Context;
+    uint64_t failure_va = 0u;
+    NTSTATUS status;
+
+    if (context == NULL || context->Adapter == NULL || Value == NULL)
+        return -1;
+    /* CPU signals must be gathered into a fallback shadow before it is read;
+     * a GPU-dirty shadow is already authoritative and the gather helper leaves
+     * it untouched.  Direct leaves receive the matching DMA cache clean. */
+    status = AgxwSubmitApplyShadowRangeLocked(
+        context->Adapter, &context->Source, GpuVa, sizeof(*Value),
+        AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+    if (!NT_SUCCESS(status))
+        return -1;
+    return agxw_dma_copy_from_gpu(
+               &context->Source, GpuVa, Value, sizeof(*Value),
+               &failure_va) == AGXW_DMA_COPY_OK ? 0 : -1;
+}
+
+static int AgxwSubmitFenceDependencyEvaluate(
+    PAGXW_ADAPTER Adapter,
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
+{
+    AGXW_SUBMIT_FENCE_READ_CONTEXT read_context;
+    AGXW_SUBMIT_CONTEXT_VIEW view;
+    NTSTATUS status;
+    int result;
+
+    if (Adapter == NULL || Submit == NULL ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return AGXW_SUBMIT_FENCE_ERR_ARGUMENT;
+    RtlZeroMemory(&read_context, sizeof(read_context));
+    RtlZeroMemory(&view, sizeof(view));
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&Adapter->DeviceLock);
+    if (Adapter->Stopping || !Adapter->Started ||
+        !Adapter->HardwarePrepared || !Adapter->FirmwareBooted ||
+        !Adapter->ResourceContractValid ||
+        !Adapter->ContextBackendInstalled ||
+        Adapter->ResourceInventory.ranges[
+            NTASI_AGX_RESOURCE_TTBS].start == 0u) {
+        result = AGXW_SUBMIT_FENCE_ERR_READ;
+        goto unlock;
+    }
+    status = AgxwResolveSubmitContextLocked(
+        Submit->hContext, Adapter, &view);
+    if (!NT_SUCCESS(status)) {
+        result = AGXW_SUBMIT_FENCE_ERR_READ;
+        goto unlock;
+    }
+    read_context.Adapter = Adapter;
+    read_context.Physical.Adapter = Adapter;
+    read_context.Physical.VmId = view.VmId;
+    read_context.Source.read64 = AgxwSubmitRead64;
+    read_context.Source.read = AgxwSubmitReadPhysical;
+    read_context.Source.context = &read_context.Physical;
+    read_context.Source.ttbat_physical =
+        Adapter->ResourceInventory.ranges[
+            NTASI_AGX_RESOURCE_TTBS].start;
+    read_context.Source.vm_id = view.VmId;
+    result = agxw_submit_fence_waits_ready(
+        (const struct agxw_submit_private *)
+            Submit->pDmaBufferPrivateData,
+        Submit->DmaBufferUmdPrivateDataSize,
+        AgxwSubmitFenceDependencyRead, &read_context);
+unlock:
+    ExReleasePushLockExclusive(&Adapter->DeviceLock);
+    KeLeaveCriticalRegion();
+    return result;
+}
+
+static PAGXW_FENCE_DEPENDENCY_SUBMIT
+AgxwSubmitFenceDependencyAllocate(
+    PAGXW_CONTEXT Context,
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
+{
+    const SIZE_T prefix = FIELD_OFFSET(
+        AGXW_FENCE_DEPENDENCY_SUBMIT, PrivateData);
+    SIZE_T size;
+    PAGXW_FENCE_DEPENDENCY_SUBMIT record;
+
+    if (Context == NULL || Submit == NULL ||
+        Submit->pDmaBufferPrivateData == NULL ||
+        (SIZE_T)Submit->DmaBufferPrivateDataSize > SIZE_MAX - prefix)
+        return NULL;
+    size = prefix + (SIZE_T)Submit->DmaBufferPrivateDataSize;
+    record = (PAGXW_FENCE_DEPENDENCY_SUBMIT)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, size, AGXW_SUBMIT_FENCE_QUEUE_TAG);
+    if (record == NULL)
+        return NULL;
+    RtlZeroMemory(record, prefix);
+    InitializeListHead(&record->AdapterLink);
+    record->Context = Context;
+    record->Submit = *Submit;
+    RtlCopyMemory(
+        record->PrivateData, Submit->pDmaBufferPrivateData,
+        Submit->DmaBufferPrivateDataSize);
+    record->Submit.pDmaBufferPrivateData = record->PrivateData;
+    return record;
+}
+
+static VOID AgxwSubmitFenceDependencyFree(
+    PAGXW_FENCE_DEPENDENCY_SUBMIT Record)
+{
+    SIZE_T size;
+
+    if (Record == NULL)
+        return;
+    size = FIELD_OFFSET(AGXW_FENCE_DEPENDENCY_SUBMIT, PrivateData) +
+           (SIZE_T)Record->Submit.DmaBufferPrivateDataSize;
+    RtlSecureZeroMemory(Record, size);
+    ExFreePoolWithTag(Record, AGXW_SUBMIT_FENCE_QUEUE_TAG);
+}
+
+static BOOLEAN AgxwSubmitFenceDependencyClaimFast(
+    PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context)
+{
+    KIRQL old_irql;
+    BOOLEAN claimed = FALSE;
+
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    if (Context->Magic == AGXW_CONTEXT_MAGIC &&
+        Context->Adapter == Adapter &&
+        Context->FenceDependencyHead == NULL &&
+        !Context->FenceDependencyActive) {
+        Context->FenceDependencyActive = TRUE;
+        claimed = TRUE;
+    }
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+    return claimed;
+}
+
+static VOID AgxwSubmitFenceDependencyReleaseActive(
+    PAGXW_ADAPTER Adapter, PAGXW_CONTEXT Context)
+{
+    KIRQL old_irql;
+
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    if (Context->Magic == AGXW_CONTEXT_MAGIC && Context->Adapter == Adapter)
+        Context->FenceDependencyActive = FALSE;
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+}
+
+static BOOLEAN AgxwSubmitFenceDependencyEnqueue(
+    PAGXW_ADAPTER Adapter, PAGXW_FENCE_DEPENDENCY_SUBMIT Record,
+    BOOLEAN AtContextHead, BOOLEAN ReleaseActive)
+{
+    PAGXW_CONTEXT context;
+    KIRQL old_irql;
+    BOOLEAN queued = FALSE;
+
+    if (Adapter == NULL || Record == NULL || Record->Context == NULL)
+        return FALSE;
+    context = Record->Context;
+    KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+    if (context->Magic == AGXW_CONTEXT_MAGIC &&
+        context->Adapter == Adapter) {
+        if (AtContextHead) {
+            Record->ContextNext = context->FenceDependencyHead;
+            context->FenceDependencyHead = Record;
+            if (context->FenceDependencyTail == NULL)
+                context->FenceDependencyTail = Record;
+            InsertHeadList(&Adapter->FenceDependencyList,
+                           &Record->AdapterLink);
+        } else {
+            Record->ContextNext = NULL;
+            if (context->FenceDependencyTail != NULL)
+                context->FenceDependencyTail->ContextNext = Record;
+            else
+                context->FenceDependencyHead = Record;
+            context->FenceDependencyTail = Record;
+            InsertTailList(&Adapter->FenceDependencyList,
+                           &Record->AdapterLink);
+        }
+        if (ReleaseActive)
+            context->FenceDependencyActive = FALSE;
+        (void)InterlockedIncrement(
+            &Adapter->FenceDependencyPendingCount);
+        queued = TRUE;
+    }
+    KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+    if (queued)
+        (void)AgxwCompletionKickFenceDependencies(Adapter);
+    return queued;
+}
+
+static VOID AgxwSubmitFenceDependencyFaultAccepted(
+    PAGXW_ADAPTER Adapter, UINT SubmissionFenceId)
+{
+    (void)InterlockedIncrement(&Adapter->FenceDependencyFaultCount);
+    if (!AgxwCompletionEnqueueImmediateFence(
+            Adapter, SubmissionFenceId, TRUE)) {
+        AgxwSubmitNotePoison(Adapter, 26);
+        (void)InterlockedExchange(&Adapter->CompletionPoisoned, 1);
+    }
+}
+
+_Use_decl_annotations_
+ULONG AgxwSubmitFenceDependencyPump(PAGXW_ADAPTER Adapter)
+{
+    const ULONG budget = AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT;
+    LONG generation;
+    ULONG processed = 0u;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !AgxwSubmitDrainGateAcquire(Adapter))
+        return 0u;
+    (void)InterlockedIncrement(&Adapter->FenceDependencyPumpCount);
+    generation = InterlockedIncrement(
+        &Adapter->FenceDependencyPumpGeneration);
+    if (generation == 0)
+        generation = InterlockedIncrement(
+            &Adapter->FenceDependencyPumpGeneration);
+
+    while (processed < budget) {
+        PAGXW_FENCE_DEPENDENCY_SUBMIT record = NULL;
+        PLIST_ENTRY link;
+        KIRQL old_irql;
+        int gate;
+        BOOLEAN removed = FALSE;
+
+        KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+        for (link = Adapter->FenceDependencyList.Flink;
+             link != &Adapter->FenceDependencyList; link = link->Flink) {
+            PAGXW_FENCE_DEPENDENCY_SUBMIT candidate = CONTAINING_RECORD(
+                link, AGXW_FENCE_DEPENDENCY_SUBMIT, AdapterLink);
+            PAGXW_CONTEXT context = candidate->Context;
+
+            if (context != NULL &&
+                context->Magic == AGXW_CONTEXT_MAGIC &&
+                context->Adapter == Adapter &&
+                context->FenceDependencyHead == candidate &&
+                !context->FenceDependencyActive &&
+                candidate->ProbeGeneration != generation) {
+                context->FenceDependencyActive = TRUE;
+                candidate->ProbeGeneration = generation;
+                record = candidate;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+        if (record == NULL)
+            break;
+
+        gate = AgxwSubmitFenceDependencyEvaluate(
+            Adapter, &record->Submit);
+        if (gate == AGXW_SUBMIT_FENCE_PENDING) {
+            (void)InterlockedIncrement(
+                &Adapter->FenceDependencyWaitCount);
+            AgxwSubmitFenceDependencyReleaseActive(
+                Adapter, record->Context);
+            continue;
+        }
+
+        KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+        if (record->Context != NULL &&
+            record->Context->Magic == AGXW_CONTEXT_MAGIC &&
+            record->Context->Adapter == Adapter &&
+            record->Context->FenceDependencyHead == record &&
+            record->Context->FenceDependencyActive) {
+            RemoveEntryList(&record->AdapterLink);
+            record->Context->FenceDependencyHead = record->ContextNext;
+            if (record->ContextNext == NULL)
+                record->Context->FenceDependencyTail = NULL;
+            record->ContextNext = NULL;
+            (void)InterlockedDecrement(
+                &Adapter->FenceDependencyPendingCount);
+            removed = TRUE;
+        }
+        KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+        if (!removed) {
+            AgxwSubmitFenceDependencyReleaseActive(
+                Adapter, record->Context);
+            break;
+        }
+
+        if (gate == AGXW_SUBMIT_FENCE_READY) {
+            NTSTATUS status = AgxwSubmitCommandVirtualInner(
+                Adapter, &record->Submit);
+
+            if (!NT_SUCCESS(status))
+                AgxwSubmitFenceDependencyFaultAccepted(
+                    Adapter, record->Submit.SubmissionFenceId);
+            else
+                (void)InterlockedIncrement(
+                    &Adapter->FenceDependencyReadyCount);
+        } else {
+            AgxwSubmitFenceDependencyFaultAccepted(
+                Adapter, record->Submit.SubmissionFenceId);
+        }
+        AgxwSubmitFenceDependencyReleaseActive(Adapter, record->Context);
+        AgxwSubmitFenceDependencyFree(record);
+        processed++;
+    }
+    AgxwSubmitDrainGateRelease(Adapter);
+    return processed;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwSubmitFenceDependencyAbort(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+
+    for (;;) {
+        PAGXW_FENCE_DEPENDENCY_SUBMIT record = NULL;
+        PLIST_ENTRY link;
+        KIRQL old_irql;
+
+        KeAcquireSpinLock(&Adapter->FenceDependencyLock, &old_irql);
+        for (link = Adapter->FenceDependencyList.Flink;
+             link != &Adapter->FenceDependencyList; link = link->Flink) {
+            PAGXW_FENCE_DEPENDENCY_SUBMIT candidate = CONTAINING_RECORD(
+                link, AGXW_FENCE_DEPENDENCY_SUBMIT, AdapterLink);
+
+            if (candidate->Context != NULL &&
+                candidate->Context->FenceDependencyHead == candidate &&
+                !candidate->Context->FenceDependencyActive) {
+                record = candidate;
+                RemoveEntryList(&record->AdapterLink);
+                record->Context->FenceDependencyHead = record->ContextNext;
+                if (record->ContextNext == NULL)
+                    record->Context->FenceDependencyTail = NULL;
+                record->ContextNext = NULL;
+                (void)InterlockedDecrement(
+                    &Adapter->FenceDependencyPendingCount);
+                break;
+            }
+        }
+        KeReleaseSpinLock(&Adapter->FenceDependencyLock, old_irql);
+        if (record == NULL)
+            return InterlockedCompareExchange(
+                       &Adapter->FenceDependencyPendingCount, 0, 0) == 0;
+
+        if (!AgxwCompletionEnqueueImmediateFence(
+                Adapter, record->Submit.SubmissionFenceId, TRUE)) {
+            (void)AgxwCompletionRetryLegacyNotification(Adapter);
+            if (!AgxwCompletionEnqueueImmediateFence(
+                    Adapter, record->Submit.SubmissionFenceId, TRUE)) {
+                /* Preserve ownership and ordering if dxgkrnl's terminal FIFO
+                 * cannot accept the fault yet; the caller can retry stop. */
+                (void)AgxwSubmitFenceDependencyEnqueue(
+                    Adapter, record, TRUE, FALSE);
+                return FALSE;
+            }
+        }
+        (void)InterlockedIncrement(&Adapter->FenceDependencyFaultCount);
+        (void)AgxwCompletionRetryLegacyNotification(Adapter);
+        AgxwSubmitFenceDependencyFree(record);
+    }
+}
+
 _Use_decl_annotations_
 /*
  * The real DDI body.  Reached only through AgxwSubmitCommandVirtual below,
@@ -4551,7 +5030,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
          * real incidence stays visible rather than becoming invisible. */
         if (((submit_private->flags &
               AGXW_SUBMIT_WRITE_SET_COMPLETE) == 0u ||
-             submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION ||
+             (submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
+              submit_private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4) ||
              (submit_private->flags &
               AGXW_SUBMIT_READ_SET_COMPLETE) == 0u) &&
             InterlockedCompareExchange(
@@ -5254,8 +5734,15 @@ out:
  * This is the gate half: once stop has begun, new submits are refused with
  * DEVICE_REMOVED (the status the runtime already expects from an adapter on
  * its way out, and which every caller of this DDI must already handle), and
- * a submit that got in first keeps the counter raised until it returns.
- * AgxwStopDevice waits on that counter before releasing anything.
+ * a submit or dependency-pump pass that got in first keeps the counter raised
+ * until it returns. AgxwStopDevice waits on that counter before releasing
+ * anything.
+ *
+ * A normal v4 packet takes the direct path when its context has no older
+ * deferred packet and its wait prefix is already ready.  Otherwise this exact
+ * callback deep-copies only the bounded private record, queues it in the WDDM
+ * context ordering domain, and returns SUCCESS without blocking the runtime.
+ * The DMA GPUVA remains scheduler-owned until its SubmissionFenceId completes.
  */
 _Use_decl_annotations_
 NTSTATUS AgxwSubmitCommandVirtual(
@@ -5263,23 +5750,65 @@ NTSTATUS AgxwSubmitCommandVirtual(
     CONST DXGKARG_SUBMITCOMMANDVIRTUAL *pSubmitCommand)
 {
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
+    PAGXW_CONTEXT context = NULL;
     NTSTATUS status;
 
-    if (adapter == NULL) {
+    if (adapter == NULL)
         return STATUS_INVALID_PARAMETER;
-    }
-    if (InterlockedCompareExchange(&adapter->SubmitStopping, 0, 0) != 0) {
+    if (!AgxwSubmitDrainGateAcquire(adapter))
         return STATUS_DEVICE_REMOVED;
+
+    if (AgxwSubmitIsFenceDependencyPacket(pSubmitCommand) &&
+        NT_SUCCESS(AgxwSubmitFenceDependencyResolveContext(
+            adapter, pSubmitCommand, &context))) {
+        if (!AgxwSubmitFenceDependencyClaimFast(adapter, context)) {
+            PAGXW_FENCE_DEPENDENCY_SUBMIT record =
+                AgxwSubmitFenceDependencyAllocate(context, pSubmitCommand);
+
+            if (record != NULL && AgxwSubmitFenceDependencyEnqueue(
+                    adapter, record, FALSE, FALSE)) {
+                status = STATUS_SUCCESS;
+            } else {
+                AgxwSubmitFenceDependencyFree(record);
+                status = STATUS_INVALID_PARAMETER;
+            }
+            AgxwSubmitDrainGateRelease(adapter);
+            return status;
+        }
+
+        switch (AgxwSubmitFenceDependencyEvaluate(
+                    adapter, pSubmitCommand)) {
+        case AGXW_SUBMIT_FENCE_READY:
+            status = AgxwSubmitCommandVirtualInner(
+                hAdapter, pSubmitCommand);
+            AgxwSubmitFenceDependencyReleaseActive(adapter, context);
+            (void)AgxwCompletionKickFenceDependencies(adapter);
+            break;
+        case AGXW_SUBMIT_FENCE_PENDING:
+        {
+            PAGXW_FENCE_DEPENDENCY_SUBMIT record =
+                AgxwSubmitFenceDependencyAllocate(context, pSubmitCommand);
+
+            if (record != NULL && AgxwSubmitFenceDependencyEnqueue(
+                    adapter, record, TRUE, TRUE)) {
+                status = STATUS_SUCCESS;
+            } else {
+                AgxwSubmitFenceDependencyFree(record);
+                AgxwSubmitFenceDependencyReleaseActive(adapter, context);
+                (void)AgxwCompletionKickFenceDependencies(adapter);
+                status = STATUS_INVALID_PARAMETER;
+            }
+            break;
+        }
+        default:
+            AgxwSubmitFenceDependencyReleaseActive(adapter, context);
+            (void)AgxwCompletionKickFenceDependencies(adapter);
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+    } else {
+        status = AgxwSubmitCommandVirtualInner(hAdapter, pSubmitCommand);
     }
-    (VOID)InterlockedIncrement(&adapter->SubmitInFlight);
-    /* Re-check after publishing our presence: a stop that set the flag
-     * between the test above and the increment must not see a zero count
-     * and conclude the path is clear. */
-    if (InterlockedCompareExchange(&adapter->SubmitStopping, 0, 0) != 0) {
-        (VOID)InterlockedDecrement(&adapter->SubmitInFlight);
-        return STATUS_DEVICE_REMOVED;
-    }
-    status = AgxwSubmitCommandVirtualInner(hAdapter, pSubmitCommand);
-    (VOID)InterlockedDecrement(&adapter->SubmitInFlight);
+    AgxwSubmitDrainGateRelease(adapter);
     return status;
 }

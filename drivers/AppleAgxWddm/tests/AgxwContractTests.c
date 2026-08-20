@@ -967,6 +967,11 @@ static void test_submit_private(void)
         struct agxw_submit_private_v3 header;
         struct agxw_submit_read_range ranges[2];
     } v3;
+    struct {
+        struct agxw_submit_private_v4 header;
+        struct agxw_submit_read_range ranges[2];
+        struct agxw_submit_fence_dependency dependencies[2];
+    } v4;
 
     memset(&s, 0, sizeof(s));
     s.version = AGXW_SUBMIT_PRIVATE_VERSION_V2;
@@ -1047,6 +1052,67 @@ static void test_submit_private(void)
     check(agxw_submit_private_validate(
               &v3.header.base, (uint32_t)sizeof(v3) - 1u) == -1,
           "version 3 truncated range vector rejected");
+
+    memset(&v4, 0, sizeof(v4));
+    v4.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V4;
+    v4.header.base.struct_size = (uint32_t)sizeof(v4.header);
+    v4.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE;
+    v4.header.read_range_count = 2u;
+    v4.header.fence_dependency_count = 2u;
+    v4.ranges[0].gpu_va = UINT64_C(0x1500000000);
+    v4.ranges[0].length = UINT64_C(0x4000);
+    v4.ranges[1].gpu_va = UINT64_C(0x1500010000);
+    v4.ranges[1].length = UINT64_C(0x10000);
+    v4.dependencies[0].current_gpu_va = UINT64_C(0x1500100000);
+    v4.dependencies[0].monitored_gpu_va = UINT64_C(0x1500100008);
+    v4.dependencies[0].value = UINT64_C(0x123456789abcdef0);
+    v4.dependencies[0].flags = AGXW_SUBMIT_FENCE_WAIT;
+    v4.dependencies[1].current_gpu_va = UINT64_C(0x1500104000);
+    v4.dependencies[1].monitored_gpu_va = UINT64_C(0x1500104008);
+    v4.dependencies[1].value = 9u;
+    v4.dependencies[1].flags = AGXW_SUBMIT_FENCE_SIGNAL |
+                               AGXW_SUBMIT_FENCE_BOTTOM_OF_PIPE;
+    check(agxw_submit_private_validate(
+              &v4.header.base, (uint32_t)sizeof(v4)) == 0,
+          "version 4 canonical D3D12 wait and signal accepted");
+    check(agxw_submit_private_read_range_count(&v4.header.base) == 2u,
+          "version 4 exact read-range count is visible");
+    check(agxw_submit_private_fence_dependencies(&v4.header.base) ==
+              &v4.dependencies[0],
+          "version 4 dependency vector follows the read ranges");
+
+    v4.dependencies[0].flags = AGXW_SUBMIT_FENCE_SIGNAL;
+    v4.dependencies[1].flags = AGXW_SUBMIT_FENCE_WAIT;
+    check(agxw_submit_private_validate(
+              &v4.header.base, (uint32_t)sizeof(v4)) == -1,
+          "version 4 rejects waits after the signal suffix");
+    v4.dependencies[0].flags = AGXW_SUBMIT_FENCE_WAIT;
+    v4.dependencies[1].flags = AGXW_SUBMIT_FENCE_SIGNAL;
+
+    v4.dependencies[0].current_gpu_va++;
+    check(agxw_submit_private_validate(
+              &v4.header.base, (uint32_t)sizeof(v4)) == -1,
+          "version 4 rejects an unaligned current fence value");
+    v4.dependencies[0].current_gpu_va--;
+    v4.dependencies[0].reserved = 1u;
+    check(agxw_submit_private_validate(
+              &v4.header.base, (uint32_t)sizeof(v4)) == -1,
+          "version 4 keeps dependency reserved fields MBZ");
+    v4.dependencies[0].reserved = 0u;
+    v4.dependencies[0].flags = AGXW_SUBMIT_FENCE_WAIT |
+                               AGXW_SUBMIT_FENCE_SIGNAL;
+    check(agxw_submit_private_validate(
+              &v4.header.base, (uint32_t)sizeof(v4)) == -1,
+          "version 4 requires exactly one dependency operation");
+    v4.dependencies[0].flags = AGXW_SUBMIT_FENCE_WAIT;
+    check(agxw_submit_private_validate(
+              &v4.header.base, (uint32_t)sizeof(v4) - 1u) == -1,
+          "version 4 truncated dependency vector rejected");
+    v4.header.fence_dependency_count =
+        AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT + 1u;
+    check(agxw_submit_private_validate(
+              &v4.header.base, (uint32_t)sizeof(v4)) == -1,
+          "version 4 dependency count is bounded");
 }
 
 static void test_escape(void)

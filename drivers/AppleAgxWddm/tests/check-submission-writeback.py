@@ -85,7 +85,7 @@ for token in (
     require(token in HEADER, f"fallback-gate telemetry misses {token}")
 
 ddi = SUBMIT[
-    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
+    SUBMIT.rindex("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
     SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
 ]
 ordered = (

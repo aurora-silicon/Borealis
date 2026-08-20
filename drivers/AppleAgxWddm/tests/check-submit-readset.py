@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static ordering/lifetime gate for contract-v3 CPU read sets."""
+"""Static ordering/lifetime gate for v3/v4 CPU read sets and D3D12 fences."""
 
 from pathlib import Path
 
@@ -17,8 +17,11 @@ def before(text: str, first: str, second: str) -> None:
     assert a < b, f"{first} must precede {second}"
 
 
-assert "AGXW_SUBMIT_PRIVATE_VERSION 3u" in contract
+assert "AGXW_SUBMIT_PRIVATE_VERSION_V3 3u" in contract
+assert "AGXW_SUBMIT_PRIVATE_VERSION_V4 4u" in contract
+assert "AGXW_SUBMIT_PRIVATE_VERSION AGXW_SUBMIT_PRIVATE_VERSION_V3" in contract
 assert "AGXW_MAX_READ_RANGES_PER_SUBMIT 256u" in contract
+assert "AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT 64u" in contract
 assert "AGXW_SUBMIT_READ_SET_COMPLETE" in contract
 
 # Regression: the all-CPU write drain and exact DMA range clean/gather must
@@ -31,7 +34,7 @@ before(submit, "pSubmitCommand->DmaBufferVirtualAddress,\n        (uint64_t)pSub
 # Declared reads are synchronized before plan guesses and retained before the
 # immutable backing is published to firmware.
 main = submit[
-    submit.index("static NTSTATUS AgxwSubmitCommandVirtualInner("):
+    submit.rindex("static NTSTATUS AgxwSubmitCommandVirtualInner("):
     submit.index("NTSTATUS AgxwSubmitCommandVirtual(")
 ]
 before(main, "AgxwSubmitSyncDeclaredReadSetLocked(",
@@ -40,6 +43,9 @@ before(main, "AgxwSubmitRetainDeclaredReadSetLocked(",
        "AgxwQueueSubmitBackingPublishLocked(")
 assert "AgxwQueueSubmitBackingValidateReadsLocked" in submit
 assert "AgxwQueueSubmitBackingResetReadsLocked" in submit
+assert "agxw_submit_private_read_range_count(Private)" in submit
+assert "Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&" in submit
+assert "Private->version != AGXW_SUBMIT_PRIVATE_VERSION_V4" in submit
 
 # Both abort and token-retire paths must release read-only shadow references;
 # they must never be marked GPU-dirty or copied back as outputs.

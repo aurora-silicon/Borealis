@@ -376,7 +376,7 @@ require(
 )
 
 submit = SUBMIT[
-    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
+    SUBMIT.rindex("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
     SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
 ]
 require(

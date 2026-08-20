@@ -40,6 +40,91 @@ static size_t build_compute(uint8_t *bytes, size_t capacity,
     return total;
 }
 
+struct fence_read_fixture {
+    uint64_t addresses[2];
+    uint64_t values[2];
+    unsigned reads;
+    int fail;
+};
+
+static int read_fence_value(void *context, uint64_t gpu_va, uint64_t *value)
+{
+    struct fence_read_fixture *fixture =
+        (struct fence_read_fixture *)context;
+    unsigned index;
+
+    if (fixture == NULL || value == NULL || fixture->fail)
+        return -1;
+    for (index = 0u; index < 2u; index++) {
+        if (fixture->addresses[index] == gpu_va) {
+            fixture->reads++;
+            *value = fixture->values[index];
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void test_fence_dependencies(void)
+{
+    struct {
+        struct agxw_submit_private_v4 header;
+        struct agxw_submit_fence_dependency dependencies[3];
+    } packet;
+    struct fence_read_fixture fixture;
+
+    memset(&packet, 0, sizeof(packet));
+    memset(&fixture, 0, sizeof(fixture));
+    packet.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V4;
+    packet.header.base.struct_size = (uint32_t)sizeof(packet.header);
+    packet.header.base.flags = AGXW_SUBMIT_READ_SET_COMPLETE;
+    packet.header.fence_dependency_count = 3u;
+    packet.dependencies[0].current_gpu_va = UINT64_C(0x1500100000);
+    packet.dependencies[0].monitored_gpu_va = UINT64_C(0x1500100008);
+    packet.dependencies[0].value = 7u;
+    packet.dependencies[0].flags = AGXW_SUBMIT_FENCE_WAIT;
+    packet.dependencies[1].current_gpu_va = UINT64_C(0x1500104000);
+    packet.dependencies[1].monitored_gpu_va = UINT64_C(0x1500104008);
+    packet.dependencies[1].value = 11u;
+    packet.dependencies[1].flags = AGXW_SUBMIT_FENCE_WAIT;
+    packet.dependencies[2].current_gpu_va = UINT64_C(0x1500108000);
+    packet.dependencies[2].monitored_gpu_va = UINT64_C(0x1500108008);
+    packet.dependencies[2].value = 13u;
+    packet.dependencies[2].flags = AGXW_SUBMIT_FENCE_SIGNAL;
+    fixture.addresses[0] = packet.dependencies[0].current_gpu_va;
+    fixture.addresses[1] = packet.dependencies[1].current_gpu_va;
+    fixture.values[0] = 7u;
+    fixture.values[1] = 10u;
+
+    check(agxw_submit_fence_waits_ready(
+              &packet.header.base, (uint32_t)sizeof(packet),
+              read_fence_value, &fixture) == AGXW_SUBMIT_FENCE_PENDING &&
+              fixture.reads == 2u,
+          "version 4 fence gate stops on the first unsatisfied wait");
+    fixture.reads = 0u;
+    fixture.values[1] = 11u;
+    check(agxw_submit_fence_waits_ready(
+              &packet.header.base, (uint32_t)sizeof(packet),
+              read_fence_value, &fixture) == AGXW_SUBMIT_FENCE_READY &&
+              fixture.reads == 2u,
+          "version 4 fence gate ignores the signal suffix");
+    fixture.fail = 1;
+    check(agxw_submit_fence_waits_ready(
+              &packet.header.base, (uint32_t)sizeof(packet),
+              read_fence_value, &fixture) == AGXW_SUBMIT_FENCE_ERR_READ,
+          "version 4 fence gate fails closed on a GPUVA read error");
+    packet.header.base.version = AGXW_SUBMIT_PRIVATE_VERSION_V3;
+    packet.header.base.struct_size =
+        (uint32_t)sizeof(struct agxw_submit_private_v3);
+    ((struct agxw_submit_private_v3 *)&packet.header)->read_range_count = 0u;
+    ((struct agxw_submit_private_v3 *)&packet.header)->reserved = 0u;
+    check(agxw_submit_fence_waits_ready(
+              &packet.header.base,
+              (uint32_t)sizeof(struct agxw_submit_private_v3), NULL,
+              NULL) == AGXW_SUBMIT_FENCE_READY,
+          "version 3 packets bypass the D3D12 dependency gate");
+}
+
 static void test_preflight(void)
 {
     uint8_t cmdbuf[512];
@@ -412,6 +497,7 @@ static void test_transaction_failure_atomicity(void)
 
 int main(void)
 {
+    test_fence_dependencies();
     test_preflight();
     test_transaction_lifecycle();
     test_transaction_failure_atomicity();

@@ -203,14 +203,14 @@ require("AGXW_CDD_DMA_STATE_PATCHED" in legacy and
 
 virtual_cdd = SUBMIT[
     SUBMIT.index("static NTSTATUS AgxwSubmitCddPresentPacket(") :
-    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(")
+    SUBMIT.index("static BOOLEAN AgxwSubmitDrainGateAcquire(")
 ]
 virtual_context = SUBMIT[
     SUBMIT.index("static BOOLEAN AgxwSubmitCddContextValid(") :
     SUBMIT.index("static NTSTATUS AgxwSubmitCddPresentPacket(")
 ]
 virtual_submit = SUBMIT[
-    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
+    SUBMIT.rindex("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
     SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
 ]
 for token in (
@@ -368,7 +368,7 @@ tail = HEADER[HEADER.index("struct agxw_lifecycle_state Lifecycle;") :
 for counter in counters:
     require(f"volatile LONG {counter};" in tail,
             f"{counter} is absent from the append-only adapter tail")
-require("sizeof(AGXW_ADAPTER) == 0x57ad8u" in HEADER,
+require("sizeof(AGXW_ADAPTER) == 0x57b08u" in HEADER,
         "adapter size gate was not updated for append-only diagnostics")
 
 require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u" in CONTRACT and

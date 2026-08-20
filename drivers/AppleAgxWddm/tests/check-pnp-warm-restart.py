@@ -250,7 +250,7 @@ resume = function("AgxwCompletionResumeDeferred", COMPLETION)
 for token in (
     "LegacySchedulerCount",
     "PreemptNotificationCount",
-    "AcceptedSubmissionCount",
+    "AgxwCompletionHasHardwareOrFenceWork(Adapter)",
     "AgxwCompletionArmDeferredInternal(Adapter, TRUE)",
     "AgxwCompletionArmHardwarePollInternal(Adapter, TRUE)",
 ):

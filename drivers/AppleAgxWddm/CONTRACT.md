@@ -1165,10 +1165,13 @@ typedef struct _AGXW_DMA_HEADER {
 
 #define AGXW_SUBMIT_PRIVATE_VERSION_V1 1u
 #define AGXW_SUBMIT_PRIVATE_VERSION_V2 2u
-#define AGXW_SUBMIT_PRIVATE_VERSION 3u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V3 3u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V4 4u
+#define AGXW_SUBMIT_PRIVATE_VERSION AGXW_SUBMIT_PRIVATE_VERSION_V3
 #define AGXW_SUBMIT_WRITE_SET_COMPLETE 0x00000001u
 #define AGXW_SUBMIT_READ_SET_COMPLETE  0x00000002u
 #define AGXW_MAX_READ_RANGES_PER_SUBMIT 256u
+#define AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT 64u
 
 /* D3DKMT_SUBMITCOMMAND::pPrivateDriverData */
 typedef struct _AGXW_SUBMIT_PRIVATE {
@@ -1203,6 +1206,26 @@ typedef struct _AGXW_SUBMIT_READ_RANGE {
     uint64_t gpu_va;
     uint64_t length;
 } AGXW_SUBMIT_READ_RANGE;
+
+typedef struct _AGXW_SUBMIT_FENCE_DEPENDENCY {
+    uint64_t current_gpu_va;
+    uint64_t monitored_gpu_va;
+    uint64_t value;
+    uint32_t flags;              /* WAIT or SIGNAL, plus BOTTOM_OF_PIPE */
+    uint32_t reserved;           /* MBZ */
+} AGXW_SUBMIT_FENCE_DEPENDENCY;
+
+typedef struct _AGXW_SUBMIT_PRIVATE_V4 {
+    AGXW_SUBMIT_PRIVATE base;    /* byte-exact v1/v2 prefix */
+    uint32_t read_range_count;
+    uint32_t fence_dependency_count;
+    uint32_t reserved0;          /* MBZ */
+    uint32_t reserved1;          /* MBZ */
+    /* AGXW_SUBMIT_READ_RANGE read_ranges[read_range_count];
+     * AGXW_SUBMIT_FENCE_DEPENDENCY
+     *     fence_dependencies[fence_dependency_count];
+     * AGXW_SYNC syncs[base.in_sync_count + base.out_sync_count]; */
+} AGXW_SUBMIT_PRIVATE_V4;
 ```
 
 Version 2 keeps the 24-byte layout unchanged and turns the former MBZ tail
@@ -1228,6 +1251,26 @@ submission retires. More than 256 canonical ranges, malformed/overlapping
 ranges, an unmapped page, or a missing completeness bit fails before firmware
 visibility. v1/v2 remain direct-only compatibility formats when no fragmented
 shadow page exists.
+
+Version 4 adds a pointer-free placement-fence vector for the native D3D12 DDI.
+WAIT records must precede SIGNAL records. Each record names the runtime's
+8-byte-aligned CurrentValue and MonitoredValue GPU virtual addresses and the
+requested value. The KMD checks the WAIT prefix under the submit context's VM.
+If a value is not ready, it deep-copies the bounded private blob, returns
+success from `DxgkDdiSubmitCommandVirtual` without sleeping, and keeps that
+packet behind older packets from the same context. The PASSIVE completion
+worker publishes it once every wait is ready. It runs once before and once
+after draining AGX completion events, with a 2-ms timer only while dependency
+or hardware work remains. This lets one queue's GPU fence store release work
+on another queue without blocking the runtime's DDI thread.
+
+The fast path stays inside the entering KMD callback when every wait is ready.
+No escape or private IOCTL is involved. The UMD still calls the ordinary WDDM
+`pfnSubmitCommandCb`; v4 is only that callback's versioned private payload.
+The maximum 64 records keeps context private-data sizing and queue allocation
+bounded. Malformed addresses, mixed operation bits, nonzero reserved fields,
+signals before later waits, or a blob whose exact trailing size does not match
+the vectors fail before acceptance.
 
 > **WARNING — `in_sync_count` must be 0 in v0.1.**
 > MEASURED: the existing submit path rejects `in_sync_count != 0` with

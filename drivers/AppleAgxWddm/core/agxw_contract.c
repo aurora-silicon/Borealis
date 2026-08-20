@@ -51,6 +51,23 @@ int agxw_va_range_is_user(uint64_t base, uint64_t size)
     return 1;
 }
 
+static int agxw_va_u64_is_user(uint64_t address)
+{
+    uint64_t end;
+
+    if ((address & (sizeof(uint64_t) - 1u)) != 0u ||
+        address > UINT64_MAX - sizeof(uint64_t))
+        return 0;
+    end = address + sizeof(uint64_t);
+    if (address < AGXW_VM_USER_START || end > AGXW_VM_USER_END)
+        return 0;
+    if (address <
+            AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE &&
+        AGXW_VM_KERNEL_CARVEOUT_BASE < end)
+        return 0;
+    return 1;
+}
+
 int agxw_alloc_private_validate(const struct agxw_alloc_private *alloc,
                                 uint32_t blob_size)
 {
@@ -339,9 +356,11 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
 {
     uint64_t total_syncs;
     uint64_t read_range_bytes = 0;
+    uint64_t fence_dependency_bytes = 0;
     uint64_t sync_bytes;
     uint64_t needed;
     uint32_t read_range_count = 0;
+    uint32_t fence_dependency_count = 0;
 
     if (submit == NULL) {
         return -1;
@@ -351,7 +370,8 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
     }
     if (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V1 &&
         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V2 &&
-        submit->version != AGXW_SUBMIT_PRIVATE_VERSION) {
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V4) {
         return -1;
     }
     if (submit->struct_size < sizeof(struct agxw_submit_private) ||
@@ -362,24 +382,42 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
          submit->flags != 0) ||
         (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V2 &&
          (submit->flags & ~AGXW_SUBMIT_WRITE_SET_COMPLETE) != 0) ||
-        (submit->version == AGXW_SUBMIT_PRIVATE_VERSION &&
+        ((submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
+          submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4) &&
          ((submit->flags & ~AGXW_SUBMIT_FLAGS_ALL) != 0 ||
           (submit->flags & AGXW_SUBMIT_READ_SET_COMPLETE) == 0))) {
         return -1;
     }
-    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION) {
-        const struct agxw_submit_private_v3 *v3;
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
+        submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4) {
         const struct agxw_submit_read_range *ranges;
         uint64_t previous_end = 0;
         uint32_t index;
 
-        if (submit->struct_size != sizeof(struct agxw_submit_private_v3))
+        if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V3) {
+            const struct agxw_submit_private_v3 *v3;
+
+            if (submit->struct_size != sizeof(*v3))
+                return -1;
+            v3 = (const struct agxw_submit_private_v3 *)submit;
+            if (v3->reserved != 0u)
+                return -1;
+            read_range_count = v3->read_range_count;
+        } else {
+            const struct agxw_submit_private_v4 *v4;
+
+            if (submit->struct_size != sizeof(*v4))
+                return -1;
+            v4 = (const struct agxw_submit_private_v4 *)submit;
+            if (v4->reserved0 != 0u || v4->reserved1 != 0u)
+                return -1;
+            read_range_count = v4->read_range_count;
+            fence_dependency_count = v4->fence_dependency_count;
+        }
+        if (read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
+            fence_dependency_count >
+                AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT)
             return -1;
-        v3 = (const struct agxw_submit_private_v3 *)submit;
-        if (v3->reserved != 0u ||
-            v3->read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT)
-            return -1;
-        read_range_count = v3->read_range_count;
         read_range_bytes =
             (uint64_t)read_range_count * sizeof(struct agxw_submit_read_range);
         if ((uint64_t)submit->struct_size + read_range_bytes > blob_size)
@@ -400,6 +438,46 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
                 return -1;
             previous_end = end;
         }
+        if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4) {
+            const struct agxw_submit_fence_dependency *dependencies;
+            int saw_signal = 0;
+
+            fence_dependency_bytes =
+                (uint64_t)fence_dependency_count *
+                sizeof(struct agxw_submit_fence_dependency);
+            if ((uint64_t)submit->struct_size + read_range_bytes +
+                    fence_dependency_bytes >
+                blob_size)
+                return -1;
+            dependencies =
+                agxw_submit_private_fence_dependencies(submit);
+            if (fence_dependency_count != 0u && dependencies == NULL)
+                return -1;
+            for (index = 0u; index < fence_dependency_count; index++) {
+                uint32_t operation = dependencies[index].flags &
+                    (AGXW_SUBMIT_FENCE_WAIT | AGXW_SUBMIT_FENCE_SIGNAL);
+
+                if (dependencies[index].reserved != 0u ||
+                    (dependencies[index].flags &
+                     ~AGXW_SUBMIT_FENCE_FLAGS_ALL) != 0u ||
+                    (operation != AGXW_SUBMIT_FENCE_WAIT &&
+                     operation != AGXW_SUBMIT_FENCE_SIGNAL) ||
+                    dependencies[index].current_gpu_va == 0u ||
+                    dependencies[index].monitored_gpu_va == 0u ||
+                    !agxw_va_u64_is_user(
+                        dependencies[index].current_gpu_va) ||
+                    !agxw_va_u64_is_user(
+                        dependencies[index].monitored_gpu_va))
+                    return -1;
+                if (operation == AGXW_SUBMIT_FENCE_SIGNAL) {
+                    saw_signal = 1;
+                } else if (saw_signal) {
+                    /* The KMD can check the wait prefix without scanning or
+                     * copying signal-only records. */
+                    return -1;
+                }
+            }
+        }
     }
     /* Contract version 1 inherits AppleAgxGpu's gap: input dependency barriers
      * are not wired (submit.c:629-630). Refuse rather than silently ignore --
@@ -412,7 +490,8 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
         return -1;
     }
     sync_bytes = total_syncs * sizeof(struct agxw_sync);
-    needed = (uint64_t)submit->struct_size + read_range_bytes + sync_bytes;
+    needed = (uint64_t)submit->struct_size + read_range_bytes +
+             fence_dependency_bytes + sync_bytes;
     if (needed > (uint64_t)blob_size) {
         return -1;
     }

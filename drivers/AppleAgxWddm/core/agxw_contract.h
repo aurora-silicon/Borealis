@@ -2567,7 +2567,11 @@ _Static_assert(sizeof(struct agxw_sync) == 16, "sizeof agxw_sync");
 
 #define AGXW_SUBMIT_PRIVATE_VERSION_V1 1u
 #define AGXW_SUBMIT_PRIVATE_VERSION_V2 2u
-#define AGXW_SUBMIT_PRIVATE_VERSION 3u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V3 3u
+#define AGXW_SUBMIT_PRIVATE_VERSION_V4 4u
+/* Version 3 remains the default for clients which do not need the D3D12
+ * placement-fence extension. */
+#define AGXW_SUBMIT_PRIVATE_VERSION AGXW_SUBMIT_PRIVATE_VERSION_V3
 
 /* Version 2 turns the old MBZ word into a bounded capability declaration.
  * The UMD sets this bit only after enumerating every shader/fixed-function GPU
@@ -2627,6 +2631,46 @@ struct agxw_submit_private_v3 {
     /* struct agxw_sync syncs[base.in_sync_count + base.out_sync_count]; */
 };
 
+/* Version 4 lets a D3D12 UMD describe the placement-fence operations which
+ * bracket one normal WDDM submit.  The KMD accepts an unsatisfied wait
+ * without blocking Dxgkrnl's SubmitCommand callback, preserves per-context
+ * FIFO order, and publishes the DMA buffer only after every wait is ready.
+ * Signal records let the completion path rescan monitored-fence waiters after
+ * the GPU has made the corresponding CurrentValue store visible.
+ *
+ * Records are ordered after the exact read-range vector and before the legacy
+ * agxw_sync vector.  A record names GPU virtual addresses supplied by the
+ * D3D12 runtime in D3D12DDI_FENCE; it never carries a private allocation or
+ * escape handle. */
+#define AGXW_MAX_FENCE_DEPENDENCIES_PER_SUBMIT 64u
+
+#define AGXW_SUBMIT_FENCE_WAIT           0x00000001u
+#define AGXW_SUBMIT_FENCE_SIGNAL         0x00000002u
+#define AGXW_SUBMIT_FENCE_BOTTOM_OF_PIPE 0x00000004u
+#define AGXW_SUBMIT_FENCE_FLAGS_ALL \
+    (AGXW_SUBMIT_FENCE_WAIT | AGXW_SUBMIT_FENCE_SIGNAL | \
+     AGXW_SUBMIT_FENCE_BOTTOM_OF_PIPE)
+
+struct agxw_submit_fence_dependency {
+    uint64_t current_gpu_va;
+    uint64_t monitored_gpu_va;
+    uint64_t value;
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+struct agxw_submit_private_v4 {
+    struct agxw_submit_private base;
+    uint32_t read_range_count;
+    uint32_t fence_dependency_count;
+    uint32_t reserved0;
+    uint32_t reserved1;
+    /* struct agxw_submit_read_range read_ranges[read_range_count]; */
+    /* struct agxw_submit_fence_dependency
+     *     fence_dependencies[fence_dependency_count]; */
+    /* struct agxw_sync syncs[base.in_sync_count + base.out_sync_count]; */
+};
+
 _Static_assert(offsetof(struct agxw_submit_private, version) == 0, "submit.version");
 _Static_assert(offsetof(struct agxw_submit_private, struct_size) == 4, "submit.struct_size");
 _Static_assert(offsetof(struct agxw_submit_private, in_sync_count) == 8, "submit.in_sync_count");
@@ -2640,6 +2684,31 @@ _Static_assert(offsetof(struct agxw_submit_private_v3, reserved) == 28,
                "submit_v3.reserved");
 _Static_assert(sizeof(struct agxw_submit_private_v3) == 32,
                "sizeof submit_private_v3");
+_Static_assert(offsetof(struct agxw_submit_fence_dependency,
+                        current_gpu_va) == 0,
+               "fence_dependency.current_gpu_va");
+_Static_assert(offsetof(struct agxw_submit_fence_dependency,
+                        monitored_gpu_va) == 8,
+               "fence_dependency.monitored_gpu_va");
+_Static_assert(offsetof(struct agxw_submit_fence_dependency, value) == 16,
+               "fence_dependency.value");
+_Static_assert(offsetof(struct agxw_submit_fence_dependency, flags) == 24,
+               "fence_dependency.flags");
+_Static_assert(offsetof(struct agxw_submit_fence_dependency, reserved) == 28,
+               "fence_dependency.reserved");
+_Static_assert(sizeof(struct agxw_submit_fence_dependency) == 32,
+               "sizeof submit_fence_dependency");
+_Static_assert(offsetof(struct agxw_submit_private_v4, read_range_count) == 24,
+               "submit_v4.read_range_count");
+_Static_assert(offsetof(struct agxw_submit_private_v4,
+                        fence_dependency_count) == 28,
+               "submit_v4.fence_dependency_count");
+_Static_assert(offsetof(struct agxw_submit_private_v4, reserved0) == 32,
+               "submit_v4.reserved0");
+_Static_assert(offsetof(struct agxw_submit_private_v4, reserved1) == 36,
+               "submit_v4.reserved1");
+_Static_assert(sizeof(struct agxw_submit_private_v4) == 40,
+               "sizeof submit_private_v4");
 
 /* -------------------------------------------------------------------------
  * Escapes -- D3DKMT_ESCAPE::pPrivateDriverData.
@@ -2773,11 +2842,48 @@ int agxw_submit_private_validate(const struct agxw_submit_private *submit,
 static inline const struct agxw_submit_read_range *
 agxw_submit_private_read_ranges(const struct agxw_submit_private *submit)
 {
-    if (submit == NULL || submit->version != AGXW_SUBMIT_PRIVATE_VERSION ||
+    if (submit == NULL ||
+        (submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
+         submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V4) ||
         submit->struct_size < sizeof(struct agxw_submit_private_v3))
         return NULL;
     return (const struct agxw_submit_read_range *)
         ((const uint8_t *)submit + submit->struct_size);
+}
+
+static inline uint32_t
+agxw_submit_private_read_range_count(
+    const struct agxw_submit_private *submit)
+{
+    if (submit == NULL)
+        return 0u;
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 &&
+        submit->struct_size == sizeof(struct agxw_submit_private_v3))
+        return ((const struct agxw_submit_private_v3 *)submit)->read_range_count;
+    if (submit->version == AGXW_SUBMIT_PRIVATE_VERSION_V4 &&
+        submit->struct_size == sizeof(struct agxw_submit_private_v4))
+        return ((const struct agxw_submit_private_v4 *)submit)->read_range_count;
+    return 0u;
+}
+
+static inline const struct agxw_submit_fence_dependency *
+agxw_submit_private_fence_dependencies(
+    const struct agxw_submit_private *submit)
+{
+    const struct agxw_submit_read_range *ranges;
+    uint32_t read_range_count;
+
+    if (submit == NULL ||
+        submit->version != AGXW_SUBMIT_PRIVATE_VERSION_V4 ||
+        submit->struct_size != sizeof(struct agxw_submit_private_v4))
+        return NULL;
+    ranges = agxw_submit_private_read_ranges(submit);
+    read_range_count = agxw_submit_private_read_range_count(submit);
+    if (ranges == NULL)
+        return NULL;
+    return (const struct agxw_submit_fence_dependency *)
+        ((const uint8_t *)ranges +
+         (size_t)read_range_count * sizeof(*ranges));
 }
 
 /* Validate an escape header and report the payload size the op requires.

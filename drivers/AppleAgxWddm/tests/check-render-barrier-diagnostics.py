@@ -114,7 +114,7 @@ require(
     "sticky generation is not published after the complete v30 record",
 )
 ddi = SUBMIT[
-    SUBMIT.index("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
+    SUBMIT.rindex("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
     SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
 ]
 require(

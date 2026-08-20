@@ -27,6 +27,17 @@ enum agxw_submit_status {
     AGXW_SUBMIT_ERR_PLAN = -4
 };
 
+enum agxw_submit_fence_status {
+    AGXW_SUBMIT_FENCE_READY = 0,
+    AGXW_SUBMIT_FENCE_PENDING = 1,
+    AGXW_SUBMIT_FENCE_ERR_ARGUMENT = -1,
+    AGXW_SUBMIT_FENCE_ERR_PRIVATE = -2,
+    AGXW_SUBMIT_FENCE_ERR_READ = -3
+};
+
+typedef int (*agxw_submit_fence_read_fn)(
+    void *context, uint64_t gpu_va, uint64_t *value);
+
 struct agxw_submit_preflight {
     struct ntasi_agx_submit_plan plan;
 };
@@ -74,6 +85,16 @@ int agxw_submit_preflight_build(
     bool prior_render_event,
     bool prior_compute_event,
     struct agxw_submit_preflight *out);
+
+/* Check only the canonical wait prefix of a validated version-4 packet.
+ * READY also covers older packet versions and a version-4 packet with no
+ * waits.  The platform callback reads one aligned current-value GPU VA from
+ * the submitting process address space while its page tables are stable. */
+int agxw_submit_fence_waits_ready(
+    const struct agxw_submit_private *private_data,
+    uint32_t private_size,
+    agxw_submit_fence_read_fn read,
+    void *read_context);
 
 /* Reserve, materialize, and compose into non-live backing.  Queue mutation is
  * limited to a PREPARED reservation.  Any failure after reserve aborts that

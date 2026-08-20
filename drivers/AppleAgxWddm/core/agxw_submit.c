@@ -4,6 +4,40 @@
 
 #include <string.h>
 
+int agxw_submit_fence_waits_ready(
+    const struct agxw_submit_private *private_data, uint32_t private_size,
+    agxw_submit_fence_read_fn read, void *read_context)
+{
+    const struct agxw_submit_fence_dependency *dependencies;
+    uint32_t count;
+    uint32_t index;
+
+    if (private_data == NULL)
+        return AGXW_SUBMIT_FENCE_ERR_ARGUMENT;
+    if (agxw_submit_private_validate(private_data, private_size) != 0)
+        return AGXW_SUBMIT_FENCE_ERR_PRIVATE;
+    if (private_data->version != AGXW_SUBMIT_PRIVATE_VERSION_V4)
+        return AGXW_SUBMIT_FENCE_READY;
+    count = ((const struct agxw_submit_private_v4 *)private_data)->
+        fence_dependency_count;
+    dependencies = agxw_submit_private_fence_dependencies(private_data);
+    if (count != 0u && dependencies == NULL)
+        return AGXW_SUBMIT_FENCE_ERR_PRIVATE;
+    for (index = 0u; index < count; index++) {
+        uint64_t current;
+
+        if ((dependencies[index].flags & AGXW_SUBMIT_FENCE_WAIT) == 0u)
+            break;
+        if (read == NULL ||
+            read(read_context, dependencies[index].current_gpu_va,
+                 &current) != 0)
+            return AGXW_SUBMIT_FENCE_ERR_READ;
+        if (current < dependencies[index].value)
+            return AGXW_SUBMIT_FENCE_PENDING;
+    }
+    return AGXW_SUBMIT_FENCE_READY;
+}
+
 int agxw_submit_preflight_build(
     const uint8_t *cmdbuf, size_t cmdbuf_size,
     const struct agxw_submit_private *private_data, uint32_t private_size,

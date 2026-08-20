@@ -318,6 +318,7 @@ static NTSTATUS AgxwAddDevice(const PDEVICE_OBJECT PhysicalDeviceObject,
     adapter->DxgkInterruptSynchronizeOwner = 0;
     ExInitializeFastMutex(&adapter->DxgkInterruptSynchronizeMutex);
     AgxwCompletionInitializeDeferred(adapter);
+    AgxwSubmitFenceDependencyInitialize(adapter);
     agxw_completion_store_init(&adapter->CompletionStore);
     agxw_hardware_state_init(&adapter->HardwareState);
     agxw_lifecycle_init(&adapter->Lifecycle);
@@ -1482,6 +1483,16 @@ static NTSTATUS AgxwCloseAndDrainSubmissions(PAGXW_ADAPTER Adapter)
     (VOID)InterlockedExchange(
         &Adapter->SubmitDrainRemaining, remaining);
     if (remaining != 0) {
+        KeMemoryBarrier();
+        (VOID)InterlockedExchange(&Adapter->SubmitStopping, 0);
+        return STATUS_DEVICE_BUSY;
+    }
+    /* No dependency worker can enter after SubmitStopping is published and
+     * SubmitInFlight reached zero.  Fault every accepted-but-unpublished v4
+     * packet now, while the scheduler notification path is still open, so a
+     * placement wait can never pin a PnP stop indefinitely or disappear
+     * without a terminal SubmissionFenceId. */
+    if (!AgxwSubmitFenceDependencyAbort(Adapter)) {
         KeMemoryBarrier();
         (VOID)InterlockedExchange(&Adapter->SubmitStopping, 0);
         return STATUS_DEVICE_BUSY;

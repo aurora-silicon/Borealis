@@ -618,6 +618,12 @@ NTSTATUS AgxwDestroyContext(HANDLE hContext)
         return STATUS_INVALID_HANDLE;
     }
     adapter = context->Adapter;
+    /* Dxgkrnl normally retains a context until all accepted scheduler fences
+     * complete.  Keep that lifetime rule explicit for v4 D3D12 placement
+     * waits: a malformed teardown sequence must not free the per-context FIFO
+     * anchor while the dependency pump still owns a deep-copied submit. */
+    if (!AgxwSubmitFenceDependencyContextIdle(adapter, context))
+        return STATUS_DEVICE_BUSY;
 
     if (context->SystemContext) {
         AgxwContextLock(adapter);
