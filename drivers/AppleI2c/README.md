@@ -1,10 +1,9 @@
 # Apple I2C (PASemi) Controller Driver
 
-This is a scaffold ARM64 KMDF driver for the Apple/PASemi I2C controller
+This is an ARM64 KMDF shell for the Apple/PASemi I2C controller
 found on Apple Silicon platforms, enumerated here as `ACPI\NTAS0021`. I2C is
 exposed as an SPB peripheral: sensors, PD controllers, and other simple
-targets sit behind it. This driver is **not** production ready and has never
-been built or run on real hardware -- see "Status" below.
+targets sit behind it. The driver is not hardware-validated yet.
 
 ## Provenance
 
@@ -39,20 +38,12 @@ Modeled (pure integer codec, host-tested):
 - `ntasi_i2c_mrxfifo_decode`, `ntasi_i2c_status_xfer_ended` /
   `_status_xfer_busy` -- MRXFIFO/SMSTA decoders.
 
-Explicitly **not** modeled by the portable core, and **not** implemented by
-this KMDF scaffold either (see `NEEDS-HARDWARE` markers in `AppleI2c.c`):
+Explicitly **not** modeled by the portable core or implemented by the KMDF
+shell:
 
-- The actual MMIO reads/writes to MTXFIFO/MRXFIFO/SMSTA/CTL against a real
-  register base -- `AppleI2cRead32`/`Write32` exist and are wired to one
-  real word-write in `AppleI2cTransfer` as a demonstration, but the function
-  fails closed (`STATUS_NOT_IMPLEMENTED`) before anything relies on a
-  transfer actually completing.
+- MMIO reads and writes to MTXFIFO/MRXFIFO/SMSTA/CTL.
 - The ADT lookup and **PMGR power-enable** that must run before the PASemi
-  block will respond to MMIO at all (`i2c_init` in m1n1). `apple-pmgr-core`
-  is a separate, not-yet-built seam (`drivers/_SCAFFOLD_SPEC.md`,
-  `ACPI\NTAS0030`); until it exists, `AppleI2cEvtD0Entry` leaves
-  `Context->HardwareReady = FALSE` rather than pretend the bus works.
-  I2C support is out of scope for `AppleI2c`.
+  block will respond to MMIO at all (`i2c_init` in m1n1).
 - FIFO push/pop timing. m1n1 polls MRXFIFO for `!EMPTY` in a
   10 us/5000-iteration loop and SMSTA for `XFER_ENDED` in a 50000-iteration
   loop -- both loop bounds are integration behavior the portable core
@@ -74,14 +65,12 @@ this KMDF scaffold either (see `NEEDS-HARDWARE` markers in `AppleI2c.c`):
 
 - **Host tests**: `AppleI2cCore` is fully covered by `tests/run-host-tests.sh`
   (plain `cc`, strict warnings, repeated under Clang ASan/UBSan when
-  available). This is the only part of the driver that is actually verified.
-- **KMDF build**: `AppleI2c.vcxproj` is well-formed and lists every source
-  file, but it is **unverified-on-host** -- there is no WDK on this Mac, so
-  it has never been compiled. Building and testing on real Windows-ARM64
-  hardware is future work.
+  available).
+- **KMDF build**: the source cross-builds as an ARM64 PE driver with the
+  repository's clang-cl/WDK toolchain.
 - **Hardware bring-up**: fails closed everywhere it would otherwise need to
-  guess a hardware constant (PMGR sequence, timing-loop bounds, ACPI
-  resource shape). See the `NEEDS-HARDWARE` comments in `AppleI2c.c`.
+  guess a hardware constant (PMGR sequence, timing-loop bounds, or ACPI
+  resource shape).
 
 Run the host tests with:
 
