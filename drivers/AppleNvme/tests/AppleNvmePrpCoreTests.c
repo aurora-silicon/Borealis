@@ -106,6 +106,10 @@ static void test_rejections(void)
         {UINT64_C(0x200000), 0x800},
         {UINT64_C(0x300000), 0x800},
     };
+    struct ntasi_ans_dma_segment late_gap[] = {
+        {UINT64_C(0x500000), 0x1800},
+        {UINT64_C(0x600000), 0x800},
+    };
     uint64_t entries[NTASI_ANS_PRPS_PER_PAGE];
     struct ntasi_ans_prp_list_page page = {
         entries, UINT64_C(0x400000),
@@ -118,6 +122,13 @@ static void test_rejections(void)
     check(ntasi_ans_prp_build(midpage_gap, 2, 0x1000, NULL, 0,
                               &mapping) == NTASI_ANS_PRP_ERR_LAYOUT,
           "mid-page DMA discontinuity rejected");
+    memset(&mapping, 0xa5, sizeof(mapping));
+    check(ntasi_ans_prp_build(late_gap, 2, 0x2000, NULL, 0,
+                              &mapping) == NTASI_ANS_PRP_ERR_LAYOUT,
+          "late DMA discontinuity rejected");
+    check(mapping.prp1 == 0 && mapping.prp2 == 0 &&
+              mapping.data_pages == 0 && mapping.list_pages_used == 0,
+          "failed build publishes no partial PRP mapping");
     check(ntasi_ans_prp_build(&short_segment, 1, 0x3000, NULL, 0,
                               &mapping) == NTASI_ANS_PRP_ERR_LIST_SPACE,
           "missing PRP list storage rejected before publication");

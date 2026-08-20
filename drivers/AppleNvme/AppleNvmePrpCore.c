@@ -95,6 +95,7 @@ int ntasi_ans_prp_build(const struct ntasi_ans_dma_segment *segments,
                         struct ntasi_ans_prp_mapping *mapping)
 {
     struct dma_cursor cursor = {segments, segment_count, 0, 0};
+    struct ntasi_ans_prp_mapping built;
     uint64_t first_address;
     uint64_t ignored_address;
     size_t first_length;
@@ -106,8 +107,10 @@ int ntasi_ans_prp_build(const struct ntasi_ans_dma_segment *segments,
     size_t data_index;
     int status;
 
-    if (segments == NULL || segment_count == 0 || transfer_size == 0 ||
-        mapping == NULL)
+    if (mapping == NULL)
+        return NTASI_ANS_PRP_ERR_ARGUMENT;
+    *mapping = (struct ntasi_ans_prp_mapping){0};
+    if (segments == NULL || segment_count == 0 || transfer_size == 0)
         return NTASI_ANS_PRP_ERR_ARGUMENT;
     if (segments[0].address == 0 || segments[0].length == 0)
         return NTASI_ANS_PRP_ERR_RANGE;
@@ -135,7 +138,7 @@ int ntasi_ans_prp_build(const struct ntasi_ans_dma_segment *segments,
         memset(list_pages[list_index].entries, 0, NTASI_ANS_PRP_PAGE_SIZE);
     }
 
-    *mapping = (struct ntasi_ans_prp_mapping){
+    built = (struct ntasi_ans_prp_mapping){
         .prp1 = first_address,
         .data_pages = data_pages + 1u,
         .list_pages_used = required_lists,
@@ -154,7 +157,7 @@ int ntasi_ans_prp_build(const struct ntasi_ans_dma_segment *segments,
             return NTASI_ANS_PRP_ERR_LAYOUT;
         remaining -= chunk;
         if (data_pages == 1) {
-            mapping->prp2 = page_address;
+            built.prp2 = page_address;
             continue;
         }
         if (entry_index == NTASI_ANS_PRPS_PER_PAGE - 1u &&
@@ -167,6 +170,9 @@ int ntasi_ans_prp_build(const struct ntasi_ans_dma_segment *segments,
         list_pages[list_index].entries[entry_index++] = page_address;
     }
     if (data_pages > 1)
-        mapping->prp2 = list_pages[0].dma_address;
-    return remaining == 0 ? NTASI_ANS_PRP_OK : NTASI_ANS_PRP_ERR_RANGE;
+        built.prp2 = list_pages[0].dma_address;
+    if (remaining != 0)
+        return NTASI_ANS_PRP_ERR_RANGE;
+    *mapping = built;
+    return NTASI_ANS_PRP_OK;
 }

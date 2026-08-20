@@ -41,7 +41,8 @@ size_t ntasi_ans_prp_list_pages_required(uint64_t first_address,
 /*
  * Maps an ordered DMA scatter/gather list into NVMe PRP1/PRP2 and chained
  * list pages. Discontinuities are legal only on controller page boundaries.
- * Extra bytes at the end of the final DMA segment are ignored.
+ * Extra bytes at the end of the final DMA segment are ignored. On failure,
+ * `mapping` is zeroed and contains no publishable PRP addresses.
  */
 int ntasi_ans_prp_build(const struct ntasi_ans_dma_segment *segments,
                         size_t segment_count,
