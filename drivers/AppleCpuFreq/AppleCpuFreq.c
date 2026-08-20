@@ -207,7 +207,6 @@ AppleCpuFreqEvtSampleTimer(
     PAPPLE_CPUFREQ_CONTEXT context = AppleCpuFreqGetContext(device);
     ULONG busyPct[APPLE_CPUFREQ_MAX_CLUSTERS];
     ULONG index;
-    BOOLEAN rearm;
 
     WdfWaitLockAcquire(context->Lock, NULL);
 
@@ -243,12 +242,10 @@ AppleCpuFreqEvtSampleTimer(
             (VOID)AppleCpuFreqSetClusterPState(context, index, target);
     }
 
-    rearm = context->SamplerRunning;
-    WdfWaitLockRelease(context->Lock);
-
-    if (rearm)
+    if (context->SamplerRunning)
         WdfTimerStart(context->SampleTimer,
                       WDF_REL_TIMEOUT_IN_MS(context->SampleIntervalMs));
+    WdfWaitLockRelease(context->Lock);
 }
 
 static ULONG
@@ -409,7 +406,6 @@ AppleCpuFreqEvtDeviceAdd(
 
     context = AppleCpuFreqGetContext(device);
     RtlZeroMemory(context, sizeof(*context));
-    context->Device = device;
     context->Chip = &ntasi_cpufreq_chip_t6020;
 
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &context->Lock);

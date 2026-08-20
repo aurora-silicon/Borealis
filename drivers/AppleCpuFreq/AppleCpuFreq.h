@@ -9,8 +9,6 @@
 #include "AppleCpuFreqCore.h"
 #include "AppleCpuFreqIoctl.h"
 
-#define APPLE_CPUFREQ_TAG 'FpcA'
-
 /* Bounded by APPLE_CPUFREQ_MAX_CLUSTERS in the IOCTL contract. */
 #define APPLE_CPUFREQ_MAX_CPUS 32u
 
@@ -75,7 +73,6 @@ typedef struct _APPLE_CPUFREQ_CLUSTER {
 } APPLE_CPUFREQ_CLUSTER, *PAPPLE_CPUFREQ_CLUSTER;
 
 typedef struct _APPLE_CPUFREQ_CONTEXT {
-    WDFDEVICE Device;
     const struct ntasi_cpufreq_chip_desc *Chip;
     APPLE_CPUFREQ_CLUSTER Clusters[APPLE_CPUFREQ_MAX_CLUSTERS];
     ULONG ClusterCount;
