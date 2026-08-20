@@ -475,6 +475,111 @@ TestSizingQuirkPrecondition(void)
           "with everything broken the first refusal wins");
 }
 
+static void
+TestTxFramePlan(void)
+{
+    struct apple_bcm_wifi_tx_frame_plan plan;
+    uint8_t frame[64];
+    static const uint8_t destination[6] = {0x10u, 0x11u, 0x12u,
+                                            0x13u, 0x14u, 0x15u};
+    static const uint8_t source[6] = {0x20u, 0x21u, 0x22u,
+                                      0x23u, 0x24u, 0x25u};
+    size_t index;
+
+    memset(frame, 0, sizeof(frame));
+    memcpy(frame, destination, sizeof(destination));
+    memcpy(frame + 6u, source, sizeof(source));
+    frame[12] = 0x08u;
+    frame[13] = 0x00u;
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_ETHERNET &&
+              plan.payload_offset == APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE &&
+              plan.ethernet_length == sizeof(frame) &&
+              memcmp(plan.ethernet_header, frame,
+                     APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE) == 0,
+          "an Ethernet packet remains byte-for-byte Ethernet");
+
+    /* To-DS station transmit: DA is Address3 and SA is Address2. */
+    memset(frame, 0, sizeof(frame));
+    frame[0] = 0x08u;
+    frame[1] = 0x01u;
+    memcpy(frame + 10u, source, sizeof(source));
+    memcpy(frame + 16u, destination, sizeof(destination));
+    frame[24] = 0xaau;
+    frame[25] = 0xaau;
+    frame[26] = 0x03u;
+    frame[30] = 0x08u;
+    frame[31] = 0x00u;
+    for (index = 32u; index < sizeof(frame); ++index)
+        frame[index] = (uint8_t)index;
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI &&
+              plan.frame_control == 0x0108u &&
+              plan.payload_offset == 32u && plan.ethernet_length == 46u &&
+              memcmp(plan.ethernet_header, destination, 6u) == 0 &&
+              memcmp(plan.ethernet_header + 6u, source, 6u) == 0 &&
+              plan.ethernet_header[12] == 0x08u &&
+              plan.ethernet_header[13] == 0x00u,
+          "To-DS native Wi-Fi plans the same Ethernet frame as the golden "
+          "translator");
+
+    /* From-DS station receive shape: DA is Address1 and SA is Address3. */
+    frame[1] = 0x02u;
+    memcpy(frame + 4u, destination, sizeof(destination));
+    memcpy(frame + 16u, source, sizeof(source));
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI &&
+              memcmp(plan.ethernet_header, destination, 6u) == 0 &&
+              memcmp(plan.ethernet_header + 6u, source, 6u) == 0,
+          "From-DS address selection is preserved");
+
+    /* Four-address QoS + ordered frame uses the maximum 36-byte MAC header,
+     * proving the fixed 44-byte prefix covers every byte the planner reads. */
+    memset(frame, 0, sizeof(frame));
+    frame[0] = 0x88u;
+    frame[1] = 0x83u;
+    memcpy(frame + 16u, destination, sizeof(destination));
+    memcpy(frame + 24u, source, sizeof(source));
+    frame[36] = 0xaau;
+    frame[37] = 0xaau;
+    frame[38] = 0x03u;
+    frame[42] = 0x86u;
+    frame[43] = 0xddu;
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI &&
+              plan.payload_offset == APPLE_BCM_WIFI_TX_PREFIX_SIZE &&
+              plan.ethernet_length == 34u &&
+              memcmp(plan.ethernet_header, destination, 6u) == 0 &&
+              memcmp(plan.ethernet_header + 6u, source, 6u) == 0 &&
+              plan.ethernet_header[12] == 0x86u &&
+              plan.ethernet_header[13] == 0xddu,
+          "the maximum native header is planned without reading past prefix");
+
+    frame[36] = 0u;
+    CHECK(AppleBcmWifiPlanTxFrame(frame, APPLE_BCM_WIFI_TX_PREFIX_SIZE,
+                                  sizeof(frame), &plan) == 1 &&
+              plan.kind == APPLE_BCM_WIFI_TX_FRAME_INVALID_NATIVE_WIFI &&
+              plan.payload_offset == APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE &&
+              plan.ethernet_length == sizeof(frame),
+          "a data-looking packet without SNAP keeps the golden Ethernet "
+          "fallback");
+
+    CHECK(AppleBcmWifiPlanTxFrame(frame,
+                                  APPLE_BCM_WIFI_TX_PREFIX_SIZE - 1u,
+                                  sizeof(frame), &plan) == 0,
+          "a truncated inspection prefix is rejected");
+    CHECK(AppleBcmWifiPlanTxFrame(frame, 13u, 13u, &plan) == 0,
+          "a frame shorter than an Ethernet header is rejected");
+    CHECK(AppleBcmWifiPlanTxFrame(NULL, 0u, sizeof(frame), &plan) == 0 &&
+              AppleBcmWifiPlanTxFrame(frame, sizeof(frame), sizeof(frame),
+                                      NULL) == 0,
+          "NULL planner inputs are rejected");
+}
+
 int
 main(void)
 {
@@ -490,6 +595,7 @@ main(void)
     TestFlowRingIdStart();
     TestPollDrainArbitration();
     TestSizingQuirkPrecondition();
+    TestTxFramePlan();
 
     if (g_failures != 0) {
         fprintf(stderr, "%d failure(s)\n", g_failures);

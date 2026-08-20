@@ -10620,13 +10620,13 @@ AppleBcmWifiHwCreateTxFlowRing(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 }
 
 BOOLEAN
-AppleBcmWifiHwTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
-                       const UCHAR *Frame, ULONG FrameLength)
+AppleBcmWifiHwSubmitPreparedTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                                     ULONG FrameLength)
 {
     PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
     APPLE_BCM_WIFI_TX_POST post;
     ULONG bufferIndex;
-    PUCHAR bounce;
+    PUCHAR frame;
     uint64_t bounceIova;
     BOOLEAN isDhcp = FALSE;
 
@@ -10634,52 +10634,49 @@ AppleBcmWifiHwTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * ethertype, and whether it is EAPOL (0x888E) -- BEFORE the flow-ring/length
      * gates below, so a frame dropped by those gates is still counted. This is
      * how we learn whether the 4-way handshake's M2/M4 ever leave the host. */
-    if (FrameLength >= 14) {
+    bufferIndex = hw->TxNextBuffer % APPLE_BCM_WIFI_TX_BUFFER_COUNT;
+    frame = hw->TxPoolVirtual == NULL
+                ? NULL
+                : hw->TxPoolVirtual +
+                      (SIZE_T)bufferIndex * APPLE_BCM_WIFI_TX_BUFFER_SIZE;
+
+    if (frame != NULL && FrameLength >= APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE) {
         struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
-        uint32_t et = ((uint32_t)Frame[12] << 8) | (uint32_t)Frame[13];
+        uint32_t et = ((uint32_t)frame[12] << 8) | (uint32_t)frame[13];
         t->dp_tx_total++;
         t->dp_tx_last_ethertype = et;
-        RtlCopyMemory(t->dp_tx_last_da, Frame, 6);
+        RtlCopyMemory(t->dp_tx_last_da, frame, 6);
         if (et == 0x888Eu)
             t->dp_tx_eapol++;
     }
 
-    if (!hw->TxFlowRing.Live || !hw->FirmwareRunning)
+    if (frame == NULL || !hw->TxFlowRing.Live || !hw->FirmwareRunning)
         return FALSE;
     /* An 802.3 frame must at least carry its own 14-byte header, which the
      * msgbuf descriptor copies inline. */
-    if (FrameLength < 14 || FrameLength > APPLE_BCM_WIFI_TX_BUFFER_SIZE)
+    if (FrameLength < APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE ||
+        FrameLength > APPLE_BCM_WIFI_TX_BUFFER_SIZE)
         return FALSE;
 
     /* IPv4/UDP DHCP Discover or Request: correlate the exact msgbuf request
      * id with its firmware TX_STATUS rather than inferring success from the
      * host-side ring write. The bounds also cover variable IPv4 IHL. */
-    if (FrameLength >= 14u + 20u + 8u && Frame[12] == 0x08u &&
-        Frame[13] == 0x00u && (Frame[14] >> 4) == 4u) {
-        ULONG ipHeaderLength = (ULONG)(Frame[14] & 0x0fu) * 4u;
+    if (FrameLength >= 14u + 20u + 8u && frame[12] == 0x08u &&
+        frame[13] == 0x00u && (frame[14] >> 4) == 4u) {
+        ULONG ipHeaderLength = (ULONG)(frame[14] & 0x0fu) * 4u;
 
         if (ipHeaderLength >= 20u &&
-            FrameLength >= 14u + ipHeaderLength + 8u && Frame[23] == 17u) {
-            const UCHAR *udp = Frame + 14u + ipHeaderLength;
+            FrameLength >= 14u + ipHeaderLength + 8u && frame[23] == 17u) {
+            const UCHAR *udp = frame + 14u + ipHeaderLength;
 
             isDhcp = udp[0] == 0x00u && udp[1] == 0x44u &&
                      udp[2] == 0x00u && udp[3] == 0x43u;
         }
     }
 
-    bufferIndex = hw->TxNextBuffer % APPLE_BCM_WIFI_TX_BUFFER_COUNT;
     hw->TxBufferIsDhcp[bufferIndex] = 0;
-    bounce = hw->TxPoolVirtual +
-             (SIZE_T)bufferIndex * APPLE_BCM_WIFI_TX_BUFFER_SIZE;
     bounceIova = hw->TxPoolIova +
                  (uint64_t)bufferIndex * APPLE_BCM_WIFI_TX_BUFFER_SIZE;
-
-    /*
-     * Copy into the DART-mapped arena. See AppleBcmWifiHardware.h: the OS's
-     * TX fragments are not in the arena and cannot be mapped per packet
-     * without a shared-domain TLB flush per packet.
-     */
-    RtlCopyMemory(bounce, Frame, FrameLength);
 
     RtlZeroMemory(&post, sizeof(post));
     post.Header.Type = APPLE_BCM_WIFI_MSG_TX_POST;
@@ -10697,7 +10694,8 @@ AppleBcmWifiHwTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * its Ethernet header twice and been 14 bytes too long -- corrupt on the
      * wire, with nothing on the host side to notice.
      */
-    RtlCopyMemory(post.EthernetHeader, Frame, 14);
+    RtlCopyMemory(post.EthernetHeader, frame,
+                  APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE);
     /*
      * flags: FRAME_802_3 (0x01) in the low 3 bits, priority in bits 7:5
      * (msgbuf.c:62-65,747-749). A zero here is neither 802.3 nor 802.11 and
@@ -10706,9 +10704,13 @@ AppleBcmWifiHwTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      */
     post.Flags = APPLE_BCM_WIFI_PKT_FLAGS_FRAME_802_3;
     post.SegmentCount = 1;
-    post.DataBufferAddress.Low = (uint32_t)((bounceIova + 14u) & 0xffffffffu);
-    post.DataBufferAddress.High = (uint32_t)((bounceIova + 14u) >> 32);
-    post.DataLength = (uint16_t)(FrameLength - 14u);
+    post.DataBufferAddress.Low =
+        (uint32_t)((bounceIova + APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE) &
+                   0xffffffffu);
+    post.DataBufferAddress.High =
+        (uint32_t)((bounceIova + APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE) >> 32);
+    post.DataLength =
+        (uint16_t)(FrameLength - APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE);
 
     AppleBcmDartArenaWriteBarrier();
     if (!AppleBcmWifiRingSubmit(Context, &hw->TxFlowRing, &post,
@@ -10722,6 +10724,19 @@ AppleBcmWifiHwTransmit(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     }
     hw->TxNextBuffer++;
     return TRUE;
+}
+
+PUCHAR
+AppleBcmWifiHwGetTxBuffer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    PAPPLE_BCM_WIFI_HARDWARE hw = &Context->Hardware;
+    ULONG bufferIndex;
+
+    if (hw->TxPoolVirtual == NULL)
+        return NULL;
+    bufferIndex = hw->TxNextBuffer % APPLE_BCM_WIFI_TX_BUFFER_COUNT;
+    return hw->TxPoolVirtual +
+           (SIZE_T)bufferIndex * APPLE_BCM_WIFI_TX_BUFFER_SIZE;
 }
 
 /* ==========================================================================

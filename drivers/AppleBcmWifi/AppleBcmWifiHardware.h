@@ -1822,10 +1822,16 @@ VOID AppleBcmWifiHwServiceRings(
 ULONG AppleBcmWifiHwPollService(
     struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
 
-/* Post one TX frame onto the flow ring. Copies into an arena bounce buffer.
- * Returns FALSE if the ring is full or no bounce buffer is free. */
-BOOLEAN AppleBcmWifiHwTransmit(struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context,
-                               const UCHAR *Frame, ULONG FrameLength);
+/* Returns the current single-queue TX slot in the DART arena.  The caller may
+ * fill it and then call AppleBcmWifiHwSubmitPreparedTransmit(), avoiding an
+ * intermediate full-frame copy.  TX capabilities expose one queue, so only
+ * one producer can hold this pointer. */
+PUCHAR AppleBcmWifiHwGetTxBuffer(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context);
+
+/* Submit the current TX slot after the caller has filled FrameLength bytes. */
+BOOLEAN AppleBcmWifiHwSubmitPreparedTransmit(
+    struct _APPLE_BCM_WIFI_DEVICE_CONTEXT *Context, ULONG FrameLength);
 
 /* Create the single TX flow ring for the primary interface. */
 NTSTATUS AppleBcmWifiHwCreateTxFlowRing(

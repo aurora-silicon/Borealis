@@ -4027,91 +4027,115 @@ AppleBcmWifiEthernetToNativeWifi(
 }
 
 static BOOLEAN
-AppleBcmWifiNativeWifiToEthernet(
-    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UCHAR *Frame, PULONG FrameLength)
+AppleBcmWifiPrepareTxPacket(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                            const NET_RING *FragmentRing,
+                            const NET_PACKET *Packet, PULONG PreparedLength)
 {
-    UCHAR destination[6];
-    UCHAR source[6];
-    UCHAR etherType[2];
-    ULONG headerLength = APPLE_BCM_WIFI_DOT11_DATA_HEADER_SIZE;
-    ULONG payloadLength;
-    BOOLEAN toDs;
-    BOOLEAN fromDs;
-    BOOLEAN qos;
-    BOOLEAN order;
-    USHORT frameControl;
+    struct apple_bcm_wifi_tx_frame_plan plan;
+    UCHAR prefix[APPLE_BCM_WIFI_TX_PREFIX_SIZE];
+    PUCHAR txBuffer;
+    ULONG frameLength = 0;
+    ULONG prefixLength = 0;
+    ULONG fragmentIndex = Packet->FragmentIndex;
+    ULONG remaining = Packet->FragmentCount;
+    ULONG payloadCopied = 0;
+    SIZE_T payloadOffset;
 
-    if (*FrameLength < APPLE_BCM_WIFI_DOT11_DATA_HEADER_SIZE) {
-        Context->StartTelemetry.tx_ethernet_passthrough++;
-        return TRUE;
+    *PreparedLength = 0;
+    while (remaining-- > 0) {
+        NET_FRAGMENT *fragment =
+            NetRingGetFragmentAtIndex(FragmentRing, fragmentIndex);
+        NET_FRAGMENT_VIRTUAL_ADDRESS *virtualAddress =
+            NetExtensionGetFragmentVirtualAddress(
+                &Context->TxVirtualAddressExtension, fragmentIndex);
+        ULONG copyLength;
+
+        if (virtualAddress == NULL || virtualAddress->VirtualAddress == NULL ||
+            fragment->Offset > fragment->Capacity ||
+            fragment->ValidLength > fragment->Capacity - fragment->Offset ||
+            fragment->ValidLength >
+                APPLE_BCM_WIFI_TX_BUFFER_SIZE - frameLength)
+            return FALSE;
+
+        copyLength = (ULONG)fragment->ValidLength;
+        if (copyLength > sizeof(prefix) - prefixLength)
+            copyLength = (ULONG)sizeof(prefix) - prefixLength;
+        if (copyLength != 0) {
+            RtlCopyMemory(prefix + prefixLength,
+                          (PUCHAR)virtualAddress->VirtualAddress +
+                              fragment->Offset,
+                          copyLength);
+            prefixLength += copyLength;
+        }
+        frameLength += (ULONG)fragment->ValidLength;
+        fragmentIndex = NetRingIncrementIndex(FragmentRing, fragmentIndex);
     }
 
-    frameControl = (USHORT)((USHORT)Frame[0] | ((USHORT)Frame[1] << 8));
-    if ((Frame[0] & 0x03u) != 0u || (Frame[0] & 0x0cu) != 0x08u) {
-        Context->StartTelemetry.tx_ethernet_passthrough++;
-        return TRUE;
-    }
-    toDs = (BOOLEAN)((Frame[1] & 0x01u) != 0u);
-    fromDs = (BOOLEAN)((Frame[1] & 0x02u) != 0u);
-    qos = (BOOLEAN)((Frame[0] & 0x80u) != 0u);
-    order = (BOOLEAN)((Frame[1] & 0x80u) != 0u);
-    if (toDs && fromDs)
-        headerLength += 6u;
-    if (qos)
-        headerLength += 2u;
-    if (qos && order)
-        headerLength += 4u;
+    if (!AppleBcmWifiPlanTxFrame(prefix, prefixLength, frameLength, &plan) ||
+        plan.ethernet_length > APPLE_BCM_WIFI_TX_BUFFER_SIZE)
+        return FALSE;
 
-    Context->StartTelemetry.tx_last_frame_control = frameControl;
-    if (*FrameLength < headerLength + APPLE_BCM_WIFI_LLC_SNAP_HEADER_SIZE ||
-        Frame[headerLength + 0u] != 0xaau ||
-        Frame[headerLength + 1u] != 0xaau ||
-        Frame[headerLength + 2u] != 0x03u ||
-        Frame[headerLength + 3u] != 0x00u ||
-        Frame[headerLength + 4u] != 0x00u ||
-        Frame[headerLength + 5u] != 0x00u) {
-        /* A mode-1 queue can still receive an already-decapsulated Ethernet
-         * frame on some framework builds. Preserve it, but make the ambiguity
-         * visible instead of corrupting it as an 802.11 packet. */
-        Context->StartTelemetry.tx_native_translate_failed++;
-        Context->StartTelemetry.tx_ethernet_passthrough++;
-        return TRUE;
+    txBuffer = AppleBcmWifiHwGetTxBuffer(Context);
+    if (txBuffer == NULL)
+        return FALSE;
+    RtlCopyMemory(txBuffer, plan.ethernet_header,
+                  APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE);
+
+    fragmentIndex = Packet->FragmentIndex;
+    remaining = Packet->FragmentCount;
+    payloadOffset = plan.payload_offset;
+    while (remaining-- > 0) {
+        NET_FRAGMENT *fragment =
+            NetRingGetFragmentAtIndex(FragmentRing, fragmentIndex);
+        NET_FRAGMENT_VIRTUAL_ADDRESS *virtualAddress =
+            NetExtensionGetFragmentVirtualAddress(
+                &Context->TxVirtualAddressExtension, fragmentIndex);
+        SIZE_T fragmentLength = fragment->ValidLength;
+
+        if (payloadOffset >= fragmentLength) {
+            payloadOffset -= fragmentLength;
+        } else {
+            SIZE_T copyLength = fragmentLength - payloadOffset;
+
+            RtlCopyMemory(txBuffer + APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE +
+                              payloadCopied,
+                          (PUCHAR)virtualAddress->VirtualAddress +
+                              fragment->Offset + payloadOffset,
+                          copyLength);
+            payloadCopied += (ULONG)copyLength;
+            payloadOffset = 0;
+        }
+        fragmentIndex = NetRingIncrementIndex(FragmentRing, fragmentIndex);
     }
 
-    Context->StartTelemetry.tx_native_frames_seen++;
-    if (toDs && !fromDs) {
-        RtlCopyMemory(destination, Frame + 16u, 6u); /* Address 3 */
-        RtlCopyMemory(source, Frame + 10u, 6u);      /* Address 2 */
-    } else if (!toDs && fromDs) {
-        RtlCopyMemory(destination, Frame + 4u, 6u);  /* Address 1 */
-        RtlCopyMemory(source, Frame + 16u, 6u);      /* Address 3 */
-    } else if (toDs && fromDs) {
-        RtlCopyMemory(destination, Frame + 16u, 6u); /* Address 3 */
-        RtlCopyMemory(source, Frame + 24u, 6u);      /* Address 4 */
+    if (payloadOffset != 0 ||
+        payloadCopied !=
+            (ULONG)(plan.ethernet_length -
+                    APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE))
+        return FALSE;
+
+    if (plan.kind == APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI) {
+        Context->StartTelemetry.tx_native_frames_seen++;
+        Context->StartTelemetry.tx_dot11_to_ethernet++;
+        Context->StartTelemetry.tx_last_frame_control = plan.frame_control;
     } else {
-        RtlCopyMemory(destination, Frame + 4u, 6u);  /* Address 1 */
-        RtlCopyMemory(source, Frame + 10u, 6u);      /* Address 2 */
+        Context->StartTelemetry.tx_ethernet_passthrough++;
+        if (plan.kind == APPLE_BCM_WIFI_TX_FRAME_INVALID_NATIVE_WIFI) {
+            Context->StartTelemetry.tx_native_translate_failed++;
+            Context->StartTelemetry.tx_last_frame_control = plan.frame_control;
+        }
     }
-    etherType[0] = Frame[headerLength + 6u];
-    etherType[1] = Frame[headerLength + 7u];
-    payloadLength = *FrameLength - headerLength -
-                    APPLE_BCM_WIFI_LLC_SNAP_HEADER_SIZE;
-    RtlMoveMemory(Frame + 14u,
-                  Frame + headerLength + APPLE_BCM_WIFI_LLC_SNAP_HEADER_SIZE,
-                  payloadLength);
-    RtlCopyMemory(Frame, destination, 6u);
-    RtlCopyMemory(Frame + 6u, source, 6u);
-    Frame[12] = etherType[0];
-    Frame[13] = etherType[1];
-    *FrameLength = payloadLength + 14u;
-    Context->StartTelemetry.tx_dot11_to_ethernet++;
+
+    *PreparedLength = (ULONG)plan.ethernet_length;
     return TRUE;
 }
 
 /*
- * TX advance. Walks the packets NetAdapterCx has handed the driver, copies
- * each one's fragments into a contiguous arena bounce buffer, and posts it on
- * the msgbuf flow ring.
+ * TX advance. Parse only the 802.11/SNAP prefix, then synthesize the Ethernet
+ * header and copy the payload directly from NetAdapterCx fragments into the
+ * current DART-mapped msgbuf slot. This matches brcmfmac's copy discipline as
+ * closely as Windows permits: Linux DMA-maps the skb payload; our private DART
+ * domain requires one payload copy, but no intermediate frame or memmove.
  *
  * Every packet is released back to the OS in the same pass, whether it was
  * transmitted or not: NetAdapterCx requires BeginIndex to reach EndIndex, and
@@ -4129,7 +4153,6 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     NET_RING_COLLECTION const *rings = NetTxQueueGetRingCollection(PacketQueue);
     NET_RING *packetRing = NetRingCollectionGetPacketRing(rings);
     NET_RING *fragmentRing = NetRingCollectionGetFragmentRing(rings);
-    UCHAR frame[APPLE_BCM_WIFI_TX_BUFFER_SIZE];
     ULONG index;
 
     /* v61: proof the OS is polling this queue at all. */
@@ -4138,47 +4161,14 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
     for (index = packetRing->BeginIndex; index != packetRing->EndIndex;
          index = NetRingIncrementIndex(packetRing, index)) {
         NET_PACKET *packet = NetRingGetPacketAtIndex(packetRing, index);
-        ULONG assembled = 0;
-        UINT32 fragmentIndex;
-        UINT32 remaining;
+        ULONG preparedLength;
 
         if (packet->Ignore != 0)
             continue;
 
-        /*
-         * Reassemble the packet's fragment chain into one contiguous buffer.
-         * A packet whose fragments do not fit the bounce buffer is dropped
-         * rather than truncated -- a truncated frame on the wire is worse than
-         * a counted drop.
-         */
-        fragmentIndex = packet->FragmentIndex;
-        remaining = packet->FragmentCount;
-        while (remaining-- > 0) {
-            NET_FRAGMENT *fragment =
-                NetRingGetFragmentAtIndex(fragmentRing, fragmentIndex);
-            NET_FRAGMENT_VIRTUAL_ADDRESS *virtualAddress =
-                NetExtensionGetFragmentVirtualAddress(
-                    &context->TxVirtualAddressExtension, fragmentIndex);
-
-            if (virtualAddress == NULL ||
-                fragment->ValidLength > sizeof(frame) - assembled) {
-                assembled = 0;
-                break;
-            }
-            RtlCopyMemory(frame + assembled,
-                          (PUCHAR)virtualAddress->VirtualAddress +
-                              fragment->Offset,
-                          (SIZE_T)fragment->ValidLength);
-            assembled += (ULONG)fragment->ValidLength;
-            fragmentIndex = NetRingIncrementIndex(fragmentRing, fragmentIndex);
-        }
-
-        if (assembled != 0 &&
-            !AppleBcmWifiNativeWifiToEthernet(context, frame, &assembled))
-            assembled = 0;
-
-        if (assembled == 0 ||
-            !AppleBcmWifiHwTransmit(context, frame, assembled))
+        if (!AppleBcmWifiPrepareTxPacket(context, fragmentRing, packet,
+                                         &preparedLength) ||
+            !AppleBcmWifiHwSubmitPreparedTransmit(context, preparedLength))
             InterlockedIncrement(&context->TxDropped);
         else
             InterlockedIncrement(&context->TxSubmitted);

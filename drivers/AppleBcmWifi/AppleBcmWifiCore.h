@@ -134,6 +134,43 @@
 #define APPLE_BCM_WIFI_PKT_FLAGS_FRAME_MASK    0x07u
 #define APPLE_BCM_WIFI_PKT_FLAGS_PRIO_SHIFT    5u
 
+/*
+ * WiFiCx's Native-WLAN data path supplies 802.11 MSDUs, while Broadcom's
+ * full-MAC msgbuf interface consumes Ethernet frames.  TX only needs the
+ * largest possible 802.11 data header (Address4 + QoS + HT control) plus the
+ * RFC 1042 LLC/SNAP header to plan that conversion; the payload can then be
+ * copied straight into the DART-mapped device buffer.
+ */
+#define APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE     14u
+#define APPLE_BCM_WIFI_TX_PREFIX_SIZE           44u
+
+enum apple_bcm_wifi_tx_frame_kind {
+    APPLE_BCM_WIFI_TX_FRAME_ETHERNET = 0,
+    APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI = 1,
+    APPLE_BCM_WIFI_TX_FRAME_INVALID_NATIVE_WIFI = 2,
+};
+
+struct apple_bcm_wifi_tx_frame_plan {
+    uint8_t ethernet_header[APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE];
+    size_t payload_offset;
+    size_t ethernet_length;
+    uint16_t frame_control;
+    /* enum apple_bcm_wifi_tx_frame_kind */
+    uint8_t kind;
+};
+
+/*
+ * Plans the Native-WLAN-to-msgbuf boundary without touching the payload.
+ * Prefix contains the first min(FrameLength, APPLE_BCM_WIFI_TX_PREFIX_SIZE)
+ * bytes of the packet.  Existing Ethernet input remains accepted because
+ * some NetAdapterCx builds have supplied already-decapsulated packets despite
+ * the Native-WLAN medium declaration.  Returns zero only for a malformed
+ * buffer contract (too short, truncated prefix, or NULL output).
+ */
+int AppleBcmWifiPlanTxFrame(const uint8_t *Prefix, size_t PrefixLength,
+                            size_t FrameLength,
+                            struct apple_bcm_wifi_tx_frame_plan *Plan);
+
 typedef struct _APPLE_BCM_WIFI_DMA_ADDRESS {
     uint32_t Low;
     uint32_t High;

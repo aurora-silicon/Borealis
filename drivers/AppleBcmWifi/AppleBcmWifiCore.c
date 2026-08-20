@@ -55,6 +55,89 @@ AppleBcmReadBe32(const uint8_t *Bytes)
            ((uint32_t)Bytes[2] << 8) | (uint32_t)Bytes[3];
 }
 
+int
+AppleBcmWifiPlanTxFrame(const uint8_t *Prefix, size_t PrefixLength,
+                        size_t FrameLength,
+                        struct apple_bcm_wifi_tx_frame_plan *Plan)
+{
+    static const uint8_t llcPrefix[6] = {0xaau, 0xaau, 0x03u,
+                                         0x00u, 0x00u, 0x00u};
+    size_t requiredPrefix;
+    size_t headerLength = 24u;
+    uint16_t frameControl;
+    int toDs;
+    int fromDs;
+    int qos;
+    int order;
+
+    if (Prefix == NULL || Plan == NULL ||
+        FrameLength < APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE)
+        return 0;
+
+    requiredPrefix = FrameLength < APPLE_BCM_WIFI_TX_PREFIX_SIZE
+                         ? FrameLength
+                         : APPLE_BCM_WIFI_TX_PREFIX_SIZE;
+    if (PrefixLength < requiredPrefix)
+        return 0;
+
+    memset(Plan, 0, sizeof(*Plan));
+    memcpy(Plan->ethernet_header, Prefix,
+           APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE);
+    Plan->payload_offset = APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE;
+    Plan->ethernet_length = FrameLength;
+    Plan->kind = APPLE_BCM_WIFI_TX_FRAME_ETHERNET;
+
+    if (FrameLength < 24u)
+        return 1;
+
+    frameControl = (uint16_t)((uint16_t)Prefix[0] |
+                              (uint16_t)((uint16_t)Prefix[1] << 8));
+    /* Protocol version zero and type=data.  Anything else is already an
+     * Ethernet packet from the compatibility path, not a malformed 802.11
+     * data packet. */
+    if ((Prefix[0] & 0x03u) != 0u || (Prefix[0] & 0x0cu) != 0x08u)
+        return 1;
+
+    Plan->frame_control = frameControl;
+    toDs = (Prefix[1] & 0x01u) != 0u;
+    fromDs = (Prefix[1] & 0x02u) != 0u;
+    qos = (Prefix[0] & 0x80u) != 0u;
+    order = (Prefix[1] & 0x80u) != 0u;
+    if (toDs && fromDs)
+        headerLength += 6u;
+    if (qos)
+        headerLength += 2u;
+    if (qos && order)
+        headerLength += 4u;
+
+    if (FrameLength < headerLength + 8u ||
+        memcmp(Prefix + headerLength, llcPrefix, sizeof(llcPrefix)) != 0) {
+        Plan->kind = APPLE_BCM_WIFI_TX_FRAME_INVALID_NATIVE_WIFI;
+        return 1;
+    }
+
+    if (toDs && !fromDs) {
+        memcpy(Plan->ethernet_header, Prefix + 16u, 6u);
+        memcpy(Plan->ethernet_header + 6u, Prefix + 10u, 6u);
+    } else if (!toDs && fromDs) {
+        memcpy(Plan->ethernet_header, Prefix + 4u, 6u);
+        memcpy(Plan->ethernet_header + 6u, Prefix + 16u, 6u);
+    } else if (toDs && fromDs) {
+        memcpy(Plan->ethernet_header, Prefix + 16u, 6u);
+        memcpy(Plan->ethernet_header + 6u, Prefix + 24u, 6u);
+    } else {
+        memcpy(Plan->ethernet_header, Prefix + 4u, 6u);
+        memcpy(Plan->ethernet_header + 6u, Prefix + 10u, 6u);
+    }
+    Plan->ethernet_header[12] = Prefix[headerLength + 6u];
+    Plan->ethernet_header[13] = Prefix[headerLength + 7u];
+    Plan->payload_offset = headerLength + 8u;
+    Plan->ethernet_length = APPLE_BCM_WIFI_ETHERNET_HEADER_SIZE +
+                            FrameLength - Plan->payload_offset;
+    Plan->kind = APPLE_BCM_WIFI_TX_FRAME_NATIVE_WIFI;
+    return 1;
+}
+
 /* ==========================================================================
  * BAR classification
  * ========================================================================== */
