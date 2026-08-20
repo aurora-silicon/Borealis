@@ -258,6 +258,30 @@ static void test_hostile_device_would_have_been_wrong(void)
     check(s.reads_subword == 2u, "the hostile model counted both");
 }
 
+static void test_gl9755_power_sequence(void)
+{
+    struct ntasi_sdhost_power_sequence sequence;
+
+    check(ntasi_sdhost_gl9755_power_sequence(NTASI_SDHOST_POWER_330,
+                                             &sequence),
+          "3.3V power sequence is accepted");
+    check(sequence.main_rail == 0x0Fu,
+          "the main rail is enabled first at 3.3V");
+    check(sequence.both_rails == 0xBFu,
+          "the GL9755 1.8V rail is enabled second");
+
+    check(ntasi_sdhost_gl9755_power_sequence(NTASI_SDHOST_POWER_300,
+                                             &sequence),
+          "3.0V power sequence is accepted");
+    check(sequence.main_rail == 0x0Du && sequence.both_rails == 0xBDu,
+          "3.0V keeps the same two-stage ordering");
+    check(!ntasi_sdhost_gl9755_power_sequence(NTASI_SDHOST_POWER_180,
+                                              &sequence),
+          "unsupported card voltage is refused");
+    check(!ntasi_sdhost_gl9755_power_sequence(NTASI_SDHOST_POWER_330, NULL),
+          "a missing sequence output is refused");
+}
+
 static void test_reset_completes_through_the_dword_path(void)
 {
     struct sim s;
@@ -274,9 +298,18 @@ static void test_reset_completes_through_the_dword_path(void)
     check(iterations >= 3u && iterations < NTASI_SDHOST_RESET_POLL_LIMIT,
           "reset took the modelled number of polls");
     check(s.writes8 == 1u, "the reset mask was written once, as a byte");
+    check(s.writes16 == 2u,
+          "full reset enabled the internal clock and v4 mode first");
     check(s.reads_subword == 0u, "reset polled without a sub-word read");
-    check(s.bytes[NTASI_SDHOST_REG_CLOCK_CONTROL] == 0u,
-          "the byte write to 0x2F did not disturb CLOCK_CONTROL");
+    check((sim_load32(&s, NTASI_SDHOST_REG_CLOCK_CONTROL) & 0xFFFFu) ==
+              (NTASI_SDHOST_CLOCK_INTERNAL_ENABLE |
+               NTASI_SDHOST_CLOCK_INTERNAL_STABLE),
+          "the internal clock was stable before reset");
+    check(ntasi_sdhost_extract16(
+              sim_load32(&s, NTASI_SDHOST_REG_AUTO_CMD_ERROR),
+              NTASI_SDHOST_REG_HOST_CONTROL2) ==
+              NTASI_SDHOST_CTRL2_V4_MODE,
+          "v4 mode was enabled before reset");
 }
 
 static void test_reset_on_a_dead_aperture_is_not_a_stuck_bit(void)
@@ -495,6 +528,28 @@ static void test_command_encoding(void)
     check((issued & NTASI_SDHOST_XFER_AUTO_CMD12) != 0u, "CMD18 uses auto CMD12");
     check((issued & NTASI_SDHOST_XFER_AUTO_CMD23) == 0u,
           "auto CMD12 and CMD23 are mutually exclusive");
+
+    /* CMD12 STOP_TRANSMISSION is an abort command, not a normal R1B. */
+    memset(&command, 0, sizeof(command));
+    command.index = 12u;
+    command.type = NtasiSdhostCommandAbort;
+    command.response = NtasiSdhostResponseR1B;
+    issued = ntasi_sdhost_encode_command(&command);
+    check(((issued >> 16) & NTASI_SDHOST_CMD_TYPE_ABORT) ==
+              NTASI_SDHOST_CMD_TYPE_ABORT,
+          "CMD12 encodes the abort command type");
+
+    command.type = NtasiSdhostCommandSuspend;
+    issued = ntasi_sdhost_encode_command(&command);
+    check(((issued >> 16) & NTASI_SDHOST_CMD_TYPE_ABORT) ==
+              NTASI_SDHOST_CMD_TYPE_SUSPEND,
+          "suspend command type encodes exactly");
+
+    command.type = NtasiSdhostCommandResume;
+    issued = ntasi_sdhost_encode_command(&command);
+    check(((issued >> 16) & NTASI_SDHOST_CMD_TYPE_ABORT) ==
+              NTASI_SDHOST_CMD_TYPE_RESUME,
+          "resume command type encodes exactly");
 }
 
 static void test_command_issue_is_a_single_dword(void)
@@ -546,12 +601,25 @@ static void test_required_state_and_events(void)
            NTASI_SDHOST_INT_TRANSFER_COMPLETE) != 0u,
           "a busy response completes on TRANSFER_COMPLETE");
 
+    command.type = NtasiSdhostCommandAbort;
+    check(ntasi_sdhost_required_clear_state(&command) ==
+              NTASI_SDHOST_STATE_CMD_INHIBIT,
+          "an abort busy response may issue while DAT is active");
+
     memset(&command, 0, sizeof(command));
     command.has_data = true;
     command.response = NtasiSdhostResponseR1;
-    check((ntasi_sdhost_required_events(&command) &
-           NTASI_SDHOST_INT_TRANSFER_COMPLETE) != 0u,
-          "a data command completes on TRANSFER_COMPLETE");
+    command.direction = NtasiSdhostDirectionRead;
+    check(ntasi_sdhost_required_events(&command) ==
+              (NTASI_SDHOST_INT_CMD_COMPLETE |
+               NTASI_SDHOST_INT_BUFFER_READ_READY),
+          "a PIO read command completes on the first readable block");
+
+    command.direction = NtasiSdhostDirectionWrite;
+    check(ntasi_sdhost_required_events(&command) ==
+              (NTASI_SDHOST_INT_CMD_COMPLETE |
+               NTASI_SDHOST_INT_BUFFER_WRITE_READY),
+          "a PIO write command completes on the first writable block");
 }
 
 /* ------------------------------------------------------------------------ */
@@ -712,6 +780,7 @@ int main(void)
     test_extract_matches_upstream_arithmetic();
     test_reads_are_always_dword_wide();
     test_hostile_device_would_have_been_wrong();
+    test_gl9755_power_sequence();
     test_reset_completes_through_the_dword_path();
     test_reset_on_a_dead_aperture_is_not_a_stuck_bit();
     test_every_poll_is_bounded();

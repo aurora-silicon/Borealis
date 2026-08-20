@@ -24,6 +24,7 @@ timeout_seconds=${QEMU_TIMEOUT_SECONDS:-240}
 
 for required in "$qemu" "$firmware" "$stage_image" "$startnet" "$winpeshl" \
     "$stage/package/AppleSdHost.inf" "$stage/package/AppleSdHost.sys" \
+    "$stage/package/AppleSdHostFilter.sys" \
     "$stage/package/AppleSdHost.cdf" \
     "$wdk/tools/certificates/OEM_Test_Cert_2017.pfx" \
     "$wdk/tools/certificates/OEM_Intermediate_Cert_2017.cer" \

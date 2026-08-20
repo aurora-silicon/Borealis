@@ -79,6 +79,17 @@ done
     "$wdk_lib/ntoskrnl.lib" "$wdk_lib/hal.lib" "$wdk_lib/sdport.lib" \
     "$wdk_lib/libcntpr.lib" "$wdk_lib/bufferoverflowfastfailk.lib"
 
+"$compiler" $flags $includes "/Fo$out/AppleSdHostFilter.obj" -- \
+    "$driver/AppleSdHostFilter.c"
+"$linker" /driver /machine:arm64 /subsystem:native,10.0 /osversion:10.0 \
+    /stack:0x40000 /guard:cf /nodefaultlib /tsaware:no \
+    /section:.text,ERP /section:.rdata,RP /section:.data,RWP \
+    /section:.pdata,RP /entry:DriverEntry /debug:full /timestamp:0 \
+    "/out:$out/AppleSdHostFilter.sys" "/pdb:$out/AppleSdHostFilter.pdb" \
+    "$out/AppleSdHostFilter.obj" "$wdk_lib/ntoskrnl.lib" \
+    "$wdk_lib/hal.lib" "$wdk_lib/libcntpr.lib" \
+    "$wdk_lib/bufferoverflowfastfailk.lib"
+
 sed 's/\$ARCH\$/arm64/g' "$driver/AppleSdHost.inx" > "$out/AppleSdHost.inf"
 
 headers=$("$readobj" --file-headers --coff-imports "$out/AppleSdHost.sys")
@@ -101,6 +112,21 @@ headers=$("$readobj" --file-headers --coff-imports "$out/AppleSdHost.sys")
     exit 3
 }
 
+filter_headers=$("$readobj" --file-headers --coff-imports \
+    "$out/AppleSdHostFilter.sys")
+[[ $filter_headers == *IMAGE_FILE_MACHINE_ARM64* ]] || {
+    print -u2 'AppleSdHostFilter.sys is not ARM64'
+    exit 3
+}
+[[ $filter_headers == *"Name: ntoskrnl.exe"* ]] || {
+    print -u2 'AppleSdHostFilter.sys does not import ntoskrnl.exe'
+    exit 3
+}
+[[ $filter_headers != *"Name: sdport.sys"* ]] || {
+    print -u2 'AppleSdHostFilter.sys unexpectedly imports sdport.sys'
+    exit 3
+}
+
 # The four sdport entry points the miniport cannot work without: register
 # itself, read the aperture 32 bits at a time, complete a request, and stall.
 python3 - "$out/AppleSdHost.sys" <<'PY'
@@ -120,7 +146,9 @@ PY
 # table instead and counts real call sites.
 python3 "$driver/check-access-width.py" "$out/AppleSdHost.sys"
 
-shasum -a 256 "$out/AppleSdHost.sys" "$out/AppleSdHost.pdb" "$out/AppleSdHost.inf" \
+shasum -a 256 "$out/AppleSdHost.sys" "$out/AppleSdHost.pdb" \
+    "$out/AppleSdHostFilter.sys" "$out/AppleSdHostFilter.pdb" \
+    "$out/AppleSdHost.inf" \
     > "$out/SHA256SUMS.txt"
 print "AppleSdHost ARM64 miniport built at $out"
 cat "$out/SHA256SUMS.txt"

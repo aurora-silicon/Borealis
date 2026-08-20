@@ -59,7 +59,8 @@ for command_name in hdiutil diskutil; do
 done
 
 OUT_DIR="$driver_build" "$driver_dir/build-macos.sh"
-for artifact in "$driver_build/AppleSdHost.sys" "$driver_build/AppleSdHost.inf"; do
+for artifact in "$driver_build/AppleSdHost.sys" \
+    "$driver_build/AppleSdHostFilter.sys" "$driver_build/AppleSdHost.inf"; do
     [[ -f $artifact ]] || { print -u2 "driver build did not produce $artifact"; exit 3; }
 done
 
@@ -115,10 +116,17 @@ trap '[[ -d $sign_dir ]] && rm -rf "$sign_dir"' EXIT HUP INT TERM
     -n 'Aurora Silicon Apple SD host controller miniport' \
     -in "$driver_build/AppleSdHost.sys" -out "$sign_dir/AppleSdHost.sys"
 mv "$sign_dir/AppleSdHost.sys" "$driver_build/AppleSdHost.sys"
+"$signer" sign -pkcs12 "$certs/OEM_Test_Cert_2017.pfx" -pass '' \
+    -ac "$certs/OEM_Intermediate_Cert_2017.cer" -h sha256 \
+    -n 'Aurora Silicon Apple SD host resource filter' \
+    -in "$driver_build/AppleSdHostFilter.sys" \
+    -out "$sign_dir/AppleSdHostFilter.sys"
+mv "$sign_dir/AppleSdHostFilter.sys" "$driver_build/AppleSdHostFilter.sys"
 
 rm -rf "$stage" "$stage_image"
 mkdir -p "$stage/package" "$stage/makecat" "$stage/results"
-cp -f "$driver_build/AppleSdHost.sys" "$driver_build/AppleSdHost.inf" \
+cp -f "$driver_build/AppleSdHost.sys" \
+    "$driver_build/AppleSdHostFilter.sys" "$driver_build/AppleSdHost.inf" \
     "$input_dir/AppleSdHost.cdf" "$stage/package/"
 cp -f "$input_dir/make-apple-sdhost-catalog.cmd" "$stage/"
 cp -f "$sdk/bin/10.0.26100.0/arm64/makecat.exe" "$stage/makecat/"
@@ -150,7 +158,8 @@ STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" zsh "$script_dir/make-apple-sdhost
     print -u2 "catalog stage produced no $stage/package/AppleSdHost.cat"; exit 3
 }
 python3 "$script_dir/verify-catalog-hashes.py" "$stage/package/AppleSdHost.cat" \
-    "$stage/package/AppleSdHost.sys" "$stage/package/AppleSdHost.inf" || exit 3
+    "$stage/package/AppleSdHost.sys" "$stage/package/AppleSdHostFilter.sys" \
+    "$stage/package/AppleSdHost.inf" || exit 3
 
 # Everything the INF says it copies must actually be in the package.  This is
 # the AgxWddm failure -- an INF naming two DLLs nobody staged.
@@ -172,7 +181,8 @@ if missing:
 print("CopyFiles: every file the INF names is staged")
 PY
 
-shasum -a 256 "$stage/package/AppleSdHost.sys" "$stage/package/AppleSdHost.inf" \
+shasum -a 256 "$stage/package/AppleSdHost.sys" \
+    "$stage/package/AppleSdHostFilter.sys" "$stage/package/AppleSdHost.inf" \
     "$stage/package/AppleSdHost.cat" > "$stage/SHA256SUMS.txt"
 print "Apple SD host controller miniport signed package ready:"
 print '  '"$stage"'/package (AppleSdHost, PCI\VEN_17A0&DEV_9755)'

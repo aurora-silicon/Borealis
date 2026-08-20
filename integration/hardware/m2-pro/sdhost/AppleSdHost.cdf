@@ -11,3 +11,4 @@ CATATTR1=0x10010001:OSAttr:2:10.0_ARM64
 [CatalogFiles]
 <HASH>AppleSdHost.inf=AppleSdHost.inf
 <HASH>AppleSdHost.sys=AppleSdHost.sys
+<HASH>AppleSdHostFilter.sys=AppleSdHostFilter.sys

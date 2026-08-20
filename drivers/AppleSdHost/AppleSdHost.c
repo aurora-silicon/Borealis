@@ -58,8 +58,9 @@
  *     unknowns at once.  PIO removes the IOMMU from the critical path entirely,
  *     so the first run tests the access-width fix and nothing else.  It is
  *     slow, and it is meant to be replaced once the DART is characterised.
- *   - No UHS-I, no tuning, no 1.8V signalling switch.  High speed (50 MHz) and
- *     3.3V only.  The twelve gl9755-* tunables in the ADT are not applied.
+ *   - No UHS-I, no tuning, no 1.8V signalling switch.  The card runs at 3.3V;
+ *     the GL9755's separate internal 1.8V rail follows its required staged
+ *     power-up sequence.
  *   - No 8-bit bus width; this is an SD slot, not eMMC.
  *
  * Each of those is a smaller driver on purpose.  None of them is on the path
@@ -372,6 +373,21 @@ static VOID AppleSdHostBuildCommand(const SDPORT_COMMAND *Source,
 
     Target->index = Source->Index;
 
+    switch (Source->Type) {
+    case SdCommandTypeSuspend:
+        Target->type = NtasiSdhostCommandSuspend;
+        break;
+    case SdCommandTypeResume:
+        Target->type = NtasiSdhostCommandResume;
+        break;
+    case SdCommandTypeAbort:
+        Target->type = NtasiSdhostCommandAbort;
+        break;
+    default:
+        Target->type = NtasiSdhostCommandNormal;
+        break;
+    }
+
     switch (Source->ResponseType) {
     case SdResponseTypeNone:
         Target->response = NtasiSdhostResponseNone;
@@ -439,37 +455,30 @@ static VOID AppleSdHostBuildCommand(const SDPORT_COMMAND *Source,
     Target->block_count = Source->BlockCount;
 }
 
-/* Moves one block between the Buffer Data Port and the request's buffer.
- * Every access is 32 bits wide; the data port is a dword register and there is
- * no reason to touch it any other way. */
-static VOID AppleSdHostPioBlock(PAPPLE_SDHOST_SLOT Slot,
-                                PSDPORT_REQUEST Request,
-                                BOOLEAN Read)
+/* Moves the block SDPORT supplied for a StartTransfer request. */
+static NTSTATUS AppleSdHostPioBlock(PAPPLE_SDHOST_SLOT Slot,
+                                    PSDPORT_REQUEST Request)
 {
     ULONG blockSize = Request->Command.BlockSize;
-    ULONG remaining;
     ULONG words;
     PUCHAR buffer;
+    BOOLEAN read;
 
-    if (blockSize == 0u || blockSize > APPLE_SDHOST_PIO_MAX_BLOCK) {
-        return;
-    }
+    if (blockSize == 0u || blockSize > APPLE_SDHOST_PIO_MAX_BLOCK ||
+        Request->Command.BlockCount == 0u ||
+        Request->Command.DataBuffer == NULL)
+        return STATUS_INVALID_PARAMETER;
 
-    if (Request->Command.DataBuffer == NULL ||
-        Slot->PioOffset >= Request->Command.Length) {
-        return;
-    }
+    read = Request->Command.TransferDirection == SdTransferDirectionRead;
+    if (!read &&
+        Request->Command.TransferDirection != SdTransferDirectionWrite)
+        return STATUS_INVALID_PARAMETER;
 
-    remaining = Request->Command.Length - Slot->PioOffset;
-    if (blockSize > remaining) {
-        blockSize = remaining;
-    }
-
-    buffer = Request->Command.DataBuffer + Slot->PioOffset;
+    buffer = Request->Command.DataBuffer;
     words = blockSize / sizeof(ULONG);
 
     if (words != 0u) {
-        if (Read) {
+        if (read) {
             SdPortReadRegisterBufferUlong(Slot->RegisterBase,
                                           NTASI_SDHOST_REG_BUFFER_DATA_PORT,
                                           (PULONG)(PVOID)buffer, words);
@@ -488,7 +497,7 @@ static VOID AppleSdHostPioBlock(PAPPLE_SDHOST_SLOT Slot,
         ULONG tail = blockSize % sizeof(ULONG);
         ULONG scratch = 0;
 
-        if (Read) {
+        if (read) {
             scratch = SdPortReadRegisterUlong(Slot->RegisterBase,
                                               NTASI_SDHOST_REG_BUFFER_DATA_PORT);
             RtlCopyMemory(buffer + words * sizeof(ULONG), &scratch, tail);
@@ -499,7 +508,10 @@ static VOID AppleSdHostPioBlock(PAPPLE_SDHOST_SLOT Slot,
         }
     }
 
-    Slot->PioOffset += blockSize;
+    Request->Command.BlockCount--;
+    if (Request->Command.BlockCount != 0u)
+        Request->Command.DataBuffer += blockSize;
+    return STATUS_SUCCESS;
 }
 
 static VOID AppleSdHostCompleteLocked(PAPPLE_SDHOST_SLOT Slot,
@@ -511,10 +523,6 @@ static VOID AppleSdHostCompleteLocked(PAPPLE_SDHOST_SLOT Slot,
     *Status = Result;
 
     Slot->CurrentRequest = NULL;
-    Slot->Phase = AppleSdHostPhaseIdle;
-    Slot->RequiredEvents = 0;
-    Slot->SeenEvents = 0;
-    Slot->PioOffset = 0;
     Slot->StallTicks = 0;
 
     AppleSdHostDisarmPollLocked(Slot);
@@ -585,16 +593,7 @@ static VOID AppleSdHostServiceLocked(PAPPLE_SDHOST_SLOT Slot,
         return;
     }
 
-    Slot->SeenEvents |= Events;
-
-    /* PIO handshake.  BUFFER_READ_READY / BUFFER_WRITE_READY is raised once
-     * per block; drain or fill it and keep going. */
-    if ((Events & NTASI_SDHOST_INT_BUFFER_READ_READY) != 0u) {
-        AppleSdHostPioBlock(Slot, request, TRUE);
-    }
-    if ((Events & NTASI_SDHOST_INT_BUFFER_WRITE_READY) != 0u) {
-        AppleSdHostPioBlock(Slot, request, FALSE);
-    }
+    request->RequiredEvents &= ~Events;
 
     if (!ntasi_sdhost_telemetry_was_sampled(&Slot->Telemetry,
                                             NTASI_SDHOST_SAMPLED_FIRST_COMMAND) &&
@@ -607,9 +606,8 @@ static VOID AppleSdHostServiceLocked(PAPPLE_SDHOST_SLOT Slot,
         Slot->Telemetry.first_command_errors = 0;
     }
 
-    if ((Slot->SeenEvents & Slot->RequiredEvents) == Slot->RequiredEvents) {
-        AppleSdHostCompleteLocked(Slot, Completed, Status, STATUS_SUCCESS);
-    }
+    if (request->RequiredEvents == 0u)
+        AppleSdHostCompleteLocked(Slot, Completed, Status, request->Status);
 }
 
 /* Reads and acknowledges the interrupt status.  This is the only reader of
@@ -637,6 +635,24 @@ static VOID AppleSdHostDrain(PAPPLE_SDHOST_SLOT Slot,
     *Events = events;
     *Errors = errors;
     *CardChange = cardChange ? TRUE : FALSE;
+}
+
+/* SDHCI exposes errors in register 0x32, the upper half of the combined
+ * status dword. SDPORT uses the same bit order starting at bit zero. */
+static ULONG AppleSdHostErrorsToSdport(ULONG Errors)
+{
+    return (Errors & NTASI_SDHOST_ERR_MASK) >> 16;
+}
+
+static ULONG AppleSdHostErrorsFromSdport(ULONG Errors)
+{
+    ULONG hardware = (Errors & 0x3FFu) << 16;
+
+    /* Preserve an unfamiliar SDPORT error as a generic hardware failure; a
+     * nonzero error must never become a successful completion. */
+    if (hardware == 0u && Errors != 0u)
+        hardware = NTASI_SDHOST_ERR_CURRENT_LIMIT;
+    return hardware;
 }
 
 static VOID AppleSdHostPollRoutine(_In_ PKDPC Dpc,
@@ -855,7 +871,10 @@ static VOID AppleSdHostGetSlotCapabilities(PVOID PrivateExtension,
     Capabilities->Supported.ScatterGatherDma = 0;
     Capabilities->Supported.Address64Bit = 0;
 
-    Capabilities->Supported.HighSpeed = slot->Caps.high_speed ? 1u : 0u;
+    /* GL9755 high speed needs protected vendor PLL programming on every
+     * 50 MHz transition. SDPORT cannot reach the 0x800 unlock register, so
+     * advertise only the ordinary 25 MHz mode until that path exists. */
+    Capabilities->Supported.HighSpeed = 0;
     Capabilities->Supported.BusWidth8Bit = 0;
     Capabilities->Supported.Voltage33V = slot->Caps.voltage_33 ? 1u : 0u;
     Capabilities->Supported.Voltage30V = slot->Caps.voltage_30 ? 1u : 0u;
@@ -922,27 +941,99 @@ static NTSTATUS AppleSdHostSetClock(PAPPLE_SDHOST_SLOT Slot, ULONG FrequencyKhz)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AppleSdHostSetPower(PAPPLE_SDHOST_SLOT Slot, BOOLEAN On)
+static NTSTATUS AppleSdHostWritePowerControl(PAPPLE_SDHOST_SLOT Slot, UCHAR Control)
 {
-    UCHAR power = 0;
+    ULONG retries;
 
-    if (On) {
-        if (Slot->Caps.voltage_33) {
-            power = NTASI_SDHOST_POWER_330;
-        } else if (Slot->Caps.voltage_30) {
-            power = NTASI_SDHOST_POWER_300;
-        } else {
-            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (retries = 0; retries < 100u; ++retries) {
+        UCHAR observed;
+
+        ntasi_sdhost_write8(&Slot->Bus, NTASI_SDHOST_REG_POWER_CONTROL, Control);
+        observed = ntasi_sdhost_read8(&Slot->Bus, NTASI_SDHOST_REG_POWER_CONTROL);
+        if (observed == 0xFFu) {
+            return STATUS_DEVICE_NOT_CONNECTED;
         }
-        power |= NTASI_SDHOST_POWER_ON;
+        if ((observed & NTASI_SDHOST_POWER_CONTROL_MASK) == Control) {
+            return STATUS_SUCCESS;
+        }
+        ntasi_sdhost_stall(&Slot->Bus, 1000u);
     }
 
-    ntasi_sdhost_write8(&Slot->Bus, NTASI_SDHOST_REG_POWER_CONTROL, power);
-    /* The specification requires the rail to be stable before a command; the
-     * ADT's own t-refclk-to-perst for this port is 100 ms, but the rail here
-     * is the controller's internal one and 10 ms is the SDHCI figure. */
-    ntasi_sdhost_stall(&Slot->Bus, 10000u);
-    return STATUS_SUCCESS;
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS AppleSdHostApplyPower(PAPPLE_SDHOST_SLOT Slot,
+                                      UCHAR Voltage,
+                                      BOOLEAN On)
+{
+    struct ntasi_sdhost_power_sequence sequence;
+    NTSTATUS status;
+
+    if (On) {
+        UCHAR current;
+
+        if (!ntasi_sdhost_gl9755_power_sequence(Voltage, &sequence))
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+        current = ntasi_sdhost_read8(&Slot->Bus,
+                                     NTASI_SDHOST_REG_POWER_CONTROL);
+        if (current == 0xFFu)
+            return STATUS_DEVICE_NOT_CONNECTED;
+        if (current == sequence.both_rails)
+            return STATUS_SUCCESS;
+    }
+
+    status = AppleSdHostWritePowerControl(Slot, 0u);
+    if (!NT_SUCCESS(status) || !On)
+        return status;
+
+    status = AppleSdHostWritePowerControl(Slot, sequence.main_rail);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    ntasi_sdhost_stall(&Slot->Bus, 5000u);
+
+    status = AppleSdHostWritePowerControl(Slot, sequence.both_rails);
+    if (NT_SUCCESS(status))
+        ntasi_sdhost_stall(&Slot->Bus, 5000u);
+    return status;
+}
+
+static NTSTATUS AppleSdHostSetVoltage(PAPPLE_SDHOST_SLOT Slot,
+                                      SDPORT_BUS_VOLTAGE Voltage)
+{
+    switch (Voltage) {
+    case SdBusVoltage33:
+        if (!Slot->Caps.voltage_33)
+            return STATUS_NOT_SUPPORTED;
+        Slot->CurrentVoltage = NTASI_SDHOST_POWER_330;
+        break;
+    case SdBusVoltage30:
+        if (!Slot->Caps.voltage_30)
+            return STATUS_NOT_SUPPORTED;
+        Slot->CurrentVoltage = NTASI_SDHOST_POWER_300;
+        break;
+    case SdBusVoltageOff:
+        return AppleSdHostApplyPower(Slot, Slot->CurrentVoltage, FALSE);
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    return AppleSdHostApplyPower(Slot, Slot->CurrentVoltage, TRUE);
+}
+
+static NTSTATUS AppleSdHostSetPower(PAPPLE_SDHOST_SLOT Slot, BOOLEAN On)
+{
+    if (On && Slot->CurrentVoltage == 0u) {
+        if (Slot->Caps.voltage_33)
+            Slot->CurrentVoltage = NTASI_SDHOST_POWER_330;
+        else if (Slot->Caps.voltage_30)
+            Slot->CurrentVoltage = NTASI_SDHOST_POWER_300;
+        else
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    return AppleSdHostApplyPower(Slot, Slot->CurrentVoltage, On);
 }
 
 static NTSTATUS AppleSdHostSetBusWidth(PAPPLE_SDHOST_SLOT Slot, SDPORT_BUS_WIDTH Width)
@@ -1045,15 +1136,7 @@ static NTSTATUS AppleSdHostIssueBusOperation(PVOID PrivateExtension,
         return AppleSdHostSetPower(slot, BusOperation->Parameters.PowerEnabled);
 
     case SdSetVoltage:
-        switch (BusOperation->Parameters.Voltage) {
-        case SdBusVoltage33:
-        case SdBusVoltage30:
-            return AppleSdHostSetPower(slot, TRUE);
-        case SdBusVoltageOff:
-            return AppleSdHostSetPower(slot, FALSE);
-        default:
-            return STATUS_NOT_SUPPORTED;
-        }
+        return AppleSdHostSetVoltage(slot, BusOperation->Parameters.Voltage);
 
     case SdSetBusWidth:
         return AppleSdHostSetBusWidth(slot, BusOperation->Parameters.BusWidth);
@@ -1160,10 +1243,10 @@ static BOOLEAN AppleSdHostInterrupt(PVOID PrivateExtension,
     AppleSdHostDrain(slot, &events, &errors, &cardChange);
 
     if (Events != NULL) {
-        *Events = events;
+        *Events = events | (errors != 0u ? SDPORT_EVENT_ERROR : 0u);
     }
     if (Errors != NULL) {
-        *Errors = errors;
+        *Errors = AppleSdHostErrorsToSdport(errors);
     }
     if (NotifyCardChange != NULL) {
         *NotifyCardChange = cardChange;
@@ -1177,7 +1260,8 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
     struct ntasi_sdhost_command command;
-    uint32_t required;
+    NTSTATUS status;
+    uint32_t required = 0;
     uint32_t iterations = 0;
     enum ntasi_sdhost_poll settled;
     KIRQL irql;
@@ -1186,25 +1270,32 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
         return STATUS_INVALID_PARAMETER;
     }
 
-    AppleSdHostBuildCommand(&Request->Command, &command);
+    switch (Request->Type) {
+    case SdRequestTypeCommandNoTransfer:
+    case SdRequestTypeCommandWithTransfer:
+        AppleSdHostBuildCommand(&Request->Command, &command);
+        if (command.has_data &&
+            Request->Command.TransferMethod != SdTransferMethodPio)
+            return STATUS_NOT_SUPPORTED;
 
-    /* Wait for the lines this command needs.  Bounded; a permanently
-     * inhibited controller fails the request instead of hanging sdport. */
-    settled = ntasi_sdhost_wait_state(&slot->Bus,
-                                      ntasi_sdhost_required_clear_state(&command),
-                                      &iterations);
-    if (settled == NtasiSdhostPollAllOnes) {
-        return STATUS_DEVICE_NOT_CONNECTED;
-    }
-    if (settled != NtasiSdhostPollSettled) {
-        return STATUS_DEVICE_NOT_READY;
-    }
+        settled = ntasi_sdhost_wait_state(
+            &slot->Bus, ntasi_sdhost_required_clear_state(&command),
+            &iterations);
+        if (settled == NtasiSdhostPollAllOnes)
+            return STATUS_DEVICE_NOT_CONNECTED;
+        if (settled != NtasiSdhostPollSettled)
+            return STATUS_DEVICE_NOT_READY;
 
-    required = ntasi_sdhost_required_events(&command);
-    if (command.has_data) {
-        required |= (command.direction == NtasiSdhostDirectionRead)
-                        ? NTASI_SDHOST_INT_BUFFER_READ_READY
-                        : NTASI_SDHOST_INT_BUFFER_WRITE_READY;
+        required = ntasi_sdhost_required_events(&command);
+        break;
+
+    case SdRequestTypeStartTransfer:
+        if (Request->Command.TransferMethod != SdTransferMethodPio)
+            return STATUS_NOT_SUPPORTED;
+        break;
+
+    default:
+        return STATUS_NOT_SUPPORTED;
     }
 
     KeAcquireSpinLock(&slot->Lock, &irql);
@@ -1214,33 +1305,54 @@ static NTSTATUS AppleSdHostIssueRequest(PVOID PrivateExtension, PSDPORT_REQUEST 
         return STATUS_DEVICE_BUSY;
     }
 
-    slot->CurrentRequest = Request;
-    slot->Phase = command.has_data ? AppleSdHostPhaseTransfer : AppleSdHostPhaseCommand;
-    slot->RequiredEvents = required;
-    slot->SeenEvents = 0;
-    slot->PioOffset = 0;
     slot->StallTicks = 0;
-    Request->RequiredEvents = required;
 
-    /* Clear anything stale before issuing, so the first poll cannot observe a
-     * completion that belongs to the previous request. */
-    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS, 0xFFFFFFFFu);
+    if (Request->Type == SdRequestTypeStartTransfer) {
+        status = AppleSdHostPioBlock(slot, Request);
+        if (!NT_SUCCESS(status)) {
+            KeReleaseSpinLock(&slot->Lock, irql);
+            return status;
+        }
 
-    if (command.has_data) {
-        ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_BLOCK_SIZE,
-                             ntasi_sdhost_encode_block(command.block_size,
-                                                       command.block_count));
-        /* Data timeout counter: the maximum the field allows.  A shorter value
-         * buys nothing when the completion path is a millisecond poll. */
-        ntasi_sdhost_write8(&slot->Bus, NTASI_SDHOST_REG_TIMEOUT_CONTROL, 0x0Eu);
+        if (Request->Command.BlockCount != 0u) {
+            required = Request->Command.TransferDirection ==
+                               SdTransferDirectionRead
+                           ? NTASI_SDHOST_INT_BUFFER_READ_READY
+                           : NTASI_SDHOST_INT_BUFFER_WRITE_READY;
+            Request->Status = STATUS_MORE_PROCESSING_REQUIRED;
+        } else {
+            required = NTASI_SDHOST_INT_TRANSFER_COMPLETE;
+            Request->Status = STATUS_SUCCESS;
+        }
+    } else {
+        Request->Status = STATUS_SUCCESS;
+
+        /* A command starts with a clean status register. StartTransfer must
+         * preserve the buffer-ready event that caused SDPORT to submit it. */
+        ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS,
+                             0xFFFFFFFFu);
+
+        if (command.has_data) {
+            ntasi_sdhost_write32(
+                &slot->Bus, NTASI_SDHOST_REG_BLOCK_SIZE,
+                ntasi_sdhost_encode_block(command.block_size,
+                                          command.block_count));
+            ntasi_sdhost_write8(&slot->Bus,
+                                NTASI_SDHOST_REG_TIMEOUT_CONTROL, 0x0Eu);
+        }
+
+        ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_ARGUMENT,
+                             Request->Command.Argument);
+        ntasi_sdhost_write32(&slot->Bus,
+                             NTASI_SDHOST_REG_TRANSFER_MODE,
+                             ntasi_sdhost_encode_command(&command));
     }
 
-    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_ARGUMENT, Request->Command.Argument);
-
-    /* TRANSFER_MODE and COMMAND together, as one dword.  Writing COMMAND is
-     * what issues the command, so this is the last register touched. */
-    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_TRANSFER_MODE,
-                         ntasi_sdhost_encode_command(&command));
+    slot->CurrentRequest = Request;
+    if (Request->Type == SdRequestTypeStartTransfer)
+        Request->RequiredEvents |= required;
+    else
+        Request->RequiredEvents = required;
 
     AppleSdHostArmPollLocked(slot);
 
@@ -1293,14 +1405,16 @@ static VOID AppleSdHostRequestDpc(PVOID PrivateExtension,
     PSDPORT_REQUEST completed = NULL;
     NTSTATUS status = STATUS_SUCCESS;
 
-    UNREFERENCED_PARAMETER(Request);
-
-    if (slot == NULL) {
+    if (slot == NULL || Request == NULL) {
         return;
     }
 
     KeAcquireSpinLockAtDpcLevel(&slot->Lock);
-    AppleSdHostServiceLocked(slot, Events, Errors, &completed, &status);
+    if (slot->CurrentRequest == Request) {
+        AppleSdHostServiceLocked(slot, Events,
+                                 AppleSdHostErrorsFromSdport(Errors),
+                                 &completed, &status);
+    }
     KeReleaseSpinLockFromDpcLevel(&slot->Lock);
 
     if (completed != NULL) {
@@ -1312,28 +1426,18 @@ _Use_decl_annotations_
 static VOID AppleSdHostToggleEvents(PVOID PrivateExtension, ULONG EventMask, BOOLEAN Enable)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
-    uint32_t enables;
 
     if (slot == NULL) {
         return;
     }
 
-    enables = ntasi_sdhost_read32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS_ENABLE);
-    if (enables == 0xFFFFFFFFu) {
-        return;
-    }
+    UNREFERENCED_PARAMETER(EventMask);
+    UNREFERENCED_PARAMETER(Enable);
 
-    if (Enable) {
-        enables |= EventMask;
-    } else {
-        enables &= ~EventMask;
-    }
-
-    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS_ENABLE, enables);
-
-    /* The SIGNAL enables stay at zero regardless.  Turning one on would arm an
-     * MSI that never arrives, and would make the failure a silent hang rather
-     * than a poll that keeps working. */
+    /* Polling needs every status bit to latch even while SDPORT is not waiting
+     * for that event. Signal delivery stays off because MSI does not arrive. */
+    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS_ENABLE,
+                         0xFFFFFFFFu);
     ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_SIGNAL_ENABLE, 0u);
 }
 
@@ -1341,14 +1445,20 @@ _Use_decl_annotations_
 static VOID AppleSdHostClearEvents(PVOID PrivateExtension, ULONG EventMask)
 {
     PAPPLE_SDHOST_SLOT slot = (PAPPLE_SDHOST_SLOT)PrivateExtension;
+    uint32_t hardwareMask;
 
     if (slot == NULL) {
         return;
     }
 
-    /* 0x30 is write-1-to-clear: write exactly the bits being cleared, never an
-     * OR of what is currently there. */
-    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS, EventMask);
+    hardwareMask = EventMask & NTASI_SDHOST_INT_NORMAL_MASK;
+    if ((hardwareMask & SDPORT_EVENT_ERROR) != 0u)
+        hardwareMask |= NTASI_SDHOST_ERR_MASK;
+    hardwareMask &= (uint32_t)~SDPORT_EVENT_ERROR;
+
+    /* 0x30 is write-1-to-clear. The error summary is read-only, so an SDPORT
+     * request to clear it maps to the writable error-status half. */
+    ntasi_sdhost_write32(&slot->Bus, NTASI_SDHOST_REG_INT_STATUS, hardwareMask);
 }
 
 _Use_decl_annotations_

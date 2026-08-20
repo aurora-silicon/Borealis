@@ -21,17 +21,25 @@ native sub-word read.
 
 - The ARM64 driver builds and its portable SDHCI/access-width logic is
   host-tested with sanitizers.
-- Hardware execution has not yet been accepted.
-- The first revision uses bounded polling because MSI delivery for this device
-  has not been demonstrated.
+- The 0.5 miniport starts on hardware; card enumeration and I/O remain open.
+- The miniport uses bounded polling because MSI delivery for this device has
+  not been demonstrated. A package upper filter works around sdport rejecting
+  the valid group-zero raw MSI descriptor. It restores the descriptor before
+  START completes and never changes the translated interrupt. m1n1 applies the
+  GL9755 card-detect/write-protect polarity, clock fields, and disabled SSC PLL
+  before Windows owns PCI config space; the runtime driver never touches the
+  vendor unlock at offset `0x800`.
 - Initial scope is controller reset, capabilities, card detect, command/PIO
-  transfer, and child enumeration. Advanced DMA, tuning, voltage switching, and
-  power-management qualification remain later work.
+  transfer, child enumeration, and the GL9755's staged main/VDD2 rail power-up.
+  Advanced DMA, tuning, 1.8 V signaling, and power-management qualification
+  remain later work. High Speed is withheld until its protected 50 MHz PLL
+  transition can be performed at runtime.
 
 ## Layout
 
 - `AppleSdHost.c`, `.h`, `.inx`: Windows SDPORT integration, resources,
   telemetry, and package.
+- `AppleSdHostFilter.c`: START-only raw MSI group workaround.
 - `AppleSdHostCore.c`, `.h`: width-safe register access, reset, capability,
   command, and bounded-poll planning.
 - `check-access-width.py`: linked-image access-width audit.

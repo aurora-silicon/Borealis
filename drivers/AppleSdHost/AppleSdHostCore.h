@@ -117,11 +117,18 @@
 #define NTASI_SDHOST_CLOCK_SD_ENABLE          0x0004u
 #define NTASI_SDHOST_CLOCK_GENERATOR_PROGRAM  0x0020u
 
+/* HOST_CONTROL2 (0x3E) */
+#define NTASI_SDHOST_CTRL2_V4_MODE            0x1000u
+
 /* POWER_CONTROL (0x29) */
 #define NTASI_SDHOST_POWER_ON                 0x01u
 #define NTASI_SDHOST_POWER_180                0x0Au
 #define NTASI_SDHOST_POWER_300                0x0Cu
 #define NTASI_SDHOST_POWER_330                0x0Eu
+#define NTASI_SDHOST_POWER_VOLTAGE_MASK       0x0Eu
+#define NTASI_SDHOST_POWER_VDD2_ON            0x10u
+#define NTASI_SDHOST_POWER_VDD2_180           0xA0u
+#define NTASI_SDHOST_POWER_CONTROL_MASK       0xFFu
 
 /* HOST_CONTROL (0x28) */
 #define NTASI_SDHOST_CTRL_LED                 0x01u
@@ -186,6 +193,9 @@
 #define NTASI_SDHOST_CMD_CRC_CHECK            0x0008u
 #define NTASI_SDHOST_CMD_INDEX_CHECK          0x0010u
 #define NTASI_SDHOST_CMD_DATA_PRESENT         0x0020u
+#define NTASI_SDHOST_CMD_TYPE_SUSPEND          0x0040u
+#define NTASI_SDHOST_CMD_TYPE_RESUME           0x0080u
+#define NTASI_SDHOST_CMD_TYPE_ABORT            0x00C0u
 
 /* Bounded loop budgets.  Every poll in this driver is bounded; none of them
  * may become "wait until it happens".  The reset budget is deliberately larger
@@ -238,6 +248,18 @@ void ntasi_sdhost_stall(const struct ntasi_sdhost_bus *bus, uint32_t microsecond
 /* Pure arithmetic, exposed so the shift/mask can be tested without a bus. */
 uint16_t ntasi_sdhost_extract16(uint32_t dword, uint32_t offset);
 uint8_t ntasi_sdhost_extract8(uint32_t dword, uint32_t offset);
+
+/* The GL9755 has a second internal 1.8 V rail in the upper nibble of the
+ * otherwise standard SDHCI power register.  It must be enabled after the main
+ * card rail. */
+struct ntasi_sdhost_power_sequence {
+    uint8_t main_rail;
+    uint8_t both_rails;
+};
+
+bool ntasi_sdhost_gl9755_power_sequence(
+    uint8_t voltage,
+    struct ntasi_sdhost_power_sequence *sequence);
 
 /* ------------------------------------------------------------------------ */
 /* Capability decode                                                         */
@@ -309,8 +331,16 @@ enum ntasi_sdhost_direction {
     NtasiSdhostDirectionWrite = 2
 };
 
+enum ntasi_sdhost_command_type {
+    NtasiSdhostCommandNormal = 0,
+    NtasiSdhostCommandSuspend = 1,
+    NtasiSdhostCommandResume = 2,
+    NtasiSdhostCommandAbort = 3
+};
+
 struct ntasi_sdhost_command {
     uint8_t index;
+    enum ntasi_sdhost_command_type type;
     enum ntasi_sdhost_response response;
     enum ntasi_sdhost_direction direction;
     bool has_data;
@@ -338,7 +368,8 @@ uint32_t ntasi_sdhost_encode_block(uint16_t block_size, uint16_t block_count);
  * command may be written. */
 uint32_t ntasi_sdhost_required_clear_state(const struct ntasi_sdhost_command *command);
 
-/* The interrupt-status bits that complete this command. */
+/* Events that finish SDPORT's command phase. A PIO data command finishes when
+ * its first block is ready; SDPORT then submits StartTransfer requests. */
 uint32_t ntasi_sdhost_required_events(const struct ntasi_sdhost_command *command);
 
 /* ------------------------------------------------------------------------ */
@@ -375,7 +406,9 @@ enum ntasi_sdhost_poll {
     NtasiSdhostPollAllOnes = 3
 };
 
-/* Writes `mask` into SOFTWARE_RESET and polls it back to zero.  Returns
+/* A full GL9755 reset first starts the internal clock and enables SDHCI v4
+ * mode. Then writes `mask` into SOFTWARE_RESET and polls it back to zero.
+ * Returns
  * NtasiSdhostPollAllOnes when every read of the 0x2C dword is 0xFFFFFFFF,
  * which is the signature of an aperture that is not decoding -- distinct from
  * a reset bit that is genuinely stuck, and the distinction is the whole point:

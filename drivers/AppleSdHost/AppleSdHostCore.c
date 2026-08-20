@@ -78,6 +78,23 @@ void ntasi_sdhost_stall(const struct ntasi_sdhost_bus *bus, uint32_t microsecond
     }
 }
 
+bool ntasi_sdhost_gl9755_power_sequence(
+    uint8_t voltage,
+    struct ntasi_sdhost_power_sequence *sequence)
+{
+    if (sequence == NULL ||
+        (voltage != NTASI_SDHOST_POWER_330 &&
+         voltage != NTASI_SDHOST_POWER_300)) {
+        return false;
+    }
+
+    sequence->main_rail = (uint8_t)(voltage | NTASI_SDHOST_POWER_ON);
+    sequence->both_rails = (uint8_t)(sequence->main_rail |
+                                     NTASI_SDHOST_POWER_VDD2_ON |
+                                     NTASI_SDHOST_POWER_VDD2_180);
+    return true;
+}
+
 /* ------------------------------------------------------------------------ */
 /* Capability decode                                                         */
 /* ------------------------------------------------------------------------ */
@@ -287,6 +304,7 @@ uint16_t ntasi_sdhost_encode_command_word(const struct ntasi_sdhost_command *com
     }
 
     word = (uint16_t)(((uint16_t)command->index & 0x3Fu) << 8);
+    word |= (uint16_t)(((uint16_t)command->type & 0x3u) << 6);
     word |= response;
     if (command->has_data) {
         word |= NTASI_SDHOST_CMD_DATA_PRESENT;
@@ -317,10 +335,12 @@ uint32_t ntasi_sdhost_required_clear_state(const struct ntasi_sdhost_command *co
         return mask;
     }
 
-    /* The DAT line must also be idle for any command that uses it, and for
-     * any command with a busy response. */
-    if (command->has_data || command->response == NtasiSdhostResponseR1B ||
-        command->response == NtasiSdhostResponseR5B) {
+    /* An abort is explicitly allowed while DAT is active.  Requiring
+     * DAT_INHIBIT to clear before CMD12 would make the command that stops a
+     * transfer wait for that same transfer to stop itself. */
+    if (command->type != NtasiSdhostCommandAbort &&
+        (command->has_data || command->response == NtasiSdhostResponseR1B ||
+         command->response == NtasiSdhostResponseR5B)) {
         mask |= NTASI_SDHOST_STATE_DAT_INHIBIT;
     }
 
@@ -336,7 +356,9 @@ uint32_t ntasi_sdhost_required_events(const struct ntasi_sdhost_command *command
     }
 
     if (command->has_data) {
-        events |= NTASI_SDHOST_INT_TRANSFER_COMPLETE;
+        events |= command->direction == NtasiSdhostDirectionRead
+                      ? NTASI_SDHOST_INT_BUFFER_READ_READY
+                      : NTASI_SDHOST_INT_BUFFER_WRITE_READY;
     } else if (command->response == NtasiSdhostResponseR1B ||
                command->response == NtasiSdhostResponseR5B) {
         /* A busy response completes with TRANSFER_COMPLETE even though no
@@ -441,6 +463,22 @@ enum ntasi_sdhost_poll ntasi_sdhost_reset(const struct ntasi_sdhost_bus *bus,
 
     if (bus == NULL || mask == 0u) {
         return NtasiSdhostPollNotAttempted;
+    }
+
+    if ((mask & NTASI_SDHOST_RESET_ALL) != 0u) {
+        enum ntasi_sdhost_poll clock;
+
+        ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_CLOCK_CONTROL,
+                             NTASI_SDHOST_CLOCK_INTERNAL_ENABLE);
+        clock = ntasi_sdhost_wait_clock(bus, iterations);
+        if (clock != NtasiSdhostPollSettled) {
+            return clock;
+        }
+        ntasi_sdhost_write16(bus, NTASI_SDHOST_REG_HOST_CONTROL2,
+                             NTASI_SDHOST_CTRL2_V4_MODE);
+        if (iterations != NULL) {
+            *iterations = 0u;
+        }
     }
 
     /* A byte write to 0x2F is safe on this part: sub-word writes are
