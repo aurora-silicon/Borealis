@@ -55,8 +55,16 @@ for token in (
 # The entering KMD callback owns the ready fast path. Unsatisfied work is
 # deep-copied, accepted without waiting, and later pumped in context FIFO order.
 wrapper = submit[submit.rindex("NTSTATUS AgxwSubmitCommandVirtual(") :]
+ordered = submit[
+    submit.index("static BOOLEAN AgxwSubmitIsOrderedPacket(") :
+    submit.index("static NTSTATUS AgxwSubmitFenceDependencyResolveContext(")
+]
+assert "AGXW_SUBMIT_PRIVATE_VERSION_V3" in ordered
+assert "AGXW_SUBMIT_PRIVATE_VERSION_V4" in ordered
+assert "AgxwSubmitIsFenceDependencyPacket" not in submit
 before(wrapper, "AgxwSubmitFenceDependencyEvaluate(",
        "AgxwSubmitCommandVirtualInner(")
+assert "AgxwSubmitIsOrderedPacket(pSubmitCommand)" in wrapper
 assert "case AGXW_SUBMIT_FENCE_PENDING:" in wrapper
 assert "AgxwSubmitFenceDependencyAllocate(context, pSubmitCommand)" in wrapper
 assert "adapter, record, TRUE, TRUE" in wrapper

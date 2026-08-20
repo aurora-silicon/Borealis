@@ -9,6 +9,9 @@
 > adapter discovery while version-3 Honeykrisp consumers remain compatible.
 > This meaning change bumps `AGXW_CONTRACT_VERSION` from 2 to 3 without
 > changing the identity width.
+> Version-3 and version-4 submissions share one per-context FIFO, so ordinary
+> Honeykrisp traffic and dependency-free D3D12 slices cannot overtake a
+> deferred version-4 wait packet.
 
 > ## Changes in v2 (2026-08-05) — read these first if you built against v1
 >

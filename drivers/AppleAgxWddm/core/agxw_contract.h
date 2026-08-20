@@ -2644,8 +2644,10 @@ struct agxw_submit_private_v3 {
  * bracket one normal WDDM submit.  The KMD accepts an unsatisfied wait
  * without blocking Dxgkrnl's SubmitCommand callback, preserves per-context
  * FIFO order, and publishes the DMA buffer only after every wait is ready.
- * Signal records let the completion path rescan monitored-fence waiters after
- * the GPU has made the corresponding CurrentValue store visible.
+ * Later version-3 packets join the same context FIFO, so a dependency-free
+ * submit cannot overtake a deferred version-4 head. Signal records let the
+ * completion path rescan monitored-fence waiters after the GPU has made the
+ * corresponding CurrentValue store visible.
  *
  * Records are ordered after the exact read-range vector and before the legacy
  * agxw_sync vector.  A record names GPU virtual addresses supplied by the

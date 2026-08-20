@@ -4366,7 +4366,7 @@ BOOLEAN AgxwSubmitFenceDependencyContextIdle(
     return idle;
 }
 
-static BOOLEAN AgxwSubmitIsFenceDependencyPacket(
+static BOOLEAN AgxwSubmitIsOrderedPacket(
     const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit)
 {
     const struct agxw_submit_private *private_data;
@@ -4378,7 +4378,8 @@ static BOOLEAN AgxwSubmitIsFenceDependencyPacket(
         return FALSE;
     private_data = (const struct agxw_submit_private *)
         Submit->pDmaBufferPrivateData;
-    return private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V4;
+    return private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V3 ||
+           private_data->version == AGXW_SUBMIT_PRIVATE_VERSION_V4;
 }
 
 static NTSTATUS AgxwSubmitFenceDependencyResolveContext(
@@ -5738,8 +5739,11 @@ out:
  * until it returns. AgxwStopDevice waits on that counter before releasing
  * anything.
  *
- * A normal v4 packet takes the direct path when its context has no older
- * deferred packet and its wait prefix is already ready.  Otherwise this exact
+ * Every supported userspace packet enters the same per-context ordering gate.
+ * A v3 packet has no placement dependencies and evaluates READY, but it must
+ * still queue behind an older deferred v4 packet instead of bypassing it.  A
+ * packet takes the direct path only when its context has no older deferred or
+ * active packet and its own wait prefix is ready.  Otherwise this exact
  * callback deep-copies only the bounded private record, queues it in the WDDM
  * context ordering domain, and returns SUCCESS without blocking the runtime.
  * The DMA GPUVA remains scheduler-owned until its SubmissionFenceId completes.
@@ -5758,7 +5762,7 @@ NTSTATUS AgxwSubmitCommandVirtual(
     if (!AgxwSubmitDrainGateAcquire(adapter))
         return STATUS_DEVICE_REMOVED;
 
-    if (AgxwSubmitIsFenceDependencyPacket(pSubmitCommand) &&
+    if (AgxwSubmitIsOrderedPacket(pSubmitCommand) &&
         NT_SUCCESS(AgxwSubmitFenceDependencyResolveContext(
             adapter, pSubmitCommand, &context))) {
         if (!AgxwSubmitFenceDependencyClaimFast(adapter, context)) {

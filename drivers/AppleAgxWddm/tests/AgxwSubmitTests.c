@@ -122,7 +122,7 @@ static void test_fence_dependencies(void)
               &packet.header.base,
               (uint32_t)sizeof(struct agxw_submit_private_v3), NULL,
               NULL) == AGXW_SUBMIT_FENCE_READY,
-          "version 3 packets bypass the D3D12 dependency gate");
+          "version 3 packets are ready inside the ordered context gate");
 }
 
 static void test_preflight(void)
