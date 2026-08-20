@@ -303,7 +303,7 @@
  * maps them back to a record version, so a short record is reported as an
  * older driver rather than mis-decoded.
  */
-#define APPLE_BCM_WIFI_TELEMETRY_VERSION 70u
+#define APPLE_BCM_WIFI_TELEMETRY_VERSION 73u
 #define APPLE_BCM_WIFI_TELEMETRY_VALUE L"AppleBcmWifiStartTelemetryV1"
 
 /*
@@ -3667,6 +3667,71 @@ struct apple_bcm_wifi_start_telemetry_v1 {
     int32_t  assoc_result_generate_status; /* 3684: Generate...AssociationResult status    */
     int32_t  assoc_result_send_status;     /* 3688: WdiIndicateGenerated status            */
     uint32_t assoc_result_send_count;      /* 3692: ASSOCIATION_RESULT sends THIS connect  */
+
+    /*
+     * Version 71 (0.142.0.0): client-owned NetAdapter media transition,
+     * queue lifecycle, early-EAPOL buffering, and RX ring acceptance receipt.
+     * Mode 0 preserves 0.141. Modes 1-3 start stored media Disconnected and
+     * move it Connected around the successful ASSOCIATION_RESULT, while M4
+     * remains in its proven pre-key position.
+     */
+    uint32_t media_transition_mode;        /* 3696: APPLE_BCM_WIFI_MEDIA_MODE_*       */
+    uint32_t initial_link_state;           /* 3700: state set before NetAdapterStart  */
+    uint32_t current_media_state;          /* 3704: driver's authoritative state      */
+    uint32_t set_link_state_call_count;    /* 3708: actual NetAdapterSetLinkState calls */
+    uint32_t set_link_state_stage;         /* 3712: apple_bcm_wifi_media_set_stage    */
+    uint32_t set_link_state_old_state;     /* 3716: state before latest actual call   */
+    uint32_t set_link_state_new_state;     /* 3720: state passed by latest call       */
+    uint32_t reserved_v71_pad0;            /* 3724: align event sequence              */
+    uint64_t set_link_state_event_sequence;/* 3728: monotonic datapath event receipt  */
+    uint32_t netadapter_start_enter;       /* 3736: NetAdapterStart call reached      */
+    uint32_t tx_queue_start_count;         /* 3740: EvtStart(TX) calls                */
+    uint32_t tx_queue_stop_count;          /* 3744: EvtStop(TX) calls                 */
+    uint32_t rx_queue_start_count;         /* 3748: EvtStart(RX) calls                */
+    uint32_t rx_queue_stop_count;          /* 3752: EvtStop(RX) calls                 */
+    uint32_t firmware_eapol_rx;            /* 3756: firmware EAPOL frames observed    */
+    uint32_t eapol_buffered;               /* 3760: EAPOL frames copied to pending FIFO */
+    uint32_t eapol_released;               /* 3764: pending EAPOL moved to RX FIFO    */
+    uint32_t eapol_buffer_overflow;        /* 3768: pending FIFO full drops           */
+    uint32_t eapol_dropped_epoch_change;   /* 3772: pending frames cleared on teardown */
+    uint64_t first_eapol_fw_sequence;      /* 3776: first firmware EAPOL event        */
+    uint64_t first_eapol_release_sequence; /* 3784: first pending EAPOL release       */
+    uint32_t rx_notification_enabled;      /* 3792: latest framework notification gate */
+    uint32_t rx_notify_calls;              /* 3796: actual NetRxQueueNotify calls     */
+    uint32_t rx_notify_calls_while_disabled;/* 3800: invariant, must stay zero        */
+    uint32_t rx_notify_suppressed_disabled;/* 3804: staged frames while gate disabled */
+    uint32_t rx_evt_advance_calls;         /* 3808: explicit v71 callback count       */
+    uint32_t rx_packets_offered;           /* 3812: packets populated in RX ring      */
+    uint32_t rx_packets_returned_to_os;    /* 3816: packets returned via BeginIndex   */
+    uint32_t rx_packet_begin_before;       /* 3820: latest advance entry snapshot     */
+    uint32_t rx_packet_end_before;         /* 3824 */
+    uint32_t rx_packet_begin_after;        /* 3828: latest advance exit snapshot      */
+    uint32_t rx_packet_end_after;          /* 3832 */
+    uint32_t rx_fragment_begin_before;     /* 3836 */
+    uint32_t rx_fragment_end_before;       /* 3840 */
+    uint32_t rx_fragment_begin_after;      /* 3844 */
+    uint32_t rx_fragment_end_after;        /* 3848 */
+    uint32_t pending_eapol_peak;           /* 3852: max pending FIFO occupancy        */
+
+    /* Version 72 (0.143.0.0): WiFiCx TX-topology experiment. */
+    uint32_t tx_peer_mode;                 /* 3856: demux or sample-like single queue */
+    uint32_t peer_add_skipped;             /* 3860: AddPeer intentionally omitted     */
+    uint32_t peer_remove_skipped;          /* 3864: RemovePeer intentionally omitted  */
+    uint32_t single_queue_connects;        /* 3868: connects completed in mode 1      */
+
+    /* Version 73 (0.144.0.0): Native-Wi-Fi frame-format translation. */
+    uint32_t native_wifi_frame_mode;       /* 3872: legacy Ethernet or 802.11 bridge  */
+    uint32_t rx_ethernet_to_dot11;         /* 3876: firmware frames wrapped for NDIS  */
+    uint32_t rx_native_translate_failed;   /* 3880: invalid/oversized Ethernet input  */
+    uint32_t rx_last_native_length;        /* 3884: latest wrapped RX byte length     */
+    uint32_t tx_native_frames_seen;        /* 3888: valid OS 802.11+SNAP frames       */
+    uint32_t tx_dot11_to_ethernet;         /* 3892: OS frames decapsulated for fw     */
+    uint32_t tx_native_translate_failed;   /* 3896: native-looking frame malformed    */
+    uint32_t tx_ethernet_passthrough;      /* 3900: mode 1 input already Ethernet     */
+    uint32_t rx_last_frame_control;        /* 3904: synthesized little-endian FC      */
+    uint32_t tx_last_frame_control;        /* 3908: latest native TX little-endian FC */
+    uint32_t rx_last_layout_layer2_type;   /* 3912: NET_PACKET_LAYOUT value returned  */
+    uint32_t rx_last_layout_l2_length;     /* 3916: driver-supplied value (zero=parse) */
 };
 
 /* connect_step_mask bits (v67) -- OR'd in as each step of a connect is reached. */
@@ -4269,8 +4334,35 @@ struct apple_bcm_wifi_start_telemetry_v1 {
 #define APPLE_BCM_WIFI_POWER_DOMAIN_NO_PCIE2 0x8000u
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3696u,
+_Static_assert(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3920u,
                "ABWT ABI size changed without a version bump");
+/* Version 73 appends the Native-Wi-Fi frame-format receipt at 3872. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        native_wifi_frame_mode) == 3872u,
+               "version 73 must APPEND at 3872, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        rx_last_layout_l2_length) == 3916u,
+               "the v73 receipt must end at 3920");
+/* Version 72 appends the TX topology receipt at 3856. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        tx_peer_mode) == 3856u,
+               "version 72 must APPEND at 3856, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        single_queue_connects) == 3868u,
+               "the v72 receipt must end at 3872");
+/* Version 71 appends the media/EAPOL/RX-acceptance receipt at 3696. */
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        media_transition_mode) == 3696u,
+               "version 71 must APPEND at 3696, never insert");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        set_link_state_event_sequence) == 3728u,
+               "the v71 media event sequence must be 8-aligned at 3728");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        first_eapol_fw_sequence) == 3776u,
+               "the v71 first EAPOL sequence must be 8-aligned at 3776");
+_Static_assert(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                        pending_eapol_peak) == 3852u,
+               "the v71 receipt must end with pending_eapol_peak at 3852");
 /* Version 70 appends the association-request-frame experiment record at 3616
  * (end of v69). assoc_req_frame_mode is the first new field; assoc_req_frame_crc32
  * lands at 3648 (which pins the u16/u8 packing of the fixed-field + IE-flag block

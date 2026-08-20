@@ -5,6 +5,28 @@ Signature = "$WINDOWS NT$"
 Class = Net
 ClassGuid = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider = %ProviderName%
+;  0.144.0.0 (2026-08-20): Native-Wi-Fi data-format bridge. The adapter declares
+; NdisMediumNative802_11, while Broadcom full-MAC msgbuf RX/TX carries Ethernet-II.
+; NativeWifiFrameMode=1 wraps firmware RX as From-DS 802.11 data + LLC/SNAP and
+; decapsulates OS TX back to Ethernet before firmware submission. Mode 0 preserves
+; the previous byte path for A/B. v73 records every conversion and resulting RX
+; layout; CONNECT_COMPLETE remains before the host EAPOL/key sequence.
+;
+;  0.143.0.0 (2026-08-20): runtime TxPeerMode experiment. Mode 0 preserves the
+; peer-address TX demux/AddPeer topology; mode 1 matches the Microsoft WiFiCx
+; sample's shipping single-queue topology and intentionally omits AddPeer.
+; v72 records the selected topology and skipped peer operations.
+;
+;  0.142.0.0 (2026-08-20): NetAdapterCx media-transition and early-EAPOL
+; acceptance experiment. CONNECT_COMPLETE remains in the proven post-association,
+; pre-key position; it is never deferred until ADD_CIPHER_KEYS. A runtime
+; MediaTransitionMode selects: 0 legacy 0.141; 1 initial Disconnected then
+; Connected after ASSOCIATION_RESULT (primary); 2 Connected immediately before
+; ASSOCIATION_RESULT; 3 forced Disconnected->Connected after association. Modes
+; 1-3 buffer up to eight early EAPOL frames and release them after successful
+; CONNECT_COMPLETE. Queue start/stop, link-state calls, EAPOL buffering, RX
+; notification, and ring-acceptance telemetry append as v71.
+;
 ;  0.141.0.0 (2026-08-19): ASSOCIATION-REQUEST-FRAME experiment. Live v69 telemetry
 ; showed our WDI ASSOCIATION_RESULT carries an EMPTY AssociationRequestFrame
 ; (assoc_req_frame_len=0) on every WPA2-PSK connect, because the optimistic OID-time
@@ -2752,7 +2774,7 @@ Provider = %ProviderName%
 ; so it is not the transaction class that did the damage.
 ;
 ; The .sys changed; the version must move or dism keeps the old image.
-DriverVer = 08/19/2026,0.141.0.0
+DriverVer = 08/20/2026,0.144.0.0
 CatalogFile = AppleBcmWifi.cat
 PnpLockdown = 1
 

@@ -2698,6 +2698,7 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     ULONG generatedLength = 0;
     NDIS_STATUS ndisStatus;
     WDI_PHY_TYPE activePhyType;
+    BOOLEAN associationDelivered = FALSE;
 
     task = WdiTaskRelease(Context, &wdi->ConnectTask, WDI_TASK_CONNECT);
     if (task.MessageId == 0) {
@@ -2929,6 +2930,15 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         Context->StartTelemetry.assoc_result_generate_status =
             (int32_t)ndisStatus;
     if (ndisStatus == NDIS_STATUS_SUCCESS) {
+        /* Mode 2: sample-like Connected transition immediately before the
+         * successfully-generated ASSOCIATION_RESULT is delivered. */
+        if (Success &&
+            wdi->MediaTransitionMode ==
+                APPLE_BCM_WIFI_MEDIA_MODE_BEFORE_ASSOC_RESULT) {
+            AppleBcmWifiSetOperationalMedia(
+                Context, MediaConnectStateConnected,
+                AppleBcmWifiMediaSetStageBeforeAssociationResult, FALSE);
+        }
         NTSTATUS sendStatus = WdiIndicateGenerated(
             Context, WDI_INDICATION_ASSOCIATION_RESULT, task.PortId,
             WDI_TRANSACTION_ID_UNSOLICIT, NDIS_STATUS_SUCCESS, generated,
@@ -2947,6 +2957,7 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
          */
         Context->StartTelemetry.assoc_result_send_status = (int32_t)sendStatus;
         if (NT_SUCCESS(sendStatus)) {
+            associationDelivered = TRUE;
             if (wdi->AssocResultSendCount < 0xffu)
                 wdi->AssocResultSendCount++;
             NT_ASSERT(wdi->AssocResultSendCount <= 1u);
@@ -2956,6 +2967,26 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         }
         Context->StartTelemetry.assoc_result_send_count =
             wdi->AssocResultSendCount;
+
+        /* Mode 1 is the primary experiment: ASSOCIATION_RESULT first, then
+         * the client-owned media transition. Mode 3 forces a diagnostic
+         * Disconnected->Connected edge at the same point. */
+        if (Success && associationDelivered) {
+            if (wdi->MediaTransitionMode ==
+                APPLE_BCM_WIFI_MEDIA_MODE_AFTER_ASSOC_RESULT) {
+                AppleBcmWifiSetOperationalMedia(
+                    Context, MediaConnectStateConnected,
+                    AppleBcmWifiMediaSetStageAfterAssociationResult, FALSE);
+            } else if (wdi->MediaTransitionMode ==
+                       APPLE_BCM_WIFI_MEDIA_MODE_FORCED_FLAP) {
+                AppleBcmWifiSetOperationalMedia(
+                    Context, MediaConnectStateDisconnected,
+                    AppleBcmWifiMediaSetStageAfterAssociationResult, TRUE);
+                AppleBcmWifiSetOperationalMedia(
+                    Context, MediaConnectStateConnected,
+                    AppleBcmWifiMediaSetStageAfterAssociationResult, FALSE);
+            }
+        }
     } else {
         WdiRecordRefusal(Context, WDI_INDICATION_ASSOCIATION_RESULT,
                          APPLE_BCM_WIFI_WDI_TLV_GENERATE_FAILED);
@@ -3019,6 +3050,21 @@ WdiCompleteConnectWorker(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     Context->StartTelemetry.connect_complete_txid = task.TransactionId;
     Context->StartTelemetry.connect_complete_sent++;
     Context->StartTelemetry.connect_step_mask |= APPLE_BCM_WIFI_CSTEP_M4_SENT;
+
+    /*
+     * CONNECT_COMPLETE remains before key installation. The host security FSM
+     * needs this completion to exchange EAPOL, and ADD_CIPHER_KEYS is itself
+     * serialized with the connect task. Waiting for keys here would deadlock.
+     * Release an early buffered M1 only after the successful M4 is on its way.
+     */
+    if (Success && associationDelivered) {
+        AppleBcmWifiReleaseBufferedEapol(Context);
+    } else {
+        AppleBcmWifiSetOperationalMedia(
+            Context, MediaConnectStateDisconnected,
+            AppleBcmWifiMediaSetStageAssociationFailure, FALSE);
+        AppleBcmWifiClearBufferedEapol(Context, TRUE);
+    }
 
     /*
      * Arm the optimistic-failure safety net (0.138.0.0): the OID-time path has
@@ -3283,6 +3329,11 @@ AppleBcmWifiWdiCompleteDisconnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
     /* Complete the held M3 after DISCONNECT_COMPLETE (0.126.0.0), same reason
      * as the connect path -- keep the per-transaction node alive for the M4. */
     WdiCompleteHeldTask(Context, &task, NDIS_STATUS_SUCCESS);
+
+    AppleBcmWifiSetOperationalMedia(
+        Context, MediaConnectStateDisconnected,
+        AppleBcmWifiMediaSetStageDisconnect, FALSE);
+    AppleBcmWifiClearBufferedEapol(Context, TRUE);
 }
 
 /*
@@ -3314,6 +3365,10 @@ AppleBcmWifiWdiCompleteDot11Reset(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
     /* A reset tears any association down; drop the optimistic-connect safety
      * net (0.138.0.0) so no stale failure DISASSOCIATION follows. */
     wdi->OptimisticConnectActive = 0;
+    AppleBcmWifiSetOperationalMedia(
+        Context, MediaConnectStateDisconnected,
+        AppleBcmWifiMediaSetStageReset, FALSE);
+    AppleBcmWifiClearBufferedEapol(Context, TRUE);
 
     t->reset_port_id = task.PortId;
     t->reset_transaction_id = task.TransactionId;
@@ -4103,6 +4158,10 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
             return;
         }
 
+        /* Start a fresh bounded early-EAPOL epoch only for an accepted connect.
+         * Mode 0 is a no-op and remains byte-for-byte 0.141 behavior. */
+        AppleBcmWifiBeginEapolBuffering(Context);
+
         Context->StartTelemetry.connect_step_mask |=
             APPLE_BCM_WIFI_CSTEP_PARSED | APPLE_BCM_WIFI_CSTEP_TASK_CLAIMED;
 
@@ -4110,6 +4169,7 @@ WdiHandleConnect(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, WIFIREQUEST Request,
                               haveFallback ? &fallbackOp : NULL);
         if (!NT_SUCCESS(status)) {
             (VOID)WdiTaskRelease(Context, &wdi->ConnectTask, 0);
+            AppleBcmWifiClearBufferedEapol(Context, TRUE);
             WdiRefuse(Context, Request, WDI_TASK_CONNECT, Buffer, OutputLength,
                       PortId, TransactionId,
                       APPLE_BCM_WIFI_WDI_FIRMWARE_COMMAND_FAILED, status);
@@ -5442,6 +5502,75 @@ AppleBcmWifiWdiInitialize(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
                     : (value == APPLE_BCM_WIFI_ASSOC_FRAME_MODE_FIRMWARE_REQUIRED
                            ? "firmware frame required"
                            : "firmware preferred, synthesized fallback"));
+    }
+
+    /*
+     * NetAdapter media-transition experiment (0.142.0.0). Mode 0 is exact
+     * 0.141 behavior. The deployment harness explicitly selects mode 1; the
+     * INF leaves 0 as the safe default so one binary carries all probes.
+     */
+    {
+        DECLARE_CONST_UNICODE_STRING(modeName,
+                                     APPLE_BCM_WIFI_REG_MEDIA_TRANSITION_MODE);
+        WDFKEY key;
+        ULONG value = 0;
+
+        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
+                                                PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &key))) {
+            if (!NT_SUCCESS(WdfRegistryQueryULong(key, &modeName, &value)))
+                value = 0;
+            WdfRegistryClose(key);
+        }
+        if (value > APPLE_BCM_WIFI_MEDIA_MODE_MAX)
+            value = APPLE_BCM_WIFI_MEDIA_MODE_LEGACY;
+        wdi->MediaTransitionMode = (uint8_t)value;
+        Context->StartTelemetry.media_transition_mode = value;
+        WDI_LOG(DPFLTR_INFO_LEVEL, "MediaTransitionMode=%lu\n", value);
+    }
+
+    /* 0.143: compare peer-address demux against the sample's single queue. */
+    {
+        DECLARE_CONST_UNICODE_STRING(modeName, APPLE_BCM_WIFI_REG_TX_PEER_MODE);
+        WDFKEY key;
+        ULONG value = 0;
+
+        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
+                                                PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &key))) {
+            if (!NT_SUCCESS(WdfRegistryQueryULong(key, &modeName, &value)))
+                value = 0;
+            WdfRegistryClose(key);
+        }
+        if (value > APPLE_BCM_WIFI_TX_PEER_MODE_MAX)
+            value = APPLE_BCM_WIFI_TX_PEER_MODE_DEMUX;
+        wdi->TxPeerMode = (uint8_t)value;
+        Context->StartTelemetry.tx_peer_mode = value;
+        WDI_LOG(DPFLTR_INFO_LEVEL, "TxPeerMode=%lu\n", value);
+    }
+
+    /* 0.144: bridge Broadcom Ethernet frames to the Native-Wi-Fi data path. */
+    {
+        DECLARE_CONST_UNICODE_STRING(modeName,
+                                     APPLE_BCM_WIFI_REG_NATIVE_FRAME_MODE);
+        WDFKEY key;
+        ULONG value = 0;
+
+        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Context->Device,
+                                                PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &key))) {
+            if (!NT_SUCCESS(WdfRegistryQueryULong(key, &modeName, &value)))
+                value = 0;
+            WdfRegistryClose(key);
+        }
+        if (value > APPLE_BCM_WIFI_NATIVE_FRAME_MODE_MAX)
+            value = APPLE_BCM_WIFI_NATIVE_FRAME_MODE_LEGACY;
+        wdi->NativeWifiFrameMode = (uint8_t)value;
+        Context->StartTelemetry.native_wifi_frame_mode = value;
+        WDI_LOG(DPFLTR_INFO_LEVEL, "NativeWifiFrameMode=%lu\n", value);
     }
 
     WDI_LOG(DPFLTR_INFO_LEVEL,

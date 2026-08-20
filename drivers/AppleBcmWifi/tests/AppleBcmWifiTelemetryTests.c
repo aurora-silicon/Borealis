@@ -52,11 +52,29 @@ static uint32_t LoadLe32(const unsigned char *bytes);
 static void
 TestRecordSizeAndVersion(void)
 {
-    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3696u,
-          "the v70 record appends the association-request-frame receipt at "
-          "3616 to the v69 3616-byte record");
-    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 70u,
-          "the record version is 70");
+    CHECK(sizeof(struct apple_bcm_wifi_start_telemetry_v1) == 3920u,
+          "the v73 record appends the Native-Wi-Fi frame receipt at 3872");
+    CHECK(APPLE_BCM_WIFI_TELEMETRY_VERSION == 73u,
+          "the record version is 73");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   native_wifi_frame_mode) == 3872u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       rx_last_layout_l2_length) == 3916u,
+          "the v73 Native-Wi-Fi frame receipt appends at 3872");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   tx_peer_mode) == 3856u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       single_queue_connects) == 3868u,
+          "the v72 TX topology receipt appends at 3856");
+    CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                   media_transition_mode) == 3696u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       set_link_state_event_sequence) == 3728u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       first_eapol_fw_sequence) == 3776u &&
+              offsetof(struct apple_bcm_wifi_start_telemetry_v1,
+                       pending_eapol_peak) == 3852u,
+          "the v71 media/EAPOL/RX receipt appends at 3696");
     CHECK(offsetof(struct apple_bcm_wifi_start_telemetry_v1,
                    connect_task_portid) == 3048u &&
               offsetof(struct apple_bcm_wifi_start_telemetry_v1,
@@ -1495,7 +1513,7 @@ TestRecordRoundTripsThroughBytes(void)
 
     CHECK(LoadLe32(&bytes[16]) == APPLE_BCM_WIFI_TELEMETRY_SIGNATURE,
           "signature decodes at +16");
-    CHECK(LoadLe32(&bytes[24]) == 3696u, "size decodes at +24 as 3696");
+    CHECK(LoadLe32(&bytes[24]) == 3920u, "size decodes at +24 as 3920");
     CHECK(LoadLe32(&bytes[164]) == 23u,
           "backplane_detail decodes at +164 as RAM_SIZE_IMPLAUSIBLE");
     CHECK(LoadLe32(&bytes[184]) == 0u, "ram_size_derived decodes at +184");

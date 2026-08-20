@@ -2841,7 +2841,7 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
      * dereferences uninitialised state and bugchecks 0x7E. Range=1: a station
      * has exactly one peer, the associated AP.
      */
-    {
+    if (context->Wdi.TxPeerMode == APPLE_BCM_WIFI_TX_PEER_MODE_DEMUX) {
         WIFI_ADAPTER_TX_DEMUX peerDemux;
 
         WIFI_ADAPTER_TX_PEER_ADDRESS_DEMUX_INIT(&peerDemux, 1);
@@ -3107,18 +3107,21 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
     }
 
     /*
-     * DO NOT set media before NetAdapterStart (0.135.0.0 -- reverts the 0.134
-     * pre-start call). RE of netadaptercx.sys (NetAdapterSetLinkState @0x100e0)
-     * shows the call COMPARES the new link-state against the stored one and, if
-     * equal, skips BOTH the store and NdisMIndicateStatusEx (@0x9358) -- and it
-     * only actually indicates to NDIS when bit0 (datapath-started, adapter+0xb8)
-     * is set, which is NOT set until NetAdapterStart runs. So a pre-start
-     * Connected call stored media=Connected WITHOUT ever indicating, which then
-     * made every later (post-start) SetLinkState(Connected) a no-op-on-equal:
-     * NDIS was never told, so the datapath's MEDIA_DISCONNECTED divert never
-     * cleared. The medium is driven instead from the connect path with a real
-     * Disconnected->Connected transition -- see AppleBcmWifiServicePendingPeer.
+     * 0.142 media experiment: establish an unambiguous initial stored state
+     * before the datapath starts. This is deliberately Disconnected, never
+     * Connected: NetAdapterCx suppresses a pre-start indication, but retains
+     * the stored value, so a later Connected call after association is a real
+     * state change and cannot be swallowed by its equality short-circuit.
+     * Mode 0 does not call NetAdapterSetLinkState and preserves 0.141.
      */
+    context->Adapter = adapter;
+    if (!context->SyntheticDevice &&
+        context->Wdi.MediaTransitionMode != APPLE_BCM_WIFI_MEDIA_MODE_LEGACY) {
+        AppleBcmWifiSetOperationalMedia(
+            context, MediaConnectStateDisconnected,
+            AppleBcmWifiMediaSetStageAdapterInitialize, FALSE);
+    }
+    context->StartTelemetry.netadapter_start_enter++;
     status = NetAdapterStart(adapter);
     context->StartTelemetry.adapter_start_status = (int32_t)status; /* v53 */
     if (!NT_SUCCESS(status)) {
@@ -3127,22 +3130,9 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
         context->StartTelemetry.adapter_exposure_status = (int32_t)status;
         WIFI_LOG(DPFLTR_ERROR_LEVEL, "NetAdapterStart failed 0x%08lx\n",
                 status);
+        context->Adapter = NULL;
         return status;
     }
-    /*
-     * DO NOT call NetAdapterSetLinkState (0.131.0.0). The WiFiCx sample
-     * (adapter.cpp) NEVER touches it: its AdapterStart is WifiAdapterInitialize
-     * -> declare caps -> NetAdapterStart, nothing else. For a WiFiCx adapter,
-     * WiFiCx OWNS the NetAdapterCx media/link state (adapter+0x3e8) and drives
-     * it to Connected/Disconnected from the WDI connect indications. Our former
-     * calls (here at start, and the Connected overrides on the connect and
-     * LINK-up paths) were a divergence: NetAdapterCx rejects an IHV link-state
-     * write on a WiFiCx-owned port and, worse, the rejection runs the pause/
-     * reset path that forces MediaConnectState back to Disconnected -- fighting
-     * WiFiCx's own port-up transition. Let WiFiCx own it, exactly like the
-     * reference.
-     */
-    context->Adapter = adapter;
     context->LinkUp = FALSE;
 
     /*
@@ -3215,6 +3205,171 @@ AppleBcmWifiEvtCreateAdapter(WDFDEVICE Device, NETADAPTER_INIT *AdapterInit)
  * AppleBcmWifiHardware.h.
  * ========================================================================== */
 
+VOID
+AppleBcmWifiSetOperationalMedia(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+    NET_IF_MEDIA_CONNECT_STATE MediaState,
+    enum apple_bcm_wifi_media_set_stage Stage,
+    BOOLEAN Force)
+{
+    NET_ADAPTER_LINK_STATE linkState;
+    ULONG oldState;
+    LONG64 sequence;
+
+    if (Context->Wdi.MediaTransitionMode == APPLE_BCM_WIFI_MEDIA_MODE_LEGACY ||
+        Context->Adapter == NULL)
+        return;
+
+    oldState = Context->OperationalMediaState;
+    if (!Force && oldState == (ULONG)MediaState)
+        return;
+
+    if (MediaState == MediaConnectStateDisconnected) {
+        NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&linkState);
+    } else if (MediaState == MediaConnectStateConnected) {
+        NET_ADAPTER_LINK_STATE_INIT(
+            &linkState, 2400ULL * 1000ULL * 1000ULL,
+            MediaConnectStateConnected, MediaDuplexStateUnknown,
+            NetAdapterPauseFunctionTypeUnsupported,
+            NetAdapterAutoNegotiationFlagNone);
+    } else {
+        return;
+    }
+
+    sequence = InterlockedIncrement64(&Context->DatapathEventSequence);
+    Context->StartTelemetry.set_link_state_old_state = oldState;
+    Context->StartTelemetry.set_link_state_new_state = (uint32_t)MediaState;
+    Context->StartTelemetry.set_link_state_stage = (uint32_t)Stage;
+    Context->StartTelemetry.set_link_state_event_sequence = (uint64_t)sequence;
+    Context->StartTelemetry.set_link_state_call_count++;
+    Context->StartTelemetry.current_media_state = (uint32_t)MediaState;
+    if (Stage == AppleBcmWifiMediaSetStageAdapterInitialize)
+        Context->StartTelemetry.initial_link_state = (uint32_t)MediaState;
+
+    NetAdapterSetLinkState(Context->Adapter, &linkState);
+    Context->OperationalMediaState = (ULONG)MediaState;
+    if (MediaState == MediaConnectStateConnected) {
+        Context->StartTelemetry.media_set_connected_count++;
+        Context->StartTelemetry.connect_step_mask |=
+            APPLE_BCM_WIFI_CSTEP_MEDIA_SET;
+    } else {
+        Context->StartTelemetry.media_set_disconnected_count++;
+    }
+    (VOID)InterlockedExchange(&Context->WdiTraceDirty, 1);
+}
+
+static VOID
+AppleBcmWifiNotifyRxAvailable(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    if (Context->RxQueue == NULL)
+        return;
+    if (Context->RxNotificationEnabled == 0) {
+        Context->StartTelemetry.rx_notify_suppressed_disabled++;
+        return;
+    }
+
+    Context->StartTelemetry.rx_notify_calls++;
+    NetRxQueueNotifyMoreReceivedPacketsAvailable(Context->RxQueue);
+}
+
+/* RxStageLock must be held. */
+static VOID
+AppleBcmWifiStageReceiveLocked(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                               const UCHAR *Frame, ULONG FrameLength)
+{
+    LONG head = Context->RxStageHead;
+    LONG next = (head + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+
+    if (next == Context->RxStageTail) {
+        Context->RxStageTail =
+            (Context->RxStageTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+        Context->RxStageDropped++;
+    }
+    Context->RxStage[head].Length = FrameLength;
+    RtlCopyMemory(Context->RxStage[head].Frame, Frame, FrameLength);
+    Context->RxStageHead = next;
+    InterlockedIncrement(&Context->RxIndicated);
+}
+
+VOID
+AppleBcmWifiBeginEapolBuffering(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    KIRQL irql;
+
+    if (Context->Wdi.MediaTransitionMode == APPLE_BCM_WIFI_MEDIA_MODE_LEGACY ||
+        Context->RxStage == NULL)
+        return;
+
+    KeAcquireSpinLock(&Context->RxStageLock, &irql);
+    Context->StartTelemetry.eapol_dropped_epoch_change +=
+        Context->PendingEapolCount;
+    Context->PendingEapolHead = 0;
+    Context->PendingEapolTail = 0;
+    Context->PendingEapolCount = 0;
+    Context->EapolBufferingActive = TRUE;
+    Context->EapolReleaseReady = FALSE;
+    KeReleaseSpinLock(&Context->RxStageLock, irql);
+}
+
+VOID
+AppleBcmWifiClearBufferedEapol(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+                               BOOLEAN CountAsEpochChange)
+{
+    KIRQL irql;
+
+    if (Context->Wdi.MediaTransitionMode == APPLE_BCM_WIFI_MEDIA_MODE_LEGACY ||
+        Context->RxStage == NULL)
+        return;
+
+    KeAcquireSpinLock(&Context->RxStageLock, &irql);
+    if (CountAsEpochChange)
+        Context->StartTelemetry.eapol_dropped_epoch_change +=
+            Context->PendingEapolCount;
+    Context->PendingEapolHead = 0;
+    Context->PendingEapolTail = 0;
+    Context->PendingEapolCount = 0;
+    Context->EapolBufferingActive = FALSE;
+    Context->EapolReleaseReady = FALSE;
+    KeReleaseSpinLock(&Context->RxStageLock, irql);
+}
+
+VOID
+AppleBcmWifiReleaseBufferedEapol(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
+{
+    KIRQL irql;
+    ULONG released = 0;
+
+    if (Context->Wdi.MediaTransitionMode == APPLE_BCM_WIFI_MEDIA_MODE_LEGACY ||
+        Context->RxStage == NULL)
+        return;
+
+    KeAcquireSpinLock(&Context->RxStageLock, &irql);
+    while (Context->PendingEapolCount != 0) {
+        PAPPLE_BCM_WIFI_PENDING_EAPOL_FRAME pending =
+            &Context->PendingEapol[Context->PendingEapolTail];
+        LONG64 sequence;
+
+        AppleBcmWifiStageReceiveLocked(Context, pending->Frame,
+                                       pending->Length);
+        Context->PendingEapolTail =
+            (Context->PendingEapolTail + 1u) %
+            APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH;
+        Context->PendingEapolCount--;
+        Context->StartTelemetry.eapol_released++;
+        sequence = InterlockedIncrement64(&Context->DatapathEventSequence);
+        if (Context->StartTelemetry.first_eapol_release_sequence == 0)
+            Context->StartTelemetry.first_eapol_release_sequence =
+                (uint64_t)sequence;
+        released++;
+    }
+    Context->EapolBufferingActive = FALSE;
+    Context->EapolReleaseReady = TRUE;
+    KeReleaseSpinLock(&Context->RxStageLock, irql);
+
+    if (released != 0)
+        AppleBcmWifiNotifyRxAvailable(Context);
+}
+
 /*
  * Producer side of the RX staging FIFO. Runs in the completion DPC, which
  * cannot touch a NET_RING (NetAdapterCx owns those indices and only the
@@ -3230,8 +3385,8 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
                             const UCHAR *Frame, ULONG FrameLength)
 {
     KIRQL irql;
-    LONG head;
-    LONG next;
+    BOOLEAN isEapol = FALSE;
+    LONG64 sequence;
 
     if (Context->RxStage == NULL || FrameLength == 0 ||
         FrameLength > APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE)
@@ -3239,31 +3394,49 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
 
     /* v59 EAPOL datapath trace: the mirror of the TX trace. If the AP's M1/M3
      * reach the host, they surface here as ethertype 0x888E with SA = the AP. */
+    sequence = InterlockedIncrement64(&Context->DatapathEventSequence);
     if (FrameLength >= 14) {
         struct apple_bcm_wifi_start_telemetry_v1 *t = &Context->StartTelemetry;
         uint32_t et = ((uint32_t)Frame[12] << 8) | (uint32_t)Frame[13];
         t->dp_rx_total++;
         t->dp_rx_last_ethertype = et;
         RtlCopyMemory(t->dp_rx_last_sa, Frame + 6, 6);
-        if (et == 0x888Eu)
+        if (et == 0x888Eu) {
+            isEapol = TRUE;
             t->dp_rx_eapol++;
+            t->firmware_eapol_rx++;
+            if (t->first_eapol_fw_sequence == 0)
+                t->first_eapol_fw_sequence = (uint64_t)sequence;
+        }
     }
 
     KeAcquireSpinLock(&Context->RxStageLock, &irql);
-    head = Context->RxStageHead;
-    next = (head + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
-    if (next == Context->RxStageTail) {
-        /* Full: advance the tail to drop the oldest entry. */
-        Context->RxStageTail =
-            (Context->RxStageTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
-        Context->RxStageDropped++;
-    }
-    Context->RxStage[head].Length = FrameLength;
-    RtlCopyMemory(Context->RxStage[head].Frame, Frame, FrameLength);
-    Context->RxStageHead = next;
-    KeReleaseSpinLock(&Context->RxStageLock, irql);
+    if (isEapol && Context->EapolBufferingActive &&
+        !Context->EapolReleaseReady) {
+        if (Context->PendingEapolCount >=
+            APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH) {
+            Context->StartTelemetry.eapol_buffer_overflow++;
+        } else {
+            PAPPLE_BCM_WIFI_PENDING_EAPOL_FRAME pending =
+                &Context->PendingEapol[Context->PendingEapolHead];
 
-    InterlockedIncrement(&Context->RxIndicated);
+            pending->Length = FrameLength;
+            RtlCopyMemory(pending->Frame, Frame, FrameLength);
+            Context->PendingEapolHead =
+                (Context->PendingEapolHead + 1u) %
+                APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH;
+            Context->PendingEapolCount++;
+            Context->StartTelemetry.eapol_buffered++;
+            if (Context->PendingEapolCount >
+                Context->StartTelemetry.pending_eapol_peak)
+                Context->StartTelemetry.pending_eapol_peak =
+                    Context->PendingEapolCount;
+        }
+        KeReleaseSpinLock(&Context->RxStageLock, irql);
+        return;
+    }
+    AppleBcmWifiStageReceiveLocked(Context, Frame, FrameLength);
+    KeReleaseSpinLock(&Context->RxStageLock, irql);
 
     /*
      * Ask NetAdapterCx to run the RX advance callback. Only meaningful once
@@ -3273,8 +3446,7 @@ AppleBcmWifiIndicateReceive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
      * are not lost -- they stay in the FIFO and are flushed by the notify that
      * AppleBcmWifiEvtSetRxQueueNotification issues when the framework re-enables.
      */
-    if (Context->RxQueue != NULL && Context->RxNotificationEnabled != 0)
-        NetRxQueueNotifyMoreReceivedPacketsAvailable(Context->RxQueue);
+    AppleBcmWifiNotifyRxAvailable(Context);
 }
 
 /*
@@ -3298,13 +3470,10 @@ AppleBcmWifiRequestPeerOp(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, LONG Op,
 }
 
 /*
- * Apply a pending peer op at PASSIVE_LEVEL (the poll timer). WifiAdapterAddPeer
- * is the WiFiCx datapath-activation contract for a station port: until the
- * associated AP is registered as a peer, WiFiCx keeps the port's TX/RX NET
- * queues stopped (it installs a no-op per-peer TX handler and never signals the
- * port-status monitor to start them), so pre-authorization EAPOL cannot flow and
- * the 4-way handshake never runs. PeerActive makes add/remove idempotent; this
- * runs on the single passive poll timer, so no lock guards it.
+ * Apply a pending peer op at PASSIVE_LEVEL (the poll timer). Mode 0 retains the
+ * peer-address demux/AddPeer path. Mode 1 deliberately omits both, matching the
+ * Microsoft sample when NETV_SUPPORT_TX_DEMUXING is undefined; connect
+ * completion still runs here because association-frame fetches require PASSIVE.
  */
 static VOID
 AppleBcmWifiServicePendingPeer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
@@ -3335,7 +3504,11 @@ AppleBcmWifiServicePendingPeer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
          * processes the connect completion. PeerActive keeps add/remove
          * idempotent; this runs on the single passive poll timer.
          */
-        if (!Context->PeerActive) {
+        if (Context->Wdi.TxPeerMode ==
+            APPLE_BCM_WIFI_TX_PEER_MODE_SINGLE_QUEUE) {
+            Context->StartTelemetry.peer_add_skipped++;
+            Context->StartTelemetry.single_queue_connects++;
+        } else if (!Context->PeerActive) {
             WifiAdapterAddPeer(Context->Adapter, &address);
             Context->PeerActive = TRUE;
             Context->StartTelemetry.peer_add_calls++;
@@ -3364,7 +3537,11 @@ AppleBcmWifiServicePendingPeer(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context)
          * peer added above -- not the NetAdapterCx media field.
          */
     } else if (op == APPLE_BCM_WIFI_PEER_OP_REMOVE) {
-        if (Context->PeerActive) {
+        if (Context->Wdi.TxPeerMode ==
+            APPLE_BCM_WIFI_TX_PEER_MODE_SINGLE_QUEUE) {
+            Context->StartTelemetry.peer_remove_skipped++;
+            Context->PeerActive = FALSE;
+        } else if (Context->PeerActive) {
             WifiAdapterRemovePeer(Context->Adapter, &address);
             Context->PeerActive = FALSE;
             Context->StartTelemetry.peer_remove_calls++;
@@ -3597,6 +3774,10 @@ AppleBcmWifiIndicateEvent(PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
         AppleBcmWifiRequestPeerOp(Context, APPLE_BCM_WIFI_PEER_OP_ADD,
                                   Context->Wdi.ConnectBssid);
     } else {
+        AppleBcmWifiSetOperationalMedia(
+            Context, MediaConnectStateDisconnected,
+            AppleBcmWifiMediaSetStageDisconnect, FALSE);
+        AppleBcmWifiClearBufferedEapol(Context, TRUE);
         /* Symmetric teardown: drop the peer so WiFiCx stops the data path. */
         AppleBcmWifiRequestPeerOp(Context, APPLE_BCM_WIFI_PEER_OP_REMOVE,
                                   Context->Wdi.ConnectBssid);
@@ -3653,6 +3834,8 @@ AppleBcmWifiEvtCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *TxQueueInit)
     NET_PACKET_QUEUE_CONFIG_INIT(&config, AppleBcmWifiEvtAdvanceTxQueue,
                                  AppleBcmWifiEvtSetTxQueueNotification,
                                  AppleBcmWifiEvtCancelTxQueue);
+    config.EvtStart = AppleBcmWifiEvtStartTxQueue;
+    config.EvtStop = AppleBcmWifiEvtStopTxQueue;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
                                             APPLE_BCM_WIFI_OBJECT_CONTEXT);
     status = NetTxQueueCreate(TxQueueInit, &attributes, &config, &queue);
@@ -3692,6 +3875,8 @@ AppleBcmWifiEvtCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT *RxQueueInit)
     NET_PACKET_QUEUE_CONFIG_INIT(&config, AppleBcmWifiEvtAdvanceRxQueue,
                                  AppleBcmWifiEvtSetRxQueueNotification,
                                  AppleBcmWifiEvtCancelRxQueue);
+    config.EvtStart = AppleBcmWifiEvtStartRxQueue;
+    config.EvtStop = AppleBcmWifiEvtStopRxQueue;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes,
                                             APPLE_BCM_WIFI_OBJECT_CONTEXT);
     status = NetRxQueueCreate(RxQueueInit, &attributes, &config, &queue);
@@ -3740,14 +3925,54 @@ AppleBcmWifiEvtSetRxQueueNotification(NETPACKETQUEUE PacketQueue,
 
     InterlockedExchange(&context->RxNotificationEnabled,
                         NotificationEnabled ? 1 : 0);
+    context->StartTelemetry.rx_notification_enabled =
+        NotificationEnabled ? 1u : 0u;
     if (!NotificationEnabled)
         return;
 
     KeAcquireSpinLock(&context->RxStageLock, &irql);
     backlog = (BOOLEAN)(context->RxStageHead != context->RxStageTail);
     KeReleaseSpinLock(&context->RxStageLock, irql);
-    if (backlog)
+    if (backlog) {
+        context->StartTelemetry.rx_notify_calls++;
         NetRxQueueNotifyMoreReceivedPacketsAvailable(PacketQueue);
+    }
+}
+
+VOID NTAPI
+AppleBcmWifiEvtStartTxQueue(NETPACKETQUEUE PacketQueue)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetObjectContext(PacketQueue)->DeviceContext;
+
+    context->StartTelemetry.tx_queue_start_count++;
+}
+
+VOID NTAPI
+AppleBcmWifiEvtStartRxQueue(NETPACKETQUEUE PacketQueue)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetObjectContext(PacketQueue)->DeviceContext;
+
+    context->StartTelemetry.rx_queue_start_count++;
+}
+
+VOID NTAPI
+AppleBcmWifiEvtStopTxQueue(NETPACKETQUEUE PacketQueue)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetObjectContext(PacketQueue)->DeviceContext;
+
+    context->StartTelemetry.tx_queue_stop_count++;
+}
+
+VOID NTAPI
+AppleBcmWifiEvtStopRxQueue(NETPACKETQUEUE PacketQueue)
+{
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT context =
+        AppleBcmWifiGetObjectContext(PacketQueue)->DeviceContext;
+
+    context->StartTelemetry.rx_queue_stop_count++;
 }
 
 /*
@@ -3767,6 +3992,155 @@ AppleBcmWifiEvtSetTxQueueNotification(NETPACKETQUEUE PacketQueue,
 
     InterlockedExchange(&context->TxNotificationEnabled,
                         NotificationEnabled ? 1 : 0);
+}
+
+/*
+ * WiFiCx exposes this adapter as NdisMediumNative802_11, so NetAdapterCx and
+ * Native Wi-Fi exchange 802.11 MSDUs. The BCM4388 full-MAC msgbuf protocol is
+ * an Ethernet data path. These two small adapters form the missing boundary:
+ *
+ *   firmware RX Ethernet-II -> From-DS 802.11 data + RFC 1042 LLC/SNAP
+ *   OS TX native 802.11      -> Ethernet-II for Broadcom msgbuf
+ *
+ * Management frames remain on the WiFiCx command/indication path; this is
+ * only the NetAdapterCx data queue. The synthesized receive sequence number is
+ * monotonic modulo 4096 because firmware has already performed MPDU duplicate
+ * filtering before delivering each Ethernet MSDU.
+ */
+#define APPLE_BCM_WIFI_DOT11_DATA_HEADER_SIZE 24u
+#define APPLE_BCM_WIFI_LLC_SNAP_HEADER_SIZE 8u
+
+static BOOLEAN
+AppleBcmWifiEthernetToNativeWifi(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, const UCHAR *Ethernet,
+    ULONG EthernetLength, UCHAR *Native, ULONG NativeCapacity,
+    PULONG NativeLength)
+{
+    static const UCHAR llcPrefix[6] = {0xaau, 0xaau, 0x03u,
+                                       0x00u, 0x00u, 0x00u};
+    const UCHAR *bssid = Context->Wdi.ConnectBssid;
+    USHORT sequenceControl;
+    ULONG length;
+    BOOLEAN haveBssid = FALSE;
+    ULONG i;
+
+    *NativeLength = 0;
+    if (EthernetLength < 14u)
+        return FALSE;
+    length = EthernetLength + APPLE_BCM_WIFI_DOT11_DATA_HEADER_SIZE +
+             APPLE_BCM_WIFI_LLC_SNAP_HEADER_SIZE - 14u;
+    if (length > NativeCapacity)
+        return FALSE;
+
+    for (i = 0; i < 6u; ++i) {
+        if (bssid[i] != 0u) {
+            haveBssid = TRUE;
+            break;
+        }
+    }
+
+    RtlZeroMemory(Native, APPLE_BCM_WIFI_DOT11_DATA_HEADER_SIZE);
+    Native[0] = 0x08u; /* type=data, subtype=data */
+    Native[1] = 0x02u; /* From DS */
+    RtlCopyMemory(Native + 4u, Ethernet, 6u); /* Address 1 = DA */
+    RtlCopyMemory(Native + 10u, haveBssid ? bssid : Ethernet + 6u,
+                  6u); /* Address 2 = BSSID/TA */
+    RtlCopyMemory(Native + 16u, Ethernet + 6u, 6u); /* Address 3 = SA */
+    sequenceControl = (USHORT)(((ULONG)InterlockedIncrement(
+                                    &Context->RxDot11Sequence) &
+                                0x0fffu)
+                               << 4);
+    Native[22] = (UCHAR)(sequenceControl & 0xffu);
+    Native[23] = (UCHAR)(sequenceControl >> 8);
+    RtlCopyMemory(Native + APPLE_BCM_WIFI_DOT11_DATA_HEADER_SIZE,
+                  llcPrefix, sizeof(llcPrefix));
+    Native[30] = Ethernet[12];
+    Native[31] = Ethernet[13];
+    RtlCopyMemory(Native + 32u, Ethernet + 14u, EthernetLength - 14u);
+    *NativeLength = length;
+    return TRUE;
+}
+
+static BOOLEAN
+AppleBcmWifiNativeWifiToEthernet(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context, UCHAR *Frame, PULONG FrameLength)
+{
+    UCHAR destination[6];
+    UCHAR source[6];
+    UCHAR etherType[2];
+    ULONG headerLength = APPLE_BCM_WIFI_DOT11_DATA_HEADER_SIZE;
+    ULONG payloadLength;
+    BOOLEAN toDs;
+    BOOLEAN fromDs;
+    BOOLEAN qos;
+    BOOLEAN order;
+    USHORT frameControl;
+
+    if (*FrameLength < APPLE_BCM_WIFI_DOT11_DATA_HEADER_SIZE) {
+        Context->StartTelemetry.tx_ethernet_passthrough++;
+        return TRUE;
+    }
+
+    frameControl = (USHORT)((USHORT)Frame[0] | ((USHORT)Frame[1] << 8));
+    if ((Frame[0] & 0x03u) != 0u || (Frame[0] & 0x0cu) != 0x08u) {
+        Context->StartTelemetry.tx_ethernet_passthrough++;
+        return TRUE;
+    }
+    toDs = (BOOLEAN)((Frame[1] & 0x01u) != 0u);
+    fromDs = (BOOLEAN)((Frame[1] & 0x02u) != 0u);
+    qos = (BOOLEAN)((Frame[0] & 0x80u) != 0u);
+    order = (BOOLEAN)((Frame[1] & 0x80u) != 0u);
+    if (toDs && fromDs)
+        headerLength += 6u;
+    if (qos)
+        headerLength += 2u;
+    if (qos && order)
+        headerLength += 4u;
+
+    Context->StartTelemetry.tx_last_frame_control = frameControl;
+    if (*FrameLength < headerLength + APPLE_BCM_WIFI_LLC_SNAP_HEADER_SIZE ||
+        Frame[headerLength + 0u] != 0xaau ||
+        Frame[headerLength + 1u] != 0xaau ||
+        Frame[headerLength + 2u] != 0x03u ||
+        Frame[headerLength + 3u] != 0x00u ||
+        Frame[headerLength + 4u] != 0x00u ||
+        Frame[headerLength + 5u] != 0x00u) {
+        /* A mode-1 queue can still receive an already-decapsulated Ethernet
+         * frame on some framework builds. Preserve it, but make the ambiguity
+         * visible instead of corrupting it as an 802.11 packet. */
+        Context->StartTelemetry.tx_native_translate_failed++;
+        Context->StartTelemetry.tx_ethernet_passthrough++;
+        return TRUE;
+    }
+
+    Context->StartTelemetry.tx_native_frames_seen++;
+    if (toDs && !fromDs) {
+        RtlCopyMemory(destination, Frame + 16u, 6u); /* Address 3 */
+        RtlCopyMemory(source, Frame + 10u, 6u);      /* Address 2 */
+    } else if (!toDs && fromDs) {
+        RtlCopyMemory(destination, Frame + 4u, 6u);  /* Address 1 */
+        RtlCopyMemory(source, Frame + 16u, 6u);      /* Address 3 */
+    } else if (toDs && fromDs) {
+        RtlCopyMemory(destination, Frame + 16u, 6u); /* Address 3 */
+        RtlCopyMemory(source, Frame + 24u, 6u);      /* Address 4 */
+    } else {
+        RtlCopyMemory(destination, Frame + 4u, 6u);  /* Address 1 */
+        RtlCopyMemory(source, Frame + 10u, 6u);      /* Address 2 */
+    }
+    etherType[0] = Frame[headerLength + 6u];
+    etherType[1] = Frame[headerLength + 7u];
+    payloadLength = *FrameLength - headerLength -
+                    APPLE_BCM_WIFI_LLC_SNAP_HEADER_SIZE;
+    RtlMoveMemory(Frame + 14u,
+                  Frame + headerLength + APPLE_BCM_WIFI_LLC_SNAP_HEADER_SIZE,
+                  payloadLength);
+    RtlCopyMemory(Frame, destination, 6u);
+    RtlCopyMemory(Frame + 6u, source, 6u);
+    Frame[12] = etherType[0];
+    Frame[13] = etherType[1];
+    *FrameLength = payloadLength + 14u;
+    Context->StartTelemetry.tx_dot11_to_ethernet++;
+    return TRUE;
 }
 
 /*
@@ -3834,6 +4208,12 @@ AppleBcmWifiEvtAdvanceTxQueue(NETPACKETQUEUE PacketQueue)
             fragmentIndex = NetRingIncrementIndex(fragmentRing, fragmentIndex);
         }
 
+        if (assembled != 0 &&
+            context->Wdi.NativeWifiFrameMode ==
+                APPLE_BCM_WIFI_NATIVE_FRAME_MODE_TRANSLATE &&
+            !AppleBcmWifiNativeWifiToEthernet(context, frame, &assembled))
+            assembled = 0;
+
         if (assembled == 0 ||
             !AppleBcmWifiHwTransmit(context, frame, assembled))
             InterlockedIncrement(&context->TxDropped);
@@ -3882,11 +4262,17 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
      */
     ULONG packetIndex = packetRing->BeginIndex;
     ULONG fragmentIndex = fragmentRing->BeginIndex;
+    ULONG offered = 0;
 
     /* v61: proof the OS is servicing RX -- calls happen only when the
      * framework runs the queue, and BeginIndex != EndIndex only when it has
      * actually posted receive buffers. */
     context->StartTelemetry.dp_rx_advance_calls++;
+    context->StartTelemetry.rx_evt_advance_calls++;
+    context->StartTelemetry.rx_packet_begin_before = packetRing->BeginIndex;
+    context->StartTelemetry.rx_packet_end_before = packetRing->EndIndex;
+    context->StartTelemetry.rx_fragment_begin_before = fragmentRing->BeginIndex;
+    context->StartTelemetry.rx_fragment_end_before = fragmentRing->EndIndex;
 
     while (packetIndex != packetRing->EndIndex &&
            fragmentIndex != fragmentRing->EndIndex) {
@@ -3924,17 +4310,53 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
             continue;
         }
 
-        RtlCopyMemory(virtualAddress->VirtualAddress,
-                      context->RxStage[tail].Frame, length);
+        if (context->Wdi.NativeWifiFrameMode ==
+            APPLE_BCM_WIFI_NATIVE_FRAME_MODE_TRANSLATE) {
+            ULONG nativeLength = 0;
+
+            if (!AppleBcmWifiEthernetToNativeWifi(
+                    context, context->RxStage[tail].Frame, length,
+                    (PUCHAR)virtualAddress->VirtualAddress,
+                    (ULONG)fragment->Capacity, &nativeLength)) {
+                KeAcquireSpinLock(&context->RxStageLock, &irql);
+                context->RxStageTail =
+                    (context->RxStageTail + 1) % APPLE_BCM_WIFI_RX_STAGE_DEPTH;
+                context->RxStageDropped++;
+                context->StartTelemetry.rx_native_translate_failed++;
+                KeReleaseSpinLock(&context->RxStageLock, irql);
+                continue;
+            }
+            length = nativeLength;
+            context->StartTelemetry.rx_ethernet_to_dot11++;
+            context->StartTelemetry.rx_last_native_length = length;
+            context->StartTelemetry.rx_last_frame_control = 0x0208u;
+        } else {
+            RtlCopyMemory(virtualAddress->VirtualAddress,
+                          context->RxStage[tail].Frame, length);
+        }
         fragment->Offset = 0;
         fragment->ValidLength = length;
+        fragment->Scratch = 1;
 
         packet = NetRingGetPacketAtIndex(packetRing, packetIndex);
         RtlZeroMemory(packet, sizeof(*packet));
         packet->FragmentIndex = fragmentIndex;
         packet->FragmentCount = 1;
+        packet->Scratch = 1;
+        if (context->Wdi.NativeWifiFrameMode ==
+            APPLE_BCM_WIFI_NATIVE_FRAME_MODE_TRANSLATE) {
+            /* HeaderLength zero intentionally asks NetAdapterCx to parse the
+             * 24-byte MAC header plus 8-byte LLC/SNAP header we supplied. */
+            packet->Layout.Layer2Type = NetPacketLayer2TypeIeee80211;
+            packet->Layout.Layer2HeaderLength = 0;
+            context->StartTelemetry.rx_last_layout_layer2_type =
+                NetPacketLayer2TypeIeee80211;
+            context->StartTelemetry.rx_last_layout_l2_length = 0;
+        }
         /* v61: frames actually handed into OS receive buffers. */
         context->StartTelemetry.dp_rx_delivered++;
+        context->StartTelemetry.rx_packets_offered++;
+        offered++;
 
         /* Consume the FIFO entry only after its bytes are safely copied. */
         KeAcquireSpinLock(&context->RxStageLock, &irql);
@@ -3949,10 +4371,20 @@ AppleBcmWifiEvtAdvanceRxQueue(NETPACKETQUEUE PacketQueue)
     /* Hand the filled receive buffers back to the OS by advancing BeginIndex
      * (see the header note above). Keep NextIndex in step so the notification
      * backlog check and any framework bookkeeping stay consistent. */
-    packetRing->BeginIndex = packetIndex;
-    fragmentRing->BeginIndex = fragmentIndex;
+    /* NextIndex is the driver's private completed/post divider. Publish it
+     * first, then return the completed descriptors through BeginIndex, which
+     * is the index NetAdapterCx actually consumes (verified in Microsoft's
+     * current NxRxXlat::EcIndicateNblsToNdis implementation). */
     packetRing->NextIndex = packetIndex;
     fragmentRing->NextIndex = fragmentIndex;
+    KeMemoryBarrier();
+    packetRing->BeginIndex = packetIndex;
+    fragmentRing->BeginIndex = fragmentIndex;
+    context->StartTelemetry.rx_packets_returned_to_os += offered;
+    context->StartTelemetry.rx_packet_begin_after = packetRing->BeginIndex;
+    context->StartTelemetry.rx_packet_end_after = packetRing->EndIndex;
+    context->StartTelemetry.rx_fragment_begin_after = fragmentRing->BeginIndex;
+    context->StartTelemetry.rx_fragment_end_after = fragmentRing->EndIndex;
 }
 
 /*

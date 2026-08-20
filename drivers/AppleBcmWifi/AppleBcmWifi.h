@@ -66,11 +66,18 @@
  */
 #define APPLE_BCM_WIFI_RX_STAGE_DEPTH 512u
 #define APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE 2048u
+#define APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH 8u
 
 typedef struct _APPLE_BCM_WIFI_RX_STAGE_ENTRY {
     ULONG Length;
     UCHAR Frame[APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE];
 } APPLE_BCM_WIFI_RX_STAGE_ENTRY, *PAPPLE_BCM_WIFI_RX_STAGE_ENTRY;
+
+typedef struct _APPLE_BCM_WIFI_PENDING_EAPOL_FRAME {
+    ULONG Length;
+    UCHAR Frame[APPLE_BCM_WIFI_RX_STAGE_FRAME_SIZE];
+} APPLE_BCM_WIFI_PENDING_EAPOL_FRAME,
+  *PAPPLE_BCM_WIFI_PENDING_EAPOL_FRAME;
 
 #define APPLE_BCM_WIFI_TEST_DOORBELL_OFFSET 0x7f04u
 #define APPLE_BCM_WIFI_TEST_REQUEST_LO      0x7f08u
@@ -376,7 +383,27 @@ typedef struct _APPLE_BCM_WIFI_DEVICE_CONTEXT {
     volatile LONG RxIndicated;
     volatile LONG TxSubmitted;
     volatile LONG TxDropped;
+    volatile LONG RxDot11Sequence;
     KSPIN_LOCK RxStageLock;
+
+    /*
+     * Bounded pre-authorization EAPOL queue (0.142.0.0). The firmware can
+     * deliver M1 immediately after association, before the NetAdapter media
+     * transition and CONNECT_COMPLETE have made NDIS ready to accept it. All
+     * fields are protected by RxStageLock, shared with the normal RX FIFO so
+     * release into that FIFO is atomic with respect to firmware RX.
+     */
+    APPLE_BCM_WIFI_PENDING_EAPOL_FRAME
+        PendingEapol[APPLE_BCM_WIFI_PENDING_EAPOL_DEPTH];
+    ULONG PendingEapolHead;
+    ULONG PendingEapolTail;
+    ULONG PendingEapolCount;
+    BOOLEAN EapolBufferingActive;
+    BOOLEAN EapolReleaseReady;
+
+    /* Client-owned NetAdapter media state for the 0.142 experiment. */
+    ULONG OperationalMediaState; /* NET_IF_MEDIA_CONNECT_STATE value */
+    volatile LONG64 DatapathEventSequence;
 
     /*
      * WDI command surface (AppleBcmWifiWdi.c). WdiLock guards the task slots,
@@ -487,10 +514,27 @@ EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceTxQueue;
 EVT_PACKET_QUEUE_ADVANCE AppleBcmWifiEvtAdvanceRxQueue;
 EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED AppleBcmWifiEvtSetTxQueueNotification;
 EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED AppleBcmWifiEvtSetRxQueueNotification;
+EVT_PACKET_QUEUE_START AppleBcmWifiEvtStartTxQueue;
+EVT_PACKET_QUEUE_START AppleBcmWifiEvtStartRxQueue;
+EVT_PACKET_QUEUE_STOP AppleBcmWifiEvtStopTxQueue;
+EVT_PACKET_QUEUE_STOP AppleBcmWifiEvtStopRxQueue;
 EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelTxQueue;
 EVT_PACKET_QUEUE_CANCEL AppleBcmWifiEvtCancelRxQueue;
 EVT_WDF_INTERRUPT_ISR AppleBcmWifiEvtInterruptIsr;
 EVT_WDF_INTERRUPT_DPC AppleBcmWifiEvtInterruptDpc;
 EVT_WDF_TIMER AppleBcmWifiEvtPollTimer;
+
+VOID AppleBcmWifiSetOperationalMedia(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+    NET_IF_MEDIA_CONNECT_STATE MediaState,
+    enum apple_bcm_wifi_media_set_stage Stage,
+    BOOLEAN Force);
+VOID AppleBcmWifiBeginEapolBuffering(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+VOID AppleBcmWifiReleaseBufferedEapol(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context);
+VOID AppleBcmWifiClearBufferedEapol(
+    PAPPLE_BCM_WIFI_DEVICE_CONTEXT Context,
+    BOOLEAN CountAsEpochChange);
 
 #endif

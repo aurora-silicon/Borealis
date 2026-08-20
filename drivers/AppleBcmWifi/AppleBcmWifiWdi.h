@@ -179,6 +179,57 @@ typedef struct _APPLE_BCM_MLME_EVENT_DECISION {
 #define APPLE_BCM_WIFI_ASSOC_FRAME_MODE_SYNTH_FALLBACK    2u
 #define APPLE_BCM_WIFI_ASSOC_FRAME_MODE_MAX               2u
 
+/*
+ * NetAdapterCx media-transition experiment (0.142.0.0).
+ *
+ * Mode 0 preserves 0.141 exactly. Modes 1-3 initialize the adapter's stored
+ * media state to Disconnected before NetAdapterStart and buffer early EAPOL
+ * until the successful CONNECT_COMPLETE has been sent.
+ */
+#define APPLE_BCM_WIFI_REG_MEDIA_TRANSITION_MODE L"MediaTransitionMode"
+
+#define APPLE_BCM_WIFI_MEDIA_MODE_LEGACY                 0u
+#define APPLE_BCM_WIFI_MEDIA_MODE_AFTER_ASSOC_RESULT     1u
+#define APPLE_BCM_WIFI_MEDIA_MODE_BEFORE_ASSOC_RESULT    2u
+#define APPLE_BCM_WIFI_MEDIA_MODE_FORCED_FLAP            3u
+#define APPLE_BCM_WIFI_MEDIA_MODE_MAX                    3u
+
+/*
+ * TX topology experiment (0.143.0.0). The Microsoft WiFiCx sample's shipping
+ * configuration leaves NETV_SUPPORT_TX_DEMUXING undefined: it registers one
+ * adapter TX queue and never calls WifiAdapterAddPeer. Mode 0 preserves the
+ * 0.142 peer-address-demux path; mode 1 matches that single-queue topology.
+ */
+#define APPLE_BCM_WIFI_REG_TX_PEER_MODE L"TxPeerMode"
+#define APPLE_BCM_WIFI_TX_PEER_MODE_DEMUX        0u
+#define APPLE_BCM_WIFI_TX_PEER_MODE_SINGLE_QUEUE 1u
+#define APPLE_BCM_WIFI_TX_PEER_MODE_MAX          1u
+
+/*
+ * Native-Wi-Fi data-format experiment (0.144.0.0). WiFiCx adapters declare
+ * NdisMediumNative802_11, whose data path carries 802.11 MSDUs. Broadcom's
+ * full-MAC msgbuf interface instead carries Ethernet-II frames. Mode 1 wraps
+ * firmware RX in a From-DS 802.11 data header + LLC/SNAP and decapsulates OS
+ * TX back to Ethernet before submitting it to firmware. Mode 0 preserves the
+ * pre-0.144 byte path for a live A/B comparison.
+ */
+#define APPLE_BCM_WIFI_REG_NATIVE_FRAME_MODE L"NativeWifiFrameMode"
+#define APPLE_BCM_WIFI_NATIVE_FRAME_MODE_LEGACY    0u
+#define APPLE_BCM_WIFI_NATIVE_FRAME_MODE_TRANSLATE 1u
+#define APPLE_BCM_WIFI_NATIVE_FRAME_MODE_MAX       1u
+
+enum apple_bcm_wifi_media_set_stage {
+    AppleBcmWifiMediaSetStageNone = 0,
+    AppleBcmWifiMediaSetStageAdapterInitialize = 1,
+    AppleBcmWifiMediaSetStageBeforeAssociationResult = 2,
+    AppleBcmWifiMediaSetStageAfterAssociationResult = 3,
+    AppleBcmWifiMediaSetStageBeforeConnectComplete = 4,
+    AppleBcmWifiMediaSetStageAfterConnectComplete = 5,
+    AppleBcmWifiMediaSetStageDisconnect = 6,
+    AppleBcmWifiMediaSetStageReset = 7,
+    AppleBcmWifiMediaSetStageAssociationFailure = 8,
+};
+
 /* assoc_req_frame_source telemetry codes (also the builder's out-source). */
 #define APPLE_BCM_WIFI_ASSOC_SRC_NONE     0u /* no valid body (len<=4)          */
 #define APPLE_BCM_WIFI_ASSOC_SRC_FIRMWARE 1u /* firmware assoc_req_ies iovar    */
@@ -447,6 +498,9 @@ typedef struct _APPLE_BCM_WIFI_WDI_STATE {
     uint8_t AssocRequestFrameMode;
     uint8_t AssocResultState; /* APPLE_BCM_WIFI_ASSOC_RESULT_STATE */
     uint8_t AssocResultSendCount; /* ASSOCIATION_RESULTs sent THIS connect (<=1) */
+    uint8_t MediaTransitionMode; /* APPLE_BCM_WIFI_MEDIA_MODE_* */
+    uint8_t TxPeerMode; /* APPLE_BCM_WIFI_TX_PEER_MODE_* */
+    uint8_t NativeWifiFrameMode; /* APPLE_BCM_WIFI_NATIVE_FRAME_MODE_* */
 } APPLE_BCM_WIFI_WDI_STATE, *PAPPLE_BCM_WIFI_WDI_STATE;
 
 /*
