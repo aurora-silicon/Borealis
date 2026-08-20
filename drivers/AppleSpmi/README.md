@@ -73,33 +73,17 @@ under gen1 vs. gen4 masks. The runner builds with `cc -std=c11 -Wall -Wextra
 -Wpedantic -Wconversion -Werror` and repeats under Clang
 `-fsanitize=address,undefined` when `clang` is available.
 
-Note: `AppleSpmiCore.c` uses `__builtin_ctz` (a GCC/Clang builtin, inherited
-unchanged from the WindowsASi seam) to derive a mask's shift amount. This
-compiles fine with `cc`/`clang` for the host tests; a real MSVC/WDK build of
-`AppleSpmi.vcxproj` would need an MSVC-compatible substitute (e.g.
-`_BitScanForward`) before it can build, which is one more reason the KMDF
-build itself is unverified on this host (see below).
-
 ## What's a stub — `AppleSpmi.c` / `.h`
 
 The KMDF skeleton (`DriverEntry`, `AppleSpmiEvtDeviceAdd`,
-`AppleSpmiEvtPrepareHardware`, `AppleSpmiEvtReleaseHardware`,
-`AppleSpmiEvtD0Entry`/`D0Exit`) is modeled on `AppleSpi3Diag`'s shape, sized
-down for a bus controller with no VHF/HID surface. It creates the WDF device,
-maps whatever `CmResourceTypeMemory` range ACPI hands it, and otherwise does
-nothing:
+`AppleSpmiEvtPrepareHardware`, and `AppleSpmiEvtReleaseHardware`) creates the
+WDF device and maps the first memory resource. It does not access the bus.
 
 - **`AppleSpmiEvtPrepareHardware`** generically maps the first memory
   resource it sees. It does **not** know whether that resource is really the
   SPMI status/cmd/reply block, or resolve which of `ntasi_spmi_regs_gen1` /
-  `_gen4` applies — both are marked `// NEEDS-HARDWARE:` because they require
-  a real `ACPI\NTAS0033` device's `_CRS`/`_DSD`, which this development host
-  does not have. `RegisterMap` is left `NULL`.
-- **`AppleSpmiIssueCommand`** is the one entry point that would actually
-  drive the bus (encode a command via `AppleSpmiCore`, write it, poll status,
-  read/validate the reply). It is marked `// NEEDS-HARDWARE:` and always
-  returns `STATUS_NOT_IMPLEMENTED` — never a guessed register offset or
-  timing value.
+  `_gen4` applies. Both require a real `ACPI\NTAS0033` device's `_CRS`/`_DSD`.
+  Command transport stays absent until that contract exists.
 
 This matches the repo's "not production ready" framing: nothing here invents
 a hardware constant the seam itself left unresolved.
@@ -108,12 +92,11 @@ a hardware constant the seam itself left unresolved.
 
 - `tests/run-host-tests.sh` is the acceptance gate for this driver and
   **passes** on this macOS host (plain `cc`, no WDK).
-- `AppleSpmi.vcxproj` is well-formed (KMDF, ARM64 Debug/Release,
-  `WindowsKernelModeDriver10.0`, Level4 + `TreatWarningAsError`) but **has
-  not been built** — there is no WDK/MSVC toolchain on this host, and as
-  noted above `AppleSpmiCore.c`'s `__builtin_ctz` use would need an
-  MSVC-compatible replacement first. Build from a Visual Studio Developer
-  Command Prompt with the Windows 11 WDK:
+- The KMDF source cross-builds as an ARM64 PE driver with the repository's
+  clang-cl/WDK toolchain.
+- `AppleSpmi.vcxproj` is a KMDF ARM64 Debug/Release project with Level 4
+  warnings treated as errors. Build it from a Visual Studio Developer Command
+  Prompt with the Windows 11 WDK:
 
   ```text
   powershell -ExecutionPolicy Bypass -File .\Build-Arm64.ps1
