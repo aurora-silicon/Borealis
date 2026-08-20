@@ -60,6 +60,11 @@ DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP
 DXGKDDI_SYSTEM_DISPLAY_ENABLE AppleDisplayLibrarySystemDisplayEnable;
 DXGKDDI_SYSTEM_DISPLAY_WRITE AppleDisplayLibrarySystemDisplayWrite;
 
+/* The EXACT rational this display publishes as its VidPN target-mode VSyncFreq.
+ * DxgkDdiDescribeAllocation must report the same value: D3DKMTSetDisplayMode
+ * (reached only on the exclusive-fullscreen path) compares a primary's
+ * description against the committed mode, and a rounded 60/1 does not equal the
+ * published 2892500/48209. Exported so the two can never drift apart again. */
 VOID AppleDisplayLibraryGetVSyncFrequency(
     const PVOID Context, UINT *Numerator, UINT *Denominator);
 

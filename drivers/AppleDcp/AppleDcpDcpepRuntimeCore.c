@@ -60,6 +60,9 @@ static int dispatch_callback(struct asi_dcp_dcpep_runtime *runtime,
         output = runtime->shmem + plan.out_offset;
         memset(output, 0, plan.out_len);
     }
+    memcpy(runtime->cb_tag_ring[runtime->callbacks_seen %
+                                ASI_DCP_DCPEP_CB_RING],
+           plan.tag, sizeof(plan.tag));
     runtime->callbacks_seen++;
     /* The handler may issue nested calls back into this runtime (D120
      * boot_1's A373..A463 chain).  in_callback is what admits those calls
@@ -282,8 +285,22 @@ static int dcpep_runtime_call_common(
      * handler (in_callback != 0) -- the m1n1 rule (manager.py:55-59).  A
      * second depth-zero call while one is outstanding is a concurrency bug
      * in the caller, not a protocol feature, and stays rejected.
+     *
+     * A VOID-RETURN call carries output_len == 0 and no output buffer: both
+     * references send exactly that shape (Asahi DCP_THUNK_VOID pushes
+     * in_len 0 / out_len 0 / data NULL, iomfb_internal.h:14-19; m1n1's
+     * `Call(void, ...)` serializes an empty out struct, ipc.py:387,138-139),
+     * and A373 set_create_DFB -- the FIRST call of the D120 boot chain -- is
+     * one of them.  Rejecting output == NULL unconditionally therefore
+     * failed the IOMFB bring-up before A373 ever reached the mailbox, which
+     * on hardware read as "DCP never answers set_create_DFB" (J414s
+     * 2026-08-15: OpenStep=1 Boot1Step=1, DeadlineHits=1 -- one abandoned
+     * call, the OUTER A401, because the nested call was refused here
+     * instantly instead of ever waiting).  Only a missing buffer for a
+     * nonzero reply length is a caller error.
      */
-    if (runtime == NULL || tag == NULL || output == NULL ||
+    if (runtime == NULL || tag == NULL ||
+        (output == NULL && output_len != 0) ||
         output_capacity < output_len || runtime->initialized == 0 ||
         (runtime->call_pending != 0 && runtime->in_callback == 0) ||
         runtime->call_pending >= ASI_DCP_DCPEP_MAX_CALL_DEPTH ||
@@ -435,7 +452,11 @@ static int dcpep_runtime_call_common(
                 status = ASI_DCP_DCPEP_RUNTIME_ERR_RANGE;
                 goto out;
             }
-            memcpy(output, runtime->shmem + output_offset, output_len);
+            /* Void-return calls have no reply region and may pass
+             * output == NULL; memcpy with a null destination is undefined
+             * even for zero bytes. */
+            if (output_len != 0)
+                memcpy(output, runtime->shmem + output_offset, output_len);
             status = ASI_DCP_DCPEP_RUNTIME_OK;
             goto out;
         }

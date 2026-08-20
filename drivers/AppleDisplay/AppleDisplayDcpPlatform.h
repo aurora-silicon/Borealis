@@ -19,6 +19,11 @@ typedef struct _APPLE_DISPLAY_DCP_PLATFORM {
     APPLE_DISPLAY_DCP_MMIO Mmio[ASI_DISP_DCP_RESOURCE_COUNT];
     APPLE_DISPLAY_DART_PLATFORM DcpDart;
     APPLE_DISPLAY_DART_PLATFORM ScanoutDart;
+    /* disp0_dart stream 4, the piodma subdevice.  OPTIONAL: adopted only if
+     * iBoot left the stream enabled with a valid TTBR; when it did not, the
+     * member stays unattached and D201 map_piodma keeps its safe reject
+     * path.  Never required by the default IBOOT boot. */
+    APPLE_DISPLAY_DART_PLATFORM PiodmaDart;
     APPLE_DISPLAY_RTKIT_PLATFORM Rtkit;
     uint64_t InheritedFramebufferDva;
     uint64_t InheritedFramebufferLength;

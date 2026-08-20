@@ -76,9 +76,10 @@ AddReg = AppleDisplay_Parameters
 ; Hardware-validation gate. The inherited POST-only path remains the default
 ; until RTKit/iboot takeover has passed the J414s F6 boot procedure.
 HKR, Parameters, EnableDcpTakeover, 0x00010001, 0
-; Separate fail-closed milestone gate. Keep brightness v1 unavailable during
-; stable-desktop and fixed-120 qualification even when DCP takeover is on.
-HKR, Parameters, EnableBrightnessV1, 0x00010001, 0
+; Brightness (v1/v2/v3 DXGK_BRIGHTNESS_INTERFACE). Now armed by default: the
+; interface is queried once at adapter start and never re-queried, so leaving
+; it fail-closed cost the OS its brightness control for the whole boot.
+HKR, Parameters, EnableBrightnessV1, 0x00010001, 1
 
 [DriverCopyFiles]
 AppleDisplay.sys

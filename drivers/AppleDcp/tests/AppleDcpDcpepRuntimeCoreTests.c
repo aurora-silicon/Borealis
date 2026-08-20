@@ -14,6 +14,7 @@
  * drivers/AppleRtkit/tests/AppleRtkitRuntimeCoreTests.c.
  */
 #include "../AppleDcpDcpepRuntimeCore.h"
+#include "../AppleDcpIomfbCore.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -235,6 +236,15 @@ struct observer {
     uint32_t nested_calls;
     int nested_status;
     uint8_t nested_reply[4];
+    /* When set, the nested call is issued in the true A373 wire shape --
+     * in_len 0, out_len 0, output NULL (Asahi DCP_THUNK_VOID / m1n1
+     * Call(void, ...)) -- the shape that hung the J414s bring-up when the
+     * runtime rejected it as an argument error. */
+    int nested_void;
+    /* When set, every callback is forwarded to this REAL IOMFB client
+     * instead of being observed -- the integration path the fake-ops client
+     * tests cannot cover. */
+    struct asi_dcp_iomfb_client *client;
 };
 
 static int observe(void *opaque, const char tag[4], const uint8_t *input,
@@ -245,15 +255,29 @@ static int observe(void *opaque, const char tag[4], const uint8_t *input,
     o->calls++;
     memcpy(o->tag, tag, 4);
     o->in_len = input_len;
+    if (o->client != NULL) {
+        return asi_dcp_iomfb_client_callback(o->client, tag, input,
+                                             input_len, output,
+                                             output_len) == ASI_DCP_IOMFB_OK
+                   ? 0
+                   : -1;
+    }
     if (o->nested_runtime != NULL && memcmp(tag, "D120", 4) == 0) {
         /* boot_1: issue a nested AP call before this callback is
          * acknowledged, exactly as Asahi's dcpep_cb_boot_1 does
          * (iomfb_template.c:651-656) and m1n1's start_hardware_boot
          * (manager.py). */
         o->nested_calls++;
-        o->nested_status = asi_dcp_dcpep_runtime_call(
-            o->nested_runtime, "A373", NULL, 0, sizeof(o->nested_reply),
-            o->nested_reply, sizeof(o->nested_reply));
+        if (o->nested_void) {
+            /* A373 set_create_DFB as both references really send it:
+             * void in, void out, no reply buffer. */
+            o->nested_status = asi_dcp_dcpep_runtime_call(
+                o->nested_runtime, "A373", NULL, 0, 0, NULL, 0);
+        } else {
+            o->nested_status = asi_dcp_dcpep_runtime_call(
+                o->nested_runtime, "A373", NULL, 0, sizeof(o->nested_reply),
+                o->nested_reply, sizeof(o->nested_reply));
+        }
         if (output != NULL && output_len != 0 &&
             o->nested_status == ASI_DCP_DCPEP_RUNTIME_OK) {
             output[0] = 1; /* boot_1 replies true after the chain */
@@ -528,6 +552,211 @@ static void test_nested_call_from_callback(void)
     check(f.shmem[ASI_DCPEP_CH_CB_BASE + 0x40 + ASI_DCPEP_CALL_HDR_SIZE] ==
               1,
           "D120 reply is true after the nested chain");
+    fixture_stop(&f);
+}
+
+/*
+ * THE A373 REGRESSION.  set_create_DFB -- the FIRST call of the D120 boot
+ * chain -- is a VOID-return call: both references send it with in_len 0,
+ * out_len 0 and no buffer (Asahi DCP_THUNK_VOID pushes 0/0/NULL,
+ * iomfb_internal.h:14-19; m1n1's `Call(void, "set_create_DFB")` builds an
+ * empty out struct).  The runtime used to reject output == NULL outright,
+ * so the nested A373 failed ERR_ARGUMENT before touching the mailbox; on
+ * J414s hardware (2026-08-15) that read as "DCP never answers A373":
+ * OpenStep=1, Boot1Step=1, OpenStatus=-222, and DeadlineHits=1 -- exactly
+ * ONE abandoned call, the OUTER A401, because the nested call never entered
+ * a wait at all (a genuine wire hang would have abandoned two).  This test
+ * pins the fixed shape end to end: admission, the 12-byte header-only
+ * packet, CTX_CB stacking, and completion by a bare ACK.
+ */
+static void test_nested_void_call_from_callback(void)
+{
+    struct fixture f;
+    uint8_t response[4];
+    uint64_t cb_message;
+    unsigned int base;
+    char tag[4];
+    uint32_t in_len;
+    uint32_t out_len;
+    uint8_t ctx;
+    bool ack;
+    uint16_t msg_off;
+    uint32_t msg_len;
+
+    fixture_start(&f, 1);
+    f.observer.nested_runtime = &f.dcpep;
+    f.observer.nested_void = 1;
+
+    cb_message = place_callback(&f, ASI_DCPEP_CTX_CB, ASI_DCPEP_CH_CB_BASE,
+                                0x40, "D120", NULL, 0, 4);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT, cb_message);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0));
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+
+    base = f.fake.outgoing_count;
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A401", NULL, 0,
+                                     sizeof(response), response,
+                                     sizeof(response)) ==
+              ASI_DCP_DCPEP_RUNTIME_OK,
+          "outer call completes across a nested VOID call");
+    check(f.observer.nested_calls == 1 &&
+              f.observer.nested_status == ASI_DCP_DCPEP_RUNTIME_OK,
+          "void nested call is admitted and completes");
+    check(f.dcpep.deadline_abandoned_calls == 0,
+          "nothing was abandoned: the void call really reached the wire");
+    check(f.fake.outgoing_count == base + 3,
+          "outer call, nested void call, callback ack");
+    check(asi_dcpep_msg_parse(f.fake.outgoing[base + 1].payload, &ctx, &ack,
+                              &msg_off, &msg_len) == ASI_DCPEP_OK &&
+              ctx == ASI_DCPEP_CTX_CB && !ack && msg_off == 0x40 &&
+              msg_len == ASI_DCPEP_CALL_HDR_SIZE,
+          "void call is a header-only packet on CTX_CB");
+    check(asi_dcpep_call_hdr_parse(f.shmem + ASI_DCPEP_CH_CMD_BASE + 0x40,
+                                   tag, &in_len, &out_len) == ASI_DCPEP_OK &&
+              memcmp(tag, "A373", 4) == 0 && in_len == 0 && out_len == 0,
+          "A373 header carries in_len 0 / out_len 0 like both references");
+    check(f.dcpep.call_pending == 0 && f.dcpep.command_offset == 0,
+          "void call retires cleanly");
+    check(f.dcpep.callbacks_seen == 1 &&
+              memcmp(f.dcpep.cb_tag_ring[0], "D120", 4) == 0,
+          "callback tag ring records D120 in its arrival slot");
+    fixture_stop(&f);
+}
+
+/* first_client_open (A456) is a top-level void/void call: the same contract
+ * must hold at depth zero, and a missing buffer for a NONZERO reply length
+ * must stay a caller error. */
+static void test_top_level_void_call(void)
+{
+    struct fixture f;
+    char tag[4];
+    uint32_t in_len;
+    uint32_t out_len;
+    unsigned int base;
+
+    fixture_start(&f, 1);
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+    base = f.fake.outgoing_count;
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A456", NULL, 0, 0, NULL,
+                                     0) == ASI_DCP_DCPEP_RUNTIME_OK,
+          "top-level void call completes");
+    check(f.fake.outgoing_count == base + 1, "void call sent one message");
+    check(asi_dcpep_call_hdr_parse(f.shmem + ASI_DCPEP_CH_CMD_BASE, tag,
+                                   &in_len, &out_len) == ASI_DCPEP_OK &&
+              memcmp(tag, "A456", 4) == 0 && in_len == 0 && out_len == 0,
+          "void header at channel origin");
+    check(asi_dcp_dcpep_runtime_call(&f.dcpep, "A411", NULL, 0, 4, NULL,
+                                     0) == ASI_DCP_DCPEP_RUNTIME_ERR_ARGUMENT,
+          "NULL output with nonzero output_len stays rejected");
+    fixture_stop(&f);
+}
+
+/* ---- Real-client integration: the entire IOMFB open chain ----
+ *
+ * The client's own host tests drive it against a FAKE ops.call that accepts
+ * whatever argument shape it is given, which is exactly how the void-call
+ * rejection slipped through: the client and the runtime were only ever
+ * tested apart.  This test binds the REAL asi_dcp_iomfb_client to the REAL
+ * dcpep runtime over the fake mailbox and walks the whole A401..A411 open,
+ * including the nested D120 boot chain, so any future disagreement between
+ * the two cores' calling conventions fails here instead of on hardware.
+ */
+static int integration_call(void *opaque, const char tag[4],
+                            const void *input, uint32_t input_len,
+                            uint32_t output_len, uint8_t *output,
+                            size_t output_capacity)
+{
+    struct asi_dcp_dcpep_runtime *runtime = opaque;
+
+    return asi_dcp_dcpep_runtime_call(runtime, tag, input, input_len,
+                                      output_len, output,
+                                      output_capacity) ==
+                   ASI_DCP_DCPEP_RUNTIME_OK
+               ? 0
+               : -1;
+}
+
+static void test_iomfb_open_chain_against_real_runtime(void)
+{
+    struct fixture f;
+    struct asi_dcp_iomfb_client client;
+    struct asi_dcp_iomfb_ops ops;
+    unsigned int base;
+    unsigned int i;
+    uint8_t ctx;
+    bool ack;
+    uint16_t msg_off;
+    uint32_t msg_len;
+    /* Expected outbound wire order (m1n1 manager.py start_hardware_boot +
+     * experiments/dcp.py; Asahi iomfb_template.c boot_1..boot_done and
+     * dcp_started..init_3). */
+    static const struct {
+        uint8_t ctx;
+        uint8_t is_ack;
+    } expect[12] = {
+        {ASI_DCPEP_CTX_CMD, 0}, /* A401 start_signal */
+        {ASI_DCPEP_CTX_CB, 0},  /* A373 set_create_DFB (void) */
+        {ASI_DCPEP_CTX_CB, 0},  /* A445 create_default_fb */
+        {ASI_DCPEP_CTX_CB, 0},  /* A029 setup_video_limits (void) */
+        {ASI_DCPEP_CTX_CB, 0},  /* A466 flush_supportsPower (void out) */
+        {ASI_DCPEP_CTX_CB, 0},  /* A000 late_init_signal */
+        {ASI_DCPEP_CTX_CB, 0},  /* A463 setDisplayRefreshProperties */
+        {ASI_DCPEP_CTX_CB, 1},  /* D120 ack, only after the chain */
+        {ASI_DCPEP_CTX_CMD, 0}, /* A426 get_color_remap_mode */
+        {ASI_DCPEP_CTX_CMD, 0}, /* A449 video_power_savings */
+        {ASI_DCPEP_CTX_CMD, 0}, /* A456 first_client_open (void) */
+        {ASI_DCPEP_CTX_CMD, 0}, /* A411 is_main_display */
+    };
+
+    fixture_start(&f, 1);
+    memset(&ops, 0, sizeof(ops));
+    ops.call = integration_call;
+    check(asi_dcp_iomfb_client_init(&client, ASI_DCP_IOMFB_FW_V13_5, &ops,
+                                    &f.dcpep, NULL, 0, 0, 0, false) ==
+              ASI_DCP_IOMFB_OK,
+          "real client initialises against the real runtime");
+    f.observer.client = &client;
+
+    /* Scripted DCP: A401 provokes D120 boot_1; each of the six nested boot
+     * calls is acknowledged on CTX_CB; after the D120 ack the outer A401
+     * completes, then the four remaining open-chain calls are acknowledged
+     * on CTX_CMD.  Every reply region reads zero, which every step
+     * accepts. */
+    enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+            place_callback(&f, ASI_DCPEP_CTX_CB, ASI_DCPEP_CH_CB_BASE, 0,
+                           "D120", NULL, 0, 4));
+    for (i = 0; i < 6; i++)
+        enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+                asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0));
+    for (i = 0; i < 5; i++)
+        enqueue(&f.fake, ASI_DCPEP_ENDPOINT,
+                asi_dcpep_msg(ASI_DCPEP_CTX_CMD, true, 0, 0));
+
+    base = f.fake.outgoing_count;
+    check(asi_dcp_iomfb_client_open(&client) == ASI_DCP_IOMFB_OK,
+          "the full A401..A411 open chain completes");
+    check(client.open_complete == 1 &&
+              client.open_step == ASI_DCP_IOMFB_STEP_DONE &&
+              client.boot1_seen == 1 && client.boot1_step == 0 &&
+              client.boot1_status == ASI_DCP_IOMFB_OK,
+          "client records a clean open and a clean boot chain");
+    check(f.dcpep.callbacks_seen == 1 && f.dcpep.callbacks_declined == 0,
+          "exactly D120 was dispatched and it was not declined");
+    check(f.dcpep.call_pending == 0 && f.dcpep.command_offset == 0 &&
+              f.dcpep.deadline_abandoned_calls == 0,
+          "runtime retires the whole chain cleanly");
+    check(f.fake.outgoing_count == base + 12,
+          "twelve mailbox words: eleven calls plus the D120 ack");
+    for (i = 0; i < 12; i++) {
+        check(asi_dcpep_msg_parse(f.fake.outgoing[base + i].payload, &ctx,
+                                  &ack, &msg_off, &msg_len) ==
+                      ASI_DCPEP_OK &&
+                  ctx == expect[i].ctx && ack == (expect[i].is_ack != 0),
+              "open-chain wire order matches the reference");
+    }
     fixture_stop(&f);
 }
 
@@ -1142,6 +1371,8 @@ static void test_dispatch_services_word_without_call(void)
           "dispatch services a hotplug-class callback");
     check(f.observer.calls == 1 && memcmp(f.observer.tag, "D576", 4) == 0,
           "dispatch delivered the callback to the handler");
+    check(memcmp(f.dcpep.cb_tag_ring[0], "D576", 4) == 0,
+          "the tag ring records the dispatched callback");
     check(f.fake.outgoing_count == base + 1 &&
               f.fake.outgoing[base].payload ==
                   asi_dcpep_msg(ASI_DCPEP_CTX_CB, true, 0, 0),
@@ -1170,6 +1401,9 @@ int main(void)
     test_swap_complete_after_call_is_polled();
     test_inplace_input_builder();
     test_nested_call_from_callback();
+    test_nested_void_call_from_callback();
+    test_top_level_void_call();
+    test_iomfb_open_chain_against_real_runtime();
     test_foreign_endpoint_is_ignored_not_fatal();
     test_unmodelled_context_during_call_is_ignored();
     test_unmodelled_callback_is_still_acknowledged();

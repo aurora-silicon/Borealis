@@ -27,6 +27,15 @@ enum apple_display_dcp_client_mode {
 };
 
 #define APPLE_DISPLAY_ASC_POLL_LIMIT 4096u
+/* Bounded poll ceiling for iboot/RTKit command completion.
+ *
+ * Do NOT raise this to "fix" the 120 Hz takeover timeout. Measured on 0.1.401:
+ * at 4096 a fixed-120 takeover times out and the driver falls back cleanly to
+ * POST-only scanout (DISPLAY_SCANOUT mode=1, device still healthy); at 65536
+ * the same boot instead ends with the devnode in Error. Waiting longer does
+ * not make DCP answer the 120 Hz mode set -- it only converts a graceful
+ * degrade into a failed device. The real work is in the mode-set sequence,
+ * not the deadline. */
 #define APPLE_DISPLAY_RTKIT_POLL_LIMIT 4096u
 #define APPLE_DISPLAY_HPD_RETRY_COUNT 20u
 
@@ -58,6 +67,11 @@ typedef VOID (*PAPPLE_DISPLAY_RTKIT_SWAP_EVENT_CALLBACK)(
 typedef VOID (*PAPPLE_DISPLAY_IOMFB_BREADCRUMB)(
     _In_opt_ PVOID Context, _In_ uint32_t Chain, _In_ uint32_t Step);
 
+/* RTKit application endpoint 0x20, the DCP "system" AFK endpoint
+ * (Linux SYSTEM_ENDPOINT, systemep.c; m1n1 DCP_SYSTEM_ENDPOINT,
+ * src/dcp/system_ep.c:16). */
+#define ASI_DCP_SYSTEM_ENDPOINT 0x20u
+
 typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     PUCHAR CpuRegisters;
     SIZE_T CpuRegisterLength;
@@ -67,6 +81,21 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     struct ntasi_asc_transport Asc;
     struct asi_dcp_rtkit_transport Transport;
     struct asi_dcp_afk_transport IbootAfk;
+    /*
+     * The DCP SYSTEM endpoint (0x20), IOMFB mode only.  Every reference
+     * client that runs the IOMFB AP chain brings this endpoint up BEFORE
+     * start_signal: Linux dcp_start() calls systemep_init unconditionally
+     * (dcp.c:519-522) and m1n1's experiments/dcp.py does start_ep(0x20) and
+     * waits for the "system" service before the manager chain.  The DCP
+     * firmware announces its "system" and "powerlog-service" EPIC
+     * services here; a client that never starts the endpoint leaves those
+     * announcements nowhere to go.  This AP side only completes the AFK
+     * handshake and then consumes (drains) everything the endpoint sends;
+     * no service command is ever issued.  Strictly optional: bring-up
+     * failure is recorded in SystemEpStatus and the chain proceeds, and
+     * the default IBOOT boot never starts it.
+     */
+    struct asi_dcp_afk_transport SystemAfk;
     struct asi_dcp_iboot_runtime Iboot;
     struct asi_dcp_dcpep_runtime Dcpep;
     struct ntasi_rtkit_shared_buffer DcpepShared;
@@ -84,6 +113,40 @@ typedef struct _APPLE_DISPLAY_RTKIT_PLATFORM {
     struct _APPLE_DISPLAY_IOMFB_MAPPING *IomfbMappings;
     uint32_t IomfbMappingCount;
     uint32_t IomfbMappingCapacity;
+    /*
+     * D201 map_piodma support (IOMFB mode only; both NULL in IBOOT mode and
+     * whenever disp0_dart stream 4 was not adoptable, in which case D201
+     * keeps its safe reject path).
+     *
+     * PiodmaMapDart is the DART platform whose handoff runtime piodma
+     * mappings are WRITTEN into.  PiodmaSidDart is the stream-4 attach and
+     * is what TLB invalidations must name.  When stream 4 has its own root,
+     * both point at the same (piodma) platform and its runtime's own
+     * invalidate op suffices.  When iBoot pointed stream 4 at the SAME root
+     * as stream 0, writing through a second runtime over that shared root
+     * would double-claim L1 slots, so mappings are routed through the
+     * scanout platform's runtime instead -- whose invalidate names SID 0
+     * only, which is why the map/unmap ops issue one extra SID-4
+     * invalidation through PiodmaSidDart afterwards.
+     */
+    PAPPLE_DISPLAY_DART_PLATFORM PiodmaMapDart;
+    PAPPLE_DISPLAY_DART_PLATFORM PiodmaSidDart;
+    BOOLEAN SystemAfkInitialized;
+    BOOLEAN SystemAfkStarted;
+    /* TRUE only while the IOMFB open chain runs: the dcpep pump busy-waits
+     * (KeStallExecutionProcessor) instead of tick-sleeping, reclaiming the
+     * 1-15.6 ms per-poll quantisation that dominated the measured 4600 ms
+     * bring-up.  Never set on the present path or in IBOOT mode. */
+    BOOLEAN DcpepPumpSpin;
+    /* Outcome of the optional system-endpoint bring-up this boot:
+     * STATUS_NOT_SUPPORTED = never attempted (IBOOT mode),
+     * STATUS_NOT_FOUND = endpoint not advertised/startable,
+     * STATUS_IO_TIMEOUT / STATUS_DEVICE_PROTOCOL_ERROR = AFK handshake
+     * failed, STATUS_SUCCESS = endpoint up and draining. */
+    NTSTATUS SystemEpStatus;
+    /* EPIC messages consumed from the system endpoint (announcements,
+     * reports).  Nonzero proves the firmware is actually using it. */
+    uint32_t SystemRxDrained;
     BOOLEAN IomfbClientActive;
     /*
      * TRUE once an attempted IOMFB bring-up failed (deadline or protocol) in
@@ -280,5 +343,23 @@ NTSTATUS AppleDisplayRtkitPlatformQuiesce(
 
 NTSTATUS AppleDisplayRtkitPlatformRelease(
     _Inout_ PAPPLE_DISPLAY_RTKIT_PLATFORM Platform);
+
+
+/* Read-only probe of what DCP ACTUALLY advertises in its timing-mode list,
+ * captured on every start regardless of the fixed-120 gate.
+ *
+ * Deliberately NOT stored in APPLE_DISPLAY_RTKIT_PLATFORM: that structure is
+ * embedded in AGXW_ADAPTER, whose size and field offsets are a pinned
+ * crash-forensics ABI, so widening it breaks the held-TDR decoder.  This is
+ * diagnostic-only, one adapter per machine, so file-scope storage is enough. */
+/* Last takeover step started (1 timing-select, 3 swap-epoch, 4 color-select,
+ * 5 SET_MODE, 6 swap-start, 7 SET_SURFACE). Names the command DCP stopped
+ * answering when takeover returns STATUS_IO_TIMEOUT. */
+uint32_t AppleDisplayRtkitTakeoverStepRead(void);
+
+void AppleDisplayRtkitTimingProbeRead(uint32_t *HighestFps16_16,
+                                      uint32_t *HighestWidth,
+                                      uint32_t *HighestHeight,
+                                      uint32_t *NativeMatchFps16_16);
 
 #endif

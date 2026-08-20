@@ -25,9 +25,13 @@ build_and_run_dcpep_runtime() {
     name=$2
     shift 2
 
+    # AppleDcpIomfbCore.c is linked in for the real-client integration test:
+    # the IOMFB client and the dcpep runtime were only ever tested apart,
+    # which is how the void-call (A373) argument rejection reached hardware.
     "$compiler" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         "$@" \
         "$root/AppleDcpDcpepCore.c" "$root/AppleDcpDcpepRuntimeCore.c" \
+        "$root/AppleDcpIomfbCore.c" \
         "$root/../AppleRtkit/AppleAscCore.c" \
         "$root/../AppleRtkit/AppleRtkitCore.c" \
         "$root/../AppleRtkit/AppleRtkitRuntimeCore.c" \

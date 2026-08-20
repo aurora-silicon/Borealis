@@ -46,6 +46,11 @@ struct fake {
     uint64_t next_dva;
     uint64_t wall_ms;
     int fail_alloc;
+    /* Piodma ops accounting (the D201/D202 accept-path table). */
+    unsigned int piodma_maps;
+    unsigned int piodma_unmaps;
+    uint64_t piodma_last_dva;
+    int fail_piodma;
     /* Breadcrumb log: (chain << 8) | step, in emission order. */
     uint32_t notes[FAKE_MAX_CALLS];
     unsigned int note_count;
@@ -222,6 +227,44 @@ static const struct asi_dcp_iomfb_ops g_ops = {
     fake_release_mapping,
     NULL, /* map_piodma: reject path under test */
     NULL,
+    fake_wall_clock_ms,
+    fake_chunk_alloc,
+    fake_chunk_free,
+    fake_note,
+};
+
+/* The accept-path piodma ops, mirroring the platform contract: map echoes
+ * the memdesc's own DVA (Asahi maps at memdesc->dva and replies with it,
+ * iomfb_template.c:263-301). */
+static int fake_map_piodma(void *opaque, void *cookie, uint64_t dva,
+                           uint64_t *piodma_dva)
+{
+    struct fake *f = opaque;
+
+    (void)cookie;
+    if (f->fail_piodma)
+        return -1;
+    f->piodma_maps++;
+    f->piodma_last_dva = dva;
+    *piodma_dva = dva;
+    return 0;
+}
+
+static void fake_unmap_piodma(void *opaque, void *cookie)
+{
+    struct fake *f = opaque;
+
+    (void)cookie;
+    f->piodma_unmaps++;
+}
+
+static const struct asi_dcp_iomfb_ops g_ops_piodma = {
+    fake_call,
+    fake_alloc_map,
+    fake_map_physical,
+    fake_release_mapping,
+    fake_map_piodma,
+    fake_unmap_piodma,
     fake_wall_clock_ms,
     fake_chunk_alloc,
     fake_chunk_free,
@@ -426,6 +469,13 @@ static void test_memdesc_lifecycle(void)
           "D451 dva_size = align_up(size, 4096) at +16 "
           "(Asahi iomfb_template.c:350)");
     id = (uint32_t)out[24];
+    /* THE ID-0 REGRESSION PIN.  mem_desc_id 0 is the wire's failure
+     * sentinel (Asahi's overflow reject replies id 0, iomfb_template.c:
+     * 350-356, and its bind reserves bit 0, dcp.c:1071-1073; m1n1's first
+     * mapid is 1).  Handing out id 0 for the boot's first allocation made
+     * DCP read success as failure and silently abandon late_init (J414s
+     * 0.1.331/332: 178 callbacks ending on D451, then silence). */
+    check(id == 1, "first allocation id is 1, never the id-0 sentinel");
     check(f.alloc_count == 1 && client.memdesc_active == 1,
           "allocation accounted");
 
@@ -491,6 +541,96 @@ static void test_memdesc_lifecycle(void)
     check(out[16] == ASI_DCP_IOMFB_MAP_PIODMA_REJECT &&
               client.piodma_rejects == 1,
           "map_piodma rejected with EINVAL and counted");
+}
+
+/*
+ * D201/D202 ACCEPT path -- the 0.1.330 boot-chain wall.  On hardware the
+ * reject path (ops.map_piodma NULL) was measured as: 178 boot-storm
+ * callbacks, exactly ONE declined, D120 chain stuck at Boot1Step=5 (A000
+ * late_init_signal).  With the ops provided, D201 must map the memdesc at
+ * its OWN DVA and reply {vaddr 0, dva, ret 0}, and D202 must unmap it --
+ * matching Asahi dcpep_cb_map_piodma/dcpep_cb_unmap_piodma
+ * (iomfb_template.c:263-332).
+ */
+static void test_piodma_map_unmap(void)
+{
+    struct asi_dcp_iomfb_client client;
+    struct fake f;
+    uint8_t in[28];
+    uint8_t out[28];
+    uint64_t dva;
+    uint32_t id;
+    unsigned int i;
+
+    memset(&f, 0, sizeof(f));
+    f.client = &client;
+    f.next_dva = UINT64_C(0x10010000);
+    f.wall_ms = UINT64_C(1723600000123);
+    check(asi_dcp_iomfb_client_init(&client, ASI_DCP_IOMFB_FW_V13_5,
+                                    &g_ops_piodma, &f, g_regs, 5u, 4u,
+                                    0x1208u, true) == ASI_DCP_IOMFB_OK,
+          "piodma client init");
+
+    /* D451 allocate_buffer: unk0@0, size u64@4. */
+    memset(in, 0, sizeof(in));
+    in[5] = 0x20; /* size 0x2000 */
+    memset(out, 0, sizeof(out));
+    cb(&f, "D451", in, 12, out, 28, ASI_DCP_IOMFB_OK);
+    dva = 0;
+    for (i = 0; i < 8; i++)
+        dva |= (uint64_t)out[8 + i] << (8 * i);
+    id = out[24];
+    check(id == 1 && dva == UINT64_C(0x10010000) && client.memdesc[id].used,
+          "allocate_buffer created memdesc id 1 (0 is the failure sentinel)");
+
+    /* D201 map_piodma: buffer u64@0; resp vaddr@0=0, dva@8, ret@16=0. */
+    memset(in, 0, sizeof(in));
+    in[0] = (uint8_t)id;
+    memset(out, 0xFF, sizeof(out));
+    cb(&f, "D201", in, 12, out, 20, ASI_DCP_IOMFB_OK);
+    check(f.piodma_maps == 1 && f.piodma_last_dva == dva,
+          "map_piodma op invoked with the memdesc's own DVA");
+    {
+        uint64_t reply_dva = 0;
+
+        for (i = 0; i < 8; i++)
+            reply_dva |= (uint64_t)out[8 + i] << (8 * i);
+        check(reply_dva == dva, "D201 replies the piodma DVA at offset 8");
+    }
+    check(client.memdesc[id].piodma_mapped == 1u,
+          "memdesc records the piodma mapping");
+    check(client.piodma_rejects == 0, "accept path counts no reject");
+
+    /* D202 unmap_piodma: buffer u64@0, vaddr u64@8, dva u64@16.  A dva
+     * MISMATCH is warn-and-ignore (Asahi iomfb_template.c:322-327). */
+    memset(in, 0, sizeof(in));
+    in[0] = (uint8_t)id;
+    in[16] = 0xAA; /* wrong dva */
+    cb(&f, "D202", in, 28, NULL, 0, ASI_DCP_IOMFB_OK);
+    check(f.piodma_unmaps == 0 && client.memdesc[id].piodma_mapped == 1u,
+          "dva mismatch does not unmap");
+
+    memset(in, 0, sizeof(in));
+    in[0] = (uint8_t)id;
+    for (i = 0; i < 8; i++)
+        in[16 + i] = (uint8_t)(dva >> (8 * i));
+    cb(&f, "D202", in, 28, NULL, 0, ASI_DCP_IOMFB_OK);
+    check(f.piodma_unmaps == 1 && client.memdesc[id].piodma_mapped == 0u,
+          "matching unmap_piodma unmaps and clears the flag");
+
+    /* A second D202 for the now-unmapped buffer: warn-and-return. */
+    cb(&f, "D202", in, 28, NULL, 0, ASI_DCP_IOMFB_OK);
+    check(f.piodma_unmaps == 1, "double unmap is ignored");
+
+    /* A failing platform map falls back to the EINVAL reject reply. */
+    f.fail_piodma = 1;
+    memset(in, 0, sizeof(in));
+    in[0] = (uint8_t)id;
+    memset(out, 0, sizeof(out));
+    cb(&f, "D201", in, 12, out, 20, ASI_DCP_IOMFB_OK);
+    check(out[16] == ASI_DCP_IOMFB_MAP_PIODMA_REJECT &&
+              client.piodma_rejects == 1,
+          "platform map failure produces Asahi's EINVAL reject");
 }
 
 static void test_prop_chunks(void)
@@ -804,6 +944,7 @@ int main(void)
     test_constant_replies();
     test_rt_bandwidth_reply();
     test_memdesc_lifecycle();
+    test_piodma_map_unmap();
     test_prop_chunks();
     test_get_time_and_clock();
     test_mini_led_temperature();

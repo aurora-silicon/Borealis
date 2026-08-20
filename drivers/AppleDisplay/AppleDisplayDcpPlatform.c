@@ -154,6 +154,29 @@ NTSTATUS AppleDisplayDcpPlatformPrepareInventory(
         AppleDisplayDcpUnmapAll(Platform);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+    /*
+     * OPTIONAL piodma adoption (disp0_dart stream 4) for the IOMFB D201
+     * map_piodma callback.  Strictly best-effort: failure leaves both
+     * pointers NULL and D201 keeps its safe reject path -- the proven IBOOT
+     * boot never touches any of this.  Root aliasing decides the write
+     * path: if iBoot pointed stream 4 at the same root table stream 0 uses,
+     * a second handoff runtime over that root would double-claim L1 slots
+     * against the scanout runtime's bookkeeping, so mappings are routed
+     * through the scanout runtime and only the TLB maintenance uses the
+     * stream-4 attach (see the header note in AppleDisplayRtkitPlatform.h).
+     */
+    if (NT_SUCCESS(AppleDisplayDartPlatformAttach(
+            &Platform->PiodmaDart,
+            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Base,
+            Platform->Mmio[ASI_DISP_DCP_RESOURCE_DISP0_DART].Length,
+            APPLE_DISPLAY_PIODMA_DART_SID))) {
+        Platform->Rtkit.PiodmaMapDart =
+            Platform->PiodmaDart.Snapshot.root_physical ==
+                    Platform->ScanoutDart.Snapshot.root_physical
+                ? &Platform->ScanoutDart
+                : &Platform->PiodmaDart;
+        Platform->Rtkit.PiodmaSidDart = &Platform->PiodmaDart;
+    }
     Platform->PollingOnly = Platform->Inventory.polling_only ? TRUE : FALSE;
     Platform->InterruptsReady =
         Platform->Inventory.interrupts_ready ? TRUE : FALSE;
@@ -170,6 +193,12 @@ NTSTATUS AppleDisplayDcpPlatformRelease(
         return STATUS_INVALID_PARAMETER;
     }
     Status = AppleDisplayRtkitPlatformRelease(&Platform->Rtkit);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    /* Piodma mappings were unmapped by the Rtkit teardown above (client
+     * reset walks unmap_piodma before release_mapping). */
+    Status = AppleDisplayDartPlatformRelease(&Platform->PiodmaDart);
     if (!NT_SUCCESS(Status)) {
         return Status;
     }

@@ -10,6 +10,12 @@
 
 #define APPLE_DISPLAY_DCP_DART_SID 5u
 #define APPLE_DISPLAY_SCANOUT_DART_SID 0u
+/* The piodma subdevice: disp0_dart stream 4 (t602x-die0.dtsi:640-643
+ * `disp0_piodma: piodma { iommus = <&disp0_dart 4>; }`).  DCP's D201
+ * map_piodma callback asks the AP to make an allocate_buffer memdesc
+ * visible through this stream; Asahi maps it at the SAME IOVA it already
+ * has in the DCP DART (iomfb_template.c:263-301). */
+#define APPLE_DISPLAY_PIODMA_DART_SID 4u
 #define APPLE_DISPLAY_DART_TRANSLATION_BASE UINT64_C(0)
 #define APPLE_DISPLAY_DCP_DVA_PREFIX UINT64_C(0x10000000000)
 #define APPLE_DISPLAY_DART_IOVA_BASE \

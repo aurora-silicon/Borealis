@@ -11,6 +11,7 @@ MODE_TEST = (
 ).read_text(encoding="utf-8")
 PLATFORM = (ROOT / "AppleDisplayRtkitPlatform.c").read_text(encoding="utf-8")
 MODE = (ROOT / "AppleDisplayModeCore.c").read_text(encoding="utf-8")
+MODE_H = (ROOT / "AppleDisplayModeCore.h").read_text(encoding="utf-8")
 DCPEP = (
     ROOT.parent / "AppleDcp" / "AppleDcpDcpepCore.c"
 ).read_text(encoding="utf-8")
@@ -44,18 +45,33 @@ decode = block(
     "int asi_disp_j414s_refresh_from_selected_fps(",
     "int asi_disp_fb_validate(",
 )
+# The decoder matches a firmware rate against each whole-Hz mode WITH A
+# TOLERANCE.  It must not go back to comparing against the exact
+# ..._FPS_16_16 constants: DCP advertises the J414s ProMotion timing as
+# 0x0078001F (120.000473 fps), and demanding equality with 120<<16 rejected
+# the panel's own native mode and failed the device post-start (code 43).
 for token in (
-    "ASI_DISP_J414S_FALLBACK_FPS_16_16",
+    "asi_disp_fps_matches_hz(selected_fps_16_16",
     "ASI_DISP_J414S_FALLBACK_REFRESH_HZ",
-    "ASI_DISP_J414S_NATIVE_FPS_16_16",
     "ASI_DISP_J414S_REFRESH_HZ",
     "return ASI_DISP_ERR_RANGE;",
 ):
     require(token in decode, f"selected-rate decoder omits {token}")
     checks += 1
+require(
+    "selected_fps_16_16 ==" not in decode and
+    "selected_fps_16_16 !=" not in decode,
+    "selected-rate decoder must not compare the firmware rate for equality",
+)
+checks += 1
 require("UINT32_C(0x003c0000)" in MODE_TEST and
         "UINT32_C(0x00780000)" in MODE_TEST,
         "host tests do not pin exact selected 60/120 timing values")
+checks += 1
+# The tolerance must stay far tighter than the 60 Hz gap so a 60 Hz timing can
+# never be decoded as 120 Hz.
+require("#define ASI_DISP_FPS_TOLERANCE_16_16" in MODE_H,
+        "mode core does not define a firmware-rate tolerance")
 checks += 1
 
 prepare = block(
