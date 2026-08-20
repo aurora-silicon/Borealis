@@ -646,6 +646,7 @@ TestHidExtraction(void)
     static const uint8_t badId[] = { 0x85, 0x00 };
     static const uint8_t truncated[] = { 0xfe, 4, 1, 0xaa };
     static const uint8_t keyboard[] = { 7, 0x02, 0x04, 0, 0 };
+    static const uint8_t zeroId[] = { 0 };
     static const uint8_t touch[] = { 0x10, 1, 2, 3, 4, 5 };
     uint8_t packet[128];
     APPLE_DOCKCHANNEL_PACKET_VIEW packetView;
@@ -683,6 +684,19 @@ TestHidExtraction(void)
     assert(AppleMtpExtractKeyboardReport(
                &packetView, 2, 1, sizeof(keyboard) - 1U, &report) ==
            AppleMtpInvalidLength);
+
+    assert(AppleMtpBuildMessagePacket(
+               0x12U, 2, 2, AppleMtpInputReport, AppleMtpSetReport, 0,
+               zeroId, sizeof(zeroId), packet, sizeof(packet), &length) ==
+           AppleMtpSuccess);
+    assert(AppleDockChannelParsePacket(packet, length, &packetView) ==
+           AppleDockChannelSuccess);
+    memset(&report, 0xa5, sizeof(report));
+    assert(AppleMtpExtractKeyboardReport(
+               &packetView, 2, 1, sizeof(zeroId), &report) ==
+           AppleMtpMalformedMessage);
+    assert(report.WireReport == NULL && report.ReportPayload == NULL &&
+           report.WireReportLength == 0U && report.ReportPayloadLength == 0U);
 
     assert(AppleMtpBuildMessagePacket(
                0x12U, 2, 3, AppleMtpInputReport, AppleMtpSetReport, 0,

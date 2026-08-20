@@ -1,11 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only OR MIT */
-/*
- * Apple MTP raw HID extraction.
- *
- * Asahi's DockChannel HID transport passes the MTP input payload directly to
- * the HID core. We preserve that contract and only split an optional report
- * ID selected from the device-provided HID descriptor.
- */
+/* MTP HID payload extraction with optional descriptor-selected report IDs. */
 
 #include "AppleMtpHid.h"
 
@@ -87,6 +81,7 @@ AppleMtpExtractEndpointReport(
     )
 {
     APPLE_MTP_MESSAGE_VIEW message;
+    APPLE_MTP_HID_REPORT_VIEW result;
     APPLE_MTP_STATUS status;
 
     if (Packet == NULL || View == NULL)
@@ -118,22 +113,23 @@ AppleMtpExtractEndpointReport(
         (size_t)message.PayloadLength > MaximumReportLength)
         return AppleMtpInvalidLength;
 
-    View->EndpointKind = EndpointKind;
-    View->Interface = ExpectedInterface;
-    View->UsesReportIds = UsesReportIds;
-    View->WireReport = message.Payload;
-    View->WireReportLength = message.PayloadLength;
+    memset(&result, 0, sizeof(result));
+    result.EndpointKind = EndpointKind;
+    result.Interface = ExpectedInterface;
+    result.UsesReportIds = UsesReportIds;
+    result.WireReport = message.Payload;
+    result.WireReportLength = message.PayloadLength;
     if (UsesReportIds) {
         if (message.Payload[0] == 0U)
             return AppleMtpMalformedMessage;
-        View->ReportId = message.Payload[0];
-        View->ReportPayload = message.Payload + 1;
-        View->ReportPayloadLength = (size_t)message.PayloadLength - 1U;
+        result.ReportId = message.Payload[0];
+        result.ReportPayload = message.Payload + 1;
+        result.ReportPayloadLength = (size_t)message.PayloadLength - 1U;
     } else {
-        View->ReportId = 0U;
-        View->ReportPayload = message.Payload;
-        View->ReportPayloadLength = message.PayloadLength;
+        result.ReportPayload = message.Payload;
+        result.ReportPayloadLength = message.PayloadLength;
     }
+    *View = result;
     return AppleMtpSuccess;
 }
 
