@@ -1,8 +1,8 @@
 # Apple PCIe Root Complex Driver
 
-ARM64 KMDF scaffold for Apple's PCIe root-complex controller, enumerated as
+ARM64 KMDF shell for Apple's PCIe root-complex controller, enumerated as
 `ACPI\NTAS0012`. This directory holds a host-testable portable core plus a
-KMDF integration skeleton; it is **not** a working driver yet — see "Status"
+KMDF integration shell; it is **not** a working driver yet — see "Status"
 below.
 
 ## Provenance
@@ -84,27 +84,20 @@ seam's own README):
 - **Power management** — `pmgr_adt_power_enable`/`_disable_index` calls
   around PHY bring-up (see `../ApplePmgr`).
 
-`ApplePcie.c`'s `ApplePcieEvtPrepareHardware` reflects this honestly: it does
-the mechanical, ADT-independent part (walk the WDF resource list, count
-memory/interrupt descriptors, log them) and then returns
-`STATUS_NOT_IMPLEMENTED` behind a `// NEEDS-HARDWARE:` comment, because which
+`ApplePcieEvtPrepareHardware` counts and logs the WDF memory/interrupt
+resources, then returns `STATUS_NOT_IMPLEMENTED` because which
 ACPI `_CRS` memory resource corresponds to ECAM vs. per-port/per-PHY register
 blocks, the real port count, and interrupt/MSI assignment are all ADT-derived
-facts this repo has no capture of. `ApplePcieEvtReleaseHardware` does
-symmetric cleanup of whatever was mapped (currently nothing, since
-`PrepareHardware` never gets far enough to map anything).
+facts this repo has no capture of. It does not map an unidentified range.
 
 ## Status
 
 - **Host tests: passing.** `tests/run-host-tests.sh` builds and runs
   `ApplePcieCoreTests.c` against `ApplePcieCore.c` with strict warnings (and
   again under Clang ASan/UBSan when available).
-- **KMDF build: unverified on this host.** `ApplePcie.vcxproj` is a
-  well-formed KMDF ARM64 project (`WindowsKernelModeDriver10.0` toolset,
-  `Level4` + `TreatWarningAsError`, `.inx` listed) but macOS cannot run
-  `msbuild.exe`/the WDK, so the actual driver build has **not** been
-  exercised here. Build from a Visual Studio Developer Command Prompt with
-  the Windows 11 WDK:
+- **KMDF build:** the source cross-builds as an ARM64 PE driver with the
+  repository's clang-cl/WDK toolchain. The Visual Studio project can also be
+  built from a Windows 11 WDK Developer Command Prompt:
 
   ```text
   powershell -ExecutionPolicy Bypass -File .\Build-Arm64.ps1
