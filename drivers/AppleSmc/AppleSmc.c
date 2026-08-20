@@ -2,28 +2,7 @@
 
 #include "AppleSmc.h"
 
-/*
- * KMDF integration for the Apple SMC (System Management Controller),
- * ACPI\NTAS0032.
- *
- * The wire protocol is the host-tested AppleSmcCore/AppleSmcSessionCore
- * pair; the hardware binding (resource shape, MMIO ops, poll budgets) is
- * the shared AppleSmcHw module, which AppleSmcGpio's miniport also builds
- * on. This driver adds only:
- *
- *  - PnP/power plumbing: map the two _CRS windows in PrepareHardware,
- *    boot the SMC session in D0Entry (failing D0 entry visibly if the SMC
- *    does not answer -- this driver *is* the diagnostic surface, unlike
- *    the GpioClx miniport which degrades quietly so the MTP keyboard
- *    keeps working);
- *  - the read-only diagnostic IOCTLs (AppleSmcIoctl.h) on a power-managed
- *    sequential queue. There is no write IOCTL: reads must be proven on
- *    hardware before any write path is exercised
- *    (drivers/AppleSmcGpio/README.md, Stage 1).
- *
- * D0 exit and release never stop or sleep the coprocessor: the SMC is the
- * system PMU and must keep running when this driver detaches.
- */
+/* Read-only KMDF diagnostic surface for the Apple SMC. */
 
 #ifndef APPLE_SMC_ENABLE_DIAGNOSTICS
 #define APPLE_SMC_ENABLE_DIAGNOSTICS 1
@@ -79,8 +58,6 @@ AppleSmcEvtDeviceAdd(
         return status;
 
     context = AppleSmcGetContext(device);
-    context->Device = device;
-
     status = WdfDeviceCreateDeviceInterface(
         device, &GUID_DEVINTERFACE_APPLE_SMC, NULL);
     if (!NT_SUCCESS(status))
@@ -210,26 +187,29 @@ AppleSmcEvtIoDeviceControl(
     case IOCTL_APPLE_SMC_READ_KEY: {
         PAPPLE_SMC_READ_KEY_IN in;
         PAPPLE_SMC_READ_KEY_OUT out;
+        UINT32 key;
+        UINT32 size;
 
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in),
                                                (PVOID *)&in, NULL);
         if (!NT_SUCCESS(status))
             break;
+        size = in->Size;
+        key = ntasi_smc_key_encode((const char *)in->Key);
+        if (size == 0u || size > APPLE_SMC_MAX_READ) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out),
                                                 (PVOID *)&out, NULL);
         if (!NT_SUCCESS(status))
             break;
-        if (in->Size == 0 || in->Size > APPLE_SMC_MAX_READ) {
-            status = STATUS_INVALID_PARAMETER;
-            break;
-        }
         RtlZeroMemory(out, sizeof(*out));
         status = AppleSmcHwRead(
-            &context->Hw, ntasi_smc_key_encode((const char *)in->Key),
-            (UCHAR)in->Size, out->Data);
+            &context->Hw, key, (UCHAR)size, out->Data);
         if (!NT_SUCCESS(status))
             break;
-        out->Size = in->Size;
+        out->Size = size;
         bytes = sizeof(*out);
         break;
     }
@@ -238,18 +218,18 @@ AppleSmcEvtIoDeviceControl(
         PAPPLE_SMC_KEY_INFO_IN in;
         PAPPLE_SMC_KEY_INFO_OUT out;
         struct ntasi_smc_key_info info;
+        UINT32 key;
 
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in),
                                                (PVOID *)&in, NULL);
         if (!NT_SUCCESS(status))
             break;
+        key = ntasi_smc_key_encode((const char *)in->Key);
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out),
                                                 (PVOID *)&out, NULL);
         if (!NT_SUCCESS(status))
             break;
-        status = AppleSmcHwGetKeyInfo(
-            &context->Hw, ntasi_smc_key_encode((const char *)in->Key),
-            &info);
+        status = AppleSmcHwGetKeyInfo(&context->Hw, key, &info);
         if (!NT_SUCCESS(status))
             break;
         RtlZeroMemory(out, sizeof(*out));
@@ -263,17 +243,19 @@ AppleSmcEvtIoDeviceControl(
     case IOCTL_APPLE_SMC_GET_KEY_BY_INDEX: {
         PAPPLE_SMC_KEY_BY_INDEX_IN in;
         PAPPLE_SMC_KEY_BY_INDEX_OUT out;
+        UINT32 index;
         uint32_t key;
 
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in),
                                                (PVOID *)&in, NULL);
         if (!NT_SUCCESS(status))
             break;
+        index = in->Index;
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out),
                                                 (PVOID *)&out, NULL);
         if (!NT_SUCCESS(status))
             break;
-        status = AppleSmcHwGetKeyByIndex(&context->Hw, in->Index, &key);
+        status = AppleSmcHwGetKeyByIndex(&context->Hw, index, &key);
         if (!NT_SUCCESS(status))
             break;
         ntasi_smc_key_decode(key, (char *)out->Key);

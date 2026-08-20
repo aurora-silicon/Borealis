@@ -11,8 +11,6 @@
 #include "AppleSmcHw.h"
 #include "AppleSmcIoctl.h"
 
-#define APPLE_SMC_TAG 'CmSA'
-
 /*
  * Standalone SMC diagnostic driver (ACPI\NTAS0032). Owns the same ASC
  * mailbox + SRAM resource shape as the AppleSmcGpio miniport's
@@ -23,7 +21,6 @@
  * user-reachable write path.
  */
 typedef struct _APPLE_SMC_DEVICE_CONTEXT {
-    WDFDEVICE Device;
     APPLE_SMC_HW Hw;
 } APPLE_SMC_DEVICE_CONTEXT, *PAPPLE_SMC_DEVICE_CONTEXT;
 
