@@ -25,7 +25,7 @@ DXVK never runs initKmtHandles for this internal texture.
 diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
 --- a/src/d3d11/d3d11_texture.cpp
 +++ b/src/d3d11/d3d11_texture.cpp
-@@ -9,5 +9,6 @@ namespace dxvk {
+@@ -9,4 +9,5 @@ namespace dxvk {
 
   constexpr UINT D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT = 0x40000000u;
 +  constexpr UINT D3D11_RESOURCE_MISC_AURORA_RUNTIME_RESOURCE = 0x20000000u;
@@ -111,7 +111,7 @@ diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
 diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
 --- a/src/dxvk/dxvk_image.h
 +++ b/src/dxvk/dxvk_image.h
-@@ -53,5 +53,9 @@ namespace dxvk {
+@@ -53,5 +53,8 @@ namespace dxvk {
      // Aurora-private exact row pitch for a narrowly validated linear scanout
      // image. Zero preserves the normal Vulkan/driver layout policy.
      uint32_t auroraLinearRowPitch = 0u;
