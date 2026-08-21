@@ -5579,6 +5579,28 @@ static uint32_t AgxwQueueWritebackHash(uint64_t PhysicalAddress)
     return (uint32_t)(page * UINT64_C(11400714819323198485));
 }
 
+static PAGXW_SUBMISSION_SHADOW_REFERENCE
+AgxwQueueSubmitWritebackFindLocked(
+    PAGXW_SUBMIT_BACKING Backing, uint64_t PhysicalAddress)
+{
+    uint32_t slot;
+
+    if (Backing == NULL || Backing->WritebackReferences == NULL ||
+        Backing->WritebackCapacity == 0u)
+        return NULL;
+    slot = AgxwQueueWritebackHash(PhysicalAddress) &
+           (Backing->WritebackCapacity - 1u);
+    while (Backing->WritebackReferences[slot].Allocation != NULL) {
+        PAGXW_SUBMISSION_SHADOW_REFERENCE reference =
+            &Backing->WritebackReferences[slot];
+
+        if (reference->PhysicalAddress == PhysicalAddress)
+            return reference;
+        slot = (slot + 1u) & (Backing->WritebackCapacity - 1u);
+    }
+    return NULL;
+}
+
 static NTSTATUS AgxwQueueSubmitWritebackGrowLocked(
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
@@ -6022,16 +6044,76 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
     perf_start.QuadPart = perf_measure ?
         KeQueryPerformanceCounter(NULL).QuadPart : 0;
     for (index = 0u; index < backing->WritebackCapacity; index++) {
+        enum { AGXW_COMPLETION_BATCH_REFERENCES = 64u };
+        PAGXW_SUBMISSION_SHADOW_REFERENCE run[
+            AGXW_COMPLETION_BATCH_REFERENCES];
+        PAGXW_SUBMISSION_SHADOW_REFERENCE reference;
         NTSTATUS status;
+        uint32_t run_count = 0u;
 
         if (backing->WritebackReferences[index].Allocation == NULL)
             continue;
         finalized_refs++;
+        reference = &backing->WritebackReferences[index];
+
+        /* The token hash already deduplicated every physical page.  Start a
+         * batch only at the first still-live page of a physically consecutive
+         * run, then recover following references through that same O(1) hash.
+         * A 64-page bound keeps this completion-stack sidecar at 512 bytes;
+         * longer surfaces naturally continue in another run. */
+        if (Succeeded && reference->Finalized == 0u &&
+            !AgxwDiagnosticsCaptureEnabled(Adapter)) {
+            PAGXW_SUBMISSION_SHADOW_REFERENCE previous = NULL;
+            uint64_t physical = reference->PhysicalAddress;
+
+            if (physical >= NTASI_AGX_BO_UAT_PAGE_SIZE) {
+                previous = AgxwQueueSubmitWritebackFindLocked(
+                    backing, physical - NTASI_AGX_BO_UAT_PAGE_SIZE);
+            }
+            if (previous == NULL || previous->Finalized != 0u ||
+                previous->Allocation != reference->Allocation ||
+                previous->PageIndex + 1u != reference->PageIndex) {
+                run[run_count++] = reference;
+                while (run_count < AGXW_COMPLETION_BATCH_REFERENCES &&
+                       physical <= UINT64_MAX -
+                                       NTASI_AGX_BO_UAT_PAGE_SIZE) {
+                    PAGXW_SUBMISSION_SHADOW_REFERENCE next;
+
+                    physical += NTASI_AGX_BO_UAT_PAGE_SIZE;
+                    next = AgxwQueueSubmitWritebackFindLocked(
+                        backing, physical);
+                    if (next == NULL || next->Finalized != 0u ||
+                        next->Allocation != reference->Allocation ||
+                        next->PageIndex !=
+                            reference->PageIndex + run_count)
+                        break;
+                    run[run_count++] = next;
+                }
+            }
+            if (run_count >= 2u) {
+                status =
+                    AgxwCopyAllocationShadowReferenceRunForCpuLocked(
+                        Adapter, run, run_count);
+                if (NT_SUCCESS(status)) {
+                    uint32_t run_index;
+
+                    for (run_index = 0u; run_index < run_count;
+                         run_index++) {
+                        status =
+                            AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
+                                Adapter, run[run_index]);
+                        if (!NT_SUCCESS(status))
+                            return status;
+                    }
+                    continue;
+                }
+            }
+        }
         status = Succeeded ?
             AgxwCopyAllocationShadowReferenceForCpuLocked(
-                Adapter, &backing->WritebackReferences[index]) :
+                Adapter, reference) :
             AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
-                Adapter, &backing->WritebackReferences[index]);
+                Adapter, reference);
         if (!NT_SUCCESS(status))
             return status;
     }

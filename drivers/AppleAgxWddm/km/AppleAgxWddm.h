@@ -3477,6 +3477,14 @@ NTSTATUS AgxwMarkAllocationShadowReferenceGpuDirtyLocked(
 NTSTATUS AgxwCopyAllocationShadowReferenceForCpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
+/* Copy one physically consecutive, token-retained shadow run back through a
+ * single pair of cache-compatible reserved aliases.  This only publishes the
+ * bytes; the caller must finalize every reference after success. */
+NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_reads_(ReferenceCount)
+        PAGXW_SUBMISSION_SHADOW_REFERENCE *References,
+    _In_ uint32_t ReferenceCount);
 NTSTATUS AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);

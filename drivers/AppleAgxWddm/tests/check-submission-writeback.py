@@ -256,13 +256,31 @@ finalize_token = QUEUE[
     QUEUE.index("NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(") :
     QUEUE.index("static NTSTATUS AgxwQueueSubmitScenesReleaseLocked(")
 ]
+batch_copy = MEMORY[
+    MEMORY.index("NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(") :
+    MEMORY.index("NTSTATUS AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(")
+]
+require(
+    "AgxwMemorySourceAliasBatchMapLocked(" in batch_copy
+    and "KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE)" in batch_copy
+    and "RtlCopyMemory(batch.Mapping, batch.BackingMapping, byte_count)"
+        in batch_copy
+    and "KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE)" in batch_copy
+    and batch_copy.index("AgxwAllocationSourcePagesMapped(")
+        < batch_copy.index("AgxwMemorySourceAliasBatchMapLocked("),
+    "completion batch does not preserve exact source lifetime/cache boundaries",
+)
 require(
     "Succeeded ?" in finalize_token
     and "AgxwCopyAllocationShadowReferenceForCpuLocked(" in finalize_token
+    and "AgxwCopyAllocationShadowReferenceRunForCpuLocked(" in finalize_token
     and "AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(" in finalize_token
+    and "AGXW_COMPLETION_BATCH_REFERENCES = 64u" in finalize_token
+    and "previous->PageIndex + 1u != reference->PageIndex" in finalize_token
+    and "next->PageIndex !=" in finalize_token
     and finalize_token.index("WritebackFinalized = TRUE")
         < finalize_token.index("AgxwReleaseAllocationShadowSubmission("),
-    "success/fault finalization or post-copy gate release drifted",
+    "success/fault batching, identity order, or post-copy gate release drifted",
 )
 require(
     "DiagFullscreenRenderSerial" in QUEUE

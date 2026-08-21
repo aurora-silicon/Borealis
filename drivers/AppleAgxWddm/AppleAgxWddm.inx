@@ -1861,7 +1861,11 @@ Provider    = %ProviderString%
 ; bounded scalar performance census. One QPC pair surrounds each complete
 ; submit stage; there are no per-page clocks, logs, samples, or registry writes.
 ; This image measures the remaining UMA handoff cost before changing policy.
-DriverVer   = 08/21/2026,0.1.706.0
+; 0.1.707 preserves the exact shadow-to-VidMm completion publication but
+; batches physically consecutive token pages into one pair of cache-compatible
+; reserved aliases. A 1-MiB run now costs one map/flush/copy/unmap boundary
+; instead of 64, without changing page authority, lifetime, or fence ordering.
+DriverVer   = 08/21/2026,0.1.707.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -1916,8 +1920,8 @@ HKR,,UserModeDListDriverName
 ; MEASURED 2026-08-19: with full capture the driver walks page tables and copies
 ; 124-192 words PER SUBMISSION, and one windowed triangle managed only 47.8 fps.
 ; Full capture made the otherwise-correct triple-buffered desktop visibly
-; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.706 enables only
-; level-1 count/timing totals for one bounded bottleneck measurement.
+; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.707 retains only
+; level-1 count/timing totals for the bounded completion-batching A/B.
 HKR,,AgxwDiagnosticsLevel,0x00010001,1
 
 [AppleAgxWddm_ObsoletePostPolicy]

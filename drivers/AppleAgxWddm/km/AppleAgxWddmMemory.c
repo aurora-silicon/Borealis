@@ -5064,6 +5064,86 @@ NTSTATUS AgxwCopyAllocationShadowReferenceForCpuLocked(
 }
 
 _Use_decl_annotations_
+NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_SUBMISSION_SHADOW_REFERENCE *References,
+    uint32_t ReferenceCount)
+{
+    AGXW_SOURCE_ALIAS_BATCH batch;
+    PAGXW_ALLOCATION allocation;
+    SIZE_T first_page;
+    SIZE_T run;
+    SIZE_T byte_count;
+    uint32_t index;
+    BOOLEAN usable = TRUE;
+
+    if (Adapter == NULL || References == NULL || ReferenceCount < 2u ||
+        ReferenceCount > AGXW_SOURCE_ALIAS_BATCH_PAGES ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL || References[0] == NULL ||
+        References[0]->Allocation == NULL)
+        return STATUS_INVALID_PARAMETER;
+    allocation = References[0]->Allocation;
+    first_page = References[0]->PageIndex;
+    if (!AgxwAllocationValid(allocation, Adapter) ||
+        first_page >= allocation->ShadowPageCount ||
+        (SIZE_T)ReferenceCount > allocation->ShadowPageCount - first_page)
+        return STATUS_INVALID_PARAMETER;
+
+    /* The hash table in the token backing only proves membership.  Re-prove
+     * the ordered allocation identity and the still-live VidMm source PFNs
+     * before mapping a larger alias; DeviceLock keeps both ledgers stable
+     * through the copy. */
+    for (index = 0u; index < ReferenceCount; index++) {
+        PAGXW_SUBMISSION_SHADOW_REFERENCE reference = References[index];
+        PAGXW_ALLOCATION_FALLBACK_RECORD record;
+        NTSTATUS status;
+
+        if (reference == NULL || reference->Allocation != allocation ||
+            reference->PageIndex != first_page + index ||
+            reference->GpuWriteOwned == 0u ||
+            reference->Finalized != 0u)
+            return STATUS_INVALID_DEVICE_STATE;
+        status = AgxwValidateAllocationShadowReferenceForSubmissionLocked(
+            Adapter, reference);
+        if (!NT_SUCCESS(status))
+            return status;
+        record = AgxwMemoryFallbackAtLocked(
+            allocation, reference->PageIndex);
+        if (record == NULL ||
+            !AgxwAllocationSourcePagesMapped(
+                Adapter, allocation, reference->SourcePa) ||
+            !AgxwMemorySourceAliasMatches(
+                &record->Alias, reference->SourcePa))
+            return STATUS_NOT_FOUND;
+    }
+
+    run = AgxwMemorySourceAliasBatchMapLocked(
+        Adapter, allocation->FallbackRecords, first_page,
+        first_page + ReferenceCount, &batch, &usable);
+    if (run != ReferenceCount) {
+        if (run != 0u)
+            AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+        return usable ? STATUS_NOT_SUPPORTED :
+                        STATUS_INSUFFICIENT_RESOURCES;
+    }
+    byte_count = run * (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE;
+
+    /* This is byte-for-byte the former per-page publication boundary: read
+     * the GPU-owned cached shadow only after invalidation, copy into the
+     * cache-class-correct VidMm alias, then clean it for all CPU consumers.
+     * The only change is one map/flush/unmap per run instead of per page. */
+    KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+    KeMemoryBarrier();
+    RtlCopyMemory(batch.Mapping, batch.BackingMapping, byte_count);
+    KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
+    KeMemoryBarrier();
+    AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->AllocationShadowCopyOutBytes, (LONG64)byte_count);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
     PAGXW_ADAPTER Adapter,
     PAGXW_SUBMISSION_SHADOW_REFERENCE Reference)
