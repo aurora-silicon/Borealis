@@ -415,3 +415,39 @@ supersedes its implementation.
   `build/gputriage/live700-edge-closed.txt`,
   `build/gputriage/live700-edge-reopened.txt`, and fresh logs under
   `build/gputriage/logs-20260821-121754-live700-cycle3-edge/`.
+
+## 0.1.701 — lightweight paging pool accepted; startup false-timeout poisons GPU
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem295.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2; guest log epoch
+  `38fffef4-db7e-4014-b7a5-300f494571f9`.
+- KMD SHA-256:
+  `06B3AE593EC4E447C8699BE6773D6C2BDF863D7990B12F2D772B4F44712415B2`
+- Triton SHA-256:
+  `9D5F040E893DA8B1132414ED3A90D0A61AE5F368C1E73724F31B13D049DE7BB0`
+- Honeykrisp SHA-256:
+  `076F44B5BE5B920522701C7D12E26B07C3B6710136856AC12954E708671F5A7A`
+- Proven correction: the exact allocationless 64-KiB paging DMA update that
+  bugchecked 0.1.700 was accepted on hardware. `PagingFailureCount` remained
+  zero and there was no `VIDEO_MEMORY_MANAGEMENT_INTERNAL` 0x10E. This closes
+  the public BuildPagingBuffer-status failure without weakening the exact
+  read-only, segment-zero, process-owned classifier.
+- Failure: during LogonUI/Explorer startup, Windows invoked TDR once. Retained
+  restart failed at stage 21 with `STATUS_DEVICE_HARDWARE_ERROR`, poisoning
+  the adapter and completion path before any stress program ran. DWM then
+  failed in `udwm.dll`; eleven seconds later Explorer faulted in DXVK's
+  `DxvkBuffer` constructor after the allocator returned no usable resource.
+  That Explorer access violation was downstream of device loss.
+- Crucial attribution: the TDR-entry census contained zero GPU, legacy, and
+  preempt scheduler owners. All 23 accepted GPU submissions had terminalled,
+  the unified completed fence was 25, KICK recorded no timeout/failure, and
+  the rendered barrier mask was zero. The rolling generation-22 render record
+  was therefore not a live blocked barrier or retained scheduler submission.
+  This is the empty-ledger false-timeout/reset signature, not evidence that
+  0.1.701's paging twin executed as AGX commands.
+- Preserved evidence:
+  `build/gputriage/logs-20260821-130120-live701-boot-poison/`; the exact
+  diagnostic verdict is recorded above. A same-binary cold-boot control is
+  required before assigning a deterministic source delta.
