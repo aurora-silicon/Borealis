@@ -127,14 +127,26 @@ tritonPresentReturnEventLocked(PTRITON_DEVICE pD, HANDLE event, BOOL armed)
     }
 }
 
-/* PresentCb publishes an allocation to dxgkrnl; it must not run until the
- * render queue has completed its writes to that allocation. 0.1.658 proved
- * that a Flush-only direct primary can return S_OK from PresentCb while the
- * corresponding DxgkDdiPresent is never dispatched and the source remains
- * zero. Keep the same completion barrier for direct and redirected surfaces
- * until the dependency is represented by a validated kernel/GPU fence. */
 static HRESULT
-tritonPresentFlushAndWait(PTRITON_DEVICE pD, BOOL direct_scanout)
+tritonPresentFlushDirect(PTRITON_DEVICE pD)
+{
+    if (pD == NULL || pD->pCtx1 == NULL)
+        return DXGI_ERROR_UNSUPPORTED;
+
+    /* This is the direct-primary contract proven by 0.1.652. Flush publishes
+     * the render work and lets dxgkrnl dispatch PresentCb without stalling the
+     * compositor on a user-mode fence. KMD submission validation marks this
+     * exact allocation gpu_dirty; the display worker then defers its physical
+     * flip until completion clears that bit and wakes the worker. */
+    ID3D11DeviceContext1_Flush(pD->pCtx1);
+    return S_OK;
+}
+
+/* Redirected surfaces do not have the KMD display worker's allocation-scoped
+ * gpu_dirty defer. Complete their render queue before publishing them to DWM.
+ * Direct primaries deliberately do not take this CPU wait. */
+static HRESULT
+tritonPresentFlushAndWait(PTRITON_DEVICE pD)
 {
     ID3D11Fence *fence = NULL;
     HANDLE event = NULL;
@@ -157,8 +169,7 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD, BOOL direct_scanout)
     hr = ID3D11DeviceContext4_Signal(
         pD->pCtx4, pD->pPresentFence, value);
     if (FAILED(hr)) {
-        TR_LOG("present-fence: %s signal failed hr=0x%08lx value=%llu",
-               direct_scanout ? "direct" : "redirected",
+        TR_LOG("present-fence: redirected signal failed hr=0x%08lx value=%llu",
                (unsigned long)hr, (unsigned long long)value);
         LeaveCriticalSection(&pD->presentLock);
         return hr;
@@ -231,9 +242,8 @@ tritonPresentFlushAndWait(PTRITON_DEVICE pD, BOOL direct_scanout)
         UINT64 completed = ID3D11Fence_GetCompletedValue(fence);
         HRESULT removed = ID3D11Device1_GetDeviceRemovedReason(pD->pDev1);
 
-        TR_LOG("present-fence: %s surface blocked hr=0x%08lx value=%llu "
+        TR_LOG("present-fence: redirected surface blocked hr=0x%08lx value=%llu "
                "completed=%llu removed=0x%08lx",
-               direct_scanout ? "direct" : "redirected",
                (unsigned long)hr, (unsigned long long)value,
                (unsigned long long)completed, (unsigned long)removed);
     }
@@ -501,7 +511,10 @@ tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
         InterlockedDecrement(&pD->presentInFlight);
         return hr;
     }
-    hr = tritonPresentFlushAndWait(pD, src->IsLinearScanout);
+    if (src->IsLinearScanout)
+        hr = tritonPresentFlushDirect(pD);
+    else
+        hr = tritonPresentFlushAndWait(pD);
     if (FAILED(hr)) {
         InterlockedDecrement(&pD->presentInFlight);
         return hr;

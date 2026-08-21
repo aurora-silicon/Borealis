@@ -277,37 +277,31 @@ class ExternalPresentContract(unittest.TestCase):
             create,
         )
 
-    def test_direct_scanout_waits_for_render_completion(self) -> None:
+    def test_direct_scanout_uses_kmd_write_completion_interlock(self) -> None:
         for token in (
-            "tritonPresentFlushAndWait(pD, src->IsLinearScanout)",
-            "direct_scanout ? \"direct\" : \"redirected\"",
-            "render queue has completed its writes",
-            "hr = ID3D11DeviceContext4_Signal(",
-            "signal failed hr=0x%08lx value=%llu",
-            "completed=%llu removed=0x%08lx",
+            "tritonPresentFlushDirect(PTRITON_DEVICE pD)",
+            "direct-primary contract proven by 0.1.652",
+            "exact allocation gpu_dirty",
+            "if (src->IsLinearScanout)",
+            "hr = tritonPresentFlushDirect(pD);",
+            "else\n        hr = tritonPresentFlushAndWait(pD);",
         ):
             self.assertIn(token, DXGI)
-        wait = DXGI[
-            DXGI.index("tritonPresentFlushAndWait(") :
-            DXGI.index("tritonCopyPresentToRuntimeAllocation(")
+        direct = DXGI[
+            DXGI.index("tritonPresentFlushDirect(") :
+            DXGI.index("tritonPresentFlushAndWait(")
         ]
-        self.assertLess(
-            wait.index("hr = ID3D11DeviceContext4_Signal("),
-            wait.index("ID3D11DeviceContext1_Flush(pD->pCtx1)"),
-        )
-        self.assertLess(
-            wait.index("if (FAILED(hr))"),
-            wait.index("ID3D11DeviceContext1_Flush(pD->pCtx1)"),
-        )
+        self.assertIn("ID3D11DeviceContext1_Flush(pD->pCtx1)", direct)
+        self.assertNotIn("ID3D11DeviceContext4_Signal", direct)
+        self.assertNotIn("WaitForSingleObject", direct)
         submit = DXGI[
             DXGI.index("tritonSubmitPresent(") :
             DXGI.index("tritonDxgiPresent(")
         ]
         self.assertLess(
-            submit.index("tritonPresentFlushAndWait"),
+            submit.index("tritonPresentFlushDirect"),
             submit.index("hr = pD->pfnPresentCb"),
         )
-        self.assertNotIn("tritonPresentFlushDirect", DXGI)
         self.assertIn("BOOL                   IsLinearScanout;", TRITON)
 
     def test_redirected_present_waits_for_render_completion(self) -> None:
@@ -316,7 +310,7 @@ class ExternalPresentContract(unittest.TestCase):
             "ID3D11DeviceContext4_Signal",
             "ID3D11Fence_SetEventOnCompletion",
             "present-fence: completion gate ready",
-            "dependency is represented by a validated kernel/GPU fence",
+            "Complete their render queue before publishing them to DWM",
             "device5, 0u, (D3D11_FENCE_FLAG)0u",
         ):
             self.assertIn(token, DXGI)
@@ -326,7 +320,7 @@ class ExternalPresentContract(unittest.TestCase):
             DXGI.index("tritonDxgiPresent(")
         ]
         self.assertLess(
-            submit.index("hr = tritonPresentFlushAndWait("),
+            submit.index("hr = tritonPresentFlushAndWait(pD)"),
             submit.index("hr = pD->pfnPresentCb"),
         )
 
