@@ -73,6 +73,7 @@ read_set_cache_patch=$port/patches/0083-cache-submit-readset-membership.patch
 empty_submit_sync_patch=$port/patches/0084-fix-empty-submit-sync-transfer.patch
 signal_only_submit_patch=$port/patches/0085-complete-signal-only-empty-submit-on-cpu.patch
 real_submit_output_patch=$port/patches/0087-validate-real-submit-output-fences.patch
+real_submit_retire_remove_patch=$port/patches/0088-remove-real-submit-retire-poison.patch
 
 [ -f "$patch" ] || { echo "missing $patch" >&2; exit 2; }
 [ -f "$external_patch" ] || { echo "missing $external_patch" >&2; exit 2; }
@@ -151,6 +152,10 @@ real_submit_output_patch=$port/patches/0087-validate-real-submit-output-fences.p
 }
 [ -f "$real_submit_output_patch" ] || {
     echo "missing $real_submit_output_patch" >&2
+    exit 2
+}
+[ -f "$real_submit_retire_remove_patch" ] || {
+    echo "missing $real_submit_retire_remove_patch" >&2
     exit 2
 }
 [ -f "$bounded_disasm_patch" ] || {

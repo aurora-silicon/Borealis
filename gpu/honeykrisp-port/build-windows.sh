@@ -93,7 +93,7 @@ case $winsys in
             build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
         else
             out_component=honeykrisp-d3dkmt-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0087"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0088"
             build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
@@ -510,6 +510,12 @@ if [[ $winsys == d3dkmt ]]; then
     # private retire fence and verify every application output was published.
     (cd "$scratch" && git apply \
         "$port/patches/0087-validate-real-submit-output-fences.patch")
+    # Live 0.1.668 disproved the private-retire wait: a client timed out after
+    # all packet outputs were already current, and the diagnostic itself then
+    # poisoned the device. DWM's missing fence never reached this seam. Keep
+    # the passive signal-current history but remove the wait/fail-closed block.
+    (cd "$scratch" && git apply \
+        "$port/patches/0088-remove-real-submit-retire-poison.patch")
 fi
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {

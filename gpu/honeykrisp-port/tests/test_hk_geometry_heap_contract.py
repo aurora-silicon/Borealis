@@ -84,7 +84,7 @@ class GeometryHeapContractTests(unittest.TestCase):
         self.assertLess(p82, bridge)
         self.assertLess(bridge, p83)
         self.assertLess(p83, p84)
-        self.assertIn("0030 through 0087", self.build)
+        self.assertIn("0030 through 0088", self.build)
 
 
 if __name__ == "__main__":

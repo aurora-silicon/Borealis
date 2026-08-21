@@ -1750,13 +1750,15 @@ Provider    = %ProviderString%
 ; scanout. Fence 7 then remained at completed value 6, so DWM abandoned the
 ; fullscreen device for a redirected 1024x1024 surface. This preserves the
 ; wallpaper/icons frame instead of blacking out, but is not a stable desktop.
-; 0.1.667.0 proved the blocked DWM fence was attached to a real submission:
-; its signal-only queue-gap trace never fired. At diagnostic level 2,
-; 0.1.668.0 now waits only when a real submit carries an external completion
-; output, then verifies both the private retire fence and every logical output
-; from the same signal packet. Ordinary render submits remain asynchronous;
-; levels 0/1 compile the wait, queries, and logging out completely.
-DriverVer   = 08/21/2026,0.1.668.0
+; 0.1.668.0 proved two boundaries independently. DWM's missing fence never
+; reached Honeykrisp's real-submit path, while the private-retire diagnostic
+; falsely poisoned another client after all logical packet outputs were
+; already current. Remove that intrusive diagnostic. DXVK's ordinary D3D11
+; Signal previously dispatched its flush to the command-submission worker and
+; returned immediately; only D3D11-on-12 honored Synchronize. Wait now only
+; until Signal's command list crosses vkQueueSubmit2, not for GPU completion.
+; All ordinary rendering remains asynchronous and diagnostics stay enabled.
+DriverVer   = 08/21/2026,0.1.669.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

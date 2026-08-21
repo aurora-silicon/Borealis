@@ -303,6 +303,10 @@ grep -Fq '0004-windows-lost-wake-fallback.patch' "$dxvk_umd_manifest" || {
     print -u2 'renamed DXVK UMD backend lacks the Windows lost-wake fallback'
     exit 3
 }
+grep -Fq '0011-wait-for-d3d11-signal-submission.patch' "$dxvk_umd_manifest" || {
+    print -u2 'renamed DXVK UMD backend lacks the D3D11 Signal submission gate'
+    exit 3
+}
 for backend in dxvk_d3d11.dll dxvk_dxgi.dll; do
     [[ -f $dxvk_umd_dir/$backend ]] || {
         print -u2 "missing renamed DXVK UMD backend: $dxvk_umd_dir/$backend"

@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 21 Aug 2026 02:05:00 -0400
+Subject: [PATCH] d3d11: wait for explicit fence queue submission
+
+Live 0.1.668 proved DWM's seventh direct-present fence never reached the
+Honeykrisp real-submit boundary. D3D11ImmediateContext::Signal emitted the
+fence and called ExecuteFlush with Synchronize=TRUE, but ordinary D3D11
+contexts only honored that flag for D3D11-on-12. Triton therefore began its
+CPU fence wait while the command list could still be parked in DXVK's command
+submission worker. A static compositor with no later rendering reliably left
+that fence at value six, while Terminal's continuous work kept progressing.
+
+Wait specifically for a D3D11 Signal flush to cross vkQueueSubmit2. This uses
+DXVK's existing submission-status handshake and does not wait for GPU
+completion; Triton's monitored-fence wait remains the only completion gate.
+All other D3D11 rendering and flushes retain their asynchronous behavior.
+---
+ src/d3d11/d3d11_context_imm.cpp | 17 +++++++++++++----
+ src/d3d11/d3d11_context_imm.h   |  3 ++-
+ 2 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -194,8 +194,15 @@ namespace dxvk {
+     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+       m_flushReason = "Fence signal";
+
+-    ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+-    return S_OK;
++    /* Signal is an externally observable completion boundary. Ensure its
++     * command list has crossed vkQueueSubmit2 before returning to Triton's
++     * monitored-fence wait. This is queue-submission synchronization only;
++     * it does not wait for GPU execution or fence completion. */
++    ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true, true);
++
++    return m_submitStatus.result.load() == VK_SUCCESS
++      ? S_OK
++      : DXGI_ERROR_DEVICE_REMOVED;
+   }
+
+
+@@ -1092,8 +1099,10 @@ namespace dxvk {
+   void D3D11ImmediateContext::ExecuteFlush(
+           GpuFlushType                FlushType,
+           HANDLE                      hEvent,
+-          BOOL                        Synchronize) {
+-    bool synchronizeSubmission = Synchronize && m_parent->Is11on12Device();
++          BOOL                        Synchronize,
++          BOOL                        WaitForSubmission) {
++    bool synchronizeSubmission = WaitForSubmission
++      || (Synchronize && m_parent->Is11on12Device());
+
+     if (synchronizeSubmission)
+       m_submitStatus.result = VK_NOT_READY;
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -207,7 +207,8 @@ namespace dxvk {
+     void ExecuteFlush(
+             GpuFlushType                FlushType,
+             HANDLE                      hEvent,
+-            BOOL                        Synchronize);
++            BOOL                        Synchronize,
++            BOOL                        WaitForSubmission = FALSE);
+
+     void ThrottleAllocation();
+
+--
+2.50.1
