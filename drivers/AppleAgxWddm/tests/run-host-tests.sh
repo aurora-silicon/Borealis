@@ -81,6 +81,11 @@ build_and_run agxw-dma-copy \
     "$root/../AppleAgxGpu/cores/agx-uat-core/agx_uat.c" \
     "$root/tests/AgxwDmaCopyTests.c"
 
+build_and_run agxw-cdd-copy \
+    -pthread \
+    "$root/core/agxw_cdd_copy.c" \
+    "$root/tests/AgxwCddCopyTests.c"
+
 build_and_run agxw-render \
     "$root/core/agxw_contract.c" \
     "$root/core/agxw_render.c" \
@@ -362,6 +367,14 @@ if command -v clang >/dev/null 2>&1; then
         "$root/tests/AgxwDmaCopyTests.c" \
         -o "$out/agxw-dma-copy-sanitize"
     "$out/agxw-dma-copy-sanitize"
+
+    clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
+        -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+        -I "$root/core" \
+        "$root/core/agxw_cdd_copy.c" \
+        "$root/tests/AgxwCddCopyTests.c" \
+        -o "$out/agxw-cdd-copy-sanitize"
+    "$out/agxw-cdd-copy-sanitize"
 
     clang -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror \
         -fsanitize=address,undefined -fno-omit-frame-pointer \

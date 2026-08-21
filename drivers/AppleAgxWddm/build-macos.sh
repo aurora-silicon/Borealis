@@ -146,6 +146,7 @@ sources=(
     "$driver_dir/core/agxw_contract.c"
     "$driver_dir/core/agxw_completion.c"
     "$driver_dir/core/agxw_clock.c"
+    "$driver_dir/core/agxw_cdd_copy.c"
     "$driver_dir/core/agxw_dma_copy.c"
     "$driver_dir/core/agxw_context.c"
     "$driver_dir/core/agxw_context0.c"
