@@ -52,3 +52,33 @@ supersedes its implementation.
   `build/gputriage/edge-0.1.689-format-probe.txt`,
   `build/gputriage/edge-0.1.689-fresh-logs.txt`, and
   `build/gputriage/live689-initial-diag.txt`.
+
+## 0.1.690 — rejected: pre-submit timeline wait during device finalization
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem283.inf`; devnode `CM_PROB_NONE`; guest log
+  epoch `daa17f29-1503-4ac0-811d-390860c2ef48`
+- KMD SHA-256: `BB21D0D7A7B1CBA3C9FEB9527FF4C9548CE7C8514488A534325532F76269251A`
+- Triton SHA-256: `0D0E9A45E321681B923545287BD3CC43F2B3FD4031B4F628C749B3C4B42D146B`
+- Honeykrisp SHA-256:
+  `B0600D3C19F11726D884EFF4EFF3B941710CE0BED127D5D95E7B03CB9A98C63F`
+- Baseline health: diagnostics v101 matched; KMD reported zero TDR, poison,
+  submission failure, or outstanding fence. Five prior submissions completed.
+- Test: the bounded ARM64 format probe reached format 2 and returned exact 2x
+  quality `1`, then made no further Triton call. A ProcDump minidump placed its
+  main thread in Honeykrisp `impl_wait_from_cpu` while DXVK's submission worker
+  was alive and waiting on an empty queue. A second bounded run with only
+  `HONEYKRISP_VA_LOG=1` created the device's synchronization objects but issued
+  no process-local `QUEUE SUBMIT` before blocking.
+- Conclusion: the first proven broken link is a synchronous timeline wait
+  before the matching command reaches Honeykrisp's queue. This rules out the
+  format/MSAA callback body, KMD execution, firmware completion, and a sleeping
+  DXVK submission worker as the initiating fault. The next iteration must log
+  the exact CPU-wait object/value and its producer; it must not change display,
+  CDD, or MSAA behavior.
+- Preserved host evidence: `build/gputriage/probe690-stall.dmp`,
+  `build/gputriage/probe690-stall-lldb.txt`,
+  `build/gputriage/edge-0.1.690-probe-stage.txt`,
+  `build/gputriage/edge-0.1.690-va-log.txt`, and
+  `build/gputriage/live690-post-stall-diag.txt`.

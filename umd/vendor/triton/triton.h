@@ -76,6 +76,9 @@ typedef struct TRITON_DEVICE {
      * orders the preceding value store for concurrent runtime queries. */
     volatile LONG                   formatSupportCache[256];
     volatile LONG                   formatSupportValid[256];
+#if AGX_GPU_DIAG >= 2
+    volatile LONG                   msaaDiagSequence;
+#endif
 
     /* Currently-bound VS and element layout. Used to lazily create the
      * ID3D11InputLayout the first time both are known. Weak refs: the

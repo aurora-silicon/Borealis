@@ -335,7 +335,11 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
         }
     }
     UINT s1 = 0;
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=host_cfs_begin",
+           (unsigned)Format);
     HRESULT cfsHr = ID3D11Device1_CheckFormatSupport(pD->pDev1, Format, &s1);
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=host_cfs_end hr=0x%08lx host1=0x%08x",
+           (unsigned)Format, (unsigned long)cfsHr, s1);
     if (FAILED(cfsHr)) {
         /* The DDI permits NOT_SUPPORTED only for this bounded optional/video
          * format set, and requires it to be the sole bit.  Other host failures
@@ -362,9 +366,13 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
      * the minimal set below, so it is queried but not currently translated. */
     UINT s2 = 0;
     D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fs2 = { Format, 0 };
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=host_support2_begin",
+           (unsigned)Format);
     if (SUCCEEDED(ID3D11Device1_CheckFeatureSupport(pD->pDev1,
             D3D11_FEATURE_FORMAT_SUPPORT2, &fs2, sizeof(fs2))))
         s2 = fs2.OutFormatSupport2;
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=host_support2_end host2=0x%08x",
+           (unsigned)Format, s2);
     *pOut = tritonTranslateFormatSupport(Format, s1, s2);
 
     /* Honeykrisp currently exposes the same host MSAA bits on every member of
@@ -393,6 +401,8 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
     TR_LOG("FORMAT_CAP format=%u host_hr=0x%08lx host1=0x%08x "
            "host2=0x%08x ddi=0x%08x",
            (unsigned)Format, (unsigned long)cfsHr, s1, s2, *pOut);
+    TR_LOG("FORMAT_CAP_STAGE format=%u stage=ddi_return",
+           (unsigned)Format);
 }
 
 void APIENTRY
@@ -401,30 +411,36 @@ tritonCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format
 {
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pNumQualityLevels) { if (pNumQualityLevels) *pNumQualityLevels = 0; return; }
+    LONG diagSequence = 0;
+#if AGX_GPU_DIAG >= 2
+    diagSequence = InterlockedIncrement(&pD->msaaDiagSequence);
+    if (diagSequence <= 64)
+        TR_LOG("MSAA_CAP sequence=%ld stage=entry format=%u samples=%u",
+               diagSequence, (unsigned)Format, SampleCount);
+#endif
     if (SampleCount == 1u) {
         *pNumQualityLevels = 1u;
-        return;
-    }
-    if (SampleCount == 0u || SampleCount > 32u) {
+    } else if (SampleCount == 0u || SampleCount > 32u) {
         *pNumQualityLevels = 0u;
-        return;
-    }
-    if (SampleCount != 2u && SampleCount != 4u && SampleCount != 8u &&
-        SampleCount != 16u && SampleCount != 32u) {
+    } else if (SampleCount != 2u && SampleCount != 4u && SampleCount != 8u &&
+               SampleCount != 16u && SampleCount != 32u) {
         *pNumQualityLevels = 0u;
-        return;
-    }
-    /* Answer from the same cached mask CheckFormatSupport builds, so quality
-     * and the MULTISAMPLE_RENDERTARGET bit cannot diverge: D3DMetal reports
-     * MSAA quality for R10G10B10_XR_BIAS_A2_UNORM while reporting zero format
-     * support for it, which the runtime rejects with 0x887a0020. */
-    UINT support = 0;
-    tritonCheckFormatSupport(hDevice, Format, &support);
-    if (support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) {
-        *pNumQualityLevels = tritonMsaaQuality(SampleCount);
     } else {
-        *pNumQualityLevels = 0u;
+        /* Answer from the same cached mask CheckFormatSupport builds, so
+         * quality and the MULTISAMPLE_RENDERTARGET bit cannot diverge. */
+        UINT support = 0;
+        tritonCheckFormatSupport(hDevice, Format, &support);
+        if (support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)
+            *pNumQualityLevels = tritonMsaaQuality(SampleCount);
+        else
+            *pNumQualityLevels = 0u;
     }
+#if AGX_GPU_DIAG >= 2
+    if (diagSequence <= 64)
+        TR_LOG("MSAA_CAP sequence=%ld stage=return format=%u samples=%u quality=%u",
+               diagSequence, (unsigned)Format, SampleCount,
+               *pNumQualityLevels);
+#endif
 }
 
 /* CheckCounter* are vendor-specific; no counters exposed. */

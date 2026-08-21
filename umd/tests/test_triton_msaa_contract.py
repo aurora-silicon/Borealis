@@ -33,6 +33,7 @@ assert "msaaQualityCache" not in HEADER
 assert "msaaQualityValid" not in HEADER
 assert "formatSupportCache[256]" in HEADER
 assert "formatSupportValid[256]" in HEADER
+assert "msaaDiagSequence" in HEADER
 
 assert "ID3D11Device1_CheckMultisampleQualityLevels(" not in quality
 assert "SampleCount == 1u || SampleCount == 2u || SampleCount == 4u" in quality
@@ -74,11 +75,21 @@ failure_return = format_support.index("return;", failure)
 assert format_support.index("formatSupportValid[Format]", failure) < failure_return
 assert "support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET" in msql
 assert "tritonMsaaQuality(SampleCount)" in msql
-assert msql.index("SampleCount == 1u") < msql.index("tritonCheckFormatSupport(")
+assert msql.index("SampleCount == 1u") < msql.index("UINT support = 0;")
 assert msql.index("SampleCount == 0u || SampleCount > 32u") < msql.index(
-    "tritonCheckFormatSupport("
+    "UINT support = 0;"
 )
-assert msql.index("SampleCount != 2u") < msql.index("tritonCheckFormatSupport(")
+assert msql.index("SampleCount != 2u") < msql.index("UINT support = 0;")
+assert 'stage=entry format=%u samples=%u' in msql
+assert 'stage=return format=%u samples=%u quality=%u' in msql
+for stage in (
+    "host_cfs_begin",
+    "host_cfs_end",
+    "host_support2_begin",
+    "host_support2_end",
+    "ddi_return",
+):
+    assert f"stage={stage}" in format_support
 
 msql_13 = function(
     "tritonCheckMultisampleQualityLevels_1_3(", "/* WDDM 1.3 profiling"
