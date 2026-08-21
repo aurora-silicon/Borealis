@@ -2900,6 +2900,17 @@ typedef struct _AGXW_ADAPTER {
      * offset remains byte-identical. */
     PVOID AllocationCddDestinationBatchScratch;
 
+    /* --- diagnostics v100 first rejected-submit identity, at the TAIL --
+     * Callback PID is diagnostic caller identity, not app ownership. */
+    volatile LONG SubmitDiagDdiFirstFailureEntry;
+    volatile LONG SubmitDiagDdiFirstFailurePid;
+    volatile LONG SubmitDiagDdiFirstFailureContextLow;
+    volatile LONG SubmitDiagDdiFirstFailureContextHigh;
+    volatile LONG SubmitDiagDdiFirstFailureFenceLow;
+    volatile LONG SubmitDiagDdiFirstFailureFenceHigh;
+    volatile LONG SubmitDiagDdiFirstFailureVm;
+    volatile LONG SubmitDiagDdiFirstFailureReserved;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -2999,8 +3010,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x57ad0 for the v99 post-notify cleanup transaction;
  * -> 0x57ad8 for the preempt-wake hint plus natural tail alignment;
  * -> 0x57b08 for the v100 D3D12 placement-fence queue state. */
-/* 0x57f40 -> 0x57f48 for the append-only CDD destination batch window. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x57f48u,
+/* 0x57f40 -> 0x57f48 for the append-only CDD destination batch window;
+ * -> 0x57f68 for diagnostics-v100 first-failure identity. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x57f68u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

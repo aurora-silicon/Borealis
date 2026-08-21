@@ -1797,7 +1797,11 @@ Provider    = %ProviderString%
 ; 0.1.681 corrects Triton's RelocateDeviceFuncs contract. The runtime owns the
 ; relocated function table; Triton retains no pointer and therefore observes
 ; relocation without rewriting runtime storage at DWM's teardown boundary.
-DriverVer   = 08/21/2026,0.1.681.0
+; 0.1.682 makes the first rejected GPU submission attributable without adding
+; file logging: preserve its callback PID, context, scheduler fence, VM, and
+; exact synchronization substage in append-only count telemetry. The callback
+; PID is expected to be dxgkrnl's worker and is not claimed as app identity.
+DriverVer   = 08/21/2026,0.1.682.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

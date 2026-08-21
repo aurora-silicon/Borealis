@@ -1062,7 +1062,9 @@ static VOID AgxwSubmitDiagDdiEnter(
 }
 
 static VOID AgxwSubmitDiagDdiFinish(
-    _Inout_opt_ PAGXW_ADAPTER Adapter, LONG Stage, NTSTATUS Status)
+    _Inout_opt_ PAGXW_ADAPTER Adapter,
+    _In_opt_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Submit,
+    uint32_t VmId, LONG Stage, NTSTATUS Status)
 {
     /* A zero entry count means this callback is completing a paging packet;
      * leave the sticky user-submit record untouched.  It is also what a gated
@@ -1085,8 +1087,28 @@ static VOID AgxwSubmitDiagDdiFinish(
      * and never recovers is indistinguishable from a single late failure when
      * only the last one is kept, and the two have opposite diagnoses. */
     if (InterlockedIncrement(&Adapter->SubmitDiagDdiFailureCount) == 1) {
+        uint64_t context = Submit != NULL ?
+            (uint64_t)(ULONG_PTR)Submit->hContext : 0u;
+        uint64_t fence = Submit != NULL ?
+            (uint64_t)Submit->SubmissionFenceId : 0u;
+
         (void)InterlockedExchange(
             &Adapter->SubmitDiagDdiFirstFailureStatus, (LONG)Status);
+        (void)InterlockedExchange(
+            &Adapter->SubmitDiagDdiFirstFailureEntry,
+            InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiEntryCount, 0, 0));
+        (void)InterlockedExchange(
+            &Adapter->SubmitDiagDdiFirstFailurePid,
+            (LONG)(ULONG_PTR)PsGetCurrentProcessId());
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitDiagDdiFirstFailureContextLow,
+            &Adapter->SubmitDiagDdiFirstFailureContextHigh, context);
+        AgxwSubmitDiagStore64(
+            &Adapter->SubmitDiagDdiFirstFailureFenceLow,
+            &Adapter->SubmitDiagDdiFirstFailureFenceHigh, fence);
+        (void)InterlockedExchange(
+            &Adapter->SubmitDiagDdiFirstFailureVm, (LONG)VmId);
         KeMemoryBarrier();
         (void)InterlockedExchange(
             &Adapter->SubmitDiagDdiFirstFailureStage, Stage);
@@ -4864,6 +4886,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN need_init_buffer = FALSE;
     BOOLEAN tvb_grew = FALSE;
     LONG diag_stage = 1;
+    uint32_t diag_vm_id = UINT32_MAX;
     NTSTATUS status;
     int result;
 
@@ -4876,7 +4899,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             (void)InterlockedExchange(&adapter->CompletionPoisoned, 1);
             (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
         }
-        AgxwSubmitDiagDdiFinish(adapter, 101, status);
+        AgxwSubmitDiagDdiFinish(
+            adapter, pSubmitCommand, UINT32_MAX, 101, status);
         return STATUS_SUCCESS;
     }
     status = AgxwSubmitSchedulerPacket(
@@ -4891,12 +4915,14 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             (void)InterlockedExchange(&adapter->MailboxPoisoned, 1);
         }
         if (pSubmitCommand == NULL || !pSubmitCommand->Flags.Paging)
-            AgxwSubmitDiagDdiFinish(adapter, 2, status);
+            AgxwSubmitDiagDdiFinish(
+                adapter, pSubmitCommand, UINT32_MAX, 2, status);
         return STATUS_SUCCESS;
     }
     status = AgxwSubmitArgumentsValidate(adapter, pSubmitCommand);
     if (!NT_SUCCESS(status)) {
-        AgxwSubmitDiagDdiFinish(adapter, 3, status);
+        AgxwSubmitDiagDdiFinish(
+            adapter, pSubmitCommand, UINT32_MAX, 3, status);
         return STATUS_INVALID_PARAMETER;
     }
     diag_stage = 4;
@@ -4960,6 +4986,7 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
         pSubmitCommand->hContext, adapter, &view);
     if (!NT_SUCCESS(status))
         goto unlock;
+    diag_vm_id = view.VmId;
     diag_stage = 7;
     if (adapter->ResourceInventory.ranges[
             NTASI_AGX_RESOURCE_TTBS].start == 0u ||
@@ -5088,14 +5115,17 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             goto unlock;
         }
     }
+    diag_stage = 1001;
     status = AgxwSubmitSyncDeclaredReadSetLocked(
         adapter, &source, submit_private);
     if (!NT_SUCCESS(status))
         goto unlock;
+    diag_stage = 1002;
     status = AgxwSubmitSyncPlanForGpuLocked(
         adapter, &source, &view, &preflight->plan);
     if (!NT_SUCCESS(status))
         goto unlock;
+    diag_stage = 1003;
     status = AgxwSubmitSyncComputeExecutablesLocked(
         adapter, &source, &view, &preflight->plan);
     if (!NT_SUCCESS(status))
@@ -5750,10 +5780,12 @@ out:
     }
     if (ddi_success)
     {
-        AgxwSubmitDiagDdiFinish(adapter, 100, STATUS_SUCCESS);
+        AgxwSubmitDiagDdiFinish(
+            adapter, pSubmitCommand, diag_vm_id, 100, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
-    AgxwSubmitDiagDdiFinish(adapter, diag_stage, status);
+    AgxwSubmitDiagDdiFinish(
+        adapter, pSubmitCommand, diag_vm_id, diag_stage, status);
     return STATUS_INVALID_PARAMETER;
 }
 

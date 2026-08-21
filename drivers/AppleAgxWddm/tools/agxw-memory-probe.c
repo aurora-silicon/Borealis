@@ -1623,10 +1623,20 @@ paging_diagnostics:
                diagnostics.submit_ddi_context_low);
         printf("SUBMIT_DDI_FAIL failures=%" PRIu32
                " first_stage=%" PRIu32 " first_status=0x%08" PRIx32
+               " first_entry=%" PRIu32 " pid=%" PRIu32
+               " context=0x%08" PRIx32 "%08" PRIx32
+               " fence=%" PRIu32 ":%" PRIu32 " vm=%" PRIu32
                " last_success_entry=%" PRIu32 "\n",
                diagnostics.submit_ddi_failure_count,
                diagnostics.submit_ddi_first_failure_stage,
                (uint32_t)diagnostics.submit_ddi_first_failure_status,
+               diagnostics.submit_ddi_first_failure_entry,
+               diagnostics.submit_ddi_first_failure_pid,
+               diagnostics.submit_ddi_first_failure_context_high,
+               diagnostics.submit_ddi_first_failure_context_low,
+               diagnostics.submit_ddi_first_failure_fence_high,
+               diagnostics.submit_ddi_first_failure_fence_low,
+               diagnostics.submit_ddi_first_failure_vm,
                diagnostics.submit_ddi_last_success_entry);
         printf("BLT_FLIP queued=%" PRIu32 " no_slot=%" PRIu32
                " refused=%" PRIu32 "\n",

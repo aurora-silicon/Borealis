@@ -963,6 +963,27 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.submit_ddi_last_success_entry =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->SubmitDiagDdiLastSuccessEntry, 0, 0);
+        diagnostics.submit_ddi_first_failure_entry =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureEntry, 0, 0);
+        diagnostics.submit_ddi_first_failure_pid =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailurePid, 0, 0);
+        diagnostics.submit_ddi_first_failure_context_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureContextLow, 0, 0);
+        diagnostics.submit_ddi_first_failure_context_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureContextHigh, 0, 0);
+        diagnostics.submit_ddi_first_failure_fence_low =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureFenceLow, 0, 0);
+        diagnostics.submit_ddi_first_failure_fence_high =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureFenceHigh, 0, 0);
+        diagnostics.submit_ddi_first_failure_vm =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->SubmitDiagDdiFirstFailureVm, 0, 0);
         diagnostics.queue_destroy_live_records =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->QueueDestroyLiveRecords, 0, 0);

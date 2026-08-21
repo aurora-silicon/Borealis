@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 100u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2031,6 +2031,19 @@ struct agxw_paging_diagnostics {
     uint32_t completion_post_notify_resume_attempts;
     uint32_t completion_post_notify_retire_failures;
     uint32_t completion_post_notify_retire_status;
+
+    /* v100: sticky identity of the first rejected user submission. Callback
+     * PID names the dxgkrnl caller and is not necessarily the owning app. The
+     * ordinary SUBMIT_DDI fields are last-writer telemetry and cannot
+     * attribute a single early failure after hundreds of later successes. */
+    uint32_t submit_ddi_first_failure_entry;
+    uint32_t submit_ddi_first_failure_pid;
+    uint32_t submit_ddi_first_failure_context_low;
+    uint32_t submit_ddi_first_failure_context_high;
+    uint32_t submit_ddi_first_failure_fence_low;
+    uint32_t submit_ddi_first_failure_fence_high;
+    uint32_t submit_ddi_first_failure_vm;
+    uint32_t submit_ddi_first_failure_reserved;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2052,7 +2065,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 9472,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 9504,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
