@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 104u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 105u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2097,6 +2097,14 @@ struct agxw_paging_diagnostics {
     uint64_t submit_perf_writeback_batch_successes;
     uint64_t submit_perf_writeback_batch_refs;
     uint64_t submit_perf_writeback_batch_fallbacks;
+
+    /* v105: completed shadow writes that remained authoritative in a
+     * CPU-inaccessible DEFAULT resource, versus canonical direct-scanout
+     * writes that only cleared their in-flight ownership bit.  The existing
+     * writeback_refs total minus these two values is the exact number of refs
+     * that still required source-alias publication. */
+    uint64_t submit_perf_writeback_deferred_refs;
+    uint64_t submit_perf_writeback_canonical_refs;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2118,7 +2126,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 9976,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 9992,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

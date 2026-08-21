@@ -229,6 +229,18 @@ reference_pages = MEMORY[
     MEMORY.index("NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(") :
     MEMORY.index("VOID AgxwDereferenceDisplayPhysicalPagesLocked(")
 ]
+direct_ready = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwMemoryDirectBackingReadyLocked(") :
+    MEMORY.index("static NTSTATUS AgxwBackingPoolLease(")
+]
+require("Allocation->Plan.cpu_visible != 0u" in direct_ready and
+        "Allocation->DirectScanout" in direct_ready and
+        "record->Page.gpu_dirty != 0u" in direct_ready and
+        "record->Backing.PhysicalPages" in direct_ready and
+        "AgxwFindAllocationShadowPhysicalLocked(" in direct_ready and
+        "record->Alias" not in direct_ready,
+        "non-CPU direct primary readiness still depends on a CDD alias")
+checks += 1
 direct_primary = reference_pages[
     reference_pages.index("if (allocation->DirectScanout)") :
     reference_pages.index("else if (allocation->ContentDonor != NULL)")
@@ -237,12 +249,20 @@ require("allocation->Plan.direct_scanout == 0u" in direct_primary and
         "allocation->Plan.primary == 0u" in direct_primary and
         "allocation->Plan.shareable == 0u" in direct_primary and
         "allocation->Plan.cached != 0u" in direct_primary and
-        "allocation->Plan.cpu_visible == 0u" in direct_primary and
+        "allocation->Plan.cpu_visible != 0u" in direct_primary and
         "supplied_offset = 0u;" in direct_primary and
         "ApertureOffset = 0u;" in direct_primary and
         "adopted = TRUE;" in direct_primary,
         "one-handle scanout primary does not resolve and sample its own "
         "DCP-safe pages")
+checks += 1
+direct_route_start = reference_pages.index("if (direct_backing) {")
+direct_route = reference_pages[
+    direct_route_start : reference_pages.index("} else {", direct_route_start)
+]
+require("AgxwMemoryDirectBackingReadyLocked(" in direct_route and
+        "AgxwMemoryCompleteFallbackReadyLocked(" not in direct_route,
+        "direct DCP mapping still enters the CPU-visible CDD readiness gate")
 checks += 1
 require("direct_backing = TRUE;" in direct_primary and
         "if (direct_backing) {" in reference_pages and
@@ -652,8 +672,8 @@ for token in (
     require(f"diagnostics.{token}" in CAPS,
             f"QueryAdapterInfo does not export {token}")
     checks += 2
-require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 104u" in CONTRACT and
-        "sizeof(struct agxw_paging_diagnostics) == 9976" in CONTRACT,
+require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 105u" in CONTRACT and
+        "sizeof(struct agxw_paging_diagnostics) == 9992" in CONTRACT,
         "direct-scanout bridge diagnostics do not match the current ABI")
 checks += 1
 require('printf("DISPLAY_FLIP generation=%"' in PROBE and

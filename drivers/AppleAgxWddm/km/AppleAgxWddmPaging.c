@@ -4012,8 +4012,9 @@ NTSTATUS AgxwBuildPagingBuffer(
         break;
     case DXGK_OPERATION_TRANSFER:
         /* Stage 5: the CPU performs the move and no DMA bytes are consumed;
-         * see AgxwMemoryPagingTransfer. */
-        status = AgxwMemoryPagingTransfer(adapter, pBuildPagingBuffer);
+         * see AgxwMemoryPagingTransferLocked. DeviceLock is already held. */
+        status = AgxwMemoryPagingTransferLocked(
+            adapter, pBuildPagingBuffer);
         break;
     case DXGK_OPERATION_DISCARD_CONTENT:
     case DXGK_OPERATION_NOTIFY_RESIDENCY:

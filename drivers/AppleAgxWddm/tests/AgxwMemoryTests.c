@@ -194,14 +194,16 @@ static void test_scanout_donor_adoption(void)
 
     allocation = make_allocation(
         AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
-                            AGXW_ALLOC_DIRECT_SCANOUT);
+                            AGXW_ALLOC_DIRECT_SCANOUT |
+                            AGXW_ALLOC_NO_CPU_MAP);
     check(plan(&resource, sizeof(resource), 1, &allocation, &p) ==
               AGXW_MEMORY_OK,
           "one-allocation direct scanout primary is accepted");
     check(p.direct_scanout == 1 && p.primary == 1 && p.shareable == 1 &&
-              p.cached == 0 && p.scanout_donor == 0 &&
+              p.cached == 0 && p.cpu_visible == 0 &&
+              p.scanout_donor == 0 &&
               p.adopt_content == 0,
-          "direct scanout is noncached and independent of adoption");
+          "direct scanout is GPU/DCP-only and independent of adoption");
 
     allocation = make_allocation(
         AGXW_PAGE_SIZE, AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |

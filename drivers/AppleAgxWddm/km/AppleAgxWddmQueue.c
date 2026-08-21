@@ -6073,6 +6073,13 @@ static NTSTATUS AgxwQueueSubmitWritebackBatchFromStartLocked(
         return STATUS_INVALID_DEVICE_STATE;
     if (current->Finalized != 0u)
         return STATUS_SUCCESS;
+    /* GPU-only DEFAULT resources deliberately retain completed bytes in the
+     * native backing, and canonical direct primaries are already the display
+     * backing.  Neither class has anything to publish through a VidMm alias;
+     * leave the ordered walker to finalize it without a batch copy. */
+    if (!AgxwAllocationShadowReferenceNeedsCpuPublishLocked(
+            Adapter, current))
+        return STATUS_SUCCESS;
     run[run_count++] = current;
     for (order_index = StartOrderIndex + 1u;
          order_index < Backing->WritebackCount &&
@@ -6190,11 +6197,8 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
             continue;
         finalized_refs++;
         reference = &backing->WritebackReferences[index];
-        status = Succeeded ?
-            AgxwCopyAllocationShadowReferenceForCpuLocked(
-                Adapter, reference) :
-            AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
-                Adapter, reference);
+        status = AgxwCompleteAllocationShadowReferenceLocked(
+            Adapter, reference, Succeeded);
         if (!NT_SUCCESS(status))
             return status;
     }

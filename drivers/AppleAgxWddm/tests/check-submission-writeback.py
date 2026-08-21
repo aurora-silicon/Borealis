@@ -166,7 +166,8 @@ require(
 )
 
 require(
-    "GpuWriteOwned" in HEADER and "Finalized" in HEADER,
+    "GpuWriteOwned" in HEADER and "Finalized" in HEADER
+    and "GpuDirtyPreexisting" in HEADER,
     "per-token partial retry state is missing",
 )
 finalize = MEMORY[
@@ -184,6 +185,13 @@ require(
     and "ntasi_agx_bo_shadow_complete_copy_out(page)" in finalize
     and "Reference->Finalized = 1u" in finalize,
     "completion retry or scratch-scoped copyout is not idempotent",
+)
+require(
+    "if (Reference->GpuWriteOwned == 0u)" in finalize
+    and "page->cpu_authoritative == 0u" in finalize
+    and "Reference->Finalized = 1u" in finalize
+    and "SubmissionReferenceCount" in finalize,
+    "CPU-authoritative write references do not release their retained lifetime",
 )
 stale_guard = finalize[
     finalize.index("if (!AgxwAllocationSourcePagesMapped(") :
@@ -217,8 +225,10 @@ require(
 require(
     "if (page->gpu_dirty != 0u)" in mark_dirty
     and "return STATUS_DEVICE_BUSY;" in mark_dirty
+    and "Reference->GpuDirtyPreexisting = 1u;" in mark_dirty
+    and "Reference->GpuWriteOwned = 1u;" in mark_dirty
     and "SubmissionWriterCount" not in MEMORY,
-    "accepted submissions can retain a persistent alias writer lifetime",
+    "repeated GPU-only writes do not preserve exact prior dirty ownership",
 )
 sync_for_gpu = MEMORY[
     MEMORY.index("NTSTATUS AgxwSyncAllocationShadowPhysicalForGpuLocked(") :
@@ -305,9 +315,7 @@ require(
     "ordered writeback sidecar is not grown, appended, and released with hash ownership",
 )
 require(
-    "Succeeded ?" in finalize_token
-    and "AgxwCopyAllocationShadowReferenceForCpuLocked(" in finalize_token
-    and "AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(" in finalize_token
+    "AgxwCompleteAllocationShadowReferenceLocked(" in finalize_token
     and "AgxwQueueSubmitWritebackBatchFromStartLocked(" in finalize_token
     and "backing->WritebackOrderPhysical[index]" in finalize_token
     and "if (status == STATUS_NOT_SUPPORTED)" in finalize_token
@@ -322,6 +330,38 @@ require(
     and finalize_token.index("WritebackFinalized = TRUE")
         < finalize_token.index("AgxwReleaseAllocationShadowSubmission("),
     "success/fault batching, identity order, or post-copy gate release drifted",
+)
+complete = MEMORY[
+    MEMORY.index("NTSTATUS AgxwCompleteAllocationShadowReferenceLocked(") :
+    MEMORY.index("NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(")
+]
+require(
+    "allocation->Plan.cpu_visible != 0u" in complete
+    and "Reference->GpuDirtyPreexisting == 0u" in complete
+    and "AgxwAllocationOwnsCanonicalBacking(allocation)" in complete
+    and "SubmitPerfWritebackDeferredRefs" in complete
+    and "SubmitPerfWritebackCanonicalRefs" in complete,
+    "completion does not separate CPU publication, retained GPU authority, "
+    "canonical retirement, and failed-write preservation",
+)
+paging_transfer = MEMORY[
+    MEMORY.index("NTSTATUS AgxwMemoryPagingTransferLocked(") :
+    MEMORY.index("static NTSTATUS AgxwCddCopyRowLocked(")
+]
+require(
+    "allocation->SubmissionReferenceCount" in paging_transfer
+    and "return STATUS_DEVICE_BUSY;" in paging_transfer
+    and "AgxwMemoryCopyShadowToSourcePageLocked(" in paging_transfer
+    and paging_transfer.index("allocation->SubmissionReferenceCount")
+        < paging_transfer.index("AgxwMemoryCopyShadowToSourcePageLocked("),
+    "aperture eviction can move stale bytes or race an active GPU writer",
+)
+require(
+    "AgxwMemoryLock(" not in paging_transfer
+    and "AgxwMemoryUnlock(" not in paging_transfer
+    and "AgxwMemoryPagingTransferLocked(" in
+        (ROOT / "km" / "AppleAgxWddmPaging.c").read_text(encoding="utf-8"),
+    "BuildPagingBuffer transfer self-acquires its non-recursive DeviceLock",
 )
 require(
     "DiagFullscreenRenderSerial" in QUEUE
@@ -374,4 +414,36 @@ require(
     "fragmented physical keys do not prove the ordered allocation-page batch",
 )
 
-print("submission-writeback: OK (exact token ownership + pre-fence copyout)")
+# State model: a first successful GPU-only write leaves one dirty authority;
+# the next successful write neither increments nor clears it. A failure of a
+# repeated write preserves the older completed bytes, while failure of the
+# first write clears the newly acquired dirty state.
+dirty = 0
+dirty_count = 0
+preexisting = dirty != 0
+if not preexisting:
+    dirty = 1
+    dirty_count += 1
+# success, CPU-inaccessible: retain authority
+require((dirty, dirty_count) == (1, 1), "first deferred write lost authority")
+preexisting = dirty != 0
+# repeated write: no counter increment; failure preserves prior authority
+if not preexisting:
+    dirty_count += 1
+if not preexisting:
+    dirty = 0
+    dirty_count -= 1
+require((dirty, dirty_count) == (1, 1), "failed repeated write lost old bytes")
+# fresh failed write clears only its own acquisition
+dirty = 0
+dirty_count = 0
+preexisting = dirty != 0
+if not preexisting:
+    dirty = 1
+    dirty_count += 1
+if not preexisting:
+    dirty = 0
+    dirty_count -= 1
+require((dirty, dirty_count) == (0, 0), "failed first write leaked authority")
+
+print("submission-writeback: OK (exact token ownership + deferred authority)")

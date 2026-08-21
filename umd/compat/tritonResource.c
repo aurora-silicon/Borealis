@@ -796,7 +796,8 @@ tritonAllocateDirectScanout(PTRITON_DEVICE pD,
     allocation_private.struct_size = sizeof(allocation_private);
     allocation_private.size = allocation_size;
     allocation_private.flags = AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |
-                               AGXW_ALLOC_DIRECT_SCANOUT;
+                               AGXW_ALLOC_DIRECT_SCANOUT |
+                               AGXW_ALLOC_NO_CPU_MAP;
     allocation_private.align_log2 = AGXW_WDDM_LARGE_PAGE_BITS;
     allocation_private.reserved = standard_desc;
 
@@ -1448,13 +1449,14 @@ tritonCreateAliasedTexture2D(PTRITON_DEVICE pD,
     allocation_private.version = AGXW_ALLOC_PRIVATE_VERSION;
     allocation_private.struct_size = sizeof(allocation_private);
     allocation_private.size = allocation_size;
-    /* A primary allocation may not be returned Cached by the KMD.  Omit the
-     * WRITEBACK request for scanout primaries; the resulting write-combined
-     * aperture is still CPU-visible for the bounded staging copy below. */
+    /* A primary allocation may not be returned Cached by the KMD. Direct
+     * scanout is also explicitly non-CPU-visible: D3D declared DEFAULT with
+     * no CPU access, and AGX plus DCP consume the same canonical pages. */
     allocation_private.flags = AGXW_ALLOC_SHAREABLE |
         (primary ? AGXW_ALLOC_PRIMARY : 0u) |
         (primary ? 0u : AGXW_ALLOC_WRITEBACK) |
-        (linear_scanout ? AGXW_ALLOC_DIRECT_SCANOUT : 0u);
+        (linear_scanout ? (AGXW_ALLOC_DIRECT_SCANOUT |
+                           AGXW_ALLOC_NO_CPU_MAP) : 0u);
     allocation_private.align_log2 = AGXW_WDDM_LARGE_PAGE_BITS;
     allocation_private.reserved = standard_desc;
 

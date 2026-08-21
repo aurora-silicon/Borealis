@@ -147,6 +147,10 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * the allocation-owned aperture ledger rather than conflating VidMm's
      * section backing segment with the hardware aperture segment. */
     caps->MemoryManagementCaps.SectionBackedPrimary = 1;
+    /* Direct-scanout DEFAULT resources are GPU/DCP-only. Standard shared/GDI
+     * primaries remain CPU-visible, but WDDM must permit this explicit class
+     * to reject Lock instead of manufacturing a second stale CPU domain. */
+    caps->MemoryManagementCaps.NonCpuVisiblePrimary = 1;
     /* Shared resources are used by Vulkan/DXGI interop even though display
      * and render now live on this same physical adapter. */
     caps->MemoryManagementCaps.CrossAdapterResource = 1;
@@ -1058,6 +1062,12 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         AGXW_COPY_PERF_U64(
             submit_perf_writeback_batch_fallbacks,
             SubmitPerfWritebackBatchFallbacks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_deferred_refs,
+            SubmitPerfWritebackDeferredRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_canonical_refs,
+            SubmitPerfWritebackCanonicalRefs);
 #undef AGXW_COPY_PERF_U64
         diagnostics.queue_destroy_live_records =
             (uint32_t)InterlockedCompareExchange(

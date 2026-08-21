@@ -11,15 +11,19 @@ submit = (root / "km/AppleAgxWddmSubmit.c").read_text()
 queue = (root / "km/AppleAgxWddmQueue.c").read_text()
 probe = (root / "tools/agxw-memory-probe.c").read_text()
 
-assert "AGXW_PAGING_DIAGNOSTICS_VERSION 104u" in contract
-assert "sizeof(struct agxw_paging_diagnostics) == 9976" in contract
+assert "AGXW_PAGING_DIAGNOSTICS_VERSION 105u" in contract
+assert "sizeof(struct agxw_paging_diagnostics) == 9992" in contract
 assert "submit_perf_qpc_frequency" in contract
 assert "submit_perf_writeback_ticks" in contract
 assert "SubmitPerfCalls" in header
 assert "SubmitPerfWritebackTicks" in header
-assert "sizeof(AGXW_ADAPTER) == 0x58140u" in header
+assert "sizeof(AGXW_ADAPTER) == 0x58150u" in header
 assert "submit_perf_writeback_batch_successes" in contract
 assert "SubmitPerfWritebackBatchSuccesses" in header
+assert "submit_perf_writeback_deferred_refs" in contract
+assert "submit_perf_writeback_canonical_refs" in contract
+assert "SubmitPerfWritebackDeferredRefs" in header
+assert "SubmitPerfWritebackCanonicalRefs" in header
 
 # Level 1 must remain scalar only: a single QPC pair surrounds each complete
 # stage, while the page loops merely increment local counters.
@@ -58,5 +62,6 @@ assert "AGXW_COPY_PERF_U64" in caps
 assert "SUBMIT_PERF_READ" in probe
 assert "SUBMIT_PERF_WRITE" in probe
 assert "SUBMIT_PERF_WRITE_BATCH" in probe
+assert "SUBMIT_PERF_WRITE_AUTHORITY" in probe
 
 print("submit performance census static gate: PASS")

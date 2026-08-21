@@ -1873,7 +1873,12 @@ Provider    = %ProviderString%
 ; deduplication hash. Completion batches now follow consecutive allocation page
 ; indices instead of assuming physically adjacent backing, and count-only
 ; attempt/success/reference/fallback totals prove the path on hardware.
-DriverVer   = 08/21/2026,0.1.709.0
+; 0.1.710 makes direct scanout a truthful non-CPU-visible primary: AGX and DCP
+; use the allocation-owned pages and completion clears only the in-flight
+; ownership bit. Every ordinary shared/PRESENT/GDI resource remains on the
+; eager CPU-publication path. Paging transfer also consumes its caller-held
+; DeviceLock instead of recursively deadlocking on the first real eviction.
+DriverVer   = 08/21/2026,0.1.710.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -1928,8 +1933,8 @@ HKR,,UserModeDListDriverName
 ; MEASURED 2026-08-19: with full capture the driver walks page tables and copies
 ; 124-192 words PER SUBMISSION, and one windowed triangle managed only 47.8 fps.
 ; Full capture made the otherwise-correct triple-buffered desktop visibly
-; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.709 retains only
-; level-1 count/timing totals for the bounded completion-batching A/B.
+; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.710 retains only
+; level-1 count/timing totals for the bounded publication-policy A/B.
 HKR,,AgxwDiagnosticsLevel,0x00010001,1
 
 [AppleAgxWddm_ObsoletePostPolicy]

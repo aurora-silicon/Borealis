@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 9976,
-          "paging diagnostics v104 is 9976 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 104,
-          "paging diagnostics version 104");
+    check(sizeof(struct agxw_paging_diagnostics) == 9992,
+          "paging diagnostics v105 is 9992 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 105,
+          "paging diagnostics version 105");
     /* v94 appended the adoption-chain discriminators and the flip-retirement
      * PA after the v93 tail. */
     check(offsetof(struct agxw_paging_diagnostics,
@@ -108,6 +108,12 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    submit_perf_writeback_batch_fallbacks) == 9968,
           "ordered writeback batch proof terminates at +9968");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_writeback_deferred_refs) == 9976,
+          "deferred write authority appends at +9976");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_writeback_canonical_refs) == 9984,
+          "canonical write authority terminates at +9984");
     /* v92 appended the CreateAllocation scanout-candidate census after the
      * v91 tail; v93 appended the unbound-alias NULL counter after that. */
     check(offsetof(struct agxw_paging_diagnostics,
@@ -581,9 +587,13 @@ static void test_standard_allocation_descriptor(void)
           "simultaneous donor and adopter rejected");
 
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
-                       AGXW_ALLOC_DIRECT_SCANOUT;
+                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == 0,
-          "one-allocation direct scanout primary accepted");
+          "non-CPU-visible one-allocation direct scanout primary accepted");
+    allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                       AGXW_ALLOC_DIRECT_SCANOUT;
+    check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
+          "CPU-visible direct scanout duplicate domain rejected");
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_DIRECT_SCANOUT;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "direct scanout without primary rejected");
@@ -591,16 +601,17 @@ static void test_standard_allocation_descriptor(void)
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "direct scanout without resource sharing rejected");
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
-                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_WRITEBACK;
+                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP |
+                       AGXW_ALLOC_WRITEBACK;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "cached direct scanout rejected");
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
-                       AGXW_ALLOC_DIRECT_SCANOUT |
+                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP |
                        AGXW_ALLOC_SCANOUT_DONOR;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "direct scanout cannot participate in donor pairing");
     allocation.flags = AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
-                       AGXW_ALLOC_DIRECT_SCANOUT |
+                       AGXW_ALLOC_DIRECT_SCANOUT | AGXW_ALLOC_NO_CPU_MAP |
                        AGXW_ALLOC_ADOPT_EXISTING;
     check(agxw_alloc_private_validate(&allocation, sizeof(allocation)) == -1,
           "direct scanout cannot adopt another allocation");

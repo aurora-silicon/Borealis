@@ -235,6 +235,10 @@ typedef struct _AGXW_SUBMISSION_SHADOW_REFERENCE {
     uint8_t Finalized;
     uint8_t DiagnosticSampled;
     uint8_t DiagnosticByteOr;
+    /* The page was already authoritative in native GPU backing before this
+     * serialized submission acquired write ownership.  A failed terminal
+     * must preserve that older content instead of clearing gpu_dirty. */
+    uint8_t GpuDirtyPreexisting;
 } AGXW_SUBMISSION_SHADOW_REFERENCE,
     *PAGXW_SUBMISSION_SHADOW_REFERENCE;
 /* Opaque retained physical leaf for direct scanout. Callers consume only
@@ -2952,6 +2956,10 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 SubmitPerfWritebackBatchRefs;
     volatile LONG64 SubmitPerfWritebackBatchFallbacks;
 
+    /* --- v105 CPU-inaccessible/canonical publication census, at the TAIL --- */
+    volatile LONG64 SubmitPerfWritebackDeferredRefs;
+    volatile LONG64 SubmitPerfWritebackCanonicalRefs;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3057,8 +3065,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58070 for diagnostics-v102 per-primary completion evidence;
  * -> 0x58078 for the display-retirement one-shot and alignment pad;
  * -> 0x58120 for the v103 count-only UMA handoff census;
- * -> 0x58140 for the v104 ordered completion-batch proof. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58140u,
+ * -> 0x58140 for the v104 ordered completion-batch proof;
+ * -> 0x58150 for the v105 deferred/canonical publication census. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58150u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3327,7 +3336,8 @@ BOOLEAN AgxwClaimUptimeMarkerNamed(_In_ PCWSTR KeyPath);
 BOOLEAN AgxwClaimUptimeStartMarker(VOID);
 BOOLEAN AgxwClaimStartDeviceMarker(VOID);
 VOID AgxwLoadTunables(_Inout_ PAGXW_ADAPTER Adapter);
-NTSTATUS AgxwMemoryPagingTransfer(
+/* BuildPagingBuffer holds Adapter->DeviceLock across this call. */
+NTSTATUS AgxwMemoryPagingTransferLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const DXGKARG_BUILDPAGINGBUFFER *Args);
 
@@ -3484,6 +3494,13 @@ NTSTATUS AgxwMarkAllocationShadowReferenceGpuDirtyLocked(
 NTSTATUS AgxwCopyAllocationShadowReferenceForCpuLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _Inout_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference);
+BOOLEAN AgxwAllocationShadowReferenceNeedsCpuPublishLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ const AGXW_SUBMISSION_SHADOW_REFERENCE *Reference);
+NTSTATUS AgxwCompleteAllocationShadowReferenceLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _Inout_ PAGXW_SUBMISSION_SHADOW_REFERENCE Reference,
+    _In_ BOOLEAN Succeeded);
 /* Copy one physically consecutive, token-retained shadow run back through a
  * single pair of cache-compatible reserved aliases.  This only publishes the
  * bytes; the caller must finalize every reference after success. */

@@ -95,6 +95,7 @@ class ExternalPresentContract(unittest.TestCase):
             "resource_private.allocation_count = 1u",
             "AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |",
             "AGXW_ALLOC_DIRECT_SCANOUT",
+            "AGXW_ALLOC_NO_CPU_MAP",
             "info.Flags.Primary = 1u",
             "allocate.hResource = hRTResource.handle",
             "allocate.NumAllocations = 1u",
@@ -123,6 +124,7 @@ class ExternalPresentContract(unittest.TestCase):
         self.assertLess(measured, published)
         self.assertLess(published, returned)
         self.assertLess(returned, ordinary_bridge)
+
         self.assertIn("pD, &desc, native_allocation, &borrowed_resource", create)
         self.assertIn("resource->hKMAllocation = native_allocation;", create)
         self.assertIn("resource->OwnsKmResource = TRUE;", create)

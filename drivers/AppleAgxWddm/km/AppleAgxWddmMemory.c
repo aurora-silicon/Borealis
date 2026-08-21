@@ -825,6 +825,76 @@ static NTSTATUS AgxwBackingPoolLeaseLocked(
     return STATUS_SUCCESS;
 }
 
+/* Direct scanout deliberately advertises NonCpuVisiblePrimary.  Its DCP
+ * readiness is therefore the allocation-owned backing/lookup contract, not
+ * the CPU alias contract used by CDD.  Keep this separate so no CDD caller can
+ * accidentally treat a GPU-only primary as lockable. */
+static NTSTATUS AgxwMemoryDirectBackingReadyLocked(
+    PAGXW_ADAPTER Adapter, AGXW_ALLOCATION *Allocation)
+{
+    SIZE_T expected_pages;
+    SIZE_T page_index;
+
+    if (Adapter == NULL ||
+        !AgxwAllocationValid(Allocation, Adapter) ||
+        !Allocation->Describable || !Allocation->DirectScanout ||
+        Allocation->Plan.direct_scanout == 0u ||
+        Allocation->Plan.primary == 0u ||
+        Allocation->Plan.shareable == 0u ||
+        Allocation->Plan.cached != 0u ||
+        Allocation->Plan.cpu_visible != 0u ||
+        Allocation->Plan.vm_private != 0u ||
+        InterlockedCompareExchange(
+            &Allocation->DisplayReferenceCount, 0, 0) <= 0 ||
+        Allocation->Plan.allocation_size == 0u ||
+        Allocation->Plan.allocation_size > (uint64_t)MAXSIZE_T ||
+        (Allocation->Plan.allocation_size &
+         (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u ||
+        Allocation->FallbackRecords == NULL) {
+        return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
+    }
+    expected_pages = (SIZE_T)(
+        Allocation->Plan.allocation_size / NTASI_AGX_BO_UAT_PAGE_SIZE);
+    if (expected_pages == 0u ||
+        expected_pages != Allocation->ShadowPageCount)
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    for (page_index = 0u; page_index < expected_pages; page_index++) {
+        PAGXW_ALLOCATION_FALLBACK_RECORD record =
+            &Allocation->FallbackRecords[page_index];
+        AGXW_ALLOCATION *lookup_allocation = NULL;
+        SIZE_T lookup_page = 0u;
+        uint64_t physical;
+
+        if (record->State != 2u || record->Allocation != Allocation ||
+            record->PageIndex != page_index || record->Page.bound == 0u ||
+            record->Page.source_count !=
+                NTASI_AGX_BO_SHADOW_MAX_SUBPAGES ||
+            record->Page.gpu_dirty != 0u ||
+            record->Backing.Mdl == NULL ||
+            record->Backing.CpuAddress == NULL ||
+            record->Backing.PhysicalPages == NULL ||
+            record->Backing.PageCount != 1u ||
+            record->Backing.Size != NTASI_AGX_BO_UAT_PAGE_SIZE ||
+            record->Lookup.Allocation != Allocation ||
+            record->Lookup.PageIndex != page_index ||
+            record->Lookup.Record != record ||
+            record->Lookup.Generation == 0u) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        physical = record->Backing.PhysicalPages[0];
+        if (physical == 0u || physical >= AGXW_PHYSICAL_ADDRESS_LIMIT ||
+            (physical & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u)) != 0u ||
+            record->Lookup.PhysicalAddress != physical ||
+            !NT_SUCCESS(AgxwFindAllocationShadowPhysicalLocked(
+                Adapter, physical, &lookup_allocation, &lookup_page)) ||
+            lookup_allocation != Allocation || lookup_page != page_index) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS AgxwBackingPoolLease(
     PAGXW_ADAPTER Adapter, ULONG PageCount,
     MEMORY_CACHING_TYPE CacheType, BOOLEAN AllowCachedSpill,
@@ -4901,8 +4971,21 @@ NTSTATUS AgxwMarkAllocationShadowReferenceGpuDirtyLocked(
     if (AgxwMemoryFallbackAtLocked(
             Reference->Allocation, Reference->PageIndex) == NULL)
         return STATUS_RETRY;
-    if (page->gpu_dirty != 0u)
-        return STATUS_DEVICE_BUSY;
+    if (page->gpu_dirty != 0u) {
+        /* The adapter-wide shadow submission gate keeps GPU writers
+         * serialized through their terminal.  A CPU-inaccessible allocation
+         * may therefore begin the next GPU write while its previous completed
+         * bytes remain authoritative in the same native backing.  Record the
+         * prior ownership so a failed new terminal preserves those bytes.
+         * CPU-visible allocations are always published at completion and a
+         * dirty page here still means a broken ownership transition. */
+        if (Reference->Allocation->Plan.cpu_visible != 0u ||
+            AgxwAllocationOwnsCanonicalBacking(Reference->Allocation))
+            return STATUS_DEVICE_BUSY;
+        Reference->GpuDirtyPreexisting = 1u;
+        Reference->GpuWriteOwned = 1u;
+        return STATUS_SUCCESS;
+    }
     if (ntasi_agx_bo_shadow_mark_gpu_dirty(page) !=
         NTASI_AGX_BO_BACKING_OK) {
         return STATUS_INVALID_DEVICE_STATE;
@@ -4915,7 +4998,8 @@ NTSTATUS AgxwMarkAllocationShadowReferenceGpuDirtyLocked(
 static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
     PAGXW_ADAPTER Adapter,
     PAGXW_SUBMISSION_SHADOW_REFERENCE Reference,
-    BOOLEAN CopyOut)
+    BOOLEAN CopyOut,
+    BOOLEAN ClearDirty)
 {
     struct ntasi_agx_bo_shadow_page *page;
     PAGXW_ALLOCATION_SOURCE_ALIAS alias;
@@ -4932,16 +5016,28 @@ static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
         Adapter, Reference, &page);
     if (!NT_SUCCESS(status))
         return status;
-    if (Reference->GpuWriteOwned == 0u)
-        return page->cpu_authoritative != 0u ? STATUS_SUCCESS :
-                                               STATUS_INVALID_DEVICE_STATE;
+    if (Reference->GpuWriteOwned == 0u) {
+        if (page->cpu_authoritative == 0u)
+            return STATUS_INVALID_DEVICE_STATE;
+        /* MarkDirty deliberately accepts a CPU-authoritative page without
+         * taking GPU ownership.  It still retained one allocation lifetime
+         * reference, which must terminalize exactly once here. */
+        Reference->Finalized = 1u;
+        if (InterlockedDecrement(
+                &Reference->Allocation->SubmissionReferenceCount) < 0) {
+            (VOID)InterlockedExchange(
+                &Reference->Allocation->SubmissionReferenceCount, 0);
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        return STATUS_SUCCESS;
+    }
     record = AgxwMemoryFallbackAtLocked(
         Reference->Allocation, Reference->PageIndex);
     if (record == NULL)
         return STATUS_RETRY;
     alias = &record->Alias;
     backing = &record->Backing;
-    if (CopyOut &&
+    if ((CopyOut || ClearDirty) &&
         (Reference->Allocation->ScanoutDonor ||
          Reference->Allocation->DirectScanout) &&
         AgxwDiagnosticsCaptureEnabled(Adapter)) {
@@ -5032,7 +5128,7 @@ static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
             &Adapter->AllocationShadowCopyOutBytes,
             (LONG64)NTASI_AGX_BO_UAT_PAGE_SIZE);
     }
-    if (page->gpu_dirty != 0u) {
+    if (ClearDirty && page->gpu_dirty != 0u) {
         if (ntasi_agx_bo_shadow_complete_copy_out(page) !=
             NTASI_AGX_BO_BACKING_OK) {
             return STATUS_INVALID_DEVICE_STATE;
@@ -5056,10 +5152,71 @@ NTSTATUS AgxwCopyAllocationShadowReferenceForCpuLocked(
     PAGXW_SUBMISSION_SHADOW_REFERENCE Reference)
 {
     NTSTATUS status = AgxwFinalizeAllocationShadowReferenceLocked(
-        Adapter, Reference, TRUE);
+        Adapter, Reference, TRUE, TRUE);
 
     if (!NT_SUCCESS(status))
         (VOID)InterlockedIncrement(&Adapter->AllocationShadowSyncFailures);
+    return status;
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwAllocationShadowReferenceNeedsCpuPublishLocked(
+    PAGXW_ADAPTER Adapter,
+    const AGXW_SUBMISSION_SHADOW_REFERENCE *Reference)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || Reference == NULL ||
+        Reference->Allocation == NULL)
+        return TRUE;
+    allocation = Reference->Allocation;
+    if (!AgxwAllocationValid(allocation, Adapter))
+        return TRUE;
+    return allocation->Plan.cpu_visible != 0u;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwCompleteAllocationShadowReferenceLocked(
+    PAGXW_ADAPTER Adapter,
+    PAGXW_SUBMISSION_SHADOW_REFERENCE Reference,
+    BOOLEAN Succeeded)
+{
+    AGXW_ALLOCATION *allocation;
+    BOOLEAN copy_out;
+    BOOLEAN clear_dirty;
+    BOOLEAN had_gpu_write;
+    NTSTATUS status;
+
+    if (Adapter == NULL || Reference == NULL ||
+        Reference->Allocation == NULL)
+        return STATUS_INVALID_PARAMETER;
+    allocation = Reference->Allocation;
+    if (!AgxwAllocationValid(allocation, Adapter))
+        return STATUS_INVALID_DEVICE_STATE;
+
+    had_gpu_write = Reference->GpuWriteOwned != 0u;
+    copy_out = Succeeded && allocation->Plan.cpu_visible != 0u;
+    /* Successful GPU-only resources keep their native backing authoritative.
+     * Canonical direct-scanout backing also needs no copy, but clears the bit
+     * so the display worker observes the exact firmware terminal.  A failed
+     * submission clears only dirtiness first acquired by that submission;
+     * otherwise it preserves the preceding completed GPU contents. */
+    clear_dirty = copy_out || AgxwAllocationOwnsCanonicalBacking(allocation) ||
+                  (!Succeeded && Reference->GpuDirtyPreexisting == 0u);
+    status = AgxwFinalizeAllocationShadowReferenceLocked(
+        Adapter, Reference, copy_out, clear_dirty);
+    if (!NT_SUCCESS(status)) {
+        (VOID)InterlockedIncrement(&Adapter->AllocationShadowSyncFailures);
+    } else if (Succeeded && had_gpu_write &&
+               AgxwDiagnosticsCountersEnabled(Adapter)) {
+        if (AgxwAllocationOwnsCanonicalBacking(allocation)) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->SubmitPerfWritebackCanonicalRefs);
+        } else if (!copy_out) {
+            (VOID)InterlockedIncrement64(
+                &Adapter->SubmitPerfWritebackDeferredRefs);
+        }
+    }
     return status;
 }
 
@@ -5149,7 +5306,7 @@ NTSTATUS AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
     PAGXW_SUBMISSION_SHADOW_REFERENCE Reference)
 {
     return AgxwFinalizeAllocationShadowReferenceLocked(
-        Adapter, Reference, FALSE);
+        Adapter, Reference, FALSE, TRUE);
 }
 
 _Use_decl_annotations_
@@ -7104,7 +7261,7 @@ static NTSTATUS AgxwPagingTransferSideBegin(
 }
 
 _Use_decl_annotations_
-NTSTATUS AgxwMemoryPagingTransfer(
+NTSTATUS AgxwMemoryPagingTransferLocked(
     PAGXW_ADAPTER Adapter, const DXGKARG_BUILDPAGINGBUFFER *Args)
 {
     AGXW_ALLOCATION *allocation;
@@ -7123,20 +7280,59 @@ NTSTATUS AgxwMemoryPagingTransfer(
         Args->Transfer.Destination.SegmentId)
         return STATUS_NOT_SUPPORTED;
 
-    AgxwMemoryLock(Adapter);
     allocation = AgxwAllocationFromDriverHandle(
         Args->Transfer.hAllocation, Adapter);
-    if (allocation == NULL) {
-        AgxwMemoryUnlock(Adapter);
+    if (allocation == NULL)
         return STATUS_INVALID_HANDLE;
-    }
     if ((uint64_t)Args->Transfer.TransferOffset >
             allocation->Plan.allocation_size ||
         (uint64_t)total >
             allocation->Plan.allocation_size -
                 (uint64_t)Args->Transfer.TransferOffset) {
-        AgxwMemoryUnlock(Adapter);
         return STATUS_INVALID_ADDRESS;
+    }
+
+    /* A CPU-inaccessible DEFAULT resource may retain completed GPU bytes in
+     * native backing across submissions.  Eviction is the boundary where
+     * VidMm consumes the aperture/system backing again, so publish only the
+     * affected dirty native pages immediately before an aperture->system
+     * transfer.  Normal rendering never enters this path; readback through a
+     * GPU copy targets a CPU-visible staging allocation whose completion is
+     * already published eagerly. */
+    if (Args->Transfer.Source.SegmentId == AGXW_SEGMENT_APERTURE) {
+        SIZE_T first_page =
+            (SIZE_T)((uint64_t)Args->Transfer.TransferOffset /
+                     NTASI_AGX_BO_UAT_PAGE_SIZE);
+        uint64_t transfer_end =
+            (uint64_t)Args->Transfer.TransferOffset + (uint64_t)total;
+        SIZE_T end_page = transfer_end == 0u ? 0u : (SIZE_T)(
+            1u + (transfer_end - 1u) / NTASI_AGX_BO_UAT_PAGE_SIZE);
+        SIZE_T page_index;
+
+        /* Do not publish a page while firmware may still be writing its
+         * native backing.  DeviceLock stabilizes the allocation ledger but
+         * SubmissionReferenceCount is the write-lifetime authority.  VidMm
+         * can retry this transfer after the exact terminal releases it. */
+        if (InterlockedCompareExchange(
+                &allocation->SubmissionReferenceCount, 0, 0) != 0) {
+            return STATUS_DEVICE_BUSY;
+        }
+        if (end_page > allocation->ShadowPageCount)
+            return STATUS_INVALID_ADDRESS;
+        for (page_index = first_page; page_index < end_page; page_index++) {
+            PAGXW_ALLOCATION_FALLBACK_RECORD record =
+                AgxwMemoryFallbackAtLocked(allocation, page_index);
+
+            if (record == NULL || record->Page.gpu_dirty == 0u)
+                continue;
+            status = AgxwMemoryCopyShadowToSourcePageLocked(
+                Adapter, allocation, page_index);
+            if (!NT_SUCCESS(status)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->AllocationShadowSyncFailures);
+                return status;
+            }
+        }
     }
 
     while (moved < total) {
@@ -7197,7 +7393,6 @@ NTSTATUS AgxwMemoryPagingTransfer(
         (VOID)InterlockedExchange(
             &Adapter->PagingTransferLastStatus, (LONG)status);
     (VOID)InterlockedIncrement(&Adapter->PagingTransferCount);
-    AgxwMemoryUnlock(Adapter);
     return status;
 }
 
@@ -9342,7 +9537,7 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
             allocation->Plan.primary == 0u ||
             allocation->Plan.shareable == 0u ||
             allocation->Plan.cached != 0u ||
-            allocation->Plan.cpu_visible == 0u) {
+            allocation->Plan.cpu_visible != 0u) {
             (VOID)InterlockedIncrement(
                 &Adapter->AdoptDisplayReferenceFailures);
             return STATUS_INVALID_DEVICE_STATE;
@@ -9382,8 +9577,8 @@ NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(
          * vector. Never resolve or synchronize through the VidMm alias here:
          * doing so copied zero source bytes over completed GPU output on
          * 0.1.615 before the first frame reached DCP. */
-        status = AgxwMemoryCompleteFallbackReadyLocked(
-            Adapter, allocation, TRUE, TRUE, FALSE, NULL, NULL);
+        status = AgxwMemoryDirectBackingReadyLocked(
+            Adapter, allocation);
         complete_fallback = NT_SUCCESS(status) ? TRUE : FALSE;
     } else {
         status = AgxwResolveDisplayApertureOffsetLocked(
@@ -9701,7 +9896,8 @@ BOOLEAN AgxwReferenceDisplayAllocation(
     allocation = AgxwAllocationFromDriverHandle(
         AllocationHandle, Adapter);
     if (allocation == NULL || !allocation->Describable ||
-        !allocation->Plan.cpu_visible || allocation->Plan.vm_private ||
+        (!allocation->Plan.cpu_visible && !allocation->DirectScanout) ||
+        allocation->Plan.vm_private ||
         allocation->Plan.allocation_size == 0u) {
         return FALSE;
     }

@@ -725,6 +725,19 @@ paging_diagnostics:
                        diagnostics.submit_perf_writeback_batch_refs,
                        diagnostics.submit_perf_writeback_batch_fallbacks);
             }
+            if (diagnostics.version >= 105u) {
+                printf("SUBMIT_PERF_WRITE_AUTHORITY deferred=%" PRIu64
+                       " canonical=%" PRIu64 " copied=%" PRIu64 "\n",
+                       diagnostics.submit_perf_writeback_deferred_refs,
+                       diagnostics.submit_perf_writeback_canonical_refs,
+                       diagnostics.submit_perf_writeback_refs >=
+                               diagnostics.submit_perf_writeback_deferred_refs +
+                               diagnostics.submit_perf_writeback_canonical_refs
+                           ? diagnostics.submit_perf_writeback_refs -
+                                 diagnostics.submit_perf_writeback_deferred_refs -
+                                 diagnostics.submit_perf_writeback_canonical_refs
+                           : 0u);
+            }
         }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32
