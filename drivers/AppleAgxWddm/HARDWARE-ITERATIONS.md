@@ -500,3 +500,40 @@ supersedes its implementation.
 - Preserved evidence:
   `build/gputriage/hv-20260821-134245-live702-triangle.txt`, SHA-256
   `DB061CAEE881670EA768F078AED318EDFA8E72641B0C6C751B9B52BF6F5E7C58`.
+
+## 0.1.703 — pre-context paging accepted; triangle exposes retained render TDR
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem295.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2.
+- KMD SHA-256:
+  `6DEB4BF8350478408141BE40B3EC1C31350C7019FD24AE43D21AFCC8B9FF46F0`
+- First boot: failed before the triangle ran with the recurring nondeterministic
+  empty-ledger TDR signature. There were no paging failures or outstanding
+  scheduler owners at TDR entry, but retained restart failed and poisoned the
+  adapter. Fresh logs are preserved in
+  `build/gputriage/logs-20260821-135203-live703-boot-poison/`.
+- Same-binary control boot: healthy before the test. Paging failures, TDR,
+  poison, completion poison, outstanding fences, KICK failures, and
+  create-allocation failures were all zero. DWM and Explorer were responsive;
+  12 direct flip entries reached 63 exact DCP completions, and the retained
+  scanout was nonzero on all 1450 pages.
+- Paging result: fixed. The exact scheduled D3D11 triangle ran for more than a
+  minute without the former `VIDEO_MEMORY_MANAGEMENT_INTERNAL` `0x10E/B`
+  bugcheck. The durable paging failure count remained zero, proving that the
+  process-private twin is valid before `CreateContext` and that removing only
+  the context-reference admission predicate closes the 0.1.702 request.
+- Next failure: the triangle exposed a real retained render stall rather than
+  another paging callback rejection. Scheduler fence 274 on queue 6 remained
+  outstanding for the triangle's 800x600 render. Preemption did not
+  acknowledge; TDR reached stage 19 with `STATUS_DEVICE_HARDWARE_ERROR` and
+  poisoned both the adapter and completion path. DWM restarted, source
+  visibility was withdrawn, and the last retained scanout sampled zero on all
+  1450 pages. The triangle process itself remained responsive, so process
+  liveness is not a GPU-success criterion.
+- Preserved failure logs:
+  `build/gputriage/logs-20260821-135623-live703-triangle-tdr-stage19/`.
+  At capture, `PAGING_DIAG failure=0`, `TDR_FENCE_CENSUS outstanding=1`
+  (`oldest_fence=274`, `oldest_queue=6`), `TDR_RECOVERY attempts=1 stage=19`,
+  `poison=1`, and `completion_poison=1`.
