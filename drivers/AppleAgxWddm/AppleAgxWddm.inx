@@ -1706,15 +1706,27 @@ Provider    = %ProviderString%
 ; signal and waiting five seconds on a fence that was never armed. A successful
 ; signal that still times out now records the completed value and device-
 ; removal status, separating D3D11 admission from timeline publication.
-; 0.1.663.0 completes the contract exposed by the live 0.1.662 rejection.
-; Removing SynchronizationOnly made the transfer context a user context, but
-; its legacy zero USC base was then invalid. Use a dedicated lightweight
-; VA_INTERLOCK context with the device's validated USC window: the same
+; 0.1.661.0 made empty-submit synchronization authoritative, corrected the
+; D3D11_FENCE_FLAG_NONE wire value, and proved the runtime rejects a mixed
+; SynchronizationOnly/private context before KMD admission.
+; 0.1.662.0 tried the ordinary private-backed user-context shape already used
+; by render queues.  Hardware isolated its remaining invalid field: a zero USC
+; base, while the user-context contract requires a validated executable window.
+; 0.1.663.0 uses a dedicated lightweight VA_INTERLOCK context with the
+; device's validated USC window: the same
 ; runtime/KMD contract already proven by Honeykrisp's GPUVA context, without
 ; allocating a firmware work queue or sharing ordering with paging updates.
 ; Transfer failures remain fatal, the D3D11 fence NONE wire value remains
-; zero, and CDD remains disabled.
-DriverVer   = 08/21/2026,0.1.663.0
+; zero, and CDD remains disabled. Direct completion gates and PresentCb then
+; succeeded, but hardware exposed an earlier independent failure: 38 submits
+; were rejected at KMD stage 16 while retaining Honeykrisp's coherency census.
+; 0.1.664.0 keeps the conservative whole-device CPU coherency declaration
+; advisory through both synchronization and lifetime retention. A BO can be
+; retired between Honeykrisp's census and SubmitCommandVirtual; the locked VM
+; snapshot then has no page to retain, so skip that unmapped leaf while keeping
+; actual command and attachment addresses strictly validated. This repairs
+; the live 0.1.663 stage-16 STATUS_CONFLICTING_ADDRESSES device-loss chain.
+DriverVer   = 08/21/2026,0.1.664.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

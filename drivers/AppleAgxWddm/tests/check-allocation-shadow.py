@@ -342,7 +342,7 @@ require(
 )
 
 apply_range = SUBMIT[
-    SUBMIT.index("static NTSTATUS AgxwSubmitApplyShadowRangeLocked(") :
+    SUBMIT.index("static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(") :
     SUBMIT.index("static NTSTATUS AgxwSubmitApplyOptionalShadowRangeLocked(")
 ]
 require(

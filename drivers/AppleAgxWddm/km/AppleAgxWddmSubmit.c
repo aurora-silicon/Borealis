@@ -1580,11 +1580,12 @@ static VOID AgxwSubmitDiagCaptureComputeMaterializedLocked(
  * adapter allocation scan: DWM commonly has dozens of live allocations from
  * several processes, and copying all of them on every submission both moved
  * gigabytes and allowed unrelated GPU output to be copied over CPU pages. */
-static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
+static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     uint64_t GpuVa, uint64_t Length,
-    enum agxw_submit_shadow_action Action)
+    enum agxw_submit_shadow_action Action,
+    BOOLEAN SkipUnmapped)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t first;
@@ -1619,6 +1620,16 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
             Source->context, Source->ttbat_physical, Source->vm_id,
             current, &physical, &leaf);
 
+        if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED && SkipUnmapped) {
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->SubmitDiagAdvisoryUnmappedCount);
+            }
+            if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+                return STATUS_INTEGER_OVERFLOW;
+            current += NTASI_AGX_UAT_PAGE_SIZE;
+            continue;
+        }
         if (walk_status != NTASI_AGX_UAT_OK) {
             AgxwSubmitDiagNoteWalkFailure(
                 Adapter, AGXW_SUBMIT_WALK_SITE_SHADOW_SYNC, Source->vm_id, current);
@@ -1645,6 +1656,16 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
+    _Inout_ PAGXW_ADAPTER Adapter,
+    _In_ const struct agxw_dma_copy_source *Source,
+    uint64_t GpuVa, uint64_t Length,
+    enum agxw_submit_shadow_action Action)
+{
+    return AgxwSubmitApplyShadowRangePolicyLocked(
+        Adapter, Source, GpuVa, Length, Action, FALSE);
+}
+
 /* The declared read set is a WHOLE-DEVICE advisory set: the UMD walks its
  * entire BO table and names every live BO, because the KMD needs it to decide
  * which CPU-written shadows to sync.  It is NOT the set of addresses the GPU
@@ -1666,17 +1687,8 @@ static NTSTATUS AgxwSubmitApplyAdvisoryShadowRangeLocked(
     uint64_t GpuVa, uint64_t Length,
     enum agxw_submit_shadow_action Action)
 {
-    NTSTATUS status = AgxwSubmitApplyShadowRangeLocked(
-        Adapter, Source, GpuVa, Length, Action);
-
-    if (status == STATUS_CONFLICTING_ADDRESSES) {
-        if (AgxwDiagnosticsCountersEnabled(Adapter)) {
-            (VOID)InterlockedIncrement(
-                &Adapter->SubmitDiagAdvisoryUnmappedCount);
-        }
-        return STATUS_SUCCESS;
-    }
-    return status;
+    return AgxwSubmitApplyShadowRangePolicyLocked(
+        Adapter, Source, GpuVa, Length, Action, TRUE);
 }
 
 /* Shadow-sync a range derived from the USC exec window.
@@ -2291,6 +2303,24 @@ static NTSTATUS AgxwSubmitRetainReadRangeLocked(
             Source->context, Source->ttbat_physical, Source->vm_id,
             current, &physical, &leaf);
 
+        if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED) {
+            /* The UMD read declaration is a conservative whole-device
+             * coherency census, not the command's validated fetch set.  A BO
+             * may be retired after that census and before this callback.  We
+             * hold DeviceLock here, so an unmapped leaf is a stable snapshot:
+             * there is no page for firmware to read and no lifetime to retain.
+             * Keep walking because a stale range can straddle other mappings.
+             * Command-stream and attachment addresses remain fail-closed in
+             * their strict validators. */
+            if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->SubmitDiagAdvisoryUnmappedCount);
+            }
+            if (current > UINT64_MAX - NTASI_AGX_UAT_PAGE_SIZE)
+                return STATUS_INTEGER_OVERFLOW;
+            current += NTASI_AGX_UAT_PAGE_SIZE;
+            continue;
+        }
         if (walk_status != NTASI_AGX_UAT_OK) {
             AgxwSubmitDiagNoteWalkFailure(
                 Adapter, AGXW_SUBMIT_WALK_SITE_RETAIN_READ, Source->vm_id, current);
