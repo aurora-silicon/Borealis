@@ -21,7 +21,7 @@ signer=${OSSLSIGNCODE:-$(command -v osslsigncode || true)}
     print -u2 "refusing an unexpected AppleDart stage image: $stage_image"; exit 2
 }
 for required in "$script_dir/build-apple-dart-macos.sh" \
-    "$script_dir/make-apple-dart-catalog-qemu.sh" \
+    "$script_dir/tools/catalog.py apple-dart" \
     "$input_dir/AppleDart.cdf" "$input_dir/make-apple-dart-catalog.cmd" \
     "$sdk/bin/10.0.26100.0/arm64/makecat.exe" \
     "$certs/OEM_Test_Cert_2017.pfx" \
@@ -92,5 +92,5 @@ mounted=0
 trap - EXIT HUP INT TERM
 
 STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" \
-    zsh "$script_dir/make-apple-dart-catalog-qemu.sh"
+    zsh "$script_dir/tools/catalog.py apple-dart"
 print "AppleDart signed package ready: $stage/package"

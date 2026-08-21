@@ -8,7 +8,7 @@
 # Follows the AppleNvme signing order (tools/stage-apple-nvme-windows.sh):
 # the .sys is Authenticode-signed on the host first, then WinPE's makecat
 # hashes the signed binary into the catalog, then the catalog itself is
-# signed (tools/make-apple-serial-catalog-qemu.sh).
+# signed (tools/catalog.py apple-serial).
 set -euo pipefail
 
 script_dir=${0:A:h}
@@ -94,6 +94,6 @@ sync
 cleanup
 trap - EXIT HUP INT TERM
 
-STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" zsh "$script_dir/make-apple-serial-catalog-qemu.sh"
+AURORA_BUILD_ROOT="$project_dir" python3 "$project_dir/tools/catalog.py" apple-serial
 print "AppleSerial signed package ready:"
 print "  $stage/package (AppleSerial, ACPI\\APPL8900)"

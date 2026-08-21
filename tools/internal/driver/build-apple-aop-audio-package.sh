@@ -120,7 +120,7 @@ device=
 trap '[[ -d ${sign_dir:-} ]] && rm -rf "$sign_dir"' EXIT HUP INT TERM
 
 STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" \
-    zsh "$script_dir/make-apple-aop-audio-catalog-qemu.sh"
+    zsh "$script_dir/tools/catalog.py apple-aop-audio"
 cp -f "$stage/package/AppleAopAudio.cat" "$build/AppleAopAudio.cat"
 
 shasum -a 256 "$build/AppleAopAudio.sys" "$build/AppleAopAudio.inf" \

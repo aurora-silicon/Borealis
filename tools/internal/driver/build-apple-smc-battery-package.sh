@@ -11,7 +11,7 @@
 # originally tools/stage-apple-nvme-windows.sh): the .sys is Authenticode-signed
 # on the host first, then WinPE's makecat hashes the signed binary into the
 # catalog, then the catalog itself is signed
-# (tools/make-apple-smc-battery-catalog-qemu.sh).
+# (tools/catalog.py apple-smc-battery).
 #
 # This script builds and signs only.  It deploys nothing and touches no
 # physical disk.
@@ -110,7 +110,7 @@ sync
 cleanup
 trap - EXIT HUP INT TERM
 
-STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" zsh "$script_dir/make-apple-smc-battery-catalog-qemu.sh"
+AURORA_BUILD_ROOT="$project_dir" python3 "$project_dir/tools/catalog.py" apple-smc-battery
 print "Apple SMC battery signed package ready:"
 print "  $stage/package (AppleSmcBattery, ACPI\\NTAS0053)"
 print "  NOTE: the battery only appears if AppleSmcGpio (ACPI\\NTAS0052) is"

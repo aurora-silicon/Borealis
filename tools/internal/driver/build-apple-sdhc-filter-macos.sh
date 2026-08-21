@@ -12,7 +12,7 @@
 # tools/stage-apple-nvme-windows.sh): the .sys is Authenticode-signed on the
 # host first, then WinPE's makecat hashes the signed binary into the catalog,
 # then the catalog itself is signed
-# (tools/make-apple-sdhc-filter-catalog-qemu.sh).
+# (tools/catalog.py apple-sdhc-filter).
 #
 # This script builds and signs only.  It deploys nothing.
 set -euo pipefail
@@ -130,7 +130,7 @@ sync
 cleanup
 trap - EXIT HUP INT TERM
 
-STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" zsh "$script_dir/make-apple-sdhc-filter-catalog-qemu.sh"
+AURORA_BUILD_ROOT="$project_dir" python3 "$project_dir/tools/catalog.py" apple-sdhc-filter
 
 # THE CATALOG MUST COVER THE BYTES BEING SHIPPED.  A .cat generated against an
 # earlier .sys installs nothing and fails only at pnputil on the target, which

@@ -52,5 +52,5 @@ sync
 cleanup
 trap - EXIT HUP INT TERM
 
-STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" zsh "$script_dir/make-apple-mtp-hid-catalog-qemu.sh"
+AURORA_BUILD_ROOT="$project_dir" python3 "$project_dir/tools/catalog.py" apple-mtp-hid
 print "AppleMtpHid signed package ready: $stage/package"

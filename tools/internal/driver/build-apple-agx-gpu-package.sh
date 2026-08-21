@@ -94,7 +94,7 @@ device=
 trap - EXIT HUP INT TERM
 
 STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" \
-    zsh "$script_dir/make-apple-agx-gpu-catalog-qemu.sh"
+    zsh "$script_dir/tools/catalog.py apple-agx-gpu"
 cp -f "$stage/package/AppleAgxGpu.cat" "$driver_build/AppleAgxGpu.cat"
 (cd "$driver_build" && shasum -a 256 AppleAgxGpu.sys AppleAgxGpu.pdb \
     AppleAgxGpu.inf AppleAgxGpu.cat > SHA256SUMS.txt)

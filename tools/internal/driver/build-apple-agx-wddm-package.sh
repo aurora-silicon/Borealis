@@ -220,7 +220,7 @@ case $catalog_method in
         ;;
     qemu)
         STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" \
-            zsh "$script_dir/make-apple-agx-wddm-catalog-qemu.sh"
+            zsh "$script_dir/tools/catalog.py apple-agx-wddm"
         ;;
 esac
 cp -f "$stage/package/AppleAgxWddm.cat" "$driver_build/AppleAgxWddm.cat"

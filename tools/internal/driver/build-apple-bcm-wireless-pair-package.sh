@@ -24,7 +24,7 @@
 # originally tools/stage-apple-nvme-windows.sh): the .sys files are
 # Authenticode-signed on the host first, then WinPE's makecat hashes the
 # signed binaries into the catalogs, then the catalogs themselves are signed
-# (tools/make-apple-bcm-wireless-pair-catalog-qemu.sh).
+# (tools/catalog.py apple-bcm-wireless-pair).
 set -euo pipefail
 
 script_dir=${0:A:h}
@@ -113,7 +113,7 @@ sync
 cleanup
 trap - EXIT HUP INT TERM
 
-STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" zsh "$script_dir/make-apple-bcm-wireless-pair-catalog-qemu.sh"
+AURORA_BUILD_ROOT="$project_dir" python3 "$project_dir/tools/catalog.py" apple-bcm-wireless-pair
 print "Apple Broadcom wireless pair signed packages ready:"
 print "  $stage/package-wifi (AppleBcmWifi, PCI\\VEN_14E4&DEV_4433/4434)"
 print "  $stage/package-bt (AppleBcmBluetooth, PCI\\VEN_14E4&DEV_5F71/5F72)"

@@ -12,7 +12,7 @@
 # Follows the AppleNvme signing order (tools/stage-apple-nvme-windows.sh):
 # the .sys files are Authenticode-signed on the host first, then WinPE's
 # makecat hashes the signed binaries into the catalogs, then the catalogs
-# themselves are signed (tools/make-apple-smc-gpio-catalog-qemu.sh).
+# themselves are signed (tools/catalog.py apple-smc-gpio).
 set -euo pipefail
 
 script_dir=${0:A:h}
@@ -102,7 +102,7 @@ sync
 cleanup
 trap - EXIT HUP INT TERM
 
-STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" zsh "$script_dir/make-apple-smc-gpio-catalog-qemu.sh"
+AURORA_BUILD_ROOT="$project_dir" python3 "$project_dir/tools/catalog.py" apple-smc-gpio
 print "Apple SMC GPIO chain signed packages ready:"
 print "  $stage/package (AppleSmcGpio, ACPI\\NTAS0052)"
 print "  $stage/package-smc (AppleSmc, ACPI\\NTAS0032)"

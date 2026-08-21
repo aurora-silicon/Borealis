@@ -1,0 +1,188 @@
+{
+  "apple-agx-gpu": {
+    "catalogs": [
+      "AppleAgxGpu.cat"
+    ],
+    "sign_names": {
+      "AppleAgxGpu.cat": "Aurora Silicon apple-agx-gpu catalog"
+    },
+    "stage": "build/apple-agx-gpu-stage",
+    "stage_image": "build/apple-agx-gpu-stage.dmg",
+    "tag": "NTASI-APPLE-AGX-GPU-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-agx-gpu-package.sh"
+  },
+  "apple-agx-wddm": {
+    "catalogs": [
+      "AppleAgxWddm.cat"
+    ],
+    "sign_names": {
+      "AppleAgxWddm.cat": "Aurora Silicon apple-agx-wddm catalog"
+    },
+    "stage": "build/apple-agx-wddm-stage",
+    "stage_image": "build/apple-agx-wddm-stage.dmg",
+    "tag": "NTASI-APPLE-AGX-WDDM-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-agx-wddm-package.sh"
+  },
+  "apple-aop-audio": {
+    "catalogs": [
+      "AppleAopAudio.cat"
+    ],
+    "sign_names": {
+      "AppleAopAudio.cat": "Aurora Silicon apple-aop-audio catalog"
+    },
+    "stage": "build/apple-aop-audio-stage",
+    "stage_image": "build/apple-aop-audio-stage.dmg",
+    "tag": "NTASI-APPLE-AOP-AUDIO-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-aop-audio-package.sh"
+  },
+  "apple-bcm-wireless-pair": {
+    "catalogs": [
+      "AppleBcmBluetooth.cat",
+      "AppleBcmWifi.cat"
+    ],
+    "sign_names": {
+      "AppleBcmBluetooth.cat": "Aurora Silicon Apple Broadcom Bluetooth catalog",
+      "AppleBcmWifi.cat": "Aurora Silicon Apple Broadcom Wi-Fi catalog"
+    },
+    "stage": "build/apple-bcm-wireless-pair-stage",
+    "stage_image": "build/apple-bcm-wireless-pair-stage.dmg",
+    "tag": "NTASI-APPLE-BCM-WIRELESS-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-bcm-wireless-pair-package.sh"
+  },
+  "apple-dart": {
+    "catalogs": [
+      "AppleDart.cat"
+    ],
+    "sign_names": {
+      "AppleDart.cat": "Aurora Silicon Apple T6020 DART IOMMU catalog"
+    },
+    "stage": "build/apple-dart-stage",
+    "stage_image": "build/apple-dart-stage.dmg",
+    "tag": "NTASI-APPLE-DART-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-dart-package.sh"
+  },
+  "apple-display": {
+    "catalogs": [
+      "AppleDisplay.cat"
+    ],
+    "sign_names": {
+      "AppleDisplay.cat": "Aurora Silicon Apple display catalog"
+    },
+    "stage": "build/apple-display-stage",
+    "stage_image": "build/apple-display-stage.dmg",
+    "tag": "NTASI-APPLE-DISPLAY-STAGE.TAG",
+    "timeout_seconds": 300,
+    "verify": "tools/internal/driver/verify-apple-display-package.sh"
+  },
+  "apple-kbd-backlight": {
+    "catalogs": [
+      "AppleKbdBacklight.cat"
+    ],
+    "sign_names": {
+      "AppleKbdBacklight.cat": "Aurora Silicon Apple keyboard backlight catalog"
+    },
+    "stage": "build/apple-kbd-backlight-stage",
+    "stage_image": "build/apple-kbd-backlight-stage.dmg",
+    "tag": "NTASI-APPLE-KBD-BACKLIGHT-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-kbd-backlight-package.sh"
+  },
+  "apple-mtp-hid": {
+    "catalogs": [
+      "AppleMtpHid.cat"
+    ],
+    "sign_names": {
+      "AppleMtpHid.cat": "Aurora Silicon Apple MTP DockChannel HID catalog"
+    },
+    "stage": "build/apple-mtp-hid-stage",
+    "stage_image": "build/apple-mtp-hid-stage.dmg",
+    "tag": "NTASI-APPLE-MTP-HID-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-mtp-hid-package.py"
+  },
+  "apple-nvme-internal": {
+    "catalogs": [
+      "AppleNvme.cat"
+    ],
+    "sign_names": {
+      "AppleNvme.cat": "Aurora Silicon Apple ANS NVMe internal-boot catalog"
+    },
+    "stage": "build/apple-nvme-stage",
+    "stage_image": "build/apple-nvme-stage.dmg",
+    "tag": "NTASI-APPLE-NVME-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-nvme-package.sh"
+  },
+  "apple-sdhc-filter": {
+    "catalogs": [
+      "AppleSdhc.cat"
+    ],
+    "sign_names": {
+      "AppleSdhc.cat": "Aurora Silicon Apple SD host controller filter catalog"
+    },
+    "stage": "build/apple-sdhc-filter-stage",
+    "stage_image": "build/apple-sdhc-filter-stage.dmg",
+    "tag": "NTASI-APPLE-SDHC-FILTER-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-sdhc-filter-package.sh"
+  },
+  "apple-sdhost": {
+    "catalogs": [
+      "AppleSdHost.cat"
+    ],
+    "sign_names": {
+      "AppleSdHost.cat": "Aurora Silicon Apple SD host controller miniport catalog"
+    },
+    "stage": "build/apple-sdhost-stage",
+    "stage_image": "build/apple-sdhost-stage.dmg",
+    "tag": "NTASI-APPLE-SDHOST-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": null
+  },
+  "apple-serial": {
+    "catalogs": [
+      "AppleSerial.cat"
+    ],
+    "sign_names": {
+      "AppleSerial.cat": "Aurora Silicon Apple Silicon debug UART serial catalog"
+    },
+    "stage": "build/apple-serial-stage",
+    "stage_image": "build/apple-serial-stage.dmg",
+    "tag": "NTASI-APPLE-SERIAL-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-serial-package.sh"
+  },
+  "apple-smc-battery": {
+    "catalogs": [
+      "AppleSmcBattery.cat"
+    ],
+    "sign_names": {
+      "AppleSmcBattery.cat": "Aurora Silicon Apple SMC battery catalog"
+    },
+    "stage": "build/apple-smc-battery-stage",
+    "stage_image": "build/apple-smc-battery-stage.dmg",
+    "tag": "NTASI-APPLE-SMC-BATTERY-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-smc-battery-package.sh"
+  },
+  "apple-smc-gpio": {
+    "catalogs": [
+      "AppleSmc.cat",
+      "AppleSmcGpio.cat"
+    ],
+    "sign_names": {
+      "AppleSmc.cat": "Aurora Silicon Apple SMC diagnostic catalog",
+      "AppleSmcGpio.cat": "Aurora Silicon Apple SMC GPIO catalog"
+    },
+    "stage": "build/apple-smc-gpio-stage",
+    "stage_image": "build/apple-smc-gpio-stage.dmg",
+    "tag": "NTASI-APPLE-SMC-GPIO-STAGE.TAG",
+    "timeout_seconds": 240,
+    "verify": "tools/internal/driver/verify-apple-smc-gpio-package.sh"
+  }
+}
