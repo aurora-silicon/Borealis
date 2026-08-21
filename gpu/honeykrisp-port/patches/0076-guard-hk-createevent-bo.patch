@@ -9,7 +9,7 @@ event->bo->va, immediately after the call).
 ---
 --- a/src/asahi/vulkan/hk_event.c
 +++ b/src/asahi/vulkan/hk_event.c
-@@ -30,10 +30,20 @@
+@@ -30,9 +30,19 @@
      *
      * XXX
      */
@@ -31,5 +31,5 @@ event->bo->va, immediately after the call).
 +   }
 +   event->status = agx_bo_map(event->bo);
 +   event->addr = event->bo->va->addr;
-
+ 
     *event->status = VK_EVENT_RESET;
