@@ -172,3 +172,32 @@ supersedes its implementation.
   `build/gputriage/probe693-exit.txt`,
   `build/gputriage/probe693-triton.log`, and
   `build/gputriage/probe693-honeykrisp-va.log`.
+
+## 0.1.694 — rejected: depth parent/target fixed; read-only view over-advertised
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem294.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `178a9c89-48d9-4ac9-8710-73ef3376911e`
+- KMD SHA-256: `524FADDF013EE0490DDB6CCB8C41AC5F247E4ECB13D918C0F2CB54D3D86B5A6F`
+- Triton SHA-256: `0F45CBE9982F2500E54D1609D01DC038F6AD9CC079593593CC88D3BBB7371D77`
+- Honeykrisp SHA-256:
+  `9967C29903C2193F9C230C18FBB613505F799C1B45CD681689377BCE844B94AF`
+- Deployment precondition: 0.1.693 stopped successfully through the production
+  devnode path, DWM remained responsive, and 0.1.694 installed without a
+  no-GPU intermediate boot. The subsequent cold boot loaded 0.1.694 directly.
+- Test: one interactive format probe exited normally with
+  `DXGI_ERROR_DRIVER_INTERNAL_ERROR` (`0x887a0020`); no timeout or manual
+  termination was needed.
+- Proven correction: formats 19 (`R32G8X24_TYPELESS`) and 20
+  (`D32_FLOAT_S8X24_UINT`) both returned DDI support `0x00004019`. Windows
+  advanced through both, closing the 0.1.693 parent/typed-depth split.
+- Remaining failure: format 21 (`R32_FLOAT_X8X24_TYPELESS`) also returned
+  `0x00004019`, and Windows destroyed the device immediately after that query.
+  The live boundary therefore requires MSAA consistency on the resource parent
+  and typed depth target while excluding the read-only depth/stencil view
+  spellings. No resource, submission, presentation, CDD, or display operation
+  was reached.
+- Preserved host evidence: `build/gputriage/probe694-output.txt`,
+  `build/gputriage/probe694-exit.txt`, and
+  `build/gputriage/probe694-triton.log`.

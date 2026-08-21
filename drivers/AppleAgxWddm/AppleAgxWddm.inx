@@ -1822,7 +1822,9 @@ Provider    = %ProviderString%
 ; no-op timeline signal zero. This restores bounded vkQueueWaitIdle teardown.
 ; 0.1.693 keeps the exact nested MSAA promise on a typeless colour resource so
 ; Windows sees the same capability on the parent and its first typed child.
-DriverVer   = 08/21/2026,0.1.693.0
+; 0.1.694 applies the same exact-host rule to every spelling of the four depth
+; resource cast sets instead of adding the DDI promise only to the typed DSV.
+DriverVer   = 08/21/2026,0.1.694.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

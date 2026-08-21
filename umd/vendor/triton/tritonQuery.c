@@ -183,13 +183,29 @@ static BOOL tritonFormatIsIntegerRenderTarget(DXGI_FORMAT f)
     }
 }
 
-static BOOL tritonFormatIsTypedDepthTarget(DXGI_FORMAT f)
+static BOOL tritonFormatIsDepthResourceMember(DXGI_FORMAT f)
 {
     switch (f) {
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_R32_TYPELESS:
     case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
     case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:
     case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
         return TRUE;
     default:
         return FALSE;
@@ -351,16 +367,21 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
      * stripping only the parent's DDI MSAA bit makes the first positive child
      * quality result fail the whole device with 0x887a0020. Depth remains
      * narrower because the public D3D support bits describe a castable depth
-     * resource family rather than a DDI colour render target: admit only the
-     * four exact typed depth targets. The bundled backend contract includes
-     * 4x, so its local 4x answer is also the existence gate for the DDI bit. */
-    const BOOL typedDepthTarget =
-        tritonFormatIsTypedDepthTarget(Format) &&
+     * resource family rather than a DDI colour render target. Windows applies
+     * the multisample promise to the cast resource family during WDDM2 device
+     * finalization, so preserve it for each spelling that belongs to one of
+     * the four depth-resource cast sets when the nested answer itself carries
+     * DEPTH_STENCIL + MSRT. This is still exact-host propagation: it neither
+     * scans siblings nor lifts a capability absent from this format's nested
+     * answer. The bundled backend contract includes 4x, so its local 4x answer
+     * is also the existence gate for the DDI bit. */
+    const BOOL depthResource =
+        tritonFormatIsDepthResourceMember(Format) &&
         (s1 & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL) != 0;
     const BOOL colorTarget =
         (*pOut & D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET) != 0;
     if ((s1 & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) != 0 &&
-        (colorTarget || typedDepthTarget) &&
+        (colorTarget || depthResource) &&
         tritonMsaaQuality(4u) > 0u)
         *pOut |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
     else

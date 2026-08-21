@@ -40,18 +40,34 @@ assert "SampleCount == 1u || SampleCount == 2u || SampleCount == 4u" in quality
 assert "CheckFormatSupport" not in quality
 
 assert "s1 & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET" in format_support
-assert "tritonFormatIsTypedDepthTarget(Format)" in format_support
+assert "tritonFormatIsDepthResourceMember(Format)" in format_support
 assert "tritonFormatIsTypelessParent" not in SOURCE
 assert "const BOOL colorTarget" in format_support
-assert "colorTarget || typedDepthTarget" in format_support
+assert "colorTarget || depthResource" in format_support
 assert "s1 & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL" in format_support
-for typed_depth in (
+for depth_member in (
+    "DXGI_FORMAT_R32G8X24_TYPELESS",
     "DXGI_FORMAT_D32_FLOAT_S8X24_UINT",
+    "DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS",
+    "DXGI_FORMAT_X32_TYPELESS_G8X24_UINT",
+    "DXGI_FORMAT_R32_TYPELESS",
     "DXGI_FORMAT_D32_FLOAT",
+    "DXGI_FORMAT_R32_FLOAT",
+    "DXGI_FORMAT_R32_UINT",
+    "DXGI_FORMAT_R32_SINT",
+    "DXGI_FORMAT_R24G8_TYPELESS",
     "DXGI_FORMAT_D24_UNORM_S8_UINT",
+    "DXGI_FORMAT_R24_UNORM_X8_TYPELESS",
+    "DXGI_FORMAT_X24_TYPELESS_G8_UINT",
+    "DXGI_FORMAT_R16_TYPELESS",
+    "DXGI_FORMAT_R16_FLOAT",
     "DXGI_FORMAT_D16_UNORM",
+    "DXGI_FORMAT_R16_UNORM",
+    "DXGI_FORMAT_R16_UINT",
+    "DXGI_FORMAT_R16_SNORM",
+    "DXGI_FORMAT_R16_SINT",
 ):
-    assert typed_depth in SOURCE
+    assert depth_member in SOURCE
 assert "tritonMsaaQuality(4u) > 0u" in format_support
 assert "D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED" in format_support
 for optional_format in (
@@ -120,8 +136,8 @@ assert [quality_model(n) for n in (0, 1, 2, 3, 4, 8, 16, 32)] == [
 ]
 
 
-def ddi_msaa_model(host_msaa: bool, ddi_rt: bool, typed_depth: bool) -> bool:
-    return host_msaa and (ddi_rt or typed_depth) and quality_model(4) > 0
+def ddi_msaa_model(host_msaa: bool, ddi_rt: bool, depth_resource: bool) -> bool:
+    return host_msaa and (ddi_rt or depth_resource) and quality_model(4) > 0
 
 
 # The first colour cast family must not split merely because its resource
@@ -130,6 +146,10 @@ def ddi_msaa_model(host_msaa: bool, ddi_rt: bool, typed_depth: bool) -> bool:
 # a DDI colour-target bit nor an exact typed-depth classification.
 assert ddi_msaa_model(True, True, False)  # fmt 1 typeless colour parent
 assert ddi_msaa_model(True, True, False)  # fmt 2 typed FLOAT child
-assert not ddi_msaa_model(True, False, False)  # depth SRV/read-only view
+assert ddi_msaa_model(True, False, True)  # fmt 19 depth-resource parent
+assert ddi_msaa_model(True, False, True)  # fmt 20 typed DSV
+assert ddi_msaa_model(True, False, True)  # fmt 21 depth SRV spelling
+assert ddi_msaa_model(True, False, True)  # fmt 22 stencil SRV spelling
+assert not ddi_msaa_model(False, False, True)  # no fabricated host promise
 
 print("triton exact-format MSAA contract: PASS")
