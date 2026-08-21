@@ -50,18 +50,23 @@ def main() -> int:
     want, have = pinned(), run()
     fixed = sorted(want - have)
     broken = sorted(have - want)
+    # One-directional on purpose. A pinned test that starts passing must not
+    # break the build: at least one of these
+    # (test_boot_environment_contract.EnvironmentContractTests) errors only
+    # under discovery and passes when run alone, so which environment sees it
+    # varies. Newly broken is the thing worth blocking on.
     if fixed:
-        print("\nThese now pass. Remove them from tests/KNOWN_FAILURES.txt:")
-        for t in fixed:
-            print(f"  {t}")
+        print("\nThese now pass. Unpin them in tests/KNOWN_FAILURES.txt:")
+        for name in fixed:
+            print(f"  {name}")
     if broken:
         print("\nThese are newly failing:", file=sys.stderr)
-        for t in broken:
-            print(f"  {t}", file=sys.stderr)
-    if not fixed and not broken:
+        for name in broken:
+            print(f"  {name}", file=sys.stderr)
+        return 1
+    if not fixed:
         print(f"failing set matches the {len(want)} pinned; nothing new is broken")
-        return 0
-    return 1
+    return 0
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -17,6 +18,13 @@ BUILD_SCRIPT = (
     REPO_ROOT / "tools" / "internal" / "driver" /
     "build-aurora-usb-bot-package-macos.sh"
 )
+
+# The script under test is #!/bin/zsh. On a host without zsh, subprocess raises
+# FileNotFoundError for the missing interpreter rather than for the script, so
+# say what is actually missing. The macOS CI leg has zsh and runs these.
+ZSH = shutil.which("zsh")
+requires_zsh = unittest.skipIf(
+    ZSH is None, "build-aurora-usb-bot-package-macos.sh needs zsh")
 SPEC = importlib.util.spec_from_file_location(
     "aurora_usb_bot_package_gate", DRIVER_ROOT / "validate-package.py"
 )
@@ -54,6 +62,7 @@ def bot_configuration() -> bytes:
     return header + interface + endpoint_out + endpoint_in
 
 
+@requires_zsh
 class PackageTests(unittest.TestCase):
     def test_template_is_exact_id_and_has_no_protocol_claim(self) -> None:
         text = (DRIVER_ROOT / "AuroraUsbBot.inx").read_text(encoding="utf-8")
