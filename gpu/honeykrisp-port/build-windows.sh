@@ -93,7 +93,7 @@ case $winsys in
             build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
         else
             out_component=honeykrisp-d3dkmt-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0089"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0090"
             build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
@@ -521,6 +521,11 @@ if [[ $winsys == d3dkmt ]]; then
     # no-op and deadlocks vkQueueWaitIdle on the following epoch-one wait.
     (cd "$scratch" && git apply \
         "$port/patches/0089-signal-binary-empty-submit-output.patch")
+    # Cached WDDM allocations now have elastic system-memory backing. Restore
+    # the normal Windows UMA heap/budget and stop counting the protected
+    # noncached scanout carveout as general Vulkan capacity.
+    (cd "$scratch" && git apply \
+        "$port/patches/0090-restore-dynamic-UMA-memory-budget.patch")
 fi
 
 # Triton answers the bundled backend's MSAA sample-count mask locally while

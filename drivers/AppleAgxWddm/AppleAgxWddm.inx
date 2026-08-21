@@ -1836,7 +1836,10 @@ Provider    = %ProviderString%
 ; Live swap-chain surfaces remain cached and allocation-free.
 ; 0.1.699 serializes cached-elastic fallback publication with queue allocation
 ; and deferred display retirement, closing the live 0x139 LIST_ENTRY race.
-DriverVer   = 08/21/2026,0.1.699.0
+; 0.1.700 restores Honeykrisp's normal UMA heap and live Windows memory budget.
+; Cached KMD allocations are elastic system memory; the protected noncached
+; scanout reserve is no longer misreported as a 640 MiB general heap ceiling.
+DriverVer   = 08/21/2026,0.1.700.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

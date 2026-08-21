@@ -40,7 +40,7 @@ require(PATCH.count("dev->vk.sync->transfer") == 0,
 p84 = BUILD.index("0084-fix-empty-submit-sync-transfer.patch")
 p85 = BUILD.index("0085-complete-signal-only-empty-submit-on-cpu.patch")
 require(p84 < p85, "0085 is not applied after the general transfer fix")
-require("0030 through 0089" in BUILD, "shipping manifest omits 0085-0089")
+require("0030 through 0090" in BUILD, "shipping manifest omits 0085-0090")
 
 
 def submit(wait_result: int, signal_results: list[int]) -> tuple[str, int]:

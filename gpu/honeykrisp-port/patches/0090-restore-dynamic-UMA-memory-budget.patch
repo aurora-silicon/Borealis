@@ -1,0 +1,139 @@
+From: Aurora Silicon <aurora@nstudio.io>
+Subject: [PATCH] restore dynamic UMA heap and memory budget on Windows
+
+The Windows port used to back every allocation from a fixed 1 GiB AGBP
+carveout, so patches 0074/0075 deliberately constrained Honeykrisp to a
+measured 640 MiB process heap and clamped VK_EXT_memory_budget to the
+remaining carveout pages.  That allocator model no longer exists: cached
+allocations spill into chunked system-memory backing, while the noncached
+AGBP tail is a separate KMD-enforced direct-scanout constraint.
+
+Keeping the old policy now makes Honeykrisp reject allocations before the KMD
+is called.  Live 0.1.699 captured DWM dying with STATUS_FATAL_MEMORY_EXHAUSTION
+while Windows had over 10 GiB available, KMD reported no allocation failure,
+and deferred scanout retirement had just returned thousands of pages.
+
+Restore Mesa's normal UMA policy: size the heap from physical system memory,
+retain an explicit HK_SYSMEM override, and derive the advertised budget from
+live Windows available memory with Mesa's 90% anti-thrashing reserve.  Do not
+count the protected noncached scanout carveout as ordinary Vulkan capacity.
+
+---
+diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -1221,30 +1221,9 @@ hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
+    if (pdev->sysmem)
+       return pdev->sysmem;
+-
++
+-#ifdef _WIN32
+-   /* Aurora/D3DKMT: the heap is the AppleAgxWddm AGBP carveout, not a share of
+-    * system RAM.  os_get_gpu_heap_size() reports ~6867 MiB here against a
+-    * carveout of exactly 1 GiB, so a client budgets against memory that does
+-    * not exist, over-commits, and is refused.
+-    *
+-    * 640 MiB is measured, not arbitrary.  The carveout also backs the driver's
+-    * own allocations and the display primaries, and at 896 MiB the KMD refused
+-    * before the client's own eviction engaged: DWM took
+-    * D3DERR_OUTOFVIDEOMEMORY mid-swapchain, tore it down and rebuilt forever
+-    * (18+ rebuilds, 74 buffers, ~900 MB held, black screen). At 640 MiB the
+-    * client evicts first -- zero OOM, the rebuild loop stops, the compositor
+-    * stays up.
+-    *
+-    * Assign, do not merely return: hk_get_sysmem_heap_available() computes
+-    * pdev->sysmem - total_used, and a zero sysmem underflows there.  HK_SYSMEM
+-    * still overrides this; it is applied before this function runs. */
+-   pdev->sysmem = 640ull * 1024ull * 1024ull;
+-   return pdev->sysmem;
+-#else
+    struct hk_instance *instance = hk_physical_device_instance(pdev);
+    return os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
+                                &instance->drirc.misc.heap_memory_percent);
+-#endif
+ }
+-
++
+ static uint64_t
+@@ -1716,24 +1695,6 @@ hk_GetPhysicalDeviceMemoryProperties2(
+-
++
+             /* Set the budget at 90% to avoid thrashing. */
+             float percent = 0.9f;
+-#ifdef _WIN32
+-            /* Aurora: report the FULL heap on Windows.
+-             *
+-             * The 10% reserve is a heuristic for a heap shared with the OS.
+-             * Here the heap is hk's own per-process number (pdev->sysmem /
+-             * HK_SYSMEM) over a KMD-arbitrated AGBP carveout, so the reserve
+-             * buys nothing and costs the one allocation that must not fail:
+-             * DXVK gates every allocation on "allocationSize +
+-             * heapAllocated > heapBudget" and refuses WITHOUT calling
+-             * vkAllocateMemory.  Measured with a stable DWM at a 640 MiB
+-             * heap: Allocated 614, Used 606 (real working set, only 8 MiB
+-             * of idle cache), budget 576 -- so the 23 MiB scanout primary
+-             * was refused by DXVK itself even though 614 + 23 = 637 fits
+-             * the heap and the pool still had 352 MiB free.  The KMD
+-             * remains the real arbiter and still refuses when the pool is
+-             * genuinely out. */
+-            percent = 1.0f;
+-#endif
+-
++
+             uint64_t budget;
+             if (sysmem_budget) {
+@@ -1747,48 +1707,10 @@ hk_GetPhysicalDeviceMemoryProperties2(
+                   &pdev->vk, percent, heap->size, used);
+             }
+-
+-#ifdef _WIN32
+-            {
+-               /* Aurora: clamp to what the shared AGBP carveout can ACTUALLY
+-                * still back.  heap->size is hk's own per-process number, so
+-                * on its own it is either too small (the compositor's scanout
+-                * primary is refused) or too large (DXVK's chunk cache grows
+-                * into the pool until the SECOND full-screen primary cannot be
+-                * backed -- measured leased 59839/65536, DWM's 2nd 3024x1964
+-                * create failing E_INVALIDARG, device torn down, no presents).
+-                * Reporting used + real-free makes VK_EXT_memory_budget mean
+-                * something: DXVK trims its cache as the pool fills instead of
+-                * discovering exhaustion by failing an allocation it needs. */
+-               extern uint64_t agx_d3dkmt_pool_free_bytes(struct agx_device *dev);
+-               /* ON by default; HK_POOL_BUDGET=0 opts out for A/B.
+-                * The 0.1.439 bisect cleared this of causing the 0.1.438
+-                * device-creation failure (clamp OFF and clamp ON booted
+-                * equally clean); that boot had merely inherited a 91%-full
+-                * pool, which is what the floor below now prevents. */
+-               const char *pool_budget_env = getenv("HK_POOL_BUDGET");
+-               uint64_t pool_free =
+-                  (pool_budget_env != NULL && pool_budget_env[0] == '0')
+-                     ? 0u
+-                     : agx_d3dkmt_pool_free_bytes(&pdev->dev);
+-               if (pool_free != 0u) {
+-                  uint64_t reachable = used + pool_free;
+-                  if (reachable < budget)
+-                     budget = reachable;
+-                  /* FLOOR. Without one this clamp is self-reinforcing: if the
+-                   * carveout is already full (a dying process still holding
+-                   * it, say) the reported budget collapses toward zero, no
+-                   * client can create a device, nothing is ever released, and
+-                   * the pool stays full. Measured once as exactly that -- DWM
+-                   * unable to create a graphics device (0x889800b0) on a boot
+-                   * that inherited a 91%-full pool. Never report less than
+-                   * enough for a compositor to get started; the KMD still
+-                   * refuses individual allocations if the pool really is out. */
+-                  const uint64_t floor_bytes = 128ull * 1024ull * 1024ull;
+-                  uint64_t floor = MIN2(floor_bytes, heap->size);
+-                  if (budget < floor)
+-                     budget = floor;
+-               }
+-            }
+-#endif
++            /* VK_EXT_memory_budget requires every advertised heap budget to
++             * be nonzero. GlobalMemoryStatusEx is expected to succeed, but a
++             * transient query failure or sub-MiB result must not violate the
++             * extension contract. This is a conformance floor, not a capacity
++             * policy; allocation still goes through the KMD. */
++            budget = MAX2(budget, MIN2(heap->size, 1ull << 20));
+             p->heapBudget[i] = budget;
+          }
