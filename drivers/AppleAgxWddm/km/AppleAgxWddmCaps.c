@@ -1046,6 +1046,18 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             submit_perf_writeback_refs, SubmitPerfWritebackRefs);
         AGXW_COPY_PERF_U64(
             submit_perf_writeback_ticks, SubmitPerfWritebackTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_batch_attempts,
+            SubmitPerfWritebackBatchAttempts);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_batch_successes,
+            SubmitPerfWritebackBatchSuccesses);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_batch_refs,
+            SubmitPerfWritebackBatchRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_batch_fallbacks,
+            SubmitPerfWritebackBatchFallbacks);
 #undef AGXW_COPY_PERF_U64
         diagnostics.queue_destroy_live_records =
             (uint32_t)InterlockedCompareExchange(

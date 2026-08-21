@@ -1869,7 +1869,11 @@ Provider    = %ProviderString%
 ; complete allocation runs first, then the existing per-page path handles only
 ; residual, stale, or cache-split pages. No successful byte publication is
 ; deferred past the scheduler fence.
-DriverVer   = 08/21/2026,0.1.708.0
+; 0.1.709 preserves each token's first-seen writeback order beside the physical
+; deduplication hash. Completion batches now follow consecutive allocation page
+; indices instead of assuming physically adjacent backing, and count-only
+; attempt/success/reference/fallback totals prove the path on hardware.
+DriverVer   = 08/21/2026,0.1.709.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -1924,7 +1928,7 @@ HKR,,UserModeDListDriverName
 ; MEASURED 2026-08-19: with full capture the driver walks page tables and copies
 ; 124-192 words PER SUBMISSION, and one windowed triangle managed only 47.8 fps.
 ; Full capture made the otherwise-correct triple-buffered desktop visibly
-; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.708 retains only
+; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.709 retains only
 ; level-1 count/timing totals for the bounded completion-batching A/B.
 HKR,,AgxwDiagnosticsLevel,0x00010001,1
 

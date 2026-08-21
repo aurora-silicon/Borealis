@@ -2946,6 +2946,12 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 SubmitPerfWritebackRefs;
     volatile LONG64 SubmitPerfWritebackTicks;
 
+    /* --- v104 ordered completion-batch proof, at the TAIL --- */
+    volatile LONG64 SubmitPerfWritebackBatchAttempts;
+    volatile LONG64 SubmitPerfWritebackBatchSuccesses;
+    volatile LONG64 SubmitPerfWritebackBatchRefs;
+    volatile LONG64 SubmitPerfWritebackBatchFallbacks;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3050,8 +3056,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x57f70 for diagnostics-v101 strict-plan failure VA;
  * -> 0x58070 for diagnostics-v102 per-primary completion evidence;
  * -> 0x58078 for the display-retirement one-shot and alignment pad;
- * -> 0x58120 for the v103 count-only UMA handoff census. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58120u,
+ * -> 0x58120 for the v103 count-only UMA handoff census;
+ * -> 0x58140 for the v104 ordered completion-batch proof. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58140u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

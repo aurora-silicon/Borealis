@@ -716,6 +716,15 @@ paging_diagnostics:
                    diagnostics.submit_perf_writeback_calls,
                    diagnostics.submit_perf_writeback_refs,
                    diagnostics.submit_perf_writeback_ticks);
+            if (diagnostics.version >= 104u) {
+                printf("SUBMIT_PERF_WRITE_BATCH attempts=%" PRIu64
+                       " successes=%" PRIu64 " refs=%" PRIu64
+                       " fallbacks=%" PRIu64 "\n",
+                       diagnostics.submit_perf_writeback_batch_attempts,
+                       diagnostics.submit_perf_writeback_batch_successes,
+                       diagnostics.submit_perf_writeback_batch_refs,
+                       diagnostics.submit_perf_writeback_batch_fallbacks);
+            }
         }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32

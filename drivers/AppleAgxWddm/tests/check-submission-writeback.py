@@ -278,15 +278,39 @@ require(
     "AgxwCopyAllocationShadowReferenceRunForCpuLocked(" in batch_queue
     and "AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(" in batch_queue
     and "AGXW_COMPLETION_BATCH_REFERENCES = 64u" in batch_queue
-    and "next->PageIndex != current->PageIndex + run_count" in batch_queue,
+    and "WritebackOrderPhysical" in batch_queue
+    and "next->PageIndex != current->PageIndex + 1u" in batch_queue
+    and "SubmitPerfWritebackBatchSuccesses" in batch_queue
+    and "return STATUS_NOT_SUPPORTED;" in batch_queue,
     "writeback run builder no longer preserves ordered allocation identity",
+)
+grow = QUEUE[
+    QUEUE.index("static NTSTATUS AgxwQueueSubmitWritebackGrowLocked(") :
+    QUEUE.index("static VOID AgxwQueueSubmitWritebackReleaseLocked(")
+]
+retain_write = QUEUE[
+    QUEUE.index("NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(") :
+    QUEUE.index("BOOLEAN AgxwQueueSubmitBackingHasWritebackLocked(")
+]
+release_write = QUEUE[
+    QUEUE.index("static VOID AgxwQueueSubmitWritebackReleaseLocked(") :
+    QUEUE.index("NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(")
+]
+require(
+    "WritebackOrderPhysical" in grow
+    and "WritebackCount * sizeof(*order)" in grow
+    and "WritebackOrderPhysical[Backing->WritebackCount]" in retain_write
+    and "reference.PhysicalAddress" in retain_write
+    and "WritebackOrderPhysical = NULL" in release_write,
+    "ordered writeback sidecar is not grown, appended, and released with hash ownership",
 )
 require(
     "Succeeded ?" in finalize_token
     and "AgxwCopyAllocationShadowReferenceForCpuLocked(" in finalize_token
     and "AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(" in finalize_token
     and "AgxwQueueSubmitWritebackBatchFromStartLocked(" in finalize_token
-    and "previous->PageIndex + 1u == reference->PageIndex" in finalize_token
+    and "backing->WritebackOrderPhysical[index]" in finalize_token
+    and "if (status == STATUS_NOT_SUPPORTED)" in finalize_token
     and finalize_token.index(
         "if (Succeeded && !AgxwDiagnosticsCaptureEnabled(Adapter))"
     ) < finalize_token.index(
@@ -324,6 +348,30 @@ require(
 require(
     "drm_asahi_attachment is explicitly the shader write set" in SUBMIT,
     "Asahi attachment output semantics are no longer documented at retention",
+)
+
+# Model the hardware-proven 0.1.708 failure: allocation pages are consecutive
+# while their private backing PFNs are fragmented. Physical-key adjacency forms
+# no run; preserved retain order forms one complete run without changing the
+# hash's exact deduplication authority.
+ordered_refs = [
+    {"allocation": 7, "page": page, "physical": physical}
+    for page, physical in enumerate((0x90000, 0x12000, 0x7A000, 0x31000))
+]
+physical_hash = {ref["physical"]: ref for ref in ordered_refs}
+physical_runs = sum(
+    1
+    for ref in ordered_refs
+    if ref["physical"] + 0x4000 in physical_hash
+)
+ordered_run = all(
+    ordered_refs[index + 1]["allocation"] == ordered_refs[index]["allocation"]
+    and ordered_refs[index + 1]["page"] == ordered_refs[index]["page"] + 1
+    for index in range(len(ordered_refs) - 1)
+)
+require(
+    physical_runs == 0 and ordered_run,
+    "fragmented physical keys do not prove the ordered allocation-page batch",
 )
 
 print("submission-writeback: OK (exact token ownership + pre-fence copyout)")
