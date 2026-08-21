@@ -1776,7 +1776,12 @@ Provider    = %ProviderString%
 ; entering the former per-row mapping path. Diagnostics remain 2 for this
 ; bounded correctness gate; CDD must hand back to direct presentation rather
 ; than become the steady-state desktop path.
-DriverVer   = 08/21/2026,0.1.676.0
+; 0.1.677 adds the measured 81x84 transition shape without relaxing those
+; bounds: one pre-reserved destination mapping covers the strided dirty
+; rectangle, source alias spans are preflight-capped at 128, noncached pages
+; skip global cache rendezvous, and the same 50 ms deadline is checked between
+; rows. No allocation or per-row destination map occurs in the copy path.
+DriverVer   = 08/21/2026,0.1.677.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

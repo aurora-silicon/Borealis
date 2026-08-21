@@ -169,6 +169,12 @@ require("AGXW_CDD_COPY_MAX_ROW_MAPS" in
         "agxw_cdd_row_map_count_add(" in execute and
         "status = STATUS_NOT_SUPPORTED;" in execute,
         "non-congruent CDD work is not preflight-bounded before mutation")
+require("AgxwCddCopyFallbackRectFromGpuVaLocked(" in MEMORY and
+        "agxw_cdd_rect_plan(" in MEMORY and
+        "destination fallback\n     * mapped once across the bounding span" in execute and
+        execute.index("AgxwCddCopyFallbackRectFromGpuVaLocked(") <
+            execute.index("agxw_cdd_row_map_count_add("),
+        "GPU-VA dirty rectangles do not batch the destination before rows")
 linear_helper = MEMORY[
     MEMORY.index("static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(") :
     MEMORY.index("static NTSTATUS AgxwCddFillFallbackRowLocked(")

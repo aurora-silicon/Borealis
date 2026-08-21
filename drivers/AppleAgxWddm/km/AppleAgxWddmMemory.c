@@ -7564,6 +7564,209 @@ static BOOLEAN AgxwCddSpanHasContent(const VOID *Bytes, SIZE_T Length)
     return FALSE;
 }
 
+/* Copy one strided GPU-VA dirty rectangle through a single destination batch
+ * mapping.  The live 0.1.676 transition was 81x84 pixels: the old row helper
+ * would map/unmap the destination 84 times (and conservatively estimated 168
+ * total mappings), while the bounding span is only 62 native pages and fits
+ * in the adapter-lifetime batch window.  Map that span once, update only the
+ * row bytes, mirror those exact bytes into the scanout backing, then unmap.
+ *
+ * Source authority remains identical to the proven row/linear paths: the UAT
+ * walk supplies the initial bytes and a nonblank bound VidMm alias overrides
+ * them.  Blank aliases never erase nonblank GPU bytes.  The portable planner
+ * bounds both the destination span and every possible source-alias map before
+ * the first write; a QPC deadline is checked between rows so this transition
+ * cannot recreate an unbounded DeviceLock residency. */
+static NTSTATUS AgxwCddCopyFallbackRectFromGpuVaLocked(
+    PAGXW_ADAPTER Adapter,
+    const struct agxw_dma_copy_source *CopySource,
+    uint64_t SourceVirtualAddress, uint64_t SourceOffset,
+    uint64_t SourcePitch, const AGXW_ALLOCATION *Source,
+    const AGXW_ALLOCATION *Destination, uint64_t DestinationOffset,
+    uint64_t DestinationPitch, SIZE_T RowBytes, UINT RowCount,
+    uint64_t *FailureVa)
+{
+    struct agxw_cdd_rect_plan plan;
+    AGXW_SOURCE_ALIAS_BATCH batch;
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER start;
+    SIZE_T destination_start_index;
+    SIZE_T destination_limit_index;
+    uint64_t source_span_bytes;
+    uint64_t destination_mapped_bytes;
+    BOOLEAN batch_usable = TRUE;
+    SIZE_T run;
+    UINT row;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (Adapter == NULL || CopySource == NULL || Source == NULL ||
+        Destination == NULL || Destination->FallbackRecords == NULL ||
+        SourceVirtualAddress == 0u || RowBytes == 0u || RowCount == 0u ||
+        SourceOffset >= Source->Plan.allocation_size ||
+        DestinationOffset >= Destination->Plan.allocation_size ||
+        agxw_cdd_rect_plan(
+            SourceOffset, SourcePitch, DestinationOffset,
+            DestinationPitch, (uint64_t)RowBytes, (uint32_t)RowCount,
+            &plan) != 0) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    source_span_bytes =
+        (uint64_t)(RowCount - 1u) * SourcePitch + (uint64_t)RowBytes;
+    destination_mapped_bytes =
+        (uint64_t)plan.destination_page_count *
+        NTASI_AGX_BO_UAT_PAGE_SIZE;
+    if (plan.destination_page_base > Destination->Plan.allocation_size ||
+        destination_mapped_bytes >
+            Destination->Plan.allocation_size -
+            plan.destination_page_base) {
+        return STATUS_INVALID_ADDRESS;
+    }
+    if (plan.destination_span_bytes >
+            Destination->Plan.allocation_size - DestinationOffset ||
+        source_span_bytes > Source->Plan.allocation_size - SourceOffset ||
+        SourceVirtualAddress > UINT64_MAX - SourceOffset ||
+        source_span_bytes >
+            UINT64_MAX - (SourceVirtualAddress + SourceOffset)) {
+        return STATUS_INVALID_ADDRESS;
+    }
+
+    destination_start_index = (SIZE_T)(
+        plan.destination_page_base / NTASI_AGX_BO_UAT_PAGE_SIZE);
+    if (destination_start_index > Destination->ShadowPageCount ||
+        (SIZE_T)plan.destination_page_count >
+        Destination->ShadowPageCount - destination_start_index) {
+        return STATUS_INVALID_ADDRESS;
+    }
+    destination_limit_index =
+        destination_start_index + (SIZE_T)plan.destination_page_count;
+    run = AgxwMemorySourceAliasBatchMapLocked(
+        Adapter, Destination->FallbackRecords,
+        destination_start_index, destination_limit_index,
+        &batch, &batch_usable);
+    if (run != (SIZE_T)plan.destination_page_count) {
+        if (run != 0u)
+            AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+        return batch_usable ? STATUS_NOT_SUPPORTED
+                            : STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    start = KeQueryPerformanceCounter(&frequency);
+    if (start.QuadPart < 0 || frequency.QuadPart <= 0) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto unmap;
+    }
+    if (Destination->Plan.cached != 0u) {
+        KeFlushIoBuffers(batch.Alias.Mdl, TRUE, TRUE);
+        KeFlushIoBuffers(batch.BackingMdl, TRUE, TRUE);
+    }
+    KeMemoryBarrier();
+
+    for (row = 0u; row < RowCount; row++) {
+        uint64_t source_row = SourceOffset + (uint64_t)row * SourcePitch;
+        uint64_t destination_row =
+            DestinationOffset + (uint64_t)row * DestinationPitch;
+        SIZE_T destination_relative = (SIZE_T)(
+            destination_row - plan.destination_page_base);
+        PUCHAR destination_bytes =
+            (PUCHAR)batch.Mapping + destination_relative;
+        SIZE_T alias_done = 0u;
+        int copy_result;
+
+        copy_result = agxw_dma_copy_from_gpu(
+            CopySource, SourceVirtualAddress + source_row,
+            destination_bytes, RowBytes, FailureVa);
+        if (copy_result != AGXW_DMA_COPY_OK) {
+            status = STATUS_DEVICE_DATA_ERROR;
+            goto finish;
+        }
+
+        while (alias_done < RowBytes) {
+            uint64_t source_position = source_row + (uint64_t)alias_done;
+            SIZE_T source_index = (SIZE_T)(
+                source_position / NTASI_AGX_BO_UAT_PAGE_SIZE);
+            SIZE_T source_page_offset = (SIZE_T)(
+                source_position & (NTASI_AGX_BO_UAT_PAGE_SIZE - 1u));
+            SIZE_T chunk =
+                (SIZE_T)NTASI_AGX_BO_UAT_PAGE_SIZE - source_page_offset;
+
+            if (chunk > RowBytes - alias_done)
+                chunk = RowBytes - alias_done;
+            if (AgxwCddSourceAliasBound(Source, source_index)) {
+                PAGXW_ALLOCATION_FALLBACK_RECORD source_record =
+                    &Source->FallbackRecords[source_index];
+                PVOID alias_mapping = AgxwMemorySourceAliasMapLocked(
+                    Adapter, &source_record->Alias, 1u);
+                const UCHAR *alias_bytes;
+
+                if (alias_mapping == NULL) {
+                    AgxwCddNoteAliasMapFail(
+                        Adapter, source_index,
+                        AGXW_CDD_ALIAS_SITE_ROWVA_SRCPROBE);
+                    status = STATUS_INSUFFICIENT_RESOURCES;
+                    goto finish;
+                }
+                alias_bytes =
+                    (const UCHAR *)alias_mapping + source_page_offset;
+                if (AgxwCddSpanHasContent(alias_bytes, chunk)) {
+                    RtlCopyMemory(
+                        destination_bytes + alias_done,
+                        alias_bytes, chunk);
+                }
+                AgxwMemorySourceAliasUnmapLocked(
+                    Adapter, &source_record->Alias,
+                    alias_mapping, 1u);
+            }
+            alias_done += chunk;
+        }
+
+        if (AgxwDiagnosticsCountersEnabled(Adapter) &&
+            InterlockedCompareExchange(
+                &Adapter->CddVaCopyPagesCopied, 0, 0) <
+                AGXW_CDD_VA_CONTENT_PROBE_PAGES) {
+            ULONG acc = 0u;
+            SIZE_T scan;
+
+            for (scan = 0u; scan < RowBytes; scan++)
+                acc |= destination_bytes[scan];
+            (VOID)InterlockedOr(&Adapter->CddVaCopyByteOr, (LONG)acc);
+            (VOID)InterlockedIncrement(&Adapter->CddVaCopyPagesCopied);
+            if (acc != 0u) {
+                (VOID)InterlockedIncrement(
+                    &Adapter->CddVaCopyNonZeroPages);
+                (VOID)InterlockedCompareExchange(
+                    &Adapter->CddVaCopyFirstNonZeroOffset,
+                    (LONG)(uint32_t)destination_row, 0);
+            }
+        }
+        RtlCopyMemory(
+            (PUCHAR)batch.BackingCpuAddress + destination_relative,
+            destination_bytes, RowBytes);
+
+        if (row + 1u < RowCount) {
+            LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+
+            if (now.QuadPart < 0 ||
+                agxw_cdd_qpc_budget_expired(
+                    (uint64_t)start.QuadPart, (uint64_t)now.QuadPart,
+                    (uint64_t)frequency.QuadPart,
+                    AGXW_CDD_COPY_LOCK_BUDGET_US) != 0) {
+                status = STATUS_IO_TIMEOUT;
+                goto finish;
+            }
+        }
+    }
+
+finish:
+    if (Destination->Plan.cached != 0u) {
+        KeFlushIoBuffers(batch.Alias.Mdl, FALSE, TRUE);
+        KeFlushIoBuffers(batch.BackingMdl, FALSE, TRUE);
+    }
+    KeMemoryBarrier();
+unmap:
+    AgxwMemorySourceAliasBatchUnmapLocked(&batch);
+    return status;
+}
+
 /* Whole-surface GPU-VA copy into a fallback-backed destination.
  *
  * The per-row entry point costs a destination alias map plus a UAT walk plus a
@@ -8377,6 +8580,42 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
             goto exit;
         trace_stage = AGXW_CDD_EXECUTE_STAGE_COMPLETE;
         goto exit;
+    }
+    /* Strided dirty-rectangle transition: keep the destination fallback
+     * mapped once across the bounding span and update only the requested row
+     * bytes.  STATUS_NOT_SUPPORTED means the portable preflight could not
+     * prove the shape fits the fixed batch/source-map budgets, so the small
+     * generic path below may still accept it; every operational failure is
+     * terminal and never falls back after a partial write. */
+    if (source_va_route && destination_fallback && !ColorFill &&
+        RectCount == 1u) {
+        const RECT *rect = &DestinationRects[0];
+        uint64_t source_row =
+            (uint64_t)((int64_t)rect->top + delta_y);
+        uint64_t source_column =
+            (uint64_t)((int64_t)rect->left + delta_x);
+        uint64_t source_offset =
+            source_row * source_pitch +
+            source_column * sizeof(UINT32);
+        uint64_t destination_offset =
+            (uint64_t)(UINT)rect->top * destination_pitch +
+            (uint64_t)(UINT)rect->left * sizeof(UINT32);
+        SIZE_T row_bytes =
+            (SIZE_T)(rect->right - rect->left) * sizeof(UINT32);
+        UINT row_count = (UINT)(rect->bottom - rect->top);
+
+        status = AgxwCddCopyFallbackRectFromGpuVaLocked(
+            Adapter, CopySource, SourceVirtualAddress,
+            source_offset, source_pitch, source, destination,
+            destination_offset, destination_pitch,
+            row_bytes, row_count, &source_va_failure);
+        if (NT_SUCCESS(status)) {
+            trace_stage = AGXW_CDD_EXECUTE_STAGE_COMPLETE;
+            goto exit;
+        }
+        if (status != STATUS_NOT_SUPPORTED)
+            goto exit;
+        status = STATUS_SUCCESS;
     }
     /* Dirty-rectangle compatibility work remains legal only while its entire
      * map count is small.  This preflight runs before the first write and

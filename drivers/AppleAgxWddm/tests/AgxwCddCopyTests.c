@@ -29,6 +29,7 @@ static void *plan_worker(void *opaque)
 int main(void)
 {
     struct agxw_cdd_linear_plan plan;
+    struct agxw_cdd_rect_plan rect_plan;
     pthread_t threads[THREAD_COUNT];
     uint32_t mappings;
     uint32_t index;
@@ -54,6 +55,26 @@ int main(void)
     assert(agxw_cdd_batch_chunk(AGXW_CDD_COPY_BATCH_BYTES, 31u, 63u) ==
            AGXW_CDD_COPY_BATCH_BYTES - 63u);
     assert(agxw_cdd_batch_chunk(1u, 4096u, 0u) == 0u);
+
+    /* The live 0.1.676 handoff shape: 81x84 pixels at a 3024-pixel
+     * fullscreen pitch.  It previously estimated 168 row mappings and was
+     * rejected.  The strided plan maps its 62-page destination span once and
+     * bounds the remaining source-alias work at 86 spans. */
+    assert(agxw_cdd_rect_plan(
+               0u, 3024u * 4u, 0u, 3024u * 4u,
+               81u * 4u, 84u, &rect_plan) == 0);
+    assert(rect_plan.destination_page_base == 0u);
+    assert(rect_plan.destination_page_count == 62u);
+    assert(rect_plan.source_alias_spans == 86u);
+    assert(rect_plan.destination_span_bytes == 1004292u);
+    assert(agxw_cdd_rect_plan(
+               0u, 3024u * 4u, 0u, 3024u * 4u,
+               3024u * 4u, 1964u, &rect_plan) != 0);
+    assert(agxw_cdd_rect_plan(
+               UINT64_MAX - 8u, 16u, 0u, 16u,
+               16u, 2u, &rect_plan) != 0);
+    assert(agxw_cdd_rect_plan(
+               0u, 16u, 0u, 16u, 32u, 2u, &rect_plan) != 0);
 
     mappings = 0u;
     assert(agxw_cdd_row_map_count_add(16u, 512u, 2u, &mappings) == 0);

@@ -61,6 +61,70 @@ size_t agxw_cdd_batch_chunk(size_t remaining,
     return remaining < limit ? remaining : limit;
 }
 
+int agxw_cdd_rect_plan(uint64_t source_offset, uint64_t source_pitch,
+                       uint64_t destination_offset,
+                       uint64_t destination_pitch,
+                       uint64_t row_bytes, uint32_t row_count,
+                       struct agxw_cdd_rect_plan *plan)
+{
+    const uint64_t page_bytes = AGXW_CDD_COPY_NATIVE_PAGE_BYTES;
+    uint64_t source_tail;
+    uint64_t destination_tail;
+    uint64_t destination_page_offset;
+    uint64_t destination_covered;
+    uint64_t destination_pages;
+    uint64_t source_alias_spans = 0u;
+    uint32_t row;
+
+    if (plan == NULL || row_bytes == 0u || row_count == 0u ||
+        source_pitch < row_bytes || destination_pitch < row_bytes ||
+        page_bytes == 0u || (page_bytes & (page_bytes - 1u)) != 0u)
+        return -1;
+    if ((uint64_t)(row_count - 1u) >
+            (UINT64_MAX - row_bytes) / source_pitch ||
+        (uint64_t)(row_count - 1u) >
+            (UINT64_MAX - row_bytes) / destination_pitch)
+        return -1;
+    source_tail = (uint64_t)(row_count - 1u) * source_pitch + row_bytes;
+    destination_tail =
+        (uint64_t)(row_count - 1u) * destination_pitch + row_bytes;
+    if (source_offset > UINT64_MAX - source_tail ||
+        destination_offset > UINT64_MAX - destination_tail)
+        return -1;
+
+    destination_page_offset = destination_offset & (page_bytes - 1u);
+    if (destination_tail > UINT64_MAX - destination_page_offset)
+        return -1;
+    destination_covered = destination_page_offset + destination_tail;
+    if (destination_covered > UINT64_MAX - (page_bytes - 1u))
+        return -1;
+    destination_pages =
+        (destination_covered + page_bytes - 1u) / page_bytes;
+    if (destination_pages < 2u ||
+        destination_pages > AGXW_CDD_COPY_MAX_NATIVE_PAGES)
+        return -1;
+    plan->destination_page_count = (uint32_t)destination_pages;
+
+    for (row = 0u; row < row_count; row++) {
+        uint64_t row_offset = source_offset + (uint64_t)row * source_pitch;
+        uint64_t page_offset = row_offset & (page_bytes - 1u);
+        uint64_t spans = (page_offset + row_bytes + page_bytes - 1u) /
+                         page_bytes;
+
+        if (source_alias_spans > UINT64_MAX - spans)
+            return -1;
+        source_alias_spans += spans;
+    }
+    if (source_alias_spans > AGXW_CDD_COPY_MAX_ROW_MAPS)
+        return -1;
+
+    plan->destination_page_base =
+        destination_offset & ~(page_bytes - 1u);
+    plan->destination_span_bytes = destination_tail;
+    plan->source_alias_spans = (uint32_t)source_alias_spans;
+    return 0;
+}
+
 int agxw_cdd_row_map_count_add(uint64_t rows, uint64_t bytes_per_row,
                                uint32_t mappings_per_span,
                                uint32_t *mapping_count)
