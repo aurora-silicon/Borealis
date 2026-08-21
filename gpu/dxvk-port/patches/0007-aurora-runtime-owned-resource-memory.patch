@@ -17,20 +17,20 @@ dedicated-allocation path. Honeykrisp consumes the record and creates a WDDM
 resource without promising vkGetMemoryWin32HandleKHR support; consequently
 DXVK never runs initKmtHandles for this internal texture.
 ---
- src/d3d11/d3d11_texture.cpp | 24 ++++++++++++++++++++++--
+ src/d3d11/d3d11_texture.cpp | 25 ++++++++++++++++++++++---
  src/dxvk/dxvk_image.cpp     | 17 +++++++++++++++++
- src/dxvk/dxvk_image.h       |  4 ++++
- 3 files changed, 43 insertions(+), 2 deletions(-)
+ src/dxvk/dxvk_image.h       |  6 +++++-
+ 3 files changed, 44 insertions(+), 4 deletions(-)
 
 diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
 --- a/src/d3d11/d3d11_texture.cpp
 +++ b/src/d3d11/d3d11_texture.cpp
-@@ -9,4 +9,5 @@ namespace dxvk {
-
-  constexpr UINT D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT = 0x40000000u;
+@@ -11,4 +11,4 @@ namespace dxvk {
+   constexpr UINT D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT = 0x40000000u;
 +  constexpr UINT D3D11_RESOURCE_MISC_AURORA_RUNTIME_RESOURCE = 0x20000000u;
-
-  D3D11CommonTexture::D3D11CommonTexture(
+ 
+-  
+   D3D11CommonTexture::D3D11CommonTexture(
 @@ -25,6 +26,9 @@ namespace dxvk {
      const bool forceLinearExport =
        (m_desc.MiscFlags & D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT) != 0;
@@ -111,14 +111,13 @@ diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
 diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
 --- a/src/dxvk/dxvk_image.h
 +++ b/src/dxvk/dxvk_image.h
-@@ -53,5 +53,8 @@ namespace dxvk {
-     // Aurora-private exact row pitch for a narrowly validated linear scanout
-     // image. Zero preserves the normal Vulkan/driver layout policy.
+@@ -55,3 +55,6 @@ namespace dxvk {
      uint32_t auroraLinearRowPitch = 0u;
 +    // Aurora-private: allocate this image inside the outer D3D runtime's
 +    // current resource without advertising a Vulkan Win32 export handle.
 +    bool auroraRuntimeResource = false;
-
+-    
++
      /// Common image layout
 diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
 --- a/src/dxvk/dxvk_image.cpp
