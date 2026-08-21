@@ -93,7 +93,7 @@ case $winsys in
             build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
         else
             out_component=honeykrisp-d3dkmt-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0086"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0087"
             build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
@@ -505,6 +505,11 @@ if [[ $winsys == d3dkmt ]]; then
     # This is compiled out below diagnostic level 2.
     (cd "$scratch" && git apply \
         "$port/patches/0086-trace-first-queue-timeline-gap.patch")
+    # A D3D11 fence can be attached to a real Vulkan submission rather than a
+    # signal-only empty submit. At diagnostic level 2, wait for that submit's
+    # private retire fence and verify every application output was published.
+    (cd "$scratch" && git apply \
+        "$port/patches/0087-validate-real-submit-output-fences.patch")
 fi
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {

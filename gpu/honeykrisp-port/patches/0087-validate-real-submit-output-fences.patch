@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 21 Aug 2026 01:40:00 -0400
+Subject: [PATCH] hk: validate real-submit external output fences
+
+Live 0.1.667 proved DWM's blocked direct fence was not completed by the
+signal-only empty-submit path: the level-2 queue-gap record was never
+created.  DXVK can instead attach a D3D11 fence to a real Vulkan submission,
+where Honeykrisp sends the application outputs and its private context-retire
+fence in one SignalSynchronizationObjectFromGpu packet.
+
+At diagnostic level 2 only, wait for that private retire point when a real
+submit carries at least one output beyond the mandatory queue timeline, then
+verify every application output became observable.  On the first mismatch,
+dump the bounded submission history with current/requested values and fail
+closed.  Ordinary render-only submits remain asynchronous, and levels 0/1
+compile the wait, queries, and logging out.
+---
+ src/asahi/lib/agx_device_d3dkmt.c | 66 +++++++++++++++++++++++++++++++--
+ 1 file changed, 64 insertions(+), 2 deletions(-)
+
+diff --git a/src/asahi/lib/agx_device_d3dkmt.c b/src/asahi/lib/agx_device_d3dkmt.c
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -177,6 +177,8 @@ agx_d3dkmt_diag_sync_gap(struct agx_device *dev, uint32_t queue_id,
+    struct agx_d3dkmt_diag_submit ring[AGX_D3DKMT_DIAG_SUBMIT_RING];
+    uint64_t wait_current[AGX_D3DKMT_DIAG_SUBMIT_RING]
+                         [AGX_D3DKMT_DIAG_SYNCS] = {{0}};
++   uint64_t signal_current[AGX_D3DKMT_DIAG_SUBMIT_RING]
++                          [AGX_D3DKMT_DIAG_SYNCS] = {{0}};
+    char output[8192];
+    size_t used = 0;
+ 
+@@ -195,6 +197,14 @@ agx_d3dkmt_diag_sync_gap(struct agx_device *dev, uint32_t queue_id,
+             agx_d3dkmt_sync_table_get(&ws->syncs, ring[i].wait_handles[j]);
+          if (s != NULL)
+             wait_current[i][j] = agx_d3dkmt_sync_current(s);
++      }
++      for (unsigned j = 0; j < AGX_D3DKMT_DIAG_SYNCS; ++j) {
++         if (ring[i].signal_handles[j] == 0)
++            continue;
++         struct agx_d3dkmt_sync *s = agx_d3dkmt_sync_table_get(
++            &ws->syncs, ring[i].signal_handles[j]);
++         if (s != NULL)
++            signal_current[i][j] = agx_d3dkmt_sync_current(s);
+       }
+    }
+    simple_mtx_unlock(&ws->lock);
+@@ -231,7 +241,8 @@ agx_d3dkmt_diag_sync_gap(struct agx_device *dev, uint32_t queue_id,
+       }
+       for (unsigned j = 0;
+            j < MIN2(d->out_count, AGX_D3DKMT_DIAG_SYNCS); ++j) {
+-         AGX_DIAG_APPEND(" signal%u=%u:%llu", j, d->signal_handles[j],
++         AGX_DIAG_APPEND(" signal%u=%u:%llu/%llu", j, d->signal_handles[j],
++                         (unsigned long long)signal_current[i][j],
+                          (unsigned long long)d->signal_values[j]);
+       }
+       AGX_DIAG_APPEND("\n");
+@@ -1936,6 +1947,57 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+    if (ws->diag_submits[diag_slot].sequence == diag_sequence)
+       ws->diag_submits[diag_slot].callback_mask |= 4u;
+    simple_mtx_unlock(&ws->lock);
++
++   /* A submission with more than the mandatory queue-timeline output carries
++    * an externally observable completion boundary (for example a D3D11
++    * fence).  In full diagnostic builds, wait for the same context's retire
++    * point and then prove every output in the preceding signal packet became
++    * visible.  Render-only submits retain their asynchronous path. */
++   if (n_out > 1) {
++      const volatile uint64_t *retire_current[1] = {ctx->fence_cpu};
++      const uint64_t retire_wanted[1] = {retire};
++      uint32_t gap_handle = 0;
++      uint64_t gap_wanted = 0;
++      uint64_t gap_current = 0;
++
++      if (ctx->fence_cpu == NULL ||
++          agx_d3dkmt_poll_cpu_fences(retire_current, retire_wanted, 1, false,
++                                     2000, NULL) != 0) {
++         const struct drm_asahi_sync *last = &syncs[n_in + n_out - 1];
++         gap_handle = last->handle;
++         gap_wanted = signal_values[n_out - 1];
++         simple_mtx_lock(&ws->lock);
++         struct agx_d3dkmt_sync *s =
++            agx_d3dkmt_sync_table_get(&ws->syncs, last->handle);
++         if (s != NULL)
++            gap_current = agx_d3dkmt_sync_current(s);
++         simple_mtx_unlock(&ws->lock);
++      } else {
++         simple_mtx_lock(&ws->lock);
++         for (uint32_t i = 0; i < n_out; ++i) {
++            const struct drm_asahi_sync *src = &syncs[n_in + i];
++            struct agx_d3dkmt_sync *s =
++               agx_d3dkmt_sync_table_get(&ws->syncs, src->handle);
++            uint64_t current = s != NULL ? agx_d3dkmt_sync_current(s) : 0;
++
++            if (s == NULL || current < signal_values[i]) {
++               gap_handle = src->handle;
++               gap_wanted = signal_values[i];
++               gap_current = current;
++               break;
++            }
++         }
++         simple_mtx_unlock(&ws->lock);
++      }
++
++      if (gap_handle != 0) {
++         agx_d3dkmt_diag_sync_gap(dev, submit->queue_id, gap_handle,
++                                  gap_wanted, gap_current);
++         errno = EIO;
++         agx_d3dkmt_mark_device_lost(ws, ctx);
++         goto out;
++      }
++   }
+ #endif
+ 
+    simple_mtx_lock(&ws->lock);
+-- 
+2.50.1

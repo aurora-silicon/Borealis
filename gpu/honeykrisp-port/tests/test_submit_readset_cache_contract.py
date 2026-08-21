@@ -59,7 +59,7 @@ if cache <= gate:
     raise SystemExit("read-set cache patch must apply after 0082")
 if cache <= bridge:
     raise SystemExit("read-set cache patch must apply after bridge queue overlay")
-require(build, "0030 through 0086")
+require(build, "0030 through 0087")
 
 # Model the semantic invariant independently of the C implementation: CPU
 # stores do not change membership and therefore reuse the vector, but the
