@@ -570,9 +570,22 @@ supersedes its implementation.
   device teardown 18/18/0, process teardown 4/4/0, deferred destroys were
   fully reaped, and pending destroys were zero. Leased pages fell from 14679
   at baseline to 13617 after the task despite a 15213-page high-water mark.
+- Application result: three ordinary Notepad, Windows Terminal, and Edge
+  open-close cycles all kept the original DWM PID responsive. Each application
+  loaded Triton, DXVK D3D11/DXGI, Honeykrisp, and the Vulkan ICD automatically
+  from the installed DriverStore; Edge was launched with only `about:blank`
+  and no GPU/backend flag. Direct flip entries accepted by the physical path
+  advanced from 107 to 251 and exact DCP completions advanced from 113 to 261.
+- App lifetime result: the first fully open state reached 1165 allocations and
+  15855 leased pages. After closing cycle 1, cycle 2, and cycle 3, allocation
+  counts were 757, 801, and 796; the final leased count was 13673 versus 13617
+  before app churn. Live device/context counts returned exactly to 20/34,
+  teardown reached context 93/93/0, device 60/60/0, process 13/13/0, and
+  pending destroys remained zero.
 - No current-boot System or Application error event matched display, DWM,
   Direct3D, TDR, bugcheck, or AppleAgxWddm failure. This result closes the
-  triangle/UAT regression only; the broader interactive desktop/app stability
-  and performance gates remain open.
+  triangle/UAT regression and the bounded ordinary-app churn gate. Physical
+  panel smoothness over a long interactive session and diagnostics-off
+  performance remain open before declaring the 60 Hz desktop complete.
 - Preserved evidence:
   `build/gputriage/logs-20260821-142823-live704-triangle-pass/`.
