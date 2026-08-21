@@ -1,0 +1,111 @@
+name: drivers
+
+# Build and test-sign the ARM64 drivers on a real Windows ARM64 runner.
+#
+# The drivers cannot be Microsoft-signed yet, so the installer has to ship
+# test-signed binaries and enable testsigning in the installed BCD. msbuild
+# does that in one step: /p:SignMode=TestSign builds the .sys, runs makecat
+# over the package and Authenticode-signs both with the WDK OEM test cert.
+#
+# This replaces nothing locally. tools/catalog.py still exists for the macOS
+# workflow, where there is no Windows to run makecat on and a WinPE VM stands
+# in for one. On a Windows ARM64 runner there is no VM to stand in for.
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      drivers:
+        description: Space-separated driver names, or empty for all
+        default: ''
+      configuration:
+        description: Debug or Release
+        default: Release
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test-sign
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the Windows Driver Kit
+        run: choco install windows-driver-kit-11 -y --no-progress
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build each driver
+        shell: pwsh
+        env:
+          REQUESTED: ${{ github.event.inputs.drivers }}
+          CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $names = if ($env:REQUESTED) { $env:REQUESTED -split '\s+' } else {
+            Get-ChildItem drivers -Directory |
+              Where-Object { Test-Path (Join-Path $_.FullName 'Build-Arm64.ps1') } |
+              ForEach-Object { $_.Name }
+          }
+          Write-Host "building $($names.Count) driver(s)"
+          $failed = @()
+          foreach ($name in $names) {
+            $script = "drivers/$name/Build-Arm64.ps1"
+            if (-not (Test-Path $script)) { $failed += "$name (no Build-Arm64.ps1)"; continue }
+            Write-Host "== $name"
+            & pwsh -File $script -Configuration $env:CONFIGURATION `
+                -ArtifactDirectory "$PWD/artifacts/$name"
+            if ($LASTEXITCODE -ne 0) { $failed += $name }
+          }
+          if ($failed) { throw "failed: $($failed -join ', ')" }
+
+      - name: Check every package is test-signed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bad = @()
+          foreach ($cat in Get-ChildItem artifacts -Recurse -Filter *.cat) {
+            $sig = Get-AuthenticodeSignature $cat.FullName
+            # UnknownError is what a test cert gives on a machine that does not
+            # trust it, which every CI runner is. NotSigned is the failure.
+            if ($sig.Status -eq 'NotSigned') { $bad += $cat.FullName }
+          }
+          foreach ($sys in Get-ChildItem artifacts -Recurse -Filter *.sys) {
+            $sig = Get-AuthenticodeSignature $sys.FullName
+            if ($sig.Status -eq 'NotSigned') { $bad += $sys.FullName }
+          }
+          if ($bad) { throw "unsigned outputs:`n$($bad -join "`n")" }
+          Write-Host "all .sys and .cat outputs carry a signature"
+
+      - name: Lay the bundle out the way Windows Setup expects
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path bundle/drivers | Out-Null
+          foreach ($dir in Get-ChildItem artifacts -Directory) {
+            $dest = "bundle/drivers/$($dir.Name)"
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Get-ChildItem $dir.FullName -Recurse -Include *.sys,*.inf,*.cat,*.cer,*.dll |
+              Copy-Item -Destination $dest
+          }
+          # One manifest so the installer can check what it received rather
+          # than trusting the archive it downloaded.
+          Get-ChildItem bundle/drivers -Recurse -File |
+            ForEach-Object {
+              [pscustomobject]@{
+                path   = (Resolve-Path -Relative $_.FullName) -replace '\\', '/'
+                sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+                size   = $_.Length
+              }
+            } | ConvertTo-Json -Depth 3 | Set-Content bundle/manifest.json -Encoding utf8
+          Get-Content bundle/manifest.json | Select-Object -First 12
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-drivers-${{ github.event.inputs.configuration || 'Release' }}
+          path: bundle/
+          if-no-files-found: error

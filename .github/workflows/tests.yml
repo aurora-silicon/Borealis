@@ -1,0 +1,58 @@
+name: tests
+
+on:
+  push:
+    branches: [ main, staging, dev, refactor ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    name: Host tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-14 ]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Repo tests
+        working-directory: tests
+        run: |
+          set -eu
+          status=0
+          for test in test_*.py; do
+            echo "== $test"
+            python3 -m unittest "${test%.py}" || status=1
+          done
+          exit $status
+
+      - name: Driver host tests
+        run: |
+          set -eu
+          status=0
+          for runner in drivers/*/tests/run-host-tests.sh; do
+            echo "== $runner"
+            sh "$runner" || status=1
+          done
+          exit $status
+
+  auroradbg:
+    name: auroradbg
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Unit tests
+        working-directory: auroradbg
+        env:
+          AURORADBG_TARGET: j414s
+        run: PYTHONPATH=src python3 -m unittest discover -s tests
