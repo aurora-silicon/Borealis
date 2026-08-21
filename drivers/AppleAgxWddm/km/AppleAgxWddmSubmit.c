@@ -52,6 +52,9 @@
 /* m1n1 kboot_gpu.c pins nclusters=2 for T6020; agx_initdata.h documents
  * why this is the G14X selector for every M2 Pro bin. */
 #define AGXW_T6020_CLUSTER_COUNT 2u
+/* Mesa's AGX genxml defines one hardware Scissor descriptor as 16 bytes.
+ * The UAPI publishes only the array base, not its allocation extent. */
+#define AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE 16u
 
 typedef struct _AGXW_SUBMIT_PUBLICATION {
     PAGXW_ADAPTER Adapter;
@@ -1890,18 +1893,22 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
         } else if (command->cmd_type == NTASI_KMD_UAPI_CMD_RENDER) {
             const struct ntasi_kmd_uapi_cmd_render *render =
                 &command->payload.render;
-            const uint64_t addresses[] = {
-                render->vdm_ctrl_stream_base,
-                render->vertex_helper.data,
-                render->fragment_helper.data,
-                render->isp_scissor_base,
-                render->isp_dbias_base,
-                render->isp_oclqry_base,
-                render->depth.base,
-                render->depth.comp_base,
-                render->stencil.base,
-                render->stencil.comp_base,
-                render->sampler_heap,
+            const struct {
+                uint64_t Address;
+                uint64_t Length;
+            } ranges[] = {
+                { render->vdm_ctrl_stream_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->vertex_helper.data, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->fragment_helper.data, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->isp_scissor_base,
+                  AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE },
+                { render->isp_dbias_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->isp_oclqry_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->depth.base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->depth.comp_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->stencil.base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->stencil.comp_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->sampler_heap, NTASI_AGX_UAT_PAGE_SIZE },
             };
             const uint32_t usc_offsets[] = {
                 render->vertex_helper.binary,
@@ -1914,17 +1921,17 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
             uint32_t address_index;
 
             for (address_index = 0u;
-                 address_index < RTL_NUMBER_OF(addresses);
+                 address_index < RTL_NUMBER_OF(ranges);
                  address_index++) {
                 NTSTATUS status;
 
                 *FailureStage = (LONG)(1400u + index * 100u +
                                        address_index);
-                *FailureVa = addresses[address_index];
+                *FailureVa = ranges[address_index].Address;
                 status =
                     AgxwSubmitApplyOptionalShadowRangeLocked(
-                        Adapter, Source, addresses[address_index],
-                        NTASI_AGX_UAT_PAGE_SIZE,
+                        Adapter, Source, ranges[address_index].Address,
+                        ranges[address_index].Length,
                         AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
                 if (!NT_SUCCESS(status))
                     return status;

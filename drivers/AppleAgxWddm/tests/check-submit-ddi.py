@@ -70,8 +70,15 @@ for token in (
     "SubmitDiagDdiFirstFailureOwnerPid",
     "SubmitDiagDdiFirstFailurePlanVaLow",
     "SubmitDiagDdiFirstFailurePlanVaHigh",
+    "#define AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE 16u",
+    "render->isp_scissor_base,\n                  AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE",
 ):
     require(token in SUBMIT, f"strict-plan failure attribution missing: {token}")
+require(
+    SUBMIT.count("AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE") == 2
+    and "ranges[address_index].Length" in SUBMIT,
+    "render plan still invents a page-sized scissor-table extent",
+)
 require(
     "process->OwnerProcessId = PsGetCurrentProcessId();" in PROCESS
     and "HANDLE AgxwProcessOwnerPidLocked(" in PROCESS

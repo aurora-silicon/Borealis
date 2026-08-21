@@ -1804,7 +1804,10 @@ Provider    = %ProviderString%
 ; 0.1.683 preserves the owning DXGPROCESS PID captured at CreateProcess and
 ; decomposes strict parsed-plan synchronization down to the exact attachment,
 ; control, optional-resource, or USC range plus its GPU VA.
-DriverVer   = 08/21/2026,0.1.683.0
+; 0.1.684 validates and synchronizes the exact 16-byte first AGX scissor
+; descriptor instead of inventing a 16-KiB array extent that the UAPI does not
+; carry. This preserves strict base validation without crossing the upload BO.
+DriverVer   = 08/21/2026,0.1.684.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
