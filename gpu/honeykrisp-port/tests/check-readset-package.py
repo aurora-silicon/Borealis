@@ -38,11 +38,13 @@ if missing:
         "wait-isolation 0068)"
     )
 for needle in (
-    "#define AGXW_SUBMIT_PRIVATE_VERSION 3u",
+    "#define AGXW_SUBMIT_PRIVATE_VERSION_V3 3u",
+    "#define AGXW_SUBMIT_PRIVATE_VERSION AGXW_SUBMIT_PRIVATE_VERSION_V3",
+    "#define AGXW_SUBMIT_PRIVATE_VERSION_V4 4u",
     "AGXW_SUBMIT_READ_SET_COMPLETE",
     "AGXW_MAX_READ_RANGES_PER_SUBMIT 256u",
 ):
     if needle not in contract:
         raise SystemExit(f"KMD contract missing {needle!r}")
 
-print("readset-package: PASS (contract v3 + Honeykrisp 0064/0066/0067/0068)")
+print("readset-package: PASS (default contract v3, max v4 + Honeykrisp 0064/0066/0067/0068)")

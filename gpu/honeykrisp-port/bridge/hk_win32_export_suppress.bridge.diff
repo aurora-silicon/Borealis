@@ -1,0 +1,73 @@
+--- a/src/asahi/vulkan/hk_image.c	2026-08-15 17:43:39
++++ b/src/asahi/vulkan/hk_image.c	2026-08-15 17:44:29
+@@ -24,6 +24,23 @@
+
+ #include "vk_format.h"
+
++/* Runtime-device bridge: a callback (bridge) allocation can never mint an
++ * hGlobalShare/NT handle, so a Win32 export is unsatisfiable in bridge mode
++ * (see the same note in hk_device_memory.c on hk_opaque_win32_mem_props).
++ * agx_d3dkmt_bridge.h provides agx_d3dkmt_bridge_enabled() -- the
++ * process-wide, env-gated bridge-requested predicate, valid at
++ * physical-device scope before any logical device (hence any per-device
++ * bridge registration) exists; agx_bridge_vma.h provides agx_bridge_valog().
++ * Both are overlay-only files, so __has_include keeps AGXKMD/Linux builds
++ * byte-identical. */
++#if defined(__has_include)
++#if __has_include("asahi/lib/agx_bridge_vma.h")
++#include "asahi/lib/agx_d3dkmt_bridge.h"
++#include "asahi/lib/agx_bridge_vma.h"
++#define HK_HAVE_BRIDGE_EXPORT_SUPPRESS 1
++#endif
++#endif
++
+ /* Minimum alignment encodable for our descriptors. The hardware texture/PBE
+  * descriptors require 16-byte alignment. Our software PBE atomic descriptor
+  * requires 128-byte alignment, but we could relax that one if we wanted.
+@@ -656,8 +673,45 @@
+           *
+           * This is true if and only if ext_mem_props == NULL
+           */
+-         if (ext_mem_props != NULL)
++         if (ext_mem_props != NULL) {
+             p->externalMemoryProperties = *ext_mem_props;
++#ifdef HK_HAVE_BRIDGE_EXPORT_SUPPRESS
++            /* In bridge mode, advertise the Win32 handle types as
++             * import-only: dropping EXPORTABLE makes DXVK's canShareImage()
++             * fail for an export-mode shared image, so the image is created
++             * as a plain local allocation (its VkExportMemoryAllocateInfo is
++             * never chained and the allocation succeeds) instead of failing
++             * image storage outright. The fork's eager
++             * vkGetMemoryWin32HandleKHR redemption then returns
++             * VK_ERROR_INVALID_EXTERNAL_HANDLE and DXVK treats it as a
++             * harmless warn. Cross-process sharing in bridge mode flows
++             * through the runtime-resource handoff (a private pNext), which
++             * never consults these caps, so it is unaffected. Imports keep
++             * IMPORTABLE. */
++            if (external_info != NULL &&
++                (external_info->handleType ==
++                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT ||
++                 external_info->handleType ==
++                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT) &&
++                agx_d3dkmt_bridge_enabled() &&
++                getenv("AGX_WIN32_EXPORT_SUPPRESS") != NULL) {
++               p->externalMemoryProperties.externalMemoryFeatures &=
++                  ~(VkExternalMemoryFeatureFlags)
++                     VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++               p->externalMemoryProperties.exportFromImportedHandleTypes = 0;
++               static unsigned hk_win32_suppress_logged;
++               if (hk_win32_suppress_logged < 8u) {
++                  hk_win32_suppress_logged++;
++                  agx_bridge_valog(
++                     "HK WIN32-EXPORT-SUPPRESS handleType=0x%x -> "
++                     "import-only (bridge cannot mint a Win32 share; "
++                     "DXVK canShareImage() degrades this to a plain "
++                     "local image)",
++                     (unsigned)external_info->handleType);
++               }
++            }
++#endif
++         }
+          break;
+       }
+       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES: {

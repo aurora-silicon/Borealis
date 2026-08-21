@@ -72,10 +72,14 @@ case $target in
 esac
 
 wddm_core=$project_dir/drivers/AppleAgxWddm/core
-uat_diag=${HONEYKRISP_UAT_DIAG:-1}
+gpu_diag=${AGX_GPU_DIAG:-0}
+case $gpu_diag in
+    0|1|2) ;;
+    *) print -u2 "AGX_GPU_DIAG must be 0, 1, or 2"; exit 2 ;;
+esac
 # Precomputed rather than substituted inline: `set -e` is active, and a failing
 # command substitution inside an assignment aborts the script in zsh.
-if [[ $uat_diag != 0 ]]; then patch_0017=", 0017 through 0029"; else patch_0017=""; fi
+patch_0017=", 0017 through 0029"
 case $winsys in
     agxkmd)
         out_component=honeykrisp-windows
@@ -85,11 +89,11 @@ case $winsys in
     d3dkmt)
         if [[ $render_ab == legacy-core ]]; then
             out_component=honeykrisp-d3dkmt-legacy-render-ab-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0046, 0050, 0053 through 0056, 0059 through 0072"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0046, 0050, 0053 through 0056, 0059 through 0081"
             build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
         else
             out_component=honeykrisp-d3dkmt-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0072"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0083"
             build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
@@ -108,10 +112,11 @@ ninja=${NINJA:-/opt/homebrew/bin/ninja}
 readobj=${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}
 objdump=${LLVM_OBJDUMP:-/opt/homebrew/opt/llvm/bin/llvm-objdump}
 strip=${LLVM_STRIP:-$toolchains/llvm-mingw/bin/llvm-strip}
+strings=${LLVM_STRINGS:-/usr/bin/strings}
 winpthread=$toolchains/llvm-mingw/$triple/lib/libwinpthread.a
 kmd=$project_dir/drivers/AppleAgxGpu
 
-for required in "$meson" "$ninja" "$readobj" "$objdump" "$strip" \
+for required in "$meson" "$ninja" "$readobj" "$objdump" "$strip" "$strings" \
     "$winpthread" "$spirv_prefix/lib/pkgconfig/SPIRV-Tools.pc" \
     "$toolchains/mesa-clc-native/bin/mesa_clc"; do
     [[ -e $required ]] || { print -u2 "missing dependency: $required"; exit 2; }
@@ -161,12 +166,10 @@ done
 # translate to their BO's physical pages.  It touches only agx_device_win.c,
 # which 0014 does not modify, so it is independent of the winsys choice.
 #
-# HONEYKRISP_UAT_DIAG=0 omits it, so a suspected regression can be bisected by
-# building both ways from one tree instead of by hand-editing this script.
-# The component name changes with it so the two builds cannot overwrite each
-# other -- losing the known-good artifact is what made the last bisect
-# impossible.
-if [[ $uat_diag != 0 ]]; then
+# The later correctness patches build on types and helpers introduced by this
+# historical forensic series, so omitting it produces an invalid patch graph.
+# AGX_GPU_DIAG is the sole production/forensic switch: patch 0082 compiles the
+# probes and their call sites out below level 2.
     (cd "$scratch" && git apply "$port/patches/0017-uat-translation-diagnostic.patch")
     # 0018 reports the materialized firmware work item after every submit and
     # checks that the USC/CDM addresses resolve in the queue's VM.  It builds
@@ -221,9 +224,6 @@ if [[ $uat_diag != 0 ]]; then
     # interrupt: 0027's drain counters all sit downstream of the mailbox ISR,
     # so they read zero together when the interrupt is what failed.
     (cd "$scratch" && git apply "$port/patches/0029-firmware-liveness.patch")
-else
-    print "HONEYKRISP_UAT_DIAG=0: omitting 0017 (UAT translation diagnostic)"
-fi
 if [[ $winsys == d3dkmt ]]; then
     (cd "$scratch" && git apply "$port/patches/0014-winsys-d3dkmt.patch")
     # Resource-backed OPAQUE_WIN32 / OPAQUE_WIN32_KMT import/export. Kept
@@ -422,6 +422,73 @@ if [[ $winsys == d3dkmt ]]; then
     # process adopts its physical pages inside AppleAgxWddm.
     (cd "$scratch" && git apply \
         "$port/patches/0072-mark-Aurora-scanout-donor-BO.patch")
+    # SHARED-only BOs (notably timestamp/query storage) need Mesa's no-cache
+    # lifetime but are not OS-exportable. Only SHAREABLE requests a WDDM
+    # resource; explicit Win32 external allocations still set both bits.
+    (cd "$scratch" && git apply \
+        "$port/patches/0073-distinguish-shared-from-shareable-BOs.patch")
+    # The advertised heap must be the AGBP carveout, not a share of system RAM.
+    # Publishing ~6867 MiB against a 1 GiB pool makes a client over-commit,
+    # hard-fail, and evict the compositor's own surfaces -- a black desktop
+    # while presents and flips still succeed.
+    (cd "$scratch" && git apply \
+        "$port/patches/0074-default-sysmem-heap-to-agbp-capacity.patch")
+    # Without this the client has NO budget signal and allocates until the
+    # driver refuses, instead of evicting. That is what kept DWM rebuilding
+    # its swapchain and the desktop black.
+    (cd "$scratch" && git apply \
+        "$port/patches/0075-advertise-memory-budget.patch")
+    # hk_CreateEvent dereferenced a failed agx_bo_create, so an OOM BO
+    # access-violated the caller instead of returning VK_ERROR_OUT_OF_DEVICE_
+    # MEMORY -- dwm.exe and LogonUI.exe both died 0xc0000005 at
+    # vulkan_asahi.dll+0xd5278.
+    (cd "$scratch" && git apply \
+        "$port/patches/0076-guard-hk-createevent-bo.patch")
+    # FL 11_1 needs vertexPipelineStoresAndAtomics; hk gates it on a drirc
+    # option that is never loaded on Windows, so every device came back 11_0
+    # while the DDI advertised 11_1 and the runtime rejected it in a loop.
+    (cd "$scratch" && git apply \
+        "$port/patches/0077-enable-vertex-pipeline-stores-atomics.patch")
+    # pack_assert is always on and ends in abort(), which for an ICD kills the
+    # HOST -- dwm.exe crash-looped every ~19s on exactly this. Log the
+    # offending instruction to a file instead of stderr, and do not abort.
+    (cd "$scratch" && git apply \
+        "$port/patches/0078-pack-assert-must-not-abort-the-host.patch")
+    # An f16 ALU op cannot encode a 32-bit source (bit 9 is the size flag and
+    # f16 reuses it as the float modifier). DWM's premultiplied-alpha shaders
+    # produced exactly that, which 0078 turned from a host abort into a log.
+    (cd "$scratch" && git apply \
+        "$port/patches/0079-narrow-32bit-sources-on-f16-alu.patch")
+    # UpdateGpuVirtualAddress already completed in live DWM captures, but the
+    # finite polling loop remained asleep. Use D3DKMT's synchronous wait so
+    # command submission does not depend on timer delivery.
+    (cd "$scratch" && git apply \
+        "$port/patches/0080-use-synchronous-VA-fence-wait.patch")
+    # Geometry/tessellation lazily allocates a 128 MiB GPU heap. A transient
+    # allocation failure must become a retryable Vulkan command-buffer error,
+    # never a NULL dereference in the hosting process.
+    (cd "$scratch" && git apply \
+        "$port/patches/0081-propagate-geometry-heap-allocation-failures.patch")
+    # The forensic series remains in the source graph because later
+    # correctness work depends on it, but production must contain no probe
+    # polling, environment parsing, stderr spam, or diagnostic file I/O.
+    (cd "$scratch" && git apply \
+        "$port/patches/0082-compile-gate-Windows-forensics.patch")
+    # Runtime-device bridge (gpu/honeykrisp-port/bridge). Deliberately NOT a
+    # patch file: it is overlaid onto the scratch tree instead, because the
+    # patch-series workflow is painful to develop against. It is compiled in
+    # unconditionally but INERT unless HONEYKRISP_RT_DEVICE=1 is set on the
+    # guest, so the default path stays byte-for-byte the D3DKMTCreateDevice
+    # behaviour and the two can be A/B'd on a single boot.
+    "$port/bridge/apply-bridge.sh" "$scratch"
+    # Host-coherent persistent mappings still require the complete safety set
+    # on every submit, but its membership changes only when BOs are mapped,
+    # activated, or retired. Cache that canonical census and reuse one private
+    # submit blob per serial context instead of scanning/calloc/free each time.
+    # Apply after the bridge overlay because it adds queue-lifetime diagnostics
+    # around the context storage this patch extends.
+    (cd "$scratch" && git apply \
+        "$port/patches/0083-cache-submit-readset-membership.patch")
 fi
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {
@@ -479,7 +546,7 @@ export TOOLCHAINS=$toolchains
 export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:$toolchains/mesa-clc-native/bin:$PATH
 export PKG_CONFIG_LIBDIR=$spirv_prefix/lib/pkgconfig
 
-args="-mno-ms-bitfields -iquote $port/overlay -include $port/overlay/ntagx_drm_compat.h -I$kmd/cores/kmd-uapi-core -I$kmd/cores/kmd-syncobj-core"
+args="-mno-ms-bitfields -DAGX_GPU_DIAG=$gpu_diag -iquote $port/overlay -include $port/overlay/ntagx_drm_compat.h -I$kmd/cores/kmd-uapi-core -I$kmd/cores/kmd-syncobj-core"
 # src/asahi/vulkan sources include the miniport contract too, and they are not
 # covered by src/asahi/lib's include_directories(), so the D3DKMT build needs
 # the contract core on the global include path as well.
@@ -494,7 +561,20 @@ sed -e "s|[$]TOOLCHAINS|$toolchains|g" \
     "$cross_file" > "$resolved_cross_file"
 
 configure_mesa() {
+    # Mesa's asserts must be COMPILED OUT.  meson's default buildtype is
+    # "debug", which never defines NDEBUG, so every assert() in the runtime is
+    # live inside whatever process loads the ICD -- and a Mesa assert calls
+    # abort(), which fastfails that process.  Measured 2026-08-15: dwm.exe
+    # died every ~16s with 0xc0000409 (FAST_FAIL_FATAL_APP_EXIT) whose stack
+    # was dwmcore -> d3d11 -> vulkan_asahi!_assert, from
+    # vk_drm_syncobj_finish (vk_drm_syncobj.c:97) via vk_common_DestroySemaphore.
+    # That assert is written `ASSERTED int err = ...; assert(err == 0)` --
+    # upstream release builds discard the error deliberately, so a failing
+    # syncobj destroy is non-fatal EXCEPT in an assert-enabled build like ours.
+    # b_ndebug=true restores upstream release semantics for the whole runtime,
+    # not just this one site.
     "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
+        -Db_ndebug=true \
         -Dvulkan-drivers=asahi -Dgallium-drivers= -Dplatforms=windows \
         -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \
         -Dgles1=disabled -Dgles2=disabled -Dshared-glapi=disabled \
@@ -548,12 +628,17 @@ done
 dll=$build_dir/src/asahi/vulkan/vulkan_asahi.dll
 [[ -f $dll ]] || { print -u2 "missing Honeykrisp artifact: $dll"; exit 3; }
 
-[[ $uat_diag != 0 ]] || out_component=$out_component-no-uat-diag
 out=$build_root/$out_component/$target
 mkdir -p "$out/bin" "$out/icd" "$out/symbols"
 cp "$dll" "$out/symbols/vulkan_asahi.unstripped.dll"
 cp "$dll" "$out/bin/vulkan_asahi.dll"
 "$strip" "$out/bin/vulkan_asahi.dll"
+if [[ $gpu_diag -lt 2 ]] &&
+   "$strings" "$out/bin/vulkan_asahi.dll" | rg -q \
+      'NTAGX_(BO:|WORK:|FENCE:|SUBMIT:|BG_EOT:|ENUM )|agx_d3dkmt_fail: NTSTATUS|agx_d3dkmt_device_lost:'; then
+    print -u2 "AGX_GPU_DIAG=$gpu_diag artifact still contains forensic logging"
+    exit 3
+fi
 
 # Render the ICD manifest.  The template carries a POSIX-shaped placeholder so
 # that nothing can accidentally ship a POSIX path: the Vulkan loader only joins

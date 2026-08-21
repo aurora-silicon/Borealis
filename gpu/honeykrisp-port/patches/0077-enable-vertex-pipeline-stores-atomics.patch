@@ -1,0 +1,34 @@
+From: Aurora Silicon <gpu@aurora.local>
+Subject: [PATCH] asahi: enable vertexPipelineStoresAndAtomics on Windows (FL 11_1)
+
+D3D11 FEATURE_LEVEL_11_1 requires OutputMergerLogicOp (already reported, hk
+sets logicOp = true) AND vertexPipelineStoresAndAtomics. hk gates the latter
+on a drirc option that 00-hk-defaults.conf enables for DXVK/vkd3d, but drirc
+is not loaded on Windows, so every device reported 11_0.
+---
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -264,7 +264,22 @@
+       .textureCompressionASTC_LDR = true,
+       .occlusionQueryPrecise = true,
+       .pipelineStatisticsQuery = true,
+-      .vertexPipelineStoresAndAtomics = instance->drirc.misc.enable_vertex_pipeline_stores_atomics,
++#ifdef _WIN32
++      /* Aurora: force-enable on Windows.  D3D11 FEATURE_LEVEL_11_1 requires
++       * it (DXVK: "if (!OutputMergerLogicOp || !vertexPipelineStoresAndAtomics)
++       * return D3D_FEATURE_LEVEL_11_0"), and hk's own 00-hk-defaults.conf
++       * already turns it on for engine_name_match="DXVK|vkd3d" with the note
++       * "Needed for FL11_1 ... the feature is hidden".  That drirc file is
++       * not loaded on Windows, so the option stayed false and every device
++       * came back 11_0 while the DDI advertised 11_1 -- the runtime then
++       * rejects the device and retries (measured: DWM created and destroyed
++       * a device 117 times in one boot without allocating a resource).
++       * DXVK is the only client of this ICD on Windows, i.e. exactly the
++       * engine the upstream config enables it for. */
++      .vertexPipelineStoresAndAtomics = true,
++#else
++      .vertexPipelineStoresAndAtomics = instance->drirc.misc.enable_vertex_pipeline_stores_atomics,
++#endif
+       .fragmentStoresAndAtomics = true,
+       .shaderTessellationAndGeometryPointSize = true,
+       .shaderImageGatherExtended = true,

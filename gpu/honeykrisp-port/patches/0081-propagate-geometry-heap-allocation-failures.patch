@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Thu, 20 Aug 2026 14:40:00 -0400
+Subject: [PATCH] asahi/hk: propagate geometry heap allocation failures
+
+DWM can request the lazily-created 128 MiB geometry heap when the WDDM
+allocator is under pressure.  hk_init_heap published its once flag even when
+agx_bo_create returned NULL and immediately dereferenced the failed BO.  A
+transient allocation failure therefore crashed the process and could never be
+retried.
+
+Replace the once flag with a mutex-protected, retryable publication.  Record
+VK_ERROR_OUT_OF_DEVICE_MEMORY on the command buffer and stop recording every
+path that needs the heap instead of emitting commands with a zero address.
+Apply the same fail-closed rule to large command-pool BOs.  Finally, validate
+geometry heap overflow against the offset returned by the atomic allocation;
+reading the concurrently updated bottom rejected exact-fit allocations and
+could attribute another invocation's allocation to this one.
+---
+ src/asahi/vulkan/hk_cmd_buffer.c | 15 +++++++++-
+ src/asahi/vulkan/hk_cmd_draw.c   | 76 ++++++++++++++++++++++++++--------------
+ src/asahi/vulkan/hk_device.c     |  2 ++
+ src/asahi/vulkan/hk_device.h     |  2 +-
+ src/poly/geometry.h              |  2 +-
+ 5 files changed, 68 insertions(+), 29 deletions(-)
+
+diff --git a/src/asahi/vulkan/hk_device.h b/src/asahi/vulkan/hk_device.h
+--- a/src/asahi/vulkan/hk_device.h
++++ b/src/asahi/vulkan/hk_device.h
+@@ -90,7 +90,7 @@ struct hk_device {
+     * expected to be a legitimate problem. If it is, we can rework later.
+     */
+    struct agx_bo *heap;
+-   util_once_flag heap_init_once;
++   simple_mtx_t heap_lock;
+
+    struct {
+       struct agx_scratch vs, fs, cs;
+diff --git a/src/asahi/vulkan/hk_device.c b/src/asahi/vulkan/hk_device.c
+--- a/src/asahi/vulkan/hk_device.c
++++ b/src/asahi/vulkan/hk_device.c
+@@ -500,6 +500,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
+
+    *pDevice = hk_device_to_handle(dev);
+
++   simple_mtx_init(&dev->heap_lock, mtx_plain);
+    simple_mtx_init(&dev->scratch.lock, mtx_plain);
+    agx_scratch_init(&dev->dev, &dev->scratch.vs);
+    agx_scratch_init(&dev->dev, &dev->scratch.fs);
+@@ -592,6 +593,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    hk_descriptor_table_finish(dev, &dev->occlusion_queries);
+    agx_bo_unreference(&dev->dev, dev->rodata.bo);
+    agx_bo_unreference(&dev->dev, dev->heap);
++   simple_mtx_destroy(&dev->heap_lock);
+    agx_bg_eot_cleanup(&dev->bg_eot);
+    agx_close_device(&dev->dev);
+    vk_free(&dev->vk.alloc, dev);
+diff --git a/src/asahi/vulkan/hk_cmd_draw.c b/src/asahi/vulkan/hk_cmd_draw.c
+--- a/src/asahi/vulkan/hk_cmd_draw.c
++++ b/src/asahi/vulkan/hk_cmd_draw.c
+@@ -983,37 +983,46 @@ hk_CmdEndRendering(VkCommandBuffer commandBuffer)
+
+       hk_meta_resolve_rendering(cmd, &vk_render);
+    }
+-}
+-
+-static void
+-hk_init_heap(const void *data)
+-{
+-   struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)data;
+-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+-
+-   perf_debug(cmd, "Allocating heap");
+-
+-   size_t size = 128 * 1024 * 1024;
+-   dev->heap = agx_bo_create(&dev->dev, size, 0, 0, "Geometry heap");
+-
+-   /* The geometry state buffer is initialized here and then is treated by
+-    * the CPU as rodata, even though the GPU uses it for scratch internally.
+-    */
+-   off_t off = dev->rodata.heap - dev->rodata.bo->va->addr;
+-   struct poly_heap *map = agx_bo_map(dev->rodata.bo) + off;
+-
+-   *map = (struct poly_heap){
+-      .base = dev->heap->va->addr,
+-      .size = size,
+-   };
+ }
+
+ static uint64_t
+ hk_heap(struct hk_cmd_buffer *cmd)
+ {
+    struct hk_device *dev = hk_cmd_buffer_device(cmd);
++   const size_t size = 128 * 1024 * 1024;
+
+-   util_call_once_data(&dev->heap_init_once, hk_init_heap, cmd);
++   /* A once flag is wrong here: it publishes completion even if BO allocation
++    * fails, making a transient OOM both non-retryable and an immediate NULL
++    * dereference. Serialize publication explicitly and leave the pointer NULL
++    * on failure so a later command buffer may retry after memory is reclaimed.
++    */
++   simple_mtx_lock(&dev->heap_lock);
++   if (dev->heap == NULL) {
++      perf_debug(cmd, "Allocating heap");
++
++      struct agx_bo *heap =
++         agx_bo_create(&dev->dev, size, 0, 0, "Geometry heap");
++      if (unlikely(heap == NULL)) {
++         simple_mtx_unlock(&dev->heap_lock);
++         vk_command_buffer_set_error(&cmd->vk,
++                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return 0;
++      }
++
++      /* The geometry state buffer is initialized here and then is treated by
++       * the CPU as rodata, even though the GPU uses it for scratch internally.
++       * Publish the descriptor before publishing the BO pointer.
++       */
++      off_t off = dev->rodata.heap - dev->rodata.bo->va->addr;
++      struct poly_heap *map = agx_bo_map(dev->rodata.bo) + off;
++
++      *map = (struct poly_heap){
++         .base = heap->va->addr,
++         .size = size,
++      };
++      dev->heap = heap;
++   }
++   simple_mtx_unlock(&dev->heap_lock);
+
+    /* We need to free all allocations after each command buffer execution */
+    if (!cmd->uses_heap) {
+@@ -1204,7 +1213,8 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+    if (indirect) {
+       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+          /* Need to allocate heap if we haven't yet */
+-         hk_heap(cmd);
++         if (unlikely(hk_heap(cmd) == 0))
++            return 0;
+
+          cmd->geom_index_buffer = dev->heap->va->addr;
+          cmd->geom_index_count = dev->heap->size;
+@@ -1250,6 +1260,10 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
+    struct hk_graphics_state *gfx = &cmd->state.gfx;
+    struct hk_shader *tcs = hk_only_variant(gfx->shaders[MESA_SHADER_TESS_CTRL]);
+
++   uint64_t heap = hk_heap(cmd);
++   if (unlikely(heap == 0))
++      return;
++
+    enum poly_tess_partitioning partitioning =
+       gfx->tess.info.spacing == TESS_SPACING_EQUAL
+          ? POLY_TESS_PARTITIONING_INTEGER
+@@ -1258,7 +1272,7 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
+          : POLY_TESS_PARTITIONING_FRACTIONAL_EVEN;
+
+    struct poly_tess_params args = {
+-      .heap = hk_heap(cmd),
++      .heap = heap,
+       .tcs_stride_el = tcs->info.tess.tcs_output_stride / 4,
+       .statistic = hk_pipeline_stat_addr(
+          cmd,
+@@ -1419,13 +1433,17 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
+    /* The unroll kernel assumes an indirect draw. Synthesize one if needed */
+    draw = hk_draw_as_indexed_indirect(cmd, draw);
+
++   uint64_t heap = hk_heap(cmd);
++   if (unlikely(heap == 0))
++      return draw;
++
+    /* Next, we unroll the index buffer used by the indirect draw */
+    enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+
+    assert(draw_count == 1 && "TODO: multidraw");
+
+    struct libagx_unroll_restart_args ia = {
+-      .heap = hk_heap(cmd),
++      .heap = heap,
+       .index_buffer = draw.index_buffer,
+       .in_draw = draw.b.ptr,
+       .out_draw = hk_pool_alloc(cmd, 5 * sizeof(uint32_t) * draw_count, 4).gpu,
+@@ -1477,13 +1495,20 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+
+    if (draw.restart) {
+       draw = hk_draw_without_restart(cmd, draw, 1);
++      if (unlikely(vk_command_buffer_get_record_result(&cmd->vk) !=
++                   VK_SUCCESS))
++         return draw;
+       mode = u_decomposed_prim(mode);
+    }
+
+    /* Setup grids */
+    if (agx_is_indirect(draw.b)) {
++      uint64_t heap = hk_heap(cmd);
++      if (unlikely(heap == 0))
++         return draw;
++
+       struct libagx_gs_setup_indirect_args gsi = {
+-         .heap = hk_heap(cmd),
++         .heap = heap,
+          .index_buffer = draw.index_buffer,
+          .draw = draw.b.ptr,
+          .vp = desc->root.draw.vertex_params,
+@@ -3073,6 +3098,9 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+    if (gfx->shaders[MESA_SHADER_GEOMETRY]) {
+       gfx->descriptors.root.draw.geometry_params =
+          hk_upload_geometry_params(cmd, draw);
++
++      if (unlikely(gfx->descriptors.root.draw.geometry_params == 0))
++         return;
+
+       gfx->descriptors.root_dirty = true;
+    }
+@@ -3092,6 +3120,9 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+        */
+       if (tess_args.cpu) {
+          hk_upload_tess_params(cmd, tess_args.cpu, draw);
++         if (unlikely(vk_command_buffer_get_record_result(&cmd->vk) !=
++                      VK_SUCCESS))
++            return;
+       }
+    }
+
+@@ -3363,6 +3394,9 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
+       hk_flush_index(cmd, cs);
+
+    hk_flush_dynamic_state(cmd, cs, draw_id, draw);
++   if (unlikely(vk_command_buffer_get_record_result(&cmd->vk) != VK_SUCCESS))
++      return NULL;
++
+    return cs;
+ }
+
+@@ -3602,6 +3636,9 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
+
+       if (geom) {
+          draw = hk_launch_gs_prerast(cmd, ccs, draw);
++         if (unlikely(vk_command_buffer_get_record_result(&cmd->vk) !=
++                      VK_SUCCESS))
++            return;
+       }
+
+       if (adj) {
+@@ -3610,6 +3647,9 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
+
+          if (draw.restart) {
+             draw = hk_draw_without_restart(cmd, draw, 1);
++            if (unlikely(vk_command_buffer_get_record_result(&cmd->vk) !=
++                         VK_SUCCESS))
++               return;
+             prim = u_decomposed_prim(prim);
+          }
+
+@@ -3649,9 +3689,12 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
+
+          size_t size_B = libagx_draw_robust_index_vdm_size();
+          uint64_t target = hk_cs_alloc_for_indirect(cs, size_B);
++         uint64_t heap = hk_heap(cmd);
++         if (unlikely(heap == 0))
++            return;
+
+          libagx_draw_robust_index(cmd, agx_1d(32), AGX_BARRIER_ALL | AGX_PREGFX,
+-                                  target, hk_heap(cmd), draw.b.ptr,
++                                  target, heap, draw.b.ptr,
+                                   draw.index_buffer, draw.index_buffer_range_B,
+                                   draw.restart, topology, draw.index_size);
+       } else {
+diff --git a/src/asahi/vulkan/hk_cmd_buffer.c b/src/asahi/vulkan/hk_cmd_buffer.c
+--- a/src/asahi/vulkan/hk_cmd_buffer.c
++++ b/src/asahi/vulkan/hk_cmd_buffer.c
+@@ -196,11 +196,24 @@ hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
+       uint32_t flags = usc ? AGX_BO_LOW_VA : 0;
+       struct agx_bo *bo =
+          agx_bo_create(&dev->dev, size, flags, 0, "Large pool allocation");
++      if (unlikely(bo == NULL)) {
++         vk_command_buffer_set_error(&cmd->vk,
++                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         return (struct agx_ptr){0};
++      }
+
++      void *map = agx_bo_map(bo);
++      if (unlikely(map == NULL)) {
++         agx_bo_unreference(&dev->dev, bo);
++         vk_command_buffer_set_error(&cmd->vk,
++                                     VK_ERROR_MEMORY_MAP_FAILED);
++         return (struct agx_ptr){0};
++      }
++
+       util_dynarray_append(&cmd->large_bos, bo);
+       return (struct agx_ptr){
+          .gpu = bo->va->addr,
+-         .cpu = agx_bo_map(bo),
++         .cpu = map,
+       };
+    }
+
+diff --git a/src/poly/geometry.h b/src/poly/geometry.h
+--- a/src/poly/geometry.h
++++ b/src/poly/geometry.h
+@@ -125,7 +125,7 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
+       atomic_fetch_add((volatile atomic_uint *)(&heap->bottom), size_B);
+
+    /* Use printf+abort because assert is stripped from release builds. */
+-   if (heap->bottom >= heap->size) {
++   if (size_B > heap->size || offs > heap->size - size_B) {
+       printf(
+          "FATAL: GPU heap overflow, allocating size %u, at offset %u, heap size %u!",
+          size_B, offs, heap->size);
+--
+2.50.1

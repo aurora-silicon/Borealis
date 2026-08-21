@@ -1,0 +1,192 @@
+--- a/src/asahi/lib/agx_device_d3dkmt.c	2026-08-15 02:06:41
++++ b/src/asahi/lib/agx_device_d3dkmt.c	2026-08-15 02:07:06
+@@ -38,6 +38,8 @@
+ #include "util/u_math.h"
+ #include "util/u_atomic.h"
+ #include "agx_bo.h"
++#include "agx_bridge_vma.h"
++#include "agx_d3dkmt_bridge.h"
+ #include "layout.h"
+
+ /* GPU virtual-address reservations are owned by dxgkrnl's process/adapter
+@@ -313,7 +314,11 @@ d3dkmt_make_resident(struct agx_d3dkmt_winsys *ws,
+       return false;
+    }
+
+-   return agx_d3dkmt_wait_paging(ws, mr.PagingFenceValue) == 0;
++   int wait_result = agx_d3dkmt_wait_paging(ws, mr.PagingFenceValue);
++   agx_d3dkmt_bridge_log_paging_wait(
++      ws, AGX_D3DKMT_BRIDGE_WAIT_MAKE_RESIDENT,
++      mr.PagingFenceValue, wait_result);
++   return wait_result == 0;
+ }
+
+ static bool
+@@ -1159,6 +1165,9 @@ d3dkmt_bo_bind(struct agx_device *dev,
+                                   completion_value, 10000u);
+    else
+       ret = 0;
++   agx_d3dkmt_bridge_log_paging_wait(
++      ws, AGX_D3DKMT_BRIDGE_WAIT_UPDATE_GPUVA,
++      completion_value, ret);
+    if (ret != 0)
+       agx_d3dkmt_mark_device_lost(ws, NULL);
+
+@@ -2061,5 +2070,9 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
+ {
+    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
++   const char *diag_stage = "entry";
++   agx_kmt_handle diag_fence = 0;
++   agx_kmt_handle diag_context = 0;
++   uint32_t diag_queue = 0;
+    int ret = -1;
+
+    simple_mtx_lock(&ws->lock);
+@@ -2072,6 +2085,7 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
+    if (slot == ws->ctx_capacity) {
+       /* A realloc would invalidate a ctx pointer held by submit(). */
+       if (ws->active_submits != 0) {
++         diag_stage = "grow-active-submits";
+          errno = EBUSY;
+          goto out;
+       }
+@@ -2080,6 +2094,7 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
+       struct agx_d3dkmt_ctx *ctxs =
+          realloc(ws->ctxs, (size_t)cap * sizeof(*ctxs));
+       if (ctxs == NULL) {
++         diag_stage = "grow-realloc";
+          errno = ENOMEM;
+          goto out;
+       }
+@@ -2091,12 +2106,14 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
+    struct agx_d3dkmt_ctx *ctx = &ws->ctxs[slot];
+    memset(ctx, 0, sizeof(*ctx));
+
++   diag_stage = "sync-create";
+    /* Per-context completion fence, used only for staging-ring recycling. */
+    struct agx_kmt_createsyncobj2 fence = {
+       .hDevice = ws->device,
+       .Info = {.Type = AGX_KMT_SYNC_MONITORED_FENCE},
+    };
+    agx_kmt_status st = ws->fns.CreateSynchronizationObject2(&fence);
++   diag_fence = fence.hSyncObject;
+    if (!AGX_KMT_SUCCESS(st)) {
+       ret = agx_d3dkmt_fail(st);
+       goto out;
+@@ -2108,6 +2126,7 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
+    /* Pre-validate with the miniport's own validator rather than a private
+     * copy of the rules, so a rejection here means the same thing it would
+     * mean in the kernel (CONTRACT.md SS5.2). */
++   diag_stage = "context-private-validate";
+    if (agxw_context_private_validate(&priv, sizeof(priv), ws->policy.usc_base,
+                                      ws->policy.usc_size) != 0) {
+       struct agx_kmt_destroysyncobj d = {.hSyncObject = fence.hSyncObject};
+@@ -2128,7 +2147,9 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
+       .PrivateDriverDataSize = sizeof(priv),
+    };
+
++   diag_stage = "context-create";
+    st = ws->fns.CreateContextVirtual(&create);
++   diag_context = create.hContext;
+    if (!AGX_KMT_SUCCESS(st)) {
+       struct agx_kmt_destroysyncobj d = {.hSyncObject = fence.hSyncObject};
+       ws->fns.DestroySynchronizationObject(&d);
+@@ -2147,9 +2168,20 @@ d3dkmt_queue_create(struct agx_device *dev, struct drm_asahi_queue_create *q)
+    /* queue_id is a dense slot index, not the D3DKMT context handle: it is
+     * stored in drm_asahi_submit::queue_id and looked up on every submit. */
+    q->queue_id = slot + 1;
++   diag_queue = q->queue_id;
++   diag_stage = "complete";
+    ret = 0;
+
+ out:
+    simple_mtx_unlock(&ws->lock);
++   if (agxw_bridge_is_sentinel(ws->device))
++      agx_bridge_valog(
++         "QUEUE winsys-create provider_slot=%u stage=%s ctx_slot=%u "
++         "queue=%u priority=%u usc=0x%llx sync=0x%08x token=0x%08x "
++         "ret=%d errno=%d",
++         agxw_bridge_slot_of_sentinel(ws->device), diag_stage, slot,
++         diag_queue, q->priority, (unsigned long long)q->usc_exec_base,
++         (unsigned)diag_fence, (unsigned)diag_context, ret,
++         ret == 0 ? 0 : errno);
+    return ret;
+ }
+@@ -2160,6 +2191,11 @@ d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
+    struct agx_d3dkmt_ctx *ctx = ctx_get(ws, q->queue_id);
+    if (ctx == NULL) {
+       simple_mtx_unlock(&ws->lock);
++      if (agxw_bridge_is_sentinel(ws->device))
++         agx_bridge_valog(
++            "QUEUE winsys-destroy provider_slot=%u stage=lookup queue=%u "
++            "ret=-1 errno=%d",
++            agxw_bridge_slot_of_sentinel(ws->device), q->queue_id, EINVAL);
+       errno = EINVAL;
+       return -1;
+    }
+@@ -2167,5 +2203,13 @@ d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
+    if (ctx->submit_refs != 0 || ctx->completion_unknown) {
++      const uint32_t diag_refs = ctx->submit_refs;
++      const bool diag_unknown = ctx->completion_unknown;
+       simple_mtx_unlock(&ws->lock);
++      if (agxw_bridge_is_sentinel(ws->device))
++         agx_bridge_valog(
++            "QUEUE winsys-destroy provider_slot=%u stage=busy queue=%u "
++            "refs=%u unknown=%u ret=-1 errno=%d",
++            agxw_bridge_slot_of_sentinel(ws->device), q->queue_id,
++            diag_refs, diag_unknown ? 1u : 0u, EBUSY);
+       errno = EBUSY;
+       return -1;
+    }
+@@ -2187,7 +2228,15 @@ d3dkmt_queue_destroy(struct agx_device *dev, struct drm_asahi_queue_destroy *q)
+    }
+
+    struct agx_kmt_destroysyncobj d = {.hSyncObject = local.fence};
+-   ws->fns.DestroySynchronizationObject(&d);
++   agx_kmt_status sync_status = ws->fns.DestroySynchronizationObject(&d);
++   if (agxw_bridge_is_sentinel(ws->device))
++      agx_bridge_valog(
++         "QUEUE winsys-destroy provider_slot=%u stage=complete queue=%u "
++         "token=0x%08x sync=0x%08x context_status=0x%08x "
++         "sync_status=0x%08x ret=0 errno=0",
++         agxw_bridge_slot_of_sentinel(ws->device), q->queue_id,
++         (unsigned)local.hContext, (unsigned)local.fence,
++         (unsigned)destroy_status, (unsigned)sync_status);
+    return 0;
+ }
+
+@@ -2492,7 +2493,15 @@
+    if (params_status != 0)
+       goto fail_params;
+
+-   bool device_status = d3dkmt_device_lease_acquire(ws);
++   /* Runtime-device bridge: instead of D3DKMTCreateDevice, adopt the D3D
++    * runtime's device + callbacks from the Aurora UMD and install callback-
++    * backed device-scope entries into ws->fns. Default (env unset) is the
++    * unchanged D3DKMTCreateDevice path. See gpu/honeykrisp-port/bridge. */
++   bool device_status;
++   if (agx_d3dkmt_bridge_enabled())
++      device_status = agx_d3dkmt_bridge_install(ws);
++   else
++      device_status = d3dkmt_device_lease_acquire(ws);
+    if (enum_log_enabled())
+       fprintf(stderr,
+               "NTAGX_ENUM create_device status=%u device=0x%08x shared=%u\n",
+@@ -2531,6 +2540,8 @@
+    return true; /* caller then runs agx_open_device() */
+
+ fail_device:;
++   if (agxw_bridge_is_sentinel(ws->device))
++      agx_d3dkmt_bridge_uninstall(ws);
+    d3dkmt_device_lease_release(ws);
+ fail_params:
+    free(ws->params);
+@@ -2599,6 +2610,8 @@
+    ws->fns.DestroyPagingQueue(&dpq);
+
+    d3dkmt_device_lease_release(ws);
++   if (agxw_bridge_is_sentinel(ws->device))
++      agx_d3dkmt_bridge_uninstall(ws);
+
+    struct agx_kmt_closeadapter ca = {.hAdapter = ws->adapter};
+    ws->fns.CloseAdapter(&ca);

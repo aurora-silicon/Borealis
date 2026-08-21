@@ -1,0 +1,137 @@
+--- a/src/asahi/lib/agx_device.c
++++ b/src/asahi/lib/agx_device.c
+@@ -23,6 +23,14 @@
+ #include "layout.h"
+ #include "libagx_dgc.h"
+ #include "libagx_shaders.h"
++
++/* Shared-VM runtime-device bridge (D3DKMT build only; see agx_va.c). */
++#if defined(_WIN32) && defined(__has_include)
++#  if __has_include("agx_bridge_vma.h")
++#    include "agx_bridge_vma.h"
++#    define HK_HAVE_BRIDGE_VMA 1
++#  endif
++#endif
+
+ #include <fcntl.h>
+ #ifdef HAVE_LIBDRM
+@@ -813,6 +821,14 @@
+    util_vma_heap_init(&dev->main_heap, user_start, user_size);
+    util_vma_heap_init(&dev->usc_heap, dev->shader_base, shader_size);
+
++#ifdef HK_HAVE_BRIDGE_VMA
++   /* The process/adapter root is one VM. Failure to join must abort device
++    * open: falling back to a private allocator would alias live GPU VAs. */
++   if (!agx_bridge_vma_register(dev, user_start, user_size, dev->shader_base,
++                                shader_size))
++      return false;
++#endif
++
+    dev->vm_id = vm_create.vm_id;
+
+    glsl_type_singleton_init_or_ref();
+@@ -829,11 +845,20 @@
+     */
+    {
+       void *bo = agx_bo_create(dev, 16384, 0, 0, "Zero page");
++      if (bo == NULL)
++         goto fail_bootstrap;
++#ifdef HK_HAVE_BRIDGE_VMA
++      int ret = agx_bridge_vma_bootstrap_bind(
++         dev, bo, AGX_ZERO_PAGE_ADDRESS, 16384, 0, DRM_ASAHI_BIND_READ,
++         "zero");
++#else
+       int ret = agx_bo_bind(dev, bo, AGX_ZERO_PAGE_ADDRESS, 16384, 0,
+                             DRM_ASAHI_BIND_READ);
++#endif
+       if (ret) {
+          fprintf(stderr, "Failed to bind zero page");
+-         return false;
++         agx_bo_unreference(dev, bo);
++         goto fail_bootstrap;
+       }
+
+       dev->zero_bo = bo;
+@@ -841,11 +866,20 @@
+
+    {
+       void *bo = agx_bo_create(dev, AIL_PAGESIZE, 0, 0, "Scratch page");
++      if (bo == NULL)
++         goto fail_bootstrap;
++#ifdef HK_HAVE_BRIDGE_VMA
++      int ret = agx_bridge_vma_bootstrap_bind(
++         dev, bo, AGX_SCRATCH_PAGE_ADDRESS, AIL_PAGESIZE, 0,
++         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "scratch");
++#else
+       int ret = agx_bo_bind(dev, bo, AGX_SCRATCH_PAGE_ADDRESS, AIL_PAGESIZE, 0,
+                             DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
++#endif
+       if (ret) {
+          fprintf(stderr, "Failed to bind zero page");
+-         return false;
++         agx_bo_unreference(dev, bo);
++         goto fail_bootstrap;
+       }
+
+       dev->scratch_bo = bo;
+@@ -858,22 +892,49 @@
+
+    void *bo = agx_bo_create(dev, LIBAGX_PRINTF_BUFFER_SIZE, 0, AGX_BO_WRITEBACK,
+                             "Printf/abort");
++   if (bo == NULL)
++      goto fail_bootstrap;
+
++#ifdef HK_HAVE_BRIDGE_VMA
++   ret = agx_bridge_vma_bootstrap_bind(
++      dev, bo, LIBAGX_PRINTF_BUFFER_ADDRESS, LIBAGX_PRINTF_BUFFER_SIZE, 0,
++      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "printf");
++#else
+    ret = agx_bo_bind(dev, bo, LIBAGX_PRINTF_BUFFER_ADDRESS,
+                      LIBAGX_PRINTF_BUFFER_SIZE, 0,
+                      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
++#endif
+    if (ret) {
+       fprintf(stderr, "Failed to bind printf buffer");
+-      return false;
++      agx_bo_unreference(dev, bo);
++      goto fail_bootstrap;
+    }
+
+    u_printf_init(&dev->printf, bo, agx_bo_map(bo));
+    return true;
++
++fail_bootstrap:
++#ifdef HK_HAVE_BRIDGE_VMA
++   agx_bridge_vma_bootstrap_unbind_all(dev);
++#endif
++   agx_bo_unreference(dev, dev->scratch_bo);
++   dev->scratch_bo = NULL;
++   agx_bo_unreference(dev, dev->zero_bo);
++   dev->zero_bo = NULL;
++#ifdef HK_HAVE_BRIDGE_VMA
++   agx_bridge_vma_unregister(dev);
++#endif
++   return false;
+ }
+
+ void
+ agx_close_device(struct agx_device *dev)
+ {
++#ifdef HK_HAVE_BRIDGE_VMA
++   /* Fixed aliases are outside bo->va, so retire them explicitly while their
++    * callback-owned allocation handles and runtime device are still alive. */
++   agx_bridge_vma_bootstrap_unbind_all(dev);
++#endif
+    agx_bo_unreference(dev, dev->printf.bo);
+    agx_bo_unreference(dev, dev->zero_bo);
+    agx_bo_unreference(dev, dev->scratch_bo);
+@@ -882,6 +943,9 @@
+    util_sparse_array_finish(&dev->bo_map);
+    agxdecode_destroy_context(dev->agxdecode);
+
++#ifdef HK_HAVE_BRIDGE_VMA
++   agx_bridge_vma_unregister(dev);
++#endif
+    util_vma_heap_finish(&dev->main_heap);
+    util_vma_heap_finish(&dev->usc_heap);
+    glsl_type_singleton_decref();

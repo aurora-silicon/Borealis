@@ -1,0 +1,49 @@
+From: Aurora Silicon <aurora@nstudio.io>
+Subject: [PATCH] default the sysmem heap to a measured share of the AGBP carveout
+
+hk_get_sysmem_heap_size() falls back to a share of SYSTEM RAM (~6867 MiB here)
+while every allocation is backed by the 1 GiB AppleAgxWddm carveout. A client
+then budgets against memory that does not exist and is refused mid-frame.
+
+Measured on hardware: at 896 MiB the KMD refused before the client's own
+eviction engaged, DWM took D3DERR_OUTOFVIDEOMEMORY partway through building its
+swapchain, tore it down and rebuilt it forever -- 18+ rebuilds, 74 buffers,
+~900 MB held, and a black desktop. At 640 MiB the client evicts first: zero OOM
+failures, the rebuild loop stops after 7, and the compositor stays up.
+
+---
+diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
+index cc5fd0f6a8e..1da1b4517e2 100644
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -1172,9 +1172,30 @@ hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
+    if (pdev->sysmem)
+       return pdev->sysmem;
+
++#ifdef _WIN32
++   /* Aurora/D3DKMT: the heap is the AppleAgxWddm AGBP carveout, not a share of
++    * system RAM.  os_get_gpu_heap_size() reports ~6867 MiB here against a
++    * carveout of exactly 1 GiB, so a client budgets against memory that does
++    * not exist, over-commits, and is refused.
++    *
++    * 640 MiB is measured, not arbitrary.  The carveout also backs the driver's
++    * own allocations and the display primaries, and at 896 MiB the KMD refused
++    * before the client's own eviction engaged: DWM took
++    * D3DERR_OUTOFVIDEOMEMORY mid-swapchain, tore it down and rebuilt forever
++    * (18+ rebuilds, 74 buffers, ~900 MB held, black screen). At 640 MiB the
++    * client evicts first -- zero OOM, the rebuild loop stops, the compositor
++    * stays up.
++    *
++    * Assign, do not merely return: hk_get_sysmem_heap_available() computes
++    * pdev->sysmem - total_used, and a zero sysmem underflows there.  HK_SYSMEM
++    * still overrides this; it is applied before this function runs. */
++   pdev->sysmem = 640ull * 1024ull * 1024ull;
++   return pdev->sysmem;
++#else
+    struct hk_instance *instance = hk_physical_device_instance(pdev);
+    return os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
+                                &instance->drirc.misc.heap_memory_percent);
++#endif
+ }
+
+ static uint64_t

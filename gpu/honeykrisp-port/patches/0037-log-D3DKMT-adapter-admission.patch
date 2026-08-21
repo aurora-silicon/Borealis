@@ -59,11 +59,11 @@ index 00000000000..11111111111 100644
 +              "NTAGX_ENUM identity adapter=0x%08x query=0x%08x "
 +              "magic=0x%08x version=%u size=%u chip=0x%04x gen=%u "
 +              "variant=0x%02x revision=0x%02x contract=%u params=%u "
-+              "reserved=%u parse=%d\n",
++              "submit_private_max=%u parse=%d\n",
 +              (unsigned)adapter, (unsigned)status, blob.magic, blob.version,
 +              blob.struct_size, blob.chip_id, blob.gpu_generation,
 +              blob.gpu_variant, blob.gpu_revision, blob.contract_version,
-+              blob.params_blob_size, blob.reserved, parsed);
++              blob.params_blob_size, blob.submit_private_max_version, parsed);
 +   return parsed == AGX_D3DKMT_OK;
  }
  

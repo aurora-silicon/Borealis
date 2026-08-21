@@ -1,0 +1,54 @@
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -377,10 +377,25 @@
+       .external_type = external_type,
+    };
+
+-   const bool expected_resource =
++   bool expected_resource =
+       external_type != AGX_D3DKMT_EXTERNAL_MEMORY_NONE;
+-   const bool expected_global =
++   bool expected_global =
+       external_type == AGX_D3DKMT_EXTERNAL_MEMORY_OPAQUE_WIN32_KMT;
++   /* Bridge-mode export degrade (degraded-create tolerance): an exportable
++    * create with NO Triton resource handoff pending is converted by the
++    * bridge into a plain VM-private allocation rather than refused
++    * (0.1.339: 475x REFUSED no-handoff was every compositor allocation
++    * failure). The record is then legitimately resourceless; accept it and
++    * drop the external type so a later export attempt fails cleanly at
++    * bo_export (record.resource == 0) instead of here. Non-bridge builds
++    * keep the strict shape check. */
++   if (agxw_bridge_is_sentinel(ws->device) && expected_resource &&
++       record->allocation != 0 && record->resource == 0 &&
++       record->global_share == 0) {
++      record->external_type = AGX_D3DKMT_EXTERNAL_MEMORY_NONE;
++      expected_resource = false;
++      expected_global = false;
++   }
+    if (record->allocation == 0 || (!!record->resource != expected_resource) ||
+        (!!record->global_share != expected_global)) {
+       errno = EIO;
+@@ -420,6 +435,23 @@
+    dev->max_handle = MAX2(dev->max_handle, handle);
+    simple_mtx_unlock(&dev->bo_map_lock);
+
++   /* util_sparse_array_get grows its node tree on demand and returns NULL on
++    * allocation failure; release builds compile the zero-slot assert out, so
++    * without this guard the field writes below would be the process's first
++    * dereference of NULL (adopt-null-bo hardening, after the 0.1.340 LogonUI
++    * access violations in this flow). Fail the allocation cleanly instead. */
++   if (bo == NULL) {
++      simple_mtx_lock(&ws->lock);
++      struct agx_d3dkmt_allocation_record released;
++      bool found =
++         agx_d3dkmt_pool_release_record(&ws->pool, handle, &released);
++      simple_mtx_unlock(&ws->lock);
++      if (found)
++         d3dkmt_destroy_record(ws, &released);
++      fprintf(stderr, "d3dkmt_adopt_allocation: BO map slot unavailable\n");
++      return NULL;
++   }
++
+    assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
+    bo->dev = dev;
+    bo->size = size;

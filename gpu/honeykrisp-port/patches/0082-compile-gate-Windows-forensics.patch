@@ -1,0 +1,149 @@
+--- a/src/asahi/lib/agx_bo.c
++++ b/src/asahi/lib/agx_bo.c
+@@ -354,6 +354,7 @@
+ /* NTAGX_BO_LOG=1 prints the identity of every BO.  Read straight from the
+  * environment rather than via dev->debug, so "the flag was not read" can never
+  * be mistaken for "the thing did not happen".  Cached; agx_bo_create is hot. */
++#if AGX_GPU_DIAG >= 2
+ bool
+ ntagx_bo_log_enabled(void)
+ {
+@@ -364,6 +365,7 @@
+    }
+    return cached == 1;
+ }
++#endif
+
+ struct agx_bo *
+ agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
+--- a/src/asahi/lib/agx_bo.h
++++ b/src/asahi/lib/agx_bo.h
+@@ -132,7 +132,11 @@
+    return (((uint64_t)queue) << 32) | syncobj;
+ }
+
++#if AGX_GPU_DIAG >= 2
+ bool ntagx_bo_log_enabled(void);
++#else
++#define ntagx_bo_log_enabled() false
++#endif
+
+ struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
+                              unsigned align, enum agx_bo_flags flags,
+--- a/src/asahi/lib/agx_device_win.c
++++ b/src/asahi/lib/agx_device_win.c
+@@ -448,6 +448,7 @@
+  * As with the bind-time check, every verdict is computed inside the KMD
+  * against live state and arrives as a flag; userspace only prints it.
+  */
++#if AGX_GPU_DIAG >= 2
+ static uint32_t ntagx_last_work_generation;
+ static uint64_t ntagx_shader_probe_va;
+
+@@ -786,6 +787,7 @@
+                  (int)q.cdm_walk_status);
+    }
+ }
++#endif
+
+ /*
+  * ---------------------------------------------------------------------------
+@@ -808,6 +810,7 @@
+  * path, before any validation, and are read here.
+  * ---------------------------------------------------------------------------
+  */
++#if AGX_GPU_DIAG >= 2
+ bool
+ ntagx_fence_log_enabled(void)
+ {
+@@ -1178,6 +1181,7 @@
+    }
+    simple_mtx_unlock(&ntagx_counter_mtx);
+ }
++#endif
+
+ static int
+ win_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+@@ -1190,11 +1194,15 @@
+    /* NTAGX_SUBMIT_LOG=1 reports what was actually handed to the kernel and
+     * what the kernel said about it: a cmdbuf_size of 0 or a null cmdbuf means
+     * the GPU was asked to do nothing and signalled accordingly. */
++#if AGX_GPU_DIAG >= 2
+    static int submit_log = -1;
+    if (submit_log < 0) {
+       const char *v = getenv("NTAGX_SUBMIT_LOG");
+       submit_log = (v && v[0] && v[0] != '0') ? 1 : 0;
+    }
++#else
++   const int submit_log = 0;
++#endif
+
+    if (submit_log) {
+       fprintf(stderr,
+@@ -1211,8 +1219,10 @@
+    if (submit_log)
+       fprintf(stderr, "NTAGX_SUBMIT: ioctl returned %d\n", submit_ret);
+
++#if AGX_GPU_DIAG >= 2
+    if (submit_ret == 0)
+       ntagx_submit_verify(dev);
++#endif
+
+    /*
+     * The BEFORE half of the bracket. Nothing of this submission has completed
+--- a/src/asahi/lib/agx_device_win.h
++++ b/src/asahi/lib/agx_device_win.h
+@@ -86,7 +86,11 @@
+  * "nothing happened", a flag that was never parsed and a thing that never
+  * happened look identical.
+  */
++#if AGX_GPU_DIAG >= 2
+ bool ntagx_fence_log_enabled(void);
++#else
++#define ntagx_fence_log_enabled() false
++#endif
+
+ /*
+  * Sample the KMD's cumulative completion-path counters and print them with
+@@ -101,7 +105,11 @@
+  *
+  * Read-only in the kernel and free of side effects here beyond stderr.
+  */
++#if AGX_GPU_DIAG >= 2
+ void ntagx_completion_counters_report(void *hdev, const char *when);
++#else
++#define ntagx_completion_counters_report(...) ((void)0)
++#endif
+
+ /*
+  * honeykrisp-h1-execution.md SS3.1: the Windows util_sync_provider
+--- a/src/asahi/lib/agx_bg_eot.c
++++ b/src/asahi/lib/agx_bg_eot.c
+@@ -37,8 +37,12 @@
+ static bool
+ agx_bg_eot_log_enabled(void)
+ {
++#if AGX_GPU_DIAG >= 2
+    const char *value = getenv("NTAGX_BG_EOT_LOG");
+    return value != NULL && value[0] != '\0' && value[0] != '0';
++#else
++   return false;
++#endif
+ }
+
+ static uint32_t
+--- a/src/asahi/lib/agx_device_d3dkmt.c
++++ b/src/asahi/lib/agx_device_d3dkmt.c
+@@ -2373,8 +2373,12 @@
+ static bool
+ enum_log_enabled(void)
+ {
++#if AGX_GPU_DIAG >= 2
+    const char *value = getenv("NTAGX_ENUM_LOG");
+    return value != NULL && value[0] != '\0' && value[0] != '0';
++#else
++   return false;
++#endif
+ }
+
+ static bool

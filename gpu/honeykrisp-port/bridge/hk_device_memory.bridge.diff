@@ -1,0 +1,137 @@
+--- a/src/asahi/vulkan/hk_device_memory.c
++++ b/src/asahi/vulkan/hk_device_memory.c
+@@ -274,6 +274,37 @@
+ }
+ #endif
+
++#ifdef HK_HAVE_BRIDGE_HOOKS
++/* Console-free vkAllocateMemory failure breadcrumbs: DWM/LogonUI have no
++ * stderr, and a refusal here (above the winsys/KMD) is otherwise invisible. */
++static void
++hk_alloc_faillog(const char *reason, VkResult result,
++                 const VkMemoryAllocateInfo *info, uint64_t aligned_size,
++                 uint32_t property_flags, uint32_t handle_types,
++                 bool dedicated_image, uint64_t heap_size, uint64_t heap_used,
++                 int err)
++{
++   agx_bridge_valog(
++      "HK ALLOC FAIL reason=%s vk=%d size=%llu aligned=%llu typeIndex=%u "
++      "props=0x%x handleTypes=0x%x dedicatedImage=%u heap=%llu/%llu errno=%d",
++      reason, (int)result,
++      (unsigned long long)(info != NULL ? info->allocationSize : 0),
++      (unsigned long long)aligned_size,
++      info != NULL ? info->memoryTypeIndex : ~0u, property_flags,
++      handle_types, dedicated_image ? 1u : 0u,
++      (unsigned long long)heap_used, (unsigned long long)heap_size, err);
++}
++#define HK_ALLOC_FAILLOG(reason, result)                                       \
++   hk_alloc_faillog((reason), (result), pAllocateInfo, aligned_size_diag,      \
++                    type != NULL ? type->propertyFlags : 0u,                   \
++                    (uint32_t)handle_types,                                    \
++                    dedicated_info != NULL &&                                  \
++                       dedicated_info->image != VK_NULL_HANDLE,                \
++                    heap_size_diag, heap_used_diag, errno)
++#else
++#define HK_ALLOC_FAILLOG(reason, result) ((void)0)
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+                   const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMem)
+@@ -311,6 +342,14 @@
+    }
+ #endif
+
++   /* Failure-breadcrumb state, refined as the function progresses. */
++   uint64_t aligned_size_diag = 0;
++   uint64_t heap_size_diag = 0;
++   uint64_t heap_used_diag = 0;
++   (void)aligned_size_diag;
++   (void)heap_size_diag;
++   (void)heap_used_diag;
++
+    VkExternalMemoryHandleTypeFlags handle_types = 0;
+    if (export_info != NULL)
+       handle_types |= export_info->handleTypes;
+@@ -335,6 +374,8 @@
+        (win32_info != NULL && export_info != NULL &&
+         export_info->handleTypes != 0 &&
+         export_info->handleTypes != win32_info->handleType)) {
++      HK_ALLOC_FAILLOG("external-handle-combo",
++                       VK_ERROR_INVALID_EXTERNAL_HANDLE);
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    }
+ #endif
+@@ -344,11 +385,17 @@
+    uint32_t alignment = 16384; /* Apple page size */
+
+    struct hk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
+-   if (p_atomic_read(&heap->used) > heap->size)
++   heap_size_diag = heap->size;
++   heap_used_diag = p_atomic_read(&heap->used);
++   if (heap_used_diag > heap->size) {
++      HK_ALLOC_FAILLOG("heap-precheck-over-budget",
++                       VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
+
+    const uint64_t aligned_size =
+       align64(pAllocateInfo->allocationSize, alignment);
++   aligned_size_diag = aligned_size;
+
+    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
+                                  sizeof(*mem));
+@@ -380,6 +427,8 @@
+           (flags & ~mem->bo->flags)) {
+          if (mem->bo != NULL)
+             agx_bo_unreference(&dev->dev, mem->bo);
++         HK_ALLOC_FAILLOG("win32-import-postcheck",
++                          VK_ERROR_INVALID_EXTERNAL_HANDLE);
+          result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+          goto fail_alloc;
+       }
+@@ -454,6 +503,7 @@
+             agx_bo_create(&dev->dev, aligned_size, 0, bo_flags, "App memory");
+       }
+       if (!mem->bo) {
++         HK_ALLOC_FAILLOG("bo-create", VK_ERROR_OUT_OF_DEVICE_MEMORY);
+          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+          goto fail_alloc;
+       }
+@@ -464,6 +514,7 @@
+                          agx_rw_addr_to_ro(&dev->dev, mem->bo->va->addr),
+                          mem->bo->size, 0, DRM_ASAHI_BIND_READ);
+    if (ret) {
++      HK_ALLOC_FAILLOG("shadow-ro-bind", VK_ERROR_UNKNOWN);
+       result = vk_error(dev, VK_ERROR_UNKNOWN);
+       goto fail_bo;
+    }
+@@ -486,6 +537,8 @@
+
+    uint64_t heap_used = p_atomic_add_return(&heap->used, mem->bo->size);
+-   if (heap_used > heap->size) {
++   /* Aurora: the compositor's runtime-owned image is EXEMPT from this soft
++    * per-process cap.
++    *
++    * By this point the BO already exists -- it was created successfully out
++    * of the shared AGBP carveout, which the KMD arbitrates and which had
++    * 352 MiB free when this fired.  heap->size is only hk's own per-process
++    * accounting (pdev->sysmem / HK_SYSMEM), so failing here throws away a
++    * physically-valid allocation because of a counter.
++    *
++    * That is survivable for an ordinary texture and fatal for the scanout
++    * primary: DXVK grows its chunk cache to ~96% of whatever budget it is
++    * given, so the primary is always the allocation squeezed out no matter
++    * how large the cap is (measured at 448 and 640 MiB alike:
++    * "HK ALLOC FAIL reason=heap-over-budget size=24379392" x8 then x5, DWM
++    * gives up and never presents).  aurora_runtime_resource is set only for
++    * the private pNext 0x7ff84159 that DXVK stamps on the compositor's
++    * runtime-owned image, so this exempts exactly that surface and nothing
++    * else; the KMD remains the real arbiter and still refuses if the pool is
++    * genuinely out. */
++   if (heap_used > heap->size && !aurora_runtime_resource) {
+       heap_used_diag = heap_used;
+       HK_ALLOC_FAILLOG("heap-over-budget", VK_ERROR_OUT_OF_DEVICE_MEMORY);
+       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
+       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                        "Out of heap memory");

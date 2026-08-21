@@ -65,6 +65,11 @@ bounded_disasm_patch=$port/patches/0065-bound-AGX-disassembler-input.patch
 native_staging_patch=$port/patches/0066-publish-native-staging-read-range.patch
 absolute_usc_patch=$port/patches/0067-keep-absolute-USC-read-addresses.patch
 wait_alias_patch=$port/patches/0068-fix-D3DKMT-CPU-wait-aliasing.patch
+va_wait_patch=$port/patches/0080-use-synchronous-VA-fence-wait.patch
+scanout_donor_patch=$port/patches/0072-mark-Aurora-scanout-donor-BO.patch
+shared_semantics_patch=$port/patches/0073-distinguish-shared-from-shareable-BOs.patch
+geometry_heap_patch=$port/patches/0081-propagate-geometry-heap-allocation-failures.patch
+read_set_cache_patch=$port/patches/0083-cache-submit-readset-membership.patch
 
 [ -f "$patch" ] || { echo "missing $patch" >&2; exit 2; }
 [ -f "$external_patch" ] || { echo "missing $external_patch" >&2; exit 2; }
@@ -113,6 +118,26 @@ wait_alias_patch=$port/patches/0068-fix-D3DKMT-CPU-wait-aliasing.patch
     echo "missing $wait_alias_patch" >&2
     exit 2
 }
+[ -f "$va_wait_patch" ] || {
+    echo "missing $va_wait_patch" >&2
+    exit 2
+}
+[ -f "$scanout_donor_patch" ] || {
+    echo "missing $scanout_donor_patch" >&2
+    exit 2
+}
+[ -f "$shared_semantics_patch" ] || {
+    echo "missing $shared_semantics_patch" >&2
+    exit 2
+}
+[ -f "$geometry_heap_patch" ] || {
+    echo "missing $geometry_heap_patch" >&2
+    exit 2
+}
+[ -f "$read_set_cache_patch" ] || {
+    echo "missing $read_set_cache_patch" >&2
+    exit 2
+}
 [ -f "$bounded_disasm_patch" ] || {
     echo "missing $bounded_disasm_patch" >&2
     exit 2
@@ -152,6 +177,15 @@ git -C "$out" apply \
     --include='src/asahi/lib/agx_d3dkmt_core.h' \
     --include='src/asahi/lib/agx_d3dkmt_core_tests.c' \
     "$wait_alias_patch"
+git -C "$out" apply \
+    --include='src/asahi/lib/agx_d3dkmt_core.c' \
+    --include='src/asahi/lib/agx_d3dkmt_core.h' \
+    --include='src/asahi/lib/agx_d3dkmt_core_tests.c' \
+    "$scanout_donor_patch"
+git -C "$out" apply \
+    --include='src/asahi/lib/agx_d3dkmt_core.c' \
+    --include='src/asahi/lib/agx_d3dkmt_core_tests.c' \
+    "$shared_semantics_patch"
 git -C "$out" apply --include='src/asahi/vulkan/hk_aurora_scanout.h' \
     "$scanout_stride_patch"
 src=$out/src/asahi/lib
@@ -360,6 +394,15 @@ grep -Fq 'AGXW_SUBMIT_READ_SET_COMPLETE' "$read_set_patch"
 grep -Fq 'test_read_range_canonicalization' "$read_set_patch"
 grep -Fq '0064-publish-complete-CPU-read-set.patch' "$port/build-windows.sh"
 
+# The full host-coherent safety declaration must still be copied into every
+# submit, but unchanged membership must not rescan max_handle or allocate a
+# fresh private blob on the hot path. Creation/mapping/retirement and all
+# external-import paths invalidate the cache, whose storage is context-owned
+# until queue teardown.
+python3 "$here/test_submit_readset_cache_contract.py" \
+    --patch "$read_set_cache_patch" \
+    --build "$port/build-windows.sh"
+
 # The byte-exact DMA payload is normally smaller than one native page and is
 # deliberately rejected by the shared range validator. The submit declaration
 # must therefore use the staging allocation's aligned size.
@@ -397,6 +440,32 @@ if grep -Eq '^\+[[:space:]]*(ResetEvent|WaitForSingleObject|CreateEventW)' \
     exit 3
 fi
 grep -Fq '0068-fix-D3DKMT-CPU-wait-aliasing.patch' \
+    "$port/build-windows.sh"
+
+# GPUVA completion is a correctness interlock, not a deadline. A live DWM
+# capture proved Sleep(1) can remain asleep after the monitored value reaches
+# its target, so this exact call must select 0068's synchronous NULL-event
+# D3DKMT path and the production build must apply it last.
+grep -Fq 'completion_value, AGX_D3DKMT_INFINITE);' "$va_wait_patch"
+if grep -Eq '^\+[[:space:]]*.*(Sleep|SwitchToThread|10000u)' \
+    "$va_wait_patch"; then
+    echo "GPUVA completion patch still introduces polling or a deadline" >&2
+    exit 3
+fi
+grep -Fq '0080-use-synchronous-VA-fence-wait.patch' \
+    "$port/build-windows.sh"
+
+# A failed lazy heap allocation must remain retryable and propagate through
+# command-buffer state. This contract also exercises exact-fit heap arithmetic
+# so the GPU-side allocator does not reject its last valid byte range.
+python3 "$here/test_hk_geometry_heap_contract.py"
+
+# SHARED is Mesa's no-local-cache lifetime bit; only SHAREABLE means the BO
+# needs an OS resource/share handle. Explicit Win32 external allocations set
+# both, while SHARED-only query/timestamp storage stays VM-private.
+grep -Fq 'agx_bo_flags & AGX_D3DKMT_BO_SHAREABLE' \
+    "$shared_semantics_patch"
+grep -Fq '0073-distinguish-shared-from-shareable-BOs.patch' \
     "$port/build-windows.sh"
 
 # The generated decoder looks ahead by sixteen bytes, while callers supply an
