@@ -1,9 +1,10 @@
 #!/bin/zsh
 # SPDX-License-Identifier: MIT
 #
-# Build, embed-sign, and stage the AppleAgxWddm package. MakeCat and SignTool
-# run in a throwaway WinPE VM so the catalog follows the normal Windows WDK
-# signing path. The host only embed-signs the binary before MakeCat hashes it.
+# Build, embed-sign, and stage the AppleAgxWddm package. MakeCat normally runs
+# on the Windows ARM64 guest; QEMU WinPE is an explicit emergency fallback for
+# times when that guest is unavailable. The host embed-signs every PE before
+# MakeCat hashes it, then signs and verifies the completed catalog.
 set -euo pipefail
 
 script_dir=${0:A:h}
@@ -18,6 +19,7 @@ umd_build=${AURORA_UMD_BUILD_DIR:-$project_dir/build/aurora-umd}
 honeykrisp_build=${HONEYKRISP_D3DKMT_BUILD_DIR:-$project_dir/build/honeykrisp-d3dkmt-windows/arm64}
 stage=${STAGE_DIR:-$project_dir/build/apple-agx-wddm-stage}
 stage_image=${STAGE_IMAGE:-$project_dir/build/apple-agx-wddm-stage.dmg}
+catalog_method=${AGX_WDDM_CATALOG_METHOD:-guest}
 asahi_root=${AURORA_ASAHI_WORKSPACE:?set AURORA_ASAHI_WORKSPACE to the toolchain workspace}
 wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
 sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
@@ -30,6 +32,9 @@ signtool=$sdk/bin/10.0.26100.0/arm64/signtool.exe
 }
 [[ $stage_image == $project_dir/build/apple-agx-wddm-stage.dmg ]] || {
     print -u2 "refusing an unexpected AppleAgxWddm stage image: $stage_image"; exit 2
+}
+[[ $catalog_method == guest || $catalog_method == qemu ]] || {
+    print -u2 'AGX_WDDM_CATALOG_METHOD must be guest or qemu'; exit 2
 }
 for required in "$driver_dir/build-macos.sh" "$driver_dir/AppleAgxWddm.cdf" \
     "$driver_dir/asahi_d3dkmt_icd.json" \
@@ -190,8 +195,19 @@ cleanup
 device=
 trap - EXIT HUP INT TERM
 
-STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" \
-    zsh "$script_dir/make-apple-agx-wddm-catalog-qemu.sh"
+case $catalog_method in
+    guest)
+        bash "$project_dir/tools/gputriage/make-catalog-on-guest.sh" "$stage"
+        rm -rf "$stage/signing"
+        (cd "$stage" && find . -type f ! -name SHA256SUMS.txt -print0 | \
+            LC_ALL=C sort -z | xargs -0 shasum -a 256) > "$stage/SHA256SUMS.txt"
+        "$script_dir/verify-apple-agx-wddm-package.sh" "$stage"
+        ;;
+    qemu)
+        STAGE_DIR="$stage" STAGE_IMAGE="$stage_image" \
+            zsh "$script_dir/make-apple-agx-wddm-catalog-qemu.sh"
+        ;;
+esac
 cp -f "$stage/package/AppleAgxWddm.cat" "$driver_build/AppleAgxWddm.cat"
 (cd "$driver_build" && shasum -a 256 AppleAgxWddm.sys \
     AppleAgxWddm.inf AppleAgxWddm.cat AuroraD3D11Triton.dll \
