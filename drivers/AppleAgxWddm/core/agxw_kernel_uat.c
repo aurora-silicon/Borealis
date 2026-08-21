@@ -811,6 +811,83 @@ int agxw_kernel_uat_map_pages(
         journal, journal_count, 1);
 }
 
+int agxw_kernel_uat_reconcile_pages(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    const uint64_t *physical_pages, uint32_t page_count,
+    const struct ntasi_agx_uat_prot *protection,
+    struct ntasi_agx_uat_path_snapshot *journal, size_t journal_count)
+{
+    struct agxw_kernel_uat_mapping *mapping;
+    size_t journal_used = 0;
+    uint32_t index;
+    int core_status = NTASI_AGX_UAT_OK;
+    int result;
+
+    if (mapper == NULL || physical_pages == NULL || protection == NULL ||
+        journal == NULL || journal_count < (size_t)page_count ||
+        mapper->configured == 0u ||
+        !agxw_kernel_uat_range_valid(mapper, device_address, page_count) ||
+        mapper->transaction_active != 0u ||
+        mapper->recovery_required != 0u) {
+        return mapper != NULL && mapper->recovery_required != 0u
+                   ? AGXW_KERNEL_UAT_ERR_RECOVERY_REQUIRED
+                   : AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+    mapping = agxw_kernel_uat_mapping_for_unmap(
+        mapper, device_address, page_count);
+    if (mapping == NULL)
+        return AGXW_KERNEL_UAT_ERR_NOT_FOUND;
+    for (index = 0u; index < page_count; index++) {
+        if (physical_pages[index] == 0u ||
+            (physical_pages[index] &
+             (NTASI_AGX_UAT_PAGE_SIZE - 1u)) != 0u ||
+            (physical_pages[index] >> 48) != 0u)
+            return AGXW_KERNEL_UAT_ERR_ARGUMENT;
+    }
+
+    /* A VidMm parent replacement makes the old mapper-owned descendants
+     * unreachable without changing the ownership record above. Reclaim those
+     * unreachable pages first, then rebuild the exact declared leaves through
+     * the current borrowed hierarchy. */
+    result = agxw_kernel_uat_reclaim_orphaned_owned_tables(mapper);
+    if (result != AGXW_KERNEL_UAT_OK)
+        return result;
+
+    agxw_kernel_uat_transaction_begin(mapper);
+    for (index = 0u; index < page_count; index++) {
+        uint64_t virtual_address = device_address +
+            (uint64_t)index * NTASI_AGX_UAT_PAGE_SIZE;
+
+        core_status = ntasi_agx_uat_snapshot_path(
+            &ntasi_agx_uat_params_g13g14, &agxw_kernel_uat_pt_ops,
+            mapper, mapper->ttbr, virtual_address,
+            &journal[journal_used]);
+        journal_used++;
+        if (core_status != NTASI_AGX_UAT_OK)
+            break;
+        core_status = ntasi_agx_uat_map_page(
+            &ntasi_agx_uat_params_g13g14, &agxw_kernel_uat_pt_ops,
+            mapper, mapper->ttbr, virtual_address,
+            physical_pages[index], protection);
+        if (core_status != NTASI_AGX_UAT_OK)
+            break;
+    }
+    if (core_status != NTASI_AGX_UAT_OK) {
+        int rollback_status = agxw_kernel_uat_transaction_rollback(
+            mapper, journal, journal_used);
+
+        if (rollback_status != AGXW_KERNEL_UAT_OK)
+            return rollback_status;
+        if (core_status == NTASI_AGX_UAT_ERR_MAPPED)
+            return AGXW_KERNEL_UAT_ERR_CONFLICT;
+        return mapper->platform_status != 0
+                   ? AGXW_KERNEL_UAT_ERR_PLATFORM
+                   : AGXW_KERNEL_UAT_ERR_CORE;
+    }
+    agxw_kernel_uat_transaction_commit(mapper);
+    return AGXW_KERNEL_UAT_OK;
+}
+
 int agxw_kernel_uat_unmap_pages(
     struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
     uint32_t page_count, struct ntasi_agx_uat_path_snapshot *journal,

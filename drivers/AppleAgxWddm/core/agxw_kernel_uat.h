@@ -128,6 +128,14 @@ int agxw_kernel_uat_map_pages(
     const uint64_t *physical_pages, uint32_t page_count,
     const struct ntasi_agx_uat_prot *protection,
     struct ntasi_agx_uat_path_snapshot *journal, size_t journal_count);
+/* Reassert one already-owned mapping after an external page-table owner has
+ * replaced a parent descriptor. The ownership record must match exactly;
+ * identical live leaves are no-ops and a different live leaf is a conflict. */
+int agxw_kernel_uat_reconcile_pages(
+    struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
+    const uint64_t *physical_pages, uint32_t page_count,
+    const struct ntasi_agx_uat_prot *protection,
+    struct ntasi_agx_uat_path_snapshot *journal, size_t journal_count);
 int agxw_kernel_uat_unmap_pages(
     struct agxw_kernel_uat_mapper *mapper, uint64_t device_address,
     uint32_t page_count, struct ntasi_agx_uat_path_snapshot *journal,

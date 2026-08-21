@@ -275,6 +275,9 @@ struct _AGXW_QUEUE_BACKEND_STATE {
 static PAGXW_QUEUE_RUNTIME AgxwQueueSubmitRuntimeLocked(
     _In_ PAGXW_QUEUE_BACKEND_STATE State,
     _In_ const struct agxw_submit_transaction *Transaction);
+static NTSTATUS AgxwQueueVmHeapReconcileStateLocked(
+    _Inout_ PAGXW_QUEUE_VM_HEAP_RUNTIME Runtime,
+    _Inout_ PAGXW_USER_UAT_STATE State);
 
 static VOID AgxwQueuePagesRelease(
     PAGXW_ADAPTER Adapter, PAGXW_KERNEL_ALLOCATION Allocation)
@@ -378,6 +381,13 @@ static NTSTATUS AgxwQueueVmHeapEnsureLocked(
                 *FailureStep = 113u;
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
+        status = AgxwQueueVmHeapReconcileStateLocked(
+            runtime, Device->UserUatState);
+        if (!NT_SUCCESS(status)) {
+            if (FailureStep != NULL)
+                *FailureStep = 118u;
+            return status;
+        }
         *Runtime = runtime;
         return STATUS_SUCCESS;
     }
@@ -407,6 +417,13 @@ static NTSTATUS AgxwQueueVmHeapEnsureLocked(
                 *FailureStep = 115u;
             return STATUS_INSUFFICIENT_RESOURCES;
         }
+        status = AgxwQueueVmHeapReconcileStateLocked(
+            candidate, Device->UserUatState);
+        if (!NT_SUCCESS(status)) {
+            if (FailureStep != NULL)
+                *FailureStep = 119u;
+            return status;
+        }
         candidate->AliasCount++;
         state->VmHeaps[Device->VmId] = candidate;
         *Runtime = candidate;
@@ -433,6 +450,7 @@ static NTSTATUS AgxwQueueVmHeapEnsureLocked(
     runtime->KmdProcess = Device->KmdProcess;
     runtime->Pasid = Device->Pasid;
     runtime->AliasCount = 1u;
+    AgxwUserUatStateMarkQueueReconciledLocked(Device->UserUatState);
     state->VmHeaps[Device->VmId] = runtime;
     *Runtime = runtime;
     return STATUS_SUCCESS;
@@ -571,6 +589,10 @@ static NTSTATUS AgxwQueueVmHeapBlockUnmapAllGenerationsLocked(
         if (AgxwQueueVmHeapStateSeenBeforeLocked(
                 Runtime, generation, vm_id))
             continue;
+        status = AgxwQueueVmHeapReconcileStateLocked(
+            Runtime, generation);
+        if (!NT_SUCCESS(status))
+            break;
         status = AgxwUserUatStateUnmapPagesLocked(
             generation, Block->Dva, Block->Backing.PageCount);
         if (!NT_SUCCESS(status))
@@ -605,6 +627,53 @@ static NTSTATUS AgxwQueueVmHeapBlockUnmapAllGenerationsLocked(
         }
     }
     return status;
+}
+
+/* VidMm can replace a borrowed parent table after a queue block was mapped.
+ * The heap allocator still owns the DVA/backing tuple, so reconcile that exact
+ * tuple through the current process hierarchy before firmware publication.
+ * A per-generation mutation serial makes the steady-state submit path O(1). */
+static NTSTATUS AgxwQueueVmHeapReconcileStateLocked(
+    _Inout_ PAGXW_QUEUE_VM_HEAP_RUNTIME Runtime,
+    _Inout_ PAGXW_USER_UAT_STATE State)
+{
+    uint32_t heap_class;
+    uint32_t block_index;
+
+    if (Runtime == NULL || Runtime->Adapter == NULL || State == NULL ||
+        !AgxwUserUatStateMatchesProcessLocked(
+            State, Runtime->Adapter, Runtime->KmdProcess, Runtime->Pasid))
+        return STATUS_INVALID_PARAMETER;
+    if (!AgxwUserUatStateNeedsQueueReconcileLocked(State))
+        return STATUS_SUCCESS;
+
+    for (heap_class = 0u; heap_class < NTASI_AGX_VM_HEAP_CLASS_COUNT;
+         heap_class++) {
+        const struct ntasi_agx_uat_prot *protection =
+            AgxwQueueVmHeapProtection(Runtime->Set.info[heap_class].access);
+
+        if (protection == NULL)
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        for (block_index = 0u;
+             block_index < NTASI_AGX_HEAP_MAX_BLOCKS; block_index++) {
+            PAGXW_QUEUE_VM_HEAP_BLOCK block =
+                &Runtime->Blocks[heap_class][block_index];
+            NTSTATUS status;
+
+            if (!block->Mapped)
+                continue;
+            if (block->Dva == 0u || block->Backing.PhysicalPages == NULL ||
+                block->Backing.PageCount == 0u)
+                return STATUS_DEVICE_CONFIGURATION_ERROR;
+            status = AgxwUserUatStateReconcilePagesLocked(
+                State, block->Dva, block->Backing.PhysicalPages,
+                block->Backing.PageCount, protection);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+    }
+    AgxwUserUatStateMarkQueueReconciledLocked(State);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS AgxwQueueFindProcessVmRuntimeLocked(
@@ -718,6 +787,9 @@ NTSTATUS AgxwQueueUnmapProcessRootGenerationLocked(
     status = AgxwQueueFindProcessVmRuntimeLocked(
         Adapter, KmdProcess, Pasid, &runtime);
     if (!NT_SUCCESS(status) || runtime == NULL)
+        return status;
+    status = AgxwQueueVmHeapReconcileStateLocked(runtime, State);
+    if (!NT_SUCCESS(status))
         return status;
     for (heap_class = 0u; heap_class < NTASI_AGX_VM_HEAP_CLASS_COUNT;
          heap_class++) {

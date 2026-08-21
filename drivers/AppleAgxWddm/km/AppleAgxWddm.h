@@ -4251,6 +4251,17 @@ NTSTATUS AgxwUserUatStateMapPagesLocked(
     _In_reads_(PageCount) const uint64_t *PhysicalPages,
     SIZE_T PageCount,
     _In_ const struct ntasi_agx_uat_prot *Protection);
+NTSTATUS AgxwUserUatStateReconcilePagesLocked(
+    _Inout_ PAGXW_USER_UAT_STATE State, uint64_t DeviceAddress,
+    _In_reads_(PageCount) const uint64_t *PhysicalPages,
+    SIZE_T PageCount,
+    _In_ const struct ntasi_agx_uat_prot *Protection);
+BOOLEAN AgxwUserUatStateNeedsQueueReconcileLocked(
+    _In_ PAGXW_USER_UAT_STATE State);
+VOID AgxwUserUatStateMarkQueueReconciledLocked(
+    _Inout_ PAGXW_USER_UAT_STATE State);
+VOID AgxwNoteUserUatProcessPageTableMutationLocked(
+    _Inout_ PAGXW_ADAPTER Adapter, _In_ HANDLE KmdProcess);
 NTSTATUS AgxwUserUatStateUnmapPagesLocked(
     _Inout_ PAGXW_USER_UAT_STATE State, uint64_t DeviceAddress,
     SIZE_T PageCount);

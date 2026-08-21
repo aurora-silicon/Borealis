@@ -3559,6 +3559,15 @@ static NTSTATUS AgxwUpdatePageTable(
             Adapter, root_process,
             (uint64_t)table_shadow->HardwarePhysicalAddress.QuadPart,
             agxw_page_table_entry_count(2u));
+    /* VidMm owns the process hierarchy and can replace a hardware-table twin
+     * while servicing any level of the logical update. That can orphan a
+     * descriptor below which the queue mapper installed KMD-only scratch
+     * leaves even though the allocation record and root PA are unchanged.
+     * Mark every configured generation for this process; the next submit or
+     * teardown reconciles the exact owned mappings before using them. */
+    if (Update->hProcess != NULL)
+        AgxwNoteUserUatProcessPageTableMutationLocked(
+            Adapter, Update->hProcess);
     return STATUS_SUCCESS;
 }
 

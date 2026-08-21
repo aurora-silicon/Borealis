@@ -21,6 +21,8 @@ struct _AGXW_USER_UAT_STATE {
     struct agxw_kernel_uat_ops Ops;
     struct agxw_kernel_uat_mapper Mapper;
     uint64_t RootPhysicalAddress;
+    uint64_t PageTableMutationGeneration;
+    uint64_t QueueReconciledGeneration;
     ULONG Pasid;
     ULONG ReferenceCount;
     BOOLEAN Configured;
@@ -947,6 +949,7 @@ static PAGXW_USER_UAT_STATE AgxwAllocateUserUatState(
     RtlZeroMemory(state, sizeof(*state));
     state->Adapter = Adapter;
     state->ReferenceCount = 1u;
+    state->PageTableMutationGeneration = 1u;
     state->Ops.context = state;
     state->Ops.allocate_page = AgxwUserUatAllocatePage;
     state->Ops.free_page = AgxwUserUatFreePage;
@@ -1088,8 +1091,11 @@ static NTSTATUS AgxwConfigureFreshUserUatStateLocked(
 
     status = AgxwQueueMapProcessRootGenerationLocked(
         Device->Adapter, Device->KmdProcess, Device->Pasid, State);
-    if (NT_SUCCESS(status))
+    if (NT_SUCCESS(status)) {
+        State->QueueReconciledGeneration =
+            State->PageTableMutationGeneration;
         return STATUS_SUCCESS;
+    }
 
     /* The queue helper rolls back every successful block mirror before it
      * returns failure, so this fresh mapper is empty and reusable. */
@@ -1271,8 +1277,6 @@ NTSTATUS AgxwEnsureUserUatConfiguredLocked(PAGXW_DEVICE Device)
         return STATUS_INVALID_PARAMETER;
     adapter = Device->Adapter;
     state = Device->UserUatState;
-    if (state->Configured)
-        return STATUS_SUCCESS;
     if (!AgxwProcessRootSnapshotLocked(
             adapter, Device->KmdProcess, Device->Pasid,
             &process_root, &root_entries))
@@ -1284,6 +1288,12 @@ NTSTATUS AgxwEnsureUserUatConfiguredLocked(PAGXW_DEVICE Device)
             &adapter->UserUat, Device->VmId, &context) !=
         AGXW_UAT_BACKEND_OK)
         return STATUS_INVALID_DEVICE_STATE;
+    if (AgxwUserUatStateMatchesProcessLocked(
+            state, adapter, Device->KmdProcess, Device->Pasid) &&
+        state->RootPhysicalAddress == process_root &&
+        context.root.physical_address == process_root &&
+        context.root_owned == 0u)
+        return STATUS_SUCCESS;
     if (context.root.physical_address != process_root ||
         context.root_owned != 0u) {
         result = agxw_uat_backend_context_set_root(
@@ -1382,6 +1392,88 @@ NTSTATUS AgxwUserUatStateMapPagesLocked(
         (uint32_t)PageCount, Protection, journal, PageCount);
     ExFreePoolWithTag(journal, AGXW_USER_UAT_JOURNAL_TAG);
     return AgxwUserUatStatus(State, result);
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwUserUatStateReconcilePagesLocked(
+    PAGXW_USER_UAT_STATE State, uint64_t DeviceAddress,
+    const uint64_t *PhysicalPages, SIZE_T PageCount,
+    const struct ntasi_agx_uat_prot *Protection)
+{
+    struct ntasi_agx_uat_path_snapshot *journal;
+    int result;
+
+    if (!AgxwUserUatStateIsConfiguredLocked(State) ||
+        PhysicalPages == NULL || Protection == NULL || PageCount == 0u ||
+        PageCount > UINT32_MAX ||
+        PageCount > MAXSIZE_T / sizeof(*journal) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    journal = (struct ntasi_agx_uat_path_snapshot *)ExAllocatePool2(
+        POOL_FLAG_PAGED, PageCount * sizeof(*journal),
+        AGXW_USER_UAT_JOURNAL_TAG);
+    if (journal == NULL)
+        return STATUS_NO_MEMORY;
+    result = agxw_kernel_uat_reconcile_pages(
+        &State->Mapper, DeviceAddress, PhysicalPages,
+        (uint32_t)PageCount, Protection, journal, PageCount);
+    ExFreePoolWithTag(journal, AGXW_USER_UAT_JOURNAL_TAG);
+    return AgxwUserUatStatus(State, result);
+}
+
+_Use_decl_annotations_
+BOOLEAN AgxwUserUatStateNeedsQueueReconcileLocked(
+    PAGXW_USER_UAT_STATE State)
+{
+    return AgxwUserUatStateIsConfiguredLocked(State) &&
+           State->QueueReconciledGeneration !=
+               State->PageTableMutationGeneration;
+}
+
+_Use_decl_annotations_
+VOID AgxwUserUatStateMarkQueueReconciledLocked(
+    PAGXW_USER_UAT_STATE State)
+{
+    if (AgxwUserUatStateIsConfiguredLocked(State))
+        State->QueueReconciledGeneration =
+            State->PageTableMutationGeneration;
+}
+
+_Use_decl_annotations_
+VOID AgxwNoteUserUatProcessPageTableMutationLocked(
+    PAGXW_ADAPTER Adapter, HANDLE KmdProcess)
+{
+    uint32_t vm_id;
+
+    if (Adapter == NULL || KmdProcess == NULL)
+        return;
+    for (vm_id = 1u; vm_id < AGXW_VM_CONTEXT_COUNT; vm_id++) {
+        PAGXW_DEVICE device = Adapter->UserDevices[vm_id];
+        PAGXW_USER_UAT_STATE state;
+        uint32_t previous;
+
+        if (device == NULL || device->Magic != AGXW_DEVICE_MAGIC ||
+            device->Adapter != Adapter || device->SystemDevice ||
+            device->KmdProcess != KmdProcess ||
+            device->UserUatState == NULL)
+            continue;
+        state = device->UserUatState;
+        if (!AgxwUserUatStateIsConfiguredLocked(state))
+            continue;
+        for (previous = 1u; previous < vm_id; previous++) {
+            PAGXW_DEVICE prior = Adapter->UserDevices[previous];
+
+            if (prior != NULL && prior->Magic == AGXW_DEVICE_MAGIC &&
+                prior->Adapter == Adapter &&
+                prior->UserUatState == state)
+                break;
+        }
+        if (previous < vm_id)
+            continue;
+        state->PageTableMutationGeneration++;
+        if (state->PageTableMutationGeneration == 0u)
+            state->PageTableMutationGeneration = 1u;
+    }
 }
 
 _Use_decl_annotations_

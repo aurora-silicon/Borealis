@@ -87,6 +87,19 @@ require("AgxwEnsureUserUatConfiguredLocked(Device)" in QUEUE and
         "agxw_uat_backend_context_set_root(" in KM_UAT and
         "AgxwProcessRootSnapshotLocked(" in KM_UAT,
         "queue creation does not bind a later D3DKMT device to the process root")
+ensure_start = KM_UAT.index("NTSTATUS AgxwEnsureUserUatConfiguredLocked")
+ensure_uat = KM_UAT[
+    ensure_start:
+    KM_UAT.index("static NTSTATUS AgxwUserUatStatus", ensure_start)
+]
+require("state->Configured)\n        return STATUS_SUCCESS;" not in ensure_uat and
+        "state->RootPhysicalAddress == process_root" in ensure_uat and
+        "context.root.physical_address == process_root" in ensure_uat and
+        "context.root_owned == 0u" in ensure_uat and
+        ensure_uat.index("AgxwProcessRootSnapshotLocked(") <
+        ensure_uat.index("return STATUS_SUCCESS;") <
+        ensure_uat.index("agxw_uat_backend_context_set_root("),
+        "a configured mapper can submit against a replaced process root")
 require("AgxwFindProcessUserUatStateLocked(" in KM_UAT and
         "candidate->KmdProcess != Device->KmdProcess" in KM_UAT and
         "candidate->UserUatState == NULL" in KM_UAT and
@@ -118,6 +131,22 @@ require("AgxwQueueVmHeapBlockMapAllGenerationsLocked(" in QUEUE and
         "AgxwQueueVmHeapBlockUnmapAllGenerationsLocked(" in QUEUE and
         "AgxwQueueVmHeapStateSeenBeforeLocked(" in QUEUE,
         "process-heap block changes are not mirrored once per live root generation")
+reconcile = QUEUE[
+    QUEUE.index("static NTSTATUS AgxwQueueVmHeapReconcileStateLocked(",
+                QUEUE.index("static NTSTATUS AgxwQueueVmHeapBlockUnmapAllGenerationsLocked")):
+    QUEUE.index("static NTSTATUS AgxwQueueFindProcessVmRuntimeLocked")
+]
+require("AgxwUserUatStateNeedsQueueReconcileLocked(State)" in reconcile and
+        "AgxwUserUatStateReconcilePagesLocked(" in reconcile and
+        "AgxwUserUatStateMarkQueueReconciledLocked(State);" in reconcile and
+        "block->Backing.PhysicalPages" in reconcile and
+        "block->Backing.PageCount" in reconcile,
+        "a VidMm parent replacement can leave owned queue leaves unreachable")
+require("AgxwNoteUserUatProcessPageTableMutationLocked(" in PAGING and
+        "if (Update->hProcess != NULL)" in PAGING and
+        "PageTableMutationGeneration" in KM_UAT and
+        "QueueReconciledGeneration" in KM_UAT,
+        "parent-table commits do not invalidate the queue mapping proof")
 provision = QUEUE[QUEUE.index("static NTSTATUS AgxwQueueVmHeapProvisionLocked"):
                   QUEUE.index("static NTSTATUS AgxwQueueVmHeapResolveLocked")]
 require("AgxwQueueVmHeapBlockMapAllGenerationsLocked(" in provision and

@@ -1853,7 +1853,11 @@ Provider    = %ProviderString%
 ; proved VidMm publishes a new client's initial 16-PTE pool after CreateProcess
 ; but before the lightweight context callback, so context count is not an
 ; ordering invariant; the already-live KMD process and its private twin are.
-DriverVer   = 08/21/2026,0.1.703.0
+; 0.1.704 reconciles KMD-owned per-process queue mappings after any committed
+; VidMm page-table mutation. A same-root parent replacement can orphan queue
+; scratch leaves without changing their backing or ownership records; submits
+; and teardown now repair the exact declared mappings or fail before firmware.
+DriverVer   = 08/21/2026,0.1.704.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
