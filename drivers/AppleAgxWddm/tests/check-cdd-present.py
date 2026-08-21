@@ -106,6 +106,21 @@ require("AGXW_WDDM_LARGE_PAGE_SIZE / PAGE_SIZE" in MEMORY,
 require("KeFlushIoBuffers(source_span.Mdl, FALSE, TRUE);" in MEMORY and
         "KeFlushIoBuffers(destination_span.Mdl, FALSE, TRUE);" in MEMORY,
         "CDD BLT lacks source/destination cache ownership boundaries")
+aperture_batch = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwCddCopyLinearApertureLocked(") :
+    MEMORY.index("static BOOLEAN AgxwCddRectInside(")
+]
+require("agxw_cdd_linear_plan_offsets(" in aperture_batch and
+        "AgxwCddMapApertureBatchLocked(" in aperture_batch and
+        "AllocationCddDestinationBatchScratch" in MEMORY and
+        "AGXW_CDD_BATCH_DESTINATION_SLOT" in MEMORY and
+        "MmMapLockedPagesSpecifyCache(" not in aperture_batch and
+        "AgxwCddCopyRowLocked(" not in aperture_batch and
+        "if (Source->Plan.cached != 0u)" in aperture_batch and
+        "if (Destination->Plan.cached != 0u)" in aperture_batch and
+        "AGXW_CDD_COPY_LOCK_BUDGET_US" in aperture_batch and
+        "STATUS_IO_TIMEOUT" in aperture_batch,
+        "fullscreen direct CDD copy is not bounded to reserved batch maps")
 require("AgxwCddAllocationReadyAtOffsetLocked(" in MEMORY and
         "Adapter->AperturePagePfns[first_page + page]" in MEMORY and
         "UseResidentOffsets" in MEMORY,
@@ -142,6 +157,18 @@ require("RectCount == 1u" in linear_dispatch and
         "AgxwCddCopyLinearFromGpuVaLocked(\n                Adapter, CopySource, SourceVirtualAddress, source," in
         linear_dispatch,
         "congruent valid-source CDD BLT cannot reach the linear authority helper")
+require("AgxwCddCopyLinearApertureLocked(" in linear_dispatch and
+        "!source_va_route && !source_fallback && !destination_fallback" in
+            linear_dispatch and
+        execute.index("AgxwCddCopyLinearApertureLocked(") <
+            execute.index("agxw_cdd_row_map_count_add("),
+        "congruent aperture CDD BLT can still fall into the row mapper")
+require("AGXW_CDD_COPY_MAX_ROW_MAPS" in
+            (Path(__file__).parents[1] / "core" /
+             "agxw_cdd_copy.h").read_text() and
+        "agxw_cdd_row_map_count_add(" in execute and
+        "status = STATUS_NOT_SUPPORTED;" in execute,
+        "non-congruent CDD work is not preflight-bounded before mutation")
 linear_helper = MEMORY[
     MEMORY.index("static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(") :
     MEMORY.index("static NTSTATUS AgxwCddFillFallbackRowLocked(")
@@ -415,7 +442,7 @@ tail = HEADER[HEADER.index("struct agxw_lifecycle_state Lifecycle;") :
 for counter in counters:
     require(f"volatile LONG {counter};" in tail,
             f"{counter} is absent from the append-only adapter tail")
-require("sizeof(AGXW_ADAPTER) == 0x57f40u" in HEADER,
+require("sizeof(AGXW_ADAPTER) == 0x57f48u" in HEADER,
         "adapter size gate was not updated for append-only diagnostics")
 
 require("#define AGXW_PAGING_DIAGNOSTICS_VERSION 99u" in CONTRACT and

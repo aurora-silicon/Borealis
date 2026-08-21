@@ -1600,6 +1600,8 @@ static PVOID AgxwMemorySourceAliasWindow(
         return NULL;
     if (Slot == AGXW_SOURCE_ALIAS_BATCH_SLOT)
         return Adapter->AllocationSourceAliasBatchScratch;
+    if (Slot == AGXW_CDD_BATCH_DESTINATION_SLOT)
+        return Adapter->AllocationCddDestinationBatchScratch;
     if (Slot < AGXW_SOURCE_ALIAS_SCRATCH_COUNT)
         return Adapter->AllocationSourceAliasScratch[Slot];
     return NULL;
@@ -1616,7 +1618,7 @@ static PVOID AgxwMemorySourceAliasMapLocked(
 
     if (Adapter == NULL || Alias == NULL || Alias->Mdl == NULL ||
         (Alias->Mdl->MdlFlags & MDL_PAGES_LOCKED) == 0 ||
-        Slot > AGXW_SOURCE_ALIAS_BATCH_SLOT ||
+        Slot > AGXW_CDD_BATCH_DESTINATION_SLOT ||
         KeGetCurrentIrql() > APC_LEVEL ||
         window == NULL)
         {
@@ -1665,7 +1667,7 @@ static VOID AgxwMemorySourceAliasUnmapLocked(
     ULONG bit;
 
     if (Adapter == NULL || Alias == NULL || Alias->Mdl == NULL ||
-        Mapping == NULL || Slot > AGXW_SOURCE_ALIAS_BATCH_SLOT ||
+        Mapping == NULL || Slot > AGXW_CDD_BATCH_DESTINATION_SLOT ||
         KeGetCurrentIrql() > APC_LEVEL)
         KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
                      0x41575836u, (ULONG_PTR)Adapter,
@@ -1751,6 +1753,12 @@ static VOID AgxwMemorySourceAliasBatchRelease(PAGXW_ADAPTER Adapter)
             Adapter->AllocationSourceAliasBatchScratch,
             AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
         Adapter->AllocationSourceAliasBatchScratch = NULL;
+    }
+    if (Adapter->AllocationCddDestinationBatchScratch != NULL) {
+        MmFreeMappingAddress(
+            Adapter->AllocationCddDestinationBatchScratch,
+            AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
+        Adapter->AllocationCddDestinationBatchScratch = NULL;
     }
     if (Adapter->AllocationSourceAliasBatchMdl != NULL) {
         RtlSecureZeroMemory(
@@ -3510,12 +3518,15 @@ NTSTATUS AgxwAcquireBackingPool(
     RtlInitializeBitMap(
         &Adapter->BackingPoolBitmap, bitmap, header.page_count);
     RtlClearAllBits(&Adapter->BackingPoolBitmap);
-    /* AGXW_SOURCE_ALIAS_SCRATCH_COUNT single-page windows, then ONE batched
-     * window of AGXW_SOURCE_ALIAS_BATCH_PAGES.  StartDevice is the only place
+    /* AGXW_SOURCE_ALIAS_SCRATCH_COUNT single-page windows, then TWO batched
+     * windows of AGXW_SOURCE_ALIAS_BATCH_PAGES.  The first serves fallback
+     * alias/backing refreshes; a direct aperture copy needs source and
+     * destination mapped simultaneously and therefore owns the second.
+     * StartDevice is the only place
      * in this driver allowed to reserve system PTEs, so all of them are taken
      * here, from this one call site. */
     for (scratch_index = 0u;
-         scratch_index < AGXW_SOURCE_ALIAS_SCRATCH_COUNT + 1u;
+         scratch_index < AGXW_SOURCE_ALIAS_SCRATCH_COUNT + 2u;
          scratch_index++) {
         /* Reserve the payload PLUS a Windows page.
          *
@@ -3534,14 +3545,14 @@ NTSTATUS AgxwAcquireBackingPool(
          * simply too small.  The batched window carries the same slack for the
          * same reason. */
         BOOLEAN batch_window =
-            scratch_index == AGXW_SOURCE_ALIAS_SCRATCH_COUNT;
+            scratch_index >= AGXW_SOURCE_ALIAS_SCRATCH_COUNT;
         SIZE_T window_pages =
             batch_window ? (SIZE_T)AGXW_SOURCE_ALIAS_BATCH_PAGES : 1u;
         PVOID reservation = MmAllocateMappingAddress(
             window_pages * NTASI_AGX_BO_UAT_PAGE_SIZE + PAGE_SIZE,
             AGXW_ALLOCATION_ALIAS_MAPPING_TAG);
 
-        if (batch_window) {
+        if (scratch_index == AGXW_SOURCE_ALIAS_SCRATCH_COUNT) {
             /* The batched window is a throughput optimisation, not a
              * correctness requirement: without it the whole-surface fallback
              * copy simply keeps using the single-page windows.  Never fail
@@ -3555,6 +3566,15 @@ NTSTATUS AgxwAcquireBackingPool(
             if (!AgxwMemorySourceAliasBatchProvision(Adapter))
                 (VOID)InterlockedIncrement(
                     &Adapter->AllocationSourceAliasBatchProvisionFailures);
+            continue;
+        }
+        if (scratch_index ==
+                AGXW_SOURCE_ALIAS_SCRATCH_COUNT + 1u) {
+            Adapter->AllocationCddDestinationBatchScratch = reservation;
+            /* Unlike the original fallback batch, this window has no safe
+             * page-at-a-time substitute on a fullscreen path.  A missing
+             * reservation makes that frame fail/drop; it must not regress
+             * into thousands of runtime mappings. */
             continue;
         }
         Adapter->AllocationSourceAliasScratch[scratch_index] = reservation;
@@ -6480,6 +6500,246 @@ static VOID AgxwCddUnmapSpan(
         RtlZeroMemory(Storage, sizeof(*Storage));
 }
 
+typedef struct _AGXW_CDD_APERTURE_BATCH {
+    AGXW_ALLOCATION_SOURCE_ALIAS SourceAlias;
+    AGXW_ALLOCATION_SOURCE_ALIAS DestinationAlias;
+    PVOID SourceMapping;
+    PVOID DestinationMapping;
+    PUCHAR SourceBytes;
+    PUCHAR DestinationBytes;
+    SIZE_T ByteCount;
+} AGXW_CDD_APERTURE_BATCH, *PAGXW_CDD_APERTURE_BATCH;
+
+/* Build two run-sized MDLs from the already-preflighted aperture PFN ledger
+ * and map them into adapter-lifetime reservations.  This is the fullscreen
+ * CDD copy primitive: never allocate a system mapping here and never fall
+ * back to the per-row mapper when either reservation is unavailable. */
+static NTSTATUS AgxwCddMapApertureBatchLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Source,
+    uint64_t SourceApertureOffset, const AGXW_ALLOCATION *Destination,
+    uint64_t DestinationApertureOffset, SIZE_T RequestedBytes,
+    PAGXW_CDD_APERTURE_BATCH Batch)
+{
+    uint64_t source_absolute;
+    uint64_t destination_absolute;
+    SIZE_T source_first_page;
+    SIZE_T destination_first_page;
+    SIZE_T source_page_offset;
+    SIZE_T destination_page_offset;
+    SIZE_T source_page_count;
+    SIZE_T destination_page_count;
+    SIZE_T capacity_pages;
+    PPFN_NUMBER source_pfns;
+    PPFN_NUMBER destination_pfns;
+    SIZE_T index;
+
+    if (Batch == NULL)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Batch, sizeof(*Batch));
+    if (Adapter == NULL || Source == NULL || Destination == NULL ||
+        RequestedBytes == 0u ||
+        Adapter->AllocationSourceAliasBatchScratch == NULL ||
+        Adapter->AllocationCddDestinationBatchScratch == NULL ||
+        Adapter->AllocationSourceAliasBatchMdl == NULL ||
+        Adapter->AllocationSourceAliasBatchBackingMdl == NULL ||
+        Adapter->AllocationSourceAliasBatchPageCapacity == 0u ||
+        SourceApertureOffset > UINT64_MAX - RequestedBytes ||
+        DestinationApertureOffset > UINT64_MAX - RequestedBytes)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    source_absolute = SourceApertureOffset;
+    destination_absolute = DestinationApertureOffset;
+    source_first_page = (SIZE_T)(source_absolute / PAGE_SIZE);
+    destination_first_page = (SIZE_T)(destination_absolute / PAGE_SIZE);
+    source_page_offset = (SIZE_T)(source_absolute & (PAGE_SIZE - 1u));
+    destination_page_offset =
+        (SIZE_T)(destination_absolute & (PAGE_SIZE - 1u));
+    Batch->ByteCount = agxw_cdd_batch_chunk(
+        RequestedBytes, source_page_offset, destination_page_offset);
+    if (Batch->ByteCount == 0u)
+        return STATUS_INVALID_BUFFER_SIZE;
+    source_page_count =
+        (source_page_offset + Batch->ByteCount + PAGE_SIZE - 1u) /
+        PAGE_SIZE;
+    destination_page_count =
+        (destination_page_offset + Batch->ByteCount + PAGE_SIZE - 1u) /
+        PAGE_SIZE;
+    capacity_pages =
+        (SIZE_T)Adapter->AllocationSourceAliasBatchPageCapacity *
+        NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
+    if (source_page_count == 0u || destination_page_count == 0u ||
+        source_page_count > capacity_pages ||
+        destination_page_count > capacity_pages ||
+        source_first_page > Adapter->AperturePageCount ||
+        source_page_count > Adapter->AperturePageCount - source_first_page ||
+        destination_first_page > Adapter->AperturePageCount ||
+        destination_page_count >
+            Adapter->AperturePageCount - destination_first_page)
+        return STATUS_INVALID_ADDRESS;
+
+    MmInitializeMdl(
+        Adapter->AllocationSourceAliasBatchMdl, NULL,
+        source_page_count * PAGE_SIZE);
+    MmInitializeMdl(
+        Adapter->AllocationSourceAliasBatchBackingMdl, NULL,
+        destination_page_count * PAGE_SIZE);
+    source_pfns = MmGetMdlPfnArray(
+        Adapter->AllocationSourceAliasBatchMdl);
+    destination_pfns = MmGetMdlPfnArray(
+        Adapter->AllocationSourceAliasBatchBackingMdl);
+    for (index = 0u; index < source_page_count; index++) {
+        PFN_NUMBER pfn =
+            Adapter->AperturePagePfns[source_first_page + index];
+
+        if (pfn == AGXW_APERTURE_INVALID_PFN ||
+            (uint64_t)pfn >=
+                (AGXW_PHYSICAL_ADDRESS_LIMIT >> PAGE_SHIFT))
+            return STATUS_INVALID_ADDRESS;
+        source_pfns[index] = pfn;
+    }
+    for (index = 0u; index < destination_page_count; index++) {
+        PFN_NUMBER pfn =
+            Adapter->AperturePagePfns[destination_first_page + index];
+
+        if (pfn == AGXW_APERTURE_INVALID_PFN ||
+            (uint64_t)pfn >=
+                (AGXW_PHYSICAL_ADDRESS_LIMIT >> PAGE_SHIFT))
+            return STATUS_INVALID_ADDRESS;
+        destination_pfns[index] = pfn;
+    }
+    Adapter->AllocationSourceAliasBatchMdl->MdlFlags |= MDL_PAGES_LOCKED;
+    Adapter->AllocationSourceAliasBatchBackingMdl->MdlFlags |=
+        MDL_PAGES_LOCKED;
+    Batch->SourceAlias.Mdl = Adapter->AllocationSourceAliasBatchMdl;
+    Batch->SourceAlias.CacheType =
+        Source->Plan.cached != 0u ? MmCached : MmWriteCombined;
+    Batch->DestinationAlias.Mdl =
+        Adapter->AllocationSourceAliasBatchBackingMdl;
+    Batch->DestinationAlias.CacheType =
+        Destination->Plan.cached != 0u ? MmCached : MmWriteCombined;
+    Batch->SourceMapping = AgxwMemorySourceAliasMapLocked(
+        Adapter, &Batch->SourceAlias, AGXW_SOURCE_ALIAS_BATCH_SLOT);
+    if (Batch->SourceMapping == NULL)
+        goto map_failed;
+    Batch->DestinationMapping = AgxwMemorySourceAliasMapLocked(
+        Adapter, &Batch->DestinationAlias,
+        AGXW_CDD_BATCH_DESTINATION_SLOT);
+    if (Batch->DestinationMapping == NULL) {
+        AgxwMemorySourceAliasUnmapLocked(
+            Adapter, &Batch->SourceAlias, Batch->SourceMapping,
+            AGXW_SOURCE_ALIAS_BATCH_SLOT);
+        goto map_failed;
+    }
+    Batch->SourceBytes =
+        (PUCHAR)Batch->SourceMapping + source_page_offset;
+    Batch->DestinationBytes =
+        (PUCHAR)Batch->DestinationMapping + destination_page_offset;
+    return STATUS_SUCCESS;
+
+map_failed:
+    Adapter->AllocationSourceAliasBatchMdl->MdlFlags &=
+        ~MDL_PAGES_LOCKED;
+    Adapter->AllocationSourceAliasBatchBackingMdl->MdlFlags &=
+        ~MDL_PAGES_LOCKED;
+    RtlZeroMemory(Batch, sizeof(*Batch));
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static VOID AgxwCddUnmapApertureBatchLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_CDD_APERTURE_BATCH Batch)
+{
+    if (Adapter == NULL || Batch == NULL ||
+        Batch->SourceMapping == NULL ||
+        Batch->DestinationMapping == NULL)
+        KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
+                     0x41575838u, (ULONG_PTR)Adapter,
+                     Batch != NULL ? (ULONG_PTR)Batch->SourceMapping : 0u,
+                     Batch != NULL
+                         ? (ULONG_PTR)Batch->DestinationMapping : 0u);
+    AgxwMemorySourceAliasUnmapLocked(
+        Adapter, &Batch->DestinationAlias, Batch->DestinationMapping,
+        AGXW_CDD_BATCH_DESTINATION_SLOT);
+    AgxwMemorySourceAliasUnmapLocked(
+        Adapter, &Batch->SourceAlias, Batch->SourceMapping,
+        AGXW_SOURCE_ALIAS_BATCH_SLOT);
+    Adapter->AllocationSourceAliasBatchMdl->MdlFlags &=
+        ~MDL_PAGES_LOCKED;
+    Adapter->AllocationSourceAliasBatchBackingMdl->MdlFlags &=
+        ~MDL_PAGES_LOCKED;
+    RtlZeroMemory(Batch, sizeof(*Batch));
+}
+
+/* Execute one fullscreen direct-aperture copy with a statically bounded
+ * number of map/flush/unmap operations.  At 3024x1964 this is three batches
+ * (six reserved mappings), versus the captured 1964 row pairs.  DeviceLock
+ * still protects the PFN ledger, but it can no longer be held by an unbounded
+ * page/row loop: oversize work is refused before the first write and a budget
+ * overrun stops before the next batch. */
+static NTSTATUS AgxwCddCopyLinearApertureLocked(
+    PAGXW_ADAPTER Adapter, const AGXW_ALLOCATION *Source,
+    uint64_t SourceApertureOffset, const AGXW_ALLOCATION *Destination,
+    uint64_t DestinationApertureOffset, SIZE_T ByteCount)
+{
+    struct agxw_cdd_linear_plan plan;
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER start;
+    SIZE_T completed = 0u;
+    uint32_t batches = 0u;
+
+    if (Adapter == NULL || Source == NULL || Destination == NULL ||
+        ByteCount == 0u ||
+        agxw_cdd_linear_plan_offsets(
+            (uint64_t)ByteCount,
+            (SIZE_T)(SourceApertureOffset & (PAGE_SIZE - 1u)),
+            (SIZE_T)(DestinationApertureOffset & (PAGE_SIZE - 1u)),
+            &plan) != 0)
+        return STATUS_NOT_SUPPORTED;
+    start = KeQueryPerformanceCounter(&frequency);
+    if (start.QuadPart < 0 || frequency.QuadPart <= 0)
+        return STATUS_DEVICE_NOT_READY;
+
+    while (completed < ByteCount) {
+        AGXW_CDD_APERTURE_BATCH batch;
+        NTSTATUS status = AgxwCddMapApertureBatchLocked(
+            Adapter, Source, SourceApertureOffset + completed,
+            Destination, DestinationApertureOffset + completed,
+            ByteCount - completed, &batch);
+
+        if (!NT_SUCCESS(status))
+            return status;
+        /* A noncached/write-combined allocation has no dirty CPU cache lines
+         * to rendezvous across CPUs.  Calling KeFlushIoBuffers for it was pure
+         * global-IPI overhead and is exactly where the hardware capture sat.
+         * Preserve the WDDM cache-ownership boundary for genuinely cached
+         * allocations only. */
+        if (Source->Plan.cached != 0u)
+            KeFlushIoBuffers(batch.SourceAlias.Mdl, FALSE, TRUE);
+        if (Destination->Plan.cached != 0u)
+            KeFlushIoBuffers(batch.DestinationAlias.Mdl, TRUE, TRUE);
+        KeMemoryBarrier();
+        RtlCopyMemory(
+            batch.DestinationBytes, batch.SourceBytes, batch.ByteCount);
+        if (Destination->Plan.cached != 0u)
+            KeFlushIoBuffers(batch.DestinationAlias.Mdl, FALSE, TRUE);
+        KeMemoryBarrier();
+        completed += batch.ByteCount;
+        batches++;
+        AgxwCddUnmapApertureBatchLocked(Adapter, &batch);
+        if (completed < ByteCount) {
+            LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+
+            if (now.QuadPart < 0 ||
+                agxw_cdd_qpc_budget_expired(
+                    (uint64_t)start.QuadPart, (uint64_t)now.QuadPart,
+                    (uint64_t)frequency.QuadPart,
+                    AGXW_CDD_COPY_LOCK_BUDGET_US) != 0)
+                return STATUS_IO_TIMEOUT;
+        }
+    }
+    return batches == plan.batch_count ? STATUS_SUCCESS
+                                       : STATUS_INVALID_DEVICE_STATE;
+}
+
 static BOOLEAN AgxwCddRectInside(
     const RECT *Rect, UINT Width, UINT Height)
 {
@@ -8081,6 +8341,64 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
                 goto exit;
             trace_stage = AGXW_CDD_EXECUTE_STAGE_COMPLETE;
             goto exit;
+        }
+    }
+    /* The captured 0.1.657 soft stall was this exact shape taking the generic
+     * row path: 1964 iterations, two fresh mappings and three global cache
+     * flushes per row, all under DeviceLock.  Direct aperture primaries have
+     * one byte-identical linear layout, so use the pre-reserved two-window
+     * batch path.  Failure never falls through to rows. */
+    if (!source_va_route && !source_fallback && !destination_fallback &&
+        !ColorFill && RectCount == 1u && delta_x == 0 && delta_y == 0 &&
+        source_pitch == destination_pitch &&
+        source_pitch == (uint64_t)destination->Width * sizeof(UINT32) &&
+        source->Width == destination->Width &&
+        source->Height == destination->Height &&
+        DestinationRects[0].left == 0 && DestinationRects[0].top == 0 &&
+        (uint64_t)DestinationRects[0].right ==
+            (uint64_t)destination->Width &&
+        (uint64_t)DestinationRects[0].bottom ==
+            (uint64_t)destination->Height) {
+        uint64_t surface_bytes =
+            (uint64_t)destination->Width *
+            (uint64_t)destination->Height * sizeof(UINT32);
+
+        if (surface_bytes == 0u ||
+            surface_bytes > destination->Plan.allocation_size ||
+            surface_bytes > source->Plan.allocation_size ||
+            surface_bytes > (uint64_t)MAXSIZE_T) {
+            status = STATUS_INVALID_BUFFER_SIZE;
+            goto exit;
+        }
+        status = AgxwCddCopyLinearApertureLocked(
+            Adapter, source, source_aperture, destination,
+            destination_aperture, (SIZE_T)surface_bytes);
+        if (!NT_SUCCESS(status))
+            goto exit;
+        trace_stage = AGXW_CDD_EXECUTE_STAGE_COMPLETE;
+        goto exit;
+    }
+    /* Dirty-rectangle compatibility work remains legal only while its entire
+     * map count is small.  This preflight runs before the first write and
+     * prevents any non-congruent frame from recreating the fullscreen row/
+     * page storm through a less obvious rectangle shape. */
+    {
+        uint32_t row_mappings = 0u;
+
+        for (rect_index = 0u; rect_index < RectCount; rect_index++) {
+            const RECT *rect = &DestinationRects[rect_index];
+            uint64_t rows =
+                (uint64_t)((int64_t)rect->bottom - (int64_t)rect->top);
+            uint64_t row_bytes =
+                (uint64_t)((int64_t)rect->right - (int64_t)rect->left) *
+                sizeof(UINT32);
+
+            if (agxw_cdd_row_map_count_add(
+                    rows, row_bytes, ColorFill ? 1u : 2u,
+                    &row_mappings) != 0) {
+                status = STATUS_NOT_SUPPORTED;
+                goto exit;
+            }
         }
     }
     for (rect_index = 0u; rect_index < RectCount; rect_index++) {

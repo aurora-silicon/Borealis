@@ -83,6 +83,7 @@ _Static_assert(DXGKDDI_INTERFACE_VERSION ==
 #include "agxw_backing_pool.h"
 #include "agxw_completion.h"
 #include "agxw_clock.h"
+#include "agxw_cdd_copy.h"
 #include "agxw_context.h"
 #include "agxw_context0.h"
 #include "agxw_firmware.h"
@@ -173,6 +174,14 @@ _Static_assert(APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION ==
  * introducing a second, unaudited reserved-mapping protocol.  The number of
  * SINGLE-PAGE windows is still exactly two. */
 #define AGXW_SOURCE_ALIAS_BATCH_SLOT AGXW_SOURCE_ALIAS_SCRATCH_COUNT
+#define AGXW_CDD_BATCH_DESTINATION_SLOT \
+    (AGXW_SOURCE_ALIAS_BATCH_SLOT + 1u)
+
+_Static_assert(
+    (SIZE_T)AGXW_SOURCE_ALIAS_BATCH_PAGES *
+            NTASI_AGX_BO_UAT_PAGE_SIZE ==
+        (SIZE_T)AGXW_CDD_COPY_BATCH_BYTES,
+    "CDD portable and kernel batch sizes must agree");
 
 #define AGXW_CHIP_ID_T6020 0x6020u
 /* How many pages of a GPU-VA CDD copy get their content sampled before
@@ -2884,6 +2893,13 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayMpoTypedNotifyFailureCount;
     volatile LONG64 DisplayMpo3PendingPresentId;
 
+    /* --- bounded CDD destination batch window, at the TAIL ------------
+     * Source and destination must coexist during RtlCopyMemory; sharing the
+     * source reservation would force the old row/page map churn.  Keep this
+     * pointer at the true append-only tail so every existing crash-forensics
+     * offset remains byte-identical. */
+    PVOID AllocationCddDestinationBatchScratch;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -2983,7 +2999,8 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x57ad0 for the v99 post-notify cleanup transaction;
  * -> 0x57ad8 for the preempt-wake hint plus natural tail alignment;
  * -> 0x57b08 for the v100 D3D12 placement-fence queue state. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x57f40u,
+/* 0x57f40 -> 0x57f48 for the append-only CDD destination batch window. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x57f48u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
