@@ -196,37 +196,6 @@ static BOOL tritonFormatIsTypedDepthTarget(DXGI_FORMAT f)
     }
 }
 
-static BOOL tritonFormatIsTypelessParent(DXGI_FORMAT f)
-{
-    switch (f) {
-    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-    case DXGI_FORMAT_R32G32B32_TYPELESS:
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-    case DXGI_FORMAT_R32G32_TYPELESS:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R16G16_TYPELESS:
-    case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_R8G8_TYPELESS:
-    case DXGI_FORMAT_R16_TYPELESS:
-    case DXGI_FORMAT_R8_TYPELESS:
-    case DXGI_FORMAT_BC1_TYPELESS:
-    case DXGI_FORMAT_BC2_TYPELESS:
-    case DXGI_FORMAT_BC3_TYPELESS:
-    case DXGI_FORMAT_BC4_TYPELESS:
-    case DXGI_FORMAT_BC5_TYPELESS:
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-    case DXGI_FORMAT_BC6H_TYPELESS:
-    case DXGI_FORMAT_BC7_TYPELESS:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
 static BOOL tritonFormatMayBeNotSupported(DXGI_FORMAT f)
 {
     switch (f) {
@@ -375,20 +344,23 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
            (unsigned)Format, s2);
     *pOut = tritonTranslateFormatSupport(Format, s1, s2);
 
-    /* Honeykrisp currently exposes the same host MSAA bits on every member of
-     * a depth cast family.  Filter that answer through the legal exact target:
-     * a colour render target, or one of the four typed depth targets.  The
-     * typeless parents and shader-read depth views must not inherit it.  The
-     * bundled backend contract includes 4x, so its local 4x answer is also the
-     * existence gate for the DDI support bit. */
+    /* Preserve an exact colour resource's nested render-target answer,
+     * including a typeless parent when the nested device itself reports it as
+     * render-target + multisample capable. Windows validates the parent and
+     * its first typed child as one cast family during device finalization;
+     * stripping only the parent's DDI MSAA bit makes the first positive child
+     * quality result fail the whole device with 0x887a0020. Depth remains
+     * narrower because the public D3D support bits describe a castable depth
+     * resource family rather than a DDI colour render target: admit only the
+     * four exact typed depth targets. The bundled backend contract includes
+     * 4x, so its local 4x answer is also the existence gate for the DDI bit. */
     const BOOL typedDepthTarget =
         tritonFormatIsTypedDepthTarget(Format) &&
         (s1 & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL) != 0;
-    const BOOL typedColorTarget =
-        !tritonFormatIsTypelessParent(Format) &&
+    const BOOL colorTarget =
         (*pOut & D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET) != 0;
     if ((s1 & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) != 0 &&
-        (typedColorTarget || typedDepthTarget) &&
+        (colorTarget || typedDepthTarget) &&
         tritonMsaaQuality(4u) > 0u)
         *pOut |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
     else
@@ -411,9 +383,8 @@ tritonCheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format
 {
     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     if (!pD || !pNumQualityLevels) { if (pNumQualityLevels) *pNumQualityLevels = 0; return; }
-    LONG diagSequence = 0;
 #if AGX_GPU_DIAG >= 2
-    diagSequence = InterlockedIncrement(&pD->msaaDiagSequence);
+    const LONG diagSequence = InterlockedIncrement(&pD->msaaDiagSequence);
     if (diagSequence <= 64)
         TR_LOG("MSAA_CAP sequence=%ld stage=entry format=%u samples=%u",
                diagSequence, (unsigned)Format, SampleCount);

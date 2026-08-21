@@ -1820,7 +1820,9 @@ Provider    = %ProviderString%
 ; 0.1.692 corrects signal-only binary outputs: Mesa queues API value zero for
 ; a binary sync, which must advance the provider epoch rather than issue the
 ; no-op timeline signal zero. This restores bounded vkQueueWaitIdle teardown.
-DriverVer   = 08/21/2026,0.1.692.0
+; 0.1.693 keeps the exact nested MSAA promise on a typeless colour resource so
+; Windows sees the same capability on the parent and its first typed child.
+DriverVer   = 08/21/2026,0.1.693.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

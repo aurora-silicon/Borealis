@@ -41,7 +41,9 @@ assert "CheckFormatSupport" not in quality
 
 assert "s1 & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET" in format_support
 assert "tritonFormatIsTypedDepthTarget(Format)" in format_support
-assert "!tritonFormatIsTypelessParent(Format)" in format_support
+assert "tritonFormatIsTypelessParent" not in SOURCE
+assert "const BOOL colorTarget" in format_support
+assert "colorTarget || typedDepthTarget" in format_support
 assert "s1 & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL" in format_support
 for typed_depth in (
     "DXGI_FORMAT_D32_FLOAT_S8X24_UINT",
@@ -116,5 +118,18 @@ assert [quality_model(n) for n in (0, 1, 2, 3, 4, 8, 16, 32)] == [
     0,
     0,
 ]
+
+
+def ddi_msaa_model(host_msaa: bool, ddi_rt: bool, typed_depth: bool) -> bool:
+    return host_msaa and (ddi_rt or typed_depth) and quality_model(4) > 0
+
+
+# The first colour cast family must not split merely because its resource
+# spelling is typeless: live Honeykrisp reports both parent and FLOAT child as
+# render-target + multisample capable. Read-only depth views still have neither
+# a DDI colour-target bit nor an exact typed-depth classification.
+assert ddi_msaa_model(True, True, False)  # fmt 1 typeless colour parent
+assert ddi_msaa_model(True, True, False)  # fmt 2 typed FLOAT child
+assert not ddi_msaa_model(True, False, False)  # depth SRV/read-only view
 
 print("triton exact-format MSAA contract: PASS")

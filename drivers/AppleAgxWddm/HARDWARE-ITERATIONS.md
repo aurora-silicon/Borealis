@@ -141,3 +141,34 @@ supersedes its implementation.
   `build/gputriage/probe692-exit.txt`,
   `build/gputriage/probe692-triton.log`, and
   `build/gputriage/probe692-honeykrisp-va.log`.
+
+## 0.1.693 — rejected: first color cast family fixed; next depth family splits
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem292.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `ce8779fb-6a42-49f9-96ae-b60e7b94ca20`
+- KMD SHA-256: `D6136199B77FF4B93CEEB73FA58EA20BB81248209563F8702181BDCB577DE3F8`
+- Triton SHA-256: `86EBC99C27BCD0A5B3D521099C03F834EFF8E1BAE5856FC1282BC6C02C946D22`
+- Honeykrisp SHA-256:
+  `D8632C09DDEEA751D9EC46EFC8655E2DC87C012CB4CEFF9F9E14A62457915D04`
+- Deployment precondition: 0.1.692 stopped through the production devnode path
+  in 143 ms, DWM remained responsive, and 0.1.693 installed without a no-GPU
+  intermediate boot. The subsequent cold boot loaded 0.1.693 directly.
+- Test: one interactive format probe exited normally with
+  `DXGI_ERROR_DRIVER_INTERNAL_ERROR` (`0x887a0020`); no timeout or manual
+  termination was needed and all Honeykrisp synchronization objects were
+  destroyed cleanly.
+- Proven correction: format 1 (`R32G32B32A32_TYPELESS`) and format 2
+  (`R32G32B32A32_FLOAT`) both returned DDI support `0x0002471f` and matching
+  2x/4x quality `1`. Windows advanced through formats 3-19, closing the
+  0.1.692 rejection at the first typed child.
+- Remaining failure: Honeykrisp reports one public depth-resource capability
+  tuple for formats 19-22. Triton returned format 19 support `0x00004011`,
+  then added only DDI MSAA-target bit 8 for typed depth format 20
+  (`0x00004019`). Windows rejected at that next resource-family split before
+  reaching any resource, submission, presentation, CDD, or display operation.
+- Preserved host evidence: `build/gputriage/probe693-output.txt`,
+  `build/gputriage/probe693-exit.txt`,
+  `build/gputriage/probe693-triton.log`, and
+  `build/gputriage/probe693-honeykrisp-va.log`.
