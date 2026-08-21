@@ -1768,8 +1768,10 @@ Provider    = %ProviderString%
 ; gpu_dirty validation. 0.1.674 restores the WDDM visibility contract: a
 ; successful source hide physically republishes the inherited framebuffer and
 ; records the source hidden instead of leaving a withdrawn primary active.
+; 0.1.675 completes the one-plane WDDM 2.1 MPO path from Triton's runtime
+; callback through DCP latch to type-7/type-10 VSync retirement.
 ; Diagnostics remain 2 for this bounded correctness gate.
-DriverVer   = 08/21/2026,0.1.674.0
+DriverVer   = 08/21/2026,0.1.675.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

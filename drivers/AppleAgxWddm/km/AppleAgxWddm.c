@@ -3806,10 +3806,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * measurement so far has shown (FLIP_PRESENT entry=0, CDD_PRESENT blt=N).
      * The implementation accepts exactly one unscaled RGB plane and routes it
      * to the same scanout flip queue the legacy DDI uses. */
-    init.DxgkDdiCheckMultiPlaneOverlaySupport2 =
-        AgxwCheckMultiPlaneOverlaySupport2;
-    init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 =
-        AgxwSetVidPnSourceAddressWithMultiPlaneOverlay2;
+    /* Do not publish the WDDM 2.0 *2 revision on this WDDM 2.1 adapter.  That
+     * ABI has no PresentId and our exact retirement implementation is the
+     * base type-7 path plus the WDDM 2.1 MPO3/type-10 path below. */
     /* The BASE revision is the pair a 0x6003 table actually exposes to
      * dxgkrnl below the rev-2/rev-3 revisions, and it was NULL while the caps
      * claimed SupportMultiPlaneOverlay: measured 0.1.590, mpo_check_count 0
@@ -3823,8 +3822,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         AgxwSetVidPnSourceAddressWithMultiPlaneOverlay;
     /* MPO3 is the revision modern dxgkrnl actually calls, and it exists only
      * from WDDM 2.1 -- which is the entire reason AGXW_DDI_INTERFACE_VERSION
-     * is 0x6003.  Both revisions stay registered: the 2 pair is what an older
-     * dxgkrnl asks for, and neither costs anything when unused. */
+     * is 0x6003. */
     init.DxgkDdiCheckMultiPlaneOverlaySupport3 =
         AgxwCheckMultiPlaneOverlaySupport3;
     init.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 =

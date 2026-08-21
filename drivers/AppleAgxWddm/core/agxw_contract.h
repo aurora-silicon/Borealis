@@ -1812,18 +1812,15 @@ struct agxw_paging_diagnostics {
     uint32_t mpo_check21_count;
     uint32_t mpo_set_address21_count;
     uint32_t display_scanout_stride;
+    /* v101 reuses the reserved word without changing the escape ABI: exact
+     * MPO3 PresentId completions successfully notified to dxgkrnl. */
     uint32_t reserved_v89_tail;
 
-    /* v90: MPO flip policy + display interrupt-control evidence.
+    /* v90: MPO policy history + display interrupt-control evidence.
      *
-     * mpo_flip_policy mirrors the AgxwMpoAllowFlip devnode knob (default 0).
-     * While 0 the base-revision MPO Check refuses every plane with
-     * mpo_check_last_reject=7, so the flip gate stays measurable
-     * (mpo_check21_count) while dxgkrnl can never switch a source to MPO
-     * flips -- which this driver cannot complete yet: vsync is a synthesized
-     * timer reporting only plain CRTC_VSYNC, never the
-     * ..._WITH_MULTIPLANE_OVERLAY type MPO flip retirement requires.
-     *
+     * mpo_flip_policy retains the old AgxwMpoAllowFlip registry snapshot for
+     * ABI/forensics compatibility. v101 no longer gates on it: exact type-7
+     * and type-10 retirement makes the one-plane path safe by construction.
      * The control_interrupt fields record what dxgkrnl last asked of
      * DxgkDdiControlInterrupt so a boot that goes globally idle shows whether
      * the one synthesized vsync source was disarmed before the silence:
@@ -1837,6 +1834,7 @@ struct agxw_paging_diagnostics {
     uint32_t control_interrupt_last_enable;
     uint32_t control_interrupt_refused_count;
     uint32_t control_interrupt_vsync_disable_count;
+    /* v101: failed attempts to publish an MPO3 PresentId completion. */
     uint32_t reserved_v90_tail;
 
     /* v91: the LIVE panel-source identity plus CDD alias-map failure locus.

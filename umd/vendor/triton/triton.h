@@ -101,6 +101,7 @@ typedef struct TRITON_DEVICE {
      * present is then unavailable but rendering still works. */
     HANDLE                                           hKMContext;
     PFNDDXGIDDI_PRESENTCB                            pfnPresentCb;
+    PFNDDXGIDDI_PRESENT_MULTIPLANE_OVERLAYCB         pfnPresentMpoCb;
 
     /* Set once tritonPresentEnsureRuntimeCtx has SUCCESSFULLY issued
      * VIOGPU_CTX_INIT for this device, giving its KMD context a valid virtio

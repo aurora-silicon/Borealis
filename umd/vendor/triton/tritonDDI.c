@@ -1015,6 +1015,7 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     p->pUMCallbacks   = pArgs->p11UMCallbacks;
     p->hKMContext     = NULL;
     p->pfnPresentCb   = NULL;
+    p->pfnPresentMpoCb = NULL;
     p->RuntimeCtxInited = FALSE;
     /* Present-fence state (see triton.h): spelled out as the documented
      * starting state, though the memset above already covers it. */

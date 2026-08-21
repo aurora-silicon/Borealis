@@ -566,7 +566,7 @@ require(
     "the hardware ISR bypasses the common scheduler DPC handshake",
 )
 require(
-    DISPLAY.count("AgxwCompletionQueueDpc(") == 4
+    DISPLAY.count("AgxwCompletionQueueDpc(") == 6
     and ".DxgkCbQueueDpc(" not in DISPLAY,
     "a display notification bypasses the common scheduler DPC handshake",
 )

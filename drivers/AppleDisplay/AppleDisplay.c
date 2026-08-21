@@ -6323,6 +6323,14 @@ static NTSTATUS AppleDisplayPresentScanout(
             Status = STATUS_DEVICE_NOT_READY;
             goto PresentExit;
         }
+        /* A NULL scanout is a physical plane-off request from the unified
+         * miniport.  DCP has no independent blanking plane, so publishing the
+         * inherited DVA without clearing it would expose stale boot/desktop
+         * pixels while dxgkrnl is told the plane is disabled. */
+        Status = AppleDisplayBlackInheritedFrameBuffer(Device);
+        if (!NT_SUCCESS(Status)) {
+            goto PresentExit;
+        }
         Dva = Device->DcpPlatform.InheritedFramebufferDva;
         Stride = Device->FrameBuffer.stride;
         Width = Device->FrameBuffer.width;
@@ -6579,6 +6587,13 @@ static NTSTATUS AppleDisplayPresentScanoutV3(
     if (Handle == NULL) {
         if (!Device->DcpPlatform.InheritedFramebufferReady) {
             Status = STATUS_DEVICE_NOT_READY;
+            goto PresentV3Exit;
+        }
+        /* NULL is the unified driver's plane-off token.  Clear the retained
+         * framebuffer before token 0 is submitted so the physical latch and
+         * the later MPO disabled completion describe the same black output. */
+        Status = AppleDisplayBlackInheritedFrameBuffer(Device);
+        if (!NT_SUCCESS(Status)) {
             goto PresentV3Exit;
         }
         Dva = Device->DcpPlatform.InheritedFramebufferDva;

@@ -218,7 +218,7 @@ for field, callback in (
 # MMIO-flip programming may arrive at DIRQL. It may only retain and publish a
 # fixed-size pending view there; all page walking/copying remains PASSIVE.
 set_address = DISPLAY[
-    DISPLAY.index("NTSTATUS AgxwSetVidPnSourceAddress"):
+    DISPLAY.rindex("static NTSTATUS AgxwSetVidPnSourceAddressInternal("):
 ]
 require("AgxwReferenceDisplayAllocation" in set_address and
         "DxgkCbQueueDpc" in set_address and
@@ -264,7 +264,7 @@ require("DXGK_INTERRUPT_CRTC_VSYNC" in vsync and
 checks += 1
 vsync_sync_callback = DISPLAY[
     DISPLAY.index("static BOOLEAN AgxwDisplayNotifyVsyncSynchronized"):
-    DISPLAY.index("/* Refresh a fallback-backed scanout surface")
+    DISPLAY.index("static VOID AgxwDisplayPublishActiveMpoState")
 ]
 require("DxgkCbNotifyInterrupt" in vsync_sync_callback and
         "AgxwCompletionQueueDpc" not in vsync_sync_callback,

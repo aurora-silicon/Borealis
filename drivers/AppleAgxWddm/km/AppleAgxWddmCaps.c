@@ -225,25 +225,18 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
      * IRQL_UNEXPECTED_VALUE and a boot that never reached ssh), where 0.1.590
      * booted reliably. An unjustified change that buys nothing does not stay. */
     caps->SupportMultiPlaneOverlay = TRUE;
-    /* WDDM 2.1 additions to this structure.  DxgkDdiSetVidPnSourceAddress
-     * programs DCP by MMIO the moment it is called, so an MPO flip really is
-     * immediate -- the same statement FlipCaps.FlipImmediateMmIo already makes
-     * for the legacy path, and the one GetMultiPlaneOverlayCaps repeats as
-     * OverlayCaps.Immediate once the 2.2 uplift makes it reachable.
-     *
-     * MaxQueuedMultiPlaneOverlayFlipVSync must agree with MaxQueuedFlipOnVSync
-     * below: both are answered by the same physical structure, the
-     * AGXW_DISPLAY_FLIP_SLOT_COUNT (8) reservation ring, and MPO flips are
-     * translated into exactly the legacy flips that ring already holds.  A
-     * smaller number here would cap the flip-model swapchain depth DWM is
-     * allowed to build on top of the very path we are trying to make it use.
+    /* The DCP request runs on the PASSIVE flip worker and completes at the
+     * panel latch, so it is VSync-only—not an MMIO-immediate MPO engine.
+     * Keep one MPO present outstanding until PresentId/type-10 retirement is
+     * live-proven; the eight software slots are buffering, not proof that
+     * dxgkrnl may safely run eight unretired MPO flips ahead.
      *
      * CursorScaledWithMultiPlaneOverlayPlane0 stays FALSE: the cursor is drawn
      * by software into the primary, so no hardware cursor is scaled with the
      * plane.  HybridAcpiChainingRequired stays FALSE for the same reason
      * HybridDiscrete/HybridIntegrated do -- there is one adapter. */
-    caps->SupportMultiPlaneOverlayImmediateFlip = TRUE;
-    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 3;
+    caps->SupportMultiPlaneOverlayImmediateFlip = FALSE;
+    caps->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
 
     /* DXGK_PRESENTATIONCAPS dimensions are 2^(shift + 11).  Leaving this
      * structure zero advertised a 2048x2048 ceiling, smaller than the native
@@ -1071,7 +1064,9 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.display_scanout_stride =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->DisplayScanoutLastStride, 0, 0);
-        diagnostics.reserved_v89_tail = 0u;
+        diagnostics.reserved_v89_tail =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayMpoTypedNotifyCount, 0, 0);
         /* v90: flip policy + interrupt-control evidence. */
         diagnostics.mpo_flip_policy =
             (uint32_t)InterlockedCompareExchange(
@@ -1088,7 +1083,9 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.control_interrupt_vsync_disable_count =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->ControlInterruptVsyncDisableCount, 0, 0);
-        diagnostics.reserved_v90_tail = 0u;
+        diagnostics.reserved_v90_tail =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayMpoTypedNotifyFailureCount, 0, 0);
         /* v91: CDD alias-map failure locus.  The scanout_base_* fields are
          * filled by AgxwDiagScanoutFullScan (Memory.c) from the retained
          * reference list itself, under the same lock that guards it. */

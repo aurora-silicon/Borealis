@@ -770,6 +770,25 @@ typedef struct _AGXW_DISPLAY_FLIP_SLOT {
     ULONG64 Generation;
 } AGXW_DISPLAY_FLIP_SLOT, *PAGXW_DISPLAY_FLIP_SLOT;
 
+enum agxw_display_mpo_kind {
+    AGXW_DISPLAY_MPO_NONE = 0,
+    AGXW_DISPLAY_MPO_BASE = 1,
+    AGXW_DISPLAY_MPO3 = 2,
+};
+
+/* Kept outside AGXW_DISPLAY_FLIP_SLOT so adding the WDDM MPO retirement
+ * contract does not move the long-standing crash-snapshot fields that follow
+ * the embedded flip-slot array.  Ready is the publication barrier for the
+ * corresponding entry: the producer fills this sidecar before setting Ready,
+ * and the flip worker snapshots it before releasing the slot. */
+typedef struct _AGXW_DISPLAY_MPO_STATE {
+    ULONG Kind;
+    BOOLEAN Enabled;
+    UCHAR Reserved[3];
+    ULONG64 PresentId;
+    DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES BaseAttributes;
+} AGXW_DISPLAY_MPO_STATE, *PAGXW_DISPLAY_MPO_STATE;
+
 typedef struct _AGXW_DISPLAY_COMPLETION_SLOT {
     volatile LONG Busy;
     volatile LONG Ready;
@@ -2410,9 +2429,9 @@ typedef struct _AGXW_ADAPTER {
     /* WDDM 2.1 delta. Each of these is entered only by a revision the driver
      * could not previously declare, so a zero here separates "0x6003 was
      * rejected and we are running the old surface" from "0x6003 loaded and
-     * the OS simply never used that DDI". MpoPostPresentCount pairs with
-     * MpoSetAddressCount: a present that reaches SetAddress3 but never
-     * PostPresent means dxgkrnl abandoned the flip after we accepted it. */
+     * the OS simply never used that DDI". PostPresent is expected only when a
+     * type-10 completion requests it; this driver deliberately leaves
+     * PostPresentNeeded clear. */
     volatile LONG MpoPostPresentCount;
     volatile LONG MpoPostPresentRejectCount;
     volatile LONG ControlModeBehaviorCount;
@@ -2670,22 +2689,10 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayScanoutLastStride;
     volatile LONG MpoDiag21Pad;
 
-    /* --- v90 MPO flip policy + interrupt-control evidence, at the TAIL ---
-     *
-     * TunableMpoAllowFlip (AgxwMpoAllowFlip in the devnode driver key,
-     * default 0): while 0, the base-revision CheckMultiPlaneOverlaySupport
-     * REFUSES every plane (MpoCheckLastReject=7), so dxgkrnl can consult the
-     * flip gate (MpoCheck21Count counts it) but can never switch a source to
-     * MPO flips.  That switch is unsafe today: this driver's only vsync is
-     * the synthesized CRTC_VSYNC timer, it never reports
-     * DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY, and
-     * AgxwControlDisplayVsync refuses that type with STATUS_NOT_IMPLEMENTED
-     * -- so an accepted MPO flip could never be observed complete, and
-     * dxgkrnl's ControlInterrupt(CRTC_VSYNC, FALSE) would cancel the only
-     * vsync source with nothing left to re-arm it.  Do not set the knob to 1
-     * before MPO-typed vsync reporting exists.
-     *
-     * The ControlInterrupt latches record what dxgkrnl asked of the display
+    /* --- v90 MPO interrupt-control evidence, at the TAIL ----------------
+     * TunableMpoAllowFlip is retained only for crash-layout compatibility;
+     * v101 removed that obsolete policy gate after adding exact type-7/type-10
+     * retirement.  The ControlInterrupt latches record what dxgkrnl asked
      * interrupt, so a wedge dump SHOWS whether the vsync source was disarmed
      * (VsyncDisableCount grew) or an unsupported type was requested
      * (RefusedCount grew, LastType names it) before the machine went quiet. */
@@ -2858,6 +2865,25 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG FenceDependencyWaitCount;
     volatile LONG FenceDependencyFaultCount;
 
+    /* --- v101 one-plane MPO retirement, at the TAIL -------------------
+     * WDDM completes base MPO with interrupt type 7 and MPO3 with type 10.
+     * The per-slot sidecar travels with the exact physical flip; Pending is
+     * the one DCP transaction awaiting an asynchronous completion, and Active
+     * is a seqlock-published snapshot used by periodic type-7 VSync. */
+    AGXW_DISPLAY_MPO_STATE DisplayMpoFlipStates[
+        AGXW_DISPLAY_FLIP_SLOT_COUNT];
+    AGXW_DISPLAY_MPO_STATE DisplayPendingMpoState;
+    AGXW_DISPLAY_MPO_STATE DisplayActiveMpoState;
+    volatile LONG DisplayMpoActiveWriter;
+    volatile LONG DisplayMpoActiveSequence;
+    volatile LONG DisplayVsyncLegacyEnabled;
+    volatile LONG DisplayVsyncMpoEnabled;
+    volatile LONG DisplayVsyncMpo2Enabled;
+    volatile LONG DisplayMpo3CompletionPending;
+    volatile LONG DisplayMpoTypedNotifyCount;
+    volatile LONG DisplayMpoTypedNotifyFailureCount;
+    volatile LONG64 DisplayMpo3PendingPresentId;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -2957,7 +2983,7 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x57ad0 for the v99 post-notify cleanup transaction;
  * -> 0x57ad8 for the preempt-wake hint plus natural tail alignment;
  * -> 0x57b08 for the v100 D3D12 placement-fence queue state. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x57b08u,
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x57f40u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

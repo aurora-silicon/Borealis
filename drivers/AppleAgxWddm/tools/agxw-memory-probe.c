@@ -1982,20 +1982,24 @@ paging_diagnostics:
                diagnostics.scanout_accum_generations);
         if (diagnostics.version >= 89u) {
             printf("FLIP_GATE21 checks=%" PRIu32 " setaddr=%" PRIu32
-                   " scanout_stride=%" PRIu32 "\n",
+                   " scanout_stride=%" PRIu32
+                   " mpo3_completed=%" PRIu32 "\n",
                    diagnostics.mpo_check21_count,
                    diagnostics.mpo_set_address21_count,
-                   diagnostics.display_scanout_stride);
+                   diagnostics.display_scanout_stride,
+                   diagnostics.reserved_v89_tail);
         }
         if (diagnostics.version >= 90u) {
             printf("MPO_POLICY allow_flip=%" PRIu32
                    " ctrl_int_last=0x%" PRIx32 "/%" PRIu32
-                   " refused=%" PRIu32 " vsync_disables=%" PRIu32 "\n",
+                   " refused=%" PRIu32 " vsync_disables=%" PRIu32
+                   " typed_failures=%" PRIu32 "\n",
                    diagnostics.mpo_flip_policy,
                    diagnostics.control_interrupt_last_type,
                    diagnostics.control_interrupt_last_enable,
                    diagnostics.control_interrupt_refused_count,
-                   diagnostics.control_interrupt_vsync_disable_count);
+                   diagnostics.control_interrupt_vsync_disable_count,
+                   diagnostics.reserved_v90_tail);
         }
         if (diagnostics.version >= 91u) {
             /* THE live panel source: the exact retained 16 KiB pages the

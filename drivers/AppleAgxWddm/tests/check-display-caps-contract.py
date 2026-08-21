@@ -62,7 +62,8 @@ require("AgxwTraceSetAddressEntry(adapter, Args);" in DISPLAY and
         "AgxwTraceSetAddressResult(" in DISPLAY and
         "AgxwWriteSetAddressTrace(Adapter);" in DISPLAY,
         "SetAddress admission does not retain exact entry/reject evidence")
-set_address_start = DISPLAY.index("NTSTATUS AgxwSetVidPnSourceAddress(\n")
+set_address_start = DISPLAY.rindex(
+    "static NTSTATUS AgxwSetVidPnSourceAddressInternal(")
 set_address = DISPLAY[set_address_start:]
 reference_position = set_address.index("AgxwReferenceDisplayAllocation(")
 trace_view_position = set_address.index(
