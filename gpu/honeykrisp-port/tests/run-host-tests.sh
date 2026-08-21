@@ -74,6 +74,7 @@ empty_submit_sync_patch=$port/patches/0084-fix-empty-submit-sync-transfer.patch
 signal_only_submit_patch=$port/patches/0085-complete-signal-only-empty-submit-on-cpu.patch
 real_submit_output_patch=$port/patches/0087-validate-real-submit-output-fences.patch
 real_submit_retire_remove_patch=$port/patches/0088-remove-real-submit-retire-poison.patch
+signal_only_binary_patch=$port/patches/0089-signal-binary-empty-submit-output.patch
 
 [ -f "$patch" ] || { echo "missing $patch" >&2; exit 2; }
 [ -f "$external_patch" ] || { echo "missing $external_patch" >&2; exit 2; }
@@ -156,6 +157,10 @@ real_submit_retire_remove_patch=$port/patches/0088-remove-real-submit-retire-poi
 }
 [ -f "$real_submit_retire_remove_patch" ] || {
     echo "missing $real_submit_retire_remove_patch" >&2
+    exit 2
+}
+[ -f "$signal_only_binary_patch" ] || {
+    echo "missing $signal_only_binary_patch" >&2
     exit 2
 }
 [ -f "$bounded_disasm_patch" ] || {
@@ -426,6 +431,7 @@ python3 "$here/test_empty_submit_sync_contract.py"
 python3 "$here/test_signal_only_empty_submit_contract.py"
 python3 "$here/test_sync_gap_trace_contract.py"
 python3 "$here/test_real_submit_output_fence_contract.py"
+python3 "$here/test_signal_only_binary_contract.py"
 
 # The byte-exact DMA payload is normally smaller than one native page and is
 # deliberately rejected by the shared range validator. The submit declaration

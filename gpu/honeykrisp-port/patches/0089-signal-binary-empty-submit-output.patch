@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Fri, 21 Aug 2026 09:31:00 -0400
+Subject: [PATCH] hk: signal binary outputs with binary semantics
+
+Mesa common vkQueueWaitIdle creates a temporary binary sync, queues a signal
+whose API value is zero, and then waits for the binary signalled epoch.  The
+Windows signal-only fast path treated every output as a timeline and therefore
+issued timeline_signal(..., 0), a no-op on the monotonic D3DKMT fence.  The
+binary wait correctly translated to epoch one and blocked forever.
+
+Keep exact timeline values for timeline outputs.  For a binary output, use the
+sync provider's binary signal operation, which advances its private epoch and
+publishes the corresponding monotonic fence value.  This restores both
+vkQueueWaitIdle teardown and signal-only Vulkan binary semaphore submissions
+without adding a command buffer or copy.
+---
+ src/asahi/vulkan/hk_queue.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/src/asahi/vulkan/hk_queue.c b/src/asahi/vulkan/hk_queue.c
+index aeb4a56..b23de41 100644
+--- a/src/asahi/vulkan/hk_queue.c
++++ b/src/asahi/vulkan/hk_queue.c
+@@ -79,11 +79,17 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
+          const struct vk_drm_syncobj *syncobj =
+             vk_sync_as_drm_syncobj(signal->sync);
+          uint32_t output_syncobj = syncobj->syncobj;
+-         uint64_t output_point = signal->signal_value;
+
+-         if (dev->vk.sync->timeline_signal(
+-                dev->vk.sync, &output_syncobj, &output_point, 1))
+-            return vk_error(dev, VK_ERROR_DEVICE_LOST);
++         if (signal->sync->flags & VK_SYNC_IS_TIMELINE) {
++            uint64_t output_point = signal->signal_value;
++
++            if (dev->vk.sync->timeline_signal(
++                   dev->vk.sync, &output_syncobj, &output_point, 1))
++               return vk_error(dev, VK_ERROR_DEVICE_LOST);
++         } else {
++            if (dev->vk.sync->signal(dev->vk.sync, &output_syncobj, 1))
++               return vk_error(dev, VK_ERROR_DEVICE_LOST);
++         }
+       }
+
+       return VK_SUCCESS;
+--
+2.50.1

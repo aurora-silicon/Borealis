@@ -42,7 +42,7 @@ require(PATCH.count("dev->vk.sync->transfer") >= 4,
 p83 = BUILD.index("0083-cache-submit-readset-membership.patch")
 p84 = BUILD.index("0084-fix-empty-submit-sync-transfer.patch")
 require(p83 < p84, "0084 is not applied after the bridge/read-set overlay")
-require("0030 through 0088" in BUILD, "shipping manifest omits 0084-0088")
+require("0030 through 0089" in BUILD, "shipping manifest omits 0084-0089")
 
 for results, expected in (
     ([0, 0], "success"),

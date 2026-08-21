@@ -93,7 +93,7 @@ case $winsys in
             build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
         else
             out_component=honeykrisp-d3dkmt-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0088"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0089"
             build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
@@ -516,6 +516,11 @@ if [[ $winsys == d3dkmt ]]; then
     # the passive signal-current history but remove the wait/fail-closed block.
     (cd "$scratch" && git apply \
         "$port/patches/0088-remove-real-submit-retire-poison.patch")
+    # Mesa represents a binary signal with API value zero. Publish that output
+    # through the provider's binary epoch operation; timeline_signal(0) is a
+    # no-op and deadlocks vkQueueWaitIdle on the following epoch-one wait.
+    (cd "$scratch" && git apply \
+        "$port/patches/0089-signal-binary-empty-submit-output.patch")
 fi
 
 # Triton answers the bundled backend's MSAA sample-count mask locally while

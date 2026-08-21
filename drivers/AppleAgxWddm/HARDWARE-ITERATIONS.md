@@ -113,3 +113,31 @@ supersedes its implementation.
   `build/gputriage/probe691-triton.log`,
   `build/gputriage/probe691-output.txt`, and
   `build/gputriage/probe691-sync-gap.txt`.
+
+## 0.1.692 — rejected: binary wait fixed; D3D11 rejects first positive MSAA result
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem289.inf`; devnode `CM_PROB_NONE`; guest log
+  epoch `ce4219fe-356f-4ee9-898b-f497745b927f`
+- KMD SHA-256: `70463A71F72E5E6C1F3DC531BFA7D7A4C39E10CC01F5D649888845786C9851B0`
+- Triton SHA-256: `E5304150B8D0E519F3096BAFEF7FBE8527A6FDE23A5B2D70F7374CB3F2E1341E`
+- Honeykrisp SHA-256:
+  `0F0B0856EE5578960134BC5BB077A2FA63108FCE86D70BA3E8C41AE28D75888D`
+- Test: one interactive format probe ran with a fresh explicit Triton log and
+  the bounded bridge synchronization trace. It exited without a timeout or
+  manual termination and returned `DXGI_ERROR_DRIVER_INTERNAL_ERROR`
+  (`0x887a0020`) from `D3D11CreateDevice`.
+- Proven correction: both temporary binary synchronization objects used by
+  `vkQueueWaitIdle` were signalled to epoch 1 and destroyed immediately. The
+  0.1.690/0.1.691 device-teardown deadlock is closed.
+- Remaining failure: the nested FL11.1 device finalized through format 1; for
+  format 2 Triton returned DDI support `0x0002471f` and exact 2x quality `1`.
+  Windows then destroyed the nested device and rejected the outer device
+  before any resource, submission, present, CDD, or display operation. The
+  first remaining broken link is therefore the D3D11 format/MSAA capability
+  contract, not GPU execution or scanout.
+- Preserved host evidence: `build/gputriage/probe692-output.txt`,
+  `build/gputriage/probe692-exit.txt`,
+  `build/gputriage/probe692-triton.log`, and
+  `build/gputriage/probe692-honeykrisp-va.log`.
