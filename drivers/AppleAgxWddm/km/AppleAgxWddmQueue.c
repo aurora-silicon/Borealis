@@ -6008,6 +6008,64 @@ NTSTATUS AgxwQueueSubmitBackingMarkWritebackDirtyLocked(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS AgxwQueueSubmitWritebackBatchFromStartLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_SUBMIT_BACKING Backing,
+    PAGXW_SUBMISSION_SHADOW_REFERENCE Start)
+{
+    enum { AGXW_COMPLETION_BATCH_REFERENCES = 64u };
+    PAGXW_SUBMISSION_SHADOW_REFERENCE run[
+        AGXW_COMPLETION_BATCH_REFERENCES];
+    PAGXW_SUBMISSION_SHADOW_REFERENCE current = Start;
+
+    if (Adapter == NULL || Backing == NULL || Start == NULL ||
+        Start->Allocation == NULL || Start->Finalized != 0u)
+        return STATUS_INVALID_PARAMETER;
+    for (;;) {
+        uint64_t physical = current->PhysicalAddress;
+        uint32_t run_count = 0u;
+        NTSTATUS status;
+
+        run[run_count++] = current;
+        while (run_count < AGXW_COMPLETION_BATCH_REFERENCES &&
+               physical <= UINT64_MAX - NTASI_AGX_BO_UAT_PAGE_SIZE) {
+            PAGXW_SUBMISSION_SHADOW_REFERENCE next;
+
+            physical += NTASI_AGX_BO_UAT_PAGE_SIZE;
+            next = AgxwQueueSubmitWritebackFindLocked(Backing, physical);
+            if (next == NULL || next->Finalized != 0u ||
+                next->Allocation != current->Allocation ||
+                next->PageIndex != current->PageIndex + run_count)
+                break;
+            run[run_count++] = next;
+        }
+        if (run_count < 2u)
+            return STATUS_SUCCESS;
+        status = AgxwCopyAllocationShadowReferenceRunForCpuLocked(
+            Adapter, run, run_count);
+        if (!NT_SUCCESS(status)) {
+            /* A stale source, cache-class split, or unavailable batch window
+             * remains correct through the second-pass per-page publisher. */
+            return STATUS_SUCCESS;
+        }
+        for (uint32_t index = 0u; index < run_count; index++) {
+            status = AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
+                Adapter, run[index]);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+        if (run_count < AGXW_COMPLETION_BATCH_REFERENCES ||
+            physical > UINT64_MAX - NTASI_AGX_BO_UAT_PAGE_SIZE)
+            return STATUS_SUCCESS;
+        physical += NTASI_AGX_BO_UAT_PAGE_SIZE;
+        current = AgxwQueueSubmitWritebackFindLocked(Backing, physical);
+        if (current == NULL || current->Finalized != 0u ||
+            current->Allocation != Start->Allocation ||
+            current->PageIndex != Start->PageIndex + run_count)
+            return STATUS_SUCCESS;
+        Start = current;
+    }
+}
+
 _Use_decl_annotations_
 NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
     PAGXW_ADAPTER Adapter, uint64_t Token, BOOLEAN Succeeded)
@@ -6043,72 +6101,46 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
     perf_measure = AgxwDiagnosticsCountersEnabled(Adapter);
     perf_start.QuadPart = perf_measure ?
         KeQueryPerformanceCounter(NULL).QuadPart : 0;
+
+    /* Hash-slot order is unrelated to allocation-page order.  Batch true run
+     * starts before touching any individual page; otherwise visiting a middle
+     * hash slot first finalizes it and deterministically fragments the run.
+     * Any batch refusal simply leaves those references for the exact legacy
+     * publisher below. */
+    if (Succeeded && !AgxwDiagnosticsCaptureEnabled(Adapter)) {
+        for (index = 0u; index < backing->WritebackCapacity; index++) {
+            PAGXW_SUBMISSION_SHADOW_REFERENCE previous = NULL;
+            PAGXW_SUBMISSION_SHADOW_REFERENCE reference =
+                &backing->WritebackReferences[index];
+            uint64_t physical;
+            NTSTATUS status;
+
+            if (reference->Allocation == NULL ||
+                reference->Finalized != 0u)
+                continue;
+            physical = reference->PhysicalAddress;
+            if (physical >= NTASI_AGX_BO_UAT_PAGE_SIZE) {
+                previous = AgxwQueueSubmitWritebackFindLocked(
+                    backing, physical - NTASI_AGX_BO_UAT_PAGE_SIZE);
+            }
+            if (previous != NULL && previous->Finalized == 0u &&
+                previous->Allocation == reference->Allocation &&
+                previous->PageIndex + 1u == reference->PageIndex)
+                continue;
+            status = AgxwQueueSubmitWritebackBatchFromStartLocked(
+                Adapter, backing, reference);
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+    }
     for (index = 0u; index < backing->WritebackCapacity; index++) {
-        enum { AGXW_COMPLETION_BATCH_REFERENCES = 64u };
-        PAGXW_SUBMISSION_SHADOW_REFERENCE run[
-            AGXW_COMPLETION_BATCH_REFERENCES];
         PAGXW_SUBMISSION_SHADOW_REFERENCE reference;
         NTSTATUS status;
-        uint32_t run_count = 0u;
 
         if (backing->WritebackReferences[index].Allocation == NULL)
             continue;
         finalized_refs++;
         reference = &backing->WritebackReferences[index];
-
-        /* The token hash already deduplicated every physical page.  Start a
-         * batch only at the first still-live page of a physically consecutive
-         * run, then recover following references through that same O(1) hash.
-         * A 64-page bound keeps this completion-stack sidecar at 512 bytes;
-         * longer surfaces naturally continue in another run. */
-        if (Succeeded && reference->Finalized == 0u &&
-            !AgxwDiagnosticsCaptureEnabled(Adapter)) {
-            PAGXW_SUBMISSION_SHADOW_REFERENCE previous = NULL;
-            uint64_t physical = reference->PhysicalAddress;
-
-            if (physical >= NTASI_AGX_BO_UAT_PAGE_SIZE) {
-                previous = AgxwQueueSubmitWritebackFindLocked(
-                    backing, physical - NTASI_AGX_BO_UAT_PAGE_SIZE);
-            }
-            if (previous == NULL || previous->Finalized != 0u ||
-                previous->Allocation != reference->Allocation ||
-                previous->PageIndex + 1u != reference->PageIndex) {
-                run[run_count++] = reference;
-                while (run_count < AGXW_COMPLETION_BATCH_REFERENCES &&
-                       physical <= UINT64_MAX -
-                                       NTASI_AGX_BO_UAT_PAGE_SIZE) {
-                    PAGXW_SUBMISSION_SHADOW_REFERENCE next;
-
-                    physical += NTASI_AGX_BO_UAT_PAGE_SIZE;
-                    next = AgxwQueueSubmitWritebackFindLocked(
-                        backing, physical);
-                    if (next == NULL || next->Finalized != 0u ||
-                        next->Allocation != reference->Allocation ||
-                        next->PageIndex !=
-                            reference->PageIndex + run_count)
-                        break;
-                    run[run_count++] = next;
-                }
-            }
-            if (run_count >= 2u) {
-                status =
-                    AgxwCopyAllocationShadowReferenceRunForCpuLocked(
-                        Adapter, run, run_count);
-                if (NT_SUCCESS(status)) {
-                    uint32_t run_index;
-
-                    for (run_index = 0u; run_index < run_count;
-                         run_index++) {
-                        status =
-                            AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
-                                Adapter, run[run_index]);
-                        if (!NT_SUCCESS(status))
-                            return status;
-                    }
-                    continue;
-                }
-            }
-        }
         status = Succeeded ?
             AgxwCopyAllocationShadowReferenceForCpuLocked(
                 Adapter, reference) :

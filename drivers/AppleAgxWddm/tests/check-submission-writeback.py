@@ -256,6 +256,10 @@ finalize_token = QUEUE[
     QUEUE.index("NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(") :
     QUEUE.index("static NTSTATUS AgxwQueueSubmitScenesReleaseLocked(")
 ]
+batch_queue = QUEUE[
+    QUEUE.index("static NTSTATUS AgxwQueueSubmitWritebackBatchFromStartLocked(") :
+    QUEUE.index("NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(")
+]
 batch_copy = MEMORY[
     MEMORY.index("NTSTATUS AgxwCopyAllocationShadowReferenceRunForCpuLocked(") :
     MEMORY.index("NTSTATUS AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(")
@@ -271,13 +275,26 @@ require(
     "completion batch does not preserve exact source lifetime/cache boundaries",
 )
 require(
+    "AgxwCopyAllocationShadowReferenceRunForCpuLocked(" in batch_queue
+    and "AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(" in batch_queue
+    and "AGXW_COMPLETION_BATCH_REFERENCES = 64u" in batch_queue
+    and "next->PageIndex != current->PageIndex + run_count" in batch_queue,
+    "writeback run builder no longer preserves ordered allocation identity",
+)
+require(
     "Succeeded ?" in finalize_token
     and "AgxwCopyAllocationShadowReferenceForCpuLocked(" in finalize_token
-    and "AgxwCopyAllocationShadowReferenceRunForCpuLocked(" in finalize_token
     and "AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(" in finalize_token
-    and "AGXW_COMPLETION_BATCH_REFERENCES = 64u" in finalize_token
-    and "previous->PageIndex + 1u != reference->PageIndex" in finalize_token
-    and "next->PageIndex !=" in finalize_token
+    and "AgxwQueueSubmitWritebackBatchFromStartLocked(" in finalize_token
+    and "previous->PageIndex + 1u == reference->PageIndex" in finalize_token
+    and finalize_token.index(
+        "if (Succeeded && !AgxwDiagnosticsCaptureEnabled(Adapter))"
+    ) < finalize_token.index(
+        "for (index = 0u; index < backing->WritebackCapacity; index++) {",
+        finalize_token.index(
+            "if (Succeeded && !AgxwDiagnosticsCaptureEnabled(Adapter))"
+        ) + 1,
+    )
     and finalize_token.index("WritebackFinalized = TRUE")
         < finalize_token.index("AgxwReleaseAllocationShadowSubmission("),
     "success/fault batching, identity order, or post-copy gate release drifted",

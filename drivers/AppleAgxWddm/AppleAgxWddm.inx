@@ -1865,7 +1865,11 @@ Provider    = %ProviderString%
 ; batches physically consecutive token pages into one pair of cache-compatible
 ; reserved aliases. A 1-MiB run now costs one map/flush/copy/unmap boundary
 ; instead of 64, without changing page authority, lifetime, or fence ordering.
-DriverVer   = 08/21/2026,0.1.707.0
+; 0.1.708 makes batching independent of token hash order: one pass publishes
+; complete allocation runs first, then the existing per-page path handles only
+; residual, stale, or cache-split pages. No successful byte publication is
+; deferred past the scheduler fence.
+DriverVer   = 08/21/2026,0.1.708.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -1920,7 +1924,7 @@ HKR,,UserModeDListDriverName
 ; MEASURED 2026-08-19: with full capture the driver walks page tables and copies
 ; 124-192 words PER SUBMISSION, and one windowed triangle managed only 47.8 fps.
 ; Full capture made the otherwise-correct triple-buffered desktop visibly
-; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.707 retains only
+; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.708 retains only
 ; level-1 count/timing totals for the bounded completion-batching A/B.
 HKR,,AgxwDiagnosticsLevel,0x00010001,1
 
