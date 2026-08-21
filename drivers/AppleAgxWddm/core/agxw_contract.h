@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 106u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 107u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2124,6 +2124,32 @@ struct agxw_paging_diagnostics {
     uint32_t display_vsync_mpo_enabled;
     uint32_t display_vsync_mpo2_enabled;
     uint32_t display_vsync_reserved0;
+
+    /* v107: partition the submit DDI's two remaining unmeasured costs.
+     *
+     * read_set_flush_* isolates direct-page cache maintenance from the page
+     * table walk that precedes it.  read_set_ticks minus flush_ticks is the
+     * walk plus the shadow probe.  Without the split a walk problem and a
+     * cache-maintenance problem are indistinguishable, and they have opposite
+     * fixes: one wants fewer declared pages, the other fewer mappings.
+     *
+     * runs/pages/fallback_pages prove the batched publisher engaged.  A build
+     * where runs stays low while fallback_pages tracks the page count has
+     * silently reverted to the per-page window and must not be read as a win.
+     *
+     * barrier_* and transport_* count the blocking waits.  SUBMIT_PERF ticks
+     * is QPC wall-clock, so a 1 ms KeDelayExecutionThread lands in it exactly
+     * like real CPU work and is invisible in the total.  Counting the sleeps
+     * separately is the only way to tell a driver that is computing too much
+     * from one that is waiting on the previous submit. */
+    uint64_t submit_perf_read_set_flush_ticks;
+    uint64_t submit_perf_read_set_flush_runs;
+    uint64_t submit_perf_read_set_flush_pages;
+    uint64_t submit_perf_read_set_flush_fallback_pages;
+    uint64_t submit_perf_barrier_wait_ticks;
+    uint64_t submit_perf_barrier_wait_sleeps;
+    uint64_t submit_perf_transport_wait_ticks;
+    uint64_t submit_perf_transport_wait_sleeps;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2145,7 +2171,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10040,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10104,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

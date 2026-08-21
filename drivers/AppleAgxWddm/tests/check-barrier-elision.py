@@ -35,7 +35,9 @@ require(
 require(
     wait_body.index("AgxwQueueQueryPriorEventsLocked(")
     < wait_body.index("ExReleasePushLockExclusive(&Adapter->DeviceLock)")
-    < wait_body.index("KeDelayExecutionThread(")
+    # AgxwSubmitDelayCounted wraps the sleep so its elapsed time is counted
+    # apart from real work; the bounded-wait ordering pinned here is unchanged.
+    < wait_body.index("AgxwSubmitDelayCounted(")
     < wait_body.index("ExAcquirePushLockExclusive(&Adapter->DeviceLock)")
     < wait_body.index("AgxwResolveSubmitContextLocked("),
     "pending prior event must yield DeviceLock, wait boundedly, reacquire and revalidate",
@@ -126,8 +128,8 @@ for field in (
 ):
     require(field in HEADER and field in QUEUE, f"missing sticky diagnostic {field}")
 require(
-    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 106u" in PUBLIC
-    and "sizeof(struct agxw_paging_diagnostics) == 10040" in PUBLIC
+    "#define AGXW_PAGING_DIAGNOSTICS_VERSION 107u" in PUBLIC
+    and "sizeof(struct agxw_paging_diagnostics) == 10104" in PUBLIC
     and PUBLIC.index("tdr_recovery_restart_status")
         < PUBLIC.index("barrier_elision_attempt_count")
         < PUBLIC.index("barrier_elision_source_firmware_stamp")

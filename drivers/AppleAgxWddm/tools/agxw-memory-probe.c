@@ -754,6 +754,25 @@ paging_diagnostics:
                        diagnostics.display_vsync_notify_mpo2_count,
                        diagnostics.display_vsync_last_reported_address);
             }
+            if (diagnostics.version >= 107u) {
+                /* flush ticks against the read-set total says whether the cost
+                 * is cache maintenance or the page-table walk in front of it.
+                 * runs/pages prove the batch engaged; fallback counts pages
+                 * that still took the single-page window. */
+                printf("SUBMIT_PERF_READ_FLUSH ticks=%" PRIu64
+                       " runs=%" PRIu64 " pages=%" PRIu64
+                       " fallback=%" PRIu64 "\n",
+                       diagnostics.submit_perf_read_set_flush_ticks,
+                       diagnostics.submit_perf_read_set_flush_runs,
+                       diagnostics.submit_perf_read_set_flush_pages,
+                       diagnostics.submit_perf_read_set_flush_fallback_pages);
+                printf("SUBMIT_PERF_WAIT barrier=%" PRIu64 "/%" PRIu64
+                       " transport=%" PRIu64 "/%" PRIu64 " (ticks/sleeps)\n",
+                       diagnostics.submit_perf_barrier_wait_ticks,
+                       diagnostics.submit_perf_barrier_wait_sleeps,
+                       diagnostics.submit_perf_transport_wait_ticks,
+                       diagnostics.submit_perf_transport_wait_sleeps);
+            }
         }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32

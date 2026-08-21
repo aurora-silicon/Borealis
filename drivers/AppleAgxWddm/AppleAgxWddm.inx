@@ -1885,7 +1885,15 @@ Provider    = %ProviderString%
 ; type 10 had ever been enabled, so dxgkrnl was told a vblank occurred 88,157
 ; times and never once told which buffer reached the panel. Presents then
 ; completed only by timeout: 1,100 flips in 1,470 s, 1.336 s each.
-DriverVer   = 08/21/2026,0.1.711.0
+; 0.1.712 batches direct-page cache maintenance. The declared read set is the
+; whole live BO table, so an idle-desktop submit walked 12,080 native pages and
+; cleaned about 9,000 of them one at a time, one MmMapLockedPagesSpecifyCache
+; and one MmUnmapLockedPages each: 9.0 ms of a 14.75 ms submit. An MDL names
+; pages by PFN rather than by range, so a run shares one mapping without being
+; physically contiguous. The pages cleaned and the direction of the clean are
+; unchanged. Also counts the two blocking waits, which QPC wall-clock ticks
+; could not previously distinguish from real work.
+DriverVer   = 08/21/2026,0.1.712.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

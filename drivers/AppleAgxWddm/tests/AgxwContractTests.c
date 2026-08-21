@@ -42,10 +42,18 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 10040,
-          "paging diagnostics v106 is 10040 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 106,
-          "paging diagnostics version 106");
+    check(sizeof(struct agxw_paging_diagnostics) == 10104,
+          "paging diagnostics v107 is 10104 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 107,
+          "paging diagnostics version 107");
+    /* v107 appended the submit-stage partition: the direct-page flush stage
+     * and the two blocking waits QPC ticks could not distinguish from work. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_read_set_flush_ticks) == 10040,
+          "submit_perf_read_set_flush_ticks appends v107 at +10040");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_barrier_wait_ticks) == 10072,
+          "submit_perf_barrier_wait_ticks at +10072");
     /* v106 appended the vsync-retirement evidence: which interrupt type the
      * worker published, and the address the legacy payload carried. */
     check(offsetof(struct agxw_paging_diagnostics,

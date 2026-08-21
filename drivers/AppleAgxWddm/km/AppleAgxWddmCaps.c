@@ -1083,6 +1083,23 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         AGXW_COPY_PERF_U64(
             display_vsync_last_reported_address,
             DisplayVsyncLastReportedAddress);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_flush_ticks, SubmitPerfReadSetFlushTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_flush_runs, SubmitPerfReadSetFlushRuns);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_flush_pages, SubmitPerfReadSetFlushPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_flush_fallback_pages,
+            SubmitPerfReadSetFlushFallbackPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_barrier_wait_ticks, SubmitPerfBarrierWaitTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_barrier_wait_sleeps, SubmitPerfBarrierWaitSleeps);
+        AGXW_COPY_PERF_U64(
+            submit_perf_transport_wait_ticks, SubmitPerfTransportWaitTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_transport_wait_sleeps, SubmitPerfTransportWaitSleeps);
 #undef AGXW_COPY_PERF_U64
         diagnostics.display_vsync_legacy_enabled =
             (uint32_t)InterlockedCompareExchange(

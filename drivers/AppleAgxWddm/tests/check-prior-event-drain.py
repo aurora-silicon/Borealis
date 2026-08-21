@@ -22,7 +22,11 @@ query = body.index("AgxwQueueQueryPriorEventsLocked(")
 release = body.index("ExReleasePushLockExclusive(&Adapter->DeviceLock)")
 leave = body.index("KeLeaveCriticalRegion()", release)
 drain = body.index("AgxwCompletionDrainApplicationRing(Adapter)", leave)
-delay = body.index("KeDelayExecutionThread(", drain)
+# The sleep itself is wrapped so its elapsed time can be counted separately
+# from real work -- SUBMIT_PERF ticks is QPC wall-clock and cannot tell them
+# apart. The ordering contract this file pins is unchanged: the delay must
+# still fall between the lock-free drain and the reacquire.
+delay = body.index("AgxwSubmitDelayCounted(", drain)
 enter = body.index("KeEnterCriticalRegion()", delay)
 reacquire = body.index(
     "ExAcquirePushLockExclusive(&Adapter->DeviceLock)", enter)

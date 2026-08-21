@@ -1862,12 +1862,47 @@ static SIZE_T AgxwMemoryBatchMdlBytes(SIZE_T NativePages)
     return ALIGN_UP_BY(bytes, MEMORY_ALLOCATION_ALIGNMENT);
 }
 
+static VOID AgxwSubmitDirectFlushWindowRelease(PAGXW_ADAPTER Adapter)
+{
+    if (Adapter == NULL || Adapter->SubmitDirectFlushMdl == NULL)
+        return;
+    RtlSecureZeroMemory(
+        Adapter->SubmitDirectFlushMdl, Adapter->SubmitDirectFlushMdlBytes);
+    ExFreePoolWithTag(
+        Adapter->SubmitDirectFlushMdl, AGXW_ALLOCATION_SHADOW_META_TAG);
+    Adapter->SubmitDirectFlushMdl = NULL;
+    Adapter->SubmitDirectFlushMdlBytes = 0u;
+    Adapter->SubmitDirectFlushPageCapacity = 0u;
+}
+
+/* One MDL big enough to describe AGXW_SOURCE_ALIAS_BATCH_PAGES native pages.
+ * It owns no pages and no mapping: AgxwDirectFlushRunAdd stages borrowed PFNs
+ * into it and AgxwDirectFlushRunPublishLocked maps, cleans and unmaps inside
+ * one call, under the DeviceLock the read-set sync already holds. */
+static BOOLEAN AgxwSubmitDirectFlushWindowProvision(PAGXW_ADAPTER Adapter)
+{
+    SIZE_T mdl_bytes;
+
+    if (Adapter == NULL)
+        return FALSE;
+    mdl_bytes = AgxwMemoryBatchMdlBytes(AGXW_SOURCE_ALIAS_BATCH_PAGES);
+    Adapter->SubmitDirectFlushMdl = (PMDL)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, mdl_bytes,
+        AGXW_ALLOCATION_SHADOW_META_TAG);
+    if (Adapter->SubmitDirectFlushMdl == NULL)
+        return FALSE;
+    Adapter->SubmitDirectFlushMdlBytes = mdl_bytes;
+    Adapter->SubmitDirectFlushPageCapacity = AGXW_SOURCE_ALIAS_BATCH_PAGES;
+    return TRUE;
+}
+
 static VOID AgxwMemorySourceAliasBatchRelease(PAGXW_ADAPTER Adapter)
 {
     SIZE_T mdl_bytes;
 
     if (Adapter == NULL)
         return;
+    AgxwSubmitDirectFlushWindowRelease(Adapter);
     mdl_bytes = Adapter->AllocationSourceAliasBatchMdlBytes;
     if (Adapter->AllocationSourceAliasBatchScratch != NULL) {
         MmFreeMappingAddress(
@@ -1934,6 +1969,9 @@ static BOOLEAN AgxwMemorySourceAliasBatchProvision(PAGXW_ADAPTER Adapter)
     }
     Adapter->AllocationSourceAliasBatchPageCapacity =
         AGXW_SOURCE_ALIAS_BATCH_PAGES;
+    /* Independent of the alias window: this one needs no reserved VA and no
+     * scratch slot, so its failure must not fail the alias provisioning. */
+    (VOID)AgxwSubmitDirectFlushWindowProvision(Adapter);
     return TRUE;
 }
 
@@ -4786,6 +4824,159 @@ NTSTATUS AgxwFlushDirectPhysicalForDeviceLocked(
     KeMemoryBarrier();
     MmUnmapLockedPages(mapped_address, mdl);
     return STATUS_SUCCESS;
+}
+
+/* Batched cache maintenance for direct pages.
+ *
+ * AgxwFlushDirectPhysicalForDeviceLocked above is correct and stays as the
+ * exact fallback, but it costs one MmMapLockedPagesSpecifyCache and one
+ * MmUnmapLockedPages per 16 KiB page -- a system-PTE allocation and a TLB
+ * teardown each.  The declared read set is the whole live BO table, so an
+ * ordinary idle-desktop submit ran that about 9,000 times (measured 0.1.710:
+ * 12,080 native pages walked per submit, 9.0 ms of a 14.75 ms submit).
+ *
+ * An MDL names pages by PFN, not by physical range, so a run does NOT have to
+ * be physically contiguous to share one mapping.  Stage the PFNs directly into
+ * the pre-allocated window and clean the whole run in one KeFlushIoBuffers.
+ * The pages cleaned and the direction of the clean are unchanged; only the
+ * number of transient mappings falls.
+ *
+ * Deferring a page's clean to the end of the run is safe because no GPU work
+ * can start until the whole read-set sync returns: the caller holds DeviceLock
+ * across it and the firmware is not kicked until long after.  Shadow pages are
+ * disjoint from direct pages by construction -- a page is direct exactly when
+ * the shadow lookup misses -- so a deferred clean can never race a shadow copy
+ * of the same page. */
+VOID AgxwDirectFlushRunBegin(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run,
+    BOOLEAN DeviceWritesMemory)
+{
+    if (Run == NULL)
+        return;
+    Run->PageCount = 0u;
+    Run->DeviceWritesMemory = DeviceWritesMemory;
+    Run->Usable = Adapter != NULL &&
+                  Adapter->SubmitDirectFlushMdl != NULL &&
+                  Adapter->SubmitDirectFlushPageCapacity != 0u;
+}
+
+static NTSTATUS AgxwDirectFlushRunPublishLocked(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run)
+{
+    PMDL mdl;
+    PVOID mapped_address;
+    LARGE_INTEGER start;
+    BOOLEAN measure;
+
+    if (Adapter == NULL || Run == NULL || Run->PageCount == 0u)
+        return STATUS_SUCCESS;
+    mdl = Adapter->SubmitDirectFlushMdl;
+    if (mdl == NULL)
+        return STATUS_INVALID_DEVICE_STATE;
+    /* One QPC pair per RUN, not per page: at 512 pages a run this is about
+     * 24 samples per submit, which does not perturb the thing it measures. */
+    measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
+
+    /* The PFN array was filled in place by AgxwDirectFlushRunAdd.
+     * MmInitializeMdl rewrites the header only, so it must run after staging
+     * and before mapping, once the final length is known. */
+    MmInitializeMdl(
+        mdl, NULL,
+        (SIZE_T)Run->PageCount * NTASI_AGX_BO_UAT_PAGE_SIZE);
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    mapped_address = MmMapLockedPagesSpecifyCache(
+        mdl, KernelMode, MmCached, NULL, FALSE,
+        NormalPagePriority | MdlMappingNoExecute);
+    if (mapped_address == NULL) {
+        mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+        Run->Usable = FALSE;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    KeFlushIoBuffers(mdl, Run->DeviceWritesMemory, TRUE);
+    KeMemoryBarrier();
+    MmUnmapLockedPages(mapped_address, mdl);
+    mdl->MdlFlags &= ~MDL_PAGES_LOCKED;
+    if (measure) {
+        LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
+
+        if (end.QuadPart >= start.QuadPart) {
+            (VOID)InterlockedExchangeAdd64(
+                &Adapter->SubmitPerfReadSetFlushTicks,
+                end.QuadPart - start.QuadPart);
+        }
+    }
+    (VOID)InterlockedIncrement64(&Adapter->SubmitPerfReadSetFlushRuns);
+    (VOID)InterlockedExchangeAdd64(
+        &Adapter->SubmitPerfReadSetFlushPages, (LONG64)Run->PageCount);
+    Run->PageCount = 0u;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwDirectFlushRunAdd(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run,
+    uint64_t PhysicalAddress)
+{
+    const uint64_t page_mask = NTASI_AGX_BO_UAT_PAGE_SIZE - 1u;
+    PPFN_NUMBER pfns;
+    ULONG subpage;
+
+    if (Adapter == NULL || Run == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!Run->Usable) {
+        (VOID)InterlockedIncrement64(
+            &Adapter->SubmitPerfReadSetFlushFallbackPages);
+        return AgxwFlushDirectPhysicalForDeviceLocked(
+            Adapter, PhysicalAddress & ~page_mask,
+            Run->DeviceWritesMemory);
+    }
+    if (Run->PageCount >= Adapter->SubmitDirectFlushPageCapacity) {
+        NTSTATUS status =
+            AgxwDirectFlushRunPublishLocked(Adapter, Run);
+
+        if (!NT_SUCCESS(status)) {
+            /* The window itself failed, so this page and every later one take
+             * the single-page publisher.  Run->Usable is already clear. */
+            (VOID)InterlockedIncrement64(
+                &Adapter->SubmitPerfReadSetFlushFallbackPages);
+            return AgxwFlushDirectPhysicalForDeviceLocked(
+                Adapter, PhysicalAddress & ~page_mask,
+                Run->DeviceWritesMemory);
+        }
+    }
+    pfns = MmGetMdlPfnArray(Adapter->SubmitDirectFlushMdl);
+    if (pfns == NULL) {
+        Run->Usable = FALSE;
+        (VOID)InterlockedIncrement64(
+            &Adapter->SubmitPerfReadSetFlushFallbackPages);
+        return AgxwFlushDirectPhysicalForDeviceLocked(
+            Adapter, PhysicalAddress & ~page_mask,
+            Run->DeviceWritesMemory);
+    }
+    for (subpage = 0u;
+         subpage < NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE; subpage++) {
+        pfns[(SIZE_T)Run->PageCount *
+                 (NTASI_AGX_BO_UAT_PAGE_SIZE / PAGE_SIZE) +
+             subpage] =
+            (PFN_NUMBER)(((PhysicalAddress & ~page_mask) +
+                          (uint64_t)subpage * PAGE_SIZE) >> PAGE_SHIFT);
+    }
+    Run->PageCount++;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS AgxwDirectFlushRunFinish(
+    PAGXW_ADAPTER Adapter, PAGXW_DIRECT_FLUSH_RUN Run)
+{
+    if (Adapter == NULL || Run == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (!Run->Usable || Run->PageCount == 0u) {
+        Run->PageCount = 0u;
+        return STATUS_SUCCESS;
+    }
+    return AgxwDirectFlushRunPublishLocked(Adapter, Run);
 }
 
 _Use_decl_annotations_

@@ -2914,6 +2914,36 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 DisplayVsyncNotifyMpo2Count;
     volatile LONG64 DisplayVsyncLastReportedAddress;
 
+    /* --- v107 submit-stage partition, appended at the TAIL ---------------
+     * SUBMIT_PERF ticks is QPC wall-clock over the whole DDI, so a blocking
+     * KeDelayExecutionThread is indistinguishable in it from real CPU work.
+     * Count the flush stage and the two sleep loops separately. */
+    volatile LONG64 SubmitPerfReadSetFlushTicks;
+    volatile LONG64 SubmitPerfReadSetFlushRuns;
+    volatile LONG64 SubmitPerfReadSetFlushPages;
+    volatile LONG64 SubmitPerfReadSetFlushFallbackPages;
+    volatile LONG64 SubmitPerfBarrierWaitTicks;
+    volatile LONG64 SubmitPerfBarrierWaitSleeps;
+    volatile LONG64 SubmitPerfTransportWaitTicks;
+    volatile LONG64 SubmitPerfTransportWaitSleeps;
+
+    /* --- v107 batched direct-page cache maintenance window ----------------
+     * The declared read set is the whole live BO table, so an idle-desktop
+     * submit walked 12,080 native pages and cleaned about 9,000 of them one
+     * at a time: one MmMapLockedPagesSpecifyCache and one MmUnmapLockedPages
+     * per 16 KiB page, measured at 9.0 ms of a 14.75 ms submit on 0.1.710.
+     *
+     * An MDL is a PFN array rather than a physical range, so pages need not be
+     * adjacent to share one mapping.  Stage a run of them and clean it in one
+     * call.  The set of pages cleaned, and the direction of the clean, are
+     * exactly what the per-page path did.
+     *
+     * Allocated at StartDevice like the source-alias batch.  Failure is not
+     * fatal: a NULL window leaves every page on the single-page publisher. */
+    PMDL SubmitDirectFlushMdl;
+    SIZE_T SubmitDirectFlushMdlBytes;
+    ULONG SubmitDirectFlushPageCapacity;
+
     /* --- bounded CDD destination batch window, at the TAIL ------------
      * Source and destination must coexist during RtlCopyMemory; sharing the
      * source reservation would force the old row/page map churn.  Keep this
@@ -3085,8 +3115,10 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58120 for the v103 count-only UMA handoff census;
  * -> 0x58140 for the v104 ordered completion-batch proof;
  * -> 0x58150 for the v105 deferred/canonical publication census;
- * -> 0x58170 for the v106 vsync-retirement evidence. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58170u,
+ * -> 0x58170 for the v106 vsync-retirement evidence;
+ * -> 0x581c8 for the v107 submit-stage partition and the batched
+ *    direct-page cache-maintenance window. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x581c8u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3490,6 +3522,29 @@ NTSTATUS AgxwCaptureAllocationShadowSourceForDiagnosticsLocked(
     _Out_writes_bytes_(ByteCount) PVOID ShadowBytes,
     _In_ SIZE_T ByteCount,
     _Out_ uint64_t *SourcePhysicalAddress);
+/* A run of direct (non-shadow) pages staged for one cache-maintenance call.
+ *
+ * Usable goes FALSE when the adapter has no batch window or a mapping was
+ * refused.  That is a property of the adapter rather than of one page, so the
+ * caller stops staging and every remaining page takes the single-page window
+ * directly instead of paying a failed stage first. */
+typedef struct _AGXW_DIRECT_FLUSH_RUN {
+    ULONG PageCount;
+    BOOLEAN DeviceWritesMemory;
+    BOOLEAN Usable;
+} AGXW_DIRECT_FLUSH_RUN, *PAGXW_DIRECT_FLUSH_RUN;
+
+VOID AgxwDirectFlushRunBegin(
+    _In_opt_ PAGXW_ADAPTER Adapter, _Out_ PAGXW_DIRECT_FLUSH_RUN Run,
+    _In_ BOOLEAN DeviceWritesMemory);
+_Must_inspect_result_
+NTSTATUS AgxwDirectFlushRunAdd(
+    _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run,
+    _In_ uint64_t PhysicalAddress);
+_Must_inspect_result_
+NTSTATUS AgxwDirectFlushRunFinish(
+    _Inout_ PAGXW_ADAPTER Adapter, _Inout_ PAGXW_DIRECT_FLUSH_RUN Run);
+
 NTSTATUS AgxwFlushDirectPhysicalForDeviceLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ uint64_t PhysicalAddress,

@@ -863,3 +863,53 @@ supersedes its implementation.
   submits consumed 389,207,522 QPC ticks at 24 MHz, 16.2 s of CPU across a
   53.0 s window, or 12.6 ms per submit.
 - Preserved evidence: `build/gputriage/bench-tri600-{before,after,delta}.txt`.
+
+## 0.1.712 — batching works and is not the win; the byte cost and a sleep are
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem308.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v107/10104.
+- KMD SHA-256 recorded in `build/gputriage/` alongside the capture.
+- Change: stage direct (non-shadow) pages into one pre-allocated MDL and clean
+  them in runs of up to 512 instead of one `MmMapLockedPagesSpecifyCache` /
+  `KeFlushIoBuffers` / `MmUnmapLockedPages` cycle per 16 KiB page. An MDL names
+  pages by PFN rather than by physical range, so a run shares one mapping
+  without being physically contiguous. The set of pages cleaned and the
+  direction of the clean are unchanged. Also wrapped all three blocking waits
+  in the submit DDI so their elapsed time is counted apart from real work.
+- Mechanism proof: `SUBMIT_PERF_READ_FLUSH runs=6161 pages=3082899
+  fallback=0`. That is a mean of 500 native pages per run against a 512-page
+  window with no page falling back to the single-page publisher, so the batch
+  engaged exactly as intended and mapping calls fell by about 500x.
+- Performance verdict: the batch is not the win. Read-set sync fell only from
+  about 9.0 ms per submit to 7.98 ms, and `flush ticks` is 38,699,675 of the
+  stage's 45,954,121 -- 84% of the read-set sync is still inside
+  `KeFlushIoBuffers` itself. Per page the clean costs 12.55 QPC ticks (523 ns),
+  and 3,082,899 pages have been cleaned since boot: about 50 GiB of cache
+  maintenance to service 240 submits. `KeFlushIoBuffers` cost is proportional
+  to bytes, so removing mappings could never have removed it. The next
+  reduction has to come from flushing FEWER pages, not from flushing them more
+  efficiently.
+- Sleep verdict, and this is new: `SUBMIT_PERF_WAIT barrier=33460243/171`.
+  The prior-events retirement wait slept 171 times for 1,394 ms total, or
+  **8.15 ms per sleep** against the 1 ms it asked for, because
+  `KeDelayExecutionThread` rounds up to system timer granularity. Averaged over
+  240 submits that is 5.81 ms per submit of pure waiting. `SUBMIT_PERF` ticks
+  is QPC wall-clock, so this was previously indistinguishable from computation
+  and was being counted as driver CPU cost. Transport waits were 0/0.
+- Partition after this build, per submit across 240 submits: 23.83 ms total =
+  7.98 read-set sync (6.72 of it the flush) + 5.81 barrier sleep + 1.12 read
+  retain + 0.08 write + 8.84 ms still unattributed. Absolute totals are
+  inflated by first-boot work; the ratios are the result.
+- Correctness: zero paging failures, TDRs, poison, completion poison, KICK
+  failures, or flip poison. Direct scanout active, `presents=83/82
+  completions=82 abandoned=0`. `VSYNC_NOTIFY enabled=1/0/0 notify=994/0/0`
+  unchanged from 0.1.711.
+- Two targets follow, both now measured rather than inferred. Remove the
+  barrier sleep when the lock-free drain already retired the prior events, and
+  reduce the flushed page set -- which requires settling whether AGX
+  AttrIndex 2 snoops CPU caches at all. The tree currently contradicts itself:
+  `AppleAgxWddmCaps.c` asserts non-coherent, `ZEROCOPY-DESIGN.md` asserts
+  IO-coherent, and Linux runs the same silicon with `bo_sync_for_device` as a
+  no-op. That must be settled by a gated hardware experiment, never assumed.
