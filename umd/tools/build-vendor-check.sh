@@ -29,7 +29,7 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/aurora-vendor-check.XXXXXX")
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
 fail=0
-for f in tritonDDI tritonState tritonView tritonQuery tritonShader tritonDxbc; do
+for f in tritonDDI tritonVideo tritonState tritonView tritonQuery tritonShader tritonDxbc; do
     if "$cc" -std=c11 -O2 -c "$umd/vendor/triton/$f.c" -o "$out/$f.o" \
         -I"$staged" -I"$umd/compat" -I"$umd/vendor/triton" \
         -Wno-unknown-pragmas -DAGX_GPU_DIAG="$gpu_diag" \

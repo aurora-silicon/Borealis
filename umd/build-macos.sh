@@ -244,6 +244,7 @@ done
 triton_sources=(
     "$project_dir/drivers/AppleAgxWddm/core/agxw_contract.c"
     "$port/vendor/triton/tritonDDI.c"
+    "$port/vendor/triton/tritonVideo.c"
     "$port/vendor/triton/tritonState.c"
     "$port/vendor/triton/tritonView.c"
     "$port/vendor/triton/tritonQuery.c"

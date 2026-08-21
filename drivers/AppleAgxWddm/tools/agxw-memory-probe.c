@@ -234,6 +234,7 @@ main(int argc, char **argv)
     int honeykrisp_vm = 0;
     int get_params_only = 0;
     int get_pool_only = 0;
+    int display_config_only = 0;
     int scheduler_stats_only = 0;
     int paging_diagnostics_only = 0;
     int registry_paging_diagnostics_only = 0;
@@ -251,6 +252,8 @@ main(int argc, char **argv)
         get_params_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--get-pool") == 0) {
         get_pool_only = 1;
+    } else if (argc == 2 && strcmp(argv[1], "--display-config") == 0) {
+        display_config_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--scheduler-stats") == 0) {
         scheduler_stats_only = 1;
     } else if (argc == 2 && strcmp(argv[1], "--paging-diagnostics") == 0) {
@@ -275,7 +278,8 @@ main(int argc, char **argv)
     } else if (argc != 1) {
         fprintf(stderr,
                 "usage: agxw-memory-probe "
-                "[--honeykrisp-vm|--get-params|--get-pool|--scheduler-stats|"
+                "[--honeykrisp-vm|--get-params|--get-pool|--display-config|"
+                "--scheduler-stats|"
                 "--paging-diagnostics|--watch-fullscreen|"
                 "--registry-paging-diagnostics|"
                 "--reserve-range BASE SIZE]\n");
@@ -284,6 +288,66 @@ main(int argc, char **argv)
 
     if (registry_paging_diagnostics_only)
         goto paging_diagnostics;
+
+    if (display_config_only) {
+        DISPLAYCONFIG_PATH_INFO *paths = NULL;
+        DISPLAYCONFIG_MODE_INFO *modes = NULL;
+        UINT32 path_count = 0;
+        UINT32 mode_count = 0;
+        DWORD session_id = 0;
+        LONG display_status;
+
+        (VOID)ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
+        display_status = GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+        printf("DISPLAY_CONFIG session=%" PRIu32
+               " size_status=%ld paths=%" PRIu32 " modes=%" PRIu32 "\n",
+               (uint32_t)session_id, (long)display_status,
+               (uint32_t)path_count, (uint32_t)mode_count);
+        if (display_status != ERROR_SUCCESS) {
+            return 3;
+        }
+        if (path_count == 0 || mode_count == 0) {
+            fprintf(stderr,
+                    "FAIL stage=display_config reason=no_active_paths\n");
+            return 3;
+        }
+        paths = (DISPLAYCONFIG_PATH_INFO *)calloc(path_count, sizeof(*paths));
+        modes = (DISPLAYCONFIG_MODE_INFO *)calloc(mode_count, sizeof(*modes));
+        if (paths == NULL || modes == NULL) {
+            free(paths);
+            free(modes);
+            fprintf(stderr,
+                    "FAIL stage=display_config reason=out_of_memory\n");
+            return 3;
+        }
+        display_status = QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes,
+            NULL);
+        printf("DISPLAY_CONFIG query_status=%ld paths=%" PRIu32
+               " modes=%" PRIu32 "\n",
+               (long)display_status, (uint32_t)path_count,
+               (uint32_t)mode_count);
+        if (display_status == ERROR_SUCCESS) {
+            UINT32 i;
+
+            for (i = 0; i < path_count; ++i) {
+                printf("DISPLAY_PATH index=%" PRIu32
+                       " source=%" PRIu32 " target=%" PRIu32
+                       " flags=0x%08" PRIx32 " active=%u\n",
+                       (uint32_t)i,
+                       (uint32_t)paths[i].sourceInfo.id,
+                       (uint32_t)paths[i].targetInfo.id,
+                       (uint32_t)paths[i].flags,
+                       (unsigned)((paths[i].flags &
+                                   DISPLAYCONFIG_PATH_ACTIVE) != 0));
+            }
+            printf("AGXW_DISPLAY_CONFIG_PROBE_PASS\n");
+        }
+        free(paths);
+        free(modes);
+        return display_status == ERROR_SUCCESS ? 0 : 3;
+    }
 
     status = D3DKMTEnumAdapters2(&enumeration);
     if (status < 0) {

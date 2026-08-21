@@ -20,6 +20,7 @@
 #include "tritonDxgi.h"
 #include "tritonKif.h"
 #include "tritonPresent.h"
+#include "tritonVideo.h"
 
 /* Statically linked from src/virtio/neptune/npt_entry_d3d11.c.  The
  * function pulls in the protocol-generated COM machinery internally;
@@ -973,6 +974,9 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
         TR_LOG("CreateDevice: unsupported interface 0x%08x", pArgs->Interface);
         return E_FAIL;
     }
+
+    if (pArgs->ppfnRetrieveSubObject)
+        *pArgs->ppfnRetrieveSubObject = tritonRetrieveSubObject;
 
     p->hRTDevice    = pArgs->hRTDevice;
     p->uIfVersion   = pArgs->Interface;

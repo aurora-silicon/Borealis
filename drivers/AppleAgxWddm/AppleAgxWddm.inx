@@ -1810,7 +1810,11 @@ Provider    = %ProviderString%
 ; 0.1.685 applies the same protocol-exact rule to the adjacent unpadded
 ; 12-byte AGX Depth Bias descriptor after hardware proved it was the next and
 ; only strict-plan rejection.
-DriverVer   = 08/21/2026,0.1.685.0
+; 0.1.686 completes the D3D11.1/WDDM 2.x video-subobject contract. Triton
+; publishes the runtime retrieval callback and exposes a truthful
+; zero-capability video table without claiming decode, processing, or
+; protected-video support.
+DriverVer   = 08/21/2026,0.1.686.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
