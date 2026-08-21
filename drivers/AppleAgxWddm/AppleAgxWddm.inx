@@ -1736,7 +1736,21 @@ Provider    = %ProviderString%
 ; optimize it only after the command, submission, and fence workers each pass
 ; independent hardware progress gates. CDD remains disabled and diagnostics
 ; remain fully enabled.
-DriverVer   = 08/21/2026,0.1.665.0
+; 0.1.666.0 fixes the next live-proven failure without changing render, DCP,
+; MPO, or CDD. DXVK's ID3D11 fence becomes a signal-only empty Vulkan submit.
+; Honeykrisp previously represented that signal with GPU wait/signal callbacks
+; on a VM-only context that never receives a DMA packet; 0.1.665 proved both
+; callbacks can return success while the destination monitored fence remains
+; at zero. For the signal-only shape, wait for the already-submitted queue
+; timeline on the CPU, then publish each output through the observable CPU
+; timeline-signal callback. Empty submits containing waits retain the general
+; dependency-transfer path. Diagnostics remain fully enabled for the live gate.
+; Hardware gate b7df9575-8679-47de-ac5f-a6aa128cd6d1: direct fences 1-6
+; completed and produced six accepted flips with a fully nonzero 1450-page
+; scanout. Fence 7 then remained at completed value 6, so DWM abandoned the
+; fullscreen device for a redirected 1024x1024 surface. This preserves the
+; wallpaper/icons frame instead of blacking out, but is not a stable desktop.
+DriverVer   = 08/21/2026,0.1.666.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

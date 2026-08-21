@@ -71,6 +71,7 @@ shared_semantics_patch=$port/patches/0073-distinguish-shared-from-shareable-BOs.
 geometry_heap_patch=$port/patches/0081-propagate-geometry-heap-allocation-failures.patch
 read_set_cache_patch=$port/patches/0083-cache-submit-readset-membership.patch
 empty_submit_sync_patch=$port/patches/0084-fix-empty-submit-sync-transfer.patch
+signal_only_submit_patch=$port/patches/0085-complete-signal-only-empty-submit-on-cpu.patch
 
 [ -f "$patch" ] || { echo "missing $patch" >&2; exit 2; }
 [ -f "$external_patch" ] || { echo "missing $external_patch" >&2; exit 2; }
@@ -141,6 +142,10 @@ empty_submit_sync_patch=$port/patches/0084-fix-empty-submit-sync-transfer.patch
 }
 [ -f "$empty_submit_sync_patch" ] || {
     echo "missing $empty_submit_sync_patch" >&2
+    exit 2
+}
+[ -f "$signal_only_submit_patch" ] || {
+    echo "missing $signal_only_submit_patch" >&2
     exit 2
 }
 [ -f "$bounded_disasm_patch" ] || {
@@ -408,6 +413,7 @@ python3 "$here/test_submit_readset_cache_contract.py" \
     --patch "$read_set_cache_patch" \
     --build "$port/build-windows.sh"
 python3 "$here/test_empty_submit_sync_contract.py"
+python3 "$here/test_signal_only_empty_submit_contract.py"
 
 # The byte-exact DMA payload is normally smaller than one native page and is
 # deliberately rejected by the shared range validator. The submit declaration
