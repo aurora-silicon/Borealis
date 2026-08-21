@@ -4009,14 +4009,35 @@ static NTSTATUS AgxwSubmitCddPresentPacket(
                            &record->State, AGXW_CDD_DMA_STATE_FAILED,
                            AGXW_CDD_DMA_STATE_BUILT) ==
                            AGXW_CDD_DMA_STATE_BUILT) {
-                execute_record = TRUE;
+                /* The unified adapter has one presentation model: render into
+                 * a runtime-visible primary and flip those same UMA pages to
+                 * DCP.  0.1.657 was captured for minutes inside the old CPU
+                 * copy at AgxwExecuteCddPresentInternal+0x38d8, holding the
+                 * DeviceLock needed by CreateDevice/CreateAllocation.  Drop
+                 * this transition frame before any allocation reference,
+                 * lock, mapping, cache flush, or copy.  The scheduler packet
+                 * still retires normally; this is never a GPU fault. */
+                execute_status = STATUS_NOT_SUPPORTED;
+                (VOID)InterlockedExchange(
+                    &record->Status, (LONG)execute_status);
+                failure_recorded = TRUE;
+                if (AgxwDiagnosticsCountersEnabled(Adapter)) {
+                    (VOID)InterlockedIncrement(
+                        &Adapter->CddPresentFailureCount);
+                    (VOID)InterlockedExchange(
+                        &Adapter->CddPresentLastStatus,
+                        (LONG)execute_status);
+                    (VOID)InterlockedExchange(
+                        &Adapter->CddPresentLastRejectReason,
+                        AGXW_CDD_REJECT_DIRECT_FLIP_ONLY);
+                }
             }
         }
         /* Nothing executable in it: this really is the zero-length rollover
          * token dxgmms2 emits after a failed Present build.  Retire it exactly
          * as before -- returning INVALID_PARAMETER here is an immediate
          * VIDEO_SCHEDULER_INTERNAL_ERROR (0x119/arg1=2). */
-        if (!record_terminal && !execute_record &&
+        if (!record_terminal && !execute_record && !failure_recorded &&
             Submit->DmaBufferSize == 0u) {
             record_packet = FALSE;
             rollover_packet = TRUE;

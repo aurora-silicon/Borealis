@@ -248,6 +248,13 @@ virtual_submit = SUBMIT[
     SUBMIT.rindex("static NTSTATUS AgxwSubmitCommandVirtualInner(") :
     SUBMIT.index("NTSTATUS AgxwSubmitCommandVirtual(")
 ]
+require("AGXW_CDD_REJECT_DIRECT_FLIP_ONLY" in HEADER and
+        "execute_status = STATUS_NOT_SUPPORTED;" in virtual_cdd and
+        "&record->State, AGXW_CDD_DMA_STATE_FAILED" in virtual_cdd and
+        "!failure_recorded &&" in virtual_cdd and
+        virtual_cdd.index("execute_status = STATUS_NOT_SUPPORTED;") <
+        virtual_cdd.index("if (execute_record) {"),
+        "virtual CDD is not dropped before the CPU copy/DeviceLock path")
 for token in (
     "Submit->Flags.Value == UINT32_C(0x2)",
     "Submit->DmaBufferSize == 0u",
@@ -305,7 +312,8 @@ require("return STATUS_SUCCESS;" in cdd_dispatch and
 
 def virtual_cdd_outcome(flags: int, node: int, engine: int, dma_size: int,
                         umd_private: int, private_size: int,
-                        executable_record: bool) -> tuple[bool, bool, bool]:
+                        executable_record: bool,
+                        terminal_record: bool = False) -> tuple[bool, bool, bool]:
     """Return (executes, records_failure, scheduler_fault)."""
     exact_zero = (flags == 0x2 and node == 0 and engine == 0 and
                   dma_size == 0 and umd_private in (0, 1136) and
@@ -313,8 +321,12 @@ def virtual_cdd_outcome(flags: int, node: int, engine: int, dma_size: int,
     exact_record = ((flags & ~(0x2 | 0x80)) == 0 and node == 0 and
                     engine == 0 and dma_size == 32 and
                     umd_private in (0, 1136) and
-                    private_size == 1136 and executable_record)
-    return exact_record, not (exact_zero or exact_record), False
+                    private_size == 1136)
+    if exact_zero and not executable_record:
+        return False, False, False
+    if exact_record:
+        return False, not terminal_record, False
+    return False, True, False
 
 
 require(virtual_cdd_outcome(0x2, 0, 0, 0, 0, 1136, False) ==
@@ -324,13 +336,13 @@ require(virtual_cdd_outcome(0x2, 0, 0, 0, 1136, 1136, False) ==
         (False, False, False),
         "full/full-private zero-length GDI rollover does not retire normally")
 require(virtual_cdd_outcome(0x2, 0, 0, 32, 0, 1136, True) ==
-        (True, False, False),
-        "built/executable CDD packet does not retire normally")
+        (False, True, False),
+        "built CDD packet is not dropped without a scheduler fault")
 require(virtual_cdd_outcome(0x2, 0, 0, 32, 1136, 1136, True) ==
-        (True, False, False),
-        ".304 exact 0x460/0x460 GDI private record is rejected")
-require(virtual_cdd_outcome(0x82, 0, 0, 32, 0, 1136, True) ==
-        (True, False, False),
+        (False, True, False),
+        "exact 0x460/0x460 GDI private record is not dropped safely")
+require(virtual_cdd_outcome(0x82, 0, 0, 32, 0, 1136, True, True) ==
+        (False, False, False),
         "patched CDD resubmission does not retire normally")
 for malformed in (
     (0x2, 0, 0, 32, 0, 1136, False),

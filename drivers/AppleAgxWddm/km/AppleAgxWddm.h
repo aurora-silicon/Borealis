@@ -3083,6 +3083,7 @@ typedef struct _AGXW_CONTEXT {
 #define AGXW_CDD_DMA_VERSION 2u
 #define AGXW_CDD_DMA_FLAG_BLT UINT32_C(0x1)
 #define AGXW_CDD_DMA_FLAG_COLOR_FILL UINT32_C(0x2)
+#define AGXW_CDD_REJECT_DIRECT_FLIP_ONLY 1u
 #define AGXW_CDD_DMA_STATE_BUILT 1u
 #define AGXW_CDD_DMA_STATE_PATCHED 2u
 #define AGXW_CDD_DMA_STATE_FAILED 3u
@@ -3114,9 +3115,11 @@ typedef struct _AGXW_CDD_DMA_PRIVATE {
     uint64_t DestinationApertureOffset;
     /* v2.  The GDI context declares Caps.NoPatchingRequired, so dxgkrnl never
      * calls DxgkDdiPatch and never places these allocations in the aperture
-     * segment -- it addresses them by GPU virtual address instead.  The CDD
-     * blit source is therefore invisible to the aperture ledger no matter how
-     * the ledger is searched, and DXGK_PRESENTALLOCATIONINFO's
+     * segment -- it addresses them by GPU virtual address instead.  The
+     * unified direct-scanout driver retires these compatibility packets
+     * without executing their CPU copy; the fields remain ABI-stable so an
+     * already-built packet can be retired during the transition to flips.
+     * DXGK_PRESENTALLOCATIONINFO's
      * AllocationVirtualAddress is the only handle we are given on it.  Zero
      * means dxgkrnl supplied no VA for that surface. */
     uint64_t SourceVirtualAddress;

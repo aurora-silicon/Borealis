@@ -1687,7 +1687,14 @@ Provider    = %ProviderString%
 ; piodma and system-endpoint callbacks are serviced; and the full open uses
 ; its measured polling/deadline contract. This is a source-lineage repair,
 ; not a presentation-path change. Full diagnostics remain enabled.
-DriverVer   = 08/20/2026,0.1.657.0
+; 0.1.658.0 removes CPU execution of virtual CDD compatibility packets from
+; the direct-scanout build. A 0.1.657 hardware capture pinned one fullscreen
+; packet for minutes at AgxwExecuteCddPresentInternal+0x38d8/KeFlushIoBuffers,
+; under the DeviceLock required by DWM CreateDevice/CreateAllocation. Built
+; CDD packets are now marked unsupported and retired as dropped frames before
+; any allocation reference, mapping, cache flush, or copy. The only supported
+; desktop publication path is the zero-copy runtime primary flip.
+DriverVer   = 08/20/2026,0.1.658.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
