@@ -779,6 +779,17 @@ paging_diagnostics:
                        diagnostics.display_first_frame_held_count,
                        diagnostics.display_first_frame_forced_count);
             }
+            if (diagnostics.version >= 109u) {
+                /* wait tracking the submit count means the unaccounted submit
+                 * time is this gate blocking on the previous submission's
+                 * copy-out. */
+                printf("SHADOW_GATE bypass=%" PRIu32 " acquire=%" PRIu32
+                       " wait=%" PRIu32 " high_water=%" PRIu32 "\n",
+                       diagnostics.allocation_shadow_gate_bypass_count,
+                       diagnostics.allocation_shadow_gate_acquire_count,
+                       diagnostics.allocation_shadow_gate_wait_count,
+                       diagnostics.allocation_shadow_gate_high_water);
+            }
         }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32

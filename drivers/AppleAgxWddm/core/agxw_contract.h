@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 108u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 109u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2160,6 +2160,21 @@ struct agxw_paging_diagnostics {
      * renders into its primary at all. */
     uint64_t display_first_frame_held_count;
     uint64_t display_first_frame_forced_count;
+
+    /* v109: the fallback shadow submission gate, which already counted itself
+     * in adapter memory but was never published.
+     *
+     * This is the prime suspect for the roughly 8.8 ms per submit that the
+     * stage partition still cannot account for. The gate waits on the PREVIOUS
+     * submission's completion copy-out, and like every other wait in this
+     * driver it was quantized to system timer granularity. If wait_count
+     * tracks the submit count, that is where the time went; if it stays near
+     * zero, the remainder is elsewhere and this rules out a whole branch of
+     * the search for free. */
+    uint32_t allocation_shadow_gate_bypass_count;
+    uint32_t allocation_shadow_gate_acquire_count;
+    uint32_t allocation_shadow_gate_wait_count;
+    uint32_t allocation_shadow_gate_high_water;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2181,7 +2196,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10120,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10136,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

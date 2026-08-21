@@ -172,7 +172,11 @@ require(
 )
 finalize = MEMORY[
     MEMORY.index("static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(") :
-    MEMORY.index("NTSTATUS AgxwSyncAllocationsForCpuLocked(")
+    # End delimiter only: this slices out the finalize body. It used to point
+    # at AgxwSyncAllocationsForCpuLocked, one of the adapter-global full-sync
+    # walkers, which were deleted once they had no callers left. Anchor on the
+    # function that actually follows finalize instead.
+    MEMORY.index("NTSTATUS AgxwCopyAllocationShadowReferenceForCpuLocked(")
 ]
 mark_dirty = MEMORY[
     MEMORY.index("NTSTATUS AgxwMarkAllocationShadowReferenceGpuDirtyLocked(") :

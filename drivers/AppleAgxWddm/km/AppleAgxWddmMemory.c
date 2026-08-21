@@ -3502,7 +3502,21 @@ VOID AgxwAbortAllocationLeafTransactionLocked(
             Transaction->Page[index].PreparedRecord = NULL;
         }
     }
-    RtlSecureZeroMemory(
+    /* Plain zero, not the secure variant.
+     *
+     * This runs at the end of every SUCCESSFUL commit, not only on abort, so
+     * it is on the paging hot path: at 512 pages it is about 32 KiB per
+     * UPDATE_PAGE_TABLE. RtlSecureZeroMemory lowers to a byte-at-a-time loop on
+     * this target -- this driver measured it itself and documented the
+     * disassembly in AgxwBackingPoolLeaseLocked -- so the secure variant costs
+     * roughly an order of magnitude more for no benefit here.
+     *
+     * The secure variant exists to stop a compiler eliding a scrub before a
+     * FREE. This buffer is adapter-owned scratch that is reused, never freed,
+     * and every field is written before it is read again. The page-table
+     * transaction next door already plain-zeroes the identical shape for the
+     * identical reason. */
+    RtlZeroMemory(
         Transaction,
         FIELD_OFFSET(AGXW_ALLOCATION_LEAF_TRANSACTION, Page) +
             (SIZE_T)Transaction->PageCount *
@@ -5542,134 +5556,7 @@ NTSTATUS AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
         Adapter, Reference, FALSE, TRUE);
 }
 
-_Use_decl_annotations_
-NTSTATUS AgxwSyncAllocationsForCpuLocked(
-    PAGXW_ADAPTER Adapter, BOOLEAN LastOutstandingSubmission)
-{
-    PAGXW_ALLOCATION allocation;
 
-    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (!LastOutstandingSubmission) {
-        /* Not the final outstanding submission: later submissions may still
-         * write these pages through the GPU, so the shadow stays authoritative
-         * and the CPU copy-out defers to the final completion.  This MUST be a
-         * successful no-op -- returning a failure here makes the dispatch caller
-         * cancel the scheduler completion notification and retry forever, so
-         * AcceptedSubmissionCount never falls and the (serialized) node wedges.
-         * (0.1.157 regression; the UTM/asahi contract delivers each completion
-         * unconditionally and treats a deferred copy-out as a skip, not error.) */
-        return STATUS_SUCCESS;
-    }
-    for (allocation = Adapter->AllocationList; allocation != NULL;
-         allocation = allocation->Next) {
-        SIZE_T record_index;
-
-        if (!AgxwAllocationValid(allocation, Adapter) ||
-            allocation->FallbackRecords == NULL)
-            return STATUS_INVALID_DEVICE_STATE;
-        for (record_index = 0u;
-             record_index < allocation->ShadowPageCount; record_index++) {
-            PAGXW_ALLOCATION_FALLBACK_RECORD record =
-                &allocation->FallbackRecords[record_index];
-            NTSTATUS status;
-
-            if (record->State != 2u)
-                continue;
-            if (record->Allocation != allocation ||
-                record->PageIndex != record_index)
-                return STATUS_INVALID_DEVICE_STATE;
-            if (record->Page.gpu_dirty == 0u)
-                continue;
-            /* Ownership proof before the shadow->source write-back. */
-            if (!AgxwAllocationSourcePagesMapped(
-                    Adapter, allocation, record->Page.source_pa)) {
-                (VOID)InterlockedIncrement(
-                    &Adapter->AllocationShadowStaleCopyOuts);
-                (VOID)InterlockedExchange(
-                    &Adapter->AllocationShadowStaleLastPaLow,
-                    (LONG)(uint32_t)record->Page.source_pa[0]);
-                (VOID)InterlockedExchange(
-                    &Adapter->AllocationShadowStaleLastPaHigh,
-                    (LONG)(uint32_t)(record->Page.source_pa[0] >> 32));
-                continue;
-            }
-            status = AgxwMemoryCopyShadowToSourcePageLocked(
-                Adapter, allocation, record_index);
-            if (status == STATUS_NOT_FOUND) {
-                (VOID)InterlockedIncrement(
-                    &Adapter->AllocationShadowSyncFailures);
-                continue;
-            }
-            if (!NT_SUCCESS(status)) {
-                (VOID)InterlockedIncrement(
-                    &Adapter->AllocationShadowSyncFailures);
-                return status;
-            }
-        }
-    }
-    return STATUS_SUCCESS;
-}
-
-_Use_decl_annotations_
-NTSTATUS AgxwSyncAllocationsToShadowLocked(PAGXW_ADAPTER Adapter)
-{
-    PAGXW_ALLOCATION allocation;
-
-    /* Full-coverage source->shadow gather before a submit.  0.1.157 narrowed
-     * submit-time syncing to only the plan-named ranges (CDM stream, USC/shader
-     * first range, sampler/helper pages).  Everything a dispatch reaches
-     * INDIRECTLY -- Mesa's root/descriptor/uniform BOs that hold the input and
-     * output buffer GPU addresses, the input data, shader code past the first
-     * synced range -- was left as stale zero-filled shadow, so the CDM walked a
-     * valid stream into zeroed indirection and the GPU hung mid-dispatch with no
-     * completion (vkcompute output stayed poison).  Restore full coverage: copy
-     * every bound, non-gpu-dirty page of every live allocation into its 16 KiB
-     * shadow so the GPU sees the CPU's current bytes.  gpu_dirty pages are the
-     * GPU's own authoritative writes and are skipped (the copy helper also
-     * guards this).  Runs under DeviceLock, which protects AllocationList. */
-    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    for (allocation = Adapter->AllocationList; allocation != NULL;
-         allocation = allocation->Next) {
-        SIZE_T record_index;
-
-        if (!AgxwAllocationValid(allocation, Adapter) ||
-            allocation->FallbackRecords == NULL)
-            return STATUS_INVALID_DEVICE_STATE;
-        for (record_index = 0u;
-             record_index < allocation->ShadowPageCount; record_index++) {
-            PAGXW_ALLOCATION_FALLBACK_RECORD record =
-                &allocation->FallbackRecords[record_index];
-            NTSTATUS status;
-
-            if (record->State != 2u)
-                continue;
-            if (record->Allocation != allocation ||
-                record->PageIndex != record_index)
-                return STATUS_INVALID_DEVICE_STATE;
-            /* Only fully-bound pages have a gathered 4x4 KiB source set; an
-             * unbound or partially-bound page has nothing to gather yet. */
-            if (record->Page.bound == 0u ||
-                record->Page.source_count !=
-                    NTASI_AGX_BO_SHADOW_MAX_SUBPAGES ||
-                record->Page.gpu_dirty != 0u)
-                continue;
-            status = AgxwMemoryCopySourceToShadowPageLocked(
-                Adapter, allocation, record_index);
-            if (!NT_SUCCESS(status)) {
-                (VOID)InterlockedIncrement(
-                    &Adapter->AllocationShadowSyncFailures);
-                return status;
-            }
-            (VOID)InterlockedIncrement(
-                &Adapter->AllocationShadowFullSyncPages);
-        }
-    }
-    return STATUS_SUCCESS;
-}
 
 _Use_decl_annotations_
 NTSTATUS AgxwAcquireAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
@@ -5739,96 +5626,6 @@ VOID AgxwReleaseAllocationShadowSubmission(PAGXW_ADAPTER Adapter)
     }
 }
 
-_Use_decl_annotations_
-BOOLEAN AgxwCopyAllocationShadowToBufferLocked(
-    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle,
-    PVOID Destination, SIZE_T Length)
-{
-    AGXW_ALLOCATION *allocation = AgxwAllocationFromDriverHandle(
-        AllocationHandle, Adapter);
-    SIZE_T required_pages;
-    SIZE_T page_index;
-    BOOLEAN has_cpu_pages = FALSE;
-    BOOLEAN has_gpu_pages = FALSE;
-
-    if (allocation == NULL || Destination == NULL || Length == 0u ||
-        Length > allocation->Plan.allocation_size) {
-        return FALSE;
-    }
-    required_pages =
-        (Length + NTASI_AGX_BO_UAT_PAGE_SIZE - 1u) /
-        NTASI_AGX_BO_UAT_PAGE_SIZE;
-    for (page_index = 0u; page_index < required_pages; page_index++) {
-        PAGXW_ALLOCATION_FALLBACK_RECORD record =
-            AgxwMemoryFallbackAtLocked(allocation, page_index);
-        struct ntasi_agx_bo_shadow_page *page;
-        PAGXW_KERNEL_ALLOCATION backing;
-
-        if (record == NULL)
-            return FALSE;
-        page = &record->Page;
-        backing = &record->Backing;
-        if (page->bound == 0u ||
-            page->source_count != NTASI_AGX_BO_SHADOW_MAX_SUBPAGES ||
-            backing->CpuAddress == NULL || backing->Mdl == NULL) {
-            return FALSE;
-        }
-        if (page->gpu_dirty != 0u)
-            has_gpu_pages = TRUE;
-        else
-            has_cpu_pages = TRUE;
-    }
-    /* Lock2 and the aperture mapping write VidMm's source pages, while GPU
-     * submissions write the native 16-KiB shadow.  A merely-bound page is not
-     * evidence that the shadow is current.  For an entirely CPU-owned image,
-     * let the display bridge take its existing direct aperture path: that is
-     * one copy instead of gathering source->shadow and then shadow->DCP. */
-    if (!has_gpu_pages) {
-        return FALSE;
-    }
-    /* A mixed image must be assembled in the shadow: preserve GPU-dirty pages
-     * there and gather every clean source-owned page before copying the single
-     * coherent image to DCP. */
-    if (has_cpu_pages) {
-        for (page_index = 0u; page_index < required_pages; page_index++) {
-            PAGXW_ALLOCATION_FALLBACK_RECORD record =
-                AgxwMemoryFallbackAtLocked(allocation, page_index);
-            struct ntasi_agx_bo_shadow_page *page;
-            NTSTATUS status;
-
-            if (record == NULL)
-                return FALSE;
-            page = &record->Page;
-            if (page->gpu_dirty != 0u)
-                continue;
-            status = AgxwMemoryCopySourceToShadowPageLocked(
-                Adapter, allocation, page_index);
-            if (!NT_SUCCESS(status)) {
-                (VOID)InterlockedIncrement(
-                    &Adapter->AllocationShadowSyncFailures);
-                return FALSE;
-            }
-        }
-    }
-    for (page_index = 0u; page_index < required_pages; page_index++) {
-        PAGXW_ALLOCATION_FALLBACK_RECORD record =
-            AgxwMemoryFallbackAtLocked(allocation, page_index);
-        PAGXW_KERNEL_ALLOCATION backing;
-        SIZE_T offset = page_index * NTASI_AGX_BO_UAT_PAGE_SIZE;
-        SIZE_T copy_size = Length - offset;
-
-        if (record == NULL)
-            return FALSE;
-        backing = &record->Backing;
-        if (copy_size > NTASI_AGX_BO_UAT_PAGE_SIZE)
-            copy_size = NTASI_AGX_BO_UAT_PAGE_SIZE;
-        KeFlushIoBuffers(backing->Mdl, TRUE, TRUE);
-        KeMemoryBarrier();
-        RtlCopyMemory(
-            (PUCHAR)Destination + offset, backing->CpuAddress, copy_size);
-    }
-    return TRUE;
-}
 
 /* DeviceLock is held at IRQL <= APC_LEVEL.  The diagnostic display worker
  * enters at PASSIVE_LEVEL, then ExAcquireFastMutex(DcpRuntimeLock) raises it

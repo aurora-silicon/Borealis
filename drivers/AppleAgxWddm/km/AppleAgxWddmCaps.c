@@ -1105,6 +1105,18 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         AGXW_COPY_PERF_U64(
             display_first_frame_forced_count, DisplayFirstFrameForcedCount);
 #undef AGXW_COPY_PERF_U64
+        diagnostics.allocation_shadow_gate_bypass_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationShadowGateBypassCount, 0, 0);
+        diagnostics.allocation_shadow_gate_acquire_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationShadowGateAcquireCount, 0, 0);
+        diagnostics.allocation_shadow_gate_wait_count =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationShadowGateWaitCount, 0, 0);
+        diagnostics.allocation_shadow_gate_high_water =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->AllocationShadowGateHighWater, 0, 0);
         diagnostics.display_vsync_legacy_enabled =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->DisplayVsyncLegacyEnabled, 0, 0);

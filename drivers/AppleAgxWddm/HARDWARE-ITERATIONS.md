@@ -1093,3 +1093,48 @@ supersedes its implementation.
   `SUBMIT_PERF_WAIT barrier=22825443/322` is 2.95 ms per wait against 3.59 ms on
   0.1.716 and 8.15 ms before the event existed. 600 submits consumed
   277,170,438 QPC ticks, 19.2 ms each at this point in the boot.
+
+## 0.1.719 — parking works, the write signal does not; 0.1.720 — audit batch
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v108/10120.
+- 0.1.719 made the flip worker PARK rather than spin, so a content-free
+  address-set could be held with no bound. The worker recorded the adapter-wide
+  completed-GPU-write generation when it held, and the queue gate refused to
+  re-queue while that generation was unchanged.
+- The park itself worked: the spin fell from `held=1138296` on 0.1.717 to
+  `held=6139`. The unbounded hold still wedged the boot, and the counters say
+  why: `held=6139 forced=0`, `poison=1`, `completion_poison=1`,
+  `SUBMIT_PERF calls=23`, `presents=48/48`, and the operator confirms nothing
+  was ever presented, no LogonUI.
+- The signal is the problem, not the bound. `GpuWriteCompletedCount` only counts
+  writes that reach `AgxwCompleteAllocationShadowReferenceLocked` with
+  `Succeeded && had_gpu_write`. The early boot surfaces are not composed through
+  that path, so their count stays zero forever and an unbounded hold waits
+  forever. Publication cannot be gated on that signal without a bound until the
+  signal is provably complete. Recorded rather than retried: three builds have
+  now failed on this gate for three different reasons, and the correct fix for
+  the app-open blank is upstream of it, in what the UMD advertises as
+  scanout-capable.
+- 0.1.720 keeps the bounded gate and ships the driver-wide inefficiency batch.
+  The adapter-global full-sync walkers are deleted: they copied the whole
+  allocation list on every submit, which ZEROCOPY-DESIGN.md measures at 55,000
+  to 75,000 pages per run and calls unusable, and they had no callers left once
+  the per-reference token path landed. `AgxwCaptureUpdate`'s roughly forty-five
+  interlocked full-barrier stores per UPDATE_PAGE_TABLE are gated on the
+  diagnostics level, which the driver's own contract already required and this
+  site predated. `AgxwAllocationSourcePagesMapped` walks the 4096-slot aperture
+  ledger once per native page instead of once per subpage; the four subpages
+  share an allocation and therefore share candidate mappings, so the walk and
+  its inner PFN comparison were running four times over.
+- One host gate needed updating and it is worth saying why it was safe:
+  `check-submission-writeback.py` used the deleted walker purely as a slice
+  delimiter to extract the finalize function's body, not as a contract
+  assertion. Re-anchored to the function that now follows finalize.
+- 0.1.720 hardware result, clean: `poison=0`, `completion_poison=0`,
+  `ISR entries=5496 claims=5496` with none unclaimed,
+  `DISPLAY_SCANOUT presents=130/130 completions=130 abandoned=0`,
+  `SCANOUT_FULL byte_or=0xff nonzero_pages=1450/1450`,
+  `DISPLAY_FIRST_FRAME held=80 forced=10`. Submit cost fell to 16.1 ms per
+  submit across 407 submits, against 19.2 ms on 0.1.718 at the same point in a
+  boot. `SUBMIT_PERF_WAIT barrier=20323646/274` is 3.09 ms per wait.

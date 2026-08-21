@@ -1966,7 +1966,26 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
-DriverVer   = 08/21/2026,0.1.718.0
+; 0.1.720 carries the driver-wide inefficiency batch and re-bounds the display
+; gate that 0.1.719 left unbounded.
+; 0.1.719 parked the flip worker on the adapter-wide completed-GPU-write
+; generation so a content-free address-set could be held forever. The park
+; worked -- the spin fell from held=1138296 to held=6139 -- and the unbounded
+; hold still wedged the boot: held=6139 forced=0, poison=1, nothing ever
+; presented. The signal is the problem, not the bound: GpuWriteCompletedCount
+; only counts writes reaching the shadow-reference completion path, and the early
+; boot surfaces are not composed through it, so their count stays zero forever.
+; Gating publication on it needs a bound until that signal is complete. The real
+; fix for the app-open blank is upstream, in what the UMD advertises as
+; scanout-capable, and gets its own measured cycle.
+; The batch: the adapter-global full-sync walkers are deleted (they copied the
+; whole allocation list per submit, which ZEROCOPY-DESIGN.md measures at 55,000
+; to 75,000 pages and calls unusable, and they had no callers left); the ~45
+; interlocked stores that AgxwCaptureUpdate performs on every UPDATE_PAGE_TABLE
+; are gated on the diagnostics level, which the driver's own contract already
+; required; and AgxwAllocationSourcePagesMapped walks the 4096-slot aperture
+; ledger once per native page instead of once per subpage.
+DriverVer   = 08/21/2026,0.1.720.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

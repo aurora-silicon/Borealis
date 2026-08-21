@@ -3659,20 +3659,16 @@ NTSTATUS AgxwDiscardAllocationShadowReferenceGpuDirtyLocked(
 NTSTATUS AgxwValidateAllocationShadowReferenceForSubmissionLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const AGXW_SUBMISSION_SHADOW_REFERENCE *Reference);
-NTSTATUS AgxwSyncAllocationsForCpuLocked(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ BOOLEAN LastOutstandingSubmission);
-/* Full-coverage source->shadow gather before a submit (DeviceLock held). */
-NTSTATUS AgxwSyncAllocationsToShadowLocked(_Inout_ PAGXW_ADAPTER Adapter);
+/* The adapter-global full-sync walkers that used to live here are gone.
+ * They copied the entire allocation list on every submit -- ZEROCOPY-DESIGN.md
+ * measures it at 55,000 to 75,000 pages per run and calls the design unusable
+ * -- and had no callers left once the per-reference token path landed. Deleted
+ * rather than left dormant: they were one accidental call away from
+ * reintroducing a cost the tree already knows is fatal. */
 NTSTATUS AgxwAcquireAllocationShadowSubmission(
     _Inout_ PAGXW_ADAPTER Adapter);
 VOID AgxwReleaseAllocationShadowSubmission(
     _Inout_ PAGXW_ADAPTER Adapter);
-BOOLEAN AgxwCopyAllocationShadowToBufferLocked(
-    _Inout_ PAGXW_ADAPTER Adapter,
-    _In_ HANDLE AllocationHandle,
-    _Out_writes_bytes_(Length) PVOID Destination,
-    _In_ SIZE_T Length);
 BOOLEAN AgxwCopyApertureAllocationToBufferLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle,

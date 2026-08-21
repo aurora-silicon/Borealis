@@ -2882,6 +2882,15 @@ static VOID AgxwCaptureUpdate(
             &Adapter->PagingPoisoned, 0, 0) != 0) {
         return;
     }
+    /* Roughly forty-five interlocked full-barrier stores follow, on every
+     * UPDATE_PAGE_TABLE, and they are pure telemetry: the capture exists to
+     * describe a REJECTED update, and a rejection latches PagingPoisoned above.
+     * The driver's own contract is explicit that "level 0 means no telemetry
+     * whatsoever, down to the individual InterlockedIncrement"; this site
+     * predates that rule. Under a MakeResident burst it is thousands of
+     * uncontended-but-serializing RMWs per second inside DeviceLock. */
+    if (!AgxwDiagnosticsCountersEnabled(Adapter))
+        return;
 
     (VOID)InterlockedExchange(
         &Adapter->PagingFailureDetail, AGXW_UPDATE_DETAIL_NONE);
