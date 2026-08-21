@@ -1807,7 +1807,10 @@ Provider    = %ProviderString%
 ; 0.1.684 validates and synchronizes the exact 16-byte first AGX scissor
 ; descriptor instead of inventing a 16-KiB array extent that the UAPI does not
 ; carry. This preserves strict base validation without crossing the upload BO.
-DriverVer   = 08/21/2026,0.1.684.0
+; 0.1.685 applies the same protocol-exact rule to the adjacent unpadded
+; 12-byte AGX Depth Bias descriptor after hardware proved it was the next and
+; only strict-plan rejection.
+DriverVer   = 08/21/2026,0.1.685.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

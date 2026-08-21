@@ -55,6 +55,9 @@
 /* Mesa's AGX genxml defines one hardware Scissor descriptor as 16 bytes.
  * The UAPI publishes only the array base, not its allocation extent. */
 #define AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE 16u
+/* Mesa's AGX genxml explicitly says Depth Bias is an unpadded 12-byte
+ * descriptor. The render UAPI likewise carries only the array base. */
+#define AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE 12u
 
 typedef struct _AGXW_SUBMIT_PUBLICATION {
     PAGXW_ADAPTER Adapter;
@@ -1902,7 +1905,8 @@ static NTSTATUS AgxwSubmitSyncPlanForGpuLocked(
                 { render->fragment_helper.data, NTASI_AGX_UAT_PAGE_SIZE },
                 { render->isp_scissor_base,
                   AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE },
-                { render->isp_dbias_base, NTASI_AGX_UAT_PAGE_SIZE },
+                { render->isp_dbias_base,
+                  AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE },
                 { render->isp_oclqry_base, NTASI_AGX_UAT_PAGE_SIZE },
                 { render->depth.base, NTASI_AGX_UAT_PAGE_SIZE },
                 { render->depth.comp_base, NTASI_AGX_UAT_PAGE_SIZE },

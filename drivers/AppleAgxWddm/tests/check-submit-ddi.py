@@ -71,13 +71,19 @@ for token in (
     "SubmitDiagDdiFirstFailurePlanVaLow",
     "SubmitDiagDdiFirstFailurePlanVaHigh",
     "#define AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE 16u",
+    "#define AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE 12u",
     "render->isp_scissor_base,\n                  AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE",
+    "render->isp_dbias_base,\n                  AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE",
 ):
     require(token in SUBMIT, f"strict-plan failure attribution missing: {token}")
 require(
     SUBMIT.count("AGXW_SUBMIT_SCISSOR_DESCRIPTOR_SIZE") == 2
     and "ranges[address_index].Length" in SUBMIT,
     "render plan still invents a page-sized scissor-table extent",
+)
+require(
+    SUBMIT.count("AGXW_SUBMIT_DEPTH_BIAS_DESCRIPTOR_SIZE") == 2,
+    "render plan still invents a page-sized depth-bias-table extent",
 )
 require(
     "process->OwnerProcessId = PsGetCurrentProcessId();" in PROCESS
