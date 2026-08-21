@@ -194,6 +194,37 @@ require(reference_stage < reference_call < map_attempt < map_call < map_result,
         "map diagnostics do not bracket physical-page and MapScanout calls")
 checks += 1
 
+destroy_reaper = DISPLAY[
+    DISPLAY.index("static VOID AgxwDisplayReapDestroyedRetiredSurfaces"):
+    DISPLAY.index("static NTSTATUS AgxwDisplayGetOrMapResult")
+]
+require("AgxwDisplayAllocationDestroyPending" in destroy_reaper and
+        "QuerySurfaceRetired" in destroy_reaper and
+        "UnmapScanout" in destroy_reaper and
+        "AgxwDisplayReleaseSurfacePages" in destroy_reaper and
+        "AgxwReapPendingDestroyAllocations" in destroy_reaper,
+        "destroyed cached scanout surfaces are not exactly retired and reaped")
+checks += 1
+
+destroy_single = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwDestroyAllocationSingle"):
+    MEMORY.index("NTSTATUS AgxwDestroyAllocation(")
+]
+queue_worker = DISPLAY[
+    DISPLAY.index("VOID AgxwQueueDisplayFlipWorker"):
+]
+require("DisplayRetirementReapRequested" in destroy_single and
+        "AgxwQueueDisplayFlipWorker(adapter)" in destroy_single and
+        "DisplayRetirementReapRequested" in queue_worker,
+        "deferred display destruction does not wake the retirement worker")
+checks += 1
+require(destroy_reaper.index("QuerySurfaceRetired") <
+            destroy_reaper.index("UnmapScanout") <
+            destroy_reaper.index("AgxwDisplayReleaseSurfacePages") <
+            destroy_reaper.index("AgxwReapPendingDestroyAllocations"),
+        "destroyed scanout teardown is not proof -> unmap -> drop -> reap")
+checks += 1
+
 reference_pages = MEMORY[
     MEMORY.index("NTSTATUS AgxwReferenceDisplayPhysicalPagesLocked(") :
     MEMORY.index("VOID AgxwDereferenceDisplayPhysicalPagesLocked(")

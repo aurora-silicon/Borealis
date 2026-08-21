@@ -269,6 +269,8 @@ VOID AgxwInitializeDisplayFlip(_Inout_ PAGXW_ADAPTER Adapter)
                          AgxwDisplayVsyncWorker, Adapter);
     (VOID)InterlockedExchange(&Adapter->DisplayResyncWorkQueued, 0);
     (VOID)InterlockedExchange(&Adapter->DisplayVsyncWorkQueued, 0);
+    (VOID)InterlockedExchange(
+        &Adapter->DisplayRetirementReapRequested, 0);
     Adapter->DisplayVsyncTimer = NULL;
     ExInitializeRundownProtection(&Adapter->DisplayVsyncRundown);
     (VOID)InterlockedExchange(
@@ -1609,6 +1611,86 @@ static NTSTATUS AgxwDisplayEvictRetiredSurface(
     return STATUS_DEVICE_BUSY;
 }
 
+/* Retire cached surfaces whose runtime allocation handle is already dead.
+ *
+ * The eight-entry cache intentionally keeps a live swap chain mapped so a
+ * normal X,Y,Z -> Y,Z,X rotation is allocation-free. It must not keep an
+ * obsolete chain after dxgkrnl destroys those allocations, however. A display
+ * reference makes DestroyAllocation defer the backing teardown; if the cache
+ * waits until it is full before checking exact DCP retirement, each compositor
+ * chain transition pins another three fullscreen noncached primaries.
+ *
+ * This runs only in the sole PASSIVE display worker. DestroyPending is the
+ * lifetime discriminator: live swap-chain surfaces remain cached, while a
+ * dead surface is unmapped only after AppleDisplay proves that exact v3 token
+ * retired. The display reference keeps Allocation valid through the test and
+ * UnmapScanout. Reaping happens only after every surface/page reference drops.
+ */
+static VOID AgxwDisplayReapDestroyedRetiredSurfaces(
+    _Inout_ PAGXW_ADAPTER Adapter)
+{
+    BOOLEAN released = FALSE;
+    ULONG index;
+
+    for (index = 0u; index < AGXW_DISPLAY_SCANOUT_SURFACE_COUNT; index++) {
+        PAGXW_DISPLAY_SCANOUT_SURFACE surface =
+            &Adapter->DisplayScanoutSurfaces[index];
+        HANDLE allocation;
+        uint32_t retired = 0u;
+        NTSTATUS status;
+
+        if (!surface->InUse ||
+            (InterlockedCompareExchange(
+                 &Adapter->DisplayPendingPresent.InUse, 0, 0) != 0 &&
+             Adapter->DisplayPendingPresent.Surface == surface)) {
+            continue;
+        }
+        allocation = surface->Allocation;
+        if (allocation == NULL ||
+            !AgxwDisplayAllocationDestroyPending(Adapter, allocation)) {
+            continue;
+        }
+        if (surface->CleanupOnly) {
+            retired = 1u;
+        } else {
+            status = Adapter->DisplayScanoutInterface.QuerySurfaceRetired(
+                Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
+                surface->Handle, &retired);
+            if (!NT_SUCCESS(status)) {
+                continue;
+            }
+        }
+        if (retired == 0u) {
+            continue;
+        }
+        status = Adapter->DisplayScanoutInterface.UnmapScanout(
+            Adapter->DisplayScanoutInterface.InterfaceHeader.Context,
+            surface->Handle);
+        if (!NT_SUCCESS(status)) {
+            continue;
+        }
+        if (InterlockedCompareExchangePointer(
+                (PVOID volatile *)&Adapter->DisplayResyncAllocation,
+                NULL, allocation) == allocation) {
+            (VOID)InterlockedExchange64(
+                &Adapter->DisplayResyncAddress, 0);
+        }
+        if (InterlockedCompareExchangePointer(
+                (PVOID volatile *)&Adapter->DisplayBltFlipPendingAllocation,
+                NULL, allocation) == allocation) {
+            (VOID)InterlockedExchange64(
+                &Adapter->DisplayBltFlipPendingAddress, 0);
+        }
+        (VOID)InterlockedIncrement(
+            &Adapter->DisplayScanoutRetirementCount);
+        AgxwDisplayReleaseSurfacePages(Adapter, surface);
+        released = TRUE;
+    }
+    if (released) {
+        AgxwReapPendingDestroyAllocations(Adapter);
+    }
+}
+
 static NTSTATUS AgxwDisplayGetOrMapResult(
     _Inout_ PAGXW_ADAPTER Adapter, _In_ NTSTATUS Status,
     _In_ enum agxw_display_get_or_map_stage Stage)
@@ -2021,6 +2103,9 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
         while (AgxwDisplayDrainOneCompletion(adapter)) {
             /* Drain exact terminal events before starting another present. */
         }
+        (VOID)InterlockedExchange(
+            &adapter->DisplayRetirementReapRequested, 0);
+        AgxwDisplayReapDestroyedRetiredSurfaces(adapter);
         if (InterlockedCompareExchange(
                 &adapter->DisplayFlipPoisoned, 0, 0) != 0 ||
             InterlockedCompareExchange(
@@ -2307,6 +2392,8 @@ VOID AgxwQueueDisplayFlipWorker(_Inout_ PAGXW_ADAPTER Adapter)
         return;
     }
     pending = AgxwDisplayHasReadyCompletion(Adapter) ||
+        InterlockedCompareExchange(
+            &Adapter->DisplayRetirementReapRequested, 0, 0) != 0 ||
         (InterlockedCompareExchange(
              &Adapter->DisplayPendingPresent.InUse, 0, 0) == 0 &&
          AgxwDisplayHasReadyFlip(Adapter));

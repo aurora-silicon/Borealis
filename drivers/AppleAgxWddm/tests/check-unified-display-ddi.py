@@ -245,6 +245,8 @@ worker = DISPLAY[
 ]
 require("PresentScanout" in worker and
         "AgxwDisplayDrainOneCompletion" in worker and
+        "AgxwDisplayReapDestroyedRetiredSurfaces" in worker and
+        "DisplayRetirementReapRequested" in worker and
         "APPLE_DISPLAY_PRESENT_COMPLETED" in DISPLAY and
         "DisplayFlipDisplayedAddress" in worker,
         "PASSIVE worker does not wait for exact v3 completion before "

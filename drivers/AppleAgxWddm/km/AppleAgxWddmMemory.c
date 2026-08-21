@@ -9662,6 +9662,22 @@ BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
 }
 
 _Use_decl_annotations_
+BOOLEAN AgxwDisplayAllocationDestroyPending(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return FALSE;
+    allocation = AgxwAllocationFromDriverHandle(
+        AllocationHandle, Adapter);
+    if (allocation == NULL)
+        return FALSE;
+    return InterlockedCompareExchange(
+        &allocation->DestroyPending, 0, 0) != 0;
+}
+
+_Use_decl_annotations_
 VOID AgxwDereferenceDisplayAllocation(
     PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
 {
@@ -11040,6 +11056,7 @@ static NTSTATUS AgxwDestroyAllocationSingle(
     AGXW_RESOURCE *resource;
     NTSTATUS retire_status;
     BOOLEAN retired = FALSE;
+    BOOLEAN request_display_reap = FALSE;
 
     if (adapter == NULL || pDestroyAllocation == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -11106,6 +11123,10 @@ static NTSTATUS AgxwDestroyAllocationSingle(
                 (VOID)InterlockedIncrement(
                     &adapter->DestroyAllocationPendingCount);
             }
+            if (InterlockedCompareExchange(
+                    &allocation->DisplayReferenceCount, 0, 0) != 0) {
+                request_display_reap = TRUE;
+            }
             if (allocation->Resource != NULL &&
                 AgxwResourceValid(allocation->Resource, adapter) &&
                 allocation->Resource->Allocation == allocation) {
@@ -11117,6 +11138,11 @@ static NTSTATUS AgxwDestroyAllocationSingle(
             }
             allocation->Resource = NULL;
             AgxwMemoryUnlock(adapter);
+            if (request_display_reap) {
+                (VOID)InterlockedExchange(
+                    &adapter->DisplayRetirementReapRequested, 1);
+                AgxwQueueDisplayFlipWorker(adapter);
+            }
             if (pDestroyAllocation->Flags.DestroyResource) {
                 resource->Magic = 0;
                 ExFreePoolWithTag(resource, AGXW_RESOURCE_POOL_TAG);
@@ -11138,8 +11164,18 @@ static NTSTATUS AgxwDestroyAllocationSingle(
                 (VOID)InterlockedIncrement(
                     &adapter->DestroyAllocationPendingCount);
             }
+            if (InterlockedCompareExchange(
+                    &allocation->DisplayReferenceCount, 0, 0) != 0) {
+                request_display_reap = TRUE;
+            }
         }
         AgxwMemoryUnlock(adapter);
+
+        if (request_display_reap) {
+            (VOID)InterlockedExchange(
+                &adapter->DisplayRetirementReapRequested, 1);
+            AgxwQueueDisplayFlipWorker(adapter);
+        }
 
         if (retired) {
             (VOID)InterlockedIncrement(&adapter->DestroyAllocationFreed);

@@ -2915,6 +2915,14 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG SubmitDiagDdiFirstFailurePlanVaLow;
     volatile LONG SubmitDiagDdiFirstFailurePlanVaHigh;
 
+    /* DestroyAllocation can run after the last physical completion. This
+     * one-shot tail field wakes the PASSIVE display worker so cached display
+     * references do not depend on a future flip. Keep it at the append-only
+     * tail: moving the display worker fields would invalidate every pinned
+     * crash-snapshot offset below them. */
+    volatile LONG DisplayRetirementReapRequested;
+    LONG DisplayRetirementReapPad;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3017,8 +3025,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
 /* 0x57f40 -> 0x57f48 for the append-only CDD destination batch window;
  * -> 0x57f68 for diagnostics-v100 first-failure identity;
  * -> 0x57f70 for diagnostics-v101 strict-plan failure VA;
- * -> 0x58070 for diagnostics-v102 per-primary completion evidence. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58070u,
+ * -> 0x58070 for diagnostics-v102 per-primary completion evidence;
+ * -> 0x58078 for the display-retirement one-shot and alignment pad. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58078u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3499,6 +3508,9 @@ BOOLEAN AgxwReferenceDisplayAllocation(
     _In_ HANDLE AllocationHandle,
     _Out_ PAGXW_DISPLAY_ALLOCATION_VIEW View);
 BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE AllocationHandle);
+BOOLEAN AgxwDisplayAllocationDestroyPending(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
 VOID AgxwDereferenceDisplayAllocation(
