@@ -242,3 +242,46 @@ supersedes its implementation.
   `build/gputriage/probe695-exit.txt`,
   `build/gputriage/probe695-triton.log`, and
   `build/gputriage/live695-paging-diag.txt`.
+
+## 0.1.696 — backing reserve survives app churn; one primary can remain blank
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem296.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `58c527bf-f614-4f8d-bee4-22e6577c0199`
+- KMD SHA-256:
+  `1DFFBB39C35A3F9DA5B2C2CE62275B53D9BDFA689F2F25EDEC0B5C98A3E851BC`
+- Triton SHA-256:
+  `A2051C82D3A51A8B504C108B771785552713ADCA52D4FA05848465A024A0BF11`
+- Honeykrisp SHA-256:
+  `5D99DCAE62481FA7F61DCE5CE787FA32BD0520C4BF333283C96F84AC7C7ED442`
+- Proven correction: two Terminal open/close cycles and one Notepad cycle
+  produced no allocation-create failure, TDR, poison, KICK failure, or DWM
+  restart. Cached allocations larger than one MDL use per-native-page cached
+  elastic backing, while the noncached scanout reserve stayed available.
+  During Terminal cycle 2, close retired 101 of 107 allocations and 3476 of
+  4108 elastic pages immediately; the subsequent Notepad close retired another
+  250 allocations and reduced elastic use further. Repeated read-only probes
+  did not change either count.
+- Direct-display result: the same DWM process continued submitting and flipping
+  throughout Terminal churn, and full scanout stayed nonzero. During the
+  Notepad-open transition, however, flips `0x8d` and `0x8e` selected primary
+  allocation `0xffffe58dbef2a700` at scanout PA `0x103aa41c000`, which sampled
+  zero on all 1450 pages. After Notepad closed, render diagnostics named each
+  of the three primary PAs and flip `0x92` restored the nonzero buffer at
+  `0x103abacc000`. There was no failed allocation, submit, completion, or flip
+  around the blank interval.
+- Conclusion: the fixed-pool/MDL starvation that crashed DWM in 0.1.695 is
+  closed. The remaining black frame is an independent primary-content bug:
+  either resource rotation directs rendering to the wrong swapchain identity,
+  or one primary's GPU writes are not published into its scanout backing. The
+  next iteration must correlate each fullscreen render target with the exact
+  allocation and completion-time backing content; it must not re-enable CDD or
+  reverse the documented DXGI rotation direction on inference alone.
+- Preserved host evidence: `build/gputriage/live696-baseline.txt`,
+  `build/gputriage/live696-terminal-open.txt`,
+  `build/gputriage/live696-terminal-closed.txt`,
+  `build/gputriage/live696-cycle2-open.txt`,
+  `build/gputriage/live696-cycle2-closed.txt`,
+  `build/gputriage/live696-notepad-open.txt`, and
+  `build/gputriage/live696-notepad-closed.txt`.
