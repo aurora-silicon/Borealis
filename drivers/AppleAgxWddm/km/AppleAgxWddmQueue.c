@@ -5717,6 +5717,8 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
         slot = (slot + 1u) & (Backing->WritebackCapacity - 1u);
     Backing->WritebackReferences[slot] = reference;
     Backing->WritebackCount++;
+    if (AgxwDiagnosticsCountersEnabled(Adapter))
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfWriteRetainRefs);
     return STATUS_SUCCESS;
 }
 
@@ -5906,6 +5908,8 @@ NTSTATUS AgxwQueueSubmitBackingRetainReadPhysicalLocked(
         slot = (slot + 1u) & (Backing->ReadCapacity - 1u);
     Backing->ReadReferences[slot] = reference;
     Backing->ReadCount++;
+    if (AgxwDiagnosticsCountersEnabled(Adapter))
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfReadRetainRefs);
     return STATUS_SUCCESS;
 }
 
@@ -5988,6 +5992,9 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
 {
     PAGXW_QUEUE_BACKEND_STATE state;
     PAGXW_SUBMIT_BACKING backing = NULL;
+    LARGE_INTEGER perf_start;
+    BOOLEAN perf_measure;
+    uint64_t finalized_refs = 0u;
     uint32_t index;
 
     if (Adapter == NULL || Token == 0u)
@@ -6011,11 +6018,15 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
         (backing->WritebackCount != 0u &&
          !backing->WritebackGateOwned))
         return STATUS_INVALID_DEVICE_STATE;
+    perf_measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    perf_start.QuadPart = perf_measure ?
+        KeQueryPerformanceCounter(NULL).QuadPart : 0;
     for (index = 0u; index < backing->WritebackCapacity; index++) {
         NTSTATUS status;
 
         if (backing->WritebackReferences[index].Allocation == NULL)
             continue;
+        finalized_refs++;
         status = Succeeded ?
             AgxwCopyAllocationShadowReferenceForCpuLocked(
                 Adapter, &backing->WritebackReferences[index]) :
@@ -6023,6 +6034,18 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
                 Adapter, &backing->WritebackReferences[index]);
         if (!NT_SUCCESS(status))
             return status;
+    }
+    if (perf_measure) {
+        LARGE_INTEGER perf_end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfWritebackCalls);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfWritebackRefs, (LONG64)finalized_refs);
+        if (perf_end.QuadPart >= perf_start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitPerfWritebackTicks,
+                perf_end.QuadPart - perf_start.QuadPart);
+        }
     }
     if (backing->DiagFullscreenRenderSerial != 0u) {
         struct agxw_fullscreen_render_event *event;

@@ -993,6 +993,60 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         diagnostics.submit_ddi_first_failure_plan_va_high =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->SubmitDiagDdiFirstFailurePlanVaHigh, 0, 0);
+        {
+            LARGE_INTEGER frequency;
+
+            (void)KeQueryPerformanceCounter(&frequency);
+            diagnostics.submit_perf_qpc_frequency =
+                (uint64_t)frequency.QuadPart;
+        }
+#define AGXW_COPY_PERF_U64(Field, Member)                                \
+        diagnostics.Field = (uint64_t)InterlockedCompareExchange64(      \
+            &Adapter->Member, 0, 0)
+        AGXW_COPY_PERF_U64(submit_perf_calls, SubmitPerfCalls);
+        AGXW_COPY_PERF_U64(submit_perf_ticks, SubmitPerfTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_calls, SubmitPerfReadSetCalls);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_ranges, SubmitPerfReadSetRanges);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_bytes, SubmitPerfReadSetBytes);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_pages, SubmitPerfReadSetPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_shadow_pages,
+            SubmitPerfReadSetShadowPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_direct_pages,
+            SubmitPerfReadSetDirectPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_unmapped_pages,
+            SubmitPerfReadSetUnmappedPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_set_ticks, SubmitPerfReadSetTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_retain_calls, SubmitPerfReadRetainCalls);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_retain_pages, SubmitPerfReadRetainPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_retain_refs, SubmitPerfReadRetainRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_read_retain_ticks, SubmitPerfReadRetainTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_write_retain_calls, SubmitPerfWriteRetainCalls);
+        AGXW_COPY_PERF_U64(
+            submit_perf_write_retain_pages, SubmitPerfWriteRetainPages);
+        AGXW_COPY_PERF_U64(
+            submit_perf_write_retain_refs, SubmitPerfWriteRetainRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_write_retain_ticks, SubmitPerfWriteRetainTicks);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_calls, SubmitPerfWritebackCalls);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_refs, SubmitPerfWritebackRefs);
+        AGXW_COPY_PERF_U64(
+            submit_perf_writeback_ticks, SubmitPerfWritebackTicks);
+#undef AGXW_COPY_PERF_U64
         diagnostics.queue_destroy_live_records =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->QueueDestroyLiveRecords, 0, 0);

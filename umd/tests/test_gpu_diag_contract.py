@@ -77,14 +77,14 @@ class GpuDiagContract(unittest.TestCase):
         )
         self.assertIn("$umd_build/TRITON-BUILD-MANIFEST.txt", PACKAGE_BUILD)
 
-    def test_kmd_defaults_off_and_forensic_package_is_explicit(self) -> None:
+    def test_kmd_defaults_off_and_counter_package_is_explicit(self) -> None:
         self.assertRegex(
             INF,
-            r"(?m)^HKR,,AgxwDiagnosticsLevel,0x00010001,2\s*$",
+            r"(?m)^HKR,,AgxwDiagnosticsLevel,0x00010001,1\s*$",
         )
         self.assertIn(
-            "This is a bounded correctness A/B with CDD still disabled and full\n"
-            "; diagnostics retained.",
+            "0.1.706 keeps full file/capture diagnostics disabled and enables only a\n"
+            "; bounded scalar performance census.",
             INF,
         )
         self.assertIn(

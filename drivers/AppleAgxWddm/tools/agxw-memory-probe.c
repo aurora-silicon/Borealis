@@ -681,6 +681,42 @@ paging_diagnostics:
                diagnostics.hardware_completion_poll_arm_count,
                diagnostics.hardware_completion_poll_fire_count,
                diagnostics.hardware_completion_poll_drain_count);
+        if (diagnostics.version >= 103u) {
+            printf("SUBMIT_PERF qpc=%" PRIu64
+                   " calls=%" PRIu64 " ticks=%" PRIu64 "\n",
+                   diagnostics.submit_perf_qpc_frequency,
+                   diagnostics.submit_perf_calls,
+                   diagnostics.submit_perf_ticks);
+            printf("SUBMIT_PERF_READ sync=%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64 "/%" PRIu64
+                   " shadow=%" PRIu64 " direct=%" PRIu64
+                   " unmapped=%" PRIu64 " ticks=%" PRIu64
+                   " retain=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+                   " ticks=%" PRIu64 "\n",
+                   diagnostics.submit_perf_read_set_calls,
+                   diagnostics.submit_perf_read_set_ranges,
+                   diagnostics.submit_perf_read_set_bytes,
+                   diagnostics.submit_perf_read_set_pages,
+                   diagnostics.submit_perf_read_set_shadow_pages,
+                   diagnostics.submit_perf_read_set_direct_pages,
+                   diagnostics.submit_perf_read_set_unmapped_pages,
+                   diagnostics.submit_perf_read_set_ticks,
+                   diagnostics.submit_perf_read_retain_calls,
+                   diagnostics.submit_perf_read_retain_pages,
+                   diagnostics.submit_perf_read_retain_refs,
+                   diagnostics.submit_perf_read_retain_ticks);
+            printf("SUBMIT_PERF_WRITE retain=%" PRIu64 "/%" PRIu64
+                   "/%" PRIu64 " ticks=%" PRIu64
+                   " finalize=%" PRIu64 "/%" PRIu64
+                   " ticks=%" PRIu64 "\n",
+                   diagnostics.submit_perf_write_retain_calls,
+                   diagnostics.submit_perf_write_retain_pages,
+                   diagnostics.submit_perf_write_retain_refs,
+                   diagnostics.submit_perf_write_retain_ticks,
+                   diagnostics.submit_perf_writeback_calls,
+                   diagnostics.submit_perf_writeback_refs,
+                   diagnostics.submit_perf_writeback_ticks);
+        }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32
                    " enqueue=%" PRIu32 " coalesced=%" PRIu32

@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 9768,
-          "paging diagnostics v102 is 9768 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 102,
-          "paging diagnostics version 102");
+    check(sizeof(struct agxw_paging_diagnostics) == 9944,
+          "paging diagnostics v103 is 9944 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 103,
+          "paging diagnostics version 103");
     /* v94 appended the adoption-chain discriminators and the flip-retirement
      * PA after the v93 tail. */
     check(offsetof(struct agxw_paging_diagnostics,
@@ -96,6 +96,12 @@ static void test_layout(void)
     check(offsetof(struct agxw_paging_diagnostics,
                    submit_ddi_first_failure_plan_va_low) == 9760,
           "strict-plan failure VA appends at +9760");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_qpc_frequency) == 9768,
+          "count-only submission performance census appends at +9768");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   submit_perf_writeback_ticks) == 9936,
+          "count-only submission performance census terminates at +9936");
     /* v92 appended the CreateAllocation scanout-candidate census after the
      * v91 tail; v93 appended the unbound-alias NULL counter after that. */
     check(offsetof(struct agxw_paging_diagnostics,

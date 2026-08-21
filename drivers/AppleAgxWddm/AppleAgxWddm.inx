@@ -1857,11 +1857,11 @@ Provider    = %ProviderString%
 ; VidMm page-table mutation. A same-root parent replacement can orphan queue
 ; scratch leaves without changing their backing or ownership records; submits
 ; and teardown now repair the exact declared mappings or fail before firmware.
-; 0.1.705 is the controlled performance image of the hardware-proven 0.1.704
-; implementation. KMD, Triton, and Honeykrisp diagnostics are compiled out and
-; the package default is off; no functional display, paging, or render contract
-; changes are included in this A/B.
-DriverVer   = 08/21/2026,0.1.705.0
+; 0.1.706 keeps full file/capture diagnostics disabled and enables only a
+; bounded scalar performance census. One QPC pair surrounds each complete
+; submit stage; there are no per-page clocks, logs, samples, or registry writes.
+; This image measures the remaining UMA handoff cost before changing policy.
+DriverVer   = 08/21/2026,0.1.706.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -1916,9 +1916,9 @@ HKR,,UserModeDListDriverName
 ; MEASURED 2026-08-19: with full capture the driver walks page tables and copies
 ; 124-192 words PER SUBMISSION, and one windowed triangle managed only 47.8 fps.
 ; Full capture made the otherwise-correct triple-buffered desktop visibly
-; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.704 deliberately
-; opted in for the UAT correctness run; 0.1.705 restores the production value.
-HKR,,AgxwDiagnosticsLevel,0x00010001,0
+; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.706 enables only
+; level-1 count/timing totals for one bounded bottleneck measurement.
+HKR,,AgxwDiagnosticsLevel,0x00010001,1
 
 [AppleAgxWddm_ObsoletePostPolicy]
 ; Remove the abandoned split-adapter policy on both clean install and upgrade.

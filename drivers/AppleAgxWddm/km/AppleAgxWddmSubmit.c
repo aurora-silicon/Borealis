@@ -117,6 +117,13 @@ enum agxw_submit_shadow_action {
     AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY = 1,
 };
 
+struct agxw_submit_shadow_perf {
+    uint64_t pages;
+    uint64_t shadow_pages;
+    uint64_t direct_pages;
+    uint64_t unmapped_pages;
+};
+
 /*
  * VidMm can back one logical 64-KiB allocation with fragmented 4-KiB pages.
  * Those pages are CPU-mapped write-combined by the UMD, while AGX consumes a
@@ -1620,7 +1627,8 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
     _In_ const struct agxw_dma_copy_source *Source,
     uint64_t GpuVa, uint64_t Length,
     enum agxw_submit_shadow_action Action,
-    BOOLEAN SkipUnmapped)
+    BOOLEAN SkipUnmapped,
+    _Inout_opt_ struct agxw_submit_shadow_perf *Perf)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t first;
@@ -1656,6 +1664,10 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
             current, &physical, &leaf);
 
         if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED && SkipUnmapped) {
+            if (Perf != NULL) {
+                Perf->pages++;
+                Perf->unmapped_pages++;
+            }
             if (AgxwDiagnosticsCountersEnabled(Adapter)) {
                 (VOID)InterlockedIncrement(
                     &Adapter->SubmitDiagAdvisoryUnmappedCount);
@@ -1672,15 +1684,21 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
         }
         if ((ntasi_agx_uat_perm_gpu(leaf) & NTASI_AGX_UAT_PERM_R) == 0u)
             return STATUS_ACCESS_DENIED;
+        if (Perf != NULL)
+            Perf->pages++;
         status = Action == AGXW_SUBMIT_SHADOW_SYNC_TO_GPU
                      ? AgxwSyncAllocationShadowPhysicalForGpuLocked(
                            Adapter, physical)
                      : AgxwMarkAllocationShadowPhysicalGpuDirtyLocked(
                            Adapter, physical);
         if (status == STATUS_NOT_FOUND) {
+            if (Perf != NULL)
+                Perf->direct_pages++;
             status = AgxwFlushDirectPhysicalForDeviceLocked(
                 Adapter, physical & ~page_mask,
                 Action == AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY);
+        } else if (NT_SUCCESS(status) && Perf != NULL) {
+            Perf->shadow_pages++;
         }
         if (!NT_SUCCESS(status))
             return status;
@@ -1698,7 +1716,7 @@ static NTSTATUS AgxwSubmitApplyShadowRangeLocked(
     enum agxw_submit_shadow_action Action)
 {
     return AgxwSubmitApplyShadowRangePolicyLocked(
-        Adapter, Source, GpuVa, Length, Action, FALSE);
+        Adapter, Source, GpuVa, Length, Action, FALSE, NULL);
 }
 
 /* The declared read set is a WHOLE-DEVICE advisory set: the UMD walks its
@@ -1720,10 +1738,11 @@ static NTSTATUS AgxwSubmitApplyAdvisoryShadowRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     uint64_t GpuVa, uint64_t Length,
-    enum agxw_submit_shadow_action Action)
+    enum agxw_submit_shadow_action Action,
+    _Inout_opt_ struct agxw_submit_shadow_perf *Perf)
 {
     return AgxwSubmitApplyShadowRangePolicyLocked(
-        Adapter, Source, GpuVa, Length, Action, TRUE);
+        Adapter, Source, GpuVa, Length, Action, TRUE, Perf);
 }
 
 /* Shadow-sync a range derived from the USC exec window.
@@ -2221,7 +2240,8 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
-    uint64_t GpuVa, uint64_t Length)
+    uint64_t GpuVa, uint64_t Length,
+    _Inout_opt_ uint64_t *VisitedPages)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t end;
@@ -2245,6 +2265,9 @@ static NTSTATUS AgxwSubmitRetainWritebackRangeLocked(
             &ntasi_agx_uat_params_g13g14, Source->read64,
             Source->context, Source->ttbat_physical, Source->vm_id,
             current, &physical, &leaf);
+
+        if (VisitedPages != NULL)
+            (*VisitedPages)++;
 
         if (walk_status != NTASI_AGX_UAT_OK) {
             AgxwSubmitDiagNoteWalkFailure(
@@ -2273,7 +2296,16 @@ static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
     _In_ const struct ntasi_agx_submit_plan *Plan,
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
+    LARGE_INTEGER start;
+    BOOLEAN measure;
+    uint64_t visited_pages = 0u;
     uint32_t command_index;
+    NTSTATUS result = STATUS_SUCCESS;
+
+    if (Adapter == NULL || Source == NULL || Plan == NULL || Backing == NULL)
+        return STATUS_INVALID_PARAMETER;
+    measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
 
     for (command_index = 0u;
          command_index < Plan->hardware_command_count; command_index++) {
@@ -2287,8 +2319,10 @@ static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
             /* drm_asahi_attachment is explicitly the shader write set; its
              * flags are MBZ, not an unspecified access mode. Conservatively
              * retain every named page until this token completes. */
-            if (set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS)
-                return STATUS_INVALID_PARAMETER;
+            if (set->count > NTASI_AGX_SUBMIT_MAX_ATTACHMENTS) {
+                result = STATUS_INVALID_PARAMETER;
+                goto finish;
+            }
             for (attachment_index = 0u;
                  attachment_index < set->count; attachment_index++) {
                 uint64_t length =
@@ -2299,13 +2333,29 @@ static NTSTATUS AgxwSubmitRetainAttachmentsWritebackLocked(
                     continue;
                 status = AgxwSubmitRetainWritebackRangeLocked(
                     Adapter, Source, Backing,
-                    set->items[attachment_index].address, length);
-                if (!NT_SUCCESS(status))
-                    return status;
+                    set->items[attachment_index].address, length,
+                    measure ? &visited_pages : NULL);
+                if (!NT_SUCCESS(status)) {
+                    result = status;
+                    goto finish;
+                }
             }
         }
     }
-    return STATUS_SUCCESS;
+finish:
+    if (measure) {
+        LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfWriteRetainCalls);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfWriteRetainPages, (LONG64)visited_pages);
+        if (end.QuadPart >= start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitPerfWriteRetainTicks,
+                end.QuadPart - start.QuadPart);
+        }
+    }
+    return result;
 }
 
 static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
@@ -2314,8 +2364,13 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
     _In_ const struct agxw_submit_private *Private)
 {
     const struct agxw_submit_read_range *ranges;
+    struct agxw_submit_shadow_perf perf;
+    LARGE_INTEGER start;
+    BOOLEAN measure;
+    uint64_t bytes = 0u;
     uint32_t read_range_count;
     uint32_t index;
+    NTSTATUS result = STATUS_SUCCESS;
 
     if (Adapter == NULL || Source == NULL || Private == NULL)
         return STATUS_INVALID_PARAMETER;
@@ -2328,22 +2383,60 @@ static NTSTATUS AgxwSubmitSyncDeclaredReadSetLocked(
         read_range_count > AGXW_MAX_READ_RANGES_PER_SUBMIT ||
         (read_range_count != 0u && ranges == NULL))
         return STATUS_INVALID_PARAMETER;
+    measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    RtlZeroMemory(&perf, sizeof(perf));
+    start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
     for (index = 0u; index < read_range_count; index++) {
-        NTSTATUS status = AgxwSubmitApplyAdvisoryShadowRangeLocked(
-            Adapter, Source, ranges[index].gpu_va,
-            ranges[index].length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU);
+        NTSTATUS status;
 
-        if (!NT_SUCCESS(status))
-            return status;
+        if ((uint64_t)MAXLONGLONG - bytes < ranges[index].length)
+            bytes = (uint64_t)MAXLONGLONG;
+        else
+            bytes += ranges[index].length;
+        status = AgxwSubmitApplyAdvisoryShadowRangeLocked(
+            Adapter, Source, ranges[index].gpu_va,
+            ranges[index].length, AGXW_SUBMIT_SHADOW_SYNC_TO_GPU,
+            measure ? &perf : NULL);
+
+        if (!NT_SUCCESS(status)) {
+            result = status;
+            break;
+        }
     }
-    return STATUS_SUCCESS;
+    if (measure) {
+        LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfReadSetCalls);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetRanges, read_range_count);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetBytes, (LONG64)bytes);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetPages, (LONG64)perf.pages);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetShadowPages,
+            (LONG64)perf.shadow_pages);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetDirectPages,
+            (LONG64)perf.direct_pages);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadSetUnmappedPages,
+            (LONG64)perf.unmapped_pages);
+        if (end.QuadPart >= start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitPerfReadSetTicks,
+                end.QuadPart - start.QuadPart);
+        }
+    }
+    return result;
 }
 
 static NTSTATUS AgxwSubmitRetainReadRangeLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const struct agxw_dma_copy_source *Source,
     _Inout_ PAGXW_SUBMIT_BACKING Backing,
-    uint64_t GpuVa, uint64_t Length)
+    uint64_t GpuVa, uint64_t Length,
+    _Inout_opt_ uint64_t *VisitedPages)
 {
     const uint64_t page_mask = NTASI_AGX_UAT_PAGE_SIZE - 1u;
     uint64_t end;
@@ -2367,6 +2460,9 @@ static NTSTATUS AgxwSubmitRetainReadRangeLocked(
             &ntasi_agx_uat_params_g13g14, Source->read64,
             Source->context, Source->ttbat_physical, Source->vm_id,
             current, &physical, &leaf);
+
+        if (VisitedPages != NULL)
+            (*VisitedPages)++;
 
         if (walk_status == NTASI_AGX_UAT_ERR_UNMAPPED) {
             /* The UMD read declaration is a conservative whole-device
@@ -2411,8 +2507,12 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
     _Inout_ PAGXW_SUBMIT_BACKING Backing)
 {
     const struct agxw_submit_read_range *ranges;
+    LARGE_INTEGER start;
+    BOOLEAN measure;
+    uint64_t visited_pages = 0u;
     uint32_t read_range_count;
     uint32_t index;
+    NTSTATUS result = STATUS_SUCCESS;
 
     if (Adapter == NULL || Source == NULL || Private == NULL ||
         Backing == NULL)
@@ -2422,15 +2522,31 @@ static NTSTATUS AgxwSubmitRetainDeclaredReadSetLocked(
         return STATUS_SUCCESS;
     read_range_count = agxw_submit_private_read_range_count(Private);
     ranges = agxw_submit_private_read_ranges(Private);
+    measure = AgxwDiagnosticsCountersEnabled(Adapter);
+    start.QuadPart = measure ? KeQueryPerformanceCounter(NULL).QuadPart : 0;
     for (index = 0u; index < read_range_count; index++) {
         NTSTATUS status = AgxwSubmitRetainReadRangeLocked(
             Adapter, Source, Backing, ranges[index].gpu_va,
-            ranges[index].length);
+            ranges[index].length, measure ? &visited_pages : NULL);
 
-        if (!NT_SUCCESS(status))
-            return status;
+        if (!NT_SUCCESS(status)) {
+            result = status;
+            break;
+        }
     }
-    return STATUS_SUCCESS;
+    if (measure) {
+        LARGE_INTEGER end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&Adapter->SubmitPerfReadRetainCalls);
+        (void)InterlockedExchangeAdd64(
+            &Adapter->SubmitPerfReadRetainPages, (LONG64)visited_pages);
+        if (end.QuadPart >= start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &Adapter->SubmitPerfReadRetainTicks,
+                end.QuadPart - start.QuadPart);
+        }
+    }
+    return result;
 }
 
 static VOID AgxwSubmitCountAttachmentWriteSet(
@@ -4936,6 +5052,8 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
     BOOLEAN fallback_gate_fault = FALSE;
     BOOLEAN need_init_buffer = FALSE;
     BOOLEAN tvb_grew = FALSE;
+    BOOLEAN perf_measure = FALSE;
+    LARGE_INTEGER perf_start;
     LONG diag_stage = 1;
     uint32_t diag_vm_id = UINT32_MAX;
     uint32_t diag_owner_pid = 0u;
@@ -4977,6 +5095,9 @@ static NTSTATUS AgxwSubmitCommandVirtualInner(
             adapter, pSubmitCommand, UINT32_MAX, 0u, 0u, 3, status);
         return STATUS_INVALID_PARAMETER;
     }
+    perf_measure = AgxwDiagnosticsCountersEnabled(adapter);
+    perf_start.QuadPart = perf_measure ?
+        KeQueryPerformanceCounter(NULL).QuadPart : 0;
     diag_stage = 4;
     cmdbuf_capacity = pSubmitCommand->DmaBufferSize -
                       sizeof(struct agxw_dma_header);
@@ -5837,6 +5958,16 @@ out:
     if (cmdbuf != NULL) {
         RtlSecureZeroMemory(cmdbuf, cmdbuf_capacity);
         ExFreePoolWithTag(cmdbuf, AGXW_SUBMIT_CMDBUF_TAG);
+    }
+    if (perf_measure) {
+        LARGE_INTEGER perf_end = KeQueryPerformanceCounter(NULL);
+
+        (void)InterlockedIncrement64(&adapter->SubmitPerfCalls);
+        if (perf_end.QuadPart >= perf_start.QuadPart) {
+            (void)InterlockedExchangeAdd64(
+                &adapter->SubmitPerfTicks,
+                perf_end.QuadPart - perf_start.QuadPart);
+        }
     }
     if (ddi_success)
     {

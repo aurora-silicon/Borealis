@@ -2920,6 +2920,32 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayRetirementReapRequested;
     LONG DisplayRetirementReapPad;
 
+    /* --- v103 count-only UMA handoff performance census, at the TAIL --
+     * Raw QPC totals and scalar page/reference counts only. Keep these after
+     * every crash-forensics anchor and collect them only at diagnostics level
+     * 1 or higher. */
+    volatile LONG64 SubmitPerfCalls;
+    volatile LONG64 SubmitPerfTicks;
+    volatile LONG64 SubmitPerfReadSetCalls;
+    volatile LONG64 SubmitPerfReadSetRanges;
+    volatile LONG64 SubmitPerfReadSetBytes;
+    volatile LONG64 SubmitPerfReadSetPages;
+    volatile LONG64 SubmitPerfReadSetShadowPages;
+    volatile LONG64 SubmitPerfReadSetDirectPages;
+    volatile LONG64 SubmitPerfReadSetUnmappedPages;
+    volatile LONG64 SubmitPerfReadSetTicks;
+    volatile LONG64 SubmitPerfReadRetainCalls;
+    volatile LONG64 SubmitPerfReadRetainPages;
+    volatile LONG64 SubmitPerfReadRetainRefs;
+    volatile LONG64 SubmitPerfReadRetainTicks;
+    volatile LONG64 SubmitPerfWriteRetainCalls;
+    volatile LONG64 SubmitPerfWriteRetainPages;
+    volatile LONG64 SubmitPerfWriteRetainRefs;
+    volatile LONG64 SubmitPerfWriteRetainTicks;
+    volatile LONG64 SubmitPerfWritebackCalls;
+    volatile LONG64 SubmitPerfWritebackRefs;
+    volatile LONG64 SubmitPerfWritebackTicks;
+
 } AGXW_ADAPTER, *PAGXW_ADAPTER;
 
 /* Take the firmware down and record where. Use INSTEAD OF assigning
@@ -3023,8 +3049,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x57f68 for diagnostics-v100 first-failure identity;
  * -> 0x57f70 for diagnostics-v101 strict-plan failure VA;
  * -> 0x58070 for diagnostics-v102 per-primary completion evidence;
- * -> 0x58078 for the display-retirement one-shot and alignment pad. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58078u,
+ * -> 0x58078 for the display-retirement one-shot and alignment pad;
+ * -> 0x58120 for the v103 count-only UMA handoff census. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58120u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
