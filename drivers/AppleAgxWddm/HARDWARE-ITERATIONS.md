@@ -537,3 +537,42 @@ supersedes its implementation.
   At capture, `PAGING_DIAG failure=0`, `TDR_FENCE_CENSUS outstanding=1`
   (`oldest_fence=274`, `oldest_queue=6`), `TDR_RECOVERY attempts=1 stage=19`,
   `poison=1`, and `completion_poison=1`.
+
+## 0.1.704 — queue UAT reconciliation closes the triangle render stall
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem299.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2; guest log epoch
+  `130f9ff9-b052-4619-9ecd-fcaa76efa150`.
+- KMD SHA-256:
+  `A68EEDF0991AF678BB1B1BFDD7806E8B4ED9D727DC5E1333EFDA3F876D770A77`
+- Triton SHA-256:
+  `9D3520BA50F1320CBEC095877697984D551DE6C2F260E53CBCD1F2BCD4707D59`
+- Honeykrisp SHA-256:
+  `2996CCFEF84F5909A4A54F0BADAFE431831930B88C77C81C915711A9B518F395`
+- Proven correction: the exact `AuroraD3D11Triangle700` scheduled task ran
+  for more than 110 seconds and returned `0x00000000`. The scheduler advanced
+  from fence 320 to 1426 with no paging failure, TDR, poison, completion
+  poison, KICK failure, submit failure, or outstanding fence. This closes the
+  0.1.703 retained render stall rather than merely avoiding its timeout.
+- UAT result: every sampled generation resolved the formerly orphaned queue
+  allocations before firmware publication. The `tilemap`, `heapmeta`, and
+  `preempt` DVAs all had `walk=0` with nonzero physical addresses at the
+  baseline, 8-second, 60-second, 110-second, and final checkpoints, including
+  after their virtual and physical addresses changed. This is the direct
+  hardware proof for same-root VidMm parent mutation reconciliation.
+- Display result: direct scanout remained active throughout. Exact DCP
+  presents/completions advanced from 31/31 to 114/113 with one normal in-flight
+  present at capture; maps advanced 4 to 8 and exact retirements 1 to 5. All
+  1450 scanout pages and every retained fullscreen completion were nonzero.
+- Lifetime result: after the triangle exited, context teardown was 28/28/0,
+  device teardown 18/18/0, process teardown 4/4/0, deferred destroys were
+  fully reaped, and pending destroys were zero. Leased pages fell from 14679
+  at baseline to 13617 after the task despite a 15213-page high-water mark.
+- No current-boot System or Application error event matched display, DWM,
+  Direct3D, TDR, bugcheck, or AppleAgxWddm failure. This result closes the
+  triangle/UAT regression only; the broader interactive desktop/app stability
+  and performance gates remain open.
+- Preserved evidence:
+  `build/gputriage/logs-20260821-142823-live704-triangle-pass/`.
