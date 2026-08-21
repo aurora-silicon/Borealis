@@ -167,5 +167,56 @@ foreach (\$name in \$members) {
 }
 "
 
+# Begin every installed version with a provably empty guest log epoch. The
+# guest is reset at the m1n1 level, so deleting files without flushing NTFS can
+# resurrect their directory entries on the next boot and mix two driver builds
+# into one apparently current log. Fail the deploy if either deletion or the
+# durable epoch marker cannot be verified.
+echo
+echo "--- clearing guest GPU logs (new measurement epoch) ---"
+"$HERE/guest-ps.sh" "
+\$ErrorActionPreference = 'Stop'
+\$paths = @(
+  'C:\dxvklogs\*.log*',
+  'C:\aurora\logs\gpu-log-epoch.txt*',
+  'C:\aurora\logs\triton.log*',
+  'C:\aurora\logs\triton-abort.log*',
+  'C:\aurora\logs\agx_d3dkmt_fail.log*',
+  'C:\aurora\logs\agx-pack-assert.log*',
+  'C:\aurora\logs\autoprobe.txt*',
+  'C:\ProgramData\AuroraSilicon\honeykrisp-va.log*',
+  'C:\ProgramData\AuroraSilicon\honeykrisp-gpuva-guard.log*',
+  'C:\ProgramData\AuroraSilicon\kif-probe.log*'
+)
+\$cleared = 0
+foreach (\$path in \$paths) {
+  foreach (\$item in @(Get-Item -Path \$path -ErrorAction SilentlyContinue)) {
+    Remove-Item -LiteralPath \$item.FullName -Force
+    \$cleared++
+  }
+}
+Write-VolumeCache -DriveLetter C
+\$left = @(foreach (\$path in \$paths) {
+  Get-Item -Path \$path -ErrorAction SilentlyContinue
+})
+if (\$left.Count -ne 0) {
+  throw ('GPU log clear verification failed: ' +
+         ((\$left.FullName) -join ', '))
+}
+\$epochDir = 'C:\aurora\logs'
+New-Item -ItemType Directory -Force -Path \$epochDir | Out-Null
+\$epoch = [guid]::NewGuid().ToString('D')
+@('kind=deploy', 'driver=$ver',
+  ('utc=' + [DateTime]::UtcNow.ToString('o')), ('epoch=' + \$epoch)) |
+  Set-Content -LiteralPath (Join-Path \$epochDir 'gpu-log-epoch.txt') -Encoding Ascii
+Write-VolumeCache -DriveLetter C
+\$marker = Get-Content -LiteralPath (Join-Path \$epochDir 'gpu-log-epoch.txt')
+if (\$marker -notcontains 'driver=$ver') {
+  throw 'GPU log epoch marker verification failed'
+}
+Write-Output ('  cleared ' + \$cleared +
+              ' log file(s); verified empty; epoch=' + \$epoch)
+"
+
 echo "Deployed. The devnode was NOT restarted -- cold boot to bind:"
 echo "  abg boot run --profile internal-storage --gpu-initdata"

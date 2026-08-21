@@ -1762,12 +1762,13 @@ Provider    = %ProviderString%
 ; level zero, leaving the frozen generation-13 handoff without UMD evidence.
 ; Package generation now rejects mixed diagnostic levels and this bounded
 ; 0.1.671 names every formerly-generic callback around DWM's withdrawal and
-; repairs table relocation plus zero-class shader binds. 0.1.672 restores the
-; direct-primary scheduling contract proven live in 0.1.652: user mode Flushes
-; without a CPU fence wait, while KMD's allocation-scoped gpu_dirty interlock
-; holds physical scanout until render completion. Redirected surfaces retain
-; the explicit completion fence. Diagnostics remain 2 for this bounded gate.
-DriverVer   = 08/21/2026,0.1.672.0
+; repairs table relocation plus zero-class shader binds. 0.1.672 restored
+; asynchronous direct-primary presentation. 0.1.673 adds DXVK's bounded
+; queue-submission publication barrier so Present cannot outrun Honeykrisp/KMD
+; gpu_dirty validation; it still does not wait for GPU completion. Redirected
+; surfaces retain their explicit completion fence. Diagnostics remain 2 for
+; this bounded correctness gate.
+DriverVer   = 08/21/2026,0.1.673.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

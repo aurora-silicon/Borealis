@@ -128,18 +128,35 @@ tritonPresentReturnEventLocked(PTRITON_DEVICE pD, HANDLE event, BOOL armed)
 }
 
 static HRESULT
-tritonPresentFlushDirect(PTRITON_DEVICE pD)
+tritonPresentPublishDirect(PTRITON_DEVICE pD)
 {
-    if (pD == NULL || pD->pCtx1 == NULL)
+    UINT64 value;
+    HRESULT hr;
+
+    if (pD == NULL || pD->pCtx1 == NULL || !pD->presentLockInit)
         return DXGI_ERROR_UNSUPPORTED;
 
-    /* This is the direct-primary contract proven by 0.1.652. Flush publishes
-     * the render work and lets dxgkrnl dispatch PresentCb without stalling the
-     * compositor on a user-mode fence. KMD submission validation marks this
-     * exact allocation gpu_dirty; the display worker then defers its physical
-     * flip until completion clears that bit and wakes the worker. */
-    ID3D11DeviceContext1_Flush(pD->pCtx1);
-    return S_OK;
+    EnterCriticalSection(&pD->presentLock);
+    if (!tritonPresentEnsureFenceLocked(pD)) {
+        LeaveCriticalSection(&pD->presentLock);
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
+    value = ++pD->presentFenceValue;
+    /* DXVK patch 0011 makes D3D11 Signal wait only until its command list has
+     * crossed vkQueueSubmit2. This is not a GPU-completion wait: it merely
+     * guarantees Honeykrisp/KMD submission validation has marked the exact
+     * direct allocation gpu_dirty before PresentCb can reach dxgkrnl. KMD's
+     * display worker then waits for real completion and wakes on gpu_dirty
+     * clear, without blocking the compositor thread on rendering. */
+    hr = ID3D11DeviceContext4_Signal(
+        pD->pCtx4, pD->pPresentFence, value);
+    if (FAILED(hr)) {
+        TR_LOG("present-fence: direct publication failed hr=0x%08lx value=%llu",
+               (unsigned long)hr, (unsigned long long)value);
+    }
+    LeaveCriticalSection(&pD->presentLock);
+    return hr;
 }
 
 /* Redirected surfaces do not have the KMD display worker's allocation-scoped
@@ -512,7 +529,7 @@ tritonSubmitPresent(PTRITON_DEVICE pD, PTRITON_RESOURCE src,
         return hr;
     }
     if (src->IsLinearScanout)
-        hr = tritonPresentFlushDirect(pD);
+        hr = tritonPresentPublishDirect(pD);
     else
         hr = tritonPresentFlushAndWait(pD);
     if (FAILED(hr)) {

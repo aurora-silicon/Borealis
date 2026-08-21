@@ -279,27 +279,28 @@ class ExternalPresentContract(unittest.TestCase):
 
     def test_direct_scanout_uses_kmd_write_completion_interlock(self) -> None:
         for token in (
-            "tritonPresentFlushDirect(PTRITON_DEVICE pD)",
-            "direct-primary contract proven by 0.1.652",
-            "exact allocation gpu_dirty",
+            "tritonPresentPublishDirect(PTRITON_DEVICE pD)",
+            "crossed vkQueueSubmit2",
+            "marked the exact\n     * direct allocation gpu_dirty",
             "if (src->IsLinearScanout)",
-            "hr = tritonPresentFlushDirect(pD);",
+            "hr = tritonPresentPublishDirect(pD);",
             "else\n        hr = tritonPresentFlushAndWait(pD);",
         ):
             self.assertIn(token, DXGI)
         direct = DXGI[
-            DXGI.index("tritonPresentFlushDirect(") :
+            DXGI.index("tritonPresentPublishDirect(") :
             DXGI.index("tritonPresentFlushAndWait(")
         ]
-        self.assertIn("ID3D11DeviceContext1_Flush(pD->pCtx1)", direct)
-        self.assertNotIn("ID3D11DeviceContext4_Signal", direct)
+        self.assertIn("ID3D11DeviceContext4_Signal", direct)
+        self.assertNotIn("ID3D11Fence_GetCompletedValue", direct)
+        self.assertNotIn("ID3D11Fence_SetEventOnCompletion", direct)
         self.assertNotIn("WaitForSingleObject", direct)
         submit = DXGI[
             DXGI.index("tritonSubmitPresent(") :
             DXGI.index("tritonDxgiPresent(")
         ]
         self.assertLess(
-            submit.index("tritonPresentFlushDirect"),
+            submit.index("tritonPresentPublishDirect"),
             submit.index("hr = pD->pfnPresentCb"),
         )
         self.assertIn("BOOL                   IsLinearScanout;", TRITON)

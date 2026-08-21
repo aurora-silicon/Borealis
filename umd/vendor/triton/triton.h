@@ -108,14 +108,12 @@ typedef struct TRITON_DEVICE {
      * escape leaves it clear so the next resource create retries. */
     BOOL                                             RuntimeCtxInited;
 
-    /* Present GPU-done fence: gates the flip on the producing context's
-     * actual GPU completion.  The presentable blob and the host's render
-     * target alias the same shmem across a process boundary, and Metal has
-     * no implicit cross-device sync, so without an explicit fence the
-     * KMD/DWM scans out a half-rendered backbuffer.  Lazily created on
-     * first present; *Disabled if the host stack lacks
-     * ID3D11Device5/ID3D11Fence, in which case present falls back to a bare
-     * Flush. */
+    /* Present fence shared by two synchronization contracts. Redirected
+     * surfaces wait for its GPU-completed value. Direct primaries use the
+     * patched DXVK Signal path only as a queue-submission publication barrier;
+     * KMD's allocation-scoped gpu_dirty interlock waits for real completion.
+     * Lazily created on first present; *Disabled if the host stack lacks
+     * ID3D11Device5/ID3D11Fence, in which case presentation fails closed. */
     ID3D11DeviceContext4           *pCtx4;
     ID3D11Fence                    *pPresentFence;
     UINT64                          presentFenceValue;
