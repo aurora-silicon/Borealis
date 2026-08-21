@@ -18,7 +18,7 @@
 /* Bump on every change that alters behaviour or the telemetry layout, and
  * change AppleSdHost.inx's DriverVer in the same commit.  This repo has twice
  * paid for a changed package under an unchanged stamp. */
-#define APPLE_SDHOST_DRIVER_REVISION 0x000E0000u /* 0.14.0.0 */
+#define APPLE_SDHOST_DRIVER_REVISION 0x00200000u /* 0.32.0.0 */
 
 /* The service key this driver publishes telemetry under.  A miniport has no
  * PDO handle of its own, so unlike the AppleSdhc filter there is no
@@ -41,8 +41,37 @@
  * to wait forever on a device. */
 #define APPLE_SDHOST_STALL_TICKS 4000u
 
+/* A periodic KTIMER is quantized to the Windows clock tick on this target
+ * (~15.6 ms), which caps 512-byte PIO at roughly 32 KiB/s.  Every request gets
+ * an immediate DPC instead.  That DPC waits only long enough to cover the
+ * controller's normal command/data latency; the periodic timer remains the
+ * recovery path for genuinely slow operations. */
+#define APPLE_SDHOST_FAST_POLL_US 5u
+#define APPLE_SDHOST_FAST_POLL_COUNT 200u
+
 /* SDPORT submits one PIO block per StartTransfer request. */
 #define APPLE_SDHOST_PIO_MAX_BLOCK 2048u
+
+#define APPLE_SDHOST_COMMAND_TRACE_COUNT 64u
+
+typedef struct _APPLE_SDHOST_COMMAND_TRACE_ENTRY {
+    ULONG Sequence;
+    ULONG RequestType;
+    ULONG Index;
+    ULONG Argument;
+    ULONG TransferType;
+    ULONG TransferDirection;
+    ULONG BlockSize;
+    ULONG BlockCount;
+    ULONG UseAutoCmd12;
+    ULONG UseAutoCmd23;
+    ULONG RequiredEvents;
+    ULONG CompletionStatus;
+    ULONG CompletionEvents;
+    ULONG CompletionErrors;
+    ULONG Response0;
+    ULONG PresentState;
+} APPLE_SDHOST_COMMAND_TRACE_ENTRY, *PAPPLE_SDHOST_COMMAND_TRACE_ENTRY;
 
 typedef struct _APPLE_SDHOST_SLOT {
     /* Mapped BAR0.  Every access to it goes through Bus. */
@@ -64,17 +93,88 @@ typedef struct _APPLE_SDHOST_SLOT {
      * timer -- not the ISR -- is what finishes every request. */
     KTIMER PollTimer;
     KDPC PollDpc;
+    KDPC PollKickDpc;
     EX_RUNDOWN_REF DpcRundown;
     ULONG PollIntervalMs;
     BOOLEAN PollArmed;
+    volatile LONG PollQueueSequence;
+    volatile LONG PollQueueFailureSequence;
+    volatile LONG PollTimerDpcSequence;
+    volatile LONG PollKickDpcSequence;
+    volatile LONG FastPollHitSequence;
+    volatile LONG FastPollMissSequence;
+    ULONG LastFastPollAttempts;
+    ULONG MaximumFastPollAttempts;
+    volatile LONG CommandTraceSequence;
+    APPLE_SDHOST_COMMAND_TRACE_ENTRY
+        CommandTrace[APPLE_SDHOST_COMMAND_TRACE_COUNT];
+    ULONG CurrentCommandTraceSlot;
+    BOOLEAN CurrentCommandTraceValid;
+    volatile LONG WriteProtectQuerySequence;
+    ULONG LastWriteProtectPresentState;
+    ULONG LastWriteProtectResult;
 
     ULONG CurrentClockKhz;
     UCHAR CurrentVoltage;
+    UCHAR CurrentPowerControl;
     UCHAR CurrentBusWidth;
     BOOLEAN CardPresent;
 
     struct ntasi_sdhost_telemetry Telemetry;
     BOOLEAN TelemetryPublished;
+
+    /* One passive publication after the first actual FIFO transfer. This is
+     * enough to diagnose card-start data without doing registry I/O at DPC. */
+    PIO_WORKITEM TelemetryWorkItem;
+    volatile LONG TelemetryWorkScheduled;
+    volatile LONG TelemetrySequence;
+    volatile LONG FailureSequence;
+    volatile LONG RequestSequence;
+    volatile LONG CompletionSequence;
+    volatile LONG BusOperationSequence;
+    ULONG LastRequestType;
+    ULONG LastRequestCommandIndex;
+    ULONG LastRequestArgument;
+    ULONG LastRequestRequiredEvents;
+    ULONG LastCompletionStatus;
+    ULONG LastCompletionCommandIndex;
+    ULONG LastCompletionEvents;
+    ULONG LastCompletionErrors;
+    ULONG LastBusOperationType;
+    ULONG LastBusOperationStatus;
+    BOOLEAN FirstPioCaptured;
+    ULONG FirstPioCommandIndex;
+    ULONG FirstPioDirection;
+    ULONG FirstPioBlockSize;
+    ULONG FirstPioBlockCount;
+    ULONG FirstPioData[4];
+    ULONG FirstPioInterruptStatus;
+    ULONG FirstPioPresentState;
+    ULONG FirstPioResponse0;
+
+    ULONG LastInterruptStatus;
+    ULONG FailureStatus;
+    ULONG FailureKind;
+    ULONG FailureBusOperationType;
+    ULONG FailureRequestType;
+    ULONG FailureCommandIndex;
+    ULONG FailureArgument;
+    ULONG FailureTransferType;
+    ULONG FailureTransferMethod;
+    ULONG FailureDirection;
+    ULONG FailureBlockSize;
+    ULONG FailureBlockCount;
+    ULONG FailureRequiredEvents;
+    ULONG FailurePresentState;
+    ULONG FailureResponse0;
+    ULONG ExpectedSdioProbeTimeouts;
+    ULONG ExpectedMmcProbeTimeouts;
+    ULONG BusyCurrentRequestType;
+    ULONG BusyCurrentCommandIndex;
+    ULONG BusyCurrentRequiredEvents;
+    ULONG BusyCurrentStatus;
+    ULONG BusyCurrentStallTicks;
+    ULONG BusySameRequest;
 } APPLE_SDHOST_SLOT, *PAPPLE_SDHOST_SLOT;
 
 /* sdport hands the miniport its private extension directly, so the slot

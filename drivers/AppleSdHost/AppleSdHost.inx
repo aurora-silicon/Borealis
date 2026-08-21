@@ -17,7 +17,7 @@ Signature = "$WINDOWS NT$"
 Class = SDHost
 ClassGuid = {a0a588a4-c46f-4b37-b7ea-c82fe89870c6}
 Provider = %ProviderName%
-DriverVer = 08/20/2026,0.14.0.0
+DriverVer = 08/21/2026,0.32.0.0
 CatalogFile = AppleSdHost.cat
 PnpLockdown = 1
 
@@ -78,6 +78,23 @@ AddReg = AppleSdHost_ServiceParameters
 [AppleSdHost_ServiceParameters]
 ; Zero disables the only completion path, so the driver clamps this to 1..50 ms.
 HKR,"Parameters","NtasiSdHostPollIntervalMs",0x00010001,1
+;
+; SDPORT validates every client-issued command against tables stored under the
+; active host miniport's service key. Keep these byte-for-byte equivalent to
+; the inbox sdbus service contract. Without them, enumeration completes through
+; CMD7, then SDSTOR's first child-start request is rejected with
+; STATUS_ACCESS_DENIED before it reaches the miniport.
+HKR,"Parameters","SdCmdFlags",1,    05,01, 06,01, 08,11, 09,19, 0A,19, 0D,11, \
+                                        10,01, 11,01, 12,01, 17,01, 18,05, 19,05, \
+                                        1A,01, 1B,01, 1C,01, \
+                                        20,05, 21,05, 26,05, \
+                                        2A,01, \
+                                        34,02, 35,02, \
+                                        37,01, 38,01, \
+                                        22,01, 23,05, 24,01, 25,01
+HKR,"Parameters","SdAppCmdFlags",1, 06,01, 0D,01, 16,01, 17,01, 33,01, \
+                                        12,01, 19,01, 1A,01, 26,01, 2B,01, \
+                                        2C,01, 2D,01, 2E,01, 2F,01, 30,01, 31,01, 33,01
 
 [AppleSdHostFilter_Service]
 DisplayName = %AppleSdHostFilter.ServiceDesc%
