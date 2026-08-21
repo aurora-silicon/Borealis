@@ -6571,6 +6571,26 @@ APPLE_DISPLAY_LIBRARY_FORWARD_STATUS(
      PVOID Argument, PULONG AcpiFlags),
     (Context, EventType, Event, Argument, AcpiFlags))
 
+VOID AppleDisplayLibraryGetVSyncFrequency(
+    const PVOID Context, UINT *Numerator, UINT *Denominator)
+{
+    const PAPPLE_DISPLAY_DEVICE Device = (const PAPPLE_DISPLAY_DEVICE)Context;
+    D3DKMDT_VIDEO_SIGNAL_INFO signal;
+
+    if (Numerator == NULL || Denominator == NULL)
+        return;
+    *Numerator = ASI_DISP_J414S_FALLBACK_REFRESH_HZ;
+    *Denominator = 1u;
+    if (Device == NULL)
+        return;
+    RtlZeroMemory(&signal, sizeof(signal));
+    AppleDisplayFillSignalInfo(Device, &signal);
+    if (signal.VSyncFreq.Numerator == 0u || signal.VSyncFreq.Denominator == 0u)
+        return;
+    *Numerator = signal.VSyncFreq.Numerator;
+    *Denominator = signal.VSyncFreq.Denominator;
+}
+
 VOID AppleDisplayLibraryResetDevice(const PVOID Context)
 {
     AppleDisplayResetDevice(Context);

@@ -60,4 +60,7 @@ DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP
 DXGKDDI_SYSTEM_DISPLAY_ENABLE AppleDisplayLibrarySystemDisplayEnable;
 DXGKDDI_SYSTEM_DISPLAY_WRITE AppleDisplayLibrarySystemDisplayWrite;
 
+VOID AppleDisplayLibraryGetVSyncFrequency(
+    const PVOID Context, UINT *Numerator, UINT *Denominator);
+
 #endif /* ASI_APPLE_DISPLAY_LIBRARY_H */
