@@ -70,6 +70,13 @@
 #define AGXW_DISPLAY_PUBLICATION_CLOSED ((LONG)0x80000000u)
 #define AGXW_DISPLAY_PUBLICATION_COUNT_MASK ((LONG)0x7fffffffu)
 #define AGXW_DISPLAY_NATIVE_PAGE_SIZE UINT64_C(16384)
+/* How many flip-worker passes a never-written primary may hold the panel on
+ * its previous frame before it is published anyway.  Eight is about an eighth
+ * of a second at the current flip rate: long enough for a swapchain's first
+ * render to retire, short enough that a genuinely black primary is not a
+ * visible stall. */
+#define AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS 8u
+
 #define AGXW_DISPLAY_MAX_OUTSTANDING_PRESENTS 1u
 #define AGXW_DISPLAY_FLIP_READY 1
 #define AGXW_DISPLAY_FLIP_DEFERRED_OCCLUDED 2
@@ -2203,6 +2210,56 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
             if (AgxwDisplayAllocationGpuWritePendingLocked(
                     adapter, view.Allocation)) {
                 gpu_write_blocked_allocation = view.Allocation;
+            } else if (AgxwDisplayAllocationNeverWrittenLocked(
+                           adapter, view.Allocation) &&
+                       InterlockedCompareExchange64(
+                           &adapter->DisplayFlipCompletedGeneration,
+                           0, 0) != 0) {
+                /* The named primary has never held a completed GPU write, and
+                 * something correct is already on the panel.
+                 *
+                 * AgxwBackingPoolLeaseLocked zeroes every new lease, so a
+                 * primary created for a new swapchain is black until its first
+                 * render retires.  The pending-write check above cannot see
+                 * this: nothing is in flight into a buffer nobody has drawn
+                 * into yet.  Publishing it puts a fully black frame on the
+                 * panel, which is exactly what opening an app looked like --
+                 * measured 0.1.712 with SCANOUT_FULL byte_or=0x00
+                 * nonzero_pages=0/1450 while the flip completed normally, and
+                 * measured again on 0.1.696 during a Notepad open.
+                 *
+                 * Hold the flip instead.  The panel keeps the previous, correct
+                 * frame and this flip completes as soon as the first real
+                 * render retires; the worker already re-arms on that edge, so
+                 * no new wake path is needed.  This publishes strictly LATER,
+                 * never earlier, so no cache maintenance is skipped and no
+                 * fence is exposed before its bytes are visible.
+                 *
+                 * Bounded, because a legitimately black primary is legal: a
+                 * lock screen or a blanked desktop must not wedge the panel
+                 * forever. */
+                if (InterlockedIncrement(
+                        &adapter->DisplayFirstFrameHoldTicks) <=
+                    (LONG)AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS) {
+                    gpu_write_blocked_allocation = view.Allocation;
+                    (VOID)InterlockedIncrement64(
+                        &adapter->DisplayFirstFrameHeldCount);
+                } else {
+                    /* Budget spent: publish anyway, and RESET so the next
+                     * never-written primary gets its own hold budget.  Leaving
+                     * the counter latched above the bound would make the very
+                     * first forced publication disable the gate for the rest
+                     * of the boot -- every later app open would blank again,
+                     * and the counters would still look like the gate was
+                     * working. */
+                    (VOID)InterlockedExchange(
+                        &adapter->DisplayFirstFrameHoldTicks, 0);
+                    (VOID)InterlockedIncrement64(
+                        &adapter->DisplayFirstFrameForcedCount);
+                }
+            } else {
+                (VOID)InterlockedExchange(
+                    &adapter->DisplayFirstFrameHoldTicks, 0);
             }
             ExReleasePushLockExclusive(&adapter->DeviceLock);
             KeLeaveCriticalRegion();

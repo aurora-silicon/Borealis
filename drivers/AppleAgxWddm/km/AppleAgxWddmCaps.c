@@ -1100,6 +1100,10 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
             submit_perf_transport_wait_ticks, SubmitPerfTransportWaitTicks);
         AGXW_COPY_PERF_U64(
             submit_perf_transport_wait_sleeps, SubmitPerfTransportWaitSleeps);
+        AGXW_COPY_PERF_U64(
+            display_first_frame_held_count, DisplayFirstFrameHeldCount);
+        AGXW_COPY_PERF_U64(
+            display_first_frame_forced_count, DisplayFirstFrameForcedCount);
 #undef AGXW_COPY_PERF_U64
         diagnostics.display_vsync_legacy_enabled =
             (uint32_t)InterlockedCompareExchange(

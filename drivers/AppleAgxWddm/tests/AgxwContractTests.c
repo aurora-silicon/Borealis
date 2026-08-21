@@ -42,10 +42,14 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 10104,
-          "paging diagnostics v107 is 10104 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 107,
-          "paging diagnostics version 107");
+    check(sizeof(struct agxw_paging_diagnostics) == 10120,
+          "paging diagnostics v108 is 10120 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 108,
+          "paging diagnostics version 108");
+    /* v108 appended the first-frame publication gate census. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_first_frame_held_count) == 10104,
+          "display_first_frame_held_count appends v108 at +10104");
     /* v107 appended the submit-stage partition: the direct-page flush stage
      * and the two blocking waits QPC ticks could not distinguish from work. */
     check(offsetof(struct agxw_paging_diagnostics,

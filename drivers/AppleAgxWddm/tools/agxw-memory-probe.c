@@ -773,6 +773,12 @@ paging_diagnostics:
                        diagnostics.submit_perf_transport_wait_ticks,
                        diagnostics.submit_perf_transport_wait_sleeps);
             }
+            if (diagnostics.version >= 108u) {
+                printf("DISPLAY_FIRST_FRAME held=%" PRIu64
+                       " forced=%" PRIu64 "\n",
+                       diagnostics.display_first_frame_held_count,
+                       diagnostics.display_first_frame_forced_count);
+            }
         }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32

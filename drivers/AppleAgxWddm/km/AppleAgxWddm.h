@@ -2927,6 +2927,15 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 SubmitPerfTransportWaitTicks;
     volatile LONG64 SubmitPerfTransportWaitSleeps;
 
+    /* --- v107 first-frame publication gate --------------------------------
+     * Held counts flips deferred because the named primary had never held a
+     * completed GPU write while a good frame was already on the panel; Forced
+     * counts the bounded escape that publishes anyway, so a legitimately black
+     * primary (lock screen, blanked desktop) can never wedge the panel. */
+    volatile LONG64 DisplayFirstFrameHeldCount;
+    volatile LONG64 DisplayFirstFrameForcedCount;
+    volatile LONG DisplayFirstFrameHoldTicks;
+
     /* --- v107 batched direct-page cache maintenance window ----------------
      * The declared read set is the whole live BO table, so an idle-desktop
      * submit walked 12,080 native pages and cleaned about 9,000 of them one
@@ -3117,8 +3126,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58150 for the v105 deferred/canonical publication census;
  * -> 0x58170 for the v106 vsync-retirement evidence;
  * -> 0x581c8 for the v107 submit-stage partition and the batched
- *    direct-page cache-maintenance window. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x581c8u,
+ *    direct-page cache-maintenance window;
+ * -> 0x581e0 for the v108 first-frame publication gate. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x581e0u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3647,6 +3657,8 @@ BOOLEAN AgxwReferenceDisplayAllocation(
 BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);
+BOOLEAN AgxwDisplayAllocationNeverWrittenLocked(
+    _In_ PAGXW_ADAPTER Adapter, _In_ HANDLE AllocationHandle);
 BOOLEAN AgxwDisplayAllocationDestroyPending(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE AllocationHandle);

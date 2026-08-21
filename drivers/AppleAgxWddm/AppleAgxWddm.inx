@@ -1893,7 +1893,15 @@ Provider    = %ProviderString%
 ; physically contiguous. The pages cleaned and the direction of the clean are
 ; unchanged. Also counts the two blocking waits, which QPC wall-clock ticks
 ; could not previously distinguish from real work.
-DriverVer   = 08/21/2026,0.1.712.0
+; 0.1.713 refuses to put a never-written primary on the panel. Every new
+; backing-pool lease is zeroed, so a primary created for a new swapchain is
+; black until its first render retires, and the only content gate asked whether
+; a GPU write was in flight -- false for a buffer nobody has drawn into.
+; Measured on 0.1.712: opening the Start menu published such a primary and the
+; panel sampled byte_or=0x00 across all 1450 pages while the flip completed
+; normally. Hold the flip until the first completed GPU write, bounded so a
+; legitimately black primary cannot wedge the panel.
+DriverVer   = 08/21/2026,0.1.713.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

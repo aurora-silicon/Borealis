@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 107u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 108u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2150,6 +2150,16 @@ struct agxw_paging_diagnostics {
     uint64_t submit_perf_barrier_wait_sleeps;
     uint64_t submit_perf_transport_wait_ticks;
     uint64_t submit_perf_transport_wait_sleeps;
+
+    /* v108: the first-frame publication gate. held counts flips deferred
+     * because the named primary had never held a completed GPU write while a
+     * good frame was already on the panel; forced counts the bounded escape,
+     * which exists so a legitimately black primary cannot wedge the panel.
+     * A boot where held climbs and forced stays near zero is the intended
+     * shape; forced climbing means the bound is too short or something never
+     * renders into its primary at all. */
+    uint64_t display_first_frame_held_count;
+    uint64_t display_first_frame_forced_count;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2171,7 +2181,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10104,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10120,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

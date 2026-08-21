@@ -913,3 +913,51 @@ supersedes its implementation.
   `AppleAgxWddmCaps.c` asserts non-coherent, `ZEROCOPY-DESIGN.md` asserts
   IO-coherent, and Linux runs the same silicon with `bo_sync_for_device` as a
   no-op. That must be settled by a gated hardware experiment, never assumed.
+
+## 0.1.713 — a never-written primary must not reach the panel
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem307.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v108/10120.
+- Defect, captured live on 0.1.712 while the panel was stuck black after the
+  operator opened the Start menu: `SCANOUT_FULL byte_or=0x00
+  nonzero_pages=0/1450`. Every page of the buffer DCP was scanning out was
+  zero, while the flip that published it completed normally
+  (`completions=163 completed=163 abandoned=0`, generation == dequeued ==
+  completed). This was never a dropped flip, a poison, or a TDR. The driver
+  published a black buffer and the panel faithfully showed it.
+- Mechanism: `AgxwBackingPoolLeaseLocked` zeroes every new lease, so a primary
+  created for a new swapchain is black until its first render retires. The only
+  content gate on the flip path,
+  `AgxwDisplayAllocationGpuWritePendingLocked`, asks whether a GPU write is in
+  FLIGHT -- which is false for a buffer nobody has drawn into yet. A brand-new
+  primary was therefore publishable the instant `SetVidPnSourceAddress` named
+  it. 0.1.696 measured the same thing during a Notepad open and it was worked
+  around in the UMD; the KMD still had no rule.
+- Change: track, per allocation, whether a GPU write into it has ever
+  COMPLETED, recorded in `AgxwCompleteAllocationShadowReferenceLocked` where
+  `Succeeded && had_gpu_write` is already established, and deliberately not
+  gated on the diagnostics level because it is a functional ordering input.
+  The flip worker holds a flip whose primary has never held a completed write
+  while `DisplayFlipCompletedGeneration != 0`, i.e. while something correct is
+  already on the panel. Publication moves strictly LATER, never earlier: no
+  cache maintenance is skipped and no fence is exposed before its bytes are
+  visible. Bounded at 8 worker passes so a legitimately black primary -- a lock
+  screen, a blanked desktop -- can never wedge the panel.
+- Result: `SCANOUT_FULL byte_or=0xff nonzero_pages=1450/1450`. The panel holds
+  a fully non-zero frame. `DISPLAY_FIRST_FRAME held=8 forced=2`.
+- Defect found by its own counters, fixed in 0.1.714: `held` stopping at
+  exactly the bound with `forced` then climbing is the signature of a latched
+  budget. `DisplayFirstFrameHoldTicks` was reset only on the not-applicable
+  path, so the first forced publication left it above the bound for the rest of
+  the boot and every later never-written primary was published immediately
+  without holding. The gate therefore protected the first app open and nothing
+  after it. Reset the budget when forcing, so each episode gets its own.
+- Unchanged and still open: `VSYNC_NOTIFY reported_address=0x0` with recent
+  `SCANOUT_EVENT` entries carrying `primary=0x0`. The flip retirement cookie we
+  publish is zero. Whether dxgkrnl can retire against a zero cookie, and where
+  `DisplayPendingPresent.PrimaryAddress` becomes zero, is the next display
+  question.
+- Submit cost unchanged as expected: `SUBMIT_PERF_READ_FLUSH runs=12314
+  pages=6155028 fallback=0`, `SUBMIT_PERF_WAIT barrier=46117588/258`.

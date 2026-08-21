@@ -134,6 +134,21 @@ struct _AGXW_ALLOCATION {
     BOOLEAN ScanoutDonor;
     BOOLEAN DirectScanout;
     BOOLEAN AdoptSevered;
+    /* Non-zero once a GPU write into this allocation has COMPLETED.
+     *
+     * AgxwBackingPoolLeaseLocked zeroes every new lease, so a freshly created
+     * primary is black by construction. The display worker's only content gate
+     * asks whether a GPU write is in FLIGHT, which is false for a buffer
+     * nobody has drawn into yet, so a brand-new primary was publishable the
+     * instant SetVidPnSourceAddress named it. Measured 2026-08-21 on 0.1.712:
+     * opening the Start menu published such a primary and the panel sampled
+     * SCANOUT_FULL byte_or=0x00 nonzero_pages=0/1450 -- every page black --
+     * while the flip itself completed normally. 0.1.696 measured the same
+     * thing during a Notepad open.
+     *
+     * This is deliberately NOT gated on the diagnostics level: it is a
+     * functional ordering input, not telemetry. */
+    volatile LONG GpuWriteCompletedCount;
 };
 
 typedef struct _AGXW_ALLOCATION_FALLBACK_RECORD {
@@ -5398,8 +5413,16 @@ NTSTATUS AgxwCompleteAllocationShadowReferenceLocked(
         Adapter, Reference, copy_out, clear_dirty);
     if (!NT_SUCCESS(status)) {
         (VOID)InterlockedIncrement(&Adapter->AllocationShadowSyncFailures);
-    } else if (Succeeded && had_gpu_write &&
-               AgxwDiagnosticsCountersEnabled(Adapter)) {
+    } else if (Succeeded && had_gpu_write) {
+        /* The firmware terminal for this reference is in. Whatever else this
+         * allocation is, it now holds bytes a GPU write produced, so the
+         * display worker may publish it. Recorded before the diagnostics gate
+         * below because publication correctness must not depend on the
+         * diagnostics level. */
+        (VOID)InterlockedIncrement(&allocation->GpuWriteCompletedCount);
+    }
+    if (NT_SUCCESS(status) && Succeeded && had_gpu_write &&
+        AgxwDiagnosticsCountersEnabled(Adapter)) {
         if (AgxwAllocationOwnsCanonicalBacking(allocation)) {
             (VOID)InterlockedIncrement64(
                 &Adapter->SubmitPerfWritebackCanonicalRefs);
@@ -10146,6 +10169,28 @@ BOOLEAN AgxwDisplayAllocationGpuWritePendingLocked(
             return TRUE;
     }
     return FALSE;
+}
+
+/* TRUE when publishing this allocation would put a never-written buffer on the
+ * panel. Only direct-scanout primaries are judged: everything else reaches the
+ * panel through a path that already proves its content. */
+_Use_decl_annotations_
+BOOLEAN AgxwDisplayAllocationNeverWrittenLocked(
+    PAGXW_ADAPTER Adapter, HANDLE AllocationHandle)
+{
+    AGXW_ALLOCATION *allocation;
+
+    if (Adapter == NULL || AllocationHandle == NULL)
+        return FALSE;
+    allocation = AgxwAllocationFromDriverHandle(AllocationHandle, Adapter);
+    if (allocation == NULL || !allocation->DirectScanout)
+        return FALSE;
+    /* An adopter reads the donor's pages, so the donor's history is the one
+     * that matters. */
+    if (allocation->ContentDonor != NULL)
+        allocation = allocation->ContentDonor;
+    return InterlockedCompareExchange(
+               &allocation->GpuWriteCompletedCount, 0, 0) == 0;
 }
 
 _Use_decl_annotations_
