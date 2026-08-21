@@ -70,8 +70,21 @@ for token in (
 execute = MEMORY[MEMORY.index("static NTSTATUS AgxwExecuteCddPresentInternal(") :]
 resident_execute = MEMORY[
     MEMORY.index("NTSTATUS AgxwExecuteCddPresentResident(") :]
+source_route = execute[
+    execute.index("source = AgxwAllocationFromDriverHandle(") :
+    execute.index("trace_stage = AGXW_CDD_EXECUTE_STAGE_SOURCE_RESOLVE;")
+]
 require("RequirePrimary && !Allocation->Plan.primary" in MEMORY,
         "CDD destination is not restricted to the selected primary")
+require("if (source == NULL) {" in source_route and
+        source_route.index("if (source == NULL) {") <
+        source_route.index("source->FallbackRecords"),
+        "CDD BLT does not reject an invalid source before dereference")
+require("!UseResidentOffsets && SourceVirtualAddress != 0u" in source_route and
+        "CopySource != NULL && source != NULL" in source_route and
+        "source == NULL)" not in source_route[
+            source_route.index("if (!UseResidentOffsets &&"):],
+        "valid virtual CDD source does not select the linear GPU-VA route")
 require("AgxwCddFormatsByteCompatible(" in execute and
         "SourceFormat == D3DDDIFMT_A8R8G8B8" in MEMORY and
         "SourceFormat == D3DDDIFMT_X8R8G8B8" in MEMORY and
@@ -117,6 +130,28 @@ require("AgxwCddCopyFallbackRowLocked(" in execute and
         "KeFlushIoBuffers(destination_record->Backing.Mdl, FALSE, TRUE);"
         in MEMORY,
         "virtual CDD does not mirror the primary into VidMm and scanout views")
+linear_dispatch = execute[
+    execute.index("if (source_va_route && destination_fallback") :
+    execute.index("for (rect_index = 0u; rect_index < RectCount; rect_index++)",
+                  execute.index("if (source_va_route && destination_fallback"))
+]
+require("RectCount == 1u" in linear_dispatch and
+        "source_pitch == destination_pitch" in linear_dispatch and
+        "source->Width == destination->Width" in linear_dispatch and
+        "source->Height == destination->Height" in linear_dispatch and
+        "AgxwCddCopyLinearFromGpuVaLocked(\n                Adapter, CopySource, SourceVirtualAddress, source," in
+        linear_dispatch,
+        "congruent valid-source CDD BLT cannot reach the linear authority helper")
+linear_helper = MEMORY[
+    MEMORY.index("static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(") :
+    MEMORY.index("static NTSTATUS AgxwCddFillFallbackRowLocked(")
+]
+require("AgxwCddSourceAliasBound(" in linear_helper and
+        "AgxwCddSpanHasContent(overlay, page_chunk)" in linear_helper and
+        "agxw_dma_copy_from_gpu(" in linear_helper and
+        "Adapter->AllocationShadowStaging" in linear_helper and
+        "if (!page_written)" in linear_helper,
+        "linear CDD helper lost alias-first/UAT-fallback content authority")
 require(execute.index("Validate every rectangle before changing") <
         execute.index("AgxwCddCopyFallbackRowLocked("),
         "CDD fallback can partially mutate the primary before full validation")

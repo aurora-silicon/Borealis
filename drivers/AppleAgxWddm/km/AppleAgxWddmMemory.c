@@ -7810,19 +7810,14 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
             Adapter, source, source_state, TRUE);
         trace_stage = AGXW_CDD_EXECUTE_STAGE_SOURCE_HANDLE;
         AgxwCddTraceStage(Adapter, trace_stage);
-        /* Prefer the GPU virtual address whenever dxgkrnl gave us one.
+        if (source == NULL) {
+            status = STATUS_INVALID_PARAMETER;
+            goto exit;
+        }
+        /* Use the GPU-VA copy engine with the source allocation as its
+         * authority overlay.
          *
-         * The shadow fallback can validate this surface STRUCTURALLY while
-         * containing nothing: its records exist and every per-page invariant
-         * holds, but nothing ever syncs a CPU-authored CDD surface into them,
-         * so the backing pages stay unwritten.  Copying from there succeeds and
-         * delivers a black frame -- measured on 0.1.310, where the blit
-         * executed cleanly and the scanout buffer came out exactly zero.  The
-         * GPU VA is the only view that holds the bytes the OS actually wrote. */
-        /* PREFER THE SOURCE ALLOCATION'S LIVE ALIAS, NOT ITS GPU VA.
-         *
-         * The comment above is from 0.1.310 and is WRONG on this hardware
-         * today.  0.1.535 sampled BOTH views of the SAME bytes inside the
+         * 0.1.535 sampled BOTH views of the SAME bytes inside the
          * same copy, with a live desktop and content on screen:
          *
          *     CDD_VA_CONTENT  byte_or=0x00 nonzero_pages=0/6610
@@ -7834,35 +7829,23 @@ static NTSTATUS AgxwExecuteCddPresentInternal(
          * and that is the whole black desktop.  DWM and LogonUI render
          * correctly.
          *
-         * So take the allocation route whenever the source actually has
-         * shadow/fallback records to read (AgxwCddCopyFallbackRowLocked reads
-         * source_record->Alias directly).  The GPU-VA route remains the
-         * fallback for the case it was written for: a source dxgkrnl never
-         * placed in a segment, where no records exist and the VA is the only
-         * view there is.
+         * The linear GPU-VA helper now receives `source` and applies that
+         * evidence page by page: a nonblank bound alias wins; otherwise the
+         * UAT walk supplies the bytes. This preserves the measured alias
+         * authority while allowing the congruent full-surface fast path.
          *
          * If this ever regresses, re-run the comparison before changing the
          * preference back -- ALIAS_VS_MIRROR vs CDD_VA_CONTENT answers it in
          * one boot ([[source-alias-vs-gpuva-probe]]), and guessing at it cost
          * several sessions. */
         {
-            /* Test for the ALLOCATION, not for its records.
-             *
-             * A first attempt gated on `source->FallbackRecords != NULL` and
-             * never fired: the records are provisioned LAZILY by the
-             * allocation route itself (AgxwCddAllocationReadyLocked ->
-             * fallback provision), so at route-selection time they are still
-             * NULL and the test always fell through to the GPU VA. Measured on
-             * 0.1.536: CDD_VA copy=75/75 (VA route still taken) while the
-             * in-copy alias probe -- which reads those same records -- happily
-             * sampled 4096/4096. Records exist by copy time; they just do not
-             * exist YET when the route is chosen.
-             *
-             * So: if we have a source allocation at all, take the allocation
-             * route and let it provision. The GPU VA remains the fallback for
-             * a source dxgkrnl never gave us an allocation for. */
+            /* A valid BLT must have both the runtime allocation identity and
+             * the virtual-address packet. Missing either is malformed and was
+             * rejected above/below; the old `source == NULL` condition was
+             * both inverted and unsafe because later validation unconditionally
+             * dereferences source geometry. */
             if (!UseResidentOffsets && SourceVirtualAddress != 0u &&
-                CopySource != NULL && source == NULL) {
+                CopySource != NULL && source != NULL) {
                 source_va_route = TRUE;
                 source_resolve_status = STATUS_SUCCESS;
                 status = STATUS_SUCCESS;
