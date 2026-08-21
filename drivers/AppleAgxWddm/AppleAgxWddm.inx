@@ -1834,7 +1834,9 @@ Provider    = %ProviderString%
 ; 0.1.698 retires destroyed scanout-cache entries as soon as exact v3 DCP
 ; retirement proves them inactive, then reaps their deferred allocations.
 ; Live swap-chain surfaces remain cached and allocation-free.
-DriverVer   = 08/21/2026,0.1.698.0
+; 0.1.699 serializes cached-elastic fallback publication with queue allocation
+; and deferred display retirement, closing the live 0x139 LIST_ENTRY race.
+DriverVer   = 08/21/2026,0.1.699.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

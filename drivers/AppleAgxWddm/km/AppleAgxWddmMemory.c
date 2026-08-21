@@ -1129,6 +1129,26 @@ fail:
     return STATUS_INSUFFICIENT_RESOURCES;
 }
 
+/* Allocate and publish an elastic record from a path that does not already
+ * own DeviceLock.  The list is shared with queue backing and deferred display
+ * retirement, so publishing directly from CreateAllocation races their
+ * insert/remove operations and trips LIST_ENTRY integrity checking. */
+static NTSTATUS AgxwBackingPoolElasticAllocate(
+    PAGXW_ADAPTER Adapter, SIZE_T NativePages, PMDL CallerMdl,
+    uint64_t *PhysicalPages, PVOID *CpuAddress, PVOID *CpuPages)
+{
+    NTSTATUS status;
+
+    if (Adapter == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_INVALID_PARAMETER;
+    AgxwMemoryLock(Adapter);
+    status = AgxwBackingPoolElasticAllocateLocked(
+        Adapter, NativePages, CallerMdl, PhysicalPages,
+        CpuAddress, CpuPages);
+    AgxwMemoryUnlock(Adapter);
+    return status;
+}
+
 /* Release an elastic block by its mapped address.  FALSE means the address is
  * not elastic, so the caller falls through to the bitmap path. */
 static BOOLEAN AgxwBackingPoolElasticReleaseLocked(
@@ -2135,7 +2155,7 @@ static NTSTATUS AgxwMemoryFallbackRecordsProvision(
                     RecordCount * sizeof(*block->ElasticCpuPages),
                     AGXW_ALLOCATION_SHADOW_POOL_TAG);
                 if (block->ElasticCpuPages != NULL) {
-                    alternate_status = AgxwBackingPoolElasticAllocateLocked(
+                    alternate_status = AgxwBackingPoolElasticAllocate(
                         Adapter, RecordCount, NULL,
                         block->PhysicalPages, &lease_cpu,
                         block->ElasticCpuPages);

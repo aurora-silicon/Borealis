@@ -179,6 +179,12 @@ lease_locked = function_body(MEMORY, "AgxwBackingPoolLeaseLocked")
 elastic_allocate = function_body(
     MEMORY, "AgxwBackingPoolElasticAllocateLocked"
 )
+elastic_allocate_unlocked = function_body(
+    MEMORY, "AgxwBackingPoolElasticAllocate"
+)
+fallback_provision = function_body(
+    MEMORY, "AgxwMemoryFallbackRecordsProvision"
+)
 require(
     "AgxwBackingPoolLeaseLocked(" in kernel_allocate
     and "MmInitializeMdl(" in kernel_allocate
@@ -198,6 +204,17 @@ require(
     and "if (!page_mapped)" in elastic_allocate
     and "MmMapLockedPagesSpecifyCache(" in elastic_allocate,
     "elastic backing must support per-native-page CPU views beyond the MDL size ceiling",
+)
+require(
+    "AgxwMemoryLock(Adapter)" in elastic_allocate_unlocked
+    and "AgxwBackingPoolElasticAllocateLocked(" in elastic_allocate_unlocked
+    and "AgxwMemoryUnlock(Adapter)" in elastic_allocate_unlocked,
+    "the public elastic allocator must serialize the adapter-owned list",
+)
+require(
+    "AgxwBackingPoolElasticAllocate(" in fallback_provision
+    and "AgxwBackingPoolElasticAllocateLocked(" not in fallback_provision,
+    "CreateAllocation fallback provisioning must not mutate the elastic list unlocked",
 )
 for source_name in (
     "AppleAgxWddmQueue.c",

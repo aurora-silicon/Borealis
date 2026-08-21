@@ -157,11 +157,11 @@ require(
     and "status = AgxwBackingPoolLease(" in fallback_provision
     and fallback_provision.count("AgxwBackingPoolLease(") == 2
     and "if (block->PoolCacheType == MmCached)" in fallback_provision
-    and "AgxwBackingPoolElasticAllocateLocked(" in fallback_provision
+    and "AgxwBackingPoolElasticAllocate(" in fallback_provision
     and "block->ElasticCpuPages" in fallback_provision
     and "block->PhysicalPages, &lease_cpu," in fallback_provision
     and "block->ElasticCpuPages);" in fallback_provision
-    and fallback_provision.index("AgxwBackingPoolElasticAllocateLocked(")
+    and fallback_provision.index("AgxwBackingPoolElasticAllocate(")
     < fallback_provision.rindex("AgxwBackingPoolLease(")
     and "block->PoolCacheType, FALSE" in fallback_provision
     and "MmNonCached, FALSE" in fallback_provision
