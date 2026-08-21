@@ -118,9 +118,10 @@ index 69a1160..5d6194d 100644
      VkPhysicalDeviceMemoryProperties memInfo = m_device->adapter()->memoryProperties();
 
      m_memTypeCount = memInfo.memoryTypeCount;
-@@ -781,6 +831,18 @@ namespace dxvk {
-
-
+@@ -781,4 +831,15 @@ namespace dxvk {
+-  
+-  
++
    DxvkMemoryAllocator::~DxvkMemoryAllocator() {
 +    /* Tell every resource that still points at this allocator to stop: a
 +     * deferred DxvkImage/DxvkBuffer destructor running after this point would
@@ -135,8 +136,6 @@ index 69a1160..5d6194d 100644
 +    }
 +
      auto vk = m_device->vkd();
-
-     // Free all resources that are still queued up for relocation
 diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
 index a8e4486..b438a0d 100644
 --- a/src/dxvk/dxvk_memory.h
