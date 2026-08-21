@@ -178,7 +178,7 @@ index c9e80c6..7bcba48 100644
      uint64_t trackedSubmitId = 0u;
      uint64_t trackedPresentId = 0u;
 
-@@ -221,12 +238,24 @@ namespace dxvk {
+@@ -221,4 +238,12 @@ namespace dxvk {
        // expect this to get called somewhat periodically.
        m_device->m_objects.memoryManager().performTimedTasks();
      }
@@ -191,19 +191,16 @@ index c9e80c6..7bcba48 100644
 +      Logger::err("Unknown exception on dxvk-submit thread!");
 +    }
    }
-
-
-   void DxvkSubmissionQueue::finishCmdLists() {
-     env::setThreadName("dxvk-queue");
-
+@@ -230,3 +255,7 @@ namespace dxvk {
+-    auto vk = m_device->vkd();
 +    // AURORA: same reasoning as submitCmdLists() above -- an escaping
 +    // exception on this worker thread abort()s the host process.
 +    try {
 +
-     auto vk = m_device->vkd();
-
++    auto vk = m_device->vkd();
+ 
      while (!m_stopped.load()) {
-@@ -304,6 +333,14 @@ namespace dxvk {
+@@ -304,4 +333,12 @@ namespace dxvk {
          m_device->recycleCommandList(entry.submit.cmdList);
        }
      }
@@ -216,8 +213,6 @@ index c9e80c6..7bcba48 100644
 +      Logger::err("Unknown exception on dxvk-queue thread!");
 +    }
    }
-
- }
 diff --git a/src/dxvk/dxvk_shader_cache.cpp b/src/dxvk/dxvk_shader_cache.cpp
 index 0bec839..124f7a0 100644
 --- a/src/dxvk/dxvk_shader_cache.cpp
@@ -233,7 +228,7 @@ index 0bec839..124f7a0 100644
      small_vector<Rc<DxvkIrShader>, 32u> localQueue;
 
      env::setThreadName("dxvk-cache");
-@@ -515,6 +519,14 @@ namespace dxvk {
+@@ -515,4 +519,12 @@ namespace dxvk {
          m_lutFile.flush();
        }
      }
