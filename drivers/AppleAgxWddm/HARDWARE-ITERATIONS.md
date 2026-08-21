@@ -589,3 +589,40 @@ supersedes its implementation.
   performance remain open before declaring the 60 Hz desktop complete.
 - Preserved evidence:
   `build/gputriage/logs-20260821-142823-live704-triangle-pass/`.
+
+## 0.1.705 — diagnostics-off isolates the remaining UMA handoff cost
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem300.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 0.
+- KMD SHA-256:
+  `6F61B57D4871C7AC8D38D689C44552977056C047697D6B4040AC0CF067E13E33`
+- Triton SHA-256:
+  `7171C5C5D100040162D34022C1F99B21A3A040D46D39F9C3B49A42EE71BD214E`
+- Honeykrisp SHA-256:
+  `541FB4511D1824DAE358BB50D730D23C7FEBCC44BE0B5087BB8236FA8CE5E8A0`
+- Controlled performance result: the exact 600-frame, 800x600
+  `AuroraD3D11Triangle700` run completed in 49.148 seconds, or 12.208 fps.
+  The identical 0.1.704 diagnostics-level-2 run took 111.2 seconds, or 5.40
+  fps. Removing diagnostic work therefore improved this test by 2.26x, but
+  it remains far below the 60 fps acceptance target.
+- Correctness result: the scheduler reached fence 1586 with zero paging
+  failures, TDRs, poison, completion poison, KICK failures, or outstanding
+  submissions. Direct scanout stayed active and all 1450 sampled pages were
+  nonzero. Deferred-destroy count returned to zero.
+- Remaining bottleneck evidence: `AllocationShadowCopyOutBytes` advanced from
+  1,758,003,200 to 5,178,982,400 during the triangle, about 3.42 GiB of
+  fallback copy-out traffic. The conservative per-submit read declaration
+  also still makes KMD walk and hand off every declared page. Diagnostics were
+  therefore a large multiplier, not the remaining root cost; the next build
+  must measure the read-set flush, retain, and writeback stages separately.
+- Deployment-path result: disabling NTAS0024 completed in 1173 ms without a
+  fault, and the stopped device accepted the new package directly. A same-boot
+  restart failed closed with the expected reboot-required PnP state; one cold
+  boot loaded 0.1.705 cleanly. Windows did not expose a separate BasicDisplay
+  devnode and live WARP screen updates were not proven, so software-display
+  takeover remains open even though the shortened deploy workflow works.
+- Preserved evidence:
+  `build/gputriage/live705-baseline-paging.txt` and
+  `build/gputriage/live705-triangle-final-paging.txt`.
