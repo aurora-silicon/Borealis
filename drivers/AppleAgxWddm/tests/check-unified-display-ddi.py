@@ -117,6 +117,10 @@ require("_Static_assert(APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION ==" in
         "nothing forces the embedded AppleDisplay DDI pin to track the "
         "miniport's; the two can silently diverge again")
 checks += 3
+require("EmbeddedAbiReserve[0xB00u]" in DISPLAY_HEADER and
+        "defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)" in DISPLAY_HEADER,
+        "embedded AppleDisplay does not preserve the AGX crash-snapshot ABI")
+checks += 1
 for abi_field in ("DeviceSize", "StartedOffset", "InventoryReadyOffset"):
     require(abi_field in DISPLAY_LIBRARY_HEADER and
             abi_field in DISPLAY_LIBRARY,

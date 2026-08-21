@@ -162,15 +162,9 @@ static NTSTATUS AgxwQueryDriverCaps(PAGXW_ADAPTER Adapter,
     /* --- engine topology: one node, 3D and compute (CONTRACT.md SS5.3) --- */
     caps->GpuEngineTopology.NbAsymetricProcessingNodes = AGXW_NODE_COUNT;
 
-    /* DCP has no MMIO cursor register, but its atomic A408 transaction has a
-     * second usable blend surface. Advertise the color cursor only after the
-     * IOMFB client (and therefore that transaction) is proven live. The
-     * IBOOT one-surface fallback keeps software cursor caps. */
-    if (AppleDisplayLibraryHardwareCursorReady(&Adapter->Display)) {
-        caps->MaxPointerWidth = ASI_DISP_CURSOR_MAX_WIDTH;
-        caps->MaxPointerHeight = ASI_DISP_CURSOR_MAX_HEIGHT;
-        caps->PointerCaps.Color = 1;
-    }
+    /* The hardware-cursor implementation is not part of this diagnostic
+     * iteration. Keep pointer caps zero so dxgkrnl retains the software
+     * cursor until the complete DCP cursor transaction is integrated. */
     caps->MaxOverlays = 1;
     caps->MaxOverlayPlanes = 1;
     caps->SupportNonVGA = TRUE; /* there is no VGA on this platform, ever */

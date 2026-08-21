@@ -26,19 +26,21 @@
  * ABI: the outer miniport embeds APPLE_DISPLAY_DEVICE while AppleDisplay.c is
  * compiled as a separate translation unit and dereferences that storage.
  * WDK 26100 defaults an otherwise undefined DXGKDDI_INTERFACE_VERSION to
- * WDDM 3.2, whose DXGKRNL_INTERFACE is larger than WDDM 2.0.  Letting only
+ * WDDM 3.2, whose DXGKRNL_INTERFACE is larger than WDDM 2.1.  Letting only
  * the library translation unit take that default shifts every field after
  * DxgkInterface (including Started) relative to the outer miniport.
  *
  * Pin before the first WDK include in embedded mode.  The standalone KMDOD
  * keeps its independently selected interface; only the shared-object ABI is
- * constrained to the enclosing WDDM driver's 0x5023 contract.
+ * constrained to the enclosing WDDM driver's 0x6003 contract.  Keep this
+ * public pin visible to the enclosing miniport so it can static-assert the
+ * two separately compiled structure layouts are identical.
  */
-#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
-#define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x5023
+#define APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION 0x6003
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY) || defined(APPLE_AGX_WDDM_H)
 #if defined(DXGKDDI_INTERFACE_VERSION)
 #if DXGKDDI_INTERFACE_VERSION != APPLE_DISPLAY_EMBEDDED_DDI_INTERFACE_VERSION
-#error Embedded AppleDisplay must use the enclosing WDDM 2.0 DDI layout
+#error Embedded AppleDisplay must use the enclosing WDDM 2.1 DDI layout
 #endif
 #else
 #define DXGKDDI_INTERFACE_VERSION \
@@ -240,6 +242,14 @@ typedef struct _APPLE_DISPLAY_DEVICE {
      * was observed for a swap this driver submitted.  Gates the polled
      * completion capability so it is reported as evidence, not as hope. */
     BOOLEAN PolledSwapCompletionProven;
+
+#if defined(APPLE_DISPLAY_EMBEDDED_LIBRARY) || defined(APPLE_AGX_WDDM_H)
+    /* Keep the enclosing AGX adapter's crash-snapshot ABI stable while
+     * standalone display features are developed independently.  Embedded
+     * features consume this tail reserve instead of moving every subsequent
+     * AGXW_ADAPTER diagnostic field between driver iterations. */
+    UCHAR EmbeddedAbiReserve[0xB00u];
+#endif
 } APPLE_DISPLAY_DEVICE, *PAPPLE_DISPLAY_DEVICE;
 
 #if !defined(APPLE_DISPLAY_EMBEDDED_LIBRARY)
