@@ -1398,12 +1398,9 @@ typedef struct _AGXW_ADAPTER {
      * N fails before the Nth newly prepared table resource is published. */
     volatile LONG PageTableTransactionFaultAfter;
     volatile LONG PageTableTransactionPrepareOrdinal;
-    /* Dxgkrnl gives every kernel-owned lightweight SystemContext/InternalContext
-     * a 64-KiB aperture DMA pool. VidMm can publish that bookkeeping pool as
-     * sixteen unrelated 4-KiB PFNs before any aperture MAP, and no registered
-     * KMD entry point can execute it as user commands. One immutable,
-     * adapter-lifetime 64-KiB zero twin is therefore the exact AGX-representable
-     * backing for these process-owned scheduler VAs. */
+    /* Historical adapter-global paging-DMA twin fields. They remain in place
+     * only to preserve pinned crash offsets and stay zero; live twins are
+     * isolated per AGXW_PROCESS so writable mappings cannot alias clients. */
     PVOID PagingDmaTwinCpuAddress;
     PHYSICAL_ADDRESS PagingDmaTwinPhysicalAddress;
     HANDLE GdiKmdProcess;
@@ -3118,8 +3115,12 @@ typedef struct _AGXW_PROCESS {
     ULONG NumPasid;
     ULONG DeviceReferences;
     /* DeviceLock-owned count of live kernel lightweight contexts whose
-     * allocationless 64-KiB paging DMA pool may use PagingDmaTwin. */
+     * allocationless 64-KiB paging DMA pool may use this process's isolated
+     * twin. The backing is allocated before the process is published and is
+     * released only after every device/context/root reference is gone. */
     ULONG PagingDmaContextReferences;
+    PVOID PagingDmaTwinCpuAddress;
+    PHYSICAL_ADDRESS PagingDmaTwinPhysicalAddress;
     uint64_t RootPhysicalAddress;
     UINT RootEntries;
 } AGXW_PROCESS, *PAGXW_PROCESS;
@@ -3751,6 +3752,16 @@ BOOLEAN AgxwProcessPagingDmaContextDereferenceLocked(
 BOOLEAN AgxwProcessOwnsPagingDmaContextLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle);
+BOOLEAN AgxwProcessPagingDmaTwinLocked(
+    _In_ PAGXW_ADAPTER Adapter,
+    _In_ HANDLE ProcessHandle,
+    _Out_ uint64_t *PhysicalAddress);
+NTSTATUS AgxwAllocatePagingDmaTwin(
+    _Outptr_result_bytebuffer_(AGXW_WDDM_LARGE_PAGE_SIZE) PVOID *HardwareOut,
+    _Out_ PHYSICAL_ADDRESS *PhysicalOut);
+VOID AgxwFreePagingDmaTwin(
+    _Inout_ PVOID *Hardware,
+    _Inout_ PHYSICAL_ADDRESS *PhysicalAddress);
 HANDLE AgxwProcessOwnerPidLocked(
     _In_ PAGXW_ADAPTER Adapter,
     _In_ HANDLE ProcessHandle);

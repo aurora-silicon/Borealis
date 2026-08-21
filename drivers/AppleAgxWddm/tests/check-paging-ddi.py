@@ -289,7 +289,8 @@ require("if (has_plan && Update->PageTableLevel == 0u)" in PAGING and
         "effective_driver_protection =\n"
         "            agxw_update_protection_canonicalize(" in PAGING and
         "repeat, effective_driver_protection, staged, output_count" in PAGING and
-        "use_paging_dma_twin, repeat, effective_driver_protection" in PAGING and
+        "use_paging_dma_twin ? paging_dma_twin_address : 0u," in PAGING and
+        "repeat, effective_driver_protection" in PAGING and
         PAGING.count("DriverProtection, Staged, TransactionOut") == 2 and
         "PagingUpdateEffectiveDriverProtectionLow" in PAGING and
         "PagingUpdateProtectionCanonicalizationReason" in PAGING,
@@ -420,7 +421,7 @@ paging_twin_classifier = PAGING[
 ]
 for predicate in (
     "(Flags != 0u && Flags != 0x2u)",
-    "AgxwProcessOwnsPagingDmaContextLocked(",
+    "AgxwProcessPagingDmaTwinLocked(",
     "Update->hAllocation != NULL",
     "Update->PageTableLevel != 0u",
     "Update->DriverProtection != 0u",
@@ -428,7 +429,6 @@ for predicate in (
     "Update->NumPageTableEntries !=",
     "Update->pPageTableEntries64KB != NULL",
     "pte.segment != 0u",
-    "!pte.read_only",
     "pte.physical_adapter_index != 0u",
     "pte.page_table_page_size != 0u",
 ):
@@ -437,22 +437,25 @@ for predicate in (
 require("AgxwAllocatePagingDmaTwin(" in PAGING and
         "boundary.QuadPart = (LONGLONG)AGXW_WDDM_LARGE_PAGE_SIZE;" in PAGING and
         "RtlZeroMemory(hardware, (SIZE_T)AGXW_WDDM_LARGE_PAGE_SIZE);" in PAGING and
-        "MmFreeContiguousMemory(Adapter->PagingDmaTwinCpuAddress);" in PAGING and
+        "VOID AgxwFreePagingDmaTwin(" in PAGING and
         "PVOID PagingDmaTwinCpuAddress;" in HEADER and
         "PHYSICAL_ADDRESS PagingDmaTwinPhysicalAddress;" in HEADER,
-        "paging DMA twin is not preallocated, aligned, zeroed, and adapter-owned")
+        "paging DMA twin is not preallocated, aligned, zeroed, and process-owned")
 paging_twin_prepare = PAGING[
     PAGING.index("static NTSTATUS AgxwPrepareLeafEntries("):
     PAGING.index("static NTSTATUS AgxwPrepareTableEntries")
 ]
-require("allocationless_dma = UsePagingDmaTwin;" in paging_twin_prepare and
-        "Adapter->PagingDmaTwinPhysicalAddress.QuadPart" in paging_twin_prepare and
+require("allocationless_dma = PagingDmaTwinAddress != 0u;" in paging_twin_prepare and
+        "PagingDmaTwinAddress +" in paging_twin_prepare and
         "group[group_index].page_address =" in paging_twin_prepare and
         "group[group_index].segment = 0u;" in paging_twin_prepare and
         paging_twin_prepare.index("group[group_index].page_address =") <
             paging_twin_prepare.index("AgxwNormalizeDxgkPteLocked(") <
             paging_twin_prepare.index("agxw_pte_group_coalesce("),
         "paging DMA twin substitution does not precede normal validation/coalescing")
+require("!pte.read_only" not in paging_twin_classifier and
+        "AgxwProcessPagingDmaTwinLocked(" in paging_twin_classifier,
+        "writable DMA-pool mappings are not isolated per process")
 require("Adapter->ApertureMappingCount == 0u" in allocationless_dma and
         allocationless_dma.index("Adapter->ApertureMappingCount == 0u") <
             allocationless_dma.index("for (mapping_index = 0u;"),

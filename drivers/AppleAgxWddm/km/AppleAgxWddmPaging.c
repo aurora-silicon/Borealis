@@ -201,7 +201,8 @@ static NTSTATUS AgxwAllocatePageTableTwinSlab(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS AgxwAllocatePagingDmaTwin(
+_Use_decl_annotations_
+NTSTATUS AgxwAllocatePagingDmaTwin(
     PVOID *HardwareOut, PHYSICAL_ADDRESS *PhysicalOut)
 {
     PHYSICAL_ADDRESS lowest;
@@ -246,6 +247,19 @@ static NTSTATUS AgxwAllocatePagingDmaTwin(
     *HardwareOut = hardware;
     *PhysicalOut = physical;
     return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+VOID AgxwFreePagingDmaTwin(
+    PVOID *Hardware, PHYSICAL_ADDRESS *PhysicalAddress)
+{
+    if (Hardware != NULL && *Hardware != NULL) {
+        MmFreeContiguousMemory(*Hardware);
+        *Hardware = NULL;
+    }
+    if (PhysicalAddress != NULL) {
+        RtlZeroMemory(PhysicalAddress, sizeof(*PhysicalAddress));
+    }
 }
 
 static VOID AgxwPageTableShadowDiscardBacking(
@@ -487,13 +501,12 @@ NTSTATUS AgxwInitializePagingState(PAGXW_ADAPTER Adapter)
         AGXW_ALLOCATION_SHADOW_LOOKUP_CAPACITY;
     Adapter->AllocationShadowLookupCount = 0u;
     Adapter->AllocationShadowLookupGeneration = 0u;
-    status = AgxwAllocatePagingDmaTwin(
-        &Adapter->PagingDmaTwinCpuAddress,
-        &Adapter->PagingDmaTwinPhysicalAddress);
-    if (!NT_SUCCESS(status)) {
-        AgxwDestroyPagingState(Adapter);
-        return status;
-    }
+    /* Paging-DMA twins are process-owned. Keep the historical adapter fields
+     * zero to preserve the append-only crash ABI without retaining a writable
+     * alias shared by unrelated clients. */
+    Adapter->PagingDmaTwinCpuAddress = NULL;
+    RtlZeroMemory(&Adapter->PagingDmaTwinPhysicalAddress,
+                  sizeof(Adapter->PagingDmaTwinPhysicalAddress));
     Adapter->GdiKmdProcess = NULL;
     Adapter->GdiInternalContextCount = 0;
     RtlZeroMemory(Adapter->PagingBufferTracks,
@@ -513,13 +526,9 @@ VOID AgxwDestroyPagingState(PAGXW_ADAPTER Adapter)
     if (Adapter == NULL) {
         return;
     }
-    if (Adapter->PagingDmaTwinCpuAddress != NULL) {
-        MmFreeContiguousMemory(Adapter->PagingDmaTwinCpuAddress);
-        Adapter->PagingDmaTwinCpuAddress = NULL;
-        RtlZeroMemory(
-            &Adapter->PagingDmaTwinPhysicalAddress,
-            sizeof(Adapter->PagingDmaTwinPhysicalAddress));
-    }
+    AgxwFreePagingDmaTwin(
+        &Adapter->PagingDmaTwinCpuAddress,
+        &Adapter->PagingDmaTwinPhysicalAddress);
     Adapter->GdiKmdProcess = NULL;
     Adapter->GdiInternalContextCount = 0;
     AgxwDestroyAllocationFallbackPool(Adapter);
@@ -2355,27 +2364,30 @@ static BOOLEAN AgxwAllocationlessDmaRunMappedLocked(
 }
 
 /* DeviceLock must be held. Every kernel-owned lightweight SystemContext or
- * InternalContext publishes the same non-executable 64-KiB scheduler DMA pool.
- * VidMm can map it as sixteen handleless, discontiguous 4-KiB PFNs before any
- * aperture MAP. The first buffer uses InitialUpdate and a later buffer can use
- * flags zero. Admit only that exact measured leaf shape, and only while the
- * request's live process owns at least one such context, for substitution with
- * the immutable zero twin. */
+ * InternalContext can receive a 64-KiB scheduler DMA pool. VidMm maps it as
+ * sixteen handleless, discontiguous 4-KiB PFNs before any aperture MAP. The
+ * first buffer uses InitialUpdate and a later buffer can use flags zero. Admit
+ * only that exact measured leaf shape, and only while the request's live
+ * process owns such a context, for substitution with that process's isolated
+ * zero twin. Read-only and writable PTEs are both safe because no twin is
+ * shared across DXG processes. */
 static BOOLEAN AgxwPagingDmaTwinUpdateValidLocked(
     PAGXW_ADAPTER Adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
-    UINT Flags, BOOLEAN Repeat)
+    UINT Flags, BOOLEAN Repeat, uint64_t *TwinPhysicalAddress)
 {
     uint64_t first_va;
+    uint64_t twin_physical = 0u;
     uint32_t index;
 
+    if (TwinPhysicalAddress != NULL)
+        *TwinPhysicalAddress = 0u;
     if (Adapter == NULL || Update == NULL || Repeat ||
+        TwinPhysicalAddress == NULL ||
         (Flags != 0u && Flags != 0x2u) ||
-        !AgxwProcessOwnsPagingDmaContextLocked(
-            Adapter, Update->hProcess) ||
-        Adapter->PagingDmaTwinCpuAddress == NULL ||
-        Adapter->PagingDmaTwinPhysicalAddress.QuadPart <= 0 ||
-        ((uint64_t)Adapter->PagingDmaTwinPhysicalAddress.QuadPart &
+        !AgxwProcessPagingDmaTwinLocked(
+            Adapter, Update->hProcess, &twin_physical) ||
+        (twin_physical &
          (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u ||
         Update->hAllocation != NULL || Update->PageTableLevel != 0u ||
         Update->DriverProtection != 0u ||
@@ -2401,7 +2413,7 @@ static BOOLEAN AgxwPagingDmaTwinUpdateValidLocked(
 
         if (!AgxwDxgkPteConvert(
                 &Update->pPageTableEntries[index], &pte) ||
-            !pte.valid || !pte.read_only || pte.zero || pte.large_page ||
+            !pte.valid || pte.zero || pte.large_page ||
             pte.segment != 0u || pte.physical_adapter_index != 0u ||
             pte.page_table_page_size != 0u ||
             (pte.page_address & (PAGE_SIZE - 1u)) != 0u ||
@@ -2412,6 +2424,7 @@ static BOOLEAN AgxwPagingDmaTwinUpdateValidLocked(
             return FALSE;
         }
     }
+    *TwinPhysicalAddress = twin_physical;
     return TRUE;
 }
 
@@ -2557,7 +2570,7 @@ static NTSTATUS AgxwPrepareLeafEntries(
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *Update,
     BOOLEAN HasPlan,
     BOOLEAN AllowAllocationlessDma,
-    BOOLEAN UsePagingDmaTwin,
+    uint64_t PagingDmaTwinAddress,
     BOOLEAN Repeat,
     uint64_t DriverProtection,
     uint64_t *Staged,
@@ -2596,10 +2609,10 @@ static NTSTATUS AgxwPrepareLeafEntries(
                 return STATUS_DATA_ERROR;
             }
         }
-        allocationless_dma = UsePagingDmaTwin;
-        if (UsePagingDmaTwin) {
+        allocationless_dma = PagingDmaTwinAddress != 0u;
+        if (PagingDmaTwinAddress != 0u) {
             uint64_t twin =
-                (uint64_t)Adapter->PagingDmaTwinPhysicalAddress.QuadPart +
+                PagingDmaTwinAddress +
                 (uint64_t)output_index * AGXW_PAGE_SIZE;
 
             for (group_index = 0;
@@ -3154,6 +3167,7 @@ static NTSTATUS AgxwUpdatePageTable(
     BOOLEAN has_plan = FALSE;
     BOOLEAN allow_allocationless_dma = FALSE;
     BOOLEAN use_paging_dma_twin = FALSE;
+    uint64_t paging_dma_twin_address = 0u;
     BOOLEAN partial_initial_clear = FALSE;
     BOOLEAN initial_table_leaf = FALSE;
     BOOLEAN entries_prepared = FALSE;
@@ -3202,7 +3216,7 @@ static NTSTATUS AgxwUpdatePageTable(
         (flags == 0x2u || flags == 0xau) &&
         Update->AllocationOffsetInBytes == 0u;
     use_paging_dma_twin = AgxwPagingDmaTwinUpdateValidLocked(
-        Adapter, Update, flags, repeat);
+        Adapter, Update, flags, repeat, &paging_dma_twin_address);
     if (use64k) {
         if (Update->PageTableLevel != 0u) {
             return AgxwUpdateRefuse(
@@ -3379,7 +3393,8 @@ static NTSTATUS AgxwUpdatePageTable(
         } else {
             status = AgxwPrepareLeafEntries(
                 Adapter, Update, has_plan, allow_allocationless_dma,
-                use_paging_dma_twin, repeat, effective_driver_protection,
+                use_paging_dma_twin ? paging_dma_twin_address : 0u,
+                repeat, effective_driver_protection,
                 staged, output_count,
                 &leaf_transaction, &zero_copy_4k_delta);
         }

@@ -449,5 +449,24 @@ supersedes its implementation.
   0.1.701's paging twin executed as AGX commands.
 - Preserved evidence:
   `build/gputriage/logs-20260821-130120-live701-boot-poison/`; the exact
-  diagnostic verdict is recorded above. A same-binary cold-boot control is
-  required before assigning a deterministic source delta.
+  diagnostic verdict is recorded above.
+- Same-binary cold-boot control: the next 0.1.701 boot was healthy through
+  399 accepted submissions / 398 completions, 102 fullscreen renders, and 55
+  direct flips. Every sampled completed fullscreen surface was nonzero on all
+  1450 display pages; paging failures, TDR, poison, KICK failures, allocation
+  failures, and pending destroys remained zero. This proves the earlier
+  empty-ledger TDR was nondeterministic rather than a deterministic 0.1.701
+  render regression.
+- Triangle gate failure: starting the exact D3D11 triangle control caused a
+  held `VIDEO_MEMORY_MANAGEMENT_INTERNAL` bugcheck. EL2 read the live record as
+  code `0x10E`, subtype `0xB`, embedded status
+  `0xC01E0102 STATUS_GRAPHICS_ALLOCATION_BUSY`. This target dxgmms2 path treats
+  that status as an invalid `BuildPagingBuffer` result. Therefore 0.1.701 did
+  not close the callback contract generally: another paging request missed the
+  narrow adapter-global/read-only twin classifier. The registry writer had not
+  flushed its failure record, so the rejected PTE access bit was not durable;
+  0.1.702 removes that unsafe restriction by isolating backing per process
+  while preserving every other measured shape predicate.
+- Crash evidence:
+  `build/gputriage/hv-20260821-132102-live701-triangle-10e.txt`, SHA-256
+  `33B4217FD9AA970E48C7E6FAF5321027EAFA0670BAE08CBE7BAD9DD3F4623D1A`.

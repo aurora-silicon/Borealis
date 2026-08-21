@@ -208,6 +208,33 @@ BOOLEAN AgxwProcessOwnsPagingDmaContextLocked(
            process->PagingDmaContextReferences != 0u;
 }
 
+_Use_decl_annotations_
+BOOLEAN AgxwProcessPagingDmaTwinLocked(
+    PAGXW_ADAPTER Adapter, HANDLE ProcessHandle,
+    uint64_t *PhysicalAddress)
+{
+    PAGXW_PROCESS process =
+        AgxwProcessFindLocked(Adapter, ProcessHandle);
+    uint64_t physical;
+
+    if (PhysicalAddress != NULL)
+        *PhysicalAddress = 0u;
+    if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
+        process->Adapter != Adapter || PhysicalAddress == NULL ||
+        process->PagingDmaContextReferences == 0u ||
+        process->PagingDmaTwinCpuAddress == NULL ||
+        process->PagingDmaTwinPhysicalAddress.QuadPart <= 0) {
+        return FALSE;
+    }
+    physical =
+        (uint64_t)process->PagingDmaTwinPhysicalAddress.QuadPart;
+    if ((physical & (AGXW_WDDM_LARGE_PAGE_SIZE - 1u)) != 0u) {
+        return FALSE;
+    }
+    *PhysicalAddress = physical;
+    return TRUE;
+}
+
 /* DeviceLock must be held by every caller.  Unlike SubmitCommandVirtual's
  * system-worker PID, this value is captured when dxgkrnl creates the owning
  * DXGPROCESS and remains stable for the process object's lifetime. */
@@ -263,6 +290,7 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
     PAGXW_ADAPTER adapter = (PAGXW_ADAPTER)hAdapter;
     PAGXW_PROCESS process;
     PAGXW_PROCESS current;
+    NTSTATUS paging_twin_status;
 
     AgxwTraceCreateProcess(adapter, 0u, STATUS_PENDING, pArgs);
 
@@ -310,12 +338,25 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
      * Its subsequent system-device CreateDevice uses Pasid 0, so preserve a
      * single coherent identity instead of rejecting system-process creation. */
     process->Pasid = pArgs->pPasid != NULL ? pArgs->pPasid[0] : 0u;
+    paging_twin_status = AgxwAllocatePagingDmaTwin(
+        &process->PagingDmaTwinCpuAddress,
+        &process->PagingDmaTwinPhysicalAddress);
+    if (!NT_SUCCESS(paging_twin_status)) {
+        process->Magic = 0u;
+        process->Adapter = NULL;
+        ExFreePoolWithTag(process, AGXW_PROCESS_POOL_TAG);
+        AgxwTraceCreateProcess(adapter, 6u, paging_twin_status, pArgs);
+        return paging_twin_status;
+    }
 
     AgxwProcessLock(adapter);
     if (!AgxwProcessAdapterReady(adapter)) {
         AgxwProcessUnlock(adapter);
+        AgxwFreePagingDmaTwin(
+            &process->PagingDmaTwinCpuAddress,
+            &process->PagingDmaTwinPhysicalAddress);
         ExFreePoolWithTag(process, AGXW_PROCESS_POOL_TAG);
-        AgxwTraceCreateProcess(adapter, 6u, STATUS_DEVICE_NOT_READY, pArgs);
+        AgxwTraceCreateProcess(adapter, 7u, STATUS_DEVICE_NOT_READY, pArgs);
         return STATUS_DEVICE_NOT_READY;
     }
     /* Dxgkrnl creates this object once per DXGPROCESS. Refuse duplicate
@@ -324,8 +365,11 @@ NTSTATUS AgxwCreateProcess(CONST HANDLE hAdapter,
          current = current->Next) {
         if (current->DxgkProcess == pArgs->hDxgkProcess) {
             AgxwProcessUnlock(adapter);
+            AgxwFreePagingDmaTwin(
+                &process->PagingDmaTwinCpuAddress,
+                &process->PagingDmaTwinPhysicalAddress);
             ExFreePoolWithTag(process, AGXW_PROCESS_POOL_TAG);
-            AgxwTraceCreateProcess(adapter, 7u,
+            AgxwTraceCreateProcess(adapter, 8u,
                                    STATUS_OBJECT_NAME_COLLISION, pArgs);
             return STATUS_OBJECT_NAME_COLLISION;
         }
@@ -403,6 +447,9 @@ NTSTATUS AgxwDestroyProcess(CONST HANDLE hAdapter, CONST HANDLE hKmdProcess)
     process->Adapter = NULL;
     AgxwProcessUnlock(adapter);
 
+    AgxwFreePagingDmaTwin(
+        &process->PagingDmaTwinCpuAddress,
+        &process->PagingDmaTwinPhysicalAddress);
     ExFreePoolWithTag(process, AGXW_PROCESS_POOL_TAG);
     AgxwTraceDestroyProcessResult(adapter, 0u, STATUS_SUCCESS);
     return STATUS_SUCCESS;

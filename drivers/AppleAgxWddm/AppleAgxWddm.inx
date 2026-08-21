@@ -1845,7 +1845,11 @@ Provider    = %ProviderString%
 ; paging failures remain fully captured, but the public BuildPagingBuffer DDI
 ; now returns only WDDM-permitted statuses instead of bugchecking dxgmms2 with
 ; VIDEO_MEMORY_MANAGEMENT_INTERNAL/0xB on a raw STATUS_INVALID_HANDLE.
-DriverVer   = 08/21/2026,0.1.701.0
+; 0.1.702 replaces the adapter-global read-only substitute with one isolated
+; 64-KiB twin per live DXGPROCESS. The exact handleless scheduler-pool shape
+; may therefore preserve either legal PTE access policy without creating a
+; writable cross-process alias; process teardown owns the matching free.
+DriverVer   = 08/21/2026,0.1.702.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

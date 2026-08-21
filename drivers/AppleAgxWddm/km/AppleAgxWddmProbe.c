@@ -891,6 +891,12 @@ VOID AgxwWriteVaInterlockDiagnostics(
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstVaLow", PagingUpdateFirstVaLow);
     AGXW_VA_DIAG_DWORD(L"AgxwPagingUpdateFirstVaHigh", PagingUpdateFirstVaHigh);
 #undef AGXW_VA_DIAG_DWORD
+    /* Failure-only paging evidence must survive an immediate dxgmms2
+     * bugcheck. ZwSetValueKey alone can remain only in the lazy hive cache. */
+    if (InterlockedCompareExchange(
+            &Adapter->PagingFailureCount, 0, 0) != 0) {
+        (VOID)ZwFlushKey(key);
+    }
     ZwClose(key);
 }
 
