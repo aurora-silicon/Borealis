@@ -470,3 +470,33 @@ supersedes its implementation.
 - Crash evidence:
   `build/gputriage/hv-20260821-132102-live701-triangle-10e.txt`, SHA-256
   `33B4217FD9AA970E48C7E6FAF5321027EAFA0670BAE08CBE7BAD9DD3F4623D1A`.
+
+## 0.1.702 — process-isolated paging twin; pre-context ordering exposed
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem298.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2.
+- KMD SHA-256:
+  `FB2DDBB1A14F4B684B3F4DFE1F54E98E21AF20F08BA9ABB99ACE57F3B442797C`
+- Initial desktop result: healthy. The checkpoint reached 217 completed GPU
+  submissions, 17 direct flips, 36 fullscreen renders, and 19/19 exact DCP
+  presents/completions. Every retained fullscreen completion and all 1450
+  scanout pages were nonzero. Paging failures, TDR, poison, KICK failures,
+  create-allocation failures, and pending destroys remained zero.
+- Triangle result: failed in about four seconds with the same held bugcheck:
+  `VIDEO_MEMORY_MANAGEMENT_INTERNAL` `0x10E`, subtype `0xB`, embedded
+  `STATUS_GRAPHICS_ALLOCATION_BUSY`. The synchronously flushed first-failure
+  record finally made the internal request authoritative: operation 11,
+  detail 17 / `STATUS_INVALID_HANDLE`, flags `0x2`, level 0, start `0x1ff0`,
+  16 entries, `hAllocation=NULL`, CPU-virtual mode, first VA
+  `0x77ffff0000`.
+- Root cause: all measured geometry matches the private per-process twin. The
+  false predicate is `PagingDmaContextReferences != 0`: VidMm publishes this
+  new process's scheduler pool after `CreateProcess` but before
+  `CreateContext`. The process and its isolated backing already exist and are
+  protected by the process/device lifetime; context callback order is not an
+  ownership invariant.
+- Preserved evidence:
+  `build/gputriage/hv-20260821-134245-live702-triangle.txt`, SHA-256
+  `DB061CAEE881670EA768F078AED318EDFA8E72641B0C6C751B9B52BF6F5E7C58`.

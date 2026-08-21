@@ -1849,7 +1849,11 @@ Provider    = %ProviderString%
 ; 64-KiB twin per live DXGPROCESS. The exact handleless scheduler-pool shape
 ; may therefore preserve either legal PTE access policy without creating a
 ; writable cross-process alias; process teardown owns the matching free.
-DriverVer   = 08/21/2026,0.1.702.0
+; 0.1.703 admits that exact process-owned pool before CreateContext. Hardware
+; proved VidMm publishes a new client's initial 16-PTE pool after CreateProcess
+; but before the lightweight context callback, so context count is not an
+; ordering invariant; the already-live KMD process and its private twin are.
+DriverVer   = 08/21/2026,0.1.703.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

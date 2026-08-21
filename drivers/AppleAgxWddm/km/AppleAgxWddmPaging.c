@@ -2367,9 +2367,10 @@ static BOOLEAN AgxwAllocationlessDmaRunMappedLocked(
  * InternalContext can receive a 64-KiB scheduler DMA pool. VidMm maps it as
  * sixteen handleless, discontiguous 4-KiB PFNs before any aperture MAP. The
  * first buffer uses InitialUpdate and a later buffer can use flags zero. Admit
- * only that exact measured leaf shape, and only while the request's live
- * process owns such a context, for substitution with that process's isolated
- * zero twin. Read-only and writable PTEs are both safe because no twin is
+ * only that exact measured leaf shape and require a live KMD process for
+ * substitution with that process's isolated zero twin. VidMm can publish this
+ * pool before CreateContext, so a context-reference count is not an ordering
+ * invariant. Read-only and writable PTEs are both safe because no twin is
  * shared across DXG processes. */
 static BOOLEAN AgxwPagingDmaTwinUpdateValidLocked(
     PAGXW_ADAPTER Adapter,

@@ -221,7 +221,6 @@ BOOLEAN AgxwProcessPagingDmaTwinLocked(
         *PhysicalAddress = 0u;
     if (process == NULL || process->Magic != AGXW_PROCESS_MAGIC ||
         process->Adapter != Adapter || PhysicalAddress == NULL ||
-        process->PagingDmaContextReferences == 0u ||
         process->PagingDmaTwinCpuAddress == NULL ||
         process->PagingDmaTwinPhysicalAddress.QuadPart <= 0) {
         return FALSE;

@@ -60,6 +60,11 @@ require("ULONG PagingDmaContextReferences;" in HEADER and
         "AgxwAllocatePagingDmaTwin(" in PROCESS and
         "AgxwFreePagingDmaTwin(" in PROCESS,
         "kernel paging-DMA context ownership is not process-scoped or leak-checked")
+process_twin = PROCESS[PROCESS.index("BOOLEAN AgxwProcessPagingDmaTwinLocked"):
+                          PROCESS.index("HANDLE AgxwProcessOwnerPidLocked")]
+require("process->PagingDmaContextReferences == 0u" not in process_twin and
+        "process->PagingDmaTwinCpuAddress == NULL" in process_twin,
+        "pre-CreateContext paging DMA admission still depends on callback ordering")
 destroy_process = PROCESS[PROCESS.index("NTSTATUS AgxwDestroyProcess"):
                           PROCESS.index("SIZE_T AgxwGetRootPageTableSize")]
 require("AgxwReleasePageTableShadowsForProcessLocked(" in destroy_process and
