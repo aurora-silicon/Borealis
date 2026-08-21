@@ -135,6 +135,7 @@ fi
 
 python3 "$here/test_triton_feature_level_fallback.py"
 python3 "$here/test_triton_external_present_contract.py"
+python3 "$here/test_triton_device_callbacks_contract.py"
 python3 "$here/test_triton_alloc_pair_probe_contract.py"
 python3 "$here/test_triton_rotate_views_contract.py"
 python3 "$here/test_gpu_diag_contract.py"

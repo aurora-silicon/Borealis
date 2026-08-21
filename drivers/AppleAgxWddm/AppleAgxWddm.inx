@@ -1761,8 +1761,9 @@ Provider    = %ProviderString%
 ; exposed a provenance failure: Triton had silently been rebuilt at diagnostic
 ; level zero, leaving the frozen generation-13 handoff without UMD evidence.
 ; Package generation now rejects mixed diagnostic levels and this bounded
-; 0.1.670 replay explicitly carries level two through KMD, Triton and HK.
-DriverVer   = 08/21/2026,0.1.670.0
+; 0.1.671 names every formerly-generic callback around DWM's withdrawal and
+; repairs table relocation plus zero-class shader binds; diagnostics stay 2.
+DriverVer   = 08/21/2026,0.1.671.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
