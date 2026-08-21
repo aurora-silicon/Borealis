@@ -299,7 +299,7 @@ index 121caf3..3030192 100644
          ? std::cv_status::no_timeout
          : std::cv_status::timeout;
      }
-@@ -361,12 +386,26 @@ namespace dxvk {
+@@ -361,11 +386,25 @@ namespace dxvk {
      }
 
      native_handle_type native_handle() {
