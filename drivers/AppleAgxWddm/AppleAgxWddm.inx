@@ -1786,7 +1786,12 @@ Provider    = %ProviderString%
 ; PFN vector is complete. Both alias and backing PFN vectors are now mapped
 ; through the two pre-reserved windows, so chunk boundaries do not split or
 ; reject an otherwise valid dirty-rectangle run.
-DriverVer   = 08/21/2026,0.1.678.0
+; 0.1.679 serves the actual hardware transition class: a GPU-VA-only source
+; into a direct aperture primary. It maps the destination's retained PFNs once
+; through the pre-reserved window, shares the alias-first row copier and 50 ms
+; deadline with the fallback route, and never enters the per-row destination
+; mapper for the measured 81x84 update.
+DriverVer   = 08/21/2026,0.1.679.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

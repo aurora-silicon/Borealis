@@ -170,11 +170,15 @@ require("AGXW_CDD_COPY_MAX_ROW_MAPS" in
         "status = STATUS_NOT_SUPPORTED;" in execute,
         "non-congruent CDD work is not preflight-bounded before mutation")
 require("AgxwCddCopyFallbackRectFromGpuVaLocked(" in MEMORY and
+        "AgxwCddCopyApertureRectFromGpuVaLocked(" in MEMORY and
+        "AgxwCddMapApertureDestinationBatchLocked(" in MEMORY and
         "agxw_cdd_rect_plan(" in MEMORY and
         "destination fallback\n     * mapped once across the bounding span" in execute and
-        execute.index("AgxwCddCopyFallbackRectFromGpuVaLocked(") <
+        "destination_fallback\n                     ? AgxwCddCopyFallbackRectFromGpuVaLocked(" in execute and
+        ": AgxwCddCopyApertureRectFromGpuVaLocked(" in execute and
+        execute.index("AgxwCddCopyApertureRectFromGpuVaLocked(") <
             execute.index("agxw_cdd_row_map_count_add("),
-        "GPU-VA dirty rectangles do not batch the destination before rows")
+        "GPU-VA dirty rectangles do not batch either destination class before rows")
 source_batch = MEMORY[
     MEMORY.index("static SIZE_T AgxwMemorySourceAliasBatchMapLocked(") :
     MEMORY.index("static VOID AgxwMemorySourceAliasBatchUnmapLocked(")
