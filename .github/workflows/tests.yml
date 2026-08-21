@@ -32,6 +32,16 @@ jobs:
         with:
           python-version: '3.12'
 
+      # AppleSdHost's runner asserts source shape with ripgrep, using -U and
+      # (?s) multiline patterns that grep cannot express portably.
+      - name: Install ripgrep
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y ripgrep
+          else
+            brew install ripgrep
+          fi
+
       - name: Repo tests
         working-directory: tests
         run: |
