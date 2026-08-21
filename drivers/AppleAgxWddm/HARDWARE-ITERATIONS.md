@@ -334,3 +334,33 @@ supersedes its implementation.
   `build/gputriage/live698-bugcheck-hv-state.txt`,
   `build/gputriage/live698-bugcheck-snapshot.txt`, and
   `build/gputriage/live698-bugcheck-hint.txt`.
+
+## 0.1.699 — elastic-list race closed; stale 640 MiB UMD heap kills DWM
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: boot-time bind; devnode `CM_PROB_NONE`; diagnostics level 2;
+  guest log epoch `fbed59ea-9202-47ab-b45f-c6732948c884`.
+- KMD SHA-256:
+  `42B26616B765362459A0137299BC28CDC4D94A6A36148EA0F96B7555D60918C6`
+- Triton SHA-256:
+  `EBB7EBB6A6B37ED15E11040F23CCB34E9CE064B66F9999C79428A05442362C35`
+- Honeykrisp SHA-256:
+  `A1FDA8CDB549C6CC09656374F0F0D67B083E60A926187B60333F54606D02AEF8`
+- Proven correction: Notepad and Terminal churn no longer corrupted the shared
+  elastic-backing list. The scanout reaper retired two more obsolete surfaces
+  (`retirements 1 -> 3`, `reaped 1 -> 3`), while leased pages fell
+  `13199 -> 6240`, elastic pages fell `33000 -> 14048`, and noncached free
+  pages rose `50604 -> 54109`. There was no bugcheck, KMD allocation-create
+  failure, or KICK failure.
+- Failure: the original DWM process died before the app tasks started with
+  `udwm.dll` status `0xC00001AD` (`STATUS_FATAL_MEMORY_EXHAUSTION`). Windows
+  still had ample physical/commit headroom and KMD recorded no allocation
+  refusal. The initiating refusal was Honeykrisp's obsolete 640 MiB
+  per-process heap policy, inherited from the former fixed-AGBP allocator;
+  cached KMD backing is now elastic system memory. A later stage-21 TDR on the
+  replacement DWM was downstream and does not change that first failure.
+- Preserved evidence: `build/gputriage/live699-baseline.txt`,
+  `build/gputriage/live699-apps-open.txt`,
+  `build/gputriage/live699-dwm-wer.txt`, and fresh logs under
+  `build/gputriage/logs-20260821-114151-live699-apps-open/`.
