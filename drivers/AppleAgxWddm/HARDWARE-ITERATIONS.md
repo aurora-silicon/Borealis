@@ -626,3 +626,43 @@ supersedes its implementation.
 - Preserved evidence:
   `build/gputriage/live705-baseline-paging.txt` and
   `build/gputriage/live705-triangle-final-paging.txt`.
+
+## 0.1.706 — stage timing identifies redundant shadow publication
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem301.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v103/9944.
+- KMD SHA-256:
+  `8DC130119618835AC305667AE3072608B064E7E9AD6B52D96E22BDD880217DF9`
+- Triton SHA-256:
+  `3D66E47B1D4EB7C28A9309E55ED9B3A294E28CB731030747673ABA547453479E`
+- Honeykrisp SHA-256:
+  `4D83778658E81E242EF38A08780A25E670FF6DFA16065736CF225CA4150E2287`
+- Controlled result: the same 600-frame, 800x600
+  `AuroraD3D11Triangle700` task completed successfully in 65.655 seconds
+  (9.14 fps). The counters-only timing tax makes this result unsuitable as a
+  release-performance comparison with diagnostics-off 0.1.705; its purpose is
+  to partition the remaining submit cost.
+- Read-set result: 2,025 additional submit callbacks processed 386,530 read
+  ranges covering 560,117,268,480 bytes and walked 34,186,845 native 16-KiB
+  pages. Read synchronization consumed 449,854,149 QPC ticks (18.744 s at
+  24 MHz). Read-reference retention consumed 59,522,607 ticks (2.480 s).
+- Write result: exact attachment retention consumed only 2,965,150 ticks
+  (0.124 s), but completion finalized 723,550 shadow references and consumed
+  746,807,745 ticks (31.117 s). `AllocationShadowCopyOutBytes` advanced by
+  11,851,776,512 bytes. This proves that per-page alias map/flush/copy/unmap
+  writeback is the largest measured stage, followed by the whole-device read
+  handoff; neither DCP flip nor submission bookkeeping is the bottleneck.
+- Correctness/lifetime result: paging failures, TDR, poison, completion poison,
+  KICK failures, create-allocation failures, and outstanding fences remained
+  zero. The scheduler reached fence 2373, direct scanout reached 529 exact DCP
+  completions, pending destroys returned to zero, all four deferred destroys
+  were reaped, and context/device/process teardown reported no failures.
+- Deployment result: live device stop completed in 1363 ms without a fault;
+  the stopped node accepted 0.1.706, refused its expected same-boot second
+  start, shut down normally in about six seconds, and cold-bound the sole new
+  package.
+- Preserved evidence:
+  `build/gputriage/live706-baseline-paging.txt` and
+  `build/gputriage/live706-triangle-final-paging.txt`.
