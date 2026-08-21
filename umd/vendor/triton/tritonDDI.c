@@ -697,69 +697,51 @@ static void tritonFillWDDM2_1DeviceFuncs(D3DWDDM2_1DDI_DEVICEFUNCS *p)
     p->pfnReleaseResource     = (PFND3DWDDM2_1DDI_SYNC_TOKEN)tritonReleaseResource;
 }
 
-/* The runtime owns the table storage and may relocate it.  Rebuild the exact
- * negotiated tier in the new storage and restore the real DestroyDevice
- * override that CreateDevice installs after its initial fill.  The old
- * generic void stub made every relocation indistinguishable in logs and left
- * the new table's lifetime to an undocumented runtime copy. */
+/* The runtime owns and populates the device-function table.  Relocation only
+ * tells a UMD that retains the table pointer where the runtime moved it; it is
+ * not a request to refill or modify the new storage.  Triton retains no such
+ * pointer, so every typed callback is intentionally a no-op.  Rewriting the
+ * table here violates the callback contract.  Live 0.1.681 ordering showed
+ * relocation only after DWM had already begun resource teardown, so this is
+ * an ABI correction rather than a claimed fix for that teardown. */
 static void APIENTRY tritonRelocateD3D11(
     D3D10DDI_HDEVICE hDevice, D3D11DDI_DEVICEFUNCS *pFuncs)
 {
     TR_LOG("DDI: RelocateDeviceFuncs D3D11 table=%p", (void *)pFuncs);
-    if (hDevice.pDrvPrivate == NULL || pFuncs == NULL) {
-        tritonSetError((PTRITON_DEVICE)hDevice.pDrvPrivate, E_INVALIDARG);
-        return;
-    }
-    tritonFillD3D11DeviceFuncs(pFuncs);
-    pFuncs->pfnDestroyDevice = tritonDestroyDevice;
+    (void)hDevice;
+    (void)pFuncs;
 }
 
 static void APIENTRY tritonRelocateD3D11_1(
     D3D10DDI_HDEVICE hDevice, D3D11_1DDI_DEVICEFUNCS *pFuncs)
 {
     TR_LOG("DDI: RelocateDeviceFuncs D3D11.1 table=%p", (void *)pFuncs);
-    if (hDevice.pDrvPrivate == NULL || pFuncs == NULL) {
-        tritonSetError((PTRITON_DEVICE)hDevice.pDrvPrivate, E_INVALIDARG);
-        return;
-    }
-    tritonFillD3D11_1DeviceFuncs(pFuncs);
-    pFuncs->pfnDestroyDevice = tritonDestroyDevice;
+    (void)hDevice;
+    (void)pFuncs;
 }
 
 static void APIENTRY tritonRelocateWDDM1_3(
     D3D10DDI_HDEVICE hDevice, D3DWDDM1_3DDI_DEVICEFUNCS *pFuncs)
 {
     TR_LOG("DDI: RelocateDeviceFuncs WDDM1.3 table=%p", (void *)pFuncs);
-    if (hDevice.pDrvPrivate == NULL || pFuncs == NULL) {
-        tritonSetError((PTRITON_DEVICE)hDevice.pDrvPrivate, E_INVALIDARG);
-        return;
-    }
-    tritonFillWDDM1_3DeviceFuncs(pFuncs);
-    pFuncs->pfnDestroyDevice = tritonDestroyDevice;
+    (void)hDevice;
+    (void)pFuncs;
 }
 
 static void APIENTRY tritonRelocateWDDM2_0(
     D3D10DDI_HDEVICE hDevice, D3DWDDM2_0DDI_DEVICEFUNCS *pFuncs)
 {
     TR_LOG("DDI: RelocateDeviceFuncs WDDM2.0 table=%p", (void *)pFuncs);
-    if (hDevice.pDrvPrivate == NULL || pFuncs == NULL) {
-        tritonSetError((PTRITON_DEVICE)hDevice.pDrvPrivate, E_INVALIDARG);
-        return;
-    }
-    tritonFillWDDM2_0DeviceFuncs(pFuncs);
-    pFuncs->pfnDestroyDevice = tritonDestroyDevice;
+    (void)hDevice;
+    (void)pFuncs;
 }
 
 static void APIENTRY tritonRelocateWDDM2_1(
     D3D10DDI_HDEVICE hDevice, D3DWDDM2_1DDI_DEVICEFUNCS *pFuncs)
 {
     TR_LOG("DDI: RelocateDeviceFuncs WDDM2.1 table=%p", (void *)pFuncs);
-    if (hDevice.pDrvPrivate == NULL || pFuncs == NULL) {
-        tritonSetError((PTRITON_DEVICE)hDevice.pDrvPrivate, E_INVALIDARG);
-        return;
-    }
-    tritonFillWDDM2_1DeviceFuncs(pFuncs);
-    pFuncs->pfnDestroyDevice = tritonDestroyDevice;
+    (void)hDevice;
+    (void)pFuncs;
 }
 
 /* ---------- DestroyDevice ---------- */

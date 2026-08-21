@@ -15,20 +15,16 @@ def require(condition: bool, message: str) -> None:
         raise SystemExit(f"triton-device-callbacks: FAIL: {message}")
 
 
-for tier, fill in (
-    ("D3D11", "tritonFillD3D11DeviceFuncs"),
-    ("D3D11_1", "tritonFillD3D11_1DeviceFuncs"),
-    ("WDDM1_3", "tritonFillWDDM1_3DeviceFuncs"),
-    ("WDDM2_0", "tritonFillWDDM2_0DeviceFuncs"),
-    ("WDDM2_1", "tritonFillWDDM2_1DeviceFuncs"),
-):
+for tier in ("D3D11", "D3D11_1", "WDDM1_3", "WDDM2_0", "WDDM2_1"):
     name = f"tritonRelocate{tier}"
     require(name in SOURCE, f"{tier} has no typed relocation callback")
     body_start = SOURCE.rindex(f"static void APIENTRY {name}(")
     body_end = SOURCE.index("\n}\n", body_start)
     body = SOURCE[body_start:body_end]
-    require(fill in body and "pfnDestroyDevice = tritonDestroyDevice" in body,
-            f"{tier} relocation does not republish its complete live table")
+    require("(void)hDevice;" in body and "(void)pFuncs;" in body and
+            "tritonFill" not in body and "pfnDestroyDevice" not in body and
+            "tritonSetError" not in body,
+            f"{tier} relocation mutates the runtime-owned function table")
 
 for stage in ("Ps", "Vs", "Gs", "Hs", "Ds", "Cs"):
     require(f"p->pfn{stage}SetShaderWithIfaces" in SOURCE and
