@@ -364,3 +364,54 @@ supersedes its implementation.
   `build/gputriage/live699-apps-open.txt`,
   `build/gputriage/live699-dwm-wer.txt`, and fresh logs under
   `build/gputriage/logs-20260821-114151-live699-apps-open/`.
+
+## 0.1.700 — dynamic UMA budget survives repeated app and Edge churn
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem297.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 2; guest log epoch
+  `4ab4b058-ec8c-417f-a845-1bf211ec65c0`.
+- KMD SHA-256:
+  `9DB605140165F088AEC5A081094D60BBF6A2F7639E391338A31848C69C6FB345`
+- Triton SHA-256:
+  `5F83F3FFED1ABFCE9AFD141FA48BD4B4F1B4D2E9A60D5A49ED83FE4433A3766E`
+- Honeykrisp SHA-256:
+  `E0BCC86817F8E36AB82911B3BA92DA0467F6115B11E946FC30DE075B4F2132A6`
+- Proven correction: removing Honeykrisp's obsolete 640 MiB Windows heap and
+  fixed-pool budget clamp allowed the standard Mesa UMA heap policy and live
+  system-memory budget to govern cached allocations. The original DWM process
+  stayed alive and responsive through three Terminal/Notepad open-close cycles
+  and a complete Edge process-tree close/reopen cycle. No cycle produced a
+  Honeykrisp bridge-failure log, KMD create-allocation failure, TDR, poison,
+  outstanding fence, KICK failure, DWM restart, or current-boot application
+  fault.
+- Lifetime result: after cycle 2 closed, allocations fell `1321 -> 1049`,
+  leased pages fell `15569 -> 14409`, elastic pages fell `70452 -> 51368`, and
+  pending destroys returned to zero. After cycle 3 closed, allocations fell
+  `1310 -> 1067`, leased pages fell `15569 -> 13833`, and pending destroys were
+  again zero. Closing the full Edge process tree returned allocations to 1091
+  and leased pages to 14181 before a clean relaunch. The scanout retirement
+  reaper advanced from one to four retired/reaped surfaces and did not leave a
+  deferred destroy pending.
+- Direct-display result: the same DWM process reached 291 accepted direct
+  flips and 347/347 completed DCP presents. The latest eight fullscreen
+  completion records were all `state=1` with all `1450/1450` pages nonzero.
+  Edge's ordinary GPU process loaded the installed AuroraD3D11Triton,
+  DXVK D3D11/DXGI, Honeykrisp, and Vulkan modules without a backend-forcing
+  launch option. AppleDisplay recorded one successful VidPN commit, source
+  visible, 109 publications with zero failures, and successful brightness
+  get/set/apply operations.
+- Teardown result: stopping 0.1.699 through the production devnode path took
+  1.689 seconds, left DWM responsive, and permitted 0.1.700 deployment before
+  the single required cold boot. Same-boot re-enable remained correctly
+  reboot-required.
+- Preserved evidence: `build/gputriage/live700-baseline.txt`,
+  `build/gputriage/live700-cycle2-open.txt`,
+  `build/gputriage/live700-cycle2-closed.txt`,
+  `build/gputriage/live700-cycle3-open.txt`,
+  `build/gputriage/live700-cycle3-closed.txt`,
+  `build/gputriage/live700-edge-open.txt`,
+  `build/gputriage/live700-edge-closed.txt`,
+  `build/gputriage/live700-edge-reopened.txt`, and fresh logs under
+  `build/gputriage/logs-20260821-121754-live700-cycle3-edge/`.
