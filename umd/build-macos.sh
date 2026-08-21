@@ -33,6 +33,12 @@ project_dir=${port:h}
 asahi_root=${AURORA_ASAHI_WORKSPACE:-${ASI_ASAHI_WORKSPACE:-$HOME/Developer/Asahi/windows-on-apple-silicon}}
 build_root=${BUILD_ROOT:-$project_dir/build}
 toolchains=${TOOLCHAINS:-$HOME/Toolchains}
+gpu_diag=${AGX_GPU_DIAG:-0}
+
+case $gpu_diag in
+    0|1|2) ;;
+    *) print -u2 "AGX_GPU_DIAG must be 0, 1, or 2"; exit 2 ;;
+esac
 
 wdk=${WDK_ROOT:-$asahi_root/build/deps/wdk-arm64-26100.6584/package/c}
 sdk=${SDK_ROOT:-$asahi_root/build/deps/windows-sdk-cpp-26100.6584/package/c}
@@ -120,6 +126,7 @@ cflags=(
     # pulling in the real declaration is preferable to redefining an OS type.
     -D_WIN32_WINNT=0x0A00
     -DNTDDI_VERSION=0x0A000010
+    -DAGX_GPU_DIAG=$gpu_diag
     -I"$out/winddk"
     -I"$port/core"
     -I"$port/ddi"
@@ -167,6 +174,29 @@ cp "$out/AuroraD3D11.dll" "$out/AuroraD3D11.unstripped.dll"
     "$out/obj/aurora_umd_ddi.o" -lkernel32
 cp "$out/aurora-ddiprobe.exe" "$out/aurora-ddiprobe.unstripped.exe"
 "$strip" --strip-all "$out/aurora-ddiprobe.exe"
+
+# The KIF-probe harness (umd/probe/aurora_kifprobe.c): creates one D3D11
+# device so the file-gated KIF probe in the Triton UMD (compat/tritonKif.c)
+# can run in EARLY mode inside a disposable process instead of DWM.
+# d3d11.dll is resolved at runtime, so this too imports only kernel32.
+"$cc" "$cflags[@]" -c "$port/probe/aurora_kifprobe.c" \
+    -o "$out/obj/aurora_kifprobe.o"
+"$cc" -o "$out/aurora-kifprobe.exe" "$out/obj/aurora_kifprobe.o" -lkernel32
+cp "$out/aurora-kifprobe.exe" "$out/aurora-kifprobe.unstripped.exe"
+"$strip" --strip-all "$out/aurora-kifprobe.exe"
+
+# The AllocateCb-pair probe creates one recognizable, non-presentable D3D11
+# texture. Triton replaces only that CreateResource with the opt-in donor /
+# adopter callback transaction; the EXE performs no rendering or presentation.
+# d3d11.dll remains a lazy runtime dependency, keeping the harness tiny and
+# making its import surface independently auditable.
+"$cc" "$cflags[@]" -c "$port/probe/aurora_allocpair_probe.c" \
+    -o "$out/obj/aurora_allocpair_probe.o"
+"$cc" -o "$out/aurora-allocpair-probe.exe" \
+    "$out/obj/aurora_allocpair_probe.o" -lkernel32
+cp "$out/aurora-allocpair-probe.exe" \
+    "$out/aurora-allocpair-probe.unstripped.exe"
+"$strip" --strip-all "$out/aurora-allocpair-probe.exe"
 
 # ---------------------------------------------------------------------------
 # 3c. The KMT-diagnostic UMD variant (umd/probe/aurora_kmt_diag.c) -- the same
@@ -222,6 +252,8 @@ triton_sources=(
     "$port/compat/tritonResource.c"
     "$port/compat/tritonDxgi.c"
     "$port/compat/tritonPresent.c"
+    "$port/compat/tritonKif.c"
+    "$port/compat/tritonBridge.c"
     "$port/compat/aurora_d3d11_factory.c"
     "$port/compat/npt_log.c"
 )
@@ -323,12 +355,29 @@ triton_headers=$("$readobj" --file-headers "$out/AuroraD3D11Triton.dll")
     exit 3
 }
 triton_exports=$("$readobj" --coff-exports "$out/AuroraD3D11Triton.dll")
-print -r -- "$triton_exports" | grep -q "Name: OpenAdapter10_2\$" || {
-    print -u2 "AuroraD3D11Triton.dll does not export OpenAdapter10_2"
-    exit 3
-}
-[[ $(print -r -- "$triton_exports" | grep -c '^[[:space:]]*Name:') == 1 ]] || {
+# The public surface is OpenAdapter10_2 plus the three Aurora GPU in-process
+# bridge entry points (compat/aurora_gpu_bridge.h) Honeykrisp resolves by
+# GetProcAddress.  Every name is asserted present and the total is pinned, so
+# neither a missing bridge export nor an accidental new one passes silently.
+triton_expected_exports=(
+    OpenAdapter10_2
+    AuroraGpuBridgeAcquireCurrentThread
+    AuroraGpuBridgeAcquireSingleActive
+    AuroraGpuBridgeCount
+    AuroraGpuResourceBridgeAcquireCurrentThread
+    AuroraGpuResourceBridgeCompleteCurrentThread
+)
+for symbol in "$triton_expected_exports[@]"; do
+    print -r -- "$triton_exports" | grep -q "Name: $symbol\$" || {
+        print -u2 "AuroraD3D11Triton.dll does not export $symbol"
+        exit 3
+    }
+done
+[[ $(print -r -- "$triton_exports" | grep -c '^[[:space:]]*Name:') \
+   == ${#triton_expected_exports[@]} ]] || {
     print -u2 "AuroraD3D11Triton.dll grew an unexpected public export"
+    print -u2 "expected exactly: $triton_expected_exports"
+    print -r -- "$triton_exports" | grep '^[[:space:]]*Name:' >&2
     exit 3
 }
 triton_imports=$("$readobj" --coff-imports "$out/AuroraD3D11Triton.dll")
@@ -414,12 +463,28 @@ if print -r -- "$probe_imports" | grep -qiE "Name: (d3d11|dxgi|d3d10)"; then
     exit 3
 fi
 
+allocpair_headers=$("$readobj" --file-headers \
+    "$out/aurora-allocpair-probe.exe")
+[[ $allocpair_headers == *"IMAGE_FILE_MACHINE_ARM64"* ]] || {
+    print -u2 "aurora-allocpair-probe.exe is not ARM64"
+    exit 3
+}
+allocpair_imports=$("$readobj" --coff-imports \
+    "$out/aurora-allocpair-probe.exe")
+if print -r -- "$allocpair_imports" | grep -qiE \
+    "Name: (d3d11|dxgi|d3d10)"; then
+    print -u2 "aurora-allocpair-probe.exe statically imports the D3D runtime"
+    exit 3
+fi
+
 (cd "$out" && shasum -a 256 AuroraD3D11.dll AuroraD3D11.unstripped.dll \
     AuroraD3D11_diag.dll \
     AuroraD3D11Triton.dll AuroraD3D11Triton.unstripped.dll \
     AuroraDList.dll AuroraDList.unstripped.dll \
     dxvk_d3d11.dll dxvk_dxgi.dll \
-    aurora-ddiprobe.exe aurora-ddiprobe.unstripped.exe > SHA256SUMS.txt)
+    aurora-ddiprobe.exe aurora-ddiprobe.unstripped.exe \
+    aurora-allocpair-probe.exe \
+    aurora-allocpair-probe.unstripped.exe > SHA256SUMS.txt)
 
 # ---------------------------------------------------------------------------
 # 5. Backend provenance -- a GATE, not a comment.
@@ -475,7 +540,7 @@ backend_line=$(python3 "$port/tools/verify-backend-provenance.py" \
     print "Backend:      dxvk_d3d11.dll + dxvk_dxgi.dll (renamed UMD-safe pair)"
     print "Allocator:    DXVK -> Vulkan ICD; Honeykrisp Windows uses D3DKMT/dxgkrnl"
     print "Proof level:  links; ARM64/export/import/symbol/backend pair audited"
-    print "Present:      strict linear local alias + GPU fence, with staging/Lock2 fallback"
+    print "Present:      strict linear local alias + KMD write-completion ordering"
 } > "$out/TRITON-BUILD-MANIFEST.txt"
 
 print "Aurora UMD built at $out"

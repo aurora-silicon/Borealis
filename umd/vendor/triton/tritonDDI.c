@@ -16,7 +16,9 @@
 /* npt_log for the DestroyDevice drain timeout: unbuffered WriteFile, so the
  * report survives a run with no debugger attached and output redirected. */
 #include "npt_common.h"
+#include "tritonBridge.h"
 #include "tritonDxgi.h"
+#include "tritonKif.h"
 #include "tritonPresent.h"
 
 /* Statically linked from src/virtio/neptune/npt_entry_d3d11.c.  The
@@ -566,6 +568,14 @@ static void tritonFillWDDM2_0DeviceFuncs(D3DWDDM2_0DDI_DEVICEFUNCS *p)
 
     p->pfnRelocateDeviceFuncs                   = (PFND3DWDDM2_0DDI_RELOCATEDEVICEFUNCS)TR_STUB_V;
 
+    /* The WDDM2.0 table carries BOTH the legacy entrypoints and new
+     * WDDM2_0-SUFFIXED ones, and the runtime calls the suffixed set at this
+     * interface.  Filling only the unsuffixed fields left every suffixed entry
+     * NULL, and the runtime then rejected the device during finalization:
+     * measured 0.1.365/0.1.366, DWM created 9-16 devices per boot, each ran the
+     * full CheckMSQL sweep then GetCaps 137/153 and was destroyed immediately
+     * with no resource ever created and SetDisplayMode never called.  Fill
+     * both; they take the same implementations. */
     p->pfnCalcPrivateShaderResourceViewSize     = tritonCalcPrivateSRVSize_WDDM2_0;
     p->pfnCreateShaderResourceView              = tritonCreateSRV_WDDM2_0;
     p->pfnCalcPrivateRenderTargetViewSize       = tritonCalcPrivateRenderTargetViewSize_WDDM2_0;
@@ -608,6 +618,19 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
         TR_LOG("DestroyDevice: hDevice has no driver private");
         return;
     }
+
+    /* NOTE: the bridge is retired at the END of this function, not here.
+     * Retiring it first looks safer but is what stopped DWM from ever getting
+     * a device.  Honeykrisp's teardown runs inside the ID3D11Device/Context
+     * releases far below, and with the provider already revoked every D3DKMT
+     * call it makes returns STATUS_DEVICE_REMOVED (0xC00002B6): measured
+     * 0.1.360, 33x in d3dkmt_bo_free, 12x in d3dkmt_syncobj_destroy and 6x in
+     * d3dkmt_release_va_lease.  The last one is fatal, because honeykrisp's GPU
+     * VA layout is fixed and non-relocatable (shader_base, the zero page at
+     * 2^32, the printf buffer at 2^36): a reservation that is never released
+     * cannot be re-taken, so the NEXT device's d3dkmt_reserve fails with
+     * E_FAIL.  Exactly three devices succeeded per boot and every one after
+     * that failed, which is why the compositor could never start. */
     /* Wait out any present still in flight (see presentInFlight in triton.h)
      * BEFORE touching anything it uses.  The DDI gives no guarantee that a
      * present has retired by DestroyDevice, and everything below -- the
@@ -640,6 +663,11 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
                     "device block on return either way.",
                     (long)InterlockedCompareExchange(&p->presentInFlight, 0, 0),
                     (unsigned)TRITON_PRESENT_DRAIN_MS);
+            /* This path deliberately skips teardown, so Honeykrisp will not
+             * run its release path at all -- retire the bridge here so it can
+             * never retrieve a dead runtime device.  (The normal path retires
+             * it at the very end instead, AFTER honeykrisp has torn down.) */
+            tritonBridgeUnpublish(p);
             p->pAdapter = NULL;
             return;
         }
@@ -647,6 +675,43 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
 
     if (p->pCtx1)
         ID3D11DeviceContext1_Flush(p->pCtx1);
+    /* Flush alone is not enough: DXVK destroys resources on its own worker
+     * thread, and DxvkImage holds its DxvkMemoryAllocator as a RAW pointer.
+     * If the device is released while a deferred DxvkImage destruction is
+     * still queued, that destructor dereferences a dangling allocator and the
+     * host process dies -- measured 0.1.378/0.1.379: dwm.exe 0xC0000005 in
+     * dxvk_d3d11.dll+0x213e3c, and the crashing thread carried ONLY DXVK
+     * frames (DxvkImage::~DxvkImage -> unregisterResource -> hash erase), with
+     * no D3D11/dwmcore frame above it.  Wait for the device to go idle so that
+     * queue is drained before anything is released. */
+    if (p->pDev1 != NULL && p->pCtx1 != NULL) {
+        D3D11_QUERY_DESC qd;
+        ID3D11Query *idle = NULL;
+
+        memset(&qd, 0, sizeof(qd));
+        qd.Query = D3D11_QUERY_EVENT;
+        if (SUCCEEDED(ID3D11Device1_CreateQuery(p->pDev1, &qd, &idle)) &&
+            idle != NULL) {
+            ULONGLONG deadline = GetTickCount64() + 1000ull;
+            BOOL done = FALSE;
+
+            ID3D11DeviceContext1_End(p->pCtx1, (ID3D11Asynchronous *)idle);
+            ID3D11DeviceContext1_Flush(p->pCtx1);
+            while (GetTickCount64() < deadline) {
+                if (ID3D11DeviceContext1_GetData(
+                        p->pCtx1, (ID3D11Asynchronous *)idle, NULL, 0, 0) ==
+                    S_OK) {
+                    done = TRUE;
+                    break;
+                }
+                Sleep(1);
+            }
+            if (!done)
+                TR_LOG("DestroyDevice: device did not go idle in 1000 ms; "
+                       "releasing anyway");
+            ID3D11Query_Release(idle);
+        }
+    }
     /* Tear down the present kernel context before the device goes away, under
      * the HCONTEXT-domain lock (see kmCtxLock in triton.h) so it cannot run
      * against a pfnPresentCb on the same handle. */
@@ -694,7 +759,26 @@ static void APIENTRY tritonDestroyDevice(D3D10DDI_HDEVICE hDevice)
     if (p->pCtx1) { ID3D11DeviceContext1_Release(p->pCtx1); p->pCtx1 = NULL; }
     if (p->pDev3) { ID3D11Device3_Release(p->pDev3);        p->pDev3 = NULL; }
     if (p->pDev2) { ID3D11Device2_Release(p->pDev2);        p->pDev2 = NULL; }
-    if (p->pDev1) { ID3D11Device1_Release(p->pDev1);        p->pDev1 = NULL; }
+    if (p->pDev1) {
+        /* Log the refcount this release returns.  If it is not zero the DXVK
+         * device SURVIVES this teardown -- its worker threads keep running
+         * while the bridge is unpublished below and the runtime frees
+         * hRTDevice, which is precisely the shape of the use-after-free that
+         * page heap caught in the bridge's destroy path.  Every DestroyDevice
+         * so far reported "device did not go idle", so this is the fact worth
+         * knowing. */
+        ULONG remaining = ID3D11Device1_Release(p->pDev1);
+        if (remaining != 0)
+            TR_LOG("DestroyDevice: DXVK device SURVIVED release, refs=%lu "
+                   "(worker threads still live)", (unsigned long)remaining);
+        else
+            TR_LOG("DestroyDevice: DXVK device destroyed (refs=0)");
+        p->pDev1 = NULL;
+    }
+    /* Honeykrisp has now finished tearing down through a LIVE provider, so its
+     * BOs, syncobjs and -- critically -- its GPU VA reservation are actually
+     * released.  Only now retire the bridge. */
+    tritonBridgeUnpublish(p);
     /* The runtime owns the TRITON_DEVICE memory (allocated via
      * pfnCalcPrivateDeviceSize); just clear the back-pointer. */
     p->pAdapter = NULL;
@@ -833,6 +917,23 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
         return E_FAIL;
     }
 
+    /* KIF probe, EARLY mode: measures the runtime kernel-callback surface
+     * before DXVK/Honeykrisp initialize in this process, while the GPU-VA
+     * space is still unreserved.  File-gated to a named test image
+     * (kif-probe-early.on); a plain desktop process never enters.  See
+     * compat/tritonKif.h. */
+    tritonKifMaybeProbeEarly(p);
+
+    /* Publish this device's runtime callback table + runtime device handle on
+     * the in-process bridge BEFORE the DXVK factory nests vkCreateDevice.
+     * Honeykrisp retrieves it from current-thread TLS when creation stays on
+     * this thread, or from the sole reserved process entry when DXVK uses a
+     * factory worker. Publishing is inert
+     * until a bridge-consuming Honeykrisp asks for it: it only stores two
+     * pointers and never invokes a callback.  See compat/aurora_gpu_bridge.h.
+     */
+    tritonBridgeBeginHandoff(p);
+
     /* Statically-linked internal factory.  Returns the base
      * ID3D11Device + ID3D11DeviceContext; QI down to the Tier 1 forms
      * Triton works with. */
@@ -845,6 +946,7 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
         &raw_dev, &p->FeatureLevel, &raw_ctx);
     if (FAILED(hr) || !raw_dev || !raw_ctx) {
         TR_LOG("CreateDevice: npt_d3d11_create_device_internal failed 0x%08lx", hr);
+        tritonBridgeUnpublish(p);
         if (raw_dev) ID3D11Device_Release(raw_dev);
         if (raw_ctx) ID3D11DeviceContext_Release(raw_ctx);
         return FAILED(hr) ? hr : E_FAIL;
@@ -854,6 +956,7 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     ID3D11Device_Release(raw_dev);
     if (FAILED(hr) || !p->pDev1) {
         TR_LOG("CreateDevice: QI ID3D11Device1 failed 0x%08lx", hr);
+        tritonBridgeUnpublish(p);
         ID3D11DeviceContext_Release(raw_ctx);
         return FAILED(hr) ? hr : E_NOINTERFACE;
     }
@@ -862,6 +965,7 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     ID3D11DeviceContext_Release(raw_ctx);
     if (FAILED(hr) || !p->pCtx1) {
         TR_LOG("CreateDevice: QI ID3D11DeviceContext1 failed 0x%08lx", hr);
+        tritonBridgeUnpublish(p);
         ID3D11Device1_Release(p->pDev1); p->pDev1 = NULL;
         return FAILED(hr) ? hr : E_NOINTERFACE;
     }
@@ -901,6 +1005,12 @@ static HRESULT APIENTRY tritonCreateDevice(D3D10DDI_HADAPTER hAdapter,
     InitializeCriticalSection(&p->presentLock);
     InitializeCriticalSection(&p->kmCtxLock);
     p->presentLockInit = TRUE;
+
+    /* Device fully constructed: promote the thread-local handoff to a live
+     * process-wide registry entry (for the single-active fallback) and clear
+     * the handoff.  Registering only here keeps a failed create leak-free --
+     * a partial device is freed with no DestroyDevice. */
+    tritonBridgeCommit(p);
     return S_OK;
 }
 
@@ -927,6 +1037,22 @@ static HRESULT APIENTRY tritonGetSupportedVersions(D3D10DDI_HADAPTER hAdapter,
 {
     (void)hAdapter;
     static const UINT64 kSupportedVersions[] = {
+        /* EXPERIMENT (0.1.357): offer the WDDM2.0 device DDI first.
+         * Capping at D3D11.1 was chosen to dodge a WDDM2.x depth-stencil MSAA
+         * consistency rule, on the stated assumption that "D3D11.1 still
+         * provides the flip-model present DWM needs".  Hardware refutes that
+         * assumption: on the D3D11.1 device DDI (measured Interface=0x000b000f)
+         * DXGI never offers a flip-model composition target at all -- every
+         * swapchain back buffer arrives with pPrimaryDesc == NULL
+         * (create probe primary_desc=0 x64 vs =1 x20, i.e. the legacy
+         * "3 back buffers + 1 separate primary + SetDisplayMode" blt shape),
+         * pfnRotateResourceIdentities was never called once, DWM tore the
+         * target down ~0.75x/s forever without presenting, and dxgkrnl held
+         * the source hidden (SetVidPnSourceVisibility on x1 / off x176).
+         * If the MSAA rule now rejects device creation we will see it
+         * immediately as "CreateDevice: npt_... failed" / no Neptune device,
+         * and this entry comes straight back out. */
+        D3DWDDM2_0_DDI_SUPPORTED,
         D3D11_1_DDI_SUPPORTED,
         D3D11_0_DDI_SUPPORTED,
         /* Top out at the D3D11.1 device DDI.  At the WDDM2.x device interface
@@ -1019,6 +1145,16 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
          * mask and the runtime rejects the adapter (falling back to WARP).
          * The host backend satisfies 10.x as a subset of its 11.x support,
          * so report the contiguous range. */
+        /* 11_1 is the target and is advertised here deliberately.
+         *
+         * KNOWN GAP (0.1.440): the backend currently reports
+         * "D3D11InternalCreateDevice: Maximum supported feature level:
+         * D3D_FEATURE_LEVEL_11_0" at every device creation, so an 11_1 request
+         * is accepted and answered with an 11_0 device.  Measured consequence:
+         * DWM created and destroyed a device 117 times in one boot
+         * (TEARDOWN device=117/117/0) without ever allocating a resource.
+         * The fix is to make 11_1 REAL in the backend (the Vulkan features
+         * DXVK requires for 11_1), not to downgrade this cap. */
         pCaps->Caps =
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
@@ -1026,6 +1162,44 @@ static HRESULT APIENTRY tritonGetCaps(D3D10DDI_HADAPTER hAdapter,
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_11_1);
         break;
     }
+#if D3D11DDI_MINOR_HEADER_VERSION >= 10
+    case D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE: {
+        /* Zero-filling this said "not UMA", which is simply false for this
+         * part and contradicts what the KMD tells VidMm about the same memory:
+         * AppleAgxWddmCaps.c reports the aperture segment as UMA system memory
+         * ("There is no VRAM on this part ... the same physical pages are
+         * visible to both the CPU and the GPU") with Flags.CacheCoherent = 0.
+         * Report exactly that pair so both halves of the driver agree. */
+        if (pArgs->DataSize >= sizeof(D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS)) {
+            D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS *pCaps =
+                (D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS *)pArgs->pData;
+            pCaps->UMA = TRUE;
+            pCaps->CacheCoherent = FALSE;
+        }
+        break;
+    }
+    case D3DWDDM2_0DDICAPS_GPUVA_CAPS: {
+        /* MANDATORY at the WDDM2.0 device interface.  Leaving this zero (the
+         * old default-branch behaviour) tells the runtime this driver has no
+         * GPU virtual addressing, and the runtime then rejects the device
+         * during finalization -- measured 0.1.365/0.1.366/0.1.368: the runtime
+         * negotiated Interface=0x000b0020, CreateDevice succeeded, GetCaps 137
+         * then 153 were the last two calls, and the device was destroyed
+         * immediately with no resource ever created and SetDisplayMode never
+         * called (9-16 devices per boot).  153 IS GPUVA_CAPS.
+         *
+         * AGX addresses through the UAT, whose input address size is
+         * AGXW_VA_BITS (39) -- see drivers/AppleAgxWddm/core/agxw_contract.h,
+         * which is the same number the KMD builds its page tables from, so the
+         * two halves of the driver agree. */
+        if (pArgs->DataSize >= sizeof(D3DWDDM2_0DDI_GPUVA_CAPS_DATA)) {
+            D3DWDDM2_0DDI_GPUVA_CAPS_DATA *pCaps =
+                (D3DWDDM2_0DDI_GPUVA_CAPS_DATA *)pArgs->pData;
+            pCaps->MaxGPUVirtualAddressBitsPerResource = 39u;
+        }
+        break;
+    }
+#endif
     default:
         /* Unhandled cap types keep the zero-filled pData set above, i.e.
          * "feature off". That covers the WDDM-tier caps an app may query on

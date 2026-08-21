@@ -85,12 +85,21 @@ static inline void npt_relax_sleep_us(unsigned us)
     Sleep(us / 1000u);
 }
 
-/* Diagnostic logging.  Upstream routes this through Neptune's logger; Aurora
- * emits to the debugger, which is where a UMD's output is actually visible --
- * a UMD runs inside the application's process and has no console of its own. */
+#ifndef AGX_GPU_DIAG
+#define AGX_GPU_DIAG 0
+#endif
+
+/* Diagnostic logging. Level 2 is an explicit forensic build. Production and
+ * count-only builds do not even evaluate the arguments, so logging cannot add
+ * formatting, debugger, environment, or filesystem work to a DDI path. */
 void AuroraUmdLogImpl(const char *fmt, ...);
+#if AGX_GPU_DIAG >= 2
 #define npt_log(fmt, ...)   AuroraUmdLogImpl("aurora-umd: " fmt "\n", ##__VA_ARGS__)
 #define npt_debug(fmt, ...) AuroraUmdLogImpl("aurora-umd: " fmt "\n", ##__VA_ARGS__)
+#else
+#define npt_log(...) ((void)0)
+#define npt_debug(...) ((void)0)
+#endif
 
 /* Deliberately absent, and this is the substitution:
  *

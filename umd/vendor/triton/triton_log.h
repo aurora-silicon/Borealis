@@ -15,10 +15,15 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef AGX_GPU_DIAG
+#define AGX_GPU_DIAG 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+#if AGX_GPU_DIAG >= 2
 static inline void triton_log_raw(const char *line)
 {
     OutputDebugStringA(line);
@@ -56,10 +61,16 @@ static inline void triton_log_raw(const char *line)
     }
 }
 
+/* Tag every line with the process id.  triton.log is APPENDED TO BY EVERY
+ * PROCESS that loads this UMD -- dwm.exe, LogonUI.exe, explorer, and any test
+ * -- so an untagged count silently mixes them and attributes one process's
+ * behaviour to another. */
 #define TR_LOG(fmt, ...) do {                                         \
         char _trbuf[512];                                             \
         _snprintf_s(_trbuf, sizeof(_trbuf), _TRUNCATE,                \
-                    "Triton: " fmt "\n", ##__VA_ARGS__);              \
+                    "Triton[%lu]: " fmt "\n",                         \
+                    (unsigned long)GetCurrentProcessId(),             \
+                    ##__VA_ARGS__);                                   \
         triton_log_raw(_trbuf);                                       \
     } while (0)
 
@@ -68,6 +79,14 @@ static inline void triton_log_raw(const char *line)
         if (InterlockedExchange(&_seen, 1) == 0)                      \
             TR_LOG("STUB %s", (name));                                \
     } while (0)
+#else
+/* Production UMDs must not format a line, query an environment variable,
+ * enter the debugger channel, or open a file from a DDI hot path.  Keep the
+ * call sites available to a level-2 forensic build while compiling them to
+ * literally no code at levels 0 and 1. */
+#define TR_LOG(...) ((void)0)
+#define TR_STUB(...) ((void)0)
+#endif
 
 #ifdef __cplusplus
 }

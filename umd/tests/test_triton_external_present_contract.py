@@ -36,9 +36,20 @@ HK_LOCAL_IMPORT = (
     ROOT
     / "gpu/honeykrisp-port/patches/0050-import-borrowed-local-D3DKMT-allocation.patch"
 ).read_text(encoding="utf-8")
+HK_RUNTIME_RESOURCE = (
+    ROOT / "gpu/honeykrisp-port/bridge/hk_runtime_resource.bridge.diff"
+).read_text(encoding="utf-8")
 
 
 class ExternalPresentContract(unittest.TestCase):
+    def test_shared_resource_ownership_is_flushed_not_rejected(self) -> None:
+        start = DXGI.index("tritonDxgiResolveSharedResource(")
+        end = DXGI.index("\nstatic HRESULT APIENTRY", start + 1)
+        resolve = DXGI[start:end]
+        self.assertIn("ID3D11DeviceContext1_Flush(pD->pCtx1);", resolve)
+        self.assertIn("return S_OK;", resolve)
+        self.assertNotIn("DXGI_ERROR_UNSUPPORTED", resolve)
+
     def test_one_allocation_is_shared_and_imported(self) -> None:
         for token in (
             "pfnAllocateCb(",
@@ -71,6 +82,112 @@ class ExternalPresentContract(unittest.TestCase):
         self.assertNotIn("tritonShareKmObject(allocate.hKMResource", create)
         self.assertNotIn("OpenSharedResource", create)
 
+    def test_direct_scanout_uses_one_runtime_allocation_and_borrowed_import(self) -> None:
+        direct_allocate = RESOURCE[
+            RESOURCE.index("/* Create the one legal direct-scanout resource shape") :
+            RESOURCE.index("tritonRunDirectScanoutProbe(")
+        ]
+        create = RESOURCE[
+            RESOURCE.index("tritonCreateAliasedTexture2D(") :
+            RESOURCE.index("tritonBuildInitData(")
+        ]
+        for token in (
+            "resource_private.allocation_count = 1u",
+            "AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SHAREABLE |",
+            "AGXW_ALLOC_DIRECT_SCANOUT",
+            "info.Flags.Primary = 1u",
+            "allocate.hResource = hRTResource.handle",
+            "allocate.NumAllocations = 1u",
+            "info.hAllocation == 0u",
+            "0.1.651",
+            "STATUS_FATAL_MEMORY_EXHAUSTION",
+        ):
+            self.assertIn(token, direct_allocate)
+        self.assertEqual(direct_allocate.count("pfnAllocateCb("), 1)
+        for forbidden in (
+            "AGXW_ALLOC_SCANOUT_DONOR",
+            "AGXW_ALLOC_ADOPT_EXISTING",
+            "AGXW_ALLOC_PITCH_ALIGN128",
+            "AcquireSRWLockExclusive",
+        ):
+            self.assertNotIn(forbidden, direct_allocate)
+
+        allocate = create.index("tritonAllocateDirectScanout(")
+        imported = create.index("tritonOpenLocalAllocationTexture(", allocate)
+        measured = create.index("tritonMeasureTextureObject(", imported)
+        published = create.index("resource->IsLinearScanout = TRUE;", measured)
+        returned = create.index("return S_OK;", published)
+        ordinary_bridge = create.index("tritonBridgeBeginResource(", returned)
+        self.assertLess(allocate, imported)
+        self.assertLess(imported, measured)
+        self.assertLess(measured, published)
+        self.assertLess(published, returned)
+        self.assertLess(returned, ordinary_bridge)
+        self.assertIn("pD, &desc, native_allocation, &borrowed_resource", create)
+        self.assertIn("resource->hKMAllocation = native_allocation;", create)
+        self.assertIn("resource->OwnsKmResource = TRUE;", create)
+        self.assertIn("resource->DeallocateByRuntimeResource = TRUE;", create)
+        self.assertIn("external: DIRECT SCANOUT", create)
+        # The ordinary one-allocation bridge remains for non-scanout shared
+        # resources. It must not synthesize a hidden secondary allocation.
+        self.assertIn("0u, 0u, 0u, 0u, 0u);", create)
+        direct = create[allocate:returned]
+        self.assertNotIn("tritonBridgeBeginResource(", direct)
+        self.assertNotIn("bridge_secondary_enabled", direct)
+        self.assertNotIn(
+            "AGXW_ALLOC_PRIMARY | AGXW_ALLOC_SCANOUT_DONOR", direct
+        )
+
+    def test_scanout_classification_is_structural_not_process_specific(self) -> None:
+        create = RESOURCE[
+            RESOURCE.index("tritonCreateAliasedTexture2D(") :
+            RESOURCE.index("tritonBuildInitData(")
+        ]
+        for token in (
+            "tritonIsDirectScanoutCandidate",
+            "width != primary->ModeDesc.Width",
+            "height != primary->ModeDesc.Height",
+            "args->Format != primary->ModeDesc.Format",
+            "primary->VidPnSourceId == D3DDDI_ID_UNINITIALIZED",
+            "DXGI_DDI_MODE_ROTATION_IDENTITY",
+            "DXGI_DDI_MODE_SCALING_CENTERED",
+            "DXGI_DDI_MODE_SCANLINE_ORDER_PROGRESSIVE",
+            "D3D10_DDI_BIND_PRESENT | D3D10_DDI_BIND_RENDER_TARGET",
+            "linear_candidate = scanout_candidate",
+        ):
+            self.assertIn(token, RESOURCE)
+        # Executable gating is forbidden in the production scanout classifier.
+        # A separately double-gated disposable ABI probe may inspect its own
+        # image name elsewhere in this translation unit.
+        classifier = RESOURCE[
+            RESOURCE.index("tritonIsDirectScanoutCandidate(") :
+            RESOURCE.index("tritonIsAllocatePairProbeImage(")
+        ]
+        self.assertNotIn("GetModuleFileNameA(NULL", classifier)
+        self.assertNotIn('lstrcmpiA(base, "dwm.exe")', classifier)
+        self.assertNotIn('"dwm.exe"', RESOURCE)
+        direct = create[
+            create.index("if (linear_candidate) {") :
+            create.index("native_desc = desc;")
+        ]
+        self.assertIn("tritonAllocateDirectScanout(", direct)
+        self.assertNotIn("GetModuleFileNameA", direct)
+        self.assertNotIn("tritonIsAllocatePairProbeImage", direct)
+
+    def test_native_primary_keeps_bridge_rounded_allocation_size(self) -> None:
+        """The legacy layout probe must not overwrite the bridge plan size."""
+        create = RESOURCE[
+            RESOURCE.index("tritonCreateAliasedTexture2D(") :
+            RESOURCE.index("tritonBuildInitData(")
+        ]
+        native = create.index("if (native_owned)")
+        legacy = create.index("if (linear_candidate && !linear_scanout)", native)
+        fallback_allocate = create.index(
+            "hr = pD->KTCallbacks.pfnAllocateCb", legacy
+        )
+        self.assertLess(native, legacy)
+        self.assertLess(legacy, fallback_allocate)
+
     def test_present_fallback_copies_completed_pixels(self) -> None:
         for token in (
             "UsesCpuPresentCopy",
@@ -78,7 +195,7 @@ class ExternalPresentContract(unittest.TestCase):
             "D3D11_USAGE_STAGING",
             "D3D11_CPU_ACCESS_READ",
             "PresentAllocationSize",
-            "Primaries use the synchronized linear shadow model",
+            "Non-primaries only: the CPU-present-copy shadow model",
         ):
             self.assertIn(token, RESOURCE + TRITON)
         self.assertNotIn("if (!presentable)\n            goto fail;", RESOURCE)
@@ -105,45 +222,53 @@ class ExternalPresentContract(unittest.TestCase):
             RESOURCE.index("tritonCreateAliasedTexture2D(") :
             RESOURCE.index("tritonBuildInitData(")
         ]
-        allocate = create.index("pD->KTCallbacks.pfnAllocateCb(")
+        allocate = create.index("tritonAllocateDirectScanout(")
         for token in (
             "primary = args->pPrimaryDesc != NULL &&",
             "(args->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u;",
             "presentable = primary;",
-            "info.Flags.Primary = primary ? 1u : 0u;",
-            "info.VidPnSourceId = args->pPrimaryDesc->VidPnSourceId;",
             "args->pPrimaryDesc->DriverFlags = 0u;",
             "TRITON_D3D11_MISC_LINEAR_EXPORT",
-            "linear_layout.offset == 0u",
-            "linear_layout.rowPitch == scanout_row_bytes",
-            "linear_layout.size >= scanout_used_bytes",
         ):
             self.assertIn(token, create)
             self.assertLess(create.index(token), allocate)
         self.assertIn(
             'gdpa(vk_device, "vkGetImageSubresourceLayout")', RESOURCE
         )
+        imported = create.index("tritonOpenLocalAllocationTexture(", allocate)
+        measured = create.index("tritonMeasureTextureObject(", imported)
+        layout = create.index("linear_layout.offset != 0u", measured)
+        published = create.index("resource->IsLinearScanout = TRUE;", layout)
+        self.assertLess(allocate, imported)
+        self.assertLess(imported, measured)
+        self.assertLess(measured, layout)
+        self.assertLess(layout, published)
         self.assertGreater(
-            create.index("resource->IsLinearScanout = TRUE;"), allocate
+            create.index("resource->DeallocateByRuntimeResource = TRUE;"), published
         )
-        # Scanout-donor adoption: the REAL DXVK texture is created and
-        # measured BEFORE pfnAllocateCb, the allocation carries
-        # AGXW_ALLOC_ADOPT_EXISTING, and a refused adoption fails the create
-        # rather than falling back to the dead CPU-copy primary.
-        for token in (
-            "tritonMeasureTextureObject(",
-            "pD, scanout_texture, &allocation_size, &linear_layout",
-            "(linear_scanout ? AGXW_ALLOC_ADOPT_EXISTING : 0u)",
-        ):
-            self.assertIn(token, create)
-            self.assertLess(create.index(token), allocate)
-        self.assertGreater(
-            create.index("resource->UsesAdoptedScanout = TRUE;"), allocate
-        )
-        self.assertIn("adopt scanout REFUSED", create)
+        self.assertIn("linear_layout.rowPitch != scanout_row_bytes", create)
+        self.assertIn("linear_layout.size < scanout_used_bytes", create)
+        self.assertIn("resource->hKMAllocation = native_allocation;", create)
+        self.assertIn("direct scanout REFUSED", create)
         self.assertIn("if (linear_scanout) {", create)
         self.assertIn("if (!primary) {", create)
         self.assertIn("hr = DXGI_ERROR_UNSUPPORTED;", create)
+        # FAIL CLOSED: once the direct allocation exists, a bad borrowed
+        # import or layout releases the borrowed texture, retires the runtime
+        # resource, and returns before the ordinary bridge can observe it.
+        reject = create.index("external: DIRECT import/layout REFUSED")
+        cleanup = create.index("tritonDeallocateRuntimeResource(", reject)
+        reject_return = create.index("return FAILED(hr) ? hr", cleanup)
+        ordinary_bridge = create.index("tritonBridgeBeginResource(")
+        self.assertLess(reject, cleanup)
+        self.assertLess(cleanup, reject_return)
+        self.assertLess(reject_return, ordinary_bridge)
+        # The old primary-shaped CPU-fallback entry is now unreachable and
+        # must deallocate-and-refuse instead of joining the fallback block.
+        dead_primary = create.index(
+            "Unreachable: a non-adoptable primary already failed the create")
+        self.assertLess(create.index("goto fail;", dead_primary),
+                        create.index("D3D11_USAGE_STAGING"))
         self.assertIn("SetDisplayModeCb begin allocation=", DXGI)
         self.assertIn("SetDisplayModeCb end allocation=", DXGI)
         self.assertIn(
@@ -152,27 +277,54 @@ class ExternalPresentContract(unittest.TestCase):
             create,
         )
 
-    def test_direct_scanout_fails_closed_without_gpu_completion(self) -> None:
+    def test_direct_scanout_flushes_without_user_mode_fence_stall(self) -> None:
         for token in (
-            "tritonPresentEnsureFenceLocked",
+            "tritonPresentFlushDirect",
+            "if (src->IsLinearScanout)",
+            "ID3D11DeviceContext1_Flush(pD->pCtx1)",
+            "return DXGI_ERROR_UNSUPPORTED;",
+            "display worker defers that exact allocation",
+        ):
+            self.assertIn(token, DXGI)
+        direct = DXGI[
+            DXGI.index("tritonPresentFlushDirect(") :
+            DXGI.index("/* Redirected surfaces")
+        ]
+        for forbidden in (
             "ID3D11Device5_CreateFence",
             "ID3D11DeviceContext4_Signal",
             "ID3D11Fence_SetEventOnCompletion",
-            "tritonPresentFlushAndWait",
-            "if (src->IsLinearScanout)",
-            "return DXGI_ERROR_UNSUPPORTED;",
-            "hr = DXGI_ERROR_DEVICE_HUNG;",
+            "DXGI_ERROR_DEVICE_HUNG",
+        ):
+            self.assertNotIn(forbidden, direct)
+        submit = DXGI[
+            DXGI.index("tritonSubmitPresent(") :
+            DXGI.index("tritonDxgiPresent(")
+        ]
+        self.assertLess(
+            submit.index("tritonPresentFlushDirect"),
+            submit.index("hr = pD->pfnPresentCb"),
+        )
+        self.assertIn("BOOL                   IsLinearScanout;", TRITON)
+
+    def test_redirected_present_waits_for_render_completion(self) -> None:
+        for token in (
+            "ID3D11Device5_CreateFence",
+            "ID3D11DeviceContext4_Signal",
+            "ID3D11Fence_SetEventOnCompletion",
+            "present-fence: redirected-surface completion gate ready",
+            "same-queue Present or a GPU-to-GPU fence dependency",
         ):
             self.assertIn(token, DXGI)
         submit = DXGI[
             DXGI.index("tritonSubmitPresent(") :
             DXGI.index("tritonDxgiPresent(")
         ]
+        redirected = submit[submit.index("} else {") :]
         self.assertLess(
-            submit.index("tritonPresentFlushAndWait"),
-            submit.index("hr = pD->pfnPresentCb"),
+            redirected.index("hr = tritonPresentFlushAndWait(pD)"),
+            redirected.index("hr = pD->pfnPresentCb"),
         )
-        self.assertIn("BOOL                   IsLinearScanout;", TRITON)
 
     def test_dxvk_private_flag_is_stripped_and_forces_linear_tiling(self) -> None:
         for token in (
@@ -202,6 +354,13 @@ class ExternalPresentContract(unittest.TestCase):
             "uint32_t linear_stride_B = aurora_stride_B",
         ):
             self.assertIn(token, HK_SCANOUT_STRIDE)
+        for token in (
+            "aurora_runtime_resource && dedicated_info != NULL",
+            "dedicated_image->aurora_tight_linear",
+            "AGX_BO_SCANOUT_DONOR",
+            "~(uint32_t)AGX_BO_WRITEBACK",
+        ):
+            self.assertIn(token, HK_RUNTIME_RESOURCE)
 
     def test_owner_and_consumer_lifetimes_are_distinct(self) -> None:
         self.assertIn("BOOL                   OwnsKmResource;", TRITON)
@@ -212,20 +371,10 @@ class ExternalPresentContract(unittest.TestCase):
             RESOURCE.index("tritonDestroyResource(") :
             RESOURCE.index("tritonOpenResource(")
         ]
-        # ADOPTED scanout resources deallocate the runtime allocation (the
-        # adopter) BEFORE releasing the DXVK donor texture: the KMD severs the
-        # pairing if the donor dies first.  Every other resource keeps the
-        # original texture-first order because a borrowed local import's DXVK
-        # texture references the runtime allocation it wraps.
-        self.assertIn("r->UsesAdoptedScanout && r->OwnsKmResource", destroy)
-        self.assertLess(
-            destroy.index("r->UsesAdoptedScanout && r->OwnsKmResource"),
-            destroy.index("tritonDeallocateRuntimeResource"),
-        )
-        self.assertLess(
-            destroy.index("tritonDeallocateRuntimeResource"),
-            destroy.index("ID3D11Texture2D_Release"),
-        )
+        # Honeykrisp's token is borrowed: releasing the texture drops only the
+        # token. The outer runtime resource then retires the one allocation.
+        self.assertIn("r->hAllocationRTResource", destroy)
+        self.assertIn("r->DeallocateByRuntimeResource ? 0u : r->hKMAllocation", destroy)
         self.assertLess(
             destroy.index("ID3D11Texture2D_Release"),
             destroy.index("ID3D11Resource_Release"),
@@ -234,6 +383,37 @@ class ExternalPresentContract(unittest.TestCase):
             destroy.index("ID3D11Resource_Release"),
             destroy.rindex("tritonDeallocateRuntimeResource"),
         )
+        self.assertIn("pD, owner,", destroy)
+        self.assertIn("r->DeallocateByRuntimeResource ? 0u", destroy)
+
+    def test_native_bridge_resource_has_one_authoritative_runtime_owner(self) -> None:
+        create = RESOURCE[
+            RESOURCE.index("tritonCreateAliasedTexture2D(") :
+            RESOURCE.index("tritonBuildInitData(")
+        ]
+        ordinary = create[
+            create.index("} else {", create.index("if (scanout_candidate)")) :
+            create.index("return S_OK;", create.index("if (scanout_candidate)"))
+        ]
+        for token in (
+            "resource->hAllocationRTResource = hRTResource;",
+            "resource->OwnsKmResource = TRUE;",
+            "resource->DeallocateByRuntimeResource = TRUE;",
+            "Honeykrisp owns only the bridge token",
+        ):
+            self.assertIn(token, ordinary)
+        self.assertNotIn("resource->OwnsKmResource = FALSE;", ordinary)
+
+        rejected = create[
+            create.index("external: NATIVE resource REJECTED") :
+            create.index("if (scanout_candidate) {", create.index(
+                "external: NATIVE resource REJECTED"))
+        ]
+        self.assertLess(
+            rejected.index("ID3D11Texture2D_Release"),
+            rejected.index("tritonDeallocateRuntimeResource"),
+        )
+        self.assertIn("pD, hRTResource.handle, 0u", rejected)
 
     def test_resource_and_allocation_handle_domains_do_not_mix(self) -> None:
         self.assertIn("resource->hKMResource = allocate.hKMResource;", RESOURCE)
@@ -271,6 +451,23 @@ class ExternalPresentContract(unittest.TestCase):
         ):
             self.assertIn(token, HK_LOCAL_IMPORT)
 
+    def test_runtime_device_open_uses_the_already_open_allocation(self) -> None:
+        opened = RESOURCE[
+            RESOURCE.index("tritonOpenResource(") :
+            RESOURCE.index("tritonResourceMap(")
+        ]
+        self.assertIn("tritonBridgeRuntimeDeviceRequested()", opened)
+        self.assertIn("open via runtime allocation", opened)
+        self.assertIn("fallback NT share", opened)
+        runtime_branch = opened[
+            opened.index("if (tritonBridgeRuntimeDeviceRequested())") :
+            opened.index("} else {")
+        ]
+        self.assertLess(
+            runtime_branch.index("tritonOpenLocalAllocationTexture"),
+            runtime_branch.index("tritonOpenNtShareTexture"),
+        )
+
     def test_present_context_is_vm_only(self) -> None:
         for token in (
             "pfnCreateContextVirtualCb",
@@ -286,7 +483,7 @@ class ExternalPresentContract(unittest.TestCase):
         for token in (
             "AGXW_CONTEXT_PRIVATE_FLAG_VA_INTERLOCK",
             "AgxwGetAllocationPagingPlan(",
-            "source_plan.shareable != 0u",
+            "source_plan.shareable == 0u",
             "return STATUS_SUCCESS;",
         ):
             self.assertIn(token, RENDER)
@@ -303,7 +500,9 @@ class ExternalPresentContract(unittest.TestCase):
         self.assertIn("!valid_paging", submit)
         self.assertIn("!valid_present", submit)
         self.assertIn("pSubmitCommand->Flags.RedirectedPresent", submit)
-        self.assertNotIn("DXGK_INTERRUPT_DMA_FAULTED", COMPLETION)
+        self.assertNotIn(
+            "data.InterruptType = DXGK_INTERRUPT_DMA_FAULTED", COMPLETION
+        )
 
 
 if __name__ == "__main__":

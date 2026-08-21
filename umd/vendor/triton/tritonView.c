@@ -109,6 +109,373 @@ tritonResourceRecreateViews(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
     return worst;
 }
 
+enum {
+    TRITON_SRV_STAGE_VS = 0,
+    TRITON_SRV_STAGE_PS,
+    TRITON_SRV_STAGE_GS,
+    TRITON_SRV_STAGE_HS,
+    TRITON_SRV_STAGE_DS,
+    TRITON_SRV_STAGE_CS,
+    TRITON_SRV_STAGE_COUNT
+};
+
+static void
+tritonGetStageSrvs(PTRITON_DEVICE pD, UINT stage,
+                   ID3D11ShaderResourceView **views)
+{
+    const UINT count = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+
+    switch (stage) {
+    case TRITON_SRV_STAGE_VS:
+        ID3D11DeviceContext1_VSGetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_PS:
+        ID3D11DeviceContext1_PSGetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_GS:
+        ID3D11DeviceContext1_GSGetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_HS:
+        ID3D11DeviceContext1_HSGetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_DS:
+        ID3D11DeviceContext1_DSGetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_CS:
+        ID3D11DeviceContext1_CSGetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    }
+}
+
+static void
+tritonSetStageSrvs(PTRITON_DEVICE pD, UINT stage,
+                   ID3D11ShaderResourceView *const *views)
+{
+    const UINT count = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+
+    switch (stage) {
+    case TRITON_SRV_STAGE_VS:
+        ID3D11DeviceContext1_VSSetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_PS:
+        ID3D11DeviceContext1_PSSetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_GS:
+        ID3D11DeviceContext1_GSSetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_HS:
+        ID3D11DeviceContext1_HSSetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_DS:
+        ID3D11DeviceContext1_DSSetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    case TRITON_SRV_STAGE_CS:
+        ID3D11DeviceContext1_CSSetShaderResources(pD->pCtx1, 0, count, views);
+        break;
+    }
+}
+
+static PTRITON_RTVIEW
+tritonFindRotatedRtv(const DXGI_DDI_HRESOURCE *resources, UINT count,
+                     ID3D11RenderTargetView *view)
+{
+    UINT i;
+
+    if (view == NULL)
+        return NULL;
+    for (i = 0; i < count; ++i) {
+        PTRITON_RESOURCE r =
+            (PTRITON_RESOURCE)(uintptr_t)resources[i];
+        TRITON_VIEWLINK *link;
+
+        for (link = r->pViewList; link != NULL; link = link->pNext) {
+            if (link->kind == TRITON_VIEW_RTV) {
+                PTRITON_RTVIEW candidate =
+                    CONTAINING_RECORD(link, TRITON_RTVIEW, link);
+                if (candidate->pRTV == view)
+                    return candidate;
+            }
+        }
+    }
+    return NULL;
+}
+
+static PTRITON_SRVIEW
+tritonFindRotatedSrv(const DXGI_DDI_HRESOURCE *resources, UINT count,
+                     ID3D11ShaderResourceView *view)
+{
+    UINT i;
+
+    if (view == NULL)
+        return NULL;
+    for (i = 0; i < count; ++i) {
+        PTRITON_RESOURCE r =
+            (PTRITON_RESOURCE)(uintptr_t)resources[i];
+        TRITON_VIEWLINK *link;
+
+        for (link = r->pViewList; link != NULL; link = link->pNext) {
+            if (link->kind == TRITON_VIEW_SRV) {
+                PTRITON_SRVIEW candidate =
+                    CONTAINING_RECORD(link, TRITON_SRVIEW, link);
+                if (candidate->pSRV == view)
+                    return candidate;
+            }
+        }
+    }
+    return NULL;
+}
+
+static PTRITON_DSVIEW
+tritonFindRotatedDsv(const DXGI_DDI_HRESOURCE *resources, UINT count,
+                     ID3D11DepthStencilView *view)
+{
+    UINT i;
+
+    if (view == NULL)
+        return NULL;
+    for (i = 0; i < count; ++i) {
+        PTRITON_RESOURCE r =
+            (PTRITON_RESOURCE)(uintptr_t)resources[i];
+        TRITON_VIEWLINK *link;
+
+        for (link = r->pViewList; link != NULL; link = link->pNext) {
+            if (link->kind == TRITON_VIEW_DSV) {
+                PTRITON_DSVIEW candidate =
+                    CONTAINING_RECORD(link, TRITON_DSVIEW, link);
+                if (candidate->pDSV == view)
+                    return candidate;
+            }
+        }
+    }
+    return NULL;
+}
+
+static PTRITON_UAVIEW
+tritonFindRotatedUav(const DXGI_DDI_HRESOURCE *resources, UINT count,
+                     ID3D11UnorderedAccessView *view)
+{
+    UINT i;
+
+    if (view == NULL)
+        return NULL;
+    for (i = 0; i < count; ++i) {
+        PTRITON_RESOURCE r =
+            (PTRITON_RESOURCE)(uintptr_t)resources[i];
+        TRITON_VIEWLINK *link;
+
+        for (link = r->pViewList; link != NULL; link = link->pNext) {
+            if (link->kind == TRITON_VIEW_UAV) {
+                PTRITON_UAVIEW candidate =
+                    CONTAINING_RECORD(link, TRITON_UAVIEW, link);
+                if (candidate->pUAV == view)
+                    return candidate;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* DXGI rotates the backing identity while DDI resource and view handles stay
+ * fixed. The host immediate context retains its own references to bound COM
+ * views, so replacing only each wrapper's view leaves rendering aimed at the
+ * pre-rotation resource. Snapshot the live view bindings, recreate the views,
+ * and reapply only stages that referenced a rotated resource. */
+HRESULT
+tritonRotateResourceViews(PTRITON_DEVICE pD,
+                          const DXGI_DDI_HRESOURCE *resources,
+                          UINT resourceCount)
+{
+    ID3D11RenderTargetView *oldRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11RenderTargetView *newRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    PTRITON_RTVIEW rtvMap[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView *oldDsv = NULL;
+    ID3D11DepthStencilView *newDsv = NULL;
+    PTRITON_DSVIEW dsvMap = NULL;
+    ID3D11UnorderedAccessView *oldOmUavs[D3D11_1_UAV_SLOT_COUNT] = {};
+    ID3D11UnorderedAccessView *newOmUavs[D3D11_1_UAV_SLOT_COUNT] = {};
+    PTRITON_UAVIEW omUavMap[D3D11_1_UAV_SLOT_COUNT] = {};
+    ID3D11UnorderedAccessView *oldCsUavs[D3D11_1_UAV_SLOT_COUNT] = {};
+    ID3D11UnorderedAccessView *newCsUavs[D3D11_1_UAV_SLOT_COUNT] = {};
+    PTRITON_UAVIEW csUavMap[D3D11_1_UAV_SLOT_COUNT] = {};
+    ID3D11ShaderResourceView
+        *oldSrvs[TRITON_SRV_STAGE_COUNT]
+                 [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    ID3D11ShaderResourceView
+        *newSrvs[TRITON_SRV_STAGE_COUNT]
+                 [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    PTRITON_SRVIEW
+        srvMap[TRITON_SRV_STAGE_COUNT]
+              [D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+    UINT keepCounts[D3D11_1_UAV_SLOT_COUNT];
+    BOOL hasKind[4] = {};
+    BOOL omChanged = FALSE;
+    BOOL csChanged = FALSE;
+    BOOL srvChanged[TRITON_SRV_STAGE_COUNT] = {};
+    UINT reboundRtvs = 0;
+    UINT reboundSrvs = 0;
+    UINT reboundDsvs = 0;
+    UINT reboundUavs = 0;
+    HRESULT worst = S_OK;
+    UINT i;
+    UINT stage;
+
+    if (pD == NULL || pD->pCtx1 == NULL || resources == NULL)
+        return E_INVALIDARG;
+
+    for (i = 0; i < resourceCount; ++i) {
+        PTRITON_RESOURCE r =
+            (PTRITON_RESOURCE)(uintptr_t)resources[i];
+        TRITON_VIEWLINK *link;
+
+        if (r == NULL)
+            return E_INVALIDARG;
+        for (link = r->pViewList; link != NULL; link = link->pNext)
+            hasKind[(UINT)link->kind] = TRUE;
+    }
+
+    if (hasKind[TRITON_VIEW_RTV] || hasKind[TRITON_VIEW_DSV] ||
+        hasKind[TRITON_VIEW_UAV]) {
+        ID3D11DeviceContext1_OMGetRenderTargetsAndUnorderedAccessViews(
+            pD->pCtx1, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs,
+            &oldDsv, 0, D3D11_1_UAV_SLOT_COUNT, oldOmUavs);
+        memcpy(newRtvs, oldRtvs, sizeof(newRtvs));
+        memcpy(newOmUavs, oldOmUavs, sizeof(newOmUavs));
+        newDsv = oldDsv;
+        for (i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+            rtvMap[i] = tritonFindRotatedRtv(
+                resources, resourceCount, oldRtvs[i]);
+        dsvMap = tritonFindRotatedDsv(resources, resourceCount, oldDsv);
+        for (i = 0; i < D3D11_1_UAV_SLOT_COUNT; ++i)
+            omUavMap[i] = tritonFindRotatedUav(
+                resources, resourceCount, oldOmUavs[i]);
+    }
+    if (hasKind[TRITON_VIEW_UAV]) {
+        ID3D11DeviceContext1_CSGetUnorderedAccessViews(
+            pD->pCtx1, 0, D3D11_1_UAV_SLOT_COUNT, oldCsUavs);
+        memcpy(newCsUavs, oldCsUavs, sizeof(newCsUavs));
+        for (i = 0; i < D3D11_1_UAV_SLOT_COUNT; ++i)
+            csUavMap[i] = tritonFindRotatedUav(
+                resources, resourceCount, oldCsUavs[i]);
+    }
+    if (hasKind[TRITON_VIEW_SRV]) {
+        for (stage = 0; stage < TRITON_SRV_STAGE_COUNT; ++stage) {
+            tritonGetStageSrvs(pD, stage, oldSrvs[stage]);
+            memcpy(newSrvs[stage], oldSrvs[stage], sizeof(newSrvs[stage]));
+            for (i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i)
+                srvMap[stage][i] = tritonFindRotatedSrv(
+                    resources, resourceCount, oldSrvs[stage][i]);
+        }
+    }
+
+    for (i = 0; i < resourceCount; ++i) {
+        HRESULT hr = tritonResourceRecreateViews(
+            pD, (PTRITON_RESOURCE)(uintptr_t)resources[i]);
+        if (FAILED(hr))
+            worst = hr;
+    }
+
+    for (i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (rtvMap[i] != NULL) {
+            newRtvs[i] = rtvMap[i]->pRTV;
+            omChanged = TRUE;
+            ++reboundRtvs;
+        }
+    }
+    if (dsvMap != NULL) {
+        newDsv = dsvMap->pDSV;
+        omChanged = TRUE;
+        ++reboundDsvs;
+    }
+    for (i = 0; i < D3D11_1_UAV_SLOT_COUNT; ++i) {
+        keepCounts[i] = D3D11_KEEP_UNORDERED_ACCESS_VIEWS;
+        if (omUavMap[i] != NULL) {
+            newOmUavs[i] = omUavMap[i]->pUAV;
+            omChanged = TRUE;
+            ++reboundUavs;
+        }
+        if (csUavMap[i] != NULL) {
+            newCsUavs[i] = csUavMap[i]->pUAV;
+            csChanged = TRUE;
+            ++reboundUavs;
+        }
+    }
+    for (stage = 0; stage < TRITON_SRV_STAGE_COUNT; ++stage) {
+        for (i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+            if (srvMap[stage][i] != NULL) {
+                newSrvs[stage][i] = srvMap[stage][i]->pSRV;
+                srvChanged[stage] = TRUE;
+                ++reboundSrvs;
+            }
+        }
+    }
+
+    if (omChanged) {
+        UINT rtvCount = 0;
+        UINT firstUav = D3D11_1_UAV_SLOT_COUNT;
+        UINT lastUav = 0;
+
+        for (i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+            if (newRtvs[i] != NULL)
+                rtvCount = i + 1;
+        }
+        for (i = 0; i < D3D11_1_UAV_SLOT_COUNT; ++i) {
+            if (newOmUavs[i] != NULL) {
+                if (firstUav == D3D11_1_UAV_SLOT_COUNT)
+                    firstUav = i;
+                lastUav = i;
+            }
+        }
+        if (firstUav != D3D11_1_UAV_SLOT_COUNT) {
+            if (rtvCount > firstUav) {
+                TR_LOG("RotateViews: invalid OM overlap rtvs=%u first_uav=%u",
+                       rtvCount, firstUav);
+                worst = E_FAIL;
+            } else {
+                ID3D11DeviceContext1_OMSetRenderTargetsAndUnorderedAccessViews(
+                    pD->pCtx1, rtvCount, newRtvs, newDsv, firstUav,
+                    lastUav - firstUav + 1, &newOmUavs[firstUav],
+                    &keepCounts[firstUav]);
+            }
+        } else {
+            ID3D11DeviceContext1_OMSetRenderTargets(
+                pD->pCtx1, rtvCount, newRtvs, newDsv);
+        }
+    }
+    if (csChanged) {
+        ID3D11DeviceContext1_CSSetUnorderedAccessViews(
+            pD->pCtx1, 0, D3D11_1_UAV_SLOT_COUNT, newCsUavs, keepCounts);
+    }
+    for (stage = 0; stage < TRITON_SRV_STAGE_COUNT; ++stage) {
+        if (srvChanged[stage])
+            tritonSetStageSrvs(pD, stage, newSrvs[stage]);
+    }
+
+    for (i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (oldRtvs[i] != NULL)
+            ID3D11RenderTargetView_Release(oldRtvs[i]);
+    }
+    if (oldDsv != NULL)
+        ID3D11DepthStencilView_Release(oldDsv);
+    for (i = 0; i < D3D11_1_UAV_SLOT_COUNT; ++i) {
+        if (oldOmUavs[i] != NULL)
+            ID3D11UnorderedAccessView_Release(oldOmUavs[i]);
+        if (oldCsUavs[i] != NULL)
+            ID3D11UnorderedAccessView_Release(oldCsUavs[i]);
+    }
+    for (stage = 0; stage < TRITON_SRV_STAGE_COUNT; ++stage) {
+        for (i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; ++i) {
+            if (oldSrvs[stage][i] != NULL)
+                ID3D11ShaderResourceView_Release(oldSrvs[stage][i]);
+        }
+    }
+
+    if (reboundRtvs || reboundSrvs || reboundDsvs || reboundUavs) {
+        TR_LOG("RotateViews: rebound rtv=%u srv=%u dsv=%u uav=%u",
+               reboundRtvs, reboundSrvs, reboundDsvs, reboundUavs);
+    }
+    return worst;
+}
+
 SIZE_T APIENTRY
 tritonCalcPrivateRenderTargetViewSize(D3D10DDI_HDEVICE hDevice,
                                       const D3D10DDIARG_CREATERENDERTARGETVIEW *pArgs)

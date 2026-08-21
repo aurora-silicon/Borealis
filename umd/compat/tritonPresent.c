@@ -4,6 +4,7 @@
  */
 
 #include "tritonPresent.h"
+#include "tritonKif.h"
 #include "triton_log.h"
 #include "agxw_contract.h"
 
@@ -54,4 +55,10 @@ tritonPresentEnsureKernelContext(PTRITON_DEVICE pD)
 
     if (pD->presentLockInit)
         LeaveCriticalSection(&pD->kmCtxLock);
+
+    /* KIF probe, STANDARD mode: this call site is proven safe for kernel-
+     * object creation on hardware (the present context above), runs once per
+     * process, and only when the kif-probe.on gate file exists.  Outside the
+     * kmCtxLock: the probe touches none of the present state. */
+    tritonKifMaybeProbeStandard(pD);
 }

@@ -37,6 +37,9 @@
  * DXGIDDICB_PRESENT); must follow d3d10umddi.h. */
 #include <dxgiddi.h>
 
+/* tritonSetError logs every failure handed to the runtime. */
+#include "triton_log.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -217,11 +220,21 @@ typedef struct TRITON_DEVICE {
  * import it.  Value is ABI with the host dxvk build. */
 #define TRITON_D3D11_MISC_LINEAR_EXPORT 0x40000000u
 
-static inline void tritonSetError(PTRITON_DEVICE pD, HRESULT hr)
+static inline void tritonSetErrorAt(PTRITON_DEVICE pD, HRESULT hr,
+                                   const char *who)
 {
+    /* Every failure the D3D runtime is told about passes through here, so this
+     * is the one place that can answer "what did DWM actually get back before
+     * it threw the swapchain away". Tagged with the reporting function because
+     * the HRESULT alone never identifies the path. */
+    if (FAILED(hr))
+        TR_LOG("SetError: %s -> hr=0x%08lx", who ? who : "?",
+               (unsigned long)hr);
     if (pD && pD->pUMCallbacks && pD->pUMCallbacks->pfnSetErrorCb)
         pD->pUMCallbacks->pfnSetErrorCb(pD->hRTCoreLayer, hr);
 }
+
+#define tritonSetError(pD, hr) tritonSetErrorAt((pD), (hr), __func__)
 
 /* Map the DDI's D3DWDDM2_0DDI_CONTEXTTYPE_FLAG bit flag to the sequential
  * D3D11_CONTEXT_TYPE enum (they diverge at COPY/VIDEO). Defined in
@@ -271,6 +284,10 @@ typedef struct TRITON_RESOURCE {
      * the Honeykrisp local-allocation import consume hKMAllocation. */
     D3DKMT_HANDLE          hKMResource;
     D3DKMT_HANDLE          hKMAllocation;
+    /* Runtime resource that owns hKMAllocation. This travels with the resource
+     * identity across RotateResourceIdentities; hRTResource itself belongs to
+     * the fixed DDI wrapper and must not be repurposed. */
+    D3D10DDI_HRTRESOURCE   hAllocationRTResource;
 
     /* TRUE when the resource is shared (creator) or opened (consumer). */
     BOOL                   IsShared;
@@ -280,6 +297,15 @@ typedef struct TRITON_RESOURCE {
      * hAllocation for pfnPresentCb, but dxgkrnl owns that open and the UMD must
      * not deallocate it. */
     BOOL                   OwnsKmResource;
+    /* TRUE when this resource holds a reference on pDev1 so the DXVK device
+     * (and its DxvkMemoryAllocator) cannot be destroyed while this resource's
+     * DXVK texture is still alive.  Without it DWM's abandon-and-rebuild
+     * pattern tears the device down first and the later
+     * DxvkImage::~DxvkImage() dereferences a dangling m_allocator: measured
+     * 0.1.378, dwm.exe died with 0xC0000005 in dxvk_d3d11.dll+0x213e3c,
+     * stack DxvkImage::~DxvkImage -> DxvkMemoryAllocator::unregisterResource
+     * -> unordered_map<uint64,DxvkPagedResource*>::erase. */
+    BOOL                   HoldsDeviceRef;
 
     /* Consumer-side import rig: WDDM handles of the transport-device
      * TYPE_IMPORT allocation that keeps the blob attached to this
@@ -306,13 +332,10 @@ typedef struct TRITON_RESOURCE {
     BOOL                   IsLinearScanout;
     SIZE_T                 ScanoutRowPitch;
 
-    /* TRUE when hKMAllocation was created with AGXW_ALLOC_ADOPT_EXISTING:
-     * pResource is the Honeykrisp donor image whose physical pages the KMD
-     * scans out for this primary (agxw_contract.h bits 7/8).  The runtime
-     * allocation must be deallocated BEFORE pResource is released, so the
-     * adopter always dies before its donor; the reverse order would hit the
-     * KMD's fail-closed sever path and permanently blank this primary. */
-    BOOL                   UsesAdoptedScanout;
+    /* TRUE when hAllocationRTResource is the authoritative lifetime owner.
+     * Honeykrisp's imported texture is a borrowed view, so release that view
+     * first and then deallocate the outer runtime resource exactly once. */
+    BOOL                   DeallocateByRuntimeResource;
 
     /* Head of the intrusive list of live views wrapping this resource. */
     TRITON_VIEWLINK       *pViewList;
@@ -405,6 +428,10 @@ void tritonResourceLinkView(PTRITON_RESOURCE r, TRITON_VIEWLINK *l,
                             TRITON_VIEW_KIND kind);
 void tritonViewUnlink(TRITON_VIEWLINK *l);
 HRESULT tritonResourceRecreateViews(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
+HRESULT tritonRotateResourceViews(
+    PTRITON_DEVICE pD,
+    const DXGI_DDI_HRESOURCE *resources,
+    UINT resourceCount);
 
 #ifdef __cplusplus
 } /* extern "C" */

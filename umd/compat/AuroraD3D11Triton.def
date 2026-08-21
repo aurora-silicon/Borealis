@@ -7,3 +7,12 @@
 LIBRARY AuroraD3D11Triton
 EXPORTS
     OpenAdapter10_2
+    ; Aurora GPU in-process bridge (compat/aurora_gpu_bridge.h): how Honeykrisp,
+    ; loaded beneath DXVK beneath this UMD, obtains the D3D runtime's kernel
+    ; callback table + runtime device handle to render on the runtime's D3DKMT
+    ; device.  __cdecl, so the decorated and undecorated names match on ARM64.
+    AuroraGpuBridgeAcquireCurrentThread
+    AuroraGpuBridgeAcquireSingleActive
+    AuroraGpuBridgeCount
+    AuroraGpuResourceBridgeAcquireCurrentThread
+    AuroraGpuResourceBridgeCompleteCurrentThread
