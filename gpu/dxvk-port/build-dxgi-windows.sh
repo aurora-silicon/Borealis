@@ -79,7 +79,11 @@ sed "s|[$]TOOLCHAINS|$toolchains|g" "$cross_file" > "$resolved_cross_file"
 export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH
 export SOURCE_DATE_EPOCH=$(git -C "$dxvk_source" show -s --format=%ct "$dxvk_pin")
 build_dir=$scratch/build-win-$target
-"$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file"
+# Release + asserts-off for the same reason as build-d3d11-windows.sh: meson
+# defaults to a debug, unoptimized, assert-enabled build, and an assert in a
+# UMD abort()s its host process (dwm.exe).
+"$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
+    --buildtype=release -Db_ndebug=true
 "$ninja" -C "$build_dir" src/dxgi/dxgi.dll
 
 dll=$build_dir/src/dxgi/dxgi.dll

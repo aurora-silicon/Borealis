@@ -129,9 +129,24 @@ sed "s|[$]TOOLCHAINS|$toolchains|g" "$cross_file" > "$resolved_cross_file"
 export PATH=$toolchains/mesa-venv/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH
 export SOURCE_DATE_EPOCH=$(git -C "$dxvk_source" show -s --format=%ct "$dxvk_pin")
 build_dir=$scratch/build-win-$target
+# --buildtype=release -Db_ndebug=true are NOT optional.  Meson's defaults are
+# buildtype=debug / optimization=0 / b_ndebug=false, and DXVK is the D3D11
+# implementation DWM itself runs on: an assert there abort()s the compositor.
+# Measured 2026-08-18 -- dwm.exe faulting every ~5s in ucrtbase.dll with
+# exception 0xc0000409 (fast-fail/abort) at a FIXED offset, 85 distinct pids
+# through the ICD in one session.  Each death leaks its GPU allocations (the
+# AGBP carveout is not a WDDM segment, so VidMm cannot reclaim them), which is
+# what drives the pool to high_water=65531 and 764 D3DERR_OUTOFVIDEOMEMORY.
+# The honeykrisp ICD already carried this fix (build-windows.sh -Db_ndebug);
+# DXVK never did, so it shipped unoptimized with asserts live.
 if [[ ! -f $build_dir/build.ninja ]]; then
     "$meson" setup "$build_dir" "$scratch" --cross-file="$resolved_cross_file" \
+        --buildtype=release -Db_ndebug=true \
         -Denable_d3d8=false -Denable_d3d9=false
+else
+    # An existing build dir keeps whatever it was configured with, so a stale
+    # debug tree would silently outlive this fix.  Reconfigure it in place.
+    "$meson" configure "$build_dir" --buildtype=release -Db_ndebug=true
 fi
 "$ninja" -C "$build_dir" "src/dxgi/${dll_prefix}dxgi.dll" "src/d3d11/${dll_prefix}d3d11.dll"
 

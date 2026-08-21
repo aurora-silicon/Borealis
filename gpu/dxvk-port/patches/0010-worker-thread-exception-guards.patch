@@ -1,0 +1,248 @@
+From: Aurora Silicon <aurora@nstudio.io>
+Subject: [PATCH] dxvk: never let a worker-thread exception abort the host
+
+DXVK spawns worker threads in six places. Only DxvkCsThread guarded its loop.
+A worker thread has no COM boundary above it, so an escaping C++ exception
+reaches std::terminate and abort()s the HOST process -- for dwm.exe that is
+the compositor dying.
+
+Confirmed on J414s 2026-08-18. dwm.exe restarts every ~5-7s (79 faults in 12
+minutes) with exception 0xc0000409 in ucrtbase.dll at a fixed offset, and
+that offset resolves against the guest's own ucrtbase export table to
+ucrtbase!abort+0x3c -- a plain abort(), which for this stack means
+std::terminate on an unhandled exception. The Application log also carries
+0x20474343, libgcc's SEH encoding (STATUS_USER_DEFINED | 'GCC') for a C++
+exception thrown by clang/MinGW code.
+
+Ruled out first, so this is not a shot in the dark:
+  - not assert(): none of the four shipped UMD binaries contain assertion
+    strings any more (DXVK now builds -Db_ndebug=true, and the honeykrisp
+    bridge's assert is compiled out).
+  - not the DxvkError from CreateTexture2D: D3D11Device::CreateTexture2DBase
+    already wraps construction in try/catch and returns E_INVALIDARG.
+  - not a DXVK-reported failure: with the shared-handle export restored,
+    dwm's DXVK log is completely clean (0 err, 0 warn) and it STILL aborts.
+
+Guards runWorker/run/runFrameThread/runWriter the same way DxvkCsThread
+already does. Catches std::exception and (...) as well as DxvkError, because
+std::bad_alloc under memory pressure kills the process just as dead.
+
+This converts a host-process kill into a logged error. It does not pretend to
+fix whatever throws; it stops that throw from taking the compositor with it,
+and makes the cause appear in the log instead of vanishing into an abort.
+diff --git a/src/dxvk/dxvk_descriptor_worker.cpp b/src/dxvk/dxvk_descriptor_worker.cpp
+index ffa44aa..ff0fa97 100644
+--- a/src/dxvk/dxvk_descriptor_worker.cpp
++++ b/src/dxvk/dxvk_descriptor_worker.cpp
+@@ -103,6 +103,10 @@ namespace dxvk {
+
+
+   void DxvkDescriptorCopyWorker::runWorker() {
++    // AURORA: a worker thread has no COM boundary above it; an escaping
++    // exception reaches std::terminate and abort()s the HOST process.
++    // Confirmed on J414s: dwm.exe dying at ucrtbase!abort+0x3c.
++    try {
+     env::setThreadName("dxvk-descriptor");
+
+     uint64_t consume = 0u;
+@@ -131,6 +135,14 @@ namespace dxvk {
+
+       m_device->addStatCtr(DxvkStatCounter::DescriptorCopyBusyTicks, td.count());
+     }
++    } catch (const DxvkError& e) {
++      Logger::err("Exception on dxvk-descriptor thread!");
++      Logger::err(e.message());
++    } catch (const std::exception& e) {
++      Logger::err(str::format("std::exception on dxvk-descriptor thread: ", e.what()));
++    } catch (...) {
++      Logger::err("Unknown exception on dxvk-descriptor thread!");
++    }
+   }
+
+
+diff --git a/src/dxvk/dxvk_fence.cpp b/src/dxvk/dxvk_fence.cpp
+index 8485c40..65f2b3b 100644
+--- a/src/dxvk/dxvk_fence.cpp
++++ b/src/dxvk/dxvk_fence.cpp
+@@ -111,6 +111,10 @@ namespace dxvk {
+   }
+
+   void DxvkFence::run() {
++    // AURORA: a worker thread has no COM boundary above it; an escaping
++    // exception reaches std::terminate and abort()s the HOST process.
++    // Confirmed on J414s: dwm.exe dying at ucrtbase!abort+0x3c.
++    try {
+     uint64_t value = 0ull;
+
+     VkSemaphoreWaitInfo waitInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+@@ -162,6 +166,14 @@ namespace dxvk {
+         return;
+       }
+     }
++    } catch (const DxvkError& e) {
++      Logger::err("Exception on dxvk-fence thread!");
++      Logger::err(e.message());
++    } catch (const std::exception& e) {
++      Logger::err(str::format("std::exception on dxvk-fence thread: ", e.what()));
++    } catch (...) {
++      Logger::err("Unknown exception on dxvk-fence thread!");
++    }
+   }
+
+   uint64_t DxvkFence::getValue() {
+diff --git a/src/dxvk/dxvk_pipemanager.cpp b/src/dxvk/dxvk_pipemanager.cpp
+index c1507b4..47ba170 100644
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -127,6 +127,10 @@ namespace dxvk {
+
+
+   void DxvkPipelineWorkers::runWorker(DxvkPipelinePriority maxPriority) {
++    // AURORA: a worker thread has no COM boundary above it; an escaping
++    // exception reaches std::terminate and abort()s the HOST process.
++    // Confirmed on J414s: dwm.exe dying at ucrtbase!abort+0x3c.
++    try {
+     static const std::array<char, 3> suffixes = { 'h', 'n', 'l' };
+
+     const uint32_t maxPriorityIndex = uint32_t(maxPriority);
+@@ -170,6 +174,14 @@ namespace dxvk {
+
+       m_tasksCompleted += 1;
+     }
++    } catch (const DxvkError& e) {
++      Logger::err("Exception on dxvk-pipeline thread!");
++      Logger::err(e.message());
++    } catch (const std::exception& e) {
++      Logger::err(str::format("std::exception on dxvk-pipeline thread: ", e.what()));
++    } catch (...) {
++      Logger::err("Unknown exception on dxvk-pipeline thread!");
++    }
+   }
+
+
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+index f0d2651..a7aaa51 100644
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -1275,6 +1275,10 @@ namespace dxvk {
+
+
+   void Presenter::runFrameThread() {
++    // AURORA: a worker thread has no COM boundary above it; an escaping
++    // exception reaches std::terminate and abort()s the HOST process.
++    // Confirmed on J414s: dwm.exe dying at ucrtbase!abort+0x3c.
++    try {
+     env::setThreadName("dxvk-frame");
+
+     while (true) {
+@@ -1347,6 +1351,14 @@ namespace dxvk {
+       if (canSignal)
+         m_signal->signal(frame.frameId);
+     }
++    } catch (const DxvkError& e) {
++      Logger::err("Exception on dxvk-presenter thread!");
++      Logger::err(e.message());
++    } catch (const std::exception& e) {
++      Logger::err(str::format("std::exception on dxvk-presenter thread: ", e.what()));
++    } catch (...) {
++      Logger::err("Unknown exception on dxvk-presenter thread!");
++    }
+   }
+
+
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index c9e80c6..7bcba48 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -131,6 +131,23 @@ namespace dxvk {
+   void DxvkSubmissionQueue::submitCmdLists() {
+     env::setThreadName("dxvk-submit");
+
++    // AURORA: a throw here has no COM boundary above it -- this is a worker
++    // thread, so an escaping exception goes straight to std::terminate and
++    // abort()s the HOST process.  For dwm.exe that is the compositor dying.
++    // Measured 2026-08-18 on J414s: dwm.exe restarting every ~5s, Application
++    // log showing 0x20474343 (libgcc SEH C++ exception) followed by
++    // 0xc0000409 (abort) in ucrtbase.dll, 85 distinct pids through the ICD in
++    // one session.  Every death leaks its GPU allocations -- the AGBP carveout
++    // is not a WDDM segment, so VidMm cannot reclaim them -- which drives the
++    // 1 GiB pool to high_water and produces the black desktop.
++    //
++    // DxvkCsThread::threadFunc already guards its loop exactly this way; the
++    // submit and finish threads were simply never given the same treatment.
++    // Catch (...) and not just DxvkError: the allocator throws DxvkError, but
++    // std::bad_alloc from the same exhaustion would kill the process just as
++    // dead.
++    try {
++
+     uint64_t trackedSubmitId = 0u;
+     uint64_t trackedPresentId = 0u;
+
+@@ -221,12 +238,24 @@ namespace dxvk {
+       // expect this to get called somewhat periodically.
+       m_device->m_objects.memoryManager().performTimedTasks();
+     }
++    } catch (const DxvkError& e) {
++      Logger::err("Exception on dxvk-submit thread!");
++      Logger::err(e.message());
++    } catch (const std::exception& e) {
++      Logger::err(str::format("std::exception on dxvk-submit thread: ", e.what()));
++    } catch (...) {
++      Logger::err("Unknown exception on dxvk-submit thread!");
++    }
+   }
+
+
+   void DxvkSubmissionQueue::finishCmdLists() {
+     env::setThreadName("dxvk-queue");
+
++    // AURORA: same reasoning as submitCmdLists() above -- an escaping
++    // exception on this worker thread abort()s the host process.
++    try {
++
+     auto vk = m_device->vkd();
+
+     while (!m_stopped.load()) {
+@@ -304,6 +333,14 @@ namespace dxvk {
+         m_device->recycleCommandList(entry.submit.cmdList);
+       }
+     }
++    } catch (const DxvkError& e) {
++      Logger::err("Exception on dxvk-queue thread!");
++      Logger::err(e.message());
++    } catch (const std::exception& e) {
++      Logger::err(str::format("std::exception on dxvk-queue thread: ", e.what()));
++    } catch (...) {
++      Logger::err("Unknown exception on dxvk-queue thread!");
++    }
+   }
+
+ }
+diff --git a/src/dxvk/dxvk_shader_cache.cpp b/src/dxvk/dxvk_shader_cache.cpp
+index 0bec839..124f7a0 100644
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -472,6 +472,10 @@ namespace dxvk {
+
+
+   void DxvkShaderCache::runWriter() {
++    // AURORA: a worker thread has no COM boundary above it; an escaping
++    // exception reaches std::terminate and abort()s the HOST process.
++    // Confirmed on J414s: dwm.exe dying at ucrtbase!abort+0x3c.
++    try {
+     small_vector<Rc<DxvkIrShader>, 32u> localQueue;
+
+     env::setThreadName("dxvk-cache");
+@@ -515,6 +519,14 @@ namespace dxvk {
+         m_lutFile.flush();
+       }
+     }
++    } catch (const DxvkError& e) {
++      Logger::err("Exception on dxvk-shadercache thread!");
++      Logger::err(e.message());
++    } catch (const std::exception& e) {
++      Logger::err(str::format("std::exception on dxvk-shadercache thread: ", e.what()));
++    } catch (...) {
++      Logger::err("Unknown exception on dxvk-shadercache thread!");
++    }
+   }

@@ -96,7 +96,7 @@ diff --git a/src/d3d11/d3d11_interop.h b/src/d3d11/d3d11_interop.h
              const D3D11_TEXTURE2D_DESC1* pDesc,
              UINT                         hAllocation,
              ID3D11Texture2D**            ppTexture2D);
--    
+-
 +
 +    HRESULT STDMETHODCALLTYPE CreateTexture2DFromNtShareHandle(
 +            const D3D11_TEXTURE2D_DESC1* pDesc,
@@ -104,7 +104,7 @@ diff --git a/src/d3d11/d3d11_interop.h b/src/d3d11/d3d11_interop.h
 +            ID3D11Texture2D**            ppTexture2D);
 +
    private:
-     
+
      IDXGIObject* m_container;
 diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
 --- a/src/dxgi/dxgi_interfaces.h
@@ -135,7 +135,7 @@ diff --git a/src/dxgi/dxgi_interfaces.h b/src/dxgi/dxgi_interfaces.h
 +          HANDLE                hNtHandle,
 +          ID3D11Texture2D**     ppTexture2D) = 0;
  };
- 
+
  /**
--- 
+--
 2.50.1

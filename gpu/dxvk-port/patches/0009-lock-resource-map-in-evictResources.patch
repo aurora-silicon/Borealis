@@ -1,0 +1,41 @@
+From: Aurora Silicon <aurora@nstudio.io>
+Subject: [PATCH] take m_resourceMutex in evictResources
+
+evictResources() walks a chunk's allocation list and looks each allocation up
+in m_resourceMap by cookie, but does so WITHOUT holding m_resourceMutex.
+pickRelocationChunk() performs the identical lookup a few functions earlier and
+does hold it.
+
+registerResource()/unregisterResource() insert into and erase from that map
+from any thread that creates or destroys a DxvkImage or DxvkBuffer, and
+evictResources() runs from the timed-task worker, so the walk races container
+mutation and reads torn bucket pointers. The fault lands inside libc++'s hash
+table rather than in DXVK code, which makes it look like heap corruption.
+
+Measured: dwm.exe took a repeatable 0xC0000005 in dxvk_d3d11 at
+__hash_node_base::__hash roughly every 25-30 seconds, but only once the
+compositor was actually driving the display and creating/destroying resources
+at a real rate.
+
+---
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 69a1160..4cfaea7 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -2679,6 +2679,16 @@ namespace dxvk {
+       // resource hasn't been reactivated, evict it to system memory.
+       VkDeviceSize memoryEvicted = 0u;
+
++      // The resource map is mutated by registerResource/unregisterResource on
++      // any thread that creates or destroys an image or buffer, so it must be
++      // read under m_resourceMutex -- exactly as pickRelocationChunk does for
++      // the identical cookie lookup a few functions above. Without it this
++      // walk races those insertions and erasures and faults inside the hash
++      // table itself: measured as a repeatable dwm.exe 0xC0000005 in
++      // dxvk_d3d11 at __hash_node_base::__hash, roughly every 25-30 seconds
++      // once the compositor is actually driving the display.
++      std::unique_lock resourceLock(m_resourceMutex);
++
+       for (auto a = chunk.allocationList; a; a = a->m_nextInChunk) {
+         if (!a->flags().test(DxvkAllocationFlag::CanMove))
+           continue;

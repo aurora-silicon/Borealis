@@ -1,0 +1,258 @@
+From: Aurora Silicon <aurora@nstudio.io>
+Subject: [PATCH] guard allocator lifetime for deferred resource destruction
+
+DXVK destroys images, buffers and resource allocations on deferred worker
+threads.  On D3D11 device teardown those threads can drain AFTER the
+DxvkDevice -- and with it the DxvkMemoryAllocator -- is already gone, so the
+destructor dereferences a freed allocator: it erases from a destroyed
+DxvkPagedResource hash map, or calls freeAllocation on freed memory.
+
+Upstream assumes the allocator strictly outlives every resource.  Under DWM's
+create/destroy-device churn on this driver it does not, and dwm.exe takes a
+repeatable 0xC0000005 at dxvk_d3d11+0x213e3c inside the resource registry,
+crash-looping the compositor roughly every 25-30 seconds.
+
+Track live allocators in a small static registry and serialize the liveness
+test against allocator destruction with one lock, so a resource cannot observe
+an allocator as live and then dereference it after it dies.  Leaking in that
+window is correct: the allocator destructor has already released every Vulkan
+object and memory block it owned.
+
+---
+diff --git a/src/dxvk/dxvk_buffer.cpp b/src/dxvk/dxvk_buffer.cpp
+index 907b318..b9ccb25 100644
+--- a/src/dxvk/dxvk_buffer.cpp
++++ b/src/dxvk/dxvk_buffer.cpp
+@@ -64,7 +64,12 @@ namespace dxvk {
+
+
+   DxvkBuffer::~DxvkBuffer() {
+-    m_allocator->unregisterResource(this);
++    /* The allocator can already be gone: this destructor runs on a deferred
++     * worker thread, so a device teardown may have raced ahead of it.  Skip the
++     * unregister in that case -- the map it would erase from died with the
++     * allocator.  Measured 0.1.379: dwm.exe took 0xC0000005 in
++     * dxvk_d3d11.dll+0x213e3c here, on a thread carrying only DXVK frames. */
++    unregisterFromAllocator();
+   }
+
+
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index 3b5b739..16ec58a 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -188,7 +188,12 @@ namespace dxvk {
+
+
+   DxvkImage::~DxvkImage() {
+-    m_allocator->unregisterResource(this);
++    /* The allocator can already be gone: this destructor runs on a deferred
++     * worker thread, so a device teardown may have raced ahead of it.  Skip the
++     * unregister in that case -- the map it would erase from died with the
++     * allocator.  Measured 0.1.379: dwm.exe took 0xC0000005 in
++     * dxvk_d3d11.dll+0x213e3c here, on a thread carrying only DXVK frames. */
++    unregisterFromAllocator();
+   }
+
+
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 69a1160..5d6194d 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -734,8 +734,58 @@ namespace dxvk {
+
+
+
++  /* One entry per live DxvkMemoryAllocator.  Sized far above the one-per-device
++   * reality so a full table simply means "assume live" rather than a crash. */
++  static constexpr size_t DxvkLiveAllocatorSlots = 32;
++  static std::array<std::atomic<DxvkMemoryAllocator*>, DxvkLiveAllocatorSlots>
++    g_dxvkLiveAllocators = { };
++
++
++  dxvk::mutex& DxvkMemoryAllocator::lifetimeMutex() {
++    static dxvk::mutex s_mutex;
++    return s_mutex;
++  }
++
++
++  void DxvkMemoryAllocator::registerAllocator(DxvkMemoryAllocator* allocator) {
++    for (auto& slot : g_dxvkLiveAllocators) {
++      DxvkMemoryAllocator* expected = nullptr;
++
++      if (slot.compare_exchange_strong(expected, allocator, std::memory_order_release))
++        return;
++    }
++
++    Logger::warn("DxvkMemoryAllocator: live-allocator table full");
++  }
++
++
++  void DxvkMemoryAllocator::unregisterAllocator(DxvkMemoryAllocator* allocator) {
++    for (auto& slot : g_dxvkLiveAllocators) {
++      DxvkMemoryAllocator* expected = allocator;
++
++      if (slot.compare_exchange_strong(expected, nullptr, std::memory_order_release))
++        return;
++    }
++  }
++
++
++  bool DxvkMemoryAllocator::isAllocatorLive(DxvkMemoryAllocator* allocator) {
++    if (!allocator)
++      return false;
++
++    for (auto& slot : g_dxvkLiveAllocators) {
++      if (slot.load(std::memory_order_acquire) == allocator)
++        return true;
++    }
++
++    return false;
++  }
++
++
+   DxvkMemoryAllocator::DxvkMemoryAllocator(DxvkDevice* device)
+   : m_device(device), m_sharingModeInfo(m_device->getSharingMode()) {
++    registerAllocator(this);
++
+     VkPhysicalDeviceMemoryProperties memInfo = m_device->adapter()->memoryProperties();
+
+     m_memTypeCount = memInfo.memoryTypeCount;
+@@ -781,6 +831,18 @@ namespace dxvk {
+
+
+   DxvkMemoryAllocator::~DxvkMemoryAllocator() {
++    /* Tell every resource that still points at this allocator to stop: a
++     * deferred DxvkImage/DxvkBuffer destructor running after this point would
++     * otherwise dereference freed memory. */
++    {
++      /* Publish "dead" and leave the registry under the same lock a resource
++       * holds while it tests and uses this pointer, so no thread can observe
++       * this allocator as live and then dereference it after this returns. */
++      std::lock_guard lock(lifetimeMutex());
++      m_aliveToken->store(false);
++      unregisterAllocator(this);
++    }
++
+     auto vk = m_device->vkd();
+
+     // Free all resources that are still queued up for relocation
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index a8e4486..b438a0d 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -1316,6 +1316,9 @@ namespace dxvk {
+      * Useful when the allocator needs to track resources.
+      * \param [in] resource Resource to add
+      */
++    std::shared_ptr<std::atomic<bool>> m_aliveToken =
++      std::make_shared<std::atomic<bool>>(true);
++
+     void registerResource(
+             DxvkPagedResource*          resource);
+
+@@ -1326,6 +1329,44 @@ namespace dxvk {
+     void unregisterResource(
+             DxvkPagedResource*          resource);
+
++    /**
++     * \brief Token that reports whether this allocator still exists
++     *
++     * Paged resources keep a raw pointer to their allocator and dereference it
++     * from their destructor.  DXVK destroys resources on a deferred worker
++     * thread, so a resource can outlive the device that owns the allocator and
++     * the destructor then dereferences freed memory.  Resources hold this
++     * token and check it before touching the allocator.
++     */
++    std::shared_ptr<std::atomic<bool>> aliveToken() const {
++      return m_aliveToken;
++    }
++
++    /**
++     * \brief Liveness registry for resource allocations
++     *
++     * DxvkResourceAllocation cannot hold the shared_ptr token: it is a pooled,
++     * cache-line-aligned hot object and an atomic refcount bump per allocation
++     * would be paid on every single create.  There is exactly one allocator per
++     * device, so a short scan over live allocator pointers costs less.
++     */
++    static void registerAllocator(DxvkMemoryAllocator* allocator);
++
++    static void unregisterAllocator(DxvkMemoryAllocator* allocator);
++
++    static bool isAllocatorLive(DxvkMemoryAllocator* allocator);
++
++    /* Serializes a liveness test against allocator destruction.
++     *
++     * Testing liveness and then calling through the pointer is a race by
++     * itself: the allocator can be destroyed in the window between the two,
++     * and the caller then walks a destroyed hash map.  That is the measured
++     * dwm.exe fault at dxvk_d3d11+0x213e3c inside the DxvkPagedResource
++     * registry.  Callers must hold this while they test AND use the pointer;
++     * the destructor takes it while it unregisters itself, so the two cannot
++     * interleave.  It is only ever the innermost lock. */
++    static dxvk::mutex& lifetimeMutex();
++
+     /**
+      * \brief Requests to make a resource resident
+      *
+@@ -1530,7 +1571,18 @@ namespace dxvk {
+
+
+   inline void DxvkResourceAllocation::free() {
+-    m_allocator->freeAllocation(this);
++    /* An allocation can outlive its allocator: DXVK defers resource destruction
++     * onto worker threads, and on D3D11 device teardown those threads can drain
++     * AFTER the DxvkDevice (and with it this allocator) is gone.  Upstream
++     * assumes the allocator always outlives every allocation; under DWM's
++     * create/destroy-device churn on this driver it does not, and the stale
++     * m_allocator dereference here faults the whole compositor process.
++     * Leaking in that window is correct -- the allocator destructor has already
++     * released every Vulkan object and every device memory block it owned. */
++    std::lock_guard lock(DxvkMemoryAllocator::lifetimeMutex());
++
++    if (likely(DxvkMemoryAllocator::isAllocatorLive(m_allocator)))
++      m_allocator->freeAllocation(this);
+   }
+
+ }
+diff --git a/src/dxvk/dxvk_sparse.h b/src/dxvk/dxvk_sparse.h
+index 1dd7ab8..a8a9f63 100644
+--- a/src/dxvk/dxvk_sparse.h
++++ b/src/dxvk/dxvk_sparse.h
+@@ -446,7 +446,26 @@ namespace dxvk {
+   public:
+
+     DxvkPagedResource(DxvkMemoryAllocator& allocator)
+-    : m_allocator(&allocator), m_cookie(++s_cookie) { }
++    : m_allocator(&allocator), m_allocatorAlive(allocator.aliveToken()),
++      m_cookie(++s_cookie) { }
++
++    /**
++     * \brief Whether the owning allocator is still alive
++     *
++     * False once the device (and with it the allocator) has been destroyed,
++     * which can happen before a deferred resource destruction runs.
++     */
++    /* Remove this resource from the allocator's registry, if that allocator is
++     * still alive.  The test and the call are made under the allocator lifetime
++     * lock: doing them separately is a race, because a device teardown running
++     * on another thread can destroy the allocator in between and this deferred
++     * destructor then erases from a freed hash map. */
++    void unregisterFromAllocator() {
++      std::lock_guard<dxvk::mutex> lock(DxvkMemoryAllocator::lifetimeMutex());
++
++      if (DxvkMemoryAllocator::isAllocatorLive(m_allocator))
++        m_allocator->unregisterResource(this);
++    }
+
+     virtual ~DxvkPagedResource();
+
+@@ -708,6 +727,7 @@ namespace dxvk {
+   protected:
+
+     DxvkMemoryAllocator*  m_allocator = nullptr;
++    std::shared_ptr<std::atomic<bool>> m_allocatorAlive;
+
+     /**
+      * \brief Updates residency status

@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aurora Silicon <gpu@aurora.local>
+Date: Sat, 15 Aug 2026 09:00:00 -0400
+Subject: [PATCH] dxvk: mark Aurora runtime-owned resource memory privately
+
+The native Triton/Honeykrisp bridge creates the nested Vulkan allocation with
+the outer D3D runtime's hRTResource.  That allocation is resource-owned, but it
+is not a Vulkan Win32-export promise: sharing is performed by the outer D3D
+runtime.  Advertising D3D11_RESOURCE_MISC_SHARED made DXVK immediately call
+vkGetMemoryWin32HandleKHR and try to open the result into its KMT bookkeeping,
+which cannot work for a callback-bridge resource token.
+
+Consume an Aurora-private MiscFlags bit, keep it out of the public descriptor,
+and carry a private allocation pNext record instead of Vulkan external-memory
+handle types.  The non-null allocation chain also forces the existing
+dedicated-allocation path. Honeykrisp consumes the record and creates a WDDM
+resource without promising vkGetMemoryWin32HandleKHR support; consequently
+DXVK never runs initKmtHandles for this internal texture.
+---
+ src/d3d11/d3d11_texture.cpp | 24 ++++++++++++++++++++++--
+ src/dxvk/dxvk_image.cpp     | 17 +++++++++++++++++
+ src/dxvk/dxvk_image.h       |  4 ++++
+ 3 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -9,5 +9,6 @@ namespace dxvk {
+
+   constexpr UINT D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT = 0x40000000u;
++  constexpr UINT D3D11_RESOURCE_MISC_AURORA_RUNTIME_RESOURCE = 0x20000000u;
+
+
+   D3D11CommonTexture::D3D11CommonTexture(
+@@ -25,6 +26,9 @@ namespace dxvk {
+     const bool forceLinearExport =
+       (m_desc.MiscFlags & D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT) != 0;
+
++    const bool auroraRuntimeResource =
++      (m_desc.MiscFlags & D3D11_RESOURCE_MISC_AURORA_RUNTIME_RESOURCE) != 0;
++
+     const bool auroraScanoutFormat =
+       m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+       m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+@@ -34,8 +38,12 @@ namespace dxvk {
+
+     // Private to Aurora's renamed UMD build. Never expose this bit through
+     // GetDesc/shared metadata, and refuse every shape outside the one-image
+     // scanout contract rather than silently changing an application's image.
+-    m_desc.MiscFlags &= ~D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT;
++    m_desc.MiscFlags &= ~(D3D11_RESOURCE_MISC_AURORA_LINEAR_EXPORT |
++                          D3D11_RESOURCE_MISC_AURORA_RUNTIME_RESOURCE);
++
++    const UINT sharedFlags = D3D11_RESOURCE_MISC_SHARED |
++      D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+
+     if (forceLinearExport && (
+         Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
+@@ -46,11 +54,43 @@ namespace dxvk {
+         m_desc.MipLevels != 1 || m_desc.ArraySize != 1 ||
+         m_desc.SampleDesc.Count != 1 || m_desc.SampleDesc.Quality != 0 ||
+         !(m_desc.BindFlags & D3D11_BIND_RENDER_TARGET) ||
+-        !(m_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) ||
++        (!(m_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) &&
++         !auroraRuntimeResource) ||
+         (m_desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                              D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))))
+       throw DxvkError("D3D11: Invalid Aurora linear scanout texture");
+
++    // Runtime-owned is an internal allocation-owner contract, not a public
++    // Win32 external-memory contract. Triton deliberately removes every
++    // standard shared bit before setting the private marker.
++    // Plain MISC_SHARED is ALLOWED here, and must be: DXVK only sets
++    // imageInfo.shared -- and so only allocates the memory exportable -- when a
++    // sharing bit is present.  Forbidding all three made runtime-owned and
++    // exportable mutually exclusive, which the compositor needs to be both:
++    // its surfaces were allocated non-exportable, vkGetMemoryWin32HandleKHR
++    // failed its first guard on an empty export_handle_types, and DWM tore
++    // down its device.  NT-handle and keyed-mutex sharing remain refused:
++    // those need a resource namespace this path does not own.
++    if (auroraRuntimeResource && (
++        Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
++        m_desc.Usage != D3D11_USAGE_DEFAULT ||
++        m_desc.CPUAccessFlags != 0 ||
++        m_desc.MipLevels != 1 || m_desc.ArraySize != 1 ||
++        m_desc.SampleDesc.Count != 1 || m_desc.SampleDesc.Quality != 0 ||
++        (m_desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
++                             D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))))
++      throw DxvkError(str::format(
++        "D3D11: Invalid Aurora runtime-owned texture"
++        " dim=", uint32_t(Dimension),
++        " usage=", uint32_t(m_desc.Usage),
++        " cpuAccess=", m_desc.CPUAccessFlags,
++        " mips=", m_desc.MipLevels,
++        " array=", m_desc.ArraySize,
++        " samples=", m_desc.SampleDesc.Count,
++        " quality=", m_desc.SampleDesc.Quality,
++        " miscFlags=", m_desc.MiscFlags,
++        " bindFlags=", m_desc.BindFlags));
++
+     DXGI_VK_FORMAT_MODE   formatMode   = GetFormatMode();
+     DXGI_VK_FORMAT_INFO   formatInfo   = m_device->LookupFormat(m_desc.Format, formatMode);
+     DXGI_VK_FORMAT_FAMILY formatFamily = m_device->LookupFamily(m_desc.Format, formatMode);
+@@ -76,6 +96,7 @@ namespace dxvk {
+     imageInfo.auroraLinearRowPitch = forceLinearExport
+       ? m_desc.Width * 4u
+       : 0u;
++    imageInfo.auroraRuntimeResource = auroraRuntimeResource;
+     imageInfo.layout          = VK_IMAGE_LAYOUT_GENERAL;
+     imageInfo.initialLayout   = VK_IMAGE_LAYOUT_UNDEFINED;
+     imageInfo.shared          = vkImage != VK_NULL_HANDLE;
+diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -53,5 +53,9 @@ namespace dxvk {
+     // Aurora-private exact row pitch for a narrowly validated linear scanout
+     // image. Zero preserves the normal Vulkan/driver layout policy.
+     uint32_t auroraLinearRowPitch = 0u;
++    // Aurora-private: allocate this image inside the outer D3D runtime's
++    // current resource without advertising a Vulkan Win32 export handle.
++    bool auroraRuntimeResource = false;
++
+
+     /// Common image layout
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -295,6 +295,17 @@ namespace dxvk {
+       m_info.auroraLinearRowPitch,
+     };
+
++    // Private allocation-owner record. This is deliberately not a
++    // VkExportMemoryAllocateInfo: the outer D3D runtime owns sharing.
++    struct VkAuroraRuntimeResourceAllocateInfo {
++      VkStructureType sType;
++      const void*      pNext;
++      uint32_t         version;
++      uint32_t         flags;
++    } auroraRuntimeInfo = {
++      VkStructureType(0x7ff84159u), nullptr, 1u, 0u,
++    };
++
+     // Set up view format list so that drivers can better enable
+     // compression. Skip for planar formats due to validation errors.
+     VkImageFormatListCreateInfo formatList = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO };
+@@ -345,6 +356,12 @@ namespace dxvk {
+       sharedImportWin32.handle = m_info.sharing.handle;
+     }
+
++    // A non-null allocation chain forces DXVK's dedicated path, so the one
++    // runtime resource maps to exactly one VkDeviceMemory / WDDM allocation.
++    if (m_info.auroraRuntimeResource)
++      auroraRuntimeInfo.pNext =
++        std::exchange(sharedMemoryInfo, &auroraRuntimeInfo);
++
+     DxvkAllocationInfo allocationInfo = { };
+     allocationInfo.resourceCookie = cookie();
+     allocationInfo.properties = m_properties;
+--
+2.50.1
