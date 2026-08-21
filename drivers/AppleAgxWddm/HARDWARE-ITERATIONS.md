@@ -1138,3 +1138,41 @@ supersedes its implementation.
   `DISPLAY_FIRST_FRAME held=80 forced=10`. Submit cost fell to 16.1 ms per
   submit across 407 submits, against 19.2 ms on 0.1.718 at the same point in a
   boot. `SUBMIT_PERF_WAIT barrier=20323646/274` is 3.09 ms per wait.
+
+## 0.1.721 — the shadow gate never waits; submit cost 15.2 ms
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v109/10136.
+- Change 1: the leaf-transaction scrub uses `RtlZeroMemory` instead of
+  `RtlSecureZeroMemory`. It runs at the end of every SUCCESSFUL commit, not only
+  on abort, so it is on the paging hot path at roughly 32 KiB per
+  UPDATE_PAGE_TABLE. The secure variant lowers to a byte-at-a-time loop on this
+  target, which this driver measured itself and recorded the disassembly for in
+  `AgxwBackingPoolLeaseLocked`. The buffer is adapter-owned scratch that is
+  reused and never freed and every field is written before it is read again, so
+  the secure variant bought nothing; the page-table transaction next door
+  already plain-zeroes the identical shape.
+- Change 2: publish the fallback shadow submission gate's counters, which
+  already existed in adapter memory and were never exposed.
+- Result, and it is a refutation worth having: `SHADOW_GATE bypass=241
+  acquire=76 wait=0 high_water=1`. The gate never blocked once. It was the
+  leading candidate for the roughly 8.8 ms per submit that the stage partition
+  still cannot attribute, and it is now ruled out rather than merely
+  unmeasured. The remaining dark stages are pool allocation and zeroing, the
+  DMA-buffer fetch, the plan and USC syncs whose walk half is uninstrumented,
+  backing prepare, materialize, transport, and the initial `DeviceLock`
+  acquire. That last one is now the leading suspect: the submit DDI takes the
+  global lock exclusively at entry and the completion worker holds it to retire
+  events, so a submit can stall behind exactly the work that would let it
+  proceed.
+- Submit cost continues to fall: 115,568,624 QPC ticks over 317 submits is
+  15.2 ms each, against 16.1 ms on 0.1.720 and 19.2 ms on 0.1.718 at comparable
+  points in a boot. `SUBMIT_PERF_WAIT barrier=15890604/218` is 3.04 ms per wait.
+- Clean otherwise: `poison=0`, `completion_poison=0`, `ISR entries=3035
+  claims=3035` with none unclaimed, `SCANOUT_FULL byte_or=0xff
+  nonzero_pages=1450/1450`, `DISPLAY_FIRST_FRAME held=16 forced=2`.
+- The app-open blank is unchanged and untouched by this build. `forced=2` is it:
+  the bounded gate publishes the never-written primary once per episode. The
+  fix cannot come from the UMD side alone, because refusing scanout for
+  app-owned chains pushes them to blt-model presents that `AgxwPresent` rejects
+  outright, which would black out every application rather than one flip.

@@ -1966,26 +1966,22 @@ Provider    = %ProviderString%
 ; its per-subpage loop: the four subpages of a native page share an allocation
 ; and therefore share candidate mappings, so the 4096-slot scan and its inner
 ; PFN walk were being repeated four times per page.
-; 0.1.720 carries the driver-wide inefficiency batch and re-bounds the display
-; gate that 0.1.719 left unbounded.
-; 0.1.719 parked the flip worker on the adapter-wide completed-GPU-write
-; generation so a content-free address-set could be held forever. The park
-; worked -- the spin fell from held=1138296 to held=6139 -- and the unbounded
-; hold still wedged the boot: held=6139 forced=0, poison=1, nothing ever
-; presented. The signal is the problem, not the bound: GpuWriteCompletedCount
-; only counts writes reaching the shadow-reference completion path, and the early
-; boot surfaces are not composed through it, so their count stays zero forever.
-; Gating publication on it needs a bound until that signal is complete. The real
-; fix for the app-open blank is upstream, in what the UMD advertises as
-; scanout-capable, and gets its own measured cycle.
-; The batch: the adapter-global full-sync walkers are deleted (they copied the
-; whole allocation list per submit, which ZEROCOPY-DESIGN.md measures at 55,000
-; to 75,000 pages and calls unusable, and they had no callers left); the ~45
-; interlocked stores that AgxwCaptureUpdate performs on every UPDATE_PAGE_TABLE
-; are gated on the diagnostics level, which the driver's own contract already
-; required; and AgxwAllocationSourcePagesMapped walks the 4096-slot aperture
-; ledger once per native page instead of once per subpage.
-DriverVer   = 08/21/2026,0.1.720.0
+; 0.1.721 stops scrubbing the leaf transaction a byte at a time and publishes
+; the fallback shadow submission gate's counters.
+; The leaf-transaction scrub runs at the end of every SUCCESSFUL commit, not
+; only on abort, so it is on the paging hot path: about 32 KiB per
+; UPDATE_PAGE_TABLE at 512 pages. RtlSecureZeroMemory lowers to a byte-at-a-time
+; loop on this target, which this driver measured itself and documented the
+; disassembly for. The buffer is adapter-owned scratch that is reused and never
+; freed, and every field is written before it is read again, so the secure
+; variant bought nothing; the page-table transaction next door already
+; plain-zeroes the identical shape.
+; The gate counters already existed in adapter memory and were never published.
+; The gate waits on the PREVIOUS submission's completion copy-out, and it is the
+; prime suspect for the roughly 8.8 ms per submit the stage partition still
+; cannot attribute. Publishing them either finds that time or rules out a whole
+; branch of the search at no cost.
+DriverVer   = 08/21/2026,0.1.721.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
