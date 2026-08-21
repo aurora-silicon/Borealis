@@ -24,7 +24,6 @@ class TargetSpec:
     boot_runner: Path
     mu_profile_manifest: Path
     mu_build_script: Path
-    m1n1_build_script: Path
     mu_output: Path
     m1n1_output: Path
     default_profile: str
@@ -141,11 +140,6 @@ class TargetSpec:
             boot_runner=relative(config.drivers, "boot_runner"),
             mu_profile_manifest=relative(config.mu, "mu_profile_manifest"),
             mu_build_script=relative(config.mu, "mu_build_script"),
-            m1n1_build_script=(
-                relative(config.m1n1, "m1n1_build_script")
-                if schema == "aurora.target.v2"
-                else config.m1n1 / "tools" / "build-j414s-windows-unified.py"
-            ),
             mu_output=relative(config.drivers, "mu_output"),
             m1n1_output=relative(config.drivers, "m1n1_output"),
             default_profile=raw["default_profile"],

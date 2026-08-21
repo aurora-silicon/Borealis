@@ -281,26 +281,21 @@ from pathlib import Path
 import sys
 
 artifact_dir = Path(sys.argv[1]).resolve()
+TARGET = sys.argv[3]
 manifest_path = artifact_dir / "manifest.json"
 actual_manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
 if actual_manifest_sha != sys.argv[2]:
     raise SystemExit("unified Mu manifest hash mismatch")
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 schema = manifest.get("schema")
-if not (
-    schema == "ntasi.j414s.mu-profile.v2"
-    or (schema == "ntasi.mu-profile.v3" and manifest.get("target") == "j414s")
-):
-    raise SystemExit("unsupported unified Mu manifest schema")
-source = manifest.get("source", {})
-# The Mu branch was renamed feature/j414s-windows-unified -> main on
-# 2026-08-01. Accept both so artifacts sealed either side of the rename stay
-# launchable; a branch NAME was never what established what is about to run --
-# the FD and manifest SHA-256 pins below do that.
-if source.get("branch") not in ("main", "feature/j414s-windows-unified"):
+if schema != "ntasi.mu-profile.v3" or manifest.get("target") != TARGET:
     raise SystemExit(
-        f"unified Mu manifest has an unexpected source branch: {source.get('branch')!r}"
+        f"unified Mu manifest is not a {TARGET} v3 profile: {schema!r}"
     )
+source = manifest.get("source", {})
+# No branch check. A branch NAME never established what is about to run; the
+# commit, the FD SHA-256 and the manifest SHA-256 pinned below do that, and
+# they keep doing it whatever the branch is called.
 commit = source.get("commit")
 if not isinstance(commit, str) or len(commit) != 40:
     raise SystemExit("unified Mu manifest has no full source commit")
@@ -604,7 +599,8 @@ if not isinstance(profile_abi, str) or not profile_abi.startswith(
 print(f"{firmware}\t{expected}\t{profile}\t{profile_abi}\t{commit}\t{gpu_hid or 'none'}")
 PY
 IFS=$'\t' read -r MU_FIRMWARE MU_EXPECTED_SHA256 MU_PROFILE MU_PROFILE_ABI MU_SOURCE_COMMIT MU_GPU_ACPI_HID < <(
-    python3 "$MU_RESOLVE_PY" "$MU_ARTIFACT_DIR" "$MU_MANIFEST_EXPECTED_SHA256"
+    python3 "$MU_RESOLVE_PY" "$MU_ARTIFACT_DIR" "$MU_MANIFEST_EXPECTED_SHA256" \
+        "${AURORADBG_TARGET:-j414s}"
 )
 rm -f -- "$MU_RESOLVE_PY"
 [[ -n "$MU_FIRMWARE" && -n "$MU_EXPECTED_SHA256" && -n "$MU_PROFILE" && \

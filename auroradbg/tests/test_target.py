@@ -21,7 +21,6 @@ class TargetSpecTests(unittest.TestCase):
                     "boot_runner": "targets/machine-a/launch.sh",
                     "mu_profile_manifest": "Tools/mu_profile_manifest.py",
                     "mu_build_script": "Tools/build-windows-native.sh",
-                    "m1n1_build_script": "tools/build-windows-unified.py",
                     "mu_output": "build/machine-a",
                     "m1n1_output": "build/m1n1-machine-a",
                     "default_profile": "baseline",
@@ -63,7 +62,6 @@ class TargetSpecTests(unittest.TestCase):
         self.assertEqual(target.usb4_down_adapter, 9)
         self.assertEqual(target.usb4_lane_adapters, (5, 6))
         self.assertEqual(target.usb4_ports, (4, 7))
-        self.assertEqual(target.m1n1_build_script.name, "build-windows-unified.py")
 
 
 if __name__ == "__main__":

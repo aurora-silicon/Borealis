@@ -64,7 +64,8 @@ class M1N1BuildTests(unittest.TestCase):
                 (artifacts / name).write_bytes(payload)
                 files[name] = {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
             (artifacts / "manifest.json").write_text(json.dumps({
-                "schema": "ntasi.j414s.m1n1-unified.v1",
+                "schema": "ntasi.m1n1-unified.v2",
+                "target": "j414s",
                 "source": {
                     "branch": "staging", "commit": commit,
                     "fingerprint": source.fingerprint,
@@ -81,8 +82,8 @@ class M1N1BuildTests(unittest.TestCase):
                 "name": "j414s",
                 "description": "test",
                 "boot_runner": "targets/j414s/launch-windows.sh",
-                "mu_profile_manifest": "Tools/j414s_mu_profile_manifest.py",
-                "mu_build_script": "Tools/build-j414s-windows-native.sh",
+                "mu_profile_manifest": "Tools/mu_profile_manifest.py",
+                "mu_build_script": "Tools/build-windows-native.sh",
                 "mu_output": "build/m2-pro",
                 "m1n1_output": "build/m1n1-unified",
                 "default_profile": "ans-gpu-wireless",

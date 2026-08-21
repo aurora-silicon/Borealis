@@ -5,7 +5,6 @@
   "boot_runner": "targets/j414s/launch-windows.sh",
   "mu_profile_manifest": "Tools/mu_profile_manifest.py",
   "mu_build_script": "Tools/build-windows-native.sh",
-  "m1n1_build_script": "tools/build-windows-unified.py",
   "mu_output": "build/m2-pro",
   "m1n1_output": "build/m1n1-unified",
   "default_profile": "internal-storage",

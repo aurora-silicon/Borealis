@@ -11,6 +11,10 @@ from .source_state import git_source_state
 from .target import TargetSpec
 
 
+M1N1_MANIFEST_SCHEMA = "ntasi.m1n1-unified.v2"
+M1N1_BUILDER = "tools/build.py"
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -49,7 +53,7 @@ class M1N1Builder:
             {"line": line, "initialized": not line.startswith("-")}
             for line in completed.stdout.splitlines()
         ]
-        builder = self.target.m1n1_build_script
+        builder = self.config.m1n1 / M1N1_BUILDER
         return {
             "branch": branch,
             "commit": commit,
@@ -73,14 +77,10 @@ class M1N1Builder:
         if not manifest_path.is_file():
             return {"ready": False, "commit": commit, "path": str(artifacts)}
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        schema = manifest.get("schema")
-        target_matches = (
-            schema == "ntasi.j414s.m1n1-unified.v1" and self.target.name == "j414s"
-        ) or (
-            schema == "ntasi.m1n1-unified.v2"
-            and manifest.get("target") == self.target.name
-        )
-        if not target_matches:
+        if (
+            manifest.get("schema") != M1N1_MANIFEST_SCHEMA
+            or manifest.get("target") != self.target.name
+        ):
             raise RuntimeError(f"unexpected m1n1 manifest schema: {manifest_path}")
         if manifest.get("source", {}).get("commit") != commit:
             raise RuntimeError(f"m1n1 manifest does not describe current HEAD: {manifest_path}")
@@ -110,18 +110,23 @@ class M1N1Builder:
         }
 
     def build(self, *, jobs: int | None = None, initialize=True, validate_only=False) -> dict:
-        builder = self.target.m1n1_build_script
+        """Run m1n1's own builder and verify what it sealed.
+
+        Each repo owns its build infrastructure. auroradbg composes them, so
+        the only thing here is invoking tools/build.py and checking the
+        artifact it produced against the source it was produced from.
+        """
+        builder = self.config.m1n1 / M1N1_BUILDER
         if not builder.is_file():
-            raise FileNotFoundError(f"unified m1n1 builder not found: {builder}")
+            raise FileNotFoundError(f"m1n1 builder not found: {builder}")
         if initialize and not validate_only:
             initialized = subprocess.run(
                 ["git", "-C", str(self.config.m1n1), "submodule", "update", "--init", "--recursive"],
-                check=False,
-                capture_output=True,
-                text=True,
+                check=False, capture_output=True, text=True,
             )
             if initialized.returncode:
                 raise RuntimeError(initialized.stdout + initialized.stderr)
+
         command = [
             str(self.config.python), str(builder),
             "--target", self.target.name,
@@ -131,16 +136,13 @@ class M1N1Builder:
             command.extend(("--jobs", str(jobs)))
         if validate_only:
             command.append("--validate-only")
+
         source = git_source_state(self.config.m1n1)
         env = os.environ.copy()
         env["AURORADBG_SOURCE_FINGERPRINT"] = source.fingerprint
         completed = subprocess.run(
-            command,
-            cwd=self.config.m1n1,
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
+            command, cwd=self.config.m1n1, env=env,
+            check=False, capture_output=True, text=True,
         )
         if completed.returncode:
             raise RuntimeError(completed.stdout + completed.stderr)
