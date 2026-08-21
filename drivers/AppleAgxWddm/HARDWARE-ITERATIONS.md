@@ -285,3 +285,52 @@ supersedes its implementation.
   `build/gputriage/live696-cycle2-closed.txt`,
   `build/gputriage/live696-notepad-open.txt`, and
   `build/gputriage/live696-notepad-closed.txt`.
+
+## 0.1.697 — rotated render targets match physical flips; retired chains remain leased
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: boot-time bind; devnode `CM_PROB_NONE`; diagnostics level 2.
+- Proven correction: separating the OM render-target snapshot from its
+  non-overlapping pixel-UAV suffix rebound DWM's host RTV to the same resource
+  identity that DXGI rotated and the KMD scanned out. Fullscreen completion
+  records were `state=1` and all 1450 scanout pages were nonzero. The prior
+  alternating all-zero primary was not reproduced.
+- Stability result: Notepad and Windows Terminal opened and closed
+  interactively with no TDR, poison, KICK failure, allocation-create failure,
+  or DWM restart. Production device stop completed in about one second and DWM
+  remained responsive on software rendering.
+- Remaining failure: one app churn cycle increased pool leases from 14901 to
+  19271 pages while noncached free pages fell by 4362. The display cache had
+  mapped seven surfaces but retired none, and four allocation destroys remained
+  pending. The obsolete three-buffer fullscreen chain therefore stayed pinned
+  after the replacement chain was active.
+- Preserved host evidence: `build/gputriage/live697-baseline.txt` and the
+  corresponding fresh app-open/app-close pool snapshots.
+
+## 0.1.698 — scanout retirement works; cached-elastic list races and bugchecks
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem296.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; guest log epoch `b007a269-1660-42bb-9c97-2c1ea512bd68`.
+- KMD SHA-256:
+  `29DAFD71D0840B8500C4E38762E041C6971FD4A70D70D64A3236B98A82F0CDBA`
+- Triton SHA-256:
+  `B9F18879E48F0A5C8AA8619F91843A5AF480299732A62DF81D1FBD3110B471D0`
+- Proven correction: the new retirement path executed on hardware before app
+  churn (`retirements=1`, `reaped=1`, pending destroys zero). Direct display
+  remained active with 70 flips, fullscreen completion `state=1`, and all 1450
+  scanout pages nonzero. There was no TDR, poison, KICK failure, or allocation
+  failure in the baseline.
+- Failure: starting Notepad and Terminal triggered bugcheck `0x139`, parameter
+  1=`3` (`FAST_FAIL_CORRUPT_LIST_ENTRY`). EL2 placed the failing BRK at the
+  `InsertTailList` in `AgxwBackingPoolElasticAllocateLocked`; a concurrent CPU
+  in `AgxwOpenAllocationImpl` was incidental. Static reconstruction found the
+  exact race introduced in 0.1.696: cached fallback provisioning called the
+  `Locked` elastic allocator without `DeviceLock`, while queue allocation and
+  deferred display retirement inserted/removed the same list under that lock.
+- Preserved evidence: `build/gputriage/live698-baseline.txt`,
+  `build/gputriage/live698-bugcheck-hv-state.txt`,
+  `build/gputriage/live698-bugcheck-snapshot.txt`, and
+  `build/gputriage/live698-bugcheck-hint.txt`.
