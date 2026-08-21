@@ -1726,8 +1726,10 @@ typedef struct _AGXW_SOURCE_ALIAS_BATCH {
      * passed to the SAME scratch map/unmap helpers, so the batched window
      * inherits their IRQL ceiling, slot exclusion and unmap bugcheck. */
     AGXW_ALLOCATION_SOURCE_ALIAS Alias;
+    AGXW_ALLOCATION_SOURCE_ALIAS BackingAlias;
     PMDL BackingMdl;
     PVOID Mapping;
+    PVOID BackingMapping;
     PVOID BackingCpuAddress;
     SIZE_T PageCount;
 } AGXW_SOURCE_ALIAS_BATCH;
@@ -1835,7 +1837,7 @@ static SIZE_T AgxwMemorySourceAliasBatchMapLocked(
     BOOLEAN *Usable)
 {
     MEMORY_CACHING_TYPE cache;
-    PUCHAR backing_base;
+    MEMORY_CACHING_TYPE backing_cache;
     PPFN_NUMBER source_pfns;
     PPFN_NUMBER backing_pfns;
     SIZE_T capacity;
@@ -1859,13 +1861,14 @@ static SIZE_T AgxwMemorySourceAliasBatchMapLocked(
     capacity = (SIZE_T)Adapter->AllocationSourceAliasBatchPageCapacity;
     /* Everything the single-page window implicitly relied on is made explicit
      * here, because a run is only admissible if every record in it agrees:
-     * one cache type for one mapping, one 16-KiB leaf per record at
-     * ByteOffset 0, and a backing whose CPU address continues the previous
-     * record's -- which the block allocator guarantees by construction
-     * (lease_cpu + index * 16 KiB) but which is cheap to prove rather than
-     * assume.  Any disagreement simply ends the run. */
+     * one cache type per mapping and one 16-KiB leaf per record at ByteOffset
+     * 0. Backing CPU virtual addresses need NOT be contiguous: cached spill
+     * and elastic blocks legitimately stitch an allocation from multiple
+     * chunks. The backing PFNs are mapped into the second pre-reserved batch
+     * window below, so virtual chunk boundaries cannot reject an otherwise
+     * valid physical record run. */
     cache = Records[StartIndex].Alias.CacheType;
-    backing_base = (PUCHAR)Records[StartIndex].Backing.CpuAddress;
+    backing_cache = Records[StartIndex].Backing.CacheType;
     run = 0u;
     for (index = StartIndex; index < LimitIndex && run < capacity; index++) {
         const AGXW_ALLOCATION_FALLBACK_RECORD *record = &Records[index];
@@ -1878,12 +1881,11 @@ static SIZE_T AgxwMemorySourceAliasBatchMapLocked(
             MmGetMdlByteOffset(record->Alias.Mdl) != 0u ||
             record->Backing.Mdl == NULL ||
             record->Backing.CpuAddress == NULL ||
+            record->Backing.CacheType != backing_cache ||
             (record->Backing.Mdl->MdlFlags & MDL_PAGES_LOCKED) == 0 ||
             MmGetMdlByteCount(record->Backing.Mdl) !=
                 NTASI_AGX_BO_UAT_PAGE_SIZE ||
-            MmGetMdlByteOffset(record->Backing.Mdl) != 0u ||
-            (PUCHAR)record->Backing.CpuAddress !=
-                backing_base + run * NTASI_AGX_BO_UAT_PAGE_SIZE)
+            MmGetMdlByteOffset(record->Backing.Mdl) != 0u)
             break;
         run++;
     }
@@ -1920,6 +1922,9 @@ static SIZE_T AgxwMemorySourceAliasBatchMapLocked(
         MDL_PAGES_LOCKED;
     Batch->Alias.Mdl = Adapter->AllocationSourceAliasBatchMdl;
     Batch->Alias.CacheType = cache;
+    Batch->BackingAlias.Mdl =
+        Adapter->AllocationSourceAliasBatchBackingMdl;
+    Batch->BackingAlias.CacheType = backing_cache;
     Batch->Mapping = AgxwMemorySourceAliasMapLocked(
         Adapter, &Batch->Alias, AGXW_SOURCE_ALIAS_BATCH_SLOT);
     if (Batch->Mapping == NULL) {
@@ -1933,9 +1938,26 @@ static SIZE_T AgxwMemorySourceAliasBatchMapLocked(
         *Usable = FALSE;
         return 0u;
     }
+    Batch->BackingMapping = AgxwMemorySourceAliasMapLocked(
+        Adapter, &Batch->BackingAlias,
+        AGXW_CDD_BATCH_DESTINATION_SLOT);
+    if (Batch->BackingMapping == NULL) {
+        AgxwMemorySourceAliasUnmapLocked(
+            Adapter, &Batch->Alias, Batch->Mapping,
+            AGXW_SOURCE_ALIAS_BATCH_SLOT);
+        Adapter->AllocationSourceAliasBatchMdl->MdlFlags &=
+            ~MDL_PAGES_LOCKED;
+        Adapter->AllocationSourceAliasBatchBackingMdl->MdlFlags &=
+            ~MDL_PAGES_LOCKED;
+        (VOID)InterlockedIncrement(
+            &Adapter->AllocationSourceAliasBatchMapFailures);
+        RtlZeroMemory(Batch, sizeof(*Batch));
+        *Usable = FALSE;
+        return 0u;
+    }
     Batch->Adapter = Adapter;
     Batch->BackingMdl = Adapter->AllocationSourceAliasBatchBackingMdl;
-    Batch->BackingCpuAddress = backing_base;
+    Batch->BackingCpuAddress = Batch->BackingMapping;
     Batch->PageCount = run;
     (VOID)InterlockedIncrement(&Adapter->AllocationSourceAliasBatchMaps);
     (VOID)InterlockedExchangeAdd(
@@ -1957,13 +1979,17 @@ static VOID AgxwMemorySourceAliasBatchUnmapLocked(
                      0x41575837u, 0u, 0u, 0u);
     adapter = Batch->Adapter;
     if (adapter == NULL || Batch->Alias.Mdl == NULL ||
-        Batch->Mapping == NULL ||
+        Batch->Mapping == NULL || Batch->BackingAlias.Mdl == NULL ||
+        Batch->BackingMapping == NULL ||
         Batch->Alias.Mdl != adapter->AllocationSourceAliasBatchMdl)
         KeBugCheckEx(DRIVER_VERIFIER_DETECTED_VIOLATION,
                      0x41575837u, (ULONG_PTR)adapter,
                      (ULONG_PTR)Batch->Mapping, Batch->PageCount);
     /* Same helper the single-page windows use: it owns the IRQL ceiling, the
      * slot-exclusion release and the paired-lease bugcheck. */
+    AgxwMemorySourceAliasUnmapLocked(
+        adapter, &Batch->BackingAlias, Batch->BackingMapping,
+        AGXW_CDD_BATCH_DESTINATION_SLOT);
     AgxwMemorySourceAliasUnmapLocked(
         adapter, &Batch->Alias, Batch->Mapping,
         AGXW_SOURCE_ALIAS_BATCH_SLOT);

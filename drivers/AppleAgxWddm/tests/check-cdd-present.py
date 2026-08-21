@@ -175,6 +175,20 @@ require("AgxwCddCopyFallbackRectFromGpuVaLocked(" in MEMORY and
         execute.index("AgxwCddCopyFallbackRectFromGpuVaLocked(") <
             execute.index("agxw_cdd_row_map_count_add("),
         "GPU-VA dirty rectangles do not batch the destination before rows")
+source_batch = MEMORY[
+    MEMORY.index("static SIZE_T AgxwMemorySourceAliasBatchMapLocked(") :
+    MEMORY.index("static VOID AgxwMemorySourceAliasBatchUnmapLocked(")
+]
+source_batch_unmap = MEMORY[
+    MEMORY.index("static VOID AgxwMemorySourceAliasBatchUnmapLocked(") :
+    MEMORY.index("static NTSTATUS AgxwMemoryFallbackRecordsProvision(")
+]
+require("Batch->BackingAlias.Mdl" in source_batch and
+        "AGXW_CDD_BATCH_DESTINATION_SLOT" in source_batch and
+        "Batch->BackingCpuAddress = Batch->BackingMapping;" in source_batch and
+        "Backing.CpuAddress !=" not in source_batch and
+        "&Batch->BackingAlias, Batch->BackingMapping" in source_batch_unmap,
+        "fallback batches still require contiguous backing CPU virtual addresses")
 linear_helper = MEMORY[
     MEMORY.index("static NTSTATUS AgxwCddCopyLinearFromGpuVaLocked(") :
     MEMORY.index("static NTSTATUS AgxwCddFillFallbackRowLocked(")

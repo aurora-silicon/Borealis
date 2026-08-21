@@ -1781,7 +1781,12 @@ Provider    = %ProviderString%
 ; rectangle, source alias spans are preflight-capped at 128, noncached pages
 ; skip global cache rendezvous, and the same 50 ms deadline is checked between
 ; rows. No allocation or per-row destination map occurs in the copy path.
-DriverVer   = 08/21/2026,0.1.677.0
+; 0.1.678 removes the last false batch predicate exposed by hardware: fallback
+; backing pages may cross CPU-virtual pool chunks even though their retained
+; PFN vector is complete. Both alias and backing PFN vectors are now mapped
+; through the two pre-reserved windows, so chunk boundaries do not split or
+; reject an otherwise valid dirty-rectangle run.
+DriverVer   = 08/21/2026,0.1.678.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
