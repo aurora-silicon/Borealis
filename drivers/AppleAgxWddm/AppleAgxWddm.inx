@@ -1828,7 +1828,10 @@ Provider    = %ProviderString%
 ; 0.1.696 gives cached fallback allocations chunked elastic CPU views before
 ; any noncached spill, and confines the spill to the head outside the direct
 ; scanout reserve. This removes the 64 MiB MDL ceiling and primary starvation.
-DriverVer   = 08/21/2026,0.1.696.0
+; 0.1.697 correlates each fullscreen PBE target with its retained allocation
+; and completion-time backing content, isolating the blank primary without
+; changing DXGI rotation or enabling CDD.
+DriverVer   = 08/21/2026,0.1.697.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

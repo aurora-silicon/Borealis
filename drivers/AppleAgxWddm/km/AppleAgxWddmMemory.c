@@ -4904,6 +4904,7 @@ static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
     PVOID source_mapping = NULL;
     SIZE_T subpage;
     NTSTATUS status;
+    uint32_t diagnostic_page_or = 0u;
 
     if (Reference->Finalized != 0u)
         return STATUS_SUCCESS;
@@ -4926,7 +4927,6 @@ static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
         AgxwDiagnosticsCaptureEnabled(Adapter)) {
         const volatile UCHAR *bytes =
             (const volatile UCHAR *)backing->CpuAddress;
-        uint32_t page_or = 0u;
         SIZE_T quarter;
         SIZE_T byte;
 
@@ -4941,18 +4941,22 @@ static NTSTATUS AgxwFinalizeAllocationShadowReferenceLocked(
                 quarter * (NTASI_AGX_BO_UAT_PAGE_SIZE / 4u);
 
             for (byte = 0u; byte < 16u; byte++)
-                page_or |= bytes[offset + byte];
+                diagnostic_page_or |= bytes[offset + byte];
         }
+        Reference->DiagnosticSampled = 1u;
+        Reference->DiagnosticByteOr = (uint8_t)diagnostic_page_or;
         (VOID)InterlockedIncrement(
             &Adapter->ScanoutWritebackSamplePages);
-        if (page_or != 0u) {
+        if (diagnostic_page_or != 0u) {
             (VOID)InterlockedIncrement(
                 &Adapter->ScanoutWritebackNonzeroPages);
             (VOID)InterlockedOr(
-                &Adapter->ScanoutWritebackByteOr, (LONG)page_or);
+                &Adapter->ScanoutWritebackByteOr,
+                (LONG)diagnostic_page_or);
         }
         (VOID)InterlockedExchange(
-            &Adapter->ScanoutWritebackLastPageOr, (LONG)page_or);
+            &Adapter->ScanoutWritebackLastPageOr,
+            (LONG)diagnostic_page_or);
     }
     if (CopyOut) {
         if (!AgxwAllocationSourcePagesMapped(

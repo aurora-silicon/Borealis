@@ -32,6 +32,7 @@ class RotateViewsContract(unittest.TestCase):
             "IsShared",
             "IsPresentable",
             "OwnsKmResource",
+            "HoldsDeviceRef",
             "UsesCpuPresentCopy",
             "IsLinearScanout",
         ):
@@ -53,6 +54,7 @@ class RotateViewsContract(unittest.TestCase):
         self.assertNotIn("tritonResourceRecreateViews(", rotate)
 
         for token in (
+            "OMGetRenderTargets",
             "OMGetRenderTargetsAndUnorderedAccessViews",
             "CSGetUnorderedAccessViews",
             "VSGetShaderResources",
@@ -77,13 +79,37 @@ class RotateViewsContract(unittest.TestCase):
 
     def test_snapshot_precedes_recreation_and_rebind(self) -> None:
         rotate = VIEW[VIEW.index("tritonRotateResourceViews(") :]
-        snapshot = rotate.index("OMGetRenderTargetsAndUnorderedAccessViews")
+        snapshot = rotate.index("OMGetRenderTargets(")
         recreate = rotate.index("tritonResourceRecreateViews(")
         rebind = rotate.index("OMSetRenderTargets(")
         release = rotate.index("ID3D11RenderTargetView_Release(oldRtvs[i])")
         self.assertLess(snapshot, recreate)
         self.assertLess(recreate, rebind)
         self.assertLess(rebind, release)
+
+    def test_om_snapshot_uses_nonoverlapping_uav_suffix(self) -> None:
+        rotate = VIEW[VIEW.index("tritonRotateResourceViews(") :]
+        rtv_snapshot = rotate.index("OMGetRenderTargets(")
+        rtv_count = rotate.index("boundRtvCount = i + 1u;")
+        uav_snapshot = rotate.index(
+            "OMGetRenderTargetsAndUnorderedAccessViews("
+        )
+        self.assertLess(rtv_snapshot, rtv_count)
+        self.assertLess(rtv_count, uav_snapshot)
+        self.assertIn(
+            "pD->pCtx1, 0, NULL, NULL, boundRtvCount,",
+            rotate,
+        )
+        self.assertIn(
+            "D3D11_1_UAV_SLOT_COUNT - boundRtvCount,",
+            rotate,
+        )
+        self.assertIn("&oldOmUavs[boundRtvCount]", rotate)
+        self.assertNotIn(
+            "D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRtvs,\n"
+            "            &oldDsv, 0, D3D11_1_UAV_SLOT_COUNT, oldOmUavs",
+            rotate,
+        )
 
 
 if __name__ == "__main__":

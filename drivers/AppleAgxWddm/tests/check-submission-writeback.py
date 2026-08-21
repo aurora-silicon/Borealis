@@ -264,6 +264,27 @@ require(
         < finalize_token.index("AgxwReleaseAllocationShadowSubmission("),
     "success/fault finalization or post-copy gate release drifted",
 )
+require(
+    "DiagFullscreenRenderSerial" in QUEUE
+    and "DiagFullscreenTargetPhysical" in QUEUE
+    and "reference->PhysicalAddress == target_page" in finalize_token
+    and "reference->Allocation != allocation" in finalize_token
+    and "reference->DiagnosticSampled == 0u" in finalize_token
+    and "event->completion_serial" in finalize_token
+    and finalize_token.index("event->completion_state")
+        < finalize_token.index("event->completion_serial"),
+    "fullscreen completion evidence is not tied to the exact writeback allocation",
+)
+require(
+    "Reference->DiagnosticSampled = 1u" in finalize
+    and "Reference->DiagnosticByteOr" in finalize,
+    "completion-time scanout sample is not retained per writeback page",
+)
+require(
+    "AgxwQueueSubmitBackingSetFullscreenDiagnosticLocked(" in SUBMIT
+    and "target_walk == NTASI_AGX_UAT_OK" in SUBMIT,
+    "fullscreen PBE target is not attached to its submission token",
+)
 
 require(
     "drm_asahi_attachment is explicitly the shader write set" in SUBMIT,

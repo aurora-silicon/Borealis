@@ -175,6 +175,8 @@ struct _AGXW_SUBMIT_BACKING {
     PAGXW_SUBMISSION_SHADOW_REFERENCE WritebackReferences;
     uint32_t WritebackCount;
     uint32_t WritebackCapacity;
+    uint32_t DiagFullscreenRenderSerial;
+    uint64_t DiagFullscreenTargetPhysical;
     PAGXW_SUBMISSION_SHADOW_REFERENCE ReadReferences;
     uint32_t ReadCount;
     uint32_t ReadCapacity;
@@ -5654,6 +5656,19 @@ BOOLEAN AgxwQueueSubmitBackingHasWritebackLocked(
 }
 
 _Use_decl_annotations_
+VOID AgxwQueueSubmitBackingSetFullscreenDiagnosticLocked(
+    PAGXW_SUBMIT_BACKING Backing, uint32_t RenderSerial,
+    uint64_t TargetPhysical)
+{
+    if (Backing == NULL || RenderSerial == 0u || TargetPhysical == 0u ||
+        Backing->GlobalPublished || Backing->VmPublished ||
+        Backing->Token != 0u)
+        return;
+    Backing->DiagFullscreenRenderSerial = RenderSerial;
+    Backing->DiagFullscreenTargetPhysical = TargetPhysical;
+}
+
+_Use_decl_annotations_
 NTSTATUS AgxwQueueSubmitBackingValidateWritebackLocked(
     PAGXW_ADAPTER Adapter, const AGXW_SUBMIT_BACKING *Backing)
 {
@@ -5936,6 +5951,63 @@ NTSTATUS AgxwQueueSubmitBackingFinalizeWritebackTokenLocked(
                 Adapter, &backing->WritebackReferences[index]);
         if (!NT_SUCCESS(status))
             return status;
+    }
+    if (backing->DiagFullscreenRenderSerial != 0u) {
+        struct agxw_fullscreen_render_event *event;
+        PAGXW_SUBMISSION_SHADOW_REFERENCE target = NULL;
+        PAGXW_ALLOCATION allocation = NULL;
+        uint64_t allocation_value = 0u;
+        uint64_t target_page =
+            backing->DiagFullscreenTargetPhysical &
+            ~(uint64_t)(NTASI_AGX_BO_UAT_PAGE_SIZE - 1u);
+        uint32_t sample_pages = 0u;
+        uint32_t nonzero_pages = 0u;
+        uint32_t byte_or = 0u;
+
+        for (index = 0u; index < backing->WritebackCapacity; index++) {
+            PAGXW_SUBMISSION_SHADOW_REFERENCE reference =
+                &backing->WritebackReferences[index];
+
+            if (reference->Allocation != NULL &&
+                reference->PhysicalAddress == target_page) {
+                target = reference;
+                allocation = reference->Allocation;
+                break;
+            }
+        }
+        if (allocation != NULL) {
+            allocation_value = (uint64_t)(ULONG_PTR)allocation;
+            for (index = 0u; index < backing->WritebackCapacity; index++) {
+                PAGXW_SUBMISSION_SHADOW_REFERENCE reference =
+                    &backing->WritebackReferences[index];
+
+                if (reference->Allocation != allocation ||
+                    reference->DiagnosticSampled == 0u)
+                    continue;
+                sample_pages++;
+                byte_or |= reference->DiagnosticByteOr;
+                if (reference->DiagnosticByteOr != 0u)
+                    nonzero_pages++;
+            }
+        }
+        event = &Adapter->FullscreenRenderEvents[
+            (backing->DiagFullscreenRenderSerial - 1u) %
+                AGXW_SCANOUT_EVENT_RING_COUNT];
+        if (event->serial == backing->DiagFullscreenRenderSerial) {
+            event->allocation_low = (uint32_t)allocation_value;
+            event->allocation_high = (uint32_t)(allocation_value >> 32);
+            event->allocation_page_index =
+                target != NULL ? (uint32_t)target->PageIndex : UINT32_MAX;
+            event->completion_sample_pages = sample_pages;
+            event->completion_nonzero_pages = nonzero_pages;
+            event->completion_byte_or = byte_or;
+            event->completion_state =
+                Succeeded ? (target != NULL ? 1u : 2u) : 3u;
+            KeMemoryBarrier();
+            (void)InterlockedExchange(
+                (volatile LONG *)&event->completion_serial,
+                (LONG)backing->DiagFullscreenRenderSerial);
+        }
     }
     backing->CompletionSucceeded = Succeeded ? TRUE : FALSE;
     backing->WritebackFinalized = TRUE;

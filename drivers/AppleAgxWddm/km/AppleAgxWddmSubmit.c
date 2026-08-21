@@ -981,7 +981,7 @@ static VOID AgxwSubmitDiagStore64(
     (void)InterlockedExchange(High, (LONG)(uint32_t)(Value >> 32));
 }
 
-static VOID AgxwSubmitDiagRecordFullscreenRender(
+static LONG AgxwSubmitDiagRecordFullscreenRender(
     _Inout_ PAGXW_ADAPTER Adapter, uint32_t SubmitGeneration,
     uint32_t Width, uint32_t Height, uint64_t TargetDva,
     uint64_t TargetPa, int WalkStatus)
@@ -996,7 +996,7 @@ static VOID AgxwSubmitDiagRecordFullscreenRender(
     }
     event = &Adapter->FullscreenRenderEvents[
         ((uint32_t)serial - 1u) % AGXW_SCANOUT_EVENT_RING_COUNT];
-    event->serial = 0u;
+    RtlZeroMemory(event, sizeof(*event));
     event->submit_generation = SubmitGeneration;
     event->width = Width;
     event->height = Height;
@@ -1007,6 +1007,7 @@ static VOID AgxwSubmitDiagRecordFullscreenRender(
     event->walk_status = WalkStatus;
     KeMemoryBarrier();
     (void)InterlockedExchange((volatile LONG *)&event->serial, serial);
+    return serial;
 }
 
 /* Name the GPU VA that failed a submission-validation UAT walk.  Sticky-first:
@@ -3017,7 +3018,7 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
     _In_ const AGXW_SUBMIT_CONTEXT_VIEW *View,
     _In_ const struct ntasi_agx_submit_plan *Plan,
     _In_ const struct ntasi_agx_submission_memory_plan *Memory,
-    _In_ const AGXW_SUBMIT_BACKING *Backing,
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
     _In_ const struct agxw_submit_transaction *Transaction,
     uint64_t SchedulerFence, uint32_t InitPredictionValid,
     uint32_t InitPredicted, uint64_t ActualInitMask)
@@ -3497,13 +3498,20 @@ static VOID AgxwSubmitDiagCaptureRenderMaterializedLocked(
             (void)InterlockedExchange(
                 &Adapter->FullscreenRenderTargetWalkStatus,
                 (LONG)target_walk);
-            AgxwSubmitDiagRecordFullscreenRender(
-                Adapter,
-                (uint32_t)InterlockedCompareExchange(
-                    &Adapter->SubmitDiagGeneration, 0, 0),
-                render->width_px, render->height_px, eot_pbe_target,
-                target_walk == NTASI_AGX_UAT_OK ? target_physical : 0u,
-                target_walk);
+            {
+                LONG render_serial = AgxwSubmitDiagRecordFullscreenRender(
+                    Adapter,
+                    (uint32_t)InterlockedCompareExchange(
+                        &Adapter->SubmitDiagGeneration, 0, 0),
+                    render->width_px, render->height_px, eot_pbe_target,
+                    target_walk == NTASI_AGX_UAT_OK ? target_physical : 0u,
+                    target_walk);
+
+                if (target_walk == NTASI_AGX_UAT_OK) {
+                    AgxwQueueSubmitBackingSetFullscreenDiagnosticLocked(
+                        Backing, (uint32_t)render_serial, target_physical);
+                }
+            }
         }
     }
     {

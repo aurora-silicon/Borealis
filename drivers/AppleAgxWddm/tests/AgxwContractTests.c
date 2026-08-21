@@ -42,10 +42,10 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 9512,
-          "paging diagnostics v101 is 9512 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 101,
-          "paging diagnostics version 101");
+    check(sizeof(struct agxw_paging_diagnostics) == 9768,
+          "paging diagnostics v102 is 9768 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 102,
+          "paging diagnostics version 102");
     /* v94 appended the adoption-chain discriminators and the flip-retirement
      * PA after the v93 tail. */
     check(offsetof(struct agxw_paging_diagnostics,
@@ -64,38 +64,38 @@ static void test_layout(void)
                    fullscreen_render_event_count) == 8720,
           "fullscreen_render_event_count appends v96 at +8720");
     check(offsetof(struct agxw_paging_diagnostics,
-                   scanout_event_count) == 9016,
-          "scanout_event_count follows the v96 render ring at +9016");
+                   scanout_event_count) == 9272,
+          "scanout_event_count follows the extended render ring at +9272");
     check(offsetof(struct agxw_paging_diagnostics,
-                   scanout_events) == 9024,
-          "scanout event ring terminates v96 from +9024");
+                   scanout_events) == 9280,
+          "scanout event ring follows the render ring at +9280");
     check(offsetof(struct agxw_paging_diagnostics,
-                   scanout_writeback_sample_pages) == 9376,
-          "scanout writeback samples append v97 at +9376");
+                   scanout_writeback_sample_pages) == 9632,
+          "scanout writeback samples append at +9632");
     check(offsetof(struct agxw_paging_diagnostics,
-                   scanout_writeback_last_page_or) == 9388,
-          "scanout writeback last page terminates v97 at +9388");
+                   scanout_writeback_last_page_or) == 9644,
+          "scanout writeback last page terminates at +9644");
     check(offsetof(struct agxw_paging_diagnostics,
-                   preempt_immediate_attempts) == 9392,
-          "preempt immediate census appends v98 at +9392");
+                   preempt_immediate_attempts) == 9648,
+          "preempt immediate census appends at +9648");
     check(offsetof(struct agxw_paging_diagnostics,
-                   preempt_deferred_successes) == 9452,
-          "preempt deferred successes terminate v98 at +9452");
+                   preempt_deferred_successes) == 9708,
+          "preempt deferred successes terminate at +9708");
     check(offsetof(struct agxw_paging_diagnostics,
-                   completion_post_notify_marked) == 9456,
-          "post-notify cleanup appends v99 at +9456");
+                   completion_post_notify_marked) == 9712,
+          "post-notify cleanup appends at +9712");
     check(offsetof(struct agxw_paging_diagnostics,
-                   completion_post_notify_retire_status) == 9468,
-          "post-notify cleanup status terminates v99 at +9468");
+                   completion_post_notify_retire_status) == 9724,
+          "post-notify cleanup status terminates at +9724");
     check(offsetof(struct agxw_paging_diagnostics,
-                   submit_ddi_first_failure_entry) == 9472,
-          "first rejected-submit identity appends v100 at +9472");
+                   submit_ddi_first_failure_entry) == 9728,
+          "first rejected-submit identity appends at +9728");
     check(offsetof(struct agxw_paging_diagnostics,
-                   submit_ddi_first_failure_owner_pid) == 9500,
-          "first rejected-submit identity terminates v100 at +9500");
+                   submit_ddi_first_failure_owner_pid) == 9756,
+          "first rejected-submit identity terminates at +9756");
     check(offsetof(struct agxw_paging_diagnostics,
-                   submit_ddi_first_failure_plan_va_low) == 9504,
-          "strict-plan failure VA appends v101 at +9504");
+                   submit_ddi_first_failure_plan_va_low) == 9760,
+          "strict-plan failure VA appends at +9760");
     /* v92 appended the CreateAllocation scanout-candidate census after the
      * v91 tail; v93 appended the unbound-alias NULL counter after that. */
     check(offsetof(struct agxw_paging_diagnostics,

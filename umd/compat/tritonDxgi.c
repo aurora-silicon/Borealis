@@ -644,7 +644,7 @@ tritonDxgiRotateResourceIdentities(
     ID3D11Texture2D *presentStaging;
     SIZE_T presentAllocationSize;
     SIZE_T scanoutRowPitch;
-    BOOL shared, presentable, ownsKmResource;
+    BOOL shared, presentable, ownsKmResource, holdsDeviceRef;
     BOOL usesCpuPresentCopy;
     BOOL linearScanout;
     BOOL deallocateByRuntimeResource;
@@ -673,6 +673,7 @@ tritonDxgiRotateResourceIdentities(
     shared = first->IsShared;
     presentable = first->IsPresentable;
     ownsKmResource = first->OwnsKmResource;
+    holdsDeviceRef = first->HoldsDeviceRef;
     usesCpuPresentCopy = first->UsesCpuPresentCopy;
     linearScanout = first->IsLinearScanout;
     deallocateByRuntimeResource = first->DeallocateByRuntimeResource;
@@ -691,6 +692,7 @@ tritonDxgiRotateResourceIdentities(
         a->IsShared = b->IsShared;
         a->IsPresentable = b->IsPresentable;
         a->OwnsKmResource = b->OwnsKmResource;
+        a->HoldsDeviceRef = b->HoldsDeviceRef;
         a->UsesCpuPresentCopy = b->UsesCpuPresentCopy;
         a->IsLinearScanout = b->IsLinearScanout;
         a->DeallocateByRuntimeResource =
@@ -711,6 +713,7 @@ tritonDxgiRotateResourceIdentities(
         last->IsShared = shared;
         last->IsPresentable = presentable;
         last->OwnsKmResource = ownsKmResource;
+        last->HoldsDeviceRef = holdsDeviceRef;
         last->UsesCpuPresentCopy = usesCpuPresentCopy;
         last->IsLinearScanout = linearScanout;
         last->DeallocateByRuntimeResource =

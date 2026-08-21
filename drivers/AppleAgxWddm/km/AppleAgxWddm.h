@@ -233,6 +233,8 @@ typedef struct _AGXW_SUBMISSION_SHADOW_REFERENCE {
     uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES];
     uint8_t GpuWriteOwned;
     uint8_t Finalized;
+    uint8_t DiagnosticSampled;
+    uint8_t DiagnosticByteOr;
 } AGXW_SUBMISSION_SHADOW_REFERENCE,
     *PAGXW_SUBMISSION_SHADOW_REFERENCE;
 /* Opaque retained physical leaf for direct scanout. Callers consume only
@@ -3014,8 +3016,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x57b08 for the v100 D3D12 placement-fence queue state. */
 /* 0x57f40 -> 0x57f48 for the append-only CDD destination batch window;
  * -> 0x57f68 for diagnostics-v100 first-failure identity;
- * -> 0x57f70 for diagnostics-v101 strict-plan failure VA. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x57f70u,
+ * -> 0x57f70 for diagnostics-v101 strict-plan failure VA;
+ * -> 0x58070 for diagnostics-v102 per-primary completion evidence. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58070u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,
@@ -3916,6 +3919,10 @@ NTSTATUS AgxwQueueSubmitBackingRetainWritebackPhysicalLocked(
     _In_ uint64_t PhysicalAddress);
 BOOLEAN AgxwQueueSubmitBackingHasWritebackLocked(
     _In_ const AGXW_SUBMIT_BACKING *Backing);
+VOID AgxwQueueSubmitBackingSetFullscreenDiagnosticLocked(
+    _Inout_ PAGXW_SUBMIT_BACKING Backing,
+    uint32_t RenderSerial,
+    uint64_t TargetPhysical);
 NTSTATUS AgxwQueueSubmitBackingValidateWritebackLocked(
     _Inout_ PAGXW_ADAPTER Adapter,
     _In_ const AGXW_SUBMIT_BACKING *Backing);

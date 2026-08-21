@@ -2172,6 +2172,28 @@ paging_diagnostics:
                            event->target_dva_high, event->target_dva_low,
                            event->target_pa_high, event->target_pa_low,
                            event->walk_status);
+                    if (diagnostics.version >= 102u) {
+                        if (event->completion_serial == event->serial) {
+                            printf("FULLSCREEN_COMPLETION serial=%" PRIu32
+                                   " state=%" PRIu32
+                                   " allocation=0x%08" PRIx32 "%08" PRIx32
+                                   " page=%" PRIu32
+                                   " sample=%" PRIu32
+                                   " nonzero=%" PRIu32
+                                   " byte_or=0x%02" PRIx32 "\n",
+                                   event->serial, event->completion_state,
+                                   event->allocation_high,
+                                   event->allocation_low,
+                                   event->allocation_page_index,
+                                   event->completion_sample_pages,
+                                   event->completion_nonzero_pages,
+                                   event->completion_byte_or);
+                        } else {
+                            printf("FULLSCREEN_COMPLETION serial=%" PRIu32
+                                   " state=pending\n",
+                                   event->serial);
+                        }
+                    }
                 }
                 first = diagnostics.scanout_event_count >
                                 AGXW_SCANOUT_EVENT_RING_COUNT

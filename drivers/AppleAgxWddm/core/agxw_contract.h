@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 101u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 102u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -172,6 +172,18 @@ struct agxw_fullscreen_render_event {
     uint32_t target_pa_low;
     uint32_t target_pa_high;
     int32_t walk_status;
+    /* v102: completion-time identity/content proof. completion_serial is
+     * published last and must equal serial before these fields are consumed.
+     * State 1 is a successful writeback-set match, 2 means the PBE target was
+     * absent from that set, and 3 records a failed GPU completion. */
+    uint32_t completion_serial;
+    uint32_t allocation_low;
+    uint32_t allocation_high;
+    uint32_t allocation_page_index;
+    uint32_t completion_sample_pages;
+    uint32_t completion_nonzero_pages;
+    uint32_t completion_byte_or;
+    uint32_t completion_state;
 };
 
 enum agxw_scanout_event_phase {
@@ -2069,7 +2081,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 9512,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 9768,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51
