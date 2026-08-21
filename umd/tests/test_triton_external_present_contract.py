@@ -317,8 +317,10 @@ class ExternalPresentContract(unittest.TestCase):
             "ID3D11Fence_SetEventOnCompletion",
             "present-fence: completion gate ready",
             "dependency is represented by a validated kernel/GPU fence",
+            "device5, 0u, (D3D11_FENCE_FLAG)0u",
         ):
             self.assertIn(token, DXGI)
+        self.assertNotIn("device5, 0u, D3D11_FENCE_FLAG_NONE", DXGI)
         submit = DXGI[
             DXGI.index("tritonSubmitPresent(") :
             DXGI.index("tritonDxgiPresent(")

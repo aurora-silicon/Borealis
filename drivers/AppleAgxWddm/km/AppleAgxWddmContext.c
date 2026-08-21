@@ -15,6 +15,7 @@
 #define AGXW_CONTEXT_DESTROY_RETRY_100NS (-10000LL)
 #define AGXW_CONTEXT_GDI_FLAG (1u << 1)
 #define AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG (1u << 2)
+#define AGXW_CONTEXT_SYNCHRONIZATION_ONLY_FLAG (1u << 3)
 #define AGXW_CONTEXT_GDI_ALLOWED_FLAGS \
     (AGXW_CONTEXT_GDI_FLAG | AGXW_CONTEXT_VIRTUAL_ADDRESSING_FLAG)
 
@@ -45,7 +46,9 @@ static VOID AgxwTraceCreateContext(
         BOOLEAN kernel_shape =
             Args != NULL &&
             (Args->Flags.SystemContext || Args->Flags.GdiContext ||
-             (Args->Flags.Value == 0u &&
+             ((Args->Flags.Value == 0u ||
+               Args->Flags.Value ==
+                   AGXW_CONTEXT_SYNCHRONIZATION_ONLY_FLAG) &&
               Args->pPrivateDriverData == NULL &&
               Args->PrivateDriverDataSize == 0u));
 
@@ -373,8 +376,17 @@ NTSTATUS AgxwCreateContext(HANDLE hDevice,
      * Admit the exact zero-flag ordinary shape or a GDI shape containing only
      * those two documented bits; user contexts still require the versioned
      * private ABI and VirtualAddressing-only flag below. */
+    /* SynchronizationOnly is a dxgkrnl-owned queue used exclusively for an
+     * ordered WaitForSynchronizationObjectFromGpu/Signal... pair. It never
+     * submits a DMA buffer, so keep it in the lightweight lifetime family
+     * rather than fabricating an AGX hardware queue. Honeykrisp uses this
+     * exact context to preserve Vulkan empty-submit ordering. */
     if (!device->SystemDevice &&
         (pCreateContext->Flags.Value == 0u ||
+         (pCreateContext->Flags.Value ==
+              AGXW_CONTEXT_SYNCHRONIZATION_ONLY_FLAG &&
+          pCreateContext->pPrivateDriverData == NULL &&
+          pCreateContext->PrivateDriverDataSize == 0u) ||
          (device->GdiDevice && pCreateContext->Flags.GdiContext &&
           (pCreateContext->Flags.Value &
            ~AGXW_CONTEXT_GDI_ALLOWED_FLAGS) == 0u)) &&

@@ -93,7 +93,7 @@ case $winsys in
             build_kind="Honeykrisp D3DKMT ICD diagnostic legacy-render A/B (current transport and safety contracts; pre-0047 render semantics)"
         else
             out_component=honeykrisp-d3dkmt-windows
-            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0083"
+            patch_summary="0004 through 0008, 0010 through 0016$patch_0017, 0030 through 0084"
             build_kind="Honeykrisp D3DKMT ICD (dxgkrnl; REQUIRES a working AppleAgxWddm miniport)"
         fi
         [[ -f $wddm_core/agxw_contract.h && -f $wddm_core/agxw_contract.c ]] || {
@@ -489,6 +489,11 @@ if [[ $winsys == d3dkmt ]]; then
     # around the context storage this patch extends.
     (cd "$scratch" && git apply \
         "$port/patches/0083-cache-submit-readset-membership.patch")
+    # Empty Vulkan submits carry real timeline dependencies. Use the exact
+    # blobless WDDM SynchronizationOnly context and propagate every transfer
+    # failure instead of returning false VK_SUCCESS to DXVK/D3D11 fences.
+    (cd "$scratch" && git apply \
+        "$port/patches/0084-fix-empty-submit-sync-transfer.patch")
 fi
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {

@@ -48,6 +48,7 @@ internal = CONTEXT[CONTEXT.index(
         "if (device->SystemDevice || pCreateContext->pPrivateDriverData == NULL)")]
 for predicate in (
     "pCreateContext->Flags.Value == 0u ||",
+    "AGXW_CONTEXT_SYNCHRONIZATION_ONLY_FLAG",
     "device->GdiDevice && pCreateContext->Flags.GdiContext",
     "~AGXW_CONTEXT_GDI_ALLOWED_FLAGS",
     "pCreateContext->NodeOrdinal == AGXW_NODE_3D",
@@ -61,6 +62,9 @@ require("context->InternalContext = TRUE;" in internal and
         "device->InternalContextCount++;" in internal and
         "AgxwFillLightweightContextInfo" in internal,
         "internal context is not independently published")
+require("SynchronizationOnly is a dxgkrnl-owned queue" in CONTEXT and
+        "AGXW_CONTEXT_SYNCHRONIZATION_ONLY_FLAG (1u << 3)" in CONTEXT,
+        "empty-submit synchronization contexts are not lightweight")
 require("DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT" in internal and
         "pCreateContext->Flags.GdiContext" in internal,
         "GDI context does not publish the required 256-entry allocation list")

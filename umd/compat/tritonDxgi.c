@@ -65,7 +65,10 @@ tritonPresentEnsureFenceLocked(PTRITON_DEVICE pD)
     if (FAILED(hr) || context4 == NULL)
         goto fail;
     hr = ID3D11Device5_CreateFence(
-        device5, 0u, D3D11_FENCE_FLAG_NONE,
+        /* DXVK's pinned native header incorrectly spells NONE as 1; the
+         * Microsoft D3D11 ABI value is zero. Keep the wire value explicit so
+         * this ordinary fence is never misclassified as an unsupported flag. */
+        device5, 0u, (D3D11_FENCE_FLAG)0u,
         &TRITON_IID_ID3D11Fence, (void **)&fence);
     if (FAILED(hr) || fence == NULL)
         goto fail;

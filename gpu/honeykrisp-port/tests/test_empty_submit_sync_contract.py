@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Contract checks for authoritative D3DKMT empty-submit synchronization."""
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PATCH = (ROOT / "patches" / "0084-fix-empty-submit-sync-transfer.patch").read_text()
+BUILD = (ROOT / "build-windows.sh").read_text()
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise SystemExit(f"empty-submit-sync: FAIL: {message}")
+
+
+added = "\n".join(
+    line[1:] for line in PATCH.splitlines()
+    if line.startswith("+") and not line.startswith("+++")
+)
+
+require("AGX_KMT_CREATECONTEXT_SYNCHRONIZATIONONLY" in PATCH,
+        "transfer context is not synchronization-only")
+require(".pPrivateDriverData" not in added and
+        ".PrivateDriverDataSize" not in added,
+        "synchronization-only context still carries an AGX queue blob")
+require("agx_d3dkmt_fail(st);" in added,
+        "context-create rejection remains silent")
+require(added.count("return vk_error(dev, VK_ERROR_DEVICE_LOST);") == 2,
+        "wait and signal transfer failures are not both fail-closed")
+require(PATCH.count("dev->vk.sync->transfer") >= 4,
+        "patch does not replace both ignored transfer calls")
+
+p83 = BUILD.index("0083-cache-submit-readset-membership.patch")
+p84 = BUILD.index("0084-fix-empty-submit-sync-transfer.patch")
+require(p83 < p84, "0084 is not applied after the bridge/read-set overlay")
+require("0030 through 0084" in BUILD, "shipping manifest omits 0084")
+
+for results, expected in (
+    ([0, 0], "success"),
+    ([-1], "device-lost"),
+    ([0, -1], "device-lost"),
+):
+    verdict = "success"
+    for result in results:
+        if result:
+            verdict = "device-lost"
+            break
+    require(verdict == expected,
+            f"model returned {verdict}, expected {expected}")
+
+print("empty-submit-sync: PASS (blobless sync context, authoritative transfers)")
