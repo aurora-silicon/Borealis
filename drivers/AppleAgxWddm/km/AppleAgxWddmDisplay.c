@@ -2284,12 +2284,28 @@ static VOID AgxwDisplayFlipWorker(_In_ PVOID Context)
                  * says a present happened, so content is expected and a
                  * driver-side disagreement must stay bounded. That keeps the
                  * pass budget. */
-                if ((set_address_flags &
-                     AGXW_DISPLAY_FLIP_FLAG_CONTENT_PROMISED) == 0u) {
-                    gpu_write_blocked_allocation = view.Allocation;
-                    (VOID)InterlockedIncrement64(
-                        &adapter->DisplayFirstFrameHeldCount);
-                } else if (InterlockedIncrement(
+                /* BOUNDED, and it must stay bounded until holding actually
+                 * PARKS this worker.
+                 *
+                 * Holding does not park anything: it breaks the dequeue loop
+                 * and the worker is re-invoked immediately from the scheduler
+                 * DPC's pass loop, so whatever bounds the hold is also the only
+                 * thing bounding the spin. 0.1.715 learned this with a
+                 * two-second deadline (held=90121) and 0.1.717 learned it again
+                 * with no bound at all (held=1138296, forced=0) -- both starved
+                 * completion into poisoning paging, and a poisoned firmware
+                 * gates the ISR so the level-triggered mailbox FIFO never
+                 * drained.
+                 *
+                 * The semantics below are still right: an address-set with no
+                 * content promise should hold indefinitely, because DWM is
+                 * damage-driven and will not compose into a freshly zeroed
+                 * chain member until the next damage. Implementing that needs
+                 * the worker to stop re-evaluating a held generation until a
+                 * GPU write actually completes -- a real park, not a break. The
+                 * flags are recorded and carried for that work; until it
+                 * exists, both cases share the pass budget. */
+                if (InterlockedIncrement(
                         &adapter->DisplayFirstFrameHoldPasses) <=
                     (LONG)AGXW_DISPLAY_FIRST_FRAME_HOLD_TICKS) {
                     gpu_write_blocked_allocation = view.Allocation;

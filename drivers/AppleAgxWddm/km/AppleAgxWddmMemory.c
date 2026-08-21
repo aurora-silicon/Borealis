@@ -2717,55 +2717,74 @@ static BOOLEAN AgxwAllocationSourcePagesMapped(
     const AGXW_ADAPTER *Adapter, const AGXW_ALLOCATION *Allocation,
     const uint64_t SourcePa[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES])
 {
+    BOOLEAN found[NTASI_AGX_BO_SHADOW_MAX_SUBPAGES] = { FALSE };
+    SIZE_T remaining = NTASI_AGX_BO_SHADOW_MAX_SUBPAGES;
     SIZE_T subpage;
+    ULONG index;
 
     if (Adapter == NULL || Allocation == NULL || SourcePa == NULL ||
         Adapter->ApertureMappings == NULL ||
         Adapter->AperturePagePfns == NULL) {
         return FALSE;
     }
-    for (subpage = 0u;
-         subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
-        PFN_NUMBER want = (PFN_NUMBER)(SourcePa[subpage] >> PAGE_SHIFT);
-        BOOLEAN found = FALSE;
-        ULONG index;
+    /* One pass over the mapping ledger for all four subpages, not one pass
+     * each.
+     *
+     * The subpages are the four 4-KiB PFNs of a single native 16-KiB page, so
+     * they belong to the same allocation and therefore to the same candidate
+     * mappings. Scanning the whole 4096-slot ledger once per subpage repeated
+     * identical work four times, and the inner PFN walk with it: for a
+     * 5808-page allocation that is roughly 12,000 comparisons plus 16,000 slot
+     * iterations per page, and a full-surface copy-out is O(pages x allocation
+     * pages) on top. Hoisting the ledger walk is exactly semantics-preserving
+     * -- the same mappings are examined and the same PFNs compared, in the same
+     * order -- it just stops repeating the search once per subpage.
+     *
+     * The early exit is on all four being found, so a page whose subpages live
+     * in different mappings still resolves; only the redundant re-walking is
+     * removed. */
+    for (index = 0u;
+         index < Adapter->ApertureMappingCapacity && remaining != 0u;
+         index++) {
+        const AGXW_APERTURE_MAPPING *mapping =
+            &Adapter->ApertureMappings[index];
+        AGXW_ALLOCATION *mapped_allocation;
+        SIZE_T aperture_page;
 
-        for (index = 0u;
-             index < Adapter->ApertureMappingCapacity && !found; index++) {
-            const AGXW_APERTURE_MAPPING *mapping =
-                &Adapter->ApertureMappings[index];
-            AGXW_ALLOCATION *mapped_allocation;
-            SIZE_T aperture_page;
+        if (!mapping->InUse || mapping->Dummy ||
+            mapping->NumberOfPages == 0u ||
+            mapping->OffsetInPages > Adapter->AperturePageCount ||
+            mapping->NumberOfPages >
+                Adapter->AperturePageCount - mapping->OffsetInPages) {
+            continue;
+        }
+        /* The callback MDL is borrowed from VidMm and is not a durable
+         * completion-time object. Compare canonical allocation identity
+         * and the PFN snapshot captured by MAP_APERTURE_SEGMENT instead. */
+        mapped_allocation = AgxwAllocationFromDriverHandle(
+            mapping->Allocation, (PAGXW_ADAPTER)Adapter);
+        if (mapped_allocation != Allocation)
+            continue;
+        for (aperture_page = mapping->OffsetInPages;
+             aperture_page < mapping->OffsetInPages +
+                                 mapping->NumberOfPages &&
+             remaining != 0u;
+             aperture_page++) {
+            PFN_NUMBER have = Adapter->AperturePagePfns[aperture_page];
 
-            if (!mapping->InUse || mapping->Dummy ||
-                mapping->NumberOfPages == 0u ||
-                mapping->OffsetInPages > Adapter->AperturePageCount ||
-                mapping->NumberOfPages >
-                    Adapter->AperturePageCount - mapping->OffsetInPages) {
-                continue;
-            }
-            /* The callback MDL is borrowed from VidMm and is not a durable
-             * completion-time object. Compare canonical allocation identity
-             * and the PFN snapshot captured by MAP_APERTURE_SEGMENT instead. */
-            mapped_allocation = AgxwAllocationFromDriverHandle(
-                mapping->Allocation, (PAGXW_ADAPTER)Adapter);
-            if (mapped_allocation != Allocation)
-                continue;
-            for (aperture_page = mapping->OffsetInPages;
-                 aperture_page < mapping->OffsetInPages +
-                                     mapping->NumberOfPages;
-                 aperture_page++) {
-                if (Adapter->AperturePagePfns[aperture_page] == want) {
-                    found = TRUE;
+            for (subpage = 0u;
+                 subpage < NTASI_AGX_BO_SHADOW_MAX_SUBPAGES; subpage++) {
+                if (found[subpage])
+                    continue;
+                if (have == (PFN_NUMBER)(SourcePa[subpage] >> PAGE_SHIFT)) {
+                    found[subpage] = TRUE;
+                    remaining--;
                     break;
                 }
             }
         }
-        if (!found) {
-            return FALSE;
-        }
     }
-    return TRUE;
+    return remaining == 0u ? TRUE : FALSE;
 }
 
 static NTSTATUS AgxwMemoryCopyShadowBytesToSourcePageLocked(

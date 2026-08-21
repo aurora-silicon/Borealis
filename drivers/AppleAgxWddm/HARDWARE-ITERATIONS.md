@@ -1047,3 +1047,49 @@ supersedes its implementation.
   prefix instead of 130 KB twice per paging operation; and the UAT table lookup
   on the innermost page-walk step stops at the populated count instead of
   scanning all 256 slots to prove a negative.
+
+## 0.1.717 — unbounded hold spins; 0.1.718 — re-bounded, ledger walk hoisted
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz; diagnostics level 1; ABI v108/10120.
+- 0.1.717 acted on the root cause of the app-open blank, which a dedicated
+  investigation had established: the flipped primary is a freshly created,
+  zero-filled direct-scanout allocation, and dxgkrnl retargets scanout onto it
+  with an address-set that carries no content promise. `FLIP_PRESENT ready=235`
+  against `DISPLAY_SCANOUT presents=317` shows a large share of physical flips
+  have no originating present at all, and the driver's own comment says dxgkrnl
+  programs the source address for a desktop that never presents. DWM is
+  damage-driven, so it does not compose into that buffer until the next damage,
+  which on a static desktop is seconds away. No timeout can fix it; 0.1.713
+  through 0.1.715 only chose how long the panel showed black before showing it
+  anyway.
+- The semantics were right and the implementation was wrong, for the second
+  time in three builds. Holding does not park the flip worker: it breaks the
+  dequeue loop, and the scheduler DPC re-invokes the worker immediately, so
+  whatever bounds the hold is also the only thing bounding the spin. Removing
+  the bound entirely made the spin unbounded.
+- 0.1.717 hardware result: `DISPLAY_FIRST_FRAME held=1138296 forced=0`,
+  `poison=1`, `completion_poison=1`, and the gated ISR storming an undrained
+  level-triggered FIFO at `ISR entries=1262189 claims=224`. The guest never
+  reached LogonUI. Identical failure shape to 0.1.715's `held=90121`.
+- 0.1.718 restores the pass bound for both cases and keeps the address-set
+  flags plumbed through to the flip worker, so the correct semantics can land
+  as soon as the hold actually parks. Parking means the worker must stop
+  re-evaluating a held generation until that allocation's completed-GPU-write
+  count changes; the re-arm on write completion already exists, the suppression
+  in between does not.
+- 0.1.718 also hoists the aperture-ledger walk in
+  `AgxwAllocationSourcePagesMapped` out of its per-subpage loop. The four
+  subpages of a native 16-KiB page belong to one allocation and therefore to the
+  same candidate mappings, so the 4096-slot ledger scan and its inner PFN walk
+  were repeated four times per page; a full-surface copy-out is O(pages x
+  allocation pages) on top of that. The hoist is exactly semantics-preserving:
+  same mappings examined, same PFNs compared, same order.
+- 0.1.718 hardware result, clean: `poison=0`, `completion_poison=0`,
+  `ISR entries=4751 claims=4751` with no unclaimed entries,
+  `DISPLAY_SCANOUT presents=169/169 completions=169 abandoned=0`,
+  `DISPLAY_FIRST_FRAME held=16 forced=2`, `SCANOUT_FULL byte_or=0xff
+  nonzero_pages=1450/1450`. Interrupt-driven retirement improved again:
+  `SUBMIT_PERF_WAIT barrier=22825443/322` is 2.95 ms per wait against 3.59 ms on
+  0.1.716 and 8.15 ms before the event existed. 600 submits consumed
+  277,170,438 QPC ticks, 19.2 ms each at this point in the boot.

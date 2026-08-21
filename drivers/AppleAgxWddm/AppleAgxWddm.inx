@@ -1940,7 +1940,33 @@ Provider    = %ProviderString%
 ; The retirement wait now sleeps once until the existing 200 ms deadline and is
 ; woken by the completion the firmware doorbell already delivered, rather than
 ; re-querying every timer tick.
-DriverVer   = 08/21/2026,0.1.716.0
+; 0.1.717 holds a never-written primary on the PROMISE rather than on a clock.
+; dxgkrnl programs the scanout source for a desktop that never presented: a
+; ModeChange, SharedPrimaryTransition or IndependentFlipExclusive address-set is
+; an ownership transfer that promises no pixels, and DWM being damage-driven
+; will not compose into the freshly zeroed chain member until the next damage --
+; seconds away on a static desktop. Measured FLIP_PRESENT ready=235 against
+; DISPLAY_SCANOUT presents=317, so a large share of physical flips have no
+; originating present at all. Such a flip is now held with no timeout; the panel
+; keeps the previous surface, which the surface cache still holds mapped, until
+; the first completed GPU write lands. A FlipImmediate or FlipOnNextVSync
+; address-set does promise content, so a driver-side disagreement there stays
+; bounded by the existing pass budget. 0.1.713 through 0.1.715 established that
+; no timeout works: each one only chose how long the panel showed black before
+; showing it anyway.
+; 0.1.718 re-bounds the first-frame hold and keeps the address-set flags.
+; 0.1.717 made the hold unbounded for content-free ownership transitions, which
+; is the right SEMANTICS and the wrong implementation: holding breaks the
+; dequeue loop and the scheduler DPC re-invokes the worker immediately, so the
+; bound was also the spin bound. Measured held=1138296 forced=0, paging poisoned,
+; and the gated ISR storming an undrained FIFO at 1262189 entries / 224 claims.
+; Implementing the correct semantics needs the worker to stop re-evaluating a
+; held generation until a GPU write completes -- a real park, not a break.
+; Also hoists the aperture-ledger walk in AgxwAllocationSourcePagesMapped out of
+; its per-subpage loop: the four subpages of a native page share an allocation
+; and therefore share candidate mappings, so the 4096-slot scan and its inner
+; PFN walk were being repeated four times per page.
+DriverVer   = 08/21/2026,0.1.718.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
