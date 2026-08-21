@@ -2896,6 +2896,24 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG DisplayMpoTypedNotifyFailureCount;
     volatile LONG64 DisplayMpo3PendingPresentId;
 
+    /* --- v106 vsync retirement evidence, appended at the TAIL ------------
+     * dxgkrnl subscribes to the three vsync interrupt types independently and
+     * retires a flip only through the type that names it: a legacy
+     * SetVidPnSourceAddress flip by CrtcVsync.PhysicalAddress, an MPO3 flip by
+     * PresentId.  Which type the worker actually published was previously
+     * unreadable from a dump, so a driver that ticked 88,157 times without
+     * ever naming a retired buffer looked identical to a healthy one.
+     *
+     * Count each published type separately, and latch the address the legacy
+     * payload carried.  A boot where LegacyCount stays zero while dxgkrnl's
+     * last ControlInterrupt was type 3 is the failure this build exists to
+     * remove; a boot where LegacyCount climbs but LastReportedAddress never
+     * matches the pending flip cookie is the next, different bug. */
+    volatile LONG64 DisplayVsyncNotifyLegacyCount;
+    volatile LONG64 DisplayVsyncNotifyMpoCount;
+    volatile LONG64 DisplayVsyncNotifyMpo2Count;
+    volatile LONG64 DisplayVsyncLastReportedAddress;
+
     /* --- bounded CDD destination batch window, at the TAIL ------------
      * Source and destination must coexist during RtlCopyMemory; sharing the
      * source reservation would force the old row/page map churn.  Keep this
@@ -3066,8 +3084,9 @@ static __forceinline BOOLEAN AgxwDiagnosticsCountersEnabled(
  * -> 0x58078 for the display-retirement one-shot and alignment pad;
  * -> 0x58120 for the v103 count-only UMA handoff census;
  * -> 0x58140 for the v104 ordered completion-batch proof;
- * -> 0x58150 for the v105 deferred/canonical publication census. */
-_Static_assert(sizeof(AGXW_ADAPTER) == 0x58150u,
+ * -> 0x58150 for the v105 deferred/canonical publication census;
+ * -> 0x58170 for the v106 vsync-retirement evidence. */
+_Static_assert(sizeof(AGXW_ADAPTER) == 0x58170u,
                 "AGXW_ADAPTER crash snapshot size");
 _Static_assert(
     FIELD_OFFSET(AGXW_ADAPTER, CreateAllocationFailureCount) == 0x57338u,

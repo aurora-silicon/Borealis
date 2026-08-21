@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct agxw_adapter_identity) == 48, "sizeof adapter_ident
  * public paging failure actionable without logging or registry I/O from the
  * paging callback. */
 #define AGXW_PAGING_DIAGNOSTICS_MAGIC   0x44504741u /* 'AGPD' */
-#define AGXW_PAGING_DIAGNOSTICS_VERSION 105u
+#define AGXW_PAGING_DIAGNOSTICS_VERSION 106u
 
 /* v96: small crash-resilient event rings for the first desktop frames.  A
  * compositor can fill several full-screen buffers before its first flip is
@@ -2105,6 +2105,25 @@ struct agxw_paging_diagnostics {
      * that still required source-alias publication. */
     uint64_t submit_perf_writeback_deferred_refs;
     uint64_t submit_perf_writeback_canonical_refs;
+
+    /* v106: which vsync interrupt type the worker actually published, and the
+     * address the legacy payload carried.
+     *
+     * display_vsync_notify_count alone cannot distinguish a tick that named a
+     * retired buffer from one that named nothing, and only the former retires
+     * a flip.  legacy_enabled/mpo_enabled/mpo2_enabled are dxgkrnl's live
+     * subscriptions, so a dump shows both what was asked for and what was
+     * sent.  last_reported_address is the cookie echoed on the legacy payload;
+     * it must reach the PrimaryAddress of a completed flip, not stay at the
+     * inherited POST framebuffer. */
+    uint64_t display_vsync_notify_legacy_count;
+    uint64_t display_vsync_notify_mpo_count;
+    uint64_t display_vsync_notify_mpo2_count;
+    uint64_t display_vsync_last_reported_address;
+    uint32_t display_vsync_legacy_enabled;
+    uint32_t display_vsync_mpo_enabled;
+    uint32_t display_vsync_mpo2_enabled;
+    uint32_t display_vsync_reserved0;
 };
 
 /* Why AgxwCreateAllocation refused at stage AGXW_CREATE_ALLOCATION_FAILURE_ENTRY
@@ -2126,7 +2145,7 @@ struct agxw_paging_diagnostics {
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_WRITE   2u
 #define AGXW_SUBMIT_WALK_SITE_RETAIN_READ    3u
 
-_Static_assert(sizeof(struct agxw_paging_diagnostics) == 9992,
+_Static_assert(sizeof(struct agxw_paging_diagnostics) == 10040,
                "sizeof paging_diagnostics");
 
 /* Why an AGXW_ALLOC_ADOPT_EXISTING CreateAllocation was refused (v51

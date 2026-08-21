@@ -1878,7 +1878,14 @@ Provider    = %ProviderString%
 ; ownership bit. Every ordinary shared/PRESENT/GDI resource remains on the
 ; eager CPU-publication path. Paging transfer also consumes its caller-held
 ; DeviceLock instead of recursively deadlocking on the first real eviction.
-DriverVer   = 08/21/2026,0.1.710.0
+; 0.1.711 reports the vsync interrupt type that can retire the flip actually
+; outstanding. Every flip this driver makes arrives through the legacy
+; SetVidPnSourceAddress DDI and is retired only by CrtcVsync.PhysicalAddress,
+; but the worker published a zero-plane MULTIPLANE_OVERLAY2 payload whenever
+; type 10 had ever been enabled, so dxgkrnl was told a vblank occurred 88,157
+; times and never once told which buffer reached the panel. Presents then
+; completed only by timeout: 1,100 flips in 1,470 s, 1.336 s each.
+DriverVer   = 08/21/2026,0.1.711.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

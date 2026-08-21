@@ -1134,47 +1134,97 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
         return;
 
     if (AgxwDisplayVsyncCanNotify(adapter)) {
+        /* Report the interrupt type that can retire the flip actually
+         * outstanding, not the richest type dxgkrnl happens to have enabled.
+         *
+         * dxgkrnl subscribes to these three independently, and it had enabled
+         * the legacy CRTC_VSYNC most recently (control_interrupt_last_type 3,
+         * enable 1).  The old order tested MPO2 first and, with no MPO3
+         * completion to report, published
+         * CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 carrying
+         * MultiPlaneOverlayVsyncInfoCount = 0: a payload that names no retired
+         * PresentId and no PhysicalAddress.  Every flip this driver makes
+         * arrives through the LEGACY SetVidPnSourceAddress DDI -- measured on
+         * 0.1.710, mpo_check 0, mpo_set_address 0 and mpo3_completed 0 against
+         * 1113 accepted flips -- and a legacy flip is retired only by the
+         * PhysicalAddress cookie on DXGK_INTERRUPT_CRTC_VSYNC.  dxgkrnl was
+         * therefore told a vblank had happened 88,157 times and was never once
+         * told which buffer had reached the panel.
+         *
+         * A present with no retirement datum can only complete by timeout.
+         * Measured on 0.1.710: 1,100 accepted flip presents in 1,470 s is
+         * 1.336 s each, about 80 vsync periods.  That is a timeout cadence,
+         * not a damage cadence, and it is why the desktop composites below
+         * 1 fps while the driver's own flip queue sits idle and drained.
+         *
+         * Most specific first.  An MPO3 flip is retired by its PresentId, so
+         * report that whenever one is pending.  Otherwise report the legacy
+         * cookie whenever dxgkrnl subscribed to it.  The bare zero-plane MPO2
+         * tick survives only for the case where legacy is NOT enabled, so a
+         * subscriber still learns the vblank occurred. */
         RtlZeroMemory(&notify, sizeof(notify));
         notify.Adapter = adapter;
         if (InterlockedCompareExchange(
-                &adapter->DisplayVsyncMpo2Enabled, 0, 0) != 0) {
-            if (InterlockedCompareExchange(
-                    &adapter->DisplayMpo3CompletionPending, 0, 0) != 0) {
-                ULONG64 present_id =
-                    (ULONG64)InterlockedCompareExchange64(
-                        &adapter->DisplayMpo3PendingPresentId, 0, 0);
+                &adapter->DisplayVsyncMpo2Enabled, 0, 0) != 0 &&
+            InterlockedCompareExchange(
+                &adapter->DisplayMpo3CompletionPending, 0, 0) != 0) {
+            ULONG64 present_id =
+                (ULONG64)InterlockedCompareExchange64(
+                    &adapter->DisplayMpo3PendingPresentId, 0, 0);
 
-                if (AgxwDisplayNotifyMpo3PresentId(adapter, present_id)) {
-                    (VOID)InterlockedExchange(
-                        &adapter->DisplayMpo3CompletionPending, 0);
-                }
-                goto WorkerDone;
-            } else {
-                uint64_t counter_ns = 0u;
-
-                if (ntasi_agx_t6020_ticks_to_ns(
-                        (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0),
-                        &counter_ns) != NTASI_AGX_TIME_OK) {
-                    goto WorkerDone;
-                }
-                notify.Data.InterruptType =
-                    DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
-                notify.Data.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId =
-                    APPLE_DISPLAY_VIDPN_TARGET_ID;
-                notify.Data.CrtcVsyncWithMultiPlaneOverlay2
-                    .PhysicalAdapterMask = 1u;
-                notify.Data.CrtcVsyncWithMultiPlaneOverlay2
-                    .MultiPlaneOverlayVsyncInfoCount = 0u;
-                notify.Data.CrtcVsyncWithMultiPlaneOverlay2
-                    .pMultiPlaneOverlayVsyncInfo = NULL;
-                notify.Data.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency =
-                    AGXW_GPU_TIMESTAMP_FREQUENCY_HZ;
-                notify.Data.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter =
-                    counter_ns;
-                notify.Data.Flags.ValidPhysicalAdapterMask = 1u;
+            if (AgxwDisplayNotifyMpo3PresentId(adapter, present_id)) {
+                (VOID)InterlockedExchange(
+                    &adapter->DisplayMpo3CompletionPending, 0);
+                (VOID)InterlockedIncrement64(
+                    &adapter->DisplayVsyncNotifyMpo2Count);
             }
+            goto WorkerDone;
         } else if (InterlockedCompareExchange(
-                &adapter->DisplayVsyncMpoEnabled, 0, 0) != 0) {
+                       &adapter->DisplayVsyncLegacyEnabled, 0, 0) != 0) {
+            notify.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+            notify.Data.CrtcVsync.VidPnTargetId =
+                APPLE_DISPLAY_VIDPN_TARGET_ID;
+            /* This is the exact segment cookie dxgkrnl supplied, not DCP's
+             * CPU physical page.  Managed completions replace the inherited
+             * POST seed with DisplayPendingPresent.PrimaryAddress, which is
+             * verbatim the Args->PrimaryAddress of the flip that DCP has now
+             * confirmed on the panel. */
+            notify.Data.CrtcVsync.PhysicalAddress.QuadPart =
+                InterlockedCompareExchange64(
+                    &adapter->DisplayFlipDisplayedAddress, 0, 0);
+            (VOID)InterlockedExchange64(
+                &adapter->DisplayVsyncLastReportedAddress,
+                notify.Data.CrtcVsync.PhysicalAddress.QuadPart);
+            (VOID)InterlockedIncrement64(
+                &adapter->DisplayVsyncNotifyLegacyCount);
+        } else if (InterlockedCompareExchange(
+                       &adapter->DisplayVsyncMpo2Enabled, 0, 0) != 0) {
+            uint64_t counter_ns = 0u;
+
+            if (ntasi_agx_t6020_ticks_to_ns(
+                    (uint64_t)_ReadStatusReg(AGXW_ARM64_CNTPCT_EL0),
+                    &counter_ns) != NTASI_AGX_TIME_OK) {
+                goto WorkerDone;
+            }
+            notify.Data.InterruptType =
+                DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+            notify.Data.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId =
+                APPLE_DISPLAY_VIDPN_TARGET_ID;
+            notify.Data.CrtcVsyncWithMultiPlaneOverlay2
+                .PhysicalAdapterMask = 1u;
+            notify.Data.CrtcVsyncWithMultiPlaneOverlay2
+                .MultiPlaneOverlayVsyncInfoCount = 0u;
+            notify.Data.CrtcVsyncWithMultiPlaneOverlay2
+                .pMultiPlaneOverlayVsyncInfo = NULL;
+            notify.Data.CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency =
+                AGXW_GPU_TIMESTAMP_FREQUENCY_HZ;
+            notify.Data.CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter =
+                counter_ns;
+            notify.Data.Flags.ValidPhysicalAdapterMask = 1u;
+            (VOID)InterlockedIncrement64(
+                &adapter->DisplayVsyncNotifyMpo2Count);
+        } else if (InterlockedCompareExchange(
+                       &adapter->DisplayVsyncMpoEnabled, 0, 0) != 0) {
             notify.Data.InterruptType =
                 DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY;
             notify.Data.CrtcVsyncWithMultiPlaneOverlay.VidPnTargetId =
@@ -1198,15 +1248,20 @@ static VOID AgxwDisplayVsyncWorker(_In_ PVOID Context)
                 notify.Data.CrtcVsyncWithMultiPlaneOverlay
                     .pMultiPlaneOverlayVsyncInfo = &notify.MpoInfo;
             }
+            (VOID)InterlockedIncrement64(
+                &adapter->DisplayVsyncNotifyMpoCount);
         } else {
             notify.Data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
             notify.Data.CrtcVsync.VidPnTargetId =
                 APPLE_DISPLAY_VIDPN_TARGET_ID;
-            /* This is the exact segment cookie dxgkrnl supplied, not DCP's
-             * CPU physical page. */
             notify.Data.CrtcVsync.PhysicalAddress.QuadPart =
                 InterlockedCompareExchange64(
                     &adapter->DisplayFlipDisplayedAddress, 0, 0);
+            (VOID)InterlockedExchange64(
+                &adapter->DisplayVsyncLastReportedAddress,
+                notify.Data.CrtcVsync.PhysicalAddress.QuadPart);
+            (VOID)InterlockedIncrement64(
+                &adapter->DisplayVsyncNotifyLegacyCount);
         }
         synchronizeStatus = AgxwSynchronizeDxgkInterrupt(
             adapter, AgxwDisplayNotifyVsyncSynchronized, &notify, 0u,

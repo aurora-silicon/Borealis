@@ -1068,7 +1068,31 @@ static NTSTATUS AgxwQueryUmdPrivate(PAGXW_ADAPTER Adapter,
         AGXW_COPY_PERF_U64(
             submit_perf_writeback_canonical_refs,
             SubmitPerfWritebackCanonicalRefs);
+        /* v106: what the vsync worker published, against what dxgkrnl asked
+         * for.  These are not gated on the diagnostics level the way the
+         * submit stage timings are -- they are three interlocked reads on a
+         * 60 Hz path, and a boot that cannot answer "did we ever name a
+         * retired buffer" costs another boot to re-take. */
+        AGXW_COPY_PERF_U64(
+            display_vsync_notify_legacy_count,
+            DisplayVsyncNotifyLegacyCount);
+        AGXW_COPY_PERF_U64(
+            display_vsync_notify_mpo_count, DisplayVsyncNotifyMpoCount);
+        AGXW_COPY_PERF_U64(
+            display_vsync_notify_mpo2_count, DisplayVsyncNotifyMpo2Count);
+        AGXW_COPY_PERF_U64(
+            display_vsync_last_reported_address,
+            DisplayVsyncLastReportedAddress);
 #undef AGXW_COPY_PERF_U64
+        diagnostics.display_vsync_legacy_enabled =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayVsyncLegacyEnabled, 0, 0);
+        diagnostics.display_vsync_mpo_enabled =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayVsyncMpoEnabled, 0, 0);
+        diagnostics.display_vsync_mpo2_enabled =
+            (uint32_t)InterlockedCompareExchange(
+                &Adapter->DisplayVsyncMpo2Enabled, 0, 0);
         diagnostics.queue_destroy_live_records =
             (uint32_t)InterlockedCompareExchange(
                 &Adapter->QueueDestroyLiveRecords, 0, 0);

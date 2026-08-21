@@ -738,6 +738,22 @@ paging_diagnostics:
                                  diagnostics.submit_perf_writeback_canonical_refs
                            : 0u);
             }
+            if (diagnostics.version >= 106u) {
+                /* enabled= is what dxgkrnl subscribed to; notify= is what the
+                 * worker actually published.  Only the legacy payload can
+                 * retire a SetVidPnSourceAddress flip, so legacy enabled with
+                 * legacy notify at zero is the sub-1 fps desktop. */
+                printf("VSYNC_NOTIFY enabled=%u/%u/%u notify=%" PRIu64
+                       "/%" PRIu64 "/%" PRIu64
+                       " reported_address=0x%016" PRIx64 "\n",
+                       diagnostics.display_vsync_legacy_enabled,
+                       diagnostics.display_vsync_mpo_enabled,
+                       diagnostics.display_vsync_mpo2_enabled,
+                       diagnostics.display_vsync_notify_legacy_count,
+                       diagnostics.display_vsync_notify_mpo_count,
+                       diagnostics.display_vsync_notify_mpo2_count,
+                       diagnostics.display_vsync_last_reported_address);
+            }
         }
         if (diagnostics.version >= 36u) {
             printf("COMPLETION_POLL_WORK request=%" PRIu32

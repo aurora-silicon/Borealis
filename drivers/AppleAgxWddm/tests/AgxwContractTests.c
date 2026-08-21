@@ -42,10 +42,18 @@ static void test_layout(void)
     check(sizeof(struct agxw_sync) == 16, "agxw_sync is 16 bytes");
     check(sizeof(struct agxw_submit_private) == 24, "submit_private is 24 bytes");
     check(sizeof(struct agxw_escape_header) == 24, "escape_header is 24 bytes");
-    check(sizeof(struct agxw_paging_diagnostics) == 9992,
-          "paging diagnostics v105 is 9992 bytes");
-    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 105,
-          "paging diagnostics version 105");
+    check(sizeof(struct agxw_paging_diagnostics) == 10040,
+          "paging diagnostics v106 is 10040 bytes");
+    check(AGXW_PAGING_DIAGNOSTICS_VERSION == 106,
+          "paging diagnostics version 106");
+    /* v106 appended the vsync-retirement evidence: which interrupt type the
+     * worker published, and the address the legacy payload carried. */
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_vsync_notify_legacy_count) == 9992,
+          "display_vsync_notify_legacy_count appends v106 at +9992");
+    check(offsetof(struct agxw_paging_diagnostics,
+                   display_vsync_legacy_enabled) == 10024,
+          "display_vsync_legacy_enabled at +10024");
     /* v94 appended the adoption-chain discriminators and the flip-retirement
      * PA after the v93 tail. */
     check(offsetof(struct agxw_paging_diagnostics,

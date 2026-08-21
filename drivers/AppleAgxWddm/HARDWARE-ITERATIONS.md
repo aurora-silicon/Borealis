@@ -805,3 +805,61 @@ supersedes its implementation.
   `build/gputriage/live710-triangle-final-paging.txt`,
   `build/gputriage/live710-apps-open-paging.txt`, and
   `build/gputriage/live710-apps-killed-paging.txt`.
+
+## 0.1.711 — vsync retirement was already being sent; hypothesis refuted
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem307.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v106/10040.
+- KMD SHA-256:
+  `2728BC14C458137A5FDE762AB70D03FCFCC7F874EE147D127A284F1194B158F5`
+- Hypothesis under test: the sub-1 fps desktop was dxgkrnl never receiving a
+  datum that retires a completed flip. `AgxwDisplayVsyncWorker` chose its
+  payload by a fixed ladder (MPO2 > MPO > legacy), so once type 10 had ever
+  been enabled it published `CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2` with
+  `MultiPlaneOverlayVsyncInfoCount = 0` forever. Every flip this driver makes
+  arrives through the legacy `SetVidPnSourceAddress` DDI and is retired only by
+  `CrtcVsync.PhysicalAddress`, so that payload would retire nothing. 0.1.710
+  measured 1,100 accepted flip presents in 1,470 s, 1.336 s each, which is a
+  timeout cadence rather than a damage cadence.
+- Change: report the interrupt type that can retire the flip actually
+  outstanding. MPO3 completions keep their PresentId payload; otherwise the
+  legacy cookie is published whenever dxgkrnl subscribed to it. Added the
+  `VSYNC_NOTIFY` record: the three live subscriptions, a per-type published
+  count, and the address the legacy payload carried.
+- REFUTED, and the new counter is what refutes it. Live on 0.1.711:
+  `VSYNC_NOTIFY enabled=1/0/0 notify=3221/0/0
+  reported_address=0x00000000016b0000`. dxgkrnl had enabled ONLY the legacy
+  type 3; MPO and MPO2 were both off. The old ladder therefore already fell
+  through to its legacy branch, so the driver was already publishing
+  `CrtcVsync.PhysicalAddress`, and it was already a real VidMm cookie rather
+  than the inherited POST framebuffer. The reorder is a behavioural no-op on
+  this configuration. It is retained because it is still the correct selection
+  rule if MPO2 is ever enabled mid-session, and because the evidence it adds is
+  what makes the next iteration cheap.
+- Controlled result: the exact 600-frame, 800x600 windowed D3D11 task took
+  53.023 s (11.32 fps) against 51.965 s (11.55 fps) re-measured on 0.1.710.
+  That is no change. Panel throughput over the same window was 2.07
+  presents/s. Zero paging failures, TDRs, poison, or flip poison.
+- The result that matters is a different counter in the same run.
+  `FLIP_PRESENT entry +700 ready +100 reject +600 reject_reason=2`
+  (`AGXW_FLIP_REJECT_NOT_FLIP`): exactly one rejection per app frame. The
+  sample requests `DXGI_SWAP_EFFECT_DISCARD`, the legacy bitblt model, so its
+  windowed present reaches `AgxwPresent` with `Flags.Blt` and the render-context
+  path answers `STATUS_INVALID_PARAMETER`. The operator confirms the window has
+  never rendered on any build: it is black, and white after a resize.
+- Two consequences. First, the 0.1.705 through 0.1.710 fps series measured a
+  loop whose pixels are discarded in the kernel, so those numbers describe the
+  failure path. Second, this run cannot measure a compositor ceiling at all:
+  the only animating window contributed no damage, so "DWM composited 2.07
+  times per second" may mean there was nothing to composite. A damage source
+  that actually reaches DWM is a prerequisite for any further display
+  measurement.
+- `STATUS_INVALID_PARAMETER` is also not the documented way to decline a
+  present. `STATUS_GRAPHICS_CANNOTCOLORCONVERT` is, and the same function
+  already uses it for its not-ready case.
+- Submit cost is unchanged and remains the standing structural problem: 1,288
+  submits consumed 389,207,522 QPC ticks at 24 MHz, 16.2 s of CPU across a
+  53.0 s window, or 12.6 ms per submit.
+- Preserved evidence: `build/gputriage/bench-tri600-{before,after,delta}.txt`.
