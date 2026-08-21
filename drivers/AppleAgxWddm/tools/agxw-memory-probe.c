@@ -527,6 +527,9 @@ paging_diagnostics:
                     diagnostics.scanout_sample_generation != last_scanout) {
                     printf("FULLSCREEN_WATCH sample=%u render_count=%" PRIu32
                            " render_generation=%" PRIu32
+                           " submit_generation=%" PRIu32
+                           " scheduler_fence=0x%08" PRIx32 "%08" PRIx32
+                           " completed_fence=%" PRIu32
                            " size=%" PRIu32 "x%" PRIu32
                            " target_dva=0x%08" PRIx32 "%08" PRIx32
                            " target_pa=0x%08" PRIx32 "%08" PRIx32
@@ -537,6 +540,10 @@ paging_diagnostics:
                            " reference_kind=%" PRIu32 "\n",
                            sample, diagnostics.fullscreen_render_count,
                            diagnostics.fullscreen_render_generation,
+                           diagnostics.submit_generation,
+                           diagnostics.render_scheduler_fence_high,
+                           diagnostics.render_scheduler_fence_low,
+                           diagnostics.last_completed_fence,
                            diagnostics.fullscreen_render_width,
                            diagnostics.fullscreen_render_height,
                            diagnostics.fullscreen_render_target_dva_high,

@@ -1674,7 +1674,13 @@ Provider    = %ProviderString%
 ; copy instead of the row-fragment path that performed thousands of reserved
 ; map/unmap operations while holding the global device lock. Invalid source
 ; handles fail before geometry dereference. Diagnostics remain off by default.
-DriverVer   = 08/20/2026,0.1.655.0
+; 0.1.656.0 is a bounded correctness-forensics iteration of the same direct-
+; scanout architecture. It enables the KMD's existing full submit/render
+; capture so the fullscreen PBE target, attachment, scheduler fence and DCP
+; scanout pages can be correlated in one boot. It does not enable MPO and does
+; not add or select a CDD copy path. User-mode forensic logging is compiled by
+; the package build with AGX_GPU_DIAG=2; release timing is not measured here.
+DriverVer   = 08/20/2026,0.1.656.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
@@ -1729,9 +1735,9 @@ HKR,,UserModeDListDriverName
 ; MEASURED 2026-08-19: with full capture the driver walks page tables and copies
 ; 124-192 words PER SUBMISSION, and one windowed triangle managed only 47.8 fps.
 ; Full capture made the otherwise-correct triple-buffered desktop visibly
-; cycle stale partial frames at roughly 0.6 presents/sec. Shipping it as the
-; default changes compositor timing and invalidates performance conclusions.
-HKR,,AgxwDiagnosticsLevel,0x00010001,0
+; cycle stale partial frames at roughly 0.6 presents/sec. 0.1.656 deliberately
+; opts in for one correctness run; the first performance build must restore 0.
+HKR,,AgxwDiagnosticsLevel,0x00010001,2
 
 [AppleAgxWddm_ObsoletePostPolicy]
 ; Remove the abandoned split-adapter policy on both clean install and upgrade.
