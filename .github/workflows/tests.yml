@@ -47,13 +47,22 @@ jobs:
         env:
           AURORA_M1N1_ROOT: ${{ github.workspace }}/.m1n1
         run: |
-          set -eu
-          status=0
+          set -u
+          failed=""
           for runner in drivers/*/tests/run-host-tests.sh; do
             echo "== $runner"
-            sh "$runner" || status=1
+            if ! sh "$runner"; then
+              failed="$failed $runner"
+            fi
           done
-          exit $status
+          if [ -n "$failed" ]; then
+            echo
+            echo "suites that returned non-zero:"
+            for runner in $failed; do echo "  $runner"; done
+            exit 1
+          fi
+          echo
+          echo "all driver host suites passed"
 
   auroradbg:
     name: auroradbg
