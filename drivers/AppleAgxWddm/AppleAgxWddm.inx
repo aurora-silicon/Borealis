@@ -1817,7 +1817,11 @@ Provider    = %ProviderString%
 ; 0.1.687 adds a bounded DIAG=2 trace of each first-seen DXGI format's host,
 ; support2, and translated DDI masks to isolate ANGLE's invalid default RGBA
 ; backend-format decision without restoring per-frame capability-query spam.
-DriverVer   = 08/21/2026,0.1.687.0
+; 0.1.689 replaces the rejected recursive MSAA query with the packaged
+; Honeykrisp pin's build-verified 1x/2x/4x attachment contract. Triton filters
+; it by exact typed colour/depth legality and answers locally during runtime
+; device finalization; typeless parents and read-only depth views remain off.
+DriverVer   = 08/21/2026,0.1.689.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 

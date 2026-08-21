@@ -25,3 +25,30 @@ supersedes its implementation.
 - Preserved host evidence:
   `build/gputriage/edge-0.1.688/probe-bounded.txt` and
   `build/gputriage/edge-0.1.688/probe-timeout-state.txt`.
+
+## 0.1.689 — rejected: device finalization still stalls after format 2
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem281.inf`; devnode `CM_PROB_NONE`; DWM
+  responding
+- KMD SHA-256: `CD279650147ED69CD0BCBC7529A0D13B22520D9D56C73B245F818D081D86BB2E`
+- Triton SHA-256: `1571927E598FFA5D03AA5A6E37216856AFA3096215E6279B1317F6B582D5BDB6`
+- Honeykrisp SHA-256:
+  `144FF88086AA3D3A6E26BEF6FD19DA274ABBFD3096EAB5386A0776449FF78C53`
+- Guest log epoch: `4618bbeb-69ac-46bc-bc4e-b71d927ec43e`
+- Baseline health: diagnostics v101 matched; zero TDR, poison, allocation
+  failure, submit failure, or outstanding fence; initial scanout completed.
+- Test: the expanded ARM64 format probe ran in the interactive session with
+  a dedicated fresh Triton log and a 30-second execution bound. The nested
+  FL11.1 device was created, formats 1 and 2 returned translated masks, and
+  then device finalization stopped making observable progress. The task was
+  terminated at the bound; Edge was not launched.
+- Conclusion: removing recursive multisample queries fixed the known 0.1.688
+  defect but did not close the device-finalization stall. The next iteration
+  must bracket the host format/support2 and DDI multisample entry/exit seams;
+  it must not add another broad logging block.
+- Preserved host evidence:
+  `build/gputriage/edge-0.1.689-format-probe.txt`,
+  `build/gputriage/edge-0.1.689-fresh-logs.txt`, and
+  `build/gputriage/live689-initial-diag.txt`.

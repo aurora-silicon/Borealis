@@ -69,6 +69,14 @@ typedef struct TRITON_DEVICE {
     ID3D11DeviceContext3           *pCtx3;
     D3D_FEATURE_LEVEL               FeatureLevel;
 
+    /* Host format capabilities belong to the nested device and can differ
+     * when CreateDevice falls back to another feature level.  Value and
+     * validity are separate so the full 32-bit DDI mask remains representable
+     * (NOT_SUPPORTED itself is bit 31).  Interlocked validity publication
+     * orders the preceding value store for concurrent runtime queries. */
+    volatile LONG                   formatSupportCache[256];
+    volatile LONG                   formatSupportValid[256];
+
     /* Currently-bound VS and element layout. Used to lazily create the
      * ID3D11InputLayout the first time both are known. Weak refs: the
      * owning TRITON_SHADER / TRITON_ELEMENTLAYOUT may be destroyed while

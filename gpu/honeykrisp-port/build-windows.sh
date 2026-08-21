@@ -517,6 +517,20 @@ if [[ $winsys == d3dkmt ]]; then
     (cd "$scratch" && git apply \
         "$port/patches/0088-remove-real-submit-retire-poison.patch")
 fi
+
+# Triton answers the bundled backend's MSAA sample-count mask locally while
+# the outer D3D runtime is finalizing a device. Pin both the physical-device
+# property and the exact image-format rule here so a Mesa update cannot change
+# that cross-layer contract silently.
+for source in \
+    "$scratch/src/asahi/vulkan/hk_physical_device.c" \
+    "$scratch/src/asahi/vulkan/hk_image.c"; do
+    rg -U -q 'VK_SAMPLE_COUNT_1_BIT[[:space:]]*\|[[:space:]]*VK_SAMPLE_COUNT_2_BIT[[:space:]]*\|[[:space:]]*VK_SAMPLE_COUNT_4_BIT' \
+        "$source" || {
+        print -u2 "Honeykrisp MSAA mask changed in $source; update Triton contract"
+        exit 3
+    }
+done
 rg -Fq "join_paths(meson.project_source_root(), 'src/asahi')" \
     "$scratch/src/asahi/libagx/meson.build" || {
     print -u2 "libagx src/asahi include fix was not applied"
@@ -762,6 +776,7 @@ fi
     print "Architecture: $target ($triple)"
     print "Winsys backend: $winsys"
     print "GPU diagnostics: $gpu_diag"
+    print "MSAA attachment sample counts: 1,2,4"
     print "Patches: $patch_summary"
     print "KMD UAPI source: drivers/AppleAgxGpu/cores/kmd-uapi-core"
     if [[ $winsys == d3dkmt ]]; then

@@ -68,6 +68,11 @@ for manifest in "$umd_build/TRITON-BUILD-MANIFEST.txt" \
         exit 2
     }
 done
+grep -Fxq 'MSAA attachment sample counts: 1,2,4' \
+    "$honeykrisp_build/BUILD-MANIFEST.txt" || {
+    print -u2 'Honeykrisp package input does not satisfy Triton MSAA contract'
+    exit 2
+}
 python3 "$project_dir/gpu/honeykrisp-port/tests/check-readset-package.py" \
     --manifest "$honeykrisp_build/BUILD-MANIFEST.txt" \
     --contract "$driver_dir/core/agxw_contract.h"

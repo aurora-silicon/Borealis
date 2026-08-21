@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Pin Triton's bounded, exact-format multisample capability contract."""
+
+from pathlib import Path
+
+
+SOURCE = (
+    Path(__file__).resolve().parents[1] / "vendor/triton/tritonQuery.c"
+).read_text(encoding="utf-8")
+HEADER = (
+    Path(__file__).resolve().parents[1] / "vendor/triton/triton.h"
+).read_text(encoding="utf-8")
+
+
+def function(name: str, next_marker: str) -> str:
+    start = SOURCE.index(name)
+    return SOURCE[start : SOURCE.index(next_marker, start)]
+
+
+quality = function("static UINT tritonMsaaQuality", "/* D3D11 logic ops")
+format_support = function(
+    "tritonCheckFormatSupport(", "tritonCheckMultisampleQualityLevels("
+)
+msql = function("tritonCheckMultisampleQualityLevels(", "/* CheckCounter*")
+
+assert "TRITON_MSAA" not in SOURCE
+assert "k_msaaGroups" not in SOURCE
+assert "tritonMsaaGroup" not in SOURCE
+assert "famMax" not in SOURCE
+assert "static volatile LONG s_msaaCache" not in SOURCE
+assert "static volatile LONG s_fmtCache" not in SOURCE
+assert "msaaQualityCache" not in HEADER
+assert "msaaQualityValid" not in HEADER
+assert "formatSupportCache[256]" in HEADER
+assert "formatSupportValid[256]" in HEADER
+
+assert "ID3D11Device1_CheckMultisampleQualityLevels(" not in quality
+assert "SampleCount == 1u || SampleCount == 2u || SampleCount == 4u" in quality
+assert "CheckFormatSupport" not in quality
+
+assert "s1 & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET" in format_support
+assert "tritonFormatIsTypedDepthTarget(Format)" in format_support
+assert "!tritonFormatIsTypelessParent(Format)" in format_support
+assert "s1 & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL" in format_support
+for typed_depth in (
+    "DXGI_FORMAT_D32_FLOAT_S8X24_UINT",
+    "DXGI_FORMAT_D32_FLOAT",
+    "DXGI_FORMAT_D24_UNORM_S8_UINT",
+    "DXGI_FORMAT_D16_UNORM",
+):
+    assert typed_depth in SOURCE
+assert "tritonMsaaQuality(4u) > 0u" in format_support
+assert "D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED" in format_support
+for optional_format in (
+    "DXGI_FORMAT_A8P8",
+    "DXGI_FORMAT_AI44",
+    "DXGI_FORMAT_AYUV",
+    "DXGI_FORMAT_IA44",
+    "DXGI_FORMAT_NV11",
+    "DXGI_FORMAT_P010",
+    "DXGI_FORMAT_P016",
+    "DXGI_FORMAT_P8",
+    "DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM",
+    "DXGI_FORMAT_Y210",
+    "DXGI_FORMAT_Y216",
+    "DXGI_FORMAT_Y410",
+    "DXGI_FORMAT_Y416",
+):
+    assert optional_format in SOURCE
+assert "pD->formatSupportCache[Format]" in format_support
+assert "pD->formatSupportValid[Format]" in format_support
+failure = format_support.index("if (FAILED(cfsHr))")
+failure_return = format_support.index("return;", failure)
+assert format_support.index("formatSupportValid[Format]", failure) < failure_return
+assert "support & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET" in msql
+assert "tritonMsaaQuality(SampleCount)" in msql
+assert msql.index("SampleCount == 1u") < msql.index("tritonCheckFormatSupport(")
+assert msql.index("SampleCount == 0u || SampleCount > 32u") < msql.index(
+    "tritonCheckFormatSupport("
+)
+assert msql.index("SampleCount != 2u") < msql.index("tritonCheckFormatSupport(")
+
+msql_13 = function(
+    "tritonCheckMultisampleQualityLevels_1_3(", "/* WDDM 1.3 profiling"
+)
+assert msql_13.index("SampleCount == 1u") < msql_13.index("if (Flags == 0)")
+assert msql_13.index("SampleCount == 0u || SampleCount > 32u") < msql_13.index(
+    "if (Flags == 0)"
+)
+assert msql_13.index("SampleCount != 2u") < msql_13.index("if (Flags == 0)")
+assert "ID3D11Device3_CheckMultisampleQualityLevels1" not in msql_13
+
+
+def quality_model(samples: int) -> int:
+    return 1 if samples in (1, 2, 4) else 0
+
+
+assert [quality_model(n) for n in (0, 1, 2, 3, 4, 8, 16, 32)] == [
+    0,
+    1,
+    1,
+    0,
+    1,
+    0,
+    0,
+    0,
+]
+
+print("triton exact-format MSAA contract: PASS")
