@@ -1731,12 +1731,20 @@ static NTSTATUS AgxwSubmitApplyShadowRangePolicyLocked(
              * work can start in between: DeviceLock is held across the whole
              * read-set sync and the firmware is not kicked until well after
              * it returns. */
-            status = FlushRun != NULL
-                         ? AgxwDirectFlushRunAdd(
-                               Adapter, FlushRun, physical & ~page_mask)
-                         : AgxwFlushDirectPhysicalForDeviceLocked(
-                               Adapter, physical & ~page_mask,
-                               Action == AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY);
+            if (FlushRun == NULL) {
+                status = AgxwFlushDirectPhysicalForDeviceLocked(
+                    Adapter, physical & ~page_mask,
+                    Action == AGXW_SUBMIT_SHADOW_MARK_GPU_DIRTY);
+            } else if (InterlockedCompareExchange(
+                           &Adapter->TunableDirectFlushPolicy, 0, 0) != 0) {
+                /* Experiment only, off by default. The page is still walked,
+                 * classified and counted; only the clean is skipped, and only
+                 * for the whole-device advisory read set. */
+                status = STATUS_SUCCESS;
+            } else {
+                status = AgxwDirectFlushRunAdd(
+                    Adapter, FlushRun, physical & ~page_mask);
+            }
         } else if (NT_SUCCESS(status) && Perf != NULL) {
             Perf->shadow_pages++;
         }

@@ -423,6 +423,12 @@ VOID AgxwLoadTunables(PAGXW_ADAPTER Adapter)
      * every plane, so dxgkrnl can consult the flip gate but can never switch
      * a source to MPO flips.  See the field comment in AppleAgxWddm.h for
      * why accepting one is unsafe until MPO-typed vsync reporting exists. */
+    /* SAFE-BY-DEFAULT: absent knob = 0 = clean every direct page, unchanged. */
+    value = 0;
+    (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
+                                 L"AgxwDirectFlushPolicy", &value);
+    (VOID)InterlockedExchange(&Adapter->TunableDirectFlushPolicy,
+                              (LONG)value);
     value = 0;
     (VOID)AgxwReadDriverKeyDword(Adapter->PhysicalDeviceObject,
                                  L"AgxwMpoAllowFlip", &value);

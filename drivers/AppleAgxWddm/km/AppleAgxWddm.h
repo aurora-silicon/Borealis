@@ -2936,6 +2936,26 @@ typedef struct _AGXW_ADAPTER {
     volatile LONG64 DisplayFirstFrameForcedCount;
     volatile LONG DisplayFirstFrameHoldTicks;
 
+    /* --- AgxwDirectFlushPolicy: the AttrIndex-2 coherency experiment -------
+     * 0 (absent, the shipped default) cleans every direct page named by the
+     * declared read set, exactly as today. 1 skips ONLY that clean, still
+     * counting the pages, so a boot can measure what the whole-device advisory
+     * flush actually costs and whether anything breaks without it.
+     *
+     * The question this exists to settle is not answerable from the source:
+     * AppleAgxWddmCaps.c asserts AttrIndex 2 is not a coherent cache domain
+     * (CacheCoherentMemorySupported = 0), ZEROCOPY-DESIGN.md asserts AGX
+     * shared mappings are IO-coherent with CPU caches, and Linux runs the same
+     * silicon with bo_sync_for_device registered as a no-op. The driver's own
+     * firmware ring is CPU-cached and GPU AttrIndex 2 with nothing but a memory
+     * barrier, and every successful submit reads it coherently.
+     *
+     * Shadow copies, attachment retention, writeback publication and the
+     * per-page USC and plan syncs are all untouched by this knob: it isolates
+     * the whole-device advisory read set and nothing else. Never flip the
+     * default on reasoning alone -- only on a measured boot. */
+    volatile LONG TunableDirectFlushPolicy;
+
     /* --- v107 batched direct-page cache maintenance window ----------------
      * The declared read set is the whole live BO table, so an idle-desktop
      * submit walked 12,080 native pages and cleaned about 9,000 of them one

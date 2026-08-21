@@ -961,3 +961,38 @@ supersedes its implementation.
   question.
 - Submit cost unchanged as expected: `SUBMIT_PERF_READ_FLUSH runs=12314
   pages=6155028 fallback=0`, `SUBMIT_PERF_WAIT barrier=46117588/258`.
+
+## 0.1.714 — the hold budget resets per episode; coherency knob added
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem307.inf`; diagnostics level 1; paging
+  diagnostics ABI v108/10120.
+- Change 1: give each never-written primary its own hold budget. 0.1.713 reset
+  `DisplayFirstFrameHoldTicks` only on the not-applicable path, so the first
+  forced publication left it latched above the bound and every later app open
+  published a black primary immediately. The hardware signature was exact:
+  `DISPLAY_FIRST_FRAME held=8 forced=2` with `held` stopping at precisely the
+  bound. After the fix the same counter reads `held=16 forced=2`, so the budget
+  is being restored per episode as intended, and `SCANOUT_FULL byte_or=0xff
+  nonzero_pages=1450/1450`.
+- Change 2: `AgxwDirectFlushPolicy`, an off-by-default driver-key DWORD that
+  skips ONLY the whole-device advisory read-set clean, leaving shadow copies,
+  attachment retention, writeback publication and the per-page USC and plan
+  syncs untouched. It exists because the question it answers is not answerable
+  from the source: `AppleAgxWddmCaps.c` asserts AttrIndex 2 is not a coherent
+  cache domain, `ZEROCOPY-DESIGN.md` asserts AGX shared mappings are
+  IO-coherent with CPU caches, Linux runs the same silicon with
+  `bo_sync_for_device` registered as a no-op, and this driver's own firmware
+  ring is CPU-cached with GPU AttrIndex 2 and nothing but a memory barrier.
+  0.1.712 measured the stake: 50 GiB of cache maintenance since boot to service
+  240 submits, 84% of the read-set stage.
+- Deployment note worth keeping: `Enable-PnpDevice` after a deploy can fail
+  silently. One boot came up with the devnode still `CM_PROB_DISABLED`, which
+  presents as a very slow boot, a `Win32_VideoController` that still reports the
+  new driver version, and a probe that answers `agxw_not_found`. Always read
+  back the devnode problem code after enabling.
+- Tooling: `tools/gputriage/set-agx-tunable.sh` reads or writes any driver-key
+  DWORD knob, resolving the PLUGPLAY_REGKEY_DRIVER node from the devnode's
+  `Driver` value rather than hardcoding a class index, and flushes the hive so
+  the value survives the reboot it exists to be read on.

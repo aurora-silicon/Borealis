@@ -1901,7 +1901,14 @@ Provider    = %ProviderString%
 ; panel sampled byte_or=0x00 across all 1450 pages while the flip completed
 ; normally. Hold the flip until the first completed GPU write, bounded so a
 ; legitimately black primary cannot wedge the panel.
-DriverVer   = 08/21/2026,0.1.713.0
+; 0.1.714 gives each never-written primary its own hold budget. 0.1.713 reset
+; the budget only on the not-applicable path, so the first forced publication
+; left it latched above the bound and every later app open blanked again --
+; visible on hardware as held stopping at exactly 8 while forced climbed.
+; Also adds AgxwDirectFlushPolicy, an off-by-default knob that skips only the
+; whole-device advisory read-set clean, so the AttrIndex-2 coherency question
+; can be measured on hardware instead of argued from contradictory comments.
+DriverVer   = 08/21/2026,0.1.714.0
 CatalogFile = AppleAgxWddm.cat
 PnpLockdown = 1
 
