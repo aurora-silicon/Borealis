@@ -291,7 +291,7 @@ index 53b6779..13c7cff 100644
     if (agxw_bridge_is_sentinel(ws->device))
        agx_bridge_valog(
           "QUEUE winsys-destroy provider_slot=%u stage=complete queue=%u "
-@@ -2718,6 +2730,7 @@ agx_d3dkmt_close_device(struct agx_device *dev)
+@@ -2718,5 +2730,6 @@ agx_d3dkmt_close_device(struct agx_device *dev)
 
        struct agx_kmt_destroysyncobj ds = {.hSyncObject = ws->ctxs[i].fence};
        ws->fns.DestroySynchronizationObject(&ds);
