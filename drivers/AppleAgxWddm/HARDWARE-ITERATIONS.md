@@ -666,3 +666,33 @@ supersedes its implementation.
 - Preserved evidence:
   `build/gputriage/live706-baseline-paging.txt` and
   `build/gputriage/live706-triangle-final-paging.txt`.
+
+## 0.1.707 — one-pass hash traversal defeats completion batching
+
+- Date: 2026-08-21
+- Target: J414s, 3024x1964 at 60 Hz
+- Package state: sole package `oem302.inf`; boot-time bind; devnode
+  `CM_PROB_NONE`; diagnostics level 1; paging diagnostics ABI v103/9944.
+- KMD SHA-256:
+  `8876FC190D9DCD420D60F7A664CEE3FEEA80A11E89DD7F813F21DBBFD3117A25`
+- Controlled result: the exact 600-frame task returned success in 64.476
+  seconds (9.31 fps), with zero paging failure, TDR, poison, completion poison,
+  KICK failure, or outstanding fence. Direct scanout completed 93 exact DCP
+  presents, all 27 deferred destroys were reaped, pending destroy returned to
+  zero, and context/device/process teardown had no failures.
+- Performance verdict: completion timing did not improve. The controlled delta
+  finalized 44,950 references in 45,465,849 QPC ticks, or 1,011 ticks / 42.1
+  microseconds per page at 24 MHz, matching the 0.1.706 per-page cost. The
+  0.1.707 loop walks the token table in hash-slot order: when it first visits a
+  middle page it observes an unfinalized predecessor but then immediately
+  falls through and finalizes that middle page. By the time the true run start
+  is visited, the candidate is already fragmented. The byte/cache contract is
+  correct, but the single-pass traversal makes the intended batch effectively
+  unreachable.
+- Required correction: use two completion passes. The first pass handles only
+  true run starts and finalizes every successful batch; the second publishes
+  any residual or stale pages through the existing per-page path. This removes
+  hash-order dependence without weakening failure fallback.
+- Preserved evidence:
+  `build/gputriage/live707-baseline-paging.txt` and
+  `build/gputriage/live707-triangle-final-paging.txt`.
